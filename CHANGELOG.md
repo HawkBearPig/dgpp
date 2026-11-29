@@ -56,6 +56,16 @@ project procedures and design guidance live in `docs/`.
   The templates' schedule constants are the pass times measured on the new
   kernels (a pass that verifies nothing and one that verifies the block:
   28.5 and 50.5 ms on one node, 18.1 and 31.5 on two, 13.0 and 21.0 on four).
+  The campaigns of 2026-11-29 on the three templates: decode at one request,
+  by class, 56.1 to 89.0 tok/s on one node (50.6 to 80.7 before), 96.2 to 153.7
+  on two (84.9 to 133.3) and 138.4 to 255.4 on four (114.5 to 208.8), at eight
+  requests 187.8 to 258.8, 303.5 to 420.1 and 458.1 to 619.5 (154.7 to 224.9,
+  243.7 to 366.7, 363.6 to 539.4), and a cold 32K prompt in 10.52, 8.86 and
+  8.51 s (10.86, 9.02, 8.66).
+  With 64K tokens of context and more the three templates now decode faster
+  than the bundled draft's rows did (one node at 64K: 60.5 tok/s against
+  59.6, four nodes at 128K: 136.3 against 107.3), and at 32K they are 4 to
+  12 % behind them (one node: 66.9 against 70.0).
 
 - **A DFlash2 draft model for Inkling 2 Mini** (`engine.dflash_model` with
   `mtp: false`, for example `incoai/Inkling-2-Mini-DFlash2`). The release's

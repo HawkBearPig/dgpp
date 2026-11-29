@@ -75,9 +75,9 @@ prompt classes, and C is the number of concurrent client requests.
 | DeepSeek-V4.1-Flash-1017 MXFP4/FP8 | 4 | 54-89 | 84-139 | 1.01 / 2.64 / 10.0 |
 | DeepSeek-V4.1-Flash-1017 EXL3 3.5 bpw | 4 | 70-134 | 165-248 | 1.19 / 3.45 / 13.3 |
 | MiniMax-M3.1-Flash NVFP4/MXFP8 | 4 | 28.8-48.2 | 85.7-99.7 | 2.176 / 7.816 / 33.341 |
-| Inkling 2 Mini NVFP4/MXFP8 | 1 | 51-81 | 155-225 | 0.73 / 2.46 / 10.9 |
-| Inkling 2 Mini NVFP4/MXFP8 | 2 | 85-133 | 244-367 | 0.61 / 2.14 / 9.02 |
-| Inkling 2 Mini NVFP4/MXFP8 | 4 | 115-209 | 364-539 | 0.58 / 2.09 / 8.66 |
+| Inkling 2 Mini NVFP4/MXFP8 | 1 | 56-89 | 188-259 | 0.71 / 2.36 / 10.5 |
+| Inkling 2 Mini NVFP4/MXFP8 | 2 | 96-154 | 304-420 | 0.60 / 2.09 / 8.86 |
+| Inkling 2 Mini NVFP4/MXFP8 | 4 | 138-255 | 458-620 | 0.57 / 2.03 / 8.51 |
 
 Rows with every cell filled were measured on the shipped templates at the
 current scheduler defaults. Rows with an empty C8 cell were measured
