@@ -46,6 +46,23 @@ struct Ink2MixArgs {
 };
 void ink2_mix(const Ink2MixArgs& args, cudaStream_t stream);
 
+// The controllers of up to kInk2MaxQueries streams, a launch a stage
+// (2026-11-28): stream s's rows read dest[s] and message[s], and its staged
+// rows follow stream s - 1's in `pair` and `gain_forget` ([streams][rows]
+// [2 x hidden]). A block's work is the one-stream launch's, so every row is
+// bitwise ink2_pair_norm / ink2_blend_norm on its own stream.
+struct Ink2BlendGroup {
+  const float* dest[kInk2MaxQueries] = {};
+  const float* message[kInk2MaxQueries] = {};
+  const uint16_t* norm_w[kInk2MaxQueries] = {};  // the blend's norm weights
+  uint16_t* out[kInk2MaxQueries] = {};           // the blend's outputs
+  int streams = 0;
+  int rows = 0;
+  int hidden = 0;
+};
+void ink2_pair_norm_group(const Ink2BlendGroup& g, uint16_t* pair, cudaStream_t stream);
+void ink2_blend_norm_group(const Ink2BlendGroup& g, const float* gain_forget, float norm_eps, cudaStream_t stream);
+
 // pair[r] = [bf16(dest * rstd), bf16(message * rstd)], BF16 [rows, 2 x
 // hidden], each half RMS-normalized without a weight.
 void ink2_pair_norm(const float* dest, const float* message, uint16_t* pair, int rows, int hidden,

@@ -18,7 +18,7 @@ change again, keep each row's recorded configuration with its numbers.
 
 | Measurement set | Date (UTC) | Source revision | Scope |
 |---|---|---|---|
-| Inkling 2 Mini NVFP4/MXFP8 | 2026-11-23 | `ceafe571` plus the Inkling 2 working tree (binary `067b296ace594be5`) | The three templates as shipped (one, two and four nodes), every row from one `serve_campaign.py run` per template (four nodes 03:41 to 04:12 UTC, two nodes 04:12 to 04:55, one node 04:55 to 05:49): five classes at C1/C2/C4/C8, twelve cold prefill probes, the context matrix to each pool's limit, the 564-item quality set at eight slots, the API check, the transcript checks with a boot without the draft model, and the plain and full-block mode boots. The bundled draft model with its scheduled verify depth, under the checkpoint's native activation recipe |
+| Inkling 2 Mini NVFP4/MXFP8 | 2026-11-29 | `0a393098` plus the Inkling 2 speed working tree (binary `fdfa2cfa80f37b00`) | The three templates as shipped (one, two and four nodes), every row from one `serve_campaign.py run` per template (four nodes 02:35 to 03:00 UTC, two nodes 04:04 to 04:38, one node 04:38 to 05:19): five classes at C1/C2/C4/C8, twelve cold prefill probes, the context matrix to each pool's limit, the 564-item quality set at eight slots, the API check, the transcript checks with a boot without the draft model, and the plain and full-block mode boots. The DFlash2 draft model with its scheduled verify depth, under the checkpoint's native activation recipe |
 | Inkling 2 Mini NVFP4/MXFP8, loop guidance | 2026-11-25 | `754e7f87` plus the loop guidance working tree (binary `339cdb2c2a5c67da`) | The guided four-node template as shipped, every row from one `serve_campaign.py run` (19:21 to 19:52 UTC): five classes at C1/C2/C4/C8, twelve cold prefill probes, the context matrix to 512K, the 564-item quality set at eight slots, the API check, and the transcript checks with a boot without the draft model. Every request at the template's guidance strength of 0.3, with the bundled draft model and its scheduled verify depth, under the checkpoint's native activation recipe |
 | MiniMax-M3.1-Flash NVFP4/MXFP8, four nodes | 2026-11-05 | `a40e587a8608` (binary `718a59bf8356b19c7d3ec63cd5bba644561cee2069ab4d3ac7fabb682ba6dbe3`) | One shipped-template campaign (18:34–20:18 UTC): native DSpark with adaptive verification and eight slots, five classes at C1/C2/C4/C8, twelve cold prefill probes, context timing through 512K, 164 HumanEval / 300 GSM8K / 100 extraction cases plus capped-response retries, API and transcript isolation, and fresh plain/full-seven C1 controls. All four boots ran the recorded binary with zero swap on every rank (head swap disabled for the window; swap-limited serving scopes), all cold probes had zero cached tokens, operation streams matched, the fabric was otherwise idle, and production and head swap were restored once after validation. Replaces the earlier sixteen-slot plain template's row set. |
 | GLM-5.3-Flash NVFP4/FP8, four nodes | 2026-10-29 | `11fe1807`, the 0.1.0 release build (binary `1960b127b308e83e`), tree at `8216f398` (documentation commits only beyond the build) | The four-node template as shipped, every row from one `serve_campaign.py run` (00:59 to 01:51 UTC): five classes at C1/C2/C4/C8, three cold probes each at 512/2K/8K/32K, the context matrix through 512K on the 768K pool, the 300-item quality set, the API, greedy-transcript and isolation checks, and the plain boot (5/5 classes matched). Every rank at zero swap before and after, zero cached tokens in the twelve cold probes, matching operation streams. Replaces the 2026-10-06/07 and 2026-10-13 rows, which ran with fixed prefill budgets and kept only the C1 decode rate |
@@ -95,13 +95,17 @@ The shared QSA scorer now reuses key stripes beyond L2 capacity; the indexer's
 underlying quadratic cold-prefill work remains (see the
 [checkpoint and shared-path notes](fp4local_plan.md)).
 
-The Inkling 2 Mini rows use the three templates as shipped at `ceafe571` plus
-the Inkling 2 working tree, checkpoint
-`b85c3cfa615fc413cc9af3379f491b963f3b586a` and server SHA-256
-`067b296ace594be53bec9656efa3e4e97f285c08e51f3a316b3b746677b4b569`.
-The model decodes with its bundled draft model under its native activation
+The Inkling 2 Mini rows use the three templates as shipped at `0a393098` plus
+the Inkling 2 speed working tree, checkpoint
+`b85c3cfa615fc413cc9af3379f491b963f3b586a`, draft checkpoint
+`incoai/Inkling-2-Mini-DFlash2` at `4f9088ea66c21f2b99ed657d1941c306b03e84d2`
+and server SHA-256
+`fdfa2cfa80f37b00e566003a54688374ac9a111a5046f38d32a01e4a2670bb98`.
+The model decodes with the DFlash2 draft model under its native activation
 recipe: a step commits between one and eight tokens, and the schedule
-chooses how many proposals each step verifies. The decode columns of the
+chooses how many proposals each step verifies. The draft reads the last
+2,048 positions of context, so the long-context table's decode columns show
+what it proposes when the answer leans on text far behind it. The decode columns of the
 long-context table are therefore a time per step and the tokens per second
 those steps committed. Its template has no thinking switch, so every probe
 ran at the template's default effort. The fabric was otherwise idle, every
@@ -171,9 +175,9 @@ matched at teardown, and production was restored after the campaign. See
 | Flint FP8/NVFP4 | 1 | 512K BF16 KV, 8 slots | 56.2–58.0 | 99.9–101.2 | 146.2–148.0 | 197.8–204.0 | 0.484 / 1.951 / 12.077 |
 | Flint FP8/NVFP4 | 2 | 512K BF16 KV, 8 slots | 104.3–105.2 | 175.1–177.5 | 253.7–258.0 | 342.5–352.5 | 0.413 / 1.570 / 8.661 |
 | Flint FP8/NVFP4 | 4 | 512K BF16 KV, 8 slots | 154.8–158.9 | 256.2–260.8 | 393.9–399.7 | 524.8–542.9 | 0.358 / 1.297 / 6.468 |
-| Inkling 2 Mini NVFP4/MXFP8 | 1 | native activations, DSpark adaptive 0–7, 384K BF16 KV, 8 slots | 40.2–63.7 | 62.2–93.0 | 87.6–115.1 | 123.0–180.6 | 0.857 / 2.724 / 13.294 |
-| Inkling 2 Mini NVFP4/MXFP8 | 2 | native activations, DSpark adaptive 0–7, 768K BF16 KV, 8 slots | 56.1–104.5 | 96.6–148.5 | 141.5–189.6 | 215.4–305.7 | 0.679 / 2.303 / 10.050 |
-| Inkling 2 Mini NVFP4/MXFP8 | 4 | native activations, DSpark adaptive 0–7, 1.5M BF16 KV, 8 slots | 90.2–151.4 | 148.4–204.4 | 216.1–270.8 | 315.8–434.6 | 0.605 / 2.184 / 9.213 |
+| Inkling 2 Mini NVFP4/MXFP8 | 1 | native activations, DFlash2 adaptive 0–7, 384K BF16 KV, 8 slots | 50.6–80.7 | 82.7–119.1 | 106.4–156.9 | 154.7–224.9 | 0.728 / 2.457 / 10.858 |
+| Inkling 2 Mini NVFP4/MXFP8 | 2 | native activations, DFlash2 adaptive 0–7, 768K BF16 KV, 8 slots | 84.9–133.3 | 120.2–190.3 | 179.4–240.3 | 243.7–366.7 | 0.612 / 2.139 / 9.023 |
+| Inkling 2 Mini NVFP4/MXFP8 | 4 | native activations, DFlash2 adaptive 0–7, 1.5M BF16 KV, 8 slots | 114.5–208.8 | 179.0–283.0 | 259.5–335.4 | 363.6–539.4 | 0.583 / 2.085 / 8.662 |
 | Inkling 2 Mini NVFP4/MXFP8 | 4 | loop guidance 0.3, native activations, DSpark adaptive 0–7, 1.3M BF16 KV, 8 slots | 76.8–130.5 | 119.5–166.0 | 184.4–230.3 | 271.3–355.7 | 0.672 / 2.438 / 10.253 |
 
 <!-- END serving -->
@@ -227,9 +231,9 @@ Request wall throughput, the service-level view: total completed output over the
 | Flint FP8/NVFP4 | 1 | 512K BF16 KV, 8 slots | 54.8–56.9 | 97.0–99.1 | 142.7–144.7 | 193.1–199.5 |
 | Flint FP8/NVFP4 | 2 | 512K BF16 KV, 8 slots | 101.2–101.8 | 169.4–171.9 | 247.0–251.2 | 333.5–344.0 |
 | Flint FP8/NVFP4 | 4 | 512K BF16 KV, 8 slots | 149.1–152.6 | 245.9–250.2 | 381.8–387.3 | 511.5–528.4 |
-| Inkling 2 Mini NVFP4/MXFP8 | 1 | native activations, DSpark adaptive 0–7, 384K BF16 KV, 8 slots | 39.3–61.5 | 60.2–87.9 | 83.9–108.6 | 120.0–164.6 |
-| Inkling 2 Mini NVFP4/MXFP8 | 2 | native activations, DSpark adaptive 0–7, 768K BF16 KV, 8 slots | 54.9–99.5 | 93.1–139.7 | 135.6–178.6 | 202.5–278.3 |
-| Inkling 2 Mini NVFP4/MXFP8 | 4 | native activations, DSpark adaptive 0–7, 1.5M BF16 KV, 8 slots | 87.2–143.2 | 141.6–191.0 | 206.7–256.2 | 295.3–399.1 |
+| Inkling 2 Mini NVFP4/MXFP8 | 1 | native activations, DFlash2 adaptive 0–7, 384K BF16 KV, 8 slots | 49.2–76.8 | 80.5–113.8 | 103.9–150.7 | 150.1–214.8 |
+| Inkling 2 Mini NVFP4/MXFP8 | 2 | native activations, DFlash2 adaptive 0–7, 768K BF16 KV, 8 slots | 82.4–125.7 | 116.6–179.1 | 173.7–229.8 | 236.0–345.3 |
+| Inkling 2 Mini NVFP4/MXFP8 | 4 | native activations, DFlash2 adaptive 0–7, 1.5M BF16 KV, 8 slots | 109.4–189.5 | 171.7–260.9 | 250.2–319.5 | 346.1–504.6 |
 | Inkling 2 Mini NVFP4/MXFP8 | 4 | loop guidance 0.3, native activations, DSpark adaptive 0–7, 1.3M BF16 KV, 8 slots | 74.9–123.8 | 115.1–156.0 | 176.4–217.8 | 254.7–327.3 |
 
 <!-- END wall -->
@@ -331,9 +335,9 @@ a row exactly.
 | Flint FP8/NVFP4 | 1 | 512K BF16 KV, 8 slots | 8 | 524,288 | bf16 | 3 | adaptive (default) | plain | [JSON](../deploy/cluster_flint_fp8-nvfp4_w1.example.json) |
 | Flint FP8/NVFP4 | 2 | 512K BF16 KV, 8 slots | 8 | 524,288 | bf16 | 3 | adaptive (default) | plain | [JSON](../deploy/cluster_flint_fp8-nvfp4_w2.example.json) |
 | Flint FP8/NVFP4 | 4 | 512K BF16 KV, 8 slots | 8 | 524,288 | bf16 | 3 | adaptive (default) | plain | [JSON](../deploy/cluster_flint_fp8-nvfp4_w4.example.json) |
-| Inkling 2 Mini NVFP4/MXFP8 | 1 | native activations, DSpark adaptive 0–7, 384K BF16 KV, 8 slots | 8 | 393,216 | bf16 | 3 | adaptive (default) | DSpark adaptive 0–7 | [JSON](../deploy/cluster_inkling-2-mini_nvfp4-mxfp8_w1.example.json) |
-| Inkling 2 Mini NVFP4/MXFP8 | 2 | native activations, DSpark adaptive 0–7, 768K BF16 KV, 8 slots | 8 | 786,432 | bf16 | 3 | adaptive (default) | DSpark adaptive 0–7 | [JSON](../deploy/cluster_inkling-2-mini_nvfp4-mxfp8_w2.example.json) |
-| Inkling 2 Mini NVFP4/MXFP8 | 4 | native activations, DSpark adaptive 0–7, 1.5M BF16 KV, 8 slots | 8 | 1,572,864 | bf16 | 3 | adaptive (default) | DSpark adaptive 0–7 | [JSON](../deploy/cluster_inkling-2-mini_nvfp4-mxfp8_w4.example.json) |
+| Inkling 2 Mini NVFP4/MXFP8 | 1 | native activations, DFlash2 adaptive 0–7, 384K BF16 KV, 8 slots | 8 | 393,216 | bf16 | 3 | adaptive (default) | DFlash2 adaptive ≤7 | [JSON](../deploy/cluster_inkling-2-mini_nvfp4-mxfp8_w1.example.json) |
+| Inkling 2 Mini NVFP4/MXFP8 | 2 | native activations, DFlash2 adaptive 0–7, 768K BF16 KV, 8 slots | 8 | 786,432 | bf16 | 3 | adaptive (default) | DFlash2 adaptive ≤7 | [JSON](../deploy/cluster_inkling-2-mini_nvfp4-mxfp8_w2.example.json) |
+| Inkling 2 Mini NVFP4/MXFP8 | 4 | native activations, DFlash2 adaptive 0–7, 1.5M BF16 KV, 8 slots | 8 | 1,572,864 | bf16 | 3 | adaptive (default) | DFlash2 adaptive ≤7 | [JSON](../deploy/cluster_inkling-2-mini_nvfp4-mxfp8_w4.example.json) |
 | Inkling 2 Mini NVFP4/MXFP8 | 4 | loop guidance 0.3, native activations, DSpark adaptive 0–7, 1.3M BF16 KV, 8 slots | 8 | 1,376,256 | bf16 | 3 | adaptive (default) | DSpark adaptive 0–7 | [JSON](../deploy/cluster_inkling-2-mini_nvfp4-mxfp8_w4_guided.example.json) |
 
 <!-- END config -->
@@ -456,9 +460,9 @@ Engine tokens/s, greedy; median of three repetitions.
 | Flint FP8/NVFP4 | 1 | 512K BF16 KV, 8 slots | 58.0 | 57.5 | 57.2 | 56.2 | 56.6 |
 | Flint FP8/NVFP4 | 2 | 512K BF16 KV, 8 slots | 104.3 | 105.2 | 105.1 | 104.8 | 104.5 |
 | Flint FP8/NVFP4 | 4 | 512K BF16 KV, 8 slots | 155.3 | 156.9 | 154.8 | 158.9 | 158.8 |
-| Inkling 2 Mini NVFP4/MXFP8 | 1 | native activations, DSpark adaptive 0–7, 384K BF16 KV, 8 slots | 40.7 | 63.7 | 45.6 | 58.5 | 40.2 |
-| Inkling 2 Mini NVFP4/MXFP8 | 2 | native activations, DSpark adaptive 0–7, 768K BF16 KV, 8 slots | 56.1 | 104.5 | 69.6 | 100.2 | 71.1 |
-| Inkling 2 Mini NVFP4/MXFP8 | 4 | native activations, DSpark adaptive 0–7, 1.5M BF16 KV, 8 slots | 92.4 | 151.4 | 97.4 | 147.7 | 90.2 |
+| Inkling 2 Mini NVFP4/MXFP8 | 1 | native activations, DFlash2 adaptive 0–7, 384K BF16 KV, 8 slots | 56.4 | 78.8 | 60.8 | 80.7 | 50.6 |
+| Inkling 2 Mini NVFP4/MXFP8 | 2 | native activations, DFlash2 adaptive 0–7, 768K BF16 KV, 8 slots | 84.9 | 130.8 | 97.9 | 133.3 | 95.3 |
+| Inkling 2 Mini NVFP4/MXFP8 | 4 | native activations, DFlash2 adaptive 0–7, 1.5M BF16 KV, 8 slots | 133.9 | 187.6 | 135.1 | 208.8 | 114.5 |
 | Inkling 2 Mini NVFP4/MXFP8 | 4 | loop guidance 0.3, native activations, DSpark adaptive 0–7, 1.3M BF16 KV, 8 slots | 76.8 | 130.5 | 91.1 | 120.5 | 78.2 |
 
 <!-- END classes -->
@@ -555,31 +559,31 @@ The new campaign measures the corrected implementation. The
 [implementation record](minimax_m31_flash_plan.md) preserves the defect and
 its validation history.
 
-### Inkling 2 Mini DSpark
+### Inkling 2 Mini DFlash2
 
-The templates ship the bundled draft model with eight slots and a scheduled
+The templates ship the DFlash2 draft model with eight slots and a scheduled
 verify depth of zero to seven proposals. The three modes of a row use the
 same executable, eight-slot configuration and five-class C1 sweep from the
-campaign recorded above. The plain control uses `--no-mtp`. Full-seven uses
-`--no-mtp-schedule`.
+campaign recorded above. The plain control uses `--no-dflash`. Full-seven
+uses `--no-mtp-schedule`.
 
-| Model / weights | Nodes | Options | Default | Plain | DSpark full 7 | DSpark adaptive |
+| Model / weights | Nodes | Options | Default | Plain | DFlash2 full 7 | DFlash2 adaptive |
 | --- | --- | --- | --- | --- | --- | --- |
-| Inkling 2 Mini NVFP4/MXFP8 | 1 | native activations, 384K BF16 KV, 8 slots | DSpark adaptive 0–7 | 35.3–35.4 | 31.0–56.1 | 40.2–63.7 |
-| Inkling 2 Mini NVFP4/MXFP8 | 2 | native activations, 768K BF16 KV, 8 slots | DSpark adaptive 0–7 | 50.5 | 45.4–96.5 | 56.1–104.5 |
-| Inkling 2 Mini NVFP4/MXFP8 | 4 | native activations, 1.5M BF16 KV, 8 slots | DSpark adaptive 0–7 | 65.4–67.5 | 72.5–143.2 | 90.2–151.4 |
+| Inkling 2 Mini NVFP4/MXFP8 | 1 | native activations, 384K BF16 KV, 8 slots | DFlash2 adaptive 0–7 | 37.8–37.9 | 42.4–75.7 | 50.6–80.7 |
+| Inkling 2 Mini NVFP4/MXFP8 | 2 | native activations, 768K BF16 KV, 8 slots | DFlash2 adaptive 0–7 | 54.3–54.4 | 70.9–127.1 | 84.9–133.3 |
+| Inkling 2 Mini NVFP4/MXFP8 | 4 | native activations, 1.5M BF16 KV, 8 slots | DFlash2 adaptive 0–7 | 73.5–73.6 | 97.8–197.1 | 114.5–208.8 |
 
 Adaptive verification is faster than both controls in every measured C1
-class: 1.14–1.80× the plain rate on one node, 1.11–2.07× on two and
-1.34–2.26× on four. The smallest gains are on prose and chat and the largest
-on code and math. Verifying all seven proposals every step is slower than
-plain decoding on prose and chat at one and two nodes, because every verify
-row reads its own experts. All fifteen replies of each template's boot
+class: 1.34–2.13× the plain rate on one node, 1.56–2.45× on two and
+1.56–2.84× on four. The smallest gains are on prose and chat and the largest
+on code and math. Verifying all seven proposals every step is faster than
+plain decoding in every class and slower than the schedule, because every
+verify row reads its own experts. All fifteen replies of each template's boot
 without the draft model match the adaptive sweep exactly: a verify row is
 the plain step at its position. The serving table retains the adaptive
 templates' complete C1–C8 sweeps. This comparison does not establish an
 optimum for every workload or slot count. See
-[the draft model's notes](mtp.md#inkling-2-minis-bundled-draft-model) for
+[the draft model's notes](mtp.md#inkling-2-minis-draft-models) for
 the schedule and its measured costs.
 
 <!-- END modes -->
@@ -638,9 +642,9 @@ These are the original campaigns' quality results, retained separately from the 
 | Flint FP8/NVFP4 | 1 | 512K BF16 KV, 8 slots | 137/164 | 255/300 | 94/100 | 73 | 65 (60 pass) |
 | Flint FP8/NVFP4 | 2 | 512K BF16 KV, 8 slots | 133/164 | 257/300 | 96/100 | 77 | 63 (55 pass) |
 | Flint FP8/NVFP4 | 4 | 512K BF16 KV, 8 slots | 137/164 | 255/300 | 100/100 | 72 | 59 (53 pass) |
-| Inkling 2 Mini NVFP4/MXFP8 | 1 | native activations, DSpark adaptive 0–7, 384K BF16 KV, 8 slots | 159/164 | 292/300 | 100/100 | 4 | 2 (2 pass) |
-| Inkling 2 Mini NVFP4/MXFP8 | 2 | native activations, DSpark adaptive 0–7, 768K BF16 KV, 8 slots | 160/164 | 292/300 | 100/100 | 4 | 3 (3 pass) |
-| Inkling 2 Mini NVFP4/MXFP8 | 4 | native activations, DSpark adaptive 0–7, 1.5M BF16 KV, 8 slots | 156/164 | 293/300 | 100/100 | 6 | 4 (4 pass) |
+| Inkling 2 Mini NVFP4/MXFP8 | 1 | native activations, DFlash2 adaptive 0–7, 384K BF16 KV, 8 slots | 161/164 | 293/300 | 100/100 | 3 | 2 (1 pass) |
+| Inkling 2 Mini NVFP4/MXFP8 | 2 | native activations, DFlash2 adaptive 0–7, 768K BF16 KV, 8 slots | 158/164 | 292/300 | 100/100 | 3 | 1 (1 pass) |
+| Inkling 2 Mini NVFP4/MXFP8 | 4 | native activations, DFlash2 adaptive 0–7, 1.5M BF16 KV, 8 slots | 159/164 | 294/300 | 100/100 | 4 | 2 (2 pass) |
 | Inkling 2 Mini NVFP4/MXFP8 | 4 | loop guidance 0.3, native activations, DSpark adaptive 0–7, 1.3M BF16 KV, 8 slots | 158/164 | 291/300 | 100/100 | 4 | 4 (3 pass) |
 
 Swift 1.5 received a smaller serving smoke evaluation on 2026-10-17 using
@@ -678,9 +682,9 @@ leaked into content (HumanEval 145, GSM8K 276): that was the model-opened
 `<think>` defect fixed in `b3f9b538`, and those numbers are not tabled.
 
 The Inkling 2 Mini rows ran at the eval's low reasoning effort, which the
-template writes into the prompt as its thinking level. Four to six items a
-row reached a standard cap while the model was still thinking, and 9 of
-those 14 completed at the retry cap, all nine correct. The three rows differ
+template writes into the prompt as its thinking level. Three or four items a
+row reached a standard cap while the model was still thinking, and 5 of
+those 10 completed at the retry cap, four of them correct. The three rows differ
 by a few items in each direction because the tensor-parallel split reorders
 every projection's sums. The solo and batched greedy texts differ for a
 related reason: a pass that holds several requests' rows takes its sums in
@@ -736,9 +740,9 @@ DeepSeek-V4's strict HumanEval scores count responses with unclosed code fences 
 | Flint FP8/NVFP4 | 1 | 512K BF16 KV, 8 slots | 9/9 | — | different |
 | Flint FP8/NVFP4 | 2 | 512K BF16 KV, 8 slots | 9/9 | — | different |
 | Flint FP8/NVFP4 | 4 | 512K BF16 KV, 8 slots | 9/9 | — | different |
-| Inkling 2 Mini NVFP4/MXFP8 | 1 | native activations, DSpark adaptive 0–7, 384K BF16 KV, 8 slots | 9/9 | 5/5 classes | different |
-| Inkling 2 Mini NVFP4/MXFP8 | 2 | native activations, DSpark adaptive 0–7, 768K BF16 KV, 8 slots | 9/9 | 5/5 classes | different |
-| Inkling 2 Mini NVFP4/MXFP8 | 4 | native activations, DSpark adaptive 0–7, 1.5M BF16 KV, 8 slots | 9/9 | 5/5 classes | different |
+| Inkling 2 Mini NVFP4/MXFP8 | 1 | native activations, DFlash2 adaptive 0–7, 384K BF16 KV, 8 slots | 9/9 | 5/5 classes | different |
+| Inkling 2 Mini NVFP4/MXFP8 | 2 | native activations, DFlash2 adaptive 0–7, 768K BF16 KV, 8 slots | 9/9 | 5/5 classes | different |
+| Inkling 2 Mini NVFP4/MXFP8 | 4 | native activations, DFlash2 adaptive 0–7, 1.5M BF16 KV, 8 slots | 9/9 | 5/5 classes | different |
 | Inkling 2 Mini NVFP4/MXFP8 | 4 | loop guidance 0.3, native activations, DSpark adaptive 0–7, 1.3M BF16 KV, 8 slots | 9/9 | 5/5 classes | different |
 
 | Check | What it establishes |
@@ -853,9 +857,9 @@ The original matrix refresh fixed the three bottlenecks below. The completion ca
 | Flint FP8/NVFP4 | 1 | 512K BF16 KV, 8 slots | 262,144 | 11.720 | 17.37 | 57.6 | 21.03 | 47.5 | 25.23 | 39.6 | 34.03 | 29.4 | 51.46 | 19.4 | Limit | Limit |
 | Flint FP8/NVFP4 | 2 | 512K BF16 KV, 8 slots | 262,144 | 8.510 | 9.58 | 104.4 | 11.93 | 83.8 | 14.16 | 70.6 | 18.38 | 54.4 | 26.79 | 37.3 | Limit | Limit |
 | Flint FP8/NVFP4 | 4 | 512K BF16 KV, 8 slots | 262,144 | 6.308 | 6.48 | 154.4 | 7.87 | 127.1 | 9.06 | 110.3 | 11.17 | 89.5 | 15.40 | 64.9 | Limit | Limit |
-| Inkling 2 Mini NVFP4/MXFP8 | 1 | native activations, DSpark adaptive 0–7, 384K BF16 KV, 8 slots | 393,216 | 12.100 | 50.89 | 64.2 | 77.50 | 70.0 | 91.00 | 59.6 | 116.71 | 35.2 | 163.65 | 19.0 | Limit | Limit |
-| Inkling 2 Mini NVFP4/MXFP8 | 2 | native activations, DSpark adaptive 0–7, 768K BF16 KV, 8 slots | — | 9.708 | 32.04 | 81.3 | 48.94 | 115.8 | 56.28 | 96.5 | 68.27 | 58.2 | 104.05 | 33.5 | 167.29 | 19.8 |
-| Inkling 2 Mini NVFP4/MXFP8 | 4 | native activations, DSpark adaptive 0–7, 1.5M BF16 KV, 8 slots | — | 8.890 | 22.32 | 115.7 | 32.79 | 178.7 | 35.53 | 135.4 | 45.46 | 107.3 | 62.60 | 48.7 | 106.30 | 31.2 |
+| Inkling 2 Mini NVFP4/MXFP8 | 1 | native activations, DFlash2 adaptive 0–7, 384K BF16 KV, 8 slots | 393,216 | 10.428 | 46.22 | 77.7 | 65.63 | 57.1 | 79.99 | 45.5 | 96.26 | 38.4 | 127.10 | 32.4 | Limit | Limit |
+| Inkling 2 Mini NVFP4/MXFP8 | 2 | native activations, DFlash2 adaptive 0–7, 768K BF16 KV, 8 slots | — | 8.712 | 30.40 | 128.8 | 41.20 | 96.7 | 46.83 | 78.9 | 54.54 | 69.8 | 77.12 | 47.2 | 121.65 | 31.3 |
+| Inkling 2 Mini NVFP4/MXFP8 | 4 | native activations, DFlash2 adaptive 0–7, 1.5M BF16 KV, 8 slots | — | 8.350 | 21.53 | 195.9 | 28.39 | 142.6 | 30.47 | 117.9 | 38.12 | 96.9 | 50.22 | 74.7 | 75.02 | 48.6 |
 | Inkling 2 Mini NVFP4/MXFP8 | 4 | loop guidance 0.3, native activations, DSpark adaptive 0–7, 1.3M BF16 KV, 8 slots | — | 10.037 | 26.67 | 122.6 | 37.41 | 145.0 | 41.93 | 126.7 | 49.25 | 77.3 | 71.05 | 45.4 | 108.72 | 30.5 |
 
 <!-- END context -->
@@ -908,9 +912,9 @@ Engine prefill seconds at each context bucket, one uncached sample per cell:
 | Flint FP8/NVFP4 | 1 | 512K BF16 KV, 8 slots | 0.128 | 11.720 | 36.445 | 133.208 | 503.100 | Limit |
 | Flint FP8/NVFP4 | 2 | 512K BF16 KV, 8 slots | 0.088 | 8.510 | 24.437 | 78.201 | 276.200 | Limit |
 | Flint FP8/NVFP4 | 4 | 512K BF16 KV, 8 slots | 0.064 | 6.308 | 16.485 | 47.691 | 153.814 | Limit |
-| Inkling 2 Mini NVFP4/MXFP8 | 1 | native activations, DSpark adaptive 0–7, 384K BF16 KV, 8 slots | 0.171 | 12.100 | 30.333 | 82.781 | 271.548 | Limit |
-| Inkling 2 Mini NVFP4/MXFP8 | 2 | native activations, DSpark adaptive 0–7, 768K BF16 KV, 8 slots | 0.087 | 9.708 | 22.298 | 55.482 | 162.274 | 577.815 |
-| Inkling 2 Mini NVFP4/MXFP8 | 4 | native activations, DSpark adaptive 0–7, 1.5M BF16 KV, 8 slots | 0.070 | 8.890 | 19.512 | 45.273 | 114.955 | 359.224 |
+| Inkling 2 Mini NVFP4/MXFP8 | 1 | native activations, DFlash2 adaptive 0–7, 384K BF16 KV, 8 slots | 0.118 | 10.428 | 25.263 | 63.783 | 182.753 | Limit |
+| Inkling 2 Mini NVFP4/MXFP8 | 2 | native activations, DFlash2 adaptive 0–7, 768K BF16 KV, 8 slots | 0.084 | 8.712 | 19.466 | 44.950 | 117.065 | 360.473 |
+| Inkling 2 Mini NVFP4/MXFP8 | 4 | native activations, DFlash2 adaptive 0–7, 1.5M BF16 KV, 8 slots | 0.069 | 8.350 | 17.723 | 39.352 | 93.260 | 252.621 |
 | Inkling 2 Mini NVFP4/MXFP8 | 4 | loop guidance 0.3, native activations, DSpark adaptive 0–7, 1.3M BF16 KV, 8 slots | 0.081 | 10.037 | 21.710 | 50.525 | 132.817 | 417.892 |
 
 <!-- END context-prefill -->

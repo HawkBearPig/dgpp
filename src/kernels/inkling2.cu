@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstring>
 #include <stdexcept>
+#include <string>
 
 #include "common/cuda_check.hpp"
 #include "common/dtypes.hpp"
@@ -209,11 +210,18 @@ __device__ __forceinline__ float mix_source(const MixDev& a, int n, int64_t at) 
   return x;
 }
 
-// One block per (row, query).
+// One block per (row, query). Every source's sum of squares and its dot with
+// the query are reduced behind ONE barrier: a thread folds its elements of a
+// source in ascending order, the warp's tree sums its threads, and the warps
+// are added in order, each value by itself. That is block_sum's order for
+// each value, so the coefficients are bit for bit those of a barrier pair per
+// value (2026-11-28: sixteen pairs for eight sources were most of the
+// kernel's 13 us at one row).
 __global__ void __launch_bounds__(kThreads) mix_kernel(MixDev a) {
   dgpp_pdl_wait();
   extern __shared__ float mixed[];  // [hidden]
   __shared__ float slots[8];
+  __shared__ float parts[kThreads / 32][2 * (kInk2MaxSources + 1)];
   __shared__ float coef[kInk2MaxSources + 1];
   __shared__ float logit[kInk2MaxSources + 1];
   const int row = static_cast<int>(blockIdx.x), q = static_cast<int>(blockIdx.y);
@@ -228,16 +236,25 @@ __global__ void __launch_bounds__(kThreads) mix_kernel(MixDev a) {
       ss = fmaf(x, x, ss);
       dot = fmaf(query[d], x, dot);
     }
-    const float ss_all = block_sum(ss, slots);
-    const float dot_all = block_sum(dot, slots);
-    if (tid == 0) {
-      const float rstd = 1.0f / sqrtf(ss_all / static_cast<float>(H) + kInk2MixEps);
-      coef[n] = rstd;
-      logit[n] = dot_all * rstd;
+    ss = warp_sum(ss);
+    dot = warp_sum(dot);
+    if ((tid & 31) == 0) {
+      parts[tid >> 5][2 * n] = ss;
+      parts[tid >> 5][2 * n + 1] = dot;
     }
   }
   __syncthreads();
   if (tid == 0) {
+    for (int n = 0; n < sources; ++n) {
+      float ss_all = 0.0f, dot_all = 0.0f;
+      for (int w = 0; w < kThreads / 32; ++w) {
+        ss_all += parts[w][2 * n];
+        dot_all += parts[w][2 * n + 1];
+      }
+      const float rstd = 1.0f / sqrtf(ss_all / static_cast<float>(H) + kInk2MixEps);
+      coef[n] = rstd;
+      logit[n] = dot_all * rstd;
+    }
     float top = logit[0];
     for (int n = 1; n < sources; ++n) top = fmaxf(top, logit[n]);
     float p[kInk2MaxSources + 1];
@@ -270,12 +287,27 @@ __global__ void __launch_bounds__(kThreads) mix_kernel(MixDev a) {
 }
 
 // ---- the controllers ------------------------------------------------------------
-__global__ void __launch_bounds__(kThreads) pair_norm_kernel(const float* __restrict__ dest,
-                                                             const float* __restrict__ message,
-                                                             uint16_t* __restrict__ pair, int hidden) {
+// One block per (row, stream): the controllers of a visit's attention streams
+// share a launch a stage (2026-11-28; three launches of each stage were the
+// stage's cost at a few rows). A block's work is the one-stream launch's.
+struct BlendDev {
+  const float* dest[kInk2MaxQueries];
+  const float* message[kInk2MaxQueries];
+  const uint16_t* norm_w[kInk2MaxQueries];
+  uint16_t* out[kInk2MaxQueries];
+  int rows;
+  int hidden;
+};
+#define DGPP_INK2_STREAM(field, s) \
+  ((s) == 0 ? a.field[0] : (s) == 1 ? a.field[1] : (s) == 2 ? a.field[2] : a.field[3])
+
+__global__ void __launch_bounds__(kThreads) pair_norm_kernel(BlendDev a, uint16_t* __restrict__ pair) {
   dgpp_pdl_wait();
   __shared__ float slots[8];
-  const int row = static_cast<int>(blockIdx.x), tid = static_cast<int>(threadIdx.x);
+  const int row = static_cast<int>(blockIdx.x), stream = static_cast<int>(blockIdx.y);
+  const int tid = static_cast<int>(threadIdx.x), hidden = a.hidden;
+  const float* dest = DGPP_INK2_STREAM(dest, stream);
+  const float* message = DGPP_INK2_STREAM(message, stream);
   const int64_t off = static_cast<int64_t>(row) * hidden;
   float sd = 0.0f, sm = 0.0f;
   for (int d = tid; d < hidden; d += kThreads) {
@@ -284,24 +316,26 @@ __global__ void __launch_bounds__(kThreads) pair_norm_kernel(const float* __rest
   }
   const float rd = 1.0f / sqrtf(block_sum(sd, slots) / static_cast<float>(hidden) + kInk2MixEps);
   const float rm = 1.0f / sqrtf(block_sum(sm, slots) / static_cast<float>(hidden) + kInk2MixEps);
-  uint16_t* out = pair + static_cast<int64_t>(row) * 2 * hidden;
+  uint16_t* out = pair + (static_cast<int64_t>(stream) * a.rows + row) * 2 * hidden;
   for (int d = tid; d < hidden; d += kThreads) {
     out[d] = float_to_bf16_bits(dest[off + d] * rd);
     out[hidden + d] = float_to_bf16_bits(message[off + d] * rm);
   }
 }
 
-__global__ void __launch_bounds__(kThreads) blend_norm_kernel(const float* __restrict__ dest,
-                                                              const float* __restrict__ message,
-                                                              const float* __restrict__ gain_forget,
-                                                              const uint16_t* __restrict__ norm_w,
-                                                              uint16_t* __restrict__ out, int hidden, float norm_eps) {
+__global__ void __launch_bounds__(kThreads) blend_norm_kernel(BlendDev a, const float* __restrict__ gain_forget,
+                                                              float norm_eps) {
   dgpp_pdl_wait();
   extern __shared__ float blended[];  // [hidden]
   __shared__ float slots[8];
-  const int row = static_cast<int>(blockIdx.x), tid = static_cast<int>(threadIdx.x);
+  const int row = static_cast<int>(blockIdx.x), stream = static_cast<int>(blockIdx.y);
+  const int tid = static_cast<int>(threadIdx.x), hidden = a.hidden;
+  const float* dest = DGPP_INK2_STREAM(dest, stream);
+  const float* message = DGPP_INK2_STREAM(message, stream);
+  const uint16_t* norm_w = DGPP_INK2_STREAM(norm_w, stream);
+  uint16_t* out = DGPP_INK2_STREAM(out, stream);
   const int64_t off = static_cast<int64_t>(row) * hidden;
-  const float* gf = gain_forget + static_cast<int64_t>(row) * 2 * hidden;
+  const float* gf = gain_forget + (static_cast<int64_t>(stream) * a.rows + row) * 2 * hidden;
   float ss = 0.0f;
   for (int d = tid; d < hidden; d += kThreads) {
     const float keep = 1.0f - tanhf(gf[hidden + d]);
@@ -313,6 +347,7 @@ __global__ void __launch_bounds__(kThreads) blend_norm_kernel(const float* __res
   for (int d = tid; d < hidden; d += kThreads)
     out[off + d] = float_to_bf16_bits((blended[d] * rstd) * bf16_bits_to_float(norm_w[d]));
 }
+#undef DGPP_INK2_STREAM
 
 // ---- the convolution ----------------------------------------------------------------
 struct ConvDev {
@@ -767,22 +802,65 @@ void ink2_mix(const Ink2MixArgs& args, cudaStream_t stream) {
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
+namespace {
+BlendDev blend_dev(const Ink2BlendGroup& g, bool with_out, const char* who) {
+  if (g.streams < 1 || g.streams > kInk2MaxQueries || g.hidden <= 0)
+    throw std::invalid_argument(std::string(who) + ": stream count or width");
+  BlendDev d{};
+  for (int s = 0; s < g.streams; ++s) {
+    if (!g.dest[s] || !g.message[s] || (with_out && (!g.norm_w[s] || !g.out[s])))
+      throw std::invalid_argument(std::string(who) + ": null buffer");
+    d.dest[s] = g.dest[s];
+    d.message[s] = g.message[s];
+    d.norm_w[s] = g.norm_w[s];
+    d.out[s] = g.out[s];
+  }
+  d.rows = g.rows;
+  d.hidden = g.hidden;
+  return d;
+}
+}  // namespace
+
+void ink2_pair_norm_group(const Ink2BlendGroup& g, uint16_t* pair, cudaStream_t stream) {
+  if (g.rows <= 0) return;
+  if (!pair) throw std::invalid_argument("ink2_pair_norm: null buffer");
+  const BlendDev d = blend_dev(g, false, "ink2_pair_norm");
+  const dim3 grid(static_cast<unsigned>(g.rows), static_cast<unsigned>(g.streams));
+  pair_norm_kernel<<<grid, kThreads, 0, stream>>>(d, pair);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+
+void ink2_blend_norm_group(const Ink2BlendGroup& g, const float* gain_forget, float norm_eps, cudaStream_t stream) {
+  if (g.rows <= 0) return;
+  if (!gain_forget) throw std::invalid_argument("ink2_blend_norm: null buffer");
+  const BlendDev d = blend_dev(g, true, "ink2_blend_norm");
+  const dim3 grid(static_cast<unsigned>(g.rows), static_cast<unsigned>(g.streams));
+  blend_norm_kernel<<<grid, kThreads, static_cast<size_t>(g.hidden) * 4, stream>>>(d, gain_forget, norm_eps);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+
 void ink2_pair_norm(const float* dest, const float* message, uint16_t* pair, int rows, int hidden,
                     cudaStream_t stream) {
-  if (rows <= 0) return;
-  if (!dest || !message || !pair || hidden <= 0) throw std::invalid_argument("ink2_pair_norm: null buffer");
-  pair_norm_kernel<<<static_cast<unsigned>(rows), kThreads, 0, stream>>>(dest, message, pair, hidden);
-  DGPP_CUDA_OK(cudaGetLastError());
+  Ink2BlendGroup g;
+  g.dest[0] = dest;
+  g.message[0] = message;
+  g.streams = 1;
+  g.rows = rows;
+  g.hidden = hidden;
+  ink2_pair_norm_group(g, pair, stream);
 }
 
 void ink2_blend_norm(const float* dest, const float* message, const float* gain_forget, const uint16_t* norm_w,
                      uint16_t* out, int rows, int hidden, float norm_eps, cudaStream_t stream) {
-  if (rows <= 0) return;
-  if (!dest || !message || !gain_forget || !norm_w || !out || hidden <= 0)
-    throw std::invalid_argument("ink2_blend_norm: null buffer");
-  blend_norm_kernel<<<static_cast<unsigned>(rows), kThreads, static_cast<size_t>(hidden) * 4, stream>>>(
-      dest, message, gain_forget, norm_w, out, hidden, norm_eps);
-  DGPP_CUDA_OK(cudaGetLastError());
+  Ink2BlendGroup g;
+  g.dest[0] = dest;
+  g.message[0] = message;
+  g.norm_w[0] = norm_w;
+  g.out[0] = out;
+  g.streams = 1;
+  g.rows = rows;
+  g.hidden = hidden;
+  ink2_blend_norm_group(g, gain_forget, norm_eps, stream);
 }
 
 void ink2_conv(const Ink2ConvArgs& args, cudaStream_t stream) {

@@ -67,6 +67,11 @@ struct DFlash2Config {
   // and counts the block's own rows, the same span for every row.
   std::vector<uint8_t> local_layer;
   float logit_softcap = 0.0f;
+  // A DFlash2 checkpoint for a target whose head is capped
+  // (dflash_config.final_logit_softcapping) names where its selector applies
+  // the cap (dflash_config.selector_softcap_mode): to a candidate's own logit
+  // before the path correction is added, or to the corrected score.
+  bool softcap_after_correction = false;
   int64_t layer_window(int l) const {
     return local_layer.empty() || local_layer[static_cast<size_t>(l)] != 0 ? sliding_window : INT64_MAX;
   }

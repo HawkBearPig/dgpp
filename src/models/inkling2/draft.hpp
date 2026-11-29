@@ -24,6 +24,21 @@ namespace dgpp {
 // The executor's view of `cfg.draft`. Throws without an mtp_config.
 DFlash2Config inkling2_draft_config(const Inkling2Config& cfg);
 
+// engine.dflash_model: a DFlash2 draft checkpoint (incoai/Inkling-2-Mini-DFlash2)
+// in place of the bundled draft model. It is the block drafter's own
+// architecture (models/dflash2/dflash2.hpp): five sliding layers over context
+// keys and values projected from the same four states of the target the
+// bundled draft reads, and a selector that walks one path through each mask
+// row's sixteen likeliest tokens. Its block rows are the target's normed
+// embeddings of the pending token and of the mask token, and its selector
+// caps a candidate's corrected score as the target's head caps its logits.
+//
+// Reads `dir`/config.json, checks it against the target and records it in
+// `cfg.dflash2`. Throws std::invalid_argument naming the engine key.
+void inkling2_use_dflash2(Inkling2Config& cfg, const std::string& dir, bool weights_fp8);
+// The recorded checkpoint's config as the block drafter takes it.
+DFlash2Config inkling2_dflash2_config(const Inkling2Config& cfg);
+
 // What the loader takes from the target model.
 struct Inkling2DraftTarget {
   const uint16_t* unembed = nullptr;     // device BF16 [vocab_count, hidden]: this rank's head rows

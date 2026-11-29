@@ -76,6 +76,9 @@ void DFlash2Drafter::init(const DFlash2Host& h, const DFlash2Config& cfg, DFlash
   cfg_ = cfg;
   validate_host(cfg_, h);
   h_ = h;
+  // The selector's confidence is its own logit until a host calibrates it.
+  // Inkling 2's bundled draft starts from its measured fit.
+  if (cfg_.backbone != DFlash2Config::Backbone::Inkling2) conf_fit_ = Ink2DraftConfidenceFit{0.0f, 1.0f};
   tap_.assign(h.num_target_layers + 1, -1);
   for (size_t t = 0; t < cfg_.target_layer_ids.size(); ++t)
     tap_[cfg_.target_layer_ids[t]] = static_cast<int>(t);
@@ -485,12 +488,19 @@ void DFlash2Drafter::inkling2_store_features(int T, const int32_t* d_req, const 
 
 // ---- the block forward ----------------------------------------------------------
 
-// The stacked blocks' input rows. Inkling 2 has no mask token: the anchor
-// row is the target's normed embedding and every other row a learned row.
+// The stacked blocks' input rows: the target's input rows of the block's
+// tokens, through the target's embedding norm where it has one. Inkling 2's
+// bundled draft has no mask token: its anchor row is the target's normed
+// embedding and every other row a learned row.
 void DFlash2Drafter::embed_block(int rows) {
   const int H = h_.hidden;
   if (cfg_.backbone != DFlash2Config::Backbone::Inkling2) {
-    embed_gather_bf16(h_.embed, df_tokens_, df_resid_, rows, H, h_.stream);
+    if (h_.embed_norm == nullptr) {
+      embed_gather_bf16(h_.embed, df_tokens_, df_resid_, rows, H, h_.stream);
+      return;
+    }
+    embed_gather_bf16(h_.embed, df_tokens_, df_xc_, rows, H, h_.stream);
+    add_rmsnorm_bf16_one(df_xc_, nullptr, h_.embed_norm, df_resid_, rows, H, h_.embed_norm_eps, h_.stream);
     return;
   }
   embed_gather_bf16(h_.embed, df_tokens_, df_xc_, rows, H, h_.stream);
@@ -810,7 +820,10 @@ void DFlash2Drafter::block_select(int slots, const int* reqs, bool capture) {
                           sampled ? df_specs_ + reqs[k] : nullptr,
                           sampled ? df_props_ + po : nullptr,
                           sampled && df_props_h_ != nullptr ? df_props_h_ + po : nullptr,
-                          reqs != nullptr ? df_conf_ + static_cast<size_t>(reqs[k]) * D : nullptr);
+                          reqs != nullptr ? df_conf_ + static_cast<size_t>(reqs[k]) * D : nullptr,
+                          cfg_.softcap_after_correction ? 0.0f : cfg_.logit_softcap,
+                          cfg_.softcap_after_correction ? cfg_.logit_softcap : 0.0f, conf_fit_.bias,
+                          conf_fit_.slope);
   }
 }
 

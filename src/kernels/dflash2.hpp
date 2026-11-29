@@ -130,12 +130,21 @@ void dflash2_topk_f32(const float* logits, int32_t* ids, float* scores, int64_t 
 // walk's temperature (1 for the argmax walk, the draft temperature for a
 // drawn one), clamped to [-30, 30] — the scheduled verify depth's input
 // (engine/verify_schedule.hpp), as the MTP draft pick's own probability is.
+//
+// A target whose head is capped (cap * tanh(x / cap), Inkling 2's 30) hands
+// the walk its uncapped logits, and the checkpoint names where the cap goes:
+// `unary_softcap` caps a candidate's own logit before the correction is
+// added, `score_softcap` the corrected score. Zero applies none. The argmax
+// walk is the same with or without `score_softcap`; a drawn step's masses and
+// every step's confidence follow it. `conf_bias` and `conf_slope` map the
+// confidence logit to the host's calibrated one, bias + slope * logit.
 void dflash2_selector_walk(const int32_t* ids, const float* unary, const float* hidden,
                            const uint16_t* pred_cb, const uint16_t* succ_cb, const int64_t* anchor,
                            int32_t* tokens, int steps, int k, int rank, cudaStream_t stream,
                            const int64_t* pos = nullptr, const SampleSpec* spec = nullptr,
                            DraftProposal* proposal = nullptr, DraftProposal* proposal_host = nullptr,
-                           float* conf = nullptr);
+                           float* conf = nullptr, float unary_softcap = 0.0f, float score_softcap = 0.0f,
+                           float conf_bias = 0.0f, float conf_slope = 1.0f);
 
 // Draw from an already conditioned top-K row, or take its greedy maximum.
 // Uses the selector walk's truncation, keyed RNG and exact proposal masses.

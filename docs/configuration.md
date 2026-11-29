@@ -508,7 +508,7 @@ as described above.
 | `engine.mtp_draft_temperature` | Draft sampling temperature as a multiple of the client's temperature, greater than 0 and at most 4. Lower values make proposals more concentrated; higher values spread them out. This changes draft acceptance, not the target output distribution. Applies to sampled MTP and DFlash2 proposals. | 1.0 |
 | `engine.mtp_verify` | Verification rule for sampled drafts. `token` checks them one at a time. `block` checks them jointly and can accept more tokens, while preserving the target distribution. It falls back to token verification where the block rule cannot be used. Greedy requests are unaffected. | `token` |
 | `engine.mtp_head` | Full GLM-5.3 draft vocabulary head. `checkpoint` uses the main head's storage form; `fp8` adds an FP8 copy at load time to reduce draft-head reads. Uses extra memory and can change acceptance, while the main verifier stays unchanged. Other families ignore it. | `checkpoint` |
-| `engine.draft_head` | How supported draft heads search the vocabulary. `exact` scores all tokens. `screen` first uses a small approximate copy to select candidate blocks, then scores those blocks with the served weights. This reduces draft work but can miss a useful proposal; verification still uses the full head. DeepSeek-V4 has its own screened head. MiniMax and Inkling 2 always score all tokens: their recurrent heads move tokens a shortlist would leave out. | `exact` |
+| `engine.draft_head` | How supported draft heads search the vocabulary. `exact` scores all tokens. `screen` first uses a small approximate copy to select candidate blocks, then scores those blocks with the served weights. This reduces draft work but can miss a useful proposal; verification still uses the full head. DeepSeek-V4 has its own screened head. MiniMax's draft and Inkling 2's bundled draft always score all tokens: their recurrent heads move tokens a shortlist would leave out. Inkling 2 with a DFlash2 draft (`dflash_model`) screens like the Qwen families. | `exact` |
 | `engine.draft_head_blocks` | Maximum candidate blocks examined with `draft_head: "screen"`, from 1 to 64. Each block has 128 vocabulary entries. More blocks cost more work but reduce the chance of missing a useful draft. | 32 |
 | `engine.draft_vocab` | Qwen3.8 AutoRound hybrid only: path to a one-dimensional int32/int64 `.npy` file of token IDs the draft may propose. A smaller vocabulary reduces draft-head reads but can lower acceptance. Main-model verification is unchanged. [build_draft_vocab.py](../tools/build_draft_vocab.py) builds a candidate set. | Empty: whole vocabulary |
 
@@ -549,13 +549,18 @@ and the configured cost model. Measure those costs on the selected deployment;
 acceptance and throughput depend on its target weights and workload.
 Add `--draft-head screen` explicitly to screen DFlash2's proposal head;
 target verification keeps the full served head. Flash-Next also uses its
-recurrent-state checkpoint/replay path for DFlash2. See the
+recurrent-state checkpoint/replay path for DFlash2.
+Inkling 2 Mini takes a DFlash2 draft the same way, and its templates name
+one: `mtp: false` and `dflash_model` in the deployment file, with
+`mtp_schedule`, `draft_head` and `dflash_weights` as for the Qwen releases.
+Every rank loads its slice of the draft, so the checkpoint has to be on every
+node. See the [model card](model_cards/Inkling-2-Mini.md#the-draft-model). See the
 [performance notes](optimizing_performance.md#flash-next-dflash2) for the
 pass-time and acceptance tradeoffs.
 
 | Key | What it controls and what to expect | Default |
 |---|---|---|
-| `engine.dflash_model` | Qwen draft checkpoint, as a Hugging Face ID or local directory; for example, `z-lab/Qwen3.8-27B-DFlash2`, `z-lab/Qwen3.5-122B-A10B-DFlash` or `incoai/Qwen3.8-Flash-Next-DFlash2`. The architecture selects v2 or v1. Replaces native MTP, so set `mtp: false`. Verifies up to seven proposals per step and needs extra model memory. The v1 drafter still computes its full 16-row block; use BF16 draft weights and keep `mtp_schedule: false`. Multi-node use requires `decode_graph: true`; one node can use either engine. Requests with logprobs, logit bias or a grammar use plain decode. | Empty (off) |
+| `engine.dflash_model` | Draft checkpoint for a Qwen family or Inkling 2 Mini, as a Hugging Face ID or local directory; for example, `z-lab/Qwen3.8-27B-DFlash2`, `z-lab/Qwen3.5-122B-A10B-DFlash`, `incoai/Qwen3.8-Flash-Next-DFlash2` or `incoai/Inkling-2-Mini-DFlash2`. The architecture selects v2 or v1; Inkling 2 takes v2, in place of its bundled draft. Replaces native MTP, so set `mtp: false`. Verifies up to seven proposals per step and needs extra model memory. The v1 drafter still computes its full 16-row block; use BF16 draft weights and keep `mtp_schedule: false`. Multi-node use requires `decode_graph: true`; one node can use either engine. Requests with logprobs, logit bias or a grammar use plain decode. | Empty (off) |
 | `engine.dflash_weights` | Draft-matrix storage. `checkpoint` keeps BF16 weights, with lossless packing where supported by `bf16_weights`. `fp8` converts them to FP8 at load time, reducing draft weight reads; some BF16 data remains for context processing. Quantization can change proposals and acceptance, while target verification remains exact. | `checkpoint` |
 | `engine.dflash_verify_graph` | Eager engine: replay the multi-request verification batch as a CUDA graph to reduce launch overhead. `false` launches the packed batch directly. A lone request stays on its scalar path. | true |
 | `engine.dflash_draft_batch` | Eager engine: propose drafts for active speculative requests together, reusing one read of the draft weights. `false` drafts one request at a time. Batching can improve total throughput. | true |

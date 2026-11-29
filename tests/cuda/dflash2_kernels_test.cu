@@ -284,6 +284,97 @@ DGPP_TEST(dflash2_selector_walks_the_reference_scores) {
   }  // shape cases
 }
 
+// A capped target head (cap * tanh(x / cap)): the walk caps a candidate's own
+// logit before the correction or the corrected score, as the checkpoint names
+// it, and its confidence follows the capped scores through the host's fit.
+// Capping the corrected score is monotone, so that walk proposes the uncapped
+// walk's tokens.
+DGPP_TEST(dflash2_selector_caps_the_scores) {
+  cudaStream_t s = test_stream();
+  const int steps = 7, k = 16, rank = 256, vocab = 1009;
+  const int32_t anchor = 11;
+  const int64_t anchor64 = anchor;
+  const float cap = 30.0f, bias = 0.25f, slope = 0.5f;
+  auto pred = random_bf16_normal(41, static_cast<int64_t>(vocab) * rank, 0.5f);
+  auto succ = random_bf16_normal(42, static_cast<int64_t>(vocab) * rank, 0.5f);
+  std::mt19937 rng(43);
+  std::vector<int32_t> ids(steps * k);
+  for (auto& t : ids) t = static_cast<int32_t>(rng() % vocab);
+  // Logits on both sides of the cap.
+  std::vector<float> unary(steps * k), hidden(steps * rank);
+  for (auto& v : unary) v = std::uniform_real_distribution<float>(-45.0f, 45.0f)(rng);
+  for (auto& v : hidden) v = std::uniform_real_distribution<float>(-1.0f, 1.0f)(rng);
+  DevBuf dp(pred.size() * 2), ds(succ.size() * 2), di(ids.size() * 4), du(unary.size() * 4), dh(hidden.size() * 4),
+      dt(steps * 4), da(8), dconf(steps * 4);
+  da.upload(&anchor64, 8);
+  dp.upload(pred.data(), pred.size() * 2);
+  ds.upload(succ.data(), succ.size() * 2);
+  di.upload(ids.data(), ids.size() * 4);
+  du.upload(unary.data(), unary.size() * 4);
+  dh.upload(hidden.data(), hidden.size() * 4);
+  const auto pf = to_f(pred), sf = to_f(succ);
+  const auto walk = [&](float unary_cap, float score_cap, float b, float m, std::vector<float>* conf) {
+    dgpp::dflash2_selector_walk(ci32(di), cf32(du), cf32(dh), cb16(dp), cb16(ds), ci64(da), i32(dt), steps, k, rank, s,
+                                nullptr, nullptr, nullptr, nullptr, f32(dconf), unary_cap, score_cap, b, m);
+    DGPP_CUDA_OK(cudaStreamSynchronize(s));
+    std::vector<int32_t> got(steps);
+    dt.download(got.data(), got.size() * 4);
+    conf->resize(steps);
+    dconf.download(conf->data(), conf->size() * 4);
+    return got;
+  };
+  const auto reference = [&](float unary_cap, float score_cap, float b, float m, std::vector<double>* conf) {
+    std::vector<int32_t> out(steps);
+    conf->assign(steps, 0.0);
+    int prev = 0;
+    for (int l = 0; l < steps; ++l) {
+      std::vector<float> sc(k);
+      for (int c = 0; c < k; ++c) {
+        const int32_t pid = l == 0 ? anchor : ids[static_cast<int64_t>(l - 1) * k + prev];
+        const int32_t sid = ids[static_cast<int64_t>(l) * k + c];
+        float dot = 0.0f;
+        for (int r = 0; r < rank; ++r)
+          dot += pf[static_cast<int64_t>(pid) * rank + r] * hidden[l * rank + r] * sf[static_cast<int64_t>(sid) * rank + r];
+        float u = unary[static_cast<int64_t>(l) * k + c];
+        if (unary_cap > 0.0f) u = unary_cap * std::tanh(u / unary_cap);
+        float score = u + dot;
+        if (score_cap > 0.0f) score = score_cap * std::tanh(score / score_cap);
+        sc[c] = score;
+      }
+      int best = 0;
+      for (int c = 1; c < k; ++c)
+        if (sc[c] > sc[best]) best = c;
+      double den = 0.0;
+      for (int c = 0; c < k; ++c) den += std::exp(static_cast<double>(sc[c]) - sc[best]);
+      const double q = std::min(std::max(1.0 / den, 1e-6), 1.0 - 1e-6);
+      (*conf)[l] = std::min(std::max(b + m * std::log(q / (1.0 - q)), -30.0), 30.0);
+      out[l] = ids[static_cast<int64_t>(l) * k + best];
+      prev = best;
+    }
+    return out;
+  };
+  std::vector<float> conf;
+  std::vector<double> want;
+  const std::vector<int32_t> plain = walk(0.0f, 0.0f, 0.0f, 1.0f, &conf);
+  struct Mode {
+    float unary_cap, score_cap, bias, slope;
+    const char* name;
+  };
+  for (const Mode& mode : {Mode{cap, 0.0f, 0.0f, 1.0f, "before the correction"}, Mode{0.0f, cap, 0.0f, 1.0f, "after the correction"},
+                           Mode{0.0f, cap, bias, slope, "after the correction, fitted"}}) {
+    const std::vector<int32_t> got = walk(mode.unary_cap, mode.score_cap, mode.bias, mode.slope, &conf);
+    const std::vector<int32_t> ref = reference(mode.unary_cap, mode.score_cap, mode.bias, mode.slope, &want);
+    for (int l = 0; l < steps; ++l) {
+      require(got[l] == ref[l], std::string("capped ") + mode.name + ", step " + std::to_string(l) + ": got " +
+                                    std::to_string(got[l]) + ", want " + std::to_string(ref[l]));
+      require(std::fabs(conf[l] - want[l]) < 2e-3 * std::max(1.0, std::fabs(want[l])),
+              std::string("capped ") + mode.name + ", step " + std::to_string(l) + ": confidence " +
+                  std::to_string(conf[l]) + " vs " + std::to_string(want[l]));
+    }
+    if (mode.score_cap > 0.0f) require(got == plain, "capping the corrected score moved the argmax walk");
+  }
+}
+
 // The sampled walk (a stochastic spec): every step's token is one of its
 // candidates and the proposal lists the k candidates with softmax(scores /
 // T) masses and the draw as `token`, on the device and in the pinned mirror;

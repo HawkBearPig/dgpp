@@ -113,13 +113,12 @@ void Inkling2AttentionLayer::enqueue(const Inkling2AttnResident& w, const uint16
   const int H = hidden_;
   const int Q = lh_ * kInk2HeadDim;
   const int kv_cols = static_cast<int>(w.kv_rows);
-  const auto project = [&](const uint16_t* x, const uint16_t* weight, uint16_t* dst, int n) {
-    g_.gemm->matmul(x, weight, dst, tokens, n, H, DType::BF16, GemmOut::BF16, static_cast<size_t>(H), g_.ws,
-                    g_.ws_bytes, stream);
-  };
-  project(xq, w.q_side, q_side_, static_cast<int>(q_side_rows_));
-  project(xk, w.k, k_, kv_cols);
-  project(xv, w.v, v_, kv_cols);
+  // The query side, the keys and the values in one launch where the rows
+  // allow it (a decode pass over the packed matrices): each is its own
+  // product either way.
+  const GemmProduct qkv[3] = {GemmProduct{xq, w.q_side, q_side_, static_cast<int>(q_side_rows_)},
+                              GemmProduct{xk, w.k, k_, kv_cols}, GemmProduct{xv, w.v, v_, kv_cols}};
+  g_.gemm->matmul_group(qkv, 3, tokens, H, GemmOut::BF16, static_cast<size_t>(H), g_.ws, g_.ws_bytes, stream);
 
   Ink2QueryArgs qa;
   qa.q_side = q_side_;

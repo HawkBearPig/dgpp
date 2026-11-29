@@ -530,6 +530,116 @@ DGPP_TEST(shared_prefill_inkling2) {
         },
         cfg.vocab_size, 1, true, false, false);
 }
+// Inkling 2's readers share the routed experts' launches whatever their sizes
+// and keep the projection forms of their own row counts while they are short.
+// So a prompt of up to 128 tokens read in beside others is the prompt read in
+// alone, bit for bit, at its first logits and through the decode steps that
+// read the state it left: short prompts together, and short ones beside a
+// long one. Two prompts past 128 tokens share their projections' launches as
+// well, whose reductions follow the launch's row count (a chunk's shape, as
+// for one prompt read in larger or smaller chunks): there the walk owes
+// isolation, each prompt's result standing whatever its neighbour holds, and
+// a short prompt beside them is still the prompt alone.
+DGPP_TEST(shared_inkling2_group_is_each_prompt_alone) {
+  const std::string dir = "shared_inkling2_fixture";
+  ink2fx::write_fixture(dir);
+  const auto cfg = ink2fx::with_test_loop(ink2fx::tiny_config());
+  using Outputs = Inkling2Model::Outputs;
+  int failed = 0;
+  const auto differs = [](const Outputs& got, const Outputs& want, bool native, int rows, const char* what) {
+    require(got.logits.size() == want.logits.size() && !want.logits.empty(), "output shape");
+    size_t changed = 0;
+    float worst = 0.f;
+    for (size_t j = 0; j < want.logits.size(); ++j) {
+      changed += std::memcmp(&got.logits[j], &want.logits[j], sizeof(float)) != 0;
+      worst = std::max(worst, std::fabs(got.logits[j] - want.logits[j]));
+    }
+    if (changed)
+      std::printf("  native=%d, the %d-token prompt, %s: %zu of %zu logits differ, by at most %.3g\n", native ? 1 : 0, rows,
+                  what, changed, want.logits.size(), worst);
+    return changed ? 1 : 0;
+  };
+  // Every prompt's cursor through one shared walk; each prompt's first logits.
+  const auto read_in = [](Inkling2Model& model, const std::vector<std::vector<int64_t>>& prompts) {
+    std::vector<Inkling2Model::PrefillCursor> held;
+    held.reserve(prompts.size());
+    for (size_t i = 0; i < prompts.size(); ++i)
+      held.push_back(model.session_prefill_begin(static_cast<int>(i), prompts[i], 768, 256));
+    std::vector<Inkling2Model::PrefillCursor*> cursors;
+    std::vector<int64_t> budgets;
+    for (auto& cursor : held) {
+      cursors.push_back(&cursor);
+      budgets.push_back(256);
+    }
+    const auto done = model.session_prefill_advance_group(cursors, budgets);
+    for (const bool d : done) require(d, "a group member did not finish in its one walk");
+    std::vector<Outputs> out;
+    for (auto& cursor : held) out.push_back(std::move(cursor.output));
+    return out;
+  };
+  const auto top = [](const Outputs& o) { return static_cast<int64_t>(std::max_element(o.logits.begin(), o.logits.end()) - o.logits.begin()); };
+  const std::vector<std::vector<int>> shapes = {{35, 38, 39, 55}, {3, 129, 17, 60}, {2, 3, 15, 16}, {130, 140, 5}};
+  for (const bool native : {false, true}) {
+    const auto make = [&] {
+      // Serving logits: a read-in projects its last row alone, as the served engine does.
+      return std::make_unique<Inkling2Model>(cfg, dir, 512, 4096, LoaderResidency::Resident, nullptr, 0, 1, 4, false, 16,
+                                             LatentFormat::kBf16, true, native);
+    };
+    for (const auto& shape : shapes) {
+      auto model = make();
+      auto reference = make();
+      std::vector<std::vector<int64_t>> prompts;
+      int long_ones = 0;
+      for (size_t i = 0; i < shape.size(); ++i) {
+        prompts.push_back(tokens(shape[i], cfg.vocab_size, 3 + 7 * static_cast<int>(i)));
+        long_ones += shape[i] > 128;
+      }
+      const auto together = read_in(*model, prompts);
+      const int before = failed;
+      for (size_t i = 0; i < shape.size(); ++i) {
+        // Long prompts that share a launch are held to isolation below.
+        if (long_ones >= 2 && shape[i] > 128) continue;
+        const auto alone = reference->session_prefill(0, prompts[i]);
+        failed += differs(together[i], alone, native, shape[i], "the read-in's logits");
+        int64_t feed = top(alone);
+        for (int step = 0; step < 4; ++step) {
+          const auto want = reference->session_step(0, feed);
+          failed += differs(model->session_step(static_cast<int>(i), feed), want, native, shape[i], "a decode step after it");
+          feed = top(want);
+        }
+        reference->session_close(0);
+      }
+      std::printf("[ %s ] native=%d: %zu prompts read in together against each prompt alone\n",
+                  failed == before ? " OK " : "FAIL", native ? 1 : 0, shape.size());
+      if (long_ones < 2) continue;
+      // The same walk with its first long prompt replaced: the others' results stand.
+      auto other = make();
+      auto changed = prompts;
+      for (size_t i = 0; i < shape.size(); ++i)
+        if (shape[i] > 128) {
+          changed[i] = tokens(shape[i], cfg.vocab_size, 211);
+          break;
+        }
+      const auto beside = read_in(*other, changed);
+      const int isolated = failed;
+      for (size_t i = 0; i < shape.size(); ++i) {
+        if (changed[i] != prompts[i]) continue;
+        failed += differs(beside[i], together[i], native, shape[i], "the read-in's logits beside a different neighbour");
+        if (shape[i] <= 128) continue;  // a short prompt's slot has stepped above, against the prompt alone
+        int64_t feed = top(together[i]);
+        for (int step = 0; step < 4; ++step) {
+          const auto want = model->session_step(static_cast<int>(i), feed);
+          failed += differs(other->session_step(static_cast<int>(i), feed), want, native, shape[i],
+                            "a decode step beside a different neighbour");
+          feed = top(want);
+        }
+      }
+      std::printf("[ %s ] native=%d: long prompts sharing a launch do not read each other\n",
+                  failed == isolated ? " OK " : "FAIL", native ? 1 : 0);
+    }
+  }
+  require(failed == 0, "a prompt read in beside others depends on its neighbours");
+}
 template <class Factory>
 void check_short_reader_recipe(Factory make, int vocab, const char* label) {
   struct RestoreResidency {

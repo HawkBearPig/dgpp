@@ -47,6 +47,41 @@ DFlash2Config inkling2_draft_config(const Inkling2Config& c) {
   return o;
 }
 
+DFlash2Config inkling2_dflash2_config(const Inkling2Config& cfg) {
+  if (!cfg.dflash2.on()) throw std::logic_error("inkling2_dflash2_config: no DFlash2 draft checkpoint is set");
+  return DFlash2Config::from_json_file(cfg.dflash2.dir + "/config.json");
+}
+
+void inkling2_use_dflash2(Inkling2Config& cfg, const std::string& dir, bool weights_fp8) {
+  const auto refuse = [&](const std::string& why) {
+    throw std::invalid_argument("engine.dflash_model " + dir + ": " + why);
+  };
+  DFlash2Config d;
+  try {
+    const std::string arch = drafter_architecture(dir);
+    if (arch != "DFlash2DraftModel")
+      refuse("the Inkling 2 family runs a DFlash2DraftModel checkpoint (got '" + arch + "')");
+    d = DFlash2Config::from_json_file(dir + "/config.json");
+    // The taps name visits and the visit count names the final-norm output.
+    // The draft's token tables store the padded vocabulary.
+    d.validate_against(DFlash2TargetShape{cfg.hidden_size, cfg.padded_vocab_size, cfg.num_visits() + 1,
+                                          cfg.max_position_embeddings});
+  } catch (const std::invalid_argument&) {
+    throw;
+  } catch (const std::exception& e) {
+    refuse(e.what());
+  }
+  // The embedding the engine keeps holds the rows the head reads.
+  if (d.mask_token_id >= cfg.vocab_size) refuse("dflash_config.mask_token_id is outside the served vocabulary");
+  if (d.logit_softcap != cfg.final_logit_softcapping)
+    refuse("dflash_config.final_logit_softcapping differs from the target's final_logit_softcapping");
+  cfg.dflash2.dir = dir;
+  cfg.dflash2.weights_fp8 = weights_fp8;
+  cfg.dflash2.num_hidden_layers = d.num_hidden_layers;
+  cfg.dflash2.num_key_value_heads = d.num_key_value_heads;
+  cfg.dflash2.block_size = d.block_size;
+}
+
 namespace {
 
 using Tensors = std::unordered_map<std::string, const TensorInfo*>;

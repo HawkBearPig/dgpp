@@ -95,9 +95,10 @@ recipe each rank quantizes its own slice of the expert activation.
 
 **Memory.** The weights take about 18 GiB on one node as the templates load
 them, with the attention matrices in BF16 beside their 12-bit form. The draft
-model adds 0.7 GiB and the vision tower 0.9 GiB with its workspace. The key
-and value cache holds one BF16 plane per visit and one per draft layer, which
-is 204 KiB per token on one node, 102 on two and 51 on four per rank. The
+model adds 0.9 GiB with its head screen and scratch, and the vision tower 0.9
+GiB with its workspace. The key and value cache holds one BF16 plane per
+visit and one per draft layer, which is 212 KiB per token on one node, 106 on
+two and 53 on four per rank. The
 templates size the cache at 393,216, 786,432 and 1,572,864 tokens. Only the
 four-node template seats a request at the model's position limit.
 
@@ -148,49 +149,82 @@ checkpoint's own `chat_template.jinja`.
 
 ## The draft model
 
-The release bundles a three-layer draft model for speculative decoding, and
-the templates run it (`engine.mtp`). After every step it proposes the next
-seven tokens in one pass. The next step verifies some of them in the same
-pass as the token the model just chose, and commits every proposal that is
-the model's own choice. The output is therefore the model's. The draft only
-changes how many tokens a step yields.
+The templates decode with a draft model: a DFlash2 draft trained for this
+release, `incoai/Inkling-2-Mini-DFlash2` (`engine.dflash_model`, five layers,
+990 MB). After every step it proposes the next seven tokens in one pass. The
+next step verifies some of them in the same pass as the token the model just
+chose, and commits every proposal that is the model's own choice. The output
+is therefore the model's. The draft only changes how many tokens a step
+yields.
 
 **What it reads.** The draft keeps four states of every committed token: the
-block state at the entry of visits 5, 23 and 41, and the final output. Each
-draft layer mixes them with its own weights into keys and values, which live
-in one cache plane per draft layer beside the model's 48. A prefix-cache
-snapshot and a rolled-back row cover them like the model's own planes.
+block state at the entry of visits 5, 23 and 41, and the final output
+(`target_layer_ids` 5, 23, 41 and 48 in its configuration). Its own feature
+matrix mixes them into keys and values, which live in one cache plane per
+draft layer beside the model's 48. A prefix-cache snapshot and a rolled-back
+row cover them like the model's own planes. The model's passes are the same
+with or without the draft.
 
 **A block.** The draft runs eight rows at the next eight positions: the
-newest token, then seven copies of a learned mask row. Every row attends over
-the block and the context, and two of the three layers only over the last
-1,024 positions. Each mask row predicts the token at its own position. A
-recurrent head then corrects the predictions one after another: each step
-reads the proposal before it and biases the logits of the whole vocabulary.
-The arithmetic follows the released kernels, with FP32 inside and BF16 where
-they round.
+newest token, then seven mask rows. Every row attends over the block and the
+last 2,048 positions of context. Each mask row scores the vocabulary through
+the model's own head and keeps sixteen candidates. A selector then walks the
+seven positions in order and corrects each position's candidates by the
+token chosen before it. The block's inputs pass through the model's embedding
+norm, and the model's logit cap of 30 applies after the selector's
+correction, both as the draft's configuration states.
 
 **How many proposals a step verifies.** Every verify row reads its own
-experts, so a row costs real time: about 3.9 ms on one node, 2.2 on two and
+experts, so a row costs real time: about 3.7 ms on one node, 2.3 on two and
 1.4 on four. The engine verifies a proposal only while it is worth its row
-(`engine.mtp_schedule`), and none at all when the first is not. The draft has
-no confidence output, so the engine estimates each proposal's chance of
-acceptance from the probability the draft gave it. That probability
-overstates acceptance, and a two-parameter fit measured on the release
-corrects it. Code is accepted far more often than prose, and the schedule
-follows: it verifies about four proposals a step on code and about one on
-prose. The recurrent head uses the same estimate to stop early: once no later
-proposal could be verified, it skips its remaining steps.
+(`engine.mtp_schedule`), and none at all when the first is not. The selector
+gives each proposal a probability among its sixteen candidates, and the
+chance that a run of proposals survives is their product. Counting and code
+are accepted far more often than prose, and the schedule follows.
 
-**Several requests in one pass.** With the draft on, the verify rows of
-several requests share a pass. The templates keep the attention matrices in
-BF16 beside their 12-bit form (`engine.bf16_weights` set to `bf12+bf16`), so
-a pass of more than eight rows reads each matrix once. The vocabulary head
-is read once in its 12-bit form for up to 32 rows.
+**What the draft itself costs.** The draft's head is the model's vocabulary
+head. `engine.draft_head` set to `screen` finds each row's candidates
+through a small approximate copy and scores only those with the served
+weights. `engine.dflash_weights` set to `fp8` converts the draft's block
+matrices at load. The templates set both. Neither changes what the model
+commits, because the verify reads the full head and the model's own weights.
 
-**The shared head screen.** `engine.draft_head` set to `screen` has no effect
-on this model. The recurrent head moves tokens that a shortlist taken from
-the uncorrected logits leaves out, so the draft reads the exact head.
+**Several requests in one pass.** The verify rows of several requests share
+a pass, and the batch takes one depth for all of them. The templates keep
+the attention matrices in BF16 beside their 12-bit form
+(`engine.bf16_weights` set to `bf12+bf16`), so a pass of more than eight
+rows reads each matrix once. The vocabulary head is read once in its 12-bit
+form for up to 32 rows.
+
+**Several nodes.** Every rank loads its slice of the draft, so the draft
+checkpoint has to be in the Hugging Face cache of every node. The draft's
+layers split across ranks like the model's, and its passes are recorded
+with the step at every world.
+
+### The bundled draft
+
+The release also bundles a three-layer draft of its own, and `engine.mtp`
+with `mtp_depth` 7 in place of `dflash_model` serves it. It reads the same
+four states and proposes seven tokens the same way, and a recurrent head
+corrects its predictions one after another over the whole vocabulary. It
+needs no second checkpoint. It commits fewer tokens a pass: 3.5 against 4.9
+on forty chat prompts of eight kinds, and 2.2 against 4.2 on their prose.
+
+The bundled draft has no confidence output, so the engine estimates each
+proposal's chance of acceptance from the probability the draft gave it,
+through a two-parameter fit measured on the release. Its recurrent head
+stops early once no later proposal could be verified. `draft_head` set to
+`screen` has no effect on it, because the recurrent head moves tokens that
+a shortlist would leave out. The loop guidance template runs this draft.
+
+One of the bundled draft's layers attends over the whole context, where the
+DFlash2 draft reads the last 2,048 positions. On an answer that leans on
+text 32K to 64K tokens back the bundled draft therefore proposes better:
+the same long-context probe decodes 70.0 tok/s with it on one node at 32K
+and 57.1 with the DFlash2 draft. Short prompts and contexts of 256K and
+more go the other way, because the bundled draft's whole-context layer
+grows with the context. A deployment that mostly answers from long
+documents can serve the bundled draft.
 
 ## Loop guidance
 

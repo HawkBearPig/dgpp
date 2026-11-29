@@ -69,6 +69,12 @@ struct DFlash2Host {
   std::function<Plane(int l)> plane = nullptr;
   std::function<int64_t(int req)> session_position = nullptr;  // the committed end (-1: closed)
   const uint16_t* embed = nullptr;                 // the target's embedding table
+  // A target that normalizes its embeddings before the first layer (Inkling
+  // 2): the weight [hidden] and epsilon of that norm. A DFlash2 block's rows
+  // are the target's input rows, so they take the same norm. Null: the table's
+  // rows as they are.
+  const uint16_t* embed_norm = nullptr;
+  float embed_norm_eps = 1e-6f;
   // The drafter's block GEMMs on the target's gemm object (the row
   // envelope is the family's configure call).
   CublasLtGemm* gemm = nullptr;
@@ -170,9 +176,12 @@ class DFlash2Drafter {
   const int32_t* drafts_host(int req) const;
   const int32_t* candidates_host(int req) const;
   const float* confidence() const { return df_conf_; }
-  // Inkling 2: the acceptance estimate's fit over a proposal's softmax mass
-  // among its step's candidates (kernels/inkling2_draft.hpp). A calibration
-  // run sets the identity (0, 1) before any capture to record the raw logit.
+  // The acceptance estimate's fit over a proposal's softmax mass among its
+  // step's candidates: confidence = bias + slope * logit(mass). Inkling 2's
+  // bundled draft starts from its measured fit (kernels/inkling2_draft.hpp),
+  // a DFlash2 selector from the identity until its host sets one. A
+  // calibration run sets the identity (0, 1) before any capture to record
+  // the raw logit.
   void set_confidence_fit(float bias, float slope) { conf_fit_ = Ink2DraftConfidenceFit{bias, slope}; }
   // Inkling 2: the recurrent head's stop floors, one pinned cell per request
   // (null for another backbone). A pass reads the cell of its first request
@@ -273,7 +282,7 @@ class DFlash2Drafter {
   int32_t* df_tok_h_ = nullptr;     // pinned readback
   int64_t* df_io64_h_ = nullptr;    // pinned staging: [2][df_batch_ * QR]
   float* df_conf_ = nullptr;        // [max_requests][drafts]
-  Ink2DraftConfidenceFit conf_fit_;  // the Inkling 2 estimate's calibration
+  Ink2DraftConfidenceFit conf_fit_;  // the acceptance estimate's calibration
   // Inkling 2: the tapped states of a target run, and the recurrent head.
   uint16_t* df_taps_ = nullptr;     // [taps][max_tokens, H]
   uint16_t* df_frnn_ = nullptr;     // [df_batch_, H] each slot's context feature

@@ -524,7 +524,8 @@ __global__ void selector_kernel(
     int32_t* __restrict__ tokens, int steps, int k, int rank, const int64_t* __restrict__ pos,
     const SampleSpec* __restrict__ spec, DraftProposal* __restrict__ proposal,
     DraftProposal* __restrict__ proposal_host, float* __restrict__ conf, int step_offset,
-    int64_t* __restrict__ next_anchor, int32_t* __restrict__ record_ids, int position_offset) {
+    int64_t* __restrict__ next_anchor, int32_t* __restrict__ record_ids, int position_offset,
+    float unary_softcap, float score_softcap, float conf_bias, float conf_slope) {
   dgpp_pdl_wait();
   extern __shared__ float sm[];
   const int32_t anchor = anchor_tok ? static_cast<int32_t>(*anchor_tok) : 0;
@@ -556,7 +557,14 @@ __global__ void selector_kernel(
       const int p = e / k, c = e % k;
       float dot = 0.0f;
       for (int r = 0; r < rank; ++r) dot += pred[p * rank + r] * h[r] * succ[c * rank + r];
-      sc[e] = unary[static_cast<int64_t>(l) * k + c] + dot;  // the candidate's logit (vLLM _score_edges)
+      // The candidate's logit (vLLM _score_edges). A capped target head
+      // (cap * tanh(x / cap)) caps the candidate's own logit before the
+      // correction, or the corrected score, as the checkpoint names it.
+      float u = unary[static_cast<int64_t>(l) * k + c];
+      if (unary_softcap > 0.0f) u = unary_softcap * tanhf(u / unary_softcap);
+      float score = u + dot;
+      if (score_softcap > 0.0f) score = score_softcap * tanhf(score / score_softcap);
+      sc[e] = score;
     }
     __syncthreads();
     if (tid == 0) {
@@ -656,7 +664,9 @@ __global__ void selector_kernel(
           q = __fdiv_rn(1.0f, d);
         }
         q = fminf(fmaxf(q, 1e-6f), 1.0f - 1e-6f);
-        conf[l] = fminf(fmaxf(logf(q / (1.0f - q)), -30.0f), 30.0f);
+        // The host's calibration of that logit against measured acceptance
+        // (bias 0 and slope 1: the logit itself).
+        conf[l] = fminf(fmaxf(conf_bias + conf_slope * logf(q / (1.0f - q)), -30.0f), 30.0f);
       }
       tokens[l] = lid[best];
       if (next_anchor != nullptr) *next_anchor = lid[best];
@@ -959,7 +969,8 @@ void dflash2_selector_walk(const int32_t* ids, const float* unary, const float* 
                            const uint16_t* pred_cb, const uint16_t* succ_cb, const int64_t* anchor,
                            int32_t* tokens, int steps, int k, int rank, cudaStream_t stream,
                            const int64_t* pos, const SampleSpec* spec, DraftProposal* proposal,
-                           DraftProposal* proposal_host, float* conf) {
+                           DraftProposal* proposal_host, float* conf, float unary_softcap,
+                           float score_softcap, float conf_bias, float conf_slope) {
   if (steps <= 0) return;
   if (k < 2 || rank <= 0 || anchor == nullptr) throw std::invalid_argument("dflash2_selector_walk: k/rank/anchor");
   if (spec != nullptr && k > kSampleProposalMax)
@@ -971,7 +982,8 @@ void dflash2_selector_walk(const int32_t* ids, const float* unary, const float* 
     throw std::invalid_argument("dflash2_selector_walk: shared memory over the static limit");
   selector_kernel<<<1, 256, smem, stream>>>(ids, unary, hidden, pred_cb, succ_cb, anchor, tokens,
                                             steps, k, rank, pos, spec, proposal, proposal_host,
-                                            conf, 0, nullptr, nullptr, 0);
+                                            conf, 0, nullptr, nullptr, 0, unary_softcap, score_softcap,
+                                            conf_bias, conf_slope);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
@@ -986,7 +998,7 @@ void dflash2_sample_candidates(const int32_t* ids, const float* scores, int k, i
   // rank=0 is a unary-only walk: no codebook reads or transition term.
   selector_kernel<<<1, 256, static_cast<size_t>(k * k + k) * 4, stream>>>(
       ids, scores, nullptr, nullptr, nullptr, nullptr, token, 1, k, 0, pos, spec, proposal,
-      proposal_host, nullptr, step, next_anchor, record_ids, position_offset);
+      proposal_host, nullptr, step, next_anchor, record_ids, position_offset, 0.0f, 0.0f, 0.0f, 1.0f);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
