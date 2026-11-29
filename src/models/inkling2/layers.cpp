@@ -23,6 +23,23 @@ T* dev_alloc(size_t n) {
 
 int max_extent_of(const Inkling2Config& cfg) { return std::max(cfg.rel_extent, cfg.sliding_window_size); }
 
+// A decode pass's MXFP8 expert product. The loader stores these experts on a
+// scale grid of one row by 32 codes (loader.cpp), which is the grid the
+// register form reads, and keeps the checkpoint's exponent bytes beside the
+// F32 scales: bind() puts them in the views' fp8_exponents, where the
+// register form reads them. A shape it declines takes the tile kernel on
+// the F32 scales. Both are the same chain per output element.
+void decode_fp8(const uint16_t* act, size_t act_stride, const MoeSegment* segs, int segments, int rows,
+                const MoeExpertView* views, int which, float* out, size_t out_stride, int n, int k, cudaStream_t stream,
+                const int32_t* act_rows) {
+  if (moe_grouped_mma_fp8_reg_accepts(act, act_stride, rows, k))
+    launch_moe_grouped_mma_fp8_reg_f32(act, act_stride, segs, segments, rows, views, which, out, out_stride, n, k, stream,
+                                       act_rows);
+  else
+    launch_moe_grouped_mma_f32(act, act_stride, segs, segments, rows, 0, views, which, out, out_stride, n, k, stream,
+                               act_rows);
+}
+
 }  // namespace
 
 // ---- Inkling2AttentionLayer ------------------------------------------------------
@@ -235,7 +252,7 @@ void Inkling2AttentionLayer::enqueue(const Inkling2AttnResident& w, const uint16
   aa.l_ws = l_ws_;
   aa.c_ws = c_ws_;
   ink2_attn_partial(aa, stream);
-  ink2_attn_combine(m_ws_, l_ws_, c_ws_, gate, q_side_rows_, tokens, n_split, lh_, o_, stream);
+  ink2_attn_combine(m_ws_, l_ws_, c_ws_, gate, q_side_rows_, rows.pos, aa.window, tokens, n_split, lh_, o_, stream);
   g_.gemm->matmul(o_, w.o_proj, out, tokens, H, Q, DType::BF16, GemmOut::BF16, static_cast<size_t>(Q), g_.ws,
                   g_.ws_bytes, stream);
 }
@@ -349,13 +366,14 @@ void Inkling2MoeLayer::bind(int layer, const Inkling2MoeResident& w, cudaStream_
   if (layer < 0 || layer >= cfg_.num_hidden_layers) throw std::invalid_argument("Inkling2MoeLayer: layer");
   if (resident_ && bound_[static_cast<size_t>(layer)]) return;
   const size_t entries = static_cast<size_t>(experts_) * 3;
-  if ((w.mxfp8 ? w.fp8.size() : w.fp4.size()) != entries)
+  if ((w.mxfp8 ? w.fp8.size() : w.fp4.size()) != entries || (w.mxfp8 && w.fp8_exponents.size() != entries))
     throw std::invalid_argument("Inkling2MoeLayer: expert table geometry");
   if (w.local_inter != inter_) throw std::invalid_argument("Inkling2MoeLayer: the expert slice changed");
   std::vector<MoeExpertView> table(entries);
   for (size_t i = 0; i < entries; ++i) {
     if (i % 3 == 1) continue;  // gate and up are one interleaved matrix at entry 0
     table[i] = w.mxfp8 ? MoeExpertView::of(w.fp8[i]) : MoeExpertView::of(w.fp4[i]);
+    if (w.mxfp8) table[i].fp8_exponents = w.fp8_exponents[i];  // the decode register form's scales
   }
   DGPP_CUDA_OK(cudaMemcpyAsync(views_ + static_cast<size_t>(layer) * entries, table.data(),
                                entries * sizeof(MoeExpertView), cudaMemcpyHostToDevice, stream));
@@ -375,14 +393,18 @@ void Inkling2MoeLayer::enqueue(int layer, const Inkling2MoeResident& w, const ui
   const MoeExpertView* views = views_ + static_cast<size_t>(layer) * E * 3;
   launch_moe_router(x, w.router, w.router_bias, ids_, weights_, scores_, biased_, router_cfg_, tokens, stream,
                     counters_);
-  launch_moe_segment(ids_, tokens, K, E, rows_, slot_row_, segs_, stream, positions);
-  ink2_slot_rows(slot_row_, routed, row_slot_, stream);
+  // A short batch touches at most tokens x top_k experts: the launches below
+  // schedule those from the compact list.
   const int segments = std::min(E, routed);
-  const MoeSegment* segs = segs_;
-  if (segments < E) {
-    // A short batch touches at most tokens x top_k experts: schedule those.
-    minimax_compact_segments(segs_, compact_, E, segments, stream);
-    segs = compact_;
+  const MoeSegment* segs = segments < E ? compact_ : segs_;
+  if (ink2_route_tables_shape(tokens, K, E)) {
+    // A decode pass: every route table in one launch.
+    ink2_route_tables(ids_, tokens, K, E, positions, rows_, slot_row_, row_slot_, segs_,
+                      segments < E ? compact_ : nullptr, segments, stream);
+  } else {
+    launch_moe_segment(ids_, tokens, K, E, rows_, slot_row_, segs_, stream, positions);
+    ink2_slot_rows(slot_row_, routed, row_slot_, stream);
+    if (segments < E) minimax_compact_segments(segs_, compact_, E, segments, stream);
   }
   const int tile_rows = tokens <= 4 ? 16 : 64;
   // Every form below is one recipe. An expert's gate / up and down outputs
@@ -405,26 +427,29 @@ void Inkling2MoeLayer::enqueue(int layer, const Inkling2MoeResident& w, const ui
       x_in = x_inner_;
     }
     if (w.mxfp8)
-      launch_moe_grouped_mma_f32(x_in, H, segs, segments, tokens, 0, views, 0, gate_up_, 2 * I, 2 * I, H, stream,
-                                 rows_);
+      decode_fp8(x_in, H, segs, segments, tokens, views, 0, gate_up_, 2 * I, 2 * I, H, stream, rows_);
     else
       launch_moe_grouped_mma_fp4_f32(x_in, H, segs, segments, tokens, 0, views, 0, gate_up_, 2 * I, 2 * I, H, stream,
                                      rows_, kFp4Group, tile_rows);
-    ink2_swiglu(gate_up_, 2 * I, routed, I, x_scale, rows_, weights_, row_slot_, cfg_.mlp_gate_softcap,
-                cfg_.mlp_up_softcap, act_, I, stream);
     const uint16_t* act_in = act_;
     const float* slot_scale = ones_;
-    if (native_) {
-      if (w.mxfp8) {
-        ink2_requantize_mxfp8(act_, I, routed, I, act_inner_, I, stream);
-      } else {
+    if (native_ && w.mxfp8) {
+      // The MXFP8 experts carry no row scale: the activation and its
+      // quantization in one launch.
+      ink2_swiglu_requantize_mxfp8(gate_up_, 2 * I, routed, I, weights_, row_slot_, cfg_.mlp_gate_softcap,
+                                   cfg_.mlp_up_softcap, nullptr, I, act_inner_, I, stream);
+      act_in = act_inner_;
+    } else {
+      ink2_swiglu(gate_up_, 2 * I, routed, I, x_scale, rows_, weights_, row_slot_, cfg_.mlp_gate_softcap,
+                  cfg_.mlp_up_softcap, act_, I, stream);
+      if (native_) {
         ink2_quantize_nvfp4(act_, I, routed, I, act_inner_, I, act_outer_, row_slot_, stream);
         slot_scale = act_outer_;
+        act_in = act_inner_;
       }
-      act_in = act_inner_;
     }
     if (w.mxfp8)
-      launch_moe_grouped_mma_f32(act_in, I, segs, segments, tokens, 0, views, 2, down_, H, H, I, stream, nullptr);
+      decode_fp8(act_in, I, segs, segments, tokens, views, 2, down_, H, H, I, stream, nullptr);
     else
       launch_moe_grouped_mma_fp4_f32(act_in, I, segs, segments, tokens, 0, views, 2, down_, H, H, I, stream, nullptr,
                                      kFp4Group, tile_rows);

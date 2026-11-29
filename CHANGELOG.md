@@ -5,6 +5,58 @@ project procedures and design guidance live in `docs/`.
 
 ## Unreleased
 
+- **Inkling 2 Mini decode, kernel by kernel.** A pass of eight rows ran
+  about 1,500 kernels, and a per-class account of the pass showed which of
+  them held memory round trips in series or asked memory for less than a
+  line at a time. Every change below is bit for bit the kernel it replaces,
+  and the forty one-request answers of the eight-kind chat set are the
+  same text.
+  - *Routed experts.* The NVFP4 register kernel asked memory for half a
+    128-byte line of eight rows an instruction. The memory system serves a
+    request per instruction and line, so half lines stream 207 GB/s where
+    whole lines stream 222. The two lane groups of a row pair now load one
+    row's line together: a pair of launches on thirty experts at eight rows
+    takes 616 us where it took 660. A launch of 17 to 32 rows runs a 32-row
+    tile and copies only the activation slabs its segment reaches. The MXFP8
+    experts have the same register form, and it reads the checkpoint's
+    exponent byte per 32 codes where the tile kernel reads a float (1,187 to
+    1,002 us a pair at eight rows). The bytes are resident beside the float
+    scales, 127 MB on one node, and the resident image's format is 2.
+  - *The expert stage's bookkeeping.* The quantizers' rounding helper
+    compiled to divergent branches and kept its candidates in local memory.
+    As selects on registers the NVFP4 quantizer takes 3.7 us where it took
+    7.5 and the MXFP8 requantizer 2.3 where it took 25.6. The five launches
+    that built the route tables are one (2.7 us where they took 9.7), and
+    the ordered accumulation loads a token's eight expert values first.
+  - *Attention.* The partial kernel brings a tile's keys and values as one
+    flight of `cp.async`, the finish kernels issue their loads together, the
+    query finish and the relative bias share a launch, and the combine forms
+    each split's weight once a block: 50 us a visit where the four launches
+    took 71.
+  - *The loop's controllers and mixes.* The rank projection and the gains
+    of a looped visit have kernels of their own that bring whole lines by
+    `cp.async`, the mix reads its sources once through shared memory, and
+    the destination and message mixes share a launch: a looped visit's
+    eleven small launches take 64 us where they took 132.
+  - *The draft.* The selector runs one block a request and step for every
+    request of a pass (35 us where four requests took 710), and the head
+    screen multiplies its 8-bit codes on the integer tensor cores.
+  - *Above eight rows.* The dense projections left the 12-bit packed form
+    at nine rows and read BF16 at about 177 GB/s. The packed tensor-core
+    form stages its activations by `cp.async` one window ahead, runs four
+    warps a block from 17 rows and takes the query, key and value
+    projections of a visit in one launch: 215 us a visit at 24 rows where
+    the four launches took 312. The controllers' rank projections share a
+    launch with a ring of windows in flight (49 us a looped visit where
+    they took 189), the staged mix serves up to 32 rows, and the batched
+    router stages its chunks by `cp.async` (16 us where it took 31).
+  - *The cold prompt.* The ring store decided for every element whether its
+    row stores, though only the last 16 rows of a run do. It decides once a
+    row from 129 rows up: 14 us a launch of 4,096 rows where it took 194.
+  The templates' schedule constants are the pass times measured on the new
+  kernels (a pass that verifies nothing and one that verifies the block:
+  28.5 and 50.5 ms on one node, 18.1 and 31.5 on two, 13.0 and 21.0 on four).
+
 - **A DFlash2 draft model for Inkling 2 Mini** (`engine.dflash_model` with
   `mtp: false`, for example `incoai/Inkling-2-Mini-DFlash2`). The release's
   bundled draft commits 3.5 tokens a pass on a set of forty chat prompts of

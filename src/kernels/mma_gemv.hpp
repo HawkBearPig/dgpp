@@ -132,6 +132,27 @@ bool launch_mma_gemv_bf12_f32(const uint16_t* act, size_t act_stride, const Bf12
 bool launch_mma_gemv_bf12_bf16(const uint16_t* act, size_t act_stride, const Bf12Matrix& w, uint16_t* out, int m,
                                int n, int k, size_t out_stride, cudaStream_t stream, void* ws = nullptr,
                                size_t ws_bytes = 0);
+// The packed tensor-core form for mid-size matrices at 9 to 32 rows, up to
+// four products of the same m and k in one launch (the query side, the keys
+// and the values of an attention visit): the next window's activations
+// travel by cp.async while a window is multiplied, four warps a block,
+// blocks [B_i, B_{i+1}) running product i. Every output is bitwise the BF16
+// tensor-core launch's without a workspace (and so launch_mma_gemv_bf12_*'s).
+// out is dense [m][n] (bf16 or f32 by out_f32). k: whole 1,024 super-blocks,
+// then no tail, one full 256-column step or two (2304, 3072, 4608, 1536).
+// _accepts is the contract; _pays is where the form is faster than the BF16
+// launch: 8 MB of packed bytes a launch (a launch of a few blocks is not: a
+// lone block needs about 2.2 us a window for its decode).
+struct MmaBf12Problem {
+  const uint16_t* act = nullptr;
+  Bf12Matrix w;
+  void* out = nullptr;
+};
+constexpr int kMmaBf12MaxProblems = 4;
+bool mma_gemv_bf12_multi_accepts(const Bf12Matrix& w, const void* act, size_t act_stride, int m);
+bool mma_gemv_bf12_multi_pays(size_t packed_bytes);
+void launch_mma_gemv_bf12_multi(const MmaBf12Problem* problems, int count, bool out_f32, size_t act_stride, int m,
+                                int k, cudaStream_t stream);
 // Two fp8 projections in one decode launch (2026-10-20): the same k, the
 // first segment's width and split for both (pair_ok checks the second
 // would take the same split alone and that each n fills whole blocks), each

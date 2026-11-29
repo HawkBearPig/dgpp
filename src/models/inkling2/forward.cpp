@@ -309,6 +309,12 @@ void Inkling2Model::init_drafter(const std::string& checkpoint_dir, int tp_rank,
     draft_gemm_.matmul(hidden, globals_.unembed, out, rows, lm_vocab_count_, H, DType::BF16, GemmOut::F32,
                        static_cast<size_t>(H), gemm_ws_, gemm_ws_bytes_, stream_);
   };
+  // A DFlash2 draft's selector reads each row's top-K only: with the screen
+  // on, the candidate blocks go straight to it and no head row is written.
+  host.head_topk = [this](const uint16_t* hidden, int rows, int k, int32_t* ids, float* scores) {
+    return cfg_.dflash2.on() && draft_head_.topk(draft_head_matrix(), hidden, static_cast<size_t>(cfg_.hidden_size),
+                                                 rows, k, ids, scores, stream_);
+  };
   host.store_step_feature = [this](const uint16_t* rows, int count, const int32_t* d_req, const int64_t* d_pos) {
     ink2_ring_store(rows, cfg_.hidden_size, 0, ring_, static_cast<int64_t>(kInk2RingSlots) * ring_slot_stride_,
                     ring_slot_stride_, ring_draft_offset_, d_req, d_pos, count, cfg_.hidden_size, stream_);
@@ -592,6 +598,7 @@ void Inkling2Model::fold(uint16_t* buf, int T, int width, bool capture) {
 // eight. Prefill rows keep cuBLASLt's algorithm.
 void Inkling2Model::decode_gemm(bool decode) {
   gemm_.set_bf12_wide(decode);
+  gemm_.set_bf12_mma_multi(decode);
   gemm_.set_decode_mma(decode && !Bf12Companions::packed_only(), kBf12MaxRows + 1, 0);
 }
 
@@ -625,12 +632,17 @@ void Inkling2Model::groups(const Walk& w, Fn&& fn) const {
 // blends): four launches for a visit's three attention streams instead of
 // twelve, every row what its own blend computes. A longer run goes stream by
 // stream.
+//
+// On a decode pass of up to the GEMM wrapper's decode rows the two weight
+// products run on the controllers' own launches (ink2_ctrl_down,
+// ink2_ctrl_gains). Those rows take the GEMV chain in the wrapper, and the
+// two launches are that chain, so a row's bits are the same either way.
 void Inkling2Model::blend_group(const float* const* dest, const float* const* message,
                                 const Inkling2ControllerResident* const* c, const uint16_t* const* norm_w,
-                                uint16_t* const* out, int streams, int rows) {
+                                uint16_t* const* out, int streams, int rows, bool decode) {
   const int H = cfg_.hidden_size, R = cfg_.gate_rank;
   if (streams > 1 && static_cast<int64_t>(streams) * rows > max_tokens_) {
-    for (int s = 0; s < streams; ++s) blend_group(dest + s, message + s, c + s, norm_w + s, out + s, 1, rows);
+    for (int s = 0; s < streams; ++s) blend_group(dest + s, message + s, c + s, norm_w + s, out + s, 1, rows, decode);
     return;
   }
   Ink2BlendGroup g;
@@ -648,21 +660,59 @@ void Inkling2Model::blend_group(const float* const* dest, const float* const* me
   g.rows = rows;
   g.hidden = H;
   ink2_pair_norm_group(g, pair_, stream_);
-  gemm_.matmul_group(down, streams, rows, 2 * H, GemmOut::BF16, static_cast<size_t>(2 * H), gemm_ws_, gemm_ws_bytes_,
-                     stream_);
-  // The gains' product is a gate-rank wide: the tensor-core form's launch
-  // costs more than the matrix, so a wide pass keeps cuBLASLt's kernel here.
-  const bool wide = gemm_.decode_mma();
-  if (wide) gemm_.set_decode_mma(false);
-  gemm_.matmul_group(gains, streams, rows, R, GemmOut::F32, static_cast<size_t>(R), gemm_ws_, gemm_ws_bytes_, stream_);
-  if (wide) gemm_.set_decode_mma(true, kBf12MaxRows + 1, 0);
+  Ink2CtrlGroup ctrl;
+  const bool own = decode && rows <= kBf12MaxRows && rows <= gemm_.decode_rows();
+  if (own) {
+    for (int s = 0; s < streams; ++s) {
+      if (const Bf12Matrix* packed = gemm_.bf12_lookup(c[s]->down)) ctrl.down_packed[s] = *packed;
+      ctrl.down[s] = c[s]->down;
+      ctrl.gain_forget[s] = c[s]->gain_forget;
+    }
+    ctrl.pair = pair_;
+    ctrl.h = ctrl_h_;
+    ctrl.gain_forget_out = gain_forget_;
+    ctrl.streams = streams;
+    ctrl.rows = rows;
+    ctrl.hidden = H;
+    ctrl.rank = R;
+    ctrl.down_bf16 = !Bf12Companions::packed_only();
+  }
+  // A decode pass of 9 to 32 rows: the group's rank projections in one launch
+  // of the chain each takes alone. The GEMM wrapper's tensor-core form is on
+  // from kBf12MaxRows + 1 rows on such a pass, unsplit, and reads the BF16
+  // rows, so each product below would be the BF16 tensor-core launch that
+  // ink2_rank_wide is bit for bit.
+  bool wide_rank = false;
+  if (gemm_.decode_mma() && rows > kBf12MaxRows && rows <= kMmaGemvMaxRows && !Bf12Companions::packed_only()) {
+    Ink2RankGroup rank;
+    for (int s = 0; s < streams; ++s) {
+      rank.act[s] = down[s].act;
+      rank.weight[s] = down[s].weight;
+      rank.out[s] = static_cast<uint16_t*>(down[s].out);
+    }
+    rank.streams = streams;
+    rank.n = R;
+    rank.k = 2 * H;
+    wide_rank = ink2_rank_wide(rank, static_cast<size_t>(2 * H), rows, stream_);
+  }
+  if (!wide_rank && !(own && ink2_ctrl_down(ctrl, /*request_gains=*/true, stream_)))
+    gemm_.matmul_group(down, streams, rows, 2 * H, GemmOut::BF16, static_cast<size_t>(2 * H), gemm_ws_, gemm_ws_bytes_,
+                       stream_);
+  if (!(own && ink2_ctrl_gains(ctrl, stream_))) {
+    // The gains' product is a gate-rank wide: the tensor-core form's launch
+    // costs more than the matrix, so a wide pass keeps cuBLASLt's kernel here.
+    const bool wide = gemm_.decode_mma();
+    if (wide) gemm_.set_decode_mma(false);
+    gemm_.matmul_group(gains, streams, rows, R, GemmOut::F32, static_cast<size_t>(R), gemm_ws_, gemm_ws_bytes_, stream_);
+    if (wide) gemm_.set_decode_mma(true, kBf12MaxRows + 1, 0);
+  }
   ink2_blend_norm_group(g, gain_forget_, cfg_.rms_norm_eps, stream_);
 }
 
 void Inkling2Model::blend(const float* dest, const float* message, const Inkling2ControllerResident& c,
-                          const uint16_t* norm_w, uint16_t* out, int rows) {
+                          const uint16_t* norm_w, uint16_t* out, int rows, bool decode) {
   const Inkling2ControllerResident* cp = &c;
-  blend_group(&dest, &message, &cp, &norm_w, &out, 1, rows);
+  blend_group(&dest, &message, &cp, &norm_w, &out, 1, rows, decode);
 }
 
 void Inkling2Model::visit(int v, Walk& w, Outputs* capture_out) {
@@ -727,6 +777,7 @@ void Inkling2Model::visit(int v, Walk& w, Outputs* capture_out) {
       m.norm_eps = eps;
       m.rows = count;
       m.hidden = H;
+      m.decode = decode;
       if (!messages) {
         for (int j = 0; j < nq; ++j) {
           m.norm_w[j] = r.attn_norm[j];
@@ -739,7 +790,6 @@ void Inkling2Model::visit(int v, Walk& w, Outputs* capture_out) {
         }
       } else {
         for (int j = 0; j < nq; ++j) m.out_f32[j] = dest_[j] + off;
-        ink2_mix(m, stream_);
         Ink2MixArgs b;
         for (int j = 0; j + 1 < bank_rows_; ++j) b.stack[j] = slot(core0 + j, bank_parity) + off;
         b.n_stack = bank_rows_ - 1;
@@ -748,8 +798,11 @@ void Inkling2Model::visit(int v, Walk& w, Outputs* capture_out) {
         b.n_queries = 4;
         b.rows = count;
         b.hidden = H;
+        b.decode = decode;
         for (int s = 0; s < 4; ++s) b.out_f32[s] = msg_[s] + off;
-        ink2_mix(b, stream_);
+        // The destinations and the messages read different rows: a decode
+        // pass's few rows mix both in one launch.
+        ink2_mix_pair(m, b, stream_);
         // A local layer's one mix is the destination of all three messages.
         const float* bd[3];
         const float* bm[3];
@@ -763,7 +816,7 @@ void Inkling2Model::visit(int v, Walk& w, Outputs* capture_out) {
           bw[s] = r.attn_norm[s];
           bo[s] = x_[s] + off;
         }
-        blend_group(bd, bm, bc, bw, bo, 3, count);
+        blend_group(bd, bm, bc, bw, bo, 3, count, decode);
         xk = x_[1] + off;
         xv = x_[2] + off;
       }
@@ -831,6 +884,7 @@ void Inkling2Model::visit(int v, Walk& w, Outputs* capture_out) {
     m.norm_eps = eps;
     m.rows = count;
     m.hidden = H;
+    m.decode = decode;
     if (!messages) {
       m.norm_w[0] = r.mlp_norm;
       m.out_bf16[0] = xm_ + off;
@@ -838,7 +892,7 @@ void Inkling2Model::visit(int v, Walk& w, Outputs* capture_out) {
     } else {
       m.out_f32[0] = dest_[0] + off;
       ink2_mix(m, stream_);
-      blend(dest_[0] + off, msg_[kInk2StreamMlp] + off, r.ctrl[kInk2StreamMlp], r.mlp_norm, xm_ + off, count);
+      blend(dest_[0] + off, msg_[kInk2StreamMlp] + off, r.ctrl[kInk2StreamMlp], r.mlp_norm, xm_ + off, count, decode);
     }
     if (decode) {
       moe_->enqueue(l, r.moe, xm_ + off, count, true, ffn_out + off, stream_, w.pos + row0);

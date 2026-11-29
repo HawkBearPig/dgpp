@@ -15,6 +15,7 @@
 #include "kernels/gemv_common.cuh"
 #include "kernels/packq_gemv.cuh"
 #include "kernels/packq_planes.cuh"
+#include "kernels/topk_lists.cuh"
 
 namespace dgpp {
 namespace {
@@ -368,6 +369,126 @@ __global__ void __launch_bounds__(kB) head_screen_screen_kernel(const uint32_t* 
 }
 
 // ---------------------------------------------------------------------------
+// The screen's sums on the integer tensor cores. The dp4a kernel above is
+// instruction-bound past eight rows: on a 200,064 x 2,304 head it takes
+// 533 us at 8 rows, 1,027 at 16 and 2,008 at 28, where one read of the 115 MB
+// of codes is about 490 us. mma.m16n8k32 (u8 codes against s8 activations)
+// makes 4,096 products an instruction where a dp4a makes 128: a warp takes a
+// 16-column tile of the vocabulary block and eight activation rows an
+// instruction. The sums are integers, so they are the dp4a sums exactly, and
+// the epilogue is the dp4a kernel's own (the same float steps, the same max
+// tree over a warp's 32 columns, the warps in order), so every block maximum
+// is that kernel's bit for bit.
+//
+// Codes: lane l of a warp loads one word of the tile's 32 a step (lanes 0..15
+// the sixteen columns of chunk 2 m, lanes 16..31 those of chunk 2 m + 1: two
+// half lines an instruction) and the lanes take their fragments by shuffles.
+// A fragment byte is a 2-bit code. The sum is doubled at the end where the
+// dp4a kernel doubles every code.
+//
+// Shared memory: [R rows of int8][R x 128 sums][4 x R maxima][R scales]
+// [R code sums], R = 8 G8 rows a launch.
+// ---------------------------------------------------------------------------
+constexpr int kScreenMmaThreads = 256;  // eight warps: a warp a 16-column tile of the block's 128
+constexpr size_t screen_mma_smem(int rows, int k) {
+  return static_cast<size_t>(rows) * k + static_cast<size_t>(rows) * kB * 4 + static_cast<size_t>(rows) * 4 * 4 +
+         static_cast<size_t>(rows) * 8;
+}
+
+template <int G8>
+__global__ void __launch_bounds__(kScreenMmaThreads) head_screen_screen_mma_kernel(
+    const uint32_t* __restrict__ codes, const float* __restrict__ step, const int8_t* __restrict__ xq,
+    const float* __restrict__ xmeta, int n, int k, int row0, int rows_in, int nb, float* __restrict__ bmax) {
+  dgpp_pdl_wait();
+  constexpr int R = 8 * G8;
+  constexpr int kAhead = 8;  // code words in flight a lane
+  extern __shared__ __align__(16) uint8_t smm[];
+  int8_t* sx8 = reinterpret_cast<int8_t*>(smm);
+  int* sacc = reinterpret_cast<int*>(smm + static_cast<size_t>(R) * k);
+  float* red = reinterpret_cast<float*>(sacc + R * kB);
+  float* sxs = red + 4 * R;
+  int* ssum = reinterpret_cast<int*>(sxs + R);
+  const int t = threadIdx.x, warp = t >> 5, lane = t & 31, gi = lane >> 2, tid = lane & 3;
+  const int steps = k / 32;
+  {
+    const uint32_t* src = reinterpret_cast<const uint32_t*>(xq + static_cast<size_t>(row0) * k);
+    uint32_t* dst = reinterpret_cast<uint32_t*>(sx8);
+    const int words = R * k / 4, live = rows_in * k / 4;
+    for (int i = t; i < words; i += kScreenMmaThreads) dst[i] = i < live ? src[i] : 0u;
+    if (t < R) {
+      sxs[t] = t < rows_in ? xmeta[(row0 + t) * 4 + 0] : 0.f;
+      ssum[t] = t < rows_in ? static_cast<int>(xmeta[(row0 + t) * 4 + 1]) : 0;
+    }
+  }
+  __syncthreads();
+  for (int b = blockIdx.x; b < nb; b += gridDim.x) {
+    int acc[G8][4];
+#pragma unroll
+    for (int g = 0; g < G8; ++g) acc[g][0] = acc[g][1] = acc[g][2] = acc[g][3] = 0;
+    // The lane's word of a step: the tile's column (lane & 15) of chunk 2 m
+    // (lanes 0..15) or of chunk 2 m + 1.
+    const uint32_t* mine = codes + static_cast<size_t>(b) * (k / 16) * kB + warp * 16 + (lane & 15) + (lane >> 4) * kB;
+    for (int m = 0; m < steps; m += kAhead) {
+      uint32_t w[kAhead];
+#pragma unroll
+      for (int u = 0; u < kAhead; ++u) w[u] = m + u < steps ? __ldcs(mine + static_cast<size_t>(m + u) * 2 * kB) : 0u;
+#pragma unroll
+      for (int u = 0; u < kAhead; ++u) {
+        if (m + u >= steps) break;
+        const int sh = 2 * tid;
+        const uint32_t a0 = (__shfl_sync(0xFFFFFFFFu, w[u], gi) >> sh) & 0x03030303u;
+        const uint32_t a1 = (__shfl_sync(0xFFFFFFFFu, w[u], gi + 8) >> sh) & 0x03030303u;
+        const uint32_t a2 = (__shfl_sync(0xFFFFFFFFu, w[u], gi + 16) >> sh) & 0x03030303u;
+        const uint32_t a3 = (__shfl_sync(0xFFFFFFFFu, w[u], gi + 24) >> sh) & 0x03030303u;
+        const int kk = 32 * (m + u) + 4 * tid;
+#pragma unroll
+        for (int g = 0; g < G8; ++g) {
+          const int8_t* xr = sx8 + static_cast<size_t>(8 * g + gi) * k + kk;
+          const uint32_t b0 = *reinterpret_cast<const uint32_t*>(xr);
+          const uint32_t b1 = *reinterpret_cast<const uint32_t*>(xr + 16);
+          asm volatile(
+              "mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+              : "+r"(acc[g][0]), "+r"(acc[g][1]), "+r"(acc[g][2]), "+r"(acc[g][3])
+              : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+        }
+      }
+    }
+    // The lane's four sums of a group: tile rows gi and gi + 8, activation
+    // rows 2 tid and 2 tid + 1.
+#pragma unroll
+    for (int g = 0; g < G8; ++g) {
+      const int col = warp * 16 + gi;
+      sacc[(8 * g + 2 * tid) * kB + col] = 2 * acc[g][0];
+      sacc[(8 * g + 2 * tid + 1) * kB + col] = 2 * acc[g][1];
+      sacc[(8 * g + 2 * tid) * kB + col + 8] = 2 * acc[g][2];
+      sacc[(8 * g + 2 * tid + 1) * kB + col + 8] = 2 * acc[g][3];
+    }
+    __syncthreads();
+    if (t < kB) {  // the dp4a kernel's epilogue: thread t the block's column t
+      const int col = b * kB + t;
+      const float st = col < n ? step[col] : 0.f;
+#pragma unroll 1
+      for (int r = 0; r < R; ++r) {
+        float v = -INFINITY;
+        if (col < n && r < rows_in)
+          v = __fmul_rn(__fmul_rn(__fmul_rn(sxs[r], st), 0.5f), static_cast<float>(sacc[r * kB + t] - 3 * ssum[r]));
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, off));
+        if ((t & 31) == 0) red[(t >> 5) * R + r] = v;
+      }
+    }
+    __syncthreads();
+    if (t < R && t < rows_in) {
+      float m = -INFINITY;
+#pragma unroll
+      for (int w = 0; w < kB / 32; ++w) m = fmaxf(m, red[w * R + t]);
+      bmax[static_cast<size_t>(row0 + t) * nb + b] = m;
+    }
+    __syncthreads();
+  }
+}
+
+// ---------------------------------------------------------------------------
 // The select: one CTA per activation row over its nb block maxima.
 // smem: bmax [nb] f32, sigma [nb] f32, taken [nb] i32, the reductions.
 // ---------------------------------------------------------------------------
@@ -501,6 +622,124 @@ __global__ void __launch_bounds__(kB) head_screen_rescore_kernel(const int32_t* 
   }
 }
 
+// ---------------------------------------------------------------------------
+// The candidates straight to a top-K, without the masked logits row. The
+// rescore above launches a block for every (vocabulary block, row), all but
+// a row's few candidates only to store -inf, and a top-K over the masked
+// row then reads 800 KB a row back to find values that can only lie in the
+// candidate blocks.
+//
+// Here one block per (candidate slot, row) runs the rescore's own row chain
+// on its 128 vocabulary rows, ranks the values in the top-K's order and
+// leaves the block's best K. One block a row then folds the row's lists with
+// the fold of the top-K's own merge pass.
+//
+// The result is the top-K of the masked row in every case. The order is
+// total, so the first K of the union do not depend on how it is split into
+// lists. A masked row's entries outside the candidate blocks are -inf: the K
+// of them with the lowest ids are one more list here, which is what the scan
+// of the row takes when it has fewer than K finite candidates. A NaN logit
+// enters neither form's lists.
+// ---------------------------------------------------------------------------
+using topk_lists::Cand;
+
+// partial: [rows][cap][K], a slot's best K in order, the sentinel
+// (-inf, INT32_MAX) past the block's last value and in a slot without a
+// candidate.
+template <HeadForm F, int K>
+__global__ void __launch_bounds__(kB) head_screen_rescore_topk_kernel(const int32_t* __restrict__ cand, int cap,
+                                                                      const uint16_t* __restrict__ act,
+                                                                      size_t act_stride, int n, int k,
+                                                                      RescoreWeights w, Cand* __restrict__ partial) {
+  dgpp_pdl_wait();
+  static_assert(F == HeadForm::Bf16 || F == HeadForm::Bf12, "the candidate top-K is built for the bf16 and bf12 heads");
+  extern __shared__ __align__(16) uint16_t sx16[];
+  __shared__ float vals[kB];
+  const int slot = blockIdx.x, row = blockIdx.y, t = threadIdx.x, warp = t >> 5, lane = t & 31;
+  const int b = cand[static_cast<size_t>(row) * cap + slot];
+  Cand* out = partial + (static_cast<size_t>(row) * cap + slot) * K;
+  if (b < 0) {
+    if (t < K) out[t] = Cand{-INFINITY, 0x7fffffff};
+    return;
+  }
+  gemv::stage_activations<1>(act + static_cast<size_t>(row) * act_stride, act_stride, k, sx16);
+  __syncthreads();
+  for (int i = 0; i < 32; ++i) {
+    const int col = b * kB + warp * 32 + i;
+    if (col >= n) break;
+    float acc[1];
+    if constexpr (F == HeadForm::Bf16) {
+      bf16_gemv::row_dots<1>(w.wbf16 + static_cast<size_t>(col) * k, sx16, k, lane, acc);
+    } else {
+      bf12_gemv::row_dots<1, 2>(w.bf12.packed, w.bf12.rows, w.bf12.esc, w.bf12.raw, col, k, w.bf12_row_bytes, sx16,
+                                lane, acc);
+    }
+    if (lane == 0) vals[warp * 32 + i] = acc[0];
+  }
+  __syncthreads();
+  // A value's place among the block's: the count of the values ahead of it
+  // in the top-K's order. A column past n is not in the row, and a NaN is in
+  // no list (the scan's compare never takes one).
+  const int col = b * kB + t;
+  const float v = vals[t];
+  const bool mine = col < n && !(v != v);
+  int ahead = 0, live = 0;
+  for (int j = 0; j < kB; ++j) {
+    const float u = vals[j];
+    const bool ok = b * kB + j < n && !(u != u);
+    live += ok ? 1 : 0;
+    ahead += ok && topk_lists::better_cand(Cand{u, b * kB + j}, Cand{v, col}) ? 1 : 0;
+  }
+  if (mine && ahead < K) out[ahead] = Cand{v, col};
+  if (t < K && t >= live) out[t] = Cand{-INFINITY, 0x7fffffff};
+}
+
+// One block per row: the row's cap lists, one list of the K lowest ids
+// outside its candidate blocks at -inf, and sentinel lists up to `lists` (a
+// power of two, cap + 1 <= lists <= kTopkThreads), folded to the row's K.
+template <int K>
+__global__ void __launch_bounds__(topk_lists::kTopkThreads) head_screen_topk_merge_kernel(
+    const Cand* __restrict__ partial, const int32_t* __restrict__ cand, int cap, int n, int lists,
+    int32_t* __restrict__ ids, float* __restrict__ scores) {
+  dgpp_pdl_wait();
+  constexpr int S = topk_lists::kTopkThreads;
+  __shared__ Cand sl[K * S];
+  __shared__ Cand ml[K * S];
+  const int row = blockIdx.x, t = threadIdx.x;
+  if (t < cap) {
+    for (int j = 0; j < K; ++j) sl[j * S + t] = partial[(static_cast<size_t>(row) * cap + t) * K + j];
+  } else if (t == cap) {
+    const int32_t* c = cand + static_cast<size_t>(row) * cap;
+    const int nb = (n + kB - 1) / kB;
+    int filled = 0;
+    for (int b = 0; b < nb && filled < K; ++b) {
+      bool is = false;
+      for (int i = 0; i < cap; ++i) {
+        if (c[i] < 0) break;
+        if (c[i] == b) {
+          is = true;
+          break;
+        }
+      }
+      if (is) continue;
+      for (int j = 0; j < kB && filled < K; ++j) {
+        const int id = b * kB + j;
+        if (id < n) sl[(filled++) * S + t] = Cand{-INFINITY, id};
+      }
+    }
+    for (; filled < K; ++filled) sl[filled * S + t] = Cand{-INFINITY, 0x7fffffff};
+  } else if (t < lists) {
+    for (int j = 0; j < K; ++j) sl[j * S + t] = Cand{-INFINITY, 0x7fffffff};
+  }
+  __syncthreads();
+  const Cand* res = topk_lists::block_fold_lists<K>(sl, ml, lists);
+  if (t < K) {
+    const Cand c = res[t * S];
+    ids[static_cast<size_t>(row) * K + t] = c.id;
+    scores[static_cast<size_t>(row) * K + t] = c.score;
+  }
+}
+
 // The int8 plane form's exact rescore: one warp per candidate row of the
 // head, its lanes striding the row's 16-code chunks through the packed
 // core's chain (packq_gemv::consume_chunk on the reassembled words).
@@ -603,6 +842,42 @@ void screen_chunk(const HeadScreen& s, const HeadScreenScratch& sc, int row0, in
   const int grid = std::min(s.nb, 384);
   head_screen_screen_kernel<kRows><<<grid, kB, smem, stream>>>(s.codes, s.step, sc.xq, sc.xmeta, s.n, s.k, row0,
                                                                rows_in, s.nb, sc.bmax);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+
+// The tensor-core screen's shared memory for 16 rows of a 2,304-wide head is
+// under the default bound, for 32 rows it is 91 KB. The wider bound is an
+// attribute a capture must not set, so head_screen_opt_in_wide makes it once
+// outside one and the launches read the outcome here.
+bool g_screen_wide = false;
+
+// Rows a tensor-core launch takes at width k under the bound in force: a
+// whole number of eight-row groups up to `limit`, 0 when not even one fits.
+int screen_mma_rows(int k, int limit) {
+  const size_t bound = g_screen_wide ? gemv::kWideSmemBytes : kScreenSmemMax;
+  for (int rows = std::min(limit, 32) / 8 * 8; rows >= 8; rows -= 8)
+    if (screen_mma_smem(rows, k) <= bound) return rows;
+  return 0;
+}
+
+void screen_mma_chunk(const HeadScreen& s, const HeadScreenScratch& sc, int row0, int rows_in, cudaStream_t stream) {
+  const int g8 = (rows_in + 7) / 8;
+  const size_t smem = screen_mma_smem(8 * g8, s.k);
+  // Two resident CTAs an SM while two fit its shared memory, else one. Each
+  // walks the blocks.
+  const int grid = std::min(s.nb, smem * 2 <= 96 * 1024 ? 96 : 48);
+  if (g8 == 1)
+    head_screen_screen_mma_kernel<1><<<grid, kScreenMmaThreads, smem, stream>>>(s.codes, s.step, sc.xq, sc.xmeta, s.n, s.k,
+                                                                                row0, rows_in, s.nb, sc.bmax);
+  else if (g8 == 2)
+    head_screen_screen_mma_kernel<2><<<grid, kScreenMmaThreads, smem, stream>>>(s.codes, s.step, sc.xq, sc.xmeta, s.n, s.k,
+                                                                                row0, rows_in, s.nb, sc.bmax);
+  else if (g8 == 3)
+    head_screen_screen_mma_kernel<3><<<grid, kScreenMmaThreads, smem, stream>>>(s.codes, s.step, sc.xq, sc.xmeta, s.n, s.k,
+                                                                                row0, rows_in, s.nb, sc.bmax);
+  else
+    head_screen_screen_mma_kernel<4><<<grid, kScreenMmaThreads, smem, stream>>>(s.codes, s.step, sc.xq, sc.xmeta, s.n, s.k,
+                                                                                row0, rows_in, s.nb, sc.bmax);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
@@ -715,25 +990,62 @@ HeadScreenScratch head_screen_scratch_carve(void* storage, int rows, int k, int 
   return sc;
 }
 
+bool head_screen_opt_in_wide() {
+  static const bool ok = [] {
+    const int bytes = static_cast<int>(gemv::kWideSmemBytes);
+    for (const void* f : {reinterpret_cast<const void*>(head_screen_screen_mma_kernel<1>),
+                          reinterpret_cast<const void*>(head_screen_screen_mma_kernel<2>),
+                          reinterpret_cast<const void*>(head_screen_screen_mma_kernel<3>),
+                          reinterpret_cast<const void*>(head_screen_screen_mma_kernel<4>)})
+      if (cudaFuncSetAttribute(f, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+      }
+    return true;
+  }();
+  g_screen_wide = ok;
+  return ok;
+}
+
 void launch_head_screen(const HeadScreen& s, const HeadScreenScratch& sc, const uint16_t* act, size_t act_stride,
-                        int rows, float delta, cudaStream_t stream) {
+                        int rows, float delta, cudaStream_t stream, HeadScreenSums sums) {
   if (rows <= 0 || rows > sc.rows) throw std::invalid_argument("launch_head_screen: rows");
   if (!(delta >= 0.f)) throw std::invalid_argument("launch_head_screen: delta");
   head_screen_prep_kernel<<<rows, kPrepThreads, static_cast<size_t>(s.k) * 4 + 64, stream>>>(act, act_stride, s.sign,
                                                                                             s.k, sc.xq, sc.xmeta);
   DGPP_CUDA_OK(cudaGetLastError());
-  // Rows per screen launch: the most of 16 / 8 / 4 whose int8 rows and the
-  // reduction array fit the smem ceiling (16 up to 2944 wide, 8 up to 6016,
-  // 4 to 8192).
-  int chunk = kHeadScreenMaxRows;
-  while (chunk > 1 && screen_smem_total(chunk, s.k) > kScreenSmemMax) chunk >>= 1;
-  for (int row0 = 0; row0 < rows; row0 += chunk) {
-    const int rows_in = std::min(chunk, rows - row0);
-    if (rows_in <= 1) screen_chunk<1>(s, sc, row0, rows_in, stream);
-    else if (rows_in <= 2) screen_chunk<2>(s, sc, row0, rows_in, stream);
-    else if (rows_in <= 4) screen_chunk<4>(s, sc, row0, rows_in, stream);
-    else if (rows_in <= 8) screen_chunk<8>(s, sc, row0, rows_in, stream);
-    else screen_chunk<16>(s, sc, row0, rows_in, stream);
+  // More than eight rows take the tensor-core sums when a launch of that
+  // form holds sixteen rows or more at this width: the dp4a sums are
+  // instruction-bound past eight rows. Eight rows and fewer are as fast as
+  // the codes arrive on either form and keep the dp4a launch.
+  int mma_rows = 0;
+  if (sums == HeadScreenSums::Auto) {
+    if (rows > 8) mma_rows = screen_mma_rows(s.k, 32);
+    if (mma_rows < 16) mma_rows = 0;
+  } else if (sums != HeadScreenSums::Dp4a) {
+    const int want = sums == HeadScreenSums::Mma16 ? 16 : 32;
+    mma_rows = screen_mma_rows(s.k, want);
+    if (mma_rows != want)
+      throw std::invalid_argument("launch_head_screen: the tensor-core sums do not hold " + std::to_string(want) +
+                                  " rows a launch at this width under the shared-memory bound in force");
+  }
+  if (mma_rows > 0) {
+    for (int row0 = 0; row0 < rows; row0 += mma_rows)
+      screen_mma_chunk(s, sc, row0, std::min(mma_rows, rows - row0), stream);
+  } else {
+    // Rows per dp4a launch: the most of 16 / 8 / 4 whose int8 rows and the
+    // reduction array fit the smem ceiling (16 up to 2944 wide, 8 up to 6016,
+    // 4 to 8192).
+    int chunk = kHeadScreenMaxRows;
+    while (chunk > 1 && screen_smem_total(chunk, s.k) > kScreenSmemMax) chunk >>= 1;
+    for (int row0 = 0; row0 < rows; row0 += chunk) {
+      const int rows_in = std::min(chunk, rows - row0);
+      if (rows_in <= 1) screen_chunk<1>(s, sc, row0, rows_in, stream);
+      else if (rows_in <= 2) screen_chunk<2>(s, sc, row0, rows_in, stream);
+      else if (rows_in <= 4) screen_chunk<4>(s, sc, row0, rows_in, stream);
+      else if (rows_in <= 8) screen_chunk<8>(s, sc, row0, rows_in, stream);
+      else screen_chunk<16>(s, sc, row0, rows_in, stream);
+    }
   }
   const size_t smem = static_cast<size_t>(s.nb) * 12 + sizeof(ArgMax) * (kSelectThreads / 32);
   head_screen_select_kernel<<<rows, kSelectThreads, smem, stream>>>(sc.bmax, s.rms_blk, sc.xmeta, s.nb, sc.cap, delta,
@@ -772,6 +1084,53 @@ void launch_head_rescore_bf12(const HeadScreen& s, const HeadScreenScratch& sc, 
   rw.bf12 = w;
   rw.bf12_row_bytes = bf12_row_bytes(s.k);
   rescore<HeadForm::Bf12>(s, sc, rw, act, act_stride, rows, out, out_stride, stream);
+}
+
+size_t head_screen_topk_ws_bytes(int rows, int cap) {
+  return static_cast<size_t>(rows) * cap * kHeadScreenTopK * sizeof(topk_lists::Cand);
+}
+
+namespace {
+template <HeadForm F>
+bool rescore_topk(const HeadScreen& s, const HeadScreenScratch& sc, const RescoreWeights& w, const uint16_t* act,
+                  size_t act_stride, int rows, int k_top, int32_t* ids, float* scores, void* ws, size_t ws_bytes,
+                  cudaStream_t stream) {
+  constexpr int K = kHeadScreenTopK;
+  if (k_top != K || rows <= 0 || rows > sc.rows || sc.cap + 1 > topk_lists::kTopkThreads || ws == nullptr ||
+      ws_bytes < head_screen_topk_ws_bytes(rows, sc.cap) || ids == nullptr || scores == nullptr)
+    return false;
+  int lists = 1;
+  while (lists < sc.cap + 1) lists <<= 1;
+  topk_lists::Cand* partial = static_cast<topk_lists::Cand*>(ws);
+  const dim3 grid(static_cast<unsigned>(sc.cap), static_cast<unsigned>(rows));
+  head_screen_rescore_topk_kernel<F, K><<<grid, kB, gemv::smem_bytes(1, s.k), stream>>>(sc.cand, sc.cap, act,
+                                                                                         act_stride, s.n, s.k, w,
+                                                                                         partial);
+  DGPP_CUDA_OK(cudaGetLastError());
+  head_screen_topk_merge_kernel<K><<<rows, topk_lists::kTopkThreads, 0, stream>>>(partial, sc.cand, sc.cap, s.n, lists,
+                                                                                   ids, scores);
+  DGPP_CUDA_OK(cudaGetLastError());
+  return true;
+}
+}  // namespace
+
+bool launch_head_rescore_topk_bf16(const HeadScreen& s, const HeadScreenScratch& sc, const uint16_t* w,
+                                   const uint16_t* act, size_t act_stride, int rows, int k_top, int32_t* ids,
+                                   float* scores, void* ws, size_t ws_bytes, cudaStream_t stream) {
+  if (w == nullptr) return false;
+  RescoreWeights rw;
+  rw.wbf16 = w;
+  return rescore_topk<HeadForm::Bf16>(s, sc, rw, act, act_stride, rows, k_top, ids, scores, ws, ws_bytes, stream);
+}
+
+bool launch_head_rescore_topk_bf12(const HeadScreen& s, const HeadScreenScratch& sc, const Bf12Matrix& w,
+                                   const uint16_t* act, size_t act_stride, int rows, int k_top, int32_t* ids,
+                                   float* scores, void* ws, size_t ws_bytes, cudaStream_t stream) {
+  if (w.packed == nullptr || w.n != s.n || w.k != s.k) return false;
+  RescoreWeights rw;
+  rw.bf12 = w;
+  rw.bf12_row_bytes = bf12_row_bytes(s.k);
+  return rescore_topk<HeadForm::Bf12>(s, sc, rw, act, act_stride, rows, k_top, ids, scores, ws, ws_bytes, stream);
 }
 
 void launch_head_rescore_packq(const HeadScreen& s, const HeadScreenScratch& sc, const GlmPackedMatrix& w,

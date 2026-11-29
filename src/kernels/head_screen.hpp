@@ -101,11 +101,27 @@ struct HeadScreenScratch {
 size_t head_screen_scratch_bytes(int rows, int k, int nb, int cap);
 HeadScreenScratch head_screen_scratch_carve(void* storage, int rows, int k, int nb, int cap);
 
+// The screen's sums. Dp4a: one thread a vocabulary row, up to sixteen
+// activation rows a launch. Mma16 / Mma32: the integer tensor cores, sixteen
+// or thirty-two rows a launch. The sums are integers and both forms finish
+// them the same way, so every block maximum and every candidate list is the
+// same on either. Auto takes the tensor cores past eight rows when a launch
+// of that form holds sixteen rows or more at the head's width, and the dp4a
+// launch otherwise. The named forms exist for the kernel test.
+enum class HeadScreenSums { Auto, Dp4a, Mma16, Mma32 };
+// The tensor-core form's wider shared-memory bound (thirty-two rows a launch
+// at a 2,304-wide head): an attribute a capture must not set. Call once
+// outside any capture (DraftHead::init does). Without it, or when the device
+// refuses it, the form holds what fits the default bound. Returns whether
+// the wider bound is in force.
+bool head_screen_opt_in_wide();
+
 // prep + screen + select for `rows` bf16 activation rows (row stride
 // act_stride elements): sc.cand holds each row's candidate blocks after.
 // Kernel nodes only (capture-safe).
 void launch_head_screen(const HeadScreen& s, const HeadScreenScratch& sc, const uint16_t* act,
-                        size_t act_stride, int rows, float delta, cudaStream_t stream);
+                        size_t act_stride, int rows, float delta, cudaStream_t stream,
+                        HeadScreenSums sums = HeadScreenSums::Auto);
 
 // The candidate blocks' exact logits into out [rows][out_stride] (f32), -inf
 // in every other column below n. One launch; the weight form picks the
@@ -123,6 +139,22 @@ void launch_head_rescore_bf12(const HeadScreen& s, const HeadScreenScratch& sc, 
 void launch_head_rescore_packq(const HeadScreen& s, const HeadScreenScratch& sc, const GlmPackedMatrix& w,
                                const uint16_t* act, size_t act_stride, int rows, float* out, size_t out_stride,
                                cudaStream_t stream);
+
+// The candidate blocks straight to each row's top-K (descending score, ties
+// to the lower id): ids [rows][k_top] and scores [rows][k_top], what the
+// rescore above followed by a top-K of the masked row leaves, bit for bit,
+// without the masked row. For the bf16 and bf12 heads at k_top ==
+// kHeadScreenTopK. False when the shape is outside the form and nothing was
+// launched: the caller then takes the rescore and its own top-K. ws:
+// head_screen_topk_ws_bytes(rows, sc.cap) of device scratch.
+constexpr int kHeadScreenTopK = 16;
+size_t head_screen_topk_ws_bytes(int rows, int cap);
+bool launch_head_rescore_topk_bf16(const HeadScreen& s, const HeadScreenScratch& sc, const uint16_t* w,
+                                   const uint16_t* act, size_t act_stride, int rows, int k_top, int32_t* ids,
+                                   float* scores, void* ws, size_t ws_bytes, cudaStream_t stream);
+bool launch_head_rescore_topk_bf12(const HeadScreen& s, const HeadScreenScratch& sc, const Bf12Matrix& w,
+                                   const uint16_t* act, size_t act_stride, int rows, int k_top, int32_t* ids,
+                                   float* scores, void* ws, size_t ws_bytes, cudaStream_t stream);
 
 // The rotation's signs for `seed` (host; the build and the tests share it).
 void head_screen_signs(uint64_t seed, int k, int8_t* out);

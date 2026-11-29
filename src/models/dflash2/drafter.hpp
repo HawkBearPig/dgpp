@@ -88,6 +88,14 @@ struct DFlash2Host {
   // product (the selector walk reads the top-K off it): the family's
   // served-head dispatch, with or without its draft screen.
   std::function<void(const uint16_t* hidden, float* out, int rows)> head;
+  // Optional. The same rows' top-K straight into ids [rows][k] and scores
+  // [rows][k] (descending score, ties to the lower id), without the head
+  // rows: a family whose screened head goes from its candidate blocks to the
+  // top-K sets it. It returns false when it did not take the call, and the
+  // drafter then runs `head` and its own top-K. What it writes is that
+  // top-K's result bit for bit. Read on the selector's path only: the
+  // MiniMax and Inkling 2 backbones read the head rows themselves.
+  std::function<bool(const uint16_t* hidden, int rows, int k, int32_t* ids, float* scores)> head_topk = nullptr;
   // Inkling 2: the recurrent head reads a feature of the last committed
   // position. The family keeps one such row per position where its own
   // positional state lives (rollback and prefix snapshots then cover it):
@@ -267,6 +275,7 @@ class DFlash2Drafter {
   void* df_topk_ws_ = nullptr;
   size_t df_topk_ws_bytes_ = 0;
   float* df_hidden32_ = nullptr;  // [BR, rank] the selector's hidden projection
+  float* df_sel_ws_ = nullptr;    // [df_batch_][drafts][top_k x top_k] the selector's step tables
   int32_t* df_ids_ = nullptr;     // [BR, top_k]
   float* df_sc_ = nullptr;        // [BR, top_k]
   int32_t* df_tok_ = nullptr;     // [df_batch_ * drafts] the proposals

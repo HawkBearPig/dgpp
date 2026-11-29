@@ -23,6 +23,7 @@
 #include "kernels/bf16_gemv.hpp"
 #include "kernels/dense_mma_bf16w.hpp"
 #include "kernels/fp8_dequant.hpp"
+#include "kernels/gemm.hpp"
 #include "kernels/glm_moe_launch.hpp"
 #include "kernels/mma_gemv.hpp"
 #include "kernels/scale_gemm.hpp"
@@ -699,6 +700,158 @@ DGPP_TEST(mma_gemv_bf12_form_is_bitwise_the_bf16_form) {
     require(!dgpp::launch_mma_gemv_bf12_f32(da, 1344, pm, o2, 4, 64, 1344, 64, nullptr), "bf12 form: a partial step is not launched");
     cudaFree(da); cudaFree(o2);
   }
+}
+
+// The packed multi form (a model's mid-size companions at 9 to 32 rows, up
+// to four products of one k in one launch): bitwise the bf16 launch without
+// a workspace, f32 and bf16 outputs, at row counts on both sides of its two
+// tile forms, on matrices of whole super-blocks (3072) and with a one-step
+// tail (2304), with escapes and with rows the encoder kept raw, each alone
+// and three in one launch. Through the GEMM interface the form is taken only
+// where a model turns it on, the launch is unsplit and it pays, and the
+// outputs with it on are the outputs with it off.
+DGPP_TEST(mma_gemv_bf12_multi_is_bitwise_the_bf16_form) {
+  std::mt19937_64 rng(2029);
+  std::uniform_real_distribution<float> uf(-1.f, 1.f);
+  std::uniform_int_distribution<int> ex(-4, 4);
+  std::uniform_int_distribution<int> outlier(0, 199);
+  std::uniform_real_distribution<float> mag(0.5f, 1.f);
+  struct Matrix {
+    int n = 0;
+    uint16_t* w = nullptr;    // the bf16 rows
+    uint16_t* act = nullptr;  // [32][k]
+    uint8_t* packed = nullptr;
+    uint32_t* rows = nullptr;
+    uint32_t* esc = nullptr;
+    uint16_t* raw = nullptr;
+    void *want = nullptr, *got = nullptr, *off = nullptr;  // [32][n], four bytes an element
+    dgpp::Bf12Matrix m;
+  };
+  const size_t ws_bytes = 64u << 20;
+  void* ws = nullptr;
+  DGPP_CUDA_OK(cudaMalloc(&ws, ws_bytes));
+  struct Shape { int k; int n[3]; };
+  // The second matrix of each k has raw rows. 2304: the three together are past the form's pay bound and
+  // none is alone. 3072: the first is past it alone.
+  for (const Shape sh : {Shape{2304, {1032, 1032, 520}}, Shape{3072, {2056, 520, 264}}}) {
+    const int k = sh.k;
+    Matrix mx[3];
+    for (int i = 0; i < 3; ++i) {
+      Matrix& x = mx[i];
+      x.n = sh.n[i];
+      std::vector<uint16_t> w(size_t(x.n) * k);
+      for (auto& e : w)
+        e = dgpp::float_to_bf16_bits(std::ldexp(uf(rng) < 0 ? -mag(rng) : mag(rng), ex(rng) + (outlier(rng) == 0 ? 24 : 0)));
+      if (i == 1)
+        for (int r : {5, x.n - 1})
+          for (int c = 0; c < k; ++c) w[size_t(r) * k + c] = dgpp::float_to_bf16_bits(std::ldexp(uf(rng), (c & 1) ? 20 : -30));
+      const dgpp::Bf12Host h = dgpp::bf12_encode(w.data(), x.n, k);
+      require(h.ok && h.escapes > 0 && (i == 1 ? h.raw_rows >= 2 : h.raw_rows == 0),
+              "bf12 multi: the fixture packs with escapes, and with raw rows where it is meant to");
+      std::vector<uint16_t> act(size_t(32) * k);
+      for (auto& e : act) e = dgpp::float_to_bf16_bits(uf(rng));
+      DGPP_CUDA_OK(cudaMalloc(&x.w, w.size() * 2)); DGPP_CUDA_OK(cudaMemcpy(x.w, w.data(), w.size() * 2, cudaMemcpyHostToDevice));
+      DGPP_CUDA_OK(cudaMalloc(&x.act, act.size() * 2)); DGPP_CUDA_OK(cudaMemcpy(x.act, act.data(), act.size() * 2, cudaMemcpyHostToDevice));
+      DGPP_CUDA_OK(cudaMalloc(&x.packed, h.packed.size())); DGPP_CUDA_OK(cudaMemcpy(x.packed, h.packed.data(), h.packed.size(), cudaMemcpyHostToDevice));
+      DGPP_CUDA_OK(cudaMalloc(&x.rows, h.rows.size() * 4)); DGPP_CUDA_OK(cudaMemcpy(x.rows, h.rows.data(), h.rows.size() * 4, cudaMemcpyHostToDevice));
+      DGPP_CUDA_OK(cudaMalloc(&x.esc, std::max<size_t>(h.esc.size(), 1) * 4)); DGPP_CUDA_OK(cudaMemcpy(x.esc, h.esc.data(), h.esc.size() * 4, cudaMemcpyHostToDevice));
+      DGPP_CUDA_OK(cudaMalloc(&x.raw, std::max<size_t>(h.raw.size(), 8) * 2)); DGPP_CUDA_OK(cudaMemcpy(x.raw, h.raw.data(), h.raw.size() * 2, cudaMemcpyHostToDevice));
+      DGPP_CUDA_OK(cudaMalloc(&x.want, size_t(32) * x.n * 4)); DGPP_CUDA_OK(cudaMalloc(&x.got, size_t(32) * x.n * 4));
+      DGPP_CUDA_OK(cudaMalloc(&x.off, size_t(32) * x.n * 4));
+      x.m.packed = x.packed; x.m.rows = x.rows; x.m.esc = x.esc; x.m.raw = x.raw; x.m.n = x.n; x.m.k = k;
+    }
+    const auto same = [](const void* a, const void* b, size_t bytes) {
+      std::vector<uint8_t> ha(bytes), hb(bytes);
+      DGPP_CUDA_OK(cudaMemcpy(ha.data(), a, bytes, cudaMemcpyDeviceToHost));
+      DGPP_CUDA_OK(cudaMemcpy(hb.data(), b, bytes, cudaMemcpyDeviceToHost));
+      return ha == hb;
+    };
+    for (const int m : {9, 16, 17, 24, 32}) {
+      for (const bool f32 : {false, true}) {
+        const size_t es = f32 ? 4 : 2;
+        const std::string at = " at m=" + std::to_string(m) + " k=" + std::to_string(k) + (f32 ? " f32" : " bf16");
+        for (Matrix& x : mx) {
+          require(dgpp::mma_gemv_bf12_multi_accepts(x.m, x.act, k, m), "bf12 multi: the form accepts the fixture" + at);
+          if (f32) dgpp::launch_mma_gemv_bf16_f32(x.act, k, x.w, static_cast<float*>(x.want), m, x.n, k, x.n, nullptr);
+          else dgpp::launch_mma_gemv_bf16_bf16(x.act, k, x.w, static_cast<uint16_t*>(x.want), m, x.n, k, x.n, nullptr);
+        }
+        // Each alone.
+        for (Matrix& x : mx) {
+          DGPP_CUDA_OK(cudaMemset(x.got, 0xFF, size_t(32) * x.n * 4));
+          const dgpp::MmaBf12Problem one{x.act, x.m, x.got};
+          dgpp::launch_mma_gemv_bf12_multi(&one, 1, f32, k, m, k, nullptr);
+          DGPP_CUDA_OK(cudaDeviceSynchronize());
+          require(same(x.want, x.got, size_t(m) * x.n * es), "bf12 multi: one product differs from the bf16 form, n=" + std::to_string(x.n) + at);
+        }
+        // Three in one launch.
+        dgpp::MmaBf12Problem three[3];
+        for (int i = 0; i < 3; ++i) {
+          DGPP_CUDA_OK(cudaMemset(mx[i].got, 0xEE, size_t(32) * mx[i].n * 4));
+          three[i] = dgpp::MmaBf12Problem{mx[i].act, mx[i].m, mx[i].got};
+        }
+        dgpp::launch_mma_gemv_bf12_multi(three, 3, f32, k, m, k, nullptr);
+        DGPP_CUDA_OK(cudaDeviceSynchronize());
+        for (const Matrix& x : mx)
+          require(same(x.want, x.got, size_t(m) * x.n * es), "bf12 multi: a product of three in one launch differs from the bf16 form, n=" + std::to_string(x.n) + at);
+        // Through the GEMM interface: the tensor-core form on from nine rows, the multi form off against on.
+        const dgpp::GemmOut out_dtype = f32 ? dgpp::GemmOut::F32 : dgpp::GemmOut::BF16;
+        for (int on = 0; on < 2; ++on) {
+          dgpp::CublasLtGemm gemm;
+          for (Matrix& x : mx) gemm.register_bf12(x.w, x.m);
+          gemm.set_decode_rows(8);
+          gemm.set_decode_mma(true, dgpp::kBf12MaxRows + 1, 0);
+          gemm.set_bf12_mma_multi(on == 1);
+          dgpp::GemmProduct products[3];
+          for (int i = 0; i < 3; ++i) {
+            void* dst = on == 1 ? mx[i].got : mx[i].off;
+            DGPP_CUDA_OK(cudaMemset(dst, 0xDD, size_t(32) * mx[i].n * 4));
+            products[i] = dgpp::GemmProduct{mx[i].act, mx[i].w, dst, mx[i].n};
+          }
+          gemm.matmul_group(products, 3, m, k, out_dtype, k, ws, ws_bytes, nullptr);
+          DGPP_CUDA_OK(cudaDeviceSynchronize());
+          for (const Matrix& x : mx)
+            require(same(x.want, on == 1 ? x.got : x.off, size_t(m) * x.n * es),
+                    std::string("bf12 multi: matmul_group with the form ") + (on ? "on" : "off") + " differs from the bf16 form, n=" + std::to_string(x.n) + at);
+          // One product from matmul.
+          void* dst = on == 1 ? mx[0].got : mx[0].off;
+          DGPP_CUDA_OK(cudaMemset(dst, 0xCC, size_t(32) * mx[0].n * 4));
+          gemm.matmul(mx[0].act, mx[0].w, dst, m, mx[0].n, k, dgpp::DType::BF16, out_dtype, k, ws, ws_bytes, nullptr);
+          DGPP_CUDA_OK(cudaDeviceSynchronize());
+          require(same(mx[0].want, dst, size_t(m) * mx[0].n * es),
+                  std::string("bf12 multi: matmul with the form ") + (on ? "on" : "off") + " differs from the bf16 form" + at);
+        }
+        for (const Matrix& x : mx)
+          require(same(x.off, x.got, size_t(m) * x.n * es),
+                  "bf12 multi: the interface's outputs with the form on differ from those with it off" + at);
+      }
+    }
+    // The pay rule the interface applies: the group of three is past the bound at both widths.
+    size_t group_bytes = 0;
+    for (const Matrix& x : mx) group_bytes += dgpp::bf12_packed_bytes(x.n, k);
+    require(dgpp::mma_gemv_bf12_multi_pays(group_bytes), "bf12 multi: the group's launch pays");
+    require(dgpp::mma_gemv_bf12_multi_pays(dgpp::bf12_packed_bytes(mx[0].n, k)) == (k == 3072),
+            "bf12 multi: the first matrix pays alone at 3072 and not at 2304");
+    require(!dgpp::mma_gemv_bf12_multi_accepts(mx[0].m, mx[0].act, k, 33), "bf12 multi: declines 33 rows");
+    for (Matrix& x : mx) {
+      cudaFree(x.w); cudaFree(x.act); cudaFree(x.packed); cudaFree(x.rows); cudaFree(x.esc); cudaFree(x.raw);
+      cudaFree(x.want); cudaFree(x.got); cudaFree(x.off);
+    }
+  }
+  {
+    // A companion whose tail ends in a partial step, and one of two full steps and one (768), are declined.
+    dgpp::Bf12Matrix pm;
+    pm.n = 64;
+    pm.packed = reinterpret_cast<const uint8_t*>(16); pm.rows = reinterpret_cast<const uint32_t*>(16);
+    pm.esc = reinterpret_cast<const uint32_t*>(16); pm.raw = reinterpret_cast<const uint16_t*>(16);
+    const void* act = reinterpret_cast<const void*>(16);
+    pm.k = 1344;
+    require(!dgpp::mma_gemv_bf12_multi_accepts(pm, act, 1344, 16), "bf12 multi: declines a partial step");
+    pm.k = 1792;
+    require(!dgpp::mma_gemv_bf12_multi_accepts(pm, act, 1792, 16), "bf12 multi: declines a tail of three steps");
+    pm.k = 4608;
+    require(dgpp::mma_gemv_bf12_multi_accepts(pm, act, 4608, 16), "bf12 multi: takes a tail of two steps");
+  }
+  cudaFree(ws);
 }
 
 DGPP_TEST(mma_gemv_fp8_pair_is_bitwise_the_two_launches) {

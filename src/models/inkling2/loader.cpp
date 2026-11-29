@@ -239,6 +239,7 @@ struct Inkling2LoaderFamily::Builder : WeightBuilder<Inkling2ExpectedTensor> {
     const size_t pay_bytes = static_cast<size_t>(n) * pay_row, sc_count = static_cast<size_t>(n) * sc_row;
     uint8_t* payload = static_cast<uint8_t*>(bump.alloc(static_cast<size_t>(E) * pay_bytes));
     float* scales = static_cast<float*>(bump.alloc(static_cast<size_t>(E) * sc_count * 4));
+    uint8_t* exponents = static_cast<uint8_t*>(bump.alloc(static_cast<size_t>(E) * sc_count));
     if (copy) {
       const TensorInfo& tp = source(ep.name);
       const TensorInfo& ts = source(es.name);
@@ -246,6 +247,7 @@ struct Inkling2LoaderFamily::Builder : WeightBuilder<Inkling2ExpectedTensor> {
       const uint8_t* ss = static_cast<const uint8_t*>(ts.data);
       uint8_t* hp = bump.host(payload);
       float* hs = bump.host(scales);
+      uint8_t* he = bump.host(exponents);
       const size_t full_sc = static_cast<size_t>(K / 32);
       for (int64_t e = 0; e < E; ++e) {
         for (int64_t r = 0; r < n; ++r) {
@@ -255,6 +257,7 @@ struct Inkling2LoaderFamily::Builder : WeightBuilder<Inkling2ExpectedTensor> {
                       sp + row * static_cast<size_t>(K) + col, pay_row);
           const uint8_t* srow = ss + row * full_sc + col / 32;
           float* drow = hs + static_cast<size_t>(e) * sc_count + static_cast<size_t>(r) * sc_row;
+          std::memcpy(he + static_cast<size_t>(e) * sc_count + static_cast<size_t>(r) * sc_row, srow, sc_row);
           for (size_t b = 0; b < sc_row; ++b) {
             if (srow[b] == 255) fail("'" + es.name + "' holds a NaN scale exponent");
             drow[b] = std::ldexp(1.0f, static_cast<int>(srow[b]) - 127);  // exact
@@ -274,6 +277,8 @@ struct Inkling2LoaderFamily::Builder : WeightBuilder<Inkling2ExpectedTensor> {
       m.cols = k;
       m.scale_block_rows = 1;
       m.scale_block_cols = 32;
+      out.moe.fp8_exponents[static_cast<size_t>(e) * 3 + static_cast<size_t>(slot)] =
+          exponents + static_cast<size_t>(e) * sc_count;
     }
   }
 
@@ -319,9 +324,11 @@ struct Inkling2LoaderFamily::Builder : WeightBuilder<Inkling2ExpectedTensor> {
     const size_t entries = static_cast<size_t>(cfg.n_routed_experts) * 3;
     m.fp4.clear();
     m.fp8.clear();
+    m.fp8_exponents.clear();
     const int64_t I = geo.local_inter, lo = geo.inter_begin;
     if (m.mxfp8) {
       m.fp8.assign(entries, GlmQuantMatrix{});
+      m.fp8_exponents.assign(entries, nullptr);
       load_mx8_stack(p + "experts.w13", /*row_slice=*/true, 2 * lo, 2 * I, 0);
       load_mx8_stack(p + "experts.w2", /*row_slice=*/false, lo, I, 2);
     } else {

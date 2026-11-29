@@ -81,6 +81,10 @@ struct Inkling2MoeResident {
   // table is filled.
   std::vector<GlmFp4Matrix> fp4;
   std::vector<GlmQuantMatrix> fp8;
+  // Beside an MXFP8 table, in its order: the checkpoint's scale exponent
+  // bytes [n, k / 32] of each matrix (2^(byte - 127) is the F32 scale the
+  // matrix holds). The decode register form reads these.
+  std::vector<const uint8_t*> fp8_exponents;
   int64_t local_inter = 0;
 };
 
@@ -133,7 +137,7 @@ struct Inkling2LoaderFamily {
   using PresentMap = std::unordered_map<std::string, Inkling2TensorDesc>;
   struct Builder;  // models/inkling2/loader.cpp
   static const char* who() { return "inkling2 loader"; }
-  static uint64_t loader_format() { return 1; }
+  static uint64_t loader_format() { return 2; }  // 2: the MXFP8 stacks carry their exponent bytes
   static int max_layer(const Config& c) { return c.num_hidden_layers; }
   static int main_layers(const Config& c) { return c.num_hidden_layers; }
   static std::vector<Expected> layer_table(const Config& c, int layer) { return inkling2_expected_layer_tensors(c, layer); }
