@@ -9,6 +9,7 @@
 #include "common/cuda_check.hpp"
 #include "common/dtypes.hpp"
 #include "kernels/pick.hpp"
+#include "kernels/topk_lists.cuh"
 
 namespace dgpp {
 namespace {
@@ -376,52 +377,15 @@ __global__ void block_attn_combine_kernel(const float* __restrict__ partials, in
 
 // ---- the candidate top-K --------------------------------------------------------
 
-struct Cand {
-  float score;
-  int32_t id;
-};
-__device__ __forceinline__ bool better_cand(const Cand& a, const Cand& b) {
-  return a.score > b.score || (a.score == b.score && a.id < b.id);
-}
+// The candidate, its order and the fold of sorted lists: kernels/topk_lists.cuh,
+// shared with the screened head's candidate top-K.
+using topk_lists::better_cand;
+using topk_lists::block_fold_lists;
+using topk_lists::Cand;
+using topk_lists::kTopkThreads;
 
-constexpr int kTopkThreads = 128;
 constexpr int kTopkMaxChunks = 32;
 constexpr int64_t kTopkChunkSpan = 8192;  // vocabulary entries a block (64 a thread)
-
-// Fold `count` descending K-lists (a power of two, kTopkThreads at most;
-// list i's slot j at X[j * kTopkThreads + i]) into list 0, halving the
-// count a round: thread t merges lists 2t and 2t+1 into list t of the other
-// buffer (two-pointer, K steps, ties to the lower id — ids are distinct, so
-// the order is total and the result is the first K of the union's sort
-// however the lists split the row). Every index is a shared-memory one:
-// no register array is indexed at run time (such arrays spill to local
-// memory, which is what made the first chunked form 0.53 ms). Returns the
-// buffer that holds the result.
-template <int K>
-__device__ __forceinline__ Cand* block_fold_lists(Cand* X, Cand* Y, int count) {
-  constexpr int S = kTopkThreads;
-  for (int n = count >> 1; n >= 1; n >>= 1) {
-    const int t = threadIdx.x;
-    if (t < n) {
-      int i = 0, j = 0;
-      for (int o = 0; o < K; ++o) {
-        const Cand a = X[i * S + 2 * t], b = X[j * S + 2 * t + 1];
-        if (better_cand(a, b)) {
-          Y[o * S + t] = a;
-          ++i;
-        } else {
-          Y[o * S + t] = b;
-          ++j;
-        }
-      }
-    }
-    __syncthreads();
-    Cand* tmp = X;
-    X = Y;
-    Y = tmp;
-  }
-  return X;
-}
 
 // Pass 1: block (chunk, row) scans its span of the row — each thread keeps
 // a descending K-list in shared memory (one register tail compare rejects
@@ -672,6 +636,191 @@ __global__ void selector_kernel(
       if (next_anchor != nullptr) *next_anchor = lid[best];
       prev = best;
     }
+  }
+}
+
+// ---- the selector of several slots ----------------------------------------------
+// A step's score table does not depend on the walk: the walk only chooses
+// the row of it that the next step reads. So the tables of every step and
+// slot are computed side by side, a block each, and one block a slot then
+// walks its tables. selector_kernel computes a table, walks a step and goes
+// on to the next, a launch a slot: seven steps in a row, each waiting for
+// its codebook rows.
+//
+// Block (step, slot): the step's hidden row and its 2 x k codebook rows into
+// shared memory, then the k x k table into `ws` [slots][steps][k x k]. A
+// thread asks for its codebook values in runs of kSelectorLoadRun before it
+// stores any. The rows are cold, and a value that is stored before the next
+// is asked for costs a memory round trip of its own.
+//
+// A table entry is selector_kernel's arithmetic. With the unary cap on,
+// that kernel's "u = cap * tanh(u / cap), score = u + dot" is a product and
+// a sum, each rounded. It is written with the unfused intrinsics here: the
+// compiler otherwise makes one fused multiply-add of it in this kernel and
+// a drawn step's masses and the confidences move by a bit.
+constexpr int kSelectorLoadRun = 16;
+
+__global__ void selector_scores_kernel(Dflash2SelectorSlots slots, const uint16_t* __restrict__ pred_cb,
+                                       const uint16_t* __restrict__ succ_cb, int steps, int k, int rank,
+                                       float unary_softcap, float score_softcap, float* __restrict__ ws) {
+  dgpp_pdl_wait();
+  extern __shared__ float sm[];
+  const int l = static_cast<int>(blockIdx.x), q = static_cast<int>(blockIdx.y);
+  const Dflash2SelectorSlot S = slots.s[q];
+  float* h = sm;                  // [rank]
+  float* pred = h + rank;         // [k][rank]
+  float* succ = pred + k * rank;  // [k][rank]
+  const int tid = static_cast<int>(threadIdx.x), bd = static_cast<int>(blockDim.x);
+  const int32_t anchor = static_cast<int32_t>(*S.anchor);
+  for (int r = tid; r < rank; r += bd) h[r] = S.hidden[l * rank + r];
+  for (int i0 = tid; i0 < k * rank; i0 += bd * kSelectorLoadRun) {
+    uint16_t pv[kSelectorLoadRun], sv[kSelectorLoadRun];
+#pragma unroll
+    for (int j = 0; j < kSelectorLoadRun; ++j) {
+      const int i = i0 + j * bd;
+      pv[j] = sv[j] = 0;
+      if (i < k * rank) {
+        const int p = i / rank, r = i % rank;
+        const int32_t pid = l == 0 ? anchor : S.ids[static_cast<int64_t>(l - 1) * k + p];
+        const int32_t sid = S.ids[static_cast<int64_t>(l) * k + p];
+        pv[j] = pred_cb[static_cast<int64_t>(pid) * rank + r];
+        sv[j] = succ_cb[static_cast<int64_t>(sid) * rank + r];
+      }
+    }
+#pragma unroll
+    for (int j = 0; j < kSelectorLoadRun; ++j) {
+      const int i = i0 + j * bd;
+      if (i < k * rank) {
+        pred[i] = bf16_bits_to_float(pv[j]);
+        succ[i] = bf16_bits_to_float(sv[j]);
+      }
+    }
+  }
+  __syncthreads();
+  float* out = ws + (static_cast<int64_t>(q) * steps + l) * k * k;
+  for (int e = tid; e < k * k; e += bd) {
+    const int p = e / k, c = e % k;
+    float dot = 0.0f;
+    for (int r = 0; r < rank; ++r) dot += pred[p * rank + r] * h[r] * succ[c * rank + r];
+    const float u = S.unary[static_cast<int64_t>(l) * k + c];
+    float score = unary_softcap > 0.0f ? __fadd_rn(__fmul_rn(unary_softcap, tanhf(u / unary_softcap)), dot)
+                                       : __fadd_rn(u, dot);
+    if (score_softcap > 0.0f) score = score_softcap * tanhf(score / score_softcap);
+    out[e] = score;
+  }
+}
+
+// One block a slot: the slot's `steps` tables into shared memory, then
+// selector_kernel's walk on thread 0, statement for statement (the walk of
+// a rank above zero: the draw is keyed on pos[l + 1]).
+__global__ void selector_walk_kernel(Dflash2SelectorSlots slots, const float* __restrict__ ws, int steps, int k,
+                                     float conf_bias, float conf_slope) {
+  dgpp_pdl_wait();
+  extern __shared__ float sm[];
+  const int q = static_cast<int>(blockIdx.x);
+  const Dflash2SelectorSlot S = slots.s[q];
+  const int tid = static_cast<int>(threadIdx.x);
+  float* tables = sm;              // [steps][k][k]
+  float* ex = sm + steps * k * k;  // [k] the sampled step's exps
+  const float* src = ws + static_cast<int64_t>(q) * steps * k * k;
+  for (int i = tid; i < steps * k * k; i += static_cast<int>(blockDim.x)) tables[i] = src[i];
+  __syncthreads();
+  if (tid != 0) return;
+  const SampleSpec* spec = S.spec;
+  DraftProposal* proposal = S.proposal;
+  DraftProposal* proposal_host = S.proposal_host;
+  const int64_t* pos = S.pos;
+  float* conf = S.conf;
+  const bool sampled = spec != nullptr && spec->temperature > 0.0f;
+  const float T = sampled ? (spec->draft_temperature > 0.0f ? spec->draft_temperature : spec->temperature) : 1.0f;
+  int prev = 0;
+  for (int l = 0; l < steps; ++l) {
+    const float* sc = tables + l * k * k;
+    const int32_t* lid = S.ids + static_cast<int64_t>(l) * k;
+    int best = 0;
+    for (int c = 1; c < k; ++c)
+      if (sc[prev * k + c] > sc[prev * k + best]) best = c;
+    float den = 0.0f;
+    if (sampled) {
+      const float mx = __fdiv_rn(sc[prev * k + best], T);
+      for (int c = 0; c < k; ++c) {
+        ex[c] = expf(__fsub_rn(__fdiv_rn(sc[prev * k + c], T), mx));
+        den = __fadd_rn(den, ex[c]);
+      }
+      if (spec->top_k > 0 || spec->top_p < 1.0f || spec->min_p > 0.0f) {
+        int order[64];
+        for (int c = 0; c < k; ++c) order[c] = c;
+        for (int i = 1; i < k; ++i) {  // insertion sort by (mass desc, id asc)
+          const int oi = order[i];
+          int j = i;
+          while (j > 0 && (ex[order[j - 1]] < ex[oi] ||
+                           (ex[order[j - 1]] == ex[oi] && lid[order[j - 1]] > lid[oi]))) {
+            order[j] = order[j - 1];
+            --j;
+          }
+          order[j] = oi;
+        }
+        int keep = k;
+        if (spec->top_k > 0 && spec->top_k < keep) keep = spec->top_k;
+        if (spec->min_p > 0.0f) {
+          const float floor_mass = spec->min_p * ex[order[0]];
+          int n = 0;
+          while (n < keep && ex[order[n]] >= floor_mass) ++n;
+          keep = n > 0 ? n : 1;
+        }
+        if (spec->top_p < 1.0f) {
+          float cum = 0.0f;
+          int n = 0;
+          while (n < keep) {
+            cum = __fadd_rn(cum, __fdiv_rn(ex[order[n]], den));
+            ++n;
+            if (cum >= spec->top_p) break;
+          }
+          keep = n;
+        }
+        float kept = 0.0f;
+        for (int i = 0; i < k; ++i) {
+          if (i >= keep) ex[order[i]] = 0.0f;
+          else kept = __fadd_rn(kept, ex[order[i]]);
+        }
+        den = kept;
+      }
+      const uint64_t seed = spec->seed ^ kSampleDraftSeedMix ^ (static_cast<uint64_t>(l + 1) * 0xD1B54A32D192ED03ull);
+      const int64_t p = pos != nullptr ? pos[l + 1] : static_cast<int64_t>(l + 1);
+      const double u = uniform01(seed, static_cast<uint64_t>(p < 0 ? 0 : p));
+      double cum = 0.0;
+      int chosen = -1, last_live = 0;
+      for (int c = 0; c < k; ++c) {
+        if (ex[c] <= 0.0f) continue;
+        last_live = c;
+        cum += static_cast<double>(ex[c]) / static_cast<double>(den);
+        if (cum > u) {
+          chosen = c;
+          break;
+        }
+      }
+      best = chosen >= 0 ? chosen : last_live;  // rounding past 1: the last survivor
+      if (proposal != nullptr) write_proposal(proposal + l, lid, ex, den, k, lid[best]);
+      if (proposal_host != nullptr) write_proposal(proposal_host + l, lid, ex, den, k, lid[best]);
+    } else if (proposal != nullptr || proposal_host != nullptr) {
+      if (proposal != nullptr) proposal[l].n = 0;
+      if (proposal_host != nullptr) proposal_host[l].n = 0;
+    }
+    if (conf != nullptr) {
+      float qm;
+      if (sampled) {
+        qm = __fdiv_rn(ex[best], den);
+      } else {
+        const float mx = sc[prev * k + best];
+        float d = 0.0f;
+        for (int c = 0; c < k; ++c) d = __fadd_rn(d, expf(__fsub_rn(sc[prev * k + c], mx)));
+        qm = __fdiv_rn(1.0f, d);
+      }
+      qm = fminf(fmaxf(qm, 1e-6f), 1.0f - 1e-6f);
+      conf[l] = fminf(fmaxf(conf_bias + conf_slope * logf(qm / (1.0f - qm)), -30.0f), 30.0f);
+    }
+    S.tokens[l] = lid[best];
+    prev = best;
   }
 }
 
@@ -984,6 +1133,43 @@ void dflash2_selector_walk(const int32_t* ids, const float* unary, const float* 
                                             steps, k, rank, pos, spec, proposal, proposal_host,
                                             conf, 0, nullptr, nullptr, 0, unary_softcap, score_softcap,
                                             conf_bias, conf_slope);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+
+bool dflash2_selector_walk_slots_fits(int steps, int k, int rank) {
+  // A table block stages the hidden row and 2 x k codebook rows, a walk
+  // block its slot's tables and a step's exps, both under the static limit.
+  return steps > 0 && k >= 2 && rank > 0 && static_cast<size_t>(rank) * (2 * k + 1) * 4 <= 47u * 1024 &&
+         (static_cast<size_t>(steps) * k * k + k) * 4 <= 47u * 1024;
+}
+
+void dflash2_selector_walk_slots(const Dflash2SelectorSlots& slots, int n_slots, const uint16_t* pred_cb,
+                                 const uint16_t* succ_cb, int steps, int k, int rank, float* ws,
+                                 cudaStream_t stream, float unary_softcap, float score_softcap, float conf_bias,
+                                 float conf_slope) {
+  if (steps <= 0 || n_slots <= 0) return;
+  if (n_slots > kDflash2SelectorMaxSlots)
+    throw std::invalid_argument("dflash2_selector_walk_slots: more slots than kDflash2SelectorMaxSlots");
+  if (k < 2 || rank <= 0 || pred_cb == nullptr || succ_cb == nullptr || ws == nullptr)
+    throw std::invalid_argument("dflash2_selector_walk_slots: k/rank/codebooks/workspace");
+  for (int q = 0; q < n_slots; ++q) {
+    const Dflash2SelectorSlot& s = slots.s[q];
+    if (!s.ids || !s.unary || !s.hidden || !s.anchor || !s.tokens)
+      throw std::invalid_argument("dflash2_selector_walk_slots: a slot's buffers");
+    if (s.spec != nullptr && k > kSampleProposalMax)
+      throw std::invalid_argument("dflash2_selector_walk_slots: the proposal holds at most kSampleProposalMax candidates");
+    if (s.spec != nullptr && steps > kSampleProposalSlots && (s.proposal != nullptr || s.proposal_host != nullptr))
+      throw std::invalid_argument("dflash2_selector_walk_slots: more steps than proposal slots");
+  }
+  if (!dflash2_selector_walk_slots_fits(steps, k, rank))
+    throw std::invalid_argument("dflash2_selector_walk_slots: shared memory over the static limit");
+  const size_t table_smem = static_cast<size_t>(rank) * (2 * k + 1) * 4;
+  const size_t walk_smem = (static_cast<size_t>(steps) * k * k + k) * 4;
+  selector_scores_kernel<<<dim3(static_cast<unsigned>(steps), static_cast<unsigned>(n_slots)), 256, table_smem,
+                           stream>>>(slots, pred_cb, succ_cb, steps, k, rank, unary_softcap, score_softcap, ws);
+  DGPP_CUDA_OK(cudaGetLastError());
+  selector_walk_kernel<<<static_cast<unsigned>(n_slots), 256, walk_smem, stream>>>(slots, ws, steps, k, conf_bias,
+                                                                                 conf_slope);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 

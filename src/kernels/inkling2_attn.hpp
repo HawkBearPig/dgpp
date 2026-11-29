@@ -19,8 +19,11 @@
 //                 q . k * scale + bias[position - key], an online softmax,
 //                 probabilities rounded to BF16 for the V accumulation, the
 //                 denominator unrounded. The row's sink logit enters split
-//                 0's running maximum and sum before its first tile
-//   combine       the splits merged, out = bf16(C / L * sigmoid(gate))
+//                 0's running maximum and sum before its first tile. A
+//                 split without keys leaves its table entries unwritten
+//   combine       the row's splits that hold keys merged (the same sums as
+//                 over every split, a keyless one adding zero),
+//                 out = bf16(C / L * sigmoid(gate))
 //
 // A local layer attends [max(0, pos - window + 1), pos]. A row with a
 // negative position is padding: it writes no cache row and no state.
@@ -145,9 +148,11 @@ void ink2_attn_prefill(const Ink2AttnPrefillArgs& args, cudaStream_t stream);
 int ink2_attn_prefill_rows_per_block(int local_heads, int kv_heads);
 
 // out[r, h x 128 + d] = bf16(C / L * sigmoid(gate[r * gate_stride + h x 128 + d])),
-// 0 when every split is empty. out rows are lh x 128 wide.
+// 0 for a row with a negative position. out rows are lh x 128 wide. `pos`
+// and `window` are the ones ink2_attn_partial ran with: they name the splits
+// of a row that hold keys, the only table entries the partial launch wrote.
 void ink2_attn_combine(const float* m_ws, const float* l_ws, const float* c_ws, const uint16_t* gate,
-                       int64_t gate_stride, int rows, int n_split, int local_heads, uint16_t* out,
-                       cudaStream_t stream);
+                       int64_t gate_stride, const int64_t* pos, int window, int rows, int n_split, int local_heads,
+                       uint16_t* out, cudaStream_t stream);
 
 }  // namespace dgpp

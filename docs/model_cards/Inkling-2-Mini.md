@@ -219,12 +219,11 @@ a shortlist would leave out. The loop guidance template runs this draft.
 
 One of the bundled draft's layers attends over the whole context, where the
 DFlash2 draft reads the last 2,048 positions. On an answer that leans on
-text 32K to 64K tokens back the bundled draft therefore proposes better:
-the same long-context probe decodes 70.0 tok/s with it on one node at 32K
-and 57.1 with the DFlash2 draft. Short prompts and contexts of 256K and
-more go the other way, because the bundled draft's whole-context layer
-grows with the context. A deployment that mostly answers from long
-documents can serve the bundled draft.
+text about 32K tokens back the bundled draft therefore proposes better, and
+the long-context probe at 32K is where that shows. Short prompts and longer
+contexts go the other way, because the bundled draft's whole-context layer
+grows with the context. A deployment that mostly answers from documents of
+that size can serve the bundled draft.
 
 ## Loop guidance
 

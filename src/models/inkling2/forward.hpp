@@ -257,9 +257,9 @@ class Inkling2Model : public SessionModel<Inkling2Model> {
   void groups(const Walk& w, Fn&& fn) const;
   void visit(int v, Walk& w, Outputs* capture_out);
   void blend(const float* dest, const float* message, const Inkling2ControllerResident& c, const uint16_t* norm_w,
-             uint16_t* out, int rows);
+             uint16_t* out, int rows, bool decode);
   void blend_group(const float* const* dest, const float* const* message, const Inkling2ControllerResident* const* c,
-                   const uint16_t* const* norm_w, uint16_t* const* out, int streams, int rows);
+                   const uint16_t* const* norm_w, uint16_t* const* out, int streams, int rows, bool decode);
   Inkling2Ring ring_of(int visit) const;
   uint16_t* stage(uint16_t* fallback, int T, int width, bool capture);
   void fold(uint16_t* buf, int T, int width, bool capture);

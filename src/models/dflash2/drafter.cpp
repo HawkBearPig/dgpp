@@ -174,6 +174,7 @@ void DFlash2Drafter::init(const DFlash2Host& h, const DFlash2Config& cfg, DFlash
   df_topk_ws_bytes_ = dflash2_topk_ws_bytes(h.vocab_count, BR, cfg_.selector_top_k);
   DGPP_CUDA_OK(cudaMalloc(&df_topk_ws_, df_topk_ws_bytes_));
   DGPP_CUDA_OK(cudaMalloc(&df_hidden32_, static_cast<size_t>(BR) * cfg_.selector_rank * 4));
+  DGPP_CUDA_OK(cudaMalloc(&df_sel_ws_, dflash2_selector_ws_elems(df_batch_, D, cfg_.selector_top_k) * 4));
   if (cfg_.backbone == DFlash2Config::Backbone::MiniMaxM3 || ink) {
     DGPP_CUDA_OK(
         cudaMalloc(&df_markov_logits_, static_cast<size_t>(df_batch_) * h.vocab_count * 4));
@@ -249,6 +250,7 @@ void DFlash2Drafter::free() {
   cudaFree(df_logits_);
   cudaFree(df_topk_ws_);
   cudaFree(df_hidden32_);
+  cudaFree(df_sel_ws_);
   cudaFree(df_markov_logits_);
   cudaFree(df_markov_ids_);
   cudaFree(df_markov_scores_);
@@ -287,6 +289,7 @@ void DFlash2Drafter::free() {
   df_topk_ws_ = nullptr;
   df_topk_ws_bytes_ = 0;
   df_hidden32_ = nullptr;
+  df_sel_ws_ = nullptr;
   df_markov_logits_ = nullptr;
   df_markov_ids_ = nullptr;
   df_markov_scores_ = nullptr;
@@ -797,33 +800,62 @@ void DFlash2Drafter::block_select(int slots, const int* reqs, bool capture) {
   // rows k*QR + 1 .. k*QR + D; the anchor rows' logits and top-K go
   // unread).
   const int R = slots * QR;
-  h_.head(df_h_, df_logits_, R);
   if (cfg_.backbone == DFlash2Config::Backbone::MiniMaxM3) {
+    h_.head(df_h_, df_logits_, R);
     minimax_select(slots, reqs, capture);
     return;
   }
   if (cfg_.backbone == DFlash2Config::Backbone::Inkling2) {
+    h_.head(df_h_, df_logits_, R);
     inkling2_select(slots, reqs, capture);
     return;
   }
-  dflash2_topk_f32(df_logits_, df_ids_, df_sc_, V, R, topk, h_.stream, df_topk_ws_, df_topk_ws_bytes_);
+  // The selector reads each row's top-K and nothing else of the head rows:
+  // a host whose head goes straight to that top-K writes it here, and the
+  // head rows and their scan are not launched.
+  if (!(h_.head_topk && h_.head_topk(df_h_, R, topk, df_ids_, df_sc_))) {
+    h_.head(df_h_, df_logits_, R);
+    dflash2_topk_f32(df_logits_, df_ids_, df_sc_, V, R, topk, h_.stream, df_topk_ws_, df_topk_ws_bytes_);
+  }
   gather_candidates(R, df_ids_, df_sc_, capture);
   h_.gemm->matmul(df_h_, w_.hidden_projection, df_hidden32_, R, rank, H, DType::BF16, GemmOut::F32,
                   static_cast<size_t>(H), h_.gemm_ws, h_.gemm_ws_bytes, h_.stream);
-  for (int k = 0; k < slots; ++k) {
+  const float unary_cap = cfg_.softcap_after_correction ? 0.0f : cfg_.logit_softcap;
+  const float score_cap = cfg_.softcap_after_correction ? cfg_.logit_softcap : 0.0f;
+  // A slot's walk arguments: its mask rows' candidates, scores and hidden
+  // projections, its anchor, and its request's spec, proposals and
+  // confidence row.
+  const auto slot_of = [&](int k) {
     const size_t ro = static_cast<size_t>(k) * QR, co = static_cast<size_t>(k) * D, mo = ro + 1;
     const size_t po =
         sampled ? static_cast<size_t>(reqs[k]) * static_cast<size_t>(df_props_stride_) : 0;
-    dflash2_selector_walk(df_ids_ + mo * topk, df_sc_ + mo * topk, df_hidden32_ + mo * rank,
-                          w_.pred_codebook, w_.succ_codebook, df_tokens_ + ro, df_tok_ + co, D,
-                          topk, rank, h_.stream, sampled ? df_pos_ + ro : nullptr,
-                          sampled ? df_specs_ + reqs[k] : nullptr,
-                          sampled ? df_props_ + po : nullptr,
-                          sampled && df_props_h_ != nullptr ? df_props_h_ + po : nullptr,
-                          reqs != nullptr ? df_conf_ + static_cast<size_t>(reqs[k]) * D : nullptr,
-                          cfg_.softcap_after_correction ? 0.0f : cfg_.logit_softcap,
-                          cfg_.softcap_after_correction ? cfg_.logit_softcap : 0.0f, conf_fit_.bias,
-                          conf_fit_.slope);
+    Dflash2SelectorSlot s;
+    s.ids = df_ids_ + mo * topk;
+    s.unary = df_sc_ + mo * topk;
+    s.hidden = df_hidden32_ + mo * rank;
+    s.anchor = df_tokens_ + ro;
+    s.tokens = df_tok_ + co;
+    s.pos = sampled ? df_pos_ + ro : nullptr;
+    s.spec = sampled ? df_specs_ + reqs[k] : nullptr;
+    s.proposal = sampled ? df_props_ + po : nullptr;
+    s.proposal_host = sampled && df_props_h_ != nullptr ? df_props_h_ + po : nullptr;
+    s.conf = reqs != nullptr ? df_conf_ + static_cast<size_t>(reqs[k]) * D : nullptr;
+    return s;
+  };
+  if (slots <= kDflash2SelectorMaxSlots && dflash2_selector_walk_slots_fits(D, topk, rank)) {
+    // Every slot's step tables side by side, then a walk a slot: two
+    // launches whatever the slot count.
+    Dflash2SelectorSlots all;
+    for (int k = 0; k < slots; ++k) all.s[k] = slot_of(k);
+    dflash2_selector_walk_slots(all, slots, w_.pred_codebook, w_.succ_codebook, D, topk, rank, df_sel_ws_, h_.stream,
+                                unary_cap, score_cap, conf_fit_.bias, conf_fit_.slope);
+    return;
+  }
+  for (int k = 0; k < slots; ++k) {
+    const Dflash2SelectorSlot s = slot_of(k);
+    dflash2_selector_walk(s.ids, s.unary, s.hidden, w_.pred_codebook, w_.succ_codebook, s.anchor, s.tokens, D, topk,
+                          rank, h_.stream, s.pos, s.spec, s.proposal, s.proposal_host, s.conf, unary_cap, score_cap,
+                          conf_fit_.bias, conf_fit_.slope);
   }
 }
 

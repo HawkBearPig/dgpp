@@ -335,6 +335,22 @@ void launch_moe_grouped_mma_fp4_f32(const uint16_t* act, size_t act_stride, cons
                                     size_t out_stride, int n, int k, cudaStream_t stream,
                                     const int32_t* act_rows = nullptr, int fp4_group = kFp4Group,
                                     int tile_rows = 64);
+// The decode form of the grouped fp8 product on a 1 x 32 scale grid
+// (2026-11-29): the views' scale_shift_rows 0 and scale_shift_cols 5, a scale
+// a weight row and 32 codes — MXFP8. The caller answers for the grid and
+// for the scales' form: the kernel reads the checkpoint's exponent byte per
+// row and 32 codes from the view's fp8_exponents ([n, k / 32], the scale
+// 2^(byte - 127)), not the F32 scales the tile kernels read, and does not
+// look at the view's shifts.
+// A lane loads its row's codes into registers, a whole line of four rows an
+// instruction, so the weight bytes cross memory once and are never staged. Segments of at most 64 rows, k a multiple
+// of 32, 16-byte aligned activation rows (..._accepts). Every output is
+// bitwise launch_moe_grouped_mma_f32's.
+bool moe_grouped_mma_fp8_reg_accepts(const uint16_t* act, size_t act_stride, int max_rows, int k);
+void launch_moe_grouped_mma_fp8_reg_f32(const uint16_t* act, size_t act_stride, const MoeSegment* segs, int n_segs,
+                                        int max_rows, const MoeExpertView* views, int which, float* out,
+                                        size_t out_stride, int n, int k, cudaStream_t stream,
+                                        const int32_t* act_rows = nullptr);
 // The reference kernel's grouped form (the microbench's A/B and the gate).
 void launch_moe_grouped_mma_fp4_ref_bf16(const uint16_t* act, size_t act_stride,
                                          const MoeSegment* segs, int n_segs,

@@ -201,6 +201,11 @@ class CublasLtGemm : public IGemm {
   // walks and off for its prefill walks when a short prefill chunk must stay
   // bitwise the rows of a long one. Off by default.
   void set_decode_split_k(bool on);
+  // Under the tensor-core form, registered companions of mid-size matrices take the packed multi
+  // form (mma_gemv.hpp's launch_mma_gemv_bf12_multi) where it accepts them, the launch is unsplit
+  // and it pays: one product from matmul, the products of a matmul_group in one launch. Bitwise the
+  // BF16 launch. Off by default: a model turns it on for its own shapes.
+  void set_bf12_mma_multi(bool on);
   int decode_mma_max_rows() const override;
 
   // A lossless 12-bit companion of a bf16 weight (bf12_gemv.hpp): the GEMV

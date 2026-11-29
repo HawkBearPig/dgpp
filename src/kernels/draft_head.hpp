@@ -75,6 +75,16 @@ class DraftHead {
   // each call. Kernel nodes only: capture-safe.
   bool logits(const HeadMatrix& head, const uint16_t* hidden, size_t stride, int rows, float* out,
               size_t out_stride, cudaStream_t stream);
+  // Each row's top k_top of those masked logits (descending score, ties to
+  // the lower id) into ids [rows][k_top] and scores [rows][k_top], straight
+  // from the candidate blocks: what logits() followed by a top-K of its rows
+  // leaves, bit for bit, without the rows. True when it took the call. False
+  // (nothing launched) when the screen is off, rows exceed the ceiling,
+  // k_top is not kHeadScreenTopK or the head is the fp8 or the int8 plane
+  // form: the caller then runs logits() and its own top-K. Kernel nodes
+  // only: capture-safe.
+  bool topk(const HeadMatrix& head, const uint16_t* hidden, size_t stride, int rows, int k_top, int32_t* ids,
+            float* scores, cudaStream_t stream);
 
  private:
   int blocks_ = 0;
@@ -82,6 +92,8 @@ class DraftHead {
   size_t bytes_ = 0;
   uint8_t* storage_ = nullptr;
   uint8_t* scratch_storage_ = nullptr;
+  uint8_t* topk_ws_ = nullptr;  // inside scratch_storage_
+  size_t topk_ws_bytes_ = 0;
   HeadScreen screen_;
   HeadScreenScratch scratch_;
 };

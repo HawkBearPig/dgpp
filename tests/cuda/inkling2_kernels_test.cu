@@ -22,9 +22,14 @@
 
 #include "common/cuda_check.hpp"
 #include "common/dtypes.hpp"
+#include "kernels/bf12_gemv.hpp"
+#include "kernels/bf16_gemv.hpp"
 #include "kernels/device_copy.hpp"
+#include "kernels/gemv_wide.hpp"
 #include "kernels/glm_moe_launch.hpp"
 #include "kernels/inkling2.hpp"
+#include "kernels/minimax.hpp"
+#include "kernels/mma_gemv.hpp"
 
 using dgpp::bf16_bits_to_float;
 using dgpp::float_to_bf16_bits;
@@ -167,6 +172,66 @@ void test_quantizers(const std::string& dump_path) {
     }
   std::printf("quantizers: worst error over the block maximum, nvfp4 %.4f, mxfp8 %.4f\n", worst4, worst8);
   require(worst4 <= 0.26 && worst8 <= 0.07, "quantizers: reconstruction error out of range");
+}
+
+// The quantizer kernels on the rows a decode pass and a reader chunk give
+// them (2,304 and 1,152 wide) with a zero row, a row of negative zeros, an
+// outlier row and NaNs at the first, a middle and the last value of a block.
+// NVFP4: a launch on 16-byte aligned rows takes the vector kernel and a
+// launch off that grid the scalar one, and the two agree bit for bit. The
+// host statement is no reference for a NaN row: its row maximum is a chain
+// of comparisons and the kernels' is fmaxf, which skips a NaN. MXFP8: the
+// warp kernel against the host statement, whose block maximum is the chain
+// the kernel follows from the last NaN lane. A NaN matches a NaN.
+void test_quantizer_forms() {
+  const int rows = 10;
+  for (int k : {2304, 1152, 256}) {
+    std::vector<uint16_t> x(static_cast<size_t>(rows) * k);
+    Rng rng(static_cast<uint64_t>(k));
+    for (int r = 0; r < rows; ++r)
+      for (int c = 0; c < k; ++c) {
+        float v = 3.0f * rng.normal3();
+        if (r == 0) v = 0.0f;
+        if (r == 1) v = -0.0f;
+        if (r == 2) v = c == k - 5 ? 2.0e4f : 1e-2f * rng.unit();
+        if (r == 3) v = 1e-20f * rng.unit();
+        x[static_cast<size_t>(r) * k + c] = float_to_bf16_bits(v);
+      }
+    // Rows 4 to 6 carry NaNs: 4 at block starts and ends, 5 in the last value of the row,
+    // 6 everywhere in one block.
+    for (int c : {0, 15, 16, 31, 32, 95, 100, k - 32, k - 17}) x[static_cast<size_t>(4) * k + c] = 0x7FC1;
+    x[static_cast<size_t>(5) * k + k - 1] = 0xFFC0;
+    for (int c = 64; c < 96; ++c) x[static_cast<size_t>(6) * k + c] = 0x7FC0;
+
+    // The same values one element off the 16-byte grid.
+    Dev<uint16_t> dx(x), dx_off(x.size() + 1), dinner(x.size()), dinner_off(x.size() + 1), dmx(x.size());
+    Dev<float> douter(static_cast<size_t>(rows)), douter_off(static_cast<size_t>(rows));
+    DGPP_CUDA_OK(cudaMemcpy(dx_off.p + 1, x.data(), x.size() * sizeof(uint16_t), cudaMemcpyHostToDevice));
+    dgpp::ink2_quantize_nvfp4(dx.p, k, rows, k, dinner.p, k, douter.p, nullptr, nullptr);
+    dgpp::ink2_quantize_nvfp4(dx_off.p + 1, k, rows, k, dinner_off.p + 1, k, douter_off.p, nullptr, nullptr);
+    dgpp::ink2_requantize_mxfp8(dx.p, k, rows, k, dmx.p, k, nullptr);
+    DGPP_CUDA_OK(cudaDeviceSynchronize());
+    const auto inner = dinner.download(), inner_off = dinner_off.download(), mx = dmx.download();
+    const auto outer = douter.download(), outer_off = douter_off.download();
+    size_t inner_diff = 0, outer_diff = 0, mx_diff = 0;
+    for (size_t i = 0; i < x.size(); ++i) inner_diff += inner[i] != inner_off[i + 1];
+    for (int r = 0; r < rows; ++r)
+      outer_diff += std::memcmp(&outer[static_cast<size_t>(r)], &outer_off[static_cast<size_t>(r)], 4) != 0;
+    const auto is_nan = [](uint16_t b) { return (b & 0x7F80u) == 0x7F80u && (b & 0x007Fu) != 0; };
+    std::vector<uint16_t> host_mx(static_cast<size_t>(k));
+    for (int r = 0; r < rows; ++r) {
+      dgpp::ink2_requantize_mxfp8_host(x.data() + static_cast<size_t>(r) * k, k, host_mx.data());
+      for (int c = 0; c < k; ++c) {
+        const uint16_t got = mx[static_cast<size_t>(r) * k + c], want = host_mx[static_cast<size_t>(c)];
+        mx_diff += !(got == want || (is_nan(got) && is_nan(want)));
+      }
+    }
+    std::printf("quantizer forms, k %d: nvfp4 vector vs scalar kernel inner %zu, outer %zu; mxfp8 vs host %zu differing\n",
+                k, inner_diff, outer_diff, mx_diff);
+    require(inner_diff == 0 && outer_diff == 0, "quantizer forms: the vector NVFP4 kernel differs from the scalar one");
+    require(mx_diff == 0, "quantizer forms: the MXFP8 kernel differs from the host statement");
+  }
+  std::printf("[ OK ] the quantizer kernels' forms agree, NaN and zero rows included\n");
 }
 
 // ---- the convolution ring ---------------------------------------------------------------
@@ -505,6 +570,529 @@ void test_blend_group() {
   std::printf("blend group: three streams a launch are each stream's own launch, bit for bit\n");
 }
 
+// ---- the decode forms of the mix and the controllers ---------------------------------------
+
+namespace {
+template <class T>
+bool same_bits(const std::vector<T>& a, const std::vector<T>& b) {
+  return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(T)) == 0;
+}
+
+std::vector<uint16_t> bf16_values(Rng& rng, size_t count, float scale) {
+  std::vector<uint16_t> v(count);
+  for (auto& e : v) e = float_to_bf16_bits(scale * rng.normal3());
+  return v;
+}
+
+// A packed matrix's arrays on the device.
+struct PackedOnDevice {
+  Dev<uint8_t> packed;
+  Dev<uint32_t> rows, esc;
+  Dev<uint16_t> raw;
+  dgpp::Bf12Matrix m;
+  PackedOnDevice(const dgpp::Bf12Host& h, int n, int k) : packed(h.packed), rows(h.rows), esc(h.esc), raw(h.raw) {
+    m.packed = packed.p;
+    m.rows = rows.p;
+    m.esc = esc.p;
+    m.raw = raw.p;
+    m.n = n;
+    m.k = k;
+  }
+};
+}  // namespace
+
+// A decode pass of one to eight rows takes the staged mix. It is the unstaged
+// launch bit for bit at every row count, source count and query count, with
+// and without the norm and the addend, at the model's width and a short one,
+// and two mixes in one launch are each mix's own launch.
+void test_mix_forms() {
+  int cases = 0;
+  for (const int H : {2304, 264}) {
+    for (int rows = 1; rows <= dgpp::kInk2StagedRows; ++rows) {
+      Rng rng(700 + 31 * static_cast<uint64_t>(rows) + static_cast<uint64_t>(H));
+      const size_t plane = static_cast<size_t>(rows) * H;
+      const int planes = 2 * dgpp::kInk2MaxSources + 3;
+      std::vector<uint16_t> states = bf16_values(rng, static_cast<size_t>(planes) * plane, 1.0f);
+      // A plane of larger values, and a zero row and a row of tiny and large values in two others.
+      for (size_t i = 0; i < plane; ++i) states[2 * plane + i] = float_to_bf16_bits(40.0f * rng.normal3());
+      for (int d = 0; d < H; ++d) states[plane + static_cast<size_t>(d)] = 0;
+      if (rows > 1)
+        for (int d = 0; d < H; ++d) states[3 * plane + static_cast<size_t>(H) + d] = float_to_bf16_bits((d % 7) ? 1e-20f : -3e4f);
+      Dev<uint16_t> dstates(states);
+      std::vector<float> queries(static_cast<size_t>(8) * H);
+      for (auto& v : queries) v = rng.normal3() / std::sqrt(static_cast<float>(H));
+      Dev<float> dq(queries);
+      Dev<uint16_t> dnorm(bf16_values(rng, static_cast<size_t>(4) * H, 1.0f));
+      Dev<uint16_t> ob(4 * plane), ob_ref(4 * plane);
+      Dev<float> of(4 * plane), of_ref(4 * plane), of2(4 * plane), of2_ref(4 * plane);
+      const auto state = [&](int i) { return dstates.p + static_cast<size_t>(i) * plane; };
+      const auto args = [&](int n_stack, int nq, bool normed, bool addend, int first_plane, const float* q,
+                            uint16_t* bf16_out, float* f32_out) {
+        dgpp::Ink2MixArgs m;
+        for (int n = 0; n < n_stack; ++n) m.stack[n] = state(first_plane + n);
+        m.n_stack = n_stack;
+        m.last = state(first_plane + n_stack);
+        m.addend = addend ? state(first_plane + n_stack + 1) : nullptr;
+        m.queries = q;
+        m.n_queries = nq;
+        for (int j = 0; j < nq; ++j) {
+          if (normed) {
+            m.norm_w[j] = dnorm.p + static_cast<size_t>(j) * H;
+            m.out_bf16[j] = bf16_out + static_cast<size_t>(j) * plane;
+          } else {
+            m.out_f32[j] = f32_out + static_cast<size_t>(j) * plane;
+          }
+        }
+        m.norm_eps = 1e-6f;
+        m.rows = rows;
+        m.hidden = H;
+        m.decode = true;
+        return m;
+      };
+      for (const int n_stack : {0, 1, 4, dgpp::kInk2MaxSources}) {
+        for (const int nq : {1, 3, 4}) {
+          for (const bool normed : {false, true}) {
+            for (const bool addend : {false, true}) {
+              dgpp::ink2_mix(args(n_stack, nq, normed, addend, 0, dq.p, ob.p, of.p), nullptr);
+              dgpp::ink2_mix_ref(args(n_stack, nq, normed, addend, 0, dq.p, ob_ref.p, of_ref.p), nullptr);
+              DGPP_CUDA_OK(cudaDeviceSynchronize());
+              const bool same = normed ? same_bits(ob.download(), ob_ref.download()) : same_bits(of.download(), of_ref.download());
+              require(same, "mix forms: the staged mix differs from the unstaged launch at width " + std::to_string(H) +
+                                ", " + std::to_string(rows) + " rows, " + std::to_string(n_stack + 1) + " sources, " +
+                                std::to_string(nq) + " queries");
+              ++cases;
+            }
+          }
+        }
+        // A destination mix of one or three queries and a message mix of four in one launch.
+        for (const int nq : {1, 3}) {
+          const int bank = 1 + (n_stack + nq) % dgpp::kInk2MaxSources;
+          const int bank_plane = dgpp::kInk2MaxSources + 2;
+          dgpp::ink2_mix_pair(args(n_stack, nq, false, false, 0, dq.p, nullptr, of.p),
+                              args(bank - 1, 4, false, false, bank_plane, dq.p + static_cast<size_t>(4) * H, nullptr, of2.p),
+                              nullptr);
+          dgpp::ink2_mix_ref(args(n_stack, nq, false, false, 0, dq.p, nullptr, of_ref.p), nullptr);
+          dgpp::ink2_mix_ref(args(bank - 1, 4, false, false, bank_plane, dq.p + static_cast<size_t>(4) * H, nullptr, of2_ref.p),
+                             nullptr);
+          DGPP_CUDA_OK(cudaDeviceSynchronize());
+          require(same_bits(of.download(), of_ref.download()) && same_bits(of2.download(), of2_ref.download()),
+                  "mix forms: two mixes in one launch differ from their own launches at width " + std::to_string(H) + ", " +
+                      std::to_string(rows) + " rows");
+          ++cases;
+        }
+      }
+    }
+  }
+  std::printf("mix forms: the staged mix and the paired launch are the unstaged launches, bit for bit (%d cases)\n", cases);
+}
+
+// The controllers' stages on a decode pass. The pair norm and the blend that
+// load a thread's elements together are the reference kernels bit for bit.
+// The rank projection and the gains on their own launches are the GEMV
+// launches the GEMM wrapper issues for the same rows, bit for bit: on packed
+// rows with escapes, a row the packing keeps BF16 and a zero row, on the BF16
+// rows of a packed matrix, on a matrix without a companion, for one stream
+// and three, with and without the request for the gains' weights.
+void test_controller_forms() {
+  (void)dgpp::gemv::enable_wide_rows();
+  int cases = 0;
+  // The pair norm and the blend.
+  for (const int H : {2304, 264}) {
+    for (int rows = 1; rows <= 8; ++rows) {
+      const int streams = 3;
+      Rng rng(900 + 17 * static_cast<uint64_t>(rows) + static_cast<uint64_t>(H));
+      const size_t plane = static_cast<size_t>(rows) * H;
+      std::vector<float> states(static_cast<size_t>(2 * streams) * plane);
+      for (auto& v : states) v = 1.3f * rng.normal3();
+      for (int d = 0; d < H; ++d) states[static_cast<size_t>(d)] = 0.0f;
+      std::vector<float> gf(static_cast<size_t>(streams) * plane * 2);
+      for (auto& v : gf) v = 1.5f * rng.normal3();
+      Dev<float> dstates(states), dgf(gf);
+      Dev<uint16_t> dnorm(bf16_values(rng, static_cast<size_t>(streams) * H, 1.0f));
+      Dev<uint16_t> pair(static_cast<size_t>(streams) * plane * 2), pair_ref(static_cast<size_t>(streams) * plane * 2);
+      Dev<uint16_t> out(static_cast<size_t>(streams) * plane), out_ref(static_cast<size_t>(streams) * plane);
+      dgpp::Ink2BlendGroup g, gr;
+      for (int s = 0; s < streams; ++s) {
+        g.dest[s] = gr.dest[s] = dstates.p + static_cast<size_t>(2 * s) * plane;
+        g.message[s] = gr.message[s] = dstates.p + static_cast<size_t>(2 * s + 1) * plane;
+        g.norm_w[s] = gr.norm_w[s] = dnorm.p + static_cast<size_t>(s) * H;
+        g.out[s] = out.p + static_cast<size_t>(s) * plane;
+        gr.out[s] = out_ref.p + static_cast<size_t>(s) * plane;
+      }
+      g.streams = gr.streams = streams;
+      g.rows = gr.rows = rows;
+      g.hidden = gr.hidden = H;
+      dgpp::ink2_pair_norm_group(g, pair.p, nullptr);
+      dgpp::ink2_pair_norm_group_ref(gr, pair_ref.p, nullptr);
+      dgpp::ink2_blend_norm_group(g, dgf.p, 1e-6f, nullptr);
+      dgpp::ink2_blend_norm_group_ref(gr, dgf.p, 1e-6f, nullptr);
+      DGPP_CUDA_OK(cudaDeviceSynchronize());
+      require(same_bits(pair.download(), pair_ref.download()),
+              "controller forms: the pair norm differs from its reference at width " + std::to_string(H) + ", " +
+                  std::to_string(rows) + " rows");
+      require(same_bits(out.download(), out_ref.download()),
+              "controller forms: the blend differs from its reference at width " + std::to_string(H) + ", " +
+                  std::to_string(rows) + " rows");
+      ++cases;
+    }
+  }
+  // The two weight products at the model's shapes.
+  const int H = 2304, R = 64, K = 2 * H, kStreams = 3;
+  Rng rng(1300);
+  std::vector<std::vector<uint16_t>> down_h(kStreams), gain_h(kStreams);
+  std::vector<PackedOnDevice*> packed;
+  std::vector<Dev<uint16_t>*> down_d, gain_d;
+  for (int s = 0; s < kStreams; ++s) {
+    down_h[s] = bf16_values(rng, static_cast<size_t>(R) * K, 0.05f);
+    // Values far under a row's exponent window escape the packing.
+    for (int e = 0; e < 40; ++e) down_h[s][static_cast<size_t>(rng.next() % (static_cast<uint64_t>(R) * K))] = float_to_bf16_bits(3e-13f);
+    gain_h[s] = bf16_values(rng, static_cast<size_t>(K) * R, 0.2f);
+    for (int c = 0; c < R; ++c) gain_h[s][static_cast<size_t>(5 + s) * R + c] = 0;
+  }
+  // Stream 1: a row of every exponent, which the packing keeps BF16, and a zero row.
+  for (int c = 0; c < K; ++c) down_h[1][static_cast<size_t>(7) * K + c] = static_cast<uint16_t>(rng.next() % 0x7F00u);
+  for (int c = 0; c < K; ++c) down_h[1][static_cast<size_t>(11) * K + c] = 0;
+  size_t escapes = 0;
+  int raw_rows = 0;
+  for (int s = 0; s < kStreams; ++s) {
+    const dgpp::Bf12Host host = dgpp::bf12_encode(down_h[s].data(), R, K);
+    require(host.ok, "controller forms: the rank projection of stream " + std::to_string(s) + " did not pack");
+    escapes += host.escapes;
+    raw_rows += host.raw_rows;
+    packed.push_back(new PackedOnDevice(host, R, K));
+    down_d.push_back(new Dev<uint16_t>(down_h[s]));
+    gain_d.push_back(new Dev<uint16_t>(gain_h[s]));
+  }
+  require(escapes > 0 && raw_rows > 0, "controller forms: the packed matrices hold no escape or no BF16 row");
+  for (const int streams : {1, kStreams}) {
+    for (int rows = 1; rows <= 8; ++rows) {
+      Dev<uint16_t> pair(bf16_values(rng, static_cast<size_t>(streams) * rows * K, 1.0f));
+      Dev<uint16_t> h(static_cast<size_t>(streams) * rows * R), h_ref(static_cast<size_t>(streams) * rows * R);
+      Dev<float> gf(static_cast<size_t>(streams) * rows * K), gf_ref(static_cast<size_t>(streams) * rows * K);
+      // Mode 0: the packed rows. Mode 1: the BF16 rows of a packed matrix. Mode 2: no companion.
+      for (int mode = 0; mode < 3; ++mode) {
+        dgpp::Ink2CtrlGroup c;
+        dgpp::Bf12GemvProblem pp[4];
+        dgpp::Bf16GemvProblem pb[4], pg[4];
+        for (int s = 0; s < streams; ++s) {
+          const int w = streams == 1 ? 1 : s;  // one stream: the matrix with the BF16 row and the zero row
+          const size_t at = static_cast<size_t>(s) * rows;
+          if (mode < 2) c.down_packed[s] = packed[static_cast<size_t>(w)]->m;
+          c.down[s] = down_d[static_cast<size_t>(w)]->p;
+          c.gain_forget[s] = gain_d[static_cast<size_t>(w)]->p;
+          pp[s].act = pair.p + at * K;
+          pp[s].act_row_stride = static_cast<size_t>(K);
+          pp[s].packed = packed[static_cast<size_t>(w)]->m;
+          pp[s].weight = down_d[static_cast<size_t>(w)]->p;
+          pp[s].out = h_ref.p + at * R;
+          pp[s].n = R;
+          pb[s].act = pair.p + at * K;
+          pb[s].act_row_stride = static_cast<size_t>(K);
+          pb[s].weight = down_d[static_cast<size_t>(w)]->p;
+          pb[s].out = h_ref.p + at * R;
+          pb[s].n = R;
+          pg[s].act = h_ref.p + at * R;
+          pg[s].act_row_stride = static_cast<size_t>(R);
+          pg[s].weight = gain_d[static_cast<size_t>(w)]->p;
+          pg[s].out = gf_ref.p + at * K;
+          pg[s].n = K;
+        }
+        c.pair = pair.p;
+        c.h = h.p;
+        c.gain_forget_out = gf.p;
+        c.streams = streams;
+        c.rows = rows;
+        c.hidden = H;
+        c.rank = R;
+        c.down_bf16 = mode > 0;
+        // The launches the GEMM wrapper issues for these rows.
+        if (mode == 0) {
+          if (streams == 1) dgpp::launch_bf12_gemv(pair.p, static_cast<size_t>(K), pp[0].packed, h_ref.p, false, rows, nullptr);
+          else dgpp::launch_bf12_gemv_multi(pp, streams, false, rows, K, nullptr);
+        } else {
+          dgpp::launch_bf16_gemv_multi_rows(pb, streams, false, rows, K, nullptr);
+        }
+        dgpp::launch_bf16_gemv_multi_rows(pg, streams, true, rows, R, nullptr);
+        require(dgpp::ink2_ctrl_down(c, /*request_gains=*/((rows + mode) & 1) != 0, nullptr),
+                "controller forms: the rank projection refused a decode shape");
+        require(dgpp::ink2_ctrl_gains(c, nullptr), "controller forms: the gains refused a decode shape");
+        DGPP_CUDA_OK(cudaDeviceSynchronize());
+        const std::string where = std::to_string(streams) + " streams, " + std::to_string(rows) + " rows, mode " + std::to_string(mode);
+        require(same_bits(h.download(), h_ref.download()), "controller forms: the rank projection differs from the GEMV launch at " + where);
+        require(same_bits(gf.download(), gf_ref.download()), "controller forms: the gains differ from the GEMV launch at " + where);
+        ++cases;
+      }
+    }
+  }
+  // Shapes outside the forms launch nothing.
+  {
+    dgpp::Ink2CtrlGroup c;
+    Dev<uint16_t> pair(static_cast<size_t>(9) * K), h(static_cast<size_t>(9) * R);
+    Dev<float> gf(static_cast<size_t>(9) * K);
+    c.down_packed[0] = packed[0]->m;
+    c.down[0] = down_d[0]->p;
+    c.gain_forget[0] = gain_d[0]->p;
+    c.pair = pair.p;
+    c.h = h.p;
+    c.gain_forget_out = gf.p;
+    c.streams = 1;
+    c.rows = 9;
+    c.hidden = H;
+    c.rank = R;
+    require(!dgpp::ink2_ctrl_down(c, false, nullptr) && !dgpp::ink2_ctrl_gains(c, nullptr),
+            "controller forms: nine rows were taken");
+    c.rows = 4;
+    c.rank = 32;
+    require(!dgpp::ink2_ctrl_gains(c, nullptr), "controller forms: a rank the gains are not built for was taken");
+    c.rank = R;
+    c.down_packed[0] = dgpp::Bf12Matrix{};
+    require(!dgpp::ink2_ctrl_down(c, false, nullptr), "controller forms: a matrix with neither form resident was taken");
+  }
+  for (auto* p : packed) delete p;
+  for (auto* p : down_d) delete p;
+  for (auto* p : gain_d) delete p;
+  std::printf("controller forms: the pair norm, the blend, the rank projection and the gains are their references, "
+              "bit for bit (%d cases)\n", cases);
+}
+
+// ---- a decode pass of 9 to 32 rows ------------------------------------------------------------
+
+// Several requests' rows in one pass launch a group's rank projections
+// together. Each stream's rows are the BF16 tensor-core launch's without a
+// workspace, bit for bit: for one, three and four streams of [64 x 4608], on
+// weights with outliers and a zero row, at row counts on both sides of the
+// kernel's two tile forms. A shape outside the form launches nothing.
+void test_rank_wide() {
+  const int K = 4608, R = 64, S = dgpp::kInk2MaxQueries;
+  Rng rng(900);
+  std::vector<uint16_t> weights = bf16_values(rng, static_cast<size_t>(S) * R * K, 0.06f);
+  for (size_t i = 0; i < weights.size(); i += 997) weights[i] = float_to_bf16_bits(300.0f * rng.normal3());
+  for (int c = 0; c < K; ++c) weights[static_cast<size_t>(R + 5) * K + c] = 0;  // a zero row of the second stream
+  Dev<uint16_t> dw(weights);
+  int cases = 0;
+  for (const int rows : {9, 16, 17, 24, 32}) {
+    std::vector<uint16_t> acts = bf16_values(rng, static_cast<size_t>(S) * rows * K, 3.0f);
+    for (int c = 0; c < K; ++c) acts[static_cast<size_t>(K) + c] = 0;  // a zero row
+    for (int c = 0; c < K; ++c) acts[static_cast<size_t>(2) * K + c] = float_to_bf16_bits((c % 5) ? 1e-20f : -3e4f);
+    Dev<uint16_t> dact(acts);
+    for (const int streams : {1, 3, 4}) {
+      Dev<uint16_t> out(static_cast<size_t>(S) * rows * R), ref(static_cast<size_t>(S) * rows * R);
+      dgpp::Ink2RankGroup g;
+      for (int s = 0; s < streams; ++s) {
+        g.act[s] = dact.p + static_cast<size_t>(s) * rows * K;
+        g.weight[s] = dw.p + static_cast<size_t>(s) * R * K;
+        g.out[s] = out.p + static_cast<size_t>(s) * rows * R;
+        dgpp::launch_mma_gemv_bf16_bf16(g.act[s], static_cast<size_t>(K), g.weight[s], ref.p + static_cast<size_t>(s) * rows * R,
+                                        rows, R, K, static_cast<size_t>(R), nullptr);
+      }
+      g.streams = streams;
+      g.n = R;
+      g.k = K;
+      require(dgpp::ink2_rank_wide(g, static_cast<size_t>(K), rows, nullptr), "rank wide: the form refused its own shape");
+      DGPP_CUDA_OK(cudaDeviceSynchronize());
+      require(same_bits(out.download(), ref.download()),
+              "rank wide: the group's launch differs from the BF16 tensor-core launches at " + std::to_string(rows) +
+                  " rows, " + std::to_string(streams) + " streams");
+      ++cases;
+    }
+    // Outside the form: more rows than a launch takes, a k that is not whole windows.
+    Dev<uint16_t> scratch(static_cast<size_t>(S) * rows * R);
+    dgpp::Ink2RankGroup g;
+    g.act[0] = dact.p;
+    g.weight[0] = dw.p;
+    g.out[0] = scratch.p;
+    g.streams = 1;
+    g.n = R;
+    g.k = K;
+    require(!dgpp::ink2_rank_wide(g, static_cast<size_t>(K), 33, nullptr), "rank wide: 33 rows were taken");
+    g.k = K - 64;
+    require(!dgpp::ink2_rank_wide(g, static_cast<size_t>(K), rows, nullptr), "rank wide: a k of part windows was taken");
+  }
+  std::printf("rank wide: a group's rank projections in one launch are the BF16 tensor-core launches, bit for bit (%d cases)\n",
+              cases);
+}
+
+// The mix on such a pass. A mix of one query and a destination mix with a
+// four-query message mix in one launch take the staged form, a mix of four
+// queries on its own takes it while its blocks are one wave and the unstaged
+// kernel past that. Every output is the unstaged launch's, bit for bit, with
+// and without the norm and the addend.
+void test_mix_wide_rows() {
+  const int H = 2304;
+  int cases = 0;
+  for (const int rows : {9, 16, 24, 32}) {
+    require(rows > dgpp::kInk2StagedRows && rows <= dgpp::kInk2StagedWideRows, "mix wide rows: the row counts under test");
+    Rng rng(1300 + static_cast<uint64_t>(rows));
+    const size_t plane = static_cast<size_t>(rows) * H;
+    const int planes = 2 * dgpp::kInk2MaxSources + 3;
+    std::vector<uint16_t> states = bf16_values(rng, static_cast<size_t>(planes) * plane, 1.0f);
+    for (size_t i = 0; i < plane; ++i) states[2 * plane + i] = float_to_bf16_bits(40.0f * rng.normal3());
+    for (int d = 0; d < H; ++d) states[plane + static_cast<size_t>(d)] = 0;
+    for (int d = 0; d < H; ++d) states[3 * plane + static_cast<size_t>(H) + d] = float_to_bf16_bits((d % 7) ? 1e-20f : -3e4f);
+    Dev<uint16_t> dstates(states);
+    std::vector<float> queries(static_cast<size_t>(8) * H);
+    for (auto& v : queries) v = rng.normal3() / std::sqrt(static_cast<float>(H));
+    Dev<float> dq(queries);
+    Dev<uint16_t> dnorm(bf16_values(rng, static_cast<size_t>(4) * H, 1.0f));
+    Dev<uint16_t> ob(4 * plane), ob_ref(4 * plane);
+    Dev<float> of(4 * plane), of_ref(4 * plane), of2(4 * plane), of2_ref(4 * plane);
+    const auto state = [&](int i) { return dstates.p + static_cast<size_t>(i) * plane; };
+    const auto args = [&](int n_stack, int nq, bool normed, bool addend, int first_plane, const float* q, uint16_t* bf16_out,
+                          float* f32_out) {
+      dgpp::Ink2MixArgs m;
+      for (int n = 0; n < n_stack; ++n) m.stack[n] = state(first_plane + n);
+      m.n_stack = n_stack;
+      m.last = state(first_plane + n_stack);
+      m.addend = addend ? state(first_plane + n_stack + 1) : nullptr;
+      m.queries = q;
+      m.n_queries = nq;
+      for (int j = 0; j < nq; ++j) {
+        if (normed) {
+          m.norm_w[j] = dnorm.p + static_cast<size_t>(j) * H;
+          m.out_bf16[j] = bf16_out + static_cast<size_t>(j) * plane;
+        } else {
+          m.out_f32[j] = f32_out + static_cast<size_t>(j) * plane;
+        }
+      }
+      m.norm_eps = 1e-6f;
+      m.rows = rows;
+      m.hidden = H;
+      m.decode = true;
+      return m;
+    };
+    for (const int n_stack : {0, 4, dgpp::kInk2MaxSources}) {
+      for (const int nq : {1, 4}) {
+        for (const bool normed : {false, true}) {
+          for (const bool addend : {false, true}) {
+            dgpp::ink2_mix(args(n_stack, nq, normed, addend, 0, dq.p, ob.p, of.p), nullptr);
+            dgpp::ink2_mix_ref(args(n_stack, nq, normed, addend, 0, dq.p, ob_ref.p, of_ref.p), nullptr);
+            DGPP_CUDA_OK(cudaDeviceSynchronize());
+            const bool same = normed ? same_bits(ob.download(), ob_ref.download()) : same_bits(of.download(), of_ref.download());
+            require(same, "mix wide rows: the mix differs from the unstaged launch at " + std::to_string(rows) + " rows, " +
+                              std::to_string(n_stack + 1) + " sources, " + std::to_string(nq) + " queries");
+            ++cases;
+          }
+        }
+      }
+      // A destination mix of one query and a message mix of four in one launch.
+      const int bank = 1 + (n_stack + 1) % dgpp::kInk2MaxSources;
+      const int bank_plane = dgpp::kInk2MaxSources + 2;
+      dgpp::ink2_mix_pair(args(n_stack, 1, false, false, 0, dq.p, nullptr, of.p),
+                          args(bank - 1, 4, false, false, bank_plane, dq.p + static_cast<size_t>(4) * H, nullptr, of2.p), nullptr);
+      dgpp::ink2_mix_ref(args(n_stack, 1, false, false, 0, dq.p, nullptr, of_ref.p), nullptr);
+      dgpp::ink2_mix_ref(args(bank - 1, 4, false, false, bank_plane, dq.p + static_cast<size_t>(4) * H, nullptr, of2_ref.p), nullptr);
+      DGPP_CUDA_OK(cudaDeviceSynchronize());
+      require(same_bits(of.download(), of_ref.download()) && same_bits(of2.download(), of2_ref.download()),
+              "mix wide rows: two mixes in one launch differ from their own launches at " + std::to_string(rows) + " rows");
+      ++cases;
+    }
+  }
+  std::printf("mix wide rows: the mix at 9 to 32 rows is the unstaged launch, bit for bit (%d cases)\n", cases);
+}
+
+// ---- the ring store of a long run ---------------------------------------------------------------
+
+// A launch of more than kInk2RingStoreRowsFrom rows stores through the kernel
+// that decides once a row. The ring after it is the element launch's, byte
+// for byte: a 4,096-row chunk on the stream's ring and on the key and value
+// rings (an offset in the ring and in x), several prompts' runs in one launch
+// with a row without a position, a break in a request's positions with four
+// requests row by row, and runs on both sides of the rule's bound. The chunk
+// is also held to the rule itself: its last kInk2RingSlots rows at their
+// slots and nothing else.
+void test_ring_store_rows() {
+  constexpr int kRequests = 8, kSlot = 2304 + 2 * 1024, kMaxRows = 4096, kChannels = 2304;
+  const int64_t request_stride = static_cast<int64_t>(dgpp::kInk2RingSlots) * kSlot;
+  const size_t ring_elems = static_cast<size_t>(kRequests) * request_stride;
+  Rng rng(41);
+  std::vector<uint16_t> xs(static_cast<size_t>(kMaxRows) * kChannels);
+  for (auto& v : xs) v = static_cast<uint16_t>(rng.next());
+  Dev<uint16_t> x(xs), ring(ring_elems), ring_ref(ring_elems);
+  Dev<int32_t> dreq(kMaxRows);
+  Dev<int64_t> dpos(kMaxRows);
+  int cases = 0;
+  std::vector<uint16_t> last_ring;
+  const auto check = [&](const std::string& what, const std::vector<int32_t>& req, const std::vector<int64_t>& pos,
+                         int channels, int64_t x_stride, int64_t x_offset, int64_t ring_offset) {
+    const int rows = static_cast<int>(req.size());
+    dreq.upload(req);
+    dpos.upload(pos);
+    DGPP_CUDA_OK(cudaMemset(ring.p, 0x5A, ring_elems * 2));
+    DGPP_CUDA_OK(cudaMemset(ring_ref.p, 0x5A, ring_elems * 2));
+    dgpp::ink2_ring_store(x.p, x_stride, x_offset, ring.p, request_stride, kSlot, ring_offset, dreq.p, dpos.p, rows,
+                          channels, nullptr);
+    dgpp::ink2_ring_store_ref(x.p, x_stride, x_offset, ring_ref.p, request_stride, kSlot, ring_offset, dreq.p, dpos.p,
+                              rows, channels, nullptr);
+    DGPP_CUDA_OK(cudaDeviceSynchronize());
+    last_ring = ring.download();
+    require(same_bits(last_ring, ring_ref.download()),
+            "ring store rows: the ring differs from the element launch's, " + what + ", " + std::to_string(rows) + " rows");
+    ++cases;
+  };
+  const auto run_of = [](std::vector<int32_t>& req, std::vector<int64_t>& pos, int r, int64_t p0, int count) {
+    for (int i = 0; i < count; ++i) {
+      req.push_back(r);
+      pos.push_back(p0 + i);
+    }
+  };
+  {
+    std::vector<int32_t> req;
+    std::vector<int64_t> pos;
+    const int64_t p0 = 26614;
+    run_of(req, pos, 2, p0, kMaxRows);
+    check("a chunk on the stream's ring", req, pos, kChannels, kChannels, 0, 0);
+    // The rule itself: the chunk's last kInk2RingSlots rows at their slots, every other element as it was.
+    std::vector<uint16_t> want(ring_elems, 0x5A5A);
+    for (int row = kMaxRows - dgpp::kInk2RingSlots; row < kMaxRows; ++row) {
+      const int64_t slot = (p0 + row) % dgpp::kInk2RingSlots;
+      for (int c = 0; c < kChannels; ++c)
+        want[static_cast<size_t>(2 * request_stride + slot * kSlot + c)] = xs[static_cast<size_t>(row) * kChannels + c];
+    }
+    require(same_bits(last_ring, want), "ring store rows: a chunk's ring is not its last rows at their slots");
+    check("a chunk on the key ring", req, pos, 1024, 1024, 0, 2304);
+    check("a chunk on the value ring, an offset in x", req, pos, 1024, kChannels, 512, 2304 + 1024);
+  }
+  {
+    std::vector<int32_t> req;
+    std::vector<int64_t> pos;
+    run_of(req, pos, 0, 0, 35);
+    run_of(req, pos, 1, 7, 1);
+    run_of(req, pos, 3, 100, 16);
+    run_of(req, pos, 4, 5, 17);
+    req.push_back(5);
+    pos.push_back(-1);
+    run_of(req, pos, 5, 40, 55);
+    run_of(req, pos, 7, 1000, 101);
+    check("six prompts' runs and a row without a position", req, pos, kChannels, kChannels, 0, 0);
+  }
+  {
+    // A request's positions break with its slots apart, the row 16 ahead of a run's end is another
+    // run's, and four requests alternate row by row for 16 positions each: every slot keeps one writer.
+    std::vector<int32_t> req;
+    std::vector<int64_t> pos;
+    run_of(req, pos, 1, 896, 4);
+    run_of(req, pos, 1, 1000, 4);
+    run_of(req, pos, 5, 77, 16);
+    run_of(req, pos, 6, 3, 14);
+    run_of(req, pos, 6, 17, 2);
+    const int ids[4] = {0, 2, 3, 4};
+    for (int i = 0; i < 64; ++i) {
+      req.push_back(ids[i % 4]);
+      pos.push_back(2000 + i / 4);
+    }
+    run_of(req, pos, 7, 500, 100);
+    require(static_cast<int>(req.size()) > dgpp::kInk2RingStoreRowsFrom, "ring store rows: the mixed launch takes the row form");
+    check("a break in a run and four requests row by row", req, pos, kChannels, kChannels, 0, 0);
+  }
+  for (const int rows : {1, 16, 17, dgpp::kInk2RingStoreRowsFrom, dgpp::kInk2RingStoreRowsFrom + 1, 255, 1023, 4095}) {
+    std::vector<int32_t> req;
+    std::vector<int64_t> pos;
+    run_of(req, pos, 6, 123456, rows);
+    check("one run", req, pos, kChannels, kChannels, 0, 0);
+  }
+  std::printf("ring store rows: a long launch's ring is the element launch's, byte for byte (%d cases)\n", cases);
+}
+
 // ---- the register forms of the grouped expert kernels --------------------------------------
 
 // A decode pass reads its NVFP4 experts through the register form of the
@@ -525,9 +1113,13 @@ void test_expert_register_forms() {
   };
   const int E = 3;
   // NVFP4: the shared launcher takes the register form at these widths; the
-  // reference tile kernel is the chain.
+  // reference tile kernel is the chain. The one-node widths read whole lines
+  // by row pairs, [200 x 320] ends on a partial tile, and the longest
+  // segment picks the tile: 16 rows through 24, 27 of 40 the 32-row tile,
+  // 40 of 60 the 64-row one.
   for (const Shape sh : {Shape{2304, 288, 1}, Shape{2304, 288, 7}, Shape{576, 2304, 3}, Shape{2304, 96, 4},
-                         Shape{2304, 160, 8}, Shape{2304, 576, 23}}) {
+                         Shape{2304, 160, 8}, Shape{2304, 576, 23}, Shape{2304, 2304, 8}, Shape{2304, 1152, 24},
+                         Shape{200, 320, 6}, Shape{2304, 1152, 40}, Shape{576, 576, 60}}) {
     const int n = sh.n, k = sh.k, rows = sh.rows;
     std::vector<uint8_t> pay(static_cast<size_t>(E) * n * k / 2), scl(static_cast<size_t>(E) * n * k / 16);
     for (auto& b : pay) b = static_cast<uint8_t>(rng.next() & 0xFF);
@@ -561,6 +1153,57 @@ void test_expert_register_forms() {
                 " rows differs from the reference tile kernel");
   }
   std::printf("register forms: the nvfp4 decode expert kernel is the tile kernel's chain at every width, bit for bit\n");
+
+  // MXFP8: the register form reads the checkpoint's exponent byte per row
+  // and 32 codes, the tile kernel the F32 scale the loader derives from it.
+  // One-node gate / up and down, and the two- and four-node down widths.
+  for (const Shape base : {Shape{2304, 2304, 0}, Shape{2304, 1152, 0}, Shape{2304, 576, 0}, Shape{2304, 288, 0}}) {
+    const int n = base.n, k = base.k, cols = k / 32;
+    std::vector<uint8_t> pay(static_cast<size_t>(E) * n * k), exps(static_cast<size_t>(E) * n * cols);
+    for (auto& b : pay) {
+      b = static_cast<uint8_t>(rng.next() & 0xFF);
+      if ((b & 0x7F) == 0x7F) b ^= 1;  // no NaN codes
+    }
+    // Exponents around one, and one in sixteen anywhere the loader accepts (0 to 254).
+    for (auto& b : exps) {
+      const uint64_t r = rng.next();
+      b = (r & 15) == 0 ? static_cast<uint8_t>((r >> 8) % 255) : static_cast<uint8_t>(119 + (r >> 8) % 6);
+    }
+    std::vector<float> scl(exps.size());
+    for (size_t i = 0; i < exps.size(); ++i) scl[i] = std::ldexp(1.0f, static_cast<int>(exps[i]) - 127);
+    Dev<uint8_t> dpay(pay), dexps(exps);
+    Dev<float> dscl(scl);
+    std::vector<dgpp::MoeExpertView> views(static_cast<size_t>(E) * 3);
+    for (int e = 0; e < E; ++e)
+      for (int which = 0; which < 3; ++which) {
+        dgpp::MoeExpertView v{dpay.p + static_cast<size_t>(e) * n * k, dscl.p + static_cast<size_t>(e) * n * cols, nullptr,
+                              nullptr, 0, 5};
+        v.fp8_exponents = dexps.p + static_cast<size_t>(e) * n * cols;
+        views[static_cast<size_t>(e) * 3 + which] = v;
+      }
+    Dev<dgpp::MoeExpertView> dviews(views);
+    for (const int rows : {1, 8, 24, 40}) {
+      const auto segs = segments_of(rows);
+      Dev<dgpp::MoeSegment> dsegs(segs);
+      std::vector<uint16_t> act(static_cast<size_t>(rows) * k);
+      for (auto& v : act) v = float_to_bf16_bits(rng.normal3());
+      Dev<uint16_t> dact(act);
+      const int max_rows = segs[0].rows;
+      require(dgpp::moe_grouped_mma_fp8_reg_accepts(dact.p, static_cast<size_t>(k), max_rows, k),
+              "register forms: the mxfp8 form declines [" + std::to_string(n) + " x " + std::to_string(k) + "]");
+      Dev<float> want(static_cast<size_t>(rows) * n), got(static_cast<size_t>(rows) * n);
+      dgpp::launch_moe_grouped_mma_f32(dact.p, static_cast<size_t>(k), dsegs.p, static_cast<int>(segs.size()), max_rows, 0,
+                                       dviews.p, 2, want.p, static_cast<size_t>(n), n, k, nullptr);
+      dgpp::launch_moe_grouped_mma_fp8_reg_f32(dact.p, static_cast<size_t>(k), dsegs.p, static_cast<int>(segs.size()),
+                                               max_rows, dviews.p, 2, got.p, static_cast<size_t>(n), n, k, nullptr);
+      DGPP_CUDA_OK(cudaDeviceSynchronize());
+      const auto a = want.download(), b = got.download();
+      require(std::memcmp(a.data(), b.data(), a.size() * 4) == 0,
+              "register forms: mxfp8 [" + std::to_string(n) + " x " + std::to_string(k) + "] at " + std::to_string(rows) +
+                  " rows differs from the tile kernel");
+    }
+  }
+  std::printf("register forms: the mxfp8 decode expert kernel on exponent bytes is the tile kernel on F32 scales, bit for bit\n");
 }
 
 void test_device_copy() {
@@ -668,6 +1311,58 @@ void test_padding_segments() {
   std::printf("[ OK ] padding rows are in no expert's row list\n");
 }
 
+// ---- the route tables ---------------------------------------------------------------------
+// A decode pass's one-launch route tables against the launches they stand
+// for (the segment builder, the slot rows and the compaction of the segments
+// that hold rows): every table entry, with every token live and with padding
+// rows among the live ones, from one token to the form's limit of 64.
+void test_route_tables() {
+  constexpr int kTopK = 8, kExperts = 128;
+  for (int tokens : {1, 7, 8, 15, 16, 33, 64}) {
+    for (int padded = 0; padded < 2; ++padded) {
+      const int routed = tokens * kTopK, segments = std::min(kExperts, routed);
+      std::vector<int64_t> pos(static_cast<size_t>(tokens));
+      for (int t = 0; t < tokens; ++t) pos[static_cast<size_t>(t)] = (t % 5 == 1 || t == tokens - 1) ? -1 : 100 + t;
+      std::vector<int32_t> ids(static_cast<size_t>(routed));
+      for (int t = 0; t < tokens; ++t)
+        for (int j = 0; j < kTopK; ++j)
+          ids[static_cast<size_t>(t * kTopK + j)] = (t * 11 + j * 13 + tokens) % kExperts;  // distinct within a token
+      Dev<int64_t> d_pos(pos);
+      Dev<int32_t> d_ids(ids);
+      const int64_t* positions = padded ? d_pos.p : nullptr;
+      const size_t n_rows = static_cast<size_t>(routed + tokens), n_slots = static_cast<size_t>(routed);
+      Dev<int32_t> a_rows(n_rows), a_slot_row(n_slots), a_row_slot(n_slots), b_rows(n_rows), b_slot_row(n_slots),
+          b_row_slot(n_slots);
+      Dev<dgpp::MoeSegment> a_segs(kExperts + 1), a_compact(kExperts), b_segs(kExperts + 1), b_compact(kExperts);
+      // The same fill on both sides: an entry neither form writes compares equal.
+      for (Dev<int32_t>* d : {&a_rows, &a_slot_row, &a_row_slot, &b_rows, &b_slot_row, &b_row_slot})
+        DGPP_CUDA_OK(cudaMemset(d->p, 0xEE, d->n * sizeof(int32_t)));
+      for (Dev<dgpp::MoeSegment>* d : {&a_segs, &a_compact, &b_segs, &b_compact})
+        DGPP_CUDA_OK(cudaMemset(d->p, 0xEE, d->n * sizeof(dgpp::MoeSegment)));
+      dgpp::launch_moe_segment(d_ids.p, tokens, kTopK, kExperts, a_rows.p, a_slot_row.p, a_segs.p, nullptr, positions);
+      dgpp::ink2_slot_rows(a_slot_row.p, routed, a_row_slot.p, nullptr);
+      if (segments < kExperts) dgpp::minimax_compact_segments(a_segs.p, a_compact.p, kExperts, segments, nullptr);
+      require(dgpp::ink2_route_tables_shape(tokens, kTopK, kExperts), "route tables: a decode shape is refused");
+      dgpp::ink2_route_tables(d_ids.p, tokens, kTopK, kExperts, positions, b_rows.p, b_slot_row.p, b_row_slot.p, b_segs.p,
+                              segments < kExperts ? b_compact.p : nullptr, segments, nullptr);
+      DGPP_CUDA_OK(cudaDeviceSynchronize());
+      const auto same = [](const auto& a, const auto& b) {
+        const auto ha = a.download(), hb = b.download();
+        return std::memcmp(ha.data(), hb.data(), ha.size() * sizeof(ha[0])) == 0;
+      };
+      const std::string tag = " at " + std::to_string(tokens) + " tokens" + (padded ? " with padding rows" : "");
+      require(same(a_segs, b_segs), "route tables: the segments differ" + tag);
+      require(same(a_rows, b_rows), "route tables: the gathered rows differ" + tag);
+      require(same(a_slot_row, b_slot_row), "route tables: the slots' rows differ" + tag);
+      require(same(a_row_slot, b_row_slot), "route tables: the rows' slots differ" + tag);
+      require(same(a_compact, b_compact), "route tables: the compact segments differ" + tag);
+    }
+  }
+  require(!dgpp::ink2_route_tables_shape(65, kTopK, kExperts) && !dgpp::ink2_route_tables_shape(8, kTopK, 257),
+          "route tables: a shape past the one-block form is accepted");
+  std::printf("[ OK ] the one-launch route tables are the separate launches' tables\n");
+}
+
 // ---- loop guidance --------------------------------------------------------------------
 // The guided logits against the host statement, bit for bit, each row at
 // its own request's strength (0 leaves a row untouched, -1 returns the
@@ -725,13 +1420,20 @@ int main(int argc, char** argv) {
       else throw std::runtime_error("unknown argument " + a);
     }
     test_quantizers(dump);
+    test_quantizer_forms();
     test_convolution();
     test_snapshot();
     test_mix();
     test_blend_group();
+    test_mix_forms();
+    test_controller_forms();
+    test_rank_wide();
+    test_mix_wide_rows();
+    test_ring_store_rows();
     test_expert_register_forms();
     test_device_copy();
     test_padding_segments();
+    test_route_tables();
     test_loop_guidance();
     std::printf("inkling2 kernels: PASS\n");
     return 0;

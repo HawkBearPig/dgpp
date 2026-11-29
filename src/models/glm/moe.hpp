@@ -302,6 +302,11 @@ struct MoeExpertView {
   int exl3_bits = 0;
   int exl3_rows = 0;
   int exl3_cols = 0;
+  // An MXFP8 matrix's scale exponents: the checkpoint's byte per weight row
+  // and 32 codes, [n, k / 32], the scale 2^(byte - 127) that `scales` holds
+  // as F32 on the same grid. Inkling 2's decode register form reads these
+  // (launch_moe_grouped_mma_fp8_reg_f32). Null on a view that carries none.
+  const uint8_t* fp8_exponents = nullptr;
   static MoeExpertView of(const Exl3Matrix& m) {
     MoeExpertView v;
     v.payload = m.tiles;
