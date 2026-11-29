@@ -367,4 +367,83 @@ inline void write_draft_fixture(const std::string& dir, bool full_vocabulary = f
   write_safetensors(fs::path(dir) / "mtp.safetensors", dgpp::inkling2_expected_draft_tensors(cfg));
 }
 
+// A DFlash2 draft checkpoint for the tiny release (engine.dflash_model,
+// models/inkling2/draft.hpp): two sliding layers with four query and four
+// key/value heads (worlds 1, 2 and 4 legal) over a 24-position window that a
+// 40-token prompt looks past, the two-tap grouped convolutions, a selector of
+// rank 8 over sixteen candidates, the taps the bundled draft reads, a mask
+// token inside the served vocabulary and the target's logit cap on the
+// corrected score. The tensor set is the one load_dflash2_weights preflights.
+inline void write_dflash2_fixture(const std::string& dir) {
+  const fs::path root(dir);
+  fs::remove_all(root);
+  fs::create_directories(root);
+  constexpr int kLayers = 2;
+  write_text(root / "config.json", R"json({
+  "architectures": ["DFlash2DraftModel"], "model_type": "qwen3", "dtype": "bfloat16",
+  "hidden_size": 256, "vocab_size": 512, "num_hidden_layers": 2, "num_attention_heads": 4,
+  "num_key_value_heads": 4, "head_dim": 128, "intermediate_size": 256, "rms_norm_eps": 1e-06,
+  "rope_parameters": {"rope_type": "default", "rope_theta": 10000.0},
+  "use_sliding_window": true, "sliding_window": 24, "max_position_embeddings": 4096,
+  "is_causal": false, "tie_word_embeddings": false, "num_target_layers": 16,
+  "dflash_config": {"mask_token_id": 499, "target_layer_ids": [2, 7, 12, 16], "block_size": 8,
+                    "conv_kernel_size": 2, "conv_group_size": 16, "selector_rank": 8, "selector_top_k": 16,
+                    "final_logit_softcapping": 30.0, "selector_softcap_mode": "after_correction"}
+})json");
+  std::string header = "{";
+  std::vector<uint8_t> data;
+  const auto add = [&](const std::string& name, const std::vector<int64_t>& shape) {
+    size_t n = 1;
+    for (const int64_t d : shape) n *= static_cast<size_t>(d);
+    Rng rng(seed_for("dflash2." + name));
+    const bool norm = has(name, "norm");
+    // Projections at about 0.06 rms so a block's rows separate, norms at a
+    // gain near one.
+    const size_t at = data.size();
+    data.resize(at + n * 2);
+    for (size_t i = 0; i < n; ++i) {
+      const float u = rng.unit();
+      const uint16_t bits = float_to_bf16_bits(norm ? 1.0f + 0.1f * u : 0.1f * u);
+      std::memcpy(data.data() + at + i * 2, &bits, 2);
+    }
+    std::string dims;
+    for (size_t i = 0; i < shape.size(); ++i) dims += (i ? "," : "") + std::to_string(shape[i]);
+    if (header.size() > 1) header += ",";
+    header += "\"" + name + "\":{\"dtype\":\"BF16\",\"shape\":[" + dims + "],\"data_offsets\":[" +
+              std::to_string(at) + "," + std::to_string(data.size()) + "]}";
+  };
+  add("fc.weight", {256, 4 * 256});
+  add("hidden_norm.weight", {256});
+  add("norm.weight", {256});
+  add("candidate_selector.predecessor_codebook", {512, 8});
+  add("candidate_selector.successor_codebook", {512, 8});
+  add("candidate_selector.hidden_projection.weight", {8, 256});
+  for (int l = 0; l < kLayers; ++l) {
+    const std::string p = "layers." + std::to_string(l) + ".";
+    add(p + "input_layernorm.weight", {256});
+    add(p + "post_attention_layernorm.weight", {256});
+    add(p + "self_attn.q_proj.weight", {512, 256});
+    add(p + "self_attn.k_proj.weight", {512, 256});
+    add(p + "self_attn.v_proj.weight", {512, 256});
+    add(p + "self_attn.o_proj.weight", {256, 512});
+    add(p + "self_attn.q_norm.weight", {128});
+    add(p + "self_attn.k_norm.weight", {128});
+    add(p + "mlp.gate_proj.weight", {256, 256});
+    add(p + "mlp.up_proj.weight", {256, 256});
+    add(p + "mlp.down_proj.weight", {256, 256});
+    add(p + "attention_conv.base_kernel", {2, 2, 256});
+    add(p + "attention_conv.kernel_projection.weight", {64, 256});
+    add(p + "mlp_conv.base_kernel", {2, 2, 256});
+    add(p + "mlp_conv.kernel_projection.weight", {64, 256});
+  }
+  header += "}";
+  std::FILE* f = std::fopen((root / "model.safetensors").c_str(), "wb");
+  if (!f) throw std::runtime_error("cannot write the DFlash2 fixture in " + dir);
+  const uint64_t hlen = header.size();
+  std::fwrite(&hlen, 8, 1, f);
+  std::fwrite(header.data(), 1, hlen, f);
+  std::fwrite(data.data(), 1, data.size(), f);
+  std::fclose(f);
+}
+
 }  // namespace ink2fx

@@ -92,6 +92,7 @@
 #include "models/flint/config.hpp"
 #include "models/flint/forward.hpp"
 #include "models/inkling2/config.hpp"
+#include "models/inkling2/draft.hpp"
 #include "models/inkling2/forward.hpp"
 #include "models/glm/fabric_engine.hpp"
 #include "models/glm/forward.hpp"
@@ -365,10 +366,12 @@ struct ServeFamily {
   virtual std::unique_ptr<dgpp::sched::SchedulerEngine> make_eager_engine(
       int slots, dgpp::DecodePick pick, dgpp::DecodeSample sample,
       const dgpp::text::GrammarVocab* grammar, int prefix_slots) = 0;
-  // The block drafter's checkpoint directory (DFlash2; empty = none).
+  // The block drafter's checkpoint directory (DFlash2; empty = none) and
+  // whether its matrices are converted to FP8 at load (engine.dflash_weights).
   // Called after construction, before plan/build. Families without a
   // drafter refuse it.
-  virtual void set_draft_model(const std::string& dir) {
+  virtual void set_draft_model(const std::string& dir, bool weights_fp8) {
+    (void)weights_fp8;
     if (!dir.empty())
       throw std::invalid_argument(std::string(name()) + ": no block drafter (dflash_model) support");
   }
@@ -581,7 +584,7 @@ struct QwenFamily final : ServeFamily {
   // block draft (session_graph_capture_block_draft/_batch, mirrors and the
   // capture-aware folds) re-hosted in commit 40da8852..0fae644e, so the
   // decode graph records it (block_draft_graph_ok).
-  void set_draft_model(const std::string& dir) override { dflash = dir; }
+  void set_draft_model(const std::string& dir, bool) override { dflash = dir; }
   bool block_draft_graph_ok() const override { return true; }
   void destroy_model() override { model.reset(); }
   size_t model_snapshot_bytes() const override { return model ? model->session_snapshot_bytes() : 0; }
@@ -1204,6 +1207,17 @@ struct Inkling2Family final : ServeFamily {
   size_t lat_slot_bytes(int decode_rows) const override {
     return static_cast<size_t>(decode_rows) * static_cast<size_t>(cfg.hidden_size) * 2;
   }
+  // engine.dflash_model: a DFlash2 draft checkpoint in place of the bundled
+  // draft model (models/inkling2/draft.hpp). The memory plan, the cache
+  // geometry and the model follow the config from here, and the decode graph
+  // records its block draft as it records the bundled draft's.
+  void set_draft_model(const std::string& dir, bool weights_fp8) override {
+    if (dir.empty()) return;
+    dgpp::inkling2_use_dflash2(cfg, dir, weights_fp8);
+    DGPP_LOG_INFO("inkling2: draft model {} ({} layers, a block of {}, {} weights) in place of the bundled draft model",
+                  dir, cfg.dflash2.num_hidden_layers, cfg.dflash2.block_size, weights_fp8 ? "fp8" : "bf16");
+  }
+  bool block_draft_graph_ok() const override { return true; }
   // engine.mtp runs the bundled draft model: a block of the checkpoint's
   // width every step, of which engine.mtp_schedule may verify fewer rows.
   void check_mtp_depth(int depth) const override {
@@ -1434,7 +1448,7 @@ struct Qwen35Family final : ServeFamily {
         reducer, fabric ? rank : 0,
         fabric ? world_ : 1, slots, decode_rows, fabric && mtp, dflash, kv_format);
   }
-  void set_draft_model(const std::string& dir) override { dflash = dir; }
+  void set_draft_model(const std::string& dir, bool) override { dflash = dir; }
   // The block draft records in this family's capture (the
   // session_graph_capture_block_draft pair, the graph worlds since 2026-10-04,
   // for both the DFlash2 and the DFlash v1 drafter), so the decode graph is a
@@ -3560,7 +3574,7 @@ int main(int argc, char** argv) {
     }
     if (!dflash_dir.empty()) {
       try {
-        family->set_draft_model(dflash_dir);
+        family->set_draft_model(dflash_dir, dflash_weights == "fp8");
       } catch (const std::exception& e) {
         DGPP_LOG_ERROR("{}", e.what());
         return 2;

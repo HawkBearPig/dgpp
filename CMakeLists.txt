@@ -2230,6 +2230,26 @@ foreach(INK2_ACT bf16 native)
     ENVIRONMENT "DGPP_TEST_INK2_LOOP=guidance=1,strength=0.3" DEPENDS inkling2_draft_fixture)
   list(APPEND INKLING2_DRAFT_TESTS inkling2_draft_test_guided_${INK2_ACT})
 endforeach()
+# A DFlash2 draft checkpoint in place of the bundled draft model
+# (engine.dflash_model): the structural checks on the tiny release, with the
+# checkpoint's matrices as stored and converted to FP8.
+set(INKLING2_DFLASH2_FIXTURE ${CMAKE_CURRENT_BINARY_DIR}/inkling2_dflash2_fixture)
+add_test(NAME inkling2_dflash2_fixture COMMAND inkling2_draft_test --write-dflash-fixture ${INKLING2_DFLASH2_FIXTURE})
+foreach(INK2_ACT bf16 native)
+  foreach(INK2_DFW checkpoint fp8)
+    add_test(NAME inkling2_dflash2_test_${INK2_ACT}_${INK2_DFW}
+      COMMAND inkling2_draft_test --fixture ${INKLING2_DRAFT_FIXTURE} --dflash ${INKLING2_DFLASH2_FIXTURE}
+              --dflash-weights ${INK2_DFW} --activations ${INK2_ACT})
+    set_tests_properties(inkling2_dflash2_test_${INK2_ACT}_${INK2_DFW} PROPERTIES
+      DEPENDS "inkling2_draft_fixture;inkling2_dflash2_fixture")
+    list(APPEND INKLING2_DRAFT_TESTS inkling2_dflash2_test_${INK2_ACT}_${INK2_DFW})
+  endforeach()
+endforeach()
+add_test(NAME inkling2_dflash2_test_guided
+  COMMAND inkling2_draft_test --fixture ${INKLING2_DRAFT_FIXTURE} --dflash ${INKLING2_DFLASH2_FIXTURE})
+set_tests_properties(inkling2_dflash2_test_guided PROPERTIES
+  ENVIRONMENT "DGPP_TEST_INK2_LOOP=guidance=1,strength=0.3" DEPENDS "inkling2_draft_fixture;inkling2_dflash2_fixture")
+list(APPEND INKLING2_DRAFT_TESTS inkling2_dflash2_test_guided)
 set_tests_properties(${INKLING2_DRAFT_TESTS} PROPERTIES LABELS "gpu;rdma" RUN_SERIAL TRUE)
 
 # The Inkling 2 vision tower against its numpy reference on the tiny tower

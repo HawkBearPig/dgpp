@@ -4206,6 +4206,237 @@ void launch_moe_grouped_mma_fp4_ldm(const uint16_t* act, size_t act_stride, cons
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
+// ---- the register form of the fp4 tile kernel (2026-11-28) ----------------
+// A decode pass multiplies a few rows against whole expert matrices, so a
+// launch is as fast as its weight bytes arrive. The tile kernel above copies
+// every weight byte into shared memory and reads it back four times, once
+// for each of the four lanes that share a weight row, and it requests a
+// quarter of a 128-byte line of every row a stage. The GB10 serves one
+// memory request per warp instruction and line, and reaches the DRAM line
+// rate only when requests cover lines: measured on eight experts of
+// [2304 x 2304] and [2304 x 1152], the tile kernel streams 171 GB/s where a
+// GEMV's register loads stream 230, the same with 48, 96 or 144 resident
+// blocks and with one to four lines requested ahead.
+//
+// Here a lane loads its row's codes straight into registers. The four lanes
+// of a weight row take the four 16-byte chunks of a 64-byte window (128
+// codes, eight k16 steps), and at each step the lane that holds the step's
+// eight bytes hands them to the other three by a warp shuffle. The tile's
+// scale bytes are contiguous (the rows follow each other), so they are
+// copied whole when the block starts, and only the activations, warm and a
+// few rows, ride a ring. Every output element is the tile kernel's
+// ascending k16 chain over the same exact BF16 weights and its one division
+// by the expert's factor, so the outputs are bitwise the tile kernel's.
+// Measured on the same launches: 199 GB/s at one row (the pair of launches
+// 207 -> 181 us), 205 at eight rows (627 -> 590 us).
+namespace fp4_reg {
+constexpr int BN = 128, kWin = 128;       // a window: 128 k, 64 code bytes a row
+constexpr int kThreads = 256;
+constexpr int kAPad = kWin + 8;           // 272-byte activation rows: 16-byte aligned, conflict-free ldmatrix
+constexpr int kMaxScaleTile = 32768;      // the tile's scale bytes in shared memory (k <= 4096)
+constexpr size_t a_win_bytes(int tile_rows) { return static_cast<size_t>(tile_rows) * kAPad * 2; }
+}  // namespace fp4_reg
+
+template <typename OutT, int TileRows>
+__global__ __launch_bounds__(fp4_reg::kThreads, 2) void moe_grouped_mma_fp4_reg_kernel(
+    const uint16_t* __restrict__ act, size_t act_stride, const int32_t* __restrict__ act_rows,
+    const MoeSegment* __restrict__ segs, const MoeExpertView* __restrict__ views, int which, OutT* __restrict__ out,
+    size_t out_stride, int n, int k, int n_tiles, int scale_tile_bytes) {
+  dgpp_pdl_wait();
+  using namespace fp4_reg;
+  using fp4_ldm::decode_pair_bf16;
+  using fp4_ldm::ldmatrix_x4;
+  using fp4_pipe3::commit;
+  using fp4_pipe3::cp_async;
+  using fp4_pipe3::wait;
+  static_assert(TileRows == 16 || TileRows == 64);
+  constexpr size_t kAWin = a_win_bytes(TileRows);
+  extern __shared__ __align__(16) uint8_t smem[];
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid / 32, lane = tid % 32;
+  const int q = lane / 4, t = lane % 4;  // the lane's weight row inside an n8 tile, its chunk of the window
+  const uint32_t byte_sel = static_cast<uint32_t>(t);
+  const size_t payload_stride = static_cast<size_t>(k) / 2;
+  const size_t scale_stride = static_cast<size_t>(k) / kFp4Group;
+  const int windows = (k + kWin - 1) / kWin;  // the last may be part of a window (k a multiple of 32)
+  uint8_t* sScales = smem + 2 * kAWin;
+  auto slotA = [&](int slot) { return reinterpret_cast<uint16_t*>(smem + static_cast<size_t>(slot) * kAWin); };
+
+  const MoeSegment seg = segs[static_cast<int>(blockIdx.x) / n_tiles];
+  if (seg.rows <= 0) return;  // a segment without rows (no barrier yet)
+  const int n0 = (static_cast<int>(blockIdx.x) % n_tiles) * BN;
+  const MoeExpertView v = views[seg.expert * 3 + which];
+  const float g = *v.fp4_global;
+  const int tile_n = min(BN, n - n0);
+  const uint8_t* tile_scales = v.fp4_scales + static_cast<size_t>(n0) * scale_stride;
+  const int m_rows = min(TileRows, seg.rows);
+  const int live_slabs = (m_rows + 15) / 16;
+  // The lane's two weight rows, one in each of the warp's n8 tiles.
+  const uint8_t* rowp[2];
+  bool row_ok[2];
+#pragma unroll
+  for (int j = 0; j < 2; ++j) {
+    const int bn = warp * 16 + j * 8 + q;
+    row_ok[j] = bn < tile_n;
+    rowp[j] = v.payload + static_cast<size_t>(n0 + (row_ok[j] ? bn : 0)) * payload_stride + t * 16;
+  }
+  float acc[TileRows / 16][2][4];
+#pragma unroll
+  for (int i = 0; i < TileRows / 16; ++i)
+#pragma unroll
+    for (int j = 0; j < 2; ++j) acc[i][j][0] = acc[i][j][1] = acc[i][j][2] = acc[i][j][3] = 0.f;
+
+  // The tile's scale bytes in address order, a warp's lanes side by side:
+  // 16-byte copies from a 16-byte aligned tile, 4-byte ones otherwise.
+  {
+    const int valid = tile_n * static_cast<int>(scale_stride);
+    if ((reinterpret_cast<uintptr_t>(tile_scales) % 16) == 0) {
+      for (int off = tid * 16; off < scale_tile_bytes; off += kThreads * 16) {
+        const int in = max(0, min(16, valid - off));
+        cp_async(sScales + off, in > 0 ? tile_scales + off : v.fp4_scales, 16, in);
+      }
+    } else {
+      for (int off = tid * 4; off < scale_tile_bytes; off += kThreads * 4) {
+        const int in = max(0, min(4, valid - off));
+        cp_async(sScales + off, in > 0 ? tile_scales + off : v.fp4_scales, 4, in);
+      }
+    }
+  }
+  // A window's activations: 256 bytes a row, a 16-byte chunk a copy. Absent
+  // rows arrive as zeros.
+  auto issue_act = [&](int win, int slot) {
+#pragma unroll
+    for (int i = 0; i < TileRows / 16; ++i) {
+      const int mm = tid / 16 + 16 * i, kq = (tid % 16) * 8;
+      const int gk = win * kWin + kq;
+      const bool in = mm < m_rows && gk < k;
+      const uint16_t* src = act;
+      if (in) {
+        const int srow = seg.row0 + mm;
+        src = act + static_cast<size_t>(act_rows != nullptr ? act_rows[srow] : srow) * act_stride + gk;
+      }
+      cp_async(slotA(slot) + static_cast<size_t>(mm) * kAPad + kq, src, 16, in ? 16 : 0);
+    }
+  };
+  auto load_codes = [&](int win, uint4 (&w)[2]) {
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+      w[j] = make_uint4(0u, 0u, 0u, 0u);
+      if (row_ok[j] && win * kWin + t * 32 < k)
+        w[j] = *reinterpret_cast<const uint4*>(rowp[j] + static_cast<size_t>(win) * (kWin / 2));
+    }
+  };
+
+  // The codes of the window being multiplied and of the next, in flight
+  // while this one is multiplied. (More windows in flight change nothing:
+  // 206.0 GB/s with one, 203.7 with two, 204.1 with three on thirty experts
+  // at eight rows, 2026-11-29.)
+  uint4 wcur[2], wnext[2];
+  issue_act(0, 0);
+  commit();
+  load_codes(0, wcur);
+  for (int win = 0; win < windows; ++win) {
+    if (win + 1 < windows) issue_act(win + 1, (win + 1) & 1);
+    commit();
+    if (win + 1 < windows) load_codes(win + 1, wnext);
+    wait<1>();        // this window's activations (and the scale tile) landed for this thread
+    __syncthreads();  // ... and for every thread
+    const uint16_t* a = slotA(win & 1);
+#pragma unroll
+    for (int sp = 0; sp < kWin / 16; ++sp) {
+      const int ks = win * (kWin / 16) + sp;     // the k16 step: its scale byte in a row
+      if (ks * 16 >= k) break;                   // past the row's end in a last half window
+      const int owner = (lane & ~3) | (sp / 2);  // the lane of this weight row that holds the step's eight bytes
+      uint32_t bfrag[2][2];
+#pragma unroll
+      for (int j = 0; j < 2; ++j) {
+        const uint32_t lo = __shfl_sync(0xffffffffu, (sp & 1) ? wcur[j].z : wcur[j].x, owner);
+        const uint32_t hi = __shfl_sync(0xffffffffu, (sp & 1) ? wcur[j].w : wcur[j].y, owner);
+        const int bn = warp * 16 + j * 8 + q;
+        const uint8_t sc = sScales[static_cast<size_t>(bn) * scale_stride + ks];
+        const __half2 s2 = __half2half2(__half(__nv_cvt_fp8_to_halfraw(static_cast<__nv_fp8_storage_t>(sc), __NV_E4M3)));
+        bfrag[j][0] = decode_pair_bf16(__byte_perm(lo, 0u, byte_sel), s2);
+        bfrag[j][1] = decode_pair_bf16(__byte_perm(hi, 0u, byte_sel), s2);
+      }
+#pragma unroll
+      for (int i = 0; i < TileRows / 16; ++i) {
+        if (i >= live_slabs) break;
+        uint32_t af[4];
+        ldmatrix_x4(af, a + static_cast<size_t>(i * 16 + (lane % 16)) * kAPad + sp * 16 + (lane / 16) * 8);
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+          asm volatile(
+              "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+              "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+              : "+f"(acc[i][j][0]), "+f"(acc[i][j][1]), "+f"(acc[i][j][2]), "+f"(acc[i][j][3])
+              : "r"(af[0]), "r"(af[1]), "r"(af[2]), "r"(af[3]), "r"(bfrag[j][0]), "r"(bfrag[j][1]));
+        }
+      }
+    }
+    __syncthreads();  // everyone is past this window's activations: its slot takes the window after next
+    wcur[0] = wnext[0];
+    wcur[1] = wnext[1];
+  }
+  wait<0>();
+
+  // Epilogue: the warp's [TileRows x 16] slice; / g once per finished dot.
+#pragma unroll
+  for (int i = 0; i < TileRows / 16; ++i) {
+    const int row_lo = i * 16 + q;
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+      const int gcol = n0 + warp * 16 + j * 8 + t * 2;
+      auto st = [&](int row_off, int col_off, float val) {
+        const int mm = row_lo + row_off;
+        if (mm < m_rows && gcol + col_off < n)
+          fp8_gemv::store_dot(out + static_cast<size_t>(seg.row0 + mm) * out_stride + gcol + col_off, __fdiv_rn(val, g));
+      };
+      st(0, 0, acc[i][j][0]);
+      st(0, 1, acc[i][j][1]);
+      st(8, 0, acc[i][j][2]);
+      st(8, 1, acc[i][j][3]);
+    }
+  }
+}
+
+// The shapes the register form takes: NVFP4 scales, segments of at most 64
+// rows in one launch (a decode pass), k in whole 16-byte code chunks (32 k:
+// a lane loads its chunk of a window whole or not at all, so a row's last
+// window may be a quarter, a half or three quarters of one — the four-rank
+// slice of Inkling 2's expert width, 288, ends on a quarter), a scale tile
+// that fits beside the activation ring, 16-byte aligned activation rows. The
+// k16 steps past a row's end are not run, so the chain is the tile kernel's
+// at every such k.
+bool moe_fp4_reg_shape(const uint16_t* act, size_t act_stride, int max_rows, int rows_per_block, int k, int fp4_group) {
+  return fp4_group == kFp4Group && rows_per_block == 0 && max_rows > 0 && max_rows <= 64 && k >= 64 &&
+         (k % 32) == 0 && fp4_reg::BN * (k / kFp4Group) <= fp4_reg::kMaxScaleTile &&
+         reinterpret_cast<uintptr_t>(act) % 16 == 0 && (act_stride % 8) == 0;
+}
+
+template <typename OutT, int TileRows>
+void launch_moe_grouped_mma_fp4_reg(const uint16_t* act, size_t act_stride, const int32_t* act_rows,
+                                    const MoeSegment* segs, int n_segs, const MoeExpertView* views, int which, OutT* out,
+                                    size_t out_stride, int n, int k, cudaStream_t stream) {
+  using namespace fp4_reg;
+  if (n_segs <= 0 || n <= 0) return;
+  if (!act || !segs || !views || !out) throw std::invalid_argument("moe grouped mma fp4 reg: null pointer");
+  const int scale_tile = (BN * (k / kFp4Group) + 15) / 16 * 16;
+  const size_t tile_smem = 2 * a_win_bytes(TileRows) + static_cast<size_t>(scale_tile);
+  static bool opted_in = false;  // the dynamic smem opt-in, once per instantiation
+  if (!opted_in) {
+    DGPP_CUDA_OK(cudaFuncSetAttribute(moe_grouped_mma_fp4_reg_kernel<OutT, TileRows>,
+                                      cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                      static_cast<int>(2 * a_win_bytes(TileRows) + kMaxScaleTile)));
+    opted_in = true;
+  }
+  const int n_tiles = (n + BN - 1) / BN;
+  if (static_cast<size_t>(n_tiles) * static_cast<size_t>(n_segs) > 0x7fffffffu)
+    throw std::invalid_argument("moe grouped mma fp4 reg: grid too large");
+  moe_grouped_mma_fp4_reg_kernel<OutT, TileRows><<<static_cast<unsigned>(n_tiles * n_segs), kThreads, tile_smem, stream>>>(
+      act, act_stride, act_rows, segs, views, which, out, out_stride, n, k, n_tiles, scale_tile);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+
 // ---- the ldmatrix fp8 tile kernel (2026-09-08 evening) ---------------------
 // The fp4 kernel above for FP8 block-scaled weights (the FP8 checkpoint's
 // routed experts, both checkpoints' shared experts): the same 64 x 128
@@ -4930,6 +5161,17 @@ void launch_moe_grouped_mma_fp4(const uint16_t* act, size_t act_stride, const in
                                 int rows_per_block, const MoeExpertView* views, int which,
                                 OutT* out, size_t out_stride, int n, int k, cudaStream_t stream,
                                 int fp4_group, int tile_rows = 64) {
+  // A decode pass (every segment within 64 rows) takes the register form:
+  // the same chain per output element, the weights straight from memory.
+  if (moe_fp4_reg_shape(act, act_stride, max_rows, rows_per_block, k, fp4_group)) {
+    if (max_rows <= 16)
+      launch_moe_grouped_mma_fp4_reg<OutT, 16>(act, act_stride, act_rows, segs, n_segs, views, which, out, out_stride, n,
+                                               k, stream);
+    else
+      launch_moe_grouped_mma_fp4_reg<OutT, 64>(act, act_stride, act_rows, segs, n_segs, views, which, out, out_stride, n,
+                                               k, stream);
+    return;
+  }
   // MiniMax can use a smaller activation ring for short expert segments.
   // Each dot retains the same ascending-k16 MMA chain and final division.
   const auto launch = [&]<int Rows>() {

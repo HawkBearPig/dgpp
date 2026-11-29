@@ -20,6 +20,15 @@
 //       accepted lengths, the agreement of the two transcripts and the wall
 //       time a token. --conf-out records every step's committed tokens and
 //       the proposals' confidence, the calibration's input.
+//   --dflash DIR [--dflash-weights fp8]
+//       with --checkpoint-dir --ids --steps: the draft is the DFlash2
+//       checkpoint in DIR (engine.dflash_model) instead of the bundled one.
+//   --write-dflash-fixture DIR
+//       a tiny DFlash2 draft checkpoint for the tiny release.
+//   --fixture DIR --dflash DIR [--dflash-weights fp8]
+//       the structural checks with that checkpoint as the draft: it leaves
+//       the target's rows alone, the plan and the pool carry its planes and
+//       no feature row, and the eager engine commits the plain tokens.
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
@@ -45,6 +54,7 @@
 #include "inkling2_fixture.hpp"
 #include "inkling2_reference_compare.hpp"
 #include "models/inkling2/config.hpp"
+#include "models/inkling2/draft.hpp"
 #include "models/inkling2/forward.hpp"
 #include "net/collective_bus.hpp"
 
@@ -86,6 +96,24 @@ std::unique_ptr<Inkling2Model> make_model(const Inkling2Config& cfg, const std::
                                          rank, world, slots, mtp, slots * dgpp::kSpecRows, dgpp::LatentFormat::kBf16,
                                          /*serving_logits=*/false, native);
 }
+
+// The draft a release run decodes with: the bundled one, or a DFlash2
+// checkpoint (--dflash DIR, engine.dflash_model).
+struct DraftChoice {
+  std::string dflash;
+  bool fp8 = false;
+  // The config of a run with (`on`) or without the draft, and whether that
+  // run takes the bundled draft.
+  Inkling2Config config(const Inkling2Config& base, bool on) const {
+    Inkling2Config c = base;
+    if (on && !dflash.empty()) dgpp::inkling2_use_dflash2(c, dflash, fp8);
+    return c;
+  }
+  bool bundled(bool on) const { return on && dflash.empty(); }
+  int block_rows(const Inkling2Config& base) const {
+    return dflash.empty() ? base.draft.block_size : config(base, true).dflash2.block_size;
+  }
+};
 
 // ---- the reference cases ----------------------------------------------------------
 
@@ -454,6 +482,129 @@ int run_checks(const std::string& dir, bool native) {
   return 0;
 }
 
+// The same contract for a DFlash2 draft checkpoint on the tiny release
+// (engine.dflash_model): the target's rows do not move, the plan and the pool
+// carry the checkpoint's planes, a session snapshot carries no feature row,
+// and the eager engine commits the plain engine's tokens.
+int run_dflash_checks(const std::string& dir, const DraftChoice& choice, bool native) {
+  const Inkling2Config base = ink2fx::with_test_loop(ink2fx::draft_config());
+  const Inkling2Config cfg = choice.config(base, true);
+  const int B = cfg.dflash2.block_size;
+  constexpr int kMaxTokens = 128;
+  constexpr int64_t kCache = 512;
+  const dgpp::DFlash2Config dcfg = dgpp::inkling2_dflash2_config(cfg);
+  require(dcfg.softcap_after_correction && dcfg.logit_softcap == cfg.final_logit_softcapping,
+          "the checkpoint's logit cap and its place");
+
+  // 1. The plan, a cache block and a snapshot.
+  {
+    const auto plan = [&](const Inkling2Config& c) {
+      return Inkling2Model::plan_memory(c, kMaxTokens, kCache, 0, 1, Inkling2Residency::Resident, 2, false,
+                                        2 * dgpp::kSpecRows, dgpp::LatentFormat::kBf16, false, native);
+    };
+    require(plan(cfg).items.size() > plan(base).items.size(), "the plan has no lines for the draft checkpoint");
+    const size_t block_plain = Inkling2Model::kv_block_bytes_static(base, 0, 1, dgpp::LatentFormat::kBf16, false);
+    const size_t block_draft = Inkling2Model::kv_block_bytes_static(cfg, 0, 1, dgpp::LatentFormat::kBf16, false);
+    const size_t planes = static_cast<size_t>(dcfg.num_hidden_layers) * 2 * static_cast<size_t>(dcfg.kv_row()) * 2 *
+                          static_cast<size_t>(Inkling2Model::kv_block_tokens_static());
+    require(block_draft == block_plain + planes, "a cache block grows by the draft layers' keys and values");
+    require(Inkling2Model::session_snapshot_bytes(cfg, 1, false) == Inkling2Model::session_snapshot_bytes(base, 1, false),
+            "a DFlash2 draft keeps no feature row in a session snapshot");
+    bool refused = false;
+    try {
+      (void)Inkling2Model::plan_memory(cfg, kMaxTokens, kCache, 0, 1, Inkling2Residency::Resident, 2, true,
+                                       2 * dgpp::kSpecRows, dgpp::LatentFormat::kBf16, false, native);
+    } catch (const std::invalid_argument&) {
+      refused = true;
+    }
+    require(refused, "the bundled draft and a draft checkpoint together must be refused");
+    std::printf("[ OK ] the plan and a cache block (+%zu bytes) carry the draft checkpoint, a snapshot nothing\n", planes);
+  }
+
+  // 2. The draft reads the target and never moves it.
+  {
+    auto plain = make_model(base, dir, kMaxTokens, kCache, nullptr, 0, 1, 2, false, native);
+    auto draft = make_model(cfg, dir, kMaxTokens, kCache, nullptr, 0, 1, 2, false, native);
+    require(draft->dflash2_enabled() && draft->dflash2_drafts() == B - 1 && draft->block_draft_rows() == B,
+            "the draft checkpoint's block");
+    require(draft->dflash2_stop_floor() == nullptr, "a DFlash2 draft has no stop floor");
+    for (int accepted = 1; accepted <= B; ++accepted) {
+      const std::vector<int64_t> prompt = smoke_tokens(cfg, 70 + accepted, 0x9E3779B97F4A7C15ull + accepted);
+      const std::vector<int64_t> feed = smoke_tokens(cfg, B, 0xD1B54A32D192ED03ull + accepted);
+      require(same(plain->session_prefill(0, prompt).logits, draft->session_prefill(0, prompt).logits),
+              "the taps changed the target's prefill");
+      std::vector<int32_t> proposals;
+      require(draft->dflash2_draft(0, feed[0], &proposals) && static_cast<int>(proposals.size()) == B - 1,
+              "a block after the prefill");
+      for (const int32_t t : proposals) require(t >= 0 && t < cfg.vocab_size, "a proposal outside the vocabulary");
+      std::vector<int32_t> again;
+      require(draft->dflash2_draft(0, feed[0], &again) && again == proposals, "a redraft of one state differs");
+      require(same(plain->session_verify(0, feed).logits, draft->session_verify(0, feed).logits),
+              "the draft checkpoint changed the target's verify rows");
+      plain->session_rollback(0, accepted, B);
+      draft->session_rollback(0, accepted, B);
+      require(same(plain->session_step(0, 117).logits, draft->session_step(0, 117).logits),
+              "the draft checkpoint changed the step after a rollback");
+      require(draft->dflash2_draft(0, 211, &proposals), "a block after the rollback");
+      plain->session_close(0);
+      draft->session_close(0);
+    }
+    require(draft->kv_blocks_in_use() == 0, "the draft checkpoint leaked blocks");
+    std::printf("[ OK ] the target's rows are bitwise the plain model's at accepted lengths 1 to %d\n", B);
+
+    // 3. Two slots draft together what each drafts alone, and a block
+    //    depends on its context: another prompt moves the proposals.
+    const std::vector<int64_t> pa = smoke_tokens(cfg, 37, 11), pb = smoke_tokens(cfg, 66, 12);
+    draft->session_prefill(0, pa);
+    draft->session_prefill(1, pb);
+    std::vector<int32_t> a, b;
+    require(draft->dflash2_draft(0, 5, &a) && draft->dflash2_draft(1, 5, &b), "the slots' own blocks");
+    require(a != b, "two contexts drafted the same block: the draft does not read its context");
+    std::vector<std::vector<int32_t>> both;
+    draft->dflash2_draft_batch({0, 1}, {5, 5}, &both);
+    require(both.size() == 2 && both[0].size() == a.size() && both[1].size() == b.size(), "the stacked blocks");
+    int differing = 0;
+    for (size_t i = 0; i < a.size(); ++i) differing += (both[0][i] != a[i]) + (both[1][i] != b[i]);
+    std::printf("[ .. ] two stacked blocks: slot 0 %s | slot 1 %s (%d proposals differ from the slots' own)\n",
+                ids_text(both[0]).c_str(), ids_text(both[1]).c_str(), differing);
+    require(both[0][0] == a[0] && both[1][0] == b[0], "a stacked block's first proposal differs from the slot's own");
+    require(differing <= 2, "the stacked blocks differ from the slots' own");
+    draft->session_close(0);
+    draft->session_close(1);
+    std::printf("[ OK ] stacked blocks follow the slots' own and a block follows its context\n");
+  }
+
+  // 4. The eager engine commits the plain engine's tokens.
+  {
+    const std::vector<int64_t> prompt = smoke_tokens(cfg, 63, 0x2545F4914F6CDD1Dull);
+    const auto transcript = [&](bool on, std::vector<int>* lengths) {
+      auto m = make_model(on ? cfg : base, dir, kMaxTokens, kCache, nullptr, 0, 1, 2, false, native);
+      EagerEngineAdapter<Inkling2Model> engine(m.get(), 2, dgpp::make_w1_pick(cfg.vocab_size));
+      std::vector<int32_t> out{engine.prefill(0, prompt)};
+      while (out.size() < 40) {
+        engine.reserve(0, m->session_position(0) + B);
+        const std::vector<int32_t> next = engine.step(0);
+        require(!next.empty(), "the engine made no progress");
+        if (lengths) lengths->push_back(static_cast<int>(next.size()));
+        out.insert(out.end(), next.begin(), next.end());
+      }
+      engine.close(0);
+      require(m->kv_blocks_in_use() == 0, "the engine left blocks in the pool");
+      out.resize(40);
+      return out;
+    };
+    std::vector<int> lengths;
+    const std::vector<int32_t> plain = transcript(false, nullptr), spec = transcript(true, &lengths);
+    size_t agree = 0;
+    while (agree < plain.size() && plain[agree] == spec[agree]) ++agree;
+    require(agree == plain.size(), "the draft checkpoint changed the committed tokens after " + std::to_string(agree) +
+                                       " of " + std::to_string(plain.size()));
+    std::printf("[ OK ] the eager engine commits the plain engine's tokens with the draft checkpoint (%zu steps)\n",
+                lengths.size());
+  }
+  return 0;
+}
+
 // ---- a release through the server's decode path -----------------------------------------
 
 // --graph DEPTH: the recorded passes and the device-side pick, as a serving
@@ -464,13 +615,15 @@ int run_checks(const std::string& dir, bool native) {
 // the slot first.
 int run_graph_gate(const std::string& dir, const std::vector<int64_t>& ids, const std::vector<int64_t>& before, int steps,
                    bool native, int depth, uint16_t port, int world, int slots, bool warm, int forward_rows,
-                   int64_t pool_tokens) {
+                   int64_t pool_tokens, const DraftChoice& draft) {
   const Inkling2Config cfg = ink2fx::with_test_loop(Inkling2Config::from_checkpoint_dir(dir));
-  const int B = cfg.draft.block_size;
+  const int B = draft.block_rows(cfg);
   const int max_tokens = forward_rows > 0 ? forward_rows : std::max(256, static_cast<int>(std::max(ids.size(), before.size())));
   const int64_t cache = pool_tokens > 0 ? pool_tokens
                                         : ((static_cast<int64_t>(std::max(ids.size(), before.size())) + steps + 4 * B) / 4096 + 1) * 4096;
-  const auto run = [&](bool mtp) {
+  const auto run = [&](bool on) {
+    const Inkling2Config run_cfg = draft.config(cfg, on);
+    const bool mtp = draft.bundled(on);
     std::vector<std::unique_ptr<CollectiveBus>> buses;
     for (int r = 0; r < world; ++r) {
       BusOptions o = loop_options(r, world, port);
@@ -495,7 +648,7 @@ int run_graph_gate(const std::string& dir, const std::vector<int64_t>& ids, cons
         bool arrived = false;
         try {
           BusBoundaryReducer reducer(*buses[static_cast<size_t>(r)], 60000);
-          auto m = std::make_unique<Inkling2Model>(cfg, dir, max_tokens, cache, Inkling2Residency::Resident,
+          auto m = std::make_unique<Inkling2Model>(run_cfg, dir, max_tokens, cache, Inkling2Residency::Resident,
                                                    world > 1 ? &reducer : nullptr, r, world, slots, mtp,
                                                    slots * dgpp::kSpecRows, dgpp::LatentFormat::kBf16,
                                                    /*serving_logits=*/true, native);
@@ -506,7 +659,7 @@ int run_graph_gate(const std::string& dir, const std::vector<int64_t>& ids, cons
             dgpp::GraphEngineAdapter<Inkling2Model> engine(m.get(), buses[static_cast<size_t>(r)].get(), r, world, scratch,
                                                            cfg.vocab_size, 60000, 2, prefix, gather, 128);
             int tick = 0;
-            if (mtp && depth != B - 1) {
+            if (on && depth != B - 1) {
               engine.configure_verify_schedule(true, 8.f, 0.045f, 0, 28.f, false, 6);
               engine.set_verify_depth_hook([&, depth](int, int, const float*, int) {
                 const int cycle[] = {7, 4, 0, 1, 5, 2, 6, 3};
@@ -585,10 +738,11 @@ int run_graph_gate(const std::string& dir, const std::vector<int64_t>& ids, cons
 // `before` (--before FILE): another request decoded through the slot first.
 // Whatever it leaves in the slot must not change the transcript.
 int run_release(const std::string& dir, const std::vector<int64_t>& ids, int steps, bool native,
-                const std::vector<float>& fit, const std::string& conf_out, const std::vector<int64_t>& before) {
+                const std::vector<float>& fit, const std::string& conf_out, const std::vector<int64_t>& before,
+                const DraftChoice& draft) {
   const Inkling2Config cfg = ink2fx::with_test_loop(Inkling2Config::from_checkpoint_dir(dir));
-  require(cfg.draft.present, "the checkpoint bundles no draft model");
-  const int B = cfg.draft.block_size;
+  require(!draft.dflash.empty() || cfg.draft.present, "the checkpoint bundles no draft model");
+  const int B = draft.block_rows(cfg);
   const int max_tokens = std::max(256, static_cast<int>(std::max(ids.size(), before.size())));
   const int64_t cache = ((static_cast<int64_t>(std::max(ids.size(), before.size())) + steps + 4 * B) / 4096 + 1) * 4096;
   struct Result {
@@ -596,12 +750,12 @@ int run_release(const std::string& dir, const std::vector<int64_t>& ids, int ste
     std::vector<int> lengths;
     double seconds = 0;
   };
-  const auto decode = [&](bool mtp) {
+  const auto decode = [&](bool on) {
     Result r;
-    auto m = make_model(cfg, dir, max_tokens, cache, nullptr, 0, 1, 1, mtp, native);
-    if (mtp && fit.size() == 2) m->drafter().set_confidence_fit(fit[0], fit[1]);
-    std::FILE* records = mtp && !conf_out.empty() ? std::fopen(conf_out.c_str(), "w") : nullptr;
-    require(!mtp || conf_out.empty() || records != nullptr, "cannot write " + conf_out);
+    auto m = make_model(draft.config(cfg, on), dir, max_tokens, cache, nullptr, 0, 1, 1, draft.bundled(on), native);
+    if (on && fit.size() == 2) m->drafter().set_confidence_fit(fit[0], fit[1]);
+    std::FILE* records = on && !conf_out.empty() ? std::fopen(conf_out.c_str(), "w") : nullptr;
+    require(!on || conf_out.empty() || records != nullptr, "cannot write " + conf_out);
     EagerEngineAdapter<Inkling2Model> engine(m.get(), 1, dgpp::make_w1_pick(cfg.vocab_size));
     if (!before.empty()) {
       int made = 1;
@@ -666,6 +820,8 @@ int run_release(const std::string& dir, const std::vector<int64_t>& ids, int ste
 int main(int argc, char** argv) {
   dgpp::set_log_level_from_env("DGPP_LOG_LEVEL");
   std::string write_dir, fixture, checkpoint, dump, ids_path, activations = "bf16", conf_out, before_path;
+  std::string write_dflash_dir;
+  DraftChoice draft;
   int graph_depth = -2, slots = 1, forward_rows = 0;
   int64_t pool_tokens = 0;
   bool warm = false;
@@ -679,6 +835,7 @@ int main(int argc, char** argv) {
     };
     try {
       if (a == "--write-fixture") write_dir = value();
+      else if (a == "--write-dflash-fixture") write_dflash_dir = value();
       else if (a == "--fixture") fixture = value();
       else if (a == "--checkpoint-dir") checkpoint = value();
       else if (a == "--dump") dump = value();
@@ -694,6 +851,12 @@ int main(int argc, char** argv) {
       else if (a == "--warm") warm = true;
       else if (a == "--forward-rows") forward_rows = std::stoi(value());
       else if (a == "--pool") pool_tokens = std::stoll(value());
+      else if (a == "--dflash") draft.dflash = value();
+      else if (a == "--dflash-weights") {
+        const std::string v = value();
+        if (v != "checkpoint" && v != "fp8") throw std::invalid_argument("--dflash-weights is checkpoint or fp8");
+        draft.fp8 = v == "fp8";
+      }
       else if (a == "--conf-fit") {
         std::string v = value();
         for (size_t at = 0; at <= v.size();) {
@@ -719,6 +882,11 @@ int main(int argc, char** argv) {
       ink2fx::write_draft_fixture(write_dir);
       return 0;
     }
+    if (!write_dflash_dir.empty()) {
+      ink2fx::write_dflash2_fixture(write_dflash_dir);
+      return 0;
+    }
+    if (!fixture.empty() && !draft.dflash.empty()) return run_dflash_checks(fixture, draft, native);
     if (!fixture.empty() && dump.empty()) return run_checks(fixture, native);
     if (!fixture.empty()) {
       const Inkling2Config cfg = ink2fx::with_test_loop(ink2fx::draft_config());
@@ -753,8 +921,9 @@ int main(int argc, char** argv) {
     const std::vector<int64_t> before_ids = before_path.empty() ? std::vector<int64_t>{} : ink2ref::read_ids(before_path);
     if (graph_depth > -2)
       return run_graph_gate(checkpoint, ink2ref::read_ids(ids_path), before_ids, steps, native, graph_depth,
-                            static_cast<uint16_t>(port > 0 ? port : 30079), world, slots, warm, forward_rows, pool_tokens);
-    return run_release(checkpoint, ink2ref::read_ids(ids_path), steps, native, fit, conf_out, before_ids);
+                            static_cast<uint16_t>(port > 0 ? port : 30079), world, slots, warm, forward_rows, pool_tokens,
+                            draft);
+    return run_release(checkpoint, ink2ref::read_ids(ids_path), steps, native, fit, conf_out, before_ids, draft);
   } catch (const std::exception& e) {
     std::fprintf(stderr, "[FAIL] %s\n", e.what());
     return 1;

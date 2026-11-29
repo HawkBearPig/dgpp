@@ -462,13 +462,16 @@ verification scheduler can select fewer rows while keeping the complete
 physical draft block. The deployment parser accepts 1–7; the loaded model
 checks its supported width before allocating weights.
 
-## Inkling 2 Mini's bundled draft model
+## Inkling 2 Mini's draft models
 
-Inkling 2 Mini ships a three-layer block draft model in `mtp.safetensors`.
+The family's one-, two- and four-node templates serve a DFlash2 draft
+(`engine.dflash_model`), described at the end of this section. The release
+also ships a three-layer block draft model of its own in `mtp.safetensors`.
 `engine.mtp` serves it on the shared block drafter
 (`src/models/inkling2/draft.hpp`, `src/kernels/inkling2_draft.hpp`), and the
-family's templates turn it on. `engine.mtp_depth` is 7, the block's width, or
-omitted.
+loop guidance template turns it on. `engine.mtp_depth` is 7, the block's
+width, or omitted. The paragraphs below describe the bundled draft until the
+last.
 
 The draft reads four states of the target for every committed position: the
 block state at the entry of visits 5, 23 and 41, and the final-norm output.
@@ -519,6 +522,21 @@ regressed on 2,443 verified proposals of five chat prompts under greedy
 decoding, which predicts within three points of the measured rate from 0.25
 to 0.98. `inkling2_draft_test --conf-fit 0,1 --conf-out FILE` records the raw
 logit and the committed tokens of every step for a new fit.
+
+**The DFlash2 draft the templates serve.** `engine.dflash_model` with `mtp: false`
+serves a DFlash2 draft checkpoint for this release on the same block drafter
+(`inkling2_use_dflash2`, `src/models/inkling2/draft.cpp`). The checkpoint
+taps the states the bundled draft taps, so the walk feeds it at the same
+points: at a tapped visit's entry, and after the final norm, the rows go
+through the draft's own feature matrix into its accumulator, and the mixed
+feature becomes the draft layers' keys and values. The drafter embeds a
+block's tokens through the target's embedding norm and caps the candidates'
+scores at the target's logit cap after the selector's correction, both as
+the checkpoint's configuration states. The selector's confidence feeds
+`mtp_schedule` as it is. `draft_head: "screen"` and `dflash_weights: "fp8"`
+apply as on the Qwen releases. The
+[model card](model_cards/Inkling-2-Mini.md#the-draft-model) has the
+measurements.
 
 **Several requests share a verify pass.** The packed 12-bit launch takes
 eight rows, so a pass of sixteen rows would read every attention matrix

@@ -48,6 +48,19 @@ struct Inkling2DraftConfig {
   int drafts() const { return block_size - 1; }
 };
 
+// A DFlash2 draft checkpoint in place of the bundled draft model
+// (engine.dflash_model; models/inkling2/draft.hpp reads it into this): where
+// it is, how its matrices are stored, and the geometry the K/V pool and the
+// memory plan need before the checkpoint is loaded.
+struct Inkling2Dflash2 {
+  std::string dir;                // empty: none
+  bool weights_fp8 = false;       // engine.dflash_weights fp8
+  int num_hidden_layers = 0;
+  int num_key_value_heads = 0;
+  int block_size = 0;             // the anchor row plus block_size - 1 mask rows
+  bool on() const { return !dir.empty(); }
+};
+
 struct Inkling2VisionConfig {
   bool present = false;
   int text_hidden_size = 0;
@@ -137,6 +150,9 @@ struct Inkling2Config {
   std::vector<Inkling2ExpertFormat> expert_format;
 
   Inkling2DraftConfig draft;
+  // The deployment's DFlash2 draft checkpoint, when it runs one instead of
+  // `draft` (inkling2_use_dflash2).
+  Inkling2Dflash2 dflash2;
   Inkling2VisionConfig vision;
 
   // `quant` is the root of hf_quant_config.json.

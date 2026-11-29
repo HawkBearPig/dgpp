@@ -446,6 +446,123 @@ void test_mix() {
 // 16-byte units: three logits rows of a 200,058-value vocabulary from an odd
 // first row (4-byte words), and a span that starts and ends on odd bytes.
 // Nothing around a span moves.
+// ---- the controllers' stages over several streams ------------------------------------------
+
+// A visit's attention streams share a launch a stage. Every stream's rows are
+// the bits of its own one-stream launch.
+void test_blend_group() {
+  const int rows = 5, H = 256, streams = 3;
+  Rng rng(11);
+  std::vector<std::vector<float>> dest(streams), message(streams);
+  std::vector<std::vector<uint16_t>> norm(streams);
+  for (int s = 0; s < streams; ++s) {
+    dest[s].resize(static_cast<size_t>(rows) * H);
+    message[s].resize(static_cast<size_t>(rows) * H);
+    norm[s].resize(static_cast<size_t>(H));
+    for (auto& v : dest[s]) v = (s == 1 ? 5.0f : 1.0f) * rng.normal3();
+    for (auto& v : message[s]) v = 0.7f * rng.normal3();
+    for (auto& v : norm[s]) v = float_to_bf16_bits(1.0f + 0.1f * rng.unit());
+  }
+  std::vector<float> gf(static_cast<size_t>(streams) * rows * 2 * H);
+  for (auto& v : gf) v = 1.5f * rng.normal3();
+  std::vector<Dev<float>*> dd, dm;
+  std::vector<Dev<uint16_t>*> dn, dout, dout1;
+  for (int s = 0; s < streams; ++s) {
+    dd.push_back(new Dev<float>(dest[s]));
+    dm.push_back(new Dev<float>(message[s]));
+    dn.push_back(new Dev<uint16_t>(norm[s]));
+    dout.push_back(new Dev<uint16_t>(static_cast<size_t>(rows) * H));
+    dout1.push_back(new Dev<uint16_t>(static_cast<size_t>(rows) * H));
+  }
+  Dev<float> dgf(gf);
+  Dev<uint16_t> pair(static_cast<size_t>(streams) * rows * 2 * H), pair1(static_cast<size_t>(rows) * 2 * H);
+  dgpp::Ink2BlendGroup g;
+  for (int s = 0; s < streams; ++s) {
+    g.dest[s] = dd[static_cast<size_t>(s)]->p;
+    g.message[s] = dm[static_cast<size_t>(s)]->p;
+    g.norm_w[s] = dn[static_cast<size_t>(s)]->p;
+    g.out[s] = dout[static_cast<size_t>(s)]->p;
+  }
+  g.streams = streams;
+  g.rows = rows;
+  g.hidden = H;
+  dgpp::ink2_pair_norm_group(g, pair.p, nullptr);
+  dgpp::ink2_blend_norm_group(g, dgf.p, 1e-6f, nullptr);
+  DGPP_CUDA_OK(cudaDeviceSynchronize());
+  const auto got_pair = pair.download();
+  for (int s = 0; s < streams; ++s) {
+    const size_t at = static_cast<size_t>(s) * rows * 2 * H;
+    dgpp::ink2_pair_norm(g.dest[s], g.message[s], pair1.p, rows, H, nullptr);
+    dgpp::ink2_blend_norm(g.dest[s], g.message[s], dgf.p + at, g.norm_w[s], dout1[static_cast<size_t>(s)]->p, rows, H, 1e-6f,
+                          nullptr);
+    DGPP_CUDA_OK(cudaDeviceSynchronize());
+    const auto one_pair = pair1.download();
+    for (size_t i = 0; i < one_pair.size(); ++i)
+      require(got_pair[at + i] == one_pair[i], "blend group: stream " + std::to_string(s) + "'s pair norm differs from its own launch");
+    require(dout[static_cast<size_t>(s)]->download() == dout1[static_cast<size_t>(s)]->download(),
+            "blend group: stream " + std::to_string(s) + "'s blend differs from its own launch");
+  }
+  std::printf("blend group: three streams a launch are each stream's own launch, bit for bit\n");
+}
+
+// ---- the register forms of the grouped expert kernels --------------------------------------
+
+// A decode pass reads its NVFP4 experts through the register form of the
+// grouped kernel at the expert widths of worlds 1, 2 and 4 (the four-rank
+// slice, 288, ends on a quarter of a window). It is the tile kernel's chain,
+// bit for bit, at every row count and with empty segments.
+void test_expert_register_forms() {
+  Rng rng(21);
+  struct Shape { int n, k, rows; };
+  const auto segments_of = [](int rows) {
+    // Two experts share the rows unevenly; a third has none.
+    std::vector<dgpp::MoeSegment> segs;
+    const int second = rows / 3;
+    segs.push_back(dgpp::MoeSegment{0, rows - second, 2});
+    segs.push_back(dgpp::MoeSegment{0, 0, 1});
+    if (second > 0) segs.push_back(dgpp::MoeSegment{rows - second, second, 0});
+    return segs;
+  };
+  const int E = 3;
+  // NVFP4: the shared launcher takes the register form at these widths; the
+  // reference tile kernel is the chain.
+  for (const Shape sh : {Shape{2304, 288, 1}, Shape{2304, 288, 7}, Shape{576, 2304, 3}, Shape{2304, 96, 4},
+                         Shape{2304, 160, 8}, Shape{2304, 576, 23}}) {
+    const int n = sh.n, k = sh.k, rows = sh.rows;
+    std::vector<uint8_t> pay(static_cast<size_t>(E) * n * k / 2), scl(static_cast<size_t>(E) * n * k / 16);
+    for (auto& b : pay) b = static_cast<uint8_t>(rng.next() & 0xFF);
+    for (auto& b : scl) b = dgpp::float_to_fp8_e4m3_bits(0.02f + 0.05f * rng.unit());
+    std::vector<float> glob(static_cast<size_t>(E));
+    for (auto& g : glob) g = 0.5f + rng.unit();
+    Dev<uint8_t> dpay(pay), dscl(scl);
+    Dev<float> dglob(glob);
+    std::vector<dgpp::MoeExpertView> views(static_cast<size_t>(E) * 3);
+    for (int e = 0; e < E; ++e)
+      for (int which = 0; which < 3; ++which)
+        views[static_cast<size_t>(e) * 3 + which] = dgpp::MoeExpertView{
+            dpay.p + static_cast<size_t>(e) * n * k / 2, nullptr, dscl.p + static_cast<size_t>(e) * n * k / 16, dglob.p + e};
+    Dev<dgpp::MoeExpertView> dviews(views);
+    const auto segs = segments_of(rows);
+    Dev<dgpp::MoeSegment> dsegs(segs);
+    std::vector<uint16_t> act(static_cast<size_t>(rows) * k);
+    for (auto& v : act) v = float_to_bf16_bits(rng.normal3());
+    Dev<uint16_t> dact(act);
+    const int max_rows = segs[0].rows;
+    Dev<float> want(static_cast<size_t>(rows) * n), got(static_cast<size_t>(rows) * n);
+    dgpp::launch_moe_grouped_mma_fp4_ref_f32(dact.p, static_cast<size_t>(k), dsegs.p, static_cast<int>(segs.size()), max_rows,
+                                             0, dviews.p, 2, want.p, static_cast<size_t>(n), n, k, nullptr);
+    dgpp::launch_moe_grouped_mma_fp4_f32(dact.p, static_cast<size_t>(k), dsegs.p, static_cast<int>(segs.size()), max_rows, 0,
+                                         dviews.p, 2, got.p, static_cast<size_t>(n), n, k, nullptr, nullptr, dgpp::kFp4Group,
+                                         rows <= 4 ? 16 : 64);
+    DGPP_CUDA_OK(cudaDeviceSynchronize());
+    const auto a = want.download(), b = got.download();
+    require(std::memcmp(a.data(), b.data(), a.size() * 4) == 0,
+            "register forms: nvfp4 [" + std::to_string(n) + " x " + std::to_string(k) + "] at " + std::to_string(rows) +
+                " rows differs from the reference tile kernel");
+  }
+  std::printf("register forms: the nvfp4 decode expert kernel is the tile kernel's chain at every width, bit for bit\n");
+}
+
 void test_device_copy() {
   constexpr size_t kVocab = 200058, kRows = 8;
   std::vector<float> src(kVocab * kRows), dst(kVocab * kRows, -7.0f), got(kVocab * kRows);
@@ -611,6 +728,8 @@ int main(int argc, char** argv) {
     test_convolution();
     test_snapshot();
     test_mix();
+    test_blend_group();
+    test_expert_register_forms();
     test_device_copy();
     test_padding_segments();
     test_loop_guidance();

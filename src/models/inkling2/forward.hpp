@@ -32,6 +32,11 @@
 // slots beside the convolution inputs, so rollback and prefix snapshots
 // cover it without a protocol of their own.
 //
+// A DFlash2 draft checkpoint (engine.dflash_model, cfg.dflash2) takes the
+// bundled draft's place on the same drafter. It reads the same states, each
+// through its slice of the checkpoint's feature projection as the visit
+// that owns it runs, and keeps no feature row in the ring.
+//
 // Loop guidance (engine.loop_guidance, config.hpp Inkling2LoopOptions) runs
 // the layers after the core twice per row, the second time on the first
 // pass's states as visits past the model's own, with planes and ring entries
@@ -52,6 +57,7 @@
 #include "engine/memory_plan.hpp"
 #include "engine/session_model.hpp"
 #include "kernels/bf12_companions.hpp"
+#include "kernels/draft_head.hpp"
 #include "kernels/gemm.hpp"
 #include "kernels/glm_spec.hpp"
 #include "kernels/inkling2.hpp"
@@ -252,6 +258,8 @@ class Inkling2Model : public SessionModel<Inkling2Model> {
   void visit(int v, Walk& w, Outputs* capture_out);
   void blend(const float* dest, const float* message, const Inkling2ControllerResident& c, const uint16_t* norm_w,
              uint16_t* out, int rows);
+  void blend_group(const float* const* dest, const float* const* message, const Inkling2ControllerResident* const* c,
+                   const uint16_t* const* norm_w, uint16_t* const* out, int streams, int rows);
   Inkling2Ring ring_of(int visit) const;
   uint16_t* stage(uint16_t* fallback, int T, int width, bool capture);
   void fold(uint16_t* buf, int T, int width, bool capture);
@@ -261,11 +269,20 @@ class Inkling2Model : public SessionModel<Inkling2Model> {
   void decode_gemm(bool decode);
   DFlash2CaptureCtx df_capture_ctx() const;
   void init_drafter(const std::string& checkpoint_dir, int tp_rank, int tp_world);
+  // One tapped state's rows of a run to the draft model: tap `tap` in the
+  // checkpoint's order, `decode` the run's kind.
+  void draft_tap(int tap, const uint16_t* rows, int T, bool decode);
   // The draft model's projections run on a GEMM object of their own: the
   // target's object holds released packed weights, which rule out the
   // tensor-core form the draft's rows take.
   CublasLtGemm draft_gemm_;
   DFlash2Drafter df_;
+  // The screened draft head (engine.draft_head screen) for a DFlash2 draft
+  // checkpoint: its selector reads each mask row's sixteen likeliest tokens,
+  // which the screen's candidate blocks hold. The bundled draft's recurrent
+  // head reorders the whole vocabulary and never reads through it.
+  DraftHead draft_head_;
+  HeadMatrix draft_head_matrix() const;
   // Image inputs: the tower and the images a prefill call borrows.
   class ImagePrefillScope;
   std::unique_ptr<Inkling2VisionEncoder> vision_;
@@ -303,7 +320,8 @@ class Inkling2Model : public SessionModel<Inkling2Model> {
   uint16_t* ring_ = nullptr;   // [requests][kInk2RingSlots][slot_stride]
   int64_t ring_slot_stride_ = 0;
   int64_t ring_visit_width_ = 0;
-  int64_t ring_draft_offset_ = 0;  // the draft's feature row inside a slot (with the draft model)
+  int64_t ring_draft_offset_ = 0;  // the draft's feature row inside a slot (with the bundled draft model)
+  int64_t ring_draft_width_ = 0;   // that row's width: the hidden size, or 0 without the bundled draft model
   size_t snapshot_bytes_ = 0;
 
   // Activations [M rows].
