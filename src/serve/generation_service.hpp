@@ -12,6 +12,7 @@
 // an engine that supports token masks.
 //
 
+//   POST /v1/responses          stateless text and tool history, named SSE events.
 //   POST /v1/chat/completions   messages[] (developer/system/user/assistant/tool;
 //                               string or content-part content, assistant
 //                               tool_calls and reasoning_content, tool
@@ -100,6 +101,7 @@
 #include "sched/scheduler.hpp"
 #include "text/tool_parser.hpp"
 #include "serve/http_server.hpp"
+#include "serve/responses.hpp"
 #include "serve/prometheus.hpp"
 #include "serve/rank_metrics.hpp"
 
@@ -480,6 +482,7 @@ class GenerationService : public HttpHandler,
     uint64_t call_seed = 0;  // tool_call ids: the tag and the choice
     std::string model;
     int64_t created_unix = 0;
+    std::unique_ptr<ResponsesOutput> responses;
     bool chat = false;       // chat route (the parser path) vs legacy
     bool stream = false;
     bool include_usage = false;
@@ -526,6 +529,7 @@ class GenerationService : public HttpHandler,
     size_t last_pass_tokens = 0;
     bool prefix_hit = false;
     int64_t prefix_position = 0;
+    int cache_write_end = 0;  // furthest input token included in a published prefix
     // UTF-8 carries (the soak's find, 2026-09-05): a byte-level BPE token
     // can end inside a multi-byte character, and JSON text must be UTF-8 —
     // an incomplete trailing sequence is held here and prepended to the
@@ -633,8 +637,8 @@ class GenerationService : public HttpHandler,
     dgpp::text::ToolSchemas schemas;
     std::vector<std::string> custom_tools;
   };
-  bool parse_chat(const dgpp::minijson::Value& body, PreparedRequest& w,
-                  ChatPlan* plan);
+  bool parse_chat(const dgpp::minijson::Value& body, PreparedRequest& w, ChatPlan* plan,
+                  const ResponsesRequest* responses);
   void enqueue_file_work(const HttpRequest& req, HttpResponseWriter& writer, bool chat,
                          uint64_t tag = 0,
                          std::chrono::steady_clock::time_point arrived = {});

@@ -1287,13 +1287,14 @@ add_library(dgpp_serve STATIC
   src/serve/cluster_config.cpp
   src/serve/nvme_cache_check.cpp
   src/serve/http_server.cpp
+  src/serve/responses.cpp
   src/serve/generation_service.cpp
   src/serve/fabric_serve.cpp
   src/serve/serve_stats.cpp
   src/serve/prometheus.cpp
   src/serve/rank_metrics.cpp)
 target_link_libraries(dgpp_serve
-  PUBLIC dgpp_core dgpp_models_glm dgpp_loaders dgpp_net Threads::Threads)
+  PUBLIC dgpp_core dgpp_models_glm dgpp_loaders dgpp_net Threads::Threads PRIVATE OpenSSL::Crypto)
 if(DGPP_ENABLE_VIDEO)
   find_package(PkgConfig REQUIRED)
   pkg_check_modules(DGPP_FFMPEG REQUIRED IMPORTED_TARGET libavformat libavcodec libavutil libswscale)

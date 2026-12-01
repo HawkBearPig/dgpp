@@ -39,6 +39,7 @@
 #include <vector>
 
 #include "../common/utf8.hpp"
+#include "common/base64.hpp"
 #include "common/log.hpp"
 #include "common/test.hpp"
 #include "sched/scheduler.hpp"
@@ -5435,6 +5436,368 @@ DGPP_TEST(serve_timings_decodeRatesHandlePrefillOnlyAndSpeculativeChoices) {
       }
     }
   }
+}
+
+std::string post_responses(ServiceRig& rig, const std::string& body) {
+  Client client(rig.port());
+  client.send_all(
+      "POST /v1/responses HTTP/1.1\r\nHost: t\r\nContent-Type: application/json\r\n"
+      "Content-Length: " +
+      std::to_string(body.size()) + "\r\n\r\n" + body);
+  return client.read_response(5000);
+}
+
+// The parsed values borrow the raw HTTP response.
+std::vector<dgpp::minijson::Value> response_events(const std::string& raw) {
+  std::vector<dgpp::minijson::Value> events;
+  size_t pos = 0;
+  while ((pos = raw.find("event: ", pos)) != std::string::npos) {
+    const size_t end = raw.find('\n', pos);
+    const auto type = raw.substr(pos + 7, end - pos - 7);
+    require(raw.compare(end, 7, "\ndata: ") == 0, "missing SSE data");
+    pos = end + 7;
+    const size_t next = raw.find("\n\n", pos);
+    auto event = dgpp::minijson::parse_document(std::string_view(raw).substr(pos, next - pos)).root;
+    require(event.at("type").as_string() == type &&
+                event.at("sequence_number").as_int() == static_cast<int64_t>(events.size()),
+            "SSE name and sequence match the payload");
+    events.push_back(std::move(event));
+    pos = next + 2;
+  }
+  require(!events.empty(), "expected Responses events: " + raw.substr(0, 300));
+  return events;
+}
+
+DGPP_TEST(serve_responses_partial_output_and_wire_schema) {
+  for (bool fail : {false, true}) {
+    ServiceRig rig(8, dgpp::sample::greedy_params(), true, std::nullopt, true);
+    rig.engine.script(6, script_of(rig, "</think>Hello world."));
+    if (fail) rig.engine.fail_at_step(3);
+    const auto raw = post_responses(
+        rig,
+        R"({"stream":true,"model":"glm-5.3-flash-fp8","input":"Hello","max_output_tokens":4})");
+    const auto events = response_events(raw);
+    const auto& created = events.front().at("response");
+    require(created.at("parallel_tool_calls").as_bool() && created.at("tools").items().empty() &&
+                created.at("tool_choice").as_string() == "auto",
+            "creation includes the effective settings");
+    const auto& terminal = events.back().at("response");
+    require(terminal.at("status").as_string() == (fail ? "failed" : "incomplete"),
+            "terminal status");
+    if (fail) {
+      require(terminal.at("error").at("code").as_string() == "server_error",
+              "standard failure code");
+    } else {
+      require(
+          terminal.at("usage").at("input_tokens_details").at("cache_write_tokens").as_int(-1) == 0,
+          "disabled prefix pool has zero cache writes");
+    }
+    std::string deltas;
+    for (const auto& e : events) {
+      const auto type = e.at("type").as_string();
+      if (type == "response.output_text.delta") deltas += e.at("delta").as_string();
+      if (type == "response.output_text.delta" || type == "response.output_text.done")
+        require(e.at("logprobs").is_array(), "text events carry logprobs");
+    }
+    const auto& item = terminal.at("output").items().at(0);
+    require(!deltas.empty() && item.at("status").as_string() == "incomplete" &&
+                item.at("content").items().at(0).at("text").as_string() == deltas &&
+                json_of(events[events.size() - 2].at("item")) == json_of(item),
+            "interrupted item retains exactly the committed text");
+  }
+}
+
+DGPP_TEST(serve_responses_reasoning_replay_and_cache_policy) {
+  ServiceRig rig(8, dgpp::sample::greedy_params(), true, std::nullopt, true, false, {}, 4);
+  const std::string prefix = R"({"model":"glm-5.3-flash-fp8","stream":true,"input":"ab|cd|ef")";
+  const std::string options = R"(,"max_output_tokens":32})";
+  rig.engine.script(9, script_of(rig, "private</think>answer"));
+  const auto raw = post_responses(rig, prefix + R"(,"include":["reasoning.encrypted_content"])" + options);
+  const auto events = response_events(raw);
+  const auto& response = events.back().at("response");
+  const auto& item = response.at("output").items().at(0);
+  require(
+      raw.find("private") == std::string::npos &&
+          raw.find("reasoning_summary") == std::string::npos &&
+          item.at("summary").items().empty() &&
+          item.at("encrypted_content").as_string() == "dgpp-r1:" + dgpp::encode_base64("private"),
+      "reasoning is available only in the replay envelope");
+  const auto replay = post_responses(
+      rig,
+      R"({"model":"glm-5.3-flash-fp8","stream":true,"input":[)" + json_of(item) +
+          R"(,{"role":"assistant","content":[{"type":"input_text","text":"answer"}]},{"role":"user","content":"again"}]})");
+  require(replay.find("response.completed") != std::string::npos ||
+              replay.find("response.incomplete") != std::string::npos,
+          "assistant input parts and the reasoning envelope replay together");
+  require(rig.frontend.last_globals().find(R"("reasoning_content":"private")") != std::string::npos,
+          "the next turn recovers the hidden reasoning");
+  require(response.at("usage").at("input_tokens_details").at("cache_write_tokens").as_int() > 0,
+          "cold cache reports published input tokens");
+  for (const char* selection : {"", R"(,"include":[])"}) {
+    const auto plain = post_responses(rig, prefix + selection + options);
+    const auto plain_events = response_events(plain);
+    const auto& outputs = plain_events.back().at("response").at("output").items();
+    require(outputs.at(0).at("type").as_string() == "reasoning" &&
+                plain.find("encrypted_content") == std::string::npos &&
+                plain.find("private") == std::string::npos,
+            "reasoning replay is opt-in");
+  }
+  for (const char* field :
+       {R"(,"prompt_cache_options":{"mode":"explicit"})", R"(,"reasoning":{"summary":"auto"})",
+        R"(,"include":["message.output_text.logprobs"])", R"(,"top_logprobs":3)",
+        R"(,"include":"reasoning.encrypted_content")"}) {
+    const auto rejected = post_responses(rig, prefix + field + options);
+    require(rejected.starts_with("HTTP/1.1 400"),
+            "unsupported request controls fail before streaming");
+  }
+  const auto malformed =
+      prefix + ",\"instructions\":\"" + std::string(1, char(0xff)) + "\"" + options;
+  require(post_responses(rig, malformed).starts_with("HTTP/1.1 400"),
+          "reject invalid UTF-8 before SSE");
+  const auto bad_checkpoint = post_responses(
+      rig,
+      R"({"model":"glm-5.3-flash-fp8","stream":true,"input":[{"type":"compaction","encrypted_content":"dgpp-c1:/w=="}]})");
+  require(bad_checkpoint.starts_with("HTTP/1.1 400"), "replayed text must also be UTF-8");
+  const auto uncached = post_responses(rig, prefix + R"(,"prefix_cache":false)" + options);
+  const auto last = response_events(uncached);
+  const auto& usage = last.back().at("response").at("usage").at("input_tokens_details");
+  require(usage.at("cached_tokens").as_int() == 0 && usage.at("cache_write_tokens").as_int() == 0,
+          "cache opt-out neither attaches nor writes");
+}
+
+DGPP_TEST(serve_responses_only_dispatches_selected_direct_tools) {
+  ServiceRig rig(8, dgpp::sample::greedy_params(), true, std::nullopt, true);
+  const std::string prefix =
+      R"({"model":"glm-5.3-flash-fp8","stream":true,"max_output_tokens":64,"input":"hello")";
+  rig.engine.script(6, script_of(rig, "</think><tool_call>lookup</tool_call>"));
+  for (const char* selection : {"", R"(,"tools":[{"type":"function","name":"other"}])",
+       R"(,"tools":[{"type":"function","name":"lookup"}],"tool_choice":"none")",
+       R"(,"tools":[{"type":"function","name":"lookup"},{"type":"function","name":"other"}],"tool_choice":{"type":"function","name":"other"})"}) {
+    const auto rejected = post_responses(rig, prefix + selection + "}");
+    const auto events = response_events(rejected);
+    require(events.back().at("type").as_string() == "response.failed" &&
+                events.back().at("response").at("output").items().empty() &&
+                rejected.find("response.function_call_arguments") == std::string::npos &&
+                rejected.find("response.output_item.added") == std::string::npos,
+            "out-of-selection calls never reach the stream");
+  }
+  const std::string tool = R"(,"tools":[{"type":"function","name":"lookup",)";
+  for (const char* restriction : {R"("allowed_callers":["programmatic"])", R"("allowed_callers":[])",
+                                   R"("defer_loading":true)"}) {
+    require(post_responses(rig, prefix + tool + restriction + "}]}").starts_with("HTTP/1.1 400"),
+            "unsupported invocation restrictions fail before streaming");
+  }
+  const auto allowed = post_responses(rig, prefix + tool + R"("allowed_callers":["direct","programmatic"],"defer_loading":false}]})");
+  const auto events = response_events(allowed);
+  require(events.back().at("response").at("output").items().at(0).at("name").as_string() == "lookup",
+          "a tool allowing direct calls remains available");
+  rig.engine.script(6, script_of(rig, "</think><tool_call>lookup</tool_call><tool_call>lookup</tool_call>"));
+  const auto repeated = post_responses(
+      rig, prefix + R"(,"tools":[{"type":"function","name":"lookup"}],"parallel_tool_calls":false})");
+  const auto repeated_events = response_events(repeated);
+  require(repeated_events.back().at("type").as_string() == "response.failed" &&
+              repeated_events.back().at("response").at("output").items().size() == 1,
+          "a second call cannot escape a single-call selection");
+}
+
+DGPP_TEST(serve_responses_qwen_replays_instructions_and_matches_tool_results) {
+  const auto history = dgpp::minijson::parse_document(R"([
+    {"role":"system","content":"A"},{"role":"system","content":"B"},{"role":"user","content":"Q"},
+    {"role":"assistant","tool_calls":[
+      {"id":"paris","function":{"name":"population","arguments":{"city":"Paris"}}},
+      {"id":"berlin","function":{"name":"population","arguments":{"city":"Berlin"}}}]},
+    {"role":"tool","tool_call_id":"berlin","content":"3800000"},
+    {"role":"tool","tool_call_id":"paris","content":"2100000"}])");
+  auto messages = history.root.items();
+  dgpp::serve::prepare_qwen_responses_history(messages);
+  require(messages.size() == 5 && messages[0].at("content").as_string() == "A\n\nB" &&
+              messages[3].at("content").as_string() == "2100000" &&
+              messages[4].at("content").as_string() == "3800000",
+          "the initial system message and positional tool results preserve their meaning");
+  messages = history.root.items();
+  messages.pop_back();
+  dgpp::serve::prepare_qwen_responses_history(messages);
+  const auto partial = messages.back().at("content").as_string();
+  require(partial.find("Berlin") != std::string::npos && partial.ends_with("3800000"),
+          "a partial batch identifies the actual invocation");
+  const auto repeated = dgpp::minijson::parse_document(R"([
+    {"role":"assistant","tool_calls":[{"id":"a","function":{"name":"roll","arguments":{}}},
+                                     {"id":"b","function":{"name":"roll","arguments":{}}}]},
+    {"role":"tool","tool_call_id":"b","content":"6"}])");
+  messages = repeated.root.items();
+  dgpp::serve::prepare_qwen_responses_history(messages);
+  require(messages.back().at("tool_call_id").as_string() == "b" &&
+              messages.back().at("content").as_string().find("tool call 2 in message 1") != std::string::npos,
+          "a partial result distinguishes two identical invocations");
+}
+
+DGPP_TEST(serve_responses_tool_identity_position_and_updates) {
+  ServiceRig rig(8, dgpp::sample::greedy_params(), true, std::nullopt, true);
+  const std::string name(64, 'a');
+  const std::string body =
+      R"({"stream":true,"model":"glm-5.3-flash-fp8","tools":[)"
+      R"({"type":"function","name":"crm__list","parameters":null},)"
+      R"({"type":"namespace","name":"crm","description":"CRM tools","tools":[)"
+      R"({"type":"function","name":"list"},{"type":"function","name":")" +
+      name +
+      R"("}]}],)"
+      R"("input":[{"role":"user","content":"FIRST"},{"role":"assistant","content":"BEFORE"},)"
+      R"({"type":"additional_tools","role":"developer","tools":[{"type":"function","name":"late","description":"VERSION1"}]},)"
+      R"({"role":"user","content":"SECOND"},{"type":"additional_tools","role":"developer","tools":[)"
+      R"({"type":"function","name":"late","description":"VERSION2","parameters":{"type":"object","properties":{"new_arg":{"type":"string"}}}}]},)"
+      R"({"role":"user","content":"THIRD"}],"tool_choice":{"type":"function","name":"late"}})";
+  const auto posted = post_responses(rig, body);
+  require(posted.starts_with("HTTP/1.1 200"),
+          "valid names and null schema are accepted: " + posted.substr(0, 300));
+  const auto globals_json = rig.frontend.last_globals();
+  const auto globals = dgpp::minijson::parse_document(globals_json);
+  const auto prompt = dgpp::text::Dsv41Prompt::render(globals.root);
+  const auto first = prompt.find("VERSION1"), second = prompt.find("VERSION2");
+  require(prompt.find("BEFORE") < first && first < prompt.find("SECOND") &&
+              prompt.find("SECOND") < second && second < prompt.find("THIRD"),
+          "the real DeepSeek renderer preserves both declaration positions");
+  const auto& initial = globals.root.at("tools").items();
+  require(initial.size() == 3, "only request-level schemas go into the prefix");
+  const auto doc = dgpp::minijson::parse_document(body);
+  const auto translated = dgpp::serve::translate_responses(doc.root);
+  for (const auto& tool : initial) {
+    const auto alias = std::string(tool.at("function").at("name").as_string());
+    require(alias.size() <= 64 && translated.tools.contains(alias),
+            "bounded and reversible wire name");
+  }
+  const auto grammar = rig.engine.grammars().back();
+  require(
+      grammar.named == "late" && grammar.tools.size() == 4 && grammar.tools.back().args.size() == 1,
+      "only the latest tool schema is callable");
+  auto wrong_role = body;
+  wrong_role.replace(wrong_role.find("developer"), 9, "user");
+  require(post_responses(rig, wrong_role).starts_with("HTTP/1.1 400"),
+          "only a developer can add tools");
+}
+
+DGPP_TEST(serve_responses_compaction_preserves_request_settings) {
+  const std::string history =
+      R"({"stream":true,"instructions":"Use SI units.","input":[)"
+      R"({"type":"additional_tools","role":"developer","tools":[{"type":"function","name":"convert","description":"Convert a measurement."}]},)"
+      R"({"role":"user","content":"The length is two metres."})";
+  const std::string plain = history + "]}";
+  const std::string trigger = history + R"(,{"type":"compaction_trigger"}],"max_output_tokens":16000})";
+  const auto ordinary_body = dgpp::minijson::parse(plain);
+  const auto compact_body = dgpp::minijson::parse(trigger);
+  const auto ordinary = dgpp::serve::translate_responses(ordinary_body.root);
+  const auto compact = dgpp::serve::translate_responses(compact_body.root);
+  const auto& messages = ordinary.chat.at("messages").items();
+  const auto& compact_messages = compact.chat.at("messages").items();
+  require(messages.size() == 3 && compact_messages.size() == 4 &&
+              messages[0].at("content").as_string() == "Use SI units." &&
+              json_of(messages[0]) == json_of(compact_messages[0]) &&
+              json_of(messages[1]) == json_of(compact_messages[1]) &&
+              json_of(messages[2]) == json_of(compact_messages[2]),
+          "compaction preserves instructions and history before appending the summary request");
+  const auto& tools = ordinary.chat.at("tools");
+  require(tools.items().size() == 1 &&
+              tools.items()[0].at("function").at("description").as_string() == "Convert a measurement." &&
+              json_of(tools) == json_of(compact.chat.at("tools")),
+          "the caller's tool definition is the same on both turns");
+  require(compact.chat.at("max_completion_tokens").as_int() == 16000 &&
+              !ordinary.chat.find("max_completion_tokens"),
+          "forward the caller's budget and defer an omitted limit to service configuration");
+}
+
+DGPP_TEST(serve_responses_native_checkpoint_and_tool_roundtrip) {
+  ServiceRig rig(8, dgpp::sample::greedy_params(), true, std::nullopt, true, false, {}, 4);
+  const auto post = [&](const std::string& body) { return post_responses(rig, body); };
+  const std::string common =
+      R"({"model":"glm-5.3-flash-fp8","stream":true,"max_output_tokens":80,"tools":[{"type":"function","name":"lookup","parameters":{"type":"object","properties":{}}}],"input":[)";
+  const std::string history = "ab|cd|ef";
+  const std::string user = R"({"role":"user","content":")" + history + R"("})";
+  // Seed the prefix pool with a normal tool-enabled turn. The compact request
+  // appends a handoff instruction to that same history.
+  rig.engine.script(history.size() + 1, script_of(rig, "</think>OK"));
+  const auto cold = post(common + user + "]}");
+  require(cold.find(R"("cached_tokens":0)") != std::string::npos, "ordinary turn starts cold");
+  const std::string compact_request = common + user + R"(,{"type":"compaction_trigger"}]})";
+  const auto prepared =
+      dgpp::serve::translate_responses(dgpp::minijson::parse(compact_request).root);
+  const auto prompt_length = history.size() + 1;  // the fake template appends one thinking token
+  const auto compact_len =
+      prompt_length + prepared.chat.at("messages").items().back().at("content").as_string().size();
+  rig.engine.script(compact_len, script_of(rig, "THOUGHT</think>Keep Cobalt."));
+  const auto saved = post(compact_request);
+  require(saved.find("event: response.completed") != std::string::npos &&
+              saved.find(R"("cached_tokens":0)") == std::string::npos &&
+              saved.find(R"("cached_tokens":)") != std::string::npos,
+          "compaction reuses the ordinary prompt prefix");
+  const auto marker = std::string("dgpp-c1:") + dgpp::encode_base64("Keep Cobalt.");
+  require(saved.find(marker) != std::string::npos && saved.find("THOUGHT") == std::string::npos,
+          "completed summary envelope without leaking scratch text: " + saved.substr(0, 800));
+  require(rig.frontend.last_globals().find("lookup") != std::string::npos,
+          "compact rendered the tool catalog");
+  require(rig.engine.grammars().back().mode == dgpp::text::GrammarSpec::Mode::kForbidCalls,
+          "compact forbids calls");
+  const std::string replay =
+      common + R"({"type":"compaction","encrypted_content":")" + marker + R"("},)" + user +
+      R"(],"tool_choice":{"type":"function","name":"lookup"}})";
+  const auto replay_len =
+      prompt_length +
+      std::string("Conversation handoff from the preceding context window:\nKeep Cobalt.").size();
+  rig.engine.script(replay_len, script_of(rig, "</think><tool_call>lookup</tool_call>"));
+  const auto after = post(replay);
+  require(after.find(R"("type":"function_call")") != std::string::npos,
+          "resumed native tools: " + after.substr(0, 800));
+  const auto grammar = rig.engine.grammars().back();
+  require(grammar.mode == dgpp::text::GrammarSpec::Mode::kNamed && grammar.named == "lookup",
+          "the resumed turn enforces its named tool choice");
+  require(rig.frontend.last_globals().find("Keep Cobalt.") != std::string::npos,
+          "replayed summary");
+  rig.engine.script(compact_len, script_of(rig, std::string(120, 'x'), false));
+  const auto partial = post(compact_request);
+  require(partial.find("response.incomplete") != std::string::npos &&
+              partial.find("dgpp-c1:") == std::string::npos,
+          "token cap must never mint a checkpoint");
+  const auto bad =
+      post(common + R"({"type":"compaction","encrypted_content":"foreign:YWJj"}]})");
+  require(bad.find("400 Bad Request") != std::string::npos, "unknown envelopes fail clearly");
+
+  const auto hosted = post(
+      R"({"model":"glm-5.3-flash-fp8","stream":true,"input":"hello","tools":[{"type":"web_search"}]})");
+  require(hosted.find("400 Bad Request") != std::string::npos &&
+              hosted.find("unsupported Responses tool") != std::string::npos,
+          "unsupported hosted tools are reported to the caller");
+
+  // A failed generation after SSE headers have been sent must retire with a
+  // Responses error. It cannot publish a replayable partial summary.
+  rig.engine.fail_at_step(1);
+  const auto failed = post(compact_request);
+  require(failed.find("event: response.failed") != std::string::npos &&
+              failed.find(R"("type":"engine_failure")") != std::string::npos &&
+              failed.find("dgpp-c1:") == std::string::npos &&
+              failed.find("[DONE]") == std::string::npos,
+          "failed compaction terminates the Responses stream without a checkpoint");
+}
+
+DGPP_TEST(serve_responses_compaction_progress_and_disconnect_before_first_token) {
+  ServiceRig rig(8, dgpp::sample::greedy_params(), true, std::nullopt, true, false, {}, 0, {},
+                 std::nullopt, 0, 0, false, false, "{}", 1);
+  rig.gate = true;
+  Client client(rig.port());
+  const std::string request =
+      R"({"model":"glm-5.3-flash-fp8","stream":true,"input":[{"role":"user","content":"keep Cobalt"},{"type":"compaction_trigger"}]})";
+  client.send_all(
+      "POST /v1/responses HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: " +
+      std::to_string(request.size()) + "\r\n\r\n" + request);
+  const auto stream = client.read_until("event: response.in_progress", 3500);
+  require(stream.find("event: response.created") < stream.find("event: response.in_progress") &&
+              stream.find("event: response.in_progress") != std::string::npos,
+          "client receives Responses progress during queueing/prefill");
+  client.hard_close();
+  for (int i = 0; i < 500 && rig.service.stats().requests_cancelled == 0; ++i)
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  require(rig.service.stats().requests_cancelled == 1, "disconnect cancels queued compaction");
+  rig.gate = false;
+  for (int i = 0; i < 500 && !rig.service.drained(); ++i)
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  require(rig.service.drained(), "cancelled compaction releases the scheduler reservation");
 }
 
 int main() {
