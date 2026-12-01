@@ -5567,7 +5567,8 @@ DGPP_TEST(serve_responses_reasoning_replay_and_cache_policy) {
 
 DGPP_TEST(serve_responses_only_dispatches_selected_direct_tools) {
   ServiceRig rig(8, dgpp::sample::greedy_params(), true, std::nullopt, true);
-  const std::string prefix = R"({"model":"glm-5.3-flash-fp8","stream":true,"input":"hello")";
+  const std::string prefix =
+      R"({"model":"glm-5.3-flash-fp8","stream":true,"max_output_tokens":64,"input":"hello")";
   rig.engine.script(6, script_of(rig, "</think><tool_call>lookup</tool_call>"));
   for (const char* selection : {"", R"(,"tools":[{"type":"function","name":"other"}])",
        R"(,"tools":[{"type":"function","name":"lookup"}],"tool_choice":"none")",
@@ -5590,6 +5591,13 @@ DGPP_TEST(serve_responses_only_dispatches_selected_direct_tools) {
   const auto events = response_events(allowed);
   require(events.back().at("response").at("output").items().at(0).at("name").as_string() == "lookup",
           "a tool allowing direct calls remains available");
+  rig.engine.script(6, script_of(rig, "</think><tool_call>lookup</tool_call><tool_call>lookup</tool_call>"));
+  const auto repeated = post_responses(
+      rig, prefix + R"(,"tools":[{"type":"function","name":"lookup"}],"parallel_tool_calls":false})");
+  const auto repeated_events = response_events(repeated);
+  require(repeated_events.back().at("type").as_string() == "response.failed" &&
+              repeated_events.back().at("response").at("output").items().size() == 1,
+          "a second call cannot escape a single-call selection");
 }
 
 DGPP_TEST(serve_responses_qwen_replays_instructions_and_matches_tool_results) {
@@ -5612,6 +5620,15 @@ DGPP_TEST(serve_responses_qwen_replays_instructions_and_matches_tool_results) {
   const auto partial = messages.back().at("content").as_string();
   require(partial.find("Berlin") != std::string::npos && partial.ends_with("3800000"),
           "a partial batch identifies the actual invocation");
+  const auto repeated = dgpp::minijson::parse_document(R"([
+    {"role":"assistant","tool_calls":[{"id":"a","function":{"name":"roll","arguments":{}}},
+                                     {"id":"b","function":{"name":"roll","arguments":{}}}]},
+    {"role":"tool","tool_call_id":"b","content":"6"}])");
+  messages = repeated.root.items();
+  dgpp::serve::prepare_qwen_responses_history(messages);
+  require(messages.back().at("tool_call_id").as_string() == "b" &&
+              messages.back().at("content").as_string().find("tool call 2 in message 1") != std::string::npos,
+          "a partial result distinguishes two identical invocations");
 }
 
 DGPP_TEST(serve_responses_tool_identity_position_and_updates) {

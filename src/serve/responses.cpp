@@ -213,8 +213,12 @@ void prepare_qwen_responses_history(Values& messages) {
       if (complete) {
         messages[first + call.index] = std::move(result);
       } else {
-        messages[first + j] = message("tool", "Result for " + text::json_text_of(call.function) +
-                                      ":\n" + std::string(result.at("content").as_string()));
+        auto content = "Result for tool call " + std::to_string(call.index + 1) + " in message " +
+                       std::to_string(call.turn + 1) + " " + text::json_text_of(call.function) +
+                       ":\n" + std::string(result.at("content").as_string());
+        messages[first + j] = Value::make_object({
+            {"role", Value::make_string("tool")}, {"tool_call_id", result.at("tool_call_id")},
+            {"content", Value::make_owned_string(std::move(content))}});
       }
     }
   }
