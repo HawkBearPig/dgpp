@@ -3,9 +3,12 @@
 #include <set>
 #include <stdexcept>
 
+#include "adapters/sha256.hpp"
 #include "common/base64.hpp"
+#include "serve/api_name.hpp"
 #include "serve/json_out.hpp"
 #include "serve/utf8.hpp"
+#include "text/json_grammar.hpp"
 
 namespace dgpp::serve {
 namespace {
@@ -28,13 +31,17 @@ std::string type_of(const Value& v) {
   return v.find("type") ? str(v, "type") : "";
 }
 
-std::string read_text(const Value& content, std::string_view kind) {
+std::string read_text(const Value& content, std::string_view kind,
+                      std::string_view alternate = {}) {
   if (content.is_string()) return std::string(content.as_string());
   if (!content.is_array()) throw std::invalid_argument("expected text content");
   std::string out;
   for (const auto& part : content.items()) {
     const auto type = type_of(part);
-    if (type != kind) throw std::invalid_argument("unsupported text part: " + type);
+    if (part.find("prompt_cache_breakpoint"))
+      throw std::invalid_argument("explicit cache breakpoints are not supported");
+    if (type != kind && (alternate.empty() || type != alternate))
+      throw std::invalid_argument("unsupported text part: " + type);
     out += str(part, "text");
   }
   return out;
@@ -45,30 +52,54 @@ Value message(std::string_view role, std::string text) {
       {{"role", Value::make_string(role)}, {"content", Value::make_owned_string(std::move(text))}});
 }
 
-// Keep namespace identity even when two namespaces declare the same bare tool name.
-// The ordinary chat parser understands these flat wire names on every supported model.
-std::string wire_name(std::string_view name, std::string_view space) {
-  return space.empty() ? std::string(name) : std::string(space) + "__" + std::string(name);
+// Stable across requests, including replay without the original catalog.
+// Reserve the alias prefix in the flat namespace as well.
+std::string wire_name(const Value& name, std::string_view space) {
+  if (!api_name_ok(&name)) throw std::invalid_argument("invalid tool name");
+  const std::string bare(name.as_string());
+  if (space.empty() && !bare.starts_with("dgpp_ns_")) return bare;
+  const auto digest = adapters::sha256(std::string(space) + ":" + bare);
+  return "dgpp_ns_" + std::string(space.substr(0, 12)) + "_" + bare.substr(0, 18) + "_" +
+         digest.substr(0, 24);
 }
-void add_tools(const Value& list, std::string_view space, ResponsesRequest& result, Values& tools) {
+void add_tools(const Value& list, std::string_view space, std::string_view ns_description,
+               ResponsesRequest& result, Values& tools, std::set<std::string>& batch) {
   if (!list.is_array()) throw std::invalid_argument("tools must be an array");
   for (const auto& tool : list.items()) {
     const auto type = type_of(tool);
     if (type == "namespace" && space.empty()) {
-      const auto ns = str(tool, "name");
-      if (ns.empty()) throw std::invalid_argument("empty tool namespace");
-      add_tools(field(tool, "tools"), ns, result, tools);
+      if (!api_name_ok(tool.find("name"))) throw std::invalid_argument("invalid tool namespace");
+      add_tools(field(tool, "tools"), str(tool, "name"), str(tool, "description"), result, tools,
+                batch);
       continue;
     }
     if (type != "function" && type != "custom")
       throw std::invalid_argument("unsupported Responses tool: " + type);
     const auto name = str(tool, "name");
-    const auto wire = wire_name(name, space);
-    if (!result.tools.emplace(wire, ResponseToolName{name, std::string(space)}).second)
-      throw std::invalid_argument("duplicate or colliding tool name: " + wire);
+    const auto wire = wire_name(field(tool, "name"), space);
+    if (!batch.insert(wire).second) throw std::invalid_argument("duplicate tool: " + name);
+    auto [it, inserted] = result.tools.emplace(wire, ResponseToolName{name, std::string(space)});
+    if (!inserted && (it->second.space != space || it->second.name != name))
+      throw std::invalid_argument("tool alias collision");
+    if (result.tools.size() > 128) throw std::invalid_argument("at most 128 tools are supported");
     Members definition{{"name", Value::make_owned_string(wire)}};
+    if (!space.empty()) {
+      std::string description = std::string(space) + "." + name;
+      if (!ns_description.empty()) description += " — " + std::string(ns_description);
+      if (const auto* d = tool.find("description"); d && !d->is_null())
+        description += "\n" + str(tool, "description");
+      definition.push_back({"description", Value::make_owned_string(std::move(description))});
+      ns_description = {};
+    }
     for (const auto& m : tool.members()) {
-      if (m.key == "parameters" || m.key == "strict" || m.key == "description")
+      if (m.value.is_null()) continue;
+      if (m.key == "parameters" && !m.value.is_object())
+        throw std::invalid_argument("parameters must be an object");
+      if (m.key == "strict" && !m.value.is_bool())
+        throw std::invalid_argument("strict must be a boolean");
+      if (m.key == "description" && !m.value.is_string())
+        throw std::invalid_argument("description must be a string");
+      if (m.key == "parameters" || m.key == "strict" || (m.key == "description" && space.empty()))
         definition.push_back(m);
       if (m.key == "format" && type == "custom") {
         if (type_of(m.value) == "grammar") {
@@ -86,12 +117,26 @@ void add_tools(const Value& list, std::string_view space, ResponsesRequest& resu
                                         {type, Value::make_object(std::move(definition))}}));
   }
 }
+
+void add_batch(const Value& list, ResponsesRequest& result, Values& tools) {
+  std::set<std::string> batch;
+  add_tools(list, "", "", result, tools, batch);
+}
+
+std::string call_name(const Value& item) {
+  const auto* space = item.find("namespace");
+  if (space && !space->is_null() && !api_name_ok(space))
+    throw std::invalid_argument("invalid tool namespace");
+  return wire_name(field(item, "name"), space ? space->as_string() : std::string_view{});
+}
 constexpr std::string_view checkpoint_prefix = "dgpp-c1:";
 constexpr std::string_view reasoning_prefix = "dgpp-r1:";
 std::string unpack(std::string_view blob, std::string_view prefix) {
   if (!blob.starts_with(prefix))
     throw std::invalid_argument("unrecognized checkpoint or reasoning envelope");
-  return decode_base64(blob.substr(prefix.size()), 16 * 1024 * 1024);
+  auto text = decode_base64(blob.substr(prefix.size()), 16 * 1024 * 1024);
+  if (!valid_utf8(text)) throw std::invalid_argument("invalid UTF-8 in replay envelope");
+  return text;
 }
 
 std::string output_array(const std::vector<std::string>& items) {
@@ -104,6 +149,39 @@ std::string output_array(const std::vector<std::string>& items) {
 }
 }  // namespace
 
+Value ResponsesRequest::position_tools(const Value& normalized, bool initial_system_only,
+                                       Value& prefix, Value& messages,
+                                       std::vector<std::string>& custom) const {
+  const auto& entries = normalized.items();
+  prefix = Value::make_array(Values(entries.begin(), entries.begin() + updates.front().first));
+  Values history = chat.at("messages").items();
+  for (const auto& update : updates) {
+    const auto begin = entries.begin() + update.first;
+    const auto group = Value::make_array(Values(begin, begin + update.count));
+    // Qwen XML templates only accept system instructions at the start. The
+    // server has already validated the developer role and owns this catalog.
+    const auto role = initial_system_only && update.message != 0 ? "user" : "developer";
+    history.at(update.message) = message(
+        role, "Additional client tools available from this point:\n" + text::json_text_of(group));
+  }
+  messages = Value::make_array(std::move(history));
+
+  // A later batch may replace a schema. Keep every declaration in the
+  // transcript, but arm the grammar and parser with its latest version.
+  std::map<std::string_view, size_t> latest;
+  for (size_t i = 0; i < entries.size(); ++i)
+    latest[entries[i].at("function").at("name").as_string()] = i;
+  Values active;
+  custom.clear();
+  for (size_t i = 0; i < entries.size(); ++i) {
+    const auto name = entries[i].at("function").at("name").as_string();
+    if (latest.at(name) != i) continue;
+    active.push_back(entries[i]);
+    if (type_of(chat.at("tools").items()[i]) == "custom") custom.emplace_back(name);
+  }
+  return Value::make_array(std::move(active));
+}
+
 ResponsesRequest translate_responses(const Value& in) {
   ResponsesRequest result;
   Members chat;
@@ -112,7 +190,9 @@ ResponsesRequest translate_responses(const Value& in) {
   for (const auto& m : in.members()) {
     if (!keys.insert(m.key).second) throw std::invalid_argument("duplicate parameter: " + m.key);
     if (m.key == "model" || m.key == "stream" || m.key == "temperature" || m.key == "top_p" ||
-        m.key == "prompt_cache_key" || m.key == "metadata" || m.key == "parallel_tool_calls")
+        m.key == "prompt_cache_key" || m.key == "prompt_cache_options" ||
+        m.key == "prompt_cache_retention" || m.key == "prefix_cache" || m.key == "metadata" ||
+        m.key == "parallel_tool_calls")
       chat.push_back(m);
   }
   if (!in.find("stream") || !in.at("stream").as_bool())
@@ -123,13 +203,20 @@ ResponsesRequest translate_responses(const Value& in) {
   for (const char* key : {"store", "background"})
     if (const auto* v = in.find(key); v && !v->is_null() && (!v->is_bool() || v->as_bool()))
       throw std::invalid_argument(std::string(key) + " must be false");
-  if (const auto* reasoning = in.find("reasoning"); reasoning && reasoning->find("effort"))
-    chat.push_back({"reasoning_effort", reasoning->at("effort")});
+  if (const auto* reasoning = in.find("reasoning"); reasoning && !reasoning->is_null()) {
+    if (!reasoning->is_object()) throw std::invalid_argument("reasoning must be an object");
+    for (auto key : {"summary", "generate_summary"})
+      if (const auto* s = reasoning->find(key); s && !s->is_null())
+        throw std::invalid_argument("reasoning summaries are not supported by this engine");
+    if (const auto* effort = reasoning->find("effort"))
+      chat.push_back({"reasoning_effort", *effort});
+  }
   const auto& input = field(in, "input");
   result.compact = input.is_array() && !input.items().empty() &&
                    type_of(input.items().back()) == "compaction_trigger";
   Values tools, messages;
-  if (const auto* tools_field = in.find("tools")) add_tools(*tools_field, "", result, tools);
+  if (const auto* tools_field = in.find("tools"); tools_field && !tools_field->is_null())
+    add_batch(*tools_field, result, tools);
   if (const auto* value = in.find("instructions"); value && !value->is_null()) {
     auto instructions = str(in, "instructions");
     if (!instructions.empty()) messages.push_back(message("system", std::move(instructions)));
@@ -162,7 +249,7 @@ ResponsesRequest translate_responses(const Value& in) {
       if (role == "assistant") {
         if (!answer.empty() || !calls.empty()) flush();
         assistant = true;
-        answer = read_text(content, "output_text");
+        answer = read_text(content, "output_text", "input_text");
       } else {
         flush();
         if (role != "user" && role != "system" && role != "developer")
@@ -183,9 +270,7 @@ ResponsesRequest translate_responses(const Value& in) {
     } else if (type == "function_call" || type == "custom_tool_call") {
       assistant = true;
       const bool custom = type == "custom_tool_call";
-      const auto ns =
-          item.find("namespace") && !item.at("namespace").is_null() ? str(item, "namespace") : "";
-      const auto name = wire_name(str(item, "name"), ns);
+      const auto name = call_name(item);
       calls.push_back(Value::make_object(
           {{"id", Value::make_owned_string(str(item, "call_id"))},
            {"type", Value::make_string(custom ? "custom" : "function")},
@@ -212,7 +297,17 @@ ResponsesRequest translate_responses(const Value& in) {
                   "Summarize this conversation for the next turn. Preserve the details needed "
                   "to continue and return only the summary."));
     } else if (type == "additional_tools") {
-      add_tools(field(item, "tools"), "", result, tools);
+      if (str(item, "role") != "developer")
+        throw std::invalid_argument("additional_tools requires role developer");
+      const size_t first = tools.size();
+      add_batch(field(item, "tools"), result, tools);
+      if (tools.size() != first) {
+        flush();
+        result.updates.push_back({messages.size(), first, tools.size() - first});
+        // Filled with the normalized schemas after the chat tool parser has
+        // applied custom-tool wrapping and checked the active grammar.
+        messages.push_back(message("developer", ""));
+      }
     } else
       throw std::invalid_argument("unsupported Responses input item: " + type);
   }
@@ -226,11 +321,11 @@ ResponsesRequest translate_responses(const Value& in) {
         const auto type = type_of(*choice);
         if (type != "function" && type != "custom")
           throw std::invalid_argument("unsupported tool_choice");
-        chat.push_back(
-            {"tool_choice",
-             Value::make_object({{"type", Value::make_owned_string(type)},
-                                 {type, Value::make_object({{"name", Value::make_owned_string(str(
-                                                                         *choice, "name"))}})}})});
+        chat.push_back({"tool_choice",
+                        Value::make_object(
+                            {{"type", Value::make_owned_string(type)},
+                             {type, Value::make_object({{"name", Value::make_owned_string(
+                                                                     call_name(*choice))}})}})});
       } else if (!result.tools.empty() || choice->as_string() != "auto")
         chat.push_back({"tool_choice", *choice});
     }
@@ -242,6 +337,20 @@ ResponsesRequest translate_responses(const Value& in) {
     chat.push_back({"max_completion_tokens", *cap});
   chat.push_back({"messages", Value::make_array(std::move(messages))});
   result.chat = Value::make_object(std::move(chat));
+  const auto* choice = in.find("tool_choice");
+  const auto* public_tools = in.find("tools");
+  const auto* parallel = in.find("parallel_tool_calls");
+  Members settings{
+      {"parallel_tool_calls", parallel ? *parallel : Value::make_bool(true)},
+      {"tools", public_tools && !public_tools->is_null() ? *public_tools : Value::make_array({})},
+      {"tool_choice", result.compact                 ? Value::make_string("none")
+                      : choice && !choice->is_null() ? *choice
+                                                     : Value::make_string("auto")},
+      {"store", Value::make_bool(false)}};
+  for (const char* key : {"instructions", "max_output_tokens", "metadata", "temperature", "top_p",
+                          "prompt_cache_key"})
+    if (const auto* v = in.find(key)) settings.push_back({key, *v});
+  result.response_fields = text::json_text_of(Value::make_object(std::move(settings)));
   return result;
 }
 
@@ -250,12 +359,15 @@ ResponsesOutput::ResponsesOutput(std::string id, std::string model, int64_t crea
     : compact(request.compact),
       id_(std::move(id)),
       model_(std::move(model)),
+      response_fields_(std::move(request.response_fields)),
       created_(created),
-      tools_(std::move(request.tools)) {}
+      tools_(std::move(request.tools)) {
+  response_fields_.pop_back();  // append the current state to these request settings in each event
+}
 
 std::string ResponsesOutput::response(std::string_view status, std::string_view usage,
                                       std::string_view error) const {
-  return "{\"id\":" + json_string(id_) +
+  return response_fields_ + ",\"id\":" + json_string(id_) +
          ",\"object\":\"response\",\"created_at\":" + json_int(created_) +
          ",\"model\":" + json_string(model_) + ",\"status\":" + json_string(status) +
          ",\"output\":" + output_array(output_) + ",\"usage\":" + std::string(usage) +
@@ -280,6 +392,7 @@ void ResponsesOutput::complete_item(HttpResponseWriter& w, std::string item) {
 }
 
 void ResponsesOutput::write_text(HttpResponseWriter& w, bool reasoning, std::string delta) {
+  if (delta.empty()) return;
   const auto next = reasoning ? Part::reasoning : Part::message;
   if (part_ != next) {
     close_text(w);
@@ -291,43 +404,40 @@ void ResponsesOutput::write_text(HttpResponseWriter& w, bool reasoning, std::str
           fields + ",\"item\":{" + item +
               (reasoning ? "\"type\":\"reasoning\",\"summary\":[]}"
                          : "\"type\":\"message\",\"role\":\"assistant\",\"content\":[]}"));
-    event(w, reasoning ? "response.reasoning_summary_part.added" : "response.content_part.added",
-          fields + ",\"item_id\":" + json_string(item_id_) +
-              (reasoning ? ",\"summary_index\":0,\"part\":{\"type\":\"summary_text\",\"text\":\"\"}"
-                         : ",\"content_index\":0,\"part\":{\"type\":\"output_text\",\"text\":\"\","
-                           "\"annotations\":[]}"));
+    if (!reasoning)
+      event(w, "response.content_part.added",
+            fields + ",\"item_id\":" + json_string(item_id_) +
+                ",\"content_index\":0,\"part\":{\"type\":\"output_text\",\"text\":\"\","
+                "\"annotations\":[]}");
   }
   carry_utf8(&delta, &carry_);
   if (delta.empty()) return;
   text_ += delta;
-  event(w, reasoning ? "response.reasoning_summary_text.delta" : "response.output_text.delta",
-        "\"item_id\":" + json_string(item_id_) + ",\"output_index\":" + json_int(output_.size()) +
-            (reasoning ? ",\"summary_index\":0" : ",\"content_index\":0") +
-            ",\"delta\":" + json_string(delta));
+  if (!reasoning)
+    event(w, "response.output_text.delta",
+          "\"item_id\":" + json_string(item_id_) + ",\"output_index\":" + json_int(output_.size()) +
+              ",\"content_index\":0,\"logprobs\":[],\"delta\":" + json_string(delta));
 }
-void ResponsesOutput::close_text(HttpResponseWriter& w) {
+
+void ResponsesOutput::close_text(HttpResponseWriter& w, bool incomplete) {
   if (part_ == Part::none) return;
   const bool reasoning = part_ == Part::reasoning;
   if (!carry_.empty()) write_text(w, reasoning, finish_utf8(&carry_));
-  const auto fields = "\"item_id\":" + json_string(item_id_) +
-                      ",\"output_index\":" + json_int(output_.size()) +
-                      (reasoning ? ",\"summary_index\":0" : ",\"content_index\":0");
-  const std::string text = json_string(text_);
-  event(w, reasoning ? "response.reasoning_summary_text.done" : "response.output_text.done",
-        fields + ",\"text\":" + text);
-  const auto part = reasoning
-                        ? "{\"type\":\"summary_text\",\"text\":" + text + "}"
-                        : "{\"type\":\"output_text\",\"annotations\":[],\"text\":" + text + "}";
-  event(w, reasoning ? "response.reasoning_summary_part.done" : "response.content_part.done",
-        fields + ",\"part\":" + part);
-  const auto identity = "\"id\":" + json_string(item_id_) + ",\"status\":\"completed\",";
-  complete_item(
-      w,
-      "{" + identity +
-          (reasoning ? "\"type\":\"reasoning\",\"encrypted_content\":" +
-                           json_string(std::string(reasoning_prefix) + encode_base64(text_)) +
-                           ",\"summary\":[" + part + "]}"
-                     : "\"type\":\"message\",\"role\":\"assistant\",\"content\":[" + part + "]}"));
+  auto item = "{\"id\":" + json_string(item_id_) +
+              ",\"status\":" + json_string(incomplete ? "incomplete" : "completed");
+  if (reasoning) {
+    item += ",\"type\":\"reasoning\",\"summary\":[],\"encrypted_content\":" +
+            json_string(std::string(reasoning_prefix) + encode_base64(text_));
+  } else {
+    const auto fields = "\"item_id\":" + json_string(item_id_) +
+                        ",\"output_index\":" + json_int(output_.size()) + ",\"content_index\":0";
+    const auto text = json_string(text_);
+    const auto part = "{\"type\":\"output_text\",\"annotations\":[],\"text\":" + text + "}";
+    event(w, "response.output_text.done", fields + ",\"logprobs\":[],\"text\":" + text);
+    event(w, "response.content_part.done", fields + ",\"part\":" + part);
+    item += ",\"type\":\"message\",\"role\":\"assistant\",\"content\":[" + part + "]";
+  }
+  complete_item(w, item + "}");
   text_.clear();
   part_ = Part::none;
 }
@@ -347,9 +457,10 @@ void ResponsesOutput::consume(HttpResponseWriter& w, const text::ToolCallParser:
     const auto field = ev.call.custom ? "input" : "arguments";
     const std::string type =
         ev.call.custom ? "response.custom_tool_call_input" : "response.function_call_arguments";
+    auto public_name = name == tools_.end() ? ev.call.name : name->second.name;
+    if (name == tools_.end()) sanitize_utf8(&public_name);
     auto head = "{\"type\":" + json_string(kind) + ",\"id\":" + json_string(item_id) +
-                ",\"call_id\":" + json_string(call_id) +
-                ",\"name\":" + json_string(name == tools_.end() ? ev.call.name : name->second.name);
+                ",\"call_id\":" + json_string(call_id) + ",\"name\":" + json_string(public_name);
     if (name != tools_.end() && !name->second.space.empty())
       head += ",\"namespace\":" + json_string(name->second.space);
     std::string args = ev.call.arguments;
@@ -365,16 +476,19 @@ void ResponsesOutput::consume(HttpResponseWriter& w, const text::ToolCallParser:
   }
 }
 void ResponsesOutput::fail(HttpResponseWriter& w, std::string_view code, std::string_view message) {
+  close_text(w, true);
+  const auto error_code = code == "overloaded" ? "rate_limit_exceeded" : "server_error";
   event(w, "response.failed",
-        "\"response\":" + response("failed", "null",
-                                   "{\"code\":" + json_string(code) +
-                                       ",\"message\":" + json_string(message) + "}"));
+        "\"response\":" +
+            response("failed", "null",
+                     "{\"code\":" + json_string(error_code) + ",\"type\":" + json_string(code) +
+                         ",\"message\":" + json_string(message) + "}"));
   w.end_stream();
 }
 void ResponsesOutput::finish(HttpResponseWriter& w, bool incomplete, int input_tokens, int cached,
-                             int output_tokens, int reasoning_tokens, const std::string& summary,
-                             bool called_tool) {
-  close_text(w);
+                             int written, int output_tokens, int reasoning_tokens,
+                             const std::string& summary, bool called_tool) {
+  close_text(w, incomplete);
   if (compact && !incomplete) {
     if (called_tool || summary.find_first_not_of(" \t\n\r") == std::string::npos) {
       fail(w, "invalid_compaction", "The model did not produce a complete text handoff");
@@ -391,6 +505,7 @@ void ResponsesOutput::finish(HttpResponseWriter& w, bool incomplete, int input_t
   auto usage =
       "{\"input_tokens\":" + json_int(input_tokens) +
       ",\"input_tokens_details\":{\"cached_tokens\":" + json_int(cached) +
+      ",\"cache_write_tokens\":" + json_int(written) +
       "},\"output_tokens\":" + json_int(output_tokens) +
       ",\"output_tokens_details\":{\"reasoning_tokens\":" + json_int(reasoning_tokens) +
       "},\"total_tokens\":" + json_int(static_cast<int64_t>(input_tokens) + output_tokens) + "}";

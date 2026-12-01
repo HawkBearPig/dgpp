@@ -41,7 +41,10 @@ and tool events, and ends with `response.completed`, `response.incomplete` or
 [OpenAI streaming guide](https://developers.openai.com/api/docs/guides/streaming-responses)
 
 Clients may declare functions and custom tools in the request’s `tools` array or
-in `additional_tools` input items. A provider-hosted tool declaration, such as
+in developer-role `additional_tools` input items. Each declaration stays at its
+position in the prompt. A later declaration of the same tool updates the schema
+for the next generation. Calls and replay use the public name and namespace.
+A provider-hosted tool declaration, such as
 `{"type":"web_search"}`, returns HTTP 400.
 
 To compact a conversation, append `{"type":"compaction_trigger"}` as the final
@@ -55,11 +58,16 @@ On the next turn, send that item followed by the new user message, and supply
 any instructions and tools needed for the turn. DGPP checkpoints are
 self-contained and survive a server restart. The `encrypted_content` field
 contains a versioned, base64-encoded summary in DGPP’s format. Anyone with the
-item can read it.
+item can read it. Reasoning items likewise carry a readable, versioned replay
+envelope. Their public `summary` array is empty. An explicit request for
+`reasoning.summary` returns HTTP 400 because these engines provide raw reasoning
+and have no separate summarizer.
 
 `usage.input_tokens_details.cached_tokens` counts tokens reused from the
-rendered prefix. Changes to instructions, tool schemas or history can shorten
-the matching prefix.
+rendered prefix. `cache_write_tokens` counts newly cached input tokens covered
+by published snapshots. Set the DGPP extension `prefix_cache: false` to skip
+both reuse and writes. Explicit breakpoint policies return HTTP 400. Changes
+to instructions, tool schemas or history can shorten the matching prefix.
 
 ## Chat Completions
 

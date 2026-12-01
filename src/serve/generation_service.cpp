@@ -1,4 +1,5 @@
 #include "serve/generation_service.hpp"
+#include "serve/api_name.hpp"
 #include "serve/image_inputs.hpp"
 #include "text/dsv41_prompt.hpp"
 #include "text/inkling_tool_grammar.hpp"
@@ -77,16 +78,6 @@ bool bounded_integer(const minijson::Value& v, int64_t lo, int64_t hi) {
   const double x = v.as_double();
   return v.is_number() && std::isfinite(x) && x == std::floor(x) &&
          x >= static_cast<double>(lo) && x <= static_cast<double>(hi);
-}
-
-bool api_name_ok(const minijson::Value* value) {
-  if (!value || !value->is_string()) return false;
-  const auto name = value->as_string();
-  return !name.empty() && name.size() <= 64 &&
-         std::all_of(name.begin(), name.end(), [](unsigned char c) {
-           return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-                  (c >= '0' && c <= '9') || c == '_' || c == '-';
-         });
 }
 
 // OpenAI finish_reason from the scheduler's retire reason. A turn that
@@ -1159,8 +1150,8 @@ bool GenerationService::parse_sampling(const dgpp::minijson::Value& body,
 // The chat request's conversation and tools (M6 6f)
 // ---------------------------------------------------------------------------
 
-bool GenerationService::parse_chat(const dgpp::minijson::Value& body,
-                                   PreparedRequest& w, ChatPlan* plan) {
+bool GenerationService::parse_chat(const dgpp::minijson::Value& body, PreparedRequest& w,
+                                   ChatPlan* plan, const ResponsesRequest* responses) {
   using dgpp::minijson::Member;
   using dgpp::minijson::Value;
   const auto refuse = [&](const std::string& message, const std::string& param,
@@ -1224,6 +1215,15 @@ bool GenerationService::parse_chat(const dgpp::minijson::Value& body,
     }
     normalized_tools = Value::make_array(std::move(entries));
     tools = &normalized_tools;
+  }
+  Value prefix_tools, positioned_messages, active_tools;
+  const bool positioned = responses && !responses->updates.empty();
+  if (positioned) {
+    const bool initial_system_only = markers_.tool_format() == dgpp::text::ToolFormat::kQwenXml;
+    active_tools = responses->position_tools(normalized_tools, initial_system_only, prefix_tools,
+                                             positioned_messages, plan->custom_tools);
+    tools = &active_tools;
+    messages = &positioned_messages;
   }
   const auto is_custom = [&](std::string_view name) {
     return std::find(plan->custom_tools.begin(), plan->custom_tools.end(), name) != plan->custom_tools.end();
@@ -1388,7 +1388,8 @@ bool GenerationService::parse_chat(const dgpp::minijson::Value& body,
     }
     g.parallel = parallel;
     if (g.active() && !constraints_available()) {
-      if (plan->compact) return refuse("compaction with tools requires a tool-call mask", "tools");
+      if (responses && (responses->compact || (positioned && choice == Choice::kNone)))
+        return refuse("disabling tools retained in the prompt requires a tool-call mask", "tools");
       // tool_choice none is served by leaving the tools out of the render
       // on any engine (the grammar is belt and braces), and auto with
       // parallel calls asked for no guarantee; required, named and
@@ -1932,14 +1933,16 @@ bool GenerationService::parse_chat(const dgpp::minijson::Value& body,
   // ---- the template globals ----------------------------------------------
   std::vector<Member> globals;
   globals.push_back(Member{"messages", Value::make_array(std::move(msgs))});
-  if (have_tools && (choice != Choice::kNone || plan->compact)) {
+  const auto* render_tools = positioned ? &prefix_tools : tools;
+  if (render_tools && !render_tools->items().empty() &&
+      (choice != Choice::kNone || (responses && responses->compact))) {
     // Keep function fields in their original wrapped or flat shape, plus
     // DeepSeek-V4.1 namespaces so rendered names agree with the tool grammar.
     // Omit unrelated metadata, such as BFCL's function-level response schemas.
     // DGPP_TOOLS_RAW=1 renders the tools verbatim.
     static const bool raw = std::getenv("DGPP_TOOLS_RAW") != nullptr;
     if (raw) {
-      globals.push_back(Member{"tools", *tools});
+      globals.push_back(Member{"tools", *render_tools});
     } else {
       const bool dsml = markers_.dsml_namespaces();
       const auto keep_function_field = [dsml](std::string_view key) {
@@ -1947,7 +1950,7 @@ bool GenerationService::parse_chat(const dgpp::minijson::Value& body,
                (dsml && key == "namespace");
       };
       std::vector<Value> clean;
-      for (const Value& t : tools->items()) {
+      for (const Value& t : render_tools->items()) {
         if (!t.is_object()) {
           clean.push_back(t);
           continue;
@@ -2237,6 +2240,10 @@ bool GenerationService::parse_stream_options(const minijson::Value& body, Prepar
 
 void GenerationService::prepare_chat_completions(const HttpRequest& req,
                                               PreparedRequest& w) {
+  if (req.path == "/v1/responses" && !valid_utf8(req.body)) {
+    respond_error(w, 400, "Responses input must be UTF-8", "invalid_request_error", "body");
+    return;
+  }
   dgpp::minijson::ParseResult parsed;
   try {
     parsed = dgpp::minijson::parse_document(req.body);
@@ -2374,8 +2381,7 @@ void GenerationService::prepare_chat_completions(const HttpRequest& req,
 
   // The conversation, the tools and the template knobs (M6 6f).
   ChatPlan plan;
-  plan.compact = responses && responses->compact;
-  if (!parse_chat(body, w, &plan)) return;
+  if (!parse_chat(body, w, &plan, responses ? &*responses : nullptr)) return;
 
   // The prompt: render the chat template over the globals, encode. A
   // constrained tool_choice changes nothing here — the grammar rides the
@@ -3701,12 +3707,19 @@ void GenerationService::on_token(const std::string& id, int64_t token,
 
 void GenerationService::on_prefix(const std::string& id, const char* op,
                                   int64_t position, int slot) {
-  if (std::strcmp(op, "attach") == 0) {
+  const bool attach = std::strcmp(op, "attach") == 0;
+  const bool stored = std::strcmp(op, "snapshot") == 0 || std::strcmp(op, "close") == 0;
+  if (attach || stored) {
     std::lock_guard<std::mutex> lock(mutex_);
     for (auto& r : records_) {
       if (r->sched_id != id) continue;
-      r->prefix_hit = true;
-      r->prefix_position = position;
+      if (attach) {
+        r->prefix_hit = true;
+        r->prefix_position = position;
+      } else {
+        const int end = static_cast<int>(std::min<int64_t>(position, r->prompt_tokens));
+        r->cache_write_end = std::max(r->cache_write_end, end);
+      }
       break;
     }
   }
@@ -4274,10 +4287,16 @@ void GenerationService::pump_records() {
         }
       } else if (r->responses) {
         flush_chat_stream(*r);
-        const bool incomplete = r->reason != Scheduler::Result::Reason::kEos &&
-                                r->reason != Scheduler::Result::Reason::kStop;
-        r->responses->finish(*r->writer, incomplete, r->prompt_tokens, g.cached_tokens,
-                             g.completion_tokens, g.reasoning_tokens, r->content, !r->calls.empty());
+        if (r->reason == Scheduler::Result::Reason::kPoolExhausted) {
+          r->responses->fail(*r->writer, "overloaded", "KV pool exhausted during generation");
+        } else {
+          const bool incomplete = r->reason != Scheduler::Result::Reason::kEos &&
+                                  r->reason != Scheduler::Result::Reason::kStop;
+          const int written = std::max(0, r->cache_write_end - g.cached_tokens);
+          r->responses->finish(*r->writer, incomplete, r->prompt_tokens, g.cached_tokens, written,
+                               g.completion_tokens, g.reasoning_tokens, r->content,
+                               !r->calls.empty());
+        }
         g.ended = true;
       } else if (r->stream) {
         // Flush any straggler events, then this choice's terminal chunk.

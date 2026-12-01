@@ -5438,6 +5438,166 @@ DGPP_TEST(serve_timings_decodeRatesHandlePrefillOnlyAndSpeculativeChoices) {
   }
 }
 
+std::string post_responses(ServiceRig& rig, const std::string& body) {
+  Client client(rig.port());
+  client.send_all(
+      "POST /v1/responses HTTP/1.1\r\nHost: t\r\nContent-Type: application/json\r\n"
+      "Content-Length: " +
+      std::to_string(body.size()) + "\r\n\r\n" + body);
+  return client.read_response(5000);
+}
+
+// The parsed values borrow the raw HTTP response.
+std::vector<dgpp::minijson::Value> response_events(const std::string& raw) {
+  std::vector<dgpp::minijson::Value> events;
+  size_t pos = 0;
+  while ((pos = raw.find("event: ", pos)) != std::string::npos) {
+    const size_t end = raw.find('\n', pos);
+    const auto type = raw.substr(pos + 7, end - pos - 7);
+    require(raw.compare(end, 7, "\ndata: ") == 0, "missing SSE data");
+    pos = end + 7;
+    const size_t next = raw.find("\n\n", pos);
+    auto event = dgpp::minijson::parse_document(std::string_view(raw).substr(pos, next - pos)).root;
+    require(event.at("type").as_string() == type &&
+                event.at("sequence_number").as_int() == static_cast<int64_t>(events.size()),
+            "SSE name and sequence match the payload");
+    events.push_back(std::move(event));
+    pos = next + 2;
+  }
+  require(!events.empty(), "expected Responses events: " + raw.substr(0, 300));
+  return events;
+}
+
+DGPP_TEST(serve_responses_partial_output_and_wire_schema) {
+  for (bool fail : {false, true}) {
+    ServiceRig rig(8, dgpp::sample::greedy_params(), true, std::nullopt, true);
+    rig.engine.script(6, script_of(rig, "</think>Hello world."));
+    if (fail) rig.engine.fail_at_step(3);
+    const auto raw = post_responses(
+        rig,
+        R"({"stream":true,"model":"glm-5.3-flash-fp8","input":"Hello","max_output_tokens":4})");
+    const auto events = response_events(raw);
+    const auto& created = events.front().at("response");
+    require(created.at("parallel_tool_calls").as_bool() && created.at("tools").items().empty() &&
+                created.at("tool_choice").as_string() == "auto",
+            "creation includes the effective settings");
+    const auto& terminal = events.back().at("response");
+    require(terminal.at("status").as_string() == (fail ? "failed" : "incomplete"),
+            "terminal status");
+    if (fail) {
+      require(terminal.at("error").at("code").as_string() == "server_error",
+              "standard failure code");
+    } else {
+      require(
+          terminal.at("usage").at("input_tokens_details").at("cache_write_tokens").as_int(-1) == 0,
+          "disabled prefix pool has zero cache writes");
+    }
+    std::string deltas;
+    for (const auto& e : events) {
+      const auto type = e.at("type").as_string();
+      if (type == "response.output_text.delta") deltas += e.at("delta").as_string();
+      if (type == "response.output_text.delta" || type == "response.output_text.done")
+        require(e.at("logprobs").is_array(), "text events carry logprobs");
+    }
+    const auto& item = terminal.at("output").items().at(0);
+    require(!deltas.empty() && item.at("status").as_string() == "incomplete" &&
+                item.at("content").items().at(0).at("text").as_string() == deltas &&
+                json_of(events[events.size() - 2].at("item")) == json_of(item),
+            "interrupted item retains exactly the committed text");
+  }
+}
+
+DGPP_TEST(serve_responses_reasoning_replay_and_cache_policy) {
+  ServiceRig rig(8, dgpp::sample::greedy_params(), true, std::nullopt, true, false, {}, 4);
+  const std::string prefix = R"({"model":"glm-5.3-flash-fp8","stream":true,"input":"ab|cd|ef")";
+  const std::string options = R"(,"max_output_tokens":32})";
+  rig.engine.script(9, script_of(rig, "private</think>answer"));
+  const auto raw = post_responses(rig, prefix + options);
+  const auto events = response_events(raw);
+  const auto& response = events.back().at("response");
+  const auto& item = response.at("output").items().at(0);
+  require(
+      raw.find("private") == std::string::npos &&
+          raw.find("reasoning_summary") == std::string::npos &&
+          item.at("summary").items().empty() &&
+          item.at("encrypted_content").as_string() == "dgpp-r1:" + dgpp::encode_base64("private"),
+      "reasoning is available only in the replay envelope");
+  const auto replay = post_responses(
+      rig,
+      R"({"model":"glm-5.3-flash-fp8","stream":true,"input":[)" + json_of(item) +
+          R"(,{"role":"assistant","content":[{"type":"input_text","text":"answer"}]},{"role":"user","content":"again"}]})");
+  require(replay.find("response.completed") != std::string::npos ||
+              replay.find("response.incomplete") != std::string::npos,
+          "assistant input parts and the reasoning envelope replay together");
+  require(rig.frontend.last_globals().find(R"("reasoning_content":"private")") != std::string::npos,
+          "the next turn recovers the hidden reasoning");
+  require(response.at("usage").at("input_tokens_details").at("cache_write_tokens").as_int() > 0,
+          "cold cache reports published input tokens");
+  for (const char* field :
+       {R"(,"prompt_cache_options":{"mode":"explicit"})", R"(,"reasoning":{"summary":"auto"})"}) {
+    const auto rejected = post_responses(rig, prefix + field + options);
+    require(rejected.starts_with("HTTP/1.1 400"),
+            "unsupported request controls fail before streaming");
+  }
+  const auto malformed =
+      prefix + ",\"instructions\":\"" + std::string(1, char(0xff)) + "\"" + options;
+  require(post_responses(rig, malformed).starts_with("HTTP/1.1 400"),
+          "reject invalid UTF-8 before SSE");
+  const auto bad_checkpoint = post_responses(
+      rig,
+      R"({"model":"glm-5.3-flash-fp8","stream":true,"input":[{"type":"compaction","encrypted_content":"dgpp-c1:/w=="}]})");
+  require(bad_checkpoint.starts_with("HTTP/1.1 400"), "replayed text must also be UTF-8");
+  const auto uncached = post_responses(rig, prefix + R"(,"prefix_cache":false)" + options);
+  const auto last = response_events(uncached);
+  const auto& usage = last.back().at("response").at("usage").at("input_tokens_details");
+  require(usage.at("cached_tokens").as_int() == 0 && usage.at("cache_write_tokens").as_int() == 0,
+          "cache opt-out neither attaches nor writes");
+}
+
+DGPP_TEST(serve_responses_tool_identity_position_and_updates) {
+  ServiceRig rig(8, dgpp::sample::greedy_params(), true, std::nullopt, true);
+  const std::string name(64, 'a');
+  const std::string body =
+      R"({"stream":true,"model":"glm-5.3-flash-fp8","tools":[)"
+      R"({"type":"function","name":"crm__list","parameters":null},)"
+      R"({"type":"namespace","name":"crm","description":"CRM tools","tools":[)"
+      R"({"type":"function","name":"list"},{"type":"function","name":")" +
+      name +
+      R"("}]}],)"
+      R"("input":[{"role":"user","content":"FIRST"},{"role":"assistant","content":"BEFORE"},)"
+      R"({"type":"additional_tools","role":"developer","tools":[{"type":"function","name":"late","description":"VERSION1"}]},)"
+      R"({"role":"user","content":"SECOND"},{"type":"additional_tools","role":"developer","tools":[)"
+      R"({"type":"function","name":"late","description":"VERSION2","parameters":{"type":"object","properties":{"new_arg":{"type":"string"}}}}]},)"
+      R"({"role":"user","content":"THIRD"}],"tool_choice":{"type":"function","name":"late"}})";
+  const auto posted = post_responses(rig, body);
+  require(posted.starts_with("HTTP/1.1 200"),
+          "valid names and null schema are accepted: " + posted.substr(0, 300));
+  const auto globals_json = rig.frontend.last_globals();
+  const auto globals = dgpp::minijson::parse_document(globals_json);
+  const auto prompt = dgpp::text::Dsv41Prompt::render(globals.root);
+  const auto first = prompt.find("VERSION1"), second = prompt.find("VERSION2");
+  require(prompt.find("BEFORE") < first && first < prompt.find("SECOND") &&
+              prompt.find("SECOND") < second && second < prompt.find("THIRD"),
+          "the real DeepSeek renderer preserves both declaration positions");
+  const auto& initial = globals.root.at("tools").items();
+  require(initial.size() == 3, "only request-level schemas go into the prefix");
+  const auto doc = dgpp::minijson::parse_document(body);
+  const auto translated = dgpp::serve::translate_responses(doc.root);
+  for (const auto& tool : initial) {
+    const auto alias = std::string(tool.at("function").at("name").as_string());
+    require(alias.size() <= 64 && translated.tools.contains(alias),
+            "bounded and reversible wire name");
+  }
+  const auto grammar = rig.engine.grammars().back();
+  require(
+      grammar.named == "late" && grammar.tools.size() == 4 && grammar.tools.back().args.size() == 1,
+      "only the latest tool schema is callable");
+  auto wrong_role = body;
+  wrong_role.replace(wrong_role.find("developer"), 9, "user");
+  require(post_responses(rig, wrong_role).starts_with("HTTP/1.1 400"),
+          "only a developer can add tools");
+}
+
 DGPP_TEST(serve_responses_compaction_preserves_request_settings) {
   const std::string history =
       R"({"stream":true,"instructions":"Use SI units.","input":[)"
@@ -5451,10 +5611,11 @@ DGPP_TEST(serve_responses_compaction_preserves_request_settings) {
   const auto compact = dgpp::serve::translate_responses(compact_body.root);
   const auto& messages = ordinary.chat.at("messages").items();
   const auto& compact_messages = compact.chat.at("messages").items();
-  require(messages.size() == 2 && compact_messages.size() == 3 &&
+  require(messages.size() == 3 && compact_messages.size() == 4 &&
               messages[0].at("content").as_string() == "Use SI units." &&
               json_of(messages[0]) == json_of(compact_messages[0]) &&
-              json_of(messages[1]) == json_of(compact_messages[1]),
+              json_of(messages[1]) == json_of(compact_messages[1]) &&
+              json_of(messages[2]) == json_of(compact_messages[2]),
           "compaction preserves instructions and history before appending the summary request");
   const auto& tools = ordinary.chat.at("tools");
   require(tools.items().size() == 1 &&
@@ -5468,14 +5629,7 @@ DGPP_TEST(serve_responses_compaction_preserves_request_settings) {
 
 DGPP_TEST(serve_responses_native_checkpoint_and_tool_roundtrip) {
   ServiceRig rig(8, dgpp::sample::greedy_params(), true, std::nullopt, true, false, {}, 4);
-  const auto post = [&](const std::string& body) {
-    Client client(rig.port());
-    client.send_all(
-        "POST /v1/responses HTTP/1.1\r\nHost: t\r\nContent-Type: "
-        "application/json\r\nContent-Length: " +
-        std::to_string(body.size()) + "\r\n\r\n" + body);
-    return client.read_response(5000);
-  };
+  const auto post = [&](const std::string& body) { return post_responses(rig, body); };
   const std::string common =
       R"({"model":"glm-5.3-flash-fp8","stream":true,"max_output_tokens":80,"tools":[{"type":"function","name":"lookup","parameters":{"type":"object","properties":{}}}],"input":[)";
   const std::string history = "ab|cd|ef";
@@ -5539,7 +5693,7 @@ DGPP_TEST(serve_responses_native_checkpoint_and_tool_roundtrip) {
   rig.engine.fail_at_step(1);
   const auto failed = post(compact_request);
   require(failed.find("event: response.failed") != std::string::npos &&
-              failed.find(R"("code":"engine_failure")") != std::string::npos &&
+              failed.find(R"("type":"engine_failure")") != std::string::npos &&
               failed.find("dgpp-c1:") == std::string::npos &&
               failed.find("[DONE]") == std::string::npos,
           "failed compaction terminates the Responses stream without a checkpoint");

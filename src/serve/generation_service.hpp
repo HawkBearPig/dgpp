@@ -529,6 +529,7 @@ class GenerationService : public HttpHandler,
     size_t last_pass_tokens = 0;
     bool prefix_hit = false;
     int64_t prefix_position = 0;
+    int cache_write_end = 0;  // furthest input token included in a published prefix
     // UTF-8 carries (the soak's find, 2026-09-05): a byte-level BPE token
     // can end inside a multi-byte character, and JSON text must be UTF-8 —
     // an incomplete trailing sequence is held here and prepended to the
@@ -630,15 +631,14 @@ class GenerationService : public HttpHandler,
   // prefix (tool_choice required / named), the parser's schemas and the
   // seeded function name. Responds 400 and returns false on any refusal.
   struct ChatPlan {
-    bool compact = false;
     dgpp::minijson::Value globals;
     dgpp::text::GrammarSpec grammar;  // the pick's constraint (inactive: none)
     bool tools_requested = false;
     dgpp::text::ToolSchemas schemas;
     std::vector<std::string> custom_tools;
   };
-  bool parse_chat(const dgpp::minijson::Value& body, PreparedRequest& w,
-                  ChatPlan* plan);
+  bool parse_chat(const dgpp::minijson::Value& body, PreparedRequest& w, ChatPlan* plan,
+                  const ResponsesRequest* responses);
   void enqueue_file_work(const HttpRequest& req, HttpResponseWriter& writer, bool chat,
                          uint64_t tag = 0,
                          std::chrono::steady_clock::time_point arrived = {});
