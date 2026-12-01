@@ -1,5 +1,6 @@
 #include "serve/responses.hpp"
 
+#include <algorithm>
 #include <set>
 #include <stdexcept>
 
@@ -93,6 +94,18 @@ void add_tools(const Value& list, std::string_view space, std::string_view ns_de
     }
     for (const auto& m : tool.members()) {
       if (m.value.is_null()) continue;
+      if (m.key == "defer_loading" && (!m.value.is_bool() || m.value.as_bool()))
+        throw std::invalid_argument("deferred tool loading is not supported");
+      if (m.key == "allowed_callers") {
+        bool direct = false;
+        if (!m.value.is_array()) throw std::invalid_argument("allowed_callers must be an array");
+        for (const auto& caller : m.value.items()) {
+          if (caller.as_string() == "direct") direct = true;
+          else if (caller.as_string() != "programmatic")
+            throw std::invalid_argument("unknown tool caller");
+        }
+        if (!direct) throw std::invalid_argument("this server requires tools to allow direct calls");
+      }
       if (m.key == "parameters" && !m.value.is_object())
         throw std::invalid_argument("parameters must be an object");
       if (m.key == "strict" && !m.value.is_bool())
@@ -149,18 +162,81 @@ std::string output_array(const std::vector<std::string>& items) {
 }
 }  // namespace
 
+void prepare_qwen_responses_history(Values& messages) {
+  const auto first_turn = std::find_if(messages.begin(), messages.end(), [](const Value& entry) {
+    return entry.at("role").as_string() != "system";
+  });
+  if (first_turn - messages.begin() > 1) {
+    std::string instructions;
+    for (auto it = messages.begin(); it != first_turn; ++it) {
+      if (!instructions.empty()) instructions += "\n\n";
+      instructions += it->at("content").as_string();
+    }
+    messages.front() = message("system", std::move(instructions));
+    messages.erase(messages.begin() + 1, first_turn);
+  }
+
+  struct Call {
+    size_t turn, index;
+    const Value& function;
+  };
+  std::map<std::string_view, Call> pending;
+  for (size_t i = 0; i < messages.size();) {
+    if (const auto* calls = messages[i].find("tool_calls")) {
+      for (size_t j = 0; j < calls->items().size(); ++j) {
+        const auto& call = calls->items()[j];
+        const auto id = call.at("id").as_string();
+        if (id.empty() || !pending.emplace(id, Call{i, j, call.at("function")}).second)
+          throw std::invalid_argument("tool calls must have distinct, nonempty call IDs");
+      }
+    }
+    if (messages[i].at("role").as_string() != "tool") {
+      ++i;
+      continue;
+    }
+    const size_t first = i;
+    std::vector<std::pair<Call, Value>> results;
+    while (i < messages.size() && messages[i].at("role").as_string() == "tool") {
+      auto call = pending.extract(messages[i].at("tool_call_id").as_string());
+      if (call.empty()) throw std::invalid_argument("tool output needs a matching unanswered call_id");
+      results.emplace_back(call.mapped(), std::move(messages[i++]));
+    }
+    // A complete parallel batch has a native positional representation.
+    // For partial or interleaved results, identify each invocation explicitly.
+    const auto* previous_calls = first ? messages[first - 1].find("tool_calls") : nullptr;
+    const bool complete = previous_calls && previous_calls->items().size() == results.size() &&
+        std::all_of(results.begin(), results.end(), [first](const auto& result) {
+          return result.first.turn + 1 == first;
+        });
+    for (size_t j = 0; j < results.size(); ++j) {
+      auto& [call, result] = results[j];
+      if (complete) {
+        messages[first + call.index] = std::move(result);
+      } else {
+        messages[first + j] = message("tool", "Result for " + text::json_text_of(call.function) +
+                                      ":\n" + std::string(result.at("content").as_string()));
+      }
+    }
+  }
+}
+
 Value ResponsesRequest::position_tools(const Value& normalized, bool initial_system_only,
                                        Value& prefix, Value& messages,
                                        std::vector<std::string>& custom) const {
   const auto& entries = normalized.items();
   prefix = Value::make_array(Values(entries.begin(), entries.begin() + updates.front().first));
   Values history = chat.at("messages").items();
+  const auto first_turn = std::find_if(history.begin(), history.end(), [](const Value& entry) {
+    const auto role = entry.at("role").as_string();
+    return role != "developer" && role != "system";
+  });
+  const size_t leading_instructions = first_turn - history.begin();
   for (const auto& update : updates) {
     const auto begin = entries.begin() + update.first;
     const auto group = Value::make_array(Values(begin, begin + update.count));
     // Qwen XML templates only accept system instructions at the start. The
     // server has already validated the developer role and owns this catalog.
-    const auto role = initial_system_only && update.message != 0 ? "user" : "developer";
+    const auto role = initial_system_only && update.message >= leading_instructions ? "user" : "developer";
     history.at(update.message) = message(
         role, "Additional client tools available from this point:\n" + text::json_text_of(group));
   }
@@ -197,6 +273,16 @@ ResponsesRequest translate_responses(const Value& in) {
   }
   if (!in.find("stream") || !in.at("stream").as_bool())
     throw std::invalid_argument("stream:true is required");
+  if (const auto* include = in.find("include"); include && !include->is_null()) {
+    if (!include->is_array()) throw std::invalid_argument("include must be an array");
+    for (const auto& item : include->items()) {
+      if (item.as_string() != "reasoning.encrypted_content")
+        throw std::invalid_argument("only reasoning.encrypted_content is supported in include");
+      result.include_reasoning = true;
+    }
+  }
+  if (const auto* top = in.find("top_logprobs"); top && !top->is_null())
+    throw std::invalid_argument("top_logprobs is not supported on Responses");
   for (const char* key : {"previous_response_id", "conversation", "context_management"})
     if (const auto* v = in.find(key); v && !v->is_null())
       throw std::invalid_argument(std::string(key) + " requires server-side history");
@@ -361,8 +447,28 @@ ResponsesOutput::ResponsesOutput(std::string id, std::string model, int64_t crea
       model_(std::move(model)),
       response_fields_(std::move(request.response_fields)),
       created_(created),
-      tools_(std::move(request.tools)) {
+      tools_(std::move(request.tools)),
+      parallel_(!request.chat.find("parallel_tool_calls") || request.chat.at("parallel_tool_calls").as_bool()),
+      require_call_(false),
+      include_reasoning_(request.include_reasoning) {
+  // The parser also recognizes model-generated markup on unmasked engines.
+  // Keep only tools that can actually be dispatched for this request.
+  if (const auto* choice = request.chat.find("tool_choice")) {
+    if (choice->is_object()) {
+      const auto name = choice->at(type_of(*choice)).at("name").as_string();
+      std::erase_if(tools_, [&](const auto& tool) { return tool.first != name; });
+      require_call_ = true;
+    } else if (choice->as_string() == "none") {
+      tools_.clear();
+    } else {
+      require_call_ = choice->as_string() == "required";
+    }
+  }
   response_fields_.pop_back();  // append the current state to these request settings in each event
+}
+
+bool ResponsesOutput::permits_call(const std::string& name, size_t previous_calls) const {
+  return tools_.contains(name) && (parallel_ || previous_calls == 0);
 }
 
 std::string ResponsesOutput::response(std::string_view status, std::string_view usage,
@@ -410,6 +516,7 @@ void ResponsesOutput::write_text(HttpResponseWriter& w, bool reasoning, std::str
                 ",\"content_index\":0,\"part\":{\"type\":\"output_text\",\"text\":\"\","
                 "\"annotations\":[]}");
   }
+  if (reasoning && !include_reasoning_) return;
   carry_utf8(&delta, &carry_);
   if (delta.empty()) return;
   text_ += delta;
@@ -426,8 +533,9 @@ void ResponsesOutput::close_text(HttpResponseWriter& w, bool incomplete) {
   auto item = "{\"id\":" + json_string(item_id_) +
               ",\"status\":" + json_string(incomplete ? "incomplete" : "completed");
   if (reasoning) {
-    item += ",\"type\":\"reasoning\",\"summary\":[],\"encrypted_content\":" +
-            json_string(std::string(reasoning_prefix) + encode_base64(text_));
+    item += ",\"type\":\"reasoning\",\"summary\":[]";
+    if (include_reasoning_)
+      item += ",\"encrypted_content\":" + json_string(std::string(reasoning_prefix) + encode_base64(text_));
   } else {
     const auto fields = "\"item_id\":" + json_string(item_id_) +
                         ",\"output_index\":" + json_int(output_.size()) + ",\"content_index\":0";
@@ -452,17 +560,14 @@ void ResponsesOutput::consume(HttpResponseWriter& w, const text::ToolCallParser:
     const auto index = json_int(output_.size());
     const auto item_id = (ev.call.custom ? "ctc_" : "fc_") + id_ + "_" + index;
     const auto call_id = "call_" + id_ + "_" + index;
-    const auto name = tools_.find(ev.call.name);
+    const auto& name = tools_.at(ev.call.name);
     const auto kind = ev.call.custom ? "custom_tool_call" : "function_call";
     const auto field = ev.call.custom ? "input" : "arguments";
     const std::string type =
         ev.call.custom ? "response.custom_tool_call_input" : "response.function_call_arguments";
-    auto public_name = name == tools_.end() ? ev.call.name : name->second.name;
-    if (name == tools_.end()) sanitize_utf8(&public_name);
     auto head = "{\"type\":" + json_string(kind) + ",\"id\":" + json_string(item_id) +
-                ",\"call_id\":" + json_string(call_id) + ",\"name\":" + json_string(public_name);
-    if (name != tools_.end() && !name->second.space.empty())
-      head += ",\"namespace\":" + json_string(name->second.space);
+                ",\"call_id\":" + json_string(call_id) + ",\"name\":" + json_string(name.name);
+    if (!name.space.empty()) head += ",\"namespace\":" + json_string(name.space);
     std::string args = ev.call.arguments;
     sanitize_utf8(&args);
     const auto fields = "\"output_index\":" + index + ",\"item_id\":" + json_string(item_id);
@@ -488,6 +593,10 @@ void ResponsesOutput::fail(HttpResponseWriter& w, std::string_view code, std::st
 void ResponsesOutput::finish(HttpResponseWriter& w, bool incomplete, int input_tokens, int cached,
                              int written, int output_tokens, int reasoning_tokens,
                              const std::string& summary, bool called_tool) {
+  if (require_call_ && !incomplete && !called_tool) {
+    fail(w, "invalid_tool_output", "The model finished without a required tool call");
+    return;
+  }
   close_text(w, incomplete);
   if (compact && !incomplete) {
     if (called_tool || summary.find_first_not_of(" \t\n\r") == std::string::npos) {

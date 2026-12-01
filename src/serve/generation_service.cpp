@@ -1931,6 +1931,13 @@ bool GenerationService::parse_chat(const dgpp::minijson::Value& body, PreparedRe
   }
 
   // ---- the template globals ----------------------------------------------
+  if (responses && markers_.tool_format() == dgpp::text::ToolFormat::kQwenXml) {
+    try {
+      prepare_qwen_responses_history(msgs);
+    } catch (const std::invalid_argument& e) {
+      return refuse(e.what(), "input");
+    }
+  }
   std::vector<Member> globals;
   globals.push_back(Member{"messages", Value::make_array(std::move(msgs))});
   const auto* render_tools = positioned ? &prefix_tools : tools;
@@ -3559,7 +3566,7 @@ void GenerationService::absorb(StreamRecord& r, ParserEvent ev) {
   // usage's reasoning_tokens: the ids up to and including </think>.
   if (ev.kind == ParserEvent::Kind::kReasoningClosed) r.reasoning_open = false;
   // Past a stop match nothing more is shown (the request is retiring).
-  if (r.stop.hit) return;
+  if (r.stop.hit || !r.generation_error.empty()) return;
   // The fold knob: reasoning rides as content text, the model's own
   // "</think>" included where it produced it — exactly the decode a
   // client of a server without a reasoning parser would see.
@@ -3574,7 +3581,7 @@ void GenerationService::absorb(StreamRecord& r, ParserEvent ev) {
   switch (ev.kind) {
     case ParserEvent::Kind::kReasoning:
       if (r.responses && r.responses->compact) return;
-      r.reasoning += ev.text;
+      if (!r.responses) r.reasoning += ev.text;
       break;
     case ParserEvent::Kind::kContent:
       if (ev.text.empty()) return;
@@ -3595,6 +3602,11 @@ void GenerationService::absorb(StreamRecord& r, ParserEvent ev) {
       mark_content_logprobs(r);
       break;
     case ParserEvent::Kind::kToolCall:
+      if (r.responses && !r.responses->permits_call(ev.call.name, r.calls.size())) {
+        r.generation_error = "the model produced a tool call outside this request's tool selection";
+        request_stop(r);
+        return;
+      }
       if (std::find(r.custom_tools.begin(), r.custom_tools.end(), ev.call.name) != r.custom_tools.end()) {
         try {
           const auto parsed = dgpp::minijson::parse(ev.call.arguments);

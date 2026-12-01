@@ -5512,7 +5512,7 @@ DGPP_TEST(serve_responses_reasoning_replay_and_cache_policy) {
   const std::string prefix = R"({"model":"glm-5.3-flash-fp8","stream":true,"input":"ab|cd|ef")";
   const std::string options = R"(,"max_output_tokens":32})";
   rig.engine.script(9, script_of(rig, "private</think>answer"));
-  const auto raw = post_responses(rig, prefix + options);
+  const auto raw = post_responses(rig, prefix + R"(,"include":["reasoning.encrypted_content"])" + options);
   const auto events = response_events(raw);
   const auto& response = events.back().at("response");
   const auto& item = response.at("output").items().at(0);
@@ -5533,8 +5533,19 @@ DGPP_TEST(serve_responses_reasoning_replay_and_cache_policy) {
           "the next turn recovers the hidden reasoning");
   require(response.at("usage").at("input_tokens_details").at("cache_write_tokens").as_int() > 0,
           "cold cache reports published input tokens");
+  for (const char* selection : {"", R"(,"include":[])"}) {
+    const auto plain = post_responses(rig, prefix + selection + options);
+    const auto plain_events = response_events(plain);
+    const auto& outputs = plain_events.back().at("response").at("output").items();
+    require(outputs.at(0).at("type").as_string() == "reasoning" &&
+                plain.find("encrypted_content") == std::string::npos &&
+                plain.find("private") == std::string::npos,
+            "reasoning replay is opt-in");
+  }
   for (const char* field :
-       {R"(,"prompt_cache_options":{"mode":"explicit"})", R"(,"reasoning":{"summary":"auto"})"}) {
+       {R"(,"prompt_cache_options":{"mode":"explicit"})", R"(,"reasoning":{"summary":"auto"})",
+        R"(,"include":["message.output_text.logprobs"])", R"(,"top_logprobs":3)",
+        R"(,"include":"reasoning.encrypted_content")"}) {
     const auto rejected = post_responses(rig, prefix + field + options);
     require(rejected.starts_with("HTTP/1.1 400"),
             "unsupported request controls fail before streaming");
@@ -5552,6 +5563,55 @@ DGPP_TEST(serve_responses_reasoning_replay_and_cache_policy) {
   const auto& usage = last.back().at("response").at("usage").at("input_tokens_details");
   require(usage.at("cached_tokens").as_int() == 0 && usage.at("cache_write_tokens").as_int() == 0,
           "cache opt-out neither attaches nor writes");
+}
+
+DGPP_TEST(serve_responses_only_dispatches_selected_direct_tools) {
+  ServiceRig rig(8, dgpp::sample::greedy_params(), true, std::nullopt, true);
+  const std::string prefix = R"({"model":"glm-5.3-flash-fp8","stream":true,"input":"hello")";
+  rig.engine.script(6, script_of(rig, "</think><tool_call>lookup</tool_call>"));
+  for (const char* selection : {"", R"(,"tools":[{"type":"function","name":"other"}])",
+       R"(,"tools":[{"type":"function","name":"lookup"}],"tool_choice":"none")",
+       R"(,"tools":[{"type":"function","name":"lookup"},{"type":"function","name":"other"}],"tool_choice":{"type":"function","name":"other"})"}) {
+    const auto rejected = post_responses(rig, prefix + selection + "}");
+    const auto events = response_events(rejected);
+    require(events.back().at("type").as_string() == "response.failed" &&
+                events.back().at("response").at("output").items().empty() &&
+                rejected.find("response.function_call_arguments") == std::string::npos &&
+                rejected.find("response.output_item.added") == std::string::npos,
+            "out-of-selection calls never reach the stream");
+  }
+  const std::string tool = R"(,"tools":[{"type":"function","name":"lookup",)";
+  for (const char* restriction : {R"("allowed_callers":["programmatic"])", R"("allowed_callers":[])",
+                                   R"("defer_loading":true)"}) {
+    require(post_responses(rig, prefix + tool + restriction + "}]}").starts_with("HTTP/1.1 400"),
+            "unsupported invocation restrictions fail before streaming");
+  }
+  const auto allowed = post_responses(rig, prefix + tool + R"("allowed_callers":["direct","programmatic"],"defer_loading":false}]})");
+  const auto events = response_events(allowed);
+  require(events.back().at("response").at("output").items().at(0).at("name").as_string() == "lookup",
+          "a tool allowing direct calls remains available");
+}
+
+DGPP_TEST(serve_responses_qwen_replays_instructions_and_matches_tool_results) {
+  const auto history = dgpp::minijson::parse_document(R"([
+    {"role":"system","content":"A"},{"role":"system","content":"B"},{"role":"user","content":"Q"},
+    {"role":"assistant","tool_calls":[
+      {"id":"paris","function":{"name":"population","arguments":{"city":"Paris"}}},
+      {"id":"berlin","function":{"name":"population","arguments":{"city":"Berlin"}}}]},
+    {"role":"tool","tool_call_id":"berlin","content":"3800000"},
+    {"role":"tool","tool_call_id":"paris","content":"2100000"}])");
+  auto messages = history.root.items();
+  dgpp::serve::prepare_qwen_responses_history(messages);
+  require(messages.size() == 5 && messages[0].at("content").as_string() == "A\n\nB" &&
+              messages[3].at("content").as_string() == "2100000" &&
+              messages[4].at("content").as_string() == "3800000",
+          "the initial system message and positional tool results preserve their meaning");
+  messages = history.root.items();
+  messages.pop_back();
+  dgpp::serve::prepare_qwen_responses_history(messages);
+  const auto partial = messages.back().at("content").as_string();
+  require(partial.find("Berlin") != std::string::npos && partial.ends_with("3800000"),
+          "a partial batch identifies the actual invocation");
 }
 
 DGPP_TEST(serve_responses_tool_identity_position_and_updates) {

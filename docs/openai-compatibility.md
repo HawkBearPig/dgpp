@@ -44,6 +44,10 @@ Clients may declare functions and custom tools in the request’s `tools` array 
 in developer-role `additional_tools` input items. Each declaration stays at its
 position in the prompt. A later declaration of the same tool updates the schema
 for the next generation. Calls and replay use the public name and namespace.
+Tools execute directly in the client. A declaration with `defer_loading: true`
+or an `allowed_callers` list that excludes `direct` receives HTTP 400. If the
+model produces a call outside the request's tool selection, the stream ends
+with `response.failed` before emitting that call.
 A provider-hosted tool declaration, such as
 `{"type":"web_search"}`, returns HTTP 400.
 
@@ -58,8 +62,9 @@ On the next turn, send that item followed by the new user message, and supply
 any instructions and tools needed for the turn. DGPP checkpoints are
 self-contained and survive a server restart. The `encrypted_content` field
 contains a versioned, base64-encoded summary in DGPP’s format. Anyone with the
-item can read it. Reasoning items likewise carry a readable, versioned replay
-envelope. Their public `summary` array is empty. An explicit request for
+item can read it. To receive the readable reasoning replay envelope, request
+`"include": ["reasoning.encrypted_content"]`. The public `summary` array is
+empty. Requests for output logprobs receive HTTP 400. An explicit request for
 `reasoning.summary` returns HTTP 400 because these engines provide raw reasoning
 and have no separate summarizer.
 

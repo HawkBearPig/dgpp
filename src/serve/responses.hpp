@@ -21,6 +21,7 @@ struct ResponsesRequest {
   };
   minijson::Value chat;
   bool compact = false;
+  bool include_reasoning = false;
   std::vector<ToolUpdate> updates;
   std::map<std::string, ResponseToolName> tools;
   std::string response_fields = "{}";
@@ -31,12 +32,15 @@ struct ResponsesRequest {
                                  std::vector<std::string>& custom) const;
 };
 ResponsesRequest translate_responses(const minijson::Value& input);
+// Qwen XML renders one initial system message and positional, unlabelled tool results.
+void prepare_qwen_responses_history(std::vector<minijson::Value>& messages);
 
 class ResponsesOutput {
  public:
   ResponsesOutput(std::string id, std::string model, int64_t created, ResponsesRequest& request);
   void begin(HttpResponseWriter& writer);
   void progress(HttpResponseWriter& writer);
+  bool permits_call(const std::string& name, size_t previous_calls) const;
   void consume(HttpResponseWriter& writer, const text::ToolCallParser::Event& event);
   void finish(HttpResponseWriter& writer, bool incomplete, int input_tokens, int cached,
               int written, int output_tokens, int reasoning_tokens, const std::string& summary,
@@ -54,6 +58,7 @@ class ResponsesOutput {
   std::string id_, model_, response_fields_;
   int64_t created_, sequence_ = 0;
   std::map<std::string, ResponseToolName> tools_;
+  bool parallel_, require_call_, include_reasoning_;
   std::vector<std::string> output_;
   enum class Part { none, message, reasoning } part_ = Part::none;
   std::string item_id_, text_, carry_;
