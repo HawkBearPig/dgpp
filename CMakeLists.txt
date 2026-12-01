@@ -1287,6 +1287,7 @@ add_library(dgpp_serve STATIC
   src/serve/cluster_config.cpp
   src/serve/nvme_cache_check.cpp
   src/serve/http_server.cpp
+  src/serve/responses.cpp
   src/serve/generation_service.cpp
   src/serve/fabric_serve.cpp
   src/serve/serve_stats.cpp

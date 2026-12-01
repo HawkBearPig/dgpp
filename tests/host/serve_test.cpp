@@ -39,6 +39,7 @@
 #include <vector>
 
 #include "../common/utf8.hpp"
+#include "common/base64.hpp"
 #include "common/log.hpp"
 #include "common/test.hpp"
 #include "sched/scheduler.hpp"
@@ -5435,6 +5436,137 @@ DGPP_TEST(serve_timings_decodeRatesHandlePrefillOnlyAndSpeculativeChoices) {
       }
     }
   }
+}
+
+DGPP_TEST(serve_responses_compaction_preserves_request_settings) {
+  const std::string history =
+      R"({"stream":true,"instructions":"Use SI units.","input":[)"
+      R"({"type":"additional_tools","role":"developer","tools":[{"type":"function","name":"convert","description":"Convert a measurement."}]},)"
+      R"({"role":"user","content":"The length is two metres."})";
+  const std::string plain = history + "]}";
+  const std::string trigger = history + R"(,{"type":"compaction_trigger"}],"max_output_tokens":16000})";
+  const auto ordinary_body = dgpp::minijson::parse(plain);
+  const auto compact_body = dgpp::minijson::parse(trigger);
+  const auto ordinary = dgpp::serve::translate_responses(ordinary_body.root);
+  const auto compact = dgpp::serve::translate_responses(compact_body.root);
+  const auto& messages = ordinary.chat.at("messages").items();
+  const auto& compact_messages = compact.chat.at("messages").items();
+  require(messages.size() == 2 && compact_messages.size() == 3 &&
+              messages[0].at("content").as_string() == "Use SI units." &&
+              json_of(messages[0]) == json_of(compact_messages[0]) &&
+              json_of(messages[1]) == json_of(compact_messages[1]),
+          "compaction preserves instructions and history before appending the summary request");
+  const auto& tools = ordinary.chat.at("tools");
+  require(tools.items().size() == 1 &&
+              tools.items()[0].at("function").at("description").as_string() == "Convert a measurement." &&
+              json_of(tools) == json_of(compact.chat.at("tools")),
+          "the caller's tool definition is the same on both turns");
+  require(compact.chat.at("max_completion_tokens").as_int() == 16000 &&
+              !ordinary.chat.find("max_completion_tokens"),
+          "forward the caller's budget and defer an omitted limit to service configuration");
+}
+
+DGPP_TEST(serve_responses_native_checkpoint_and_tool_roundtrip) {
+  ServiceRig rig(8, dgpp::sample::greedy_params(), true, std::nullopt, true, false, {}, 4);
+  const auto post = [&](const std::string& body) {
+    Client client(rig.port());
+    client.send_all(
+        "POST /v1/responses HTTP/1.1\r\nHost: t\r\nContent-Type: "
+        "application/json\r\nContent-Length: " +
+        std::to_string(body.size()) + "\r\n\r\n" + body);
+    return client.read_response(5000);
+  };
+  const std::string common =
+      R"({"model":"glm-5.3-flash-fp8","stream":true,"max_output_tokens":80,"tools":[{"type":"function","name":"lookup","parameters":{"type":"object","properties":{}}}],"input":[)";
+  const std::string history = "ab|cd|ef";
+  const std::string user = R"({"role":"user","content":")" + history + R"("})";
+  // Seed the prefix pool with a normal tool-enabled turn. The compact request
+  // appends a handoff instruction to that same history.
+  rig.engine.script(history.size() + 1, script_of(rig, "</think>OK"));
+  const auto cold = post(common + user + "]}");
+  require(cold.find(R"("cached_tokens":0)") != std::string::npos, "ordinary turn starts cold");
+  const std::string compact_request = common + user + R"(,{"type":"compaction_trigger"}]})";
+  const auto prepared =
+      dgpp::serve::translate_responses(dgpp::minijson::parse(compact_request).root);
+  const auto prompt_length = history.size() + 1;  // the fake template appends one thinking token
+  const auto compact_len =
+      prompt_length + prepared.chat.at("messages").items().back().at("content").as_string().size();
+  rig.engine.script(compact_len, script_of(rig, "THOUGHT</think>Keep Cobalt."));
+  const auto saved = post(compact_request);
+  require(saved.find("event: response.completed") != std::string::npos &&
+              saved.find(R"("cached_tokens":0)") == std::string::npos &&
+              saved.find(R"("cached_tokens":)") != std::string::npos,
+          "compaction reuses the ordinary prompt prefix");
+  const auto marker = std::string("dgpp-c1:") + dgpp::encode_base64("Keep Cobalt.");
+  require(saved.find(marker) != std::string::npos && saved.find("THOUGHT") == std::string::npos,
+          "completed summary envelope without leaking scratch text: " + saved.substr(0, 800));
+  require(rig.frontend.last_globals().find("lookup") != std::string::npos,
+          "compact rendered the tool catalog");
+  require(rig.engine.grammars().back().mode == dgpp::text::GrammarSpec::Mode::kForbidCalls,
+          "compact forbids calls");
+  const std::string replay =
+      common + R"({"type":"compaction","encrypted_content":")" + marker + R"("},)" + user +
+      R"(],"tool_choice":{"type":"function","name":"lookup"}})";
+  const auto replay_len =
+      prompt_length +
+      std::string("Conversation handoff from the preceding context window:\nKeep Cobalt.").size();
+  rig.engine.script(replay_len, script_of(rig, "</think><tool_call>lookup</tool_call>"));
+  const auto after = post(replay);
+  require(after.find(R"("type":"function_call")") != std::string::npos,
+          "resumed native tools: " + after.substr(0, 800));
+  const auto grammar = rig.engine.grammars().back();
+  require(grammar.mode == dgpp::text::GrammarSpec::Mode::kNamed && grammar.named == "lookup",
+          "the resumed turn enforces its named tool choice");
+  require(rig.frontend.last_globals().find("Keep Cobalt.") != std::string::npos,
+          "replayed summary");
+  rig.engine.script(compact_len, script_of(rig, std::string(120, 'x'), false));
+  const auto partial = post(compact_request);
+  require(partial.find("response.incomplete") != std::string::npos &&
+              partial.find("dgpp-c1:") == std::string::npos,
+          "token cap must never mint a checkpoint");
+  const auto bad =
+      post(common + R"({"type":"compaction","encrypted_content":"foreign:YWJj"}]})");
+  require(bad.find("400 Bad Request") != std::string::npos, "unknown envelopes fail clearly");
+
+  const auto hosted = post(
+      R"({"model":"glm-5.3-flash-fp8","stream":true,"input":"hello","tools":[{"type":"web_search"}]})");
+  require(hosted.find("400 Bad Request") != std::string::npos &&
+              hosted.find("unsupported Responses tool") != std::string::npos,
+          "unsupported hosted tools are reported to the caller");
+
+  // A failed generation after SSE headers have been sent must retire with a
+  // Responses error. It cannot publish a replayable partial summary.
+  rig.engine.fail_at_step(1);
+  const auto failed = post(compact_request);
+  require(failed.find("event: response.failed") != std::string::npos &&
+              failed.find(R"("code":"engine_failure")") != std::string::npos &&
+              failed.find("dgpp-c1:") == std::string::npos &&
+              failed.find("[DONE]") == std::string::npos,
+          "failed compaction terminates the Responses stream without a checkpoint");
+}
+
+DGPP_TEST(serve_responses_compaction_progress_and_disconnect_before_first_token) {
+  ServiceRig rig(8, dgpp::sample::greedy_params(), true, std::nullopt, true, false, {}, 0, {},
+                 std::nullopt, 0, 0, false, false, "{}", 1);
+  rig.gate = true;
+  Client client(rig.port());
+  const std::string request =
+      R"({"model":"glm-5.3-flash-fp8","stream":true,"input":[{"role":"user","content":"keep Cobalt"},{"type":"compaction_trigger"}]})";
+  client.send_all(
+      "POST /v1/responses HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: " +
+      std::to_string(request.size()) + "\r\n\r\n" + request);
+  const auto stream = client.read_until("event: response.in_progress", 3500);
+  require(stream.find("event: response.created") < stream.find("event: response.in_progress") &&
+              stream.find("event: response.in_progress") != std::string::npos,
+          "client receives Responses progress during queueing/prefill");
+  client.hard_close();
+  for (int i = 0; i < 500 && rig.service.stats().requests_cancelled == 0; ++i)
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  require(rig.service.stats().requests_cancelled == 1, "disconnect cancels queued compaction");
+  rig.gate = false;
+  for (int i = 0; i < 500 && !rig.service.drained(); ++i)
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  require(rig.service.drained(), "cancelled compaction releases the scheduler reservation");
 }
 
 int main() {

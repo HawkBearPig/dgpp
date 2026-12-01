@@ -14,6 +14,53 @@ It is not an implementation of every OpenAI platform feature. Features depend
 on the checkpoint, tokenizer and engine; `/v1/models` reports DGPP capability
 extensions. Model sampling defaults come from the checkpoint configuration.
 
+## Streamed Responses
+
+`POST /v1/responses` accepts full-history text requests with `stream: true`.
+It uses the same model, scheduler, tokenization, tool grammar and prefix pool as
+Chat Completions. Functions, client-executed custom tools, namespace groups,
+tool results and reasoning items can be replayed in subsequent requests.
+Use the served model ID and omit `store` or set it to `false`.
+DGPP serves one streamed generation per request. The client retains the conversation
+and executes tools. The server fits the output budget to the context remaining after
+rendering the input. A prompt that fills the context receives HTTP 400.
+
+Send a text prompt with the ID from `GET /v1/models`.
+
+```json
+{
+  "model": "<served-model-id>",
+  "input": "Hello",
+  "stream": true
+}
+```
+
+The SSE stream starts with `response.created`, carries typed text, reasoning
+and tool events, and ends with `response.completed`, `response.incomplete` or
+`response.failed`. Closing the connection cancels the request.
+[OpenAI streaming guide](https://developers.openai.com/api/docs/guides/streaming-responses)
+
+Clients may declare functions and custom tools in the request’s `tools` array or
+in `additional_tools` input items. A provider-hosted tool declaration, such as
+`{"type":"web_search"}`, returns HTTP 400.
+
+To compact a conversation, append `{"type":"compaction_trigger"}` as the final
+input item and send the history to the same endpoint. DGPP keeps the supplied
+instructions and tool definitions in the prompt and disables tool calls while
+generating the summary. A completed response contains a single `compaction`
+item. An interrupted or token-limited summary yields no checkpoint.
+[OpenAI compaction guide](https://developers.openai.com/api/docs/guides/compaction#request-compaction-with-an-explicit-trigger)
+
+On the next turn, send that item followed by the new user message, and supply
+any instructions and tools needed for the turn. DGPP checkpoints are
+self-contained and survive a server restart. The `encrypted_content` field
+contains a versioned, base64-encoded summary in DGPP’s format. Anyone with the
+item can read it.
+
+`usage.input_tokens_details.cached_tokens` counts tokens reused from the
+rendered prefix. Changes to instructions, tool schemas or history can shorten
+the matching prefix.
+
 ## Chat Completions
 
 | Surface | DGPP behavior |
