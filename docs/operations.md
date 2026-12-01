@@ -64,8 +64,9 @@ check fails, the client records `isolation.counter_reconciliation_error`
 and exits unsuccessfully even when the transcripts match. Isolation requests
 are separate from measured `phases`, which remain empty on either failure.
 
-Response records include the effective JSON `request` body, including any
-retry without the thinking toggle. Isolation requests use temperature zero
+Isolation response records include the effective JSON `request` body,
+including any retry without the thinking toggle. Measured phase records
+retain the prompt hash. Isolation requests use temperature zero
 even when `--temperature` selects sampled throughput phases, and both
 clients reject non-finite temperatures. The top-level thinking fields
 describe measured phase requests, or the requested mode if none ran.

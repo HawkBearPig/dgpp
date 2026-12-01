@@ -387,5 +387,30 @@ class TimedLoadCliTest(unittest.TestCase):
                     self.assertFalse(output.exists())
 
 
+    def test_request_bodies_are_recorded_only_for_isolation(self):
+        for script in ("serve_load.py", "timed_load.py"):
+            with self.subTest(script=script), tempfile.TemporaryDirectory() as directory:
+                with serving_fixture(False, thinking_fallback_requests=3) as (port, state):
+                    output = Path(directory) / "request-scope.json"
+                    result = subprocess.run([
+                        sys.executable, str(ROOT / "scripts" / script), "127.0.0.1", str(port),
+                        "--warm", "0", "--isolation", "2", "--concurrency", "1",
+                        "--max-tokens", "8", "--json-out", str(output)],
+                        cwd=directory, text=True, capture_output=True, timeout=20)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    report = json.loads(output.read_text())
+                    isolation = report["isolation"]
+                    responses = [isolation["alone"], *isolation["batched"]]
+                    self.assertEqual(len(state["requests"]), 4)
+                    self.assertCountEqual([r["request"] for r in responses], state["requests"][:3])
+                    self.assertTrue(all("chat_template_kwargs" not in r["request"] for r in responses))
+                    self.assertIn("chat_template_kwargs", state["requests"][3])
+                    self.assertEqual(len(report["phases"]), 1)
+                    self.assertEqual(len(report["phases"][0]["requests"]), 1)
+                    measured = report["phases"][0]["requests"][0]
+                    self.assertIn("prompt_sha256", measured)
+                    self.assertNotIn("request", measured)
+
+
 if __name__ == "__main__":
     unittest.main()

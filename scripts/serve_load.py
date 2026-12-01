@@ -188,14 +188,17 @@ def served_model(host, port):
     return ids[0]
 
 
-def stream_one(host, port, model, prompt, max_tokens, think, out, temperature=0, on_update=None):
+def stream_one(host, port, model, prompt, max_tokens, think, out, temperature=0, on_update=None, *,
+               capture_request=False):
     try:
-        _stream_one(host, port, model, prompt, max_tokens, think, out, temperature, on_update)
+        _stream_one(host, port, model, prompt, max_tokens, think, out, temperature, on_update,
+                    capture_request=capture_request)
     except Exception as error:
         out["error"] = str(error)
 
 
-def _stream_one(host, port, model, prompt, max_tokens, think, out, temperature, on_update=None):
+def _stream_one(host, port, model, prompt, max_tokens, think, out, temperature, on_update=None, *,
+                capture_request=False):
     body = {
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
@@ -229,7 +232,8 @@ def _stream_one(host, port, model, prompt, max_tokens, think, out, temperature, 
             conn.request("POST", "/v1/chat/completions", body=json.dumps(body),
                          headers={"Content-Type": "application/json"})
             resp = conn.getresponse()
-        out["request"] = body
+        if capture_request:
+            out["request"] = body
         out.update(read_completion(resp, on_update=on_update))
     finally:
         conn.close()
@@ -334,7 +338,8 @@ def main(*, phase_runner=None, settle=None):
         print(f"warm {w}: status {o['status']} tokens {o['tokens']}")
     if args.isolation > 1:
         alone = {}
-        stream_one(args.host, args.port, model, PROMPTS[0], args.max_tokens, args.think, alone)
+        stream_one(args.host, args.port, model, PROMPTS[0], args.max_tokens, args.think, alone,
+                   capture_request=True)
         if alone.get("error"):
             raise RuntimeError(alone["error"])
         if settle is not None:
@@ -342,7 +347,7 @@ def main(*, phase_runner=None, settle=None):
         outs = [dict() for _ in range(args.isolation)]
         threads = [threading.Thread(target=stream_one,
                                     args=(args.host, args.port, model, PROMPTS[i % len(PROMPTS)], args.max_tokens,
-                                          args.think, outs[i]))
+                                          args.think, outs[i]), kwargs={"capture_request": True})
                    for i in range(args.isolation)]
         for th in threads: th.start()
         for th in threads: th.join()
