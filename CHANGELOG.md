@@ -3,7 +3,7 @@
 The history by milestone. `PLAN.md` has the milestones' exit gates;
 project procedures and design guidance live in `docs/`.
 
-## Unreleased
+## v0.2.2 — 2026-12-01
 
 - **Inkling 2 Mini decode, kernel by kernel.** A pass of eight rows ran
   about 1,500 kernels, and a per-class account of the pass showed which of
