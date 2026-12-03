@@ -57,6 +57,15 @@ struct BusBoundaryReducer final : BoundaryReducer {
   BusBoundaryReducer(const BusBoundaryReducer&) = delete;
   BusBoundaryReducer& operator=(const BusBoundaryReducer&) = delete;
 
+  // The model's stream. With one bound, a boundary of up to two latency
+  // slots folds on it as stream collectives, on the bus's latency
+  // transport, and reduce() returns when they are done: the reducer stays
+  // host-driven and the model still drains its stream before each fold.
+  // Without one the eager one-shot carries those boundaries: a whole row a
+  // peer on one lane, hashed on the host, about five times slower at a
+  // megabyte.
+  void bind_stream(void* stream) override { stream_ = static_cast<cudaStream_t>(stream); }
+
   // The units a stripe holds: as many as fit a bulk slot, as long as the
   // stripe meets the bus's bounds. 0: the shape has no reduce-scatter form.
   size_t units_per_stripe(size_t unit_elems) const {
@@ -104,6 +113,7 @@ struct BusBoundaryReducer final : BoundaryReducer {
     if (hidden <= 0 || rows <= 0 || hidden % 2 != 0 ||
         static_cast<size_t>(rows) * static_cast<size_t>(hidden) > max_elems_)
       return nullptr;  // prefill-shaped boundary: device path
+    if (stream_ != nullptr) return nullptr;  // the stream collective reads the model's own buffer
     std::string err;
     void* p = bus_.stage_next(&err);
     if (p == nullptr)
@@ -183,6 +193,20 @@ struct BusBoundaryReducer final : BoundaryReducer {
     // Floor: rows folded per collective (hidden itself when hidden fills
     // the slot — the decode shape, one collective per boundary).
     const int rows_per = static_cast<int>(max_elems_ / hidden);
+    if (stream_ != nullptr) {
+      for (int row0 = 0; row0 < rows; row0 += rows_per) {
+        const int n = std::min(rows_per, rows - row0);
+        std::string err;
+        if (bus_.allreduce_stream(stream_, partial + static_cast<size_t>(row0) * hidden,
+                                  partial + static_cast<size_t>(row0) * hidden, static_cast<size_t>(n) * hidden,
+                                  &err) == 0)
+          throw std::runtime_error("boundary reduce: stream collective rejected: " + err);
+      }
+      std::string err;
+      if (!bus_.allreduce_settle(timeout_ms_, &err)) throw std::runtime_error("boundary reduce (stream): " + err);
+      DGPP_CUDA_OK(cudaStreamSynchronize(stream_));
+      return;
+    }
     for (int row0 = 0; row0 < rows; row0 += rows_per) {
       const int n = std::min(rows_per, rows - row0);
       const size_t elems = static_cast<size_t>(n) * hidden;
@@ -213,6 +237,7 @@ struct BusBoundaryReducer final : BoundaryReducer {
   net::CollectiveBus& bus_;
   int timeout_ms_ = 60000;
   size_t max_elems_ = 0;        // one latency slot, in bf16
+  cudaStream_t stream_ = nullptr;  // the model's stream, when it bound one
   uint16_t* staged_ = nullptr;  // held pre-stage handout, if any
   uint64_t async_id_ = 0;       // the outstanding asynchronous fold, if any
   uint16_t* probe_buf_ = nullptr;  // the Q0 probe's device scratch (lazy)

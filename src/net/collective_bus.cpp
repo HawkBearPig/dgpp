@@ -1952,8 +1952,12 @@ struct CollectiveBus::Impl {
         const uint32_t run = (chunks + static_cast<uint32_t>(lanes) - 1) / static_cast<uint32_t>(lanes);
         const uint32_t part_chunks = bus_flag_part_chunks(run);
         const uint32_t parts = (run + part_chunks - 1) / part_chunks;
+        // Peers from rank + 1 on, so the ranks' first parts go to different
+        // receivers (1 to 2 % of a fold at 147 KiB and above).
+        const size_t first_peer = peer_ranks.empty() ? 0 : peer_index((opt.my_rank + 1) % opt.world_size);
         for (uint32_t s = 0; s < parts; ++s) {
-          for (size_t p = 0; p < peer_ranks.size(); ++p) {
+          for (size_t pi = 0; pi < peer_ranks.size(); ++pi) {
+            const size_t p = (first_peer + pi) % peer_ranks.size();
             for (int l = 0; l < lanes; ++l) {
               uint32_t run_begin = 0, run_end = 0;
               bus_write_lane_run(chunks, lanes, l, &run_begin, &run_end);
@@ -2586,7 +2590,13 @@ struct CollectiveBus::Impl {
       DGPP_LOG_DEBUG("allreduce: rank {} seq {} ready_seen={:.1f}us",
                      opt.my_rank, req.ctl_seq, elapsed_us(coll.launched_at));
     }
-    for (size_t p = 0; p < coll.claims.size(); ++p) {
+    // Peers in rotated rank order, rank + 1 first, as the bulk machine
+    // posts: every rank's first row goes to a different receiver. In
+    // ascending order three ranks sent their first whole row to rank 0
+    // together, and the switch dropped part of every third megabyte row.
+    const size_t first_peer = coll.claims.empty() ? 0 : peer_index((opt.my_rank + 1) % opt.world_size);
+    for (size_t pi = 0; pi < coll.claims.size(); ++pi) {
+      const size_t p = (first_peer + pi) % coll.claims.size();
       if (coll.posted_bits & (1ULL << p)) continue;
       if (!((ready >> p) & 1)) continue;
       LaneState& lane = peers[p][static_cast<size_t>(coll.claims[p].lane)];

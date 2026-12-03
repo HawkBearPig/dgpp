@@ -351,6 +351,11 @@ fold each stripe as soon as its three rows have landed, and the proof
 follows the last arrival by 10 us. A chunk's 8.7 GB a rank would cross in
 0.41 s at that pace, and the folds take about 0.65 s.
 
+A short prefill folds rows that fit two latency slots, up to 144 tokens on
+the four-node template. Those folds run as stream collectives on the
+latency transport, on the model's stream: a 1.1 MB fold takes 189 us on
+the flag kernel. A 68-token prefill takes 380 ms (179 tokens/s).
+
 ### 7.1 Memory
 
 The template's plan at four request slots and a 262,144-token pool is
@@ -435,15 +440,23 @@ Open levers, largest first:
   standalone copy kernel on an idle node shows the bursts and an arithmetic
   kernel does not. A rank whose staging lands in one posts late, and its
   three peers wait for it.
-* The fabric drops and resends packets during a bulk fold: 30 to 60
-  sequence errors across the four nodes in a 1,024-token prefill. With the
-  2.1 ms acknowledgement timeout they cost a few milliseconds. A pace of
+* The fabric drops and resends packets during a bulk fold: 27 to 40
+  sequence errors across the four nodes in a 1,024-token prefill, one
+  packet in 32,000. The switch has no flow control, and three nodes that
+  fill a fourth's port with `ib_write_bw` lose one packet in 34,000
+  ([measurements.md](measurements.md)), so this is the fabric's own rate.
+  With the 2.1 ms acknowledgement timeout the losses cost a few
+  milliseconds. Decode folds and short prefills lose none. A pace of
   31 Gb/s a queue pair is 1 % faster and loses up to twice as many. At
   33 Gb/s six queue pairs fill the port and the losses cost more than the
   pace gains. Stripes of four tokens lose seven to ten times as many, so
-  the stripe stays at one token.
-* A walk of 2,048 rows is 3 % faster a token than two of 1,024 and costs
-  0.65 GiB of buffers, so the chunk stays at 1,024.
+  the stripe stays at one token. With flow control on the switch the pace
+  could rise to the port's rate, about 15 % less wire time a fold.
+* A walk of 2,048 rows is 11 % faster a token than two of 1,024 (621
+  against 559 tokens/s on a 2,048-token prompt), since a walk reads every
+  expert's weights once. It costs 0.75 GiB of buffers a rank. The
+  template's 262,144-token pool leaves the head node no room for that, so
+  the chunk stays at 1,024.
 * A layer as two row blocks, one block's fold on the wire while the other
   computes, is 4 % slower than the one-block walk: the fold's copies and
   the experts share the memory system.

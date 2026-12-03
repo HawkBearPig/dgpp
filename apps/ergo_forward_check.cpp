@@ -39,7 +39,7 @@
 //                                           (default write, as dgpp-serve)
 //                      [--lanes N]          the bus on the first N of the site's lane devices
 //                      [--bulk-slot-tokens N]  the bus's bulk slot sized to N tokens' route rows
-//                      [--fold-bench KIB[,KIB...]] [--fold-iters N]
+//                      [--fold-bench KIB[,KIB...]] [--fold-iters N] [--fold-eager]
 //                                           no model: the world forms and every rank runs the
 //                                           same loop of stream-ordered folds at each payload
 //                                           size (KiB a rank), timed per fold
@@ -124,6 +124,7 @@ int main(int argc, char** argv) {
   double bulk_pace_gbps = -1.0;  // < 0: the bus derives the pace
   int bulk_inflight = 0;     // 0: the bus's own window of stripes in flight a lane
   int fold_iters = 2000, lanes = 0;
+  bool fold_eager = false;  // the fold bench on the host-driven reducer (a short prefill's folds)
   auto next = [&](int& i) -> std::string {
     if (i + 1 >= argc) throw std::runtime_error("missing value after " + std::string(argv[i]));
     return argv[++i];
@@ -179,6 +180,7 @@ int main(int argc, char** argv) {
         while (std::getline(ss, item, ',')) fold_bench_kib.push_back(std::stoi(item));
       }
       else if (a == "--fold-iters") fold_iters = std::stoi(next(i));
+      else if (a == "--fold-eager") fold_eager = true;
       else if (a == "--lanes") lanes = std::stoi(next(i));
       else if (a == "--image-dir") image_dir = next(i);
       else if (a == "--draft-dir") draft_dir = next(i);
@@ -295,8 +297,10 @@ int main(int argc, char** argv) {
       if (world < 2) throw std::runtime_error("--fold-bench needs a world of two or more");
       cudaStream_t stream = nullptr;
       DGPP_CUDA_OK(cudaStreamCreate(&stream));
-      dgpp::BusStreamReducer folds(*bus, 600000);
-      folds.bind_stream(stream);
+      dgpp::BusStreamReducer stream_folds(*bus, 600000);
+      stream_folds.bind_stream(stream);
+      dgpp::BusBoundaryReducer eager_folds(*bus, 600000);
+      dgpp::BoundaryReducer& folds = fold_eager ? static_cast<dgpp::BoundaryReducer&>(eager_folds) : stream_folds;
       size_t max_elems = 0;
       for (const int kib : fold_bench_kib) max_elems = std::max(max_elems, (static_cast<size_t>(kib) << 10) / 2);
       uint16_t* buf = nullptr;
@@ -319,8 +323,8 @@ int main(int argc, char** argv) {
           best = std::min(best, us);
           sum += us;
         }
-        std::printf("fold bench: %4d KiB a rank, world %d, %s transport: %.1f us a fold (best round %.1f)\n", kib, world,
-                    collective_transport.c_str(), sum / rounds, best);
+        std::printf("fold bench: %4d KiB a rank, world %d, %s: %.1f us a fold (best round %.1f)\n", kib, world,
+                    fold_eager ? "host-driven reducer" : (collective_transport + " transport").c_str(), sum / rounds, best);
         std::fflush(stdout);
       }
       cudaFree(buf);

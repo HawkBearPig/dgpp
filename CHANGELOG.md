@@ -77,6 +77,31 @@ project procedures and design guidance live in `docs/`.
     the dense and grouped EXL3 launches take 2-bit and 5-bit matrices. The
     NVMe tier's family test covers Ergo.
 
+- **Short prefill folds lose no packets, and a short Ergo prefill is 27 %
+  faster.** A prefill of up to 144 tokens folds rows that fit two latency
+  slots. The host-driven reducer sent each as one whole message a peer on
+  one lane, hashed on the host between posts, to its peers in ascending
+  rank order. Three ranks' first megabyte left for rank 0 together, and the
+  switch dropped part of it on a third of those folds: about 40 loss events
+  in a 68-token prefill, all of them on the head node's latency queue
+  pairs.
+  - *Order.* The eager all-reduce and the flag transport post to rank + 1
+    first, as the bulk machine does, so every rank's first row goes to a
+    different receiver. Four 68-token prefills lose no packet where they
+    had 490 to 520 sequence errors.
+  - *Kernel.* A host-driven reducer whose model bound its stream folds a
+    boundary of up to two latency slots as stream collectives on the bus's
+    latency transport, and returns when they are done. A 1.1 MB fold takes
+    189 us on the flag kernel against 992 us on the eager path. Ergo binds
+    its stream: a 68-token prefill takes 380 ms against 519 ms, with the
+    same tokens after it.
+  - *Baseline.* Decode folds on the flag transport lose no packet in
+    104,000 folds at four requests. A paced bulk fold loses one packet in
+    32,000, which is what three `ib_write_bw` senders into one port lose on
+    this fabric ([docs/measurements.md](docs/measurements.md)).
+  - *Tool.* `ergo_forward_check --fold-bench ... --fold-eager` times the
+    host-driven reducer's fold.
+
 - **Prefill-class folds, 18 % faster on Ergo.** The bus's bulk machine
   overlaps a segment's staging, its wire time and its fold, for every
   family that folds through it:
