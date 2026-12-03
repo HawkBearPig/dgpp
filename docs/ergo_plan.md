@@ -277,34 +277,30 @@ memory system to themselves. The two attention projections take
 about 70 µs, mostly out of the cache, and the small kernels about 75.
 
 Measured on four Sparks with `ergo_forward_check --graph-steps` (the graph
-engine's replays, a 60-token context, a different prompt per request, the
-3.25 bpw pack, no draft model):
+engine's replays, a 68-token code prompt, a different prompt per request,
+the 3.25 bpw pack, the `flag` transport). The template names the draft
+model and the scheduled verify depth (`engine.mtp_schedule`): a pass
+verifies the pending token and the leading proposals that the draft's
+confidence backs, then proposes the next seven tokens. A pass with the
+draft costs 51.6 ms plus 9.6 ms a verify row, which are the schedule's two
+constants (`mtp_schedule_base_ms` and `mtp_schedule_row_ms`). Tokens/s is
+the sum over the live requests:
 
-| live requests | ms a step | tokens/s |
-|---|---|---|
-| 1 | 38.9 | 25.7 |
-| 2 | 53.8 | 37.2 |
-| 4 | 76.2 | 52.5 |
+| live requests | no draft, ms a step | no draft, tokens/s | draft, tokens a pass | draft, ms a pass | draft, tokens/s |
+|---|---|---|---|---|---|
+| 1 | 39.0 | 25.6 | 3.75 | 101.1 | 37.1 |
+| 2 | 53.4 | 37.4 | 5.61 | 136.5 | 41.1 |
+| 4 | 75.7 | 52.9 | 9.70 | 176.6 | 55.0 |
 
-With the draft model, a pass verifies the pending token and the leading
-proposals that the draft's confidence backs (`engine.mtp_schedule`), then
-proposes the next seven tokens. A pass costs 51.6 ms plus 9.6 ms a verify
-row, which are the schedule's two constants on four Sparks
-(`mtp_schedule_base_ms` and `mtp_schedule_row_ms`). One request on a
-68-token code prompt, past the passes that record a graph:
+The draft's rows count the passes after the sixteenth, past the ones that
+record a graph. With every pass at the full eight rows one request commits
+3.89 tokens a pass at 128.3 ms, 30.3 tokens/s. The transcript is the plain
+decode's token for token at every depth, and a verify row's logits are
+bitwise a single-row pass's.
 
-| decode | tokens a pass | ms a pass | tokens/s |
-|---|---|---|---|
-| no draft | 1 | 40.6 | 24.6 |
-| draft, every pass at eight rows | 3.89 | 128.3 | 30.3 |
-| draft, scheduled depth | 3.75 | 101.8 | 36.8 |
-
-(`ergo_forward_check --graph-steps --draft-dir --mtp-schedule`, the `write`
-transport.) The transcript is the plain decode's token for token at every
-depth, and a verify row's logits are bitwise a single-row pass's.
-
-Prefill of a 1,024-token chunk takes 2.64 s (388 tokens/s), and a
-2,048-token prompt 5.3 s (385 tokens/s). A MoE layer's fold is in two
+Prefill of a 1,024-token chunk takes 2.62 s (391 tokens/s) without the
+draft and 2.74 s (374 tokens/s) with it, and a 2,048-token prompt 5.3 s
+without it. A MoE layer's fold is in two
 steps. A reduce-scatter gives each rank the whole sums of the tokens it
 owns, one token's nine rows a stripe. The rank normalizes and combines
 those tokens' routes, and the ranks then fold one row a token, where the
@@ -315,10 +311,15 @@ about 1.2 s of the chunk and the routed experts' grouped launches about
 
 ### 7.1 Memory
 
-The template's plan at four request slots and a 262,144-token pool is
-113.59 GiB a rank: 107.70 GiB of weights, 4.00 GiB for the full layers'
-keys and values, 0.98 GiB of prefix cache, 0.29 GiB of window rings and
-0.6 GiB of activations, expert scratch and engine buffers. A running rank
+The template's plan at four request slots and a 114,688-token pool is
+114.24 GiB a rank: 107.70 GiB of weights, 2.30 GiB of keys and values (the
+full layers' and the draft's, 21.0 KiB a token), 2.16 GiB of draft
+weights, 0.98 GiB of prefix cache, 0.29 GiB of window rings and 0.8 GiB of
+activations, expert scratch and engine buffers. The check wants 3 GiB
+beyond the plan, so the template boots on a node with 117.24 GiB free.
+
+Without the draft (`dflash_model` and the `mtp_schedule` keys removed) the
+plan at a 262,144-token pool is 113.59 GiB. A running rank at that shape
 held 112.71 GiB of device memory against 112.61 planned (without the
 prefix cache) and 2.3 GiB beyond the plan in all. The load does not peak
 above that: the loader frees its 2.7 GiB pinned staging mirror before the
@@ -344,13 +345,13 @@ The draft model runs and is not tuned:
 * The draft's own work is about 21 ms a pass: a pass that verifies one row
   takes 61 ms against 41 ms without the draft. The projection of the
   tapped states is whole on every rank and reads 671 MB a pass.
-* Several requests with the draft replay one at a time unless
-  `engine.decode_rows` gives each request its eight rows.
-* The draft adds 2.2 GiB of weights a rank and 1.25 GiB of key/value
-  planes at a 262,144-token pool. The template does not name the draft, and
-  its plan has no room for both at that pool.
-* The draft adds 0.2 s to a 1,024-token prefill chunk (2.81 s against
-  2.61 s): five 8,192-square products over the chunk's rows on every rank.
+* At four live requests the draft adds 4 % (55.0 against 52.9 tokens/s).
+  The schedule's two constants are the one-request figures.
+* The draft's weights and its key/value planes cost the pool 147,456
+  tokens of the 262,144 the node holds without it. FP8 key/value rows and
+  a quantized draft give most of that back.
+* The draft adds 0.12 s to a 1,024-token prefill chunk: five 8,192-square
+  products over the chunk's rows on every rank.
 
 Open levers, largest first:
 

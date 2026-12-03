@@ -18,6 +18,8 @@
 //                                           DGPP_RESIDENT_CACHE_DIR, else off)
 //                      [--draft-dir DIR]    Amazon's DSpark draft: a pass proposes a block of
 //                                           tokens and the target verifies them
+//                      [--decode-rows N]    engine.decode_rows: a pass's row ceiling (requests with
+//                                           the draft share a pass when each has its eight rows)
 //                      [--mtp-schedule]     with --draft-dir and --graph-steps: the verify depth
 //                                           follows the draft's confidence (engine.mtp_schedule)
 //                      [--schedule-row-ms X] [--schedule-base-ms X] [--schedule-lambda X]
@@ -100,6 +102,7 @@ int main(int argc, char** argv) {
   std::vector<int> request_counts{1};
   int64_t context = 0;
   std::string draft_dir;
+  int decode_rows = 0;  // engine.decode_rows (0: the engine's eight)
   // The scheduled verify depth (engine.mtp_schedule and its constants).
   bool schedule = false, schedule_adapt = true;
   float schedule_row_ms = 5.0f, schedule_base_ms = 90.0f, schedule_lambda = 0.0f;
@@ -165,6 +168,7 @@ int main(int argc, char** argv) {
       else if (a == "--lanes") lanes = std::stoi(next(i));
       else if (a == "--image-dir") image_dir = next(i);
       else if (a == "--draft-dir") draft_dir = next(i);
+      else if (a == "--decode-rows") decode_rows = std::stoi(next(i));
       else if (a == "--mtp-schedule") schedule = true;
       else if (a == "--schedule-row-ms") schedule_row_ms = std::stof(next(i));
       else if (a == "--schedule-base-ms") schedule_base_ms = std::stof(next(i));
@@ -231,8 +235,8 @@ int main(int argc, char** argv) {
       if (peer.empty() && rank != 0) throw std::runtime_error("--peer is required on ranks > 0");
       // The widest decode fold: every route's row of a MoE layer for the
       // decode rows. The prefill-sized folds ride the chunked path.
-      size_t lat_slot_bytes = static_cast<size_t>(dgpp::kDecodeRows) * (cfg.num_experts_per_tok + 1) *
-                              static_cast<size_t>(H) * 2 + 4096;
+      size_t lat_slot_bytes = static_cast<size_t>(std::max(dgpp::kDecodeRows, decode_rows)) *
+                              (cfg.num_experts_per_tok + 1) * static_cast<size_t>(H) * 2 + 4096;
       for (const int kib : fold_bench_kib) lat_slot_bytes = std::max(lat_slot_bytes, (static_cast<size_t>(kib) << 10) + 4096);
       // The serve app's bus: the write transport for the latency collectives
       // unless the caller asks for the send form.
@@ -306,7 +310,7 @@ int main(int argc, char** argv) {
     }
     const auto t0 = std::chrono::steady_clock::now();
     dgpp::ErgoModel model(cfg, ckpt, max_tokens, context, residency, reducer.get(), rank, world,
-                          /*max_requests=*/requests, /*mtp=*/false, /*decode_rows=*/0,
+                          /*max_requests=*/requests, /*mtp=*/false, decode_rows,
                           /*serving_logits=*/graph_steps > 0, draft_dir);
     model.set_layer_windows(layer_windows);
     const auto t1 = std::chrono::steady_clock::now();
@@ -369,16 +373,18 @@ int main(int argc, char** argv) {
           const auto p0 = std::chrono::steady_clock::now();
           gen[static_cast<size_t>(r)].push_back(eng.prefill(r, prompt));
           prefill_ms += ms(p0, std::chrono::steady_clock::now());
-          eng.reserve(r, static_cast<int64_t>(T) + static_cast<int64_t>(graph_steps) * dgpp::kSpecRows + dgpp::kSpecRows + 1);
+          eng.reserve(r, static_cast<int64_t>(T) + (static_cast<int64_t>(graph_steps) + 1) * pass_tokens + 1);
           live.push_back(r);
         }
         std::vector<double> step_ms;
-        std::vector<int> step_tokens;  // request 0's tokens a pass
+        std::vector<int> step_tokens;  // every request's tokens a pass
         for (int s = 0; s < graph_steps; ++s) {
           const auto a = std::chrono::steady_clock::now();
           const std::vector<std::vector<int32_t>> t = eng.step_batch(live);
           step_ms.push_back(ms(a, std::chrono::steady_clock::now()));
-          step_tokens.push_back(static_cast<int>(t[0].size()));
+          int committed = 0;
+          for (const auto& row : t) committed += static_cast<int>(row.size());
+          step_tokens.push_back(committed);
           for (int r = 0; r < live_count; ++r)
             for (const int32_t x : t[static_cast<size_t>(r)]) gen[static_cast<size_t>(r)].push_back(x);
         }
@@ -398,9 +404,10 @@ int main(int argc, char** argv) {
             tokens += step_tokens[s];
           }
           const size_t passes = step_ms.size() - 16;
-          std::printf("graph draft steady (after sixteen passes): %d tokens in %zu passes (%.2f a pass, %.2f ms a pass), "
-                      "%.1f tok/s\n",
-                      tokens, passes, static_cast<double>(tokens) / passes, t_ms / passes, 1000.0 * tokens / t_ms);
+          std::printf("graph draft steady (after sixteen passes), %d live: %d tokens in %zu passes (%.2f a pass, %.2f ms a "
+                      "pass), %.1f tok/s aggregate\n",
+                      live_count, tokens, passes, static_cast<double>(tokens) / passes, t_ms / passes,
+                      1000.0 * tokens / t_ms);
         }
         // The steady rate: the steps after the first eight (the graph
         // variants' captures land in the first steps of a new batch shape).
@@ -491,7 +498,7 @@ int main(int argc, char** argv) {
       const auto p0 = std::chrono::steady_clock::now();
       gen.push_back(eng.prefill(0, ids));
       const auto p1 = std::chrono::steady_clock::now();
-      eng.reserve(0, static_cast<int64_t>(T) + static_cast<int64_t>(decode_steps) * dgpp::kSpecRows + dgpp::kSpecRows + 1);
+      eng.reserve(0, static_cast<int64_t>(T) + (static_cast<int64_t>(decode_steps) + 1) * pass_tokens + 1);
       std::vector<double> step_ms;
       for (int s = 0; s < decode_steps; ++s) {
         const auto a = std::chrono::steady_clock::now();
