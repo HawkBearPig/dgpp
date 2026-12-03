@@ -40,7 +40,7 @@ project procedures and design guidance live in `docs/`.
     and 61. `engine.dflash_model` names it, and `ergo_forward_check
     --draft-dir` runs it. The four-node template names the draft and the
     scheduled verify depth (`engine.mtp_schedule`, 9.5 ms a row over a
-    46.3 ms base, measured with the template's settings). On four nodes,
+    46.3 ms base). On four nodes,
     on a code prompt, the draft gives 38.3 tokens/s against 25.5 at one
     live request, 44.3 against 35.7 at two and 54.3 against 50.8 at four,
     with the plain decode's transcript. On a prompt the draft predicts less
