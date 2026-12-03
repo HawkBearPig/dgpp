@@ -39,10 +39,13 @@ project procedures and design guidance live in `docs/`.
     head, reading the target's residual stream after layers 1, 16, 31, 46
     and 61. `engine.dflash_model` names it, and `ergo_forward_check
     --draft-dir` runs it. The four-node template names the draft and the
-    scheduled verify depth (`engine.mtp_schedule`, 9.6 ms a row over a
-    51.6 ms base). On four nodes the draft gives 35.3 tokens/s against 25.5
-    at one live request, 42.2 against 35.7 at two and 52.1 against 50.9 at
-    four, with the plain decode's transcript. A pass proposes seven tokens
+    scheduled verify depth (`engine.mtp_schedule`, 9.5 ms a row over a
+    46.3 ms base, measured with the template's settings). On four nodes,
+    on a code prompt, the draft gives 36.9 tokens/s against 25.5 at one
+    live request, 42.1 against 35.7 at two and 54.0 against 50.8 at four,
+    with the plain decode's transcript. On a prompt the draft predicts less
+    well it gives 27.8 against 25.6 at one request and loses at two (34.6
+    against 35.9) and four (44.9 against 50.8). A pass proposes seven tokens
     where the model card's block is eight, since a verify pass holds eight
     rows.
   - *FP8 key/value rows.* `engine.kv_dtype: "fp8"` keeps the sixteen

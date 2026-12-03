@@ -310,16 +310,17 @@ the 3.25 bpw pack, the template's settings: the `flag` transport, FP8
 key/value rows, the FP8 draft). The template names the draft model and the
 scheduled verify depth (`engine.mtp_schedule`): a pass verifies the pending
 token and the leading proposals that the draft's confidence backs, then
-proposes the next seven tokens. A pass with the bf16 draft costs 51.6 ms
-plus 9.6 ms a verify row at one request, which are the schedule's two
+proposes the next seven tokens. A pass costs 46.3 ms plus 9.5 ms a verify
+row at one request (64.7, 85.6 and 112.6 ms at two, four and seven rows
+with these settings), which are the schedule's two
 constants (`mtp_schedule_base_ms` and `mtp_schedule_row_ms`). Tokens/s is
 the sum over the live requests:
 
 | live requests | no draft, ms a step | no draft, tokens/s | draft, tokens a pass | draft, ms a pass | draft, tokens/s |
 |---|---|---|---|---|---|
-| 1 | 39.2 | 25.5 | 3.34 | 90.4 | 37.0 |
-| 2 | 56.1 | 35.7 | 5.53 | 130.5 | 42.4 |
-| 4 | 78.8 | 50.8 | 9.25 | 169.4 | 54.6 |
+| 1 | 39.2 | 25.5 | 3.34 | 90.7 | 36.9 |
+| 2 | 56.1 | 35.7 | 5.48 | 130.2 | 42.1 |
+| 4 | 78.8 | 50.8 | 8.78 | 162.7 | 54.0 |
 
 The draft's rows count the passes after the sixteenth of eighty, past the
 ones that record a graph. The transcript is the plain decode's token for token at
@@ -382,9 +383,14 @@ The draft model runs and is not tuned:
 * The draft's own work is about 21 ms a pass: a pass that verifies one row
   takes 61 ms against 41 ms without the draft. The projection of the
   tapped states is whole on every rank and reads 671 MB a pass.
-* At four live requests the draft adds 7 % (54.6 against 50.8 tokens/s),
-  at two 19 % and at one 45 %. The schedule's two constants are the
-  one-request figures of the bf16 draft.
+* On the code prompt the draft adds 45 % at one live request, 18 % at two
+  and 6 % at four. On a prompt it predicts less well (2.2 tokens a pass at
+  one request) it adds 9 % at one request (27.8 against 25.6 tokens/s) and
+  costs 4 % at two (34.6 against 35.9) and 12 % at four (44.9 against
+  50.8). The draft block's own work is paid every pass for every live
+  request, whatever the schedule verifies, and the schedule's two constants
+  are one-request figures. `engine.mtp_schedule_max_live`, which returns
+  shared passes to the minimum depth, covers chained drafts only.
 * With two or four live requests a step's time follows the text: rows that
   share experts stream them once. Over three prompts a plain step takes
   53.7 to 56.7 ms at two requests and 73.4 to 78.8 ms at four. A
