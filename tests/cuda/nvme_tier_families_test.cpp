@@ -22,9 +22,11 @@
 #include "engine/nvme_tier.hpp"
 #include "engine/prefix_arena.hpp"
 #include "dory_fixture.hpp"
+#include "ergo_fixture.hpp"
 #include "flint_fixture.hpp"
 #include "inkling2_fixture.hpp"
 #include "mimo_fixture.hpp"
+#include "models/ergo/forward.hpp"
 #include "models/flint/forward.hpp"
 #include "models/inkling2/forward.hpp"
 #include "models/dory/forward.hpp"
@@ -196,6 +198,16 @@ int main() {
       dgpp::FlintModel m(cfg, dir, /*max_tokens=*/128, /*max_cache_tokens=*/512, dgpp::FlintResidency::Resident,
                          nullptr, 0, 1, /*max_requests=*/2, /*mtp=*/false);
       check_tier(m, cfg.vocab_size, "Flint", base + "/flint-slab");
+    }
+    {
+      // A snapshot carries the sliding layers' windows beside the full
+      // layers' blocks.
+      const std::string dir = base + "/ergo";
+      ergofx::write_fixture(dir);
+      const dgpp::ErgoConfig cfg = dgpp::ErgoConfig::from_checkpoint_dir(dir);
+      dgpp::ErgoModel m(cfg, dir, /*max_tokens=*/128, /*max_cache_tokens=*/512, dgpp::ErgoResidency::Resident, nullptr,
+                        0, 1, /*max_requests=*/2, /*mtp=*/false);
+      check_tier(m, cfg.vocab_size, "Ergo", base + "/ergo-slab");
     }
     {
       // A snapshot carries the convolution rings' last three positions.

@@ -136,13 +136,15 @@ void launch_exl3_moe_slot_down(const uint16_t* xh_d, size_t xh_stride, const int
 // into xh0 and the up rotation into xh1; which 2 the down rotation into
 // xh0), then the GEMM per segment at one width per launch into out rows
 // [row0, ...) (bf16 for gate / up, f32 for down). n, k: the launch's
-// matrices' N and K.
+// matrices' N and K. out_rows (nullable, the bf16 form): row r of the
+// segment table's numbering goes to row out_rows[r] of `out` instead.
 void launch_exl3_moe_rotate_segments(const uint16_t* act, size_t act_stride, const MoeSegment* segs, int n_segs,
                                      int max_rows, const MoeExpertView* views, int which, int k, uint16_t* xh0,
                                      uint16_t* xh1, size_t xh_stride, cudaStream_t stream);
 void launch_exl3_moe_grouped_bf16(const uint16_t* xh, size_t xh_stride, const MoeSegment* segs, int n_segs,
                                   int max_rows, const MoeExpertView* views, int which, int bits, uint16_t* out,
-                                  size_t out_stride, int n, int k, cudaStream_t stream);
+                                  size_t out_stride, int n, int k, cudaStream_t stream,
+                                  const int32_t* out_rows = nullptr);
 void launch_exl3_moe_grouped_f32(const uint16_t* xh, size_t xh_stride, const MoeSegment* segs, int n_segs,
                                  int max_rows, const MoeExpertView* views, int which, int bits, float* out,
                                  size_t out_stride, int n, int k, cudaStream_t stream);

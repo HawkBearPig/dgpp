@@ -359,7 +359,7 @@ commands.
 | `src/serve/` | the HTTP server, the OpenAI-compatible service, the admission journal, the image and file frontends, metrics |
 | `src/sched/` | the scheduler, the prefix cache index and the NVMe tier's disk cache |
 | `src/engine/` | the session and engine interfaces every model implements, the eager and graph engines, speculative decoding, prefill tasks and batches, memory plans, prefix arenas |
-| `src/models/` | one directory per family: `glm` (GLM-5.3-Flash), `glm_dsa` (GLM-5.3), `glm4` (GLM-4.7), `qwen` (Qwen3.8-Flash-Next, Qwen3.8-27B, Qwen3.5-122B-A10B), `dsv41`, `dsv4`, `mimo`, `flint`, `inkling2` and the `dflash2` drafter, with the KDA and DSA layer libraries they share |
+| `src/models/` | one directory per family: `glm` (GLM-5.3-Flash), `glm_dsa` (GLM-5.3), `glm4` (GLM-4.7), `qwen` (Qwen3.8-Flash-Next, Qwen3.8-27B, Qwen3.5-122B-A10B), `dsv41`, `dsv4`, `mimo`, `flint`, `inkling2`, `ergo` and the `dflash2` drafter, with the KDA and DSA layer libraries they share |
 | `src/kernels/` | the CUDA kernels: GEMV and GEMM for each weight format, attention, MoE, norms, speculative selection and the sampler |
 | `src/net/` | the RoCE collective bus, TCP coordination and the roster |
 | `src/text/` | the tokenizer, the Jinja chat template, the tool and JSON Schema grammars and their parsers |
@@ -399,7 +399,7 @@ commands.
 | [Benchmark procedures](docs/benchmarking.md) | the platform, kernel and transport probes |
 | [YaRN release check](docs/qwen_yarn_release_check.md) | the long-context acceptance run |
 | [Model cards](docs/model_cards/) | per-checkpoint serving notes and measurements |
-| Model notes | architecture and port records per family: [GLM-5.3-Flash NVFP4](docs/nvfp4_plan.md), [GLM-5.3](docs/glm53_plan.md), [GLM-4.7](docs/glm47_plan.md), [Qwen3.8-Flash-Next](docs/qwen38_flash_next_plan.md), [Qwen3.5-122B-A10B](docs/qwen35_122b_moe_nvfp4_plan.md), [DeepSeek-V4.1-Flash](docs/deepseek_v41_flash_plan.md), [DeepSeek EXL3](docs/deepseek_v41_flash_exl3_plan.md), [MiMo-V2.6-Flash](docs/mimo_v26_flash_plan.md), [Flint](docs/flint_plan.md), [Inkling 2 Mini](docs/inkling2_mini_plan.md) |
+| Model notes | architecture and port records per family: [GLM-5.3-Flash NVFP4](docs/nvfp4_plan.md), [GLM-5.3](docs/glm53_plan.md), [GLM-4.7](docs/glm47_plan.md), [Qwen3.8-Flash-Next](docs/qwen38_flash_next_plan.md), [Qwen3.5-122B-A10B](docs/qwen35_122b_moe_nvfp4_plan.md), [DeepSeek-V4.1-Flash](docs/deepseek_v41_flash_plan.md), [DeepSeek EXL3](docs/deepseek_v41_flash_exl3_plan.md), [MiMo-V2.6-Flash](docs/mimo_v26_flash_plan.md), [Flint](docs/flint_plan.md), [Inkling 2 Mini](docs/inkling2_mini_plan.md), [Ergo](docs/ergo_plan.md) |
 | [Testing](docs/testing.md) | the suites and what each proves |
 | [Adding a model](docs/adding_a_model.md) | the checklist for a new family |
 | [DESIGN.md](DESIGN.md) | the serving architecture and its contracts |

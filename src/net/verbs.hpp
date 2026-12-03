@@ -126,6 +126,13 @@ class RcLane {
   bool post_write(BusPool pool, const void* local, uint32_t lkey, uint32_t len,
                   uint64_t remote_addr, uint32_t rkey, bool signaled,
                   std::string* error);
+  // The flag transport's post: the same row WRITE with the arrival flag
+  // chained behind it in one post, so the flag follows the data on this
+  // queue pair. The flag's kBusWriteFlagBytes travel inline (`flag_signaled`
+  // asks for its completion). Needs inline_cells(pool).
+  bool post_write_flagged(BusPool pool, const void* local, uint32_t lkey, uint32_t len,
+                          uint64_t remote_addr, uint32_t flag, uint64_t flag_remote_addr,
+                          uint32_t rkey, bool flag_signaled, std::string* error);
 
   // Unsignaled 64-byte RDMA WRITE of the staging cell into the peer's
   // completion cell for the same pool/slot. No CQE at either side — the

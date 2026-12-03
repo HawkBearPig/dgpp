@@ -6,7 +6,7 @@
 // bitwise; the f32 epilogue as the unrounded bf16; the shape contract.
 //
 // Budget: the kernel differs from the oracle by its fp32 accumulation
-// order (up to 5,120 terms) and the fp32 rotation — the strict suite's 2
+// order (up to 8,192 terms) and the fp32 rotation — the strict suite's 2
 // bf16 ulps with a 1e-3 cancellation floor, zero mismatches.
 #include <cmath>
 #include <cstdio>
@@ -40,6 +40,11 @@ const Shape kShapes[] = {
     {640, 5120, 4, "expert gate 640"}, {5120, 640, 4, "expert down 640"}, {512, 5120, 3, "expert gate 512 (3b)"},
     {5120, 512, 3, "expert down 512 (3b)"}, {128, 512, 8, "indexer wk"}, {256, 128, 3, "tiny"},
     {1024, 256, 4, "small"},
+    // Amazon Ergo's widths and its hidden-8192 slices at four ranks
+    // (docs/ergo_plan.md): 2-bit experts, a 5-bit dense pack.
+    {1024, 8192, 2, "ergo expert up (2b)"}, {8192, 1024, 3, "ergo expert down (3b)"},
+    {2560, 8192, 5, "ergo wqkv slice (5b)"}, {8192, 2048, 5, "ergo wo slice (5b)"},
+    {256, 512, 2, "tiny (2b)"}, {512, 256, 5, "tiny (5b)"},
 };
 
 struct Device {
@@ -204,7 +209,7 @@ void test_contract() {
   require(!dgpp::exl3_gemm_shape_ok(w, dact, 264, 1, 128, 256), "n != rows is refused");
   require(!dgpp::exl3_gemm_shape_ok(w, dact, 263, 1, 256, 256), "an odd-16-byte stride is refused");
   Exl3Matrix bad = w;
-  bad.bits = 5;
+  bad.bits = 7;
   require(!dgpp::exl3_gemm_shape_ok(bad, dact, 264, 1, 256, 256), "an uncompiled width is refused");
   void* ws = nullptr;
   DGPP_CUDA_OK(cudaMalloc(&ws, dgpp::exl3_gemm_ws_bytes(256, 256, 16)));

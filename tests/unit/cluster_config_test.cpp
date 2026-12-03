@@ -152,6 +152,10 @@ DGPP_TEST(cluster_config_parses_engine_rope_scaling) {
 }
 
 DGPP_TEST(cluster_config_early_prefill_admission_preserves_automatic_and_explicit_values) {
+  for (const std::string transport : {"write", "flag", "send"})
+    require(dgpp::serve::parse_cluster_config(engine_json("{\"collective_transport\":\"" + transport + "\"}"), "t")
+                    .engine.collective_transport == transport,
+            "every collective transport parses");
   require(!dgpp::serve::parse_cluster_config(engine_json("{}"), "t").engine.prefill_early_admission.has_value(),
           "omitted admission policy is resolved from the execution backend");
   require(dgpp::serve::parse_cluster_config(engine_json(R"({"prefill_early_admission":false})"), "t")
@@ -594,7 +598,7 @@ DGPP_TEST(cluster_config_refusesUnknownKeysAndBadValuesByName) {
       {R"({"model":"m","nodes":["h"],"engine":{"decode_window":"split"}})",
        "'engine.decode_window' must be \"flash\" or \"scalar\""},
       {R"({"model":"m","nodes":["h"],"engine":{"collective_transport":"doorbell"}})",
-       "'engine.collective_transport' must be \"write\" or \"send\""},
+       "'engine.collective_transport' must be \"write\", \"flag\" or \"send\""},
       {R"({"model":"m","nodes":["h"],"engine":{"admission":"fast"}})",
        "'engine.admission' must be \"full\" or \"grow\""},
       {R"({"model":"m","nodes":["h"],"engine":{"prefix_cache_gib":-1}})",

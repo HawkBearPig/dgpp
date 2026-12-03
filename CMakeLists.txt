@@ -188,6 +188,8 @@ add_library(dgpp_kernels STATIC
   src/kernels/bf12_companions.cpp
   src/kernels/mma_gemv.cu
   src/kernels/exl3_gemv.cu
+  src/kernels/exl3_moe_rows.cu
+  src/kernels/ergo.cu
   src/kernels/dense_mma_bf16w.cu
   src/kernels/dense_fp4_decode.cu
   src/kernels/l2_prefetch.cu
@@ -386,6 +388,16 @@ target_include_directories(dgpp_models_flint PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/
 target_link_libraries(dgpp_models_flint PUBLIC dgpp_loaders dgpp_common)
 dgpp_set_common(dgpp_models_flint)
 
+# Amazon Ergo (docs/ergo_plan.md): the host-side config and binding table
+# of the EXL3 trellis packs.
+add_library(dgpp_models_ergo STATIC
+  src/models/ergo/config.cpp
+  src/models/ergo/binding.cpp
+  src/models/ergo/dspark_config.cpp)
+target_include_directories(dgpp_models_ergo PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(dgpp_models_ergo PUBLIC dgpp_models_dflash2 dgpp_loaders dgpp_common CUDA::cudart)
+dgpp_set_common(dgpp_models_ergo)
+
 # Inkling 2 (docs/inkling2_mini_plan.md): the host-side config and binding
 # tables of the looped model.
 add_library(dgpp_models_inkling2 STATIC
@@ -433,6 +445,15 @@ target_include_directories(dgpp_models_flint_loader PUBLIC ${CMAKE_CURRENT_SOURC
 target_link_libraries(dgpp_models_flint_loader PUBLIC dgpp_models_flint dgpp_loaders CUDA::cudart dgpp_device_ranges)
 dgpp_set_common(dgpp_models_flint_loader)
 
+# The Ergo loader (docs/ergo_plan.md §3): the shared resident stream over
+# the pack's EXL3 slices.
+add_library(dgpp_models_ergo_loader STATIC
+  src/models/ergo/loader.cpp
+  src/models/ergo/dspark_loader.cpp)
+target_include_directories(dgpp_models_ergo_loader PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(dgpp_models_ergo_loader PUBLIC dgpp_models_ergo dgpp_models_dflash2 dgpp_loaders CUDA::cudart dgpp_device_ranges)
+dgpp_set_common(dgpp_models_ergo_loader)
+
 # The MiMo layer objects and model (the paged K/V pool first; the layers
 # and the model follow).
 # The paged K/V pool the MiMo and Flint families share (bf16 or fp8 rows
@@ -461,6 +482,18 @@ target_include_directories(dgpp_models_flint_layers PUBLIC ${CMAKE_CURRENT_SOURC
 target_link_libraries(dgpp_models_flint_layers
   PUBLIC dgpp_models_flint dgpp_models_flint_loader dgpp_models_mimo_kv dgpp_models_qwen_moe dgpp_models_moe dgpp_models_glm dgpp_kernels CUDA::cudart)
 dgpp_set_common(dgpp_models_flint_layers)
+
+# The Ergo layers and model (docs/ergo_plan.md §4): the EXL3 streaming
+# projections, the attention on the paged pool and the window caches, the
+# per-route MoE, the fp32 residual walk on the session core.
+add_library(dgpp_models_ergo_layers STATIC
+  src/models/ergo/window_cache.cpp
+  src/models/ergo/layers.cpp
+  src/models/ergo/forward.cpp)
+target_include_directories(dgpp_models_ergo_layers PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(dgpp_models_ergo_layers
+  PUBLIC dgpp_models_ergo dgpp_models_ergo_loader dgpp_models_mimo_kv dgpp_models_moe dgpp_models_glm dgpp_kernels CUDA::cudart)
+dgpp_set_common(dgpp_models_ergo_layers)
 
 # The Inkling 2 loader (docs/inkling2_mini_plan.md section 2): the shared
 # resident stream over the family's bindings and TP geometry.
@@ -999,7 +1032,7 @@ if(DGPP_ENABLE_IBV)
   target_link_libraries(dgpp_serve_app PRIVATE dgpp_models_glm_loader dgpp_models_qwen_layers dgpp_models_glm4_layers dgpp_models_glm_dsa_layers
                                              dgpp_models_dsv41_layers dgpp_models_dsv4_layers dgpp_models_mimo_layers
                                              dgpp_models_dory_layers
-                                             dgpp_models_flint_layers dgpp_models_minimax_layers
+                                             dgpp_models_flint_layers dgpp_models_ergo_layers dgpp_models_minimax_layers
                                              dgpp_models_inkling2_layers
                                              dgpp_loaders dgpp_bus
                                              dgpp_serve CUDA::cudart
@@ -1112,6 +1145,9 @@ add_executable(unit_tests
   tests/unit/dory_reference_test.cpp
   tests/unit/flint_config_test.cpp
   tests/unit/flint_binding_test.cpp
+  tests/unit/ergo_config_test.cpp
+  tests/unit/ergo_binding_test.cpp
+  tests/unit/ergo_dspark_config_test.cpp
   tests/unit/inkling2_config_test.cpp
   tests/unit/inkling2_binding_test.cpp
   tests/unit/minimax_dspark_config_test.cpp
@@ -1128,7 +1164,7 @@ target_link_libraries(unit_tests PRIVATE CUDA::cudart dgpp_loaders dgpp_adapters
                                         dgpp_models_glm4
                                         dgpp_models_glm_dsa dgpp_models_dsv41 dgpp_models_dsv4 dgpp_models_mimo
                                         dgpp_models_dory dgpp_models_minimax dgpp_models_inkling2
-                                        dgpp_models_glm_dsa dgpp_models_dsv41 dgpp_models_dsv4 dgpp_models_mimo dgpp_models_flint
+                                        dgpp_models_glm_dsa dgpp_models_dsv41 dgpp_models_dsv4 dgpp_models_mimo dgpp_models_flint dgpp_models_ergo
                                         dgpp_rope_scaling
                                         dgpp_net dgpp_serve Threads::Threads)
 target_compile_definitions(unit_tests PRIVATE DGPP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
@@ -1990,6 +2026,23 @@ target_link_libraries(flint_loader_test PRIVATE dgpp_models_flint_loader dgpp_lo
 dgpp_set_common(flint_loader_test)
 add_test(NAME flint_loader_test COMMAND flint_loader_test)
 
+# The Ergo forward (docs/ergo_plan.md §6): the fixture from the binding
+# table, then the smoke and the host-reference comparison, at both dense
+# widths the packs carry.
+add_executable(ergo_forward_test tests/cuda/ergo_forward_test.cpp)
+target_include_directories(ergo_forward_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/tests/cuda)
+target_link_libraries(ergo_forward_test PRIVATE dgpp_models_ergo_layers dgpp_loaders CUDA::cudart Threads::Threads)
+dgpp_set_common(ergo_forward_test)
+foreach(ERGO_DENSE 6 5)
+  set(ERGO_FIXTURE ${CMAKE_CURRENT_BINARY_DIR}/ergo_forward_fixture_d${ERGO_DENSE})
+  add_test(NAME ergo_forward_fixture_d${ERGO_DENSE}
+    COMMAND ergo_forward_test --write-fixture ${ERGO_FIXTURE} --dense-bits ${ERGO_DENSE})
+  add_test(NAME ergo_forward_smoke_d${ERGO_DENSE} COMMAND ergo_forward_test --smoke ${ERGO_FIXTURE})
+  add_test(NAME ergo_forward_reference_d${ERGO_DENSE} COMMAND ergo_forward_test --reference ${ERGO_FIXTURE})
+  set_tests_properties(ergo_forward_smoke_d${ERGO_DENSE} ergo_forward_reference_d${ERGO_DENSE}
+    PROPERTIES DEPENDS ergo_forward_fixture_d${ERGO_DENSE})
+endforeach()
+
 add_executable(flint_forward_test tests/cuda/flint_forward_test.cpp)
 target_include_directories(flint_forward_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/tests/cuda)
 target_link_libraries(flint_forward_test PRIVATE dgpp_models_flint_layers dgpp_models_glm_loader CUDA::cudart Threads::Threads)
@@ -2522,6 +2575,30 @@ target_include_directories(flint_tp_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src
 target_link_libraries(flint_tp_test PRIVATE dgpp_models_flint_layers dgpp_bus dgpp_loaders CUDA::cudart Threads::Threads)
 dgpp_set_common(flint_tp_test)
 add_test(NAME flint_tp_test COMMAND flint_tp_test)
+# The Ergo session surface (docs/ergo_plan.md §6): decode, verify rows,
+# rollback, slots, chunks, the rings and the prefix snapshots.
+add_executable(ergo_decode_test tests/cuda/ergo_decode_test.cpp)
+target_include_directories(ergo_decode_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/tests/cuda)
+target_link_libraries(ergo_decode_test PRIVATE dgpp_models_ergo_layers dgpp_loaders CUDA::cudart Threads::Threads)
+dgpp_set_common(ergo_decode_test)
+add_test(NAME ergo_decode_test COMMAND ergo_decode_test --fixture ${CMAKE_CURRENT_BINARY_DIR}/ergo_forward_fixture_d6)
+if(TEST ergo_forward_fixture_d6)
+  set_tests_properties(ergo_decode_test PROPERTIES DEPENDS ergo_forward_fixture_d6)
+endif()
+# The Ergo engines: eager and graph adapters at world 1 and a loopback world of 2.
+add_executable(ergo_engine_test tests/cuda/ergo_engine_test.cpp)
+target_include_directories(ergo_engine_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/tests/cuda)
+target_link_libraries(ergo_engine_test PRIVATE dgpp_models_ergo_layers dgpp_bus dgpp_loaders dgpp_sched dgpp_text CUDA::cudart Threads::Threads)
+dgpp_set_common(ergo_engine_test)
+add_test(NAME ergo_engine_test COMMAND ergo_engine_test)
+set_tests_properties(ergo_engine_test PROPERTIES LABELS "gpu;rdma" RUN_SERIAL TRUE)
+# The Ergo TP forwards on loopback worlds of 2 and 4 ranks (docs/ergo_plan.md §3).
+add_executable(ergo_tp_test tests/cuda/ergo_tp_test.cpp)
+target_include_directories(ergo_tp_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/tests/cuda)
+target_link_libraries(ergo_tp_test PRIVATE dgpp_models_ergo_layers dgpp_bus dgpp_loaders CUDA::cudart Threads::Threads)
+dgpp_set_common(ergo_tp_test)
+add_test(NAME ergo_tp_test COMMAND ergo_tp_test)
+set_tests_properties(ergo_tp_test PROPERTIES LABELS "gpu;rdma" RUN_SERIAL TRUE)
 add_executable(flint_engine_test tests/cuda/flint_engine_test.cpp)
 target_include_directories(flint_engine_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/tests/cuda)
 target_link_libraries(flint_engine_test PRIVATE dgpp_models_flint_layers dgpp_bus dgpp_loaders dgpp_sched dgpp_text CUDA::cudart Threads::Threads)
@@ -2651,6 +2728,9 @@ add_executable(mimo_forward_check apps/mimo_forward_check.cpp)
 target_link_libraries(mimo_forward_check PRIVATE dgpp_models_mimo_layers dgpp_bus dgpp_loaders dgpp_sched dgpp_text CUDA::cudart Threads::Threads)
 dgpp_set_common(mimo_forward_check)
 
+add_executable(ergo_forward_check apps/ergo_forward_check.cpp)
+target_link_libraries(ergo_forward_check PRIVATE dgpp_models_ergo_layers dgpp_bus dgpp_loaders dgpp_sched dgpp_text CUDA::cudart Threads::Threads)
+dgpp_set_common(ergo_forward_check)
 add_executable(flint_forward_check apps/flint_forward_check.cpp)
 target_link_libraries(flint_forward_check PRIVATE dgpp_models_flint_layers dgpp_bus dgpp_loaders dgpp_sched dgpp_text CUDA::cudart Threads::Threads)
 dgpp_set_common(flint_forward_check)
@@ -2872,6 +2952,12 @@ target_link_libraries(packq_gemv_test PRIVATE dgpp_kernels dgpp_loaders CUDA::cu
 dgpp_set_common(packq_gemv_test)
 add_test(NAME packq_gemv_test COMMAND packq_gemv_test)
 set_tests_properties(packq_gemv_test PROPERTIES SKIP_RETURN_CODE 2)
+add_executable(ergo_kernels_test tests/cuda/ergo_kernels_test.cu)
+target_include_directories(ergo_kernels_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(ergo_kernels_test PRIVATE dgpp_kernels CUDA::cudart)
+dgpp_set_common(ergo_kernels_test)
+add_test(NAME ergo_kernels_test COMMAND ergo_kernels_test)
+set_tests_properties(ergo_kernels_test PROPERTIES SKIP_RETURN_CODE 2)
 add_executable(exl3_gemv_test tests/cuda/exl3_gemv_test.cu)
 target_include_directories(exl3_gemv_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(exl3_gemv_test PRIVATE dgpp_kernels CUDA::cudart)
@@ -3042,7 +3128,7 @@ add_test(NAME glm_forward_fixture
 set_tests_properties(glm_forward_fixture PROPERTIES SKIP_RETURN_CODE 2)
 add_executable(nvme_tier_families_test tests/cuda/nvme_tier_families_test.cpp)
 target_include_directories(nvme_tier_families_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/tests/cuda)
-target_link_libraries(nvme_tier_families_test PRIVATE dgpp_models_dory_layers dgpp_models_mimo_layers dgpp_models_flint_layers dgpp_models_inkling2_layers dgpp_models_qwen_layers dgpp_models_qwen_loader dgpp_models_qwen dgpp_models_glm_loader dgpp_kernels CUDA::cudart Threads::Threads)
+target_link_libraries(nvme_tier_families_test PRIVATE dgpp_models_dory_layers dgpp_models_mimo_layers dgpp_models_flint_layers dgpp_models_inkling2_layers dgpp_models_ergo_layers dgpp_models_qwen_layers dgpp_models_qwen_loader dgpp_models_qwen dgpp_models_glm_loader dgpp_kernels CUDA::cudart Threads::Threads)
 dgpp_set_common(nvme_tier_families_test)
 add_test(NAME nvme_tier_families_test COMMAND nvme_tier_families_test)
 set_tests_properties(nvme_tier_families_test PROPERTIES RUN_SERIAL TRUE)

@@ -57,6 +57,32 @@ struct BusBoundaryReducer final : BoundaryReducer {
   BusBoundaryReducer(const BusBoundaryReducer&) = delete;
   BusBoundaryReducer& operator=(const BusBoundaryReducer&) = delete;
 
+  // The units a stripe holds: as many as fit a bulk slot, as long as the
+  // stripe meets the bus's bounds. 0: the shape has no reduce-scatter form.
+  size_t units_per_stripe(size_t unit_elems) const {
+    const size_t unit_bytes = unit_elems * 2;
+    if (unit_bytes == 0 || unit_bytes % 64 != 0) return 0;
+    const size_t fit = bus_.slot_bytes(net::BusMessageClass::kBulk) / unit_bytes;
+    return fit * unit_bytes < net::kBusMinStripeBytes ? 0 : fit;
+  }
+  bool reduce_scatter(uint16_t* partial, int units, size_t unit_elems) override {
+    const size_t per = units_per_stripe(unit_elems);
+    const size_t total = static_cast<size_t>(units) * unit_elems;
+    // The bulk class only, as reduce() picks it.
+    if (per == 0 || staged_ != nullptr || total <= 2 * max_elems_) return false;
+    std::string err;
+    const uint64_t id = bus_.reduce_scatter_bulk(partial, partial, total, per * unit_elems, &err);
+    if (id == 0) throw std::runtime_error("boundary reduce-scatter: rejected: " + err);
+    wait_collective(id, "boundary reduce-scatter");
+    return true;
+  }
+  bool owns_unit(int unit, int units, size_t unit_elems) const override {
+    const size_t per = units_per_stripe(unit_elems);
+    if (per == 0) return true;
+    const size_t stripes = (static_cast<size_t>(units) + per - 1) / per;
+    return bus_.bulk_stripe_owner(static_cast<size_t>(unit) / per, stripes) == bus_.my_rank();
+  }
+
   // The Q0 probe: one eager collective over a device scratch buffer, after
   // the fold (no handout may be held). Clamped to one latency slot.
   void probe(int rows, int cols) override {

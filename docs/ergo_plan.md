@@ -1,0 +1,360 @@
+# Amazon Ergo (EXL3 packs) on dgpp: architecture facts and design
+
+Status: section 8. The engine serves the `HawkBearPig/Ergo-EXL3-*` packs of
+`Amazon-FMR/Ergo`. The architecture study uses Amazon's model cards, the
+release `config.json`, the safetensors headers of the BF16 release and the
+Transformers 5.25.0 implementation (`models/ergo/modeling_ergo.py`), which
+states the released arithmetic: which values are fp32, which are bf16 and
+where each rounding sits.
+
+## 0. Summary
+
+Ergo (`ErgoForCausalLM`, `model_type ergo`) is a mixture-of-experts decoder
+with 1.1 trillion parameters: 64 layers, hidden size 8,192, a vocabulary of
+262,144 tokens and a positional ceiling of 1,048,576 tokens. Layer 0 has a
+dense MLP. Layers 1 to 63 each hold 256 experts and route a token to eight
+of them beside one shared expert.
+
+Four things shape the engine's work.
+
+1. **An fp32 residual stream with bf16 branches.** Each branch reads a
+   normalized bf16 copy of the stream, and a learned gate blends the
+   normalized branch output back into the fp32 stream.
+2. **Two kinds of attention.** Every fourth layer attends over the whole
+   context and carries no positional signal. The other 48 layers attend
+   over the last 512 positions with a rotary embedding.
+3. **A normalization per expert.** Each routed expert's output passes
+   through its own RMSNorm with a learned scale before the weighted sum.
+   A rank that holds a slice of an expert cannot normalize its partial
+   output, so every route's row crosses the ranks.
+4. **Size.** The 3.25 bpw pack is 427 GiB. Four Sparks hold 107.7 GiB of
+   weights each, which leaves the caches about 6 GiB a rank.
+
+## 1. The model
+
+### 1.1 Configuration
+
+| field | value |
+|---|---|
+| layers | 64 |
+| hidden size | 8,192 |
+| attention | 64 query heads, 8 key/value heads, head width 128 |
+| full-attention layers | every fourth: 3, 7, ..., 63 |
+| sliding layers | the other 48, window 512 including the query's own position |
+| rotary base | 1e6, on the sliding layers only |
+| dense MLP (layer 0) | intermediate width 32,768 |
+| experts (layers 1 to 63) | 256 routed of width 4,096, top 8 a token, one shared of width 8,192 |
+| routed scaling factor | sqrt(8) |
+| norm epsilon | 1e-12 |
+| vocabulary | 262,144, embedding and head untied |
+| positions | 1,048,576 |
+| end of sequence | ids 1 and 248 |
+
+The parser (`models/ergo/config.hpp`) reads every field the engine depends
+on and refuses, by name, the settings it does not implement: an attention
+scale on the full layers, a head width other than 128, a routing method
+other than the sigmoid top-k, a latent expert width, tied embeddings.
+
+### 1.2 A layer
+
+With `h` the fp32 residual stream:
+
+```
+x  = bf16(norm_a(h))
+h  = gate_a(post_norm_a(attention(x)), h)
+x  = bf16(norm_f(h))
+h  = gate_f(post_norm_f(feed_forward(x)), h)
+```
+
+Every norm is an RMSNorm with fp32 weights. A gate has one learned vector
+`w` and returns `sigmoid(w) * branch + sqrt(1 + sigmoid(w)) *
+exp(-softplus(w) / 2) * h`. The loader computes the two multipliers once.
+The model output reads `bf16(norm(h))` through the head, and the logits
+are fp32.
+
+### 1.3 Attention
+
+One matrix `wqkv` produces the queries, keys and values. Each head's query
+and key pass through an RMSNorm of width 128 with fp32 weights, rounded to
+bf16. On the sliding layers a rotary embedding then turns adjacent pairs
+`(2i, 2i + 1)`, with fp32 frequencies and float64 angles. The softmax scale
+is `128^-0.5`. A sliding layer's query sees its own position and the 511
+before it.
+
+### 1.4 The feed-forward branch
+
+Layer 0 computes `down(relu(up(x))^2)`.
+
+A MoE layer scores the 256 experts with a bf16 router (fp32 accumulation),
+takes a sigmoid, and selects the top eight by score plus a learned bias.
+The bias takes part in the selection only. The eight weights are the
+sigmoids divided by their sum, times sqrt(8), rounded to bf16. Each
+selected expert computes `down_e(relu(up_e(x))^2)`, and its output passes
+through that expert's RMSNorm with a learned scale. The layer output is the
+weighted sum of the eight normalized rows, rounded to bf16, plus the shared
+expert's row through its own norm.
+
+### 1.5 The draft model
+
+`Amazon-FMR/Ergo-dspark` is a DSpark draft model of 3.24 B parameters (five
+decoder layers, feed-forward width 16,384, a 32,768-token window) that
+reads the target's states after layers 1, 16, 31, 46 and 61 and proposes
+blocks of eight tokens with a rank-256 Markov head. It brings no embedding
+and no output head: it embeds with the target's table and projects through
+the target's head.
+
+The engine runs it on the shared block drafter (`models/dflash2/drafter.hpp`)
+as the backbone `DSparkQwen3`: plain Qwen3 layers, the Markov head and the
+confidence head. A pass verifies the pending token and seven proposals, so
+the draft proposes seven tokens from a block of the anchor and six mask
+rows. Each rank holds its heads' rows of the attention projections and its
+quarter of the MLP, and the projection of the tapped states, the norms and
+the Markov matrices whole. The draft's keys and values ride the full
+layers' block table as five more planes of the pool. Its products are bf16
+kernel launches with a workspace of their own, since the EXL3 products'
+workspace takes no other writer. `engine.dflash_model` names the draft's
+directory or repository for `dgpp-serve`, and `ergo_forward_check
+--draft-dir` runs it from token ids.
+
+## 2. The packs
+
+The packs keep the release's tensor names and store every projection in
+the EXL3 trellis form of `docs/deepseek_v41_flash_exl3_plan.md` section 2:
+a matrix `X` is `X.trellis`, `X.suh`, `X.svh` and the codebook marker
+`X.mul1`. The layout name in `config.json` is `ergoq-1`.
+
+| file | contents |
+|---|---|
+| `top.safetensors` | `tok_embeddings.weight` (fp32), `norm.weight`, the head `output.*` |
+| `layer-NNN.safetensors` | the layer's `attention.wqkv`, `attention.wo`, the norms, the two gate vectors, and either the dense MLP (`feed_forward.up`, `feed_forward.down`) or the router (`gate_kernel` in bf16, `router_bias`), the experts' norm scales, the shared expert and `up_proj.E`, `down_proj.E` for the 256 experts |
+
+`quantization_config.widths` gives the bit widths: one for the dense
+matrices (attention, shared expert, layer 0), one for the head, and one
+per layer for the routed experts' up and down projections.
+
+| pack | dense | head | routed up | routed down |
+|---|---|---|---|---|
+| 3.25 bpw | 6 | 6 | 2 on 10 layers, 3 on 38, 4 on 15 | 3 on 43 layers, 4 on 20 |
+| 3.23 bpw | 5 | 6 | as 3.25 | as 3.25 |
+
+`models/ergo/binding.hpp` lists every tensor a pack must contain with its
+dtype and shape, and the loader checks a pack against that table before it
+reads a byte of payload. The kernels are compiled for routed widths 2 to 6
+and dense widths 5 and 6.
+
+## 3. Placement by world size W in {1, 2, 4}
+
+Rank r holds query heads `[64r/W, +64/W)` with their key/value heads.
+
+| piece | placement |
+|---|---|
+| `wqkv` | the rank's query, key and value heads' output rows as one matrix `[Q \| K \| V]` |
+| `wo` | the rank's query heads' input columns. The partial output is all-reduced |
+| routed and shared experts, dense MLP | every rank holds every matrix on the same slice of the intermediate width: the up projection's output rows and the down projection's input columns |
+| router, norms, gates, expert norm scales | replicated |
+| embedding | vocabulary-sharded |
+| head | vocabulary-sharded |
+
+Slicing every expert, instead of giving whole experts to ranks, keeps a
+rank's bytes per token the same for every routing, so no rank waits on the
+busiest one. Every slice is a whole number of 128-value blocks, which the
+trellis form's rotations need.
+
+A layer costs two collectives. The attention fold carries one row of 8,192
+bf16 values per token. The feed-forward fold carries nine: a rank's
+partial of every route's row, because the per-expert norm needs the whole
+row before the weighted sum can form. After a fold every rank holds the
+same bits, so everything behind it (norms, gates, the router) is
+replicated and bitwise equal across ranks.
+
+The fp32 embedding crosses the bus as three bf16 terms whose sum is the
+fp32 value. The loader verifies that property for every row of the table.
+One rank owns a token's row and the others send zeros, so the fold is
+exact.
+
+At W = 4 a rank holds 107.7 GiB of weights from the 3.25 bpw pack. The
+loader writes that as a resident image on first boot (about ten minutes a
+rank) and maps it afterwards (about 35 seconds).
+
+## 4. The layer in the engine
+
+`ErgoModel` (`models/ergo/forward.hpp`) is a `SessionModel`. Its layer code
+is Ergo's own (`models/ergo/layers.hpp`, `kernels/ergo.hpp`,
+`kernels/exl3_moe_rows.hpp`) on the shared EXL3 streaming core.
+
+**Arithmetic.** The engine keeps the reference's roundings: the fp32
+stream, the bf16 branch inputs and outputs, the bf16 queries, keys and
+route weights, the bf16 rounding of each normalized expert row. A row's
+sum of squares runs in a fixed order, so a row's result does not depend on
+the rows beside it. ReLU keeps a NaN, as the reference does.
+
+**Projections.** Every projection stays in its trellis form. The kernels
+decode the codes as they multiply, so a decode step reads 3.25 bits a
+weight from memory instead of 16.
+
+**Experts at decode.** Up to 64 rows take the slot form: one launch for
+the up projections with the squared ReLU and one for the down projections
+over the rows' nine slots each, sorted by expert so that rows sharing an
+expert stream it once. The down launch writes one row per route.
+
+**Experts at prefill.** A longer batch takes the grouped form: the routes
+sorted by expert on the device, the token rows gathered in that order, and
+one grouped launch per projection, so each expert's matrices stream once
+for all of its rows. The fold carries the rows in that order (every rank
+orders them alike), and the combine reads them through the slot map. Both
+forms write the same bits for a row.
+
+**The combine.** One launch computes each route row's normalizer and a
+second forms the scaled, weighted sum, both spread over the device.
+
+**Prefetch windows.** A decode step is a serial chain, and whenever the
+chain waits on latency the memory system idles. Windows on a side stream
+read the next known matrices into the L2 cache in that time. Under the
+feed-forward fold: the next layer's norms, gates and `wqkv`. Beside the
+`wqkv` product, which then computes out of the cache: as much of `wo` as
+the cache holds next to it, and the rest behind it. Beside the `wo`
+product and the attention fold: the router and the shared expert's up
+projection. A single row runs its shared expert first, so the routed
+experts' streams do not push that matrix out before it is read. Results
+are bit-identical with the windows on or off.
+
+## 5. Caches
+
+The sixteen full-attention layers keep their keys and values in the paged
+pool (`MimoKvPool`, 64-token blocks, bf16).
+
+The 48 sliding layers never read more than 511 positions back, so each
+request owns a ring per layer (`ErgoWindowCache`) reached through a static
+cyclic block table. A ring holds the window plus one walk's rows. Full
+history for these layers would cost about 12 GiB a rank at 262,144 tokens.
+The rings cost megabytes.
+
+A prefix snapshot holds the full layers' blocks and, for the sliding
+layers, the last 511 positions' rows (about 24 MiB a rank). The NVMe cold
+tier stores and restores both.
+
+## 6. Validation
+
+| check | what it holds |
+|---|---|
+| `ergo_kernels_test` | every row kernel bitwise against a host statement of its arithmetic. The EXL3 expert kernels against the strict host oracle, stage by stage. Row results independent of the batch. The grouped form bitwise equal to the slot form |
+| `exl3_gemv_test` | the streaming core at Ergo's shapes and widths, 2-bit and 5-bit included |
+| `ergo_forward_test` | a five-layer synthetic checkpoint against a host reference written from Amazon's code: exact routes in every MoE layer, each half-layer within its rounding bound, at dense widths 6 and 5 |
+| `ergo_tp_test` | worlds of two and four ranks: bitwise agreement across ranks, the sharded embedding exact, each half-layer within bound of the reference |
+| `ergo_decode_test` | the session surface: verify rows equal scalar steps bitwise, rollback, interleaved requests, ring wrap, prefix snapshots hot against cold, the window's edge |
+| `ergo_engine_test` | the graph engine's transcripts equal the eager engine's |
+| `tools/ergo_reference_dump.py` | Amazon's Transformers implementation, layer by layer, on a pack's weights through an independent EXL3 decoder, compared with a state dump of the engine |
+
+On the 3.25 bpw pack the engine agrees with Amazon's implementation at all
+64 layers of a 60-token prompt: the embedded rows are bit-exact, all 3,780
+rows select the same eight experts, and each half-layer differs by 0.6e-3
+to 5e-3 in relative terms per row (median), which is the distance between
+the reference's own bf16 and fp32 paths.
+
+`apps/ergo_forward_check` runs a pack from token ids, one process per rank
+(`scripts/fabric_ergo_forward.sh` starts a world): a forward with per-layer
+state digests that every rank must print alike, decode steps on the eager
+or the graph engine with their step times, and the state dump the
+reference tool reads.
+
+## 7. The decode step
+
+One row at W = 4 reads 7.55 GB a rank: 3.38 GB of routed experts, 1.59 GB
+of shared experts, 1.81 GB of attention projections, 0.26 GB of routers,
+0.40 GB of head and 0.10 GB of dense MLP. At the Spark's 233.6 GB/s read
+ceiling that is 32.3 ms. The routed experts are known only once the router
+has run. Everything else is known ahead and is what the windows fetch.
+
+A layer of the step runs about 570 µs. The two expert launches stream at
+the memory ceiling for 260 to 330 µs. The folds run on the bus's flag
+transport (`engine.collective_transport: "flag"`, which the template
+sets): 29 µs for the attention fold's 16 KiB and 56 µs for the
+feed-forward fold's 147 KiB, which is 455 KiB in and out of each rank's
+200 Gb/s port. Of the 56 µs, about 30 is the wait for the peers' rows to
+arrive. A fold on this transport polls a 16-byte flag while it waits and
+reads nothing else, so the windows that fetch the next weights keep the
+memory system to themselves. The two attention projections take
+about 70 µs, mostly out of the cache, and the small kernels about 75.
+
+Measured on four Sparks with `ergo_forward_check --graph-steps` (the graph
+engine's replays, a 60-token context, a different prompt per request, the
+3.25 bpw pack, no draft model):
+
+| live requests | ms a step | tokens/s |
+|---|---|---|
+| 1 | 38.9 | 25.7 |
+| 2 | 53.8 | 37.2 |
+| 4 | 76.2 | 52.5 |
+
+With the draft model, a pass verifies eight rows and proposes the next
+seven tokens. One request on a 68-token code prompt commits 4.1 tokens a
+pass at 127 ms a pass, 32 tokens/s, against 24.6 tokens/s without the
+draft in the same run (`ergo_forward_check --graph-steps --draft-dir`, the
+`write` transport). The transcript is the plain decode's token for token,
+and a verify row's logits are bitwise a single-row pass's.
+
+Prefill of a 1,024-token chunk takes 2.64 s (388 tokens/s), and a
+2,048-token prompt 5.3 s (385 tokens/s). A MoE layer's fold is in two
+steps. A reduce-scatter gives each rank the whole sums of the tokens it
+owns, one token's nine rows a stripe. The rank normalizes and combines
+those tokens' routes, and the ranks then fold one row a token, where the
+other ranks' rows are zero. Each rank sends 138 MB a layer that way. A
+fold that gave every rank every route's rows sent 226 MB. The folds take
+about 1.2 s of the chunk and the routed experts' grouped launches about
+0.75 s.
+
+### 7.1 Memory
+
+The template's plan at four request slots and a 262,144-token pool is
+113.59 GiB a rank: 107.70 GiB of weights, 4.00 GiB for the full layers'
+keys and values, 0.98 GiB of prefix cache, 0.29 GiB of window rings and
+0.6 GiB of activations, expert scratch and engine buffers. A running rank
+held 112.71 GiB of device memory against 112.61 planned (without the
+prefix cache) and 2.3 GiB beyond the plan in all. The load does not peak
+above that: the loader frees its 2.7 GiB pinned staging mirror before the
+caches are allocated.
+
+## 8. Status
+
+The engine loads the packs, runs them at W = 1, 2 and 4 with every check
+of section 6 passing, and serves the session surface the schedulers use
+(paged caches, prefix snapshots, the NVMe tier, the graph engine).
+
+Not built:
+
+* The text side. `dgpp-serve` cannot serve Ergo over HTTP until the
+  engine has the model's tokenizer (a SentencePiece-style BPE with byte
+  fallback), its chat template and its reasoning and tool-call format.
+* FP8 key/value rows.
+
+The draft model runs and is not tuned:
+
+* The model card's block is eight proposals. A verify pass holds eight
+  rows, the pending token among them, so the engine proposes seven.
+* A pass with the draft takes 127 ms against 41 ms for a plain step. The
+  eight-row verify is most of it. The projection of the tapped states is
+  whole on every rank and reads 671 MB a pass.
+* Several requests with the draft replay one at a time unless
+  `engine.decode_rows` gives each request its eight rows.
+* The draft adds 2.2 GiB of weights a rank and 1.25 GiB of key/value
+  planes at a 262,144-token pool. The template does not name the draft, and
+  its plan has no room for both at that pool.
+* The draft's cost in prefill is not measured: five 8,192-square products
+  over a chunk's rows on every rank.
+
+Open levers, largest first:
+
+* The feed-forward fold at decode. Its 56 µs is mostly 455 KiB crossing
+  each rank's port. A reduce-scatter and gather on the latency path would
+  send half the bytes in two rounds.
+* The prefill folds' wire. The fabric drops and resends packets during a
+  bulk fold: about 130 sequence errors across the four nodes in a
+  2,048-token prefill. Stripes of four tokens are 4 to 6 % faster and
+  lose seven to ten times as many packets, so the stripe stays at one
+  token until the bursts are shaped.
+* Prefill chunks of 2,048 tokens would stream each expert half as often
+  per token.
+* The shared expert's up projection runs as 16 unsplit blocks inside the
+  slot launch and sets that launch's length on the 2-bit layers.
+* The shared expert's down projection is the one known-ahead matrix no
+  window reaches.

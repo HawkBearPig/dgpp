@@ -177,6 +177,8 @@ struct BusRequest {
   uint32_t bulk_stripes = 0;       // C = ceil(elems / stripe_elems)
   uint32_t bulk_seg_stripes = 0;    // bulk_slots * lanes (pool-bounded)
   uint32_t bulk_seg_count = 0;     // ceil(C / bulk_seg_stripes)
+  uint32_t bulk_stripe_bytes = 0;  // a stripe: a bulk slot, or the caller's unit (reduce_scatter_bulk)
+  bool bulk_rs_only = false;       // done after the reduce-scatter phase
 
   int outstanding = 0;  // stripes credited back so far are subtracted
   std::vector<BusStripe> stripes;
@@ -192,6 +194,11 @@ struct BusRequest {
   bool ok = false;
   std::string error;
 };
+
+// The buses alive in this process: allreduce_record's release rule and the
+// bulk fold's grid (launch_bus_bulk_collective). More than one is a loopback
+// world, whose ranks share one device.
+static std::atomic<int> g_live_buses{0};
 
 struct CollectiveBus::Impl {
   struct SendSlot {
@@ -369,6 +376,14 @@ struct CollectiveBus::Impl {
   cudaStream_t collective_stream = nullptr;
   BusAllReduceCtl* ar_ctl = nullptr;
   BusBulkScratch* bulk_scratch = nullptr;  // the bulk grid's shared records
+  // Behind the records in the same allocation: this rank's stripes of a
+  // segment, for an in-place reduce-scatter (launch_bus_bulk_collective).
+  uint16_t* bulk_own = nullptr;
+  static size_t bulk_records_bytes() { return (sizeof(BusBulkScratch) + 63) / 64 * 64; }
+  size_t bulk_own_bytes() const {
+    const size_t world = static_cast<size_t>(std::max(opt.world_size, 2));
+    return (bulk_seg_stripes() + world - 1) / world * opt.bulk_slot_bytes;
+  }
   // The one-sided transport's per-block records (pinned): one array of
   // kBusWriteMaxBlocks per graph cell, then per stream cell.
   BusWriteBlockRecord* write_recs = nullptr;
@@ -408,7 +423,7 @@ struct CollectiveBus::Impl {
   void write_aggregate(BusAllReduceCtl* cell, uint32_t seq, uint32_t elems, bool* ready_all, bool* done_all,
                        WriteWait* wait) {
     const BusWriteBlockRecord* recs = write_recs_of_cell(cell);
-    const uint32_t blocks = bus_write_blocks(bus_write_chunks(elems));
+    const uint32_t blocks = write_blocks(elems);
     for (uint32_t b = 0; b < blocks; ++b) {
       if (wait->ready_word == nullptr) {
         const uint32_t ready = acquire_u32(&recs[b].ready);
@@ -454,7 +469,14 @@ struct CollectiveBus::Impl {
     cell->gt_last = last;
     __atomic_store_n(&cell->status, status, __ATOMIC_RELEASE);
   }
-  bool write_transport() const { return opt.latency_transport == BusLatencyTransport::kWrite; }
+  // The one-sided transports share the write ring, the staging rows, the
+  // block records and the engine's posting. The flag transport adds the
+  // arrival flags and has its own grid.
+  bool flag_transport() const { return opt.latency_transport == BusLatencyTransport::kFlag; }
+  bool write_transport() const { return opt.latency_transport == BusLatencyTransport::kWrite || flag_transport(); }
+  uint32_t write_blocks(uint32_t elems) const {
+    return flag_transport() ? bus_flag_blocks(elems) : bus_write_blocks(bus_write_chunks(elems));
+  }
   // Collective sequence number: the engine thread is the only writer; the
   // submitter reads it (relaxed) for staging-handout rotation. Atomic so
   // that read is race-free by the letter, not just by the protocol.
@@ -786,6 +808,7 @@ struct CollectiveBus::Impl {
     view.bulk_slot_bytes = static_cast<uint32_t>(opt.bulk_slot_bytes);
     view.write_ring = layout.write_row(slab, 0);
     view.write_row_bytes = static_cast<uint32_t>(layout.write_row_bytes);
+    view.write_flags = reinterpret_cast<const uint32_t*>(layout.write_flag(slab, 0, 0));
     return view;
   }
 
@@ -1133,7 +1156,7 @@ struct CollectiveBus::Impl {
       // result is bitwise the same.
       BusBulkSegPlan plan{};
       plan.total_elems = static_cast<uint32_t>(req.elems);
-      plan.stripe_elems = static_cast<uint32_t>(opt.bulk_slot_bytes / 2);
+      plan.stripe_elems = req.bulk_stripe_bytes / 2;
       plan.seg_first = bulk.segment * req.bulk_seg_stripes;
       plan.seg_stripe_count =
           std::min(req.bulk_seg_stripes, req.bulk_stripes - plan.seg_first);
@@ -1173,7 +1196,9 @@ struct CollectiveBus::Impl {
           static_cast<const __nv_bfloat16*>(req.dev_src),
           static_cast<__nv_bfloat16*>(req.dev_dst), plan,
           bulk_staged_counters(), bulk_staged_hashes(), req.ctl_seq, ar_ctl,
-          ar_deadline_cycles, bulk_scratch, collective_stream);
+          ar_deadline_cycles, bulk_scratch, collective_stream,
+          g_live_buses.load(std::memory_order_relaxed),
+          bulk.phase == 0 && req.dev_src == req.dev_dst ? bulk_own : nullptr);
       if (launch != cudaSuccess) {
         finish_flight(coll.req, false,
                       std::string("bulk collective kernel launch failed: ") +
@@ -1227,9 +1252,9 @@ struct CollectiveBus::Impl {
             bulk.phase == 0 ? bulk.plan.out_base[p] : bulk.plan.my_base;
         const uint32_t gs = bulk.plan.seg_first + sub_base + k;
         const uint64_t left =
-            req.elems * 2 - static_cast<uint64_t>(gs) * opt.bulk_slot_bytes;
+            req.elems * 2 - static_cast<uint64_t>(gs) * req.bulk_stripe_bytes;
         const uint32_t len = static_cast<uint32_t>(
-            left < opt.bulk_slot_bytes ? left : opt.bulk_slot_bytes);
+            left < req.bulk_stripe_bytes ? left : req.bulk_stripe_bytes);
         RcLane& rc = *lane.lane;
         SendSlot& ss = lane.send[1][slot];
         const uint32_t seq = ss.gen + 1;
@@ -1246,7 +1271,7 @@ struct CollectiveBus::Impl {
         if (!rc.post_send_pair(BusPool::kBulk, slot, seq, len, &error,
                                bulk_arena_row(p) +
                                    static_cast<size_t>(k) *
-                                       opt.bulk_slot_bytes,
+                                       req.bulk_stripe_bytes,
                                lane.stage_lkey, req.ctl_seq,
                                bulk_staged_hashes()[p * kBusMaxBulkSegStripes +
                                                     k])) {
@@ -1315,7 +1340,7 @@ struct CollectiveBus::Impl {
       }
       ++bulk.segment;
       if (bulk.segment >= req.bulk_seg_count) {
-        if (bulk.phase == 0) {
+        if (bulk.phase == 0 && !req.bulk_rs_only) {
           bulk.phase = 1;
           bulk.segment = 0;
         } else {
@@ -1584,22 +1609,26 @@ struct CollectiveBus::Impl {
     loop_n = 0;
     loop_max_us = 0;
     for (auto& h : loop_hist) h = 0;
-    if (gen_dump_file && !gen_dump.empty()) {
-      for (const GenRecord& g : gen_dump) {
-        std::fprintf(gen_dump_file, "%llu %llu %llu %llu %llu %llu", static_cast<unsigned long long>(g.gen),
-                     static_cast<unsigned long long>(g.start), static_cast<unsigned long long>(g.stage),
-                     static_cast<unsigned long long>(g.first), static_cast<unsigned long long>(g.last),
-                     static_cast<unsigned long long>(g.done));
-        for (size_t p = 0; p < peer_ranks.size() && p < kBusMaxPeers; ++p)
-          std::fprintf(gen_dump_file, " %llu", static_cast<unsigned long long>(g.landed[p]));
-        for (size_t p = 0; p < peer_ranks.size() && p < kBusMaxPeers; ++p)
-          std::fprintf(gen_dump_file, " %llu", static_cast<unsigned long long>(g.claim[p]));
-        std::fputc('\n', gen_dump_file);
-      }
-      std::fflush(gen_dump_file);
-      gen_dump.clear();
-    }
+    flush_gen_dump();
     t = GraphState::Timeline{};
+  }
+  // The per-generation stamps buffered by accumulate_timeline, appended to
+  // the dump file (DGPP_BUS_TIMELINE_DUMP).
+  void flush_gen_dump() {
+    if (gen_dump_file == nullptr || gen_dump.empty()) return;
+    for (const GenRecord& g : gen_dump) {
+      std::fprintf(gen_dump_file, "%llu %llu %llu %llu %llu %llu", static_cast<unsigned long long>(g.gen),
+                   static_cast<unsigned long long>(g.start), static_cast<unsigned long long>(g.stage),
+                   static_cast<unsigned long long>(g.first), static_cast<unsigned long long>(g.last),
+                   static_cast<unsigned long long>(g.done));
+      for (size_t p = 0; p < peer_ranks.size() && p < kBusMaxPeers; ++p)
+        std::fprintf(gen_dump_file, " %llu", static_cast<unsigned long long>(g.landed[p]));
+      for (size_t p = 0; p < peer_ranks.size() && p < kBusMaxPeers; ++p)
+        std::fprintf(gen_dump_file, " %llu", static_cast<unsigned long long>(g.claim[p]));
+      std::fputc('\n', gen_dump_file);
+    }
+    std::fflush(gen_dump_file);
+    gen_dump.clear();
   }
 
   bool graph_pass() {
@@ -1884,6 +1913,51 @@ struct CollectiveBus::Impl {
       const uint8_t* src_row = stage_buf(0, static_cast<int>((gen - 1) % Impl::kStageRing));
       const uint32_t chunks = bus_write_chunks(elems);
       const int lanes = static_cast<int>(lane_count());
+      if (flag_transport()) {
+        // The flag transport: each lane's run in parts, every part a WRITE
+        // with its arrival flag chained behind it (bus_types.hpp). The posts
+        // go part by part across the peers and lanes, so every queue pair
+        // has its first part on the wire before any gets its second. Two
+        // work requests a part, the flag last: the sixteenth of a lane's
+        // requests is always a flag, and that one is signaled.
+        const uint32_t run = (chunks + static_cast<uint32_t>(lanes) - 1) / static_cast<uint32_t>(lanes);
+        const uint32_t part_chunks = bus_flag_part_chunks(run);
+        const uint32_t parts = (run + part_chunks - 1) / part_chunks;
+        for (uint32_t s = 0; s < parts; ++s) {
+          for (size_t p = 0; p < peer_ranks.size(); ++p) {
+            for (int l = 0; l < lanes; ++l) {
+              uint32_t run_begin = 0, run_end = 0;
+              bus_write_lane_run(chunks, lanes, l, &run_begin, &run_end);
+              const uint32_t part_begin = run_begin + s * part_chunks;
+              if (part_begin >= run_end) continue;
+              const uint32_t part_end = std::min(run_end, part_begin + part_chunks);
+              LaneState& lane = peers[p][static_cast<size_t>(l)];
+              const size_t off = static_cast<size_t>(part_begin) * kBusWriteChunkBytes;
+              const uint32_t part_bytes =
+                  static_cast<uint32_t>(static_cast<size_t>(part_end - part_begin) * kBusWriteChunkBytes);
+              const bool signaled = ((lane.write_posts + 1) % 16) == 15;
+              std::string error;
+              if (!lane.lane->post_write_flagged(
+                      BusPool::kLatency, src_row + off, lane.stage_lkey, part_bytes,
+                      lane.lane->layout().write_row_remote_addr(lane.peer_endpoint.slab_base, row) + off,
+                      static_cast<uint32_t>(gen),
+                      lane.lane->layout().write_flag_remote_addr(lane.peer_endpoint.slab_base, row, s),
+                      lane.peer_endpoint.rkey, signaled, &error)) {
+                fail_lane(lane, error);
+                graph_fail("graph row write failed: " + error);
+                return true;
+              }
+              lane.write_posts += 2;
+              lane.last_progress = Clock::now();
+              ++lane.stats.posts;
+              lane.stats.bytes_sent += part_bytes;
+            }
+          }
+        }
+        graph.flight.posted_bits = all_peers_mask();
+        graph.flight.progressed_at = Clock::now();
+        worked = true;
+      }
       for (size_t p = 0; p < peer_ranks.size(); ++p) {
         if ((graph.flight.posted_bits >> p) & 1) continue;
         // The row's chunks in contiguous runs, one per lane (bus_types.hpp,
@@ -2116,6 +2190,7 @@ struct CollectiveBus::Impl {
         t.max_skew_us, t.max_total_us, t.max_total_gen,
         static_cast<double>(t.passes) / n,
         t.n > 1 ? t.compute_us / static_cast<double>(t.n - 1) : 0.0);
+    flush_gen_dump();
     t = GraphState::Timeline{};
   }
   uint64_t all_peers_mask() const {
@@ -3512,9 +3587,6 @@ struct CollectiveBus::Impl {
   }
 };
 
-// The buses alive in this process (allreduce_record's release rule).
-static std::atomic<int> g_live_buses{0};
-
 CollectiveBus::CollectiveBus(BusOptions options)
     : impl_(std::make_unique<Impl>()), options_(std::move(options)) {
   impl_->opt = options_;
@@ -3791,7 +3863,10 @@ bool CollectiveBus::start(std::string* error) {
     // and a synchronous memset here is a device-wide barrier against a
     // peer bus's spinning kernels (the loopback worlds).
     const cudaError_t scratch_err = cudaMalloc(
-        reinterpret_cast<void**>(&impl.bulk_scratch), sizeof(BusBulkScratch));
+        reinterpret_cast<void**>(&impl.bulk_scratch), Impl::bulk_records_bytes() + impl.bulk_own_bytes());
+    if (scratch_err == cudaSuccess && impl.bulk_scratch != nullptr)
+      impl.bulk_own = reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(impl.bulk_scratch) +
+                                                  Impl::bulk_records_bytes());
     if (scratch_err != cudaSuccess || impl.bulk_scratch == nullptr) {
       cudaFreeHost(impl.strm.cells);
       impl.strm.cells = nullptr;
@@ -4216,6 +4291,36 @@ uint64_t CollectiveBus::allreduce(const void* device_src, void* device_dst,
 
 uint64_t CollectiveBus::allreduce_bulk(const void* device_src, void* device_dst,
                                       size_t bf16_elems, std::string* error) {
+  return submit_bulk(device_src, device_dst, bf16_elems, options_.bulk_slot_bytes / 2, false, error);
+}
+
+uint64_t CollectiveBus::reduce_scatter_bulk(const void* device_src, void* device_dst, size_t bf16_elems,
+                                            size_t stripe_elems, std::string* error) {
+  if (stripe_elems * 2 < kBusMinStripeBytes || (stripe_elems * 2) % 64 != 0 ||
+      stripe_elems * 2 > options_.bulk_slot_bytes) {
+    *error = "a reduce-scatter stripe is a multiple of 64 bytes, at least 4 KiB and at most a bulk slot";
+    return 0;
+  }
+  return submit_bulk(device_src, device_dst, bf16_elems, stripe_elems, true, error);
+}
+
+int CollectiveBus::bulk_stripe_owner(size_t stripe, size_t stripes) const {
+  if (impl_->world1) return options_.my_rank;
+  const size_t seg_stripes = impl_->bulk_seg_stripes();
+  const size_t seg_first = stripe / seg_stripes * seg_stripes;
+  const size_t count = std::min(seg_stripes, stripes - seg_first);
+  const size_t world = static_cast<size_t>(options_.world_size);
+  const size_t per = count / world, rem = count % world;
+  size_t base = 0;
+  for (size_t r = 0; r < world; ++r) {
+    base += per + (r < rem ? 1 : 0);
+    if (stripe - seg_first < base) return static_cast<int>(r);
+  }
+  return options_.world_size - 1;
+}
+
+uint64_t CollectiveBus::submit_bulk(const void* device_src, void* device_dst, size_t bf16_elems,
+                                    size_t stripe_elems, bool rs_only, std::string* error) {
   if (impl_->world1) {
     Impl& w = *impl_;
     std::lock_guard<std::mutex> lock(w.w1_mu);
@@ -4279,9 +4384,6 @@ uint64_t CollectiveBus::allreduce_bulk(const void* device_src, void* device_dst,
   // Geometry: the bulk-slot grid and segments of at most bulk_slots x
   // lanes stripes (every posting wave then fits the pool depths by
   // construction); the shards are split per segment in the engine's plan.
-  const size_t stripe_elems = options_.lat_slot_bytes == 0
-                                  ? 0
-                                  : options_.bulk_slot_bytes / 2;
   const uint32_t C = static_cast<uint32_t>(
       (bf16_elems + stripe_elems - 1) / stripe_elems);
   const uint32_t seg_stripes = impl.bulk_seg_stripes();
@@ -4298,6 +4400,8 @@ uint64_t CollectiveBus::allreduce_bulk(const void* device_src, void* device_dst,
   req->bulk_stripes = C;
   req->bulk_seg_stripes = seg_stripes;
   req->bulk_seg_count = seg_count;
+  req->bulk_stripe_bytes = static_cast<uint32_t>(stripe_elems * 2);
+  req->bulk_rs_only = rs_only;
   req->submitted = Clock::now();
   {
     std::lock_guard<std::mutex> lock(impl.registry_mu);
@@ -4454,7 +4558,12 @@ uint64_t CollectiveBus::allreduce_stream(cudaStream_t stream, const void* device
   v.stage_ring = Impl::kStageRing;
   v.stage_row_bytes = static_cast<uint32_t>(impl.stage_pitch());
   const cudaError_t launch =
-      impl.write_transport()
+      impl.flag_transport()
+          ? launch_bus_allreduce_flag(
+                v, options_.my_rank, static_cast<const __nv_bfloat16*>(device_src),
+                static_cast<__nv_bfloat16*>(device_dst), static_cast<uint32_t>(bf16_elems), cell,
+                impl.write_recs_of_stream(cell_idx), impl.strm.deadline_cycles, stream)
+      : impl.write_transport()
           ? launch_bus_allreduce_write(
                 v, options_.my_rank, static_cast<const __nv_bfloat16*>(device_src),
                 static_cast<__nv_bfloat16*>(device_dst), static_cast<uint32_t>(bf16_elems), cell,
@@ -4960,7 +5069,14 @@ bool CollectiveBus::allreduce_record(cudaStream_t capture_stream,
       release_dependents && g_live_buses.load(std::memory_order_relaxed) == 1 ? 1 : 0;
 
   const cudaError_t launch =
-      impl.write_transport()
+      impl.flag_transport()
+          ? launch_bus_allreduce_flag(
+                v, options_.my_rank, static_cast<const __nv_bfloat16*>(device_src),
+                static_cast<__nv_bfloat16*>(device_dst), static_cast<uint32_t>(bf16_elems),
+                &impl.graph_variant_cells(variant)[shape.gens],
+                impl.write_recs_of(variant, shape.gens), impl.graph.deadline_cycles,
+                capture_stream)
+      : impl.write_transport()
           ? launch_bus_allreduce_write(
                 v, options_.my_rank, static_cast<const __nv_bfloat16*>(device_src),
                 static_cast<__nv_bfloat16*>(device_dst), static_cast<uint32_t>(bf16_elems),

@@ -37,7 +37,9 @@ struct DFlash2TargetShape {
 };
 
 struct DFlash2Config {
-  enum class Backbone { Qwen3, MiniMaxM3, Inkling2 };
+  // DSparkQwen3: a DSpark draft on plain Qwen3 layers (Amazon's Ergo draft):
+  // no convolutions, the Markov and confidence heads of the MiniMax backbone.
+  enum class Backbone { Qwen3, MiniMaxM3, Inkling2, DSparkQwen3 };
   Backbone backbone = Backbone::Qwen3;
   int rotary_dim = 128;
   float swiglu_alpha = 1.702f, swiglu_limit = 7.0f;

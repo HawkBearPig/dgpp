@@ -69,6 +69,10 @@ struct DFlash2Host {
   std::function<Plane(int l)> plane = nullptr;
   std::function<int64_t(int req)> session_position = nullptr;  // the committed end (-1: closed)
   const uint16_t* embed = nullptr;                 // the target's embedding table
+  // A target without a whole bf16 table (Ergo: fp32, vocabulary-sharded
+  // across the ranks): the block's rows from its tokens, bf16 [rows, hidden]
+  // into `out`. `capture`: a recorded pass. When set, `embed` goes unread.
+  std::function<void(const int64_t* d_tokens, uint16_t* out, int rows, bool capture)> embed_rows = nullptr;
   // A target that normalizes its embeddings before the first layer (Inkling
   // 2): the weight [hidden] and epsilon of that norm. A DFlash2 block's rows
   // are the target's input rows, so they take the same norm. Null: the table's
@@ -226,16 +230,17 @@ class DFlash2Drafter {
   void block_layers(int slots, const int* reqs, bool capture);
   void minimax_block_layers(int slots, const int* reqs, bool capture);
   void inkling2_block_layers(int slots, const int* reqs, bool capture);
+  void dspark_qwen3_block_layers(int slots, const int* reqs, bool capture);
   void inkling2_store_features(int T, const int32_t* d_req, const int64_t* d_pos);
   void inkling2_select(int slots, const int* reqs, bool capture);
   // The stacked blocks' input rows from df_tokens_ into df_resid_.
-  void embed_block(int rows);
+  void embed_block(int rows, bool capture);
   // The mask rows' head rows and top-K per slot (world > 1: this rank's
   // slice lists staged, folded and merged into the global top-K), the
   // hidden projection and the selector walk into df_tok_ (D per slot).
   void block_select(int slots, const int* reqs, bool capture);
   void gather_candidates(int rows, int32_t* ids, float* scores, bool capture);
-  void minimax_select(int slots, const int* reqs, bool capture);
+  void markov_select(int slots, const int* reqs, bool capture);
 
   DFlash2Host h_{};
   Observer observer_;

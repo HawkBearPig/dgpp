@@ -1,0 +1,165 @@
+#include "models/ergo/dspark.hpp"
+
+#include <algorithm>
+#include <cstring>
+#include <filesystem>
+#include <memory>
+#include <stdexcept>
+#include <unordered_map>
+#include <unordered_set>
+
+#include "common/cuda_check.hpp"
+#include "common/dtypes.hpp"
+#include "loaders/safetensors.hpp"
+
+namespace dgpp {
+namespace {
+
+using Tensors = std::unordered_map<std::string, const TensorInfo*>;
+
+// One walk over the tensors in three modes: sizes alone, the host staging
+// copy, the device pointers.
+struct Layout {
+  Layout(const Tensors* t = nullptr, uint8_t* h = nullptr, uint8_t* d = nullptr) : tensors(t), host(h), device(d) {}
+  const Tensors* tensors = nullptr;
+  uint8_t* host = nullptr;
+  uint8_t* device = nullptr;
+  size_t bytes = 0;
+  std::unordered_set<std::string> used;
+
+  size_t alloc(size_t n) {
+    const size_t at = bytes;
+    bytes += (n + 255) & ~size_t{255};
+    return at;
+  }
+  template <class T>
+  const T* ptr(size_t at) const {
+    return device ? reinterpret_cast<const T*>(device + at) : nullptr;
+  }
+  const TensorInfo* need(const std::string& name, const std::vector<int64_t>& shape) {
+    used.insert(name);
+    if (!tensors) return nullptr;
+    const auto it = tensors->find(name);
+    if (it == tensors->end()) throw std::invalid_argument("Ergo DSpark: missing tensor " + name);
+    if (it->second->dtype != DType::BF16 || it->second->shape != shape)
+      throw std::invalid_argument("Ergo DSpark: tensor dtype or shape: " + name);
+    return it->second;
+  }
+  // rows [row0, row0 + nrow) x columns [col0, col0 + ncol) of a bf16 matrix.
+  void slice(const std::string& name, int rows, int cols, int row0, int nrow, int col0, int ncol, size_t dst) {
+    const auto* t = need(name, {rows, cols});
+    if (!host) return;
+    const auto* src = static_cast<const uint8_t*>(t->data);
+    for (int r = 0; r < nrow; ++r)
+      std::memcpy(host + dst + static_cast<size_t>(r) * ncol * 2,
+                  src + (static_cast<size_t>(r + row0) * cols + col0) * 2, static_cast<size_t>(ncol) * 2);
+  }
+  const uint16_t* matrix(const std::string& name, int rows, int cols, int row0, int nrow, int col0, int ncol) {
+    const size_t at = alloc(static_cast<size_t>(nrow) * ncol * 2);
+    slice(name, rows, cols, row0, nrow, col0, ncol, at);
+    return ptr<uint16_t>(at);
+  }
+  const uint16_t* whole(const std::string& name, const std::vector<int64_t>& shape) {
+    size_t elems = 1;
+    for (auto d : shape) elems *= static_cast<size_t>(d);
+    const size_t at = alloc(elems * 2);
+    const auto* t = need(name, shape);
+    if (host) std::memcpy(host + at, t->data, elems * 2);
+    return ptr<uint16_t>(at);
+  }
+  const float* fp32(const std::string& name, const std::vector<int64_t>& shape) {
+    size_t elems = 1;
+    for (auto d : shape) elems *= static_cast<size_t>(d);
+    const size_t at = alloc(elems * 4);
+    const auto* t = need(name, shape);
+    if (host) {
+      const auto* src = static_cast<const uint16_t*>(t->data);
+      auto* out = reinterpret_cast<float*>(host + at);
+      for (size_t i = 0; i < elems; ++i) out[i] = bf16_bits_to_float(src[i]);
+    }
+    return ptr<float>(at);
+  }
+
+  void build(const DFlash2Config& c, int rank, int world, DFlash2Weights& w) {
+    if (c.backbone != DFlash2Config::Backbone::DSparkQwen3 || !c.tp_divisible(world) || rank < 0 || rank >= world)
+      throw std::invalid_argument("Ergo DSpark: the draft's heads and MLP rows must divide across the world");
+    const int H = c.hidden_size, Q = c.local_q_row(world), K = c.local_kv_row(world);
+    const int I = c.local_intermediate(world), HD = c.head_dim;
+    w.layers.resize(static_cast<size_t>(c.num_hidden_layers));
+    for (int l = 0; l < c.num_hidden_layers; ++l) {
+      auto& x = w.layers[static_cast<size_t>(l)];
+      const std::string p = "layers." + std::to_string(l) + ".";
+      x.input_norm = whole(p + "input_layernorm.weight", {H});
+      x.post_norm = whole(p + "post_attention_layernorm.weight", {H});
+      x.q_norm = whole(p + "self_attn.q_norm.weight", {HD});
+      x.k_norm = whole(p + "self_attn.k_norm.weight", {HD});
+      // q | k | v rows stacked: one product a layer.
+      const size_t qkv = alloc(static_cast<size_t>(Q + 2 * K) * H * 2);
+      slice(p + "self_attn.q_proj.weight", c.q_row(), H, rank * Q, Q, 0, H, qkv);
+      slice(p + "self_attn.k_proj.weight", c.kv_row(), H, rank * K, K, 0, H, qkv + static_cast<size_t>(Q) * H * 2);
+      slice(p + "self_attn.v_proj.weight", c.kv_row(), H, rank * K, K, 0, H,
+            qkv + static_cast<size_t>(Q + K) * H * 2);
+      x.qkv = ptr<uint16_t>(qkv);
+      x.kv_rows = device ? x.qkv + static_cast<size_t>(Q) * H : nullptr;
+      x.o = matrix(p + "self_attn.o_proj.weight", H, c.q_row(), 0, H, rank * Q, Q);
+      x.gate = matrix(p + "mlp.gate_proj.weight", c.intermediate_size, H, rank * I, I, 0, H);
+      x.up = matrix(p + "mlp.up_proj.weight", c.intermediate_size, H, rank * I, I, 0, H);
+      x.down = matrix(p + "mlp.down_proj.weight", H, c.intermediate_size, 0, H, rank * I, I);
+    }
+    const int nt = static_cast<int>(c.target_layer_ids.size());
+    const size_t fc = alloc(static_cast<size_t>(nt) * H * H * 2);
+    for (int i = 0; i < nt; ++i) slice("fc.weight", H, nt * H, 0, H, i * H, H, fc + static_cast<size_t>(i) * H * H * 2);
+    w.fc = ptr<uint16_t>(fc);
+    w.hidden_norm = whole("hidden_norm.weight", {H});
+    w.norm = whole("norm.weight", {H});
+    w.pred_codebook = whole("markov_head.markov_w1.weight", {c.vocab_size, c.selector_rank});
+    w.succ_codebook = whole("markov_head.markov_w2.weight", {c.vocab_size, c.selector_rank});
+    w.confidence_weight = fp32("confidence_head.proj.weight", {1, H + c.selector_rank});
+    w.confidence_bias = fp32("confidence_head.proj.bias", {1});
+    if (tensors)
+      for (const auto& [name, info] : *tensors)
+        if (!used.contains(name)) throw std::invalid_argument("Ergo DSpark: unexpected tensor " + name);
+  }
+};
+
+}  // namespace
+
+size_t ergo_dspark_weights_bytes(const DFlash2Config& c, int world) {
+  Layout plan;
+  DFlash2Weights views;
+  plan.build(c, 0, world, views);
+  return plan.bytes;
+}
+
+DFlash2Weights load_ergo_dspark(const DFlash2Config& c, const std::string& dir, cudaStream_t stream, int rank,
+                                int world) {
+  std::vector<std::filesystem::path> paths;
+  for (const auto& entry : std::filesystem::directory_iterator(dir))
+    if (entry.path().extension() == ".safetensors") paths.push_back(entry.path());
+  std::sort(paths.begin(), paths.end());
+  if (paths.empty()) throw std::invalid_argument("Ergo DSpark: no safetensors file in " + dir);
+  std::vector<std::unique_ptr<SafetensorsFile>> files;
+  Tensors tensors;
+  for (const auto& path : paths) {
+    files.push_back(SafetensorsFile::open(path.string()));
+    files.back()->for_each([&](const TensorInfo& t) {
+      if (!tensors.emplace(t.name, &t).second) throw std::invalid_argument("Ergo DSpark: duplicate tensor " + t.name);
+    });
+  }
+  Layout preflight{&tensors};
+  DFlash2Weights w;
+  preflight.build(c, rank, world, w);  // every name, dtype and shape before any allocation
+  std::vector<uint8_t> staging(preflight.bytes);
+  Layout copy{&tensors, staging.data()};
+  copy.build(c, rank, world, w);
+  w.bytes = preflight.bytes;
+  DGPP_CUDA_OK(cudaMalloc(&w.arena, w.bytes));
+  Layout bind{nullptr, nullptr, static_cast<uint8_t*>(w.arena)};
+  bind.build(c, rank, world, w);
+  DGPP_CUDA_OK(cudaMemcpyAsync(w.arena, staging.data(), w.bytes, cudaMemcpyHostToDevice, stream));
+  DGPP_CUDA_OK(cudaStreamSynchronize(stream));
+  for (auto& f : files) f->close_mapping(true);
+  return w;
+}
+
+}  // namespace dgpp

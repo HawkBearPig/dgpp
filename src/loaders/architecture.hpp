@@ -24,6 +24,7 @@ enum class ModelArchitecture : int {
   Flint,  // FlintForCausalLM / flint (RecursiveSI/flint, the HawkBearPig mixed export, 2026-10-22)
   MinimaxM3,  // MiniMaxM3SparseForConditionalGeneration / minimax_m3_vl
   Inkling2Loop,  // Inkling2LoopForConditionalGeneration / inkling2_loop (Inkling 2 Mini, docs/inkling2_mini_plan.md)
+  Ergo,  // ErgoForCausalLM / ergo (Amazon Ergo, the EXL3 trellis packs, docs/ergo_plan.md)
 };
 
 constexpr const char* model_architecture_name(ModelArchitecture a) {
@@ -42,6 +43,8 @@ constexpr const char* model_architecture_name(ModelArchitecture a) {
       return "minimax_m3";
     case ModelArchitecture::Inkling2Loop:
       return "inkling2_loop";
+    case ModelArchitecture::Ergo:
+      return "ergo";
   }
   return "glm5";
 }

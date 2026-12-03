@@ -101,6 +101,8 @@
 #include "models/glm4/config.hpp"
 #include "models/glm4/forward.hpp"
 #include "models/glm_dsa/config.hpp"
+#include "models/ergo/config.hpp"
+#include "models/ergo/forward.hpp"
 #include "models/glm_dsa/model.hpp"
 #include "models/mimo/config.hpp"
 #include "models/mimo/forward.hpp"
@@ -232,20 +234,21 @@ struct PinnedWords {
 // larger of the device's free memory and the host's MemAvailable (the
 // GB10's unified pool is the host's memory; the page cache is reclaimable),
 // as the loader's own resident-footprint check measures.
-// 5 GiB since 2026-09-12: the growth after this check was measured on the
-// full GLM-5.3 at world 4 (node used memory minus the idle baseline minus
-// the plan, sampled at 2 s on all four ranks through the boot, a 32K
-// prefill and four live requests): a flat 5.5–6.0 GiB, of which ~1 GiB was
-// the process before the check (already outside the budget) and 2.2 GiB
-// the loader's pinned staging mirror, now a plan item that the resident
-// families free before their caches are allocated. The residual — cuBLAS
-// handles, the CUDA runtime's shared mappings, the service's tables — is
-// 2.4–2.8 GiB and does not move with the context or the load. 4 GiB
-// (2026-09-13, after a one-hour soak at the widest bf16 shape with the node
-// probes quiet) keeps 1.2–1.8 of margin over it; an overshoot here hangs the
-// fabric rather than erroring, so the head node must not run builds beside
-// a serving world at this margin.
-constexpr size_t kMemoryHeadroomBytes = size_t{4} << 30;
+// The reserve covers what a serving process holds beyond its plan: the
+// CUDA runtime's own mappings, the driver's bookkeeping for the device
+// memory, the bus's pinned slabs, the kernel's slab growth and the
+// service's tables. That amount does not move with the context or the
+// load. Measured as node used memory minus the idle baseline minus the
+// plan, it is 2.4 to 2.8 GiB on the families that load cuBLAS (the full
+// GLM-5.3 at world 4 through a boot, a 32K prefill and four live requests)
+// and 2.3 GiB on Ergo at world 4 with its full 262,144-token pool and four
+// live requests, where the plan itself was within 0.1 GiB of the device
+// memory the process held. The loader's pinned staging mirror is a plan
+// item that the resident families free before their caches are allocated,
+// so a load does not peak above the steady state. 3 GiB leaves 0.2 to 0.7
+// GiB over the measured amount. An overshoot hangs the fabric rather than
+// erroring, so the head node must not run builds beside a serving world.
+constexpr size_t kMemoryHeadroomBytes = size_t{3} << 30;
 
 std::string gib(double bytes) {
   return std::format("{:.2f} GiB", bytes / (1024.0 * 1024.0 * 1024.0));
@@ -1169,6 +1172,92 @@ struct FlintFamily final : ServeFamily {
   }
 };
 
+// Amazon Ergo in the EXL3 trellis packs (docs/ergo_plan.md): the fp32
+// residual walk with paged K/V on the full layers and rings on the sliding
+// ones. No draft block yet.
+struct ErgoFamily final : ServeFamily {
+  dgpp::ErgoConfig cfg;
+  std::string ckpt;
+  std::unique_ptr<dgpp::ErgoModel> model;
+  ErgoFamily(const std::string& checkpoint, dgpp::LatentFormat fmt)
+      : cfg(dgpp::ErgoConfig::from_checkpoint_dir(checkpoint)), ckpt(checkpoint) {
+    if (fmt != dgpp::LatentFormat::kBf16)
+      throw std::invalid_argument(std::string("engine.kv_dtype ") + dgpp::latent_format_name(fmt) +
+                                  " is not implemented for the Ergo K/V cache (bf16)");
+  }
+  const char* name() const override { return "ergo"; }
+  int64_t vocab_size() const override { return cfg.vocab_size; }
+  const std::vector<int64_t>& eos_token_ids() const override { return cfg.eos_token_ids; }
+  int64_t position_limit() const override { return cfg.max_position_embeddings; }
+  int64_t block_tokens() const override { return dgpp::ErgoModel::kv_block_tokens_static(); }
+  int prefill_chunk_tokens() const override { return dgpp::ErgoModel::prefill_chunk_tokens(); }
+  std::string pool_check(int64_t) const override { return ""; }
+  const char* kv_format_name() const override { return dgpp::latent_format_name(dgpp::LatentFormat::kBf16); }
+  int decode_rows_cap() const override { return dgpp::ErgoModel::decode_rows_cap(); }
+  // The widest fold the decode graph records: every route's row of a MoE
+  // layer, [rows x (top_k + 1), hidden].
+  size_t lat_slot_bytes(int decode_rows) const override {
+    return static_cast<size_t>(decode_rows) * static_cast<size_t>(cfg.num_experts_per_tok + 1) *
+           static_cast<size_t>(cfg.hidden_size) * 2;
+  }
+  // Amazon's DSpark draft is a checkpoint of its own: engine.dflash_model.
+  std::string draft;
+  void set_draft_model(const std::string& dir, bool weights_fp8) override {
+    if (weights_fp8) throw std::invalid_argument("engine.dflash_weights fp8: the Ergo draft runs its bf16 weights");
+    draft = dir;
+  }
+  bool block_draft_graph_ok() const override { return true; }
+  static void refuse_mtp(bool mtp) {
+    if (mtp)
+      throw std::invalid_argument("engine.mtp: the Ergo family has no MTP block (set \"mtp\": false; its draft is engine.dflash_model)");
+  }
+  dgpp::MemoryPlan plan(int forward_rows, int64_t context, int rank, int world_, bool fabric, int slots,
+                        bool mtp, int decode_rows) const override {
+    refuse_mtp(mtp);
+    return dgpp::ErgoModel::plan_memory(
+        cfg, forward_rows, context, fabric ? rank : 0, fabric ? world_ : 1,
+        fabric ? dgpp::ErgoResidency::Resident : dgpp::ErgoResidency::Streaming, slots, /*mtp=*/false,
+        decode_rows, /*serving_logits=*/true, draft);
+  }
+  size_t snapshot_bytes(int world_, bool mtp) const override {
+    refuse_mtp(mtp);
+    return dgpp::ErgoModel::session_snapshot_bytes(cfg, world_, false);
+  }
+  size_t cache_block_bytes(int world_, bool mtp) const override {
+    refuse_mtp(mtp);
+    return dgpp::ErgoModel::kv_block_bytes_static(cfg, 0, world_, draft);
+  }
+  void build_model(dgpp::BoundaryReducer* reducer, int rank, int world_, bool fabric, int forward_rows,
+                   int64_t pool_tokens, int slots, bool mtp, int decode_rows) override {
+    refuse_mtp(mtp);
+    dgpp::ErgoLayerStream::set_resident_image_dir(dgpp::GlmLayerStream::resident_image_dir());
+    model = std::make_unique<dgpp::ErgoModel>(
+        cfg, ckpt, forward_rows, pool_tokens,
+        fabric ? dgpp::ErgoResidency::Resident : dgpp::ErgoResidency::Streaming, reducer, fabric ? rank : 0,
+        fabric ? world_ : 1, slots, /*mtp=*/false, decode_rows, /*serving_logits=*/true, draft);
+  }
+  void destroy_model() override { model.reset(); }
+  size_t model_snapshot_bytes() const override { return model ? model->session_snapshot_bytes() : 0; }
+  std::unique_ptr<ServeGraphEngine> make_graph_engine(dgpp::net::CollectiveBus* bus, int rank,
+                                                      int world_, uint16_t* pick_scratch,
+                                                      int batch_min_live, uint16_t* prefix_scratch,
+                                                      uint16_t* gather_scratch, int candidates,
+                                                      const dgpp::text::GrammarVocab* grammar,
+                                                      int prefix_slots, int mtp_depth,
+                                                      bool compact_batches, int lookup_tail = 0) override {
+    return std::make_unique<ServeGraphEngineOf<dgpp::ErgoModel>>(
+        model.get(), bus, rank, world_, pick_scratch, cfg.vocab_size, /*pick_timeout_ms=*/60000,
+        batch_min_live, prefix_scratch, gather_scratch, candidates, grammar, prefix_slots,
+        mtp_depth, compact_batches, lookup_tail);
+  }
+  std::unique_ptr<dgpp::sched::SchedulerEngine> make_eager_engine(
+      int slots, dgpp::DecodePick pick, dgpp::DecodeSample sample, const dgpp::text::GrammarVocab* grammar,
+      int prefix_slots) override {
+    return std::make_unique<dgpp::EagerEngineAdapter<dgpp::ErgoModel>>(
+        model.get(), slots, std::move(pick), std::move(sample), grammar, prefix_slots);
+  }
+};
+
 // Inkling 2 (docs/inkling2_mini_plan.md): the looped model. A token passes
 // every visit of the layer stack, each with its own K/V plane and
 // convolution state. engine.activations picks the experts' input recipe.
@@ -1504,6 +1593,7 @@ std::unique_ptr<ServeFamily> make_family(const std::string& ckpt, int world,
   if (arch == dgpp::ModelArchitecture::MimoV2) return std::make_unique<MimoFamily>(ckpt, kv_format);
   if (arch == dgpp::ModelArchitecture::Dory) return std::make_unique<DoryFamily>(ckpt, world);
   if (arch == dgpp::ModelArchitecture::Flint) return std::make_unique<FlintFamily>(ckpt, kv_format);
+  if (arch == dgpp::ModelArchitecture::Ergo) return std::make_unique<ErgoFamily>(ckpt, kv_format);
   if (arch == dgpp::ModelArchitecture::MinimaxM3)
     return std::make_unique<MinimaxFamily>(ckpt, kv_format, activations == "native");
   if (arch == dgpp::ModelArchitecture::Inkling2Loop)
@@ -2094,7 +2184,7 @@ int main(int argc, char** argv) {
   bool decode_pdl = true;              // the decode graph's kernel edges programmatic (engine/graph_pdl.hpp)
   std::string prefill_window = "flash";  // the DeepSeek-V4.1 prefill's window attention: flash | scalar
   std::string decode_window = "flash";   // the DeepSeek-V4.1 decode's window attention: flash | scalar
-  std::string collective_transport = "write";  // the latency collectives' transport: write | send
+  std::string collective_transport = "write";  // the latency collectives' transport: write | flag | send
   // The opt-in YaRN rope ramp (engine.rope_scaling): absent = the plain
   // table, the default and the behaviour every earlier build had.
   std::optional<dgpp::RopeScaling> rope_scaling;
@@ -4137,9 +4227,9 @@ int main(int argc, char** argv) {
         bus_options.graph_nodes_per_variant += adapter_graph_nodes;
         if (bulk_pace_gbps >= 0) bus_options.bulk_pace_gbps = bulk_pace_gbps;
         if (bulk_inflight >= 0) bus_options.bulk_inflight_per_lane = bulk_inflight;
-        bus_options.latency_transport = collective_transport == "write"
-                                            ? dgpp::net::BusLatencyTransport::kWrite
-                                            : dgpp::net::BusLatencyTransport::kSend;
+        bus_options.latency_transport = collective_transport == "write"  ? dgpp::net::BusLatencyTransport::kWrite
+                                        : collective_transport == "flag" ? dgpp::net::BusLatencyTransport::kFlag
+                                                                         : dgpp::net::BusLatencyTransport::kSend;
         bus = std::make_unique<dgpp::net::CollectiveBus>(bus_options);
         std::string err;
         if (!bus->start(&err))

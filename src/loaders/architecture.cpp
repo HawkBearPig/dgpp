@@ -64,10 +64,13 @@ ModelArchitecture detect_architecture(const minijson::Value& root) {
   // are another architecture.
   if (arch.rfind("Inkling2Loop", 0) == 0 || (arch.empty() && type == "inkling2_loop"))
     return ModelArchitecture::Inkling2Loop;
+  // Amazon Ergo (docs/ergo_plan.md): `ErgoForCausalLM` / `ergo`.
+  if (arch.rfind("ErgoFor", 0) == 0 || (arch.empty() && type == "ergo"))
+    return ModelArchitecture::Ergo;
   throw std::runtime_error(
       "config.json: unsupported architecture '" + arch + "' (model_type '" + type +
       "'); the engine implements Glm5*, Qwen4Exp*, Glm4Moe*, GlmMoeDsa*, DeepseekV41*, "
-      "DeepseekV4*, MiMoV2*, Qwen3_5*, Flint*, MiniMaxM3Sparse*, Inkling2Loop* and Dory*");
+      "DeepseekV4*, MiMoV2*, Qwen3_5*, Flint*, MiniMaxM3Sparse*, Inkling2Loop*, ErgoFor* and Dory*");
 }
 
 ModelArchitecture detect_architecture_file(const std::string& path) {

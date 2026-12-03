@@ -323,13 +323,15 @@ class PortabilityTest(unittest.TestCase):
             "HawkBearPig/flint-FP8-NVFP4": "flint_fp8-nvfp4",
             "MiniMaxAI/MiniMax-M3.1-Flash": "minimax-m3.1-flash_nvfp4-mxfp8",
             "thinkingmachines/Inkling-2-Mini": "inkling-2-mini_nvfp4-mxfp8",
+            "HawkBearPig/Ergo-EXL3-3.25bpw": "ergo_exl3-3.25bpw",
         }
         # Families whose checkpoint ships no draft layer: their templates run
         # plain (the spec keys are refused by name at boot, not merely off) —
         # docs/dory_plan.md D4 for the Dory1.0-4B one, and the families
         # without a draft head (2026-10-22) keep MTP off the same way.
         draftless_models = {"nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-NVFP4",
-                            "HawkBearPig/flint-FP8-NVFP4"}
+                            "HawkBearPig/flint-FP8-NVFP4",
+                            "HawkBearPig/Ergo-EXL3-3.25bpw"}
         values = {**site_env.DEFAULTS, "DGPP_NODES": "head peer1 peer2 peer3", "DGPP_SSH_USER": "ops"}
         templates = list((ROOT / "deploy").glob("*.example.json"))
         self.assertTrue(templates)

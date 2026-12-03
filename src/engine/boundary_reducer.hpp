@@ -66,6 +66,17 @@ struct BoundaryReducer {
   // nothing (false): the caller drains and calls begin_async().
   virtual bool begin_async_after(uint16_t* /*partial*/, int /*rows*/, int /*hidden*/, void* /*ready*/) { return false; }
 
+  // The reduce-scatter form of a prefill-class fold, for a caller that
+  // finishes its work on each unit where the whole sum is and shares the
+  // smaller result with reduce(): partial[units, unit_elems] ends complete
+  // on the rank that owns a unit and keeps this rank's partial elsewhere.
+  // The wire carries the buffer once, not twice. False: this transport or
+  // shape has no such form and nothing was done (call reduce()). The
+  // producing kernels are quiesced, as for reduce().
+  virtual bool reduce_scatter(uint16_t* /*partial*/, int /*units*/, size_t /*unit_elems*/) { return false; }
+  // Whether this rank owns unit `unit` of `units` after reduce_scatter().
+  virtual bool owns_unit(int /*unit*/, int /*units*/, size_t /*unit_elems*/) const { return true; }
+
   // Measurement interface (2026-09-09, the Qwen plan's Q0): one extra collective
   // of `rows x cols` bf16 over a scratch buffer nobody reads, issued right
   // after a boundary fold — the shape and position of the all-reduce a

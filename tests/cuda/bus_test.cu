@@ -58,7 +58,9 @@ double percentile(std::vector<double> v, double frac) {
 // 2026-10-19 one-sided write ring and the send pairs); the eager and
 // harness scenarios use the send machinery either way.
 BusLatencyTransport g_transport = BusLatencyTransport::kSend;
-const char* transport_name() { return g_transport == BusLatencyTransport::kWrite ? "write" : "send"; }
+const char* transport_name() {
+  return g_transport == BusLatencyTransport::kWrite ? "write" : g_transport == BusLatencyTransport::kFlag ? "flag" : "send";
+}
 
 BusOptions base_options(int rank, uint16_t port) {
   BusOptions o;
@@ -1060,12 +1062,209 @@ int allreduce_bulk_rank_work(CollectiveBus& bus, int world, int my_rank,
       ++failures;
       break;
     }
+
+    // ---- the bulk machine in place, the form the models fold in ----------
+    // A stripe the kernel has to fold a second time (a short last stripe is
+    // read stale through the completion queue) still needs this rank's own
+    // term, which the first fold wrote over.
+    if (cudaMemcpyAsync(dev_dst, dev_src, elems * 2, cudaMemcpyDeviceToDevice, stream) != cudaSuccess ||
+        cudaStreamSynchronize(stream) != cudaSuccess) {
+      DGPP_LOG_ERROR("rank {}: in-place bulk copy failed", my_rank);
+      ++failures;
+      break;
+    }
+    {
+      std::string error;
+      const uint64_t id = bus.allreduce_bulk(dev_dst, dev_dst, elems, &error);
+      const dgpp::net::BusAllReduceResult r =
+          id != 0 ? bus.wait_allreduce(id, 60000) : dgpp::net::BusAllReduceResult{};
+      if (id == 0 || !r.ok) {
+        DGPP_LOG_ERROR("rank {}: in-place bulk collective failed: {}", my_rank, id == 0 ? error : r.error);
+        ++failures;
+        break;
+      }
+    }
+    cudaMemcpyAsync(got.data(), dev_dst, elems * 2, cudaMemcpyDeviceToHost, stream);
+    cudaStreamSynchronize(stream);
+    if (got != bulk_run) {
+      DGPP_LOG_ERROR("rank {} iter {}: the in-place bulk fold differs from the fold into a second buffer", my_rank,
+                     iter);
+      ++failures;
+      break;
+    }
   }
 
   cudaFree(dev_src);
   cudaFree(dev_dst);
   cudaStreamDestroy(stream);
   return failures;
+}
+
+// ---- the reduce-scatter entry ------------------------------------------------
+//
+// reduce_scatter_bulk (collective_bus.hpp) is the bulk fold's first half over
+// stripes of the caller's size. In place, every stripe has to come out
+// complete on the rank bulk_stripe_owner() names, bitwise the canonical
+// chain, and unchanged on every other rank.
+// A rank's device buffer and stream come from the scenario: a rank that owns
+// nothing finishes while the others' kernels still wait, and a cudaFree or
+// a stream create in its worker would wait for the whole device and hold up
+// the other ranks' launches behind it.
+int reduce_scatter_rank_work(CollectiveBus& bus, int world, int my_rank, size_t elems, size_t stripe,
+                             const std::vector<uint16_t>* want, uint16_t* dev, cudaStream_t stream) {
+  std::vector<uint16_t> host_src;
+  fill_rank_bf16(&host_src, elems, my_rank);
+  int failures = 0;
+  std::vector<uint16_t> got(elems, 0);
+  for (int iter = 0; iter < 2 && failures == 0; ++iter) {
+    if (cudaMemcpyAsync(dev, host_src.data(), elems * 2, cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+        cudaStreamSynchronize(stream) != cudaSuccess) {
+      DGPP_LOG_ERROR("rank {}: reduce-scatter H2D failed", my_rank);
+      ++failures;
+      break;
+    }
+    std::string error;
+    const uint64_t id = bus.reduce_scatter_bulk(dev, dev, elems, stripe, &error);
+    if (id == 0) {
+      DGPP_LOG_ERROR("rank {}: reduce_scatter_bulk rejected: {}", my_rank, error);
+      ++failures;
+      break;
+    }
+    const dgpp::net::BusAllReduceResult r = bus.wait_allreduce(id, 60000);
+    if (!r.ok) {
+      DGPP_LOG_ERROR("rank {}: reduce-scatter failed: {}", my_rank, r.error);
+      ++failures;
+      break;
+    }
+    if (cudaMemcpyAsync(got.data(), dev, elems * 2, cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+        cudaStreamSynchronize(stream) != cudaSuccess) {
+      DGPP_LOG_ERROR("rank {}: reduce-scatter D2H failed", my_rank);
+      ++failures;
+      break;
+    }
+    const size_t stripes = (elems + stripe - 1) / stripe;
+    size_t owned = 0, bad_owned = 0, bad_kept = 0;
+    for (size_t s = 0; s < stripes; ++s) {
+      const bool mine = bus.bulk_stripe_owner(s, stripes) == my_rank;
+      owned += mine ? 1 : 0;
+      for (size_t i = s * stripe; i < std::min(elems, (s + 1) * stripe); ++i) {
+        if (mine && got[i] != (*want)[i]) ++bad_owned;
+        if (!mine && got[i] != host_src[i]) ++bad_kept;
+      }
+    }
+    if (bad_owned != 0 || bad_kept != 0) {
+      DGPP_LOG_ERROR("rank {} reduce-scatter iter {}: {} of its {} owned stripes' elements differ from the chain, {} "
+                     "elements of the other stripes changed",
+                     my_rank, iter, bad_owned, owned, bad_kept);
+      // What the first wrong element holds, beside the chain's value and
+      // every rank's term of it: a missing, doubled or foreign term shows.
+      for (size_t i = 0; i < elems; ++i) {
+        const bool mine = bus.bulk_stripe_owner(i / stripe, stripes) == my_rank;
+        if (got[i] == (mine ? (*want)[i] : host_src[i])) continue;
+        std::string terms;
+        for (int r = 0; r < world; ++r) {
+          std::vector<uint16_t> src_r;
+          fill_rank_bf16(&src_r, elems, r);
+          terms += " r" + std::to_string(r) + "=" + std::to_string(dgpp::net::bf16_to_f32(src_r[i]));
+        }
+        DGPP_LOG_ERROR("  element {} (stripe {}, {}): got {} want {};{}", i, i / stripe, mine ? "owned" : "kept",
+                       dgpp::net::bf16_to_f32(got[i]), dgpp::net::bf16_to_f32(mine ? (*want)[i] : host_src[i]), terms);
+        break;
+      }
+      ++failures;
+    }
+  }
+  return failures;
+}
+
+void scenario_reduce_scatter_bulk() {
+  // Stripes of one unit (an Ergo token's nine rows of 8192), a whole slot,
+  // one tile and a few KiB. Counts below a world's ranks (ranks that own
+  // nothing and finish at once), past a segment (16 stripes on two lanes),
+  // and buffers that end in a stripe of a few bytes: such a payload reaches
+  // its receive buffer through the completion queue, the kernel reads it
+  // stale and has to fold that stripe again, in place.
+  struct Case {
+    size_t stripe;
+    size_t elems;
+  };
+  const size_t unit = 9 * 8192, slot = 262144 / 2;
+  const Case cases[] = {{unit, unit},        {unit, 3 * unit},         {unit, 5 * unit},        {unit, 16 * unit},
+                        {unit, 17 * unit},   {unit, 37 * unit + 4096}, {unit, 5 * unit + 8},    {slot, 20 * slot + 6},
+                        {slot, 3 * slot + 6}, {8192, 8192},            {8192, 3 * 8192},        {8192, 98 * 8192},
+                        {2048, 3 * 2048},    {2304, 25 * 2304 - 1152}};
+  int failures = 0;
+  uint64_t refolds = 0;
+  // A stripe below the bus's bound is refused (kBusMinStripeBytes).
+  {
+    std::vector<std::unique_ptr<CollectiveBus>> two = start_world(2, 29912);
+    std::string error;
+    CHECK(!two.empty() && two[0]->reduce_scatter_bulk(nullptr, nullptr, 12, 4, &error) == 0 &&
+              error.find("at least 4 KiB") != std::string::npos,
+          "reduce-scatter: a stripe of a few elements is refused");
+    for (auto& bus : two) bus->quiesce();
+    for (auto& bus : two) bus->stop();
+  }
+  for (const int world : {2, 4}) {
+    const uint16_t port = world == 2 ? 29912 : 29913;
+    for (const Case& cs : cases) {
+      std::vector<std::unique_ptr<CollectiveBus>> world_buses = start_world(world, port);
+      if (world_buses.empty()) {
+        DGPP_LOG_ERROR("reduce-scatter world {} failed to start", world);
+        ++failures;
+        break;
+      }
+      std::vector<std::vector<uint16_t>> all_src(static_cast<size_t>(world));
+      for (int r = 0; r < world; ++r) fill_rank_bf16(&all_src[static_cast<size_t>(r)], cs.elems, r);
+      std::vector<uint16_t> want(cs.elems, 0);
+      for (size_t i = 0; i < cs.elems; ++i) {
+        float acc = 0.0f;
+        for (int r = 0; r < world; ++r) acc += dgpp::net::bf16_to_f32(all_src[static_cast<size_t>(r)][i]);
+        want[i] = dgpp::net::bf16_from_f32_rne(acc);
+      }
+      // Every stripe has exactly one owner, and every rank names the same one.
+      const size_t stripes = (cs.elems + cs.stripe - 1) / cs.stripe;
+      for (size_t s = 0; s < stripes; ++s) {
+        const int owner = world_buses[0]->bulk_stripe_owner(s, stripes);
+        bool agreed = owner >= 0 && owner < world;
+        for (int r = 1; r < world; ++r)
+          agreed = agreed && world_buses[static_cast<size_t>(r)]->bulk_stripe_owner(s, stripes) == owner;
+        if (!agreed) ++failures;
+      }
+      std::vector<uint16_t*> dev(static_cast<size_t>(world), nullptr);
+      std::vector<cudaStream_t> streams(static_cast<size_t>(world), nullptr);
+      bool ready = true;
+      for (int r = 0; r < world; ++r)
+        ready = ready && cudaMalloc(&dev[static_cast<size_t>(r)], cs.elems * 2) == cudaSuccess &&
+                cudaStreamCreateWithFlags(&streams[static_cast<size_t>(r)], cudaStreamNonBlocking) == cudaSuccess;
+      CHECK(ready, "reduce-scatter: device buffers and streams");
+      std::vector<std::thread> workers;
+      std::vector<int> rank_failures(static_cast<size_t>(world), 0);
+      for (int r = 0; r < world && ready; ++r)
+        workers.emplace_back([&, r] {
+          rank_failures[static_cast<size_t>(r)] =
+              reduce_scatter_rank_work(*world_buses[static_cast<size_t>(r)], world, r, cs.elems, cs.stripe, &want,
+                                       dev[static_cast<size_t>(r)], streams[static_cast<size_t>(r)]);
+        });
+      for (auto& t : workers) t.join();
+      for (int r = 0; r < world; ++r) refolds += world_buses[static_cast<size_t>(r)]->stats().bulk_gate_redos;
+      for (int r = 0; r < world; ++r) {
+        cudaFree(dev[static_cast<size_t>(r)]);
+        if (streams[static_cast<size_t>(r)]) cudaStreamDestroy(streams[static_cast<size_t>(r)]);
+      }
+      int world_failures = 0;
+      for (int r = 0; r < world; ++r) world_failures += rank_failures[static_cast<size_t>(r)];
+      CHECK(world_failures == 0, "reduce-scatter world " + std::to_string(world) + " stripe " +
+                                     std::to_string(cs.stripe) + " elems " + std::to_string(cs.elems) + " had " +
+                                     std::to_string(world_failures) + " failures");
+      DGPP_LOG_INFO("reduce-scatter case world={} stripe={} elems={}: {}", world, cs.stripe, cs.elems,
+                    world_failures == 0 ? "clean" : "FAILED");
+      for (auto& bus : world_buses) bus->quiesce();
+      for (auto& bus : world_buses) bus->stop();
+    }
+  }
+  g_failures += failures;
+  DGPP_LOG_INFO("scenario reduce_scatter_bulk: {} ownership failures, {} stripes folded again", failures, refolds);
 }
 
 std::vector<size_t> bulk_case_sizes(bool one_lane) {
@@ -2312,14 +2511,14 @@ int quiet_rounds_world(int world, uint16_t port, int rounds, uint64_t seed, cons
         ++failures;
       }
     }
-    // Flight parks. On the write transport, where the CPU parks, every
+    // Flight parks. On the write and flag transports, where the CPU parks, every
     // engine parked while its generations walked and none turned the parks
     // off. A rank on the decoy is the exception: it has to turn them off
     // once enough of its kernel's stores have landed during its parks.
     // Elsewhere no engine parks in a flight.
     int walked_rounds = 0;
     for (const QuietRound& round : shared.rounds) walked_rounds += round.kind != QuietKind::kEager ? 1 : 0;
-    const bool flight_parks = dgpp::cpu_wait::supported() && g_transport == BusLatencyTransport::kWrite;
+    const bool flight_parks = dgpp::cpu_wait::supported() && g_transport != BusLatencyTransport::kSend;
     uint64_t store_parks = 0, late_wakes = 0, posts = 0, post_wakes = 0;
     for (int r = 0; r < world; ++r) {
       const dgpp::net::BusStats st = buses[static_cast<size_t>(r)]->stats();
@@ -2382,11 +2581,12 @@ int quiet_rounds_world(int world, uint16_t port, int rounds, uint64_t seed, cons
   return failures;
 }
 
-// Both worlds under both latency transports.
+// Both worlds under every latency transport.
 void scenario_quiet_rounds(int rounds, uint64_t seed, const QuietShape& shape = {}) {
   const BusLatencyTransport before = g_transport;
   int failures = 0;
-  for (const BusLatencyTransport transport : {BusLatencyTransport::kSend, BusLatencyTransport::kWrite}) {
+  for (const BusLatencyTransport transport :
+       {BusLatencyTransport::kSend, BusLatencyTransport::kWrite, BusLatencyTransport::kFlag}) {
     g_transport = transport;
     failures += quiet_rounds_world(2, 29861, rounds, seed, shape);
     failures += quiet_rounds_world(4, 29862, rounds, seed + 1, shape);
@@ -2786,13 +2986,18 @@ int main(int argc, char** argv) {
   scenario_graph_snapshot_hash();
   if (const char* f = std::getenv("DGPP_TEST_FILTER"); f && std::string(f) == "graph_snapshot_hash")
     return g_failures == 0 ? 0 : 1;
-  // DGPP_TEST_FILTER=write: the one-sided transport's graph, row and
-  // stream scenarios alone.
-  if (const char* f = std::getenv("DGPP_TEST_FILTER"); f && std::string(f) == "write") {
-    g_transport = BusLatencyTransport::kWrite;
+  // DGPP_TEST_FILTER=write or flag: that one-sided transport's graph, row
+  // and stream scenarios alone.
+  if (const char* f = std::getenv("DGPP_TEST_FILTER");
+      f && (std::string(f) == "write" || std::string(f) == "flag")) {
+    g_transport = std::string(f) == "write" ? BusLatencyTransport::kWrite : BusLatencyTransport::kFlag;
     scenario_allreduce_graph();
     scenario_allreduce_graph_rows();
     scenario_allreduce_stream();
+    return g_failures == 0 ? 0 : 1;
+  }
+  if (const char* f = std::getenv("DGPP_TEST_FILTER"); f && std::string(f) == "reduce_scatter") {
+    scenario_reduce_scatter_bulk();
     return g_failures == 0 ? 0 : 1;
   }
   if (const char* f = std::getenv("DGPP_TEST_FILTER"); f && std::string(f) == "quiet_rounds") {
@@ -2832,13 +3037,16 @@ int main(int argc, char** argv) {
   scenario_allreduce_done_before_posted();
   scenario_allreduce_staged();
   scenario_allreduce_bulk();
+  scenario_reduce_scatter_bulk();
   scenario_allreduce_graph();
   scenario_allreduce_graph_rows();
   scenario_allreduce_stream();
-  g_transport = BusLatencyTransport::kWrite;
-  scenario_allreduce_graph();
-  scenario_allreduce_graph_rows();
-  scenario_allreduce_stream();
+  for (const BusLatencyTransport transport : {BusLatencyTransport::kWrite, BusLatencyTransport::kFlag}) {
+    g_transport = transport;
+    scenario_allreduce_graph();
+    scenario_allreduce_graph_rows();
+    scenario_allreduce_stream();
+  }
   g_transport = BusLatencyTransport::kSend;
   scenario_quiet_rounds(200, 1);
   scenario_flight_park_breaker();

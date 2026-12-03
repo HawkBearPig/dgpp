@@ -1,0 +1,387 @@
+#include "models/ergo/layers.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <stdexcept>
+#include <vector>
+
+#include "common/cuda_check.hpp"
+#include "kernels/ergo.hpp"
+#include "kernels/exl3_gemv.hpp"
+#include "kernels/exl3_moe_rows.hpp"
+#include "kernels/sink_attn.hpp"
+
+namespace dgpp {
+namespace {
+
+constexpr int kQk = kErgoHeadDim;
+
+template <class T>
+T* dev_alloc(size_t n) {
+  T* p = nullptr;
+  DGPP_CUDA_OK(cudaMalloc(&p, std::max<size_t>(n, 1) * sizeof(T)));
+  return p;
+}
+
+int group_slots(int top_k) { return ErgoMoeLayer::kGroupTokens * (top_k + 1); }
+
+}  // namespace
+
+// ---- ErgoAttentionLayer -------------------------------------------------------
+
+int ErgoAttentionLayer::decode_splits(bool sliding) const {
+  if (!sliding) return n_split_;
+  // A sliding row sees at most `window` tokens: ceil(window / tile) tiles.
+  return std::max(1, std::min(n_split_, (window_ + kSinkAttnTile - 1) / kSinkAttnTile));
+}
+
+ErgoAttentionLayer::ErgoAttentionLayer(const ErgoConfig& cfg, int local_heads, int local_kv_heads,
+                                       const ErgoGemmWorkspace& gemm, int max_tokens, int decode_rows,
+                                       int n_split_decode)
+    : hidden_(cfg.hidden_size), lh_(local_heads), lkv_(local_kv_heads), max_tokens_(max_tokens),
+      decode_rows_(decode_rows), n_split_(n_split_decode), window_(cfg.local_attention_window),
+      eps_(cfg.rms_norm_eps), g_(gemm) {
+  if (!g_.ws) throw std::invalid_argument("ErgoAttentionLayer: GEMM workspace required");
+  if (max_tokens_ <= 0 || decode_rows_ < 0 || n_split_ <= 0)
+    throw std::invalid_argument("ErgoAttentionLayer: max_tokens, decode_rows and n_split_decode");
+  if (lh_ <= 0 || lkv_ <= 0 || lh_ % lkv_ != 0)
+    throw std::invalid_argument("ErgoAttentionLayer: query heads must be a multiple of key/value heads");
+  if (cfg.head_dim != kQk || !sink_attn_supported(kQk))
+    throw std::invalid_argument("ErgoAttentionLayer: 128-wide heads (the kernels' shape)");
+  // The reference's scale: head_dim ** -0.5 in double, narrowed to fp32.
+  scale_ = static_cast<float>(std::pow(static_cast<double>(kQk), -0.5));
+  const size_t M = static_cast<size_t>(max_tokens_);
+  const size_t Q = static_cast<size_t>(lh_) * kQk;
+  qkv_cols_ = static_cast<int64_t>(lh_ + 2 * lkv_) * kQk;
+  qkv_ = dev_alloc<float>(M * static_cast<size_t>(qkv_cols_));
+  q_ = dev_alloc<uint16_t>(M * Q);
+  o_ = dev_alloc<uint16_t>(M * Q);
+  part_rows_ = std::max(M, static_cast<size_t>(decode_rows_) * static_cast<size_t>(n_split_));
+  const size_t part = part_rows_ * static_cast<size_t>(lh_);
+  m_ws_ = dev_alloc<float>(part);
+  l_ws_ = dev_alloc<float>(part);
+  c_ws_ = dev_alloc<float>(part * kSinkAttnVDim);
+}
+
+ErgoAttentionLayer::~ErgoAttentionLayer() {
+  cudaFree(qkv_);
+  cudaFree(q_);
+  cudaFree(o_);
+  cudaFree(m_ws_);
+  cudaFree(l_ws_);
+  cudaFree(c_ws_);
+}
+
+size_t ErgoAttentionLayer::scratch_bytes(const ErgoConfig& cfg, int local_heads, int local_kv_heads, int max_tokens,
+                                         int decode_rows, int n_split_decode) {
+  const size_t M = static_cast<size_t>(std::max(max_tokens, 0));
+  const size_t Q = static_cast<size_t>(local_heads) * kQk;
+  const size_t cols = static_cast<size_t>(local_heads + 2 * local_kv_heads) * cfg.head_dim;
+  const size_t part_rows =
+      std::max(M, static_cast<size_t>(std::max(decode_rows, 0)) * static_cast<size_t>(n_split_decode));
+  const size_t part = part_rows * static_cast<size_t>(local_heads);
+  return M * cols * 4 + 2 * M * Q * 2 + part * 4 * 2 + part * kSinkAttnVDim * 4;
+}
+
+void ErgoAttentionLayer::issue(ErgoWindow& w, cudaStream_t stream) {
+  if (w.issued || w.count == 0 || prefetch_ == nullptr || !prefetch_->enabled()) return;
+  w.issued = true;
+  prefetch_->open_window(stream, w.budget, w.rate);
+  for (int i = 0; i < w.count; ++i) prefetch_->add(w.ptr[i], w.bytes[i]);
+}
+
+void ErgoAttentionLayer::enqueue(const ErgoAttnResident& w, const uint16_t* x, int tokens, const ErgoAttnRows& rows,
+                                 const ErgoKvView& cache, const float* rope, uint16_t* out, cudaStream_t stream,
+                                 ErgoAttnWindows* windows) {
+  if (tokens <= 0) return;
+  if (tokens > max_tokens_) throw std::invalid_argument("ErgoAttentionLayer: tokens exceed max_tokens");
+  if (!x || !out || !rows.req_ids || !rows.pos || !cache.k_cache || !cache.v_cache || !cache.block_tables)
+    throw std::invalid_argument("ErgoAttentionLayer: null pointer");
+  if (w.local_heads != lh_ || w.local_kv_heads != lkv_ || cache.kv_heads != lkv_)
+    throw std::invalid_argument("ErgoAttentionLayer: the weights' or the cache's head geometry differs");
+  if (w.sliding && !rope) throw std::invalid_argument("ErgoAttentionLayer: a sliding layer needs the rotary table");
+  if (rows.split(x, tokens, hidden_, out, [&](const uint16_t* input, int n, const ErgoAttnRows& part, uint16_t* output) {
+        const float* part_rope = rope ? rope + static_cast<size_t>(input - x) / hidden_ * kQk : nullptr;
+        enqueue(w, input, n, part, cache, part_rope, output, stream, windows);
+      }))
+    return;
+  const int H = hidden_;
+  const int Q = lh_ * kQk;
+  // A decode walk's window beside the fused projection: the walk read that
+  // matrix ahead under the previous fold, so the projection computes out of
+  // the cache and the memory system is free for the next matrix.
+  if (windows) issue(windows->beside_qkv, stream);
+  launch_exl3_gemm_f32(x, static_cast<size_t>(H), w.qkv, qkv_, tokens, static_cast<int>(qkv_cols_), H,
+                       static_cast<size_t>(qkv_cols_), stream, g_.ws, g_.bytes);
+  if (windows) issue(windows->beside_attention, stream);
+  ErgoQkvFinish fin;
+  fin.qkv = qkv_;
+  fin.qkv_stride = qkv_cols_;
+  fin.q_norm = w.q_norm;
+  fin.k_norm = w.k_norm;
+  fin.rope = w.sliding ? rope : nullptr;
+  fin.eps = eps_;
+  fin.req_ids = rows.req_ids;
+  fin.pos = rows.pos;
+  fin.rows = tokens;
+  fin.local_heads = lh_;
+  fin.kv_heads = lkv_;
+  fin.block_tables = cache.block_tables;
+  fin.blocks_per_request = cache.blocks_per_request;
+  fin.block_tokens = cache.block_tokens;
+  fin.q_out = q_;
+  fin.q_stride = Q;
+  fin.k_cache = cache.k_cache;
+  fin.v_cache = cache.v_cache;
+  ergo_qkv_finish(fin, stream);
+  if (rows.cache_only) return;
+  const int window = w.sliding ? window_ : 0;
+  const int hpk = lh_ / lkv_;
+  if (!rows.decode && kSinkAttnPrefillQueryVecs % hpk == 0) {
+    SinkAttnPrefillArgs a;
+    a.q = q_;
+    a.q_stride = Q;
+    a.k_cache = cache.k_cache;
+    a.v_cache = cache.v_cache;
+    a.req_ids = rows.req_ids;
+    a.pos = rows.pos;
+    a.rows = tokens;
+    a.local_heads = lh_;
+    a.kv_heads = lkv_;
+    a.block_tokens = cache.block_tokens;
+    a.block_tables = cache.block_tables;
+    a.blocks_per_request = cache.blocks_per_request;
+    a.window = window;
+    a.scale = scale_;
+    a.sink = nullptr;
+    a.out = o_;
+    sink_attn_prefill(kQk, a, stream);
+  } else {
+    const int n_split = rows.decode ? decode_splits(w.sliding) : 1;
+    if (static_cast<size_t>(tokens) * static_cast<size_t>(n_split) > part_rows_)
+      throw std::invalid_argument("ErgoAttentionLayer: decode rows exceed the layer's decode_rows");
+    sink_attn_partial(kQk, q_, Q, cache.k_cache, cache.v_cache, rows.req_ids, rows.pos, tokens, n_split, lh_, lkv_,
+                      cache.block_tokens, cache.block_tables, cache.blocks_per_request, window, scale_, nullptr,
+                      m_ws_, l_ws_, c_ws_, stream);
+    sink_attn_combine(m_ws_, l_ws_, c_ws_, tokens, n_split, lh_, o_, stream);
+  }
+  if (windows) issue(windows->beside_output, stream);
+  launch_exl3_gemm_bf16(o_, static_cast<size_t>(Q), w.o_proj, out, tokens, H, Q, static_cast<size_t>(H), stream,
+                        g_.ws, g_.bytes);
+}
+
+// ---- ErgoDenseMlp ---------------------------------------------------------------
+
+ErgoDenseMlp::ErgoDenseMlp(const ErgoConfig& cfg, int64_t local_inter, const ErgoGemmWorkspace& gemm, int max_tokens)
+    : hidden_(cfg.hidden_size), max_tokens_(max_tokens), inter_(local_inter), g_(gemm) {
+  if (!g_.ws) throw std::invalid_argument("ErgoDenseMlp: GEMM workspace required");
+  if (max_tokens_ <= 0 || inter_ <= 0) throw std::invalid_argument("ErgoDenseMlp: max_tokens and the inter slice");
+  const size_t M = static_cast<size_t>(max_tokens_), I = static_cast<size_t>(inter_);
+  up_ = dev_alloc<uint16_t>(M * I);
+  act_ = dev_alloc<uint16_t>(M * I);
+}
+
+ErgoDenseMlp::~ErgoDenseMlp() {
+  cudaFree(up_);
+  cudaFree(act_);
+}
+
+size_t ErgoDenseMlp::scratch_bytes(int64_t local_inter, int max_tokens) {
+  return 2 * static_cast<size_t>(std::max(max_tokens, 0)) * static_cast<size_t>(std::max<int64_t>(local_inter, 0)) * 2;
+}
+
+void ErgoDenseMlp::enqueue(const ErgoDenseResident& w, const uint16_t* x, int tokens, uint16_t* out,
+                           cudaStream_t stream) {
+  if (tokens <= 0) return;
+  if (tokens > max_tokens_) throw std::invalid_argument("ErgoDenseMlp: tokens exceed max_tokens");
+  if (!x || !out) throw std::invalid_argument("ErgoDenseMlp: null pointer");
+  if (w.local_inter != inter_) throw std::invalid_argument("ErgoDenseMlp: the weights' inter slice differs");
+  const int H = hidden_, I = static_cast<int>(inter_);
+  launch_exl3_gemm_bf16(x, static_cast<size_t>(H), w.up, up_, tokens, I, H, static_cast<size_t>(I), stream, g_.ws,
+                        g_.bytes);
+  ergo_relu2_bf16(up_, act_, static_cast<int64_t>(tokens) * I, stream);
+  launch_exl3_gemm_bf16(act_, static_cast<size_t>(I), w.down, out, tokens, H, I, static_cast<size_t>(H), stream,
+                        g_.ws, g_.bytes);
+}
+
+// ---- ErgoMoeLayer ---------------------------------------------------------------
+
+ErgoMoeLayer::ErgoMoeLayer(const ErgoConfig& cfg, const ErgoLocalGeometry& geo, int max_tokens)
+    : router_(cfg.router_config(static_cast<int>(geo.local_inter))), hidden_(cfg.hidden_size),
+      max_tokens_(max_tokens),
+      inter_max_(static_cast<int>(std::max(geo.local_inter, geo.local_shared_inter))), eps_(cfg.rms_norm_eps) {
+  if (max_tokens_ <= 0) throw std::invalid_argument("ErgoMoeLayer: max_tokens must be positive");
+  const size_t M = static_cast<size_t>(max_tokens_), K = static_cast<size_t>(router_.top_k);
+  const size_t E = static_cast<size_t>(router_.n_experts);
+  const size_t S = static_cast<size_t>(group_slots(router_.top_k));
+  d_ids_ = dev_alloc<int32_t>(M * K);
+  d_weights_ = dev_alloc<float>(M * K);
+  d_scores_ = dev_alloc<float>(M * E);
+  d_biased_ = dev_alloc<float>(M * E);
+  d_rnorm_ = dev_alloc<float>(M * (K + 1));
+  d_counters_ = dev_alloc<int>(M);
+  DGPP_CUDA_OK(cudaMemset(d_counters_, 0, M * sizeof(int)));
+  {
+    std::vector<int32_t> order(K + 1);
+    order[0] = static_cast<int32_t>(K);
+    for (size_t j = 0; j < K; ++j) order[j + 1] = static_cast<int32_t>(j);
+    d_order1_ = dev_alloc<int32_t>(K + 1);
+    DGPP_CUDA_OK(cudaMemcpy(d_order1_, order.data(), order.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+  }
+  d_order_ = dev_alloc<int32_t>(S);
+  d_runs_ = dev_alloc<int32_t>(S + static_cast<size_t>(moe_run_groups_max(static_cast<int>(S))));
+  d_xh_up_ = dev_alloc<uint16_t>(S * static_cast<size_t>(hidden_));
+  d_act_ = dev_alloc<uint16_t>(S * static_cast<size_t>(inter_max_));
+  d_xh_down_ = dev_alloc<uint16_t>(S * static_cast<size_t>(inter_max_));
+  if (max_tokens_ > kGroupTokens) {
+    const size_t rows = M * (K + 1);
+    d_rows_ = dev_alloc<int32_t>(rows);
+    d_slot_row_ = dev_alloc<int32_t>(M * K);
+    d_out_row_ = dev_alloc<int32_t>(rows);
+    d_segs_ = dev_alloc<MoeSegment>(E + 1);
+    DGPP_CUDA_OK(cudaHostAlloc(reinterpret_cast<void**>(&h_segs_), (E + 1) * sizeof(MoeSegment), cudaHostAllocDefault));
+    d_gather_ = dev_alloc<uint16_t>(rows * static_cast<size_t>(hidden_));
+    d_gact_ = dev_alloc<uint16_t>(rows * static_cast<size_t>(inter_max_));
+  }
+}
+
+ErgoMoeLayer::~ErgoMoeLayer() {
+  cudaFree(d_ids_);
+  cudaFree(d_weights_);
+  cudaFree(d_scores_);
+  cudaFree(d_biased_);
+  cudaFree(d_rnorm_);
+  cudaFree(d_counters_);
+  cudaFree(d_order1_);
+  cudaFree(d_order_);
+  cudaFree(d_runs_);
+  cudaFree(d_xh_up_);
+  cudaFree(d_act_);
+  cudaFree(d_xh_down_);
+  cudaFree(d_rows_);
+  cudaFree(d_slot_row_);
+  cudaFree(d_out_row_);
+  cudaFree(d_segs_);
+  cudaFreeHost(h_segs_);
+  cudaFree(d_gather_);
+  cudaFree(d_gact_);
+}
+
+size_t ErgoMoeLayer::scratch_bytes(const ErgoConfig& cfg, const ErgoLocalGeometry& geo, int max_tokens) {
+  const size_t M = static_cast<size_t>(std::max(max_tokens, 0)), K = static_cast<size_t>(cfg.num_experts_per_tok);
+  const size_t E = static_cast<size_t>(cfg.num_experts);
+  const size_t S = static_cast<size_t>(group_slots(cfg.num_experts_per_tok));
+  const size_t I = static_cast<size_t>(std::max(geo.local_inter, geo.local_shared_inter));
+  const size_t grouped = max_tokens > kGroupTokens
+                             ? M * (K + 1) * 4 + M * K * 4 + (E + 1) * sizeof(MoeSegment) +
+                                   M * (K + 1) * (static_cast<size_t>(cfg.hidden_size) + I) * 2
+                             : 0;
+  return M * K * 8 + M * (K + 1) * 4 + M * E * 8 + M * 4 + S * 4 + (S + static_cast<size_t>(moe_run_groups_max(static_cast<int>(S)))) * 4 +
+         S * static_cast<size_t>(cfg.hidden_size) * 2 + 2 * S * I * 2 + grouped;
+}
+
+void ErgoMoeLayer::fill_views(const ErgoMoeResident& w, int experts, MoeExpertView* table) {
+  if (static_cast<int>(w.experts.size()) != experts * 2)
+    throw std::invalid_argument("ErgoMoeLayer: the layer's expert table is not bound");
+  for (int e = 0; e < experts; ++e) {
+    table[static_cast<size_t>(e) * 3] = MoeExpertView{};
+    table[static_cast<size_t>(e) * 3 + 1] = MoeExpertView::of(w.experts[static_cast<size_t>(e) * 2]);
+    table[static_cast<size_t>(e) * 3 + 2] = MoeExpertView::of(w.experts[static_cast<size_t>(e) * 2 + 1]);
+  }
+  const size_t s = static_cast<size_t>(experts) * 3;
+  table[s] = MoeExpertView{};
+  table[s + 1] = MoeExpertView::of(w.shared_up);
+  table[s + 2] = MoeExpertView::of(w.shared_down);
+}
+
+void ErgoMoeLayer::enqueue_routes(const ErgoMoeResident& w, const MoeExpertView* views, const uint16_t* x, int tokens,
+                                  uint16_t* routes, cudaStream_t stream) {
+  if (tokens <= 0) return;
+  if (tokens > max_tokens_) throw std::invalid_argument("ErgoMoeLayer: tokens exceed max_tokens");
+  if (!x || !routes || !views || !w.router || !w.router_bias) throw std::invalid_argument("ErgoMoeLayer: null pointer");
+  if (!exl3_moe_rows_widths_ok(w.up_bits, w.shared_bits) || !exl3_moe_rows_widths_ok(w.down_bits, w.shared_bits))
+    throw std::invalid_argument("ErgoMoeLayer: the layer's EXL3 widths are not compiled (routed 2 to 6, shared 5 or 6)");
+  const int H = hidden_, K = router_.top_k, E = router_.n_experts;
+  const int I_s = static_cast<int>(w.local_shared_inter);
+  launch_moe_router(x, w.router, w.router_bias, d_ids_, d_weights_, d_scores_, d_biased_, router_, tokens, stream,
+                    d_counters_);
+  grouped_ = tokens > kGroupTokens;
+  if (grouped_) return enqueue_routes_grouped(w, views, x, tokens, routes, stream);
+  for (int t0 = 0; t0 < tokens; t0 += kGroupTokens) {
+    const int n = std::min(kGroupTokens, tokens - t0);
+    const int slots = n * (K + 1);
+    const int32_t* ids = d_ids_ + static_cast<size_t>(t0) * K;
+    const uint16_t* xg = x + static_cast<size_t>(t0) * H;
+    // A batch of several rows runs its slots in expert order with the
+    // equal-expert runs, so an expert the rows share is streamed once. A
+    // single row runs its shared expert first: the walk's prefetch window
+    // read that matrix ahead, and the routed experts' streams would push
+    // it out of the cache before a last slot reached it.
+    const int32_t* order = d_order1_;
+    const int32_t* runs = nullptr;
+    if (n > 1) {
+      launch_moe_slot_order(ids, d_order_, slots, K, E, stream, /*shared_early=*/false, d_runs_);
+      order = d_order_;
+      runs = d_runs_;
+    }
+    launch_exl3_moe_rotate_slots(xg, static_cast<size_t>(H), ids, order, views, slots, K, H, E * 3, I_s, 1, d_xh_up_,
+                                 nullptr, static_cast<size_t>(H), stream);
+    launch_exl3_moe_slot_up_relu2(d_xh_up_, static_cast<size_t>(H), ids, order, runs, views, inter_max_, H, w.up_bits,
+                                  w.shared_bits, d_act_, inter_max_, slots, K, E * 3, I_s, stream);
+    launch_exl3_moe_rotate_slots(d_act_, static_cast<size_t>(inter_max_), ids, order, views, slots, K, inter_max_,
+                                 E * 3, I_s, 2, d_xh_down_, nullptr, static_cast<size_t>(inter_max_), stream);
+    launch_exl3_moe_slot_down_rows(d_xh_down_, static_cast<size_t>(inter_max_), ids, order, runs, views, H,
+                                   w.down_bits, w.shared_bits, routes + static_cast<size_t>(t0) * (K + 1) * H, H,
+                                   slots, K, E * 3, I_s, stream);
+  }
+}
+
+// The grouped form: the routes segmented by expert on the device, the token
+// rows gathered in segment order (the tokens once more behind them for the
+// shared expert), and per projection one rotation and one grouped launch
+// for the routed segments at the layer's width and one for the shared
+// segment at its own. The row arithmetic is the slot form's, so a row's
+// result is the same in either layout.
+void ErgoMoeLayer::enqueue_routes_grouped(const ErgoMoeResident& w, const MoeExpertView* views, const uint16_t* x,
+                                          int tokens, uint16_t* routes, cudaStream_t stream) {
+  const int H = hidden_, K = router_.top_k, E = router_.n_experts;
+  const int I = static_cast<int>(w.local_inter), I_s = static_cast<int>(w.local_shared_inter);
+  const size_t Hs = static_cast<size_t>(H), Is = static_cast<size_t>(inter_max_);
+  const int routed_rows = tokens * K, rows_total = routed_rows + tokens;
+  launch_moe_segment(d_ids_, tokens, K, E, d_rows_, d_slot_row_, d_segs_, stream);
+  ergo_route_out_rows(d_slot_row_, d_out_row_, tokens, K, stream);
+  // The longest routed segment sizes the routed launches' grids.
+  DGPP_CUDA_OK(cudaMemcpyAsync(h_segs_, d_segs_, static_cast<size_t>(E) * sizeof(MoeSegment), cudaMemcpyDeviceToHost,
+                               stream));
+  DGPP_CUDA_OK(cudaStreamSynchronize(stream));
+  int longest = 1;
+  for (int e = 0; e < E; ++e) longest = std::max(longest, h_segs_[e].rows);
+  const MoeSegment* shared = d_segs_ + E;
+  launch_moe_gather_rows(x, d_rows_, d_gather_, rows_total, H, stream);
+  // Up: the rows rotated in place by each segment's up matrix.
+  launch_exl3_moe_rotate_segments(d_gather_, Hs, d_segs_, E, longest, views, 1, H, d_gather_, nullptr, Hs, stream);
+  launch_exl3_moe_rotate_segments(d_gather_, Hs, shared, 1, tokens, views, 1, H, d_gather_, nullptr, Hs, stream);
+  launch_exl3_moe_grouped_bf16(d_gather_, Hs, d_segs_, E, longest, views, 1, w.up_bits, d_gact_, Is, I, H, stream);
+  launch_exl3_moe_grouped_bf16(d_gather_, Hs, shared, 1, tokens, views, 1, w.shared_bits, d_gact_, Is, I_s, H, stream);
+  ergo_relu2_rows_bf16(d_gact_, Is, routed_rows, I, stream);
+  ergo_relu2_rows_bf16(d_gact_ + static_cast<size_t>(routed_rows) * Is, Is, tokens, I_s, stream);
+  // Down: the activation rows rotated in place by each segment's down matrix.
+  launch_exl3_moe_rotate_segments(d_gact_, Is, d_segs_, E, longest, views, 2, I, d_gact_, nullptr, Is, stream);
+  launch_exl3_moe_rotate_segments(d_gact_, Is, shared, 1, tokens, views, 2, I_s, d_gact_, nullptr, Is, stream);
+  // The down products write the slot layout, a token's routes and its shared
+  // row together, as the decode form does: a fold can then give a rank whole
+  // tokens.
+  launch_exl3_moe_grouped_bf16(d_gact_, Is, d_segs_, E, longest, views, 2, w.down_bits, routes, Hs, H, I, stream,
+                               d_out_row_);
+  launch_exl3_moe_grouped_bf16(d_gact_, Is, shared, 1, tokens, views, 2, w.shared_bits, routes, Hs, H, I_s, stream,
+                               d_out_row_);
+}
+
+void ErgoMoeLayer::enqueue_combine(const ErgoMoeResident& w, const uint16_t* routes, int tokens, uint16_t* out,
+                                   cudaStream_t stream, const int32_t* listed) {
+  if (tokens <= 0) return;
+  ergo_moe_combine(routes, d_ids_, d_weights_, w.expert_scale, w.shared_scale, out, d_rnorm_, tokens, hidden_,
+                   router_.top_k, eps_, stream, nullptr, 0, listed);
+}
+
+}  // namespace dgpp

@@ -38,6 +38,9 @@ struct BusRecvView {
   // kBusWriteRing rows of write_row_bytes.
   const uint8_t* write_ring = nullptr;
   uint32_t write_row_bytes = 0;
+  // This peer's arrival flags (the flag transport): kBusFlagMaxParts cells
+  // a ring row, kBusWriteFlagStride apart.
+  const uint32_t* write_flags = nullptr;
 };
 
 // Shared-memory cell budget for the consumer's per-slot last-seen table.
@@ -323,6 +326,28 @@ cudaError_t launch_bus_allreduce_write(const BusAllReduceGraphView& v,
                                        uint64_t deadline_cycles,
                                        cudaStream_t stream);
 
+// ---- the flag transport (2026-12-03) ----------------------------------------
+//
+// The write transport's row, staging, proof and records under the wait of
+// TensorFold's RoCE gather (github.com/ashhart/TensorFold, after b12x's
+// exchange, Apache-2.0). A grid of bus_flag_blocks(elems) blocks of sixteen
+// warps stages the row; the engine posts each lane's run in parts, each
+// with a 16-byte arrival flag chained behind it on the same queue pair
+// (RcLane::post_write_flagged); one thread a (peer, lane) of each block
+// spins on the part's flag while the rest of the block stands at the
+// barrier, so nothing reads a part while the NIC is filling it; then the
+// warps read that part's chunks once, prove each by its trailer and fold in
+// rank order while the next part is on the wire. The flag is a hint, not
+// the proof: a chunk that fails its trailer is read again. Results are
+// bitwise the write transport's.
+cudaError_t launch_bus_allreduce_flag(const BusAllReduceGraphView& v,
+                                      int my_rank, const __nv_bfloat16* src,
+                                      __nv_bfloat16* dst, uint32_t elems,
+                                      BusAllReduceCtl* cell,
+                                      BusWriteBlockRecord* recs,
+                                      uint64_t deadline_cycles,
+                                      cudaStream_t stream);
+
 // The host mirror of a chunk's trailer hash: over the 31 data lanes' 496
 // bytes (as laid out in the row) and the (generation, chunk) pair — the
 // tests pin the row format with it.
@@ -440,6 +465,18 @@ struct BusBulkSegPlan {
 
 // phase 0 = reduce-scatter (fold my sub-range from all peers' arrivals),
 // phase 1 = allgather (copy each peer's sub-range arrivals into dst).
+// `own` (a reduce-scatter in place, src == dst): device room for this rank's
+// stripes of a segment, stripe k at own + k * stripe_elems. The kernel folds
+// from that copy, so a stripe it has to fold again still has this rank's
+// term. Null: the fold reads the term from src, which a caller that passes
+// the same buffer as dst has by then overwritten.
+// `buses_on_device`: the buses that share this device (a loopback world's
+// ranks). The grid is then at most processors / buses, so the ranks that
+// wait in a fold cannot hold a block on every processor: a processor with a
+// block resident takes no block that needs a larger shared-memory
+// configuration, and the rank the others wait for may have such a kernel
+// to run (the grouped expert product on a GB10: 102 KB against the fold's
+// 32 KB, three grids of 16 on 48 processors).
 cudaError_t launch_bus_bulk_collective(const BusAllReduceView& v, int my_rank,
                                        int phase, const __nv_bfloat16* src,
                                        __nv_bfloat16* dst,
@@ -449,7 +486,8 @@ cudaError_t launch_bus_bulk_collective(const BusAllReduceView& v, int my_rank,
                                        uint32_t ctl_seq, BusAllReduceCtl* ctl,
                                        uint64_t deadline_cycles,
                                        BusBulkScratch* scratch,
-                                       cudaStream_t stream);
+                                       cudaStream_t stream, int buses_on_device = 1,
+                                       uint16_t* own = nullptr);
 
 // Host-side bf16 helpers matching the device intrinsics' round-to-nearest-
 // even. Consumers of the bus (tests, checks, the forward oracle) verify

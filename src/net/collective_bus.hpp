@@ -36,7 +36,13 @@ enum class BusMessageClass { kLatency, kBulk };
 //            chunks prove themselves (bus_types.hpp, "The write ring").
 // The eager one-shot (allreduce/allreduce_staged) and the harness keep the
 // send machinery either way; the bulk class is separate.
-enum class BusLatencyTransport { kSend, kWrite };
+enum class BusLatencyTransport { kSend, kWrite, kFlag };
+
+// The shortest stripe a caller may choose for a bulk collective. A received
+// payload of 32 bytes or less reaches its buffer through the completion
+// queue (the mlx5 provider's scatter-to-CQE) and a kernel reads it stale.
+// This bound stays far above that.
+constexpr size_t kBusMinStripeBytes = 4096;
 
 struct BusOptions {
   int world_size = 2;  // TP group size; ranks are 0..world_size-1
@@ -253,6 +259,23 @@ class CollectiveBus {
   uint64_t allreduce_bulk(const void* device_src, void* device_dst,
                           size_t bf16_elems, std::string* error);
 
+  // The reduce-scatter half of allreduce_bulk alone, over stripes of
+  // `stripe_elems` bf16 (a multiple of 64 bytes, at least
+  // kBusMinStripeBytes, at most a bulk slot): every stripe
+  // ends fully summed, by the same per-element chain, on the rank
+  // bulk_stripe_owner() names. In place (device_src == device_dst) the
+  // other ranks keep their own partial there. For a caller that folds a
+  // unit per stripe, finishes its work on the units it owns and shares the
+  // smaller result: the wire carries (W-1)/W of the buffer once. Same v1
+  // single-outstanding contract; wait via wait_allreduce().
+  uint64_t reduce_scatter_bulk(const void* device_src, void* device_dst, size_t bf16_elems,
+                               size_t stripe_elems, std::string* error);
+  // The rank that owns stripe `stripe` of a bulk collective of `stripes`
+  // stripes: the contiguous split of each segment's stripes, the same on
+  // every rank and for every stripe size.
+  int bulk_stripe_owner(size_t stripe, size_t stripes) const;
+  int my_rank() const { return options_.my_rank; }
+
   // Blocks for the collective; on success the destination is stream-ordered
   // for the caller (waits for the stream after the engine's completion).
   // timeout_ms also bounds that stream wait. A failure closes subsequent
@@ -417,6 +440,9 @@ class CollectiveBus {
   BusRecvView recv_view(int peer_rank, int lane) const;
 
  private:
+  // allreduce_bulk and reduce_scatter_bulk: the checks and the request.
+  uint64_t submit_bulk(const void* device_src, void* device_dst, size_t bf16_elems, size_t stripe_elems,
+                       bool rs_only, std::string* error);
   struct Impl;
   std::unique_ptr<Impl> impl_;
   BusOptions options_;

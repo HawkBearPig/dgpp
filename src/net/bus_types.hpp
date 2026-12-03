@@ -170,6 +170,9 @@ bool bus_rank_exchange_decode(const uint8_t* in, size_t len,
 //   [ control cell ]                          <- orderly kernel stop
 //   [ write ring: kBusWriteRing rows ]        <- the peer's collective rows
 //                                                land here by RDMA WRITE
+//   [ write flags: kBusWriteRing rows ]       <- the peer's arrival flags for
+//                                                each row's parts (the flag
+//                                                transport)
 //
 // The write ring (2026-10-19, the one-sided latency transport): the
 // decode step's collectives no longer travel as SEND pairs claimed through
@@ -207,6 +210,7 @@ struct BusSlabLayout {
   size_t control_off = 0;
   size_t write_ring_off = 0;   // kBusWriteRing rows of write_row_bytes
   size_t write_row_bytes = 0;  // bus_write_row_bytes(lat_slot_bytes)
+  size_t write_flag_off = 0;   // kBusWriteRing rows of kBusFlagMaxParts flag cells, kBusWriteFlagStride apart
 
   size_t pool_slots(BusPool pool) const {
     return pool == BusPool::kLatency ? lat_slots : bulk_slots;
@@ -224,6 +228,7 @@ struct BusSlabLayout {
   uint8_t* credit_staging(uint8_t* base, BusPool pool, uint32_t slot) const;
   StartSlot* control_cell(uint8_t* base) const;
   uint8_t* write_row(uint8_t* base, uint32_t row) const;
+  uint8_t* write_flag(uint8_t* base, uint32_t row, uint32_t part) const;
 
   // Remote completion-cell address for pool/slot, given the peer's slab base
   // (both sides use the same layout, so the peer computes ours identically).
@@ -231,6 +236,8 @@ struct BusSlabLayout {
                                   uint32_t slot) const;
   // The peer's write-ring row our collective WRITE for `row` targets.
   uint64_t write_row_remote_addr(uint64_t peer_slab_base, uint32_t row) const;
+  // The peer's flag cell for part `part` of `row` (the flag transport).
+  uint64_t write_flag_remote_addr(uint64_t peer_slab_base, uint32_t row, uint32_t part) const;
 };
 
 // The write ring's geometry (see the slab layout above).
@@ -268,6 +275,42 @@ DGPP_BUS_HD inline uint32_t bus_write_blocks(uint32_t chunks) {
   uint32_t blocks = (chunks + kBusWriteWarpsPerBlock - 1) / kBusWriteWarpsPerBlock;
   if (blocks == 0) blocks = 1;
   return blocks > kBusWriteMaxBlocks ? kBusWriteMaxBlocks : blocks;
+}
+// The flag transport's grid and arrival flags (collective_bus.hpp,
+// BusLatencyTransport::kFlag). The grid is sixteen warps a block and one
+// block for each 16 KiB of payload, rounded up to a power of two, at most
+// eight (sixteen blocks of eight warps landed a 147 KiB row 7 us later:
+// every block has its own polling threads).
+//
+// A lane's run of a row travels in PARTS, each a WRITE with its own flag
+// behind it on the same queue pair, so the receiver reads, proves and folds
+// a part while the next ones are still on the wire. Each lane slab carries
+// kBusFlagMaxParts flag cells a ring row; the sender writes the generation
+// into part s's cell and one thread a (peer, lane) of each block waits on it.
+constexpr uint32_t kBusFlagWarpsPerBlock = 16;
+constexpr uint32_t kBusFlagMaxBlocks = 8;
+constexpr uint32_t kBusFlagBlockElems = 8192;
+constexpr uint32_t kBusFlagMaxParts = 4;
+constexpr uint32_t kBusFlagPartChunks = 32;    // the shortest part worth its own flag (16 KiB)
+constexpr uint32_t kBusWriteFlagStride = 128;  // bytes between flag cells
+constexpr uint32_t kBusWriteFlagBytes = 16;    // {generation, ~generation, 0, 0}
+DGPP_BUS_HD inline uint32_t bus_flag_blocks(uint32_t elems) {
+  const uint32_t need = (elems + kBusFlagBlockElems - 1) / kBusFlagBlockElems;
+  uint32_t blocks = 1;
+  while (blocks < need && blocks < kBusFlagMaxBlocks) blocks <<= 1;
+  return blocks;
+}
+// The parts of a lane's run of `run_chunks` chunks, and each part's length
+// (the last may be shorter): part s is chunks [begin + s * len, begin + (s + 1) * len)
+// of the run, and chunk c of the run is in part (c - begin) / len.
+DGPP_BUS_HD inline uint32_t bus_flag_parts(uint32_t run_chunks) {
+  const uint32_t parts = run_chunks / kBusFlagPartChunks;
+  return parts == 0 ? 1 : parts > kBusFlagMaxParts ? kBusFlagMaxParts : parts;
+}
+DGPP_BUS_HD inline uint32_t bus_flag_part_chunks(uint32_t run_chunks) {
+  const uint32_t parts = bus_flag_parts(run_chunks);
+  const uint32_t len = (run_chunks + parts - 1) / parts;
+  return len == 0 ? 1 : len;
 }
 DGPP_BUS_HD inline int bus_write_lane_of(uint32_t chunks, int lanes, uint32_t chunk) {
   const uint32_t per = (chunks + static_cast<uint32_t>(lanes) - 1) / static_cast<uint32_t>(lanes);

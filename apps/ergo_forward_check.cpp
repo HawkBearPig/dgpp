@@ -1,0 +1,472 @@
+// ergo_forward_check: Amazon Ergo's diagnostic forward and decode over a
+// real checkpoint, one process per rank (docs/ergo_plan.md §6). Token ids
+// only: the tool reads no tokenizer.
+//
+//   ergo_forward_check --model ORG/NAME | --checkpoint-dir DIR
+//                      --ids 1,2,3,... | --ids-file FILE
+//                      [--topk K] [--dump-states FILE]
+//                      [--decode-steps N]   greedy steps on the eager engine, ms a step
+//                      [--graph-steps N]    greedy steps on the graph engine (the serving
+//                                           path's replays), ms a step; instead of the forward
+//                      [--requests N[,M...]] with --graph-steps: N requests live at once, each
+//                                           on the prompt with its body rotated (different
+//                                           texts), stepped as one batch. A list runs each
+//                                           count in turn on the one boot.
+//                      [--context TOKENS] [--max-tokens ROWS]
+//                      [--world W --rank R --peer HOST --port N] [--streaming]
+//                      [--image-dir DIR|off]  the resident image cache (default: the site's
+//                                           DGPP_RESIDENT_CACHE_DIR, else off)
+//                      [--draft-dir DIR]    Amazon's DSpark draft: a pass proposes a block of
+//                                           tokens and the target verifies them
+//                      [--no-prefetch] [--prefetch-window-mib N] [--prefetch-rate light|full]
+//                                           the L2 prefetch windows off, their budget, their rate
+//                      [--no-layer-windows] the windows inside the attention layer off
+//                      [--layer-rate light|full]  their rate
+//                      [--collective-transport write|flag|send]  the bus's latency transport
+//                                           (default write, as dgpp-serve)
+//                      [--lanes N]          the bus on the first N of the site's lane devices
+//                      [--bulk-slot-tokens N]  the bus's bulk slot sized to N tokens' route rows
+//                      [--fold-bench KIB[,KIB...]] [--fold-iters N]
+//                                           no model: the world forms and every rank runs the
+//                                           same loop of stream-ordered folds at each payload
+//                                           size (KiB a rank), timed per fold
+//                      [--build-image]      load this rank's resident layers, write its
+//                                           resident image and exit (no bus, no forward)
+//
+// The forward prints, per layer, the residual's rms and the digest of its
+// fp32 bits after each branch (bitwise identical across ranks by
+// contract), then every position's top-k of this rank's vocabulary slice.
+// --dump-states writes the embedded rows, both states of every layer
+// (fp32 [T, hidden] each) and every MoE layer's routes, for the comparison
+// with the release's own forward (tools/ergo_reference_dump.py).
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include "common/cuda_check.hpp"
+#include "common/log.hpp"
+#include "engine/eager_engine.hpp"
+#include "engine/graph_engine.hpp"
+#include "engine/tp_bus.hpp"
+#include "kernels/l2_prefetch.hpp"
+#include "loaders/architecture.hpp"
+#include "loaders/hf_cache.hpp"
+#include "models/ergo/config.hpp"
+#include "kernels/exl3_gemv.hpp"
+#include "models/ergo/forward.hpp"
+#include "net/collective_bus.hpp"
+
+namespace {
+
+uint64_t digest(const std::vector<float>& v) {
+  uint64_t h = 1469598103934665603ull;
+  for (float x : v) {
+    uint32_t b;
+    std::memcpy(&b, &x, 4);
+    h ^= b;
+    h *= 1099511628211ull;
+  }
+  return h;
+}
+
+double rms(const std::vector<float>& v) {
+  double s = 0;
+  for (float x : v) s += static_cast<double>(x) * x;
+  return std::sqrt(s / static_cast<double>(std::max<size_t>(v.size(), 1)));
+}
+
+void write_floats(std::ofstream& f, const std::vector<float>& v) {
+  f.write(reinterpret_cast<const char*>(v.data()), static_cast<std::streamsize>(v.size() * 4));
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  std::string model_id, ckpt, ids_text, dump_states, peer, image_dir;
+  int decode_steps = 0, graph_steps = 0, topk = 5, world = 1, rank = 0, port = 29950, max_tokens = 0, requests = 1;
+  std::vector<int> request_counts{1};
+  int64_t context = 0;
+  std::string draft_dir;
+  bool resident = true, build_image = false, prefetch = true, layer_windows = true;
+  int prefetch_window_mib = -1;
+  std::string prefetch_rate, layer_rate, collective_transport = "write";
+  std::vector<int> fold_bench_kib;
+  int bulk_slot_tokens = 0;  // 0: the bus's own bulk slot
+  int fold_iters = 2000, lanes = 0;
+  auto next = [&](int& i) -> std::string {
+    if (i + 1 >= argc) throw std::runtime_error("missing value after " + std::string(argv[i]));
+    return argv[++i];
+  };
+  try {
+    for (int i = 1; i < argc; ++i) {
+      const std::string a = argv[i];
+      if (a == "--model") model_id = next(i);
+      else if (a == "--checkpoint-dir") ckpt = next(i);
+      else if (a == "--ids") ids_text = next(i);
+      else if (a == "--ids-file") {
+        std::ifstream f(next(i));
+        if (!f) throw std::runtime_error("cannot read the ids file");
+        std::stringstream ss;
+        ss << f.rdbuf();
+        ids_text = ss.str();
+      }
+      else if (a == "--decode-steps") decode_steps = std::stoi(next(i));
+      else if (a == "--graph-steps") graph_steps = std::stoi(next(i));
+      else if (a == "--requests") {
+        request_counts.clear();
+        std::stringstream ss(next(i));
+        std::string item;
+        while (std::getline(ss, item, ',')) request_counts.push_back(std::stoi(item));
+        if (request_counts.empty()) throw std::runtime_error("--requests needs a count");
+        requests = *std::max_element(request_counts.begin(), request_counts.end());
+        if (*std::min_element(request_counts.begin(), request_counts.end()) < 1)
+          throw std::runtime_error("--requests is 1 to 64");
+      }
+      else if (a == "--topk") topk = std::stoi(next(i));
+      else if (a == "--dump-states") dump_states = next(i);
+      else if (a == "--context") context = std::stoll(next(i));
+      else if (a == "--max-tokens") max_tokens = std::stoi(next(i));
+      else if (a == "--world") world = std::stoi(next(i));
+      else if (a == "--rank") rank = std::stoi(next(i));
+      else if (a == "--peer") peer = next(i);
+      else if (a == "--port") port = std::stoi(next(i));
+      else if (a == "--streaming") resident = false;
+      else if (a == "--build-image") build_image = true;
+      else if (a == "--no-prefetch") prefetch = false;
+      else if (a == "--no-layer-windows") layer_windows = false;
+      else if (a == "--prefetch-window-mib") prefetch_window_mib = std::stoi(next(i));
+      else if (a == "--prefetch-rate") prefetch_rate = next(i);
+      else if (a == "--layer-rate") layer_rate = next(i);
+      else if (a == "--collective-transport") collective_transport = next(i);
+      else if (a == "--bulk-slot-tokens") bulk_slot_tokens = std::stoi(next(i));
+      else if (a == "--fold-bench") {
+        std::stringstream ss(next(i));
+        std::string item;
+        while (std::getline(ss, item, ',')) fold_bench_kib.push_back(std::stoi(item));
+      }
+      else if (a == "--fold-iters") fold_iters = std::stoi(next(i));
+      else if (a == "--lanes") lanes = std::stoi(next(i));
+      else if (a == "--image-dir") image_dir = next(i);
+      else if (a == "--draft-dir") draft_dir = next(i);
+      else throw std::runtime_error("unknown argument " + a);
+    }
+    if (ckpt.empty()) {
+      if (model_id.empty()) throw std::runtime_error("--model or --checkpoint-dir is required");
+      std::string err;
+      ckpt = dgpp::hf::model_dir(model_id, &err);
+      if (ckpt.empty()) throw std::runtime_error("cannot resolve " + model_id + ": " + err);
+    }
+    if (ids_text.empty() && !build_image && fold_bench_kib.empty())
+      throw std::runtime_error("--ids or --ids-file is required");
+    std::vector<int64_t> ids;
+    {
+      std::stringstream ss(ids_text);
+      std::string item;
+      while (std::getline(ss, item, ','))
+        if (item.find_first_not_of(" \n\r\t") != std::string::npos) ids.push_back(std::stoll(item));
+    }
+    const std::string cfg_path = (std::filesystem::path(ckpt) / "config.json").string();
+    if (dgpp::detect_architecture_file(cfg_path) != dgpp::ModelArchitecture::Ergo)
+      throw std::runtime_error("not an Ergo checkpoint: " + ckpt);
+    const dgpp::ErgoConfig cfg = dgpp::ErgoConfig::from_json_file(cfg_path);
+    if (image_dir.empty()) {
+      const char* site = std::getenv("DGPP_RESIDENT_CACHE_DIR");
+      image_dir = site && *site ? site : "off";
+    }
+    dgpp::ErgoLayerStream::set_resident_image_dir(image_dir == "off" ? "" : image_dir);
+    if (build_image) {
+      if (image_dir == "off") throw std::runtime_error("--build-image needs an image directory");
+      const auto b0 = std::chrono::steady_clock::now();
+      dgpp::ErgoLayerStream loader(cfg, ckpt, rank, world, dgpp::ErgoResidency::Resident,
+                                   world > 1 ? dgpp::ErgoHeadSharding::VocabSharded : dgpp::ErgoHeadSharding::Full);
+      (void)loader.load_globals();
+      for (int l = 0; l < cfg.num_hidden_layers; ++l) (void)loader.load_layer(l);
+      loader.release_sources();
+      std::printf("resident image: rank %d of %d, %d layers restored from an image, %d captured, %.1f s\n", rank, world,
+                  loader.image_layers_restored(), loader.image_layers_captured(),
+                  std::chrono::duration<double>(std::chrono::steady_clock::now() - b0).count());
+      return 0;
+    }
+    const int T = static_cast<int>(ids.size());
+    const int H = cfg.hidden_size;
+    const int steps = std::max(decode_steps, graph_steps);
+    // A walk's rows: the whole prompt for the diagnostic forward, the
+    // engine's prefill chunk when an engine runs the prompt.
+    if (max_tokens <= 0)
+      max_tokens = graph_steps > 0 ? std::min(std::max(T, 8), dgpp::ErgoModel::prefill_chunk_tokens()) : std::max(T, 8);
+    if (requests < 1 || requests > 64) throw std::runtime_error("--requests is 1 to 64");
+    // A pass with the draft commits up to kSpecRows tokens.
+    const int64_t pass_tokens = draft_dir.empty() ? 1 : dgpp::kSpecRows;
+    if (context <= 0) context = (static_cast<int64_t>(T) + (steps + 1) * pass_tokens + 64 + 63) / 64 * 64 * requests;
+    const dgpp::ErgoResidency residency = resident ? dgpp::ErgoResidency::Resident : dgpp::ErgoResidency::Streaming;
+    DGPP_LOG_INFO("ergo_forward_check: {} — {} tokens, {} layers ({} sliding / {} full), {} world {} rank {}", ckpt, T,
+                  cfg.num_hidden_layers, cfg.num_sliding_layers(), cfg.num_full_layers(),
+                  resident ? "resident" : "streaming", world, rank);
+    std::unique_ptr<dgpp::net::CollectiveBus> bus;
+    std::unique_ptr<dgpp::BusBoundaryReducer> reducer;
+    if (world > 1) {
+      if (peer.empty() && rank != 0) throw std::runtime_error("--peer is required on ranks > 0");
+      // The widest decode fold: every route's row of a MoE layer for the
+      // decode rows. The prefill-sized folds ride the chunked path.
+      size_t lat_slot_bytes = static_cast<size_t>(dgpp::kDecodeRows) * (cfg.num_experts_per_tok + 1) *
+                              static_cast<size_t>(H) * 2 + 4096;
+      for (const int kib : fold_bench_kib) lat_slot_bytes = std::max(lat_slot_bytes, (static_cast<size_t>(kib) << 10) + 4096);
+      // The serve app's bus: the write transport for the latency collectives
+      // unless the caller asks for the send form.
+      dgpp::net::BusOptions bus_options =
+          dgpp::fabric_bus_options(rank, world, static_cast<uint16_t>(port), peer, 1800000, lat_slot_bytes);
+      // A bulk slot that holds this many tokens' route rows, so a prefill
+      // fold's reduce-scatter moves that many tokens a stripe.
+      if (bulk_slot_tokens > 0)
+        bus_options.bulk_slot_bytes = static_cast<size_t>(bulk_slot_tokens) * (cfg.num_experts_per_tok + 1) *
+                                      static_cast<size_t>(cfg.hidden_size) * 2;
+      if (collective_transport != "write" && collective_transport != "send" && collective_transport != "flag")
+        throw std::runtime_error("--collective-transport is write, flag or send");
+      bus_options.latency_transport = collective_transport == "write"  ? dgpp::net::BusLatencyTransport::kWrite
+                                      : collective_transport == "flag" ? dgpp::net::BusLatencyTransport::kFlag
+                                                                       : dgpp::net::BusLatencyTransport::kSend;
+      if (lanes > 0 && static_cast<size_t>(lanes) < bus_options.lane_devices.size())
+        bus_options.lane_devices.resize(static_cast<size_t>(lanes));
+      bus = std::make_unique<dgpp::net::CollectiveBus>(bus_options);
+      std::string err;
+      if (!bus->start(&err)) throw std::runtime_error("rank " + std::to_string(rank) + " bus start: " + err);
+      // The first fold waits for the slowest rank's load (a first boot
+      // decodes the pack's slices and writes the resident image).
+      reducer = std::make_unique<dgpp::BusBoundaryReducer>(*bus, 3600000);
+    }
+    {
+      dgpp::L2PrefetchSettings s = dgpp::l2_prefetch_settings();
+      s.enabled = prefetch;
+      if (prefetch_window_mib >= 0) s.boundary_window_bytes = static_cast<size_t>(prefetch_window_mib) << 20;
+      if (!prefetch_rate.empty()) s.boundary_rate = dgpp::l2_prefetch_rate(prefetch_rate);
+      if (!layer_rate.empty()) s.layer_rate = dgpp::l2_prefetch_rate(layer_rate);
+      dgpp::l2_prefetch_configure(s);
+    }
+    const auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+    if (!fold_bench_kib.empty()) {
+      // The fold alone: stream-ordered collectives back to back on one
+      // stream, the form a decode step records, with nothing else running.
+      if (world < 2) throw std::runtime_error("--fold-bench needs a world of two or more");
+      cudaStream_t stream = nullptr;
+      DGPP_CUDA_OK(cudaStreamCreate(&stream));
+      dgpp::BusStreamReducer folds(*bus, 600000);
+      folds.bind_stream(stream);
+      size_t max_elems = 0;
+      for (const int kib : fold_bench_kib) max_elems = std::max(max_elems, (static_cast<size_t>(kib) << 10) / 2);
+      uint16_t* buf = nullptr;
+      DGPP_CUDA_OK(cudaMalloc(reinterpret_cast<void**>(&buf), max_elems * 2));
+      DGPP_CUDA_OK(cudaMemset(buf, 0, max_elems * 2));
+      for (const int kib : fold_bench_kib) {
+        const int elems = static_cast<int>((static_cast<size_t>(kib) << 10) / 2);
+        const auto run = [&](int n) {
+          const auto a = std::chrono::steady_clock::now();
+          for (int it = 0; it < n; ++it) folds.reduce(buf, 1, elems);
+          folds.settle();
+          DGPP_CUDA_OK(cudaStreamSynchronize(stream));
+          return ms(a, std::chrono::steady_clock::now()) * 1000.0 / n;
+        };
+        (void)run(200);
+        double best = 1e30, sum = 0;
+        const int rounds = 5;
+        for (int r = 0; r < rounds; ++r) {
+          const double us = run(fold_iters / rounds);
+          best = std::min(best, us);
+          sum += us;
+        }
+        std::printf("fold bench: %4d KiB a rank, world %d, %s transport: %.1f us a fold (best round %.1f)\n", kib, world,
+                    collective_transport.c_str(), sum / rounds, best);
+        std::fflush(stdout);
+      }
+      cudaFree(buf);
+      cudaStreamDestroy(stream);
+      return 0;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    dgpp::ErgoModel model(cfg, ckpt, max_tokens, context, residency, reducer.get(), rank, world,
+                          /*max_requests=*/requests, /*mtp=*/false, /*decode_rows=*/0,
+                          /*serving_logits=*/graph_steps > 0, draft_dir);
+    model.set_layer_windows(layer_windows);
+    const auto t1 = std::chrono::steady_clock::now();
+    std::printf("boot %.1f s\n", ms(t0, t1) / 1000.0);
+    std::fflush(stdout);
+
+    uint16_t* scratch = nullptr;
+    if (steps > 0)
+      DGPP_CUDA_OK(cudaHostAlloc(reinterpret_cast<void**>(&scratch),
+                                 sizeof(uint16_t) * dgpp::kPickScratchElems(std::max(world, 1)), cudaHostAllocDefault));
+    const auto report_steps = [&](const char* name, const std::vector<double>& step_ms, const std::vector<int64_t>& gen,
+                                  double prefill_ms) {
+      std::vector<double> sorted(step_ms);
+      std::sort(sorted.begin(), sorted.end());
+      double sum = 0;
+      for (double v : step_ms) sum += v;
+      const double mean = sum / static_cast<double>(step_ms.size());
+      std::printf("%s decode: prefill of %d tokens %.1f ms; %zu steps, ms a step mean %.2f median %.2f min %.2f max %.2f "
+                  "(%.1f tok/s)\n",
+                  name, T, prefill_ms, step_ms.size(), mean, sorted[sorted.size() / 2], sorted.front(), sorted.back(),
+                  1000.0 / mean);
+      if (step_ms.size() >= 16) {
+        double steady = 0;
+        for (size_t s = 8; s < step_ms.size(); ++s) steady += step_ms[s];
+        steady /= static_cast<double>(step_ms.size() - 8);
+        std::printf("%s decode steady (after eight steps): %.2f ms a step, %.1f tok/s\n", name, steady, 1000.0 / steady);
+      }
+      if (model.dflash2_enabled() && gen.size() > 1)
+        std::printf("%s decode with the draft: %zu tokens in %zu passes (%.2f a pass), %.1f tok/s\n", name,
+                    gen.size() - 1, step_ms.size(), static_cast<double>(gen.size() - 1) / step_ms.size(),
+                    1000.0 * static_cast<double>(gen.size() - 1) / sum);
+      std::printf("%s tokens:", name);
+      for (const int64_t g : gen) std::printf(" %lld", static_cast<long long>(g));
+      std::printf("\n");
+      std::fflush(stdout);
+    };
+
+    if (graph_steps > 0) {
+      if (world < 2) throw std::runtime_error("--graph-steps needs a world of two or more (the graph engine's bus)");
+      dgpp::GraphEngineAdapter<dgpp::ErgoModel> eng(&model, bus.get(), rank, world, scratch, cfg.vocab_size, 600000,
+                                                   /*batch_min_live=*/2);
+      for (const int live_count : request_counts) {
+        std::vector<std::vector<int64_t>> gen(static_cast<size_t>(live_count));
+        std::vector<int> live;
+        double prefill_ms = 0;
+        for (int r = 0; r < live_count; ++r) {
+          // Request r reads the prompt with its body turned r * 13 places,
+          // so the live requests are different texts that route to
+          // different experts (the head and the last six tokens stay).
+          std::vector<int64_t> prompt(ids);
+          if (r > 0 && T > 16) std::rotate(prompt.begin() + 2, prompt.begin() + 2 + (r * 13) % (T - 8), prompt.end() - 6);
+          const auto p0 = std::chrono::steady_clock::now();
+          gen[static_cast<size_t>(r)].push_back(eng.prefill(r, prompt));
+          prefill_ms += ms(p0, std::chrono::steady_clock::now());
+          eng.reserve(r, static_cast<int64_t>(T) + static_cast<int64_t>(graph_steps) * dgpp::kSpecRows + dgpp::kSpecRows + 1);
+          live.push_back(r);
+        }
+        std::vector<double> step_ms;
+        for (int s = 0; s < graph_steps; ++s) {
+          const auto a = std::chrono::steady_clock::now();
+          const std::vector<std::vector<int32_t>> t = eng.step_batch(live);
+          step_ms.push_back(ms(a, std::chrono::steady_clock::now()));
+          for (int r = 0; r < live_count; ++r)
+            for (const int32_t x : t[static_cast<size_t>(r)]) gen[static_cast<size_t>(r)].push_back(x);
+        }
+        for (int r = 0; r < live_count; ++r) eng.close(r);
+        eng.drain();
+        std::printf("== %d live\n", live_count);
+        std::printf("prefill: %d tokens in %.1f ms a request (%.1f tok/s)\n", T, prefill_ms / live_count,
+                    1000.0 * T * live_count / prefill_ms);
+        report_steps("graph", step_ms, gen[0], prefill_ms / live_count);
+        // The steady rate: the steps after the first eight (the graph
+        // variants' captures land in the first steps of a new batch shape).
+        double sum = 0;
+        int n = 0;
+        for (size_t s = std::min<size_t>(8, step_ms.size() / 2); s < step_ms.size(); ++s, ++n) sum += step_ms[s];
+        std::printf("graph batch of %d: steady %.2f ms a step, %.1f tok/s aggregate\n", live_count, sum / n,
+                    1000.0 * live_count * n / sum);
+        for (int r = 1; r < live_count; ++r) {
+          std::printf("graph tokens of request %d:", r);
+          for (const int64_t g : gen[static_cast<size_t>(r)]) std::printf(" %lld", static_cast<long long>(g));
+          std::printf("\n");
+        }
+        std::fflush(stdout);
+      }
+      cudaFreeHost(scratch);
+      return 0;
+    }
+
+    const auto t2 = std::chrono::steady_clock::now();
+    const dgpp::ErgoModel::Outputs out = model.forward(ids, true);
+    const auto t3 = std::chrono::steady_clock::now();
+    const auto& mids = model.captured_mid_states();
+    const auto& states = model.captured_states();
+    std::printf("embedding: rms %.4g digest %016llx\n", rms(model.captured_embedding()),
+                static_cast<unsigned long long>(digest(model.captured_embedding())));
+    for (size_t l = 0; l < states.size(); ++l)
+      std::printf("layer %2zu: after attention rms %.4g digest %016llx; after the layer rms %.4g digest %016llx\n", l,
+                  rms(mids[l]), static_cast<unsigned long long>(digest(mids[l])), rms(states[l]),
+                  static_cast<unsigned long long>(digest(states[l])));
+    {
+      uint64_t h = 1469598103934665603ull;
+      for (uint16_t x : out.final_hidden_bits) {
+        h ^= x;
+        h *= 1099511628211ull;
+      }
+      std::printf("final hidden digest %016llx\n", static_cast<unsigned long long>(h));
+    }
+    // This rank's vocabulary slice: the top-k with GLOBAL ids and the logits.
+    const int V = out.lm_vocab_count;
+    std::string argmax_ids = "argmax ids:", argmax_logits = "argmax logits:";
+    for (int t = 0; t < T; ++t) {
+      const float* row = out.logits.data() + static_cast<size_t>(t) * V;
+      std::vector<int> order(static_cast<size_t>(V));
+      for (int i = 0; i < V; ++i) order[static_cast<size_t>(i)] = i;
+      const int k = std::min(topk, V);
+      std::partial_sort(order.begin(), order.begin() + k, order.end(), [&](int a, int b) { return row[a] > row[b]; });
+      if (T <= 64 || t >= T - 8) {
+        std::printf("pos %4d id %7lld ->", t, static_cast<long long>(ids[static_cast<size_t>(t)]));
+        for (int i = 0; i < k; ++i) std::printf(" %d(%.3f)", order[static_cast<size_t>(i)] + out.lm_vocab_begin, row[order[static_cast<size_t>(i)]]);
+        std::printf("\n");
+      }
+      char buf[48];
+      std::snprintf(buf, sizeof buf, "%s%d", t ? "," : " ", order[0] + out.lm_vocab_begin);
+      argmax_ids += buf;
+      std::snprintf(buf, sizeof buf, "%s%.4f", t ? "," : " ", row[order[0]]);
+      argmax_logits += buf;
+    }
+    std::printf("%s\n%s\n", argmax_ids.c_str(), argmax_logits.c_str());
+    std::printf("forward of %d tokens %.1f ms\n", T, ms(t2, t3));
+    if (!dump_states.empty()) {
+      // int32 header [T, hidden, layers, moe layers, top_k], the ids as
+      // int64, the embedded rows, per layer the two states, then per MoE
+      // layer the route ids (int32) and weights (fp32).
+      std::ofstream f(dump_states, std::ios::binary);
+      const int32_t head[5] = {T, H, cfg.num_hidden_layers, cfg.num_moe_layers(), cfg.num_experts_per_tok};
+      f.write(reinterpret_cast<const char*>(head), sizeof head);
+      f.write(reinterpret_cast<const char*>(ids.data()), static_cast<std::streamsize>(ids.size() * 8));
+      write_floats(f, model.captured_embedding());
+      for (size_t l = 0; l < states.size(); ++l) {
+        write_floats(f, mids[l]);
+        write_floats(f, states[l]);
+      }
+      for (size_t m = 0; m < out.route_ids.size(); ++m) {
+        f.write(reinterpret_cast<const char*>(out.route_ids[m].data()), static_cast<std::streamsize>(out.route_ids[m].size() * 4));
+        write_floats(f, out.route_weights[m]);
+      }
+      std::printf("wrote %s\n", dump_states.c_str());
+    }
+    std::fflush(stdout);
+
+    if (decode_steps > 0) {
+      dgpp::DecodePick pick = world > 1
+          ? dgpp::make_fabric_pick(bus.get(), rank, world, scratch, cfg.vocab_size, 600000)
+          : dgpp::make_w1_pick(cfg.vocab_size);
+      dgpp::EagerEngineAdapter<dgpp::ErgoModel> eng(&model, 1, std::move(pick));
+      std::vector<int64_t> gen;
+      const auto p0 = std::chrono::steady_clock::now();
+      gen.push_back(eng.prefill(0, ids));
+      const auto p1 = std::chrono::steady_clock::now();
+      eng.reserve(0, static_cast<int64_t>(T) + static_cast<int64_t>(decode_steps) * dgpp::kSpecRows + dgpp::kSpecRows + 1);
+      std::vector<double> step_ms;
+      for (int s = 0; s < decode_steps; ++s) {
+        const auto a = std::chrono::steady_clock::now();
+        const std::vector<int32_t> t = eng.step(0);
+        step_ms.push_back(ms(a, std::chrono::steady_clock::now()));
+        for (const int32_t x : t) gen.push_back(x);
+      }
+      eng.close(0);
+      report_steps("eager", step_ms, gen, ms(p0, p1));
+      cudaFreeHost(scratch);
+    }
+    return 0;
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "ergo_forward_check: %s\n", e.what());
+    return 1;
+  }
+}

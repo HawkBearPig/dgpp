@@ -3,6 +3,116 @@
 The history by milestone. `PLAN.md` has the milestones' exit gates;
 project procedures and design guidance live in `docs/`.
 
+## Unreleased
+
+- **Amazon Ergo, the engine side.** The engine loads the EXL3 packs of
+  Amazon's 1.1-trillion-parameter Ergo (`HawkBearPig/Ergo-EXL3-3.25bpw` and
+  the 5-bit dense variant at 3.23 bpw) and runs them on one, two and four
+  nodes ([docs/ergo_plan.md](docs/ergo_plan.md)). The family follows
+  Amazon's own definition: an fp32 residual stream with bf16 branches and a
+  learned residual gate, full attention on every fourth layer and a
+  512-token rotary window on the rest, and a normalization per routed
+  expert ahead of the weighted sum. Every projection stays in its trellis
+  form, at 2 to 6 bits a weight.
+  - *Placement.* Every rank holds the same slice of every expert, and a
+    MoE layer's fold carries each route's row, since an expert's norm needs
+    the whole row. The sliding layers keep a 512-token ring per request
+    instead of a paged history.
+  - *Kernels.* The EXL3 streaming core gains 2-bit and 5-bit widths and a
+    two-matrix expert form that writes one row per route, as a slot launch
+    for decode batches and a grouped launch for prefill chunks that write
+    the same bits. A decode step prefetches the next known matrices into
+    the L2 cache under its folds and beside the products that already
+    compute out of that cache.
+  - *Checks.* On the 3.25 bpw pack the engine agrees with Amazon's
+    Transformers implementation at all 64 layers (`tools/ergo_reference_dump.py`):
+    bit-exact embedded rows, the same eight experts on every row, and each
+    half-layer within the reference's own bf16 rounding. Four nodes produce
+    the same bits on every rank.
+  - *Tools.* `apps/ergo_forward_check` runs a pack from token ids, one
+    process per rank, and `scripts/fabric_ergo_forward.sh` starts a world.
+    `dgpp-serve` does not serve Ergo yet: the model's tokenizer, chat
+    template and reasoning format are not in the text layer.
+  - *The draft model.* Amazon's DSpark draft (`Amazon-FMR/Ergo-dspark`)
+    runs on the shared block drafter as a new backbone, `DSparkQwen3`: five
+    plain Qwen3 layers in bf16, a rank-256 Markov head and a confidence
+    head, reading the target's residual stream after layers 1, 16, 31, 46
+    and 61. `engine.dflash_model` names it, and `ergo_forward_check
+    --draft-dir` runs it. One request on four nodes commits 4.1 tokens a
+    pass, 32 tokens/s against 24.6 without the draft, with the plain
+    decode's transcript. A pass proposes seven tokens where the model card's
+    block is eight, since a verify pass holds eight rows.
+  - *Shared code.* The EXL3 streaming core moved into its own header
+    (`kernels/exl3_core.cuh`) so a second expert form can build on it, and
+    the dense and grouped EXL3 launches take 2-bit and 5-bit matrices. The
+    NVMe tier's family test covers Ergo.
+
+- **A third latency transport, `engine.collective_transport: "flag"`.** It
+  keeps the write transport's chunked row, staging and per-chunk proof and
+  changes how a fold waits for its peers. The wait follows the RoCE gather
+  of TensorFold (github.com/ashhart/TensorFold, after b12x, Apache-2.0).
+  - *The wait.* The sender writes each lane's run of a row in parts of
+    16 KiB or more, at most four, and chains a 16-byte arrival flag behind
+    each part on the same queue pair. One thread per peer and lane in each
+    block polls that flag. The rest of the block stands at a barrier, so
+    nothing reads a part while the NIC fills it and the weight prefetch
+    beside the fold keeps the memory system to itself.
+  - *The read.* Once a part's flags are in, the warps read its chunks,
+    prove each by its trailer and fold in rank order while the next part is
+    on the wire. The flag is a hint. A chunk that fails its trailer is read
+    again.
+  - *The grid.* Eight blocks of sixteen warps at most, one block per
+    16 KiB of payload. Sixteen blocks of eight warps land a 147 KiB row
+    7 µs later, because every block brings its own polling threads.
+  - *Result.* The folds are bitwise the write transport's. On Ergo at four
+    nodes a decode step takes 38.9 ms at one live request, 53.8 ms at two
+    and 76.2 ms at four, against 39.8, 54.9 and 78.1 ms on `write`. The
+    default stays `write`. The Ergo template sets `flag`.
+  - *Checks.* `bus_test` runs its graph, row and stream scenarios and the
+    quiet rounds under all three transports.
+
+- **Ergo prefill folds a MoE layer in two steps.** A reduce-scatter gives
+  each rank the whole sums of the tokens it owns. The rank normalizes and
+  combines those tokens' routes, and the ranks fold one row a token. Each
+  rank sends 138 MB a layer where it sent 226 MB. A 1,024-token chunk
+  takes 2.64 s on four nodes (388 tokens/s) against 3.07 s, and the tokens
+  after the prompt are the same.
+  - *Bus.* `CollectiveBus::reduce_scatter_bulk` runs the bulk fold's first
+    half over stripes of the caller's size, and `bulk_stripe_owner` names
+    the rank that holds a stripe. `BoundaryReducer::reduce_scatter` and
+    `owns_unit` carry it to a model.
+  - *Kernels.* The grouped EXL3 expert product takes an output row map, so
+    Ergo's down projection writes a token's routes and its shared row
+    together. The combine takes a list of tokens.
+
+- **A bulk fold in place folds a stripe twice correctly.** The bulk kernel
+  folds a stripe again when its first read fails the placement proof. An
+  in-place fold had by then written its sum over the rank's own term, so
+  the second fold added the peers to a wrong value. The kernel now folds
+  an in-place stripe from a copy of that term. The case arises when a
+  stripe is 32 bytes or less: the NIC driver delivers such a payload
+  through the completion queue and the kernel reads the buffer before the
+  CPU has copied it in. Full-size stripes showed no second fold in any
+  run. `bus_test` folds in place with short last stripes.
+
+- **Loopback worlds size the bulk fold's grid to a share of the GPU.**
+  Several buses in one process share a device. Three ranks waiting in
+  16-block fold grids held a block on every one of a GB10's 48 processors,
+  and a processor with a block resident takes no block that needs a larger
+  shared-memory configuration, so the fourth rank's expert product never
+  started. `ergo_tp_test` stalled in a fifth to a third of its runs. A
+  bus now takes processors divided by buses. One bus per process, as in
+  serving, keeps 16 blocks.
+
+- **The memory check reserves 3 GiB instead of 4.** A serving process
+  holds 2.3 to 2.8 GiB beyond its itemized plan, whatever the context or
+  the load: 2.4 to 2.8 GiB on the families that load cuBLAS, and 2.3 GiB
+  measured on Ergo at four nodes with its full 262,144-token pool and four
+  live requests, where the plan matched the device memory the process held
+  to 0.1 GiB. The reserve was 1.2 to 1.8 GiB above that. The loader's own
+  footprint check uses the same figure. Shipped templates are unchanged and
+  keep the margin they were sized with.
+
 ## v0.2.2 — 2026-12-01
 
 - **Inkling 2 Mini decode, kernel by kernel.** A pass of eight rows ran

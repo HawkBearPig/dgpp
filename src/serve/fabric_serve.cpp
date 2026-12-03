@@ -1019,7 +1019,8 @@ JournalRecord decode_journal_line(std::string_view line) {
         (s.prefill_dense != "auto" && s.prefill_dense != "tile" && s.prefill_dense != "streaming") ||
         (s.prefill_window != "flash" && s.prefill_window != "scalar") ||
         (s.decode_window != "flash" && s.decode_window != "scalar") ||
-        (s.collective_transport != "write" && s.collective_transport != "send") ||
+        (s.collective_transport != "write" && s.collective_transport != "flag" &&
+         s.collective_transport != "send") ||
         (s.embed_sharding != "replicated" && s.embed_sharding != "vocab") ||
         (s.mtp_head != "checkpoint" && s.mtp_head != "fp8") ||
         (s.prefill_attention != "bf16" && s.prefill_attention != "fp8") ||

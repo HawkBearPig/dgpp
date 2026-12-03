@@ -1,0 +1,142 @@
+#pragma once
+// Amazon Ergo's row kernels (docs/ergo_plan.md §4): the pieces of
+// ErgoDecoderLayer between the projections, in the reference's arithmetic
+// (transformers 5.25 models/ergo/modeling_ergo.py). The residual stream is
+// fp32 and the branches are bf16:
+//
+//   norm        x = bf16(h * rsqrt(mean(h^2) + eps) * w)             (ErgoRMSNorm into a branch)
+//   merge       h = gb * (b * rsqrt(mean(b^2) + eps) * w) + gr * h   (the post-branch norm of the
+//               bf16 branch output b, then ErgoResidualGate with its two multipliers)
+//   qkv finish  per head: bf16 of the fused projection's fp32 dot (the Linear's rounding), the
+//               per-head RMSNorm on q and k with fp32 weights and one rounding, the rotary
+//               embedding on adjacent pairs (2i, 2i + 1) in fp32 with one rounding, q to a bf16
+//               buffer and k / v appended to the layer's paged cache
+//   rotary      cos / sin of pos * inv_freq with float64 angles, narrowed to fp32
+//   relu2       bf16(relu(x)^2), a NaN kept                           (the dense MLP's activation)
+//   combine     per token: each route's row y_j normalized with its expert's scale,
+//               z_j = bf16(y_j * rsqrt(mean(y_j^2) + eps) * scale[e_j]); the weighted sum in fp32
+//               in ascending expert order with bf16-rounded weights, rounded to bf16; the shared
+//               expert's row normalized with its own scale; out = bf16(routed + shared)
+//   embedding   the fp32 rows of the fed tokens, or (a vocabulary-sharded table) the rank's rows
+//               as three bf16 terms whose fp32 sum is the value, and their merge after the fold
+//
+// Every mean's sum has a fixed order (a thread's elements in ascending
+// order, the threads of a warp in a shuffle tree, the warps in ascending
+// order), so a row's result does not depend on the rows beside it. Every
+// kernel is capturable and waits on its programmatic dependency first.
+// Rows with pos < 0 are padding where a position is taken: they write no
+// cache row.
+#include <cstddef>
+#include <cstdint>
+
+#include <cuda_runtime.h>
+
+namespace dgpp {
+
+constexpr int kErgoHeadDim = 128;
+
+void ergo_norm_bf16(const float* h, const float* weight, uint16_t* x, int rows, int hidden, float eps,
+                    cudaStream_t stream);
+
+// branch: bf16 rows of `hidden` at branch_stride elements.
+void ergo_branch_merge(const uint16_t* branch, size_t branch_stride, const float* weight, const float* gate_branch,
+                       const float* gate_residual, float* h, int rows, int hidden, float eps, cudaStream_t stream);
+
+// inv_freq: fp32 [64], the reference's table (ergo_rope_inv_freq). out:
+// fp32 [rows, 128], pair i of a row at [2 i] (cos) and [2 i + 1] (sin).
+void ergo_rope_inv_freq(double theta, float* inv_freq);
+void ergo_rope_table(const int64_t* pos, const float* inv_freq, float* out, int rows, cudaStream_t stream);
+
+// The fused projection's fp32 rows qkv [rows, qkv_stride], heads in [Q
+// (local_heads) | K (kv_heads) | V (kv_heads)] order, 128 wide each.
+// q_norm / k_norm: fp32 [128]. rope: the rows' table (null: no rotary
+// embedding). q_out: bf16 rows of local_heads x 128 at q_stride. The k and
+// v heads go to the cache rows of (req_ids[r], pos[r]) through the block
+// table: k_cache / v_cache bf16 [slots, kv_heads * 128].
+struct ErgoQkvFinish {
+  const float* qkv = nullptr;
+  int64_t qkv_stride = 0;
+  const float* q_norm = nullptr;
+  const float* k_norm = nullptr;
+  const float* rope = nullptr;
+  float eps = 1e-12f;
+  const int32_t* req_ids = nullptr;
+  const int64_t* pos = nullptr;
+  int rows = 0;
+  int local_heads = 0;
+  int kv_heads = 0;
+  const int32_t* block_tables = nullptr;
+  int blocks_per_request = 0;
+  int block_tokens = 0;
+  uint16_t* q_out = nullptr;
+  int64_t q_stride = 0;
+  uint16_t* k_cache = nullptr;
+  uint16_t* v_cache = nullptr;
+};
+void ergo_qkv_finish(const ErgoQkvFinish& a, cudaStream_t stream);
+
+void ergo_relu2_bf16(const uint16_t* in, uint16_t* out, int64_t n, cudaStream_t stream);
+// The same in place over the first `width` elements of `rows` rows at
+// `stride` (a buffer whose rows are wider than the matrix that wrote them).
+void ergo_relu2_rows_bf16(uint16_t* buf, size_t stride, int rows, int width, cudaStream_t stream);
+
+// y: bf16 [rows * (top_k + 1), hidden] in the slot layout (row t's routes
+// j < top_k, then its shared expert). ids int32 [rows, top_k] ascending,
+// weights fp32 [rows, top_k] (rounded to bf16 here, as the reference rounds
+// them). expert_scale fp32 [experts, hidden], shared_scale fp32 [hidden].
+// out: bf16 [rows, hidden].
+// slot_row (nullable): the grouped layout. Row t's route j is row
+// slot_row[t * top_k + j] of y and its shared expert's row is row
+// shared_row0 + t, in place of the slot layout's rows.
+// rnorm: scratch, fp32 [rows * (top_k + 1)] (every route row's normalizer).
+// tokens (nullable): the launch combines only the `rows` token rows it
+// lists, each at its own row of y, ids, weights and out. The rows it does
+// not list are left alone.
+void ergo_moe_combine(const uint16_t* y, const int32_t* ids, const float* weights, const float* expert_scale,
+                      const float* shared_scale, uint16_t* out, float* rnorm, int rows, int hidden, int top_k,
+                      float eps, cudaStream_t stream, const int32_t* slot_row = nullptr, int shared_row0 = 0,
+                      const int32_t* tokens = nullptr);
+
+// The grouped rows' places in the slot layout: out_rows[slot_row[t * top_k + j]]
+// = t * (top_k + 1) + j for every route, and out_rows[tokens * top_k + t]
+// = t * (top_k + 1) + top_k for the shared expert's rows, which follow the
+// routed ones in token order. out_rows: int32 [tokens * (top_k + 1)].
+void ergo_route_out_rows(const int32_t* slot_row, int32_t* out_rows, int tokens, int top_k, cudaStream_t stream);
+
+// h[r, :] = embed[tokens[r] - vocab_begin, :] (the whole table: vocab_begin 0).
+void ergo_embed_gather(const float* embed, const int64_t* tokens, int vocab_begin, float* h, int rows, int hidden,
+                       cudaStream_t stream);
+// The sharded form: terms bf16 [rows, 3 * hidden] = (a | b | c) with
+// a = bf16(x), b = bf16(x - a), c = bf16(x - a - b) for a token of this
+// rank's range [vocab_begin, + vocab_count), zeros for any other token. The
+// ranks' buffers summed element by element hold each row's terms once;
+// ergo_embed_merge then writes h = (a + b) + c, the fp32 value exactly.
+void ergo_embed_gather_terms(const float* embed, const int64_t* tokens, int vocab_begin, int vocab_count,
+                             uint16_t* terms, int rows, int hidden, cudaStream_t stream);
+void ergo_embed_merge(const uint16_t* terms, float* h, int rows, int hidden, cudaStream_t stream);
+// A draft model's input rows: out bf16 [rows, hidden] = bf16(embed row) for a
+// token of this rank's range [vocab_begin, + vocab_count), zeros for any
+// other token. The ranks' buffers summed hold each row once.
+void ergo_embed_gather_bf16(const float* embed, const int64_t* tokens, int vocab_begin, int vocab_count, uint16_t* out,
+                            int rows, int hidden, cudaStream_t stream);
+// out = bf16(x), element by element (round to nearest even).
+void ergo_round_bf16(const float* x, uint16_t* out, int64_t elems, cudaStream_t stream);
+
+// The sliding layers' window caches (models/ergo/window_cache.hpp): each
+// layer's K and V plane is bf16 [requests * ring_tokens, width], a
+// request's positions at slot req * ring_tokens + pos % ring_tokens. A
+// snapshot blob holds a 16-byte head (the position, int64) and per layer
+// the K rows then the V rows of the `rows` positions before it, oldest
+// first (positions below zero are zeros). The restore reads the position
+// from the blob.
+void ergo_window_snapshot(const uint16_t* k_planes, const uint16_t* v_planes, size_t plane_elems, int layers,
+                          int width, int req, int ring_tokens, int64_t pos, int rows, uint8_t* blob,
+                          cudaStream_t stream);
+void ergo_window_restore(const uint8_t* blob, uint16_t* k_planes, uint16_t* v_planes, size_t plane_elems, int layers,
+                         int width, int req, int ring_tokens, int rows, cudaStream_t stream);
+constexpr size_t kErgoWindowBlobHead = 16;
+inline size_t ergo_window_blob_bytes(int layers, int width, int rows) {
+  return kErgoWindowBlobHead + static_cast<size_t>(layers) * 2 * static_cast<size_t>(rows) * static_cast<size_t>(width) * 2;
+}
+
+}  // namespace dgpp
