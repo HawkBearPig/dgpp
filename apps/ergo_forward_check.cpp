@@ -28,6 +28,11 @@
 //                      [--schedule-min-depth N] [--schedule-fixed]  its constants
 //                      [--schedule-per-request]  engine.mtp_schedule_per_request: a batch verifies
 //                                           each request's own depth
+//                      [--sampling-picker] [--temperature X]  with --graph-steps: the engine on the
+//                                           sampling picker, as dgpp-serve builds it, the
+//                                           requests greedy or sampling at X with top-k 16
+//                      [--mtp-draft sampled|greedy] [--schedule-sampled-scale X]  engine.mtp_draft and
+//                                           engine.mtp_schedule_sampled_scale for sampled requests
 //                                           (engine.mtp_schedule_*; --schedule-fixed: adapt off)
 //                      [--bulk-slots N] [--bulk-inflight N] [--bulk-pace-gbps X] [--bulk-slot-tokens N]
 //                                           the bus's bulk geometry for the prefill folds: slots a
@@ -136,6 +141,10 @@ int main(int argc, char** argv) {
   int fold_iters = 2000, lanes = 0;
   bool fold_eager = false;  // the fold bench on the host-driven reducer (a short prefill's folds)
   bool schedule_per_request = false;  // engine.mtp_schedule_per_request
+  bool sampling_picker = false;       // the graph engine on the sampling picker, as dgpp-serve builds it
+  float temperature = 0.0f;           // --temperature: the graph requests sample (top-k 16) where above 0
+  std::string mtp_draft = "sampled";  // engine.mtp_draft for sampled requests: sampled (this drafter's auto) | greedy
+  float schedule_sampled_scale = 0.93f;  // engine.mtp_schedule_sampled_scale
   int draft_trace = 0;      // 1: a line a request a pass (confidence, depth, committed); 2: and the whole block verified
   std::vector<std::vector<int64_t>> more_ids;  // --more-ids: request r > 0 reads more_ids[r - 1] where one is given
   auto next = [&](int& i) -> std::string {
@@ -210,6 +219,13 @@ int main(int argc, char** argv) {
         }
       }
       else if (a == "--schedule-per-request") schedule_per_request = true;
+      else if (a == "--sampling-picker") sampling_picker = true;
+      else if (a == "--mtp-draft") mtp_draft = next(i);
+      else if (a == "--schedule-sampled-scale") schedule_sampled_scale = std::stof(next(i));
+      else if (a == "--temperature") {
+        temperature = std::stof(next(i));
+        sampling_picker = true;
+      }
       else if (a == "--draft-trace") draft_trace = 1;
       else if (a == "--draft-trace-full") draft_trace = 2;
       else if (a == "--draft-trace-sweep") draft_trace = 3;
@@ -379,6 +395,16 @@ int main(int argc, char** argv) {
     if (steps > 0)
       DGPP_CUDA_OK(cudaHostAlloc(reinterpret_cast<void**>(&scratch),
                                  sizeof(uint16_t) * dgpp::kPickScratchElems(std::max(world, 1)), cudaHostAllocDefault));
+    // The sampling picker's host scratch (the prefix exchange and the
+    // fallback's logits gather).
+    void* sample_prefix = nullptr;
+    void* sample_gather = nullptr;
+    if (sampling_picker && graph_steps > 0) {
+      DGPP_CUDA_OK(cudaHostAlloc(&sample_prefix, 2 * dgpp::fabric_sampling_prefix_scratch_elems(std::max(world, 1)),
+                                 cudaHostAllocDefault));
+      DGPP_CUDA_OK(cudaHostAlloc(&sample_gather, 2 * dgpp::sampling_gather_scratch_elems(cfg.vocab_size),
+                                 cudaHostAllocDefault));
+    }
     const auto report_steps = [&](const char* name, const std::vector<double>& step_ms, const std::vector<int64_t>& gen,
                                   double prefill_ms) {
       std::vector<double> sorted(step_ms);
@@ -409,9 +435,13 @@ int main(int argc, char** argv) {
     if (graph_steps > 0) {
       if (world < 2) throw std::runtime_error("--graph-steps needs a world of two or more (the graph engine's bus)");
       dgpp::GraphEngineAdapter<dgpp::ErgoModel> eng(&model, bus.get(), rank, world, scratch, cfg.vocab_size, 600000,
-                                                   /*batch_min_live=*/2);
+                                                   /*batch_min_live=*/2, static_cast<uint16_t*>(sample_prefix),
+                                                   static_cast<uint16_t*>(sample_gather));
+      if (mtp_draft != "sampled" && mtp_draft != "greedy") throw std::runtime_error("--mtp-draft is sampled or greedy");
+      if (sampling_picker && model.dflash2_enabled()) eng.set_proposal_drafts(mtp_draft == "sampled");
       if (schedule) {
         if (!model.dflash2_enabled()) throw std::runtime_error("--mtp-schedule needs --draft-dir");
+        if (sampling_picker) eng.set_sampled_schedule_scale(schedule_sampled_scale);
         // No lambda given: the rate of a pass that verifies one row, as the serve app derives it.
         const float lambda = schedule_lambda > 0 ? schedule_lambda
                                                  : dgpp::verify_reservation_lambda(schedule_base_ms, schedule_row_ms);
@@ -445,6 +475,12 @@ int main(int argc, char** argv) {
           std::vector<int64_t> prompt(ids);
           if (r > 0 && static_cast<size_t>(r) <= more_ids.size()) prompt = more_ids[static_cast<size_t>(r) - 1];
           else if (r > 0 && T > 16) std::rotate(prompt.begin() + 2, prompt.begin() + 2 + (r * 13) % (T - 8), prompt.end() - 6);
+          if (sampling_picker) {
+            dgpp::sample::Params params;
+            params.temperature = temperature;
+            params.top_k = 16;
+            eng.configure_sampling(r, params, 1234 + static_cast<uint64_t>(r));
+          }
           const auto p0 = std::chrono::steady_clock::now();
           gen[static_cast<size_t>(r)].push_back(eng.prefill(r, prompt));
           prefill_ms += ms(p0, std::chrono::steady_clock::now());

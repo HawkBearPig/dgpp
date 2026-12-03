@@ -1191,6 +1191,12 @@ struct ErgoFamily final : ServeFamily {
                                   " is not implemented for the Ergo K/V cache (bf16 or fp8)");
   }
   const char* name() const override { return "ergo"; }
+  // A sampled request drafts the DSpark block's argmax and takes the
+  // scheduled verify depth. A drawn draft is accepted no more often and its
+  // request verifies the whole block every pass: at temperature 0.8 on four
+  // nodes, 29.3 tokens/s against 39.5 at one request and 34.9 against 53.2
+  // at four, where plain decode gives 25.4 and 46.4.
+  bool greedy_draft_default() const override { return true; }
   int64_t vocab_size() const override { return cfg.vocab_size; }
   const std::vector<int64_t>& eos_token_ids() const override { return cfg.eos_token_ids; }
   int64_t position_limit() const override { return cfg.max_position_embeddings; }

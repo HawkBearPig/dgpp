@@ -247,7 +247,7 @@ void device_sample_local(float* logits, int rows, int vocab_count, int vocab_beg
                          const uint32_t* masks, int mask_stride, const uint64_t* carry_digest,
                          uint16_t* table, PickLocal* locals, double* scratch, cudaStream_t stream,
                          const PickVerdict* row_select = nullptr, int source_row_stride = 0,
-                         const int32_t* request_map = nullptr);
+                         const int32_t* request_map = nullptr, const int32_t* spans = nullptr);
 
 // Kernel 2 (after the fold), one block per request plus the digest pass:
 // decodes every rank's group, merges the k-way prefix in canonical order
@@ -282,7 +282,12 @@ void device_sample_verdict(const uint16_t* table, int rows, int world, int rank,
                            const DraftProposal* proposals_in = nullptr,
                            DraftProposal* proposals_out = nullptr,
                            DraftProposal* proposals_out_host = nullptr, int draft_index = 0,
-                           const int32_t* request_map = nullptr, int block_verify = 0);
+                           const int32_t* request_map = nullptr, int block_verify = 0,
+                           const int32_t* spans = nullptr);
+// `spans` (both kernels, device, read when they run): a ragged verify batch.
+// Request q's rows are [spans[2 q], spans[2 q] + spans[2 q + 1]), at most
+// rows_per_request of them, contiguous in request order, `rows` their sum.
+// positions is then indexed by row, as fed and the masks already are.
 
 // counts[token] += delta (the host's correction of a request's context after
 // a fallback it decided: a provisionally rejected draft joins the table

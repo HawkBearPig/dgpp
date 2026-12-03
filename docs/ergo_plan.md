@@ -395,13 +395,10 @@ The draft model runs and is not tuned:
   With that pair as the schedule's constants the draft measured the same
   on one prompt and 2 to 6 % slower on the code prompt than with the
   template's 9.5 and 46.3, so the template keeps its pair.
-* A batched pass can verify each request's own depth
-  (`engine.mtp_schedule_per_request`): the batch takes the draft rows of
-  highest predicted survival across its requests. The engine has it on the
-  greedy picker, which `ergo_forward_check` uses. `dgpp-serve` builds its
-  engines with the sampling picker, whose verdict takes equal rows a
-  request, so the template keeps one depth a batch until that verdict takes
-  a request's span. On four
+* A batched pass verifies each request's own depth
+  (`engine.mtp_schedule_per_request`, on in the template): the batch takes
+  the draft rows of highest predicted survival across its requests, on the
+  greedy picker and on the sampling picker `dgpp-serve` builds. On four
   different prompts at four live requests the draft gives 53.0 tokens/s
   against 46.5 plain, and on two prompts at two requests 42.5 against 35.0.
   At one request it gives 38.3 against 25.6 on a code prompt and 28.7 on a
@@ -409,6 +406,13 @@ The draft model runs and is not tuned:
   ran at 46.7 and the two at 39.6: in one traced pass a request had all
   seven proposals accepted and its three neighbours none, and the batch
   verified three rows of each.
+* A sampled request drafts the block's argmax (the family's
+  `engine.mtp_draft` default) and follows the schedule. At temperature 0.8
+  the draft gives 39.5 tokens/s against 25.4 plain at one request and 53.2
+  against 46.4 at four. A draft drawn from the block's distribution is
+  accepted no more often (3.5 tokens a pass either way at one request) and
+  its request verifies the whole block every pass: 29.3 at one request and
+  34.9 at four.
 * What a pass costs on four requests: 99 ms with no draft row verified and
   about 9.3 ms a verified row, where a plain step takes 86 ms. The 13 ms
   are the draft block and the tap sums, paid whatever is verified. The

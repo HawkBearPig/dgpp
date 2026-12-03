@@ -81,9 +81,8 @@ project procedures and design guidance live in `docs/`.
   depth for the batch from the requests' mean survival. For block drafts
   scheduled from depth 0 and greedy requests, in families whose pass can
   hold different rows a request (Ergo and MiniMax declare `kRaggedVerify`),
-  on an engine with the greedy picker. `dgpp-serve` builds its engines with
-  the sampling picker, whose verdict takes equal rows a request, and
-  refuses the key for now.
+  on the greedy picker and on the sampling picker `dgpp-serve` builds. The
+  Ergo template turns it on.
   - *Result.* Ergo on four nodes, four different prompts at four live
     requests: 53.0 tokens/s against 46.5 plain, where one depth a batch
     gave 46.7. Two prompts at two requests: 42.5 against 35.0 plain and
@@ -94,14 +93,27 @@ project procedures and design guidance live in `docs/`.
     and three had none, and the batch verified three of each.
   - *How.* A pass holds its requests' rows packed by request, and a graph
     is captured for each total of verify rows a family uses (every count
-    to four, then 6, 8, 12, 16, 20 and 28). The host stages the rows'
+    to four, then 6, 7, 8, 10, 14, 21 and 28). The host stages the rows'
     request table
     before each launch. The walk, the attention, the caches and the block
     draft already took every row's request and position from device
     tables. The feed gather, the positions and the greedy verdict take a
     request's span (`glm_spec_gather_feed_spans`,
     `glm_spec_positions_spans`, `spans` in `device_pick_verdict_batched`).
-  - *Tools.* `ergo_forward_check --schedule-per-request`, `--more-ids` for
+  - *Sampled requests.* The sampling kernels take a request's span too
+    (`spans` in `device_sample_local` and `device_sample_verdict`), with
+    the masks staged by pass row and the fallback's logits rows read at the
+    request's span. A request with no schedulable confidence, a fresh slot
+    or one that draws its drafts, verifies its whole block beside the
+    others' own depths. In a one-depth batch it held every request at the
+    whole block.
+  - *Ergo's sampled requests draft the argmax.* `engine.mtp_draft: auto`
+    resolves to greedy for Ergo, as for the DeepSeek DSpark drafts, so a
+    sampled request follows the schedule. At temperature 0.8 on four nodes:
+    39.5 tokens/s against 29.3 with drawn drafts at one request (25.4
+    plain), and 53.2 against 34.9 at four (46.4 plain).
+  - *Tools.* `ergo_forward_check --schedule-per-request`, `--sampling-picker`,
+    `--temperature`, `--mtp-draft`, `--more-ids` for
     a real prompt per request (a request used to read the first prompt with
     its body rotated, which is not text: the confidence head misjudges it),
     and `--draft-trace`, `--draft-trace-full` and `--draft-trace-sweep`,

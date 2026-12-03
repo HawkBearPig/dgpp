@@ -1311,9 +1311,9 @@ class DevicePicker {
     int rows_per_request = 0;
     const int64_t* positions = nullptr;
     int position_stride = 0;
-    // A ragged batch (greedy verdicts only): the device spans, request q's
-    // rows at [spans[2 q], + spans[2 q + 1]). rows_per_request is then the
-    // most rows a request may hold and positions is indexed by row.
+    // A ragged verify batch: the device spans, request q's rows at
+    // [spans[2 q], + spans[2 q + 1]). rows_per_request is then the most rows
+    // a request may hold and positions is indexed by row.
     const int32_t* spans = nullptr;
     const PickVerdict* row_select = nullptr;
     int source_row_stride = 0;
@@ -1555,7 +1555,7 @@ class DevicePicker {
                         in.fed, in.positions, position_stride(in), in.counts, in.bias, in.masks,
                         in.mask_stride, carry_, table_, locals_ + in.slot * kPickMaxRows,
                         sample_scratch_, stream, in.row_select,
-                        in.row_select != nullptr ? source_stride(in) : 0, in.request_map);
+                        in.row_select != nullptr ? source_stride(in) : 0, in.request_map, in.spans);
   }
   void sample_verdict(cudaStream_t stream, const Inputs& in) {
     device_sample_verdict(table_, in.rows, world_, rank_, candidates_, in.vocab_size, in.specs,
@@ -1564,7 +1564,7 @@ class DevicePicker {
                           verdict_slot(in.slot), device_verdict_slot(in.slot),
                           outcomes_ + in.slot * kPickMaxRequests, carry_, stream, in.proposals_in,
                           in.proposals_out, in.proposals_out_host, in.draft_index, in.request_map,
-                          in.block_verify);
+                          in.block_verify, in.spans);
   }
 
   net::CollectiveBus& bus_;

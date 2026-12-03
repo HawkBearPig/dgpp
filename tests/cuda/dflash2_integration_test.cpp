@@ -115,7 +115,8 @@ void check_prefix(Factory make) {
 
 template <class Model, class Factory>
 auto check_graph(Factory make, uint16_t port, bool sampled = false, bool screened = false,
-                 std::vector<std::vector<uint8_t>>* states = nullptr, int slots = 2, bool per_request = false) {
+                 std::vector<std::vector<uint8_t>>* states = nullptr, int slots = 2, bool per_request = false,
+                 bool sampling_picker = false, bool mixed = false) {
   constexpr int world = 2;
   std::vector<std::unique_ptr<dgpp::net::CollectiveBus>> buses;
   for (int rank = 0; rank < world; ++rank) {
@@ -153,7 +154,9 @@ auto check_graph(Factory make, uint16_t port, bool sampled = false, bool screene
         if (screened) require(model->draft_head_blocks() == 1, "drafter did not initialize its requested head screen");
       DGPP_CUDA_OK(cudaHostAlloc(&scratch, sizeof(uint16_t) * dgpp::kPickScratchElems(world),
                                   cudaHostAllocDefault));
-      if (sampled) {
+      // The sampling picker (as dgpp-serve builds every engine), with greedy
+      // requests when `sampled` is off.
+      if (sampled || sampling_picker) {
         DGPP_CUDA_OK(cudaHostAlloc(&prefix, 2 * dgpp::fabric_sampling_prefix_scratch_elems(world),
                                     cudaHostAllocDefault));
         DGPP_CUDA_OK(cudaHostAlloc(&gather, 2 * dgpp::sampling_gather_scratch_elems(512),
@@ -162,7 +165,8 @@ auto check_graph(Factory make, uint16_t port, bool sampled = false, bool screene
       {
         dgpp::GraphEngineAdapter<Model> engine(model.get(), buses[rank].get(), rank, world,
                                                scratch, 512, 60000, 2, prefix, gather);
-        require(model->dflash2_proposals_armed() == sampled, "engine did not arm sampled draft proposals");
+        require(model->dflash2_proposals_armed() == (sampled || sampling_picker),
+                "engine did not arm sampled draft proposals");
         // A block drafter's schedule may verify no draft at all: the
         // pending token alone, then the next block.
         engine.configure_verify_schedule(true, 8.f, 0.045f, 0, 28.f, false, 3);
@@ -184,7 +188,8 @@ auto check_graph(Factory make, uint16_t port, bool sampled = false, bool screene
         for (int req = 0; req < slots; ++req) live.push_back(req);
         for (int req : live) {
           dgpp::sample::Params params;
-          params.temperature = sampled ? .8f : 0.f;
+          // `mixed`: the even requests sample and the odd ones are greedy.
+          params.temperature = sampled && (!mixed || req % 2 == 0) ? .8f : 0.f;
           params.top_k = 16;
           engine.configure_sampling(req, params, 1234 + req);
           transcripts[rank][req].push_back(engine.prefill(req, prompt(48 + req * 4, req)));
@@ -508,6 +513,46 @@ DGPP_TEST(minimax_dspark_four_slot_graph_by_request_tp) {
                        by_request[req].begin()),
             "a request's tokens differ between one depth a pass and a depth a request");
   }
+}
+DGPP_TEST(minimax_dspark_four_slot_graph_by_request_sampling_picker_tp) {
+  // The engine as dgpp-serve builds it, with the sampling picker: greedy
+  // requests still take a depth each, on the greedy verdict, and commit the
+  // tokens of the one-depth run on the greedy picker.
+  const auto one_depth = check_graph<dgpp::MinimaxModel>(minimax_factory(true, 4), 29978, false, false, nullptr, 4);
+  const auto by_request = check_graph<dgpp::MinimaxModel>(minimax_factory(true, 4), 29978, false, false, nullptr, 4,
+                                                          /*per_request=*/true, /*sampling_picker=*/true);
+  require(one_depth.size() == by_request.size(), "the two runs decoded different request counts");
+  for (size_t req = 0; req < one_depth.size(); ++req) {
+    const size_t n = std::min(one_depth[req].size(), by_request[req].size());
+    require(n >= 5, "a request committed too few tokens to compare");
+    require(std::equal(one_depth[req].begin(), one_depth[req].begin() + static_cast<std::ptrdiff_t>(n),
+                       by_request[req].begin()),
+            "a greedy request's tokens differ on the sampling picker with a depth a request");
+  }
+}
+// Sampled requests verify their whole block in both forms, so they draw the
+// same numbers and commit the same tokens whether the batch is packed at one
+// depth or by request. In the mixed run the greedy requests beside them take
+// the hook's depths, which a one-depth batch cannot (a sampled request holds
+// it at the whole block), and still commit the one-depth run's tokens.
+DGPP_TEST(minimax_dspark_four_slot_sampled_graph_by_request_tp) {
+  const auto same_prefix = [](const auto& a, const auto& b, const char* what) {
+    require(a.size() == b.size(), "the two runs decoded different request counts");
+    for (size_t req = 0; req < a.size(); ++req) {
+      const size_t n = std::min(a[req].size(), b[req].size());
+      require(n >= 5, "a request committed too few tokens to compare");
+      require(std::equal(a[req].begin(), a[req].begin() + static_cast<std::ptrdiff_t>(n), b[req].begin()), what);
+    }
+  };
+  const auto one_depth = check_graph<dgpp::MinimaxModel>(minimax_factory(true, 4), 29978, true, false, nullptr, 4);
+  const auto by_request =
+      check_graph<dgpp::MinimaxModel>(minimax_factory(true, 4), 29978, true, false, nullptr, 4, /*per_request=*/true);
+  same_prefix(one_depth, by_request, "a sampled request's tokens differ between one depth a pass and a depth a request");
+  const auto mixed_one = check_graph<dgpp::MinimaxModel>(minimax_factory(true, 4), 29978, true, false, nullptr, 4,
+                                                         false, false, /*mixed=*/true);
+  const auto mixed_rows = check_graph<dgpp::MinimaxModel>(minimax_factory(true, 4), 29978, true, false, nullptr, 4,
+                                                          /*per_request=*/true, false, /*mixed=*/true);
+  same_prefix(mixed_one, mixed_rows, "a request's tokens differ in a batch of sampled and greedy requests");
 }
 DGPP_TEST(minimax_dspark_four_slot_sampled_graph_tp) {
   check_graph<dgpp::MinimaxModel>(minimax_factory(true, 4), 29978, true, false, nullptr, 4);

@@ -923,8 +923,11 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
   // rows, where the schedule otherwise takes one depth for the batch. After
   // configure_verify_schedule and before the first capture. For a block
   // drafter scheduled from depth 0 in a family that declares kRaggedVerify.
-  // A step with a sampled or fresh slot, a prefill group or a depth-capped
-  // family keeps the one-depth replay.
+  // On the sampling picker the pass records the sampling verdict over the
+  // requests' spans. A fresh slot, or a sampled one the schedule does not
+  // cover, verifies its whole block beside the others' own depths. A step
+  // with a prefill group or on a depth-capped family keeps the one-depth
+  // replay.
   void configure_schedule_per_request(bool on) {
     drain();
     for (const std::array<cudaGraphExec_t, 2>& e : scalar_execs_)
@@ -942,17 +945,13 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
                                   "engine.mtp_schedule_min_depth 0");
     if (!ragged_verify())
       throw std::invalid_argument("engine.mtp_schedule_per_request: this family keeps equal rows a request in a pass");
-    // The sampling picker's verdict, masks and fallback rows index a pass by
-    // equal rows a request. Until they take a request's span, an engine built
-    // with it (dgpp-serve builds every engine so) keeps one depth a batch.
-    if (sampling_)
-      throw std::invalid_argument("engine.mtp_schedule_per_request: the sampling picker keeps one depth a batch; "
-                                  "the key applies to an engine on the greedy picker");
     // The totals a family replays: every count up to four rows, then wider
     // steps to its slots' whole blocks or the decode rows left beside its
-    // pending tokens. A graph is about 26 MiB of device memory, two a total.
-    // Their variants follow the mixed ones.
-    static constexpr int kTotals[] = {0, 1, 2, 3, 4, 6, 8, 12, 16, 20, 28, 40, 56};
+    // pending tokens, the multiples of a seven-draft block among them (a
+    // request with no schedulable confidence verifies its whole block). A
+    // graph is about 26 MiB of device memory, two a total. Their variants
+    // follow the mixed ones.
+    static constexpr int kTotals[] = {0, 1, 2, 3, 4, 6, 7, 8, 10, 14, 21, 28, 35, 42, 49, 56};
     const int depths = std::max(1, static_cast<int>(depth_options_.size()));
     const int family_count = static_cast<int>(families_.size());
     int variant = 2 * (slots_ + family_count) * depths + 2 * family_count * depths;
@@ -973,6 +972,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
           "engine.mtp_schedule_per_request needs {} graph variants and the bus holds {}: lower "
           "engine.mtp_schedule_options",
           variant, net::kBusMaxGraphVariants));
+    sched_certain_.assign(static_cast<size_t>(std::max(1, depth_)), 30.0f);  // a logit of 30: survival 1
     sched_rows_ = true;
     DGPP_LOG_INFO("rank {}: scheduled verify depth by request in a batch ({}; {} graph variants in all)", rank_, shape,
                   variant);
@@ -1353,7 +1353,10 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
             const int cap = families_[f].max_rows;  // > 0: no full-block variant, the options that fit
             if (cap > 0 && !family_usable(f)) continue;
             if (cap == 0) ensure_batch_graph(static_cast<int>(f));
-            if (schedule_ && spec_enabled())
+            // (With the per-request depths on, a family that has their
+            // graphs replays a one-depth reduced variant only when a whole
+            // block does not fit its totals: those are captured on first use.)
+            if (schedule_ && spec_enabled() && !(sched_rows_ && !families_[f].rows_totals.empty()))
               for (size_t di = 0; di + 1 < depth_options_.size(); ++di)
                 if (cap == 0 || 1 + depth_options_[di] <= cap)
                   ensure_sched_batch_graph(static_cast<int>(f), static_cast<int>(di));
@@ -2035,8 +2038,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
     if (!capped) ensure_batch_graph(family);
     ++family_steps_[static_cast<size_t>(family)];
     // Each request's own depth, when the family and the step allow it.
-    if (sched_rows_ && schedule_ && spec_enabled() && !capped && prefill_reqs.empty() && !sampling_ &&
-        !fam.rows_totals.empty()) {
+    if (sched_rows_ && schedule_ && spec_enabled() && !capped && prefill_reqs.empty() && !fam.rows_totals.empty()) {
       std::vector<int> depths;
       const int ti = choose_batch_rows(reqs, family, &depths);
       if (ti >= 0) return step_family_rows(reqs, family, ti, depths);
@@ -2205,6 +2207,18 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
         fed_drafts_[static_cast<size_t>(req)] = drafts_[static_cast<size_t>(req)];
       if (block_cands_ > 0) fed_cands_[static_cast<size_t>(req)] = drafts_cands_[static_cast<size_t>(req)];
     }
+    // The stage gate uploads the pass's mask rows, by pass row: a
+    // constrained request's rows at its span, a zero header on every other
+    // row (an unconstrained request, a slot that is not live).
+    if (sampling_)
+      for (int q = 0; q < k; ++q) {
+        uint32_t* h = h_masks_ + static_cast<size_t>(row0_of[static_cast<size_t>(q)]) * mask_stride_;
+        const bool live = std::find(reqs.begin(), reqs.end(), q) != reqs.end();
+        if (live && grammar_[static_cast<size_t>(q)])
+          stage_mask_rows(q, rows_of[static_cast<size_t>(q)], h);
+        else
+          for (int t = 0; t < rows_of[static_cast<size_t>(q)]; ++t) h[static_cast<size_t>(t) * mask_stride_] = 0u;
+      }
     publish_stage(batch_index(family));
     wait_verdict(inflight_.back());
     if (!pipeline_) drain();
@@ -2222,34 +2236,50 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
   }
 
   // The per-request depths of a batched step and the family's total they
-  // sum to (its index), or -1 when the step keeps the one-depth replay: a
-  // request with no published confidence or a sampled one. A test hook
+  // sum to (its index), or -1 when the step keeps the one-depth replay (a
+  // whole block that does not fit the family's totals). A test hook
   // forces each request's depth: a sum between two totals takes the next
   // total up, the spare rows going to requests with drafts left.
   int choose_batch_rows(const std::vector<int>& reqs, int family, std::vector<int>* depths) {
     const auto& fam = families_[static_cast<size_t>(family)];
     std::vector<const float*> confs;
     std::vector<int> avail;
+    std::vector<double> scales;
     confs.reserve(reqs.size());
     avail.reserve(reqs.size());
-    for (const int req : reqs) {
+    scales.reserve(reqs.size());
+    std::vector<char> whole(reqs.size(), 0);
+    bool any_whole = false;
+    for (size_t i = 0; i < reqs.size(); ++i) {
+      const int req = reqs[i];
+      // No confidence to schedule by (a fresh slot, or a sampled one the
+      // schedule does not cover): that request verifies its whole block,
+      // as the one-depth batch would for every request beside it. Its rows
+      // enter the rule as certain, so they are the first the batch takes.
       const float* conf = wait_confidence(req);
-      if (conf == nullptr || sampled_slot(req)) return -1;
+      if (conf == nullptr) {
+        conf = sched_certain_.data();
+        whole[i] = 1;
+        any_whole = true;
+      }
       confs.push_back(conf);
       avail.push_back(drafts_available(req));
+      scales.push_back(!whole[i] && sampled_slot(req) ? static_cast<double>(sched_sampled_scale_) : 1.0);
     }
+    if (any_whole) ++sched_full_forced_;
     const int n = static_cast<int>(reqs.size());
     depths->assign(reqs.size(), 0);
     int total = scheduled_verify_rows_batch(confs.data(), n, depth_, avail.data(), sched_row_ms_, lambda_now(),
-                                            /*accept_scale=*/nullptr, fam.rows_totals.data(),
+                                            scales.data(), fam.rows_totals.data(),
                                             static_cast<int>(fam.rows_totals.size()), depths->data());
     if (depth_hook_) {
       total = 0;
       for (int i = 0; i < n; ++i) {
-        (*depths)[static_cast<size_t>(i)] =
-            std::clamp(depth_hook_(reqs[static_cast<size_t>(i)], (*depths)[static_cast<size_t>(i)],
-                                   confs[static_cast<size_t>(i)], depth_),
-                       0, avail[static_cast<size_t>(i)]);
+        if (!whole[static_cast<size_t>(i)])
+          (*depths)[static_cast<size_t>(i)] =
+              std::clamp(depth_hook_(reqs[static_cast<size_t>(i)], (*depths)[static_cast<size_t>(i)],
+                                     confs[static_cast<size_t>(i)], depth_),
+                         0, avail[static_cast<size_t>(i)]);
         total += (*depths)[static_cast<size_t>(i)];
       }
       const auto up = std::lower_bound(fam.rows_totals.begin(), fam.rows_totals.end(), total);
@@ -2272,6 +2302,10 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
         --total;
       }
     }
+    // A request that must verify its whole block and could not (the totals
+    // or the trim cut it): the one-depth replay takes the step.
+    for (int i = 0; i < n; ++i)
+      if (whole[static_cast<size_t>(i)] && (*depths)[static_cast<size_t>(i)] != avail[static_cast<size_t>(i)]) return -1;
     const auto it = std::lower_bound(fam.rows_totals.begin(), fam.rows_totals.end(), total);
     if (it == fam.rows_totals.end() || *it != total)
       throw std::logic_error("graph engine: the batch's rows are not one of the family's totals");
@@ -2299,6 +2333,18 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
     in.fed = model_->device_tokens();
     in.positions = model_->device_positions();
     if constexpr (requires { model_->device_request_spans(); }) in.spans = model_->device_request_spans();
+    if (sampling_) {
+      // The sampling verdict, as verify_pick_inputs: the request tables are
+      // by request, the masks by pass row.
+      in.specs = d_specs_;
+      in.counts = d_counts_;
+      in.vocab_size = static_cast<int>(vocab_);
+      in.masks = d_masks_;
+      in.mask_stride = mask_stride_;
+      in.bias = d_bias_;
+      in.proposals_in = d_proposals_;
+      in.block_verify = block_verify_ ? 1 : 0;
+    }
     return in;
   }
 
@@ -2319,6 +2365,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
           record_stage_gate(index, 0, total);
           picker_->record(model_->stream(), rows_pick_inputs(k, total));
           glm_publish_seq(d_verdict_seq_ + index, h_verdict_seq_ + index, model_->stream());
+          snapshot_verify_rows(/*req=*/0, total, /*first_row=*/0);
           model_->session_graph_capture_commit_batch(picker_->device_verdict(0));
           model_->session_graph_capture_block_draft_batch(picker_->device_verdict(0), k);
           for (int q = 0; q < k; ++q) record_confidence_publish(q, q);
@@ -3662,7 +3709,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
         if (!inflight_.empty()) inflight_.back().redrafted.push_back(req);
         drain();
         next = serve_mtp_fallback(req, verdict_request, o, verify, fed_drafts,
-                                  &decided, batched, &report, rows);
+                                  &decided, batched, &report, rows, row0);
       }
     } else if (stochastic) {
       const SampleOutcome& o = picker_->outcome(0, verdict_request);
@@ -3760,7 +3807,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
                              const PickVerdict& verify,
                              const std::vector<int32_t>& fed_drafts,
                              std::vector<int32_t>* decided, bool batched,
-                             std::vector<sample::Result>* report, int replay_rows) {
+                             std::vector<sample::Result>* report, int replay_rows, int replay_row0 = -1) {
     const bool reporting = report_[static_cast<size_t>(req)];
     sample::Rng& rng = rng_[static_cast<size_t>(req)];
     std::vector<int32_t>& context = context_[static_cast<size_t>(req)];
@@ -3808,9 +3855,11 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
     // a sampled slot past the first of a reduced-depth batch gathered
     // another slot's row, which check_gathered_row refuses.)
     const auto gather_row = [&](size_t t) {
+      // (A ragged batch: the request's own first row of the pass.)
       const size_t slot_row0 =
-          batched ? static_cast<size_t>(compact_batches() ? verdict_request : req) *
-                        static_cast<size_t>(replay_rows)
+          batched ? (replay_row0 >= 0 ? static_cast<size_t>(replay_row0)
+                                      : static_cast<size_t>(compact_batches() ? verdict_request : req) *
+                                            static_cast<size_t>(replay_rows))
                   : static_cast<size_t>(req) * rows_per_request_;
       const float* src = d_verify_logits_ + (slot_row0 + t) * count;
       DGPP_CUDA_OK(cudaMemcpyAsync(h_fallback_row_, src, sizeof(float) * count,
@@ -4411,6 +4460,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
   // more live requests than the limit.
   bool sched_narrow_ = false;
   bool sched_rows_ = false;  // engine.mtp_schedule_per_request: a batch verifies each request's own depth
+  std::vector<float> sched_certain_;  // the confidence of a request that verifies its whole block
   // The REFILL option, index 1 behind the narrow one when the policy has no
   // option at the minimum depth: that depth verified, the block drafted, for
   // the step that follows a narrow one.
