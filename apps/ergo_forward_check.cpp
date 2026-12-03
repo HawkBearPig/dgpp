@@ -18,6 +18,11 @@
 //                                           DGPP_RESIDENT_CACHE_DIR, else off)
 //                      [--draft-dir DIR]    Amazon's DSpark draft: a pass proposes a block of
 //                                           tokens and the target verifies them
+//                      [--mtp-schedule]     with --draft-dir and --graph-steps: the verify depth
+//                                           follows the draft's confidence (engine.mtp_schedule)
+//                      [--schedule-row-ms X] [--schedule-base-ms X] [--schedule-lambda X]
+//                      [--schedule-min-depth N] [--schedule-fixed]  its constants
+//                                           (engine.mtp_schedule_*; --schedule-fixed: adapt off)
 //                      [--no-prefetch] [--prefetch-window-mib N] [--prefetch-rate light|full]
 //                                           the L2 prefetch windows off, their budget, their rate
 //                      [--no-layer-windows] the windows inside the attention layer off
@@ -95,6 +100,10 @@ int main(int argc, char** argv) {
   std::vector<int> request_counts{1};
   int64_t context = 0;
   std::string draft_dir;
+  // The scheduled verify depth (engine.mtp_schedule and its constants).
+  bool schedule = false, schedule_adapt = true;
+  float schedule_row_ms = 5.0f, schedule_base_ms = 90.0f, schedule_lambda = 0.0f;
+  int schedule_min_depth = 0;
   bool resident = true, build_image = false, prefetch = true, layer_windows = true;
   int prefetch_window_mib = -1;
   std::string prefetch_rate, layer_rate, collective_transport = "write";
@@ -156,6 +165,12 @@ int main(int argc, char** argv) {
       else if (a == "--lanes") lanes = std::stoi(next(i));
       else if (a == "--image-dir") image_dir = next(i);
       else if (a == "--draft-dir") draft_dir = next(i);
+      else if (a == "--mtp-schedule") schedule = true;
+      else if (a == "--schedule-row-ms") schedule_row_ms = std::stof(next(i));
+      else if (a == "--schedule-base-ms") schedule_base_ms = std::stof(next(i));
+      else if (a == "--schedule-lambda") schedule_lambda = std::stof(next(i));
+      else if (a == "--schedule-min-depth") schedule_min_depth = std::stoi(next(i));
+      else if (a == "--schedule-fixed") schedule_adapt = false;
       else throw std::runtime_error("unknown argument " + a);
     }
     if (ckpt.empty()) {
@@ -333,6 +348,14 @@ int main(int argc, char** argv) {
       if (world < 2) throw std::runtime_error("--graph-steps needs a world of two or more (the graph engine's bus)");
       dgpp::GraphEngineAdapter<dgpp::ErgoModel> eng(&model, bus.get(), rank, world, scratch, cfg.vocab_size, 600000,
                                                    /*batch_min_live=*/2);
+      if (schedule) {
+        if (!model.dflash2_enabled()) throw std::runtime_error("--mtp-schedule needs --draft-dir");
+        // No lambda given: the rate of a pass that verifies one row, as the serve app derives it.
+        const float lambda = schedule_lambda > 0 ? schedule_lambda
+                                                 : dgpp::verify_reservation_lambda(schedule_base_ms, schedule_row_ms);
+        eng.configure_verify_schedule(true, schedule_row_ms, lambda, schedule_min_depth, schedule_base_ms,
+                                      schedule_adapt);
+      }
       for (const int live_count : request_counts) {
         std::vector<std::vector<int64_t>> gen(static_cast<size_t>(live_count));
         std::vector<int> live;
@@ -350,10 +373,12 @@ int main(int argc, char** argv) {
           live.push_back(r);
         }
         std::vector<double> step_ms;
+        std::vector<int> step_tokens;  // request 0's tokens a pass
         for (int s = 0; s < graph_steps; ++s) {
           const auto a = std::chrono::steady_clock::now();
           const std::vector<std::vector<int32_t>> t = eng.step_batch(live);
           step_ms.push_back(ms(a, std::chrono::steady_clock::now()));
+          step_tokens.push_back(static_cast<int>(t[0].size()));
           for (int r = 0; r < live_count; ++r)
             for (const int32_t x : t[static_cast<size_t>(r)]) gen[static_cast<size_t>(r)].push_back(x);
         }
@@ -363,6 +388,20 @@ int main(int argc, char** argv) {
         std::printf("prefill: %d tokens in %.1f ms a request (%.1f tok/s)\n", T, prefill_ms / live_count,
                     1000.0 * T * live_count / prefill_ms);
         report_steps("graph", step_ms, gen[0], prefill_ms / live_count);
+        // A draft's rate past the passes that record a graph: a scheduled
+        // run records one for each verify depth it uses.
+        if (model.dflash2_enabled() && step_ms.size() > 16) {
+          double t_ms = 0;
+          int tokens = 0;
+          for (size_t s = 16; s < step_ms.size(); ++s) {
+            t_ms += step_ms[s];
+            tokens += step_tokens[s];
+          }
+          const size_t passes = step_ms.size() - 16;
+          std::printf("graph draft steady (after sixteen passes): %d tokens in %zu passes (%.2f a pass, %.2f ms a pass), "
+                      "%.1f tok/s\n",
+                      tokens, passes, static_cast<double>(tokens) / passes, t_ms / passes, 1000.0 * tokens / t_ms);
+        }
         // The steady rate: the steps after the first eight (the graph
         // variants' captures land in the first steps of a new batch shape).
         double sum = 0;

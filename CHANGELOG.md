@@ -38,10 +38,12 @@ project procedures and design guidance live in `docs/`.
     plain Qwen3 layers in bf16, a rank-256 Markov head and a confidence
     head, reading the target's residual stream after layers 1, 16, 31, 46
     and 61. `engine.dflash_model` names it, and `ergo_forward_check
-    --draft-dir` runs it. One request on four nodes commits 4.1 tokens a
-    pass, 32 tokens/s against 24.6 without the draft, with the plain
-    decode's transcript. A pass proposes seven tokens where the model card's
-    block is eight, since a verify pass holds eight rows.
+    --draft-dir` runs it. Under the scheduled verify depth
+    (`engine.mtp_schedule`, 9.6 ms a row over a 51.6 ms base) one request on
+    four nodes commits 3.75 tokens a pass, 36.8 tokens/s against 24.6
+    without the draft, with the plain decode's transcript. A pass proposes
+    seven tokens where the model card's block is eight, since a verify pass
+    holds eight rows.
   - *Shared code.* The EXL3 streaming core moved into its own header
     (`kernels/exl3_core.cuh`) so a second expert form can build on it, and
     the dense and grouped EXL3 launches take 2-bit and 5-bit matrices. The

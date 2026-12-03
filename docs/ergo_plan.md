@@ -286,12 +286,22 @@ engine's replays, a 60-token context, a different prompt per request, the
 | 2 | 53.8 | 37.2 |
 | 4 | 76.2 | 52.5 |
 
-With the draft model, a pass verifies eight rows and proposes the next
-seven tokens. One request on a 68-token code prompt commits 4.1 tokens a
-pass at 127 ms a pass, 32 tokens/s, against 24.6 tokens/s without the
-draft in the same run (`ergo_forward_check --graph-steps --draft-dir`, the
-`write` transport). The transcript is the plain decode's token for token,
-and a verify row's logits are bitwise a single-row pass's.
+With the draft model, a pass verifies the pending token and the leading
+proposals that the draft's confidence backs (`engine.mtp_schedule`), then
+proposes the next seven tokens. A pass costs 51.6 ms plus 9.6 ms a verify
+row, which are the schedule's two constants on four Sparks
+(`mtp_schedule_base_ms` and `mtp_schedule_row_ms`). One request on a
+68-token code prompt, past the passes that record a graph:
+
+| decode | tokens a pass | ms a pass | tokens/s |
+|---|---|---|---|
+| no draft | 1 | 40.6 | 24.6 |
+| draft, every pass at eight rows | 3.89 | 128.3 | 30.3 |
+| draft, scheduled depth | 3.75 | 101.8 | 36.8 |
+
+(`ergo_forward_check --graph-steps --draft-dir --mtp-schedule`, the `write`
+transport.) The transcript is the plain decode's token for token at every
+depth, and a verify row's logits are bitwise a single-row pass's.
 
 Prefill of a 1,024-token chunk takes 2.64 s (388 tokens/s), and a
 2,048-token prompt 5.3 s (385 tokens/s). A MoE layer's fold is in two
@@ -331,16 +341,16 @@ The draft model runs and is not tuned:
 
 * The model card's block is eight proposals. A verify pass holds eight
   rows, the pending token among them, so the engine proposes seven.
-* A pass with the draft takes 127 ms against 41 ms for a plain step. The
-  eight-row verify is most of it. The projection of the tapped states is
-  whole on every rank and reads 671 MB a pass.
+* The draft's own work is about 21 ms a pass: a pass that verifies one row
+  takes 61 ms against 41 ms without the draft. The projection of the
+  tapped states is whole on every rank and reads 671 MB a pass.
 * Several requests with the draft replay one at a time unless
   `engine.decode_rows` gives each request its eight rows.
 * The draft adds 2.2 GiB of weights a rank and 1.25 GiB of key/value
   planes at a 262,144-token pool. The template does not name the draft, and
   its plan has no room for both at that pool.
-* The draft's cost in prefill is not measured: five 8,192-square products
-  over a chunk's rows on every rank.
+* The draft adds 0.2 s to a 1,024-token prefill chunk (2.81 s against
+  2.61 s): five 8,192-square products over the chunk's rows on every rank.
 
 Open levers, largest first:
 
