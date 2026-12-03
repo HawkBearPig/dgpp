@@ -111,7 +111,24 @@ __device__ __forceinline__ void decode_fp8_piece(const uint4 codes, float scale,
   }
 }
 
-template <int DK, bool kFp8>
+// The codes' own values (exact, no scale): the direct form.
+__device__ __forceinline__ void decode_fp8_piece_exact(const uint4 codes, uint32_t* words) {
+  const uint32_t c[4] = {codes.x, codes.y, codes.z, codes.w};
+#pragma unroll
+  for (int w = 0; w < 4; ++w) {
+    const uint16_t e0 = latent_fp8_code_bf16(static_cast<uint8_t>(c[w] & 0xFFu));
+    const uint16_t e1 = latent_fp8_code_bf16(static_cast<uint8_t>((c[w] >> 8) & 0xFFu));
+    const uint16_t e2 = latent_fp8_code_bf16(static_cast<uint8_t>((c[w] >> 16) & 0xFFu));
+    const uint16_t e3 = latent_fp8_code_bf16(static_cast<uint8_t>(c[w] >> 24));
+    words[2 * w] = static_cast<uint32_t>(e0) | (static_cast<uint32_t>(e1) << 16);
+    words[2 * w + 1] = static_cast<uint32_t>(e2) | (static_cast<uint32_t>(e3) << 16);
+  }
+}
+
+// kDirect (an fp8 cache only): the tiles hold the codes' own values, a
+// key's K scale multiplies its score column and its V scale its
+// probability before the rounding (sink_attn.hpp).
+template <int DK, bool kFp8, bool kDirect = false>
 __global__ void __launch_bounds__(kThreads) attn_prefill_kernel(SinkAttnPrefillArgs a) {
   dgpp_pdl_wait();
   constexpr int kQStride = PGeo<DK>::kQStride;
@@ -121,6 +138,8 @@ __global__ void __launch_bounds__(kThreads) attn_prefill_kernel(SinkAttnPrefillA
   uint16_t* qt = smem;                        // [kQueryVecs][kQStride]
   uint16_t* kt = qt + kQueryVecs * kQStride;  // [kTile][kKStride]
   uint16_t* vt = kt + kTile * kKStride;       // [DV][kVtStride] transposed
+  float* ksc = reinterpret_cast<float*>(vt + DV * kVtStride);  // [kTile] the tile's K scales (kDirect)
+  float* vsc = ksc + kTile;                                    // [kTile] the tile's V scales (kDirect)
   const int hpk = a.local_heads / a.kv_heads;
   const int rows_per_block = kQueryVecs / hpk;
   const int r0 = static_cast<int>(blockIdx.x) * rows_per_block;
@@ -190,7 +209,10 @@ __global__ void __launch_bounds__(kThreads) attn_prefill_kernel(SinkAttnPrefillA
           const int64_t phys = static_cast<int64_t>(bt[tok / a.block_tokens]) * a.block_tokens + tok % a.block_tokens;
           const uint4 codes = *reinterpret_cast<const uint4*>(kc + phys * kwidth + kvh * DK + c16 * 16);
           uint32_t words[8];
-          decode_fp8_piece(codes, a.k_scale[phys * a.kv_heads + kvh], words);
+          if constexpr (kDirect)
+            decode_fp8_piece_exact(codes, words);
+          else
+            decode_fp8_piece(codes, a.k_scale[phys * a.kv_heads + kvh], words);
           uint32_t* dst = reinterpret_cast<uint32_t*>(kt + tt * kKStride) + c16 * 8;
 #pragma unroll
           for (int w = 0; w < 8; ++w) dst[w] = words[w];
@@ -202,11 +224,27 @@ __global__ void __launch_bounds__(kThreads) attn_prefill_kernel(SinkAttnPrefillA
           const int64_t phys = static_cast<int64_t>(bt[tok / a.block_tokens]) * a.block_tokens + tok % a.block_tokens;
           const uint4 codes = *reinterpret_cast<const uint4*>(vc + phys * vwidth + kvh * DV + c16 * 16);
           uint32_t words[8];
-          decode_fp8_piece(codes, a.v_scale[phys * a.kv_heads + kvh], words);
+          if constexpr (kDirect)
+            decode_fp8_piece_exact(codes, words);
+          else
+            decode_fp8_piece(codes, a.v_scale[phys * a.kv_heads + kvh], words);
 #pragma unroll
           for (int w = 0; w < 8; ++w) {
             vt[(c16 * 16 + 2 * w) * kVtStride + tt] = static_cast<uint16_t>(words[w] & 0xFFFFu);
             vt[(c16 * 16 + 2 * w + 1) * kVtStride + tt] = static_cast<uint16_t>(words[w] >> 16);
+          }
+        }
+        if constexpr (kDirect) {
+          for (int tt = threadIdx.x; tt < kTile; tt += kThreads) {
+            float ks = 0.f, vs = 0.f;
+            if (tt < n) {
+              const int64_t tok = t0 + tt;
+              const int64_t phys = static_cast<int64_t>(bt[tok / a.block_tokens]) * a.block_tokens + tok % a.block_tokens;
+              ks = a.k_scale[phys * a.kv_heads + kvh];
+              vs = a.v_scale[phys * a.kv_heads + kvh];
+            }
+            ksc[tt] = ks;
+            vsc[tt] = vs;
           }
         }
       } else {
@@ -277,8 +315,10 @@ __global__ void __launch_bounds__(kThreads) attn_prefill_kernel(SinkAttnPrefillA
           const int64_t key = t0 + j * 8 + 2 * t + c;
           const bool ok0 = in0 && key < n + t0 && key >= lo0 && key <= p0;
           const bool ok1 = in1 && key < n + t0 && key >= lo1 && key <= p1;
-          s[j][c] = ok0 ? s[j][c] * a.scale : -INFINITY;
-          s[j][2 + c] = ok1 ? s[j][2 + c] * a.scale : -INFINITY;
+          // The direct form: the key's K scale on its column.
+          const float col = kDirect ? a.scale * ksc[j * 8 + 2 * t + c] : a.scale;
+          s[j][c] = ok0 ? s[j][c] * col : -INFINITY;
+          s[j][2 + c] = ok1 ? s[j][2 + c] * col : -INFINITY;
           tmax0 = fmaxf(tmax0, s[j][c]);
           tmax1 = fmaxf(tmax1, s[j][2 + c]);
         }
@@ -307,8 +347,15 @@ __global__ void __launch_bounds__(kThreads) attn_prefill_kernel(SinkAttnPrefillA
         }
         // The A fragment of PV from the C fragment of S: n-tile j is
         // k-step j / 2, half j % 2 (rows g: a0 / a2; rows g + 8: a1 / a3).
+        if constexpr (kDirect) {
+          // The key's V scale on its probability, before the rounding.
+          const float v0 = vsc[j * 8 + 2 * t], v1 = vsc[j * 8 + 2 * t + 1];
+          pf[j / 2][(j % 2) * 2 + 0] = pack_bf16x2(round_bf16(p[0] * v0), round_bf16(p[1] * v1));
+          pf[j / 2][(j % 2) * 2 + 1] = pack_bf16x2(round_bf16(p[2] * v0), round_bf16(p[3] * v1));
+        } else {
         pf[j / 2][(j % 2) * 2 + 0] = pack_bf16x2(round_bf16(p[0]), round_bf16(p[1]));
         pf[j / 2][(j % 2) * 2 + 1] = pack_bf16x2(round_bf16(p[2]), round_bf16(p[3]));
+        }
       }
 #pragma unroll
       for (int off = 1; off <= 2; off <<= 1) {
@@ -383,17 +430,24 @@ void launch(const SinkAttnPrefillArgs& a, cudaStream_t stream) {
     throw std::invalid_argument("sink_attn_prefill: block_tokens must be a multiple of the 32-token tile");
   if (a.window < 0) throw std::invalid_argument("sink_attn_prefill: window");
   if ((a.q_stride * 2) % 16 != 0) throw std::invalid_argument("sink_attn_prefill: q rows must be 16-byte aligned");
+  if (a.fp8_direct && a.k_scale == nullptr)
+    throw std::invalid_argument("sink_attn_prefill: the direct form reads an fp8 cache");
   const size_t smem = smem_bytes<DK>();
-  static const bool attr_ok = [smem] {
+  const size_t smem_direct = smem + 2 * kTile * sizeof(float);  // the tile's K and V scales
+  static const bool attr_ok = [smem, smem_direct] {
     return cudaFuncSetAttribute(attn_prefill_kernel<DK, false>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                 static_cast<int>(smem)) == cudaSuccess &&
            cudaFuncSetAttribute(attn_prefill_kernel<DK, true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                static_cast<int>(smem)) == cudaSuccess;
+                                static_cast<int>(smem)) == cudaSuccess &&
+           cudaFuncSetAttribute(attn_prefill_kernel<DK, true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                static_cast<int>(smem_direct)) == cudaSuccess;
   }();
   if (!attr_ok) throw std::runtime_error("sink_attn_prefill: the shared-memory opt-in was refused");
   const int rpb = kQueryVecs / hpk;
   const dim3 grid(static_cast<unsigned>((a.rows + rpb - 1) / rpb), static_cast<unsigned>(a.kv_heads));
-  if (a.k_scale != nullptr)
+  if (a.fp8_direct)
+    attn_prefill_kernel<DK, true, true><<<grid, kThreads, smem_direct, stream>>>(a);
+  else if (a.k_scale != nullptr)
     attn_prefill_kernel<DK, true><<<grid, kThreads, smem, stream>>>(a);
   else
     attn_prefill_kernel<DK, false><<<grid, kThreads, smem, stream>>>(a);

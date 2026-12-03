@@ -96,6 +96,13 @@ void sink_qkv_finish(int qk_dim, const float* qkv, int64_t qkv_stride, const Sin
                      int block_tokens, uint16_t* q_out, int64_t q_out_stride, uint16_t* k_cache,
                      uint16_t* v_cache, cudaStream_t stream, float* k_scale = nullptr, float* v_scale = nullptr);
 
+// The direct form of an fp8 cache (fp8_direct, partial and prefill): the
+// kernels read a code as its own value, exact in bf16, and apply a token's K
+// scale once to its score and its V scale once to its probability before
+// that is rounded. In exact arithmetic these are the products over the
+// scaled rows. The other fp8 form multiplies and rounds every element, and
+// is bitwise the bf16 kernels over those rounded rows.
+//
 // The partials of row r, split s, head h: m_ws / l_ws fp32 [rows, n_split,
 // local_heads], c_ws fp32 [rows, n_split, local_heads, 128]. q: bf16 rows
 // of local_heads x qk_dim (row stride q_stride, heads contiguous). Every
@@ -108,7 +115,7 @@ void sink_attn_partial(int qk_dim, const uint16_t* q, int64_t q_stride, const ui
                        int n_split, int local_heads, int kv_heads, int block_tokens, const int32_t* block_tables,
                        int blocks_per_request, int window, float scale, const float* sink, float* m_ws,
                        float* l_ws, float* c_ws, cudaStream_t stream, const float* k_scale = nullptr,
-                       const float* v_scale = nullptr);
+                       const float* v_scale = nullptr, bool fp8_direct = false);
 
 // out[r, h * 128 + d] = bf16(sum_s e^(m_s - M) c_s / sum_s e^(m_s - M) l_s)
 // (0 when every split is empty); out rows local_heads * 128 wide.
@@ -164,6 +171,7 @@ struct SinkAttnPrefillArgs {
   const uint16_t* v_cache = nullptr;
   const float* k_scale = nullptr;  // fp8 cache: both planes; bf16: both null
   const float* v_scale = nullptr;
+  bool fp8_direct = false;         // fp8 cache: the direct form (below)
   const int32_t* req_ids = nullptr;
   const int64_t* pos = nullptr;
   int rows = 0;

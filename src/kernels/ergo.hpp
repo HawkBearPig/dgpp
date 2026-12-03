@@ -52,7 +52,11 @@ void ergo_rope_table(const int64_t* pos, const float* inv_freq, float* out, int 
 // q_norm / k_norm: fp32 [128]. rope: the rows' table (null: no rotary
 // embedding). q_out: bf16 rows of local_heads x 128 at q_stride. The k and
 // v heads go to the cache rows of (req_ids[r], pos[r]) through the block
-// table: k_cache / v_cache bf16 [slots, kv_heads * 128].
+// table: k_cache / v_cache bf16 [slots, kv_heads * 128], or with the scale
+// planes k_scale / v_scale (fp32 [slots, kv_heads], both or neither) the fp8
+// row form of kernels/latent_format.hpp: a head row's e4m3 codes at the same
+// address, one byte an element, and its scale absmax / 448. The codes are
+// those of the row the bf16 cache would hold.
 struct ErgoQkvFinish {
   const float* qkv = nullptr;
   int64_t qkv_stride = 0;
@@ -72,6 +76,8 @@ struct ErgoQkvFinish {
   int64_t q_stride = 0;
   uint16_t* k_cache = nullptr;
   uint16_t* v_cache = nullptr;
+  float* k_scale = nullptr;
+  float* v_scale = nullptr;
 };
 void ergo_qkv_finish(const ErgoQkvFinish& a, cudaStream_t stream);
 

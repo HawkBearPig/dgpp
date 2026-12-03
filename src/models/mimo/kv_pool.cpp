@@ -19,6 +19,8 @@ void validate(const MimoKvPoolShape& s) {
     throw std::invalid_argument("MimoKvPool: token_slots must be a multiple of block_tokens");
   if (s.format != LatentFormat::kBf16 && s.format != LatentFormat::kFp8)
     throw std::invalid_argument("MimoKvPool: the K/V format must be bf16 or fp8");
+  if (s.bf16_tail_layers < 0 || s.bf16_tail_layers > s.layers())
+    throw std::invalid_argument("MimoKvPool: the bf16 tail is more layers than the pool has");
 }
 }  // namespace
 
@@ -31,19 +33,19 @@ MimoKvPool::~MimoKvPool() {
 
 // The planes' offsets: bytes for the code / bf16 planes (one or two bytes
 // per element), elements for the fp8 scale planes (one fp32 per token and
-// kv head; empty under bf16).
+// kv head; empty for a bf16 layer).
 void MimoKvPool::plane_offsets(const MimoKvPoolShape& s, std::vector<size_t>& k_off, std::vector<size_t>& v_off,
                                std::vector<size_t>& s_off) {
-  const size_t eb = s.fp8() ? 1 : 2;
   k_off.assign(static_cast<size_t>(s.layers()) + 1, 0);
   v_off.assign(static_cast<size_t>(s.layers()) + 1, 0);
   s_off.assign(static_cast<size_t>(s.layers()) + 1, 0);
   for (int l = 0; l < s.layers(); ++l) {
     const size_t heads = static_cast<size_t>(s.kv_heads[static_cast<size_t>(l)]);
     const size_t i = static_cast<size_t>(l);
+    const size_t eb = s.fp8(l) ? 1 : 2;
     k_off[i + 1] = k_off[i] + static_cast<size_t>(s.token_slots) * heads * s.k_dim * eb;
     v_off[i + 1] = v_off[i] + static_cast<size_t>(s.token_slots) * heads * s.v_dim * eb;
-    s_off[i + 1] = s_off[i] + (s.fp8() ? static_cast<size_t>(s.token_slots) * heads : 0);
+    s_off[i + 1] = s_off[i] + (s.fp8(l) ? static_cast<size_t>(s.token_slots) * heads : 0);
   }
 }
 
@@ -81,9 +83,10 @@ MimoKvCache MimoKvPool::view(int layer) const {
   const size_t l = static_cast<size_t>(layer);
   c.k_cache = reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(k_base_) + k_off_[l]);
   c.v_cache = reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(v_base_) + v_off_[l]);
-  c.k_scale = shape_.fp8() ? ks_base_ + s_off_[l] : nullptr;
-  c.v_scale = shape_.fp8() ? vs_base_ + s_off_[l] : nullptr;
-  c.format = shape_.format;
+  const bool fp8 = shape_.fp8(layer);
+  c.k_scale = fp8 ? ks_base_ + s_off_[l] : nullptr;
+  c.v_scale = fp8 ? vs_base_ + s_off_[l] : nullptr;
+  c.format = fp8 ? LatentFormat::kFp8 : LatentFormat::kBf16;
   c.kv_heads = shape_.kv_heads[l];
   c.block_tables = table_.device_tables();
   c.block_tokens = shape_.block_tokens;
@@ -105,14 +108,14 @@ void MimoKvPool::reset_all(cudaStream_t stream) {
 std::vector<CachePlane> MimoKvPool::planes() const {
   std::vector<CachePlane> out;
   if (!initialized_) return out;
-  const size_t eb = elem_bytes();
   for (int l = 0; l < shape_.layers(); ++l) {
     const MimoKvCache c = view(l);
+    const size_t eb = elem_bytes(l);
     const size_t kblk = static_cast<size_t>(shape_.block_tokens) * static_cast<size_t>(c.kv_heads) * shape_.k_dim * eb;
     const size_t vblk = static_cast<size_t>(shape_.block_tokens) * static_cast<size_t>(c.kv_heads) * shape_.v_dim * eb;
     out.push_back({reinterpret_cast<uint8_t*>(c.k_cache), kblk});
     out.push_back({reinterpret_cast<uint8_t*>(c.v_cache), vblk});
-    if (shape_.fp8()) {
+    if (c.fp8()) {
       const size_t sblk = static_cast<size_t>(shape_.block_tokens) * static_cast<size_t>(c.kv_heads) * sizeof(float);
       out.push_back({reinterpret_cast<uint8_t*>(c.k_scale), sblk});
       out.push_back({reinterpret_cast<uint8_t*>(c.v_scale), sblk});
@@ -125,9 +128,9 @@ void MimoKvPool::copy_block_contents(int32_t src, int32_t dst, cudaStream_t stre
   table_.check_block(src);
   table_.check_block(dst);
   if (src == dst) return;
-  const size_t eb = elem_bytes();
   for (int l = 0; l < shape_.layers(); ++l) {
     const MimoKvCache c = view(l);
+    const size_t eb = elem_bytes(l);
     const size_t kblk = static_cast<size_t>(shape_.block_tokens) * static_cast<size_t>(c.kv_heads) * shape_.k_dim * eb;
     const size_t vblk = static_cast<size_t>(shape_.block_tokens) * static_cast<size_t>(c.kv_heads) * shape_.v_dim * eb;
     uint8_t* k = reinterpret_cast<uint8_t*>(c.k_cache);
@@ -136,7 +139,7 @@ void MimoKvPool::copy_block_contents(int32_t src, int32_t dst, cudaStream_t stre
                                  cudaMemcpyDeviceToDevice, stream));
     DGPP_CUDA_OK(cudaMemcpyAsync(v + static_cast<size_t>(dst) * vblk, v + static_cast<size_t>(src) * vblk, vblk,
                                  cudaMemcpyDeviceToDevice, stream));
-    if (shape_.fp8()) {
+    if (c.fp8()) {
       const size_t sblk = static_cast<size_t>(shape_.block_tokens) * static_cast<size_t>(c.kv_heads);
       DGPP_CUDA_OK(cudaMemcpyAsync(c.k_scale + static_cast<size_t>(dst) * sblk, c.k_scale + static_cast<size_t>(src) * sblk,
                                    sblk * sizeof(float), cudaMemcpyDeviceToDevice, stream));

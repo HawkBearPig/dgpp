@@ -40,12 +40,28 @@ project procedures and design guidance live in `docs/`.
     and 61. `engine.dflash_model` names it, and `ergo_forward_check
     --draft-dir` runs it. The four-node template names the draft and the
     scheduled verify depth (`engine.mtp_schedule`, 9.6 ms a row over a
-    51.6 ms base) at a 114,688-token pool, which is what a node holds beside
-    the draft. On four nodes the draft gives 37.1 tokens/s against 25.6 at
-    one live request, 41.1 against 37.4 at two and 55.0 against 52.9 at
+    51.6 ms base). On four nodes the draft gives 35.3 tokens/s against 25.5
+    at one live request, 42.2 against 35.7 at two and 52.1 against 50.9 at
     four, with the plain decode's transcript. A pass proposes seven tokens
     where the model card's block is eight, since a verify pass holds eight
     rows.
+  - *FP8 key/value rows.* `engine.kv_dtype: "fp8"` keeps the sixteen
+    full-attention layers' rows as e4m3 codes with a scale per head row,
+    8.25 KiB a token against 16.0 KiB. The attention kernels have a direct
+    form for an FP8 cache (`fp8_direct` in `kernels/sink_attn.hpp`): a code
+    is read as its own value, which is exact in bf16, and the row's scale is
+    applied once to the key's score and once to the value's probability.
+    Ergo uses it. MiMo and Flint keep the form that scales and rounds every
+    element. Over 1,024 positions of a text the FP8 cache finds the text's
+    next token as often as the bf16 cache (492 against 499 positions), and a
+    decode step at a 32,768-token context takes 42.5 ms against 42.9 ms.
+    The shared pool can keep its last layers in bf16 under an FP8 format
+    (`MimoKvPoolShape::bf16_tail_layers`), which the draft's planes use.
+  - *FP8 draft weights.* `engine.dflash_weights: "fp8"` converts the
+    draft's layer matrices and its projection at load, 1.15 GiB a rank
+    against 2.16 GiB, with the same tokens a pass on the same text and a
+    pass 5.5 ms shorter. With both, the template holds the full
+    262,144-token pool beside the draft.
   - *Shared code.* The EXL3 streaming core moved into its own header
     (`kernels/exl3_core.cuh`) so a second expert form can build on it, and
     the dense and grouped EXL3 launches take 2-bit and 5-bit matrices. The

@@ -172,10 +172,18 @@ struct DFlash2Inkling2Weights {
 struct DFlash2Weights {
   std::vector<DFlash2LayerWeights> layers;
   const uint16_t* fc = nullptr;        // nTaps slices [H, H] (the [H, nTaps*H] split)
+  // The same slices as e4m3 codes with block-128 scales (a loader that
+  // converts the projection too): fc_fp8 [nTaps][H, H], fc_scales
+  // [nTaps][H / 128, H / 128]. When set, fc is null.
+  const uint8_t* fc_fp8 = nullptr;
+  const float* fc_scales = nullptr;
   const uint16_t* hidden_norm = nullptr;  // [H]
   const uint16_t* norm = nullptr;      // [H]
   const uint16_t* pred_codebook = nullptr;  // [vocab, rank]
   const uint16_t* succ_codebook = nullptr;  // [vocab, rank]
+  // A loader that keeps only the rows of this rank's served vocabulary: the
+  // first row succ_codebook holds (the Markov step reads no other rows).
+  int64_t succ_row0 = 0;
   const uint16_t* hidden_projection = nullptr;  // [rank, H]
   const float* confidence_weight = nullptr;     // [hidden + selector_rank]
   const float* confidence_bias = nullptr;       // [1]
@@ -191,10 +199,13 @@ struct DFlash2Weights {
   DFlash2Weights(DFlash2Weights&& o) noexcept
       : layers(std::move(o.layers)),
         fc(o.fc),
+        fc_fp8(o.fc_fp8),
+        fc_scales(o.fc_scales),
         hidden_norm(o.hidden_norm),
         norm(o.norm),
         pred_codebook(o.pred_codebook),
         succ_codebook(o.succ_codebook),
+        succ_row0(o.succ_row0),
         hidden_projection(o.hidden_projection),
         confidence_weight(o.confidence_weight),
         confidence_bias(o.confidence_bias),
@@ -214,10 +225,13 @@ struct DFlash2Weights {
       cudaFree(fp8_arena);
       layers = std::move(o.layers);
       fc = o.fc;
+      fc_fp8 = o.fc_fp8;
+      fc_scales = o.fc_scales;
       hidden_norm = o.hidden_norm;
       norm = o.norm;
       pred_codebook = o.pred_codebook;
       succ_codebook = o.succ_codebook;
+      succ_row0 = o.succ_row0;
       hidden_projection = o.hidden_projection;
       confidence_weight = o.confidence_weight;
       confidence_bias = o.confidence_bias;

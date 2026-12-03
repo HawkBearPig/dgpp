@@ -79,11 +79,15 @@ class ErgoModel : public SessionModel<ErgoModel> {
   // decode_rows: the fixed decode batch's row ceiling (0: kDecodeRows).
   // mtp must be false: the family's draft is a checkpoint of its own.
   // draft_dir: Amazon's DSpark draft (models/ergo/dspark.hpp), empty for
-  // plain decode.
+  // plain decode. kv_format: the full layers' key/value rows, bf16 or the
+  // fp8 row form (engine.kv_dtype). The sliding layers' rings and the
+  // draft's planes hold bf16 rows. draft_fp8: the draft's matrices as fp8,
+  // converted at load (engine.dflash_weights fp8).
   ErgoModel(const ErgoConfig& cfg, const std::string& checkpoint_dir, int max_tokens, int64_t max_cache_tokens,
             ErgoResidency residency = ErgoResidency::Streaming, BoundaryReducer* boundary = nullptr, int tp_rank = 0,
             int tp_world = 1, int max_requests = 1, bool mtp = false, int decode_rows = 0,
-            bool serving_logits = false, const std::string& draft_dir = "");
+            bool serving_logits = false, const std::string& draft_dir = "",
+            LatentFormat kv_format = LatentFormat::kBf16, bool draft_fp8 = false);
   ~ErgoModel();
   ErgoModel(const ErgoModel&) = delete;
   ErgoModel& operator=(const ErgoModel&) = delete;
@@ -94,7 +98,8 @@ class ErgoModel : public SessionModel<ErgoModel> {
   static MemoryPlan plan_memory(const ErgoConfig& cfg, int max_tokens, int64_t max_cache_tokens, int tp_rank = 0,
                                 int tp_world = 1, ErgoResidency residency = ErgoResidency::Streaming,
                                 int max_requests = 1, bool mtp = false, int decode_rows = 0,
-                                bool serving_logits = false, const std::string& draft_dir = "");
+                                bool serving_logits = false, const std::string& draft_dir = "",
+                                LatentFormat kv_format = LatentFormat::kBf16, bool draft_fp8 = false);
 
   // The cold diagnostic forward: one request on slot 0 (which must be
   // closed), fresh state, every row's logits; the slot is closed after.
@@ -116,12 +121,13 @@ class ErgoModel : public SessionModel<ErgoModel> {
   // One cache block's bytes across every pool plane (the NVMe cold tier's
   // record) for a shape that is not built yet.
   static size_t kv_block_bytes_static(const ErgoConfig& cfg, int tp_rank, int tp_world,
-                                      const std::string& draft_dir = "");
+                                      const std::string& draft_dir = "",
+                                      LatentFormat kv_format = LatentFormat::kBf16);
   using Base::session_snapshot_bytes;
 
   const ErgoConfig& config() const { return cfg_; }
   const MimoKvPool& kv_pool() const { return pool_; }
-  LatentFormat kv_format() const { return LatentFormat::kBf16; }
+  LatentFormat kv_format() const { return pool_.shape().format; }
   int64_t kv_blocks_in_use() const { return pool_.blocks_in_use(); }
   // Route traces on the eager walks' rows (off by default: a copy per MoE
   // layer per walk). The diagnostic forward's captures carry them always.

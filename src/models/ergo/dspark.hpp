@@ -18,13 +18,22 @@ namespace dgpp {
 
 DFlash2Config ergo_dspark_config(const minijson::Value& root);
 DFlash2Config ergo_dspark_config_file(const std::string& path);
-// This rank's device bytes of the draft's weights.
-size_t ergo_dspark_weights_bytes(const DFlash2Config& cfg, int world);
+// This rank's device bytes of the draft's weights. fp8: the load-time
+// conversion below.
+size_t ergo_dspark_weights_bytes(const DFlash2Config& cfg, int world, bool fp8 = false);
+// The successor matrix of the Markov head is kept for the rows of this
+// rank's served vocabulary only, [vocab_begin, + vocab_count): a step reads
+// no others. vocab_count 0: every row.
 // The rank's slices: the q, k and v rows of its heads, the o columns, the
 // gate and up rows and the down columns of its share of the MLP. The
 // projection, the norms, the Markov matrices and the confidence head are
 // whole on every rank.
+// fp8 (engine.dflash_weights fp8): the layers' five matrices and the
+// projection become e4m3 codes with one scale a 128 x 128 block, built from
+// the checkpoint's bf16 at load. The norms, the Markov matrices, the
+// confidence head and a bf16 copy of each layer's k and v rows (the product
+// that writes the context's keys and values) stay bf16.
 DFlash2Weights load_ergo_dspark(const DFlash2Config& cfg, const std::string& directory, cudaStream_t stream, int rank,
-                                int world);
+                                int world, bool fp8 = false, int vocab_begin = 0, int vocab_count = 0);
 
 }  // namespace dgpp

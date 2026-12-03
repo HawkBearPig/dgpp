@@ -1179,11 +1179,12 @@ struct ErgoFamily final : ServeFamily {
   dgpp::ErgoConfig cfg;
   std::string ckpt;
   std::unique_ptr<dgpp::ErgoModel> model;
+  dgpp::LatentFormat kv_format;  // the full layers' K/V rows: bf16 or the fp8 row form
   ErgoFamily(const std::string& checkpoint, dgpp::LatentFormat fmt)
-      : cfg(dgpp::ErgoConfig::from_checkpoint_dir(checkpoint)), ckpt(checkpoint) {
-    if (fmt != dgpp::LatentFormat::kBf16)
-      throw std::invalid_argument(std::string("engine.kv_dtype ") + dgpp::latent_format_name(fmt) +
-                                  " is not implemented for the Ergo K/V cache (bf16)");
+      : cfg(dgpp::ErgoConfig::from_checkpoint_dir(checkpoint)), ckpt(checkpoint), kv_format(fmt) {
+    if (kv_format != dgpp::LatentFormat::kBf16 && kv_format != dgpp::LatentFormat::kFp8)
+      throw std::invalid_argument(std::string("engine.kv_dtype ") + dgpp::latent_format_name(kv_format) +
+                                  " is not implemented for the Ergo K/V cache (bf16 or fp8)");
   }
   const char* name() const override { return "ergo"; }
   int64_t vocab_size() const override { return cfg.vocab_size; }
@@ -1192,7 +1193,7 @@ struct ErgoFamily final : ServeFamily {
   int64_t block_tokens() const override { return dgpp::ErgoModel::kv_block_tokens_static(); }
   int prefill_chunk_tokens() const override { return dgpp::ErgoModel::prefill_chunk_tokens(); }
   std::string pool_check(int64_t) const override { return ""; }
-  const char* kv_format_name() const override { return dgpp::latent_format_name(dgpp::LatentFormat::kBf16); }
+  const char* kv_format_name() const override { return dgpp::latent_format_name(kv_format); }
   int decode_rows_cap() const override { return dgpp::ErgoModel::decode_rows_cap(); }
   // The widest fold the decode graph records: every route's row of a MoE
   // layer, [rows x (top_k + 1), hidden].
@@ -1201,10 +1202,12 @@ struct ErgoFamily final : ServeFamily {
            static_cast<size_t>(cfg.hidden_size) * 2;
   }
   // Amazon's DSpark draft is a checkpoint of its own: engine.dflash_model.
+  // engine.dflash_weights fp8: its matrices as fp8, converted at load.
   std::string draft;
+  bool draft_fp8 = false;
   void set_draft_model(const std::string& dir, bool weights_fp8) override {
-    if (weights_fp8) throw std::invalid_argument("engine.dflash_weights fp8: the Ergo draft runs its bf16 weights");
     draft = dir;
+    draft_fp8 = weights_fp8;
   }
   bool block_draft_graph_ok() const override { return true; }
   static void refuse_mtp(bool mtp) {
@@ -1217,7 +1220,7 @@ struct ErgoFamily final : ServeFamily {
     return dgpp::ErgoModel::plan_memory(
         cfg, forward_rows, context, fabric ? rank : 0, fabric ? world_ : 1,
         fabric ? dgpp::ErgoResidency::Resident : dgpp::ErgoResidency::Streaming, slots, /*mtp=*/false,
-        decode_rows, /*serving_logits=*/true, draft);
+        decode_rows, /*serving_logits=*/true, draft, kv_format, draft_fp8);
   }
   size_t snapshot_bytes(int world_, bool mtp) const override {
     refuse_mtp(mtp);
@@ -1225,7 +1228,7 @@ struct ErgoFamily final : ServeFamily {
   }
   size_t cache_block_bytes(int world_, bool mtp) const override {
     refuse_mtp(mtp);
-    return dgpp::ErgoModel::kv_block_bytes_static(cfg, 0, world_, draft);
+    return dgpp::ErgoModel::kv_block_bytes_static(cfg, 0, world_, draft, kv_format);
   }
   void build_model(dgpp::BoundaryReducer* reducer, int rank, int world_, bool fabric, int forward_rows,
                    int64_t pool_tokens, int slots, bool mtp, int decode_rows) override {
@@ -1234,7 +1237,7 @@ struct ErgoFamily final : ServeFamily {
     model = std::make_unique<dgpp::ErgoModel>(
         cfg, ckpt, forward_rows, pool_tokens,
         fabric ? dgpp::ErgoResidency::Resident : dgpp::ErgoResidency::Streaming, reducer, fabric ? rank : 0,
-        fabric ? world_ : 1, slots, /*mtp=*/false, decode_rows, /*serving_logits=*/true, draft);
+        fabric ? world_ : 1, slots, /*mtp=*/false, decode_rows, /*serving_logits=*/true, draft, kv_format, draft_fp8);
   }
   void destroy_model() override { model.reset(); }
   size_t model_snapshot_bytes() const override { return model ? model->session_snapshot_bytes() : 0; }
@@ -3800,9 +3803,10 @@ int main(int argc, char** argv) {
     }
     if (std::string(family->name()) != "glm5" && std::string(family->name()) != "glm_moe_dsa" &&
         std::string(family->name()) != "mimo_v2" && std::string(family->name()) != "flint" &&
+        std::string(family->name()) != "ergo" &&
         std::string(family->name()) != "qwen3_5" && std::string(family->name()) != "qwen4_exp" && kv_dtype != "bf16")
-      DGPP_LOG_WARN("serve: --kv-dtype {} applies to the GLM-5.3 latent caches, the MiMo-V2 and Flint K/V caches and "
-                    "the Qwen3.5 / Qwen3.8-Flash-Next K/V pools only; the {} caches stay bf16",
+      DGPP_LOG_WARN("serve: --kv-dtype {} applies to the GLM-5.3 latent caches, the MiMo-V2, Flint and Ergo K/V caches "
+                    "and the Qwen3.5 / Qwen3.8-Flash-Next K/V pools only; the {} caches stay bf16",
                     kv_dtype, family->name());
     if (std::string(family->name()) != "qwen4_exp" && ngram_table != "resident")
       DGPP_LOG_WARN("serve: --ngram-table {} applies to the Qwen n-gram table only; the {} family has none",

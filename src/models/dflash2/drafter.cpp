@@ -730,14 +730,20 @@ void DFlash2Drafter::dspark_qwen3_block_layers(int slots, const int* reqs, bool 
     if (!capture) DGPP_CUDA_OK(cudaStreamSynchronize(h_.stream));  // the host-driven fold's contract
     boundary->reduce(buf, R, H);
   };
-  const auto product = [&](const uint16_t* x, const uint16_t* w, uint16_t* y, int n, int k) {
-    launch_mma_gemv_bf16_bf16(x, static_cast<size_t>(k), w, y, R, n, k, static_cast<size_t>(n), h_.stream, h_.gemm_ws,
-                              h_.gemm_ws_bytes);
+  // A matrix is bf16, or e4m3 codes with block-128 scales (a loader's fp8 form).
+  const auto product = [&](const uint16_t* x, const uint16_t* w, const uint8_t* w8, const float* scales, uint16_t* y,
+                           int n, int k) {
+    if (w8 != nullptr)
+      launch_mma_gemv_fp8_bf16(x, static_cast<size_t>(k), w8, scales, y, R, n, k, static_cast<size_t>(n), 7, 7, h_.stream,
+                               h_.gemm_ws, h_.gemm_ws_bytes);
+    else
+      launch_mma_gemv_bf16_bf16(x, static_cast<size_t>(k), w, y, R, n, k, static_cast<size_t>(n), h_.stream, h_.gemm_ws,
+                                h_.gemm_ws_bytes);
   };
   for (int l = 0; l < L; ++l) {
     const DFlash2LayerWeights& w = w_.layers[static_cast<size_t>(l)];
     dflash2_rmsnorm_bf16(df_resid_, w.input_norm, df_x_, R, H, eps, h_.stream);
-    product(df_x_, w.qkv, df_qkv_, static_cast<int>(S), H);
+    product(df_x_, w.qkv, w.qkv_fp8, w.qkv_scales, df_qkv_, static_cast<int>(S), H);
     dflash2_norm_rope_bf16(df_qkv_, S, w.q_norm, df_pos_, df_inv_freq_, df_q_, QW, R, NH, HD, eps, h_.stream);
     dflash2_norm_rope_bf16(df_qkv_ + QW, S, w.k_norm, df_pos_, df_inv_freq_, df_qkv_ + QW, S, R, KVH, HD, eps,
                            h_.stream);
@@ -754,14 +760,14 @@ void DFlash2Drafter::dspark_qwen3_block_layers(int slots, const int* reqs, bool 
                                df_attn_ + ro * QW, h_.stream);
     }
     uint16_t* ao = stage();
-    product(df_attn_, w.o, ao, H, QW);
+    product(df_attn_, w.o, w.o_fp8, w.o_scales, ao, H, QW);
     fold(ao);
     dflash2_add_rmsnorm_bf16(df_resid_, ao, w.post_norm, df_x_, R, H, eps, h_.stream);
-    product(df_x_, w.gate, df_gate_, I, H);
-    product(df_x_, w.up, df_up_, I, H);
+    product(df_x_, w.gate, w.gate_fp8, w.gate_scales, df_gate_, I, H);
+    product(df_x_, w.up, w.up_fp8, w.up_scales, df_up_, I, H);
     swiglu_limit_bf16(df_gate_, df_up_, df_mlp_, static_cast<int64_t>(R) * I, INFINITY, h_.stream);
     uint16_t* mo = stage();
-    product(df_mlp_, w.down, mo, H, I);
+    product(df_mlp_, w.down, w.down_fp8, w.down_scales, mo, H, I);
     fold(mo);
     add_inplace_bf16(df_resid_, mo, static_cast<int64_t>(R) * H, h_.stream);
   }
@@ -963,8 +969,11 @@ void DFlash2Drafter::markov_select(int slots, const int* reqs, bool capture) {
     // Shortlisting the base logits first can remove its winning token.
     // Reuse the full-vocabulary FP32 projection and exchange the corrected
     // top-K once per step; all ranks then choose the same predecessor.
+    // The kernel indexes the successor table by vocabulary id from
+    // vocab_begin on: a table that starts at succ_row0 is addressed from
+    // where its row 0 would be.
     dsv41_dspark_markov_bias(df_logits_, static_cast<int64_t>(QR) * V, step + offset, w_.pred_codebook,
-                             w_.succ_codebook, rank, h_.vocab_begin, V,
+                             w_.succ_codebook - static_cast<ptrdiff_t>(w_.succ_row0) * rank, rank, h_.vocab_begin, V,
                              step == 0 ? df_tokens_ : df_markov_prev_, step == 0 ? QR : 1, slots,
                              df_markov_logits_, V, 1, h_.stream);
     dflash2_topk_f32(df_markov_logits_, df_markov_ids_, df_markov_scores_, V, slots, K, h_.stream,

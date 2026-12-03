@@ -38,7 +38,10 @@ int64_t round_to_blocks(int64_t tokens, int block) { return (tokens + block - 1)
 // full layers' and ride the same block table, so sharing, copying and the
 // cold tier cover them with the target's.
 MimoKvPoolShape pool_shape(const ErgoConfig& cfg, int local_kv_heads, int max_requests, int64_t cache_tokens,
-                           const DFlash2Config* draft, int world) {
+                           const DFlash2Config* draft, int world, LatentFormat format) {
+  if (format != LatentFormat::kBf16 && format != LatentFormat::kFp8)
+    throw std::invalid_argument(std::string("ErgoModel: the K/V format ") + latent_format_name(format) +
+                                " is not implemented (bf16 or fp8)");
   MimoKvPoolShape shape;
   shape.kv_heads.assign(static_cast<size_t>(cfg.num_full_layers()), local_kv_heads);
   if (draft) {
@@ -46,13 +49,15 @@ MimoKvPoolShape pool_shape(const ErgoConfig& cfg, int local_kv_heads, int max_re
       throw std::invalid_argument("ErgoModel: the draft's head width differs from the pool's");
     shape.kv_heads.insert(shape.kv_heads.end(), static_cast<size_t>(draft->num_hidden_layers),
                           draft->local_kv_heads(world));
+    // The drafter's kernels read and write bf16 rows.
+    shape.bf16_tail_layers = draft->num_hidden_layers;
   }
   shape.k_dim = kErgoHeadDim;
   shape.v_dim = kErgoHeadDim;
   shape.block_tokens = 64;
   shape.max_requests = max_requests;
   shape.token_slots = cache_tokens;
-  shape.format = LatentFormat::kBf16;
+  shape.format = format;
   return shape;
 }
 
@@ -112,7 +117,7 @@ size_t ErgoModel::gemm_ws_bytes(const ErgoConfig& cfg, const ErgoLocalGeometry& 
 ErgoModel::ErgoModel(const ErgoConfig& cfg, const std::string& checkpoint_dir, int max_tokens,
                      int64_t max_cache_tokens, ErgoResidency residency, BoundaryReducer* boundary, int tp_rank,
                      int tp_world, int max_requests, bool mtp, int decode_rows, bool serving_logits,
-                     const std::string& draft_dir)
+                     const std::string& draft_dir, LatentFormat kv_format, bool draft_fp8)
     : cfg_(cfg),
       loader_(cfg, checkpoint_dir, tp_rank, tp_world, residency,
               tp_world > 1 ? ErgoHeadSharding::VocabSharded : ErgoHeadSharding::Full) {
@@ -160,7 +165,7 @@ ErgoModel::ErgoModel(const ErgoConfig& cfg, const std::string& checkpoint_dir, i
 
   const std::unique_ptr<DFlash2Config> draft = draft_config(draft_dir);
   draft_planes_ = draft ? draft->num_hidden_layers : 0;
-  pool_.init(pool_shape(cfg_, geo.local_kv_heads, max_requests_, max_cache_tokens_, draft.get(), tp_world));
+  pool_.init(pool_shape(cfg_, geo.local_kv_heads, max_requests_, max_cache_tokens_, draft.get(), tp_world, kv_format));
   if (cfg_.num_sliding_layers() > 0) {
     const ErgoWindowShape ws = window_shape(cfg_, geo.local_kv_heads, max_requests_, max_context_, max_tokens_);
     window_.init(ws);
@@ -247,9 +252,12 @@ ErgoModel::ErgoModel(const ErgoConfig& cfg, const std::string& checkpoint_dir, i
       launch_exl3_gemm_f32(hidden, static_cast<size_t>(cfg_.hidden_size), globals_.lm_head, out, rows, V,
                            cfg_.hidden_size, static_cast<size_t>(V), stream_, gw_.ws, gw_.bytes);
     };
-    df_.init(host, *draft, load_ergo_dspark(*draft, draft_dir, stream_, tp_rank, tp_world));
-    DGPP_LOG_INFO("ergo rank {}: DSpark draft {} ({} layers, {} proposals a pass, taps after {} target layers)", rank_,
-                  draft_dir, draft->num_hidden_layers, draft->drafts(), draft->target_layer_ids.size());
+    df_.init(host, *draft,
+             load_ergo_dspark(*draft, draft_dir, stream_, tp_rank, tp_world, draft_fp8, lm_vocab_begin_,
+                              tp_world > 1 ? lm_vocab_count_ : 0));
+    DGPP_LOG_INFO("ergo rank {}: DSpark draft {} ({} layers, {} proposals a pass, taps after {} target layers, {} weights)",
+                  rank_, draft_dir, draft->num_hidden_layers, draft->drafts(), draft->target_layer_ids.size(),
+                  draft_fp8 ? "fp8" : "bf16");
   }
   DGPP_CUDA_OK(cudaStreamSynchronize(stream_));
 }
@@ -289,12 +297,12 @@ size_t ErgoModel::session_snapshot_bytes(const ErgoConfig& cfg, int tp_world, bo
 }
 
 size_t ErgoModel::kv_block_bytes_static(const ErgoConfig& cfg, int tp_rank, int tp_world,
-                                        const std::string& draft_dir) {
+                                        const std::string& draft_dir, LatentFormat kv_format) {
   const ErgoHeadSharding head = tp_world > 1 ? ErgoHeadSharding::VocabSharded : ErgoHeadSharding::Full;
   const ErgoLocalGeometry geo = ErgoLocalGeometry::from_config(cfg, tp_rank, tp_world, head);
   const std::unique_ptr<DFlash2Config> draft = draft_config(draft_dir);
   const auto bytes = [&](int64_t tokens) {
-    const MimoKvPoolShape shape = pool_shape(cfg, geo.local_kv_heads, 1, tokens, draft.get(), tp_world);
+    const MimoKvPoolShape shape = pool_shape(cfg, geo.local_kv_heads, 1, tokens, draft.get(), tp_world, kv_format);
     return MimoKvPool::cache_bytes(shape) - PagedBlockTable::table_bytes(1, tokens / kBlockTokens);
   };
   return bytes(2 * kBlockTokens) - bytes(kBlockTokens);
@@ -303,7 +311,7 @@ size_t ErgoModel::kv_block_bytes_static(const ErgoConfig& cfg, int tp_rank, int 
 ErgoModel::MemoryPlan ErgoModel::plan_memory(const ErgoConfig& cfg, int max_tokens, int64_t max_cache_tokens,
                                              int tp_rank, int tp_world, ErgoResidency residency, int max_requests,
                                              bool mtp, int decode_rows, bool serving_logits,
-                                             const std::string& draft_dir) {
+                                             const std::string& draft_dir, LatentFormat kv_format, bool draft_fp8) {
   check_shape(cfg, max_tokens, max_requests, mtp, decode_rows, "plan_memory");
   const std::unique_ptr<DFlash2Config> draft = draft_config(draft_dir);
   const int rows = std::max({kDecodeRows, decode_rows, max_requests});
@@ -331,8 +339,10 @@ ErgoModel::MemoryPlan ErgoModel::plan_memory(const ErgoConfig& cfg, int max_toke
   }
   const size_t before_caches = plan.total_bytes();
   plan.add("streaming GEMM workspace", gemm_ws_bytes(cfg, geo));
-  plan.add("kv cache pool (K/V bf16, the full layers)",
-           MimoKvPool::cache_bytes(pool_shape(cfg, geo.local_kv_heads, max_requests, cache_tokens, draft.get(), tp_world)));
+  plan.add(kv_format == LatentFormat::kFp8 ? "kv cache pool (K/V fp8 rows, the full layers)"
+                                           : "kv cache pool (K/V bf16, the full layers)",
+           MimoKvPool::cache_bytes(pool_shape(cfg, geo.local_kv_heads, max_requests, cache_tokens, draft.get(), tp_world,
+                                              kv_format)));
   if (cfg.num_sliding_layers() > 0)
     plan.add("window caches (K/V bf16, the sliding layers)",
              ErgoWindowCache::cache_bytes(
@@ -363,7 +373,7 @@ ErgoModel::MemoryPlan ErgoModel::plan_memory(const ErgoConfig& cfg, int max_toke
   if (draft) {
     std::vector<std::pair<std::string, size_t>> entries;
     DFlash2Drafter::plan_entries(*draft, tp_world, decode_rows, max_tokens, max_requests, static_cast<int64_t>(V), false,
-                                 &entries, ergo_dspark_weights_bytes(*draft, tp_world));
+                                 &entries, ergo_dspark_weights_bytes(*draft, tp_world, draft_fp8));
     for (const auto& [name, bytes] : entries) plan.add(name, bytes);
     plan.add("draft product workspace", kDraftWorkspaceBytes);
   }
@@ -403,6 +413,8 @@ ErgoKvView ErgoModel::cache_view(int layer) const {
   ErgoKvView v;
   v.k_cache = c.k_cache;
   v.v_cache = c.v_cache;
+  v.k_scale = c.k_scale;
+  v.v_scale = c.v_scale;
   v.block_tables = c.block_tables;
   v.block_tokens = c.block_tokens;
   v.blocks_per_request = c.blocks_per_request;
@@ -606,9 +618,16 @@ void ErgoModel::accumulate_draft_tap(int completed_layer, int rows) {
   const int H = cfg_.hidden_size;
   const int64_t elems = static_cast<int64_t>(rows) * H;
   ergo_round_bf16(resid_, x_, elems, stream_);
-  const uint16_t* fc = df_.weights().fc + static_cast<size_t>(tap) * H * H;
-  launch_mma_gemv_bf16_f32(x_, static_cast<size_t>(H), fc, df_.tap_gemm_out(), rows, H, H, static_cast<size_t>(H), stream_,
-                           draft_ws_, kDraftWorkspaceBytes);
+  const DFlash2Weights& dw = df_.weights();
+  if (dw.fc_fp8 != nullptr) {
+    const size_t block_scales = static_cast<size_t>(H / 128) * (H / 128);
+    launch_mma_gemv_fp8_f32(x_, static_cast<size_t>(H), dw.fc_fp8 + static_cast<size_t>(tap) * H * H,
+                            dw.fc_scales + static_cast<size_t>(tap) * block_scales, df_.tap_gemm_out(), rows, H, H,
+                            static_cast<size_t>(H), 7, 7, stream_, draft_ws_, kDraftWorkspaceBytes);
+  } else {
+    launch_mma_gemv_bf16_f32(x_, static_cast<size_t>(H), dw.fc + static_cast<size_t>(tap) * H * H, df_.tap_gemm_out(), rows,
+                             H, H, static_cast<size_t>(H), stream_, draft_ws_, kDraftWorkspaceBytes);
+  }
   const auto& taps = df_.cfg().target_layer_ids;
   dflash2_acc_f32(df_.acc(), df_.tap_gemm_out(), elems, completed_layer == *std::min_element(taps.begin(), taps.end()) ? 0 : 1,
                   stream_);

@@ -31,6 +31,7 @@
 #include "common/cuda_check.hpp"
 #include "common/dtypes.hpp"
 #include "kernels/ergo.hpp"
+#include "kernels/latent_format.hpp"
 #include "kernels/exl3_gemv.hpp"
 #include "kernels/exl3_moe_rows.hpp"
 #include "kernels/glm_moe_launch.hpp"
@@ -366,8 +367,57 @@ void test_qkv_finish() {
     require_same(dq.get(), want_q, "qkv finish: the query rows" + kind);
     require_same(dk.get(), want_k, "qkv finish: the key cache" + kind);
     require_same(dv.get(), want_v, "qkv finish: the value cache" + kind);
+
+    // The fp8 row form: each head row's codes are the host codec of the row
+    // the bf16 cache holds, under the scale absmax / 448. A slot no row
+    // wrote keeps its bytes.
+    const size_t cache_rows = static_cast<size_t>(blocks) * block_tokens * kv_heads;
+    const uint8_t code_sentinel = 0xA5;
+    const float scale_sentinel = -7.5f;
+    std::vector<uint8_t> want_kc(cache_elems, code_sentinel), want_vc(cache_elems, code_sentinel);
+    std::vector<float> want_ks(cache_rows, scale_sentinel), want_vs(cache_rows, scale_sentinel);
+    for (size_t row = 0; row < cache_rows; ++row)
+      for (const bool key : {true, false}) {
+        const uint16_t* src = (key ? want_k.data() : want_v.data()) + row * 128;
+        if (src[0] == sentinel && src[127] == sentinel) continue;
+        float absmax = 0.0f;
+        for (int i = 0; i < 128; ++i) absmax = std::max(absmax, std::fabs(bf16_bits_to_float(src[i])));
+        const dgpp::LatentFp8Scale sc = dgpp::latent_fp8_row_scale(absmax);
+        (key ? want_ks : want_vs)[row] = sc.scale;
+        for (int i = 0; i < 128; ++i)
+          (key ? want_kc : want_vc)[row * 128 + static_cast<size_t>(i)] =
+              dgpp::latent_fp8_encode(bf16_bits_to_float(src[i]), sc.inv);
+      }
+    Dev<uint8_t> dkc(std::vector<uint8_t>(cache_elems, code_sentinel)), dvc(std::vector<uint8_t>(cache_elems, code_sentinel));
+    Dev<float> dks(std::vector<float>(cache_rows, scale_sentinel)), dvs(std::vector<float>(cache_rows, scale_sentinel));
+    Dev<uint16_t> dq8(std::vector<uint16_t>(want_q.size(), sentinel));
+    a.q_out = dq8.p;
+    a.k_cache = reinterpret_cast<uint16_t*>(dkc.p);
+    a.v_cache = reinterpret_cast<uint16_t*>(dvc.p);
+    a.k_scale = dks.p;
+    a.v_scale = dvs.p;
+    dgpp::ergo_qkv_finish(a, 0);
+    require_same(dq8.get(), want_q, "qkv finish, fp8 cache: the query rows" + kind);
+    require_same(dkc.get(), want_kc, "qkv finish, fp8 cache: the key codes" + kind);
+    require_same(dvc.get(), want_vc, "qkv finish, fp8 cache: the value codes" + kind);
+    require_same(dks.get(), want_ks, "qkv finish, fp8 cache: the key scales" + kind);
+    require_same(dvs.get(), want_vs, "qkv finish, fp8 cache: the value scales" + kind);
   }
   (void)requests;
+}
+
+// The direct fp8 read takes a code as its own value: every e4m3 value is a
+// bf16 value, and the bit form is the codec's decode.
+void test_fp8_code_values() {
+  for (int code = 0; code < 256; ++code) {
+    const float want = dgpp::fp8_e4m3_bits_to_float(static_cast<uint8_t>(code));
+    const uint16_t bits = dgpp::latent_fp8_code_bf16(static_cast<uint8_t>(code));
+    const float got = bf16_bits_to_float(bits);
+    const bool ok = std::isnan(want) ? std::isnan(got)
+                                     : bits == float_to_bf16_bits(want) && got == want &&
+                                           std::signbit(got) == std::signbit(want);
+    if (!ok) throw std::runtime_error("fp8 code " + std::to_string(code) + ": its bf16 form is not the code's value");
+  }
 }
 
 void test_relu2() {
@@ -789,6 +839,7 @@ int main() {
                         {"branch merge", test_merge},
                         {"rotary table", test_rope},
                         {"qkv finish", test_qkv_finish},
+                        {"fp8 codes as bf16 values", test_fp8_code_values},
                         {"relu squared", test_relu2},
                         {"MoE combine", test_combine},
                         {"embedding gather, terms and merge", test_embedding},

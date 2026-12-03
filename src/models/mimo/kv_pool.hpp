@@ -38,8 +38,12 @@ struct MimoKvPoolShape {
   int max_requests = 0;
   int64_t token_slots = 0;    // pool capacity in tokens, a multiple of block_tokens
   LatentFormat format = LatentFormat::kBf16;  // kBf16 or kFp8
+  // The last layers that keep bf16 rows whatever the format: a draft
+  // model's planes, which its own kernels read and write as bf16.
+  int bf16_tail_layers = 0;
   int layers() const { return static_cast<int>(kv_heads.size()); }
   bool fp8() const { return format == LatentFormat::kFp8; }
+  bool fp8(int layer) const { return fp8() && layer < layers() - bf16_tail_layers; }
 };
 
 // One layer's caches as the kernels see them. bf16: k_cache / v_cache are
@@ -117,7 +121,7 @@ class MimoKvPool {
   std::vector<size_t> s_off_;    // [layers + 1] element offsets of the scale planes (fp8)
   static void plane_offsets(const MimoKvPoolShape& s, std::vector<size_t>& k_off, std::vector<size_t>& v_off,
                             std::vector<size_t>& s_off);
-  size_t elem_bytes() const { return shape_.fp8() ? 1 : 2; }
+  size_t elem_bytes(int layer) const { return shape_.fp8(layer) ? 1 : 2; }
 };
 
 }  // namespace dgpp

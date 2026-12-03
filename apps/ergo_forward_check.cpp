@@ -18,6 +18,8 @@
 //                                           DGPP_RESIDENT_CACHE_DIR, else off)
 //                      [--draft-dir DIR]    Amazon's DSpark draft: a pass proposes a block of
 //                                           tokens and the target verifies them
+//                      [--draft-weights bf16|fp8]  engine.dflash_weights: the draft's matrices
+//                      [--kv-dtype bf16|fp8]  engine.kv_dtype: the full layers' key/value rows
 //                      [--decode-rows N]    engine.decode_rows: a pass's row ceiling (requests with
 //                                           the draft share a pass when each has its eight rows)
 //                      [--mtp-schedule]     with --draft-dir and --graph-steps: the verify depth
@@ -102,7 +104,9 @@ int main(int argc, char** argv) {
   std::vector<int> request_counts{1};
   int64_t context = 0;
   std::string draft_dir;
+  std::string draft_weights = "bf16";  // engine.dflash_weights: bf16 or fp8
   int decode_rows = 0;  // engine.decode_rows (0: the engine's eight)
+  std::string kv_dtype = "bf16";  // engine.kv_dtype: bf16 or fp8
   // The scheduled verify depth (engine.mtp_schedule and its constants).
   bool schedule = false, schedule_adapt = true;
   float schedule_row_ms = 5.0f, schedule_base_ms = 90.0f, schedule_lambda = 0.0f;
@@ -168,7 +172,9 @@ int main(int argc, char** argv) {
       else if (a == "--lanes") lanes = std::stoi(next(i));
       else if (a == "--image-dir") image_dir = next(i);
       else if (a == "--draft-dir") draft_dir = next(i);
+      else if (a == "--draft-weights") draft_weights = next(i);
       else if (a == "--decode-rows") decode_rows = std::stoi(next(i));
+      else if (a == "--kv-dtype") kv_dtype = next(i);
       else if (a == "--mtp-schedule") schedule = true;
       else if (a == "--schedule-row-ms") schedule_row_ms = std::stof(next(i));
       else if (a == "--schedule-base-ms") schedule_base_ms = std::stof(next(i));
@@ -308,10 +314,13 @@ int main(int argc, char** argv) {
       cudaStreamDestroy(stream);
       return 0;
     }
+    const std::optional<dgpp::LatentFormat> kv_parsed = dgpp::latent_format_from_string(kv_dtype);
+    if (!kv_parsed) throw std::runtime_error("--kv-dtype is bf16 or fp8");
+    const dgpp::LatentFormat kv_format = *kv_parsed;
     const auto t0 = std::chrono::steady_clock::now();
     dgpp::ErgoModel model(cfg, ckpt, max_tokens, context, residency, reducer.get(), rank, world,
                           /*max_requests=*/requests, /*mtp=*/false, decode_rows,
-                          /*serving_logits=*/graph_steps > 0, draft_dir);
+                          /*serving_logits=*/graph_steps > 0, draft_dir, kv_format, draft_weights == "fp8");
     model.set_layer_windows(layer_windows);
     const auto t1 = std::chrono::steady_clock::now();
     std::printf("boot %.1f s\n", ms(t0, t1) / 1000.0);

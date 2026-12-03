@@ -4,7 +4,8 @@
   "release": "",
   "engine": {
     "max_concurrency": 4,
-    "kv_capacity": 114688,
+    "kv_capacity": 262144,
+    "kv_dtype": "fp8",
     "default_max_tokens": 32768,
     "queue_limit": 8,
     "max_connections": 64,
@@ -12,6 +13,7 @@
     "collective_transport": "flag",
     "mtp": false,
     "dflash_model": "Amazon-FMR/Ergo-dspark",
+    "dflash_weights": "fp8",
     "mtp_schedule": true,
     "mtp_schedule_row_ms": 9.6,
     "mtp_schedule_base_ms": 51.6,

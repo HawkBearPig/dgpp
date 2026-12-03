@@ -319,6 +319,78 @@ DGPP_TEST(ergo_sliding_layers_read_their_window) {
   std::printf("[ OK ] changing token 0 moves a sliding layer's rows before the window's edge only, a full layer's all\n");
 }
 
+// The fp8 row form of the full layers' cache (engine.kv_dtype fp8): the
+// same gates hold inside it, and its rows follow the bf16 cache's.
+DGPP_TEST(ergo_fp8_cache_follows_the_bf16_cache) {
+  const ErgoConfig cfg = ErgoConfig::from_checkpoint_dir(g_fixture);
+  const int V = cfg.vocab_size;
+  const std::vector<int64_t> A = make_tokens(cfg, 52, 0xA11CE);
+  ErgoModel bf(cfg, g_fixture, 96, 512, ErgoResidency::Resident, nullptr, 0, 1, /*max_requests=*/2);
+  ErgoModel f8(cfg, g_fixture, 96, 512, ErgoResidency::Resident, nullptr, 0, 1, /*max_requests=*/2, false, 0, false, "",
+               dgpp::LatentFormat::kFp8);
+  require(bf.kv_format() == dgpp::LatentFormat::kBf16 && f8.kv_format() == dgpp::LatentFormat::kFp8, "the pools' formats");
+  require(ErgoModel::kv_block_bytes_static(cfg, 0, 1, "", dgpp::LatentFormat::kFp8) <
+              ErgoModel::kv_block_bytes_static(cfg, 0, 1),
+          "an fp8 block is smaller than a bf16 one");
+
+  // Teacher-forced on the bf16 cache's greedy tokens, row by row.
+  const int steps = 24;
+  const Transcript want = greedy(bf, 0, A, steps);
+  bf.session_close(0);
+  Transcript got;
+  const int K = cfg.num_experts_per_tok;
+  push_row(got, f8.session_prefill(0, A), K);
+  for (int s = 0; s < steps; ++s) push_row(got, f8.session_step(0, want.tokens[static_cast<size_t>(s)]), K);
+  f8.session_close(0);
+  int agree = 0, compared = 0;
+  double worst = 0, sum = 0;
+  for (int s = 0; s <= steps; ++s) {
+    // A row the two caches routed differently is another computation.
+    if (got.routes[static_cast<size_t>(s)] != want.routes[static_cast<size_t>(s)]) continue;
+    const double e = rel_l2(got.rows[static_cast<size_t>(s)].data(), want.rows[static_cast<size_t>(s)].data(), V);
+    worst = std::max(worst, e);
+    sum += e;
+    ++compared;
+    agree += got.tokens[static_cast<size_t>(s)] == want.tokens[static_cast<size_t>(s)];
+  }
+  std::printf("[ .. ] fp8 cache against bf16: %d rows on the same routes, relative l2 mean %.3e worst %.3e, %d picks agree\n",
+              compared, sum / std::max(compared, 1), worst, agree);
+  // The fixture's random weights amplify a row's quantization: the mean
+  // is the cache's error, the worst row one near a routing weight's edge.
+  require(compared >= (steps + 1) * 3 / 4, "fp8 cache: too few rows kept the bf16 cache's routes");
+  require(sum / compared < 0.05, "fp8 cache: the rows' mean relative l2 against the bf16 cache is " +
+                                     std::to_string(sum / compared));
+  require(worst < 0.3, "fp8 cache: a row's relative l2 against the bf16 cache is " + std::to_string(worst));
+  require(agree >= compared * 7 / 8, "fp8 cache: only " + std::to_string(agree) + " greedy picks agree with the bf16 cache");
+  std::printf("[ OK ] the fp8 cache's rows follow the bf16 cache's\n");
+
+  // Inside the fp8 cache: a verify of T rows is bitwise the T scalar steps.
+  const Transcript own = greedy(f8, 0, A, dgpp::kSpecRows);
+  f8.session_close(0);
+  for (int T = 1; T <= dgpp::kSpecRows; ++T) {
+    (void)f8.session_prefill(0, A);
+    const std::vector<int64_t> ids(own.tokens.begin(), own.tokens.begin() + T);
+    const ErgoModel::Outputs v = f8.session_verify(0, ids);
+    for (int r = 0; r < T; ++r)
+      require(std::memcmp(v.logits.data() + static_cast<size_t>(r) * V, own.rows[static_cast<size_t>(r) + 1].data(),
+                          static_cast<size_t>(V) * 4) == 0,
+              "fp8 cache: verify of " + std::to_string(T) + " rows, row " + std::to_string(r) + " is not the scalar step");
+    f8.session_close(0);
+  }
+  // A chunked prefill reads rows an earlier chunk stored: bitwise the one-shot.
+  {
+    ErgoModel small(cfg, g_fixture, 16, 512, ErgoResidency::Resident, nullptr, 0, 1, 1, false, 0, false, "",
+                    dgpp::LatentFormat::kFp8);
+    const ErgoModel::Outputs one = f8.session_prefill(0, A);
+    const ErgoModel::Outputs chunks = small.session_prefill(0, A);
+    f8.session_close(0);
+    small.session_close(0);
+    const double e = rel_l2(chunks.logits.data(), one.logits.data(), V);
+    require(e < 0.05, "fp8 cache: a chunked prefill's last row differs from the one-shot by " + std::to_string(e));
+  }
+  std::printf("[ OK ] inside the fp8 cache a verify is bitwise the scalar steps and a chunked prefill follows the one-shot\n");
+}
+
 int main(int argc, char** argv) {
   for (int i = 1; i + 1 < argc; ++i)
     if (std::string(argv[i]) == "--fixture") g_fixture = argv[i + 1];

@@ -116,6 +116,15 @@ workspace takes no other writer. `engine.dflash_model` names the draft's
 directory or repository for `dgpp-serve`, and `ergo_forward_check
 --draft-dir` runs it from token ids.
 
+`engine.dflash_weights: "fp8"` converts the draft's matrices when it loads:
+each layer's five matrices and the projection of the tapped states become
+e4m3 codes with one scale a 128 by 128 block. The norms, the Markov
+matrices and the confidence head stay bf16, and a rank keeps the successor
+matrix's rows for its own quarter of the vocabulary only. A rank's draft is
+then 1.15 GiB against 2.16 GiB. On the same text the FP8 draft proposes
+blocks the target accepts as often as the bf16 draft's (3.75 tokens a pass
+either way) and a pass is 5.5 ms shorter.
+
 ## 2. The packs
 
 The packs keep the release's tensor names and store every projection in
@@ -221,7 +230,21 @@ are bit-identical with the windows on or off.
 ## 5. Caches
 
 The sixteen full-attention layers keep their keys and values in the paged
-pool (`MimoKvPool`, 64-token blocks, bf16).
+pool (`MimoKvPool`, 64-token blocks). `engine.kv_dtype` picks the rows'
+form: bf16, or FP8, where a head's row is 128 e4m3 codes and one scale
+(its largest magnitude over 448). An FP8 token costs 8.25 KiB a rank across
+the sixteen layers against 16.0 KiB in bf16. The attention kernels read a
+code as its own value, which is exact in bf16, and apply the row's scale
+once to the key's score and once to the value's probability. The sliding
+layers' rings and the draft model's planes hold bf16 rows in either case.
+
+On a 1,024-token text the FP8 cache picks the same next token as the bf16
+cache at 90.5 % of positions and finds the text's own next token as often
+(492 positions against 499). A 12-bit code, with an error eighty times
+smaller, moves as many picks, and nearly all of them are at positions where
+the bf16 cache also missed the text: the model's routing turns any small
+change in a row into a different near-tie. At a 32,768-token context a
+decode step takes 42.5 ms with FP8 rows and 42.9 ms with bf16.
 
 The 48 sliding layers never read more than 511 positions back, so each
 request owns a ring per layer (`ErgoWindowCache`) reached through a static
@@ -278,29 +301,30 @@ about 70 µs, mostly out of the cache, and the small kernels about 75.
 
 Measured on four Sparks with `ergo_forward_check --graph-steps` (the graph
 engine's replays, a 68-token code prompt, a different prompt per request,
-the 3.25 bpw pack, the `flag` transport). The template names the draft
-model and the scheduled verify depth (`engine.mtp_schedule`): a pass
-verifies the pending token and the leading proposals that the draft's
-confidence backs, then proposes the next seven tokens. A pass with the
-draft costs 51.6 ms plus 9.6 ms a verify row, which are the schedule's two
+the 3.25 bpw pack, the template's settings: the `flag` transport, FP8
+key/value rows, the FP8 draft). The template names the draft model and the
+scheduled verify depth (`engine.mtp_schedule`): a pass verifies the pending
+token and the leading proposals that the draft's confidence backs, then
+proposes the next seven tokens. A pass with the bf16 draft costs 51.6 ms
+plus 9.6 ms a verify row at one request, which are the schedule's two
 constants (`mtp_schedule_base_ms` and `mtp_schedule_row_ms`). Tokens/s is
 the sum over the live requests:
 
 | live requests | no draft, ms a step | no draft, tokens/s | draft, tokens a pass | draft, ms a pass | draft, tokens/s |
 |---|---|---|---|---|---|
-| 1 | 39.0 | 25.6 | 3.75 | 101.1 | 37.1 |
-| 2 | 53.4 | 37.4 | 5.61 | 136.5 | 41.1 |
-| 4 | 75.7 | 52.9 | 9.70 | 176.6 | 55.0 |
+| 1 | 39.2 | 25.5 | 3.14 | 88.9 | 35.3 |
+| 2 | 56.0 | 35.7 | 5.02 | 118.9 | 42.2 |
+| 4 | 78.5 | 50.9 | 8.00 | 153.5 | 52.1 |
 
 The draft's rows count the passes after the sixteenth, past the ones that
-record a graph. With every pass at the full eight rows one request commits
-3.89 tokens a pass at 128.3 ms, 30.3 tokens/s. The transcript is the plain
-decode's token for token at every depth, and a verify row's logits are
-bitwise a single-row pass's.
+record a graph. The transcript is the plain decode's token for token at
+every depth, and a verify row's logits are bitwise a single-row pass's.
+Tokens a pass follow the text: the same prompt on bf16 rows continues
+differently after ten tokens and commits 3.75 tokens a pass.
 
 Prefill of a 1,024-token chunk takes 2.62 s (391 tokens/s) without the
-draft and 2.74 s (374 tokens/s) with it, and a 2,048-token prompt 5.3 s
-without it. A MoE layer's fold is in two
+draft and 2.64 s (387 tokens/s) with it, and a 32,768-token prompt 85.7 s
+(382 tokens/s). A MoE layer's fold is in two
 steps. A reduce-scatter gives each rank the whole sums of the tokens it
 owns, one token's nine rows a stripe. The rank normalizes and combines
 those tokens' routes, and the ranks then fold one row a token, where the
@@ -311,19 +335,20 @@ about 1.2 s of the chunk and the routed experts' grouped launches about
 
 ### 7.1 Memory
 
-The template's plan at four request slots and a 114,688-token pool is
-114.24 GiB a rank: 107.70 GiB of weights, 2.30 GiB of keys and values (the
-full layers' and the draft's, 21.0 KiB a token), 2.16 GiB of draft
-weights, 0.98 GiB of prefix cache, 0.29 GiB of window rings and 0.8 GiB of
-activations, expert scratch and engine buffers. The check wants 3 GiB
-beyond the plan, so the template boots on a node with 117.24 GiB free.
+The template's plan at four request slots and a 262,144-token pool is
+114.24 GiB a rank: 107.70 GiB of weights, 3.31 GiB of keys and values (the
+full layers' FP8 rows and the draft's bf16 planes, 13.3 KiB a token),
+1.15 GiB of draft weights, 0.98 GiB of prefix cache, 0.29 GiB of window
+rings and 0.8 GiB of activations, expert scratch and engine buffers. The
+check wants 3 GiB beyond the plan, so the template boots on a node with
+117.24 GiB available. A build or a test run on the head node leaves about
+1 GiB of page cache that the kernel does not count as available.
 
-Without the draft (`dflash_model` and the `mtp_schedule` keys removed) the
-plan at a 262,144-token pool is 113.59 GiB. A running rank at that shape
-held 112.71 GiB of device memory against 112.61 planned (without the
-prefix cache) and 2.3 GiB beyond the plan in all. The load does not peak
-above that: the loader frees its 2.7 GiB pinned staging mirror before the
-caches are allocated.
+A running rank at this pool with bf16 rows and no draft held 112.71 GiB of
+device memory against 112.61 planned (without the prefix cache) and
+2.3 GiB beyond the plan in all. The load does not peak above that: the
+loader frees its 2.7 GiB pinned staging mirror before the caches are
+allocated.
 
 ## 8. Status
 
@@ -336,7 +361,6 @@ Not built:
 * The text side. `dgpp-serve` cannot serve Ergo over HTTP until the
   engine has the model's tokenizer (a SentencePiece-style BPE with byte
   fallback), its chat template and its reasoning and tool-call format.
-* FP8 key/value rows.
 
 The draft model runs and is not tuned:
 
@@ -345,13 +369,12 @@ The draft model runs and is not tuned:
 * The draft's own work is about 21 ms a pass: a pass that verifies one row
   takes 61 ms against 41 ms without the draft. The projection of the
   tapped states is whole on every rank and reads 671 MB a pass.
-* At four live requests the draft adds 4 % (55.0 against 52.9 tokens/s).
-  The schedule's two constants are the one-request figures.
-* The draft's weights and its key/value planes cost the pool 147,456
-  tokens of the 262,144 the node holds without it. FP8 key/value rows and
-  a quantized draft give most of that back.
-* The draft adds 0.12 s to a 1,024-token prefill chunk: five 8,192-square
-  products over the chunk's rows on every rank.
+* At four live requests the draft adds 2 % (52.1 against 50.9 tokens/s).
+  The schedule's two constants are the one-request figures of the bf16
+  draft.
+* The draft's planes are bf16 and are 5.0 KiB of a token's 13.3 KiB.
+* Attention over a long context: a decode step takes 42.5 ms at 32,768
+  tokens against 39.2 ms at 68. The decode kernel's products are scalar.
 
 Open levers, largest first:
 

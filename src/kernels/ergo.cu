@@ -6,6 +6,7 @@
 
 #include "common/cuda_check.hpp"
 #include "common/dtypes.hpp"
+#include "kernels/latent_format.hpp"
 #include "kernels/pdl.cuh"
 
 namespace dgpp {
@@ -101,7 +102,8 @@ __global__ void ergo_qkv_finish_kernel(const float* __restrict__ qkv, int64_t qk
                                        int local_heads, int kv_heads, const int32_t* __restrict__ block_tables,
                                        int blocks_per_request, int block_tokens, uint16_t* __restrict__ q_out,
                                        int64_t q_stride, uint16_t* __restrict__ k_cache,
-                                       uint16_t* __restrict__ v_cache) {
+                                       uint16_t* __restrict__ v_cache, float* __restrict__ k_scale,
+                                       float* __restrict__ v_scale) {
   dgpp_pdl_wait();
   const int lane = threadIdx.x % 32;
   const int heads = local_heads + 2 * kv_heads;
@@ -153,8 +155,25 @@ __global__ void ergo_qkv_finish_kernel(const float* __restrict__ qkv, int64_t qk
   const size_t slot = static_cast<size_t>(block) * block_tokens + static_cast<size_t>(p % block_tokens);
   const int kv = is_k ? head - local_heads : head - local_heads - kv_heads;
   uint16_t* cache = is_k ? k_cache : v_cache;
-  *reinterpret_cast<uint2*>(cache + slot * static_cast<size_t>(kv_heads) * kErgoHeadDim +
-                            static_cast<size_t>(kv) * kErgoHeadDim + 4 * lane) = bits;
+  const size_t at = slot * static_cast<size_t>(kv_heads) * kErgoHeadDim + static_cast<size_t>(kv) * kErgoHeadDim +
+                    4 * lane;
+  if (k_scale == nullptr) {
+    *reinterpret_cast<uint2*>(cache + at) = bits;
+    return;
+  }
+  // The fp8 row: the codes of the row's bf16 values under its own scale.
+  const float x[4] = {bf16_bits_to_float(static_cast<uint16_t>(bits.x)), bf16_bits_to_float(static_cast<uint16_t>(bits.x >> 16)),
+                      bf16_bits_to_float(static_cast<uint16_t>(bits.y)), bf16_bits_to_float(static_cast<uint16_t>(bits.y >> 16))};
+  float absmax = fmaxf(fmaxf(fabsf(x[0]), fabsf(x[1])), fmaxf(fabsf(x[2]), fabsf(x[3])));
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) absmax = fmaxf(absmax, __shfl_xor_sync(0xFFFFFFFFu, absmax, o));
+  const LatentFp8Scale sc = latent_fp8_row_scale(absmax);
+  const uint32_t codes = static_cast<uint32_t>(latent_fp8_encode(x[0], sc.inv)) |
+                         (static_cast<uint32_t>(latent_fp8_encode(x[1], sc.inv)) << 8) |
+                         (static_cast<uint32_t>(latent_fp8_encode(x[2], sc.inv)) << 16) |
+                         (static_cast<uint32_t>(latent_fp8_encode(x[3], sc.inv)) << 24);
+  *reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(cache) + at) = codes;
+  if (lane == 0) (is_k ? k_scale : v_scale)[slot * static_cast<size_t>(kv_heads) + kv] = sc.scale;
 }
 
 __global__ void ergo_relu2_bf16_kernel(const uint16_t* __restrict__ in, uint16_t* __restrict__ out, int64_t n) {
@@ -401,12 +420,13 @@ void ergo_qkv_finish(const ErgoQkvFinish& a, cudaStream_t stream) {
               a.v_cache && a.local_heads > 0 && a.kv_heads > 0 && a.block_tokens > 0 && a.blocks_per_request > 0 &&
               a.qkv_stride >= static_cast<int64_t>(heads) * kErgoHeadDim && a.qkv_stride % 4 == 0 &&
               a.q_stride >= static_cast<int64_t>(a.local_heads) * kErgoHeadDim && a.q_stride % 4 == 0 &&
-              (reinterpret_cast<uintptr_t>(a.qkv) & 15u) == 0,
+              (reinterpret_cast<uintptr_t>(a.qkv) & 15u) == 0 && (a.k_scale == nullptr) == (a.v_scale == nullptr),
           "ergo_qkv_finish: arguments outside the contract");
   const int64_t warps = static_cast<int64_t>(a.rows) * heads;
   ergo_qkv_finish_kernel<<<static_cast<unsigned>((warps + 7) / 8), 256, 0, stream>>>(
       a.qkv, a.qkv_stride, a.q_norm, a.k_norm, a.rope, a.eps, a.req_ids, a.pos, a.rows, a.local_heads, a.kv_heads,
-      a.block_tables, a.blocks_per_request, a.block_tokens, a.q_out, a.q_stride, a.k_cache, a.v_cache);
+      a.block_tables, a.blocks_per_request, a.block_tokens, a.q_out, a.q_stride, a.k_cache, a.v_cache, a.k_scale,
+      a.v_scale);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 

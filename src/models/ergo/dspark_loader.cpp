@@ -10,6 +10,7 @@
 
 #include "common/cuda_check.hpp"
 #include "common/dtypes.hpp"
+#include "loaders/fp8_quant.hpp"
 #include "loaders/safetensors.hpp"
 
 namespace dgpp {
@@ -80,7 +81,36 @@ struct Layout {
     return ptr<float>(at);
   }
 
-  void build(const DFlash2Config& c, int rank, int world, DFlash2Weights& w) {
+  // The slice as e4m3 codes with block-128 scales.
+  std::vector<uint16_t> gathered;
+  void quant_gathered(int rows, int cols, const uint8_t*& payload, const float*& scales) {
+    const size_t p = alloc(static_cast<size_t>(rows) * cols);
+    const size_t s = alloc(static_cast<size_t>(fp8_quant::scale_rows(rows)) * fp8_quant::scale_cols(cols) * 4);
+    if (host)
+      fp8_quant::encode_block128(gathered.data(), static_cast<size_t>(cols), rows, cols, host + p,
+                                 reinterpret_cast<float*>(host + s));
+    payload = ptr<uint8_t>(p);
+    scales = ptr<float>(s);
+  }
+  // Rows of a matrix slice appended to the gather buffer (host pass only).
+  void gather(const std::string& name, int rows, int cols, int row0, int nrow, int col0, int ncol, bool first) {
+    const auto* t = need(name, {rows, cols});
+    if (!host) return;
+    if (first) gathered.clear();
+    const auto* src = static_cast<const uint16_t*>(t->data);
+    for (int r = 0; r < nrow; ++r)
+      gathered.insert(gathered.end(), src + static_cast<size_t>(r + row0) * cols + col0,
+                      src + static_cast<size_t>(r + row0) * cols + col0 + ncol);
+  }
+  void quant(const std::string& name, int rows, int cols, int row0, int nrow, int col0, int ncol,
+             const uint8_t*& payload, const float*& scales) {
+    gather(name, rows, cols, row0, nrow, col0, ncol, true);
+    quant_gathered(nrow, ncol, payload, scales);
+  }
+
+  // The successor matrix's rows this rank keeps (count 0: all).
+  int succ_begin = 0, succ_count = 0;
+  void build(const DFlash2Config& c, int rank, int world, bool fp8, DFlash2Weights& w) {
     if (c.backbone != DFlash2Config::Backbone::DSparkQwen3 || !c.tp_divisible(world) || rank < 0 || rank >= world)
       throw std::invalid_argument("Ergo DSpark: the draft's heads and MLP rows must divide across the world");
     const int H = c.hidden_size, Q = c.local_q_row(world), K = c.local_kv_row(world);
@@ -93,6 +123,23 @@ struct Layout {
       x.post_norm = whole(p + "post_attention_layernorm.weight", {H});
       x.q_norm = whole(p + "self_attn.q_norm.weight", {HD});
       x.k_norm = whole(p + "self_attn.k_norm.weight", {HD});
+      if (fp8) {
+        // q | k | v rows stacked as one fp8 matrix, and the k | v rows once
+        // more in bf16 for the context's product.
+        gather(p + "self_attn.q_proj.weight", c.q_row(), H, rank * Q, Q, 0, H, true);
+        gather(p + "self_attn.k_proj.weight", c.kv_row(), H, rank * K, K, 0, H, false);
+        gather(p + "self_attn.v_proj.weight", c.kv_row(), H, rank * K, K, 0, H, false);
+        quant_gathered(Q + 2 * K, H, x.qkv_fp8, x.qkv_scales);
+        const size_t kv = alloc(static_cast<size_t>(2 * K) * H * 2);
+        slice(p + "self_attn.k_proj.weight", c.kv_row(), H, rank * K, K, 0, H, kv);
+        slice(p + "self_attn.v_proj.weight", c.kv_row(), H, rank * K, K, 0, H, kv + static_cast<size_t>(K) * H * 2);
+        x.kv_rows = ptr<uint16_t>(kv);
+        quant(p + "self_attn.o_proj.weight", H, c.q_row(), 0, H, rank * Q, Q, x.o_fp8, x.o_scales);
+        quant(p + "mlp.gate_proj.weight", c.intermediate_size, H, rank * I, I, 0, H, x.gate_fp8, x.gate_scales);
+        quant(p + "mlp.up_proj.weight", c.intermediate_size, H, rank * I, I, 0, H, x.up_fp8, x.up_scales);
+        quant(p + "mlp.down_proj.weight", H, c.intermediate_size, 0, H, rank * I, I, x.down_fp8, x.down_scales);
+        continue;
+      }
       // q | k | v rows stacked: one product a layer.
       const size_t qkv = alloc(static_cast<size_t>(Q + 2 * K) * H * 2);
       slice(p + "self_attn.q_proj.weight", c.q_row(), H, rank * Q, Q, 0, H, qkv);
@@ -107,13 +154,34 @@ struct Layout {
       x.down = matrix(p + "mlp.down_proj.weight", H, c.intermediate_size, 0, H, rank * I, I);
     }
     const int nt = static_cast<int>(c.target_layer_ids.size());
+    if (fp8) {
+      // The projection's slices as nt fp8 matrices, back to back.
+      const size_t block_scales = static_cast<size_t>(fp8_quant::scale_rows(H)) * fp8_quant::scale_cols(H) * 4;
+      const size_t pay = alloc(static_cast<size_t>(nt) * H * H);
+      const size_t scl = alloc(static_cast<size_t>(nt) * block_scales);
+      for (int i = 0; i < nt; ++i) {
+        gather("fc.weight", H, nt * H, 0, H, i * H, H, true);
+        if (host)
+          fp8_quant::encode_block128(gathered.data(), static_cast<size_t>(H), H, H, host + pay + static_cast<size_t>(i) * H * H,
+                                     reinterpret_cast<float*>(host + scl + static_cast<size_t>(i) * block_scales));
+      }
+      w.fc_fp8 = ptr<uint8_t>(pay);
+      w.fc_scales = ptr<float>(scl);
+    } else {
     const size_t fc = alloc(static_cast<size_t>(nt) * H * H * 2);
     for (int i = 0; i < nt; ++i) slice("fc.weight", H, nt * H, 0, H, i * H, H, fc + static_cast<size_t>(i) * H * H * 2);
     w.fc = ptr<uint16_t>(fc);
+    }
     w.hidden_norm = whole("hidden_norm.weight", {H});
     w.norm = whole("norm.weight", {H});
     w.pred_codebook = whole("markov_head.markov_w1.weight", {c.vocab_size, c.selector_rank});
-    w.succ_codebook = whole("markov_head.markov_w2.weight", {c.vocab_size, c.selector_rank});
+    if (succ_count > 0) {
+      w.succ_codebook = matrix("markov_head.markov_w2.weight", c.vocab_size, c.selector_rank, succ_begin, succ_count, 0,
+                               c.selector_rank);
+      w.succ_row0 = succ_begin;
+    } else {
+      w.succ_codebook = whole("markov_head.markov_w2.weight", {c.vocab_size, c.selector_rank});
+    }
     w.confidence_weight = fp32("confidence_head.proj.weight", {1, H + c.selector_rank});
     w.confidence_bias = fp32("confidence_head.proj.bias", {1});
     if (tensors)
@@ -124,15 +192,19 @@ struct Layout {
 
 }  // namespace
 
-size_t ergo_dspark_weights_bytes(const DFlash2Config& c, int world) {
+size_t ergo_dspark_weights_bytes(const DFlash2Config& c, int world, bool fp8) {
   Layout plan;
+  // A rank of a world serves an equal share of the vocabulary.
+  if (world > 1) plan.succ_count = c.vocab_size / world;
   DFlash2Weights views;
-  plan.build(c, 0, world, views);
+  plan.build(c, 0, world, fp8, views);
   return plan.bytes;
 }
 
 DFlash2Weights load_ergo_dspark(const DFlash2Config& c, const std::string& dir, cudaStream_t stream, int rank,
-                                int world) {
+                                int world, bool fp8, int vocab_begin, int vocab_count) {
+  if (vocab_count < 0 || vocab_begin < 0 || vocab_begin + vocab_count > c.vocab_size)
+    throw std::invalid_argument("Ergo DSpark: the served vocabulary range is outside the draft's vocabulary");
   std::vector<std::filesystem::path> paths;
   for (const auto& entry : std::filesystem::directory_iterator(dir))
     if (entry.path().extension() == ".safetensors") paths.push_back(entry.path());
@@ -147,15 +219,21 @@ DFlash2Weights load_ergo_dspark(const DFlash2Config& c, const std::string& dir, 
     });
   }
   Layout preflight{&tensors};
+  preflight.succ_begin = vocab_begin;
+  preflight.succ_count = vocab_count;
   DFlash2Weights w;
-  preflight.build(c, rank, world, w);  // every name, dtype and shape before any allocation
+  preflight.build(c, rank, world, fp8, w);  // every name, dtype and shape before any allocation
   std::vector<uint8_t> staging(preflight.bytes);
   Layout copy{&tensors, staging.data()};
-  copy.build(c, rank, world, w);
+  copy.succ_begin = vocab_begin;
+  copy.succ_count = vocab_count;
+  copy.build(c, rank, world, fp8, w);
   w.bytes = preflight.bytes;
   DGPP_CUDA_OK(cudaMalloc(&w.arena, w.bytes));
   Layout bind{nullptr, nullptr, static_cast<uint8_t*>(w.arena)};
-  bind.build(c, rank, world, w);
+  bind.succ_begin = vocab_begin;
+  bind.succ_count = vocab_count;
+  bind.build(c, rank, world, fp8, w);
   DGPP_CUDA_OK(cudaMemcpyAsync(w.arena, staging.data(), w.bytes, cudaMemcpyHostToDevice, stream));
   DGPP_CUDA_OK(cudaStreamSynchronize(stream));
   for (auto& f : files) f->close_mapping(true);

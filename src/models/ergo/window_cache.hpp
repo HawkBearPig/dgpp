@@ -45,8 +45,12 @@ struct ErgoWindowShape {
 
 // One layer's cache as the attention kernels see it.
 struct ErgoKvView {
-  uint16_t* k_cache = nullptr;            // bf16 [slots, kv_heads * 128]
+  uint16_t* k_cache = nullptr;            // bf16 [slots, kv_heads * 128], or e4m3 codes at the same address
   uint16_t* v_cache = nullptr;
+  // The fp8 row form's scales, fp32 [slots, kv_heads] (both null: bf16
+  // rows). The full layers' pool takes either form, the rings hold bf16.
+  float* k_scale = nullptr;
+  float* v_scale = nullptr;
   const int32_t* block_tables = nullptr;  // int32 [max_requests, blocks_per_request]
   int block_tokens = 0;
   int blocks_per_request = 0;

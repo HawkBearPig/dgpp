@@ -97,6 +97,8 @@ void ErgoAttentionLayer::enqueue(const ErgoAttnResident& w, const uint16_t* x, i
   if (tokens > max_tokens_) throw std::invalid_argument("ErgoAttentionLayer: tokens exceed max_tokens");
   if (!x || !out || !rows.req_ids || !rows.pos || !cache.k_cache || !cache.v_cache || !cache.block_tables)
     throw std::invalid_argument("ErgoAttentionLayer: null pointer");
+  if ((cache.k_scale == nullptr) != (cache.v_scale == nullptr))
+    throw std::invalid_argument("ErgoAttentionLayer: an fp8 cache brings both scale planes");
   if (w.local_heads != lh_ || w.local_kv_heads != lkv_ || cache.kv_heads != lkv_)
     throw std::invalid_argument("ErgoAttentionLayer: the weights' or the cache's head geometry differs");
   if (w.sliding && !rope) throw std::invalid_argument("ErgoAttentionLayer: a sliding layer needs the rotary table");
@@ -133,6 +135,8 @@ void ErgoAttentionLayer::enqueue(const ErgoAttnResident& w, const uint16_t* x, i
   fin.q_stride = Q;
   fin.k_cache = cache.k_cache;
   fin.v_cache = cache.v_cache;
+  fin.k_scale = cache.k_scale;
+  fin.v_scale = cache.v_scale;
   ergo_qkv_finish(fin, stream);
   if (rows.cache_only) return;
   const int window = w.sliding ? window_ : 0;
@@ -143,6 +147,9 @@ void ErgoAttentionLayer::enqueue(const ErgoAttnResident& w, const uint16_t* x, i
     a.q_stride = Q;
     a.k_cache = cache.k_cache;
     a.v_cache = cache.v_cache;
+    a.k_scale = cache.k_scale;
+    a.v_scale = cache.v_scale;
+    a.fp8_direct = cache.k_scale != nullptr;
     a.req_ids = rows.req_ids;
     a.pos = rows.pos;
     a.rows = tokens;
@@ -162,7 +169,8 @@ void ErgoAttentionLayer::enqueue(const ErgoAttnResident& w, const uint16_t* x, i
       throw std::invalid_argument("ErgoAttentionLayer: decode rows exceed the layer's decode_rows");
     sink_attn_partial(kQk, q_, Q, cache.k_cache, cache.v_cache, rows.req_ids, rows.pos, tokens, n_split, lh_, lkv_,
                       cache.block_tokens, cache.block_tables, cache.blocks_per_request, window, scale_, nullptr,
-                      m_ws_, l_ws_, c_ws_, stream);
+                      m_ws_, l_ws_, c_ws_, stream, cache.k_scale, cache.v_scale,
+                      /*fp8_direct=*/cache.k_scale != nullptr);
     sink_attn_combine(m_ws_, l_ws_, c_ws_, tokens, n_split, lh_, o_, stream);
   }
   if (windows) issue(windows->beside_output, stream);
