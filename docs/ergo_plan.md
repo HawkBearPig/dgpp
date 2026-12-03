@@ -322,7 +322,7 @@ every depth, and a verify row's logits are bitwise a single-row pass's.
 Tokens a pass follow the text: the same prompt on bf16 rows continues
 differently after ten tokens and commits 3.75 tokens a pass.
 
-Prefill of a 1,024-token chunk takes 2.31 s (442 tokens/s) without the
+Prefill of a 1,024-token chunk takes 2.32 s (441 tokens/s) without the
 draft and 2.36 s (433 tokens/s) with it. A MoE layer's fold is in two
 steps. A reduce-scatter gives each rank the whole sums of the tokens it
 owns, one token's nine rows a stripe. The rank normalizes and combines
@@ -390,10 +390,12 @@ Open levers, largest first:
   after the other, so the wire idles while the GPU copies. A bulk machine
   that stages the next stripes while the current ones cross would bring
   the folds from about 0.8 s a chunk towards the 0.41 s the pace allows.
-* The fabric drops and resends packets during a bulk fold: about 130
-  sequence errors across the four nodes in a 2,048-token prefill. Stripes
-  of four tokens lose seven to ten times as many, so the stripe stays at
-  one token.
+* The fabric drops and resends packets during a bulk fold: 30 to 240
+  sequence errors across the four nodes in a 1,024-token prefill. With the
+  2.1 ms acknowledgement timeout they cost a few milliseconds. A pace of
+  20 Gb/s a queue pair loses a tenth as many and is slower by more than
+  the losses cost. Stripes of four tokens lose seven to ten times as many,
+  so the stripe stays at one token.
 * A walk of 2,048 rows is 3 % faster a token than two of 1,024 and costs
   0.65 GiB of buffers, so the chunk stays at 1,024.
 * A layer as two row blocks, one block's fold on the wire while the other

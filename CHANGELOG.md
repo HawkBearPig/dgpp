@@ -76,9 +76,17 @@ project procedures and design guidance live in `docs/`.
     stripe are paid a quarter as often.
   - *Grid.* The bulk kernel runs on 32 blocks. Its staging and fold are
     copies through pinned memory and run a quarter faster than on 16.
-  - *Result.* A 1,024-token Ergo prefill chunk takes 2.31 s against 2.61 s,
-    with the same tokens after it. The bus logs a segment's phases when it
-    stops (staging, arrivals, consume, acks).
+  - *Lost packets.* The queue pairs' acknowledgement timeout is 2.1 ms
+    (it was 67 ms). The fabric has no flow control and drops packets under
+    three senders. A lost last packet of a message waits for the timeout:
+    a prefill with 16 of them took 2.51 s, and now takes 2.34 s.
+  - *Window.* The engine keeps a queue pair's in-flight window at a
+    segment's share or more. A smaller window could never complete a
+    segment, since a stripe's credit returns at its segment's end.
+  - *Result.* A 1,024-token Ergo prefill chunk takes 2.32 s against 2.61 s,
+    with the same tokens after it, and its run-to-run spread fell from
+    about 200 ms to a few. The bus logs a segment's phases when it stops
+    (staging, arrivals, consume, acks).
 
 - **A third latency transport, `engine.collective_transport: "flag"`.** It
   keeps the write transport's chunked row, staging and per-chunk proof and

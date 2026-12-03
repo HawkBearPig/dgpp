@@ -1228,9 +1228,17 @@ struct CollectiveBus::Impl {
     const size_t n_peers = peer_ranks.size();
     const size_t rotate =
         n_peers == 0 ? 0 : peer_index((opt.my_rank + 1) % opt.world_size);
+    // A send slot's credit returns when the receiver has consumed its
+    // stripe, at the end of the stripe's segment. A queue pair therefore
+    // holds its whole share of a segment in flight (bulk_slots / world
+    // stripes), and a window under that share could never complete one
+    // (measured: 32 slots at window 4 stopped at 24 of 48 arrivals).
+    const size_t segment_share =
+        (static_cast<size_t>(opt.bulk_slots) + static_cast<size_t>(opt.world_size) - 1) /
+        static_cast<size_t>(std::max(opt.world_size, 1));
     const size_t inflight_cap =
         opt.bulk_inflight_per_lane > 0
-            ? std::min(static_cast<size_t>(opt.bulk_inflight_per_lane),
+            ? std::min(std::max(static_cast<size_t>(opt.bulk_inflight_per_lane), segment_share),
                        static_cast<size_t>(opt.bulk_slots))
             : static_cast<size_t>(opt.bulk_slots);
     for (size_t pi = 0; pi < n_peers; ++pi) {
