@@ -154,24 +154,33 @@ struct Layout {
       x.down = matrix(p + "mlp.down_proj.weight", H, c.intermediate_size, 0, H, rank * I, I);
     }
     const int nt = static_cast<int>(c.target_layer_ids.size());
+    // A rank of a world keeps its share of the projection's output rows.
+    // The walk folds the ranks' slices of the tap sums into whole rows, so
+    // a rank reads a quarter of the projection where it read all of it.
+    const bool fc_split = world > 1 && H % (world * 128) == 0;
+    const int FR = fc_split ? H / world : H, FR0 = fc_split ? rank * FR : 0;
+    const size_t fc_elems = static_cast<size_t>(FR) * H;
     if (fp8) {
       // The projection's slices as nt fp8 matrices, back to back.
-      const size_t block_scales = static_cast<size_t>(fp8_quant::scale_rows(H)) * fp8_quant::scale_cols(H) * 4;
-      const size_t pay = alloc(static_cast<size_t>(nt) * H * H);
+      const size_t block_scales = static_cast<size_t>(fp8_quant::scale_rows(FR)) * fp8_quant::scale_cols(H) * 4;
+      const size_t pay = alloc(static_cast<size_t>(nt) * fc_elems);
       const size_t scl = alloc(static_cast<size_t>(nt) * block_scales);
       for (int i = 0; i < nt; ++i) {
-        gather("fc.weight", H, nt * H, 0, H, i * H, H, true);
+        gather("fc.weight", H, nt * H, FR0, FR, i * H, H, true);
         if (host)
-          fp8_quant::encode_block128(gathered.data(), static_cast<size_t>(H), H, H, host + pay + static_cast<size_t>(i) * H * H,
+          fp8_quant::encode_block128(gathered.data(), static_cast<size_t>(H), FR, H, host + pay + static_cast<size_t>(i) * fc_elems,
                                      reinterpret_cast<float*>(host + scl + static_cast<size_t>(i) * block_scales));
       }
       w.fc_fp8 = ptr<uint8_t>(pay);
       w.fc_scales = ptr<float>(scl);
     } else {
-    const size_t fc = alloc(static_cast<size_t>(nt) * H * H * 2);
-    for (int i = 0; i < nt; ++i) slice("fc.weight", H, nt * H, 0, H, i * H, H, fc + static_cast<size_t>(i) * H * H * 2);
-    w.fc = ptr<uint16_t>(fc);
+      const size_t fc = alloc(static_cast<size_t>(nt) * fc_elems * 2);
+      for (int i = 0; i < nt; ++i)
+        slice("fc.weight", H, nt * H, FR0, FR, i * H, H, fc + static_cast<size_t>(i) * fc_elems * 2);
+      w.fc = ptr<uint16_t>(fc);
     }
+    w.fc_rows = fc_split ? FR : 0;
+    w.fc_row0 = FR0;
     w.hidden_norm = whole("hidden_norm.weight", {H});
     w.norm = whole("norm.weight", {H});
     w.pred_codebook = whole("markov_head.markov_w1.weight", {c.vocab_size, c.selector_rank});

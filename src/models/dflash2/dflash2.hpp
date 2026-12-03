@@ -177,6 +177,10 @@ struct DFlash2Weights {
   // [nTaps][H / 128, H / 128]. When set, fc is null.
   const uint8_t* fc_fp8 = nullptr;
   const float* fc_scales = nullptr;
+  // The projection's output rows a rank of a world keeps: fc_rows of them
+  // from fc_row0 (0: all H rows). The slices are then [nTaps][fc_rows, H].
+  int fc_rows = 0;
+  int fc_row0 = 0;
   const uint16_t* hidden_norm = nullptr;  // [H]
   const uint16_t* norm = nullptr;      // [H]
   const uint16_t* pred_codebook = nullptr;  // [vocab, rank]
@@ -201,6 +205,8 @@ struct DFlash2Weights {
         fc(o.fc),
         fc_fp8(o.fc_fp8),
         fc_scales(o.fc_scales),
+        fc_rows(o.fc_rows),
+        fc_row0(o.fc_row0),
         hidden_norm(o.hidden_norm),
         norm(o.norm),
         pred_codebook(o.pred_codebook),
@@ -227,6 +233,8 @@ struct DFlash2Weights {
       fc = o.fc;
       fc_fp8 = o.fc_fp8;
       fc_scales = o.fc_scales;
+      fc_rows = o.fc_rows;
+      fc_row0 = o.fc_row0;
       hidden_norm = o.hidden_norm;
       norm = o.norm;
       pred_codebook = o.pred_codebook;

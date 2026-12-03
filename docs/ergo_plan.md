@@ -120,10 +120,15 @@ directory or repository for `dgpp-serve`, and `ergo_forward_check
 each layer's five matrices and the projection of the tapped states become
 e4m3 codes with one scale a 128 by 128 block. The norms, the Markov
 matrices and the confidence head stay bf16, and a rank keeps the successor
-matrix's rows for its own quarter of the vocabulary only. A rank's draft is
-then 1.15 GiB against 2.16 GiB. On the same text the FP8 draft proposes
-blocks the target accepts as often as the bf16 draft's (3.75 tokens a pass
-either way) and a pass is 5.5 ms shorter.
+matrix's rows for its own quarter of the vocabulary only. On the same text
+the FP8 draft proposes blocks the target accepts as often as the bf16
+draft's (3.75 tokens a pass either way) and a pass is 5.5 ms shorter.
+
+A rank also keeps only its quarter of the projection's output rows. Each
+rank sums its own columns of the five taps, and behind the last tap the
+ranks fold those columns into whole bf16 rows, which the draft's norm
+reads. A rank then reads 84 MB of projection a pass where it read 335 MB,
+and its draft is 0.92 GiB.
 
 ## 2. The packs
 
@@ -310,17 +315,16 @@ the 3.25 bpw pack, the template's settings: the `flag` transport, FP8
 key/value rows, the FP8 draft). The template names the draft model and the
 scheduled verify depth (`engine.mtp_schedule`): a pass verifies the pending
 token and the leading proposals that the draft's confidence backs, then
-proposes the next seven tokens. A pass costs 46.3 ms plus 9.5 ms a verify
-row at one request (64.7, 85.6 and 112.6 ms at two, four and seven rows
-with these settings), which are the schedule's two
+proposes the next seven tokens. The template models a pass as 46.3 ms plus
+9.5 ms a verify row, the schedule's two
 constants (`mtp_schedule_base_ms` and `mtp_schedule_row_ms`). Tokens/s is
 the sum over the live requests:
 
 | live requests | no draft, ms a step | no draft, tokens/s | draft, tokens a pass | draft, ms a pass | draft, tokens/s |
 |---|---|---|---|---|---|
-| 1 | 39.2 | 25.5 | 3.34 | 90.9 | 36.8 |
-| 2 | 56.1 | 35.7 | 5.48 | 129.3 | 42.4 |
-| 4 | 78.8 | 50.8 | 8.78 | 160.1 | 54.9 |
+| 1 | 39.2 | 25.5 | 3.38 | 88.2 | 38.3 |
+| 2 | 56.1 | 35.7 | 5.48 | 123.7 | 44.3 |
+| 4 | 78.8 | 50.8 | 8.62 | 158.9 | 54.3 |
 
 The draft's rows count the passes after the sixteenth of eighty, past the
 ones that record a graph. The transcript is the plain decode's token for token at
@@ -329,7 +333,7 @@ Tokens a pass follow the text: the same prompt on bf16 rows continues
 differently after ten tokens and commits 3.75 tokens a pass.
 
 Prefill of a 1,024-token chunk takes 1.83 s (558 tokens/s) without the
-draft and 1.88 s (544 tokens/s) with it. A process's first request takes
+draft and 1.86 s (551 tokens/s) with it. A process's first request takes
 70 ms longer. A MoE layer's fold is in two
 steps. A reduce-scatter gives each rank the whole sums of the tokens it
 owns, one token's nine rows a stripe. The rank normalizes and combines
@@ -350,9 +354,9 @@ follows the last arrival by 10 us. A chunk's 8.7 GB a rank would cross in
 ### 7.1 Memory
 
 The template's plan at four request slots and a 262,144-token pool is
-114.24 GiB a rank: 107.70 GiB of weights, 3.31 GiB of keys and values (the
+114.01 GiB a rank: 107.70 GiB of weights, 3.31 GiB of keys and values (the
 full layers' FP8 rows and the draft's bf16 planes, 13.3 KiB a token),
-1.15 GiB of draft weights, 0.98 GiB of prefix cache, 0.29 GiB of window
+0.92 GiB of draft weights, 0.98 GiB of prefix cache, 0.29 GiB of window
 rings and 0.8 GiB of activations, expert scratch and engine buffers. The
 check wants 3 GiB beyond the plan, so the template boots on a node with
 117.24 GiB available. A build or a test run on the head node leaves about
@@ -380,13 +384,16 @@ The draft model runs and is not tuned:
 
 * The model card's block is eight proposals. A verify pass holds eight
   rows, the pending token among them, so the engine proposes seven.
-* The draft's own work is about 21 ms a pass: a pass that verifies one row
-  takes 61 ms against 41 ms without the draft. The projection of the
-  tapped states is whole on every rank and reads 671 MB a pass.
-* On the code prompt the draft adds 44 % at one live request, 19 % at two
-  and 8 % at four. On a prompt it predicts less well (2.2 tokens a pass at
-  one request) it adds 9 % at one request (27.8 against 25.6 tokens/s) and
-  costs 3 % at two (35.0 against 35.9) and 10 % at four (45.9 against
+* The draft's own work is about 15 ms a pass at one request: a sweep of
+  fixed depths gives 62.9, 84.8 and 111.5 ms a pass at two, four and seven
+  verify rows, 9.7 ms a row over 44.5 ms, and a plain step takes 39.2 ms.
+  With that pair as the schedule's constants the draft measured the same
+  on one prompt and 2 to 6 % slower on the code prompt than with the
+  template's 9.5 and 46.3, so the template keeps its pair.
+* On the code prompt the draft adds 50 % at one live request, 24 % at two
+  and 7 % at four. On a prompt it predicts less well (2.2 tokens a pass at
+  one request) it adds 12 % at one request (28.7 against 25.6 tokens/s) and
+  costs 2 % at two (35.3 against 35.9) and 8 % at four (46.5 against
   50.8). This is a defect: a pass has costs the schedule cannot decline.
   In a traced run at four requests on that prompt a pass takes about
   160 ms for 7.5 tokens where a plain step takes 78.8 ms for 4. Of the

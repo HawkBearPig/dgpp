@@ -446,6 +446,28 @@ void test_relu2() {
   require(nans == 2 * 127, "every NaN pattern was fed");
 }
 
+// A rank's columns of a row set, and the bf16 rows widened: the two kernels
+// the draft's tap projection folds through in a world.
+void test_place_cols() {
+  const int rows = 5, cols = 384, width = 1536, col0 = 768;
+  std::vector<float> x(static_cast<size_t>(rows) * cols);
+  for (size_t i = 0; i < x.size(); ++i) x[i] = (static_cast<float>(i % 977) - 488.0f) * 0.0371f + static_cast<float>(i) * 1e-4f;
+  std::vector<uint16_t> want(static_cast<size_t>(rows) * width, uint16_t{0});
+  for (int r = 0; r < rows; ++r)
+    for (int j = 0; j < cols; ++j)
+      want[static_cast<size_t>(r) * width + col0 + j] = float_to_bf16_bits(x[static_cast<size_t>(r) * cols + j]);
+  Dev<float> dx(x);
+  Dev<uint16_t> dout(std::vector<uint16_t>(want.size(), uint16_t{0x7fc0}));
+  dgpp::ergo_place_cols_bf16(dx.p, rows, cols, col0, dout.p, width, 0);
+  require(dout.get() == want, "a rank's columns are the rounded sums and every other column is zero");
+  Dev<float> dwide(want.size());
+  dgpp::ergo_widen_f32(dout.p, dwide.p, static_cast<int64_t>(want.size()), 0);
+  const std::vector<float> wide = dwide.get();
+  bool same = true;
+  for (size_t i = 0; i < want.size(); ++i) same = same && wide[i] == bf16_bits_to_float(want[i]);
+  require(same, "the widened rows are the bf16 values");
+}
+
 void test_combine() {
   Rng rng(0xE463);
   struct Case {
@@ -851,6 +873,7 @@ int main() {
                         {"qkv finish", test_qkv_finish},
                         {"fp8 codes as bf16 values", test_fp8_code_values},
                         {"relu squared", test_relu2},
+                        {"a rank's columns placed and widened", test_place_cols},
                         {"MoE combine", test_combine},
                         {"embedding gather, terms and merge", test_embedding},
                         {"window snapshot and restore", test_window},

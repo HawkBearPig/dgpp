@@ -220,7 +220,7 @@ class ErgoModel : public SessionModel<ErgoModel> {
   // The draft's side of a walk. A tapped layer's output, rounded to bf16,
   // goes through its slice of the draft's projection into the drafter's
   // accumulator. draft_embed writes a block's input rows.
-  void accumulate_draft_tap(int completed_layer, int rows);
+  void accumulate_draft_tap(int completed_layer, int rows, bool capture);
   void draft_embed(const int64_t* tokens, uint16_t* out, int rows, bool capture);
   DFlash2CaptureCtx df_capture_ctx() const;
   DFlash2Drafter df_;

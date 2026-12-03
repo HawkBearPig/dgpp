@@ -127,6 +127,12 @@ void ergo_embed_gather_bf16(const float* embed, const int64_t* tokens, int vocab
                             int rows, int hidden, cudaStream_t stream);
 // out = bf16(x), element by element (round to nearest even).
 void ergo_round_bf16(const float* x, uint16_t* out, int64_t elems, cudaStream_t stream);
+// A rank's columns of a row set: out bf16 [rows, width] = bf16(x) in columns
+// [col0, col0 + cols) from x fp32 [rows, cols], zeros in every other column.
+// The ranks' buffers summed hold each column once.
+void ergo_place_cols_bf16(const float* x, int rows, int cols, int col0, uint16_t* out, int width, cudaStream_t stream);
+// out = f32(x), element by element.
+void ergo_widen_f32(const uint16_t* x, float* out, int64_t elems, cudaStream_t stream);
 
 // The sliding layers' window caches (models/ergo/window_cache.hpp): each
 // layer's K and V plane is bf16 [requests * ring_tokens, width], a

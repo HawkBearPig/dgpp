@@ -611,7 +611,7 @@ void ErgoModel::gather_embedding(const int64_t* tokens, int T, bool capture, boo
 // projection is one matrix over the taps side by side, so each tap adds its
 // slice's product into the accumulator. The reference rounds a state to bf16
 // before the projection, and x_ is free between two layers.
-void ErgoModel::accumulate_draft_tap(int completed_layer, int rows) {
+void ErgoModel::accumulate_draft_tap(int completed_layer, int rows, bool capture) {
   if (!df_.on()) return;
   const int tap = df_.tap(completed_layer);
   if (tap < 0) return;
@@ -619,18 +619,33 @@ void ErgoModel::accumulate_draft_tap(int completed_layer, int rows) {
   const int64_t elems = static_cast<int64_t>(rows) * H;
   ergo_round_bf16(resid_, x_, elems, stream_);
   const DFlash2Weights& dw = df_.weights();
+  // In a world a rank holds FR of the projection's H output rows and sums
+  // its own columns of the taps: [rows, FR] fp32 at the head of the
+  // accumulator.
+  const int FR = dw.fc_rows > 0 ? dw.fc_rows : H;
+  const size_t fc_elems = static_cast<size_t>(FR) * H;
   if (dw.fc_fp8 != nullptr) {
-    const size_t block_scales = static_cast<size_t>(H / 128) * (H / 128);
-    launch_mma_gemv_fp8_f32(x_, static_cast<size_t>(H), dw.fc_fp8 + static_cast<size_t>(tap) * H * H,
-                            dw.fc_scales + static_cast<size_t>(tap) * block_scales, df_.tap_gemm_out(), rows, H, H,
-                            static_cast<size_t>(H), 7, 7, stream_, draft_ws_, kDraftWorkspaceBytes);
+    const size_t block_scales = static_cast<size_t>(FR / 128) * (H / 128);
+    launch_mma_gemv_fp8_f32(x_, static_cast<size_t>(H), dw.fc_fp8 + static_cast<size_t>(tap) * fc_elems,
+                            dw.fc_scales + static_cast<size_t>(tap) * block_scales, df_.tap_gemm_out(), rows, FR, H,
+                            static_cast<size_t>(FR), 7, 7, stream_, draft_ws_, kDraftWorkspaceBytes);
   } else {
-    launch_mma_gemv_bf16_f32(x_, static_cast<size_t>(H), dw.fc + static_cast<size_t>(tap) * H * H, df_.tap_gemm_out(), rows,
-                             H, H, static_cast<size_t>(H), stream_, draft_ws_, kDraftWorkspaceBytes);
+    launch_mma_gemv_bf16_f32(x_, static_cast<size_t>(H), dw.fc + static_cast<size_t>(tap) * fc_elems, df_.tap_gemm_out(),
+                             rows, FR, H, static_cast<size_t>(FR), stream_, draft_ws_, kDraftWorkspaceBytes);
   }
   const auto& taps = df_.cfg().target_layer_ids;
-  dflash2_acc_f32(df_.acc(), df_.tap_gemm_out(), elems, completed_layer == *std::min_element(taps.begin(), taps.end()) ? 0 : 1,
-                  stream_);
+  dflash2_acc_f32(df_.acc(), df_.tap_gemm_out(), static_cast<int64_t>(rows) * FR,
+                  completed_layer == *std::min_element(taps.begin(), taps.end()) ? 0 : 1, stream_);
+  if (FR == H || completed_layer != *std::max_element(taps.begin(), taps.end())) return;
+  // Behind the last tap the ranks' columns become whole rows: each rank
+  // writes its sums as bf16 into its columns of a zero row set, and the fold
+  // of those buffers holds every column once. The projection's output is
+  // bf16 there, as the reference's linear layer gives it to the norm. The
+  // rounded residual in x_ has been read, so x_ carries the rows.
+  uint16_t* staged = stage(x_, rows, H, capture);
+  ergo_place_cols_bf16(df_.acc(), rows, FR, dw.fc_row0, staged, H, stream_);
+  fold(staged, rows, H, capture);
+  ergo_widen_f32(staged, df_.acc(), elems, stream_);
 }
 
 // A draft block's input rows. The table is fp32 and, in a world, split by
@@ -751,7 +766,7 @@ ErgoModel::Outputs ErgoModel::run_rows(const RowRun& run) {
   for (int layer = 0; layer < cfg_.num_hidden_layers; ++layer) {
     const ErgoLayerResident& r = loader_.load_layer(layer);
     enqueue_layer(r, T, rows);
-    accumulate_draft_tap(layer, T);
+    accumulate_draft_tap(layer, T, rows.capture);
     const bool traced = r.moe && !run.capture && (run.capture_layers || trace_routes_);
     const size_t slot = r.moe ? static_cast<size_t>(cfg_.moe_ordinal(layer)) * static_cast<size_t>(max_tokens_) * K : 0;
     if (traced) {

@@ -41,11 +41,16 @@ project procedures and design guidance live in `docs/`.
     --draft-dir` runs it. The four-node template names the draft and the
     scheduled verify depth (`engine.mtp_schedule`, 9.5 ms a row over a
     46.3 ms base, measured with the template's settings). On four nodes,
-    on a code prompt, the draft gives 36.8 tokens/s against 25.5 at one
-    live request, 42.4 against 35.7 at two and 54.9 against 50.8 at four,
+    on a code prompt, the draft gives 38.3 tokens/s against 25.5 at one
+    live request, 44.3 against 35.7 at two and 54.3 against 50.8 at four,
     with the plain decode's transcript. On a prompt the draft predicts less
-    well it gives 27.8 against 25.6 at one request and loses at two (35.0
-    against 35.9) and four (45.9 against 50.8). The DSpark Markov head
+    well it gives 28.7 against 25.6 at one request and loses at two (35.3
+    against 35.9) and four (46.5 against 50.8). A rank keeps its quarter of
+    the tap projection's output rows, and the ranks fold their columns of
+    the tap sums into whole rows behind the last tap: a pass is 2.1 to
+    2.6 ms shorter at one request, a 1,024-token prefill chunk with the
+    draft takes 1.86 s against 1.88 s, and a rank's draft is 0.92 GiB
+    against 1.15 GiB. The DSpark Markov head
     reads its matrix once for up to four requests: a block a request read
     it once each, 3.6 ms a pass at four requests where one takes 1.0 ms. A pass proposes seven tokens
     where the model card's block is eight, since a verify pass holds eight

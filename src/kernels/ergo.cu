@@ -295,6 +295,24 @@ __global__ void ergo_round_bf16_kernel(const float* __restrict__ x, uint16_t* __
   if (i < elems) out[i] = float_to_bf16_bits(x[i]);
 }
 
+__global__ void ergo_place_cols_bf16_kernel(const float* __restrict__ x, int cols, int col0, uint16_t* __restrict__ out,
+                                            int width) {
+  dgpp_pdl_wait();
+  const size_t row = blockIdx.x;
+  const float* src = x + row * static_cast<size_t>(cols);
+  uint16_t* dst = out + row * static_cast<size_t>(width);
+  for (int c = static_cast<int>(threadIdx.x); c < width; c += static_cast<int>(blockDim.x)) {
+    const int local = c - col0;
+    dst[c] = local >= 0 && local < cols ? float_to_bf16_bits(src[local]) : uint16_t{0};
+  }
+}
+
+__global__ void ergo_widen_f32_kernel(const uint16_t* __restrict__ x, float* __restrict__ out, int64_t elems) {
+  dgpp_pdl_wait();
+  const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < elems) out[i] = bf16_bits_to_float(x[i]);
+}
+
 __global__ void ergo_embed_gather_terms_kernel(const float* __restrict__ embed, const int64_t* __restrict__ tokens,
                                                int vocab_begin, int vocab_count, uint16_t* __restrict__ terms,
                                                int hidden) {
@@ -500,6 +518,20 @@ void ergo_round_bf16(const float* x, uint16_t* out, int64_t elems, cudaStream_t 
   if (elems <= 0) return;
   require(x && out, "ergo_round_bf16: arguments outside the contract");
   ergo_round_bf16_kernel<<<static_cast<unsigned>((elems + 255) / 256), 256, 0, stream>>>(x, out, elems);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+
+void ergo_place_cols_bf16(const float* x, int rows, int cols, int col0, uint16_t* out, int width, cudaStream_t stream) {
+  if (rows <= 0) return;
+  require(x && out && cols > 0 && col0 >= 0 && col0 + cols <= width, "ergo_place_cols_bf16: arguments outside the contract");
+  ergo_place_cols_bf16_kernel<<<rows, 256, 0, stream>>>(x, cols, col0, out, width);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+
+void ergo_widen_f32(const uint16_t* x, float* out, int64_t elems, cudaStream_t stream) {
+  if (elems <= 0) return;
+  require(x && out, "ergo_widen_f32: arguments outside the contract");
+  ergo_widen_f32_kernel<<<static_cast<unsigned>((elems + 255) / 256), 256, 0, stream>>>(x, out, elems);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
