@@ -125,11 +125,17 @@ project procedures and design guidance live in `docs/`.
   - *Checks.* `bus_test` runs its graph, row and stream scenarios and the
     quiet rounds under all three transports.
 
-- **Ergo's grouped expert launches carry no empty blocks, and rotate the
-  routed rows where they stand.** A steady 1,024-token chunk takes 1.88 s
-  on four nodes (544 tokens/s) against 2.08 s, 1.93 s with the draft, with
-  the same tokens after the prompt. A process's first request takes 70 ms
-  longer than a steady one.
+- **Ergo's grouped expert launches carry no empty blocks or empty tiles,
+  and rotate the routed rows where they stand.** A steady 1,024-token
+  chunk takes 1.83 s on four nodes (558 tokens/s) against 2.08 s, 1.88 s
+  with the draft, with the same tokens after the prompt and decode
+  unchanged. A process's first request takes 70 ms longer than a steady
+  one.
+  - *Tiles.* The EXL3 product core staged 64 rows of input and multiplied
+    four 16-row tiles a block whatever its group held. The four-tile core
+    now bounds both by the rows present, for every family's grouped and
+    dense EXL3 products. The one-tile core that decode uses keeps its
+    constant bounds.
   - *Grids.* A routed launch sized its grid by the longest expert segment,
     400 to 650 rows of a chunk's 8,192. The up rotation launched 0.8 to
     1.3 million blocks for 65 thousand with rows, and the down product 115

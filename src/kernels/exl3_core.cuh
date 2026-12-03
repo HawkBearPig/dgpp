@@ -84,6 +84,13 @@ struct Core {
       for (int j = 0; j < 2; ++j)
 #pragma unroll
         for (int i = 0; i < 4; ++i) c[mt][j][i] = 0.f;
+    // The A tiles the block's rows fill. A block of a routed expert's group
+    // holds 25 rows on average of the 64 the four tiles take, and a tile
+    // without rows is neither staged nor multiplied: its accumulators stay
+    // zero, as the product of its zero rows was.
+    // The one-tile core keeps its constant bounds: decode's slot kernels
+    // ran 0.8 % slower with them read at run time.
+    const int mt_used = kMT == 1 ? 1 : (rows + 15) >> 4;
     auto stage_a = [&](int s) { return reinterpret_cast<uint16_t*>(smem + static_cast<size_t>(s) * kStageBytes); };
     auto stage_b = [&](int s, int w) {
       return smem + static_cast<size_t>(s) * kStageBytes + kABytes + static_cast<size_t>(w) * kWindowBytes;
@@ -93,7 +100,7 @@ struct Core {
         const int s = win % kStages;
         const int base = win * kWindowK;
         uint16_t* sa = stage_a(s);
-        for (int i = static_cast<int>(threadIdx.x); i < kRows * kAChunksPerRow; i += kThreads) {
+        for (int i = static_cast<int>(threadIdx.x); i < mt_used * 16 * kAChunksPerRow; i += kThreads) {
           const int r = i / kAChunksPerRow, ch = i - r * kAChunksPerRow;
           const bool live = r < rows;
           const uint16_t* src = live ? xh + static_cast<size_t>(r) * xh_stride + base + ch * 8 : xh;
@@ -120,6 +127,7 @@ struct Core {
         exl3::lane_fragments<kBits>(reinterpret_cast<const uint32_t*>(wb + kt * kTileBytes), lane, b);
 #pragma unroll
         for (int mt = 0; mt < kMT; ++mt) {
+          if (mt >= mt_used) continue;
           uint32_t a[4];
           exl3::ldmatrix_a(a, sa + static_cast<size_t>(mt * 16) * kAStride + kt * kExl3Tile, kAStride * 2, lane);
           exl3::mma_f16(c[mt][0], a[0], a[1], a[2], a[3], b[0], b[1]);

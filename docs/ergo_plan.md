@@ -212,7 +212,9 @@ each expert's matrices stream once for all of its rows. The up
 projection's input rotation reads each route's token row through the
 sorted order's row map, so no pass copies the rows into that order first.
 The routed launches run on the experts' segments cut into the product's
-64-row groups, so a grid holds no block without rows. The fold carries the rows in that order (every rank
+64-row groups, so a grid holds no block without rows. A product block
+stages and multiplies only the 16-row tiles its group fills: the groups
+hold 25 rows on average. The fold carries the rows in that order (every rank
 orders them alike), and the combine reads them through the slot map. Both
 forms write the same bits for a row.
 
@@ -325,8 +327,8 @@ every depth, and a verify row's logits are bitwise a single-row pass's.
 Tokens a pass follow the text: the same prompt on bf16 rows continues
 differently after ten tokens and commits 3.75 tokens a pass.
 
-Prefill of a 1,024-token chunk takes 1.88 s (544 tokens/s) without the
-draft and 1.93 s (530 tokens/s) with it. A process's first request takes
+Prefill of a 1,024-token chunk takes 1.83 s (558 tokens/s) without the
+draft and 1.88 s (544 tokens/s) with it. A process's first request takes
 70 ms longer. A MoE layer's fold is in two
 steps. A reduce-scatter gives each rank the whole sums of the tokens it
 owns, one token's nine rows a stripe. The rank normalizes and combines
