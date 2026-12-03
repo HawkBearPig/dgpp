@@ -387,10 +387,16 @@ The draft model runs and is not tuned:
   and 6 % at four. On a prompt it predicts less well (2.2 tokens a pass at
   one request) it adds 9 % at one request (27.8 against 25.6 tokens/s) and
   costs 4 % at two (34.6 against 35.9) and 12 % at four (44.9 against
-  50.8). The draft block's own work is paid every pass for every live
-  request, whatever the schedule verifies, and the schedule's two constants
-  are one-request figures. `engine.mtp_schedule_max_live`, which returns
-  shared passes to the minimum depth, covers chained drafts only.
+  50.8). This is a defect: a pass has costs the schedule cannot decline.
+  At four requests on that prompt a pass takes 162.7 ms for 7.5 tokens
+  where a plain step takes 78.8 ms for 4. Of the pass, the folds are
+  30.7 ms: a verify row adds 3.3 ms of fold beside 7 ms of expert
+  streaming, so a draft row that is accepted six times in ten costs as
+  much a token as a plain row. The draft block is about 15 ms and is paid
+  whatever the schedule verifies. Its Markov head takes 3.6 ms of that at
+  four requests and 1.0 ms at one, since it reads its matrix once a
+  request. The schedule's two constants are one-request figures, and
+  `engine.mtp_schedule_max_live` covers chained drafts only.
 * With two or four live requests a step's time follows the text: rows that
   share experts stream them once. Over three prompts a plain step takes
   53.7 to 56.7 ms at two requests and 73.4 to 78.8 ms at four. A
@@ -409,7 +415,13 @@ Open levers, largest first:
 
 * The feed-forward fold at decode. Its 56 µs is mostly 455 KiB crossing
   each rank's port. A reduce-scatter and gather on the latency path would
-  send half the bytes in two rounds.
+  send half the bytes in two rounds at one row, and about a third of them
+  on a pass of ten rows, where the folds are a fifth of the pass. This is
+  the first step towards a draft that pays at four live requests on any
+  text.
+* A schedule that declines the draft block for a request whose recent
+  passes did not cover it, and a Markov head that reads its matrix once
+  for all requests.
 * The prefill folds' fixed parts. A segment spends 35 us before its first
   stripe leaves and about 60 us on its last stripe's flight, its proof and
   the next launch. A kernel that carried two segments would hide both.
