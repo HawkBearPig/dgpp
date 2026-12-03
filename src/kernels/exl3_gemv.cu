@@ -422,15 +422,18 @@ __global__ __launch_bounds__(kThreads) void exl3_moe_slot_down_kernel(
   }
 }
 
-// The grouped segments' rotated inputs: segment y's rows (already in
-// segment order in `act`) against the segment's expert's suh for matrix
-// `which` (and, for which == 0, the up matrix's into xh1). One warp per
-// (row, 128-k block) of the segment; grid.x covers max_rows x blocks.
+// The grouped segments' rotated inputs: segment y's rows against the
+// segment's expert's suh for matrix `which` (and, for which == 0, the up
+// matrix's into xh1). The rows are in segment order in `act`, or, with
+// `src_rows`, row r of that order is row src_rows[r] of `act`: the rotation
+// then reads the token rows where they stand and no pass gathers them
+// first. One warp per (row, 128-k block) of the segment; grid.x covers
+// max_rows x blocks.
 __global__ void exl3_moe_rotate_segments_kernel(const uint16_t* __restrict__ act, size_t act_stride,
                                                 const MoeSegment* __restrict__ segs,
                                                 const MoeExpertView* __restrict__ views, int which, int k,
                                                 uint16_t* __restrict__ xh0, uint16_t* __restrict__ xh1,
-                                                size_t xh_stride) {
+                                                size_t xh_stride, const int32_t* __restrict__ src_rows) {
   dgpp_pdl_wait();
   const int lane = threadIdx.x % 32;
   const MoeSegment seg = segs[blockIdx.y];
@@ -442,7 +445,8 @@ __global__ void exl3_moe_rotate_segments_kernel(const uint16_t* __restrict__ act
   const size_t row = static_cast<size_t>(seg.row0) + i;
   const MoeExpertView v0 = views[seg.expert * 3 + which];
   if (base >= v0.exl3_cols) return;  // the launch's k is the widest matrix's; this expert's may be narrower
-  const uint16_t* src = act + row * act_stride + base;
+  const size_t src_row = src_rows ? static_cast<size_t>(src_rows[row]) : row;
+  const uint16_t* src = act + src_row * act_stride + base;
   exl3::rotate_in_warp(src, v0.exl3_suh + base, xh0 + row * xh_stride + base, lane);
   if (which == 0) {
     const MoeExpertView v1 = views[seg.expert * 3 + 1];
@@ -745,15 +749,19 @@ void launch_exl3_moe_slot_down(const uint16_t* xh_d, size_t xh_stride, const int
 
 void launch_exl3_moe_rotate_segments(const uint16_t* act, size_t act_stride, const MoeSegment* segs, int n_segs,
                                      int max_rows, const MoeExpertView* views, int which, int k, uint16_t* xh0,
-                                     uint16_t* xh1, size_t xh_stride, cudaStream_t stream) {
+                                     uint16_t* xh1, size_t xh_stride, cudaStream_t stream,
+                                     const int32_t* src_rows) {
   if (n_segs <= 0 || max_rows <= 0) return;
+  // Rows read through a map are not rotated in place: a row may be the
+  // source of several segments' rows.
   if (!act || !segs || !views || !xh0 || (which == 0 && !xh1) || which < 0 || which > 2 || k <= 0 ||
-      k % kExl3Block != 0 || (act_stride * 2) % 8 != 0 || (xh_stride * 2) % 8 != 0)
+      k % kExl3Block != 0 || (act_stride * 2) % 8 != 0 || (xh_stride * 2) % 8 != 0 ||
+      (src_rows && (act == xh0 || act == xh1)))
     throw std::invalid_argument("exl3_moe_rotate_segments: arguments outside the contract");
   const int warps = max_rows * (k / kWindowK);
   const dim3 grid(static_cast<unsigned>((warps + 7) / 8), static_cast<unsigned>(n_segs));
   exl3_moe_rotate_segments_kernel<<<grid, 256, 0, stream>>>(act, act_stride, segs, views, which, k, xh0, xh1,
-                                                            xh_stride);
+                                                            xh_stride, src_rows);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 

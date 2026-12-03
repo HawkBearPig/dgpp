@@ -138,9 +138,12 @@ void launch_exl3_moe_slot_down(const uint16_t* xh_d, size_t xh_stride, const int
 // [row0, ...) (bf16 for gate / up, f32 for down). n, k: the launch's
 // matrices' N and K. out_rows (nullable, the bf16 form): row r of the
 // segment table's numbering goes to row out_rows[r] of `out` instead.
+// src_rows (nullable): row r of the segment table's numbering is read from
+// row src_rows[r] of `act`, which then must not be xh0 or xh1.
 void launch_exl3_moe_rotate_segments(const uint16_t* act, size_t act_stride, const MoeSegment* segs, int n_segs,
                                      int max_rows, const MoeExpertView* views, int which, int k, uint16_t* xh0,
-                                     uint16_t* xh1, size_t xh_stride, cudaStream_t stream);
+                                     uint16_t* xh1, size_t xh_stride, cudaStream_t stream,
+                                     const int32_t* src_rows = nullptr);
 void launch_exl3_moe_grouped_bf16(const uint16_t* xh, size_t xh_stride, const MoeSegment* segs, int n_segs,
                                   int max_rows, const MoeExpertView* views, int which, int bits, uint16_t* out,
                                   size_t out_stride, int n, int k, cudaStream_t stream,

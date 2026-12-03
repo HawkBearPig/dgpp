@@ -125,6 +125,14 @@ project procedures and design guidance live in `docs/`.
   - *Checks.* `bus_test` runs its graph, row and stream scenarios and the
     quiet rounds under all three transports.
 
+- **Ergo prefill rotates the routed rows where they stand.** The grouped
+  form copied each route's token row into expert order (151 MB a layer) and
+  then rotated the copy. `launch_exl3_moe_rotate_segments` takes a row map
+  and reads the token rows through it, with the same bits out. A steady
+  1,024-token chunk takes 1.99 s on four nodes (516 tokens/s) against
+  2.08 s, 2.03 s with the draft, and the tokens after the prompt are the
+  same. A process's first request takes 70 ms longer than a steady one.
+
 - **Ergo prefill folds a MoE layer in two steps.** A reduce-scatter gives
   each rank the whole sums of the tokens it owns. The rank normalizes and
   combines those tokens' routes, and the ranks fold one row a token. Each

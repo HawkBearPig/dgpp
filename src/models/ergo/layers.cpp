@@ -355,7 +355,7 @@ void ErgoMoeLayer::enqueue_routes_grouped(const ErgoMoeResident& w, const MoeExp
   const int H = hidden_, K = router_.top_k, E = router_.n_experts;
   const int I = static_cast<int>(w.local_inter), I_s = static_cast<int>(w.local_shared_inter);
   const size_t Hs = static_cast<size_t>(H), Is = static_cast<size_t>(inter_max_);
-  const int routed_rows = tokens * K, rows_total = routed_rows + tokens;
+  const int routed_rows = tokens * K;
   launch_moe_segment(d_ids_, tokens, K, E, d_rows_, d_slot_row_, d_segs_, stream);
   ergo_route_out_rows(d_slot_row_, d_out_row_, tokens, K, stream);
   // The longest routed segment sizes the routed launches' grids.
@@ -365,10 +365,11 @@ void ErgoMoeLayer::enqueue_routes_grouped(const ErgoMoeResident& w, const MoeExp
   int longest = 1;
   for (int e = 0; e < E; ++e) longest = std::max(longest, h_segs_[e].rows);
   const MoeSegment* shared = d_segs_ + E;
-  launch_moe_gather_rows(x, d_rows_, d_gather_, rows_total, H, stream);
-  // Up: the rows rotated in place by each segment's up matrix.
-  launch_exl3_moe_rotate_segments(d_gather_, Hs, d_segs_, E, longest, views, 1, H, d_gather_, nullptr, Hs, stream);
-  launch_exl3_moe_rotate_segments(d_gather_, Hs, shared, 1, tokens, views, 1, H, d_gather_, nullptr, Hs, stream);
+  // Up: each segment's rows rotated by its up matrix, read from the token
+  // rows through the segment order's row map. A pass that gathered the rows
+  // first moved 151 MB a layer for the rotation to read again.
+  launch_exl3_moe_rotate_segments(x, Hs, d_segs_, E, longest, views, 1, H, d_gather_, nullptr, Hs, stream, d_rows_);
+  launch_exl3_moe_rotate_segments(x, Hs, shared, 1, tokens, views, 1, H, d_gather_, nullptr, Hs, stream, d_rows_);
   launch_exl3_moe_grouped_bf16(d_gather_, Hs, d_segs_, E, longest, views, 1, w.up_bits, d_gact_, Is, I, H, stream);
   launch_exl3_moe_grouped_bf16(d_gather_, Hs, shared, 1, tokens, views, 1, w.shared_bits, d_gact_, Is, I_s, H, stream);
   ergo_relu2_rows_bf16(d_gact_, Is, routed_rows, I, stream);

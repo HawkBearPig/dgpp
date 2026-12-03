@@ -207,9 +207,10 @@ over the rows' nine slots each, sorted by expert so that rows sharing an
 expert stream it once. The down launch writes one row per route.
 
 **Experts at prefill.** A longer batch takes the grouped form: the routes
-sorted by expert on the device, the token rows gathered in that order, and
-one grouped launch per projection, so each expert's matrices stream once
-for all of its rows. The fold carries the rows in that order (every rank
+sorted by expert on the device and one grouped launch per projection, so
+each expert's matrices stream once for all of its rows. The up
+projection's input rotation reads each route's token row through the
+sorted order's row map, so no pass copies the rows into that order first. The fold carries the rows in that order (every rank
 orders them alike), and the combine reads them through the slot map. Both
 forms write the same bits for a row.
 
@@ -322,8 +323,9 @@ every depth, and a verify row's logits are bitwise a single-row pass's.
 Tokens a pass follow the text: the same prompt on bf16 rows continues
 differently after ten tokens and commits 3.75 tokens a pass.
 
-Prefill of a 1,024-token chunk takes 2.14 s (477 tokens/s) without the
-draft and 2.21 s (464 tokens/s) with it. A MoE layer's fold is in two
+Prefill of a 1,024-token chunk takes 1.99 s (516 tokens/s) without the
+draft and 2.03 s (504 tokens/s) with it. A process's first request takes
+70 ms longer. A MoE layer's fold is in two
 steps. A reduce-scatter gives each rank the whole sums of the tokens it
 owns, one token's nine rows a stripe. The rank normalizes and combines
 those tokens' routes, and the ranks then fold one row a token, where the

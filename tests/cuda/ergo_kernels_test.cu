@@ -785,6 +785,16 @@ void test_moe_rows() {
       dgpp::launch_moe_gather_rows(dx.p, drows.p, dgather.p, total, H, 0);
       dgpp::launch_exl3_moe_rotate_segments(dgather.p, Hs, dsegs.p, E, longest, dviews.p, 1, H, dgather.p, nullptr, Hs, 0);
       dgpp::launch_exl3_moe_rotate_segments(dgather.p, Hs, shared, 1, T, dviews.p, 1, H, dgather.p, nullptr, Hs, 0);
+      {
+        // The rotation that reads the token rows through the row map gives
+        // the gathered rows' rotation bit for bit.
+        Dev<uint16_t> dmapped(static_cast<size_t>(total) * Hs);
+        dgpp::launch_exl3_moe_rotate_segments(dx.p, Hs, dsegs.p, E, longest, dviews.p, 1, H, dmapped.p, nullptr, Hs, 0,
+                                              drows.p);
+        dgpp::launch_exl3_moe_rotate_segments(dx.p, Hs, shared, 1, T, dviews.p, 1, H, dmapped.p, nullptr, Hs, 0,
+                                              drows.p);
+        require(dmapped.get() == dgather.get(), "the mapped rotation equals the rotation of the gathered rows");
+      }
       dgpp::launch_exl3_moe_grouped_bf16(dgather.p, Hs, dsegs.p, E, longest, dviews.p, 1, mc.up_bits, dgact.p, Is, I, H, 0);
       dgpp::launch_exl3_moe_grouped_bf16(dgather.p, Hs, shared, 1, T, dviews.p, 1, mc.shared_bits, dgact.p, Is, I_s, H, 0);
       dgpp::ergo_relu2_rows_bf16(dgact.p, Is, routed, I, 0);
