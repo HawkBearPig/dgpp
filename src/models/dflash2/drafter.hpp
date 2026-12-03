@@ -84,6 +84,11 @@ struct DFlash2Host {
   CublasLtGemm* gemm = nullptr;
   void* gemm_ws = nullptr;
   size_t gemm_ws_bytes = 0;
+  // An EXL3 draft pack's products: the streaming GEMM's workspace, zeroed
+  // once by its owner and used from this stream alone (kernels/
+  // exl3_gemv.hpp). The host sizes it for the draft's shapes.
+  void* exl3_ws = nullptr;
+  size_t exl3_ws_bytes = 0;
   std::function<void(int rows, bool decode)> gemm_rows = nullptr;
   // Read the model's current reducer: capture temporarily replaces the
   // eager reducer, then restores it before the next eager redraft.

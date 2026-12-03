@@ -12,6 +12,13 @@
 //                                           on the prompt with its body rotated (different
 //                                           texts), stepped as one batch. A list runs each
 //                                           count in turn on the one boot.
+//                      [--draft-probe P,P,...]   an eager draft block behind the first P ids with the
+//                                           anchor ids[P], its proposals printed
+//                      [--forward-split N] [--dump-taps PREFIX] [--tap-layers L,L,...]
+//                                           the forward over each N-token slice of the ids as
+//                                           its own sequence, the residual stream after the tap
+//                                           layers written a slice (PREFIX_n.taps): the draft's
+//                                           calibration inputs
 //                      [--context TOKENS] [--max-tokens ROWS]
 //                      [--world W --rank R --peer HOST --port N] [--streaming]
 //                      [--image-dir DIR|off]  the resident image cache (default: the site's
@@ -31,6 +38,9 @@
 //                      [--sampling-picker] [--temperature X]  with --graph-steps: the engine on the
 //                                           sampling picker, as dgpp-serve builds it, the
 //                                           requests greedy or sampling at X with top-k 16
+//                      [--schedule-options N]  engine.mtp_schedule_options: at most N scheduled depths
+//                      [--warm-captures]    record every graph variant before the first request, as
+//                                           dgpp-serve does, and print the device memory they hold
 //                      [--mtp-draft sampled|greedy] [--schedule-sampled-scale X]  engine.mtp_draft and
 //                                           engine.mtp_schedule_sampled_scale for sampled requests
 //                                           (engine.mtp_schedule_*; --schedule-fixed: adapt off)
@@ -81,6 +91,7 @@
 
 #include "common/cuda_check.hpp"
 #include "common/log.hpp"
+#include "engine/memory_plan.hpp"
 #include "engine/eager_engine.hpp"
 #include "engine/graph_engine.hpp"
 #include "engine/tp_bus.hpp"
@@ -119,6 +130,15 @@ void write_floats(std::ofstream& f, const std::vector<float>& v) {
 
 int main(int argc, char** argv) {
   std::string model_id, ckpt, ids_text, dump_states, peer, image_dir;
+  // The draft's calibration inputs: the residual stream after the tap layers
+  // of each --forward-split slice of the ids, a file a slice (PREFIX_n.taps).
+  std::string dump_taps;
+  int forward_split = 0;
+  // --draft-probe P,P,...: for each P, the first P ids prefilled and one
+  // eager draft block behind the anchor ids[P] (what a reference forward of
+  // the draft gives for the same context and anchor).
+  std::vector<int> draft_probe;
+  std::vector<int> tap_layers{1, 16, 31, 46, 61};
   int decode_steps = 0, graph_steps = 0, topk = 5, world = 1, rank = 0, port = 29950, max_tokens = 0, requests = 1;
   std::vector<int> request_counts{1};
   int64_t context = 0;
@@ -142,6 +162,8 @@ int main(int argc, char** argv) {
   bool fold_eager = false;  // the fold bench on the host-driven reducer (a short prefill's folds)
   bool schedule_per_request = false;  // engine.mtp_schedule_per_request
   bool sampling_picker = false;       // the graph engine on the sampling picker, as dgpp-serve builds it
+  bool warm_captures = false;         // record every graph variant before the first request, as dgpp-serve does
+  int schedule_options = 0;           // engine.mtp_schedule_options (0: every depth the bus's variants hold)
   float temperature = 0.0f;           // --temperature: the graph requests sample (top-k 16) where above 0
   std::string mtp_draft = "sampled";  // engine.mtp_draft for sampled requests: sampled (this drafter's auto) | greedy
   float schedule_sampled_scale = 0.93f;  // engine.mtp_schedule_sampled_scale
@@ -178,6 +200,19 @@ int main(int argc, char** argv) {
       }
       else if (a == "--topk") topk = std::stoi(next(i));
       else if (a == "--dump-states") dump_states = next(i);
+      else if (a == "--dump-taps") dump_taps = next(i);
+      else if (a == "--draft-probe") {
+        std::stringstream ss(next(i));
+        std::string item;
+        while (std::getline(ss, item, ',')) draft_probe.push_back(std::stoi(item));
+      }
+      else if (a == "--forward-split") forward_split = std::stoi(next(i));
+      else if (a == "--tap-layers") {
+        tap_layers.clear();
+        std::stringstream ss(next(i));
+        std::string item;
+        while (std::getline(ss, item, ',')) tap_layers.push_back(std::stoi(item));
+      }
       else if (a == "--context") context = std::stoll(next(i));
       else if (a == "--max-tokens") max_tokens = std::stoi(next(i));
       else if (a == "--world") world = std::stoi(next(i));
@@ -220,6 +255,8 @@ int main(int argc, char** argv) {
       }
       else if (a == "--schedule-per-request") schedule_per_request = true;
       else if (a == "--sampling-picker") sampling_picker = true;
+      else if (a == "--warm-captures") warm_captures = true;
+      else if (a == "--schedule-options") schedule_options = std::stoi(next(i));
       else if (a == "--mtp-draft") mtp_draft = next(i);
       else if (a == "--schedule-sampled-scale") schedule_sampled_scale = std::stof(next(i));
       else if (a == "--temperature") {
@@ -280,7 +317,10 @@ int main(int argc, char** argv) {
                   std::chrono::duration<double>(std::chrono::steady_clock::now() - b0).count());
       return 0;
     }
-    const int T = static_cast<int>(ids.size());
+    // --forward-split N: the forward runs each N-token slice of the ids as
+    // its own sequence from position 0, so the model is sized for a slice.
+    const int T = forward_split > 0 ? std::min<int>(forward_split, static_cast<int>(ids.size()))
+                                    : static_cast<int>(ids.size());
     const int H = cfg.hidden_size;
     const int steps = std::max(decode_steps, graph_steps);
     // A walk's rows: the whole prompt for the diagnostic forward, the
@@ -392,7 +432,7 @@ int main(int argc, char** argv) {
     std::fflush(stdout);
 
     uint16_t* scratch = nullptr;
-    if (steps > 0)
+    if (steps > 0 || !draft_probe.empty())
       DGPP_CUDA_OK(cudaHostAlloc(reinterpret_cast<void**>(&scratch),
                                  sizeof(uint16_t) * dgpp::kPickScratchElems(std::max(world, 1)), cudaHostAllocDefault));
     // The sampling picker's host scratch (the prefix exchange and the
@@ -446,7 +486,7 @@ int main(int argc, char** argv) {
         const float lambda = schedule_lambda > 0 ? schedule_lambda
                                                  : dgpp::verify_reservation_lambda(schedule_base_ms, schedule_row_ms);
         eng.configure_verify_schedule(true, schedule_row_ms, lambda, schedule_min_depth, schedule_base_ms,
-                                      schedule_adapt);
+                                      schedule_adapt, schedule_options);
         if (schedule_per_request) eng.configure_schedule_per_request(true);
       }
       // The draft trace: what the schedule saw and chose for each request of
@@ -464,6 +504,21 @@ int main(int argc, char** argv) {
           trace_rows.push_back({req, forced, std::vector<float>(conf, conf + depth)});
           return forced;
         });
+      if (warm_captures) {
+        // What the recorded graphs hold of the device, as a serving boot pays it.
+        size_t free0 = 0, free1 = 0, total_bytes = 0;
+        DGPP_CUDA_OK(cudaMemGetInfo(&free0, &total_bytes));
+        const auto w0 = std::chrono::steady_clock::now();
+        dgpp::log_memory_ledger("before the warm captures");
+        eng.warm_captures(ids);
+        eng.drain();
+        dgpp::log_memory_ledger("after the warm captures");
+        DGPP_CUDA_OK(cudaMemGetInfo(&free1, &total_bytes));
+        std::printf("warm captures: %.2f GiB of device memory in %.1f s\n",
+                    static_cast<double>(free0 > free1 ? free0 - free1 : 0) / (1024.0 * 1024.0 * 1024.0),
+                    ms(w0, std::chrono::steady_clock::now()) / 1000.0);
+        std::fflush(stdout);
+      }
       for (const int live_count : request_counts) {
         std::vector<std::vector<int64_t>> gen(static_cast<size_t>(live_count));
         std::vector<int> live;
@@ -546,11 +601,46 @@ int main(int argc, char** argv) {
       return 0;
     }
 
+    if (forward_split > 0) {
+      const int slices = static_cast<int>(ids.size()) / forward_split;
+      for (int n = 0; n < slices; ++n) {
+        const std::vector<int64_t> slice(ids.begin() + static_cast<ptrdiff_t>(n) * forward_split,
+                                         ids.begin() + static_cast<ptrdiff_t>(n + 1) * forward_split);
+        const auto f0 = std::chrono::steady_clock::now();
+        (void)model.forward(slice, true);
+        const auto& st = model.captured_states();
+        if (rank == 0 && !dump_taps.empty()) {
+          // int32 [T, hidden, taps, 0], the tap layers (int32), the ids
+          // (int64), then each tap layer's state [T, hidden] fp32.
+          std::ofstream f(dump_taps + "_" + std::to_string(n) + ".taps", std::ios::binary);
+          const int32_t head[4] = {forward_split, H, static_cast<int32_t>(tap_layers.size()), 0};
+          f.write(reinterpret_cast<const char*>(head), sizeof head);
+          f.write(reinterpret_cast<const char*>(tap_layers.data()), static_cast<std::streamsize>(tap_layers.size() * 4));
+          f.write(reinterpret_cast<const char*>(slice.data()), static_cast<std::streamsize>(slice.size() * 8));
+          for (const int l : tap_layers) write_floats(f, st.at(static_cast<size_t>(l)));
+          if (!f) throw std::runtime_error("--dump-taps: write failed");
+        }
+        std::printf("slice %d of %d: forward of %d tokens %.1f ms\n", n, slices, forward_split,
+                    ms(f0, std::chrono::steady_clock::now()));
+        std::fflush(stdout);
+      }
+      return 0;
+    }
     const auto t2 = std::chrono::steady_clock::now();
     const dgpp::ErgoModel::Outputs out = model.forward(ids, true);
     const auto t3 = std::chrono::steady_clock::now();
     const auto& mids = model.captured_mid_states();
     const auto& states = model.captured_states();
+    if (rank == 0 && !dump_taps.empty()) {
+      // The whole ids as one sequence: PREFIX_0.taps, the --forward-split form.
+      std::ofstream f(dump_taps + "_0.taps", std::ios::binary);
+      const int32_t head[4] = {T, H, static_cast<int32_t>(tap_layers.size()), 0};
+      f.write(reinterpret_cast<const char*>(head), sizeof head);
+      f.write(reinterpret_cast<const char*>(tap_layers.data()), static_cast<std::streamsize>(tap_layers.size() * 4));
+      f.write(reinterpret_cast<const char*>(ids.data()), static_cast<std::streamsize>(ids.size() * 8));
+      for (const int l : tap_layers) write_floats(f, states.at(static_cast<size_t>(l)));
+      if (!f) throw std::runtime_error("--dump-taps: write failed");
+    }
     std::printf("embedding: rms %.4g digest %016llx\n", rms(model.captured_embedding()),
                 static_cast<unsigned long long>(digest(model.captured_embedding())));
     for (size_t l = 0; l < states.size(); ++l)
@@ -608,6 +698,42 @@ int main(int argc, char** argv) {
     }
     std::fflush(stdout);
 
+    if (!draft_probe.empty()) {
+      if (draft_dir.empty()) throw std::runtime_error("--draft-probe needs --draft-dir");
+      dgpp::DecodePick pick = world > 1
+          ? dgpp::make_fabric_pick(bus.get(), rank, world, scratch, cfg.vocab_size, 600000)
+          : dgpp::make_w1_pick(cfg.vocab_size);
+      dgpp::EagerEngineAdapter<dgpp::ErgoModel> eng(&model, 1, std::move(pick));
+      for (const int at : draft_probe) {
+        if (at < 1 || at >= T) throw std::runtime_error("--draft-probe: a position inside the ids, past the first");
+        const std::vector<int64_t> prefix(ids.begin(), ids.begin() + at);
+        (void)eng.prefill(0, prefix);
+        eng.reserve(0, static_cast<int64_t>(at) + pass_tokens + 1);
+        std::vector<int32_t> drafts;
+        if (!model.dflash2_draft(0, ids[static_cast<size_t>(at)], &drafts))
+          throw std::runtime_error("--draft-probe: the draft declined the block");
+        std::printf("draft probe at %d: anchor %lld proposals", at, static_cast<long long>(ids[static_cast<size_t>(at)]));
+        for (const int32_t d : drafts) std::printf(" %d", d);
+        std::printf("\n");
+        if (rank == 0 && !dump_taps.empty()) {
+          // The block's rows after the final norm, and the context rows of
+          // the prefix (bf16): PREFIX_probe_P.hid and .ctx.
+          const dgpp::DFlash2Drafter& df = model.dspark_drafter();
+          const int QR = df.query_rows();
+          DGPP_CUDA_OK(cudaDeviceSynchronize());
+          std::vector<uint16_t> rows(static_cast<size_t>(QR) * H), ctx(static_cast<size_t>(at) * H);
+          DGPP_CUDA_OK(cudaMemcpy(rows.data(), df.block_hidden(), rows.size() * 2, cudaMemcpyDeviceToHost));
+          DGPP_CUDA_OK(cudaMemcpy(ctx.data(), df.context_norm(), ctx.size() * 2, cudaMemcpyDeviceToHost));
+          std::ofstream fh(dump_taps + "_probe_" + std::to_string(at) + ".hid", std::ios::binary);
+          fh.write(reinterpret_cast<const char*>(rows.data()), static_cast<std::streamsize>(rows.size() * 2));
+          std::ofstream fc(dump_taps + "_probe_" + std::to_string(at) + ".ctx", std::ios::binary);
+          fc.write(reinterpret_cast<const char*>(ctx.data()), static_cast<std::streamsize>(ctx.size() * 2));
+        }
+        std::fflush(stdout);
+        eng.close(0);
+      }
+      if (decode_steps == 0) cudaFreeHost(scratch);
+    }
     if (decode_steps > 0) {
       dgpp::DecodePick pick = world > 1
           ? dgpp::make_fabric_pick(bus.get(), rank, world, scratch, cfg.vocab_size, 600000)

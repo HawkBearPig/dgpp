@@ -945,22 +945,16 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
                                   "engine.mtp_schedule_min_depth 0");
     if (!ragged_verify())
       throw std::invalid_argument("engine.mtp_schedule_per_request: this family keeps equal rows a request in a pass");
-    // The totals a family replays: every count up to four rows, then wider
-    // steps to its slots' whole blocks or the decode rows left beside its
-    // pending tokens, the multiples of a seven-draft block among them (a
-    // request with no schedulable confidence verifies its whole block). A
-    // graph is about 26 MiB of device memory, two a total. Their variants
-    // follow the mixed ones.
-    static constexpr int kTotals[] = {0, 1, 2, 3, 4, 6, 7, 8, 10, 14, 21, 28, 35, 42, 49, 56};
+    // The totals a family replays (verify_rows_totals). A drafted graph is
+    // tens of MiB of device memory, two a total. Their variants follow the
+    // mixed ones.
     const int depths = std::max(1, static_cast<int>(depth_options_.size()));
     const int family_count = static_cast<int>(families_.size());
     int variant = 2 * (slots_ + family_count) * depths + 2 * family_count * depths;
     std::string shape;
     for (BatchFamily& f : families_) {
       if (f.max_rows > 0) continue;
-      const int most = std::min(f.requests * depth_, max_rows_ - f.requests);
-      for (const int t : kTotals)
-        if (t <= most) f.rows_totals.push_back(t);
+      f.rows_totals = verify_rows_totals(f.requests, depth_, max_rows_);
       f.rows_variant0 = variant;
       variant += 2 * static_cast<int>(f.rows_totals.size());
       f.rows_execs.assign(f.rows_totals.size(), {{nullptr, nullptr}});

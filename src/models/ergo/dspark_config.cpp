@@ -91,6 +91,40 @@ DFlash2Config ergo_dspark_config(const V& root) {
     bad("layer_types", "one entry a layer required");
   for (const auto& t : types.items())
     if (!t.is_string() || t.as_string() != "sliding_attention") bad("layer_types", "sliding_attention required");
+  // A sliding layer is a decoder layer unless the config says otherwise: a
+  // block's row reads the rows before it and itself.
+  c.block_causal = true;
+  if (const V* causal = root.find("is_causal")) {
+    if (causal->kind() != V::Kind::Bool) bad("is_causal", "true or false required");
+    c.block_causal = causal->as_bool();
+  }
+  // A quantized pack names the EXL3 bit width of each matrix class. A pack
+  // with its own output head names that head's width and its rows.
+  if (const V* x = root.find("exl3")) {
+    if (x->kind() != V::Kind::Object) bad("exl3", "an object of bit widths required");
+    const auto bits = [&](std::string_view field) {
+      const int b = integer(*x, field, 2, 8);
+      if (b == 7) bad(field, "bit widths 2, 3, 4, 5, 6 and 8 are served");
+      return b;
+    };
+    c.exl3.qkv = bits("qkv");
+    c.exl3.o = bits("o");
+    c.exl3.gate = bits("gate");
+    c.exl3.up = bits("up");
+    c.exl3.down = bits("down");
+    c.exl3.fc = bits("fc");
+    if (x->find("head")) c.exl3.head = bits("head");
+  }
+  if (const V* rows = root.find("draft_vocab_size")) {
+    if (rows->kind() != V::Kind::Int) bad("draft_vocab_size", "integer required");
+    if (rows->as_int() != c.vocab_size) {
+      if (c.exl3.head == 0) bad("draft_vocab_size", "a draft vocabulary of its own needs the pack's head (exl3.head)");
+      if (rows->as_int() < kExl3Block || rows->as_int() > c.vocab_size || rows->as_int() % kExl3Block != 0)
+        bad("draft_vocab_size", "whole 128-row blocks within the target's vocabulary required");
+      c.draft_vocab_size = static_cast<int>(rows->as_int());
+    }
+  }
+  if ((c.exl3.head != 0) != c.own_head()) bad("exl3.head", "the pack's head and draft_vocab_size go together");
   return c;
 }
 

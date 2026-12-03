@@ -7,6 +7,10 @@
 // proposal. The checkpoint is bf16 and brings no embedding or output head:
 // the draft uses the target's.
 //
+// The layers are sliding_attention layers, which the vendor's reference runs
+// as decoder layers: a block's row reads the context before the block and the
+// block's rows up to its own (DFlash2Config::block_causal).
+//
 // block_size in the checkpoint counts proposals. A request verifies at most
 // kSpecRows rows, the pending token among them, so the draft proposes at
 // most kSpecRows - 1 tokens a pass.
@@ -33,6 +37,13 @@ size_t ergo_dspark_weights_bytes(const DFlash2Config& cfg, int world, bool fp8 =
 // the checkpoint's bf16 at load. The norms, the Markov matrices, the
 // confidence head and a bf16 copy of each layer's k and v rows (the product
 // that writes the context's keys and values) stay bf16.
+// A pack whose config names EXL3 widths (config.json "exl3") stores the five
+// matrices of a layer and the projection as EXL3, the q, k and v rows as one
+// matrix (layers.N.self_attn.qkv_proj). A rank keeps its slices of them as
+// stored, and the context's keys and values come from the same k and v rows.
+// A pack with its own head (draft_vocab_size rows, "draft_head", "d2t" and a
+// successor matrix over the same rows) is served over those rows:
+// vocab_begin and vocab_count then name head rows, not target ids.
 DFlash2Weights load_ergo_dspark(const DFlash2Config& cfg, const std::string& directory, cudaStream_t stream, int rank,
                                 int world, bool fp8 = false, int vocab_begin = 0, int vocab_count = 0);
 

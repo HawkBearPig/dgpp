@@ -23,6 +23,7 @@
 #include "kernels/kernels.hpp"
 #include "kernels/minimax.hpp"
 #include "kernels/mxfp8_gemm.hpp"
+#include "kernels/exl3_gemv.hpp"
 #include "kernels/mma_gemv.hpp"
 #include "kernels/qsa.hpp"
 #include "kernels/qwen_norm.hpp"
@@ -48,6 +49,10 @@ void validate_host(const DFlash2Config& cfg, const DFlash2Host& h) {
         "DFlash2: the drafter's heads / kv heads / MLP rows must divide across the world");
   if (h.world > 1 && (!h.boundary || h.boundary() == nullptr))
     throw std::invalid_argument("DFlash2: a TP world needs the host's current boundary reducer");
+  if (cfg.exl3_pack() && (h.exl3_ws == nullptr || cfg.backbone != DFlash2Config::Backbone::DSparkQwen3))
+    throw std::invalid_argument("DFlash2: an EXL3 draft pack needs the DSpark layers and the host's EXL3 workspace");
+  if (cfg.own_head() && h.vocab_count != (h.world > 1 ? cfg.local_head_rows(h.world) : cfg.draft_vocab_size))
+    throw std::invalid_argument("DFlash2: the host's walk rows are not this rank's rows of the draft pack's head");
   if (cfg.backbone == DFlash2Config::Backbone::Inkling2) {
     if (!h.store_step_feature || !h.load_step_feature)
       throw std::invalid_argument("DFlash2: the Inkling 2 draft needs the host's per-position feature store");
@@ -443,7 +448,12 @@ void DFlash2Drafter::store_features(int T, const int32_t* d_req, const int64_t* 
         minimax_norm_rope(df_kv_, w.k_norm, df_kv_, d_pos + off, df_inv_freq_, rows, KVH,
                           cfg_.rotary_dim, cfg_.rms_norm_eps, h_.stream, 2 * KV, 2 * KV);
       } else {
-        if (cfg_.backbone == DFlash2Config::Backbone::DSparkQwen3)
+        if (w.exl3())
+          // An EXL3 pack: the context's keys and values through the k | v
+          // rows the block's own product reads.
+          launch_exl3_gemm_bf16(df_norm_, static_cast<size_t>(H), w.x_kv(df_qw_), df_kv_, rows, 2 * KV, H,
+                                static_cast<size_t>(2 * KV), h_.stream, h_.exl3_ws, h_.exl3_ws_bytes);
+        else if (cfg_.backbone == DFlash2Config::Backbone::DSparkQwen3)
           launch_mma_gemv_bf16_bf16(df_norm_, static_cast<size_t>(H), w.kv_rows, df_kv_, rows, 2 * KV, H,
                                     static_cast<size_t>(2 * KV), h_.stream, h_.gemm_ws, h_.gemm_ws_bytes);
         else
@@ -730,10 +740,14 @@ void DFlash2Drafter::dspark_qwen3_block_layers(int slots, const int* reqs, bool 
     if (!capture) DGPP_CUDA_OK(cudaStreamSynchronize(h_.stream));  // the host-driven fold's contract
     boundary->reduce(buf, R, H);
   };
-  // A matrix is bf16, or e4m3 codes with block-128 scales (a loader's fp8 form).
-  const auto product = [&](const uint16_t* x, const uint16_t* w, const uint8_t* w8, const float* scales, uint16_t* y,
-                           int n, int k) {
-    if (w8 != nullptr)
+  // A matrix is bf16, e4m3 codes with block-128 scales (a loader's fp8 form),
+  // or EXL3 (a quantized pack's).
+  const auto product = [&](const uint16_t* x, const uint16_t* w, const uint8_t* w8, const float* scales,
+                           const Exl3Matrix& wx, uint16_t* y, int n, int k) {
+    if (wx.tiles != nullptr)
+      launch_exl3_gemm_bf16(x, static_cast<size_t>(k), wx, y, R, n, k, static_cast<size_t>(n), h_.stream, h_.exl3_ws,
+                            h_.exl3_ws_bytes);
+    else if (w8 != nullptr)
       launch_mma_gemv_fp8_bf16(x, static_cast<size_t>(k), w8, scales, y, R, n, k, static_cast<size_t>(n), 7, 7, h_.stream,
                                h_.gemm_ws, h_.gemm_ws_bytes);
     else
@@ -743,7 +757,7 @@ void DFlash2Drafter::dspark_qwen3_block_layers(int slots, const int* reqs, bool 
   for (int l = 0; l < L; ++l) {
     const DFlash2LayerWeights& w = w_.layers[static_cast<size_t>(l)];
     dflash2_rmsnorm_bf16(df_resid_, w.input_norm, df_x_, R, H, eps, h_.stream);
-    product(df_x_, w.qkv, w.qkv_fp8, w.qkv_scales, df_qkv_, static_cast<int>(S), H);
+    product(df_x_, w.qkv, w.qkv_fp8, w.qkv_scales, w.x_qkv, df_qkv_, static_cast<int>(S), H);
     dflash2_norm_rope_bf16(df_qkv_, S, w.q_norm, df_pos_, df_inv_freq_, df_q_, QW, R, NH, HD, eps, h_.stream);
     dflash2_norm_rope_bf16(df_qkv_ + QW, S, w.k_norm, df_pos_, df_inv_freq_, df_qkv_ + QW, S, R, KVH, HD, eps,
                            h_.stream);
@@ -757,17 +771,18 @@ void DFlash2Drafter::dspark_qwen3_block_layers(int slots, const int* reqs, bool 
       dflash2_block_attn_split(df_q_ + ro * QW, QW, plane.k, plane.v, table, h_.block_tokens, h_.total_blocks, QR,
                                cfg_.sliding_window, df_pos_ + ro, QR, NH, KVH, HD, scale,
                                df_attn_part_ + ro * static_cast<size_t>(NH) * dflash2_block_attn_splits() * 130,
-                               df_attn_ + ro * QW, h_.stream);
+                               df_attn_ + ro * QW, h_.stream, /*fp32_p=*/false, /*block_window=*/false,
+                               cfg_.block_causal);
     }
     uint16_t* ao = stage();
-    product(df_attn_, w.o, w.o_fp8, w.o_scales, ao, H, QW);
+    product(df_attn_, w.o, w.o_fp8, w.o_scales, w.x_o, ao, H, QW);
     fold(ao);
     dflash2_add_rmsnorm_bf16(df_resid_, ao, w.post_norm, df_x_, R, H, eps, h_.stream);
-    product(df_x_, w.gate, w.gate_fp8, w.gate_scales, df_gate_, I, H);
-    product(df_x_, w.up, w.up_fp8, w.up_scales, df_up_, I, H);
+    product(df_x_, w.gate, w.gate_fp8, w.gate_scales, w.x_gate, df_gate_, I, H);
+    product(df_x_, w.up, w.up_fp8, w.up_scales, w.x_up, df_up_, I, H);
     swiglu_limit_bf16(df_gate_, df_up_, df_mlp_, static_cast<int64_t>(R) * I, INFINITY, h_.stream);
     uint16_t* mo = stage();
-    product(df_mlp_, w.down, w.down_fp8, w.down_scales, mo, H, I);
+    product(df_mlp_, w.down, w.down_fp8, w.down_scales, w.x_down, mo, H, I);
     fold(mo);
     add_inplace_bf16(df_resid_, mo, static_cast<int64_t>(R) * H, h_.stream);
   }
@@ -882,7 +897,14 @@ void DFlash2Drafter::block_select(int slots, const int* reqs, bool capture) {
   // unread).
   const int R = slots * QR;
   if (cfg_.backbone == DFlash2Config::Backbone::MiniMaxM3 || cfg_.backbone == DFlash2Config::Backbone::DSparkQwen3) {
-    h_.head(df_h_, df_logits_, R);
+    // A pack with its own head proposes through it: this rank's rows of the
+    // head, vocab_count of them. The walk then runs over head rows, and the
+    // candidates leave it as target ids (gather_candidates).
+    if (w_.x.head.tiles != nullptr)
+      launch_exl3_gemm_f32(df_h_, static_cast<size_t>(H), w_.x.head, df_logits_, R, static_cast<int>(V), H,
+                           static_cast<size_t>(V), h_.stream, h_.exl3_ws, h_.exl3_ws_bytes);
+    else
+      h_.head(df_h_, df_logits_, R);
     markov_select(slots, reqs, capture);
     return;
   }
@@ -955,7 +977,9 @@ void DFlash2Drafter::gather_candidates(int rows, int32_t* ids, float* scores, bo
                        h_.stream);
     if (!capture) DGPP_CUDA_OK(cudaStreamSynchronize(h_.stream));  // the host-driven fold's contract
     boundary->reduce(table, 1, static_cast<int>(elems));
-    dflash2_topk_merge(table, rows, topk, h_.world, ids, scores, h_.stream);
+    dflash2_topk_merge(table, rows, topk, h_.world, ids, scores, h_.stream, w_.x.d2t);
+  } else if (w_.x.d2t != nullptr) {
+    dflash2_map_ids(ids, rows * topk, w_.x.d2t, h_.stream);
   }
 }
 

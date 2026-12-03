@@ -12,6 +12,7 @@
 #include "common/dtypes.hpp"
 #include "loaders/fp8_quant.hpp"
 #include "loaders/safetensors.hpp"
+#include "models/exl3_matrix.hpp"
 
 namespace dgpp {
 namespace {
@@ -108,6 +109,77 @@ struct Layout {
     quant_gathered(nrow, ncol, payload, scales);
   }
 
+  // A tensor of another dtype than bf16.
+  const TensorInfo* need_as(const std::string& name, DType dtype, const std::vector<int64_t>& shape) {
+    used.insert(name);
+    if (!tensors) return nullptr;
+    const auto it = tensors->find(name);
+    if (it == tensors->end()) throw std::invalid_argument("Ergo DSpark: missing tensor " + name);
+    if (it->second->dtype != dtype || it->second->shape != shape)
+      throw std::invalid_argument("Ergo DSpark: tensor dtype or shape: " + name);
+    return it->second;
+  }
+  // Output rows x input columns of the EXL3 matrix `base` ([N, K] at `bits`),
+  // the ranges concatenated in order. A range is whole 128-blocks, the unit of
+  // the two rotations, so a slice is a re-tiling of whole tiles (n-tile major,
+  // an output tile's stream contiguous) beside its ranges of suh and svh.
+  using Ranges = std::vector<std::pair<int64_t, int64_t>>;
+  Exl3Matrix exl3(const std::string& base, int64_t N, int64_t K, int bits, const Ranges& row_ranges,
+                  const Ranges& col_ranges) {
+    exl3_check_geometry(N, K, bits, "Ergo DSpark");
+    const auto total = [&](const Ranges& ranges, int64_t dim) {
+      int64_t n = 0;
+      for (const auto& [start, count] : ranges) {
+        if (count <= 0 || start < 0 || start + count > dim || start % kExl3Block != 0 || count % kExl3Block != 0)
+          throw std::invalid_argument("Ergo DSpark: a rank's slice of " + base + " is not whole 128-blocks");
+        n += count;
+      }
+      return n;
+    };
+    Exl3Matrix m;
+    m.rows = total(row_ranges, N);
+    m.cols = total(col_ranges, K);
+    m.bits = bits;
+    const size_t tb = exl3_tile_bytes(bits);
+    const size_t at_t = alloc(m.tiles_bytes()), at_s = alloc(m.suh_bytes()), at_v = alloc(m.svh_bytes());
+    const auto* tt = need_as(base + ".trellis", DType::I16, {K / kExl3Tile, N / kExl3Tile, int64_t{kExl3Tile} * bits});
+    const auto* ts = need_as(base + ".suh", DType::F16, {K});
+    const auto* tv = need_as(base + ".svh", DType::F16, {N});
+    const auto* tm = need_as(base + ".mul1", DType::I32, {});
+    if (host) {
+      int32_t marker = 0;
+      std::memcpy(&marker, tm->data, 4);
+      if (marker != kExl3Mul1Marker) throw std::invalid_argument("Ergo DSpark: " + base + " is not a mul1-codebook EXL3 matrix");
+      const auto* src = static_cast<const uint8_t*>(tt->data);
+      const size_t nt_full = static_cast<size_t>(N / kExl3Tile), ktn = static_cast<size_t>(m.k_tiles());
+      size_t at_k = 0;
+      for (const auto& [kstart, kcount] : col_ranges)
+        for (int64_t kt = kstart / kExl3Tile; kt < (kstart + kcount) / kExl3Tile; ++kt, ++at_k) {
+          const uint8_t* src_k = src + static_cast<size_t>(kt) * nt_full * tb;
+          size_t at_n = 0;
+          for (const auto& [nstart, ncount] : row_ranges)
+            for (int64_t nt = nstart / kExl3Tile; nt < (nstart + ncount) / kExl3Tile; ++nt, ++at_n)
+              std::memcpy(host + at_t + (at_n * ktn + at_k) * tb, src_k + static_cast<size_t>(nt) * tb, tb);
+        }
+      size_t at = 0;
+      for (const auto& [start, count] : col_ranges) {
+        std::memcpy(host + at_s + at, static_cast<const uint8_t*>(ts->data) + static_cast<size_t>(start) * 2,
+                    static_cast<size_t>(count) * 2);
+        at += static_cast<size_t>(count) * 2;
+      }
+      at = 0;
+      for (const auto& [start, count] : row_ranges) {
+        std::memcpy(host + at_v + at, static_cast<const uint8_t*>(tv->data) + static_cast<size_t>(start) * 2,
+                    static_cast<size_t>(count) * 2);
+        at += static_cast<size_t>(count) * 2;
+      }
+    }
+    m.tiles = ptr<uint8_t>(at_t);
+    m.suh = ptr<uint16_t>(at_s);
+    m.svh = ptr<uint16_t>(at_v);
+    return m;
+  }
+
   // The successor matrix's rows this rank keeps (count 0: all).
   int succ_begin = 0, succ_count = 0;
   void build(const DFlash2Config& c, int rank, int world, bool fp8, DFlash2Weights& w) {
@@ -123,6 +195,19 @@ struct Layout {
       x.post_norm = whole(p + "post_attention_layernorm.weight", {H});
       x.q_norm = whole(p + "self_attn.q_norm.weight", {HD});
       x.k_norm = whole(p + "self_attn.k_norm.weight", {HD});
+      if (c.exl3_pack()) {
+        // The pack's matrices as they are stored: this rank's rows of the
+        // stacked q | k | v matrix, its columns of o and down, its rows of
+        // gate and up.
+        const int64_t QF = c.q_row(), KF = c.kv_row(), IF = c.intermediate_size;
+        x.x_qkv = exl3(p + "self_attn.qkv_proj", QF + 2 * KF, H, c.exl3.qkv,
+                       {{int64_t{rank} * Q, Q}, {QF + int64_t{rank} * K, K}, {QF + KF + int64_t{rank} * K, K}}, {{0, H}});
+        x.x_o = exl3(p + "self_attn.o_proj", H, QF, c.exl3.o, {{0, H}}, {{int64_t{rank} * Q, Q}});
+        x.x_gate = exl3(p + "mlp.gate_proj", IF, H, c.exl3.gate, {{int64_t{rank} * I, I}}, {{0, H}});
+        x.x_up = exl3(p + "mlp.up_proj", IF, H, c.exl3.up, {{int64_t{rank} * I, I}}, {{0, H}});
+        x.x_down = exl3(p + "mlp.down_proj", H, IF, c.exl3.down, {{0, H}}, {{int64_t{rank} * I, I}});
+        continue;
+      }
       if (fp8) {
         // q | k | v rows stacked as one fp8 matrix, and the k | v rows once
         // more in bf16 for the context's product.
@@ -160,7 +245,12 @@ struct Layout {
     const bool fc_split = world > 1 && H % (world * 128) == 0;
     const int FR = fc_split ? H / world : H, FR0 = fc_split ? rank * FR : 0;
     const size_t fc_elems = static_cast<size_t>(FR) * H;
-    if (fp8) {
+    if (c.exl3_pack()) {
+      // A tap's columns of the one projection, this rank's rows of them.
+      w.x.fc.resize(static_cast<size_t>(nt));
+      for (int i = 0; i < nt; ++i)
+        w.x.fc[static_cast<size_t>(i)] = exl3("fc", H, int64_t{nt} * H, c.exl3.fc, {{FR0, FR}}, {{int64_t{i} * H, H}});
+    } else if (fp8) {
       // The projection's slices as nt fp8 matrices, back to back.
       const size_t block_scales = static_cast<size_t>(fp8_quant::scale_rows(FR)) * fp8_quant::scale_cols(H) * 4;
       const size_t pay = alloc(static_cast<size_t>(nt) * fc_elems);
@@ -184,12 +274,33 @@ struct Layout {
     w.hidden_norm = whole("hidden_norm.weight", {H});
     w.norm = whole("norm.weight", {H});
     w.pred_codebook = whole("markov_head.markov_w1.weight", {c.vocab_size, c.selector_rank});
+    // The successor matrix has a row for each row of the head the draft
+    // proposes through: the target's vocabulary, or the pack's own head rows.
+    const int succ_rows = c.own_head() ? c.draft_vocab_size : c.vocab_size;
     if (succ_count > 0) {
-      w.succ_codebook = matrix("markov_head.markov_w2.weight", c.vocab_size, c.selector_rank, succ_begin, succ_count, 0,
+      w.succ_codebook = matrix("markov_head.markov_w2.weight", succ_rows, c.selector_rank, succ_begin, succ_count, 0,
                                c.selector_rank);
       w.succ_row0 = succ_begin;
     } else {
-      w.succ_codebook = whole("markov_head.markov_w2.weight", {c.vocab_size, c.selector_rank});
+      w.succ_codebook = whole("markov_head.markov_w2.weight", {succ_rows, c.selector_rank});
+    }
+    if (c.own_head()) {
+      // The pack's head: this rank's rows of it, and the target id of every
+      // head row. The ids ascend, so a tie between two rows still goes to
+      // the lower id.
+      const int64_t rows = succ_count > 0 ? succ_count : c.draft_vocab_size;
+      w.x.head = exl3("draft_head", c.draft_vocab_size, H, c.exl3.head, {{succ_begin, rows}}, {{0, H}});
+      w.x.head_row0 = succ_begin;
+      const size_t at = alloc(static_cast<size_t>(c.draft_vocab_size) * 4);
+      const auto* t = need_as("d2t", DType::I32, {c.draft_vocab_size});
+      if (host) {
+        const auto* ids = static_cast<const int32_t*>(t->data);
+        for (int i = 0; i < c.draft_vocab_size; ++i)
+          if (ids[i] < 0 || ids[i] >= c.vocab_size || (i > 0 && ids[i] <= ids[i - 1]))
+            throw std::invalid_argument("Ergo DSpark: d2t must hold ascending ids of the target's vocabulary");
+        std::memcpy(host + at, ids, static_cast<size_t>(c.draft_vocab_size) * 4);
+      }
+      w.x.d2t = ptr<int32_t>(at);
     }
     w.confidence_weight = fp32("confidence_head.proj.weight", {1, H + c.selector_rank});
     w.confidence_bias = fp32("confidence_head.proj.bias", {1});
@@ -203,8 +314,8 @@ struct Layout {
 
 size_t ergo_dspark_weights_bytes(const DFlash2Config& c, int world, bool fp8) {
   Layout plan;
-  // A rank of a world serves an equal share of the vocabulary.
-  if (world > 1) plan.succ_count = c.vocab_size / world;
+  // A rank of a world serves an equal share of the head's rows.
+  if (world > 1) plan.succ_count = (c.own_head() ? c.draft_vocab_size : c.vocab_size) / world;
   DFlash2Weights views;
   plan.build(c, 0, world, fp8, views);
   return plan.bytes;
@@ -212,8 +323,10 @@ size_t ergo_dspark_weights_bytes(const DFlash2Config& c, int world, bool fp8) {
 
 DFlash2Weights load_ergo_dspark(const DFlash2Config& c, const std::string& dir, cudaStream_t stream, int rank,
                                 int world, bool fp8, int vocab_begin, int vocab_count) {
-  if (vocab_count < 0 || vocab_begin < 0 || vocab_begin + vocab_count > c.vocab_size)
-    throw std::invalid_argument("Ergo DSpark: the served vocabulary range is outside the draft's vocabulary");
+  if (vocab_count < 0 || vocab_begin < 0 || vocab_begin + vocab_count > (c.own_head() ? c.draft_vocab_size : c.vocab_size))
+    throw std::invalid_argument("Ergo DSpark: the served head rows are outside the draft's head");
+  if (fp8 && c.exl3_pack())
+    throw std::invalid_argument("Ergo DSpark: engine.dflash_weights fp8 converts a bf16 checkpoint, and this draft pack is EXL3");
   std::vector<std::filesystem::path> paths;
   for (const auto& entry : std::filesystem::directory_iterator(dir))
     if (entry.path().extension() == ".safetensors") paths.push_back(entry.path());

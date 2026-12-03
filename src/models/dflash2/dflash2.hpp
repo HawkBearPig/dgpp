@@ -23,6 +23,7 @@
 #include <cuda_runtime.h>
 
 #include "loaders/minijson.hpp"
+#include "models/exl3_matrix.hpp"
 
 namespace dgpp {
 
@@ -78,6 +79,24 @@ struct DFlash2Config {
     return local_layer.empty() || local_layer[static_cast<size_t>(l)] != 0 ? sliding_window : INT64_MAX;
   }
   bool block_window() const { return backbone == Backbone::Inkling2; }
+  // The block's rows read one another causally: a row sees the rows before
+  // it and itself. A DFlash2 block is bidirectional.
+  bool block_causal = false;
+  // A draft pack whose matrices are EXL3 (the pack's config names each
+  // class's bit width; 0 everywhere: a bf16 checkpoint). `head`: the pack
+  // brings its own output head over draft_vocab_size rows of the target's
+  // vocabulary, and the Markov successor matrix for the same rows.
+  struct Exl3Bits {
+    int qkv = 0, o = 0, gate = 0, up = 0, down = 0, fc = 0, head = 0;
+  };
+  Exl3Bits exl3;
+  bool exl3_pack() const { return exl3.qkv != 0; }
+  // The rows of the draft's own head (0: the draft proposes through the
+  // target's head over the target's vocabulary).
+  int draft_vocab_size = 0;
+  bool own_head() const { return draft_vocab_size > 0; }
+  // The head rows a rank of `world` serves: equal shares in row order.
+  int local_head_rows(int world) const { return draft_vocab_size / world; }
 
   static DFlash2Config from_json_file(const std::string& path);
   static DFlash2Config parse(const minijson::Value& root);
@@ -147,6 +166,20 @@ struct DFlash2LayerWeights {
   // Native MiniMax MXFP8 uses one E8M0 byte per row and 32 columns.
   const uint8_t *qkv_e8m0 = nullptr, *o_e8m0 = nullptr, *gate_e8m0 = nullptr, *up_e8m0 = nullptr,
                 *down_e8m0 = nullptr;
+  // An EXL3 draft pack: the five matrices as the rank's slices (the q | k | v
+  // rows of one matrix, as the fp8 form stacks them). Set, the bf16 and fp8
+  // pointers above are null, and the context's keys and values come from the
+  // same matrix's k | v rows (x_kv).
+  Exl3Matrix x_qkv, x_o, x_gate, x_up, x_down;
+  bool exl3() const { return x_qkv.tiles != nullptr; }
+  // The k | v rows of x_qkv behind its q_rows query rows: a view.
+  Exl3Matrix x_kv(int q_rows) const {
+    Exl3Matrix m = x_qkv;
+    m.tiles += static_cast<size_t>(q_rows / kExl3Tile) * x_qkv.n_tile_bytes();
+    m.svh += q_rows;
+    m.rows = x_qkv.rows - q_rows;
+    return m;
+  }
   // Inkling 2: the context features take their own norm, K/V projection
   // ([2*KW, H], the key rows first) and key norm.
   const uint16_t* dflare_norm = nullptr;  // [H]
@@ -192,6 +225,17 @@ struct DFlash2Weights {
   const float* confidence_weight = nullptr;     // [hidden + selector_rank]
   const float* confidence_bias = nullptr;       // [1]
   DFlash2Inkling2Weights ink;
+  // An EXL3 draft pack's projection, a slice a tap ([fc_rows, H] each: the
+  // tap's columns of the one matrix), and a pack's own output head: this
+  // rank's rows [head_row0, + head.rows) of it, with d2t [draft rows] the
+  // target id of each head row (whole on every rank).
+  struct Exl3 {
+    std::vector<Exl3Matrix> fc;
+    Exl3Matrix head;
+    int64_t head_row0 = 0;
+    const int32_t* d2t = nullptr;
+  };
+  Exl3 x;
   void* arena = nullptr;
   size_t bytes = 0;
   void* fp8_arena = nullptr;  // the fp8 payloads + scales (engine.dflash_weights fp8)
@@ -216,6 +260,7 @@ struct DFlash2Weights {
         confidence_weight(o.confidence_weight),
         confidence_bias(o.confidence_bias),
         ink(o.ink),
+        x(std::move(o.x)),
         arena(o.arena),
         bytes(o.bytes),
         fp8_arena(o.fp8_arena),
@@ -244,6 +289,7 @@ struct DFlash2Weights {
       confidence_weight = o.confidence_weight;
       confidence_bias = o.confidence_bias;
       ink = o.ink;
+      x = std::move(o.x);
       arena = o.arena;
       bytes = o.bytes;
       fp8_arena = o.fp8_arena;

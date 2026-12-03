@@ -107,7 +107,9 @@ The engine runs it on the shared block drafter (`models/dflash2/drafter.hpp`)
 as the backbone `DSparkQwen3`: plain Qwen3 layers, the Markov head and the
 confidence head. A pass verifies the pending token and seven proposals, so
 the draft proposes seven tokens from a block of the anchor and six mask
-rows. Each rank holds its heads' rows of the attention projections and its
+rows. The layers are decoder layers, as the vendor's reference runs a
+`sliding_attention` layer: a row reads the context before the block and
+the block's rows up to its own. Each rank holds its heads' rows of the attention projections and its
 quarter of the MLP, and the projection of the tapped states, the norms and
 the Markov matrices whole. The draft's keys and values ride the full
 layers' block table as five more planes of the pool. Its products are bf16
@@ -122,7 +124,21 @@ e4m3 codes with one scale a 128 by 128 block. The norms, the Markov
 matrices and the confidence head stay bf16, and a rank keeps the successor
 matrix's rows for its own quarter of the vocabulary only. On the same text
 the FP8 draft proposes blocks the target accepts as often as the bf16
-draft's (3.75 tokens a pass either way) and a pass is 5.5 ms shorter.
+draft's (4.45 against 4.44 tokens a pass with the whole block verified) and
+a pass is 4.2 ms shorter.
+
+A quantized draft pack stores each layer's matrices and the projection as
+EXL3, the q, k and v rows as one matrix, and names each class's bit width
+in its `config.json` (`"exl3"`). A rank keeps its slices of those matrices
+as stored and reads the context's keys and values from the same k and v
+rows. A pack may bring an output head of its own over part of the
+vocabulary (`draft_vocab_size` rows, `draft_head`, and `d2t` with each
+row's token id): the draft then proposes through that head and the
+successor matrix's rows for the same tokens, and a rank serves its share of
+the rows. `engine.dflash_weights` stays `checkpoint` for a pack. The
+engine's draft is checked against a reference forward of the vendor's
+definition on the target's own states: the block's rows agree within bf16
+rounding and the proposals are the same tokens.
 
 A rank also keeps only its quarter of the projection's output rows. Each
 rank sums its own columns of the five taps, and behind the last tap the
@@ -322,15 +338,14 @@ the sum over the live requests:
 
 | live requests | no draft, ms a step | no draft, tokens/s | draft, tokens a pass | draft, ms a pass | draft, tokens/s |
 |---|---|---|---|---|---|
-| 1 | 39.2 | 25.5 | 3.38 | 88.2 | 38.3 |
-| 2 | 56.1 | 35.7 | 5.48 | 123.7 | 44.3 |
-| 4 | 78.8 | 50.8 | 8.62 | 158.9 | 54.3 |
+| 1 | 39.2 | 25.5 | 4.06 | 95.2 | 42.7 |
+| 2 | 56.1 | 35.7 | 7.33 | 131.6 | 55.7 |
+| 4 | 78.8 | 50.8 | 12.94 | 181.5 | 71.3 |
 
 The draft's rows count the passes after the sixteenth of eighty, past the
 ones that record a graph. The transcript is the plain decode's token for token at
 every depth, and a verify row's logits are bitwise a single-row pass's.
-Tokens a pass follow the text: the same prompt on bf16 rows continues
-differently after ten tokens and commits 3.75 tokens a pass.
+Tokens a pass follow the text.
 
 Prefill of a 1,024-token chunk takes 1.83 s (558 tokens/s) without the
 draft and 1.86 s (551 tokens/s) with it. A process's first request takes
@@ -399,31 +414,26 @@ The draft model runs and is not tuned:
   (`engine.mtp_schedule_per_request`, on in the template): the batch takes
   the draft rows of highest predicted survival across its requests, on the
   greedy picker and on the sampling picker `dgpp-serve` builds. On four
-  different prompts at four live requests the draft gives 53.0 tokens/s
-  against 46.5 plain, and on two prompts at two requests 42.5 against 35.0.
-  At one request it gives 38.3 against 25.6 on a code prompt and 28.7 on a
-  chat answer. With one depth for the whole batch the same four requests
-  ran at 46.7 and the two at 39.6: in one traced pass a request had all
-  seven proposals accepted and its three neighbours none, and the batch
-  verified three rows of each.
+  different prompts at four live requests the draft gives 63.2 tokens/s
+  against 46.5 plain, and on two prompts at two requests 58.1 against 35.0.
+  At one request it gives 39.9 against 25.6 on a code prompt and 36.9 on a
+  chat answer. One depth for the whole batch verifies rows that fail: in
+  one traced pass a request had all seven proposals accepted and its three
+  neighbours none, and the batch verified three rows of each.
 * A sampled request drafts the block's argmax (the family's
   `engine.mtp_draft` default) and follows the schedule. At temperature 0.8
-  the draft gives 39.5 tokens/s against 25.4 plain at one request and 53.2
-  against 46.4 at four. A draft drawn from the block's distribution is
-  accepted no more often (3.5 tokens a pass either way at one request) and
-  its request verifies the whole block every pass: 29.3 at one request and
-  34.9 at four.
+  the draft gives 36.3 tokens/s against 25.4 plain at one request and 67.3
+  against 46.4 at four. A sampled transcript depends on the draft, so two
+  drafts are compared over several prompts. A draft drawn from the block's
+  distribution verifies the whole block every pass.
 * What a pass costs on four requests: 99 ms with no draft row verified and
   about 9.3 ms a verified row, where a plain step takes 86 ms. The 13 ms
   are the draft block and the tap sums, paid whatever is verified. The
   schedule values time at its own modeled rate from the two one-request
   constants, so its threshold at four requests (0.55) sits above the
   break-even of a row (0.43 to 0.49).
-* The confidence head is calibrated on text: over 472 passes its first
-  proposal is predicted at 0.53 and accepted at 0.56. On a prompt whose
-  body is scrambled it predicts 0.55 to 0.65 and 0.24 to 0.43 is accepted.
-  The schedule takes the head's word and has no feedback from what was
-  accepted.
+* The schedule takes the confidence head's word and has no feedback from
+  what was accepted.
 * With two or four live requests a step's time follows the text: rows that
   share experts stream them once. Over three prompts a plain step takes
   53.7 to 56.7 ms at two requests and 73.4 to 78.8 ms at four. A

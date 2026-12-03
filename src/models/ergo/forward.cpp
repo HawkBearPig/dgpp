@@ -215,8 +215,14 @@ ErgoModel::ErgoModel(const ErgoConfig& cfg, const std::string& checkpoint_dir, i
     host.hidden = H;
     host.num_target_layers = cfg_.num_hidden_layers;
     host.target_vocab = cfg_.vocab_size;
-    host.vocab_count = lm_vocab_count_;
-    host.vocab_begin = lm_vocab_begin_;
+    // The rows the draft's walk runs over: this rank's slice of the target's
+    // head, or of the head a draft pack brings (equal shares in row order).
+    const int draft_rows = draft->own_head() ? draft->local_head_rows(tp_world) : lm_vocab_count_;
+    const int draft_row0 = draft->own_head() ? tp_rank * draft_rows : lm_vocab_begin_;
+    if (draft->own_head() && (draft->draft_vocab_size % tp_world != 0 || draft_rows % kExl3Block != 0))
+      throw std::invalid_argument("ErgoModel: the draft pack's head rows do not split across the world in 128-row blocks");
+    host.vocab_count = draft_rows;
+    host.vocab_begin = draft_row0;
     host.rank = tp_rank;
     host.world = tp_world;
     host.stream = stream_;
@@ -243,8 +249,23 @@ ErgoModel::ErgoModel(const ErgoConfig& cfg, const std::string& checkpoint_dir, i
       draft_embed(tokens, out, rows, capture);
     };
     draft_ws_ = dev_alloc<char>(kDraftWorkspaceBytes);
+    DGPP_CUDA_OK(cudaMemset(draft_ws_, 0, kDraftWorkspaceBytes));
     host.gemm_ws = draft_ws_;
     host.gemm_ws_bytes = kDraftWorkspaceBytes;
+    if (draft->exl3_pack()) {
+      // An EXL3 pack's products are the workspace's only writers: no other
+      // product of the draft runs beside them.
+      const int W = tp_world;
+      const int Q = draft->local_q_row(W), KV = draft->local_kv_row(W), I = draft->local_intermediate(W);
+      size_t need = std::max({exl3_gemm_ws_bytes_for(Q + 2 * KV, H), exl3_gemm_ws_bytes_for(2 * KV, H),
+                              exl3_gemm_ws_bytes_for(H, Q), exl3_gemm_ws_bytes_for(I, H), exl3_gemm_ws_bytes_for(H, I),
+                              exl3_gemm_ws_bytes_for(W > 1 && H % (W * kExl3Block) == 0 ? H / W : H, H)});
+      if (draft->own_head()) need = std::max(need, exl3_gemm_ws_bytes_for(draft_rows, H));
+      if (need > kDraftWorkspaceBytes)
+        throw std::invalid_argument("ErgoModel: the draft pack's products need a larger draft workspace");
+      host.exl3_ws = draft_ws_;
+      host.exl3_ws_bytes = kDraftWorkspaceBytes;
+    }
     host.gemm_rows = [](int, bool) {};
     host.boundary = [this] { return boundary_; };
     host.head = [this](const uint16_t* hidden, float* out, int rows) {
@@ -253,11 +274,11 @@ ErgoModel::ErgoModel(const ErgoConfig& cfg, const std::string& checkpoint_dir, i
                            cfg_.hidden_size, static_cast<size_t>(V), stream_, gw_.ws, gw_.bytes);
     };
     df_.init(host, *draft,
-             load_ergo_dspark(*draft, draft_dir, stream_, tp_rank, tp_world, draft_fp8, lm_vocab_begin_,
-                              tp_world > 1 ? lm_vocab_count_ : 0));
+             load_ergo_dspark(*draft, draft_dir, stream_, tp_rank, tp_world, draft_fp8, draft_row0,
+                              tp_world > 1 ? draft_rows : 0));
     DGPP_LOG_INFO("ergo rank {}: DSpark draft {} ({} layers, {} proposals a pass, taps after {} target layers, {} weights)",
                   rank_, draft_dir, draft->num_hidden_layers, draft->drafts(), draft->target_layer_ids.size(),
-                  draft_fp8 ? "fp8" : "bf16");
+                  draft->exl3_pack() ? (draft->own_head() ? "exl3 weights and head" : "exl3") : draft_fp8 ? "fp8" : "bf16");
   }
   DGPP_CUDA_OK(cudaStreamSynchronize(stream_));
 }
@@ -372,8 +393,9 @@ ErgoModel::MemoryPlan ErgoModel::plan_memory(const ErgoConfig& cfg, int max_toke
   }
   if (draft) {
     std::vector<std::pair<std::string, size_t>> entries;
-    DFlash2Drafter::plan_entries(*draft, tp_world, decode_rows, max_tokens, max_requests, static_cast<int64_t>(V), false,
-                                 &entries, ergo_dspark_weights_bytes(*draft, tp_world, draft_fp8));
+    DFlash2Drafter::plan_entries(*draft, tp_world, decode_rows, max_tokens, max_requests,
+                                 draft->own_head() ? int64_t{draft->local_head_rows(tp_world)} : static_cast<int64_t>(V),
+                                 false, &entries, ergo_dspark_weights_bytes(*draft, tp_world, draft_fp8));
     for (const auto& [name, bytes] : entries) plan.add(name, bytes);
     plan.add("draft product workspace", kDraftWorkspaceBytes);
   }
@@ -624,7 +646,10 @@ void ErgoModel::accumulate_draft_tap(int completed_layer, int rows, bool capture
   // accumulator.
   const int FR = dw.fc_rows > 0 ? dw.fc_rows : H;
   const size_t fc_elems = static_cast<size_t>(FR) * H;
-  if (dw.fc_fp8 != nullptr) {
+  if (!dw.x.fc.empty()) {
+    launch_exl3_gemm_f32(x_, static_cast<size_t>(H), dw.x.fc[static_cast<size_t>(tap)], df_.tap_gemm_out(), rows, FR, H,
+                         static_cast<size_t>(FR), stream_, draft_ws_, kDraftWorkspaceBytes);
+  } else if (dw.fc_fp8 != nullptr) {
     const size_t block_scales = static_cast<size_t>(FR / 128) * (H / 128);
     launch_mma_gemv_fp8_f32(x_, static_cast<size_t>(H), dw.fc_fp8 + static_cast<size_t>(tap) * fc_elems,
                             dw.fc_scales + static_cast<size_t>(tap) * block_scales, df_.tap_gemm_out(), rows, FR, H,

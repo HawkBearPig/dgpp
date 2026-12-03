@@ -211,6 +211,44 @@ inline int scheduled_verify_rows_batch(const float* const* conf_logit, int slots
   return total;
 }
 
+// The totals of verify rows a family of `requests` slots holds a graph for
+// under the per-request depths: every count up to four rows, then wider
+// steps to its slots' whole blocks or the decode rows left beside its pending
+// tokens, the multiples of a seven-draft block among them (a request with no
+// schedulable confidence verifies its whole block). Ascending from 0.
+inline std::vector<int> verify_rows_totals(int requests, int depth, int max_rows) {
+  static constexpr int kTotals[] = {0, 1, 2, 3, 4, 6, 7, 8, 10, 14, 21, 28, 35, 42, 49, 56};
+  const int most = std::min(requests * depth, max_rows - requests);
+  std::vector<int> totals;
+  for (const int t : kTotals)
+    if (t <= most) totals.push_back(t);
+  return totals;
+}
+
+// The graph variants a scheduled block drafter's engine records at warm-up,
+// for the memory plan: two (parities) for each slot and each batch family at
+// the full block, for each slot at every reduced depth option, and for each
+// family at every reduced option or, by request, at every total of verify
+// rows. The families are those of an engine whose slots' whole blocks fit
+// its decode rows: 2, 3, 4, 6, 8 and 12 slots under the batch's width, and
+// that width. `options`: the scheduled depth options, the full block among
+// them (1: no schedule).
+inline int scheduled_graph_variants(int slots, int depth, int max_rows, int options, bool per_request) {
+  const int rows_per_request = 1 + depth;
+  const int batch_slots = std::min(slots, max_rows / std::max(1, rows_per_request));
+  std::vector<int> families;
+  if (batch_slots >= 2) {
+    for (const int k : {2, 3, 4, 6, 8, 12})
+      if (k < batch_slots) families.push_back(k);
+    families.push_back(batch_slots);
+  }
+  const int reduced = std::max(0, options - 1);
+  int variants = 2 * slots * (1 + reduced) + 2 * static_cast<int>(families.size());
+  for (const int k : families)
+    variants += 2 * (per_request ? static_cast<int>(verify_rows_totals(k, depth, max_rows).size()) : reduced);
+  return variants;
+}
+
 // The depth options a scheduled step chooses among, in the order the engine
 // indexes them: [narrow] [refill] policy options.
 //

@@ -258,7 +258,8 @@ __global__ void block_attn_split_kernel(
     const uint16_t* __restrict__ q, int64_t q_stride, const uint16_t* __restrict__ k_cache,
     const uint16_t* __restrict__ v_cache, const int32_t* __restrict__ block_table, int block_tokens,
     int blocks_per_request, int block_rows, int64_t window, const int64_t* __restrict__ pos,
-    float scale, float* __restrict__ partials, int heads, int kv_heads, int dim, bool block_window) {
+    float scale, float* __restrict__ partials, int heads, int kv_heads, int dim, bool block_window,
+    bool block_causal) {
   dgpp_pdl_wait();
   const int row = blockIdx.x;
   const int kvh = blockIdx.y;
@@ -274,7 +275,8 @@ __global__ void block_attn_split_kernel(
   // rows own K/V; reading the nominal end could touch an unowned page.
   int last_valid = block_rows - 1;
   while (last_valid > 0 && pos[row - row % block_rows + last_valid] < 0) --last_valid;
-  const int64_t blk_hi = p0 + last_valid;
+  // A causal block's row reads the block's rows up to its own.
+  const int64_t blk_hi = block_causal && p < p0 + last_valid ? p : p0 + last_valid;
   // The window ends at the query, or (block_window) at the block's last
   // row: the block's rows then see one span, the block included in it.
   const int64_t lo = (block_window ? p0 + block_rows : p + 1) - window;
@@ -946,7 +948,8 @@ __global__ void topk_stage_kernel(const int32_t* __restrict__ ids, const float* 
 // the row's top-K (the canonical order: score desc, id asc).
 template <int K>
 __global__ void topk_merge_kernel(const uint16_t* __restrict__ table, int world,
-                                  int32_t* __restrict__ ids, float* __restrict__ scores) {
+                                  int32_t* __restrict__ ids, float* __restrict__ scores,
+                                  const int32_t* __restrict__ map) {
   dgpp_pdl_wait();
   const int row = blockIdx.x;
   __shared__ Cand cands[kPickMaxWorld * K];
@@ -975,9 +978,15 @@ __global__ void topk_merge_kernel(const uint16_t* __restrict__ table, int world,
     top[j] = c;
   }
   for (int j = 0; j < K; ++j) {
-    ids[row * K + j] = top[j].id;
+    ids[row * K + j] = map != nullptr && top[j].id != 0x7fffffff ? map[top[j].id] : top[j].id;
     scores[row * K + j] = top[j].score;
   }
+}
+
+__global__ void map_ids_kernel(int32_t* __restrict__ ids, int n, const int32_t* __restrict__ map) {
+  dgpp_pdl_wait();
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n && ids[i] != 0x7fffffff) ids[i] = map[ids[i]];
 }
 
 }  // namespace
@@ -1065,8 +1074,10 @@ void dflash2_block_attn_split(const uint16_t* q, int64_t q_row_stride, const uin
                               int blocks_per_request, int block_rows, int64_t window,
                               const int64_t* pos, int rows, int heads, int kv_heads, int dim,
                               float scale, float* partials, uint16_t* out, cudaStream_t stream,
-                              bool fp32_p, bool block_window) {
+                              bool fp32_p, bool block_window, bool block_causal) {
   if (rows <= 0) return;
+  if (block_window && block_causal)
+    throw std::invalid_argument("dflash2_block_attn_split: a block window spans the whole block, a causal row does not");
   if (dim != 128 || heads % kv_heads || heads / kv_heads > 16)
     throw std::invalid_argument(
         "dflash2_block_attn_split: dim must be 128 and heads/kv_heads in [1, 16]");
@@ -1078,11 +1089,11 @@ void dflash2_block_attn_split(const uint16_t* q, int64_t q_row_stride, const uin
   if (fp32_p)
     block_attn_split_kernel<true><<<grid, 32 * hpq, 0, stream>>>(
         q, q_row_stride, k_cache, v_cache, block_table, block_tokens, blocks_per_request,
-        block_rows, window, pos, scale, partials, heads, kv_heads, dim, block_window);
+        block_rows, window, pos, scale, partials, heads, kv_heads, dim, block_window, block_causal);
   else
     block_attn_split_kernel<false><<<grid, 32 * hpq, 0, stream>>>(
         q, q_row_stride, k_cache, v_cache, block_table, block_tokens, blocks_per_request,
-        block_rows, window, pos, scale, partials, heads, kv_heads, dim, block_window);
+        block_rows, window, pos, scale, partials, heads, kv_heads, dim, block_window, block_causal);
   DGPP_CUDA_OK(cudaGetLastError());
   const dim3 cgrid(rows, heads);
   block_attn_combine_kernel<<<cgrid, 32, 0, stream>>>(partials, heads, dim, out);
@@ -1263,13 +1274,20 @@ void dflash2_topk_stage(const int32_t* ids, const float* scores, int rows, int k
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
+void dflash2_map_ids(int32_t* ids, int n, const int32_t* map, cudaStream_t stream) {
+  if (n <= 0) return;
+  if (ids == nullptr || map == nullptr) throw std::invalid_argument("dflash2_map_ids: arguments");
+  map_ids_kernel<<<(n + 127) / 128, 128, 0, stream>>>(ids, n, map);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+
 void dflash2_topk_merge(const uint16_t* table, int rows, int k, int world, int32_t* ids, float* scores,
-                        cudaStream_t stream) {
+                        cudaStream_t stream, const int32_t* map) {
   if (rows <= 0) return;
   if (k != 16) throw std::invalid_argument("dflash2_topk_merge: only k = 16 is implemented");
   if (table == nullptr || ids == nullptr || scores == nullptr || world < 1 || world > kPickMaxWorld)
     throw std::invalid_argument("dflash2_topk_merge: arguments");
-  topk_merge_kernel<16><<<rows, 128, 0, stream>>>(table, world, ids, scores);
+  topk_merge_kernel<16><<<rows, 128, 0, stream>>>(table, world, ids, scores, map);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 

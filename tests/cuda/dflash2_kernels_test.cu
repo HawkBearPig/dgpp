@@ -767,6 +767,50 @@ DGPP_TEST(dflash2_selector_slots_are_each_slots_walk) {
   }
 }
 
+// A causal block's row r reads the block's rows 0..r: what the bidirectional
+// attention gives row r of a block that ends at it.
+DGPP_TEST(dflash_block_attention_causal_rows_read_no_later_row) {
+  cudaStream_t s = test_stream();
+  constexpr int rows = 7, dim = 128, heads = 4, kv = 2, slots = 64, p0 = 37;
+  const auto q = random_bf16_normal(751, rows * heads * dim, 1.f);
+  const auto k = random_bf16_normal(752, slots * kv * dim, 1.f);
+  const auto v = random_bf16_normal(753, slots * kv * dim, 1.f);
+  std::vector<int64_t> positions(rows);
+  for (int i = 0; i < rows; ++i) positions[i] = p0 + i;
+  const int32_t table = 0;
+  DevBuf dq(q.size() * 2), dk(k.size() * 2), dv(v.size() * 2), dp(rows * 8), dt(4);
+  DevBuf out(q.size() * 2), ref(q.size() * 2), parts(dgpp::dflash2_block_attn_partials_bytes(rows, heads));
+  dq.upload(q.data(), q.size() * 2); dk.upload(k.data(), k.size() * 2); dv.upload(v.data(), v.size() * 2);
+  dp.upload(positions.data(), rows * 8); dt.upload(&table, 4);
+  const float scale = 1.f / std::sqrt(float(dim));
+  dgpp::dflash2_block_attn_split(cb16(dq), heads * dim, cb16(dk), cb16(dv), ci32(dt), slots, 1, rows, 128, ci64(dp),
+                                 rows, heads, kv, dim, scale, f32(parts), b16(out), s, false, false, /*causal=*/true);
+  DGPP_CUDA_OK(cudaStreamSynchronize(s));
+  std::vector<uint16_t> got(q.size()), want(q.size());
+  out.download(got.data(), got.size() * 2);
+  float moved = 0.f;
+  for (int r = 0; r < rows; ++r) {
+    // The block of rows 0..r, bidirectional: its last row is the causal row r.
+    dgpp::dflash2_block_attn_split(cb16(dq), heads * dim, cb16(dk), cb16(dv), ci32(dt), slots, 1, r + 1, 128,
+                                   ci64(dp), r + 1, heads, kv, dim, scale, f32(parts), b16(ref), s);
+    DGPP_CUDA_OK(cudaStreamSynchronize(s));
+    ref.download(want.data(), want.size() * 2);
+    for (int i = 0; i < heads * dim; ++i) {
+      const size_t at = static_cast<size_t>(r) * heads * dim + i;
+      require(got[at] == want[at], "a causal row differs from the block that ends at it, row " + std::to_string(r));
+    }
+  }
+  // And the mask does something: the first row of the whole bidirectional
+  // block is another row.
+  dgpp::dflash2_block_attn_split(cb16(dq), heads * dim, cb16(dk), cb16(dv), ci32(dt), slots, 1, rows, 128, ci64(dp),
+                                 rows, heads, kv, dim, scale, f32(parts), b16(ref), s);
+  DGPP_CUDA_OK(cudaStreamSynchronize(s));
+  ref.download(want.data(), want.size() * 2);
+  for (int i = 0; i < heads * dim; ++i)
+    moved = std::max(moved, std::fabs(dgpp::bf16_bits_to_float(got[i]) - dgpp::bf16_bits_to_float(want[i])));
+  require(moved > 0.01f, "the causal block's first row equals the bidirectional block's");
+}
+
 DGPP_TEST(dflash_block_attention_skips_context_ceiling_padding) {
   cudaStream_t s = test_stream();
   constexpr int rows = 16, valid = 4, dim = 128, slots = 64;

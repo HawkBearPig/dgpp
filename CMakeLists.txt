@@ -2593,6 +2593,13 @@ dgpp_set_common(ergo_engine_test)
 add_test(NAME ergo_engine_test COMMAND ergo_engine_test)
 set_tests_properties(ergo_engine_test PROPERTIES LABELS "gpu;rdma" RUN_SERIAL TRUE)
 # The Ergo TP forwards on loopback worlds of 2 and 4 ranks (docs/ergo_plan.md §3).
+add_executable(ergo_draft_test tests/cuda/ergo_draft_test.cpp)
+target_include_directories(ergo_draft_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/tests/cuda)
+target_link_libraries(ergo_draft_test PRIVATE dgpp_models_ergo_layers dgpp_bus dgpp_loaders dgpp_sched dgpp_text CUDA::cudart Threads::Threads)
+dgpp_set_common(ergo_draft_test)
+add_test(NAME ergo_draft_test COMMAND ergo_draft_test)
+set_tests_properties(ergo_draft_test PROPERTIES LABELS "gpu;rdma" RUN_SERIAL TRUE)
+
 add_executable(ergo_tp_test tests/cuda/ergo_tp_test.cpp)
 target_include_directories(ergo_tp_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/tests/cuda)
 target_link_libraries(ergo_tp_test PRIVATE dgpp_models_ergo_layers dgpp_bus dgpp_loaders CUDA::cudart Threads::Threads)

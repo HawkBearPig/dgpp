@@ -84,6 +84,8 @@ void dflash2_block_attn(const uint16_t* q, int64_t q_row_stride, const uint16_t*
 // bitwise); deterministic on every rank. `block_window` (Inkling 2's draft)
 // measures the window from the block's last row instead of the query: every
 // row sees the same `window` positions, the block's own among them.
+// `block_causal` (a DSpark draft's sliding layers): a row reads the block's
+// rows up to its own and no later one, as a decoder reads a sequence.
 int dflash2_block_attn_splits();
 size_t dflash2_block_attn_partials_bytes(int rows, int heads);
 void dflash2_block_attn_split(const uint16_t* q, int64_t q_row_stride, const uint16_t* k_cache,
@@ -91,7 +93,7 @@ void dflash2_block_attn_split(const uint16_t* q, int64_t q_row_stride, const uin
                               int blocks_per_request, int block_rows, int64_t window,
                               const int64_t* pos, int rows, int heads, int kv_heads, int dim,
                               float scale, float* partials, uint16_t* out, cudaStream_t stream,
-                              bool fp32_p = false, bool block_window = false);
+                              bool fp32_p = false, bool block_window = false, bool block_causal = false);
 
 // Per-row top-K of fp32 logits (descending by score, ties to the lower id):
 // the candidate sets the selector walks. K <= 32.
@@ -242,7 +244,12 @@ constexpr size_t dflash2_topk_table_elems(int rows, int k, int world) {
 }
 void dflash2_topk_stage(const int32_t* ids, const float* scores, int rows, int k, int32_t vocab_begin,
                         int rank, int world, uint16_t* table, cudaStream_t stream);
+// map (nullable): the lists hold rows of a head with its own row order, and
+// the merged ids are written through map [row] -> id. The rows ascend with
+// the ids, so the canonical order stands.
 void dflash2_topk_merge(const uint16_t* table, int rows, int k, int world, int32_t* ids,
-                        float* scores, cudaStream_t stream);
+                        float* scores, cudaStream_t stream, const int32_t* map = nullptr);
+// ids[i] = map[ids[i]] over n entries: a single rank's lists of such a head.
+void dflash2_map_ids(int32_t* ids, int n, const int32_t* map, cudaStream_t stream);
 
 }  // namespace dgpp

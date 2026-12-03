@@ -5,6 +5,34 @@ project procedures and design guidance live in `docs/`.
 
 ## Unreleased
 
+- **Ergo's draft reads its block as a decoder does.** The vendor's
+  reference runs the draft's `sliding_attention` layers causally: a row of
+  the block reads the rows before it and its own. The engine read the block
+  bidirectionally, as a DFlash2 block is read, and the draft's proposals
+  were accepted a third less often than the vendor's definition gives
+  (1.38 against 2.16 accepted proposals a block over 1,000 held-out blocks).
+  `DFlash2Config::block_causal` now carries the direction, the Ergo draft's
+  config sets it, and `dflash2_block_attn_split` takes it. On the same
+  build and settings the draft gives 39.9 tokens/s where it gave 33.8 on a
+  code prompt at one request, 36.9 where it gave 29.4 on a chat answer, and
+  63.2 where it gave 53.0 at four requests, with the same transcript. The
+  engine's draft now agrees with a reference forward of the vendor's
+  definition on the target's own states: the block's rows within bf16
+  rounding, the proposals the same tokens. `ergo_forward_check
+  --draft-probe` and `--dump-taps` give the engine's side of that check.
+- **Quantized draft packs for Ergo.** The engine loads a DSpark draft whose
+  matrices are EXL3 (`"exl3"` in the pack's `config.json` names each
+  class's bit width): a layer's q, k and v rows as one matrix, the other
+  four matrices and the projection of the tapped states, each sliced by
+  rank as stored. A pack may carry its own output head over part of the
+  vocabulary (`draft_vocab_size`, `draft_head`, `d2t`), and the draft then
+  proposes through it and the successor matrix's rows for the same tokens.
+  With random payloads of the real shapes the draft block takes 6.06 ms at
+  4 bits and 4.24 ms with a 4-bit head over 152,064 tokens, against 7.65 ms
+  for the FP8 conversion. `tests/cuda/ergo_draft_test.cpp` holds one draft
+  as a bf16 checkpoint, a pack and a pack with its own head and compares
+  their proposals at one and two ranks.
+
 - **Amazon Ergo, the engine side.** The engine loads the EXL3 packs of
   Amazon's 1.1-trillion-parameter Ergo (`HawkBearPig/Ergo-EXL3-3.25bpw` and
   the 5-bit dense variant at 3.23 bpw) and runs them on one, two and four
