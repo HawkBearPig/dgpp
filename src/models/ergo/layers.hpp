@@ -193,7 +193,11 @@ class ErgoMoeLayer {
   int32_t* d_slot_row_ = nullptr;  // [M * top_k]: slot -> gathered row
   int32_t* d_out_row_ = nullptr;   // [M * (top_k + 1)]: gathered row -> its row in the slot layout
   MoeSegment* d_segs_ = nullptr;   // [experts + 1]
-  MoeSegment* h_segs_ = nullptr;   // pinned: the segment table read back for its longest segment
+  MoeSegment* h_segs_ = nullptr;   // pinned: the segment table read back
+  // The routed segments cut into the grouped product's 64-row groups, built
+  // on the host from h_segs_: the routed launches' table.
+  MoeSegment* d_sub_ = nullptr;    // [experts + M * top_k / 64 + 1]
+  MoeSegment* h_sub_ = nullptr;    // pinned
   uint16_t* d_gather_ = nullptr;   // [M * (top_k + 1), hidden]: the gathered rows, rotated in place
   uint16_t* d_gact_ = nullptr;     // [M * (top_k + 1), inter_max]: the activations, rotated in place
 };

@@ -620,6 +620,7 @@ void launch_grouped(const uint16_t* xh, size_t xh_stride, const MoeSegment* segs
                                       static_cast<int>(C::kSmemBytes)));
     opted_in = true;
   }
+  static_assert(C::kRows == kExl3MoeGroupRows, "the grouped product's rows a block");
   const int n_blocks = n / kExl3Block;
   const int groups = (max_rows + C::kRows - 1) / C::kRows;
   const dim3 grid(static_cast<unsigned>(n_blocks * groups), static_cast<unsigned>(n_segs));

@@ -248,6 +248,9 @@ ErgoMoeLayer::ErgoMoeLayer(const ErgoConfig& cfg, const ErgoLocalGeometry& geo, 
     d_out_row_ = dev_alloc<int32_t>(rows);
     d_segs_ = dev_alloc<MoeSegment>(E + 1);
     DGPP_CUDA_OK(cudaHostAlloc(reinterpret_cast<void**>(&h_segs_), (E + 1) * sizeof(MoeSegment), cudaHostAllocDefault));
+    const size_t subs = E + M * K / static_cast<size_t>(kExl3MoeGroupRows) + 1;
+    d_sub_ = dev_alloc<MoeSegment>(subs);
+    DGPP_CUDA_OK(cudaHostAlloc(reinterpret_cast<void**>(&h_sub_), subs * sizeof(MoeSegment), cudaHostAllocDefault));
     d_gather_ = dev_alloc<uint16_t>(rows * static_cast<size_t>(hidden_));
     d_gact_ = dev_alloc<uint16_t>(rows * static_cast<size_t>(inter_max_));
   }
@@ -271,6 +274,8 @@ ErgoMoeLayer::~ErgoMoeLayer() {
   cudaFree(d_out_row_);
   cudaFree(d_segs_);
   cudaFreeHost(h_segs_);
+  cudaFree(d_sub_);
+  cudaFreeHost(h_sub_);
   cudaFree(d_gather_);
   cudaFree(d_gact_);
 }
@@ -358,29 +363,45 @@ void ErgoMoeLayer::enqueue_routes_grouped(const ErgoMoeResident& w, const MoeExp
   const int routed_rows = tokens * K;
   launch_moe_segment(d_ids_, tokens, K, E, d_rows_, d_slot_row_, d_segs_, stream);
   ergo_route_out_rows(d_slot_row_, d_out_row_, tokens, K, stream);
-  // The longest routed segment sizes the routed launches' grids.
+  // The routed launches run on the segments cut into the grouped product's
+  // 64-row groups. A launch on the experts' own segments sizes its grid by
+  // the longest one, 400 to 650 rows of a 1,024-token chunk's 8,192, and
+  // nine blocks in ten of the up rotation's million then had no rows. The
+  // groups are the ones the product forms inside a longer segment, so every
+  // row's arithmetic is the same.
   DGPP_CUDA_OK(cudaMemcpyAsync(h_segs_, d_segs_, static_cast<size_t>(E) * sizeof(MoeSegment), cudaMemcpyDeviceToHost,
                                stream));
   DGPP_CUDA_OK(cudaStreamSynchronize(stream));
-  int longest = 1;
-  for (int e = 0; e < E; ++e) longest = std::max(longest, h_segs_[e].rows);
+  int n_sub = 0;
+  for (int e = 0; e < E; ++e) {
+    const MoeSegment seg = h_segs_[e];
+    for (int r = 0; r < seg.rows; r += kExl3MoeGroupRows) {
+      MoeSegment sub = seg;
+      sub.row0 = seg.row0 + r;
+      sub.rows = std::min(kExl3MoeGroupRows, seg.rows - r);
+      h_sub_[n_sub++] = sub;
+    }
+  }
+  DGPP_CUDA_OK(cudaMemcpyAsync(d_sub_, h_sub_, static_cast<size_t>(n_sub) * sizeof(MoeSegment), cudaMemcpyHostToDevice,
+                               stream));
+  const int group = kExl3MoeGroupRows;
   const MoeSegment* shared = d_segs_ + E;
   // Up: each segment's rows rotated by its up matrix, read from the token
   // rows through the segment order's row map. A pass that gathered the rows
   // first moved 151 MB a layer for the rotation to read again.
-  launch_exl3_moe_rotate_segments(x, Hs, d_segs_, E, longest, views, 1, H, d_gather_, nullptr, Hs, stream, d_rows_);
+  launch_exl3_moe_rotate_segments(x, Hs, d_sub_, n_sub, group, views, 1, H, d_gather_, nullptr, Hs, stream, d_rows_);
   launch_exl3_moe_rotate_segments(x, Hs, shared, 1, tokens, views, 1, H, d_gather_, nullptr, Hs, stream, d_rows_);
-  launch_exl3_moe_grouped_bf16(d_gather_, Hs, d_segs_, E, longest, views, 1, w.up_bits, d_gact_, Is, I, H, stream);
+  launch_exl3_moe_grouped_bf16(d_gather_, Hs, d_sub_, n_sub, group, views, 1, w.up_bits, d_gact_, Is, I, H, stream);
   launch_exl3_moe_grouped_bf16(d_gather_, Hs, shared, 1, tokens, views, 1, w.shared_bits, d_gact_, Is, I_s, H, stream);
   ergo_relu2_rows_bf16(d_gact_, Is, routed_rows, I, stream);
   ergo_relu2_rows_bf16(d_gact_ + static_cast<size_t>(routed_rows) * Is, Is, tokens, I_s, stream);
   // Down: the activation rows rotated in place by each segment's down matrix.
-  launch_exl3_moe_rotate_segments(d_gact_, Is, d_segs_, E, longest, views, 2, I, d_gact_, nullptr, Is, stream);
+  launch_exl3_moe_rotate_segments(d_gact_, Is, d_sub_, n_sub, group, views, 2, I, d_gact_, nullptr, Is, stream);
   launch_exl3_moe_rotate_segments(d_gact_, Is, shared, 1, tokens, views, 2, I_s, d_gact_, nullptr, Is, stream);
   // The down products write the slot layout, a token's routes and its shared
   // row together, as the decode form does: a fold can then give a rank whole
   // tokens.
-  launch_exl3_moe_grouped_bf16(d_gact_, Is, d_segs_, E, longest, views, 2, w.down_bits, routes, Hs, H, I, stream,
+  launch_exl3_moe_grouped_bf16(d_gact_, Is, d_sub_, n_sub, group, views, 2, w.down_bits, routes, Hs, H, I, stream,
                                d_out_row_);
   launch_exl3_moe_grouped_bf16(d_gact_, Is, shared, 1, tokens, views, 2, w.shared_bits, routes, Hs, H, I_s, stream,
                                d_out_row_);

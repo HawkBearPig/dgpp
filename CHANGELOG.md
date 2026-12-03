@@ -125,13 +125,22 @@ project procedures and design guidance live in `docs/`.
   - *Checks.* `bus_test` runs its graph, row and stream scenarios and the
     quiet rounds under all three transports.
 
-- **Ergo prefill rotates the routed rows where they stand.** The grouped
-  form copied each route's token row into expert order (151 MB a layer) and
-  then rotated the copy. `launch_exl3_moe_rotate_segments` takes a row map
-  and reads the token rows through it, with the same bits out. A steady
-  1,024-token chunk takes 1.99 s on four nodes (516 tokens/s) against
-  2.08 s, 2.03 s with the draft, and the tokens after the prompt are the
-  same. A process's first request takes 70 ms longer than a steady one.
+- **Ergo's grouped expert launches carry no empty blocks, and rotate the
+  routed rows where they stand.** A steady 1,024-token chunk takes 1.88 s
+  on four nodes (544 tokens/s) against 2.08 s, 1.93 s with the draft, with
+  the same tokens after the prompt. A process's first request takes 70 ms
+  longer than a steady one.
+  - *Grids.* A routed launch sized its grid by the longest expert segment,
+    400 to 650 rows of a chunk's 8,192. The up rotation launched 0.8 to
+    1.3 million blocks for 65 thousand with rows, and the down product 115
+    to 180 thousand for 21 thousand. The layer now cuts the segments into
+    the product's 64-row groups on the host and launches on that table.
+    The groups are the ones the product formed inside a longer segment, so
+    the arithmetic is the same.
+  - *Rows.* The grouped form copied each route's token row into expert
+    order (151 MB a layer) and rotated the copy.
+    `launch_exl3_moe_rotate_segments` takes a row map and reads the token
+    rows through it, with the same bits out.
 
 - **Ergo prefill folds a MoE layer in two steps.** A reduce-scatter gives
   each rank the whole sums of the tokens it owns. The rank normalizes and
