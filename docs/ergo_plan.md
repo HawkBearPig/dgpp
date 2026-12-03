@@ -395,19 +395,31 @@ The draft model runs and is not tuned:
   With that pair as the schedule's constants the draft measured the same
   on one prompt and 2 to 6 % slower on the code prompt than with the
   template's 9.5 and 46.3, so the template keeps its pair.
-* On the code prompt the draft adds 50 % at one live request, 24 % at two
-  and 7 % at four. On a prompt it predicts less well (2.2 tokens a pass at
-  one request) it adds 12 % at one request (28.7 against 25.6 tokens/s) and
-  costs 2 % at two (35.3 against 35.9) and 8 % at four (46.5 against
-  50.8). This is a defect: a pass has costs the schedule cannot decline.
-  In a traced run at four requests on that prompt a pass takes about
-  160 ms for 7.5 tokens where a plain step takes 78.8 ms for 4. Of the
-  pass, the folds are 30.7 ms: a verify row adds 3.3 ms of fold beside
-  7 ms of expert streaming, so a draft row that is accepted six times in
-  ten costs as much a token as a plain row. The draft block is about 12 ms
-  and is paid whatever the schedule verifies. The schedule's two constants
-  are one-request figures, and `engine.mtp_schedule_max_live` covers
-  chained drafts only.
+* A batched pass can verify each request's own depth
+  (`engine.mtp_schedule_per_request`): the batch takes the draft rows of
+  highest predicted survival across its requests. The engine has it on the
+  greedy picker, which `ergo_forward_check` uses. `dgpp-serve` builds its
+  engines with the sampling picker, whose verdict takes equal rows a
+  request, so the template keeps one depth a batch until that verdict takes
+  a request's span. On four
+  different prompts at four live requests the draft gives 53.0 tokens/s
+  against 46.5 plain, and on two prompts at two requests 42.5 against 35.0.
+  At one request it gives 38.3 against 25.6 on a code prompt and 28.7 on a
+  chat answer. With one depth for the whole batch the same four requests
+  ran at 46.7 and the two at 39.6: in one traced pass a request had all
+  seven proposals accepted and its three neighbours none, and the batch
+  verified three rows of each.
+* What a pass costs on four requests: 99 ms with no draft row verified and
+  about 9.3 ms a verified row, where a plain step takes 86 ms. The 13 ms
+  are the draft block and the tap sums, paid whatever is verified. The
+  schedule values time at its own modeled rate from the two one-request
+  constants, so its threshold at four requests (0.55) sits above the
+  break-even of a row (0.43 to 0.49).
+* The confidence head is calibrated on text: over 472 passes its first
+  proposal is predicted at 0.53 and accepted at 0.56. On a prompt whose
+  body is scrambled it predicts 0.55 to 0.65 and 0.24 to 0.43 is accepted.
+  The schedule takes the head's word and has no feedback from what was
+  accepted.
 * With two or four live requests a step's time follows the text: rows that
   share experts stream them once. Over three prompts a plain step takes
   53.7 to 56.7 ms at two requests and 73.4 to 78.8 ms at four. A
@@ -430,8 +442,11 @@ Open levers, largest first:
   on a pass of ten rows, where the folds are a fifth of the pass. This is
   the first step towards a draft that pays at four live requests on any
   text.
-* A schedule that declines the draft block for a request whose recent
-  passes did not cover it.
+* A pass that skips the draft block when no row of the batch is worth
+  verifying, a value of time floored at the plain rate for the live count,
+  and acceptance feedback for text the confidence head misjudges. The tap
+  sums and the draft's feature rows must still be stored on such a pass,
+  since the draft attends over every position.
 * The prefill folds' fixed parts. A segment spends 35 us before its first
   stripe leaves and about 60 us on its last stripe's flight, its proof and
   the next launch. A kernel that carried two segments would hide both.

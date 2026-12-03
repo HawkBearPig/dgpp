@@ -337,6 +337,58 @@ DGPP_TEST(verify_schedule_option_walk_returns_to_the_policy_after_a_narrow_step)
   require(steps > 0 && narrow_steps > 0 && refill_steps > 0, "the walk reached the narrow and the refill options");
 }
 
+// The batch's rows by request: a confident request takes its whole block
+// while an unsure neighbour takes none, where the one-depth rule gives both
+// the mean's depth.
+DGPP_TEST(verify_schedule_rows_by_request_follow_each_request) {
+  const std::vector<float> hot(7, logit(0.97)), cold(7, logit(0.20));
+  const float* conf[] = {cold.data(), hot.data(), cold.data()};
+  const int avail[] = {7, 7, 7};
+  const std::vector<int> totals{0, 1, 2, 3, 4, 5, 6, 8, 10, 12, 14, 16, 20};
+  int depths[3] = {-1, -1, -1};
+  // lambda * row = 0.045 * 9 = 0.405: the hot request's seventh draft survives at 0.81.
+  const int total = dgpp::scheduled_verify_rows_batch(conf, 3, 7, avail, 9.0f, 0.045f, nullptr, totals.data(),
+                                                      static_cast<int>(totals.size()), depths);
+  // Seven rows are wanted and the family holds 6 and 8: the eighth row (a
+  // cold request's first, 0.20) loses 0.205 where the seventh gains 0.403.
+  require(total == 8, "the batch takes the total above when its last wanted row gains more than the filler loses");
+  require(depths[1] == 7 && depths[0] + depths[2] == 1 && depths[0] == 1,
+          "the confident request holds its block and the spare row goes to the lower request on a tie");
+  require(dgpp::scheduled_verify_depth_batch(conf, 3, 7, 9.0f, 0.045f) == 1,
+          "the one-depth rule verifies one draft of each (mean 0.457) and no more");
+}
+
+DGPP_TEST(verify_schedule_rows_by_request_respect_totals_and_drafts) {
+  const std::vector<float> hot(7, logit(0.97)), warm(7, logit(0.75));
+  const float* conf[] = {hot.data(), warm.data()};
+  const std::vector<int> totals{0, 1, 2, 3, 4, 5, 6, 8, 10, 12, 14};
+  int depths[2];
+  // A request that holds two drafts verifies no more than two.
+  const int held[] = {2, 7};
+  int total = dgpp::scheduled_verify_rows_batch(conf, 2, 7, held, 9.0f, 0.045f, nullptr, totals.data(),
+                                                static_cast<int>(totals.size()), depths);
+  require(depths[0] == 2, "a request verifies no more drafts than it holds");
+  // 0.75^3 = 0.42 > 0.405 > 0.75^4: the warm request wants three.
+  require(depths[1] == 3 && total == 5, "the warm request stops where its survival crosses the row's worth");
+  // Nothing worth a row: no rows.
+  const std::vector<float> cold(7, logit(0.10));
+  const float* none[] = {cold.data(), cold.data()};
+  const int all[] = {7, 7};
+  total = dgpp::scheduled_verify_rows_batch(none, 2, 7, all, 9.0f, 0.045f, nullptr, totals.data(),
+                                            static_cast<int>(totals.size()), depths);
+  require(total == 0 && depths[0] == 0 && depths[1] == 0, "a batch with no row worth its time verifies none");
+  // The result is always one of the totals and never past the drafts held.
+  for (int a = 0; a <= 7; ++a)
+    for (int b = 0; b <= 7; ++b) {
+      const int av[] = {a, b};
+      const int t = dgpp::scheduled_verify_rows_batch(conf, 2, 7, av, 9.0f, 0.01f, nullptr, totals.data(),
+                                                      static_cast<int>(totals.size()), depths);
+      require(std::find(totals.begin(), totals.end(), t) != totals.end() && t == depths[0] + depths[1] &&
+                  depths[0] <= a && depths[1] <= b,
+              "the rows sum to one of the totals within the drafts held");
+    }
+}
+
 DGPP_TEST(verify_schedule_degenerate_block) {
   const float lam = dgpp::verify_reservation_lambda(20.0f, 9.0f);
   require(dgpp::scheduled_verify_depth(nullptr, 0, 9.0f, lam) == 0,

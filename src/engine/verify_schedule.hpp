@@ -37,6 +37,7 @@
 //
 // Confidence is replicated across ranks and lambda is a scalar the caller keeps
 // identical on every rank, so all ranks derive the same k.
+#include <algorithm>
 #include <cmath>
 #include <vector>
 
@@ -134,6 +135,80 @@ inline int scheduled_verify_depth_batch(const float* const* conf_logit, int slot
       break;
   }
   return k;
+}
+
+// The batch's rows by request (a ragged batch: every request verifies its
+// own depth in the one pass). A candidate row (request s, draft i) is worth
+// its prefix survival S_i(s) and costs one row, so the Dinkelbach gain of a
+// row is S_i(s) - lambda * row whichever request holds it: the batch verifies
+// its rows of highest survival while they exceed lambda * row. Survival
+// falls along a request, so those rows are a prefix of each request's block.
+// The engine holds a graph for some totals of verify rows (`totals`,
+// ascending from 0): between the two totals around the wanted count the rule
+// takes the one of higher gain, and the rows it adds or drops are the ones
+// nearest the threshold.
+// conf_logit[s]: request s's block of logits. avail[s]: the drafts request s
+// holds. accept_scale: as the scalar rule's (null: 1). Writes depths[s] and
+// returns their sum, one of `totals`.
+inline int scheduled_verify_rows_batch(const float* const* conf_logit, int slots, int block, const int* avail,
+                                       float row_ms, float lambda_tok_per_ms, const double* accept_scale,
+                                       const int* totals, int total_count, int* depths) {
+  for (int s = 0; s < slots; ++s) depths[s] = 0;
+  if (block <= 0 || slots <= 0 || total_count <= 0) return 0;
+  const double threshold = static_cast<double>(lambda_tok_per_ms) * row_ms;
+  std::vector<double> survival(static_cast<size_t>(slots) * block, 0.0);
+  std::vector<int> width(static_cast<size_t>(slots), 0);
+  for (int s = 0; s < slots; ++s) {
+    width[static_cast<size_t>(s)] = std::min(block, std::max(0, avail[s]));
+    double running = 1.0;
+    for (int i = 0; i < width[static_cast<size_t>(s)]; ++i) {
+      running *= (accept_scale != nullptr ? accept_scale[s] : 1.0) /
+                 (1.0 + std::exp(-static_cast<double>(conf_logit[s][i])));
+      survival[static_cast<size_t>(s) * block + i] = running;
+    }
+  }
+  // The rows in the order the batch would take them: the highest survival
+  // among the requests' next drafts, the lower request on a tie.
+  const int most = totals[total_count - 1];
+  std::vector<int> owner;
+  std::vector<double> worth;
+  std::vector<int> next(static_cast<size_t>(slots), 0);
+  while (static_cast<int>(owner.size()) < most) {
+    int best = -1;
+    double best_s = 0.0;
+    for (int s = 0; s < slots; ++s) {
+      const int i = next[static_cast<size_t>(s)];
+      if (i >= width[static_cast<size_t>(s)]) continue;
+      const double v = survival[static_cast<size_t>(s) * block + i];
+      if (best < 0 || v > best_s) {
+        best = s;
+        best_s = v;
+      }
+    }
+    if (best < 0) break;
+    owner.push_back(best);
+    worth.push_back(best_s);
+    ++next[static_cast<size_t>(best)];
+  }
+  const int have = static_cast<int>(owner.size());
+  int wanted = 0;
+  while (wanted < have && worth[static_cast<size_t>(wanted)] > threshold) ++wanted;
+  int lo = 0, hi = -1;
+  for (int t = 0; t < total_count; ++t) {
+    if (totals[t] <= wanted) lo = totals[t];
+    else if (hi < 0 && totals[t] <= have) hi = totals[t];
+  }
+  int total = lo;
+  if (hi >= 0) {
+    // What the rows between the wanted count and the next total lose
+    // against what the rows between the total below and the wanted count gain.
+    double lose = 0.0, gain = 0.0;
+    for (int j = wanted; j < hi; ++j) lose += threshold - worth[static_cast<size_t>(j)];
+    for (int j = lo; j < wanted; ++j) gain += worth[static_cast<size_t>(j)] - threshold;
+    if (gain > lose) total = hi;
+  }
+  for (int j = 0; j < total; ++j) ++depths[owner[static_cast<size_t>(j)]];
+  return total;
 }
 
 // The depth options a scheduled step chooses among, in the order the engine

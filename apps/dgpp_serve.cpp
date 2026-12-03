@@ -268,6 +268,9 @@ struct ServeGraphEngine {
   // warm capture; throws for a family without a confidence head.
   virtual void configure_verify_schedule(bool on, float row_ms, float lambda, int min_depth, float base_ms,
                                          bool adapt, int max_options, int max_live) = 0;
+  // engine.mtp_schedule_per_request, behind configure_verify_schedule; throws
+  // for a family whose pass keeps equal rows a request.
+  virtual void configure_schedule_per_request(bool on) = 0;
   // The sampled requests' draft rule (engine.mtp_draft), before the warm capture.
   virtual void set_proposal_drafts(bool on) = 0;
   // engine.mtp_draft_temperature: the drawn drafts' temperature as a fraction of the request's.
@@ -297,6 +300,7 @@ struct ServeGraphEngineOf final : ServeGraphEngine {
                                  bool adapt, int max_options, int max_live) override {
     eng.configure_verify_schedule(on, row_ms, lambda, min_depth, base_ms, adapt, max_options, max_live);
   }
+  void configure_schedule_per_request(bool on) override { eng.configure_schedule_per_request(on); }
   void set_proposal_drafts(bool on) override { eng.set_proposal_drafts(on); }
   void set_proposal_temperature_scale(float scale) override { eng.set_proposal_temperature_scale(scale); }
   void set_block_verify(bool on) override { eng.set_block_verify(on); }
@@ -2243,6 +2247,7 @@ int main(int argc, char** argv) {
   int mtp_schedule_min_depth = 1;
   int mtp_schedule_options = 0;  // engine.mtp_schedule_options: at most this many scheduled depths (0: the budget's count)
   int mtp_schedule_max_live = 0;  // engine.mtp_schedule_max_live: past this many live requests a step verifies and drafts the minimum depth only (0: no limit)
+  bool mtp_schedule_per_request = false;  // engine.mtp_schedule_per_request: a batched pass verifies each request's own depth
   bool mtp_schedule_adapt = true;  // lambda follows the modeled throughput (floored at the configured lambda)
   double mtp_schedule_sampled_scale = 0.93;  // engine.mtp_schedule_sampled_scale
   std::string mtp_draft = "auto";  // engine.mtp_draft: auto | sampled | greedy
@@ -2396,6 +2401,7 @@ int main(int argc, char** argv) {
     mtp_schedule_min_depth = e.mtp_schedule_min_depth;
     mtp_schedule_options = e.mtp_schedule_options;
     mtp_schedule_max_live = e.mtp_schedule_max_live;
+    mtp_schedule_per_request = e.mtp_schedule_per_request;
     mtp_schedule_adapt = e.mtp_schedule_adapt;
     mtp_schedule_sampled_scale = e.mtp_schedule_sampled_scale;
     mtp_draft = e.mtp_draft;
@@ -2579,6 +2585,7 @@ int main(int argc, char** argv) {
     else if (a == "--mtp-schedule-min-depth") mtp_schedule_min_depth = std::stoi(next());
     else if (a == "--mtp-schedule-options") mtp_schedule_options = std::stoi(next());
     else if (a == "--mtp-schedule-max-live") mtp_schedule_max_live = std::stoi(next());
+    else if (a == "--mtp-schedule-per-request") mtp_schedule_per_request = true;
     else if (a == "--mtp-schedule-adapt") mtp_schedule_adapt = true;
     else if (a == "--mtp-schedule-fixed-lambda") mtp_schedule_adapt = false;
     else if (a == "--mtp-schedule-sampled-scale") mtp_schedule_sampled_scale = std::stod(next());
@@ -2996,6 +3003,7 @@ int main(int argc, char** argv) {
         ws.mtp_schedule_min_depth = mtp_schedule_min_depth;
         ws.mtp_schedule_options = mtp_schedule_options;
         ws.mtp_schedule_max_live = mtp_schedule_max_live;
+        ws.mtp_schedule_per_request = mtp_schedule_per_request;
         ws.mtp_schedule_adapt = mtp_schedule_adapt;
         ws.mtp_schedule_sampled_scale = mtp_schedule_sampled_scale;
         ws.mtp_draft = mtp_draft;
@@ -3126,6 +3134,7 @@ int main(int argc, char** argv) {
         mtp_schedule_min_depth = ws.mtp_schedule_min_depth;
         mtp_schedule_options = ws.mtp_schedule_options;
         mtp_schedule_max_live = ws.mtp_schedule_max_live;
+        mtp_schedule_per_request = ws.mtp_schedule_per_request;
         mtp_schedule_adapt = ws.mtp_schedule_adapt;
         mtp_schedule_sampled_scale = ws.mtp_schedule_sampled_scale;
         mtp_draft = ws.mtp_draft;
@@ -4444,6 +4453,7 @@ int main(int argc, char** argv) {
                                                     mtp_schedule_min_depth,
                                                     static_cast<float>(mtp_schedule_base_ms), mtp_schedule_adapt,
                                                     mtp_schedule_options, mtp_schedule_max_live);
+            if (mtp_schedule_per_request) graph_engine->configure_schedule_per_request(true);
           }
           // Record every graph variant now, on every rank at this same
           // point, so no capture pauses a live stream later. The warm-up

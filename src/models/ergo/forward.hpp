@@ -155,6 +155,9 @@ class ErgoModel : public SessionModel<ErgoModel> {
   }
   void snapshot_draft_state(int) {}
   void restore_draft_state(int) {}
+  // Every row's request and position come from the device tables, and a
+  // commit only advances the request's position (no rollback segment).
+  static constexpr bool kRaggedVerify = true;
   static constexpr bool kDraftChain = true;
   static constexpr bool kBatchedDraftChain = true;
   const uint16_t* draft_hidden_rows() const { return nullptr; }

@@ -40,12 +40,9 @@ project procedures and design guidance live in `docs/`.
     and 61. `engine.dflash_model` names it, and `ergo_forward_check
     --draft-dir` runs it. The four-node template names the draft and the
     scheduled verify depth (`engine.mtp_schedule`, 9.5 ms a row over a
-    46.3 ms base). On four nodes,
-    on a code prompt, the draft gives 38.3 tokens/s against 25.5 at one
-    live request, 44.3 against 35.7 at two and 54.3 against 50.8 at four,
-    with the plain decode's transcript. On a prompt the draft predicts less
-    well it gives 28.7 against 25.6 at one request and loses at two (35.3
-    against 35.9) and four (46.5 against 50.8). A rank keeps its quarter of
+    46.3 ms base). On four nodes the draft gives 38.3 tokens/s against 25.6
+    at one live request on a code prompt and 28.7 on a chat answer, with
+    the plain decode's transcript. A rank keeps its quarter of
     the tap projection's output rows, and the ranks fold their columns of
     the tap sums into whole rows behind the last tap: a pass is 2.1 to
     2.6 ms shorter at one request, a 1,024-token prefill chunk with the
@@ -76,6 +73,39 @@ project procedures and design guidance live in `docs/`.
     (`kernels/exl3_core.cuh`) so a second expert form can build on it, and
     the dense and grouped EXL3 launches take 2-bit and 5-bit matrices. The
     NVMe tier's family test covers Ergo.
+
+- **A batched draft pass verifies each request's own depth.** With
+  `engine.mtp_schedule_per_request` the batch takes the draft rows of
+  highest predicted survival across its requests, a confident request its
+  whole block beside one that verifies nothing, where the schedule took one
+  depth for the batch from the requests' mean survival. For block drafts
+  scheduled from depth 0 and greedy requests, in families whose pass can
+  hold different rows a request (Ergo and MiniMax declare `kRaggedVerify`),
+  on an engine with the greedy picker. `dgpp-serve` builds its engines with
+  the sampling picker, whose verdict takes equal rows a request, and
+  refuses the key for now.
+  - *Result.* Ergo on four nodes, four different prompts at four live
+    requests: 53.0 tokens/s against 46.5 plain, where one depth a batch
+    gave 46.7. Two prompts at two requests: 42.5 against 35.0 plain and
+    39.6. Every request's tokens equal plain decode's.
+  - *Why.* A verify row costs about what a plain row costs, so at four
+    requests it pays only above about one acceptance in two. Requests
+    differ pass by pass: in a traced pass one had seven proposals accepted
+    and three had none, and the batch verified three of each.
+  - *How.* A pass holds its requests' rows packed by request, and a graph
+    is captured for each total of verify rows a family uses (every count
+    to four, then 6, 8, 12, 16, 20 and 28). The host stages the rows'
+    request table
+    before each launch. The walk, the attention, the caches and the block
+    draft already took every row's request and position from device
+    tables. The feed gather, the positions and the greedy verdict take a
+    request's span (`glm_spec_gather_feed_spans`,
+    `glm_spec_positions_spans`, `spans` in `device_pick_verdict_batched`).
+  - *Tools.* `ergo_forward_check --schedule-per-request`, `--more-ids` for
+    a real prompt per request (a request used to read the first prompt with
+    its body rotated, which is not text: the confidence head misjudges it),
+    and `--draft-trace`, `--draft-trace-full` and `--draft-trace-sweep`,
+    which print each pass's confidence, depth and committed tokens.
 
 - **Short prefill folds lose no packets, and a short Ergo prefill is 27 %
   faster.** A prefill of up to 144 tokens folds rows that fit two latency

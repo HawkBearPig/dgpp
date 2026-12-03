@@ -26,6 +26,8 @@
 //                                           follows the draft's confidence (engine.mtp_schedule)
 //                      [--schedule-row-ms X] [--schedule-base-ms X] [--schedule-lambda X]
 //                      [--schedule-min-depth N] [--schedule-fixed]  its constants
+//                      [--schedule-per-request]  engine.mtp_schedule_per_request: a batch verifies
+//                                           each request's own depth
 //                                           (engine.mtp_schedule_*; --schedule-fixed: adapt off)
 //                      [--bulk-slots N] [--bulk-inflight N] [--bulk-pace-gbps X] [--bulk-slot-tokens N]
 //                                           the bus's bulk geometry for the prefill folds: slots a
@@ -39,6 +41,14 @@
 //                                           (default write, as dgpp-serve)
 //                      [--lanes N]          the bus on the first N of the site's lane devices
 //                      [--bulk-slot-tokens N]  the bus's bulk slot sized to N tokens' route rows
+//                      [--more-ids FILE[,FILE...]]  with --requests: request 1, 2, ... read these
+//                                           prompts (without one a request reads the first
+//                                           prompt with its body rotated, which is not text)
+//                      [--draft-trace | --draft-trace-full]  with --mtp-schedule: a line a request a
+//                                           pass (the proposals' confidence logits, the depth
+//                                           chosen, the tokens committed); -full verifies the
+//                                           whole block every pass, -sweep holds each depth
+//                                           from 0 to the block for ten passes
 //                      [--fold-bench KIB[,KIB...]] [--fold-iters N] [--fold-eager]
 //                                           no model: the world forms and every rank runs the
 //                                           same loop of stream-ordered folds at each payload
@@ -125,6 +135,9 @@ int main(int argc, char** argv) {
   int bulk_inflight = 0;     // 0: the bus's own window of stripes in flight a lane
   int fold_iters = 2000, lanes = 0;
   bool fold_eager = false;  // the fold bench on the host-driven reducer (a short prefill's folds)
+  bool schedule_per_request = false;  // engine.mtp_schedule_per_request
+  int draft_trace = 0;      // 1: a line a request a pass (confidence, depth, committed); 2: and the whole block verified
+  std::vector<std::vector<int64_t>> more_ids;  // --more-ids: request r > 0 reads more_ids[r - 1] where one is given
   auto next = [&](int& i) -> std::string {
     if (i + 1 >= argc) throw std::runtime_error("missing value after " + std::string(argv[i]));
     return argv[++i];
@@ -181,6 +194,25 @@ int main(int argc, char** argv) {
       }
       else if (a == "--fold-iters") fold_iters = std::stoi(next(i));
       else if (a == "--fold-eager") fold_eager = true;
+      else if (a == "--more-ids") {
+        // A prompt of its own for request 1, 2, ...: FILE[,FILE...]
+        std::stringstream files(next(i));
+        std::string file;
+        while (std::getline(files, file, ',')) {
+          std::ifstream in(file);
+          if (!in) throw std::runtime_error("--more-ids: cannot read " + file);
+          std::vector<int64_t> v;
+          std::string item;
+          while (std::getline(in, item, ','))
+            if (!item.empty() && item != "\n") v.push_back(std::stoll(item));
+          if (v.empty()) throw std::runtime_error("--more-ids: no ids in " + file);
+          more_ids.push_back(std::move(v));
+        }
+      }
+      else if (a == "--schedule-per-request") schedule_per_request = true;
+      else if (a == "--draft-trace") draft_trace = 1;
+      else if (a == "--draft-trace-full") draft_trace = 2;
+      else if (a == "--draft-trace-sweep") draft_trace = 3;
       else if (a == "--lanes") lanes = std::stoi(next(i));
       else if (a == "--image-dir") image_dir = next(i);
       else if (a == "--draft-dir") draft_dir = next(i);
@@ -385,7 +417,23 @@ int main(int argc, char** argv) {
                                                  : dgpp::verify_reservation_lambda(schedule_base_ms, schedule_row_ms);
         eng.configure_verify_schedule(true, schedule_row_ms, lambda, schedule_min_depth, schedule_base_ms,
                                       schedule_adapt);
+        if (schedule_per_request) eng.configure_schedule_per_request(true);
       }
+      // The draft trace: what the schedule saw and chose for each request of
+      // the pass being issued, printed beside what the pass committed.
+      struct DraftTraceRow {
+        int req, k;
+        std::vector<float> conf;
+      };
+      std::vector<DraftTraceRow> trace_rows;
+      int trace_pass = 0;  // the pass being issued
+      if (draft_trace != 0 && schedule)
+        eng.set_verify_depth_hook([&trace_rows, &trace_pass, draft_trace](int req, int k, const float* conf, int depth) {
+          // The sweep holds each depth for ten passes, 0 to the block.
+          const int forced = draft_trace == 2 ? depth : draft_trace == 3 ? (trace_pass / 10) % (depth + 1) : k;
+          trace_rows.push_back({req, forced, std::vector<float>(conf, conf + depth)});
+          return forced;
+        });
       for (const int live_count : request_counts) {
         std::vector<std::vector<int64_t>> gen(static_cast<size_t>(live_count));
         std::vector<int> live;
@@ -395,22 +443,31 @@ int main(int argc, char** argv) {
           // so the live requests are different texts that route to
           // different experts (the head and the last six tokens stay).
           std::vector<int64_t> prompt(ids);
-          if (r > 0 && T > 16) std::rotate(prompt.begin() + 2, prompt.begin() + 2 + (r * 13) % (T - 8), prompt.end() - 6);
+          if (r > 0 && static_cast<size_t>(r) <= more_ids.size()) prompt = more_ids[static_cast<size_t>(r) - 1];
+          else if (r > 0 && T > 16) std::rotate(prompt.begin() + 2, prompt.begin() + 2 + (r * 13) % (T - 8), prompt.end() - 6);
           const auto p0 = std::chrono::steady_clock::now();
           gen[static_cast<size_t>(r)].push_back(eng.prefill(r, prompt));
           prefill_ms += ms(p0, std::chrono::steady_clock::now());
-          eng.reserve(r, static_cast<int64_t>(T) + (static_cast<int64_t>(graph_steps) + 1) * pass_tokens + 1);
+          eng.reserve(r, static_cast<int64_t>(prompt.size()) + (static_cast<int64_t>(graph_steps) + 1) * pass_tokens + 1);
           live.push_back(r);
         }
         std::vector<double> step_ms;
         std::vector<int> step_tokens;  // every request's tokens a pass
         for (int s = 0; s < graph_steps; ++s) {
+          trace_pass = s;
           const auto a = std::chrono::steady_clock::now();
           const std::vector<std::vector<int32_t>> t = eng.step_batch(live);
           step_ms.push_back(ms(a, std::chrono::steady_clock::now()));
           int committed = 0;
           for (const auto& row : t) committed += static_cast<int>(row.size());
           step_tokens.push_back(committed);
+          for (const DraftTraceRow& row : trace_rows) {
+            std::printf("dtrace live %d pass %d req %d k %d committed %zu ms %.2f conf", live_count, s, row.req, row.k,
+                        t[static_cast<size_t>(row.req)].size(), step_ms.back());
+            for (const float c : row.conf) std::printf(" %.3f", c);
+            std::printf("\n");
+          }
+          trace_rows.clear();
           for (int r = 0; r < live_count; ++r)
             for (const int32_t x : t[static_cast<size_t>(r)]) gen[static_cast<size_t>(r)].push_back(x);
         }

@@ -99,6 +99,14 @@ void glm_publish_f32(const float* src, float* pinned_dst, int count,
 // feed_rows rows per slot reads them compacted — out[q * rows_per_request
 // + t] = feeds[q * feed_rows + t] for q < requests, t < rows_per_request —
 // so the walk's rows stay contiguous per request.
+// The ragged batch (a request's own row count in a pass): row i belongs to
+// request ids[i] and is that request's row i - spans[2 * ids[i]]. The gather
+// reads that row of the request's feed, the positions run on from the
+// request's session position. ids and spans are the walk's device tables.
+void glm_spec_gather_feed_spans(const int64_t* feeds, int rows, int feed_rows, const int32_t* ids,
+                                const int32_t* spans, int64_t* out, cudaStream_t stream);
+void glm_spec_positions_spans(const int64_t* session_pos, const int32_t* ids, const int32_t* spans, int rows,
+                              int64_t max_context, int64_t* step_pos, cudaStream_t stream);
 void glm_spec_gather_feed(const int64_t* feeds, int requests, int feed_rows, int rows_per_request,
                           int64_t* out, cudaStream_t stream, const int32_t* request_map = nullptr);
 

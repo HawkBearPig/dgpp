@@ -605,6 +605,8 @@ std::string encode_journal_settings(const WorldSettings& s) {
   if (s.mtp_schedule_options > 0) out += std::format(",\"msopt\":{}", s.mtp_schedule_options);
   // The live-request limit (2026-11-15): absent when 0, like the cap above.
   if (s.mtp_schedule_max_live > 0) out += std::format(",\"msml\":{}", s.mtp_schedule_max_live);
+  // The per-request verify depth: absent when off, like the two above.
+  if (s.mtp_schedule_per_request) out += ",\"mspr\":1";
   out += ",\"mdr\":";
   append_json_string(&out, s.mtp_draft);
   out += std::format(",\"mdt\":{:.17g}", s.mtp_draft_temperature);
@@ -975,6 +977,8 @@ JournalRecord decode_journal_line(std::string_view line) {
       else s.mtp_schedule_options = 0;
       if (const dgpp::minijson::Value* msml = v.find("msml")) s.mtp_schedule_max_live = static_cast<int>(msml->as_int());
       else s.mtp_schedule_max_live = 0;
+      if (const dgpp::minijson::Value* mspr = v.find("mspr")) s.mtp_schedule_per_request = mspr->as_int() != 0;
+      else s.mtp_schedule_per_request = false;
       // Records before the adaptive lambda (2026-09-14, later) carry no msad: fixed.
       if (const dgpp::minijson::Value* msad = v.find("msad")) s.mtp_schedule_adapt = msad->as_int() != 0;
       else s.mtp_schedule_adapt = false;

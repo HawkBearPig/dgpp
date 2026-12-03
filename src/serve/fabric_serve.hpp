@@ -203,6 +203,7 @@ struct WorldSettings {
   int mtp_schedule_options = 0;
   int mtp_schedule_max_live = 0;
   bool mtp_schedule_adapt = true;
+  bool mtp_schedule_per_request = false;  // engine.mtp_schedule_per_request
   double mtp_schedule_sampled_scale = 0.93;  // engine.mtp_schedule_sampled_scale
   std::string mtp_draft = "auto";  // engine.mtp_draft: every rank resolves the same rule
   double mtp_draft_temperature = 1.0;  // engine.mtp_draft_temperature: every rank draws the same chain

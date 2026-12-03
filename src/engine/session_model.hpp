@@ -103,6 +103,11 @@ class SessionModel : public PrefillReporting {
   // No confidence head unless the family says otherwise (the graph engine
   // schedules the verify depth only for a family that shadows this).
   static constexpr bool kVerifyConfidence = false;
+  // A batched pass may hold a different number of rows for each request
+  // (session_graph_capture_batch_rows) only in a family that says so: its
+  // walk takes every row's request and position from the device tables and
+  // its commit has no rollback segment.
+  static constexpr bool kRaggedVerify = false;
   struct Outputs : DecodeOutputs {
     std::vector<std::vector<uint16_t>> layer_states;  // per layer, when captured
     // A test's bisection inside the first GDN layer (Qwen35Model's
@@ -374,6 +379,15 @@ class SessionModel : public PrefillReporting {
   void session_graph_capture_batch(int rows_per_request, int requests = 0, int feed_rows = 0);
   void session_graph_capture_batch_inputs(int rows_per_request, int requests = 0, int feed_rows = 0);
   void session_graph_stage_batch();
+  // The ragged batch: `rows` rows in all, each request's own count staged
+  // before every replay (session_graph_stage_batch_rows) and read as a
+  // prefix of its `feed_rows`-row feed. Its verdict takes the device spans.
+  // For a family with no rollback segments: a commit then only advances
+  // the request's position.
+  void session_graph_capture_batch_rows(int rows, int requests, int feed_rows);
+  void session_graph_use_batch_rows_contract(int rows, int requests, int feed_rows);
+  void session_graph_stage_batch_rows(const int* rows_of, int requests);
+  const int32_t* device_request_spans() const { return d_req_spans_; }
   // Capture-time source: a pinned map owned by the graph family/parity.
   void session_graph_batch_map_source(const int32_t* source) { graph_batch_map_source_ = source; }
   const int32_t* device_batch_map() const { return d_batch_map_; }
@@ -1880,6 +1894,63 @@ void SessionModel<D>::session_graph_stage_batch() {
     h_req_spans_[2 * q + 1] = graph_rows_per_request_;
     for (int r = 0; r < graph_rows_per_request_; ++r) h_req_ids_[q * graph_rows_per_request_ + r] = q;
   }
+}
+
+template <class D>
+void SessionModel<D>::session_graph_use_batch_rows_contract(int rows, int requests, int feed_rows) {
+  if (requests < 1 || requests > max_requests_ || feed_rows < 1 || feed_rows > kSpecRows || rows < requests ||
+      rows > requests * feed_rows || rows > max_decode_rows_ || rows > max_tokens_)
+    throw std::invalid_argument("session_graph_use_batch_rows_contract: invalid ragged batch shape");
+  graph_device_positions_ = true;
+  graph_device_tokens_ = true;
+  graph_has_draft_ = mtp_;
+  graph_batch_requests_ = requests;
+  graph_rows_per_request_ = feed_rows;  // the most rows a request holds
+  graph_feed_rows_ = 0;
+  decode_rows_ = rows;
+  if (mtp_) draft_rows_ = decode_rows_;
+}
+
+template <class D>
+void SessionModel<D>::session_graph_stage_batch_rows(const int* rows_of, int requests) {
+  if (rows_of == nullptr || requests != graph_batch_requests_)
+    throw std::logic_error("session_graph_stage_batch_rows: not the captured batch");
+  int row = 0;
+  for (int q = 0; q < requests; ++q) {
+    if (rows_of[q] < 1 || rows_of[q] > graph_rows_per_request_ || row + rows_of[q] > decode_rows_)
+      throw std::invalid_argument("session_graph_stage_batch_rows: a request's rows are outside the batch");
+    h_req_spans_[2 * q] = row;
+    h_req_spans_[2 * q + 1] = rows_of[q];
+    for (int r = 0; r < rows_of[q]; ++r) h_req_ids_[row++] = q;
+  }
+  if (row != decode_rows_)
+    throw std::invalid_argument("session_graph_stage_batch_rows: the requests' rows do not sum to the batch");
+}
+
+template <class D>
+void SessionModel<D>::session_graph_capture_batch_rows(int rows, int requests, int feed_rows) {
+  session_graph_use_batch_rows_contract(rows, requests, feed_rows);
+  if (std::none_of(session_pos_.begin(), session_pos_.end(), [](int64_t p) { return p > 0; }))
+    throw std::logic_error("session_graph_capture_batch_rows: capture needs one open request");
+  {
+    const auto segments = derived().spec_segments(0, 0);
+    if (segments.count != 0 || segments.replay_dst != nullptr)
+      throw std::logic_error("session_graph_capture_batch_rows: a family with rollback segments keeps equal rows a request");
+  }
+  graph_has_draft_ = false;
+  GraphBatchMapping<SessionModel<D>>::inputs_rows(*this, requests, rows, feed_rows);
+  const std::vector<int64_t> shape(static_cast<size_t>(rows), 0);
+  RowRun run;
+  run.req = 0;
+  run.ids = shape.data();
+  run.T = rows;
+  run.pos0 = 0;
+  run.decode = true;
+  run.all_rows = true;
+  run.capture = true;
+  run.batch_requests = requests;
+  run.snapshots = true;
+  (void)derived().run_rows(run);
 }
 
 template <class D>

@@ -1311,6 +1311,10 @@ class DevicePicker {
     int rows_per_request = 0;
     const int64_t* positions = nullptr;
     int position_stride = 0;
+    // A ragged batch (greedy verdicts only): the device spans, request q's
+    // rows at [spans[2 q], + spans[2 q + 1]). rows_per_request is then the
+    // most rows a request may hold and positions is indexed by row.
+    const int32_t* spans = nullptr;
     const PickVerdict* row_select = nullptr;
     int source_row_stride = 0;
     // The SAMPLING pick (a picker built with sampling_candidates > 0): the
@@ -1375,7 +1379,7 @@ class DevicePicker {
     device_pick_verdict_batched(
         table_, in.rows, world_, rank_, in.fed, in.positions, in.requests,
         rows_per_request(in), position_stride(in), verdict_slot(in.slot),
-        device_verdict_slot(in.slot), carry_, stream);
+        device_verdict_slot(in.slot), carry_, stream, in.spans);
   }
 
   // EAGER: the same three with the eager collective between (the draft
@@ -1410,7 +1414,7 @@ class DevicePicker {
       device_pick_verdict_batched(
           table_, in.rows, world_, rank_, in.fed, in.positions, in.requests,
           rows_per_request(in), position_stride(in), verdict_slot(in.slot),
-          device_verdict_slot(in.slot), carry_, stream);
+          device_verdict_slot(in.slot), carry_, stream, in.spans);
     DGPP_CUDA_OK(cudaStreamSynchronize(stream));
     return verdict(in.slot);
   }
@@ -1508,9 +1512,10 @@ class DevicePicker {
       throw std::invalid_argument("device pick: vocab slice");
     if (in.requests < 1 || in.requests > kPickMaxRequests ||
         rows_per_request(in) < 1 ||
-        in.requests * rows_per_request(in) != in.rows)
+        (in.spans == nullptr ? in.requests * rows_per_request(in) != in.rows
+                             : in.rows < in.requests || in.rows > in.requests * rows_per_request(in)))
       throw std::invalid_argument("device pick: request shape");
-    if (in.positions != nullptr &&
+    if (in.spans == nullptr && in.positions != nullptr &&
         position_stride(in) < rows_per_request(in))
       throw std::invalid_argument("device pick: position stride");
     if (in.row_select != nullptr &&

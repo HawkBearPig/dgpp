@@ -102,6 +102,9 @@ class MinimaxModel : public SessionModel<MinimaxModel> {
   void snapshot_draft_state(int) {}
   void restore_draft_state(int) {}
   static constexpr bool kDraftChain = true;
+  // Every row's request and position come from the device tables, and a
+  // commit only advances the request's position (no rollback segment).
+  static constexpr bool kRaggedVerify = true;
   static constexpr bool kBatchedDraftChain = true;
   const uint16_t* draft_hidden_rows() const { return nullptr; }
   void snapshot_chain_state(int) {}

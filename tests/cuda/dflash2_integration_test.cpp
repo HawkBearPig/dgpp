@@ -115,7 +115,7 @@ void check_prefix(Factory make) {
 
 template <class Model, class Factory>
 auto check_graph(Factory make, uint16_t port, bool sampled = false, bool screened = false,
-                 std::vector<std::vector<uint8_t>>* states = nullptr, int slots = 2) {
+                 std::vector<std::vector<uint8_t>>* states = nullptr, int slots = 2, bool per_request = false) {
   constexpr int world = 2;
   std::vector<std::unique_ptr<dgpp::net::CollectiveBus>> buses;
   for (int rank = 0; rank < world; ++rank) {
@@ -166,6 +166,11 @@ auto check_graph(Factory make, uint16_t port, bool sampled = false, bool screene
         // A block drafter's schedule may verify no draft at all: the
         // pending token alone, then the next block.
         engine.configure_verify_schedule(true, 8.f, 0.045f, 0, 28.f, false, 3);
+        // By request: each request of a batched pass verifies the depth the
+        // hook gives it (the hook turns once a request, so a pass of four
+        // holds 0, 1, 4 and 7 drafts), where the one-depth batch takes the
+        // deepest of them.
+        if (per_request) engine.configure_schedule_per_request(true);
         int tick = 0;
         engine.set_verify_depth_hook([&](int, int, const float*, int) {
           const int depths[] = {0, 1, 4, 7};
@@ -486,6 +491,23 @@ DGPP_TEST(minimax_dspark_four_slot_graph_tp) {
   // Capture and replay 32/24/16/8-row verification batches. The published
   // FC shape previously introduced cuBLAS memset nodes at 24 rows.
   check_graph<dgpp::MinimaxModel>(minimax_factory(true, 4), 29978, false, false, nullptr, 4);
+}
+DGPP_TEST(minimax_dspark_four_slot_graph_by_request_tp) {
+  // The same four requests with one verify depth a pass and with a depth a
+  // request: a request commits the same tokens either way, whatever its
+  // neighbours verify. The live set shrinks from the front, so the ragged
+  // passes also run beside a closed slot.
+  const auto one_depth = check_graph<dgpp::MinimaxModel>(minimax_factory(true, 4), 29978, false, false, nullptr, 4);
+  const auto by_request =
+      check_graph<dgpp::MinimaxModel>(minimax_factory(true, 4), 29978, false, false, nullptr, 4, /*per_request=*/true);
+  require(one_depth.size() == by_request.size(), "the two runs decoded different request counts");
+  for (size_t req = 0; req < one_depth.size(); ++req) {
+    const size_t n = std::min(one_depth[req].size(), by_request[req].size());
+    require(n >= 5, "a request committed too few tokens to compare");
+    require(std::equal(one_depth[req].begin(), one_depth[req].begin() + static_cast<std::ptrdiff_t>(n),
+                       by_request[req].begin()),
+            "a request's tokens differ between one depth a pass and a depth a request");
+  }
 }
 DGPP_TEST(minimax_dspark_four_slot_sampled_graph_tp) {
   check_graph<dgpp::MinimaxModel>(minimax_factory(true, 4), 29978, true, false, nullptr, 4);

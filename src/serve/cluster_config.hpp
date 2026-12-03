@@ -346,6 +346,10 @@ struct ClusterConfig {
     int mtp_schedule_options = 0;  // at most this many scheduled depths (0: as many as the graph-variant budget holds)
     int mtp_schedule_max_live = 0;  // past this many live requests a step verifies and drafts the minimum depth only (0: no limit)
     bool mtp_schedule_adapt = true;  // lambda follows the modeled throughput, floored at mtp_schedule_lambda
+    // A batched pass verifies each request's own depth, where it otherwise
+    // takes one depth for the batch. Block drafters scheduled from depth 0,
+    // in a family whose pass may hold different rows a request.
+    bool mtp_schedule_per_request = false;
     // A sampled request's acceptance per position as a fraction of the
     // confidence head's, when its drafts are the draft's argmax
     // (mtp_draft greedy); 0: sampled requests verify the whole block.

@@ -369,6 +369,32 @@ __global__ void gather_feed_kernel(const int64_t* __restrict__ feeds, int reques
   }
 }
 
+// The ragged batch's rows: row i is row i - first of request ids[i], where
+// spans[2 q] is request q's first row. A request's rows are a prefix of its
+// feed, and its positions run on from its session position.
+__global__ void gather_feed_spans_kernel(const int64_t* __restrict__ feeds, int rows, int feed_rows,
+                                         const int32_t* __restrict__ ids, const int32_t* __restrict__ spans,
+                                         int64_t* __restrict__ out) {
+  dgpp_pdl_wait();
+  for (int i = static_cast<int>(threadIdx.x); i < rows; i += static_cast<int>(blockDim.x)) {
+    const int q = ids[i];
+    const int t = q >= 0 ? i - spans[2 * q] : -1;
+    out[i] = t >= 0 && t < feed_rows ? feeds[q * feed_rows + t] : 0;
+  }
+}
+
+__global__ void spec_positions_spans_kernel(const int64_t* __restrict__ session_pos, const int32_t* __restrict__ ids,
+                                            const int32_t* __restrict__ spans, int rows, int64_t max_context,
+                                            int64_t* __restrict__ step_pos) {
+  dgpp_pdl_wait();
+  const int r = threadIdx.x + blockIdx.x * blockDim.x;
+  if (r >= rows) return;
+  const int q = ids[r];
+  const int64_t base = q >= 0 ? session_pos[q] : 0;
+  const int64_t p = base + (q >= 0 ? r - spans[2 * q] : 0);
+  step_pos[r] = base > 0 && p < max_context ? p : -1;
+}
+
 __global__ void upload_words_kernel(const uint32_t* __restrict__ src,
                                     uint32_t* __restrict__ dst, size_t count) {
   dgpp_pdl_wait();
@@ -419,6 +445,25 @@ void glm_spec_gather_feed(const int64_t* feeds, int requests, int feed_rows, int
     throw std::invalid_argument("glm_spec_gather_feed: null argument/shape");
   gather_feed_kernel<<<1, 256, 0, stream>>>(feeds, requests, feed_rows, rows_per_request, out,
                                             request_map);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+
+void glm_spec_gather_feed_spans(const int64_t* feeds, int rows, int feed_rows, const int32_t* ids,
+                                const int32_t* spans, int64_t* out, cudaStream_t stream) {
+  if (feeds == nullptr || ids == nullptr || spans == nullptr || out == nullptr || rows < 1 || rows > 1024 ||
+      feed_rows < 1)
+    throw std::invalid_argument("glm_spec_gather_feed_spans: null argument/shape");
+  gather_feed_spans_kernel<<<1, 256, 0, stream>>>(feeds, rows, feed_rows, ids, spans, out);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+
+void glm_spec_positions_spans(const int64_t* session_pos, const int32_t* ids, const int32_t* spans, int rows,
+                              int64_t max_context, int64_t* step_pos, cudaStream_t stream) {
+  if (session_pos == nullptr || ids == nullptr || spans == nullptr || step_pos == nullptr)
+    throw std::invalid_argument("glm_spec_positions_spans: null argument");
+  if (rows < 1 || rows > kPickMaxRows) throw std::invalid_argument("glm_spec_positions_spans: row shape");
+  if (max_context < 1) throw std::invalid_argument("glm_spec_positions_spans: context ceiling");
+  spec_positions_spans_kernel<<<1, kPickMaxRows, 0, stream>>>(session_pos, ids, spans, rows, max_context, step_pos);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 

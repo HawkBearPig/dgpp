@@ -36,6 +36,20 @@ struct GraphBatchMapping {
                                core.max_context_, core.d_step_pos_, core.stream_);
   }
 
+  // The ragged batch: `rows` rows in all. The host stages the pinned request
+  // ids and spans before every replay (a request's rows are contiguous and
+  // read a prefix of its feed), and the tokens and positions follow them.
+  static void inputs_rows(Core& core, int requests, int rows, int feed_rows) {
+    auto* feeds = core.d_tokens_ + core.max_decode_rows();
+    glm_upload_i32(core.h_req_ids_, core.d_req_ids_, rows, core.stream_);
+    glm_upload_i32(core.h_req_spans_, core.d_req_spans_, 2 * requests, core.stream_);
+    glm_spec_gather_feed_spans(feeds, rows, feed_rows, core.d_req_ids_, core.d_req_spans_, core.d_tokens_,
+                               core.stream_);
+    core.step_tokens_ = core.d_tokens_;
+    glm_spec_positions_spans(core.d_session_pos_, core.d_req_ids_, core.d_req_spans_, rows, core.max_context_,
+                             core.d_step_pos_, core.stream_);
+  }
+
   static void commit(Core& core, const PickVerdict* verdicts, int requests, int rows) {
     for (int q = 0; q < requests; ++q) {
       const int row0 = q * rows;
