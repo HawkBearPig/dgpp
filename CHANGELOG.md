@@ -67,26 +67,39 @@ project procedures and design guidance live in `docs/`.
     the dense and grouped EXL3 launches take 2-bit and 5-bit matrices. The
     NVMe tier's family test covers Ergo.
 
-- **Prefill-class folds, 12 % faster on Ergo.** Three changes to the bus's
-  bulk machine, for every family that folds through it:
+- **Prefill-class folds, 18 % faster on Ergo.** The bus's bulk machine
+  overlaps a segment's staging, its wire time and its fold, for every
+  family that folds through it:
+  - *Staging.* The kernel stages and releases the outbound stripes in
+    groups (two a peer, then twice as many each time). The engine posts a
+    group while the grid stages the next, so the wire starts 35 us into a
+    segment and not after all of the staging.
+  - *Pace.* All of a rank's lanes post on one pace tick. Stripes posted
+    together leave the port interleaved, each queue pair at its share. With
+    a clock a lane, a queue pair that posted alone sent at the port's whole
+    rate: 133 to 447 sequence errors a prefill against 31 to 55.
+  - *Fold.* While block 0 claims arrivals, the other blocks fold each
+    stripe as soon as it is whole. The proof follows the last arrival by
+    9 us, where the fold took 90 us. The blocks read the published records
+    with volatile loads: a plain load can return the line as it stood
+    before another block's store.
   - *Claims.* A claim round takes every stripe that has arrived. A round
     used to take one, at a block barrier and a chain of system loads each.
   - *Segments.* The serving bus runs 32 bulk slots a lane, so a segment is
-    64 stripes and the kernel's grid barriers and the wait for the first
-    stripe are paid a quarter as often.
+    64 stripes and its fixed costs are paid a quarter as often.
   - *Grid.* The bulk kernel runs on 32 blocks. Its staging and fold are
     copies through pinned memory and run a quarter faster than on 16.
   - *Lost packets.* The queue pairs' acknowledgement timeout is 2.1 ms
     (it was 67 ms). The fabric has no flow control and drops packets under
     three senders. A lost last packet of a message waits for the timeout:
-    a prefill with 16 of them took 2.51 s, and now takes 2.34 s.
+    a prefill with 16 of them took 2.51 s where 2.33 s was normal.
   - *Window.* The engine keeps a queue pair's in-flight window at a
     segment's share or more. A smaller window could never complete a
     segment, since a stripe's credit returns at its segment's end.
-  - *Result.* A 1,024-token Ergo prefill chunk takes 2.32 s against 2.61 s,
-    with the same tokens after it, and its run-to-run spread fell from
-    about 200 ms to a few. The bus logs a segment's phases when it stops
-    (staging, arrivals, consume, acks).
+  - *Result.* A 1,024-token Ergo prefill chunk takes 2.14 s against 2.61 s
+    (2.21 s with the draft, and 4.22 s for 2,048 tokens), with the same
+    tokens after it. Decode is unchanged. The bus logs a segment's phases
+    when it stops (staging, arrivals, consume, acks).
 
 - **A third latency transport, `engine.collective_transport: "flag"`.** It
   keeps the write transport's chunked row, staging and per-chunk proof and

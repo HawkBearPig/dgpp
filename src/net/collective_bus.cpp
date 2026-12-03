@@ -234,7 +234,8 @@ struct CollectiveBus::Impl {
     uint64_t write_posts = 0;  // the one-sided transport's row WRITEs (signal cadence)
     // Bulk pacing: the earliest time the next bulk stripe may post on
     // this lane (BusOptions::bulk_pace_gbps).
-    Clock::time_point bulk_next_post{};
+    // The pace tick this lane last posted a bulk stripe in (bulk_tick_id).
+    uint64_t bulk_tick_posted = 0;
     bool failed = false;
     Clock::time_point last_progress;
     BusLaneStats stats{};
@@ -544,6 +545,14 @@ struct CollectiveBus::Impl {
                 stage_pitch()) +
            peer * static_cast<size_t>(bulk_seg_bytes());
   }
+  // The bulk pace clock: one tick for all of this rank's lanes. A tick opens
+  // when the previous one's wire time has passed and a lane has a stripe to
+  // post, and every lane may post one stripe in it. Stripes posted together
+  // leave the port interleaved, each queue pair at its share of the port.
+  // A queue pair that posts alone sends its stripe at the port's whole rate,
+  // and three of those meeting at one receiver overflow the switch.
+  Clock::time_point bulk_tick_next{}, bulk_tick_start{};
+  uint64_t bulk_tick_id = 0;
   uint64_t* bulk_staged_counters() const {
     return reinterpret_cast<uint64_t*>(
         bulk_arena_row(peer_ranks.size()));
@@ -1241,6 +1250,14 @@ struct CollectiveBus::Impl {
             ? std::min(std::max(static_cast<size_t>(opt.bulk_inflight_per_lane), segment_share),
                        static_cast<size_t>(opt.bulk_slots))
             : static_cast<size_t>(opt.bulk_slots);
+    // A stripe's wire time at the pace, and how long after a tick opens a
+    // lane may still post in it (a lane whose stripe or credit lands a
+    // moment after the others still leaves with them).
+    const auto pace_wire = std::chrono::nanoseconds(
+        opt.bulk_pace_gbps > 0
+            ? static_cast<int64_t>(static_cast<double>(req.bulk_stripe_bytes) * 8.0 / opt.bulk_pace_gbps)
+            : 0);
+    const auto pace_grace = pace_wire / 4;
     for (size_t pi = 0; pi < n_peers; ++pi) {
       const size_t p = (rotate + pi) % n_peers;
       const uint32_t n_out =
@@ -1255,7 +1272,20 @@ struct CollectiveBus::Impl {
         for (const SendSlot& ss_live : lane.send[1]) live += ss_live.in_flight ? 1 : 0;
         if (live >= inflight_cap) break;  // window full; retry
         const Clock::time_point now = Clock::now();
-        if (opt.bulk_pace_gbps > 0 && now < lane.bulk_next_post) break;  // paced
+        if (opt.bulk_pace_gbps > 0) {
+          // A lane that has posted in the current tick, or that comes after
+          // the tick has closed to late lanes, waits for the next tick and
+          // opens it.
+          const bool posted_this_tick = bulk_tick_id != 0 && lane.bulk_tick_posted == bulk_tick_id;
+          const bool tick_closed = bulk_tick_id == 0 || now >= bulk_tick_start + pace_grace;
+          if (posted_this_tick || tick_closed) {
+            if (now < bulk_tick_next) break;  // paced
+            ++bulk_tick_id;
+            bulk_tick_start = now;
+            bulk_tick_next = now + pace_wire;
+          }
+          lane.bulk_tick_posted = bulk_tick_id;
+        }
         const uint32_t sub_base =
             bulk.phase == 0 ? bulk.plan.out_base[p] : bulk.plan.my_base;
         const uint32_t gs = bulk.plan.seg_first + sub_base + k;
@@ -1294,15 +1324,6 @@ struct CollectiveBus::Impl {
         ss.owner_stripe = static_cast<size_t>(p);
         ++lane.in_flight_count;
         lane.last_progress = now;  // a post is progress (idle-gap arming)
-        if (opt.bulk_pace_gbps > 0) {
-          // Space this lane's next post by the stripe's wire time at the
-          // pace, measured from the later of now and the previous slot.
-          const auto wire_time = std::chrono::nanoseconds(static_cast<int64_t>(
-              static_cast<double>(len) * 8.0 / opt.bulk_pace_gbps));
-          const Clock::time_point from =
-              lane.bulk_next_post > now ? lane.bulk_next_post : now;
-          lane.bulk_next_post = from + wire_time;
-        }
         lane.cursor[1] = (slot + 1) % static_cast<uint32_t>(opt.bulk_slots);
         ++lane.stats.posts;
         lane.stats.bytes_sent += len;

@@ -322,8 +322,8 @@ every depth, and a verify row's logits are bitwise a single-row pass's.
 Tokens a pass follow the text: the same prompt on bf16 rows continues
 differently after ten tokens and commits 3.75 tokens a pass.
 
-Prefill of a 1,024-token chunk takes 2.32 s (441 tokens/s) without the
-draft and 2.36 s (433 tokens/s) with it. A MoE layer's fold is in two
+Prefill of a 1,024-token chunk takes 2.14 s (477 tokens/s) without the
+draft and 2.21 s (464 tokens/s) with it. A MoE layer's fold is in two
 steps. A reduce-scatter gives each rank the whole sums of the tokens it
 owns, one token's nine rows a stripe. The rank normalizes and combines
 those tokens' routes, and the ranks then fold one row a token, where the
@@ -332,11 +332,13 @@ fold that gave every rank every route's rows sent 226 MB.
 
 The folds are the largest single item of a chunk. The bus moves them in
 segments of 64 stripes, and a segment of the reduce-scatter takes about
-650 us: 120 us to stage the outbound stripes through pinned memory, 40 us
-until the first stripe lands, 390 us for the rest to arrive at the bus's
-pace of 170 Gb/s into each port, and 90 us to prove and fold them. The
-wire is busy for 60 % of a segment. A chunk's 8.7 GB a rank would cross in
-0.41 s at that pace, and the folds take about 0.8 s.
+510 us. Its phases overlap. The kernel stages the outbound stripes in
+groups and releases each group to the engine, so the first stripes leave
+35 us into the segment while the rest are staged. All of a rank's lanes
+post on one pace tick, 170 Gb/s into each port. The blocks that staged
+fold each stripe as soon as its three rows have landed, and the proof
+follows the last arrival by 10 us. A chunk's 8.7 GB a rank would cross in
+0.41 s at that pace, and the folds take about 0.65 s.
 
 ### 7.1 Memory
 
@@ -386,22 +388,26 @@ Open levers, largest first:
 * The feed-forward fold at decode. Its 56 µs is mostly 455 KiB crossing
   each rank's port. A reduce-scatter and gather on the latency path would
   send half the bytes in two rounds.
-* The prefill folds' serial phases. A segment stages, waits and folds one
-  after the other, so the wire idles while the GPU copies. A bulk machine
-  that stages the next stripes while the current ones cross would bring
-  the folds from about 0.8 s a chunk towards the 0.41 s the pace allows.
-* The fabric drops and resends packets during a bulk fold: 30 to 240
+* The prefill folds' fixed parts. A segment spends 35 us before its first
+  stripe leaves and about 60 us on its last stripe's flight, its proof and
+  the next launch. A kernel that carried two segments would hide both.
+* About one segment in eight runs 100 to 300 us long. The nodes' memory
+  system slows GPU copies in bursts of about 3.5 ms on a 20 ms grid. A
+  standalone copy kernel on an idle node shows the bursts and an arithmetic
+  kernel does not. A rank whose staging lands in one posts late, and its
+  three peers wait for it.
+* The fabric drops and resends packets during a bulk fold: 30 to 60
   sequence errors across the four nodes in a 1,024-token prefill. With the
   2.1 ms acknowledgement timeout they cost a few milliseconds. A pace of
-  20 Gb/s a queue pair loses a tenth as many and is slower by more than
-  the losses cost. Stripes of four tokens lose seven to ten times as many,
-  so the stripe stays at one token.
+  31 Gb/s a queue pair is 1 % faster and loses up to twice as many. At
+  33 Gb/s six queue pairs fill the port and the losses cost more than the
+  pace gains. Stripes of four tokens lose seven to ten times as many, so
+  the stripe stays at one token.
 * A walk of 2,048 rows is 3 % faster a token than two of 1,024 and costs
   0.65 GiB of buffers, so the chunk stays at 1,024.
 * A layer as two row blocks, one block's fold on the wire while the other
-  computes, is slower than the one-block walk now that the fold is faster
-  (2.41 s against 2.32 s): the fold's copies and the experts share the
-  memory system.
+  computes, is 4 % slower than the one-block walk: the fold's copies and
+  the experts share the memory system.
 * The shared expert's up projection runs as 16 unsplit blocks inside the
   slot launch and sets that launch's length on the 2-bit layers.
 * The shared expert's down projection is the one known-ahead matrix no

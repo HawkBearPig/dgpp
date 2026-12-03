@@ -457,6 +457,13 @@ struct BusBulkScratch {
   // the bus logs their averages when it stops): staging the outbound
   // stripes, the claim loop (the peers' stripes arriving), the consume
   // rounds (fold or landing, and the proof), the acks and the done stamp.
+  // Incremental consume: the whole stripes block 0 has published for the
+  // worker blocks to fold while later stripes are on the wire (RS: stripe
+  // k. AG: peer << 8 | k), how many, and the end of the claims. Zero between
+  // segments: a kernel clears them as it exits.
+  uint32_t inc_item[kBusMaxBulkSegStripes];
+  uint32_t inc_n;
+  uint32_t inc_stop;
   uint64_t prof_ns[4];
   uint64_t prof_segments;
   uint64_t prof_first_ns;   // staged to the first claimed stripe
