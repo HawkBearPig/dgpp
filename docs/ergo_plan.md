@@ -322,16 +322,21 @@ every depth, and a verify row's logits are bitwise a single-row pass's.
 Tokens a pass follow the text: the same prompt on bf16 rows continues
 differently after ten tokens and commits 3.75 tokens a pass.
 
-Prefill of a 1,024-token chunk takes 2.62 s (391 tokens/s) without the
-draft and 2.64 s (387 tokens/s) with it, and a 32,768-token prompt 85.7 s
-(382 tokens/s). A MoE layer's fold is in two
+Prefill of a 1,024-token chunk takes 2.31 s (442 tokens/s) without the
+draft and 2.36 s (433 tokens/s) with it. A MoE layer's fold is in two
 steps. A reduce-scatter gives each rank the whole sums of the tokens it
 owns, one token's nine rows a stripe. The rank normalizes and combines
 those tokens' routes, and the ranks then fold one row a token, where the
 other ranks' rows are zero. Each rank sends 138 MB a layer that way. A
-fold that gave every rank every route's rows sent 226 MB. The folds take
-about 1.2 s of the chunk and the routed experts' grouped launches about
-0.75 s.
+fold that gave every rank every route's rows sent 226 MB.
+
+The folds are the largest single item of a chunk. The bus moves them in
+segments of 64 stripes, and a segment of the reduce-scatter takes about
+650 us: 120 us to stage the outbound stripes through pinned memory, 40 us
+until the first stripe lands, 390 us for the rest to arrive at the bus's
+pace of 170 Gb/s into each port, and 90 us to prove and fold them. The
+wire is busy for 60 % of a segment. A chunk's 8.7 GB a rank would cross in
+0.41 s at that pace, and the folds take about 0.8 s.
 
 ### 7.1 Memory
 
@@ -381,13 +386,20 @@ Open levers, largest first:
 * The feed-forward fold at decode. Its 56 µs is mostly 455 KiB crossing
   each rank's port. A reduce-scatter and gather on the latency path would
   send half the bytes in two rounds.
-* The prefill folds' wire. The fabric drops and resends packets during a
-  bulk fold: about 130 sequence errors across the four nodes in a
-  2,048-token prefill. Stripes of four tokens are 4 to 6 % faster and
-  lose seven to ten times as many packets, so the stripe stays at one
-  token until the bursts are shaped.
-* Prefill chunks of 2,048 tokens would stream each expert half as often
-  per token.
+* The prefill folds' serial phases. A segment stages, waits and folds one
+  after the other, so the wire idles while the GPU copies. A bulk machine
+  that stages the next stripes while the current ones cross would bring
+  the folds from about 0.8 s a chunk towards the 0.41 s the pace allows.
+* The fabric drops and resends packets during a bulk fold: about 130
+  sequence errors across the four nodes in a 2,048-token prefill. Stripes
+  of four tokens lose seven to ten times as many, so the stripe stays at
+  one token.
+* A walk of 2,048 rows is 3 % faster a token than two of 1,024 and costs
+  0.65 GiB of buffers, so the chunk stays at 1,024.
+* A layer as two row blocks, one block's fold on the wire while the other
+  computes, is slower than the one-block walk now that the fold is faster
+  (2.41 s against 2.32 s): the fold's copies and the experts share the
+  memory system.
 * The shared expert's up projection runs as 16 unsplit blocks inside the
   slot launch and sets that launch's length on the 2-bit layers.
 * The shared expert's down projection is the one known-ahead matrix no

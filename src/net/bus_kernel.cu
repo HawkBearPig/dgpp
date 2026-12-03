@@ -1975,6 +1975,7 @@ __global__ __launch_bounds__(kConsumerThreads) void bus_bulk_collective_kernel(
     uint64_t* staged_counters, uint64_t* staged_hashes, uint32_t ctl_seq,
     BusAllReduceCtl* ctl, uint64_t deadline_cycles, BusBulkScratch* sc, uint16_t* own) {
   dgpp_pdl_wait();
+  const uint64_t prof_t0 = globaltimer_ns();
   using BlockRef = cuda::atomic_ref<int, cuda::thread_scope_block>;
   using SysRef = cuda::atomic_ref<uint64_t, cuda::thread_scope_system>;
   namespace cg = cooperative_groups;
@@ -1985,9 +1986,12 @@ __global__ __launch_bounds__(kConsumerThreads) void bus_bulk_collective_kernel(
   // Block 0's claim-loop state (the other blocks never touch it).
   __shared__ int s_stop;
   __shared__ int s_failed;
-  __shared__ int s_go;         // 0 none, >0 = flat bulk cell index + 1
-  __shared__ uint32_t s_seq;   // claimed doorbell seq
-  __shared__ uint32_t s_len;   // claimed doorbell len (bytes)
+  // A claim round's arrivals, one entry per flat bulk cell.
+  __shared__ uint8_t s_new[kBulkScanCap];
+  __shared__ uint32_t s_new_seq[kBulkScanCap];   // the door's seq
+  __shared__ uint32_t s_new_len[kBulkScanCap];   // the door's len (bytes)
+  __shared__ uint64_t s_new_hash[kBulkScanCap];  // the door's hash
+  __shared__ int s_round_claims;
   __shared__ int s_total_arrived;
   __shared__ int s_expected[kBusMaxPeersSized];
   // Per (peer, lane): bulk arrivals consumed before this segment, summed
@@ -2035,7 +2039,6 @@ __global__ __launch_bounds__(kConsumerThreads) void bus_bulk_collective_kernel(
     return static_cast<uint32_t>((bytes + kBulkTileBytes - 1) / kBulkTileBytes);
   };
 
-  BlockRef go_ref(s_go);
   BlockRef stop_ref(s_stop);
   if (threadIdx.x == 0) {
     s_stop = 0;
@@ -2172,6 +2175,7 @@ __global__ __launch_bounds__(kConsumerThreads) void bus_bulk_collective_kernel(
     __threadfence();
   }
 
+  const uint64_t prof_t1 = globaltimer_ns();  // staged
   const uint64_t start = clock64();
   SysRef done_ref(ctl->done_seq);
   const int slots_per_view = v.recv_views > 0 ? v.recv[0].bulk_slots : 0;
@@ -2209,7 +2213,6 @@ __global__ __launch_bounds__(kConsumerThreads) void bus_bulk_collective_kernel(
     // k%lanes) maps the in-segment index i to k=i*lanes+l.
     for (;;) {
       if (threadIdx.x == 0) {
-        go_ref.store(0, cuda::memory_order_relaxed);
         // Engine poison (the request failed) or the cycle deadline —
         // either way this segment is over; exit through the common path.
         if (done_ref.load(cuda::memory_order_acquire) == ctl_seq ||
@@ -2223,18 +2226,17 @@ __global__ __launch_bounds__(kConsumerThreads) void bus_bulk_collective_kernel(
           stop_ref.load(cuda::memory_order_relaxed))
         break;
 
-      for (int cell = threadIdx.x;
-           cell < total_cells && go_ref.load(cuda::memory_order_relaxed) == 0 &&
-           stop_ref.load(cuda::memory_order_relaxed) == 0;
+      // Every cell's owner reads its door once a round, and a round claims
+      // every stripe that has arrived. A claim a round cost a block barrier
+      // and a chain of system loads per arrival, most of a segment's wait
+      // at twelve stripes a segment.
+      for (int cell = threadIdx.x; cell < total_cells && cell < kBulkScanCap;
            cell += blockDim.x) {
+        s_new[cell] = 0;
         // This kernel's own claims re-present until the deferred ack flush
-        // (the ack rides at exit), and a re-presented cell would re-enter
-        // the shared CAS every round — lowest-thread-wins inside a warp —
-        // stealing the claim slot from a fresh doorbell owned by a higher
-        // thread of the same warp, forever (measured: arrived 1/2 with the
-        // second doorbell live in its cell for 5s). Skip our own claims;
-        // the CTA barrier between rounds publishes the bits.
-        if (cell < kBulkScanCap && s_claimed[cell] != 0) continue;
+        // (the ack rides at exit): skip them. The CTA barrier between
+        // rounds publishes the bits.
+        if (s_claimed[cell] != 0) continue;
         const int view_idx = cell / slots_per_view;
         const int slot = cell % slots_per_view;
         const StartSlot* door = &v.recv[view_idx].doorbell_bulk[slot];
@@ -2250,10 +2252,8 @@ __global__ __launch_bounds__(kConsumerThreads) void bus_bulk_collective_kernel(
             const_cast<uint32_t*>(&v.recv[view_idx].ack_bulk[slot].seq));
         // Bring-up scan record (see BKFIN): what THIS kernel's acquire
         // loads returned, kept per exclusive cell owner.
-        if (cell < kBulkScanCap) {
-          if (seq > s_scan_max[cell]) s_scan_max[cell] = seq;
-          s_scan_ack[cell] = ack_seq;
-        }
+        if (seq > s_scan_max[cell]) s_scan_max[cell] = seq;
+        s_scan_ack[cell] = ack_seq;
         if (seq == ack_seq) continue;  // already consumed
         // Segment window — load-bearing, not an optimization. The doorbell
         // rings are flight- and phase-agnostic FIFOs, and senders do not
@@ -2280,20 +2280,22 @@ __global__ __launch_bounds__(kConsumerThreads) void bus_bulk_collective_kernel(
                       static_cast<uint32_t>(lanes)
                 : 0;
         if (in_seg_arr >= lane_stripes) continue;  // not ours to claim
-        int expected = 0;
-        if (go_ref.compare_exchange_strong(expected, cell + 1,
-                                           cuda::memory_order_relaxed,
-                                           cuda::memory_order_relaxed)) {
-          s_seq = seq;
-          s_len = sys_load_u32(&door->len);
-        }
+        // The door's len shares its sequence number's 16 bytes. Its hash
+        // is in the next 16, which the NIC may place a moment later: the
+        // hash is read behind the barrier.
+        s_new_seq[cell] = seq;
+        s_new_len[cell] = sys_load_u32(&door->len);
+        s_new[cell] = 1;
       }
       __syncthreads();
-      const int go = go_ref.load(cuda::memory_order_relaxed);
-      if (go == 0) {
-        flag_poll_pause();
-        continue;
+      for (int cell = threadIdx.x; cell < total_cells && cell < kBulkScanCap;
+           cell += blockDim.x) {
+        if (s_new[cell] == 0) continue;
+        const StartSlot* door =
+            &v.recv[cell / slots_per_view].doorbell_bulk[cell % slots_per_view];
+        s_new_hash[cell] = sys_load_u64(&door->hash);
       }
+      __syncthreads();
 
       // Claims are DEDUPED (the ack is deferred to the post-consume
       // flush, so a claimed cell re-presents every round until then, and
@@ -2302,58 +2304,65 @@ __global__ __launch_bounds__(kConsumerThreads) void bus_bulk_collective_kernel(
       // k=15 empty while 16 claims counted). The record carries the
       // door's hash; the consume pass proves the payload against it.
       if (threadIdx.x == 0) {
-        const int cell = go - 1;
-        const int view_idx = cell / slots_per_view;
-        const int slot = cell % slots_per_view;
-        const int lane = view_idx % lanes;
-        const int peer = view_idx / lanes;
-        const BusRecvView& rv = v.recv[view_idx];
-        const StartSlot* door = &rv.doorbell_bulk[slot];
-        const uint16_t* payload = reinterpret_cast<const uint16_t*>(
-            rv.payload_bulk +
-            static_cast<size_t>(slot) * (rv.bulk_slot_bytes / 8));
-        const uint64_t j =
-            (static_cast<uint64_t>(s_seq) - 1) * rv.bulk_slots + slot;
-        const uint64_t in_seg = j - s_lane_base[view_idx];
-        const uint32_t k = static_cast<uint32_t>(in_seg) *
-                               static_cast<uint32_t>(lanes) +
-                           lane;
-        s_claimed[cell] = 1;  // ack deferred; the consume pass reads the slot
-        const uint64_t bit = 1ULL << peer;
-        bool counted = false;
-        if (phase == 0) {
-          // RS: the (stripe k, peer) contribution, once.
-          if (k < plan.my_count && (sc->ready[k] & bit) == 0) {
-            sc->ready[k] |= bit;
-            counted = true;
-          }
-        } else {
-          // AG: peer p's stripe k, once.
-          if (k < plan.out_count[peer] && (sc->agot[peer] & (1ULL << k)) == 0) {
-            sc->agot[peer] |= 1ULL << k;
-            counted = true;
-          }
+        int round_claims = 0;
+        sc->prof_rounds += 1;
+        for (int cell = 0; cell < total_cells && cell < kBulkScanCap; ++cell) {
+          if (s_new[cell] == 0) continue;
+          if (s_total_arrived == 0 && round_claims == 0) sc->prof_t_first = globaltimer_ns();
+          ++round_claims;
+            const int view_idx = cell / slots_per_view;
+            const int slot = cell % slots_per_view;
+            const int lane = view_idx % lanes;
+            const int peer = view_idx / lanes;
+            const BusRecvView& rv = v.recv[view_idx];
+            const uint16_t* payload = reinterpret_cast<const uint16_t*>(
+                rv.payload_bulk +
+                static_cast<size_t>(slot) * (rv.bulk_slot_bytes / 8));
+            const uint64_t j =
+                (static_cast<uint64_t>(s_new_seq[cell]) - 1) * rv.bulk_slots + slot;
+            const uint64_t in_seg = j - s_lane_base[view_idx];
+            const uint32_t k = static_cast<uint32_t>(in_seg) *
+                                   static_cast<uint32_t>(lanes) +
+                               lane;
+            s_claimed[cell] = 1;  // ack deferred; the consume pass reads the slot
+            const uint64_t bit = 1ULL << peer;
+            bool counted = false;
+            if (phase == 0) {
+              // RS: the (stripe k, peer) contribution, once.
+              if (k < plan.my_count && (sc->ready[k] & bit) == 0) {
+                sc->ready[k] |= bit;
+                counted = true;
+              }
+            } else {
+              // AG: peer p's stripe k, once.
+              if (k < plan.out_count[peer] && (sc->agot[peer] & (1ULL << k)) == 0) {
+                sc->agot[peer] |= 1ULL << k;
+                counted = true;
+              }
+            }
+            if (counted) {
+              sc->ptr[peer][k] = payload;
+              sc->len[peer][k] = s_new_len[cell];
+              sc->want[peer][k] = s_new_hash[cell];
+              ++s_total_arrived;
+            }
+            // Bring-up claim log (see BKFIN): the mapping values of the first
+            // claims — base==0 or k past the guard here is a mapping
+            // rejection, not scan blindness, and the two need different fixes.
+            if (s_cl_n < kBulkClaimLog) {
+              s_cl_cell[s_cl_n] = static_cast<uint32_t>(cell);
+              s_cl_seq[s_cl_n] = s_new_seq[cell];
+              s_cl_j[s_cl_n] = j;
+              s_cl_base[s_cl_n] = s_lane_base[view_idx];
+              s_cl_k[s_cl_n] = k;
+              s_cl_acc[s_cl_n] = counted ? 1u : 0u;
+              ++s_cl_n;
+            }
         }
-        if (counted) {
-          sc->ptr[peer][k] = payload;
-          sc->len[peer][k] = s_len;
-          sc->want[peer][k] = sys_load_u64(&door->hash);
-          ++s_total_arrived;
-        }
-        // Bring-up claim log (see BKFIN): the mapping values of the first
-        // claims — base==0 or k past the guard here is a mapping
-        // rejection, not scan blindness, and the two need different fixes.
-        if (s_cl_n < kBulkClaimLog) {
-          s_cl_cell[s_cl_n] = static_cast<uint32_t>(cell);
-          s_cl_seq[s_cl_n] = s_seq;
-          s_cl_j[s_cl_n] = j;
-          s_cl_base[s_cl_n] = s_lane_base[view_idx];
-          s_cl_k[s_cl_n] = k;
-          s_cl_acc[s_cl_n] = counted ? 1u : 0u;
-          ++s_cl_n;
-        }
+        s_round_claims = round_claims;
       }
       __syncthreads();  // claim records stable before the next claim round
+      if (s_round_claims == 0) flag_poll_pause();
     }
 
     // Validation before the grid touches dst: every stripe of my
@@ -2383,6 +2392,7 @@ __global__ __launch_bounds__(kConsumerThreads) void bus_bulk_collective_kernel(
   }
   grid.sync();
 
+  const uint64_t prof_t2 = globaltimer_ns();  // every expected stripe claimed
   // ---- consume pass (the whole grid): RS fold / AG landing ---------------
   // Tiles of the pending stripes round-robin over the blocks; every tile
   // hashes the payload words it reads, and block 0 proves each stripe
@@ -2616,6 +2626,7 @@ __global__ __launch_bounds__(kConsumerThreads) void bus_bulk_collective_kernel(
   }
 
   if (B != 0) return;
+  const uint64_t prof_t3 = globaltimer_ns();  // consumed and proved
 
   // ---- deferred ack flush (block 0) ---------------------------------------
   // The ack certifies the payload CONSUMED — the consume pass above, whose
@@ -2710,6 +2721,16 @@ __global__ __launch_bounds__(kConsumerThreads) void bus_bulk_collective_kernel(
              ctl->dbg_gate_waits, ctl->dbg_gate_spins);
     }
     ctl->status = failed == 0 ? 0 : 1;
+    {
+      const uint64_t prof_t4 = globaltimer_ns();
+      if (sc->prof_t_first > prof_t1) sc->prof_first_ns += sc->prof_t_first - prof_t1;
+      sc->prof_t_first = 0;
+      sc->prof_ns[0] += prof_t1 - prof_t0;
+      sc->prof_ns[1] += prof_t2 - prof_t1;
+      sc->prof_ns[2] += prof_t3 - prof_t2;
+      sc->prof_ns[3] += prof_t4 - prof_t3;
+      sc->prof_segments += 1;
+    }
     done_ref.store(ctl_seq, cuda::memory_order_release);
   }
 }

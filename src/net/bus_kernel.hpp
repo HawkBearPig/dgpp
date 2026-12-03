@@ -424,7 +424,7 @@ constexpr int kBusMaxPeersSized = 8;        // >= kBusMaxPeers
 // bitmap behind the deferred-ack flush): peers x lanes x bulk_slots must
 // fit, or claimed cells stop acking (their credits never return) — the
 // bus validates this at start, config-error class.
-constexpr int kBusMaxBulkCells = 96;
+constexpr int kBusMaxBulkCells = 192;  // three peers x two lanes x 32 slots
 
 // The bulk kernel's grid-shared records (device memory, one per bus; the
 // kernel resets what it uses at entry). Block 0 writes the claim records
@@ -432,7 +432,12 @@ constexpr int kBusMaxBulkCells = 96;
 // for the consume pass, and the pass's per-(peer, stripe) hash
 // accumulators fold in through atomic XOR. Stripe indices are sub-range
 // local: RS records index my sub-range, AG records the peer's.
-constexpr int kBusBulkBlocks = 16;  // the bulk kernel's cooperative grid
+// The bulk kernel's cooperative grid. Its staging and its fold are memory
+// copies through pinned memory, and they run about a quarter faster on 32
+// blocks than on 16 (a 64-stripe segment of the Ergo prefill: 121 and 90 us
+// against 153 and 128). 48 blocks gain little more and leave no processor
+// for a kernel beside it.
+constexpr int kBusBulkBlocks = 32;
 struct BusBulkScratch {
   // Staging: each block's partial of every outbound stripe's fold (the
   // door's hash, computed where the bytes are read; block 0 reduces the
@@ -448,6 +453,15 @@ struct BusBulkScratch {
   uint64_t pending_ag[kBusMaxPeersSized]; // AG: per peer
   int failed;
   int total_arrived;
+  // A segment's phases, summed over the bus's life (block 0 writes them,
+  // the bus logs their averages when it stops): staging the outbound
+  // stripes, the claim loop (the peers' stripes arriving), the consume
+  // rounds (fold or landing, and the proof), the acks and the done stamp.
+  uint64_t prof_ns[4];
+  uint64_t prof_segments;
+  uint64_t prof_first_ns;   // staged to the first claimed stripe
+  uint64_t prof_rounds;     // claim rounds
+  uint64_t prof_t_first;    // this segment's first claim (scratch)
 };
 
 // Per-segment launch plan; `send_payload[p]` in the view is peer p's

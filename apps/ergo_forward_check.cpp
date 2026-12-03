@@ -27,6 +27,10 @@
 //                      [--schedule-row-ms X] [--schedule-base-ms X] [--schedule-lambda X]
 //                      [--schedule-min-depth N] [--schedule-fixed]  its constants
 //                                           (engine.mtp_schedule_*; --schedule-fixed: adapt off)
+//                      [--bulk-slots N] [--bulk-inflight N] [--bulk-pace-gbps X] [--bulk-slot-tokens N]
+//                                           the bus's bulk geometry for the prefill folds: slots a
+//                                           lane, stripes in flight a lane, the pace of a queue pair
+//                                           (0: unpaced), a slot of N tokens' route rows
 //                      [--no-prefetch] [--prefetch-window-mib N] [--prefetch-rate light|full]
 //                                           the L2 prefetch windows off, their budget, their rate
 //                      [--no-layer-windows] the windows inside the attention layer off
@@ -116,6 +120,9 @@ int main(int argc, char** argv) {
   std::string prefetch_rate, layer_rate, collective_transport = "write";
   std::vector<int> fold_bench_kib;
   int bulk_slot_tokens = 0;  // 0: the bus's own bulk slot
+  int bulk_slots = 0;        // 0: the bus's own count of bulk slots a lane
+  double bulk_pace_gbps = -1.0;  // < 0: the bus derives the pace
+  int bulk_inflight = 0;     // 0: the bus's own window of stripes in flight a lane
   int fold_iters = 2000, lanes = 0;
   auto next = [&](int& i) -> std::string {
     if (i + 1 >= argc) throw std::runtime_error("missing value after " + std::string(argv[i]));
@@ -163,6 +170,9 @@ int main(int argc, char** argv) {
       else if (a == "--layer-rate") layer_rate = next(i);
       else if (a == "--collective-transport") collective_transport = next(i);
       else if (a == "--bulk-slot-tokens") bulk_slot_tokens = std::stoi(next(i));
+      else if (a == "--bulk-slots") bulk_slots = std::stoi(next(i));
+      else if (a == "--bulk-pace-gbps") bulk_pace_gbps = std::stod(next(i));
+      else if (a == "--bulk-inflight") bulk_inflight = std::stoi(next(i));
       else if (a == "--fold-bench") {
         std::stringstream ss(next(i));
         std::string item;
@@ -253,6 +263,9 @@ int main(int argc, char** argv) {
       if (bulk_slot_tokens > 0)
         bus_options.bulk_slot_bytes = static_cast<size_t>(bulk_slot_tokens) * (cfg.num_experts_per_tok + 1) *
                                       static_cast<size_t>(cfg.hidden_size) * 2;
+      if (bulk_slots > 0) bus_options.bulk_slots = bulk_slots;
+      if (bulk_pace_gbps >= 0) bus_options.bulk_pace_gbps = bulk_pace_gbps;
+      if (bulk_inflight > 0) bus_options.bulk_inflight_per_lane = bulk_inflight;
       if (collective_transport != "write" && collective_transport != "send" && collective_transport != "flag")
         throw std::runtime_error("--collective-transport is write, flag or send");
       bus_options.latency_transport = collective_transport == "write"  ? dgpp::net::BusLatencyTransport::kWrite

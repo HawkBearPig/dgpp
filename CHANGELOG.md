@@ -67,6 +67,19 @@ project procedures and design guidance live in `docs/`.
     the dense and grouped EXL3 launches take 2-bit and 5-bit matrices. The
     NVMe tier's family test covers Ergo.
 
+- **Prefill-class folds, 12 % faster on Ergo.** Three changes to the bus's
+  bulk machine, for every family that folds through it:
+  - *Claims.* A claim round takes every stripe that has arrived. A round
+    used to take one, at a block barrier and a chain of system loads each.
+  - *Segments.* The serving bus runs 32 bulk slots a lane, so a segment is
+    64 stripes and the kernel's grid barriers and the wait for the first
+    stripe are paid a quarter as often.
+  - *Grid.* The bulk kernel runs on 32 blocks. Its staging and fold are
+    copies through pinned memory and run a quarter faster than on 16.
+  - *Result.* A 1,024-token Ergo prefill chunk takes 2.31 s against 2.61 s,
+    with the same tokens after it. The bus logs a segment's phases when it
+    stops (staging, arrivals, consume, acks).
+
 - **A third latency transport, `engine.collective_transport: "flag"`.** It
   keeps the write transport's chunked row, staging and per-chunk proof and
   changes how a fold waits for its peers. The wait follows the RoCE gather

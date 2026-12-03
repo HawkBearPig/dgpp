@@ -99,7 +99,13 @@ inline net::BusOptions fabric_bus_options(int rank, int world, uint16_t port,
   // bf16 hidden-4096 rows = 64 KiB). This is only a transport sizing knob;
   // the latency protocol and element-driven kernels are unchanged.
   o.lat_slot_bytes = lat_slot_bytes;
-  o.bulk_slots = 8;
+  // A bulk segment is bulk_slots x lanes stripes, and each costs the bulk
+  // kernel its grid barriers and the wait for the first stripe: 32 slots a
+  // lane make a segment of the 64 stripes the kernel's masks hold. A queue
+  // pair carries a segment's share of them before any credit returns (the
+  // acks ride at the segment's end), so the window is that share.
+  o.bulk_slots = 32;
+  o.bulk_inflight_per_lane = (o.bulk_slots + world - 1) / std::max(world, 1);
   o.bulk_slot_bytes = 262144;
   o.qp_depth = 1024;
   o.completion_timeout_ms = 120000;

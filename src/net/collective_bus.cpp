@@ -3865,6 +3865,8 @@ bool CollectiveBus::start(std::string* error) {
     const cudaError_t scratch_err = cudaMalloc(
         reinterpret_cast<void**>(&impl.bulk_scratch), Impl::bulk_records_bytes() + impl.bulk_own_bytes());
     if (scratch_err == cudaSuccess && impl.bulk_scratch != nullptr)
+      (void)cudaMemset(impl.bulk_scratch, 0, Impl::bulk_records_bytes());  // the phase sums start at zero
+    if (scratch_err == cudaSuccess && impl.bulk_scratch != nullptr)
       impl.bulk_own = reinterpret_cast<uint16_t*>(reinterpret_cast<uint8_t*>(impl.bulk_scratch) +
                                                   Impl::bulk_records_bytes());
     if (scratch_err != cudaSuccess || impl.bulk_scratch == nullptr) {
@@ -5305,6 +5307,17 @@ void CollectiveBus::stop() {
     impl.strm.cells = nullptr;
   }
   if (impl.bulk_scratch) {
+    // The bulk segments' phases over the bus's life.
+    BusBulkScratch prof;
+    if (cudaMemcpy(&prof, impl.bulk_scratch, sizeof(prof), cudaMemcpyDeviceToHost) == cudaSuccess &&
+        prof.prof_segments > 0) {
+      const double n = static_cast<double>(prof.prof_segments) * 1000.0;
+      DGPP_LOG_INFO("bus: rank {} ran {} bulk segments, average us a segment: staging {:.1f} + arrivals {:.1f} + "
+                    "consume {:.1f} + acks {:.1f}; first stripe claimed {:.1f} us after staging, {:.1f} claim rounds",
+                    impl.opt.my_rank, prof.prof_segments, prof.prof_ns[0] / n, prof.prof_ns[1] / n,
+                    prof.prof_ns[2] / n, prof.prof_ns[3] / n, prof.prof_first_ns / n,
+                    static_cast<double>(prof.prof_rounds) / static_cast<double>(prof.prof_segments));
+    }
     cudaFree(impl.bulk_scratch);
     impl.bulk_scratch = nullptr;
   }
