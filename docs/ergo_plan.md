@@ -318,9 +318,9 @@ the sum over the live requests:
 
 | live requests | no draft, ms a step | no draft, tokens/s | draft, tokens a pass | draft, ms a pass | draft, tokens/s |
 |---|---|---|---|---|---|
-| 1 | 39.2 | 25.5 | 3.34 | 90.7 | 36.9 |
-| 2 | 56.1 | 35.7 | 5.48 | 130.2 | 42.1 |
-| 4 | 78.8 | 50.8 | 8.78 | 162.7 | 54.0 |
+| 1 | 39.2 | 25.5 | 3.34 | 90.9 | 36.8 |
+| 2 | 56.1 | 35.7 | 5.48 | 129.3 | 42.4 |
+| 4 | 78.8 | 50.8 | 8.78 | 160.1 | 54.9 |
 
 The draft's rows count the passes after the sixteenth of eighty, past the
 ones that record a graph. The transcript is the plain decode's token for token at
@@ -383,20 +383,19 @@ The draft model runs and is not tuned:
 * The draft's own work is about 21 ms a pass: a pass that verifies one row
   takes 61 ms against 41 ms without the draft. The projection of the
   tapped states is whole on every rank and reads 671 MB a pass.
-* On the code prompt the draft adds 45 % at one live request, 18 % at two
-  and 6 % at four. On a prompt it predicts less well (2.2 tokens a pass at
+* On the code prompt the draft adds 44 % at one live request, 19 % at two
+  and 8 % at four. On a prompt it predicts less well (2.2 tokens a pass at
   one request) it adds 9 % at one request (27.8 against 25.6 tokens/s) and
-  costs 4 % at two (34.6 against 35.9) and 12 % at four (44.9 against
+  costs 3 % at two (35.0 against 35.9) and 10 % at four (45.9 against
   50.8). This is a defect: a pass has costs the schedule cannot decline.
-  At four requests on that prompt a pass takes 162.7 ms for 7.5 tokens
-  where a plain step takes 78.8 ms for 4. Of the pass, the folds are
-  30.7 ms: a verify row adds 3.3 ms of fold beside 7 ms of expert
-  streaming, so a draft row that is accepted six times in ten costs as
-  much a token as a plain row. The draft block is about 15 ms and is paid
-  whatever the schedule verifies. Its Markov head takes 3.6 ms of that at
-  four requests and 1.0 ms at one, since it reads its matrix once a
-  request. The schedule's two constants are one-request figures, and
-  `engine.mtp_schedule_max_live` covers chained drafts only.
+  In a traced run at four requests on that prompt a pass takes about
+  160 ms for 7.5 tokens where a plain step takes 78.8 ms for 4. Of the
+  pass, the folds are 30.7 ms: a verify row adds 3.3 ms of fold beside
+  7 ms of expert streaming, so a draft row that is accepted six times in
+  ten costs as much a token as a plain row. The draft block is about 12 ms
+  and is paid whatever the schedule verifies. The schedule's two constants
+  are one-request figures, and `engine.mtp_schedule_max_live` covers
+  chained drafts only.
 * With two or four live requests a step's time follows the text: rows that
   share experts stream them once. Over three prompts a plain step takes
   53.7 to 56.7 ms at two requests and 73.4 to 78.8 ms at four. A
@@ -420,8 +419,7 @@ Open levers, largest first:
   the first step towards a draft that pays at four live requests on any
   text.
 * A schedule that declines the draft block for a request whose recent
-  passes did not cover it, and a Markov head that reads its matrix once
-  for all requests.
+  passes did not cover it.
 * The prefill folds' fixed parts. A segment spends 35 us before its first
   stripe leaves and about 60 us on its last stripe's flight, its proof and
   the next launch. A kernel that carried two segments would hide both.
