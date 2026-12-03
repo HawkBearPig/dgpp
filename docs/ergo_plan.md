@@ -317,12 +317,12 @@ the sum over the live requests:
 
 | live requests | no draft, ms a step | no draft, tokens/s | draft, tokens a pass | draft, ms a pass | draft, tokens/s |
 |---|---|---|---|---|---|
-| 1 | 39.2 | 25.5 | 3.14 | 88.9 | 35.3 |
-| 2 | 56.0 | 35.7 | 5.02 | 118.9 | 42.2 |
-| 4 | 78.5 | 50.9 | 8.00 | 153.5 | 52.1 |
+| 1 | 39.2 | 25.5 | 3.34 | 90.4 | 37.0 |
+| 2 | 56.1 | 35.7 | 5.53 | 130.5 | 42.4 |
+| 4 | 78.8 | 50.8 | 9.25 | 169.4 | 54.6 |
 
-The draft's rows count the passes after the sixteenth, past the ones that
-record a graph. The transcript is the plain decode's token for token at
+The draft's rows count the passes after the sixteenth of eighty, past the
+ones that record a graph. The transcript is the plain decode's token for token at
 every depth, and a verify row's logits are bitwise a single-row pass's.
 Tokens a pass follow the text: the same prompt on bf16 rows continues
 differently after ten tokens and commits 3.75 tokens a pass.
@@ -382,12 +382,22 @@ The draft model runs and is not tuned:
 * The draft's own work is about 21 ms a pass: a pass that verifies one row
   takes 61 ms against 41 ms without the draft. The projection of the
   tapped states is whole on every rank and reads 671 MB a pass.
-* At four live requests the draft adds 2 % (52.1 against 50.9 tokens/s).
-  The schedule's two constants are the one-request figures of the bf16
-  draft.
+* At four live requests the draft adds 7 % (54.6 against 50.8 tokens/s),
+  at two 19 % and at one 45 %. The schedule's two constants are the
+  one-request figures of the bf16 draft.
+* With two or four live requests a step's time follows the text: rows that
+  share experts stream them once. Over three prompts a plain step takes
+  53.7 to 56.7 ms at two requests and 73.4 to 78.8 ms at four. A
+  comparison of two settings at those counts needs the same tokens on both
+  sides.
 * The draft's planes are bf16 and are 5.0 KiB of a token's 13.3 KiB.
 * Attention over a long context: a decode step takes 42.5 ms at 32,768
-  tokens against 39.2 ms at 68. The decode kernel's products are scalar.
+  tokens against 39.2 ms at 68, 3.3 ms for 268 MB of FP8 rows, about three
+  times what the bytes take. The decode kernel's products are scalar and
+  its tiles load without a staging ring. Cutting a row's keys into 128
+  splits in place of 32 brings the step to 41.6 ms and costs 0.1 to 0.5 ms
+  at short context, so the splits stay at 32. With bf16 rows the step
+  takes 43.1 ms. A 32,768-token prompt prefills in 62.6 s (524 tokens/s).
 
 Open levers, largest first:
 
