@@ -373,9 +373,10 @@ Over HTTP one request of 400 tokens decodes at 41.2 tokens/s after a 0.39 s
 prefill of its 65-token prompt: 94 passes of 103 ms and 4.24 tokens each.
 With the prefill in the time that is 39.6 tokens/s. Four greedy requests on
 four prompts decode at 59 tokens/s summed and finish their 1,600 tokens in
-29.4 s, 54 tokens/s with prefill and queueing in the time. Four requests
-at temperature 0.8 finish at 40 to 44 tokens/s by that wall measure. The
-first text arrives after 0.4 s at one request and 1.0 s at four. A
+29.4 s, 54 tokens/s with prefill and queueing in the time. At temperature
+0.8 one request decodes at 42.8 tokens/s and four at 57 to 62 summed, 52
+to 56 by that wall measure. The first text arrives after 0.4 s at one
+request and 1.0 s at four. A
 77,000-token prompt prefills in 161 s.
 
 The draft's rows count the passes after the sixteenth of eighty, past the

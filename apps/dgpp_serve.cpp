@@ -4508,9 +4508,11 @@ int main(int argc, char** argv) {
             // The block drafter's rule for sampled requests (engine.mtp_draft):
             // the recorded walk draws each draft from the selector's softmax
             // and the verify tests it by the ratio rule (the reference
-            // speculator's form; "auto"), or the argmax walk under the
-            // P(draft) accept ("greedy"). Exact either way.
-            const bool greedy_draft = mtp_draft == "greedy";
+            // speculator's form), or the argmax walk under the P(draft)
+            // accept ("greedy"). "auto" is the family's default, as on the
+            // bundled draft's branch above. Exact either way. Only an argmax
+            // draft takes the scheduled verify depth.
+            const bool greedy_draft = mtp_draft == "greedy" || (mtp_draft == "auto" && family->greedy_draft_default());
             graph_engine->set_proposal_drafts(!greedy_draft);
             DGPP_LOG_INFO("rank {}: the DFlash2 block proposal ({} drafts a step) on the decode graph; sampled "
                           "requests {} (engine.mtp_draft {}, draft temperature {} x the request's)",

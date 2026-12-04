@@ -56,6 +56,14 @@ project procedures and design guidance live in `docs/`.
   `tests/cuda/ergo_draft_test.cpp` holds one draft as a bf16 checkpoint, a
   pack and a pack with its own head and compares their proposals at one
   and two ranks.
+- **`dgpp-serve` gives Ergo's sampled requests the argmax draft and the
+  scheduled verify depth.** `engine.mtp_draft` `auto` read the family's
+  default on the bundled draft's branch only, so with a block drafter a
+  sampled Ergo request drew its drafts and verified the whole seven-row
+  block every pass, and in a batch held every request at the whole block.
+  The block drafter's branch now reads the same default. Four requests at
+  temperature 0.8 on four Sparks decode at 57 to 62 tokens/s summed against
+  48, with passes of 171 to 190 ms against 281 to 304.
 - **Ergo's recorded decode graphs are in its memory plan, and the memory
   checks compare what a rank takes with what its node can hand out.** A
   pass with the draft's block records a graph of about 28 MiB. The plan now
