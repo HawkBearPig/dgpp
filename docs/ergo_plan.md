@@ -486,22 +486,28 @@ select the same eight experts, and each half-layer differs by 1.2e-3 to
 3.6e-3 per row (median), the 3.25 pack's range. A forward at four ranks
 gives the same 130 digests on every rank.
 
-Its template holds the whole recipe: a 262,144-token pool, a depth for
-each request with the 122 decode graphs, and a 1 GiB prefix cache. The
-plan is 111.67 GiB with 1.51 GiB of page records. The head node's check
-leaves 3.7 GiB and the others' 3.9 to 4.0 GiB. Serving the test set of
-section 7.1, the head node has 3.3 GiB available at its lowest and the
-others 4.0 GiB, with nothing of the server in swap. A token of pool costs
-13.4 KiB with its page records, so the memory left holds about 250,000
-tokens more.
+Its template holds a 491,520-token pool, a depth for each request with the
+122 decode graphs, and a 1 GiB prefix cache. The plan is 114.57 GiB with
+1.55 GiB of page records. The head node's check leaves 0.7 GiB and it has
+0.55 to 0.6 GiB available while it serves. The other nodes have 1.1 to 1.2
+GiB, and nothing of the server is in swap. A token of pool costs 13.4 KiB
+with its page records.
 
-Over HTTP one request of 400 tokens decodes at 50.7 tokens/s greedy and
-40.5 at temperature 0.8. Two greedy requests decode at 57.2 tokens/s
-summed, four at 71.0, and four at temperature 0.8 at 65.4. With prefill
-and queueing in the time that is 47.0, 38.1, 43.2, 54.2 and 55.1, and
-eight requests on the four slots finish at 52 to 54. A 77,000-token
-prompt prefills in 167 s. A request's text differs from the 3.25 pack's,
-and so does the share of the draft's proposals the target accepts.
+The pool stops short of 524,288 tokens for the head node's sake. That pool
+boots and serves, and leaves the head node 0.2 to 0.4 GiB, where the same
+pass takes 105 ms in place of 97: the kernel reclaims memory beside the
+server's host thread. With 0.6 GiB or more available the pass time is the
+one measured with 3 GiB to spare.
+
+Over HTTP on the shipped shape one request of 400 tokens decodes at 50.7
+tokens/s, four greedy requests at 75.0 summed and four at temperature 0.8
+at 70.1, which is 47.0 and 58.1 with prefill and queueing in the time. At
+a 262,144-token pool the pack ran the whole test set of section 7.1: two
+greedy requests decode at 57.2 tokens/s summed, one at temperature 0.8 at
+40.5, eight requests on the four slots finish at 52 to 54 by the wall, and
+a 77,000-token prompt prefills in 167 s. A request's text differs from the
+3.25 pack's, and so does the share of the draft's proposals the target
+accepts.
 
 ## 8. Status
 

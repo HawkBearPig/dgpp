@@ -4,7 +4,7 @@
   "release": "",
   "engine": {
     "max_concurrency": 4,
-    "kv_capacity": 262144,
+    "kv_capacity": 491520,
     "kv_dtype": "fp8",
     "default_max_tokens": 32768,
     "queue_limit": 8,
