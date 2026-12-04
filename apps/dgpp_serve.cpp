@@ -234,23 +234,25 @@ struct PinnedWords {
 // larger of the device's free memory and the host's MemAvailable (the
 // GB10's unified pool is the host's memory; the page cache is reclaimable),
 // as the loader's own resident-footprint check measures.
-// The reserve covers what a serving process holds beyond its plan: the
-// CUDA runtime's own mappings, the driver's bookkeeping for the device
-// memory, the bus's pinned slabs, the kernel's slab growth and the
-// service's tables. That amount does not move with the context or the
-// load. Measured as node used memory minus the idle baseline minus the
-// plan, it is 2.4 to 2.8 GiB on the families that load cuBLAS (the full
-// GLM-5.3 at world 4 through a boot, a 32K prefill and four live requests)
-// and 2.3 GiB on Ergo at world 4 with its full 262,144-token pool and four
-// live requests, where the plan itself was within 0.1 GiB of the device
-// memory the process held. The loader's pinned staging mirror is a plan
-// item that the resident families free before their caches are allocated,
-// so a load does not peak above the steady state. 3 GiB leaves 0.2 to 0.7
-// GiB over the measured amount. An overshoot hangs the fabric rather than
-// erroring, so the head node must not run builds beside a serving world.
-// engine.memory_headroom_gib's default: what the plan check keeps free
-// beyond the plan.
-constexpr double kMemoryHeadroomGib = 3.0;
+// The check runs once the CUDA runtime and the bus are up, so their memory
+// is already out of the free figure. What a rank takes after the check and
+// the plan does not list is the driver's records for the memory it hands
+// out: a page array, a descriptor and an IOMMU entry for every 4 KiB page.
+// kPageRecordShare is that cost as a share of the plan, measured on Ergo at
+// world 4 with a 262,144-token pool: 1.55 GiB for a 114.59 GiB plan (0.70
+// GiB of page arrays, 0.63 GiB of kernel slab and 0.22 GiB of IOMMU page
+// tables). The check adds it to the plan, which makes the headroom the
+// memory a node has free once it is listening: on that boot the head node
+// had 1.3 GiB free where the check's figures give 0.7, since the kernel
+// also dropped 0.6 GiB of library pages nothing had touched. The loader's
+// pinned staging mirror is a plan item that the resident families free
+// before their caches are allocated, so a load does not peak above the
+// steady state. An overshoot hangs the fabric rather than erroring, so the
+// head node must not run builds beside a serving world.
+constexpr double kPageRecordShare = 0.0135;
+// engine.memory_headroom_gib's default: the free memory the check leaves a
+// node.
+constexpr double kMemoryHeadroomGib = 1.5;
 
 std::string gib(double bytes) {
   return std::format("{:.2f} GiB", bytes / (1024.0 * 1024.0 * 1024.0));
@@ -1640,7 +1642,9 @@ void check_memory_plan(
   DGPP_CUDA_OK(cudaMemGetInfo(&free_bytes, &total_bytes));
   const size_t available = dgpp::host_memory_available_bytes();
   const size_t budget = std::max(free_bytes, available);
-  const size_t need = plan.total_bytes() + prefix_arena_bytes + engine_bytes;
+  const size_t planned = plan.total_bytes() + prefix_arena_bytes + engine_bytes;
+  const size_t records = static_cast<size_t>(static_cast<double>(planned) * kPageRecordShare);
+  const size_t need = planned + records;
   std::string items;
   for (const auto& it : plan.items) {
     if (it.device + it.pinned < (size_t{1} << 20)) continue;
@@ -1652,11 +1656,12 @@ void check_memory_plan(
                 rank, plan.context_tokens, items, gib(static_cast<double>(prefix_arena_bytes)),
                 gib(static_cast<double>(engine_bytes)));
   DGPP_LOG_INFO(
-      "rank {}: memory plan total {} ({} device + {} pinned) + {} headroom against {} free "
-      "(device free {} of {}, host available {})",
-      rank, gib(static_cast<double>(need)), gib(static_cast<double>(plan.device_bytes())),
+      "rank {}: memory plan total {} ({} device + {} pinned) + {} of driver page records + {} "
+      "headroom against {} free (device free {} of {}, host available {})",
+      rank, gib(static_cast<double>(planned)), gib(static_cast<double>(plan.device_bytes())),
       gib(static_cast<double>(plan.pinned_bytes() + prefix_arena_bytes + engine_bytes)),
-      gib(static_cast<double>(kMemoryHeadroomBytes)), gib(static_cast<double>(budget)),
+      gib(static_cast<double>(records)), gib(static_cast<double>(kMemoryHeadroomBytes)),
+      gib(static_cast<double>(budget)),
       gib(static_cast<double>(free_bytes)), gib(static_cast<double>(total_bytes)),
       gib(static_cast<double>(available)));
   if (need + kMemoryHeadroomBytes <= budget) return;
@@ -1669,13 +1674,16 @@ void check_memory_plan(
         static_cast<double>(plan.total_bytes()) - static_cast<double>(below.total_bytes());
     if (per_token > 0) {
       const double per = per_token / static_cast<double>(block_tokens);
-      const double fixed = static_cast<double>(plan.total_bytes()) -
-                           per * static_cast<double>(plan.context_tokens) +
-                           static_cast<double>(prefix_arena_bytes + engine_bytes +
-                                               kMemoryHeadroomBytes);
+      // The page records ride on every planned byte, the context's included.
+      const double with_records = 1.0 + kPageRecordShare;
+      const double fixed = (static_cast<double>(plan.total_bytes()) -
+                            per * static_cast<double>(plan.context_tokens) +
+                            static_cast<double>(prefix_arena_bytes + engine_bytes)) *
+                               with_records +
+                           static_cast<double>(kMemoryHeadroomBytes);
       const double room = static_cast<double>(budget) - fixed;
       const int64_t feasible =
-          room > 0 ? static_cast<int64_t>(room / per) / block_tokens * block_tokens : 0;
+          room > 0 ? static_cast<int64_t>(room / (per * with_records)) / block_tokens * block_tokens : 0;
       hint = std::format(
           " At {:.1f} KiB per context token, the largest kv_capacity this node holds as "
           "configured is about {} tokens.",
@@ -1692,11 +1700,12 @@ void check_memory_plan(
     top += (i ? ", " : "") + largest[i]->name + " " +
            gib(static_cast<double>(largest[i]->device + largest[i]->pinned));
   throw std::runtime_error(std::format(
-      "rank {}: the configuration needs {} plus {} headroom but this node has {} free — "
-      "refusing to allocate (the largest items: {}).{} Lower engine.kv_capacity, "
-      "engine.max_concurrency or engine.prefix_cache_gib, or choose a smaller "
-      "engine.kv_dtype.",
-      rank, gib(static_cast<double>(need)), gib(static_cast<double>(kMemoryHeadroomBytes)),
+      "rank {}: the configuration needs {} ({} planned and {} of driver page records) plus {} "
+      "headroom but this node has {} free — refusing to allocate (the largest items: {}).{} "
+      "Lower engine.kv_capacity, engine.max_concurrency or engine.prefix_cache_gib, or choose "
+      "a smaller engine.kv_dtype.",
+      rank, gib(static_cast<double>(need)), gib(static_cast<double>(planned)),
+      gib(static_cast<double>(records)), gib(static_cast<double>(kMemoryHeadroomBytes)),
       gib(static_cast<double>(budget)), top, hint));
 }
 

@@ -370,9 +370,10 @@ over the live requests:
 | 4 | 78.8 | 50.8 | 14.83 | 215.4 | 68.8 |
 
 Over HTTP, with prefill and the stream's start in the time, the template
-gives 38 tokens/s on one request of 400 tokens, 52 on four greedy requests
-and 41 on four at temperature 0.8, with the first text after 0.4 s at one
-request and 1.0 s at four.
+gives 38 tokens/s on one request of 400 tokens, 53 to 54 on four greedy
+requests and 42 to 44 on four at temperature 0.8, with the first text
+after 0.4 s at one request and 1.0 s at four. A 77,000-token prompt
+prefills in 161 s.
 
 The draft's rows count the passes after the sixteenth of eighty, past the
 ones that record a graph. The transcript is the plain decode's token for token at
@@ -405,32 +406,55 @@ the flag kernel. A 68-token prefill takes 380 ms (179 tokens/s).
 
 ### 7.1 Memory
 
-The weights are 107.70 GiB of a node's 123, so the context, the prefix
-cache and the recorded decode graphs share about 4 GiB, and the template
-is sized to that. Its plan at four request slots and a 131,072-token pool
-is 112.94 GiB a rank: 107.70 GiB of weights, 1.66 GiB of keys and values
-(the full layers' FP8 rows and the draft's bf16 planes, 13.3 KiB a token),
-0.67 GiB of draft weights, 0.25 GiB of prefix cache, 0.29 GiB of window
-rings, 1.59 GiB of recorded decode graphs and 0.8 GiB of activations,
-expert scratch and engine buffers.
+A node has 123.1 GiB and the weights are 107.7 of them. The table follows
+the head node through a boot of the template: four request slots, a
+262,144-token pool, a 0.25 GiB prefix cache and 56 recorded decode graphs.
+Free is the kernel's `MemFree`.
+
+| Step | Takes (GiB) | Free after (GiB) |
+|---|---|---|
+| The idle node | | 119.2 |
+| The server before it loads the model: 1.05 of bus buffers, 0.7 of library pages, 0.5 of CUDA runtime | 2.3 | 116.9 |
+| Weights | 107.7 | |
+| Keys and values for 262,144 tokens: the full layers' FP8 rows and the draft's bf16 planes, 13.3 KiB a token | 3.3 | |
+| Window rings of the sliding layers | 0.3 | |
+| Activations, expert scratch and layer objects | 0.6 | |
+| Draft weights and workspace | 0.8 | |
+| Prefix cache | 0.2 | |
+| 56 decode graphs and engine buffers | 1.7 | |
+| The driver's page records for all of that | 1.55 | 0.8 |
+| The kernel drops cached library pages nothing touched | -0.5 | 1.3 |
+
+The server's memory plan is the seven model rows, 114.59 GiB. The start-up
+check runs when the bus is up and passes when the plan, the page records
+and `engine.memory_headroom_gib` fit in the free memory it reads, 116.9
+GiB here. The template sets a headroom of 0.5 GiB.
+
+The page records are the driver's bookkeeping. It keeps a page array, a
+descriptor and an IOMMU entry for every 4 KiB page it hands out, which
+comes to 1.35 % of the memory: 0.70 GiB of page arrays, 0.63 GiB of kernel
+slab and 0.22 GiB of IOMMU page tables for this plan.
+
+Serving does not move the figure much. Four concurrent streams and a
+77,000-token prompt took the head node to 1.05 GiB free. The other nodes
+hold 1.35 to 1.4 GiB, since they run nothing else. No part of the server
+is in swap. The load does not peak above the running footprint: the loader
+frees its 2.4 GiB pinned staging mirror before the caches are allocated.
+
+The template leaves a node about 1 GiB, so the head node has no room for
+a build or a second model beside it. The kernel also keeps a floor of
+free pages that it raises under fragmentation
+(`vm.watermark_boost_factor`), 0.04 GiB at rest and 0.48 GiB raised.
 
 A pass with the draft's block is about 2,000 kernel nodes and its graph
 holds 28 MiB, half on the device and half on the host. The plan counts
 each at 29 MiB. The template schedules one verify depth a batch from four
 options, which makes 56 graphs. A depth for each request
 (`engine.mtp_schedule_per_request`) makes 104 at four options, 2.95 GiB.
-The check then refuses the head node even at a 32,768-token pool, by
-0.03 GiB.
-
-The check keeps 3 GiB beyond the plan, and a serving rank uses 2 of them:
-the plan does not count what the process holds besides its own
-allocations. On the head node the check sees 116.5 GiB free once the bus
-is up, the rank listens with 1.6 GiB available, and four concurrent
-streams leave 1.5 to 1.6 GiB. The other ranks have 0.2 to 0.3 GiB more. A
-build or a test run on the head node leaves about 1 GiB of page cache that
-the kernel does not count as available. The load does not peak above the
-running footprint: the loader frees its 2.7 GiB pinned staging mirror
-before the caches are allocated.
+Beside a 262,144-token pool that plan is 115.95 GiB and 117.52 GiB with
+its page records, 0.53 GiB more than the head node has free. It boots
+with a 131,072-token pool and leaves the head node 0.76 GiB under four
+streams.
 
 ## 8. Status
 
@@ -480,8 +504,12 @@ The draft model runs and is not tuned:
   for the whole batch verifies rows that fail: in one traced pass a
   request had all seven proposals accepted and its three neighbours none,
   and the batch verified three rows of each. The rule's graphs do not fit
-  a node beside this pack (section 7.1), so the template leaves it off. At one request the draft gives 42.1 against 25.6 on a code
-  prompt and 38.9 on a chat answer.
+  beside a 262,144-token pool (section 7.1), so the template keeps the
+  pool and leaves the rule off. Over HTTP at a 131,072-token pool the rule
+  gives 57.1 tokens/s on four greedy requests against 54.2, and the same
+  38.1 on one request and 44.4 on four at temperature 0.8. At one request
+  the draft gives 42.1 against 25.6 on a code prompt and 38.9 on a chat
+  answer.
 * A sampled request drafts the block's argmax (the family's
   `engine.mtp_draft` default) and follows the schedule. At temperature 0.8
   the draft gives 70.2 tokens/s against 46.4 plain at four requests. A

@@ -114,16 +114,16 @@ SpmBpe::SpmBpe(const minijson::Value& root) {
 
   const minijson::Value& vocab = need(model, "vocab");
   if (!vocab.is_object() || vocab.members().empty()) reject("model.vocab is not an object");
-  tokens_.assign(vocab.members().size(), std::string_view{});
-  vocab_.reserve(vocab.members().size() * 2);
+  tokens_.assign(vocab.members().size(), std::string{});
   for (const minijson::Member& m : vocab.members()) {
     const int64_t id = m.value.as_int(-1);
     if (id < 0 || id >= static_cast<int64_t>(tokens_.size()) || !tokens_[static_cast<size_t>(id)].empty() ||
         m.key.empty())
       reject("model.vocab is not a dense map of distinct ids");
     tokens_[static_cast<size_t>(id)] = m.key;
-    vocab_.emplace(std::string_view(m.key), static_cast<int32_t>(id));
   }
+  vocab_.reserve(tokens_.size() * 2);
+  for (size_t id = 0; id < tokens_.size(); ++id) vocab_.emplace(std::string_view(tokens_[id]), static_cast<int32_t>(id));
   for (int b = 0; b < 256; ++b) {
     char name[8];
     std::snprintf(name, sizeof name, "<0x%02X>", b);

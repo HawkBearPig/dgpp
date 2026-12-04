@@ -56,20 +56,27 @@ project procedures and design guidance live in `docs/`.
   `tests/cuda/ergo_draft_test.cpp` holds one draft as a bf16 checkpoint, a
   pack and a pack with its own head and compares their proposals at one
   and two ranks.
-- **Ergo's recorded decode graphs are in its memory plan, the plan
-  check's headroom is a key, and the template is sized to a real boot.** A
-  pass with the draft's block records a graph of about 28 MiB. The plan now
-  counts the variants a warm-up records for a family that says what one
-  holds (`graph_variant_bytes`, Ergo's 29 MiB with the draft and 11
-  without), and `engine.memory_headroom_gib` sets what a rank keeps free
-  beyond the plan (3 GiB by default). Ergo's weights leave about 4 GiB of a
-  node for the context, the prefix cache and the graphs. The template
-  shipped a 262,144-token pool and a depth for each request, which the
-  check refuses on a serving rank: its plan is 117.61 GiB and a rank sees
-  116.5 GiB free once its bus is up. The template now holds 131,072 tokens,
-  a 0.25 GiB prefix cache and one verify depth a batch from four options
-  (56 graphs, 1.59 GiB): the plan is 112.94 GiB, the head node listens with
-  1.6 GiB available and keeps 1.5 GiB under four concurrent streams.
+- **Ergo's recorded decode graphs are in its memory plan, and the plan
+  check counts what a rank takes.** A pass with the draft's block records a
+  graph of about 28 MiB. The plan now counts the variants a warm-up records
+  for a family that says what one holds (`graph_variant_bytes`, Ergo's 29
+  MiB with the draft and 11 without). The check adds the driver's page
+  records to the plan, 1.35 % of it: the driver keeps a page array, a
+  descriptor and an IOMMU entry for every 4 KiB page it hands out, 1.55 GiB
+  for Ergo's plan. `engine.memory_headroom_gib` is then the memory a node
+  has free once it is listening. Its default is 1.5 GiB, where the check
+  kept 3 GiB that also covered the records. Two changes give a serving rank
+  1.2 GiB back: the start-up memory lock takes pages as they are touched
+  (`MCL_ONFAULT`), so the unused text of the CUDA libraries stays on disk,
+  and Ergo's tokenizer frees its parsed `tokenizer.json`. The Ergo template
+  holds a 262,144-token pool, a 0.25 GiB prefix cache and one verify depth
+  a batch from four options (56 graphs, 1.59 GiB) under a headroom of 0.5
+  GiB. Its plan is 114.59 GiB against 116.9 GiB free on the head node.
+  Booted as shipped on four Sparks, the head node listens with 1.3 GiB free
+  and keeps 1.05 GiB under four streams and a 77,000-token prompt, and the
+  other nodes keep 1.35 to 1.4 GiB. A depth for each request needs 104
+  graphs (2.95 GiB), 0.53 GiB more than the head node has beside that pool.
+  It boots with a 131,072-token pool.
 - **Two published draft packs for Ergo, and the template names one.**
   `HawkBearPig/Ergo-dspark-EXL3-4bit` holds Amazon's draft with its layers
   at 4 bits and proposes through Ergo's head.

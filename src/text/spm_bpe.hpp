@@ -27,8 +27,8 @@
 // decode() returns a token's bytes: a byte token is its one byte, so a
 // character split over byte tokens comes out whole once the bytes are joined.
 //
-// The object keeps views into the parsed document, which its owner keeps
-// alive. Threading: built once, then const and thread-safe.
+// The object owns its strings: the parsed document it is built from can go
+// once it exists. Threading: built once, then const and thread-safe.
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -87,8 +87,8 @@ class SpmBpe {
   // A raw stretch with no special token in it.
   void encode_piece(std::string_view piece, std::vector<int64_t>* out) const;
 
+  std::vector<std::string> tokens_;        // by id; vocab_'s keys are views into these
   std::unordered_map<std::string_view, int32_t> vocab_;
-  std::vector<std::string_view> tokens_;   // by id
   std::vector<std::string> bytes_;         // by id: what decode returns for a base token
   int32_t ascii_[128];                     // a one-byte character's id, -1 outside the vocabulary
   int32_t byte_id_[256];                   // <0x00>..<0xFF>

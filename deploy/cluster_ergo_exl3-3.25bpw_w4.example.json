@@ -4,7 +4,7 @@
   "release": "",
   "engine": {
     "max_concurrency": 4,
-    "kv_capacity": 131072,
+    "kv_capacity": 262144,
     "kv_dtype": "fp8",
     "default_max_tokens": 32768,
     "queue_limit": 8,
@@ -20,6 +20,7 @@
     "mtp_schedule_options": 4,
     "mtp_schedule_per_request": false,
     "prefix_cache_gib": 0.25,
+    "memory_headroom_gib": 0.5,
     "admission": "full",
     "admission_window": 256,
     "sampling_candidates": 128,

@@ -1,5 +1,7 @@
 #include "text/tokenizer.hpp"
 
+#include <malloc.h>
+
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -735,6 +737,11 @@ Tokenizer Tokenizer::load(const std::string& path, size_t word_cache_entries) {
     t.spm_ = std::make_shared<const detail::SpmBpe>(root);
     for (const auto& a : t.spm_->added()) t.added_tokens_.push_back(AddedToken{a.id, a.content, a.special});
     t.max_id_ = t.spm_->vocab_size() - 1;
+    // The object owns its strings, so the document (a few hundred MiB as a
+    // tree for a vocabulary of this size) goes back to the system.
+    t.doc_ = minijson::parse("null");
+    std::string().swap(t.json_buf_);
+    malloc_trim(0);
     return t;
   }
 

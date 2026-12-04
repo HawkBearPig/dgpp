@@ -119,7 +119,7 @@ the wrappers, a resolved config, or explicitly export their settings.
 
 `dgpp-serve` raises its soft `RLIMIT_MEMLOCK` to the existing hard limit before
 CUDA/RDMA setup. It does this even with `DGPP_MLOCK=off`, which only disables
-the later optional `mlockall(MCL_CURRENT)` call. The bus starts before resident
+the later optional `mlockall` call. The bus starts before resident
 model construction and before that optional pin.
 
 Set `DGPP_LOG_LEVEL=debug` in `.env` or export it before launching to log the

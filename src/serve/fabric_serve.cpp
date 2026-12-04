@@ -603,8 +603,8 @@ std::string encode_journal_settings(const WorldSettings& s) {
   // a missing key to 0; a peer without the key would differ in the digest
   // and refuse the world, as every setting does).
   if (s.mtp_schedule_options > 0) out += std::format(",\"msopt\":{}", s.mtp_schedule_options);
-  // The plan check's headroom: absent at its default of 3 GiB.
-  if (s.memory_headroom_gib != 3.0) out += std::format(",\"mhgib\":{:.17g}", s.memory_headroom_gib);
+  // The plan check's headroom: absent at its default of 1.5 GiB.
+  if (s.memory_headroom_gib != 1.5) out += std::format(",\"mhgib\":{:.17g}", s.memory_headroom_gib);
   // The live-request limit (2026-11-15): absent when 0, like the cap above.
   if (s.mtp_schedule_max_live > 0) out += std::format(",\"msml\":{}", s.mtp_schedule_max_live);
   // The per-request verify depth: absent when off, like the two above.
@@ -978,7 +978,7 @@ JournalRecord decode_journal_line(std::string_view line) {
       if (const dgpp::minijson::Value* msopt = v.find("msopt")) s.mtp_schedule_options = static_cast<int>(msopt->as_int());
       else s.mtp_schedule_options = 0;
       if (const dgpp::minijson::Value* mhgib = v.find("mhgib")) s.memory_headroom_gib = mhgib->as_double();
-      else s.memory_headroom_gib = 3.0;
+      else s.memory_headroom_gib = 1.5;
       if (const dgpp::minijson::Value* msml = v.find("msml")) s.mtp_schedule_max_live = static_cast<int>(msml->as_int());
       else s.mtp_schedule_max_live = 0;
       if (const dgpp::minijson::Value* mspr = v.find("mspr")) s.mtp_schedule_per_request = mspr->as_int() != 0;

@@ -659,14 +659,17 @@ check their allocations before loading:
   hidden cache, every activation and scratch buffer, the prefix cache
   arena and the engine's own buffers, from the same formulas the
   constructors use — logs it itemized, and refuses to boot (exit 1, the
-  world never forms) when the plan plus 3 GiB of headroom exceeds the
-  node's free memory. The refusal names the largest items and the largest
+  world never forms) when the plan, the driver's page records (1.35 % of
+  the plan) and the headroom (`engine.memory_headroom_gib`, 1.5 GiB) exceed
+  the node's free memory. The headroom is then about what the node has
+  free once it is listening. The refusal names the largest items and the largest
   `kv_capacity` the node would hold as configured. `dgpp-serve --config
   /path/to/cluster.resolved.json --rank R --memory-plan` runs the check alone and
-  exits 0 or 1. A standalone run reads about 0.6 GiB more free memory than a
-  boot does, because a booting rank locks its pinned memory before it plans;
-  leave that much slack when sizing `kv_capacity` from one, or read the
-  ceiling out of a refusal.
+  exits 0 or 1. A standalone run reads more free memory than a boot does,
+  because a booting rank has its bus buffers and libraries up before it
+  plans. The difference grows with the width of the model's bus slots and
+  is 1.8 GiB on Ergo. Leave that much slack when sizing `kv_capacity` from
+  one, or read the ceiling out of a refusal.
 - the loader's own check that the resident footprint (+ 3 GiB headroom)
   fits the device's free memory remains as the second line and fails
   immediately with a clear message — never three minutes into a load.
@@ -674,9 +677,10 @@ check their allocations before loading:
   keeping the checkpoint page cache bounded during loading; the checkpoint's
   mmaps are released the
   moment the last layer is on the device (`GlmLayerStream::release_sources`).
-- the process *tries* to lock its memory (`mlockall(MCL_CURRENT)`, before
-  the model is constructed) as a safety net against swap-in faults in the
-  decode loop. This is optional: with the one-pass loader a rank with the
+- the process *tries* to lock its memory (`mlockall` with `MCL_CURRENT |
+  MCL_ONFAULT`, before the model is constructed) as a safety net against
+  swap-in faults in the decode loop. A page is locked once it is touched,
+  so the unused text of the CUDA libraries stays on disk. This is optional: with the one-pass loader a rank with the
   pin off measured identically (p99 46 ms, 0 stalls, no swap traffic over
   1000 steps). A finite `RLIMIT_MEMLOCK` is logged, not warned about;
   `DGPP_MLOCK=off` skips the attempt. RDMA registration still requires a

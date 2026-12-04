@@ -136,6 +136,7 @@ ErgoModel::ErgoModel(const ErgoConfig& cfg, const std::string& checkpoint_dir, i
     for (int l = 0; l < cfg_.num_hidden_layers; ++l) (void)loader_.load_layer(l);
     loader_.release_sources();
   }
+  log_memory_ledger(std::format("ergo rank {} with its weights", rank_));
   {
     SessionParams sp;
     sp.max_tokens = max_tokens;
@@ -171,6 +172,7 @@ ErgoModel::ErgoModel(const ErgoConfig& cfg, const std::string& checkpoint_dir, i
     window_.init(ws);
     snapshot_bytes_ = ErgoWindowCache::snapshot_bytes(ws);
   }
+  log_memory_ledger(std::format("ergo rank {} with its key/value pool and windows", rank_));
   const size_t M = static_cast<size_t>(max_tokens_);
   const size_t R = static_cast<size_t>(cfg_.num_experts_per_tok) + 1;
   resid_ = dev_alloc<float>(M * H);
@@ -210,6 +212,7 @@ ErgoModel::ErgoModel(const ErgoConfig& cfg, const std::string& checkpoint_dir, i
     h_route_weights_ = pinned_alloc<float>(layers * M * K);
   }
   build_layer_objects();
+  log_memory_ledger(std::format("ergo rank {} with its activations and layer objects", rank_));
   if (draft) {
     DFlash2Host host;
     host.hidden = H;
@@ -279,6 +282,7 @@ ErgoModel::ErgoModel(const ErgoConfig& cfg, const std::string& checkpoint_dir, i
     DGPP_LOG_INFO("ergo rank {}: DSpark draft {} ({} layers, {} proposals a pass, taps after {} target layers, {} weights)",
                   rank_, draft_dir, draft->num_hidden_layers, draft->drafts(), draft->target_layer_ids.size(),
                   draft->exl3_pack() ? (draft->own_head() ? "exl3 weights and head" : "exl3") : draft_fp8 ? "fp8" : "bf16");
+    log_memory_ledger(std::format("ergo rank {} with its draft", rank_));
   }
   DGPP_CUDA_OK(cudaStreamSynchronize(stream_));
 }

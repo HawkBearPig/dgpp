@@ -217,7 +217,7 @@ struct WorldSettings {
   int graph_batch_min_live = 0;
   int sampling_candidates = 0;
   double prefix_cache_gib = 0.0;
-  double memory_headroom_gib = 3.0;  // engine.memory_headroom_gib: every rank checks its plan the same way
+  double memory_headroom_gib = 1.5;  // engine.memory_headroom_gib: every rank checks its plan the same way
   std::string admission;
   int admission_window = 0;
   int prefill_budget_tokens = 0;  // settings: -1 = automatic; absent legacy field = disabled

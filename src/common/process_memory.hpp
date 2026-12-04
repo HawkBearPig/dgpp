@@ -14,8 +14,10 @@ bool raise_memlock_soft_limit(std::string* error = nullptr);
 // Capture before registration: a failed ibv_reg_mr rolls back its page charge.
 std::string memlock_status();
 
-// Pins every page the process currently maps into RAM (mlockall
-// MCL_CURRENT) and reports what happened.
+// Pins the pages of the process's current mappings into RAM as they are
+// touched (mlockall MCL_CURRENT | MCL_ONFAULT) and reports what happened. A
+// page nothing has touched stays on disk: the libraries' unused text is not
+// read in to be locked.
 //
 // Why a serving process wants this: the decode loop's host side is a few
 // hundred kilobytes of hot code and tables (tokenizer vocab, pick scratch,
