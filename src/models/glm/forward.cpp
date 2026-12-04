@@ -535,7 +535,7 @@ GlmDiagnosticModel::MemoryPlan GlmDiagnosticModel::plan_memory(
   dsa_cfg.latent_format = kv_format;
   DsaConfig::validate_config(dsa_cfg);
   const KdaGeometry kda_geo = KdaGeometry::from_config(kda_cfg);
-  const GlmMoeConfig moe_cfg = cfg.moe_config();
+  const MoeConfig moe_cfg = cfg.moe_config();
   const GlmMhcConfig mhc_cfg = cfg.mhc_config();
   if (max_cache_tokens < max_tokens) max_cache_tokens = max_tokens;
   const int64_t dsa_slots =
@@ -612,7 +612,7 @@ GlmDiagnosticModel::MemoryPlan GlmDiagnosticModel::plan_memory(
                                                   n_moe + (mtp ? 1 : 0), &pinned);
     plan.add("moe scratch", dev, pinned);
     if (cfg.routed_expert_format == GlmExpertFormat::Nvfp4Group16) {
-      GlmMoeConfig local_moe = moe_cfg;
+      MoeConfig local_moe = moe_cfg;
       local_moe.inter /= tp_world;
       plan.add("moe W4A4 activation workspace",
                GlmMoeLayer::w4a4_scratch_bytes(local_moe, max_tokens));
@@ -736,8 +736,8 @@ int64_t GlmDiagnosticModel::kv_blocks_for_tokens(int64_t tokens) const {
                                     : int64_t(0);
 }
 
-GlmMoeWeights GlmDiagnosticModel::moe_weights(const GlmMoeResident& r) {
-  GlmMoeWeights w;
+MoeWeights GlmDiagnosticModel::moe_weights(const GlmMoeResident& r) {
+  MoeWeights w;
   w.router_gate = r.router_gate;
   w.router_bias = r.router_bias;
   w.experts = r.experts.empty() ? nullptr : r.experts.data();
@@ -851,7 +851,7 @@ void GlmDiagnosticModel::preconstruct_layers() {
 }
 
 void GlmDiagnosticModel::enqueue_dense_mlp(
-    const uint16_t* x, uint16_t* out, const GlmQuantMatrix* dense,
+    const uint16_t* x, uint16_t* out, const QuantMatrix* dense,
     int tokens, cudaStream_t stream) {
   // The inter dim comes from the views: the full matrix at world=1, this
   // rank's column/row shard under TP (scratch is sized for the full I).

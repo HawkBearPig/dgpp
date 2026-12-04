@@ -123,11 +123,11 @@ class Inkling2MoeLayer {
 
   static size_t scratch_bytes(const Inkling2Config& cfg, const Inkling2LocalGeometry& geo, int max_tokens,
                               bool native);
-  static GlmMoeConfig router_config(const Inkling2Config& cfg, int local_inter);
+  static MoeConfig router_config(const Inkling2Config& cfg, int local_inter);
 
  private:
   Inkling2Config cfg_;
-  GlmMoeConfig router_cfg_;
+  MoeConfig router_cfg_;
   int hidden_, inter_, experts_, top_k_, max_tokens_;
   bool native_, resident_;
   std::vector<uint8_t> bound_;      // [layers]

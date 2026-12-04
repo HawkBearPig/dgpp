@@ -27,7 +27,7 @@ namespace dgpp {
 namespace {
 // The routed tables' per-matrix view (the per-projection form reads each
 // projection from its own table; the uniform forms from the one bound).
-MoeExpertView routed_view(const GlmMoeWeights& w, size_t i) {
+MoeExpertView routed_view(const MoeWeights& w, size_t i) {
   if (w.exl3()) return MoeExpertView::of(w.experts_exl3[i]);
   if (w.fp4_of(static_cast<int>(i % 3))) return MoeExpertView::of(w.experts_fp4[i]);
   if (w.packq()) return MoeExpertView::of(w.experts_packed[i]);
@@ -36,7 +36,7 @@ MoeExpertView routed_view(const GlmMoeWeights& w, size_t i) {
 // The routed inter slice: expert 0's gate rows in whichever table holds it
 // — under EXL3 the widest expert's (the slices alternate by parity:
 // exl3_expert_block_split), the buffers' width.
-int routed_inter_of(const GlmMoeWeights& w, int E) {
+int routed_inter_of(const MoeWeights& w, int E) {
   if (w.exl3()) {
     int64_t widest = 0;
     for (int e = 0; e < E; ++e) widest = std::max(widest, w.experts_exl3[static_cast<size_t>(e) * 3].rows);
@@ -48,7 +48,7 @@ int routed_inter_of(const GlmMoeWeights& w, int E) {
 }
 // The fp4 scale group of the layer's NVFP4 / MXFP4 matrices (kFp4Group
 // when there are none).
-int fp4_group_of(const GlmMoeWeights& w) {
+int fp4_group_of(const MoeWeights& w) {
   for (int i = 0; i < 3; ++i)
     if (w.fp4_of(i)) return w.experts_fp4[static_cast<size_t>(i)].scale_group;
   return kFp4Group;
@@ -71,7 +71,7 @@ void GlmMoeLayer::set_prefill_options(bool bf16_partials, bool fold_scales, bool
 bool GlmMoeLayer::prefill_bf16_partials() { return g_prefill_bf16_partials; }
 bool GlmMoeLayer::prefill_fold_scales() { return g_prefill_fold_scales; }
 
-size_t GlmMoeLayer::scratch_bytes(const GlmMoeConfig& cfg, int max_tokens,
+size_t GlmMoeLayer::scratch_bytes(const MoeConfig& cfg, int max_tokens,
                                   int decode_slots, int graph_table_slots,
                                   size_t* pinned_bytes) {
   const size_t M = static_cast<size_t>(std::max(max_tokens, 0));
@@ -130,12 +130,12 @@ size_t GlmMoeLayer::scratch_bytes(const GlmMoeConfig& cfg, int max_tokens,
   return dev;
 }
 
-GlmMoeLayer::GlmMoeLayer(const GlmMoeWeights& weights, const GlmMoeConfig& cfg,
+GlmMoeLayer::GlmMoeLayer(const MoeWeights& weights, const MoeConfig& cfg,
                           int max_tokens, int decode_slots,
                           int graph_table_slots)
     : w_(weights), cfg_(cfg), max_tokens_(max_tokens),
       decode_slots_(decode_slots), graph_table_slots_(graph_table_slots) {
-  GlmMoeConfig::validate_config(cfg_);
+  MoeConfig::validate_config(cfg_);
   if (max_tokens_ <= 0)
     throw std::invalid_argument("GlmMoeLayer: max_tokens must be positive");
   if (decode_slots_ < 0)
@@ -487,7 +487,7 @@ void GlmMoeLayer::check_expert_geometry() const {
     return;
   }
   if (w_.packq()) {
-    const GlmPackedMatrix& g0 = w_.experts_packed[0];
+    const PackedMatrix& g0 = w_.experts_packed[0];
     if (w_.routed_hadamard32() && g0.rows % 32 != 0)
       throw std::runtime_error("GlmMoeLayer: the H32 input rotation needs the routed inter slice a multiple of 32");
     if (a8 && (g0.rows % 128 != 0 || H % 128 != 0))
@@ -495,7 +495,7 @@ void GlmMoeLayer::check_expert_geometry() const {
     if (!a8 && g0.bits != 4 && g0.bits != 8)
       throw std::runtime_error("GlmMoeLayer: the packed routed width must be 4 or 8");
     for (int e = 0; e < E; ++e) {
-      const GlmPackedMatrix* m = w_.experts_packed + static_cast<size_t>(e) * 3;
+      const PackedMatrix* m = w_.experts_packed + static_cast<size_t>(e) * 3;
       if (m[0].cols != H || m[1].cols != H || m[0].rows != g0.rows ||
           m[1].rows != g0.rows || m[2].rows != H || m[2].cols != g0.rows ||
           !m[0].packed || !m[1].packed || !m[2].packed || !m[0].scales || !m[1].scales ||
@@ -529,7 +529,7 @@ void GlmMoeLayer::check_expert_geometry() const {
     if (!a8 && packed_mixed346(g0.scale_fmt))
       throw std::runtime_error("GlmMoeLayer: Mixed346 triples need the int8 activation transform");
     if (has_shared()) {
-      const GlmPackedMatrix* sh = w_.shared_packed;
+      const PackedMatrix* sh = w_.shared_packed;
       if (sh[0].rows != sh[1].rows || sh[2].cols != sh[0].rows || sh[2].rows != H ||
           sh[0].cols != H || sh[1].cols != H || !sh[0].packed || !sh[1].packed ||
           !sh[2].packed || !sh[0].scales || !sh[1].scales || !sh[2].scales)
@@ -563,20 +563,20 @@ void GlmMoeLayer::check_expert_geometry() const {
       const int64_t want_rows = i == 2 ? H : I_r, want_cols = i == 2 ? I_r : H;
       const size_t at = static_cast<size_t>(e) * 3 + static_cast<size_t>(i);
       if (w_.fp4_of(i)) {
-        const GlmFp4Matrix& m = w_.experts_fp4[at];
+        const Fp4Matrix& m = w_.experts_fp4[at];
         if (!m.payload || !m.scales || m.rows != want_rows || m.cols != want_cols || m.scale_group != fp4_group ||
             (needs_global && !m.global_scale))
           throw std::runtime_error("GlmMoeLayer: inconsistent fp4 routed expert matrices (expert " +
                                    std::to_string(e) + ")");
       } else {
-        const GlmQuantMatrix& m = w_.experts[at];
+        const QuantMatrix& m = w_.experts[at];
         if (!m.payload || !m.scales || m.rows != want_rows || m.cols != want_cols)
           throw std::runtime_error("GlmMoeLayer: inconsistent routed expert matrices (expert " +
                                    std::to_string(e) + ")");
         // One scale grid per matrix index across the experts (the sliced
         // axis re-blocked at a power of two >= 16: gate/up rows, down
         // columns; the other axis stays the checkpoint's 128).
-        const GlmQuantMatrix& gi = w_.experts[static_cast<size_t>(i)];
+        const QuantMatrix& gi = w_.experts[static_cast<size_t>(i)];
         if (m.scale_block_rows != gi.scale_block_rows || m.scale_block_cols != gi.scale_block_cols ||
             !grid_ok(m.scale_block_rows) || !grid_ok(m.scale_block_cols))
           throw std::runtime_error("GlmMoeLayer: inconsistent or unsupported expert scale grid (expert " +
@@ -585,7 +585,7 @@ void GlmMoeLayer::check_expert_geometry() const {
     }
   }
   if (has_shared() && w_.shared_nvfp4()) {
-    const GlmFp4Matrix* sh = w_.shared_fp4;
+    const Fp4Matrix* sh = w_.shared_fp4;
     if (sh[0].rows != sh[1].rows || sh[2].cols != sh[0].rows || sh[2].rows != H ||
         sh[0].cols != H || sh[1].cols != H ||
         sh[0].scale_group != fp4_group || sh[1].scale_group != fp4_group ||
@@ -1033,7 +1033,7 @@ void GlmMoeLayer::ensure_act_qdq(cudaStream_t stream) {
   launch_fill_f32(d_unit_w_, static_cast<int>(T * K), 1.0f, stream);
 }
 
-size_t GlmMoeLayer::act_recipe_bytes(const GlmMoeConfig& cfg, int max_tokens) {
+size_t GlmMoeLayer::act_recipe_bytes(const MoeConfig& cfg, int max_tokens) {
   const size_t T = static_cast<size_t>(max_tokens), K = static_cast<size_t>(cfg.top_k);
   const size_t H = static_cast<size_t>(cfg.hidden);
   const size_t act_stride = (static_cast<size_t>(cfg.inter) + 15) / 16 * 16;
@@ -1061,7 +1061,7 @@ void GlmMoeLayer::ensure_a8w4(int routed_inter) {
 bool GlmMoeLayer::shared_a8w8_ok(int inter) {
   if (!has_shared() || w_.shared_nvfp4() || w_.shared_packq() || w_.exl3()) return false;
   if (!moe_grouped_a8w4_supported(cfg_.hidden) || !moe_grouped_a8w4_supported(inter)) return false;
-  for (const GlmQuantMatrix& m : w_.shared)
+  for (const QuantMatrix& m : w_.shared)
     if (m.payload == nullptr || m.scales == nullptr || m.scale_block_rows != 32 || m.scale_block_cols != 32 ||
         reinterpret_cast<uintptr_t>(m.payload) % 16 != 0)
       return false;
@@ -1071,7 +1071,7 @@ bool GlmMoeLayer::shared_a8w8_ok(int inter) {
     // bytes; this guards a grid that was ever rescaled).
     a8w8_checked_ = true;
     a8w8_pow2_ = true;
-    for (const GlmQuantMatrix& m : w_.shared) {
+    for (const QuantMatrix& m : w_.shared) {
       const size_t n = static_cast<size_t>((m.rows + 31) / 32) * static_cast<size_t>((m.cols + 31) / 32);
       std::vector<uint32_t> bits(n);
       DGPP_CUDA_OK(cudaMemcpy(bits.data(), m.scales, n * sizeof(float), cudaMemcpyDefault));
@@ -1134,7 +1134,7 @@ static bool moe_w4a4_eligible(int hidden, int inter, size_t rows) {
          hidden % 64 == 0 && inter % 64 == 0 && hidden <= 16384 && inter <= 16384;
 }
 
-size_t GlmMoeLayer::w4a4_scratch_bytes(const GlmMoeConfig& cfg, int max_tokens,
+size_t GlmMoeLayer::w4a4_scratch_bytes(const MoeConfig& cfg, int max_tokens,
                                        bool /*calibrated*/) {
   const size_t rows =
       static_cast<size_t>(std::max(max_tokens, 0)) * (cfg.top_k + cfg.n_shared_experts);
@@ -1607,8 +1607,8 @@ constexpr bool kSlotStreamingAtOneRow = true;
 bool GlmMoeLayer::shared_aside_takes(bool with_shared, int tokens) const {
   if (!cfg_.shared_mma_aside || !with_shared || d_sh_gate_ == nullptr) return false;
   if (w_.shared_nvfp4() || w_.packq() || w_.shared[0].payload == nullptr) return false;
-  const GlmQuantMatrix& g = w_.shared[0];
-  const GlmQuantMatrix& d = w_.shared[2];
+  const QuantMatrix& g = w_.shared[0];
+  const QuantMatrix& d = w_.shared[2];
   const auto pow2 = [](int b) { return b > 0 && (b & (b - 1)) == 0; };
   if (!pow2(g.scale_block_rows) || !pow2(g.scale_block_cols) || !pow2(d.scale_block_rows) || !pow2(d.scale_block_cols) ||
       g.scale_block_cols < 16 || d.scale_block_cols < 16)
@@ -1620,14 +1620,14 @@ bool GlmMoeLayer::shared_aside_takes(bool with_shared, int tokens) const {
 }
 
 // Whether this decode launch runs the shared expert in its own launches
-// (GlmMoeConfig::shared_run_lane): two rows or more, an FP8 shared expert
+// (MoeConfig::shared_run_lane): two rows or more, an FP8 shared expert
 // on launch arguments, and shapes the fp8 core takes.
 bool GlmMoeLayer::shared_lane_takes(bool with_shared, int tokens) const {
   if (!cfg_.shared_run_lane || !with_shared || sh_lane_ == nullptr || tokens < 2) return false;
   if (w_.shared_nvfp4() || w_.packq() || w_.exl3() || w_.shared[0].payload == nullptr) return false;
   const auto pow2 = [](int b) { return b > 0 && (b & (b - 1)) == 0; };
   for (int m = 0; m < 3; ++m) {
-    const GlmQuantMatrix& q = w_.shared[m];
+    const QuantMatrix& q = w_.shared[m];
     if (q.payload == nullptr || q.scales == nullptr || (reinterpret_cast<uintptr_t>(q.payload) & 15u) != 0 ||
         !pow2(q.scale_block_rows) || !pow2(q.scale_block_cols) || q.scale_block_cols < 16)
       return false;
@@ -1665,16 +1665,16 @@ void GlmMoeLayer::enqueue_decode_impl(const uint16_t* hidden, uint16_t* out_bf16
   const int H = cfg_.hidden, E = cfg_.n_experts, K = cfg_.top_k;
   check_expert_geometry();
 
-  // 0. The shared expert aside (GlmMoeConfig::shared_mma_aside): gate and up
+  // 0. The shared expert aside (MoeConfig::shared_mma_aside): gate and up
   //    on the two side streams, forked HERE — before the router, so both
   //    start at once — then the activation and the down GEMV behind them,
   //    their rows into the shared slots of d_slot_down_; joined before the
   //    accumulation.
   const bool shared_aside = shared_aside_takes(with_shared, tokens);
   if (shared_aside) {
-    const GlmQuantMatrix& g = w_.shared[0];
-    const GlmQuantMatrix& u = w_.shared[1];
-    const GlmQuantMatrix& d = w_.shared[2];
+    const QuantMatrix& g = w_.shared[0];
+    const QuantMatrix& u = w_.shared[1];
+    const QuantMatrix& d = w_.shared[2];
     const int I_sh = static_cast<int>(g.rows);
     const auto log2_of = [](int b) {
       int sft = 0;
@@ -1701,7 +1701,7 @@ void GlmMoeLayer::enqueue_decode_impl(const uint16_t* hidden, uint16_t* out_bf16
     DGPP_CUDA_OK(cudaEventRecord(sh_join_, sh_side_[0]));
   }
 
-  // 0b. The shared expert's lane (GlmMoeConfig::shared_run_lane): forked
+  // 0b. The shared expert's lane (MoeConfig::shared_run_lane): forked
   //     here, at the layer's input, and launched behind the router's own
   //     launches so the router's blocks are placed first; its rows go into
   //     the shared slots of d_slot_act_ and d_slot_down_.
@@ -1712,9 +1712,9 @@ void GlmMoeLayer::enqueue_decode_impl(const uint16_t* hidden, uint16_t* out_bf16
   //    on device.
   route(hidden, tokens, stream, d_router_counters_);
   if (shared_lane) {
-    const GlmQuantMatrix& g = w_.shared[0];
-    const GlmQuantMatrix& u = w_.shared[1];
-    const GlmQuantMatrix& d = w_.shared[2];
+    const QuantMatrix& g = w_.shared[0];
+    const QuantMatrix& u = w_.shared[1];
+    const QuantMatrix& d = w_.shared[2];
     const int I_sh = static_cast<int>(g.rows);
     const int I_row = routed_inter_of(w_, cfg_.n_experts);  // the slot launches' act stride
     const auto log2_of = [](int b) {

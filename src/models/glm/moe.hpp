@@ -48,7 +48,7 @@ namespace dgpp {
 // + 1e-20, then routed_scaling_factor).
 enum class MoeRouterMode { SigmoidBias, SoftmaxTopk, SqrtSoftplusBias };
 
-struct GlmMoeConfig {
+struct MoeConfig {
   int hidden = 4096;
   int inter = 2048;          // moe_intermediate_size (per expert)
   int n_experts = 288;
@@ -139,9 +139,9 @@ struct GlmMoeConfig {
     return elems / 2 + elems / 32;
   }
 
-  static void validate_config(const GlmMoeConfig& c) {
+  static void validate_config(const MoeConfig& c) {
     auto fail = [](const char* what) {
-      throw std::invalid_argument(std::string("GlmMoeConfig: ") + what);
+      throw std::invalid_argument(std::string("MoeConfig: ") + what);
     };
     if (c.hidden <= 0 || c.inter <= 0) fail("hidden/inter must be positive");
     if (c.n_experts <= 0) fail("n_experts must be positive");
@@ -168,22 +168,22 @@ struct GlmMoeConfig {
 // the full I). Slicing instead of assigning whole experts to ranks keeps the
 // per-rank bytes identical for every routing (top_k * 3 slices, always),
 // which is what removes the busiest-rank wait at the FFN boundary.
-struct GlmMoeWeights {
+struct MoeWeights {
   const uint16_t* router_gate = nullptr;  // bf16 [n_experts, hidden]
   const float* router_bias = nullptr;     // f32 [n_experts] (null: SoftmaxTopk)
-  GlmQuantMatrix shared[3];               // gate, up, down (FP8; unset when n_shared_experts == 0)
+  QuantMatrix shared[3];               // gate, up, down (FP8; unset when n_shared_experts == 0)
   // The shared expert in NVFP4 (2026-09-09, GLM-4.7, docs/glm47_plan.md
   // D3): the routed experts' shapes exactly (one expert wide), so the
   // slot and grouped launches read it as view-table entry n_experts
   // through the fp4 core. payload null = the FP8 shared triple above.
-  GlmFp4Matrix shared_fp4[3];
+  Fp4Matrix shared_fp4[3];
   bool shared_nvfp4() const { return shared_fp4[0].payload != nullptr; }
   // The routed experts in exactly one of the two formats (the layer's
   // GlmExpertFormat): FP8 block-128 triples or NVFP4 triples, [n_experts *
   // 3] gate,up,down either way. The shared expert is FP8 under both for
   // GLM-5.3 (the composed hybrid); NVFP4 for GLM-4.7.
-  const GlmQuantMatrix* experts = nullptr;
-  const GlmFp4Matrix* experts_fp4 = nullptr;
+  const QuantMatrix* experts = nullptr;
+  const Fp4Matrix* experts_fp4 = nullptr;
   // The uniform NVFP4 / MXFP4 table (every routed matrix in experts_fp4).
   bool nvfp4() const { return experts_fp4 != nullptr && experts == nullptr; }
   // The per-projection form (2026-10-22, docs/flint_plan.md D2): BOTH
@@ -213,9 +213,9 @@ struct GlmMoeWeights {
   // view-table entry n_experts through the packed core (the slot kernels'
   // one table: a packed routed table needs a packed shared expert, or
   // none). Exactly one of experts / experts_fp4 / experts_packed is set.
-  GlmPackedMatrix shared_packed[3];
+  PackedMatrix shared_packed[3];
   bool shared_packq() const { return shared_packed[0].packed != nullptr; }
-  const GlmPackedMatrix* experts_packed = nullptr;
+  const PackedMatrix* experts_packed = nullptr;
   bool packq() const { return experts_packed != nullptr; }
   // The routed experts' input transform (2026-10-08, the NF4I8
   // checkpoint): kMoeInputHadamard32 rotates every routed projection's
@@ -268,11 +268,11 @@ struct MoeExpertView {
     while ((1 << s) < block) ++s;
     return s;
   }
-  static MoeExpertView of(const GlmQuantMatrix& m) {
+  static MoeExpertView of(const QuantMatrix& m) {
     return MoeExpertView{m.payload, m.scales, nullptr, nullptr,
                          shift_of(m.scale_block_rows), shift_of(m.scale_block_cols)};
   }
-  static MoeExpertView of(const GlmFp4Matrix& m) {
+  static MoeExpertView of(const Fp4Matrix& m) {
     MoeExpertView v{m.payload, nullptr, m.scales, m.global_scale, 7, 7};
     v.fp4_group = m.scale_group;
     return v;
@@ -286,7 +286,7 @@ struct MoeExpertView {
   const uint16_t* packed_scales = nullptr;
   int bits = 0;
   int packed_scale_fmt = 0;
-  static MoeExpertView of(const GlmPackedMatrix& m) {
+  static MoeExpertView of(const PackedMatrix& m) {
     MoeExpertView v;
     v.payload = reinterpret_cast<const uint8_t*>(m.packed);
     v.packed_scales = m.scales;

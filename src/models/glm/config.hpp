@@ -198,7 +198,7 @@ struct GlmTextConfig {
   KdaConfig kda_config() const;
   DsaConfig dsa_config() const;
   GlmMhcConfig mhc_config() const;
-  GlmMoeConfig moe_config() const;
+  MoeConfig moe_config() const;
 
   int num_kda_layers() const;
   int num_dsa_layers() const;

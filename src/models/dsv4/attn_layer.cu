@@ -293,7 +293,7 @@ void Dsv4AttnLayer::upload_dense_views(int tokens, cudaStream_t stream) {
   const size_t grid = size_t(1) << kGrid;
   const int views = kViewWoA + lg;
   if (views > kDenseViewsMax) throw std::logic_error("dsv4 attention: more dense views than the table holds");
-  const auto sub = [&](const GlmQuantMatrix& m, size_t row_off, size_t cols) {
+  const auto sub = [&](const QuantMatrix& m, size_t row_off, size_t cols) {
     MoeExpertView v;
     v.payload = m.payload + row_off * cols;
     v.scales = m.scales + (row_off / grid) * ((cols + grid - 1) / grid);
@@ -344,7 +344,7 @@ void Dsv4AttnLayer::project_kv(const void* hidden_in, int tokens, const int64_t*
 // before it have been consumed, so the L2 never holds more than about one
 // window ahead of the chain (24 MB on the GB10).
 
-void Dsv4AttnLayer::window_fp8(const GlmQuantMatrix& m) {
+void Dsv4AttnLayer::window_fp8(const QuantMatrix& m) {
   if (m.payload) prefetch_->add(m.payload, size_t(m.rows) * size_t(m.cols));
   if (m.scales) prefetch_->add(m.scales, m.scale_bytes());
 }

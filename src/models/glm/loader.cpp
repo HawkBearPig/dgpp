@@ -312,10 +312,10 @@ struct BuildCtx : WeightBuilder<GlmExpectedTensor> {
       uint16_t* qkv_a = static_cast<uint16_t*>(
           bump.alloc(static_cast<size_t>(qa.shape[0] + kva.shape[0]) *
                      static_cast<size_t>(hidden) * 2));
-      const GlmQuantMatrix qa_q = load_quant(p + "q_a_proj.weight");
+      const QuantMatrix qa_q = load_quant(p + "q_a_proj.weight");
       jobs.push_back(DequantJob{qa_q.payload, qa_q.scales, qkv_a, qa_q.rows,
                                 qa_q.cols});
-      const GlmQuantMatrix kva_q =
+      const QuantMatrix kva_q =
           load_quant(p + "kv_a_proj_with_mqa.weight");
       jobs.push_back(DequantJob{
           kva_q.payload, kva_q.scales,

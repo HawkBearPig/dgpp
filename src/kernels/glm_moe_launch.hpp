@@ -22,7 +22,7 @@ namespace dgpp {
 // inputs (near-tie certification needs every expert's true biased score).
 void launch_moe_router(const uint16_t* hidden, const uint16_t* gate,
                        const float* bias, int32_t* ids, float* weights,
-                       float* scores, float* biased, const GlmMoeConfig& cfg,
+                       float* scores, float* biased, const MoeConfig& cfg,
                        int tokens, cudaStream_t stream,
                        int* counters = nullptr,
                        bool allow_tiled = true);
@@ -35,7 +35,7 @@ void launch_moe_router(const uint16_t* hidden, const uint16_t* gate,
 // device int64 [n_tokens] in the hidden rows' order.
 void launch_moe_hash_routes(const int64_t* tokens, const int32_t* tid2eid,
                             const float* scores, int32_t* ids, float* weights,
-                            const GlmMoeConfig& cfg, int vocab, int n_tokens,
+                            const MoeConfig& cfg, int vocab, int n_tokens,
                             cudaStream_t stream);
 
 // swiglu with asymmetric clamps: gate clamp_max only, up clamp both; two
@@ -369,10 +369,10 @@ void launch_moe_grouped_mma_fp4_ref_f32(const uint16_t* act, size_t act_stride,
                                         const int32_t* act_rows = nullptr,
                                         int variant = 0);
 void launch_dense_mma_fp4_bf16(const uint16_t* act, size_t act_stride,
-                               const GlmFp4Matrix& w, uint16_t* out, int m, int n,
+                               const Fp4Matrix& w, uint16_t* out, int m, int n,
                                int k, cudaStream_t stream);
 void launch_dense_mma_fp4_f32(const uint16_t* act, size_t act_stride,
-                              const GlmFp4Matrix& w, float* out, int m, int n,
+                              const Fp4Matrix& w, float* out, int m, int n,
                               int k, cudaStream_t stream);
 // The dense matrix through the PRODUCTION ldmatrix kernel (the grouped
 // launcher with one segment): bitwise the dense reference above

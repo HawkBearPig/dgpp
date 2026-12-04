@@ -86,7 +86,7 @@ void pt_quant_input(const QwenPtAttnView& pt, const uint16_t* in, int tokens, in
 // (its chunked fp8 GEMV at decode rows, the tile kernel above them —
 // 2026-09-10). One of w / w8.payload is set.
 void gemm_dense(const QwenGemmWorkspace& g, const uint16_t* act, int64_t act_stride,
-                const uint16_t* w, const GlmQuantMatrix& w8, void* out, GemmOut out_type, int m,
+                const uint16_t* w, const QuantMatrix& w8, void* out, GemmOut out_type, int m,
                 int n, int k, cudaStream_t stream) {
   if (w8.payload) {
     if (w8.rows != n || w8.cols != k)

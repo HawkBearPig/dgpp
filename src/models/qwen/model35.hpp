@@ -483,7 +483,7 @@ class Qwen35Model : public SessionModel<Qwen35Model> {
   // before the MLP fold. Bit-identical on or off: nothing is written.
   void prefetch_add(const void* p, size_t bytes);
   void prefetch_bf16(const uint16_t* w, size_t bytes);
-  void prefetch_fp8(const GlmQuantMatrix& q);
+  void prefetch_fp8(const QuantMatrix& q);
   void prefetch_ffn_side(const Qwen35LayerResident& r);
   void prefetch_attention_side(int layer);
   void prefetch_head();
@@ -520,7 +520,7 @@ class Qwen35Model : public SessionModel<Qwen35Model> {
   // head at construction under engine.draft_head.
   DraftHead draft_head_;
   HeadMatrix draft_head_matrix() const;
-  GlmQuantMatrix head_fp8_view_;  // the boot fp8 head copy as a matrix view (head_fp8_ / head_scales_)
+  QuantMatrix head_fp8_view_;  // the boot fp8 head copy as a matrix view (head_fp8_ / head_scales_)
   // The bf16 decode weights' 12-bit companions (engine.bf16_weights, #88):
   // the DFlash2 drafter's layers and fc taps, the MTP fc, the bf16 lm head.
   // This family keeps the bf16 bytes beside them under either packed mode
@@ -644,7 +644,7 @@ class Qwen35Model : public SessionModel<Qwen35Model> {
   MoeExpertView* fp4_views_ = nullptr;  // [layers x 3] resident, [3] slot streaming
   int fp4_view_layers_ = 0;             // 0 = slot mode (streaming)
   // MoE MLP (is_moe): the routed chain over this rank's expert slice.
-  GlmMoeConfig moe_cfg_ = {};
+  MoeConfig moe_cfg_ = {};
   std::unique_ptr<QwenMoeLayer> moe_;
   // MTP draft scratch at max_tokens rows (null when MTP is off): embed rows
   // and their norm, the gathered/gated main hidden and its norm, the

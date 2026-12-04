@@ -31,7 +31,7 @@ struct Scratch {
     return static_cast<T*>(p);
   }
 };
-void linear(const uint16_t* x, const GlmQuantMatrix& w, uint16_t* y, int rows, cudaStream_t stream,
+void linear(const uint16_t* x, const QuantMatrix& w, uint16_t* y, int rows, cudaStream_t stream,
             const uint8_t* codes = nullptr, const uint8_t* scales = nullptr) {
   if (codes) {
     launch_mxfp8_gemm_bf16(codes, scales, w.payload, w.scales_e8m0, y, rows,

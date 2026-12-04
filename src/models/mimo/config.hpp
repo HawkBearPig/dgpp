@@ -127,7 +127,7 @@ struct MimoTextConfig {
   // The routed chain's configuration (models/glm/moe.hpp): the sigmoid
   // router with its selection bias, no shared expert, no swiglu clamps.
   // `local_inter` is this rank's slice of moe_intermediate_size.
-  GlmMoeConfig moe_config(int local_inter) const;
+  MoeConfig moe_config(int local_inter) const;
 };
 
 }  // namespace dgpp

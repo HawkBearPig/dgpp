@@ -49,7 +49,7 @@ struct Matrix {
     }
     scales.p[0] = 0;  // zero scales must also have exact semantics
   }
-  dgpp::GlmPackedMatrix view() const { return {packed.p, scales.p, n, k, bits, sf}; }
+  dgpp::PackedMatrix view() const { return {packed.p, scales.p, n, k, bits, sf}; }
   double value(int row, int col) const {
     const int per = 32 / bits;
     const int g = group();
@@ -353,7 +353,7 @@ DGPP_TEST(packq_gemm_mixed346_grouped_matches_oracle) {
       for (size_t i = 0; i < static_cast<size_t>(n) * k / dgpp::packed_scale_group(sf); ++i)
         scales.p[i] = dgpp::float_to_bf16_bits(static_cast<float>(std::exp2(rng.unit() * 3) * base));
     }
-    dgpp::GlmPackedMatrix view() const { return {packed.p, scales.p, n, k, bits, sf}; }
+    dgpp::PackedMatrix view() const { return {packed.p, scales.p, n, k, bits, sf}; }
     int level(int row, int col) const { return dgpp::packq_level(packed.p, k, bits, row, col, sf); }
     double scale(int row, int col) const {
       const int g = dgpp::packed_scale_group(sf);
@@ -514,7 +514,7 @@ DGPP_TEST(packq_gemm_mixed346_grouped_matches_oracle) {
 DGPP_TEST(packq_gemm_rejects_invalid_geometry) {
   Matrix w(4, 16, 64, 919);
   Buffer<uint16_t> a(64), out(16);
-  auto rejects = [&](dgpp::GlmPackedMatrix matrix, int stride, int n, int k) {
+  auto rejects = [&](dgpp::PackedMatrix matrix, int stride, int n, int k) {
     try {
       dgpp::launch_packq_gemm_bf16(a.p, stride, matrix, out.p, 1, n, k, nullptr);
     } catch (const std::invalid_argument&) {

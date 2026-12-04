@@ -28,7 +28,7 @@ namespace {
 
 // A quantized matrix's two device ranges (payload and block scales are
 // separate allocations), handed to the prefetcher as such.
-void prefetch_quant(WeightPrefetcher& pf, const GlmQuantMatrix& m) {
+void prefetch_quant(WeightPrefetcher& pf, const QuantMatrix& m) {
   pf.add(m.payload, static_cast<size_t>(m.rows) * m.cols);
   pf.add(m.scales,
          static_cast<size_t>((m.rows + 127) / 128) * ((m.cols + 127) / 128) *

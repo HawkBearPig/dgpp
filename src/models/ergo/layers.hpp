@@ -169,7 +169,7 @@ class ErgoMoeLayer {
   static size_t scratch_bytes(const ErgoConfig& cfg, const ErgoLocalGeometry& geo, int max_tokens);
 
  private:
-  GlmMoeConfig router_;
+  MoeConfig router_;
   int hidden_, max_tokens_;
   int inter_max_;  // the widest intermediate slice: the act rows' stride
   float eps_;

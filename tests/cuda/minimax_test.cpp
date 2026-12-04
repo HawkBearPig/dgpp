@@ -69,7 +69,7 @@ void rectangular_slice(const uint8_t* local, int rows, int cols, const uint8_t* 
                        b.begin() + static_cast<size_t>(r + row0) * full_cols + col0),
             "TP slice changed checkpoint bytes");
 }
-void matrix_slice(const GlmQuantMatrix& a, const GlmQuantMatrix& b, int rank, bool columns,
+void matrix_slice(const QuantMatrix& a, const QuantMatrix& b, int rank, bool columns,
                   bool replicated = false) {
   const int row0 = !columns && !replicated ? rank * a.rows : 0;
   const int col0 = columns && !replicated ? rank * a.cols : 0;

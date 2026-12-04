@@ -87,7 +87,7 @@ int main(int argc, char** argv) {
       packq = !std::strcmp(f, "packq");
     }
   }
-  dgpp::GlmMoeConfig cfg;
+  dgpp::MoeConfig cfg;
   cfg.inter = inter;  // the per-rank slice
   if (experts > 0) cfg.n_experts = experts;
   if (hidden_opt > 0) cfg.hidden = hidden_opt;
@@ -118,9 +118,9 @@ int main(int argc, char** argv) {
   }
   // (E+1)*3 matrices: gate/up [I,H] + down [H,I] per expert, then shared.
   const int mats = (E + 1) * 3;
-  std::vector<dgpp::GlmQuantMatrix> qm(static_cast<size_t>(mats));
-  std::vector<dgpp::GlmFp4Matrix> fm(static_cast<size_t>(E) * 3);
-  std::vector<dgpp::GlmPackedMatrix> pm(static_cast<size_t>(mats));
+  std::vector<dgpp::QuantMatrix> qm(static_cast<size_t>(mats));
+  std::vector<dgpp::Fp4Matrix> fm(static_cast<size_t>(E) * 3);
+  std::vector<dgpp::PackedMatrix> pm(static_cast<size_t>(mats));
   std::vector<DevBuf*> keep;
   size_t total_bytes = 0;
   const int packq_group = dgpp::packed_scale_group(packq_sf);
@@ -164,7 +164,7 @@ int main(int argc, char** argv) {
       DGPP_CUDA_OK(cudaMemcpy(dp->p, words.data(), wn * 4, cudaMemcpyHostToDevice));
       DGPP_CUDA_OK(cudaMemcpy(ds->p, scales.data(), sn * 2, cudaMemcpyHostToDevice));
       keep.push_back(dp); keep.push_back(ds);
-      pm[size_t(m)] = dgpp::GlmPackedMatrix{dp->as<uint32_t>(), ds->as<uint16_t>(), r, c, bits, sf};
+      pm[size_t(m)] = dgpp::PackedMatrix{dp->as<uint32_t>(), ds->as<uint16_t>(), r, c, bits, sf};
       total_bytes += wn * 4 + sn * 2;
       continue;
     }
@@ -182,7 +182,7 @@ int main(int argc, char** argv) {
       DGPP_CUDA_OK(cudaMemcpy(dp->p, payload.data(), pn, cudaMemcpyHostToDevice));
       DGPP_CUDA_OK(cudaMemcpy(ds->p, scales.data(), sn, cudaMemcpyHostToDevice));
       keep.push_back(dp); keep.push_back(ds);
-      fm[size_t(m)] = dgpp::GlmFp4Matrix{dp->as<uint8_t>(), ds->as<uint8_t>(), dglob->as<float>() + m, r, c};
+      fm[size_t(m)] = dgpp::Fp4Matrix{dp->as<uint8_t>(), ds->as<uint8_t>(), dglob->as<float>() + m, r, c};
       total_bytes += pn + sn + 4;
       continue;
     }
@@ -200,7 +200,7 @@ int main(int argc, char** argv) {
     DGPP_CUDA_OK(cudaMemcpy(dp->p, payload.data(), pn, cudaMemcpyHostToDevice));
     DGPP_CUDA_OK(cudaMemcpy(ds->p, scales.data(), sn * 4, cudaMemcpyHostToDevice));
     keep.push_back(dp); keep.push_back(ds);
-    qm[size_t(m)] = dgpp::GlmQuantMatrix{dp->as<uint8_t>(), ds->as<float>(), nullptr, r, c};
+    qm[size_t(m)] = dgpp::QuantMatrix{dp->as<uint8_t>(), ds->as<float>(), nullptr, r, c};
     total_bytes += pn + sn * 4;
   }
   std::vector<uint16_t> gate(size_t(E) * H);
@@ -210,7 +210,7 @@ int main(int argc, char** argv) {
   DevBuf dgate(gate.size() * 2), dbias(bias.size() * 4);
   DGPP_CUDA_OK(cudaMemcpy(dgate.p, gate.data(), gate.size() * 2, cudaMemcpyHostToDevice));
   DGPP_CUDA_OK(cudaMemcpy(dbias.p, bias.data(), bias.size() * 4, cudaMemcpyHostToDevice));
-  dgpp::GlmMoeWeights w;
+  dgpp::MoeWeights w;
   w.router_gate = dgate.as<uint16_t>();
   w.router_bias = dbias.as<float>();
   w.experts = (fp4 || packq) ? nullptr : qm.data();

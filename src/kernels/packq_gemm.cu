@@ -1177,7 +1177,7 @@ void launch(const uint16_t* act, size_t act_stride, const uint8_t* weights, cons
 }
 
 template <typename OutT>
-void dense(const uint16_t* act, size_t act_stride, const GlmPackedMatrix& w, OutT* out, int m,
+void dense(const uint16_t* act, size_t act_stride, const PackedMatrix& w, OutT* out, int m,
            int n, int k, cudaStream_t stream, int variant = -1) {
   if (m <= 0 || n <= 0) return;
   if (!w.packed || !w.scales || reinterpret_cast<uintptr_t>(w.packed) % 16 || w.rows < n ||
@@ -1211,19 +1211,19 @@ void grouped(const uint16_t* act, size_t act_stride, const MoeSegment* segs, int
 }
 }  // namespace
 
-void launch_packq_gemm_bf16(const uint16_t* a, size_t stride, const GlmPackedMatrix& w,
+void launch_packq_gemm_bf16(const uint16_t* a, size_t stride, const PackedMatrix& w,
                             uint16_t* out, int m, int n, int k, cudaStream_t stream) {
   dense(a, stride, w, out, m, n, k, stream);
 }
-void launch_packq_gemm_f32(const uint16_t* a, size_t stride, const GlmPackedMatrix& w, float* out,
+void launch_packq_gemm_f32(const uint16_t* a, size_t stride, const PackedMatrix& w, float* out,
                            int m, int n, int k, cudaStream_t stream) {
   dense(a, stride, w, out, m, n, k, stream);
 }
-void launch_packq_gemm_bf16_variant(const uint16_t* a, size_t stride, const GlmPackedMatrix& w,
+void launch_packq_gemm_bf16_variant(const uint16_t* a, size_t stride, const PackedMatrix& w,
                                     uint16_t* out, int m, int n, int k, cudaStream_t stream, int variant) {
   dense(a, stride, w, out, m, n, k, stream, variant);
 }
-void launch_packq_gemm_f32_variant(const uint16_t* a, size_t stride, const GlmPackedMatrix& w, float* out,
+void launch_packq_gemm_f32_variant(const uint16_t* a, size_t stride, const PackedMatrix& w, float* out,
                                    int m, int n, int k, cudaStream_t stream, int variant) {
   dense(a, stride, w, out, m, n, k, stream, variant);
 }

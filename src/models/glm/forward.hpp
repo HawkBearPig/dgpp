@@ -870,9 +870,9 @@ class GlmDiagnosticModel : public PrefillReporting {
   void preconstruct_layers();
 
   void enqueue_dense_mlp(const uint16_t* x, uint16_t* out,
-                          const GlmQuantMatrix* dense, int tokens,
+                          const QuantMatrix* dense, int tokens,
                           cudaStream_t stream);
-  static GlmMoeWeights moe_weights(const GlmMoeResident& r);
+  static MoeWeights moe_weights(const GlmMoeResident& r);
   // The session's row runner: processes `tokens` contiguous rows of OPEN
   // request slot `req` starting at absolute position `token_start`,
   // updating that slot's persistent KDA/DSA state in place (NO reset —
@@ -985,7 +985,7 @@ class GlmDiagnosticModel : public PrefillReporting {
   KdaConfig kda_cfg_;
   DsaConfig dsa_cfg_;
   GlmMhcConfig mhc_cfg_;
-  GlmMoeConfig moe_cfg_;
+  MoeConfig moe_cfg_;
   KdaGeometry kda_geo_;
   int max_tokens_ = 0;
   int64_t max_context_ = 0;
@@ -1049,7 +1049,7 @@ class GlmDiagnosticModel : public PrefillReporting {
 
   // World=1 bind scratch (owned so the returned views outlive the call).
   GlmLayerBound full_{};
-  GlmMoeWeights moe_full_{};
+  MoeWeights moe_full_{};
 
   void* gemm_ws_ = nullptr;
   size_t gemm_ws_bytes_ = 0;

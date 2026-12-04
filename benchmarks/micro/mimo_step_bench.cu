@@ -67,7 +67,7 @@ DevBuf* bf16_buf(size_t n, float s, uint64_t seed, std::vector<DevBuf*>& keep) {
   return b;
 }
 // A random fp8 [rows, cols] matrix on 128 x 128 blocks (no NaN codes).
-dgpp::GlmQuantMatrix fp8_matrix(int64_t rows, int64_t cols, uint64_t seed, std::vector<DevBuf*>& keep) {
+dgpp::QuantMatrix fp8_matrix(int64_t rows, int64_t cols, uint64_t seed, std::vector<DevBuf*>& keep) {
   const size_t pn = size_t(rows) * cols, sn = size_t((rows + 127) / 128) * ((cols + 127) / 128);
   std::vector<uint8_t> payload(pn);
   for (size_t i = 0; i < pn; ++i) {
@@ -82,10 +82,10 @@ dgpp::GlmQuantMatrix fp8_matrix(int64_t rows, int64_t cols, uint64_t seed, std::
   DGPP_CUDA_OK(cudaMemcpy(dp->p, payload.data(), pn, cudaMemcpyHostToDevice));
   DGPP_CUDA_OK(cudaMemcpy(ds->p, scales.data(), sn * 4, cudaMemcpyHostToDevice));
   keep.push_back(dp); keep.push_back(ds);
-  return dgpp::GlmQuantMatrix{dp->as<uint8_t>(), ds->as<float>(), nullptr, rows, cols};
+  return dgpp::QuantMatrix{dp->as<uint8_t>(), ds->as<float>(), nullptr, rows, cols};
 }
 // A random MXFP4 [rows, cols] matrix (e2m1 pairs, e8m0 scales 2^-7 .. 2^-5).
-dgpp::GlmFp4Matrix mxfp4_matrix(int64_t rows, int64_t cols, uint64_t seed, std::vector<DevBuf*>& keep) {
+dgpp::Fp4Matrix mxfp4_matrix(int64_t rows, int64_t cols, uint64_t seed, std::vector<DevBuf*>& keep) {
   const size_t pn = size_t(rows) * cols / 2, sn = size_t(rows) * cols / 32;
   std::vector<uint8_t> payload(pn), scales(sn);
   for (size_t i = 0; i < pn; ++i) payload[i] = uint8_t(hash32(seed * 2654435761ull + i) & 0xFF);
@@ -95,7 +95,7 @@ dgpp::GlmFp4Matrix mxfp4_matrix(int64_t rows, int64_t cols, uint64_t seed, std::
   DGPP_CUDA_OK(cudaMemcpy(dp->p, payload.data(), pn, cudaMemcpyHostToDevice));
   DGPP_CUDA_OK(cudaMemcpy(ds->p, scales.data(), sn, cudaMemcpyHostToDevice));
   keep.push_back(dp); keep.push_back(ds);
-  dgpp::GlmFp4Matrix m;
+  dgpp::Fp4Matrix m;
   m.payload = dp->as<uint8_t>();
   m.scales = ds->as<uint8_t>();
   m.global_scale = nullptr;
@@ -264,7 +264,7 @@ int main(int argc, char** argv) {
   DevBuf* post_norm = bf16_buf(H, 0.1f, 3, keep);
   // The MoE (every kind but layer 0 runs it): the router and the sliced
   // MXFP4 experts.
-  dgpp::GlmMoeConfig mcfg;
+  dgpp::MoeConfig mcfg;
   mcfg.hidden = H;
   mcfg.inter = I;
   mcfg.n_experts = E;
@@ -274,7 +274,7 @@ int main(int argc, char** argv) {
   mcfg.norm_topk_prob = true;
   mcfg.swiglu_limit = 1e30f;
   mcfg.router_mode = dgpp::MoeRouterMode::SigmoidBias;
-  std::vector<dgpp::GlmFp4Matrix> experts(size_t(E) * 3);
+  std::vector<dgpp::Fp4Matrix> experts(size_t(E) * 3);
   for (int e = 0; e < E; ++e) {
     experts[size_t(e) * 3 + 0] = mxfp4_matrix(I, H, 1000 + e * 3, keep);
     experts[size_t(e) * 3 + 1] = mxfp4_matrix(I, H, 1001 + e * 3, keep);
@@ -285,7 +285,7 @@ int main(int argc, char** argv) {
   for (size_t i = 0; i < bias.size(); ++i) bias[i] = (unit(5 + i) - 0.5f) * 0.05f;
   DevBuf dbias(bias.size() * 4);
   DGPP_CUDA_OK(cudaMemcpy(dbias.p, bias.data(), bias.size() * 4, cudaMemcpyHostToDevice));
-  dgpp::GlmMoeWeights mw;
+  dgpp::MoeWeights mw;
   mw.router_gate = router->as<uint16_t>();
   mw.router_bias = dbias.as<float>();
   mw.experts_fp4 = experts.data();
@@ -305,7 +305,7 @@ int main(int argc, char** argv) {
     const int64_t stride = ((chunk_rows + 127) / 128) * 128;
     const int64_t n_qkv = int64_t(chunks - 1) * stride + chunk_rows;
     const int64_t qkv_cols = int64_t(chunks) * stride;
-    dgpp::GlmQuantMatrix qkv = fp8_matrix(n_qkv, H, swa ? 21 : 20, keep);
+    dgpp::QuantMatrix qkv = fp8_matrix(n_qkv, H, swa ? 21 : 20, keep);
     DevBuf qkv_out(size_t(rows) * qkv_cols * 4);
     DevBuf q(size_t(rows) * lh * DK * 2), o(size_t(rows) * lh * DV * 2);
     DevBuf kc(size_t(slots) * lkv * DK * 2), vc(size_t(slots) * lkv * DV * 2);

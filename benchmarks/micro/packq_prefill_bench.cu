@@ -101,7 +101,7 @@ void run(int m, int n, int k, int bits, int experts, int top_k, int iters, bool 
     // weight set under any routing; the products are wrong, the traffic is
     // the experiment's).
     const int we = same_weights ? 0 : e;
-    const GlmPackedMatrix w{packed.p + we * words, scales.p + we * factors, n, k, bits, sf};
+    const PackedMatrix w{packed.p + we * words, scales.p + we * factors, n, k, bits, sf};
     views.p[e * 3] = MoeExpertView::of(w);
     segs.p[e] = {rows, counts[e], e};
     rows += counts[e];
@@ -204,12 +204,12 @@ void run(int m, int n, int k, int bits, int experts, int top_k, int iters, bool 
     segs_p = static_cast<MoeSegment*>(copy(segs.p, static_cast<size_t>(experts) * sizeof(MoeSegment)));
     for (int e = 0; e < experts; ++e) {
       const int we = same_weights ? 0 : e;
-      const GlmPackedMatrix w{packed_p + e * 0 + we * words, scales_p + we * factors, n, k, bits, sf};
+      const PackedMatrix w{packed_p + e * 0 + we * words, scales_p + we * factors, n, k, bits, sf};
       views.p[e * 3] = MoeExpertView::of(w);
     }
     views_p = static_cast<MoeExpertView*>(copy(views.p, static_cast<size_t>(experts) * 3 * sizeof(MoeExpertView)));
   }
-  const GlmPackedMatrix dense{packed_p, scales_p, n, k, bits, sf};
+  const PackedMatrix dense{packed_p, scales_p, n, k, bits, sf};
   // The compact tile list for the candidate (--tiles 1; the segment-major
   // grid over the longest segment with --tiles 0): built once here, as the
   // layer builds it once per chunk after the segmentation.

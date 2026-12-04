@@ -454,7 +454,7 @@ class QwenModel : public SessionModel<QwenModel> {
   std::unique_ptr<QwenQsaLayer> qsa_;
   std::unique_ptr<QwenMoeLayer> moe_;
   std::unique_ptr<QwenPleLayer> ple_;
-  GlmMoeConfig moe_cfg_;
+  MoeConfig moe_cfg_;
 
   // Per-slot state.
   int num_gdn_ = 0, num_qsa_ = 0;
@@ -518,7 +518,7 @@ class QwenModel : public SessionModel<QwenModel> {
   // A bf16 matmul weight into the open window: the bytes the walk's launch
   // streams — its packed companion's when the GEMM holds one.
   void prefetch_bf16(const char* what, const uint16_t* w, size_t bytes);
-  void prefetch_fp8(const char* what, const GlmQuantMatrix& q);
+  void prefetch_fp8(const char* what, const QuantMatrix& q);
   void prefetch_ple_key_side(const QwenLayerResident& r);
   void prefetch_ple_value_side(const QwenLayerResident& r);
 

@@ -75,7 +75,7 @@ void strict_gemm_raw(const std::vector<uint16_t>& act, int64_t act_stride,
 // the engine keeps it in fp32 unrounded) — the global scale divides the
 // finished dot, not the weight (docs/nvfp4_plan.md §3.1).
 // MXFP4 (scale_group 32): e2m1(code) x 2^(e8m0 - 127), exact; no global.
-std::vector<double> dequant_fp4_weights(const GlmFp4MatrixHost& mat) {
+std::vector<double> dequant_fp4_weights(const Fp4MatrixHost& mat) {
   const int g = mat.scale_group;
   const int64_t pc = mat.cols / 2, sc = mat.cols / g;
   std::vector<double> w(static_cast<size_t>(mat.rows) * mat.cols);
@@ -98,7 +98,7 @@ std::vector<double> dequant_fp4_weights(const GlmFp4MatrixHost& mat) {
 // group-factored fp32 chain differs from this by summation order only).
 // The level is code - 2^(bits-1), or the codebook entry the stored index
 // selects under the NF4I8 format (packed_code_level).
-std::vector<double> dequant_packq_weights(const GlmPackedMatrixHost& mat) {
+std::vector<double> dequant_packq_weights(const PackedMatrixHost& mat) {
   const int g = packed_scale_group(mat.scale_fmt);
   const int64_t sc = mat.cols / g;
   std::vector<double> w(static_cast<size_t>(mat.rows) * mat.cols);
@@ -157,7 +157,7 @@ std::vector<uint16_t> rotate_h32(const std::vector<uint16_t>& row) {
 }
 
 // Decode payload x scales, rounded to bf16 (the engine's weight policy).
-std::vector<double> dequant_bf16_weights(const GlmQuantMatrixHost& mat) {
+std::vector<double> dequant_bf16_weights(const QuantMatrixHost& mat) {
   const int64_t scale_cols = (mat.cols + 127) / 128;
   std::vector<double> w(static_cast<size_t>(mat.rows) * mat.cols);
   for (int64_t r = 0; r < mat.rows; ++r)
@@ -190,15 +190,15 @@ void swiglu_oracle(const std::vector<uint16_t>& gate,
 
 }  // namespace
 
-GlmQuantMatrixHost glm_moe_host_view(const GlmMoeHostWeights& w,
-                                     const GlmMoeConfig& cfg, int index) {
+QuantMatrixHost glm_moe_host_view(const GlmMoeHostWeights& w,
+                                     const MoeConfig& cfg, int index) {
   // Payload layout: [the fp8 expert matrices in index order][3 shared
   // matrices], each expert triple ordered gate, up, down; gate/up [I, H],
   // down [H, I]. `index` is the LOGICAL index (e * 3 + m, the shared
   // triple at E * 3 + m); its position in the fp8 vectors is fp8_ordinal
   // (every matrix has the same element count, so the offsets stride by it).
   const int64_t I = cfg.inter, H = cfg.hidden;
-  GlmQuantMatrixHost m;
+  QuantMatrixHost m;
   const bool down = index % 3 == 2;
   m.rows = down ? H : I;
   m.cols = down ? I : H;
@@ -215,20 +215,20 @@ GlmQuantMatrixHost glm_moe_host_view(const GlmMoeHostWeights& w,
   return m;
 }
 
-GlmQuantMatrixHost glm_moe_host_shared(const GlmMoeHostWeights& w,
-                                       const GlmMoeConfig& cfg, int m) {
+QuantMatrixHost glm_moe_host_shared(const GlmMoeHostWeights& w,
+                                       const MoeConfig& cfg, int m) {
   // The shared triple follows the fp8 routed matrices (none under uniform
   // NVFP4 / packq, the fp8 ones of a per-projection mix).
   return glm_moe_host_view(w, cfg, cfg.n_experts * 3 + m);
 }
 
-GlmPackedMatrixHost glm_moe_host_view_packq(const GlmMoeHostWeights& w,
-                                            const GlmMoeConfig& cfg, int index) {
+PackedMatrixHost glm_moe_host_view_packq(const GlmMoeHostWeights& w,
+                                            const MoeConfig& cfg, int index) {
   const int E = cfg.n_experts;
   if (!w.packq || index < 0 || index >= w.packq_matrices(E))
     throw std::invalid_argument("glm_moe_host_view_packq: not a packed-int index");
   const int64_t I = cfg.inter, H = cfg.hidden;
-  GlmPackedMatrixHost m;
+  PackedMatrixHost m;
   const bool down = index % 3 == 2;
   m.rows = down ? H : I;
   m.cols = down ? I : H;
@@ -253,13 +253,13 @@ GlmPackedMatrixHost glm_moe_host_view_packq(const GlmMoeHostWeights& w,
   return m;
 }
 
-GlmFp4MatrixHost glm_moe_host_view_fp4(const GlmMoeHostWeights& w,
-                                       const GlmMoeConfig& cfg, int index) {
+Fp4MatrixHost glm_moe_host_view_fp4(const GlmMoeHostWeights& w,
+                                       const MoeConfig& cfg, int index) {
   if (!w.nvfp4 || index < 0 || !w.fp4_of(index, cfg.n_experts))
     throw std::invalid_argument("glm_moe_host_view_fp4: not an NVFP4 index");
   const int ord = w.fp4_ordinal(index, cfg.n_experts);
   const int64_t I = cfg.inter, H = cfg.hidden;
-  GlmFp4MatrixHost m;
+  Fp4MatrixHost m;
   const bool down = index % 3 == 2;
   m.rows = down ? H : I;
   m.cols = down ? I : H;
@@ -281,9 +281,9 @@ GlmFp4MatrixHost glm_moe_host_view_fp4(const GlmMoeHostWeights& w,
 }
 
 void glm_moe_ref_router(const uint16_t* hidden, const uint16_t* gate,
-                        const float* bias, const GlmMoeConfig& cfg,
-                        int tokens, GlmMoeRouterRef& out) {
-  GlmMoeConfig::validate_config(cfg);
+                        const float* bias, const MoeConfig& cfg,
+                        int tokens, MoeRouterRef& out) {
+  MoeConfig::validate_config(cfg);
   const int E = cfg.n_experts, H = cfg.hidden, K = cfg.top_k;
   out.ids.assign(static_cast<size_t>(tokens) * K, 0);
   out.weights.assign(static_cast<size_t>(tokens) * K, 0.f);
@@ -367,12 +367,12 @@ void glm_moe_ref_router(const uint16_t* hidden, const uint16_t* gate,
 }
 
 void glm_moe_ref_forward(const uint16_t* hidden, const GlmMoeHostWeights& w,
-                         const GlmMoeConfig& cfg, int tokens,
+                         const MoeConfig& cfg, int tokens,
                          std::vector<uint16_t>& out) {
-  GlmMoeConfig::validate_config(cfg);
+  MoeConfig::validate_config(cfg);
   const int E = cfg.n_experts, H = cfg.hidden, I = cfg.inter, K = cfg.top_k;
 
-  GlmMoeRouterRef route;
+  MoeRouterRef route;
   glm_moe_ref_router(hidden, w.router_gate.data(), w.router_bias.data(), cfg,
                      tokens, route);
 
@@ -393,7 +393,7 @@ void glm_moe_ref_forward(const uint16_t* hidden, const GlmMoeHostWeights& w,
       return Mat{exl3_reconstruct(w.exl3[static_cast<size_t>(index)]), 1.0};
     }
     if (w.fp4_of(index, E)) {
-      const GlmFp4MatrixHost v = glm_moe_host_view_fp4(w, cfg, index);
+      const Fp4MatrixHost v = glm_moe_host_view_fp4(w, cfg, index);
       return Mat{dequant_fp4_weights(v), static_cast<double>(v.global_scale)};
     }
     if (w.packq && (index < E * 3 || w.shared_packq))

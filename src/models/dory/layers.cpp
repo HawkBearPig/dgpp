@@ -24,7 +24,7 @@ T* dev_alloc(size_t n) {
 
 // One packed NVFP4 projection: the GEMV core on decode rows (chunked rows
 // through the same kernel), the dense MMA on prefill rows.
-void project(const uint16_t* act, int k, const GlmFp4Matrix& w, uint16_t* out, int m, int n,
+void project(const uint16_t* act, int k, const Fp4Matrix& w, uint16_t* out, int m, int n,
              int decode_rows, cudaStream_t stream) {
   if (m <= decode_rows)
     launch_fp4_gemv_bf16(act, static_cast<size_t>(k), w, out, m, n, k, stream);

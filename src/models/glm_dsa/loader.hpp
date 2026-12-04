@@ -54,14 +54,14 @@ struct GlmDsaAttnResident {
   // The fused [q_a | kv_a] projection [q_lora + kv_lora + rope, hidden]:
   // BF16 (dense layers, the draft) or packed (the packed layers).
   const uint16_t* qkv_a = nullptr;
-  GlmPackedMatrix qkv_a_packed;
+  PackedMatrix qkv_a_packed;
   const uint16_t* q_aln = nullptr;   // BF16 [q_lora]
   const uint16_t* kv_aln = nullptr;  // BF16 [kv_lora]
   const uint16_t* q_b = nullptr;     // BF16 [lh * (nope + rope), q_lora]
-  GlmPackedMatrix q_b_packed;
+  PackedMatrix q_b_packed;
   const uint16_t* kv_b = nullptr;    // BF16 [lh * (nope + v), kv_lora] (the bridge where packed)
   const uint16_t* o_proj = nullptr;  // BF16 [hidden, lh * v] (packed columns)
-  GlmPackedMatrix o_proj_packed;
+  PackedMatrix o_proj_packed;
   // The indexer (null on shared layers).
   const uint16_t* wq_b = nullptr;      // BF16 [index_heads * 128, q_lora]
   const uint16_t* wk = nullptr;        // BF16 [128, hidden]
@@ -84,11 +84,11 @@ struct GlmDsaDenseMlpResident {
 struct GlmDsaMoeResident {
   const uint16_t* router = nullptr;      // BF16 [E, hidden]
   const float* router_bias = nullptr;    // F32 [E]
-  GlmPackedMatrix shared[3];             // gate, up [S/W, hidden]; down [hidden, S/W] (int8)
-  std::vector<GlmPackedMatrix> experts;  // [E * 3]: gate, up, down per expert (inter-sliced)
+  PackedMatrix shared[3];             // gate, up [S/W, hidden]; down [hidden, S/W] (int8)
+  std::vector<PackedMatrix> experts;  // [E * 3]: gate, up, down per expert (inter-sliced)
   int64_t local_inter = 0;               // I/W
   int64_t local_shared_inter = 0;        // S/W
-  const GlmPackedMatrix& expert(int e, int i) const {
+  const PackedMatrix& expert(int e, int i) const {
     return experts[static_cast<size_t>(e) * 3 + i];
   }
 };
@@ -118,7 +118,7 @@ struct GlmDsaGlobalsResident {
   // The draft block's head under GlmDsaLayerStream::mtp_head_fp8(): the
   // same rows in block FP8 (e4m3 codes, 128 x 128 fp32 scales), encoded at
   // load from the BF16 rows; payload == nullptr otherwise.
-  GlmQuantMatrix lm_head_fp8;
+  QuantMatrix lm_head_fp8;
   int lm_vocab_begin = 0;
   int lm_vocab_count = 0;
   size_t bytes = 0;

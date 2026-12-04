@@ -903,7 +903,7 @@ namespace {
 template <int kMode>
 void launch_router_mode(const uint16_t* hidden, const uint16_t* gate,
                         const float* bias, int32_t* ids, float* weights,
-                        float* scores, float* biased, const GlmMoeConfig& cfg,
+                        float* scores, float* biased, const MoeConfig& cfg,
                         int tokens, cudaStream_t stream, int* counters,
                         bool allow_tiled) {
   const int vector_loads =
@@ -956,10 +956,11 @@ void launch_router_mode(const uint16_t* hidden, const uint16_t* gate,
 
 void launch_moe_router(const uint16_t* hidden, const uint16_t* gate,
                        const float* bias, int32_t* ids, float* weights,
-                       float* scores, float* biased, const GlmMoeConfig& cfg,
+                       float* scores, float* biased, const MoeConfig& cfg,
                        int tokens, cudaStream_t stream, int* counters,
-                       bool allow_tiled) {
-  GlmMoeConfig::validate_config(cfg);
+                       bool allow_tiled, const float* lora_z,
+                        const float* lora_b, int lora_rank, float lora_scale) {
+  MoeConfig::validate_config(cfg);
   if (tokens <= 0) return;
   const bool softmax = cfg.router_mode == MoeRouterMode::SoftmaxTopk;
   check_router_args(hidden, gate, bias, ids, weights, scores, biased,
@@ -1014,7 +1015,7 @@ __global__ void moe_hash_routes_kernel(const int64_t* __restrict__ tokens,
 
 void launch_moe_hash_routes(const int64_t* tokens, const int32_t* tid2eid,
                             const float* scores, int32_t* ids, float* weights,
-                            const GlmMoeConfig& cfg, int vocab, int n_tokens,
+                            const MoeConfig& cfg, int vocab, int n_tokens,
                             cudaStream_t stream) {
   if (n_tokens <= 0) return;
   if (!tokens || !tid2eid || !scores || !ids || !weights || vocab <= 0)
@@ -5595,7 +5596,7 @@ void launch_moe_grouped_mma_fp4_tile2(const uint16_t* act, size_t act_stride,
 
 template <typename OutT>
 void launch_dense_mma_fp4(const uint16_t* act, size_t act_stride,
-                          const GlmFp4Matrix& w, OutT* out, int m, int n, int k,
+                          const Fp4Matrix& w, OutT* out, int m, int n, int k,
                           cudaStream_t stream) {
   using namespace mma_tile;
   if (m <= 0 || n <= 0) return;
@@ -5755,13 +5756,13 @@ void launch_moe_grouped_mma_fp4_ref_f32(const uint16_t* act, size_t act_stride,
 }
 
 void launch_dense_mma_fp4_bf16(const uint16_t* act, size_t act_stride,
-                               const GlmFp4Matrix& w, uint16_t* out, int m, int n,
+                               const Fp4Matrix& w, uint16_t* out, int m, int n,
                                int k, cudaStream_t stream) {
   launch_dense_mma_fp4<uint16_t>(act, act_stride, w, out, m, n, k, stream);
 }
 
 void launch_dense_mma_fp4_f32(const uint16_t* act, size_t act_stride,
-                              const GlmFp4Matrix& w, float* out, int m, int n,
+                              const Fp4Matrix& w, float* out, int m, int n,
                               int k, cudaStream_t stream) {
   launch_dense_mma_fp4<float>(act, act_stride, w, out, m, n, k, stream);
 }

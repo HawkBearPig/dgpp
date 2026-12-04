@@ -96,7 +96,7 @@ void expect_device_equals(const void* dev, const std::vector<uint8_t>& want, con
 // A packed view against the checkpoint's row / column slice of `base`:
 // the triple's form (the scale record's scale_fmt) names the words tensor
 // and the group.
-void check_packed(const Fixture& fx, const dgpp::GlmPackedMatrix& m, const std::string& base, bool rows_slice,
+void check_packed(const Fixture& fx, const dgpp::PackedMatrix& m, const std::string& base, bool rows_slice,
                   int64_t start, int64_t count, const std::string& tag) {
   const auto& es = fx.expected(base + ".weight_scale");
   const int fmt = es.scale_fmt;
@@ -121,7 +121,7 @@ void check_packed(const Fixture& fx, const dgpp::GlmPackedMatrix& m, const std::
 
 // A requantized draft matrix against its BF16 source slice: every decoded
 // value within half a code step of the source (one group scale).
-void check_requant(const Fixture& fx, const dgpp::GlmPackedMatrix& m, const std::string& base, bool rows_slice,
+void check_requant(const Fixture& fx, const dgpp::PackedMatrix& m, const std::string& base, bool rows_slice,
                    int64_t start, int64_t count, int bits, const std::string& tag) {
   const auto& e = fx.expected(base + ".weight");
   const int64_t N = e.shape[0], K = e.shape[1];
@@ -435,7 +435,7 @@ DGPP_TEST(glm_dsa_loader_nf4i8_experts_decode_through_the_codebook) {
   const Fixture fx = write_fixture(true);
   GlmDsaLayerStream s(fx.cfg, fx.dir, 1, 2);
   const auto& r = s.load_layer(2);
-  const dgpp::GlmPackedMatrix& m = r.moe_w.expert(3, 2);  // the down projection: a column slice
+  const dgpp::PackedMatrix& m = r.moe_w.expert(3, 2);  // the down projection: a column slice
   require(m.scale_fmt == dgpp::kPackedScaleBf16G128Nf4i8 && m.bits == 4 && m.cols == 256 && m.rows == 256,
           "a world-2 down slice: [hidden, inter/2] in the codebook format");
   const std::vector<uint8_t> words = device_bytes(m.packed, static_cast<size_t>(m.rows * m.cols / 2));

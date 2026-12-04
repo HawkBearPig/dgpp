@@ -376,7 +376,7 @@ const uint16_t* Csa2Layer::act_hidden(const uint16_t* h, int tokens, cudaStream_
 namespace {
 // A matrix the dense block-scaled form takes: F32 scales on the 32 x 32
 // grid and a 16-byte aligned payload (absent matrices pass).
-bool a8w8_matrix(const GlmQuantMatrix& m) {
+bool a8w8_matrix(const QuantMatrix& m) {
   return m.payload == nullptr || (m.scales != nullptr && m.scale_block_rows == 32 && m.scale_block_cols == 32 &&
                                   reinterpret_cast<uintptr_t>(m.payload) % 16 == 0);
 }
@@ -777,7 +777,7 @@ void Csa2Layer::project_out(int tokens, void* out, cudaStream_t stream) {
 // window a few microseconds ahead of its consumer reads the same lines
 // beside it — measured level on DeepSeek-V4, 2026-10-01).
 
-void Csa2Layer::window_fp8(const GlmQuantMatrix& m) {
+void Csa2Layer::window_fp8(const QuantMatrix& m) {
   if (m.payload) prefetch_->add(m.payload, size_t(m.rows) * size_t(m.cols));
   if (m.scales) prefetch_->add(m.scales, m.scale_bytes());
 }

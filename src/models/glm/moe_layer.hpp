@@ -50,7 +50,7 @@ enum class MoeExpertKernel { kGemv, kMma };
 class GlmMoeLayer {
  public:
   // weights: device-visible pointers (e.g. GlmLayerStream's GlmMoeResident
-  // wired into GlmMoeWeights); they must outlive this layer.
+  // wired into MoeWeights); they must outlive this layer.
   //
   // decode_slots: the decode-row bound enqueue_decode accepts (the
   // session engine's kDecodeRows). 0 disables the decode path (its
@@ -67,7 +67,7 @@ class GlmMoeLayer {
   // stale); the shared DEVICE destination stays safe because the
   // replay's memcpy nodes and kernels serialize on the stream. 0 keeps
   // the single shared pinned buffer (the eager path).
-  GlmMoeLayer(const GlmMoeWeights& weights, const GlmMoeConfig& cfg,
+  GlmMoeLayer(const MoeWeights& weights, const MoeConfig& cfg,
               int max_tokens, int decode_slots = 0,
               int graph_table_slots = 0);
   ~GlmMoeLayer();
@@ -132,7 +132,7 @@ class GlmMoeLayer {
   // paths are not wired yet (they refuse; the Qwen engine's milestone).
   bool has_shared() const { return cfg_.n_shared_experts == 1; }
   // Whether a decode launch of `tokens` rows with the shared expert in its
-  // chain runs it in its own launches (GlmMoeConfig::shared_run_lane).
+  // chain runs it in its own launches (MoeConfig::shared_run_lane).
   bool decode_shared_lane(int tokens) const {
     return !shared_aside_takes(true, tokens) && shared_lane_takes(true, tokens);
   }
@@ -201,21 +201,21 @@ class GlmMoeLayer {
   const std::vector<int32_t>& last_ids() const { return h_ids_; }
   const std::vector<float>& last_weights() const { return h_weights_; }
   const std::vector<float>& last_biased() const { return h_biased_; }
-  const GlmMoeConfig& config() const { return cfg_; }
+  const MoeConfig& config() const { return cfg_; }
   int max_tokens() const { return max_tokens_; }
 
   // The bytes the constructor allocates for this shape (2026-09-06, the
   // memory plan): device scratch, and the pinned host staging in
   // `*pinned_bytes` (optional). The formula mirrors the constructor line
   // for line so a plan can be checked before anything is allocated.
-  static size_t scratch_bytes(const GlmMoeConfig& cfg, int max_tokens,
+  static size_t scratch_bytes(const MoeConfig& cfg, int max_tokens,
                               int decode_slots = 0, int graph_table_slots = 0,
                               size_t* pinned_bytes = nullptr);
   // Additional lazy workspace for NVFP4 experts. Call only for that format.
   // calibrated says the loader supplies a static activation scale; the
   // reservation follows DGPP_MOE_W4A4 alone (opt-in, issue #68), so the
   // default and unsupported shapes need no W4A4 workspace.
-  static size_t w4a4_scratch_bytes(const GlmMoeConfig& cfg, int max_tokens,
+  static size_t w4a4_scratch_bytes(const MoeConfig& cfg, int max_tokens,
                                    bool calibrated = false);
 
   // The lazy workspace of the fp8 block activation recipe
@@ -224,7 +224,7 @@ class GlmMoeLayer {
   // kernel's codes and scale bytes for the token rows and the routed
   // SwiGLU rows and its tile list. cfg.inter is the routed width on this
   // rank.
-  static size_t act_recipe_bytes(const GlmMoeConfig& cfg, int max_tokens);
+  static size_t act_recipe_bytes(const MoeConfig& cfg, int max_tokens);
 
   // Hash routing for the NEXT enqueues (DeepSeek-V4-Flash's first layers):
   // a token's experts come from `tid2eid` (int32 [vocab, top_k], rows
@@ -242,7 +242,7 @@ class GlmMoeLayer {
   // Streaming-weight interface (M4 diagnostic forward): swap the device weight
   // views (router gate/bias, expert and shared matrices). Device scratch
   // and segmentation buffers are shape-keyed and unaffected.
-  void rebind(const GlmMoeWeights& w) { w_ = w; }
+  void rebind(const MoeWeights& w) { w_ = w; }
 
   struct SharedPrefillRow {
     const uint16_t* input = nullptr;
@@ -315,8 +315,8 @@ class GlmMoeLayer {
   const int64_t* hash_tokens_ = nullptr;
   int hash_vocab_ = 0;
 
-  GlmMoeWeights w_;
-  GlmMoeConfig cfg_;
+  MoeWeights w_;
+  MoeConfig cfg_;
   int max_tokens_;
   int decode_slots_ = 0;
 
@@ -404,7 +404,7 @@ class GlmMoeLayer {
   int32_t* d_slot_order_ = nullptr; // [slots] expert-sorted execution order
   int32_t* d_slot_runs_ = nullptr;  // [slots + groups] the equal-expert run length at each position, then the long runs' group list (EXL3 run form)
   int* d_tile_counter_ = nullptr;   // [2] the fp4 down kernel's stealing counters, zero at rest
-  // GlmMoeConfig::shared_mma_aside: the shared expert's own chain.
+  // MoeConfig::shared_mma_aside: the shared expert's own chain.
   uint16_t* d_sh_gate_ = nullptr;   // [decode_slots, inter]
   uint16_t* d_sh_up_ = nullptr;
   uint16_t* d_sh_act_ = nullptr;
@@ -412,7 +412,7 @@ class GlmMoeLayer {
   cudaEvent_t sh_fork_ = nullptr;
   cudaEvent_t sh_up_done_ = nullptr;
   cudaEvent_t sh_join_ = nullptr;
-  // GlmMoeConfig::shared_run_lane: the shared expert's side stream, its
+  // MoeConfig::shared_run_lane: the shared expert's side stream, its
   // fork at the layer's input and its join before the accumulation.
   cudaStream_t sh_lane_ = nullptr;
   cudaEvent_t sh_lane_fork_ = nullptr;

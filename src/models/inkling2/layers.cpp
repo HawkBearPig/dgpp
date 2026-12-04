@@ -259,8 +259,8 @@ void Inkling2AttentionLayer::enqueue(const Inkling2AttnResident& w, const uint16
 
 // ---- Inkling2MoeLayer ------------------------------------------------------------------
 
-GlmMoeConfig Inkling2MoeLayer::router_config(const Inkling2Config& cfg, int local_inter) {
-  GlmMoeConfig m;
+MoeConfig Inkling2MoeLayer::router_config(const Inkling2Config& cfg, int local_inter) {
+  MoeConfig m;
   m.hidden = cfg.hidden_size;
   m.inter = local_inter;
   m.n_experts = cfg.n_routed_experts;
@@ -269,7 +269,7 @@ GlmMoeConfig Inkling2MoeLayer::router_config(const Inkling2Config& cfg, int loca
   m.routed_scaling_factor = cfg.route_scale;
   m.norm_topk_prob = true;
   m.router_mode = MoeRouterMode::SigmoidBias;
-  GlmMoeConfig::validate_config(m);
+  MoeConfig::validate_config(m);
   return m;
 }
 

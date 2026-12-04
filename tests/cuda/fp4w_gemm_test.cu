@@ -116,7 +116,7 @@ Dev upload(const Case& c) {
 std::vector<uint16_t> run_fp4w(const Case& c) {
   using namespace dgpp;
   Dev d = upload(c);
-  GlmFp4Matrix w{d.payload, d.scales, d.global, c.n, c.k, kFp4Group};
+  Fp4Matrix w{d.payload, d.scales, d.global, c.n, c.k, kFp4Group};
   launch_fp4w_gemm_bf16(d.act, c.k, w, d.out, c.m, c.n, c.k, d.s);
   CHECK_CUDA(cudaStreamSynchronize(d.s));
   std::vector<uint16_t> out(static_cast<size_t>(c.m) * c.n);
@@ -127,7 +127,7 @@ std::vector<uint16_t> run_fp4w(const Case& c) {
 std::vector<uint16_t> run_grouped(const Case& c) {
   using namespace dgpp;
   Dev d = upload(c);
-  GlmFp4Matrix w{d.payload, d.scales, d.global, c.n, c.k, kFp4Group};
+  Fp4Matrix w{d.payload, d.scales, d.global, c.n, c.k, kFp4Group};
   MoeSegment hseg{0, c.m, 0};
   MoeExpertView hview = MoeExpertView::of(w);
   MoeSegment* dseg;
@@ -199,7 +199,7 @@ void check_output_layouts(int k = 256) {
   const Case c = make_case(3073, 137, k, 1.7f, 51);
   const auto ref = run_fp4w(c);
   Dev d = upload(c);
-  const GlmFp4Matrix w{d.payload, d.scales, d.global, c.n, c.k, kFp4Group};
+  const Fp4Matrix w{d.payload, d.scales, d.global, c.n, c.k, kFp4Group};
   constexpr uint16_t sentinel = 0xA55A;
   for (int stride : {c.n, c.n + 1, c.n + 3}) {
     for (int offset : {0, 1}) {

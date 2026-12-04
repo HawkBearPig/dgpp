@@ -259,7 +259,7 @@ Glm4Model::MemoryPlan Glm4Model::plan_memory(const Glm4TextConfig& cfg, int max_
                                                       n_split);
     if (cfg.first_k_dense_replace > 0) layers += Glm4DenseMlp::scratch_bytes(cfg, geo.local_dense_inter, max_tokens);
     plan.add("layer objects (attention, dense MLP)", layers);
-    const GlmMoeConfig moe_cfg = cfg.moe_config(static_cast<int>(geo.local_inter));
+    const MoeConfig moe_cfg = cfg.moe_config(static_cast<int>(geo.local_inter));
     const int slots = residency == Glm4Residency::Resident ? cfg.num_moe_layers() + (mtp ? 1 : 0) : 0;
     size_t moe_pinned = 0;
     const size_t moe_dev = GlmMoeLayer::scratch_bytes(moe_cfg, max_tokens, rows, slots, &moe_pinned);
@@ -278,8 +278,8 @@ size_t Glm4Model::session_snapshot_bytes(const Glm4TextConfig& cfg, int, bool mt
   return bytes;
 }
 
-GlmMoeWeights Glm4Model::moe_view(const Glm4MoeResident& m) {
-  GlmMoeWeights w;
+MoeWeights Glm4Model::moe_view(const Glm4MoeResident& m) {
+  MoeWeights w;
   w.router_gate = m.router;
   w.router_bias = m.router_bias;
   for (int i = 0; i < 3; ++i) w.shared_fp4[i] = m.shared[i];
@@ -322,7 +322,7 @@ void Glm4Model::write_state_snapshot(int, uint8_t* d, int) {
 // ---------------------------------------------------------------------------
 // The boundary prefetch windows (bit-identical on or off).
 // ---------------------------------------------------------------------------
-void Glm4Model::prefetch_fp4(const GlmFp4Matrix& m) {
+void Glm4Model::prefetch_fp4(const Fp4Matrix& m) {
   if (m.payload) prefetch_.add(m.payload, m.payload_bytes());
   if (m.scales) prefetch_.add(m.scales, m.scale_bytes());
 }

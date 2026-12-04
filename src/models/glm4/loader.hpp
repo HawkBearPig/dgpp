@@ -61,18 +61,18 @@ struct Glm4AttnResident {
 };
 
 struct Glm4DenseMlpResident {
-  GlmFp4Matrix gate, up, down;  // gate/up [I/W, hidden], down [hidden, I/W]
+  Fp4Matrix gate, up, down;  // gate/up [I/W, hidden], down [hidden, I/W]
   int64_t local_inter = 0;
 };
 
 struct Glm4MoeResident {
   const uint16_t* router = nullptr;     // BF16 [E, hidden]
   const float* router_bias = nullptr;   // F32 [E]
-  GlmFp4Matrix shared[3];               // gate, up [S/W, hidden]; down [hidden, S/W]
-  std::vector<GlmFp4Matrix> experts;    // [E * 3]: gate, up, down per expert (inter-sliced)
+  Fp4Matrix shared[3];               // gate, up [S/W, hidden]; down [hidden, S/W]
+  std::vector<Fp4Matrix> experts;    // [E * 3]: gate, up, down per expert (inter-sliced)
   int64_t local_inter = 0;              // I/W
   int64_t local_shared_inter = 0;       // S/W
-  const GlmFp4Matrix& expert(int e, int i) const {
+  const Fp4Matrix& expert(int e, int i) const {
     return experts[static_cast<size_t>(e) * 3 + i];
   }
 };

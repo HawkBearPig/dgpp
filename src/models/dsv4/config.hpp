@@ -133,7 +133,7 @@ struct Dsv4Config {
   // The routed chain's configuration (models/glm/moe.hpp): the sqrtsoftplus
   // router with its bias, the shared expert in the chain, the clamped
   // SwiGLU. `local_inter` is this rank's slice of moe_intermediate_size.
-  GlmMoeConfig moe_config(int local_inter) const;
+  MoeConfig moe_config(int local_inter) const;
 };
 
 }  // namespace dgpp

@@ -71,8 +71,8 @@ struct Fp8Host {
   std::vector<float> scales;  // [n/32][k/32]
   std::vector<float> deq;     // [n][k]
   DevBuf dp, ds;
-  dgpp::GlmQuantMatrix view() const {
-    dgpp::GlmQuantMatrix q;
+  dgpp::QuantMatrix view() const {
+    dgpp::QuantMatrix q;
     q.rows = n;
     q.cols = k;
     q.scale_block_rows = 32;

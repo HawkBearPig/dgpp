@@ -506,7 +506,7 @@ void launch_chunk(const uint16_t* act, size_t act_stride, const uint8_t* w, cons
 }
 
 template <int kRows>
-void launch_rows(const uint16_t* act, size_t act_stride, const GlmPackedMatrix& w, float* out, int n, int k,
+void launch_rows(const uint16_t* act, size_t act_stride, const PackedMatrix& w, float* out, int n, int k,
                  const PackqHeadMode& mode, int row0, const PackqHeadScratch& scratch, cudaStream_t stream,
                  OutMap om) {
   packq_gemv::dispatch_k(k, [&](auto kc) {
@@ -522,7 +522,7 @@ void launch_rows(const uint16_t* act, size_t act_stride, const GlmPackedMatrix& 
 
 }  // namespace
 
-void launch_packq_head_f32(const uint16_t* act, size_t act_stride, const GlmPackedMatrix& w, float* out, int m,
+void launch_packq_head_f32(const uint16_t* act, size_t act_stride, const PackedMatrix& w, float* out, int m,
                            int n, int k, const PackqHeadMode& mode, const PackqHeadScratch& scratch,
                            cudaStream_t stream, const int32_t* out_ids, int out_n) {
   if (m <= 0 || n <= 0) return;

@@ -204,7 +204,7 @@ class Dsv4Model : public SessionModel<Dsv4Model> {
   };
   void build_layer_objects(const Dsv4LayerResident& r);
   Dsv4AttnWeights attn_view(const Dsv4LayerResident& r, int layer) const;
-  GlmMoeWeights moe_view(const Dsv4MoeResident& m) const;
+  MoeWeights moe_view(const Dsv4MoeResident& m) const;
   // The layer over the streams (cur -> next, swapped), the two folds.
   void enqueue_layer(const Dsv4LayerResident& r, int layer, int T, const WalkRows& rows);
   void mhc_site(const uint16_t* streams, const GlmMhcWeights& w, const uint16_t* ln, int T, bool decode,
@@ -260,7 +260,7 @@ class Dsv4Model : public SessionModel<Dsv4Model> {
   bool prefetching(bool decode) const {
     return decode && prefetch_.enabled() && loader_.residency() == Dsv4Residency::Resident;
   }
-  void prefetch_fp8(const GlmQuantMatrix& m);
+  void prefetch_fp8(const QuantMatrix& m);
   void prefetch_mhc(const uint16_t* fn, const uint16_t* norm);
   void prefetch_ffn_side(const Dsv4LayerResident& r);
   void prefetch_attention_side(int layer);
@@ -289,7 +289,7 @@ class Dsv4Model : public SessionModel<Dsv4Model> {
   void* gemm_ws_ = nullptr;
   size_t gemm_ws_bytes_ = 0;
   Dsv4GlobalsResident globals_;
-  GlmMoeConfig moe_cfg_;
+  MoeConfig moe_cfg_;
   GlmMhcConfig mhc_cfg_;
   Dsv4AttnConfig attn_cfg_;
   bool embed_sharded_ = false;

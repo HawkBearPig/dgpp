@@ -220,7 +220,7 @@ struct Dsv41TextConfig {
   // layer or a draft stage: the sqrtsoftplus router with its bias, the
   // shared expert in the chain, the clamped SwiGLU. `local_inter` is this
   // rank's slice of moe_intermediate_size.
-  GlmMoeConfig moe_config(int local_inter, bool draft) const;
+  MoeConfig moe_config(int local_inter, bool draft) const;
 };
 
 }  // namespace dgpp

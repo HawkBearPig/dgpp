@@ -870,8 +870,8 @@ GlmDsaTextConfig GlmDsaTextConfig::from_json_file(const std::string& path) {
   return parse(parsed.root, slash == std::string::npos ? "." : path.substr(0, slash));
 }
 
-GlmMoeConfig GlmDsaTextConfig::moe_config(int local_inter) const {
-  GlmMoeConfig m;
+MoeConfig GlmDsaTextConfig::moe_config(int local_inter) const {
+  MoeConfig m;
   m.hidden = hidden_size;
   m.inter = local_inter;
   m.n_experts = n_routed_experts;
@@ -882,7 +882,7 @@ GlmMoeConfig GlmDsaTextConfig::moe_config(int local_inter) const {
   m.swiglu_limit = std::numeric_limits<float>::infinity();  // GlmMoeDsaMLP: no clamps
   m.router_mode = MoeRouterMode::SigmoidBias;
   m.routed_int8_activations = expert_activation_bits == 8;
-  GlmMoeConfig::validate_config(m);
+  MoeConfig::validate_config(m);
   return m;
 }
 

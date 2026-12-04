@@ -77,8 +77,8 @@ void check(int m, int n, int k, int pad, int offset, bool all_gate_bits = false)
   DGPP_CUDA_OK(cudaMemcpy(global, globals, sizeof(globals), cudaMemcpyHostToDevice));
   std::fill(got.begin(), got.end(), guard);
   DGPP_CUDA_OK(cudaMemcpy(out, got.data(), got.size() * 2, cudaMemcpyHostToDevice));
-  const dgpp::GlmFp4Matrix gw{gate_p, gate_s, global, n, k, 16};
-  const dgpp::GlmFp4Matrix uw{up_p, up_s, global + 1, n, k, 16};
+  const dgpp::Fp4Matrix gw{gate_p, gate_s, global, n, k, 16};
+  const dgpp::Fp4Matrix uw{up_p, up_s, global + 1, n, k, 16};
   dgpp::launch_fp4w_gemm_bf16(act, stride, gw, gate, m, n, k, stream);
   dgpp::launch_fp4w_gemm_bf16(act, stride, uw, up, m, n, k, stream);
   dgpp::qwen35_swiglu_bf16(gate, up, gate, mn, stream);

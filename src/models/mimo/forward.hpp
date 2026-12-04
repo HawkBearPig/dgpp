@@ -187,7 +187,7 @@ class MimoModel : public SessionModel<MimoModel> {
   static constexpr size_t kSnapshotStamp = 16;
 
   void build_layer_objects(const MimoLayerResident& r);
-  static GlmMoeWeights moe_view(const MimoMoeResident& m);
+  static MoeWeights moe_view(const MimoMoeResident& m);
   int moe_ordinal(int layer) const { return moe_ordinal_[static_cast<size_t>(layer)]; }
   int table_slots() const;
   int pool_layers() const { return cfg_.num_hidden_layers + (mtp_ ? cfg_.mtp_layers_loaded : 0); }
@@ -242,7 +242,7 @@ class MimoModel : public SessionModel<MimoModel> {
   size_t gemm_ws_bytes_ = 0;
   MimoGemmWorkspace gw_;
   MimoGlobalsResident globals_;
-  GlmMoeConfig moe_cfg_;
+  MoeConfig moe_cfg_;
   int n_split_ = 32;
   std::vector<int> moe_ordinal_;  // [layers + 1]: the MoE layer's slot (the draft's last), -1 for dense
 
@@ -289,7 +289,7 @@ class MimoModel : public SessionModel<MimoModel> {
   void prefetch_attention_side(int layer);
   void prefetch_head();
   void prefetch_attn(const MimoAttnResident& a);
-  void prefetch_fp8(const GlmQuantMatrix& m);
+  void prefetch_fp8(const QuantMatrix& m);
   void prefetch_bf16_view(const uint16_t* w, size_t bytes);
   bool bf16_side_grants_ = false;  // the raw bf16 matrices are side grants (bf12-only residency)
 

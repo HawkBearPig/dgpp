@@ -247,7 +247,7 @@ FlintModel::MemoryPlan FlintModel::plan_memory(const FlintTextConfig& cfg, int m
                                                        n_split);
     layers += FlintBf16Mlp::scratch_bytes(geo.local_dense_inter, max_tokens);
     plan.add("layer objects (attention, dense MLP)", layers);
-    const GlmMoeConfig moe_cfg = cfg.moe_config(static_cast<int>(geo.local_inter));
+    const MoeConfig moe_cfg = cfg.moe_config(static_cast<int>(geo.local_inter));
     const int slots = residency == FlintResidency::Resident ? cfg.num_moe_layers() : 0;
     size_t moe_pinned = 0;
     const size_t moe_dev =

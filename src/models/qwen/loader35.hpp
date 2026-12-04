@@ -27,8 +27,8 @@ struct Qwen35DenseMlpResident {
   const uint16_t* gate = nullptr;  // BF16 [I, H]
   const uint16_t* up = nullptr;    // BF16 [I, H]
   const uint16_t* down = nullptr;  // BF16 [H, I]
-  GlmQuantMatrix gate_fp8, up_fp8, down_fp8;  // block- or channel-scaled
-  GlmFp4Matrix gate_fp4, up_fp4, down_fp4;    // the mixed release's MLP
+  QuantMatrix gate_fp8, up_fp8, down_fp8;  // block- or channel-scaled
+  Fp4Matrix gate_fp4, up_fp4, down_fp4;    // the mixed release's MLP
   // The mixed release's NVFP4 activation globals, F32 [2] on the device
   // (1 / input_global_scale, the quantizer's form): [0] gate/up (one
   // input; the larger range of the two), [1] down. Null on other forms.
@@ -54,7 +54,7 @@ struct Qwen35GlobalsResident {
   const uint16_t* lm_head = nullptr;     // BF16 [V/W, H] vocab shard
   // The mixed release's native head: e4m3 [V/W, H] with per-row F32
   // scales (scale_block_rows = 1); lm_head stays null then.
-  GlmQuantMatrix lm_head_fp8;
+  QuantMatrix lm_head_fp8;
   int lm_vocab_begin = 0, lm_vocab_count = 0;
   // MTP draft head (BF16, replicated): fused fc [H, 2H] over
   // cat(pre_fc_norm_embedding(embed), pre_fc_norm_hidden(hidden)) plus the

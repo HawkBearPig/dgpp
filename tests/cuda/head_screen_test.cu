@@ -144,14 +144,14 @@ void run_case(const Case& cs, uint64_t seed) {
   uint16_t* d_bf16 = upload(h.bf16);
   uint8_t* d_fp8 = upload(h.fp8);
   float* d_scales = upload(h.scales);
-  dgpp::GlmQuantMatrix q;
+  dgpp::QuantMatrix q;
   q.payload = d_fp8;
   q.scales = d_scales;
   q.rows = n;
   q.cols = k;
   uint8_t* d_planes = upload(h.int8_planes);
   uint16_t* d_iscales = upload(h.int8_scales);
-  dgpp::GlmPackedMatrix pq;
+  dgpp::PackedMatrix pq;
   pq.packed = reinterpret_cast<const uint32_t*>(d_planes);
   pq.scales = d_iscales;
   pq.rows = n;

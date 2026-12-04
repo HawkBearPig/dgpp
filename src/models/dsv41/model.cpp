@@ -499,7 +499,7 @@ Dsv41Model::MemoryPlan Dsv41Model::plan_memory(const Dsv41TextConfig& cfg, int m
              core_pin + static_cast<size_t>(cfg.num_hidden_layers) * M * K * 8);
   }
   {
-    const GlmMoeConfig moe_cfg = cfg.moe_config(static_cast<int>(geo.local_inter), false);
+    const MoeConfig moe_cfg = cfg.moe_config(static_cast<int>(geo.local_inter), false);
     const int slots = residency == Dsv41Residency::Resident ? cfg.num_hidden_layers : 0;
     size_t moe_pinned = 0;
     const size_t moe_dev = GlmMoeLayer::scratch_bytes(moe_cfg, max_tokens, rows, slots, &moe_pinned);
@@ -513,7 +513,7 @@ Dsv41Model::MemoryPlan Dsv41Model::plan_memory(const Dsv41TextConfig& cfg, int m
       plan.add("prefill activation recipe (the prompt rows' FP8 codes and their dequantized copies)",
                M * H * sizeof(uint16_t) + GlmMoeLayer::act_recipe_bytes(moe_cfg, max_tokens));
     if (mtp) {
-      const GlmMoeConfig draft_cfg = cfg.moe_config(static_cast<int>(geo.local_inter), true);
+      const MoeConfig draft_cfg = cfg.moe_config(static_cast<int>(geo.local_inter), true);
       const int draft_slots = residency == Dsv41Residency::Resident ? cfg.num_nextn_predict_layers : 0;
       size_t draft_pinned = 0;
       const size_t draft_dev = GlmMoeLayer::scratch_bytes(draft_cfg, max_tokens, rows, draft_slots, &draft_pinned);
@@ -591,8 +591,8 @@ Csa2LayerWeights Dsv41Model::csa2_view(const Dsv41LayerResident& r, int layer) c
   return w;
 }
 
-GlmMoeWeights Dsv41Model::moe_view(const Dsv41MoeResident& m) {
-  GlmMoeWeights w;
+MoeWeights Dsv41Model::moe_view(const Dsv41MoeResident& m) {
+  MoeWeights w;
   w.router_gate = m.router;
   w.router_bias = m.router_bias;
   if (m.exl3()) {
@@ -907,7 +907,7 @@ void Dsv41Model::draft_chain_row(int req, const int64_t* tokens, bool capture, i
 // ---------------------------------------------------------------------------
 // The decode walk's boundary prefetch windows (bit-identical on or off).
 // ---------------------------------------------------------------------------
-void Dsv41Model::prefetch_fp8(const GlmQuantMatrix& m) {
+void Dsv41Model::prefetch_fp8(const QuantMatrix& m) {
   if (m.payload) prefetch_.add(m.payload, static_cast<size_t>(m.rows) * static_cast<size_t>(m.cols));
   if (m.scales) prefetch_.add(m.scales, m.scale_bytes());
 }
@@ -969,7 +969,7 @@ void Dsv41Model::prefetch_ffn_side(const Dsv41LayerResident& r, int rows) {
     for (const Exl3Matrix& m : r.moe.shared_x) prefetch_exl3(m);
     return;
   }
-  for (const GlmQuantMatrix& m : r.moe.shared) prefetch_fp8(m);
+  for (const QuantMatrix& m : r.moe.shared) prefetch_fp8(m);
 }
 
 // Before the MoE fold (and at a walk's start for its first layer): the

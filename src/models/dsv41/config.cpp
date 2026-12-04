@@ -594,8 +594,8 @@ int Dsv41TextConfig::engram_index(int l) const {
 
 bool Dsv41TextConfig::is_dspark_target(int l) const { return contains(dspark_target_layer_ids, l); }
 
-GlmMoeConfig Dsv41TextConfig::moe_config(int local_inter, bool draft) const {
-  GlmMoeConfig m;
+MoeConfig Dsv41TextConfig::moe_config(int local_inter, bool draft) const {
+  MoeConfig m;
   m.hidden = hidden_size;
   m.inter = local_inter;
   m.n_experts = draft ? dspark_n_routed_experts : n_routed_experts;
@@ -606,7 +606,7 @@ GlmMoeConfig Dsv41TextConfig::moe_config(int local_inter, bool draft) const {
   m.swiglu_limit = swiglu_limit;
   m.router_mode = scoring_func == "sigmoid" ? MoeRouterMode::SigmoidBias : MoeRouterMode::SqrtSoftplusBias;
   m.exl3_experts = weights_exl3;  // the rotated-row copies the EXL3 kernels read (models/glm/moe.hpp)
-  GlmMoeConfig::validate_config(m);
+  MoeConfig::validate_config(m);
   return m;
 }
 

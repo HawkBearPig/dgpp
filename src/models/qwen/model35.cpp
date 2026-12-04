@@ -939,7 +939,7 @@ void Qwen35Model::requant_gdn_pt(int slot, const QwenGdnResident& w, cudaStream_
   const size_t H = static_cast<size_t>(cfg_.hidden_size);
   const size_t C = static_cast<size_t>(pt_gdn_C_), LV = static_cast<size_t>(pt_gdn_LV_);
   struct Task {
-    const GlmQuantMatrix* src;
+    const QuantMatrix* src;
     uint8_t* dst;
     int n, k;
   };
@@ -967,7 +967,7 @@ void Qwen35Model::requant_full_pt(int slot, const QwenFullAttnResident& w, cudaS
   const size_t QW = static_cast<size_t>(pt_full_QW_), KW = static_cast<size_t>(pt_full_KW_),
                FH = static_cast<size_t>(pt_full_FH_);
   struct Task {
-    const GlmQuantMatrix* src;
+    const QuantMatrix* src;
     uint8_t* dst;
     int n, k;
   };
@@ -1057,7 +1057,7 @@ void Qwen35Model::requant_mlp_pt(int slot, const Qwen35DenseMlpResident& m, cuda
   uint8_t* const dst[3] = {pt_gate_ + static_cast<size_t>(slot) * IH,
                            pt_up_ + static_cast<size_t>(slot) * IH,
                            pt_down_ + static_cast<size_t>(slot) * IH};
-  const GlmQuantMatrix* const src[3] = {&m.gate_fp8, &m.up_fp8, &m.down_fp8};
+  const QuantMatrix* const src[3] = {&m.gate_fp8, &m.up_fp8, &m.down_fp8};
   const int dims[3][2] = {{static_cast<int>(I), static_cast<int>(H)},
                           {static_cast<int>(I), static_cast<int>(H)},
                           {static_cast<int>(H), static_cast<int>(I)}};
@@ -1429,8 +1429,8 @@ size_t Qwen35Model::snapshot_state_bytes() const {
 // gate / up / down of the mixed release's NVFP4 layers, the matrix's `tma`
 // pointing at it; the vector is reserved once so the addresses stay put.
 void Qwen35Model::build_native_fp4_maps() {
-  std::vector<GlmFp4Matrix*> items;
-  const auto take = [&](GlmFp4Matrix& m) {
+  std::vector<Fp4Matrix*> items;
+  const auto take = [&](Fp4Matrix& m) {
     if (m.payload && m.scales && m.global_scale && !m.mxfp4() && dense_w4a4_tma_supported(static_cast<int>(m.cols)))
       items.push_back(&m);
   };
@@ -1442,7 +1442,7 @@ void Qwen35Model::build_native_fp4_maps() {
   }
   native_fp4_tmaps_.clear();
   native_fp4_tmaps_.reserve(items.size());
-  for (GlmFp4Matrix* m : items) {
+  for (Fp4Matrix* m : items) {
     native_fp4_tmaps_.push_back(nvfp4_code_tma_map(m->payload, m->rows, m->cols, 256));
     m->tma = &native_fp4_tmaps_.back();
   }
@@ -1450,8 +1450,8 @@ void Qwen35Model::build_native_fp4_maps() {
 }
 
 void Qwen35Model::build_native_maps() {
-  std::vector<GlmQuantMatrix*> items;
-  const auto take = [&](GlmQuantMatrix& m) {
+  std::vector<QuantMatrix*> items;
+  const auto take = [&](QuantMatrix& m) {
     if (m.payload && m.scales && m.scale_block_rows == 1 && fp8_channel_tma_supported(static_cast<int>(m.cols)))
       items.push_back(&m);
   };
@@ -1473,7 +1473,7 @@ void Qwen35Model::build_native_maps() {
   }
   native_tmaps_.clear();
   native_tmaps_.reserve(items.size());
-  for (GlmQuantMatrix* m : items) {
+  for (QuantMatrix* m : items) {
     native_tmaps_.push_back(fp8_channel_tma_map(m->payload, m->rows, m->cols, 256));
     m->tma = &native_tmaps_.back();
   }
@@ -1615,7 +1615,7 @@ MemoryPlan Qwen35Model::plan_memory(const Qwen35TextConfig& cfg, int max_tokens,
     // Routed NVFP4 chain + BF16 shared tail (QwenMoeLayer): decode slots at
     // the row ceiling, with a graph route table for each resident layer.
     const Qwen35LocalGeometry geo = Qwen35LocalGeometry::from_config(cfg, rank, world, head);
-    const GlmMoeConfig moe_cfg = QwenMoeLayer::routed_config(
+    const MoeConfig moe_cfg = QwenMoeLayer::routed_config(
         cfg.hidden_size, static_cast<int>(geo.local_moe_inter), cfg.num_experts,
         cfg.num_experts_per_tok, cfg.norm_topk_prob);
     size_t moe_pinned = 0;
@@ -2415,7 +2415,7 @@ void Qwen35Model::prefetch_bf16(const uint16_t* w, size_t bytes) {
 }
 
 // The FP8 form's payload and scale grid (adjacent grants of one image).
-void Qwen35Model::prefetch_fp8(const GlmQuantMatrix& q) {
+void Qwen35Model::prefetch_fp8(const QuantMatrix& q) {
   if (q.payload == nullptr) return;
   prefetch_add(q.payload, static_cast<size_t>(q.rows) * static_cast<size_t>(q.cols));
   prefetch_add(q.scales, static_cast<size_t>(q.scale_rows()) * static_cast<size_t>(q.scale_cols()) * 4);

@@ -216,7 +216,7 @@ class GlmDsaModel : public SessionModel<GlmDsaModel> {
   DsaLayerWeights dsa_view(const GlmDsaAttnResident& a) const;
   // `hadamard32`: the layer's routed experts take the H32-rotated input
   // (the NF4I8 checkpoint's main layers; never the draft).
-  static GlmMoeWeights moe_view(const GlmDsaMoeResident& m, bool hadamard32, bool int8_activations = false);
+  static MoeWeights moe_view(const GlmDsaMoeResident& m, bool hadamard32, bool int8_activations = false);
   int moe_ordinal(int layer) const { return layer - cfg_.first_k_dense_replace; }
   int table_slots() const;
   int pool_layers() const { return cfg_.num_hidden_layers + (mtp_ ? 1 : 0); }
@@ -297,7 +297,7 @@ class GlmDsaModel : public SessionModel<GlmDsaModel> {
   void* gemm_ws_ = nullptr;
   size_t gemm_ws_bytes_ = 0;
   GlmDsaGlobalsResident globals_;
-  GlmMoeConfig moe_cfg_;
+  MoeConfig moe_cfg_;
   DsaConfig dsa_cfg_;
   LatentFormat latent_format_ = LatentFormat::kBf16;
 
@@ -339,7 +339,7 @@ class GlmDsaModel : public SessionModel<GlmDsaModel> {
   void prefetch_ffn_side(const GlmDsaLayerResident& r);
   void prefetch_attention_side(int layer);
   void prefetch_head();
-  void prefetch_packed(const GlmPackedMatrix& m);
+  void prefetch_packed(const PackedMatrix& m);
 
   // The draft block (mtp_): its fusion scratch and residual (the window,
   // the counters and the feeds are the core's).

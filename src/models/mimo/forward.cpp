@@ -334,7 +334,7 @@ MimoModel::MemoryPlan MimoModel::plan_memory(const MimoTextConfig& cfg, int max_
     size_t layers = MimoAttentionLayer::scratch_bytes(cfg, geo.local_heads, max_tokens, rows, n_split);
     layers += MimoDenseMlp::scratch_bytes(cfg, geo.local_dense_inter, max_tokens);
     plan.add("layer objects (attention, dense MLP)", layers);
-    const GlmMoeConfig moe_cfg = cfg.moe_config(static_cast<int>(geo.local_inter));
+    const MoeConfig moe_cfg = cfg.moe_config(static_cast<int>(geo.local_inter));
     const int slots = residency == MimoResidency::Resident ? cfg.num_moe_layers() : 0;
     size_t moe_pinned = 0;
     const size_t moe_dev = GlmMoeLayer::scratch_bytes(moe_cfg, max_tokens, rows, slots, &moe_pinned);
@@ -358,8 +358,8 @@ size_t MimoModel::session_snapshot_bytes(const MimoTextConfig& cfg, int, bool mt
   return bytes;
 }
 
-GlmMoeWeights MimoModel::moe_view(const MimoMoeResident& m) {
-  GlmMoeWeights w;
+MoeWeights MimoModel::moe_view(const MimoMoeResident& m) {
+  MoeWeights w;
   w.router_gate = m.router;
   w.router_bias = m.router_bias;
   w.experts = nullptr;
@@ -407,7 +407,7 @@ void MimoModel::write_state_snapshot(int, uint8_t* d, int) {
 // ---------------------------------------------------------------------------
 // The boundary prefetch windows (bit-identical on or off).
 // ---------------------------------------------------------------------------
-void MimoModel::prefetch_fp8(const GlmQuantMatrix& m) {
+void MimoModel::prefetch_fp8(const QuantMatrix& m) {
   if (m.payload) prefetch_.add(m.payload, static_cast<size_t>(m.rows) * static_cast<size_t>(m.cols));
   if (m.scales) prefetch_.add(m.scales, m.scale_bytes());
 }

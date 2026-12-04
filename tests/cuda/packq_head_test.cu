@@ -66,7 +66,7 @@ std::vector<uint16_t> make_act(uint64_t seed, int m, int k) {
 // 4q..4q+3, code j at bits 8 (j % 4) — i.e. the bytes in order.
 struct Device {
   DevBuf packed, scales, act, out_ref, out;
-  dgpp::GlmPackedMatrix m;
+  dgpp::PackedMatrix m;
 };
 
 int ref_argmax(const std::vector<float>& logits, size_t off, int n) {
@@ -91,7 +91,7 @@ void run_case(int n, int k, int m, bool greedy, const std::vector<uint8_t>& flag
   d_rows.upload(h.codes.data(), h.codes.size());
   d_sc.upload(h.scales.data(), h.scales.size() * 2);
   d_x.upload(x.data(), x.size() * 2);
-  dgpp::GlmPackedMatrix rows;
+  dgpp::PackedMatrix rows;
   rows.packed = d_rows.as<uint32_t>();
   rows.scales = d_sc.as<uint16_t>();
   rows.rows = n;
@@ -104,7 +104,7 @@ void run_case(int n, int k, int m, bool greedy, const std::vector<uint8_t>& flag
   dgpp::packq_planes_permute_int8(planes.data(), n, k);
   DevBuf d_planes(planes.size());
   d_planes.upload(planes.data(), planes.size());
-  dgpp::GlmPackedMatrix pm = rows;
+  dgpp::PackedMatrix pm = rows;
   pm.packed = d_planes.as<uint32_t>();
   pm.layout = dgpp::kPackedLayoutPlanes8;
   DevBuf d_ab(static_cast<size_t>(4) * n * 4), d_lo(4 * 4), d_flags(std::max<size_t>(1, flags.size())),
@@ -214,14 +214,14 @@ DGPP_TEST(packq_head_planes_tile_gemm_is_bitwise_the_row_layout_tile) {
   d_planes.upload(planes.data(), planes.size());
   d_sc.upload(h.scales.data(), h.scales.size() * 2);
   d_x.upload(x.data(), x.size() * 2);
-  dgpp::GlmPackedMatrix rows;
+  dgpp::PackedMatrix rows;
   rows.packed = d_rows.as<uint32_t>();
   rows.scales = d_sc.as<uint16_t>();
   rows.rows = n;
   rows.cols = k;
   rows.bits = 8;
   rows.scale_fmt = dgpp::kPackedScaleF16G128;
-  dgpp::GlmPackedMatrix pm = rows;
+  dgpp::PackedMatrix pm = rows;
   pm.packed = d_planes.as<uint32_t>();
   pm.layout = dgpp::kPackedLayoutPlanes8;
   dgpp::launch_packq_gemm_f32(d_x.as<uint16_t>(), static_cast<size_t>(k), rows, d_ref.as<float>(), m, n, k, st);
@@ -272,14 +272,14 @@ DGPP_TEST(packq_head_slice_scatters_the_argmax_to_the_ids) {
   d_ids.upload(ids.data(), ids.size() * 4);
   const uint8_t one = 1;
   d_flags.upload(&one, 1);
-  dgpp::GlmPackedMatrix rows;
+  dgpp::PackedMatrix rows;
   rows.packed = d_rows.as<uint32_t>();
   rows.scales = d_sc.as<uint16_t>();
   rows.rows = n;
   rows.cols = k;
   rows.bits = 8;
   rows.scale_fmt = dgpp::kPackedScaleF16G128;
-  dgpp::GlmPackedMatrix pm = rows;
+  dgpp::PackedMatrix pm = rows;
   pm.packed = d_planes.as<uint32_t>();
   pm.layout = dgpp::kPackedLayoutPlanes8;
   dgpp::launch_packq_gemv_f32(d_x.as<uint16_t>(), static_cast<size_t>(k), rows, d_ref.as<float>(), m, n, k, st);

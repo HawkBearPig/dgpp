@@ -366,7 +366,7 @@ Dsv4Model::MemoryPlan Dsv4Model::plan_memory(const Dsv4Config& cfg, int max_toke
     plan.add("draft head screen (a block-FP8 copy of the lm head slice)",
              V * H + ((V + 127) / 128) * ((H + 127) / 128) * sizeof(float));
   {
-    const GlmMoeConfig moe_cfg = cfg.moe_config(static_cast<int>(geo.local_inter));
+    const MoeConfig moe_cfg = cfg.moe_config(static_cast<int>(geo.local_inter));
     const int slots = residency == Dsv4Residency::Resident ? (mtp ? cfg.max_layer() : cfg.num_hidden_layers) : 0;
     size_t moe_pinned = 0;
     const size_t moe_dev = GlmMoeLayer::scratch_bytes(moe_cfg, max_tokens, rows, slots, &moe_pinned);
@@ -418,8 +418,8 @@ Dsv4AttnWeights Dsv4Model::attn_view(const Dsv4LayerResident& r, int layer) cons
   return w;
 }
 
-GlmMoeWeights Dsv4Model::moe_view(const Dsv4MoeResident& m) const {
-  GlmMoeWeights w;
+MoeWeights Dsv4Model::moe_view(const Dsv4MoeResident& m) const {
+  MoeWeights w;
   w.router_gate = m.router;
   // A hash layer has no selection bias (its experts come from the table).
   w.router_bias = m.router_bias != nullptr ? m.router_bias : zero_bias_;
@@ -710,7 +710,7 @@ void Dsv4Model::draft_chain_row(int req, const int64_t* tokens, bool capture, in
 // ---------------------------------------------------------------------------
 // The decode walk's boundary prefetch windows (bit-identical on or off).
 // ---------------------------------------------------------------------------
-void Dsv4Model::prefetch_fp8(const GlmQuantMatrix& m) {
+void Dsv4Model::prefetch_fp8(const QuantMatrix& m) {
   if (m.payload) prefetch_.add(m.payload, static_cast<size_t>(m.rows) * static_cast<size_t>(m.cols));
   if (m.scales) prefetch_.add(m.scales, m.scale_bytes());
 }
@@ -731,7 +731,7 @@ void Dsv4Model::prefetch_ffn_side(const Dsv4LayerResident& r) {
   prefetch_mhc(r.mhc.ffn_fn, r.ffn_norm);
   if (r.moe.router) prefetch_.add(r.moe.router, static_cast<size_t>(cfg_.n_routed_experts) * H * 2);
   if (r.moe.router_bias) prefetch_.add(r.moe.router_bias, static_cast<size_t>(cfg_.n_routed_experts) * 4);
-  for (const GlmQuantMatrix& m : r.moe.shared) prefetch_fp8(m);
+  for (const QuantMatrix& m : r.moe.shared) prefetch_fp8(m);
 }
 
 // Before the MoE fold (and at the walk's start for the first layer): the

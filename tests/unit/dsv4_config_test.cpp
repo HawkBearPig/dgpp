@@ -87,7 +87,7 @@ DGPP_TEST(dsv4_config_parses_the_release) {
   require(c.dspark_target_layer_ids.size() == 3 && c.is_dspark_target(40) && c.is_dspark_target(42) && !c.is_dspark_target(39),
           "dspark targets");
   require(c.fp8_block_size == 128 && c.fp4_block_size == 32, "blocks");
-  const dgpp::GlmMoeConfig m = c.moe_config(512);
+  const dgpp::MoeConfig m = c.moe_config(512);
   require(m.inter == 512 && m.n_experts == 256 && m.top_k == 6 && m.n_shared_experts == 1 && m.swiglu_limit == 10.0f,
           "moe_config");
   require(m.router_mode == dgpp::MoeRouterMode::SqrtSoftplusBias && m.routed_scaling_factor == 1.5f, "moe_config router");

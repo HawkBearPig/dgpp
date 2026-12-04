@@ -202,7 +202,7 @@ class FlintModel : public SessionModel<FlintModel> {
   size_t gemm_ws_bytes_ = 0;
   FlintGemmWorkspace gw_;
   FlintGlobalsResident globals_;
-  GlmMoeConfig moe_cfg_;
+  MoeConfig moe_cfg_;
   int n_split_ = FlintAttentionLayer::default_decode_splits();
   std::vector<int> moe_ordinal_;  // [layers]: the MoE layer's slot, -1 for dense
 

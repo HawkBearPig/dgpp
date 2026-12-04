@@ -165,7 +165,7 @@ class Glm4Model : public SessionModel<Glm4Model> {
   static constexpr size_t kSnapshotStamp = 16;
 
   void build_layer_objects(const Glm4LayerResident& r);
-  static GlmMoeWeights moe_view(const Glm4MoeResident& m);
+  static MoeWeights moe_view(const Glm4MoeResident& m);
   int moe_ordinal(int layer) const { return layer - cfg_.first_k_dense_replace; }
   int table_slots() const;
   int pool_layers() const { return cfg_.num_hidden_layers + (mtp_ ? 1 : 0); }
@@ -206,7 +206,7 @@ class Glm4Model : public SessionModel<Glm4Model> {
   size_t gemm_ws_bytes_ = 0;
   Glm4GemmWorkspace gw_;
   Glm4GlobalsResident globals_;
-  GlmMoeConfig moe_cfg_;
+  MoeConfig moe_cfg_;
   int n_split_ = 32;
 
   // Layer objects (built at first use, rebound per layer).
@@ -235,7 +235,7 @@ class Glm4Model : public SessionModel<Glm4Model> {
   void prefetch_attention_side(int layer);
   void prefetch_head();
   void prefetch_attn(const Glm4AttnResident& a);
-  void prefetch_fp4(const GlmFp4Matrix& m);
+  void prefetch_fp4(const Fp4Matrix& m);
 
   // The draft block (mtp_): its fusion scratch and residual (the window,
   // the counters and the feeds are the core's).

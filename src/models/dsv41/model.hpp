@@ -330,7 +330,7 @@ class Dsv41Model : public SessionModel<Dsv41Model> {
   };
   void build_layer_objects(const Dsv41LayerResident& r);
   Csa2LayerWeights csa2_view(const Dsv41LayerResident& r, int layer) const;
-  static GlmMoeWeights moe_view(const Dsv41MoeResident& m);
+  static MoeWeights moe_view(const Dsv41MoeResident& m);
   Dsv41EngramLayerWeights engram_view(const Dsv41EngramResident& e) const;
   int tail_ordinal(int layer) const;
   int cache_ordinal(int layer) const;
@@ -411,7 +411,7 @@ class Dsv41Model : public SessionModel<Dsv41Model> {
   bool prefetching(bool decode) const {
     return decode && prefetch_.enabled() && loader_.residency() == Dsv41Residency::Resident;
   }
-  void prefetch_fp8(const GlmQuantMatrix& m);
+  void prefetch_fp8(const QuantMatrix& m);
   void prefetch_exl3(const Exl3Matrix& m);
   void prefetch_bf16(const uint16_t* w, size_t bytes, int rows);
   // The lm head's logits (fp32 [rows, lm_vocab_count]) for `rows` hidden
@@ -443,7 +443,7 @@ class Dsv41Model : public SessionModel<Dsv41Model> {
   void* exl3_ws_ = nullptr;  // the EXL3 GEMV's own (head, DSpark main projection); zeroed at allocation
   size_t exl3_ws_bytes_ = 0;
   Dsv41GlobalsResident globals_;
-  GlmMoeConfig moe_cfg_;
+  MoeConfig moe_cfg_;
   GlmMhcConfig mhc_cfg_;
   Csa2Config csa2_cfg_;
   bool embed_sharded_ = false;
@@ -452,7 +452,7 @@ class Dsv41Model : public SessionModel<Dsv41Model> {
   std::unique_ptr<Csa2Layer> csa2_;
   std::unique_ptr<GlmMoeLayer> moe_;
   std::unique_ptr<GlmMoeLayer> draft_moe_;  // the draft stages' routed chain (mtp)
-  GlmMoeConfig draft_moe_cfg_;
+  MoeConfig draft_moe_cfg_;
   std::unique_ptr<Dsv41EngramLayer> engram_;
   Dsv41EngramSidecar sidecar_;
   Csa2StatePool pool_;

@@ -370,7 +370,7 @@ std::vector<float> GlmDsaModel::research_projection_rows(const std::string& targ
     throw std::invalid_argument("projection row slice exceeds bounds or 32 MiB budget");
   const auto& layer = loader_.load_layer(target.layer);
   const uint16_t* bf16 = nullptr;
-  GlmPackedMatrix packed;
+  PackedMatrix packed;
   if (target.component == "attn.o_proj") {
     bf16 = layer.attn.o_proj;
     packed = layer.attn.o_proj_packed;
@@ -529,7 +529,7 @@ GlmDsaModel::MemoryPlan GlmDsaModel::plan_memory(const GlmDsaTextConfig& cfg, in
              core_pin + moe_layers * M * K * 8);
   }
   {
-    const GlmMoeConfig moe_cfg = cfg.moe_config(static_cast<int>(geo.local_inter));
+    const MoeConfig moe_cfg = cfg.moe_config(static_cast<int>(geo.local_inter));
     const int slots = residency == GlmDsaResidency::Resident ? cfg.num_moe_layers() + (mtp ? 1 : 0) : 0;
     size_t moe_pinned = 0;
     const size_t moe_dev = GlmMoeLayer::scratch_bytes(moe_cfg, max_tokens, rows, slots, &moe_pinned);
@@ -588,8 +588,8 @@ DsaLayerWeights GlmDsaModel::dsa_view(const GlmDsaAttnResident& a) const {
   return w;
 }
 
-GlmMoeWeights GlmDsaModel::moe_view(const GlmDsaMoeResident& m, bool hadamard32, bool int8_activations) {
-  GlmMoeWeights w;
+MoeWeights GlmDsaModel::moe_view(const GlmDsaMoeResident& m, bool hadamard32, bool int8_activations) {
+  MoeWeights w;
   w.router_gate = m.router;
   w.router_bias = m.router_bias;
   for (int i = 0; i < 3; ++i) w.shared_packed[i] = m.shared[i];
@@ -612,7 +612,7 @@ void GlmDsaModel::build_layer_objects(const GlmDsaLayerResident& r) {
     dsa_->rebind(dsa_view(r.attn));
   }
   if (r.moe) {
-    const GlmMoeWeights w = moe_view(r.moe_w, cfg_.expert_input_hadamard32_of(r.layer), cfg_.expert_activation_bits_of(r.layer) == 8);
+    const MoeWeights w = moe_view(r.moe_w, cfg_.expert_input_hadamard32_of(r.layer), cfg_.expert_activation_bits_of(r.layer) == 8);
     if (!moe_) {
       moe_ = std::make_unique<GlmMoeLayer>(w, moe_cfg_, max_tokens_, max_decode_rows_, table_slots());
     } else {
@@ -634,7 +634,7 @@ void GlmDsaModel::write_state_snapshot(int, uint8_t* d, int) {
 // ---------------------------------------------------------------------------
 // The boundary prefetch windows (bit-identical on or off).
 // ---------------------------------------------------------------------------
-void GlmDsaModel::prefetch_packed(const GlmPackedMatrix& m) {
+void GlmDsaModel::prefetch_packed(const PackedMatrix& m) {
   if (m.packed) prefetch_.add(m.packed, m.packed_bytes());
   if (m.scales) prefetch_.add(m.scales, m.scale_bytes());
 }

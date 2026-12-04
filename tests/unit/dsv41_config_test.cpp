@@ -103,11 +103,11 @@ DGPP_TEST(dsv41_config_parses_the_release) {
   require(c.vision_present && c.vision.num_hidden_layers == 32 && c.vision.hidden_size == 1024 &&
               c.vision.intermediate_size == 2816 && c.vision.patch_size == 14 && c.vision.downsample_ratio == 3,
           "vision shape");
-  const dgpp::GlmMoeConfig m = c.moe_config(576, false);
+  const dgpp::MoeConfig m = c.moe_config(576, false);
   require(m.inter == 576 && m.n_experts == 384 && m.top_k == 6 && m.n_shared_experts == 1 && m.swiglu_limit == 10.0f,
           "moe_config");
   require(m.router_mode == dgpp::MoeRouterMode::SqrtSoftplusBias && m.routed_scaling_factor == 1.5f, "moe_config router");
-  const dgpp::GlmMoeConfig d = c.moe_config(576, true);
+  const dgpp::MoeConfig d = c.moe_config(576, true);
   require(d.n_experts == 128 && d.top_k == 3, "draft moe_config");
 }
 

@@ -531,7 +531,7 @@ QwenModel::MemoryPlan QwenModel::plan_memory(const QwenTextConfig& cfg, int max_
   if (pool_layers > 0) layers += QwenQsaLayer::scratch_bytes(cfg, geo.local_heads, geo.local_kv_heads, max_tokens, max_pools);
   if (has_ple) layers += QwenPleLayer::scratch_bytes(cfg, geo.hash_heads, max_tokens);
   plan.add("layer objects (GR sites, GDN, QSA, PLE)", layers);
-  const GlmMoeConfig moe_cfg = QwenMoeLayer::routed_config(cfg.hidden_size, static_cast<int>(geo.local_inter),
+  const MoeConfig moe_cfg = QwenMoeLayer::routed_config(cfg.hidden_size, static_cast<int>(geo.local_inter),
                                                            cfg.num_experts, cfg.num_experts_per_tok, cfg.norm_topk_prob);
   size_t moe_pinned = 0;
   const int table_slots = residency == QwenResidency::Resident ? cfg.num_hidden_layers + (mtp ? 1 : 0) : 0;
@@ -1031,7 +1031,7 @@ void QwenModel::prefetch_bf16(const char* what, const uint16_t* w, size_t bytes)
 }
 
 // The FP8 form's payload and scale grid (adjacent grants of one image).
-void QwenModel::prefetch_fp8(const char* what, const GlmQuantMatrix& q) {
+void QwenModel::prefetch_fp8(const char* what, const QuantMatrix& q) {
   if (!q.payload) return;
   prefetch_add(what, q.payload, static_cast<size_t>(q.rows) * static_cast<size_t>(q.cols));
   const size_t grid = static_cast<size_t>(q.scale_rows()) * static_cast<size_t>(q.scale_cols());
