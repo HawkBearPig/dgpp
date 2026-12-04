@@ -981,6 +981,21 @@ DGPP_TEST(cluster_config_accepts_seven_draft_block) {
           "the per-request verify depth must survive deployment parsing");
   require(dgpp::serve::parse_cluster_config(engine_json(R"({"mtp":true})"), "defaults").engine.mtp_schedule_max_live == 0,
           "the schedule's live-request limit defaults to none");
+  // The plan check's headroom: 3 GiB unless the template says otherwise.
+  require(dgpp::serve::parse_cluster_config(engine_json(R"({"mtp":true})"), "defaults").engine.memory_headroom_gib == 3.0,
+          "the memory plan's headroom defaults to 3 GiB");
+  require(dgpp::serve::parse_cluster_config(engine_json(R"({"memory_headroom_gib":0.5})"), "headroom")
+                  .engine.memory_headroom_gib == 0.5,
+          "the memory plan's headroom must survive deployment parsing");
+  for (const char* bad : {R"({"memory_headroom_gib":-1})", R"({"memory_headroom_gib":65})"}) {
+    bool refused = false;
+    try {
+      (void)dgpp::serve::parse_cluster_config(engine_json(bad), "headroom");
+    } catch (const std::exception& e) {
+      refused = std::string(e.what()).find("memory_headroom_gib") != std::string::npos;
+    }
+    require(refused, "a headroom outside 0 to 64 GiB is refused");
+  }
 }
 
 DGPP_TEST(cluster_config_runtime_adapters_preserve_native_serving_settings) {

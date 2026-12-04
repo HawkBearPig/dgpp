@@ -248,7 +248,9 @@ struct PinnedWords {
 // so a load does not peak above the steady state. 3 GiB leaves 0.2 to 0.7
 // GiB over the measured amount. An overshoot hangs the fabric rather than
 // erroring, so the head node must not run builds beside a serving world.
-constexpr size_t kMemoryHeadroomBytes = size_t{3} << 30;
+// engine.memory_headroom_gib's default: what the plan check keeps free
+// beyond the plan.
+constexpr double kMemoryHeadroomGib = 3.0;
 
 std::string gib(double bytes) {
   return std::format("{:.2f} GiB", bytes / (1024.0 * 1024.0 * 1024.0));
@@ -352,6 +354,11 @@ struct ServeFamily {
   // greedily (the draft's argmax under the P(draft) accept) — true where the
   // draft head's argmax is the better proposal than a draw from it.
   virtual bool greedy_draft_default() const { return false; }
+  // What one recorded decode graph holds of the device once instantiated,
+  // with the draft's block in it or without. A family that says so has its
+  // graphs in the memory plan (scheduled_graph_variants of them). 0: the
+  // plan's headroom covers them.
+  virtual size_t graph_variant_bytes(bool /*draft*/) const { return 0; }
   // The bus's latency slot: the family's widest recorded decode fold
   // (`decode_rows` bf16 rows of its boundary width).
   virtual size_t lat_slot_bytes(int decode_rows) const = 0;
@@ -1197,6 +1204,10 @@ struct ErgoFamily final : ServeFamily {
   // nodes, 29.3 tokens/s against 39.5 at one request and 34.9 against 53.2
   // at four, where plain decode gives 25.4 and 46.4.
   bool greedy_draft_default() const override { return true; }
+  // A pass is about 2,000 kernel nodes with the draft's block: 136 variants
+  // held 3.70 GiB at a four-slot warm-up and 112 held 3.11 GiB. A plain
+  // pass's graph held 10.5 MiB.
+  size_t graph_variant_bytes(bool draft) const override { return (draft ? size_t{29} : size_t{11}) << 20; }
   int64_t vocab_size() const override { return cfg.vocab_size; }
   const std::vector<int64_t>& eos_token_ids() const override { return cfg.eos_token_ids; }
   int64_t position_limit() const override { return cfg.max_position_embeddings; }
@@ -1623,7 +1634,8 @@ std::unique_ptr<ServeFamily> make_family(const std::string& ckpt, int world,
 void check_memory_plan(
     int rank, const dgpp::MemoryPlan& plan,
     size_t prefix_arena_bytes, size_t engine_bytes, int64_t block_tokens,
-    const std::function<dgpp::MemoryPlan(int64_t)>& plan_at) {
+    const std::function<dgpp::MemoryPlan(int64_t)>& plan_at, double headroom_gib) {
+  const size_t kMemoryHeadroomBytes = static_cast<size_t>(headroom_gib * 1073741824.0);
   size_t free_bytes = 0, total_bytes = 0;
   DGPP_CUDA_OK(cudaMemGetInfo(&free_bytes, &total_bytes));
   const size_t available = dgpp::host_memory_available_bytes();
@@ -2097,6 +2109,7 @@ int main(int argc, char** argv) {
       "        the confidence head's, with argmax drafts (--mtp-draft greedy)]\n"
       "    [--sampling-candidates N (default 128, in [1, 256]): the sampled\n"
       "      pick's per-rank candidate width; narrower falls back more]\n"
+      "  memory plan: [--memory-headroom-gib X (default 3)]: what the plan check keeps free\n"
       "  prefix cache (M7): [--prefix-cache-gib X (default 1.5)]: the\n"
       "    snapshot arena per rank (slots = X GiB / one session's state);\n"
       "    [--no-prefix-cache] turns it off; every rank takes rank 0's slot\n"
@@ -2264,6 +2277,7 @@ int main(int argc, char** argv) {
   int lookup_nmin = 6, lookup_nstrong = 8, lookup_agree = 2;
   int lookup_tail = 0;  // engine.lookup_tail: extra verify rows past the MTP block (0: the block alone)
   double prefix_cache_gib = 1.5;  // M7: the snapshot arena; 0 = off
+  double memory_headroom_gib = kMemoryHeadroomGib;  // engine.memory_headroom_gib: free memory the plan check keeps
   // The NVMe cold tier (issue #26): the top-level nvme_cache block of the
   // cluster config; on/off, the capacity and the minimum ride the settings
   // record, the path is each rank's own.
@@ -2426,6 +2440,7 @@ int main(int argc, char** argv) {
     frequency_penalty = e.frequency_penalty;
     presence_penalty = e.presence_penalty;
     prefix_cache_gib = e.prefix_cache_gib;
+    memory_headroom_gib = e.memory_headroom_gib;
     nvme_cache = c.nvme_cache.enabled;
     nvme_cache_path = c.nvme_cache.path;
     nvme_cache_required_mount = c.nvme_cache.required_mount;
@@ -2614,6 +2629,7 @@ int main(int argc, char** argv) {
     } else if (a == "--sampling-candidates") sampling_candidates = std::stoi(next());
     else if (a == "--prefix-cache-gib") prefix_cache_gib = std::stod(next());
     else if (a == "--no-prefix-cache") prefix_cache_gib = 0.0;
+    else if (a == "--memory-headroom-gib") memory_headroom_gib = std::stod(next());
     else if (a == "--admission") admission_mode = next();
     else if (a == "--admission-window") admission_window = std::stoi(next());
     else if (a == "--prefill-budget-tokens") prefill_budget_tokens = std::stoi(next());
@@ -3025,6 +3041,7 @@ int main(int argc, char** argv) {
         ws.graph_batch_min_live = graph_batch_min_live;
         ws.sampling_candidates = sampling_candidates;
         ws.prefix_cache_gib = prefix_cache_gib;
+        ws.memory_headroom_gib = memory_headroom_gib;
         ws.admission = admission_mode;
         ws.admission_window = admission_window;
         ws.prefill_budget_tokens = prefill_budget_tokens;
@@ -3156,6 +3173,7 @@ int main(int argc, char** argv) {
         graph_batch_min_live = ws.graph_batch_min_live;
         sampling_candidates = ws.sampling_candidates;
         prefix_cache_gib = ws.prefix_cache_gib;
+        memory_headroom_gib = ws.memory_headroom_gib;
         admission_mode = ws.admission;
         admission_window = ws.admission_window;
         prefill_budget_tokens = ws.prefill_budget_tokens;
@@ -3509,6 +3527,10 @@ int main(int argc, char** argv) {
   }
   if (prefix_cache_gib < 0.0) {
     DGPP_LOG_ERROR("--prefix-cache-gib must be >= 0, got {}", prefix_cache_gib);
+    return 2;
+  }
+  if (!(memory_headroom_gib >= 0.0 && memory_headroom_gib <= 64.0)) {
+    DGPP_LOG_ERROR("--memory-headroom-gib must be from 0 to 64, got {}", memory_headroom_gib);
     return 2;
   }
   if (nvme_cache && !(nvme_cache_gib > 0.0)) {
@@ -4074,10 +4096,33 @@ int main(int argc, char** argv) {
                        dgpp::net::kBusWriteMaxBlocks * sizeof(dgpp::net::BusWriteBlockRecord)) +
                   (size_t{64} << 20)
             : 0;
+    // The recorded decode graphs, for a family that says what one holds:
+    // the variants a warm-up records, counted as the engine counts its
+    // scheduled depth options (configure_verify_schedule).
+    size_t graph_bytes = 0;
+    if (decode_graph && family->graph_variant_bytes(!dflash_dir.empty()) > 0) {
+      const int depth = graph_rows_per_request - 1;
+      int options = 1;
+      if (mtp_schedule && depth > 0) {
+        const int batch_slots = std::min(max_concurrency, decode_rows / graph_rows_per_request);
+        int families = batch_slots >= 2 ? 1 : 0;
+        for (const int k : {2, 3, 4, 6, 8, 12})
+          if (batch_slots >= 2 && k < batch_slots) ++families;
+        const int fit = dgpp::net::kBusMaxGraphVariants / (2 * (max_concurrency + families));
+        const int span = depth - mtp_schedule_min_depth + 1;
+        options = std::max(1, mtp_schedule_options > 0 ? std::min({span, fit, mtp_schedule_options})
+                                                        : std::min(span, fit));
+      }
+      const int variants = dgpp::scheduled_graph_variants(max_concurrency, depth, decode_rows, options,
+                                                          mtp_schedule && mtp_schedule_per_request);
+      graph_bytes = static_cast<size_t>(variants) * family->graph_variant_bytes(!dflash_dir.empty());
+      DGPP_LOG_INFO("rank {}: the decode graphs in the memory plan's engine item: {} variants, {}", rank, variants,
+                    gib(static_cast<double>(graph_bytes)));
+    }
     const size_t engine_bytes =
         static_cast<size_t>(max_concurrency) * static_cast<size_t>(family->vocab_size()) * 8 +
         static_cast<size_t>(pool_tokens) * 16 + (size_t{64} << 20) + nvme_staging_bytes +
-        adapter_bytes;
+        adapter_bytes + graph_bytes;
     // The tier's opening (issue #26), once the engine exists and before any
     // capture: the slab file at the planned capacity, the worker, the
     // staging buffers.
@@ -4139,7 +4184,7 @@ int main(int argc, char** argv) {
       };
       try {
         check_memory_plan(rank, plan_at(pool_tokens), prefix_arena_bytes, engine_bytes,
-                          block_tokens, plan_at);
+                          block_tokens, plan_at, memory_headroom_gib);
         dgpp::log_memory_ledger(std::format("rank {} after the plan check", rank));
       } catch (const std::runtime_error& e) {
         DGPP_LOG_ERROR("{}", e.what());
@@ -4287,7 +4332,7 @@ int main(int argc, char** argv) {
                                 rank, world, /*fabric=*/true, max_concurrency, mtp, decode_rows);
           };
           check_memory_plan(rank, plan_at(pool_tokens), prefix_arena_bytes, engine_bytes,
-                            block_tokens, plan_at);
+                            block_tokens, plan_at, memory_headroom_gib);
         dgpp::log_memory_ledger(std::format("rank {} after the plan check", rank));
         }
         const auto t_model = std::chrono::steady_clock::now();
@@ -4606,7 +4651,7 @@ int main(int argc, char** argv) {
                             decode_rows);
       };
       check_memory_plan(0, plan_at(pool_tokens), prefix_arena_bytes, engine_bytes,
-                        block_tokens, plan_at);
+                        block_tokens, plan_at, memory_headroom_gib);
     }
     const auto t_model = std::chrono::steady_clock::now();
     family->build_model(/*reducer=*/nullptr, /*rank=*/0, /*world=*/1, /*fabric=*/false, forward_rows,

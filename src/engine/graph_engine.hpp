@@ -3013,7 +3013,16 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
       throw std::runtime_error(
           "graph engine: the replay's confidence did not publish within "
           "the pick timeout");
-    return h_conf_ + static_cast<size_t>(req) * conf_rows_;
+    const float* conf = h_conf_ + static_cast<size_t>(req) * conf_rows_;
+    // A block that is not finite proposes nothing the target accepts and
+    // schedules no row: the draft then costs its time and gives none back,
+    // with a correct transcript and no other sign. Say so once.
+    if (!std::isfinite(conf[0]) && sched_nonfinite_++ == 0)
+      DGPP_LOG_ERROR("rank {}: the draft's confidence is not finite, so its block overflowed or its weights are "
+                     "corrupt and its proposals will fail. An EXL3 draft pack's products need their inputs within "
+                     "fp16 range (the pack's input shifts).",
+                     rank_);
+    return conf;
   }
   // The option index a step replays: the policy's lowest option covering k
   // drafts (rounding up), and never an option deeper than the `avail`
@@ -4475,6 +4484,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
   std::vector<std::vector<std::array<cudaGraphExec_t, 2>>> sched_execs_;
   std::vector<uint64_t> sched_hist_;  // per option: the scalar replays at that depth
   uint64_t sched_full_forced_ = 0;    // steps held at the full block (fresh/sampled slot)
+  uint64_t sched_nonfinite_ = 0;      // confidence reads of a block that was not finite
   std::function<int(int, int, const float*, int)> depth_hook_;  // tests
   // A family without a confidence head takes the draft-probability
   // confidence (device_sample_draft_confidence): its draft picks run the

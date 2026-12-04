@@ -509,6 +509,10 @@ ClusterConfig parse_cluster_config(const std::string& json, const std::string& w
           e.prefix_cache_gib = number(x, ek, what);
           if (e.prefix_cache_gib < 0.0)
             fail(what, "'" + ek + "' must be >= 0 (0 turns the cache off)");
+        } else if (p.key == "memory_headroom_gib") {
+          e.memory_headroom_gib = number(x, ek, what);
+          if (e.memory_headroom_gib < 0.0 || e.memory_headroom_gib > 64.0)
+            fail(what, "'" + ek + "' must be from 0 to 64");
         } else if (p.key == "prefix_min_tokens")
           e.prefix_min_tokens = static_cast<int>(integer(x, ek, what, 0, 1 << 30));
         else if (p.key == "prefix_pin_max_pct")

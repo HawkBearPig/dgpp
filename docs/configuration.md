@@ -228,6 +228,7 @@ the others. Startup checks the combined memory plan before loading the model.
 | `engine.admission` | When context memory is reserved. `full` reserves the prompt plus requested answer budget before starting: an agent client that asks for 32K tokens per call (opencode) pins prompt plus 32K per live session, about 160K tokens for five sessions, whatever the answers use, and that reservation rather than the prompts is what evicts idle sessions' cached prefixes from a pool sized for the prompts. `grow` reserves less initially and expands during generation; if space runs out, the youngest request is stopped. `grow` can fit more work at once, with a risk of interrupting requests. A larger pool (`kv_dtype: "fp8"` doubles the tokens per byte on the families that support it; keep `prefill_attention: "fp8"` with it where the family supports that, or the default bf16 arithmetic widens every code first and prefill slows) or a smaller client output cap are the other ways out. | `full` |
 | `engine.admission_window` | Number of answer tokens reserved at a time under `grow`; must be positive. Larger increments reserve more unused space but need fewer reservation updates. Has no effect with `full`. | 256 tokens |
 | `engine.kv_dtype` | Precision of cached model state. Lower precision saves memory but can change answers; weights are unaffected. GLM-5.3 supports `bf16`, `fp8` and `fp4` for its latent cache; its index cache stays FP8. MiMo, Flint and Ergo support `bf16` and `fp8` (Ergo's sliding layers and its draft model keep bf16 rows). Qwen3.8-27B supports `fp8` on both releases: the Full layers' K/V as e4m3 codes at the mixed NVFP4 release's shipped cache scales, or at unit scales on the FP8 release, which ships none (the codes are the e4m3 rounding of K and V, the common scale-free fp8 cache; 2026-10-18, measured at the bf16 cache's floor in the [FP8 model card](model_cards/Qwen3.8-27B-FP8.md)); half the Full layers' pool bytes, decode at 256K 16 % faster. Qwen3.8-Flash-Next supports `bf16` and per-token/head scaled `fp8`; GLM-4.7 keeps BF16 caches, and DeepSeek uses its architecture's own formats. | `bf16` |
+| `engine.memory_headroom_gib` | Free memory, in GiB, that each rank's start-up check keeps beyond the memory plan, from 0 to 64. A rank refuses to start when the plan and this headroom exceed what its node has free. The headroom covers what the plan does not count. A family whose plan counts its recorded decode graphs, as Ergo's does, needs less of it. | 3 |
 
 For example, a shared pool of 32768 tokens can cover two requests reserving
 16384 tokens each, but not two reserving 32768 each. Model limits, block
@@ -556,8 +557,14 @@ one: `mtp: false` and `dflash_model` in the deployment file, with
 `mtp_schedule`, `draft_head` and `dflash_weights` as for the Qwen releases.
 Every rank loads its slice of the draft, so the checkpoint has to be on every
 node. See the [model card](model_cards/Inkling-2-Mini.md#the-draft-model).
-Ergo takes Amazon's DSpark draft (`Amazon-FMR/Ergo-dspark`) through the same
-key, with `dflash_weights` as for the Qwen releases. See the
+Ergo takes a DSpark draft through the same key. Its template names
+`HawkBearPig/Ergo-dspark-EXL3-4bit-english-code`, a 4-bit EXL3 pack of
+Amazon's draft with its own output head over English and code tokens.
+`HawkBearPig/Ergo-dspark-EXL3-4bit` is the same pack through Ergo's whole
+head, for text in other scripts. A pack is served as stored, so
+`dflash_weights` stays `checkpoint`. Amazon's BF16 checkpoint
+(`Amazon-FMR/Ergo-dspark`) also loads, with `dflash_weights` as for the Qwen
+releases. See [the Ergo notes](ergo_plan.md#15-the-draft-model) and the
 [performance notes](optimizing_performance.md#flash-next-dflash2) for the
 pass-time and acceptance tradeoffs.
 

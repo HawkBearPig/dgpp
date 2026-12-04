@@ -228,8 +228,10 @@ class ErgoModel : public SessionModel<ErgoModel> {
   DFlash2CaptureCtx df_capture_ctx() const;
   DFlash2Drafter df_;
   int draft_planes_ = 0;  // the draft's K/V planes, behind the full layers' in the pool
-  // The draft's bf16 products split their inner range into this workspace.
-  // It is the draft's own: the EXL3 products' workspace takes no other writer.
+  // The draft's own product workspace. A bf16 or fp8 draft's products split
+  // their inner range into it. An EXL3 draft pack's products use it as their
+  // streaming workspace, which takes no other writer: with a pack no other
+  // product of the draft runs, and the target's EXL3 sites keep their own.
   static constexpr size_t kDraftWorkspaceBytes = size_t{64} << 20;
   char* draft_ws_ = nullptr;
   // The L2 weight prefetcher: a decode walk's windows beside its folds, each

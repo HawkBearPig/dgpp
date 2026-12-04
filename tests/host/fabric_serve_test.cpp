@@ -365,6 +365,7 @@ void test_settings_handshake() {
   sent.mtp_schedule_sampled_scale = 0.9;
   sent.mtp_schedule_max_live = 1;
   sent.mtp_schedule_per_request = true;
+  sent.memory_headroom_gib = 0.5;
   sent.prefill_dense = "streaming";
   sent.prefill_fold_overlap = false;
   sent.decode_pdl = false;
@@ -406,6 +407,7 @@ void test_settings_handshake() {
     require(got.mtp_draft == "greedy", "the sampled requests' draft rule travels with the settings");
     require(got.mtp_schedule_max_live == 1, "the schedule's live-request limit must cross the wire");
     require(got.mtp_schedule_per_request, "the per-request verify depth must cross the wire");
+    require(got.memory_headroom_gib == 0.5, "the memory plan's headroom must cross the wire");
     require(got.mtp_schedule && got.mtp_schedule_sampled_scale == 0.9,
             "the sampled requests' schedule scale travels with the settings");
     require(got.prefill_dense == "streaming", "the prefill dense form travels with the settings");

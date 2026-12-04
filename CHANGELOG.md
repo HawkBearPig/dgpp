@@ -27,11 +27,35 @@ project procedures and design guidance live in `docs/`.
   rank as stored. A pack may carry its own output head over part of the
   vocabulary (`draft_vocab_size`, `draft_head`, `d2t`), and the draft then
   proposes through it and the successor matrix's rows for the same tokens.
-  With random payloads of the real shapes the draft block takes 6.06 ms at
-  4 bits and 4.24 ms with a 4-bit head over 152,064 tokens, against 7.65 ms
-  for the FP8 conversion. `tests/cuda/ergo_draft_test.cpp` holds one draft
-  as a bf16 checkpoint, a pack and a pack with its own head and compares
-  their proposals at one and two ranks.
+  `tests/cuda/ergo_draft_test.cpp` holds one draft as a bf16 checkpoint, a
+  pack and a pack with its own head and compares their proposals at one
+  and two ranks.
+- **Ergo's recorded decode graphs are in its memory plan, and the plan
+  check's headroom is a key.** A pass with the draft's block records a
+  graph of about 28 MiB, and the scheduled verify depths at four request
+  slots make 136 of them, 3.7 GiB that the plan did not count. The plan
+  now counts the variants a warm-up records for a family that says what
+  one holds (`graph_variant_bytes`, Ergo's 29 MiB with the draft and 11
+  without). `engine.memory_headroom_gib` sets what a rank keeps free beyond
+  the plan (3 GiB by default). The Ergo template keeps 0.5 GiB: its plan is
+  117.61 GiB a rank and boots on the head node's 118.6 GiB.
+- **Two published draft packs for Ergo, and the template names one.**
+  `HawkBearPig/Ergo-dspark-EXL3-4bit` holds Amazon's draft with its layers
+  at 4 bits and proposes through Ergo's head.
+  `HawkBearPig/Ergo-dspark-EXL3-4bit-english-code` adds a 4-bit head over
+  the 152,064 English and code tokens, and the Ergo template now names it
+  in place of the BF16 checkpoint converted to FP8. The target accepts the
+  packs' proposals as often as the BF16 draft's (2.30 and 2.31 against 2.31
+  proposals a block over 10,160 held-out blocks). A draft step takes
+  6.1 ms and 4.3 ms against 7.5 ms, and with the same transcript the draft
+  gives 40.7 and 42.1 tokens/s against 39.9 on a code prompt at one
+  request, 37.9 and 38.9 against 36.9 on a chat answer, and 64.5 and 65.5
+  against 63.2 at four requests. A rank's draft is 0.54 and 0.67 GiB
+  against 0.92. The draft's activations pass fp16's range inside an EXL3
+  product, so a pack moves a power of two between the two factors of the
+  ten matrices that need it (`exl3_input_shift`). The engine reports once
+  when a draft's block is not finite, which is how a pack without that
+  step shows: a correct transcript at one token a pass.
 
 - **Amazon Ergo, the engine side.** The engine loads the EXL3 packs of
   Amazon's 1.1-trillion-parameter Ergo (`HawkBearPig/Ergo-EXL3-3.25bpw` and

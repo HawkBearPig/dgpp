@@ -127,6 +127,12 @@ the FP8 draft proposes blocks the target accepts as often as the bf16
 draft's (4.45 against 4.44 tokens a pass with the whole block verified) and
 a pass is 4.2 ms shorter.
 
+A rank also keeps only its quarter of the projection's output rows. Each
+rank sums its own columns of the five taps, and behind the last tap the
+ranks fold those columns into whole bf16 rows, which the draft's norm
+reads. A rank then reads 84 MB of projection a pass where it read 335 MB,
+and its FP8 draft is 0.92 GiB.
+
 A quantized draft pack stores each layer's matrices and the projection as
 EXL3, the q, k and v rows as one matrix, and names each class's bit width
 in its `config.json` (`"exl3"`). A rank keeps its slices of those matrices
@@ -135,16 +141,36 @@ rows. A pack may bring an output head of its own over part of the
 vocabulary (`draft_vocab_size` rows, `draft_head`, and `d2t` with each
 row's token id): the draft then proposes through that head and the
 successor matrix's rows for the same tokens, and a rank serves its share of
-the rows. `engine.dflash_weights` stays `checkpoint` for a pack. The
-engine's draft is checked against a reference forward of the vendor's
-definition on the target's own states: the block's rows agree within bf16
-rounding and the proposals are the same tokens.
+the rows. `engine.dflash_weights` stays `checkpoint` for a pack.
 
-A rank also keeps only its quarter of the projection's output rows. Each
-rank sums its own columns of the five taps, and behind the last tap the
-ranks fold those columns into whole bf16 rows, which the draft's norm
-reads. A rank then reads 84 MB of projection a pass where it read 335 MB,
-and its draft is 0.92 GiB.
+Two packs are published. `HawkBearPig/Ergo-dspark-EXL3-4bit` holds the
+layers at 4 bits and the projection at 6 and proposes through Ergo's own
+head. `HawkBearPig/Ergo-dspark-EXL3-4bit-english-code` adds a 4-bit head
+over the 152,064 tokens written in ASCII, the common typographic
+characters, the special tokens and the byte tokens, and the template names
+it. A draft step reads all of the draft's weights and the head's rows, so
+the packs shorten it: 7.5 ms with the FP8 conversion, 6.1 ms with the
+4-bit pack and 4.3 ms with its own head, where a rank's draft is 0.92,
+0.54 and 0.67 GiB. The target accepts the packs' proposals as often as the
+BF16 draft's: over 10,160 held-out blocks 2.31 proposals a block for the
+BF16 draft, 2.30 for the 4-bit pack and 2.31 with its own head. The head
+cannot propose a token outside its rows, 0.02 % of that text. On text in
+other scripts its proposals fail, and the pack through Ergo's head is the
+one to name there.
+
+The draft's activations are large: the rows that enter a layer's output
+projection and its feed-forward down projection reach millions, and an
+EXL3 product keeps its rotated input in fp16. A pack therefore moves a
+power of two from the input factor to the output factor of those ten
+matrices, which leaves each matrix unchanged, sized from the largest input
+over the calibration text (`exl3_input_shift` in the pack's `config.json`).
+A block that still overflows is not finite. Its proposals fail, the
+schedule verifies none of its rows, and the engine reports it once.
+
+The engine's draft is checked against a reference forward of the vendor's
+definition on the target's own states, for the BF16 checkpoint and for
+both packs: the block's rows agree within bf16 rounding and the proposals
+are the same tokens.
 
 ## 2. The packs
 
@@ -328,8 +354,8 @@ about 70 µs, mostly out of the cache, and the small kernels about 75.
 Measured on four Sparks with `ergo_forward_check --graph-steps` (the graph
 engine's replays, a 68-token code prompt, a different prompt per request,
 the 3.25 bpw pack, the template's settings: the `flag` transport, FP8
-key/value rows, the FP8 draft). The template names the draft model and the
-scheduled verify depth (`engine.mtp_schedule`): a pass verifies the pending
+key/value rows, the 4-bit draft pack with its own head). The template
+names the draft model and the scheduled verify depth (`engine.mtp_schedule`): a pass verifies the pending
 token and the leading proposals that the draft's confidence backs, then
 proposes the next seven tokens. The template models a pass as 46.3 ms plus
 9.5 ms a verify row, the schedule's two
@@ -338,9 +364,9 @@ the sum over the live requests:
 
 | live requests | no draft, ms a step | no draft, tokens/s | draft, tokens a pass | draft, ms a pass | draft, tokens/s |
 |---|---|---|---|---|---|
-| 1 | 39.2 | 25.5 | 4.06 | 95.2 | 42.7 |
-| 2 | 56.1 | 35.7 | 7.33 | 131.6 | 55.7 |
-| 4 | 78.8 | 50.8 | 12.94 | 181.5 | 71.3 |
+| 1 | 39.2 | 25.5 | 4.02 | 90.6 | 44.3 |
+| 2 | 56.1 | 35.7 | 7.52 | 129.6 | 58.0 |
+| 4 | 78.8 | 50.8 | 12.62 | 172.5 | 73.2 |
 
 The draft's rows count the passes after the sixteenth of eighty, past the
 ones that record a graph. The transcript is the plain decode's token for token at
@@ -374,19 +400,23 @@ the flag kernel. A 68-token prefill takes 380 ms (179 tokens/s).
 ### 7.1 Memory
 
 The template's plan at four request slots and a 262,144-token pool is
-114.01 GiB a rank: 107.70 GiB of weights, 3.31 GiB of keys and values (the
+117.61 GiB a rank: 107.70 GiB of weights, 3.31 GiB of keys and values (the
 full layers' FP8 rows and the draft's bf16 planes, 13.3 KiB a token),
-0.92 GiB of draft weights, 0.98 GiB of prefix cache, 0.29 GiB of window
-rings and 0.8 GiB of activations, expert scratch and engine buffers. The
-check wants 3 GiB beyond the plan, so the template boots on a node with
-117.24 GiB available. A build or a test run on the head node leaves about
+0.67 GiB of draft weights, 0.98 GiB of prefix cache, 0.29 GiB of window
+rings, 3.85 GiB of recorded decode graphs and 0.8 GiB of activations,
+expert scratch and engine buffers. A pass with the draft's block is about
+2,000 kernel nodes and its graph holds 28 MiB, half on the device and half
+on the host, and the scheduled verify depths at four request slots make
+136 of them. The plan counts each at 29 MiB. With the graphs in the plan
+the template keeps 0.5 GiB beyond it (`engine.memory_headroom_gib`), so it
+boots on a node with 118.11 GiB free. The head node has 118.6 GiB free
+with nothing else running. A build or a test run on the head node leaves about
 1 GiB of page cache that the kernel does not count as available.
 
-A running rank at this pool with bf16 rows and no draft held 112.71 GiB of
-device memory against 112.61 planned (without the prefix cache) and
-2.3 GiB beyond the plan in all. The load does not peak above that: the
-loader frees its 2.7 GiB pinned staging mirror before the caches are
-allocated.
+A rank at the template's shape with the FP8 draft, every graph recorded
+and no prefix cache held 117.04 GiB against 116.88 planned. The load does
+not peak above that: the loader frees its 2.7 GiB pinned staging mirror
+before the caches are allocated.
 
 ## 8. Status
 
@@ -404,34 +434,32 @@ The draft model runs and is not tuned:
 
 * The model card's block is eight proposals. A verify pass holds eight
   rows, the pending token among them, so the engine proposes seven.
-* The draft's own work is about 15 ms a pass at one request: a sweep of
-  fixed depths gives 62.9, 84.8 and 111.5 ms a pass at two, four and seven
-  verify rows, 9.7 ms a row over 44.5 ms, and a plain step takes 39.2 ms.
-  With that pair as the schedule's constants the draft measured the same
-  on one prompt and 2 to 6 % slower on the code prompt than with the
-  template's 9.5 and 46.3, so the template keeps its pair.
+* The schedule's two constants are 9.5 ms a verify row and 46.3 ms a
+  pass. A base of 43.0 ms, which the shorter draft step suggests, makes the
+  same depth choices on the code prompt and gives 42.5 against 42.1
+  tokens/s there and 39.0 against 38.9 on the chat answer, so the template
+  keeps its pair.
 * A batched pass verifies each request's own depth
   (`engine.mtp_schedule_per_request`, on in the template): the batch takes
   the draft rows of highest predicted survival across its requests, on the
   greedy picker and on the sampling picker `dgpp-serve` builds. On four
-  different prompts at four live requests the draft gives 63.2 tokens/s
-  against 46.5 plain, and on two prompts at two requests 58.1 against 35.0.
-  At one request it gives 39.9 against 25.6 on a code prompt and 36.9 on a
+  different prompts at four live requests the draft gives 65.5 tokens/s
+  against 46.5 plain, and on two prompts at two requests 60.4 against 35.0.
+  At one request it gives 42.1 against 25.6 on a code prompt and 38.9 on a
   chat answer. One depth for the whole batch verifies rows that fail: in
   one traced pass a request had all seven proposals accepted and its three
   neighbours none, and the batch verified three rows of each.
 * A sampled request drafts the block's argmax (the family's
   `engine.mtp_draft` default) and follows the schedule. At temperature 0.8
-  the draft gives 36.3 tokens/s against 25.4 plain at one request and 67.3
-  against 46.4 at four. A sampled transcript depends on the draft, so two
-  drafts are compared over several prompts. A draft drawn from the block's
+  the draft gives 70.2 tokens/s against 46.4 plain at four requests. A
+  sampled transcript depends on the draft, so one prompt at one request
+  does not compare two drafts: three drafts gave 36 to 48 tokens/s there,
+  each on its own text, against 25.4 plain. A draft drawn from the block's
   distribution verifies the whole block every pass.
-* What a pass costs on four requests: 99 ms with no draft row verified and
-  about 9.3 ms a verified row, where a plain step takes 86 ms. The 13 ms
-  are the draft block and the tap sums, paid whatever is verified. The
-  schedule values time at its own modeled rate from the two one-request
-  constants, so its threshold at four requests (0.55) sits above the
-  break-even of a row (0.43 to 0.49).
+* A pass pays for the draft block and the tap sums whatever it verifies.
+  The schedule values time at its own modeled rate from the two
+  one-request constants, so at four requests its threshold sits above the
+  break-even of a row.
 * The schedule takes the confidence head's word and has no feedback from
   what was accepted.
 * With two or four live requests a step's time follows the text: rows that

@@ -45,7 +45,10 @@
 // tail holds the split form's arrival counters, which must start at zero;
 // every launch leaves them zero; cuBLASLt's workspace is not a home for
 // it) and uses from one stream at a time. Bit widths
-// 3, 4, 6 and 8 are compiled (the pack's). bf16 out rounds the fp32 result
+// 2, 3, 4, 5, 6 and 8 are compiled. The rotated rows are fp16: an input whose
+// rotated value passes fp16's range (65,504) becomes infinite, so a pack for
+// large activations moves a power of two from suh to svh, which leaves the
+// matrix unchanged. bf16 out rounds the fp32 result
 // once; f32 out stores it unrounded (bf16(out_f32) == out_bf16 bit for bit).
 #include <cstddef>
 #include <cstdint>
