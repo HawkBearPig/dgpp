@@ -8,7 +8,7 @@ struct MoeSegment;
 // Stable compaction of nonempty routed segments. Capacity bounds the number
 // of nonempty experts (min(experts, tokens * top_k)); unused entries are zero.
 // Row offsets and expert ids are preserved, so the grouped MMA chain is unchanged.
-void minimax_compact_segments(const MoeSegment* input, MoeSegment* output, int experts,
+void compact_moe_segments(const MoeSegment* input, MoeSegment* output, int experts,
                               int capacity, cudaStream_t);
 // Save the BF16 residual, but normalize its FP32 pre-rounding sum, matching
 // MiniMax's fused Gemma normalization. Both outputs have one BF16 rounding.

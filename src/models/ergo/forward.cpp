@@ -37,12 +37,12 @@ int64_t round_to_blocks(int64_t tokens, int block) { return (tokens + block - 1)
 // draft: the DSpark draft's config, or null. Its layers' planes follow the
 // full layers' and ride the same block table, so sharing, copying and the
 // cold tier cover them with the target's.
-MimoKvPoolShape pool_shape(const ErgoConfig& cfg, int local_kv_heads, int max_requests, int64_t cache_tokens,
+KvPoolShape pool_shape(const ErgoConfig& cfg, int local_kv_heads, int max_requests, int64_t cache_tokens,
                            const DFlash2Config* draft, int world, LatentFormat format) {
   if (format != LatentFormat::kBf16 && format != LatentFormat::kFp8)
     throw std::invalid_argument(std::string("ErgoModel: the K/V format ") + latent_format_name(format) +
                                 " is not implemented (bf16 or fp8)");
-  MimoKvPoolShape shape;
+  KvPoolShape shape;
   shape.kv_heads.assign(static_cast<size_t>(cfg.num_full_layers()), local_kv_heads);
   if (draft) {
     if (draft->head_dim != kErgoHeadDim)
@@ -244,7 +244,7 @@ ErgoModel::ErgoModel(const ErgoConfig& cfg, const std::string& checkpoint_dir, i
     host.position_limit = cfg_.max_position_embeddings;
     host.session_pos = d_session_pos_;
     host.decode_tokens = d_tokens_;
-    const MimoKvCache first = pool_.view(0);
+    const KvCache first = pool_.view(0);
     host.device_tables = first.block_tables;
     host.total_blocks = first.blocks_per_request;
     host.block_tokens = kBlockTokens;
@@ -252,7 +252,7 @@ ErgoModel::ErgoModel(const ErgoConfig& cfg, const std::string& checkpoint_dir, i
       return pool_.ensure_request_blocks(req, pos, st);
     };
     host.plane = [this](int l) {
-      const MimoKvCache v = pool_.view(cfg_.num_full_layers() + l);
+      const KvCache v = pool_.view(cfg_.num_full_layers() + l);
       return DFlash2Host::Plane{v.k_cache, v.v_cache};
     };
     host.session_position = [this](int req) { return session_position(req); };
@@ -335,8 +335,8 @@ size_t ErgoModel::kv_block_bytes_static(const ErgoConfig& cfg, int tp_rank, int 
   const ErgoLocalGeometry geo = ErgoLocalGeometry::from_config(cfg, tp_rank, tp_world, head);
   const std::unique_ptr<DFlash2Config> draft = draft_config(draft_dir);
   const auto bytes = [&](int64_t tokens) {
-    const MimoKvPoolShape shape = pool_shape(cfg, geo.local_kv_heads, 1, tokens, draft.get(), tp_world, kv_format);
-    return MimoKvPool::cache_bytes(shape) - PagedBlockTable::table_bytes(1, tokens / kBlockTokens);
+    const KvPoolShape shape = pool_shape(cfg, geo.local_kv_heads, 1, tokens, draft.get(), tp_world, kv_format);
+    return KvPool::cache_bytes(shape) - PagedBlockTable::table_bytes(1, tokens / kBlockTokens);
   };
   return bytes(2 * kBlockTokens) - bytes(kBlockTokens);
 }
@@ -374,7 +374,7 @@ ErgoModel::MemoryPlan ErgoModel::plan_memory(const ErgoConfig& cfg, int max_toke
   plan.add("streaming GEMM workspace", gemm_ws_bytes(cfg, geo));
   plan.add(kv_format == LatentFormat::kFp8 ? "kv cache pool (K/V fp8 rows, the full layers)"
                                            : "kv cache pool (K/V bf16, the full layers)",
-           MimoKvPool::cache_bytes(pool_shape(cfg, geo.local_kv_heads, max_requests, cache_tokens, draft.get(), tp_world,
+           KvPool::cache_bytes(pool_shape(cfg, geo.local_kv_heads, max_requests, cache_tokens, draft.get(), tp_world,
                                               kv_format)));
   if (cfg.num_sliding_layers() > 0)
     plan.add("window caches (K/V bf16, the sliding layers)",
@@ -443,7 +443,7 @@ void ErgoModel::read_state_snapshot(int req, const uint8_t* src) {
 
 ErgoKvView ErgoModel::cache_view(int layer) const {
   if (cfg_.is_sliding_layer(layer)) return window_.view(cfg_.sliding_ordinal(layer));
-  const MimoKvCache c = pool_.view(cfg_.full_ordinal(layer));
+  const KvCache c = pool_.view(cfg_.full_ordinal(layer));
   ErgoKvView v;
   v.k_cache = c.k_cache;
   v.v_cache = c.v_cache;

@@ -43,7 +43,7 @@ struct FlintGemmWorkspace {
 using FlintAttnRows = PagedAttentionRows;
 // The paged K/V pool's per-layer view (models/mimo/kv_pool.hpp: the same
 // pool at 128 / 128 heads, bf16 or the fp8 row form).
-using FlintKvCache = MimoKvCache;
+using FlintKvCache = KvCache;
 
 class FlintAttentionLayer {
  public:

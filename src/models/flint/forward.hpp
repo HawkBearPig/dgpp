@@ -116,7 +116,7 @@ class FlintModel : public SessionModel<FlintModel> {
   using Base::session_snapshot_bytes;
 
   const FlintTextConfig& config() const { return cfg_; }
-  const MimoKvPool& kv_pool() const { return pool_; }
+  const KvPool& kv_pool() const { return pool_; }
   LatentFormat kv_format() const { return pool_.shape().format; }
   // Route traces on the eager DECODE rows too (the prefill walk's are
   // always staged while the core's route traces are on). Off by default.
@@ -136,8 +136,8 @@ class FlintModel : public SessionModel<FlintModel> {
   void read_state_snapshot(int, const uint8_t*) {}
   void read_draft_snapshot(int, const uint8_t*) {}
   bool has_pool() const { return true; }
-  MimoKvPool& pool() { return pool_; }
-  const MimoKvPool& pool() const { return pool_; }
+  KvPool& pool() { return pool_; }
+  const KvPool& pool() const { return pool_; }
   void graph_prepare();
   // No draft block: every draft entry refuses (the serving app never
   // enables MTP for this family).
@@ -211,7 +211,7 @@ class FlintModel : public SessionModel<FlintModel> {
   std::unique_ptr<FlintBf16Mlp> dense_;
   std::unique_ptr<QwenMoeLayer> moe_;
 
-  MimoKvPool pool_;  // every layer's paged K/V
+  KvPool pool_;  // every layer's paged K/V
 
   // Activations [M rows] (the token rows, the head's outputs and the tail
   // mirrors are the core's).

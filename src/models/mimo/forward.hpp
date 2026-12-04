@@ -135,7 +135,7 @@ class MimoModel : public SessionModel<MimoModel> {
   using Base::session_snapshot_bytes;
 
   const MimoTextConfig& config() const { return cfg_; }
-  const MimoKvPool& kv_pool() const { return pool_; }
+  const KvPool& kv_pool() const { return pool_; }
   LatentFormat kv_format() const { return pool_.shape().format; }
   // Route traces on the eager DECODE rows too (the prefill walk's are
   // always staged while the core's route traces are on): the decode
@@ -161,8 +161,8 @@ class MimoModel : public SessionModel<MimoModel> {
   void read_state_snapshot(int, const uint8_t*) {}
   void read_draft_snapshot(int req, const uint8_t* src);
   bool has_pool() const { return true; }
-  MimoKvPool& pool() { return pool_; }
-  const MimoKvPool& pool() const { return pool_; }
+  KvPool& pool() { return pool_; }
+  const KvPool& pool() const { return pool_; }
   void graph_prepare();
   void mtp_run_rows(int req, const int64_t* tokens, int64_t first_pos, int T, bool decode_row,
                     bool capture, int head_rows, int batch_requests, int hidden_row = 0);
@@ -251,7 +251,7 @@ class MimoModel : public SessionModel<MimoModel> {
   std::unique_ptr<MimoDenseMlp> dense_;
   std::unique_ptr<GlmMoeLayer> moe_;
 
-  MimoKvPool pool_;  // every layer's paged K/V (the draft's too)
+  KvPool pool_;  // every layer's paged K/V (the draft's too)
 
   // Activations [M rows] (the token rows, the head's outputs and the tail
   // mirrors are the core's).

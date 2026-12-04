@@ -454,11 +454,11 @@ void minimax_rope_inv_freq(float* out, int count, int rotary, float theta, cudaS
   rope_inv_freq_kernel<<<1, 64, 0, stream>>>(out, count, rotary, theta);
   DGPP_CUDA_OK(cudaGetLastError());
 }
-void minimax_compact_segments(const MoeSegment* input, MoeSegment* output, int experts,
+void compact_moe_segments(const MoeSegment* input, MoeSegment* output, int experts,
                               int capacity, cudaStream_t stream) {
   if (!input || !output || input == output || experts < 1 || experts > 1024 || capacity < 1 ||
       capacity > experts)
-    throw std::invalid_argument("MiniMax segment compaction geometry");
+    throw std::invalid_argument("MoE segment compaction geometry");
   compact_segments_kernel<<<1, (experts + 31) / 32 * 32, 0, stream>>>(input, output, experts,
                                                                       capacity);
   DGPP_CUDA_OK(cudaGetLastError());

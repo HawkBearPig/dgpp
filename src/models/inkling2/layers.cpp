@@ -404,7 +404,7 @@ void Inkling2MoeLayer::enqueue(int layer, const Inkling2MoeResident& w, const ui
   } else {
     launch_moe_segment(ids_, tokens, K, E, rows_, slot_row_, segs_, stream, positions);
     ink2_slot_rows(slot_row_, routed, row_slot_, stream);
-    if (segments < E) minimax_compact_segments(segs_, compact_, E, segments, stream);
+    if (segments < E) compact_moe_segments(segs_, compact_, E, segments, stream);
   }
   const int tile_rows = tokens <= 4 ? 16 : 64;
   // Every form below is one recipe. An expert's gate / up and down outputs

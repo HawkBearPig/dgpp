@@ -337,7 +337,7 @@ void MinimaxMoeLayer::enqueue(int layer, const MinimaxMoeResident& w, const uint
   if (segments < E) {
     // A short verification can touch only tokens * top_k experts. Avoid
     // scheduling empty tiles for the rest, retaining every dot's arithmetic.
-    minimax_compact_segments(m.segs, m.compact_segs, E, segments, stream);
+    compact_moe_segments(m.segs, m.compact_segs, E, segments, stream);
     segs = m.compact_segs;
   }
   // The smaller ring helps one to four rows. Wider verification batches

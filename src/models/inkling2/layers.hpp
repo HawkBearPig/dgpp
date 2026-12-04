@@ -45,7 +45,7 @@ struct Inkling2Ring {
 };
 
 using Inkling2AttnRows = PagedAttentionRows;
-using Inkling2KvCache = MimoKvCache;
+using Inkling2KvCache = KvCache;
 
 class Inkling2AttentionLayer {
  public:

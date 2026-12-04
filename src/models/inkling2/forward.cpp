@@ -64,9 +64,9 @@ void check_draft(const Inkling2Config& cfg, int world, int max_tokens, bool mtp)
 }
 
 // `draft`: a draft model is on (draft_on).
-MimoKvPoolShape pool_shape(const Inkling2Config& cfg, int local_kv_heads, int max_requests, int64_t cache_tokens,
+KvPoolShape pool_shape(const Inkling2Config& cfg, int local_kv_heads, int max_requests, int64_t cache_tokens,
                            LatentFormat kv_format, bool draft, int world) {
-  MimoKvPoolShape shape;
+  KvPoolShape shape;
   // One plane per visit: a core layer's passes keep separate keys and values.
   shape.kv_heads.assign(static_cast<size_t>(cfg.num_visits()), local_kv_heads);
   if (draft)
@@ -252,7 +252,7 @@ void Inkling2Model::init_drafter(const std::string& checkpoint_dir, int tp_rank,
   host.position_limit = cfg_.max_position_embeddings;
   host.session_pos = d_session_pos_;
   host.decode_tokens = d_tokens_;
-  const MimoKvCache first = pool_.view(0);
+  const KvCache first = pool_.view(0);
   host.device_tables = first.block_tables;
   host.total_blocks = first.blocks_per_request;
   host.block_tokens = kBlockTokens;
@@ -260,7 +260,7 @@ void Inkling2Model::init_drafter(const std::string& checkpoint_dir, int tp_rank,
     return pool_.ensure_request_blocks(req, pos, st);
   };
   host.plane = [this](int l) {
-    const MimoKvCache v = pool_.view(visits_ + l);
+    const KvCache v = pool_.view(visits_ + l);
     return DFlash2Host::Plane{v.k_cache, v.v_cache};
   };
   host.session_position = [this](int req) { return session_position(req); };
@@ -417,9 +417,9 @@ size_t Inkling2Model::kv_block_bytes_static(const Inkling2Config& cfg, int tp_ra
   const Inkling2HeadSharding head = tp_world > 1 ? Inkling2HeadSharding::VocabSharded : Inkling2HeadSharding::Full;
   const Inkling2LocalGeometry geo = Inkling2LocalGeometry::from_config(cfg, tp_rank, tp_world, head);
   const auto bytes = [&](int64_t tokens) {
-    const MimoKvPoolShape shape =
+    const KvPoolShape shape =
         pool_shape(cfg, geo.local_kv_heads, 1, tokens, kv_format, draft_on(cfg, mtp), tp_world);
-    return MimoKvPool::cache_bytes(shape) - PagedBlockTable::table_bytes(1, tokens / kBlockTokens);
+    return KvPool::cache_bytes(shape) - PagedBlockTable::table_bytes(1, tokens / kBlockTokens);
   };
   return bytes(2 * kBlockTokens) - bytes(kBlockTokens);
 }
@@ -489,11 +489,11 @@ Inkling2Model::MemoryPlan Inkling2Model::plan_memory(const Inkling2Config& cfg, 
   }
   plan.add("gemm workspace (at least)", size_t{64} << 20);
   {
-    const MimoKvPoolShape shape =
+    const KvPoolShape shape =
         pool_shape(cfg, geo.local_kv_heads, max_requests, cache_tokens, kv_format, draft, tp_world);
     plan.add(draft ? "kv cache pool (K/V bf16, one plane per visit and per draft layer)"
                    : "kv cache pool (K/V bf16, one plane per visit)",
-             MimoKvPool::cache_bytes(shape));
+             KvPool::cache_bytes(shape));
   }
   plan.add(ring_row ? "convolution rings (with the draft's feature rows)" : "convolution rings",
            static_cast<size_t>(max_requests) * kInk2RingSlots *

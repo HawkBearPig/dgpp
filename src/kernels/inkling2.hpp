@@ -239,7 +239,7 @@ void ink2_ring_restore(const uint8_t* snapshot, int64_t slot_stride, uint16_t* r
 void ink2_slot_rows(const int32_t* slot_row, int slots, int32_t* row_slot, cudaStream_t stream);
 
 // A decode pass's route tables in one launch: what launch_moe_segment,
-// ink2_slot_rows and minimax_compact_segments write, table for table.
+// ink2_slot_rows and compact_moe_segments write, table for table.
 //   segs[e]     expert e's rows {row0, rows, e}, segs[n_experts] the shared
 //               segment {tokens x top_k, tokens, n_experts}
 //   rows        the gathered row's token: the routed rows in (expert, token)

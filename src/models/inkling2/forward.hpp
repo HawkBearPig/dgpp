@@ -132,7 +132,7 @@ class Inkling2Model : public SessionModel<Inkling2Model> {
   bool loop_guidance() const { return cfg_.loop_guidance; }
   float loop_guidance_default() const { return cfg_.loop_guidance_strength; }
   void configure_loop_guidance(int req, float strength);
-  const MimoKvPool& kv_pool() const { return pool_; }
+  const KvPool& kv_pool() const { return pool_; }
   LatentFormat kv_format() const { return pool_.shape().format; }
   bool native_activations() const { return native_; }
 
@@ -176,8 +176,8 @@ class Inkling2Model : public SessionModel<Inkling2Model> {
   void read_state_snapshot(int req, const uint8_t* src);
   void read_draft_snapshot(int, const uint8_t*) {}
   bool has_pool() const { return true; }
-  MimoKvPool& pool() { return pool_; }
-  const MimoKvPool& pool() const { return pool_; }
+  KvPool& pool() { return pool_; }
+  const KvPool& pool() const { return pool_; }
   void graph_prepare();
   [[noreturn]] void mtp_run_rows(int, const int64_t*, int64_t, int, bool, bool, int, int, int = 0) {
     throw std::logic_error("Inkling2Model: the draft model is a block drafter, not a chained draft block");
@@ -316,7 +316,7 @@ class Inkling2Model : public SessionModel<Inkling2Model> {
   std::unique_ptr<Inkling2AttentionLayer> attn_;
   std::unique_ptr<Inkling2MoeLayer> moe_;
 
-  MimoKvPool pool_;            // one plane per visit
+  KvPool pool_;            // one plane per visit
   uint16_t* ring_ = nullptr;   // [requests][kInk2RingSlots][slot_stride]
   int64_t ring_slot_stride_ = 0;
   int64_t ring_visit_width_ = 0;

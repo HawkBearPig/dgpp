@@ -132,7 +132,7 @@ MimoModel::MimoModel(const MimoTextConfig& cfg, const std::string& checkpoint_di
 
   const MimoLocalGeometry& geo = loader_.geometry();
   {
-    MimoKvPoolShape shape;
+    KvPoolShape shape;
     shape.kv_heads = pool_kv_heads(cfg_, geo, mtp_);
     shape.k_dim = cfg_.head_dim;
     shape.v_dim = cfg_.v_head_dim;
@@ -233,7 +233,7 @@ size_t MimoModel::kv_block_bytes_static(const MimoTextConfig& cfg, int tp_rank, 
   const MimoHeadSharding head = tp_world > 1 ? MimoHeadSharding::VocabSharded : MimoHeadSharding::Full;
   const MimoLocalGeometry geo = MimoLocalGeometry::from_config(cfg, tp_rank, tp_world, head);
   const auto bytes = [&](int64_t tokens) {
-    MimoKvPoolShape shape;
+    KvPoolShape shape;
     shape.kv_heads = pool_kv_heads(cfg, geo, mtp);
     shape.k_dim = cfg.head_dim;
     shape.v_dim = cfg.v_head_dim;
@@ -241,7 +241,7 @@ size_t MimoModel::kv_block_bytes_static(const MimoTextConfig& cfg, int tp_rank, 
     shape.max_requests = 1;
     shape.token_slots = tokens;
     shape.format = kv_format;
-    return MimoKvPool::cache_bytes(shape) - PagedBlockTable::table_bytes(1, tokens / kBlockTokens);
+    return KvPool::cache_bytes(shape) - PagedBlockTable::table_bytes(1, tokens / kBlockTokens);
   };
   return bytes(2 * kBlockTokens) - bytes(kBlockTokens);
 }
@@ -307,7 +307,7 @@ MimoModel::MemoryPlan MimoModel::plan_memory(const MimoTextConfig& cfg, int max_
   }
   plan.add("gemm workspace (at least)", size_t{64} << 20);
   {
-    MimoKvPoolShape shape;
+    KvPoolShape shape;
     shape.kv_heads = pool_kv_heads(cfg, geo, mtp);
     shape.k_dim = cfg.head_dim;
     shape.v_dim = cfg.v_head_dim;
@@ -317,7 +317,7 @@ MimoModel::MemoryPlan MimoModel::plan_memory(const MimoTextConfig& cfg, int max_
     shape.format = kv_format;
     plan.add(kv_format == LatentFormat::kFp8 ? "kv cache pool (K/V fp8 rows + scales, every layer, the draft's included)"
                                              : "kv cache pool (K/V bf16, every layer, the draft's included)",
-             MimoKvPool::cache_bytes(shape));
+             KvPool::cache_bytes(shape));
   }
   {
     size_t core_dev = 0, core_pin = 0;

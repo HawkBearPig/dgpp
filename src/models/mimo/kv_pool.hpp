@@ -1,5 +1,5 @@
 #pragma once
-// MimoKvPool: the MiMo-V2.6-Flash attention layers' paged K/V caches for
+// KvPool: the MiMo-V2.6-Flash attention layers' paged K/V caches for
 // max_requests request slots (2026-09-22, docs/mimo_v26_flash_plan.md D4):
 // per layer, K bf16 rows [slots, kv_heads_l * 192] and V bf16 rows [slots,
 // kv_heads_l * 128] for the rank's kv heads of that layer — the global
@@ -30,7 +30,7 @@
 
 namespace dgpp {
 
-struct MimoKvPoolShape {
+struct KvPoolShape {
   std::vector<int> kv_heads;  // per attention layer served (the draft's last)
   int k_dim = 192;
   int v_dim = 128;
@@ -49,7 +49,7 @@ struct MimoKvPoolShape {
 // One layer's caches as the kernels see them. bf16: k_cache / v_cache are
 // bf16 rows [slots, kv_heads * dim]; fp8: e4m3 code rows [slots, kv_heads *
 // dim] (read as bytes) with the scales fp32 [slots, kv_heads].
-struct MimoKvCache {
+struct KvCache {
   uint16_t* k_cache = nullptr;      // bf16 [slots, kv_heads * 192] | e4m3 bytes at the same address
   uint16_t* v_cache = nullptr;      // bf16 [slots, kv_heads * 128] | e4m3 bytes
   float* k_scale = nullptr;         // fp8: [slots, kv_heads]
@@ -62,18 +62,18 @@ struct MimoKvCache {
   bool fp8() const { return format == LatentFormat::kFp8; }
 };
 
-class MimoKvPool {
+class KvPool {
  public:
-  MimoKvPool() = default;
-  ~MimoKvPool();
-  MimoKvPool(const MimoKvPool&) = delete;
-  MimoKvPool& operator=(const MimoKvPool&) = delete;
+  KvPool() = default;
+  ~KvPool();
+  KvPool(const KvPool&) = delete;
+  KvPool& operator=(const KvPool&) = delete;
 
-  void init(const MimoKvPoolShape& shape);
+  void init(const KvPoolShape& shape);
   bool initialized() const { return initialized_; }
-  static size_t cache_bytes(const MimoKvPoolShape& shape);
+  static size_t cache_bytes(const KvPoolShape& shape);
 
-  const MimoKvPoolShape& shape() const { return shape_; }
+  const KvPoolShape& shape() const { return shape_; }
   int64_t total_blocks() const { return table_.total_blocks(); }
   int64_t token_slots() const { return shape_.token_slots; }
   int64_t blocks_in_use() const { return table_.blocks_in_use(); }
@@ -81,7 +81,7 @@ class MimoKvPool {
   int64_t block_count_for_tokens(int64_t tokens) const { return table_.block_count_for_tokens(tokens); }
   const PagedBlockTable& blocks() const { return table_; }
 
-  MimoKvCache view(int layer) const;
+  KvCache view(int layer) const;
 
   bool ensure_request_blocks(int req, int64_t tokens, cudaStream_t stream) {
     return table_.ensure_request_blocks(req, tokens, stream);
@@ -109,7 +109,7 @@ class MimoKvPool {
   std::vector<CachePlane> planes() const;
 
  private:
-  MimoKvPoolShape shape_;
+  KvPoolShape shape_;
   bool initialized_ = false;
   PagedBlockTable table_;
   uint16_t* k_base_ = nullptr;   // the layers' K planes, back to back
@@ -119,7 +119,7 @@ class MimoKvPool {
   std::vector<size_t> k_off_;    // [layers + 1] BYTE offsets of the K planes
   std::vector<size_t> v_off_;    // [layers + 1]
   std::vector<size_t> s_off_;    // [layers + 1] element offsets of the scale planes (fp8)
-  static void plane_offsets(const MimoKvPoolShape& s, std::vector<size_t>& k_off, std::vector<size_t>& v_off,
+  static void plane_offsets(const KvPoolShape& s, std::vector<size_t>& k_off, std::vector<size_t>& v_off,
                             std::vector<size_t>& s_off);
   size_t elem_bytes(int layer) const { return shape_.fp8(layer) ? 1 : 2; }
 };
