@@ -95,14 +95,15 @@ int reference(const std::string& dir) {
 
 int main(int argc, char** argv) {
   std::string mode, dir;
-  int dense_bits = 6;
+  std::string dense = "6";  // one width, or a list of one a layer: 6,6,5,5,5
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
     if (a == "--write-fixture" || a == "--smoke" || a == "--reference") {
       mode = a;
       if (i + 1 < argc) dir = argv[++i];
     } else if (a == "--dense-bits" && i + 1 < argc) {
-      dense_bits = std::atoi(argv[++i]);
+      dense = argv[++i];
+      if (dense.find(',') != std::string::npos) dense = "[" + dense + "]";
     } else {
       std::fprintf(stderr, "unknown argument: %s\n", a.c_str());
       return 2;
@@ -114,7 +115,7 @@ int main(int argc, char** argv) {
   }
   try {
     if (mode == "--write-fixture") {
-      ergofx::write_fixture(dir, dense_bits);
+      ergofx::write_fixture(dir, dense);
       return 0;
     }
     if (mode == "--smoke") return smoke(dir);

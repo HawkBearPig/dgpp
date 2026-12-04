@@ -72,7 +72,11 @@ struct ErgoConfig {
   double moe_routed_scaling_factor = 2.8284271247461903;
 
   // --- the EXL3 pack's widths (bits per weight of each matrix class) --------
-  int dense_bits = 6;                  // attention, the shared expert, the dense MLP
+  // Attention, the shared expert and the dense MLP of each layer. A pack
+  // gives one width for every layer or a width a layer: the 3.08 bpw pack
+  // keeps the 3.25 pack's first seven layers at 6 bits and holds the rest
+  // at 5.
+  std::vector<int> dense_layer_bits;   // [num_hidden_layers]
   int head_bits = 6;
   std::vector<int> expert_up_bits;     // [num_hidden_layers]; a dense layer's entry is unused
   std::vector<int> expert_down_bits;   // [num_hidden_layers]
@@ -91,6 +95,7 @@ struct ErgoConfig {
   int full_ordinal(int l) const { return (l + 1) / global_attention_every_n_layers - 1; }
   int sliding_ordinal(int l) const { return l - (l + 1) / global_attention_every_n_layers; }
   int moe_ordinal(int l) const { return l - num_dense_blocks; }
+  int dense_bits(int l) const { return dense_layer_bits[static_cast<size_t>(l)]; }
   int up_bits(int l) const { return expert_up_bits[static_cast<size_t>(l)]; }
   int down_bits(int l) const { return expert_down_bits[static_cast<size_t>(l)]; }
   // The fused [Q | K | V] projection's rows and the output projection's columns.

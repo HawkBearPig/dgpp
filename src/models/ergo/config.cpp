@@ -133,6 +133,13 @@ int width(const minijson::Value& widths, std::string_view field) {
   return static_cast<int>(b);
 }
 
+// One width for every layer, or a list of one a layer.
+std::vector<int> width_or_list(const minijson::Value& widths, std::string_view field, int layers) {
+  const minijson::Value* f = present(widths, field);
+  if (f && f->is_array()) return width_list(widths, field, layers);
+  return std::vector<int>(static_cast<size_t>(layers), width(widths, field));
+}
+
 void parse_quantization(const minijson::Value& root, ErgoConfig& c) {
   const minijson::Value* qc = present(root, "quantization_config");
   if (!qc)
@@ -148,7 +155,7 @@ void parse_quantization(const minijson::Value& root, ErgoConfig& c) {
     reject("quantization_config.layout", "only the ergoq-1 tensor layout is implemented, got '" + layout + "'");
   const minijson::Value* widths = present(*qc, "widths");
   if (!widths || !widths->is_object()) reject("quantization_config.widths", "missing");
-  c.dense_bits = width(*widths, "dense");
+  c.dense_layer_bits = width_or_list(*widths, "dense", c.num_hidden_layers);
   c.head_bits = width(*widths, "head");
   c.expert_up_bits = width_list(*widths, "expert_up", c.num_hidden_layers);
   c.expert_down_bits = width_list(*widths, "expert_down", c.num_hidden_layers);

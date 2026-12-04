@@ -39,8 +39,9 @@ using glmrng::seed_for;
 // wide shared expert, dense intermediate 1024, vocab 512, a 40-token
 // window (not a tile multiple; the tests' prompts look past it). The MoE
 // layers carry every routed width: up 2, 3, 4, 5 and down 3, 4, 5, 6.
-// `dense_bits`: the attention, shared expert and dense MLP width (6 or 5).
-inline std::string tiny_config_json(int dense_bits = 6) {
+// `dense`: the attention, shared expert and dense MLP width as the config
+// writes it, one number (6 or 5) or a list of one a layer.
+inline std::string tiny_config_json(const std::string& dense = "6") {
   std::string s = R"json({
   "architectures": ["ErgoForCausalLM"], "model_type": "ergo",
   "bos_token_id": 2, "eos_token_id": 1, "pad_token_id": 0,
@@ -56,12 +57,12 @@ inline std::string tiny_config_json(int dense_bits = 6) {
     "widths": {"dense": DENSE, "head": 6, "expert_up": [3, 2, 3, 4, 5], "expert_down": [3, 3, 4, 5, 6]}
   }
 })json";
-  s.replace(s.find("DENSE"), 5, std::to_string(dense_bits));
+  s.replace(s.find("DENSE"), 5, dense);
   return s;
 }
 
-inline ErgoConfig tiny_config(int dense_bits = 6) {
-  const std::string text = tiny_config_json(dense_bits);
+inline ErgoConfig tiny_config(const std::string& dense = "6") {
+  const std::string text = tiny_config_json(dense);
   const auto t = dgpp::minijson::parse(text);
   return ErgoConfig::parse(t.root);
 }
@@ -186,8 +187,8 @@ inline void write_fixture(const ErgoConfig& cfg, const std::string& dir, const s
   std::printf("ergo fixture written: %zu tensors in %d files\n", tensors, cfg.num_hidden_layers + 1);
 }
 
-inline void write_fixture(const std::string& dir, int dense_bits = 6) {
-  write_fixture(tiny_config(dense_bits), dir, tiny_config_json(dense_bits));
+inline void write_fixture(const std::string& dir, const std::string& dense = "6") {
+  write_fixture(tiny_config(dense), dir, tiny_config_json(dense));
 }
 
 }  // namespace ergofx

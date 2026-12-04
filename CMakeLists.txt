@@ -2045,10 +2045,16 @@ add_executable(ergo_forward_test tests/cuda/ergo_forward_test.cpp)
 target_include_directories(ergo_forward_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/tests/cuda)
 target_link_libraries(ergo_forward_test PRIVATE dgpp_models_ergo_layers dgpp_loaders CUDA::cudart Threads::Threads)
 dgpp_set_common(ergo_forward_test)
-foreach(ERGO_DENSE 6 5)
+# One dense width for every layer (the 3.25 and 3.23 bpw packs), and a width
+# a layer (the 3.08 bpw pack).
+foreach(ERGO_DENSE 6 5 66555)
   set(ERGO_FIXTURE ${CMAKE_CURRENT_BINARY_DIR}/ergo_forward_fixture_d${ERGO_DENSE})
+  set(ERGO_DENSE_ARG ${ERGO_DENSE})
+  if(ERGO_DENSE STREQUAL "66555")
+    set(ERGO_DENSE_ARG "6,6,5,5,5")
+  endif()
   add_test(NAME ergo_forward_fixture_d${ERGO_DENSE}
-    COMMAND ergo_forward_test --write-fixture ${ERGO_FIXTURE} --dense-bits ${ERGO_DENSE})
+    COMMAND ergo_forward_test --write-fixture ${ERGO_FIXTURE} --dense-bits ${ERGO_DENSE_ARG})
   add_test(NAME ergo_forward_smoke_d${ERGO_DENSE} COMMAND ergo_forward_test --smoke ${ERGO_FIXTURE})
   add_test(NAME ergo_forward_reference_d${ERGO_DENSE} COMMAND ergo_forward_test --reference ${ERGO_FIXTURE})
   set_tests_properties(ergo_forward_smoke_d${ERGO_DENSE} ergo_forward_reference_d${ERGO_DENSE}

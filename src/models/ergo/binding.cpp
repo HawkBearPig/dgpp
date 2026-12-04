@@ -42,13 +42,13 @@ std::vector<ErgoExpectedTensor> ergo_expected_layer_tensors(const ErgoConfig& cf
     add(out, p + gate + ".scale", DType::F32, {H}, ErgoWeightClass::ResidualGate, layer);
   add(out, p + "attention.q_norm.weight", DType::F32, {D}, ErgoWeightClass::HeadNorm, layer);
   add(out, p + "attention.k_norm.weight", DType::F32, {D}, ErgoWeightClass::HeadNorm, layer);
-  add_exl3(out, p + "attention.wqkv", H, cfg.qkv_rows(), cfg.dense_bits, ErgoWeightClass::Attention, layer);
-  add_exl3(out, p + "attention.wo", cfg.o_proj_cols(), H, cfg.dense_bits, ErgoWeightClass::Attention, layer);
+  add_exl3(out, p + "attention.wqkv", H, cfg.qkv_rows(), cfg.dense_bits(layer), ErgoWeightClass::Attention, layer);
+  add_exl3(out, p + "attention.wo", cfg.o_proj_cols(), H, cfg.dense_bits(layer), ErgoWeightClass::Attention, layer);
   const std::string f = p + "feed_forward.";
   if (!cfg.is_moe_layer(layer)) {
     const int64_t I = cfg.first_dense_intermediate_size;
-    add_exl3(out, f + "up", H, I, cfg.dense_bits, ErgoWeightClass::DenseMlp, layer);
-    add_exl3(out, f + "down", I, H, cfg.dense_bits, ErgoWeightClass::DenseMlp, layer);
+    add_exl3(out, f + "up", H, I, cfg.dense_bits(layer), ErgoWeightClass::DenseMlp, layer);
+    add_exl3(out, f + "down", I, H, cfg.dense_bits(layer), ErgoWeightClass::DenseMlp, layer);
     return out;
   }
   const int64_t E = cfg.num_experts, I = cfg.moe_intermediate_size, S = cfg.shared_intermediate_size;
@@ -56,8 +56,8 @@ std::vector<ErgoExpectedTensor> ergo_expected_layer_tensors(const ErgoConfig& cf
   add(out, f + "router_bias", DType::F32, {E}, ErgoWeightClass::Router, layer);
   add(out, f + "expert_output_norm.scale", DType::F32, {E, H}, ErgoWeightClass::ExpertNorm, layer);
   add(out, f + "shared_expert_output_norm.scale", DType::F32, {H}, ErgoWeightClass::ExpertNorm, layer);
-  add_exl3(out, f + "shared_up_proj", H, S, cfg.dense_bits, ErgoWeightClass::SharedExpert, layer);
-  add_exl3(out, f + "shared_down_proj", S, H, cfg.dense_bits, ErgoWeightClass::SharedExpert, layer);
+  add_exl3(out, f + "shared_up_proj", H, S, cfg.dense_bits(layer), ErgoWeightClass::SharedExpert, layer);
+  add_exl3(out, f + "shared_down_proj", S, H, cfg.dense_bits(layer), ErgoWeightClass::SharedExpert, layer);
   for (int e = 0; e < cfg.num_experts; ++e) {
     const std::string id = "." + std::to_string(e);
     add_exl3(out, f + "up_proj" + id, H, I, cfg.up_bits(layer), ErgoWeightClass::RoutedExpert, layer, e);

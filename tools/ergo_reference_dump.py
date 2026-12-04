@@ -729,7 +729,11 @@ def cmd_compare(args):
 
             r["bits"] = bits
             r["widths"] = widths_of(bits, sparse)
-            want = [widths.get("dense")] * 4 if widths else None
+            # One dense width for every layer, or a list of one a layer (the 3.08 bpw pack).
+            dense = widths.get("dense") if widths else None
+            if isinstance(dense, list):
+                dense = dense[idx]
+            want = [dense] * 4 if widths else None
             if widths and sparse:
                 got = [bits["attention.wqkv"], bits["attention.wo"], bits["feed_forward.shared_up_proj"],
                        bits["feed_forward.shared_down_proj"], bits["expert_up"], bits["expert_down"]]

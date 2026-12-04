@@ -72,7 +72,7 @@ DGPP_TEST(ergo_config_parses_the_pack) {
           "sliding ordinals");
   require(c.moe_ordinal(1) == 0 && c.moe_ordinal(63) == 62, "moe ordinals");
   // The pack's widths.
-  require(c.dense_bits == 6 && c.head_bits == 6, "dense and head widths");
+  require(c.dense_bits(0) == 6 && c.dense_bits(63) == 6 && c.head_bits == 6, "dense and head widths");
   require(c.up_bits(1) == 2 && c.up_bits(9) == 3 && c.up_bits(35) == 4 && c.down_bits(1) == 3 && c.down_bits(7) == 4,
           "expert widths");
   const dgpp::GlmMoeConfig r = c.router_config(1024);
@@ -92,8 +92,25 @@ DGPP_TEST(ergo_config_parses_the_five_bit_dense_pack) {
   text.insert(at, "\"variant_of\": {\"repo\": \"HawkBearPig/Ergo-EXL3-3.25bpw\", \"dense\": \"attention at 5 bits\", "
                   "\"head\": \"6 bits\", \"routed_experts\": \"the same tensors, copied\"},\n  ");
   const dgpp::ErgoConfig c = parse(text);
-  require(c.dense_bits == 5 && c.head_bits == 6, "dense at 5 bits, the head at 6");
+  require(c.dense_bits(0) == 5 && c.dense_bits(63) == 5 && c.head_bits == 6, "dense at 5 bits, the head at 6");
   require(c.up_bits(1) == 2 && c.down_bits(7) == 4, "the routed experts' widths are the 3.25 pack's");
+}
+
+// The 3.08 bpw pack: its first seven layers are the 3.25 pack's files, with
+// 6-bit attention, shared expert and dense layer, and the other fifty-seven
+// hold them at 5 bits. Its config lists the dense width a layer.
+DGPP_TEST(ergo_config_parses_a_dense_width_for_each_layer) {
+  std::string list = "[";
+  for (int l = 0; l < 64; ++l) list += std::string(l ? ", " : "") + (l < 7 ? "6" : "5");
+  list += "]";
+  const dgpp::ErgoConfig c = parse(edited("\"dense\": 6", "\"dense\": " + list));
+  require(c.dense_bits(0) == 6 && c.dense_bits(6) == 6 && c.dense_bits(7) == 5 && c.dense_bits(63) == 5,
+          "six bits through layer 6, five from layer 7");
+  require(c.head_bits == 6, "the head's width");
+  require_refused(edited("\"dense\": 6", "\"dense\": [6, 5]"), "quantization_config.widths.dense");
+  std::string too_wide = list;
+  too_wide.replace(too_wide.rfind("5"), 1, "9");
+  require_refused(edited("\"dense\": 6", "\"dense\": " + too_wide), "quantization_config.widths.dense");
 }
 
 DGPP_TEST(ergo_config_refuses_unsupported_shapes_by_name) {

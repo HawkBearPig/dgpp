@@ -242,7 +242,7 @@ struct ErgoLoaderFamily::Builder : WeightBuilder<ErgoExpectedTensor> {
     m.shared_down = exl3_load_cols(*this, p + "shared_down_proj", r * S, S);
     m.up_bits = cfg.up_bits(layer);
     m.down_bits = cfg.down_bits(layer);
-    m.shared_bits = cfg.dense_bits;
+    m.shared_bits = cfg.dense_bits(layer);
     const int E = cfg.num_experts;
     m.experts.assign(static_cast<size_t>(E) * 2, Exl3Matrix{});
     for (int e = 0; e < E; ++e) {

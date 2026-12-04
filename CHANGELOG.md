@@ -56,6 +56,12 @@ project procedures and design guidance live in `docs/`.
   `tests/cuda/ergo_draft_test.cpp` holds one draft as a bf16 checkpoint, a
   pack and a pack with its own head and compares their proposals at one
   and two ranks.
+- **Ergo packs may give the dense width for each layer.**
+  `quantization_config.widths.dense` is one width or a list of one a layer,
+  as the 3.08 bpw pack writes it (6 bits in its first seven layers, 5 in the
+  rest). The engine parses the config files of the 3.25, 3.23 and 3.08 bpw
+  packs, and `ergo_forward_test` checks a checkpoint with 6-bit and 5-bit
+  layers against the host reference beside the two single-width ones.
 - **The Ergo template verifies a depth for each request.** Its
   `engine.mtp_schedule_per_request` is on, with the whole set of 122 decode
   graphs (3.36 GiB a node) and a 159,296-token pool, the largest the head

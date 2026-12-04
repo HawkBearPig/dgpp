@@ -184,14 +184,19 @@ a matrix `X` is `X.trellis`, `X.suh`, `X.svh` and the codebook marker
 | `top.safetensors` | `tok_embeddings.weight` (fp32), `norm.weight`, the head `output.*` |
 | `layer-NNN.safetensors` | the layer's `attention.wqkv`, `attention.wo`, the norms, the two gate vectors, and either the dense MLP (`feed_forward.up`, `feed_forward.down`) or the router (`gate_kernel` in bf16, `router_bias`), the experts' norm scales, the shared expert and `up_proj.E`, `down_proj.E` for the 256 experts |
 
-`quantization_config.widths` gives the bit widths: one for the dense
-matrices (attention, shared expert, layer 0), one for the head, and one
-per layer for the routed experts' up and down projections.
+`quantization_config.widths` gives the bit widths: the dense matrices'
+(attention, shared expert, layer 0) as one width or as a list of one per
+layer, one for the head, and one per layer for the routed experts' up and
+down projections.
 
 | pack | dense | head | routed up | routed down |
 |---|---|---|---|---|
 | 3.25 bpw | 6 | 6 | 2 on 10 layers, 3 on 38, 4 on 15 | 3 on 43 layers, 4 on 20 |
 | 3.23 bpw | 5 | 6 | as 3.25 | as 3.25 |
+| 3.08 bpw | 6 in layers 0 to 6, 5 in the rest | 6 | 2 on 10 layers, 3 on 48, 4 on 5 | 3 on 53 layers, 4 on 10 |
+
+The engine reads all three width tables. The 3.25 bpw pack is the one
+measured on the fabric (sections 6 to 8).
 
 `models/ergo/binding.hpp` lists every tensor a pack must contain with its
 dtype and shape, and the loader checks a pack against that table before it
