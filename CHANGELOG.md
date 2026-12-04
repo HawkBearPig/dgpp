@@ -5,6 +5,18 @@ project procedures and design guidance live in `docs/`.
 
 ## Unreleased
 
+- **Ergo's 3.08 bpw template has its row set.** One campaign on the
+  template as shipped, four Sparks, a release-preset build of `2f407153`:
+  32 to 51 decode tokens/s at one request over the five prompt classes, 44
+  to 70 at two and 59 to 78 at four, against 26.6 without the draft and 21
+  to 47 with all seven proposals verified every pass. Cold prefill takes
+  4.1 s at 2K, 15.3 s at 8K and 63.7 s at 32K. A pass takes 73 ms at an
+  empty context and 131 ms at 262,144 tokens. HumanEval 157 of 164, GSM8K
+  293 of 300, extraction 100 of 100, the API check 9 of 9, and the boot
+  without the draft gives the same fifteen replies. BF16 key/value rows
+  decode at the FP8 rows' rate and seat 63 % of the tokens in the same
+  memory. [docs/benchmarks.md](docs/benchmarks.md) has the rows.
+
 - **`dgpp-serve` serves Amazon Ergo.** The engine had the model and no way to
   read or write its text: the server loaded the weights and stopped at the
   tokenizer. Three pieces are new.
