@@ -798,7 +798,7 @@ set_tests_properties(qwen_fp4local_forward_tile PROPERTIES DEPENDS "qwen_fp4loca
 # The Qwen session surface (Q6 stage A): incremental decode vs the re-forward.
 add_executable(qwen_decode_test tests/cuda/qwen_decode_test.cpp)
 target_include_directories(qwen_decode_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/tests/cuda)
-target_link_libraries(qwen_decode_test PRIVATE dgpp_models_qwen_layers dgpp_models_glm_loader CUDA::cudart Threads::Threads)
+target_link_libraries(qwen_decode_test PRIVATE dgpp_models_qwen_layers dgpp_models_shared CUDA::cudart Threads::Threads)
 dgpp_set_common(qwen_decode_test)
 add_test(NAME qwen_decode_test COMMAND qwen_decode_test --fixture ${QWEN_FORWARD_FIXTURE})
 set_tests_properties(qwen_decode_test PROPERTIES DEPENDS qwen_forward_fixture)
@@ -893,6 +893,15 @@ add_library(dgpp_models_glm_loader STATIC
 target_link_libraries(dgpp_models_glm_loader
   PUBLIC dgpp_models_glm dgpp_models_moe dgpp_kernels dgpp_models_kda dgpp_models_dsa dgpp_device_ranges)
 dgpp_set_common(dgpp_models_glm_loader)
+
+# The neutral, family-agnostic libraries every model needs (kernels, the
+# shared attention/state backends, device ranges). A non-GLM target that
+# uses no GLM symbol links this instead of dgpp_models_glm_loader, so the
+# GLM loader name stays where it belongs (issue #201). GLM-family targets
+# keep linking dgpp_models_glm_loader, which carries these transitively.
+add_library(dgpp_models_shared INTERFACE)
+target_link_libraries(dgpp_models_shared INTERFACE
+  dgpp_kernels dgpp_models_kda dgpp_models_dsa dgpp_device_ranges)
 
 add_executable(glm_bind_check apps/glm_bind_check.cpp)
 target_link_libraries(glm_bind_check PRIVATE dgpp_models_glm dgpp_loaders)
@@ -1999,7 +2008,7 @@ set_tests_properties(glm4_forward_test PROPERTIES DEPENDS glm4_forward_generate)
 # decode / tp / engine gates read ${MIMO_FORWARD_FIXTURE}.
 add_executable(mimo_forward_test tests/cuda/mimo_forward_test.cpp)
 target_include_directories(mimo_forward_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/tests/cuda)
-target_link_libraries(mimo_forward_test PRIVATE dgpp_models_mimo_layers dgpp_models_glm_loader CUDA::cudart Threads::Threads)
+target_link_libraries(mimo_forward_test PRIVATE dgpp_models_mimo_layers dgpp_models_shared CUDA::cudart Threads::Threads)
 dgpp_set_common(mimo_forward_test)
 set(MIMO_FORWARD_FIXTURE ${CMAKE_CURRENT_BINARY_DIR}/mimo_forward_fixture)
 add_test(NAME mimo_forward_fixture COMMAND mimo_forward_test --write-fixture ${MIMO_FORWARD_FIXTURE})
@@ -2064,7 +2073,7 @@ endforeach()
 
 add_executable(flint_forward_test tests/cuda/flint_forward_test.cpp)
 target_include_directories(flint_forward_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/tests/cuda)
-target_link_libraries(flint_forward_test PRIVATE dgpp_models_flint_layers dgpp_models_glm_loader CUDA::cudart Threads::Threads)
+target_link_libraries(flint_forward_test PRIVATE dgpp_models_flint_layers dgpp_models_shared CUDA::cudart Threads::Threads)
 dgpp_set_common(flint_forward_test)
 set(FLINT_FORWARD_FIXTURE ${CMAKE_CURRENT_BINARY_DIR}/flint_forward_fixture)
 add_test(NAME flint_forward_fixture COMMAND flint_forward_test --write-fixture ${FLINT_FORWARD_FIXTURE})
@@ -2109,7 +2118,7 @@ set_tests_properties(inkling2_quantizers_reference PROPERTIES DEPENDS inkling2_k
 # per expert activation recipe.
 add_executable(inkling2_forward_test tests/cuda/inkling2_forward_test.cpp)
 target_include_directories(inkling2_forward_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/tests/cuda)
-target_link_libraries(inkling2_forward_test PRIVATE dgpp_models_inkling2_layers dgpp_models_glm_loader CUDA::cudart Threads::Threads)
+target_link_libraries(inkling2_forward_test PRIVATE dgpp_models_inkling2_layers dgpp_models_shared CUDA::cudart Threads::Threads)
 dgpp_set_common(inkling2_forward_test)
 set(INKLING2_FORWARD_FIXTURE ${CMAKE_CURRENT_BINARY_DIR}/inkling2_forward_fixture)
 add_test(NAME inkling2_forward_fixture COMMAND inkling2_forward_test --write-fixture ${INKLING2_FORWARD_FIXTURE})
@@ -2244,7 +2253,7 @@ set_tests_properties(inkling2_engine_test PROPERTIES LABELS "gpu;rdma" RUN_SERIA
 # against the re-forward, snapshots, verify rows, slots, the prefix cache.
 add_executable(inkling2_decode_test tests/cuda/inkling2_decode_test.cpp)
 target_include_directories(inkling2_decode_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/tests/cuda)
-target_link_libraries(inkling2_decode_test PRIVATE dgpp_models_inkling2_layers dgpp_models_glm_loader CUDA::cudart Threads::Threads)
+target_link_libraries(inkling2_decode_test PRIVATE dgpp_models_inkling2_layers dgpp_models_shared CUDA::cudart Threads::Threads)
 dgpp_set_common(inkling2_decode_test)
 foreach(INK2_ACT bf16 native)
   add_test(NAME inkling2_decode_test_${INK2_ACT}
@@ -2354,7 +2363,7 @@ set_tests_properties(inkling2_vision_test PROPERTIES DEPENDS "${INKLING2_VISION_
 
 add_executable(inkling2_image_prefill_test tests/cuda/inkling2_image_prefill_test.cpp)
 target_include_directories(inkling2_image_prefill_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/tests/cuda)
-target_link_libraries(inkling2_image_prefill_test PRIVATE dgpp_models_inkling2_layers dgpp_models_glm_loader CUDA::cudart Threads::Threads)
+target_link_libraries(inkling2_image_prefill_test PRIVATE dgpp_models_inkling2_layers dgpp_models_shared CUDA::cudart Threads::Threads)
 dgpp_set_common(inkling2_image_prefill_test)
 add_test(NAME inkling2_image_prefill_test
   COMMAND inkling2_image_prefill_test --fixture ${CMAKE_CURRENT_BINARY_DIR}/inkling2_image_fixture)
@@ -2571,7 +2580,7 @@ endif()
 # through the draft block, the sliding window through the paged cache.
 add_executable(mimo_decode_test tests/cuda/mimo_decode_test.cpp)
 target_include_directories(mimo_decode_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/tests/cuda)
-target_link_libraries(mimo_decode_test PRIVATE dgpp_models_mimo_layers dgpp_models_glm_loader CUDA::cudart Threads::Threads)
+target_link_libraries(mimo_decode_test PRIVATE dgpp_models_mimo_layers dgpp_models_shared CUDA::cudart Threads::Threads)
 dgpp_set_common(mimo_decode_test)
 add_test(NAME mimo_decode_test COMMAND mimo_decode_test --fixture ${MIMO_FORWARD_FIXTURE})
 if(TEST mimo_forward_fixture)
@@ -2583,7 +2592,7 @@ endif()
 # loopback world of 2 (G6; port 29969).
 add_executable(flint_decode_test tests/cuda/flint_decode_test.cpp)
 target_include_directories(flint_decode_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/tests/cuda)
-target_link_libraries(flint_decode_test PRIVATE dgpp_models_flint_layers dgpp_models_glm_loader CUDA::cudart Threads::Threads)
+target_link_libraries(flint_decode_test PRIVATE dgpp_models_flint_layers dgpp_models_shared CUDA::cudart Threads::Threads)
 dgpp_set_common(flint_decode_test)
 add_test(NAME flint_decode_test COMMAND flint_decode_test --fixture ${FLINT_FORWARD_FIXTURE})
 if(TEST flint_forward_fixture)
@@ -3154,7 +3163,7 @@ add_test(NAME glm_forward_fixture
 set_tests_properties(glm_forward_fixture PROPERTIES SKIP_RETURN_CODE 2)
 add_executable(nvme_tier_families_test tests/cuda/nvme_tier_families_test.cpp)
 target_include_directories(nvme_tier_families_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/tests/cuda)
-target_link_libraries(nvme_tier_families_test PRIVATE dgpp_models_dory_layers dgpp_models_mimo_layers dgpp_models_flint_layers dgpp_models_inkling2_layers dgpp_models_ergo_layers dgpp_models_qwen_layers dgpp_models_qwen_loader dgpp_models_qwen dgpp_models_glm_loader dgpp_kernels CUDA::cudart Threads::Threads)
+target_link_libraries(nvme_tier_families_test PRIVATE dgpp_models_dory_layers dgpp_models_mimo_layers dgpp_models_flint_layers dgpp_models_inkling2_layers dgpp_models_ergo_layers dgpp_models_qwen_layers dgpp_models_qwen_loader dgpp_models_qwen dgpp_models_shared dgpp_kernels CUDA::cudart Threads::Threads)
 dgpp_set_common(nvme_tier_families_test)
 add_test(NAME nvme_tier_families_test COMMAND nvme_tier_families_test)
 set_tests_properties(nvme_tier_families_test PROPERTIES RUN_SERIAL TRUE)
@@ -3520,14 +3529,14 @@ set_tests_properties(minimax_video_frontend_test PROPERTIES LABELS "host" SKIP_R
 # Isolated upstream-port regression: paged BF16/FP8 history and head rows.
 add_executable(mimo_port_test tests/cuda/mimo_port_test.cpp)
 target_include_directories(mimo_port_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/tests/cuda)
-target_link_libraries(mimo_port_test PRIVATE dgpp_models_mimo_layers dgpp_models_glm_loader CUDA::cudart Threads::Threads)
+target_link_libraries(mimo_port_test PRIVATE dgpp_models_mimo_layers dgpp_models_shared CUDA::cudart Threads::Threads)
 dgpp_set_common(mimo_port_test)
 add_test(NAME mimo_port_test COMMAND mimo_port_test)
 set_tests_properties(mimo_port_test PROPERTIES LABELS "gpu" RUN_SERIAL TRUE)
 
 add_executable(mimo_native_mtp_test tests/cuda/mimo_native_mtp_test.cpp)
 target_include_directories(mimo_native_mtp_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/tests/cuda)
-target_link_libraries(mimo_native_mtp_test PRIVATE dgpp_models_mimo_layers dgpp_models_glm_loader CUDA::cudart Threads::Threads)
+target_link_libraries(mimo_native_mtp_test PRIVATE dgpp_models_mimo_layers dgpp_models_shared CUDA::cudart Threads::Threads)
 dgpp_set_common(mimo_native_mtp_test)
 add_test(NAME mimo_native_mtp_test COMMAND mimo_native_mtp_test)
 set_tests_properties(mimo_native_mtp_test PROPERTIES LABELS "gpu" RUN_SERIAL TRUE)
