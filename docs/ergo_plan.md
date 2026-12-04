@@ -533,9 +533,13 @@ The text side:
   as `tool_calls`. `enable_thinking: false` closes the reasoning in the
   prompt.
 * Ergo's calls are parsed and not masked: there is no call grammar for its
-  format, so `tool_choice` `required` or a named function, strict tools and
-  `response_format` are refused, and `tool_choice` `auto` and `none` are
-  served.
+  format, so `tool_choice` `required` or a named function and strict tools
+  are refused, and `tool_choice` `auto` and `none` are served.
+* A JSON answer is guaranteed (`response_format` `json_object` and
+  `json_schema`): the answer's grammar runs between the reasoning and the
+  end of the turn and needs no call grammar. Beside tools the model may
+  call it is refused, since the choice between a call and the answer is
+  the call grammar's. With `tool_choice` `none` it is served.
 
 The draft model runs and is not tuned:
 
@@ -594,6 +598,20 @@ The draft model runs and is not tuned:
   splits in place of 32 brings the step to 41.6 ms and costs 0.1 to 0.5 ms
   at short context, so the splits stay at 32. With bf16 rows the step
   takes 43.1 ms. A 32,768-token prompt prefills in 62.6 s (524 tokens/s).
+* A verify pass at a long context pays that attention for every row: at
+  32,768 tokens a full layer's launch takes 244 us for three rows, 461 for
+  six and 615 for eight, and the cost grows with the context. The kernel
+  is bound by its arithmetic for each row, head and tile, not by the
+  memory bus. Rows of one request that share a staged tile were measured
+  at the same outputs bit for bit: groups of two rows take 252, 471 and
+  540 us, and groups of eight 449, 682 and 842, since fewer blocks run at
+  once. A faster form needs the scores on the tensor cores, which changes
+  the rounding of every decode row.
+* The draft's attention reads up to its 32,768-token window in each of its
+  five layers. A grid block stages a block's keys once for its seven rows:
+  0.99 ms a launch at a full window, 4.9 ms of a pass, and less below it.
+  Its walk is one key at a time with two exponentials a key, which is what
+  bounds it now.
 
 Open levers, largest first:
 
@@ -628,11 +646,17 @@ Open levers, largest first:
   pace gains. Stripes of four tokens lose seven to ten times as many, so
   the stripe stays at one token. With flow control on the switch the pace
   could rise to the port's rate, about 15 % less wire time a fold.
-* A walk of 2,048 rows is 11 % faster a token than two of 1,024 (621
-  against 559 tokens/s on a 2,048-token prompt), since a walk reads every
-  expert's weights once. It costs 0.75 GiB of buffers a rank, which the
-  head node does not have beside the template's pool, so the chunk stays
-  at 1,024.
+* A longer prefill chunk (`engine.prefill_chunk_tokens`). A chunk reads
+  every expert's weights it touches once, and from about a thousand tokens
+  it touches all of them, so a longer chunk shares that pass among more
+  tokens: 8,192 tokens prefill at 545, 613 and 633 tokens/s with chunks of
+  1,024, 2,048 and 4,096. The gain flattens because an expert's rows run
+  in groups of 64 and each group reads the weights again. Each 1,024 rows
+  cost 0.75 GiB a rank, which neither template has beside its pool, and
+  the scheduler takes a chunk only when it fits the first-token target
+  (3.3 s for 2,048 tokens against the default 3 s). With a 409,600-token
+  pool and a 5 s target the 3.08 bpw pack reads a 14,301-token prompt at
+  575 tokens/s against 547. The templates keep 1,024.
 * A layer as two row blocks, one block's fold on the wire while the other
   computes, is 4 % slower than the one-block walk: the fold's copies and
   the experts share the memory system.

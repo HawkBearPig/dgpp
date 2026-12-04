@@ -24,8 +24,10 @@ project procedures and design guidance live in `docs/`.
     template is not the one the builder ports.
   - *The reply.* The reasoning between `<ctrl1>` and `<ctrl2>` and each call's
     JSON object between `<ctrl3>` and `<ctrl4>` (`ToolFormat::kJsonCall`).
-    Ergo's calls are parsed and not masked, so forced tool choice, strict
-    tools and `response_format` are refused for it.
+    Ergo's calls are parsed and not masked, so forced tool choice and
+    strict tools are refused for it. A JSON answer is guaranteed
+    (`response_format` `json_object` and `json_schema`) when no tool call
+    is possible in the turn.
   On four Sparks a chat request streams its first text after 0.28 s and 396
   tokens of a code answer at 48 tokens/s, a tool request returns its call,
   and a second turn reuses 2,410 of 2,465 prompt tokens from the prefix
@@ -56,12 +58,24 @@ project procedures and design guidance live in `docs/`.
   `tests/cuda/ergo_draft_test.cpp` holds one draft as a bf16 checkpoint, a
   pack and a pack with its own head and compares their proposals at one
   and two ranks.
+- **An empty sampling candidate is marked by its logit.** The candidate
+  table the ranks fold marked an empty slot with the largest id its 18
+  bits hold, 262,143, and a reader took every id below the vocabulary size
+  as a candidate. Amazon Ergo's vocabulary is 262,144 ids, so an empty slot
+  read as token 262,143 with a logit of zero. A greedy row lists one
+  candidate a rank and a masked row as many as its mask allows, so on Ergo
+  a greedy step whose best logit was below zero picked a wrong token, and a
+  sampled request under a mask stopped the server. An empty slot now also
+  carries a logit of minus infinity, which no listed candidate has, and the
+  host fold and the device kernels skip on it. Other vocabularies decode as
+  before. `glm_pick_test` runs greedy, masked and sampled rows at 262,144
+  ids with every logit below zero.
 - **`engine.prefill_chunk_tokens` for Ergo.** A prefill chunk streams
   every routed expert it touches once, and from about a thousand tokens it
   touches them all, so a longer chunk shares that pass among more tokens.
   The key sets the chunk in multiples of 1,024 tokens: 8,192 tokens prefill
   at 545, 613 and 633 tokens/s with chunks of 1,024, 2,048 and 4,096, with
-  the same tokens decoded after. Each 1,024 rows cost about 0.5 GiB a rank
+  the same tokens decoded after. Each 1,024 rows cost about 0.75 GiB a rank
   and the scheduler needs `first_token_target_ms` above a chunk's time to
   use it, so the templates keep 1,024.
 - **The block drafters' attention stages a block's context keys once.**
@@ -115,8 +129,8 @@ project procedures and design guidance live in `docs/`.
   against 59 with one depth a batch, and four sampled at 61 to 68 against
   57 to 62. The head node had 0.10 GiB available at its lowest and the
   others 0.46 to 0.66 GiB, with nothing of the server in swap and no graph
-  recorded after start-up. One depth a batch with the 262,144-token pool
-  is two keys away (`deploy/README.md`).
+  recorded after start-up. One depth a batch (56 graphs, 1.6 GiB) leaves
+  room for a 262,144-token pool and is two keys away (`deploy/README.md`).
 - **The per-request schedule records its whole graph set at start-up.**
   With `engine.mtp_schedule_per_request` a batch family's one-depth graphs
   were left to the first step that needed one (a step that also prefills),
@@ -150,14 +164,6 @@ project procedures and design guidance live in `docs/`.
   lock takes pages as they are touched (`MCL_ONFAULT`), so the 600 MiB
   cuBLASLt library that every family's server maps is no longer read in
   whole and locked, and Ergo's tokenizer frees its parsed `tokenizer.json`.
-  The Ergo template holds a 262,144-token pool, a 0.25 GiB prefix cache and
-  one verify depth a batch from four options (56 graphs, 1.59 GiB): a plan
-  of 114.59 GiB. Booted as shipped on four Sparks, three nodes have 1.0 to
-  1.2 GiB available at listening and 0.95 to 1.15 GiB under eight streams,
-  and the head node, which also ran 0.8 GiB of an operator's tools, 0.45 to
-  0.7 GiB. A depth for each request needs 104 graphs (2.95 GiB), 0.2 GiB
-  more than a node has available beside that pool. It boots with a
-  131,072-token pool.
 - **Two published draft packs for Ergo, and the template names one.**
   `HawkBearPig/Ergo-dspark-EXL3-4bit` holds Amazon's draft with its layers
   at 4 bits and proposes through Ergo's head.
@@ -177,9 +183,9 @@ project procedures and design guidance live in `docs/`.
   step shows: a correct transcript at one token a pass.
 
 - **Amazon Ergo, the engine side.** The engine loads the EXL3 packs of
-  Amazon's 1.1-trillion-parameter Ergo (`HawkBearPig/Ergo-EXL3-3.25bpw` and
-  the 5-bit dense variant at 3.23 bpw) and runs them on one, two and four
-  nodes ([docs/ergo_plan.md](docs/ergo_plan.md)). The family follows
+  Amazon's 1.1-trillion-parameter Ergo (`HawkBearPig/Ergo-EXL3-3.25bpw`,
+  its 5-bit dense variant at 3.23 bpw and the 3.08 bpw pack) and runs them
+  on one, two and four nodes ([docs/ergo_plan.md](docs/ergo_plan.md)). The family follows
   Amazon's own definition: an fp32 residual stream with bf16 branches and a
   learned residual gate, full attention on every fourth layer and a
   512-token rotary window on the rest, and a normalization per routed
@@ -202,18 +208,14 @@ project procedures and design guidance live in `docs/`.
     the same bits on every rank.
   - *Tools.* `apps/ergo_forward_check` runs a pack from token ids, one
     process per rank, and `scripts/fabric_ergo_forward.sh` starts a world.
-    `dgpp-serve` does not serve Ergo yet: the model's tokenizer, chat
-    template and reasoning format are not in the text layer.
   - *The draft model.* Amazon's DSpark draft (`Amazon-FMR/Ergo-dspark`)
     runs on the shared block drafter as a new backbone, `DSparkQwen3`: five
     plain Qwen3 layers in bf16, a rank-256 Markov head and a confidence
     head, reading the target's residual stream after layers 1, 16, 31, 46
     and 61. `engine.dflash_model` names it, and `ergo_forward_check
-    --draft-dir` runs it. The four-node template names the draft and the
-    scheduled verify depth (`engine.mtp_schedule`, 9.5 ms a row over a
-    46.3 ms base). On four nodes the draft gives 38.3 tokens/s against 25.6
-    at one live request on a code prompt and 28.7 on a chat answer, with
-    the plain decode's transcript. A rank keeps its quarter of
+    --draft-dir` runs it. The four-node templates schedule the verify
+    depth (`engine.mtp_schedule`, 9.5 ms a row over a 46.3 ms base), and a
+    request's tokens are plain decode's. A rank keeps its quarter of
     the tap projection's output rows, and the ranks fold their columns of
     the tap sums into whole rows behind the last tap: a pass is 2.1 to
     2.6 ms shorter at one request, a 1,024-token prefill chunk with the
@@ -238,8 +240,7 @@ project procedures and design guidance live in `docs/`.
   - *FP8 draft weights.* `engine.dflash_weights: "fp8"` converts the
     draft's layer matrices and its projection at load, 1.15 GiB a rank
     against 2.16 GiB, with the same tokens a pass on the same text and a
-    pass 5.5 ms shorter. With both, the template holds the full
-    262,144-token pool beside the draft.
+    pass 5.5 ms shorter. The templates name a 4-bit draft pack instead.
   - *Shared code.* The EXL3 streaming core moved into its own header
     (`kernels/exl3_core.cuh`) so a second expert form can build on it, and
     the dense and grouped EXL3 launches take 2-bit and 5-bit matrices. The
@@ -428,15 +429,6 @@ project procedures and design guidance live in `docs/`.
   started. `ergo_tp_test` stalled in a fifth to a third of its runs. A
   bus now takes processors divided by buses. One bus per process, as in
   serving, keeps 16 blocks.
-
-- **The memory check reserves 3 GiB instead of 4.** A serving process
-  holds 2.3 to 2.8 GiB beyond its itemized plan, whatever the context or
-  the load: 2.4 to 2.8 GiB on the families that load cuBLAS, and 2.3 GiB
-  measured on Ergo at four nodes with its full 262,144-token pool and four
-  live requests, where the plan matched the device memory the process held
-  to 0.1 GiB. The reserve was 1.2 to 1.8 GiB above that. The loader's own
-  footprint check uses the same figure. Shipped templates are unchanged and
-  keep the margin they were sized with.
 
 ## v0.2.2 — 2026-12-01
 
