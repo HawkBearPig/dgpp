@@ -1058,6 +1058,38 @@ bool ToolCallParser::inkling_complete_call(std::vector<Event>* out) {
   return true;
 }
 
+bool ToolCallParser::json_call_complete(const std::string& text, std::vector<Event>* out) {
+  Call call;
+  try {
+    const auto parsed = minijson::parse(text);
+    if (!parsed.root.is_object()) return false;
+    const minijson::Value* name = parsed.root.find("name");
+    if (name == nullptr || !name->is_string() || name->as_string().empty()) return false;
+    call.name = std::string(name->as_string());
+    // A call without arguments takes none.
+    const minijson::Value* args = parsed.root.find("arguments");
+    if (args == nullptr) {
+      call.arguments = "{}";
+    } else {
+      if (!args->is_object()) return false;
+      const std::optional<std::string> raw = json_member_text(text, "arguments");
+      if (!raw) return false;
+      call.arguments = normalized_json(*raw);
+    }
+  } catch (const std::exception&) {
+    return false;
+  }
+  Event ev;
+  ev.kind = Event::Kind::kToolCall;
+  ev.call = std::move(call);
+  out->push_back(std::move(ev));
+  ++calls_;
+  state_ = State::kContent;
+  run_ = Run{};
+  raw_.clear();
+  return true;
+}
+
 void ToolCallParser::inkling_flush_header(std::vector<Event>* out) {
   // A header that no content marker followed: what the model wrote there
   // is shown rather than lost.
@@ -1227,6 +1259,23 @@ void ToolCallParser::feed(int64_t id, std::vector<Event>* out) {
   raw_indices_.push_back(current_token_);
   const bool open = is_marker(id, markers_.tool_call_open);
   const bool close = is_marker(id, markers_.tool_call_close);
+  if (markers_.tool_format() == ToolFormat::kJsonCall) {
+    // The block's ids buffer until its closing token, and the text between
+    // the two is one JSON object. A nested opener starts the block over.
+    if (open) {
+      raw_.pop_back();
+      raw_indices_.pop_back();
+      abort_block(out);
+      enter_tool_call(id);
+      return;
+    }
+    if (!close) return;
+    const std::vector<int64_t> inner(raw_.begin() + (raw_has_prefix_ ? 1 : 0), raw_.end() - 1);
+    std::string text = raw_has_prefix_ ? "" : options_.forced_prefix_text;
+    text += decode_(inner);
+    if (!json_call_complete(text, out)) abort_block(out);
+    return;
+  }
   if (markers_.tool_format() == ToolFormat::kQwenXml) {
     // The Qwen format: the block's ids buffer until it closes; the text
     // between the markers is parsed then (a nested opener restarts).

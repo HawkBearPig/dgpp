@@ -11,6 +11,7 @@
 #include "text/bpe.hpp"
 #include "text/unicode_normalize.hpp"
 #include "text/unicode_tables.hpp"
+#include "text/spm_bpe.hpp"
 
 namespace dgpp::text {
 namespace {
@@ -729,6 +730,14 @@ Tokenizer Tokenizer::load(const std::string& path, size_t word_cache_entries) {
   t.doc_ = minijson::parse(t.json_buf_);
   const minijson::Value& root = t.doc_.root;
 
+  // A SentencePiece-style BPE (Amazon Ergo's): its own implementation.
+  if (detail::SpmBpe::matches(root)) {
+    t.spm_ = std::make_shared<const detail::SpmBpe>(root);
+    for (const auto& a : t.spm_->added()) t.added_tokens_.push_back(AddedToken{a.id, a.content, a.special});
+    t.max_id_ = t.spm_->vocab_size() - 1;
+    return t;
+  }
+
   // --- normalizer: none, or NFC ----------------------------------------
   if (const minijson::Value* n = root.find("normalizer")) {
     if (!n->is_null()) {
@@ -961,8 +970,19 @@ Tokenizer Tokenizer::load(const std::string& path, size_t word_cache_entries) {
 // ---------------------------------------------------------------------------
 // Encode.
 // ---------------------------------------------------------------------------
+std::vector<int64_t> Tokenizer::encode_content(std::string_view text) const {
+  if (!spm_) return encode(text);
+  std::vector<int64_t> ids;
+  spm_->encode(text, /*match_special=*/false, &ids);
+  return ids;
+}
+
 std::vector<int64_t> Tokenizer::encode(std::string_view text) const {
   std::vector<int64_t> ids;
+  if (spm_) {
+    spm_->encode(text, /*match_special=*/true, &ids);
+    return ids;
+  }
   size_t seg_start = 0;
   size_t i = 0;
   while (i < text.size()) {
@@ -1122,6 +1142,7 @@ std::string decode_verbatim(const Tokenizer& t, int64_t id) {
 }  // namespace
 
 std::string Tokenizer::decode(int64_t id, bool skip_special_tokens) const {
+  if (spm_) return spm_->decode(id, skip_special_tokens);
   if (skip_special_tokens) {
     for (const AddedToken& a : added_tokens_)
       if (a.id == id && a.special) return {};

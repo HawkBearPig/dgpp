@@ -280,9 +280,11 @@ dgpp_set_common(dgpp_models_dsa)
 # with its prefix cache index, and the sampler (header-only, src/sample/).
 add_library(dgpp_text STATIC
   src/text/tokenizer.cpp
+  src/text/spm_bpe.cpp
   src/text/unicode_normalize.cpp
   src/text/chat_template.cpp
   src/text/dsv41_prompt.cpp
+  src/text/ergo_prompt.cpp
   src/text/dsv4_prompt.cpp
   src/text/tool_parser.cpp
   src/text/tool_grammar.cpp
@@ -1110,6 +1112,7 @@ add_executable(unit_tests
   tests/unit/glm_route_audit_test.cpp
   tests/unit/sampler_test.cpp
   tests/unit/tool_parser_test.cpp
+  tests/unit/ergo_text_test.cpp
   tests/unit/minimax_tool_test.cpp
   tests/unit/inkling_tool_test.cpp
   tests/unit/tool_grammar_test.cpp
@@ -1206,6 +1209,15 @@ target_link_libraries(tokenizer_patterns_test PRIVATE dgpp_text)
 dgpp_set_common(tokenizer_patterns_test)
 add_test(NAME tokenizer_patterns_test
   COMMAND tokenizer_patterns_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/data)
+
+# Amazon Ergo's tokenizer and chat format on the real pack (host). Skips
+# with rc 2 when the pack is not in the cache.
+add_executable(ergo_tokenizer_test tests/host/ergo_tokenizer_test.cpp)
+target_include_directories(ergo_tokenizer_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(ergo_tokenizer_test PRIVATE dgpp_models_glm Threads::Threads)
+dgpp_set_common(ergo_tokenizer_test)
+add_test(NAME ergo_tokenizer_test COMMAND ergo_tokenizer_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/data)
+set_tests_properties(ergo_tokenizer_test PROPERTIES SKIP_RETURN_CODE 2)
 
 # M6 Stage 3: the tokenizer differential gate (host). Skips with rc 2 when
 # the model cache is absent (same discipline as the real-checkpoint gates).

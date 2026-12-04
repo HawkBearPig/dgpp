@@ -83,7 +83,10 @@ struct ChatMarker {
 // block the answer, and an invoke_tool_json block one call whose body is
 // the JSON object {"name": NAME, "args": {...}}, parsed when the block
 // closes.
-enum class ToolFormat { kNone, kGlmMarkers, kQwenXml, kDsml, kMiniMax, kInkling };
+// Amazon Ergo writes each call as one JSON object between two control
+// tokens, "<ctrl3>{"name":NAME,"arguments":{...}}<ctrl4>": the markers are
+// single special ids and the body is parsed as JSON when the block closes.
+enum class ToolFormat { kNone, kGlmMarkers, kQwenXml, kDsml, kMiniMax, kInkling, kJsonCall };
 
 // The DSML dialect (kDsml): the two DeepSeek encoders share the ｜DSML｜ tag
 // token and the block's grammar but not its spelling, so the tokenizer
@@ -129,6 +132,10 @@ struct ChatMarkers {
   // the tokenizer (the MiMo tokenizers carry the <|mimo_audio_start|>
   // marker).
   bool xml_compact = false;
+  // The block between tool_call_open and tool_call_close is one JSON object
+  // with "name" and "arguments" (kJsonCall). The family's frontend states
+  // it: the two markers alone would read as the XML format.
+  bool json_calls = false;
   // The family's declaration (ServeFamily::model_opens_thinking, stated
   // by the family the checkpoint's architecture selects — never inferred
   // from a prompt's tokens): its template's generation prompt opens no
@@ -204,6 +211,7 @@ struct ChatMarkers {
   }
   bool reasoning_available() const { return think_close.available() || inkling_blocks(); }
   ToolFormat tool_format() const {
+    if (json_calls && tool_call_open.available() && tool_call_close.available()) return ToolFormat::kJsonCall;
     if (inkling_blocks()) return ToolFormat::kInkling;
     if (minimax_namespace.available() && tool_call_open.available() && tool_call_close.available())
       return ToolFormat::kMiniMax;
@@ -355,6 +363,9 @@ class ToolCallParser {
   // caller shows it as content), and the header's held name text.
   void inkling_feed(int64_t id, std::vector<Event>* out);
   bool inkling_complete_call(std::vector<Event>* out);
+  // kJsonCall: the closed block's text as one call, false when it is not
+  // a JSON object with a name and object arguments.
+  bool json_call_complete(const std::string& text, std::vector<Event>* out);
   void inkling_flush_header(std::vector<Event>* out);
   void minimax_append(int64_t id, std::vector<Event>* out);
   void minimax_flush(size_t bytes, std::vector<Event>* out);

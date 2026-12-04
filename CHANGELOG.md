@@ -5,6 +5,32 @@ project procedures and design guidance live in `docs/`.
 
 ## Unreleased
 
+- **`dgpp-serve` serves Amazon Ergo.** The engine had the model and no way to
+  read or write its text: the server loaded the weights and stopped at the
+  tokenizer. Three pieces are new.
+  - *The tokenizer.* A SentencePiece-style BPE as `tokenizer.json` holds it
+    (`text/spm_bpe.hpp`): the Replace normalizer, no pre-tokenizer, byte
+    fallback, special tokens matched on the raw text and the user-defined
+    pieces on the normalized text, and the reference's merge order. Over
+    5,111 texts and 810,000 tokens it gives Hugging Face tokenizers' ids
+    with special tokens matched and with them split, and SentencePiece's ids
+    on `tokenizer.model`.
+  - *The chat format.* `text/ergo_prompt.hpp` builds the prompt the
+    checkpoint's template renders (the same string on 2,790 random
+    conversations, the same refusals on 210) as control-token ids around
+    message text. Message text never becomes a control token, as the
+    vendor's serving stack and the tokenizer config's
+    `sanitize_control_tokens` ask. The server refuses a checkpoint whose
+    template is not the one the builder ports.
+  - *The reply.* The reasoning between `<ctrl1>` and `<ctrl2>` and each call's
+    JSON object between `<ctrl3>` and `<ctrl4>` (`ToolFormat::kJsonCall`).
+    Ergo's calls are parsed and not masked, so forced tool choice, strict
+    tools and `response_format` are refused for it.
+  On four Sparks a chat request streams its first text after 0.28 s and 396
+  tokens of a code answer at 48 tokens/s, a tool request returns its call,
+  and a second turn reuses 2,410 of 2,465 prompt tokens from the prefix
+  cache.
+
 - **Ergo's draft reads its block as a decoder does.** The vendor's
   reference runs the draft's `sliding_attention` layers causally: a row of
   the block reads the rows before it and its own. The engine read the block

@@ -186,7 +186,8 @@ class GrammarVocab {
                                      const std::vector<int64_t>& eos_ids,
                                      int vocab_size,
                                      DsmlDialect dsml_dialect = DsmlDialect::kV41,
-                                     bool model_opens_thinking = false);
+                                     bool model_opens_thinking = false,
+                                     const ChatMarkers* declared = nullptr);
 
   int vocab_size() const { return vocab_size_; }
   const ChatMarkers& markers() const { return markers_; }

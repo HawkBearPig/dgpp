@@ -423,12 +423,29 @@ before the caches are allocated.
 The engine loads the packs, runs them at W = 1, 2 and 4 with every check
 of section 6 passing, and serves the session surface the schedulers use
 (paged caches, prefix snapshots, the NVMe tier, the graph engine).
+`dgpp-serve` serves the model over HTTP.
 
-Not built:
+The text side:
 
-* The text side. `dgpp-serve` cannot serve Ergo over HTTP until the
-  engine has the model's tokenizer (a SentencePiece-style BPE with byte
-  fallback), its chat template and its reasoning and tool-call format.
+* The tokenizer is a SentencePiece-style BPE as `tokenizer.json` holds it:
+  spaces become "▁", a stretch of text between added tokens is one word of
+  the BPE, and a character outside the vocabulary becomes its bytes
+  (`text/spm_bpe.hpp`). It encodes as Hugging Face tokenizers does and, for
+  message text, as SentencePiece does on `tokenizer.model`.
+* The chat format is `Label<ctrl0>...<ctrl100>` a turn. `text/ergo_prompt.hpp`
+  builds what the checkpoint's `chat_template.jinja` renders, and the server
+  refuses a checkpoint with another template. A prompt is control-token ids
+  around text that is encoded as message text, so a message that spells
+  `<ctrl2>` holds those characters and never the token.
+* A reply opens inside its reasoning, which `<ctrl2>` closes. Each tool call
+  is one JSON object between `<ctrl3>` and `<ctrl4>`, and `<ctrl100>` ends the
+  turn. The server returns the reasoning as `reasoning_content` and the calls
+  as `tool_calls`. `enable_thinking: false` closes the reasoning in the
+  prompt.
+* Ergo's calls are parsed and not masked: there is no call grammar for its
+  format, so `tool_choice` `required` or a named function, strict tools and
+  `response_format` are refused, and `tool_choice` `auto` and `none` are
+  served.
 
 The draft model runs and is not tuned:
 

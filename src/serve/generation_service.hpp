@@ -435,7 +435,10 @@ class GenerationService : public HttpHandler,
     return markers_.tool_calls_available();
   }
   bool constraints_available() const {
-    return tool_calls_available() && engine_->supports_constraints();
+    // The JSON call format (Amazon Ergo) has no call grammar: its calls are
+    // parsed from the reply and never masked.
+    return tool_calls_available() && markers_.tool_format() != dgpp::text::ToolFormat::kJsonCall &&
+           engine_->supports_constraints();
   }
 
  private:

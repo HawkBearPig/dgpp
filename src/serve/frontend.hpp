@@ -21,6 +21,7 @@
 #include "text/chat_template.hpp"
 #include "text/dsv41_prompt.hpp"
 #include "text/dsv4_prompt.hpp"
+#include "text/ergo_prompt.hpp"
 #include "text/tokenizer.hpp"
 #include "text/tool_parser.hpp"
 #include "serve/generation_service.hpp"
@@ -174,6 +175,44 @@ class Dsv4Frontend : public ModelFrontend {
 
  private:
   const dgpp::text::Tokenizer* tok_;
+  dgpp::text::ChatMarkers markers_;
+};
+
+// The Amazon Ergo frontend: text/ergo_prompt builds the chat format the
+// checkpoint's template writes, as control-token ids around text that is
+// encoded as message text (it never becomes a control token). The reply's
+// markers are the control tokens the format names: <ctrl1> and <ctrl2> around
+// the reasoning, <ctrl3> and <ctrl4> around a call's JSON object, with
+// <ctrl100> ending the turn as a stop id of the generation config.
+class ErgoFrontend : public ModelFrontend {
+ public:
+  explicit ErgoFrontend(const dgpp::text::Tokenizer* tok) : tok_(tok) {
+    if (tok_ == nullptr) throw std::invalid_argument("ErgoFrontend: the tokenizer must be loaded");
+    controls_ = dgpp::text::ErgoPrompt::controls(*tok_);
+    markers_ = dgpp::text::ErgoPrompt::markers(*tok_);
+  }
+  // Text a client sent (a completion prompt, a stop string): message text.
+  std::vector<int64_t> encode_text(std::string_view text) const override { return tok_->encode_content(text); }
+  std::string decode_ids(const std::vector<int64_t>& ids) const override {
+    return tok_->decode(ids, /*skip_special_tokens=*/true);
+  }
+  bool template_reads(std::string_view name) const override { return dgpp::text::ErgoPrompt::reads(name); }
+  std::string render_chat(const minijson::Value& globals) const override {
+    return dgpp::text::ErgoPrompt::render(globals);
+  }
+  ChatInput prepare_chat(const minijson::Value& globals) const override {
+    return {dgpp::text::ErgoPrompt::encode(*tok_, controls_, globals), {}};
+  }
+  dgpp::text::ChatMarkers markers() const override { return markers_; }
+  std::vector<int64_t> boundary_token_ids() const override {
+    std::vector<int64_t> ids;
+    for (const dgpp::text::ChatMarker& m : markers_.role_markers) ids.push_back(m.id);
+    return ids;
+  }
+
+ private:
+  const dgpp::text::Tokenizer* tok_;
+  dgpp::text::ErgoPrompt::Controls controls_;
   dgpp::text::ChatMarkers markers_;
 };
 

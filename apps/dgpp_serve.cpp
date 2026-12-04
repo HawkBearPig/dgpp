@@ -1745,6 +1745,24 @@ int serve_openai(dgpp::sched::SchedulerEngine* engine, int64_t vocab_size,
     template_hash = dgpp::text::Dsv4Prompt::source_hash();
     DGPP_LOG_INFO("serve: tokenizer {:#x}, the DeepSeek-V4 prompt renderer {:#x}", tok.revision_hash(),
                   template_hash);
+  } else if (family_name == "ergo") {
+    // Ergo's chat format is built by text/ergo_prompt, a port of one
+    // chat_template.jinja: a checkpoint that ships another is refused.
+    const fs::path jinja = fs::path(ckpt) / "chat_template.jinja";
+    if (fs::exists(jinja)) {
+      std::ifstream in(jinja, std::ios::binary);
+      const std::string source((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+      uint64_t hash = 1469598103934665603ull;
+      for (const char c : source) hash = (hash ^ static_cast<unsigned char>(c)) * 1099511628211ull;
+      if (hash != dgpp::text::ErgoPrompt::template_hash())
+        throw std::runtime_error(std::format(
+            "serve: this checkpoint's chat_template.jinja ({:#x}) is not the one the Ergo prompt builder was written "
+            "from ({:#x})",
+            hash, dgpp::text::ErgoPrompt::template_hash()));
+    }
+    frontend = std::make_unique<dgpp::serve::ErgoFrontend>(&tok);
+    template_hash = dgpp::text::ErgoPrompt::template_hash();
+    DGPP_LOG_INFO("serve: tokenizer {:#x}, the Ergo prompt builder for template {:#x}", tok.revision_hash(), template_hash);
   } else {
     tpl.emplace(dgpp::text::ChatTemplate::load((fs::path(ckpt) / "chat_template.jinja").string()));
     template_hash = tpl->source_hash();
@@ -4210,11 +4228,15 @@ int main(int argc, char** argv) {
           (fs::path(ckpt) / "tokenizer.json").string());
       // The DSML tag spelling is the family's (the two DeepSeek families
       // share the tag token; the tokenizer cannot tell them apart).
+      // Ergo's markers are control tokens its format names, not markers a
+      // tokenizer is searched for: the family's prompt builder states them.
+      const bool ergo = std::string(family->name()) == "ergo";
+      const dgpp::text::ChatMarkers declared = ergo ? dgpp::text::ErgoPrompt::markers(tok) : dgpp::text::ChatMarkers{};
       dgpp::text::GrammarVocab v = dgpp::text::GrammarVocab::from_tokenizer(
           tok, generation_eos, static_cast<int>(family->vocab_size()),
           std::string(family->name()) == "deepseek_v4" ? dgpp::text::DsmlDialect::kV4
                                                        : dgpp::text::DsmlDialect::kV41,
-          family->model_opens_thinking());
+          family->model_opens_thinking(), ergo ? &declared : nullptr);
       DGPP_LOG_INFO(
           "serve: grammar vocabulary built ({} ids, tool markers {}, "
           "call-turn EOS {})",
