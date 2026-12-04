@@ -114,7 +114,16 @@ class ErgoModel : public SessionModel<ErgoModel> {
   const std::vector<float>& captured_embedding() const { return captured_embedding_; }
 
   static constexpr int decode_rows_cap() { return ErgoMoeLayer::kGroupTokens; }
-  static constexpr int prefill_chunk_tokens() { return kPrefillChunkTokens; }
+  // The most prompt tokens one forward takes (engine.prefill_chunk_tokens).
+  // Every chunk streams the routed experts it touches once, and from about a
+  // thousand tokens a chunk touches all of them: a longer chunk shares that
+  // pass over the weights among more tokens. Its rows cost activation memory
+  // (about 0.75 GiB a rank for each 1,024). Set before a model is built or
+  // planned, and the same on every rank.
+  static int prefill_chunk_tokens() { return prefill_chunk_tokens_; }
+  static void set_prefill_chunk_tokens(int tokens);
+  static constexpr int default_prefill_chunk_tokens() { return kPrefillChunkTokens; }
+  static constexpr int max_prefill_chunk_tokens() { return 8 * kPrefillChunkTokens; }
   static constexpr int kv_block_tokens_static() { return kBlockTokens; }
   // The prefix snapshot's bytes for a shape that is not built yet.
   static size_t session_snapshot_bytes(const ErgoConfig& cfg, int tp_world, bool mtp);
@@ -196,6 +205,7 @@ class ErgoModel : public SessionModel<ErgoModel> {
  private:
   static constexpr int kBlockTokens = 64;
   static constexpr int kPrefillChunkTokens = 1024;
+  inline static int prefill_chunk_tokens_ = kPrefillChunkTokens;
   // A stack with no sliding layer keeps a stamp so the prefix arena's
   // slots stay addressable (it refuses a zero-byte model).
   static constexpr size_t kSnapshotStamp = 16;

@@ -528,6 +528,7 @@ ClusterConfig parse_cluster_config(const std::string& json, const std::string& w
         else if (p.key == "prefill_budget_tokens") e.prefill_budget_tokens = static_cast<int>(integer(x, ek, what, -1, 1 << 30));
         else if (p.key == "model_alias") e.model_alias = text(p.value, ek, what);
         else if (p.key == "prefill_idle_budget_tokens") e.prefill_idle_budget_tokens = static_cast<int>(integer(x, ek, what, 0, 1 << 30));
+        else if (p.key == "prefill_chunk_tokens") e.prefill_chunk_tokens = static_cast<int>(integer(x, ek, what, 0, 1 << 20));
         else if (p.key == "decode_gap_target_ms") e.decode_gap_target_ms = static_cast<int>(integer(x, ek, what, 0, sched::kMaxLatencyTargetMs));
         else if (p.key == "first_token_target_ms") e.first_token_target_ms = static_cast<int>(integer(x, ek, what, 0, sched::kMaxLatencyTargetMs));
         else if (p.key == "prefill_latency_headroom_pct") e.prefill_latency.headroom_pct = static_cast<int>(integer(x, ek, what, 0, 50));

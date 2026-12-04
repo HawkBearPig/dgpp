@@ -325,6 +325,13 @@ struct ServeFamily {
   virtual const std::vector<int64_t>& eos_token_ids() const = 0;
   virtual int64_t block_tokens() const = 0;
   virtual int prefill_chunk_tokens() const = 0;
+  // engine.prefill_chunk_tokens, before the plan and the model. A family
+  // whose chunk is fixed refuses the key.
+  virtual void set_prefill_chunk_tokens(int tokens) {
+    throw std::invalid_argument(std::string("engine.prefill_chunk_tokens ") + std::to_string(tokens) + ": the " + name() +
+                                " family's prefill chunk is fixed at " + std::to_string(prefill_chunk_tokens()) +
+                                " tokens (leave the key out)");
+  }
   // Empty when a pool of `pool_tokens` fits the family's id spaces.
   virtual std::string pool_check(int64_t pool_tokens) const = 0;
   virtual const char* kv_format_name() const = 0;
@@ -1225,6 +1232,7 @@ struct ErgoFamily final : ServeFamily {
   int64_t position_limit() const override { return cfg.max_position_embeddings; }
   int64_t block_tokens() const override { return dgpp::ErgoModel::kv_block_tokens_static(); }
   int prefill_chunk_tokens() const override { return dgpp::ErgoModel::prefill_chunk_tokens(); }
+  void set_prefill_chunk_tokens(int tokens) override { dgpp::ErgoModel::set_prefill_chunk_tokens(tokens); }
   std::string pool_check(int64_t) const override { return ""; }
   const char* kv_format_name() const override { return dgpp::latent_format_name(kv_format); }
   int decode_rows_cap() const override { return dgpp::ErgoModel::decode_rows_cap(); }
@@ -2270,6 +2278,7 @@ int main(int argc, char** argv) {
   int admission_window = 256;
   int prefill_budget_tokens = -1;
   int prefill_idle_budget_tokens = 0;
+  int prefill_chunk_tokens = 0;  // engine.prefill_chunk_tokens: the most prompt tokens one forward takes; 0: the family's own
   int decode_gap_target_ms = dgpp::sched::kDefaultDecodeGapTargetMs;
   int first_token_target_ms = dgpp::sched::kDefaultFirstTokenTargetMs;
   dgpp::sched::PrefillLatencyTuning prefill_latency;
@@ -2498,6 +2507,7 @@ int main(int argc, char** argv) {
     model_alias = e.model_alias;
     prefill_budget_tokens = e.prefill_budget_tokens;
     prefill_idle_budget_tokens = e.prefill_idle_budget_tokens;
+    prefill_chunk_tokens = e.prefill_chunk_tokens;
     decode_gap_target_ms = e.decode_gap_target_ms;
     first_token_target_ms = e.first_token_target_ms;
     prefill_latency = e.prefill_latency;
@@ -2675,6 +2685,7 @@ int main(int argc, char** argv) {
     else if (a == "--admission-window") admission_window = std::stoi(next());
     else if (a == "--prefill-budget-tokens") prefill_budget_tokens = std::stoi(next());
     else if (a == "--prefill-idle-budget-tokens") prefill_idle_budget_tokens = std::stoi(next());
+    else if (a == "--prefill-chunk-tokens") prefill_chunk_tokens = std::stoi(next());
     else if (a == "--decode-gap-target-ms" || a == "--first-token-target-ms") {
       const std::string value = next();
       int& target = a == "--decode-gap-target-ms" ? decode_gap_target_ms : first_token_target_ms;
@@ -3088,6 +3099,7 @@ int main(int argc, char** argv) {
         ws.admission_window = admission_window;
         ws.prefill_budget_tokens = prefill_budget_tokens;
         ws.prefill_idle_budget_tokens = prefill_idle_budget_tokens;
+        ws.prefill_chunk_tokens = prefill_chunk_tokens;
         ws.decode_gap_target_ms = decode_gap_target_ms;
         ws.first_token_target_ms = first_token_target_ms;
         ws.prefill_latency = prefill_latency;
@@ -3221,6 +3233,7 @@ int main(int argc, char** argv) {
         admission_window = ws.admission_window;
         prefill_budget_tokens = ws.prefill_budget_tokens;
         prefill_idle_budget_tokens = ws.prefill_idle_budget_tokens;
+        prefill_chunk_tokens = ws.prefill_chunk_tokens;
         decode_gap_target_ms = ws.decode_gap_target_ms;
         first_token_target_ms = ws.first_token_target_ms;
         prefill_latency = ws.prefill_latency;
@@ -3721,6 +3734,11 @@ int main(int argc, char** argv) {
     std::unique_ptr<ServeFamily> family =
         make_family(ckpt, world, kv_format, rope_scaling, fp8_head == "mma", index_topk, candidate_topk_blocks,
                     candidate_block_size, activations, loop_options);
+    if (prefill_chunk_tokens > 0) {
+      family->set_prefill_chunk_tokens(prefill_chunk_tokens);
+      DGPP_LOG_INFO("rank {}: a prefill forward takes up to {} tokens (engine.prefill_chunk_tokens)", rank,
+                    family->prefill_chunk_tokens());
+    }
     if (runtime_adapters) {
       const auto* glm = dynamic_cast<GlmDsaFamily*>(family.get());
       if (!glm) throw std::runtime_error("runtime adapter requires GLM DSA");

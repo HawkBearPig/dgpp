@@ -56,6 +56,14 @@ project procedures and design guidance live in `docs/`.
   `tests/cuda/ergo_draft_test.cpp` holds one draft as a bf16 checkpoint, a
   pack and a pack with its own head and compares their proposals at one
   and two ranks.
+- **`engine.prefill_chunk_tokens` for Ergo.** A prefill chunk streams
+  every routed expert it touches once, and from about a thousand tokens it
+  touches them all, so a longer chunk shares that pass among more tokens.
+  The key sets the chunk in multiples of 1,024 tokens: 8,192 tokens prefill
+  at 545, 613 and 633 tokens/s with chunks of 1,024, 2,048 and 4,096, with
+  the same tokens decoded after. Each 1,024 rows cost about 0.5 GiB a rank
+  and the scheduler needs `first_token_target_ms` above a chunk's time to
+  use it, so the templates keep 1,024.
 - **The block drafters' attention stages a block's context keys once.**
   The rows of a draft block read the same context keys, and each row's
   walk fetched them from memory itself, a key at a time. A grid block now

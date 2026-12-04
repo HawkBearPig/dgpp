@@ -20,6 +20,7 @@
 //                                           layers written a slice (PREFIX_n.taps): the draft's
 //                                           calibration inputs
 //                      [--context TOKENS] [--max-tokens ROWS]
+//                      [--prefill-chunk-tokens N]  engine.prefill_chunk_tokens: the engine's prefill chunk
 //                      [--world W --rank R --peer HOST --port N] [--streaming]
 //                      [--image-dir DIR|off]  the resident image cache (default: the site's
 //                                           DGPP_RESIDENT_CACHE_DIR, else off)
@@ -218,6 +219,7 @@ int main(int argc, char** argv) {
       }
       else if (a == "--context") context = std::stoll(next(i));
       else if (a == "--max-tokens") max_tokens = std::stoi(next(i));
+      else if (a == "--prefill-chunk-tokens") dgpp::ErgoModel::set_prefill_chunk_tokens(std::stoi(next(i)));
       else if (a == "--world") world = std::stoi(next(i));
       else if (a == "--rank") rank = std::stoi(next(i));
       else if (a == "--peer") peer = next(i);

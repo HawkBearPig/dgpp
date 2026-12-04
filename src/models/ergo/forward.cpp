@@ -114,6 +114,14 @@ size_t ErgoModel::gemm_ws_bytes(const ErgoConfig& cfg, const ErgoLocalGeometry& 
   return bytes;
 }
 
+void ErgoModel::set_prefill_chunk_tokens(int tokens) {
+  if (tokens < kPrefillChunkTokens || tokens > max_prefill_chunk_tokens() || tokens % kPrefillChunkTokens != 0)
+    throw std::invalid_argument("ErgoModel: the prefill chunk is a multiple of " + std::to_string(kPrefillChunkTokens) +
+                                " tokens up to " + std::to_string(max_prefill_chunk_tokens()) + ", got " +
+                                std::to_string(tokens));
+  prefill_chunk_tokens_ = tokens;
+}
+
 ErgoModel::ErgoModel(const ErgoConfig& cfg, const std::string& checkpoint_dir, int max_tokens,
                      int64_t max_cache_tokens, ErgoResidency residency, BoundaryReducer* boundary, int tp_rank,
                      int tp_world, int max_requests, bool mtp, int decode_rows, bool serving_logits,

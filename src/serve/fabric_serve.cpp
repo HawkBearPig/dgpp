@@ -482,6 +482,7 @@ std::string encode_journal_settings(const WorldSettings& s) {
   append_json_string(&out, s.admission);
   if (s.prefill_budget_tokens != 0) out += ",\"pfbudget\":" + std::to_string(s.prefill_budget_tokens);
   if (s.prefill_idle_budget_tokens > 0) out += ",\"pfidle\":" + std::to_string(s.prefill_idle_budget_tokens);
+  if (s.prefill_chunk_tokens > 0) out += ",\"pfchunk\":" + std::to_string(s.prefill_chunk_tokens);
   if (s.decode_gap_target_ms > 0) out += ",\"gapms\":" + std::to_string(s.decode_gap_target_ms);
   if (s.first_token_target_ms > 0) out += ",\"ttftms\":" + std::to_string(s.first_token_target_ms);
   append_latency_tuning(out, s.prefill_latency);
@@ -781,6 +782,13 @@ JournalRecord decode_journal_line(std::string_view line) {
       if (!budget->is_number() || budget->as_int() < 0 || budget->as_int() > (1 << 30))
         throw std::runtime_error("journal: settings record with a bad idle prefill budget");
       s.prefill_idle_budget_tokens = static_cast<int>(budget->as_int());
+    }
+    if (const auto* chunk = v.find("pfchunk")) {
+      if (!chunk->is_number() || chunk->as_int() < 0 || chunk->as_int() > (1 << 20))
+        throw std::runtime_error("journal: settings record with a bad prefill chunk");
+      s.prefill_chunk_tokens = static_cast<int>(chunk->as_int());
+    } else {
+      s.prefill_chunk_tokens = 0;
     }
     if (const auto* early = v.find("pfearly")) {
       if (!early->is_number() || (early->as_double() != -1 && early->as_double() != 0 && early->as_double() != 1))
