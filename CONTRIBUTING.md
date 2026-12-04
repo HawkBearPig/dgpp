@@ -111,6 +111,15 @@ fixture gate, the deploy template registration and the engine-key plumbing.
 - Operational configuration, launch and diagnostic scripts use the Python
   standard library. Hub downloads need `requirements-download.txt`; reference
   generators may need the optional dependencies described in the setup guide.
+- Shared engine code carries a neutral name, never a family's. The speculative
+  verify/verdict kernels, the compressed-matrix and routed-expert types, the
+  cross-family helpers and the resident-image-dir hub are used by every family,
+  so naming them after one family (glm_*, Glm*, Mimo*, minimax_*) makes a
+  non-GLM family fail with a GLM message and hides which code is shared.
+  GLM-family-specific code (the GLM vision frontend, the TP-bus samplers, the
+  GlmFamily serve dispatch) keeps its name. `scripts/shared_names_check.py`
+  (run in CI) guards the shared symbols against re-acquiring a family name;
+  see issue #201.
 
 ## Commits
 
