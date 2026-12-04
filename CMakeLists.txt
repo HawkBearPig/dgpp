@@ -126,6 +126,7 @@ add_library(dgpp_core STATIC
   src/common/log.cpp
   src/common/bf16_residency.cpp
   src/common/process_memory.cpp
+  src/common/resident_image_dir.cpp
   src/core/trace.cpp)
 dgpp_set_common(dgpp_core)
 
