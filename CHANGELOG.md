@@ -56,6 +56,20 @@ project procedures and design guidance live in `docs/`.
   `tests/cuda/ergo_draft_test.cpp` holds one draft as a bf16 checkpoint, a
   pack and a pack with its own head and compares their proposals at one
   and two ranks.
+- **The Ergo template verifies a depth for each request.** Its
+  `engine.mtp_schedule_per_request` is on, with the whole set of 122 decode
+  graphs (3.36 GiB a node) and a 159,296-token pool, the largest the head
+  node accepted beside them at every settled boot with 0.6 GiB of other
+  processes on it. The three nodes that run only the server accept 201,472
+  tokens. Booted as shipped on four Sparks and driven from another node:
+  chat with thinking on and off, a tool call and its result, a
+  77,000-token prompt, and one to eight concurrent requests greedy and at
+  temperature 0.8. Four greedy requests decode at 66.3 tokens/s summed
+  against 59 with one depth a batch, and four sampled at 61 to 68 against
+  57 to 62. The head node had 0.10 GiB available at its lowest and the
+  others 0.46 to 0.66 GiB, with nothing of the server in swap and no graph
+  recorded after start-up. One depth a batch with the 262,144-token pool
+  is two keys away (`deploy/README.md`).
 - **The per-request schedule records its whole graph set at start-up.**
   With `engine.mtp_schedule_per_request` a batch family's one-depth graphs
   were left to the first step that needed one (a step that also prefills),

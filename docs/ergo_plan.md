@@ -353,9 +353,9 @@ about 70 µs, mostly out of the cache, and the small kernels about 75.
 
 Measured on four Sparks with `ergo_forward_check --graph-steps` (the graph
 engine's replays, a 68-token code prompt, a different prompt per request,
-the 3.25 bpw pack, the template's settings: the `flag` transport, FP8
-key/value rows, the 4-bit draft pack with its own head, one verify depth a
-batch from four options). The template names the draft model and the
+the 3.25 bpw pack, the template's settings except its depth for each
+request: the `flag` transport, FP8 key/value rows, the 4-bit draft pack
+with its own head, one verify depth a batch from four options). The template names the draft model and the
 scheduled verify depth (`engine.mtp_schedule`): a pass verifies the
 pending token and the leading proposals that the draft's confidence backs,
 then proposes the next seven tokens. The template models a pass as 46.3 ms
@@ -369,15 +369,14 @@ over the live requests:
 | 2 | 56.1 | 35.7 | 7.98 | 152.5 | 52.4 |
 | 4 | 78.8 | 50.8 | 14.83 | 215.4 | 68.8 |
 
-Over HTTP one request of 400 tokens decodes at 41.2 tokens/s after a 0.39 s
-prefill of its 65-token prompt: 94 passes of 103 ms and 4.24 tokens each.
-With the prefill in the time that is 39.6 tokens/s. Four greedy requests on
-four prompts decode at 59 tokens/s summed and finish their 1,600 tokens in
-29.4 s, 54 tokens/s with prefill and queueing in the time. At temperature
-0.8 one request decodes at 42.8 tokens/s and four at 57 to 62 summed, 52
-to 56 by that wall measure. The first text arrives after 0.4 s at one
-request and 1.0 s at four. A
-77,000-token prompt prefills in 161 s.
+Over HTTP one request of 400 tokens decodes at 42.1 tokens/s after a 0.38 s
+prefill of its 65-token prompt, 40 tokens/s with the prefill in the time.
+Two greedy requests decode at 54.8 tokens/s summed and four at 66.3,
+which is 45.7 and 57.1 with prefill and queueing in the time. At
+temperature 0.8 one request decodes at 36.8 to 41.6 tokens/s and four at
+61 to 68 summed. Eight requests on the four slots finish at 52 to 54
+tokens/s by the wall. The first text arrives after 0.4 s at one request
+and 0.9 s at four. A 77,000-token prompt prefills in 162 s.
 
 The draft's rows count the passes after the sixteenth of eighty, past the
 ones that record a graph. The transcript is the plain decode's token for token at
@@ -411,41 +410,44 @@ the flag kernel. A 68-token prefill takes 380 ms (179 tokens/s).
 ### 7.1 Memory
 
 A node has 123.1 GiB and the weights are 107.7 of them. The table follows
-a node through a boot of the template: four request slots, a
-262,144-token pool, a 0.25 GiB prefix cache and 56 recorded decode graphs.
-Available is the kernel's `MemAvailable`, the memory it will hand out.
+a node that runs only the server through a boot of the template: four
+request slots, a 159,296-token pool, a 0.25 GiB prefix cache and the 122
+decode graphs of the per-request schedule. Available is the kernel's
+`MemAvailable`, the memory it will hand out.
 
 | Step | Takes (GiB) | Available after (GiB) |
 |---|---|---|
 | The idle node | | 119.3 |
 | The server before it loads the model: 1.05 of bus buffers, the CUDA runtime, the binary and its libraries | 2.0 | 117.3 |
 | Weights | 107.7 | |
-| Keys and values for 262,144 tokens: the full layers' FP8 rows and the draft's bf16 planes, 13.3 KiB a token | 3.3 | |
+| Keys and values for 159,296 tokens: the full layers' FP8 rows and the draft's bf16 planes, 13.3 KiB a token | 2.0 | |
 | Window rings of the sliding layers | 0.3 | |
 | Activations, expert scratch and layer objects | 0.6 | |
 | Draft weights and workspace | 0.8 | |
 | Prefix cache | 0.2 | |
-| 56 decode graphs and engine buffers | 1.7 | 2.7 |
-| The driver's page records for all of that | 1.55 | 1.15 |
+| 122 decode graphs and engine buffers | 3.5 | 2.2 |
+| The driver's page records for all of that | 1.55 | 0.65 |
 
-The server's memory plan is the seven model rows, 114.59 GiB. The start-up
+The server's memory plan is the seven model rows, 115.09 GiB. The start-up
 check runs when the bus is up and passes when the plan and the page
 records fit in the available memory it reads. It keeps no margin, and its
-log line gives what the plan leaves: 1.1 to 1.2 GiB on three of the four
-nodes. Those nodes have 1.0 to 1.2 GiB available when the server listens
-and 0.95 to 1.15 GiB at their lowest under eight concurrent streams.
-`engine.memory_headroom_gib` sets memory aside for whatever else a node
-runs, and the template sets none.
+log line gives what the plan leaves. `engine.memory_headroom_gib` sets
+memory aside for whatever else a node runs, and the template sets none.
 
-The head node also ran an operator's tools, which held 0.8 GiB. Its check
-leaves 0.6 GiB, and it had 0.45 to 0.7 GiB available at its lowest. At
-that level the kernel moves other processes to swap to keep its reserves.
-No part of the server is in swap on any node.
+The pool is the largest the head node accepted. That node also ran 0.6 GiB
+of an operator's sessions, its available memory at the check moved between
+116.65 and 116.94 GiB from boot to boot, and 159,296 tokens fit the lowest
+of those. Its check leaves 0.15 GiB on the boot measured here and it had
+0.10 GiB available at its lowest. The three nodes that run only the server
+have 0.58 to 0.74 GiB by their checks, 0.69 to 0.75 GiB when they listen
+and 0.46 to 0.66 GiB at their lowest under eight concurrent streams and a
+77,000-token prompt. They accept a 201,472-token pool with the same
+graphs. No part of the server is in swap on any node.
 
 The page records are the driver's bookkeeping. It keeps a page array, a
 descriptor and an IOMMU entry for every 4 KiB page it hands out, which
 comes to 1.35 % of the memory: 0.70 GiB of page arrays, 0.63 GiB of kernel
-slab and 0.22 GiB of IOMMU page tables for this plan.
+slab and 0.22 GiB of IOMMU page tables for a 114.59 GiB plan.
 
 `MemFree` reads 0.2 to 0.7 GiB above these figures. The kernel never
 hands out the reserve of its low-memory zone (0.48 GiB,
@@ -457,13 +459,15 @@ The load does not peak above the running footprint: the loader frees its
 2.4 GiB pinned staging mirror before the caches are allocated.
 
 A pass with the draft's block is about 2,000 kernel nodes and its graph
-holds 28 MiB, half on the device and half on the host. The plan counts
-each at 29 MiB. The template schedules one verify depth a batch from four
-options, which makes 56 graphs. A depth for each request
-(`engine.mtp_schedule_per_request`) makes 104 at four options, 2.95 GiB.
-Beside a 262,144-token pool that plan is 115.95 GiB and 117.52 GiB with
-its page records, 0.2 GiB more than the three nodes have available and
-0.8 GiB more than the head node had. It boots with a 131,072-token pool.
+holds 26 to 31 MiB, half on the device and half on the host. The template
+schedules a verify depth for each request from four options
+(`engine.mtp_schedule_per_request`), which makes 122 graphs: 32 for the
+slots at the block and at three reduced depths, 6 for the batch families
+at the block, 18 for them at the reduced depths and 66 for them at each
+total of verify rows. They take 3.36 GiB a node and the warm-up records
+all of them, so no graph is recorded while serving. One depth for the
+whole batch needs 56 of them, 1.63 GiB, which leaves room for a
+262,144-token pool.
 
 ## 8. Status
 
@@ -507,18 +511,17 @@ The draft model runs and is not tuned:
   (`engine.mtp_schedule_per_request`): the batch takes the draft rows of
   highest predicted survival across its requests, on the greedy picker and
   on the sampling picker `dgpp-serve` builds. In the table's form it gives
-  58.0 tokens/s at two requests and 73.2 at four, against the template's
+  58.0 tokens/s at two requests and 73.2 at four, against one depth a batch's
   52.4 and 68.8. On four different prompts it gives 65.5 against 46.5
   plain, and on two prompts at two requests 60.4 against 35.0. One depth
   for the whole batch verifies rows that fail: in one traced pass a
   request had all seven proposals accepted and its three neighbours none,
-  and the batch verified three rows of each. The rule's graphs do not fit
-  beside a 262,144-token pool (section 7.1), so the template keeps the
-  pool and leaves the rule off. Over HTTP at a 131,072-token pool the rule
-  gives 57.1 tokens/s on four greedy requests against 54.2, and the same
-  38.1 on one request and 44.4 on four at temperature 0.8. At one request
-  the draft gives 42.1 against 25.6 on a code prompt and 38.9 on a chat
-  answer.
+  and the batch verified three rows of each. The template turns the rule
+  on and holds a 159,296-token pool beside its graphs (section 7.1). Over
+  HTTP four greedy requests decode at 66.3 tokens/s summed against 59
+  with one depth a batch, and four at temperature 0.8 at 61 to 68 against
+  57 to 62. At one request the draft gives 42.1 against 25.6 on a code
+  prompt and 38.9 on a chat answer.
 * A sampled request drafts the block's argmax (the family's
   `engine.mtp_draft` default) and follows the schedule. At temperature 0.8
   the draft gives 70.2 tokens/s against 46.4 plain at four requests. A
