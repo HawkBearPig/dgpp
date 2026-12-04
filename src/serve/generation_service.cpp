@@ -401,7 +401,7 @@ std::string text_completion_body(const std::string& id, int64_t created,
 // are executable on this engine at all, and the tool/reasoning surface.
 std::string model_object(const ServiceConfig& scfg, const std::string& model_id, int64_t created,
                          bool sampling_available, const sample::Params& d, bool tools_available,
-                         bool constraints_available, bool reasoning_in_content,
+                         bool constraints_available, bool json_constraints_available, bool reasoning_in_content,
                          const ModelFrontend& frontend, bool images_available,
                          bool video_available, bool loop_guidance_available) {
   std::string out;
@@ -435,9 +435,9 @@ std::string model_object(const ServiceConfig& scfg, const std::string& model_id,
   out.append(",\"constrained\":");
   out.append(constraints_available ? "true" : "false");
   out.append("},\"response_format\":{\"json_object\":");
-  out.append(constraints_available ? "true" : "false");
+  out.append(json_constraints_available ? "true" : "false");
   out.append(",\"json_schema\":");
-  out.append(constraints_available ? "true" : "false");
+  out.append(json_constraints_available ? "true" : "false");
   out.append("},\"reasoning\":{\"in_content\":");
   out.append(reasoning_in_content ? "true" : "false");
   out.append(",\"effort_mapping\":{");
@@ -1492,7 +1492,7 @@ bool GenerationService::parse_chat(const dgpp::minijson::Value& body, PreparedRe
                     "\"json_schema\"",
                     "response_format.type");
     if (kind != "text") {
-      if (!constraints_available())
+      if (!json_constraints_available())
         return refuse(
             "response_format json_object / json_schema cannot be enforced "
             "on this engine (it has no constrained decoding)",
@@ -1503,8 +1503,15 @@ bool GenerationService::parse_chat(const dgpp::minijson::Value& body, PreparedRe
       // either a call or the structured answer; none forces the answer.
       if (!have_tools || choice == Choice::kNone)
         g.mode = GrammarSpec::Mode::kJson;
-      else if (choice == Choice::kAuto)
+      else if (choice == Choice::kAuto) {
+        // The choice between a call and the answer is the call grammar's.
+        if (!constraints_available())
+          return refuse(
+              "response_format beside tools the model may call needs a tool-call grammar, which this model's "
+              "call format has not: send tool_choice \"none\" or leave the tools out",
+              "response_format", "constrained_decoding_unsupported");
         g.mode = GrammarSpec::Mode::kJsonOrTools;
+      }
       if (kind == "json_schema") {
         const Value* js = rf->find("json_schema");
         if (js == nullptr || !js->is_object())
@@ -2781,8 +2788,9 @@ void GenerationService::route_models(const HttpRequest& req,
         200, "application/json",
         "{\"object\":\"list\",\"data\":[" +
             model_object(cfg_, cfg_.model_id, created, sampling_available_, cfg_.sampling_defaults,
-                         tool_calls_available(), constraints_available(), cfg_.reasoning_in_content,
-                         *frontend_, frontend_->supports_images() && engine_->supports_images(),
+                         tool_calls_available(), constraints_available(), json_constraints_available(),
+                         cfg_.reasoning_in_content, *frontend_,
+                         frontend_->supports_images() && engine_->supports_images(),
                          frontend_->supports_video() && engine_->supports_video(), loop_guidance_available_) +
             "]}");
     return;
@@ -2792,8 +2800,9 @@ void GenerationService::route_models(const HttpRequest& req,
     w.respond(
         200, "application/json",
         model_object(cfg_, id, created, sampling_available_, cfg_.sampling_defaults,
-                     tool_calls_available(), constraints_available(), cfg_.reasoning_in_content,
-                     *frontend_, frontend_->supports_images() && engine_->supports_images(),
+                     tool_calls_available(), constraints_available(), json_constraints_available(),
+                     cfg_.reasoning_in_content, *frontend_,
+                     frontend_->supports_images() && engine_->supports_images(),
                      frontend_->supports_video() && engine_->supports_video(), loop_guidance_available_));
     return;
   }
