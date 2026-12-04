@@ -499,13 +499,13 @@ on the head node: 97 and 94 ms a pass and 75 to 76 tokens/s summed at four
 requests on one boot, 105 ms and 66 on another.
 
 The template's measured rows are in [benchmarks.md](benchmarks.md). Over
-the five prompt classes the engine decodes at 32 to 51 tokens/s at one
-request, 44 to 70 at two and 59 to 78 at four, against 26.6 without the
-draft. A cold prompt prefills in 4.1 s at 2,048 tokens, 15.3 s at 8,192
-and 63.7 s at 32,768. A pass takes 73 ms at an empty context, 89 ms at
-32,768 tokens, 104 ms at 131,072 and 131 ms at 262,144, where a
-262,144-token prompt prefills in 740 s. The quality set scores 157 of 164
-on HumanEval, 293 of 300 on GSM8K and 100 of 100 on extraction. With bf16
+the five prompt classes the engine decodes at 32 to 50 tokens/s at one
+request, 41 to 70 at two and 59 to 82 at four, against 26.5 without the
+draft. A cold prompt prefills in 4.1 s at 2,048 tokens, 15.1 s at 8,192
+and 61.0 s at 32,768. A pass takes 78 ms at an empty context, 81 ms at
+32,768 tokens, 85 ms at 131,072 and 92 ms at 262,144, where a
+262,144-token prompt prefills in 569 s. The quality set scores 157 of 164
+on HumanEval, 292 of 300 on GSM8K and 100 of 100 on extraction. With bf16
 key/value rows in the same memory the decode rates are the same and the
 pool seats 311,296 tokens.
 

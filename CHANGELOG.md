@@ -18,7 +18,10 @@ project procedures and design guidance live in `docs/`.
   takes 0.69 ms for three rows and 0.71 ms for eight, against 1.88 and
   4.85 ms, and the memory floor is 0.58 ms. On four Sparks the 3.08 bpw pack
   decodes a 32,768-token prompt at 41.5 tokens/s against 35.3, a pass at
-  81.6 ms against 94.3.
+  81.6 ms against 94.3. In the template's campaign a pass takes 81 ms at
+  32,768 tokens, 85 ms at 131,072 and 92 ms at 262,144, against 89, 104
+  and 131, and the engine decodes there at 42.2, 35.6 and 32.8 tokens/s
+  against 38.0, 28.1 and 25.0.
   The products are the ones the rows computed alone (the FP8 cache's scaled
   probability enters as three bf16 pieces that sum to it) and the tensor
   cores add them in their own order. Against the per-row kernel 99.88 % of
@@ -38,8 +41,21 @@ project procedures and design guidance live in `docs/`.
   and the fp8 cache's codes decode four to a word. The outputs are the same
   bit for bit over 192 hashed cases. A launch of 1,024 rows at 65,536 tokens
   takes 12.6 ms against 26.5. On the 3.08 bpw pack a cold 261,662-token
-  prompt prefills in 567 s against 740, and a 130,573-token one in 255 s
-  against 299. Ergo, MiMo and Flint share the kernel.
+  prompt prefills in 569 s against 740, a 130,573-token one in 255 s
+  against 299 and a 33,000-token one in 61.0 s against 63.7. Ergo, MiMo
+  and Flint share the kernel.
+
+- **Ergo's 3.08 bpw rows are from this code.** One campaign on the
+  template as shipped, four Sparks, a release-preset build of `ad65be4f`:
+  32 to 50 decode tokens/s at one request over the five prompt classes, 41
+  to 70 at two and 59 to 82 at four, against 26.5 without the draft.
+  HumanEval 157 of 164, GSM8K 292 of 300, extraction 100 of 100, the API
+  check 9 of 9, and the boot without the draft gives the same fifteen
+  replies. The short prompts' replies part from the 0.3.0 campaign's at
+  near ties, so a class's rate moves with its text: where the two
+  campaigns' replies are the same tokens (JSON at two requests, math at
+  one) the pass times agree within 2 %.
+  [docs/benchmarks.md](docs/benchmarks.md) has the rows.
 
 ## v0.3.0 — 2026-12-04
 
