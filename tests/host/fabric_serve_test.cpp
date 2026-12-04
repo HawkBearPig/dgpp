@@ -367,6 +367,7 @@ void test_settings_handshake() {
   sent.mtp_schedule_per_request = true;
   sent.mtp_schedule_best_option = true;
   sent.prefill_chunk_tokens = 2048;
+  sent.decode_attention_runs = false;
   sent.memory_headroom_gib = 0.5;
   sent.prefill_dense = "streaming";
   sent.prefill_fold_overlap = false;
@@ -411,6 +412,7 @@ void test_settings_handshake() {
     require(got.mtp_schedule_per_request, "the per-request verify depth must cross the wire");
     require(got.mtp_schedule_best_option, "the expected-gain choice of depth must cross the wire");
     require(got.prefill_chunk_tokens == 2048, "the prefill chunk must cross the wire");
+    require(!got.decode_attention_runs, "the decode attention's shared walk, turned off, must cross the wire");
     require(got.memory_headroom_gib == 0.5, "the memory plan's headroom must cross the wire");
     require(got.mtp_schedule && got.mtp_schedule_sampled_scale == 0.9,
             "the sampled requests' schedule scale travels with the settings");

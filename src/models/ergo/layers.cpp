@@ -164,13 +164,43 @@ void ErgoAttentionLayer::enqueue(const ErgoAttnResident& w, const uint16_t* x, i
     a.out = o_;
     sink_attn_prefill(kQk, a, stream);
   } else {
-    const int n_split = rows.decode ? decode_splits(w.sliding) : 1;
+    // A full-attention layer's decode rows: a request's rows through its
+    // keys together (engine.decode_attention_runs). A sliding layer's rows
+    // see a window the per-row kernel covers in a launch's floor.
+    const bool runs = rows.decode && !w.sliding && decode_runs_ && kSinkAttnRowsQueryVecs % hpk == 0;
+    const int n_split = !rows.decode ? 1 : runs ? sink_attn_rows_splits(lkv_, n_split_) : decode_splits(w.sliding);
     if (static_cast<size_t>(tokens) * static_cast<size_t>(n_split) > part_rows_)
       throw std::invalid_argument("ErgoAttentionLayer: decode rows exceed the layer's decode_rows");
-    sink_attn_partial(kQk, q_, Q, cache.k_cache, cache.v_cache, rows.req_ids, rows.pos, tokens, n_split, lh_, lkv_,
-                      cache.block_tokens, cache.block_tables, cache.blocks_per_request, window, scale_, nullptr,
-                      m_ws_, l_ws_, c_ws_, stream, cache.k_scale, cache.v_scale,
-                      /*fp8_direct=*/cache.k_scale != nullptr);
+    if (runs) {
+      SinkAttnRowsArgs a;
+      a.q = q_;
+      a.q_stride = Q;
+      a.k_cache = cache.k_cache;
+      a.v_cache = cache.v_cache;
+      a.k_scale = cache.k_scale;
+      a.v_scale = cache.v_scale;
+      a.fp8_direct = cache.k_scale != nullptr;
+      a.req_ids = rows.req_ids;
+      a.pos = rows.pos;
+      a.rows = tokens;
+      a.n_split = n_split;
+      a.local_heads = lh_;
+      a.kv_heads = lkv_;
+      a.block_tokens = cache.block_tokens;
+      a.block_tables = cache.block_tables;
+      a.blocks_per_request = cache.blocks_per_request;
+      a.window = window;
+      a.scale = scale_;
+      a.m_ws = m_ws_;
+      a.l_ws = l_ws_;
+      a.c_ws = c_ws_;
+      sink_attn_partial_rows(kQk, a, stream);
+    } else {
+      sink_attn_partial(kQk, q_, Q, cache.k_cache, cache.v_cache, rows.req_ids, rows.pos, tokens, n_split, lh_, lkv_,
+                        cache.block_tokens, cache.block_tables, cache.blocks_per_request, window, scale_, nullptr,
+                        m_ws_, l_ws_, c_ws_, stream, cache.k_scale, cache.v_scale,
+                        /*fp8_direct=*/cache.k_scale != nullptr);
+    }
     sink_attn_combine(m_ws_, l_ws_, c_ws_, tokens, n_split, lh_, o_, stream);
   }
   if (windows) issue(windows->beside_output, stream);

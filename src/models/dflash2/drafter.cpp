@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <stdexcept>
 
 #include "common/cuda_check.hpp"
@@ -29,6 +30,7 @@
 #include "kernels/qwen_norm.hpp"
 #include "kernels/rope_scaling.hpp"
 #include "kernels/scale_gemm.hpp"
+#include "kernels/sink_attn.hpp"
 
 namespace dgpp {
 
@@ -768,11 +770,45 @@ void DFlash2Drafter::dspark_qwen3_block_layers(int slots, const int* reqs, bool 
       const uint16_t* krow = df_qkv_ + ro * S + QW;
       qsa_kv_append(krow, S, krow + KV, S, df_zero_, df_pos_ + ro, QR, table, 1, h_.block_tokens, KVH, HD, plane.k,
                     plane.v, nullptr, nullptr, h_.stream);
-      dflash2_block_attn_split(df_q_ + ro * QW, QW, plane.k, plane.v, table, h_.block_tokens, h_.total_blocks, QR,
-                               cfg_.sliding_window, df_pos_ + ro, QR, NH, KVH, HD, scale,
-                               df_attn_part_ + ro * static_cast<size_t>(NH) * dflash2_block_attn_splits() * 130,
-                               df_attn_ + ro * QW, h_.stream, /*fp32_p=*/false, /*block_window=*/false,
-                               cfg_.block_causal);
+      float* part = df_attn_part_ + ro * static_cast<size_t>(NH) * dflash2_block_attn_splits() * 130;
+      // A causal block's rows are a decoder's: row r reads its window's
+      // keys up to itself, the block's rows among them once appended. The
+      // decode attention's runs take the block through its keys together on
+      // the tensor cores (kernels/sink_attn_rows.cu), their partials in
+      // this layer's workspace.
+      const bool runs = causal_runs_ && cfg_.block_causal && HD == kSinkAttnVDim && sink_attn_supported(HD) &&
+                        kSinkAttnRowsQueryVecs % (NH / KVH) == 0 && cfg_.sliding_window > 0 &&
+                        cfg_.sliding_window <= INT32_MAX;
+      if (runs) {
+        const int ns = sink_attn_rows_splits(KVH, dflash2_block_attn_splits());
+        const size_t heads = static_cast<size_t>(QR) * ns * NH;
+        SinkAttnRowsArgs a;
+        a.q = df_q_ + ro * QW;
+        a.q_stride = QW;
+        a.k_cache = plane.k;
+        a.v_cache = plane.v;
+        a.union_runs = true;
+        a.req_ids = df_zero_;
+        a.pos = df_pos_ + ro;
+        a.rows = QR;
+        a.n_split = ns;
+        a.local_heads = NH;
+        a.kv_heads = KVH;
+        a.block_tokens = h_.block_tokens;
+        a.block_tables = table;
+        a.blocks_per_request = h_.total_blocks;
+        a.window = static_cast<int>(cfg_.sliding_window);
+        a.scale = scale;
+        a.m_ws = part;
+        a.l_ws = part + heads;
+        a.c_ws = part + 2 * heads;
+        sink_attn_partial_rows(HD, a, h_.stream);
+        sink_attn_combine(a.m_ws, a.l_ws, a.c_ws, QR, ns, NH, df_attn_ + ro * QW, h_.stream);
+      } else {
+        dflash2_block_attn_split(df_q_ + ro * QW, QW, plane.k, plane.v, table, h_.block_tokens, h_.total_blocks, QR,
+                                 cfg_.sliding_window, df_pos_ + ro, QR, NH, KVH, HD, scale, part, df_attn_ + ro * QW,
+                                 h_.stream, /*fp32_p=*/false, /*block_window=*/false, cfg_.block_causal);
+      }
     }
     uint16_t* ao = stage();
     product(df_attn_, w.o, w.o_fp8, w.o_scales, w.x_o, ao, H, QW);

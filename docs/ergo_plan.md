@@ -599,27 +599,35 @@ The draft model runs and is not tuned:
   comparison of two settings at those counts needs the same tokens on both
   sides.
 * The draft's planes are bf16 and are 5.0 KiB of a token's 13.3 KiB.
-* Attention over a long context: a decode step takes 42.5 ms at 32,768
-  tokens against 39.2 ms at 68, 3.3 ms for 268 MB of FP8 rows, about three
-  times what the bytes take. The decode kernel's products are scalar and
-  its tiles load without a staging ring. Cutting a row's keys into 128
-  splits in place of 32 brings the step to 41.6 ms and costs 0.1 to 0.5 ms
-  at short context, so the splits stay at 32. With bf16 rows the step
-  takes 43.1 ms. A 32,768-token prompt prefills in 62.6 s (524 tokens/s).
-* A verify pass at a long context pays that attention for every row: at
-  32,768 tokens a full layer's launch takes 244 us for three rows, 461 for
-  six and 615 for eight, and the cost grows with the context. The kernel
-  is bound by its arithmetic for each row, head and tile, not by the
-  memory bus. Rows of one request that share a staged tile were measured
-  at the same outputs bit for bit: groups of two rows take 252, 471 and
-  540 us, and groups of eight 449, 682 and 842, since fewer blocks run at
-  once. A faster form needs the scores on the tensor cores, which changes
-  the rounding of every decode row.
+* Attention over a long context. A pass carries several rows of a
+  request, the one it emits and the drafts it verifies, and they read the
+  same keys. A full layer takes a request's rows through the keys together
+  on the tensor cores (`engine.decode_attention_runs`,
+  `kernels/sink_attn_rows.cu`): half a block's warps stage the next 32-token
+  tile while the other half score the current one, so the keys cross the
+  memory bus once a pass. A full layer's launch takes 0.10 ms at 32,768
+  tokens and 0.69 ms at 262,144 for three rows, and 0.13 and 0.71 ms for
+  eight. The bytes alone take 0.07 and 0.58 ms. A row that walks alone with
+  scalar products takes 0.24 and 1.88 ms for three rows and 0.62 and
+  4.85 ms for eight. Below about 2,000 tokens the shared walk costs 2 us a
+  launch more.
+* The shared walk's products are the ones a row computes alone. An FP8
+  key's scale multiplies its score, and its value's scale multiplies the
+  bf16-rounded probability: that product has 24 significant bits and enters
+  the tensor core as three bf16 pieces that sum to it. The tensor core adds
+  the products in its own order, so 0.12 % of a layer's outputs land one
+  bf16 step away and a reply can differ where two tokens are nearly tied.
+  A row's tiles sit in the splits it would have alone, so its result does
+  not depend on the rows beside it, and draft and plain decoding give the
+  same replies.
 * The draft's attention reads up to its 32,768-token window in each of its
-  five layers. A grid block stages a block's keys once for its seven rows:
-  0.99 ms a launch at a full window, 4.9 ms of a pass, and less below it.
-  Its walk is one key at a time with two exponentials a key, which is what
-  bounds it now.
+  five layers. Its block's rows take the same shared walk, with the splits
+  cut over the rows' union since each row's window slides with it. At a
+  full window that takes 5.9 ms off a pass.
+* Prefill attention at a long context. A block takes 128 query vectors
+  through each tile of keys, and four more warps stage the tiles a tile
+  ahead. A launch of 1,024 rows at 65,536 tokens takes 12.6 ms a full layer,
+  and the bytes alone take 9.2 ms.
 
 Open levers, largest first:
 

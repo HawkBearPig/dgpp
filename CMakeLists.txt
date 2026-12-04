@@ -230,6 +230,7 @@ add_library(dgpp_kernels STATIC
   src/kernels/minimax_native_moe.cu
   src/kernels/mimo_mtp_history.cu
   src/kernels/sink_attn_prefill.cu
+  src/kernels/sink_attn_rows.cu
   src/kernels/add_rmsnorm.cu
   src/kernels/dory_norm.cu
   src/kernels/dory_attn.cu

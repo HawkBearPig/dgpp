@@ -332,6 +332,14 @@ struct ServeFamily {
                                 " family's prefill chunk is fixed at " + std::to_string(prefill_chunk_tokens()) +
                                 " tokens (leave the key out)");
   }
+  // engine.decode_attention_runs, before the model: a request's decode rows
+  // walk its keys together. A family without that form refuses the key's
+  // false, since its rows already walk alone.
+  virtual void set_decode_attention_runs(bool on) {
+    if (!on)
+      throw std::invalid_argument(std::string("engine.decode_attention_runs false: the ") + name() +
+                                  " family's decode rows have no shared walk to turn off (leave the key out)");
+  }
   // Empty when a pool of `pool_tokens` fits the family's id spaces.
   virtual std::string pool_check(int64_t pool_tokens) const = 0;
   virtual const char* kv_format_name() const = 0;
@@ -1233,6 +1241,10 @@ struct ErgoFamily final : ServeFamily {
   int64_t block_tokens() const override { return dgpp::ErgoModel::kv_block_tokens_static(); }
   int prefill_chunk_tokens() const override { return dgpp::ErgoModel::prefill_chunk_tokens(); }
   void set_prefill_chunk_tokens(int tokens) override { dgpp::ErgoModel::set_prefill_chunk_tokens(tokens); }
+  void set_decode_attention_runs(bool on) override {
+    dgpp::ErgoAttentionLayer::set_decode_runs(on);
+    dgpp::DFlash2Drafter::set_causal_runs(on);
+  }
   std::string pool_check(int64_t) const override { return ""; }
   const char* kv_format_name() const override { return dgpp::latent_format_name(kv_format); }
   int decode_rows_cap() const override { return dgpp::ErgoModel::decode_rows_cap(); }
@@ -2279,6 +2291,7 @@ int main(int argc, char** argv) {
   int prefill_budget_tokens = -1;
   int prefill_idle_budget_tokens = 0;
   int prefill_chunk_tokens = 0;  // engine.prefill_chunk_tokens: the most prompt tokens one forward takes; 0: the family's own
+  bool decode_attention_runs = true;  // engine.decode_attention_runs: a request's decode rows walk its keys together
   int decode_gap_target_ms = dgpp::sched::kDefaultDecodeGapTargetMs;
   int first_token_target_ms = dgpp::sched::kDefaultFirstTokenTargetMs;
   dgpp::sched::PrefillLatencyTuning prefill_latency;
@@ -2508,6 +2521,7 @@ int main(int argc, char** argv) {
     prefill_budget_tokens = e.prefill_budget_tokens;
     prefill_idle_budget_tokens = e.prefill_idle_budget_tokens;
     prefill_chunk_tokens = e.prefill_chunk_tokens;
+    decode_attention_runs = e.decode_attention_runs;
     decode_gap_target_ms = e.decode_gap_target_ms;
     first_token_target_ms = e.first_token_target_ms;
     prefill_latency = e.prefill_latency;
@@ -2686,6 +2700,7 @@ int main(int argc, char** argv) {
     else if (a == "--prefill-budget-tokens") prefill_budget_tokens = std::stoi(next());
     else if (a == "--prefill-idle-budget-tokens") prefill_idle_budget_tokens = std::stoi(next());
     else if (a == "--prefill-chunk-tokens") prefill_chunk_tokens = std::stoi(next());
+    else if (a == "--no-decode-attention-runs") decode_attention_runs = false;
     else if (a == "--decode-gap-target-ms" || a == "--first-token-target-ms") {
       const std::string value = next();
       int& target = a == "--decode-gap-target-ms" ? decode_gap_target_ms : first_token_target_ms;
@@ -3100,6 +3115,7 @@ int main(int argc, char** argv) {
         ws.prefill_budget_tokens = prefill_budget_tokens;
         ws.prefill_idle_budget_tokens = prefill_idle_budget_tokens;
         ws.prefill_chunk_tokens = prefill_chunk_tokens;
+        ws.decode_attention_runs = decode_attention_runs;
         ws.decode_gap_target_ms = decode_gap_target_ms;
         ws.first_token_target_ms = first_token_target_ms;
         ws.prefill_latency = prefill_latency;
@@ -3234,6 +3250,7 @@ int main(int argc, char** argv) {
         prefill_budget_tokens = ws.prefill_budget_tokens;
         prefill_idle_budget_tokens = ws.prefill_idle_budget_tokens;
         prefill_chunk_tokens = ws.prefill_chunk_tokens;
+        decode_attention_runs = ws.decode_attention_runs;
         decode_gap_target_ms = ws.decode_gap_target_ms;
         first_token_target_ms = ws.first_token_target_ms;
         prefill_latency = ws.prefill_latency;
@@ -3738,6 +3755,10 @@ int main(int argc, char** argv) {
       family->set_prefill_chunk_tokens(prefill_chunk_tokens);
       DGPP_LOG_INFO("rank {}: a prefill forward takes up to {} tokens (engine.prefill_chunk_tokens)", rank,
                     family->prefill_chunk_tokens());
+    }
+    if (!decode_attention_runs) {
+      family->set_decode_attention_runs(false);
+      DGPP_LOG_INFO("rank {}: every decode row walks its keys alone (engine.decode_attention_runs false)", rank);
     }
     if (runtime_adapters) {
       const auto* glm = dynamic_cast<GlmDsaFamily*>(family.get());

@@ -3,6 +3,44 @@
 The history by milestone. `PLAN.md` has the milestones' exit gates;
 project procedures and design guidance live in `docs/`.
 
+## Unreleased
+
+- **Ergo decodes faster at a long context.** A pass carries several rows
+  of a request, the one it emits and the drafts it verifies, and they read
+  the same keys. Each row walked them alone with scalar products, so a
+  pass's attention grew with the context and with its rows. A request's
+  rows now walk the keys together on the tensor cores
+  (`engine.decode_attention_runs`, on by default,
+  `kernels/sink_attn_rows.cu`): half a block's warps stage the next 32-token
+  tile while the other half score the current one, and the keys cross the
+  memory bus once a pass. The target's 16 full-attention layers take it and
+  so do the draft's five layers. A full layer's launch over 262,144 tokens
+  takes 0.69 ms for three rows and 0.71 ms for eight, against 1.88 and
+  4.85 ms, and the memory floor is 0.58 ms. On four Sparks the 3.08 bpw pack
+  decodes a 32,768-token prompt at 41.5 tokens/s against 35.3, a pass at
+  81.6 ms against 94.3.
+  The products are the ones the rows computed alone (the FP8 cache's scaled
+  probability enters as three bf16 pieces that sum to it) and the tensor
+  cores add them in their own order. Against the per-row kernel 99.88 % of
+  19.8 million test outputs are the same bits and the rest are one bf16
+  step away, and both sit as close to the unsplit reference. A reply can
+  differ where two tokens are nearly tied: of six greedy 200-token
+  completions three were the same and three parted where the candidates
+  were 0.005 to 0.06 nat apart. A decode step's logprobs move by 0.007 nat
+  at the median, and a decode step and the prefill already sit 0.008 nat
+  apart on one position. A row's result does not depend on the rows beside
+  it, so draft and plain decoding give the same replies.
+
+- **Long prompts prefill faster.** The prefill attention kernel staged each
+  tile of keys in the warps that score it and waited on the memory for
+  every tile. Four warps of their own now read a tile ahead and stage it
+  beside the eight that compute (`TileStage`, `kernels/sink_attn_tc.cuh`),
+  and the fp8 cache's codes decode four to a word. The outputs are the same
+  bit for bit over 192 hashed cases. A launch of 1,024 rows at 65,536 tokens
+  takes 12.6 ms against 26.5. On the 3.08 bpw pack a cold 261,662-token
+  prompt prefills in 567 s against 740, and a 130,573-token one in 255 s
+  against 299. Ergo, MiMo and Flint share the kernel.
+
 ## v0.3.0 — 2026-12-04
 
 - **Ergo's 3.08 bpw template has its row set.** One campaign on the

@@ -978,6 +978,10 @@ DGPP_TEST(cluster_config_accepts_seven_draft_block) {
   require(!c.engine.mtp_schedule_per_request, "the per-request verify depth is off unless asked for");
   require(!c.engine.mtp_schedule_best_option, "the expected-gain choice of depth is off unless asked for");
   require(c.engine.prefill_chunk_tokens == 0, "the prefill chunk is the family's own unless asked for");
+  require(c.engine.decode_attention_runs, "a request's decode rows walk its keys together unless turned off");
+  require(!dgpp::serve::parse_cluster_config(engine_json(R"({"decode_attention_runs":false})"), "runs")
+               .engine.decode_attention_runs,
+          "the decode attention's shared walk, turned off, must survive deployment parsing");
   require(dgpp::serve::parse_cluster_config(engine_json(R"({"prefill_chunk_tokens":2048})"), "chunk")
                   .engine.prefill_chunk_tokens == 2048,
           "the prefill chunk must survive deployment parsing");

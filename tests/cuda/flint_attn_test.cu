@@ -11,6 +11,7 @@
 // overlaid); the query-tiled prefill against the split-KV chain; the fp8
 // cache bitwise the bf16 kernel over the dequantized rows.
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -29,6 +30,7 @@
 #include "kernels/latent_format.hpp"
 #include "kernels/qsa.hpp"
 #include "kernels/sink_attn.hpp"
+#include "kernels/sink_attn_tc.cuh"
 #include "models/flint/attn_reference.hpp"
 
 using namespace dgpp::kda_test;
@@ -248,6 +250,8 @@ DGPP_TEST(flint_attention_matches_the_reference_windows_sinks_and_splits) {
   const std::vector<int32_t> req_ids(static_cast<size_t>(rows), seq.req);
   DevBuf dpos = up(pos), dreq = up(req_ids);
   const float scale = ref_scale(QK);
+  double chain_plain = 0, rows_plain = 0, chain_plain_sum = 0, rows_plain_sum = 0;
+  int plain_cases = 0;
   for (const int hpk : {1, 8}) {
     const int lh = hpk * kv, qw = lh * QK, ow = lh * D;
     const std::vector<uint16_t> q = random_bf16_normal(33 + hpk, static_cast<int64_t>(rows) * qw, 1.0f);
@@ -300,10 +304,469 @@ DGPP_TEST(flint_attention_matches_the_reference_windows_sinks_and_splits) {
           require_bf16("attention chain " + tag, s, 2e-3, 0.01);
           require_bf16("attention plain " + tag, sp, 1e-2, 0.02);
           for (int i = 0; i < ow; ++i) require(got[static_cast<size_t>(rows - 1) * ow + i] == 0, "padding row is zero");
+          // The rows on the tensor cores against the same unsplit reference:
+          // as close to it as the per-row chain is.
+          DevBuf m_r(part * 4), l_r(part * 4), c_r(part * D * 4), out_r(ref.size() * 2);
+          DGPP_CUDA_OK(cudaMemset(out_r.p, 0x7F, ref.size() * 2));
+          dgpp::SinkAttnRowsArgs a;
+          a.q = ptr<uint16_t>(dq);
+          a.q_stride = qw;
+          a.k_cache = ptr<uint16_t>(kc);
+          a.v_cache = ptr<uint16_t>(vc);
+          a.req_ids = ptr<int32_t>(dreq);
+          a.pos = ptr<int64_t>(dpos);
+          a.rows = rows;
+          a.n_split = n_split;
+          a.local_heads = lh;
+          a.kv_heads = kv;
+          a.block_tokens = pool.block_tokens;
+          a.block_tables = ptr<int32_t>(dtbl);
+          a.blocks_per_request = pool.blocks_per_request;
+          a.window = window;
+          a.scale = scale;
+          a.sink = with_sink ? ptr<float>(dsink) : nullptr;
+          a.m_ws = mptr<float>(m_r);
+          a.l_ws = mptr<float>(l_r);
+          a.c_ws = mptr<float>(c_r);
+          dgpp::sink_attn_partial_rows(QK, a, st);
+          dgpp::sink_attn_combine(ptr<float>(m_r), ptr<float>(l_r), ptr<float>(c_r), rows, n_split, lh, mptr<uint16_t>(out_r), st);
+          DGPP_CUDA_OK(cudaStreamSynchronize(st));
+          const std::vector<uint16_t> got_r = down<uint16_t>(out_r, ref.size());
+          std::vector<float> rf(got_r.size());
+          for (size_t i = 0; i < got_r.size(); ++i) rf[i] = dgpp::bf16_bits_to_float(got_r[i]);
+          const Stats sr = compare_abs_rel(rf.data(), pf.data(), static_cast<long>(got_r.size()), 6 * std::pow(2.0, -7.0), 0.01 * rms);
+          require_bf16("rows on the tensor cores against the unsplit reference, " + tag, sr, 1e-2, 0.02);
+          for (int i = 0; i < ow; ++i) require(got_r[static_cast<size_t>(rows - 1) * ow + i] == 0, "the rows kernel's padding row is zero");
+          chain_plain = std::max(chain_plain, sp.l2_rel);
+          rows_plain = std::max(rows_plain, sr.l2_rel);
+          chain_plain_sum += sp.l2_rel;
+          rows_plain_sum += sr.l2_rel;
+          ++plain_cases;
         }
       }
     }
   }
+  std::printf("[ .. ] against the unsplit reference over %d cases: the per-row chain's l2_rel mean %.3g worst %.3g, the rows on the "
+              "tensor cores' mean %.3g worst %.3g\n",
+              plain_cases, chain_plain_sum / plain_cases, chain_plain, rows_plain_sum / plain_cases, rows_plain);
+}
+
+// The staged tiles decode an fp8 cache's codes four to a word. The word form
+// is the codec's value of each code whenever it says the four are normal
+// codes, and it says so exactly when none is a zero, a subnormal or the
+// format's NaN: every pair of codes in both halves of a word.
+DGPP_TEST(sink_fp8_codes_decode_a_word_at_a_time_to_the_codec_values) {
+  auto special = [](uint32_t c) { return (c & 0x78u) == 0u || (c & 0x7Fu) == 0x7Fu; };
+  long normal_words = 0;
+  for (uint32_t a = 0; a < 256; ++a)
+    for (uint32_t b = 0; b < 256; ++b) {
+      for (int half = 0; half < 2; ++half) {
+        // The other half: a normal pair, then the pair itself.
+        for (const uint32_t other : {0x4A35u, (b << 8) | a}) {
+          const uint32_t w = half == 0 ? (a | (b << 8) | (other << 16)) : (other | (a << 16) | (b << 24));
+          uint32_t words[2];
+          const bool ok = dgpp::sink_tc::fp8_normal_codes_bf16(w, words);
+          bool any_special = false;
+          for (int i = 0; i < 4; ++i) any_special = any_special || special((w >> (8 * i)) & 0xFFu);
+          require(ok == !any_special, "the word form names the words it holds");
+          if (!ok) continue;
+          for (int i = 0; i < 4; ++i) {
+            const uint16_t got = static_cast<uint16_t>(words[i / 2] >> (16 * (i % 2)));
+            require(got == dgpp::latent_fp8_code_bf16(static_cast<uint8_t>((w >> (8 * i)) & 0xFFu)),
+                    "a normal code's word form is the codec's value");
+          }
+          ++normal_words;
+        }
+      }
+    }
+  std::printf("[ .. ] fp8 codes a word at a time: %ld words of normal codes, every value the codec's\n", normal_words);
+}
+
+// The direct fp8 form's scaled probability enters the tensor core as three
+// bf16 pieces. Their sum is the fp32 value exactly: random values over the
+// whole exponent range a probability times a scale can take, the powers of
+// two, the largest finite value and values with every low bit set.
+DGPP_TEST(sink_three_bf16_pieces_sum_to_the_fp32_value) {
+  uint64_t s = 0x9E3779B97F4A7C15ull;
+  auto next = [&s] {
+    s ^= s << 13; s ^= s >> 7; s ^= s << 17;
+    return s;
+  };
+  auto check = [](float x) {
+    uint16_t piece[3];
+    dgpp::sink_tc::split_bf16x3(x, piece);
+    const double sum = static_cast<double>(dgpp::bf16_bits_to_float(piece[0])) +
+                       static_cast<double>(dgpp::bf16_bits_to_float(piece[1])) +
+                       static_cast<double>(dgpp::bf16_bits_to_float(piece[2]));
+    if (sum != static_cast<double>(x))
+      throw std::runtime_error("three bf16 pieces of " + std::to_string(x) + " sum to " + std::to_string(sum));
+  };
+  long checked = 0;
+  for (int i = 0; i < 2000000; ++i) {
+    const uint32_t mant = static_cast<uint32_t>(next() & 0x7FFFFFu);
+    const uint32_t exp = 127u - 103u + static_cast<uint32_t>(next() % 200u);  // 2^-103 .. 2^96
+    const uint32_t sign = static_cast<uint32_t>(next() & 1u) << 31;
+    check(std::bit_cast<float>(sign | (exp << 23) | mant));
+    ++checked;
+  }
+  for (int e = -103; e <= 127; ++e) {
+    check(std::ldexp(1.0f, e));
+    check(std::bit_cast<float>(std::bit_cast<uint32_t>(std::ldexp(1.0f, e)) | 0x7FFFFFu));
+    check(std::bit_cast<float>(std::bit_cast<uint32_t>(std::ldexp(1.0f, e)) | 0x000001u));
+    check(std::bit_cast<float>(std::bit_cast<uint32_t>(std::ldexp(1.0f, e)) | 0x008001u));
+    checked += 4;
+  }
+  check(0.0f);
+  std::printf("[ .. ] three bf16 pieces: %ld values, every sum exact\n", checked + 1);
+}
+
+// The decode rows on the tensor cores (sink_attn_partial_rows) against the
+// per-row kernel (sink_attn_partial), both through sink_attn_combine. A
+// block takes a run of rows of one request through each tile together, so
+// the cases are a pass's shapes: eight verify rows, rows across a tile
+// boundary and across a change of the tiles a split, two requests with a
+// padding row between them, more rows than a block takes, almost no
+// context, rows inside a window's reach and past it, a single row and
+// neighbours out of order, on a bf16 cache, an fp8 cache and the fp8 cache
+// read directly.
+//   - The products are the per-row kernel's and the tensor core sums them in
+//     its own order: every partial's maximum and sum agree to the fp32 sums'
+//     rounding and the outputs to a bf16 ulp.
+//   - A row's partials do not depend on the rows it shares a block with:
+//     the batch's are bit for bit those of each row launched alone.
+//   - Every partial is written, and a padding row's is the neutral one.
+DGPP_TEST(sink_attention_runs_of_rows_on_the_tensor_cores_match_the_per_row_kernel) {
+  cudaStream_t st = test_stream();
+  constexpr int kv = 2, block_tokens = 32, blocks_per_request = 80, requests = 2;
+  const int64_t slots = static_cast<int64_t>(requests) * blocks_per_request * block_tokens;
+  std::vector<int32_t> table(static_cast<size_t>(requests) * blocks_per_request);
+  for (size_t b = 0; b < table.size(); ++b) table[b] = static_cast<int32_t>((b * 37 + 11) % table.size());
+  const int kw = kv * QK, vw = kv * D;
+  const std::vector<uint16_t> kh = random_bf16_normal(901, slots * kw, 1.0f);
+  std::vector<uint16_t> vh = random_bf16_normal(902, slots * vw, 1.0f);
+  // The value rows over three orders of magnitude, so the fp8 rows' scales differ.
+  for (int64_t sl = 0; sl < slots; ++sl) {
+    const float f = std::ldexp(1.0f, static_cast<int>(sl % 11) - 5) * (1.0f + 0.37f * static_cast<float>(sl % 5));
+    for (int i = 0; i < vw; ++i)
+      vh[static_cast<size_t>(sl * vw + i)] = dgpp::float_to_bf16_bits(dgpp::bf16_bits_to_float(vh[static_cast<size_t>(sl * vw + i)]) * f);
+  }
+  std::vector<uint8_t> k8(static_cast<size_t>(slots) * kw), v8(static_cast<size_t>(slots) * vw);
+  std::vector<float> ks(static_cast<size_t>(slots) * kv), vs(static_cast<size_t>(slots) * kv);
+  for (int64_t sl = 0; sl < slots; ++sl)
+    for (int j = 0; j < kv; ++j) {
+      host_fp8_row(kh.data() + sl * kw + j * QK, QK, k8.data() + sl * kw + j * QK, &ks[sl * kv + j]);
+      host_fp8_row(vh.data() + sl * vw + j * D, D, v8.data() + sl * vw + j * D, &vs[sl * kv + j]);
+    }
+  DevBuf dkh = up(kh), dvh = up(vh), dk8 = up(k8), dv8 = up(v8), dks = up(ks), dvs = up(vs), dtbl = up(table);
+  struct Row {
+    int32_t req;
+    int64_t pos;
+  };
+  auto run = [](int32_t req, int64_t p0, int n) {
+    std::vector<Row> v;
+    for (int i = 0; i < n; ++i) v.push_back({req, p0 + i});
+    return v;
+  };
+  auto join = [](std::vector<Row> a, const std::vector<Row>& b) {
+    a.insert(a.end(), b.begin(), b.end());
+    return a;
+  };
+  struct Batch {
+    const char* name;
+    std::vector<Row> rows;
+  };
+  const std::vector<Batch> batches = {
+      {"eight verify rows", run(0, 2000, 8)},
+      {"rows across a tile boundary", run(1, 1050, 8)},
+      {"rows across a change of the tiles a split", run(0, 2044, 8)},
+      {"two requests and a padding row",
+       join(join(join(run(0, 1500, 3), run(1, 700, 6)), {{0, -1}}), join(run(0, 90, 1), run(1, 2400, 4)))},
+      {"twenty rows of one request", run(1, 2300, 20)},
+      {"almost no context", run(0, 0, 8)},
+      {"rows inside a window's reach", run(0, 100, 8)},
+      {"rows leaving a window's reach", run(1, 508, 8)},
+      {"one row", run(1, 1999, 1)},
+      {"a row and its neighbour out of order", join(run(0, 801, 1), run(0, 800, 1))},
+  };
+  const float scale = ref_scale(QK);
+  long outputs = 0, same_bits = 0, partials = 0, alone = 0;
+  double worst_m = 0, worst_l = 0, worst_l2[3] = {0, 0, 0};
+  long mode_same[3] = {0, 0, 0}, mode_n[3] = {0, 0, 0};
+  for (const Batch& b : batches) {
+    const int rows = static_cast<int>(b.rows.size());
+    std::vector<int32_t> req(static_cast<size_t>(rows));
+    std::vector<int64_t> pos(static_cast<size_t>(rows));
+    for (int i = 0; i < rows; ++i) {
+      req[static_cast<size_t>(i)] = b.rows[static_cast<size_t>(i)].req;
+      pos[static_cast<size_t>(i)] = b.rows[static_cast<size_t>(i)].pos;
+    }
+    DevBuf dreq = up(req), dpos = up(pos);
+    for (const int hpk : {1, 8, 16}) {
+      const int lh = hpk * kv, qw = lh * QK, ow = lh * D;
+      require(dgpp::sink_attn_rows_per_block(lh, kv) == 64 / hpk, "the rows a block takes");
+      const std::vector<uint16_t> q = random_bf16_normal(910 + hpk + rows, static_cast<int64_t>(rows) * qw, 1.0f);
+      const std::vector<float> sink = random_f32_uniform(920, lh, 2.0f);
+      DevBuf dq = up(q), dsink = up(sink);
+      for (const int mode : {0, 1, 2}) {  // a bf16 cache, an fp8 cache, the fp8 cache read directly
+        const bool fp8 = mode > 0, direct = mode == 2;
+        for (const int window : {0, 513}) {
+          for (const bool with_sink : {false, true}) {
+            for (const int n_split : {1, 4, 32}) {
+              const size_t part = static_cast<size_t>(rows) * n_split * lh;
+              DevBuf m[2] = {DevBuf(part * 4), DevBuf(part * 4)}, l[2] = {DevBuf(part * 4), DevBuf(part * 4)},
+                     c[2] = {DevBuf(part * D * 4), DevBuf(part * D * 4)};
+              DevBuf out[2] = {DevBuf(static_cast<size_t>(rows) * ow * 2), DevBuf(static_cast<size_t>(rows) * ow * 2)};
+              for (int i = 0; i < 2; ++i) {
+                DGPP_CUDA_OK(cudaMemset(m[i].p, 0x33, part * 4));
+                DGPP_CUDA_OK(cudaMemset(l[i].p, 0x33, part * 4));
+                DGPP_CUDA_OK(cudaMemset(c[i].p, 0x33, part * D * 4));
+              }
+              dgpp::sink_attn_partial(QK, ptr<uint16_t>(dq), qw, ptr<uint16_t>(fp8 ? dk8 : dkh), ptr<uint16_t>(fp8 ? dv8 : dvh),
+                                      ptr<int32_t>(dreq), ptr<int64_t>(dpos), rows, n_split, lh, kv, block_tokens,
+                                      ptr<int32_t>(dtbl), blocks_per_request, window, scale,
+                                      with_sink ? ptr<float>(dsink) : nullptr, mptr<float>(m[0]), mptr<float>(l[0]),
+                                      mptr<float>(c[0]), st, fp8 ? ptr<float>(dks) : nullptr, fp8 ? ptr<float>(dvs) : nullptr,
+                                      direct);
+              dgpp::SinkAttnRowsArgs a;
+              a.q = ptr<uint16_t>(dq);
+              a.q_stride = qw;
+              a.k_cache = ptr<uint16_t>(fp8 ? dk8 : dkh);
+              a.v_cache = ptr<uint16_t>(fp8 ? dv8 : dvh);
+              a.k_scale = fp8 ? ptr<float>(dks) : nullptr;
+              a.v_scale = fp8 ? ptr<float>(dvs) : nullptr;
+              a.fp8_direct = direct;
+              a.req_ids = ptr<int32_t>(dreq);
+              a.pos = ptr<int64_t>(dpos);
+              a.rows = rows;
+              a.n_split = n_split;
+              a.local_heads = lh;
+              a.kv_heads = kv;
+              a.block_tokens = block_tokens;
+              a.block_tables = ptr<int32_t>(dtbl);
+              a.blocks_per_request = blocks_per_request;
+              a.window = window;
+              a.scale = scale;
+              a.sink = with_sink ? ptr<float>(dsink) : nullptr;
+              a.m_ws = mptr<float>(m[1]);
+              a.l_ws = mptr<float>(l[1]);
+              a.c_ws = mptr<float>(c[1]);
+              dgpp::sink_attn_partial_rows(QK, a, st);
+              for (int i = 0; i < 2; ++i)
+                dgpp::sink_attn_combine(ptr<float>(m[i]), ptr<float>(l[i]), ptr<float>(c[i]), rows, n_split, lh,
+                                        mptr<uint16_t>(out[i]), st);
+              DGPP_CUDA_OK(cudaStreamSynchronize(st));
+              const std::string tag = std::string(b.name) + ", hpk " + std::to_string(hpk) + " mode " + std::to_string(mode) +
+                                      " window " + std::to_string(window) + " sink " + std::to_string(with_sink) +
+                                      " n_split " + std::to_string(n_split);
+              const auto m0 = down<float>(m[0], part), m1 = down<float>(m[1], part);
+              const auto l0 = down<float>(l[0], part), l1 = down<float>(l[1], part);
+              const auto c1 = down<uint32_t>(c[1], part * D);
+              size_t live = 0;
+              for (size_t i = 0; i < part; ++i) {
+                require(std::bit_cast<uint32_t>(m1[i]) != 0x33333333u && std::bit_cast<uint32_t>(l1[i]) != 0x33333333u,
+                        tag + ": a partial's maximum or sum was not written");
+                live += l1[i] != 0.f;
+              }
+              for (size_t i = 0; i < part * D; ++i)
+                require(c1[i] != 0x33333333u, tag + ": a partial's values were not written");
+              require(live > 0, tag + ": no split attended anything");
+              for (int r = 0; r < rows; ++r) {
+                const bool padding = pos[static_cast<size_t>(r)] < 0;
+                for (int sp = 0; sp < n_split; ++sp)
+                  for (int h = 0; h < lh; ++h) {
+                    const size_t i = (static_cast<size_t>(r) * n_split + sp) * lh + h;
+                    if (padding || std::isinf(m0[i])) {
+                      require(std::isinf(m1[i]) && m1[i] < 0 && l1[i] == 0.f,
+                              tag + (padding ? ": a padding row's partial is neutral" : ": an empty split stays empty"));
+                      continue;
+                    }
+                    const double dm = std::fabs(static_cast<double>(m1[i]) - m0[i]) / std::max(1.0, std::fabs(static_cast<double>(m0[i])));
+                    const double dl = std::fabs(static_cast<double>(l1[i]) - l0[i]) / std::max(1e-30, std::fabs(static_cast<double>(l0[i])));
+                    worst_m = std::max(worst_m, dm);
+                    worst_l = std::max(worst_l, dl);
+                    require(dm <= 2e-5 && dl <= 2e-4, tag + ": a partial's maximum or sum is off the per-row kernel's (" +
+                                                          std::to_string(dm) + ", " + std::to_string(dl) + ")");
+                    ++partials;
+                  }
+              }
+              const auto o0 = down<uint16_t>(out[0], static_cast<size_t>(rows) * ow);
+              const auto o1 = down<uint16_t>(out[1], static_cast<size_t>(rows) * ow);
+              std::vector<float> f0(o0.size()), f1(o0.size());
+              double rms = 0;
+              for (size_t i = 0; i < o0.size(); ++i) {
+                f0[i] = dgpp::bf16_bits_to_float(o0[i]);
+                f1[i] = dgpp::bf16_bits_to_float(o1[i]);
+                rms += static_cast<double>(f0[i]) * f0[i];
+                same_bits += o0[i] == o1[i];
+                mode_same[mode] += o0[i] == o1[i];
+              }
+              mode_n[mode] += static_cast<long>(o0.size());
+              rms = std::sqrt(rms / static_cast<double>(o0.size()));
+              for (int r = 0; r < rows; ++r) {
+                const Stats sres = compare_abs_rel(f1.data() + static_cast<size_t>(r) * ow, f0.data() + static_cast<size_t>(r) * ow, ow,
+                                                   2 * std::pow(2.0, -7.0), 0.005 * rms);
+                worst_l2[mode] = std::max(worst_l2[mode], sres.l2_rel);
+                // One bf16 ulp on a row's largest value is 4e-3 of it: a row of
+                // 128 values a head can sit that far off in l2 from one flip.
+                require_bf16("rows on the tensor cores, " + tag + ", row " + std::to_string(r), sres, 5e-3, 0.01);
+              }
+              outputs += static_cast<long>(o0.size());
+              // Each row alone: the partials it has in the batch, bit for bit.
+              if (hpk == 8 && mode != 1 && n_split != 1 && rows > 1) {
+                const size_t part1 = static_cast<size_t>(n_split) * lh;
+                DevBuf ma(part1 * 4), la(part1 * 4), ca(part1 * D * 4);
+                const auto mb = down<uint32_t>(m[1], part), lb = down<uint32_t>(l[1], part);
+                for (int r = 0; r < rows; ++r) {
+                  dgpp::SinkAttnRowsArgs one = a;
+                  one.q = ptr<uint16_t>(dq) + static_cast<size_t>(r) * qw;
+                  one.req_ids = ptr<int32_t>(dreq) + r;
+                  one.pos = ptr<int64_t>(dpos) + r;
+                  one.rows = 1;
+                  one.m_ws = mptr<float>(ma);
+                  one.l_ws = mptr<float>(la);
+                  one.c_ws = mptr<float>(ca);
+                  dgpp::sink_attn_partial_rows(QK, one, st);
+                  DGPP_CUDA_OK(cudaStreamSynchronize(st));
+                  const auto m_one = down<uint32_t>(ma, part1), l_one = down<uint32_t>(la, part1);
+                  const auto c_one = down<uint32_t>(ca, part1 * D);
+                  size_t dm = 0, dl = 0, dc = 0;
+                  for (size_t i = 0; i < part1; ++i) {
+                    dm += m_one[i] != mb[static_cast<size_t>(r) * part1 + i];
+                    dl += l_one[i] != lb[static_cast<size_t>(r) * part1 + i];
+                  }
+                  for (size_t i = 0; i < part1 * D; ++i) dc += c_one[i] != c1[static_cast<size_t>(r) * part1 * D + i];
+                  require(dm == 0 && dl == 0 && dc == 0,
+                          tag + ", row " + std::to_string(r) + ": " + std::to_string(dm) + " maxima, " + std::to_string(dl) +
+                              " sums and " + std::to_string(dc) + " values differ from the row launched alone");
+                  ++alone;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  for (int mode = 0; mode < 3; ++mode)
+    std::printf("[ .. ] rows on the tensor cores, %s: %ld outputs, %.2f %% bitwise the per-row kernel's, worst row l2_rel %.3g\n",
+                mode == 0 ? "bf16" : mode == 1 ? "fp8" : "fp8 direct", mode_n[mode],
+                100.0 * static_cast<double>(mode_same[mode]) / static_cast<double>(mode_n[mode]), worst_l2[mode]);
+  std::printf("[ .. ] rows on the tensor cores: %ld outputs, %.2f %% bitwise; %ld partials, worst maximum %.3g and sum %.3g off; "
+              "%ld rows bitwise the row launched alone\n",
+              outputs, 100.0 * static_cast<double>(same_bits) / static_cast<double>(outputs), partials, worst_m, worst_l, alone);
+}
+
+// union_runs: rows under a window that slides with them share their keys,
+// and the splits partition the run's range (a draft block's rows). A row's
+// probabilities then round against the run's running maxima, as they do
+// under another split count, so the outputs agree with the per-row kernel
+// to that kernel's own spread across split counts: seven rows a block past
+// the window, across its edge and inside it, with a padding row at a
+// context's ceiling, on a bf16 cache.
+DGPP_TEST(sink_attention_union_runs_share_a_sliding_window) {
+  cudaStream_t st = test_stream();
+  constexpr int kv = 2, block_tokens = 32, blocks_per_request = 80, hpk = 8, lh = hpk * kv, qw = lh * QK, ow = lh * D;
+  const int64_t slots = static_cast<int64_t>(blocks_per_request) * block_tokens;
+  std::vector<int32_t> table(static_cast<size_t>(blocks_per_request));
+  for (size_t b = 0; b < table.size(); ++b) table[b] = static_cast<int32_t>((b * 37 + 11) % table.size());
+  const int kw = kv * QK, vw = kv * D;
+  const std::vector<uint16_t> kh = random_bf16_normal(951, slots * kw, 1.0f);
+  const std::vector<uint16_t> vh = random_bf16_normal(952, slots * vw, 1.0f);
+  DevBuf dkh = up(kh), dvh = up(vh), dtbl = up(table);
+  struct Case {
+    const char* name;
+    std::vector<int64_t> pos;
+    int window;
+  };
+  auto block = [](int64_t p0, int n, int pad) {
+    std::vector<int64_t> v;
+    for (int i = 0; i < n; ++i) v.push_back(i < n - pad ? p0 + i : -1);
+    return v;
+  };
+  const std::vector<Case> cases = {
+      {"past the window", block(2300, 7, 0), 1024},
+      {"across the window's edge", block(1020, 7, 0), 1024},
+      {"inside the window", block(700, 7, 0), 1024},
+      {"a padding row at the ceiling", block(2553, 7, 1), 1024},
+      {"a window of one tile", block(900, 7, 0), 32},
+      {"eight rows, no window", block(2000, 8, 0), 0},
+  };
+  const float scale = ref_scale(QK);
+  long outputs = 0, same_bits = 0;
+  double worst = 0;
+  for (const Case& c : cases) {
+    const int rows = static_cast<int>(c.pos.size());
+    const std::vector<int32_t> req(static_cast<size_t>(rows), 0);
+    DevBuf dreq = up(req), dpos = up(c.pos);
+    const std::vector<uint16_t> q = random_bf16_normal(960 + rows + c.window, static_cast<int64_t>(rows) * qw, 1.0f);
+    DevBuf dq = up(q);
+    for (const int n_split : {1, 24, 32}) {
+      const size_t part = static_cast<size_t>(rows) * n_split * lh;
+      DevBuf m[2] = {DevBuf(part * 4), DevBuf(part * 4)}, l[2] = {DevBuf(part * 4), DevBuf(part * 4)},
+             cc[2] = {DevBuf(part * D * 4), DevBuf(part * D * 4)};
+      DevBuf out[2] = {DevBuf(static_cast<size_t>(rows) * ow * 2), DevBuf(static_cast<size_t>(rows) * ow * 2)};
+      for (int i = 0; i < 2; ++i) {
+        DGPP_CUDA_OK(cudaMemset(m[i].p, 0x33, part * 4));
+        DGPP_CUDA_OK(cudaMemset(l[i].p, 0x33, part * 4));
+        DGPP_CUDA_OK(cudaMemset(cc[i].p, 0x33, part * D * 4));
+      }
+      dgpp::sink_attn_partial(QK, ptr<uint16_t>(dq), qw, ptr<uint16_t>(dkh), ptr<uint16_t>(dvh), ptr<int32_t>(dreq),
+                              ptr<int64_t>(dpos), rows, n_split, lh, kv, block_tokens, ptr<int32_t>(dtbl), blocks_per_request,
+                              c.window, scale, nullptr, mptr<float>(m[0]), mptr<float>(l[0]), mptr<float>(cc[0]), st);
+      dgpp::SinkAttnRowsArgs a;
+      a.q = ptr<uint16_t>(dq);
+      a.q_stride = qw;
+      a.k_cache = ptr<uint16_t>(dkh);
+      a.v_cache = ptr<uint16_t>(dvh);
+      a.union_runs = true;
+      a.req_ids = ptr<int32_t>(dreq);
+      a.pos = ptr<int64_t>(dpos);
+      a.rows = rows;
+      a.n_split = n_split;
+      a.local_heads = lh;
+      a.kv_heads = kv;
+      a.block_tokens = block_tokens;
+      a.block_tables = ptr<int32_t>(dtbl);
+      a.blocks_per_request = blocks_per_request;
+      a.window = c.window;
+      a.scale = scale;
+      a.m_ws = mptr<float>(m[1]);
+      a.l_ws = mptr<float>(l[1]);
+      a.c_ws = mptr<float>(cc[1]);
+      dgpp::sink_attn_partial_rows(QK, a, st);
+      for (int i = 0; i < 2; ++i)
+        dgpp::sink_attn_combine(ptr<float>(m[i]), ptr<float>(l[i]), ptr<float>(cc[i]), rows, n_split, lh, mptr<uint16_t>(out[i]), st);
+      DGPP_CUDA_OK(cudaStreamSynchronize(st));
+      const std::string tag = std::string(c.name) + ", n_split " + std::to_string(n_split);
+      const auto m1 = down<uint32_t>(m[1], part), l1 = down<uint32_t>(l[1], part), c1 = down<uint32_t>(cc[1], part * D);
+      for (size_t i = 0; i < part; ++i)
+        require(m1[i] != 0x33333333u && l1[i] != 0x33333333u, tag + ": a partial's maximum or sum was not written");
+      for (size_t i = 0; i < part * D; ++i) require(c1[i] != 0x33333333u, tag + ": a partial's values were not written");
+      const auto o0 = down<uint16_t>(out[0], static_cast<size_t>(rows) * ow), o1 = down<uint16_t>(out[1], static_cast<size_t>(rows) * ow);
+      std::vector<float> f0(o0.size()), f1(o0.size());
+      double rms = 0;
+      for (size_t i = 0; i < o0.size(); ++i) {
+        f0[i] = dgpp::bf16_bits_to_float(o0[i]);
+        f1[i] = dgpp::bf16_bits_to_float(o1[i]);
+        rms += static_cast<double>(f0[i]) * f0[i];
+        same_bits += o0[i] == o1[i];
+      }
+      rms = std::sqrt(rms / static_cast<double>(o0.size()));
+      for (int r = 0; r < rows; ++r) {
+        if (c.pos[static_cast<size_t>(r)] < 0) {
+          for (int i = 0; i < ow; ++i) require(o1[static_cast<size_t>(r) * ow + i] == 0, tag + ": a padding row's output is zero");
+          continue;
+        }
+        const Stats sres = compare_abs_rel(f1.data() + static_cast<size_t>(r) * ow, f0.data() + static_cast<size_t>(r) * ow, ow,
+                                           2 * std::pow(2.0, -7.0), 0.005 * rms);
+        worst = std::max(worst, sres.l2_rel);
+        require_bf16("union runs, " + tag + ", row " + std::to_string(r), sres, 1e-2, 0.05);
+      }
+      outputs += static_cast<long>(o0.size());
+    }
+  }
+  std::printf("[ .. ] union runs: %ld outputs, %.2f %% bitwise the per-row kernel's, worst row l2_rel %.3g\n", outputs,
+              100.0 * static_cast<double>(same_bits) / static_cast<double>(outputs), worst);
 }
 
 DGPP_TEST(flint_window_513_sees_exactly_the_row_and_the_512_before_it) {
