@@ -26,7 +26,7 @@
 #include "kernels/bf16_gemv.hpp"
 #include "kernels/device_copy.hpp"
 #include "kernels/gemv_wide.hpp"
-#include "kernels/glm_moe_launch.hpp"
+#include "kernels/moe_launch.hpp"
 #include "kernels/inkling2.hpp"
 #include "kernels/minimax.hpp"
 #include "kernels/mma_gemv.hpp"

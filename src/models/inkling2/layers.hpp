@@ -12,7 +12,7 @@
 
 #include "common/paged_attention_rows.hpp"
 #include "kernels/gemm.hpp"
-#include "kernels/glm_moe_launch.hpp"
+#include "kernels/moe_launch.hpp"
 #include "models/glm/moe.hpp"
 #include "models/inkling2/config.hpp"
 #include "models/inkling2/loader.hpp"

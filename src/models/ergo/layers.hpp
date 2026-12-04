@@ -27,7 +27,7 @@
 #include <cuda_runtime.h>
 
 #include "common/paged_attention_rows.hpp"
-#include "kernels/glm_moe_launch.hpp"
+#include "kernels/moe_launch.hpp"
 #include "kernels/l2_prefetch.hpp"
 #include "models/ergo/config.hpp"
 #include "models/ergo/loader.hpp"

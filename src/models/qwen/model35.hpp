@@ -33,7 +33,7 @@
 #include "kernels/bf12_companions.hpp"
 #include "kernels/draft_head.hpp"
 #include "kernels/gemm.hpp"
-#include "kernels/glm_moe_launch.hpp"
+#include "kernels/moe_launch.hpp"
 #include "kernels/spec_step.hpp"
 #include "loaders/resident_stream.hpp"
 #include "models/quant_matrix.hpp"

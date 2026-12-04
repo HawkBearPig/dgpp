@@ -27,7 +27,7 @@
 
 #include <cuda_runtime.h>
 
-#include "kernels/glm_moe_launch.hpp"
+#include "kernels/moe_launch.hpp"
 
 namespace dgpp {
 

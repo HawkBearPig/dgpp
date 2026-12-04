@@ -24,7 +24,7 @@
 #include "common/test.hpp"
 #include "kda_test_helpers.hpp"
 #include "kernels/gemm.hpp"
-#include "kernels/glm_moe_launch.hpp"
+#include "kernels/moe_launch.hpp"
 #include "kernels/qwen_moe.hpp"
 #include "kernels/scale_gemm.hpp"
 #include "loaders/fp8_quant.hpp"

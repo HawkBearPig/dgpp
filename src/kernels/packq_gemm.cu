@@ -971,7 +971,7 @@ __global__ __launch_bounds__(kWarps * 32, kWideMinBlocks) void packq_gemm_wide_k
   c.row0 = 0;
   c.m0 = (blockIdx.x / n_tiles) * kWideM;
   if constexpr (Grouped) {
-    // The compact tile list (glm_moe_launch.hpp): a 1-D grid over the real
+    // The compact tile list (moe_launch.hpp): a 1-D grid over the real
     // tiles, block b at tile b / n_tiles; without it, blockIdx.y is the
     // segment and the grid spans the longest segment's m-tiles.
     int seg_index = blockIdx.y;

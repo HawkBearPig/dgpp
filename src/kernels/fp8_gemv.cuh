@@ -220,7 +220,7 @@ __device__ __forceinline__ void row_dots_pair(
 
 // The output policy of one dot: bf16 (the activation dtype — one rounding
 // here) or raw fp32 (the MoE down projection's partials, which the fp32
-// accumulation chain consumes unrounded; see glm_moe.cu).
+// accumulation chain consumes unrounded; see moe.cu).
 __device__ __forceinline__ void store_dot(uint16_t* out, float v) {
   *out = float_to_bf16_bits(v);
 }

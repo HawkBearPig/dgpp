@@ -16,7 +16,7 @@
 #include "engine/verify_schedule.hpp"
 #include "kernels/dflash2.hpp"
 #include "kernels/dsv41_dspark.hpp"
-#include "kernels/glm_moe_launch.hpp"
+#include "kernels/moe_launch.hpp"
 #include "kernels/sink_attn.hpp"
 #include "minimax_fixture.hpp"
 #include "models/minimax/dspark.hpp"

@@ -30,7 +30,7 @@
 #include "kernels/moe_w4a4.hpp"
 #include "kernels/fp8_gemm.hpp"
 #include "kernels/gemm.hpp"
-#include "kernels/glm_moe_launch.hpp"
+#include "kernels/moe_launch.hpp"
 #include "kernels/kernels.hpp"
 #include "kernels/mma_gemv.hpp"
 #include "kernels/qwen_mtp.hpp"

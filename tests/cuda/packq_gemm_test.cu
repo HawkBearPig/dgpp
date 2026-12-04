@@ -202,7 +202,7 @@ DGPP_TEST(packq_gemm_grouped_maps_padding_and_graph) {
     DGPP_CUDA_OK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
     for (int repeat = 0; repeat < 2; ++repeat) DGPP_CUDA_OK(cudaGraphLaunch(exec, stream));
     dgpp::launch_packq_gemm_f32(gathered.p, k, w.view(), ref.p, total, n, k, stream);
-    // The compact tile list (glm_moe_launch.hpp): the same tiles from a 1-D
+    // The compact tile list (moe_launch.hpp): the same tiles from a 1-D
     // grid, bitwise the segment-major launch; its entries as the host
     // expects them (one 64-row tile per started 64 rows, segment order).
     const int tile_cap = dgpp::moe_tile_list_capacity(ns, total, dgpp::kPackqGemmWideRows);

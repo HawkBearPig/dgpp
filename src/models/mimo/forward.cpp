@@ -14,7 +14,7 @@
 #include "kernels/device_copy.hpp"
 #include "kernels/add_rmsnorm.hpp"
 #include "kernels/bf12_companions.hpp"
-#include "kernels/glm_moe_launch.hpp"
+#include "kernels/moe_launch.hpp"
 #include "kernels/glm_norm.hpp"
 #include "kernels/kernels.hpp"
 #include "kernels/mimo_attn.hpp"

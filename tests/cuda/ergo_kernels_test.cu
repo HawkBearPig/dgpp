@@ -34,7 +34,7 @@
 #include "kernels/latent_format.hpp"
 #include "kernels/exl3_gemv.hpp"
 #include "kernels/exl3_moe_rows.hpp"
-#include "kernels/glm_moe_launch.hpp"
+#include "kernels/moe_launch.hpp"
 #include "models/exl3_matrix.hpp"
 #include "models/glm/moe.hpp"
 #include "scale_gemm_test_helpers.hpp"

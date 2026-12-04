@@ -9,7 +9,7 @@
 #include "kernels/dory_attn.hpp"
 #include "kernels/dory_norm.hpp"
 #include "kernels/fp4_gemv.hpp"
-#include "kernels/glm_moe_launch.hpp"
+#include "kernels/moe_launch.hpp"
 #include "models/dory/reference.hpp"
 
 namespace dgpp {

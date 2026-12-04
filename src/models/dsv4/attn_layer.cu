@@ -10,7 +10,7 @@
 #include "kernels/csa2.hpp"
 #include "kernels/dense_mma_bf16w.hpp"
 #include "kernels/dsa.hpp"
-#include "kernels/glm_moe_launch.hpp"
+#include "kernels/moe_launch.hpp"
 #include "kernels/mma_gemv.hpp"
 #include "kernels/scale_gemm.hpp"
 

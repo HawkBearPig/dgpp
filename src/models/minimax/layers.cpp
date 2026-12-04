@@ -5,7 +5,7 @@
 #include <stdexcept>
 
 #include "common/cuda_check.hpp"
-#include "kernels/glm_moe_launch.hpp"
+#include "kernels/moe_launch.hpp"
 #include "kernels/glm_norm.hpp"
 #include "kernels/minimax.hpp"
 #include "kernels/minimax_native_attention.hpp"

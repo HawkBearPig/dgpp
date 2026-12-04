@@ -30,7 +30,7 @@
 #include "common/dtypes.hpp"
 #include "common/test.hpp"
 #include "kernels/fp4_gemv.hpp"
-#include "kernels/glm_moe_launch.hpp"
+#include "kernels/moe_launch.hpp"
 #include "kernels/latent_format.hpp"
 #include "kernels/hadamard32.hpp"
 #include "kernels/packq_gemv.hpp"

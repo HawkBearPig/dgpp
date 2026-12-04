@@ -6,7 +6,7 @@
 //
 // in 64-row m-tiles against 128-row n-tiles, the weights and activations
 // staged through cp.async rings and read by ldmatrix / packed loads into
-// mma.sync m16n8k16 — the fp8 ldmatrix kernel's shape (glm_moe.cu,
+// mma.sync m16n8k16 — the fp8 ldmatrix kernel's shape (moe.cu,
 // moe_grouped_mma_fp8_ldm_kernel) without its dequant. An output element's
 // chain is the mma's over the k16 slices in ascending k, whatever rows share
 // the launch: a prefill chunk's rows are bitwise the rows of any other

@@ -11,7 +11,7 @@
 #include "kernels/bf12_gemv.cuh"
 #include "kernels/bf16_gemv.cuh"
 #include "kernels/gemv_common.cuh"
-#include "kernels/glm_moe_launch.hpp"
+#include "kernels/moe_launch.hpp"
 #include "kernels/pdl.cuh"
 
 namespace dgpp {

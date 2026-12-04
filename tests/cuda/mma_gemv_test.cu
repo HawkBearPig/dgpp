@@ -24,7 +24,7 @@
 #include "kernels/dense_mma_bf16w.hpp"
 #include "kernels/fp8_dequant.hpp"
 #include "kernels/gemm.hpp"
-#include "kernels/glm_moe_launch.hpp"
+#include "kernels/moe_launch.hpp"
 #include "kernels/mma_gemv.hpp"
 #include "kernels/scale_gemm.hpp"
 

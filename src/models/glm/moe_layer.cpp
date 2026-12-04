@@ -12,7 +12,7 @@
 #include "common/dtypes.hpp"
 #include "common/log.hpp"
 #include "kernels/act_quant.hpp"
-#include "kernels/glm_moe_launch.hpp"
+#include "kernels/moe_launch.hpp"
 #include "kernels/mma_gemv.hpp"
 #include "kernels/exl3_gemv.hpp"
 #include "kernels/hadamard32.hpp"

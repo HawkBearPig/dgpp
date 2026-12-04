@@ -1,4 +1,4 @@
-#include "kernels/glm_moe_launch.hpp"
+#include "kernels/moe_launch.hpp"
 #include "kernels/pdl.cuh"
 
 #include <algorithm>
@@ -502,7 +502,7 @@ __global__ void moe_slot_order_kernel(const int32_t* __restrict__ ids,
   }
   __syncthreads();
   // The long runs' 64-row groups as a launch list after the run lengths
-  // (glm_moe_launch.hpp): position | rows << 16, -1 past the last entry.
+  // (moe_launch.hpp): position | rows << 16, -1 past the last entry.
   if (s < slots) {
     int base = 0;
     for (int o = 0; o < s; ++o) base += groups[o];
@@ -958,8 +958,7 @@ void launch_moe_router(const uint16_t* hidden, const uint16_t* gate,
                        const float* bias, int32_t* ids, float* weights,
                        float* scores, float* biased, const MoeConfig& cfg,
                        int tokens, cudaStream_t stream, int* counters,
-                       bool allow_tiled, const float* lora_z,
-                        const float* lora_b, int lora_rank, float lora_scale) {
+                       bool allow_tiled) {
   MoeConfig::validate_config(cfg);
   if (tokens <= 0) return;
   const bool softmax = cfg.router_mode == MoeRouterMode::SoftmaxTopk;
@@ -1056,7 +1055,7 @@ void launch_moe_gather_rows(const uint16_t* src, const int32_t* rows,
 namespace {
 
 
-// The prefill's grouped GEMV: see glm_moe_launch.hpp. Every
+// The prefill's grouped GEMV: see moe_launch.hpp. Every
 // thread reaches every __syncthreads — the per-warp row bound is checked
 // around block_rows instead of inside it (block_rows' own early return
 // would strand a warp before the next group's barrier).
@@ -1642,7 +1641,7 @@ void launch_moe_grouped_gemv_f32(const uint16_t* act, size_t act_stride,
 }
 
 namespace {
-// The compact tile list (glm_moe_launch.hpp): one block scans the
+// The compact tile list (moe_launch.hpp): one block scans the
 // segments' tile counts and writes every segment's tiles at its offset.
 __global__ void moe_tile_list_kernel(const MoeSegment* __restrict__ segs, int n_segs,
                                      int tile_rows, MoeTile* __restrict__ tiles,

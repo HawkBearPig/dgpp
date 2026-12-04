@@ -27,7 +27,7 @@
 #include "common/cuda_check.hpp"
 #include "kernels/bf12_companions.hpp"
 #include "kernels/gemm.hpp"
-#include "kernels/glm_moe_launch.hpp"
+#include "kernels/moe_launch.hpp"
 #include "kernels/add_rmsnorm.hpp"
 #include "kernels/glm_norm.hpp"
 #include "kernels/mimo_attn.hpp"

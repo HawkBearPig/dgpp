@@ -17,7 +17,7 @@
 
 #include "common/cuda_check.hpp"
 #include "kernels/fp4_gemv.hpp"
-#include "kernels/glm_moe_launch.hpp"
+#include "kernels/moe_launch.hpp"
 #include "kernels/latent_format.hpp"
 #include "loaders/safetensors.hpp"
 #include "models/quant_matrix.hpp"

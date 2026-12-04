@@ -9,7 +9,7 @@
 #include <vector>
 
 #include "common/cuda_check.hpp"
-#include "kernels/glm_moe_launch.hpp"
+#include "kernels/moe_launch.hpp"
 #include "kernels/mimo_attn.hpp"
 #include "kernels/qsa.hpp"
 #include "kernels/scale_gemm.hpp"

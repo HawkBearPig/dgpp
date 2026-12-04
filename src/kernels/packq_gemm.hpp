@@ -8,7 +8,7 @@
 // step as under the f16-per-128 format. The activation rotation that
 // checkpoint needs is the caller's (models/glm/moe_layer.cpp rotates the
 // routed rows it feeds these launchers).
-#include "kernels/glm_moe_launch.hpp"
+#include "kernels/moe_launch.hpp"
 #include "models/quant_matrix.hpp"
 
 namespace dgpp {

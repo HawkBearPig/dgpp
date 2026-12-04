@@ -11,7 +11,7 @@
 #include "engine/graph_batch_mapping.hpp"
 #include "kernels/dsa.hpp"
 #include "kernels/glm_mhc_launch.hpp"
-#include "kernels/glm_moe_launch.hpp"
+#include "kernels/moe_launch.hpp"
 #include "kernels/kernels.hpp"
 #include "kernels/glm_norm.hpp"
 #include "kernels/spec_step.hpp"

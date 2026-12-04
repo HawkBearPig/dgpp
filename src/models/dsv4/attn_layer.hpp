@@ -28,7 +28,7 @@
 
 #include "kernels/dsv4_attn.hpp"
 #include "kernels/gemm.hpp"
-#include "kernels/glm_moe_launch.hpp"
+#include "kernels/moe_launch.hpp"
 #include "kernels/l2_prefetch.hpp"
 #include "models/dsv4/compressor.hpp"
 #include "models/dsv4/state.hpp"

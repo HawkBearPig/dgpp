@@ -17,7 +17,7 @@
 #include "kernels/fp8w_gemm.hpp"
 #include "kernels/fp8_gemm.hpp"
 #include "kernels/gemm.hpp"
-#include "kernels/glm_moe_launch.hpp"
+#include "kernels/moe_launch.hpp"
 
 int main(int argc, char** argv) {
   const int m = argc > 1 ? std::atoi(argv[1]) : 4096;
