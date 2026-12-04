@@ -3,7 +3,7 @@
 The history by milestone. `PLAN.md` has the milestones' exit gates;
 project procedures and design guidance live in `docs/`.
 
-## Unreleased
+## v0.3.1 — 2026-12-04
 
 - **Ergo decodes faster at a long context.** A pass carries several rows
   of a request, the one it emits and the drafts it verifies, and they read

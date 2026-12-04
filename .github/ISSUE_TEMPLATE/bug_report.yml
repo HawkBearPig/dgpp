@@ -22,7 +22,7 @@ body:
     attributes:
       label: Server version
       description: The output of `dgpp-serve --version`, or the source revision and whether the tree was clean.
-      placeholder: 0.3.0+g0123456789ab
+      placeholder: 0.3.1+g0123456789ab
     validations:
       required: true
   - type: input
