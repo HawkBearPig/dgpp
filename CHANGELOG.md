@@ -56,6 +56,14 @@ project procedures and design guidance live in `docs/`.
   `tests/cuda/ergo_draft_test.cpp` holds one draft as a bf16 checkpoint, a
   pack and a pack with its own head and compares their proposals at one
   and two ranks.
+- **The per-request schedule records its whole graph set at start-up.**
+  With `engine.mtp_schedule_per_request` a batch family's one-depth graphs
+  were left to the first step that needed one (a step that also prefills),
+  so a rank took up to 0.5 GiB while serving that its memory plan did not
+  list. The warm-up now records them beside the graphs of the row totals
+  and the plan counts them: 122 graphs for Ergo at four slots, 3.36 GiB a
+  rank measured against 3.39 planned (the per-request variants at 27.5 MiB,
+  the others at 29.5).
 - **`dgpp-serve` gives Ergo's sampled requests the argmax draft and the
   scheduled verify depth.** `engine.mtp_draft` `auto` read the family's
   default on the bundled draft's branch only, so with a block drafter a

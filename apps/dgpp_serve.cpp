@@ -358,6 +358,9 @@ struct ServeFamily {
   // graphs in the memory plan (scheduled_graph_variants of them). 0: the
   // plan's headroom covers them.
   virtual size_t graph_variant_bytes(bool /*draft*/) const { return 0; }
+  // The same for a per-request variant (engine.mtp_schedule_per_request: a
+  // batch's graph for one total of verify rows), where it differs.
+  virtual size_t graph_shared_rows_variant_bytes(bool draft) const { return graph_variant_bytes(draft); }
   // The bus's latency slot: the family's widest recorded decode fold
   // (`decode_rows` bf16 rows of its boundary width).
   virtual size_t lat_slot_bytes(int decode_rows) const = 0;
@@ -1203,10 +1206,16 @@ struct ErgoFamily final : ServeFamily {
   // nodes, 29.3 tokens/s against 39.5 at one request and 34.9 against 53.2
   // at four, where plain decode gives 25.4 and 46.4.
   bool greedy_draft_default() const override { return true; }
-  // A pass is about 2,000 kernel nodes with the draft's block: 136 variants
-  // held 3.70 GiB at a four-slot warm-up and 112 held 3.11 GiB. A plain
-  // pass's graph held 10.5 MiB.
-  size_t graph_variant_bytes(bool draft) const override { return (draft ? size_t{29} : size_t{11}) << 20; }
+  // A pass is about 2,000 kernel nodes with the draft's block. Measured as
+  // the memory a warm-up took on a node with room to spare, less the
+  // driver's page records: 56 variants of the one-depth schedule held 1,647
+  // MiB (29.4 MiB each), and 104 of the per-request schedule 2,910 MiB,
+  // which puts its 66 shared-rows variants at 27.2 MiB each. A plain pass's
+  // graph held 10.5 MiB.
+  size_t graph_variant_bytes(bool draft) const override { return draft ? size_t{59} << 19 : size_t{11} << 20; }
+  size_t graph_shared_rows_variant_bytes(bool draft) const override {
+    return draft ? size_t{55} << 19 : size_t{11} << 20;
+  }
   int64_t vocab_size() const override { return cfg.vocab_size; }
   const std::vector<int64_t>& eos_token_ids() const override { return cfg.eos_token_ids; }
   int64_t position_limit() const override { return cfg.max_position_embeddings; }
@@ -4138,9 +4147,11 @@ int main(int argc, char** argv) {
         options = std::max(1, mtp_schedule_options > 0 ? std::min({span, fit, mtp_schedule_options})
                                                         : std::min(span, fit));
       }
+      int shared_rows = 0;
       const int variants = dgpp::scheduled_graph_variants(max_concurrency, depth, decode_rows, options,
-                                                          mtp_schedule && mtp_schedule_per_request);
-      graph_bytes = static_cast<size_t>(variants) * family->graph_variant_bytes(!dflash_dir.empty());
+                                                          mtp_schedule && mtp_schedule_per_request, &shared_rows);
+      graph_bytes = static_cast<size_t>(variants - shared_rows) * family->graph_variant_bytes(!dflash_dir.empty()) +
+                    static_cast<size_t>(shared_rows) * family->graph_shared_rows_variant_bytes(!dflash_dir.empty());
       DGPP_LOG_INFO("rank {}: the decode graphs in the memory plan's engine item: {} variants, {}", rank, variants,
                     gib(static_cast<double>(graph_bytes)));
     }

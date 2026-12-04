@@ -227,13 +227,17 @@ inline std::vector<int> verify_rows_totals(int requests, int depth, int max_rows
 
 // The graph variants a scheduled block drafter's engine records at warm-up,
 // for the memory plan: two (parities) for each slot and each batch family at
-// the full block, for each slot at every reduced depth option, and for each
-// family at every reduced option or, by request, at every total of verify
-// rows. The families are those of an engine whose slots' whole blocks fit
+// the full block, for each slot at every reduced depth option, for each
+// family at every reduced option and, by request, also at every total of
+// verify rows. The families are those of an engine whose slots' whole blocks fit
 // its decode rows: 2, 3, 4, 6, 8 and 12 slots under the batch's width, and
 // that width. `options`: the scheduled depth options, the full block among
 // them (1: no schedule).
-inline int scheduled_graph_variants(int slots, int depth, int max_rows, int options, bool per_request) {
+// `shared_rows` (optional): how many of them are the per-request variants,
+// a family's graph for one total of verify rows shared out by request. They
+// hold less than the others (the memory plan sizes the two kinds apart).
+inline int scheduled_graph_variants(int slots, int depth, int max_rows, int options, bool per_request,
+                                    int* shared_rows = nullptr) {
   const int rows_per_request = 1 + depth;
   const int batch_slots = std::min(slots, max_rows / std::max(1, rows_per_request));
   std::vector<int> families;
@@ -244,9 +248,13 @@ inline int scheduled_graph_variants(int slots, int depth, int max_rows, int opti
   }
   const int reduced = std::max(0, options - 1);
   int variants = 2 * slots * (1 + reduced) + 2 * static_cast<int>(families.size());
-  for (const int k : families)
-    variants += 2 * (per_request ? static_cast<int>(verify_rows_totals(k, depth, max_rows).size()) : reduced);
-  return variants;
+  int shared = 0;
+  for (const int k : families) {
+    variants += 2 * reduced;
+    if (per_request) shared += 2 * static_cast<int>(verify_rows_totals(k, depth, max_rows).size());
+  }
+  if (shared_rows) *shared_rows = shared;
+  return variants + shared;
 }
 
 // The depth options a scheduled step chooses among, in the order the engine

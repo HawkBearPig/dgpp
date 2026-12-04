@@ -1347,10 +1347,12 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
             const int cap = families_[f].max_rows;  // > 0: no full-block variant, the options that fit
             if (cap > 0 && !family_usable(f)) continue;
             if (cap == 0) ensure_batch_graph(static_cast<int>(f));
-            // (With the per-request depths on, a family that has their
-            // graphs replays a one-depth reduced variant only when a whole
-            // block does not fit its totals: those are captured on first use.)
-            if (schedule_ && spec_enabled() && !(sched_rows_ && !families_[f].rows_totals.empty()))
+            // (With the per-request depths on, a family still replays a
+            // one-depth reduced variant for a step that also prefills or
+            // whose totals cut a whole block. The warm-up records those
+            // beside the graphs of its totals, so the whole set is held from
+            // the start and nothing is recorded while serving.)
+            if (schedule_ && spec_enabled())
               for (size_t di = 0; di + 1 < depth_options_.size(); ++di)
                 if (cap == 0 || 1 + depth_options_[di] <= cap)
                   ensure_sched_batch_graph(static_cast<int>(f), static_cast<int>(di));
