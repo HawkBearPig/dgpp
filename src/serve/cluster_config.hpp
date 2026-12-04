@@ -350,6 +350,7 @@ struct ClusterConfig {
     // takes one depth for the batch. Block drafters scheduled from depth 0,
     // in a family whose pass may hold different rows a request.
     bool mtp_schedule_per_request = false;
+    bool mtp_schedule_best_option = false;
     // A sampled request's acceptance per position as a fraction of the
     // confidence head's, when its drafts are the draft's argmax
     // (mtp_draft greedy); 0: sampled requests verify the whole block.

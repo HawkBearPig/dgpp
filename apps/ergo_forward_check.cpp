@@ -33,6 +33,8 @@
 //                                           follows the draft's confidence (engine.mtp_schedule)
 //                      [--schedule-row-ms X] [--schedule-base-ms X] [--schedule-lambda X]
 //                      [--schedule-min-depth N] [--schedule-fixed]  its constants
+//                      [--schedule-best-option]  engine.mtp_schedule_best_option: between the recorded
+//                                           depths, the one of the largest expected gain
 //                      [--schedule-per-request]  engine.mtp_schedule_per_request: a batch verifies
 //                                           each request's own depth
 //                      [--sampling-picker] [--temperature X]  with --graph-steps: the engine on the
@@ -161,6 +163,7 @@ int main(int argc, char** argv) {
   int fold_iters = 2000, lanes = 0;
   bool fold_eager = false;  // the fold bench on the host-driven reducer (a short prefill's folds)
   bool schedule_per_request = false;  // engine.mtp_schedule_per_request
+  bool schedule_best_option = false;  // engine.mtp_schedule_best_option
   bool sampling_picker = false;       // the graph engine on the sampling picker, as dgpp-serve builds it
   bool warm_captures = false;         // record every graph variant before the first request, as dgpp-serve does
   int schedule_options = 0;           // engine.mtp_schedule_options (0: every depth the bus's variants hold)
@@ -254,6 +257,7 @@ int main(int argc, char** argv) {
         }
       }
       else if (a == "--schedule-per-request") schedule_per_request = true;
+      else if (a == "--schedule-best-option") schedule_best_option = true;
       else if (a == "--sampling-picker") sampling_picker = true;
       else if (a == "--warm-captures") warm_captures = true;
       else if (a == "--schedule-options") schedule_options = std::stoi(next(i));
@@ -488,6 +492,7 @@ int main(int argc, char** argv) {
         eng.configure_verify_schedule(true, schedule_row_ms, lambda, schedule_min_depth, schedule_base_ms,
                                       schedule_adapt, schedule_options);
         if (schedule_per_request) eng.configure_schedule_per_request(true);
+        eng.set_schedule_best_option(schedule_best_option);
       }
       // The draft trace: what the schedule saw and chose for each request of
       // the pass being issued, printed beside what the pass committed.

@@ -389,6 +389,41 @@ DGPP_TEST(verify_schedule_rows_by_request_respect_totals_and_drafts) {
     }
 }
 
+// Between the recorded depths the engine may take the one of the largest
+// expected gain. With options 0, 2, 5, 7 and a threshold of 0.3:
+DGPP_TEST(verify_schedule_best_option_weighs_the_two_recorded_depths_around_the_wanted_one) {
+  const std::vector<int> depths = {0, 2, 5, 7};
+  const float row_ms = 10.0f, lam = 0.03f;  // threshold 0.3
+  const auto best = [&](const std::vector<float>& c, int available = 7) {
+    const float* p = c.data();
+    return dgpp::scheduled_verify_best_option(&p, 1, 7, row_ms, lam, nullptr, depths, 0, available);
+  };
+  // Survivals 0.9, 0.81, 0.73, 0.07, ...: three drafts are wanted. Depth 2
+  // gains 1.11, depth 5 gains 1.61 - 2 x 0.3 - ... = 1.03: the shallower wins.
+  const std::vector<float> three = {logit(0.9), logit(0.9), logit(0.9), logit(0.1), logit(0.1), logit(0.1), logit(0.1)};
+  require(dgpp::scheduled_verify_depth(three.data(), 7, row_ms, lam) == 3, "the rule wants three drafts");
+  require(dgpp::verify_depth_option(depths, 0, 0, 3, 7) == 2, "the covering option is five drafts");
+  require(best(three) == 1, "two drafts gain more than five when the fourth and fifth do not pay");
+  // Survivals 0.95, 0.90, 0.86, 0.81, 0.24, ...: four are wanted and the
+  // fifth nearly pays: five drafts gain more than two.
+  const std::vector<float> four = {logit(0.95), logit(0.95), logit(0.95), logit(0.95), logit(0.3), logit(0.3), logit(0.3)};
+  require(dgpp::scheduled_verify_depth(four.data(), 7, row_ms, lam) == 4, "the rule wants four drafts");
+  require(best(four) == 2, "five drafts gain more than two when the third and fourth pay well");
+  // Nothing pays: no drafts. Everything pays: the whole block.
+  require(best(std::vector<float>(7, logit(0.05))) == 0, "no draft worth its row: verify none");
+  require(best(std::vector<float>(7, logit(0.99))) == 3, "every draft pays: the whole block");
+  // A slot holding five drafts cannot take the seven-draft option.
+  require(best(std::vector<float>(7, logit(0.99)), 5) == 2, "no option deeper than the drafts available");
+  // Two slots: the batch's one depth on the mean survival.
+  const std::vector<float> sure(7, logit(0.99)), poor(7, logit(0.05));
+  const float* two[2] = {sure.data(), poor.data()};
+  require(dgpp::scheduled_verify_best_option(two, 2, 7, row_ms, lam, nullptr, depths, 0, 7) == 3,
+          "a mean survival near one half still pays at a threshold of 0.3");
+  const float lam_high = 0.06f;  // threshold 0.6
+  require(dgpp::scheduled_verify_best_option(two, 2, 7, row_ms, lam_high, nullptr, depths, 0, 7) == 0,
+          "and does not at 0.6");
+}
+
 DGPP_TEST(verify_schedule_degenerate_block) {
   const float lam = dgpp::verify_reservation_lambda(20.0f, 9.0f);
   require(dgpp::scheduled_verify_depth(nullptr, 0, 9.0f, lam) == 0,

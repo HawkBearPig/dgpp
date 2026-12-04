@@ -113,6 +113,48 @@ inline double verify_lambda_update(double lambda, int committed, int rows, float
   return lambda + alpha * (sample - lambda);
 }
 
+// The policy option of the largest expected gain (engine.mtp_schedule_best_option).
+// An engine records a graph for a few depths only, and the depth the rule
+// above wants often lies between two of them. Verifying the first d drafts
+// yields the sum of their prefix survivals and costs d rows, so against
+// verifying none an option of depth d gains sum_{i <= d} (S_i - threshold).
+// The survivals fall with i, so the gain rises up to the wanted depth and
+// falls after it: the best option is one of the two around it. Taking the
+// deeper one always (verify_depth_option) pays for rows the rule had judged
+// not worth their time. A tie keeps the shallower. `slots` > 1: the batch's
+// one depth on the mean survival, as scheduled_verify_depth_batch. Options
+// deeper than `available` do not count. -1: no policy option fits (the
+// caller takes verify_depth_option's).
+inline int scheduled_verify_best_option(const float* const* conf_logit, int slots, int block, float row_ms,
+                                        float lambda_tok_per_ms, const double* accept_scale,
+                                        const std::vector<int>& depths, int first_policy, int available) {
+  if (block <= 0 || slots <= 0) return -1;
+  const double threshold = static_cast<double>(lambda_tok_per_ms) * row_ms;
+  std::vector<double> survival(static_cast<size_t>(slots), 1.0);
+  int best = -1;
+  double best_gain = 0.0, gain = 0.0;
+  int option = first_policy, done = 0;
+  const int count = static_cast<int>(depths.size());
+  for (; option < count && depths[static_cast<size_t>(option)] <= available; ++option) {
+    const int d = std::min(depths[static_cast<size_t>(option)], block);
+    for (; done < d; ++done) {
+      double sum = 0.0;
+      for (int s = 0; s < slots; ++s) {
+        const float c = conf_logit[s][done];
+        survival[static_cast<size_t>(s)] *=
+            (accept_scale != nullptr ? accept_scale[s] : 1.0) / (1.0 + std::exp(-static_cast<double>(c)));
+        sum += survival[static_cast<size_t>(s)];
+      }
+      gain += sum / slots - threshold;
+    }
+    if (best < 0 || gain > best_gain) {
+      best = option;
+      best_gain = gain;
+    }
+  }
+  return best;
+}
+
 // accept_scale: per slot (null: 1 for every slot), as the scalar rule's.
 inline int scheduled_verify_depth_batch(const float* const* conf_logit, int slots, int block,
                                         float row_ms, float lambda_tok_per_ms,

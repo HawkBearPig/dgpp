@@ -56,6 +56,15 @@ project procedures and design guidance live in `docs/`.
   `tests/cuda/ergo_draft_test.cpp` holds one draft as a bf16 checkpoint, a
   pack and a pack with its own head and compares their proposals at one
   and two ranks.
+- **`engine.mtp_schedule_best_option`: the recorded verify depth of the
+  larger expected gain.** An engine records a graph for a few verify depths
+  and the depth the schedule wants often lies between two of them. A step
+  took the next deeper one, which verifies rows the schedule had judged not
+  worth their time. With the key a step weighs the two around the wanted
+  depth by the drafts' predicted survival against the time of their rows
+  and takes the better. Off by default, on in the Ergo templates: on the
+  3.08 bpw pack at one request 53.6 against 53.2 tokens/s on a code prompt
+  and 34.7 against 33.4 on a chat answer, the same tokens either way.
 - **A template for Ergo's 3.08 bpw pack.**
   `deploy/cluster_ergo_exl3-3.08bpw_w4.example.json` serves
   `HawkBearPig/Ergo-EXL3-3.08bpw` on four Sparks. Its weights take 102.2

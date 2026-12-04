@@ -972,6 +972,11 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
                   variant);
   }
 
+  // engine.mtp_schedule_best_option: between the recorded depths, the one
+  // of the largest expected gain in place of the next deeper one
+  // (verify_schedule.hpp, scheduled_verify_best_option). Throughput only:
+  // a slot commits its greedy prefix at any depth.
+  void set_schedule_best_option(bool on) { sched_best_option_ = on; }
   void set_sampled_schedule_scale(float scale) {
     drain();
     for (const std::array<cudaGraphExec_t, 2>& e : scalar_execs_)
@@ -3104,8 +3109,13 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
       ++sched_full_forced_;
       return depth_option_for(avail, avail);
     }
-    int k = scheduled_verify_depth(conf, avail, sched_row_ms_, lambda_now(),
-                                   sampled_slot(req) ? static_cast<double>(sched_sampled_scale_) : 1.0);
+    const double scale = sampled_slot(req) ? static_cast<double>(sched_sampled_scale_) : 1.0;
+    if (sched_best_option_ && !depth_hook_) {
+      const int best = scheduled_verify_best_option(&conf, 1, avail, sched_row_ms_, lambda_now(), &scale, depth_options_,
+                                                    first_policy_option(), avail);
+      if (best >= 0) return best;
+    }
+    int k = scheduled_verify_depth(conf, avail, sched_row_ms_, lambda_now(), scale);
     if (depth_hook_) k = depth_hook_(req, k, conf, depth_);
     return depth_option_for(std::min(k, avail), avail);
   }
@@ -3134,6 +3144,12 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
     if (whole) {
       ++sched_full_forced_;
       return depth_option_for(avail, avail);
+    }
+    if (sched_best_option_ && !depth_hook_) {
+      const int best = scheduled_verify_best_option(confs.data(), static_cast<int>(confs.size()), avail, sched_row_ms_,
+                                                    lambda_now(), scales.data(), depth_options_, first_policy_option(),
+                                                    avail);
+      if (best >= 0) return best;
     }
     int k = scheduled_verify_depth_batch(confs.data(), static_cast<int>(confs.size()), avail,
                                          sched_row_ms_, lambda_now(), scales.data());
@@ -4458,6 +4474,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
   // The rows left unverified change the pace, never the distribution: the
   // accept test is per row.
   float sched_sampled_scale_ = 0.f;  // set_sampled_schedule_scale (engine.mtp_schedule_sampled_scale)
+  bool sched_best_option_ = false;   // set_schedule_best_option (engine.mtp_schedule_best_option)
   bool sampled_slots_scheduled() const { return sched_sampled_scale_ > 0.f && !proposal_drafts_enabled(); }
   std::vector<int> depth_options_;  // ascending; the last is depth_ (the full block)
   // engine.mtp_schedule_max_live: with the limit on, option 0 is the NARROW

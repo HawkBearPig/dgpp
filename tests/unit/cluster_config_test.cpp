@@ -976,6 +976,10 @@ DGPP_TEST(cluster_config_accepts_seven_draft_block) {
           "the MiniMax schedule must accept a six-draft minimum");
   require(c.engine.mtp_schedule_max_live == 1, "the schedule's live-request limit must survive deployment parsing");
   require(!c.engine.mtp_schedule_per_request, "the per-request verify depth is off unless asked for");
+  require(!c.engine.mtp_schedule_best_option, "the expected-gain choice of depth is off unless asked for");
+  require(dgpp::serve::parse_cluster_config(engine_json(R"({"mtp_schedule":true,"mtp_schedule_best_option":true})"), "best option")
+              .engine.mtp_schedule_best_option,
+          "the expected-gain choice of depth must survive deployment parsing");
   require(dgpp::serve::parse_cluster_config(engine_json(R"({"mtp_schedule":true,"mtp_schedule_per_request":true})"), "by request")
               .engine.mtp_schedule_per_request,
           "the per-request verify depth must survive deployment parsing");

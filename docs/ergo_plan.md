@@ -572,6 +572,13 @@ The draft model runs and is not tuned:
   The schedule values time at its own modeled rate from the two
   one-request constants, so at four requests its threshold sits above the
   break-even of a row.
+* The engine records four verify depths (0, 2, 5 and 7 drafts) and the
+  depth the schedule wants often lies between two of them. The templates
+  take the one of the larger expected gain
+  (`engine.mtp_schedule_best_option`) where the engine otherwise takes the
+  next deeper one. On the 3.08 bpw pack at one request that gives 53.6
+  against 53.2 tokens/s on the code prompt and 34.7 against 33.4 on the
+  chat answer.
 * The schedule takes the confidence head's word and has no feedback from
   what was accepted.
 * With two or four live requests a step's time follows the text: rows that
