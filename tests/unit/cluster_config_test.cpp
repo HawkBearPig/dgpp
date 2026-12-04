@@ -981,9 +981,9 @@ DGPP_TEST(cluster_config_accepts_seven_draft_block) {
           "the per-request verify depth must survive deployment parsing");
   require(dgpp::serve::parse_cluster_config(engine_json(R"({"mtp":true})"), "defaults").engine.mtp_schedule_max_live == 0,
           "the schedule's live-request limit defaults to none");
-  // The plan check's headroom: 1.5 GiB unless the template says otherwise.
-  require(dgpp::serve::parse_cluster_config(engine_json(R"({"mtp":true})"), "defaults").engine.memory_headroom_gib == 1.5,
-          "the memory plan's headroom defaults to 1.5 GiB");
+  // The plan check keeps no reserve unless the template asks for one.
+  require(dgpp::serve::parse_cluster_config(engine_json(R"({"mtp":true})"), "defaults").engine.memory_headroom_gib == 0.0,
+          "the memory plan's reserve defaults to none");
   require(dgpp::serve::parse_cluster_config(engine_json(R"({"memory_headroom_gib":0.5})"), "headroom")
                   .engine.memory_headroom_gib == 0.5,
           "the memory plan's headroom must survive deployment parsing");

@@ -20,7 +20,6 @@
     "mtp_schedule_options": 4,
     "mtp_schedule_per_request": false,
     "prefix_cache_gib": 0.25,
-    "memory_headroom_gib": 0.5,
     "admission": "full",
     "admission_window": 256,
     "sampling_candidates": 128,

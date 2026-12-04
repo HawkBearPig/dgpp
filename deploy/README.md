@@ -112,7 +112,8 @@ to another checkpoint.
 
 The Qwen3.8-27B plan totals include the replicated BF16 vision tower and its
 workspace (about 1.17 GiB per rank), reserved even for text requests. The
-planner adds a separate 4 GiB headroom allowance to these totals.
+start-up check adds the driver's page records to these totals, 1.35 % of
+them.
 
 | Template | Deployment | The shapes it replaced, as knobs |
 |---|---|---|
@@ -151,7 +152,7 @@ planner adds a separate 4 GiB headroom allowance to these totals.
 | [cluster_inkling-2-mini_nvfp4-mxfp8_w2.example.json](cluster_inkling-2-mini_nvfp4-mxfp8_w2.example.json) | the same on two nodes: the heads and every expert's intermediate width halved per rank, 102 KiB of K/V a token a rank, a 786,432-token pool, 2.2 ms a verify row on a 25.7 ms pass | ditto |
 | [cluster_inkling-2-mini_nvfp4-mxfp8_w4.example.json](cluster_inkling-2-mini_nvfp4-mxfp8_w4.example.json) | the same on four nodes: 51 KiB of K/V a token a rank, a 1,572,864-token pool that seats one stream at the model's 1,048,576-token limit beside others, 1.4 ms a verify row on an 18.2 ms pass | ditto |
 | [cluster_inkling-2-mini_nvfp4-mxfp8_w4_guided.example.json](cluster_inkling-2-mini_nvfp4-mxfp8_w4_guided.example.json) | the four-node template with loop guidance (`"loop_guidance": true`): the last six layers run a second time for every token on the first pass's states, and a request's logits move away from that readout's by its `loop_guidance_strength` (0.3 unless the request sends its own, 0 for the model's own output). 57 KiB of K/V a token a rank, a 1,376,256-token pool in the same memory, 1.6 ms a verify row on a 21.1 ms pass | ditto |
-| [cluster_ergo_exl3-3.25bpw_w4.example.json](cluster_ergo_exl3-3.25bpw_w4.example.json) | Amazon Ergo in the 3.25 bpw EXL3 pack (`HawkBearPig/Ergo-EXL3-3.25bpw`) on four Sparks: every projection stays in its trellis form and the kernels decode it as they multiply, the routed experts at 2 to 4 bits and the dense matrices at 6, a 262144-token FP8 K/V pool for the sixteen full-attention layers and a 512-token window per request for the other forty-eight, four request slots, Amazon's DSpark draft as a 4-bit EXL3 pack with its own English and code output head (`dflash_model`) under the scheduled verify depth, one depth a batch | text in other scripts: `"dflash_model": "HawkBearPig/Ergo-dspark-EXL3-4bit"`, the same draft through Ergo's whole head. Either pack has to be in the Hugging Face cache of every node. The template fills a node (`"memory_headroom_gib": 0.5`, about 1 GiB free while it serves), so a build or another model on a node needs a smaller `kv_capacity`. A verify depth for each request: `"mtp_schedule_per_request": true` with `"kv_capacity": 131072` |
+| [cluster_ergo_exl3-3.25bpw_w4.example.json](cluster_ergo_exl3-3.25bpw_w4.example.json) | Amazon Ergo in the 3.25 bpw EXL3 pack (`HawkBearPig/Ergo-EXL3-3.25bpw`) on four Sparks: every projection stays in its trellis form and the kernels decode it as they multiply, the routed experts at 2 to 4 bits and the dense matrices at 6, a 262144-token FP8 K/V pool for the sixteen full-attention layers and a 512-token window per request for the other forty-eight, four request slots, Amazon's DSpark draft as a 4-bit EXL3 pack with its own English and code output head (`dflash_model`) under the scheduled verify depth, one depth a batch | text in other scripts: `"dflash_model": "HawkBearPig/Ergo-dspark-EXL3-4bit"`, the same draft through Ergo's whole head. Either pack has to be in the Hugging Face cache of every node. The template fills a node (about 1 GiB available while it serves), so a build or another model on a node needs a smaller `kv_capacity`. A verify depth for each request: `"mtp_schedule_per_request": true` with `"kv_capacity": 131072` |
 | [cluster_mimo-v2.6-flash_mxfp4-fp8_w2.example.json](cluster_mimo-v2.6-flash_mxfp4-fp8_w2.example.json) | the same on two nodes: MTP depth 1, the K/V cache in the fp8 row form (`"kv_dtype": "fp8"`: 58 KiB per token per rank against 109 in bf16), 256K context (97.5 GiB of the 121.6 GiB per rank), four request slots | T=1: `--no-mtp` |
 | [cluster_deepseek-v4.1-flash_mxfp4-fp8_w4.example.json](cluster_deepseek-v4.1-flash_mxfp4-fp8_w4.example.json) | DeepSeek-V4.1-Flash as shipped on four nodes: six request slots at DSpark depth 4 (30 decode rows in one batched replay, the family's 32-row cap) with the confidence-scheduled verify depth (λ 0.045), the bounded prefill, the full 1M-token context (91.6 GiB planned a rank; 128K until 2026-10-17, its benchmark rows measure the same at both) — the six-stream shape; single and dual streams measure the same as the two-slot shapes did | the two-slot depth-5 shape: `--max-concurrency 2 --mtp-depth 5`; the two-slot depth-4 shape: `--max-concurrency 2`; T=1 at four slots: `--no-mtp --max-concurrency 4` |
 | [cluster_deepseek-v4.1-flash-1017_mxfp4-fp8_w4.example.json](cluster_deepseek-v4.1-flash-1017_mxfp4-fp8_w4.example.json) | DeepSeek-V4.1-Flash-1017 as shipped on four nodes — the V4.1-Flash template's shape (six request slots at DSpark depth 4 with the confidence-scheduled verify depth, the bounded prefill, the full 1M-token context) with the indexer budget carried as a key at the checkpoint's value (`engine.index_topk`: 512 entries per query out of the 2048 × 8 candidate pool). A wider budget shows every query on a compressing layer more of its context, the lever against the sparse attention's misses on long inputs; 2048 was measured against 512 on the same binary on 2026-10-18 (the [card](../docs/model_cards/DeepSeek-V4.1-Flash-1017.md) has both): short-context decode level, cold prefill 9 % (2K) to 48 % (32K) longer, decode at 32K–512K of context 3–8 % slower per pass, quality unchanged — so the template ships 512. Prompt rows take the checkpoint's own activation recipe (`engine.prefill_activations: "native"`: FP8 activations in front of every quantized multiply) with each rank's expert outputs kept in BF16 (`engine.prefill_bf16_partials`). The card measures both against BF16 prompt rows: cold prefill 9 to 11 % shorter, the quality set inside its run-to-run band | the widened budget: `"index_topk": 2048`; the pool's shape: `engine.candidate_topk_blocks`, `engine.candidate_block_size`; BF16 prompt rows: `"prefill_activations": "bf16"` without `prefill_bf16_partials` |
@@ -298,9 +299,8 @@ checkpoint's 262144-token total context, including output; it does not reserve
 blocks. Increase KV capacity separately when concurrent contexts need more
 space, using the engine's startup memory plan.
 
-Since 2026-09-28 the templates give the prefix arena (`prefix_cache_gib`) the
-memory the node has left under the memory plan's 4 GiB headroom, less a 1 GiB
-margin, because a snapshot slot is only ever spent on a prompt above
+The templates give the prefix arena (`prefix_cache_gib`) the memory the node
+has left beyond its memory plan, less about 5 GiB, because a snapshot slot is only ever spent on a prompt above
 `engine.prefix_min_tokens` (1024 by default) and an idle GiB buys nothing. The
 one-node Qwen templates are the exception: their n-gram table is mmap'ed, and
 the memory they leave free is the page cache that keeps fresh-text prefill at
@@ -370,8 +370,8 @@ Memory headroom: at TP=2 the resident weights are 44.1 GiB per rank, the pool is
 7.45 GiB at 565 248 tokens (14.68 GiB at 1 114 112) and the plan's activations,
 the prefix arena and the engine's tables come on top — 96.8 GiB per rank for
 this shape with its 40 GiB arena (56.8 GiB without it, as the plan of
-2026-09-28 measures it), plus the 4 GiB headroom the pre-flight check adds
-(`--memory-plan` prints the itemised total and refuses the configuration before
+2026-09-28 measures it), plus the driver's page records the pre-flight check
+adds, 1.35 % of the plan (`--memory-plan` prints the itemised total and refuses the configuration before
 the first allocation if the node cannot cover it). The 1 114 112-token variant
 adds about 9.3 GiB per rank, which is why the arena stops at 40 GiB rather than
 filling the node. Nothing about the rope ramp changes those numbers: they move

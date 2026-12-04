@@ -407,44 +407,50 @@ the flag kernel. A 68-token prefill takes 380 ms (179 tokens/s).
 ### 7.1 Memory
 
 A node has 123.1 GiB and the weights are 107.7 of them. The table follows
-the head node through a boot of the template: four request slots, a
+a node through a boot of the template: four request slots, a
 262,144-token pool, a 0.25 GiB prefix cache and 56 recorded decode graphs.
-Free is the kernel's `MemFree`.
+Available is the kernel's `MemAvailable`, the memory it will hand out.
 
-| Step | Takes (GiB) | Free after (GiB) |
+| Step | Takes (GiB) | Available after (GiB) |
 |---|---|---|
-| The idle node | | 119.2 |
-| The server before it loads the model: 1.05 of bus buffers, 0.7 of library pages, 0.5 of CUDA runtime | 2.3 | 116.9 |
+| The idle node | | 119.3 |
+| The server before it loads the model: 1.05 of bus buffers, the CUDA runtime, the binary and its libraries | 2.0 | 117.3 |
 | Weights | 107.7 | |
 | Keys and values for 262,144 tokens: the full layers' FP8 rows and the draft's bf16 planes, 13.3 KiB a token | 3.3 | |
 | Window rings of the sliding layers | 0.3 | |
 | Activations, expert scratch and layer objects | 0.6 | |
 | Draft weights and workspace | 0.8 | |
 | Prefix cache | 0.2 | |
-| 56 decode graphs and engine buffers | 1.7 | |
-| The driver's page records for all of that | 1.55 | 0.8 |
-| The kernel drops cached library pages nothing touched | -0.5 | 1.3 |
+| 56 decode graphs and engine buffers | 1.7 | 2.7 |
+| The driver's page records for all of that | 1.55 | 1.15 |
 
 The server's memory plan is the seven model rows, 114.59 GiB. The start-up
-check runs when the bus is up and passes when the plan, the page records
-and `engine.memory_headroom_gib` fit in the free memory it reads, 116.9
-GiB here. The template sets a headroom of 0.5 GiB.
+check runs when the bus is up and passes when the plan and the page
+records fit in the available memory it reads. It keeps no margin, and its
+log line gives what the plan leaves: 1.1 to 1.2 GiB on three of the four
+nodes. Those nodes have 1.0 to 1.2 GiB available when the server listens
+and 0.95 to 1.15 GiB at their lowest under eight concurrent streams.
+`engine.memory_headroom_gib` sets memory aside for whatever else a node
+runs, and the template sets none.
+
+The head node also ran an operator's tools, which held 0.8 GiB. Its check
+leaves 0.6 GiB, and it had 0.45 to 0.7 GiB available at its lowest. At
+that level the kernel moves other processes to swap to keep its reserves.
+No part of the server is in swap on any node.
 
 The page records are the driver's bookkeeping. It keeps a page array, a
 descriptor and an IOMMU entry for every 4 KiB page it hands out, which
 comes to 1.35 % of the memory: 0.70 GiB of page arrays, 0.63 GiB of kernel
 slab and 0.22 GiB of IOMMU page tables for this plan.
 
-Serving does not move the figure much. Four concurrent streams and a
-77,000-token prompt took the head node to 1.05 GiB free. The other nodes
-hold 1.35 to 1.4 GiB, since they run nothing else. No part of the server
-is in swap. The load does not peak above the running footprint: the loader
-frees its 2.4 GiB pinned staging mirror before the caches are allocated.
+`MemFree` reads 0.2 to 0.7 GiB above these figures. The kernel never
+hands out the reserve of its low-memory zone (0.48 GiB,
+`vm.lowmem_reserve_ratio`) or the pages under its watermarks, which it
+raises by up to 0.44 GiB under fragmentation
+(`vm.watermark_boost_factor`).
 
-The template leaves a node about 1 GiB, so the head node has no room for
-a build or a second model beside it. The kernel also keeps a floor of
-free pages that it raises under fragmentation
-(`vm.watermark_boost_factor`), 0.04 GiB at rest and 0.48 GiB raised.
+The load does not peak above the running footprint: the loader frees its
+2.4 GiB pinned staging mirror before the caches are allocated.
 
 A pass with the draft's block is about 2,000 kernel nodes and its graph
 holds 28 MiB, half on the device and half on the host. The plan counts
@@ -452,9 +458,8 @@ each at 29 MiB. The template schedules one verify depth a batch from four
 options, which makes 56 graphs. A depth for each request
 (`engine.mtp_schedule_per_request`) makes 104 at four options, 2.95 GiB.
 Beside a 262,144-token pool that plan is 115.95 GiB and 117.52 GiB with
-its page records, 0.53 GiB more than the head node has free. It boots
-with a 131,072-token pool and leaves the head node 0.76 GiB under four
-streams.
+its page records, 0.2 GiB more than the three nodes have available and
+0.8 GiB more than the head node had. It boots with a 131,072-token pool.
 
 ## 8. Status
 

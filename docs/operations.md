@@ -659,20 +659,22 @@ check their allocations before loading:
   hidden cache, every activation and scratch buffer, the prefix cache
   arena and the engine's own buffers, from the same formulas the
   constructors use — logs it itemized, and refuses to boot (exit 1, the
-  world never forms) when the plan, the driver's page records (1.35 % of
-  the plan) and the headroom (`engine.memory_headroom_gib`, 1.5 GiB) exceed
-  the node's free memory. The headroom is then about what the node has
-  free once it is listening. The refusal names the largest items and the largest
+  world never forms) when the plan and the driver's page records (1.35 %
+  of the plan) exceed the node's available memory (the kernel's
+  `MemAvailable`). The check keeps no margin and logs what the plan
+  leaves. `engine.memory_headroom_gib` sets memory aside for whatever else
+  the node runs. The refusal names the largest items and the largest
   `kv_capacity` the node would hold as configured. `dgpp-serve --config
   /path/to/cluster.resolved.json --rank R --memory-plan` runs the check alone and
-  exits 0 or 1. A standalone run reads more free memory than a boot does,
-  because a booting rank has its bus buffers and libraries up before it
-  plans. The difference grows with the width of the model's bus slots and
-  is 1.8 GiB on Ergo. Leave that much slack when sizing `kv_capacity` from
+  exits 0 or 1. A standalone run reads more available memory than a boot
+  does, because a booting rank has its bus buffers and libraries up before
+  it plans. The difference grows with the width of the model's bus slots
+  and is 1.7 GiB on Ergo. Leave that much slack when sizing `kv_capacity` from
   one, or read the ceiling out of a refusal.
-- the loader's own check that the resident footprint (+ 3 GiB headroom)
-  fits the device's free memory remains as the second line and fails
-  immediately with a clear message — never three minutes into a load.
+- the loader's own check that the resident footprint, its staging mirror
+  and the driver's page records for both fit the node's available memory
+  remains as the second line and fails immediately with a clear message —
+  never three minutes into a load.
 - the loader reads each source tensor exactly once (prefetch, copy, drop),
   keeping the checkpoint page cache bounded during loading; the checkpoint's
   mmaps are released the
