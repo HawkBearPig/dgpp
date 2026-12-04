@@ -1011,6 +1011,7 @@ inline SamplingFold bus_sampling_fold(
   for (int i = 0; i < candidate_k; ++i) {
     uint16_t* encoded = mine + static_cast<size_t>(i) * kPickSlotsPerRank;
     if (i >= static_cast<int>(local.size())) {
+      pick_encode_digits(encoded, kSampleEmptyLogitBits, kPickLogitDigits);
       pick_encode_digits(encoded + kPickLogitDigits, kSampleEmptyId,
                          kPickIdDigits);
       continue;
@@ -1055,9 +1056,10 @@ inline SamplingFold bus_sampling_fold(
       sample::Candidate candidate;
       const uint32_t id = static_cast<uint32_t>(
           pick_decode_digits(encoded + kPickLogitDigits, kPickIdDigits));
-      if (id >= static_cast<uint32_t>(vocab_size)) break;  // the empty tail
       const uint32_t logit_bits = static_cast<uint32_t>(
           pick_decode_digits(encoded, kPickLogitDigits));
+      // The empty tail: its logit is -inf, which no listed candidate has.
+      if (id >= static_cast<uint32_t>(vocab_size) || logit_bits == kSampleEmptyLogitBits) break;
       std::memcpy(&candidate.logit, &logit_bits, sizeof(candidate.logit));
       candidate.id = static_cast<int32_t>(id);
       candidates.push_back(candidate);

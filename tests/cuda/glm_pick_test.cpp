@@ -1347,6 +1347,108 @@ std::vector<uint32_t> list_mask_words(int vocab, const std::vector<int>& ids) {
 
 }  // namespace
 
+// A vocabulary of 2^18 ids (Amazon Ergo's) reaches the id an empty
+// candidate slot carries, so the slot's -inf logit is what marks it. With
+// every logit below zero, an empty slot read as a candidate of logit 0
+// would win: a greedy row has one candidate a rank and a masked row as many
+// as its mask allows. The rows decide as the host does over the listed
+// candidates, and id 262,143 is still a token when the mask allows it.
+DGPP_TEST(sample_pick_a_vocabulary_of_two_to_the_eighteen_skips_its_empty_slots) {
+  Rng rng(0x2e18);
+  constexpr int kWorld = 4;
+  constexpr int count = 65536;
+  constexpr int vocab = kWorld * count;  // 262,144
+  constexpr int candidates = 32;
+  constexpr int requests = 5;
+  require(static_cast<uint32_t>(vocab - 1) == dgpp::kSampleEmptyId, "the case this test is for");
+  const int stride = dgpp::device_sample_mask_words(vocab);
+  for (int trial = 0; trial < 3; ++trial) {
+    std::vector<float> full(static_cast<size_t>(requests) * vocab);
+    for (int q = 0; q < requests; ++q) {
+      float* row = full.data() + static_cast<size_t>(q) * vocab;
+      for (int v = 0; v < vocab; ++v) row[v] = -2.0f - static_cast<float>((rng.next() >> 8) % 41) * 0.25f;
+      row[static_cast<size_t>(rng.next() % vocab)] = -1.0f;  // the best logit, below zero
+    }
+    // 0: greedy, no mask; 1: greedy under an allow-list of three ids;
+    // 2: sampled under an allow-list of five ids on ranks 0..2;
+    // 3: sampled, no mask; 4: greedy, the last id the only one allowed.
+    std::vector<dgpp::SampleSpec> specs(requests);
+    specs[0].temperature = 0.0f;
+    specs[1].temperature = 0.0f;
+    specs[2].temperature = 1.0f; specs[2].top_p = 0.95f;
+    specs[3].temperature = 1.0f; specs[3].top_p = 0.9f;
+    specs[4].temperature = 0.0f;
+    for (int q = 0; q < requests; ++q) {
+      specs[q].seed = 0x5000 + q + 13 * trial;
+      specs[q].counter = 2 + q;
+    }
+    const std::vector<int> three = {17 + trial, count + 901, 3 * count + 4000 + trial};
+    const std::vector<int> five = {5 + trial, 40000, count + 3, count + 60000 + trial, 2 * count + 11};
+    std::vector<uint32_t> masks(static_cast<size_t>(requests) * stride, 0u);
+    const auto put = [&](int row, const std::vector<uint32_t>& m) {
+      std::copy(m.begin(), m.end(), masks.begin() + static_cast<long>(row) * stride);
+    };
+    put(1, list_mask_words(vocab, three));
+    put(2, list_mask_words(vocab, five));
+    put(4, list_mask_words(vocab, {vocab - 1}));
+    std::vector<int32_t> counts(static_cast<size_t>(requests) * vocab, 0);
+    std::vector<int64_t> fed(requests), positions(requests, 1);
+    for (int q = 0; q < requests; ++q) fed[q] = static_cast<int64_t>(rng.next() % vocab);
+    const SampleWorldRun run = run_sample_world(full, requests, kWorld, count, specs, counts, fed, positions, candidates,
+                                                0x4d4dull, 1, masks);
+    for (int q = 0; q < requests; ++q) {
+      const float* row = full.data() + static_cast<size_t>(q) * vocab;
+      const uint32_t* mask = masks.data() + static_cast<size_t>(q) * stride;
+      const bool constrained = mask[0] != 0u;
+      const int allowed = constrained ? static_cast<int>(mask[0]) : vocab;
+      dgpp::sample::Params p = params_of(specs[q]);
+      const bool greedy = p.temperature <= 0.0f;
+      if (greedy) p.temperature = 1.0f;
+      std::vector<float> adjusted(row, row + vocab);
+      if (constrained) dgpp::sample::apply_mask(adjusted.data(), vocab, 0, mask + 1, vocab);
+      std::vector<std::vector<Candidate>> shards;
+      std::vector<double> lses;
+      for (int k = 0; k < kWorld; ++k) {
+        const float* aslice = adjusted.data() + static_cast<size_t>(k) * count;
+        // A greedy row lists its one best id a rank, a sampled row its top candidates.
+        shards.push_back(dgpp::sample::local_topk(aslice, count, k * count, greedy ? 1 : candidates));
+        lses.push_back(dgpp::sample::slice_logsumexp(aslice, count, p.temperature));
+      }
+      const std::vector<Candidate> merged = dgpp::sample::merge_topk(shards, candidates);
+      const double Z = dgpp::sample::merge_logsumexp(lses);
+      const std::string tag = "request " + std::to_string(q) + " trial " + std::to_string(trial);
+      if (greedy) {
+        for (int k = 0; k < kWorld; ++k) {
+          const PickVerdict& v = run.verdicts[k][q];
+          require(v.next == merged[0].id && v.accepted == 1,
+                  "greedy row: the argmax of the listed candidates (got " + std::to_string(v.next) + ", want " +
+                      std::to_string(merged[0].id) + "), " + tag);
+          if (q == 4) require(v.next == vocab - 1, "the last id is a token when it is the one allowed, " + tag);
+          if (q != 4) require(v.next != vocab - 1, "an empty slot was read as the last id, " + tag);
+        }
+        continue;
+      }
+      dgpp::sample::Rng host_rng{specs[q].seed, specs[q].counter};
+      const dgpp::sample::PrefixDecision want = dgpp::sample::sample_from_prefix(merged, allowed, Z, p, host_rng);
+      if (q == 2) require(want.resolved && merged.size() == five.size(), "an allow-list inside the prefix resolves, " + tag);
+      for (int k = 0; k < kWorld; ++k) {
+        const PickVerdict& v = run.verdicts[k][q];
+        const dgpp::SampleOutcome& o = run.outcomes[k][q];
+        require(o.sampled == 1 && bits_equal(o.normalizer[0], Z), "the sampled row's normalizer, " + tag);
+        if (want.resolved) {
+          require(o.fallback == 0 && v.next == want.result.token,
+                  "sampled decision differs: device " + std::to_string(v.next) + " host " +
+                      std::to_string(want.result.token) + ", " + tag);
+          if (constrained)
+            require(((mask[1 + (v.next >> 5)] >> (v.next & 31)) & 1u) != 0u, "the decided token is inside the mask, " + tag);
+        } else {
+          require(o.fallback == 1, "an unresolved prefix falls back, " + tag);
+        }
+      }
+    }
+  }
+}
+
 DGPP_TEST(sample_pick_masked_rows_match_host_oracle_bitwise) {
   Rng rng(0x6a5c);
   constexpr int kWorld = 4;
@@ -1449,8 +1551,8 @@ DGPP_TEST(sample_pick_masked_rows_match_host_oracle_bitwise) {
                         " differs on rank " + std::to_string(k) + " request " +
                         std::to_string(q));
           } else {
-            require(id == dgpp::kSampleEmptyId,
-                    "an absent candidate slot must carry the empty id (rank " +
+            require(id == dgpp::kSampleEmptyId && decode_digits(slot, kPickLogitDigits) == dgpp::kSampleEmptyLogitBits,
+                    "an absent candidate slot must carry the empty id and a logit of -inf (rank " +
                         std::to_string(k) + " request " + std::to_string(q) + ")");
           }
         }

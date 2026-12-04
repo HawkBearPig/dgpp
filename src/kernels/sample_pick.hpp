@@ -181,7 +181,12 @@ constexpr int kSampleLseDigits = 11;         // 66 bits carry the fp64 lse
 constexpr int kSampleMaxCandidates = 256;    // the profiler's ceiling
 constexpr int kSampleLseChunk = 256;         // == sample::kLseChunk
 constexpr int kSampleMaxChunks = 1024;       // slices up to 262,144 ids
+// An empty candidate slot carries the largest id the digits hold and a
+// logit of -inf. A listed candidate never has a -inf logit (a masked id is
+// absent), so the logit marks the slot for every vocabulary. The id alone
+// does not: a vocabulary of 2^18 ids (Amazon Ergo's 262,144) reaches it.
 constexpr uint32_t kSampleEmptyId = (1u << (6 * kPickIdDigits)) - 1;
+constexpr uint32_t kSampleEmptyLogitBits = 0xFF800000u;  // -inf
 
 constexpr size_t device_sample_rank_group_slots(int candidates) {
   return static_cast<size_t>(candidates) * kPickSlotsPerRank +

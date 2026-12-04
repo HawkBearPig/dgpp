@@ -777,7 +777,9 @@ inline PrefixSupport resolve_support(const std::vector<Candidate>& sorted_prefix
   if (sorted_prefix.empty())
     throw std::invalid_argument("glm_sample: empty sampling prefix");
   if (vocab_size <= 0 || sorted_prefix.size() > static_cast<size_t>(vocab_size))
-    throw std::invalid_argument("glm_sample: sampling prefix/vocab mismatch");
+    throw std::invalid_argument("glm_sample: sampling prefix/vocab mismatch (a prefix of " +
+                                std::to_string(sorted_prefix.size()) + " candidates over " +
+                                std::to_string(vocab_size) + " ids)");
   if (!(p.temperature > 0.0f) || !std::isfinite(p.temperature))
     throw std::invalid_argument(
         "glm_sample: prefix sampling requires finite temperature > 0");

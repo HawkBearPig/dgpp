@@ -593,6 +593,7 @@ __global__ void __launch_bounds__(kLocalThreads) sample_local_kernel(
         encode_digits(slot + kPickLogitDigits, static_cast<uint64_t>(best_id),
                       kPickIdDigits);
       } else {
+        encode_digits(slot, kSampleEmptyLogitBits, kPickLogitDigits);
         encode_digits(slot + kPickLogitDigits, kSampleEmptyId, kPickIdDigits);
       }
     }
@@ -793,6 +794,7 @@ __global__ void __launch_bounds__(kLocalThreads) sample_local_kernel(
         encode_digits(slot + kPickLogitDigits, static_cast<uint64_t>(id),
                       kPickIdDigits);
       } else {
+        encode_digits(slot, kSampleEmptyLogitBits, kPickLogitDigits);
         encode_digits(slot + kPickLogitDigits, kSampleEmptyId, kPickIdDigits);
       }
     }
@@ -1411,12 +1413,12 @@ __global__ void __launch_bounds__(kVerdictThreads) sample_verdict_kernel(
                              static_cast<size_t>(j) * kPickSlotsPerRank;
       const uint32_t id = static_cast<uint32_t>(
           decode_digits(slot + kPickLogitDigits, kPickIdDigits));
-      if (id >= static_cast<uint32_t>(vocab_size)) {
+      const uint32_t logit_bits = static_cast<uint32_t>(decode_digits(slot, kPickLogitDigits));
+      if (id >= static_cast<uint32_t>(vocab_size) || logit_bits == kSampleEmptyLogitBits) {
         c_hi[i] = kSplitMax;
         c_lo[i] = kSplitMax;
       } else {
-        const float l = __uint_as_float(
-            static_cast<uint32_t>(decode_digits(slot, kPickLogitDigits)));
+        const float l = __uint_as_float(logit_bits);
         c_hi[i] = ~primary_key(l);
         c_lo[i] = id;
         atomicAdd(&total[t], 1);
