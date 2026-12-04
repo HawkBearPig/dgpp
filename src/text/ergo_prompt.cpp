@@ -318,6 +318,7 @@ ChatMarkers ErgoPrompt::markers(const Tokenizer& tok) {
   m.tool_call_open = marker(Control::kCallOpen);
   m.tool_call_close = marker(Control::kCallClose);
   m.json_calls = true;
+  m.turn_end = marker(Control::kClose);
   m.role_markers.push_back(marker(Control::kOpen));
   // The runs of newlines that are one token each.
   std::string run;

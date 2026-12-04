@@ -434,17 +434,9 @@ class GenerationService : public HttpHandler,
   bool tool_calls_available() const {
     return markers_.tool_calls_available();
   }
-  bool constraints_available() const {
-    // The JSON call format (Amazon Ergo) has no call grammar: its calls are
-    // parsed from the reply and never masked.
-    return tool_calls_available() && markers_.tool_format() != dgpp::text::ToolFormat::kJsonCall &&
-           engine_->supports_constraints();
-  }
-  // Whether a JSON answer can be guaranteed (response_format json_object
-  // and json_schema). The answer's grammar is the JSON machine between the
-  // reasoning and the end of the turn and reads no call format, so a
-  // family without a call grammar has it too.
-  bool json_constraints_available() const { return tool_calls_available() && engine_->supports_constraints(); }
+  // The same mask guarantees a JSON answer (response_format json_object and
+  // json_schema).
+  bool constraints_available() const { return tool_calls_available() && engine_->supports_constraints(); }
 
  private:
   using ParserEvent = dgpp::text::ToolCallParser::Event;

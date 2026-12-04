@@ -540,14 +540,20 @@ The text side:
   turn. The server returns the reasoning as `reasoning_content` and the calls
   as `tool_calls`. `enable_thinking: false` closes the reasoning in the
   prompt.
-* Ergo's calls are parsed and not masked: there is no call grammar for its
-  format, so `tool_choice` `required` or a named function and strict tools
-  are refused, and `tool_choice` `auto` and `none` are served.
+* A call is masked as the model writes it. The body between `<ctrl3>` and
+  `<ctrl4>` runs under a JSON schema built from the request's tools
+  (`text/json_call_schema.hpp`): the name is one of theirs and the
+  arguments follow that tool's parameters, with the declared keys, every
+  required key and typed values. `tool_choice` `required`, a named
+  function, `parallel_tool_calls: false` and strict tools are guarantees,
+  and a turn of calls ends with `<ctrl100>`. The grammar takes the JSON the
+  model writes by itself: with `tool_choice` `auto` five greedy requests
+  gave the same reasoning, text and calls with the mask as without it, at
+  the same 42 to 56 tokens/s.
 * A JSON answer is guaranteed (`response_format` `json_object` and
   `json_schema`): the answer's grammar runs between the reasoning and the
-  end of the turn and needs no call grammar. Beside tools the model may
-  call it is refused, since the choice between a call and the answer is
-  the call grammar's. With `tool_choice` `none` it is served.
+  end of the turn. Beside tools the model may call, the turn is that
+  answer or a turn of calls.
 
 The draft model runs and is not tuned:
 

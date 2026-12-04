@@ -737,8 +737,7 @@ The Ergo row ran at the eval's low reasoning effort, which its template
 serves as thinking on. Eleven items reached the standard cap while the model
 was still thinking. Ten of them completed at the retry cap, seven of those
 correctly. The extraction items are answered under a JSON schema
-(`response_format`), which Ergo serves when no tool call is possible in the
-turn.
+(`response_format`).
 
 The Inkling 2 Mini rows ran at the eval's low reasoning effort, which the
 template writes into the prompt as its thinking level. Four or five items a

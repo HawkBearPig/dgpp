@@ -3,6 +3,34 @@
 The history by milestone. `PLAN.md` has the milestones' exit gates;
 project procedures and design guidance live in `docs/`.
 
+## Unreleased
+
+- **Ergo's tool calls are guaranteed.** Its calls were parsed from the reply
+  and never masked, so `tool_choice` `required` or a named function, strict
+  tools, `parallel_tool_calls: false` and a `response_format` beside tools
+  were refused. A call's body, one JSON object between two control tokens,
+  now runs under a JSON schema built from the request's tools
+  (`text/json_call_schema.hpp`, shared with Inkling 2's call block): the
+  name is a declared tool's and the arguments follow its parameters, with
+  the declared keys, every required key and typed values. All of those
+  requests are served, and a turn of calls ends with the turn's own token.
+  On four Sparks a request told not to call any tool calls one under
+  `required`, a named choice calls the named tool, and one call a turn holds
+  where the model wrote two. Sampled and streamed requests give valid
+  calls too. With `tool_choice` `auto` the mask changes nothing the model
+  writes: five greedy requests gave the same reasoning, text and calls as
+  0.3.1, at 49.5, 54.3, 42.5, 56.2 and 51.5 decode tokens/s against 49.8,
+  54.2, 42.5, 55.9 and 52.3.
+
+- **A peer rank builds the grammar rank 0 built.** The record that carries
+  a request to the other ranks left out the schema of an argument the
+  grammar does not type by itself, a plain string or an enum. The formats
+  that type a call from its schemas alone need every one. With that record
+  a peer's grammar for Inkling 2 Mini refused a tool whose required
+  argument is a string, and a peer's grammar for MiniMax held fewer
+  arguments than rank 0's. The record carries every kept schema now. A
+  one-node world was never affected.
+
 ## v0.3.1 — 2026-12-04
 
 - **Ergo decodes faster at a long context.** A pass carries several rows
