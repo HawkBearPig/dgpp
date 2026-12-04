@@ -94,6 +94,16 @@ void dflash2_block_attn_split(const uint16_t* q, int64_t q_row_stride, const uin
                               const int64_t* pos, int rows, int heads, int kv_heads, int dim,
                               float scale, float* partials, uint16_t* out, cudaStream_t stream,
                               bool fp32_p = false, bool block_window = false, bool block_causal = false);
+// The same attention with a grid block a (row, kv head, split): every row
+// walks the context keys from memory itself. dflash2_block_attn_split
+// stages a block's keys once for its rows and gives these outputs bit for
+// bit; the kernel tests hold it to that.
+void dflash2_block_attn_split_by_row(const uint16_t* q, int64_t q_row_stride, const uint16_t* k_cache,
+                                     const uint16_t* v_cache, const int32_t* block_table, int block_tokens,
+                                     int blocks_per_request, int block_rows, int64_t window,
+                                     const int64_t* pos, int rows, int heads, int kv_heads, int dim,
+                                     float scale, float* partials, uint16_t* out, cudaStream_t stream,
+                                     bool fp32_p = false, bool block_window = false, bool block_causal = false);
 
 // Per-row top-K of fp32 logits (descending by score, ties to the lower id):
 // the candidate sets the selector walks. K <= 32.

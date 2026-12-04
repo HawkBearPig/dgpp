@@ -3,6 +3,7 @@
 
 #include <cmath>
 #include <stdexcept>
+#include <string>
 
 #include <algorithm>
 
@@ -328,6 +329,175 @@ __global__ void block_attn_split_kernel(
         m = m_new;
       }
     }
+#pragma unroll
+    for (int j = 0; j < 4; ++j) part[d0 + j] = acc[j];
+    if (lane == 0) {
+      part[dim] = m;
+      part[dim + 1] = l;
+    }
+  }
+}
+
+// The split-key form with a block's rows in one grid block. The rows of a
+// block read the same context keys. A grid block stages each tile of keys
+// into shared memory once, two tiles in flight, and every (row, query
+// head) pair of the block walks the tile from there, one warp a pair: the
+// keys cross the memory bus once a block in place of once a row, and a
+// warp's walk does not wait on a load a key. Grid (row blocks x groups,
+// kv_heads, kBlockAttnSplits): a block's pairs go into `groups` grid
+// blocks of `pair_warps` warps. A pair's range, key order and arithmetic
+// are block_attn_split_kernel's, so its partial is that kernel's bit for
+// bit. A row's range may start a few keys from its neighbour's (a window
+// that ends at the query, or a range count that crosses a multiple of the
+// splits): the grid block stages the union and a pair takes its own keys.
+constexpr int kBlockAttnTile = 32;       // keys a staged tile
+constexpr int kBlockAttnPairWarps = 32;  // (row, query head) pairs a grid block at most
+
+__device__ __forceinline__ void block_attn_cp_async_16(void* smem_dst, const void* gmem_src) {
+  const unsigned d = static_cast<unsigned>(__cvta_generic_to_shared(smem_dst));
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(d), "l"(gmem_src));
+}
+
+template <bool Fp32P>
+__global__ void block_attn_split_rows_kernel(
+    const uint16_t* __restrict__ q, int64_t q_stride, const uint16_t* __restrict__ k_cache,
+    const uint16_t* __restrict__ v_cache, const int32_t* __restrict__ block_table, int block_tokens,
+    int blocks_per_request, int block_rows, int64_t window, const int64_t* __restrict__ pos,
+    float scale, float* __restrict__ partials, int heads, int kv_heads, int dim, bool block_window,
+    bool block_causal, int groups, int pair_warps) {
+  dgpp_pdl_wait();
+  // [stage][K, V][key][dim]: 16-byte pieces, K's sixteen then V's.
+  __shared__ __align__(16) uint16_t tile[2][2][kBlockAttnTile][128];
+  const int rb = static_cast<int>(blockIdx.x) / groups;
+  const int group = static_cast<int>(blockIdx.x) % groups;
+  const int kvh = blockIdx.y;
+  const int split = blockIdx.z;
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int hpq = heads / kv_heads;
+  const int row0 = rb * block_rows;
+  const int64_t p0 = pos[row0];
+  const int64_t ctx_end = p0 - 1, blk_lo = p0;
+  int last_valid = block_rows - 1;
+  while (last_valid > 0 && pos[row0 + last_valid] < 0) --last_valid;
+  // Row r's share of the context keys for this split, as the per-row form
+  // cuts it (empty: *a > *b).
+  auto range = [&](int r, int64_t* a, int64_t* b) {
+    const int64_t p = pos[row0 + r];
+    if (p < 0 || p0 < 0) {
+      *a = 0;
+      *b = -1;
+      return;
+    }
+    const int64_t lo = (block_window ? p0 + block_rows : p + 1) - window;
+    const int64_t ctx_lo = lo > 0 ? lo : 0;
+    const int64_t ctx_n = ctx_end >= ctx_lo ? ctx_end - ctx_lo + 1 : 0;
+    const int64_t per = (ctx_n + kBlockAttnSplits - 1) / kBlockAttnSplits;
+    const int64_t s0 = ctx_lo + split * per;
+    *a = s0;
+    *b = (s0 + per - 1 < ctx_end) ? s0 + per - 1 : ctx_end;
+  };
+  // The keys the block's rows read between them.
+  int64_t u0 = 0, u1 = -1;
+  for (int r = 0; r < block_rows; ++r) {
+    int64_t a, b;
+    range(r, &a, &b);
+    if (a > b) continue;
+    if (u0 > u1) {
+      u0 = a;
+      u1 = b;
+    } else {
+      u0 = a < u0 ? a : u0;
+      u1 = b > u1 ? b : u1;
+    }
+  }
+  // This warp's pair.
+  const int pair = group * pair_warps + warp;
+  const bool live = pair < block_rows * hpq;
+  const int r = live ? pair / hpq : 0;
+  const int row = row0 + r;
+  const int head = kvh * hpq + (live ? pair % hpq : 0);
+  const int64_t p = pos[row];
+  const bool valid = live && p >= 0 && p0 >= 0;
+  int64_t a = 0, b = -1;
+  if (valid) range(r, &a, &b);
+  const int64_t blk_hi = block_causal && p < p0 + last_valid ? p : p0 + last_valid;
+  const int d0 = lane * 4;
+  float qv[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  if (valid) {
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+      qv[j] = bf16_bits_to_float(q[row * q_stride + static_cast<int64_t>(head) * dim + d0 + j]) * scale;
+  }
+  float m = -INFINITY, l = 0.0f, acc[4];
+#pragma unroll
+  for (int j = 0; j < 4; ++j) acc[j] = 0.0f;
+  auto issue = [&](int64_t t0, int st) {
+    if (t0 <= u1) {
+      const int n = u1 - t0 + 1 < kBlockAttnTile ? static_cast<int>(u1 - t0 + 1) : kBlockAttnTile;
+      for (int i = static_cast<int>(threadIdx.x); i < n * 32; i += static_cast<int>(blockDim.x)) {
+        const int tt = i >> 5, c = i & 31;
+        const int64_t slot = plane_slot(block_table, t0 + tt, block_tokens, blocks_per_request);
+        const int64_t kbase = (slot * kv_heads + kvh) * dim;
+        const uint16_t* src = (c < 16 ? k_cache : v_cache) + kbase + (c & 15) * 8;
+        block_attn_cp_async_16(&tile[st][c >> 4][tt][(c & 15) * 8], src);
+      }
+    }
+    asm volatile("cp.async.commit_group;\n" ::);
+  };
+  if (u0 <= u1) {
+    issue(u0, 0);
+    int st = 0;
+    for (int64_t t0 = u0; t0 <= u1; t0 += kBlockAttnTile, st ^= 1) {
+      issue(t0 + kBlockAttnTile, st ^ 1);
+      asm volatile("cp.async.wait_group 1;\n" ::);
+      __syncthreads();  // this tile's keys, every thread's pieces
+      if (valid) {
+        const int64_t t1 = t0 + kBlockAttnTile - 1;
+        const int64_t k0 = a > t0 ? a : t0;
+        const int64_t k1 = b < t1 ? b : t1;
+        for (int64_t kp = k0; kp <= k1; ++kp) {
+          const uint16_t* kk = &tile[st][0][kp - t0][d0];
+          const uint16_t* vv = &tile[st][1][kp - t0][d0];
+          float dot = 0.0f;
+#pragma unroll
+          for (int j = 0; j < 4; ++j) dot += qv[j] * bf16_bits_to_float(kk[j]);
+          dot = warp_sum(dot);
+          const float m_new = dot > m ? dot : m;
+          const float correction = m == -INFINITY ? 0.0f : std::exp(m - m_new);
+          const float pf = m_new == -INFINITY ? 0.0f : std::exp(dot - m_new);
+          const float pb = Fp32P ? pf : bf16_bits_to_float(float_to_bf16_bits(pf));
+          l = l * correction + pf;
+#pragma unroll
+          for (int j = 0; j < 4; ++j) acc[j] = acc[j] * correction + pb * bf16_bits_to_float(vv[j]);
+          m = m_new;
+        }
+      }
+      __syncthreads();  // the stage is free for the tile issued next
+    }
+  }
+  // The block's own rows after the context, the last split's: a few keys,
+  // read where they lie.
+  if (valid && split == kBlockAttnSplits - 1) {
+    for (int64_t kp = blk_lo; kp <= blk_hi; ++kp) {
+      const int64_t slot = plane_slot(block_table, kp, block_tokens, blocks_per_request);
+      const int64_t kbase = (slot * kv_heads + kvh) * dim;
+      float dot = 0.0f;
+#pragma unroll
+      for (int j = 0; j < 4; ++j) dot += qv[j] * bf16_bits_to_float(k_cache[kbase + d0 + j]);
+      dot = warp_sum(dot);
+      const float m_new = dot > m ? dot : m;
+      const float correction = m == -INFINITY ? 0.0f : std::exp(m - m_new);
+      const float pf = m_new == -INFINITY ? 0.0f : std::exp(dot - m_new);
+      const float pb = Fp32P ? pf : bf16_bits_to_float(float_to_bf16_bits(pf));
+      l = l * correction + pf;
+#pragma unroll
+      for (int j = 0; j < 4; ++j) acc[j] = acc[j] * correction + pb * bf16_bits_to_float(v_cache[kbase + d0 + j]);
+      m = m_new;
+    }
+  }
+  if (live) {
+    float* part = partials + (static_cast<size_t>(row * heads + head) * kBlockAttnSplits + split) * (dim + 2);
 #pragma unroll
     for (int j = 0; j < 4; ++j) part[d0 + j] = acc[j];
     if (lane == 0) {
@@ -1069,6 +1239,19 @@ size_t dflash2_block_attn_partials_bytes(int rows, int heads) {
   return static_cast<size_t>(rows) * static_cast<size_t>(heads) * kBlockAttnSplits * (128 + 2) * sizeof(float);
 }
 
+namespace {
+void check_block_attn_split(const char* who, int rows, int heads, int kv_heads, int dim, int block_rows,
+                            const float* partials, bool block_window, bool block_causal) {
+  const std::string w = who;
+  if (block_window && block_causal)
+    throw std::invalid_argument(w + ": a block window spans the whole block, a causal row does not");
+  if (dim != 128 || heads % kv_heads || heads / kv_heads > 16)
+    throw std::invalid_argument(w + ": dim must be 128 and heads/kv_heads in [1, 16]");
+  if (block_rows < 1 || rows % block_rows != 0) throw std::invalid_argument(w + ": rows must be whole blocks");
+  if (partials == nullptr) throw std::invalid_argument(w + ": null partials");
+}
+}  // namespace
+
 void dflash2_block_attn_split(const uint16_t* q, int64_t q_row_stride, const uint16_t* k_cache,
                               const uint16_t* v_cache, const int32_t* block_table, int block_tokens,
                               int blocks_per_request, int block_rows, int64_t window,
@@ -1076,14 +1259,37 @@ void dflash2_block_attn_split(const uint16_t* q, int64_t q_row_stride, const uin
                               float scale, float* partials, uint16_t* out, cudaStream_t stream,
                               bool fp32_p, bool block_window, bool block_causal) {
   if (rows <= 0) return;
-  if (block_window && block_causal)
-    throw std::invalid_argument("dflash2_block_attn_split: a block window spans the whole block, a causal row does not");
-  if (dim != 128 || heads % kv_heads || heads / kv_heads > 16)
-    throw std::invalid_argument(
-        "dflash2_block_attn_split: dim must be 128 and heads/kv_heads in [1, 16]");
-  if (block_rows < 1 || rows % block_rows != 0)
-    throw std::invalid_argument("dflash2_block_attn_split: rows must be whole blocks");
-  if (partials == nullptr) throw std::invalid_argument("dflash2_block_attn_split: null partials");
+  check_block_attn_split("dflash2_block_attn_split", rows, heads, kv_heads, dim, block_rows, partials, block_window,
+                         block_causal);
+  const int hpq = heads / kv_heads;
+  // A block's (row, query head) pairs, a warp each, in equal groups.
+  const int pairs = block_rows * hpq;
+  const int groups = (pairs + kBlockAttnPairWarps - 1) / kBlockAttnPairWarps;
+  const int pair_warps = (pairs + groups - 1) / groups;
+  const dim3 grid((rows / block_rows) * groups, kv_heads, kBlockAttnSplits);
+  if (fp32_p)
+    block_attn_split_rows_kernel<true><<<grid, 32 * pair_warps, 0, stream>>>(
+        q, q_row_stride, k_cache, v_cache, block_table, block_tokens, blocks_per_request, block_rows, window, pos,
+        scale, partials, heads, kv_heads, dim, block_window, block_causal, groups, pair_warps);
+  else
+    block_attn_split_rows_kernel<false><<<grid, 32 * pair_warps, 0, stream>>>(
+        q, q_row_stride, k_cache, v_cache, block_table, block_tokens, blocks_per_request, block_rows, window, pos,
+        scale, partials, heads, kv_heads, dim, block_window, block_causal, groups, pair_warps);
+  DGPP_CUDA_OK(cudaGetLastError());
+  const dim3 cgrid(rows, heads);
+  block_attn_combine_kernel<<<cgrid, 32, 0, stream>>>(partials, heads, dim, out);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+
+void dflash2_block_attn_split_by_row(const uint16_t* q, int64_t q_row_stride, const uint16_t* k_cache,
+                                     const uint16_t* v_cache, const int32_t* block_table, int block_tokens,
+                                     int blocks_per_request, int block_rows, int64_t window,
+                                     const int64_t* pos, int rows, int heads, int kv_heads, int dim,
+                                     float scale, float* partials, uint16_t* out, cudaStream_t stream,
+                                     bool fp32_p, bool block_window, bool block_causal) {
+  if (rows <= 0) return;
+  check_block_attn_split("dflash2_block_attn_split_by_row", rows, heads, kv_heads, dim, block_rows, partials,
+                         block_window, block_causal);
   const int hpq = heads / kv_heads;
   const dim3 grid(rows, kv_heads, kBlockAttnSplits);
   if (fp32_p)

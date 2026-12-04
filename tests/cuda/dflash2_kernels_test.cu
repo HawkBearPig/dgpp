@@ -811,6 +811,89 @@ DGPP_TEST(dflash_block_attention_causal_rows_read_no_later_row) {
   require(moved > 0.01f, "the causal block's first row equals the bidirectional block's");
 }
 
+// The split form stages a block's context keys once for all of its rows.
+// A row's walk is the per-row form's key for key, so the partials and the
+// outputs are that form's bit for bit: at a DSpark draft's shape (seven
+// causal rows, eight query heads a kv head), past the window where each
+// row's range starts a key later, where the rows' range counts differ, at
+// a block window, with padding rows, and with little or no context.
+DGPP_TEST(dflash_block_attention_shared_rows_equal_the_per_row_walk) {
+  cudaStream_t s = test_stream();
+  struct Case {
+    const char* name;
+    int block_rows, blocks, heads, kv;
+    int64_t window;
+    std::vector<int64_t> p0;  // a block's first position
+    int pad;                  // trailing padding rows of every block
+    bool fp32_p, block_window, causal;
+  };
+  const std::vector<Case> cases = {
+      {"a DSpark block inside its window", 7, 1, 16, 2, 32768, {5003}, 0, false, false, true},
+      {"past the window", 7, 1, 16, 2, 1000, {5003}, 0, false, false, true},
+      {"range counts that differ by row", 7, 1, 16, 2, 1026, {5003}, 0, false, false, true},
+      {"a block window, two blocks", 16, 2, 8, 2, 2048, {4100, 2900}, 0, true, true, false},
+      {"padding rows", 7, 2, 16, 2, 32768, {1500, 5200}, 3, false, false, true},
+      {"a padding block", 7, 2, 16, 2, 32768, {777, -1}, 0, false, false, true},
+      {"no context", 7, 1, 16, 2, 32768, {0}, 0, false, false, true},
+      {"five context keys", 7, 1, 16, 2, 32768, {5}, 0, false, false, true},
+      {"forty context keys, bidirectional", 8, 1, 4, 2, 24, {40}, 0, false, false, false},
+      {"one query head a kv head", 7, 1, 2, 2, 32768, {3000}, 0, false, false, true},
+  };
+  constexpr int dim = 128, block_tokens = 128, table_blocks = 44;  // 5,632 positions
+  const int64_t slots = static_cast<int64_t>(table_blocks) * block_tokens;
+  std::vector<int32_t> table(table_blocks);
+  for (int b = 0; b < table_blocks; ++b) table[b] = (b * 17 + 5) % table_blocks;  // a scrambled physical order
+  DevBuf dt(table.size() * 4);
+  dt.upload(table.data(), table.size() * 4);
+  int seed = 9100;
+  for (const Case& c : cases) {
+    const int rows = c.block_rows * c.blocks;
+    const auto q = random_bf16_normal(seed++, static_cast<int64_t>(rows) * c.heads * dim, 1.f);
+    const auto k = random_bf16_normal(seed++, slots * c.kv * dim, 1.f);
+    const auto v = random_bf16_normal(seed++, slots * c.kv * dim, 1.f);
+    std::vector<int64_t> pos(rows);
+    for (int b = 0; b < c.blocks; ++b)
+      for (int r = 0; r < c.block_rows; ++r)
+        pos[b * c.block_rows + r] = (c.p0[b] < 0 || r >= c.block_rows - c.pad) ? -1 : c.p0[b] + r;
+    const size_t part_bytes = dgpp::dflash2_block_attn_partials_bytes(rows, c.heads);
+    DevBuf dq(q.size() * 2), dk(k.size() * 2), dv(v.size() * 2), dp(rows * 8);
+    DevBuf out(q.size() * 2), ref(q.size() * 2), parts(part_bytes), ref_parts(part_bytes);
+    dq.upload(q.data(), q.size() * 2);
+    dk.upload(k.data(), k.size() * 2);
+    dv.upload(v.data(), v.size() * 2);
+    dp.upload(pos.data(), rows * 8);
+    DGPP_CUDA_OK(cudaMemsetAsync(parts.p, 0x5a, part_bytes, s));
+    DGPP_CUDA_OK(cudaMemsetAsync(ref_parts.p, 0xa5, part_bytes, s));
+    const float scale = 1.f / std::sqrt(float(dim));
+    dgpp::dflash2_block_attn_split(cb16(dq), c.heads * dim, cb16(dk), cb16(dv), ci32(dt), block_tokens, table_blocks,
+                                   c.block_rows, c.window, ci64(dp), rows, c.heads, c.kv, dim, scale, f32(parts),
+                                   b16(out), s, c.fp32_p, c.block_window, c.causal);
+    dgpp::dflash2_block_attn_split_by_row(cb16(dq), c.heads * dim, cb16(dk), cb16(dv), ci32(dt), block_tokens,
+                                          table_blocks, c.block_rows, c.window, ci64(dp), rows, c.heads, c.kv, dim,
+                                          scale, f32(ref_parts), b16(ref), s, c.fp32_p, c.block_window, c.causal);
+    DGPP_CUDA_OK(cudaStreamSynchronize(s));
+    std::vector<uint8_t> got_parts(part_bytes), want_parts(part_bytes);
+    parts.download(got_parts.data(), part_bytes);
+    ref_parts.download(want_parts.data(), part_bytes);
+    size_t part_diffs = 0;
+    for (size_t i = 0; i < part_bytes; i += 4) part_diffs += std::memcmp(&got_parts[i], &want_parts[i], 4) != 0;
+    require(part_diffs == 0, std::string(c.name) + ": " + std::to_string(part_diffs) + " of " +
+                                 std::to_string(part_bytes / 4) + " partial values differ from the per-row walk");
+    std::vector<uint16_t> got(q.size()), want(q.size());
+    out.download(got.data(), got.size() * 2);
+    ref.download(want.data(), want.size() * 2);
+    size_t diffs = 0, moved = 0;
+    for (size_t i = 0; i < got.size(); ++i) {
+      diffs += got[i] != want[i];
+      moved += got[i] != 0;
+    }
+    require(diffs == 0, std::string(c.name) + ": " + std::to_string(diffs) + " outputs differ from the per-row walk");
+    // Every case but an all-padding block attends something.
+    const bool any = std::any_of(pos.begin(), pos.end(), [](int64_t x) { return x >= 0; });
+    require(!any || moved > got.size() / 4, std::string(c.name) + ": the attention produced nothing");
+  }
+}
+
 DGPP_TEST(dflash_block_attention_skips_context_ceiling_padding) {
   cudaStream_t s = test_stream();
   constexpr int rows = 16, valid = 4, dim = 128, slots = 64;

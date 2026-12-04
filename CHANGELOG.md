@@ -56,6 +56,15 @@ project procedures and design guidance live in `docs/`.
   `tests/cuda/ergo_draft_test.cpp` holds one draft as a bf16 checkpoint, a
   pack and a pack with its own head and compares their proposals at one
   and two ranks.
+- **The block drafters' attention stages a block's context keys once.**
+  The rows of a draft block read the same context keys, and each row's
+  walk fetched them from memory itself, a key at a time. A grid block now
+  stages each tile of keys into shared memory once and every row and query
+  head of the block walks it from there, with the partials and outputs
+  unchanged bit for bit. On Ergo's draft at a 32,768-token context a
+  launch takes 0.99 ms against 2.32, and a decode pass 92.9 ms against
+  100.6 (34.2 against 31.6 tokens/s on the same tokens). The cost grows
+  with the context up to the draft's window, so short prompts see little.
 - **`engine.mtp_schedule_best_option`: the recorded verify depth of the
   larger expected gain.** An engine records a graph for a few verify depths
   and the depth the schedule wants often lies between two of them. A step
