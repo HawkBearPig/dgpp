@@ -56,6 +56,19 @@ project procedures and design guidance live in `docs/`.
   `tests/cuda/ergo_draft_test.cpp` holds one draft as a bf16 checkpoint, a
   pack and a pack with its own head and compares their proposals at one
   and two ranks.
+- **A template for Ergo's 3.08 bpw pack.**
+  `deploy/cluster_ergo_exl3-3.08bpw_w4.example.json` serves
+  `HawkBearPig/Ergo-EXL3-3.08bpw` on four Sparks. Its weights take 102.2
+  GiB a node where the 3.25 bpw pack's take 107.7, so the template holds
+  what that pack cannot hold at once: a 262,144-token pool, a verify depth
+  for each request with all 122 decode graphs, and a 1 GiB prefix cache,
+  with 3.3 GiB available on the head node and 4.0 GiB on the others while
+  it serves. Checked against Amazon's implementation across the layers
+  where the dense width changes (the same experts on all 960 rows,
+  half-layers within 1.2e-3 to 3.6e-3), then booted as shipped and driven
+  from another node through the 3.25 template's test set. Decode summed:
+  50.7 tokens/s at one request, 57.2 at two, 71.0 at four greedy and 65.4
+  at four at temperature 0.8.
 - **Ergo packs may give the dense width for each layer.**
   `quantization_config.widths.dense` is one width or a list of one a layer,
   as the 3.08 bpw pack writes it (6 bits in its first seven layers, 5 in the

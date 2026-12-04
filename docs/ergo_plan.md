@@ -195,8 +195,9 @@ down projections.
 | 3.23 bpw | 5 | 6 | as 3.25 | as 3.25 |
 | 3.08 bpw | 6 in layers 0 to 6, 5 in the rest | 6 | 2 on 10 layers, 3 on 48, 4 on 5 | 3 on 53 layers, 4 on 10 |
 
-The engine reads all three width tables. The 3.25 bpw pack is the one
-measured on the fabric (sections 6 to 8).
+The engine reads all three width tables. Sections 6 to 8 measure the
+3.25 bpw pack on the fabric and section 7.2 the 3.08 bpw pack. The 3.23
+bpw pack has not been loaded.
 
 `models/ergo/binding.hpp` lists every tensor a pack must contain with its
 dtype and shape, and the loader checks a pack against that table before it
@@ -473,6 +474,34 @@ total of verify rows. They take 3.36 GiB a node and the warm-up records
 all of them, so no graph is recorded while serving. One depth for the
 whole batch needs 56 of them, 1.63 GiB, which leaves room for a
 262,144-token pool.
+
+### 7.2 The 3.08 bpw pack
+
+Its weights take 102.2 GiB a node where the 3.25 bpw pack's take 107.7, and
+its resident image 99.8 GiB. The engine's states agree with Amazon's
+implementation over the first sixteen layers of the 60-token prompt, the
+change of the dense width at layer 7 among them: the reference reads 6
+bits in layers 0 to 6 and 5 bits after, as the config says, all 960 rows
+select the same eight experts, and each half-layer differs by 1.2e-3 to
+3.6e-3 per row (median), the 3.25 pack's range. A forward at four ranks
+gives the same 130 digests on every rank.
+
+Its template holds the whole recipe: a 262,144-token pool, a depth for
+each request with the 122 decode graphs, and a 1 GiB prefix cache. The
+plan is 111.67 GiB with 1.51 GiB of page records. The head node's check
+leaves 3.7 GiB and the others' 3.9 to 4.0 GiB. Serving the test set of
+section 7.1, the head node has 3.3 GiB available at its lowest and the
+others 4.0 GiB, with nothing of the server in swap. A token of pool costs
+13.4 KiB with its page records, so the memory left holds about 250,000
+tokens more.
+
+Over HTTP one request of 400 tokens decodes at 50.7 tokens/s greedy and
+40.5 at temperature 0.8. Two greedy requests decode at 57.2 tokens/s
+summed, four at 71.0, and four at temperature 0.8 at 65.4. With prefill
+and queueing in the time that is 47.0, 38.1, 43.2, 54.2 and 55.1, and
+eight requests on the four slots finish at 52 to 54. A 77,000-token
+prompt prefills in 167 s. A request's text differs from the 3.25 pack's,
+and so does the share of the draft's proposals the target accepts.
 
 ## 8. Status
 
