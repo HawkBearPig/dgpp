@@ -1823,11 +1823,11 @@ void Qwen35Model::materialize_gdn(int req, float* dst, int rows) {
   if (dst == nullptr) DGPP_CUDA_OK(cudaMemsetAsync(gdn_pending_ + req, 0, sizeof(int32_t), stream_));
 }
 
-GlmSpecSegments Qwen35Model::spec_segments(int req, int snapshot_row0) const {
-  GlmSpecSegments segs;
+SpecSegments Qwen35Model::spec_segments(int req, int snapshot_row0) const {
+  SpecSegments segs;
   const auto add = [&](void* dst, const void* snapshots, size_t row_stride, size_t bytes) {
     if (segs.count >= kSpecMaxSegments) throw std::logic_error("spec_segments: too many state families");
-    segs.seg[segs.count++] = GlmSpecSegment{dst, snapshots, row_stride, bytes};
+    segs.seg[segs.count++] = SpecSegment{dst, snapshots, row_stride, bytes};
   };
   const size_t row0 = static_cast<size_t>(snapshot_row0);
   if (num_gdn_ > 0) {
@@ -2845,10 +2845,10 @@ Qwen35Model::RowRun Qwen35Model::df_stage_padded(
     h_req_spans_[2 * s + 1] = kBlock;
   }
   decode_rows_ = kRows;
-  glm_upload_i64(h_token_, d_tokens_, kRows, stream_);
-  glm_upload_i32(h_req_ids_, d_req_ids_, kRows, stream_);
-  glm_upload_i64(h_step_pos_, d_step_pos_, kRows, stream_);
-  glm_upload_i32(h_req_spans_, d_req_spans_, 2 * slots, stream_);
+  spec_upload_i64(h_token_, d_tokens_, kRows, stream_);
+  spec_upload_i32(h_req_ids_, d_req_ids_, kRows, stream_);
+  spec_upload_i64(h_step_pos_, d_step_pos_, kRows, stream_);
+  spec_upload_i32(h_req_spans_, d_req_spans_, 2 * slots, stream_);
   if (slots_out) *slots_out = slots;
   if (offs_out) *offs_out = std::move(offs);
   RowRun run;

@@ -60,7 +60,7 @@
 #include "kernels/bf12_companions.hpp"
 #include "kernels/draft_head.hpp"
 #include "kernels/gemm.hpp"
-#include "kernels/glm_spec.hpp"
+#include "kernels/spec_step.hpp"
 #include "kernels/l2_prefetch.hpp"
 #include "kernels/latent_format.hpp"
 #include "models/glm/moe_layer.hpp"
@@ -147,7 +147,7 @@ class MimoModel : public SessionModel<MimoModel> {
   // ---- the session core's hooks (engine/session_model.hpp) --------------------
   Outputs run_rows(const RowRun& run);
   void reset_slot_state(int req);
-  GlmSpecSegments spec_segments(int req, int snapshot_row0 = 0) const;
+  SpecSegments spec_segments(int req, int snapshot_row0 = 0) const;
   // The snapshot is the pool's blocks and the two counters unless the
   // native draft keeps its history rows in it: without them a request may
   // open on the first tokens of a deeper snapshot.

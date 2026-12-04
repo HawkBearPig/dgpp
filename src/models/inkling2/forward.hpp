@@ -59,7 +59,7 @@
 #include "kernels/bf12_companions.hpp"
 #include "kernels/draft_head.hpp"
 #include "kernels/gemm.hpp"
-#include "kernels/glm_spec.hpp"
+#include "kernels/spec_step.hpp"
 #include "kernels/inkling2.hpp"
 #include "kernels/latent_format.hpp"
 #include "models/dflash2/drafter.hpp"
@@ -168,7 +168,7 @@ class Inkling2Model : public SessionModel<Inkling2Model> {
   // ---- the session core's hooks (engine/session_model.hpp) --------------------
   Outputs run_rows(const RowRun& run);
   void reset_slot_state(int req);
-  GlmSpecSegments spec_segments(int, int = 0) const { return GlmSpecSegments{}; }
+  SpecSegments spec_segments(int, int = 0) const { return SpecSegments{}; }
   size_t snapshot_state_bytes() const { return snapshot_bytes_; }
   size_t draft_state_bytes() const { return 0; }
   void write_state_snapshot(int req, uint8_t* dst, int spec_row);

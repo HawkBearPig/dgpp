@@ -3,7 +3,7 @@
 #include <cstdint>
 #include <stdexcept>
 
-#include "kernels/glm_spec.hpp"
+#include "kernels/spec_step.hpp"
 
 namespace dgpp {
 
@@ -15,9 +15,9 @@ struct GraphBatchMapping {
     auto* feeds = core.d_tokens_ + core.max_decode_rows();
     core.step_tokens_ = feeds;
     if (core.graph_batch_map_source_)
-      glm_upload_i32(core.graph_batch_map_source_, core.d_batch_map_, requests, core.stream_);
+      spec_upload_i32(core.graph_batch_map_source_, core.d_batch_map_, requests, core.stream_);
     if (feed_rows > rows || core.graph_batch_map_source_) {
-      glm_spec_gather_feed(feeds, requests, feed_rows, rows, core.d_tokens_, core.stream_,
+      spec_gather_feed(feeds, requests, feed_rows, rows, core.d_tokens_, core.stream_,
                           core.graph_batch_map_source_ ? core.d_batch_map_ : nullptr);
       core.step_tokens_ = core.d_tokens_;
     }
@@ -27,12 +27,12 @@ struct GraphBatchMapping {
       for (int r = 0; r < rows; ++r) core.h_req_ids_[q * rows + r] = q;
     }
     if (core.graph_batch_map_source_)
-      glm_batch_rows(core.d_batch_map_, requests, rows, core.d_req_ids_, core.d_req_spans_, core.stream_);
+      spec_batch_rows(core.d_batch_map_, requests, rows, core.d_req_ids_, core.d_req_spans_, core.stream_);
     else {
-      glm_upload_i32(core.h_req_ids_, core.d_req_ids_, requests * rows, core.stream_);
-      glm_upload_i32(core.h_req_spans_, core.d_req_spans_, 2 * requests, core.stream_);
+      spec_upload_i32(core.h_req_ids_, core.d_req_ids_, requests * rows, core.stream_);
+      spec_upload_i32(core.h_req_spans_, core.d_req_spans_, 2 * requests, core.stream_);
     }
-    glm_spec_positions_batched(core.d_session_pos_, core.d_req_ids_, requests * rows, rows,
+    spec_positions_batched(core.d_session_pos_, core.d_req_ids_, requests * rows, rows,
                                core.max_context_, core.d_step_pos_, core.stream_);
   }
 
@@ -41,12 +41,12 @@ struct GraphBatchMapping {
   // read a prefix of its feed), and the tokens and positions follow them.
   static void inputs_rows(Core& core, int requests, int rows, int feed_rows) {
     auto* feeds = core.d_tokens_ + core.max_decode_rows();
-    glm_upload_i32(core.h_req_ids_, core.d_req_ids_, rows, core.stream_);
-    glm_upload_i32(core.h_req_spans_, core.d_req_spans_, 2 * requests, core.stream_);
-    glm_spec_gather_feed_spans(feeds, rows, feed_rows, core.d_req_ids_, core.d_req_spans_, core.d_tokens_,
+    spec_upload_i32(core.h_req_ids_, core.d_req_ids_, rows, core.stream_);
+    spec_upload_i32(core.h_req_spans_, core.d_req_spans_, 2 * requests, core.stream_);
+    spec_gather_feed_spans(feeds, rows, feed_rows, core.d_req_ids_, core.d_req_spans_, core.d_tokens_,
                                core.stream_);
     core.step_tokens_ = core.d_tokens_;
-    glm_spec_positions_spans(core.d_session_pos_, core.d_req_ids_, core.d_req_spans_, rows, core.max_context_,
+    spec_positions_spans(core.d_session_pos_, core.d_req_ids_, core.d_req_spans_, rows, core.max_context_,
                              core.d_step_pos_, core.stream_);
   }
 
@@ -54,7 +54,7 @@ struct GraphBatchMapping {
     for (int q = 0; q < requests; ++q) {
       const int row0 = q * rows;
       if (!core.graph_batch_map_source_) {
-        glm_spec_commit(verdicts + q, rows, core.derived().spec_segments(q, row0),
+        spec_commit(verdicts + q, rows, core.derived().spec_segments(q, row0),
                         core.d_session_pos_ + q, core.stream_);
         continue;
       }
@@ -81,7 +81,7 @@ struct GraphBatchMapping {
         }
       }
 #endif
-      glm_spec_commit(verdicts + q, rows, segments, core.d_session_pos_, core.stream_, core.d_batch_map_, q);
+      spec_commit(verdicts + q, rows, segments, core.d_session_pos_, core.stream_, core.d_batch_map_, q);
     }
   }
 };

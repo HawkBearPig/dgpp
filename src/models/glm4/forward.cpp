@@ -313,7 +313,7 @@ void Glm4Model::build_layer_objects(const Glm4LayerResident& r) {
 // (the K/V rows are written before any row reads them).
 void Glm4Model::reset_slot_state(int req) { pool_.release_request_blocks(req, stream_); }
 
-GlmSpecSegments Glm4Model::spec_segments(int, int) const { return GlmSpecSegments{}; }
+SpecSegments Glm4Model::spec_segments(int, int) const { return SpecSegments{}; }
 
 void Glm4Model::write_state_snapshot(int, uint8_t* d, int) {
   DGPP_CUDA_OK(cudaMemsetAsync(d, 0, kSnapshotStamp, stream_));

@@ -625,7 +625,7 @@ void GlmDsaModel::build_layer_objects(const GlmDsaLayerResident& r) {
 // cache rows are written before any row reads them), zeroed rings.
 void GlmDsaModel::reset_slot_state(int req) { pool_.reset_request(req, stream_); }
 
-GlmSpecSegments GlmDsaModel::spec_segments(int, int) const { return GlmSpecSegments{}; }
+SpecSegments GlmDsaModel::spec_segments(int, int) const { return SpecSegments{}; }
 
 void GlmDsaModel::write_state_snapshot(int, uint8_t* d, int) {
   DGPP_CUDA_OK(cudaMemsetAsync(d, 0, kSnapshotStamp, stream_));

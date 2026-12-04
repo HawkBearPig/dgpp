@@ -206,7 +206,7 @@ add_library(dgpp_kernels STATIC
   src/kernels/glm_norm.cu
   src/kernels/pick.cu
   src/kernels/sample_pick.cu
-  src/kernels/glm_spec.cu
+  src/kernels/spec_step.cu
   src/kernels/device_copy.cu
   src/kernels/qwen_norm.cu
   src/kernels/qwen_gr.cu

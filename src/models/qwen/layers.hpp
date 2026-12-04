@@ -561,7 +561,7 @@ class QwenPleLayer {
   // hash kernel's publish (qwen_ple_publish_stage) raises a pinned
   // sequence the thread polls; it gathers the rows into staged_ and
   // answers on another pinned word that a device spin-wait
-  // (glm_stage_wait) checks before the gather kernel. The host node it
+  // (spec_stage_wait) checks before the gather kernel. The host node it
   // replaces started ~1.5 ms after its dependency and left the GPU idle
   // at the layer's turn; the thread starts within microseconds.
   bool host_node_ = false;

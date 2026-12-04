@@ -17,7 +17,7 @@ namespace dgpp {
 void dsv41_stream_mean_bf16(const uint16_t* streams, int hc_mult, int hidden, int rows, uint16_t* out,
                             int64_t out_stride, cudaStream_t stream);
 
-// The block rows off the draft rows the core staged (glm_spec_draft_rows'
+// The block rows off the draft rows the core staged (spec_draft_rows'
 // contract: step_pos[r] the accepted rows' positions, -1 padding, tokens[r]
 // their winners; the eager path stages every row real). For each group g
 // of `rows_per_group` rows: P = 1 + max(step_pos) over the group (-1 when

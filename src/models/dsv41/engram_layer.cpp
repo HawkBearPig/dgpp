@@ -1,5 +1,5 @@
 #include "models/dsv41/engram_layer.hpp"
-#include "kernels/glm_spec.hpp"
+#include "kernels/spec_step.hpp"
 
 #include <cstring>
 
@@ -17,7 +17,7 @@ struct Dsv41EngramLayer::StageArgs {
   const Dsv41EngramTables* tables = nullptr;
   // The walk's staging publishes each table's rows as it finishes them
   // (2026-10-20): ready[l] takes the staging's count after table l, the
-  // consumer kernel of that layer spins on it (glm_stage_wait) instead of
+  // consumer kernel of that layer spins on it (spec_stage_wait) instead of
   // the whole staging's join — the first Engram layer no longer waits for
   // the second's rows, and the decode graph keeps its one host node.
   uint64_t* ready = nullptr;  // pinned [layers], null: the prestage's (joined by event)
@@ -318,7 +318,7 @@ void Dsv41EngramLayer::embed(int table_index, int rows, cudaStream_t stream) {
     // An earlier table's rows: the wait kernel bumps the device's count of
     // stagings consumed for the table and spins until the host published
     // that many (the gather's own pace; 30 s is a failure).
-    glm_stage_wait(h_ready_ + table_index, d_ready_ + table_index, h_late_ + table_index, 30'000'000'000ll, stream);
+    spec_stage_wait(h_ready_ + table_index, d_ready_ + table_index, h_late_ + table_index, 30'000'000'000ll, stream);
   } else {
     // The last table's consumer joins the staging's side stream (its
     // gather is the callback's last work; a capture needs the fork joined).

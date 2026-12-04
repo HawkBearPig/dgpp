@@ -62,7 +62,7 @@
 #include "kernels/draft_head.hpp"
 #include "kernels/l2_prefetch.hpp"
 #include "kernels/glm_mhc_launch.hpp"
-#include "kernels/glm_spec.hpp"
+#include "kernels/spec_step.hpp"
 #include "models/dsv41/config.hpp"
 #include "models/dsv41/csa2_layer.hpp"
 #include "models/dsv41/csa2_state.hpp"
@@ -231,7 +231,7 @@ class Dsv41Model : public SessionModel<Dsv41Model> {
   // ---- the session core's hooks --------------------------------------------------
   Outputs run_rows(const RowRun& run);
   void reset_slot_state(int req);
-  GlmSpecSegments spec_segments(int req, int snapshot_row0 = 0) const;
+  SpecSegments spec_segments(int req, int snapshot_row0 = 0) const;
   size_t snapshot_state_bytes() const;
   size_t draft_state_bytes() const { return 0; }
   void write_state_snapshot(int req, uint8_t* dst, int spec_row);

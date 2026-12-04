@@ -34,7 +34,7 @@
 #include "kernels/draft_head.hpp"
 #include "kernels/gemm.hpp"
 #include "kernels/glm_moe_launch.hpp"
-#include "kernels/glm_spec.hpp"
+#include "kernels/spec_step.hpp"
 #include "loaders/resident_stream.hpp"
 #include "models/quant_matrix.hpp"
 #include "common/image_input.hpp"
@@ -323,7 +323,7 @@ class Qwen35Model : public SessionModel<Qwen35Model> {
   // ---- the session core's hooks (engine/session_model.hpp) --------------------
   typename Base::Outputs run_rows(const typename Base::RowRun& run);
   void reset_slot_state(int req);
-  GlmSpecSegments spec_segments(int req, int snapshot_row0 = 0) const;
+  SpecSegments spec_segments(int req, int snapshot_row0 = 0) const;
   size_t snapshot_state_bytes() const;
   // Paged K/V: the draft block reads its own pool plane, so there is no
   // draft ring to snapshot; the core's window row rides the core plan.

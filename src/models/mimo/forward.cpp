@@ -398,7 +398,7 @@ void MimoModel::reset_slot_state(int req) {
                         draft_state_bytes(), stream_));
 }
 
-GlmSpecSegments MimoModel::spec_segments(int, int) const { return GlmSpecSegments{}; }
+SpecSegments MimoModel::spec_segments(int, int) const { return SpecSegments{}; }
 
 void MimoModel::write_state_snapshot(int, uint8_t* d, int) {
   DGPP_CUDA_OK(cudaMemsetAsync(d, 0, kSnapshotStamp, stream_));

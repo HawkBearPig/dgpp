@@ -40,7 +40,7 @@ namespace dgpp {
 // kDecodeRows (8) is the floor and the default; GLM-5.3-Flash's own
 // decode model keeps it as its fixed batch (models/glm/forward.hpp).
 // kSpecRows bounds one request's verify rows (the pending token plus up
-// to kSpecRows - 1 drafts; kernels/glm_spec.hpp's kSpecMaxDrafts mirrors
+// to kSpecRows - 1 drafts; kernels/spec_step.hpp's kSpecMaxDrafts mirrors
 // it).
 constexpr int kDecodeRows = 8;
 constexpr int kDecodeRowsMax = 96;

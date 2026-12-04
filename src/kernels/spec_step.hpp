@@ -24,7 +24,7 @@ namespace dgpp {
 // One rollback segment: `dst` is the live state; the snapshot after row a
 // lives at `snapshots + a * row_stride_bytes`; `bytes` are copied. All
 // three addresses 16-byte aligned, `bytes` and the stride multiples of 16.
-struct GlmSpecSegment {
+struct SpecSegment {
   void* dst = nullptr;
   const void* snapshots = nullptr;
   size_t row_stride_bytes = 0;
@@ -34,9 +34,9 @@ struct GlmSpecSegment {
 
 constexpr int kSpecMaxSegments = 32;  // KDA rec + KDA conv + DSA layers
 
-struct GlmSpecSegments {
+struct SpecSegments {
   int count = 0;
-  GlmSpecSegment seg[kSpecMaxSegments];
+  SpecSegment seg[kSpecMaxSegments];
   // A checkpoint-and-replay family (kernels/kda.hpp KdaReplay, 2026-09-29):
   // no snapshot rows; the pass saved its rows' INPUTS and the next pass
   // replays the accepted ones. The commit copies the saved rows
@@ -57,7 +57,7 @@ struct GlmSpecSegments {
 // always advances *session_pos by verdict->accepted. `rows` is the
 // verify's row count (the graph's T); the kernel never trusts
 // verdict->rows for the copy bound.
-void glm_spec_commit(const PickVerdict* verdict, int rows, const GlmSpecSegments& segments,
+void spec_commit(const PickVerdict* verdict, int rows, const SpecSegments& segments,
                      int64_t* session_pos, cudaStream_t stream,
                      const int32_t* request_map = nullptr, int batch_index = 0);
 
@@ -69,7 +69,7 @@ void glm_spec_commit(const PickVerdict* verdict, int rows, const GlmSpecSegments
 // it (the host stages, then publishes with a release store), sleeping
 // between polls. A wait past `timeout_ns` sets *late (pinned) and lets
 // the replay proceed — loud on the host, never a hung stream.
-void glm_stage_wait(const uint64_t* pinned_stage_seq, uint64_t* device_seq,
+void spec_stage_wait(const uint64_t* pinned_stage_seq, uint64_t* device_seq,
                     uint32_t* pinned_late, int64_t timeout_ns,
                     cudaStream_t stream);
 
@@ -79,7 +79,7 @@ void glm_stage_wait(const uint64_t* pinned_stage_seq, uint64_t* device_seq,
 // the host — polling it — learns the verdict is readable while the
 // replay's tail runs on. (An event record node in the graph stalled every
 // fifth relaunch of the exec; a kernel node does not.)
-void glm_publish_seq(uint64_t* device_seq, uint64_t* pinned_out,
+void spec_publish_seq(uint64_t* device_seq, uint64_t* pinned_out,
                      cudaStream_t stream);
 
 // The confidence publication (2026-09-14, the scheduled verify depth,
@@ -89,7 +89,7 @@ void glm_publish_seq(uint64_t* device_seq, uint64_t* pinned_out,
 // slot's device counter and stores it to `pinned_seq` with a system-scope
 // release — the host, polling the counter with an acquire load, reads the
 // logits that describe the drafts its next replay will verify.
-void glm_publish_f32(const float* src, float* pinned_dst, int count,
+void spec_publish_f32(const float* src, float* pinned_dst, int count,
                      uint64_t* device_seq, uint64_t* pinned_seq,
                      cudaStream_t stream);
 
@@ -103,17 +103,17 @@ void glm_publish_f32(const float* src, float* pinned_dst, int count,
 // request ids[i] and is that request's row i - spans[2 * ids[i]]. The gather
 // reads that row of the request's feed, the positions run on from the
 // request's session position. ids and spans are the walk's device tables.
-void glm_spec_gather_feed_spans(const int64_t* feeds, int rows, int feed_rows, const int32_t* ids,
+void spec_gather_feed_spans(const int64_t* feeds, int rows, int feed_rows, const int32_t* ids,
                                 const int32_t* spans, int64_t* out, cudaStream_t stream);
-void glm_spec_positions_spans(const int64_t* session_pos, const int32_t* ids, const int32_t* spans, int rows,
+void spec_positions_spans(const int64_t* session_pos, const int32_t* ids, const int32_t* spans, int rows,
                               int64_t max_context, int64_t* step_pos, cudaStream_t stream);
-void glm_spec_gather_feed(const int64_t* feeds, int requests, int feed_rows, int rows_per_request,
+void spec_gather_feed(const int64_t* feeds, int requests, int feed_rows, int rows_per_request,
                           int64_t* out, cudaStream_t stream, const int32_t* request_map = nullptr);
 
 // Uploads `count` uint32 words from PINNED, device-mapped host memory with
 // a kernel (system-scope loads: the host wrote them before the handshake
 // above released) — the masks of a slot's rows, behind the stage wait.
-void glm_upload_words(const uint32_t* pinned_src, uint32_t* dst, size_t count,
+void spec_upload_words(const uint32_t* pinned_src, uint32_t* dst, size_t count,
                       cudaStream_t stream);
 
 // Uploads `count` (<= 64) int32 words from a PINNED, device-mapped host
@@ -124,9 +124,9 @@ void glm_upload_words(const uint32_t* pinned_src, uint32_t* dst, size_t count,
 // multi-rank world a peer rank's queued dependency wait at that queue's
 // head blocked the upload (docs/batched_mtp_graph_stall.md). The source is
 // read with system-scope loads: the host wrote it before the launch.
-void glm_upload_i32(const int32_t* pinned_src, int32_t* dst, int count,
+void spec_upload_i32(const int32_t* pinned_src, int32_t* dst, int count,
                     cudaStream_t stream);
-void glm_upload_i64(const int64_t* pinned_src, int64_t* dst, int count,
+void spec_upload_i64(const int64_t* pinned_src, int64_t* dst, int count,
                     cudaStream_t stream);
 
 // The decode rows' metadata from the device position: step_pos[r] =
@@ -135,15 +135,15 @@ void glm_upload_i64(const int64_t* pinned_src, int64_t* dst, int count,
 // `max_context` emits -1, the padding sentinel: a request's lifetime
 // reservation is capped at the ceiling, so the fixed-width verify's tail
 // past it lands in no K/V block, index stripe or state row.
-void glm_spec_positions(const int64_t* session_pos, int rows, int64_t max_context,
+void spec_positions(const int64_t* session_pos, int rows, int64_t max_context,
                         int64_t* step_pos, cudaStream_t stream);
 
 // Fixed slot-major row batch: request_ids[r] selects its device position;
 // the offset within that request's `rows_per_request` group is added when
 // the slot is open. A closed slot has position <= 0 and emits -1 for every
 // row, which is the shared KDA/DSA padding sentinel; so does every row at
-// or past `max_context` (see glm_spec_positions).
-void glm_spec_positions_batched(const int64_t* session_pos,
+// or past `max_context` (see spec_positions).
+void spec_positions_batched(const int64_t* session_pos,
                                 const int32_t* request_ids, int rows,
                                 int rows_per_request, int64_t max_context,
                                 int64_t* step_pos, cudaStream_t stream);
@@ -155,8 +155,8 @@ void glm_spec_positions_batched(const int64_t* session_pos,
 // written at any position — and tokens[r] = winners[0], any valid id).
 // Then *block_pos += accepted and *next_out = verdict->next (the verify's
 // pick is about to be overwritten by the draft's; the token the main stack
-// consumes next survives here for glm_spec_next_tokens).
-void glm_spec_draft_rows(const PickVerdict* verdict, int rows,
+// consumes next survives here for spec_next_tokens).
+void spec_draft_rows(const PickVerdict* verdict, int rows,
                          int64_t* block_pos, int64_t* step_pos, int64_t* tokens,
                          int64_t* next_out, cudaStream_t stream);
 
@@ -164,17 +164,17 @@ void glm_spec_draft_rows(const PickVerdict* verdict, int rows,
 // rows [q * rows_per_request, ...); inactive verdicts (accepted == 0) emit
 // only padding and leave block_pos[q] unchanged. The group index is the
 // request slot unless request_map selects another physical slot (-1: padding).
-void glm_spec_draft_rows_batched(const PickVerdict* verdicts, int requests, int rows_per_request,
+void spec_draft_rows_batched(const PickVerdict* verdicts, int requests, int rows_per_request,
                                  int64_t* block_pos, int64_t* step_pos, int64_t* tokens,
                                  int64_t* next_out, cudaStream_t stream,
                                  const int32_t* request_map = nullptr);
 
 // Two bytes stored by a one-thread kernel (a kernel node where a memset
 // node is not allowed: the kernels-only decode graph).
-void glm_device_store_u8x2(uint8_t* dst, uint8_t a, uint8_t b, cudaStream_t stream);
+void spec_store_u8x2(uint8_t* dst, uint8_t a, uint8_t b, cudaStream_t stream);
 
 // The chained draft row (depth >= 2, 2026-09-06): the single draft block's
-// recursion. After the block's rows off the verdict (glm_spec_draft_rows)
+// recursion. After the block's rows off the verdict (spec_draft_rows)
 // the block runs one more row at position *block_pos + chain_index, fed the
 // previous draft pick (`draft_verdict->next`) as its token and the block's
 // own previous output row as its hidden: row `verify_verdict->accepted - 1`
@@ -185,7 +185,7 @@ void glm_device_store_u8x2(uint8_t* dst, uint8_t a, uint8_t b, cudaStream_t stre
 // and the request span is set to one row. A position at or past
 // `max_context` stages padding (-1) and copies nothing. The counter does
 // not move: everything the row writes is provisional and positional.
-void glm_spec_chain_row(const PickVerdict* verify_verdict, int src_row,
+void spec_chain_row(const PickVerdict* verify_verdict, int src_row,
                         const PickVerdict* draft_verdict,
                         const uint16_t* block_x, int hidden,
                         uint16_t* hidden_cache, const int64_t* block_pos,
@@ -196,7 +196,7 @@ void glm_spec_chain_row(const PickVerdict* verify_verdict, int src_row,
 // The same row for the families whose draft hidden lives in a per-slot
 // window of `window_rows` rows by position (the block's output row lands at
 // window[pos % window_rows]; engine/session_model.hpp's chain).
-void glm_spec_chain_row_window(const PickVerdict* verify_verdict, int src_row,
+void spec_chain_row_window(const PickVerdict* verify_verdict, int src_row,
                                const PickVerdict* draft_verdict,
                                const uint16_t* block_x, int hidden,
                                uint16_t* window, int window_rows,
@@ -218,7 +218,7 @@ void glm_spec_chain_row_window(const PickVerdict* verify_verdict, int src_row,
 // (verify_verdicts[q].accepted == 0) or a position at or past
 // `max_context` stages padding (-1) and copies nothing. The counters do
 // not move.
-void glm_spec_chain_rows_batched(const PickVerdict* verify_verdicts,
+void spec_chain_rows_batched(const PickVerdict* verify_verdicts,
                                  const PickVerdict* draft_verdicts, int requests,
                                  int rows_per_request, const uint16_t* block_x, int hidden,
                                  uint16_t* window, int window_rows, size_t window_stride_elems,
@@ -231,19 +231,19 @@ void glm_spec_chain_rows_batched(const PickVerdict* verify_verdicts,
 // tokens[0] = *next (the verify's), tokens[1 + c] = drafts.v[c]->next (the
 // block's guesses for the tokens after it, one per draft position).
 constexpr int kSpecMaxDrafts = 7;  // kSpecRows - 1 (engine/decode_outputs.hpp)
-struct GlmSpecDrafts {
+struct SpecDrafts {
   const PickVerdict* v[kSpecMaxDrafts] = {};
   int count = 0;
 };
-void glm_spec_next_tokens(const int64_t* next, const GlmSpecDrafts& drafts,
+void spec_next_tokens(const int64_t* next, const SpecDrafts& drafts,
                           int64_t* tokens, cudaStream_t stream);
-inline void glm_spec_next_tokens(const int64_t* next,
+inline void spec_next_tokens(const int64_t* next,
                                  const PickVerdict* draft_verdict,
                                  int64_t* tokens, cudaStream_t stream) {
-  GlmSpecDrafts d;
+  SpecDrafts d;
   d.v[0] = draft_verdict;
   d.count = 1;
-  glm_spec_next_tokens(next, d, tokens, stream);
+  spec_next_tokens(next, d, tokens, stream);
 }
 
 // End-of-replay token feeds for the fixed batch. The plain T=1 graph takes
@@ -252,21 +252,21 @@ inline void glm_spec_next_tokens(const int64_t* next,
 // is a [requests] array; rows_per_request == 1 + drafts.count). Inactive
 // groups are zeroed so a later padded replay always embeds a valid token
 // id.
-void glm_spec_verify_next_tokens_batched(const PickVerdict* verify_verdicts, int requests,
+void spec_verify_next_tokens_batched(const PickVerdict* verify_verdicts, int requests,
                                          int rows_per_request, int64_t* tokens, cudaStream_t stream,
                                          const int32_t* request_map = nullptr);
-void glm_spec_next_tokens_batched(const int64_t* next, const GlmSpecDrafts& drafts, int requests,
+void spec_next_tokens_batched(const int64_t* next, const SpecDrafts& drafts, int requests,
                                   int rows_per_request, int64_t* tokens, cudaStream_t stream,
                                   const int32_t* request_map = nullptr);
-inline void glm_spec_next_tokens_batched(const int64_t* next,
+inline void spec_next_tokens_batched(const int64_t* next,
                                          const PickVerdict* draft_verdicts,
                                          int requests, int rows_per_request,
                                          int64_t* tokens,
                                          cudaStream_t stream) {
-  GlmSpecDrafts d;
+  SpecDrafts d;
   d.v[0] = draft_verdicts;
   d.count = 1;
-  glm_spec_next_tokens_batched(next, d, requests, rows_per_request, tokens,
+  spec_next_tokens_batched(next, d, requests, rows_per_request, tokens,
                                stream);
 }
 
@@ -274,6 +274,6 @@ inline void glm_spec_next_tokens_batched(const int64_t* next,
 
 namespace dgpp {
 // Expand compact batch groups to physical request IDs; -1 is padding.
-void glm_batch_rows(const int32_t* map, int requests, int rows_per_request, int32_t* ids,
+void spec_batch_rows(const int32_t* map, int requests, int rows_per_request, int32_t* ids,
                     int32_t* spans, cudaStream_t stream);
 }  // namespace dgpp

@@ -670,11 +670,11 @@ void Dsv41Model::reset_slot_state(int req) {
   }
 }
 
-GlmSpecSegments Dsv41Model::spec_segments(int req, int snapshot_row0) const {
-  GlmSpecSegments segs;
+SpecSegments Dsv41Model::spec_segments(int req, int snapshot_row0) const {
+  SpecSegments segs;
   const auto add = [&](void* dst, const void* snapshots, size_t row_stride, size_t bytes) {
     if (segs.count >= kSpecMaxSegments) throw std::logic_error("spec_segments: too many state families");
-    segs.seg[segs.count++] = GlmSpecSegment{dst, snapshots, row_stride, bytes};
+    segs.seg[segs.count++] = SpecSegment{dst, snapshots, row_stride, bytes};
   };
   const size_t tail_bytes = 2 * kCsa2Latent * sizeof(float);
   for (int t = 0; t < tails_; ++t)

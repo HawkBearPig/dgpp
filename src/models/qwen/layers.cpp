@@ -2,7 +2,7 @@
 
 #include <ctime>
 
-#include "kernels/glm_spec.hpp"
+#include "kernels/spec_step.hpp"
 
 #include <chrono>
 
@@ -1739,12 +1739,12 @@ void QwenPleLayer::embed(const int64_t* tokens, int rows, const int32_t* req_ids
       use_pre_ = false;
       *h_pre_need_ = pre_publishes_ - 1;
       DGPP_CUDA_OK(cudaMemcpyAsync(d_pre_wait_seq_, h_pre_need_, sizeof(uint64_t), cudaMemcpyHostToDevice, stream));
-      glm_stage_wait(h_pre_done_seq_, d_pre_wait_seq_, h_late_, /*timeout_ns=*/int64_t{120} * 1000000000, stream);
+      spec_stage_wait(h_pre_done_seq_, d_pre_wait_seq_, h_late_, /*timeout_ns=*/int64_t{120} * 1000000000, stream);
       if (pre_check_) {
         // The self-check: the main channel's gather as well, then the two
         // stagings compared on the host (the stream synced here).
         pre_check_ = false;
-        glm_stage_wait(h_done_seq_, d_wait_seq_, h_late_, /*timeout_ns=*/int64_t{120} * 1000000000, stream);
+        spec_stage_wait(h_done_seq_, d_wait_seq_, h_late_, /*timeout_ns=*/int64_t{120} * 1000000000, stream);
         DGPP_CUDA_OK(cudaStreamSynchronize(stream));
         const size_t row_bytes = static_cast<size_t>(w_.hash_heads) * stage_code_bytes();
         const size_t scale_bytes = static_cast<size_t>(w_.hash_heads) * stage_scale_bytes();
@@ -1769,7 +1769,7 @@ void QwenPleLayer::embed(const int64_t* tokens, int rows, const int32_t* req_ids
     } else {
       // The device waits for the thread's answer (a 2 us poll; a walk's
       // rows arrive within a few hundred microseconds of the publish).
-      glm_stage_wait(h_done_seq_, d_wait_seq_, h_late_, /*timeout_ns=*/int64_t{120} * 1000000000, stream);
+      spec_stage_wait(h_done_seq_, d_wait_seq_, h_late_, /*timeout_ns=*/int64_t{120} * 1000000000, stream);
     }
     gather_staged(staged_, rows, stream);
     staged_rows_ = 0;

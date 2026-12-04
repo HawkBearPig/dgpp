@@ -255,7 +255,7 @@ GlmDiagnosticModel::GlmDiagnosticModel(const GlmTextConfig& cfg, const std::stri
   // pipeline drain the decode path refuses). Addresses are stable for the
   // model's lifetime — the graph bakes them. All four are DEVICE-MAPPED:
   // the graph uploads them with kernels that read the pinned buffers
-  // directly (glm_upload_i32/i64), never memcpy nodes — a memcpy node
+  // directly (spec_upload_i32/i64), never memcpy nodes — a memcpy node
   // rides the process-shared copy-engine queue, the batched-MTP graph
   // stall (docs/batched_mtp_graph_stall.md). Under UVA the host pointer
   // IS the device pointer; the check below pins that.

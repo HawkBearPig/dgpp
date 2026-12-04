@@ -49,7 +49,7 @@
 #include "engine/decode_outputs.hpp"
 #include "engine/memory_plan.hpp"
 #include "engine/session_model.hpp"
-#include "kernels/glm_spec.hpp"
+#include "kernels/spec_step.hpp"
 #include "kernels/l2_prefetch.hpp"
 #include "kernels/latent_format.hpp"
 #include "models/dflash2/drafter.hpp"
@@ -148,7 +148,7 @@ class ErgoModel : public SessionModel<ErgoModel> {
   // ---- the session core's hooks (engine/session_model.hpp) --------------------
   Outputs run_rows(const RowRun& run);
   void reset_slot_state(int req);
-  GlmSpecSegments spec_segments(int, int = 0) const { return GlmSpecSegments{}; }
+  SpecSegments spec_segments(int, int = 0) const { return SpecSegments{}; }
   size_t snapshot_state_bytes() const { return snapshot_bytes_; }
   size_t draft_state_bytes() const { return 0; }
   void write_state_snapshot(int req, uint8_t* dst, int spec_row);

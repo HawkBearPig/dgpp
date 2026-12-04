@@ -24,7 +24,7 @@
 #include "kernels/dflash2.hpp"
 #include "kernels/dsv41_dspark.hpp"
 #include "kernels/glm_norm.hpp"
-#include "kernels/glm_spec.hpp"
+#include "kernels/spec_step.hpp"
 #include "kernels/kernels.hpp"
 #include "kernels/qsa.hpp"
 #include "kernels/qwen_mtp.hpp"
@@ -805,7 +805,7 @@ void QwenModel::head_dump_record(const uint16_t* hidden, int rows, cudaStream_t 
   // Kernel nodes only: the captured decode graph refuses copy-engine nodes.
   device_copy(head_dump_ring_ + static_cast<size_t>(slot) * slot_elems, hidden,
                   static_cast<size_t>(rows) * H * 2, stream);
-  glm_device_store_u8x2(head_dump_meta_ + static_cast<size_t>(slot) * 2, static_cast<uint8_t>(rows),
+  spec_store_u8x2(head_dump_meta_ + static_cast<size_t>(slot) * 2, static_cast<uint8_t>(rows),
                         static_cast<uint8_t>(head_dump_site_), stream);
 }
 
@@ -1599,11 +1599,11 @@ QwenModel::Outputs QwenModel::forward(const std::vector<int64_t>& token_ids, boo
 // Sessions: the decode rows.
 // ---------------------------------------------------------------------------
 
-GlmSpecSegments QwenModel::spec_segments(int req, int snapshot_row0) const {
-  GlmSpecSegments segs;
+SpecSegments QwenModel::spec_segments(int req, int snapshot_row0) const {
+  SpecSegments segs;
   const auto add = [&](void* dst, const void* snapshots, size_t row_stride, size_t bytes) {
     if (segs.count >= kSpecMaxSegments) throw std::logic_error("spec_segments: too many state families");
-    segs.seg[segs.count++] = GlmSpecSegment{dst, snapshots, row_stride, bytes};
+    segs.seg[segs.count++] = SpecSegment{dst, snapshots, row_stride, bytes};
   };
   const size_t row0 = static_cast<size_t>(snapshot_row0);
   if (num_gdn_ > 0) {

@@ -51,7 +51,7 @@
 #include "engine/session_model.hpp"
 #include "kernels/bf12_companions.hpp"
 #include "kernels/gemm.hpp"
-#include "kernels/glm_spec.hpp"
+#include "kernels/spec_step.hpp"
 #include "kernels/l2_prefetch.hpp"
 #include "kernels/latent_format.hpp"
 #include "models/flint/config.hpp"
@@ -125,7 +125,7 @@ class FlintModel : public SessionModel<FlintModel> {
   // ---- the session core's hooks (engine/session_model.hpp) --------------------
   Outputs run_rows(const RowRun& run);
   void reset_slot_state(int req);
-  GlmSpecSegments spec_segments(int, int = 0) const { return GlmSpecSegments{}; }
+  SpecSegments spec_segments(int, int = 0) const { return SpecSegments{}; }
   // The snapshot is the pool's blocks and the two counters: a request may
   // open on the first tokens of a deeper one.
   bool attaches_within_snapshot() const { return true; }
