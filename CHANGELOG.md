@@ -69,8 +69,8 @@ project procedures and design guidance live in `docs/`.
   and off, a tool call and its result, a long prompt, and one and four
   concurrent requests. Decode summed: 50.7 tokens/s at one request, 75.0 at
   four greedy and 70.1 at four at temperature 0.8. A 524,288-token pool
-  also boots and passes the 3.25 template's whole test set, and leaves the
-  head node 0.2 to 0.4 GiB, where a pass takes 8 % longer.
+  also boots and passes the 3.25 template's whole test set, with 0.2 to
+  0.4 GiB available on the head node.
 - **Ergo packs may give the dense width for each layer.**
   `quantization_config.widths.dense` is one width or a list of one a layer,
   as the 3.08 bpw pack writes it (6 bits in its first seven layers, 5 in the

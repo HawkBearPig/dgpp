@@ -493,11 +493,10 @@ Its template holds a 491,520-token pool, a depth for each request with the
 GiB, and nothing of the server is in swap. A token of pool costs 13.4 KiB
 with its page records.
 
-The pool stops short of 524,288 tokens for the head node's sake. That pool
-boots and serves, and leaves the head node 0.2 to 0.4 GiB, where the same
-pass takes 105 ms in place of 97: the kernel reclaims memory beside the
-server's host thread. With 0.6 GiB or more available the pass time is the
-one measured with 3 GiB to spare.
+The pool stops short of 524,288 tokens to leave the head node that room.
+A 524,288-token pool boots and serves too, with 0.2 to 0.4 GiB available
+on the head node: 97 and 94 ms a pass and 75 to 76 tokens/s summed at four
+requests on one boot, 105 ms and 66 on another.
 
 Over HTTP on the shipped shape one request of 400 tokens decodes at 50.7
 tokens/s, four greedy requests at 75.0 summed and four at temperature 0.8
