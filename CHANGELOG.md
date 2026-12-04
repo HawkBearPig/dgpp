@@ -3,7 +3,7 @@
 The history by milestone. `PLAN.md` has the milestones' exit gates;
 project procedures and design guidance live in `docs/`.
 
-## Unreleased
+## v0.3.0 — 2026-12-04
 
 - **Ergo's 3.08 bpw template has its row set.** One campaign on the
   template as shipped, four Sparks, a release-preset build of `2f407153`:
