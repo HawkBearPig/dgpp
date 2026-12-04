@@ -354,19 +354,25 @@ about 70 µs, mostly out of the cache, and the small kernels about 75.
 Measured on four Sparks with `ergo_forward_check --graph-steps` (the graph
 engine's replays, a 68-token code prompt, a different prompt per request,
 the 3.25 bpw pack, the template's settings: the `flag` transport, FP8
-key/value rows, the 4-bit draft pack with its own head). The template
-names the draft model and the scheduled verify depth (`engine.mtp_schedule`): a pass verifies the pending
-token and the leading proposals that the draft's confidence backs, then
-proposes the next seven tokens. The template models a pass as 46.3 ms plus
-9.5 ms a verify row, the schedule's two
-constants (`mtp_schedule_base_ms` and `mtp_schedule_row_ms`). Tokens/s is
-the sum over the live requests:
+key/value rows, the 4-bit draft pack with its own head, one verify depth a
+batch from four options). The template names the draft model and the
+scheduled verify depth (`engine.mtp_schedule`): a pass verifies the
+pending token and the leading proposals that the draft's confidence backs,
+then proposes the next seven tokens. The template models a pass as 46.3 ms
+plus 9.5 ms a verify row, the schedule's two constants
+(`mtp_schedule_base_ms` and `mtp_schedule_row_ms`). Tokens/s is the sum
+over the live requests:
 
 | live requests | no draft, ms a step | no draft, tokens/s | draft, tokens a pass | draft, ms a pass | draft, tokens/s |
 |---|---|---|---|---|---|
-| 1 | 39.2 | 25.5 | 4.02 | 90.6 | 44.3 |
-| 2 | 56.1 | 35.7 | 7.52 | 129.6 | 58.0 |
-| 4 | 78.8 | 50.8 | 12.62 | 172.5 | 73.2 |
+| 1 | 39.2 | 25.5 | 4.25 | 96.9 | 43.9 |
+| 2 | 56.1 | 35.7 | 7.98 | 152.5 | 52.4 |
+| 4 | 78.8 | 50.8 | 14.83 | 215.4 | 68.8 |
+
+Over HTTP, with prefill and the stream's start in the time, the template
+gives 38 tokens/s on one request of 400 tokens, 52 on four greedy requests
+and 41 on four at temperature 0.8, with the first text after 0.4 s at one
+request and 1.0 s at four.
 
 The draft's rows count the passes after the sixteenth of eighty, past the
 ones that record a graph. The transcript is the plain decode's token for token at
@@ -399,23 +405,31 @@ the flag kernel. A 68-token prefill takes 380 ms (179 tokens/s).
 
 ### 7.1 Memory
 
-The template's plan at four request slots and a 262,144-token pool is
-117.61 GiB a rank: 107.70 GiB of weights, 3.31 GiB of keys and values (the
-full layers' FP8 rows and the draft's bf16 planes, 13.3 KiB a token),
-0.67 GiB of draft weights, 0.98 GiB of prefix cache, 0.29 GiB of window
-rings, 3.85 GiB of recorded decode graphs and 0.8 GiB of activations,
-expert scratch and engine buffers. A pass with the draft's block is about
-2,000 kernel nodes and its graph holds 28 MiB, half on the device and half
-on the host, and the scheduled verify depths at four request slots make
-136 of them. The plan counts each at 29 MiB. With the graphs in the plan
-the template keeps 0.5 GiB beyond it (`engine.memory_headroom_gib`), so it
-boots on a node with 118.11 GiB free. The head node has 118.6 GiB free
-with nothing else running. A build or a test run on the head node leaves about
-1 GiB of page cache that the kernel does not count as available.
+The weights are 107.70 GiB of a node's 123, so the context, the prefix
+cache and the recorded decode graphs share about 4 GiB, and the template
+is sized to that. Its plan at four request slots and a 131,072-token pool
+is 112.94 GiB a rank: 107.70 GiB of weights, 1.66 GiB of keys and values
+(the full layers' FP8 rows and the draft's bf16 planes, 13.3 KiB a token),
+0.67 GiB of draft weights, 0.25 GiB of prefix cache, 0.29 GiB of window
+rings, 1.59 GiB of recorded decode graphs and 0.8 GiB of activations,
+expert scratch and engine buffers.
 
-A rank at the template's shape with the FP8 draft, every graph recorded
-and no prefix cache held 117.04 GiB against 116.88 planned. The load does
-not peak above that: the loader frees its 2.7 GiB pinned staging mirror
+A pass with the draft's block is about 2,000 kernel nodes and its graph
+holds 28 MiB, half on the device and half on the host. The plan counts
+each at 29 MiB. The template schedules one verify depth a batch from four
+options, which makes 56 graphs. A depth for each request
+(`engine.mtp_schedule_per_request`) makes 104 at four options, 2.95 GiB.
+The check then refuses the head node even at a 32,768-token pool, by
+0.03 GiB.
+
+The check keeps 3 GiB beyond the plan, and a serving rank uses 2 of them:
+the plan does not count what the process holds besides its own
+allocations. On the head node the check sees 116.5 GiB free once the bus
+is up, the rank listens with 1.6 GiB available, and four concurrent
+streams leave 1.5 to 1.6 GiB. The other ranks have 0.2 to 0.3 GiB more. A
+build or a test run on the head node leaves about 1 GiB of page cache that
+the kernel does not count as available. The load does not peak above the
+running footprint: the loader frees its 2.7 GiB pinned staging mirror
 before the caches are allocated.
 
 ## 8. Status
@@ -456,16 +470,18 @@ The draft model runs and is not tuned:
   same depth choices on the code prompt and gives 42.5 against 42.1
   tokens/s there and 39.0 against 38.9 on the chat answer, so the template
   keeps its pair.
-* A batched pass verifies each request's own depth
-  (`engine.mtp_schedule_per_request`, on in the template): the batch takes
-  the draft rows of highest predicted survival across its requests, on the
-  greedy picker and on the sampling picker `dgpp-serve` builds. On four
-  different prompts at four live requests the draft gives 65.5 tokens/s
-  against 46.5 plain, and on two prompts at two requests 60.4 against 35.0.
-  At one request it gives 42.1 against 25.6 on a code prompt and 38.9 on a
-  chat answer. One depth for the whole batch verifies rows that fail: in
-  one traced pass a request had all seven proposals accepted and its three
-  neighbours none, and the batch verified three rows of each.
+* A batched pass can verify each request's own depth
+  (`engine.mtp_schedule_per_request`): the batch takes the draft rows of
+  highest predicted survival across its requests, on the greedy picker and
+  on the sampling picker `dgpp-serve` builds. In the table's form it gives
+  58.0 tokens/s at two requests and 73.2 at four, against the template's
+  52.4 and 68.8. On four different prompts it gives 65.5 against 46.5
+  plain, and on two prompts at two requests 60.4 against 35.0. One depth
+  for the whole batch verifies rows that fail: in one traced pass a
+  request had all seven proposals accepted and its three neighbours none,
+  and the batch verified three rows of each. The rule's graphs do not fit
+  a node beside this pack (section 7.1), so the template leaves it off. At one request the draft gives 42.1 against 25.6 on a code
+  prompt and 38.9 on a chat answer.
 * A sampled request drafts the block's argmax (the family's
   `engine.mtp_draft` default) and follows the schedule. At temperature 0.8
   the draft gives 70.2 tokens/s against 46.4 plain at four requests. A
@@ -528,9 +544,9 @@ Open levers, largest first:
   could rise to the port's rate, about 15 % less wire time a fold.
 * A walk of 2,048 rows is 11 % faster a token than two of 1,024 (621
   against 559 tokens/s on a 2,048-token prompt), since a walk reads every
-  expert's weights once. It costs 0.75 GiB of buffers a rank. The
-  template's 262,144-token pool leaves the head node no room for that, so
-  the chunk stays at 1,024.
+  expert's weights once. It costs 0.75 GiB of buffers a rank, which the
+  head node does not have beside the template's pool, so the chunk stays
+  at 1,024.
 * A layer as two row blocks, one block's fold on the wire while the other
   computes, is 4 % slower than the one-block walk: the fold's copies and
   the experts share the memory system.

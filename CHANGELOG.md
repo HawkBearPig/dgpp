@@ -56,15 +56,20 @@ project procedures and design guidance live in `docs/`.
   `tests/cuda/ergo_draft_test.cpp` holds one draft as a bf16 checkpoint, a
   pack and a pack with its own head and compares their proposals at one
   and two ranks.
-- **Ergo's recorded decode graphs are in its memory plan, and the plan
-  check's headroom is a key.** A pass with the draft's block records a
-  graph of about 28 MiB, and the scheduled verify depths at four request
-  slots make 136 of them, 3.7 GiB that the plan did not count. The plan
-  now counts the variants a warm-up records for a family that says what
-  one holds (`graph_variant_bytes`, Ergo's 29 MiB with the draft and 11
-  without). `engine.memory_headroom_gib` sets what a rank keeps free beyond
-  the plan (3 GiB by default). The Ergo template keeps 0.5 GiB: its plan is
-  117.61 GiB a rank and boots on the head node's 118.6 GiB.
+- **Ergo's recorded decode graphs are in its memory plan, the plan
+  check's headroom is a key, and the template is sized to a real boot.** A
+  pass with the draft's block records a graph of about 28 MiB. The plan now
+  counts the variants a warm-up records for a family that says what one
+  holds (`graph_variant_bytes`, Ergo's 29 MiB with the draft and 11
+  without), and `engine.memory_headroom_gib` sets what a rank keeps free
+  beyond the plan (3 GiB by default). Ergo's weights leave about 4 GiB of a
+  node for the context, the prefix cache and the graphs. The template
+  shipped a 262,144-token pool and a depth for each request, which the
+  check refuses on a serving rank: its plan is 117.61 GiB and a rank sees
+  116.5 GiB free once its bus is up. The template now holds 131,072 tokens,
+  a 0.25 GiB prefix cache and one verify depth a batch from four options
+  (56 graphs, 1.59 GiB): the plan is 112.94 GiB, the head node listens with
+  1.6 GiB available and keeps 1.5 GiB under four concurrent streams.
 - **Two published draft packs for Ergo, and the template names one.**
   `HawkBearPig/Ergo-dspark-EXL3-4bit` holds Amazon's draft with its layers
   at 4 bits and proposes through Ergo's head.
