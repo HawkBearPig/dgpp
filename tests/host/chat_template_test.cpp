@@ -254,8 +254,8 @@ DGPP_TEST(reasoning_effort_edge_nativeControlsForEveryCheckpoint) {
 // only a prompt the template left unsettled does — Flint's and MiMo's
 // generation prompts, never a GLM or Qwen one (they open <think> or
 // close the block), so the declaration is the family's alone and a
-// prompt's tokens never select it. DeepSeek serves through its own
-// prompt builder (dsv41_prompt_test pins its tails).
+// prompt's tokens never select it. DeepSeek and Ergo use native prompt
+// builders covered by their own prompt tests.
 DGPP_TEST(generation_prompt_tails_across_the_cached_checkpoints) {
   namespace fs = std::filesystem;
   const char* hub_env = std::getenv("HF_HUB_CACHE");
@@ -277,7 +277,9 @@ DGPP_TEST(generation_prompt_tails_across_the_cached_checkpoints) {
     } catch (const std::exception&) {
       continue;  // a drafter or another non-served checkpoint
     }
-    if (arch == dgpp::ModelArchitecture::DeepseekV41 || arch == dgpp::ModelArchitecture::DeepseekV4) continue;
+    if (arch == dgpp::ModelArchitecture::DeepseekV41 || arch == dgpp::ModelArchitecture::DeepseekV4 ||
+        arch == dgpp::ModelArchitecture::Ergo)
+      continue;
     // The family's declaration, as apps/dgpp_serve.cpp's ServeFamily states it.
     const bool family_declares = arch == dgpp::ModelArchitecture::Flint ||
                                  arch == dgpp::ModelArchitecture::MimoV2 ||
