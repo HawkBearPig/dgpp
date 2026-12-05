@@ -23,7 +23,10 @@ void require(bool cond, const std::string& what) {
 }
 
 dgpp::FlintTextConfig release_config() {
-  const auto t = dgpp::minijson::parse(flint_test::config_json());
+  // A parse's values view the text they came from: it lives until the
+  // config has copied what it keeps.
+  const std::string text = flint_test::config_json();
+  const auto t = dgpp::minijson::parse(text);
   return dgpp::FlintTextConfig::parse(t.root);
 }
 
