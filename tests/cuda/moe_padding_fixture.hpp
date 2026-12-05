@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <random>
@@ -68,7 +69,10 @@ void check_decoder_neighbor(Model& model, Model& reference, const std::vector<in
   };
   const auto padded = live_row(model, true);
   const auto full = live_row(reference, false);
-  if (padded.empty() || padded.size() != full.size() ||
+  if (full.empty() || !std::all_of(full.begin(), full.end(), [](float v) { return std::isfinite(v); }) ||
+      std::all_of(full.begin(), full.end(), [](float v) { return v == 0.f; }))
+    throw std::runtime_error("live decoder produced no finite nonzero reference logits");
+  if (padded.size() != full.size() ||
       std::memcmp(padded.data(), full.data(), padded.size() * sizeof(float)) != 0)
     throw std::runtime_error("a closed decoder changed its live neighbor at the same shape");
 }
