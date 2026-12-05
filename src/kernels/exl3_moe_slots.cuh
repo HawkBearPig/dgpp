@@ -3,10 +3,10 @@
 // slot t * (top_k + 1) + j is row t's routed expert j, j == top_k the shared
 // expert; the expert-view table holds three entries per expert and the
 // shared expert's triple at shared_view_base; a launch serves the
-// equal-expert runs of the expert-sorted order (kernels/glm_moe_launch.hpp).
+// equal-expert runs of the expert-sorted order (kernels/moe_launch.hpp).
 #include <cstdint>
 
-#include "kernels/glm_moe_launch.hpp"
+#include "kernels/moe_launch.hpp"
 
 namespace dgpp {
 namespace exl3 {
@@ -28,7 +28,7 @@ __device__ __forceinline__ int view_base_of(const int32_t* __restrict__ ids, int
 // The block's run: the 16-row tile (kMT 1) at position blockIdx.y, which
 // computes when it leads a run of up to kMoeRunTileRows rows (every
 // position when `runs` is null); the 64-row tile (kMT 4) from the order
-// kernel's group list after the run lengths (glm_moe_launch.hpp): entry
+// kernel's group list after the run lengths (moe_launch.hpp): entry
 // blockIdx.y = position | rows << 16, -1 past the last group.
 template <int kMT>
 __device__ __forceinline__ bool run_block_rows(const int32_t* __restrict__ runs, int slots, int* p, int* L) {

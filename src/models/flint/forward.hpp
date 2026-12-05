@@ -51,13 +51,13 @@
 #include "engine/session_model.hpp"
 #include "kernels/bf12_companions.hpp"
 #include "kernels/gemm.hpp"
-#include "kernels/glm_spec.hpp"
+#include "kernels/spec_step.hpp"
 #include "kernels/l2_prefetch.hpp"
 #include "kernels/latent_format.hpp"
 #include "models/flint/config.hpp"
 #include "models/flint/layers.hpp"
 #include "models/flint/loader.hpp"
-#include "models/mimo/kv_pool.hpp"
+#include "models/kv_pool.hpp"
 #include "models/qwen/moe_layer.hpp"
 
 namespace dgpp {
@@ -116,7 +116,7 @@ class FlintModel : public SessionModel<FlintModel> {
   using Base::session_snapshot_bytes;
 
   const FlintTextConfig& config() const { return cfg_; }
-  const MimoKvPool& kv_pool() const { return pool_; }
+  const KvPool& kv_pool() const { return pool_; }
   LatentFormat kv_format() const { return pool_.shape().format; }
   // Route traces on the eager DECODE rows too (the prefill walk's are
   // always staged while the core's route traces are on). Off by default.
@@ -125,7 +125,7 @@ class FlintModel : public SessionModel<FlintModel> {
   // ---- the session core's hooks (engine/session_model.hpp) --------------------
   Outputs run_rows(const RowRun& run);
   void reset_slot_state(int req);
-  GlmSpecSegments spec_segments(int, int = 0) const { return GlmSpecSegments{}; }
+  SpecSegments spec_segments(int, int = 0) const { return SpecSegments{}; }
   // The snapshot is the pool's blocks and the two counters: a request may
   // open on the first tokens of a deeper one.
   bool attaches_within_snapshot() const { return true; }
@@ -136,8 +136,8 @@ class FlintModel : public SessionModel<FlintModel> {
   void read_state_snapshot(int, const uint8_t*) {}
   void read_draft_snapshot(int, const uint8_t*) {}
   bool has_pool() const { return true; }
-  MimoKvPool& pool() { return pool_; }
-  const MimoKvPool& pool() const { return pool_; }
+  KvPool& pool() { return pool_; }
+  const KvPool& pool() const { return pool_; }
   void graph_prepare();
   // No draft block: every draft entry refuses (the serving app never
   // enables MTP for this family).
@@ -202,7 +202,7 @@ class FlintModel : public SessionModel<FlintModel> {
   size_t gemm_ws_bytes_ = 0;
   FlintGemmWorkspace gw_;
   FlintGlobalsResident globals_;
-  GlmMoeConfig moe_cfg_;
+  MoeConfig moe_cfg_;
   int n_split_ = FlintAttentionLayer::default_decode_splits();
   std::vector<int> moe_ordinal_;  // [layers]: the MoE layer's slot, -1 for dense
 
@@ -211,7 +211,7 @@ class FlintModel : public SessionModel<FlintModel> {
   std::unique_ptr<FlintBf16Mlp> dense_;
   std::unique_ptr<QwenMoeLayer> moe_;
 
-  MimoKvPool pool_;  // every layer's paged K/V
+  KvPool pool_;  // every layer's paged K/V
 
   // Activations [M rows] (the token rows, the head's outputs and the tail
   // mirrors are the core's).

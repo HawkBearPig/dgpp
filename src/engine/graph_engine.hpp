@@ -41,7 +41,7 @@
 #include "engine/tp_bus.hpp"
 #include "engine/verify_schedule.hpp"
 #include "kernels/device_copy.hpp"
-#include "kernels/glm_spec.hpp"
+#include "kernels/spec_step.hpp"
 #include "net/bus_kernel.hpp"
 #include "net/collective_bus.hpp"
 
@@ -2363,7 +2363,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
           model_->session_graph_capture_batch_rows(total, k, rows_per_request_);
           record_stage_gate(index, 0, total);
           picker_->record(model_->stream(), rows_pick_inputs(k, total));
-          glm_publish_seq(d_verdict_seq_ + index, h_verdict_seq_ + index, model_->stream());
+          spec_publish_seq(d_verdict_seq_ + index, h_verdict_seq_ + index, model_->stream());
           snapshot_verify_rows(/*req=*/0, total, /*first_row=*/0);
           model_->session_graph_capture_commit_batch(picker_->device_verdict(0));
           model_->session_graph_capture_block_draft_batch(picker_->device_verdict(0), k);
@@ -2487,7 +2487,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
 
   // `rows`: the verify's rows per request (rows_per_request_, or a reduced-
   // depth batch's; then the fed tokens are the compacted copy in the
-  // front scratch, glm_spec_gather_feed).
+  // front scratch, spec_gather_feed).
   DevicePicker::Inputs verify_pick_inputs(int requests, int rows = -1) const {
     if (rows < 0) rows = rows_per_request_;
     DevicePicker::Inputs in = scalar_pick_inputs(/*slot=*/0);
@@ -2819,12 +2819,12 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
   // the device table. Only a sampling engine has masks.
   void record_stage_gate(int index, int row0, int rows) {
     if (!sampling_) return;
-    glm_stage_wait(h_stage_seq_ + index, d_stage_seq_ + index,
+    spec_stage_wait(h_stage_seq_ + index, d_stage_seq_ + index,
                    h_stage_late_ + index, /*timeout_ns=*/30'000'000'000ll,
                    model_->stream());
     const size_t words = static_cast<size_t>(rows) * mask_stride_;
     const size_t off = static_cast<size_t>(row0) * mask_stride_;
-    glm_upload_words(h_masks_ + off, d_masks_ + off, words, model_->stream());
+    spec_upload_words(h_masks_ + off, d_masks_ + off, words, model_->stream());
   }
   void publish_stage(int index) {
     if (!sampling_) return;
@@ -2848,7 +2848,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
         record_stage_gate(req, req * rows_per_request_, rows_per_request_);
         picker_->record(model_->stream(), scalar_sampling_inputs(req));
         (void)parity;
-        glm_publish_seq(d_verdict_seq_ + req, h_verdict_seq_ + req,
+        spec_publish_seq(d_verdict_seq_ + req, h_verdict_seq_ + req,
                         model_->stream());
         model_->session_graph_capture_commit(
             req, picker_->device_verdict(0), /*rows=*/1);
@@ -2886,7 +2886,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
                                        /*feed_rows=*/reduced ? rows_per_request_ : 0);
     record_stage_gate(req, req * rows_per_request_, rows);
     picker_->record(model_->stream(), scalar_sampling_inputs(req, rows));
-    glm_publish_seq(d_verdict_seq_ + req, h_verdict_seq_ + req,
+    spec_publish_seq(d_verdict_seq_ + req, h_verdict_seq_ + req,
                     model_->stream());
     snapshot_verify_rows(req, rows, /*first_row=*/0);
     model_->session_graph_capture_commit(req, picker_->device_verdict(0), rows);
@@ -2965,7 +2965,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
                                      request, depth_, dst, model_->stream());
       src = dst;
     }
-    glm_publish_f32(src, h_conf_ + static_cast<size_t>(req) * conf_rows_, conf_rows_,
+    spec_publish_f32(src, h_conf_ + static_cast<size_t>(req) * conf_rows_, conf_rows_,
                     d_conf_seq_ + req, h_conf_seq_ + req, model_->stream());
   }
   // The eager draft's confidence (a slot's open, or a host re-draft): no
@@ -3176,7 +3176,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
     else throw std::logic_error("graph engine: mixed verify has no batch inputs");
     record_stage_gate(index, 0, total);
     picker_->record(model_->stream(), verify_pick_inputs(k, rows));
-    glm_publish_seq(d_verdict_seq_ + index, h_verdict_seq_ + index,
+    spec_publish_seq(d_verdict_seq_ + index, h_verdict_seq_ + index,
                     model_->stream());
     snapshot_verify_rows(/*req=*/0, total, /*first_row=*/0);
     model_->session_graph_capture_commit_batch(picker_->device_verdict(0));
@@ -3298,7 +3298,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
     else throw std::logic_error("graph engine: mixed verify has no batch inputs");
     record_stage_gate(index, 0, rows);
     picker_->record(model_->stream(), verify_pick_inputs(k));
-    glm_publish_seq(d_verdict_seq_ + index, h_verdict_seq_ + index, model_->stream());
+    spec_publish_seq(d_verdict_seq_ + index, h_verdict_seq_ + index, model_->stream());
     model_->session_graph_capture_commit_batch(picker_->device_verdict(0));
     model_->session_graph_capture_verify_next_tokens_batch(picker_->device_verdict(0));
   }

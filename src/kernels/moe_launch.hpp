@@ -1,11 +1,11 @@
 #pragma once
 // Launchers for the MoE kernels (DESIGN §7.4; semantics in
-// models/glm/moe.hpp). All deterministic (fixed reduction/selection order)
+// models/moe.hpp). All deterministic (fixed reduction/selection order)
 // and CUDA-graph capturable: no scratch, no host reads.
 #include "common/dtypes.hpp"
 #include <cuda_runtime.h>
 
-#include "models/glm/moe.hpp"
+#include "models/moe.hpp"
 
 namespace dgpp {
 
@@ -22,7 +22,7 @@ namespace dgpp {
 // inputs (near-tie certification needs every expert's true biased score).
 void launch_moe_router(const uint16_t* hidden, const uint16_t* gate,
                        const float* bias, int32_t* ids, float* weights,
-                       float* scores, float* biased, const GlmMoeConfig& cfg,
+                       float* scores, float* biased, const MoeConfig& cfg,
                        int tokens, cudaStream_t stream,
                        int* counters = nullptr,
                        bool allow_tiled = true);
@@ -35,7 +35,7 @@ void launch_moe_router(const uint16_t* hidden, const uint16_t* gate,
 // device int64 [n_tokens] in the hidden rows' order.
 void launch_moe_hash_routes(const int64_t* tokens, const int32_t* tid2eid,
                             const float* scores, int32_t* ids, float* weights,
-                            const GlmMoeConfig& cfg, int vocab, int n_tokens,
+                            const MoeConfig& cfg, int vocab, int n_tokens,
                             cudaStream_t stream);
 
 // swiglu with asymmetric clamps: gate clamp_max only, up clamp both; two
@@ -146,6 +146,12 @@ void launch_dense_mma_f32(const uint16_t* act, size_t act_stride,
 void launch_moe_segment(const int32_t* ids, int tokens, int top_k,
                         int n_experts, int32_t* rows, int32_t* slot_row,
                         MoeSegment* segs, cudaStream_t stream, const int64_t* positions = nullptr);
+
+// Stable compaction of nonempty routed segments. Capacity bounds the number
+// of nonempty experts (min(experts, tokens * top_k)); unused entries are zero.
+// Row offsets and expert ids are preserved, so the grouped MMA chain is unchanged.
+void compact_moe_segments(const MoeSegment* input, MoeSegment* output, int experts,
+                          int capacity, cudaStream_t);
 
 // The compact tile list (2026-09-29, the hybrid's 8K prefill profile): a
 // grouped launch whose grid is n_segs x ceil(max_rows / tile_rows) sizes
@@ -369,10 +375,10 @@ void launch_moe_grouped_mma_fp4_ref_f32(const uint16_t* act, size_t act_stride,
                                         const int32_t* act_rows = nullptr,
                                         int variant = 0);
 void launch_dense_mma_fp4_bf16(const uint16_t* act, size_t act_stride,
-                               const GlmFp4Matrix& w, uint16_t* out, int m, int n,
+                               const Fp4Matrix& w, uint16_t* out, int m, int n,
                                int k, cudaStream_t stream);
 void launch_dense_mma_fp4_f32(const uint16_t* act, size_t act_stride,
-                              const GlmFp4Matrix& w, float* out, int m, int n,
+                              const Fp4Matrix& w, float* out, int m, int n,
                               int k, cudaStream_t stream);
 // The dense matrix through the PRODUCTION ldmatrix kernel (the grouped
 // launcher with one segment): bitwise the dense reference above
@@ -508,7 +514,7 @@ void launch_moe_slot_gate_up_swiglu_mixed(const uint16_t* x, size_t x_stride, co
 // the NF4I8 codebook, bf16 per 128); the shared expert's entries are
 // always format 0.
 // The NF4I8 checkpoint's H32 input rotation (kMoeInputHadamard32,
-// models/glm/moe.hpp) is the layer's: the grouped launchers read rows the
+// models/moe.hpp) is the layer's: the grouped launchers read rows the
 // layer rotated (kernels/hadamard32.cu); the slot gate/up launcher takes
 // the rotated token rows as `x_routed` (nullptr: the rows of `x`), which
 // the routed slots stage while the shared slot stages `x`; the slot down

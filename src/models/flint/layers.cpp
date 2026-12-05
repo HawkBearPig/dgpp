@@ -7,7 +7,7 @@
 #include <vector>
 
 #include "common/cuda_check.hpp"
-#include "kernels/glm_moe_launch.hpp"
+#include "kernels/moe_launch.hpp"
 #include "kernels/qsa.hpp"
 #include "kernels/sink_attn.hpp"
 

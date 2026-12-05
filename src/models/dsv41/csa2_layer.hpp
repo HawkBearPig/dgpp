@@ -69,7 +69,7 @@ struct Csa2Config {
 };
 
 struct Csa2LayerWeights {
-  GlmQuantMatrix wq_a, wkv, wq_b, wo_a, wo_b;  // fp8, 32 x 32 grids
+  QuantMatrix wq_a, wkv, wq_b, wo_a, wo_b;  // fp8, 32 x 32 grids
   // The EXL3 pack's projections (docs/deepseek_v41_flash_exl3_plan.md §3):
   // set instead of the fp8 / bf16 members (wo_a one matrix per local
   // group; the compressors and the indexer's wq_b / wk EXL3 too). Every
@@ -80,7 +80,7 @@ struct Csa2LayerWeights {
   const uint16_t* q_norm = nullptr;
   const uint16_t* kv_norm = nullptr;
   const float* attn_sink = nullptr;    // f32 [local_heads]
-  GlmQuantMatrix idx_wq_b;             // index sources
+  QuantMatrix idx_wq_b;             // index sources
   const uint16_t* idx_wp = nullptr;
   const uint16_t* idx_wk = nullptr;    // kv sources
   const uint16_t* idx_k_norm = nullptr;
@@ -300,7 +300,7 @@ class Csa2Layer {
   // consumed. An in-layer window's byte budget (the L2 holds 24 MB).
   static constexpr size_t kWindowBudget = size_t{18} << 20;
   bool windows() const { return prefetch_windows_ && prefetch_ != nullptr && prefetch_->enabled(); }
-  void window_fp8(const GlmQuantMatrix& m);
+  void window_fp8(const QuantMatrix& m);
   void open_output_window(cudaStream_t stream);  // wo_a / wo_b, before the selection and the attention
   WeightPrefetcher* prefetch_ = nullptr;
   bool prefetch_windows_ = false;  // enabled for this decode / draft enqueue

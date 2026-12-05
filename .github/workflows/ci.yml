@@ -49,3 +49,5 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - run: python3 scripts/docs_check.py
+      - name: Shared engine code keeps neutral names
+        run: python3 scripts/shared_names_check.py

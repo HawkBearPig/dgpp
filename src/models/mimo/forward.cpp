@@ -14,7 +14,7 @@
 #include "kernels/device_copy.hpp"
 #include "kernels/add_rmsnorm.hpp"
 #include "kernels/bf12_companions.hpp"
-#include "kernels/glm_moe_launch.hpp"
+#include "kernels/moe_launch.hpp"
 #include "kernels/glm_norm.hpp"
 #include "kernels/kernels.hpp"
 #include "kernels/mimo_attn.hpp"
@@ -132,7 +132,7 @@ MimoModel::MimoModel(const MimoTextConfig& cfg, const std::string& checkpoint_di
 
   const MimoLocalGeometry& geo = loader_.geometry();
   {
-    MimoKvPoolShape shape;
+    KvPoolShape shape;
     shape.kv_heads = pool_kv_heads(cfg_, geo, mtp_);
     shape.k_dim = cfg_.head_dim;
     shape.v_dim = cfg_.v_head_dim;
@@ -233,7 +233,7 @@ size_t MimoModel::kv_block_bytes_static(const MimoTextConfig& cfg, int tp_rank, 
   const MimoHeadSharding head = tp_world > 1 ? MimoHeadSharding::VocabSharded : MimoHeadSharding::Full;
   const MimoLocalGeometry geo = MimoLocalGeometry::from_config(cfg, tp_rank, tp_world, head);
   const auto bytes = [&](int64_t tokens) {
-    MimoKvPoolShape shape;
+    KvPoolShape shape;
     shape.kv_heads = pool_kv_heads(cfg, geo, mtp);
     shape.k_dim = cfg.head_dim;
     shape.v_dim = cfg.v_head_dim;
@@ -241,7 +241,7 @@ size_t MimoModel::kv_block_bytes_static(const MimoTextConfig& cfg, int tp_rank, 
     shape.max_requests = 1;
     shape.token_slots = tokens;
     shape.format = kv_format;
-    return MimoKvPool::cache_bytes(shape) - PagedBlockTable::table_bytes(1, tokens / kBlockTokens);
+    return KvPool::cache_bytes(shape) - PagedBlockTable::table_bytes(1, tokens / kBlockTokens);
   };
   return bytes(2 * kBlockTokens) - bytes(kBlockTokens);
 }
@@ -307,7 +307,7 @@ MimoModel::MemoryPlan MimoModel::plan_memory(const MimoTextConfig& cfg, int max_
   }
   plan.add("gemm workspace (at least)", size_t{64} << 20);
   {
-    MimoKvPoolShape shape;
+    KvPoolShape shape;
     shape.kv_heads = pool_kv_heads(cfg, geo, mtp);
     shape.k_dim = cfg.head_dim;
     shape.v_dim = cfg.v_head_dim;
@@ -317,7 +317,7 @@ MimoModel::MemoryPlan MimoModel::plan_memory(const MimoTextConfig& cfg, int max_
     shape.format = kv_format;
     plan.add(kv_format == LatentFormat::kFp8 ? "kv cache pool (K/V fp8 rows + scales, every layer, the draft's included)"
                                              : "kv cache pool (K/V bf16, every layer, the draft's included)",
-             MimoKvPool::cache_bytes(shape));
+             KvPool::cache_bytes(shape));
   }
   {
     size_t core_dev = 0, core_pin = 0;
@@ -334,10 +334,10 @@ MimoModel::MemoryPlan MimoModel::plan_memory(const MimoTextConfig& cfg, int max_
     size_t layers = MimoAttentionLayer::scratch_bytes(cfg, geo.local_heads, max_tokens, rows, n_split);
     layers += MimoDenseMlp::scratch_bytes(cfg, geo.local_dense_inter, max_tokens);
     plan.add("layer objects (attention, dense MLP)", layers);
-    const GlmMoeConfig moe_cfg = cfg.moe_config(static_cast<int>(geo.local_inter));
+    const MoeConfig moe_cfg = cfg.moe_config(static_cast<int>(geo.local_inter));
     const int slots = residency == MimoResidency::Resident ? cfg.num_moe_layers() : 0;
     size_t moe_pinned = 0;
-    const size_t moe_dev = GlmMoeLayer::scratch_bytes(moe_cfg, max_tokens, rows, slots, &moe_pinned);
+    const size_t moe_dev = MoeLayer::scratch_bytes(moe_cfg, max_tokens, rows, slots, &moe_pinned);
     plan.add("moe scratch (routed slots, graph tables)", moe_dev, moe_pinned);
   }
   if (mtp && cfg.mtp_layers_loaded == 3) {
@@ -358,8 +358,8 @@ size_t MimoModel::session_snapshot_bytes(const MimoTextConfig& cfg, int, bool mt
   return bytes;
 }
 
-GlmMoeWeights MimoModel::moe_view(const MimoMoeResident& m) {
-  GlmMoeWeights w;
+MoeWeights MimoModel::moe_view(const MimoMoeResident& m) {
+  MoeWeights w;
   w.router_gate = m.router;
   w.router_bias = m.router_bias;
   w.experts = nullptr;
@@ -375,7 +375,7 @@ void MimoModel::build_layer_objects(const MimoLayerResident& r) {
   }
   if (r.moe) {
     if (!moe_) {
-      moe_ = std::make_unique<GlmMoeLayer>(moe_view(r.moe_w), moe_cfg_, max_tokens_, max_decode_rows_, table_slots());
+      moe_ = std::make_unique<MoeLayer>(moe_view(r.moe_w), moe_cfg_, max_tokens_, max_decode_rows_, table_slots());
     } else {
       moe_->rebind(moe_view(r.moe_w));
     }
@@ -398,7 +398,7 @@ void MimoModel::reset_slot_state(int req) {
                         draft_state_bytes(), stream_));
 }
 
-GlmSpecSegments MimoModel::spec_segments(int, int) const { return GlmSpecSegments{}; }
+SpecSegments MimoModel::spec_segments(int, int) const { return SpecSegments{}; }
 
 void MimoModel::write_state_snapshot(int, uint8_t* d, int) {
   DGPP_CUDA_OK(cudaMemsetAsync(d, 0, kSnapshotStamp, stream_));
@@ -407,7 +407,7 @@ void MimoModel::write_state_snapshot(int, uint8_t* d, int) {
 // ---------------------------------------------------------------------------
 // The boundary prefetch windows (bit-identical on or off).
 // ---------------------------------------------------------------------------
-void MimoModel::prefetch_fp8(const GlmQuantMatrix& m) {
+void MimoModel::prefetch_fp8(const QuantMatrix& m) {
   if (m.payload) prefetch_.add(m.payload, static_cast<size_t>(m.rows) * static_cast<size_t>(m.cols));
   if (m.scales) prefetch_.add(m.scales, m.scale_bytes());
 }

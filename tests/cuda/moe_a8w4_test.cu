@@ -39,7 +39,7 @@
 #include "common/cuda_check.hpp"
 #include "common/dtypes.hpp"
 #include "kernels/act_quant.hpp"
-#include "kernels/glm_moe_launch.hpp"
+#include "kernels/moe_launch.hpp"
 #include "kernels/latent_format.hpp"
 #include "kernels/moe_a8w4.hpp"
 #include "kernels/scale_gemm.hpp"

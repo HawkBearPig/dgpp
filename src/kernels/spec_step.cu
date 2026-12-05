@@ -1,4 +1,4 @@
-#include "kernels/glm_spec.hpp"
+#include "kernels/spec_step.hpp"
 #include "kernels/pdl.cuh"
 
 #include <algorithm>
@@ -46,7 +46,7 @@ constexpr size_t kUnit = 16;  // one uint4 per thread per iteration
 // smaller segment's end exit. Block (0,0)'s thread 0 owns the position
 // advance so it happens exactly once whether or not anything copies.
 __global__ void spec_commit_kernel(const PickVerdict* __restrict__ verdict, int rows,
-                                   GlmSpecSegments segments, int64_t* __restrict__ session_pos,
+                                   SpecSegments segments, int64_t* __restrict__ session_pos,
                                    const int32_t* request_map, int batch_index) {
   dgpp_pdl_wait();
   const int req = request_map ? request_map[batch_index] : 0;
@@ -73,7 +73,7 @@ __global__ void spec_commit_kernel(const PickVerdict* __restrict__ verdict, int 
   if (accepted >= rows) return;  // every row stood: nothing to retract
   if (blockIdx.y >= static_cast<unsigned>(segments.count)) return;  // position-only configuration
 
-  const GlmSpecSegment& s = segments.seg[blockIdx.y];
+  const SpecSegment& s = segments.seg[blockIdx.y];
   const size_t units = s.bytes / kUnit;
   const uint4* src = reinterpret_cast<const uint4*>(
       static_cast<const char*>(s.snapshots) +
@@ -133,7 +133,7 @@ __global__ void spec_draft_rows_kernel(const PickVerdict* __restrict__ verdict,
 }
 
 __global__ void spec_next_tokens_kernel(const int64_t* __restrict__ next,
-                                        GlmSpecDrafts drafts,
+                                        SpecDrafts drafts,
                                         int64_t* __restrict__ tokens) {
   dgpp_pdl_wait();
   tokens[0] = *next;
@@ -242,7 +242,7 @@ __global__ void spec_verify_next_tokens_batched_kernel(const PickVerdict* __rest
 }
 
 __global__ void spec_next_tokens_batched_kernel(const int64_t* __restrict__ next,
-                                                GlmSpecDrafts drafts, int rows_per_request,
+                                                SpecDrafts drafts, int rows_per_request,
                                                 int64_t* __restrict__ tokens,
                                                 const int32_t* request_map) {
   dgpp_pdl_wait();
@@ -408,92 +408,92 @@ __global__ void upload_words_kernel(const uint32_t* __restrict__ src,
 
 }  // namespace
 
-void glm_stage_wait(const uint64_t* pinned_stage_seq, uint64_t* device_seq,
+void spec_stage_wait(const uint64_t* pinned_stage_seq, uint64_t* device_seq,
                     uint32_t* pinned_late, int64_t timeout_ns,
                     cudaStream_t stream) {
   if (pinned_stage_seq == nullptr || device_seq == nullptr ||
       pinned_late == nullptr || timeout_ns < 1)
-    throw std::invalid_argument("glm_stage_wait: null argument/timeout");
+    throw std::invalid_argument("spec_stage_wait: null argument/timeout");
   stage_wait_kernel<<<1, 32, 0, stream>>>(pinned_stage_seq, device_seq,
                                           pinned_late, timeout_ns);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
-void glm_publish_seq(uint64_t* device_seq, uint64_t* pinned_out,
+void spec_publish_seq(uint64_t* device_seq, uint64_t* pinned_out,
                      cudaStream_t stream) {
   if (device_seq == nullptr || pinned_out == nullptr)
-    throw std::invalid_argument("glm_publish_seq: null argument");
+    throw std::invalid_argument("spec_publish_seq: null argument");
   publish_seq_kernel<<<1, 32, 0, stream>>>(device_seq, pinned_out);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
-void glm_publish_f32(const float* src, float* pinned_dst, int count,
+void spec_publish_f32(const float* src, float* pinned_dst, int count,
                      uint64_t* device_seq, uint64_t* pinned_seq,
                      cudaStream_t stream) {
   if (src == nullptr || pinned_dst == nullptr || device_seq == nullptr ||
       pinned_seq == nullptr || count < 1 || count > 32)
-    throw std::invalid_argument("glm_publish_f32: null argument/count");
+    throw std::invalid_argument("spec_publish_f32: null argument/count");
   publish_f32_kernel<<<1, 32, 0, stream>>>(src, pinned_dst, count, device_seq,
                                            pinned_seq);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
-void glm_spec_gather_feed(const int64_t* feeds, int requests, int feed_rows, int rows_per_request,
+void spec_gather_feed(const int64_t* feeds, int requests, int feed_rows, int rows_per_request,
                           int64_t* out, cudaStream_t stream, const int32_t* request_map) {
   if (feeds == nullptr || out == nullptr || requests < 1 || rows_per_request < 1 ||
       feed_rows < rows_per_request || requests * rows_per_request > 1024)
-    throw std::invalid_argument("glm_spec_gather_feed: null argument/shape");
+    throw std::invalid_argument("spec_gather_feed: null argument/shape");
   gather_feed_kernel<<<1, 256, 0, stream>>>(feeds, requests, feed_rows, rows_per_request, out,
                                             request_map);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
-void glm_spec_gather_feed_spans(const int64_t* feeds, int rows, int feed_rows, const int32_t* ids,
+void spec_gather_feed_spans(const int64_t* feeds, int rows, int feed_rows, const int32_t* ids,
                                 const int32_t* spans, int64_t* out, cudaStream_t stream) {
   if (feeds == nullptr || ids == nullptr || spans == nullptr || out == nullptr || rows < 1 || rows > 1024 ||
       feed_rows < 1)
-    throw std::invalid_argument("glm_spec_gather_feed_spans: null argument/shape");
+    throw std::invalid_argument("spec_gather_feed_spans: null argument/shape");
   gather_feed_spans_kernel<<<1, 256, 0, stream>>>(feeds, rows, feed_rows, ids, spans, out);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
-void glm_spec_positions_spans(const int64_t* session_pos, const int32_t* ids, const int32_t* spans, int rows,
+void spec_positions_spans(const int64_t* session_pos, const int32_t* ids, const int32_t* spans, int rows,
                               int64_t max_context, int64_t* step_pos, cudaStream_t stream) {
   if (session_pos == nullptr || ids == nullptr || spans == nullptr || step_pos == nullptr)
-    throw std::invalid_argument("glm_spec_positions_spans: null argument");
-  if (rows < 1 || rows > kPickMaxRows) throw std::invalid_argument("glm_spec_positions_spans: row shape");
-  if (max_context < 1) throw std::invalid_argument("glm_spec_positions_spans: context ceiling");
+    throw std::invalid_argument("spec_positions_spans: null argument");
+  if (rows < 1 || rows > kPickMaxRows) throw std::invalid_argument("spec_positions_spans: row shape");
+  if (max_context < 1) throw std::invalid_argument("spec_positions_spans: context ceiling");
   spec_positions_spans_kernel<<<1, kPickMaxRows, 0, stream>>>(session_pos, ids, spans, rows, max_context, step_pos);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
-void glm_upload_words(const uint32_t* pinned_src, uint32_t* dst, size_t count,
+void spec_upload_words(const uint32_t* pinned_src, uint32_t* dst, size_t count,
                       cudaStream_t stream) {
   if (pinned_src == nullptr || dst == nullptr || count == 0)
-    throw std::invalid_argument("glm_upload_words: null argument/count");
+    throw std::invalid_argument("spec_upload_words: null argument/count");
   const unsigned blocks = static_cast<unsigned>(
       std::min<size_t>((count + 255) / 256, 256));
   upload_words_kernel<<<blocks, 256, 0, stream>>>(pinned_src, dst, count);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
-void glm_spec_commit(const PickVerdict* verdict, int rows, const GlmSpecSegments& segments,
+void spec_commit(const PickVerdict* verdict, int rows, const SpecSegments& segments,
                      int64_t* session_pos, cudaStream_t stream, const int32_t* request_map,
                      int batch_index) {
   if (verdict == nullptr || session_pos == nullptr)
-    throw std::invalid_argument("glm_spec_commit: null verdict/position");
+    throw std::invalid_argument("spec_commit: null verdict/position");
   if (rows < 1 || rows > kPickMaxRows)
-    throw std::invalid_argument("glm_spec_commit: rows outside [1, " +
+    throw std::invalid_argument("spec_commit: rows outside [1, " +
                                 std::to_string(kPickMaxRows) + "]");
   if (segments.count < 0 || segments.count > kSpecMaxSegments)
-    throw std::invalid_argument("glm_spec_commit: segment count");
+    throw std::invalid_argument("spec_commit: segment count");
   size_t max_units = 0;
   for (int i = 0; i < segments.count; ++i) {
-    const GlmSpecSegment& s = segments.seg[i];
+    const SpecSegment& s = segments.seg[i];
     if (!aligned16(s.dst) || !aligned16(s.snapshots) ||
         s.bytes % kUnit != 0 || s.row_stride_bytes % kUnit != 0)
       throw std::invalid_argument(
-          "glm_spec_commit: segment " + std::to_string(i) +
+          "spec_commit: segment " + std::to_string(i) +
           " must be 16-byte aligned with 16-byte-multiple sizes");
     max_units = std::max(max_units, s.bytes / kUnit);
   }
@@ -501,7 +501,7 @@ void glm_spec_commit(const PickVerdict* verdict, int rows, const GlmSpecSegments
   if (replay) {
     if (!aligned16(segments.replay_dst) || !aligned16(segments.replay_src) || segments.replay_bytes % kUnit != 0 ||
         segments.replay_request_stride_bytes % kUnit != 0 || segments.replay_pending == nullptr)
-      throw std::invalid_argument("glm_spec_commit: the replay rows must be 16-byte aligned with a pending counter");
+      throw std::invalid_argument("spec_commit: the replay rows must be 16-byte aligned with a pending counter");
     max_units = std::max(max_units, segments.replay_bytes / kUnit);
   }
   // A single block still runs (the position advance) when no segment
@@ -516,14 +516,14 @@ void glm_spec_commit(const PickVerdict* verdict, int rows, const GlmSpecSegments
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
-void glm_upload_i32(const int32_t* pinned_src, int32_t* dst, int count,
+void spec_upload_i32(const int32_t* pinned_src, int32_t* dst, int count,
                     cudaStream_t stream) {
-  launch_upload_words("glm_upload_i32", pinned_src, dst, count, stream);
+  launch_upload_words("spec_upload_i32", pinned_src, dst, count, stream);
 }
 
-void glm_upload_i64(const int64_t* pinned_src, int64_t* dst, int count,
+void spec_upload_i64(const int64_t* pinned_src, int64_t* dst, int count,
                     cudaStream_t stream) {
-  launch_upload_words("glm_upload_i64", pinned_src, dst, count, stream);
+  launch_upload_words("spec_upload_i64", pinned_src, dst, count, stream);
 }
 
 
@@ -535,78 +535,78 @@ __global__ void store_u8x2_kernel(uint8_t* __restrict__ dst, uint8_t a, uint8_t 
 }
 }  // namespace
 
-void glm_device_store_u8x2(uint8_t* dst, uint8_t a, uint8_t b, cudaStream_t stream) {
-  if (dst == nullptr) throw std::invalid_argument("glm_device_store_u8x2: null");
+void spec_store_u8x2(uint8_t* dst, uint8_t a, uint8_t b, cudaStream_t stream) {
+  if (dst == nullptr) throw std::invalid_argument("spec_store_u8x2: null");
   store_u8x2_kernel<<<1, 1, 0, stream>>>(dst, a, b);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
-void glm_spec_positions(const int64_t* session_pos, int rows, int64_t max_context,
+void spec_positions(const int64_t* session_pos, int rows, int64_t max_context,
                         int64_t* step_pos, cudaStream_t stream) {
-  if (rows < 1 || rows > kPickMaxRows) throw std::invalid_argument("glm_spec_positions: rows");
-  if (max_context < 1) throw std::invalid_argument("glm_spec_positions: context ceiling");
+  if (rows < 1 || rows > kPickMaxRows) throw std::invalid_argument("spec_positions: rows");
+  if (max_context < 1) throw std::invalid_argument("spec_positions: context ceiling");
   spec_positions_kernel<<<1, kPickMaxRows, 0, stream>>>(session_pos, rows, max_context, step_pos);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
-void glm_spec_positions_batched(const int64_t* session_pos,
+void spec_positions_batched(const int64_t* session_pos,
                                 const int32_t* request_ids, int rows,
                                 int rows_per_request, int64_t max_context,
                                 int64_t* step_pos, cudaStream_t stream) {
   if (session_pos == nullptr || request_ids == nullptr || step_pos == nullptr)
-    throw std::invalid_argument("glm_spec_positions_batched: null argument");
+    throw std::invalid_argument("spec_positions_batched: null argument");
   if (rows < 1 || rows > kPickMaxRows || rows_per_request < 1 ||
       rows % rows_per_request != 0)
-    throw std::invalid_argument("glm_spec_positions_batched: row shape");
-  if (max_context < 1) throw std::invalid_argument("glm_spec_positions_batched: context ceiling");
+    throw std::invalid_argument("spec_positions_batched: row shape");
+  if (max_context < 1) throw std::invalid_argument("spec_positions_batched: context ceiling");
   spec_positions_batched_kernel<<<1, kPickMaxRows, 0, stream>>>(
       session_pos, request_ids, rows, rows_per_request, max_context, step_pos);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
-void glm_spec_draft_rows(const PickVerdict* verdict, int rows,
+void spec_draft_rows(const PickVerdict* verdict, int rows,
                          int64_t* block_pos, int64_t* step_pos, int64_t* tokens,
                          int64_t* next_out, cudaStream_t stream) {
   if (verdict == nullptr || block_pos == nullptr || step_pos == nullptr ||
       tokens == nullptr || next_out == nullptr)
-    throw std::invalid_argument("glm_spec_draft_rows: null argument");
+    throw std::invalid_argument("spec_draft_rows: null argument");
   if (rows < 1 || rows > kPickMaxRows)
-    throw std::invalid_argument("glm_spec_draft_rows: rows outside [1, " +
+    throw std::invalid_argument("spec_draft_rows: rows outside [1, " +
                                 std::to_string(kPickMaxRows) + "]");
   spec_draft_rows_kernel<<<1, kPickMaxRows, 0, stream>>>(verdict, rows, block_pos, step_pos, tokens,
                                                          next_out);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
-void glm_spec_draft_rows_batched(const PickVerdict* verdicts, int requests, int rows_per_request,
+void spec_draft_rows_batched(const PickVerdict* verdicts, int requests, int rows_per_request,
                                  int64_t* block_pos, int64_t* step_pos, int64_t* tokens,
                                  int64_t* next_out, cudaStream_t stream,
                                  const int32_t* request_map) {
   if (verdicts == nullptr || block_pos == nullptr || step_pos == nullptr ||
       tokens == nullptr || next_out == nullptr)
-    throw std::invalid_argument("glm_spec_draft_rows_batched: null argument");
+    throw std::invalid_argument("spec_draft_rows_batched: null argument");
   if (requests < 1 || requests > kPickMaxRequests ||
       rows_per_request < 1 || requests * rows_per_request > kPickMaxRows)
-    throw std::invalid_argument("glm_spec_draft_rows_batched: request shape");
+    throw std::invalid_argument("spec_draft_rows_batched: request shape");
   spec_draft_rows_batched_kernel<<<requests, 32, 0, stream>>>(
       verdicts, rows_per_request, block_pos, step_pos, tokens, next_out, request_map);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
-void glm_spec_next_tokens(const int64_t* next, const GlmSpecDrafts& drafts,
+void spec_next_tokens(const int64_t* next, const SpecDrafts& drafts,
                           int64_t* tokens, cudaStream_t stream) {
   if (next == nullptr || tokens == nullptr)
-    throw std::invalid_argument("glm_spec_next_tokens: null argument");
+    throw std::invalid_argument("spec_next_tokens: null argument");
   if (drafts.count < 1 || drafts.count > kSpecMaxDrafts)
-    throw std::invalid_argument("glm_spec_next_tokens: draft count");
+    throw std::invalid_argument("spec_next_tokens: draft count");
   for (int c = 0; c < drafts.count; ++c)
     if (drafts.v[c] == nullptr)
-      throw std::invalid_argument("glm_spec_next_tokens: null draft verdict");
+      throw std::invalid_argument("spec_next_tokens: null draft verdict");
   spec_next_tokens_kernel<<<1, 1, 0, stream>>>(next, drafts, tokens);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
-void glm_spec_chain_row(const PickVerdict* verify_verdict, int src_row,
+void spec_chain_row(const PickVerdict* verify_verdict, int src_row,
                         const PickVerdict* draft_verdict,
                         const uint16_t* block_x, int hidden,
                         uint16_t* hidden_cache, const int64_t* block_pos,
@@ -616,21 +616,21 @@ void glm_spec_chain_row(const PickVerdict* verify_verdict, int src_row,
   if (draft_verdict == nullptr || block_x == nullptr ||
       hidden_cache == nullptr || block_pos == nullptr || step_pos == nullptr ||
       tokens == nullptr || req_spans == nullptr)
-    throw std::invalid_argument("glm_spec_chain_row: null argument");
+    throw std::invalid_argument("spec_chain_row: null argument");
   if (hidden < 8 || hidden % 8 != 0 || !aligned16(block_x) ||
       !aligned16(hidden_cache))
-    throw std::invalid_argument("glm_spec_chain_row: hidden alignment");
+    throw std::invalid_argument("spec_chain_row: hidden alignment");
   if (verify_verdict == nullptr && (src_row < 0 || src_row >= kPickMaxRows))
-    throw std::invalid_argument("glm_spec_chain_row: source row");
+    throw std::invalid_argument("spec_chain_row: source row");
   if (chain_index < 0 || chain_index >= kSpecMaxDrafts || max_context < 1)
-    throw std::invalid_argument("glm_spec_chain_row: chain index/context");
+    throw std::invalid_argument("spec_chain_row: chain index/context");
   spec_chain_row_kernel<<<1, 256, 0, stream>>>(
       verify_verdict, src_row, draft_verdict, block_x, hidden, hidden_cache,
       block_pos, chain_index, max_context, step_pos, tokens, req_spans);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
-void glm_spec_chain_row_window(const PickVerdict* verify_verdict, int src_row,
+void spec_chain_row_window(const PickVerdict* verify_verdict, int src_row,
                                const PickVerdict* draft_verdict,
                                const uint16_t* block_x, int hidden,
                                uint16_t* window, int window_rows,
@@ -641,52 +641,52 @@ void glm_spec_chain_row_window(const PickVerdict* verify_verdict, int src_row,
   if (draft_verdict == nullptr || block_x == nullptr || window == nullptr ||
       block_pos == nullptr || step_pos == nullptr || tokens == nullptr ||
       req_spans == nullptr)
-    throw std::invalid_argument("glm_spec_chain_row_window: null argument");
+    throw std::invalid_argument("spec_chain_row_window: null argument");
   if (hidden < 8 || hidden % 8 != 0 || !aligned16(block_x) || !aligned16(window))
-    throw std::invalid_argument("glm_spec_chain_row_window: hidden alignment");
+    throw std::invalid_argument("spec_chain_row_window: hidden alignment");
   if (window_rows < 1)
-    throw std::invalid_argument("glm_spec_chain_row_window: window rows");
+    throw std::invalid_argument("spec_chain_row_window: window rows");
   if (verify_verdict == nullptr && (src_row < 0 || src_row >= kPickMaxRows))
-    throw std::invalid_argument("glm_spec_chain_row_window: source row");
+    throw std::invalid_argument("spec_chain_row_window: source row");
   if (chain_index < 0 || chain_index >= kSpecMaxDrafts || max_context < 1)
-    throw std::invalid_argument("glm_spec_chain_row_window: chain index/context");
+    throw std::invalid_argument("spec_chain_row_window: chain index/context");
   spec_chain_row_window_kernel<<<1, 256, 0, stream>>>(
       verify_verdict, src_row, draft_verdict, block_x, hidden, window, window_rows,
       block_pos, chain_index, max_context, step_pos, tokens, req_spans);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
-void glm_spec_verify_next_tokens_batched(const PickVerdict* verify_verdicts, int requests,
+void spec_verify_next_tokens_batched(const PickVerdict* verify_verdicts, int requests,
                                          int rows_per_request, int64_t* tokens, cudaStream_t stream,
                                          const int32_t* request_map) {
   if (verify_verdicts == nullptr || tokens == nullptr)
     throw std::invalid_argument(
-        "glm_spec_verify_next_tokens_batched: null argument");
+        "spec_verify_next_tokens_batched: null argument");
   if (requests < 1 || requests > kPickMaxRequests ||
       rows_per_request < 1 || requests * rows_per_request > kPickMaxRows)
     throw std::invalid_argument(
-        "glm_spec_verify_next_tokens_batched: request shape");
+        "spec_verify_next_tokens_batched: request shape");
   spec_verify_next_tokens_batched_kernel<<<requests, 32, 0, stream>>>(
       verify_verdicts, rows_per_request, tokens, request_map);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
-void glm_spec_next_tokens_batched(const int64_t* next, const GlmSpecDrafts& drafts, int requests,
+void spec_next_tokens_batched(const int64_t* next, const SpecDrafts& drafts, int requests,
                                   int rows_per_request, int64_t* tokens, cudaStream_t stream,
                                   const int32_t* request_map) {
   if (next == nullptr || tokens == nullptr)
-    throw std::invalid_argument("glm_spec_next_tokens_batched: null argument");
+    throw std::invalid_argument("spec_next_tokens_batched: null argument");
   if (drafts.count < 1 || drafts.count > kSpecMaxDrafts)
-    throw std::invalid_argument("glm_spec_next_tokens_batched: draft count");
+    throw std::invalid_argument("spec_next_tokens_batched: draft count");
   for (int c = 0; c < drafts.count; ++c)
     if (drafts.v[c] == nullptr)
       throw std::invalid_argument(
-          "glm_spec_next_tokens_batched: null draft verdicts");
+          "spec_next_tokens_batched: null draft verdicts");
   if (requests < 1 || requests > kPickMaxRequests ||
       rows_per_request < 1 + drafts.count ||
       requests * rows_per_request > kPickMaxRows)
     throw std::invalid_argument(
-        "glm_spec_next_tokens_batched: the feed is [next, draft_1 .. "
+        "spec_next_tokens_batched: the feed is [next, draft_1 .. "
         "draft_n] per request (rows_per_request >= 1 + drafts; the rows "
         "past a narrower write are zeroed)");
   spec_next_tokens_batched_kernel<<<requests, 32, 0, stream>>>(next, drafts, rows_per_request,
@@ -694,7 +694,7 @@ void glm_spec_next_tokens_batched(const int64_t* next, const GlmSpecDrafts& draf
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
-void glm_spec_chain_rows_batched(const PickVerdict* verify_verdicts,
+void spec_chain_rows_batched(const PickVerdict* verify_verdicts,
                                  const PickVerdict* draft_verdicts, int requests,
                                  int rows_per_request, const uint16_t* block_x, int hidden,
                                  uint16_t* window, int window_rows, size_t window_stride_elems,
@@ -706,18 +706,18 @@ void glm_spec_chain_rows_batched(const PickVerdict* verify_verdicts,
       block_x == nullptr || window == nullptr || block_pos == nullptr ||
       step_pos == nullptr || tokens == nullptr || req_ids == nullptr ||
       req_spans == nullptr)
-    throw std::invalid_argument("glm_spec_chain_rows_batched: null argument");
+    throw std::invalid_argument("spec_chain_rows_batched: null argument");
   if (requests < 1 || requests > kPickMaxRequests || rows_per_request < 2 ||
       requests * rows_per_request > kPickMaxRows)
-    throw std::invalid_argument("glm_spec_chain_rows_batched: request shape");
+    throw std::invalid_argument("spec_chain_rows_batched: request shape");
   if (hidden < 8 || hidden % 8 != 0 || !aligned16(block_x) || !aligned16(window))
-    throw std::invalid_argument("glm_spec_chain_rows_batched: hidden alignment");
+    throw std::invalid_argument("spec_chain_rows_batched: hidden alignment");
   if (window_rows < 1 ||
       window_stride_elems < static_cast<size_t>(window_rows) * hidden ||
       window_stride_elems % 8 != 0)
-    throw std::invalid_argument("glm_spec_chain_rows_batched: window shape");
+    throw std::invalid_argument("spec_chain_rows_batched: window shape");
   if (chain_index < 0 || chain_index >= kSpecMaxDrafts || max_context < 1)
-    throw std::invalid_argument("glm_spec_chain_rows_batched: chain index/context");
+    throw std::invalid_argument("spec_chain_rows_batched: chain index/context");
   spec_chain_rows_batched_kernel<<<requests, 256, 0, stream>>>(
       verify_verdicts, draft_verdicts, rows_per_request, block_x, hidden, window, window_rows,
       window_stride_elems, block_pos, chain_index, max_context, step_pos, tokens, req_ids,
@@ -735,11 +735,11 @@ __global__ void batch_rows_kernel(const int32_t* map, int requests, int rows, in
     spans[2 * i + 1] = rows;
   }
 }
-void glm_batch_rows(const int32_t* map, int requests, int rows, int32_t* ids, int32_t* spans,
+void spec_batch_rows(const int32_t* map, int requests, int rows, int32_t* ids, int32_t* spans,
                     cudaStream_t stream) {
   if (!map || !ids || !spans || requests < 1 || requests > kPickMaxRequests || rows < 1 ||
       requests * rows > kPickMaxRows)
-    throw std::invalid_argument("glm_batch_rows: invalid map/shape");
+    throw std::invalid_argument("spec_batch_rows: invalid map/shape");
   batch_rows_kernel<<<1, kPickMaxRows, 0, stream>>>(map, requests, rows, ids, spans);
   DGPP_CUDA_OK(cudaGetLastError());
 }

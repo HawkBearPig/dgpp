@@ -17,7 +17,7 @@
 
 #include "common/cuda_check.hpp"
 #include "kernels/fp4_gemv.hpp"
-#include "kernels/glm_moe_launch.hpp"
+#include "kernels/moe_launch.hpp"
 #include "kernels/latent_format.hpp"
 #include "loaders/safetensors.hpp"
 #include "models/quant_matrix.hpp"
@@ -74,7 +74,7 @@ std::vector<uint16_t> run(const Slice& s, const std::vector<uint16_t>& act, int 
   std::memcpy(scales, s.scales.data(), s.scales.size());
   *global = s.global;
   std::memcpy(d_act, act.data(), act.size() * 2);
-  const dgpp::GlmFp4Matrix w{payload, scales, global, s.n, s.k};
+  const dgpp::Fp4Matrix w{payload, scales, global, s.n, s.k};
   if (mma == 1) {
     dgpp::launch_dense_mma_fp4_bf16(d_act, s.k, w, out, m, s.n, s.k, nullptr);
   } else if (mma == 2) {

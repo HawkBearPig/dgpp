@@ -20,7 +20,7 @@
 // everything around it. No draft block yet (engine.mtp is refused).
 //
 // State per request slot: its blocks of the paged K/V pool for the FULL
-// layers (models/mimo/kv_pool.hpp at 128 / 128, 64-token blocks) and its
+// layers (models/kv_pool.hpp at 128 / 128, 64-token blocks) and its
 // rings of the window caches for the SLIDING layers
 // (models/ergo/window_cache.hpp). The prefix snapshot is the pool's block
 // list plus the sliding layers' windows.
@@ -49,7 +49,7 @@
 #include "engine/decode_outputs.hpp"
 #include "engine/memory_plan.hpp"
 #include "engine/session_model.hpp"
-#include "kernels/glm_spec.hpp"
+#include "kernels/spec_step.hpp"
 #include "kernels/l2_prefetch.hpp"
 #include "kernels/latent_format.hpp"
 #include "models/dflash2/drafter.hpp"
@@ -57,7 +57,7 @@
 #include "models/ergo/layers.hpp"
 #include "models/ergo/loader.hpp"
 #include "models/ergo/window_cache.hpp"
-#include "models/mimo/kv_pool.hpp"
+#include "models/kv_pool.hpp"
 
 namespace dgpp {
 
@@ -135,7 +135,7 @@ class ErgoModel : public SessionModel<ErgoModel> {
   using Base::session_snapshot_bytes;
 
   const ErgoConfig& config() const { return cfg_; }
-  const MimoKvPool& kv_pool() const { return pool_; }
+  const KvPool& kv_pool() const { return pool_; }
   LatentFormat kv_format() const { return pool_.shape().format; }
   int64_t kv_blocks_in_use() const { return pool_.blocks_in_use(); }
   // Route traces on the eager walks' rows (off by default: a copy per MoE
@@ -148,7 +148,7 @@ class ErgoModel : public SessionModel<ErgoModel> {
   // ---- the session core's hooks (engine/session_model.hpp) --------------------
   Outputs run_rows(const RowRun& run);
   void reset_slot_state(int req);
-  GlmSpecSegments spec_segments(int, int = 0) const { return GlmSpecSegments{}; }
+  SpecSegments spec_segments(int, int = 0) const { return SpecSegments{}; }
   size_t snapshot_state_bytes() const { return snapshot_bytes_; }
   size_t draft_state_bytes() const { return 0; }
   void write_state_snapshot(int req, uint8_t* dst, int spec_row);
@@ -156,8 +156,8 @@ class ErgoModel : public SessionModel<ErgoModel> {
   void read_state_snapshot(int req, const uint8_t* src);
   void read_draft_snapshot(int, const uint8_t*) {}
   bool has_pool() const { return true; }
-  MimoKvPool& pool() { return pool_; }
-  const MimoKvPool& pool() const { return pool_; }
+  KvPool& pool() { return pool_; }
+  const KvPool& pool() const { return pool_; }
   void graph_prepare();
   [[noreturn]] void mtp_run_rows(int, const int64_t*, int64_t, int, bool, bool, int, int, int = 0) {
     refuse_mtp("the Ergo draft runs through the block-draft interface");
@@ -270,7 +270,7 @@ class ErgoModel : public SessionModel<ErgoModel> {
   std::unique_ptr<ErgoDenseMlp> dense_;
   std::unique_ptr<ErgoMoeLayer> moe_;
 
-  MimoKvPool pool_;         // the full layers' paged K/V
+  KvPool pool_;         // the full layers' paged K/V
   ErgoWindowCache window_;  // the sliding layers' rings
 
   // Activations [M rows].

@@ -1,5 +1,12 @@
 # Tests
 
+`shared_names_check_test` exercises the naming guard on shared model headers,
+loaders and new family directories. The `qwen_moe_test` and `qsa_test` CUDA
+suites check diagnostics for missing routed weights and incomplete KV cache
+planes. The paged KV append test also compares both BF16 planes with a host
+reference over 64 seeded layouts, including strided inputs, shuffled block
+tables, padding rows and untouched cache slots.
+
 `scheduler_prefixCache_cancelledHistoryRandomizedReplay` replays 512 fixed
 seeds twice across speculative batch cuts, delivered-tail truncation, edited
 histories, lookahead identity and small arenas. The NVMe cancellation tests

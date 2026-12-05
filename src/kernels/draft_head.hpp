@@ -38,8 +38,8 @@ const DraftHeadSettings& draft_head_settings();
 struct HeadMatrix {
   const uint16_t* bf16 = nullptr;        // [n][k]
   const Bf12Matrix* bf12 = nullptr;      // the 12-bit companion of `bf16` (nullable)
-  const GlmQuantMatrix* fp8 = nullptr;   // block or channel scales
-  const GlmPackedMatrix* packq = nullptr;  // int8 g128 planes
+  const QuantMatrix* fp8 = nullptr;   // block or channel scales
+  const PackedMatrix* packq = nullptr;  // int8 g128 planes
   int n = 0, k = 0;
   const char* form() const;
 };

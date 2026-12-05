@@ -11,10 +11,10 @@
 #include "engine/graph_batch_mapping.hpp"
 #include "kernels/dsa.hpp"
 #include "kernels/glm_mhc_launch.hpp"
-#include "kernels/glm_moe_launch.hpp"
+#include "kernels/moe_launch.hpp"
 #include "kernels/kernels.hpp"
 #include "kernels/glm_norm.hpp"
-#include "kernels/glm_spec.hpp"
+#include "kernels/spec_step.hpp"
 #include "kernels/scale_gemm.hpp"
 #include "models/glm/step_timing.hpp"
 
@@ -28,7 +28,7 @@ namespace {
 
 // A quantized matrix's two device ranges (payload and block scales are
 // separate allocations), handed to the prefetcher as such.
-void prefetch_quant(WeightPrefetcher& pf, const GlmQuantMatrix& m) {
+void prefetch_quant(WeightPrefetcher& pf, const QuantMatrix& m) {
   pf.add(m.payload, static_cast<size_t>(m.rows) * m.cols);
   pf.add(m.scales,
          static_cast<size_t>((m.rows + 127) / 128) * ((m.cols + 127) / 128) *
@@ -848,14 +848,14 @@ void GlmDiagnosticModel::push_position(int req) {
                                stream_));
 }
 
-GlmSpecSegments GlmDiagnosticModel::spec_segments(int req,
+SpecSegments GlmDiagnosticModel::spec_segments(int req,
                                                   int snapshot_row0) {
-  GlmSpecSegments segs;
+  SpecSegments segs;
   const auto add = [&](void* dst, const void* snapshots, size_t row_stride,
                        size_t bytes) {
     if (segs.count >= kSpecMaxSegments)
       throw std::logic_error("spec_segments: too many state families");
-    segs.seg[segs.count++] = GlmSpecSegment{dst, snapshots, row_stride, bytes};
+    segs.seg[segs.count++] = SpecSegment{dst, snapshots, row_stride, bytes};
   };
   if (kda_cfg_.num_kda_layers > 0) {
     const size_t layers = static_cast<size_t>(kda_cfg_.num_kda_layers);
@@ -882,7 +882,7 @@ GlmSpecSegments GlmDiagnosticModel::spec_segments(int req,
 }
 
 std::vector<uint64_t> GlmDiagnosticModel::debug_state_digests(int req) {
-  const GlmSpecSegments segs = spec_segments(req, 0);
+  const SpecSegments segs = spec_segments(req, 0);
   DGPP_CUDA_OK(cudaStreamSynchronize(stream_));
   std::vector<uint64_t> out;
   std::vector<uint8_t> host;
@@ -1002,15 +1002,15 @@ void GlmDiagnosticModel::session_decode_host_prep(
   decode_rows_ = T;
   if (upload) {
     // Kernel uploads, never memcpy nodes: the captured decode graph must be
-    // kernels-only (docs/batched_mtp_graph_stall.md; glm_upload_i32).
-    glm_upload_i32(h_req_ids_, d_req_ids_, T, stream_);
+    // kernels-only (docs/batched_mtp_graph_stall.md; spec_upload_i32).
+    spec_upload_i32(h_req_ids_, d_req_ids_, T, stream_);
     if (device_positions) {
       if (d_step_pos_ != nullptr)
-        glm_spec_positions(d_session_pos_ + req, T, max_context_, d_step_pos_, stream_);
+        spec_positions(d_session_pos_ + req, T, max_context_, d_step_pos_, stream_);
     } else {
-      glm_upload_i64(h_step_pos_, d_step_pos_, T, stream_);
+      spec_upload_i64(h_step_pos_, d_step_pos_, T, stream_);
     }
-    glm_upload_i32(h_req_spans_, d_req_spans_, 2, stream_);
+    spec_upload_i32(h_req_spans_, d_req_spans_, 2, stream_);
   }
 }
 
@@ -1029,7 +1029,7 @@ void GlmDiagnosticModel::session_graph_prepare() {
     const GlmLayerResident& r = stack_layer(layer);
     const GlmLayerBound b = bind_layer(r, /*dense_mlp=*/false);
     if (!moe_)
-      moe_ = std::make_unique<GlmMoeLayer>(*b.moe, moe_cfg_, max_tokens_,
+      moe_ = std::make_unique<MoeLayer>(*b.moe, moe_cfg_, max_tokens_,
                                            max_decode_rows_, moe_graph_slots());
     moe_->rebind(*b.moe);
     moe_->prepare_graph_table(moe_ordinal++, stream_);
@@ -1095,7 +1095,7 @@ void GlmDiagnosticModel::session_graph_capture_batch_inputs(int rows_per_request
   // the batch families — as engine/session_model.hpp): every slot keeps
   // its persistent feed at `feed_rows` rows (the whole block), a variant
   // verifying rows_per_request < feed_rows rows per slot reads them
-  // compacted (glm_spec_gather_feed), and the draft writes the block's
+  // compacted (spec_gather_feed), and the draft writes the block's
   // full width back. The feeds sit behind the decode rows at kSpecRows per
   // slot.
   if (feed_rows < 0 || feed_rows > kSpecRows || (feed_rows > 0 && feed_rows < rows_per_request) ||
@@ -1176,7 +1176,7 @@ void GlmDiagnosticModel::session_graph_capture_commit(
     throw std::invalid_argument("session_graph_capture_commit: rows outside [0, decode rows]");
   // The step's rows (a reduced-depth variant records fewer than the decode
   // rows): "every row stood" must be judged against them.
-  glm_spec_commit(device_verdict, rows > 0 ? rows : decode_rows_, spec_segments(req),
+  spec_commit(device_verdict, rows > 0 ? rows : decode_rows_, spec_segments(req),
                   d_session_pos_ + req, stream_);
 }
 
@@ -1197,7 +1197,7 @@ void GlmDiagnosticModel::session_graph_capture_verify_next_tokens_batch(
     throw std::logic_error(
         "session_graph_capture_verify_next_tokens_batch: requires the plain "
         "T=1 fixed graph");
-  glm_spec_verify_next_tokens_batched(
+  spec_verify_next_tokens_batched(
       verify_verdicts, graph_batch_requests_, graph_rows_per_request_,
       graph_batch_map_source_ ? d_tokens_ + max_decode_rows_ : step_tokens_, stream_,
       graph_batch_map_source_ ? d_batch_map_ : nullptr);
@@ -1382,9 +1382,9 @@ GlmDiagnosticModel::Outputs GlmDiagnosticModel::run_rows(const RowRun& run) {
     }
   }
   if (decoded) {
-    glm_upload_i32(h_req_ids_, d_req_ids_, decoded, stream_);
-    glm_upload_i64(h_step_pos_, d_step_pos_, decoded, stream_);
-    glm_upload_i32(h_req_spans_, d_req_spans_, 2 * run.decode_spans, stream_);
+    spec_upload_i32(h_req_ids_, d_req_ids_, decoded, stream_);
+    spec_upload_i64(h_step_pos_, d_step_pos_, decoded, stream_);
+    spec_upload_i32(h_req_spans_, d_req_spans_, 2 * run.decode_spans, stream_);
   }
   struct Reset {
     GlmDiagnosticModel& model;
@@ -1435,11 +1435,11 @@ GlmDiagnosticModel::Outputs GlmDiagnosticModel::session_run_rows(
   // (docs/batched_mtp_graph_stall.md). Prefill keeps the caller's vector
   // and a plain memcpy (never captured; its syncs amortize over chunks).
   // A device-token capture records no upload: the previous replay's last
-  // node (glm_spec_next_tokens) left the fed tokens in d_tokens_.
+  // node (spec_next_tokens) left the fed tokens in d_tokens_.
   if (!capture_mode) step_tokens_ = d_tokens_;  // eager rows: the scratch
   if (!(capture_mode && graph_device_tokens_)) {
     if (decode_row)
-      glm_upload_i64(h_token_, step_tokens_, T, stream_);
+      spec_upload_i64(h_token_, step_tokens_, T, stream_);
     else
       DGPP_CUDA_OK(cudaMemcpyAsync(step_tokens_, ids.data(),
                                    static_cast<size_t>(T) * 8,
@@ -1793,7 +1793,7 @@ GlmDiagnosticModel::Outputs GlmDiagnosticModel::session_run_rows(
       }
     } else {
       if (!moe_) {
-        moe_ = std::make_unique<GlmMoeLayer>(*b.moe, moe_cfg_, max_tokens_,
+        moe_ = std::make_unique<MoeLayer>(*b.moe, moe_cfg_, max_tokens_,
                                              max_decode_rows_);
       } else {
         moe_->rebind(*b.moe);

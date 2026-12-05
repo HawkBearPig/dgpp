@@ -3006,7 +3006,7 @@ struct TestWeights {
     // unit test and the loader gates; here it would put the oracle a bf16
     // rounding of every weight away from the kernels.)
     const auto make_packed = [&](uint64_t sd, int64_t rows, int64_t cols,
-                                 GlmPackedMatrix* view) -> std::vector<uint16_t> {
+                                 PackedMatrix* view) -> std::vector<uint16_t> {
       const int bits = opts.packed_bits;
       const int per = 32 / bits;
       const uint32_t mask = (1u << bits) - 1u;
@@ -3044,9 +3044,9 @@ struct TestWeights {
     };
     // A quantized [rows, cols] matrix: random e4m3 (NaN codes remapped),
     // random block scales; returns its dequantized bf16 bits and uploads
-    // the pair; the GlmQuantMatrix view points at the device pair.
+    // the pair; the QuantMatrix view points at the device pair.
     const auto make_quant = [&](uint64_t sd, int64_t rows, int64_t cols,
-                                GlmQuantMatrix* view) -> std::vector<uint16_t> {
+                                QuantMatrix* view) -> std::vector<uint16_t> {
       std::vector<uint8_t> payload(size_t(rows) * cols);
       for (size_t i = 0; i < payload.size(); ++i) {
         uint8_t b = static_cast<uint8_t>(random_f32(sd, int64_t(i)) * 256.f) & 0x7F;
@@ -3168,13 +3168,13 @@ struct TestWeights {
       // The bridge form: every other view shared, the three bf16 buffers
       // holding the same dequantized values the pairs / triples decode to.
       DsaLayerWeights b = layer_views;
-      b.q_a_q = GlmQuantMatrix{};
-      b.kv_a_q = GlmQuantMatrix{};
-      b.q_b_q = GlmQuantMatrix{};
-      b.o_proj_q = GlmQuantMatrix{};
-      b.qkv_a_p = GlmPackedMatrix{};
-      b.q_b_p = GlmPackedMatrix{};
-      b.o_proj_p = GlmPackedMatrix{};
+      b.q_a_q = QuantMatrix{};
+      b.kv_a_q = QuantMatrix{};
+      b.q_b_q = QuantMatrix{};
+      b.o_proj_q = QuantMatrix{};
+      b.qkv_a_p = PackedMatrix{};
+      b.q_b_p = PackedMatrix{};
+      b.o_proj_p = PackedMatrix{};
       b.qkv_a = bridge_views.qkv_a;
       b.q_b = bridge_views.q_b;
       b.o_proj = bridge_views.o_proj;

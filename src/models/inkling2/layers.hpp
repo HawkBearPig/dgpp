@@ -12,11 +12,11 @@
 
 #include "common/paged_attention_rows.hpp"
 #include "kernels/gemm.hpp"
-#include "kernels/glm_moe_launch.hpp"
-#include "models/glm/moe.hpp"
+#include "kernels/moe_launch.hpp"
+#include "models/moe.hpp"
 #include "models/inkling2/config.hpp"
 #include "models/inkling2/loader.hpp"
-#include "models/mimo/kv_pool.hpp"
+#include "models/kv_pool.hpp"
 
 namespace dgpp {
 
@@ -45,7 +45,7 @@ struct Inkling2Ring {
 };
 
 using Inkling2AttnRows = PagedAttentionRows;
-using Inkling2KvCache = MimoKvCache;
+using Inkling2KvCache = KvCache;
 
 class Inkling2AttentionLayer {
  public:
@@ -123,11 +123,11 @@ class Inkling2MoeLayer {
 
   static size_t scratch_bytes(const Inkling2Config& cfg, const Inkling2LocalGeometry& geo, int max_tokens,
                               bool native);
-  static GlmMoeConfig router_config(const Inkling2Config& cfg, int local_inter);
+  static MoeConfig router_config(const Inkling2Config& cfg, int local_inter);
 
  private:
   Inkling2Config cfg_;
-  GlmMoeConfig router_cfg_;
+  MoeConfig router_cfg_;
   int hidden_, inter_, experts_, top_k_, max_tokens_;
   bool native_, resident_;
   std::vector<uint8_t> bound_;      // [layers]

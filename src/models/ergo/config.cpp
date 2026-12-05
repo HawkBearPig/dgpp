@@ -264,8 +264,8 @@ ErgoConfig ErgoConfig::from_checkpoint_dir(const std::string& dir) {
   return from_json_file((std::filesystem::path(dir) / "config.json").string());
 }
 
-GlmMoeConfig ErgoConfig::router_config(int local_inter) const {
-  GlmMoeConfig m;
+MoeConfig ErgoConfig::router_config(int local_inter) const {
+  MoeConfig m;
   m.hidden = hidden_size;
   m.inter = local_inter;
   m.n_experts = num_experts;

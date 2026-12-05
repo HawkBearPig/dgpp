@@ -9,7 +9,7 @@
 #include <vector>
 
 #include "common/cuda_check.hpp"
-#include "kernels/glm_moe_launch.hpp"
+#include "kernels/moe_launch.hpp"
 #include "kernels/mimo_attn.hpp"
 #include "kernels/qsa.hpp"
 #include "kernels/scale_gemm.hpp"
@@ -137,7 +137,7 @@ size_t MimoAttentionLayer::scratch_bytes(const MimoTextConfig& cfg, int local_he
          part * kMimoVDim * 4 + M * O * 2;
 }
 
-void MimoAttentionLayer::enqueue(const uint16_t* x, int tokens, const MimoAttnRows& rows, const MimoKvCache& cache,
+void MimoAttentionLayer::enqueue(const uint16_t* x, int tokens, const MimoAttnRows& rows, const KvCache& cache,
                                  uint16_t* out, cudaStream_t stream) {
   if (tokens <= 0) return;
   if (tokens > max_tokens_) throw std::invalid_argument("MimoAttentionLayer: tokens exceed max_tokens");

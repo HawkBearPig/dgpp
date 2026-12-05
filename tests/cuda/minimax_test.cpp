@@ -16,7 +16,7 @@
 #include "engine/verify_schedule.hpp"
 #include "kernels/dflash2.hpp"
 #include "kernels/dsv41_dspark.hpp"
-#include "kernels/glm_moe_launch.hpp"
+#include "kernels/moe_launch.hpp"
 #include "kernels/sink_attn.hpp"
 #include "minimax_fixture.hpp"
 #include "models/minimax/dspark.hpp"
@@ -69,7 +69,7 @@ void rectangular_slice(const uint8_t* local, int rows, int cols, const uint8_t* 
                        b.begin() + static_cast<size_t>(r + row0) * full_cols + col0),
             "TP slice changed checkpoint bytes");
 }
-void matrix_slice(const GlmQuantMatrix& a, const GlmQuantMatrix& b, int rank, bool columns,
+void matrix_slice(const QuantMatrix& a, const QuantMatrix& b, int rank, bool columns,
                   bool replicated = false) {
   const int row0 = !columns && !replicated ? rank * a.rows : 0;
   const int col0 = columns && !replicated ? rank * a.cols : 0;
@@ -488,7 +488,7 @@ void kernels() {
     std::vector<MoeSegment> segments(128);
     for (int e : {0, 7, 32, 127}) segments[e] = MoeSegment{e * 3, 1, e};
     Device<MoeSegment> source(segments), compact(4);
-    minimax_compact_segments(source.p, compact.p, 128, 4, nullptr);
+    compact_moe_segments(source.p, compact.p, 128, 4, nullptr);
     auto got = compact.get();
     int at = 0;
     for (const auto& s : segments)
@@ -499,7 +499,7 @@ void kernels() {
       }
     segments[7].rows = segments[127].rows = 0;
     source.upload(segments);
-    minimax_compact_segments(source.p, compact.p, 128, 4, nullptr);
+    compact_moe_segments(source.p, compact.p, 128, 4, nullptr);
     got = compact.get();
     require(got[0].expert == 0 && got[1].expert == 32 && got[2].rows == 0 && got[3].rows == 0,
             "segment compaction clears unused entries when the route set shrinks");

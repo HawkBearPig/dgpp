@@ -20,7 +20,7 @@
 
 #include "common/cuda_check.hpp"
 #include "common/dtypes.hpp"
-#include "kernels/glm_moe_launch.hpp"
+#include "kernels/moe_launch.hpp"
 #include "kernels/moe_w4a4.hpp"
 
 using namespace dgpp;
@@ -375,7 +375,7 @@ int main(int argc, char** argv) {
     float* gs = nullptr;
     uint16_t *o1 = nullptr, *o2 = nullptr;
     MoeSegment* seg = dev(std::vector<MoeSegment>{MoeSegment{0, m, 0}});
-    GlmFp4Matrix fm;
+    Fp4Matrix fm;
     fm.payload = dwc; fm.scales = dws; fm.global_scale = dg; fm.rows = n; fm.cols = k; fm.scale_group = 16;
     MoeExpertView* views = dev(std::vector<MoeExpertView>{MoeExpertView::of(fm), MoeExpertView::of(fm), MoeExpertView::of(fm)});
     DGPP_CUDA_OK(cudaMalloc(&codes, size_t(m) * k / 2));
@@ -422,7 +422,7 @@ int main(int argc, char** argv) {
     float* gs = nullptr;
     uint16_t *o1 = nullptr, *o2 = nullptr;
     MoeSegment* seg = dev(std::vector<MoeSegment>{MoeSegment{0, m, 0}});
-    GlmFp4Matrix fm;
+    Fp4Matrix fm;
     fm.payload = dwc; fm.scales = dws; fm.global_scale = dg; fm.rows = n; fm.cols = k; fm.scale_group = 16;
     MoeExpertView* views = dev(std::vector<MoeExpertView>{MoeExpertView::of(fm), MoeExpertView::of(fm), MoeExpertView::of(fm)});
     DGPP_CUDA_OK(cudaMalloc(&codes, size_t(m) * k / 2));

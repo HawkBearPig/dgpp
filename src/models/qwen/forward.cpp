@@ -24,7 +24,7 @@
 #include "kernels/dflash2.hpp"
 #include "kernels/dsv41_dspark.hpp"
 #include "kernels/glm_norm.hpp"
-#include "kernels/glm_spec.hpp"
+#include "kernels/spec_step.hpp"
 #include "kernels/kernels.hpp"
 #include "kernels/qsa.hpp"
 #include "kernels/qwen_mtp.hpp"
@@ -531,7 +531,7 @@ QwenModel::MemoryPlan QwenModel::plan_memory(const QwenTextConfig& cfg, int max_
   if (pool_layers > 0) layers += QwenQsaLayer::scratch_bytes(cfg, geo.local_heads, geo.local_kv_heads, max_tokens, max_pools);
   if (has_ple) layers += QwenPleLayer::scratch_bytes(cfg, geo.hash_heads, max_tokens);
   plan.add("layer objects (GR sites, GDN, QSA, PLE)", layers);
-  const GlmMoeConfig moe_cfg = QwenMoeLayer::routed_config(cfg.hidden_size, static_cast<int>(geo.local_inter),
+  const MoeConfig moe_cfg = QwenMoeLayer::routed_config(cfg.hidden_size, static_cast<int>(geo.local_inter),
                                                            cfg.num_experts, cfg.num_experts_per_tok, cfg.norm_topk_prob);
   size_t moe_pinned = 0;
   const int table_slots = residency == QwenResidency::Resident ? cfg.num_hidden_layers + (mtp ? 1 : 0) : 0;
@@ -540,7 +540,7 @@ QwenModel::MemoryPlan QwenModel::plan_memory(const QwenTextConfig& cfg, int max_
   plan.add("moe scratch (routed slots, shared expert, graph tables)", moe_dev, moe_pinned);
   if (cfg.experts_nvfp4)
     plan.add("moe W4A4 activation workspace",
-             GlmMoeLayer::w4a4_scratch_bytes(moe_cfg, max_tokens, true));
+             MoeLayer::w4a4_scratch_bytes(moe_cfg, max_tokens, true));
   if (cfg.lm_head_gptq_int8)
     plan.add("head argmax bounds and candidate list (four rows x vocab fp32, vocab int32)",
              4 * static_cast<size_t>(geo.lm_vocab_count) * 4 + static_cast<size_t>(geo.lm_vocab_count) * 4 + 64);
@@ -805,7 +805,7 @@ void QwenModel::head_dump_record(const uint16_t* hidden, int rows, cudaStream_t 
   // Kernel nodes only: the captured decode graph refuses copy-engine nodes.
   device_copy(head_dump_ring_ + static_cast<size_t>(slot) * slot_elems, hidden,
                   static_cast<size_t>(rows) * H * 2, stream);
-  glm_device_store_u8x2(head_dump_meta_ + static_cast<size_t>(slot) * 2, static_cast<uint8_t>(rows),
+  spec_store_u8x2(head_dump_meta_ + static_cast<size_t>(slot) * 2, static_cast<uint8_t>(rows),
                         static_cast<uint8_t>(head_dump_site_), stream);
 }
 
@@ -1031,7 +1031,7 @@ void QwenModel::prefetch_bf16(const char* what, const uint16_t* w, size_t bytes)
 }
 
 // The FP8 form's payload and scale grid (adjacent grants of one image).
-void QwenModel::prefetch_fp8(const char* what, const GlmQuantMatrix& q) {
+void QwenModel::prefetch_fp8(const char* what, const QuantMatrix& q) {
   if (!q.payload) return;
   prefetch_add(what, q.payload, static_cast<size_t>(q.rows) * static_cast<size_t>(q.cols));
   const size_t grid = static_cast<size_t>(q.scale_rows()) * static_cast<size_t>(q.scale_cols());
@@ -1599,11 +1599,11 @@ QwenModel::Outputs QwenModel::forward(const std::vector<int64_t>& token_ids, boo
 // Sessions: the decode rows.
 // ---------------------------------------------------------------------------
 
-GlmSpecSegments QwenModel::spec_segments(int req, int snapshot_row0) const {
-  GlmSpecSegments segs;
+SpecSegments QwenModel::spec_segments(int req, int snapshot_row0) const {
+  SpecSegments segs;
   const auto add = [&](void* dst, const void* snapshots, size_t row_stride, size_t bytes) {
     if (segs.count >= kSpecMaxSegments) throw std::logic_error("spec_segments: too many state families");
-    segs.seg[segs.count++] = GlmSpecSegment{dst, snapshots, row_stride, bytes};
+    segs.seg[segs.count++] = SpecSegment{dst, snapshots, row_stride, bytes};
   };
   const size_t row0 = static_cast<size_t>(snapshot_row0);
   if (num_gdn_ > 0) {

@@ -297,7 +297,7 @@ void DsaLayer::validate_weights(const DsaLayerWeights& w) const {
   if (w.packed_int()) {
     if (w.quantized())
       throw std::invalid_argument("dsa layer: packed-int and fp8 projections together");
-    const auto check = [&](const GlmPackedMatrix& m, int64_t rows, int64_t cols,
+    const auto check = [&](const PackedMatrix& m, int64_t rows, int64_t cols,
                            const char* what) {
       require(m.packed, what);
       require(m.scales, what);

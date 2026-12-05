@@ -1,6 +1,7 @@
 #include "models/glm/loader.hpp"
 
 #include "common/bf16_residency.hpp"
+#include "common/resident_image_dir.hpp"
 
 #include "loaders/weight_build.hpp"
 
@@ -312,10 +313,10 @@ struct BuildCtx : WeightBuilder<GlmExpectedTensor> {
       uint16_t* qkv_a = static_cast<uint16_t*>(
           bump.alloc(static_cast<size_t>(qa.shape[0] + kva.shape[0]) *
                      static_cast<size_t>(hidden) * 2));
-      const GlmQuantMatrix qa_q = load_quant(p + "q_a_proj.weight");
+      const QuantMatrix qa_q = load_quant(p + "q_a_proj.weight");
       jobs.push_back(DequantJob{qa_q.payload, qa_q.scales, qkv_a, qa_q.rows,
                                 qa_q.cols});
-      const GlmQuantMatrix kva_q =
+      const QuantMatrix kva_q =
           load_quant(p + "kv_a_proj_with_mqa.weight");
       jobs.push_back(DequantJob{
           kva_q.payload, kva_q.scales,
@@ -737,13 +738,6 @@ void GlmLayerStream::check_resident_footprint_fits() const {
 
 // ---- the resident image cache ----------------------------------------------
 
-namespace {
-std::string& resident_image_dir_storage() {
-  static std::string dir;
-  return dir;
-}
-}  // namespace
-
 std::pair<const void*, size_t> GlmLayerStream::resident_layer_span(
     int layer) const {
   if (residency_ != GlmResidency::Resident || layer < 0 ||
@@ -763,10 +757,10 @@ void GlmLayerStream::copy_resident_layer(int layer, void* dst) const {
 }
 
 void GlmLayerStream::set_resident_image_dir(const std::string& dir) {
-  resident_image_dir_storage() = dir;
+  dgpp::set_resident_image_dir(dir);
 }
 const std::string& GlmLayerStream::resident_image_dir() {
-  return resident_image_dir_storage();
+  return dgpp::resident_image_dir();
 }
 
 uint64_t GlmLayerStream::resident_image_key() const {

@@ -29,7 +29,7 @@ __global__ void packq_gemv_kernel(const uint16_t* __restrict__ act,
 }
 
 template <int kRows, typename OutT>
-void launch_rows(const uint16_t* act, size_t act_stride, const GlmPackedMatrix& w,
+void launch_rows(const uint16_t* act, size_t act_stride, const PackedMatrix& w,
                  OutT* out, int n, int k, cudaStream_t stream) {
   packq_gemv::dispatch_sf(w.scale_fmt, [&](auto sfc) {
     constexpr int SF = decltype(sfc)::value;
@@ -54,7 +54,7 @@ void launch_rows(const uint16_t* act, size_t act_stride, const GlmPackedMatrix& 
 }
 
 template <typename OutT>
-void launch(const uint16_t* act, size_t act_stride, const GlmPackedMatrix& w,
+void launch(const uint16_t* act, size_t act_stride, const PackedMatrix& w,
             OutT* out, int m, int n, int k, cudaStream_t stream) {
   if (m <= 0 || n <= 0) return;
   if (!act || !w.packed || !w.scales || !out)
@@ -86,18 +86,18 @@ void launch(const uint16_t* act, size_t act_stride, const GlmPackedMatrix& w,
 }  // namespace
 
 void launch_packq_gemv_bf16(const uint16_t* act, size_t act_row_stride_elems,
-                            const GlmPackedMatrix& w, uint16_t* out, int m, int n,
+                            const PackedMatrix& w, uint16_t* out, int m, int n,
                             int k, cudaStream_t stream) {
   launch<uint16_t>(act, act_row_stride_elems, w, out, m, n, k, stream);
 }
 
 void launch_packq_gemv_f32(const uint16_t* act, size_t act_row_stride_elems,
-                           const GlmPackedMatrix& w, float* out, int m, int n,
+                           const PackedMatrix& w, float* out, int m, int n,
                            int k, cudaStream_t stream) {
   launch<float>(act, act_row_stride_elems, w, out, m, n, k, stream);
 }
 
-bool packq_gemv_accepts(const GlmPackedMatrix& w) {
+bool packq_gemv_accepts(const PackedMatrix& w) {
   return w.packed && w.scales && w.cols > 0 && (w.bits == 4 || w.bits == 8) &&
          packq_gemv::scale_fmt_known(w.scale_fmt) &&
          packq_gemv::sf_compiled(w.scale_fmt, static_cast<int>(w.cols)) &&

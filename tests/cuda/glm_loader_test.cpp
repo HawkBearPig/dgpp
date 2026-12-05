@@ -429,7 +429,7 @@ DGPP_TEST(glm_loader_streams_dsa_moe_layer_with_dequant_bridge) {
   // scale grid byte-exact from the fixture — and no bf16 bridge exists.
   // (The bridge, checked below, is the misaligned worlds' form.)
   if (r.dsa.quantized()) {
-    const auto pair = [&](const char* tensor, const dgpp::GlmQuantMatrix& q,
+    const auto pair = [&](const char* tensor, const dgpp::QuantMatrix& q,
                           int64_t rows, int64_t cols, const char* what) {
       require(q.rows == rows && q.cols == cols, what);
       require_bytes_eq(q.payload, fx.at(p + tensor + ".weight"),
@@ -1118,7 +1118,7 @@ DGPP_TEST(glm_loader_streams_nvfp4_moe_layer_byte_exact) {
   static const char* kProj[3] = {"gate_proj", "up_proj", "down_proj"};
   const std::string ep = "model.language_model.layers.2.mlp.experts.2.";
   for (int i = 0; i < 3; ++i) {
-    const dgpp::GlmFp4Matrix& m = r.moe.expert_fp4(2, i);
+    const dgpp::Fp4Matrix& m = r.moe.expert_fp4(2, i);
     const std::string base = ep + kProj[i] + ".weight";
     const int64_t want_rows = i == 2 ? 512 : 256, want_cols = i == 2 ? 256 : 512;
     require(m.rows == want_rows && m.cols == want_cols, "nvfp4 expert dims");
@@ -1157,7 +1157,7 @@ DGPP_TEST(glm_loader_shards_nvfp4_experts_on_the_inter_slice) {
   const int64_t M = 128;  // inter 256 / world 2
   // gate: [256, 512] -> rows [128, 256): packed row = 256 B, scale row = 32 B.
   {
-    const dgpp::GlmFp4Matrix& g = r.moe.expert_fp4(1, 0);
+    const dgpp::Fp4Matrix& g = r.moe.expert_fp4(1, 0);
     require(g.rows == M && g.cols == 512, "gate slice dims");
     const auto& pk = fx.at(ep + "gate_proj.weight_packed");
     const auto& sc = fx.at(ep + "gate_proj.weight_scale");
@@ -1169,7 +1169,7 @@ DGPP_TEST(glm_loader_shards_nvfp4_experts_on_the_inter_slice) {
   // down: [512, 256] -> cols [128, 256): per row packed bytes [64, 128) of
   // 128, scale bytes [8, 16) of 16.
   {
-    const dgpp::GlmFp4Matrix& d = r.moe.expert_fp4(1, 2);
+    const dgpp::Fp4Matrix& d = r.moe.expert_fp4(1, 2);
     require(d.rows == 512 && d.cols == M, "down slice dims");
     const auto& pk = fx.at(ep + "down_proj.weight_packed");
     const auto& sc = fx.at(ep + "down_proj.weight_scale");

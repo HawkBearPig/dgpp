@@ -30,7 +30,7 @@
 //
 // Speculative rows: a multi-row decode leaves every row's post-state in
 // the spec snapshot rows (GDN recurrent/conv, PLE conv, context, rings);
-// session_rollback (eager) or the recorded commit (glm_spec_commit behind
+// session_rollback (eager) or the recorded commit (spec_commit behind
 // the graph's pick) copies row accepted-1 back over the live state when
 // rows are rejected. The MTP draft block uses the same session protocol.
 //
@@ -61,7 +61,7 @@
 #include "kernels/l2_prefetch.hpp"
 #include "kernels/gemm.hpp"
 #include "kernels/mma_gemv.hpp"
-#include "kernels/glm_spec.hpp"
+#include "kernels/spec_step.hpp"
 #include "kernels/kda.hpp"
 #include "kernels/pick.hpp"
 #include "models/qwen/config.hpp"
@@ -277,7 +277,7 @@ class QwenModel : public SessionModel<QwenModel> {
   // ---- the session core's hooks (engine/session_model.hpp) --------------------
   Outputs run_rows(const RowRun& run);
   void reset_slot_state(int req);
-  GlmSpecSegments spec_segments(int req, int snapshot_row0 = 0) const;
+  SpecSegments spec_segments(int req, int snapshot_row0 = 0) const;
   size_t snapshot_state_bytes() const;
   size_t draft_state_bytes() const;
   void write_state_snapshot(int req, uint8_t* dst, int spec_row);
@@ -454,7 +454,7 @@ class QwenModel : public SessionModel<QwenModel> {
   std::unique_ptr<QwenQsaLayer> qsa_;
   std::unique_ptr<QwenMoeLayer> moe_;
   std::unique_ptr<QwenPleLayer> ple_;
-  GlmMoeConfig moe_cfg_;
+  MoeConfig moe_cfg_;
 
   // Per-slot state.
   int num_gdn_ = 0, num_qsa_ = 0;
@@ -518,7 +518,7 @@ class QwenModel : public SessionModel<QwenModel> {
   // A bf16 matmul weight into the open window: the bytes the walk's launch
   // streams — its packed companion's when the GEMM holds one.
   void prefetch_bf16(const char* what, const uint16_t* w, size_t bytes);
-  void prefetch_fp8(const char* what, const GlmQuantMatrix& q);
+  void prefetch_fp8(const char* what, const QuantMatrix& q);
   void prefetch_ple_key_side(const QwenLayerResident& r);
   void prefetch_ple_value_side(const QwenLayerResident& r);
 

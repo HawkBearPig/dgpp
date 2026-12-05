@@ -58,7 +58,7 @@ struct PackqHeadScratch {
 // `out_ids` (device [n], optional) scatters row r's logit to column
 // out_ids[r] of an out_n-wide output row whose other columns are set to
 // -inf first (the draft vocabulary slice); null: column r of an n-wide row.
-void launch_packq_head_f32(const uint16_t* act, size_t act_row_stride_elems, const GlmPackedMatrix& w,
+void launch_packq_head_f32(const uint16_t* act, size_t act_row_stride_elems, const PackedMatrix& w,
                            float* out, int m, int n, int k, const PackqHeadMode& mode,
                            const PackqHeadScratch& scratch, cudaStream_t stream,
                            const int32_t* out_ids = nullptr, int out_n = 0);

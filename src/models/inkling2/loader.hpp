@@ -79,8 +79,8 @@ struct Inkling2MoeResident {
   // [E x 3] in the shared view-table order: entry 0 is w13 [2 x I/W,
   // hidden], entry 1 is unset, entry 2 is w2 [hidden, I/W]. Exactly one
   // table is filled.
-  std::vector<GlmFp4Matrix> fp4;
-  std::vector<GlmQuantMatrix> fp8;
+  std::vector<Fp4Matrix> fp4;
+  std::vector<QuantMatrix> fp8;
   // Beside an MXFP8 table, in its order: the checkpoint's scale exponent
   // bytes [n, k / 32] of each matrix (2^(byte - 127) is the F32 scale the
   // matrix holds). The decode register form reads these.

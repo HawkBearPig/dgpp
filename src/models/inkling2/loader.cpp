@@ -213,7 +213,7 @@ struct Inkling2LoaderFamily::Builder : WeightBuilder<Inkling2ExpectedTensor> {
     note_read(ea, static_cast<size_t>(E) * 4);
     note_read(ed, 4);
     for (int64_t e = 0; e < E; ++e) {
-      GlmFp4Matrix& m = out.moe.fp4[static_cast<size_t>(e) * 3 + static_cast<size_t>(slot)];
+      Fp4Matrix& m = out.moe.fp4[static_cast<size_t>(e) * 3 + static_cast<size_t>(slot)];
       m.payload = payload + static_cast<size_t>(e) * pay_bytes;
       m.scales = scales + static_cast<size_t>(e) * sc_bytes;
       m.global_scale = globals + e;
@@ -270,7 +270,7 @@ struct Inkling2LoaderFamily::Builder : WeightBuilder<Inkling2ExpectedTensor> {
     note_read(ep, static_cast<size_t>(E) * pay_bytes);
     note_read(es, static_cast<size_t>(E) * sc_count);
     for (int64_t e = 0; e < E; ++e) {
-      GlmQuantMatrix& m = out.moe.fp8[static_cast<size_t>(e) * 3 + static_cast<size_t>(slot)];
+      QuantMatrix& m = out.moe.fp8[static_cast<size_t>(e) * 3 + static_cast<size_t>(slot)];
       m.payload = payload + static_cast<size_t>(e) * pay_bytes;
       m.scales = scales + static_cast<size_t>(e) * sc_count;
       m.rows = n;
@@ -327,12 +327,12 @@ struct Inkling2LoaderFamily::Builder : WeightBuilder<Inkling2ExpectedTensor> {
     m.fp8_exponents.clear();
     const int64_t I = geo.local_inter, lo = geo.inter_begin;
     if (m.mxfp8) {
-      m.fp8.assign(entries, GlmQuantMatrix{});
+      m.fp8.assign(entries, QuantMatrix{});
       m.fp8_exponents.assign(entries, nullptr);
       load_mx8_stack(p + "experts.w13", /*row_slice=*/true, 2 * lo, 2 * I, 0);
       load_mx8_stack(p + "experts.w2", /*row_slice=*/false, lo, I, 2);
     } else {
-      m.fp4.assign(entries, GlmFp4Matrix{});
+      m.fp4.assign(entries, Fp4Matrix{});
       load_fp4_stack(p + "experts.w13", /*row_slice=*/true, 2 * lo, 2 * I, 0);
       load_fp4_stack(p + "experts.w2", /*row_slice=*/false, lo, I, 2);
     }

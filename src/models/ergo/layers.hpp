@@ -27,7 +27,7 @@
 #include <cuda_runtime.h>
 
 #include "common/paged_attention_rows.hpp"
-#include "kernels/glm_moe_launch.hpp"
+#include "kernels/moe_launch.hpp"
 #include "kernels/l2_prefetch.hpp"
 #include "models/ergo/config.hpp"
 #include "models/ergo/loader.hpp"
@@ -175,7 +175,7 @@ class ErgoMoeLayer {
   static size_t scratch_bytes(const ErgoConfig& cfg, const ErgoLocalGeometry& geo, int max_tokens);
 
  private:
-  GlmMoeConfig router_;
+  MoeConfig router_;
   int hidden_, max_tokens_;
   int inter_max_;  // the widest intermediate slice: the act rows' stride
   float eps_;

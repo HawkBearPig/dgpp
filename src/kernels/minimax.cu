@@ -3,7 +3,6 @@
 
 #include "common/cuda_check.hpp"
 #include "common/dtypes.hpp"
-#include "kernels/glm_moe_launch.hpp"
 #include "kernels/minimax.hpp"
 #include "kernels/pdl.cuh"
 
@@ -29,24 +28,6 @@ __global__ void rope_inv_freq_kernel(float* out, int count, int rotary, float th
     const float exponent = __fmul_rn(float(2 * i), __fdiv_rn(1.0f, float(rotary)));
     out[i] = __fdiv_rn(1.0f, powf(theta, exponent));
   }
-}
-__global__ void compact_segments_kernel(const MoeSegment* input, MoeSegment* output, int experts,
-                                        int capacity) {
-  dgpp_pdl_wait();
-  __shared__ int counts[32];
-  const int e = threadIdx.x, lane = e % 32, warp = e / 32;
-  const bool live = e < experts && input[e].rows > 0;
-  const unsigned mask = __ballot_sync(~0u, live);
-  if (lane == 0) counts[warp] = __popc(mask);
-  __syncthreads();
-  int before = 0, total = 0;
-  for (int w = 0; w < blockDim.x / 32; ++w) {
-    if (w < warp) before += counts[w];
-    total += counts[w];
-  }
-  const int at = before + __popc(mask & ((1u << lane) - 1));
-  if (live && at < capacity) output[at] = input[e];
-  if (e >= total && e < capacity) output[e] = MoeSegment{};
 }
 __global__ void add_norm_kernel(uint16_t* residual, const uint16_t* add, const uint16_t* weight,
                                 uint16_t* out, int hidden, float eps) {
@@ -454,16 +435,6 @@ void minimax_rope_inv_freq(float* out, int count, int rotary, float theta, cudaS
   rope_inv_freq_kernel<<<1, 64, 0, stream>>>(out, count, rotary, theta);
   DGPP_CUDA_OK(cudaGetLastError());
 }
-void minimax_compact_segments(const MoeSegment* input, MoeSegment* output, int experts,
-                              int capacity, cudaStream_t stream) {
-  if (!input || !output || input == output || experts < 1 || experts > 1024 || capacity < 1 ||
-      capacity > experts)
-    throw std::invalid_argument("MiniMax segment compaction geometry");
-  compact_segments_kernel<<<1, (experts + 31) / 32 * 32, 0, stream>>>(input, output, experts,
-                                                                      capacity);
-  DGPP_CUDA_OK(cudaGetLastError());
-}
-
 void minimax_add_norm(uint16_t* residual, const uint16_t* add, const uint16_t* weight,
                       uint16_t* out, int rows, int hidden, float eps, cudaStream_t stream) {
   if (rows <= 0) return;

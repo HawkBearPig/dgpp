@@ -295,9 +295,9 @@ __global__ __launch_bounds__(thread_count(kWarpN), 1) void fp4w_gemm_kernel(
 }
 
 template <typename OutT, int kGroupM, int kWarpN = 64, bool Pair = false>
-void launch_tiles(const uint16_t* act, size_t act_stride, const GlmFp4Matrix& w, OutT* out, int m,
+void launch_tiles(const uint16_t* act, size_t act_stride, const Fp4Matrix& w, OutT* out, int m,
                   int n, int k, cudaStream_t stream, size_t out_stride,
-                  const GlmFp4Matrix* up = nullptr) {
+                  const Fp4Matrix* up = nullptr) {
   static const bool initialized = [] {
     DGPP_CUDA_OK(cudaFuncSetAttribute(fp4w_gemm_kernel<OutT, kGroupM, kWarpN, Pair>,
                                       cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem));
@@ -314,7 +314,7 @@ void launch_tiles(const uint16_t* act, size_t act_stride, const GlmFp4Matrix& w,
 }
 
 template <typename OutT>
-void launch(const uint16_t* act, size_t act_stride, const GlmFp4Matrix& w, OutT* out, int m, int n,
+void launch(const uint16_t* act, size_t act_stride, const Fp4Matrix& w, OutT* out, int m, int n,
             int k, cudaStream_t stream, size_t out_stride) {
   if (m <= 0 || n <= 0) return;
   if (!act || !w.payload || !w.scales || !w.global_scale || !out)
@@ -345,14 +345,14 @@ bool fp4w_gemm_shape_ok(const void* act, size_t act_stride, int k) {
          (reinterpret_cast<uintptr_t>(act) & 15u) == 0;
 }
 
-void launch_fp4w_gemm_bf16(const uint16_t* act, size_t act_stride, const GlmFp4Matrix& w,
+void launch_fp4w_gemm_bf16(const uint16_t* act, size_t act_stride, const Fp4Matrix& w,
                            uint16_t* out, int m, int n, int k, cudaStream_t stream,
                            size_t out_stride) {
   launch<uint16_t>(act, act_stride, w, out, m, n, k, stream, out_stride);
 }
 
 void launch_fp4w_gate_up_swiglu_bf16(const uint16_t* act, size_t act_stride,
-                                     const GlmFp4Matrix& gate, const GlmFp4Matrix& up,
+                                     const Fp4Matrix& gate, const Fp4Matrix& up,
                                      uint16_t* out, int m, int n, int k, cudaStream_t stream,
                                      size_t out_stride) {
   if (m <= 0 || n <= 0) return;

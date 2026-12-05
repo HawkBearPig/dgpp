@@ -62,13 +62,13 @@
 #include "kernels/bf12_companions.hpp"
 #include "kernels/draft_head.hpp"
 #include "kernels/gemm.hpp"
-#include "kernels/glm_spec.hpp"
+#include "kernels/spec_step.hpp"
 #include "kernels/l2_prefetch.hpp"
 #include "kernels/latent_format.hpp"
 #include "models/dsa_geometry.hpp"
 #include "models/dsa_layer.hpp"
 #include "models/dsa_state.hpp"
-#include "models/glm/moe_layer.hpp"
+#include "models/moe_layer.hpp"
 #include "models/glm_dsa/config.hpp"
 #include "models/glm_dsa/loader.hpp"
 
@@ -176,7 +176,7 @@ class GlmDsaModel : public SessionModel<GlmDsaModel> {
   // ---- the session core's hooks (engine/session_model.hpp) --------------------
   Outputs run_rows(const RowRun& run);
   void reset_slot_state(int req);
-  GlmSpecSegments spec_segments(int req, int snapshot_row0 = 0) const;
+  SpecSegments spec_segments(int req, int snapshot_row0 = 0) const;
   // The snapshot is the pool's blocks and the two counters: a request may
   // open on the first tokens of a deeper one.
   bool attaches_within_snapshot() const { return true; }
@@ -216,7 +216,7 @@ class GlmDsaModel : public SessionModel<GlmDsaModel> {
   DsaLayerWeights dsa_view(const GlmDsaAttnResident& a) const;
   // `hadamard32`: the layer's routed experts take the H32-rotated input
   // (the NF4I8 checkpoint's main layers; never the draft).
-  static GlmMoeWeights moe_view(const GlmDsaMoeResident& m, bool hadamard32, bool int8_activations = false);
+  static MoeWeights moe_view(const GlmDsaMoeResident& m, bool hadamard32, bool int8_activations = false);
   int moe_ordinal(int layer) const { return layer - cfg_.first_k_dense_replace; }
   int table_slots() const;
   int pool_layers() const { return cfg_.num_hidden_layers + (mtp_ ? 1 : 0); }
@@ -297,13 +297,13 @@ class GlmDsaModel : public SessionModel<GlmDsaModel> {
   void* gemm_ws_ = nullptr;
   size_t gemm_ws_bytes_ = 0;
   GlmDsaGlobalsResident globals_;
-  GlmMoeConfig moe_cfg_;
+  MoeConfig moe_cfg_;
   DsaConfig dsa_cfg_;
   LatentFormat latent_format_ = LatentFormat::kBf16;
 
   // Layer objects (built at first use, rebound per layer).
   std::unique_ptr<DsaLayer> dsa_;
-  std::unique_ptr<GlmMoeLayer> moe_;
+  std::unique_ptr<MoeLayer> moe_;
 
   // The DSA pool (every layer's latent rows, the indexed layers' caches)
   // and the layer's shared scratch, both from one arena.
@@ -339,7 +339,7 @@ class GlmDsaModel : public SessionModel<GlmDsaModel> {
   void prefetch_ffn_side(const GlmDsaLayerResident& r);
   void prefetch_attention_side(int layer);
   void prefetch_head();
-  void prefetch_packed(const GlmPackedMatrix& m);
+  void prefetch_packed(const PackedMatrix& m);
 
   // The draft block (mtp_): its fusion scratch and residual (the window,
   // the counters and the feeds are the core's).

@@ -499,10 +499,10 @@ Dsv41Model::MemoryPlan Dsv41Model::plan_memory(const Dsv41TextConfig& cfg, int m
              core_pin + static_cast<size_t>(cfg.num_hidden_layers) * M * K * 8);
   }
   {
-    const GlmMoeConfig moe_cfg = cfg.moe_config(static_cast<int>(geo.local_inter), false);
+    const MoeConfig moe_cfg = cfg.moe_config(static_cast<int>(geo.local_inter), false);
     const int slots = residency == Dsv41Residency::Resident ? cfg.num_hidden_layers : 0;
     size_t moe_pinned = 0;
-    const size_t moe_dev = GlmMoeLayer::scratch_bytes(moe_cfg, max_tokens, rows, slots, &moe_pinned);
+    const size_t moe_dev = MoeLayer::scratch_bytes(moe_cfg, max_tokens, rows, slots, &moe_pinned);
     plan.add("moe scratch (routed slots, shared expert, graph tables)", moe_dev, moe_pinned);
     if (s_default_prefill_act_native)
       // engine.prefill_activations native: the attention's codes of its
@@ -511,12 +511,12 @@ Dsv41Model::MemoryPlan Dsv41Model::plan_memory(const Dsv41TextConfig& cfg, int m
       // smaller) and the expert chain's workspace, each allocated at the
       // first prompt walk.
       plan.add("prefill activation recipe (the prompt rows' FP8 codes and their dequantized copies)",
-               M * H * sizeof(uint16_t) + GlmMoeLayer::act_recipe_bytes(moe_cfg, max_tokens));
+               M * H * sizeof(uint16_t) + MoeLayer::act_recipe_bytes(moe_cfg, max_tokens));
     if (mtp) {
-      const GlmMoeConfig draft_cfg = cfg.moe_config(static_cast<int>(geo.local_inter), true);
+      const MoeConfig draft_cfg = cfg.moe_config(static_cast<int>(geo.local_inter), true);
       const int draft_slots = residency == Dsv41Residency::Resident ? cfg.num_nextn_predict_layers : 0;
       size_t draft_pinned = 0;
-      const size_t draft_dev = GlmMoeLayer::scratch_bytes(draft_cfg, max_tokens, rows, draft_slots, &draft_pinned);
+      const size_t draft_dev = MoeLayer::scratch_bytes(draft_cfg, max_tokens, rows, draft_slots, &draft_pinned);
       plan.add("dspark moe scratch (the draft stages' routed chain)", draft_dev, draft_pinned);
       plan.add("draft head screen (2-bit rotated head copy, scratch)", DraftHead::plan_bytes(static_cast<int>(V), cfg.hidden_size, rows));
     }
@@ -591,8 +591,8 @@ Csa2LayerWeights Dsv41Model::csa2_view(const Dsv41LayerResident& r, int layer) c
   return w;
 }
 
-GlmMoeWeights Dsv41Model::moe_view(const Dsv41MoeResident& m) {
-  GlmMoeWeights w;
+MoeWeights Dsv41Model::moe_view(const Dsv41MoeResident& m) {
+  MoeWeights w;
   w.router_gate = m.router;
   w.router_bias = m.router_bias;
   if (m.exl3()) {
@@ -633,7 +633,7 @@ void Dsv41Model::build_layer_objects(const Dsv41LayerResident& r) {
   if (cfg_.is_draft(r.layer)) {
     if (!draft_moe_) {
       const int slots = loader_.residency() == Dsv41Residency::Resident ? cfg_.num_nextn_predict_layers : 0;
-      draft_moe_ = std::make_unique<GlmMoeLayer>(moe_view(r.moe), draft_moe_cfg_, max_tokens_, max_decode_rows_, slots);
+      draft_moe_ = std::make_unique<MoeLayer>(moe_view(r.moe), draft_moe_cfg_, max_tokens_, max_decode_rows_, slots);
     } else {
       draft_moe_->rebind(moe_view(r.moe));
     }
@@ -641,7 +641,7 @@ void Dsv41Model::build_layer_objects(const Dsv41LayerResident& r) {
   }
   if (!moe_) {
     const int slots = loader_.residency() == Dsv41Residency::Resident ? cfg_.num_hidden_layers : 0;
-    moe_ = std::make_unique<GlmMoeLayer>(moe_view(r.moe), moe_cfg_, max_tokens_, max_decode_rows_, slots);
+    moe_ = std::make_unique<MoeLayer>(moe_view(r.moe), moe_cfg_, max_tokens_, max_decode_rows_, slots);
     moe_->set_act_qdq_fp8_block(prefill_act_native_);
   } else {
     moe_->rebind(moe_view(r.moe));
@@ -670,11 +670,11 @@ void Dsv41Model::reset_slot_state(int req) {
   }
 }
 
-GlmSpecSegments Dsv41Model::spec_segments(int req, int snapshot_row0) const {
-  GlmSpecSegments segs;
+SpecSegments Dsv41Model::spec_segments(int req, int snapshot_row0) const {
+  SpecSegments segs;
   const auto add = [&](void* dst, const void* snapshots, size_t row_stride, size_t bytes) {
     if (segs.count >= kSpecMaxSegments) throw std::logic_error("spec_segments: too many state families");
-    segs.seg[segs.count++] = GlmSpecSegment{dst, snapshots, row_stride, bytes};
+    segs.seg[segs.count++] = SpecSegment{dst, snapshots, row_stride, bytes};
   };
   const size_t tail_bytes = 2 * kCsa2Latent * sizeof(float);
   for (int t = 0; t < tails_; ++t)
@@ -907,7 +907,7 @@ void Dsv41Model::draft_chain_row(int req, const int64_t* tokens, bool capture, i
 // ---------------------------------------------------------------------------
 // The decode walk's boundary prefetch windows (bit-identical on or off).
 // ---------------------------------------------------------------------------
-void Dsv41Model::prefetch_fp8(const GlmQuantMatrix& m) {
+void Dsv41Model::prefetch_fp8(const QuantMatrix& m) {
   if (m.payload) prefetch_.add(m.payload, static_cast<size_t>(m.rows) * static_cast<size_t>(m.cols));
   if (m.scales) prefetch_.add(m.scales, m.scale_bytes());
 }
@@ -969,7 +969,7 @@ void Dsv41Model::prefetch_ffn_side(const Dsv41LayerResident& r, int rows) {
     for (const Exl3Matrix& m : r.moe.shared_x) prefetch_exl3(m);
     return;
   }
-  for (const GlmQuantMatrix& m : r.moe.shared) prefetch_fp8(m);
+  for (const QuantMatrix& m : r.moe.shared) prefetch_fp8(m);
 }
 
 // Before the MoE fold (and at a walk's start for its first layer): the

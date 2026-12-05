@@ -19,12 +19,12 @@
 namespace dgpp {
 
 void launch_packq_a8_gemv_bf16(const int8_t* codes, size_t code_stride, const float* scales, size_t scale_stride,
-                               const GlmPackedMatrix& w, uint16_t* out, int m, int n, int k, cudaStream_t stream);
+                               const PackedMatrix& w, uint16_t* out, int m, int n, int k, cudaStream_t stream);
 void launch_packq_a8_gemv_f32(const int8_t* codes, size_t code_stride, const float* scales, size_t scale_stride,
-                              const GlmPackedMatrix& w, float* out, int m, int n, int k, cudaStream_t stream);
+                              const PackedMatrix& w, float* out, int m, int n, int k, cudaStream_t stream);
 
 // True when the core accepts this matrix (format 3 at 3, 4 or 6 bits, k a
 // multiple of 128 in the compiled set, a 16-byte aligned payload).
-bool packq_a8_gemv_accepts(const GlmPackedMatrix& w);
+bool packq_a8_gemv_accepts(const PackedMatrix& w);
 
 }  // namespace dgpp

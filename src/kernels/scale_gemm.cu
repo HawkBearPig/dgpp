@@ -11,7 +11,7 @@
 #include "kernels/bf16_gemv.cuh"
 #include "kernels/fp8_gemv.cuh"
 #include "kernels/fp8w_gemm.hpp"
-#include "kernels/glm_moe_launch.hpp"
+#include "kernels/moe_launch.hpp"
 #include "kernels/mma_gemv.hpp"
 
 namespace dgpp {

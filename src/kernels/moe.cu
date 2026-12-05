@@ -1,4 +1,4 @@
-#include "kernels/glm_moe_launch.hpp"
+#include "kernels/moe_launch.hpp"
 #include "kernels/pdl.cuh"
 
 #include <algorithm>
@@ -502,7 +502,7 @@ __global__ void moe_slot_order_kernel(const int32_t* __restrict__ ids,
   }
   __syncthreads();
   // The long runs' 64-row groups as a launch list after the run lengths
-  // (glm_moe_launch.hpp): position | rows << 16, -1 past the last entry.
+  // (moe_launch.hpp): position | rows << 16, -1 past the last entry.
   if (s < slots) {
     int base = 0;
     for (int o = 0; o < s; ++o) base += groups[o];
@@ -903,7 +903,7 @@ namespace {
 template <int kMode>
 void launch_router_mode(const uint16_t* hidden, const uint16_t* gate,
                         const float* bias, int32_t* ids, float* weights,
-                        float* scores, float* biased, const GlmMoeConfig& cfg,
+                        float* scores, float* biased, const MoeConfig& cfg,
                         int tokens, cudaStream_t stream, int* counters,
                         bool allow_tiled) {
   const int vector_loads =
@@ -956,10 +956,10 @@ void launch_router_mode(const uint16_t* hidden, const uint16_t* gate,
 
 void launch_moe_router(const uint16_t* hidden, const uint16_t* gate,
                        const float* bias, int32_t* ids, float* weights,
-                       float* scores, float* biased, const GlmMoeConfig& cfg,
+                       float* scores, float* biased, const MoeConfig& cfg,
                        int tokens, cudaStream_t stream, int* counters,
                        bool allow_tiled) {
-  GlmMoeConfig::validate_config(cfg);
+  MoeConfig::validate_config(cfg);
   if (tokens <= 0) return;
   const bool softmax = cfg.router_mode == MoeRouterMode::SoftmaxTopk;
   check_router_args(hidden, gate, bias, ids, weights, scores, biased,
@@ -1014,7 +1014,7 @@ __global__ void moe_hash_routes_kernel(const int64_t* __restrict__ tokens,
 
 void launch_moe_hash_routes(const int64_t* tokens, const int32_t* tid2eid,
                             const float* scores, int32_t* ids, float* weights,
-                            const GlmMoeConfig& cfg, int vocab, int n_tokens,
+                            const MoeConfig& cfg, int vocab, int n_tokens,
                             cudaStream_t stream) {
   if (n_tokens <= 0) return;
   if (!tokens || !tid2eid || !scores || !ids || !weights || vocab <= 0)
@@ -1055,7 +1055,7 @@ void launch_moe_gather_rows(const uint16_t* src, const int32_t* rows,
 namespace {
 
 
-// The prefill's grouped GEMV: see glm_moe_launch.hpp. Every
+// The prefill's grouped GEMV: see moe_launch.hpp. Every
 // thread reaches every __syncthreads — the per-warp row bound is checked
 // around block_rows instead of inside it (block_rows' own early return
 // would strand a warp before the next group's barrier).
@@ -1641,7 +1641,26 @@ void launch_moe_grouped_gemv_f32(const uint16_t* act, size_t act_stride,
 }
 
 namespace {
-// The compact tile list (glm_moe_launch.hpp): one block scans the
+__global__ void compact_segments_kernel(const MoeSegment* input, MoeSegment* output, int experts,
+                                        int capacity) {
+  dgpp_pdl_wait();
+  __shared__ int counts[32];
+  const int e = threadIdx.x, lane = e % 32, warp = e / 32;
+  const bool live = e < experts && input[e].rows > 0;
+  const unsigned mask = __ballot_sync(~0u, live);
+  if (lane == 0) counts[warp] = __popc(mask);
+  __syncthreads();
+  int before = 0, total = 0;
+  for (int w = 0; w < blockDim.x / 32; ++w) {
+    if (w < warp) before += counts[w];
+    total += counts[w];
+  }
+  const int at = before + __popc(mask & ((1u << lane) - 1));
+  if (live && at < capacity) output[at] = input[e];
+  if (e >= total && e < capacity) output[e] = MoeSegment{};
+}
+
+// The compact tile list (moe_launch.hpp): one block scans the
 // segments' tile counts and writes every segment's tiles at its offset.
 __global__ void moe_tile_list_kernel(const MoeSegment* __restrict__ segs, int n_segs,
                                      int tile_rows, MoeTile* __restrict__ tiles,
@@ -1668,6 +1687,16 @@ void launch_moe_tile_list(const MoeSegment* segs, int n_segs, int tile_rows,
   if (n_segs < 1 || n_segs > 65535 || tile_rows < 1)
     throw std::invalid_argument("moe tile list: n_segs or tile_rows out of range");
   moe_tile_list_kernel<<<1, kSegmentThreads, 0, stream>>>(segs, n_segs, tile_rows, tiles, count);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+
+void compact_moe_segments(const MoeSegment* input, MoeSegment* output, int experts,
+                          int capacity, cudaStream_t stream) {
+  if (!input || !output || input == output || experts < 1 || experts > 1024 || capacity < 1 ||
+      capacity > experts)
+    throw std::invalid_argument("MoE segment compaction geometry");
+  compact_segments_kernel<<<1, (experts + 31) / 32 * 32, 0, stream>>>(input, output, experts,
+                                                                      capacity);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
@@ -2145,7 +2174,7 @@ namespace {
 // us staged, 549 -> 577 cold), because an expert two rows share is served
 // to its second slot from L2 only while its lines are not the first
 // evicted. So the layer asks for it at one row with the shared expert in
-// the slots (GlmMoeLayer's decode). The loads' values are the same either
+// the slots (MoeLayer's decode). The loads' values are the same either
 // way: bitwise. The mixed pair and the down kernel keep plain loads.
 constexpr bool kFp4SlotStreaming = false;
 
@@ -5595,7 +5624,7 @@ void launch_moe_grouped_mma_fp4_tile2(const uint16_t* act, size_t act_stride,
 
 template <typename OutT>
 void launch_dense_mma_fp4(const uint16_t* act, size_t act_stride,
-                          const GlmFp4Matrix& w, OutT* out, int m, int n, int k,
+                          const Fp4Matrix& w, OutT* out, int m, int n, int k,
                           cudaStream_t stream) {
   using namespace mma_tile;
   if (m <= 0 || n <= 0) return;
@@ -5755,13 +5784,13 @@ void launch_moe_grouped_mma_fp4_ref_f32(const uint16_t* act, size_t act_stride,
 }
 
 void launch_dense_mma_fp4_bf16(const uint16_t* act, size_t act_stride,
-                               const GlmFp4Matrix& w, uint16_t* out, int m, int n,
+                               const Fp4Matrix& w, uint16_t* out, int m, int n,
                                int k, cudaStream_t stream) {
   launch_dense_mma_fp4<uint16_t>(act, act_stride, w, out, m, n, k, stream);
 }
 
 void launch_dense_mma_fp4_f32(const uint16_t* act, size_t act_stride,
-                              const GlmFp4Matrix& w, float* out, int m, int n,
+                              const Fp4Matrix& w, float* out, int m, int n,
                               int k, cudaStream_t stream) {
   launch_dense_mma_fp4<float>(act, act_stride, w, out, m, n, k, stream);
 }

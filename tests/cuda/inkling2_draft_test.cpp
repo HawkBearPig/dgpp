@@ -191,7 +191,7 @@ CaseOut run_case(Inkling2Model& m, const Inkling2Config& cfg, int world, const s
   out.kv.resize(static_cast<size_t>(L) * 2 * static_cast<size_t>(out.p) * kvw);
   size_t w = 0;
   for (int l = 0; l < L; ++l) {
-    const dgpp::MimoKvCache plane = m.pool().view(cfg.num_visits() + l);
+    const dgpp::KvCache plane = m.pool().view(cfg.num_visits() + l);
     for (const uint16_t* data : {plane.k_cache, plane.v_cache})
       for (int r = 0; r < out.p; ++r) {
         const size_t physical = static_cast<size_t>(table[r / block]) * static_cast<size_t>(block) +

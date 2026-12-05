@@ -75,7 +75,7 @@ DGPP_TEST(ergo_config_parses_the_pack) {
   require(c.dense_bits(0) == 6 && c.dense_bits(63) == 6 && c.head_bits == 6, "dense and head widths");
   require(c.up_bits(1) == 2 && c.up_bits(9) == 3 && c.up_bits(35) == 4 && c.down_bits(1) == 3 && c.down_bits(7) == 4,
           "expert widths");
-  const dgpp::GlmMoeConfig r = c.router_config(1024);
+  const dgpp::MoeConfig r = c.router_config(1024);
   require(r.hidden == 8192 && r.n_experts == 256 && r.top_k == 8 && r.inter == 1024 && r.norm_topk_prob &&
               r.router_mode == dgpp::MoeRouterMode::SigmoidBias,
           "router configuration");

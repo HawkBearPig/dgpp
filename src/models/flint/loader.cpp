@@ -147,8 +147,8 @@ struct FlintLoaderFamily::Builder : WeightBuilder<FlintExpectedTensor> {
     m.local_inter = I;
     m.fp4_mask = cfg.expert_fp4_mask[static_cast<size_t>(layer)];
     const int E = cfg.n_routed_experts;
-    m.experts_fp8.assign(static_cast<size_t>(E) * 3, GlmQuantMatrix{});
-    m.experts_fp4.assign(static_cast<size_t>(E) * 3, GlmFp4Matrix{});
+    m.experts_fp8.assign(static_cast<size_t>(E) * 3, QuantMatrix{});
+    m.experts_fp4.assign(static_cast<size_t>(E) * 3, Fp4Matrix{});
     const char* names[3] = {"gate_proj.weight", "up_proj.weight", "down_proj.weight"};
     for (int e = 0; e < E; ++e) {
       const std::string ep = p + "experts." + std::to_string(e) + ".";

@@ -74,12 +74,12 @@ size_t head_screen_bytes(int n, int k);
 HeadScreen head_screen_carve(void* storage, int n, int k);
 // Builds the copy from the served head (fp8 rows + block scales, or bf16
 // rows); `seed` fixes the rotation's signs. Enqueued on `stream`.
-void head_screen_build_fp8(const HeadScreen& s, const GlmQuantMatrix& w, uint64_t seed, cudaStream_t stream);
+void head_screen_build_fp8(const HeadScreen& s, const QuantMatrix& w, uint64_t seed, cudaStream_t stream);
 void head_screen_build_bf16(const HeadScreen& s, const uint16_t* w, uint64_t seed, cudaStream_t stream);
 // The int8 g128 head in its plane layout (kernels/packq_head.hpp; the
 // AutoRound hybrid): value = (code - 128) x the row's f16 group scale.
 // Refuses any other packed form (bits, scale format, row layout).
-bool head_screen_packq_supported(const GlmPackedMatrix& w);
+bool head_screen_packq_supported(const PackedMatrix& w);
 // The bf16 head's 12-bit companion as the build's source (a residency that
 // keeps only the companion): every element rebuilt from its sign+mantissa
 // byte, exponent code and the row's window base, escapes and raw rows
@@ -88,7 +88,7 @@ bool head_screen_packq_supported(const GlmPackedMatrix& w);
 // (the tail's layout is not decoded here).
 bool head_screen_bf12_supported(const Bf12Matrix& w);
 void head_screen_build_bf12(const HeadScreen& s, const Bf12Matrix& w, uint64_t seed, cudaStream_t stream);
-void head_screen_build_packq(const HeadScreen& s, const GlmPackedMatrix& w, uint64_t seed, cudaStream_t stream);
+void head_screen_build_packq(const HeadScreen& s, const PackedMatrix& w, uint64_t seed, cudaStream_t stream);
 
 // Per-launch scratch for up to `rows` activation rows.
 struct HeadScreenScratch {
@@ -127,7 +127,7 @@ void launch_head_screen(const HeadScreen& s, const HeadScreenScratch& sc, const 
 // in every other column below n. One launch; the weight form picks the
 // production row chain (fp8_gemv::row_dots on the fp8 payload with its
 // scale grid, bf16_gemv::row_dots, bf12_gemv::row_dots).
-void launch_head_rescore_fp8(const HeadScreen& s, const HeadScreenScratch& sc, const GlmQuantMatrix& w,
+void launch_head_rescore_fp8(const HeadScreen& s, const HeadScreenScratch& sc, const QuantMatrix& w,
                              const uint16_t* act, size_t act_stride, int rows, float* out, size_t out_stride,
                              cudaStream_t stream);
 void launch_head_rescore_bf16(const HeadScreen& s, const HeadScreenScratch& sc, const uint16_t* w,
@@ -136,7 +136,7 @@ void launch_head_rescore_bf16(const HeadScreen& s, const HeadScreenScratch& sc, 
 void launch_head_rescore_bf12(const HeadScreen& s, const HeadScreenScratch& sc, const Bf12Matrix& w,
                               const uint16_t* act, size_t act_stride, int rows, float* out, size_t out_stride,
                               cudaStream_t stream);
-void launch_head_rescore_packq(const HeadScreen& s, const HeadScreenScratch& sc, const GlmPackedMatrix& w,
+void launch_head_rescore_packq(const HeadScreen& s, const HeadScreenScratch& sc, const PackedMatrix& w,
                                const uint16_t* act, size_t act_stride, int rows, float* out, size_t out_stride,
                                cudaStream_t stream);
 

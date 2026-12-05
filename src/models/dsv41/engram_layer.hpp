@@ -32,7 +32,7 @@
 namespace dgpp {
 
 struct Dsv41EngramLayerWeights {
-  GlmQuantMatrix wkv;                   // fp8 [(hc + 1) * hidden, rows_local * head_dim] (this rank's K columns)
+  QuantMatrix wkv;                   // fp8 [(hc + 1) * hidden, rows_local * head_dim] (this rank's K columns)
   Exl3Matrix wkv_x;                     // the EXL3 pack's (the same K columns); set instead of wkv
   const uint16_t* q_weight = nullptr;   // bf16 [hc, hidden]
   const uint16_t* k_weight = nullptr;   // bf16 [hc, hidden]

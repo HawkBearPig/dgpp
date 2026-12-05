@@ -63,6 +63,7 @@
 #include "adapters/bus_sum.hpp"
 #include "adapters/sha256.hpp"
 #include "common/bf16_residency.hpp"
+#include "common/resident_image_dir.hpp"
 #include "common/cpu_wait.hpp"
 #include "common/cuda_check.hpp"
 #include "common/log.hpp"
@@ -97,7 +98,7 @@
 #include "models/glm/fabric_engine.hpp"
 #include "models/glm/forward.hpp"
 #include "models/glm/gen_engine.hpp"
-#include "models/glm/moe_layer.hpp"
+#include "models/moe_layer.hpp"
 #include "models/glm4/config.hpp"
 #include "models/glm4/forward.hpp"
 #include "models/glm_dsa/config.hpp"
@@ -609,8 +610,8 @@ struct QwenFamily final : ServeFamily {
   void build_model(dgpp::BoundaryReducer* reducer, int rank, int world_, bool fabric, int forward_rows,
                    int64_t pool_tokens, int slots, bool mtp, int decode_rows) override {
     // The resident image cache: the same directory the process configured
-    // for the GLM loader (prepare_serving_process).
-    dgpp::QwenLayerStream::set_resident_image_dir(dgpp::GlmLayerStream::resident_image_dir());
+    // at startup (prepare_serving_process).
+    dgpp::QwenLayerStream::set_resident_image_dir(dgpp::resident_image_dir());
     model = std::make_unique<dgpp::QwenModel>(
         cfg, ckpt, forward_rows, pool_tokens,
         fabric || !dflash.empty() ? dgpp::QwenResidency::Resident : dgpp::QwenResidency::Streaming,
@@ -686,7 +687,7 @@ struct Glm4Family final : ServeFamily {
   }
   void build_model(dgpp::BoundaryReducer* reducer, int rank, int world_, bool fabric, int forward_rows,
                    int64_t pool_tokens, int slots, bool mtp, int decode_rows) override {
-    dgpp::Glm4LayerStream::set_resident_image_dir(dgpp::GlmLayerStream::resident_image_dir());
+    dgpp::Glm4LayerStream::set_resident_image_dir(dgpp::resident_image_dir());
     model = std::make_unique<dgpp::Glm4Model>(
         cfg, ckpt, forward_rows, pool_tokens,
         fabric ? dgpp::Glm4Residency::Resident : dgpp::Glm4Residency::Streaming, reducer,
@@ -761,7 +762,7 @@ struct GlmDsaFamily final : ServeFamily {
   }
   void build_model(dgpp::BoundaryReducer* reducer, int rank, int world_, bool fabric, int forward_rows,
                    int64_t pool_tokens, int slots, bool mtp, int decode_rows) override {
-    dgpp::GlmDsaLayerStream::set_resident_image_dir(dgpp::GlmLayerStream::resident_image_dir());
+    dgpp::GlmDsaLayerStream::set_resident_image_dir(dgpp::resident_image_dir());
     model = std::make_unique<dgpp::GlmDsaModel>(
         cfg, ckpt, forward_rows, pool_tokens,
         fabric ? dgpp::GlmDsaResidency::Resident : dgpp::GlmDsaResidency::Streaming, reducer,
@@ -865,7 +866,7 @@ struct Dsv41Family final : ServeFamily {
   }
   void build_model(dgpp::BoundaryReducer* reducer, int rank, int world_, bool fabric, int forward_rows,
                    int64_t pool_tokens, int slots, bool mtp, int decode_rows) override {
-    dgpp::Dsv41LayerStream::set_resident_image_dir(dgpp::GlmLayerStream::resident_image_dir());
+    dgpp::Dsv41LayerStream::set_resident_image_dir(dgpp::resident_image_dir());
     if (cfg.weights_exl3 && dgpp::Dsv41LayerStream::engram_source_dir().empty())
       throw std::invalid_argument(
           "the EXL3 pack ships no Engram tables: set engine.engram_source to the base release "
@@ -951,7 +952,7 @@ struct Dsv4Family final : ServeFamily {
   size_t cache_block_bytes(int, bool) const override { return dgpp::Dsv4Model::kv_block_bytes_static(cfg); }
   void build_model(dgpp::BoundaryReducer* reducer, int rank, int world_, bool fabric, int forward_rows,
                    int64_t pool_tokens, int slots, bool mtp, int decode_rows) override {
-    dgpp::Dsv4LayerStream::set_resident_image_dir(dgpp::GlmLayerStream::resident_image_dir());
+    dgpp::Dsv4LayerStream::set_resident_image_dir(dgpp::resident_image_dir());
     model = std::make_unique<dgpp::Dsv4Model>(
         cfg, ckpt, forward_rows, pool_tokens,
         fabric ? dgpp::Dsv4Residency::Resident : dgpp::Dsv4Residency::Streaming, reducer,
@@ -991,7 +992,7 @@ struct MimoFamily final : ServeFamily {
   dgpp::MimoTextConfig cfg;
   std::string ckpt;
   // The K/V pool's format (engine.kv_dtype): bf16, or the fp8 row form per
-  // head (models/mimo/kv_pool.hpp) — the fp4 latent forms are the GLM DSA
+  // head (models/kv_pool.hpp) — the fp4 latent forms are the GLM DSA
   // caches' alone and are refused here by name.
   dgpp::LatentFormat kv_format = dgpp::LatentFormat::kBf16;
   std::unique_ptr<dgpp::MimoModel> model;
@@ -1032,7 +1033,7 @@ struct MimoFamily final : ServeFamily {
   }
   void build_model(dgpp::BoundaryReducer* reducer, int rank, int world_, bool fabric, int forward_rows,
                    int64_t pool_tokens, int slots, bool mtp, int decode_rows) override {
-    dgpp::MimoLayerStream::set_resident_image_dir(dgpp::GlmLayerStream::resident_image_dir());
+    dgpp::MimoLayerStream::set_resident_image_dir(dgpp::resident_image_dir());
     model = std::make_unique<dgpp::MimoModel>(
         cfg, ckpt, forward_rows, pool_tokens,
         fabric ? dgpp::MimoResidency::Resident : dgpp::MimoResidency::Streaming, reducer,
@@ -1097,9 +1098,9 @@ struct DoryFamily final : ServeFamily {
   void build_model(dgpp::BoundaryReducer*, int, int, bool, int forward_rows, int64_t pool_tokens,
                    int slots, bool, int decode_rows) override {
     // The resident image cache: the same directory the process configured
-    // for the GLM loader (prepare_serving_process), so paths.resident_cache
+    // at startup (prepare_serving_process), so paths.resident_cache
     // applies (docs/adding_a_model.md §2).
-    dgpp::DoryLayerStream::set_resident_image_dir(dgpp::GlmLayerStream::resident_image_dir());
+    dgpp::DoryLayerStream::set_resident_image_dir(dgpp::resident_image_dir());
     model = std::make_unique<dgpp::DoryModel>(cfg, ckpt, forward_rows, pool_tokens,
                                               dgpp::DoryResidency::Resident, slots, decode_rows,
                                               /*serving_logits=*/true, dgpp::DoryModel::kv_policy());
@@ -1178,7 +1179,7 @@ struct FlintFamily final : ServeFamily {
   void build_model(dgpp::BoundaryReducer* reducer, int rank, int world_, bool fabric, int forward_rows,
                    int64_t pool_tokens, int slots, bool mtp, int decode_rows) override {
     refuse_mtp(mtp);
-    dgpp::FlintLayerStream::set_resident_image_dir(dgpp::GlmLayerStream::resident_image_dir());
+    dgpp::FlintLayerStream::set_resident_image_dir(dgpp::resident_image_dir());
     model = std::make_unique<dgpp::FlintModel>(
         cfg, ckpt, forward_rows, pool_tokens,
         fabric ? dgpp::FlintResidency::Resident : dgpp::FlintResidency::Streaming, reducer,
@@ -1292,7 +1293,7 @@ struct ErgoFamily final : ServeFamily {
   void build_model(dgpp::BoundaryReducer* reducer, int rank, int world_, bool fabric, int forward_rows,
                    int64_t pool_tokens, int slots, bool mtp, int decode_rows) override {
     refuse_mtp(mtp);
-    dgpp::ErgoLayerStream::set_resident_image_dir(dgpp::GlmLayerStream::resident_image_dir());
+    dgpp::ErgoLayerStream::set_resident_image_dir(dgpp::resident_image_dir());
     model = std::make_unique<dgpp::ErgoModel>(
         cfg, ckpt, forward_rows, pool_tokens,
         fabric ? dgpp::ErgoResidency::Resident : dgpp::ErgoResidency::Streaming, reducer, fabric ? rank : 0,
@@ -1394,7 +1395,7 @@ struct Inkling2Family final : ServeFamily {
   }
   void build_model(dgpp::BoundaryReducer* reducer, int rank, int world_, bool fabric, int forward_rows,
                    int64_t pool_tokens, int slots, bool mtp, int decode_rows) override {
-    dgpp::Inkling2LayerStream::set_resident_image_dir(dgpp::GlmLayerStream::resident_image_dir());
+    dgpp::Inkling2LayerStream::set_resident_image_dir(dgpp::resident_image_dir());
     model = std::make_unique<dgpp::Inkling2Model>(
         cfg, ckpt, forward_rows, pool_tokens,
         fabric ? dgpp::Inkling2Residency::Resident : dgpp::Inkling2Residency::Streaming, reducer,
@@ -1476,7 +1477,7 @@ struct MinimaxFamily final : ServeFamily {
   void build_model(dgpp::BoundaryReducer* reducer, int rank, int world_, bool fabric,
                    int forward_rows, int64_t pool_tokens, int slots, bool mtp,
                    int decode_rows) override {
-    dgpp::MinimaxLayerStream::set_resident_image_dir(dgpp::GlmLayerStream::resident_image_dir());
+    dgpp::MinimaxLayerStream::set_resident_image_dir(dgpp::resident_image_dir());
     model = std::make_unique<dgpp::MinimaxModel>(
         cfg, ckpt, forward_rows, pool_tokens,
         fabric ? dgpp::LoaderResidency::Resident : dgpp::LoaderResidency::Streaming, reducer,
@@ -1591,8 +1592,8 @@ struct Qwen35Family final : ServeFamily {
   void build_model(dgpp::BoundaryReducer* reducer, int rank, int world_, bool fabric, int forward_rows,
                    int64_t pool_tokens, int slots, bool mtp, int decode_rows) override {
     // The resident image cache: the same directory the process configured
-    // for the GLM loader (prepare_serving_process).
-    dgpp::Qwen35LayerStream::set_resident_image_dir(dgpp::GlmLayerStream::resident_image_dir());
+    // at startup (prepare_serving_process).
+    dgpp::Qwen35LayerStream::set_resident_image_dir(dgpp::resident_image_dir());
     model = std::make_unique<dgpp::Qwen35Model>(
         cfg, ckpt, forward_rows, pool_tokens,
         fabric || !dflash.empty() ? dgpp::LoaderResidency::Resident : dgpp::LoaderResidency::Streaming,
@@ -3461,7 +3462,7 @@ int main(int argc, char** argv) {
   }
   dgpp::packq_gemm_set_form(expert_form);
   dgpp::packq_gemm_set_prefetch(expert_gemm_prefetch);
-  dgpp::GlmMoeLayer::set_prefill_options(prefill_bf16_partials, prefill_fold_scales, expert_tile_list,
+  dgpp::MoeLayer::set_prefill_options(prefill_bf16_partials, prefill_fold_scales, expert_tile_list,
                                          expert_gemm_pair);
   dgpp::QwenLayerStream::set_prefill_fp8_gemm(prefill_fp8_gemm);
   // The Qwen3.8-27B family's two opt-in FP8 levers beyond its checkpoint

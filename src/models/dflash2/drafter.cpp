@@ -26,7 +26,7 @@
 #include "kernels/mxfp8_gemm.hpp"
 #include "kernels/exl3_gemv.hpp"
 #include "kernels/mma_gemv.hpp"
-#include "kernels/qsa.hpp"
+#include "kernels/paged_kv_append.hpp"
 #include "kernels/qwen_norm.hpp"
 #include "kernels/rope_scaling.hpp"
 #include "kernels/scale_gemm.hpp"
@@ -465,7 +465,7 @@ void DFlash2Drafter::store_features(int T, const int32_t* d_req, const int64_t* 
                                rows, KVH, HD, cfg_.rms_norm_eps, h_.stream);
       }
       const auto plane = h_.plane(l);
-      qsa_kv_append(df_kv_, 2 * KV, df_kv_ + KV, 2 * KV, d_req + off, d_pos + off, rows, tables, bpr,
+      paged_kv_append(df_kv_, 2 * KV, df_kv_ + KV, 2 * KV, d_req + off, d_pos + off, rows, tables, bpr,
                     bt, KVH, HD, plane.k, plane.v, nullptr, nullptr, h_.stream);
     }
   }
@@ -498,7 +498,7 @@ void DFlash2Drafter::inkling2_store_features(int T, const int32_t* d_req, const 
       ink2_draft_norm_rope(df_kv_, 2 * KV, w.k_norm_ctx, d_pos + off, df_inv_freq_, df_kv_, 2 * KV, rows, KVH,
                            cfg_.rms_norm_eps, h_.stream);
       const auto plane = h_.plane(l);
-      qsa_kv_append(df_kv_, 2 * KV, df_kv_ + KV, 2 * KV, d_req + off, d_pos + off, rows, h_.device_tables,
+      paged_kv_append(df_kv_, 2 * KV, df_kv_ + KV, 2 * KV, d_req + off, d_pos + off, rows, h_.device_tables,
                     h_.total_blocks, h_.block_tokens, KVH, HD, plane.k, plane.v, nullptr, nullptr, h_.stream);
     }
     mix.alpha = w_.ink.fuse_alpha + static_cast<size_t>(L) * taps;
@@ -578,7 +578,7 @@ void DFlash2Drafter::inkling2_block_layers(int slots, const int* reqs, bool capt
       const size_t ro = static_cast<size_t>(k) * QR;
       const int32_t* table = h_.device_tables + static_cast<size_t>(reqs[k]) * h_.total_blocks;
       const uint16_t* krow = df_qkv_ + ro * S + QW;
-      qsa_kv_append(krow, S, krow + KV, S, df_zero_, df_pos_ + ro, QR, table, 1, h_.block_tokens, KVH, HD,
+      paged_kv_append(krow, S, krow + KV, S, df_zero_, df_pos_ + ro, QR, table, 1, h_.block_tokens, KVH, HD,
                     plane.k, plane.v, nullptr, nullptr, h_.stream);
       dflash2_block_attn_split(df_q_ + ro * QW, QW, plane.k, plane.v, table, h_.block_tokens, h_.total_blocks, QR,
                                cfg_.layer_window(l), df_pos_ + ro, QR, NH, KVH, HD, scale,
@@ -667,7 +667,7 @@ void DFlash2Drafter::block_layers(int slots, const int* reqs, bool capture) {
       const size_t ro = static_cast<size_t>(k) * QR;
       const int32_t* table = tables + static_cast<size_t>(reqs[k]) * h_.total_blocks;
       const uint16_t* krow = df_qkv_ + ro * qkv_stride + QW;
-      qsa_kv_append(krow, qkv_stride, krow + KV, qkv_stride, df_zero_, df_pos_ + ro, QR, table, 1, bt,
+      paged_kv_append(krow, qkv_stride, krow + KV, qkv_stride, df_zero_, df_pos_ + ro, QR, table, 1, bt,
                     KVH, HD, plane.k, plane.v, nullptr, nullptr, h_.stream);
       // The split-key form: the row's 2K window in parallel ranges.
       dflash2_block_attn_split(df_q_ + ro * QW, QW, plane.k, plane.v, table, bt, bpr, QR,
@@ -768,7 +768,7 @@ void DFlash2Drafter::dspark_qwen3_block_layers(int slots, const int* reqs, bool 
       const size_t ro = static_cast<size_t>(k) * QR;
       const int32_t* table = h_.device_tables + static_cast<size_t>(reqs[k]) * h_.total_blocks;
       const uint16_t* krow = df_qkv_ + ro * S + QW;
-      qsa_kv_append(krow, S, krow + KV, S, df_zero_, df_pos_ + ro, QR, table, 1, h_.block_tokens, KVH, HD, plane.k,
+      paged_kv_append(krow, S, krow + KV, S, df_zero_, df_pos_ + ro, QR, table, 1, h_.block_tokens, KVH, HD, plane.k,
                     plane.v, nullptr, nullptr, h_.stream);
       float* part = df_attn_part_ + ro * static_cast<size_t>(NH) * dflash2_block_attn_splits() * 130;
       // A causal block's rows are a decoder's: row r reads its window's
@@ -875,7 +875,7 @@ void DFlash2Drafter::minimax_block_layers(int slots, const int* reqs, bool captu
       const size_t row = static_cast<size_t>(b) * QR;
       const auto* table = h_.device_tables + static_cast<size_t>(reqs[b]) * h_.total_blocks;
       const auto* k = df_qkv_ + row * S + Q;
-      qsa_kv_append(k, S, k + K, S, df_zero_, df_pos_ + row, QR, table, 1, h_.block_tokens, df_kvh_,
+      paged_kv_append(k, S, k + K, S, df_zero_, df_pos_ + row, QR, table, 1, h_.block_tokens, df_kvh_,
                     cfg_.head_dim, plane.k, plane.v, nullptr, nullptr, h_.stream);
       dflash2_block_attn_split(df_q_ + row * Q, Q, plane.k, plane.v, table, h_.block_tokens,
                                h_.total_blocks, QR, cfg_.sliding_window, df_pos_ + row, QR, df_nh_,

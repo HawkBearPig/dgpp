@@ -85,13 +85,13 @@ struct DsaLayerWeights {
   const void* q_b = nullptr;     // bf16 [local_heads*(nope+rope), q_lora_rank]
   const void* kv_b = nullptr;    // bf16 [local_heads*(nope+v), kv_lora_rank]
   const void* o_proj = nullptr;  // bf16 [hidden, local_heads*v]
-  GlmQuantMatrix q_a_q{};     // fp8 [q_lora_rank, hidden]
-  GlmQuantMatrix kv_a_q{};    // fp8 [kv_lora_rank, hidden]
-  GlmQuantMatrix q_b_q{};     // fp8 [local_heads*nope, q_lora_rank]
-  GlmQuantMatrix o_proj_q{};  // fp8 [hidden, local_heads*v] (packed columns)
-  GlmPackedMatrix qkv_a_p{};   // int8 [q_lora+kv_lora+rope, hidden]
-  GlmPackedMatrix q_b_p{};     // int8 [local_heads*(nope+rope), q_lora_rank]
-  GlmPackedMatrix o_proj_p{};  // int8 [hidden, local_heads*v]
+  QuantMatrix q_a_q{};     // fp8 [q_lora_rank, hidden]
+  QuantMatrix kv_a_q{};    // fp8 [kv_lora_rank, hidden]
+  QuantMatrix q_b_q{};     // fp8 [local_heads*nope, q_lora_rank]
+  QuantMatrix o_proj_q{};  // fp8 [hidden, local_heads*v] (packed columns)
+  PackedMatrix qkv_a_p{};   // int8 [q_lora+kv_lora+rope, hidden]
+  PackedMatrix q_b_p{};     // int8 [local_heads*(nope+rope), q_lora_rank]
+  PackedMatrix o_proj_p{};  // int8 [hidden, local_heads*v]
   // The rotary table (rope > 0): bf16 [positions][2][rope/2].
   const void* rope_table = nullptr;
   int64_t rope_table_positions = 0;

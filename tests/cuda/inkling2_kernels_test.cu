@@ -26,7 +26,7 @@
 #include "kernels/bf16_gemv.hpp"
 #include "kernels/device_copy.hpp"
 #include "kernels/gemv_wide.hpp"
-#include "kernels/glm_moe_launch.hpp"
+#include "kernels/moe_launch.hpp"
 #include "kernels/inkling2.hpp"
 #include "kernels/minimax.hpp"
 #include "kernels/mma_gemv.hpp"
@@ -1341,7 +1341,7 @@ void test_route_tables() {
         DGPP_CUDA_OK(cudaMemset(d->p, 0xEE, d->n * sizeof(dgpp::MoeSegment)));
       dgpp::launch_moe_segment(d_ids.p, tokens, kTopK, kExperts, a_rows.p, a_slot_row.p, a_segs.p, nullptr, positions);
       dgpp::ink2_slot_rows(a_slot_row.p, routed, a_row_slot.p, nullptr);
-      if (segments < kExperts) dgpp::minimax_compact_segments(a_segs.p, a_compact.p, kExperts, segments, nullptr);
+      if (segments < kExperts) dgpp::compact_moe_segments(a_segs.p, a_compact.p, kExperts, segments, nullptr);
       require(dgpp::ink2_route_tables_shape(tokens, kTopK, kExperts), "route tables: a decode shape is refused");
       dgpp::ink2_route_tables(d_ids.p, tokens, kTopK, kExperts, positions, b_rows.p, b_slot_row.p, b_row_slot.p, b_segs.p,
                               segments < kExperts ? b_compact.p : nullptr, segments, nullptr);

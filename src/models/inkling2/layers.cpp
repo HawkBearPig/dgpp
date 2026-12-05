@@ -9,7 +9,7 @@
 #include "kernels/inkling2.hpp"
 #include "kernels/inkling2_attn.hpp"
 #include "kernels/moe_w4a4.hpp"
-#include "kernels/minimax.hpp"
+#include "kernels/moe_launch.hpp"
 
 namespace dgpp {
 namespace {
@@ -259,8 +259,8 @@ void Inkling2AttentionLayer::enqueue(const Inkling2AttnResident& w, const uint16
 
 // ---- Inkling2MoeLayer ------------------------------------------------------------------
 
-GlmMoeConfig Inkling2MoeLayer::router_config(const Inkling2Config& cfg, int local_inter) {
-  GlmMoeConfig m;
+MoeConfig Inkling2MoeLayer::router_config(const Inkling2Config& cfg, int local_inter) {
+  MoeConfig m;
   m.hidden = cfg.hidden_size;
   m.inter = local_inter;
   m.n_experts = cfg.n_routed_experts;
@@ -269,7 +269,7 @@ GlmMoeConfig Inkling2MoeLayer::router_config(const Inkling2Config& cfg, int loca
   m.routed_scaling_factor = cfg.route_scale;
   m.norm_topk_prob = true;
   m.router_mode = MoeRouterMode::SigmoidBias;
-  GlmMoeConfig::validate_config(m);
+  MoeConfig::validate_config(m);
   return m;
 }
 
@@ -404,7 +404,7 @@ void Inkling2MoeLayer::enqueue(int layer, const Inkling2MoeResident& w, const ui
   } else {
     launch_moe_segment(ids_, tokens, K, E, rows_, slot_row_, segs_, stream, positions);
     ink2_slot_rows(slot_row_, routed, row_slot_, stream);
-    if (segments < E) minimax_compact_segments(segs_, compact_, E, segments, stream);
+    if (segments < E) compact_moe_segments(segs_, compact_, E, segments, stream);
   }
   const int tile_rows = tokens <= 4 ? 16 : 64;
   // Every form below is one recipe. An expert's gate / up and down outputs

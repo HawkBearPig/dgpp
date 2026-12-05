@@ -5,14 +5,14 @@
 #include <stdexcept>
 
 #include "common/cuda_check.hpp"
-#include "kernels/glm_moe_launch.hpp"
+#include "kernels/moe_launch.hpp"
 #include "kernels/glm_norm.hpp"
 #include "kernels/minimax.hpp"
 #include "kernels/minimax_native_attention.hpp"
 #include "kernels/minimax_native_moe.hpp"
 #include "kernels/moe_w4a4.hpp"
 #include "kernels/mxfp8_gemm.hpp"
-#include "kernels/qsa.hpp"
+#include "kernels/paged_kv_append.hpp"
 #include "kernels/scale_gemm.hpp"
 #include "kernels/sink_attn.hpp"
 
@@ -31,7 +31,7 @@ struct Scratch {
     return static_cast<T*>(p);
   }
 };
-void linear(const uint16_t* x, const GlmQuantMatrix& w, uint16_t* y, int rows, cudaStream_t stream,
+void linear(const uint16_t* x, const QuantMatrix& w, uint16_t* y, int rows, cudaStream_t stream,
             const uint8_t* codes = nullptr, const uint8_t* scales = nullptr) {
   if (codes) {
     launch_mxfp8_gemm_bf16(codes, scales, w.payload, w.scales_e8m0, y, rows,
@@ -148,7 +148,7 @@ void MinimaxAttentionLayer::enqueue(const MinimaxAttnResident& w, const uint16_t
     minimax_cache_nvfp4_append(a.ik, cache.index_nvfp4, rows.req_ids, rows.pos, cache.block_tables,
                                cache.blocks_per_request, tokens, 1, stream);
   } else {
-    qsa_kv_append(a.k, w.local_kv_heads * 128, a.v, w.local_kv_heads * 128, rows.req_ids, rows.pos,
+    paged_kv_append(a.k, w.local_kv_heads * 128, a.v, w.local_kv_heads * 128, rows.req_ids, rows.pos,
                   tokens, cache.block_tables, cache.blocks_per_request, 128, w.local_kv_heads, 128,
                   cache.k_cache, cache.v_cache, nullptr, nullptr, stream);
     minimax_index_append(a.ik, cache.index_cache, rows.req_ids, rows.pos, cache.block_tables,
@@ -337,7 +337,7 @@ void MinimaxMoeLayer::enqueue(int layer, const MinimaxMoeResident& w, const uint
   if (segments < E) {
     // A short verification can touch only tokens * top_k experts. Avoid
     // scheduling empty tiles for the rest, retaining every dot's arithmetic.
-    minimax_compact_segments(m.segs, m.compact_segs, E, segments, stream);
+    compact_moe_segments(m.segs, m.compact_segs, E, segments, stream);
     segs = m.compact_segs;
   }
   // The smaller ring helps one to four rows. Wider verification batches

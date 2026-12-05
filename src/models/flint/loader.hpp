@@ -77,8 +77,8 @@ struct FlintMoeResident {
   // Both expert tables, [E * 3] gate, up, down each; an entry is set in
   // exactly one of them as the layer's mask says (bit w: projection w is
   // NVFP4; else fp8).
-  std::vector<GlmQuantMatrix> experts_fp8;
-  std::vector<GlmFp4Matrix> experts_fp4;
+  std::vector<QuantMatrix> experts_fp8;
+  std::vector<Fp4Matrix> experts_fp4;
   uint8_t fp4_mask = 0;
   int64_t local_inter = 0;  // I/W
   bool fp4_of(int which) const { return (fp4_mask >> which) & 1u; }

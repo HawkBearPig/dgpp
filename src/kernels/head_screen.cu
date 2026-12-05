@@ -929,7 +929,7 @@ HeadScreen head_screen_carve(void* storage, int n, int k) {
   return s;
 }
 
-void head_screen_build_fp8(const HeadScreen& s, const GlmQuantMatrix& w, uint64_t seed, cudaStream_t stream) {
+void head_screen_build_fp8(const HeadScreen& s, const QuantMatrix& w, uint64_t seed, cudaStream_t stream) {
   if (w.payload == nullptr || w.rows != s.n || w.cols != s.k)
     throw std::invalid_argument("head_screen_build_fp8: the fp8 head does not match the screen's shape");
   int rs = 7, cs = 7;
@@ -952,13 +952,13 @@ void head_screen_build_bf12(const HeadScreen& s, const Bf12Matrix& w, uint64_t s
   build(s, Bf12Src{w.packed, w.rows, w.esc, w.raw, s.k, bf12_row_bytes(s.k)}, seed, stream);
 }
 
-bool head_screen_packq_supported(const GlmPackedMatrix& w) {
+bool head_screen_packq_supported(const PackedMatrix& w) {
   return w.packed != nullptr && w.bits == 8 && w.scale_fmt == kPackedScaleF16G128 && w.layout == kPackedLayoutPlanes8 &&
          w.cols % kB == 0 && packq_gemv::k_supported<8, packq_gemv::kScaleF16G128>(static_cast<int>(w.cols)) &&
          packq_gemv::sf_compiled(packq_gemv::kScaleF16G128, static_cast<int>(w.cols));
 }
 
-void head_screen_build_packq(const HeadScreen& s, const GlmPackedMatrix& w, uint64_t seed, cudaStream_t stream) {
+void head_screen_build_packq(const HeadScreen& s, const PackedMatrix& w, uint64_t seed, cudaStream_t stream) {
   if (!head_screen_packq_supported(w) || w.rows != s.n || w.cols != s.k)
     throw std::invalid_argument("head_screen_build_packq: the packed head is not the int8 g128 plane form of the screen's shape");
   build(s, PackqSrc{reinterpret_cast<const uint8_t*>(w.packed), w.scales, s.k, static_cast<int>(w.scale_cols())}, seed,
@@ -1053,7 +1053,7 @@ void launch_head_screen(const HeadScreen& s, const HeadScreenScratch& sc, const 
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
-void launch_head_rescore_fp8(const HeadScreen& s, const HeadScreenScratch& sc, const GlmQuantMatrix& w,
+void launch_head_rescore_fp8(const HeadScreen& s, const HeadScreenScratch& sc, const QuantMatrix& w,
                              const uint16_t* act, size_t act_stride, int rows, float* out, size_t out_stride,
                              cudaStream_t stream) {
   if (w.payload == nullptr || w.rows != s.n || w.cols != s.k)
@@ -1133,7 +1133,7 @@ bool launch_head_rescore_topk_bf12(const HeadScreen& s, const HeadScreenScratch&
   return rescore_topk<HeadForm::Bf12>(s, sc, rw, act, act_stride, rows, k_top, ids, scores, ws, ws_bytes, stream);
 }
 
-void launch_head_rescore_packq(const HeadScreen& s, const HeadScreenScratch& sc, const GlmPackedMatrix& w,
+void launch_head_rescore_packq(const HeadScreen& s, const HeadScreenScratch& sc, const PackedMatrix& w,
                                const uint16_t* act, size_t act_stride, int rows, float* out, size_t out_stride,
                                cudaStream_t stream) {
   if (!head_screen_packq_supported(w) || w.rows != s.n || w.cols != s.k)

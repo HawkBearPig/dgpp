@@ -10,7 +10,7 @@
 //   static constexpr int prefill_chunk_tokens();
 //   Outputs run_rows(const RowRun&);            // the walk (see RowRun)
 //   void reset_slot_state(int req);             // zero its state families, release its blocks
-//   GlmSpecSegments spec_segments(int req, int row0) const;  // the rollback table
+//   SpecSegments spec_segments(int req, int row0) const;  // the rollback table
 //   size_t snapshot_state_bytes() const;        // the non-draft state families' bytes
 //   size_t draft_state_bytes() const;           // the draft block's own state (0: none)
 //   void write_state_snapshot(int req, uint8_t* dst, int spec_row);   // live (spec_row < 0) or from the spec rows
@@ -58,7 +58,7 @@
 #include "engine/graph_batch_mapping.hpp"
 #include "engine/prefill_cursor.hpp"
 #include "kernels/gemm.hpp"
-#include "kernels/glm_spec.hpp"
+#include "kernels/spec_step.hpp"
 #include "kernels/pick.hpp"
 #include "kernels/qwen_mtp.hpp"
 
@@ -373,7 +373,7 @@ class SessionModel : public PrefillReporting {
   void session_graph_seed_feed(int req, const std::vector<int64_t>& ids);
   // `feed_rows` (2026-09-14, the scheduled verify depth): the slots keep
   // their feeds at feed_rows rows; a batch verifying rows_per_request <
-  // feed_rows rows per slot reads them compacted (glm_spec_gather_feed) and
+  // feed_rows rows per slot reads them compacted (spec_gather_feed) and
   // writes the next step's full-width feeds back. 0: the feed is
   // rows_per_request rows, as every capture before.
   void session_graph_capture_batch(int rows_per_request, int requests = 0, int feed_rows = 0);
@@ -856,7 +856,7 @@ typename SessionModel<D>::RowInputs SessionModel<D>::begin_run(const RowRun& run
     // pinned staging through a kernel upload unless the graph reads its
     // device feed (the previous replay's last node left them there).
     if (!run.capture) step_tokens_ = d_tokens_;
-    if (!(run.capture && graph_device_tokens_)) glm_upload_i64(h_token_, step_tokens_, T, stream_);
+    if (!(run.capture && graph_device_tokens_)) spec_upload_i64(h_token_, step_tokens_, T, stream_);
     in.tokens = step_tokens_;
     in.pos = d_step_pos_;
     in.req_ids = d_req_ids_;
@@ -1351,12 +1351,12 @@ void SessionModel<D>::decode_host_prep(int req, const std::vector<int64_t>& ids,
   h_req_spans_[1] = T;
   decode_rows_ = T;
   if (upload) {
-    glm_upload_i32(h_req_ids_, d_req_ids_, T, stream_);
+    spec_upload_i32(h_req_ids_, d_req_ids_, T, stream_);
     if (device_positions)
-      glm_spec_positions(d_session_pos_ + req, T, max_context_, d_step_pos_, stream_);
+      spec_positions(d_session_pos_ + req, T, max_context_, d_step_pos_, stream_);
     else
-      glm_upload_i64(h_step_pos_, d_step_pos_, T, stream_);
-    glm_upload_i32(h_req_spans_, d_req_spans_, 2, stream_);
+      spec_upload_i64(h_step_pos_, d_step_pos_, T, stream_);
+    spec_upload_i32(h_req_spans_, d_req_spans_, 2, stream_);
   }
 }
 
@@ -1427,9 +1427,9 @@ std::vector<typename SessionModel<D>::Outputs> SessionModel<D>::session_verify_b
   // positions and spans are staged here (decode_host_prep's contract,
   // generalized to the slot-major batch).
   decode_rows_ = total;
-  glm_upload_i32(h_req_ids_, d_req_ids_, total, stream_);
-  glm_upload_i64(h_step_pos_, d_step_pos_, total, stream_);
-  glm_upload_i32(h_req_spans_, d_req_spans_, 2 * static_cast<int>(reqs.size()), stream_);
+  spec_upload_i32(h_req_ids_, d_req_ids_, total, stream_);
+  spec_upload_i64(h_step_pos_, d_step_pos_, total, stream_);
+  spec_upload_i32(h_req_spans_, d_req_spans_, 2 * static_cast<int>(reqs.size()), stream_);
   RowRun run;
   run.req = reqs[0];
   run.T = total;
@@ -1476,9 +1476,9 @@ void SessionModel<D>::session_rollback(int req, int accepted, int rows, int snap
     throw std::invalid_argument("session_rollback: accepted rows must be in [1, " + std::to_string(T) + "]");
   const int64_t pos = session_pos_[static_cast<size_t>(req)];
   if (pos < T) throw std::invalid_argument("session_rollback: no verify to retract");
-  const GlmSpecSegments segs = derived().spec_segments(req, snapshot_base);
+  const SpecSegments segs = derived().spec_segments(req, snapshot_base);
   if (segs.replay_dst != nullptr) {
-    // A checkpoint-and-replay family (kernels/glm_spec.hpp): this pass's
+    // A checkpoint-and-replay family (kernels/spec_step.hpp): this pass's
     // saved rows become the next pass's replay source and the accepted
     // count its pending rows — every step, retraction or not (the callers
     // run this path on every eager verify).
@@ -1489,7 +1489,7 @@ void SessionModel<D>::session_rollback(int req, int accepted, int rows, int snap
   }
   if (accepted == T) return;  // every row landed in place already
   for (int i = 0; i < segs.count; ++i) {
-    const GlmSpecSegment& s = segs.seg[i];
+    const SpecSegment& s = segs.seg[i];
     session_detail::d2d(s.dst,
                         static_cast<const uint8_t*>(s.snapshots) + static_cast<size_t>(accepted - 1) * s.row_stride_bytes,
                         s.bytes, stream_);
@@ -1748,7 +1748,7 @@ void SessionModel<D>::session_graph_capture_commit(int req, const PickVerdict* d
   // The step's rows decide "every row stood" in the commit kernel: a
   // reduced-depth step that accepts all of its rows retracts nothing (its
   // walk wrote no snapshot for its last row).
-  glm_spec_commit(device_verdict, rows > 0 ? rows : decode_rows_, derived().spec_segments(req, 0),
+  spec_commit(device_verdict, rows > 0 ? rows : decode_rows_, derived().spec_segments(req, 0),
                   d_session_pos_ + req, stream_);
 }
 
@@ -1980,7 +1980,7 @@ template <class D>
 void SessionModel<D>::session_graph_capture_verify_next_tokens_batch(const PickVerdict* verify_verdicts) {
   if (graph_batch_requests_ <= 0 || graph_rows_per_request_ != 1 || mtp_)
     throw std::logic_error("session_graph_capture_verify_next_tokens_batch: requires the plain T=1 fixed graph");
-  glm_spec_verify_next_tokens_batched(
+  spec_verify_next_tokens_batched(
       verify_verdicts, graph_batch_requests_, graph_rows_per_request_,
       graph_batch_map_source_ ? d_tokens_ + max_decode_rows_ : step_tokens_, stream_,
       graph_batch_map_source_ ? d_batch_map_ : nullptr);
@@ -2029,10 +2029,10 @@ void SessionModel<D>::mtp_decode_host_prep(int req, const std::vector<int64_t>& 
   h_req_spans_[1] = T;
   draft_rows_ = T;
   if (upload) {
-    glm_upload_i32(h_req_ids_, d_req_ids_, T, stream_);
-    glm_upload_i64(h_step_pos_, d_step_pos_, T, stream_);
-    glm_upload_i32(h_req_spans_, d_req_spans_, 2, stream_);
-    glm_upload_i64(h_token_, d_tokens_, T, stream_);
+    spec_upload_i32(h_req_ids_, d_req_ids_, T, stream_);
+    spec_upload_i64(h_step_pos_, d_step_pos_, T, stream_);
+    spec_upload_i32(h_req_spans_, d_req_spans_, 2, stream_);
+    spec_upload_i64(h_token_, d_tokens_, T, stream_);
   }
 }
 
@@ -2080,7 +2080,7 @@ void SessionModel<D>::session_graph_capture_draft(int req, const PickVerdict* ve
   derived().snapshot_draft_state(req);
   // d_req_ids_/d_req_spans_ still describe T rows of `req` from the verify
   // (same batch shape); the rows' positions and tokens come off the verdict.
-  glm_spec_draft_rows(verify_verdict, T, d_mtp_pos_ + req, d_step_pos_, step_tokens_, d_next_ + req, stream_);
+  spec_draft_rows(verify_verdict, T, d_mtp_pos_ + req, d_step_pos_, step_tokens_, d_next_ + req, stream_);
   draft_rows_ = T;
   if constexpr (requires { derived().mtp_select_block(0); }) derived().mtp_select_block(0);
   derived().mtp_run_rows(req, step_tokens_, 0, T, /*decode_row=*/true, /*capture=*/true, /*head_rows=*/T, 0);
@@ -2109,13 +2109,13 @@ void SessionModel<D>::session_graph_capture_next_tokens(int req,
   const int feed_rows = graph_feed_rows_ > 0 ? graph_feed_rows_ : decode_rows_;
   if (feed_rows < 1 + static_cast<int>(draft_verdicts.size()))
     throw std::logic_error("session_graph_capture_next_tokens: the token feed is [next, draft_1 .. draft_n] (T >= 1 + n)");
-  GlmSpecDrafts d;
+  SpecDrafts d;
   for (size_t i = 0; i < draft_verdicts.size(); ++i) {
     if (draft_verdicts[i] == nullptr) throw std::invalid_argument("session_graph_capture_next_tokens: null verdict");
     d.v[i] = draft_verdicts[i];
   }
   d.count = static_cast<int>(draft_verdicts.size());
-  glm_spec_next_tokens(d_next_ + req, d, step_tokens_, stream_);
+  spec_next_tokens(d_next_ + req, d, step_tokens_, stream_);
 }
 
 template <class D>
@@ -2144,10 +2144,10 @@ typename SessionModel<D>::Outputs SessionModel<D>::session_draft_chain(int req, 
   h_token_[0] = token;
   h_req_spans_[0] = 0;
   h_req_spans_[1] = 1;
-  glm_upload_i32(h_req_ids_, d_req_ids_, 1, stream_);
-  glm_upload_i64(h_step_pos_, d_step_pos_, 1, stream_);
-  glm_upload_i32(h_req_spans_, d_req_spans_, 2, stream_);
-  glm_upload_i64(h_token_, d_tokens_, 1, stream_);
+  spec_upload_i32(h_req_ids_, d_req_ids_, 1, stream_);
+  spec_upload_i64(h_step_pos_, d_step_pos_, 1, stream_);
+  spec_upload_i32(h_req_spans_, d_req_spans_, 2, stream_);
+  spec_upload_i64(h_token_, d_tokens_, 1, stream_);
   // The block's previous output row is the row's hidden, in the window at
   // the row's position (the store reads the staged position).
   store_draft_hidden(derived().draft_hidden_rows() + static_cast<size_t>(draft_last_row_) * draft_width_, d_req_ids_,
@@ -2179,7 +2179,7 @@ void SessionModel<D>::session_graph_capture_draft_chain(int req, const PickVerdi
   if (first) derived().snapshot_chain_state(req);
   // The row's position, token and hidden (the block's last accepted row
   // for the first chain row, its previous chain row after) on the device.
-  glm_spec_chain_row_window(index == 0 ? verify_verdict : nullptr, /*src_row=*/0, draft_verdict,
+  spec_chain_row_window(index == 0 ? verify_verdict : nullptr, /*src_row=*/0, draft_verdict,
                             derived().draft_hidden_rows(), draft_width_, mtp_window(req), max_decode_rows_,
                             d_mtp_pos_ + req, index, max_context_, d_step_pos_, step_tokens_, d_req_spans_, stream_);
   if constexpr (requires { derived().mtp_select_block(0); }) derived().mtp_select_block(index + 1);
@@ -2196,7 +2196,7 @@ void SessionModel<D>::session_graph_capture_draft_batch(const PickVerdict* verif
   if (verify_verdicts == nullptr) throw std::invalid_argument("session_graph_capture_draft_batch: null verdicts");
   for (int req = 0; req < (graph_batch_map_source_ ? max_requests_ : graph_batch_requests_); ++req)
     derived().snapshot_draft_state(req);
-  glm_spec_draft_rows_batched(verify_verdicts, graph_batch_requests_, graph_rows_per_request_,
+  spec_draft_rows_batched(verify_verdicts, graph_batch_requests_, graph_rows_per_request_,
                               d_mtp_pos_, d_step_pos_, step_tokens_, d_next_, stream_,
                               graph_batch_map_source_ ? d_batch_map_ : nullptr);
   draft_rows_ = decode_rows_;
@@ -2227,7 +2227,7 @@ void SessionModel<D>::session_graph_capture_draft_chain_batch(const PickVerdict*
   // Every slot's chain row (its position, token and hidden) into the
   // compact one-row-per-request layout, then the block over the k rows
   // with the head on each; the picks read rows 0 .. k-1.
-  glm_spec_chain_rows_batched(
+  spec_chain_rows_batched(
       verify_verdicts, draft_verdicts, k, graph_rows_per_request_, derived().draft_hidden_rows(),
       draft_width_, mtp_window_, max_decode_rows_,
       static_cast<size_t>(max_decode_rows_) * static_cast<size_t>(draft_width_), d_mtp_pos_, index,
@@ -2248,7 +2248,7 @@ void SessionModel<D>::session_graph_capture_next_tokens(int req, const PickVerdi
   if ((graph_feed_rows_ > 0 ? graph_feed_rows_ : decode_rows_) != 2)
     throw std::logic_error("session_graph_capture_next_tokens: the token feed is [next, draft] (T = 2)");
   if (draft_verdict == nullptr) throw std::invalid_argument("session_graph_capture_next_tokens: null verdict");
-  glm_spec_next_tokens(d_next_ + req, draft_verdict, step_tokens_, stream_);
+  spec_next_tokens(d_next_ + req, draft_verdict, step_tokens_, stream_);
 }
 
 template <class D>
@@ -2268,7 +2268,7 @@ void SessionModel<D>::session_graph_capture_next_tokens_batch(const std::vector<
   if (feed_rows < 1 + static_cast<int>(draft_verdicts.size()))  // fewer drafts: the narrow variant writes a prefix
     throw std::logic_error(
         "session_graph_capture_next_tokens_batch: the token feed is [next, draft_1 .. draft_n] per request (T >= 1 + n)");
-  GlmSpecDrafts d;
+  SpecDrafts d;
   for (size_t i = 0; i < draft_verdicts.size(); ++i) {
     if (draft_verdicts[i] == nullptr)
       throw std::invalid_argument("session_graph_capture_next_tokens_batch: null verdicts");
@@ -2278,7 +2278,7 @@ void SessionModel<D>::session_graph_capture_next_tokens_batch(const std::vector<
   int64_t* feeds = (graph_feed_rows_ > 0 || graph_batch_map_source_)
                        ? d_tokens_ + static_cast<size_t>(max_decode_rows_)
                        : step_tokens_;
-  glm_spec_next_tokens_batched(d_next_, d, graph_batch_requests_, feed_rows, feeds, stream_,
+  spec_next_tokens_batched(d_next_, d, graph_batch_requests_, feed_rows, feeds, stream_,
                                graph_batch_map_source_ ? d_batch_map_ : nullptr);
 }
 

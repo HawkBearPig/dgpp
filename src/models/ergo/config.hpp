@@ -39,7 +39,7 @@
 #include <vector>
 
 #include "loaders/minijson.hpp"
-#include "models/glm/moe.hpp"
+#include "models/moe.hpp"
 
 namespace dgpp {
 
@@ -107,7 +107,7 @@ struct ErgoConfig {
   // moe.hpp): sigmoid scores, the bias on the selection key, the picked
   // scores normalized with + 1e-20 and scaled. `local_inter` is this rank's
   // slice of moe_intermediate_size.
-  GlmMoeConfig router_config(int local_inter) const;
+  MoeConfig router_config(int local_inter) const;
 };
 
 }  // namespace dgpp

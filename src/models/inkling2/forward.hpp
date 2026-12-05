@@ -59,7 +59,7 @@
 #include "kernels/bf12_companions.hpp"
 #include "kernels/draft_head.hpp"
 #include "kernels/gemm.hpp"
-#include "kernels/glm_spec.hpp"
+#include "kernels/spec_step.hpp"
 #include "kernels/inkling2.hpp"
 #include "kernels/latent_format.hpp"
 #include "models/dflash2/drafter.hpp"
@@ -67,7 +67,7 @@
 #include "models/inkling2/layers.hpp"
 #include "models/inkling2/loader.hpp"
 #include "models/inkling2/vision.hpp"
-#include "models/mimo/kv_pool.hpp"
+#include "models/kv_pool.hpp"
 
 namespace dgpp {
 
@@ -132,7 +132,7 @@ class Inkling2Model : public SessionModel<Inkling2Model> {
   bool loop_guidance() const { return cfg_.loop_guidance; }
   float loop_guidance_default() const { return cfg_.loop_guidance_strength; }
   void configure_loop_guidance(int req, float strength);
-  const MimoKvPool& kv_pool() const { return pool_; }
+  const KvPool& kv_pool() const { return pool_; }
   LatentFormat kv_format() const { return pool_.shape().format; }
   bool native_activations() const { return native_; }
 
@@ -168,7 +168,7 @@ class Inkling2Model : public SessionModel<Inkling2Model> {
   // ---- the session core's hooks (engine/session_model.hpp) --------------------
   Outputs run_rows(const RowRun& run);
   void reset_slot_state(int req);
-  GlmSpecSegments spec_segments(int, int = 0) const { return GlmSpecSegments{}; }
+  SpecSegments spec_segments(int, int = 0) const { return SpecSegments{}; }
   size_t snapshot_state_bytes() const { return snapshot_bytes_; }
   size_t draft_state_bytes() const { return 0; }
   void write_state_snapshot(int req, uint8_t* dst, int spec_row);
@@ -176,8 +176,8 @@ class Inkling2Model : public SessionModel<Inkling2Model> {
   void read_state_snapshot(int req, const uint8_t* src);
   void read_draft_snapshot(int, const uint8_t*) {}
   bool has_pool() const { return true; }
-  MimoKvPool& pool() { return pool_; }
-  const MimoKvPool& pool() const { return pool_; }
+  KvPool& pool() { return pool_; }
+  const KvPool& pool() const { return pool_; }
   void graph_prepare();
   [[noreturn]] void mtp_run_rows(int, const int64_t*, int64_t, int, bool, bool, int, int, int = 0) {
     throw std::logic_error("Inkling2Model: the draft model is a block drafter, not a chained draft block");
@@ -316,7 +316,7 @@ class Inkling2Model : public SessionModel<Inkling2Model> {
   std::unique_ptr<Inkling2AttentionLayer> attn_;
   std::unique_ptr<Inkling2MoeLayer> moe_;
 
-  MimoKvPool pool_;            // one plane per visit
+  KvPool pool_;            // one plane per visit
   uint16_t* ring_ = nullptr;   // [requests][kInk2RingSlots][slot_stride]
   int64_t ring_slot_stride_ = 0;
   int64_t ring_visit_width_ = 0;
