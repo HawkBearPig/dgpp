@@ -5,7 +5,7 @@
 // Acquired blocks are not scrubbed on release: the prefill's append writes
 // every row before any attention reads it.
 //
-// Two formats (engine.kv_dtype, the GLM latent caches' knob): bf16 rows,
+// engine.kv_dtype selects BF16 rows,
 // or the fp8 row form of kernels/latent_format.hpp applied per (token, kv
 // head) — e4m3 codes with one fp32 scale (absmax / 448) per head row, the
 // K and V heads each their own.
@@ -41,8 +41,8 @@ struct KvPoolShape {
 // bf16 rows [slots, kv_heads * dim]; fp8: e4m3 code rows [slots, kv_heads *
 // dim] (read as bytes) with the scales fp32 [slots, kv_heads].
 struct KvCache {
-  uint16_t* k_cache = nullptr;      // bf16 [slots, kv_heads * 192] | e4m3 bytes at the same address
-  uint16_t* v_cache = nullptr;      // bf16 [slots, kv_heads * 128] | e4m3 bytes
+  uint16_t* k_cache = nullptr;      // bf16 [slots, kv_heads * k_dim] | e4m3 bytes at the same address
+  uint16_t* v_cache = nullptr;      // bf16 [slots, kv_heads * v_dim] | e4m3 bytes
   float* k_scale = nullptr;         // fp8: [slots, kv_heads]
   float* v_scale = nullptr;         // fp8: [slots, kv_heads]
   LatentFormat format = LatentFormat::kBf16;
