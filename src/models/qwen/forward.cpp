@@ -113,6 +113,7 @@ QwenModel::QwenModel(const QwenTextConfig& cfg, const std::string& checkpoint_di
   loader_.set_reader_stream(stream_);
   const int H = cfg_.hidden_size, W = cfg_.hc_count * H;
   globals_ = loader_.load_globals();
+  loader_.preload_if_requested(loader_preload_threads());
   // The generic session core (engine/session_model.hpp) over this family's
   // geometry: the pool's 64-token blocks, snapshots at pool boundaries,
   // the draft block's hyper-state window.
@@ -444,7 +445,7 @@ QwenModel::MemoryPlan QwenModel::plan_memory(const QwenTextConfig& cfg, int max_
                                                  : "model weights (resident, n-gram table included)",
              QwenLayerStream::resident_bytes(cfg, tp_rank, tp_world, head, mtp));
     plan.add("loader staging (pinned host, freed when the last layer is resident)", 0,
-             QwenLayerStream::staging_plan_bytes(cfg, tp_rank, tp_world, head, mtp));
+             QwenLayerStream::staging_plan_bytes(cfg, tp_rank, tp_world, head, mtp, loader_preload_threads()));
   } else {
     size_t largest = 0;
     const int layers_total = cfg.num_hidden_layers + (cfg.mtp_layer() >= 0 ? 1 : 0);
@@ -1743,15 +1744,6 @@ void QwenModel::read_draft_snapshot(int req, const uint8_t* d) {
 // ---------------------------------------------------------------------------
 // The graph era.
 // ---------------------------------------------------------------------------
-void QwenModel::preload_resident_layers(int threads) {
-  if (loader_.residency() != QwenResidency::Resident || threads <= 1) return;
-  const int last = cfg_.num_hidden_layers + (mtp_ && cfg_.mtp_layer() >= 0 ? 1 : 0);
-  const auto t0 = std::chrono::steady_clock::now();
-  loader_.load_layers_parallel(0, last, threads);
-  DGPP_LOG_INFO("qwen model: preloaded {} layers on {} workers in {:.1f}s (restored {}, captured {})", last,
-                threads, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),
-                loader_.image_layers_restored(), loader_.image_layers_captured());
-}
 void QwenModel::graph_prepare() {
   if (loader_.residency() != QwenResidency::Resident)
     throw std::logic_error("session_graph_prepare: the decode graph needs a resident stack");

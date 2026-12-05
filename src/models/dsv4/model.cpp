@@ -331,7 +331,7 @@ Dsv4Model::MemoryPlan Dsv4Model::plan_memory(const Dsv4Config& cfg, int max_toke
   size_t staging = 0;
   if (residency == Dsv4Residency::Resident) {
     plan.add("model weights (resident)", Dsv4LayerStream::resident_bytes(cfg, tp_rank, tp_world, head, mtp));
-    staging = Dsv4LayerStream::staging_plan_bytes(cfg, tp_rank, tp_world, head, mtp);
+    staging = Dsv4LayerStream::staging_plan_bytes(cfg, tp_rank, tp_world, head, mtp, loader_preload_threads());
   } else {
     size_t largest = 0;
     for (int l = 0; l < (mtp ? cfg.max_layer() : cfg.num_hidden_layers); ++l)

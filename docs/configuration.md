@@ -728,6 +728,14 @@ the native binary directly.
 | `paths.release_dir` | `DGPP_RELEASE_DIR`, default `~/dgpp/releases`, without a deployment suffix. Contains installed `dgpp-VERSION` directories. |
 | `node_env` | Site settings plus `DGPP_NODE_OVERRIDES`, one object per rank in node order. Supplies each process's device, cache and diagnostic environment settings. |
 
+Export `DGPP_PRELOAD_THREADS=4` before starting the cluster to preload resident
+layers concurrently on each rank. Qwen, Qwen3.5, MiMo, GLM-4, GLM-DSA and
+DeepSeek V4/V4.1 support up to 16 workers. Each active worker uses one pinned
+staging mirror, which the startup memory plan includes. The default is one
+worker. With `engine.bf16_weights` set to `bf12`, GLM-DSA packs and releases
+one worker batch at a time. MiMo and GLM-4 keep their existing per-layer
+packing during graph preparation.
+
 The native binary accepts these keys in `node_env`: `DGPP_ROCE_DEVICES`,
 `DGPP_ROCE_GID_INDICES`, `HF_HUB_CACHE`, `DGPP_RESIDENT_CACHE_DIR`,
 `DGPP_LOG_LEVEL`, `DGPP_MLOCK`, `DGPP_BUS_TIMELINE`, `DGPP_BUS_TIMELINE_DUMP` (a directory: every rank appends its collectives' stamps to `bus_gens_rank<r>.tsv` there, the cross-rank alignment's input), `DGPP_DSV41_DENSE_GEMV`,

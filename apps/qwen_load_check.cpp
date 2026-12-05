@@ -133,9 +133,10 @@ int main(int argc, char** argv) {
     const int n = layers < 0 ? cfg.num_hidden_layers + (mtp && cfg.mtp_layer() >= 0 ? 1 : 0) : layers;
     size_t total = 0;
     const auto t_layers = std::chrono::steady_clock::now();
-    if (threads > 1 && !streaming) {
-      stream.load_layers_parallel(0, n, threads);
-      for (int l = 0; l < n; ++l) total += stream.layer_bytes(cfg, l, rank, world);
+    const int workers = dgpp::preload_worker_count(streaming ? 1 : threads, n);
+    if (workers > 1) {
+      stream.load_layers_parallel(0, n, workers);
+      for (int l = 0; l < n; ++l) total += stream.load_layer(l).bytes;
     } else {
       for (int l = 0; l < n; ++l) {
         const auto tl = std::chrono::steady_clock::now();
@@ -155,7 +156,7 @@ int main(int argc, char** argv) {
     }
     DGPP_LOG_INFO("qwen_load_check: layer range loaded in {:.1f} s on {} thread(s)",
                   std::chrono::duration<double>(std::chrono::steady_clock::now() - t_layers).count(),
-                  threads > 1 && !streaming ? threads : 1);
+                  workers);
     if (!streaming) stream.release_sources();
     DGPP_LOG_INFO("qwen_load_check: {} layers {:.2f} GiB resident (+ globals {:.2f} + table {:.2f} = {:.2f} GiB); source bytes read {:.2f} GiB (verbatim {:.2f}); image restored {} captured {}; total {:.1f} s",
                   n, total / kGiB, g.bytes / kGiB, tbl.bytes / kGiB, (total + g.bytes + tbl.bytes) / kGiB,

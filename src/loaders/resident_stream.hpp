@@ -82,13 +82,12 @@ namespace dgpp {
 // <= 1 keeps the serial loop. Shared by the serving families and the
 // eagerly-loading model constructors; unset means historical behavior.
 inline int loader_preload_threads() {
-  int threads = 1;
-  if (const char* e = std::getenv("DGPP_PRELOAD_THREADS")) {
-    threads = std::atoi(e);
-    if (threads < 0) threads = 0;
-    if (threads > 16) threads = 16;
-  }
-  return threads;
+  const char* value = std::getenv("DGPP_PRELOAD_THREADS");
+  return value ? static_cast<int>(std::clamp(std::strtol(value, nullptr, 10), 1L, 16L)) : 1;
+}
+
+inline int preload_worker_count(int requested, int layers) {
+  return std::clamp(requested, 1, std::clamp(layers, 1, 16));
 }
 
 namespace detail {
@@ -143,6 +142,10 @@ class ResidentLayerStream {
   // so completion order does not matter. Throws (after joining) on the
   // first worker error; already-materialized layers stay resident.
   void load_layers_parallel(int first, int last_exclusive, int threads);
+  void preload_if_requested(int threads) {
+    if (residency_ == LoaderResidency::Resident && threads > 1)
+      load_layers_parallel(0, resident_mtp_ ? max_layer() : F::main_layers(cfg_), threads);
+  }
   const GlobalsResident& load_globals();
   void release_layer();
   void release_globals();
@@ -194,7 +197,7 @@ class ResidentLayerStream {
   // cudaFreeHost waits for the device — for a watchdog period).
   static size_t staging_plan_bytes(const Config& cfg, int rank = 0, int world = 1,
                                    LoaderHeadSharding head = LoaderHeadSharding::Full,
-                                   bool with_mtp = false);
+                                   bool with_mtp = false, int threads = 1);
   bool staging_released() const { return staging_ == nullptr; }
   static int lm_vocab_count(const Config& cfg, int rank = 0, int world = 1,
                             LoaderHeadSharding head = LoaderHeadSharding::Full) {
@@ -258,12 +261,10 @@ class ResidentLayerStream {
     size_t side_bytes = 0;  // of bytes: what a side-grant build places aside
   };
   static CountedBuild count_layer(const Config& cfg, int layer, int rank, int world);
-  void check_resident_footprint_fits() const;
+  void check_load_fits(size_t weights, size_t staging) const;
   uint64_t resident_image_key() const;
   ReplicatedDigest compute_replicated_digest() const;
-  // Parallel-load machinery: one worker owns a staging mirror and a CUDA
-  // stream; LayerStats keeps a thread's counters for a post-join merge
-  // (the members stay plain: build_globals takes them by reference).
+  // Each worker uses a private staging mirror, stream and counters.
   struct LoadWorker {
     void* staging = nullptr;
     cudaStream_t stream = nullptr;
@@ -274,8 +275,17 @@ class ResidentLayerStream {
     uint64_t source_bytes = 0;
     uint64_t verbatim_bytes = 0;
   };
-  LoadWorker make_worker() const;
-  void free_worker(const LoadWorker& w) const;
+  struct OwnedWorker {
+    LoadWorker w;
+    OwnedWorker() = default;
+    OwnedWorker(const OwnedWorker&) = delete;
+    OwnedWorker& operator=(const OwnedWorker&) = delete;
+    ~OwnedWorker() {
+      if (w.stream) cudaStreamDestroy(w.stream);
+      if (w.staging) cudaFreeHost(w.staging);
+    }
+  };
+  void add_stats(const LayerStats& st);
   // One resident layer on one worker: the serial load_layer passes the default
   // worker, load_layers_parallel gives each thread its own. The image restore
   // is recoverable (try_read_layer); a rejected or absent cache entry rebuilds.
@@ -388,7 +398,8 @@ ResidentLayerStream<F>::ResidentLayerStream(const Config& cfg, const std::string
   if (residency_ == LoaderResidency::Resident) {
     resident_bumps_.resize(static_cast<size_t>(layers));
     resident_layers_.assign(static_cast<size_t>(layers), LayerResident{});
-    check_resident_footprint_fits();
+    check_load_fits(resident_bytes(cfg_, rank_, world_, head_, resident_mtp_),
+                    std::max({capacity, F::globals_bytes(cfg_, rank_, world_, head_), F::min_staging_bytes()}));
   } else {
     layer_bump_->init(capacity);
   }
@@ -478,34 +489,35 @@ size_t ResidentLayerStream<F>::resident_bytes(const Config& cfg, int rank, int w
 
 template <class F>
 size_t ResidentLayerStream<F>::staging_plan_bytes(const Config& cfg, int rank, int world,
-                                                  LoaderHeadSharding head, bool with_mtp) {
+                                                  LoaderHeadSharding head, bool with_mtp, int threads) {
+  // Only the default mirror also serves globals and later explicit draft loads.
   const int layers = with_mtp ? F::max_layer(cfg) : F::main_layers(cfg);
-  size_t capacity = 0;
-  for (int l = 0; l < layers; ++l) capacity = std::max(capacity, layer_bytes(cfg, l, rank, world));
-  return std::max({capacity, F::globals_bytes(cfg, rank, world, head), F::min_staging_bytes()});
+  size_t layer_mirror = 0;
+  size_t main_mirror = std::max(F::globals_bytes(cfg, rank, world, head), F::min_staging_bytes());
+  for (int l = 0; l < F::max_layer(cfg); ++l) {
+    const size_t bytes = layer_bytes(cfg, l, rank, world);
+    main_mirror = std::max(main_mirror, bytes);
+    if (l < layers) layer_mirror = std::max(layer_mirror, bytes);
+  }
+  return main_mirror + layer_mirror * (preload_worker_count(threads, layers) - 1);
 }
 
 template <class F>
-void ResidentLayerStream<F>::check_resident_footprint_fits() const {
-  const size_t footprint = resident_bytes(cfg_, rank_, world_, head_, resident_mtp_);
-  // The load's peak: the stack, the pinned staging mirror the constructor
-  // allocates beside it, and the driver's page records for both. No margin
-  // on top: a load that fits is not refused.
-  const size_t staging = std::max({capacity_, F::globals_bytes(cfg_, rank_, world_, head_), F::min_staging_bytes()});
+void ResidentLayerStream<F>::check_load_fits(size_t footprint, size_t staging) const {
   const size_t need = footprint + staging +
                       static_cast<size_t>(static_cast<double>(footprint + staging) * kDevicePageRecordShare);
   size_t free_bytes = 0, total_bytes = 0;
   if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) return;
   const size_t available = host_mem_available_bytes();
   constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
-  DGPP_LOG_INFO("{}: rank {} resident footprint {:.1f} GiB, {:.1f} GiB with its staging mirror and page "
+  DGPP_LOG_INFO("{}: rank {} resident footprint {:.1f} GiB, {:.1f} GiB with staging and page "
                 "records; device free {:.1f} of {:.1f} GiB, host available {:.1f} GiB",
                 F::who(), rank_, footprint / kGiB, need / kGiB, free_bytes / kGiB, total_bytes / kGiB,
                 available / kGiB);
   if (available) free_bytes = available;  // the kernel's figure: no reserves counted as free
   if (need > free_bytes)
     throw std::runtime_error(std::format(
-        "{}: the resident model ({:.1f} GiB, {:.1f} GiB with its staging mirror and the driver's page "
+        "{}: the resident model ({:.1f} GiB, {:.1f} GiB with staging and the driver's page "
         "records) does not fit in the node's available memory ({:.1f} GiB) — free memory on this node, use a "
         "larger world, or run in streaming residency",
         F::who(), footprint / kGiB, need / kGiB, free_bytes / kGiB));
@@ -685,12 +697,13 @@ const typename F::LayerResident& ResidentLayerStream<F>::load_layer(int layer) {
     verbatim_bytes_ += st.verbatim_bytes;
     return resident_;
   }
+  if (layer < 0 || layer >= static_cast<int>(resident_layers_.size()))
+    throw std::out_of_range(std::string(F::who()) + ": layer index out of range: " + std::to_string(layer));
+  const LayerResident& cached = resident_layers_[layer];
+  if (cached.layer == layer) return cached;
   LayerStats st;
   const LayerResident& out = load_one_layer(layer, LoadWorker{staging_, stream_}, st);
-  source_bytes_ += st.source_bytes;
-  verbatim_bytes_ += st.verbatim_bytes;
-  image_restored_ += st.restored;
-  image_captured_ += st.captured;
+  add_stats(st);
   sync_image_failure();
   return out;
 }
@@ -698,10 +711,7 @@ const typename F::LayerResident& ResidentLayerStream<F>::load_layer(int layer) {
 template <class F>
 const typename F::LayerResident& ResidentLayerStream<F>::load_one_layer(int layer, const LoadWorker& w,
                                                                         LayerStats& st) {
-  if (layer < 0 || layer >= static_cast<int>(resident_layers_.size()))
-    throw std::out_of_range(std::string(F::who()) + ": layer index out of range: " + std::to_string(layer));
-  LayerResident& slot = resident_layers_[static_cast<size_t>(layer)];
-  if (slot.layer == layer) return slot;
+  LayerResident& slot = resident_layers_[layer];
   if (sources_released_)
     throw std::runtime_error(std::string(F::who()) + ": layer " + std::to_string(layer) +
                              " was never materialized before release_sources()");
@@ -710,40 +720,31 @@ const typename F::LayerResident& ResidentLayerStream<F>::load_one_layer(int laye
   const CountedBuild counted = count_layer(cfg_, layer, rank_, world_);
   const size_t cap = counted.bytes - (side_grants_ ? counted.side_bytes : 0);
   bump->init(cap);
+  LayerResident built{};
   const bool restored = image_ && image_->has_layer(layer) &&
-                        restore_layer_from_image(layer, *bump, slot, w, st);
+                        restore_layer_from_image(layer, *bump, built, w, st);
   if (!restored) {
-    // A rejected (stale or corrupt) cache read: the restore's layout pass may
-    // have allocated side grants and filled views, so rebuild from an empty
-    // layout, then re-capture the fresh bytes to the image.
+    // A rejected image may already have allocated side grants and set views.
     bump->reset();
-    slot = LayerResident{};
-    // Grants are 256-aligned but tensors are not: each grant's tail is
-    // never written by the build. Zero the mirror first so those tails
-    // (folded into the image entry, uploaded to the device) are
-    // deterministic — otherwise they leak whatever staging held before
-    // (the previous layer serially, garbage on a fresh worker).
-    if (cap > 0) std::memset(w.staging, 0, cap);
+    built = LayerResident{};
+    // The image includes the alignment padding of both main and side grants.
+    std::memset(w.staging, 0, counted.bytes);
     sync_load_boundary(reader_, w.stream);
-    build_layer_into(layer, *bump, slot, w, st);
-    if (image_) capture_layer_to_image(layer, *bump, slot.bytes, w, st);
+    build_layer_into(layer, *bump, built, w, st);
+    if (image_) capture_layer_to_image(layer, *bump, built.bytes, w, st);
   }
+  bump->stage = nullptr;
   resident_bumps_[static_cast<size_t>(layer)] = std::move(bump);
+  slot = std::move(built);
   return slot;
 }
 
 template <class F>
-typename ResidentLayerStream<F>::LoadWorker ResidentLayerStream<F>::make_worker() const {
-  LoadWorker w;
-  DGPP_CUDA_OK(cudaHostAlloc(&w.staging, staging_bytes_, cudaHostAllocDefault));
-  DGPP_CUDA_OK(cudaStreamCreate(&w.stream));
-  return w;
-}
-
-template <class F>
-void ResidentLayerStream<F>::free_worker(const LoadWorker& w) const {
-  if (w.stream) cudaStreamDestroy(w.stream);
-  if (w.staging) cudaFreeHost(w.staging);
+void ResidentLayerStream<F>::add_stats(const LayerStats& st) {
+  source_bytes_ += st.source_bytes;
+  verbatim_bytes_ += st.verbatim_bytes;
+  image_restored_ += st.restored;
+  image_captured_ += st.captured;
 }
 
 template <class F>
@@ -755,59 +756,73 @@ template <class F>
 void ResidentLayerStream<F>::load_layers_parallel(int first, int last_exclusive, int threads) {
   if (residency_ != LoaderResidency::Resident)
     throw std::logic_error(std::string(F::who()) + ": load_layers_parallel needs resident residency");
-  if (threads <= 1 || last_exclusive - first <= 1) {
+  if (first < 0 || last_exclusive < first || last_exclusive > max_layer())
+    throw std::out_of_range(std::string(F::who()) + ": preload layer range out of bounds");
+
+  if (threads <= 1) {
     for (int l = first; l < last_exclusive; ++l) load_layer(l);
     return;
   }
-  threads = std::max(2, std::min(threads, 16));
-  DGPP_LOG_INFO("{}: rank {} preloading layers [{}, {}) on {} workers (each {:.2f} GiB pinned staging)",
-                F::who(), rank_, first, last_exclusive, threads,
-                static_cast<double>(staging_bytes_) / (1024.0 * 1024.0 * 1024.0));
-  std::vector<LoadWorker> workers;
-  workers.reserve(static_cast<size_t>(threads));
-  try {
-    for (int i = 0; i < threads; ++i) workers.push_back(make_worker());
-  } catch (...) {
-    for (const LoadWorker& w : workers) free_worker(w);
-    throw;
+  std::vector<int> pending;
+  for (int l = first; l < last_exclusive; ++l)
+    if (!resident_bumps_[l]) pending.push_back(l);
+  if (pending.empty()) return;
+  threads = preload_worker_count(threads, static_cast<int>(pending.size()));
+  if (threads == 1) {
+    for (int l : pending) load_layer(l);
+    return;
   }
-  std::atomic<int> next(first);
-  std::exception_ptr error;
+  if (sources_released_)
+    throw std::runtime_error(std::string(F::who()) + ": preload after release_sources()");
+
+  size_t weights = 0, layer_mirror = 0;
+  for (int l : pending) {
+    const size_t bytes = layer_bytes(cfg_, l, rank_, world_);
+    weights += bytes;
+    layer_mirror = std::max(layer_mirror, bytes);
+  }
+  // The default mirror and previously loaded layers are already allocated.
+  check_load_fits(weights, layer_mirror * (threads - 1));
+  int device = 0;
+  DGPP_CUDA_OK(cudaGetDevice(&device));
+  DGPP_LOG_INFO("{}: rank {} preloading {} layers on {} workers ({:.2f} GiB per extra mirror)",
+                F::who(), rank_, pending.size(), threads, static_cast<double>(layer_mirror) / (1ULL << 30));
+  std::atomic<size_t> next{0};
   std::mutex error_mutex;
-  std::vector<std::thread> pool;
-  pool.reserve(static_cast<size_t>(threads));
-  for (int i = 0; i < threads; ++i) {
-    pool.emplace_back([&, i] {
-      LayerStats st;
-      const auto merge = [&] {
-        std::lock_guard<std::mutex> lk(error_mutex);
-        source_bytes_ += st.source_bytes;
-        verbatim_bytes_ += st.verbatim_bytes;
-        image_restored_ += st.restored;
-        image_captured_ += st.captured;
-      };
-      try {
-        for (int l = next.fetch_add(1); l < last_exclusive; l = next.fetch_add(1)) {
-          LayerStats one;
-          load_one_layer(l, workers[static_cast<size_t>(i)], one);
-          st.restored += one.restored;
-          st.captured += one.captured;
-          st.source_bytes += one.source_bytes;
-          st.verbatim_bytes += one.verbatim_bytes;
-        }
-      } catch (...) {
-        merge();
-        std::lock_guard<std::mutex> lk(error_mutex);
-        if (!error) error = std::current_exception();
-        return;
+  std::exception_ptr error;
+  std::vector<LayerStats> stats(threads);
+  const auto fail = [&] {
+    next.store(pending.size());
+    std::lock_guard lock(error_mutex);
+    if (!error) error = std::current_exception();
+  };
+  const auto run = [&](int i) {
+    try {
+      OwnedWorker extra;
+      LoadWorker w{staging_, stream_};
+      if (i != 0) {
+        DGPP_CUDA_OK(cudaSetDevice(device));
+        DGPP_CUDA_OK(cudaHostAlloc(&extra.w.staging, layer_mirror, cudaHostAllocDefault));
+        DGPP_CUDA_OK(cudaStreamCreateWithFlags(&extra.w.stream, cudaStreamNonBlocking));
+        w = extra.w;
       }
-      // Merge under the error mutex: workers finish at different times,
-      // the members stay plain and race-free.
-      merge();
-    });
+      for (size_t n = next.fetch_add(1); n < pending.size(); n = next.fetch_add(1))
+        load_one_layer(pending[n], w, stats[i]);
+    } catch (...) {
+      fail();
+    }
+  };
+  {
+    // Destruction joins every started thread, including after a launch failure.
+    std::vector<std::jthread> pool;
+    try {
+      for (int i = 1; i < threads; ++i) pool.emplace_back(run, i);
+      run(0);
+    } catch (...) {
+      fail();
+    }
   }
-  for (auto& th : pool) th.join();
-  for (const LoadWorker& w : workers) free_worker(w);
+  for (const LayerStats& st : stats) add_stats(st);
   sync_image_failure();
   if (error) std::rethrow_exception(error);
 }

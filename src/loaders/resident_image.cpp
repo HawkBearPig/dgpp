@@ -218,9 +218,7 @@ void ResidentImage::read_layer(int layer, void* dst, size_t bytes,
                                   bool verify) const {
   // Snapshot the entry under the mutex; the blob itself moves outside it
   // so concurrent restores of different layers stay parallel.
-  uint64_t offset = 0;
-  uint64_t want = 0;
-  uint64_t expect_fold = 0;
+  Entry entry{};
   {
     std::lock_guard<std::mutex> lk(mutex_);
     if (layer < 0 || layer >= layers() ||
@@ -233,12 +231,10 @@ void ResidentImage::read_layer(int layer, void* dst, size_t bytes,
           "resident image " + path_ + ": layer " + std::to_string(layer) +
           " holds " + std::to_string(e.bytes) + " bytes, the build formula says " +
           std::to_string(bytes) + " (stale image for this loader — delete it)");
-    offset = e.offset;
-    want = e.bytes;
-    expect_fold = e.fold;
+    entry = e;
   }
-  read_blob(dst, want, offset);
-  if (verify && fold(dst, want) != expect_fold)
+  read_blob(dst, bytes, entry.offset);
+  if (verify && fold(dst, bytes) != entry.fold)
     throw std::runtime_error("resident image " + path_ + ": layer " +
                              std::to_string(layer) +
                              " failed verification (corrupt blob)");

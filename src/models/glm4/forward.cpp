@@ -9,7 +9,6 @@
 #include <string>
 
 #include "common/cuda_check.hpp"
-#include "common/log.hpp"
 #include "kernels/bf12_companions.hpp"
 #include "kernels/glm4_attn.hpp"
 #include "kernels/glm_norm.hpp"
@@ -59,6 +58,7 @@ Glm4Model::Glm4Model(const Glm4TextConfig& cfg, const std::string& checkpoint_di
   loader_.set_reader_stream(stream_);
   const int H = cfg_.hidden_size;
   globals_ = loader_.load_globals();
+  if (!Bf12Companions::packed_only()) loader_.preload_if_requested(loader_preload_threads());
   {
     SessionParams sp;
     sp.max_tokens = max_tokens;
@@ -206,7 +206,7 @@ Glm4Model::MemoryPlan Glm4Model::plan_memory(const Glm4TextConfig& cfg, int max_
     plan.add(bf12_only ? "model weights (resident, packed bf16 matrices released)" : "model weights (resident)",
              resident);
     plan.add("loader staging (pinned host, freed when the last layer is resident)", 0,
-             Glm4LayerStream::staging_plan_bytes(cfg, tp_rank, tp_world, head, mtp));
+             Glm4LayerStream::staging_plan_bytes(cfg, tp_rank, tp_world, head, mtp, bf12_only ? 1 : loader_preload_threads()));
   } else {
     size_t largest = 0;
     const int layers_total = cfg.num_hidden_layers + (cfg.mtp_layer() >= 0 ? 1 : 0);
@@ -582,15 +582,6 @@ Glm4Model::Outputs Glm4Model::forward(const std::vector<int64_t>& token_ids, boo
 // ---------------------------------------------------------------------------
 // The graph era.
 // ---------------------------------------------------------------------------
-void Glm4Model::preload_resident_layers(int threads) {
-  if (loader_.residency() != Glm4Residency::Resident || threads <= 1) return;
-  const int last = cfg_.num_hidden_layers + (mtp_ && cfg_.mtp_layer() >= 0 ? 1 : 0);
-  const auto t0 = std::chrono::steady_clock::now();
-  loader_.load_layers_parallel(0, last, threads);
-  DGPP_LOG_INFO("glm4 model: preloaded {} layers on {} workers in {:.1f}s (restored {}, captured {})", last,
-                threads, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),
-                loader_.image_layers_restored(), loader_.image_layers_captured());
-}
 void Glm4Model::graph_prepare() {
   if (loader_.residency() != Glm4Residency::Resident)
     throw std::logic_error("session_graph_prepare: the decode graph needs a resident stack");

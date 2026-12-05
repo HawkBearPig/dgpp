@@ -463,7 +463,7 @@ Dsv41Model::MemoryPlan Dsv41Model::plan_memory(const Dsv41TextConfig& cfg, int m
   size_t staging = 0;
   if (residency == Dsv41Residency::Resident) {
     plan.add("model weights (resident)", Dsv41LayerStream::resident_bytes(cfg, tp_rank, tp_world, head, mtp));
-    staging = Dsv41LayerStream::staging_plan_bytes(cfg, tp_rank, tp_world, head, mtp);
+    staging = Dsv41LayerStream::staging_plan_bytes(cfg, tp_rank, tp_world, head, mtp, loader_preload_threads());
   } else {
     size_t largest = 0;
     for (int l = 0; l < (mtp ? cfg.max_layer() : cfg.num_hidden_layers); ++l)

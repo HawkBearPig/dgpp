@@ -324,6 +324,7 @@ Qwen35Model::Qwen35Model(const Qwen35TextConfig& cfg, const std::string& checkpo
   init_stream();
   loader_.set_reader_stream(stream_);
   globals_ = loader_.load_globals();
+  loader_.preload_if_requested(loader_preload_threads());
   const int H = cfg_.hidden_size;
   SessionParams sp;
   sp.max_tokens = max_tokens;
@@ -1574,7 +1575,7 @@ MemoryPlan Qwen35Model::plan_memory(const Qwen35TextConfig& cfg, int max_tokens,
     plan.add("model weights (resident)",
              Qwen35LayerStream::resident_bytes(cfg, rank, world, head, mtp));
     plan.add("loader staging (pinned host, freed when the last layer is resident)", 0,
-             Qwen35LayerStream::staging_plan_bytes(cfg, rank, world, head, mtp));
+             Qwen35LayerStream::staging_plan_bytes(cfg, rank, world, head, mtp, loader_preload_threads()));
   } else {
     size_t largest = 0;
     for (int l = 0; l < cfg.num_hidden_layers; ++l)
@@ -1883,15 +1884,6 @@ void Qwen35Model::read_state_snapshot(int req, const uint8_t* d) {
   if (gdn_replay_) DGPP_CUDA_OK(cudaMemsetAsync(gdn_pending_ + req, 0, sizeof(int32_t), stream_));
 }
 
-void Qwen35Model::preload_resident_layers(int threads) {
-  if (loader_.residency() != LoaderResidency::Resident || threads <= 1) return;
-  const int last = cfg_.num_hidden_layers + (mtp_ && cfg_.mtp_layer() >= 0 ? 1 : 0);
-  const auto t0 = std::chrono::steady_clock::now();
-  loader_.load_layers_parallel(0, last, threads);
-  DGPP_LOG_INFO("qwen35 model: preloaded {} layers on {} workers in {:.1f}s (restored {}, captured {})", last,
-                threads, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),
-                loader_.image_layers_restored(), loader_.image_layers_captured());
-}
 void Qwen35Model::graph_prepare() {
   if (loader_.residency() != LoaderResidency::Resident)
     throw std::logic_error("graph_prepare: the decode graph needs a resident stack");
