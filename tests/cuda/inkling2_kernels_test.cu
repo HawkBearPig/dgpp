@@ -27,6 +27,7 @@
 #include "kernels/device_copy.hpp"
 #include "kernels/gemv_wide.hpp"
 #include "kernels/moe_launch.hpp"
+#include "kernels/moe_route_tables.hpp"
 #include "kernels/inkling2.hpp"
 #include "kernels/minimax.hpp"
 #include "kernels/mma_gemv.hpp"
@@ -1328,7 +1329,7 @@ void test_padding_segments() {
 // rows among the live ones, from one token to the form's limit of 64.
 void test_route_tables() {
   constexpr int kTopK = 8, kExperts = 128;
-  for (int tokens : {1, 7, 8, 15, 16, 33, 64}) {
+  for (int tokens : {1, 7, 8, 15, 16, 33, 64, 65, 257}) {
     for (int padded = 0; padded < 2; ++padded) {
       const int routed = tokens * kTopK, segments = std::min(kExperts, routed);
       std::vector<int64_t> pos(static_cast<size_t>(tokens));
@@ -1350,10 +1351,10 @@ void test_route_tables() {
       for (Dev<dgpp::MoeSegment>* d : {&a_segs, &a_compact, &b_segs, &b_compact})
         DGPP_CUDA_OK(cudaMemset(d->p, 0xEE, d->n * sizeof(dgpp::MoeSegment)));
       dgpp::launch_moe_segment(d_ids.p, tokens, kTopK, kExperts, a_rows.p, a_slot_row.p, a_segs.p, nullptr, positions);
-      dgpp::ink2_slot_rows(a_slot_row.p, routed, a_row_slot.p, nullptr);
+      dgpp::moe_invert_slot_rows(a_slot_row.p, routed, a_row_slot.p, nullptr);
       if (segments < kExperts) dgpp::compact_moe_segments(a_segs.p, a_compact.p, kExperts, segments, nullptr);
-      require(dgpp::ink2_route_tables_shape(tokens, kTopK, kExperts), "route tables: a decode shape is refused");
-      dgpp::ink2_route_tables(d_ids.p, tokens, kTopK, kExperts, positions, b_rows.p, b_slot_row.p, b_row_slot.p, b_segs.p,
+      require(dgpp::moe_route_tables_single_block(tokens, kTopK, kExperts) == (tokens <= 64), "route table dispatch");
+      dgpp::build_moe_route_tables(d_ids.p, tokens, kTopK, kExperts, positions, b_rows.p, b_slot_row.p, b_row_slot.p, b_segs.p,
                               segments < kExperts ? b_compact.p : nullptr, segments, nullptr);
       DGPP_CUDA_OK(cudaDeviceSynchronize());
       const auto same = [](const auto& a, const auto& b) {
@@ -1368,7 +1369,7 @@ void test_route_tables() {
       require(same(a_compact, b_compact), "route tables: the compact segments differ" + tag);
     }
   }
-  require(!dgpp::ink2_route_tables_shape(65, kTopK, kExperts) && !dgpp::ink2_route_tables_shape(8, kTopK, 257),
+  require(!dgpp::moe_route_tables_single_block(65, kTopK, kExperts) && !dgpp::moe_route_tables_single_block(8, kTopK, 257),
           "route tables: a shape past the one-block form is accepted");
   std::printf("[ OK ] the one-launch route tables are the separate launches' tables\n");
 }

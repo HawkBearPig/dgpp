@@ -234,30 +234,6 @@ void ink2_ring_snapshot(const uint16_t* ring_request, int64_t slot_stride, int64
 // position names.
 void ink2_ring_restore(const uint8_t* snapshot, int64_t slot_stride, uint16_t* ring_request, cudaStream_t stream);
 
-// row_slot[slot_row[s]] = s for every routed slot s: the gathered row's
-// flat (token, slot) index.
-void ink2_slot_rows(const int32_t* slot_row, int slots, int32_t* row_slot, cudaStream_t stream);
-
-// A decode pass's route tables in one launch: what launch_moe_segment,
-// ink2_slot_rows and compact_moe_segments write, table for table.
-//   segs[e]     expert e's rows {row0, rows, e}, segs[n_experts] the shared
-//               segment {tokens x top_k, tokens, n_experts}
-//   rows        the gathered row's token: the routed rows in (expert, token)
-//               order, a padding token's slots behind them in token order,
-//               then the identity rows [tokens x top_k, tokens x top_k + tokens)
-//   slot_row    the gathered row of slot (token, j), row_slot its inverse
-//   compact     (nullable) the segments that hold rows, in expert order, the
-//               entries from their count up to `capacity` zeroed
-// For shapes ink2_route_tables_shape accepts: at most 64 tokens and 256
-// experts. A token's ids are distinct and inside [0, n_experts), as a top-k
-// leaves them. `positions` (nullable, one per token): a token with a
-// negative position is padding and is in no expert's list.
-struct MoeSegment;
-bool ink2_route_tables_shape(int tokens, int top_k, int n_experts);
-void ink2_route_tables(const int32_t* ids, int tokens, int top_k, int n_experts, const int64_t* positions,
-                       int32_t* rows, int32_t* slot_row, int32_t* row_slot, MoeSegment* segs, MoeSegment* compact,
-                       int capacity, cudaStream_t stream);
-
 // The experts' activation over gathered rows:
 //   g = bf16(gate_up[r, 2 i] * s_r), u = bf16(gate_up[r, 2 i + 1] * s_r)
 //   act[r, i] = bf16(softcap(g, gate_cap) * sigmoid(g) * softcap(u, up_cap) * w_r)

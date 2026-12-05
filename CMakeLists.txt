@@ -197,6 +197,7 @@ add_library(dgpp_kernels STATIC
   src/kernels/segment_copy.cu
   src/kernels/glm_mhc.cu
   src/kernels/padding.cu
+  src/kernels/moe_route_tables.cu
   src/kernels/moe.cu
   src/kernels/moe_w4a4.cu
   src/kernels/moe_a8w4.cu

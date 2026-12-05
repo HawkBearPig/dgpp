@@ -7,6 +7,7 @@
 
 #include "common/cuda_check.hpp"
 #include "kernels/moe_launch.hpp"
+#include "kernels/moe_route_tables.hpp"
 #include "kernels/glm_norm.hpp"
 #include "kernels/minimax.hpp"
 #include "kernels/minimax_native_attention.hpp"
@@ -332,15 +333,11 @@ void MinimaxMoeLayer::enqueue(int layer, const MinimaxMoeResident& w, const uint
   const auto* views = m.views + static_cast<size_t>(layer) * E * 3;
   minimax_router(x, w.router, w.router_bias, tokens, H, E, K, m.cfg.routed_scaling_factor, m.scores,
                  m.ids, m.weights, stream);
-  launch_moe_segment(m.ids, tokens, K, E, m.rows, m.slot_row, m.segs, stream, positions);
   const int segments = compact_segments ? std::min(E, tokens * K) : E;
-  const MoeSegment* segs = m.segs;
-  if (segments < E) {
-    // A short verification can touch only tokens * top_k experts. Avoid
-    // scheduling empty tiles for the rest, retaining every dot's arithmetic.
-    compact_moe_segments(m.segs, m.compact_segs, E, segments, stream);
-    segs = m.compact_segs;
-  }
+  MoeSegment* compact = segments < E ? m.compact_segs : nullptr;
+  build_moe_route_tables(m.ids, tokens, K, E, positions, m.rows, m.slot_row, nullptr, m.segs,
+                         compact, segments, stream);
+  const MoeSegment* segs = compact ? compact : m.segs;
   // The smaller ring helps one to four rows. Wider verification batches
   // keep the measured 64-row tile, including its lower memory traffic.
   const int tile_rows = narrow_tiles && tokens <= 4 ? 16 : 64;
@@ -372,8 +369,10 @@ void MinimaxMoeLayer::enqueue(int layer, const MinimaxMoeResident& w, const uint
                              stream, positions);
   }
   m.shared.enqueue(w.shared, x, tokens, m.shared_out, stream);
-  glm_residual_add_bf16(out, m.shared_out, static_cast<int64_t>(tokens) * H, stream);
-  if (positions) zero_padding_rows_bf16(out, positions, tokens, H, stream);
+  if (positions)
+    add_live_rows_bf16(out, m.shared_out, positions, tokens, H, stream);
+  else
+    glm_residual_add_bf16(out, m.shared_out, static_cast<int64_t>(tokens) * H, stream);
 }
 const int32_t* MinimaxMoeLayer::route_ids() const {
   return impl_->ids;
