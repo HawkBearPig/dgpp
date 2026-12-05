@@ -5,9 +5,37 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 from threading import Event
+import time
 
 from serve_load import CLASSES, served_model, stream_one
+from serve_prefill_probe import get
 from timed_load import TimedLoad
+
+
+def padded_interval(host, port, live, futures):
+    """Measure a contiguous interval with exactly the long requests in a padded graph."""
+    first = last = None
+    while not any(f.done() for f in futures):
+        snapshot = get(host, port, "/v1/metrics")["scheduler"]
+        batch = snapshot["decode_batch"]
+        if (snapshot["active"] == live and not snapshot["queued"] and
+                batch["last_active"] == live and batch["last_slots"] > live):
+            if first is None:
+                first = snapshot
+            last = snapshot
+        elif first is not None:
+            break
+        time.sleep(0.05)
+    if first is None or last is first or last["prompts_prefilled"] != first["prompts_prefilled"]:
+        return None
+    steps = last["decode_steps"] - first["decode_steps"]
+    tokens = last["tokens_generated"] - first["tokens_generated"]
+    elapsed = last["step_ms"] - first["step_ms"]
+    padded = last["decode_batch"]["padded_rows"] - first["decode_batch"]["padded_rows"]
+    if min(padded, steps, tokens, elapsed) <= 0:
+        return None
+    return {"active": live, "decode_steps": steps, "padded_rows": padded, "decode_tokens": tokens,
+            "step_ms": elapsed, "tokens_per_s": tokens * 1000 / elapsed}
 
 
 def retired_neighbor(host, port, model, live, max_tokens):
@@ -27,12 +55,14 @@ def retired_neighbor(host, port, model, live, max_tokens):
             raise RuntimeError("first request did not start")
         futures = [pool.submit(stream_one, host, port, model, prompts[i], max_tokens,
                                False, results[i]) for i in range(live)]
-        for future in [first, *futures]:
+        first.result()
+        interval = padded_interval(host, port, live, futures)
+        for future in futures:
             future.result()
     for row in results:
         if row.get("error") or row.get("status") != 200 or not row.get("tokens"):
             raise RuntimeError(f"invalid retirement request: {row}")
-    return results
+    return results, interval
 
 
 def counters(before, after):
@@ -68,10 +98,10 @@ def main():
             args.json_out.write_text(json.dumps(report, indent=2))
         if c + 1 <= args.slots:
             before = load.settle(host, port, [])
-            requests = retired_neighbor(host, port, model, c, args.max_tokens)
+            requests, interval = retired_neighbor(host, port, model, c, args.max_tokens)
             delta = counters(before, load.settle(host, port, requests))
             report["retirements"].append({"long_requests": c, "short_requests": 1,
-                                          "decode_batch": delta, "requests": requests})
+                                          "decode_batch": delta, "padded_interval": interval, "requests": requests})
             print(f"C{c + 1} with early retirement: {delta['padded_rows']} padded rows", flush=True)
             args.json_out.write_text(json.dumps(report, indent=2))
 
