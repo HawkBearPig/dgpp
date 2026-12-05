@@ -25,7 +25,8 @@ output. The router and fixed-width collectives still use the physical batch
 shape.
 
 Run `python3 scripts/serve_padding_check.py HOST PORT --slots N --json-out report.json`
-on an idle deployment to exercise odd request counts and early retirement. It reads the scheduler's
+on an idle deployment to exercise odd request counts, early retirement and
+C1/C4 controls. It reads the scheduler's
 `decode_batch.padded_rows` counter around each request group. An exact-size capture can serve odd concurrency with zero padded
 rows. Compare decode tokens/s over engine decode steps and time cold prefill
 separately. The publication campaign has its own workload in

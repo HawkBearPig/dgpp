@@ -85,7 +85,8 @@ def main():
     model = served_model(host, port)
     load = TimedLoad()
     report = {"model": model, "slots": args.slots, "phases": [], "retirements": []}
-    for c in (3, 5, 7):
+    # C1 and C4 are exact-size controls in the graph family.
+    for c in (1, 3, 4, 5, 7):
         if c > args.slots:
             continue
         for rep in range(args.repeat):
@@ -96,7 +97,7 @@ def main():
             report["phases"][-1]["decode_batch"] = delta
             print(f"C{c} repeat {rep + 1}: {delta['padded_rows']} padded rows", flush=True)
             args.json_out.write_text(json.dumps(report, indent=2))
-        if c + 1 <= args.slots:
+        if c in (3, 5, 7) and c + 1 <= args.slots:
             before = load.settle(host, port, [])
             requests, interval = retired_neighbor(host, port, model, c, args.max_tokens)
             delta = counters(before, load.settle(host, port, requests))
