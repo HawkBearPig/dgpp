@@ -29,7 +29,7 @@
 #include "engine/session_model.hpp"
 #include "models/moe.hpp"
 #include "models/qwen/dflash.hpp"
-#include "models/qwen/moe_layer.hpp"
+#include "models/shared_expert_moe.hpp"
 #include "kernels/bf12_companions.hpp"
 #include "kernels/draft_head.hpp"
 #include "kernels/gemm.hpp"
@@ -461,8 +461,8 @@ class Qwen35Model : public SessionModel<Qwen35Model> {
                          int* slots_out, std::vector<int>* offs_out);
   void build_layer_objects(const Qwen35LayerResident& r);
   // MoE MLP (is_moe): routed NVFP4 experts + BF16 shared tail via the
-  // shared QwenMoeLayer (decode fast path vs device prefill path).
-  QwenMoeWeights moe_view(const QwenMoeResident& m);
+  // shared SharedExpertMoeLayer (decode fast path vs device prefill path).
+  SharedExpertMoeWeights moe_view(const QwenMoeResident& m);
   void moe_mlp(const uint16_t* x, uint16_t* out, int tokens, const QwenMoeResident& m,
                cudaStream_t stream, int table_slot, bool decode);
   // The dense GEMM band for this model's own CublasLtGemm: the shared Qwen
@@ -645,7 +645,7 @@ class Qwen35Model : public SessionModel<Qwen35Model> {
   int fp4_view_layers_ = 0;             // 0 = slot mode (streaming)
   // MoE MLP (is_moe): the routed chain over this rank's expert slice.
   MoeConfig moe_cfg_ = {};
-  std::unique_ptr<QwenMoeLayer> moe_;
+  std::unique_ptr<SharedExpertMoeLayer> moe_;
   // MTP draft scratch at max_tokens rows (null when MTP is off): embed rows
   // and their norm, the gathered/gated main hidden and its norm, the
   // [M, 2H] concat, the draft residual, its norm (the chain rows), and the

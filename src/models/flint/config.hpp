@@ -100,7 +100,7 @@ struct FlintTextConfig {
   int64_t o_proj_cols() const { return static_cast<int64_t>(num_attention_heads) * head_dim; }
   // The routed chain's configuration (models/moe.hpp): the sigmoid
   // router with a zero selection bias (docs/flint_plan.md D7), no shared
-  // expert in the chain (the BF16 one rides QwenMoeLayer's tail), no
+  // expert in the chain (the BF16 one rides SharedExpertMoeLayer's tail), no
   // swiglu clamps. `local_inter` is this rank's slice of moe_intermediate_size.
   MoeConfig moe_config(int local_inter) const;
 };

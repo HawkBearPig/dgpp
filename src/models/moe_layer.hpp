@@ -110,7 +110,7 @@ class MoeLayer {
                MoeExpertKernel kernel = MoeExpertKernel::kGemv);
   // The host path with the fp32 chain handed back UNROUNDED (out
   // [tokens, hidden] f32) — the Qwen MoE continues it with its BF16 shared
-  // expert and rounds once after (models/qwen/moe_layer.hpp).
+  // expert and rounds once after (models/shared_expert_moe.hpp).
   void enqueue_f32(const uint16_t* hidden, float* out, int tokens,
                    cudaStream_t stream,
                    MoeExpertKernel kernel = MoeExpertKernel::kGemv);
@@ -149,7 +149,7 @@ class MoeLayer {
                       int table_slot = -1);
   // The decode fast path's ROUTED chain alone, handed back unrounded in
   // fp32 (out [tokens, hidden]) — the Qwen decode (its BF16 shared expert
-  // continues the chain, models/qwen/moe_layer.cpp). Bitwise enqueue_f32
+  // continues the chain, models/shared_expert_moe.cpp). Bitwise enqueue_f32
   // at the same routing. Works without a shared expert.
   void enqueue_decode_f32(const uint16_t* hidden, float* out, int tokens,
                           MoeTraceStaging* trace, cudaStream_t stream,

@@ -30,7 +30,7 @@
 #include "loaders/fp8_quant.hpp"
 #include "models/moe.hpp"
 #include "models/glm/moe_reference.hpp"
-#include "models/qwen/moe_layer.hpp"
+#include "models/shared_expert_moe.hpp"
 #include "models/qwen/moe_reference.hpp"
 #include "models/quant_matrix.hpp"
 
@@ -39,8 +39,8 @@ using dgpp::MoeConfig;
 using dgpp::MoeRouterRef;
 using dgpp::QuantMatrix;
 using dgpp::QwenMoeHostWeights;
-using dgpp::QwenMoeLayer;
-using dgpp::QwenMoeWeights;
+using dgpp::SharedExpertMoeLayer;
+using dgpp::SharedExpertMoeWeights;
 
 namespace {
 
@@ -104,9 +104,9 @@ RouterRun run_router(const MoeConfig& cfg, int tokens, const uint16_t* d_x,
 
 DGPP_TEST(qwen_moe_missing_routed_weights_names_the_shared_layer) {
   dgpp::CublasLtGemm gemm;
-  const auto cfg = QwenMoeLayer::routed_config(128, 128, 4, 2, true);
+  const auto cfg = SharedExpertMoeLayer::routed_config(128, 128, 4, 2, true);
   try {
-    QwenMoeLayer layer(QwenMoeWeights{}, cfg, gemm, 1);
+    SharedExpertMoeLayer layer(SharedExpertMoeWeights{}, cfg, gemm, 1);
   } catch (const std::invalid_argument& error) {
     require(std::string(error.what()) == "MoeLayer: null weight pointer", error.what());
     return;
@@ -115,7 +115,7 @@ DGPP_TEST(qwen_moe_missing_routed_weights_names_the_shared_layer) {
 }
 
 DGPP_TEST(qwen_moe_softmax_router_matches_the_oracle_at_real_geometry) {
-  MoeConfig cfg = QwenMoeLayer::routed_config(2560, 640, 512, 10, true);
+  MoeConfig cfg = SharedExpertMoeLayer::routed_config(2560, 640, 512, 10, true);
   const int tokens = 48, E = cfg.n_experts, H = cfg.hidden, K = cfg.top_k;
   const std::vector<uint16_t> x = random_bf16_normal(101, static_cast<int64_t>(tokens) * H, 1.0f);
   const std::vector<uint16_t> gate = random_bf16_normal(102, static_cast<int64_t>(E) * H, 0.04f);
@@ -206,7 +206,7 @@ struct SmallCase {
   DevBuf dx, drouter, dsg, dsw0, dsw1, dsw2;
   std::vector<DevBuf> dpayload, dscale;
   std::vector<QuantMatrix> experts;
-  QwenMoeWeights dev;
+  SharedExpertMoeWeights dev;
 
   // hidden x inter (the routed slice width), the slice axis's scale grid
   // `scale_block` (128 = the checkpoint's; 64 / 32 = the TP=2 / TP=4
@@ -214,7 +214,7 @@ struct SmallCase {
   static SmallCase make(int tokens, uint64_t seed, int hidden = 256, int inter = 128,
                         int scale_block = 128) {
     SmallCase c;
-    c.cfg = QwenMoeLayer::routed_config(hidden, inter, 16, 4, true);
+    c.cfg = SharedExpertMoeLayer::routed_config(hidden, inter, 16, 4, true);
     c.tokens = tokens;
     QwenMoeHostWeights& w = c.hw;
     w.hidden = c.cfg.hidden;
@@ -310,7 +310,7 @@ void require_within_expert_budget(const std::vector<uint16_t>& got,
 
 std::vector<uint16_t> run_layer(SmallCase& c, dgpp::IGemm& gemm, dgpp::MoeExpertKernel kernel,
                                 MoeRouterRef* route_out = nullptr) {
-  QwenMoeLayer layer(c.dev, c.cfg, gemm, c.tokens);
+  SharedExpertMoeLayer layer(c.dev, c.cfg, gemm, c.tokens);
   DevBuf out(static_cast<size_t>(c.tokens) * c.cfg.hidden * 2);
   cudaStream_t st = test_stream();
   layer.enqueue(static_cast<const uint16_t*>(c.dx.p), static_cast<uint16_t*>(out.p), c.tokens,
@@ -478,7 +478,7 @@ void prefill_chain_on_slice_grid(int H, int I, int scale_block, int tokens, uint
   const std::vector<uint16_t> mma = run_layer(c, gemm, dgpp::MoeExpertKernel::kMma);
   require_within_expert_budget(mma, oracle, (label + " host mma").c_str());
 
-  QwenMoeLayer layer(c.dev, c.cfg, gemm, c.tokens);
+  SharedExpertMoeLayer layer(c.dev, c.cfg, gemm, c.tokens);
   require(layer.routed().mma_takes_grid(), label + ": the tensor-core chain takes the grid");
   const size_t tk = static_cast<size_t>(tokens) * c.cfg.top_k;
   int32_t* h_ids = nullptr;
@@ -524,7 +524,7 @@ void decode_path_case(int tokens, int H, int I, int scale_block, uint64_t seed) 
   SmallCase c = SmallCase::make(tokens, seed, H, I, scale_block);
   dgpp::CublasLtGemm gemm;
   const std::vector<uint16_t> host = run_layer(c, gemm, dgpp::MoeExpertKernel::kGemv);
-  QwenMoeLayer layer(c.dev, c.cfg, gemm, c.tokens, /*decode_slots=*/std::max(8, tokens), /*graph_table_slots=*/0);
+  SharedExpertMoeLayer layer(c.dev, c.cfg, gemm, c.tokens, /*decode_slots=*/std::max(8, tokens), /*graph_table_slots=*/0);
   DevBuf out(static_cast<size_t>(tokens) * H * 2);
   cudaStream_t st = test_stream();
   layer.enqueue_decode(static_cast<const uint16_t*>(c.dx.p), static_cast<uint16_t*>(out.p), tokens,
@@ -571,7 +571,7 @@ DGPP_TEST(qwen_moe_wide_fp8_decode_matches_the_host_chain) {
     c.dev.shared_fp8 = shared.data();
     c.dev.shared_gate_proj = c.dev.shared_up_proj = c.dev.shared_down_proj = nullptr;
     dgpp::CublasLtGemm gemm;
-    QwenMoeLayer layer(c.dev, c.cfg, gemm, tokens, tokens);
+    SharedExpertMoeLayer layer(c.dev, c.cfg, gemm, tokens, tokens);
     DevBuf out(static_cast<size_t>(tokens) * c.cfg.hidden * 2);
     cudaStream_t stream = test_stream();
     for (const int threshold : {0, 9}) {

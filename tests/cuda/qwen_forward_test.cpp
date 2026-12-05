@@ -255,7 +255,7 @@ int run_w4a4_plan_check() {
   cfg.experts_nvfp4 = false;
   require(workspace(cfg, 137, 1) == 0, "FP8 plans need no W4A4 workspace even when forced");
 
-  auto moe = dgpp::QwenMoeLayer::routed_config(2560, 320, 256, 10, true);
+  auto moe = dgpp::SharedExpertMoeLayer::routed_config(2560, 320, 256, 10, true);
   require(
       dgpp::MoeLayer::w4a4_scratch_bytes(moe, 2048, true) == (enabled ? size_t{29573120} : 0),
       "production Qwen chunks reserve 28.2 MiB for W4A4 only when opted in");

@@ -691,7 +691,7 @@ __global__ void moe_slot_accum_kernel(
 }
 
 // The routed chain alone, left unrounded in fp32 (the Qwen decode: its
-// BF16 shared expert continues the chain — models/qwen/moe_layer.cpp).
+// BF16 shared expert continues the chain — models/shared_expert_moe.cpp).
 __global__ void moe_slot_accum_routed_f32_kernel(
     float* __restrict__ out, const float* __restrict__ contrib,
     const float* __restrict__ weights, int64_t n, int hidden, int top_k) {

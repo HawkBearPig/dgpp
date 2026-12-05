@@ -251,14 +251,14 @@ FlintModel::MemoryPlan FlintModel::plan_memory(const FlintTextConfig& cfg, int m
     const int slots = residency == FlintResidency::Resident ? cfg.num_moe_layers() : 0;
     size_t moe_pinned = 0;
     const size_t moe_dev =
-        QwenMoeLayer::scratch_bytes(moe_cfg, geo.local_shared_inter, max_tokens, &moe_pinned, rows, slots);
+        SharedExpertMoeLayer::scratch_bytes(moe_cfg, geo.local_shared_inter, max_tokens, &moe_pinned, rows, slots);
     plan.add("moe scratch (routed slots, graph tables, the shared expert's tail)", moe_dev, moe_pinned);
   }
   return plan;
 }
 
-QwenMoeWeights FlintModel::moe_view(const FlintMoeResident& m) {
-  QwenMoeWeights w;
+SharedExpertMoeWeights FlintModel::moe_view(const FlintMoeResident& m) {
+  SharedExpertMoeWeights w;
   w.router = m.router;
   w.router_bias = m.router_bias;
   w.shared_gate = nullptr;  // the ungated shared expert: weight 1
@@ -283,7 +283,7 @@ void FlintModel::build_layer_objects(const FlintLayerResident& r) {
   }
   if (r.moe) {
     if (!moe_) {
-      moe_ = std::make_unique<QwenMoeLayer>(moe_view(r.moe_w), moe_cfg_, gemm_, max_tokens_, max_decode_rows_,
+      moe_ = std::make_unique<SharedExpertMoeLayer>(moe_view(r.moe_w), moe_cfg_, gemm_, max_tokens_, max_decode_rows_,
                                             table_slots());
     } else {
       moe_->rebind(moe_view(r.moe_w));

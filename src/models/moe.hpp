@@ -55,7 +55,7 @@ struct MoeConfig {
   int top_k = 8;
   // 1: the FP8 shared expert rides the routed chain (GLM). 0: the chain
   // is the routed experts alone — the Qwen MoE adds its BF16 shared
-  // expert outside (models/qwen/moe_layer.hpp).
+  // expert outside (models/shared_expert_moe.hpp).
   int n_shared_experts = 1;
   float routed_scaling_factor = 2.5f;
   bool norm_topk_prob = true;

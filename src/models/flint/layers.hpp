@@ -14,7 +14,7 @@
 //                        qk 128), the combine, the BF16 o_proj
 //   FlintBf16Mlp         the BF16 SwiGLU MLP of the dense layers (gate / up
 //                        through the GEMM interface, the swiglu, down)
-// The MoE layers run QwenMoeLayer (models/qwen/moe_layer.hpp): the sigmoid
+// The MoE layers run SharedExpertMoeLayer (models/shared_expert_moe.hpp): the sigmoid
 // router with the zero bias, the routed chain in the layer's per-projection
 // fp8 / NVFP4 formats, the ungated BF16 shared expert on its tail.
 #include <cstddef>

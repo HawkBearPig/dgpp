@@ -175,7 +175,7 @@ QwenModel::QwenModel(const QwenTextConfig& cfg, const std::string& checkpoint_di
     (cfg_.layers[static_cast<size_t>(l)] == QwenLayerKind::Gdn ? num_gdn_ : num_qsa_) += 1;
   n_moe_layers_ = cfg_.num_hidden_layers;  // every layer carries the MoE
   // The routed chain on this rank's slice of the intermediate dim.
-  moe_cfg_ = QwenMoeLayer::routed_config(H, static_cast<int>(loader_.geometry().local_inter),
+  moe_cfg_ = SharedExpertMoeLayer::routed_config(H, static_cast<int>(loader_.geometry().local_inter),
                                          cfg_.num_experts, cfg_.num_experts_per_tok, cfg_.norm_topk_prob);
 
   // Per-slot state from the local geometry (the layer objects agree — they
@@ -532,11 +532,11 @@ QwenModel::MemoryPlan QwenModel::plan_memory(const QwenTextConfig& cfg, int max_
   if (pool_layers > 0) layers += QwenQsaLayer::scratch_bytes(cfg, geo.local_heads, geo.local_kv_heads, max_tokens, max_pools);
   if (has_ple) layers += QwenPleLayer::scratch_bytes(cfg, geo.hash_heads, max_tokens);
   plan.add("layer objects (GR sites, GDN, QSA, PLE)", layers);
-  const MoeConfig moe_cfg = QwenMoeLayer::routed_config(cfg.hidden_size, static_cast<int>(geo.local_inter),
+  const MoeConfig moe_cfg = SharedExpertMoeLayer::routed_config(cfg.hidden_size, static_cast<int>(geo.local_inter),
                                                            cfg.num_experts, cfg.num_experts_per_tok, cfg.norm_topk_prob);
   size_t moe_pinned = 0;
   const int table_slots = residency == QwenResidency::Resident ? cfg.num_hidden_layers + (mtp ? 1 : 0) : 0;
-  const size_t moe_dev = QwenMoeLayer::scratch_bytes(moe_cfg, geo.local_shared_inter, max_tokens, &moe_pinned,
+  const size_t moe_dev = SharedExpertMoeLayer::scratch_bytes(moe_cfg, geo.local_shared_inter, max_tokens, &moe_pinned,
                                                      static_cast<int>(rows), table_slots);
   plan.add("moe scratch (routed slots, shared expert, graph tables)", moe_dev, moe_pinned);
   if (cfg.experts_nvfp4)
@@ -619,8 +619,8 @@ QwenModel::~QwenModel() {
   cudaFree(mtp_ein_);
 }
 
-QwenMoeWeights QwenModel::moe_view(const QwenMoeResident& m) {
-  QwenMoeWeights w;
+SharedExpertMoeWeights QwenModel::moe_view(const QwenMoeResident& m) {
+  SharedExpertMoeWeights w;
   w.router = m.router;
   w.shared_gate = m.shared_gate;
   w.shared_gate_proj = m.shared[0];
@@ -938,7 +938,7 @@ void QwenModel::build_layer_objects(const QwenLayerResident& r) {
     // graph table slot per MoE layer (resident stacks bake them in).
     const int table_slots =
         loader_.residency() == QwenResidency::Resident ? n_moe_layers_ + (mtp_ ? 1 : 0) : 0;
-    moe_ = std::make_unique<QwenMoeLayer>(moe_view(r.moe), moe_cfg_, gemm_, max_tokens_, max_decode_rows_,
+    moe_ = std::make_unique<SharedExpertMoeLayer>(moe_view(r.moe), moe_cfg_, gemm_, max_tokens_, max_decode_rows_,
                                           table_slots);
     moe_->set_mma_from_rows(gw_.mma_from_rows);
     moe_->set_prefill_dense_tile(prefill_dense_tile_enabled_);
