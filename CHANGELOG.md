@@ -3,7 +3,7 @@
 The history by milestone. `PLAN.md` has the milestones' exit gates;
 project procedures and design guidance live in `docs/`.
 
-## Unreleased
+## v0.3.3 — 2026-12-05
 
 - **Ergo reuses a system prompt across conversations.** The prefix cache
   saves a snapshot at the end of a long system prompt, the first turn
