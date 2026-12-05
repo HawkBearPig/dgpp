@@ -30,12 +30,12 @@
 #include "kernels/moe_w4a4.hpp"
 #include "kernels/fp8_gemm.hpp"
 #include "kernels/gemm.hpp"
-#include "kernels/glm_moe_launch.hpp"
+#include "kernels/moe_launch.hpp"
 #include "kernels/kernels.hpp"
 #include "kernels/mma_gemv.hpp"
 #include "kernels/qwen_mtp.hpp"
 #include "kernels/qwen_norm.hpp"
-#include "kernels/qsa.hpp"
+#include "kernels/paged_kv_append.hpp"
 #include "kernels/scale_gemm.hpp"
 #include "kernels/qwen_vision.hpp"
 #include "models/qwen/image_stage_plan.hpp"
@@ -144,6 +144,19 @@ void Qwen35KvPool::reset_all(cudaStream_t stream) {
   DGPP_CUDA_OK(cudaMemsetAsync(v_base_, 0, bytes, stream));
   draft_.reset(stream);
   table_.reset_all(stream);
+}
+
+std::vector<CachePlane> Qwen35KvPool::planes() const {
+  std::vector<CachePlane> out;
+  if (!initialized_) return out;
+  const size_t span = static_cast<size_t>(shape_.block_tokens) * kv_row_elems() * elem_bytes();
+  for (int l = 0; l < shape_.layers; ++l) {
+    const size_t base = static_cast<size_t>(l) * layer_kv_bytes();
+    out.push_back({k_base_ + base, span});
+    out.push_back({v_base_ + base, span});
+  }
+  draft_.append_planes(out);
+  return out;
 }
 
 void Qwen35KvPool::copy_block_contents(int32_t src, int32_t dst, cudaStream_t stream) {
@@ -926,7 +939,7 @@ void Qwen35Model::requant_gdn_pt(int slot, const QwenGdnResident& w, cudaStream_
   const size_t H = static_cast<size_t>(cfg_.hidden_size);
   const size_t C = static_cast<size_t>(pt_gdn_C_), LV = static_cast<size_t>(pt_gdn_LV_);
   struct Task {
-    const GlmQuantMatrix* src;
+    const QuantMatrix* src;
     uint8_t* dst;
     int n, k;
   };
@@ -954,7 +967,7 @@ void Qwen35Model::requant_full_pt(int slot, const QwenFullAttnResident& w, cudaS
   const size_t QW = static_cast<size_t>(pt_full_QW_), KW = static_cast<size_t>(pt_full_KW_),
                FH = static_cast<size_t>(pt_full_FH_);
   struct Task {
-    const GlmQuantMatrix* src;
+    const QuantMatrix* src;
     uint8_t* dst;
     int n, k;
   };
@@ -1044,7 +1057,7 @@ void Qwen35Model::requant_mlp_pt(int slot, const Qwen35DenseMlpResident& m, cuda
   uint8_t* const dst[3] = {pt_gate_ + static_cast<size_t>(slot) * IH,
                            pt_up_ + static_cast<size_t>(slot) * IH,
                            pt_down_ + static_cast<size_t>(slot) * IH};
-  const GlmQuantMatrix* const src[3] = {&m.gate_fp8, &m.up_fp8, &m.down_fp8};
+  const QuantMatrix* const src[3] = {&m.gate_fp8, &m.up_fp8, &m.down_fp8};
   const int dims[3][2] = {{static_cast<int>(I), static_cast<int>(H)},
                           {static_cast<int>(I), static_cast<int>(H)},
                           {static_cast<int>(H), static_cast<int>(I)}};
@@ -1416,8 +1429,8 @@ size_t Qwen35Model::snapshot_state_bytes() const {
 // gate / up / down of the mixed release's NVFP4 layers, the matrix's `tma`
 // pointing at it; the vector is reserved once so the addresses stay put.
 void Qwen35Model::build_native_fp4_maps() {
-  std::vector<GlmFp4Matrix*> items;
-  const auto take = [&](GlmFp4Matrix& m) {
+  std::vector<Fp4Matrix*> items;
+  const auto take = [&](Fp4Matrix& m) {
     if (m.payload && m.scales && m.global_scale && !m.mxfp4() && dense_w4a4_tma_supported(static_cast<int>(m.cols)))
       items.push_back(&m);
   };
@@ -1429,7 +1442,7 @@ void Qwen35Model::build_native_fp4_maps() {
   }
   native_fp4_tmaps_.clear();
   native_fp4_tmaps_.reserve(items.size());
-  for (GlmFp4Matrix* m : items) {
+  for (Fp4Matrix* m : items) {
     native_fp4_tmaps_.push_back(nvfp4_code_tma_map(m->payload, m->rows, m->cols, 256));
     m->tma = &native_fp4_tmaps_.back();
   }
@@ -1437,8 +1450,8 @@ void Qwen35Model::build_native_fp4_maps() {
 }
 
 void Qwen35Model::build_native_maps() {
-  std::vector<GlmQuantMatrix*> items;
-  const auto take = [&](GlmQuantMatrix& m) {
+  std::vector<QuantMatrix*> items;
+  const auto take = [&](QuantMatrix& m) {
     if (m.payload && m.scales && m.scale_block_rows == 1 && fp8_channel_tma_supported(static_cast<int>(m.cols)))
       items.push_back(&m);
   };
@@ -1460,11 +1473,53 @@ void Qwen35Model::build_native_maps() {
   }
   native_tmaps_.clear();
   native_tmaps_.reserve(items.size());
-  for (GlmQuantMatrix* m : items) {
+  for (QuantMatrix* m : items) {
     native_tmaps_.push_back(fp8_channel_tma_map(m->payload, m->rows, m->cols, 256));
     m->tma = &native_tmaps_.back();
   }
   DGPP_LOG_INFO("Qwen35Model: native channel form: TMA maps over {} matrices", items.size());
+}
+
+size_t Qwen35Model::kv_block_bytes_static(const Qwen35TextConfig& cfg, int rank, int world, bool mtp,
+                                          const std::string& dflash2_dir, LatentFormat kv_format) {
+  // The pool shape plan_memory builds, at one and at two blocks: the
+  // difference is one block's bytes across every token-linear plane (the
+  // Full layers' K/V, the drafter's planes); the block table is subtracted.
+  std::unique_ptr<DFlash2Config> dfcfg;
+  std::unique_ptr<DFlashConfig> df1cfg;
+  if (!dflash2_dir.empty()) {
+    if (drafter_architecture(dflash2_dir) == "DFlashDraftModel")
+      df1cfg = std::make_unique<DFlashConfig>(DFlashConfig::from_json_file(dflash2_dir + "/config.json"));
+    else
+      dfcfg = std::make_unique<DFlash2Config>(DFlash2Config::from_json_file(dflash2_dir + "/config.json"));
+  }
+  const LoaderHeadSharding head = world > 1 ? LoaderHeadSharding::VocabSharded : LoaderHeadSharding::Full;
+  const auto bytes = [&](int64_t tokens) {
+    Qwen35KvPoolShape shape;
+    shape.layers = 0;
+    for (Qwen35LayerKind k : cfg.layers)
+      if (k != Qwen35LayerKind::Gdn) ++shape.layers;
+    if (mtp) ++shape.layers;
+    shape.kv_heads = Qwen35LocalGeometry::from_config(cfg, rank, world, head).local_kv_heads;
+    shape.dim = cfg.head_dim;
+    shape.block_tokens = kv_block_tokens_static();
+    shape.max_requests = 1;
+    shape.token_slots = tokens;
+    shape.fp8 = kv_format_is_fp8(kv_format, cfg, mtp);
+    if (dfcfg) {
+      shape.draft_layers = dfcfg->num_hidden_layers;
+      shape.draft_kv_heads = dfcfg->local_kv_heads(world);
+      shape.draft_dim = dfcfg->head_dim;
+    }
+    if (df1cfg) {
+      shape.draft_layers = df1cfg->num_hidden_layers;
+      shape.draft_kv_heads = df1cfg->local_kv_heads(world);
+      shape.draft_dim = df1cfg->head_dim;
+    }
+    return Qwen35KvPool::cache_bytes(shape) - PagedBlockTable::table_bytes(1, tokens / shape.block_tokens);
+  };
+  const int64_t bt = kv_block_tokens_static();
+  return bytes(2 * bt) - bytes(bt);
 }
 
 MemoryPlan Qwen35Model::plan_memory(const Qwen35TextConfig& cfg, int max_tokens, int64_t max_cache_tokens,
@@ -1560,7 +1615,7 @@ MemoryPlan Qwen35Model::plan_memory(const Qwen35TextConfig& cfg, int max_tokens,
     // Routed NVFP4 chain + BF16 shared tail (QwenMoeLayer): decode slots at
     // the row ceiling, with a graph route table for each resident layer.
     const Qwen35LocalGeometry geo = Qwen35LocalGeometry::from_config(cfg, rank, world, head);
-    const GlmMoeConfig moe_cfg = QwenMoeLayer::routed_config(
+    const MoeConfig moe_cfg = QwenMoeLayer::routed_config(
         cfg.hidden_size, static_cast<int>(geo.local_moe_inter), cfg.num_experts,
         cfg.num_experts_per_tok, cfg.norm_topk_prob);
     size_t moe_pinned = 0;
@@ -1768,11 +1823,11 @@ void Qwen35Model::materialize_gdn(int req, float* dst, int rows) {
   if (dst == nullptr) DGPP_CUDA_OK(cudaMemsetAsync(gdn_pending_ + req, 0, sizeof(int32_t), stream_));
 }
 
-GlmSpecSegments Qwen35Model::spec_segments(int req, int snapshot_row0) const {
-  GlmSpecSegments segs;
+SpecSegments Qwen35Model::spec_segments(int req, int snapshot_row0) const {
+  SpecSegments segs;
   const auto add = [&](void* dst, const void* snapshots, size_t row_stride, size_t bytes) {
     if (segs.count >= kSpecMaxSegments) throw std::logic_error("spec_segments: too many state families");
-    segs.seg[segs.count++] = GlmSpecSegment{dst, snapshots, row_stride, bytes};
+    segs.seg[segs.count++] = SpecSegment{dst, snapshots, row_stride, bytes};
   };
   const size_t row0 = static_cast<size_t>(snapshot_row0);
   if (num_gdn_ > 0) {
@@ -2369,7 +2424,7 @@ void Qwen35Model::prefetch_bf16(const uint16_t* w, size_t bytes) {
 }
 
 // The FP8 form's payload and scale grid (adjacent grants of one image).
-void Qwen35Model::prefetch_fp8(const GlmQuantMatrix& q) {
+void Qwen35Model::prefetch_fp8(const QuantMatrix& q) {
   if (q.payload == nullptr) return;
   prefetch_add(q.payload, static_cast<size_t>(q.rows) * static_cast<size_t>(q.cols));
   prefetch_add(q.scales, static_cast<size_t>(q.scale_rows()) * static_cast<size_t>(q.scale_cols()) * 4);
@@ -2502,7 +2557,7 @@ void Qwen35Model::df1_store_features(int T, const int32_t* d_req, const int64_t*
       dflash2_norm_rope_bf16(df1_k_, KV, df1w_.layers[l].k_norm, d_pos + off, df1_inv_freq_,
                              df1_k_, KV, rows, KVH, HD, df1cfg_.rms_norm_eps, stream_);
       const QwenFullAttnCache plane = pool_.view(num_full_ + l);
-      qsa_kv_append(df1_k_, KV, df1_v_, KV, d_req + off, d_pos + off, rows, tables, bpr, bt,
+      paged_kv_append(df1_k_, KV, df1_v_, KV, d_req + off, d_pos + off, rows, tables, bpr, bt,
                     KVH, HD, plane.k_cache, plane.v_cache, nullptr, nullptr, stream_);
     }
   }
@@ -2561,7 +2616,7 @@ void Qwen35Model::df1_block_layers(int req, cudaStream_t stream, bool capture) {
     const QwenFullAttnCache plane = pool_.view(num_full_ + l);
     // The block rows' own k/v join the planes (the prefix context arrived
     // via df1_store_features); single slot, all rows request zero's table.
-    qsa_kv_append(df1_k_, KV, df1_v_, KV, df1_zero_, df1_pos_, QR, table, bpr, bt, KVH,
+    paged_kv_append(df1_k_, KV, df1_v_, KV, df1_zero_, df1_pos_, QR, table, bpr, bt, KVH,
                   HD, plane.k_cache, plane.v_cache, nullptr, nullptr, stream);
     dflash2_block_attn_split(df1_q_, QW, plane.k_cache, plane.v_cache, table, bt, bpr, QR,
                              df1cfg_.attention_window(l), df1_pos_, QR, NH, KVH, HD, scale,
@@ -2799,10 +2854,10 @@ Qwen35Model::RowRun Qwen35Model::df_stage_padded(
     h_req_spans_[2 * s + 1] = kBlock;
   }
   decode_rows_ = kRows;
-  glm_upload_i64(h_token_, d_tokens_, kRows, stream_);
-  glm_upload_i32(h_req_ids_, d_req_ids_, kRows, stream_);
-  glm_upload_i64(h_step_pos_, d_step_pos_, kRows, stream_);
-  glm_upload_i32(h_req_spans_, d_req_spans_, 2 * slots, stream_);
+  spec_upload_i64(h_token_, d_tokens_, kRows, stream_);
+  spec_upload_i32(h_req_ids_, d_req_ids_, kRows, stream_);
+  spec_upload_i64(h_step_pos_, d_step_pos_, kRows, stream_);
+  spec_upload_i32(h_req_spans_, d_req_spans_, 2 * slots, stream_);
   if (slots_out) *slots_out = slots;
   if (offs_out) *offs_out = std::move(offs);
   RowRun run;

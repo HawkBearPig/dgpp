@@ -114,7 +114,7 @@ struct DevMatrix {
   uint8_t* payload = nullptr;
   uint8_t* scales = nullptr;
   float* global = nullptr;
-  dgpp::GlmFp4Matrix view;
+  dgpp::Fp4Matrix view;
   explicit DevMatrix(const Problem& p) {
     DGPP_CUDA_OK(cudaMallocManaged(&payload, p.payload.size()));
     DGPP_CUDA_OK(cudaMallocManaged(&scales, p.scales.size()));
@@ -122,7 +122,7 @@ struct DevMatrix {
     std::memcpy(payload, p.payload.data(), p.payload.size());
     std::memcpy(scales, p.scales.data(), p.scales.size());
     *global = p.global;
-    view = dgpp::GlmFp4Matrix{payload, scales, p.group == 32 ? nullptr : global, p.n, p.k, p.group};
+    view = dgpp::Fp4Matrix{payload, scales, p.group == 32 ? nullptr : global, p.n, p.k, p.group};
   }
   ~DevMatrix() {
     cudaFree(payload);
@@ -296,7 +296,7 @@ DGPP_TEST(fp4_gemv_mxfp4_rejects_geometry_outside_its_set) {
   bool refused = false;
   try {
     DevMatrix w(p);
-    dgpp::GlmFp4Matrix v = w.view;
+    dgpp::Fp4Matrix v = w.view;
     v.global_scale = nullptr;
     uint16_t* act = nullptr;
     uint16_t* out = nullptr;

@@ -1,0 +1,211 @@
+#pragma once
+// Amazon Ergo's layer pieces (docs/ergo_plan.md §4): shape-specific
+// scratch, the weights passed per call, fixed decode grids (capturable).
+// Every projection is an EXL3 matrix on the streaming GEMM
+// (kernels/exl3_gemv.hpp); a rank computes its slice and the model folds
+// the partial across ranks.
+//
+//   ErgoAttentionLayer  the fused [Q | K | V] projection with fp32 output,
+//                       the finish (kernels/ergo.hpp: the Linear's
+//                       rounding, the per-head q / k RMSNorm, the rotary
+//                       embedding on the sliding layers, the cache
+//                       append), the grouped-query attention over the
+//                       row's visible range (kernels/sink_attn.hpp at 128
+//                       wide heads with no sink: split-KV partials and a
+//                       combine on decode rows, the query-tiled tensor-core
+//                       form on prefill rows), the output projection
+//   ErgoDenseMlp        the dense layers' down(relu(up(x))^2)
+//   ErgoMoeLayer        the sigmoid router, then per route its expert's
+//                       down(relu(up(x))^2) as ONE ROW PER ROUTE (the
+//                       shared expert a ninth route): the model folds the
+//                       rows across ranks, and the combine normalizes each
+//                       with its expert's scale before the weighted sum
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+
+#include <cuda_runtime.h>
+
+#include "common/paged_attention_rows.hpp"
+#include "kernels/moe_launch.hpp"
+#include "kernels/l2_prefetch.hpp"
+#include "models/ergo/config.hpp"
+#include "models/ergo/loader.hpp"
+#include "models/ergo/window_cache.hpp"
+
+namespace dgpp {
+
+// The EXL3 streaming GEMM's workspace (kernels/exl3_gemv.hpp): zeroed once
+// at allocation, one stream at a time, shared by every dense site of a
+// model.
+struct ErgoGemmWorkspace {
+  void* ws = nullptr;
+  size_t bytes = 0;
+};
+
+using ErgoAttnRows = PagedAttentionRows;
+
+// A decode walk's prefetch windows inside the attention layer: ranges the
+// chain reads later, issued where a kernel that no longer waits on memory
+// is about to run. Each is issued once per layer, whatever parts the rows
+// split into.
+struct ErgoWindow {
+  static constexpr int kRanges = 6;
+  const void* ptr[kRanges] = {};
+  size_t bytes[kRanges] = {};
+  int count = 0;
+  size_t budget = 0;
+  PrefetchRate rate = PrefetchRate::Light;
+  bool issued = false;
+  void add(const void* p, size_t n) {
+    if (p == nullptr || n == 0 || count >= kRanges) return;
+    ptr[count] = p;
+    bytes[count++] = n;
+  }
+};
+struct ErgoAttnWindows {
+  ErgoWindow beside_qkv;        // opened before the fused projection: as much of the output projection as the
+                                // cache holds beside that projection's own matrix
+  ErgoWindow beside_attention;  // opened behind the fused projection: the rest of the output projection
+  ErgoWindow beside_output;     // opened before the output projection: what follows the layer's fold
+};
+
+class ErgoAttentionLayer {
+ public:
+  // decode_rows: the most rows a decode enqueue carries; n_split_decode:
+  // the split-KV geometry of a full layer's decode rows (a sliding layer's
+  // rows split at most per 32-token tile of the window).
+  ErgoAttentionLayer(const ErgoConfig& cfg, int local_heads, int local_kv_heads, const ErgoGemmWorkspace& gemm,
+                     int max_tokens, int decode_rows, int n_split_decode);
+  ~ErgoAttentionLayer();
+  ErgoAttentionLayer(const ErgoAttentionLayer&) = delete;
+  ErgoAttentionLayer& operator=(const ErgoAttentionLayer&) = delete;
+
+  // out[T, hidden] = wo(attention(x[T, hidden])), a partial at world > 1.
+  // The K/V of every row is appended to `cache` at its position. rope: the
+  // walk's rotary table [T, 128] (read on the sliding layers).
+  // windows: a decode walk's prefetch windows (null: none).
+  void enqueue(const ErgoAttnResident& w, const uint16_t* x, int tokens, const ErgoAttnRows& rows,
+               const ErgoKvView& cache, const float* rope, uint16_t* out, cudaStream_t stream,
+               ErgoAttnWindows* windows = nullptr);
+  // The walk's prefetcher (null: none), for the windows.
+  void set_prefetcher(WeightPrefetcher* prefetch) { prefetch_ = prefetch; }
+
+  static size_t scratch_bytes(const ErgoConfig& cfg, int local_heads, int local_kv_heads, int max_tokens,
+                              int decode_rows, int n_split_decode);
+  static constexpr int default_decode_splits() { return 32; }
+  int decode_splits(bool sliding) const;
+  // engine.decode_attention_runs: a full-attention layer takes a request's
+  // decode rows through its keys together (kernels/sink_attn_rows.cu). Off:
+  // every row walks them alone.
+  static void set_decode_runs(bool on) { decode_runs_ = on; }
+  static bool decode_runs() { return decode_runs_; }
+
+ private:
+  inline static bool decode_runs_ = true;
+  WeightPrefetcher* prefetch_ = nullptr;
+  void issue(ErgoWindow& w, cudaStream_t stream);
+  int hidden_, lh_, lkv_, max_tokens_, decode_rows_, n_split_, window_;
+  float eps_, scale_;
+  ErgoGemmWorkspace g_;
+  int64_t qkv_cols_ = 0;
+  size_t part_rows_ = 0;
+  float* qkv_ = nullptr;   // [M, qkv_cols] fp32
+  uint16_t* q_ = nullptr;  // [M, lh * 128] bf16
+  uint16_t* o_ = nullptr;  // [M, lh * 128] bf16
+  float* m_ws_ = nullptr;  // [part_rows, lh]
+  float* l_ws_ = nullptr;
+  float* c_ws_ = nullptr;  // [part_rows, lh, 128]
+};
+
+class ErgoDenseMlp {
+ public:
+  ErgoDenseMlp(const ErgoConfig& cfg, int64_t local_inter, const ErgoGemmWorkspace& gemm, int max_tokens);
+  ~ErgoDenseMlp();
+  ErgoDenseMlp(const ErgoDenseMlp&) = delete;
+  ErgoDenseMlp& operator=(const ErgoDenseMlp&) = delete;
+  // out[T, hidden] = down(bf16(max(bf16(up(x)), 0)^2)), a partial at world > 1.
+  void enqueue(const ErgoDenseResident& w, const uint16_t* x, int tokens, uint16_t* out, cudaStream_t stream);
+  static size_t scratch_bytes(int64_t local_inter, int max_tokens);
+
+ private:
+  int hidden_, max_tokens_;
+  int64_t inter_;
+  ErgoGemmWorkspace g_;
+  uint16_t* up_ = nullptr;   // [M, I]
+  uint16_t* act_ = nullptr;  // [M, I]
+};
+
+class ErgoMoeLayer {
+ public:
+  // The slot launches take up to kGroupTokens token rows each (the run
+  // tiles' bound); a longer batch runs group after group.
+  static constexpr int kGroupTokens = 64;
+  ErgoMoeLayer(const ErgoConfig& cfg, const ErgoLocalGeometry& geo, int max_tokens);
+  ~ErgoMoeLayer();
+  ErgoMoeLayer(const ErgoMoeLayer&) = delete;
+  ErgoMoeLayer& operator=(const ErgoMoeLayer&) = delete;
+
+  // A layer's expert-view table: three entries per expert (the second the
+  // up matrix, the third the down matrix), the shared expert's triple last.
+  static size_t view_entries(int experts) { return (static_cast<size_t>(experts) + 1) * 3; }
+  static void fill_views(const ErgoMoeResident& w, int experts, MoeExpertView* table);
+
+  // routes[T * (top_k + 1), hidden] bf16, every route's row (partials at
+  // world > 1). Up to kGroupTokens rows take the slot layout: row t's routed
+  // experts' outputs in ascending expert order, then its shared expert's. A
+  // longer batch (a prefill chunk) takes the grouped layout: the routes
+  // sorted by expert so each expert's matrices stream once for all of its
+  // rows, then the shared expert's rows in token order. Every rank orders
+  // the rows alike (the routes are a function of the same input), so a fold
+  // sums like with like, and enqueue_combine reads either layout. The
+  // grouped form waits on the stream once (the longest segment sizes its
+  // launches). The routes are left in ids() / weights().
+  void enqueue_routes(const ErgoMoeResident& w, const MoeExpertView* views, const uint16_t* x, int tokens,
+                      uint16_t* routes, cudaStream_t stream);
+  // out[T, hidden] bf16 from the folded rows (kernels/ergo.hpp's combine).
+  // `listed` (nullable): only the `tokens` token rows it names are combined,
+  // each at its own row of routes and out.
+  void enqueue_combine(const ErgoMoeResident& w, const uint16_t* routes, int tokens, uint16_t* out,
+                       cudaStream_t stream, const int32_t* listed = nullptr);
+  const int32_t* ids() const { return d_ids_; }
+  const float* weights() const { return d_weights_; }
+  int routes_per_token() const { return router_.top_k + 1; }
+
+  static size_t scratch_bytes(const ErgoConfig& cfg, const ErgoLocalGeometry& geo, int max_tokens);
+
+ private:
+  MoeConfig router_;
+  int hidden_, max_tokens_;
+  int inter_max_;  // the widest intermediate slice: the act rows' stride
+  float eps_;
+  int32_t* d_ids_ = nullptr;       // [M, top_k]
+  float* d_weights_ = nullptr;     // [M, top_k]
+  float* d_scores_ = nullptr;      // [M, experts]
+  float* d_biased_ = nullptr;      // [M, experts]
+  float* d_rnorm_ = nullptr;       // [M, top_k + 1]: the combine's row normalizers
+  int* d_counters_ = nullptr;      // [M], zero at rest
+  int32_t* d_order1_ = nullptr;    // [top_k + 1]: a single row's order, its shared expert first
+  int32_t* d_order_ = nullptr;     // [group slots]
+  int32_t* d_runs_ = nullptr;      // [group slots + run groups]
+  uint16_t* d_xh_up_ = nullptr;    // [group slots, hidden] fp16
+  uint16_t* d_act_ = nullptr;      // [group slots, inter_max] bf16
+  uint16_t* d_xh_down_ = nullptr;  // [group slots, inter_max] fp16
+  // The grouped form's state (allocated when max_tokens exceeds a group).
+  void enqueue_routes_grouped(const ErgoMoeResident& w, const MoeExpertView* views, const uint16_t* x, int tokens,
+                              uint16_t* routes, cudaStream_t stream);
+  bool grouped_ = false;           // the layout the last enqueue_routes left in `routes`
+  int32_t* d_rows_ = nullptr;      // [M * (top_k + 1)]: gathered row -> token
+  int32_t* d_slot_row_ = nullptr;  // [M * top_k]: slot -> gathered row
+  int32_t* d_out_row_ = nullptr;   // [M * (top_k + 1)]: gathered row -> its row in the slot layout
+  MoeSegment* d_segs_ = nullptr;   // [experts + 1]
+  MoeSegment* h_segs_ = nullptr;   // pinned: the segment table read back
+  // The routed segments cut into the grouped product's 64-row groups, built
+  // on the host from h_segs_: the routed launches' table.
+  MoeSegment* d_sub_ = nullptr;    // [experts + M * top_k / 64 + 1]
+  MoeSegment* h_sub_ = nullptr;    // pinned
+  uint16_t* d_gather_ = nullptr;   // [M * (top_k + 1), hidden]: the gathered rows, rotated in place
+  uint16_t* d_gact_ = nullptr;     // [M * (top_k + 1), inter_max]: the activations, rotated in place
+};
+
+}  // namespace dgpp

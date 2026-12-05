@@ -19,7 +19,15 @@ namespace dgpp::net {
 // the bus's lanes and the transport regression probe alike, so a retune
 // cannot drift between the deployment and the tool that validates it.
 inline constexpr int kQpPsn = 0x1234;
-inline constexpr int kQpTimeout = 14;
+// The acknowledgement timeout is 4.096 us x 2^9 = 2.1 ms. The fabric has no
+// flow control and drops packets when three senders meet at one port. A
+// lost packet with others behind it is recovered at once by the receiver's
+// sequence error. A lost last packet of a message waits for this timeout.
+// At 2^14 (67 ms, shortened to milliseconds by the NIC's adaptive
+// retransmit) a prefill with 16 such losses took 2.51 s against 2.33 s.
+// At 2^9 the same losses cost under 20 ms. Seven retries bound a silent
+// link at about 15 ms before the queue pair fails.
+inline constexpr int kQpTimeout = 9;
 inline constexpr int kQpRetryCount = 7;
 inline constexpr int kQpRnrRetry = 7;
 inline constexpr int kQpMinRnrTimer = 12;
@@ -126,6 +134,13 @@ class RcLane {
   bool post_write(BusPool pool, const void* local, uint32_t lkey, uint32_t len,
                   uint64_t remote_addr, uint32_t rkey, bool signaled,
                   std::string* error);
+  // The flag transport's post: the same row WRITE with the arrival flag
+  // chained behind it in one post, so the flag follows the data on this
+  // queue pair. The flag's kBusWriteFlagBytes travel inline (`flag_signaled`
+  // asks for its completion). Needs inline_cells(pool).
+  bool post_write_flagged(BusPool pool, const void* local, uint32_t lkey, uint32_t len,
+                          uint64_t remote_addr, uint32_t flag, uint64_t flag_remote_addr,
+                          uint32_t rkey, bool flag_signaled, std::string* error);
 
   // Unsignaled 64-byte RDMA WRITE of the staging cell into the peer's
   // completion cell for the same pool/slot. No CQE at either side — the

@@ -19,6 +19,7 @@
 #include "common/test.hpp"
 #include "kda_test_helpers.hpp"
 #include "kernels/dflash2.hpp"
+#include "kernels/sink_attn.hpp"
 #include "kernels/pick.hpp"
 
 using namespace dgpp::kda_test;
@@ -284,12 +285,177 @@ DGPP_TEST(dflash2_selector_walks_the_reference_scores) {
   }  // shape cases
 }
 
+// A capped target head (cap * tanh(x / cap)): the walk caps a candidate's own
+// logit before the correction or the corrected score, as the checkpoint names
+// it, and its confidence follows the capped scores through the host's fit.
+// Capping the corrected score is monotone, so that walk proposes the uncapped
+// walk's tokens.
+DGPP_TEST(dflash2_selector_caps_the_scores) {
+  cudaStream_t s = test_stream();
+  const int steps = 7, k = 16, rank = 256, vocab = 1009;
+  const int32_t anchor = 11;
+  const int64_t anchor64 = anchor;
+  const float cap = 30.0f, bias = 0.25f, slope = 0.5f;
+  auto pred = random_bf16_normal(41, static_cast<int64_t>(vocab) * rank, 0.5f);
+  auto succ = random_bf16_normal(42, static_cast<int64_t>(vocab) * rank, 0.5f);
+  std::mt19937 rng(43);
+  std::vector<int32_t> ids(steps * k);
+  for (auto& t : ids) t = static_cast<int32_t>(rng() % vocab);
+  // Logits on both sides of the cap.
+  std::vector<float> unary(steps * k), hidden(steps * rank);
+  for (auto& v : unary) v = std::uniform_real_distribution<float>(-45.0f, 45.0f)(rng);
+  for (auto& v : hidden) v = std::uniform_real_distribution<float>(-1.0f, 1.0f)(rng);
+  DevBuf dp(pred.size() * 2), ds(succ.size() * 2), di(ids.size() * 4), du(unary.size() * 4), dh(hidden.size() * 4),
+      dt(steps * 4), da(8), dconf(steps * 4);
+  da.upload(&anchor64, 8);
+  dp.upload(pred.data(), pred.size() * 2);
+  ds.upload(succ.data(), succ.size() * 2);
+  di.upload(ids.data(), ids.size() * 4);
+  du.upload(unary.data(), unary.size() * 4);
+  dh.upload(hidden.data(), hidden.size() * 4);
+  const auto pf = to_f(pred), sf = to_f(succ);
+  const auto walk = [&](float unary_cap, float score_cap, float b, float m, std::vector<float>* conf) {
+    dgpp::dflash2_selector_walk(ci32(di), cf32(du), cf32(dh), cb16(dp), cb16(ds), ci64(da), i32(dt), steps, k, rank, s,
+                                nullptr, nullptr, nullptr, nullptr, f32(dconf), unary_cap, score_cap, b, m);
+    DGPP_CUDA_OK(cudaStreamSynchronize(s));
+    std::vector<int32_t> got(steps);
+    dt.download(got.data(), got.size() * 4);
+    conf->resize(steps);
+    dconf.download(conf->data(), conf->size() * 4);
+    return got;
+  };
+  const auto reference = [&](float unary_cap, float score_cap, float b, float m, std::vector<double>* conf) {
+    std::vector<int32_t> out(steps);
+    conf->assign(steps, 0.0);
+    int prev = 0;
+    for (int l = 0; l < steps; ++l) {
+      std::vector<float> sc(k);
+      for (int c = 0; c < k; ++c) {
+        const int32_t pid = l == 0 ? anchor : ids[static_cast<int64_t>(l - 1) * k + prev];
+        const int32_t sid = ids[static_cast<int64_t>(l) * k + c];
+        float dot = 0.0f;
+        for (int r = 0; r < rank; ++r)
+          dot += pf[static_cast<int64_t>(pid) * rank + r] * hidden[l * rank + r] * sf[static_cast<int64_t>(sid) * rank + r];
+        float u = unary[static_cast<int64_t>(l) * k + c];
+        if (unary_cap > 0.0f) u = unary_cap * std::tanh(u / unary_cap);
+        float score = u + dot;
+        if (score_cap > 0.0f) score = score_cap * std::tanh(score / score_cap);
+        sc[c] = score;
+      }
+      int best = 0;
+      for (int c = 1; c < k; ++c)
+        if (sc[c] > sc[best]) best = c;
+      double den = 0.0;
+      for (int c = 0; c < k; ++c) den += std::exp(static_cast<double>(sc[c]) - sc[best]);
+      const double q = std::min(std::max(1.0 / den, 1e-6), 1.0 - 1e-6);
+      (*conf)[l] = std::min(std::max(b + m * std::log(q / (1.0 - q)), -30.0), 30.0);
+      out[l] = ids[static_cast<int64_t>(l) * k + best];
+      prev = best;
+    }
+    return out;
+  };
+  std::vector<float> conf;
+  std::vector<double> want;
+  const std::vector<int32_t> plain = walk(0.0f, 0.0f, 0.0f, 1.0f, &conf);
+  struct Mode {
+    float unary_cap, score_cap, bias, slope;
+    const char* name;
+  };
+  for (const Mode& mode : {Mode{cap, 0.0f, 0.0f, 1.0f, "before the correction"}, Mode{0.0f, cap, 0.0f, 1.0f, "after the correction"},
+                           Mode{0.0f, cap, bias, slope, "after the correction, fitted"}}) {
+    const std::vector<int32_t> got = walk(mode.unary_cap, mode.score_cap, mode.bias, mode.slope, &conf);
+    const std::vector<int32_t> ref = reference(mode.unary_cap, mode.score_cap, mode.bias, mode.slope, &want);
+    for (int l = 0; l < steps; ++l) {
+      require(got[l] == ref[l], std::string("capped ") + mode.name + ", step " + std::to_string(l) + ": got " +
+                                    std::to_string(got[l]) + ", want " + std::to_string(ref[l]));
+      require(std::fabs(conf[l] - want[l]) < 2e-3 * std::max(1.0, std::fabs(want[l])),
+              std::string("capped ") + mode.name + ", step " + std::to_string(l) + ": confidence " +
+                  std::to_string(conf[l]) + " vs " + std::to_string(want[l]));
+    }
+    if (mode.score_cap > 0.0f) require(got == plain, "capping the corrected score moved the argmax walk");
+  }
+}
+
 // The sampled walk (a stochastic spec): every step's token is one of its
 // candidates and the proposal lists the k candidates with softmax(scores /
 // T) masses and the draw as `token`, on the device and in the pinned mirror;
 // the draw is the inverse-CDF walk on the draft stream's uniform keyed by
 // the draft's position (reproduced here), so equal inputs draw equal chains
 // and a greedy spec walks the argmax with n = 0.
+DGPP_TEST(dflash2_conditioned_candidates_preserve_proposal_distribution) {
+  constexpr int steps = 7, k = 16, rank = 32, vocab = 128;
+  const auto stream = test_stream();
+  std::vector<int32_t> ids(steps * k);
+  std::vector<float> scores(steps * k), hidden(steps * rank, 0.f);
+  std::vector<uint16_t> zeros(vocab * rank, 0);
+  std::vector<int64_t> positions(steps + 1);
+  for (int l = 0; l < steps; ++l) {
+    positions[l] = 2045 + l;
+    for (int c = 0; c < k; ++c) {
+      ids[l * k + c] = l * k + c;
+      scores[l * k + c] = .17f * std::sin(float(l * 11 + c * 7));
+    }
+  }
+  positions.back() = 2045 + steps;
+  const int64_t anchor = 5;
+  DevBuf di(ids.size() * 4), ds(scores.size() * 4), dh(hidden.size() * 4), dz(zeros.size() * 2),
+      da(8), dp(positions.size() * 8), specbuf(sizeof(dgpp::SampleSpec)), a(steps * 4),
+      b(steps * 4), pa(steps * sizeof(dgpp::DraftProposal)),
+      pb(steps * sizeof(dgpp::DraftProposal)), prev(steps * 8), recorded(ids.size() * 4);
+  di.upload(ids.data(), ids.size() * 4);
+  ds.upload(scores.data(), scores.size() * 4);
+  dh.upload(hidden.data(), hidden.size() * 4);
+  dz.upload(zeros.data(), zeros.size() * 2);
+  da.upload(&anchor, 8);
+  dp.upload(positions.data(), positions.size() * 8);
+  for (float temperature : {0.f, .4f, 1.f})
+    for (int truncation = 0; truncation < 2; ++truncation)
+     for (int position_offset : {0, 1}) {
+      dgpp::SampleSpec spec{};
+      spec.temperature = temperature;
+      spec.draft_temperature = .7f;
+      spec.seed = 0x123456789abcdefULL;
+      if (truncation) {
+        spec.top_k = 11;
+        spec.top_p = .7f;
+        spec.min_p = .1f;
+      }
+      specbuf.upload(&spec, sizeof(spec));
+      auto* spa = static_cast<dgpp::DraftProposal*>(pa.p);
+      auto* spb = static_cast<dgpp::DraftProposal*>(pb.p);
+      const auto* sp = static_cast<const dgpp::SampleSpec*>(specbuf.p);
+      dgpp::dflash2_selector_walk(ci32(di), cf32(ds), cf32(dh), cb16(dz), cb16(dz), ci64(da),
+                                  i32(a), steps, k, rank, stream, ci64(dp), sp, spa);
+      for (int step = 0; step < steps; ++step)
+        dgpp::dflash2_sample_candidates(ci32(di) + step * k, cf32(ds) + step * k, k, step,
+                                        i32(b) + step, static_cast<int64_t*>(prev.p) + step,
+                                        i32(recorded) + step * k, stream,
+                                        ci64(dp) + step + 1 - position_offset, sp,
+                                        spb + step, nullptr, position_offset);
+      DGPP_CUDA_OK(cudaStreamSynchronize(stream));
+      std::vector<int32_t> ta(steps), tb(steps), got(ids.size());
+      std::vector<int64_t> previous(steps);
+      std::vector<dgpp::DraftProposal> qa(steps), qb(steps);
+      a.download(ta.data(), steps * 4);
+      b.download(tb.data(), steps * 4);
+      prev.download(previous.data(), steps * 8);
+      recorded.download(got.data(), got.size() * 4);
+      pa.download(qa.data(), pa.bytes);
+      pb.download(qb.data(), pb.bytes);
+      require(ta == tb && got == ids, "conditioned sampler changed the draw or candidate record");
+      for (int step = 0; step < steps; ++step) {
+        require(previous[step] == tb[step],
+                "conditioned sampler did not publish the next predecessor");
+        require(qa[step].n == qb[step].n, "conditioned proposal support differs");
+        if (qa[step].n)
+          require(qa[step].token == qb[step].token &&
+                      std::memcmp(qa[step].ids, qb[step].ids, k * sizeof(int32_t)) == 0 &&
+                      std::memcmp(qa[step].mass, qb[step].mass, k * sizeof(float)) == 0,
+                  "conditioned proposal masses or token differ");
+      }
+    }
+}
+
 DGPP_TEST(dflash2_selector_sampled_walk_proposes_its_draw) {
   cudaStream_t s = test_stream();
   const int steps = 7, k = 16, rank = 256, vocab = 1009;
@@ -498,6 +664,344 @@ DGPP_TEST(dflash2_selector_sampled_walk_proposes_its_draw) {
 }
 
 // ---- the block attention --------------------------------------------------------
+
+// The selector of several slots in two launches against the one-slot walk,
+// a slot at a time: tokens, confidences and proposals bit for bit. The
+// argmax walk, a drawn walk and a drawn walk under top-k, top-p and min-p
+// with a draft temperature, each with no softcap, the unary softcap and the
+// score softcap, at 1, 4 and 8 slots. A slot's rows hold a row of tied
+// scores and scores far past the cap.
+DGPP_TEST(dflash2_selector_slots_are_each_slots_walk) {
+  cudaStream_t s = test_stream();
+  const int max_slots = dgpp::kDflash2SelectorMaxSlots, steps = 7, k = 16, rank = 256, vocab = 1009;
+  const int rows = steps + 1;  // a slot's anchor row, then its mask rows
+  auto pred = random_bf16_normal(71, static_cast<int64_t>(vocab) * rank, 0.5f);
+  auto succ = random_bf16_normal(72, static_cast<int64_t>(vocab) * rank, 0.5f);
+  std::mt19937 rng(73);
+  const int total_rows = max_slots * rows;
+  std::vector<int32_t> ids(static_cast<size_t>(total_rows) * k);
+  for (int r = 0; r < total_rows; ++r)  // distinct candidates in a row
+    for (int c = 0; c < k; ++c) ids[static_cast<size_t>(r) * k + c] = static_cast<int32_t>((r * 37 + c * 7 + rng() % 5) % vocab);
+  std::vector<float> unary(static_cast<size_t>(total_rows) * k), hidden(static_cast<size_t>(total_rows) * rank);
+  for (auto& v : unary) v = std::uniform_real_distribution<float>(-12.0f, 12.0f)(rng);
+  for (auto& v : hidden) v = std::uniform_real_distribution<float>(-1.0f, 1.0f)(rng);
+  for (int c = 0; c < k; ++c) unary[static_cast<size_t>(2 * rows + 3) * k + c] = 1.5f;                      // ties
+  for (int c = 0; c < k; ++c) unary[static_cast<size_t>(5 * rows + 2) * k + c] = 80.0f * (c % 2 ? 1.0f : -1.0f);  // past the cap
+  std::vector<int64_t> anchors(static_cast<size_t>(total_rows)), pos(static_cast<size_t>(total_rows));
+  for (int r = 0; r < total_rows; ++r) {
+    anchors[static_cast<size_t>(r)] = static_cast<int64_t>(rng() % vocab);
+    pos[static_cast<size_t>(r)] = 1000 + 300 * (r / rows) + r % rows;
+  }
+  const size_t n_out = static_cast<size_t>(max_slots) * steps;
+  DevBuf dp(pred.size() * 2), ds(succ.size() * 2), di(ids.size() * 4), du(unary.size() * 4), dh(hidden.size() * 4),
+      da(anchors.size() * 8), dpos(pos.size() * 8), dspec(sizeof(dgpp::SampleSpec) * max_slots),
+      dws(dgpp::dflash2_selector_ws_elems(max_slots, steps, k) * 4);
+  DevBuf dt[2] = {DevBuf(n_out * 4), DevBuf(n_out * 4)};
+  DevBuf dc[2] = {DevBuf(n_out * 4), DevBuf(n_out * 4)};
+  DevBuf dprop[2] = {DevBuf(n_out * sizeof(dgpp::DraftProposal)), DevBuf(n_out * sizeof(dgpp::DraftProposal))};
+  dp.upload(pred.data(), pred.size() * 2);
+  ds.upload(succ.data(), succ.size() * 2);
+  di.upload(ids.data(), ids.size() * 4);
+  du.upload(unary.data(), unary.size() * 4);
+  dh.upload(hidden.data(), hidden.size() * 4);
+  da.upload(anchors.data(), anchors.size() * 8);
+  dpos.upload(pos.data(), pos.size() * 8);
+  const auto* specs = static_cast<const dgpp::SampleSpec*>(dspec.p);
+  for (int mode = 0; mode < 3; ++mode) {  // 0: the argmax walk, 1: drawn, 2: drawn and truncated
+    std::vector<dgpp::SampleSpec> hs(static_cast<size_t>(max_slots));
+    for (int q = 0; q < max_slots; ++q) {
+      dgpp::SampleSpec& sp = hs[static_cast<size_t>(q)];
+      sp.temperature = mode == 0 ? 0.0f : 0.7f + 0.1f * static_cast<float>(q);
+      sp.seed = 1234567ull * static_cast<uint64_t>(q + 1);
+      if (mode == 2) {
+        sp.top_k = 5 + q;
+        sp.top_p = 0.9f;
+        sp.min_p = 0.02f;
+        sp.draft_temperature = 0.5f;
+      }
+    }
+    dspec.upload(hs.data(), hs.size() * sizeof(dgpp::SampleSpec));
+    const bool with_spec = mode > 0;
+    for (int cap = 0; cap < 3; ++cap) {  // none, the unary softcap, the score softcap
+      const float unary_cap = cap == 1 ? 30.0f : 0.0f, score_cap = cap == 2 ? 30.0f : 0.0f;
+      for (int n_slots : {1, 4, max_slots}) {
+        for (int w = 0; w < 2; ++w) {  // the same stale fill on both sides
+          DGPP_CUDA_OK(cudaMemsetAsync(dt[w].p, 0x7f, dt[w].bytes, s));
+          DGPP_CUDA_OK(cudaMemsetAsync(dc[w].p, 0x7f, dc[w].bytes, s));
+          DGPP_CUDA_OK(cudaMemsetAsync(dprop[w].p, 0x7f, dprop[w].bytes, s));
+        }
+        dgpp::Dflash2SelectorSlots all;
+        for (int q = 0; q < n_slots; ++q) {
+          const size_t ro = static_cast<size_t>(q) * rows, mo = ro + 1, oo = static_cast<size_t>(q) * steps;
+          dgpp::Dflash2SelectorSlot& sl = all.s[q];
+          sl.ids = ci32(di) + mo * k;
+          sl.unary = cf32(du) + mo * k;
+          sl.hidden = cf32(dh) + mo * rank;
+          sl.anchor = ci64(da) + ro;
+          sl.tokens = i32(dt[1]) + oo;
+          sl.pos = with_spec ? ci64(dpos) + ro : nullptr;
+          sl.spec = with_spec ? specs + q : nullptr;
+          sl.proposal = with_spec ? static_cast<dgpp::DraftProposal*>(dprop[1].p) + oo : nullptr;
+          sl.conf = f32(dc[1]) + oo;
+          dgpp::dflash2_selector_walk(sl.ids, sl.unary, sl.hidden, cb16(dp), cb16(ds), sl.anchor, i32(dt[0]) + oo, steps, k,
+                                      rank, s, sl.pos, sl.spec,
+                                      with_spec ? static_cast<dgpp::DraftProposal*>(dprop[0].p) + oo : nullptr, nullptr,
+                                      f32(dc[0]) + oo, unary_cap, score_cap, 0.25f, 0.9f);
+        }
+        require(dgpp::dflash2_selector_walk_slots_fits(steps, k, rank), "selector slots: the released shape is refused");
+        dgpp::dflash2_selector_walk_slots(all, n_slots, cb16(dp), cb16(ds), steps, k, rank, f32(dws), s, unary_cap,
+                                          score_cap, 0.25f, 0.9f);
+        DGPP_CUDA_OK(cudaStreamSynchronize(s));
+        const std::string tag = " (mode " + std::to_string(mode) + ", cap " + std::to_string(cap) + ", " +
+                                std::to_string(n_slots) + " slots)";
+        const auto same = [&](DevBuf* b, const char* what) {
+          std::vector<uint8_t> x(b[0].bytes), y(b[1].bytes);
+          b[0].download(x.data(), x.size());
+          b[1].download(y.data(), y.size());
+          require(x == y, std::string("selector slots: the ") + what + " differ from the one-slot walk's" + tag);
+        };
+        same(dt, "tokens");
+        same(dc, "confidences");
+        same(dprop, "proposals");
+      }
+    }
+  }
+}
+
+// A causal block's row r reads the block's rows 0..r: what the bidirectional
+// attention gives row r of a block that ends at it.
+DGPP_TEST(dflash_block_attention_causal_rows_read_no_later_row) {
+  cudaStream_t s = test_stream();
+  constexpr int rows = 7, dim = 128, heads = 4, kv = 2, slots = 64, p0 = 37;
+  const auto q = random_bf16_normal(751, rows * heads * dim, 1.f);
+  const auto k = random_bf16_normal(752, slots * kv * dim, 1.f);
+  const auto v = random_bf16_normal(753, slots * kv * dim, 1.f);
+  std::vector<int64_t> positions(rows);
+  for (int i = 0; i < rows; ++i) positions[i] = p0 + i;
+  const int32_t table = 0;
+  DevBuf dq(q.size() * 2), dk(k.size() * 2), dv(v.size() * 2), dp(rows * 8), dt(4);
+  DevBuf out(q.size() * 2), ref(q.size() * 2), parts(dgpp::dflash2_block_attn_partials_bytes(rows, heads));
+  dq.upload(q.data(), q.size() * 2); dk.upload(k.data(), k.size() * 2); dv.upload(v.data(), v.size() * 2);
+  dp.upload(positions.data(), rows * 8); dt.upload(&table, 4);
+  const float scale = 1.f / std::sqrt(float(dim));
+  dgpp::dflash2_block_attn_split(cb16(dq), heads * dim, cb16(dk), cb16(dv), ci32(dt), slots, 1, rows, 128, ci64(dp),
+                                 rows, heads, kv, dim, scale, f32(parts), b16(out), s, false, false, /*causal=*/true);
+  DGPP_CUDA_OK(cudaStreamSynchronize(s));
+  std::vector<uint16_t> got(q.size()), want(q.size());
+  out.download(got.data(), got.size() * 2);
+  float moved = 0.f;
+  for (int r = 0; r < rows; ++r) {
+    // The block of rows 0..r, bidirectional: its last row is the causal row r.
+    dgpp::dflash2_block_attn_split(cb16(dq), heads * dim, cb16(dk), cb16(dv), ci32(dt), slots, 1, r + 1, 128,
+                                   ci64(dp), r + 1, heads, kv, dim, scale, f32(parts), b16(ref), s);
+    DGPP_CUDA_OK(cudaStreamSynchronize(s));
+    ref.download(want.data(), want.size() * 2);
+    for (int i = 0; i < heads * dim; ++i) {
+      const size_t at = static_cast<size_t>(r) * heads * dim + i;
+      require(got[at] == want[at], "a causal row differs from the block that ends at it, row " + std::to_string(r));
+    }
+  }
+  // And the mask does something: the first row of the whole bidirectional
+  // block is another row.
+  dgpp::dflash2_block_attn_split(cb16(dq), heads * dim, cb16(dk), cb16(dv), ci32(dt), slots, 1, rows, 128, ci64(dp),
+                                 rows, heads, kv, dim, scale, f32(parts), b16(ref), s);
+  DGPP_CUDA_OK(cudaStreamSynchronize(s));
+  ref.download(want.data(), want.size() * 2);
+  for (int i = 0; i < heads * dim; ++i)
+    moved = std::max(moved, std::fabs(dgpp::bf16_bits_to_float(got[i]) - dgpp::bf16_bits_to_float(want[i])));
+  require(moved > 0.01f, "the causal block's first row equals the bidirectional block's");
+}
+
+// The split form stages a block's context keys once for all of its rows.
+// A row's walk is the per-row form's key for key, so the partials and the
+// outputs are that form's bit for bit: at a DSpark draft's shape (seven
+// causal rows, eight query heads a kv head), past the window where each
+// row's range starts a key later, where the rows' range counts differ, at
+// a block window, with padding rows, and with little or no context.
+DGPP_TEST(dflash_block_attention_shared_rows_equal_the_per_row_walk) {
+  cudaStream_t s = test_stream();
+  struct Case {
+    const char* name;
+    int block_rows, blocks, heads, kv;
+    int64_t window;
+    std::vector<int64_t> p0;  // a block's first position
+    int pad;                  // trailing padding rows of every block
+    bool fp32_p, block_window, causal;
+  };
+  const std::vector<Case> cases = {
+      {"a DSpark block inside its window", 7, 1, 16, 2, 32768, {5003}, 0, false, false, true},
+      {"past the window", 7, 1, 16, 2, 1000, {5003}, 0, false, false, true},
+      {"range counts that differ by row", 7, 1, 16, 2, 1026, {5003}, 0, false, false, true},
+      {"a block window, two blocks", 16, 2, 8, 2, 2048, {4100, 2900}, 0, true, true, false},
+      {"padding rows", 7, 2, 16, 2, 32768, {1500, 5200}, 3, false, false, true},
+      {"a padding block", 7, 2, 16, 2, 32768, {777, -1}, 0, false, false, true},
+      {"no context", 7, 1, 16, 2, 32768, {0}, 0, false, false, true},
+      {"five context keys", 7, 1, 16, 2, 32768, {5}, 0, false, false, true},
+      {"forty context keys, bidirectional", 8, 1, 4, 2, 24, {40}, 0, false, false, false},
+      {"one query head a kv head", 7, 1, 2, 2, 32768, {3000}, 0, false, false, true},
+  };
+  constexpr int dim = 128, block_tokens = 128, table_blocks = 44;  // 5,632 positions
+  const int64_t slots = static_cast<int64_t>(table_blocks) * block_tokens;
+  std::vector<int32_t> table(table_blocks);
+  for (int b = 0; b < table_blocks; ++b) table[b] = (b * 17 + 5) % table_blocks;  // a scrambled physical order
+  DevBuf dt(table.size() * 4);
+  dt.upload(table.data(), table.size() * 4);
+  int seed = 9100;
+  for (const Case& c : cases) {
+    const int rows = c.block_rows * c.blocks;
+    const auto q = random_bf16_normal(seed++, static_cast<int64_t>(rows) * c.heads * dim, 1.f);
+    const auto k = random_bf16_normal(seed++, slots * c.kv * dim, 1.f);
+    const auto v = random_bf16_normal(seed++, slots * c.kv * dim, 1.f);
+    std::vector<int64_t> pos(rows);
+    for (int b = 0; b < c.blocks; ++b)
+      for (int r = 0; r < c.block_rows; ++r)
+        pos[b * c.block_rows + r] = (c.p0[b] < 0 || r >= c.block_rows - c.pad) ? -1 : c.p0[b] + r;
+    const size_t part_bytes = dgpp::dflash2_block_attn_partials_bytes(rows, c.heads);
+    DevBuf dq(q.size() * 2), dk(k.size() * 2), dv(v.size() * 2), dp(rows * 8);
+    DevBuf out(q.size() * 2), ref(q.size() * 2), parts(part_bytes), ref_parts(part_bytes);
+    dq.upload(q.data(), q.size() * 2);
+    dk.upload(k.data(), k.size() * 2);
+    dv.upload(v.data(), v.size() * 2);
+    dp.upload(pos.data(), rows * 8);
+    DGPP_CUDA_OK(cudaMemsetAsync(parts.p, 0x5a, part_bytes, s));
+    DGPP_CUDA_OK(cudaMemsetAsync(ref_parts.p, 0xa5, part_bytes, s));
+    const float scale = 1.f / std::sqrt(float(dim));
+    dgpp::dflash2_block_attn_split(cb16(dq), c.heads * dim, cb16(dk), cb16(dv), ci32(dt), block_tokens, table_blocks,
+                                   c.block_rows, c.window, ci64(dp), rows, c.heads, c.kv, dim, scale, f32(parts),
+                                   b16(out), s, c.fp32_p, c.block_window, c.causal);
+    dgpp::dflash2_block_attn_split_by_row(cb16(dq), c.heads * dim, cb16(dk), cb16(dv), ci32(dt), block_tokens,
+                                          table_blocks, c.block_rows, c.window, ci64(dp), rows, c.heads, c.kv, dim,
+                                          scale, f32(ref_parts), b16(ref), s, c.fp32_p, c.block_window, c.causal);
+    DGPP_CUDA_OK(cudaStreamSynchronize(s));
+    std::vector<uint8_t> got_parts(part_bytes), want_parts(part_bytes);
+    parts.download(got_parts.data(), part_bytes);
+    ref_parts.download(want_parts.data(), part_bytes);
+    size_t part_diffs = 0;
+    for (size_t i = 0; i < part_bytes; i += 4) part_diffs += std::memcmp(&got_parts[i], &want_parts[i], 4) != 0;
+    require(part_diffs == 0, std::string(c.name) + ": " + std::to_string(part_diffs) + " of " +
+                                 std::to_string(part_bytes / 4) + " partial values differ from the per-row walk");
+    std::vector<uint16_t> got(q.size()), want(q.size());
+    out.download(got.data(), got.size() * 2);
+    ref.download(want.data(), want.size() * 2);
+    size_t diffs = 0, moved = 0;
+    for (size_t i = 0; i < got.size(); ++i) {
+      diffs += got[i] != want[i];
+      moved += got[i] != 0;
+    }
+    require(diffs == 0, std::string(c.name) + ": " + std::to_string(diffs) + " outputs differ from the per-row walk");
+    // Every case but an all-padding block attends something.
+    const bool any = std::any_of(pos.begin(), pos.end(), [](int64_t x) { return x >= 0; });
+    require(!any || moved > got.size() / 4, std::string(c.name) + ": the attention produced nothing");
+  }
+}
+
+// A causal block's rows are a decoder's rows: row r reads its window's keys
+// up to itself, the block's own rows among them once they are appended. The
+// decode attention's runs (sink_attn_partial_rows with union_runs, merged
+// by sink_attn_combine) take a DSpark draft's block through its keys on the
+// tensor cores, and the outputs are the block attention's to the rounding
+// of the probabilities against other running maxima: inside the window,
+// past it, with range counts that differ by row, with padding rows, with
+// no context and with a few keys.
+DGPP_TEST(dflash_causal_block_attention_is_the_decode_attention_over_its_rows) {
+  cudaStream_t s = test_stream();
+  struct Case {
+    const char* name;
+    int block_rows, heads, kv;
+    int64_t window, p0;
+    int pad;
+  };
+  const std::vector<Case> cases = {
+      {"a DSpark block inside its window", 7, 16, 2, 32768, 5003, 0},  {"past the window", 7, 16, 2, 1000, 5003, 0},
+      {"range counts that differ by row", 7, 16, 2, 1026, 5003, 0},    {"padding rows", 7, 16, 2, 32768, 1500, 3},
+      {"no context", 7, 16, 2, 32768, 0, 0},                           {"five context keys", 7, 16, 2, 32768, 5, 0},
+      {"one query head a kv head", 7, 2, 2, 32768, 3000, 0},           {"eight rows", 8, 16, 2, 4096, 4500, 0},
+  };
+  constexpr int dim = 128, block_tokens = 128, table_blocks = 44;
+  const int64_t slots = static_cast<int64_t>(table_blocks) * block_tokens;
+  std::vector<int32_t> table(table_blocks);
+  for (int b = 0; b < table_blocks; ++b) table[b] = (b * 17 + 5) % table_blocks;
+  DevBuf dt(table.size() * 4);
+  dt.upload(table.data(), table.size() * 4);
+  int seed = 9300;
+  long outputs = 0, same = 0;
+  double worst = 0;
+  for (const Case& c : cases) {
+    const int rows = c.block_rows;
+    const auto q = random_bf16_normal(seed++, static_cast<int64_t>(rows) * c.heads * dim, 1.f);
+    const auto k = random_bf16_normal(seed++, slots * c.kv * dim, 1.f);
+    const auto v = random_bf16_normal(seed++, slots * c.kv * dim, 1.f);
+    std::vector<int64_t> pos(rows);
+    for (int r = 0; r < rows; ++r) pos[r] = r >= rows - c.pad ? -1 : c.p0 + r;
+    const std::vector<int32_t> req(rows, 0);
+    const int ns = dgpp::sink_attn_rows_splits(c.kv, dgpp::dflash2_block_attn_splits());
+    const size_t part_bytes = dgpp::dflash2_block_attn_partials_bytes(rows, c.heads);
+    const size_t heads = static_cast<size_t>(rows) * ns * c.heads;
+    require(heads * 130 * 4 <= part_bytes, "the runs' partials fit the block attention's workspace");
+    DevBuf dq(q.size() * 2), dk(k.size() * 2), dv(v.size() * 2), dp(rows * 8), dr(rows * 4);
+    DevBuf out(q.size() * 2), ref(q.size() * 2), parts(part_bytes), ref_parts(part_bytes);
+    dq.upload(q.data(), q.size() * 2);
+    dk.upload(k.data(), k.size() * 2);
+    dv.upload(v.data(), v.size() * 2);
+    dp.upload(pos.data(), rows * 8);
+    dr.upload(req.data(), rows * 4);
+    const float scale = 1.f / std::sqrt(float(dim));
+    dgpp::dflash2_block_attn_split(cb16(dq), c.heads * dim, cb16(dk), cb16(dv), ci32(dt), block_tokens, table_blocks,
+                                   c.block_rows, c.window, ci64(dp), rows, c.heads, c.kv, dim, scale, f32(ref_parts),
+                                   b16(ref), s, /*fp32_p=*/false, /*block_window=*/false, /*block_causal=*/true);
+    dgpp::SinkAttnRowsArgs a;
+    a.q = cb16(dq);
+    a.q_stride = c.heads * dim;
+    a.k_cache = cb16(dk);
+    a.v_cache = cb16(dv);
+    a.union_runs = true;
+    a.req_ids = ci32(dr);
+    a.pos = ci64(dp);
+    a.rows = rows;
+    a.n_split = ns;
+    a.local_heads = c.heads;
+    a.kv_heads = c.kv;
+    a.block_tokens = block_tokens;
+    a.block_tables = ci32(dt);
+    a.blocks_per_request = table_blocks;
+    a.window = static_cast<int>(c.window);
+    a.scale = scale;
+    a.m_ws = f32(parts);
+    a.l_ws = f32(parts) + heads;
+    a.c_ws = f32(parts) + 2 * heads;
+    dgpp::sink_attn_partial_rows(dim, a, s);
+    dgpp::sink_attn_combine(a.m_ws, a.l_ws, a.c_ws, rows, ns, c.heads, b16(out), s);
+    DGPP_CUDA_OK(cudaStreamSynchronize(s));
+    std::vector<uint16_t> got(q.size()), want(q.size());
+    out.download(got.data(), got.size() * 2);
+    ref.download(want.data(), want.size() * 2);
+    const size_t ow = static_cast<size_t>(c.heads) * dim;
+    std::vector<float> gf(got.size()), wf(got.size());
+    double rms = 0;
+    for (size_t i = 0; i < got.size(); ++i) {
+      gf[i] = bf16_bits_to_float(got[i]);
+      wf[i] = bf16_bits_to_float(want[i]);
+      rms += static_cast<double>(wf[i]) * wf[i];
+      same += got[i] == want[i];
+    }
+    rms = std::sqrt(rms / static_cast<double>(got.size()));
+    for (int r = 0; r < rows; ++r) {
+      if (pos[r] < 0) {
+        for (size_t i = 0; i < ow; ++i)
+          require(got[r * ow + i] == 0 && want[r * ow + i] == 0, std::string(c.name) + ": a padding row's output is zero");
+        continue;
+      }
+      const Stats st = compare_abs_rel(gf.data() + r * ow, wf.data() + r * ow, static_cast<long>(ow), 2 * std::pow(2.0, -7.0),
+                                       0.005 * rms);
+      worst = std::max(worst, st.l2_rel);
+      require_bf16(std::string(c.name) + ", row " + std::to_string(r), st, 1e-2, 0.05);
+    }
+    outputs += static_cast<long>(got.size());
+  }
+  std::printf("[ .. ] a causal block through the decode attention's runs: %ld outputs, %.2f %% the block attention's bits, worst "
+              "row l2_rel %.3g\n",
+              outputs, 100.0 * static_cast<double>(same) / static_cast<double>(outputs), worst);
+}
 
 DGPP_TEST(dflash_block_attention_skips_context_ceiling_padding) {
   cudaStream_t s = test_stream();

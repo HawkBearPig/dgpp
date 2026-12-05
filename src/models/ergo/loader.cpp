@@ -1,0 +1,349 @@
+#include "models/ergo/loader.hpp"
+
+#include <algorithm>
+#include <cstring>
+#include <limits>
+#include <stdexcept>
+
+#include "common/cuda_check.hpp"
+#include "common/log.hpp"
+#include "loaders/exl3_build.hpp"
+
+namespace dgpp {
+namespace {
+
+// The replicated set (rank-invariant reads at world > 1): the norms, the
+// residual gates, the head norms, the router with its bias and the expert
+// norm scales. Everything else is a slice: the EXL3 matrices, the head's
+// vocabulary rows and the embedding's.
+bool is_replicated(const ErgoExpectedTensor& e) {
+  switch (e.cls) {
+    case ErgoWeightClass::FinalNorm:
+    case ErgoWeightClass::LayerNorm:
+    case ErgoWeightClass::ResidualGate:
+    case ErgoWeightClass::HeadNorm:
+    case ErgoWeightClass::Router:
+    case ErgoWeightClass::ExpertNorm:
+      return true;
+    case ErgoWeightClass::Embed:
+    case ErgoWeightClass::LmHead:
+    case ErgoWeightClass::Attention:
+    case ErgoWeightClass::DenseMlp:
+    case ErgoWeightClass::SharedExpert:
+    case ErgoWeightClass::RoutedExpert:
+      return false;
+  }
+  return false;
+}
+
+std::string& resident_image_dir_storage() {
+  static std::string dir;
+  return dir;
+}
+
+// The head's vocabulary rows of a rank: whole 128-blocks (the output
+// rotation), the remainder blocks on the lowest ranks.
+std::pair<int, int> lm_head_slice(const ErgoConfig& cfg, int rank, int world) {
+  int64_t begin = 0, count = 0;
+  exl3_block_split(cfg.vocab_size, world, rank, begin, count);
+  return {static_cast<int>(begin), static_cast<int>(count)};
+}
+
+// The embedding's rows of a rank: any split covers (a row gather).
+std::pair<int, int> embed_slice(const ErgoConfig& cfg, int rank, int world) {
+  const int64_t V = cfg.vocab_size;
+  const int64_t begin = V * rank / world, end = V * (rank + 1) / world;
+  return {static_cast<int>(begin), static_cast<int>(end - begin)};
+}
+
+// A sharded embedding row crosses the bus as three bf16 terms whose fp32
+// sum is the value (models/ergo/forward.hpp): exact for every finite fp32
+// whose low terms are not subnormal. The loader proves it on the rank's
+// rows instead of assuming it.
+bool three_bf16_terms_exact(float x) {
+  const float a = bf16_bits_to_float(float_to_bf16_bits(x));
+  const float r1 = x - a;
+  const float b = bf16_bits_to_float(float_to_bf16_bits(r1));
+  const float r2 = r1 - b;
+  const float c = bf16_bits_to_float(float_to_bf16_bits(r2));
+  const float sum = (a + b) + c;
+  return c == r2 && std::memcmp(&sum, &x, 4) == 0;
+}
+
+// The globals' build as the layer builders are written: one grant
+// sequence for the counting pass (the byte formula) and the copy.
+struct GlobalsBuild {
+  const std::vector<ErgoExpectedTensor>& table;
+  std::unordered_map<std::string, const ErgoExpectedTensor*> by_name;
+  const LoaderTensorMap* tensors;
+  LayerBump& bump;
+  bool copy;
+  uint64_t source_bytes = 0;
+  uint64_t verbatim_bytes = 0;
+  std::string who = "ergo loader";
+
+  GlobalsBuild(const std::vector<ErgoExpectedTensor>& table_, const LoaderTensorMap* tensors_, LayerBump& bump_,
+               bool copy_)
+      : table(table_), tensors(tensors_), bump(bump_), copy(copy_) {
+    for (const auto& e : table) by_name.emplace(e.name, &e);
+  }
+  [[noreturn]] void fail(const std::string& what) const { throw std::runtime_error(who + ": " + what); }
+  const ErgoExpectedTensor& expected(const std::string& name) const {
+    auto it = by_name.find(name);
+    if (it == by_name.end()) fail("'" + name + "' missing from the global table (builder bug)");
+    return *it->second;
+  }
+  const TensorInfo& source(const std::string& name) const {
+    auto it = tensors->find(name);
+    if (it == tensors->end() || !it->second) fail("global tensor not in checkpoint: " + name);
+    return *it->second;
+  }
+  void consumed(const TensorInfo&) const {}
+  void note_read(const ErgoExpectedTensor& e, size_t bytes) {
+    source_bytes += bytes;
+    if (is_replicated(e)) verbatim_bytes += bytes;
+  }
+  void check_range(const std::string& name, int64_t start, int64_t count, int64_t dim) const {
+    if (start < 0 || count < 0 || count > dim || start > dim - count) fail("slice of '" + name + "' out of bounds");
+  }
+
+  void build(const ErgoConfig& cfg, const ErgoLocalGeometry& geo, ErgoGlobalsResident& out) {
+    const size_t H = static_cast<size_t>(cfg.hidden_size);
+    {
+      const ErgoExpectedTensor& e = expected("tok_embeddings.weight");
+      const size_t bytes = static_cast<size_t>(geo.embed_vocab_count) * H * 4;
+      float* dst = static_cast<float*>(bump.alloc(bytes));
+      if (copy) {
+        const TensorInfo& t = source(e.name);
+        float* h = bump.host(dst);
+        std::memcpy(h, static_cast<const uint8_t*>(t.data) + static_cast<size_t>(geo.embed_vocab_begin) * H * 4, bytes);
+        if (geo.world > 1) {
+          const size_t n = static_cast<size_t>(geo.embed_vocab_count) * H;
+          for (size_t i = 0; i < n; ++i)
+            if (!three_bf16_terms_exact(h[i]))
+              fail("tok_embeddings.weight holds a value that three bf16 terms cannot carry exactly (row " +
+                   std::to_string(geo.embed_vocab_begin + static_cast<int64_t>(i / H)) +
+                   "): the sharded embedding's transport would round it");
+        }
+      }
+      note_read(e, bytes);
+      out.embed = dst;
+      out.embed_vocab_begin = geo.embed_vocab_begin;
+      out.embed_vocab_count = geo.embed_vocab_count;
+    }
+    {
+      const ErgoExpectedTensor& e = expected("norm.weight");
+      float* dst = static_cast<float*>(bump.alloc(e.nbytes()));
+      if (copy) std::memcpy(bump.host(dst), source(e.name).data, e.nbytes());
+      note_read(e, e.nbytes());
+      out.final_norm = dst;
+    }
+    out.lm_head = exl3_load_rows(*this, "output", geo.lm_vocab_begin, geo.lm_vocab_count);
+    out.lm_vocab_begin = geo.lm_vocab_begin;
+    out.lm_vocab_count = geo.lm_vocab_count;
+  }
+};
+
+}  // namespace
+
+// The per-class builders (loaders/weight_build.hpp's primitives and the
+// EXL3 slices of loaders/exl3_build.hpp).
+struct ErgoLoaderFamily::Builder : WeightBuilder<ErgoExpectedTensor> {
+  const ErgoConfig& cfg;
+  const ErgoLocalGeometry& geo;
+  ErgoLayerResident& out;
+
+  Builder(const ErgoConfig& cfg_, const ErgoLocalGeometry& geo_, const std::vector<ErgoExpectedTensor>& table_,
+          const std::unordered_map<std::string, const ErgoExpectedTensor*>& by_name_, LayerBump& bump_,
+          ErgoLayerResident& out_, const std::unordered_map<std::string, const TensorInfo*>& tensors_,
+          std::vector<DequantJob>& jobs_, std::vector<PackJob>& packs_, bool copy_)
+      : WeightBuilder<ErgoExpectedTensor>(table_, by_name_, bump_, tensors_, jobs_, packs_, copy_, geo_.rank,
+                                          geo_.world, "ergo loader"),
+        cfg(cfg_), geo(geo_), out(out_) {}
+
+  bool replicated(const ErgoExpectedTensor& e) const override { return is_replicated(e); }
+
+  // A residual gate's two multipliers from the checkpoint's weight.
+  ErgoGate load_gate(const std::string& name) {
+    const ErgoExpectedTensor& e = expected(name);
+    const size_t n = e.numel();
+    float* branch = static_cast<float*>(bump.alloc(n * 4));
+    float* residual = static_cast<float*>(bump.alloc(n * 4));
+    if (copy) {
+      const TensorInfo& t = source(name);
+      float* hb = bump.host(branch);
+      float* hr = bump.host(residual);
+      for (size_t i = 0; i < n; ++i) {
+        float w;
+        std::memcpy(&w, static_cast<const uint8_t*>(t.data) + i * 4, 4);
+        ergo_residual_gate(w, hb[i], hr[i]);
+      }
+      consumed(t);
+    }
+    note_read(e, n * 4);
+    return ErgoGate{branch, residual};
+  }
+
+  // The router: the checkpoint's kernel is [hidden, experts]; the router
+  // kernels read one expert's row [hidden] at a time.
+  const uint16_t* load_router(const std::string& name) {
+    const ErgoExpectedTensor& e = expected(name);
+    const size_t H = static_cast<size_t>(cfg.hidden_size), E = static_cast<size_t>(cfg.num_experts);
+    if (e.shape != std::vector<int64_t>{cfg.hidden_size, cfg.num_experts}) fail("'" + name + "' is not [hidden, experts]");
+    uint16_t* dst = static_cast<uint16_t*>(bump.alloc(E * H * 2));
+    if (copy) {
+      const TensorInfo& t = source(name);
+      const uint8_t* src = static_cast<const uint8_t*>(t.data);
+      uint16_t* h = bump.host(dst);
+      for (size_t k = 0; k < H; ++k)
+        for (size_t x = 0; x < E; ++x) std::memcpy(h + x * H + k, src + (k * E + x) * 2, 2);
+      consumed(t);
+    }
+    note_read(e, E * H * 2);
+    return dst;
+  }
+
+  void build_attention(const std::string& p, int layer) {
+    ErgoAttnResident& a = out.attn;
+    const int64_t D = cfg.head_dim, H = cfg.hidden_size;
+    a.sliding = cfg.is_sliding_layer(layer);
+    a.local_heads = geo.local_heads;
+    a.head_begin = geo.head_begin;
+    a.local_kv_heads = geo.local_kv_heads;
+    a.kv_head_begin = geo.kv_head_begin;
+    const int64_t q0 = static_cast<int64_t>(geo.head_begin) * D, qn = static_cast<int64_t>(geo.local_heads) * D;
+    const int64_t kn = static_cast<int64_t>(geo.local_kv_heads) * D;
+    const int64_t k0 = static_cast<int64_t>(cfg.num_attention_heads + geo.kv_head_begin) * D;
+    const int64_t v0 = static_cast<int64_t>(cfg.num_attention_heads + cfg.num_key_value_heads + geo.kv_head_begin) * D;
+    a.qkv = exl3_load_ranges(*this, p + "wqkv", {{q0, qn}, {k0, kn}, {v0, kn}}, {{0, H}});
+    a.o_proj = exl3_load_cols(*this, p + "wo", q0, qn);
+    a.q_norm = load_f32(p + "q_norm.weight");
+    a.k_norm = load_f32(p + "k_norm.weight");
+  }
+
+  void build_dense(const std::string& p) {
+    ErgoDenseResident& d = out.dense;
+    const int64_t I = geo.local_dense_inter, r = rank;
+    d.local_inter = I;
+    d.up = exl3_load_rows(*this, p + "up", r * I, I);
+    d.down = exl3_load_cols(*this, p + "down", r * I, I);
+  }
+
+  void build_moe(const std::string& p, int layer) {
+    ErgoMoeResident& m = out.moe_w;
+    const int64_t I = geo.local_inter, S = geo.local_shared_inter, r = rank;
+    m.router = load_router(p + "gate_kernel");
+    m.router_bias = load_f32(p + "router_bias");
+    m.expert_scale = load_f32(p + "expert_output_norm.scale");
+    m.shared_scale = load_f32(p + "shared_expert_output_norm.scale");
+    m.local_inter = I;
+    m.local_shared_inter = S;
+    m.shared_up = exl3_load_rows(*this, p + "shared_up_proj", r * S, S);
+    m.shared_down = exl3_load_cols(*this, p + "shared_down_proj", r * S, S);
+    m.up_bits = cfg.up_bits(layer);
+    m.down_bits = cfg.down_bits(layer);
+    m.shared_bits = cfg.dense_bits(layer);
+    const int E = cfg.num_experts;
+    m.experts.assign(static_cast<size_t>(E) * 2, Exl3Matrix{});
+    for (int e = 0; e < E; ++e) {
+      const std::string id = "." + std::to_string(e);
+      m.experts[static_cast<size_t>(e) * 2] = exl3_load_rows(*this, p + "up_proj" + id, r * I, I);
+      m.experts[static_cast<size_t>(e) * 2 + 1] = exl3_load_cols(*this, p + "down_proj" + id, r * I, I);
+    }
+  }
+
+  void build_layer(int layer) {
+    if (layer < 0 || layer >= cfg.num_hidden_layers) fail("layer index out of range: " + std::to_string(layer));
+    const std::string p = ergo_layer_prefix(layer);
+    out.layer = layer;
+    out.moe = cfg.is_moe_layer(layer);
+    out.sliding = cfg.is_sliding_layer(layer);
+    out.attention_norm = load_f32(p + "attention_norm.weight");
+    out.post_attention_norm = load_f32(p + "post_attention_norm.weight");
+    out.ffn_norm = load_f32(p + "ffn_norm.weight");
+    out.post_ffn_norm = load_f32(p + "post_ffn_norm.weight");
+    out.attention_gate = load_gate(p + "post_attention_residual.scale");
+    out.ffn_gate = load_gate(p + "post_ffn_residual.scale");
+    build_attention(p + "attention.", layer);
+    if (out.moe)
+      build_moe(p + "feed_forward.", layer);
+    else
+      build_dense(p + "feed_forward.");
+  }
+};
+
+// ---------------------------------------------------------------------------
+
+ErgoLocalGeometry ErgoLocalGeometry::from_config(const ErgoConfig& cfg, int rank, int world, ErgoHeadSharding head) {
+  if (world < 1 || rank < 0 || rank >= world) throw std::invalid_argument("ergo loader: rank/world out of range");
+  if (world > 1) ergo_tp_validate_geometry(cfg, rank, world);
+  ErgoLocalGeometry g;
+  g.world = world;
+  g.rank = rank;
+  g.local_heads = cfg.num_attention_heads / world;
+  g.head_begin = g.local_heads * rank;
+  g.local_kv_heads = cfg.num_key_value_heads / world;
+  g.kv_head_begin = g.local_kv_heads * rank;
+  g.local_inter = cfg.moe_intermediate_size / world;
+  g.local_shared_inter = cfg.shared_intermediate_size / world;
+  g.local_dense_inter = cfg.first_dense_intermediate_size / world;
+  if (head == ErgoHeadSharding::VocabSharded) {
+    std::tie(g.lm_vocab_begin, g.lm_vocab_count) = lm_head_slice(cfg, rank, world);
+    std::tie(g.embed_vocab_begin, g.embed_vocab_count) = embed_slice(cfg, rank, world);
+  } else {
+    g.lm_vocab_begin = g.embed_vocab_begin = 0;
+    g.lm_vocab_count = g.embed_vocab_count = cfg.vocab_size;
+  }
+  return g;
+}
+
+// ---- the family hooks (loaders/resident_stream.hpp) -------------------------
+
+void ErgoLoaderFamily::validate_binding(const ErgoConfig& cfg, const PresentMap& present) {
+  const ErgoBindReport rep = ergo_validate_binding(cfg, present);
+  if (rep.ok()) return;
+  std::string msg = "ergo loader: checkpoint binding failed: ";
+  for (size_t i = 0; i < rep.errors.size() && i < 8; ++i) {
+    if (i) msg += "; ";
+    msg += rep.errors[i];
+  }
+  throw std::runtime_error(msg);
+}
+
+bool ErgoLoaderFamily::digest_included(const ErgoExpectedTensor& e) { return is_replicated(e); }
+
+size_t ErgoLoaderFamily::globals_bytes(const ErgoConfig& cfg, int rank, int world, LoaderHeadSharding head) {
+  const std::vector<ErgoExpectedTensor> table = ergo_expected_global_tensors(cfg);
+  LayerBump bump;
+  bump.counting = true;
+  bump.capacity = std::numeric_limits<size_t>::max() / 2;
+  GlobalsBuild build(table, nullptr, bump, /*copy=*/false);
+  ErgoGlobalsResident out;
+  build.build(cfg, ErgoLocalGeometry::from_config(cfg, rank, world, head), out);
+  return bump.cursor;
+}
+
+void ErgoLoaderFamily::build_globals(const ErgoConfig& cfg, const ErgoLocalGeometry& geo, const LoaderTensorMap& tensors,
+                                     LayerBump& bump, ErgoGlobalsResident& out, uint64_t& source_bytes,
+                                     uint64_t& verbatim_bytes, LoaderHeadSharding) {
+  const std::vector<ErgoExpectedTensor> table = ergo_expected_global_tensors(cfg);
+  GlobalsBuild build(table, &tensors, bump, /*copy=*/true);
+  build.build(cfg, geo, out);
+  source_bytes += build.source_bytes;
+  verbatim_bytes += build.verbatim_bytes;
+}
+
+template class ResidentLayerStream<ErgoLoaderFamily>;
+
+// ---------------------------------------------------------------------------
+
+ErgoLayerStream::ErgoLayerStream(const ErgoConfig& cfg, const std::string& checkpoint_dir, int rank, int world,
+                                 ErgoResidency residency, ErgoHeadSharding head)
+    : ResidentLayerStream<ErgoLoaderFamily>(cfg, checkpoint_dir, rank, world, residency, head, /*resident_mtp=*/false) {
+  open_resident_image();
+}
+
+void ErgoLayerStream::set_resident_image_dir(const std::string& dir) { resident_image_dir_storage() = dir; }
+const std::string& ErgoLayerStream::resident_image_dir() { return resident_image_dir_storage(); }
+
+}  // namespace dgpp

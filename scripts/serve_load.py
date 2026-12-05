@@ -19,6 +19,7 @@ import argparse
 import hashlib
 import http.client
 import json
+import math
 import os
 import sys
 import threading
@@ -187,14 +188,17 @@ def served_model(host, port):
     return ids[0]
 
 
-def stream_one(host, port, model, prompt, max_tokens, think, out, temperature=0, on_update=None):
+def stream_one(host, port, model, prompt, max_tokens, think, out, temperature=0, on_update=None, *,
+               capture_request=False):
     try:
-        _stream_one(host, port, model, prompt, max_tokens, think, out, temperature, on_update)
+        _stream_one(host, port, model, prompt, max_tokens, think, out, temperature, on_update,
+                    capture_request=capture_request)
     except Exception as error:
         out["error"] = str(error)
 
 
-def _stream_one(host, port, model, prompt, max_tokens, think, out, temperature, on_update=None):
+def _stream_one(host, port, model, prompt, max_tokens, think, out, temperature, on_update=None, *,
+                capture_request=False):
     body = {
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
@@ -205,6 +209,8 @@ def _stream_one(host, port, model, prompt, max_tokens, think, out, temperature, 
     }
     if not think:
         body["chat_template_kwargs"] = {"enable_thinking": False}
+    out["thinking"] = "server_default" if think else False
+    out["thinking_switch_unsupported"] = False
     conn = http.client.HTTPConnection(host, port, timeout=900)
     t0 = time.perf_counter()
     try:
@@ -212,7 +218,13 @@ def _stream_one(host, port, model, prompt, max_tokens, think, out, temperature, 
                      headers={"Content-Type": "application/json"})
         resp = conn.getresponse()
         if resp.status == 400 and not think:
-            # The template has no thinking knob: plain.
+            # A missing switch may mean adaptive or always-on reasoning.
+            # Retry only this named rejection and report the effective mode.
+            error = resp.read(2048)
+            if b"enable_thinking" not in error:
+                raise RuntimeError(f"HTTP 400: {error!r}")
+            out["thinking"] = "server_default"
+            out["thinking_switch_unsupported"] = True
             conn.close()
             body.pop("chat_template_kwargs", None)
             conn = http.client.HTTPConnection(host, port, timeout=900)
@@ -220,6 +232,8 @@ def _stream_one(host, port, model, prompt, max_tokens, think, out, temperature, 
             conn.request("POST", "/v1/chat/completions", body=json.dumps(body),
                          headers={"Content-Type": "application/json"})
             resp = conn.getresponse()
+        if capture_request:
+            out["request"] = body
         out.update(read_completion(resp, on_update=on_update))
     finally:
         conn.close()
@@ -276,27 +290,39 @@ def main(*, phase_runner=None, settle=None):
     ap.add_argument("--max-tokens", type=int, default=320)
     ap.add_argument("--repeat", type=int, default=1, help="repeat each phase with identical prompts; report medians")
     ap.add_argument("--json-out", help="write raw requests and explicitly scoped rates for regression comparisons")
-    ap.add_argument("--think", action="store_true", help="leave the template's thinking on")
+    ap.add_argument("--think", action="store_true", help="use the server's default reasoning mode")
     ap.add_argument("--warm", type=int, default=1, help="warm requests before the phases")
     ap.add_argument("--isolation", type=int, default=0, metavar="C",
-                    help="the transcript-isolation check: prompt 0 alone, then beside C-1 others; its text must match")
+                    help="compare prompt 0 alone and beside C-1 others (C=2..16). "
+                         "Text and token count must match. C=0 or 1 skips the check")
     ap.add_argument("--classes", default=None, metavar="LIST",
                     help="run the sweep once per class (prose,code,json,math,chat), each phase drawing "
                          "its prompts from that class alone; 'all' runs every class")
     ap.add_argument("--temperature", type=float, default=0.0,
                     help="0 (default) is greedy; a positive value samples, for the pace at the card's defaults")
     args = ap.parse_args()
+    if not math.isfinite(args.temperature):
+        ap.error("--temperature must be finite")
     cs = [int(x) for x in args.concurrency.split(",")]
     if (args.repeat < 1 or args.max_tokens < 1 or args.warm < 0 or not 0 <= args.isolation <= 16
             or any(c < 1 or c > 16 for c in cs)):
         ap.error("repeat/max-tokens must be positive; concurrency in [1, 16]; isolation in [0, 16]; warm >= 0")
     reports = []
+    isolation = None
     def save():
         if args.json_out:
+            requests = [r for phase in reports for r in phase["requests"]]
+            modes = {r.get("thinking", "server_default" if args.think else False) for r in requests}
+            effective = next(iter(modes)) if len(modes) == 1 else "mixed" if modes else "server_default" if args.think else False
+            report = {"schema_version": 1, "model": model, "max_tokens": args.max_tokens,
+                      "temperature": args.temperature, "thinking": effective,
+                      "thinking_requested": "server_default" if args.think else False,
+                      "thinking_switch_unsupported": any(r.get("thinking_switch_unsupported", False) for r in requests),
+                      "phases": reports}
+            if isolation is not None:
+                report["isolation"] = isolation
             with open(args.json_out, "w") as output:
-                json.dump({"schema_version": 1, "model": model, "max_tokens": args.max_tokens,
-                           "temperature": args.temperature, "thinking": args.think,
-                           "phases": reports}, output, indent=2, allow_nan=False)
+                json.dump(report, output, indent=2, allow_nan=False)
     if args.classes:
         check_corpus()
     model = served_model(args.host, args.port)
@@ -313,7 +339,8 @@ def main(*, phase_runner=None, settle=None):
         print(f"warm {w}: status {o['status']} tokens {o['tokens']}")
     if args.isolation > 1:
         alone = {}
-        stream_one(args.host, args.port, model, PROMPTS[0], args.max_tokens, args.think, alone)
+        stream_one(args.host, args.port, model, PROMPTS[0], args.max_tokens, args.think, alone,
+                   capture_request=True)
         if alone.get("error"):
             raise RuntimeError(alone["error"])
         if settle is not None:
@@ -321,23 +348,45 @@ def main(*, phase_runner=None, settle=None):
         outs = [dict() for _ in range(args.isolation)]
         threads = [threading.Thread(target=stream_one,
                                     args=(args.host, args.port, model, PROMPTS[i % len(PROMPTS)], args.max_tokens,
-                                          args.think, outs[i]))
+                                          args.think, outs[i]), kwargs={"capture_request": True})
                    for i in range(args.isolation)]
         for th in threads: th.start()
         for th in threads: th.join()
         for out in outs:
             if out.get("error"):
                 raise RuntimeError(out["error"])
+        a, b = alone["text"], outs[0]["text"]
+        text_match = a == b
+        token_count_match = alone["tokens"] == outs[0]["tokens"]
+        same = text_match and token_count_match
+        first_difference = None
+        if not text_match:
+            first_difference = next((i for i, (left, right) in enumerate(zip(a, b)) if left != right),
+                                    min(len(a), len(b)))
+        isolation = {"concurrency": args.isolation, "matched": same,
+                     "text_match": text_match, "token_count_match": token_count_match,
+                     "first_difference_char": first_difference,
+                     "alone": alone, "batched": outs}
+        # Keep diagnostic requests separate from measured throughput phases.
+        # Persist before the failure exits, and retain this section on later saves.
+        save()
         if settle is not None:
-            settle(args.host, args.port, outs)
-        same = alone["text"] == outs[0]["text"] and alone["tokens"] == outs[0]["tokens"]
+            try:
+                settle(args.host, args.port, outs)
+            except Exception as error:
+                isolation["counter_reconciliation_error"] = str(error)
+                save()
+                raise
         print(f"== isolation: prompt 0 alone ({alone['tokens']} tokens) vs beside {args.isolation - 1} others "
               f"({outs[0]['tokens']} tokens): {'IDENTICAL' if same else 'DIFFERENT'}")
         if not same:
-            a, b = alone["text"], outs[0]["text"]
-            k = 0
-            while k < len(a) and k < len(b) and a[k] == b[k]: k += 1
-            print(f"   first difference at char {k}: alone {a[k:k+60]!r} | batched {b[k:k+60]!r}")
+            if first_difference is not None:
+                k = first_difference
+                detail = f"   first difference at char {k}: alone {a[k:k+60]!r} | batched {b[k:k+60]!r}"
+                encoding = sys.stdout.encoding or "utf-8"
+                print(detail.encode(encoding, errors="backslashreplace").decode(encoding))
+            if not token_count_match:
+                print(f"   completion token counts differ: alone {alone['tokens']} | batched {outs[0]['tokens']}")
             raise SystemExit("transcript isolation failed")
     draw = "greedy" if args.temperature == 0 else f"sampled T={args.temperature}"
     if args.classes:

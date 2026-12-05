@@ -130,12 +130,15 @@ void device_pick_verdict(const uint16_t* table, int rows, int world, int rank,
 // Inactive verdicts have rows/accepted == 0 and next == -1. All verdicts
 // carry the same aggregate digest, so the one transport digest chain still
 // covers the complete physical pass.
+// `spans` (device, read when the kernel runs): a ragged batch, request q's
+// rows at [spans[2 q], spans[2 q] + spans[2 q + 1]), at most rows_per_request
+// of them, and `rows` their sum. positions is then indexed by row.
 void device_pick_verdict_batched(
     const uint16_t* table, int rows, int world, int rank, const int64_t* fed,
     const int64_t* positions, int requests, int rows_per_request,
     int position_stride, PickVerdict* verdicts,
     PickVerdict* device_verdicts, uint64_t* carry_digest,
-    cudaStream_t stream);
+    cudaStream_t stream, const int32_t* spans = nullptr);
 
 // The host mirror of the kernels' digest (the tests' oracle).
 uint64_t device_pick_digest(int rows, int accepted, const int32_t* winners);

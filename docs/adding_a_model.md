@@ -37,7 +37,7 @@ benchmark targets for most models are TP=2 and TP=4.
   `-Werror=switch`, so an unhandled class fails every CI build, not just this
   family's.
 - The resident image goes through the family's
-  `set_resident_image_dir(GlmLayerStream::resident_image_dir())` in the serve
+  `set_resident_image_dir(dgpp::resident_image_dir())` in the serve
   wiring (§7) so `paths.resident_cache` applies, like every other family.
   Never write the image into the HF snapshot directory: on `setup.py`-managed
   nodes that directory is read-only, and a 20–30 GiB image lands inside the

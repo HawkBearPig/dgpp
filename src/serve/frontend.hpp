@@ -21,6 +21,7 @@
 #include "text/chat_template.hpp"
 #include "text/dsv41_prompt.hpp"
 #include "text/dsv4_prompt.hpp"
+#include "text/ergo_prompt.hpp"
 #include "text/tokenizer.hpp"
 #include "text/tool_parser.hpp"
 #include "serve/generation_service.hpp"
@@ -55,12 +56,22 @@ class TextFrontend : public ModelFrontend {
   bool template_reads(std::string_view name) const override { return tpl_->reads(name); }
 
   ReasoningSettings reasoning_settings(std::string_view effort) const override {
+    // Inkling 2's template takes every effort name itself, "none" included
+    // (a thinking effort level of 0, which lowers the reasoning without
+    // switching it off). It reads no thinking switch.
+    if (markers_.tool_format() == dgpp::text::ToolFormat::kInkling) {
+      ReasoningSettings inkling;
+      if (tpl_->reads("reasoning_effort")) inkling.effort = std::string(effort);
+      return inkling;
+    }
     auto out = ModelFrontend::reasoning_settings(effort);
     if (!out.effort) return out;
     // The checkpoint contracts differ: Qwen exposes low/medium/xhigh;
     // GLM's effort-aware template exposes low/high/max. Never pass an
     // unrecognised value through GLM's silent fallback to max.
-    if (markers_.tool_format() == dgpp::text::ToolFormat::kQwenXml) {
+    if (markers_.minimax_namespace.available()) {
+      out.effort = effort == "minimal" ? "low" : effort == "xhigh" ? "max" : std::string(effort);
+    } else if (markers_.tool_format() == dgpp::text::ToolFormat::kQwenXml) {
       out.effort = effort == "minimal" ? "low" :
                    (effort == "high" || effort == "max") ? "xhigh" : std::string(effort);
     } else if (markers_.tool_format() == dgpp::text::ToolFormat::kGlmMarkers) {
@@ -85,6 +96,11 @@ class TextFrontend : public ModelFrontend {
     std::vector<int64_t> ids;
     for (const dgpp::text::ChatMarker& m : markers_.role_markers) ids.push_back(m.id);
     return ids;
+  }
+  // Inkling 2's template writes no generation prompt: the model opens its
+  // turn with "<|message_model|>" itself.
+  int64_t self_opened_turn_marker() const override {
+    return markers_.tool_format() == dgpp::text::ToolFormat::kInkling ? markers_.message_model.id : -1;
   }
 
  private:
@@ -159,6 +175,44 @@ class Dsv4Frontend : public ModelFrontend {
 
  private:
   const dgpp::text::Tokenizer* tok_;
+  dgpp::text::ChatMarkers markers_;
+};
+
+// The Amazon Ergo frontend: text/ergo_prompt builds the chat format the
+// checkpoint's template writes, as control-token ids around text that is
+// encoded as message text (it never becomes a control token). The reply's
+// markers are the control tokens the format names: <ctrl1> and <ctrl2> around
+// the reasoning, <ctrl3> and <ctrl4> around a call's JSON object, with
+// <ctrl100> ending the turn as a stop id of the generation config.
+class ErgoFrontend : public ModelFrontend {
+ public:
+  explicit ErgoFrontend(const dgpp::text::Tokenizer* tok) : tok_(tok) {
+    if (tok_ == nullptr) throw std::invalid_argument("ErgoFrontend: the tokenizer must be loaded");
+    controls_ = dgpp::text::ErgoPrompt::controls(*tok_);
+    markers_ = dgpp::text::ErgoPrompt::markers(*tok_);
+  }
+  // Text a client sent (a completion prompt, a stop string): message text.
+  std::vector<int64_t> encode_text(std::string_view text) const override { return tok_->encode_content(text); }
+  std::string decode_ids(const std::vector<int64_t>& ids) const override {
+    return tok_->decode(ids, /*skip_special_tokens=*/true);
+  }
+  bool template_reads(std::string_view name) const override { return dgpp::text::ErgoPrompt::reads(name); }
+  std::string render_chat(const minijson::Value& globals) const override {
+    return dgpp::text::ErgoPrompt::render(globals);
+  }
+  ChatInput prepare_chat(const minijson::Value& globals) const override {
+    return {dgpp::text::ErgoPrompt::encode(*tok_, controls_, globals), {}};
+  }
+  dgpp::text::ChatMarkers markers() const override { return markers_; }
+  std::vector<int64_t> boundary_token_ids() const override {
+    std::vector<int64_t> ids;
+    for (const dgpp::text::ChatMarker& m : markers_.role_markers) ids.push_back(m.id);
+    return ids;
+  }
+
+ private:
+  const dgpp::text::Tokenizer* tok_;
+  dgpp::text::ErgoPrompt::Controls controls_;
   dgpp::text::ChatMarkers markers_;
 };
 

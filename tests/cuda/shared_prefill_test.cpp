@@ -14,20 +14,23 @@
 #include "engine/graph_engine.hpp"
 #include "serve/prefill_policy.hpp"
 #endif
-#include "glm4_fixture.hpp"
-#include "dsv4_fixture.hpp"
 #include "dsv41_fixture.hpp"
-#include "models/dsv41/model.hpp"
-#include "qwen35_fixture.hpp"
-#include "models/dsv4/model.hpp"
-#include "models/qwen/model35.hpp"
+#include "dsv4_fixture.hpp"
+#include "glm4_fixture.hpp"
 #include "glm_dsa_fixture.hpp"
+#include "inkling2_fixture.hpp"
 #include "mimo_fixture.hpp"
-#include "models/glm4/forward.hpp"
+#include "models/dsv4/model.hpp"
+#include "models/dsv41/model.hpp"
 #include "models/glm/forward.hpp"
 #include "models/glm/route_audit.hpp"
+#include "models/glm4/forward.hpp"
 #include "models/glm_dsa/model.hpp"
+#include "models/inkling2/forward.hpp"
 #include "models/mimo/forward.hpp"
+#include "models/minimax/forward.hpp"
+#include "models/qwen/model35.hpp"
+#include "qwen35_fixture.hpp"
 
 using namespace dgpp;
 GlmTextConfig glm_tp_test_config();
@@ -154,64 +157,76 @@ template <class Model> void check_graph(Model& model, Model& reference, int voca
   DGPP_CUDA_OK(cudaFreeHost(scratch));
 }
 #endif
-template <class Model, class Factory> void check(Factory make, int vocab, int alignment = 1, bool compact_supported = true, bool bounded = false) {
+template <class Model, class Factory>
+void check(Factory make, int vocab, int alignment = 1, bool compact_supported = true,
+           bool bounded = false, bool mtp_supported = true) {
   const int unit = std::max(8, alignment), reserve = 768;
   const auto a = tokens(std::max(77, 2 * alignment + 13), vocab, 3);
   const auto changed = tokens(a.size(), vocab, 9), b = tokens(std::max(53, alignment + 5), vocab, 5);
   for (bool mtp : {false, true}) for (bool compact : {false, true}) {
-    if (compact && !compact_supported) continue;
-    auto model = make(mtp, compact);
-    auto reference = make(mtp, compact);
-    // Same shape and same second request, a different first request. The
-    // second request's target AND draft must be independent of its neighbor.
-    const auto first = model->session_prefill_group({0, 1}, {&a, &b});
-    typename Model::Outputs draft;
-    if (mtp) draft = model->session_draft(1, {7});
-    model->session_close(0); model->session_close(1);
-    const auto second = model->session_prefill_group({0, 1}, {&changed, &b});
-    exact(first[1], second[1], "grouped target reads another request");
-    if (mtp) exact(draft, model->session_draft(1, {7}), "grouped draft reads another request");
-    model->session_close(0); model->session_close(1);
+      if (mtp && !mtp_supported) continue;
+      if (compact && !compact_supported) continue;
+      auto model = make(mtp, compact);
+      auto reference = make(mtp, compact);
+      // Same shape and same second request, a different first request. The
+      // second request's target AND draft must be independent of its neighbor.
+      const auto first = model->session_prefill_group({0, 1}, {&a, &b});
+      typename Model::Outputs draft;
+      if (mtp) draft = model->session_draft(1, {7});
+      model->session_close(0);
+      model->session_close(1);
+      const auto second = model->session_prefill_group({0, 1}, {&changed, &b});
+      exact(first[1], second[1], "grouped target reads another request");
+      if (mtp) exact(draft, model->session_draft(1, {7}), "grouped draft reads another request");
+      model->session_close(0);
+      model->session_close(1);
 
-    // A yielded prefill uses identical cuts to its uninterrupted oracle.
-    std::vector<int64_t> cuts;
-    for (int cut = unit; cut < int(a.size()); cut += unit) cuts.push_back(cut);
-    const auto expected = reference->session_prefill(0, a, cuts);
-    (void)model->session_prefill(1, b);
-    auto cursor = model->session_prefill_begin(0, a, reserve, unit);
-    while (!model->session_prefill_advance(cursor)) (void)model->session_step(1, 11);
-    exact(cursor.output, expected, "interleaved prefill target differs at identical cuts");
-    if (mtp) exact(model->session_draft(0, {7}), reference->session_draft(0, {7}),
-                   "interleaved prefill draft differs at identical cuts");
-    model->session_close(0); model->session_close(1); reference->session_close(0);
+      // A yielded prefill uses identical cuts to its uninterrupted oracle.
+      std::vector<int64_t> cuts;
+      for (int cut = unit; cut < int(a.size()); cut += unit) cuts.push_back(cut);
+      const auto expected = reference->session_prefill(0, a, cuts);
+      (void)model->session_prefill(1, b);
+      auto cursor = model->session_prefill_begin(0, a, reserve, unit);
+      while (!model->session_prefill_advance(cursor)) (void)model->session_step(1, 11);
+      exact(cursor.output, expected, "interleaved prefill target differs at identical cuts");
+      if (mtp)
+        exact(model->session_draft(0, {7}), reference->session_draft(0, {7}),
+              "interleaved prefill draft differs at identical cuts");
+      model->session_close(0);
+      model->session_close(1);
+      reference->session_close(0);
 
-    // Each reader chunk shares one walk with a four-row speculative prefix.
-    // Accept different prefix lengths and compare the next forced decode.
-    (void)model->session_prefill(1, b); (void)reference->session_prefill(1, b);
-    cursor = model->session_prefill_begin(0, a, reserve, 2 * unit);
-    auto oracle = reference->session_prefill_begin(0, a, reserve, unit);
-    oracle.relative_budget = true;  // follow the mixed walk's actual cuts
-    int iteration = 0;
-    while (cursor.next < cursor.end) {
-      const bool full_reader_chunk_fits = iteration == 0 &&
-          model->max_tokens() >= 2 * unit + 4 && cursor.span_end() >= 2 * unit;
-      const auto outputs = model->session_prefill_verify(cursor, 2 * unit, {1}, {{7, 8, 9, 10}});
-      if (full_reader_chunk_fits) {
-        std::printf("mixed reader budget: advanced=%ld expected=%d alignment=%d\n",
-                    cursor.next, 2 * unit, alignment);
-        require(cursor.next == 2 * unit,
-                "decoder rows consume the reader budget despite spare physical capacity");
+      // Each reader chunk shares one walk with a four-row speculative prefix.
+      // Accept different prefix lengths and compare the next forced decode.
+      (void)model->session_prefill(1, b);
+      (void)reference->session_prefill(1, b);
+      cursor = model->session_prefill_begin(0, a, reserve, 2 * unit);
+      auto oracle = reference->session_prefill_begin(0, a, reserve, unit);
+      oracle.relative_budget = true;  // follow the mixed walk's actual cuts
+      int iteration = 0;
+      while (cursor.next < cursor.end) {
+        const bool full_reader_chunk_fits =
+            iteration == 0 && model->max_tokens() >= 2 * unit + 4 && cursor.span_end() >= 2 * unit;
+        const auto outputs = model->session_prefill_verify(cursor, 2 * unit, {1}, {{7, 8, 9, 10}});
+        if (full_reader_chunk_fits) {
+          std::printf("mixed reader budget: advanced=%ld expected=%d alignment=%d\n", cursor.next,
+                      2 * unit, alignment);
+          require(cursor.next == 2 * unit,
+                  "decoder rows consume the reader budget despite spare physical capacity");
+        }
+        (void)reference->session_prefill_advance(
+            oracle, (cursor.next - oracle.next + alignment - 1) / alignment * alignment);
+        const auto verification = reference->session_verify(1, {7, 8, 9, 10});
+        require(cursor.next == oracle.next, "shared physical row budget");
+        if (!bounded || cursor.next == cursor.end)
+          close(cursor.output, oracle.output, "mixed reader");
+        close(outputs[0], verification, "mixed verifier");
+        const int accepted = 1 + iteration++ % 4;
+        model->session_rollback(1, accepted, 4);
+        reference->session_rollback(1, accepted, 4);
+        close(model->session_step(1, 13), reference->session_step(1, 13),
+              "mixed rollback continuation");
       }
-      (void)reference->session_prefill_advance(oracle,
-          (cursor.next - oracle.next + alignment - 1) / alignment * alignment);
-      const auto verification = reference->session_verify(1, {7, 8, 9, 10});
-      require(cursor.next == oracle.next, "shared physical row budget");
-      if (!bounded || cursor.next == cursor.end) close(cursor.output, oracle.output, "mixed reader");
-      close(outputs[0], verification, "mixed verifier");
-      const int accepted = 1 + iteration++ % 4;
-      model->session_rollback(1, accepted, 4); reference->session_rollback(1, accepted, 4);
-      close(model->session_step(1, 13), reference->session_step(1, 13), "mixed rollback continuation");
-    }
     if (mtp) close(model->session_draft(0, {7}), reference->session_draft(0, {7}), "mixed draft history");
     model->session_close(0); model->session_close(1);
     reference->session_close(0); reference->session_close(1);
@@ -489,6 +504,141 @@ DGPP_TEST(shared_prefill_mimo) {
     return std::make_unique<MimoModel>(cfg, dir, 256, 2048, MimoResidency::Resident,
                                       nullptr, 0, 1, 4, mtp, 16, LatentFormat::kBf16, compact);
   }, cfg.vocab_size);
+}
+DGPP_TEST(shared_prefill_minimax) {
+  const std::string dir = "minimax_fixture";
+  const auto cfg = MinimaxConfig::from_json_file(dir + "/config.json");
+  check<MinimaxModel>(
+      [&](bool mtp, bool) {
+        return std::make_unique<MinimaxModel>(cfg, dir, 512, 4096, LoaderResidency::Resident,
+                                              nullptr, 0, 1, 4, mtp, 32);
+      },
+      cfg.vocab_size, 1, true, false, false);
+}
+// Inkling 2 keeps three positions of convolution input per visit and stream
+// in per-request rings: a yielded prefill and a neighbour's decode steps must
+// leave them alone. Once per expert activation recipe.
+DGPP_TEST(shared_prefill_inkling2) {
+  const std::string dir = "shared_inkling2_fixture";
+  ink2fx::write_fixture(dir);
+  const auto cfg = ink2fx::with_test_loop(ink2fx::tiny_config());
+  for (const bool native : {false, true})
+    check<Inkling2Model>(
+        [&](bool mtp, bool compact) {
+          return std::make_unique<Inkling2Model>(cfg, dir, 256, 2048, LoaderResidency::Resident, nullptr, 0, 1, 4, mtp,
+                                                 16, LatentFormat::kBf16, compact, native);
+        },
+        cfg.vocab_size, 1, true, false, false);
+}
+// Inkling 2's readers share the routed experts' launches whatever their sizes
+// and keep the projection forms of their own row counts while they are short.
+// So a prompt of up to 128 tokens read in beside others is the prompt read in
+// alone, bit for bit, at its first logits and through the decode steps that
+// read the state it left: short prompts together, and short ones beside a
+// long one. Two prompts past 128 tokens share their projections' launches as
+// well, whose reductions follow the launch's row count (a chunk's shape, as
+// for one prompt read in larger or smaller chunks): there the walk owes
+// isolation, each prompt's result standing whatever its neighbour holds, and
+// a short prompt beside them is still the prompt alone.
+DGPP_TEST(shared_inkling2_group_is_each_prompt_alone) {
+  const std::string dir = "shared_inkling2_fixture";
+  ink2fx::write_fixture(dir);
+  const auto cfg = ink2fx::with_test_loop(ink2fx::tiny_config());
+  using Outputs = Inkling2Model::Outputs;
+  int failed = 0;
+  const auto differs = [](const Outputs& got, const Outputs& want, bool native, int rows, const char* what) {
+    require(got.logits.size() == want.logits.size() && !want.logits.empty(), "output shape");
+    size_t changed = 0;
+    float worst = 0.f;
+    for (size_t j = 0; j < want.logits.size(); ++j) {
+      changed += std::memcmp(&got.logits[j], &want.logits[j], sizeof(float)) != 0;
+      worst = std::max(worst, std::fabs(got.logits[j] - want.logits[j]));
+    }
+    if (changed)
+      std::printf("  native=%d, the %d-token prompt, %s: %zu of %zu logits differ, by at most %.3g\n", native ? 1 : 0, rows,
+                  what, changed, want.logits.size(), worst);
+    return changed ? 1 : 0;
+  };
+  // Every prompt's cursor through one shared walk; each prompt's first logits.
+  const auto read_in = [](Inkling2Model& model, const std::vector<std::vector<int64_t>>& prompts) {
+    std::vector<Inkling2Model::PrefillCursor> held;
+    held.reserve(prompts.size());
+    for (size_t i = 0; i < prompts.size(); ++i)
+      held.push_back(model.session_prefill_begin(static_cast<int>(i), prompts[i], 768, 256));
+    std::vector<Inkling2Model::PrefillCursor*> cursors;
+    std::vector<int64_t> budgets;
+    for (auto& cursor : held) {
+      cursors.push_back(&cursor);
+      budgets.push_back(256);
+    }
+    const auto done = model.session_prefill_advance_group(cursors, budgets);
+    for (const bool d : done) require(d, "a group member did not finish in its one walk");
+    std::vector<Outputs> out;
+    for (auto& cursor : held) out.push_back(std::move(cursor.output));
+    return out;
+  };
+  const auto top = [](const Outputs& o) { return static_cast<int64_t>(std::max_element(o.logits.begin(), o.logits.end()) - o.logits.begin()); };
+  const std::vector<std::vector<int>> shapes = {{35, 38, 39, 55}, {3, 129, 17, 60}, {2, 3, 15, 16}, {130, 140, 5}};
+  for (const bool native : {false, true}) {
+    const auto make = [&] {
+      // Serving logits: a read-in projects its last row alone, as the served engine does.
+      return std::make_unique<Inkling2Model>(cfg, dir, 512, 4096, LoaderResidency::Resident, nullptr, 0, 1, 4, false, 16,
+                                             LatentFormat::kBf16, true, native);
+    };
+    for (const auto& shape : shapes) {
+      auto model = make();
+      auto reference = make();
+      std::vector<std::vector<int64_t>> prompts;
+      int long_ones = 0;
+      for (size_t i = 0; i < shape.size(); ++i) {
+        prompts.push_back(tokens(shape[i], cfg.vocab_size, 3 + 7 * static_cast<int>(i)));
+        long_ones += shape[i] > 128;
+      }
+      const auto together = read_in(*model, prompts);
+      const int before = failed;
+      for (size_t i = 0; i < shape.size(); ++i) {
+        // Long prompts that share a launch are held to isolation below.
+        if (long_ones >= 2 && shape[i] > 128) continue;
+        const auto alone = reference->session_prefill(0, prompts[i]);
+        failed += differs(together[i], alone, native, shape[i], "the read-in's logits");
+        int64_t feed = top(alone);
+        for (int step = 0; step < 4; ++step) {
+          const auto want = reference->session_step(0, feed);
+          failed += differs(model->session_step(static_cast<int>(i), feed), want, native, shape[i], "a decode step after it");
+          feed = top(want);
+        }
+        reference->session_close(0);
+      }
+      std::printf("[ %s ] native=%d: %zu prompts read in together against each prompt alone\n",
+                  failed == before ? " OK " : "FAIL", native ? 1 : 0, shape.size());
+      if (long_ones < 2) continue;
+      // The same walk with its first long prompt replaced: the others' results stand.
+      auto other = make();
+      auto changed = prompts;
+      for (size_t i = 0; i < shape.size(); ++i)
+        if (shape[i] > 128) {
+          changed[i] = tokens(shape[i], cfg.vocab_size, 211);
+          break;
+        }
+      const auto beside = read_in(*other, changed);
+      const int isolated = failed;
+      for (size_t i = 0; i < shape.size(); ++i) {
+        if (changed[i] != prompts[i]) continue;
+        failed += differs(beside[i], together[i], native, shape[i], "the read-in's logits beside a different neighbour");
+        if (shape[i] <= 128) continue;  // a short prompt's slot has stepped above, against the prompt alone
+        int64_t feed = top(together[i]);
+        for (int step = 0; step < 4; ++step) {
+          const auto want = model->session_step(static_cast<int>(i), feed);
+          failed += differs(other->session_step(static_cast<int>(i), feed), want, native, shape[i],
+                            "a decode step beside a different neighbour");
+          feed = top(want);
+        }
+      }
+      std::printf("[ %s ] native=%d: long prompts sharing a launch do not read each other\n",
+                  failed == isolated ? " OK " : "FAIL", native ? 1 : 0);
+    }
+  }
+  require(failed == 0, "a prompt read in beside others depends on its neighbours");
 }
 template <class Factory>
 void check_short_reader_recipe(Factory make, int vocab, const char* label) {

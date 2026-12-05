@@ -10,7 +10,7 @@
 #include "common/cuda_check.hpp"
 #include "kernels/fp4_gemv.hpp"
 #include "kernels/glm4_attn.hpp"
-#include "kernels/glm_moe_launch.hpp"
+#include "kernels/moe_launch.hpp"
 #include "kernels/qsa.hpp"
 
 namespace dgpp {

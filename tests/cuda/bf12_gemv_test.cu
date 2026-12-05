@@ -427,6 +427,71 @@ DGPP_TEST(bf12_multi_launch_is_bitwise_the_bf16_multi_launch) {
   for (uint16_t* d : dw) cudaFree(d);
 }
 
+DGPP_TEST(bf12_group_of_packed_problems_is_each_single_launch) {
+  // Packed problems of one k in one launch at every row count a launch
+  // takes: one to four rows (the narrow kernel) and five to eight (the
+  // windowed one). Every output is bitwise the problem's own
+  // launch_bf12_gemv. Two widths: whole super-blocks with a pair tail
+  // (Inkling 2's hidden, 2304), and a rank projection's (4608).
+  for (const int k : {2304, 4608}) {
+    const int ns[3] = {k == 2304 ? 819 : 64, 131, 64};
+    std::vector<uint16_t*> dw(3);
+    std::vector<Packed> pk(3);
+    for (int i = 0; i < 3; ++i) {
+      const auto w = gaussian_bf16(static_cast<size_t>(ns[i]) * k, 0.02f, 0x700 + i + k);
+      DGPP_CUDA_OK(cudaMalloc(&dw[i], w.size() * 2));
+      DGPP_CUDA_OK(cudaMemcpy(dw[i], w.data(), w.size() * 2, cudaMemcpyHostToDevice));
+      const Bf12Host h = dgpp::bf12_encode(w.data(), ns[i], k);
+      require(h.ok, "group: encodes");
+      upload(h, ns[i], k, pk[i]);
+    }
+    constexpr int kMaxM = 8;
+    const size_t stride = static_cast<size_t>(k) + 16;
+    // Each problem reads its own activation rows.
+    std::vector<uint16_t*> dx(3);
+    for (int i = 0; i < 3; ++i) {
+      const std::vector<uint16_t> act = gaussian_bf16(kMaxM * stride, 1.5f, 0x7AC7 + i);
+      DGPP_CUDA_OK(cudaMalloc(&dx[i], act.size() * 2));
+      DGPP_CUDA_OK(cudaMemcpy(dx[i], act.data(), act.size() * 2, cudaMemcpyHostToDevice));
+    }
+    for (int m = 1; m <= dgpp::kBf12MaxRows; ++m) {
+      for (bool f32 : {false, true}) {
+        const size_t es = f32 ? 4 : 2;
+        std::vector<void*> want(3), got(3);
+        dgpp::Bf12GemvProblem p12[3];
+        for (int i = 0; i < 3; ++i) {
+          const size_t bytes = static_cast<size_t>(m) * ns[i] * es;
+          DGPP_CUDA_OK(cudaMalloc(&want[i], bytes));
+          DGPP_CUDA_OK(cudaMalloc(&got[i], bytes));
+          DGPP_CUDA_OK(cudaMemset(want[i], 0xA5, bytes));
+          DGPP_CUDA_OK(cudaMemset(got[i], 0x5A, bytes));
+          dgpp::launch_bf12_gemv(dx[i], stride, pk[i].m, want[i], f32, m, nullptr);
+          p12[i].act = dx[i];
+          p12[i].act_row_stride = stride;
+          p12[i].packed = pk[i].m;
+          p12[i].weight = dw[i];
+          p12[i].out = got[i];
+          p12[i].n = ns[i];
+        }
+        dgpp::launch_bf12_gemv_multi(p12, 3, f32, m, k, nullptr);
+        DGPP_CUDA_OK(cudaDeviceSynchronize());
+        for (int i = 0; i < 3; ++i) {
+          const size_t bytes = static_cast<size_t>(m) * ns[i] * es;
+          std::vector<uint8_t> a(bytes), b(bytes);
+          DGPP_CUDA_OK(cudaMemcpy(a.data(), want[i], bytes, cudaMemcpyDeviceToHost));
+          DGPP_CUDA_OK(cudaMemcpy(b.data(), got[i], bytes, cudaMemcpyDeviceToHost));
+          require(a == b, "group: k=" + std::to_string(k) + " problem " + std::to_string(i) + " m=" + std::to_string(m) +
+                              (f32 ? " f32" : " bf16") + " bitwise its own launches");
+          cudaFree(want[i]);
+          cudaFree(got[i]);
+        }
+      }
+    }
+    for (uint16_t* d : dx) cudaFree(d);
+    for (uint16_t* d : dw) cudaFree(d);
+  }
+}
+
 DGPP_TEST(bf12_rows_of_different_scale_keep_their_own_window) {
   // The KDA in_proj stacks projections of different magnitude: a window
   // per tensor would escape whole rows (and refuse the matrix).

@@ -9,13 +9,12 @@
 // candidates. The embeddings and lm head are the target's (the draft
 // checkpoint ships neither); the draft planes live in the target's KV pool
 // so block tables, prefix sharing and rollback ride the existing protocol
-// (models/dflash2/draft_planes.hpp). The drafter's own backbone is always
-// Qwen3 (parse enforces it) whatever the TARGET family is; the target-side
-// integration (the taps, the head dispatch, the pool planes) is the host
-// model's — models/dflash2/drafter.hpp carries the shared execution.
-//
-// v1 scope: eager greedy C1 (the plan's implementation sequence); graph
-// capture, batching and sampled verification stay open.
+// (models/dflash2/draft_planes.hpp). The DFlash2 parser enforces the Qwen3
+// checkpoint architecture. MiniMax supplies a separately validated native
+// DSpark configuration and weights through models/minimax/dspark.hpp, and
+// Inkling 2 its bundled draft model through models/inkling2/draft.hpp.
+// The host owns the feature tap locations, output head and pool planes;
+// models/dflash2/drafter.hpp carries eager, batched and graph execution.
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -24,6 +23,7 @@
 #include <cuda_runtime.h>
 
 #include "loaders/minijson.hpp"
+#include "models/exl3_matrix.hpp"
 
 namespace dgpp {
 
@@ -38,8 +38,15 @@ struct DFlash2TargetShape {
 };
 
 struct DFlash2Config {
+  // DSparkQwen3: a DSpark draft on plain Qwen3 layers (Amazon's Ergo draft):
+  // no convolutions, the Markov and confidence heads of the MiniMax backbone.
+  enum class Backbone { Qwen3, MiniMaxM3, Inkling2, DSparkQwen3 };
+  Backbone backbone = Backbone::Qwen3;
+  int rotary_dim = 128;
+  float swiglu_alpha = 1.702f, swiglu_limit = 7.0f;
   // dflash_config.
-  int block_size = 8;             // query rows per draft: 1 anchor + (block_size - 1) mask rows
+  int block_size = 8;             // target verification rows: anchor + proposals
+  bool sample_from_anchor = false;  // DSpark predicts from row 0; DFlash2 from row 1.
   int mask_token_id = -1;
   int conv_taps = 2;
   int conv_group_size = 16;
@@ -58,12 +65,45 @@ struct DFlash2Config {
   double rope_theta = 1e7;
   int64_t sliding_window = 2048;  // INT64_MAX when the backbone is not sliding
   int64_t max_position_embeddings = 262144;
+  // Inkling 2: the layers that slide (empty: every layer does), and the cap
+  // on the head's logits (0: none). Its window ends at the block's last row
+  // and counts the block's own rows, the same span for every row.
+  std::vector<uint8_t> local_layer;
+  float logit_softcap = 0.0f;
+  // A DFlash2 checkpoint for a target whose head is capped
+  // (dflash_config.final_logit_softcapping) names where its selector applies
+  // the cap (dflash_config.selector_softcap_mode): to a candidate's own logit
+  // before the path correction is added, or to the corrected score.
+  bool softcap_after_correction = false;
+  int64_t layer_window(int l) const {
+    return local_layer.empty() || local_layer[static_cast<size_t>(l)] != 0 ? sliding_window : INT64_MAX;
+  }
+  bool block_window() const { return backbone == Backbone::Inkling2; }
+  // The block's rows read one another causally: a row sees the rows before
+  // it and itself. A DFlash2 block is bidirectional.
+  bool block_causal = false;
+  // A draft pack whose matrices are EXL3 (the pack's config names each
+  // class's bit width; 0 everywhere: a bf16 checkpoint). `head`: the pack
+  // brings its own output head over draft_vocab_size rows of the target's
+  // vocabulary, and the Markov successor matrix for the same rows.
+  struct Exl3Bits {
+    int qkv = 0, o = 0, gate = 0, up = 0, down = 0, fc = 0, head = 0;
+  };
+  Exl3Bits exl3;
+  bool exl3_pack() const { return exl3.qkv != 0; }
+  // The rows of the draft's own head (0: the draft proposes through the
+  // target's head over the target's vocabulary).
+  int draft_vocab_size = 0;
+  bool own_head() const { return draft_vocab_size > 0; }
+  // The head rows a rank of `world` serves: equal shares in row order.
+  int local_head_rows(int world) const { return draft_vocab_size / world; }
 
   static DFlash2Config from_json_file(const std::string& path);
   static DFlash2Config parse(const minijson::Value& root);
 
   int drafts() const { return block_size - 1; }
-  int query_rows() const { return block_size; }
+  int query_rows() const { return block_size - (sample_from_anchor ? 1 : 0); }
+  int proposal_row_offset() const { return sample_from_anchor ? 0 : 1; }
   int kv_row() const { return num_key_value_heads * head_dim; }
   int q_row() const { return num_attention_heads * head_dim; }
   // The tensor-parallel slices (2026-10-04): the attention heads, the kv
@@ -123,16 +163,79 @@ struct DFlash2LayerWeights {
   const uint8_t* gate_fp8 = nullptr;  const float* gate_scales = nullptr;
   const uint8_t* up_fp8 = nullptr;    const float* up_scales = nullptr;
   const uint8_t* down_fp8 = nullptr;  const float* down_scales = nullptr;
+  // Native MiniMax MXFP8 uses one E8M0 byte per row and 32 columns.
+  const uint8_t *qkv_e8m0 = nullptr, *o_e8m0 = nullptr, *gate_e8m0 = nullptr, *up_e8m0 = nullptr,
+                *down_e8m0 = nullptr;
+  // An EXL3 draft pack: the five matrices as the rank's slices (the q | k | v
+  // rows of one matrix, as the fp8 form stacks them). Set, the bf16 and fp8
+  // pointers above are null, and the context's keys and values come from the
+  // same matrix's k | v rows (x_kv).
+  Exl3Matrix x_qkv, x_o, x_gate, x_up, x_down;
+  bool exl3() const { return x_qkv.tiles != nullptr; }
+  // The k | v rows of x_qkv behind its q_rows query rows: a view.
+  Exl3Matrix x_kv(int q_rows) const {
+    Exl3Matrix m = x_qkv;
+    m.tiles += static_cast<size_t>(q_rows / kExl3Tile) * x_qkv.n_tile_bytes();
+    m.svh += q_rows;
+    m.rows = x_qkv.rows - q_rows;
+    return m;
+  }
+  // Inkling 2: the context features take their own norm, K/V projection
+  // ([2*KW, H], the key rows first) and key norm.
+  const uint16_t* dflare_norm = nullptr;  // [H]
+  const uint16_t* kv_ctx = nullptr;       // [2*KW, H]
+  const uint16_t* k_norm_ctx = nullptr;   // [head_dim]
+};
+
+// Inkling 2's own pieces around the shared layers: the feature mix, the
+// learned mask row and the recurrent head with the target's head folded
+// through its output projection (models/inkling2/draft.hpp builds them).
+struct DFlash2Inkling2Weights {
+  const float* fuse_alpha = nullptr;       // F32 [(layers + 1), taps]: a mix per draft layer, then the head's
+  const uint16_t* mask_embed = nullptr;    // [H]
+  const uint16_t* embed_norm = nullptr;    // [H], the target's (not owned)
+  const uint16_t* feature_norm = nullptr;  // [H], the head's norm of its context feature
+  const uint16_t* markov_w1 = nullptr;     // [padded vocab, rank]
+  const uint16_t* rnn_w = nullptr;         // [3 rank, 2 rank + 2 H]
+  const float* rnn_bias = nullptr;         // F32 [3 rank]
+  const uint16_t* fold_w = nullptr;        // [served vocab rows, rank]
+  const uint16_t* fold_b = nullptr;        // [served vocab rows]
 };
 
 struct DFlash2Weights {
   std::vector<DFlash2LayerWeights> layers;
   const uint16_t* fc = nullptr;        // nTaps slices [H, H] (the [H, nTaps*H] split)
+  // The same slices as e4m3 codes with block-128 scales (a loader that
+  // converts the projection too): fc_fp8 [nTaps][H, H], fc_scales
+  // [nTaps][H / 128, H / 128]. When set, fc is null.
+  const uint8_t* fc_fp8 = nullptr;
+  const float* fc_scales = nullptr;
+  // The projection's output rows a rank of a world keeps: fc_rows of them
+  // from fc_row0 (0: all H rows). The slices are then [nTaps][fc_rows, H].
+  int fc_rows = 0;
+  int fc_row0 = 0;
   const uint16_t* hidden_norm = nullptr;  // [H]
   const uint16_t* norm = nullptr;      // [H]
   const uint16_t* pred_codebook = nullptr;  // [vocab, rank]
   const uint16_t* succ_codebook = nullptr;  // [vocab, rank]
+  // A loader that keeps only the rows of this rank's served vocabulary: the
+  // first row succ_codebook holds (the Markov step reads no other rows).
+  int64_t succ_row0 = 0;
   const uint16_t* hidden_projection = nullptr;  // [rank, H]
+  const float* confidence_weight = nullptr;     // [hidden + selector_rank]
+  const float* confidence_bias = nullptr;       // [1]
+  DFlash2Inkling2Weights ink;
+  // An EXL3 draft pack's projection, a slice a tap ([fc_rows, H] each: the
+  // tap's columns of the one matrix), and a pack's own output head: this
+  // rank's rows [head_row0, + head.rows) of it, with d2t [draft rows] the
+  // target id of each head row (whole on every rank).
+  struct Exl3 {
+    std::vector<Exl3Matrix> fc;
+    Exl3Matrix head;
+    int64_t head_row0 = 0;
+    const int32_t* d2t = nullptr;
+  };
+  Exl3 x;
   void* arena = nullptr;
   size_t bytes = 0;
   void* fp8_arena = nullptr;  // the fp8 payloads + scales (engine.dflash_weights fp8)
@@ -142,10 +245,26 @@ struct DFlash2Weights {
   DFlash2Weights(const DFlash2Weights&) = delete;
   DFlash2Weights& operator=(const DFlash2Weights&) = delete;
   DFlash2Weights(DFlash2Weights&& o) noexcept
-      : layers(std::move(o.layers)), fc(o.fc), hidden_norm(o.hidden_norm), norm(o.norm),
-        pred_codebook(o.pred_codebook), succ_codebook(o.succ_codebook),
-        hidden_projection(o.hidden_projection), arena(o.arena), bytes(o.bytes),
-        fp8_arena(o.fp8_arena), fp8_bytes(o.fp8_bytes) {
+      : layers(std::move(o.layers)),
+        fc(o.fc),
+        fc_fp8(o.fc_fp8),
+        fc_scales(o.fc_scales),
+        fc_rows(o.fc_rows),
+        fc_row0(o.fc_row0),
+        hidden_norm(o.hidden_norm),
+        norm(o.norm),
+        pred_codebook(o.pred_codebook),
+        succ_codebook(o.succ_codebook),
+        succ_row0(o.succ_row0),
+        hidden_projection(o.hidden_projection),
+        confidence_weight(o.confidence_weight),
+        confidence_bias(o.confidence_bias),
+        ink(o.ink),
+        x(std::move(o.x)),
+        arena(o.arena),
+        bytes(o.bytes),
+        fp8_arena(o.fp8_arena),
+        fp8_bytes(o.fp8_bytes) {
     o.arena = nullptr;
     o.bytes = 0;
     o.fp8_arena = nullptr;
@@ -157,11 +276,20 @@ struct DFlash2Weights {
       cudaFree(fp8_arena);
       layers = std::move(o.layers);
       fc = o.fc;
+      fc_fp8 = o.fc_fp8;
+      fc_scales = o.fc_scales;
+      fc_rows = o.fc_rows;
+      fc_row0 = o.fc_row0;
       hidden_norm = o.hidden_norm;
       norm = o.norm;
       pred_codebook = o.pred_codebook;
       succ_codebook = o.succ_codebook;
+      succ_row0 = o.succ_row0;
       hidden_projection = o.hidden_projection;
+      confidence_weight = o.confidence_weight;
+      confidence_bias = o.confidence_bias;
+      ink = o.ink;
+      x = std::move(o.x);
       arena = o.arena;
       bytes = o.bytes;
       fp8_arena = o.fp8_arena;

@@ -32,12 +32,12 @@
 #include "kernels/bf12_companions.hpp"
 #include "kernels/draft_head.hpp"
 #include "kernels/gemm.hpp"
-#include "kernels/glm_spec.hpp"
+#include "kernels/spec_step.hpp"
 #include "kernels/l2_prefetch.hpp"
 #include "models/dsa_layer.hpp"
 #include "models/dsa_state.hpp"
 #include "models/glm/loader.hpp"
-#include "models/glm/moe_layer.hpp"
+#include "models/moe_layer.hpp"
 #include "models/glm/trace.hpp"
 #include "models/glm/tp.hpp"
 #include "models/kda_layer.hpp"
@@ -121,6 +121,9 @@ class GlmDiagnosticModel : public PrefillReporting {
   // may ask for more for the head at a large row count) and the CUDA
   // context, the bus and the prefix arena are the caller's to add.
   using MemoryPlan = dgpp::MemoryPlan;  // engine/memory_plan.hpp (shared with the Qwen model)
+  // One cache block's bytes across every DSA pool plane (the NVMe cold
+  // tier's record, issue #26) for a shape that is not built yet.
+  static size_t kv_block_bytes_static(const GlmTextConfig& cfg, int tp_world, bool mtp, LatentFormat kv_format);
   static MemoryPlan plan_memory(const GlmTextConfig& cfg, int max_tokens, int64_t max_cache_tokens,
                                 int tp_rank = 0, int tp_world = 1,
                                 GlmResidency residency = GlmResidency::Streaming,
@@ -498,6 +501,21 @@ class GlmDiagnosticModel : public PrefillReporting {
   // recorded kernels ARE the eager kernels; the bus gate pins its
   // eager-vs-graph fold equality).
   cudaStream_t stream() const { return stream_; }
+  // The NVMe cold tier's view of the DSA pool (issue #26,
+  // engine/cache_planes.hpp): every plane a block spans, and a block's
+  // identity (id + contents generation).
+  std::vector<CachePlane> cache_planes() const {
+    if (dsa_cfg_.num_dsa_layers == 0) return {};
+    return pool_.planes();
+  }
+  uint64_t cache_block_identity(int32_t block) const { return pool_.block_identity(block); }
+  int32_t cache_acquire_block() {
+    if (dsa_cfg_.num_dsa_layers == 0) throw std::logic_error("cache_acquire_block: no DSA pool");
+    return pool_.acquire_pinned_block();
+  }
+  void cache_release_blocks(const int32_t* blocks, int64_t n) {
+    if (n > 0) pool_.unpin_blocks(blocks, n);
+  }
   // The on-device pick's inputs (glm_tp_bus.hpp DevicePicker): the head's
   // fp32 logits [rows, lm_vocab_count] and the decode call's token ids
   // [rows] as the last run/capture left them on the device. A verify's
@@ -546,9 +564,9 @@ class GlmDiagnosticModel : public PrefillReporting {
   // ---- the DEVICE-DRIVEN graph (DESIGN §9, the on-device step) ---------
   // The speculative step's control flow moves onto the device so a replay
   // carries it: the rows' positions come from the device-side session
-  // position (glm_spec_positions off d_session_pos_, not the host's staged
+  // position (spec_positions off d_session_pos_, not the host's staged
   // h_step_pos_ upload), and a recorded COMMIT behind the caller's device
-  // pick (kernels/glm_spec.hpp glm_spec_commit) reads the verdict on the
+  // pick (kernels/spec_step.hpp spec_commit) reads the verdict on the
   // device, copies the post-row-(accepted-1) snapshots over the live KDA
   // recurrent/conv state and the DSA tail rings when accepted < T (the
   // bytes session_rollback copies, without the host, the sync, or the
@@ -584,7 +602,7 @@ class GlmDiagnosticModel : public PrefillReporting {
   //         host consumer still gets a replay's tail: session_graph_outputs
   //         copies it eagerly after the replay when the mirrors are off.
   //   session_graph_capture_draft(req, verify_verdict) — the draft block
-  //         IN the graph (phase C), behind the commit: glm_spec_draft_rows
+  //         IN the graph (phase C), behind the commit: spec_draft_rows
   //         turns the verify's verdict into the block's T rows (accepted
   //         rows real at the block's device position, the rest padding at
   //         position -1 — the DSA path skips them, nothing is written),
@@ -852,9 +870,9 @@ class GlmDiagnosticModel : public PrefillReporting {
   void preconstruct_layers();
 
   void enqueue_dense_mlp(const uint16_t* x, uint16_t* out,
-                          const GlmQuantMatrix* dense, int tokens,
+                          const QuantMatrix* dense, int tokens,
                           cudaStream_t stream);
-  static GlmMoeWeights moe_weights(const GlmMoeResident& r);
+  static MoeWeights moe_weights(const GlmMoeResident& r);
   // The session's row runner: processes `tokens` contiguous rows of OPEN
   // request slot `req` starting at absolute position `token_start`,
   // updating that slot's persistent KDA/DSA state in place (NO reset —
@@ -888,9 +906,9 @@ class GlmDiagnosticModel : public PrefillReporting {
   // device-driven graph's positions source); async on stream_.
   void push_position(int req);
   void debug_sync(const char* what, int layer, bool decode_row);
-  // The rollback segment table for slot `req` (glm_spec_commit's input):
+  // The rollback segment table for slot `req` (spec_commit's input):
   // the live KDA state slices and DSA tail rings with their snapshots.
-  GlmSpecSegments spec_segments(int req, int snapshot_row0 = 0);
+  SpecSegments spec_segments(int req, int snapshot_row0 = 0);
   // ---- MTP (glm_mtp.cpp) ----
   // The draft block over T rows at the block's positions [first_pos,
   // first_pos + T): tokens from d_tokens_, hidden from the position
@@ -967,7 +985,7 @@ class GlmDiagnosticModel : public PrefillReporting {
   KdaConfig kda_cfg_;
   DsaConfig dsa_cfg_;
   GlmMhcConfig mhc_cfg_;
-  GlmMoeConfig moe_cfg_;
+  MoeConfig moe_cfg_;
   KdaGeometry kda_geo_;
   int max_tokens_ = 0;
   int64_t max_context_ = 0;
@@ -1005,7 +1023,7 @@ class GlmDiagnosticModel : public PrefillReporting {
   DsaStatePool pool_;
   std::unique_ptr<KdaLayer> kda_;
   std::unique_ptr<DsaLayer> dsa_;
-  std::unique_ptr<GlmMoeLayer> moe_;
+  std::unique_ptr<MoeLayer> moe_;
   cudaStream_t stream_ = nullptr;
   // L2 weight prefetch for decode rows (kernels/l2_prefetch.hpp): fed at
   // the block boundaries and by the attention layers; joined before the
@@ -1031,7 +1049,7 @@ class GlmDiagnosticModel : public PrefillReporting {
 
   // World=1 bind scratch (owned so the returned views outlive the call).
   GlmLayerBound full_{};
-  GlmMoeWeights moe_full_{};
+  MoeWeights moe_full_{};
 
   void* gemm_ws_ = nullptr;
   size_t gemm_ws_bytes_ = 0;

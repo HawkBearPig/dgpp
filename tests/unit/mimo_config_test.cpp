@@ -63,7 +63,7 @@ DGPP_TEST(mimo_config_parses_the_release) {
   require(c.pad_token_id == 151643, "pad");
   require(c.rms_norm_eps == 1e-6f, "eps");
   require(c.fp8_block == 128 && c.mxfp4_block == 32, "quantization");
-  const dgpp::GlmMoeConfig m = c.moe_config(512);
+  const dgpp::MoeConfig m = c.moe_config(512);
   require(m.inter == 512 && m.n_experts == 256 && m.top_k == 8 && m.n_shared_experts == 0, "moe_config");
   require(m.routed_scaling_factor == 1.0f && m.norm_topk_prob, "moe_config router");
   require(m.router_mode == dgpp::MoeRouterMode::SigmoidBias && m.swiglu_limit > 1e30f, "moe_config mode");

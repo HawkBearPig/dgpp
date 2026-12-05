@@ -1,4 +1,5 @@
 #include "models/dsv41/model.hpp"
+#include "models/staged_prefill_record.hpp"
 
 #include "kernels/dsv41_dspark.hpp"
 #include "kernels/exl3_gemv.hpp"
@@ -59,6 +60,20 @@ Csa2PoolShape Dsv41Model::pool_shape(const Dsv41TextConfig& cfg, int max_request
   s.block_tokens = kBlockTokens;
   s.ring_slots = std::max(kRingSlots, cfg.sliding_window + 32);
   return s;
+}
+
+size_t Dsv41Model::kv_block_bytes_static(const Dsv41TextConfig& cfg) {
+  const auto bytes = [&](int64_t tokens) {
+    const Csa2PoolShape s = pool_shape(cfg, 1, tokens);
+    size_t total = 0;
+    for (const int r : s.cache_ratio) {
+      const size_t slots = static_cast<size_t>(tokens / s.block_tokens) * static_cast<size_t>(s.block_tokens / r);
+      total += slots * latent_row_bytes(Csa2StatePool::kMainFormat, kCsa2Latent) + slots * kCsa2IndexDim +
+               slots * sizeof(float);
+    }
+    return total;
+  };
+  return bytes(2 * kBlockTokens) - bytes(kBlockTokens);
 }
 
 int Dsv41Model::cache_ordinal(int layer) const { return cache_ord_[static_cast<size_t>(layer)]; }
@@ -352,6 +367,7 @@ HeadMatrix Dsv41Model::draft_head_matrix() const {
 
 Dsv41Model::~Dsv41Model() {
   cudaStreamSynchronize(stream_);
+  log_staged_prefill_tiles("dsv41", stream_);
   for (cudaEvent_t e : ov_ev_)
     if (e) cudaEventDestroy(e);
   csa2_.reset();
@@ -486,16 +502,24 @@ Dsv41Model::MemoryPlan Dsv41Model::plan_memory(const Dsv41TextConfig& cfg, int m
              core_pin + static_cast<size_t>(cfg.num_hidden_layers) * M * K * 8);
   }
   {
-    const GlmMoeConfig moe_cfg = cfg.moe_config(static_cast<int>(geo.local_inter), false);
+    const MoeConfig moe_cfg = cfg.moe_config(static_cast<int>(geo.local_inter), false);
     const int slots = residency == Dsv41Residency::Resident ? cfg.num_hidden_layers : 0;
     size_t moe_pinned = 0;
-    const size_t moe_dev = GlmMoeLayer::scratch_bytes(moe_cfg, max_tokens, rows, slots, &moe_pinned);
+    const size_t moe_dev = MoeLayer::scratch_bytes(moe_cfg, max_tokens, rows, slots, &moe_pinned);
     plan.add("moe scratch (routed slots, shared expert, graph tables)", moe_dev, moe_pinned);
+    if (s_default_prefill_act_native)
+      // engine.prefill_activations native: the attention's codes of its
+      // projections' inputs (or the dequantized copy of the prompt rows
+      // where a matrix keeps the BF16-activation GEMM; the codes are the
+      // smaller) and the expert chain's workspace, each allocated at the
+      // first prompt walk.
+      plan.add("prefill activation recipe (the prompt rows' FP8 codes and their dequantized copies)",
+               M * H * sizeof(uint16_t) + MoeLayer::act_recipe_bytes(moe_cfg, max_tokens));
     if (mtp) {
-      const GlmMoeConfig draft_cfg = cfg.moe_config(static_cast<int>(geo.local_inter), true);
+      const MoeConfig draft_cfg = cfg.moe_config(static_cast<int>(geo.local_inter), true);
       const int draft_slots = residency == Dsv41Residency::Resident ? cfg.num_nextn_predict_layers : 0;
       size_t draft_pinned = 0;
-      const size_t draft_dev = GlmMoeLayer::scratch_bytes(draft_cfg, max_tokens, rows, draft_slots, &draft_pinned);
+      const size_t draft_dev = MoeLayer::scratch_bytes(draft_cfg, max_tokens, rows, draft_slots, &draft_pinned);
       plan.add("dspark moe scratch (the draft stages' routed chain)", draft_dev, draft_pinned);
       plan.add("draft head screen (2-bit rotated head copy, scratch)", DraftHead::plan_bytes(static_cast<int>(V), cfg.hidden_size, rows));
     }
@@ -512,13 +536,19 @@ Dsv41Model::MemoryPlan Dsv41Model::plan_memory(const Dsv41TextConfig& cfg, int m
   return plan;
 }
 
-size_t Dsv41Model::session_snapshot_bytes(const Dsv41TextConfig& cfg, int, bool) {
+size_t Dsv41Model::session_snapshot_bytes(const Dsv41TextConfig& cfg, int, bool mtp) {
   const size_t ring = static_cast<size_t>(std::max(kRingSlots, cfg.sliding_window + 32)) *
                       latent_row_bytes(Csa2StatePool::kRingFormat, kCsa2Latent);
   size_t tails = 0;
   for (const int l : cfg.kv_source_layer_ids)
     if (cfg.compress_ratio(l) == 2) ++tails;
-  return static_cast<size_t>(cfg.max_layer()) * ring + tails * 2 * kCsa2Latent * sizeof(float) + 16;
+  size_t b = static_cast<size_t>(cfg.max_layer()) * ring + tails * 2 * kCsa2Latent * sizeof(float) + 16;
+  // Under MTP the snapshot carries the draft window's row too ([h_t1 | h_t2
+  // | h_t3]: targets x H bf16 — SessionModel::session_snapshot_bytes adds
+  // draft_width * 2), which the estimate left out: the arena came out one
+  // page per slot above the plan (2026-10-27).
+  if (mtp) b += cfg.dspark_target_layer_ids.size() * static_cast<size_t>(cfg.hidden_size) * 2;
+  return b;
 }
 
 size_t Dsv41Model::snapshot_state_bytes() const { return session_snapshot_bytes(cfg_, world_, false); }
@@ -564,8 +594,8 @@ Csa2LayerWeights Dsv41Model::csa2_view(const Dsv41LayerResident& r, int layer) c
   return w;
 }
 
-GlmMoeWeights Dsv41Model::moe_view(const Dsv41MoeResident& m) {
-  GlmMoeWeights w;
+MoeWeights Dsv41Model::moe_view(const Dsv41MoeResident& m) {
+  MoeWeights w;
   w.router_gate = m.router;
   w.router_bias = m.router_bias;
   if (m.exl3()) {
@@ -598,6 +628,7 @@ void Dsv41Model::build_layer_objects(const Dsv41LayerResident& r) {
   // layer's staging is recycled under them.
   csa2_->set_prefetcher(loader_.residency() == Dsv41Residency::Resident ? &prefetch_ : nullptr);
   csa2_->set_prefill_dense_tile(prefill_dense_tile_);
+  csa2_->set_prefill_act_qdq(prefill_act_native_);
   csa2_->set_prefill_window_flash(prefill_window_flash_);
   csa2_->set_decode_window_flash(decode_window_flash_);
   if (decode_window_beside_) csa2_->set_decode_side(attn_side_, attn_fork_, attn_join_);
@@ -605,7 +636,7 @@ void Dsv41Model::build_layer_objects(const Dsv41LayerResident& r) {
   if (cfg_.is_draft(r.layer)) {
     if (!draft_moe_) {
       const int slots = loader_.residency() == Dsv41Residency::Resident ? cfg_.num_nextn_predict_layers : 0;
-      draft_moe_ = std::make_unique<GlmMoeLayer>(moe_view(r.moe), draft_moe_cfg_, max_tokens_, max_decode_rows_, slots);
+      draft_moe_ = std::make_unique<MoeLayer>(moe_view(r.moe), draft_moe_cfg_, max_tokens_, max_decode_rows_, slots);
     } else {
       draft_moe_->rebind(moe_view(r.moe));
     }
@@ -613,7 +644,8 @@ void Dsv41Model::build_layer_objects(const Dsv41LayerResident& r) {
   }
   if (!moe_) {
     const int slots = loader_.residency() == Dsv41Residency::Resident ? cfg_.num_hidden_layers : 0;
-    moe_ = std::make_unique<GlmMoeLayer>(moe_view(r.moe), moe_cfg_, max_tokens_, max_decode_rows_, slots);
+    moe_ = std::make_unique<MoeLayer>(moe_view(r.moe), moe_cfg_, max_tokens_, max_decode_rows_, slots);
+    moe_->set_act_qdq_fp8_block(prefill_act_native_);
   } else {
     moe_->rebind(moe_view(r.moe));
   }
@@ -641,11 +673,11 @@ void Dsv41Model::reset_slot_state(int req) {
   }
 }
 
-GlmSpecSegments Dsv41Model::spec_segments(int req, int snapshot_row0) const {
-  GlmSpecSegments segs;
+SpecSegments Dsv41Model::spec_segments(int req, int snapshot_row0) const {
+  SpecSegments segs;
   const auto add = [&](void* dst, const void* snapshots, size_t row_stride, size_t bytes) {
     if (segs.count >= kSpecMaxSegments) throw std::logic_error("spec_segments: too many state families");
-    segs.seg[segs.count++] = GlmSpecSegment{dst, snapshots, row_stride, bytes};
+    segs.seg[segs.count++] = SpecSegment{dst, snapshots, row_stride, bytes};
   };
   const size_t tail_bytes = 2 * kCsa2Latent * sizeof(float);
   for (int t = 0; t < tails_; ++t)
@@ -878,7 +910,7 @@ void Dsv41Model::draft_chain_row(int req, const int64_t* tokens, bool capture, i
 // ---------------------------------------------------------------------------
 // The decode walk's boundary prefetch windows (bit-identical on or off).
 // ---------------------------------------------------------------------------
-void Dsv41Model::prefetch_fp8(const GlmQuantMatrix& m) {
+void Dsv41Model::prefetch_fp8(const QuantMatrix& m) {
   if (m.payload) prefetch_.add(m.payload, static_cast<size_t>(m.rows) * static_cast<size_t>(m.cols));
   if (m.scales) prefetch_.add(m.scales, m.scale_bytes());
 }
@@ -940,7 +972,7 @@ void Dsv41Model::prefetch_ffn_side(const Dsv41LayerResident& r, int rows) {
     for (const Exl3Matrix& m : r.moe.shared_x) prefetch_exl3(m);
     return;
   }
-  for (const GlmQuantMatrix& m : r.moe.shared) prefetch_fp8(m);
+  for (const QuantMatrix& m : r.moe.shared) prefetch_fp8(m);
 }
 
 // Before the MoE fold (and at a walk's start for its first layer): the
@@ -1240,13 +1272,13 @@ void Dsv41Model::enqueue_layer_overlap(const Dsv41LayerResident& r, int layer, i
     prestage_after_embed(r.engram.table_index);
     ew = engram_view(r.engram);
     const int W = (cfg_.hc_mult + 1) * H;
-    engram_->project(ew, TA, engram_kv, stream_, /*prefill_tile=*/prefill_dense_tile_, 0);
+    engram_->project(ew, TA, engram_kv, stream_, /*prefill_tile=*/prefill_dense_tile_, 0, prefill_act_native_);
     DGPP_CUDA_OK(cudaEventRecord(ov_ev_[4], stream_));
     // The previous layer's block-B MoE fold, if pending, runs under the two
     // projections and lands before the Engram folds begin (the reducer
     // holds one fold at a time); then every row's streams stand in cur_.
     if (ffn_b_pending_) begin_pending_fold();
-    engram_->project(ew, TB, engram_kv, stream_, /*prefill_tile=*/prefill_dense_tile_, TA);
+    engram_->project(ew, TB, engram_kv, stream_, /*prefill_tile=*/prefill_dense_tile_, TA, prefill_act_native_);
     DGPP_CUDA_OK(cudaEventRecord(ov_ev_[5], stream_));
     flush_overlap();
     const bool fold_ka = begin_fold_after(engram_kv, 0, TA, ov_ev_[4], W);  // under B's projection
@@ -1383,7 +1415,8 @@ void Dsv41Model::enqueue_layer(const Dsv41LayerResident& r, int layer, int T, co
     prestage_after_embed(r.engram.table_index);
     const Dsv41EngramLayerWeights ew = engram_view(r.engram);
     uint16_t* kv = stage(engram_kv_, T, 5 * H, rows.capture);
-    engram_->project(ew, T, kv, stream_, /*prefill_tile=*/!rows.decode && prefill_dense_tile_);
+    engram_->project(ew, T, kv, stream_, /*prefill_tile=*/!rows.decode && prefill_dense_tile_, 0,
+                     !rows.decode && prefill_act_native_);
     if (pf) {  // this layer's attention side under the Engram fold
       prefetch_.open_window(stream_, 0, prefetch_.boundary_rate());  // the budget: engine.l2_prefetch_window_mib
       prefetch_attention_weights(r, T);

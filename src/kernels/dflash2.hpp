@@ -81,21 +81,38 @@ void dflash2_block_attn(const uint16_t* q, int64_t q_row_stride, const uint16_t*
 // (dflash2_block_attn_partials_bytes(rows, heads) bytes), merged by a
 // combine pass — the serial walk over a 2K window cost ~2 ms a layer. One
 // rescaling point differs from the serial form (tolerance-equal, not
-// bitwise); deterministic on every rank.
+// bitwise); deterministic on every rank. `block_window` (Inkling 2's draft)
+// measures the window from the block's last row instead of the query: every
+// row sees the same `window` positions, the block's own among them.
+// `block_causal` (a DSpark draft's sliding layers): a row reads the block's
+// rows up to its own and no later one, as a decoder reads a sequence.
 int dflash2_block_attn_splits();
 size_t dflash2_block_attn_partials_bytes(int rows, int heads);
 void dflash2_block_attn_split(const uint16_t* q, int64_t q_row_stride, const uint16_t* k_cache,
                               const uint16_t* v_cache, const int32_t* block_table, int block_tokens,
-                              int blocks_per_request, int block_rows, int64_t window, const int64_t* pos,
-                              int rows, int heads, int kv_heads, int dim, float scale, float* partials,
-                              uint16_t* out, cudaStream_t stream);
+                              int blocks_per_request, int block_rows, int64_t window,
+                              const int64_t* pos, int rows, int heads, int kv_heads, int dim,
+                              float scale, float* partials, uint16_t* out, cudaStream_t stream,
+                              bool fp32_p = false, bool block_window = false, bool block_causal = false);
+// The same attention with a grid block a (row, kv head, split): every row
+// walks the context keys from memory itself. dflash2_block_attn_split
+// stages a block's keys once for its rows and gives these outputs bit for
+// bit; the kernel tests hold it to that.
+void dflash2_block_attn_split_by_row(const uint16_t* q, int64_t q_row_stride, const uint16_t* k_cache,
+                                     const uint16_t* v_cache, const int32_t* block_table, int block_tokens,
+                                     int blocks_per_request, int block_rows, int64_t window,
+                                     const int64_t* pos, int rows, int heads, int kv_heads, int dim,
+                                     float scale, float* partials, uint16_t* out, cudaStream_t stream,
+                                     bool fp32_p = false, bool block_window = false, bool block_causal = false);
 
 // Per-row top-K of fp32 logits (descending by score, ties to the lower id):
 // the candidate sets the selector walks. K <= 32.
 // The partials workspace the chunked top-K needs for `rows` rows of `vocab`.
 size_t dflash2_topk_ws_bytes(int64_t vocab, int rows, int k);
+// `gate` (nullable): when *gate is nonzero at execution the launches return
+// at once and the lists keep what they held.
 void dflash2_topk_f32(const float* logits, int32_t* ids, float* scores, int64_t vocab, int rows,
-                      int k, cudaStream_t stream, void* ws, size_t ws_bytes);
+                      int k, cudaStream_t stream, void* ws, size_t ws_bytes, const int32_t* gate = nullptr);
 
 // The DFlash2 candidate path selector: the scores[l][p][c] table
 // unary[l][c] + <pred_code[id(l-1, p)] * hidden[l], succ_code[id(l, c)]>
@@ -125,12 +142,67 @@ void dflash2_topk_f32(const float* logits, int32_t* ids, float* scores, int64_t 
 // walk's temperature (1 for the argmax walk, the draft temperature for a
 // drawn one), clamped to [-30, 30] — the scheduled verify depth's input
 // (engine/verify_schedule.hpp), as the MTP draft pick's own probability is.
+//
+// A target whose head is capped (cap * tanh(x / cap), Inkling 2's 30) hands
+// the walk its uncapped logits, and the checkpoint names where the cap goes:
+// `unary_softcap` caps a candidate's own logit before the correction is
+// added, `score_softcap` the corrected score. Zero applies none. The argmax
+// walk is the same with or without `score_softcap`; a drawn step's masses and
+// every step's confidence follow it. `conf_bias` and `conf_slope` map the
+// confidence logit to the host's calibrated one, bias + slope * logit.
 void dflash2_selector_walk(const int32_t* ids, const float* unary, const float* hidden,
                            const uint16_t* pred_cb, const uint16_t* succ_cb, const int64_t* anchor,
                            int32_t* tokens, int steps, int k, int rank, cudaStream_t stream,
                            const int64_t* pos = nullptr, const SampleSpec* spec = nullptr,
                            DraftProposal* proposal = nullptr, DraftProposal* proposal_host = nullptr,
-                           float* conf = nullptr);
+                           float* conf = nullptr, float unary_softcap = 0.0f, float score_softcap = 0.0f,
+                           float conf_bias = 0.0f, float conf_slope = 1.0f);
+
+// The selector walk of up to kDflash2SelectorMaxSlots slots in two launches.
+// A step's score table does not depend on the walk, so every (slot, step)
+// table is computed in a block of its own and one block a slot then walks
+// its tables, where dflash2_selector_walk computes a table, walks a step
+// and goes on, a launch a slot. A slot's fields are that function's
+// arguments, and its tokens, confidences and proposals are that function's
+// bit for bit. A slot reads nothing of another slot.
+// `ws` is the launches' device scratch: dflash2_selector_ws_elems floats.
+constexpr int kDflash2SelectorMaxSlots = 8;
+struct Dflash2SelectorSlot {
+  const int32_t* ids = nullptr;      // [steps][k]
+  const float* unary = nullptr;      // [steps][k]
+  const float* hidden = nullptr;     // [steps][rank]
+  const int64_t* anchor = nullptr;
+  int32_t* tokens = nullptr;         // [steps]
+  const int64_t* pos = nullptr;      // [steps + 1], optional
+  const SampleSpec* spec = nullptr;  // optional
+  DraftProposal* proposal = nullptr;
+  DraftProposal* proposal_host = nullptr;
+  float* conf = nullptr;             // [steps], optional
+};
+struct Dflash2SelectorSlots {
+  Dflash2SelectorSlot s[kDflash2SelectorMaxSlots];
+};
+inline size_t dflash2_selector_ws_elems(int slots, int steps, int k) {
+  return static_cast<size_t>(slots) * static_cast<size_t>(steps) * static_cast<size_t>(k) * static_cast<size_t>(k);
+}
+// Whether the two launches' shared memory fits a walk of this shape. A
+// caller keeps dflash2_selector_walk, a slot at a time, for one that does not.
+bool dflash2_selector_walk_slots_fits(int steps, int k, int rank);
+void dflash2_selector_walk_slots(const Dflash2SelectorSlots& slots, int n_slots, const uint16_t* pred_cb,
+                                 const uint16_t* succ_cb, int steps, int k, int rank, float* ws,
+                                 cudaStream_t stream, float unary_softcap = 0.0f, float score_softcap = 0.0f,
+                                 float conf_bias = 0.0f, float conf_slope = 1.0f);
+
+// Draw from an already conditioned top-K row, or take its greedy maximum.
+// Uses the selector walk's truncation, keyed RNG and exact proposal masses.
+// `step` is the zero-based proposal position; `pos` points to that mask's
+// absolute position. Also publish the selected predecessor for a subsequent
+// Markov projection and retain the candidates for acceptance diagnostics.
+void dflash2_sample_candidates(const int32_t* ids, const float* scores, int k, int step,
+                               int32_t* token, int64_t* next_anchor, int32_t* record_ids,
+                               cudaStream_t stream, const int64_t* pos = nullptr,
+                               const SampleSpec* spec = nullptr, DraftProposal* proposal = nullptr,
+                               DraftProposal* proposal_host = nullptr, int position_offset = 0);
 
 // ---- the recorded block draft (the graph engine's block proposal) -------------
 //
@@ -182,7 +254,12 @@ constexpr size_t dflash2_topk_table_elems(int rows, int k, int world) {
 }
 void dflash2_topk_stage(const int32_t* ids, const float* scores, int rows, int k, int32_t vocab_begin,
                         int rank, int world, uint16_t* table, cudaStream_t stream);
+// map (nullable): the lists hold rows of a head with its own row order, and
+// the merged ids are written through map [row] -> id. The rows ascend with
+// the ids, so the canonical order stands.
 void dflash2_topk_merge(const uint16_t* table, int rows, int k, int world, int32_t* ids,
-                        float* scores, cudaStream_t stream);
+                        float* scores, cudaStream_t stream, const int32_t* map = nullptr);
+// ids[i] = map[ids[i]] over n entries: a single rank's lists of such a head.
+void dflash2_map_ids(int32_t* ids, int n, const int32_t* map, cudaStream_t stream);
 
 }  // namespace dgpp

@@ -397,6 +397,42 @@ bool RcLane::post_write(BusPool pool, const void* local, uint32_t lkey,
   return true;
 }
 
+bool RcLane::post_write_flagged(BusPool pool, const void* local, uint32_t lkey, uint32_t len,
+                                uint64_t remote_addr, uint32_t flag, uint64_t flag_remote_addr,
+                                uint32_t rkey, bool flag_signaled, std::string* error) {
+  ibv_qp* qp = qp_[pool == BusPool::kLatency ? 0 : 1];
+  const uint32_t cell[kBusWriteFlagBytes / 4] = {flag, ~flag, 0, 0};
+  ibv_sge flag_sge{};
+  flag_sge.addr = reinterpret_cast<uint64_t>(cell);
+  flag_sge.length = kBusWriteFlagBytes;
+  ibv_send_wr flag_wr{};
+  flag_wr.wr_id = bus_wr_id(pool, BusWr::kWrite, 0);
+  flag_wr.sg_list = &flag_sge;
+  flag_wr.num_sge = 1;
+  flag_wr.opcode = IBV_WR_RDMA_WRITE;
+  flag_wr.send_flags = IBV_SEND_INLINE | (flag_signaled ? IBV_SEND_SIGNALED : 0);
+  flag_wr.wr.rdma.remote_addr = flag_remote_addr;
+  flag_wr.wr.rdma.rkey = rkey;
+  ibv_sge sge{};
+  sge.addr = reinterpret_cast<uint64_t>(local);
+  sge.lkey = lkey;
+  sge.length = len;
+  ibv_send_wr wr{};
+  wr.wr_id = bus_wr_id(pool, BusWr::kWrite, 0);
+  wr.next = &flag_wr;
+  wr.sg_list = &sge;
+  wr.num_sge = 1;
+  wr.opcode = IBV_WR_RDMA_WRITE;
+  wr.wr.rdma.remote_addr = remote_addr;
+  wr.wr.rdma.rkey = rkey;
+  ibv_send_wr* bad = nullptr;
+  if (ibv_post_send(qp, &wr, &bad) != 0) {
+    *error = "row WRITE and flag post failed errno=" + std::to_string(errno);
+    return false;
+  }
+  return true;
+}
+
 bool RcLane::post_credit_write(BusPool pool, uint32_t slot, uint32_t seq,
                                const BusLaneEndpoint& peer, uint64_t hash,
                                std::string* error) {

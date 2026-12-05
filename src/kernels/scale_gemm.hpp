@@ -64,7 +64,7 @@ void launch_scale_gemm_bf16(const uint16_t* act, size_t act_row_stride_elems,
 // row-major [M, N]. bf16(out_f32[i]) == out_bf16[i] bit for bit — the two
 // launchers differ only in the epilogue store. This is the MoE down
 // projection's output (its partials feed an fp32 accumulation chain that
-// rounds to bf16 once, at the end — see models/glm/moe_layer.hpp).
+// rounds to bf16 once, at the end — see models/moe_layer.hpp).
 // last_row_only: write only row m-1 at its original output offset, retaining
 // the dispatch and accumulation order of the full m-row product. Earlier
 // output rows are untouched. Selecting an m=1 GEMV instead is not bitwise

@@ -588,8 +588,8 @@ GlmMhcConfig GlmTextConfig::mhc_config() const {
   return m;
 }
 
-GlmMoeConfig GlmTextConfig::moe_config() const {
-  GlmMoeConfig m;
+MoeConfig GlmTextConfig::moe_config() const {
+  MoeConfig m;
   m.hidden = hidden_size;
   m.inter = moe_intermediate_size;
   m.n_experts = n_routed_experts;
@@ -598,7 +598,7 @@ GlmMoeConfig GlmTextConfig::moe_config() const {
   m.routed_scaling_factor = routed_scaling_factor;
   m.norm_topk_prob = norm_topk_prob;
   m.swiglu_limit = swiglu_limit;
-  GlmMoeConfig::validate_config(m);
+  MoeConfig::validate_config(m);
   return m;
 }
 

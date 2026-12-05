@@ -62,17 +62,20 @@
 #include "kernels/bf12_companions.hpp"
 #include "kernels/draft_head.hpp"
 #include "kernels/gemm.hpp"
-#include "kernels/glm_spec.hpp"
+#include "kernels/spec_step.hpp"
 #include "kernels/l2_prefetch.hpp"
 #include "kernels/latent_format.hpp"
 #include "models/dsa_geometry.hpp"
 #include "models/dsa_layer.hpp"
 #include "models/dsa_state.hpp"
-#include "models/glm/moe_layer.hpp"
+#include "models/moe_layer.hpp"
 #include "models/glm_dsa/config.hpp"
 #include "models/glm_dsa/loader.hpp"
 
 namespace dgpp {
+namespace adapters {
+class Runtime;
+}
 
 class GlmDsaModel : public SessionModel<GlmDsaModel> {
  public:
@@ -120,6 +123,25 @@ class GlmDsaModel : public SessionModel<GlmDsaModel> {
   // closed), fresh state, every row's logits; the slot is closed after.
   // capture_layers: every layer's residual output [T, H] in layer_states.
   Outputs forward(const std::vector<int64_t>& token_ids, bool capture_layers = false);
+  struct ProjectionCapture {
+    std::string id;
+    std::vector<uint16_t> input;  // this rank's input-column slice
+    std::vector<float> output;    // shared: FP32 local partial; others: replicated widened BF16
+  };
+  struct ResearchOutputs {
+    Outputs prediction;  // raw last-prompt-position logits only
+    std::vector<ProjectionCapture> projections;
+    std::vector<uint16_t> residuals;  // [layers + 1, hidden]: embedding, boundaries, final norm
+  };
+  // A separate compiled walk: no capture branches/allocations in normal
+  // serving. The caller passes the explicit cluster research flag.
+  ResearchOutputs research_forward(const std::vector<int64_t>& token_ids, bool enabled);
+  // A bounded row slice of one immutable target, in this rank's input columns.
+  // Decode the resident representation to FP32 without rounding through BF16.
+  std::vector<float> research_projection_rows(const std::string& target_id, int row_begin,
+                                              int row_count, bool enabled);
+  void set_runtime_adapter(std::unique_ptr<adapters::Runtime> adapter, bool enabled);
+  bool has_runtime_adapter() const { return runtime_adapter_ != nullptr; }
   // A test's capture of the session walks too (the Qwen families' form):
   // every session prefill / step keeps its layer rows and DSA selections
   // (a sync per layer — diagnostics only). Process-wide.
@@ -143,6 +165,9 @@ class GlmDsaModel : public SessionModel<GlmDsaModel> {
   // The DSA configuration the pool and the layer run (the geometry's
   // formulas for a shape).
   static DsaConfig dsa_config(const GlmDsaTextConfig& cfg, int tp_world, bool mtp, LatentFormat format);
+  // One cache block's bytes across every pool plane (the NVMe cold tier's
+  // record, issue #26) for a shape that is not built yet.
+  static size_t kv_block_bytes_static(const GlmDsaTextConfig& cfg, int tp_world, bool mtp, LatentFormat format);
 
   const GlmDsaTextConfig& config() const { return cfg_; }
   const DsaStatePool& dsa_pool() const { return pool_; }
@@ -151,7 +176,10 @@ class GlmDsaModel : public SessionModel<GlmDsaModel> {
   // ---- the session core's hooks (engine/session_model.hpp) --------------------
   Outputs run_rows(const RowRun& run);
   void reset_slot_state(int req);
-  GlmSpecSegments spec_segments(int req, int snapshot_row0 = 0) const;
+  SpecSegments spec_segments(int req, int snapshot_row0 = 0) const;
+  // The snapshot is the pool's blocks and the two counters: a request may
+  // open on the first tokens of a deeper one.
+  bool attaches_within_snapshot() const { return true; }
   size_t snapshot_state_bytes() const { return kSnapshotStamp; }
   size_t draft_state_bytes() const { return 0; }
   void write_state_snapshot(int req, uint8_t* dst, int spec_row);
@@ -180,6 +208,7 @@ class GlmDsaModel : public SessionModel<GlmDsaModel> {
   void restore_chain_state(int) {}
 
  private:
+  std::unique_ptr<adapters::Runtime> runtime_adapter_;
   static constexpr int kBlockTokens = 128;
   static constexpr int kPrefillChunkTokens = 2048;
   // No state families beside the pool's blocks: a 16-byte zero stamp keeps
@@ -192,7 +221,7 @@ class GlmDsaModel : public SessionModel<GlmDsaModel> {
   DsaLayerWeights dsa_view(const GlmDsaAttnResident& a) const;
   // `hadamard32`: the layer's routed experts take the H32-rotated input
   // (the NF4I8 checkpoint's main layers; never the draft).
-  static GlmMoeWeights moe_view(const GlmDsaMoeResident& m, bool hadamard32, bool int8_activations = false);
+  static MoeWeights moe_view(const GlmDsaMoeResident& m, bool hadamard32, bool int8_activations = false);
   int moe_ordinal(int layer) const { return layer - cfg_.first_k_dense_replace; }
   int table_slots() const;
   int pool_layers() const { return cfg_.num_hidden_layers + (mtp_ ? 1 : 0); }
@@ -221,7 +250,11 @@ class GlmDsaModel : public SessionModel<GlmDsaModel> {
     const int32_t* span_lens = nullptr;
     int num_spans = 0;
   };
-  void enqueue_layer(const GlmDsaLayerResident& r, int pool_layer, uint16_t* resid, int T, const WalkRows& rows);
+  template <bool Research, bool Adapted = false>
+  Outputs run_rows_impl(const RowRun& run, ResearchOutputs* research);
+  template <bool Research, bool Adapted = false>
+  void enqueue_layer(const GlmDsaLayerResident& r, int pool_layer, uint16_t* resid, int T,
+                     const WalkRows& rows, ResearchOutputs* research = nullptr);
   // A layer's closing residual add (its folded FFN output) is deferred into
   // the next norm that reads the residual — the next layer's input norm,
   // the final norm or the draft head's — as one fused kernel
@@ -232,6 +265,8 @@ class GlmDsaModel : public SessionModel<GlmDsaModel> {
   void enqueue_dense(const GlmDsaDenseMlpResident& d, const uint16_t* x, int T, uint16_t* out);
   uint16_t* stage(uint16_t* fallback, int T, int width, bool capture);
   void fold(uint16_t* buf, int T, int width, bool capture);
+  uint16_t* adapter_rider(int layer, bool attention, uint16_t* buf, int T, int width, bool capture);
+  void fold_adapted(int layer, bool attention, uint16_t* buf, int T, int width, bool capture, uint16_t* rider);
 
   // The vocab-sharded embedding (the loader's setting at world > 1):
   // each rank gathers the rows it holds and one fold sums them — bitwise
@@ -267,13 +302,13 @@ class GlmDsaModel : public SessionModel<GlmDsaModel> {
   void* gemm_ws_ = nullptr;
   size_t gemm_ws_bytes_ = 0;
   GlmDsaGlobalsResident globals_;
-  GlmMoeConfig moe_cfg_;
+  MoeConfig moe_cfg_;
   DsaConfig dsa_cfg_;
   LatentFormat latent_format_ = LatentFormat::kBf16;
 
   // Layer objects (built at first use, rebound per layer).
   std::unique_ptr<DsaLayer> dsa_;
-  std::unique_ptr<GlmMoeLayer> moe_;
+  std::unique_ptr<MoeLayer> moe_;
 
   // The DSA pool (every layer's latent rows, the indexed layers' caches)
   // and the layer's shared scratch, both from one arena.
@@ -309,7 +344,7 @@ class GlmDsaModel : public SessionModel<GlmDsaModel> {
   void prefetch_ffn_side(const GlmDsaLayerResident& r);
   void prefetch_attention_side(int layer);
   void prefetch_head();
-  void prefetch_packed(const GlmPackedMatrix& m);
+  void prefetch_packed(const PackedMatrix& m);
 
   // The draft block (mtp_): its fusion scratch and residual (the window,
   // the counters and the feeds are the core's).

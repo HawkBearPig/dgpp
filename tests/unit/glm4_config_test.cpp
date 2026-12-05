@@ -94,7 +94,7 @@ DGPP_TEST(glm4_config_parses_the_release) {
   require(c.eos_token_ids.size() == 3 && c.eos_token_ids[0] == 151329, "eos");
   require(c.pad_token_id == 151329, "pad");
   require(c.fp4_group_size == 16 && c.kv_scales_present, "quantization");
-  const dgpp::GlmMoeConfig m = c.moe_config(384);
+  const dgpp::MoeConfig m = c.moe_config(384);
   require(m.inter == 384 && m.n_experts == 160 && m.top_k == 8 && m.n_shared_experts == 1, "moe_config");
   require(m.router_mode == dgpp::MoeRouterMode::SigmoidBias && m.swiglu_limit > 1e30f, "moe_config router");
 }

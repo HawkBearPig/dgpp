@@ -73,7 +73,7 @@ DGPP_TEST(glm_dsa_config_parses_the_release) {
               c.attention_bits_of(78) == 0,
           "attention_bits_of");
   require(c.expert_bits_of(3) == 4 && c.expert_bits_of(78) == 0 && c.shared_bits_of(50) == 8, "expert bits");
-  const dgpp::GlmMoeConfig m = c.moe_config(512);
+  const dgpp::MoeConfig m = c.moe_config(512);
   require(m.inter == 512 && m.n_experts == 256 && m.top_k == 8 && m.n_shared_experts == 1, "moe_config");
   require(m.router_mode == dgpp::MoeRouterMode::SigmoidBias && m.swiglu_limit > 1e30f, "moe_config router");
 }

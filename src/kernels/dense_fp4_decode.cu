@@ -8,7 +8,7 @@
 
 #include "common/cuda_check.hpp"
 #include "common/dtypes.hpp"
-#include "kernels/glm_moe_launch.hpp"
+#include "kernels/moe_launch.hpp"
 
 namespace dgpp {
 namespace {

@@ -52,6 +52,7 @@
 #include <cstring>
 #include <exception>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <memory>
 #include <mutex>
@@ -69,6 +70,7 @@
 #include "common/bf16_residency.hpp"
 #include "common/cuda_check.hpp"
 #include "common/log.hpp"
+#include "common/process_memory.hpp"
 #include "loaders/minijson.hpp"
 #include "loaders/resident_image.hpp"
 #include "loaders/safetensors.hpp"
@@ -486,22 +488,27 @@ size_t ResidentLayerStream<F>::staging_plan_bytes(const Config& cfg, int rank, i
 template <class F>
 void ResidentLayerStream<F>::check_resident_footprint_fits() const {
   const size_t footprint = resident_bytes(cfg_, rank_, world_, head_, resident_mtp_);
+  // The load's peak: the stack, the pinned staging mirror the constructor
+  // allocates beside it, and the driver's page records for both. No margin
+  // on top: a load that fits is not refused.
+  const size_t staging = std::max({capacity_, F::globals_bytes(cfg_, rank_, world_, head_), F::min_staging_bytes()});
+  const size_t need = footprint + staging +
+                      static_cast<size_t>(static_cast<double>(footprint + staging) * kDevicePageRecordShare);
   size_t free_bytes = 0, total_bytes = 0;
   if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) return;
   const size_t available = host_mem_available_bytes();
   constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
-  const size_t headroom = static_cast<size_t>(4 * kGiB);  // the serving plan's figure (2026-10-09; see models/glm/loader.cpp)
-  DGPP_LOG_INFO("{}: rank {} resident footprint {:.1f} GiB; device free {:.1f} of {:.1f} GiB, host "
-                "available {:.1f} GiB",
-                F::who(), rank_, footprint / kGiB, free_bytes / kGiB, total_bytes / kGiB,
+  DGPP_LOG_INFO("{}: rank {} resident footprint {:.1f} GiB, {:.1f} GiB with its staging mirror and page "
+                "records; device free {:.1f} of {:.1f} GiB, host available {:.1f} GiB",
+                F::who(), rank_, footprint / kGiB, need / kGiB, free_bytes / kGiB, total_bytes / kGiB,
                 available / kGiB);
-  free_bytes = std::max(free_bytes, available);
-  if (footprint + headroom > free_bytes)
-    throw std::runtime_error(
-        std::string(F::who()) + ": the resident model (" + std::to_string(footprint >> 30) +
-        " GiB + 4 GiB headroom) does not fit in the device's free memory (" +
-        std::to_string(free_bytes >> 30) +
-        " GiB) — free memory on this node, use a larger world, or run in streaming residency");
+  if (available) free_bytes = available;  // the kernel's figure: no reserves counted as free
+  if (need > free_bytes)
+    throw std::runtime_error(std::format(
+        "{}: the resident model ({:.1f} GiB, {:.1f} GiB with its staging mirror and the driver's page "
+        "records) does not fit in the node's available memory ({:.1f} GiB) — free memory on this node, use a "
+        "larger world, or run in streaming residency",
+        F::who(), footprint / kGiB, need / kGiB, free_bytes / kGiB));
 }
 
 // ---- the resident image ----------------------------------------------------

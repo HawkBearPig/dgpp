@@ -263,8 +263,8 @@ Glm4TextConfig Glm4TextConfig::from_json_file(const std::string& path) {
   return parse(parsed.root);
 }
 
-GlmMoeConfig Glm4TextConfig::moe_config(int local_inter) const {
-  GlmMoeConfig m;
+MoeConfig Glm4TextConfig::moe_config(int local_inter) const {
+  MoeConfig m;
   m.hidden = hidden_size;
   m.inter = local_inter;
   m.n_experts = n_routed_experts;
@@ -274,7 +274,7 @@ GlmMoeConfig Glm4TextConfig::moe_config(int local_inter) const {
   m.norm_topk_prob = norm_topk_prob;
   m.swiglu_limit = std::numeric_limits<float>::infinity();  // Glm4MoeMLP: no clamps
   m.router_mode = MoeRouterMode::SigmoidBias;
-  GlmMoeConfig::validate_config(m);
+  MoeConfig::validate_config(m);
   return m;
 }
 

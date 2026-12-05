@@ -200,8 +200,8 @@ __global__ void qkv_finish_kernel(const float* __restrict__ qkv, int64_t qkv_str
                                   int block_tokens, uint16_t* __restrict__ q_out, int64_t q_out_stride,
                                   uint16_t* __restrict__ k_cache, uint16_t* __restrict__ v_cache,
                                   float* __restrict__ k_scale, float* __restrict__ v_scale) {
-  using HL = HeadLane<DK, R>;
   dgpp_pdl_wait();
+  using HL = HeadLane<DK, R>;
   const int heads_total = local_heads + 2 * kv_heads;
   const int item = static_cast<int>(blockIdx.x) * (blockDim.x / 32) + threadIdx.x / 32;
   if (item >= rows * heads_total) return;
@@ -293,6 +293,22 @@ __device__ __forceinline__ void decode_fp8_piece(const uint4 codes, float scale,
   }
 }
 
+// Sixteen e4m3 codes as eight bf16 words of the codes' own values (exact,
+// no scale): the direct form, which applies a row's scale to its score and
+// to its probability.
+__device__ __forceinline__ void decode_fp8_piece_exact(const uint4 codes, uint32_t* words) {
+  const uint32_t c[4] = {codes.x, codes.y, codes.z, codes.w};
+#pragma unroll
+  for (int w = 0; w < 4; ++w) {
+    const uint16_t e0 = latent_fp8_code_bf16(static_cast<uint8_t>(c[w] & 0xFFu));
+    const uint16_t e1 = latent_fp8_code_bf16(static_cast<uint8_t>((c[w] >> 8) & 0xFFu));
+    const uint16_t e2 = latent_fp8_code_bf16(static_cast<uint8_t>((c[w] >> 16) & 0xFFu));
+    const uint16_t e3 = latent_fp8_code_bf16(static_cast<uint8_t>(c[w] >> 24));
+    words[2 * w] = static_cast<uint32_t>(e0) | (static_cast<uint32_t>(e1) << 16);
+    words[2 * w + 1] = static_cast<uint32_t>(e2) | (static_cast<uint32_t>(e3) << 16);
+  }
+}
+
 // The dot of a staged K row (bf16, 16-byte aligned) with the head's fp32
 // query: the fixed fp32 FMA order over d, eight elements per vector read.
 template <int DK>
@@ -316,7 +332,10 @@ __device__ __forceinline__ float tile_score(const uint16_t* __restrict__ krow_bf
   return acc;
 }
 
-template <int DK, bool kFp8>
+// kDirect (an fp8 cache only): the tile holds the codes' own values and a
+// token's K scale multiplies its score, its V scale its probability. The
+// other fp8 form stages each element times its scale, rounded to bf16.
+template <int DK, bool kFp8, bool kSelectedBlocks = false, bool kDirect = false>
 __global__ void attn_partial_kernel(const uint16_t* __restrict__ q, int64_t q_stride,
                                     const uint16_t* __restrict__ k_cache,
                                     const uint16_t* __restrict__ v_cache,
@@ -329,9 +348,10 @@ __global__ void attn_partial_kernel(const uint16_t* __restrict__ q, int64_t q_st
                                     float* __restrict__ m_ws, float* __restrict__ l_ws,
                                     float* __restrict__ c_ws,
                                     const float* __restrict__ k_scale,
-                                    const float* __restrict__ v_scale) {
-  constexpr int kRowStride = Geo<DK>::kRowStride;
+                                    const float* __restrict__ v_scale,
+                                    const int32_t* __restrict__ selected_blocks = nullptr) {
   dgpp_pdl_wait();
+  constexpr int kRowStride = Geo<DK>::kRowStride;
   extern __shared__ __align__(16) uint16_t smem[];
   const int hpk = local_heads / kv_heads;
   const int r = static_cast<int>(blockIdx.x);
@@ -344,10 +364,23 @@ __global__ void attn_partial_kernel(const uint16_t* __restrict__ q, int64_t q_st
   uint16_t* vt = kt + kTile * kRowStride;                 // [kTile][DV]
   float* qs = reinterpret_cast<float*>(vt + kTile * DV);  // [hpk][DK] the heads' queries, fp32
   float* pbuf = qs + hpk * DK;                            // [hpk][kTile] the tile's bf16-rounded probabilities
+  float* ksc = pbuf + hpk * kTile;                        // [kTile] the tile's K scales (kDirect)
+  float* vsc = ksc + kTile;                               // [kTile] the tile's V scales (kDirect)
 
   const int64_t p = pos[r];
   int64_t t_begin = 0, t_end = 0;
   if (p >= 0) {
+    if constexpr (kSelectedBlocks) {
+      // MiniMax MSA: each index head owns one KV head and selects a
+      // separate list of logical 128-token blocks. Each split covers one
+      // selected block, with causal masking inside the current block.
+      const int b = selected_blocks[(static_cast<int64_t>(r) * kv_heads + kvh) * n_split + s];
+      if (b >= 0) {
+        t_begin = static_cast<int64_t>(b) * block_tokens;
+        const int64_t e = t_begin + block_tokens;
+        t_end = e < p + 1 ? e : p + 1;
+      }
+    } else {
     const int64_t t_lo = window > 0 ? (p - window + 1 > 0 ? p - window + 1 : 0) : 0;
     const int64_t visible = p - t_lo + 1;
     const int64_t tiles = (visible + kTile - 1) / kTile;
@@ -358,6 +391,7 @@ __global__ void attn_partial_kernel(const uint16_t* __restrict__ q, int64_t q_st
       t_begin = t_lo + tile0 * kTile;
       const int64_t e = t_lo + tile1 * kTile;
       t_end = e < p + 1 ? e : p + 1;
+    }
     }
   }
   if (t_begin >= t_end) {
@@ -403,7 +437,15 @@ __global__ void attn_partial_kernel(const uint16_t* __restrict__ q, int64_t q_st
         const int64_t phys = static_cast<int64_t>(blk) * block_tokens + tok % block_tokens;
         const uint4 codes = *reinterpret_cast<const uint4*>(kc + phys * kwidth + kvh * DK + c16 * 16);
         uint32_t words[8];
-        decode_fp8_piece(codes, k_scale[phys * kv_heads + kvh], words);
+        if constexpr (kDirect) {
+          decode_fp8_piece_exact(codes, words);
+          if (c16 == 0) {
+            ksc[tt] = k_scale[phys * kv_heads + kvh];
+            vsc[tt] = v_scale[phys * kv_heads + kvh];
+          }
+        } else {
+          decode_fp8_piece(codes, k_scale[phys * kv_heads + kvh], words);
+        }
         uint32_t* dst = reinterpret_cast<uint32_t*>(kt + tt * kRowStride) + c16 * 8;
 #pragma unroll
         for (int w = 0; w < 8; ++w) dst[w] = words[w];
@@ -416,7 +458,10 @@ __global__ void attn_partial_kernel(const uint16_t* __restrict__ q, int64_t q_st
         const int64_t phys = static_cast<int64_t>(blk) * block_tokens + tok % block_tokens;
         const uint4 codes = *reinterpret_cast<const uint4*>(vc + phys * vwidth + kvh * DV + c16 * 16);
         uint32_t words[8];
-        decode_fp8_piece(codes, v_scale[phys * kv_heads + kvh], words);
+        if constexpr (kDirect)
+          decode_fp8_piece_exact(codes, words);
+        else
+          decode_fp8_piece(codes, v_scale[phys * kv_heads + kvh], words);
         uint4* dst = reinterpret_cast<uint4*>(vt + tt * DV + c16 * 16);
         dst[0] = make_uint4(words[0], words[1], words[2], words[3]);
         dst[1] = make_uint4(words[4], words[5], words[6], words[7]);
@@ -451,19 +496,23 @@ __global__ void attn_partial_kernel(const uint16_t* __restrict__ q, int64_t q_st
     float score = -INFINITY;
     if (lane < n) {
       score = tile_score<DK>(kt + lane * kRowStride, myq) * scale;
+      if constexpr (kDirect) score *= ksc[lane];
     }
     const float tile_max = warp_max(score);
     const float m_new = fmaxf(m_run, tile_max);
     const float rescale = expf(m_run - m_new);  // 0 when m_run is -inf
     const float e = lane < n ? expf(score - m_new) : 0.f;
     l_run = l_run * rescale + warp_sum(e);
-    pbuf[warp * kTile + lane] = round_bf16(e);
+    // MiniMax's baseline keeps probabilities in FP32. Rounding each
+    // block's unnormalized probabilities perturbs its sensitive routers.
+    // The other families retain their existing BF16 probability recipe.
+    pbuf[warp * kTile + lane] = kSelectedBlocks ? e : round_bf16(e);
 #pragma unroll
     for (int i = 0; i < 4; ++i) creg[i] *= rescale;
     __syncwarp();
     // The V accumulation: lane owns dims [4l, 4l + 4).
     for (int tt = 0; tt < n; ++tt) {
-      const float pt = pbuf[warp * kTile + tt];
+      const float pt = kDirect ? pbuf[warp * kTile + tt] * vsc[tt] : pbuf[warp * kTile + tt];
       const uint2 vv = *reinterpret_cast<const uint2*>(vt + tt * DV + lane * 4);
       creg[0] = fmaf(pt, bf16_bits_to_float(static_cast<uint16_t>(vv.x & 0xFFFFu)), creg[0]);
       creg[1] = fmaf(pt, bf16_bits_to_float(static_cast<uint16_t>(vv.x >> 16)), creg[1]);
@@ -678,9 +727,9 @@ __device__ __forceinline__ void store_tile_pieces(int64_t t0, int64_t t_end, con
 
 template <int DK, int R, bool kFp8>
 __global__ void __launch_bounds__(kFusedMaxThreads) attn_fused_kernel(SinkAttnFusedArgs a) {
+  dgpp_pdl_wait();
   using HL = HeadLane<DK, R>;
   constexpr int kRowStride = Geo<DK>::kRowStride;
-  dgpp_pdl_wait();
   extern __shared__ __align__(16) uint16_t smem[];
   __shared__ int s_last;
   const int hpk = a.local_heads / a.kv_heads;
@@ -1016,7 +1065,7 @@ void attn_partial(const uint16_t* q, int64_t q_stride, const uint16_t* k_cache, 
                   const int32_t* req_ids, const int64_t* pos, int rows, int n_split, int local_heads, int kv_heads,
                   int block_tokens, const int32_t* block_tables, int blocks_per_request, int window, float scale,
                   const float* sink, float* m_ws, float* l_ws, float* c_ws, cudaStream_t stream,
-                  const float* k_scale, const float* v_scale) {
+                  const float* k_scale, const float* v_scale, bool fp8_direct) {
   constexpr int kRowStride = Geo<DK>::kRowStride;
   if (rows <= 0) return;
   if (!q || !k_cache || !v_cache || !req_ids || !pos || !block_tables || !m_ws || !l_ws || !c_ws)
@@ -1034,7 +1083,13 @@ void attn_partial(const uint16_t* q, int64_t q_stride, const uint16_t* k_cache, 
   const size_t smem = static_cast<size_t>(kTile) * kRowStride * 2 + static_cast<size_t>(kTile) * DV * 2 +
                       static_cast<size_t>(hpk) * DK * 4 + static_cast<size_t>(hpk) * kTile * 4;
   const dim3 grid(static_cast<unsigned>(rows), static_cast<unsigned>(n_split), static_cast<unsigned>(kv_heads));
-  if (k_scale != nullptr)
+  if (fp8_direct && k_scale == nullptr)
+    throw std::invalid_argument("sink_attn_partial: the direct form reads an fp8 cache");
+  if (fp8_direct)
+    attn_partial_kernel<DK, true, false, true><<<grid, hpk * 32, smem + 2 * kTile * sizeof(float), stream>>>(
+        q, q_stride, k_cache, v_cache, req_ids, pos, n_split, local_heads, kv_heads, block_tokens, block_tables,
+        blocks_per_request, window, scale, sink, m_ws, l_ws, c_ws, k_scale, v_scale);
+  else if (k_scale != nullptr)
     attn_partial_kernel<DK, true><<<grid, hpk * 32, smem, stream>>>(
         q, q_stride, k_cache, v_cache, req_ids, pos, n_split, local_heads, kv_heads, block_tokens, block_tables,
         blocks_per_request, window, scale, sink, m_ws, l_ws, c_ws, k_scale, v_scale);

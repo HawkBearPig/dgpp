@@ -24,16 +24,17 @@
 #include <cuda_runtime.h>
 
 #include "core/graph.hpp"
+#include "engine/cache_planes.hpp"
 #include "engine/paged_blocks.hpp"
 #include "engine/session_model.hpp"
-#include "models/glm/moe.hpp"
+#include "models/moe.hpp"
 #include "models/qwen/dflash.hpp"
 #include "models/qwen/moe_layer.hpp"
 #include "kernels/bf12_companions.hpp"
 #include "kernels/draft_head.hpp"
 #include "kernels/gemm.hpp"
-#include "kernels/glm_moe_launch.hpp"
-#include "kernels/glm_spec.hpp"
+#include "kernels/moe_launch.hpp"
+#include "kernels/spec_step.hpp"
 #include "loaders/resident_stream.hpp"
 #include "models/quant_matrix.hpp"
 #include "common/image_input.hpp"
@@ -147,6 +148,13 @@ class Qwen35KvPool {
   // Every layer's rows of physical block `src` into `dst`, stream-ordered.
   void copy_block_contents(int32_t src, int32_t dst, cudaStream_t stream);
   int32_t block_refcount(int32_t block) const { return table_.block_refcount(block); }
+  // The NVMe cold tier's view (issue #26, engine/cache_planes.hpp): the
+  // block's identity (its id and the generation of its contents) and every
+  // plane a block spans (each Full layer's K and V rows — bf16 or e4m3
+  // codes at the layers' shipped scales — then the drafter's planes over
+  // the same table: the regions copy_block_contents walks).
+  uint64_t block_identity(int32_t block) const { return table_.block_identity(block); }
+  std::vector<CachePlane> planes() const;
 
  private:
   Qwen35KvPoolShape shape_;
@@ -261,6 +269,12 @@ class Qwen35Model : public SessionModel<Qwen35Model> {
   // Prefix-snapshot arena size: all GDN recurrent + conv state of one slot.
   static size_t session_snapshot_bytes(const Qwen35TextConfig& cfg, int world, bool mtp);
   size_t session_snapshot_bytes() const { return session_snapshot_bytes(cfg_, 1, mtp_); }
+  // One cache block's bytes across every pool plane (the NVMe cold tier's
+  // record, issue #26) for a shape that is not built yet: the pool
+  // plan_memory sizes, with the drafter's planes and the K/V format.
+  static size_t kv_block_bytes_static(const Qwen35TextConfig& cfg, int rank, int world, bool mtp,
+                                      const std::string& dflash2_dir = "",
+                                      LatentFormat kv_format = LatentFormat::kBf16);
   static MemoryPlan plan_memory(const Qwen35TextConfig& cfg, int max_tokens, int64_t max_cache_tokens,
                                 int rank, int world, LoaderResidency residency, int max_requests,
                                 bool mtp = false, int decode_rows = 0,
@@ -309,7 +323,7 @@ class Qwen35Model : public SessionModel<Qwen35Model> {
   // ---- the session core's hooks (engine/session_model.hpp) --------------------
   typename Base::Outputs run_rows(const typename Base::RowRun& run);
   void reset_slot_state(int req);
-  GlmSpecSegments spec_segments(int req, int snapshot_row0 = 0) const;
+  SpecSegments spec_segments(int req, int snapshot_row0 = 0) const;
   size_t snapshot_state_bytes() const;
   // Paged K/V: the draft block reads its own pool plane, so there is no
   // draft ring to snapshot; the core's window row rides the core plan.
@@ -474,7 +488,7 @@ class Qwen35Model : public SessionModel<Qwen35Model> {
   // before the MLP fold. Bit-identical on or off: nothing is written.
   void prefetch_add(const void* p, size_t bytes);
   void prefetch_bf16(const uint16_t* w, size_t bytes);
-  void prefetch_fp8(const GlmQuantMatrix& q);
+  void prefetch_fp8(const QuantMatrix& q);
   void prefetch_ffn_side(const Qwen35LayerResident& r);
   void prefetch_attention_side(int layer);
   void prefetch_head();
@@ -511,7 +525,7 @@ class Qwen35Model : public SessionModel<Qwen35Model> {
   // head at construction under engine.draft_head.
   DraftHead draft_head_;
   HeadMatrix draft_head_matrix() const;
-  GlmQuantMatrix head_fp8_view_;  // the boot fp8 head copy as a matrix view (head_fp8_ / head_scales_)
+  QuantMatrix head_fp8_view_;  // the boot fp8 head copy as a matrix view (head_fp8_ / head_scales_)
   // The bf16 decode weights' 12-bit companions (engine.bf16_weights, #88):
   // the DFlash2 drafter's layers and fc taps, the MTP fc, the bf16 lm head.
   // This family keeps the bf16 bytes beside them under either packed mode
@@ -635,7 +649,7 @@ class Qwen35Model : public SessionModel<Qwen35Model> {
   MoeExpertView* fp4_views_ = nullptr;  // [layers x 3] resident, [3] slot streaming
   int fp4_view_layers_ = 0;             // 0 = slot mode (streaming)
   // MoE MLP (is_moe): the routed chain over this rank's expert slice.
-  GlmMoeConfig moe_cfg_ = {};
+  MoeConfig moe_cfg_ = {};
   std::unique_ptr<QwenMoeLayer> moe_;
   // MTP draft scratch at max_tokens rows (null when MTP is off): embed rows
   // and their norm, the gathered/gated main hidden and its norm, the

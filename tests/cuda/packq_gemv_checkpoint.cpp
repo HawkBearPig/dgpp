@@ -81,7 +81,7 @@ std::vector<uint16_t> run(const Slice& s, const std::vector<uint16_t>& act, int 
   std::memcpy(packed, s.packed.data(), s.packed.size() * 4);
   std::memcpy(scales, s.scales.data(), s.scales.size() * 2);
   std::memcpy(d_act, act.data(), act.size() * 2);
-  const dgpp::GlmPackedMatrix w{packed, scales, s.n, s.k, s.bits};
+  const dgpp::PackedMatrix w{packed, scales, s.n, s.k, s.bits};
   if (mma)
     dgpp::launch_packq_gemm_bf16(d_act, s.k, w, out, m, s.n, s.k, nullptr);
   else

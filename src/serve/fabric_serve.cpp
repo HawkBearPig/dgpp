@@ -1,9 +1,11 @@
 #include "serve/fabric_serve.hpp"
+#include "serve/nvme_cache_check.hpp"
 
 #include <format>
 
 #include <cstdlib>
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -172,8 +174,12 @@ std::string encode_journal_tick(const GenerationService::PassEvents& events) {
         out += "]";
       }
       if (r.no_cache) out += ",\"nc\":1";
+      if (!r.cache_key.empty()) {
+        out += ",\"ck\":";
+        append_json_string(&out, r.cache_key);
+      }
       if (!r.images.empty()) {
-        validate_image_inputs(r.images, r.prompt.size());
+        validate_image_inputs(r.images, r.prompt.size(), true);
         out += ",\"images\":[";
         for (size_t j = 0; j < r.images.size(); ++j) {
           const auto& im = r.images[j];
@@ -189,6 +195,24 @@ std::string encode_journal_tick(const GenerationService::PassEvents& events) {
           out += ',';
           append_json_int(&out, im.grid);
           out += ',';
+          // A padded canvas names its content region. An image without one
+          // keeps the entry it always had.
+          if (im.valid_width > 0) {
+            out += '[';
+            append_json_int(&out, im.valid_width);
+            out += ',';
+            append_json_int(&out, im.valid_height);
+            out += "],";
+          }
+          if (im.is_video()) {
+            append_json_int(&out, im.frames);
+            out += ",[";
+            for (size_t k = 0; k < im.frame_offsets.size(); ++k) {
+              if (k) out += ',';
+              append_json_int(&out, im.frame_offsets[k]);
+            }
+            out += "],";
+          }
           append_json_string(
               &out, encode_base64(std::string_view(reinterpret_cast<const char*>(im.rgb.data()),
                                                    im.rgb.size())));
@@ -238,6 +262,13 @@ std::string encode_journal_tick(const GenerationService::PassEvents& events) {
         append_json_int(&out, g.logprobs);
         out += ",\"s\":\"" + hex64(r.seed) + "\"}";
       }
+      // The loop guidance strength rides on its own, only when the request
+      // names one (a deployment with loop guidance resolves every request's):
+      // a greedy guided request carries no sampling spec.
+      if (r.sampling.loop_guidance >= 0.0f) {
+        out += ",\"lg\":";
+        append_json_int(&out, float_bits(r.sampling.loop_guidance));
+      }
       // The grammar (M6 6g) rides only when active: mode, the parallel
       // flag, the named function, the tools with their closed key sets.
       if (r.grammar.active()) {
@@ -271,15 +302,21 @@ std::string encode_journal_tick(const GenerationService::PassEvents& events) {
             }
             out.push_back(']');
           }
-          // The typed arguments (M6 6i): only the constrained ones ride.
+          // The typed arguments (M6 6i): the constrained ones ride, and so
+          // does every argument that keeps its schema. The formats that type
+          // a call from the schemas alone (recursive XML, a JSON call body)
+          // keep a free string's and an enum's too, and a peer rank builds
+          // its grammar from them as rank 0 does.
+          const auto rides = [](const dgpp::text::GrammarArg& a) {
+            return a.kind != dgpp::text::GrammarArg::Kind::kFree || !a.schema.empty();
+          };
           bool any_typed = false;
-          for (const auto& a : gr.tools[t].args)
-            any_typed = any_typed || a.kind != dgpp::text::GrammarArg::Kind::kFree;
+          for (const auto& a : gr.tools[t].args) any_typed = any_typed || rides(a);
           if (any_typed) {
             out += ",\"a\":[";
             bool first = true;
             for (const auto& a : gr.tools[t].args) {
-              if (a.kind == dgpp::text::GrammarArg::Kind::kFree) continue;
+              if (!rides(a)) continue;
               if (!first) out.push_back(',');
               first = false;
               out += "{\"k\":";
@@ -288,12 +325,20 @@ std::string encode_journal_tick(const GenerationService::PassEvents& events) {
                 out += ",\"j\":";
                 append_json_string(&out, a.schema);
               } else {
-                out += ",\"t\":[";
-                for (size_t i = 0; i < a.texts.size(); ++i) {
-                  if (i != 0) out.push_back(',');
-                  append_json_string(&out, a.texts[i]);
+                if (a.kind == dgpp::text::GrammarArg::Kind::kText) {
+                  out += ",\"t\":[";
+                  for (size_t i = 0; i < a.texts.size(); ++i) {
+                    if (i != 0) out.push_back(',');
+                    append_json_string(&out, a.texts[i]);
+                  }
+                  out.push_back(']');
                 }
-                out.push_back(']');
+                // The kept schema of an argument the grammar does not run
+                // under the JSON machine by itself.
+                if (!a.schema.empty()) {
+                  out += ",\"x\":";
+                  append_json_string(&out, a.schema);
+                }
               }
               out.push_back('}');
             }
@@ -330,6 +375,17 @@ std::string encode_journal_tick(const GenerationService::PassEvents& events) {
     }
     out.push_back(']');
   }
+  // The NVMe cold tier's commits (issue #26): [op, ok] pairs, op as a
+  // decimal string (a uint64), applied before the tick on every rank.
+  if (!events.disk_commits.empty()) {
+    out += ",\"dk\":[";
+    for (size_t i = 0; i < events.disk_commits.size(); ++i) {
+      if (i != 0) out.push_back(',');
+      out += "[\"" + std::to_string(events.disk_commits[i].op) + "\"," +
+             (events.disk_commits[i].ok ? "1" : "0") + "]";
+    }
+    out.push_back(']');
+  }
   // The prefix cache's cross-rank check (M7): rank 0's decision digest
   // after the previous tick, as a decimal string (a uint64 is not a JSON
   // number the reader can trust to survive). A cache-less rank 0 writes
@@ -348,9 +404,50 @@ std::string encode_journal_tick(const GenerationService::PassEvents& events) {
 }
 
 std::string encode_journal_stop() { return "{\"op\":\"stop\"}"; }
+
+std::string encode_disk_status(uint64_t op, bool ok) {
+  return "disk " + std::to_string(op) + " " + (ok ? "1" : "0");
+}
+
+bool decode_disk_status(std::string_view line, uint64_t* op, bool* ok) {
+  unsigned long long o = 0;
+  int verdict = -1;
+  char tail = 0;
+  const std::string text(line);
+  if (std::sscanf(text.c_str(), "disk %llu %d%c", &o, &verdict, &tail) != 2) return false;
+  if (o == 0 || (verdict != 0 && verdict != 1)) return false;
+  *op = static_cast<uint64_t>(o);
+  *ok = verdict == 1;
+  return true;
+}
+
+void DiskCommitCollector::add(int rank, uint64_t op, bool ok) {
+  if (op == 0) throw std::invalid_argument("DiskCommitCollector: op 0");
+  if (rank < 0 || rank >= world_) throw std::out_of_range("DiskCommitCollector: rank outside the world");
+  Pending& p = pending_[op];
+  if (std::find(p.ranks.begin(), p.ranks.end(), rank) != p.ranks.end())
+    throw std::runtime_error("DiskCommitCollector: rank " + std::to_string(rank) + " reported op " +
+                             std::to_string(op) + " twice — the return path diverged");
+  p.ranks.push_back(rank);
+  ++p.reports;
+  p.ok = p.ok && ok;
+}
+
+std::vector<dgpp::sched::Scheduler::DiskCommit> DiskCommitCollector::take_ready() {
+  std::vector<dgpp::sched::Scheduler::DiskCommit> out;
+  for (auto it = pending_.begin(); it != pending_.end();) {
+    if (it->second.reports < world_) {
+      ++it;
+      continue;
+    }
+    out.push_back({it->first, it->second.ok});
+    it = pending_.erase(it);
+  }
+  return out;
+}
 std::string encode_journal_warm(const dgpp::sched::AdmissionPolicy& policy,
                                 int prefix_slots,
-                                const std::string& config_digest) {
+                                const std::string& config_digest, bool disk_adopt) {
   std::string out = "{\"op\":\"warm\",\"adm\":" +
                     std::to_string(static_cast<int>(policy.mode)) +
                     ",\"win\":" + std::to_string(policy.window_tokens) +
@@ -366,10 +463,14 @@ std::string encode_journal_warm(const dgpp::sched::AdmissionPolicy& policy,
   if (policy.prefill_early_admission) out += ",\"pfearly\":1";
   if (policy.prefix_min_tokens > 0) out += ",\"pmin\":" + std::to_string(policy.prefix_min_tokens);
   if (policy.prefix_head_snapshots) out += ",\"phead\":1";
+  if (policy.prefix_partial_hits) out += ",\"ppart\":1";
+  if (policy.prefix_pin_max_pct != 50) out += ",\"ppin\":" + std::to_string(policy.prefix_pin_max_pct);
   if (!config_digest.empty()) {
     out += ",\"cfg\":";
     append_json_string(&out, config_digest);
   }
+  // The NVMe cache's previous index: every rank adopts it, or none does.
+  if (disk_adopt) out += ",\"da\":1";
   out.push_back('}');
   return out;
 }
@@ -381,6 +482,10 @@ std::string encode_journal_settings(const WorldSettings& s) {
   append_json_string(&out, s.model);
   out += ",\"ckpt\":";
   append_json_string(&out, s.checkpoint);
+  if (!s.runtime_adapter_id.empty()) {
+    out += ",\"runtime_adapter_id\":";
+    append_json_string(&out, s.runtime_adapter_id);
+  }
   out += std::format(
       ",\"world\":{},\"fabric\":{},\"conc\":{},\"kv\":{},\"maxtok\":{},\"queue\":{},"
       "\"eos\":{},\"graph\":{},\"mtp\":{},\"mtpd\":{},\"batchmin\":{},\"cand\":{},\"pcgib\":{:.17g},"
@@ -391,6 +496,8 @@ std::string encode_journal_settings(const WorldSettings& s) {
   append_json_string(&out, s.admission);
   if (s.prefill_budget_tokens != 0) out += ",\"pfbudget\":" + std::to_string(s.prefill_budget_tokens);
   if (s.prefill_idle_budget_tokens > 0) out += ",\"pfidle\":" + std::to_string(s.prefill_idle_budget_tokens);
+  if (s.prefill_chunk_tokens > 0) out += ",\"pfchunk\":" + std::to_string(s.prefill_chunk_tokens);
+  if (!s.decode_attention_runs) out += ",\"attnruns\":0";
   if (s.decode_gap_target_ms > 0) out += ",\"gapms\":" + std::to_string(s.decode_gap_target_ms);
   if (s.first_token_target_ms > 0) out += ",\"ttftms\":" + std::to_string(s.first_token_target_ms);
   append_latency_tuning(out, s.prefill_latency);
@@ -398,10 +505,23 @@ std::string encode_journal_settings(const WorldSettings& s) {
   else if (*s.prefill_early_admission) out += ",\"pfearly\":1";
   if (s.prefix_min_tokens > 0) out += ",\"pmin\":" + std::to_string(s.prefix_min_tokens);
   if (s.prefix_head_snapshots) out += ",\"phead\":1";
+  if (s.prefix_partial_hits) out += ",\"ppart\":1";
+  if (s.prefix_pin_max_pct != 50) out += ",\"ppin\":" + std::to_string(s.prefix_pin_max_pct);
   out += std::format(",\"win\":{},\"pace\":{:.17g},\"inflight\":{},\"rdv\":{},\"stats\":{:.17g},\"ric\":{},\"kvdt\":",
       s.admission_window, s.bulk_pace_gbps, s.bulk_inflight, s.rendezvous_timeout_ms,
       s.stats_interval_s, s.reasoning_in_content ? 1 : 0);
   append_json_string(&out, s.kv_dtype);
+  // The NVMe cold tier (issue #26): written only when on, so a record
+  // without it is byte for byte the earlier format.
+  if (s.nvme_cache)
+    out += std::format(",\"nvme\":1,\"nvmegib\":{:.17g},\"nvmemin\":{},\"nvmechunk\":{},\"nvmeops\":{},\"nvmereserve\":{:.17g},\"nvmepersist\":{},\"nvmeto\":{}",
+                       s.nvme_cache_capacity_gib, s.nvme_cache_min_tokens, s.nvme_cache_chunk_mib,
+                       s.nvme_cache_max_ops, s.nvme_cache_reserve_gib, s.nvme_cache_persist ? 1 : 0,
+                       s.nvme_cache_op_timeout_s);
+  if (s.nvme_cache && !s.nvme_cache_reuse_binding.empty()) {
+    out += ",\"nvmereuse\":";
+    append_json_string(&out, s.nvme_cache_reuse_binding);
+  }
   out += ",\"ngt\":";
   append_json_string(&out, s.ngram_table);
   out += ",\"dw\":";
@@ -422,6 +542,9 @@ std::string encode_journal_settings(const WorldSettings& s) {
                      s.prefill_fp8_per_tensor ? 1 : 0);
   out += ",\"pfact\":";
   append_json_string(&out, s.prefill_activations);
+  out += ",\"act\":";
+  append_json_string(&out, s.activations);
+  out += std::format(",\"lpg\":{},\"lpgw\":{}", s.loop_guidance ? 1 : 0, float_bits(s.loop_guidance_strength));
   out += ",\"pfattn\":";
   append_json_string(&out, s.prefill_attention);
   out += ",\"dcattn\":";
@@ -450,6 +573,13 @@ std::string encode_journal_settings(const WorldSettings& s) {
   out += std::format(",\"compact\":{}", s.compact_batches ? 1 : 0);
   out += ",\"pf\":";
   append_json_string(&out, s.prefill);
+  // The Dory1.0-4B loop keys (docs/dory_plan.md D1, D2): the family is
+  // world-1, so no peer ever reads them — carried for the uniform rule
+  // (every lever rides the settings record) and the digest. Records before
+  // them carry none: the checkpoint's loops, per_loop.
+  if (s.dory_loops > 0) out += ",\"dlp\":" + std::to_string(s.dory_loops);
+  out += ",\"dkv\":";
+  append_json_string(&out, s.dory_kv_cache);
   out += ",\"pfd\":";
   append_json_string(&out, s.prefill_dense);
   out += std::format(",\"pfo\":{}", s.prefill_fold_overlap ? 1 : 0);
@@ -489,6 +619,13 @@ std::string encode_journal_settings(const WorldSettings& s) {
   // a missing key to 0; a peer without the key would differ in the digest
   // and refuse the world, as every setting does).
   if (s.mtp_schedule_options > 0) out += std::format(",\"msopt\":{}", s.mtp_schedule_options);
+  // The plan check's reserve: absent at its default of none.
+  if (s.memory_headroom_gib != 0.0) out += std::format(",\"mhgib\":{:.17g}", s.memory_headroom_gib);
+  // The live-request limit (2026-11-15): absent when 0, like the cap above.
+  if (s.mtp_schedule_max_live > 0) out += std::format(",\"msml\":{}", s.mtp_schedule_max_live);
+  // The per-request verify depth: absent when off, like the two above.
+  if (s.mtp_schedule_per_request) out += ",\"mspr\":1";
+  if (s.mtp_schedule_best_option) out += ",\"msbo\":1";
   out += ",\"mdr\":";
   append_json_string(&out, s.mtp_draft);
   out += std::format(",\"mdt\":{:.17g}", s.mtp_draft_temperature);
@@ -611,6 +748,12 @@ JournalRecord decode_journal_line(std::string_view line) {
   if (op == "settings") {
     rec.settings = true;
     WorldSettings& s = rec.world_settings;
+    if (const auto* adapter = v.find("runtime_adapter_id")) {
+      if (!adapter->is_string() || adapter->as_string().size() != 64 ||
+          adapter->as_string().find_first_not_of("0123456789abcdef") != std::string_view::npos)
+        throw std::runtime_error("journal: invalid runtime_adapter_id");
+      s.runtime_adapter_id = std::string(adapter->as_string());
+    }
     const auto num = [&](const char* key) -> const dgpp::minijson::Value& {
       const dgpp::minijson::Value& f = field(v, key, "settings");
       if (!f.is_number())
@@ -655,6 +798,19 @@ JournalRecord decode_journal_line(std::string_view line) {
         throw std::runtime_error("journal: settings record with a bad idle prefill budget");
       s.prefill_idle_budget_tokens = static_cast<int>(budget->as_int());
     }
+    if (const auto* chunk = v.find("pfchunk")) {
+      if (!chunk->is_number() || chunk->as_int() < 0 || chunk->as_int() > (1 << 20))
+        throw std::runtime_error("journal: settings record with a bad prefill chunk");
+      s.prefill_chunk_tokens = static_cast<int>(chunk->as_int());
+    } else {
+      s.prefill_chunk_tokens = 0;
+    }
+    if (const auto* runs = v.find("attnruns")) {
+      if (!runs->is_number()) throw std::runtime_error("journal: settings record with a bad decode attention switch");
+      s.decode_attention_runs = runs->as_int() != 0;
+    } else {
+      s.decode_attention_runs = true;
+    }
     if (const auto* early = v.find("pfearly")) {
       if (!early->is_number() || (early->as_double() != -1 && early->as_double() != 0 && early->as_double() != 1))
         throw std::runtime_error("journal: settings record with a bad early admission mode");
@@ -669,12 +825,53 @@ JournalRecord decode_journal_line(std::string_view line) {
       s.prefix_min_tokens = static_cast<int>(pmin->as_int());
     }
     if (v.find("phead")) s.prefix_head_snapshots = flag("phead");
+    if (v.find("ppart")) s.prefix_partial_hits = flag("ppart");
+    if (const auto* ppin = v.find("ppin")) {
+      if (!ppin->is_number() || ppin->as_int() < 0 || ppin->as_int() > 100)
+        throw std::runtime_error("journal: settings record with a bad prefix pin cap");
+      s.prefix_pin_max_pct = static_cast<int>(ppin->as_int());
+    }
     s.bulk_pace_gbps = num("pace").as_double();
     s.bulk_inflight = static_cast<int>(num("inflight").as_int());
     s.rendezvous_timeout_ms = static_cast<int>(num("rdv").as_int());
     s.stats_interval_s = num("stats").as_double();
     s.reasoning_in_content = flag("ric");
     s.kv_dtype = std::string(field(v, "kvdt", "settings").as_string());
+    // The NVMe cold tier (issue #26): absent = off.
+    if (v.find("nvme")) {
+      s.nvme_cache = flag("nvme");
+      s.nvme_cache_capacity_gib = num("nvmegib").as_double();
+      if (!(s.nvme_cache_capacity_gib >= 0.0) || (s.nvme_cache && !(s.nvme_cache_capacity_gib > 0.0)))
+        throw std::runtime_error("journal: settings record with a bad NVMe cache capacity");
+      s.nvme_cache_min_tokens = num("nvmemin").as_int();
+      if (s.nvme_cache_min_tokens < 0)
+        throw std::runtime_error("journal: settings record with a bad NVMe cache minimum");
+      // The pacing, op bound and reserve keys (absent in records before
+      // 2026-10-27: the defaults they ran with).
+      if (v.find("nvmechunk")) {
+        s.nvme_cache_chunk_mib = num("nvmechunk").as_int();
+        s.nvme_cache_max_ops = num("nvmeops").as_int();
+        s.nvme_cache_reserve_gib = num("nvmereserve").as_double();
+        if (s.nvme_cache_chunk_mib < 4 || s.nvme_cache_chunk_mib > 4096 || s.nvme_cache_max_ops < 1 ||
+            s.nvme_cache_max_ops > 256 || !(s.nvme_cache_reserve_gib >= 0.0))
+          throw std::runtime_error("journal: settings record with a bad NVMe cache chunk, op bound or reserve");
+        s.nvme_cache_persist = v.find("nvmepersist") ? flag("nvmepersist") : true;
+        // The op bound (absent in records before 2026-10-28: never).
+        if (v.find("nvmeto")) {
+          s.nvme_cache_op_timeout_s = num("nvmeto").as_int();
+          if (s.nvme_cache_op_timeout_s < 0 || s.nvme_cache_op_timeout_s > 86400)
+            throw std::runtime_error("journal: settings record with a bad NVMe cache op timeout");
+        } else {
+          s.nvme_cache_op_timeout_s = 0;
+        }
+      }
+    }
+    if (const auto* reuse = v.find("nvmereuse")) {
+      if (!reuse->is_string() || !valid_nvme_cache_binding(std::string(reuse->as_string())) ||
+          !s.nvme_cache || !s.nvme_cache_persist)
+        throw std::runtime_error("journal: settings record with a bad NVMe cache reuse binding");
+      s.nvme_cache_reuse_binding = std::string(reuse->as_string());
+    }
     // Records before 2026-09-10 carry no table residency: resident.
     if (const dgpp::minijson::Value* ngt = v.find("ngt")) s.ngram_table = std::string(ngt->as_string());
     if (const auto* head = v.find("fp8_head")) {
@@ -704,6 +901,12 @@ JournalRecord decode_journal_line(std::string_view line) {
     if (v.find("pffp8")) s.prefill_fp8_gemm = flag("pffp8");
     if (v.find("pfpt")) s.prefill_fp8_per_tensor = flag("pfpt");  // 2026-10-03: the 27B recipe
     if (const dgpp::minijson::Value* pa = v.find("pfact")) s.prefill_activations = std::string(pa->as_string());
+    if (const dgpp::minijson::Value* a = v.find("act")) s.activations = std::string(a->as_string());
+    if (s.activations != "bf16" && s.activations != "native")
+      throw std::runtime_error("journal: settings record with invalid activation recipe");
+    // Loop guidance (2026-11-25): records before it carry none (off).
+    if (v.find("lpg")) s.loop_guidance = flag("lpg");
+    if (v.find("lpgw")) s.loop_guidance_strength = float_from_bits(static_cast<uint32_t>(num("lpgw").as_int()));
     // The prefill attention's arithmetic (2026-10-16): records before it carry none (bf16).
     if (const dgpp::minijson::Value* pt = v.find("pfattn")) s.prefill_attention = std::string(pt->as_string());
     if (const dgpp::minijson::Value* dt = v.find("dcattn")) s.decode_attention = std::string(dt->as_string());
@@ -734,6 +937,13 @@ JournalRecord decode_journal_line(std::string_view line) {
     if (v.find("npre")) s.ngram_prestage = flag("npre");
     // Records before 2026-09-14 carry no prefill mode: bounded.
     if (const dgpp::minijson::Value* pf = v.find("pf")) s.prefill = std::string(pf->as_string());
+    // The Dory loop keys (2026-10-18): records before them carry none.
+    if (const dgpp::minijson::Value* dlp = v.find("dlp")) s.dory_loops = static_cast<int>(dlp->as_int());
+    if (const dgpp::minijson::Value* dkv = v.find("dkv")) {
+      s.dory_kv_cache = std::string(dkv->as_string());
+      if (s.dory_kv_cache != "per_loop" && s.dory_kv_cache != "last_loop")
+        throw std::runtime_error("journal: engine.dory_kv_cache must be per_loop or last_loop");
+    }
     // Older records carry no dense form: preserve each family's default.
     if (const dgpp::minijson::Value* pfd = v.find("pfd")) s.prefill_dense = std::string(pfd->as_string());
     else s.prefill_dense = "auto";
@@ -797,6 +1007,14 @@ JournalRecord decode_journal_line(std::string_view line) {
       s.mtp_schedule_min_depth = static_cast<int>(field(v, "msmin", "settings").as_int());
       if (const dgpp::minijson::Value* msopt = v.find("msopt")) s.mtp_schedule_options = static_cast<int>(msopt->as_int());
       else s.mtp_schedule_options = 0;
+      if (const dgpp::minijson::Value* mhgib = v.find("mhgib")) s.memory_headroom_gib = mhgib->as_double();
+      else s.memory_headroom_gib = 0.0;
+      if (const dgpp::minijson::Value* msml = v.find("msml")) s.mtp_schedule_max_live = static_cast<int>(msml->as_int());
+      else s.mtp_schedule_max_live = 0;
+      if (const dgpp::minijson::Value* mspr = v.find("mspr")) s.mtp_schedule_per_request = mspr->as_int() != 0;
+      else s.mtp_schedule_per_request = false;
+      if (const dgpp::minijson::Value* msbo = v.find("msbo")) s.mtp_schedule_best_option = msbo->as_int() != 0;
+      else s.mtp_schedule_best_option = false;
       // Records before the adaptive lambda (2026-09-14, later) carry no msad: fixed.
       if (const dgpp::minijson::Value* msad = v.find("msad")) s.mtp_schedule_adapt = msad->as_int() != 0;
       else s.mtp_schedule_adapt = false;
@@ -841,7 +1059,8 @@ JournalRecord decode_journal_line(std::string_view line) {
         (s.prefill_dense != "auto" && s.prefill_dense != "tile" && s.prefill_dense != "streaming") ||
         (s.prefill_window != "flash" && s.prefill_window != "scalar") ||
         (s.decode_window != "flash" && s.decode_window != "scalar") ||
-        (s.collective_transport != "write" && s.collective_transport != "send") ||
+        (s.collective_transport != "write" && s.collective_transport != "flag" &&
+         s.collective_transport != "send") ||
         (s.embed_sharding != "replicated" && s.embed_sharding != "vocab") ||
         (s.mtp_head != "checkpoint" && s.mtp_head != "fp8") ||
         (s.prefill_attention != "bf16" && s.prefill_attention != "fp8") ||
@@ -890,11 +1109,25 @@ JournalRecord decode_journal_line(std::string_view line) {
           throw std::runtime_error("journal: warm record with a bad head-cut flag");
         rec.admission.prefix_head_snapshots = phead->as_int() == 1;
       }
+      if (const auto* ppart = v.find("ppart")) {
+        if (!ppart->is_number() || (ppart->as_int() != 0 && ppart->as_int() != 1))
+          throw std::runtime_error("journal: warm record with a bad partial-hit flag");
+        rec.admission.prefix_partial_hits = ppart->as_int() == 1;
+      }
+      if (const auto* ppin = v.find("ppin")) {
+        if (!ppin->is_number() || ppin->as_int() < 0 || ppin->as_int() > 100)
+          throw std::runtime_error("journal: warm record with a bad prefix pin cap");
+        rec.admission.prefix_pin_max_pct = static_cast<int>(ppin->as_int());
+      }
     }
     if (const dgpp::minijson::Value* pc = v.find("pc")) {
       if (!pc->is_number() || pc->as_int() < 0)
         throw std::runtime_error("journal: warm record with a bad prefix slot count");
       rec.prefix_slots = static_cast<int>(pc->as_int());
+    }
+    if (const dgpp::minijson::Value* da = v.find("da")) {
+      if (!da->is_number() || da->as_int() != 1) throw std::runtime_error("journal: warm record with a bad 'da'");
+      rec.disk_adopt = true;
     }
     if (const dgpp::minijson::Value* cfg = v.find("cfg")) {
       if (!cfg->is_string() || cfg->as_string().empty())
@@ -958,16 +1191,24 @@ JournalRecord decode_journal_line(std::string_view line) {
                                    "' has a bad no-cache flag");
         r.no_cache = nc->as_int() == 1;
       }
+      if (const dgpp::minijson::Value* ck = item.find("ck")) {
+        if (!ck->is_string() || ck->as_string().empty())
+          throw std::runtime_error("journal: submit '" + r.id + "' has a bad cache key");
+        r.cache_key = std::string(ck->as_string());
+      }
 
       if (const auto* images = item.find("images")) {
         if (!images->is_array() || images->items().size() > r.prompt.size())
           throw std::runtime_error("journal: invalid image list");
         size_t image_bytes = 0;
         for (const auto& entry : images->items()) {
-          if (!entry.is_array() || (entry.items().size() != 5 && entry.items().size() != 6))
+          if (!entry.is_array() || entry.items().size() < 5 || entry.items().size() > 8)
             throw std::runtime_error("journal: invalid image entry");
           const auto& a = entry.items();
-          for (size_t j = 0; j + 1 < a.size(); ++j)
+          // Five fields predate the pixel grid, six carry it, seven add a
+          // still image's content region [width, height], eight are a video.
+          const size_t scalars = a.size() == 8 ? 6 : a.size() == 7 ? 5 : a.size() - 1;
+          for (size_t j = 0; j < scalars; ++j)
             if (!a[j].is_number() || !std::isfinite(a[j].as_double()) || a[j].as_double() < 0 ||
                 a[j].as_double() > INT32_MAX || a[j].as_double() != std::floor(a[j].as_double()))
               throw std::runtime_error("journal: invalid image dimension or span");
@@ -978,14 +1219,35 @@ JournalRecord decode_journal_line(std::string_view line) {
           im.width = static_cast<int>(a[2].as_int());
           im.height = static_cast<int>(a[3].as_int());
           // A five-field entry predates the per-family pixel grid.
-          im.grid = a.size() == 6 ? static_cast<int>(a[4].as_int()) : 28;
+          im.grid = a.size() >= 6 ? static_cast<int>(a[4].as_int()) : 28;
+          if (a.size() == 7) {
+            if (!a[5].is_array() || a[5].items().size() != 2)
+              throw std::runtime_error("journal: invalid image content region");
+            for (const auto& side : a[5].items())
+              if (side.kind() != minijson::Value::Kind::Int || side.as_int() < 1 ||
+                  side.as_int() > INT32_MAX)
+                throw std::runtime_error("journal: invalid image content region");
+            im.valid_width = static_cast<int>(a[5].items()[0].as_int());
+            im.valid_height = static_cast<int>(a[5].items()[1].as_int());
+          }
+          if (a.size() == 8) {
+            im.frames = static_cast<int>(a[5].as_int());
+            if (!a[6].is_array() || a[6].items().size() > 4)
+              throw std::runtime_error("journal: invalid video spans");
+            for (const auto& at : a[6].items()) {
+              if (at.kind() != minijson::Value::Kind::Int || at.as_int() < 0 ||
+                  at.as_int() > INT32_MAX)
+                throw std::runtime_error("journal: invalid video span offset");
+              im.frame_offsets.push_back(at.as_int());
+            }
+          }
           const auto bytes =
               decode_base64(a.back().as_string(), kMaxRequestImageBytes - image_bytes);
           image_bytes += bytes.size();
           im.rgb.assign(bytes.begin(), bytes.end());
           r.images.push_back(std::move(im));
         }
-        validate_image_inputs(r.images, r.prompt.size());
+        validate_image_inputs(r.images, r.prompt.size(), true);
       }
       if (const dgpp::minijson::Value* lb = item.find("lb")) {
         if (!lb->is_array())
@@ -1058,6 +1320,14 @@ JournalRecord decode_journal_line(std::string_view line) {
           throw std::runtime_error("journal: submit '" + r.id +
                                    "' logprobs fields disagree");
       }
+      if (const dgpp::minijson::Value* lg = item.find("lg")) {
+        if (!lg->is_number() || lg->as_int() < 0 || lg->as_int() > 0xFFFFFFFFll)
+          throw std::runtime_error("journal: submit '" + r.id + "' has a bad loop guidance strength");
+        r.sampling.loop_guidance = float_from_bits(static_cast<uint32_t>(lg->as_int()));
+        if (!std::isfinite(r.sampling.loop_guidance) || r.sampling.loop_guidance < 0.0f ||
+            r.sampling.loop_guidance > 2.0f)
+          throw std::runtime_error("journal: submit '" + r.id + "' carries an invalid loop guidance strength");
+      }
       if (const dgpp::minijson::Value* gr = item.find("gr")) {
         if (!gr->is_object())
           throw std::runtime_error("journal: submit '" + r.id +
@@ -1120,13 +1390,23 @@ JournalRecord decode_journal_line(std::string_view line) {
                 arg.kind = dgpp::text::GrammarArg::Kind::kJson;
                 arg.schema = std::string(j->as_string());
               } else {
-                const dgpp::minijson::Value& texts = field(a, "t", "grammar argument");
-                if (!texts.is_array())
-                  throw std::runtime_error("journal: submit '" + r.id +
-                                           "' has non-array argument texts");
-                arg.kind = dgpp::text::GrammarArg::Kind::kText;
-                for (const dgpp::minijson::Value& x : texts.items())
-                  arg.texts.emplace_back(x.as_string());
+                // An enum's texts, a kept schema, or both. One of them is there.
+                const dgpp::minijson::Value* kept = a.find("x");
+                if (kept == nullptr || a.find("t") != nullptr) {
+                  const dgpp::minijson::Value& texts = field(a, "t", "grammar argument");
+                  if (!texts.is_array())
+                    throw std::runtime_error("journal: submit '" + r.id +
+                                             "' has non-array argument texts");
+                  arg.kind = dgpp::text::GrammarArg::Kind::kText;
+                  for (const dgpp::minijson::Value& x : texts.items())
+                    arg.texts.emplace_back(x.as_string());
+                }
+                if (kept != nullptr) {
+                  if (!kept->is_string())
+                    throw std::runtime_error("journal: submit '" + r.id +
+                                             "' has a non-string kept argument schema");
+                  arg.schema = std::string(kept->as_string());
+                }
               }
               tool.args.push_back(std::move(arg));
             }
@@ -1168,6 +1448,23 @@ JournalRecord decode_journal_line(std::string_view line) {
       if (id.as_string().empty())
         throw std::runtime_error("journal: empty stop id");
       rec.stops.emplace_back(id.as_string());
+    }
+  }
+  if (const dgpp::minijson::Value* dk = v.find("dk")) {
+    if (!dk->is_array())
+      throw std::runtime_error("journal: 'dk' is not an array");
+    for (const dgpp::minijson::Value& item : dk->items()) {
+      if (!item.is_array() || item.items().size() != 2 || !item.items()[0].is_string() ||
+          !item.items()[1].is_number())
+        throw std::runtime_error("journal: a 'dk' commit is not [op, ok]");
+      const std::string text(item.items()[0].as_string());
+      char* end = nullptr;
+      const unsigned long long op = std::strtoull(text.c_str(), &end, 10);
+      if (text.empty() || end == nullptr || *end != '\0' || op == 0)
+        throw std::runtime_error("journal: a 'dk' commit's op is not a decimal id");
+      const int64_t ok = item.items()[1].as_int();
+      if (ok != 0 && ok != 1) throw std::runtime_error("journal: a 'dk' commit's verdict is not 0 or 1");
+      rec.disk_commits.push_back({static_cast<uint64_t>(op), ok == 1});
     }
   }
   if (const dgpp::minijson::Value* pd = v.find("pd")) {
@@ -1263,7 +1560,22 @@ void JournalWriter::broadcast(const std::string& line) {
   }
 }
 
-bool JournalWriter::wait_peers_ready(int timeout_ms, const std::function<bool()>& should_stop) {
+void JournalWriter::broadcast_payload(const std::string& payload, int timeout_ms) {
+  if (payload.size() > 64u * 1024u * 1024u || timeout_ms <= 0)
+    throw std::invalid_argument("journal: invalid broadcast payload bounds");
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+  for (auto& peer : peers_) {
+    const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          deadline - std::chrono::steady_clock::now())
+                          .count();
+    if (left <= 0 ||
+        !peer.write_all_bounded(payload.data(), payload.size(), static_cast<int>(left)))
+      throw std::runtime_error("journal: binary broadcast failed");
+  }
+}
+
+bool JournalWriter::wait_peers_ready(int timeout_ms, const std::function<bool()>& should_stop,
+                                     std::vector<std::pair<int, std::string>>* notes) {
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
   std::vector<std::string> received(peers_.size());
   std::vector<bool> ready(peers_.size(), false);
@@ -1277,13 +1589,22 @@ bool JournalWriter::wait_peers_ready(int timeout_ms, const std::function<bool()>
         throw std::runtime_error(name + " closed before model readiness completed");
       if (ready[i]) continue;
       if (peers_[i].wait_readable(0)) {
-        char buf[16];
+        char buf[64];
         const int n = peers_[i].read_some(buf, sizeof buf);
         if (n <= 0) throw std::runtime_error(name + " closed before model readiness completed");
         received[i].append(buf, static_cast<size_t>(n));
-        if (!std::string_view("ready\n").starts_with(received[i]))
+        // "ready\n", or "ready <note>\n" (the NVMe cache's candidate digest).
+        const size_t nl = received[i].find('\n');
+        const std::string head = received[i].substr(0, std::min<size_t>(received[i].size(), 6));
+        const bool plausible = std::string_view("ready\n").starts_with(head) ||
+                               std::string_view("ready ").starts_with(head);
+        if (!plausible || received[i].size() > 96)
           throw std::runtime_error(name + " sent an invalid model readiness message");
-        if (received[i] == "ready\n") {
+        if (nl != std::string::npos) {
+          const std::string line = received[i].substr(0, nl);
+          if (line != "ready" && (line.rfind("ready ", 0) != 0 || line.size() == 6))
+            throw std::runtime_error(name + " sent an invalid model readiness message");
+          if (notes != nullptr) notes->emplace_back(peer_ranks_[i], line.size() > 6 ? line.substr(6) : "");
           ready[i] = true;
           --remaining;
           DGPP_LOG_INFO("journal: rank {} model ready ({} peer(s) remaining)", peer_ranks_[i], remaining);
@@ -1335,6 +1656,26 @@ void JournalWriter::close_peers() {
   for (auto& p : peers_) p.close();
 }
 
+std::vector<std::pair<int, std::string>> JournalWriter::poll_peer_lines() {
+  std::vector<std::pair<int, std::string>> out;
+  if (peer_pending_.size() != peers_.size()) peer_pending_.resize(peers_.size());
+  for (size_t i = 0; i < peers_.size(); ++i) {
+    std::string& pending = peer_pending_[i];
+    for (int rounds = 0; rounds < 64 && peers_[i].wait_readable(0); ++rounds) {
+      char buf[4096];
+      const int n = peers_[i].read_some(buf, sizeof buf);
+      if (n <= 0) break;  // closed or reset: the death watch's finding
+      pending.append(buf, static_cast<size_t>(n));
+    }
+    size_t nl;
+    while ((nl = pending.find('\n')) != std::string::npos) {
+      out.emplace_back(peer_ranks_[i], pending.substr(0, nl));
+      pending.erase(0, nl + 1);
+    }
+  }
+  return out;
+}
+
 JournalWriter::~JournalWriter() { stop_watch(); }
 
 // ---- peers ------------------------------------------------------------------
@@ -1347,8 +1688,81 @@ JournalReader::JournalReader(const std::string& host, uint16_t port,
     throw std::runtime_error("journal: could not send the hello to rank 0");
 }
 
-void JournalReader::send_ready() {
-  constexpr std::string_view ready = "ready\n";
+std::vector<std::pair<int, std::string>> JournalWriter::gather_peer_payloads(size_t max_bytes,
+                                                                             int timeout_ms) {
+  if (max_bytes == 0 || max_bytes > 128u * 1024u * 1024u || timeout_ms <= 0)
+    throw std::invalid_argument("journal: invalid binary gather bounds");
+  for (const auto& pending : peer_pending_)
+    if (!pending.empty()) throw std::logic_error("journal: binary phase has pending line data");
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+  std::vector<std::pair<int, std::string>> out;
+  for (size_t i = 0; i < peers_.size(); ++i) {
+    auto read = [&](char* dst, size_t size) {
+      while (size) {
+        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              deadline - std::chrono::steady_clock::now())
+                              .count();
+        if (left <= 0 || !peers_[i].wait_readable(static_cast<int>(left)))
+          throw std::runtime_error("journal: binary reply deadline on rank " +
+                                   std::to_string(peer_ranks_[i]));
+        const int got = peers_[i].read_some(dst, std::min<size_t>(size, 65536));
+        if (got <= 0)
+          throw std::runtime_error("journal: truncated binary reply on rank " +
+                                   std::to_string(peer_ranks_[i]));
+        dst += got;
+        size -= got;
+      }
+    };
+    unsigned char length[4];
+    read(reinterpret_cast<char*>(length), sizeof(length));
+    const uint32_t bytes = uint32_t{length[0]} | (uint32_t{length[1]} << 8) |
+                           (uint32_t{length[2]} << 16) | (uint32_t{length[3]} << 24);
+    if (bytes > max_bytes) throw std::runtime_error("journal: binary reply exceeds budget");
+    std::string payload(bytes, '\0');
+    read(payload.data(), payload.size());
+    out.emplace_back(peer_ranks_[i], std::move(payload));
+  }
+  std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+  return out;
+}
+
+bool JournalReader::send_payload(const std::string& payload, int timeout_ms) {
+  if (payload.size() > 128u * 1024u * 1024u || timeout_ms <= 0)
+    throw std::invalid_argument("journal: invalid binary reply bounds");
+  const auto n = static_cast<uint32_t>(payload.size());
+  const unsigned char length[4] = {
+      static_cast<unsigned char>(n), static_cast<unsigned char>(n >> 8),
+      static_cast<unsigned char>(n >> 16), static_cast<unsigned char>(n >> 24)};
+  conn_.set_io_deadline_ms(timeout_ms);
+  return conn_.write_all(length, sizeof(length)) && conn_.write_all(payload.data(), payload.size());
+}
+
+std::string JournalReader::read_payload(size_t expected_bytes, int timeout_ms) {
+  if (expected_bytes > 64u * 1024u * 1024u || timeout_ms <= 0)
+    throw std::invalid_argument("journal: invalid broadcast payload bounds");
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+  std::string result(expected_bytes, '\0');
+  size_t copied = std::min(expected_bytes, pending_.size());
+  std::copy_n(pending_.data(), copied, result.data());
+  pending_.erase(0, copied);
+  while (copied < expected_bytes) {
+    const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          deadline - std::chrono::steady_clock::now())
+                          .count();
+    if (left <= 0 || !conn_.wait_readable(static_cast<int>(left)))
+      throw std::runtime_error("journal: binary broadcast deadline");
+    const auto got =
+        conn_.read_some(result.data() + copied, std::min<size_t>(65536, expected_bytes - copied));
+    if (got <= 0) throw std::runtime_error("journal: truncated binary broadcast");
+    copied += got;
+  }
+  return result;
+}
+
+void JournalReader::send_ready(const std::string& note) {
+  if (note.find_first_of(" \n") != std::string::npos)
+    throw std::invalid_argument("journal: a readiness note is one token");
+  const std::string ready = note.empty() ? "ready\n" : "ready " + note + "\n";
   if (!conn_.write_all(ready.data(), ready.size()))
     throw std::runtime_error("journal: could not send model readiness to rank 0");
 }
@@ -1382,6 +1796,11 @@ bool JournalReader::read_line(const std::function<bool()>& should_stop,
   }
 }
 
+bool JournalReader::send_line(const std::string& line) {
+  const std::string framed = line + "\n";
+  return conn_.write_all(framed.data(), framed.size());
+}
+
 bool wait_journal_settings(JournalReader* reader,
                            const std::function<bool()>& should_stop,
                            WorldSettings* out, const std::string& my_version) {
@@ -1410,7 +1829,7 @@ bool wait_journal_settings(JournalReader* reader,
 bool wait_journal_warm(JournalReader* reader,
                        const std::function<bool()>& should_stop,
                        dgpp::sched::AdmissionPolicy* policy, int* prefix_slots,
-                       std::string* config_digest) {
+                       std::string* config_digest, bool* disk_adopt) {
   std::string line;
   if (!reader->read_line(should_stop, &line)) {
     DGPP_LOG_INFO("journal: rank 0's stream ended before the warm record — "
@@ -1429,6 +1848,7 @@ bool wait_journal_warm(JournalReader* reader,
   if (policy != nullptr && rec.has_admission) *policy = rec.admission;
   if (prefix_slots != nullptr) *prefix_slots = rec.prefix_slots;
   if (config_digest != nullptr) *config_digest = rec.config_digest;
+  if (disk_adopt != nullptr) *disk_adopt = rec.disk_adopt;
   return true;
 }
 
@@ -1509,6 +1929,9 @@ void run_journal_peer(Scheduler* sched, JournalReader* reader,
     }
     for (const std::string& id : rec.cancels) sched->cancel(id);
     for (const std::string& id : rec.stops) sched->stop(id);
+    // The cold tier's commits (issue #26): the world's verdicts, before
+    // the tick, as rank 0 applied them.
+    if (!rec.disk_commits.empty()) sched->apply_disk_commits(rec.disk_commits);
     {
       TickScope scope(in_tick);
       if (sched->adaptive_prefill() != rec.prefill_budget.has_value())
@@ -1516,6 +1939,13 @@ void run_journal_peer(Scheduler* sched, JournalReader* reader,
       sched->tick(rec.prefill_budget);
     }
     ++ticks;
+    // This rank's finished cold tier ops go back to rank 0 (the return
+    // path); a write that fails means rank 0 is gone, which the next read
+    // reports.
+    if (sched->disk_enabled())
+      for (const auto& c : sched->poll_disk_completions())
+        if (!reader->send_line(encode_disk_status(c.op, c.ok)))
+          DGPP_LOG_WARN("journal: could not report cold tier op {} to rank 0", c.op);
     if (stats || on_tick) {
       const Scheduler::Meters m = sched->meters();
       if (stats) stats->observe(m, nullptr);

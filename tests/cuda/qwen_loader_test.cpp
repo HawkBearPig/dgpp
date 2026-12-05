@@ -264,9 +264,9 @@ void check_layer(const Fixture& fx, const QwenLayerStream& s, const dgpp::QwenLa
   const int64_t sb_cols = (cfg.hidden_size + 127) / 128;
   for (int e = 0; e < cfg.num_experts; ++e) {
     const std::string ep = mp + "experts." + std::to_string(e) + ".";
-    const dgpp::GlmQuantMatrix& gate = r.moe.expert(e, 0);
-    const dgpp::GlmQuantMatrix& up = r.moe.expert(e, 1);
-    const dgpp::GlmQuantMatrix& down = r.moe.expert(e, 2);
+    const dgpp::QuantMatrix& gate = r.moe.expert(e, 0);
+    const dgpp::QuantMatrix& up = r.moe.expert(e, 1);
+    const dgpp::QuantMatrix& down = r.moe.expert(e, 2);
     require(gate.rows == I && gate.cols == cfg.hidden_size && gate.scale_block_rows == r.moe.scale_block && gate.scale_block_cols == 128, tag + "gate geometry");
     require(down.rows == cfg.hidden_size && down.cols == I && down.scale_block_cols == r.moe.scale_block && down.scale_block_rows == 128, tag + "down geometry");
     expect_device_equals(gate.payload, host_rows(fx.bytes(ep + "gate_proj.weight"), cfg.hidden_size, rank * I, I), tag + "expert gate payload");
@@ -388,7 +388,7 @@ void reference_fp8(const std::vector<uint16_t>& w, int64_t rows, int64_t cols, s
               dgpp::float_to_fp8_e4m3_bits(dgpp::bf16_bits_to_float(w[static_cast<size_t>(r) * cols + c]) / s);
     }
 }
-void expect_fp8_matches(const dgpp::GlmQuantMatrix& q, const std::vector<uint16_t>& w, const std::string& what) {
+void expect_fp8_matches(const dgpp::QuantMatrix& q, const std::vector<uint16_t>& w, const std::string& what) {
   std::vector<uint8_t> codes;
   std::vector<float> scales;
   reference_fp8(w, q.rows, q.cols, &codes, &scales);
@@ -527,7 +527,7 @@ DGPP_TEST(qwen_loader_repacks_the_autoround_hybrid_exactly) {
           const char* names[3] = {"gate_proj", "up_proj", "down_proj"};
           const std::string base = mp + "experts." + std::to_string(e) + "." + names[which];
           const int64_t N = which == 2 ? H : I, K = which == 2 ? I : H;
-          const dgpp::GlmPackedMatrix& m = r.moe.experts_packed[static_cast<size_t>(e) * 3 + which];
+          const dgpp::PackedMatrix& m = r.moe.experts_packed[static_cast<size_t>(e) * 3 + which];
           require(m.rows == N && m.cols == K && m.bits == 4 && m.scale_fmt == dgpp::kPackedScaleF16G128,
                   tag + "packed geometry " + base);
           expect_device_equals(m.packed, gptq_words_transposed(fx, base, N, K, 4), tag + "words " + base);
@@ -863,7 +863,7 @@ std::vector<uint8_t> decoded_mxfp8_rows(const std::vector<uint8_t>& payload, con
 // column slice [c0, +cols) of `base` (payload e4m3 [N, K], scales e8m0 [N, K/32]).
 // bytes: the attention-side matrices keep the e8m0 bytes (their k a multiple
 // of 64); the shared experts carry the grid widened to F32.
-void expect_mxfp8(const Fixture& fx, const dgpp::GlmQuantMatrix& m, const std::string& base, bool row_slice,
+void expect_mxfp8(const Fixture& fx, const dgpp::QuantMatrix& m, const std::string& base, bool row_slice,
                   int64_t start, int64_t count, const std::string& tag, bool bytes = true) {
   const QwenExpectedTensor& e = fx.expected(base + ".weight");
   const int64_t N = e.shape[0], K = e.shape[1];
@@ -886,7 +886,7 @@ void expect_mxfp8(const Fixture& fx, const dgpp::GlmQuantMatrix& m, const std::s
   }
 }
 // An NVFP4 resident matrix (modelopt triple) against the fixture's slice.
-void expect_fp4(const Fixture& fx, const dgpp::GlmFp4Matrix& m, const std::string& base, bool row_slice, int64_t start,
+void expect_fp4(const Fixture& fx, const dgpp::Fp4Matrix& m, const std::string& base, bool row_slice, int64_t start,
                 int64_t count, const std::string& tag) {
   const QwenExpectedTensor& e = fx.expected(base + ".weight");
   const int64_t N = e.shape[0], K2 = e.shape[1];  // codes [N, K/2]

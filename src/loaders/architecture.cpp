@@ -49,12 +49,28 @@ ModelArchitecture detect_architecture(const minijson::Value& root) {
   // (its text_config's type is `qwen3_5_text`).
   if (arch.rfind("Qwen3_5", 0) == 0 || (arch.empty() && type == "qwen3_5"))
     return ModelArchitecture::Qwen3_5;
+  // Dory1.0-4B (2026-10-16, docs/dory_plan.md): `DoryForCausalLM` /
+  // `dory` — a looped normalized GPT, single rank (no TP slices).
+  if (arch.rfind("Dory", 0) == 0 || (arch.empty() && type == "dory"))
+    return ModelArchitecture::Dory;
   // Flint (2026-10-22, docs/flint_plan.md): `FlintForCausalLM` / `flint`.
   if (arch.rfind("Flint", 0) == 0 || (arch.empty() && type == "flint"))
     return ModelArchitecture::Flint;
+  if (arch == "MiniMaxM3SparseForConditionalGeneration" ||
+      (arch.empty() && type == "minimax_m3_vl"))
+    return ModelArchitecture::MinimaxM3;
+  // Inkling 2 Mini (docs/inkling2_mini_plan.md): `Inkling2LoopForConditionalGeneration`
+  // / `inkling2_loop`, the looped model. The loop-free `inkling2` checkpoints
+  // are another architecture.
+  if (arch.rfind("Inkling2Loop", 0) == 0 || (arch.empty() && type == "inkling2_loop"))
+    return ModelArchitecture::Inkling2Loop;
+  // Amazon Ergo (docs/ergo_plan.md): `ErgoForCausalLM` / `ergo`.
+  if (arch.rfind("ErgoFor", 0) == 0 || (arch.empty() && type == "ergo"))
+    return ModelArchitecture::Ergo;
   throw std::runtime_error(
-      "config.json: unsupported architecture '" + arch + "' (model_type '" +
-      type + "'); the engine implements Glm5*, Qwen4Exp*, Glm4Moe*, GlmMoeDsa*, DeepseekV41*, DeepseekV4*, MiMoV2*, Qwen3_5* and Flint*");
+      "config.json: unsupported architecture '" + arch + "' (model_type '" + type +
+      "'); the engine implements Glm5*, Qwen4Exp*, Glm4Moe*, GlmMoeDsa*, DeepseekV41*, "
+      "DeepseekV4*, MiMoV2*, Qwen3_5*, Flint*, MiniMaxM3Sparse*, Inkling2Loop*, ErgoFor* and Dory*");
 }
 
 ModelArchitecture detect_architecture_file(const std::string& path) {

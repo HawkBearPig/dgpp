@@ -257,15 +257,15 @@ int run_w4a4_plan_check() {
 
   auto moe = dgpp::QwenMoeLayer::routed_config(2560, 320, 256, 10, true);
   require(
-      dgpp::GlmMoeLayer::w4a4_scratch_bytes(moe, 2048, true) == (enabled ? size_t{29573120} : 0),
+      dgpp::MoeLayer::w4a4_scratch_bytes(moe, 2048, true) == (enabled ? size_t{29573120} : 0),
       "production Qwen chunks reserve 28.2 MiB for W4A4 only when opted in");
-  require(dgpp::GlmMoeLayer::w4a4_scratch_bytes(moe, 2048) == (forced ? size_t{29573120} : 0),
+  require(dgpp::MoeLayer::w4a4_scratch_bytes(moe, 2048) == (forced ? size_t{29573120} : 0),
           "uncalibrated NVFP4 reserves workspace only when forced");
   moe.n_shared_experts = 1;
-  require(dgpp::GlmMoeLayer::w4a4_scratch_bytes(moe, 2048) == (forced ? size_t{32530432} : 0),
+  require(dgpp::MoeLayer::w4a4_scratch_bytes(moe, 2048) == (forced ? size_t{32530432} : 0),
           "forced GLM chains also reserve the shared rows");
   moe.hidden = 16448;
-  require(dgpp::GlmMoeLayer::w4a4_scratch_bytes(moe, 2048, true) == 0,
+  require(dgpp::MoeLayer::w4a4_scratch_bytes(moe, 2048, true) == 0,
           "widths beyond the quantizer limit use W4A16");
   std::printf("[ OK ] qwen_w4a4_plan_check\n");
   return 0;

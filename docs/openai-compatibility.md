@@ -8,18 +8,78 @@ The document/tool extensions follow the official guides for
 [custom tools](https://developers.openai.com/api/docs/guides/function-calling),
 and [Structured Outputs](https://developers.openai.com/api/docs/guides/structured-outputs).
 
-DGPP implements text, document and GLM-5.3-Flash image inputs, function tools
+DGPP implements text, document, image and supported video inputs, function tools
 and custom tools through Chat Completions.
 It is not an implementation of every OpenAI platform feature. Features depend
 on the checkpoint, tokenizer and engine; `/v1/models` reports DGPP capability
 extensions. Model sampling defaults come from the checkpoint configuration.
+
+## Streamed Responses
+
+`POST /v1/responses` accepts full-history text requests with `stream: true`.
+It uses the same model, scheduler, tokenization, tool grammar and prefix pool as
+Chat Completions. Functions, client-executed custom tools, namespace groups,
+tool results and reasoning items can be replayed in subsequent requests.
+Use the served model ID and omit `store` or set it to `false`.
+DGPP serves one streamed generation per request. The client retains the conversation
+and executes tools. The server fits the output budget to the context remaining after
+rendering the input. A prompt that fills the context receives HTTP 400.
+
+Send a text prompt with the ID from `GET /v1/models`.
+
+```json
+{
+  "model": "<served-model-id>",
+  "input": "Hello",
+  "stream": true
+}
+```
+
+The SSE stream starts with `response.created`, carries typed text, reasoning
+and tool events, and ends with `response.completed`, `response.incomplete` or
+`response.failed`. Closing the connection cancels the request.
+[OpenAI streaming guide](https://developers.openai.com/api/docs/guides/streaming-responses)
+
+Clients may declare functions and custom tools in the request’s `tools` array or
+in developer-role `additional_tools` input items. Each declaration stays at its
+position in the prompt. A later declaration of the same tool updates the schema
+for the next generation. Calls and replay use the public name and namespace.
+Tools execute directly in the client. A declaration with `defer_loading: true`
+or an `allowed_callers` list that excludes `direct` receives HTTP 400. If the
+model produces a call outside the request's tool selection, the stream ends
+with `response.failed` before emitting that call.
+A provider-hosted tool declaration, such as
+`{"type":"web_search"}`, returns HTTP 400.
+
+To compact a conversation, append `{"type":"compaction_trigger"}` as the final
+input item and send the history to the same endpoint. DGPP keeps the supplied
+instructions and tool definitions in the prompt and disables tool calls while
+generating the summary. A completed response contains a single `compaction`
+item. An interrupted or token-limited summary yields no checkpoint.
+[OpenAI compaction guide](https://developers.openai.com/api/docs/guides/compaction#request-compaction-with-an-explicit-trigger)
+
+On the next turn, send that item followed by the new user message, and supply
+any instructions and tools needed for the turn. DGPP checkpoints are
+self-contained and survive a server restart. The `encrypted_content` field
+contains a versioned, base64-encoded summary in DGPP’s format. Anyone with the
+item can read it. To receive the readable reasoning replay envelope, request
+`"include": ["reasoning.encrypted_content"]`. The public `summary` array is
+empty. Requests for output logprobs receive HTTP 400. An explicit request for
+`reasoning.summary` returns HTTP 400 because these engines provide raw reasoning
+and have no separate summarizer.
+
+`usage.input_tokens_details.cached_tokens` counts tokens reused from the
+rendered prefix. `cache_write_tokens` counts newly cached input tokens covered
+by published snapshots. Set the DGPP extension `prefix_cache: false` to skip
+both reuse and writes. Explicit breakpoint policies return HTTP 400. Changes
+to instructions, tool schemas or history can shorten the matching prefix.
 
 ## Chat Completions
 
 | Surface | DGPP behavior |
 | --- | --- |
 | `POST /v1/chat/completions` | One-shot JSON or SSE with stable completion ID, model, timestamp, indexed choices, finish reason and usage. |
-| Messages | Developer, system, user, assistant and tool roles; text strings, text parts and user file/image parts when supported; assistant function/custom-tool history and refusal text. Developer instructions map to the checkpoint's system role. Standard tool results require `tool_call_id`; text parts are joined in order. |
+| Messages | Developer, system, user, assistant and tool roles; text strings, text parts and user file/image/video parts when supported; assistant function/custom-tool history and refusal text. Roles are rendered through the checkpoint's template. Standard tool results require `tool_call_id`; text parts are joined in order. |
 | Limits | `max_completion_tokens` or legacy `max_tokens`, including generated reasoning tokens; send one. Positive integers up to the implementation's 32-bit bound, further limited by KV capacity. `n` accepts 1–128, subject to admission capacity. `/v1/models` reports the resulting number: `context.request_limit_tokens` (the lesser of the model's positional ceiling and the K/V pool), with `position_ceiling_tokens`, `kv_pool_tokens` and `limited_by` beside it, and `rope_scaling` while an `engine.rope_scaling` ramp is in force. |
 | Sampling | Temperature, top-p, presence/frequency penalties, signed 64-bit seed, logit bias, and logprobs when supported by the engine. `top_p: 0` selects the highest-probability candidate. Nullable standard options treat null as omitted. |
 | Stops | One to four nonempty stop strings, removed from visible content. Usage still counts the generated tokens that completed the match. |
@@ -28,20 +88,54 @@ extensions. Model sampling defaults come from the checkpoint configuration.
 | Logprobs | Content token entries with token text, original bytes, probability and requested alternatives (0–20); `refusal: null`. Hidden reasoning, successful tool-call syntax, EOS and wholly suppressed stop tokens are excluded. Malformed tool blocks that become visible text retain their logprobs. A token overlapping a stop boundary still describes the actual sampled token. |
 | Reasoning | `none/minimal/low/medium/high/xhigh/max` resolve through the model frontend into native effort and/or thinking switches. Unsupported settings and conflicting explicit switches return errors. `/v1/models` exposes `reasoning.effort_mapping`. `reasoning_content` and template switches are DGPP extensions. |
 | Request metadata | `store: false` (or omitted/null), text modality, bounded metadata, user and safety identifier accepted. Metadata is echoed on one-shot responses but not persisted. User/safety identifiers do not invoke an OpenAI safety or account service. `service_tier: auto/default` reports the actual `default` tier. |
-| Image inputs | GLM-5.3-Flash user messages accept `image_url` parts containing PNG/JPEG/WebP data URIs. `/v1/models` reports `input_modalities`. See [image inputs](vision.md) for budgets and caching behavior. |
-| Unsupported features | Stored-completion CRUD and `store: true`; remote image URLs, video/audio inputs and audio outputs; web search; predicted output; moderation configuration; explicit cache breakpoints/TTL/retention/key controls; verbosity; deprecated function-call API. Known unsupported API features return an error naming the field. |
+| Image and video inputs | Compatible frontends accept `image_url` parts containing PNG/JPEG/WebP data URIs. MiniMax M3.1 Flash also accepts inline MP4/WebM `video_url` parts when built with FFmpeg. `/v1/models` reports `input_modalities`. See [image and video inputs](vision.md) for families, budgets and caching behavior. |
+| Unsupported features | Stored-completion CRUD and `store: true`; remote media URLs, audio inputs and audio outputs; video on frontends without that modality; web search; predicted output; moderation configuration; explicit cache breakpoints/TTL/retention controls; verbosity; deprecated function-call API. Known unsupported API features return an error naming the field. |
 
 DGPP also accepts existing extensions: `top_k`, `min_p`,
-`repetition_penalty`, `prefix_cache`, `chat_template_kwargs`, object-valued
+`repetition_penalty`, `loop_guidance_strength`, `prefix_cache`,
+`chat_template_kwargs`, object-valued
 historical tool arguments, flat function definitions, and template-specific
 tool output lists. These extensions should not be assumed portable to OpenAI.
 Historical function arguments must be valid JSON objects for DGPP's templates.
+`loop_guidance_strength` (0 to 2) is a looped model's guidance strength on a
+deployment with `engine.loop_guidance`: an omitted field takes the
+deployment's strength, which `/v1/models` reports among the sampling
+defaults, and 0 asks for the model's own output. A deployment without loop
+guidance accepts 0 and refuses a larger value with
+`loop_guidance_unsupported`.
+`prefix_cache: false` opts one request out of the prefix cache: it attaches
+to no entry and publishes none, in memory or on NVMe. It prefills along the
+same structural cuts a cached prompt does: opting out changes what is kept,
+not the arithmetic.
+
+Both completion endpoints reject duplicate top-level request fields with
+HTTP 400 naming the field, including repeated fields whose values are null.
+
+Both completion endpoints accept `prompt_cache_key` (OpenAI's field, DGPP's
+semantics): a string of 1 to 256 bytes that pins the prefix-cache entries the
+request creates or attaches to, in memory and in the NVMe cache: unpinned
+entries are evicted first, and a pinned one only when nothing unpinned is
+left within `engine.prefix_pin_max_pct` of the cache. The key is a priority,
+never a lookup key, and matching stays by exact token prefix. Null is absent,
+and other types return HTTP 400 naming the field.
+`prefix_cache.pinned` and `nvme_cache.pinned` in `/v1/metrics` count the
+pinned entries.
 
 Both completion endpoints accept the `ignore_eos` extension. It defaults to
 `false` and accepts only a boolean; explicit `null` and other non-boolean
 values return HTTP 400 naming `ignore_eos`. When `true`, sampled EOS tokens
 still count toward usage but do not end generation. The token limit, stop
 strings, cancellation and resource limits still apply.
+
+Logprobs describe generated tokens, not prompt-token scores. Both completion
+endpoints reject a non-null `prompt_logprobs` field with HTTP 400,
+`error.code: "unsupported_parameter"` and `error.param: "prompt_logprobs"`.
+This includes `0`: requesting only the prompt tokens' own scores still
+requires prompt scoring. Omission and explicit null leave generation unchanged.
+The legacy `/v1/completions` route also does not support `echo` or
+`max_tokens: 0`; served perplexity/loglikelihood scoring is not implemented.
+Use the offline teacher-forced procedures in [numerics](numerics.md) for
+prompt scoring.
 
 ## Assistant thinking history (DGPP extension)
 
@@ -181,6 +275,7 @@ Grammar formats require an engine with constrained decoding.
 | GLM effort-aware templates | minimal/low → low; medium/high → high; xhigh/max → max. `none` requires a native thinking switch and is rejected when thinking is always on. |
 | Qwen effort-aware templates | minimal/low → low; medium → medium; high/xhigh/max → xhigh; none → `enable_thinking: false`. |
 | DeepSeek-V4.1 | none → chat mode; minimal/low/medium/high/xhigh/max → native budgets 25/50/62/75/100/100. |
+| MiniMax M3.1 | minimal/low → low; medium → medium; high → high; xhigh/max → max. Thinking is adaptive. `none` and explicit thinking switches are unsupported. |
 | Templates with only a thinking switch | none disables thinking; positive efforts enable it without inventing additional budget levels. |
 
 Explicit `thinking`/`enable_thinking` settings must agree with
@@ -380,6 +475,26 @@ For graph capacity and padded verification rows, see the
 They describe launched graph work, while these counters describe completed
 verification decisions; rejected drafts are not graph padding.
 
+### NVMe cache counters
+
+`nvme_cache` reports the prefix cache's cold tier (the top-level `nvme_cache`
+deployment key; `enabled` false leaves every count at zero):
+
+| Field | Meaning |
+| --- | --- |
+| `pages_total`, `pages_used`, `page_bytes` | The slab's records, the records in use and one record's bytes (one KV block's planes, rounded to 4 KiB); `bytes_total` and `bytes_used` are their products. |
+| `entries`, `blocks` | Entries on disk and the block records they reference (shared records count once). |
+| `spills`, `spilled`, `spill_failed`, `spill_skipped` | Spills begun, committed by the world, failed on some rank, and skipped for want of room after evicting every unused entry. |
+| `restores`, `restored`, `restore_failed`, `tokens_restored` | Restores begun, committed, failed (a short read, a device error or a checksum mismatch on some rank), and the prompt tokens committed restores brought back. |
+| `blocks_shared` | Blocks a spill found already on disk (a document shared by attached variants). |
+| `pinned`, `adopted` | Entries a `prompt_cache_key` pins, and entries taken over from the previous run's index (`nvme_cache.persist`). After an upgrade with `nvme_cache.reuse_binding`, `adopted` confirms that entries from the selected cache were retained; see [reuse across upgrades](nvme-cache.md#across-restarts). |
+| `evictions` | Entries disk retention evicted for room. |
+| `pending`, `worker_pending` | Ops awaiting the world's verdict, and ops queued or running on this rank's worker. |
+| `bytes_written`, `bytes_read`, `failures`, `spill_ms_avg`, `restore_ms_avg` | This rank's file traffic, its failed ops and its average op times. |
+
+Like the prefix-cache counters these are published after each scheduler
+pass on rank 0 (the decisions are identical on every rank; the bytes and
+times are rank 0's own).
 ### Prometheus exposition
 
 `GET /metrics/prometheus` returns `text/plain; version=0.0.4` for a

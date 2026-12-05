@@ -155,6 +155,23 @@ int Glm4Model::table_slots() const {
   return loader_.residency() == Glm4Residency::Resident ? cfg_.num_moe_layers() + (mtp_ ? 1 : 0) : 0;
 }
 
+size_t Glm4Model::kv_block_bytes_static(const Glm4TextConfig& cfg, int tp_rank, int tp_world, bool mtp) {
+  const Glm4HeadSharding head = tp_world > 1 ? Glm4HeadSharding::VocabSharded : Glm4HeadSharding::Full;
+  const Glm4LocalGeometry geo = Glm4LocalGeometry::from_config(cfg, tp_rank, tp_world, head);
+  const int pool_layers = cfg.num_hidden_layers + (mtp ? 1 : 0);
+  const auto bytes = [&](int64_t tokens) {
+    Glm4KvPoolShape shape;
+    shape.layers = pool_layers;
+    shape.kv_heads = geo.local_kv_heads;
+    shape.dim = cfg.head_dim;
+    shape.block_tokens = kBlockTokens;
+    shape.max_requests = 1;
+    shape.token_slots = tokens;
+    return Glm4KvPool::cache_bytes(shape) - PagedBlockTable::table_bytes(1, tokens / kBlockTokens);
+  };
+  return bytes(2 * kBlockTokens) - bytes(kBlockTokens);
+}
+
 Glm4Model::MemoryPlan Glm4Model::plan_memory(const Glm4TextConfig& cfg, int max_tokens,
                                              int64_t max_cache_tokens, int tp_rank, int tp_world,
                                              Glm4Residency residency, int max_requests, bool mtp,
@@ -243,12 +260,12 @@ Glm4Model::MemoryPlan Glm4Model::plan_memory(const Glm4TextConfig& cfg, int max_
                                                       n_split);
     if (cfg.first_k_dense_replace > 0) layers += Glm4DenseMlp::scratch_bytes(cfg, geo.local_dense_inter, max_tokens);
     plan.add("layer objects (attention, dense MLP)", layers);
-    const GlmMoeConfig moe_cfg = cfg.moe_config(static_cast<int>(geo.local_inter));
+    const MoeConfig moe_cfg = cfg.moe_config(static_cast<int>(geo.local_inter));
     const int slots = residency == Glm4Residency::Resident ? cfg.num_moe_layers() + (mtp ? 1 : 0) : 0;
     size_t moe_pinned = 0;
-    const size_t moe_dev = GlmMoeLayer::scratch_bytes(moe_cfg, max_tokens, rows, slots, &moe_pinned);
+    const size_t moe_dev = MoeLayer::scratch_bytes(moe_cfg, max_tokens, rows, slots, &moe_pinned);
     plan.add("moe scratch (routed slots, shared expert, graph tables)", moe_dev, moe_pinned);
-    plan.add("moe W4A4 activation workspace", GlmMoeLayer::w4a4_scratch_bytes(moe_cfg, max_tokens));
+    plan.add("moe W4A4 activation workspace", MoeLayer::w4a4_scratch_bytes(moe_cfg, max_tokens));
   }
   if (mtp) plan.add("draft block (gathered hidden, the fused input, its residual)", M * H * 2 + M * 2 * H * 2 + M * H * 2);
   if (mtp) plan.add("draft head screen (2-bit rotated head copy, scratch)", DraftHead::plan_bytes(static_cast<int>(V), cfg.hidden_size, rows));
@@ -262,8 +279,8 @@ size_t Glm4Model::session_snapshot_bytes(const Glm4TextConfig& cfg, int, bool mt
   return bytes;
 }
 
-GlmMoeWeights Glm4Model::moe_view(const Glm4MoeResident& m) {
-  GlmMoeWeights w;
+MoeWeights Glm4Model::moe_view(const Glm4MoeResident& m) {
+  MoeWeights w;
   w.router_gate = m.router;
   w.router_bias = m.router_bias;
   for (int i = 0; i < 3; ++i) w.shared_fp4[i] = m.shared[i];
@@ -280,7 +297,7 @@ void Glm4Model::build_layer_objects(const Glm4LayerResident& r) {
   }
   if (r.moe) {
     if (!moe_) {
-      moe_ = std::make_unique<GlmMoeLayer>(moe_view(r.moe_w), moe_cfg_, max_tokens_, max_decode_rows_, table_slots());
+      moe_ = std::make_unique<MoeLayer>(moe_view(r.moe_w), moe_cfg_, max_tokens_, max_decode_rows_, table_slots());
     } else {
       moe_->rebind(moe_view(r.moe_w));
     }
@@ -297,7 +314,7 @@ void Glm4Model::build_layer_objects(const Glm4LayerResident& r) {
 // (the K/V rows are written before any row reads them).
 void Glm4Model::reset_slot_state(int req) { pool_.release_request_blocks(req, stream_); }
 
-GlmSpecSegments Glm4Model::spec_segments(int, int) const { return GlmSpecSegments{}; }
+SpecSegments Glm4Model::spec_segments(int, int) const { return SpecSegments{}; }
 
 void Glm4Model::write_state_snapshot(int, uint8_t* d, int) {
   DGPP_CUDA_OK(cudaMemsetAsync(d, 0, kSnapshotStamp, stream_));
@@ -306,7 +323,7 @@ void Glm4Model::write_state_snapshot(int, uint8_t* d, int) {
 // ---------------------------------------------------------------------------
 // The boundary prefetch windows (bit-identical on or off).
 // ---------------------------------------------------------------------------
-void Glm4Model::prefetch_fp4(const GlmFp4Matrix& m) {
+void Glm4Model::prefetch_fp4(const Fp4Matrix& m) {
   if (m.payload) prefetch_.add(m.payload, m.payload_bytes());
   if (m.scales) prefetch_.add(m.scales, m.scale_bytes());
 }

@@ -167,13 +167,14 @@ void HttpResponseWriter::begin_stream(std::string_view content_type) {
   c.out.append(head, static_cast<size_t>(n));
 }
 
-bool HttpResponseWriter::write_event(std::string_view data) {
+bool HttpResponseWriter::write_event(std::string_view data, std::string_view event_name) {
   if (conn_ == nullptr || conn_->fd < 0 || conn_->gone || conn_->closing)
     return false;
   Conn& c = *conn_;
   // SSE framing rides inside the chunk payload: "data: ...\n\n".
   std::string frame;
-  frame.reserve(data.size() + 8);
+  frame.reserve(data.size() + 8 + (event_name.empty() ? 0 : event_name.size() + 8));
+  if (!event_name.empty()) frame.append("event: ").append(event_name).append("\n");
   frame.append("data: ").append(data).append("\n\n", 2);
   c.out.append(chunk_frame(frame));
   c.last_stream_write = std::chrono::steady_clock::now();
@@ -194,11 +195,13 @@ bool HttpResponseWriter::write_comment(std::string_view comment) {
   return true;
 }
 
+bool HttpResponseWriter::stream_idle(int interval_s) const {
+  return interval_s > 0 && conn_ && conn_->stream && conn_->flushed == conn_->out.size() &&
+         std::chrono::steady_clock::now() - conn_->last_stream_write >= std::chrono::seconds(interval_s);
+}
+
 void HttpResponseWriter::ping_if_idle(int interval_s) {
-  if (interval_s <= 0 || conn_ == nullptr || !conn_->stream || conn_->flushed < conn_->out.size())
-    return;
-  if (std::chrono::steady_clock::now() - conn_->last_stream_write >=
-      std::chrono::seconds(interval_s))
+  if (stream_idle(interval_s))
     write_comment("keep-alive");
 }
 

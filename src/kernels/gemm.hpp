@@ -1,5 +1,5 @@
 #pragma once
-// IGemm interface (DESIGN §§4 and 11): weights [N,K] fp8/bf16 against
+// IGemm interface (DESIGN §§4 and 11): weights [N,K] fp8/bf16/fp32 against
 // activations [M,K].
 // Implementations must be deterministic run-to-run at fixed shapes so CUDA
 // graph capture replays bitwise.
@@ -15,6 +15,14 @@ namespace dgpp {
 
 enum class GemmOut : int { BF16, F32 };
 
+// One of a group's BF16 products (IGemm::matmul_group): out[m, n] = act[m, k] x weight[n, k]^T.
+struct GemmProduct {
+  const uint16_t* act = nullptr;
+  const uint16_t* weight = nullptr;
+  void* out = nullptr;
+  int n = 0;
+};
+
 class IGemm {
  public:
   virtual ~IGemm() = default;
@@ -24,10 +32,24 @@ class IGemm {
   // act_row_stride: element stride between consecutive rows of `act`.
   // Pass k for a contiguous [M,K] tensor; wider strides read K-column slices
   // of a fused projection buffer (e.g. KDA f_a/g_a views).
+  // FP32 operands use full FP32 compute and require an FP32 destination.
   virtual void matmul(const void* act, const void* weight, void* out, int m,
                       int n, int k, DType io_dtype, GemmOut out_dtype,
                       size_t act_row_stride, void* workspace, size_t ws_bytes,
                       cudaStream_t stream) = 0;
+
+  // Two to four BF16 products of the same rows, k and output type, each
+  // exactly its own matmul(). An implementation may run them in one launch
+  // when that leaves every output bitwise matmul()'s (CublasLtGemm: a decode
+  // batch of at most eight rows over registered 12-bit companions shares one
+  // packed GEMV launch, each block running one product's work). The grouping
+  // removes launches and nothing else.
+  virtual void matmul_group(const GemmProduct* products, int count, int m, int k, GemmOut out_dtype,
+                            size_t act_row_stride, void* workspace, size_t ws_bytes, cudaStream_t stream) {
+    for (int i = 0; i < count; ++i)
+      matmul(products[i].act, products[i].weight, products[i].out, m, products[i].n, k, DType::BF16, out_dtype,
+             act_row_stride, workspace, ws_bytes, stream);
+  }
 
   virtual size_t query_workspace_bytes(int m, int n, int k,
                                        DType io_dtype) = 0;
@@ -111,6 +133,9 @@ class CublasLtGemm : public IGemm {
               size_t act_row_stride, void* workspace, size_t ws_bytes,
               cudaStream_t stream) override;
 
+  void matmul_group(const GemmProduct* products, int count, int m, int k, GemmOut out_dtype, size_t act_row_stride,
+                    void* workspace, size_t ws_bytes, cudaStream_t stream) override;
+
   // Independent BF16 matrices with FP32 destinations. Batch strides are in
   // elements; rows within each matrix are contiguous. Always uses cuBLASLt,
   // including short query tiles (there is no decode/GEMV lowering).
@@ -122,8 +147,9 @@ class CublasLtGemm : public IGemm {
                            int64_t out_stride, void* workspace, size_t ws_bytes,
                            cudaStream_t stream, int plan_rows = 0, bool weight_kn = false);
 
-  // BF16 linear projection with FP32 split-K reductions and one BF16 output
-  // rounding. Optional bias uses the fused epilogue. Always uses cuBLASLt,
+  // BF16 linear projection with FP32 split-K reductions and BF16 output.
+  // Optional bias uses cuBLASLt's epilogue; its rounding can depend on the
+  // selected plan and workspace cap. Always uses cuBLASLt,
   // including small row counts; ordinary text matmul keeps its own dispatch.
   void matmul_linear_bf16(const uint16_t* act, const uint16_t* weight, const uint16_t* bias,
                         uint16_t* out, int m, int n, int k, void* workspace, size_t ws_bytes,
@@ -175,6 +201,11 @@ class CublasLtGemm : public IGemm {
   // walks and off for its prefill walks when a short prefill chunk must stay
   // bitwise the rows of a long one. Off by default.
   void set_decode_split_k(bool on);
+  // Under the tensor-core form, registered companions of mid-size matrices take the packed multi
+  // form (mma_gemv.hpp's launch_mma_gemv_bf12_multi) where it accepts them, the launch is unsplit
+  // and it pays: one product from matmul, the products of a matmul_group in one launch. Bitwise the
+  // BF16 launch. Off by default: a model turns it on for its own shapes.
+  void set_bf12_mma_multi(bool on);
   int decode_mma_max_rows() const override;
 
   // A lossless 12-bit companion of a bf16 weight (bf12_gemv.hpp): the GEMV

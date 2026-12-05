@@ -1,9 +1,11 @@
 #include "models/glm/loader.hpp"
 
 #include "common/bf16_residency.hpp"
+#include "common/resident_image_dir.hpp"
 
 #include "loaders/weight_build.hpp"
 
+#include <format>
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
@@ -15,6 +17,7 @@
 
 #include "common/cuda_check.hpp"
 #include "common/log.hpp"
+#include "common/process_memory.hpp"
 #include "kernels/fp8_dequant.hpp"
 
 namespace dgpp {
@@ -310,10 +313,10 @@ struct BuildCtx : WeightBuilder<GlmExpectedTensor> {
       uint16_t* qkv_a = static_cast<uint16_t*>(
           bump.alloc(static_cast<size_t>(qa.shape[0] + kva.shape[0]) *
                      static_cast<size_t>(hidden) * 2));
-      const GlmQuantMatrix qa_q = load_quant(p + "q_a_proj.weight");
+      const QuantMatrix qa_q = load_quant(p + "q_a_proj.weight");
       jobs.push_back(DequantJob{qa_q.payload, qa_q.scales, qkv_a, qa_q.rows,
                                 qa_q.cols});
-      const GlmQuantMatrix kva_q =
+      const QuantMatrix kva_q =
           load_quant(p + "kv_a_proj_with_mqa.weight");
       jobs.push_back(DequantJob{
           kva_q.payload, kva_q.scales,
@@ -701,12 +704,11 @@ GlmLayerStream::GlmLayerStream(const GlmTextConfig& cfg,
 
 // Fail in the constructor, not three minutes into the load: the resident
 // footprint is known from the byte formula before a single byte moves.
-// The measure is the larger of the device's free memory and the host's
-// MemAvailable (the GB10's unified pool is the host's memory; the page
-// cache is reclaimable); the headroom covers the staging mirror (2.2 GiB
-// measured), the CUDA context and the bus's buffers — 4 GiB, the serving
-// plan's figure (2026-10-09; the 8 GiB before it refused the full GLM-5.3
-// diagnostic forward on a node with 104 GiB free).
+// The measure is the host's MemAvailable (the GB10's unified pool is the
+// host's memory; the page cache is reclaimable and the kernel's reserves
+// are not free). The need is the load's peak: the stack, the pinned staging
+// mirror the constructor allocates beside it, and the driver's page records
+// for both. No margin on top: a load that fits is not refused.
 void GlmLayerStream::check_resident_footprint_fits() const {
   size_t footprint = globals_bytes(cfg_, rank_, world_, head_);
   for (int l = 0; l < cfg_.num_hidden_layers; ++l)
@@ -718,29 +720,23 @@ void GlmLayerStream::check_resident_footprint_fits() const {
   if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) return;
   const size_t available = host_mem_available_bytes();
   constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
-  const size_t headroom = static_cast<size_t>(4 * kGiB);
-  DGPP_LOG_INFO("glm loader: rank {} resident footprint {:.1f} GiB; device "
-                "free {:.1f} of {:.1f} GiB, host available {:.1f} GiB",
-                rank_, footprint / kGiB, free_bytes / kGiB, total_bytes / kGiB,
+  const size_t staging = std::max(capacity_, globals_bytes(cfg_, rank_, world_, head_));
+  const size_t need = footprint + staging +
+                      static_cast<size_t>(static_cast<double>(footprint + staging) * kDevicePageRecordShare);
+  DGPP_LOG_INFO("glm loader: rank {} resident footprint {:.1f} GiB, {:.1f} GiB with its staging mirror "
+                "and page records; device free {:.1f} of {:.1f} GiB, host available {:.1f} GiB",
+                rank_, footprint / kGiB, need / kGiB, free_bytes / kGiB, total_bytes / kGiB,
                 available / kGiB);
-  free_bytes = std::max(free_bytes, available);
-  if (footprint + headroom > free_bytes)
-    throw std::runtime_error(
-        "glm loader: the resident model (" + std::to_string(footprint >> 30) +
-        " GiB + 4 GiB headroom) does not fit in the device's free memory (" +
-        std::to_string(free_bytes >> 30) +
-        " GiB) — free memory on this node, use a larger world, or run in "
-        "streaming residency");
+  if (available) free_bytes = available;  // the kernel's figure: no reserves counted as free
+  if (need > free_bytes)
+    throw std::runtime_error(std::format(
+        "glm loader: the resident model ({:.1f} GiB, {:.1f} GiB with its staging mirror and the driver's "
+        "page records) does not fit in the node's available memory ({:.1f} GiB) — free memory on this node, "
+        "use a larger world, or run in streaming residency",
+        footprint / kGiB, need / kGiB, free_bytes / kGiB));
 }
 
 // ---- the resident image cache ----------------------------------------------
-
-namespace {
-std::string& resident_image_dir_storage() {
-  static std::string dir;
-  return dir;
-}
-}  // namespace
 
 std::pair<const void*, size_t> GlmLayerStream::resident_layer_span(
     int layer) const {
@@ -761,10 +757,10 @@ void GlmLayerStream::copy_resident_layer(int layer, void* dst) const {
 }
 
 void GlmLayerStream::set_resident_image_dir(const std::string& dir) {
-  resident_image_dir_storage() = dir;
+  dgpp::set_resident_image_dir(dir);
 }
 const std::string& GlmLayerStream::resident_image_dir() {
-  return resident_image_dir_storage();
+  return dgpp::resident_image_dir();
 }
 
 uint64_t GlmLayerStream::resident_image_key() const {

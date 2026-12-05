@@ -1,4 +1,5 @@
 #include "models/glm/forward.hpp"
+#include "models/staged_prefill_record.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -12,7 +13,7 @@
 #include "engine/logits_storage.hpp"
 #include "kernels/bf12_companions.hpp"
 #include "kernels/glm_mhc_launch.hpp"
-#include "kernels/glm_moe_launch.hpp"
+#include "kernels/moe_launch.hpp"
 #include "kernels/glm_norm.hpp"
 #include "kernels/scale_gemm.hpp"
 
@@ -254,7 +255,7 @@ GlmDiagnosticModel::GlmDiagnosticModel(const GlmTextConfig& cfg, const std::stri
   // pipeline drain the decode path refuses). Addresses are stable for the
   // model's lifetime — the graph bakes them. All four are DEVICE-MAPPED:
   // the graph uploads them with kernels that read the pinned buffers
-  // directly (glm_upload_i32/i64), never memcpy nodes — a memcpy node
+  // directly (spec_upload_i32/i64), never memcpy nodes — a memcpy node
   // rides the process-shared copy-engine queue, the batched-MTP graph
   // stall (docs/batched_mtp_graph_stall.md). Under UVA the host pointer
   // IS the device pointer; the check below pins that.
@@ -493,6 +494,22 @@ void GlmDiagnosticModel::finish_companions() {
   if (mtp_) draft_head_.init(draft_head_matrix(), max_decode_rows_, loader_.rank(), stream_);
 }
 
+size_t GlmDiagnosticModel::kv_block_bytes_static(const GlmTextConfig& cfg, int tp_world, bool mtp,
+                                                 LatentFormat kv_format) {
+  DsaConfig dsa_cfg = with_tp(cfg.dsa_config(), tp_world);
+  if (dsa_cfg.num_dsa_layers == 0) return 0;
+  if (mtp) dsa_cfg.num_dsa_layers += 1;
+  dsa_cfg.latent_format = kv_format;
+  DsaConfig::validate_config(dsa_cfg);
+  const DsaGeometry g = DsaGeometry::from_config(dsa_cfg);
+  const size_t layers = static_cast<size_t>(dsa_cfg.num_dsa_layers);
+  const size_t ilayers = static_cast<size_t>(g.index_layers);
+  const size_t pools = static_cast<size_t>(g.pools_per_block);
+  return layers * static_cast<size_t>(dsa_cfg.block_tokens) *
+             (g.latent_bytes_per_token + g.latent_scale_bytes_per_token) +
+         ilayers * pools * (g.index_k_bytes_per_pool + sizeof(float));
+}
+
 GlmDiagnosticModel::MemoryPlan GlmDiagnosticModel::plan_memory(
     const GlmTextConfig& cfg, int max_tokens, int64_t max_cache_tokens, int tp_rank, int tp_world,
     GlmResidency residency, GlmHeadSharding head, int max_requests, bool mtp,
@@ -518,7 +535,7 @@ GlmDiagnosticModel::MemoryPlan GlmDiagnosticModel::plan_memory(
   dsa_cfg.latent_format = kv_format;
   DsaConfig::validate_config(dsa_cfg);
   const KdaGeometry kda_geo = KdaGeometry::from_config(kda_cfg);
-  const GlmMoeConfig moe_cfg = cfg.moe_config();
+  const MoeConfig moe_cfg = cfg.moe_config();
   const GlmMhcConfig mhc_cfg = cfg.mhc_config();
   if (max_cache_tokens < max_tokens) max_cache_tokens = max_tokens;
   const int64_t dsa_slots =
@@ -591,14 +608,14 @@ GlmDiagnosticModel::MemoryPlan GlmDiagnosticModel::plan_memory(
   }
   if (n_moe > 0) {
     size_t pinned = 0;
-    const size_t dev = GlmMoeLayer::scratch_bytes(moe_cfg, max_tokens, decode_rows,
+    const size_t dev = MoeLayer::scratch_bytes(moe_cfg, max_tokens, decode_rows,
                                                   n_moe + (mtp ? 1 : 0), &pinned);
     plan.add("moe scratch", dev, pinned);
     if (cfg.routed_expert_format == GlmExpertFormat::Nvfp4Group16) {
-      GlmMoeConfig local_moe = moe_cfg;
+      MoeConfig local_moe = moe_cfg;
       local_moe.inter /= tp_world;
       plan.add("moe W4A4 activation workspace",
-               GlmMoeLayer::w4a4_scratch_bytes(local_moe, max_tokens));
+               MoeLayer::w4a4_scratch_bytes(local_moe, max_tokens));
     }
   }
   if (kda_cfg.num_kda_layers > 0) {
@@ -648,6 +665,7 @@ GlmDiagnosticModel::MemoryPlan GlmDiagnosticModel::plan_memory(
 }
 
 GlmDiagnosticModel::~GlmDiagnosticModel() {
+  log_staged_prefill_tiles("glm", stream_);
   vision_.reset();
   cudaFree(gemm_ws_);
   cudaFree(dsa_scratch_);
@@ -718,8 +736,8 @@ int64_t GlmDiagnosticModel::kv_blocks_for_tokens(int64_t tokens) const {
                                     : int64_t(0);
 }
 
-GlmMoeWeights GlmDiagnosticModel::moe_weights(const GlmMoeResident& r) {
-  GlmMoeWeights w;
+MoeWeights GlmDiagnosticModel::moe_weights(const GlmMoeResident& r) {
+  MoeWeights w;
   w.router_gate = r.router_gate;
   w.router_bias = r.router_bias;
   w.experts = r.experts.empty() ? nullptr : r.experts.data();
@@ -816,7 +834,7 @@ void GlmDiagnosticModel::preconstruct_layers() {
       // table slots (one per MoE layer) provision the capture path's
       // per-layer pinned expert-table sources unconditionally — a few
       // hundred KB of pinned memory; the eager path never touches them.
-      moe_ = std::make_unique<GlmMoeLayer>(*b.moe, moe_cfg_, max_tokens_,
+      moe_ = std::make_unique<MoeLayer>(*b.moe, moe_cfg_, max_tokens_,
                                            max_decode_rows_, moe_graph_slots());
       need_moe = false;
     }
@@ -833,7 +851,7 @@ void GlmDiagnosticModel::preconstruct_layers() {
 }
 
 void GlmDiagnosticModel::enqueue_dense_mlp(
-    const uint16_t* x, uint16_t* out, const GlmQuantMatrix* dense,
+    const uint16_t* x, uint16_t* out, const QuantMatrix* dense,
     int tokens, cudaStream_t stream) {
   // The inter dim comes from the views: the full matrix at world=1, this
   // rank's column/row shard under TP (scratch is sized for the full I).
@@ -1046,7 +1064,7 @@ GlmDiagnosticModel::Outputs GlmDiagnosticModel::run_stack(
     if (cfg_.mlps[layer] == GlmMlpKind::Dense) {
       enqueue_dense_mlp(normed_, ffn_out, b.dense, T, stream_);    } else {
       if (!moe_) {
-        moe_ = std::make_unique<GlmMoeLayer>(*b.moe, moe_cfg_,
+        moe_ = std::make_unique<MoeLayer>(*b.moe, moe_cfg_,
                                              max_tokens_);
       } else {
         moe_->rebind(*b.moe);

@@ -13,7 +13,7 @@ struct CUtensorMap_st;  // the driver's CUtensorMap (cuda.h), not pulled in here
 
 namespace dgpp {
 
-struct GlmQuantMatrix {
+struct QuantMatrix {
   const uint8_t* payload = nullptr;  // E4M3 [rows, cols]
   const float* scales = nullptr;     // F32 [ceil(rows/sbr), ceil(cols/sbc)]
   // The scale grid as e8m0 bytes (2^(b - 127) each) instead of F32 — the
@@ -52,7 +52,7 @@ struct GlmQuantMatrix {
 // with a scale_block_cols >= cols is the CHANNEL grid (one scale a row —
 // the Qwen3.8-27B-NVFP4 release's attention half): rs = 0, cs large enough
 // that every 16-element chunk reads column 0.
-inline bool quant_scale_shifts(const GlmQuantMatrix& m, int& rs, int& cs) {
+inline bool quant_scale_shifts(const QuantMatrix& m, int& rs, int& cs) {
   auto log2_exact = [](int64_t v) {
     if (v <= 0 || (v & (v - 1)) != 0) return -1;
     int s = 0;
@@ -75,7 +75,7 @@ inline bool quant_scale_shifts(const GlmQuantMatrix& m, int& rs, int& cs) {
 // produced silently wrong scales (measured: layer folds 0.30 l2-wrong,
 // invisible to the stream-state metric that attenuated it 300x — see the
 // M5 record).
-inline GlmQuantMatrix quant_rows_view(const GlmQuantMatrix& m,
+inline QuantMatrix quant_rows_view(const QuantMatrix& m,
                                       int64_t row_start, int64_t rows) {
   if (row_start < 0 || rows < 0 || rows > m.rows || row_start > m.rows - rows)
     throw std::invalid_argument("quant_rows_view: range out of bounds");
@@ -85,7 +85,7 @@ inline GlmQuantMatrix quant_rows_view(const GlmQuantMatrix& m,
         "(quantized scale-grid slice contract; misaligned slices cannot "
         "re-anchor the block scales)");
   const int64_t sb = m.scale_cols();  // scale blocks per scale row
-  GlmQuantMatrix v;
+  QuantMatrix v;
   v.payload = m.payload + row_start * m.cols;
   v.scales = m.scales + (row_start / m.scale_block_rows) * sb;
   v.rows = rows;
@@ -114,7 +114,7 @@ constexpr int kMxfp4Group = 32;  // elements per e8m0 block scale (MXFP4)
 // exact in bf16 and fp32 (a power of two times <= 2 significant bits);
 // the kernels apply it as one fp32 multiply and skip the epilogue's
 // division. The e8m0 code 255 is NaN and propagates.
-struct GlmFp4Matrix {
+struct Fp4Matrix {
   const uint8_t* payload = nullptr;       // U8 [rows, cols/2]
   const uint8_t* scales = nullptr;        // e4m3 [rows, cols/16] or e8m0 [rows, cols/32]
   const float* global_scale = nullptr;    // F32 [1], device (null under MXFP4)
@@ -149,11 +149,11 @@ inline void fp4_check_cols(int64_t cols, const char* who, int scale_group = kFp4
                                 std::to_string(scale_group));
 }
 
-inline GlmFp4Matrix fp4_rows_view(const GlmFp4Matrix& m, int64_t row_start,
+inline Fp4Matrix fp4_rows_view(const Fp4Matrix& m, int64_t row_start,
                                   int64_t rows) {
   if (row_start < 0 || rows < 0 || rows > m.rows || row_start > m.rows - rows)
     throw std::invalid_argument("fp4_rows_view: range out of bounds");
-  GlmFp4Matrix v;
+  Fp4Matrix v;
   v.payload = m.payload + row_start * m.payload_cols();
   v.scales = m.scales + row_start * m.scale_cols();
   v.global_scale = m.global_scale;
@@ -191,7 +191,7 @@ inline GlmFp4Matrix fp4_rows_view(const GlmFp4Matrix& m, int64_t row_start,
 //     float(scales[n][k/128]), exact in fp32 (an 8-bit integer times a
 //     bf16). 4-bit only. The checkpoint rotated the routed experts' inputs
 //     by a 32-wide Hadamard before quantizing (the layer's
-//     routed_input_transform, models/glm/moe.hpp), which is not a matrix
+//     routed_input_transform, models/moe.hpp), which is not a matrix
 //     property: the matrix is a plain [N, K] weight in the rotated basis.
 //   kPackedScaleBf16G128Mixed346 (3, 2026-10-09): the Mixed346 format
 //     (HawkBearPig/GLM-5.3-Mixed346-GPTQ-H32-A8-g128, its FORMAT.md): a
@@ -203,7 +203,7 @@ inline GlmFp4Matrix fp4_rows_view(const GlmFp4Matrix& m, int64_t row_start,
 //     at 3 bits, kNf4i8Codebook at 4, code - 32 at 6 — times the scale,
 //     exact in fp32. The activations those matrices multiply are the
 //     checkpoint's INT8 codes (H32-rotated rows, one fp32 scale per 128
-//     values: kMoeInputHadamard32Int8, models/glm/moe.hpp), a layer
+//     values: kMoeInputHadamard32Int8, models/moe.hpp), a layer
 //     property; a layer mixes such triples with baseline (format 0, int4
 //     g64, bf16 activations) triples expert by expert.
 constexpr int kPackedGroup = 64;  // elements per bf16 group scale (format 0)
@@ -256,7 +256,7 @@ inline int packed_code_level(unsigned code, int bits, int scale_fmt) {
 constexpr int kPackedLayoutRows = 0;
 constexpr int kPackedLayoutPlanes8 = 1;
 
-struct GlmPackedMatrix {
+struct PackedMatrix {
   const uint32_t* packed = nullptr;       // I32 [rows, cols*bits/32]
   const uint16_t* scales = nullptr;       // bf16 [rows, cols/64] (format 0), f16 [rows, cols/128] (format 1), bf16 [rows, cols/128] (format 2)
   int64_t rows = 0;
@@ -292,11 +292,11 @@ inline void packed_check_cols(int64_t cols, int bits, const char* who,
                                 std::to_string(g));
 }
 
-inline GlmPackedMatrix packed_rows_view(const GlmPackedMatrix& m, int64_t row_start,
+inline PackedMatrix packed_rows_view(const PackedMatrix& m, int64_t row_start,
                                         int64_t rows) {
   if (row_start < 0 || rows < 0 || rows > m.rows || row_start > m.rows - rows)
     throw std::invalid_argument("packed_rows_view: range out of bounds");
-  GlmPackedMatrix v;
+  PackedMatrix v;
   v.packed = m.packed + row_start * m.packed_cols();
   v.scales = m.scales + row_start * m.scale_cols();
   v.rows = rows;

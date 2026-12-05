@@ -27,7 +27,7 @@ __global__ void packq_a8_gemv_kernel(const int8_t* __restrict__ codes, size_t co
 
 template <typename OutT>
 void launch(const int8_t* codes, size_t code_stride, const float* scales, size_t scale_stride,
-            const GlmPackedMatrix& w, OutT* out, int m, int n, int k, cudaStream_t stream) {
+            const PackedMatrix& w, OutT* out, int m, int n, int k, cudaStream_t stream) {
   if (m <= 0 || n <= 0) return;
   if (!codes || !scales || !out) throw std::invalid_argument("packq_a8_gemv: null pointer");
   if (!packq_a8_gemv_accepts(w) || w.cols != k || w.rows < n)
@@ -79,15 +79,15 @@ void launch(const int8_t* codes, size_t code_stride, const float* scales, size_t
 }  // namespace
 
 void launch_packq_a8_gemv_bf16(const int8_t* codes, size_t code_stride, const float* scales, size_t scale_stride,
-                               const GlmPackedMatrix& w, uint16_t* out, int m, int n, int k, cudaStream_t stream) {
+                               const PackedMatrix& w, uint16_t* out, int m, int n, int k, cudaStream_t stream) {
   launch<uint16_t>(codes, code_stride, scales, scale_stride, w, out, m, n, k, stream);
 }
 void launch_packq_a8_gemv_f32(const int8_t* codes, size_t code_stride, const float* scales, size_t scale_stride,
-                              const GlmPackedMatrix& w, float* out, int m, int n, int k, cudaStream_t stream) {
+                              const PackedMatrix& w, float* out, int m, int n, int k, cudaStream_t stream) {
   launch<float>(codes, code_stride, scales, scale_stride, w, out, m, n, k, stream);
 }
 
-bool packq_a8_gemv_accepts(const GlmPackedMatrix& w) {
+bool packq_a8_gemv_accepts(const PackedMatrix& w) {
   return w.packed != nullptr && w.scales != nullptr && w.scale_fmt == kPackedScaleBf16G128Mixed346 &&
          packq_a8::bits_known(w.bits) && w.cols > 0 && w.cols <= 0x7FFFFFFF &&
          packq_a8::k_supported(static_cast<int>(w.cols)) && packq_a8::k_compiled(static_cast<int>(w.cols)) &&

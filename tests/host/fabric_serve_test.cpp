@@ -17,6 +17,7 @@
 // The fakes are the 4a gate's (same token laws), so the shapes this
 // test skims are already byte-pinned there — here the JOURNAL is the
 // thing under test.
+#include <random>
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -31,6 +32,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -44,6 +46,8 @@
 #include "serve/generation_service.hpp"
 #include "serve/http_server.hpp"
 #include "serve/rank_metrics.hpp"
+#include "text/inkling_tool_grammar.hpp"
+#include "text/json_call_schema.hpp"
 
 namespace {
 
@@ -70,11 +74,87 @@ int32_t fake_token(size_t prompt_len, int index) {
 bool fake_eos_second(size_t prompt_len) { return prompt_len % 4 == 3; }
 bool fake_eos_prefill(size_t prompt_len) { return prompt_len % 4 == 2; }
 
+// The prefix cache and the NVMe cold tier the rig's fakes carry (issue
+// #26): set before a rig is built (the scheduler reads them at
+// construction); 0 = off. Every rank's fake reads the same values, so the
+// three engines expose one geometry.
+int g_fake_arena_slots = 0;
+int64_t g_fake_disk_pages = 0;
+
 class FakeEngine : public SchedulerEngine {
  public:
   FakeEngine(int slots, int64_t total_blocks, int64_t block_tokens)
       : slots_(slots), total_blocks_(total_blocks),
-        block_tokens_(block_tokens) {}
+        block_tokens_(block_tokens), arena_slots_(g_fake_arena_slots), disk_pages_(g_fake_disk_pages) {}
+
+  // ---- the prefix cache (M7): pins by arena slot, like scheduler_test's fake ----
+  dgpp::sched::SchedulerEngine::PrefixInfo prefix_info() const override {
+    dgpp::sched::SchedulerEngine::PrefixInfo info;
+    info.arena_slots = arena_slots_;
+    info.align = 4;
+    info.block_tokens = block_tokens_;
+    info.chunk_tokens = 8;  // cuts every 8 tokens: a 21-byte prompt snapshots at 16
+    return info;
+  }
+  int32_t prefill_cached(int req, const std::vector<int64_t>& prompt,
+                         dgpp::sched::SchedulerEngine::PrefixPrefill* plan) override {
+    if (plan->attach_slot >= 0 && pinned_.count(plan->attach_slot) == 0)
+      throw std::runtime_error("fake: attach from an empty arena slot");
+    const int32_t token = prefill(req, prompt);
+    if (plan->snap_slot >= 0) {
+      pin(plan->snap_slot, plan->snap_position);
+      plan->snap_taken = true;
+    }
+    if (plan->body_snap_slot >= 0) {
+      pin(plan->body_snap_slot, plan->body_snap_position);
+      plan->body_snap_taken = true;
+    }
+    return token;
+  }
+  void prefix_snapshot(int, int slot, int64_t position) override { pin(slot, position); }
+  void prefix_release(int slot) override { pinned_.erase(slot); }
+
+  // ---- the NVMe cold tier (issue #26): an in-memory slab, ops done a poll later ----
+  dgpp::sched::SchedulerEngine::DiskInfo disk_info() const override {
+    dgpp::sched::SchedulerEngine::DiskInfo i;
+    i.enabled = disk_pages_ > 0;
+    i.pages = disk_pages_;
+    i.page_bytes = 4096;
+    i.blob_pages = 1;
+    return i;
+  }
+  dgpp::sched::SchedulerEngine::DiskBlocks disk_entry_blocks(int slot) const override {
+    const auto it = pinned_.find(slot);
+    if (it == pinned_.end()) throw std::runtime_error("fake: disk blocks of an empty arena slot");
+    dgpp::sched::SchedulerEngine::DiskBlocks b;
+    for (int64_t i = 0; i < it->second.position / block_tokens_; ++i)
+      b.identities.push_back((it->second.gen << 32) | static_cast<uint64_t>(i));
+    b.partial_identity = it->second.position % block_tokens_ != 0 ? ((it->second.gen << 32) | 0xffffu) : 0;
+    return b;
+  }
+  void disk_spill_begin(const dgpp::sched::SchedulerEngine::DiskSpill& sp) override {
+    if (pinned_.count(sp.slot) == 0) throw std::runtime_error("fake: spill of an empty arena slot");
+    disk_pending_.push_back({sp.op, 1, true});
+  }
+  dgpp::sched::SchedulerEngine::DiskBlocks disk_restore_begin(
+      const dgpp::sched::SchedulerEngine::DiskRestore& rs) override {
+    if (pinned_.count(rs.slot) != 0) throw std::runtime_error("fake: restore into an occupied arena slot");
+    pin(rs.slot, rs.position);
+    disk_pending_.push_back({rs.op, 1, true});
+    return disk_entry_blocks(rs.slot);
+  }
+  std::vector<dgpp::sched::SchedulerEngine::DiskCompletion> disk_poll() override {
+    std::vector<dgpp::sched::SchedulerEngine::DiskCompletion> out;
+    for (auto it = disk_pending_.begin(); it != disk_pending_.end();) {
+      if (--it->left > 0) {
+        ++it;
+        continue;
+      }
+      out.push_back({it->op, it->ok});
+      it = disk_pending_.erase(it);
+    }
+    return out;
+  }
 
   // Scenario knob: a per-op sleep that keeps a request in flight long
   // enough for the disconnect test to pull the plug mid-generation
@@ -94,6 +174,7 @@ class FakeEngine : public SchedulerEngine {
   int64_t pool_blocks_in_use() const override {
     int64_t sum = 0;
     for (const auto& [slot, live] : live_) (void)slot, sum += live.held_blocks;
+    for (const auto& [slot, pin] : pinned_) (void)slot, sum += pin.blocks;
     return sum;
   }
   int64_t blocks_for_tokens(int64_t tokens) const override {
@@ -147,9 +228,31 @@ class FakeEngine : public SchedulerEngine {
     int served = 0;
     int32_t last_token = -1;
   };
+  struct Pin {
+    int64_t position = 0;
+    int64_t blocks = 0;
+    uint64_t gen = 0;
+  };
+  struct PendingDisk {
+    uint64_t op;
+    int left;
+    bool ok;
+  };
+  void pin(int slot, int64_t position) {
+    Pin p;
+    p.position = position;
+    p.blocks = position / block_tokens_ + (position % block_tokens_ != 0 ? 1 : 0);
+    p.gen = ++gen_;
+    pinned_[slot] = p;
+  }
   int slots_;
   int64_t total_blocks_;
   int64_t block_tokens_;
+  int arena_slots_ = 0;
+  int64_t disk_pages_ = 0;
+  std::map<int, Pin> pinned_;
+  std::vector<PendingDisk> disk_pending_;
+  uint64_t gen_ = 0;
   std::atomic<int> op_delay_ms_{0};
   std::atomic<bool>* block_ = nullptr;
   std::atomic<bool> blocked_{false};
@@ -262,6 +365,12 @@ void test_settings_handshake() {
   sent.mtp_schedule_row_ms = 3.7;
   sent.mtp_schedule_base_ms = 24.3;
   sent.mtp_schedule_sampled_scale = 0.9;
+  sent.mtp_schedule_max_live = 1;
+  sent.mtp_schedule_per_request = true;
+  sent.mtp_schedule_best_option = true;
+  sent.prefill_chunk_tokens = 2048;
+  sent.decode_attention_runs = false;
+  sent.memory_headroom_gib = 0.5;
   sent.prefill_dense = "streaming";
   sent.prefill_fold_overlap = false;
   sent.decode_pdl = false;
@@ -285,12 +394,12 @@ void test_settings_handshake() {
   sent.rendezvous_timeout_ms = 120000;
   sent.stats_interval_s = 10.0;
   {
-    dgpp::serve::JournalWriter writer(29938);
+    dgpp::serve::JournalWriter writer(0);
     std::atomic<bool> stop{false};
     dgpp::serve::WorldSettings got;
     bool ok = false;
     std::thread peer([&] {
-      dgpp::serve::JournalReader reader("127.0.0.1", 29938, 5000, 1);
+      dgpp::serve::JournalReader reader("127.0.0.1", writer.port(), 5000, 1);
       ok = dgpp::serve::wait_journal_settings(&reader, [&] { return stop.load(); }, &got,
                                               "0.1.0+gtest");
     });
@@ -301,6 +410,12 @@ void test_settings_handshake() {
     require(got.fp8_head == "mma", "rank 0 overrides the peer default head mode");
     require(got.draft_head == "screen" && got.draft_head_blocks == 48, "the draft head's read travels with the settings");
     require(got.mtp_draft == "greedy", "the sampled requests' draft rule travels with the settings");
+    require(got.mtp_schedule_max_live == 1, "the schedule's live-request limit must cross the wire");
+    require(got.mtp_schedule_per_request, "the per-request verify depth must cross the wire");
+    require(got.mtp_schedule_best_option, "the expected-gain choice of depth must cross the wire");
+    require(got.prefill_chunk_tokens == 2048, "the prefill chunk must cross the wire");
+    require(!got.decode_attention_runs, "the decode attention's shared walk, turned off, must cross the wire");
+    require(got.memory_headroom_gib == 0.5, "the memory plan's headroom must cross the wire");
     require(got.mtp_schedule && got.mtp_schedule_sampled_scale == 0.9,
             "the sampled requests' schedule scale travels with the settings");
     require(got.prefill_dense == "streaming", "the prefill dense form travels with the settings");
@@ -315,11 +430,11 @@ void test_settings_handshake() {
   }
   {
     // A peer of another version refuses: a mixed-version world cannot form.
-    dgpp::serve::JournalWriter writer(29941);
+    dgpp::serve::JournalWriter writer(0);
     std::atomic<bool> stop{false};
     std::string violation;
     std::thread peer([&] {
-      dgpp::serve::JournalReader reader("127.0.0.1", 29941, 5000, 1);
+      dgpp::serve::JournalReader reader("127.0.0.1", writer.port(), 5000, 1);
       dgpp::serve::WorldSettings got;
       try {
         (void)dgpp::serve::wait_journal_settings(&reader, [&] { return stop.load(); }, &got,
@@ -337,12 +452,12 @@ void test_settings_handshake() {
             "a different version refuses naming both: " + violation);
   }
   {
-    dgpp::serve::JournalWriter writer(29939);
+    dgpp::serve::JournalWriter writer(0);
     std::atomic<bool> stop{false};
     bool ended = true;
     std::string violation;
     std::thread peer([&] {
-      dgpp::serve::JournalReader reader("127.0.0.1", 29939, 5000, 1);
+      dgpp::serve::JournalReader reader("127.0.0.1", writer.port(), 5000, 1);
       dgpp::serve::WorldSettings got;
       try {
         ended = !dgpp::serve::wait_journal_settings(&reader, [&] { return stop.load(); }, &got);
@@ -357,11 +472,11 @@ void test_settings_handshake() {
             "a first record that is not the settings is a protocol violation: " + violation);
   }
   {
-    dgpp::serve::JournalWriter writer(29940);
+    dgpp::serve::JournalWriter writer(0);
     std::atomic<bool> stop{false};
     bool ended = false;
     std::thread peer([&] {
-      dgpp::serve::JournalReader reader("127.0.0.1", 29940, 5000, 1);
+      dgpp::serve::JournalReader reader("127.0.0.1", writer.port(), 5000, 1);
       dgpp::serve::WorldSettings got;
       ended = !dgpp::serve::wait_journal_settings(&reader, [&] { return stop.load(); }, &got);
     });
@@ -408,6 +523,7 @@ void test_journal_codec() {
     r.max_steps = 2;
     r.boundaries = {3, 6};
     r.no_cache = true;
+    r.cache_key = "agent-7";
     ev.submits.push_back(r);
     ev.has_prefix_digest = true;
     ev.prefix_digest = 18446744073709551557ull;  // above int64: the string form
@@ -416,12 +532,13 @@ void test_journal_codec() {
     const std::string line = dgpp::serve::encode_journal_tick(ev);
     require(line.find("\"b\":[3,6]") != std::string::npos &&
                 line.find("\"nc\":1") != std::string::npos &&
+                line.find("\"ck\":\"agent-7\"") != std::string::npos &&
                 line.find("\"pd\":\"18446744073709551557\"") != std::string::npos &&
                 line.find("\"od\":\"18446744073709551533\"") != std::string::npos,
             "codec: cache fields on the wire: " + line);
     const dgpp::serve::JournalRecord b2 = dgpp::serve::decode_journal_line(line);
     require(b2.submits.size() == 1 && b2.submits[0].boundaries == r.boundaries &&
-                b2.submits[0].no_cache && b2.has_prefix_digest &&
+                b2.submits[0].no_cache && b2.submits[0].cache_key == "agent-7" && b2.has_prefix_digest &&
                 b2.prefix_digest == ev.prefix_digest && b2.has_op_digest &&
                 b2.op_digest == ev.op_digest,
             "codec: cache fields round-trip");
@@ -458,12 +575,14 @@ void test_journal_codec() {
     dgpp::sched::AdmissionPolicy entry_policy;
     entry_policy.prefix_min_tokens = 1024;
     entry_policy.prefix_head_snapshots = true;
+    entry_policy.prefix_pin_max_pct = 25;
+    entry_policy.prefix_partial_hits = true;
     const auto entry_warm =
         dgpp::serve::decode_journal_line(dgpp::serve::encode_journal_warm(entry_policy));
     require(entry_warm.admission == entry_policy && fixed_warm.admission.prefix_min_tokens == 0 &&
-                !fixed_warm.admission.prefix_head_snapshots,
-            "the prefix entry floor and the head cut round-trip; old records carry neither");
-    for (const std::string bad : {R"("pmin":-1)", R"("phead":2)"}) {
+                !fixed_warm.admission.prefix_head_snapshots && !fixed_warm.admission.prefix_partial_hits,
+            "the prefix entry floor, the head cut and the hit inside an entry round-trip; old records carry none");
+    for (const std::string bad : {R"("pmin":-1)", R"("phead":2)", R"("ppin":101)", R"("ppart":2)"}) {
       bool rejected = false;
       try {
         (void)dgpp::serve::decode_journal_line(R"({"op":"warm","adm":0,"win":256,)" + bad + "}");
@@ -530,6 +649,7 @@ void test_journal_codec() {
     ws.prefill_early_admission = true;
     ws.prefix_min_tokens = 1024;
     ws.prefix_head_snapshots = true;
+    ws.prefix_partial_hits = true;
     ws.bulk_pace_gbps = 28.333333333333332;
     ws.bulk_inflight = 4;
     ws.rendezvous_timeout_ms = 120000;
@@ -538,6 +658,7 @@ void test_journal_codec() {
     ws.kv_dtype = "fp8";
     ws.prefill_attention = "fp8";
     ws.decode_attention = "fp8";
+    ws.activations = "native";
     ws.bf16_weights = "bf12";
     ws.compact_batches = true;
     ws.fp8_head = "mma";
@@ -598,11 +719,14 @@ void test_journal_codec() {
       auto plain = ws;
       plain.prefix_min_tokens = 0;
       plain.prefix_head_snapshots = false;
+      plain.prefix_partial_hits = false;
       const std::string line = dgpp::serve::encode_journal_settings(plain);
-      require(line.find("\"pmin\"") == std::string::npos && line.find("\"phead\"") == std::string::npos,
+      require(line.find("\"pmin\"") == std::string::npos && line.find("\"phead\"") == std::string::npos &&
+                  line.find("\"ppart\"") == std::string::npos,
               "codec: the entry policy's keys are absent when it is off");
       const auto decoded = dgpp::serve::decode_journal_line(line);
-      require(decoded.world_settings.prefix_min_tokens == 0 && !decoded.world_settings.prefix_head_snapshots,
+      require(decoded.world_settings.prefix_min_tokens == 0 && !decoded.world_settings.prefix_head_snapshots &&
+                  !decoded.world_settings.prefix_partial_hits,
               "codec: absent entry policy decodes to off");
     }
     for (const std::optional<bool> early : {std::optional<bool>{}, std::optional<bool>{false},
@@ -635,6 +759,28 @@ void test_journal_codec() {
           dgpp::serve::encode_journal_settings(settings));
       require(decoded.world_settings.prefill_budget_tokens == budget,
               "automatic, disabled and explicit prefill budgets survive the settings handshake");
+    }
+    for (const std::string mode : {"bf16", "native"}) {
+      auto recipe = ws;
+      recipe.activations = mode;
+      const auto line = dgpp::serve::encode_journal_settings(recipe);
+      require(dgpp::serve::decode_journal_line(line).world_settings.activations == mode,
+              "target activation recipe survives the rank handshake");
+      auto legacy = line;
+      const auto key = std::string(",\"act\":\"") + mode + "\"";
+      const size_t at = legacy.find(key);
+      require(at != std::string::npos, "target activation recipe encoded");
+      legacy.erase(at, key.size());
+      require(dgpp::serve::decode_journal_line(legacy).world_settings.activations == "bf16",
+              "legacy settings preserve BF16 target activations");
+    }
+    {
+      auto bad = ws;
+      bad.activations = "fp4";
+      bool refused = false;
+      try { (void)dgpp::serve::decode_journal_line(dgpp::serve::encode_journal_settings(bad)); }
+      catch (const std::runtime_error&) { refused = true; }
+      require(refused, "bad activation recipe rejected before joining the world");
     }
     for (const std::string mode : {"gemv", "mma"}) {
       auto head = ws;
@@ -843,6 +989,32 @@ void test_journal_codec() {
                 got.submits[0].grammar.tools[1].required_keys.empty(),
             "codec: strict and the required keys survive; absent ones stay absent");
   }
+  // The formats that type a call from its schemas alone (MiniMax's recursive
+  // XML, Inkling 2's and Ergo's JSON call bodies) keep every argument's
+  // schema, a free string's and an enum's included. They ride, so a peer
+  // rank builds the grammar rank 0 built.
+  {
+    GenerationService::PassEvents ev;
+    dgpp::sched::SchedulerRequest s = submit;
+    s.grammar.mode = dgpp::text::GrammarSpec::Mode::kRequired;
+    static const std::string kWeather =
+        R"({"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"},)"
+        R"("days":{"type":"integer"},"units":{"type":"string","enum":["metric","imperial"]},"note":{}},)"
+        R"("required":["city","days"],"additionalProperties":false}})";
+    const auto def = dgpp::minijson::parse(kWeather);
+    s.grammar.tools.push_back(dgpp::text::grammar_tool_from_function(def.root, nullptr, nullptr, /*keep_schemas=*/true));
+    ev.submits.push_back(s);
+    const dgpp::serve::JournalRecord got = dgpp::serve::decode_journal_line(dgpp::serve::encode_journal_tick(ev));
+    require(got.submits.size() == 1 && got.submits[0].grammar.tools.size() == 1, "codec: the tool rides");
+    const dgpp::text::GrammarTool& tool = got.submits[0].grammar.tools[0];
+    require(tool.args.size() == 4, "codec: every argument rides when the format keeps their schemas, got " +
+                                       std::to_string(tool.args.size()));
+    require(got.submits[0].grammar == s.grammar, "codec: the kept schemas round-trip");
+    // What a peer compiles from the record: the JSON call body's schema and
+    // Inkling 2's grammar.
+    (void)dgpp::text::compile_json_call_schema({&tool}, "arguments", "tools");
+    (void)dgpp::text::InklingToolGrammar(nullptr, got.submits[0].grammar);
+  }
   // The JSON grammar (M6 6h) carries its schema text; json_object is the
   // empty text and survives as such.
   for (const char* schema :
@@ -925,6 +1097,23 @@ void test_journal_codec() {
                 bits_equal(b.sampling.presence_penalty, 1.0e-7f) &&
                 b.sampling.logprobs == 3 && b.seed == 0xfedcba9876543210ull,
             "codec: sampling spec must round-trip bitwise");
+    // The loop guidance strength rides beside the sampling spec, only when a
+    // request names one: a greedy guided submit carries no spec, an unset
+    // strength no field, and an explicit zero stays a zero.
+    require(greedy_line.find("\"lg\"") == std::string::npos, "codec: an unset loop guidance strength rides nowhere");
+    for (const float strength : {0.3f, 0.0f}) {
+      GenerationService::PassEvents guided;
+      dgpp::sched::SchedulerRequest gs = submit;
+      gs.sampling.loop_guidance = strength;
+      guided.submits.push_back(gs);
+      const std::string line = dgpp::serve::encode_journal_tick(guided);
+      require(line.find("\"lg\"") != std::string::npos && line.find("\"g\"") == std::string::npos,
+              "codec: a greedy guided submit carries its strength and no sampling spec");
+      const dgpp::serve::JournalRecord back = dgpp::serve::decode_journal_line(line);
+      require(back.submits.size() == 1 && bits_equal(back.submits[0].sampling.loop_guidance, strength),
+              "codec: the loop guidance strength must round-trip bitwise");
+    }
+    require(got.submits[0].sampling.loop_guidance < 0.0f, "codec: a submit without a strength decodes as unset");
     bool bad = false;
     try {
       // top_p bits of 2.0f: a spec no rank may apply.
@@ -1050,6 +1239,7 @@ struct FabricRig {
   HttpServer http;
   dgpp::serve::OpStreamObserver oplog;  // rank 0's audit leg
   dgpp::serve::JournalWriter journal{0};
+  std::optional<dgpp::serve::DiskCommitCollector> disk_commits;  // the cold tier's verdicts (issue #26)
   std::vector<std::unique_ptr<PeerRig>> peers;
   std::thread http_loop;
   std::thread engine_loop;
@@ -1086,6 +1276,26 @@ struct FabricRig {
              std::getenv("DGPP_TEST_STREAM_WAKE") != nullptr) {
     service.set_audit_observer(&oplog);
     service.set_rank_metrics({0, kWorld, "v", "g"}, nullptr);
+    // The cold tier's return path (issue #26), as dgpp-serve wires it: the
+    // peers' status lines and this rank's completions meet in the
+    // collector; the commits ready at a pass ride its record.
+    if (engine.disk_info().enabled) {
+      disk_commits.emplace(kWorld);
+      service.set_disk_hooks(
+          [this]() {
+            for (const auto& [peer, line] : journal.poll_peer_lines()) {
+              uint64_t op = 0;
+              bool ok = false;
+              if (!dgpp::serve::decode_disk_status(line, &op, &ok))
+                throw std::runtime_error("rig: unexpected peer line: " + line);
+              disk_commits->add(peer, op, ok);
+            }
+            return disk_commits->take_ready();
+          },
+          [this](const std::vector<dgpp::sched::SchedulerEngine::DiskCompletion>& done) {
+            for (const auto& c : done) disk_commits->add(0, c.op, c.ok);
+          });
+    }
     // Peers connect first (they block in the journal read loop),
     // then rank 0 accepts the full world, then HTTP + the engine.
     // Nothing broadcasts before accept_peers returns.
@@ -1304,12 +1514,19 @@ int64_t sample_of(const std::string& text, const std::string& series) {
 }
 
 void test_rank_metrics(FabricRig& rig) {
-  const std::string r0 = scrape_metrics(rig.port());
+  // The reply can reach HTTP before the engine publishes the pass's meters.
+  // Wait for rank 0's snapshot, just as we wait for the peers below.
+  std::string r0;
+  int64_t tokens = 0;
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  do {
+    r0 = scrape_metrics(rig.port());
+    tokens = sample_of(
+        r0, "dgpp_rank_generation_tokens_total{model_name=\"glm-5.3-flash-fp8\",rank=\"0\"}");
+  } while (tokens <= 0 && std::chrono::steady_clock::now() < deadline);
   require(r0.find("dgpp_rank_info{model_name=\"glm-5.3-flash-fp8\",rank=\"0\",world_size=\"3\",version=\"v\","
                   "git_sha=\"g\"} 1\n") != std::string::npos,
           "rank 0's identity: " + r0);
-  const int64_t tokens =
-      sample_of(r0, "dgpp_rank_generation_tokens_total{model_name=\"glm-5.3-flash-fp8\",rank=\"0\"}");
   require(tokens > 0, "rank 0 counted its generated tokens");
   require(r0.find("dgpp_rank_ticks_total") == std::string::npos, "rank 0 follows no journal");
   for (size_t i = 0; i < rig.peers.size(); ++i) {
@@ -1685,6 +1902,315 @@ void test_op_stream_file_mode() {
   std::filesystem::remove(path);
 }
 
+// --- scenario: the NVMe cold tier across the world (issue #26) -----------
+// A one-slot arena over a fake slab on every rank: the first prompt's
+// entry (at cut 16) spills, the second prompt's admission evicts it from
+// memory, the first prompt again restores it from every rank's slab
+// through the journal's return path — the same decisions, the same op
+// stream, on all three ranks.
+void test_nvme_cache_identity(FabricRig& rig) {
+  const auto ask = [&](const std::string& text) {
+    Client c(rig.port());
+    c.send_all(post_request("/v1/chat/completions",
+                            R"({"model":"glm-5.3-flash-fp8","max_tokens":1,"messages":[)"
+                            R"({"role":"user","content":")" + text + R"("}]})"));
+    const std::string raw = c.read_until("\r\n0\r\n\r\n", 5000);
+    if (raw.find("200 OK") == std::string::npos) {
+      std::string why = "nvme: the request was refused: " + raw + "\nrank 0: " + rig.failure;
+      for (size_t i = 0; i < rig.peers.size(); ++i)
+        why += "\npeer " + std::to_string(i + 1) + ": " + rig.peers[i]->error;
+      throw std::runtime_error(why);
+    }
+  };
+  ask("Hello world, tests!!!");  // 21 bytes: cuts at 8 and 16, the entry at 16
+  wait_metrics(rig, "\"spilled\":1");
+  ask("Another prompt, no.2!");  // 21 bytes too: takes the only slot, evicts the first
+  wait_metrics(rig, "\"spilled\":2");
+  ask("Hello world, tests!!!");  // the first again: restored, then attached at 16
+  const std::string metrics = wait_metrics(rig, "\"restored\":1");
+  require(metrics.find("\"restore_failed\":0") != std::string::npos, "nvme: no failed restore: " + metrics);
+  require(metrics.find("\"tokens_saved\":16") != std::string::npos, "nvme: the third request attached at 16: " + metrics);
+  // Every rank's op stream carries the same decisions, in the same order.
+  for (int i = 0; i < 200 && !rig.oplogs_agree(); ++i)
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  const std::string ops = rig.oplog.text();
+  for (const char* needle : {"X spill ", "X spilled ", "X evict ", "X restore ", "X restored ", "X attach "})
+    require(ops.find(needle) != std::string::npos, std::string("nvme: rank 0's op stream lacks '") + needle + "':\n" + ops);
+  require(ops.find("X restore ") < ops.find("X restored ") && ops.find("X restored ") < ops.find("X attach "),
+          "nvme: restore, its commit, then the attach:\n" + ops);
+  rig.require_oplogs_agree("nvme");
+}
+
+DGPP_TEST(journal_disk_commits_ride_the_tick_record) {
+  GenerationService::PassEvents events;
+  events.disk_commits.push_back({7, true});
+  events.disk_commits.push_back({9, false});
+  const std::string line = dgpp::serve::encode_journal_tick(events);
+  require(line.find("\"dk\":[[\"7\",1],[\"9\",0]]") != std::string::npos, "the commits encode as [op, ok]: " + line);
+  const dgpp::serve::JournalRecord back = dgpp::serve::decode_journal_line(line);
+  require(back.disk_commits.size() == 2 && back.disk_commits[0].op == 7 && back.disk_commits[0].ok &&
+              back.disk_commits[1].op == 9 && !back.disk_commits[1].ok,
+          "the commits decode");
+  // A record without commits is byte for byte the earlier format.
+  require(dgpp::serve::encode_journal_tick(GenerationService::PassEvents{}).find("dk") == std::string::npos,
+          "no commits, no field");
+  for (const char* bad : {"{\"op\":\"tick\",\"dk\":[[\"0\",1]]}", "{\"op\":\"tick\",\"dk\":[[7,1]]}",
+                          "{\"op\":\"tick\",\"dk\":[[\"7\",2]]}", "{\"op\":\"tick\",\"dk\":[\"7\"]}"}) {
+    bool threw = false;
+    try {
+      (void)dgpp::serve::decode_journal_line(bad);
+    } catch (const std::runtime_error&) {
+      threw = true;
+    }
+    require(threw, std::string("a malformed commit is refused: ") + bad);
+  }
+  // The status line and its parse.
+  uint64_t op = 0;
+  bool ok = false;
+  require(dgpp::serve::decode_disk_status(dgpp::serve::encode_disk_status(42, true), &op, &ok) && op == 42 && ok,
+          "status ok round trip");
+  require(dgpp::serve::decode_disk_status(dgpp::serve::encode_disk_status(43, false), &op, &ok) && op == 43 && !ok,
+          "status fail round trip");
+  require(!dgpp::serve::decode_disk_status("hello 1", &op, &ok) && !dgpp::serve::decode_disk_status("disk 0 1", &op, &ok) &&
+              !dgpp::serve::decode_disk_status("disk 5 7", &op, &ok),
+          "other lines are not status lines");
+  // The settings record carries the tier when on, nothing when off.
+  dgpp::serve::WorldSettings off;
+  off.world = 2;
+  off.max_concurrency = 4;
+  off.kv_capacity = 8192;
+  off.admission = "full";
+  dgpp::serve::WorldSettings on = off;
+  on.nvme_cache = true;
+  on.nvme_cache_capacity_gib = 64.5;
+  on.nvme_cache_min_tokens = 2048;
+  on.nvme_cache_chunk_mib = 32;
+  on.nvme_cache_max_ops = 2;
+  on.nvme_cache_reserve_gib = 2.5;
+  on.nvme_cache_persist = false;
+  on.nvme_cache_op_timeout_s = 30;
+  on.prefix_pin_max_pct = 25;
+  require(dgpp::serve::decode_journal_line(dgpp::serve::encode_journal_settings(on)).world_settings == on,
+          "the tier's settings round trip");
+  {
+    auto reuse = on;
+    reuse.nvme_cache_persist = true;
+    reuse.nvme_cache_reuse_binding = "0123456789abcdef";
+    require(dgpp::serve::decode_journal_line(dgpp::serve::encode_journal_settings(reuse)).world_settings == reuse,
+            "every rank receives the explicit reuse binding");
+    for (const std::string value : {"true", "\"../another-cache\"", "\"0123456789abcdeF\"", "\"\""}) {
+      std::string bad = dgpp::serve::encode_journal_settings(on);
+      bad.insert(bad.size() - 1, ",\"nvmereuse\":" + value);
+      bool rejected = false;
+      try { (void)dgpp::serve::decode_journal_line(bad); }
+      catch (const std::runtime_error&) { rejected = true; }
+      require(rejected, "invalid reuse or reuse without persistence rejected");
+    }
+  }
+  {
+    // A record from before the op bound and the pin cap (2026-10-28)
+    // decodes to what such a rank 0 ran: no bound, the default cap.
+    std::string legacy = dgpp::serve::encode_journal_settings(on);
+    const auto strip = [&](const std::string& key) {
+      const size_t at = legacy.find(key);
+      require(at != std::string::npos, "the key is encoded: " + key);
+      legacy.erase(at - 1, key.size() + 1 + legacy.substr(at + key.size()).find_first_not_of("0123456789"));
+    };
+    strip("\"nvmeto\":");
+    strip("\"ppin\":");
+    const dgpp::serve::WorldSettings old = dgpp::serve::decode_journal_line(legacy).world_settings;
+    require(old.nvme_cache_op_timeout_s == 0 && old.prefix_pin_max_pct == 50 && old.nvme_cache_max_ops == 2,
+            "a legacy record decodes without the bound and with the default cap");
+    for (const std::string bad : {"\"nvmeto\":-1", "\"ppin\":101"}) {
+      bool rejected = false;
+      try {
+        (void)dgpp::serve::decode_journal_line(legacy.substr(0, legacy.size() - 1) + "," + bad + "}");
+      } catch (const std::runtime_error&) {
+        rejected = true;
+      }
+      require(rejected, "a bad value is rejected: " + bad);
+    }
+  }
+  require(dgpp::serve::encode_journal_settings(off).find("nvme") == std::string::npos, "off: absent");
+  require(dgpp::serve::decode_journal_line(dgpp::serve::encode_journal_settings(off)).world_settings == off,
+          "off decodes off");
+}
+
+DGPP_TEST(journal_codec_fuzz_mutatedRecordsDecodeOrThrowCleanly) {
+  // Every record the tier added fields to, mutated at random: the decoder
+  // returns a record or throws a std::exception (a protocol error the
+  // peer reports), never anything else; the status-line parser likewise.
+  std::vector<std::string> good;
+  {
+    dgpp::serve::WorldSettings s;
+    s.world = 4;
+    s.max_concurrency = 4;
+    s.kv_capacity = 8192;
+    s.admission = "full";
+    s.nvme_cache = true;
+    s.nvme_cache_capacity_gib = 32;
+    s.nvme_cache_min_tokens = 1024;
+    s.nvme_cache_chunk_mib = 32;
+    s.nvme_cache_max_ops = 2;
+    s.nvme_cache_reserve_gib = 2;
+    s.nvme_cache_persist = false;
+    good.push_back(dgpp::serve::encode_journal_settings(s));
+    GenerationService::PassEvents ev;
+    dgpp::sched::SchedulerRequest r;
+    r.id = "chatcmpl-0000000000000f01";
+    r.prompt = {1, 2, 3, 4, 5};
+    r.max_steps = 2;
+    r.boundaries = {3};
+    r.cache_key = "agent-7";
+    ev.submits.push_back(r);
+    ev.disk_commits.push_back({7, true});
+    ev.disk_commits.push_back({8, false});
+    ev.has_prefix_digest = true;
+    ev.prefix_digest = 12345;
+    good.push_back(dgpp::serve::encode_journal_tick(ev));
+    good.push_back(dgpp::serve::encode_journal_warm(dgpp::sched::AdmissionPolicy{}, 4, "cfg", true));
+    good.push_back(dgpp::serve::encode_disk_status(42, true));
+  }
+  std::mt19937_64 rng(20261027);
+  int decoded = 0, thrown = 0;
+  for (int iter = 0; iter < 4000; ++iter) {
+    std::string line = good[rng() % good.size()];
+    const int edits = 1 + static_cast<int>(rng() % 4);
+    for (int e = 0; e < edits && !line.empty(); ++e) {
+      const size_t at = rng() % line.size();
+      switch (rng() % 4) {
+        case 0: line[at] = static_cast<char>(32 + rng() % 95); break;
+        case 1: line.erase(at, 1); break;
+        case 2: line.insert(at, 1, static_cast<char>(32 + rng() % 95)); break;
+        default: line.resize(at); break;
+      }
+    }
+    try {
+      if (line.rfind("disk ", 0) == 0) {
+        uint64_t op = 0;
+        bool ok = false;
+        (void)dgpp::serve::decode_disk_status(line, &op, &ok);
+        ++decoded;
+      } else {
+        (void)dgpp::serve::decode_journal_line(line);
+        ++decoded;
+      }
+    } catch (const std::exception&) {
+      ++thrown;
+    }
+  }
+  require(decoded > 0 && thrown > 0, "mutations both decoded and were refused: " + std::to_string(decoded) + " / " +
+                                         std::to_string(thrown));
+}
+
+DGPP_TEST(journal_warm_record_carries_the_disk_adoption) {
+  // The world's verdict on the previous run's index rides the warm record.
+  const auto with = dgpp::serve::decode_journal_line(
+      dgpp::serve::encode_journal_warm(dgpp::sched::AdmissionPolicy{}, 4, "cfg", true));
+  require(with.warm && with.disk_adopt && with.prefix_slots == 4, "adopt rides the warm record");
+  const auto without = dgpp::serve::decode_journal_line(
+      dgpp::serve::encode_journal_warm(dgpp::sched::AdmissionPolicy{}, 4, "cfg", false));
+  require(without.warm && !without.disk_adopt, "absent: the slabs start fresh");
+}
+
+DGPP_TEST(journal_disk_commit_collector_waits_for_every_rank) {
+  dgpp::serve::DiskCommitCollector c(3);
+  c.add(1, 5, true);
+  c.add(0, 5, true);
+  require(c.take_ready().empty() && c.pending() == 1, "two of three reports: not ready");
+  c.add(2, 5, false);
+  c.add(0, 6, true);
+  auto ready = c.take_ready();
+  require(ready.size() == 1 && ready[0].op == 5 && !ready[0].ok, "ready once every rank reported; any failure fails");
+  c.add(1, 6, true);
+  c.add(2, 6, true);
+  ready = c.take_ready();
+  require(ready.size() == 1 && ready[0].op == 6 && ready[0].ok && c.pending() == 0, "all ok: ok");
+  bool threw = false;
+  try {
+    c.add(1, 7, true);
+    c.add(1, 7, true);
+  } catch (const std::runtime_error&) {
+    threw = true;
+  }
+  require(threw, "a rank reporting twice is a divergence");
+}
+
+DGPP_TEST(journal_research_binary_roundtrip_is_rank_ordered_and_bounded) {
+  dgpp::serve::JournalWriter writer(0);
+  dgpp::serve::JournalReader second("127.0.0.1", writer.port(), 5000, 2);
+  dgpp::serve::JournalReader first("127.0.0.1", writer.port(), 5000, 1);
+  writer.accept_peers(3, 5000);
+  std::string a(1048576, '\0'), b(65537, '\xff');
+  a[8193] = '\n';
+  bool ok1 = false, ok2 = false;
+  std::jthread t1([&] { ok1 = first.send_payload(a, 5000); });
+  std::jthread t2([&] { ok2 = second.send_payload(b, 5000); });
+  const auto values = writer.gather_peer_payloads(2 * 1048576, 5000);
+  t1.join();
+  t2.join();
+  require(ok1 && ok2 && values.size() == 2, "binary gather completes");
+  require(values[0] == std::make_pair(1, a) && values[1] == std::make_pair(2, b),
+          "rank order and binary bytes");
+  require(first.send_payload({}, 5000) && second.send_payload({}, 5000), "empty barrier replies");
+  require(writer.gather_peer_payloads(16, 5000).size() == 2, "second phase has no leftover bytes");
+  require(second.send_payload(std::string(17, 'x'), 5000), "oversized reply writes");
+  bool refused = false;
+  try {
+    (void)writer.gather_peer_payloads(16, 5000);
+  } catch (const std::runtime_error& e) {
+    refused = std::string(e.what()).find("exceeds budget") != std::string::npos;
+  }
+  require(refused, "oversized reply rejected before body allocation");
+}
+
+DGPP_TEST(journal_research_binary_deadline_and_truncation) {
+  for (bool truncate : {false, true}) {
+    dgpp::serve::JournalWriter writer(0);
+    auto raw = dgpp::net::TcpConn::connect("127.0.0.1", writer.port(), 5000);
+    require(raw.write_all("hello 1\n", 8), "raw hello");
+    writer.accept_peers(2, 5000);
+    const unsigned char partial[] = {10, 0, 0, 0, 'a'};
+    require(raw.write_all(partial, sizeof(partial)), "partial body");
+    if (truncate) raw.close();
+    const auto begin = std::chrono::steady_clock::now();
+    bool refused = false;
+    try {
+      (void)writer.gather_peer_payloads(1024, 100);
+    } catch (const std::runtime_error&) {
+      refused = true;
+    }
+    require(refused && std::chrono::steady_clock::now() - begin < std::chrono::seconds(2),
+            "truncated or stalled reply must fail within its deadline");
+  }
+}
+
+DGPP_TEST(journal_return_path_carries_peer_status_lines) {
+  // A writer and one peer over loopback: the peer's status line reaches
+  // the writer's poll without blocking; the death watch is undisturbed.
+  dgpp::serve::JournalWriter writer(0);
+  std::atomic<bool> stop{false};
+  std::unique_ptr<dgpp::serve::JournalReader> reader;
+  std::thread peer([&] { reader = std::make_unique<dgpp::serve::JournalReader>("127.0.0.1", writer.port(), 5000, 1); });
+  writer.accept_peers(2, 5000);
+  peer.join();
+  require(writer.poll_peer_lines().empty(), "nothing yet");
+  require(reader->send_line(dgpp::serve::encode_disk_status(11, true)), "the peer writes");
+  require(reader->send_line(dgpp::serve::encode_disk_status(12, false)), "and again");
+  std::vector<std::pair<int, std::string>> lines;
+  for (int i = 0; i < 500 && lines.size() < 2; ++i) {
+    for (auto& l : writer.poll_peer_lines()) lines.push_back(std::move(l));
+    if (lines.size() < 2) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  require(lines.size() == 2 && lines[0].first == 1 && lines[0].second == "disk 11 1" && lines[1].second == "disk 12 0",
+          "both lines, in order, from rank 1");
+  require(writer.dead_peer() == 0, "the peer is alive");
+  (void)stop;
+  reader->close();
+  for (int i = 0; i < 500 && writer.dead_peer() == 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  require(writer.dead_peer() == 1, "its close is seen");
+}
+
 int main() {
   dgpp::set_log_level_from_env("DGPP_LOG_LEVEL");
   if (const int result = dgpp::test::run_all(); result != 0) return result;
@@ -1736,6 +2262,47 @@ int main() {
     }
     std::puts("ok 9 - the continuous drift check: a diverging peer dies naming "
               "the tick, rank 0 fails the service, the other peer is released");
+    {
+      g_fake_arena_slots = 1;
+      g_fake_disk_pages = 64;
+      FabricRig rig;
+      test_nvme_cache_identity(rig);
+      rig.stop();
+      for (size_t i = 0; i < rig.peers.size(); ++i)
+        require(rig.peers[i]->error.empty(),
+                "peer " + std::to_string(i + 1) + " errored: " + rig.peers[i]->error);
+      rig.require_oplogs_agree("nvme stop");
+      g_fake_arena_slots = 0;
+      g_fake_disk_pages = 0;
+    }
+    std::puts("ok 10 - the NVMe cold tier: spill, evict, restore and attach through the "
+              "journal's return path, identical on every rank");
+    {
+      g_fake_arena_slots = 4;
+      g_fake_disk_pages = 64;
+      FabricRig rig;
+      test_disconnect_cancel(rig);
+      require(rig.oplog.text().find("X close ") != std::string::npos,
+              "disconnect retains its committed snapshot on every rank");
+      require(rig.oplog.text().find("X spill ") == std::string::npos,
+              "disconnect does not start an NVMe spill");
+      Client next(rig.port());
+      next.send_all(post_request("/v1/chat/completions",
+          R"({"model":"glm-5.3-flash-fp8","messages":[{"role":"user","content":"abcdefgh-more"}],"max_tokens":1})"));
+      const std::string reply = next.read_until("\"cached_tokens\":8", 5000);
+      require(reply.find("200 OK") != std::string::npos &&
+                  reply.find("\"cached_tokens\":8") != std::string::npos,
+              "the follow-up reports the reused prefix");
+      wait_metrics(rig, "\"tokens_saved\":8");
+      rig.stop();
+      rig.require_oplogs_agree("cancelled snapshot reuse");
+      require(rig.oplog.text().find("X attach ") != std::string::npos,
+              "the follow-up reuses the cancelled snapshot through the journal");
+      for (const auto& peer : rig.peers) require(peer->error.empty(), peer->error);
+      g_fake_arena_slots = 0;
+      g_fake_disk_pages = 0;
+    }
+    std::puts("ok 11 - cancelled snapshots retain, reuse and stay out of spills identically on every rank");
     std::puts("fabric_serve_test: ALL PASS");
     return 0;
   } catch (const std::exception& e) {
@@ -1780,6 +2347,94 @@ DGPP_TEST(journal_greedy_penalties_reach_every_rank_without_logprobs) {
   }
 }
 
+DGPP_TEST(journal_sampling_specs_roundtrip_under_fuzz) {
+  // Whatever combination of sampling fields a submit carries, a peer applies
+  // the leader's values bit for bit: the spec rides exactly when the submit
+  // needs one, and the loop guidance strength exactly when the request named
+  // one, beside the spec or without it.
+  std::mt19937_64 rng(20261125);
+  const auto unit = [&] { return static_cast<float>(static_cast<double>(rng() >> 11) / 9007199254740992.0); };
+  const auto same = [](float a, float b) { return std::memcmp(&a, &b, sizeof(a)) == 0; };
+  int with_spec = 0, with_strength = 0;
+  for (int i = 0; i < 4000; ++i) {
+    GenerationService::PassEvents events;
+    dgpp::sched::SchedulerRequest r;
+    r.id = "fuzz" + std::to_string(i);
+    r.prompt = {1, 2, 3};
+    r.max_steps = 2;
+    dgpp::sample::Params& p = r.sampling;
+    const uint64_t pick = rng();
+    if (pick & 1) {
+      p.temperature = 0.05f + 1.9f * unit();
+      r.seed = rng();
+    }
+    if (pick & 2) p.top_p = 0.01f + 0.99f * unit();
+    if (pick & 4) p.top_k = static_cast<int>(rng() % 200);
+    if (pick & 8) p.min_p = unit();
+    if (pick & 16) p.repetition_penalty = 0.5f + unit();
+    if (pick & 32) p.frequency_penalty = 4.0f * unit() - 2.0f;
+    if (pick & 64) p.presence_penalty = 4.0f * unit() - 2.0f;
+    if (pick & 128) p.logprobs = r.logprobs = static_cast<int>(rng() % 21);
+    switch ((pick >> 8) % 5) {
+      case 1: p.loop_guidance = 0.0f; break;
+      case 2: p.loop_guidance = -0.0f; break;
+      case 3: p.loop_guidance = 2.0f * unit(); break;
+      case 4: p.loop_guidance = 2.0f; break;
+      default: break;  // unset: the deployment's strength
+    }
+    events.submits.push_back(r);
+    const std::string line = dgpp::serve::encode_journal_tick(events);
+    const bool spec = p.temperature > 0.0f || r.logprobs >= 0 || dgpp::sample::needs_context_penalties(p);
+    const bool named = p.loop_guidance >= 0.0f;
+    with_spec += spec ? 1 : 0;
+    with_strength += named ? 1 : 0;
+    require((line.find("\"g\":{") != std::string::npos) == spec, "fuzz: the spec rides exactly when the submit needs one");
+    require((line.find("\"lg\":") != std::string::npos) == named, "fuzz: the strength rides exactly when the request names one");
+    const dgpp::serve::JournalRecord back = dgpp::serve::decode_journal_line(line);
+    require(back.submits.size() == 1 && back.submits[0].id == r.id, "fuzz: one submit comes back");
+    const dgpp::sched::SchedulerRequest& b = back.submits[0];
+    // Without a spec a peer runs the greedy defaults, as the leader does.
+    dgpp::sample::Params want = spec ? p : dgpp::sample::greedy_params();
+    want.loop_guidance = p.loop_guidance;
+    require(same(b.sampling.temperature, want.temperature) && same(b.sampling.top_p, want.top_p) &&
+                b.sampling.top_k == want.top_k && same(b.sampling.min_p, want.min_p) &&
+                same(b.sampling.repetition_penalty, want.repetition_penalty) &&
+                same(b.sampling.frequency_penalty, want.frequency_penalty) &&
+                same(b.sampling.presence_penalty, want.presence_penalty) && b.sampling.logprobs == want.logprobs &&
+                b.logprobs == r.logprobs && (!spec || b.seed == r.seed),
+            "fuzz: submit " + std::to_string(i) + " lost a sampling field on the wire");
+    require(named ? same(b.sampling.loop_guidance, p.loop_guidance) : b.sampling.loop_guidance < 0.0f,
+            "fuzz: submit " + std::to_string(i) + " lost its loop guidance strength on the wire");
+  }
+  require(with_spec > 1000 && with_spec < 3990 && with_strength > 1000 && with_strength < 3990,
+          "fuzz: the cases cover submits with and without a spec and a strength");
+  // A strength outside the field's range is refused at decode, as a bad spec is.
+  for (const float bad : {2.5f, -0.5f, std::numeric_limits<float>::infinity(), std::numeric_limits<float>::quiet_NaN()}) {
+    GenerationService::PassEvents events;
+    dgpp::sched::SchedulerRequest r;
+    r.id = "bad";
+    r.prompt = {1};
+    r.sampling.loop_guidance = 1.0f;
+    events.submits.push_back(r);
+    std::string line = dgpp::serve::encode_journal_tick(events);
+    uint32_t good_bits, bad_bits;
+    const float good = 1.0f;
+    std::memcpy(&good_bits, &good, 4);
+    std::memcpy(&bad_bits, &bad, 4);
+    const std::string from = "\"lg\":" + std::to_string(good_bits), to = "\"lg\":" + std::to_string(bad_bits);
+    const size_t at = line.find(from);
+    require(at != std::string::npos, "fuzz: the strength's bits are in the record");
+    line.replace(at, from.size(), to);
+    bool refused = false;
+    try {
+      (void)dgpp::serve::decode_journal_line(line);
+    } catch (const std::exception&) {
+      refused = true;
+    }
+    require(refused, "fuzz: a strength outside [0, 2] is refused at decode");
+  }
+}
+
 DGPP_TEST(journal_images_roundtrip_and_validation) {
   dgpp::serve::GenerationService::PassEvents events;
   dgpp::sched::SchedulerRequest r;
@@ -1808,6 +2463,48 @@ DGPP_TEST(journal_images_roundtrip_and_validation) {
   require(threw, "mismatched pixel dimensions rejected");
 }
 
+// A padded canvas (Inkling 2's 40-pixel grid): the content region travels
+// with the pixels, an image without one keeps the six-field entry, and a
+// region outside the canvas or short of the last grid row is refused.
+DGPP_TEST(journal_image_content_region_roundtrips_and_is_validated) {
+  dgpp::serve::GenerationService::PassEvents events;
+  dgpp::sched::SchedulerRequest r;
+  r.id = "padded";
+  r.prompt = {7, 200054, 200054, 8};
+  dgpp::ImageInput im;
+  im.offset = 1;
+  im.tokens = 2;
+  im.width = 80;
+  im.height = 40;
+  im.grid = 40;
+  im.valid_width = 53;
+  im.valid_height = 31;
+  im.rgb.assign(80 * 40 * 3, 9);
+  r.images.push_back(im);
+  events.submits.push_back(r);
+  const auto line = dgpp::serve::encode_journal_tick(events);
+  require(line.find("[1,2,80,40,40,[53,31],") != std::string::npos, "the content region is on the wire: " + line.substr(0, 200));
+  const auto back = dgpp::serve::decode_journal_line(line).submits[0].images[0];
+  require(back.grid == 40 && back.valid_width == 53 && back.valid_height == 31 && back.rgb == im.rgb,
+          "grid, content region and pixels reach the peer");
+  events.submits[0].images[0].valid_width = events.submits[0].images[0].valid_height = 0;
+  const auto plain = dgpp::serve::encode_journal_tick(events);
+  require(plain.find("[1,2,80,40,40,\"") != std::string::npos, "an image without a region keeps its entry");
+  require(dgpp::serve::decode_journal_line(plain).submits[0].images[0].valid_width == 0, "no region on the peer");
+  for (const char* region : {"[81,31]", "[53,41]", "[40,31]", "[53,0]", "[53]"}) {
+    auto bad = line;
+    const auto at = bad.find("[53,31]");
+    bad.replace(at, 7, region);
+    bool threw = false;
+    try {
+      (void)dgpp::serve::decode_journal_line(bad);
+    } catch (const std::exception&) {
+      threw = true;
+    }
+    require(threw, std::string("a bad content region is refused: ") + region);
+  }
+}
+
 DGPP_TEST(journal_image_history_exceeds_old_count_and_token_caps) {
   dgpp::serve::GenerationService::PassEvents events;
   dgpp::sched::SchedulerRequest request;
@@ -1822,6 +2519,35 @@ DGPP_TEST(journal_image_history_exceeds_old_count_and_token_caps) {
     const auto& image = decoded.submits[0].images[i];
     require(image.offset == i * 1024 && image.tokens == 1024 && image.rgb.back() == i,
             "ordered image pixels and context positions roundtrip");
+  }
+}
+
+DGPP_TEST(journal_video_segments_preserve_frames_spans_and_pixels) {
+  dgpp::serve::GenerationService::PassEvents events;
+  dgpp::sched::SchedulerRequest request;
+  request.id = "video";
+  request.prompt.assign(40, 200026);
+  request.images.push_back(
+      {5, 8, 56, 56, std::vector<uint8_t>(56 * 56 * 3 * 4, 123), 28, 4, {5, 20}});
+  events.submits.push_back(request);
+  const auto wire = dgpp::serve::encode_journal_tick(events);
+  const auto decoded = dgpp::serve::decode_journal_line(wire);
+  const auto& im = decoded.submits[0].images.at(0);
+  require(im.frames == 4 && im.frame_offsets == std::vector<int64_t>{5, 20} && im.offset == 5 &&
+              im.tokens == 8 && im.rgb == request.images[0].rgb,
+          "video admission changed across ranks");
+  for (const auto* spans : {"[5]", "[5,7]", "[5,20,30]", "[5,-1]", "[5,20.5]"}) {
+    auto bad = wire;
+    const auto at = bad.find("[5,20]");
+    require(at != std::string::npos, "video spans present in wire format");
+    bad.replace(at, 6, spans);
+    bool threw = false;
+    try {
+      (void)dgpp::serve::decode_journal_line(bad);
+    } catch (const std::exception&) {
+      threw = true;
+    }
+    require(threw, "malformed video span admitted from journal");
   }
 }
 
@@ -1991,4 +2717,42 @@ DGPP_TEST(fabric_serve_peer_requires_and_replays_leader_budget) {
     require(sched.meters().prefill_adaptive_limit_tokens == (missing ? 0 : 12),
             "peer executes leader's limit, regardless of its local estimate");
   }
+}
+
+DGPP_TEST(fabric_serve_binary_broadcast_preserves_buffered_lines) {
+  dgpp::serve::JournalWriter writer(0);
+  dgpp::serve::JournalReader reader("127.0.0.1", writer.port(), 5000, 1);
+  writer.accept_peers(2, 5000);
+  const std::string payload("binary\nwith\0bytes", 17);
+  writer.broadcast("begin");
+  writer.broadcast_payload(payload, 1000);
+  writer.broadcast("after");
+  std::string line;
+  require(reader.read_line([] { return false; }, &line) && line == "begin", "payload announcement");
+  require(reader.read_payload(payload.size(), 1000) == payload, "coalesced binary bytes preserved");
+  require(reader.read_line([] { return false; }, &line) && line == "after",
+          "following line preserved");
+  bool timed_out = false;
+  try {
+    (void)reader.read_payload(1, 10);
+  } catch (const std::runtime_error&) {
+    timed_out = true;
+  }
+  require(timed_out, "incomplete binary payload obeys deadline");
+}
+
+DGPP_TEST(fabric_serve_runtime_adapter_settings_identity) {
+  dgpp::serve::WorldSettings settings;
+  settings.runtime_adapter_id = std::string(64, 'a');
+  // Fill the standard required capacity fields used by the settings decoder.
+  settings.version = "test";
+  settings.world = 2;
+  settings.fabric_port = 29970;
+  settings.max_concurrency = 1;
+  settings.kv_capacity = 128;
+  settings.admission = "full";
+  const auto wire = dgpp::serve::encode_journal_settings(settings);
+  const auto decoded = dgpp::serve::decode_journal_line(wire);
+  require(decoded.world_settings.runtime_adapter_id == settings.runtime_adapter_id,
+          "runtime adapter identity survives settings handshake");
 }

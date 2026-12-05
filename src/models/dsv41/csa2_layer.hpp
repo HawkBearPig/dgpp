@@ -69,7 +69,7 @@ struct Csa2Config {
 };
 
 struct Csa2LayerWeights {
-  GlmQuantMatrix wq_a, wkv, wq_b, wo_a, wo_b;  // fp8, 32 x 32 grids
+  QuantMatrix wq_a, wkv, wq_b, wo_a, wo_b;  // fp8, 32 x 32 grids
   // The EXL3 pack's projections (docs/deepseek_v41_flash_exl3_plan.md §3):
   // set instead of the fp8 / bf16 members (wo_a one matrix per local
   // group; the compressors and the indexer's wq_b / wk EXL3 too). Every
@@ -80,7 +80,7 @@ struct Csa2LayerWeights {
   const uint16_t* q_norm = nullptr;
   const uint16_t* kv_norm = nullptr;
   const float* attn_sink = nullptr;    // f32 [local_heads]
-  GlmQuantMatrix idx_wq_b;             // index sources
+  QuantMatrix idx_wq_b;             // index sources
   const uint16_t* idx_wp = nullptr;
   const uint16_t* idx_wk = nullptr;    // kv sources
   const uint16_t* idx_k_norm = nullptr;
@@ -102,6 +102,17 @@ class Csa2Layer {
   Csa2Layer(IGemm& gemm, const Csa2Config& cfg, int max_tokens, int64_t max_cache_tokens, void* scratch,
             size_t scratch_capacity, void* gemm_workspace, size_t gemm_ws_bytes, int max_decode_rows = 16,
             int decode_n_split = 32, size_t dot_budget = 64ull << 20);
+  // The activation recipe's copy of the hidden rows is the layer's own
+  // allocation (act_hidden); everything else lives in the caller's scratch.
+  ~Csa2Layer() {
+    cudaFree(act_h_);
+    cudaFree(act_codes_);
+    cudaFree(act_scales_);
+    cudaFree(qr_codes_);
+    cudaFree(qr_scales_);
+  }
+  Csa2Layer(const Csa2Layer&) = delete;
+  Csa2Layer& operator=(const Csa2Layer&) = delete;
   static size_t scratch_bytes(const Csa2Config& cfg, int max_tokens, int64_t max_cache_tokens,
                               int max_decode_rows = 16, int decode_n_split = 32,
                               size_t dot_budget = 64ull << 20);
@@ -116,10 +127,21 @@ class Csa2Layer {
   // prefill_tile): the fp8-weight tile GEMM (true) or the streaming decode
   // form (false) for every projection a prefill enqueue runs.
   void set_prefill_dense_tile(bool on) { prefill_dense_tile_ = on; }
+  // The release's activation recipe on prefill rows (kernels/act_quant.hpp):
+  // the input of every fp8 projection quantize-dequantized to fp8 block-32
+  // as the release's linear() does it (wq_a and wkv read one copy of the
+  // hidden rows; wq_b and the indexer's wq_b the normed low-rank query; wo_b
+  // the wo_a rows), and the attention output before wo_a as its forward
+  // does. Decode and draft rows keep the BF16 chain.
+  void set_prefill_act_qdq(bool on) { prefill_act_qdq_ = on; }
   // The prefill's window source on the flash listed kernel (true, the
   // default; engine.prefill_window flash) or the scalar partial kernel
   // (scalar, the decode window's kernel: the decode audit's form).
   void set_prefill_window_flash(bool on) { prefill_window_flash_ = on; }
+  // Tests: a prefill tile's two sources straight from their caches (the
+  // staged copy of the tile's distinct rows is the default, kernels/dsa.hpp
+  // dsa_attn_listed_staged; the two are bit for bit the same output).
+  void set_staged_prefill(bool on) { staged_prefill_ = on; }
   // The decode window (engine.decode_window, 2026-10-19): flash = the
   // flash listed kernel unsplit (one block per row and head group); scalar
   // = the scalar partial kernel split kWinDecodeSplit ways (the form until
@@ -224,6 +246,9 @@ class Csa2Layer {
     size_t m_grp_main, l_grp_main, c_grp_main, m_grp_win, l_grp_win, c_grp_win, tickets;
     size_t tickets_per_source = 0;  // ints per source (the window's follow the main's)
     size_t gather_k, gather_scale, logits, select_ws, counter, violations;
+    size_t stage = 0;          // the prefill tiles' staged copy (0 slots: none)
+    int stage_slots = 0;
+    int64_t stage_tokens = 0;  // the entries / window-scratch rows its lists can name
     size_t exl3_ws = 0, exl3_ws_bytes = 0;
     int tile_cap = 0;
     int64_t max_entries = 0;
@@ -265,7 +290,8 @@ class Csa2Layer {
   void attend_rows(Csa2StatePool& pool, const int32_t* req_ids_win, const uint8_t* win_cache, int win_block_tokens,
                    const int32_t* win_table, const int32_t* req_ids_main, const int64_t* pos, int row0, int rows,
                    int n_split_main, cudaStream_t stream, const int32_t* list, int list_stride,
-                   const int32_t* counts, bool split_window = false, int sel_base = 0, bool flash_window = false);
+                   const int32_t* counts, bool split_window = false, int sel_base = 0, bool flash_window = false,
+                   int one_req = -1);
   void project_out(int tokens, void* out, cudaStream_t stream);
   void validate_pool(const Csa2StatePool& pool) const;
 
@@ -274,7 +300,7 @@ class Csa2Layer {
   // consumed. An in-layer window's byte budget (the L2 holds 24 MB).
   static constexpr size_t kWindowBudget = size_t{18} << 20;
   bool windows() const { return prefetch_windows_ && prefetch_ != nullptr && prefetch_->enabled(); }
-  void window_fp8(const GlmQuantMatrix& m);
+  void window_fp8(const QuantMatrix& m);
   void open_output_window(cudaStream_t stream);  // wo_a / wo_b, before the selection and the attention
   WeightPrefetcher* prefetch_ = nullptr;
   bool prefetch_windows_ = false;  // enabled for this decode / draft enqueue
@@ -283,7 +309,38 @@ class Csa2Layer {
   // rows keep the streaming form. Set by the prefill entry points.
   bool prefill_tile_ = false;
   bool prefill_dense_tile_ = true;  // the configured form (set_prefill_dense_tile)
+  bool act_qdq_ = false;            // this enqueue's rows take the release's activation recipe
+  bool prefill_act_qdq_ = false;    // the configured recipe (set_prefill_act_qdq)
+  uint16_t* act_h_ = nullptr;       // [T, hidden] the quantize-dequantized hidden rows (own allocation, first use)
+  const uint16_t* act_hidden(const uint16_t* h, int tokens, cudaStream_t stream);
+  // The recipe's dense multiplies on the block-scaled tensor cores
+  // (launch_dense_a8w8_bf16, the release's fp8_gemm): a projection's input
+  // rows as E4M3 codes and scale bytes against its FP8 weights, where the
+  // layer's matrices carry F32 scales on the 32 x 32 grid, 16-byte aligned
+  // payloads and widths that are whole 64-wide stages. One code buffer
+  // serves the hidden rows, the attention output and the wo_a rows in turn
+  // (each is consumed before the next is written, in stream order) and the
+  // low-rank query has its own, which the indexer's wq_b reads too. Off:
+  // the rounding kernel in front of the BF16-activation GEMMs.
+  bool act_native_dense_ = true;
+  uint8_t* act_codes_ = nullptr;   // [T, max(hidden, local heads x 512, local groups x o_lora)]
+  uint8_t* act_scales_ = nullptr;  // [T, that width / 32]
+  uint8_t* qr_codes_ = nullptr;    // [T, q_lora]
+  uint8_t* qr_scales_ = nullptr;   // [T, q_lora / 32]
+  bool native_dense(int tokens);
+  void quant_hidden(const uint16_t* h, int tokens, cudaStream_t stream);
+  void project_kv_rows(const uint16_t* h, int tokens, const int64_t* pos, cudaStream_t stream,
+                       bool from_codes = false);
   bool prefill_window_flash_ = true;  // set_prefill_window_flash
+  // A prefill tile's rows are consecutive positions of one request: their
+  // windows overlap by all but one key and their selections mostly agree,
+  // so each source's distinct rows are staged once a tile, decoded, and the
+  // listed kernel reads the copy (a tile with more distinct rows than the
+  // copy's dsa_attn_stage_slots reads the cache: the same bits).
+  bool staged_prefill_ = true;
+  void* stage_ws_ = nullptr;
+  int stage_slots_ = 0;
+  int64_t stage_tokens_ = 0;
   bool decode_window_flash_ = true;   // set_decode_window_flash
   cudaStream_t side_stream_ = nullptr;  // set_decode_side
   cudaEvent_t side_fork_ = nullptr;

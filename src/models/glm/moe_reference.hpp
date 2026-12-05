@@ -9,7 +9,7 @@
 #include <cstdint>
 #include <vector>
 
-#include "models/glm/moe.hpp"
+#include "models/moe.hpp"
 
 namespace dgpp {
 
@@ -120,13 +120,13 @@ struct GlmMoeHostWeights {
 // Expert payload layout inside GlmMoeHostWeights: expert e's matrix m at
 // index e*3+m, shared at index E*3+... see glm_moe_reference.cpp — helpers
 // below return views so callers never index by hand.
-struct GlmQuantMatrixHost {
+struct QuantMatrixHost {
   const uint8_t* payload = nullptr;
   const float* scales = nullptr;
   int64_t rows = 0;
   int64_t cols = 0;
 };
-struct GlmFp4MatrixHost {
+struct Fp4MatrixHost {
   const uint8_t* payload = nullptr;  // [rows, cols/2]
   const uint8_t* scales = nullptr;   // e4m3 [rows, cols/16] or e8m0 [rows, cols/32]
   float global_scale = 1.0f;         // 1 under MXFP4 (no global)
@@ -135,7 +135,7 @@ struct GlmFp4MatrixHost {
   int scale_group = 16;
 };
 
-struct GlmPackedMatrixHost {
+struct PackedMatrixHost {
   const uint32_t* packed = nullptr;  // [rows, cols*bits/32]
   const uint16_t* scales = nullptr;  // bf16 [rows, cols/64] or f16 [rows, cols/128] (scale_fmt)
   int64_t rows = 0;
@@ -144,7 +144,7 @@ struct GlmPackedMatrixHost {
   int scale_fmt = 0;                 // kPackedScale* (quant_matrix.hpp)
 };
 
-struct GlmMoeRouterRef {
+struct MoeRouterRef {
   std::vector<int32_t> ids;       // [tokens, K] ascending
   std::vector<float> weights;     // [tokens, K] normalized + scaled
   std::vector<double> biased;     // [tokens, E] (near-tie certification)
@@ -153,32 +153,32 @@ struct GlmMoeRouterRef {
 // Router oracle. Same tie rule as the engine: biased descending, ties to the
 // lower expert id.
 void glm_moe_ref_router(const uint16_t* hidden, const uint16_t* gate,
-                        const float* bias, const GlmMoeConfig& cfg,
-                        int tokens, GlmMoeRouterRef& out);
+                        const float* bias, const MoeConfig& cfg,
+                        int tokens, MoeRouterRef& out);
 
 // Full expert-path oracle (strict: bf16 rounding points exactly where the
 // engine rounds): router -> per-expert swiglu MLPs in ascending order ->
 // shared expert -> the chain's single rounding. hidden [tokens, H] bf16
 // in, out [tokens, H] bf16 bits out.
 void glm_moe_ref_forward(const uint16_t* hidden,
-                         const GlmMoeHostWeights& w, const GlmMoeConfig& cfg,
+                         const GlmMoeHostWeights& w, const MoeConfig& cfg,
                          int tokens, std::vector<uint16_t>& out);
 
 // Build the host-weight views by LOGICAL index (expert e matrix m at
 // e * 3 + m, the shared triple at E * 3 + m; the fp8 vectors' positions
 // are fp8_ordinal's).
-GlmQuantMatrixHost glm_moe_host_view(const GlmMoeHostWeights& w,
-                                     const GlmMoeConfig& cfg, int index);
-GlmQuantMatrixHost glm_moe_host_shared(const GlmMoeHostWeights& w,
-                                       const GlmMoeConfig& cfg, int m);
+QuantMatrixHost glm_moe_host_view(const GlmMoeHostWeights& w,
+                                     const MoeConfig& cfg, int index);
+QuantMatrixHost glm_moe_host_shared(const GlmMoeHostWeights& w,
+                                       const MoeConfig& cfg, int m);
 // The NVFP4 expert view (index in [0, E*3), or [0, (E+1)*3) with
 // shared_nvfp4; under the per-projection form an index fp4_of names);
 // requires w.nvfp4.
-GlmFp4MatrixHost glm_moe_host_view_fp4(const GlmMoeHostWeights& w,
-                                       const GlmMoeConfig& cfg, int index);
+Fp4MatrixHost glm_moe_host_view_fp4(const GlmMoeHostWeights& w,
+                                       const MoeConfig& cfg, int index);
 // The packed-int expert view (index in [0, E*3), or [0, (E+1)*3) with
 // shared_packq); requires w.packq.
-GlmPackedMatrixHost glm_moe_host_view_packq(const GlmMoeHostWeights& w,
-                                            const GlmMoeConfig& cfg, int index);
+PackedMatrixHost glm_moe_host_view_packq(const GlmMoeHostWeights& w,
+                                            const MoeConfig& cfg, int index);
 
 }  // namespace dgpp

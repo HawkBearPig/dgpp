@@ -12,6 +12,7 @@ ignored); the doc carries the cells.
   serve_campaign.py run --config deploy/cluster_<model>_<quant>_w<n>.example.json --out benchmarks/results/<label>
                         [--bin build-release/dgpp-serve] [--port 18081]
                         [--phases serving,prefill,context,quality,api,transcripts,plain]
+                        [--eval-tasks humaneval,gsm8k,extract]
                         [--mode NAME="<knobs>" ...] [--no-swap-scope] [--dry-run]
   serve_campaign.py summarize DIR                     every cell, labelled
   serve_campaign.py rows DIR --label "Qwen3.8-27B FP8" --nodes 1 --options "DFlash2 drafter, ..."
@@ -19,12 +20,13 @@ ignored); the doc carries the cells.
 
 What one run measures (docs/benchmarks.md "Workload and timing" is the
 definition of record):
-  serving      timed_load at C1/C2/C4/C8 over the five prompt classes, three
-               repetitions, 256 tokens: the engine's decode-only rate per class
+  serving      timed_load at C1/C2/C4/C8 over the five prompt classes, also C16
+               on a 16-slot deployment. Three repetitions, 256 tokens: the engine's decode-only rate per class
                and concurrency (the headline), the wall rate (prefill and
                queueing included) beside it.
   prefill      serve_prefill_probe at 512 / 2K / 8K / 32K, three distinct cold
-               prefixes each, thinking off: cold prefill seconds.
+               prefixes each, thinking off where supported (otherwise the
+               recorded template default): cold prefill seconds.
   context      serve_context_matrix at 0 / 32K / 64K / 128K / 256K / 512K: cold
                prefill per bucket, decode ms a pass and tok/s from three requests.
   quality      serve_eval on the 300-item HumanEval / GSM8K / extraction set at
@@ -106,7 +108,8 @@ def deployment_from(template, port):
 
 
 DRAFT_KEYS = ("dflash_model", "draft_head", "dflash_weights", "mtp_schedule", "mtp_schedule_row_ms", "mtp_schedule_base_ms",
-              "mtp_schedule_lambda", "mtp_schedule_min_depth", "mtp_schedule_adapt", "mtp_schedule_sampled_scale", "mtp_draft",
+              "mtp_schedule_lambda", "mtp_schedule_min_depth", "mtp_schedule_options", "mtp_schedule_max_live", "mtp_schedule_adapt", "mtp_schedule_sampled_scale",
+              "mtp_schedule_per_request", "mtp_schedule_best_option", "mtp_draft",
               "mtp_draft_temperature", "mtp_verify", "mtp_depth", "lookup_draft", "lookup_tail", "dflash_batch_rows", "dflash_depth")
 
 
@@ -220,7 +223,8 @@ def run_campaign(a):
     try:
         boot.up()
         if "serving" in phases:
-            run(["python3", "scripts/timed_load.py", host, port, "--concurrency", "1,2,4,8", "--classes", "all",
+            concurrencies = "1,2,4,8,16" if slots >= 16 else "1,2,4,8"
+            run(["python3", "scripts/timed_load.py", host, port, "--concurrency", concurrencies, "--classes", "all",
                  "--max-tokens", "256", "--repeat", "3", "--json-out", out / "decode.json"], out / "decode.log", env)
         if "prefill" in phases:
             run(["python3", "scripts/serve_prefill_probe.py", host, port, *map(str, PREFILL_TARGETS), "--repeat", "3",
@@ -232,11 +236,15 @@ def run_campaign(a):
                  "--tag", f"ctx-{label}-{status['started'][:19]}", "--json-out", out / "context.json"], out / "context.log", env,
                 timeout=6 * 3600)
         if "quality" in phases:
-            run(["python3", "scripts/serve_eval.py", host, port, "--out", out / "eval", "--tasks", "humaneval,gsm8k,extract",
+            run(["python3", "scripts/serve_eval.py", host, port, "--out", out / "eval", "--tasks", a.eval_tasks,
                  "--limit", "300", "--concurrency", str(slots), "--allow-code-execution", "--data", "data"], out / "eval.log", env,
                 timeout=4 * 3600)
         if "api" in phases:
-            run(["python3", "scripts/serve_api_check.py", host, port], out / "api.log", env, check=False)
+            from cluster_doctor import cache_root, cached_snapshot
+            from site_env import cache_environment
+            tokenizer = cached_snapshot(cfg["model"], cache_root(cache_environment())) / "tokenizer.json"
+            run(["python3", "scripts/serve_api_check.py", host, port, "--tokenizer", tokenizer],
+                out / "api.log", env, check=False)
         if "transcripts" in phases:
             run(["python3", "scripts/serve_load.py", host, port, "--concurrency", "1", "--classes", "all", "--repeat", "3",
                  "--max-tokens", "256", "--json-out", out / "transcripts_default.json"], out / "transcripts_default.log", env)
@@ -440,6 +448,10 @@ def rows(d, label, nodes, options):
                     + " | " + (" / ".join(f"{pf[n]:.3f}" for n in (2048, 8192, 32768)) if pf else "—") + " |"))
         out.append(("wall", f"{head} " + " | ".join(span(s["wall"][n]) for n in (1, 2, 4, 8)) + " |"))
         out.append(("classes", f"{head} " + " | ".join(f"{s['decode'][1][c]:.1f}" for c in CLASSES) + " |"))
+        for n in s["concurrencies"]:
+            if n > 8:
+                out.append(("serving-extra", f"{head} {n} | {span(s['decode'][n])} |"))
+                out.append(("wall-extra", f"{head} {n} | {span(s['wall'][n])} |"))
     if e:
         if e.get("dflash_model"):
             mode = "DFlash2 adaptive ≤7" if e.get("mtp_schedule") else "DFlash2 fixed 7"
@@ -447,7 +459,11 @@ def rows(d, label, nodes, options):
             mode = f"MTP{e.get('mtp_depth', 1)}" + (" scheduled" if e.get("mtp_schedule") else "")
         else:
             mode = "plain"
-        budget = "adaptive (default)" if "prefill_budget_tokens" not in e else f"{e['prefill_budget_tokens']} / {e.get('prefill_idle_budget_tokens', e['prefill_budget_tokens'])}"
+        if e.get("prefill_budget_tokens", -1) < 0:
+            idle = e.get("prefill_idle_budget_tokens", 0)
+            budget = f"adaptive / idle cap {idle}" if idle else "adaptive (default)"
+        else:
+            budget = f"{e['prefill_budget_tokens']} / {e.get('prefill_idle_budget_tokens', e['prefill_budget_tokens'])}"
         out.append(("config", f"{head} {e.get('max_concurrency')} | {int(e.get('kv_capacity', 0)):,} | {e.get('kv_dtype', 'bf16')} | "
                     f"{float(e.get('prefix_cache_gib', 1.5)):g} | {budget} | {mode} | [JSON](<template path>) |"))
     if (d / "context.json").exists():
@@ -467,8 +483,11 @@ def rows(d, label, nodes, options):
         retried = sum(x.get("retried", 0) for x in ev.values())
         beyond = (f"{sum(x['retry_completed'] for x in ev.values())} ({sum(x['retry_passed'] for x in ev.values())} pass)"
                   if retried else ("0" if sum(x['truncated'] for x in ev.values()) == 0 else "—"))
-        out.append(("quality", f"{head} {ev['humaneval']['passed']}/{ev['humaneval']['n']} | {ev['gsm8k']['passed']}/{ev['gsm8k']['n']} | "
-                    f"{ev['extract']['passed']}/{ev['extract']['n']} | {sum(x['truncated'] for x in ev.values())} | {beyond} |"))
+        # A task the run left out (--eval-tasks: a server that refuses response_format cannot take the extraction
+        # items) reads "Not served".
+        cell = lambda t: f"{ev[t]['passed']}/{ev[t]['n']}" if t in ev else "Not served"
+        out.append(("quality", f"{head} {cell('humaneval')} | {cell('gsm8k')} | {cell('extract')} | "
+                    f"{sum(x['truncated'] for x in ev.values())} | {beyond} |"))
     if (d / "transcripts_default.json").exists() and (d / "api.log").exists():
         t = transcript_cells(d)
         ok, total = api_cells(d)
@@ -491,6 +510,8 @@ def main():
     r.add_argument("--port", type=int, default=18081)
     r.add_argument("--label", default=None)
     r.add_argument("--phases", default=",".join(PHASES))
+    r.add_argument("--eval-tasks", default="humaneval,gsm8k,extract",
+                   help="the quality phase's tasks; leave extract out for a server that refuses response_format")
     r.add_argument("--mode", action="append", metavar='NAME="<knobs>"', help="an extra decode-mode boot: the C1 sweep under these knobs")
     r.add_argument("--no-swap-scope", action="store_true", help="do not run the ranks in the launcher's swap-limited scopes")
     r.add_argument("--dry-run", action="store_true", help="print the launcher command for this leg and exit")

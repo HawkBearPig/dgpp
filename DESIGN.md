@@ -1,7 +1,7 @@
 # DGPP Engine Design
 
 This document describes the implemented serving architecture. The
-shared runtime supports the GLM, Qwen, DeepSeek, MiMo and Flint architectures listed
+shared runtime supports the GLM, Qwen, DeepSeek, MiMo, MiniMax, Flint, Inkling 2 and Dory architectures listed
 in the [supported-model guide](README.md), with resident loading, tensor
 parallelism, decode graphs, sampling, prefix caching and speculative decoding.
 World size and memory requirements depend on the model
@@ -11,6 +11,10 @@ The attention, weight-placement and state examples below describe
 GLM-5.3-Flash unless another family is named. Qwen's GDN/QSA/GR/PLE
 operators are documented in [its architecture study](docs/qwen38_flash_next_plan.md),
 and GLM-4.7's GQA and NVFP4 layout in [its implementation notes](docs/glm47_plan.md).
+MiniMax M3.1's per-head sparse block selection, FP32 routing, published
+MXFP8/NVFP4 weights, bundled DSpark and temporal vision encoder are described
+in [its implementation record](docs/minimax_m31_flash_plan.md). It uses the
+same session, prefill, graph, prefix-cache and speculative-decoding contracts.
 Shared session and engine interfaces live in `src/engine/`. A common scheduler
 owns admission, fair reader budgets and request lifecycle. `PrefillTask`,
 `PrefillContinuation`, `PrefillBatch`, `RowRun` and `GraphBatchMapping` share
@@ -42,7 +46,7 @@ past the ceiling seats more requests and adds no visible keys to any one row
 (4.5 GiB at 4096 rows over an 850048-token pool with a 256K ceiling). The
 bound holds because no decode row is staged past the ceiling: a request's
 lifetime reservation is capped there, so the fixed-width verify's trailing
-rows past it are padding (`glm_spec_positions` emits -1, as the chain rows
+rows past it are padding (`spec_positions` emits -1, as the chain rows
 already did), and admission refuses a prompt-plus-budget past the ceiling.
 
 QSA prefills of at least 128 rows use one warp per query and KV-head group
@@ -308,7 +312,7 @@ e2m1 codes per byte, low nibble = even element), `weight_scale` (e4m3
 [N, K/16], one per 16 elements along K) and `weight_global_scale` (F32 [1]),
 with every other tensor — shared experts, dense MLPs, attention, the MTP
 layer — the FP8 release's bytes under this same contract. The resident
-representation is again the checkpoint's bytes untouched (`GlmFp4Matrix`:
+representation is again the checkpoint's bytes untouched (`Fp4Matrix`:
 payload, scales, and a pointer into the layer's gathered global scales);
 the dequantized value is `e2m1(code) × (float(scale) / global)`, and
 `e2m1(code) × float(scale)` is exact in bf16 (2 + 4 significant bits), so
@@ -548,8 +552,51 @@ Loop discipline (the anti-jitter contract, since one thread serves latency
 and bulk traffic): each iteration is bounded — at most N posts and M
 completion drains, in priority order (GPU-ready latency flags first, bulk
 stripes after); per-QP watchdog timestamps are checked once per iteration;
-the thread spins through a fixed grace period when idle before sleeping, so
-back-to-back decode steps never reach the sleep path.
+the thread spins through a fixed grace period when idle before resting, so
+back-to-back decode steps never reach the resting path. Before a decode
+graph exists a resting engine sleeps. Once one exists it parks instead: it
+stays on its core and waits in `WFET` on a word that every hand-off from
+another thread bumps, for at most 50 µs at a time. A hand-off ends that
+park at once, and the bound covers what arrives without one. A CPU without
+`WFET` keeps polling.
+
+The engine also parks while a generation is in flight on the write
+transport. Such a generation waits only for its own kernel: every block's
+record must carry the generation in `ready` before the engine posts the
+rows, and in `done` before the walk advances. The flight pass that finds
+nothing to do hands back the first record still outstanding, and the engine
+parks on it at once, for at most 50 µs. The kernel's store ends the park and
+the next pass posts or advances. That a GPU store ends a host park is a
+property of the GB10, which `flag_protocol_test` measures. The engine parks
+this way only when the walk is all it has, with no eager collective, queued
+send or registered request in flight and no stop pending. A window arm or
+a stream issue that arrives during such a park waits out the bound, and
+neither needs the engine before the generation in flight completes.
+
+The wait for `ready` gets one more step. Every rank's kernel waits for every
+peer's rows, so a collective takes as long as the slowest engine of the
+world needs to notice its kernel's `ready`, and a park notices a store about
+a microsecond later than a poll does. On four nodes that was 0.35 % of a
+decode step. The kernel stamps its cell's `gt_start` when it starts and
+stores `ready` when its row is copied and fenced, 2.5 to 3 µs later at
+decode's row lengths. The engine therefore parks on the stamp until the
+kernel has started and polls the records from then on, so the wake's cost
+falls inside the kernel's copy. A kernel has started when its stamp is later
+than the last generation's done stamp. If the records are still outstanding
+50 µs after the start, as with a row of megabytes, the engine parks on them.
+The `done` store is in no collective's time, and the engine parks through
+that wait.
+
+A breaker guards the property the flight park depends on. A park that ran to
+its bound although the word it waited on changed during it woke late, which
+a store that ends the park does only when it lands in the park's last
+instants. The
+engine judges 4,096 such parks at a time. When more than one in 32 woke
+late it logs a warning and polls during flights for the rest of the bus's
+life. An engine that loses its core during its parks trips the breaker too.
+`BusStats` and the engine's stop line carry the park counts, the late wakes
+among them, and how many generations' `ready` store the engine found only
+after a park.
 
 The bus uses one engine thread for latency and bulk traffic. Per-lane
 sender threads are not implemented; any change to that ownership model
@@ -906,8 +953,14 @@ condition-variable waits pay a CFS-timeslice wake against the hot
 engine (fixed: spin-then-futex on a release-published done flag — spun
 before the mutex, since spinning under it deadlocks the completer). The
 same fixes took the harness send path from 16.5 to 12.1 µs p50. The
-engine also never naps once a graph is recorded, and it pins itself to a
-fast core (the GB10's big.LITTLE mix put it on an A725 at times).
+engine also never sleeps once a graph is recorded, because the scheduler
+gives a sleeping engine's core to another thread and the wake-up then waits
+out that thread's timeslice. A quiet engine parks on its kick word instead
+where the CPU has `WFET`, which keeps the thread on its core, and polls
+elsewhere. Threads that wait for a word the engine or the GPU publishes
+park on that word in the same way (`src/common/cpu_wait.hpp`). The engine
+pins itself to a fast core (the GB10's big.LITTLE mix put it on an A725 at
+times).
 
 **What a kernel may believe about NIC-written memory (the pick-path race,
 2026-09-01 — three bugs deep, all in the record):**
@@ -1363,7 +1416,7 @@ Two execution paths, as built:
   waits only when it is four uploads ahead, and the copy sits right after
   the router and segmentation kernels, so the wait never drains the
   stream.
-- *Decode* (`GlmMoeLayer::enqueue_decode`, M6 Stage 4c and rounds 2/7/8):
+- *Decode* (`MoeLayer::enqueue_decode`, M6 Stage 4c and rounds 2/7/8):
   zero host round trips. The router leaves ids ascending per row on the
   device; a slot-ranking kernel orders the (row, slot) work by expert id
   so experts shared across rows are L2 hits; the gate+up+swiglu kernel and
@@ -1835,6 +1888,15 @@ the next conversation turn. Reuse requires the next prompt to contain
 the same token prefix, including the rendered answer and relevant
 reasoning/template content.
 
+Cancellation may retain an existing rolling snapshot only when its position
+is within the committed response prefix (prompt plus generated tokens,
+excluding the pending last token). It does not take a fresh retirement
+snapshot. A client that received fewer tokens or changed the rendered
+history still has to match the stored prefix and a valid cut. Retained
+entries use the ordinary arena, block accounting and eviction policy. They
+remain in memory only: cancellation must not start an NVMe spill that pins
+their blocks and prevents live requests from reclaiming capacity.
+
 MTP can commit past an aligned position in one step. The scheduler can
 arm a post-row snapshot for that position; the engine reconstructs it
 from speculative state snapshots and the corresponding cache references.
@@ -1879,8 +1941,37 @@ decisions from the same journaled inputs. The warm record supplies rank
 compares its own digest before applying the next record and exits on a
 mismatch. Decisions also appear in the operation stream.
 
+**The NVMe cold tier.** With `nvme_cache` enabled, entries the arena
+evicts survive on a preallocated slab per rank (`engine/nvme_tier.hpp`,
+`sched/disk_cache.hpp`). A spill copies an entry's blob and the cache
+blocks its metadata pins into 4 KiB-aligned records written with direct
+I/O, and a restore reads them into fresh pool blocks and an arena slot
+before the request attaches. Every byte of the tier's device work is
+enqueued by the engine thread on the model stream at a tick's top, two
+staging slices at a time, exactly as the arena's own copies interleave
+with the decode replays. A file worker moves slices between pinned staging
+and the slab and never calls into CUDA. Blocks are shared on disk by
+physical identity (the pool's block id and its contents generation), so a
+document and its attached variants are stored once, and retention is LRU
+within the capacity. The index is scheduler state, identical on every
+rank: spills and restores start as decisions, each rank reports a finished
+op to rank 0 over the journal's return path, and rank 0 journals the
+world's verdict once every rank has reported, ok only when all succeeded.
+Every page carries a CRC-32C, and a failed read or write on any rank is
+the same cold miss everywhere. The slab persists under a binding of the
+binary, the checkpoint, the effective settings and the geometry. The index
+file holds the world's bytes and, beside them, this rank's digest of every
+entry's page checksums taken at its commit. At open a rank validates each
+entry against its checksum table and reads its token ids back, pruning
+what fails, and the world adopts the candidate only when every rank
+validated the same bytes. The world acquires the slab's exclusive lock before
+truncating or sizing it, so a refused duplicate leaves its contents intact.
+An op without progress fails after `op_timeout_s`, and a stuck file worker refuses new
+restores at once.
+
 **Diagnostics.** Metrics report hits, misses, saved tokens, snapshots,
-evictions, pinned blocks and copy times. On a miss, the cache can report
+evictions, pinned blocks and copy times, and the cold tier's pages,
+entries, spills, restores and failures. On a miss, the cache can report
 the nearest live prefix or a matching entry in its recent-eviction history.
 These diagnostics do not affect lookup or eviction. Entries are local to
 the process and are not persisted across restarts.
@@ -2002,7 +2093,7 @@ The depth-1 GLM graph includes the following operations:
    lossless digits; a digest group checks the preceding verdict's
    readback. Sampling extends the table as described in §10.
 4. Commit the accepted rows and restore intermediate state after a
-   rejection using `glm_spec_commit`. Advance the session position
+   rejection using `spec_commit`. Advance the session position
    by the committed count.
 5. Prepare draft-block rows from the verdict. Unused rows have negative
    positions and do not update cache state. Save the verifier's next
@@ -2026,8 +2117,8 @@ the next replay without waiting for that tail.
 
 Scalar and batch variants share persistent device token feeds. Grammar
 masks and other host-prepared rows use a staging handshake:
-`glm_stage_wait` waits for the host's published sequence, then
-`glm_upload_words` reads the staging rows. The wait is bounded and
+`spec_stage_wait` waits for the host's published sequence, then
+`spec_upload_words` reads the staging rows. The wait is bounded and
 reports a timeout through pinned status. Publish the staging sequence
 before draining a replay that depends on it.
 
@@ -2231,6 +2322,11 @@ appropriate fed tokens. The commit updates counts for accepted rows.
 On fallback, the adapter gathers the saved verifier logits, completes
 sampling on the host and replaces the provisional feed and draft state.
 Verifier logits are saved before the draft head reuses their buffer.
+Fallback decisions use the replay's actual verification width: its last
+row is a plain sample, and block verification consumes one uniform per
+draft verified in that replay. The configured maximum width still sets
+the scalar snapshot stride and the number of drafts prepared for the
+next step.
 The sampled-MTP oracle gates follow scheduler token and retirement events,
 compare every live transcript through its final token, and cover grouped
 admission, staggered arrival and reused slots. Stored request results are
@@ -2242,8 +2338,11 @@ At positive temperature, logprobs describe the final filtered and
 renormalized sampling distribution. At temperature zero they describe
 the raw distribution used by the greedy reporting path. Chat requests
 can ask for `logprobs` and up to 20 `top_logprobs`; the legacy
-route uses its integer logprobs field. Each returned token carries its
-corresponding report through scheduler events and the HTTP response.
+route uses its integer logprobs field. These reports cover generated tokens;
+prompt scoring is not implemented. Both routes reject non-null
+`prompt_logprobs` explicitly, while null is treated as omission.
+Each returned token carries its corresponding report through scheduler
+events and the HTTP response.
 
 The common greedy path avoids the full sampling calculation. Greedy
 requests needing penalties or logprobs use the reporting path while
@@ -2311,6 +2410,12 @@ specification and the same tokenizer. For MTP verification, each row's
 mask reflects the corresponding tentative prefix; it is used only if
 the preceding draft was accepted. Draft generation itself remains
 unconstrained. The prefill pick is the first constrained position.
+
+A batch stages its mask rows by batch position and a lone request by
+slot, and a request's position need not be its slot. Every replay
+therefore stages the rows it reads for each of its requests. A request
+without a grammar writes zero headers into its rows, so a mask never
+outlives the request that staged it.
 
 The graph saves verifier logits after penalties and masking, before the
 draft head reuses the buffer. Exact-gather fallback reads that snapshot
@@ -2381,6 +2486,60 @@ schemas fall back to JSON-object mode with a warning. Each peer builds
 the same machine from the journal and its tokenizer.
 
 ## 11. Runtime and API
+
+Research inference uses a separate, opt-in tool path. The host-only GLM-5.3
+target catalog maps capture IDs to checkpoint modules, full weight
+shapes, and each rank's input-column interval. `dgpp-heretic-inspect` requires
+`engine.heretic_research=true` and advertises only target discovery. It does
+not attach to the serving process or initialize a model. The separately gated
+`dgpp-heretic-worker` owns a resident model partition and an inherited Unix socket
+for bounded baseline logits, greedy generation, and last-token capture. Its
+research model walk is a distinct template instantiation; the ordinary walk
+does not compile capture branches or copies. Capture reads the shared expert's
+BF16 input and FP32 down accumulator before routed accumulation. Worlds 2 and 4
+reuse the rank journal for settings/build agreement, commands and bounded
+capture replies; tensor parallel inference uses the existing CollectiveBus.
+The head assembles full-vocabulary logits and capture columns, verifies
+replicated tensors and sums shared FP32 outputs. The research launcher stages
+identical binaries and cleans only its recorded processes; owner/peer failure
+aborts the world. Protocol v2 adds bounded global weight reads, teacher-forced
+likelihoods, and candidate epochs. Adapter manifests bind exact checkpoint,
+quantization, tokenizer and factor hashes. Staging, activation and reset use
+all-rank barriers; no partially installed candidate can be evaluated.
+
+`engine.runtime_adapters` independently gates the low-rank execution path in
+research and ordinary serving. A is partitioned by input columns, B is
+replicated, and FP32 rank-space values are gathered losslessly and summed in
+rank order before a single BF16 boundary addition. Zero factors skip that
+addition. The ordinary disabled walk has no adapter kernels, scratch or
+collectives. Serving uses the existing request slots (1–16). The separate
+fitting worker processes one evaluation request at a time. Attention factors
+consume each span's DSA input before its scratch is reused, retaining
+rank-space rows in walk order;
+MLP factors follow the existing kernel groups. Adapter installation requires
+every session to be idle. Graph serving packs each rank's FP32 partials into
+disjoint numeric byte-digit slices and records the existing BF16 collectives;
+GPU reconstruction sums the original FP32 values in rank order. The adapter's
+scratch is separate from the model's recorded boundary buffer. Only an enabled
+adapter increases the bus's graph-node allocation, sized from its projection
+count and ranks; the serving memory plan includes those additional records.
+The normal graph budget and allocation remain unchanged. MTP proposals
+are verified by the adapted main model, and prefix snapshots retain that
+model's state. Worlds 1/2/4 support the shipped Mixed346 template's graph/MTP
+execution, FP8 KV, BF12 weights, vocabulary embeddings and prefix caching.
+Serving checks artifact identity during
+its settings handshake and includes it in the configuration digest; the
+launcher stages only the manifest and factor file. By default, each serving rank
+hashes the checkpoint metadata and sidecars, checks the revision and weight file names/sizes,
+and validates adapter factors and geometry without reading base weight contents.
+`engine.runtime_adapter_verify_weights` explicitly enables full base-weight
+hashing with per-shard progress logs. Only full inspection produces an exportable
+checkpoint fingerprint; research workers retain that path. Metadata inspection
+cannot detect same-sized weight-content changes. Both modes check file sizes
+and modification times again before installation. See
+[runtime adapters and research inference](docs/runtime-adapters.md) for the
+contract and usage, and the [worker protocol](docs/heretic.md#protocol-version-2)
+for framing and operations.
 
 The shared JSON parser validates number grammar before conversion, retaining exact
 signed integers when representable and the existing double fallback otherwise.
@@ -2629,6 +2788,10 @@ Only accepted scheduler changes are journaled. HTTP validation failures
 stay on rank 0; token production and retirements are derived by each
 scheduler. A peer rejecting an admitted request or deriving a different
 digest exits with an error. The stop record is handled between ticks.
+The NVMe cold tier adds the journal's one return path: a peer writes a
+status line for each cold tier op its worker finishes; rank 0 reads those
+lines between passes, and the tick record's `dk` field carries the world's
+verdict on every op all ranks have reported, applied before that tick.
 
 ### Eager and graph engines
 
@@ -2686,6 +2849,10 @@ checks the selected model, context, slots and cache arenas before loading.
 Performance depends on model, occupancy, context and MTP acceptance.
 Use [the benchmark tables](docs/benchmarks.md) for measured comparisons;
 the graph and session tests check numerical behavior across these shapes.
+
+The load clients retain transcript comparison diagnostics separately from
+throughput phases in JSON reports, including on a comparison failure.
+The exact text and token-count check remains a failure gate.
 
 ### Shutdown, admission and failure handling
 

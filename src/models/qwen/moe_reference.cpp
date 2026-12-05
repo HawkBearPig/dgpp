@@ -109,9 +109,9 @@ void QwenMoeHostWeights::allocate() {
 }
 
 void qwen_moe_ref_forward(const uint16_t* hidden, const QwenMoeHostWeights& w,
-                          const GlmMoeConfig& cfg, int tokens,
-                          std::vector<uint16_t>& out, GlmMoeRouterRef* route) {
-  GlmMoeConfig::validate_config(cfg);
+                          const MoeConfig& cfg, int tokens,
+                          std::vector<uint16_t>& out, MoeRouterRef* route) {
+  MoeConfig::validate_config(cfg);
   if (cfg.router_mode != MoeRouterMode::SoftmaxTopk || cfg.n_shared_experts != 0)
     throw std::invalid_argument("qwen_moe_ref_forward: the config must be the Qwen routed config");
   if (cfg.hidden != w.hidden || cfg.inter != w.inter || cfg.n_experts != w.n_experts)
@@ -119,8 +119,8 @@ void qwen_moe_ref_forward(const uint16_t* hidden, const QwenMoeHostWeights& w,
   const int E = cfg.n_experts, H = cfg.hidden, I = cfg.inter, K = cfg.top_k;
   const int S = w.shared_inter;
 
-  GlmMoeRouterRef local_route;
-  GlmMoeRouterRef& r = route ? *route : local_route;
+  MoeRouterRef local_route;
+  MoeRouterRef& r = route ? *route : local_route;
   glm_moe_ref_router(hidden, w.router.data(), nullptr, cfg, tokens, r);
 
   // Every expert's three matrices dequantized once (small geometries).

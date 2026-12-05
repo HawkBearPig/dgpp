@@ -7,6 +7,9 @@
 #include <utility>
 
 #include "loaders/minijson.hpp"
+#include "text/inkling_tool_grammar.hpp"
+#include "text/json_call_schema.hpp"
+#include "text/minimax_tool_grammar.hpp"
 #include "text/tokenizer.hpp"
 
 namespace dgpp::text {
@@ -39,9 +42,9 @@ GrammarVocab::GrammarVocab(std::vector<std::string> texts, ChatMarkers markers,
         static_cast<int32_t>(id));
   }
   for (const ChatMarker* m :
-       {&markers_.tool_call_open, &markers_.tool_call_close,
-        &markers_.arg_key_open, &markers_.arg_key_close,
-        &markers_.arg_value_open, &markers_.arg_value_close, &markers_.dsml})
+       {&markers_.tool_call_open, &markers_.tool_call_close, &markers_.arg_key_open,
+        &markers_.arg_key_close, &markers_.arg_value_open, &markers_.arg_value_close,
+        &markers_.dsml, &markers_.minimax_namespace})
     if (m->available()) marker_ids_.push_back(m->id);
   if (call_eos_ < 0 && !eos_.empty()) call_eos_ = eos_[0];
 }
@@ -49,8 +52,15 @@ GrammarVocab::GrammarVocab(std::vector<std::string> texts, ChatMarkers markers,
 GrammarVocab GrammarVocab::from_tokenizer(const Tokenizer& tok,
                                           const std::vector<int64_t>& eos_ids,
                                           int vocab_size, DsmlDialect dsml_dialect,
-                                          bool model_opens_thinking) {
-  const int64_t max_id = tok.max_id();
+                                          bool model_opens_thinking, const ChatMarkers* declared) {
+  // The table covers the dense vocabulary, not the added tokens' top: a
+  // tokenizer whose added tokens ALIAS base ids below the vocab (Dory's
+  // <SPECIAL_0..999> at ids 0..999, 2026-10-26) leaves tok.max_id() far
+  // under the real vocabulary, and a table sized by it would index only
+  // the alias range — every texts_/by_first_ lookup past it, the tool
+  // grammars included, collapses from that first unknown id on.
+  const int64_t max_id = std::max<int64_t>(tok.max_id(),
+                                           static_cast<int64_t>(tok.token_by_id_size()) - 1);
   std::vector<std::string> texts(
       static_cast<size_t>(std::max<int64_t>(max_id + 1, 0)));
   for (int64_t id = 0; id <= max_id; ++id)
@@ -65,7 +75,13 @@ GrammarVocab GrammarVocab::from_tokenizer(const Tokenizer& tok,
         for (const int64_t e : eos_ids)
           if (e == added.id) call_eos = e;
   }
-  ChatMarkers markers = ChatMarkers::from_tokenizer(tok);
+  // A family whose markers are not found by their text (Ergo's control
+  // tokens) states them, as its frontend does. Its own turn-closing token
+  // ends a turn of calls when it is an EOS id of this checkpoint.
+  ChatMarkers markers = declared != nullptr ? *declared : ChatMarkers::from_tokenizer(tok);
+  if (markers.turn_end.available())
+    for (const int64_t e : eos_ids)
+      if (e == markers.turn_end.id) call_eos = e;
   markers.dsml_dialect = dsml_dialect;
   markers.model_opens_thinking = model_opens_thinking;
   return GrammarVocab(std::move(texts), std::move(markers), eos_ids, vocab_size, call_eos);
@@ -158,7 +174,7 @@ minijson::Value argument_schema(const minijson::Value& params, const std::string
 
 GrammarTool grammar_tool_from_function(const minijson::Value& def,
                                        std::vector<std::string>* warnings,
-                                       std::vector<std::string>* notes) {
+                                      std::vector<std::string>* notes, bool keep_schemas) {
   GrammarTool tool;
   if (const minijson::Value* name = def.find("name"))
     tool.name = std::string(name->as_string());
@@ -211,6 +227,10 @@ GrammarTool grammar_tool_from_function(const minijson::Value& def,
     arg.key = pm.key;
     const minijson::Value& prop = pm.value;
     const auto contextual = argument_schema(*params, pm.key);
+    // Recursive XML cannot recover types from JSON spelling, and a JSON call
+    // body is typed by the schemas alone. Keep the full schema even for raw
+    // strings/enums; it rides the existing schema field.
+    if (keep_schemas) arg.schema = json_text_of(contextual);
     const std::string path = "parameters.properties." + pm.key;
     if (!prop.is_object()) {
       if (strict) throw std::invalid_argument(path + ": must be a schema object");
@@ -286,6 +306,14 @@ GrammarState::GrammarState(const GrammarVocab* vocab, GrammarSpec spec,
                            bool prompt_opens_thinking, bool model_may_open_thinking)
     : vocab_(vocab), spec_(std::move(spec)) {
   if (!spec_.active()) return;
+  if (vocab_ != nullptr && vocab_->markers().tool_format() == ToolFormat::kInkling) {
+    // The reply is typed blocks from its first id: one grammar for the tool
+    // modes and the JSON modes alike.
+    if (vocab_->eos_ids().empty())
+      throw std::invalid_argument("GrammarState: an active grammar needs a vocabulary with an EOS id");
+    inkling_ = std::make_shared<InklingToolGrammar>(vocab_, spec_);
+    return;
+  }
   think_openable_ = model_may_open_thinking && !prompt_opens_thinking && vocab_ != nullptr &&
                     vocab_->markers().think_open.available() && vocab_->markers().think_close.available();
   if (spec_.has_json()) {
@@ -327,6 +355,17 @@ GrammarState::GrammarState(const GrammarVocab* vocab, GrammarSpec spec,
        spec_.mode == GrammarSpec::Mode::kNamed) &&
       spec_.tools.empty())
     throw std::invalid_argument("GrammarState: a required call needs tools");
+  if (json_calls()) {
+    // The call body's schema over the tools this mode may call, compiled
+    // once per request. The body is typed by it alone.
+    std::vector<const GrammarTool*> callable;
+    if (spec_.mode != GrammarSpec::Mode::kForbidCalls)
+      for (const GrammarTool& t : spec_.tools)
+        if (spec_.mode != GrammarSpec::Mode::kNamed || t.name == spec_.named) callable.push_back(&t);
+    if (!callable.empty()) call_schema_ = compile_json_call_schema(callable, "arguments", "GrammarState: tools");
+    state_ = prompt_opens_thinking && vocab_->markers().think_close.available() ? State::kThink : State::kTop;
+    return;
+  }
   // The typed arguments' schemas, compiled once per request.
   arg_schemas_.resize(spec_.tools.size());
   for (size_t t = 0; t < spec_.tools.size(); ++t) {
@@ -351,9 +390,10 @@ GrammarState::GrammarState(const GrammarVocab* vocab, GrammarSpec spec,
           compile_json_schema(parsed.root, &unenforced));
     }
   }
-  state_ = prompt_opens_thinking && vocab_->markers().think_close.available()
-               ? State::kThink
-               : State::kTop;
+  state_ = prompt_opens_thinking && vocab_->markers().think_close.available() ? State::kThink
+                                                                              : State::kTop;
+  if (vocab_->markers().tool_format() == ToolFormat::kMiniMax)
+    minimax_ = std::make_shared<MiniMaxToolGrammar>(vocab_, spec_);
 }
 
 const GrammarArg* GrammarState::current_arg() const {
@@ -365,6 +405,8 @@ const GrammarArg* GrammarState::current_arg() const {
 
 const char* GrammarState::state_name() const {
   if (!active()) return dead_ ? "dead" : "inactive";
+  if (inkling_) return inkling_->state_name();
+  if (minimax_ && state_ == State::kTop) return minimax_->state_name();
   switch (state_) {
     case State::kThink: return "think";
     case State::kTop: return "top";
@@ -388,6 +430,7 @@ const char* GrammarState::state_name() const {
     case State::kQFreeKey: return "q-free-key";
     case State::kQValue: return "q-value";
     case State::kQClose: return "q-close";
+    case State::kJCall: return "j-call";
   }
   return "?";
 }
@@ -619,9 +662,12 @@ bool GrammarState::qwen() const {
   return vocab_ != nullptr && vocab_->markers().tool_format() == ToolFormat::kQwenXml;
 }
 
-
 bool GrammarState::dsml() const {
   return vocab_ != nullptr && vocab_->markers().tool_format() == ToolFormat::kDsml;
+}
+
+bool GrammarState::json_calls() const {
+  return vocab_ != nullptr && vocab_->markers().tool_format() == ToolFormat::kJsonCall;
 }
 
 std::vector<int64_t> GrammarState::literal_ids(const std::string& target,
@@ -848,6 +894,13 @@ void GrammarState::enter(State s) {
     }
   } else if (s == State::kTop) {
     tool_ = -1;
+  } else if (s == State::kJCall) {
+    // A mode that opens a call with no tool to name (a spec built without
+    // tools) takes any JSON object.
+    tool_ = -1;
+    value_json_ = JsonMachine(call_schema_ ? call_schema_ : std::make_shared<const JsonSchema>(json_object_schema()),
+                              &vocab_->json_tables());
+    call_started_ = false;
   }
 }
 
@@ -928,6 +981,10 @@ void GrammarState::list_mask(TokenMask* out,
 void GrammarState::mask(TokenMask* out) const {
   out->allowed = 0;
   if (!active()) return;
+  if (inkling_) {
+    inkling_->mask(out);
+    return;
+  }
   if (compact_xml_text_state()) {
     compact_xml_mask(out);
     return;
@@ -939,14 +996,28 @@ void GrammarState::mask(TokenMask* out) const {
     settled.think_openable_ = false;
     settled.mask(out);
     if (out->allowed == 0) return;  // unconstrained already
-    const int64_t id = m.think_open.id;
-    if (id >= 0 && id < vocab_->vocab_size()) {
+    for (const int64_t id :
+         {m.think_open.id, m.minimax_namespace.available() ? m.think_close.id : -1}) {
+      if (id < 0 || id >= vocab_->vocab_size()) continue;
       uint32_t& w = out->words[static_cast<size_t>(id >> 5)];
       const uint32_t bit = 1u << (id & 31);
       if (!(w & bit)) {
         w |= bit;
         ++out->allowed;
       }
+    }
+    return;
+  }
+  if (minimax_ && state_ == State::kTop) {
+    minimax_->mask(out);
+    if (spec_.mode == GrammarSpec::Mode::kJsonOrTools && !minimax_->started()) {
+      TokenMask json;
+      json_mask(json_, -1, &json);
+      for (int id = 0; id < out->vocab; ++id)
+        if (json.allows(id) && !out->allows(id)) {
+          out->words[id >> 5] |= 1u << (id & 31);
+          ++out->allowed;
+        }
     }
     return;
   }
@@ -978,8 +1049,9 @@ void GrammarState::mask(TokenMask* out) const {
           if (calls_remaining()) add(m.tool_call_open.id);
         }
         // DSML opens with ordinary text ending in '<', then its tag
-        // token. Qwen permits a newline between consecutive calls.
-        if (dsml() || calls_ > 0) {
+        // token. Qwen permits a newline between consecutive calls. The JSON
+        // call format writes its call blocks back to back.
+        if (dsml() || (calls_ > 0 && !json_calls())) {
           for (const unsigned char first : {'<', ' ', '\n', '\r', '\t'})
             for (const int32_t id : vocab_->ids_starting_with(first)) {
               const std::string& text = vocab_->text(id);
@@ -1106,6 +1178,29 @@ void GrammarState::mask(TokenMask* out) const {
     case State::kQClose:
       list_mask(out, {m.tool_call_close.id});
       return;
+    case State::kJCall:
+      // The closing token alone once the object has closed: JSON admits
+      // whitespace after a value, and the format writes none.
+      if (value_json_.done()) {
+        list_mask(out, {m.tool_call_close.id});
+        return;
+      }
+      json_mask(value_json_, /*closer=*/-2, out);
+      // The body starts at its brace: a model steered away from its first
+      // choice would otherwise spend ids on the whitespace JSON admits there.
+      if (!call_started_) {
+        for (const unsigned char ws : {' ', '\t', '\n', '\r'})
+          for (const int32_t id : vocab_->ids_starting_with(ws)) {
+            uint32_t& w = out->words[static_cast<size_t>(id >> 5)];
+            const uint32_t bit = 1u << (id & 31);
+            if (w & bit) {
+              w &= ~bit;
+              --out->allowed;
+            }
+          }
+      }
+      if (out->allowed == 0) throw std::logic_error("GrammarState: a JSON call position with no allowed id");
+      return;
     case State::kDCalls:
     case State::kDInvoke:
     case State::kDParamOrClose:
@@ -1213,6 +1308,7 @@ bool GrammarState::keys_possible_for(const std::string& name) const {
 
 bool GrammarState::allows(int64_t id) const {
   if (!active()) return true;
+  if (inkling_) return inkling_->allows(id);
   if (compact_xml_text_state()) {
     TokenMask m;
     mask(&m);
@@ -1220,11 +1316,26 @@ bool GrammarState::allows(int64_t id) const {
   }
   if (think_openable_) {
     if (id == vocab_->markers().think_open.id) return true;
+    if (vocab_->markers().minimax_namespace.available() && id == vocab_->markers().think_close.id)
+      return true;
     GrammarState settled = *this;
     settled.think_openable_ = false;
     return settled.allows(id);
   }
+  if (minimax_ && state_ == State::kTop) {
+    if (minimax_->allows(id)) return true;
+    return spec_.mode == GrammarSpec::Mode::kJsonOrTools && !minimax_->started() &&
+           json_allows(json_, -1, id);
+  }
   if (state_ == State::kJsonBody) return json_allows(json_, -1, id);
+  if (state_ == State::kJCall) {
+    if (value_json_.done()) return id == vocab_->markers().tool_call_close.id;
+    if (!call_started_) {
+      const std::string& text = vocab_->text(id);
+      if (!text.empty() && JsonLexer::is_ws(static_cast<uint8_t>(text[0]))) return false;
+    }
+    return json_allows(value_json_, /*closer=*/-2, id);
+  }
   if (state_ == State::kValue) {
     const GrammarArg* a = current_arg();
     if (a != nullptr && a->kind == GrammarArg::Kind::kJson)
@@ -1262,6 +1373,13 @@ void GrammarState::advance(int64_t id) {
     dead_ = true;
     return;
   }
+  if (inkling_) {
+    if (inkling_.use_count() != 1) inkling_ = std::make_shared<InklingToolGrammar>(*inkling_);
+    inkling_->advance(id);
+    calls_ = inkling_->calls();
+    if (inkling_->done()) state_ = State::kDone;
+    return;
+  }
   if (compact_xml_text_state()) {
     if (!compact_xml_text(vocab_->text(id))) dead_ = true;
     return;
@@ -1275,6 +1393,21 @@ void GrammarState::advance(int64_t id) {
       enter(State::kThink);
       return;
     }
+    if (m.minimax_namespace.available() && id == m.think_close.id) return;
+  }
+  if (minimax_ && state_ == State::kTop) {
+    if (spec_.mode == GrammarSpec::Mode::kJsonOrTools && !minimax_->started() &&
+        !minimax_->allows(id)) {
+      state_ = State::kJsonBody;
+      for (unsigned char byte : vocab_->text(id))
+        if (!json_.feed(byte)) dead_ = true;
+      return;
+    }
+    if (!minimax_.unique()) minimax_ = std::make_shared<MiniMaxToolGrammar>(*minimax_);
+    minimax_->advance(id);
+    calls_ = minimax_->calls();
+    if (vocab_->is_eos(id)) state_ = State::kDone;
+    return;
   }
   const auto after_call = [&] {
     ++calls_;
@@ -1330,7 +1463,7 @@ void GrammarState::advance(int64_t id) {
         return;
       }
       if (id == m.tool_call_open.id) {
-        enter(qwen() ? State::kQName : State::kName);
+        enter(json_calls() ? State::kJCall : qwen() ? State::kQName : State::kName);
       } else if (vocab_->is_eos(id)) {
         state_ = State::kDone;
       }
@@ -1515,6 +1648,18 @@ void GrammarState::advance(int64_t id) {
     }
     case State::kQClose:
       after_call();
+      return;
+    case State::kJCall:
+      if (id == m.tool_call_close.id) {
+        after_call();
+        return;
+      }
+      call_started_ = true;
+      for (const char c : vocab_->text(id))
+        if (!value_json_.feed(static_cast<uint8_t>(c))) {
+          dead_ = true;
+          return;
+        }
       return;
     case State::kName:
       if (id == m.arg_key_open.id || id == m.tool_call_close.id) {

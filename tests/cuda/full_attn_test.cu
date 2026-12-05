@@ -21,7 +21,7 @@
 #include "common/test.hpp"
 #include "kda_test_helpers.hpp"
 #include "kernels/full_attn.hpp"
-#include "kernels/qsa.hpp"
+#include "kernels/paged_kv_append.hpp"
 
 using namespace dgpp::kda_test;
 
@@ -481,7 +481,7 @@ DGPP_TEST(full_attention_fp8_storage_is_the_bf16_chain_on_widened_planes) {
     DevBuf ak(k8.size()), av(v8.size());
     DGPP_CUDA_OK(cudaMemset(ak.p, 0x7E, k8.size()));  // the fill of the expected planes
     DGPP_CUDA_OK(cudaMemset(av.p, 0x7E, v8.size()));
-    dgpp::qsa_kv_append_fp8(ptr<uint16_t>(dkr), g.width(), ptr<uint16_t>(dvr), g.width(), ptr<int32_t>(dreq),
+    dgpp::paged_kv_append_fp8(ptr<uint16_t>(dkr), g.width(), ptr<uint16_t>(dvr), g.width(), ptr<int32_t>(dreq),
                             ptr<int64_t>(dpos), rows, ptr<int32_t>(dtbl), g.blocks_per_request, g.block_tokens,
                             g.kv_heads, D, ptr<float>(dscales), mptr<uint8_t>(ak), mptr<uint8_t>(av), st);
     DGPP_CUDA_OK(cudaStreamSynchronize(st));
