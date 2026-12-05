@@ -1296,6 +1296,16 @@ void test_padding_segments() {
   }
   for (int r = 0; r < kRouted; ++r) require(seen[r] == 1, "padding segments: a gathered row belongs to no slot");
   for (int t = 0; t < kTokens; ++t) require(rows[kRouted + t] == t, "padding segments: the shared rows moved");
+  // The compact shared segment uses the same fixed base. Only its live
+  // prefix is launched and the whole shared mapping is a permutation.
+  dgpp::launch_moe_segment(d_ids, kTokens, kTopK, kExperts, d_rows, d_slot_row, d_segs, nullptr, d_pos, true);
+  DGPP_CUDA_OK(cudaMemcpy(rows.data(), d_rows, rows.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+  DGPP_CUDA_OK(cudaMemcpy(segs.data(), d_segs, segs.size() * sizeof(dgpp::MoeSegment), cudaMemcpyDeviceToHost));
+  require(segs.back().row0 == kRouted && segs.back().rows == live_slots / kTopK,
+          "compact shared segment includes closed rows");
+  int live = kRouted, closed = kRouted + segs.back().rows;
+  for (int t = 0; t < kTokens; ++t)
+    require(rows[pos[t] >= 0 ? live++ : closed++] == t, "shared segment lost its stable row mapping");
   // Without positions every slot is listed, the padding tokens' included.
   dgpp::launch_moe_segment(d_ids, kTokens, kTopK, kExperts, d_rows, d_slot_row, d_segs, nullptr);
   DGPP_CUDA_OK(cudaDeviceSynchronize());

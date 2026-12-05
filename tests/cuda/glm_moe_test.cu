@@ -1729,14 +1729,6 @@ DGPP_TEST(moe_accumulation_order_is_ascending_expert) {
   c.free_all();
 }
 
-// The decode fast path's pin: the slot kernels must
-// reproduce the host-orchestrated path's EXACT bits at the same
-// routing — same tile arithmetic (slot GEMV vs scale_gemm at m=1), same
-// swiglu, same ascending fp32 accumulation, same shared-last fma, same
-// single rounding. Also pins the deferred traces (pinned staging vs the
-// host path's last_ids/last_weights/last_biased), and exercises both the
-// prefill-warmed and the cold (lazy table upload) entry into
-// enqueue_decode.
 // Fuzz the device dispatch table, including the persistent down kernel's
 // routed prefix, interleaved shared slots and EXL3's grouped long runs.
 DGPP_TEST(moe_slot_order_padding_fuzz) {
@@ -1795,6 +1787,14 @@ void check_slot_padding(MoeLayer& layer, SmallCase& c) {
   });
 }
 
+// The decode fast path's pin: the slot kernels must
+// reproduce the host-orchestrated path's EXACT bits at the same
+// routing — same tile arithmetic (slot GEMV vs scale_gemm at m=1), same
+// swiglu, same ascending fp32 accumulation, same shared-last fma, same
+// single rounding. Also pins the deferred traces (pinned staging vs the
+// host path's last_ids/last_weights/last_biased), and exercises both the
+// prefill-warmed and the cold (lazy table upload) entry into
+// enqueue_decode.
 DGPP_TEST(moe_decode_slot_path_is_bitwise_host_path) {
   struct Case {
     int E, H, I, K, M;

@@ -28,6 +28,7 @@ class SharedNamesCheckTest(unittest.TestCase):
             "src/models/quant_matrix.hpp": "struct GlmQuantMatrix;\nstruct GlmFp4MatrixHost;",
             "src/loaders/weight_build.hpp": "GlmPackedMatrixHost weights;",
             "src/models/new_family/decode.cu": "GlmSpecSegments saved;\nGlmMoeLayer* moe;",
+            "src/models/flint/forward.cpp": "QwenMoeLayer* shared;",
             "src/models/dflash2/drafter.cpp": "qsa_kv_append();",
             "src/kernels/glm_spec.hpp": "#pragma once",
             "CMakeLists.txt": "add_library(shared src/models/mimo/kv_pool.cpp)",
@@ -36,7 +37,7 @@ class SharedNamesCheckTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stderr)
         for name in files:
             self.assertIn(name + ":", result.stderr)
-        for symbol in ("glm_spec_chain_rows_batched", "GlmFp4MatrixHost", "GlmMoeLayer"):
+        for symbol in ("glm_spec_chain_rows_batched", "GlmFp4MatrixHost", "GlmMoeLayer", "QwenMoeLayer"):
             self.assertIn(symbol, result.stderr)
 
     def test_neutral_and_family_specific_names(self):
