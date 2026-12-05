@@ -923,15 +923,15 @@ SharedExpertMoeWeights Qwen35Model::moe_view(const QwenMoeResident& m) {
 
 void Qwen35Model::moe_mlp(const uint16_t* x, uint16_t* out, int tokens,
                           const QwenMoeResident& m, cudaStream_t stream, int table_slot,
-                          bool decode) {
+                          bool decode, const int64_t* positions) {
   if (!moe_) throw std::logic_error("moe_mlp: no MoE layer (build_layer_objects first)");
   // Streaming stacks rebind one shared layer; resident stacks hold every
   // layer — either way the views must match this layer before enqueue.
   moe_->rebind(moe_view(m));
   if (decode)
-    moe_->enqueue_decode(x, out, tokens, stream, table_slot);
+    moe_->enqueue_decode(x, out, tokens, stream, table_slot, nullptr, positions);
   else
-    moe_->enqueue_prefill(x, out, tokens, stream, nullptr);
+    moe_->enqueue_prefill(x, out, tokens, stream, nullptr, positions);
 }
 
 // One GDN slot's boot requant: dequant each blockwise matrix to the bridge,
@@ -1979,7 +1979,7 @@ void Qwen35Model::mtp_run_rows(int req, const int64_t* tokens, int64_t first_pos
   uint16_t* mo = stage(mlp_out_, H);
   if (cfg_.is_moe)
     moe_mlp(x_, mo, T, r.moe, stream_, capture ? cfg_.num_hidden_layers : -1,
-            /*decode=*/decode_row);
+            /*decode=*/decode_row, decode_row ? d_pos : nullptr);
   else
     dense_mlp(x_, mo, T, r.mlp, stream_, cfg_.num_hidden_layers, first_pos > 0 && !decode_row, !decode_row);
   fold(mo, H);
@@ -2308,7 +2308,8 @@ Qwen35Model::Outputs Qwen35Model::run_rows(const RowRun& run) {
     qwen_add_rmsnorm_bf16(resid_, ao, r.post_norm, x_, T, H, eps, stream_);
     uint16_t* mo = stage(mlp_out_, H);
     if (cfg_.is_moe)
-      moe_mlp(x_, mo, T, r.moe, stream_, run.capture ? layer : -1, run.decode);
+      moe_mlp(x_, mo, T, r.moe, stream_, run.capture ? layer : -1, run.decode,
+              run.decode || run.decode_spans ? d_pos : nullptr);
     else if (run.num_spans > 0) {
       // Retain the decoder's projection chain. Small reader tails also
       // retain their streaming-MMA recipe when a large neighbor uses the

@@ -579,12 +579,12 @@ const uint16_t* MimoModel::enqueue_layer(const MimoLayerResident& r, int pool_la
       }
       if (rows.decode)
         moe_->enqueue_decode_f32(x_ + offset, moe_acc_ + offset, count, rows.trace, stream_,
-                                  rows.moe_table_slot);
+                                  rows.moe_table_slot, true, rows.pos + row0);
       else
         moe_->enqueue_prefill_f32(x_ + offset, moe_acc_ + offset, count,
                                   rows.trace ? &trace : nullptr, stream_,
                                   moe_->mma_takes_grid() ? MoeExpertKernel::kMma : MoeExpertKernel::kGemv,
-                                  decode ? count : 0);
+                                  decode ? count : 0, decode ? rows.pos + row0 : nullptr);
     } else {
       dense_->enqueue(x_ + offset, count, ffn_out + offset, stream_, decode ? count : 0);
     }

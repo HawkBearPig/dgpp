@@ -175,15 +175,6 @@ void dsa_kpool_decode_update(const void* k, int64_t k_stride,
                              cudaStream_t stream,
                              void* tail_snapshots = nullptr);
 
-// Writes zeros to every output row whose position is negative (a fixed-shape
-// padding row). The decode kernels skip such rows' state writes and leave
-// their attention output unwritten, so without this the row's block output
-// is whatever the scratch held; zeroing makes a padding row inert by
-// construction (deterministic, finite, rank-identical) rather than merely
-// unobserved downstream.
-void dsa_zero_padding_rows(void* out, const int64_t* pos, int tokens,
-                           int hidden, cudaStream_t stream);
-
 // Append normed latent rows to the blocked latent cache. One block per row.
 //   latent_rows: bf16 [tokens, kv_lora]; block_tables: int32
 //   [max_requests, blocks_per_request].

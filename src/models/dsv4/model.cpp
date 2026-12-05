@@ -1044,7 +1044,7 @@ void Dsv4Model::enqueue_layer_overlap(const Dsv4LayerResident& r, int layer, int
   // The expert chain over every row (its cost is the weights it decodes);
   // then the accumulation per block, so block B's runs under A's fold.
   uint16_t* ffn_out = y_;
-  moe_->enqueue_prefill_phased(x_, T, stream_, decode_prefix, ffn_out);
+  moe_->enqueue_prefill_phased(x_, T, stream_, decode_prefix, ffn_out, rows.pos);
   moe_->set_hash_routing(nullptr, nullptr, 0);
   moe_->accumulate_prefill_rows(ffn_out, T, 0, TA, stream_, decode_prefix);
   const bool ffn_a = begin_fold(ffn_out, 0, TA);
@@ -1136,9 +1136,9 @@ void Dsv4Model::enqueue_layer(const Dsv4LayerResident& r, int layer, int T, cons
   // A hash layer's experts come from its token table (the rows' tokens).
   if (r.moe.tid2eid != nullptr) moe_->set_hash_routing(r.moe.tid2eid, rows.tokens, cfg_.vocab_size);
   if (rows.decode)
-    moe_->enqueue_decode(x_, ffn_out, T, nullptr, stream_, rows.moe_table_slot);
+    moe_->enqueue_decode(x_, ffn_out, T, nullptr, stream_, rows.moe_table_slot, rows.pos);
   else
-    moe_->enqueue_prefill(x_, ffn_out, T, rows.trace, stream_, decode_prefix);
+    moe_->enqueue_prefill(x_, ffn_out, T, rows.trace, stream_, decode_prefix, rows.pos);
   moe_->set_hash_routing(nullptr, nullptr, 0);
   if (pf) {
     // The next layer of the walk: a backbone layer's successor, a draft

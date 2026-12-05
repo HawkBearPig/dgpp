@@ -271,6 +271,7 @@ __global__ void exl3_moe_rotate_slots_kernel(const uint16_t* __restrict__ x, siz
   if (gw >= slots * blocks) return;
   const int p = gw / blocks, base = (gw - p * blocks) * kWindowK;
   const int slot = order ? order[p] : p;
+  if (slot < 0) return;
   bool shared = false;
   const int vb = view_base_of(ids, slot, top_k, shared_view_base, shared);
   if (shared && n_shared == 0) return;
@@ -312,6 +313,7 @@ __global__ __launch_bounds__(kThreads) void exl3_moe_slot_gate_up_kernel(
   int p, L;
   if (!run_block_rows<kMT>(runs, slots, &p, &L)) return;
   const int slot = order ? order[p] : p;
+  if (slot < 0) return;
   bool shared = false;
   const int vb = view_base_of(ids, slot, top_k, shared_view_base, shared);
   if (shared && n_shared == 0) return;
@@ -384,6 +386,7 @@ __global__ __launch_bounds__(kThreads) void exl3_moe_slot_down_kernel(
   int p, L;
   if (!run_block_rows<kMT>(runs, slots, &p, &L)) return;
   const int slot = order ? order[p] : p;
+  if (slot < 0) return;
   bool shared = false;
   const int vb = view_base_of(ids, slot, top_k, shared_view_base, shared);
   if (shared && n_shared == 0) return;

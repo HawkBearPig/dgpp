@@ -1,21 +1,19 @@
 #include "models/shared_expert_moe.hpp"
 
-#include <string>
-
-#include <cstdlib>
-
-#include "kernels/fp8_dequant.hpp"
-#include "kernels/scale_gemm.hpp"
-
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <limits>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 #include "common/cuda_check.hpp"
+#include "kernels/fp8_dequant.hpp"
 #include "kernels/moe_launch.hpp"
+#include "kernels/padding.hpp"
 #include "kernels/qwen_moe.hpp"
+#include "kernels/scale_gemm.hpp"
 
 namespace dgpp {
 
@@ -167,7 +165,7 @@ void SharedExpertMoeLayer::enqueue(const uint16_t* hidden, uint16_t* out, int to
 }
 
 void SharedExpertMoeLayer::enqueue_decode(const uint16_t* hidden, uint16_t* out, int tokens,
-                                  cudaStream_t stream, int table_slot, MoeTraceStaging* trace) {
+                                  cudaStream_t stream, int table_slot, MoeTraceStaging* trace, const int64_t* positions) {
   if (tokens <= 0) return;
   if (tokens > max_tokens_)
     throw std::invalid_argument("SharedExpertMoeLayer: tokens exceed max_tokens");
@@ -194,12 +192,12 @@ void SharedExpertMoeLayer::enqueue_decode(const uint16_t* hidden, uint16_t* out,
   // chain, one launch fewer per layer, 2026-09-29); the wide path and the
   // side-stream path take the accumulate kernel's output.
   const bool fold = tokens <= 8 && shared_side_ == nullptr;
-  routed_.enqueue_decode_f32(hidden, d_acc_, tokens, trace, stream, table_slot, /*accumulate=*/!fold);
+  routed_.enqueue_decode_f32(hidden, d_acc_, tokens, trace, stream, table_slot, /*accumulate=*/!fold, positions);
   // Preserve the small-row fused tail, including C1 MTP. Wider batches
   // use the dense interface (Lt for BF16, streaming MMA for FP8) so the
   // shared weights are not re-read by another four-row GEMV per chunk.
   if (tokens > 8) {
-    shared_tail(hidden, out, tokens, stream);
+    shared_tail(hidden, out, tokens, stream, false, positions);
     return;
   }
   // The fused two-launch tail (bitwise the chain; qwen_moe_test pins it),
@@ -213,9 +211,9 @@ void SharedExpertMoeLayer::enqueue_decode(const uint16_t* hidden, uint16_t* out,
     DGPP_CUDA_OK(cudaStreamWaitEvent(stream, shared_join_, 0));
     if (w_.shared_fp8)
       qwen_moe_shared_down_decode_fp8(d_sact_, w_.shared_fp8[2].payload, w_.shared_fp8[2].scales, d_sw_, d_acc_, out,
-                                      tokens, H, S, stream, rs, cs);
+                                      tokens, H, S, stream, rs, cs, positions);
     else
-      qwen_moe_shared_down_decode(d_sact_, w_.shared_down_proj, d_sw_, d_acc_, out, tokens, H, S, stream);
+      qwen_moe_shared_down_decode(d_sact_, w_.shared_down_proj, d_sw_, d_acc_, out, tokens, H, S, stream, positions);
     return;
   }
   const float* contrib = routed_.decode_slot_down();
@@ -225,16 +223,16 @@ void SharedExpertMoeLayer::enqueue_decode(const uint16_t* hidden, uint16_t* out,
     qwen_moe_shared_tail_decode_routed_fp8(hidden, static_cast<size_t>(H), w_.shared_fp8[0].payload,
                                            w_.shared_fp8[0].scales, w_.shared_fp8[1].payload, w_.shared_fp8[1].scales,
                                            w_.shared_fp8[2].payload, w_.shared_fp8[2].scales, w_.shared_gate, d_sact_,
-                                           d_sw_, contrib, weights, top_k, out, tokens, H, S, stream, rs, cs);
+                                           d_sw_, contrib, weights, top_k, out, tokens, H, S, stream, rs, cs, positions);
     return;
   }
   qwen_moe_shared_tail_decode_routed(hidden, static_cast<size_t>(H), w_.shared_gate_proj, w_.shared_up_proj,
                                      w_.shared_down_proj, w_.shared_gate, d_sact_, d_sw_, contrib, weights, top_k, out,
-                                     tokens, H, S, stream);
+                                     tokens, H, S, stream, positions);
 }
 
 void SharedExpertMoeLayer::enqueue_prefill(const uint16_t* hidden, uint16_t* out, int tokens,
-                                   cudaStream_t stream, MoeTraceStaging* trace) {
+                                   cudaStream_t stream, MoeTraceStaging* trace, const int64_t* positions) {
   if (tokens <= 0) return;
   if (tokens > max_tokens_)
     throw std::invalid_argument("SharedExpertMoeLayer: tokens exceed max_tokens");
@@ -244,12 +242,12 @@ void SharedExpertMoeLayer::enqueue_prefill(const uint16_t* hidden, uint16_t* out
   // on any other (a small fixture's 16-wide slice).
   routed_.enqueue_prefill_f32(hidden, d_acc_, tokens, trace, stream,
                               routed_.mma_takes_grid() ? MoeExpertKernel::kMma
-                                                       : MoeExpertKernel::kGemv);
-  shared_tail(hidden, out, tokens, stream, true);
+                                                       : MoeExpertKernel::kGemv, 0, positions);
+  shared_tail(hidden, out, tokens, stream, true, positions);
 }
 
 void SharedExpertMoeLayer::shared_tail(const uint16_t* hidden, uint16_t* out, int tokens,
-                               cudaStream_t stream, bool prefill) {
+                               cudaStream_t stream, bool prefill, const int64_t* positions) {
   const int H = cfg_.hidden;
   const int S = static_cast<int>(w_.shared_inter);
   // 2. The BF16 shared expert: gate/up (bf16 out), silu * up with the
@@ -317,6 +315,7 @@ void SharedExpertMoeLayer::shared_tail(const uint16_t* hidden, uint16_t* out, in
   qwen_moe_shared_gate_bf16(hidden, w_.shared_gate, d_sw_, tokens, H, stream);
   launch_moe_accum(d_acc_, d_sdown_, d_rows_, d_sw_, tokens, H, stream);
   launch_moe_round_bf16(out, d_acc_, static_cast<int64_t>(tokens) * H, stream);
+  if (positions) zero_padding_rows_bf16(out, positions, tokens, H, stream);
 }
 
 size_t SharedExpertMoeLayer::scratch_bytes(const MoeConfig& cfg, int64_t shared_inter,

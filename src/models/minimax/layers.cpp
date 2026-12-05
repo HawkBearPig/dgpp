@@ -1,4 +1,5 @@
 #include "models/minimax/layers.hpp"
+#include "kernels/padding.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -320,7 +321,7 @@ void MinimaxMoeLayer::prepare_table(int layer, const MinimaxMoeResident& w, cuda
 }
 void MinimaxMoeLayer::enqueue(int layer, const MinimaxMoeResident& w, const uint16_t* x, int tokens,
                               uint16_t* out, cudaStream_t stream, bool compact_segments,
-                              bool narrow_tiles) {
+                              bool narrow_tiles, const int64_t* positions) {
   auto& m = *impl_;
   row_count(tokens, m.max_tokens);
   if (!m.prepared.at(static_cast<size_t>(layer)))
@@ -331,7 +332,7 @@ void MinimaxMoeLayer::enqueue(int layer, const MinimaxMoeResident& w, const uint
   const auto* views = m.views + static_cast<size_t>(layer) * E * 3;
   minimax_router(x, w.router, w.router_bias, tokens, H, E, K, m.cfg.routed_scaling_factor, m.scores,
                  m.ids, m.weights, stream);
-  launch_moe_segment(m.ids, tokens, K, E, m.rows, m.slot_row, m.segs, stream);
+  launch_moe_segment(m.ids, tokens, K, E, m.rows, m.slot_row, m.segs, stream, positions);
   const int segments = compact_segments ? std::min(E, tokens * K) : E;
   const MoeSegment* segs = m.segs;
   if (segments < E) {
@@ -357,7 +358,7 @@ void MinimaxMoeLayer::enqueue(int layer, const MinimaxMoeResident& w, const uint
     launch_moe_grouped_w4a4_bf16(m.act_codes, m.act_scales, m.act_globals, nullptr, segs, segments,
                                  tokens, views, 2, m.down_bf16, H, H, I, stream);
     launch_moe_accum_ordered_bf16down(out, m.down_bf16, H, m.slot_row, m.ids, m.weights, tokens, K,
-                                      H, stream);
+                                      H, stream, -1, positions);
   } else {
     launch_moe_grouped_mma_fp4_bf16(x, H, segs, segments, tokens, 0, views, 0, m.gate, I, I, H,
                                     stream, m.rows, kFp4Group, tile_rows);
@@ -368,10 +369,11 @@ void MinimaxMoeLayer::enqueue(int layer, const MinimaxMoeResident& w, const uint
     launch_moe_grouped_mma_fp4_f32(m.act, I, segs, segments, tokens, 0, views, 2, m.down, H, H, I,
                                    stream, nullptr, kFp4Group, tile_rows);
     launch_moe_accum_ordered(out, m.down, H, m.slot_row, m.ids, m.weights, -1, tokens, K, H,
-                             stream);
+                             stream, positions);
   }
   m.shared.enqueue(w.shared, x, tokens, m.shared_out, stream);
   glm_residual_add_bf16(out, m.shared_out, static_cast<int64_t>(tokens) * H, stream);
+  if (positions) zero_padding_rows_bf16(out, positions, tokens, H, stream);
 }
 const int32_t* MinimaxMoeLayer::route_ids() const {
   return impl_->ids;

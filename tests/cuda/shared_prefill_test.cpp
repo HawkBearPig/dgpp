@@ -168,6 +168,29 @@ void check(Factory make, int vocab, int alignment = 1, bool compact_supported = 
       if (compact && !compact_supported) continue;
       auto model = make(mtp, compact);
       auto reference = make(mtp, compact);
+      if (!mtp && !compact) {
+        // Two decoder rows followed by the same reader chunk. Retire the
+        // first decoder and compare every logit of the second at row one.
+        const auto live_row = [&](Model& m, bool closed) {
+          if (!closed) (void)m.session_prefill(1, b);
+          const int width = m.session_prefill(2, b).lm_vocab_count;
+          auto reader = m.session_prefill_begin(0, a, reserve, unit);
+          const std::vector<int64_t> neighbor = closed ? std::vector<int64_t>{} : std::vector<int64_t>{0};
+          (void)m.session_prefill_verify(reader, unit, {1, 2}, {neighbor, {7}}, 1);
+          std::vector<float> logits(width);
+          DGPP_CUDA_OK(cudaMemcpy(logits.data(), m.device_logits() + width, width * sizeof(float),
+                                  cudaMemcpyDeviceToHost));
+          m.session_close(0);
+          if (!closed) m.session_close(1);
+          m.session_close(2);
+          return logits;
+        };
+        const auto padded = live_row(*model, true);
+        const auto full = live_row(*reference, false);
+        require(!padded.empty() && padded.size() == full.size() &&
+                    std::memcmp(padded.data(), full.data(), padded.size() * sizeof(float)) == 0,
+                "a closed decoder changed its live neighbor at the same shape");
+      }
       // Same shape and same second request, a different first request. The
       // second request's target AND draft must be independent of its neighbor.
       const auto first = model->session_prefill_group({0, 1}, {&a, &b});

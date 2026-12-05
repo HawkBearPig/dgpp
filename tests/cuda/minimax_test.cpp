@@ -19,6 +19,7 @@
 #include "kernels/moe_launch.hpp"
 #include "kernels/sink_attn.hpp"
 #include "minimax_fixture.hpp"
+#include "moe_padding_fixture.hpp"
 #include "models/minimax/dspark.hpp"
 #include "models/minimax/forward.hpp"
 #include "models/minimax/reference.hpp"
@@ -727,10 +728,30 @@ void dspark_oracle(const std::string& path, const std::string& dump, bool native
   }
   model.session_close(0);
 }
+void padding(const MinimaxConfig& cfg, const std::string& path, bool native) {
+  constexpr int rows = 7;
+  MinimaxLayerStream weights(cfg, path);
+  MinimaxMoeLayer moe(cfg, weights.geometry(), rows, native);
+  std::vector<uint16_t> input(static_cast<size_t>(rows) * cfg.hidden_size);
+  for (size_t i = 0; i < input.size(); ++i) input[i] = b(std::sin(static_cast<float>(i)));
+  Device<uint16_t> x(input), out(input.size());
+  for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+    const auto& layer = weights.load_layer(l);
+    if (!layer.moe) continue;
+    moe.prepare_table(l, layer.moe_w, nullptr);
+    moe_test::check_padding(rows, cfg.hidden_size, out.p, nullptr, [&](const int64_t* positions) {
+      moe.enqueue(l, layer.moe_w, x.p, rows, out.p, nullptr, true, true, positions);
+    });
+    return;
+  }
+  throw std::runtime_error("padding fixture has no MoE layer");
+}
+
 void smoke(const std::string& path, const std::string& dump, bool native, LatentFormat format) {
   const auto cfg = MinimaxConfig::from_json_file(path + "/config.json");
   loader_slices(cfg, path);
   require(cfg.hidden_size <= 1024, "smoke is a synthetic-fixture gate");
+  padding(cfg, path, native);
   std::vector<int64_t> tokens(385);
   for (size_t i = 0; i < tokens.size(); ++i) tokens[i] = (i * 17 + 3) % cfg.vocab_size;
   MinimaxModel m(cfg, path, 512, 1536, LoaderResidency::Resident, nullptr, 0, 1, 3, false, 0,

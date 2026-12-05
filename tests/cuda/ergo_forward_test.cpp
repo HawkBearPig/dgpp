@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "ergo_fixture.hpp"
+#include "moe_padding_fixture.hpp"
 #include "ergo_reference_check.hpp"
 #include "glm_rng.hpp"
 #include "models/ergo/forward.hpp"
@@ -41,8 +42,36 @@ bool finite(const std::vector<float>& v) {
   return true;
 }
 
+void padding(const ErgoConfig& cfg, const std::string& dir) {
+  using namespace dgpp;
+  ErgoLayerStream weights(cfg, dir);
+  for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+    const auto& layer = weights.load_layer(l);
+    if (!layer.moe) continue;
+    std::vector<MoeExpertView> table(ErgoMoeLayer::view_entries(cfg.num_experts));
+    ErgoMoeLayer::fill_views(layer.moe_w, cfg.num_experts, table.data());
+    kda_test::DevBuf views(table.size() * sizeof(MoeExpertView));
+    views.upload(table.data(), views.bytes);
+    for (const int rows : {1, 7, 65}) {
+      ErgoMoeLayer moe(cfg, weights.geometry(), rows);
+      std::vector<uint16_t> input(static_cast<size_t>(rows) * cfg.hidden_size);
+      for (size_t i = 0; i < input.size(); ++i) input[i] = float_to_bf16_bits(std::sin(static_cast<float>(i)));
+      kda_test::DevBuf x(input.size() * sizeof(uint16_t)), routes(x.bytes * moe.routes_per_token()), out(x.bytes);
+      x.upload(input.data(), x.bytes);
+      moe_test::check_padding(rows, cfg.hidden_size, out.as<uint16_t>(), nullptr, [&](const int64_t* positions) {
+        moe.enqueue_routes(layer.moe_w, views.as<MoeExpertView>(), x.as<uint16_t>(), rows, routes.as<uint16_t>(),
+                           nullptr, positions);
+        moe.enqueue_combine(layer.moe_w, routes.as<uint16_t>(), rows, out.as<uint16_t>(), nullptr, nullptr, positions);
+      });
+    }
+    return;
+  }
+  throw std::runtime_error("padding fixture has no MoE layer");
+}
+
 int smoke(const std::string& dir) {
   const ErgoConfig cfg = ErgoConfig::from_checkpoint_dir(dir);
+  padding(cfg, dir);
   const std::vector<int64_t> ids = prompt(cfg, 56, 0x5eed);
   std::vector<float> first;
   for (const ErgoResidency residency : {ErgoResidency::Streaming, ErgoResidency::Resident}) {

@@ -464,7 +464,7 @@ class Qwen35Model : public SessionModel<Qwen35Model> {
   // shared SharedExpertMoeLayer (decode fast path vs device prefill path).
   SharedExpertMoeWeights moe_view(const QwenMoeResident& m);
   void moe_mlp(const uint16_t* x, uint16_t* out, int tokens, const QwenMoeResident& m,
-               cudaStream_t stream, int table_slot, bool decode);
+               cudaStream_t stream, int table_slot, bool decode, const int64_t* positions);
   // The dense GEMM band for this model's own CublasLtGemm: the shared Qwen
   // rule, plus the streaming mma form for 17..128-row decode batches (the
   // drafter's stacked block forwards and the taps of a wide verify read

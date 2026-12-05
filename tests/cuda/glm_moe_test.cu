@@ -29,6 +29,7 @@
 #include "common/cuda_check.hpp"
 #include "common/dtypes.hpp"
 #include "common/test.hpp"
+#include "moe_padding_fixture.hpp"
 #include "kernels/fp4_gemv.hpp"
 #include "kernels/moe_launch.hpp"
 #include "kernels/latent_format.hpp"
@@ -1736,6 +1737,64 @@ DGPP_TEST(moe_accumulation_order_is_ascending_expert) {
 // host path's last_ids/last_weights/last_biased), and exercises both the
 // prefill-warmed and the cold (lazy table upload) entry into
 // enqueue_decode.
+// Fuzz the device dispatch table, including the persistent down kernel's
+// routed prefix, interleaved shared slots and EXL3's grouped long runs.
+DGPP_TEST(moe_slot_order_padding_fuzz) {
+  std::mt19937 rng(199);
+  constexpr int E = 32;
+  for (int tokens : {1, 3, 5, 7, 17, 65, 96}) for (int K : {1, 6, 8}) {
+    const int slots = tokens * (K + 1);
+    const int group_cap = dgpp::moe_run_groups_max(slots);
+    std::vector<int32_t> ids(tokens * K), order(slots), runs(slots + group_cap);
+    std::vector<int64_t> pos(tokens);
+    dgpp::kda_test::DevBuf di(ids.size() * sizeof(int32_t)), dp(pos.size() * sizeof(int64_t)),
+        ord(slots * sizeof(int32_t)), dr(runs.size() * sizeof(int32_t));
+    for (int pass = 0; pass < 64; ++pass) {
+      for (int t = 0; t < tokens; ++t) {
+        pos[t] = (pass == 0 || (pass > 1 && rng() % 4 != 0)) ? t : -1;
+        const int first = pass % 4 ? rng() % E : 0;
+        for (int j = 0; j < K; ++j) ids[t * K + j] = (first + j) % E;
+      }
+      di.upload(ids.data(), di.bytes);
+      dp.upload(pos.data(), dp.bytes);
+      const bool early = pass % 2 != 0;
+      dgpp::launch_moe_slot_order(di.as<int32_t>(), ord.as<int32_t>(), slots, K, E, nullptr,
+                                  early, dr.as<int32_t>(), dp.as<int64_t>());
+      ord.download(order.data(), ord.bytes);
+      dr.download(runs.data(), dr.bytes);
+      std::vector<int> seen(slots), keys(slots, -1), groups;
+      for (int p = 0; p < slots; ++p) {
+        const int slot = order[p];
+        if (slot == -1) continue;
+        require(slot >= 0 && slot < slots && pos[slot / (K + 1)] >= 0, "dispatch reads a closed slot");
+        const int t = slot / (K + 1), j = slot % (K + 1);
+        if (!early) require((p < tokens * K) == (j < K), "routed launch prefix contains a shared slot");
+        keys[p] = j == K ? E : ids[t * K + j];
+        ++seen[slot];
+      }
+      for (int i = 0; i < slots; ++i) {
+        require(seen[i] == (pos[i / (K + 1)] >= 0), "a live slot must execute exactly once");
+        int len = 0;
+        if (keys[i] >= 0 && (!i || keys[i - 1] != keys[i])) {
+          while (i + len < slots && keys[i + len] == keys[i]) ++len;
+        }
+        require(len == runs[i], "expert run crosses a hole or another expert");
+        if (len > dgpp::kMoeRunTileRows)
+          for (int j = 0; j < len; j += dgpp::kMoeRunGroupRows)
+            groups.push_back((i + j) | (std::min(dgpp::kMoeRunGroupRows, len - j) << 16));
+      }
+      groups.resize(group_cap, -1);
+      require(std::equal(groups.begin(), groups.end(), runs.begin() + slots), "EXL3 long-run launch list");
+    }
+  }
+}
+
+void check_slot_padding(MoeLayer& layer, SmallCase& c) {
+  dgpp::moe_test::check_padding(c.tokens, c.cfg.hidden, c.d_out, nullptr, [&](const int64_t* positions) {
+    layer.enqueue_decode(c.d_hidden, c.d_out, c.tokens, nullptr, nullptr, -1, positions);
+  });
+}
+
 DGPP_TEST(moe_decode_slot_path_is_bitwise_host_path) {
   struct Case {
     int E, H, I, K, M;
@@ -1785,6 +1844,7 @@ DGPP_TEST(moe_decode_slot_path_is_bitwise_host_path) {
     std::memcpy(fused.data(), c.d_out, fused.size() * 2);
     require(std::memcmp(host.data(), fused.data(), host.size() * 2) == 0,
             "decode slot path must be bitwise-identical to enqueue");
+    check_slot_padding(layer, c);
     require(std::memcmp(pin_ids, want_ids.data(), want_ids.size() * 4) == 0,
             "staged ids must equal the host path's router decision");
     require(std::memcmp(pin_w, want_w.data(), want_w.size() * 4) == 0,
@@ -1899,6 +1959,7 @@ DGPP_TEST(moe_nvfp4_shared_expert_matches_oracle_and_every_path_is_bitwise) {
       DGPP_CUDA_OK(cudaDeviceSynchronize());
       std::memcpy(got.data(), c.d_out, bytes);
       require(host == got, "nvfp4 shared: decode slot path bitwise the host chain");
+      check_slot_padding(layer, c);
       layer.prepare_graph_table(0, nullptr);
       DGPP_CUDA_OK(cudaDeviceSynchronize());
       DGPP_CUDA_OK(cudaMemset(c.d_out, 0x7F, bytes));
@@ -2561,6 +2622,7 @@ DGPP_TEST(moe_decode_slot_path_is_bitwise_host_path_mixed) {
     std::memcpy(fused.data(), c.d_out, fused.size() * 2);
     require(std::memcmp(host.data(), fused.data(), host.size() * 2) == 0,
             "mixed decode slot path must be bitwise-identical to enqueue");
+    check_slot_padding(layer, c);
     // The prefill entry (device segmentation, the tensor-core cores per
     // launch) against the host path on the same cores (the fp8 pin's form:
     // the fp8 tensor-core kernel is not bitwise the GEMV core; the fp4 one
@@ -3017,6 +3079,7 @@ DGPP_TEST(moe_decode_slot_path_is_bitwise_host_path_packq) {
       std::memcpy(fused.data(), c.d_out, fused.size() * 2);
       require(std::memcmp(host.data(), fused.data(), host.size() * 2) == 0,
               "packq decode slot path must be bitwise-identical to enqueue");
+      check_slot_padding(layer, c);
       // The prepared graph table (the captured path's stable source).
       layer.prepare_graph_table(0, nullptr);
       DGPP_CUDA_OK(cudaDeviceSynchronize());
@@ -3065,6 +3128,7 @@ DGPP_TEST(moe_mixed346_expert_path_matches_oracle) {
     std::vector<uint16_t> slot(host.size());
     std::memcpy(slot.data(), c.d_out, slot.size() * 2);
     require(host == slot, "mixed346 decode slot path bitwise the host chain");
+    check_slot_padding(layer, c);
     layer.prepare_graph_table(0, nullptr);
     DGPP_CUDA_OK(cudaDeviceSynchronize());
     DGPP_CUDA_OK(cudaMemset(c.d_out, 0x7F, host.size() * 2));
@@ -3276,6 +3340,7 @@ DGPP_TEST(moe_exl3_decode_slot_path_is_bitwise_host_path) {
     std::vector<uint16_t> slot(n);
     std::memcpy(slot.data(), c.d_out, n * 2);
     require(host == slot, "exl3: the decode slot path must be bitwise the host path");
+    check_slot_padding(layer, c);
     // The decode graph's own table (prepare_graph_table): the routed
     // entries and the shared triple as EXL3 views — the shared triple was
     // left unwritten before 2026-10-23 (the real pack's graph decode ran

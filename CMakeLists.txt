@@ -196,6 +196,7 @@ add_library(dgpp_kernels STATIC
   src/kernels/l2_prefetch.cu
   src/kernels/segment_copy.cu
   src/kernels/glm_mhc.cu
+  src/kernels/padding.cu
   src/kernels/moe.cu
   src/kernels/moe_w4a4.cu
   src/kernels/moe_a8w4.cu

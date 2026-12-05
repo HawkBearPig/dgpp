@@ -492,7 +492,7 @@ void ErgoModel::fold(uint16_t* buf, int rows, int width, bool capture) {
   boundary_->reduce(buf, rows, width);
 }
 
-bool ErgoModel::fold_routes_owned(const ErgoMoeResident& w, uint16_t* routes, int T, bool capture) {
+bool ErgoModel::fold_routes_owned(const ErgoMoeResident& w, uint16_t* routes, int T, bool capture, const int64_t* positions) {
   // The host-driven reducer's prefill folds only: a decode step's fold is
   // one latency collective, and a recorded pass stages its rows.
   if (!boundary_ || capture || boundary_->stream_ordered() || d_owned_ == nullptr || routes != routes_) return false;
@@ -514,7 +514,7 @@ bool ErgoModel::fold_routes_owned(const ErgoMoeResident& w, uint16_t* routes, in
   // The other ranks' tokens stay zero here, so the fold of y_ adds zeros to
   // the owner's row: every rank ends with every token's row.
   DGPP_CUDA_OK(cudaMemsetAsync(y_, 0, static_cast<size_t>(T) * H * sizeof(uint16_t), stream_));
-  moe_->enqueue_combine(w, routes, owned_count_, y_, stream_, d_owned_);
+  moe_->enqueue_combine(w, routes, owned_count_, y_, stream_, d_owned_, positions);
   fold(y_, T, static_cast<int>(H), false);
   return true;
 }
@@ -754,11 +754,12 @@ void ErgoModel::enqueue_layer(const ErgoLayerResident& r, int T, const WalkRows&
   } else {
     const int R = moe_->routes_per_token();
     uint16_t* routes = stage(routes_, T * R, H, rows.capture);
-    moe_->enqueue_routes(r.moe_w, views_of(r, rows.capture), x_, T, routes, stream_);
+    const int64_t* positions = rows.decode || (rows.run && rows.run->decode_spans) ? rows.pos : nullptr;
+    moe_->enqueue_routes(r.moe_w, views_of(r, rows.capture), x_, T, routes, stream_, positions);
     if (rows.decode) prefetch_attention_side(r.layer + 1);
-    if (!fold_routes_owned(r.moe_w, routes, T, rows.capture)) {
+    if (!fold_routes_owned(r.moe_w, routes, T, rows.capture, positions)) {
       fold(routes, T * R, H, rows.capture);  // every route's partial row
-      moe_->enqueue_combine(r.moe_w, routes, T, y_, stream_);
+      moe_->enqueue_combine(r.moe_w, routes, T, y_, stream_, nullptr, positions);
     }
     branch = y_;
   }

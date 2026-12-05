@@ -22,6 +22,7 @@
 #include "common/cuda_check.hpp"
 #include "common/dtypes.hpp"
 #include "common/test.hpp"
+#include "moe_padding_fixture.hpp"
 #include "kda_test_helpers.hpp"
 #include "kernels/gemm.hpp"
 #include "kernels/moe_launch.hpp"
@@ -538,6 +539,12 @@ void decode_path_case(int tokens, int H, int I, int scale_block, uint64_t seed) 
   for (size_t i = 0; i < got.size(); ++i) mism += got[i] != host[i];
   require(mism == 0, label + ": the decode path differs from the host path in " +
                          std::to_string(mism) + " of " + std::to_string(got.size()) + " elements");
+  dgpp::moe_test::check_padding(tokens, H, out.as<uint16_t>(), st, [&](const int64_t* positions) {
+    layer.enqueue_decode(c.dx.as<uint16_t>(), out.as<uint16_t>(), tokens, st, -1, nullptr, positions);
+  });
+  dgpp::moe_test::check_padding(tokens, H, out.as<uint16_t>(), st, [&](const int64_t* positions) {
+    layer.enqueue_prefill(c.dx.as<uint16_t>(), out.as<uint16_t>(), tokens, st, nullptr, positions);
+  });
   std::printf("[ OK ] %s: the slot chain + fused shared tail bitwise the host path\n", label.c_str());
 }
 

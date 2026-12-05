@@ -229,7 +229,7 @@ class ErgoModel : public SessionModel<ErgoModel> {
   // those into y_, and the fold of y_ (zeros for the tokens of the other
   // ranks) gives every rank every token's row. False: the reducer or the
   // shape has no such form and nothing was done.
-  bool fold_routes_owned(const ErgoMoeResident& w, uint16_t* routes, int T, bool capture);
+  bool fold_routes_owned(const ErgoMoeResident& w, uint16_t* routes, int T, bool capture, const int64_t* positions);
   // The draft's side of a walk. A tapped layer's output, rounded to bf16,
   // goes through its slice of the draft's projection into the drafter's
   // accumulator. draft_embed writes a block's input rows.

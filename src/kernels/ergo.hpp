@@ -101,13 +101,13 @@ void ergo_relu2_rows_bf16(uint16_t* buf, size_t stride, int rows, int width, cud
 void ergo_moe_combine(const uint16_t* y, const int32_t* ids, const float* weights, const float* expert_scale,
                       const float* shared_scale, uint16_t* out, float* rnorm, int rows, int hidden, int top_k,
                       float eps, cudaStream_t stream, const int32_t* slot_row = nullptr, int shared_row0 = 0,
-                      const int32_t* tokens = nullptr);
+                      const int32_t* tokens = nullptr, const int64_t* positions = nullptr);
 
 // The grouped rows' places in the slot layout: out_rows[slot_row[t * top_k + j]]
 // = t * (top_k + 1) + j for every route, and out_rows[tokens * top_k + t]
 // = t * (top_k + 1) + top_k for the shared expert's rows, which follow the
 // routed ones in token order. out_rows: int32 [tokens * (top_k + 1)].
-void ergo_route_out_rows(const int32_t* slot_row, int32_t* out_rows, int tokens, int top_k, cudaStream_t stream);
+void ergo_route_out_rows(const int32_t* slot_row, int32_t* out_rows, int tokens, int top_k, cudaStream_t stream, const int32_t* shared_rows = nullptr);
 
 // h[r, :] = embed[tokens[r] - vocab_begin, :] (the whole table: vocab_begin 0).
 void ergo_embed_gather(const float* embed, const int64_t* tokens, int vocab_begin, float* h, int rows, int hidden,

@@ -1,4 +1,5 @@
 #include "models/ergo/layers.hpp"
+#include "kernels/padding.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -338,7 +339,7 @@ void ErgoMoeLayer::fill_views(const ErgoMoeResident& w, int experts, MoeExpertVi
 }
 
 void ErgoMoeLayer::enqueue_routes(const ErgoMoeResident& w, const MoeExpertView* views, const uint16_t* x, int tokens,
-                                  uint16_t* routes, cudaStream_t stream) {
+                                  uint16_t* routes, cudaStream_t stream, const int64_t* positions) {
   if (tokens <= 0) return;
   if (tokens > max_tokens_) throw std::invalid_argument("ErgoMoeLayer: tokens exceed max_tokens");
   if (!x || !routes || !views || !w.router || !w.router_bias) throw std::invalid_argument("ErgoMoeLayer: null pointer");
@@ -349,7 +350,10 @@ void ErgoMoeLayer::enqueue_routes(const ErgoMoeResident& w, const MoeExpertView*
   launch_moe_router(x, w.router, w.router_bias, d_ids_, d_weights_, d_scores_, d_biased_, router_, tokens, stream,
                     d_counters_);
   grouped_ = tokens > kGroupTokens;
-  if (grouped_) return enqueue_routes_grouped(w, views, x, tokens, routes, stream);
+  // The TP fold consumes the entire fixed-size route buffer before combine.
+  // Initialize skipped routes, including the shared slot, before that read.
+  if (positions) zero_padding_rows_bf16(routes, positions, tokens, (K + 1) * H, stream);
+  if (grouped_) return enqueue_routes_grouped(w, views, x, tokens, routes, stream, positions);
   for (int t0 = 0; t0 < tokens; t0 += kGroupTokens) {
     const int n = std::min(kGroupTokens, tokens - t0);
     const int slots = n * (K + 1);
@@ -362,8 +366,9 @@ void ErgoMoeLayer::enqueue_routes(const ErgoMoeResident& w, const MoeExpertView*
     // it out of the cache before a last slot reached it.
     const int32_t* order = d_order1_;
     const int32_t* runs = nullptr;
-    if (n > 1) {
-      launch_moe_slot_order(ids, d_order_, slots, K, E, stream, /*shared_early=*/false, d_runs_);
+    if (n > 1 || positions) {
+      launch_moe_slot_order(ids, d_order_, slots, K, E, stream, /*shared_early=*/false, d_runs_,
+                            positions ? positions + t0 : nullptr);
       order = d_order_;
       runs = d_runs_;
     }
@@ -386,13 +391,13 @@ void ErgoMoeLayer::enqueue_routes(const ErgoMoeResident& w, const MoeExpertView*
 // segment at its own. The row arithmetic is the slot form's, so a row's
 // result is the same in either layout.
 void ErgoMoeLayer::enqueue_routes_grouped(const ErgoMoeResident& w, const MoeExpertView* views, const uint16_t* x,
-                                          int tokens, uint16_t* routes, cudaStream_t stream) {
+                                          int tokens, uint16_t* routes, cudaStream_t stream, const int64_t* positions) {
   const int H = hidden_, K = router_.top_k, E = router_.n_experts;
   const int I = static_cast<int>(w.local_inter), I_s = static_cast<int>(w.local_shared_inter);
   const size_t Hs = static_cast<size_t>(H), Is = static_cast<size_t>(inter_max_);
   const int routed_rows = tokens * K;
-  launch_moe_segment(d_ids_, tokens, K, E, d_rows_, d_slot_row_, d_segs_, stream);
-  ergo_route_out_rows(d_slot_row_, d_out_row_, tokens, K, stream);
+  launch_moe_segment(d_ids_, tokens, K, E, d_rows_, d_slot_row_, d_segs_, stream, positions, true);
+  ergo_route_out_rows(d_slot_row_, d_out_row_, tokens, K, stream, d_rows_ + routed_rows);
   // The routed launches run on the segments cut into the grouped product's
   // 64-row groups. A launch on the experts' own segments sizes its grid by
   // the longest one, 400 to 650 rows of a 1,024-token chunk's 8,192, and
@@ -438,10 +443,10 @@ void ErgoMoeLayer::enqueue_routes_grouped(const ErgoMoeResident& w, const MoeExp
 }
 
 void ErgoMoeLayer::enqueue_combine(const ErgoMoeResident& w, const uint16_t* routes, int tokens, uint16_t* out,
-                                   cudaStream_t stream, const int32_t* listed) {
+                                   cudaStream_t stream, const int32_t* listed, const int64_t* positions) {
   if (tokens <= 0) return;
   ergo_moe_combine(routes, d_ids_, d_weights_, w.expert_scale, w.shared_scale, out, d_rnorm_, tokens, hidden_,
-                   router_.top_k, eps_, stream, nullptr, 0, listed);
+                   router_.top_k, eps_, stream, nullptr, 0, listed, positions);
 }
 
 }  // namespace dgpp

@@ -7,6 +7,32 @@ planes. The paged KV append test also compares both BF16 planes with a host
 reference over 64 seeded layouts, including strided inputs, shuffled block
 tables, padding rows and untouched cache slots.
 
+### Routed experts and closed decode slots
+
+`glm_moe_test` fuzzes the device slot order and expert runs. Its arithmetic
+checks keep the launch shape and weights fixed, retire rows through device
+positions, and compare the bits of every live output with the unmasked
+execution. `qwen_moe_test` covers the gated shared-expert layer used by the
+Qwen and Flint loaders. The MiniMax and Ergo forward fixtures exercise their
+grouped activation and normalized-route paths. `shared_prefill_test` checks
+the live decoder's logits with a closed neighbor in a mixed reader batch.
+
+The slot kernels skip negative order entries before reading expert weights.
+Grouped kernels receive live segments and unique unused scratch rows for
+closed slots. Dense shared-expert products keep the launch shape and use
+the same matrix for all live rows. Padding contributes zero to the layer
+output. The router and fixed-width collectives still use the physical batch
+shape.
+
+For an odd-concurrency investigation, read the scheduler's
+`decode_batch.padded_rows` counter around each request group on an idle
+world. An exact-size capture can serve odd concurrency with zero padded
+rows. Compare decode tokens/s over engine decode steps and time cold prefill
+separately. The publication campaign has its own workload in
+[the benchmark method](benchmarks.md#workload-and-timing).
+
+### Prefix cache
+
 `scheduler_prefixCache_cancelledHistoryRandomizedReplay` replays 512 fixed
 seeds twice across speculative batch cuts, delivered-tail truncation, edited
 histories, lookahead identity and small arenas. The NVMe cancellation tests

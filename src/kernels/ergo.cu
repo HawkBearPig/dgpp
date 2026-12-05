@@ -209,12 +209,13 @@ __device__ __forceinline__ size_t combine_row_of(size_t t, int j, int top_k, con
 
 __global__ __launch_bounds__(kRowThreads) void ergo_route_out_rows_kernel(const int32_t* __restrict__ slot_row,
                                                                           int32_t* __restrict__ out_rows, int tokens,
-                                                                          int top_k) {
+                                                                          int top_k, const int32_t* shared_rows) {
   dgpp_pdl_wait();
   const int i = static_cast<int>(blockIdx.x) * kRowThreads + static_cast<int>(threadIdx.x);
   if (i >= tokens * (top_k + 1)) return;
   const int t = i / (top_k + 1), j = i - t * (top_k + 1);
-  out_rows[j < top_k ? slot_row[t * top_k + j] : tokens * top_k + t] = i;
+  if (j < top_k) out_rows[slot_row[t * top_k + j]] = i;
+  else out_rows[tokens * top_k + t] = shared_rows ? shared_rows[t] * (top_k + 1) + top_k : i;
 }
 
 __global__ __launch_bounds__(kRowThreads) void ergo_route_norms_kernel(const uint16_t* __restrict__ y,
@@ -222,11 +223,12 @@ __global__ __launch_bounds__(kRowThreads) void ergo_route_norms_kernel(const uin
                                                                        int top_k, float eps,
                                                                        const int32_t* __restrict__ slot_row,
                                                                        int shared_row0,
-                                                                       const int32_t* __restrict__ tokens) {
+                                                                       const int32_t* __restrict__ tokens, const int64_t* positions) {
   dgpp_pdl_wait();
   __shared__ float slot[kRowWarps + 1];
   const size_t listed = blockIdx.x / static_cast<unsigned>(top_k + 1);
   const size_t t = tokens != nullptr ? static_cast<size_t>(tokens[listed]) : listed;
+  if (positions && positions[t] < 0) return;
   const int j = static_cast<int>(blockIdx.x % static_cast<unsigned>(top_k + 1));
   const uint16_t* yj = y + combine_row_of(t, j, top_k, slot_row, shared_row0) * static_cast<size_t>(hidden);
   const float ss = block_sum(thread_squares(hidden, [&](int c) { return bf16_bits_to_float(yj[c]); }), slot);
@@ -243,13 +245,17 @@ __global__ __launch_bounds__(kRowThreads) void ergo_moe_combine_kernel(const uin
                                                                        int top_k, int blocks_per_row,
                                                                        const int32_t* __restrict__ slot_row,
                                                                        int shared_row0,
-                                                                       const int32_t* __restrict__ tokens) {
+                                                                       const int32_t* __restrict__ tokens, const int64_t* positions) {
   dgpp_pdl_wait();
   const size_t listed = blockIdx.x / static_cast<unsigned>(blocks_per_row);
   const size_t t = tokens != nullptr ? static_cast<size_t>(tokens[listed]) : listed;
   const int c = static_cast<int>(blockIdx.x % static_cast<unsigned>(blocks_per_row)) * kRowThreads +
                 static_cast<int>(threadIdx.x);
   if (c >= hidden) return;
+  if (positions && positions[t] < 0) {
+    out[t * hidden + c] = 0;
+    return;
+  }
   const float* r = rnorm + listed * static_cast<size_t>(top_k + 1);
   const int32_t* id = ids + t * top_k;
   const float* wt = weights + t * top_k;
@@ -462,30 +468,30 @@ void ergo_relu2_rows_bf16(uint16_t* buf, size_t stride, int rows, int width, cud
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
-void ergo_route_out_rows(const int32_t* slot_row, int32_t* out_rows, int tokens, int top_k, cudaStream_t stream) {
+void ergo_route_out_rows(const int32_t* slot_row, int32_t* out_rows, int tokens, int top_k, cudaStream_t stream, const int32_t* shared_rows) {
   if (tokens <= 0) return;
   require(slot_row && out_rows && top_k > 0, "ergo_route_out_rows: arguments outside the contract");
   const unsigned n = static_cast<unsigned>(tokens) * static_cast<unsigned>(top_k + 1);
   ergo_route_out_rows_kernel<<<(n + kRowThreads - 1) / kRowThreads, kRowThreads, 0, stream>>>(slot_row, out_rows,
-                                                                                            tokens, top_k);
+                                                                                            tokens, top_k, shared_rows);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
 void ergo_moe_combine(const uint16_t* y, const int32_t* ids, const float* weights, const float* expert_scale,
                       const float* shared_scale, uint16_t* out, float* rnorm, int rows, int hidden, int top_k,
                       float eps, cudaStream_t stream, const int32_t* slot_row, int shared_row0,
-                      const int32_t* tokens) {
+                      const int32_t* tokens, const int64_t* positions) {
   if (rows <= 0) return;
   require(y && ids && weights && expert_scale && shared_scale && out && rnorm && hidden > 0 && top_k > 0 &&
               top_k <= kCombineMaxRoutes,
           "ergo_moe_combine: arguments outside the contract");
   ergo_route_norms_kernel<<<static_cast<unsigned>(rows) * static_cast<unsigned>(top_k + 1), kRowThreads, 0, stream>>>(
-      y, rnorm, hidden, top_k, eps, slot_row, shared_row0, tokens);
+      y, rnorm, hidden, top_k, eps, slot_row, shared_row0, tokens, positions);
   DGPP_CUDA_OK(cudaGetLastError());
   const int blocks_per_row = (hidden + kRowThreads - 1) / kRowThreads;
   ergo_moe_combine_kernel<<<static_cast<unsigned>(rows) * static_cast<unsigned>(blocks_per_row), kRowThreads, 0,
                             stream>>>(y, rnorm, ids, weights, expert_scale, shared_scale, out, hidden, top_k,
-                                      blocks_per_row, slot_row, shared_row0, tokens);
+                                      blocks_per_row, slot_row, shared_row0, tokens, positions);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 

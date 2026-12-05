@@ -1816,7 +1816,7 @@ GlmDiagnosticModel::Outputs GlmDiagnosticModel::session_run_rows(
         // eager path uploads from the layer's guarded ring instead.
         moe_->enqueue_decode(normed_, ffn_out, T,
                              decode_route_traces_ ? &trace : nullptr, stream_,
-                             capture_mode ? moe_decode_calls : -1);
+                             capture_mode ? moe_decode_calls : -1, d_step_pos_);
         GlmRouteTraceLayer route;
         route.layer_idx = static_cast<uint32_t>(layer);
         route.top_k = static_cast<uint32_t>(moe_cfg_.top_k);
@@ -1838,7 +1838,7 @@ GlmDiagnosticModel::Outputs GlmDiagnosticModel::session_run_rows(
         // diagnostic scores across chunks costs ~50 KiB per prompt token
         // on Flash: over 12 GiB per rank at 256K, outside the KV budget.
         moe_->enqueue_prefill(normed_, ffn_out, T,
-                              decode_route_traces_ ? &trace : nullptr, stream_, group_decode_rows_);
+                              decode_route_traces_ ? &trace : nullptr, stream_, group_decode_rows_, d_step_pos_);
         if (decode_route_traces_) {
           GlmRouteTraceLayer route;
           route.layer_idx = static_cast<uint32_t>(layer);

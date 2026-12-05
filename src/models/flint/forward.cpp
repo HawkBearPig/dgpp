@@ -453,7 +453,7 @@ const uint16_t* FlintModel::enqueue_layer(const FlintLayerResident& r, int pool_
       // writes the block output directly.
       if (decode)
         moe_->enqueue_decode(x_ + offset, ffn_out + offset, count, stream_, rows.moe_table_slot,
-                             rows.trace ? &trace : nullptr);
+                             rows.trace ? &trace : nullptr, rows.pos + row0);
       else
         moe_->enqueue_prefill(x_ + offset, ffn_out + offset, count, stream_, rows.trace ? &trace : nullptr);
     } else {

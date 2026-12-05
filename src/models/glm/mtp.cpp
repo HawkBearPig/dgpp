@@ -139,7 +139,7 @@ void GlmDiagnosticModel::mtp_run_rows(int req, int64_t first_pos, int T,
   moe_->rebind(*b.moe);
   if (decode_row) {
     moe_->enqueue_decode(normed_, ffn_out, T, /*trace=*/nullptr, stream_,
-                         capture_mode ? n_moe_layers_ : -1);
+                         capture_mode ? n_moe_layers_ : -1, d_step_pos_);
   } else {
     moe_->enqueue(normed_, ffn_out, T, stream_);
   }

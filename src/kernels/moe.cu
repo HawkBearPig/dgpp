@@ -464,7 +464,7 @@ __device__ __forceinline__ SlotMatrix resolve_slot_matrix(
 // the expert once.
 __global__ void moe_slot_order_kernel(const int32_t* __restrict__ ids,
                                       int32_t* __restrict__ order, int32_t* __restrict__ runs,
-                                      int slots, int top_k, int n_experts, int shared_early) {
+                                      int slots, int top_k, int n_experts, int shared_early, const int64_t* __restrict__ positions) {
   dgpp_pdl_wait();
   extern __shared__ int32_t keys[];  // [slots] by slot, then (runs) [slots] by position, [slots] group counts
   int32_t* sorted = keys + slots;
@@ -473,7 +473,11 @@ __global__ void moe_slot_order_kernel(const int32_t* __restrict__ ids,
   if (s < slots) {
     const int t = s / (top_k + 1);
     const int j = s - t * (top_k + 1);
-    keys[s] = j < top_k ? ids[static_cast<size_t>(t) * top_k + j] : n_experts;
+    // Keep the routed prefix (including its holes) ahead of shared slots.
+    // A distinct padding key also keeps a hole out of an EXL3 expert run.
+    const bool pad = positions && positions[t] < 0;
+    if (j == top_k) keys[s] = n_experts + 1 + static_cast<int>(pad);
+    else keys[s] = pad ? n_experts : ids[static_cast<size_t>(t) * top_k + j];
   }
   __syncthreads();
   if (s < slots) {
@@ -486,14 +490,15 @@ __global__ void moe_slot_order_kernel(const int32_t* __restrict__ ids,
       const int routed = tokens * top_k;
       pos = pos < routed ? pos + (pos < tokens ? pos : tokens) : 2 * (pos - routed) + 1;
     }
-    order[pos] = s;
+    const bool pad = keys[s] == n_experts || keys[s] == n_experts + 2;
+    order[pos] = pad ? -1 : s;
     if (runs) sorted[pos] = keys[s];
   }
   if (!runs) return;
   __syncthreads();
   int L = 0;
   if (s < slots) {
-    if (s == 0 || sorted[s - 1] != sorted[s]) {
+    if (order[s] >= 0 && (s == 0 || sorted[s - 1] != sorted[s])) {
       L = 1;
       while (s + L < slots && sorted[s + L] == sorted[s]) ++L;
     }
@@ -557,6 +562,7 @@ __global__ void moe_slot_down_narrow_kernel(
   const int n0 = blockIdx.x * rows_per_block;
   if (static_cast<int>(blockIdx.y) >= slots) return;
   const int slot = logical_slot(order);
+  if (slot < 0) return;
   const SlotMatrix m =
       resolve_slot_matrix(slot, top_k, ids, views, /*which=*/2, n_routed, k_routed,
                           /*n_shared=*/0, /*k_shared=*/0, nullptr, nullptr, 7, 7);
@@ -581,6 +587,7 @@ __global__ void moe_slot_down_kernel(
   const int n0 = blockIdx.x * (fp8_gemv::kWarps * kDownRowsPerWarp);
   if (static_cast<int>(blockIdx.y) >= slots) return;
   const int slot = logical_slot(order);
+  if (slot < 0) return;
   const SlotMatrix m =
       resolve_slot_matrix(slot, top_k, ids, views, /*which=*/2, n_routed,
                           k_routed, n_shared, k_shared, sh_payload, sh_scales, sh_rs, sh_cs);
@@ -623,6 +630,7 @@ __global__ void moe_slot_gate_up_swiglu_kernel(
   const int n0 = blockIdx.x * fp8_gemv::kWarps;
   if (static_cast<int>(blockIdx.y) >= slots) return;
   const int slot = logical_slot(order);
+  if (slot < 0) return;
   const SlotMatrix gate = resolve_slot_matrix(
       slot, top_k, ids, views, /*which=*/0, n_routed, k_routed, n_shared,
       k_shared, sh_gate_payload, sh_gate_scales, sh_rs, sh_cs);
@@ -672,12 +680,16 @@ __global__ void moe_slot_gate_up_swiglu_kernel(
 // is exactly a + y), round to bf16 once.
 __global__ void moe_slot_accum_kernel(
     uint16_t* __restrict__ out, const float* __restrict__ contrib,
-    const float* __restrict__ weights, int64_t n, int hidden, int top_k) {
+    const float* __restrict__ weights, int64_t n, int hidden, int top_k, const int64_t* __restrict__ positions) {
   dgpp_pdl_wait();
   const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x +
                     threadIdx.x;
   if (i >= n) return;
   const int64_t t = i / hidden;
+  if (positions && positions[t] < 0) {
+    out[i] = 0;
+    return;
+  }
   const int c = static_cast<int>(i - t * hidden);
   const int K = top_k;
   const int64_t base = t * (K + 1);  // routed slots + shared, per token
@@ -694,12 +706,16 @@ __global__ void moe_slot_accum_kernel(
 // BF16 shared expert continues the chain — models/shared_expert_moe.cpp).
 __global__ void moe_slot_accum_routed_f32_kernel(
     float* __restrict__ out, const float* __restrict__ contrib,
-    const float* __restrict__ weights, int64_t n, int hidden, int top_k) {
+    const float* __restrict__ weights, int64_t n, int hidden, int top_k, const int64_t* __restrict__ positions) {
   dgpp_pdl_wait();
   const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x +
                     threadIdx.x;
   if (i >= n) return;
   const int64_t t = i / hidden;
+  if (positions && positions[t] < 0) {
+    out[i] = 0;
+    return;
+  }
   const int c = static_cast<int>(i - t * hidden);
   const int K = top_k;
   const int64_t base = t * (K + 1);  // the slot layout keeps its shared slot
@@ -1471,7 +1487,7 @@ __global__ void moe_segment_scan_kernel(int tokens, int K, int E,
                                         const int64_t* __restrict__ positions,
                                         int32_t* __restrict__ rows,
                                         int32_t* __restrict__ slot_row,
-                                        MoeSegment* __restrict__ segs) {
+                                        MoeSegment* __restrict__ segs, bool compact_shared) {
   dgpp_pdl_wait();
   __shared__ int s_listed;
   const int tk = tokens * K;
@@ -1481,27 +1497,35 @@ __global__ void moe_segment_scan_kernel(int tokens, int K, int E,
       segs[e].row0 = acc;
       acc += segs[e].rows;
     }
-    segs[E] = MoeSegment{tk, tokens, E};
+    segs[E] = MoeSegment{tk, compact_shared && positions ? acc / K : tokens, E};
     s_listed = acc;
   }
-  // The shared expert: every token once more, after the routed rows.
-  for (int t = threadIdx.x; t < tokens; t += blockDim.x) rows[tk + t] = t;
-  if (positions == nullptr) return;
-  // The padding tokens' slots take the gathered rows behind the experts'
-  // lists, in token order, which no launch computes. Every routed slot keeps
-  // a gathered row of its own: a caller's per-row tables (the row's slot,
-  // its scale) are then written for exactly one slot each, and a padding
-  // row's values can never land on a live slot's.
+  if (!positions || !compact_shared)
+    for (int t = threadIdx.x; t < tokens; t += blockDim.x) rows[tk + t] = t;
+  if (!positions) return;
+
+  // Keep a distinct scratch row behind the live expert lists for every
+  // skipped slot. Shared rows optionally use the same stable partition.
   __syncthreads();
-  const int listed = s_listed;
-  for (int t = threadIdx.x; t < tokens; t += blockDim.x) {
-    if (positions[t] >= 0) continue;
-    int before = 0;  // the padding tokens ahead of this one
-    for (int u = 0; u < t; ++u) before += positions[u] < 0;
-    for (int j = 0; j < K; ++j) {
-      const int row = listed + before * K + j;
-      slot_row[t * K + j] = row;
-      rows[row] = t;
+  __shared__ int warp_counts[kSegmentThreads / 32];
+  int prior_padding = 0;
+  for (int base = 0; base < tokens; base += kSegmentThreads) {
+    const int t = base + threadIdx.x;
+    const bool pad = t < tokens && positions[t] < 0;
+    int count;
+    const int before = prior_padding + block_exclusive_scan_int(pad, warp_counts, &count);
+    prior_padding += count;
+    if (t >= tokens) continue;
+    if (compact_shared) {
+      const int shared_row = pad ? s_listed / K + before : t - before;
+      rows[tk + shared_row] = t;
+    }
+    if (pad) {
+      for (int j = 0; j < K; ++j) {
+        const int row = s_listed + before * K + j;
+        slot_row[t * K + j] = row;
+        rows[row] = t;
+      }
     }
   }
 }
@@ -1544,12 +1568,16 @@ __global__ void moe_accum_ordered_kernel(OutT* __restrict__ out,
                                          const int32_t* __restrict__ slot_ids,
                                          const float* __restrict__ slot_w,
                                          int shared_row0, int tokens, int K,
-                                         int hidden) {
+                                         int hidden, const int64_t* __restrict__ positions) {
   dgpp_pdl_wait();
   const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x +
                     threadIdx.x;
   if (i >= static_cast<int64_t>(tokens) * hidden) return;
   const int t = static_cast<int>(i / hidden);
+  if (positions && positions[t] < 0) {
+    out[i] = 0;
+    return;
+  }
   const int h = static_cast<int>(i - static_cast<int64_t>(t) * hidden);
   // Ascending expert id: the chain's order (an insertion sort of K <= 16).
   int order[kAccumMaxTopK];
@@ -1702,7 +1730,7 @@ void compact_moe_segments(const MoeSegment* input, MoeSegment* output, int exper
 
 void launch_moe_segment(const int32_t* ids, int tokens, int top_k,
                         int n_experts, int32_t* rows, int32_t* slot_row,
-                        MoeSegment* segs, cudaStream_t stream, const int64_t* positions) {
+                        MoeSegment* segs, cudaStream_t stream, const int64_t* positions, bool compact_shared) {
   if (tokens <= 0) return;
   if (!ids || !rows || !slot_row || !segs)
     throw std::invalid_argument("moe segment: null pointer");
@@ -1712,7 +1740,7 @@ void launch_moe_segment(const int32_t* ids, int tokens, int top_k,
   const int tk = tokens * top_k;
   moe_segment_count_kernel<<<n_experts, kSegmentThreads, 0, stream>>>(ids, tk, top_k, positions, segs);
   DGPP_CUDA_OK(cudaGetLastError());
-  moe_segment_scan_kernel<<<1, 256, 0, stream>>>(tokens, top_k, n_experts, positions, rows, slot_row, segs);
+  moe_segment_scan_kernel<<<1, 256, 0, stream>>>(tokens, top_k, n_experts, positions, rows, slot_row, segs, compact_shared);
   DGPP_CUDA_OK(cudaGetLastError());
   moe_segment_place_kernel<<<n_experts, kSegmentThreads, 0, stream>>>(
       ids, tk, top_k, positions, rows, slot_row, segs);
@@ -1725,7 +1753,7 @@ template <class OutT, class DownT = float>
 void launch_accum_ordered_t(OutT* out, const DownT* down, size_t down_stride,
                             const int32_t* slot_row, const int32_t* slot_ids,
                             const float* slot_w, int shared_row0, int tokens,
-                            int top_k, int hidden, cudaStream_t stream) {
+                            int top_k, int hidden, cudaStream_t stream, const int64_t* positions = nullptr) {
   if (tokens <= 0) return;
   if (!out || !down || !slot_row || !slot_ids || !slot_w)
     throw std::invalid_argument("moe accum ordered: null pointer");
@@ -1735,7 +1763,7 @@ void launch_accum_ordered_t(OutT* out, const DownT* down, size_t down_stride,
   const int64_t blocks = (n + kElemThreads - 1) / kElemThreads;
   moe_accum_ordered_kernel<OutT, DownT><<<static_cast<int>(blocks), kElemThreads, 0, stream>>>(
       out, down, down_stride, slot_row, slot_ids, slot_w, shared_row0, tokens,
-      top_k, hidden);
+      top_k, hidden, positions);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
@@ -1745,36 +1773,36 @@ void launch_moe_accum_ordered(uint16_t* out, const float* down,
                               size_t down_stride, const int32_t* slot_row,
                               const int32_t* slot_ids, const float* slot_w,
                               int shared_row0, int tokens, int top_k,
-                              int hidden, cudaStream_t stream) {
+                              int hidden, cudaStream_t stream, const int64_t* positions) {
   launch_accum_ordered_t<uint16_t>(out, down, down_stride, slot_row, slot_ids,
                                    slot_w, shared_row0, tokens, top_k, hidden,
-                                   stream);
+                                   stream, positions);
 }
 
 void launch_moe_accum_ordered_f32(float* out, const float* down,
                                   size_t down_stride, const int32_t* slot_row,
                                   const int32_t* slot_ids, const float* slot_w,
                                   int shared_row0, int tokens, int top_k,
-                                  int hidden, cudaStream_t stream) {
+                                  int hidden, cudaStream_t stream, const int64_t* positions) {
   launch_accum_ordered_t<float>(out, down, down_stride, slot_row, slot_ids,
                                 slot_w, shared_row0, tokens, top_k, hidden,
-                                stream);
+                                stream, positions);
 }
 
 void launch_moe_accum_ordered_bf16down(uint16_t* out, const uint16_t* down, size_t down_stride,
                                       const int32_t* slot_row, const int32_t* slot_ids,
                                       const float* slot_w, int tokens, int top_k, int hidden,
-                                      cudaStream_t stream, int shared_row0) {
+                                      cudaStream_t stream, int shared_row0, const int64_t* positions) {
   launch_accum_ordered_t<uint16_t, uint16_t>(out, down, down_stride, slot_row, slot_ids, slot_w, shared_row0,
-                                             tokens, top_k, hidden, stream);
+                                             tokens, top_k, hidden, stream, positions);
 }
 
 void launch_moe_accum_ordered_f32_bf16down(float* out, const uint16_t* down, size_t down_stride,
                                            const int32_t* slot_row, const int32_t* slot_ids,
                                            const float* slot_w, int tokens, int top_k, int hidden,
-                                           cudaStream_t stream, int shared_row0) {
+                                           cudaStream_t stream, int shared_row0, const int64_t* positions) {
   launch_accum_ordered_t<float, uint16_t>(out, down, down_stride, slot_row, slot_ids, slot_w, shared_row0, tokens,
-                                          top_k, hidden, stream);
+                                          top_k, hidden, stream, positions);
 }
 
 void launch_moe_accum(float* acc, const float* y, const int32_t* rows,
@@ -1828,14 +1856,14 @@ void check_slot_args(const void* x, const int32_t* ids,
 
 void launch_moe_slot_order(const int32_t* ids, int32_t* order, int slots,
                            int top_k, int n_experts, cudaStream_t stream, bool shared_early,
-                           int32_t* runs) {
+                           int32_t* runs, const int64_t* positions) {
   if (slots <= 0) return;
   if (!ids || !order) throw std::invalid_argument("moe_slot_order: null");
   if (slots > 1024)
     throw std::invalid_argument("moe_slot_order: more slots than one block");
   moe_slot_order_kernel<<<1, static_cast<unsigned>(slots),
                           static_cast<size_t>(slots) * sizeof(int32_t) * (runs ? 3 : 1),
-                          stream>>>(ids, order, runs, slots, top_k, n_experts, shared_early ? 1 : 0);
+                          stream>>>(ids, order, runs, slots, top_k, n_experts, shared_early ? 1 : 0, positions);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
@@ -2118,7 +2146,7 @@ void launch_moe_shared_run_down(const uint16_t* act, size_t act_step, const uint
 void launch_moe_slot_accum_routed_f32(float* out, const float* contrib,
                                       const float* weights, int tokens,
                                       int hidden, int top_k,
-                                      cudaStream_t stream) {
+                                      cudaStream_t stream, const int64_t* positions) {
   if (tokens <= 0) return;
   if (!out || !contrib || !weights)
     throw std::invalid_argument("moe_slot_accum_routed_f32: null pointer");
@@ -2126,20 +2154,20 @@ void launch_moe_slot_accum_routed_f32(float* out, const float* contrib,
   const int64_t blocks = (n + kElemThreads - 1) / kElemThreads;
   moe_slot_accum_routed_f32_kernel<<<static_cast<int>(blocks), kElemThreads, 0,
                                      stream>>>(out, contrib, weights, n, hidden,
-                                               top_k);
+                                               top_k, positions);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
 void launch_moe_slot_accum(uint16_t* out, const float* contrib,
                            const float* weights, int tokens, int hidden,
-                           int top_k, cudaStream_t stream) {
+                           int top_k, cudaStream_t stream, const int64_t* positions) {
   if (tokens <= 0) return;
   if (!out || !contrib || !weights)
     throw std::invalid_argument("moe_slot_accum: null pointer");
   const int64_t n = static_cast<int64_t>(tokens) * hidden;
   const int64_t blocks = (n + kElemThreads - 1) / kElemThreads;
   moe_slot_accum_kernel<<<static_cast<int>(blocks), kElemThreads, 0, stream>>>(
-      out, contrib, weights, n, hidden, top_k);
+      out, contrib, weights, n, hidden, top_k, positions);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
@@ -2195,6 +2223,7 @@ __global__ void moe_slot_gate_up_swiglu_fp4_kernel(
   const int n0 = blockIdx.x * G::rows_per_block;
   if (static_cast<int>(blockIdx.y) >= slots) return;
   const int slot = logical_slot(order);
+  if (slot < 0) return;
   const int t = slot / (top_k + 1);
   const int j = slot - t * (top_k + 1);
   const bool shared = j == top_k;
@@ -2300,6 +2329,7 @@ __global__ void moe_slot_gate_up_swiglu_mixed_kernel(
   const int n0 = blockIdx.x * G::rows_per_block;
   if (static_cast<int>(blockIdx.y) >= slots) return;
   const int slot = logical_slot(order);
+  if (slot < 0) return;
   const int t = slot / (top_k + 1);
   const int j = slot - t * (top_k + 1);
   const bool shared = j == top_k;
@@ -2454,7 +2484,7 @@ __global__ void moe_slot_down_fp4_kernel(
     const int n = shared ? n_shared : n_routed;
     const int k = (shared && !kSharedFp4) ? k_shared : K;
     const bool fp8_unit = shared && !kSharedFp4;
-    const bool live = n0 < n;
+    const bool live = slot >= 0 && n0 < n;
     // 1. This unit's own loads first (fp4_gemv.cuh: PassLoads): they are
     //    ahead of the look-ahead's prefetches in the memory's queue.
     fp4_gemv::PassLoads<G::pass_chunks(0)> L0;
@@ -2482,6 +2512,7 @@ __global__ void moe_slot_down_fp4_kernel(
         const int p_ix = next / tiles;
         const int p_n0 = (next - p_ix * tiles) * G::rows_per_block;
         const int p_slot = order ? order[p_ix] : p_ix;
+        if (p_slot < 0) continue;
         const int p_t = p_slot / (top_k + 1);
         const int p_j = p_slot - p_t * (top_k + 1);
         const bool p_shared = p_j == top_k;
@@ -2745,6 +2776,7 @@ __global__ void moe_slot_gate_up_swiglu_packq_kernel(
   extern __shared__ __align__(16) uint16_t sx[];
   if (static_cast<int>(blockIdx.y) >= slots) return;
   const int slot = logical_slot(order);
+  if (slot < 0) return;
   const int t = slot / (top_k + 1);
   const int j = slot - t * (top_k + 1);
   const bool shared = j == top_k;
@@ -2780,6 +2812,7 @@ __global__ void moe_slot_down_packq_kernel(
   extern __shared__ __align__(16) uint16_t sx[];
   if (static_cast<int>(blockIdx.y) >= slots) return;
   const int slot = logical_slot(order);
+  if (slot < 0) return;
   const int t = slot / (top_k + 1);
   const int j = slot - t * (top_k + 1);
   const bool shared = j == top_k;
@@ -2968,6 +3001,7 @@ __global__ __launch_bounds__(gemv::kThreads, 3) void moe_slot_gate_up_swiglu_m34
   extern __shared__ __align__(16) uint8_t smem[];
   if (static_cast<int>(blockIdx.y) >= slots) return;
   const int slot = logical_slot(order);
+  if (slot < 0) return;
   const int t = slot / (top_k + 1);
   const int j = slot - t * (top_k + 1);
   uint16_t* act_row = act + static_cast<size_t>(slot) * act_stride;
@@ -3001,6 +3035,7 @@ __global__ void moe_slot_down_m346_kernel(
   extern __shared__ __align__(16) uint8_t smem[];
   if (static_cast<int>(blockIdx.y) >= slots) return;
   const int slot = logical_slot(order);
+  if (slot < 0) return;
   const int t = slot / (top_k + 1);
   const int j = slot - t * (top_k + 1);
   float* out_row = out + static_cast<size_t>(slot) * out_stride;

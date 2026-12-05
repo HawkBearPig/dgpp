@@ -20,7 +20,7 @@
 
 namespace dgpp {
 
-// Device-visible views (the loader's QwenMoeResident wires them).
+// Device views bound by the family loader for the current layer and TP rank.
 struct SharedExpertMoeWeights {
   const uint16_t* router = nullptr;            // bf16 [n_experts, hidden]
   const uint16_t* shared_gate = nullptr;       // bf16 [hidden] (shared_expert_gate); null: weight 1 (Flint's ungated shared expert)
@@ -80,7 +80,7 @@ class SharedExpertMoeLayer {
   // then the BF16 shared expert and the single rounding — bitwise
   // enqueue() at the same routing. tokens <= decode_slots.
   void enqueue_decode(const uint16_t* hidden, uint16_t* out, int tokens,
-                      cudaStream_t stream, int table_slot = -1, MoeTraceStaging* trace = nullptr);
+                      cudaStream_t stream, int table_slot = -1, MoeTraceStaging* trace = nullptr, const int64_t* positions = nullptr);
   // The prefill path (Q7): the routed chain device-segmented on the
   // tensor-core kernel (the slice's 32/64 scale grid included, no host
   // round-trip), then the BF16 shared expert and the one rounding.
@@ -88,7 +88,7 @@ class SharedExpertMoeLayer {
   // the stream's next sync) when given; last_ids()/last_weights() are not
   // updated by this path.
   void enqueue_prefill(const uint16_t* hidden, uint16_t* out, int tokens,
-                       cudaStream_t stream, MoeTraceStaging* trace = nullptr);
+                       cudaStream_t stream, MoeTraceStaging* trace = nullptr, const int64_t* positions = nullptr);
   void prepare_graph_table(int table_slot, cudaStream_t stream) {
     routed_.prepare_graph_table(table_slot, stream);
   }
@@ -114,7 +114,7 @@ class SharedExpertMoeLayer {
   bool shared_block128() const;
   // The chain's tail after the routed experts left d_acc_: the BF16 shared
   // expert, its sigmoid weight, the last fma and the one rounding.
-  void shared_tail(const uint16_t* hidden, uint16_t* out, int tokens, cudaStream_t stream, bool prefill = false);
+  void shared_tail(const uint16_t* hidden, uint16_t* out, int tokens, cudaStream_t stream, bool prefill = false, const int64_t* positions = nullptr);
 
   bool prefill_dense_tile_ = false;
   SharedExpertMoeWeights w_;

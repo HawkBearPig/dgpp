@@ -1423,7 +1423,7 @@ QwenModel::Outputs QwenModel::run_rows(const RowRun& run) {
     pend = {};
     uint16_t* ffn_out = stage(y_, H);
     if (run.decode) {
-      moe_->enqueue_decode(x_, ffn_out, T, stream_, run.capture ? layer : -1);
+      moe_->enqueue_decode(x_, ffn_out, T, stream_, run.capture ? layer : -1, nullptr, d_pos);
     } else if (moe_prefill_host_path_) {
       moe_->enqueue(x_, ffn_out, T, stream_);  // the host-orchestrated reference chain
       if (traces) {
@@ -1448,7 +1448,7 @@ QwenModel::Outputs QwenModel::run_rows(const RowRun& run) {
         if (decode)
           moe_->enqueue_decode(x_ + static_cast<size_t>(row0) * H,
                                 ffn_out + static_cast<size_t>(row0) * H, count, stream_, -1,
-                                traces ? &group_trace : nullptr);
+                                traces ? &group_trace : nullptr, d_pos + row0);
         else
           moe_->enqueue_prefill(x_ + static_cast<size_t>(row0) * H,
                                  ffn_out + static_cast<size_t>(row0) * H, count, stream_,
@@ -1980,7 +1980,7 @@ void QwenModel::mtp_run_rows(int req, const int64_t* tokens, int64_t first_pos, 
   mlp_gr_->mix(mtp_r_, x_, T, stream_);
   uint16_t* ffn_out = stage(y_, H);
   if (decode_row)
-    moe_->enqueue_decode(x_, ffn_out, T, stream_, capture ? n_moe_layers_ : -1);
+    moe_->enqueue_decode(x_, ffn_out, T, stream_, capture ? n_moe_layers_ : -1, nullptr, d_pos);
   else if (moe_prefill_host_path_)
     moe_->enqueue(x_, ffn_out, T, stream_);
   else
