@@ -95,8 +95,14 @@ class ErgoAttentionLayer {
                               int decode_rows, int n_split_decode);
   static constexpr int default_decode_splits() { return 32; }
   int decode_splits(bool sliding) const;
+  // engine.decode_attention_runs: a full-attention layer takes a request's
+  // decode rows through its keys together (kernels/sink_attn_rows.cu). Off:
+  // every row walks them alone.
+  static void set_decode_runs(bool on) { decode_runs_ = on; }
+  static bool decode_runs() { return decode_runs_; }
 
  private:
+  inline static bool decode_runs_ = true;
   WeightPrefetcher* prefetch_ = nullptr;
   void issue(ErgoWindow& w, cudaStream_t stream);
   int hidden_, lh_, lkv_, max_tokens_, decode_rows_, n_split_, window_;

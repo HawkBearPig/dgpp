@@ -563,6 +563,13 @@ class FakeFrontend : public ModelFrontend {
     if (!with_markers_) return m;
     m.think_open = {kThinkOpen, "<think>"};
     m.think_close = {kThinkClose, "</think>"};
+    if (json_call_format) {
+      // The JSON call format: the two call tokens around one JSON object.
+      m.tool_call_open = {kToolOpen, "<tool_call>"};
+      m.tool_call_close = {kToolClose, "</tool_call>"};
+      m.json_calls = true;
+      return m;
+    }
     if (with_dsml_) {
       m.dsml = {kDsml, "｜DSML｜"};
       m.dsml_dialect = dsml_dialect_;
@@ -587,6 +594,10 @@ class FakeFrontend : public ModelFrontend {
   // reads both declarations when it is built, so a test sets the switch
   // before it builds its rig.
   static inline std::atomic<bool> model_opens_turn{false};
+  // A family whose call is one JSON object between the two call tokens
+  // (Amazon Ergo). The service reads the markers when it is built, so a test
+  // sets the switch before it builds its rig.
+  static inline std::atomic<bool> json_call_format{false};
   std::vector<int64_t> boundary_token_ids() const override {
     if (model_opens_turn) return {static_cast<int64_t>('|'), static_cast<int64_t>('^')};
     return {static_cast<int64_t>('|')};
@@ -3487,6 +3498,67 @@ DGPP_TEST(serve_toolChoice_armsTheGrammarNotThePrompt) {
                 numeric.args[0].schema.find("minimum") != std::string::npos,
             "strict tool functions accept and enforce number bounds");
   }
+}
+
+DGPP_TEST(serve_toolChoice_jsonCallFormatArmsTheGrammar) {
+  // A family whose call is one JSON object between two tokens has the same
+  // guarantees: required and named choices, strict tools and a response
+  // format beside tools ride the request as a grammar, and every argument
+  // keeps its schema, which is all that types a JSON call body.
+  using Mode = dgpp::text::GrammarSpec::Mode;
+  struct Format {
+    Format() { FakeFrontend::json_call_format = true; }
+    ~Format() { FakeFrontend::json_call_format = false; }
+  } format;
+  ServiceRig rig(/*queue_limit=*/8, model_defaults(), /*can_sample=*/true, std::nullopt, /*with_markers=*/true);
+  {
+    Client models(rig.port());
+    models.send_all("GET /v1/models HTTP/1.1\r\nHost: t\r\n\r\n");
+    const std::string body = models.read_available(800);
+    require(body.find("\"tools\":{\"available\":true,\"constrained\":true}") != std::string::npos &&
+                body.find("\"response_format\":{\"json_object\":true,\"json_schema\":true}") != std::string::npos,
+            "models advertise constrained decoding for the JSON call format: " + body);
+  }
+  const auto tools = [](const char* strict) {
+    return std::string(",\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",") + strict +
+           "\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"},\"days\":{\"type\":"
+           "\"integer\"}},\"required\":[\"city\",\"days\"],\"additionalProperties\":false}}},{\"type\":\"function\","
+           "\"function\":{\"name\":\"get_time\"}}]";
+  };
+  rig.engine.script(5, script_of(rig, "Think</think><tool_call>{\"name\":\"get_weather\",\"arguments\":"
+                                      "{\"city\":\"Rome\",\"days\":2}}</tool_call>"));
+  const std::string required = post_until_usage(rig, chat_body("abcd", 96, tools("") + ",\"tool_choice\":\"required\""));
+  require(required.find("\"reasoning_content\":\"Think\"") != std::string::npos &&
+              required.find("\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\": \\\"Rome\\\", \\\"days\\\": 2}\"") !=
+                  std::string::npos &&
+              required.find("\"finish_reason\":\"tool_calls\"") != std::string::npos,
+          "required is served and the JSON call is parsed: " + required);
+  const std::string named = post_until_usage(
+      rig, chat_body("abcd", 96, tools("") + ",\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"get_time\"}}"));
+  const std::string strict = post_until_usage(rig, chat_body("abcd", 96, tools("\"strict\":true,")));
+  const std::string either = post_until_usage(
+      rig, chat_body("abcd", 96, tools("") + ",\"response_format\":{\"type\":\"json_object\"}"));
+  for (const std::string* response : {&named, &strict, &either})
+    require(response->find("\"error\"") == std::string::npos, "the request is served: " + *response);
+  const std::vector<dgpp::text::GrammarSpec> g = rig.engine.grammars();
+  require(g.size() == 4, "four requests armed a grammar, got " + std::to_string(g.size()));
+  require(g[0].mode == Mode::kRequired && g[1].mode == Mode::kNamed && g[1].named == "get_time" &&
+              g[2].mode == Mode::kAuto && g[2].tools[0].strict && g[3].mode == Mode::kJsonOrTools,
+          "required, named, strict under auto, and a response format beside tools");
+  for (const dgpp::text::GrammarSpec& spec : g) {
+    require(spec.tools.size() == 2 && spec.tools[0].args.size() == 2, "the tools ride with their arguments");
+    for (const dgpp::text::GrammarArg& arg : spec.tools[0].args)
+      require(arg.schema.find("\"$ref\"") != std::string::npos, "argument '" + arg.key + "' keeps its schema");
+    require(spec.tools[0].required_keys == std::vector<std::string>({"city", "days"}), "the required keys");
+  }
+  // A strict tool outside the enforceable subset is refused at the request.
+  const std::string outside = post_chat(
+      rig,
+      chat_body("abcd", 96,
+                ",\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"f\",\"strict\":true,\"parameters\":"
+                "{\"type\":\"object\",\"properties\":{\"x\":{\"oneOf\":[{\"type\":\"string\"}]}}}}}]"),
+      "\"error\"", 5000);
+  require(outside.find("\"code\":\"unsupported_schema\"") != std::string::npos, "a strict schema outside the subset: " + outside);
 }
 
 DGPP_TEST(serve_reasoning_foldKnobAndUnterminatedCallAtTheCap) {

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(dgpp VERSION 0.2.2 LANGUAGES CXX)
+project(dgpp VERSION 0.3.3 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -231,6 +231,7 @@ add_library(dgpp_kernels STATIC
   src/kernels/minimax_native_moe.cu
   src/kernels/mimo_mtp_history.cu
   src/kernels/sink_attn_prefill.cu
+  src/kernels/sink_attn_rows.cu
   src/kernels/add_rmsnorm.cu
   src/kernels/dory_norm.cu
   src/kernels/dory_attn.cu
@@ -291,6 +292,7 @@ add_library(dgpp_text STATIC
   src/text/tool_grammar.cpp
   src/text/minimax_tool_grammar.cpp
   src/text/inkling_tool_grammar.cpp
+  src/text/json_call_schema.cpp
   src/text/string_constraint.cpp
   src/text/json_grammar.cpp)
 target_link_libraries(dgpp_text PUBLIC dgpp_loaders dgpp_pcre2)
@@ -1125,6 +1127,7 @@ add_executable(unit_tests
   tests/unit/ergo_text_test.cpp
   tests/unit/minimax_tool_test.cpp
   tests/unit/inkling_tool_test.cpp
+  tests/unit/json_call_grammar_test.cpp
   tests/unit/tool_grammar_test.cpp
   tests/unit/json_grammar_test.cpp
   tests/unit/net_test.cpp

@@ -21,6 +21,8 @@
 //                                           calibration inputs
 //                      [--context TOKENS] [--max-tokens ROWS]
 //                      [--prefill-chunk-tokens N]  engine.prefill_chunk_tokens: the engine's prefill chunk
+//                      [--no-decode-attention-runs]  engine.decode_attention_runs false: every decode row walks its keys alone
+//                      [--no-draft-attention-runs]  the draft's rows alone on their own walk (a measurement's switch)
 //                      [--world W --rank R --peer HOST --port N] [--streaming]
 //                      [--image-dir DIR|off]  the resident image cache (default: the site's
 //                                           DGPP_RESIDENT_CACHE_DIR, else off)
@@ -220,6 +222,12 @@ int main(int argc, char** argv) {
       else if (a == "--context") context = std::stoll(next(i));
       else if (a == "--max-tokens") max_tokens = std::stoi(next(i));
       else if (a == "--prefill-chunk-tokens") dgpp::ErgoModel::set_prefill_chunk_tokens(std::stoi(next(i)));
+      else if (a == "--no-decode-attention-runs") {
+        dgpp::ErgoAttentionLayer::set_decode_runs(false);
+        dgpp::DFlash2Drafter::set_causal_runs(false);
+      } else if (a == "--no-draft-attention-runs") {
+        dgpp::DFlash2Drafter::set_causal_runs(false);
+      }
       else if (a == "--world") world = std::stoi(next(i));
       else if (a == "--rank") rank = std::stoi(next(i));
       else if (a == "--peer") peer = next(i);

@@ -136,6 +136,11 @@ struct ChatMarkers {
   // with "name" and "arguments" (kJsonCall). The family's frontend states
   // it: the two markers alone would read as the XML format.
   bool json_calls = false;
+  // The token that closes a turn, where the family's format has one of its
+  // own and states it (Ergo's <ctrl100>). The constrained-decoding grammar
+  // asks for it after a turn's last call. Without it the grammar takes the
+  // first end-of-sequence id, which for such a family ends the document.
+  ChatMarker turn_end;
   // The family's declaration (ServeFamily::model_opens_thinking, stated
   // by the family the checkpoint's architecture selects — never inferred
   // from a prompt's tokens): its template's generation prompt opens no

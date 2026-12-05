@@ -312,7 +312,14 @@ The rings cost megabytes.
 
 A prefix snapshot holds the full layers' blocks and, for the sliding
 layers, the last 511 positions' rows (about 24 MiB a rank). The NVMe cold
-tier stores and restores both.
+tier stores and restores both. A snapshot opens at its own position only,
+since the rings hold nothing older. The cache cuts a prompt where a turn
+ends (`<ctrl100>`), so a prompt's first cut is the end of its system turn,
+tool definitions included. A system turn of 1,024 tokens or more gets a
+snapshot of its own there, and every conversation under that system prompt
+opens from it: of a 1,127-token prompt 1,111 tokens come from the cache.
+Conversations that arrive together before the first of them has prefilled
+that head each compute it.
 
 ## 6. Validation
 
@@ -417,7 +424,7 @@ the flag kernel. A 68-token prefill takes 380 ms (179 tokens/s).
 
 A node has 123.1 GiB and the weights are 107.7 of them. The table follows
 a node that runs only the server through a boot of the template: four
-request slots, a 159,296-token pool, a 0.25 GiB prefix cache and the 122
+request slots, a 159,296-token pool, a 0.25 GiB prefix cache and the
 decode graphs of the per-request schedule. Available is the kernel's
 `MemAvailable`, the memory it will hand out.
 
@@ -431,7 +438,7 @@ decode graphs of the per-request schedule. Available is the kernel's
 | Activations, expert scratch and layer objects | 0.6 | |
 | Draft weights and workspace | 0.8 | |
 | Prefix cache | 0.2 | |
-| 122 decode graphs and engine buffers | 3.5 | 2.2 |
+| 146 decode graphs and engine buffers | 3.5 | 2.2 |
 | The driver's page records for all of that | 1.55 | 0.65 |
 
 The server's memory plan is the seven model rows, 115.09 GiB. The start-up
@@ -470,10 +477,12 @@ schedules a verify depth for each request from four options
 (`engine.mtp_schedule_per_request`), which makes 122 graphs: 32 for the
 slots at the block and at three reduced depths, 6 for the batch families
 at the block, 18 for them at the reduced depths and 66 for them at each
-total of verify rows. They take 3.36 GiB a node and the warm-up records
-all of them, so no graph is recorded while serving. One depth for the
-whole batch needs 56 of them, 1.63 GiB, which leaves room for a
-262,144-token pool.
+total of verify rows. They take 3.36 GiB a node. A step that also prefills
+runs its verify beside the prefill and replays only the pick and draft
+tail, a graph of 2 MiB: 24 more, one for each batch family, depth option
+and parity. The warm-up records all 146, so no graph is recorded while
+serving. One depth for the whole batch needs 56 of the large ones, 1.63
+GiB, which leaves room for a 262,144-token pool.
 
 ### 7.2 The 3.08 bpw pack
 
@@ -487,21 +496,29 @@ select the same eight experts, and each half-layer differs by 1.2e-3 to
 gives the same 130 digests on every rank.
 
 Its template holds a 491,520-token pool, a depth for each request with the
-122 decode graphs, and a 1 GiB prefix cache. The plan is 114.57 GiB with
-1.55 GiB of page records. The head node's check leaves 0.7 GiB and it has
-0.55 to 0.6 GiB available while it serves. The other nodes have 1.1 to 1.2
-GiB, and nothing of the server is in swap. A token of pool costs 13.4 KiB
-with its page records.
+146 decode graphs, and a 1 GiB prefix cache. The plan is 114.62 GiB with
+1.55 GiB of page records. The head node's check leaves 0.2 to 0.7 GiB, by
+what else that node runs, and it has 0.4 to 0.6 GiB available while it
+serves. The other nodes have 1.1 to 1.2 GiB, and nothing of the server is
+in swap. A token of pool costs 13.4 KiB with its page records.
 
 The pool stops short of 524,288 tokens to leave the head node that room.
 A 524,288-token pool boots and serves too, with 0.2 to 0.4 GiB available
 on the head node: 97 and 94 ms a pass and 75 to 76 tokens/s summed at four
 requests on one boot, 105 ms and 66 on another.
 
-Over HTTP on the shipped shape one request of 400 tokens decodes at 50.7
-tokens/s, four greedy requests at 75.0 summed and four at temperature 0.8
-at 70.1, which is 47.0 and 58.1 with prefill and queueing in the time. At
-a 262,144-token pool the pack ran the whole test set of section 7.1: two
+The template's measured rows are in [benchmarks.md](benchmarks.md). Over
+the five prompt classes the engine decodes at 32 to 50 tokens/s at one
+request, 41 to 70 at two and 59 to 82 at four, against 26.5 without the
+draft. A cold prompt prefills in 4.1 s at 2,048 tokens, 15.1 s at 8,192
+and 61.0 s at 32,768. A pass takes 78 ms at an empty context, 81 ms at
+32,768 tokens, 85 ms at 131,072 and 92 ms at 262,144, where a
+262,144-token prompt prefills in 569 s. The quality set scores 157 of 164
+on HumanEval, 292 of 300 on GSM8K and 100 of 100 on extraction. With bf16
+key/value rows in the same memory the decode rates are the same and the
+pool seats 311,296 tokens.
+
+At a 262,144-token pool the pack ran the whole test set of section 7.1: two
 greedy requests decode at 57.2 tokens/s summed, one at temperature 0.8 at
 40.5, eight requests on the four slots finish at 52 to 54 by the wall, and
 a 77,000-token prompt prefills in 167 s. A request's text differs from the
@@ -532,14 +549,20 @@ The text side:
   turn. The server returns the reasoning as `reasoning_content` and the calls
   as `tool_calls`. `enable_thinking: false` closes the reasoning in the
   prompt.
-* Ergo's calls are parsed and not masked: there is no call grammar for its
-  format, so `tool_choice` `required` or a named function and strict tools
-  are refused, and `tool_choice` `auto` and `none` are served.
+* A call is masked as the model writes it. The body between `<ctrl3>` and
+  `<ctrl4>` runs under a JSON schema built from the request's tools
+  (`text/json_call_schema.hpp`): the name is one of theirs and the
+  arguments follow that tool's parameters, with the declared keys, every
+  required key and typed values. `tool_choice` `required`, a named
+  function, `parallel_tool_calls: false` and strict tools are guarantees,
+  and a turn of calls ends with `<ctrl100>`. The grammar takes the JSON the
+  model writes by itself: with `tool_choice` `auto` five greedy requests
+  gave the same reasoning, text and calls with the mask as without it, at
+  the same 42 to 56 tokens/s.
 * A JSON answer is guaranteed (`response_format` `json_object` and
   `json_schema`): the answer's grammar runs between the reasoning and the
-  end of the turn and needs no call grammar. Beside tools the model may
-  call it is refused, since the choice between a call and the answer is
-  the call grammar's. With `tool_choice` `none` it is served.
+  end of the turn. Beside tools the model may call, the turn is that
+  answer or a turn of calls.
 
 The draft model runs and is not tuned:
 
@@ -591,27 +614,35 @@ The draft model runs and is not tuned:
   comparison of two settings at those counts needs the same tokens on both
   sides.
 * The draft's planes are bf16 and are 5.0 KiB of a token's 13.3 KiB.
-* Attention over a long context: a decode step takes 42.5 ms at 32,768
-  tokens against 39.2 ms at 68, 3.3 ms for 268 MB of FP8 rows, about three
-  times what the bytes take. The decode kernel's products are scalar and
-  its tiles load without a staging ring. Cutting a row's keys into 128
-  splits in place of 32 brings the step to 41.6 ms and costs 0.1 to 0.5 ms
-  at short context, so the splits stay at 32. With bf16 rows the step
-  takes 43.1 ms. A 32,768-token prompt prefills in 62.6 s (524 tokens/s).
-* A verify pass at a long context pays that attention for every row: at
-  32,768 tokens a full layer's launch takes 244 us for three rows, 461 for
-  six and 615 for eight, and the cost grows with the context. The kernel
-  is bound by its arithmetic for each row, head and tile, not by the
-  memory bus. Rows of one request that share a staged tile were measured
-  at the same outputs bit for bit: groups of two rows take 252, 471 and
-  540 us, and groups of eight 449, 682 and 842, since fewer blocks run at
-  once. A faster form needs the scores on the tensor cores, which changes
-  the rounding of every decode row.
+* Attention over a long context. A pass carries several rows of a
+  request, the one it emits and the drafts it verifies, and they read the
+  same keys. A full layer takes a request's rows through the keys together
+  on the tensor cores (`engine.decode_attention_runs`,
+  `kernels/sink_attn_rows.cu`): half a block's warps stage the next 32-token
+  tile while the other half score the current one, so the keys cross the
+  memory bus once a pass. A full layer's launch takes 0.10 ms at 32,768
+  tokens and 0.69 ms at 262,144 for three rows, and 0.13 and 0.71 ms for
+  eight. The bytes alone take 0.07 and 0.58 ms. A row that walks alone with
+  scalar products takes 0.24 and 1.88 ms for three rows and 0.62 and
+  4.85 ms for eight. Below about 2,000 tokens the shared walk costs 2 us a
+  launch more.
+* The shared walk's products are the ones a row computes alone. An FP8
+  key's scale multiplies its score, and its value's scale multiplies the
+  bf16-rounded probability: that product has 24 significant bits and enters
+  the tensor core as three bf16 pieces that sum to it. The tensor core adds
+  the products in its own order, so 0.12 % of a layer's outputs land one
+  bf16 step away and a reply can differ where two tokens are nearly tied.
+  A row's tiles sit in the splits it would have alone, so its result does
+  not depend on the rows beside it, and draft and plain decoding give the
+  same replies.
 * The draft's attention reads up to its 32,768-token window in each of its
-  five layers. A grid block stages a block's keys once for its seven rows:
-  0.99 ms a launch at a full window, 4.9 ms of a pass, and less below it.
-  Its walk is one key at a time with two exponentials a key, which is what
-  bounds it now.
+  five layers. Its block's rows take the same shared walk, with the splits
+  cut over the rows' union since each row's window slides with it. At a
+  full window that takes 5.9 ms off a pass.
+* Prefill attention at a long context. A block takes 128 query vectors
+  through each tile of keys, and four more warps stage the tiles a tile
+  ahead. A launch of 1,024 rows at 65,536 tokens takes 12.6 ms a full layer,
+  and the bytes alone take 9.2 ms.
 
 Open levers, largest first:
 

@@ -318,7 +318,14 @@ ChatMarkers ErgoPrompt::markers(const Tokenizer& tok) {
   m.tool_call_open = marker(Control::kCallOpen);
   m.tool_call_close = marker(Control::kCallClose);
   m.json_calls = true;
-  m.role_markers.push_back(marker(Control::kOpen));
+  m.turn_end = marker(Control::kClose);
+  // The prefix cache cuts a prompt where a turn ends. The closing token's
+  // first place is the end of the system turn, tool definitions included,
+  // which every conversation under that system prompt shares. The opening
+  // token would not do: a turn opens with its label, so the first <ctrl0>
+  // sits a token into the prompt, before any content, and the cache reads
+  // a prompt's first marker past its start as the end of its head.
+  m.role_markers.push_back(marker(Control::kClose));
   // The runs of newlines that are one token each.
   std::string run;
   for (int n = 1; n <= 4; ++n) {

@@ -3,7 +3,126 @@
 The history by milestone. `PLAN.md` has the milestones' exit gates;
 project procedures and design guidance live in `docs/`.
 
-## Unreleased
+## v0.3.3 — 2026-12-05
+
+- **Ergo reuses a system prompt across conversations.** The prefix cache
+  saves a snapshot at the end of a long system prompt, the first turn
+  marker past a prompt's start, so that the next conversation under it
+  opens there. Ergo's turns open with a label and then their marker, so
+  its first marker sat one token into the prompt and the cache took that
+  for the head: no snapshot of the system turn was ever saved, and every
+  new conversation prefilled its whole prompt. Ergo's boundary is now the
+  token that closes a turn, and the first cut is the end of the system
+  turn with its tool definitions. On four Sparks, under a 1,111-token
+  system prompt, a new conversation has 1,111 of its 1,127 prompt tokens
+  cached and returns 64 tokens in 1.8 to 2.2 s against 3.9 to 4.2 s. Four
+  such conversations at a time finish in 4.2 to 4.5 s against 11.7 to
+  12.0 s, 57 to 61 reply tokens/s by the wall against 21 to 22. Under a
+  4,492-token system prompt three at a time take 3.6 s against 11.1 s.
+
+- **No decode graph is recorded while serving.** A step that also prefills
+  replays a graph of its own, the pick and draft tail of a verify that ran
+  beside the prefill. The warm-up left those to the first such step of
+  each batch family and depth, 24 graphs on the Ergo templates, outside
+  the memory plan. The warm-up records them now, on every family whose
+  prefill can share a step with decoding, and Ergo's plan counts them at
+  2 MiB each (114.62 GiB for the 3.08 bpw template).
+
+## v0.3.2 — 2026-12-05
+
+- **Ergo's tool calls are guaranteed.** Its calls were parsed from the reply
+  and never masked, so `tool_choice` `required` or a named function, strict
+  tools, `parallel_tool_calls: false` and a `response_format` beside tools
+  were refused. A call's body, one JSON object between two control tokens,
+  now runs under a JSON schema built from the request's tools
+  (`text/json_call_schema.hpp`, shared with Inkling 2's call block): the
+  name is a declared tool's and the arguments follow its parameters, with
+  the declared keys, every required key and typed values. All of those
+  requests are served, and a turn of calls ends with the turn's own token.
+  On four Sparks a request told not to call any tool calls one under
+  `required`, a named choice calls the named tool, and one call a turn holds
+  where the model wrote two. Sampled and streamed requests give valid
+  calls too. With `tool_choice` `auto` the mask changes nothing the model
+  writes: five greedy requests gave the same reasoning, text and calls as
+  0.3.1, at 49.5, 54.3, 42.5, 56.2 and 51.5 decode tokens/s against 49.8,
+  54.2, 42.5, 55.9 and 52.3.
+
+- **A peer rank builds the grammar rank 0 built.** The record that carries
+  a request to the other ranks left out the schema of an argument the
+  grammar does not type by itself, a plain string or an enum. The formats
+  that type a call from its schemas alone need every one. With that record
+  a peer's grammar for Inkling 2 Mini refused a tool whose required
+  argument is a string, and a peer's grammar for MiniMax held fewer
+  arguments than rank 0's. The record carries every kept schema now. A
+  one-node world was never affected.
+
+## v0.3.1 — 2026-12-04
+
+- **Ergo decodes faster at a long context.** A pass carries several rows
+  of a request, the one it emits and the drafts it verifies, and they read
+  the same keys. Each row walked them alone with scalar products, so a
+  pass's attention grew with the context and with its rows. A request's
+  rows now walk the keys together on the tensor cores
+  (`engine.decode_attention_runs`, on by default,
+  `kernels/sink_attn_rows.cu`): half a block's warps stage the next 32-token
+  tile while the other half score the current one, and the keys cross the
+  memory bus once a pass. The target's 16 full-attention layers take it and
+  so do the draft's five layers. A full layer's launch over 262,144 tokens
+  takes 0.69 ms for three rows and 0.71 ms for eight, against 1.88 and
+  4.85 ms, and the memory floor is 0.58 ms. On four Sparks the 3.08 bpw pack
+  decodes a 32,768-token prompt at 41.5 tokens/s against 35.3, a pass at
+  81.6 ms against 94.3. In the template's campaign a pass takes 81 ms at
+  32,768 tokens, 85 ms at 131,072 and 92 ms at 262,144, against 89, 104
+  and 131, and the engine decodes there at 42.2, 35.6 and 32.8 tokens/s
+  against 38.0, 28.1 and 25.0.
+  The products are the ones the rows computed alone (the FP8 cache's scaled
+  probability enters as three bf16 pieces that sum to it) and the tensor
+  cores add them in their own order. Against the per-row kernel 99.88 % of
+  19.8 million test outputs are the same bits and the rest are one bf16
+  step away, and both sit as close to the unsplit reference. A reply can
+  differ where two tokens are nearly tied: of six greedy 200-token
+  completions three were the same and three parted where the candidates
+  were 0.005 to 0.06 nat apart. A decode step's logprobs move by 0.007 nat
+  at the median, and a decode step and the prefill already sit 0.008 nat
+  apart on one position. A row's result does not depend on the rows beside
+  it, so draft and plain decoding give the same replies.
+
+- **Long prompts prefill faster.** The prefill attention kernel staged each
+  tile of keys in the warps that score it and waited on the memory for
+  every tile. Four warps of their own now read a tile ahead and stage it
+  beside the eight that compute (`TileStage`, `kernels/sink_attn_tc.cuh`),
+  and the fp8 cache's codes decode four to a word. The outputs are the same
+  bit for bit over 192 hashed cases. A launch of 1,024 rows at 65,536 tokens
+  takes 12.6 ms against 26.5. On the 3.08 bpw pack a cold 261,662-token
+  prompt prefills in 569 s against 740, a 130,573-token one in 255 s
+  against 299 and a 33,000-token one in 61.0 s against 63.7. Ergo, MiMo
+  and Flint share the kernel.
+
+- **Ergo's 3.08 bpw rows are from this code.** One campaign on the
+  template as shipped, four Sparks, a release-preset build of `ad65be4f`:
+  32 to 50 decode tokens/s at one request over the five prompt classes, 41
+  to 70 at two and 59 to 82 at four, against 26.5 without the draft.
+  HumanEval 157 of 164, GSM8K 292 of 300, extraction 100 of 100, the API
+  check 9 of 9, and the boot without the draft gives the same fifteen
+  replies. The short prompts' replies part from the 0.3.0 campaign's at
+  near ties, so a class's rate moves with its text: where the two
+  campaigns' replies are the same tokens (JSON at two requests, math at
+  one) the pass times agree within 2 %.
+  [docs/benchmarks.md](docs/benchmarks.md) has the rows.
+
+## v0.3.0 — 2026-12-04
+
+- **Ergo's 3.08 bpw template has its row set.** One campaign on the
+  template as shipped, four Sparks, a release-preset build of `2f407153`:
+  32 to 51 decode tokens/s at one request over the five prompt classes, 44
+  to 70 at two and 59 to 78 at four, against 26.6 without the draft and 21
+  to 47 with all seven proposals verified every pass. Cold prefill takes
+  4.1 s at 2K, 15.3 s at 8K and 63.7 s at 32K. A pass takes 73 ms at an
+  empty context and 131 ms at 262,144 tokens. HumanEval 157 of 164, GSM8K
+  293 of 300, extraction 100 of 100, the API check 9 of 9, and the boot
+  without the draft gives the same fifteen replies. BF16 key/value rows
+  decode at the FP8 rows' rate and seat 63 % of the tokens in the same
+  memory. [docs/benchmarks.md](docs/benchmarks.md) has the rows.
 
 - **`dgpp-serve` serves Amazon Ergo.** The engine had the model and no way to
   read or write its text: the server loaded the weights and stopped at the

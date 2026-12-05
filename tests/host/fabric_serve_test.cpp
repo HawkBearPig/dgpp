@@ -46,6 +46,8 @@
 #include "serve/generation_service.hpp"
 #include "serve/http_server.hpp"
 #include "serve/rank_metrics.hpp"
+#include "text/inkling_tool_grammar.hpp"
+#include "text/json_call_schema.hpp"
 
 namespace {
 
@@ -367,6 +369,7 @@ void test_settings_handshake() {
   sent.mtp_schedule_per_request = true;
   sent.mtp_schedule_best_option = true;
   sent.prefill_chunk_tokens = 2048;
+  sent.decode_attention_runs = false;
   sent.memory_headroom_gib = 0.5;
   sent.prefill_dense = "streaming";
   sent.prefill_fold_overlap = false;
@@ -411,6 +414,7 @@ void test_settings_handshake() {
     require(got.mtp_schedule_per_request, "the per-request verify depth must cross the wire");
     require(got.mtp_schedule_best_option, "the expected-gain choice of depth must cross the wire");
     require(got.prefill_chunk_tokens == 2048, "the prefill chunk must cross the wire");
+    require(!got.decode_attention_runs, "the decode attention's shared walk, turned off, must cross the wire");
     require(got.memory_headroom_gib == 0.5, "the memory plan's headroom must cross the wire");
     require(got.mtp_schedule && got.mtp_schedule_sampled_scale == 0.9,
             "the sampled requests' schedule scale travels with the settings");
@@ -984,6 +988,32 @@ void test_journal_codec() {
                 !got.submits[0].grammar.tools[1].strict &&
                 got.submits[0].grammar.tools[1].required_keys.empty(),
             "codec: strict and the required keys survive; absent ones stay absent");
+  }
+  // The formats that type a call from its schemas alone (MiniMax's recursive
+  // XML, Inkling 2's and Ergo's JSON call bodies) keep every argument's
+  // schema, a free string's and an enum's included. They ride, so a peer
+  // rank builds the grammar rank 0 built.
+  {
+    GenerationService::PassEvents ev;
+    dgpp::sched::SchedulerRequest s = submit;
+    s.grammar.mode = dgpp::text::GrammarSpec::Mode::kRequired;
+    static const std::string kWeather =
+        R"({"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"},)"
+        R"("days":{"type":"integer"},"units":{"type":"string","enum":["metric","imperial"]},"note":{}},)"
+        R"("required":["city","days"],"additionalProperties":false}})";
+    const auto def = dgpp::minijson::parse(kWeather);
+    s.grammar.tools.push_back(dgpp::text::grammar_tool_from_function(def.root, nullptr, nullptr, /*keep_schemas=*/true));
+    ev.submits.push_back(s);
+    const dgpp::serve::JournalRecord got = dgpp::serve::decode_journal_line(dgpp::serve::encode_journal_tick(ev));
+    require(got.submits.size() == 1 && got.submits[0].grammar.tools.size() == 1, "codec: the tool rides");
+    const dgpp::text::GrammarTool& tool = got.submits[0].grammar.tools[0];
+    require(tool.args.size() == 4, "codec: every argument rides when the format keeps their schemas, got " +
+                                       std::to_string(tool.args.size()));
+    require(got.submits[0].grammar == s.grammar, "codec: the kept schemas round-trip");
+    // What a peer compiles from the record: the JSON call body's schema and
+    // Inkling 2's grammar.
+    (void)dgpp::text::compile_json_call_schema({&tool}, "arguments", "tools");
+    (void)dgpp::text::InklingToolGrammar(nullptr, got.submits[0].grammar);
   }
   // The JSON grammar (M6 6h) carries its schema text; json_object is the
   // empty text and survives as such.

@@ -14,6 +14,7 @@
 #include "loaders/minijson.hpp"
 #include "text/ergo_prompt.hpp"
 #include "text/tokenizer.hpp"
+#include "text/tool_grammar.hpp"
 #include "text/tool_parser.hpp"
 
 namespace {
@@ -217,3 +218,123 @@ DGPP_TEST(ergo_reply_splits_reasoning_answer_and_calls) {
             "a second opener starts the block over");
   }
 }
+
+// Where the prefix cache cuts a prompt: at the end of each turn. The first
+// cut is the end of the system turn, which two conversations under one
+// system prompt share to the token.
+DGPP_TEST(ergo_prompt_boundaries_are_the_ends_of_turns) {
+  const Tokenizer tok = tiny();
+  const auto controls = ErgoPrompt::controls(tok);
+  const dgpp::text::ChatMarkers m = ErgoPrompt::markers(tok);
+  const int64_t open = controls.of(ErgoPrompt::Control::kOpen), close = controls.of(ErgoPrompt::Control::kClose);
+  require(m.role_markers.size() == 1 && m.role_markers[0].id == close, "the turn's closing token marks the boundaries");
+  // The service's rule: every position past the first that holds the marker.
+  const auto boundaries = [&](const std::vector<int64_t>& ids) {
+    std::vector<size_t> out;
+    for (size_t i = 1; i < ids.size(); ++i)
+      if (ids[i] == close) out.push_back(i);
+    return out;
+  };
+  const std::string tools = R"("tools":[{"type":"function","function":{"name":"cat","parameters":{"type":"object","properties":{}}}}])";
+  const std::string a_text = R"({"messages":[{"role":"system","content":"the cat is"},{"role":"user","content":"hello"}],)" + tools + "}";
+  const std::string b_text = R"({"messages":[{"role":"system","content":"the cat is"},{"role":"user","content":"world the"}],)" + tools + "}";
+  const auto a = dgpp::minijson::parse(a_text);
+  const auto b = dgpp::minijson::parse(b_text);
+  const std::vector<int64_t> ia = ErgoPrompt::encode(tok, controls, a.root), ib = ErgoPrompt::encode(tok, controls, b.root);
+  const auto ba = boundaries(ia), bb = boundaries(ib);
+  require(ba.size() == 2 && bb.size() == 2, "a system turn and a user turn: two boundaries");
+  // The opening token of the first turn follows the turn's label alone.
+  size_t first_open = 0;
+  while (first_open < ia.size() && ia[first_open] != open) ++first_open;
+  require(first_open >= 1 && first_open < ba[0] &&
+              tok.decode(std::vector<int64_t>(ia.begin(), ia.begin() + static_cast<long>(first_open)), true) == "System",
+          "the first turn's opening token sits behind its label, before any content");
+  // The head: the system turn with its tool definitions, the same ids in both.
+  require(ba[0] == bb[0] && std::vector<int64_t>(ia.begin(), ia.begin() + static_cast<long>(ba[0])) ==
+                                std::vector<int64_t>(ib.begin(), ib.begin() + static_cast<long>(bb[0])),
+          "two conversations under one system prompt share the ids up to the first boundary");
+  const std::string head = tok.decode(std::vector<int64_t>(ia.begin(), ia.begin() + static_cast<long>(ba[0])), true);
+  require(head.rfind("System", 0) == 0 && head.size() > 3 && head.compare(head.size() - 3, 3, "```") == 0,
+          "that prefix is the system turn through its tool definitions: " + head);
+  // The last boundary: the end of the last turn before the reply's opening.
+  require(ia.size() - ba[1] >= 3 && ia[ia.size() - 2] == open && ia.back() == controls.of(ErgoPrompt::Control::kThinkOpen),
+          "the generation prompt follows the last boundary");
+}
+
+// The call grammar on the tokenizer's own ids: what the template writes for
+// an assistant turn with calls is a reply the grammar takes, in the token
+// pieces the tokenizer cuts it into and with the turn's own closing token.
+DGPP_TEST(ergo_call_grammar_takes_the_templates_own_call_turn) {
+  using dgpp::text::GrammarSpec;
+  using dgpp::text::GrammarState;
+  using dgpp::text::GrammarVocab;
+  const Tokenizer tok = tiny();
+  const auto controls = ErgoPrompt::controls(tok);
+  const dgpp::text::ChatMarkers m = ErgoPrompt::markers(tok);
+  const int64_t close = controls.of(ErgoPrompt::Control::kClose);
+  require(m.turn_end.id == close, "the format states the token that closes a turn");
+  int64_t eos = -1;
+  for (const auto& added : tok.added_tokens())
+    if (added.content == "<eos>") eos = added.id;
+  require(eos >= 0, "the small tokenizer has the document's end");
+  // The end-of-sequence ids in the checkpoint's order: the document's end first.
+  const GrammarVocab vocab = GrammarVocab::from_tokenizer(tok, {eos, close}, static_cast<int>(tok.max_id() + 1),
+                                                          dgpp::text::DsmlDialect::kV41, false, &m);
+  require(vocab.call_turn_eos() == close, "a turn of calls ends with the turn's token, not the document's");
+
+  const std::string tools =
+      R"([{"type":"function","function":{"name":"cat","parameters":{"type":"object","properties":{"is":{"type":"string"},)"
+      R"("n":{"type":"integer"}},"required":["is"]}}},{"type":"function","function":{"name":"s"}}])";
+  const std::string calls =
+      R"([{"type":"function","function":{"name":"cat","arguments":{"is":"the","n":2}}},)"
+      R"({"type":"function","function":{"name":"s","arguments":"{}"}}])";
+  const auto tool_list = dgpp::minijson::parse(tools);
+  GrammarSpec spec;
+  for (const auto& tool : tool_list.root.items())
+    spec.tools.push_back(dgpp::text::grammar_tool_from_function(*tool.find("function"), nullptr, nullptr, /*keep_schemas=*/true));
+
+  struct Case {
+    const char* name;
+    bool thinking;
+    const char* reasoning;
+    const char* content;
+    GrammarSpec::Mode mode;
+  };
+  for (const Case& c : {Case{"required, thinking on", true, "the cat", "", GrammarSpec::Mode::kRequired},
+                        Case{"required, thinking off", false, "", "", GrammarSpec::Mode::kRequired},
+                        Case{"auto, text before the calls", true, "the cat", "hello world", GrammarSpec::Mode::kAuto}}) {
+    const std::string head = std::string(R"({"messages":[{"role":"user","content":"hi"})");
+    const std::string tail = std::string(R"(],"tools":)") + tools + (c.thinking ? "" : R"(,"enable_thinking":false)") + "}";
+    const std::string turn = std::string(R"(,{"role":"assistant","reasoning_content":")") + c.reasoning + R"(","content":")" +
+                             c.content + R"(","tool_calls":)" + calls + "}";
+    // The parsed trees view these strings.
+    const std::string before_text = head + tail, after_text = head + turn + tail;
+    const auto before = dgpp::minijson::parse(before_text);
+    const auto after = dgpp::minijson::parse(after_text);
+    const std::vector<int64_t> prompt = ErgoPrompt::encode(tok, controls, before.root);
+    const std::vector<int64_t> all = ErgoPrompt::encode(tok, controls, after.root);
+    size_t same = 0;
+    while (same < prompt.size() && same < all.size() && prompt[same] == all[same]) ++same;
+    require(all.size() > prompt.size() && same == prompt.size(),
+            std::string(c.name) + ": the prompt is the head of the conversation that holds its reply");
+    std::vector<int64_t> reply;
+    for (size_t i = prompt.size(); i < all.size(); ++i) {
+      reply.push_back(all[i]);
+      if (all[i] == close) break;
+    }
+    require(reply.back() == close, std::string(c.name) + ": the reply ends with the turn's token");
+    spec.mode = c.mode;
+    GrammarState state(&vocab, spec, m.prompt_opens_thinking(prompt));
+    for (size_t i = 0; i < reply.size(); ++i) {
+      require(state.allows(reply[i]), std::string(c.name) + ": the grammar refuses the template's id at " + std::to_string(i) +
+                                          " of " + std::to_string(reply.size()) + " in " + state.state_name());
+      state.advance(reply[i]);
+    }
+    require(std::string(state.state_name()) == "done", std::string(c.name) + ": the turn is complete");
+    if (c.mode == GrammarSpec::Mode::kRequired) {
+      GrammarState fresh(&vocab, spec, m.prompt_opens_thinking(prompt));
+      require(!fresh.allows(close) && !fresh.allows(eos), std::string(c.name) + ": the turn cannot end before its call");
+    }
+  }
+}
+

@@ -299,6 +299,20 @@ inline int scheduled_graph_variants(int slots, int depth, int max_rows, int opti
   return variants + shared;
 }
 
+// The variants the same warm-up records for steps that also prefill (the
+// graph engine's mixed variants: the pick and draft tail of a verify that
+// ran beside a prefill group): two for each batch family at every depth
+// option. They hold far less than a whole pass, so the memory plan sizes
+// them apart.
+inline int scheduled_mixed_graph_variants(int slots, int depth, int max_rows, int options) {
+  const int rows_per_request = 1 + depth;
+  const int batch_slots = std::min(slots, max_rows / std::max(1, rows_per_request));
+  int families = batch_slots >= 2 ? 1 : 0;
+  for (const int k : {2, 3, 4, 6, 8, 12})
+    if (batch_slots >= 2 && k < batch_slots) ++families;
+  return 2 * families * std::max(1, options);
+}
+
 // The depth options a scheduled step chooses among, in the order the engine
 // indexes them: [narrow] [refill] policy options.
 //

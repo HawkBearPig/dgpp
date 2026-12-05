@@ -228,7 +228,14 @@ class DFlash2Drafter {
                            std::vector<std::pair<std::string, size_t>>* out,
                            size_t native_weight_bytes = 0, bool native_activations = false);
 
+  // engine.decode_attention_runs: a causal block's rows walk their keys
+  // together (the DSpark draft's layers). Off: the block attention's own
+  // walk.
+  static void set_causal_runs(bool on) { causal_runs_ = on; }
+  static bool causal_runs() { return causal_runs_; }
+
  private:
+  inline static bool causal_runs_ = true;
   // The block forward's layers over `slots` stacked [bonus, mask x D]
   // blocks (row-wise ops over every row at once; each slot's K/V appends
   // and attention at its row offset against its own block table).

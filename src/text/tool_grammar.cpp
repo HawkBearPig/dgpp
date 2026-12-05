@@ -8,6 +8,7 @@
 
 #include "loaders/minijson.hpp"
 #include "text/inkling_tool_grammar.hpp"
+#include "text/json_call_schema.hpp"
 #include "text/minimax_tool_grammar.hpp"
 #include "text/tokenizer.hpp"
 
@@ -75,8 +76,12 @@ GrammarVocab GrammarVocab::from_tokenizer(const Tokenizer& tok,
           if (e == added.id) call_eos = e;
   }
   // A family whose markers are not found by their text (Ergo's control
-  // tokens) states them, as its frontend does.
+  // tokens) states them, as its frontend does. Its own turn-closing token
+  // ends a turn of calls when it is an EOS id of this checkpoint.
   ChatMarkers markers = declared != nullptr ? *declared : ChatMarkers::from_tokenizer(tok);
+  if (markers.turn_end.available())
+    for (const int64_t e : eos_ids)
+      if (e == markers.turn_end.id) call_eos = e;
   markers.dsml_dialect = dsml_dialect;
   markers.model_opens_thinking = model_opens_thinking;
   return GrammarVocab(std::move(texts), std::move(markers), eos_ids, vocab_size, call_eos);
@@ -169,7 +174,7 @@ minijson::Value argument_schema(const minijson::Value& params, const std::string
 
 GrammarTool grammar_tool_from_function(const minijson::Value& def,
                                        std::vector<std::string>* warnings,
-                                      std::vector<std::string>* notes, bool recursive_xml) {
+                                      std::vector<std::string>* notes, bool keep_schemas) {
   GrammarTool tool;
   if (const minijson::Value* name = def.find("name"))
     tool.name = std::string(name->as_string());
@@ -222,9 +227,10 @@ GrammarTool grammar_tool_from_function(const minijson::Value& def,
     arg.key = pm.key;
     const minijson::Value& prop = pm.value;
     const auto contextual = argument_schema(*params, pm.key);
-    // Recursive XML cannot recover types from JSON spelling. Keep the full
-    // schema even for raw strings/enums; it rides the existing schema field.
-    if (recursive_xml) arg.schema = json_text_of(contextual);
+    // Recursive XML cannot recover types from JSON spelling, and a JSON call
+    // body is typed by the schemas alone. Keep the full schema even for raw
+    // strings/enums; it rides the existing schema field.
+    if (keep_schemas) arg.schema = json_text_of(contextual);
     const std::string path = "parameters.properties." + pm.key;
     if (!prop.is_object()) {
       if (strict) throw std::invalid_argument(path + ": must be a schema object");
@@ -349,6 +355,17 @@ GrammarState::GrammarState(const GrammarVocab* vocab, GrammarSpec spec,
        spec_.mode == GrammarSpec::Mode::kNamed) &&
       spec_.tools.empty())
     throw std::invalid_argument("GrammarState: a required call needs tools");
+  if (json_calls()) {
+    // The call body's schema over the tools this mode may call, compiled
+    // once per request. The body is typed by it alone.
+    std::vector<const GrammarTool*> callable;
+    if (spec_.mode != GrammarSpec::Mode::kForbidCalls)
+      for (const GrammarTool& t : spec_.tools)
+        if (spec_.mode != GrammarSpec::Mode::kNamed || t.name == spec_.named) callable.push_back(&t);
+    if (!callable.empty()) call_schema_ = compile_json_call_schema(callable, "arguments", "GrammarState: tools");
+    state_ = prompt_opens_thinking && vocab_->markers().think_close.available() ? State::kThink : State::kTop;
+    return;
+  }
   // The typed arguments' schemas, compiled once per request.
   arg_schemas_.resize(spec_.tools.size());
   for (size_t t = 0; t < spec_.tools.size(); ++t) {
@@ -413,6 +430,7 @@ const char* GrammarState::state_name() const {
     case State::kQFreeKey: return "q-free-key";
     case State::kQValue: return "q-value";
     case State::kQClose: return "q-close";
+    case State::kJCall: return "j-call";
   }
   return "?";
 }
@@ -648,6 +666,10 @@ bool GrammarState::dsml() const {
   return vocab_ != nullptr && vocab_->markers().tool_format() == ToolFormat::kDsml;
 }
 
+bool GrammarState::json_calls() const {
+  return vocab_ != nullptr && vocab_->markers().tool_format() == ToolFormat::kJsonCall;
+}
+
 std::vector<int64_t> GrammarState::literal_ids(const std::string& target,
                                                const std::string& emitted) const {
   TextMatch m;
@@ -872,6 +894,13 @@ void GrammarState::enter(State s) {
     }
   } else if (s == State::kTop) {
     tool_ = -1;
+  } else if (s == State::kJCall) {
+    // A mode that opens a call with no tool to name (a spec built without
+    // tools) takes any JSON object.
+    tool_ = -1;
+    value_json_ = JsonMachine(call_schema_ ? call_schema_ : std::make_shared<const JsonSchema>(json_object_schema()),
+                              &vocab_->json_tables());
+    call_started_ = false;
   }
 }
 
@@ -1020,8 +1049,9 @@ void GrammarState::mask(TokenMask* out) const {
           if (calls_remaining()) add(m.tool_call_open.id);
         }
         // DSML opens with ordinary text ending in '<', then its tag
-        // token. Qwen permits a newline between consecutive calls.
-        if (dsml() || calls_ > 0) {
+        // token. Qwen permits a newline between consecutive calls. The JSON
+        // call format writes its call blocks back to back.
+        if (dsml() || (calls_ > 0 && !json_calls())) {
           for (const unsigned char first : {'<', ' ', '\n', '\r', '\t'})
             for (const int32_t id : vocab_->ids_starting_with(first)) {
               const std::string& text = vocab_->text(id);
@@ -1147,6 +1177,29 @@ void GrammarState::mask(TokenMask* out) const {
     }
     case State::kQClose:
       list_mask(out, {m.tool_call_close.id});
+      return;
+    case State::kJCall:
+      // The closing token alone once the object has closed: JSON admits
+      // whitespace after a value, and the format writes none.
+      if (value_json_.done()) {
+        list_mask(out, {m.tool_call_close.id});
+        return;
+      }
+      json_mask(value_json_, /*closer=*/-2, out);
+      // The body starts at its brace: a model steered away from its first
+      // choice would otherwise spend ids on the whitespace JSON admits there.
+      if (!call_started_) {
+        for (const unsigned char ws : {' ', '\t', '\n', '\r'})
+          for (const int32_t id : vocab_->ids_starting_with(ws)) {
+            uint32_t& w = out->words[static_cast<size_t>(id >> 5)];
+            const uint32_t bit = 1u << (id & 31);
+            if (w & bit) {
+              w &= ~bit;
+              --out->allowed;
+            }
+          }
+      }
+      if (out->allowed == 0) throw std::logic_error("GrammarState: a JSON call position with no allowed id");
       return;
     case State::kDCalls:
     case State::kDInvoke:
@@ -1275,6 +1328,14 @@ bool GrammarState::allows(int64_t id) const {
            json_allows(json_, -1, id);
   }
   if (state_ == State::kJsonBody) return json_allows(json_, -1, id);
+  if (state_ == State::kJCall) {
+    if (value_json_.done()) return id == vocab_->markers().tool_call_close.id;
+    if (!call_started_) {
+      const std::string& text = vocab_->text(id);
+      if (!text.empty() && JsonLexer::is_ws(static_cast<uint8_t>(text[0]))) return false;
+    }
+    return json_allows(value_json_, /*closer=*/-2, id);
+  }
   if (state_ == State::kValue) {
     const GrammarArg* a = current_arg();
     if (a != nullptr && a->kind == GrammarArg::Kind::kJson)
@@ -1402,7 +1463,7 @@ void GrammarState::advance(int64_t id) {
         return;
       }
       if (id == m.tool_call_open.id) {
-        enter(qwen() ? State::kQName : State::kName);
+        enter(json_calls() ? State::kJCall : qwen() ? State::kQName : State::kName);
       } else if (vocab_->is_eos(id)) {
         state_ = State::kDone;
       }
@@ -1587,6 +1648,18 @@ void GrammarState::advance(int64_t id) {
     }
     case State::kQClose:
       after_call();
+      return;
+    case State::kJCall:
+      if (id == m.tool_call_close.id) {
+        after_call();
+        return;
+      }
+      call_started_ = true;
+      for (const char c : vocab_->text(id))
+        if (!value_json_.feed(static_cast<uint8_t>(c))) {
+          dead_ = true;
+          return;
+        }
       return;
     case State::kName:
       if (id == m.arg_key_open.id || id == m.tool_call_close.id) {

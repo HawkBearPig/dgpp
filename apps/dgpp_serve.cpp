@@ -333,6 +333,14 @@ struct ServeFamily {
                                 " family's prefill chunk is fixed at " + std::to_string(prefill_chunk_tokens()) +
                                 " tokens (leave the key out)");
   }
+  // engine.decode_attention_runs, before the model: a request's decode rows
+  // walk its keys together. A family without that form refuses the key's
+  // false, since its rows already walk alone.
+  virtual void set_decode_attention_runs(bool on) {
+    if (!on)
+      throw std::invalid_argument(std::string("engine.decode_attention_runs false: the ") + name() +
+                                  " family's decode rows have no shared walk to turn off (leave the key out)");
+  }
   // Empty when a pool of `pool_tokens` fits the family's id spaces.
   virtual std::string pool_check(int64_t pool_tokens) const = 0;
   virtual const char* kv_format_name() const = 0;
@@ -373,6 +381,9 @@ struct ServeFamily {
   // The same for a per-request variant (engine.mtp_schedule_per_request: a
   // batch's graph for one total of verify rows), where it differs.
   virtual size_t graph_shared_rows_variant_bytes(bool draft) const { return graph_variant_bytes(draft); }
+  // The same for a variant of a step that also prefills, which is the pick
+  // and draft tail alone (scheduled_mixed_graph_variants of them).
+  virtual size_t graph_mixed_variant_bytes(bool /*draft*/) const { return 0; }
   // The bus's latency slot: the family's widest recorded decode fold
   // (`decode_rows` bf16 rows of its boundary width).
   virtual size_t lat_slot_bytes(int decode_rows) const = 0;
@@ -1228,12 +1239,19 @@ struct ErgoFamily final : ServeFamily {
   size_t graph_shared_rows_variant_bytes(bool draft) const override {
     return draft ? size_t{55} << 19 : size_t{11} << 20;
   }
+  // The tail of a verify that ran beside a prefill: the 24 of a four-slot
+  // schedule took 46.7 to 47.9 MiB on the four ranks.
+  size_t graph_mixed_variant_bytes(bool /*draft*/) const override { return size_t{1} << 21; }
   int64_t vocab_size() const override { return cfg.vocab_size; }
   const std::vector<int64_t>& eos_token_ids() const override { return cfg.eos_token_ids; }
   int64_t position_limit() const override { return cfg.max_position_embeddings; }
   int64_t block_tokens() const override { return dgpp::ErgoModel::kv_block_tokens_static(); }
   int prefill_chunk_tokens() const override { return dgpp::ErgoModel::prefill_chunk_tokens(); }
   void set_prefill_chunk_tokens(int tokens) override { dgpp::ErgoModel::set_prefill_chunk_tokens(tokens); }
+  void set_decode_attention_runs(bool on) override {
+    dgpp::ErgoAttentionLayer::set_decode_runs(on);
+    dgpp::DFlash2Drafter::set_causal_runs(on);
+  }
   std::string pool_check(int64_t) const override { return ""; }
   const char* kv_format_name() const override { return dgpp::latent_format_name(kv_format); }
   int decode_rows_cap() const override { return dgpp::ErgoModel::decode_rows_cap(); }
@@ -2280,6 +2298,7 @@ int main(int argc, char** argv) {
   int prefill_budget_tokens = -1;
   int prefill_idle_budget_tokens = 0;
   int prefill_chunk_tokens = 0;  // engine.prefill_chunk_tokens: the most prompt tokens one forward takes; 0: the family's own
+  bool decode_attention_runs = true;  // engine.decode_attention_runs: a request's decode rows walk its keys together
   int decode_gap_target_ms = dgpp::sched::kDefaultDecodeGapTargetMs;
   int first_token_target_ms = dgpp::sched::kDefaultFirstTokenTargetMs;
   dgpp::sched::PrefillLatencyTuning prefill_latency;
@@ -2509,6 +2528,7 @@ int main(int argc, char** argv) {
     prefill_budget_tokens = e.prefill_budget_tokens;
     prefill_idle_budget_tokens = e.prefill_idle_budget_tokens;
     prefill_chunk_tokens = e.prefill_chunk_tokens;
+    decode_attention_runs = e.decode_attention_runs;
     decode_gap_target_ms = e.decode_gap_target_ms;
     first_token_target_ms = e.first_token_target_ms;
     prefill_latency = e.prefill_latency;
@@ -2687,6 +2707,7 @@ int main(int argc, char** argv) {
     else if (a == "--prefill-budget-tokens") prefill_budget_tokens = std::stoi(next());
     else if (a == "--prefill-idle-budget-tokens") prefill_idle_budget_tokens = std::stoi(next());
     else if (a == "--prefill-chunk-tokens") prefill_chunk_tokens = std::stoi(next());
+    else if (a == "--no-decode-attention-runs") decode_attention_runs = false;
     else if (a == "--decode-gap-target-ms" || a == "--first-token-target-ms") {
       const std::string value = next();
       int& target = a == "--decode-gap-target-ms" ? decode_gap_target_ms : first_token_target_ms;
@@ -3101,6 +3122,7 @@ int main(int argc, char** argv) {
         ws.prefill_budget_tokens = prefill_budget_tokens;
         ws.prefill_idle_budget_tokens = prefill_idle_budget_tokens;
         ws.prefill_chunk_tokens = prefill_chunk_tokens;
+        ws.decode_attention_runs = decode_attention_runs;
         ws.decode_gap_target_ms = decode_gap_target_ms;
         ws.first_token_target_ms = first_token_target_ms;
         ws.prefill_latency = prefill_latency;
@@ -3235,6 +3257,7 @@ int main(int argc, char** argv) {
         prefill_budget_tokens = ws.prefill_budget_tokens;
         prefill_idle_budget_tokens = ws.prefill_idle_budget_tokens;
         prefill_chunk_tokens = ws.prefill_chunk_tokens;
+        decode_attention_runs = ws.decode_attention_runs;
         decode_gap_target_ms = ws.decode_gap_target_ms;
         first_token_target_ms = ws.first_token_target_ms;
         prefill_latency = ws.prefill_latency;
@@ -3740,6 +3763,10 @@ int main(int argc, char** argv) {
       DGPP_LOG_INFO("rank {}: a prefill forward takes up to {} tokens (engine.prefill_chunk_tokens)", rank,
                     family->prefill_chunk_tokens());
     }
+    if (!decode_attention_runs) {
+      family->set_decode_attention_runs(false);
+      DGPP_LOG_INFO("rank {}: every decode row walks its keys alone (engine.decode_attention_runs false)", rank);
+    }
     if (runtime_adapters) {
       const auto* glm = dynamic_cast<GlmDsaFamily*>(family.get());
       if (!glm) throw std::runtime_error("runtime adapter requires GLM DSA");
@@ -4178,10 +4205,13 @@ int main(int argc, char** argv) {
       int shared_rows = 0;
       const int variants = dgpp::scheduled_graph_variants(max_concurrency, depth, decode_rows, options,
                                                           mtp_schedule && mtp_schedule_per_request, &shared_rows);
+      const int mixed = dgpp::scheduled_mixed_graph_variants(max_concurrency, depth, decode_rows, options);
       graph_bytes = static_cast<size_t>(variants - shared_rows) * family->graph_variant_bytes(!dflash_dir.empty()) +
-                    static_cast<size_t>(shared_rows) * family->graph_shared_rows_variant_bytes(!dflash_dir.empty());
-      DGPP_LOG_INFO("rank {}: the decode graphs in the memory plan's engine item: {} variants, {}", rank, variants,
-                    gib(static_cast<double>(graph_bytes)));
+                    static_cast<size_t>(shared_rows) * family->graph_shared_rows_variant_bytes(!dflash_dir.empty()) +
+                    static_cast<size_t>(mixed) * family->graph_mixed_variant_bytes(!dflash_dir.empty());
+      DGPP_LOG_INFO("rank {}: the decode graphs in the memory plan's engine item: {} variants and {} for steps that "
+                    "also prefill, {}",
+                    rank, variants, mixed, gib(static_cast<double>(graph_bytes)));
     }
     const size_t engine_bytes =
         static_cast<size_t>(max_concurrency) * static_cast<size_t>(family->vocab_size()) * 8 +

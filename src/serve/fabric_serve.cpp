@@ -302,15 +302,21 @@ std::string encode_journal_tick(const GenerationService::PassEvents& events) {
             }
             out.push_back(']');
           }
-          // The typed arguments (M6 6i): only the constrained ones ride.
+          // The typed arguments (M6 6i): the constrained ones ride, and so
+          // does every argument that keeps its schema. The formats that type
+          // a call from the schemas alone (recursive XML, a JSON call body)
+          // keep a free string's and an enum's too, and a peer rank builds
+          // its grammar from them as rank 0 does.
+          const auto rides = [](const dgpp::text::GrammarArg& a) {
+            return a.kind != dgpp::text::GrammarArg::Kind::kFree || !a.schema.empty();
+          };
           bool any_typed = false;
-          for (const auto& a : gr.tools[t].args)
-            any_typed = any_typed || a.kind != dgpp::text::GrammarArg::Kind::kFree;
+          for (const auto& a : gr.tools[t].args) any_typed = any_typed || rides(a);
           if (any_typed) {
             out += ",\"a\":[";
             bool first = true;
             for (const auto& a : gr.tools[t].args) {
-              if (a.kind == dgpp::text::GrammarArg::Kind::kFree) continue;
+              if (!rides(a)) continue;
               if (!first) out.push_back(',');
               first = false;
               out += "{\"k\":";
@@ -319,12 +325,20 @@ std::string encode_journal_tick(const GenerationService::PassEvents& events) {
                 out += ",\"j\":";
                 append_json_string(&out, a.schema);
               } else {
-                out += ",\"t\":[";
-                for (size_t i = 0; i < a.texts.size(); ++i) {
-                  if (i != 0) out.push_back(',');
-                  append_json_string(&out, a.texts[i]);
+                if (a.kind == dgpp::text::GrammarArg::Kind::kText) {
+                  out += ",\"t\":[";
+                  for (size_t i = 0; i < a.texts.size(); ++i) {
+                    if (i != 0) out.push_back(',');
+                    append_json_string(&out, a.texts[i]);
+                  }
+                  out.push_back(']');
                 }
-                out.push_back(']');
+                // The kept schema of an argument the grammar does not run
+                // under the JSON machine by itself.
+                if (!a.schema.empty()) {
+                  out += ",\"x\":";
+                  append_json_string(&out, a.schema);
+                }
               }
               out.push_back('}');
             }
@@ -483,6 +497,7 @@ std::string encode_journal_settings(const WorldSettings& s) {
   if (s.prefill_budget_tokens != 0) out += ",\"pfbudget\":" + std::to_string(s.prefill_budget_tokens);
   if (s.prefill_idle_budget_tokens > 0) out += ",\"pfidle\":" + std::to_string(s.prefill_idle_budget_tokens);
   if (s.prefill_chunk_tokens > 0) out += ",\"pfchunk\":" + std::to_string(s.prefill_chunk_tokens);
+  if (!s.decode_attention_runs) out += ",\"attnruns\":0";
   if (s.decode_gap_target_ms > 0) out += ",\"gapms\":" + std::to_string(s.decode_gap_target_ms);
   if (s.first_token_target_ms > 0) out += ",\"ttftms\":" + std::to_string(s.first_token_target_ms);
   append_latency_tuning(out, s.prefill_latency);
@@ -789,6 +804,12 @@ JournalRecord decode_journal_line(std::string_view line) {
       s.prefill_chunk_tokens = static_cast<int>(chunk->as_int());
     } else {
       s.prefill_chunk_tokens = 0;
+    }
+    if (const auto* runs = v.find("attnruns")) {
+      if (!runs->is_number()) throw std::runtime_error("journal: settings record with a bad decode attention switch");
+      s.decode_attention_runs = runs->as_int() != 0;
+    } else {
+      s.decode_attention_runs = true;
     }
     if (const auto* early = v.find("pfearly")) {
       if (!early->is_number() || (early->as_double() != -1 && early->as_double() != 0 && early->as_double() != 1))
@@ -1369,13 +1390,23 @@ JournalRecord decode_journal_line(std::string_view line) {
                 arg.kind = dgpp::text::GrammarArg::Kind::kJson;
                 arg.schema = std::string(j->as_string());
               } else {
-                const dgpp::minijson::Value& texts = field(a, "t", "grammar argument");
-                if (!texts.is_array())
-                  throw std::runtime_error("journal: submit '" + r.id +
-                                           "' has non-array argument texts");
-                arg.kind = dgpp::text::GrammarArg::Kind::kText;
-                for (const dgpp::minijson::Value& x : texts.items())
-                  arg.texts.emplace_back(x.as_string());
+                // An enum's texts, a kept schema, or both. One of them is there.
+                const dgpp::minijson::Value* kept = a.find("x");
+                if (kept == nullptr || a.find("t") != nullptr) {
+                  const dgpp::minijson::Value& texts = field(a, "t", "grammar argument");
+                  if (!texts.is_array())
+                    throw std::runtime_error("journal: submit '" + r.id +
+                                             "' has non-array argument texts");
+                  arg.kind = dgpp::text::GrammarArg::Kind::kText;
+                  for (const dgpp::minijson::Value& x : texts.items())
+                    arg.texts.emplace_back(x.as_string());
+                }
+                if (kept != nullptr) {
+                  if (!kept->is_string())
+                    throw std::runtime_error("journal: submit '" + r.id +
+                                             "' has a non-string kept argument schema");
+                  arg.schema = std::string(kept->as_string());
+                }
               }
               tool.args.push_back(std::move(arg));
             }

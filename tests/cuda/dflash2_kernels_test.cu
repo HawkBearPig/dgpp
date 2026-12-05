@@ -19,6 +19,7 @@
 #include "common/test.hpp"
 #include "kda_test_helpers.hpp"
 #include "kernels/dflash2.hpp"
+#include "kernels/sink_attn.hpp"
 #include "kernels/pick.hpp"
 
 using namespace dgpp::kda_test;
@@ -892,6 +893,114 @@ DGPP_TEST(dflash_block_attention_shared_rows_equal_the_per_row_walk) {
     const bool any = std::any_of(pos.begin(), pos.end(), [](int64_t x) { return x >= 0; });
     require(!any || moved > got.size() / 4, std::string(c.name) + ": the attention produced nothing");
   }
+}
+
+// A causal block's rows are a decoder's rows: row r reads its window's keys
+// up to itself, the block's own rows among them once they are appended. The
+// decode attention's runs (sink_attn_partial_rows with union_runs, merged
+// by sink_attn_combine) take a DSpark draft's block through its keys on the
+// tensor cores, and the outputs are the block attention's to the rounding
+// of the probabilities against other running maxima: inside the window,
+// past it, with range counts that differ by row, with padding rows, with
+// no context and with a few keys.
+DGPP_TEST(dflash_causal_block_attention_is_the_decode_attention_over_its_rows) {
+  cudaStream_t s = test_stream();
+  struct Case {
+    const char* name;
+    int block_rows, heads, kv;
+    int64_t window, p0;
+    int pad;
+  };
+  const std::vector<Case> cases = {
+      {"a DSpark block inside its window", 7, 16, 2, 32768, 5003, 0},  {"past the window", 7, 16, 2, 1000, 5003, 0},
+      {"range counts that differ by row", 7, 16, 2, 1026, 5003, 0},    {"padding rows", 7, 16, 2, 32768, 1500, 3},
+      {"no context", 7, 16, 2, 32768, 0, 0},                           {"five context keys", 7, 16, 2, 32768, 5, 0},
+      {"one query head a kv head", 7, 2, 2, 32768, 3000, 0},           {"eight rows", 8, 16, 2, 4096, 4500, 0},
+  };
+  constexpr int dim = 128, block_tokens = 128, table_blocks = 44;
+  const int64_t slots = static_cast<int64_t>(table_blocks) * block_tokens;
+  std::vector<int32_t> table(table_blocks);
+  for (int b = 0; b < table_blocks; ++b) table[b] = (b * 17 + 5) % table_blocks;
+  DevBuf dt(table.size() * 4);
+  dt.upload(table.data(), table.size() * 4);
+  int seed = 9300;
+  long outputs = 0, same = 0;
+  double worst = 0;
+  for (const Case& c : cases) {
+    const int rows = c.block_rows;
+    const auto q = random_bf16_normal(seed++, static_cast<int64_t>(rows) * c.heads * dim, 1.f);
+    const auto k = random_bf16_normal(seed++, slots * c.kv * dim, 1.f);
+    const auto v = random_bf16_normal(seed++, slots * c.kv * dim, 1.f);
+    std::vector<int64_t> pos(rows);
+    for (int r = 0; r < rows; ++r) pos[r] = r >= rows - c.pad ? -1 : c.p0 + r;
+    const std::vector<int32_t> req(rows, 0);
+    const int ns = dgpp::sink_attn_rows_splits(c.kv, dgpp::dflash2_block_attn_splits());
+    const size_t part_bytes = dgpp::dflash2_block_attn_partials_bytes(rows, c.heads);
+    const size_t heads = static_cast<size_t>(rows) * ns * c.heads;
+    require(heads * 130 * 4 <= part_bytes, "the runs' partials fit the block attention's workspace");
+    DevBuf dq(q.size() * 2), dk(k.size() * 2), dv(v.size() * 2), dp(rows * 8), dr(rows * 4);
+    DevBuf out(q.size() * 2), ref(q.size() * 2), parts(part_bytes), ref_parts(part_bytes);
+    dq.upload(q.data(), q.size() * 2);
+    dk.upload(k.data(), k.size() * 2);
+    dv.upload(v.data(), v.size() * 2);
+    dp.upload(pos.data(), rows * 8);
+    dr.upload(req.data(), rows * 4);
+    const float scale = 1.f / std::sqrt(float(dim));
+    dgpp::dflash2_block_attn_split(cb16(dq), c.heads * dim, cb16(dk), cb16(dv), ci32(dt), block_tokens, table_blocks,
+                                   c.block_rows, c.window, ci64(dp), rows, c.heads, c.kv, dim, scale, f32(ref_parts),
+                                   b16(ref), s, /*fp32_p=*/false, /*block_window=*/false, /*block_causal=*/true);
+    dgpp::SinkAttnRowsArgs a;
+    a.q = cb16(dq);
+    a.q_stride = c.heads * dim;
+    a.k_cache = cb16(dk);
+    a.v_cache = cb16(dv);
+    a.union_runs = true;
+    a.req_ids = ci32(dr);
+    a.pos = ci64(dp);
+    a.rows = rows;
+    a.n_split = ns;
+    a.local_heads = c.heads;
+    a.kv_heads = c.kv;
+    a.block_tokens = block_tokens;
+    a.block_tables = ci32(dt);
+    a.blocks_per_request = table_blocks;
+    a.window = static_cast<int>(c.window);
+    a.scale = scale;
+    a.m_ws = f32(parts);
+    a.l_ws = f32(parts) + heads;
+    a.c_ws = f32(parts) + 2 * heads;
+    dgpp::sink_attn_partial_rows(dim, a, s);
+    dgpp::sink_attn_combine(a.m_ws, a.l_ws, a.c_ws, rows, ns, c.heads, b16(out), s);
+    DGPP_CUDA_OK(cudaStreamSynchronize(s));
+    std::vector<uint16_t> got(q.size()), want(q.size());
+    out.download(got.data(), got.size() * 2);
+    ref.download(want.data(), want.size() * 2);
+    const size_t ow = static_cast<size_t>(c.heads) * dim;
+    std::vector<float> gf(got.size()), wf(got.size());
+    double rms = 0;
+    for (size_t i = 0; i < got.size(); ++i) {
+      gf[i] = bf16_bits_to_float(got[i]);
+      wf[i] = bf16_bits_to_float(want[i]);
+      rms += static_cast<double>(wf[i]) * wf[i];
+      same += got[i] == want[i];
+    }
+    rms = std::sqrt(rms / static_cast<double>(got.size()));
+    for (int r = 0; r < rows; ++r) {
+      if (pos[r] < 0) {
+        for (size_t i = 0; i < ow; ++i)
+          require(got[r * ow + i] == 0 && want[r * ow + i] == 0, std::string(c.name) + ": a padding row's output is zero");
+        continue;
+      }
+      const Stats st = compare_abs_rel(gf.data() + r * ow, wf.data() + r * ow, static_cast<long>(ow), 2 * std::pow(2.0, -7.0),
+                                       0.005 * rms);
+      worst = std::max(worst, st.l2_rel);
+      require_bf16(std::string(c.name) + ", row " + std::to_string(r), st, 1e-2, 0.05);
+    }
+    outputs += static_cast<long>(got.size());
+  }
+  std::printf("[ .. ] a causal block through the decode attention's runs: %ld outputs, %.2f %% the block attention's bits, worst "
+              "row l2_rel %.3g\n",
+              outputs, 100.0 * static_cast<double>(same) / static_cast<double>(outputs), worst);
 }
 
 DGPP_TEST(dflash_block_attention_skips_context_ceiling_padding) {

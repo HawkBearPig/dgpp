@@ -50,6 +50,17 @@
 // free-text values stay the parser's schema typing and the client's
 // validation. MiMo compact calls also retain required keys for non-strict
 // schemas, avoiding empty calls from its unconstrained XML dialect.
+//
+// THE JSON CALL FORMAT (ChatMarkers::json_calls, Amazon Ergo). A call is one
+// JSON object between the two call tokens,
+//   call     := <open> {"name": NAME, "arguments": {...}} <close>
+// and the turn has the same shape: reasoning, then free text and calls as
+// the mode allows, then the turn's end. The body runs under the JSON schema
+// machine with a schema built from the callable tools
+// (text/json_call_schema.hpp): the name is one of theirs and the arguments
+// follow that tool's parameters, with the declared keys, every required key
+// and typed values, strict or not. The body starts at its brace and the
+// closing token follows its last brace, with no whitespace outside.
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -79,7 +90,7 @@ struct GrammarArg {
   enum class Kind : int { kFree = 0, kJson, kText };
   std::string key;
   Kind kind = Kind::kFree;
-  std::string schema;              // kJson, or every kind for recursive XML: full schema JSON
+  std::string schema;              // kJson, or every kind where the format keeps the schemas: full schema JSON
   std::vector<std::string> texts;  // kText: the exact values allowed
   bool operator==(const GrammarArg& o) const {
     return key == o.key && kind == o.kind && schema == o.schema && texts == o.texts;
@@ -113,12 +124,14 @@ struct GrammarTool {
 // a value (minimum, maxLength, pattern, format, ...) — each is a line in
 // `notes`, "not enforced" — and only a schema outside the subset in shape
 // ($ref, oneOf, ...) leaves the value free, with a line in `warnings`.
-// Either vector may be null. recursive_xml retains every property's schema
-// because recursive XML has no JSON spelling from which to recover types.
+// Either vector may be null. keep_schemas retains every property's schema,
+// for the formats that type a call from the schemas alone: recursive XML has
+// no JSON spelling from which to recover types, and a JSON call body runs
+// under the whole schema.
 GrammarTool grammar_tool_from_function(const minijson::Value& def,
                                        std::vector<std::string>* warnings,
                                        std::vector<std::string>* notes = nullptr,
-                                       bool recursive_xml = false);
+                                       bool keep_schemas = false);
 
 // The request's constraint — what rides the journal (fabric_serve.cpp) and
 // reaches every rank's engine through SchedulerEngine::configure_constraint.
@@ -316,6 +329,9 @@ class GrammarState {
     kDFlag,           // "true\">" | "false\">" (the value's kind decides)
     kDValue,          // the typed value, then "</" TAG " parameter>\n"
     kDInvokeOrClose,  // another invoke | "</" TAG " calls>"
+    // The JSON call format: the block's body, one JSON object under the
+    // callable tools' schema, then the closing token.
+    kJCall,
   };
   // The automaton over token texts: the targets still consistent with the
   // bytes emitted so far, and those bytes.
@@ -357,6 +373,7 @@ class GrammarState {
   void compact_xml_mask(TokenMask* out) const;
   bool qwen() const;
   bool dsml() const;
+  bool json_calls() const;
   // The ids that continue `target` from `emitted`.
   std::vector<int64_t> literal_ids(const std::string& target, const std::string& emitted) const;
   void list_mask(TokenMask* out, const std::vector<int64_t>& ids) const;
@@ -384,7 +401,11 @@ class GrammarState {
   std::vector<std::string> used_keys_;  // the open call's keys so far
   int arg_ = -1;           // the open argument (index into the tool's args)
   JsonMachine json_;       // kJson: the body's machine (inactive otherwise)
-  JsonMachine value_json_; // a kJson argument's machine
+  JsonMachine value_json_; // a kJson argument's machine, or a JSON call's body (kJCall)
+  bool call_started_ = false;  // kJCall: the body has taken an id
+  // The JSON call format: the schema of a call's body over the tools this
+  // mode may call (null when it may call none).
+  std::shared_ptr<const JsonSchema> call_schema_;
   // Immutable when shared by speculative copies; advance detaches its cursor.
   std::shared_ptr<MiniMaxToolGrammar> minimax_;
   // Inkling 2's typed blocks: the whole grammar, every mode (text/

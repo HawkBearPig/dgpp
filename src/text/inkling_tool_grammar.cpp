@@ -5,86 +5,11 @@
 #include <utility>
 
 #include "loaders/minijson.hpp"
-#include "text/chat_template.hpp"
+#include "text/json_call_schema.hpp"
 #include "text/tool_grammar.hpp"
 
 namespace dgpp::text {
 namespace {
-
-std::string quoted(const std::string& text) { return Value::string_value(text).to_json(false); }
-
-// The request's tools reach the grammar as GrammarTool records whose
-// arguments each carry a self-contained schema: the tool's whole parameters
-// object under "$defs" and a "$ref" to the one property (tool_grammar.cpp
-// argument_schema). The call schema hoists that "$defs" to its own root and
-// points every property at it, so a property is typed exactly as it would
-// be alone. The key set follows the tool record: the declared names unless
-// the definition opened it.
-struct ToolDefs {
-  std::string defs;  // the "$defs" object's JSON text ("" when no argument carries one)
-};
-
-// A property's schema inside the call schema: its "$ref" into the hoisted
-// definitions when the property compiles on its own, an enum for a text
-// argument without a schema, any JSON value otherwise (a definition that
-// asked for strict typing was refused at the request boundary).
-std::string property_schema(const GrammarArg& arg, ToolDefs* defs) {
-  if (!arg.schema.empty()) {
-    try {
-      const auto parsed = minijson::parse(arg.schema);
-      std::vector<std::string> unenforced;
-      (void)compile_json_schema(parsed.root, &unenforced);
-      const minijson::Value* ref = parsed.root.find("$ref");
-      const minijson::Value* d = parsed.root.find("$defs");
-      if (ref != nullptr && ref->is_string() && d != nullptr && d->is_object()) {
-        if (defs->defs.empty()) defs->defs = Value::from_minijson(*d).to_json(false);
-        return R"({"$ref":)" + quoted(std::string(ref->as_string())) + "}";
-      }
-      // A plain schema without references stands where it is.
-      if (ref == nullptr && d == nullptr) return arg.schema;
-    } catch (const std::exception&) {
-    }
-    return "{}";
-  }
-  if (arg.kind == GrammarArg::Kind::kText) {
-    std::string schema = R"({"type":"string","enum":[)";
-    for (size_t i = 0; i < arg.texts.size(); ++i) {
-      if (i) schema += ',';
-      schema += quoted(arg.texts[i]);
-    }
-    return schema + "]}";
-  }
-  return "{}";
-}
-
-// The "args" object of one tool.
-std::string args_schema(const GrammarTool& tool, ToolDefs* defs) {
-  if (tool.args.empty() && !tool.constrain_keys) return R"({"type":"object"})";
-  std::string out = R"({"type":"object","properties":{)";
-  for (size_t i = 0; i < tool.args.size(); ++i) {
-    if (i) out += ',';
-    out += quoted(tool.args[i].key) + ":" + property_schema(tool.args[i], defs);
-  }
-  out += R"(},"required":[)";
-  for (size_t i = 0; i < tool.required_keys.size(); ++i) {
-    if (i) out += ',';
-    out += quoted(tool.required_keys[i]);
-  }
-  out += R"(],"additionalProperties":)";
-  out += tool.constrain_keys ? "false}" : "true}";
-  return out;
-}
-
-// A call's body: {"name": NAME, "args": {...}}.
-std::string call_schema(const GrammarTool& tool) {
-  ToolDefs defs;
-  const std::string args = args_schema(tool, &defs);
-  std::string out = "{";
-  if (!defs.defs.empty()) out += R"("$defs":)" + defs.defs + ",";
-  out += R"("type":"object","properties":{"name":{"const":)" + quoted(tool.name) + R"(},"args":)" + args +
-         R"(},"required":["name","args"],"additionalProperties":false})";
-  return out;
-}
 
 std::shared_ptr<const JsonSchema> compile(const std::string& text, const char* what) {
   try {
@@ -152,7 +77,8 @@ InklingToolGrammar::InklingToolGrammar(const GrammarVocab* vocab, const GrammarS
     throw std::invalid_argument("InklingToolGrammar: a required call needs tools");
   for (size_t t = 0; t < spec.tools.size(); ++t) {
     if (spec.tools[t].name.empty()) throw std::invalid_argument("tools.name: empty");
-    data->call_schemas.push_back(compile(call_schema(spec.tools[t]), "tools"));
+    // The body's schema: {"name": NAME, "args": {...}} (text/json_call_schema.hpp).
+    data->call_schemas.push_back(compile_json_call_schema({&spec.tools[t]}, "args", "tools"));
     const bool named = mode == Mode::kNamed && spec.tools[t].name == spec.named;
     if (named || mode == Mode::kAuto || mode == Mode::kRequired || mode == Mode::kJsonOrTools)
       data->callable.push_back(static_cast<int>(t));

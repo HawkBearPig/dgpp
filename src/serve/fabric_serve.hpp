@@ -224,6 +224,7 @@ struct WorldSettings {
   int prefill_budget_tokens = 0;  // settings: -1 = automatic; absent legacy field = disabled
   int prefill_idle_budget_tokens = 0;
   int prefill_chunk_tokens = 0;  // engine.prefill_chunk_tokens; 0: the family's own
+  bool decode_attention_runs = true;  // engine.decode_attention_runs
   int decode_gap_target_ms = 0;  // absent legacy fields retain fixed budgeting
   int first_token_target_ms = 0;
   sched::PrefillLatencyTuning prefill_latency;

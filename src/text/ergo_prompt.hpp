@@ -65,9 +65,10 @@ class ErgoPrompt {
   static Controls controls(const Tokenizer& tok);
   static std::vector<int64_t> encode(const Tokenizer& tok, const Controls& controls, const minijson::Value& globals);
 
-  // The format's markers for the reply's parser: the reasoning block's two
-  // control tokens, the call block's two with a JSON body, the bare newline
-  // tokens, and <ctrl0> as the turns' boundary.
+  // The format's markers for the reply's parser and the call grammar: the
+  // reasoning block's two control tokens, the call block's two with a JSON
+  // body, <ctrl100> as the turn's end and the turns' boundary (where the
+  // prefix cache cuts a prompt), and the bare newline tokens.
   static ChatMarkers markers(const Tokenizer& tok);
 
   // The knobs the template reads (the service's chat_template_kwargs gate).
