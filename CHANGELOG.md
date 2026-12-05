@@ -3,6 +3,31 @@
 The history by milestone. `PLAN.md` has the milestones' exit gates;
 project procedures and design guidance live in `docs/`.
 
+## Unreleased
+
+- **Ergo reuses a system prompt across conversations.** The prefix cache
+  saves a snapshot at the end of a long system prompt, the first turn
+  marker past a prompt's start, so that the next conversation under it
+  opens there. Ergo's turns open with a label and then their marker, so
+  its first marker sat one token into the prompt and the cache took that
+  for the head: no snapshot of the system turn was ever saved, and every
+  new conversation prefilled its whole prompt. Ergo's boundary is now the
+  token that closes a turn, and the first cut is the end of the system
+  turn with its tool definitions. On four Sparks, under a 1,111-token
+  system prompt, a new conversation has 1,111 of its 1,127 prompt tokens
+  cached and returns 64 tokens in 1.8 to 2.2 s against 3.9 to 4.2 s. Four
+  such conversations at a time finish in 4.2 to 4.5 s against 11.7 to
+  12.0 s, 57 to 61 reply tokens/s by the wall against 21 to 22. Under a
+  4,492-token system prompt three at a time take 3.6 s against 11.1 s.
+
+- **No decode graph is recorded while serving.** A step that also prefills
+  replays a graph of its own, the pick and draft tail of a verify that ran
+  beside the prefill. The warm-up left those to the first such step of
+  each batch family and depth, 24 graphs on the Ergo templates, outside
+  the memory plan. The warm-up records them now, on every family whose
+  prefill can share a step with decoding, and Ergo's plan counts them at
+  2 MiB each (114.62 GiB for the 3.08 bpw template).
+
 ## v0.3.2 — 2026-12-05
 
 - **Ergo's tool calls are guaranteed.** Its calls were parsed from the reply

@@ -312,7 +312,14 @@ The rings cost megabytes.
 
 A prefix snapshot holds the full layers' blocks and, for the sliding
 layers, the last 511 positions' rows (about 24 MiB a rank). The NVMe cold
-tier stores and restores both.
+tier stores and restores both. A snapshot opens at its own position only,
+since the rings hold nothing older. The cache cuts a prompt where a turn
+ends (`<ctrl100>`), so a prompt's first cut is the end of its system turn,
+tool definitions included. A system turn of 1,024 tokens or more gets a
+snapshot of its own there, and every conversation under that system prompt
+opens from it: of a 1,127-token prompt 1,111 tokens come from the cache.
+Conversations that arrive together before the first of them has prefilled
+that head each compute it.
 
 ## 6. Validation
 
@@ -417,7 +424,7 @@ the flag kernel. A 68-token prefill takes 380 ms (179 tokens/s).
 
 A node has 123.1 GiB and the weights are 107.7 of them. The table follows
 a node that runs only the server through a boot of the template: four
-request slots, a 159,296-token pool, a 0.25 GiB prefix cache and the 122
+request slots, a 159,296-token pool, a 0.25 GiB prefix cache and the
 decode graphs of the per-request schedule. Available is the kernel's
 `MemAvailable`, the memory it will hand out.
 
@@ -431,7 +438,7 @@ decode graphs of the per-request schedule. Available is the kernel's
 | Activations, expert scratch and layer objects | 0.6 | |
 | Draft weights and workspace | 0.8 | |
 | Prefix cache | 0.2 | |
-| 122 decode graphs and engine buffers | 3.5 | 2.2 |
+| 146 decode graphs and engine buffers | 3.5 | 2.2 |
 | The driver's page records for all of that | 1.55 | 0.65 |
 
 The server's memory plan is the seven model rows, 115.09 GiB. The start-up
@@ -470,10 +477,12 @@ schedules a verify depth for each request from four options
 (`engine.mtp_schedule_per_request`), which makes 122 graphs: 32 for the
 slots at the block and at three reduced depths, 6 for the batch families
 at the block, 18 for them at the reduced depths and 66 for them at each
-total of verify rows. They take 3.36 GiB a node and the warm-up records
-all of them, so no graph is recorded while serving. One depth for the
-whole batch needs 56 of them, 1.63 GiB, which leaves room for a
-262,144-token pool.
+total of verify rows. They take 3.36 GiB a node. A step that also prefills
+runs its verify beside the prefill and replays only the pick and draft
+tail, a graph of 2 MiB: 24 more, one for each batch family, depth option
+and parity. The warm-up records all 146, so no graph is recorded while
+serving. One depth for the whole batch needs 56 of the large ones, 1.63
+GiB, which leaves room for a 262,144-token pool.
 
 ### 7.2 The 3.08 bpw pack
 
@@ -487,11 +496,11 @@ select the same eight experts, and each half-layer differs by 1.2e-3 to
 gives the same 130 digests on every rank.
 
 Its template holds a 491,520-token pool, a depth for each request with the
-122 decode graphs, and a 1 GiB prefix cache. The plan is 114.57 GiB with
-1.55 GiB of page records. The head node's check leaves 0.7 GiB and it has
-0.55 to 0.6 GiB available while it serves. The other nodes have 1.1 to 1.2
-GiB, and nothing of the server is in swap. A token of pool costs 13.4 KiB
-with its page records.
+146 decode graphs, and a 1 GiB prefix cache. The plan is 114.62 GiB with
+1.55 GiB of page records. The head node's check leaves 0.2 to 0.7 GiB, by
+what else that node runs, and it has 0.4 to 0.6 GiB available while it
+serves. The other nodes have 1.1 to 1.2 GiB, and nothing of the server is
+in swap. A token of pool costs 13.4 KiB with its page records.
 
 The pool stops short of 524,288 tokens to leave the head node that room.
 A 524,288-token pool boots and serves too, with 0.2 to 0.4 GiB available

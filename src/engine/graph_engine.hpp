@@ -1340,6 +1340,8 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
       if (live_[static_cast<size_t>(req)])
         throw std::logic_error("graph engine: warm_captures needs an idle "
                                "engine");
+    int warm_mixed = 0;            // the graphs of steps that also prefill
+    int64_t warm_mixed_bytes = 0;  // what they took of the device
     for (int req = 0; req < slots_; ++req) {
       (void)prefill(req, warm_prompt);
       try {
@@ -1365,6 +1367,16 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
             if (sched_rows_ && spec_enabled())
               for (size_t ti = 0; ti < families_[f].rows_totals.size(); ++ti)
                 ensure_rows_batch_graph(static_cast<int>(f), static_cast<int>(ti));
+            // A step that also prefills replays a graph of its own, the tail
+            // of a verify that ran beside the prefill.
+            if (cap == 0) {
+              size_t free_before = 0, free_after = 0, total = 0;
+              DGPP_CUDA_OK(cudaMemGetInfo(&free_before, &total));
+              const int recorded = warm_mixed_batch_graphs(static_cast<int>(f));
+              DGPP_CUDA_OK(cudaMemGetInfo(&free_after, &total));
+              warm_mixed += recorded;
+              if (recorded > 0) warm_mixed_bytes += static_cast<int64_t>(free_before) - static_cast<int64_t>(free_after);
+            }
           }
       } catch (...) {
         close(req);
@@ -1380,6 +1392,9 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
       batches += std::format(" and {} reduced-depth variant{} per slot",
                              depth_options_.size() - 1,
                              depth_options_.size() == 2 ? "" : "s");
+    if (warm_mixed > 0)
+      batches += std::format(" and {} variants for steps that also prefill ({:.1f} MiB)", warm_mixed,
+                             static_cast<double>(warm_mixed_bytes) / (1024.0 * 1024.0));
     DGPP_LOG_INFO(
         "rank {}: warm capture complete — {} scalar variant{}{} recorded "
         "before the first request",
@@ -2070,25 +2085,8 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
     }
     if (capped && rows > fam.max_rows)
       throw std::logic_error("graph engine: a depth-capped batch family selected past its rows");
-    if (!prefill_reqs.empty()) {
-      if constexpr (MixedPrefillModel<Model>) {
-        fam.mixed_execs.resize(std::max<size_t>(1, depth_options_.size()));
-        auto& execs = fam.mixed_execs[static_cast<size_t>(std::max(0, di))];
-        if (execs[0] == nullptr) {
-          model_->prepare_mixed_verify(rows);
-          record_drafts_ = schedule_ && di >= 0 ? draft_width(di) : 0;
-          for (int parity = 0; parity < 2; ++parity) {
-            set_batch_map_source(compact_batches() ? fam.request_maps[parity] : nullptr);
-            execs[parity] = capture_variant(mixed_variant(family, std::max(0, di), parity),
-                [&] {
-                  if (spec_enabled()) record_batch_mtp(family, rows, false);
-                  else record_batch_plain(family, false);
-                });
-          }
-          record_drafts_ = 0;
-        }
-      }
-    }
+    // The warm-up recorded this graph. A depth it did not foresee is recorded here.
+    if (!prefill_reqs.empty()) ensure_mixed_batch_graph(family, di, rows);
     if (compact_batches()) {
       auto* map = fam.request_maps[static_cast<size_t>(fam.parity)];
       for (int q = 0; q < fam.requests; ++q)
@@ -3220,6 +3218,56 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
   }
 
   // The reduced-depth variant `di` of batch family `family`.
+  // The graph a step replays when it also prefills. Its verify ran eagerly
+  // beside the prefill group, so the graph is the pick and draft tail: one
+  // for each verify depth the family replays (`di`, -1 without a schedule).
+  void ensure_mixed_batch_graph(int family, int di, int rows) {
+    if constexpr (MixedPrefillModel<Model>) {
+      BatchFamily& fam = families_.at(static_cast<size_t>(family));
+      fam.mixed_execs.resize(std::max<size_t>(1, depth_options_.size()));
+      auto& execs = fam.mixed_execs[static_cast<size_t>(std::max(0, di))];
+      if (execs[0] != nullptr) return;
+      model_->prepare_mixed_verify(rows);
+      record_drafts_ = schedule_ && di >= 0 ? draft_width(di) : 0;
+      for (int parity = 0; parity < 2; ++parity) {
+        set_batch_map_source(compact_batches() ? fam.request_maps[parity] : nullptr);
+        execs[parity] = capture_variant(mixed_variant(family, std::max(0, di), parity),
+            [&] {
+              if (spec_enabled()) record_batch_mtp(family, rows, false);
+              else record_batch_plain(family, false);
+            });
+      }
+      record_drafts_ = 0;
+    }
+  }
+  // Every graph of that kind a family can replay (can_mix_prefill: a family
+  // that holds the whole block), recorded at the warm-up so that a step
+  // which also prefills records nothing while serving. Returns how many.
+  int warm_mixed_batch_graphs(int family) {
+    int recorded = 0;
+    if constexpr (MixedPrefillModel<Model>) {
+      BatchFamily& fam = families_.at(static_cast<size_t>(family));
+      if (!supports_mixed_prefill() || fam.max_rows != 0 ||
+          mixed_variant(family, std::max(0, full_depth_option()), 1) >= net::kBusMaxGraphVariants)
+        return 0;
+      if (schedule_ && spec_enabled()) {
+        // A step with a prefill group takes one depth for the batch, any of the options.
+        for (int di = first_sched_option(); di <= full_depth_option(); ++di) {
+          ensure_mixed_batch_graph(family, di, 1 + depth_options_[static_cast<size_t>(di)]);
+          recorded += 2;
+        }
+      } else if (block_ && block_rows_budget_ > 0 && !depth_options_.empty()) {
+        const int di = block_depth_option(fam.requests);
+        ensure_mixed_batch_graph(family, di, 1 + depth_options_[static_cast<size_t>(di)]);
+        recorded += 2;
+      } else {
+        ensure_mixed_batch_graph(family, -1, rows_per_request_);
+        recorded += 2;
+      }
+      model_->session_graph_use_batch_contract(rows_per_request_, fam.requests);
+    }
+    return recorded;
+  }
   void ensure_sched_batch_graph(int family, int di) {
     BatchFamily& fam = families_.at(static_cast<size_t>(family));
     std::array<cudaGraphExec_t, 2>& execs = fam.sched_execs.at(static_cast<size_t>(di));

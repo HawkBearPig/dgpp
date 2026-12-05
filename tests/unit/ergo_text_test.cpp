@@ -219,6 +219,48 @@ DGPP_TEST(ergo_reply_splits_reasoning_answer_and_calls) {
   }
 }
 
+// Where the prefix cache cuts a prompt: at the end of each turn. The first
+// cut is the end of the system turn, which two conversations under one
+// system prompt share to the token.
+DGPP_TEST(ergo_prompt_boundaries_are_the_ends_of_turns) {
+  const Tokenizer tok = tiny();
+  const auto controls = ErgoPrompt::controls(tok);
+  const dgpp::text::ChatMarkers m = ErgoPrompt::markers(tok);
+  const int64_t open = controls.of(ErgoPrompt::Control::kOpen), close = controls.of(ErgoPrompt::Control::kClose);
+  require(m.role_markers.size() == 1 && m.role_markers[0].id == close, "the turn's closing token marks the boundaries");
+  // The service's rule: every position past the first that holds the marker.
+  const auto boundaries = [&](const std::vector<int64_t>& ids) {
+    std::vector<size_t> out;
+    for (size_t i = 1; i < ids.size(); ++i)
+      if (ids[i] == close) out.push_back(i);
+    return out;
+  };
+  const std::string tools = R"("tools":[{"type":"function","function":{"name":"cat","parameters":{"type":"object","properties":{}}}}])";
+  const std::string a_text = R"({"messages":[{"role":"system","content":"the cat is"},{"role":"user","content":"hello"}],)" + tools + "}";
+  const std::string b_text = R"({"messages":[{"role":"system","content":"the cat is"},{"role":"user","content":"world the"}],)" + tools + "}";
+  const auto a = dgpp::minijson::parse(a_text);
+  const auto b = dgpp::minijson::parse(b_text);
+  const std::vector<int64_t> ia = ErgoPrompt::encode(tok, controls, a.root), ib = ErgoPrompt::encode(tok, controls, b.root);
+  const auto ba = boundaries(ia), bb = boundaries(ib);
+  require(ba.size() == 2 && bb.size() == 2, "a system turn and a user turn: two boundaries");
+  // The opening token of the first turn follows the turn's label alone.
+  size_t first_open = 0;
+  while (first_open < ia.size() && ia[first_open] != open) ++first_open;
+  require(first_open >= 1 && first_open < ba[0] &&
+              tok.decode(std::vector<int64_t>(ia.begin(), ia.begin() + static_cast<long>(first_open)), true) == "System",
+          "the first turn's opening token sits behind its label, before any content");
+  // The head: the system turn with its tool definitions, the same ids in both.
+  require(ba[0] == bb[0] && std::vector<int64_t>(ia.begin(), ia.begin() + static_cast<long>(ba[0])) ==
+                                std::vector<int64_t>(ib.begin(), ib.begin() + static_cast<long>(bb[0])),
+          "two conversations under one system prompt share the ids up to the first boundary");
+  const std::string head = tok.decode(std::vector<int64_t>(ia.begin(), ia.begin() + static_cast<long>(ba[0])), true);
+  require(head.rfind("System", 0) == 0 && head.size() > 3 && head.compare(head.size() - 3, 3, "```") == 0,
+          "that prefix is the system turn through its tool definitions: " + head);
+  // The last boundary: the end of the last turn before the reply's opening.
+  require(ia.size() - ba[1] >= 3 && ia[ia.size() - 2] == open && ia.back() == controls.of(ErgoPrompt::Control::kThinkOpen),
+          "the generation prompt follows the last boundary");
+}
+
 // The call grammar on the tokenizer's own ids: what the template writes for
 // an assistant turn with calls is a reply the grammar takes, in the token
 // pieces the tokenizer cuts it into and with the turn's own closing token.

@@ -380,6 +380,9 @@ struct ServeFamily {
   // The same for a per-request variant (engine.mtp_schedule_per_request: a
   // batch's graph for one total of verify rows), where it differs.
   virtual size_t graph_shared_rows_variant_bytes(bool draft) const { return graph_variant_bytes(draft); }
+  // The same for a variant of a step that also prefills, which is the pick
+  // and draft tail alone (scheduled_mixed_graph_variants of them).
+  virtual size_t graph_mixed_variant_bytes(bool /*draft*/) const { return 0; }
   // The bus's latency slot: the family's widest recorded decode fold
   // (`decode_rows` bf16 rows of its boundary width).
   virtual size_t lat_slot_bytes(int decode_rows) const = 0;
@@ -1235,6 +1238,9 @@ struct ErgoFamily final : ServeFamily {
   size_t graph_shared_rows_variant_bytes(bool draft) const override {
     return draft ? size_t{55} << 19 : size_t{11} << 20;
   }
+  // The tail of a verify that ran beside a prefill: the 24 of a four-slot
+  // schedule took 46.7 to 47.9 MiB on the four ranks.
+  size_t graph_mixed_variant_bytes(bool /*draft*/) const override { return size_t{1} << 21; }
   int64_t vocab_size() const override { return cfg.vocab_size; }
   const std::vector<int64_t>& eos_token_ids() const override { return cfg.eos_token_ids; }
   int64_t position_limit() const override { return cfg.max_position_embeddings; }
@@ -4198,10 +4204,13 @@ int main(int argc, char** argv) {
       int shared_rows = 0;
       const int variants = dgpp::scheduled_graph_variants(max_concurrency, depth, decode_rows, options,
                                                           mtp_schedule && mtp_schedule_per_request, &shared_rows);
+      const int mixed = dgpp::scheduled_mixed_graph_variants(max_concurrency, depth, decode_rows, options);
       graph_bytes = static_cast<size_t>(variants - shared_rows) * family->graph_variant_bytes(!dflash_dir.empty()) +
-                    static_cast<size_t>(shared_rows) * family->graph_shared_rows_variant_bytes(!dflash_dir.empty());
-      DGPP_LOG_INFO("rank {}: the decode graphs in the memory plan's engine item: {} variants, {}", rank, variants,
-                    gib(static_cast<double>(graph_bytes)));
+                    static_cast<size_t>(shared_rows) * family->graph_shared_rows_variant_bytes(!dflash_dir.empty()) +
+                    static_cast<size_t>(mixed) * family->graph_mixed_variant_bytes(!dflash_dir.empty());
+      DGPP_LOG_INFO("rank {}: the decode graphs in the memory plan's engine item: {} variants and {} for steps that "
+                    "also prefill, {}",
+                    rank, variants, mixed, gib(static_cast<double>(graph_bytes)));
     }
     const size_t engine_bytes =
         static_cast<size_t>(max_concurrency) * static_cast<size_t>(family->vocab_size()) * 8 +
