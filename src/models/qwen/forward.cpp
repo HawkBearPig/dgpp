@@ -540,7 +540,7 @@ QwenModel::MemoryPlan QwenModel::plan_memory(const QwenTextConfig& cfg, int max_
   plan.add("moe scratch (routed slots, shared expert, graph tables)", moe_dev, moe_pinned);
   if (cfg.experts_nvfp4)
     plan.add("moe W4A4 activation workspace",
-             GlmMoeLayer::w4a4_scratch_bytes(moe_cfg, max_tokens, true));
+             MoeLayer::w4a4_scratch_bytes(moe_cfg, max_tokens, true));
   if (cfg.lm_head_gptq_int8)
     plan.add("head argmax bounds and candidate list (four rows x vocab fp32, vocab int32)",
              4 * static_cast<size_t>(geo.lm_vocab_count) * 4 + static_cast<size_t>(geo.lm_vocab_count) * 4 + 64);

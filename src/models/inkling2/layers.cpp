@@ -9,7 +9,7 @@
 #include "kernels/inkling2.hpp"
 #include "kernels/inkling2_attn.hpp"
 #include "kernels/moe_w4a4.hpp"
-#include "kernels/minimax.hpp"
+#include "kernels/moe_launch.hpp"
 
 namespace dgpp {
 namespace {

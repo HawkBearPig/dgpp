@@ -605,7 +605,7 @@ MoeConfig Dsv41TextConfig::moe_config(int local_inter, bool draft) const {
   m.norm_topk_prob = norm_topk_prob;
   m.swiglu_limit = swiglu_limit;
   m.router_mode = scoring_func == "sigmoid" ? MoeRouterMode::SigmoidBias : MoeRouterMode::SqrtSoftplusBias;
-  m.exl3_experts = weights_exl3;  // the rotated-row copies the EXL3 kernels read (models/glm/moe.hpp)
+  m.exl3_experts = weights_exl3;  // the rotated-row copies the EXL3 kernels read (models/moe.hpp)
   MoeConfig::validate_config(m);
   return m;
 }

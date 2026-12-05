@@ -8,7 +8,7 @@
 #include <cstdint>
 #include <vector>
 
-#include "models/glm/moe.hpp"
+#include "models/moe.hpp"
 #include "models/glm/moe_reference.hpp"
 
 namespace dgpp {

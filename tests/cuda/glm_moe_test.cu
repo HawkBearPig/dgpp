@@ -35,8 +35,8 @@
 #include "kernels/hadamard32.hpp"
 #include "kernels/packq_gemv.hpp"
 #include "kernels/scale_gemm.hpp"
-#include "models/glm/moe.hpp"
-#include "models/glm/moe_layer.hpp"
+#include "models/moe.hpp"
+#include "models/moe_layer.hpp"
 #include "models/glm/moe_reference.hpp"
 #include "models/quant_matrix.hpp"
 #include "scale_gemm_test_helpers.hpp"
@@ -47,7 +47,7 @@ using namespace scale_gemm_test;
 using dgpp::bf16_bits_to_float;
 using dgpp::float_to_bf16_bits;
 using dgpp::MoeConfig;
-using dgpp::GlmMoeLayer;
+using dgpp::MoeLayer;
 using dgpp::MoeWeights;
 using dgpp::GlmMoeHostWeights;
 using dgpp::MoeRouterRef;
@@ -662,7 +662,7 @@ void run_small_case(SmallCase& c, const char* label,
   std::vector<uint16_t> oracle;
   dgpp::glm_moe_ref_forward(c.d_hidden, c.host_w, c.cfg, c.tokens, oracle);
 
-  GlmMoeLayer layer(c.dev_w, c.cfg, c.tokens);
+  MoeLayer layer(c.dev_w, c.cfg, c.tokens);
   layer.enqueue(c.d_hidden, c.d_out, c.tokens, nullptr, kernel);
   DGPP_CUDA_OK(cudaDeviceSynchronize());
 
@@ -1267,7 +1267,7 @@ DGPP_TEST(moe_enqueue_prefill_is_bitwise_the_host_path) {
   for (const Case& cs : cases) {
     SmallCase c = make_small_case(cs.E, cs.H, cs.I, cs.K, cs.M, 0xB0A7 + cs.E + cs.M);
     c.alloc();
-    GlmMoeLayer layer(c.dev_w, c.cfg, std::max(cs.M, 1), /*decode_slots=*/0);
+    MoeLayer layer(c.dev_w, c.cfg, std::max(cs.M, 1), /*decode_slots=*/0);
     std::vector<uint16_t> host(static_cast<size_t>(cs.M) * c.cfg.hidden);
     // The reference runs the host-orchestrated chain on the prefill's
     // kernel (the tensor-core path); the decode pin keeps the GEMV core.
@@ -1339,7 +1339,7 @@ DGPP_TEST(moe_mixed_rows_preserve_decode_and_reader_recipes) {
         for (int k = 0; k < K; ++k) hash_table[t * K + k] = (t * 3 + k) % E;
     }
     {
-      GlmMoeLayer layer(c.dev_w, c.cfg, M, D);
+      MoeLayer layer(c.dev_w, c.cfg, M, D);
       layer.set_hash_routing(hash_table, hash_tokens, vocab);
       std::vector<uint16_t> expected(static_cast<size_t>(M) * H);
       int32_t* ids = nullptr;
@@ -1707,7 +1707,7 @@ DGPP_TEST(moe_accumulation_order_is_ascending_expert) {
   c.alloc();
   std::memcpy(c.d_bias, c.host_w.router_bias.data(), 8 * 4);
 
-  GlmMoeLayer layer(c.dev_w, c.cfg, 1);
+  MoeLayer layer(c.dev_w, c.cfg, 1);
   layer.enqueue(c.d_hidden, c.d_out, 1, nullptr);
   DGPP_CUDA_OK(cudaDeviceSynchronize());
   const auto& ids = layer.last_ids();
@@ -1753,7 +1753,7 @@ DGPP_TEST(moe_decode_slot_path_is_bitwise_host_path) {
 
     // GIVEN the host-orchestrated run (which also warms the decode
     // path's device expert tables):
-    GlmMoeLayer layer(c.dev_w, c.cfg, std::max(cs.M, 1),
+    MoeLayer layer(c.dev_w, c.cfg, std::max(cs.M, 1),
                       /*decode_slots=*/cs.M);
     std::vector<uint16_t> host(static_cast<size_t>(cs.M) * c.cfg.hidden);
     layer.enqueue(c.d_hidden, c.d_out, cs.M, nullptr);
@@ -1794,7 +1794,7 @@ DGPP_TEST(moe_decode_slot_path_is_bitwise_host_path) {
 
     // GIVEN a COLD instance (no prefill warm — the lazy table upload),
     // WHEN the decode path runs, THEN still bitwise.
-    GlmMoeLayer cold(c.dev_w, c.cfg, std::max(cs.M, 1),
+    MoeLayer cold(c.dev_w, c.cfg, std::max(cs.M, 1),
                      /*decode_slots=*/cs.M);
     DGPP_CUDA_OK(cudaMemset(c.d_out, 0x7F, host.size() * 2));
     cold.enqueue_decode(c.d_hidden, c.d_out, cs.M, nullptr, nullptr);
@@ -1841,7 +1841,7 @@ DGPP_TEST(moe_sliced_ranks_fold_matches_unsliced_oracle) {
     std::vector<std::vector<uint16_t>> partials;
     for (int rank = 0; rank < cs.world; ++rank) {
       RankSlice slice = RankSlice::make(c, rank, cs.world);
-      GlmMoeLayer layer(slice.dev_w, c.cfg, cs.M, /*decode_slots=*/cs.M);
+      MoeLayer layer(slice.dev_w, c.cfg, cs.M, /*decode_slots=*/cs.M);
       const size_t n = static_cast<size_t>(cs.M) * cs.H;
       layer.enqueue(c.d_hidden, slice.d_out, cs.M, nullptr);
       DGPP_CUDA_OK(cudaDeviceSynchronize());
@@ -1890,7 +1890,7 @@ DGPP_TEST(moe_nvfp4_shared_expert_matches_oracle_and_every_path_is_bitwise) {
     const size_t bytes = static_cast<size_t>(cs.M) * c.cfg.hidden * 2;
     std::vector<uint16_t> host(bytes / 2), got(bytes / 2);
     if (cs.M <= 8) {
-      GlmMoeLayer layer(c.dev_w, c.cfg, std::max(cs.M, 1), /*decode_slots=*/cs.M, /*graph_table_slots=*/1);
+      MoeLayer layer(c.dev_w, c.cfg, std::max(cs.M, 1), /*decode_slots=*/cs.M, /*graph_table_slots=*/1);
       layer.enqueue(c.d_hidden, c.d_out, cs.M, nullptr, dgpp::MoeExpertKernel::kGemv);
       DGPP_CUDA_OK(cudaDeviceSynchronize());
       std::memcpy(host.data(), c.d_out, bytes);
@@ -1908,7 +1908,7 @@ DGPP_TEST(moe_nvfp4_shared_expert_matches_oracle_and_every_path_is_bitwise) {
       require(host == got, "nvfp4 shared: decode slot path on the graph table bitwise the host chain");
     }
     {
-      GlmMoeLayer layer(c.dev_w, c.cfg, std::max(cs.M, 1), /*decode_slots=*/0);
+      MoeLayer layer(c.dev_w, c.cfg, std::max(cs.M, 1), /*decode_slots=*/0);
       layer.enqueue(c.d_hidden, c.d_out, cs.M, nullptr, dgpp::MoeExpertKernel::kMma);
       DGPP_CUDA_OK(cudaDeviceSynchronize());
       std::memcpy(host.data(), c.d_out, bytes);
@@ -2404,7 +2404,7 @@ DGPP_TEST(moe_nvfp4_activation_scale_requires_opt_in) {
   const bool quantized = mode != nullptr && mode[0] == '1';
   const bool static_scale = std::getenv("DGPP_MOE_W4A4_DYNAMIC") == nullptr;
   {
-    GlmMoeLayer layer(c.dev_w, c.cfg, c.tokens, /*decode_slots=*/1);
+    MoeLayer layer(c.dev_w, c.cfg, c.tokens, /*decode_slots=*/1);
     std::vector<float> prefill;
     std::vector<float> decode;
     for (float scale : {1e-4f, 1e4f}) {
@@ -2447,7 +2447,7 @@ DGPP_TEST(moe_w4a4_host_and_device_segmentation_match_both_output_formats) {
   c.dev_w.act_scales_dev = act_scales;
   DGPP_CUDA_OK(cudaMallocManaged(&out, c.hidden.size() * sizeof(float)));
   {
-    GlmMoeLayer layer(c.dev_w, c.cfg, c.tokens);
+    MoeLayer layer(c.dev_w, c.cfg, c.tokens);
     // Enter W4A4, fall back below its row threshold, then reuse the W4A4
     // buffers. Both output APIs must follow the current down-row format.
     for (int tokens : {c.tokens, 1, c.tokens}) {
@@ -2489,7 +2489,7 @@ DGPP_TEST(moe_decode_slot_path_is_bitwise_host_path_nvfp4) {
     SmallCase c = make_small_case(cs.E, cs.H, cs.I, cs.K, cs.M,
                                   0xF4CADE + cs.E + cs.M, /*nvfp4=*/true);
     c.alloc();
-    GlmMoeLayer layer(c.dev_w, c.cfg, std::max(cs.M, 1), /*decode_slots=*/cs.M);
+    MoeLayer layer(c.dev_w, c.cfg, std::max(cs.M, 1), /*decode_slots=*/cs.M);
     std::vector<uint16_t> host(static_cast<size_t>(cs.M) * c.cfg.hidden);
     layer.enqueue(c.d_hidden, c.d_out, cs.M, nullptr);
     DGPP_CUDA_OK(cudaDeviceSynchronize());
@@ -2506,7 +2506,7 @@ DGPP_TEST(moe_decode_slot_path_is_bitwise_host_path_nvfp4) {
     require(std::memcmp(host.data(), fused.data(), host.size() * 2) == 0,
             "nvfp4 decode slot path must be bitwise-identical to enqueue");
     // The prefill entry (device segmentation) on the same rows, bitwise too.
-    GlmMoeLayer cold(c.dev_w, c.cfg, std::max(cs.M, 1), /*decode_slots=*/cs.M);
+    MoeLayer cold(c.dev_w, c.cfg, std::max(cs.M, 1), /*decode_slots=*/cs.M);
     DGPP_CUDA_OK(cudaMemset(c.d_out, 0x7F, host.size() * 2));
     cold.enqueue_prefill(c.d_hidden, c.d_out, cs.M, nullptr, nullptr);
     DGPP_CUDA_OK(cudaDeviceSynchronize());
@@ -2546,7 +2546,7 @@ DGPP_TEST(moe_decode_slot_path_is_bitwise_host_path_mixed) {
                                   /*nvfp4=*/true, false, 0, 16, 0, 0, nullptr, cs.mask);
     c.alloc();
     require(c.dev_w.mixed() && c.dev_w.routed_fp4_mask == cs.mask, "mixed case: both tables bound");
-    GlmMoeLayer layer(c.dev_w, c.cfg, std::max(cs.M, 1), /*decode_slots=*/cs.M);
+    MoeLayer layer(c.dev_w, c.cfg, std::max(cs.M, 1), /*decode_slots=*/cs.M);
     std::vector<uint16_t> host(static_cast<size_t>(cs.M) * c.cfg.hidden);
     layer.enqueue(c.d_hidden, c.d_out, cs.M, nullptr);
     DGPP_CUDA_OK(cudaDeviceSynchronize());
@@ -2565,13 +2565,13 @@ DGPP_TEST(moe_decode_slot_path_is_bitwise_host_path_mixed) {
     // launch) against the host path on the same cores (the fp8 pin's form:
     // the fp8 tensor-core kernel is not bitwise the GEMV core; the fp4 one
     // is), and within budget of the oracle.
-    GlmMoeLayer hm(c.dev_w, c.cfg, std::max(cs.M, 1), /*decode_slots=*/cs.M);
+    MoeLayer hm(c.dev_w, c.cfg, std::max(cs.M, 1), /*decode_slots=*/cs.M);
     std::vector<uint16_t> host_mma(host.size(), 0x7F7F);
     hm.enqueue(c.d_hidden, c.d_out, cs.M, nullptr, dgpp::MoeExpertKernel::kMma);
     DGPP_CUDA_OK(cudaDeviceSynchronize());
     std::memcpy(host_mma.data(), c.d_out, host_mma.size() * 2);
     require_within_expert_budget(host_mma, oracle, "mixed host path (mma) vs oracle");
-    GlmMoeLayer cold(c.dev_w, c.cfg, std::max(cs.M, 1), /*decode_slots=*/cs.M);
+    MoeLayer cold(c.dev_w, c.cfg, std::max(cs.M, 1), /*decode_slots=*/cs.M);
     DGPP_CUDA_OK(cudaMemset(c.d_out, 0x7F, host.size() * 2));
     cold.enqueue_prefill(c.d_hidden, c.d_out, cs.M, nullptr, nullptr);
     DGPP_CUDA_OK(cudaDeviceSynchronize());
@@ -2585,7 +2585,7 @@ DGPP_TEST(moe_decode_slot_path_is_bitwise_host_path_mixed) {
       w2.routed_fp4_mask = static_cast<uint8_t>(bad);
       bool threw = false;
       try {
-        GlmMoeLayer bad_layer(w2, c.cfg, 1, 1);
+        MoeLayer bad_layer(w2, c.cfg, 1, 1);
       } catch (const std::invalid_argument&) {
         threw = true;
       }
@@ -2615,7 +2615,7 @@ DGPP_TEST(moe_sliced_ranks_fold_matches_unsliced_oracle_nvfp4) {
     std::vector<std::vector<uint16_t>> partials;
     for (int rank = 0; rank < cs.world; ++rank) {
       RankSlice slice = RankSlice::make(c, rank, cs.world);
-      GlmMoeLayer layer(slice.dev_w, c.cfg, cs.M, /*decode_slots=*/cs.M);
+      MoeLayer layer(slice.dev_w, c.cfg, cs.M, /*decode_slots=*/cs.M);
       const size_t n = static_cast<size_t>(cs.M) * cs.H;
       layer.enqueue(c.d_hidden, slice.d_out, cs.M, nullptr);
       DGPP_CUDA_OK(cudaDeviceSynchronize());
@@ -2654,7 +2654,7 @@ DGPP_TEST(moe_expert_path_matches_oracle_small_geometry_mxfp4) {
   // The tensor-core kernel takes MXFP4 tables since 2026-09-14 (its kGroup
   // = 32 form): the layer's default for the table, and the oracle budget
   // holds through it as through the GEMV core.
-  GlmMoeLayer layer(c.dev_w, c.cfg, 8, /*decode_slots=*/0);
+  MoeLayer layer(c.dev_w, c.cfg, 8, /*decode_slots=*/0);
   require(layer.mma_takes_grid(), "the tensor-core kernel takes an MXFP4 table");
   std::vector<uint16_t> oracle;
   dgpp::glm_moe_ref_forward(c.d_hidden, c.host_w, c.cfg, c.tokens, oracle);
@@ -2686,7 +2686,7 @@ DGPP_TEST(moe_decode_slot_path_is_bitwise_host_path_mxfp4) {
     SmallCase c = make_small_case(cs.E, cs.H, cs.I, cs.K, cs.M, 0x3F4CADE + cs.E + cs.M + cs.I,
                                   /*nvfp4=*/true, false, 0, /*fp4_group=*/32);
     c.alloc();
-    GlmMoeLayer layer(c.dev_w, c.cfg, std::max(cs.M, 1), /*decode_slots=*/cs.M);
+    MoeLayer layer(c.dev_w, c.cfg, std::max(cs.M, 1), /*decode_slots=*/cs.M);
     std::vector<uint16_t> host(static_cast<size_t>(cs.M) * c.cfg.hidden);
     layer.enqueue(c.d_hidden, c.d_out, cs.M, nullptr);
     DGPP_CUDA_OK(cudaDeviceSynchronize());
@@ -2721,7 +2721,7 @@ DGPP_TEST(moe_decode_slot_path_is_bitwise_host_path_mxfp4) {
       require(c.cfg.shared_slots_early, "the decode launches run the shared slots early by default");
       dgpp::MoeConfig late_cfg = c.cfg;
       late_cfg.shared_slots_early = false;
-      GlmMoeLayer late(c.dev_w, late_cfg, std::max(cs.M, 1), /*decode_slots=*/cs.M);
+      MoeLayer late(c.dev_w, late_cfg, std::max(cs.M, 1), /*decode_slots=*/cs.M);
       DGPP_CUDA_OK(cudaMemset(c.d_out, 0x7F, host.size() * 2));
       late.enqueue_decode(c.d_hidden, c.d_out, cs.M, nullptr, nullptr);
       DGPP_CUDA_OK(cudaDeviceSynchronize());
@@ -2738,7 +2738,7 @@ DGPP_TEST(moe_decode_slot_path_is_bitwise_host_path_mxfp4) {
       require(layer.decode_shared_lane(cs.M) == (cs.M >= 2), "the shared expert's lane takes two rows or more");
       dgpp::MoeConfig slot_cfg = c.cfg;
       slot_cfg.shared_run_lane = false;
-      GlmMoeLayer in_slots(c.dev_w, slot_cfg, std::max(cs.M, 1), /*decode_slots=*/cs.M);
+      MoeLayer in_slots(c.dev_w, slot_cfg, std::max(cs.M, 1), /*decode_slots=*/cs.M);
       require(!in_slots.decode_shared_lane(cs.M), "the lane is off when the family says so");
       DGPP_CUDA_OK(cudaMemset(c.d_out, 0x7F, host.size() * 2));
       in_slots.enqueue_decode(c.d_hidden, c.d_out, cs.M, nullptr, nullptr);
@@ -2754,7 +2754,7 @@ DGPP_TEST(moe_decode_slot_path_is_bitwise_host_path_mxfp4) {
     DGPP_CUDA_OK(cudaDeviceSynchronize());
     std::memcpy(mma_host.data(), c.d_out, mma_host.size() * 2);
     require_within_expert_budget(mma_host, oracle, "mxfp4 tile host path vs oracle");
-    GlmMoeLayer cold(c.dev_w, c.cfg, std::max(cs.M, 1), /*decode_slots=*/cs.M);
+    MoeLayer cold(c.dev_w, c.cfg, std::max(cs.M, 1), /*decode_slots=*/cs.M);
     DGPP_CUDA_OK(cudaMemset(c.d_out, 0x7F, host.size() * 2));
     cold.enqueue_prefill(c.d_hidden, c.d_out, cs.M, nullptr, nullptr);
     DGPP_CUDA_OK(cudaDeviceSynchronize());
@@ -2786,7 +2786,7 @@ DGPP_TEST(moe_sliced_ranks_fold_matches_unsliced_oracle_mxfp4) {
     std::vector<std::vector<uint16_t>> partials;
     for (int rank = 0; rank < cs.world; ++rank) {
       RankSlice slice = RankSlice::make(c, rank, cs.world);
-      GlmMoeLayer layer(slice.dev_w, c.cfg, cs.M, /*decode_slots=*/cs.M);
+      MoeLayer layer(slice.dev_w, c.cfg, cs.M, /*decode_slots=*/cs.M);
       const size_t n = static_cast<size_t>(cs.M) * cs.H;
       layer.enqueue(c.d_hidden, slice.d_out, cs.M, nullptr);
       DGPP_CUDA_OK(cudaDeviceSynchronize());
@@ -2974,7 +2974,7 @@ DGPP_TEST(moe_packq_prefill_tile_matches_oracle_and_host_segmentation) {
                      kernel);
       std::vector<uint16_t> host(static_cast<size_t>(tokens) * c.cfg.hidden);
       std::memcpy(host.data(), c.d_out, host.size() * 2);
-      GlmMoeLayer layer(c.dev_w, c.cfg, tokens);
+      MoeLayer layer(c.dev_w, c.cfg, tokens);
       layer.enqueue_prefill(c.d_hidden, c.d_out, tokens, nullptr, nullptr);
       DGPP_CUDA_OK(cudaDeviceSynchronize());
       require(std::memcmp(host.data(), c.d_out, host.size() * 2) == 0,
@@ -3000,7 +3000,7 @@ DGPP_TEST(moe_decode_slot_path_is_bitwise_host_path_packq) {
       SmallCase c = make_small_case(cs.E, cs.H, cs.I, cs.K, cs.M, 0x9ACADE + cs.E + cs.M + bits + 77 * sf,
                                     false, false, bits, 16, sf, rit);
       c.alloc();
-      GlmMoeLayer layer(c.dev_w, c.cfg, std::max(cs.M, 1), /*decode_slots=*/cs.M,
+      MoeLayer layer(c.dev_w, c.cfg, std::max(cs.M, 1), /*decode_slots=*/cs.M,
                         /*graph_table_slots=*/1);
       std::vector<uint16_t> host(static_cast<size_t>(cs.M) * c.cfg.hidden);
       layer.enqueue(c.d_hidden, c.d_out, cs.M, nullptr);
@@ -3027,7 +3027,7 @@ DGPP_TEST(moe_decode_slot_path_is_bitwise_host_path_packq) {
       require(std::memcmp(host.data(), fused.data(), host.size() * 2) == 0,
               "packq decode slot path on the graph table bitwise the host chain");
       // Short prefills retain the GEMV arithmetic used by decode.
-      GlmMoeLayer cold(c.dev_w, c.cfg, std::max(cs.M, 1), /*decode_slots=*/cs.M);
+      MoeLayer cold(c.dev_w, c.cfg, std::max(cs.M, 1), /*decode_slots=*/cs.M);
       DGPP_CUDA_OK(cudaMemset(c.d_out, 0x7F, host.size() * 2));
       cold.enqueue_prefill(c.d_hidden, c.d_out, cs.M, nullptr, nullptr);
       DGPP_CUDA_OK(cudaDeviceSynchronize());
@@ -3058,7 +3058,7 @@ DGPP_TEST(moe_mixed346_expert_path_matches_oracle) {
     run_small_case(c, label.c_str(), dgpp::MoeExpertKernel::kGemv);
     std::vector<uint16_t> host(static_cast<size_t>(M) * c.cfg.hidden);
     std::memcpy(host.data(), c.d_out, host.size() * 2);
-    GlmMoeLayer layer(c.dev_w, c.cfg, std::max(M, 1), /*decode_slots=*/M, /*graph_table_slots=*/1);
+    MoeLayer layer(c.dev_w, c.cfg, std::max(M, 1), /*decode_slots=*/M, /*graph_table_slots=*/1);
     DGPP_CUDA_OK(cudaMemset(c.d_out, 0x7F, host.size() * 2));
     layer.enqueue_decode(c.d_hidden, c.d_out, M, nullptr, nullptr);
     DGPP_CUDA_OK(cudaDeviceSynchronize());
@@ -3104,7 +3104,7 @@ DGPP_TEST(moe_mixed346_input_sensitivity_probe) {
                             : make_small_case(E, H, I, K, M, 0x5E15, false, false, 4, 16, form,
                                               form == 2 ? dgpp::kMoeInputHadamard32 : dgpp::kMoeInputPlain);
     c.alloc();
-    GlmMoeLayer layer(c.dev_w, c.cfg, M, /*decode_slots=*/M);
+    MoeLayer layer(c.dev_w, c.cfg, M, /*decode_slots=*/M);
     layer.enqueue(c.d_hidden, c.d_out, M, nullptr);
     DGPP_CUDA_OK(cudaDeviceSynchronize());
     std::vector<uint16_t> base(static_cast<size_t>(M) * H);
@@ -3158,7 +3158,7 @@ DGPP_TEST(moe_mixed346_sliced_ranks_fold_matches_unsliced_oracle) {
     std::vector<std::vector<uint16_t>> partials;
     for (int rank = 0; rank < cs.world; ++rank) {
       RankSlice slice = RankSlice::make(c, rank, cs.world);
-      GlmMoeLayer layer(slice.dev_w, c.cfg, cs.M, /*decode_slots=*/cs.M);
+      MoeLayer layer(slice.dev_w, c.cfg, cs.M, /*decode_slots=*/cs.M);
       const size_t n = static_cast<size_t>(cs.M) * cs.H;
       layer.enqueue(c.d_hidden, slice.d_out, cs.M, nullptr);
       DGPP_CUDA_OK(cudaDeviceSynchronize());
@@ -3202,7 +3202,7 @@ DGPP_TEST(moe_sliced_ranks_fold_matches_unsliced_oracle_packq) {
       std::vector<std::vector<uint16_t>> partials;
       for (int rank = 0; rank < cs.world; ++rank) {
         RankSlice slice = RankSlice::make(c, rank, cs.world);
-        GlmMoeLayer layer(slice.dev_w, c.cfg, cs.M, /*decode_slots=*/cs.M);
+        MoeLayer layer(slice.dev_w, c.cfg, cs.M, /*decode_slots=*/cs.M);
         const size_t n = static_cast<size_t>(cs.M) * cs.H;
         layer.enqueue(c.d_hidden, slice.d_out, cs.M, nullptr);
         DGPP_CUDA_OK(cudaDeviceSynchronize());
@@ -3264,7 +3264,7 @@ DGPP_TEST(moe_exl3_decode_slot_path_is_bitwise_host_path) {
     SmallCase c = make_small_case(cs.E, cs.H, cs.I, cs.K, cs.M, 0xE7D0 + cs.M + cs.rb, false, false, 0, 16, 0, 0,
                                   nullptr, -1, cs.rb, cs.sb);
     c.alloc();
-    GlmMoeLayer layer(c.dev_w, c.cfg, std::max(cs.M, 1), /*decode_slots=*/cs.M, /*graph_table_slots=*/1);
+    MoeLayer layer(c.dev_w, c.cfg, std::max(cs.M, 1), /*decode_slots=*/cs.M, /*graph_table_slots=*/1);
     const size_t n = static_cast<size_t>(cs.M) * c.cfg.hidden;
     layer.enqueue(c.d_hidden, c.d_out, cs.M, nullptr);
     DGPP_CUDA_OK(cudaDeviceSynchronize());
@@ -3318,7 +3318,7 @@ DGPP_TEST(moe_exl3_sliced_ranks_fold_matches_unsliced_oracle) {
       // The rank's buffers' width: the widest slice any parity hands it (the
       // loader's local_inter); expert 0's own slice may be the narrower one.
       cfg.inter = static_cast<int>(dgpp::exl3_block_split_max(c.cfg.inter, cs.world));
-      GlmMoeLayer layer(slice.dev_w, cfg, cs.M, /*decode_slots=*/cs.M);
+      MoeLayer layer(slice.dev_w, cfg, cs.M, /*decode_slots=*/cs.M);
       const size_t n = static_cast<size_t>(cs.M) * cs.H;
       layer.enqueue(c.d_hidden, slice.d_out, cs.M, nullptr);
       DGPP_CUDA_OK(cudaDeviceSynchronize());

@@ -38,7 +38,7 @@
 #include <vector>
 
 #include "loaders/minijson.hpp"
-#include "models/glm/moe.hpp"
+#include "models/moe.hpp"
 
 namespace dgpp {
 
@@ -179,7 +179,7 @@ struct GlmDsaTextConfig {
     return expert_bits_of(l);
   }
 
-  // The routed chain's configuration (models/glm/moe.hpp): the GLM sigmoid
+  // The routed chain's configuration (models/moe.hpp): the GLM sigmoid
   // router, the shared expert in the chain, no swiglu clamps. `local_inter`
   // is this rank's slice of moe_intermediate_size.
   MoeConfig moe_config(int local_inter) const;

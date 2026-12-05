@@ -20,7 +20,7 @@
 // everything around it. No draft block yet (engine.mtp is refused).
 //
 // State per request slot: its blocks of the paged K/V pool for the FULL
-// layers (models/mimo/kv_pool.hpp at 128 / 128, 64-token blocks) and its
+// layers (models/kv_pool.hpp at 128 / 128, 64-token blocks) and its
 // rings of the window caches for the SLIDING layers
 // (models/ergo/window_cache.hpp). The prefix snapshot is the pool's block
 // list plus the sliding layers' windows.
@@ -57,7 +57,7 @@
 #include "models/ergo/layers.hpp"
 #include "models/ergo/loader.hpp"
 #include "models/ergo/window_cache.hpp"
-#include "models/mimo/kv_pool.hpp"
+#include "models/kv_pool.hpp"
 
 namespace dgpp {
 

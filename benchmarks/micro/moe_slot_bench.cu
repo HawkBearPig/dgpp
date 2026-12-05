@@ -41,8 +41,8 @@
 
 #include "common/cuda_check.hpp"
 #include "common/dtypes.hpp"
-#include "models/glm/moe.hpp"
-#include "models/glm/moe_layer.hpp"
+#include "models/moe.hpp"
+#include "models/moe_layer.hpp"
 
 namespace {
 uint32_t hash32(uint64_t x) {
@@ -225,7 +225,7 @@ int main(int argc, char** argv) {
     }
   }
 
-  dgpp::GlmMoeLayer layer(w, cfg, rows, /*decode_slots=*/prefill ? 2 : rows);
+  dgpp::MoeLayer layer(w, cfg, rows, /*decode_slots=*/prefill ? 2 : rows);
   std::vector<uint16_t> hidden(size_t(rows) * H);
   for (size_t i = 0; i < hidden.size(); ++i) hidden[i] = bf16_of((float(hash32(9 + i) & 0xFFFF) / 65536.f - 0.5f) * 2.f);
   DevBuf dh(hidden.size() * 2), dout(hidden.size() * 2);

@@ -532,7 +532,7 @@ GlmDsaModel::MemoryPlan GlmDsaModel::plan_memory(const GlmDsaTextConfig& cfg, in
     const MoeConfig moe_cfg = cfg.moe_config(static_cast<int>(geo.local_inter));
     const int slots = residency == GlmDsaResidency::Resident ? cfg.num_moe_layers() + (mtp ? 1 : 0) : 0;
     size_t moe_pinned = 0;
-    const size_t moe_dev = GlmMoeLayer::scratch_bytes(moe_cfg, max_tokens, rows, slots, &moe_pinned);
+    const size_t moe_dev = MoeLayer::scratch_bytes(moe_cfg, max_tokens, rows, slots, &moe_pinned);
     plan.add("moe scratch (routed slots, shared expert, graph tables)", moe_dev, moe_pinned);
   }
   if (mtp) plan.add("draft head screen (2-bit rotated head copy, scratch)", DraftHead::plan_bytes(static_cast<int>(V), cfg.hidden_size, rows));
@@ -614,7 +614,7 @@ void GlmDsaModel::build_layer_objects(const GlmDsaLayerResident& r) {
   if (r.moe) {
     const MoeWeights w = moe_view(r.moe_w, cfg_.expert_input_hadamard32_of(r.layer), cfg_.expert_activation_bits_of(r.layer) == 8);
     if (!moe_) {
-      moe_ = std::make_unique<GlmMoeLayer>(w, moe_cfg_, max_tokens_, max_decode_rows_, table_slots());
+      moe_ = std::make_unique<MoeLayer>(w, moe_cfg_, max_tokens_, max_decode_rows_, table_slots());
     } else {
       moe_->rebind(w);
     }

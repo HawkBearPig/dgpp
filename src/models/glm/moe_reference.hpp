@@ -9,7 +9,7 @@
 #include <cstdint>
 #include <vector>
 
-#include "models/glm/moe.hpp"
+#include "models/moe.hpp"
 
 namespace dgpp {
 

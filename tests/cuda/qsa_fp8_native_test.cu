@@ -9,6 +9,7 @@
 #include "common/test.hpp"
 #include "kda_test_helpers.hpp"
 #include "kernels/latent_format.hpp"
+#include "kernels/paged_kv_append.hpp"
 #include "kernels/qsa.hpp"
 
 using namespace dgpp;
@@ -200,7 +201,7 @@ DGPP_TEST(qsa_fp8_append_covers_every_head_and_skips_padding) {
     auto table = upload(std::vector<int32_t>{1, 0});
     auto kc = upload(std::vector<uint8_t>(2 * block * width, 0x55)), vc = upload(std::vector<uint8_t>(2 * block * width, 0x55));
     auto ks = upload(std::vector<float>(2 * block * heads, -13.f)), vs = upload(std::vector<float>(2 * block * heads, -13.f));
-    qsa_kv_append(k.as<uint16_t>(), row_stride, v.as<uint16_t>(), row_stride, req.as<int32_t>(),
+    paged_kv_append(k.as<uint16_t>(), row_stride, v.as<uint16_t>(), row_stride, req.as<int32_t>(),
         pos.as<int64_t>(), rows, table.as<int32_t>(), 1, block, heads, D,
         reinterpret_cast<uint16_t*>(kc.p), reinterpret_cast<uint16_t*>(vc.p), ks.as<float>(), vs.as<float>(), stream);
     DGPP_CUDA_OK(cudaStreamSynchronize(stream));

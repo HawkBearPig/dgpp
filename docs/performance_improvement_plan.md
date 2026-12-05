@@ -257,10 +257,10 @@ regression at C1/C2. Capacity increases alone do not satisfy this gate.
 
 | Project | Code and proposed change | Evidence / gate |
 |---|---|---|
-| Packed int4/int8 GEMM | [packq_gemv.cu](../src/kernels/packq_gemv.cu), [glm_moe.cu](../src/kernels/moe.cu), [full GLM model](../src/models/glm_dsa/model.cpp): dense and grouped expert tile kernels that unpack each weight tile once and use tensor cores across prompt rows | The documented 7–9.5 ms/token full-GLM prefill is a specific missing-kernel case. Preserve offset-code/group-scale semantics; test dequantization, accumulations, logits and task quality |
+| Packed int4/int8 GEMM | [packq_gemv.cu](../src/kernels/packq_gemv.cu), [moe.cu](../src/kernels/moe.cu), [full GLM model](../src/models/glm_dsa/model.cpp): dense and grouped expert tile kernels that unpack each weight tile once and use tensor cores across prompt rows | The documented 7–9.5 ms/token full-GLM prefill is a specific missing-kernel case. Preserve offset-code/group-scale semantics; test dequantization, accumulations, logits and task quality |
 | Broaden stream-ordered folds | [tp_bus.hpp](../src/engine/tp_bus.hpp), [dgpp_serve.cpp](../apps/dgpp_serve.cpp): A/B the existing stream reducer on Qwen/GLM families | It is currently selected only for DeepSeek. Boundaries larger than one latency slot still synchronize and use host-driven bulk, so this primarily targets short/chunked prefill |
 | Stream-ordered bulk collectives | [collective_bus.cpp](../src/net/collective_bus.cpp), [bus_kernel.cu](../src/net/bus_kernel.cu): remove host round trips at large boundaries, retain canonical reduction order and buffer lifetime | Measure network wait versus copy/fold/host time first. The current small-message reducer does not implement this |
-| Expert prefill tiles | [glm_moe.cu](../src/kernels/moe.cu): require evidence of avoidable traffic or instruction cost before another tile sweep; measure FP8 and FP4 separately | The small-chunk FP8 investigation rejected three variants. Recorded median-route gate/down memory fills were within about 1% of one selected-weight payload. The earlier 8K-chunk experiment bought only 3.6% for 17 GiB/rank |
+| Expert prefill tiles | [moe.cu](../src/kernels/moe.cu): require evidence of avoidable traffic or instruction cost before another tile sweep; measure FP8 and FP4 separately | The small-chunk FP8 investigation rejected three variants. Recorded median-route gate/down memory fills were within about 1% of one selected-weight payload. The earlier 8K-chunk experiment bought only 3.6% for 17 GiB/rank |
 | Attention/recurrence | Qwen QSA and GDN, GLM-4.7 GQA: tiled attention and a chunk-parallel recurrence only where a new profile justifies them | Larger numerical projects; validate state continuation and target decisions, not only isolated kernel time |
 
 Only after stream-ordered bulk works, test overlap of a row block's fold
@@ -282,7 +282,7 @@ after profiles establish the fraction of time each project can affect.
 
 ### Expert reuse beyond ordering
 
-[`GlmMoeLayer::enqueue_decode_impl`](../src/models/glm/moe_layer.cpp)
+[`MoeLayer::enqueue_decode_impl`](../src/models/moe_layer.cpp)
 already orders slots by expert for locality. Sorting is not a new feature
 to add. Investigate explicit multi-row reuse within each expert: form
 device-side segments, stream a tile for several assigned rows, and write

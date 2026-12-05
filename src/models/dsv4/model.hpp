@@ -56,7 +56,7 @@
 #include "models/dsv4/loader.hpp"
 #include "models/dsv4/state.hpp"
 #include "models/glm/mhc.hpp"
-#include "models/glm/moe_layer.hpp"
+#include "models/moe_layer.hpp"
 
 namespace dgpp {
 
@@ -296,7 +296,7 @@ class Dsv4Model : public SessionModel<Dsv4Model> {
   int world_ = 1;
 
   std::unique_ptr<Dsv4AttnLayer> attn_;
-  std::unique_ptr<GlmMoeLayer> moe_;
+  std::unique_ptr<MoeLayer> moe_;
   Dsv4StatePool pool_;
   void* attn_scratch_ = nullptr;
   size_t attn_scratch_bytes_ = 0;

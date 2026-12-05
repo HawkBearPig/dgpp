@@ -19,7 +19,7 @@
 #include <vector>
 
 #include "loaders/minijson.hpp"
-#include "models/glm/moe.hpp"
+#include "models/moe.hpp"
 
 namespace dgpp {
 
@@ -76,7 +76,7 @@ struct Glm4TextConfig {
   int num_moe_layers() const { return num_hidden_layers - first_k_dense_replace; }
   int shared_expert_inter() const { return n_shared_experts * moe_intermediate_size; }
   int q_heads_per_kv() const { return num_attention_heads / num_key_value_heads; }
-  // The routed chain's configuration (models/glm/moe.hpp): the GLM sigmoid
+  // The routed chain's configuration (models/moe.hpp): the GLM sigmoid
   // router, the shared expert in the chain, no swiglu clamps. `local_inter`
   // is this rank's slice of moe_intermediate_size.
   MoeConfig moe_config(int local_inter) const;

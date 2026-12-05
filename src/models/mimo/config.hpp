@@ -30,7 +30,7 @@
 #include <vector>
 
 #include "loaders/minijson.hpp"
-#include "models/glm/moe.hpp"
+#include "models/moe.hpp"
 
 namespace dgpp {
 
@@ -124,7 +124,7 @@ struct MimoTextConfig {
   int64_t qkv_rows(int l) const { return qkv_chunk_rows(l) * qkv_chunks(); }
   int64_t qkv_scale_rows(int l) const { return ((qkv_chunk_rows(l) + fp8_block - 1) / fp8_block) * qkv_chunks(); }
   int64_t o_proj_cols() const { return static_cast<int64_t>(num_attention_heads) * v_head_dim; }
-  // The routed chain's configuration (models/glm/moe.hpp): the sigmoid
+  // The routed chain's configuration (models/moe.hpp): the sigmoid
   // router with its selection bias, no shared expert, no swiglu clamps.
   // `local_inter` is this rank's slice of moe_intermediate_size.
   MoeConfig moe_config(int local_inter) const;

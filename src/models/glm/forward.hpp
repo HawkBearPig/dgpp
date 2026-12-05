@@ -37,7 +37,7 @@
 #include "models/dsa_layer.hpp"
 #include "models/dsa_state.hpp"
 #include "models/glm/loader.hpp"
-#include "models/glm/moe_layer.hpp"
+#include "models/moe_layer.hpp"
 #include "models/glm/trace.hpp"
 #include "models/glm/tp.hpp"
 #include "models/kda_layer.hpp"
@@ -1023,7 +1023,7 @@ class GlmDiagnosticModel : public PrefillReporting {
   DsaStatePool pool_;
   std::unique_ptr<KdaLayer> kda_;
   std::unique_ptr<DsaLayer> dsa_;
-  std::unique_ptr<GlmMoeLayer> moe_;
+  std::unique_ptr<MoeLayer> moe_;
   cudaStream_t stream_ = nullptr;
   // L2 weight prefetch for decode rows (kernels/l2_prefetch.hpp): fed at
   // the block boundaries and by the attention layers; joined before the

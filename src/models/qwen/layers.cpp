@@ -21,6 +21,7 @@
 #include "kernels/dsa.hpp"
 #include "kernels/gdn_chunk.hpp"
 #include "kernels/kda.hpp"
+#include "kernels/paged_kv_append.hpp"
 #include "kernels/qsa.hpp"
 #include "kernels/rope_scaling.hpp"
 #include "kernels/qwen_gr.hpp"
@@ -975,13 +976,13 @@ void QwenQsaLayer::project_rows(const uint16_t* x, int tokens, const QwenQsaRows
                              cache.blocks_per_request, cache.block_tokens, T, lkv_, D, rotary_,
                              eps_, mscale_, reinterpret_cast<uint8_t*>(cache.k_cache),
                              cache.k_scale, stream);
-    qsa_kv_append(nullptr, 0, v_, KW, d_req, d_pos, T, cache.block_tables,
+    paged_kv_append(nullptr, 0, v_, KW, d_req, d_pos, T, cache.block_tables,
                   cache.blocks_per_request, cache.block_tokens, lkv_, D, cache.k_cache,
                   cache.v_cache, cache.k_scale, cache.v_scale, stream);
   } else {
     qsa_norm_rope_bf16(k_, KW, D, w_.k_norm, d_pos, d_inv_freq_, kn_, KW, T, lkv_, D, rotary_, eps_,
                        mscale_, stream);
-    qsa_kv_append(kn_, KW, v_, KW, d_req, d_pos, T, cache.block_tables, cache.blocks_per_request,
+    paged_kv_append(kn_, KW, v_, KW, d_req, d_pos, T, cache.block_tables, cache.blocks_per_request,
                   cache.block_tokens, lkv_, D, cache.k_cache, cache.v_cache, cache.k_scale,
                   cache.v_scale, stream);
   }
@@ -1228,10 +1229,10 @@ void QwenFullAttnLayer::project_rows(const uint16_t* x, int tokens, const QwenQs
   // The caches: K/V rows (no compressed keys, no ring); the fp8 storage
   // form writes e4m3 codes at the layer's shipped scales.
   if (cache.fp8)
-    qsa_kv_append_fp8(kn_, KW, v_, KW, d_req, d_pos, T, cache.block_tables, cache.blocks_per_request,
+    paged_kv_append_fp8(kn_, KW, v_, KW, d_req, d_pos, T, cache.block_tables, cache.blocks_per_request,
                       cache.block_tokens, lkv_, D, w_.kv_scales, cache.k8, cache.v8, stream);
   else
-    qsa_kv_append(kn_, KW, v_, KW, d_req, d_pos, T, cache.block_tables, cache.blocks_per_request,
+    paged_kv_append(kn_, KW, v_, KW, d_req, d_pos, T, cache.block_tables, cache.blocks_per_request,
                   cache.block_tokens, lkv_, D, cache.k_cache, cache.v_cache, nullptr, nullptr, stream);
 }
 

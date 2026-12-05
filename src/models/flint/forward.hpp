@@ -57,7 +57,7 @@
 #include "models/flint/config.hpp"
 #include "models/flint/layers.hpp"
 #include "models/flint/loader.hpp"
-#include "models/mimo/kv_pool.hpp"
+#include "models/kv_pool.hpp"
 #include "models/qwen/moe_layer.hpp"
 
 namespace dgpp {

@@ -325,7 +325,7 @@ size_t QwenMoeLayer::scratch_bytes(const MoeConfig& cfg, int64_t shared_inter,
   const size_t M = static_cast<size_t>(std::max(max_tokens, 0));
   const size_t H = static_cast<size_t>(cfg.hidden);
   const size_t S = static_cast<size_t>(std::max<int64_t>(shared_inter, 0));
-  size_t dev = GlmMoeLayer::scratch_bytes(cfg, max_tokens, decode_slots, graph_table_slots, pinned_bytes);
+  size_t dev = MoeLayer::scratch_bytes(cfg, max_tokens, decode_slots, graph_table_slots, pinned_bytes);
   dev += M * H * sizeof(float) * 2;  // d_acc_, d_sdown_
   dev += M * S * 2 * 3;              // d_sgate_, d_sup_, d_sact_
   dev += M * sizeof(float);          // d_sw_

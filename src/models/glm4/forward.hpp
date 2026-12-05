@@ -54,7 +54,7 @@
 #include "kernels/gemm.hpp"
 #include "kernels/spec_step.hpp"
 #include "kernels/l2_prefetch.hpp"
-#include "models/glm/moe_layer.hpp"
+#include "models/moe_layer.hpp"
 #include "models/glm4/config.hpp"
 #include "models/glm4/kv_pool.hpp"
 #include "models/glm4/layers.hpp"
@@ -212,7 +212,7 @@ class Glm4Model : public SessionModel<Glm4Model> {
   // Layer objects (built at first use, rebound per layer).
   std::unique_ptr<Glm4AttentionLayer> attn_;
   std::unique_ptr<Glm4DenseMlp> dense_;
-  std::unique_ptr<GlmMoeLayer> moe_;
+  std::unique_ptr<MoeLayer> moe_;
 
   Glm4KvPool pool_;  // every layer's paged K/V (the draft's too)
 

@@ -27,7 +27,7 @@
 #include "engine/cache_planes.hpp"
 #include "engine/paged_blocks.hpp"
 #include "engine/session_model.hpp"
-#include "models/glm/moe.hpp"
+#include "models/moe.hpp"
 #include "models/qwen/dflash.hpp"
 #include "models/qwen/moe_layer.hpp"
 #include "kernels/bf12_companions.hpp"

@@ -191,7 +191,7 @@ inline Fp4Matrix fp4_rows_view(const Fp4Matrix& m, int64_t row_start,
 //     float(scales[n][k/128]), exact in fp32 (an 8-bit integer times a
 //     bf16). 4-bit only. The checkpoint rotated the routed experts' inputs
 //     by a 32-wide Hadamard before quantizing (the layer's
-//     routed_input_transform, models/glm/moe.hpp), which is not a matrix
+//     routed_input_transform, models/moe.hpp), which is not a matrix
 //     property: the matrix is a plain [N, K] weight in the rotated basis.
 //   kPackedScaleBf16G128Mixed346 (3, 2026-10-09): the Mixed346 format
 //     (HawkBearPig/GLM-5.3-Mixed346-GPTQ-H32-A8-g128, its FORMAT.md): a
@@ -203,7 +203,7 @@ inline Fp4Matrix fp4_rows_view(const Fp4Matrix& m, int64_t row_start,
 //     at 3 bits, kNf4i8Codebook at 4, code - 32 at 6 — times the scale,
 //     exact in fp32. The activations those matrices multiply are the
 //     checkpoint's INT8 codes (H32-rotated rows, one fp32 scale per 128
-//     values: kMoeInputHadamard32Int8, models/glm/moe.hpp), a layer
+//     values: kMoeInputHadamard32Int8, models/moe.hpp), a layer
 //     property; a layer mixes such triples with baseline (format 0, int4
 //     g64, bf16 activations) triples expert by expert.
 constexpr int kPackedGroup = 64;  // elements per bf16 group scale (format 0)

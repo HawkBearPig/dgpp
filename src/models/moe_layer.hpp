@@ -23,7 +23,7 @@
 #include <cuda_runtime.h>
 
 #include "kernels/moe_launch.hpp"
-#include "models/glm/moe.hpp"
+#include "models/moe.hpp"
 
 namespace dgpp {
 
@@ -47,7 +47,7 @@ struct MoeTraceStaging {
 // rows and the GEMV core re-read every expert once per four of them.
 enum class MoeExpertKernel { kGemv, kMma };
 
-class GlmMoeLayer {
+class MoeLayer {
  public:
   // weights: device-visible pointers (e.g. GlmLayerStream's GlmMoeResident
   // wired into MoeWeights); they must outlive this layer.
@@ -67,12 +67,12 @@ class GlmMoeLayer {
   // stale); the shared DEVICE destination stays safe because the
   // replay's memcpy nodes and kernels serialize on the stream. 0 keeps
   // the single shared pinned buffer (the eager path).
-  GlmMoeLayer(const MoeWeights& weights, const MoeConfig& cfg,
+  MoeLayer(const MoeWeights& weights, const MoeConfig& cfg,
               int max_tokens, int decode_slots = 0,
               int graph_table_slots = 0);
-  ~GlmMoeLayer();
-  GlmMoeLayer(const GlmMoeLayer&) = delete;
-  GlmMoeLayer& operator=(const GlmMoeLayer&) = delete;
+  ~MoeLayer();
+  MoeLayer(const MoeLayer&) = delete;
+  MoeLayer& operator=(const MoeLayer&) = delete;
 
   // out[tokens, hidden] = routed_sum + shared(hidden); out is zeroed
   // internally and accumulated in place. Synchronizes the stream once.

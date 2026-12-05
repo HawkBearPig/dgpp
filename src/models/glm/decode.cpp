@@ -1029,7 +1029,7 @@ void GlmDiagnosticModel::session_graph_prepare() {
     const GlmLayerResident& r = stack_layer(layer);
     const GlmLayerBound b = bind_layer(r, /*dense_mlp=*/false);
     if (!moe_)
-      moe_ = std::make_unique<GlmMoeLayer>(*b.moe, moe_cfg_, max_tokens_,
+      moe_ = std::make_unique<MoeLayer>(*b.moe, moe_cfg_, max_tokens_,
                                            max_decode_rows_, moe_graph_slots());
     moe_->rebind(*b.moe);
     moe_->prepare_graph_table(moe_ordinal++, stream_);
@@ -1793,7 +1793,7 @@ GlmDiagnosticModel::Outputs GlmDiagnosticModel::session_run_rows(
       }
     } else {
       if (!moe_) {
-        moe_ = std::make_unique<GlmMoeLayer>(*b.moe, moe_cfg_, max_tokens_,
+        moe_ = std::make_unique<MoeLayer>(*b.moe, moe_cfg_, max_tokens_,
                                              max_decode_rows_);
       } else {
         moe_->rebind(*b.moe);

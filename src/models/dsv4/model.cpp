@@ -369,7 +369,7 @@ Dsv4Model::MemoryPlan Dsv4Model::plan_memory(const Dsv4Config& cfg, int max_toke
     const MoeConfig moe_cfg = cfg.moe_config(static_cast<int>(geo.local_inter));
     const int slots = residency == Dsv4Residency::Resident ? (mtp ? cfg.max_layer() : cfg.num_hidden_layers) : 0;
     size_t moe_pinned = 0;
-    const size_t moe_dev = GlmMoeLayer::scratch_bytes(moe_cfg, max_tokens, rows, slots, &moe_pinned);
+    const size_t moe_dev = MoeLayer::scratch_bytes(moe_cfg, max_tokens, rows, slots, &moe_pinned);
     plan.add("moe scratch (routed slots, shared expert, graph tables)", moe_dev, moe_pinned);
   }
   if (staging > 0) {
@@ -440,7 +440,7 @@ void Dsv4Model::build_layer_objects(const Dsv4LayerResident& r) {
   if (!moe_) {
     const int slots =
         loader_.residency() == Dsv4Residency::Resident ? (mtp_ ? cfg_.max_layer() : cfg_.num_hidden_layers) : 0;
-    moe_ = std::make_unique<GlmMoeLayer>(moe_view(r.moe), moe_cfg_, max_tokens_, max_decode_rows_, slots);
+    moe_ = std::make_unique<MoeLayer>(moe_view(r.moe), moe_cfg_, max_tokens_, max_decode_rows_, slots);
   } else {
     moe_->rebind(moe_view(r.moe));
   }

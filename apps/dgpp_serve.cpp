@@ -98,7 +98,7 @@
 #include "models/glm/fabric_engine.hpp"
 #include "models/glm/forward.hpp"
 #include "models/glm/gen_engine.hpp"
-#include "models/glm/moe_layer.hpp"
+#include "models/moe_layer.hpp"
 #include "models/glm4/config.hpp"
 #include "models/glm4/forward.hpp"
 #include "models/glm_dsa/config.hpp"
@@ -610,7 +610,7 @@ struct QwenFamily final : ServeFamily {
   void build_model(dgpp::BoundaryReducer* reducer, int rank, int world_, bool fabric, int forward_rows,
                    int64_t pool_tokens, int slots, bool mtp, int decode_rows) override {
     // The resident image cache: the same directory the process configured
-    // for the GLM loader (prepare_serving_process).
+    // at startup (prepare_serving_process).
     dgpp::QwenLayerStream::set_resident_image_dir(dgpp::resident_image_dir());
     model = std::make_unique<dgpp::QwenModel>(
         cfg, ckpt, forward_rows, pool_tokens,
@@ -992,7 +992,7 @@ struct MimoFamily final : ServeFamily {
   dgpp::MimoTextConfig cfg;
   std::string ckpt;
   // The K/V pool's format (engine.kv_dtype): bf16, or the fp8 row form per
-  // head (models/mimo/kv_pool.hpp) — the fp4 latent forms are the GLM DSA
+  // head (models/kv_pool.hpp) — the fp4 latent forms are the GLM DSA
   // caches' alone and are refused here by name.
   dgpp::LatentFormat kv_format = dgpp::LatentFormat::kBf16;
   std::unique_ptr<dgpp::MimoModel> model;
@@ -1098,7 +1098,7 @@ struct DoryFamily final : ServeFamily {
   void build_model(dgpp::BoundaryReducer*, int, int, bool, int forward_rows, int64_t pool_tokens,
                    int slots, bool, int decode_rows) override {
     // The resident image cache: the same directory the process configured
-    // for the GLM loader (prepare_serving_process), so paths.resident_cache
+    // at startup (prepare_serving_process), so paths.resident_cache
     // applies (docs/adding_a_model.md §2).
     dgpp::DoryLayerStream::set_resident_image_dir(dgpp::resident_image_dir());
     model = std::make_unique<dgpp::DoryModel>(cfg, ckpt, forward_rows, pool_tokens,
@@ -1592,7 +1592,7 @@ struct Qwen35Family final : ServeFamily {
   void build_model(dgpp::BoundaryReducer* reducer, int rank, int world_, bool fabric, int forward_rows,
                    int64_t pool_tokens, int slots, bool mtp, int decode_rows) override {
     // The resident image cache: the same directory the process configured
-    // for the GLM loader (prepare_serving_process).
+    // at startup (prepare_serving_process).
     dgpp::Qwen35LayerStream::set_resident_image_dir(dgpp::resident_image_dir());
     model = std::make_unique<dgpp::Qwen35Model>(
         cfg, ckpt, forward_rows, pool_tokens,
@@ -3462,7 +3462,7 @@ int main(int argc, char** argv) {
   }
   dgpp::packq_gemm_set_form(expert_form);
   dgpp::packq_gemm_set_prefetch(expert_gemm_prefetch);
-  dgpp::GlmMoeLayer::set_prefill_options(prefill_bf16_partials, prefill_fold_scales, expert_tile_list,
+  dgpp::MoeLayer::set_prefill_options(prefill_bf16_partials, prefill_fold_scales, expert_tile_list,
                                          expert_gemm_pair);
   dgpp::QwenLayerStream::set_prefill_fp8_gemm(prefill_fp8_gemm);
   // The Qwen3.8-27B family's two opt-in FP8 levers beyond its checkpoint

@@ -1641,6 +1641,25 @@ void launch_moe_grouped_gemv_f32(const uint16_t* act, size_t act_stride,
 }
 
 namespace {
+__global__ void compact_segments_kernel(const MoeSegment* input, MoeSegment* output, int experts,
+                                        int capacity) {
+  dgpp_pdl_wait();
+  __shared__ int counts[32];
+  const int e = threadIdx.x, lane = e % 32, warp = e / 32;
+  const bool live = e < experts && input[e].rows > 0;
+  const unsigned mask = __ballot_sync(~0u, live);
+  if (lane == 0) counts[warp] = __popc(mask);
+  __syncthreads();
+  int before = 0, total = 0;
+  for (int w = 0; w < blockDim.x / 32; ++w) {
+    if (w < warp) before += counts[w];
+    total += counts[w];
+  }
+  const int at = before + __popc(mask & ((1u << lane) - 1));
+  if (live && at < capacity) output[at] = input[e];
+  if (e >= total && e < capacity) output[e] = MoeSegment{};
+}
+
 // The compact tile list (moe_launch.hpp): one block scans the
 // segments' tile counts and writes every segment's tiles at its offset.
 __global__ void moe_tile_list_kernel(const MoeSegment* __restrict__ segs, int n_segs,
@@ -1668,6 +1687,16 @@ void launch_moe_tile_list(const MoeSegment* segs, int n_segs, int tile_rows,
   if (n_segs < 1 || n_segs > 65535 || tile_rows < 1)
     throw std::invalid_argument("moe tile list: n_segs or tile_rows out of range");
   moe_tile_list_kernel<<<1, kSegmentThreads, 0, stream>>>(segs, n_segs, tile_rows, tiles, count);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+
+void compact_moe_segments(const MoeSegment* input, MoeSegment* output, int experts,
+                          int capacity, cudaStream_t stream) {
+  if (!input || !output || input == output || experts < 1 || experts > 1024 || capacity < 1 ||
+      capacity > experts)
+    throw std::invalid_argument("MoE segment compaction geometry");
+  compact_segments_kernel<<<1, (experts + 31) / 32 * 32, 0, stream>>>(input, output, experts,
+                                                                      capacity);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
@@ -2145,7 +2174,7 @@ namespace {
 // us staged, 549 -> 577 cold), because an expert two rows share is served
 // to its second slot from L2 only while its lines are not the first
 // evicted. So the layer asks for it at one row with the shared expert in
-// the slots (GlmMoeLayer's decode). The loads' values are the same either
+// the slots (MoeLayer's decode). The loads' values are the same either
 // way: bitwise. The mixed pair and the down kernel keep plain loads.
 constexpr bool kFp4SlotStreaming = false;
 

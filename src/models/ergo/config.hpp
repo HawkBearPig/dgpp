@@ -39,7 +39,7 @@
 #include <vector>
 
 #include "loaders/minijson.hpp"
-#include "models/glm/moe.hpp"
+#include "models/moe.hpp"
 
 namespace dgpp {
 

@@ -502,7 +502,7 @@ Dsv41Model::MemoryPlan Dsv41Model::plan_memory(const Dsv41TextConfig& cfg, int m
     const MoeConfig moe_cfg = cfg.moe_config(static_cast<int>(geo.local_inter), false);
     const int slots = residency == Dsv41Residency::Resident ? cfg.num_hidden_layers : 0;
     size_t moe_pinned = 0;
-    const size_t moe_dev = GlmMoeLayer::scratch_bytes(moe_cfg, max_tokens, rows, slots, &moe_pinned);
+    const size_t moe_dev = MoeLayer::scratch_bytes(moe_cfg, max_tokens, rows, slots, &moe_pinned);
     plan.add("moe scratch (routed slots, shared expert, graph tables)", moe_dev, moe_pinned);
     if (s_default_prefill_act_native)
       // engine.prefill_activations native: the attention's codes of its
@@ -511,12 +511,12 @@ Dsv41Model::MemoryPlan Dsv41Model::plan_memory(const Dsv41TextConfig& cfg, int m
       // smaller) and the expert chain's workspace, each allocated at the
       // first prompt walk.
       plan.add("prefill activation recipe (the prompt rows' FP8 codes and their dequantized copies)",
-               M * H * sizeof(uint16_t) + GlmMoeLayer::act_recipe_bytes(moe_cfg, max_tokens));
+               M * H * sizeof(uint16_t) + MoeLayer::act_recipe_bytes(moe_cfg, max_tokens));
     if (mtp) {
       const MoeConfig draft_cfg = cfg.moe_config(static_cast<int>(geo.local_inter), true);
       const int draft_slots = residency == Dsv41Residency::Resident ? cfg.num_nextn_predict_layers : 0;
       size_t draft_pinned = 0;
-      const size_t draft_dev = GlmMoeLayer::scratch_bytes(draft_cfg, max_tokens, rows, draft_slots, &draft_pinned);
+      const size_t draft_dev = MoeLayer::scratch_bytes(draft_cfg, max_tokens, rows, draft_slots, &draft_pinned);
       plan.add("dspark moe scratch (the draft stages' routed chain)", draft_dev, draft_pinned);
       plan.add("draft head screen (2-bit rotated head copy, scratch)", DraftHead::plan_bytes(static_cast<int>(V), cfg.hidden_size, rows));
     }
@@ -633,7 +633,7 @@ void Dsv41Model::build_layer_objects(const Dsv41LayerResident& r) {
   if (cfg_.is_draft(r.layer)) {
     if (!draft_moe_) {
       const int slots = loader_.residency() == Dsv41Residency::Resident ? cfg_.num_nextn_predict_layers : 0;
-      draft_moe_ = std::make_unique<GlmMoeLayer>(moe_view(r.moe), draft_moe_cfg_, max_tokens_, max_decode_rows_, slots);
+      draft_moe_ = std::make_unique<MoeLayer>(moe_view(r.moe), draft_moe_cfg_, max_tokens_, max_decode_rows_, slots);
     } else {
       draft_moe_->rebind(moe_view(r.moe));
     }
@@ -641,7 +641,7 @@ void Dsv41Model::build_layer_objects(const Dsv41LayerResident& r) {
   }
   if (!moe_) {
     const int slots = loader_.residency() == Dsv41Residency::Resident ? cfg_.num_hidden_layers : 0;
-    moe_ = std::make_unique<GlmMoeLayer>(moe_view(r.moe), moe_cfg_, max_tokens_, max_decode_rows_, slots);
+    moe_ = std::make_unique<MoeLayer>(moe_view(r.moe), moe_cfg_, max_tokens_, max_decode_rows_, slots);
     moe_->set_act_qdq_fp8_block(prefill_act_native_);
   } else {
     moe_->rebind(moe_view(r.moe));

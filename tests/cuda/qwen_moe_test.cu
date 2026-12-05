@@ -28,7 +28,7 @@
 #include "kernels/qwen_moe.hpp"
 #include "kernels/scale_gemm.hpp"
 #include "loaders/fp8_quant.hpp"
-#include "models/glm/moe.hpp"
+#include "models/moe.hpp"
 #include "models/glm/moe_reference.hpp"
 #include "models/qwen/moe_layer.hpp"
 #include "models/qwen/moe_reference.hpp"
@@ -101,6 +101,18 @@ RouterRun run_router(const MoeConfig& cfg, int tokens, const uint16_t* d_x,
 }
 
 }  // namespace
+
+DGPP_TEST(qwen_moe_missing_routed_weights_names_the_shared_layer) {
+  dgpp::CublasLtGemm gemm;
+  const auto cfg = QwenMoeLayer::routed_config(128, 128, 4, 2, true);
+  try {
+    QwenMoeLayer layer(QwenMoeWeights{}, cfg, gemm, 1);
+  } catch (const std::invalid_argument& error) {
+    require(std::string(error.what()) == "MoeLayer: null weight pointer", error.what());
+    return;
+  }
+  throw std::runtime_error("missing routed weights were accepted");
+}
 
 DGPP_TEST(qwen_moe_softmax_router_matches_the_oracle_at_real_geometry) {
   MoeConfig cfg = QwenMoeLayer::routed_config(2560, 640, 512, 10, true);

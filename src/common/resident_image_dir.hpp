@@ -15,6 +15,7 @@ namespace dgpp {
 
 // The directory new resident images are written to and read from; empty when
 // the cache is off. Set once at startup (configure_resident_image_cache).
+void configure_resident_image_cache(int rank);
 void set_resident_image_dir(const std::string& dir);
 const std::string& resident_image_dir();
 

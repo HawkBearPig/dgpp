@@ -33,8 +33,8 @@
 #include "kernels/mimo_attn.hpp"
 #include "kernels/qsa.hpp"
 #include "kernels/scale_gemm.hpp"
-#include "models/glm/moe.hpp"
-#include "models/glm/moe_layer.hpp"
+#include "models/moe.hpp"
+#include "models/moe_layer.hpp"
 
 namespace {
 
@@ -289,7 +289,7 @@ int main(int argc, char** argv) {
   mw.router_gate = router->as<uint16_t>();
   mw.router_bias = dbias.as<float>();
   mw.experts_fp4 = experts.data();
-  dgpp::GlmMoeLayer moe(mw, mcfg, rows, rows, 1);
+  dgpp::MoeLayer moe(mw, mcfg, rows, rows, 1);
   moe.prepare_graph_table(0, s);
   DGPP_CUDA_OK(cudaStreamSynchronize(s));
   const double expert_bytes = double(TOPK) * 3.0 * (double(H) * I / 2 + double(H) * I / 32);

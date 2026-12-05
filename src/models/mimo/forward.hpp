@@ -63,9 +63,9 @@
 #include "kernels/spec_step.hpp"
 #include "kernels/l2_prefetch.hpp"
 #include "kernels/latent_format.hpp"
-#include "models/glm/moe_layer.hpp"
+#include "models/moe_layer.hpp"
 #include "models/mimo/config.hpp"
-#include "models/mimo/kv_pool.hpp"
+#include "models/kv_pool.hpp"
 #include "models/mimo/layers.hpp"
 #include "models/mimo/loader.hpp"
 
@@ -92,7 +92,7 @@ class MimoModel : public SessionModel<MimoModel> {
   // batch's row ceiling — the slots times the verify rows per request (1 +
   // the MTP depth), the serving app's derivation (engine/decode_outputs.hpp);
   // 0 = kDecodeRows, the floor.
-  // kv_format: the K/V pool's storage (models/mimo/kv_pool.hpp: bf16, or the
+  // kv_format: the K/V pool's storage (models/kv_pool.hpp: bf16, or the
   // fp8 row form per head — engine.kv_dtype).
   MimoModel(const MimoTextConfig& cfg, const std::string& checkpoint_dir, int max_tokens,
             int64_t max_cache_tokens, MimoResidency residency = MimoResidency::Streaming,
@@ -249,7 +249,7 @@ class MimoModel : public SessionModel<MimoModel> {
   // Layer objects (built at first use, rebound per layer).
   std::unique_ptr<MimoAttentionLayer> attn_;
   std::unique_ptr<MimoDenseMlp> dense_;
-  std::unique_ptr<GlmMoeLayer> moe_;
+  std::unique_ptr<MoeLayer> moe_;
 
   KvPool pool_;  // every layer's paged K/V (the draft's too)
 

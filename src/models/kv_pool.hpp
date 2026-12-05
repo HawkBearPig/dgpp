@@ -1,23 +1,14 @@
 #pragma once
-// KvPool: the MiMo-V2.6-Flash attention layers' paged K/V caches for
-// max_requests request slots (2026-09-22, docs/mimo_v26_flash_plan.md D4):
-// per layer, K bf16 rows [slots, kv_heads_l * 192] and V bf16 rows [slots,
-// kv_heads_l * 128] for the rank's kv heads of that layer — the global
-// layers hold num_key_value_heads / W, the sliding-window layers (and the
-// draft) swa_num_key_value_heads / W, so the planes are laid out per layer
-// at their own widths. One block table serves every layer (the shared
-// PagedBlockTable, engine/paged_blocks.hpp: refcounts, sharing, pinning);
-// this pool owns the planes. The sliding-window layers keep the full
-// history in the paged cache like the global ones (the window is applied
-// at read time): the same block list restores a prefix for every layer.
+// Paged K/V storage with per-layer head counts and independent K and V
+// dimensions. All layers share one request block table. Each family sets
+// the plane widths and the number of trailing layers that stay in BF16.
 // Acquired blocks are not scrubbed on release: the prefill's append writes
 // every row before any attention reads it.
 //
 // Two formats (engine.kv_dtype, the GLM latent caches' knob): bf16 rows,
 // or the fp8 row form of kernels/latent_format.hpp applied per (token, kv
 // head) — e4m3 codes with one fp32 scale (absmax / 448) per head row, the
-// K and V heads each their own — 328 bytes per kv head per token against
-// 640 (2026-09-22, the two-node recipe's context lever).
+// K and V heads each their own.
 #include <cstddef>
 #include <cstdint>
 #include <vector>

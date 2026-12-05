@@ -608,14 +608,14 @@ GlmDiagnosticModel::MemoryPlan GlmDiagnosticModel::plan_memory(
   }
   if (n_moe > 0) {
     size_t pinned = 0;
-    const size_t dev = GlmMoeLayer::scratch_bytes(moe_cfg, max_tokens, decode_rows,
+    const size_t dev = MoeLayer::scratch_bytes(moe_cfg, max_tokens, decode_rows,
                                                   n_moe + (mtp ? 1 : 0), &pinned);
     plan.add("moe scratch", dev, pinned);
     if (cfg.routed_expert_format == GlmExpertFormat::Nvfp4Group16) {
       MoeConfig local_moe = moe_cfg;
       local_moe.inter /= tp_world;
       plan.add("moe W4A4 activation workspace",
-               GlmMoeLayer::w4a4_scratch_bytes(local_moe, max_tokens));
+               MoeLayer::w4a4_scratch_bytes(local_moe, max_tokens));
     }
   }
   if (kda_cfg.num_kda_layers > 0) {
@@ -834,7 +834,7 @@ void GlmDiagnosticModel::preconstruct_layers() {
       // table slots (one per MoE layer) provision the capture path's
       // per-layer pinned expert-table sources unconditionally — a few
       // hundred KB of pinned memory; the eager path never touches them.
-      moe_ = std::make_unique<GlmMoeLayer>(*b.moe, moe_cfg_, max_tokens_,
+      moe_ = std::make_unique<MoeLayer>(*b.moe, moe_cfg_, max_tokens_,
                                            max_decode_rows_, moe_graph_slots());
       need_moe = false;
     }
@@ -1064,7 +1064,7 @@ GlmDiagnosticModel::Outputs GlmDiagnosticModel::run_stack(
     if (cfg_.mlps[layer] == GlmMlpKind::Dense) {
       enqueue_dense_mlp(normed_, ffn_out, b.dense, T, stream_);    } else {
       if (!moe_) {
-        moe_ = std::make_unique<GlmMoeLayer>(*b.moe, moe_cfg_,
+        moe_ = std::make_unique<MoeLayer>(*b.moe, moe_cfg_,
                                              max_tokens_);
       } else {
         moe_->rebind(*b.moe);

@@ -66,19 +66,9 @@ void qsa_norm_rope_bf16(const uint16_t* x, int64_t x_row_stride, int64_t x_head_
                         uint16_t* out, int64_t out_row_stride, int rows, int heads,
                         int dim, int rotary_dim, float eps, float mscale, cudaStream_t stream);
 
-// k / v: bf16 [rows, kv_heads * dim] (row strides in elements) into the
-// caches at each row's physical slot (block_tables[req][pos / block_tokens]
-// * block_tokens + pos % block_tokens); caches bf16 [slots, kv_heads * dim].
-void qsa_kv_append(const uint16_t* k, int64_t k_row_stride, const uint16_t* v,
-                   int64_t v_row_stride, const int32_t* req_ids, const int64_t* pos,
-                   int rows, const int32_t* block_tables, int blocks_per_request,
-                   int block_tokens, int kv_heads, int dim, uint16_t* k_cache,
-                   uint16_t* v_cache, float* k_scale = nullptr, float* v_scale = nullptr,
-                   cudaStream_t stream = nullptr);
-
 // Fused (1+w) RMSNorm + RoPE + fp8 quantize + paged scatter for the QSA K cache
 // (the zero-copy K write): replaces qsa_norm_rope_bf16 into the kn_ staging
-// buffer plus the K half of qsa_kv_append. The cache bytes are bitwise the
+// buffer plus the K half of paged_kv_append. The cache bytes are bitwise the
 // two-kernel chain's. x is the raw k_proj output [rows, lkv * D].
 void qsa_norm_rope_append_fp8(const uint16_t* x, int64_t x_row_stride, int64_t x_head_stride,
                               const uint16_t* w, const int64_t* pos, const float* inv_freq,
@@ -86,17 +76,6 @@ void qsa_norm_rope_append_fp8(const uint16_t* x, int64_t x_row_stride, int64_t x
                               int blocks_per_request, int block_tokens, int rows, int kv_heads,
                               int dim, int rotary_dim, float eps, float mscale, uint8_t* k_cache,
                               float* k_scale, cudaStream_t stream);
-
-// The fp8 storage form (kernels/full_attn.hpp): the same rows as e4m3
-// codes of k / kv_scales[0] and v / kv_scales[1] (fp32 division,
-// round-to-nearest-even, saturating at +-448 — the compressed-tensors
-// static per-tensor FP8 kv_cache_scheme); caches uint8 [slots, kv_heads *
-// dim]. kv_heads * dim must be even.
-void qsa_kv_append_fp8(const uint16_t* k, int64_t k_row_stride, const uint16_t* v,
-                       int64_t v_row_stride, const int32_t* req_ids, const int64_t* pos,
-                       int rows, const int32_t* block_tables, int blocks_per_request,
-                       int block_tokens, int kv_heads, int dim, const float* kv_scales,
-                       uint8_t* k_cache, uint8_t* v_cache, cudaStream_t stream);
 
 // Prefill compression: pools [first_pool, first_pool + n_pools) of one
 // request, pool i's kpool raw keys at chunk rows [i * kpool, +kpool) of
@@ -158,7 +137,7 @@ void qsa_select_from_keys(const uint64_t* keys_ws, int64_t ws_stride, const int6
 
 // Listed GQA attention partials: one block per (row, split, head group of
 // hpb heads sharing a kv head); q bf16 rows of local_heads x dim (row
-// stride q_row_stride, heads contiguous); caches as qsa_kv_append writes
+// stride q_row_stride, heads contiguous); caches as paged_kv_append writes
 // them (kv_heads local); every query head h reads kv head h / (local_heads
 // / kv_heads). Probabilities round to bf16 for the V accumulation, l stays
 // unrounded (the DSA pin). m_ws / l_ws fp32 [rows, n_split, local_heads],

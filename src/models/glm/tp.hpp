@@ -36,7 +36,7 @@
 #include <cuda_runtime.h>
 
 #include "models/glm/loader.hpp"
-#include "models/glm/moe.hpp"
+#include "models/moe.hpp"
 
 namespace dgpp {
 

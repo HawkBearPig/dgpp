@@ -3,7 +3,7 @@
 // renormalization, plus a shared expert weighted by sigmoid(x . g).
 // The checkpoint uses 512 routed experts and top-10 selection.
 //
-// GlmMoeLayer computes the routed FP8 or NVFP4 expert contributions with
+// MoeLayer computes the routed FP8 or NVFP4 expert contributions with
 // SoftmaxTopk routing and no SwiGLU clamps. This layer adds the shared
 // expert, stored as BF16 or optional block FP8, to the unrounded FP32 fmaf
 // chain and rounds to BF16 once. Diagnostic, device-slot decode and grouped
@@ -19,8 +19,8 @@
 #include <cuda_runtime.h>
 
 #include "kernels/gemm.hpp"
-#include "models/glm/moe.hpp"
-#include "models/glm/moe_layer.hpp"
+#include "models/moe.hpp"
+#include "models/moe_layer.hpp"
 #include "models/quant_matrix.hpp"
 
 namespace dgpp {
@@ -39,7 +39,7 @@ struct QwenMoeWeights {
   const PackedMatrix* experts_packed = nullptr;  // the packed-int form (the AutoRound hybrid); exactly one of the three is set
   // The per-projection routed form (2026-10-22, Flint): `experts` and
   // `experts_fp4` both bound, the mask naming the NVFP4 projections
-  // (models/glm/moe.hpp). The sigmoid router's bias (SigmoidBias mode,
+  // (models/moe.hpp). The sigmoid router's bias (SigmoidBias mode,
   // Flint: a zero vector); null under SoftmaxTopk.
   uint8_t routed_fp4_mask = 0;
   const float* router_bias = nullptr;
@@ -59,7 +59,7 @@ class QwenMoeLayer {
   // decode shapes take the in-house GEMV inside it). max_tokens bounds
   // enqueue()'s rows.
   // decode_slots / graph_table_slots: the routed layer's decode-path
-  // provisioning (models/glm/moe_layer.hpp) — 0 keeps the host path only.
+  // provisioning (models/moe_layer.hpp) — 0 keeps the host path only.
   QwenMoeLayer(const QwenMoeWeights& weights, const MoeConfig& cfg,
                IGemm& gemm, int max_tokens, int decode_slots = 0,
                int graph_table_slots = 0);
@@ -97,8 +97,8 @@ class QwenMoeLayer {
   void prepare_graph_table(int table_slot, cudaStream_t stream) {
     routed_.prepare_graph_table(table_slot, stream);
   }
-  const GlmMoeLayer& routed() const { return routed_; }
-  GlmMoeLayer& routed() { return routed_; }
+  const MoeLayer& routed() const { return routed_; }
+  MoeLayer& routed() { return routed_; }
   const MoeConfig& config() const { return cfg_; }
 
   // Streaming-weight interface: swap the views (shapes unchanged).
@@ -134,7 +134,7 @@ class QwenMoeLayer {
   cudaEvent_t shared_fork_ = nullptr, shared_join_ = nullptr;
   int mma_from_rows_ = 0;
   int max_tokens_;
-  GlmMoeLayer routed_;
+  MoeLayer routed_;
 
   float* d_acc_ = nullptr;      // [M, H] the fp32 chain
   uint16_t* d_sgate_ = nullptr; // [M, S]

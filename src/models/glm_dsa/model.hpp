@@ -68,7 +68,7 @@
 #include "models/dsa_geometry.hpp"
 #include "models/dsa_layer.hpp"
 #include "models/dsa_state.hpp"
-#include "models/glm/moe_layer.hpp"
+#include "models/moe_layer.hpp"
 #include "models/glm_dsa/config.hpp"
 #include "models/glm_dsa/loader.hpp"
 
@@ -303,7 +303,7 @@ class GlmDsaModel : public SessionModel<GlmDsaModel> {
 
   // Layer objects (built at first use, rebound per layer).
   std::unique_ptr<DsaLayer> dsa_;
-  std::unique_ptr<GlmMoeLayer> moe_;
+  std::unique_ptr<MoeLayer> moe_;
 
   // The DSA pool (every layer's latent rows, the indexed layers' caches)
   // and the layer's shared scratch, both from one arena.

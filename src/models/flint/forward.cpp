@@ -267,7 +267,7 @@ QwenMoeWeights FlintModel::moe_view(const FlintMoeResident& m) {
   w.shared_down_proj = m.shared.down;
   w.shared_inter = m.shared.local_inter;
   // The layer's per-projection formats: a uniform layer binds one table,
-  // a mixed one both with the mask (models/glm/moe.hpp).
+  // a mixed one both with the mask (models/moe.hpp).
   const uint8_t mask = m.fp4_mask;
   w.experts = mask == 7 ? nullptr : m.experts_fp8.data();
   w.experts_fp4 = mask == 0 ? nullptr : m.experts_fp4.data();

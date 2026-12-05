@@ -22,7 +22,7 @@
 #include <vector>
 
 #include "loaders/minijson.hpp"
-#include "models/glm/moe.hpp"
+#include "models/moe.hpp"
 
 namespace dgpp {
 
@@ -216,7 +216,7 @@ struct Dsv41TextConfig {
   int heads_per_group() const { return num_attention_heads / o_groups; }
   int hc_coeff_rows() const { return (2 + hc_mult) * hc_mult; }
 
-  // The routed chain's configuration (models/glm/moe.hpp) for a backbone
+  // The routed chain's configuration (models/moe.hpp) for a backbone
   // layer or a draft stage: the sqrtsoftplus router with its bias, the
   // shared expert in the chain, the clamped SwiGLU. `local_inter` is this
   // rank's slice of moe_intermediate_size.

@@ -20,7 +20,7 @@
 #include "models/glm/vision_config.hpp"
 #include "models/dsa_geometry.hpp"
 #include "models/glm/mhc.hpp"
-#include "models/glm/moe.hpp"
+#include "models/moe.hpp"
 #include "models/kda_geometry.hpp"
 
 namespace dgpp {

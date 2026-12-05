@@ -6,7 +6,7 @@
 // the tensor core takes the codebook level the nibble indexes, exact in
 // bf16 like the offset code; the group's scale is applied per 64-deep
 // step as under the f16-per-128 format. The activation rotation that
-// checkpoint needs is the caller's (models/glm/moe_layer.cpp rotates the
+// checkpoint needs is the caller's (models/moe_layer.cpp rotates the
 // routed rows it feeds these launchers).
 #include "kernels/moe_launch.hpp"
 #include "models/quant_matrix.hpp"

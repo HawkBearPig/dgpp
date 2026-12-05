@@ -13,10 +13,10 @@
 #include "common/paged_attention_rows.hpp"
 #include "kernels/gemm.hpp"
 #include "kernels/moe_launch.hpp"
-#include "models/glm/moe.hpp"
+#include "models/moe.hpp"
 #include "models/inkling2/config.hpp"
 #include "models/inkling2/loader.hpp"
-#include "models/mimo/kv_pool.hpp"
+#include "models/kv_pool.hpp"
 
 namespace dgpp {
 

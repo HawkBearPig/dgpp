@@ -1,4 +1,4 @@
-#include "models/mimo/kv_pool.hpp"
+#include "models/kv_pool.hpp"
 
 #include <algorithm>
 #include <stdexcept>

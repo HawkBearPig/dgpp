@@ -26,7 +26,7 @@
 #include "kernels/gemm.hpp"
 #include "models/flint/config.hpp"
 #include "models/flint/loader.hpp"
-#include "models/mimo/kv_pool.hpp"
+#include "models/kv_pool.hpp"
 
 namespace dgpp {
 
@@ -41,7 +41,7 @@ struct FlintGemmWorkspace {
 // device [T] request ids and positions (a padding row has pos < 0), decode
 // rows (every row's own split geometry, kernels-only) or a prefill chunk.
 using FlintAttnRows = PagedAttentionRows;
-// The paged K/V pool's per-layer view (models/mimo/kv_pool.hpp: the same
+// The paged K/V pool's per-layer view (models/kv_pool.hpp: the same
 // pool at 128 / 128 heads, bf16 or the fp8 row form).
 using FlintKvCache = KvCache;
 

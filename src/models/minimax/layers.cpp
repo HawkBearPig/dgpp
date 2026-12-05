@@ -12,7 +12,7 @@
 #include "kernels/minimax_native_moe.hpp"
 #include "kernels/moe_w4a4.hpp"
 #include "kernels/mxfp8_gemm.hpp"
-#include "kernels/qsa.hpp"
+#include "kernels/paged_kv_append.hpp"
 #include "kernels/scale_gemm.hpp"
 #include "kernels/sink_attn.hpp"
 
@@ -148,7 +148,7 @@ void MinimaxAttentionLayer::enqueue(const MinimaxAttnResident& w, const uint16_t
     minimax_cache_nvfp4_append(a.ik, cache.index_nvfp4, rows.req_ids, rows.pos, cache.block_tables,
                                cache.blocks_per_request, tokens, 1, stream);
   } else {
-    qsa_kv_append(a.k, w.local_kv_heads * 128, a.v, w.local_kv_heads * 128, rows.req_ids, rows.pos,
+    paged_kv_append(a.k, w.local_kv_heads * 128, a.v, w.local_kv_heads * 128, rows.req_ids, rows.pos,
                   tokens, cache.block_tables, cache.blocks_per_request, 128, w.local_kv_heads, 128,
                   cache.k_cache, cache.v_cache, nullptr, nullptr, stream);
     minimax_index_append(a.ik, cache.index_cache, rows.req_ids, rows.pos, cache.block_tables,

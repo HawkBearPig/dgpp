@@ -15,7 +15,7 @@
 //                       decode rows)
 //   MimoDenseMlp        the fp8 dense MLP of layer 0 and the draft (gate/up,
 //                       swiglu, down) on the same fp8 cores
-// The MoE layers run GlmMoeLayer directly (the sigmoid router, the MXFP4
+// The MoE layers run MoeLayer directly (the sigmoid router, the MXFP4
 // routed chain, no shared expert).
 #include <cstddef>
 #include <cstdint>
@@ -24,7 +24,7 @@
 
 #include "kernels/gemm.hpp"
 #include "models/mimo/config.hpp"
-#include "models/mimo/kv_pool.hpp"
+#include "models/kv_pool.hpp"
 #include "models/mimo/loader.hpp"
 
 namespace dgpp {

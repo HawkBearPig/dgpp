@@ -46,7 +46,7 @@ past the ceiling seats more requests and adds no visible keys to any one row
 (4.5 GiB at 4096 rows over an 850048-token pool with a 256K ceiling). The
 bound holds because no decode row is staged past the ceiling: a request's
 lifetime reservation is capped there, so the fixed-width verify's trailing
-rows past it are padding (`glm_spec_positions` emits -1, as the chain rows
+rows past it are padding (`spec_positions` emits -1, as the chain rows
 already did), and admission refuses a prompt-plus-budget past the ceiling.
 
 QSA prefills of at least 128 rows use one warp per query and KV-head group
@@ -312,7 +312,7 @@ e2m1 codes per byte, low nibble = even element), `weight_scale` (e4m3
 [N, K/16], one per 16 elements along K) and `weight_global_scale` (F32 [1]),
 with every other tensor — shared experts, dense MLPs, attention, the MTP
 layer — the FP8 release's bytes under this same contract. The resident
-representation is again the checkpoint's bytes untouched (`GlmFp4Matrix`:
+representation is again the checkpoint's bytes untouched (`Fp4Matrix`:
 payload, scales, and a pointer into the layer's gathered global scales);
 the dequantized value is `e2m1(code) × (float(scale) / global)`, and
 `e2m1(code) × float(scale)` is exact in bf16 (2 + 4 significant bits), so
@@ -1416,7 +1416,7 @@ Two execution paths, as built:
   waits only when it is four uploads ahead, and the copy sits right after
   the router and segmentation kernels, so the wait never drains the
   stream.
-- *Decode* (`GlmMoeLayer::enqueue_decode`, M6 Stage 4c and rounds 2/7/8):
+- *Decode* (`MoeLayer::enqueue_decode`, M6 Stage 4c and rounds 2/7/8):
   zero host round trips. The router leaves ids ascending per row on the
   device; a slot-ranking kernel orders the (row, slot) work by expert id
   so experts shared across rows are L2 hits; the gate+up+swiglu kernel and
@@ -2093,7 +2093,7 @@ The depth-1 GLM graph includes the following operations:
    lossless digits; a digest group checks the preceding verdict's
    readback. Sampling extends the table as described in §10.
 4. Commit the accepted rows and restore intermediate state after a
-   rejection using `glm_spec_commit`. Advance the session position
+   rejection using `spec_commit`. Advance the session position
    by the committed count.
 5. Prepare draft-block rows from the verdict. Unused rows have negative
    positions and do not update cache state. Save the verifier's next
@@ -2117,8 +2117,8 @@ the next replay without waiting for that tail.
 
 Scalar and batch variants share persistent device token feeds. Grammar
 masks and other host-prepared rows use a staging handshake:
-`glm_stage_wait` waits for the host's published sequence, then
-`glm_upload_words` reads the staging rows. The wait is bounded and
+`spec_stage_wait` waits for the host's published sequence, then
+`spec_upload_words` reads the staging rows. The wait is bounded and
 reports a timeout through pinned status. Publish the staging sequence
 before draining a replay that depends on it.
 

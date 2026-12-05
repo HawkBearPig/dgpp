@@ -67,7 +67,7 @@
 #include "models/inkling2/layers.hpp"
 #include "models/inkling2/loader.hpp"
 #include "models/inkling2/vision.hpp"
-#include "models/mimo/kv_pool.hpp"
+#include "models/kv_pool.hpp"
 
 namespace dgpp {
 

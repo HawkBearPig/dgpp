@@ -35,7 +35,7 @@
 #include "kernels/mma_gemv.hpp"
 #include "kernels/qwen_mtp.hpp"
 #include "kernels/qwen_norm.hpp"
-#include "kernels/qsa.hpp"
+#include "kernels/paged_kv_append.hpp"
 #include "kernels/scale_gemm.hpp"
 #include "kernels/qwen_vision.hpp"
 #include "models/qwen/image_stage_plan.hpp"
@@ -2548,7 +2548,7 @@ void Qwen35Model::df1_store_features(int T, const int32_t* d_req, const int64_t*
       dflash2_norm_rope_bf16(df1_k_, KV, df1w_.layers[l].k_norm, d_pos + off, df1_inv_freq_,
                              df1_k_, KV, rows, KVH, HD, df1cfg_.rms_norm_eps, stream_);
       const QwenFullAttnCache plane = pool_.view(num_full_ + l);
-      qsa_kv_append(df1_k_, KV, df1_v_, KV, d_req + off, d_pos + off, rows, tables, bpr, bt,
+      paged_kv_append(df1_k_, KV, df1_v_, KV, d_req + off, d_pos + off, rows, tables, bpr, bt,
                     KVH, HD, plane.k_cache, plane.v_cache, nullptr, nullptr, stream_);
     }
   }
@@ -2607,7 +2607,7 @@ void Qwen35Model::df1_block_layers(int req, cudaStream_t stream, bool capture) {
     const QwenFullAttnCache plane = pool_.view(num_full_ + l);
     // The block rows' own k/v join the planes (the prefix context arrived
     // via df1_store_features); single slot, all rows request zero's table.
-    qsa_kv_append(df1_k_, KV, df1_v_, KV, df1_zero_, df1_pos_, QR, table, bpr, bt, KVH,
+    paged_kv_append(df1_k_, KV, df1_v_, KV, df1_zero_, df1_pos_, QR, table, bpr, bt, KVH,
                   HD, plane.k_cache, plane.v_cache, nullptr, nullptr, stream);
     dflash2_block_attn_split(df1_q_, QW, plane.k_cache, plane.v_cache, table, bt, bpr, QR,
                              df1cfg_.attention_window(l), df1_pos_, QR, NH, KVH, HD, scale,

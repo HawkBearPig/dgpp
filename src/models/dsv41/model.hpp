@@ -70,7 +70,7 @@
 #include "models/dsv41/engram_tables.hpp"
 #include "models/dsv41/loader.hpp"
 #include "models/glm/mhc.hpp"
-#include "models/glm/moe_layer.hpp"
+#include "models/moe_layer.hpp"
 
 namespace dgpp {
 
@@ -450,8 +450,8 @@ class Dsv41Model : public SessionModel<Dsv41Model> {
   int world_ = 1;
 
   std::unique_ptr<Csa2Layer> csa2_;
-  std::unique_ptr<GlmMoeLayer> moe_;
-  std::unique_ptr<GlmMoeLayer> draft_moe_;  // the draft stages' routed chain (mtp)
+  std::unique_ptr<MoeLayer> moe_;
+  std::unique_ptr<MoeLayer> draft_moe_;  // the draft stages' routed chain (mtp)
   MoeConfig draft_moe_cfg_;
   std::unique_ptr<Dsv41EngramLayer> engram_;
   Dsv41EngramSidecar sidecar_;

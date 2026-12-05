@@ -1,6 +1,6 @@
 #pragma once
-// MoE routing and expert geometry for the GLM text model (M4 deliverables 1
-// and 5), CUDA-free so config, oracle, and kernels share the types.
+// Shared MoE routing and expert geometry for model configs, reference code
+// and device kernels. This header is CUDA-free.
 //
 // Semantics pinned to the transformers Glm5NextTextTopkRouter /
 // Glm5NextTextExperts / Glm5NextTextMLP references (DESIGN §7.4):
