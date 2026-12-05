@@ -400,6 +400,7 @@ struct ClusterConfig {
     int prefix_min_tokens = 1024;       // no prefix snapshot below this position (0: every cut)
     bool prefix_head_snapshots = true;  // a cold prompt also keeps its first structural cut (the system prompt's end)
     bool prefix_partial_hits = true;    // a prompt opens on the tokens it shares with a deeper entry
+    bool prefix_tail_snapshots = true;  // an answer that ended inside a multi-token step keeps its entry at its last token
     // prompt_cache_key pins protect their entries while the pinned entries
     // hold at most this share of the arena's slots and the NVMe slab's
     // pages; past it a pin protects nothing (100: always).
@@ -422,6 +423,7 @@ struct ClusterConfig {
     int rendezvous_timeout_ms = 120000;
     double stats_interval_s = 10.0;
     bool reasoning_in_content = false;
+    bool model_call_text = true;  // a tool call the model wrote goes back into a prompt as the model wrote it
   } engine;
   // The NVMe cold tier for the prefix cache (issue #26): a preallocated
   // slab per rank under `path`, sized to `capacity_gib`, that evicted

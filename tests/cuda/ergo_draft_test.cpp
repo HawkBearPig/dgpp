@@ -508,6 +508,77 @@ DGPP_TEST(ergo_draft_packs_are_one_function_at_worlds_1_and_2) {
   head_follows(head_2, exl3_2, "world 2, the head pack");
 }
 
+// A snapshot behind a multi-row step carries the draft's context too. The
+// draft reads planes that ride the pool's blocks, written for every row a
+// target run feeds, so the state a few rows behind the position holds the
+// planes before it. A slot opened from such a snapshot proposes the block a
+// slot that reached the position by single steps proposes, and its target
+// rows are the same rows.
+DGPP_TEST(ergo_draft_context_survives_a_snapshot_behind_a_step) {
+  const ErgoConfig cfg = ergofx::tiny_config();
+  const std::string dir = "ergo_draft_target_fixture";
+  ergofx::write_fixture(dir);
+  const DraftDirs drafts = write_drafts(cfg);
+  ErgoModel m(cfg, dir, kMaxTokens, kCache, ErgoResidency::Resident, nullptr, 0, 1, /*max_requests=*/2, false, 0, false,
+              drafts.exl3);
+  require(m.dflash2_enabled() && m.snapshots_behind(), "the draft is on and the family snapshots behind its position");
+  const int V = cfg.vocab_size, T = dgpp::kSpecRows;
+  const auto argmax = [&](const std::vector<float>& row) {
+    return static_cast<int64_t>(std::max_element(row.end() - V, row.end()) - (row.end() - V));
+  };
+  uint8_t* blob = nullptr;
+  DGPP_CUDA_OK(cudaMalloc(reinterpret_cast<void**>(&blob), m.session_snapshot_bytes()));
+  int checked = 0;
+  for (int i = 0; i < 3; ++i) {
+    const std::vector<int64_t> prompt = prompt_tokens(i);
+    const int64_t n = static_cast<int64_t>(prompt.size());
+    // The scalar chain: the tokens, and at every position the block the
+    // draft proposes for the pending token and the row the target computes.
+    std::vector<int64_t> tokens;
+    std::vector<std::vector<int32_t>> blocks;
+    std::vector<std::vector<float>> rows;
+    {
+      ErgoModel::Outputs o = m.session_prefill(0, prompt);
+      tokens.push_back(argmax(o.logits));
+      for (int s = 0; s <= T; ++s) {
+        std::vector<int32_t> block;
+        require(m.dflash2_draft(0, tokens.back(), &block), "the draft declined a block on the chain");
+        blocks.push_back(std::move(block));
+        o = m.session_step(0, tokens.back());
+        rows.push_back(o.logits);
+        tokens.push_back(argmax(o.logits));
+      }
+      m.session_close(0);
+    }
+    // One verify of T rows, then the state after its first j rows from behind.
+    for (int j = 1; j < T; ++j) {
+      (void)m.session_prefill(0, prompt);
+      (void)m.session_verify(0, std::vector<int64_t>(tokens.begin(), tokens.begin() + T));
+      const ErgoModel::SessionSnapshotMeta meta = m.session_snapshot_behind(0, blob, T - j);
+      require(meta.position == n + j, "the snapshot stands j rows into the step");
+      m.session_attach(1, blob, meta);
+      std::vector<int32_t> block;
+      require(m.dflash2_draft(1, tokens[static_cast<size_t>(j)], &block), "the draft declined a block after the attach");
+      require(block == blocks[static_cast<size_t>(j)],
+              "prompt " + std::to_string(i) + ", " + std::to_string(T - j) +
+                  " rows behind: the attached slot's draft proposes another block than the scalar chain's");
+      const ErgoModel::Outputs hot = m.session_step(1, tokens[static_cast<size_t>(j)]);
+      require(hot.logits.size() == rows[static_cast<size_t>(j)].size() &&
+                  std::memcmp(hot.logits.data(), rows[static_cast<size_t>(j)].data(), hot.logits.size() * sizeof(float)) == 0,
+              "prompt " + std::to_string(i) + ", " + std::to_string(T - j) +
+                  " rows behind: the attached slot's row is not the scalar chain's");
+      m.session_close(0);
+      m.session_close(1);
+      m.session_release_snapshot(meta);
+      require(m.kv_blocks_in_use() == 0, "every block released with the entry");
+      ++checked;
+    }
+  }
+  cudaFree(blob);
+  std::printf("[ OK ] %d snapshots behind a %d-row step with the draft on: the same block proposed, the same row computed\n",
+              checked, T);
+}
+
 DGPP_TEST(ergo_draft_pack_refuses_the_fp8_conversion) {
   const ErgoConfig cfg = ergofx::tiny_config();
   const std::string dir = "ergo_draft_target_fixture";

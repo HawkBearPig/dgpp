@@ -192,6 +192,7 @@ struct ServeKnobs {
   dgpp::sample::Params sampling_defaults = dgpp::sample::greedy_params();
   std::optional<uint64_t> fixed_seed;
   bool reasoning_in_content = false;
+  bool model_call_text = true;  // a history call as the model wrote it (ServiceConfig)
   // Native template defaults; request kwargs override the same keys.
   std::string default_chat_template_kwargs = "{}";
   dgpp::sched::AdmissionPolicy admission;  // M6 6d: full (default) or grow
@@ -1851,6 +1852,7 @@ int serve_openai(dgpp::sched::SchedulerEngine* engine, int64_t vocab_size,
   scfg.sampling_defaults = k.sampling_defaults;
   scfg.fixed_seed = k.fixed_seed;
   scfg.reasoning_in_content = k.reasoning_in_content;
+  scfg.model_call_text = k.model_call_text;
   scfg.default_chat_template_kwargs = k.default_chat_template_kwargs;
   scfg.admission = k.admission;
   scfg.vocab_size = vocab_size;  // logit_bias's id bound
@@ -2203,6 +2205,9 @@ int main(int argc, char** argv) {
       "  [--prefix-partial-hits | --no-prefix-partial-hits (default on)]: a prompt that parts\n"
       "    from every cached entry before the entry's position opens on the tokens it shares\n"
       "    with the nearest one (families whose cache state is positional only)\n"
+      "  [--prefix-tail-snapshots | --no-prefix-tail-snapshots (default on)]: an answer that\n"
+      "    ended on an earlier token of a multi-token step keeps its entry at its last token\n"
+      "    (families that can save a slot's state behind its position)\n"
       "  bus (the prefill's bulk all-reduce): [--bulk-pace-gbps X]: sender\n"
       "    pacing per (peer, lane) queue pair (default: derived from the\n"
       "    port rate, port / ((world-1) x lanes) x 0.85; 0 = unpaced)\n"
@@ -2213,6 +2218,10 @@ int main(int argc, char** argv) {
       "    [--seed N (for requests that omit one)]\n"
       "  reasoning (M6 6f): [--reasoning-in-content] folds the ids before\n"
       "    </think> into content instead of reasoning_content\n"
+      "  tool history: [--model-call-text | --no-model-call-text (default on)]: a tool call the\n"
+      "    model wrote earlier is written into the prompt as the model wrote it when the client\n"
+      "    returns the same arguments in another key order or spelling (templates that write\n"
+      "    argument text as given)\n"
       "  template defaults: [--default-chat-template-kwargs JSON (default {})]\n"
       "    sets native template kwargs; request kwargs override the same keys\n"
       "  logging: [--stats-interval-s X (default 10; 0 = off)]: one INFO line\n"
@@ -2308,6 +2317,7 @@ int main(int argc, char** argv) {
   int prefix_min_tokens = 1024;
   bool prefix_head_snapshots = true;
   bool prefix_partial_hits = true;
+  bool prefix_tail_snapshots = true;
   int prefix_pin_max_pct = 50;
   // The bulk collective's sender pacing (prefill all-reduces): negative
   // derives the per-QP rate from the port at bus start.
@@ -2366,6 +2376,7 @@ int main(int argc, char** argv) {
   std::optional<int> top_k;
   std::optional<uint64_t> fixed_seed;
   bool reasoning_in_content = false;
+  bool model_call_text = true;
   std::string default_chat_template_kwargs = "{}";
   std::string model_alias;
   double stats_interval_s = 10.0;  // the throughput line's period
@@ -2536,12 +2547,14 @@ int main(int argc, char** argv) {
     prefix_min_tokens = e.prefix_min_tokens;
     prefix_head_snapshots = e.prefix_head_snapshots;
     prefix_partial_hits = e.prefix_partial_hits;
+    prefix_tail_snapshots = e.prefix_tail_snapshots;
     prefix_pin_max_pct = e.prefix_pin_max_pct;
     bulk_pace_gbps = e.bulk_pace_gbps;
     bulk_inflight = e.bulk_inflight;
     rendezvous_timeout_ms = e.rendezvous_timeout_ms;
     stats_interval_s = e.stats_interval_s;
     reasoning_in_content = e.reasoning_in_content;
+    model_call_text = e.model_call_text;
     // The resident image cache's directory, unless the environment says.
     if (!c.paths.resident_cache.empty())
       setenv("DGPP_RESIDENT_CACHE_DIR",
@@ -2737,6 +2750,8 @@ int main(int argc, char** argv) {
     else if (a == "--no-prefix-head-snapshots") prefix_head_snapshots = false;
     else if (a == "--prefix-partial-hits") prefix_partial_hits = true;
     else if (a == "--no-prefix-partial-hits") prefix_partial_hits = false;
+    else if (a == "--prefix-tail-snapshots") prefix_tail_snapshots = true;
+    else if (a == "--no-prefix-tail-snapshots") prefix_tail_snapshots = false;
     else if (a == "--bulk-pace-gbps") bulk_pace_gbps = std::stod(next());
     else if (a == "--bulk-inflight") bulk_inflight = std::stoi(next());
     else if (a == "--world") world = std::stoi(next());
@@ -2762,6 +2777,8 @@ int main(int argc, char** argv) {
       presence_penalty = std::stof(next());
     else if (a == "--seed") fixed_seed = std::stoull(next());
     else if (a == "--reasoning-in-content") reasoning_in_content = true;
+    else if (a == "--model-call-text") model_call_text = true;
+    else if (a == "--no-model-call-text") model_call_text = false;
     else if (a == "--default-chat-template-kwargs") default_chat_template_kwargs = next();
     else if (a == "--stats-interval-s") stats_interval_s = std::stod(next());
     else if (a == "--config") next();  // applied above, before the flags
@@ -2980,6 +2997,9 @@ int main(int argc, char** argv) {
            (nvme_cache_reuse_binding.empty() ? std::string()
                                              : " nvme_reuse=" + nvme_cache_reuse_binding) +
            (runtime_adapter_id.empty() ? "" : " runtime_adapter=" + runtime_adapter_id) +
+           // On by default and absent from the line then, so a world that
+           // leaves it alone keeps the identity it had before the key.
+           (prefix_tail_snapshots ? "" : " ptail=0") +
            // Prefill rows computed under the checkpoint's activation recipe
            // are not the BF16 chain's rows: the recipe is part of the
            // world's identity (and of what a cache binding names).
@@ -3130,6 +3150,7 @@ int main(int argc, char** argv) {
         ws.prefix_min_tokens = prefix_min_tokens;
         ws.prefix_head_snapshots = prefix_head_snapshots;
         ws.prefix_partial_hits = prefix_partial_hits;
+        ws.prefix_tail_snapshots = prefix_tail_snapshots;
         ws.prefix_pin_max_pct = prefix_pin_max_pct;
         ws.bulk_pace_gbps = bulk_pace_gbps;
         ws.bulk_inflight = bulk_inflight;
@@ -3265,6 +3286,7 @@ int main(int argc, char** argv) {
         prefix_min_tokens = ws.prefix_min_tokens;
         prefix_head_snapshots = ws.prefix_head_snapshots;
         prefix_partial_hits = ws.prefix_partial_hits;
+        prefix_tail_snapshots = ws.prefix_tail_snapshots;
         prefix_pin_max_pct = ws.prefix_pin_max_pct;
         bulk_pace_gbps = ws.bulk_pace_gbps;
         bulk_inflight = ws.bulk_inflight;
@@ -4355,12 +4377,14 @@ int main(int argc, char** argv) {
     knobs.admission.prefix_min_tokens = prefix_min_tokens;
     knobs.admission.prefix_head_snapshots = prefix_head_snapshots;
     knobs.admission.prefix_partial_hits = prefix_partial_hits;
+    knobs.admission.prefix_tail_snapshots = prefix_tail_snapshots;
     knobs.admission.prefix_pin_max_pct = prefix_pin_max_pct;
     knobs.default_max_tokens = default_max_tokens;
     knobs.file_inputs = file_inputs;
     knobs.sampling_defaults = sampling_defaults;
     knobs.fixed_seed = fixed_seed;
     knobs.reasoning_in_content = reasoning_in_content;
+    knobs.model_call_text = model_call_text;
     knobs.default_chat_template_kwargs = default_chat_template_kwargs;
     knobs.mtp = mtp || !dflash_dir.empty();  // the throughput line's MTP group (the drafter reports through it)
     knobs.stats_interval_s = stats_interval_s;

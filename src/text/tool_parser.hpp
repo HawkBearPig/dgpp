@@ -275,6 +275,11 @@ class ToolCallParser {
   struct Call {
     std::string name;
     std::string arguments;  // a JSON object, json.dumps form
+    // The JSON call format: the arguments as the model wrote them, when the
+    // call the format writes from them is the model's own text (empty
+    // otherwise). A later prompt that carries them repeats the call token
+    // for token (text/call_text.hpp).
+    std::string model_arguments;
     bool custom = false;   // serving adapter: arguments holds free-form input
   };
 

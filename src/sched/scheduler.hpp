@@ -265,6 +265,11 @@ class SchedulerEngine {
     // A request may open on the first tokens of a deeper entry: the engine
     // takes an attach position inside the attach slot's own.
     bool attach_within = false;
+    // The engine can save a slot's state up to this many rows behind its
+    // position (prefix_snapshot_behind): an answer that ended on an earlier
+    // token of a multi-token step still leaves its entry at its last
+    // token. 0: only at the position.
+    int snapshot_behind_rows = 0;
   };
   virtual PrefixInfo prefix_info() const { return {}; }
   // The hop (M7 under a multi-token step): the request's next step may
@@ -393,6 +398,20 @@ class SchedulerEngine {
     (void)slot;
     (void)position;
     throw std::logic_error("SchedulerEngine: this engine has no prefix cache");
+  }
+  // The live slot's state `rows_behind` rows before its current position,
+  // at `position` (the scheduler's committed count after an answer ended
+  // on an earlier token of the step: the engine's position is `position +
+  // rows_behind`, verified), into arena slot `slot`, replacing whatever
+  // the slot held. Only with prefix_info().snapshot_behind_rows >=
+  // rows_behind. False: the pool had no block for the copy and the slot is
+  // empty.
+  virtual bool prefix_snapshot_behind(int req, int slot, int64_t position, int rows_behind) {
+    (void)req;
+    (void)slot;
+    (void)position;
+    (void)rows_behind;
+    throw std::logic_error("SchedulerEngine: this engine takes no snapshot behind a slot's position");
   }
   // Drops arena slot `slot`'s references (the blocks its entry pinned).
   virtual void prefix_release(int slot) {
@@ -665,6 +684,12 @@ struct AdmissionPolicy {
   // prompt, or the turn after a client compacted its history, attaches.
   int prefix_min_tokens = 0;
   bool prefix_head_snapshots = false;
+  // An answer that ended on an earlier token of a multi-token step keeps
+  // its entry at its last token all the same, on an engine that saves a
+  // slot's state behind its position (snapshot_behind_rows): the next
+  // turn cuts there, and a family that opens an entry at its own position
+  // only reads the whole answer again otherwise.
+  bool prefix_tail_snapshots = false;
   // prompt_cache_key pins protect their entries while the pinned entries
   // hold at most this share of the arena's slots and of the NVMe slab's
   // pages; past it a pin protects nothing. 100: always.
@@ -688,7 +713,8 @@ struct AdmissionPolicy {
            prefill_budget_automatic == o.prefill_budget_automatic &&
            prefill_early_admission == o.prefill_early_admission &&
            prefix_min_tokens == o.prefix_min_tokens && prefix_head_snapshots == o.prefix_head_snapshots &&
-           prefix_pin_max_pct == o.prefix_pin_max_pct && prefix_partial_hits == o.prefix_partial_hits;
+           prefix_pin_max_pct == o.prefix_pin_max_pct && prefix_partial_hits == o.prefix_partial_hits &&
+           prefix_tail_snapshots == o.prefix_tail_snapshots;
   }
   bool operator!=(const AdmissionPolicy& o) const { return !(*this == o); }
   static const char* name(Mode m) {
@@ -771,6 +797,7 @@ class Scheduler {
     int64_t prefix_close_entries = 0;
     int64_t prefix_rolling = 0;
     int64_t prefix_hops = 0;
+    int64_t prefix_tails = 0;
     int64_t prefix_evictions = 0;
     int64_t prefix_duplicates = 0;
     int64_t prefix_skipped = 0;
@@ -1263,7 +1290,9 @@ class SchedulerObserver {
   // (a rolling snapshot became an entry at retire), "evict" (an entry
   // freed; `id` is the request whose admission, growth or snapshot needed
   // the slot or blocks),
-  // "drop" (a rolling slot released without becoming an entry), "hop"
+  // "drop" (a rolling slot released without becoming an entry), "tail"
+  // (a retire-time snapshot taken behind the slot's position: the answer
+  // ended on an earlier token of its last step), "hop"
   // (a snapshot captured inside an MTP step), "hop_fallback" (capture was
   // skipped before sampled fallback passed the hop; `position` is the old
   // snapshot or -1), or "hop_mismatch" (inconsistent snapshot dropped;

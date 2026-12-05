@@ -30,6 +30,10 @@
 //   const uint16_t* draft_hidden_rows() const;  // the block's output rows [T, draft_width] of its last run
 //   void snapshot_chain_state(int req);  void restore_chain_state(int req);  // around the chain rows
 //   void mtp_select_block(int index);          // optional: catch-up 0, chain index+1
+//   static constexpr bool kSnapshotBehind;      // optional (default false here): the family's snapshot is the
+//                                               // cache rows before its position and nothing else, and it keeps
+//                                               // every row a snapshot up to kSpecRows - 1 rows behind the live
+//                                               // position reads (session_snapshot_behind)
 // clang-format on
 // and calls init_session(params) from its constructor once its loader is
 // up (the base's buffers need the vocab slice). The walk reads the
@@ -103,6 +107,9 @@ class SessionModel : public PrefillReporting {
   // No confidence head unless the family says otherwise (the graph engine
   // schedules the verify depth only for a family that shadows this).
   static constexpr bool kVerifyConfidence = false;
+  // A family shadows this with true when a snapshot may stand behind its
+  // live position (the header's hook list).
+  static constexpr bool kSnapshotBehind = false;
   // A batched pass may hold a different number of rows for each request
   // (session_graph_capture_batch_rows) only in a family that says so: its
   // walk takes every row's request and position from the device tables and
@@ -312,6 +319,14 @@ class SessionModel : public PrefillReporting {
   }
   SessionSnapshotMeta session_snapshot(int req, void* dst);
   SessionSnapshotMeta session_snapshot_post_row0(int req, void* dst, int spec_row, int rows_after = 1);
+  // The state `rows_behind` rows behind the live position: the step that
+  // just ran committed past a position the caller wants (an answer that
+  // ended on an earlier token of a multi-row step). Only a family that
+  // declares kSnapshotBehind takes it: its rows before a position do not
+  // depend on what was written after them. Throws CachePoolExhausted
+  // like session_snapshot.
+  bool snapshots_behind() const { return Derived::kSnapshotBehind && !mtp_; }
+  SessionSnapshotMeta session_snapshot_behind(int req, void* dst, int rows_behind);
   void session_release_snapshot(const SessionSnapshotMeta& meta);
   void session_attach(int req, const void* src, const SessionSnapshotMeta& meta);
   // Whether a closed slot may open on the first tokens of a snapshot taken
@@ -1609,6 +1624,27 @@ typename SessionModel<D>::SessionSnapshotMeta SessionModel<D>::session_snapshot_
   SessionSnapshotMeta meta = pin_blocks_at(req, pos, "session_snapshot_post_row0");
   meta.mtp_position = mtp_ ? pos - 1 : 0;
   return meta;
+}
+
+template <class D>
+typename SessionModel<D>::SessionSnapshotMeta SessionModel<D>::session_snapshot_behind(int req, void* dst,
+                                                                                       int rows_behind) {
+  check_req(req, "session_snapshot_behind");
+  if (!snapshots_behind())
+    throw std::logic_error("session_snapshot_behind: this family's snapshots stand at the live position only");
+  if (rows_behind < 1 || rows_behind >= kSpecRows)
+    throw std::invalid_argument("session_snapshot_behind: rows behind the position");
+  const int64_t pos = session_pos_[static_cast<size_t>(req)] - rows_behind;
+  if (pos <= 0) throw std::invalid_argument("session_snapshot_behind: no rows before the position");
+  if (pos % snapshot_align_ != 0)
+    throw std::invalid_argument("session_snapshot_behind: the position is not aligned");
+  if (dst == nullptr) throw std::invalid_argument("session_snapshot_behind: null buffer");
+  // The family's writer takes the position from the rows behind (its
+  // spec-row form, row 0: a family that declares this reads no spec row).
+  rows_after_for_snapshot_ = rows_behind;
+  write_snapshot(req, dst, 0);
+  rows_after_for_snapshot_ = 0;
+  return pin_blocks_at(req, pos, "session_snapshot_behind");
 }
 
 template <class D>

@@ -261,6 +261,74 @@ DGPP_TEST(ergo_prompt_boundaries_are_the_ends_of_turns) {
           "the generation prompt follows the last boundary");
 }
 
+// A reply with a call, returned in a later request's history, is the same
+// tokens again when the template receives the call's arguments as the model
+// wrote them (the parser hands that text out as model_arguments, and the
+// service keeps it by value: text/call_text.hpp). A client that returns the
+// arguments with their keys in another order gets another prompt otherwise,
+// and the cached reply is read again.
+DGPP_TEST(ergo_history_call_with_the_models_own_arguments_is_the_reply_again) {
+  const Tokenizer tok = tiny();
+  const auto controls = ErgoPrompt::controls(tok);
+  const int64_t close = controls.of(ErgoPrompt::Control::kClose);
+  const std::string tools =
+      R"([{"type":"function","function":{"name":"cat","parameters":{"type":"object","properties":{"is":{"type":"string"},)"
+      R"("n":{"type":"integer"}}}}}])";
+  const std::string head = R"({"messages":[{"role":"user","content":"hi"})";
+  const std::string tail = std::string(R"(],"tools":)") + tools + "}";
+  const std::string first_text = head + tail;
+  const auto first = dgpp::minijson::parse(first_text);
+  const std::vector<int64_t> prompt = ErgoPrompt::encode(tok, controls, first.root);
+
+  // The model's reply: reasoning, then a call whose keys are in its own order.
+  const std::string model_arguments = R"({"n":2,"is":"the"})";
+  const std::string reply_text =
+      "the cat<ctrl2><ctrl3>{\"name\":\"cat\",\"arguments\":" + model_arguments + "}<ctrl4>";
+  const std::vector<int64_t> reply = tok.encode(reply_text);
+  const Reply parsed = parse_reply(tok, reply_text, true);
+  require(parsed.calls.size() == 1 && parsed.calls[0].name == "cat" &&
+              parsed.calls[0].arguments == "{\"n\": 2, \"is\": \"the\"}",
+          "the client receives the call's arguments in the json.dumps form");
+  require(parsed.calls[0].model_arguments == model_arguments, "the parser keeps the arguments as the model wrote them");
+
+  // The next request: the reply in the history, then the tool's result.
+  const auto next_prompt = [&](const std::string& arguments_json) {
+    const std::string text = head + R"(,{"role":"assistant","reasoning_content":"the cat","content":"","tool_calls":)" +
+                             R"([{"id":"c1","type":"function","function":{"name":"cat","arguments":)" + arguments_json +
+                             R"(}}]},{"role":"tool","tool_call_id":"c1","content":"hello"})" + tail;
+    const auto parsed_text = dgpp::minijson::parse(text);
+    return ErgoPrompt::encode(tok, controls, parsed_text.root);
+  };
+  std::vector<int64_t> through_reply = prompt;
+  through_reply.insert(through_reply.end(), reply.begin(), reply.end());
+  const auto shared = [&](const std::vector<int64_t>& ids) {
+    size_t same = 0;
+    while (same < ids.size() && same < through_reply.size() && ids[same] == through_reply[same]) ++same;
+    return same;
+  };
+  // The model's own text, as a string: the prompt repeats the reply and
+  // closes the turn where the reply's end-of-turn token stood.
+  const std::vector<int64_t> own = next_prompt("\"{\\\"n\\\":2,\\\"is\\\":\\\"the\\\"}\"");
+  require(shared(own) == through_reply.size() && own.size() > through_reply.size() && own[through_reply.size()] == close,
+          "the model's own arguments text writes the reply's tokens again, then the turn's end");
+  // The client's sorted mapping: the prompt parts from the reply inside the call.
+  const std::vector<int64_t> sorted = next_prompt(R"({"is":"the","n":2})");
+  require(shared(sorted) > prompt.size() && shared(sorted) < through_reply.size(),
+          "a mapping in another key order parts from the reply inside the call");
+  // A mapping in the model's order writes the same tokens too: the template
+  // writes a mapping compactly.
+  require(shared(next_prompt(R"({"n":2,"is":"the"})")) == through_reply.size(),
+          "a mapping in the model's own key order writes the reply's tokens again");
+
+  // A call the model wrote with other spacing is not what the template
+  // writes from its arguments, so the parser hands out no text for it.
+  const Reply spaced = parse_reply(tok, "<ctrl3>{\"name\": \"cat\", \"arguments\": {\"n\": 2}}<ctrl4>", false);
+  require(spaced.calls.size() == 1 && spaced.calls[0].model_arguments.empty(),
+          "a call in another form than the template's keeps no text");
+  const Reply bare = parse_reply(tok, "<ctrl3>{\"name\":\"cat\"}<ctrl4>", false);
+  require(bare.calls.size() == 1 && bare.calls[0].model_arguments.empty(), "a call without arguments keeps no text");
+}
+
 // The call grammar on the tokenizer's own ids: what the template writes for
 // an assistant turn with calls is a reply the grammar takes, in the token
 // pieces the tokenizer cuts it into and with the turn's own closing token.

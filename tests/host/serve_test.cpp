@@ -598,6 +598,12 @@ class FakeFrontend : public ModelFrontend {
   // (Amazon Ergo). The service reads the markers when it is built, so a test
   // sets the switch before it builds its rig.
   static inline std::atomic<bool> json_call_format{false};
+  // A template that writes a string `arguments` into the prompt as it is
+  // (Amazon Ergo's), and the service's key for the calls it hands such a
+  // frontend. Both are read when the rig is built.
+  static inline std::atomic<bool> call_text_as_given{false};
+  static inline std::atomic<bool> model_call_text{true};
+  bool writes_call_arguments_as_given() const override { return call_text_as_given; }
   std::vector<int64_t> boundary_token_ids() const override {
     if (model_opens_turn) return {static_cast<int64_t>('|'), static_cast<int64_t>('^')};
     return {static_cast<int64_t>('|')};
@@ -772,6 +778,7 @@ struct ServiceRig {
           c.sampling_defaults = sampling_defaults;
           c.fixed_seed = fixed_seed;
           c.reasoning_in_content = reasoning_in_content;
+          c.model_call_text = FakeFrontend::model_call_text;
           engine.resumable_prefill = resumable_prefill;
           c.admission = dgpp::serve::resolve_prefill_policy(admission, engine);
           c.vocab_size = 512;  // the fake's ids are bytes and markers
@@ -3497,6 +3504,84 @@ DGPP_TEST(serve_toolChoice_armsTheGrammarNotThePrompt) {
     require(numeric.strict && numeric.args[0].kind == Kind::kJson &&
                 numeric.args[0].schema.find("minimum") != std::string::npos,
             "strict tool functions accept and enforce number bounds");
+  }
+}
+
+DGPP_TEST(serve_history_aCallTheModelWroteGoesBackAsTheModelWroteIt) {
+  // The model writes a call with its own key order. The client returns the
+  // call in its history with the keys sorted, as an agent client does. On a
+  // frontend that writes argument text as given, the template receives the
+  // model's own text for that call, and a mapping for a call whose value is
+  // another. The key off, or a frontend that renders a mapping, changes
+  // nothing.
+  const std::string model_call = R"({"name":"get_weather","arguments":{"days":2,"city":"Rome é"}})";
+  const std::string model_args = R"({"days":2,"city":"Rome é"})";
+  const auto history = [](const std::string& arguments) {
+    std::string escaped;
+    for (const char c : arguments) {
+      if (c == '"' || c == '\\') escaped.push_back('\\');
+      escaped.push_back(c);
+    }
+    return "{\"model\":\"" + kModel +
+           "\",\"messages\":[{\"role\":\"user\",\"content\":\"abcd\"},{\"role\":\"assistant\",\"content\":\"\","
+           "\"reasoning_content\":\"Think\",\"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\",\"function\":"
+           "{\"name\":\"get_weather\",\"arguments\":\"" + escaped +
+           "\"}}]},{\"role\":\"tool\",\"tool_call_id\":\"call_1\",\"content\":\"sunny\"}],\"max_tokens\":4" +
+           kWeatherTools + "}";
+  };
+  // The same value as the client spells it (sorted keys, the character
+  // itself instead of its escape), and another value.
+  const std::string returned = "{\"city\":\"Rome \xC3\xA9\",\"days\":2}";
+  const std::string other = "{\"city\":\"Rome \xC3\xA9\",\"days\":3}";
+  // What the template receives, as the globals' JSON writes it.
+  const auto as_text = [](const std::string& arguments) {
+    std::string out = "\"arguments\":\"";
+    for (const char c : arguments) {
+      if (c == '"' || c == '\\') out.push_back('\\');
+      out.push_back(c);
+    }
+    return out + "\"";
+  };
+  struct Switches {
+    Switches(bool as_given, bool key) {
+      FakeFrontend::json_call_format = true;
+      FakeFrontend::call_text_as_given = as_given;
+      FakeFrontend::model_call_text = key;
+    }
+    ~Switches() {
+      FakeFrontend::json_call_format = false;
+      FakeFrontend::call_text_as_given = false;
+      FakeFrontend::model_call_text = true;
+    }
+  };
+  for (const auto& [as_given, key] : std::vector<std::pair<bool, bool>>{{true, true}, {true, false}, {false, true}}) {
+    const Switches switches(as_given, key);
+    ServiceRig rig(/*queue_limit=*/8, model_defaults(), /*can_sample=*/true, std::nullopt, /*with_markers=*/true);
+    const std::string which = std::string(as_given ? "text as given" : "a mapping") + (key ? ", key on" : ", key off");
+    rig.engine.script(5, script_of(rig, "Think</think><tool_call>" + model_call + "</tool_call>"));
+    const std::string first = post_until_usage(rig, chat_body("abcd", 96, kWeatherTools));
+    require(first.find("\"finish_reason\":\"tool_calls\"") != std::string::npos &&
+                first.find("\\\"days\\\": 2") != std::string::npos,
+            which + ": the model's call is served: " + first);
+    // The call comes back in the client's spelling.
+    rig.engine.script(5, script_of(rig, "Fine</think>ok"));
+    const std::string second = post_until_usage(rig, history(returned));
+    require(second.find("\"error\"") == std::string::npos, which + ": the next turn is served: " + second);
+    const std::string globals = rig.frontend.last_globals();
+    const bool model_text = globals.find(as_text(model_args)) != std::string::npos;
+    const bool mapping = globals.find("\"arguments\":{") != std::string::npos;
+    if (as_given && key)
+      require(model_text && !mapping, which + ": the template receives the model's own text: " + globals);
+    else
+      require(mapping && !model_text, which + ": the template receives the client's mapping: " + globals);
+    // Another value is the client's own: a mapping, whatever the switches.
+    rig.engine.script(5, script_of(rig, "Fine</think>ok"));
+    const std::string third = post_until_usage(rig, history(other));
+    require(third.find("\"error\"") == std::string::npos, which + ": a call the model did not write is served");
+    const std::string globals3 = rig.frontend.last_globals();
+    require(globals3.find("\"arguments\":{") != std::string::npos && globals3.find("\"days\":3") != std::string::npos &&
+                globals3.find(as_text(model_args)) == std::string::npos,
+            which + ": a call with another value stays the client's mapping: " + globals3);
   }
 }
 

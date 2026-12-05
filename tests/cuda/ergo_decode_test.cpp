@@ -295,6 +295,72 @@ DGPP_TEST(ergo_session_chunks_rings_and_prefix_snapshots) {
     require(small.kv_blocks_in_use() == 0, "prefix: every block released with the entries");
   }
   std::printf("[ OK ] prefix snapshots: hot == cold bitwise at a cut inside the window, past it and mid-decode\n");
+
+  // A snapshot behind the position (an answer that ended on an earlier token
+  // of a multi-row step): a verify of T rows runs the session T rows on,
+  // and the state after its first j rows, saved from behind, opens another
+  // slot whose steps are bitwise the scalar chain's. The donor goes on
+  // undisturbed. Prompts on both sides of the window, so the rings hold the
+  // window's rows before the position and the step's rows past it.
+  require(small.snapshots_behind(), "the family declares snapshots behind its position");
+  int behind = 0;
+  for (const int n : {12, W + 40}) {
+    const std::vector<int64_t> Q(P.begin(), P.begin() + n);
+    const int steps = dgpp::kSpecRows + 2;
+    const Transcript chain = greedy(small, 0, Q, steps);
+    small.session_close(0);
+    for (int T = 2; T <= dgpp::kSpecRows; ++T) {
+      for (int j = 1; j < T; ++j) {
+        Arena arena(1, small.session_snapshot_bytes());
+        const ErgoModel::Outputs p = small.session_prefill(0, Q);
+        require(bitwise(p.logits, chain.rows[0]), "behind: the prefill differs from the chain's");
+        const std::vector<int64_t> ids(chain.tokens.begin(), chain.tokens.begin() + T);
+        (void)small.session_verify(0, ids);
+        require(small.session_position(0) == n + T, "behind: the verify ran the session T rows on");
+        const ErgoModel::SessionSnapshotMeta meta = small.session_snapshot_behind(0, arena.slots[0], T - j);
+        require(meta.position == n + j, "behind: the snapshot stands j rows into the step");
+        require(small.session_position(0) == n + T, "behind: the donor's position is untouched");
+        small.session_attach(1, arena.slots[0], meta);
+        require(small.session_position(1) == n + j, "behind: attached at the snapshot's position");
+        // The attached slot continues the scalar chain from row j...
+        for (int k = j; k < std::min(j + 3, steps); ++k) {
+          const ErgoModel::Outputs hot = small.session_step(1, chain.tokens[static_cast<size_t>(k)]);
+          require(bitwise(hot.logits, chain.rows[static_cast<size_t>(k) + 1]),
+                  "a snapshot " + std::to_string(T - j) + " rows behind a " + std::to_string(T) + "-row step (prompt " +
+                      std::to_string(n) + "): step " + std::to_string(k - j) + " after the attach is not the scalar chain's");
+        }
+        // ...and the donor goes on from row T.
+        if (T < steps) {
+          const ErgoModel::Outputs on = small.session_step(0, chain.tokens[static_cast<size_t>(T)]);
+          require(bitwise(on.logits, chain.rows[static_cast<size_t>(T) + 1]),
+                  "the donor's step after a snapshot behind it differs from the scalar chain's");
+        }
+        small.session_close(0);
+        small.session_close(1);
+        small.session_release_snapshot(meta);
+        require(small.kv_blocks_in_use() == 0, "behind: every block released with the entry");
+        ++behind;
+      }
+    }
+  }
+  // What the routine refuses.
+  {
+    Arena arena(1, small.session_snapshot_bytes());
+    const std::vector<int64_t> Q(P.begin(), P.begin() + 12);
+    (void)small.session_prefill(0, Q);
+    const auto refuses = [&](int rows) {
+      try {
+        (void)small.session_snapshot_behind(0, arena.slots[0], rows);
+      } catch (const std::invalid_argument&) {
+        return true;
+      }
+      return false;
+    };
+    require(refuses(0) && refuses(dgpp::kSpecRows) && refuses(12), "behind: rows that are no part of a step are refused");
+    small.session_close(0);
+    require(small.kv_blocks_in_use() == 0, "behind: a refused snapshot pins nothing");
+  }
+  std::printf("[ OK ] %d snapshots behind a multi-row step: the attached slot and the donor both continue bitwise\n", behind);
 }
 
 DGPP_TEST(ergo_sliding_layers_read_their_window) {
@@ -392,6 +458,38 @@ DGPP_TEST(ergo_fp8_cache_follows_the_bf16_cache) {
     require(e < 0.05, "fp8 cache: a chunked prefill's last row differs from the one-shot by " + std::to_string(e));
   }
   std::printf("[ OK ] inside the fp8 cache a verify is bitwise the scalar steps and a chunked prefill follows the one-shot\n");
+
+  // A snapshot behind a multi-row step in the fp8 cache: the rows' codes and
+  // their scales before the position are the entry, and a slot opened from
+  // it continues the scalar chain bitwise (the bf16 cache's gate is in
+  // ergo_session_chunks_rings_and_prefix_snapshots).
+  {
+    require(f8.snapshots_behind(), "the fp8 cache snapshots behind its position too");
+    Arena arena(1, f8.session_snapshot_bytes());
+    const int n = static_cast<int>(A.size()), T = dgpp::kSpecRows;
+    const Transcript chain = greedy(f8, 0, A, T + 2);
+    f8.session_close(0);
+    int behind = 0;
+    for (int j = 1; j < T; ++j) {
+      (void)f8.session_prefill(0, A);
+      (void)f8.session_verify(0, std::vector<int64_t>(chain.tokens.begin(), chain.tokens.begin() + T));
+      const ErgoModel::SessionSnapshotMeta meta = f8.session_snapshot_behind(0, arena.slots[0], T - j);
+      require(meta.position == n + j, "fp8 cache, behind: the snapshot stands j rows into the step");
+      f8.session_attach(1, arena.slots[0], meta);
+      for (int k = j; k < j + 3; ++k) {
+        const ErgoModel::Outputs hot = f8.session_step(1, chain.tokens[static_cast<size_t>(k)]);
+        require(bitwise(hot.logits, chain.rows[static_cast<size_t>(k) + 1]),
+                "fp8 cache: a snapshot " + std::to_string(T - j) + " rows behind an " + std::to_string(T) +
+                    "-row step: step " + std::to_string(k - j) + " after the attach is not the scalar chain's");
+      }
+      f8.session_close(0);
+      f8.session_close(1);
+      f8.session_release_snapshot(meta);
+      require(f8.kv_blocks_in_use() == 0, "fp8 cache, behind: every block released with the entry");
+      ++behind;
+    }
+    std::printf("[ OK ] %d snapshots behind a multi-row step in the fp8 cache continue bitwise\n", behind);
+  }
 }
 
 int main(int argc, char** argv) {

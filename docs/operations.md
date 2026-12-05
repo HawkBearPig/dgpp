@@ -999,8 +999,15 @@ and `head_cuts`, with `head_snapshots` counting the head entries taken.
 `--no-prefix-partial-hits`, default on) lets a prompt that differs from every
 entry before a stored position open on the tokens it shares with the nearest
 one, on model families whose cached state is the KV rows alone. `/v1/metrics`
-counts those admissions as `partial_hits`. See
-[the sizing guide](prefix-cache.md).
+counts those admissions as `partial_hits`. `engine.prefix_tail_snapshots`
+(`--prefix-tail-snapshots`, `--no-prefix-tail-snapshots`, default on) keeps a
+finished answer's entry at its last token when the answer ended partway
+through a multi-token step, on families that can save a request's state
+behind its position. `/v1/metrics` counts those as `tail_snapshots`.
+`engine.model_call_text` (`--model-call-text`, `--no-model-call-text`, default
+on) writes a tool call from the history as the model wrote it when the client
+returns the same arguments in another spelling, on models whose template
+writes argument text as given. See [the sizing guide](prefix-cache.md).
 
 Unfinished prefills share the selected budget in deterministic arrival order,
 with rotation when the budget cannot cover them all. Short prompts can

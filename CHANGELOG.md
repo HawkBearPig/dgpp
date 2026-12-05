@@ -3,6 +3,52 @@
 The history by milestone. `PLAN.md` has the milestones' exit gates;
 project procedures and design guidance live in `docs/`.
 
+## Unreleased
+
+- **Ergo's next turn reuses the previous reply.** In an agent loop every
+  request carries the reply before it, and the turn should open on the
+  cached conversation through that reply. On Ergo it opened at the end of
+  the previous prompt and read the reply again, for two reasons.
+
+  A reply's cache entry stood short of the reply's end. A decode step with a
+  draft commits several tokens, and when the draft has the end of the turn
+  and the tokens after it right, the reply ends on an earlier token of its
+  last step. The retire-time snapshot was skipped then, because the model's
+  state had run past the reply's end. Ergo opens an entry at its own
+  position only, so the entry a few tokens short of the turn's end served
+  nothing. The state before a position does not depend on the rows written
+  after it, and Ergo's rings keep the window and a whole step's rows, so the
+  snapshot is now taken behind the step at the reply's last token
+  (`engine.prefix_tail_snapshots`, default on, for families that declare
+  it). On four Sparks 68 of 87 replies ended inside a step.
+
+  A call came back in another spelling. Hermes Agent returns every call's
+  arguments with sorted keys, and the prompt then parts from the reply at
+  the first call whose keys the model wrote in another order. The server
+  now remembers each call the model writes by the value of its arguments
+  and writes the model's own text for a call in the history with an equal
+  value (`engine.model_call_text`, default on, for templates that write
+  argument text as given). A call the client changed is written as sent.
+
+  On four Sparks with the 3.08 bpw template, an agent loop that returns its
+  history as Hermes does reused the reply on 8 of 8 later turns against 0
+  of 8, and those turns prefilled for 16.2 s against 20.6 s. Four sampled
+  conversations at a time reused it on 19 of 24 turns against 1, and
+  prefilled for 147.3 s against 168.2 s. The five other turns followed
+  replies cut by their token limit, which end one token short of the next
+  turn's cut. The saving of a turn is the length of the reply before it.
+  With both keys off the replies are those of 0.3.3 token for token.
+
+  A turn that opens on a cached reply keeps the reply's rows as decoding
+  wrote them, where a turn that reads the reply again computes them as
+  prefill rows. Under the fp8 key/value cache the two differ: over 25
+  such turns the first token's top logprob moved by 0.10 at the median
+  and 0.40 at most against the same prompt computed cold, and a greedy
+  reply forked within eight tokens on 7 of them. A turn that reads the
+  reply again matches the cold computation (0.002 at most over 29). In a
+  two-turn recall check 109 of 109 turns that opened on a cached reply
+  repeated the reply's last line exactly.
+
 ## v0.3.3 — 2026-12-05
 
 - **Ergo reuses a system prompt across conversations.** The prefix cache

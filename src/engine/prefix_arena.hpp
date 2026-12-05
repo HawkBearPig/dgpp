@@ -123,6 +123,32 @@ class PrefixArena {
     filled_[static_cast<size_t>(slot)] = true;
     return true;
   }
+  // The state `rows_behind` rows behind a live session's position, at
+  // `expected_position`, into `slot`: a step committed past a position the
+  // scheduler wants (an answer that ended on an earlier token of a
+  // multi-row step). Only where model_->snapshots_behind().
+  // Returns false on pool exhaustion, leaving the slot empty even when
+  // this was a replacement. Other failures propagate.
+  bool snapshot_behind(int req, int slot, int64_t expected_position, int rows_behind) {
+    check(slot);
+    if (model_->session_position(req) != expected_position + rows_behind)
+      throw std::logic_error(
+          "PrefixArena: session " + std::to_string(req) + " sits at " +
+          std::to_string(model_->session_position(req)) + ", the snapshot " + std::to_string(rows_behind) +
+          " rows behind expects " + std::to_string(expected_position + rows_behind));
+    release(slot);
+    Timer& t = begin_timer();
+    try {
+      metas_[static_cast<size_t>(slot)] = model_->session_snapshot_behind(req, ptr(slot), rows_behind);
+    } catch (const CachePoolExhausted& e) {
+      DGPP_LOG_WARN("prefix cache: snapshot behind the position at {} skipped for session {}: {}",
+                    expected_position, req, e.what());
+      return false;
+    }
+    end_timer(t, &snapshot_ms_, &snapshots_);
+    filled_[static_cast<size_t>(slot)] = true;
+    return true;
+  }
   // The slot's bytes and metadata (the gates compare them).
   const void* slot_data(int slot) const {
     check(slot);

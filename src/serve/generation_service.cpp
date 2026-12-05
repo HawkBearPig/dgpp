@@ -641,6 +641,12 @@ GenerationService::GenerationService(const ServiceConfig& cfg,
           : cfg_.reasoning_in_content ? "folded into content"
                                       : "on reasoning_content");
   DGPP_LOG_INFO("serve: default chat template kwargs {}", cfg_.default_chat_template_kwargs);
+  if (cfg_.model_call_text && markers_.tool_calls_available() && frontend_->writes_call_arguments_as_given()) {
+    call_text_ = std::make_unique<dgpp::text::CallTextMemory>();
+    DGPP_LOG_INFO("serve: a tool call in the history is written as the model wrote it when the client returns "
+                  "the same arguments in another spelling (up to {} MiB of calls kept)",
+                  call_text_->max_bytes() >> 20);
+  }
   // The SSE tap: tokens and retires ride the scheduler's observer
   // callbacks straight into the request records.
   sched_.set_observer(this);
@@ -1829,6 +1835,13 @@ bool GenerationService::parse_chat(const dgpp::minijson::Value& body, PreparedRe
           } else {
             args_value = Value::make_object({});
           }
+          // A call the model wrote in an earlier reply goes back as the model
+          // wrote it, whatever key order and spelling the client returned,
+          // so the prompt repeats that reply token for token. The value is
+          // the same: nothing but an equal value recalls a text.
+          if (call_text_)
+            if (std::optional<std::string> written = call_text_->recall(name->as_string(), args_value))
+              args_value = Value::make_owned_string(std::move(*written));
           std::vector<Member> fn_members;
           for (const Member& fm : fn->members())
             if (fm.key != "arguments") fn_members.push_back(fm);
@@ -3056,6 +3069,8 @@ void GenerationService::route_metrics_prometheus(HttpResponseWriter& w) {
               m.prefix_close_entries);
   out.counter("dgpp_prefix_cache_rolling_snapshots_total", "Rolling snapshots of live requests.", m.prefix_rolling);
   out.counter("dgpp_prefix_cache_hop_snapshots_total", "Hop snapshots.", m.prefix_hops);
+  out.counter("dgpp_prefix_cache_tail_snapshots_total",
+              "Snapshots taken at an answer's last token after its final step ran past it.", m.prefix_tails);
   out.counter("dgpp_prefix_cache_evictions_total", "Entries evicted.", m.prefix_evictions);
   out.counter("dgpp_prefix_cache_duplicates_total", "Snapshots dropped as duplicates.", m.prefix_duplicates);
   out.counter("dgpp_prefix_cache_skipped_no_block_total",
@@ -3307,6 +3322,8 @@ void GenerationService::route_metrics(HttpResponseWriter& w) {  Scheduler::Meter
                                                                : ",\"head_cuts\":false");
   out.append(sched_.admission_policy().prefix_partial_hits ? ",\"partial_hits_on\":true"
                                                              : ",\"partial_hits_on\":false");
+  out.append(sched_.admission_policy().prefix_tail_snapshots ? ",\"tail_snapshots_on\":true"
+                                                               : ",\"tail_snapshots_on\":false");
   out.append(",\"entries\":");
   append_json_int(&out, m.prefix_entries);
   out.append(",\"hits\":");
@@ -3327,6 +3344,8 @@ void GenerationService::route_metrics(HttpResponseWriter& w) {  Scheduler::Meter
   append_json_int(&out, m.prefix_rolling);
   out.append(",\"hop_snapshots\":");
   append_json_int(&out, m.prefix_hops);
+  out.append(",\"tail_snapshots\":");
+  append_json_int(&out, m.prefix_tails);
   out.append(",\"evictions\":");
   append_json_int(&out, m.prefix_evictions);
   out.append(",\"duplicates\":");
@@ -3614,6 +3633,8 @@ void GenerationService::absorb(StreamRecord& r, ParserEvent ev) {
         request_stop(r);
         return;
       }
+      if (call_text_ && !ev.call.model_arguments.empty())
+        call_text_->remember(ev.call.name, ev.call.model_arguments);
       if (std::find(r.custom_tools.begin(), r.custom_tools.end(), ev.call.name) != r.custom_tools.end()) {
         try {
           const auto parsed = dgpp::minijson::parse(ev.call.arguments);

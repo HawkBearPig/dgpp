@@ -1353,9 +1353,17 @@ void Scheduler::retire(int arrival, Result::Status status,
   // every aligned position once the committed count is odd, so the
   // rolling slot alone may sit a pool or more behind).
   // A step cut short (the request completed on an earlier token of a
-  // multi-token pass) leaves the model's state past the committed position
-  // — the live snapshot cannot be taken there; the rolling entry stands.
-  if (r.slot >= 0 && cache_on(r) && r.step_tail == 0 &&
+  // multi-token pass) leaves the model's state step_tail rows past the
+  // committed position. An engine that saves a slot's state behind its
+  // position (snapshot_behind_rows) takes it there all the same, under
+  // prefix_tail_snapshots: the answer's last token is where the next turn
+  // cuts, and a family that opens an entry at its own position only would
+  // otherwise read the whole answer again (2026-12-05: four of an agent
+  // session's seven answers ended inside a step whose draft had the turn's
+  // end right). Without one the rolling entry stands.
+  const bool tail_snapshot = r.step_tail > 0 && policy_.prefix_tail_snapshots &&
+                             r.step_tail <= prefix_info_.snapshot_behind_rows;
+  if (r.slot >= 0 && cache_on(r) && (r.step_tail == 0 || tail_snapshot) &&
       (reason == Result::Reason::kEos || reason == Result::Reason::kSteps)) {
     const int64_t align = std::max<int64_t>(1, prefix_info_.align);
     const int64_t committed =
@@ -1368,13 +1376,21 @@ void Scheduler::retire(int arrival, Result::Status status,
       } else if (snapshot_needs_block(committed, r.rolling_position) &&
                  !ensure_free_blocks(1, r.spec.id)) {
         ++cache_.stats().skipped_no_block;
+      } else if (tail_snapshot &&
+                 !engine_->prefix_snapshot_behind(r.slot, r.rolling_slot, committed, r.step_tail)) {
+        // The pool had no block for the copy after all and the slot is
+        // empty: the request leaves no entry (the same outcome as a hop
+        // that found no block).
+        r.rolling_position = -1;
+        ++cache_.stats().skipped_no_block;
       } else {
-        engine_->prefix_snapshot(r.slot, r.rolling_slot, committed);
+        if (!tail_snapshot) engine_->prefix_snapshot(r.slot, r.rolling_slot, committed);
         r.rolling_position = committed;
         ++cache_.stats().rolling;
+        if (tail_snapshot) ++cache_.stats().tails;
         cache_.note(4, static_cast<uint64_t>(committed),
                     static_cast<uint64_t>(r.rolling_slot));
-        emit_prefix(r.spec.id, "rolling", committed, r.rolling_slot);
+        emit_prefix(r.spec.id, tail_snapshot ? "tail" : "rolling", committed, r.rolling_slot);
       }
     }
   }
@@ -2036,6 +2052,7 @@ Scheduler::Meters Scheduler::meters() const {
   m.prefix_close_entries = cache_.stats().close_entries;
   m.prefix_rolling = cache_.stats().rolling;
   m.prefix_hops = cache_.stats().hops;
+  m.prefix_tails = cache_.stats().tails;
   m.prefix_evictions = cache_.stats().evictions;
   m.prefix_duplicates = cache_.stats().duplicates;
   m.prefix_skipped = cache_.stats().skipped_no_slot;

@@ -520,6 +520,7 @@ ClusterConfig parse_cluster_config(const std::string& json, const std::string& w
           e.prefix_pin_max_pct = static_cast<int>(integer(x, ek, what, 0, 100));
         else if (p.key == "prefix_head_snapshots") e.prefix_head_snapshots = boolean(x, ek, what);
         else if (p.key == "prefix_partial_hits") e.prefix_partial_hits = boolean(x, ek, what);
+        else if (p.key == "prefix_tail_snapshots") e.prefix_tail_snapshots = boolean(x, ek, what);
         else if (p.key == "admission") {
           e.admission = text(x, ek, what);
           if (e.admission != "full" && e.admission != "grow")
@@ -545,6 +546,7 @@ ClusterConfig parse_cluster_config(const std::string& json, const std::string& w
           e.stats_interval_s = number(x, ek, what);
           if (e.stats_interval_s < 0.0) fail(what, "'" + ek + "' must be >= 0 (0 turns the line off)");
         } else if (p.key == "reasoning_in_content") e.reasoning_in_content = boolean(x, ek, what);
+        else if (p.key == "model_call_text") e.model_call_text = boolean(x, ek, what);
         else fail(what, "unknown key '" + ek + "'");
       }
     } else if (k == "nvme_cache") {

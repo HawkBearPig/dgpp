@@ -1075,6 +1075,11 @@ bool ToolCallParser::json_call_complete(const std::string& text, std::vector<Eve
       const std::optional<std::string> raw = json_member_text(text, "arguments");
       if (!raw) return false;
       call.arguments = normalized_json(*raw);
+      // The format writes a call as {"name":NAME,"arguments":ARGUMENTS}. When
+      // that is what the model wrote, its arguments text is all a prompt
+      // needs to write the same call again.
+      if (text == R"({"name":)" + Value::string_value(call.name).to_json(false) + R"(,"arguments":)" + *raw + "}")
+        call.model_arguments = *raw;
     }
   } catch (const std::exception&) {
     return false;

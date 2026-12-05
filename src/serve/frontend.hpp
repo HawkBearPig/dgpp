@@ -204,6 +204,9 @@ class ErgoFrontend : public ModelFrontend {
     return {dgpp::text::ErgoPrompt::encode(*tok_, controls_, globals), {}};
   }
   dgpp::text::ChatMarkers markers() const override { return markers_; }
+  // The template writes a string `arguments` between {"name":NAME,"arguments":
+  // and } as it is (text/ergo_prompt.cpp, as the model's own template).
+  bool writes_call_arguments_as_given() const override { return true; }
   std::vector<int64_t> boundary_token_ids() const override {
     std::vector<int64_t> ids;
     for (const dgpp::text::ChatMarker& m : markers_.role_markers) ids.push_back(m.id);

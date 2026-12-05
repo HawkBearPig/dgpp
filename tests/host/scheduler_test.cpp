@@ -172,8 +172,40 @@ class FakeEngine : public SchedulerEngine {
     info.step_tokens_max = step_tokens_max_;
     info.prefill_lookahead = prefill_lookahead_;
     info.attach_within = attach_within_;
+    info.snapshot_behind_rows = snapshot_behind_rows_;
     return info;
   }
+  // The snapshot behind a slot's position: the fake's position is the
+  // tokens it has returned less the pending one, so after a step whose
+  // later tokens the scheduler dropped the two differ by the rows it names.
+  // "TS:req:pos@arena" in the op stream. fail_next_behind() models the
+  // pool without a block for the copy: the slot is left empty.
+  void set_snapshot_behind_rows(int n) { snapshot_behind_rows_ = n; }
+  void fail_next_behind() { fail_next_behind_ = true; }
+  bool prefix_snapshot_behind(int req, int slot, int64_t position, int rows_behind) override {
+    require(live_.count(req) != 0, "fake: snapshot behind an unopened slot");
+    const Live& live = live_.at(req);
+    require(rows_behind >= 1 && rows_behind <= snapshot_behind_rows_,
+            "fake: " + std::to_string(rows_behind) + " rows behind exceed what the engine declared");
+    const int64_t engine_position = live.prompt_tokens + static_cast<int64_t>(live.returned) - 1;
+    require(position + rows_behind == engine_position,
+            "fake: snapshot behind at " + std::to_string(position) + " + " + std::to_string(rows_behind) +
+                " is not the slot's position " + std::to_string(engine_position));
+    if (pinned_.count(slot) != 0) {
+      pinned_.erase(slot);
+      pinned_positions_.erase(slot);
+    }
+    if (fail_next_behind_) {
+      fail_next_behind_ = false;
+      return false;
+    }
+    pin(slot, position);
+    ops_.push_back("TS:" + std::to_string(req) + ":" + std::to_string(position) + "@" +
+                   std::to_string(slot));
+    return true;
+  }
+  int snapshot_behind_rows_ = 0;
+  bool fail_next_behind_ = false;
   // The attach inside an entry: the fake then takes an attach position
   // below the arena slot's own (an engine that does not declare it refuses).
   void set_attach_within(bool on) { attach_within_ = on; }
@@ -3192,6 +3224,119 @@ DGPP_TEST(scheduler_prefixCache_rollingSnapshotBecomesTheCloseEntryTheNextTurnAt
   require(m.prefix_hits == 1 && m.prefix_tokens_saved == 24, "the second turn hit at 24");
 }
 
+DGPP_TEST(scheduler_prefixCache_anAnswerThatEndsInsideAStepKeepsItsEntryAtItsLastToken) {
+  // GIVEN an engine whose steps return up to four tokens and which saves a
+  // slot's state up to `behind` rows behind its position (align 1, entries
+  // opened at their own position only): a 21-token prompt, the first token
+  // from the prefill, a two-token step, then a step of four whose second
+  // token is the EOS (the draft had the turn's end and what follows it).
+  // The scheduler's committed count at the retire is 21 + 5 - 1 = 25, the
+  // engine's position 27.
+  struct Outcome {
+    std::string ops;
+    Scheduler::Meters m;
+  };
+  const auto run = [](bool key, int behind, bool fail) {
+    FakeEngine engine(/*slots=*/1, /*total_blocks=*/100, /*block_tokens=*/4);
+    engine.set_prefix_arena(/*slots=*/4, /*align=*/1);
+    engine.set_step_tokens_max(4);
+    engine.set_snapshot_behind_rows(behind);
+    if (fail) engine.fail_next_behind();
+    engine.arm_batches(0, 31, {{32, 33}, {34, kEos, 77, 78}}, 16);
+    dgpp::sched::AdmissionPolicy policy;
+    policy.prefix_tail_snapshots = key;
+    Scheduler sched(&engine, {kEos}, 0, policy);
+    const std::vector<int64_t> prompt = counted_prompt(21);
+    sched.submit(make_cached_request("a", prompt, {5, 13}, 16));
+    sched.run_to_completion();
+    require(sched.find("a")->generated == std::vector<int64_t>({31, 32, 33, 34, kEos}),
+            "the answer is its tokens through the EOS; the step's later tokens are dropped");
+    // The next turn: the conversation so far, the EOS as the next message's
+    // marker (a boundary at its position, 25), and a new message.
+    std::vector<int64_t> next = prompt;
+    next.insert(next.end(), {31, 32, 33, 34, kEos, 200, 201, 202, 203});
+    engine.arm(0, {41, kEos}, 2);
+    sched.submit(make_cached_request("b", next, {5, 13, 25}, 2));
+    sched.run_to_completion();
+    return Outcome{engine.op_stream(), sched.meters()};
+  };
+  const std::string turn_one = "P:0:21 N:0:13@0 RS:0:21@1 S:0:31 RS:0:23@1 S:0:33";
+
+  // WHEN the key is on and the engine reaches two rows back THEN the retire
+  // takes the state at 25 behind the step, the entry stands at the answer's
+  // last token, and the next turn opens there.
+  {
+    const Outcome o = run(true, 3, false);
+    const std::string expected = turn_one + " TS:0:25@1 C:0 X:0:25@1 P:0:30 RS:0:30@2 S:0:41 RS:0:31@2 C:0";
+    require(o.ops == expected, "tail snapshot:\n  got:      " + o.ops + "\n  expected: " + expected);
+    require(o.m.prefix_tails == 1 && o.m.prefix_close_entries == 2 && o.m.prefix_hits == 1 &&
+                o.m.prefix_tokens_saved == 25 && o.m.prefix_skipped_no_block == 0,
+            "one snapshot behind the step; the next turn saved the prompt and the answer");
+  }
+  // WHEN the key is off, or the engine takes no snapshot behind its
+  // position, or reaches fewer rows back than the step ran past the EOS
+  // THEN the entry stays where the last rolling snapshot stood (23), which
+  // is no cut of the next turn: it opens at the prompt's own cut, 13.
+  for (const auto& [key, behind] : std::vector<std::pair<bool, int>>{{false, 3}, {true, 0}, {true, 1}}) {
+    const Outcome o = run(key, behind, false);
+    const std::string expected = turn_one + " C:0 X:0:13@0 P:0:30 N:0:25@2 RS:0:30@3 S:0:41 RS:0:31@3 C:0";
+    require(o.ops == expected, "no tail snapshot (key " + std::to_string(key) + ", rows " + std::to_string(behind) +
+                                   "):\n  got:      " + o.ops + "\n  expected: " + expected);
+    require(o.m.prefix_tails == 0 && o.m.prefix_tokens_saved == 13, "the next turn saved the prompt's cut only");
+  }
+  // WHEN the pool has no block for the copy THEN the slot is empty, the
+  // answer leaves no entry, and the count says why.
+  {
+    const Outcome o = run(true, 3, true);
+    require(o.ops.rfind(turn_one + " C:0 X:0:13@0 P:0:30 N:0:25@", 0) == 0 && o.ops.find("TS:") == std::string::npos,
+            "failed tail snapshot: " + o.ops);
+    require(o.m.prefix_tails == 0 && o.m.prefix_skipped_no_block == 1 && o.m.prefix_close_entries == 1 &&
+                o.m.prefix_tokens_saved == 13,
+            "a tail snapshot without a block leaves no entry");
+  }
+}
+
+DGPP_TEST(scheduler_prefixCache_anAnswerCutByItsCapInsideAStepKeepsItsEntryToo) {
+  // GIVEN the same engine and an answer whose cap (four tokens) falls on the
+  // first token of a three-token step: committed 21 + 4 - 1 = 24, the engine
+  // two rows past it. THEN the retire takes the state at 24.
+  FakeEngine engine(/*slots=*/1, /*total_blocks=*/100, /*block_tokens=*/4);
+  engine.set_prefix_arena(/*slots=*/4, /*align=*/1);
+  engine.set_step_tokens_max(4);
+  engine.set_snapshot_behind_rows(3);
+  engine.arm_batches(0, 31, {{32, 33}, {34, 35, 36}}, 4);
+  dgpp::sched::AdmissionPolicy policy;
+  policy.prefix_tail_snapshots = true;
+  Scheduler sched(&engine, {kEos}, 0, policy);
+  sched.submit(make_cached_request("a", counted_prompt(21), {5, 13}, 4));
+  sched.run_to_completion();
+  const std::string expected = "P:0:21 N:0:13@0 RS:0:21@1 S:0:31 RS:0:23@1 S:0:33 TS:0:24@1 C:0";
+  require(engine.op_stream() == expected,
+          "capped inside a step:\n  got:      " + engine.op_stream() + "\n  expected: " + expected);
+  require(sched.meters().prefix_tails == 1 && sched.meters().prefix_close_entries == 1 &&
+              engine.prefix_position(1) == 24,
+          "the entry stands at the capped answer's committed count");
+}
+
+DGPP_TEST(scheduler_prefixCache_aCancelledAnswerTakesNoSnapshotBehindItsStep) {
+  // GIVEN an answer cancelled after a multi-token step THEN no snapshot is
+  // taken behind the step: the rolling entry stands as it did before the key.
+  FakeEngine engine(/*slots=*/1, /*total_blocks=*/100, /*block_tokens=*/4);
+  engine.set_prefix_arena(/*slots=*/4, /*align=*/1);
+  engine.set_step_tokens_max(4);
+  engine.set_snapshot_behind_rows(3);
+  engine.arm_batches(0, 31, {{32, 33}, {34, 35, 36}, {37, 38}}, 16);
+  dgpp::sched::AdmissionPolicy policy;
+  policy.prefix_tail_snapshots = true;
+  Scheduler sched(&engine, {kEos}, 0, policy);
+  auto request = make_cached_request("a", counted_prompt(21), {5, 13}, 16);
+  request.cancel_after = 5;
+  sched.submit(request);
+  sched.run_to_completion();
+  require(engine.op_stream().find("TS:") == std::string::npos && sched.meters().prefix_tails == 0,
+          "a cancel takes no snapshot behind the step: " + engine.op_stream());
+}
+
 DGPP_TEST(scheduler_prefixCache_retireAtAnAlignedPositionSnapshotsTheLiveState) {
   // GIVEN a 21-token prompt whose answer ends at the cap after four tokens:
   // committed positions 21, 22, 23 — never aligned before the cap — and 24
@@ -4775,13 +4920,16 @@ namespace {
 class LedgerEngine : public FakeEngine {
  public:
   static constexpr int64_t kBlock = 4;
-  LedgerEngine(int slots, int64_t blocks, int arena_slots, bool lookahead, int step_tokens)
+  LedgerEngine(int slots, int64_t blocks, int arena_slots, bool lookahead, int step_tokens,
+               bool attach_within = true, int behind_rows = 0)
       : FakeEngine(slots, blocks, kBlock), total_(blocks), lookahead_(lookahead) {
     set_prefix_arena(arena_slots, /*align=*/1);
-    set_attach_within(true);
+    set_attach_within(attach_within);
     set_step_tokens_max(step_tokens);
+    set_snapshot_behind_rows(behind_rows);
     prefill_lookahead_ = lookahead;
   }
+  int64_t behind_snapshots = 0;
   int64_t attaches = 0, within_attaches = 0;
   int64_t pool_blocks_in_use() const override { return in_use_; }
 
@@ -4843,6 +4991,17 @@ class LedgerEngine : public FakeEngine {
   void prefix_snapshot(int req, int slot, int64_t position) override {
     FakeEngine::prefix_snapshot(req, slot, position);
     take(req, slot, position, /*cut=*/false);
+  }
+  // Behind the position: the entry's tokens are the request's first
+  // `position` (the ledger's row holds every token the steps returned, the
+  // ones the scheduler dropped included, so a wrong position shows as an
+  // attach whose tokens are not the slot's).
+  bool prefix_snapshot_behind(int req, int slot, int64_t position, int rows_behind) override {
+    drop(slot);
+    if (!FakeEngine::prefix_snapshot_behind(req, slot, position, rows_behind)) return false;
+    take(req, slot, position, /*cut=*/false);
+    ++behind_snapshots;
+    return true;
   }
   void prefix_release(int slot) override {
     FakeEngine::prefix_release(slot);
@@ -5032,6 +5191,139 @@ DGPP_TEST(scheduler_prefixCache_randomWorkloadsNeverAttachPastTheSharedTokens) {
               std::to_string(saved_off) + " with the key off, " + std::to_string(within) + " inside entries");
   std::printf("[ .. ] 400 random workloads: %lld tokens saved (%lld with the key off), %lld attaches inside entries\n",
               static_cast<long long>(saved_on), static_cast<long long>(saved_off), static_cast<long long>(within));
+}
+
+DGPP_TEST(scheduler_prefixCache_randomConversationsWhoseAnswersEndInsideSteps) {
+  // Conversations on an engine that opens an entry at its own position only
+  // (no attach inside one) and whose steps return one to four tokens: the
+  // EOS falls anywhere in a step, with tokens behind it that the scheduler
+  // drops. A next turn carries the earlier answer through its EOS (the
+  // marker a template writes there, a boundary of the new prompt) and a new
+  // tail. Beside them repeats, edits, cancels, opt-outs, capped answers,
+  // one to three slots, small arenas and pools. The ledger holds every
+  // token the steps returned, so a snapshot behind a step at the wrong
+  // position shows as an attach whose tokens are not the slot's. A replay
+  // makes the same decisions, the key off or an engine that declares no
+  // rows takes no snapshot behind a step and decides exactly alike, and
+  // over the seeds the snapshots behind steps save tokens.
+  struct Outcome {
+    std::string ops;
+    uint64_t digest = 0;
+    int64_t saved = 0, tails = 0, ended_inside = 0;
+  };
+  const auto run = [](uint32_t seed, bool key, bool declared) {
+    std::mt19937 rng(seed);
+    const auto pick = [&](int lo, int hi) { return lo + static_cast<int>(rng() % static_cast<uint32_t>(hi - lo + 1)); };
+    const int kSteps = 12, kPrompt = 200;
+    const int slots = pick(1, 3);
+    const bool lookahead = rng() % 2 != 0;
+    const int step_tokens = pick(1, 4);
+    const int reach = pick(1, 3);  // the rows behind its position the engine reaches when it declares any
+    LedgerEngine engine(slots, slots * 70 + pick(0, 60), pick(4, 12), lookahead, step_tokens, /*attach_within=*/false,
+                        declared ? reach : 0);
+    dgpp::sched::AdmissionPolicy policy;
+    policy.prefix_tail_snapshots = key;
+    policy.prefix_partial_hits = rng() % 2 != 0;  // nothing to attach inside: the engine does not declare it
+    policy.prefix_head_snapshots = rng() % 2 != 0;
+    policy.prefix_min_tokens = rng() % 2 != 0 ? 8 : 0;
+    Scheduler sched(&engine, {kEos}, 0, policy);
+    int32_t token = 2000;
+    for (int s = 0; s < slots; ++s)
+      for (int e = 0; e < 40; ++e) {
+        std::vector<std::vector<int32_t>> steps;
+        const int eos_at = rng() % 4 != 0 ? pick(1, kSteps) : -1;
+        for (int n = 0; n < kSteps + 4;) {
+          std::vector<int32_t> batch;
+          for (int i = pick(1, step_tokens); i > 0; --i) batch.push_back(++n == eos_at ? kEos : token++);
+          steps.push_back(std::move(batch));
+        }
+        engine.arm_batches(s, token++, std::move(steps), kSteps + 8);
+      }
+    struct Sent {
+      std::string id;
+      std::vector<int64_t> prompt;
+      std::vector<int64_t> boundaries;
+    };
+    std::vector<std::vector<int64_t>> texts;
+    for (int b = 0; b < 3; ++b) texts.push_back(counted_prompt(110, 100000 * (b + 1)));
+    std::vector<Sent> sent;
+    int64_t fresh = 900000;
+    for (int n = 0; n < 30; ++n) {
+      std::vector<int64_t> prompt, boundaries;
+      const int kind = sent.empty() ? 0 : static_cast<int>(rng() % 10);
+      if (kind < 3) {  // a new conversation on a text's head
+        const auto& text = texts[rng() % texts.size()];
+        prompt.assign(text.begin(), text.begin() + pick(0, 100));
+        for (int64_t b = pick(1, 12); b < static_cast<int64_t>(prompt.size()); b += pick(3, 40)) boundaries.push_back(b);
+      } else {  // an earlier request: again as it was, or its next turn
+        const Sent& earlier = sent[rng() % sent.size()];
+        prompt = earlier.prompt;
+        boundaries = earlier.boundaries;
+        const Scheduler::Result* r = sched.find(earlier.id);
+        if (kind >= 5 && r != nullptr && !r->generated.empty()) {
+          // The answer as a template writes it back: its tokens, then the
+          // turn's end where the EOS stood (a capped answer gets one too).
+          // Now and then the client returns only a part of it.
+          size_t take = r->generated.size();
+          if (rng() % 8 == 0) take = rng() % (r->generated.size() + 1);
+          prompt.insert(prompt.end(), r->generated.begin(), r->generated.begin() + static_cast<long>(take));
+          if (take == r->generated.size()) {
+            if (prompt.back() != kEos) prompt.push_back(kEos);
+            boundaries.push_back(static_cast<int64_t>(prompt.size()) - 1);
+          }
+        }
+      }
+      if (kind != 3 && kind != 4)  // its own tail, unless it is a repeat
+        for (int i = pick(1, 16); i > 0; --i) prompt.push_back(fresh++);
+      if (kind == 9 && prompt.size() > 8) prompt[rng() % prompt.size()] += 7;  // an edit somewhere
+      if (prompt.size() > static_cast<size_t>(kPrompt)) prompt.resize(static_cast<size_t>(kPrompt));
+      while (!boundaries.empty() && boundaries.back() >= static_cast<int64_t>(prompt.size())) boundaries.pop_back();
+      const std::string id = "r" + std::to_string(n);
+      auto request = make_cached_request(id, prompt, boundaries, pick(1, kSteps));
+      if (rng() % 8 == 0) request.cancel_after = pick(1, request.max_steps);
+      if (rng() % 14 == 0) request.no_cache = true;
+      sched.submit(request);
+      sent.push_back({id, std::move(prompt), std::move(boundaries)});
+      if (rng() % 4 != 0)
+        for (int t = pick(1, 40); t > 0; --t) sched.tick();
+    }
+    sched.run_to_completion();
+    for (const Sent& one : sent) {
+      const Scheduler::Result* r = sched.find(one.id);
+      require(r != nullptr && (r->status == Scheduler::Result::Status::kDone ||
+                               r->status == Scheduler::Result::Status::kCancelled),
+              "every request retires: " + one.id);
+    }
+    require(engine.idle(), "every slot closed");
+    engine.audit();
+    const Scheduler::Meters m = sched.meters();
+    require(engine.within_attaches == 0 && m.prefix_partial_hits == 0, "nothing opens inside an entry");
+    require(m.prefix_hits == engine.attaches, "the meters count the engine's attaches");
+    require(m.prefix_tails == engine.behind_snapshots, "the meters count the snapshots behind steps");
+    require((key && declared) || engine.behind_snapshots == 0,
+            "the key off, or an engine that declares no rows, takes no snapshot behind a step");
+    return Outcome{engine.op_stream(), sched.prefix_digest(), m.prefix_tokens_saved, m.prefix_tails, 0};
+  };
+  int64_t saved_on = 0, saved_off = 0, tails = 0;
+  for (uint32_t seed = 1; seed <= 400; ++seed) {
+    try {
+      const Outcome on = run(seed, true, true), again = run(seed, true, true);
+      const Outcome off = run(seed, false, true), undeclared = run(seed, true, false);
+      require(on.ops == again.ops && on.digest == again.digest, "a replay makes other decisions");
+      require(off.ops == undeclared.ops && off.digest == undeclared.digest,
+              "the key without the engine's rows decides like the key off");
+      saved_on += on.saved;
+      saved_off += off.saved;
+      tails += on.tails;
+    } catch (const std::exception& e) {
+      throw std::runtime_error("seed " + std::to_string(seed) + ": " + e.what());
+    }
+  }
+  require(tails > 300 && saved_on > saved_off,
+          "over the seeds the snapshots behind steps save tokens: " + std::to_string(saved_on) + " against " +
+              std::to_string(saved_off) + " with the key off, " + std::to_string(tails) + " snapshots behind steps");
+  std::printf("[ .. ] 400 random conversations: %lld tokens saved (%lld with the key off), %lld snapshots behind steps\n",
+              static_cast<long long>(saved_on), static_cast<long long>(saved_off), static_cast<long long>(tails));
 }
 
 int main() {

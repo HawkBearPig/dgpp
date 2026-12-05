@@ -1693,6 +1693,11 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
       info.body_snapshots = !model_->prefill_bounded();
     if constexpr (requires { model_->attaches_within_snapshot(); })
       info.attach_within = model_->attaches_within_snapshot() && info.block_tokens > 0;
+    // A step runs at most rows_per_request_ rows for a request, so an
+    // answer's last token sits at most that many less one behind.
+    if constexpr (requires { model_->snapshots_behind(); })
+      if (model_->snapshots_behind())
+        info.snapshot_behind_rows = std::max(0, std::min(rows_per_request_, kSpecRows) - 1);
     return info;
   }
   int32_t prefill_cached(int req, const std::vector<int64_t>& prompt,
@@ -1752,6 +1757,17 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
   void prefix_snapshot(int req, int slot, int64_t position) override {
     check_live(req, "prefix_snapshot");
     arena_.snapshot(req, slot, position);
+  }
+  bool prefix_snapshot_behind(int req, int slot, int64_t position, int rows_behind) override {
+    check_live(req, "prefix_snapshot_behind");
+    if constexpr (requires { model_->session_snapshot_behind(req, static_cast<void*>(nullptr), rows_behind); }) {
+      return arena_.snapshot_behind(req, slot, position, rows_behind);
+    } else {
+      (void)slot;
+      (void)position;
+      (void)rows_behind;
+      throw std::logic_error("graph engine: this family takes no snapshot behind a slot's position");
+    }
   }
   void prefix_arm_hop(int req, int slot, int64_t position) override {
     check_live(req, "prefix_arm_hop");

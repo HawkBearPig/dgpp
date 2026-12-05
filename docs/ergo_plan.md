@@ -321,6 +321,16 @@ opens from it: of a 1,127-token prompt 1,111 tokens come from the cache.
 Conversations that arrive together before the first of them has prefilled
 that head each compute it.
 
+A finished reply leaves its snapshot at its last token, where the next
+turn cuts. A step with a draft often commits the end of the turn together
+with the tokens after it, and the model's state then stands a few rows past
+the reply's end. The snapshot is taken behind the step all the same: the
+rows before a position do not depend on later rows, and a ring holds the
+window and a whole step's rows. A tool call in the history is written as
+the model wrote it when the client returns the same arguments in another
+key order or spelling (`text/call_text.hpp`), so the prompt repeats the
+reply token for token and the next turn opens on the whole conversation.
+
 ## 6. Validation
 
 | check | what it holds |
@@ -329,7 +339,7 @@ that head each compute it.
 | `exl3_gemv_test` | the streaming core at Ergo's shapes and widths, 2-bit and 5-bit included |
 | `ergo_forward_test` | a five-layer synthetic checkpoint against a host reference written from Amazon's code: exact routes in every MoE layer, each half-layer within its rounding bound, at dense widths 6 and 5 |
 | `ergo_tp_test` | worlds of two and four ranks: bitwise agreement across ranks, the sharded embedding exact, each half-layer within bound of the reference |
-| `ergo_decode_test` | the session surface: verify rows equal scalar steps bitwise, rollback, interleaved requests, ring wrap, prefix snapshots hot against cold, the window's edge |
+| `ergo_decode_test` | the session surface: verify rows equal scalar steps bitwise, rollback, interleaved requests, ring wrap, prefix snapshots hot against cold, snapshots behind a multi-row step in both cache formats, the window's edge |
 | `ergo_engine_test` | the graph engine's transcripts equal the eager engine's |
 | `tools/ergo_reference_dump.py` | Amazon's Transformers implementation, layer by layer, on a pack's weights through an independent EXL3 decoder, compared with a state dump of the engine |
 

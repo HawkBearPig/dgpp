@@ -98,6 +98,57 @@ system prompt, or the blocks of one answer. The head cut is therefore
 where it is for every other template. A prompt that ends inside the
 model's own block is continued, not answered, and takes no cut at its end.
 
+## Answers that end inside a step
+
+A decode step with a draft can commit several tokens at once. When the
+draft also predicts the end of the turn and the tokens after it, the answer
+ends on an earlier token of its last step, and the model's state has run a
+few rows past the answer's end.
+
+`engine.prefix_tail_snapshots` (`--prefix-tail-snapshots`, default on) saves
+the answer's entry at its last token all the same. The rows before that
+position do not depend on the rows written after it, so the saved state is
+the state a step that stopped there would have left. The next turn cuts at
+the token that closed the answer and opens on the whole conversation so far.
+
+This matters on a family that opens an entry at its own position only, such
+as Amazon Ergo. Without the snapshot the entry stays where the last step
+began, a few tokens short of any cut, and the next turn reads the whole
+answer again. A family that opens inside entries reuses all but the last
+block either way. `/v1/metrics` counts these snapshots as `tail_snapshots`
+and reports the key as `tail_snapshots_on`. The op stream records each one
+as `tail`.
+
+An answer cut by its token limit ends one token short of the next turn's
+cut, because its last token is never fed. Such an answer is read again.
+
+A turn that opens on a cached answer keeps the answer's rows as decoding
+wrote them. A turn that reads the answer again computes them as prefill
+rows, and a prefill chunk reads its own rows before they are stored. With
+an fp8 key/value cache the two are close and not equal: on Amazon Ergo the
+first token's top logprob moves by about 0.1, and a greedy reply can take
+another branch at a near tie. A request that must equal the same prompt
+computed cold sends `"prefix_cache": false`.
+
+## Tool calls in the history
+
+A reply's tool call returns to the server in the history of the next
+request, as a name and an arguments object. Clients return the arguments in
+their own spelling. Hermes Agent sorts the keys of every call. Other clients
+keep the order and change the spacing or the escapes.
+
+The prompt has to repeat the reply token for token for the next turn to
+reuse it. With `engine.model_call_text` (`--model-call-text`, default on) the
+server remembers each call the model writes, keyed by the tool's name and
+the value of its arguments. When a call in the history has the same name and
+an equal value, the template receives the model's own text for it. Key order,
+spacing and escapes do not matter. A call the client changed has another
+value and is written as the client sent it.
+
+The memory lives on rank 0, holds up to 8 MiB of calls and forgets the least
+recently used first. A restart empties it. It applies to models whose
+template writes argument text as given, which is Amazon Ergo today.
+
 ## Hits inside an entry
 
 `engine.prefix_partial_hits` (`--prefix-partial-hits`, default on) lets a

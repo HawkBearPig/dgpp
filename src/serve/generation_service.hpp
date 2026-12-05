@@ -99,6 +99,7 @@
 
 #include "loaders/minijson.hpp"
 #include "sched/scheduler.hpp"
+#include "text/call_text.hpp"
 #include "text/tool_parser.hpp"
 #include "serve/http_server.hpp"
 #include "serve/responses.hpp"
@@ -185,6 +186,13 @@ class ModelFrontend {
   // at, so the next turn and a repeated prompt attach there. -1: the
   // template writes the generation prompt and the markers are the cuts.
   virtual int64_t self_opened_turn_marker() const { return -1; }
+  // Whether the template writes a tool call's `arguments` into the prompt
+  // as they are when they arrive as a string (Ergo's does, between
+  // {"name":NAME,"arguments": and }). The service hands such a frontend
+  // the model's own text of a call it wrote earlier in place of the
+  // client's spelling of the same value (ServiceConfig::model_call_text),
+  // and a mapping otherwise.
+  virtual bool writes_call_arguments_as_given() const { return false; }
 };
 
 struct ServiceConfig {
@@ -217,6 +225,12 @@ struct ServiceConfig {
   // JSON object of defaults for supported template kwargs. Requests override
   // the same keys; native history names are never translated into each other.
   std::string default_chat_template_kwargs = "{}";
+  // A tool call in a request's history is written as the model wrote it
+  // when the model wrote that call in an earlier reply and the client sends
+  // the same arguments back in its own spelling (key order, spacing,
+  // escapes): the prompt then repeats the cached reply token for token.
+  // Only on a frontend that writes argument text as given.
+  bool model_call_text = true;
   // The prefix cache's key (M7), reported by /v1/metrics: the tokenizer
   // revision, the template hash and the checkpoint the entries were taken
   // under (the cache is per process; the key names what it is bound to).
@@ -714,6 +728,10 @@ class GenerationService : public HttpHandler,
   HttpWakeup work_wakeup_;
   // Parsed once at startup; string values borrow storage from cfg_.
   minijson::Value default_chat_template_kwargs_;
+  // The calls the model wrote, by value (null: off, or the frontend does
+  // not write argument text as given). Its own lock: the preparation
+  // workers recall while the engine thread remembers.
+  std::unique_ptr<dgpp::text::CallTextMemory> call_text_;
   FileInputs file_inputs_;
   struct PendingFileWork {
     uint64_t tag;
