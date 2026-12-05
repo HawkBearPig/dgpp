@@ -551,10 +551,9 @@ Acceptance depends on the text. On code the first proposal is accepted 70 to
 87 percent of the time and a step commits about four tokens. On prose the
 first proposal is accepted about half the time and a step commits about two.
 A batch verifies one depth for all its requests, chosen from their mean
-estimate. With `engine.mtp_schedule_per_request` each request of a batch
-verifies its own depth: the batch takes the draft rows of highest predicted
-survival across its requests ([configuration](configuration.md)). The
-margin over plain decoding is widest for one request
+estimate. Per-request verify depth is currently supported for Ergo and
+MiniMax only (see [configuration](configuration.md)). The margin over
+plain decoding is widest for one request
 and narrowest for prose at eight requests on one node, where a verify row's
 expert reads cost almost what its accepted proposals return. Measured rates
 are in [benchmarks](benchmarks.md).
