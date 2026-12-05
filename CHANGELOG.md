@@ -3,7 +3,7 @@
 The history by milestone. `PLAN.md` has the milestones' exit gates;
 project procedures and design guidance live in `docs/`.
 
-## Unreleased
+## v0.3.2 — 2026-12-05
 
 - **Ergo's tool calls are guaranteed.** Its calls were parsed from the reply
   and never masked, so `tool_choice` `required` or a named function, strict
