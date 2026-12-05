@@ -468,6 +468,24 @@ void test_place_cols() {
   require(same, "the widened rows are the bf16 values");
 }
 
+void test_single_route_order() {
+  constexpr int K = 8, H = 513;
+  Dev<int64_t> position(1);
+  Dev<int32_t> order(K + 1);
+  Dev<uint16_t> routes((K + 1) * H);
+  for (const int64_t pos : {7, -1, 13}) {
+    position.put({pos});
+    std::vector<uint16_t> expected(routes.n, 0x7fff);
+    routes.put(expected);
+    dgpp::ergo_prepare_single_routes(position.p, order.p, routes.p, K, H, nullptr);
+    const auto slots = order.get();
+    for (int j = 0; j <= K; ++j)
+      require(slots[j] == (pos < 0 ? -1 : (j == 0 ? K : j - 1)), "shared-first singleton order");
+    if (pos < 0) std::fill(expected.begin(), expected.end(), 0);
+    require(routes.get() == expected, "closed routes must be zero before the TP fold");
+  }
+}
+
 void test_combine() {
   Rng rng(0xE463);
   struct Case {
@@ -874,6 +892,7 @@ int main() {
                         {"fp8 codes as bf16 values", test_fp8_code_values},
                         {"relu squared", test_relu2},
                         {"a rank's columns placed and widened", test_place_cols},
+                        {"shared-first singleton route order", test_single_route_order},
                         {"MoE combine", test_combine},
                         {"embedding gather, terms and merge", test_embedding},
                         {"window snapshot and restore", test_window},

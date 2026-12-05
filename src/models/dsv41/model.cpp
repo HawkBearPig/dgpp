@@ -1384,7 +1384,7 @@ void Dsv41Model::enqueue_layer_overlap(const Dsv41LayerResident& r, int layer, i
   // The expert chain over every row (its cost is the weights it decodes);
   // then the accumulation per block, so block B's runs under A's fold.
   uint16_t* ffn_out = y_;
-  moe_->enqueue_prefill_phased(x_, T, stream_, decode_prefix, ffn_out);
+  moe_->enqueue_prefill_phased(x_, T, stream_, decode_prefix, ffn_out, rows.pos);
   moe_->accumulate_prefill_rows(ffn_out, T, 0, TA, stream_, decode_prefix);
   DGPP_CUDA_OK(cudaEventRecord(ov_ev_[2], stream_));  // A's accumulation
   moe_->accumulate_prefill_rows(ffn_out, T, TA, TB, stream_, decode_prefix);
@@ -1489,11 +1489,11 @@ void Dsv41Model::enqueue_layer(const Dsv41LayerResident& r, int layer, int T, co
   if (debug_capture_) cap.x_ffn = grab(x_, static_cast<size_t>(T) * H);
   uint16_t* ffn_out = stage(y_, T, H, rows.capture);
   if (draft)
-    draft_moe_->enqueue_decode(x_, ffn_out, T, nullptr, stream_, rows.moe_table_slot);
+    draft_moe_->enqueue_decode(x_, ffn_out, T, nullptr, stream_, rows.moe_table_slot, rows.pos);
   else if (rows.decode)
-    moe_->enqueue_decode(x_, ffn_out, T, nullptr, stream_, rows.moe_table_slot);
+    moe_->enqueue_decode(x_, ffn_out, T, nullptr, stream_, rows.moe_table_slot, rows.pos);
   else
-    moe_->enqueue_prefill(x_, ffn_out, T, rows.trace, stream_, decode_prefix);
+    moe_->enqueue_prefill(x_, ffn_out, T, rows.trace, stream_, decode_prefix, rows.pos);
   if (pf) {
     // The next layer of the walk: a backbone layer's successor, a draft
     // stage's next stage, or the head behind the last of either.

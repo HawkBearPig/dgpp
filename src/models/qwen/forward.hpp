@@ -69,7 +69,7 @@
 #include "models/qwen/kv_pool.hpp"
 #include "models/qwen/layers.hpp"
 #include "models/qwen/loader.hpp"
-#include "models/qwen/moe_layer.hpp"
+#include "models/shared_expert_moe.hpp"
 
 namespace dgpp {
 
@@ -389,7 +389,7 @@ class QwenModel : public SessionModel<QwenModel> {
   static size_t dense_max_cols(const QwenTextConfig& cfg, const QwenLocalGeometry& geo);
   static size_t fp8_act_scratch_bytes(const QwenTextConfig& cfg, const QwenLocalGeometry& geo, int max_tokens);
   size_t dense_bridge_bytes_ = 0;
-  static QwenMoeWeights moe_view(const QwenMoeResident& m);
+  static SharedExpertMoeWeights moe_view(const QwenMoeResident& m);
   float* gdn_rec(int req, int ordinal) const;
   uint16_t* gdn_conv(int req, int ordinal) const;
   // The GDN recurrent state's checkpoint-and-replay form under MTP or DFlash2
@@ -452,7 +452,7 @@ class QwenModel : public SessionModel<QwenModel> {
   std::unique_ptr<QwenGrSite> attn_gr_, mlp_gr_, mixer_;
   std::unique_ptr<QwenGdnLayer> gdn_;
   std::unique_ptr<QwenQsaLayer> qsa_;
-  std::unique_ptr<QwenMoeLayer> moe_;
+  std::unique_ptr<SharedExpertMoeLayer> moe_;
   std::unique_ptr<QwenPleLayer> ple_;
   MoeConfig moe_cfg_;
 

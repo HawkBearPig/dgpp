@@ -45,7 +45,8 @@ class MinimaxMoeLayer {
   // Disabling compact_segments or narrow_tiles selects the diagnostic
   // reference schedules; all preserve the same floating-point operations.
   void enqueue(int layer, const MinimaxMoeResident&, const uint16_t* x, int tokens, uint16_t* out,
-               cudaStream_t, bool compact_segments = true, bool narrow_tiles = true);
+               cudaStream_t, bool compact_segments = true, bool narrow_tiles = true,
+               const int64_t* positions = nullptr);
   const int32_t* route_ids() const;
   const float* route_weights() const;
   static size_t scratch_bytes(const MinimaxConfig&, const MinimaxLocalGeometry&, int max_tokens,

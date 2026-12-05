@@ -406,7 +406,7 @@ Qwen35Model::Qwen35Model(const Qwen35TextConfig& cfg, const std::string& checkpo
   // Activation scratch at max_tokens rows.
   const size_t M = static_cast<size_t>(max_tokens_);
   // Dense MLP width; the MoE variant runs the routed chain (its own
-  // scratch inside QwenMoeLayer) and needs no dense gate/up tmps.
+  // scratch inside SharedExpertMoeLayer) and needs no dense gate/up tmps.
   const size_t I = cfg_.is_moe ? 0 : static_cast<size_t>(cfg_.intermediate_size);
   DGPP_CUDA_OK(cudaMalloc(&resid_, M * H * 2));
   DGPP_CUDA_OK(cudaMalloc(&x_, M * H * 2));
@@ -416,7 +416,7 @@ Qwen35Model::Qwen35Model(const Qwen35TextConfig& cfg, const std::string& checkpo
     gate_tmp_ = nullptr;
     up_tmp_ = nullptr;
     // The routed chain on this rank's expert slice (norm_topk from config).
-    moe_cfg_ = QwenMoeLayer::routed_config(
+    moe_cfg_ = SharedExpertMoeLayer::routed_config(
         cfg_.hidden_size, static_cast<int>(loader_.geometry().local_moe_inter),
         cfg_.num_experts, cfg_.num_experts_per_tok, cfg_.norm_topk_prob);
   } else {
@@ -895,7 +895,7 @@ void Qwen35Model::build_layer_objects(const Qwen35LayerResident& r) {
       const int table_slots = loader_.residency() == LoaderResidency::Resident
                                   ? cfg_.num_hidden_layers + (mtp_ ? 1 : 0)
                                   : 0;
-      moe_ = std::make_unique<QwenMoeLayer>(moe_view(r.moe), moe_cfg_, gemm_, max_tokens_,
+      moe_ = std::make_unique<SharedExpertMoeLayer>(moe_view(r.moe), moe_cfg_, gemm_, max_tokens_,
                                             max_decode_rows_, table_slots);
     } else {
       moe_->rebind(moe_view(r.moe));
@@ -903,8 +903,8 @@ void Qwen35Model::build_layer_objects(const Qwen35LayerResident& r) {
   }
 }
 
-QwenMoeWeights Qwen35Model::moe_view(const QwenMoeResident& m) {
-  QwenMoeWeights w;
+SharedExpertMoeWeights Qwen35Model::moe_view(const QwenMoeResident& m) {
+  SharedExpertMoeWeights w;
   w.router = m.router;
   w.shared_gate = m.shared_gate;
   w.shared_gate_proj = m.shared[0];
@@ -923,15 +923,15 @@ QwenMoeWeights Qwen35Model::moe_view(const QwenMoeResident& m) {
 
 void Qwen35Model::moe_mlp(const uint16_t* x, uint16_t* out, int tokens,
                           const QwenMoeResident& m, cudaStream_t stream, int table_slot,
-                          bool decode) {
+                          bool decode, const int64_t* positions) {
   if (!moe_) throw std::logic_error("moe_mlp: no MoE layer (build_layer_objects first)");
   // Streaming stacks rebind one shared layer; resident stacks hold every
   // layer — either way the views must match this layer before enqueue.
   moe_->rebind(moe_view(m));
   if (decode)
-    moe_->enqueue_decode(x, out, tokens, stream, table_slot);
+    moe_->enqueue_decode(x, out, tokens, stream, table_slot, nullptr, positions);
   else
-    moe_->enqueue_prefill(x, out, tokens, stream, nullptr);
+    moe_->enqueue_prefill(x, out, tokens, stream, nullptr, positions);
 }
 
 // One GDN slot's boot requant: dequant each blockwise matrix to the bridge,
@@ -1613,15 +1613,15 @@ MemoryPlan Qwen35Model::plan_memory(const Qwen35TextConfig& cfg, int max_tokens,
   plan.add("layer scratch", std::max(QwenFullAttnLayer::scratch_bytes(qc, lh, lkv, max_tokens),
                                     QwenGdnLayer::scratch_bytes(qc, lk, lv, max_tokens)));
   if (cfg.is_moe) {
-    // Routed NVFP4 chain + BF16 shared tail (QwenMoeLayer): decode slots at
+    // Routed NVFP4 chain + BF16 shared tail (SharedExpertMoeLayer): decode slots at
     // the row ceiling, with a graph route table for each resident layer.
     const Qwen35LocalGeometry geo = Qwen35LocalGeometry::from_config(cfg, rank, world, head);
-    const MoeConfig moe_cfg = QwenMoeLayer::routed_config(
+    const MoeConfig moe_cfg = SharedExpertMoeLayer::routed_config(
         cfg.hidden_size, static_cast<int>(geo.local_moe_inter), cfg.num_experts,
         cfg.num_experts_per_tok, cfg.norm_topk_prob);
     size_t moe_pinned = 0;
     const int moe_tables = residency == LoaderResidency::Resident ? cfg.num_hidden_layers + (mtp ? 1 : 0) : 0;
-    const size_t moe_dev = QwenMoeLayer::scratch_bytes(
+    const size_t moe_dev = SharedExpertMoeLayer::scratch_bytes(
         moe_cfg, geo.local_shared_inter, max_tokens, &moe_pinned, decode_rows, moe_tables);
     plan.add("moe scratch (routed slots, shared expert)", moe_dev, moe_pinned);
   }
@@ -1979,7 +1979,7 @@ void Qwen35Model::mtp_run_rows(int req, const int64_t* tokens, int64_t first_pos
   uint16_t* mo = stage(mlp_out_, H);
   if (cfg_.is_moe)
     moe_mlp(x_, mo, T, r.moe, stream_, capture ? cfg_.num_hidden_layers : -1,
-            /*decode=*/decode_row);
+            /*decode=*/decode_row, decode_row ? d_pos : nullptr);
   else
     dense_mlp(x_, mo, T, r.mlp, stream_, cfg_.num_hidden_layers, first_pos > 0 && !decode_row, !decode_row);
   fold(mo, H);
@@ -2308,7 +2308,8 @@ Qwen35Model::Outputs Qwen35Model::run_rows(const RowRun& run) {
     qwen_add_rmsnorm_bf16(resid_, ao, r.post_norm, x_, T, H, eps, stream_);
     uint16_t* mo = stage(mlp_out_, H);
     if (cfg_.is_moe)
-      moe_mlp(x_, mo, T, r.moe, stream_, run.capture ? layer : -1, run.decode);
+      moe_mlp(x_, mo, T, r.moe, stream_, run.capture ? layer : -1, run.decode,
+              run.decode || run.decode_spans ? d_pos : nullptr);
     else if (run.num_spans > 0) {
       // Retain the decoder's projection chain. Small reader tails also
       // retain their streaming-MMA recipe when a large neighbor uses the

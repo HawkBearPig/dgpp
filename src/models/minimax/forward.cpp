@@ -317,10 +317,11 @@ MinimaxModel::Outputs MinimaxModel::run_rows(const RowRun& run) {
     auto* ffn = stage(T, run.capture);
     run.for_each_kernel_group(
         [&](int a, int b) { return r.moe || (a > 128 && b > 128); },
-        [&](int row0, int n, bool, int) {
+        [&](int row0, int n, bool decode, int) {
           const size_t off = static_cast<size_t>(row0) * H;
           if (r.moe) {
-            moe_->enqueue(layer, r.moe_w, x_ + off, n, ffn + off, stream_);
+            moe_->enqueue(layer, r.moe_w, x_ + off, n, ffn + off, stream_, true, true,
+                          decode ? in.pos + row0 : nullptr);
             if (traces) {
               const size_t at = (static_cast<size_t>(ordinal) * max_tokens_ + row0) * K;
               DGPP_CUDA_OK(cudaMemcpyAsync(trace_ids_ + at, moe_->route_ids(),

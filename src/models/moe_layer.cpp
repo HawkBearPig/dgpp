@@ -708,24 +708,24 @@ void MoeLayer::enqueue_host(const uint16_t* hidden, uint16_t* out_bf16,
 }
 
 void MoeLayer::accumulate_grouped(uint16_t* out_bf16, float* out_f32, int shared_row0,
-                                     int tokens, cudaStream_t stream) {
+                                     int tokens, cudaStream_t stream, const int64_t* positions) {
   const int H = cfg_.hidden, K = cfg_.top_k;
   if (down_bf16_) {
     const auto* down = reinterpret_cast<const uint16_t*>(d_down_);
     if (out_bf16)
       launch_moe_accum_ordered_bf16down(out_bf16, down, H, d_slot_row_, d_ids_, accum_weights(), tokens,
-                                        K, H, stream, shared_row0);
+                                        K, H, stream, shared_row0, positions);
     else
       launch_moe_accum_ordered_f32_bf16down(out_f32, down, H, d_slot_row_, d_ids_, accum_weights(),
-                                            tokens, K, H, stream, shared_row0);
+                                            tokens, K, H, stream, shared_row0, positions);
   } else if (out_bf16)
     launch_moe_accum_ordered(out_bf16, d_down_, H, d_slot_row_, d_ids_,
                              accum_weights(), shared_row0, tokens, K,
-                             static_cast<int>(H), stream);
+                             static_cast<int>(H), stream, positions);
   else
     launch_moe_accum_ordered_f32(out_f32, d_down_, H, d_slot_row_, d_ids_,
                                  accum_weights(), shared_row0, tokens, K,
-                                 static_cast<int>(H), stream);
+                                 static_cast<int>(H), stream, positions);
 }
 
 void MoeLayer::upload_expert_views(MoeExpertView* d_dst, bool with_shared,
@@ -797,12 +797,12 @@ int MoeLayer::routed_seg_max_rows(const MoeSegment* d_segs, int n_segs,
 
 void MoeLayer::enqueue_prefill(const uint16_t* hidden, uint16_t* out,
                                   int tokens, MoeTraceStaging* trace,
-                                  cudaStream_t stream, int decode_prefix) {
+                                  cudaStream_t stream, int decode_prefix, const int64_t* positions) {
   if (decode_prefix < 0 || decode_prefix > std::max(0, tokens) || decode_prefix > decode_slots_)
     throw std::invalid_argument("MoeLayer: mixed decoder prefix exceeds row capacity");
   if (decode_prefix == tokens && decode_prefix) {
     if (tokens > max_tokens_) throw std::invalid_argument("MoeLayer: tokens exceed max_tokens");
-    enqueue_decode(hidden, out, decode_prefix, nullptr, stream);
+    enqueue_decode(hidden, out, decode_prefix, nullptr, stream, -1, positions);
     // Prefill staging permits omitted biased scores. Update the prefix
     // after native routing without changing the decode staging contract.
     copy_route_trace(trace, decode_prefix, stream);
@@ -834,7 +834,7 @@ void MoeLayer::enqueue_prefill(const uint16_t* hidden, uint16_t* out,
     accumulate_grouped(out + offset, nullptr, static_cast<int>(tk), readers, stream);
   }
   if (decode_prefix) {
-    enqueue_decode(hidden, out, decode_prefix, nullptr, stream);
+    enqueue_decode(hidden, out, decode_prefix, nullptr, stream, -1, positions);
     copy_route_trace(trace, decode_prefix, stream);
   }
 }
@@ -875,7 +875,7 @@ void MoeLayer::route_prefill_rows(const uint16_t* hidden, int r0, int rows, cuda
 }
 
 void MoeLayer::enqueue_prefill_phased(const uint16_t* hidden, int tokens, cudaStream_t stream,
-                                       int decode_prefix, uint16_t* out) {
+                                       int decode_prefix, uint16_t* out, const int64_t* positions) {
   if (decode_prefix < 0 || decode_prefix > std::max(0, tokens) ||
       decode_prefix > decode_slots_ || (decode_prefix && !out))
     throw std::invalid_argument("MoeLayer: phased mixed decoder prefix");
@@ -893,7 +893,7 @@ void MoeLayer::enqueue_prefill_phased(const uint16_t* hidden, int tokens, cudaSt
     // Slot down rows and grouped down rows have separate storage. Native
     // routing changes only the prefix; reader maps and weights stay valid
     // for the later per-block accumulations.
-    enqueue_decode(hidden, out, decode_prefix, nullptr, stream);
+    enqueue_decode(hidden, out, decode_prefix, nullptr, stream, -1, positions);
     return;
   }
   step_timing::Scope tick(step_timing::kMoe);
@@ -983,13 +983,13 @@ bool MoeLayer::mma_takes_grid() const {
 
 void MoeLayer::enqueue_prefill_f32(const uint16_t* hidden, float* out, int tokens,
                                       MoeTraceStaging* trace, cudaStream_t stream,
-                                      MoeExpertKernel kernel, int decode_prefix) {
+                                      MoeExpertKernel kernel, int decode_prefix, const int64_t* positions) {
   if (decode_prefix < 0 || decode_prefix > std::max(0, tokens) ||
       decode_prefix > decode_slots_)
     throw std::invalid_argument("MoeLayer: mixed decoder prefix exceeds row capacity");
   if (decode_prefix == tokens && decode_prefix) {
     if (tokens > max_tokens_) throw std::invalid_argument("MoeLayer: tokens exceed max_tokens");
-    enqueue_decode_f32(hidden, out, decode_prefix, nullptr, stream);
+    enqueue_decode_f32(hidden, out, decode_prefix, nullptr, stream, -1, true, positions);
     copy_route_trace(trace, decode_prefix, stream);
     return;
   }
@@ -1008,7 +1008,8 @@ void MoeLayer::enqueue_prefill_f32(const uint16_t* hidden, float* out, int token
     route(reader_hidden, readers, stream, nullptr, decode_prefix);
     copy_route_trace(trace, readers, stream, decode_prefix);
     if (decode_prefix) hidden_codes_ready_ = false;
-    launch_moe_segment(d_ids_, readers, K, E, d_rows_, d_slot_row_, d_segs_, stream);
+    const auto* grouped_positions = decode_prefix ? nullptr : positions;
+    launch_moe_segment(d_ids_, readers, K, E, d_rows_, d_slot_row_, d_segs_, stream, grouped_positions);
     upload_expert_views(d_views_prefill_, /*with_shared=*/false, stream);
     // The routed chain alone (no shared segment), returned unrounded.
     const int tile_cap = tile_list_for(kernel, E, static_cast<int>(tk), stream);
@@ -1016,10 +1017,10 @@ void MoeLayer::enqueue_prefill_f32(const uint16_t* hidden, float* out, int token
                          tile_cap ? readers : routed_seg_max_rows(d_segs_, E, readers, stream),
                          /*shared_seg=*/nullptr, readers, tk, stream, tile_cap ? d_tiles_ : nullptr,
                          d_tile_count_, tile_cap);
-    accumulate_grouped(nullptr, out + offset, /*shared_row0=*/-1, readers, stream);
+    accumulate_grouped(nullptr, out + offset, /*shared_row0=*/-1, readers, stream, grouped_positions);
   }
   if (decode_prefix) {
-    enqueue_decode_f32(hidden, out, decode_prefix, nullptr, stream);
+    enqueue_decode_f32(hidden, out, decode_prefix, nullptr, stream, -1, true, positions);
     copy_route_trace(trace, decode_prefix, stream);
   }
 }
@@ -1580,18 +1581,18 @@ void MoeLayer::grouped_expert_chain(MoeExpertKernel kernel,
 
 void MoeLayer::enqueue_decode(const uint16_t* hidden, uint16_t* out,
                                  int tokens, MoeTraceStaging* trace,
-                                 cudaStream_t stream, int table_slot) {
+                                 cudaStream_t stream, int table_slot, const int64_t* positions) {
   if (!has_shared())
     throw std::logic_error(
         "MoeLayer: enqueue_decode needs the shared expert in the chain "
         "(enqueue_decode_f32 runs the routed chain alone)");
-  enqueue_decode_impl(hidden, out, nullptr, tokens, trace, stream, table_slot);
+  enqueue_decode_impl(hidden, out, nullptr, tokens, trace, stream, table_slot, true, positions);
 }
 
 void MoeLayer::enqueue_decode_f32(const uint16_t* hidden, float* out,
                                      int tokens, MoeTraceStaging* trace,
-                                     cudaStream_t stream, int table_slot, bool accumulate) {
-  enqueue_decode_impl(hidden, nullptr, out, tokens, trace, stream, table_slot, accumulate);
+                                     cudaStream_t stream, int table_slot, bool accumulate, const int64_t* positions) {
+  enqueue_decode_impl(hidden, nullptr, out, tokens, trace, stream, table_slot, accumulate, positions);
 }
 
 // A one-row decode launch with the shared expert in its slots reads the
@@ -1645,7 +1646,7 @@ bool MoeLayer::shared_lane_takes(bool with_shared, int tokens) const {
 void MoeLayer::enqueue_decode_impl(const uint16_t* hidden, uint16_t* out_bf16,
                                       float* out_f32, int tokens,
                                       MoeTraceStaging* trace, cudaStream_t stream,
-                                      int table_slot, bool accumulate) {
+                                      int table_slot, bool accumulate, const int64_t* positions) {
   step_timing::Scope tick(step_timing::kMoe);
   if (tokens <= 0) return;
   const bool with_shared = out_bf16 != nullptr;
@@ -1812,9 +1813,9 @@ void MoeLayer::enqueue_decode_impl(const uint16_t* hidden, uint16_t* out_bf16,
   // (one token included: its shared slot would be the launch's tail too),
   // except in the EXL3 chain, whose run form wants them adjacent.
   const bool shared_early = cfg_.shared_slots_early && slot_shared && !exl3;
-  if (tokens > 1 || shared_early) {
+  if (tokens > 1 || shared_early || positions) {
     launch_moe_slot_order(d_ids_, d_slot_order_, slots, K, E, stream, shared_early,
-                          exl3 ? d_slot_runs_ : nullptr);
+                          exl3 ? d_slot_runs_ : nullptr, positions);
     order = d_slot_order_;
     if (exl3) runs = d_slot_runs_;
   }
@@ -1938,10 +1939,10 @@ void MoeLayer::enqueue_decode_impl(const uint16_t* hidden, uint16_t* out_bf16,
   if (shared_aside) DGPP_CUDA_OK(cudaStreamWaitEvent(stream, sh_join_));
   if (shared_lane) DGPP_CUDA_OK(cudaStreamWaitEvent(stream, sh_lane_join_));
   if (with_shared)
-    launch_moe_slot_accum(out_bf16, d_slot_down_, d_weights_, tokens, H, K, stream);
+    launch_moe_slot_accum(out_bf16, d_slot_down_, d_weights_, tokens, H, K, stream, positions);
   else if (accumulate)
     launch_moe_slot_accum_routed_f32(out_f32, d_slot_down_, d_weights_, tokens, H,
-                                     K, stream);
+                                     K, stream, positions);
   // else: the consumer folds the accumulation from decode_slot_down() /
   // decode_weights() (the Qwen shared tail, 2026-09-29).
 }

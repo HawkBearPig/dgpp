@@ -27,6 +27,7 @@
 #include "kernels/device_copy.hpp"
 #include "kernels/gemv_wide.hpp"
 #include "kernels/moe_launch.hpp"
+#include "kernels/moe_route_tables.hpp"
 #include "kernels/inkling2.hpp"
 #include "kernels/minimax.hpp"
 #include "kernels/mma_gemv.hpp"
@@ -1296,6 +1297,16 @@ void test_padding_segments() {
   }
   for (int r = 0; r < kRouted; ++r) require(seen[r] == 1, "padding segments: a gathered row belongs to no slot");
   for (int t = 0; t < kTokens; ++t) require(rows[kRouted + t] == t, "padding segments: the shared rows moved");
+  // The compact shared segment uses the same fixed base. Only its live
+  // prefix is launched and the whole shared mapping is a permutation.
+  dgpp::launch_moe_segment(d_ids, kTokens, kTopK, kExperts, d_rows, d_slot_row, d_segs, nullptr, d_pos, true);
+  DGPP_CUDA_OK(cudaMemcpy(rows.data(), d_rows, rows.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+  DGPP_CUDA_OK(cudaMemcpy(segs.data(), d_segs, segs.size() * sizeof(dgpp::MoeSegment), cudaMemcpyDeviceToHost));
+  require(segs.back().row0 == kRouted && segs.back().rows == live_slots / kTopK,
+          "compact shared segment includes closed rows");
+  int live = kRouted, closed = kRouted + segs.back().rows;
+  for (int t = 0; t < kTokens; ++t)
+    require(rows[pos[t] >= 0 ? live++ : closed++] == t, "shared segment lost its stable row mapping");
   // Without positions every slot is listed, the padding tokens' included.
   dgpp::launch_moe_segment(d_ids, kTokens, kTopK, kExperts, d_rows, d_slot_row, d_segs, nullptr);
   DGPP_CUDA_OK(cudaDeviceSynchronize());
@@ -1318,7 +1329,7 @@ void test_padding_segments() {
 // rows among the live ones, from one token to the form's limit of 64.
 void test_route_tables() {
   constexpr int kTopK = 8, kExperts = 128;
-  for (int tokens : {1, 7, 8, 15, 16, 33, 64}) {
+  for (int tokens : {1, 7, 8, 15, 16, 33, 64, 65, 257}) {
     for (int padded = 0; padded < 2; ++padded) {
       const int routed = tokens * kTopK, segments = std::min(kExperts, routed);
       std::vector<int64_t> pos(static_cast<size_t>(tokens));
@@ -1340,10 +1351,10 @@ void test_route_tables() {
       for (Dev<dgpp::MoeSegment>* d : {&a_segs, &a_compact, &b_segs, &b_compact})
         DGPP_CUDA_OK(cudaMemset(d->p, 0xEE, d->n * sizeof(dgpp::MoeSegment)));
       dgpp::launch_moe_segment(d_ids.p, tokens, kTopK, kExperts, a_rows.p, a_slot_row.p, a_segs.p, nullptr, positions);
-      dgpp::ink2_slot_rows(a_slot_row.p, routed, a_row_slot.p, nullptr);
+      dgpp::moe_invert_slot_rows(a_slot_row.p, routed, a_row_slot.p, nullptr);
       if (segments < kExperts) dgpp::compact_moe_segments(a_segs.p, a_compact.p, kExperts, segments, nullptr);
-      require(dgpp::ink2_route_tables_shape(tokens, kTopK, kExperts), "route tables: a decode shape is refused");
-      dgpp::ink2_route_tables(d_ids.p, tokens, kTopK, kExperts, positions, b_rows.p, b_slot_row.p, b_row_slot.p, b_segs.p,
+      require(dgpp::moe_route_tables_single_block(tokens, kTopK, kExperts) == (tokens <= 64), "route table dispatch");
+      dgpp::build_moe_route_tables(d_ids.p, tokens, kTopK, kExperts, positions, b_rows.p, b_slot_row.p, b_row_slot.p, b_segs.p,
                               segments < kExperts ? b_compact.p : nullptr, segments, nullptr);
       DGPP_CUDA_OK(cudaDeviceSynchronize());
       const auto same = [](const auto& a, const auto& b) {
@@ -1358,7 +1369,7 @@ void test_route_tables() {
       require(same(a_compact, b_compact), "route tables: the compact segments differ" + tag);
     }
   }
-  require(!dgpp::ink2_route_tables_shape(65, kTopK, kExperts) && !dgpp::ink2_route_tables_shape(8, kTopK, 257),
+  require(!dgpp::moe_route_tables_single_block(65, kTopK, kExperts) && !dgpp::moe_route_tables_single_block(8, kTopK, 257),
           "route tables: a shape past the one-block form is accepted");
   std::printf("[ OK ] the one-launch route tables are the separate launches' tables\n");
 }

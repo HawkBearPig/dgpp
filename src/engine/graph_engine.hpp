@@ -211,7 +211,7 @@ inline SpecRow0 make_fabric_spec_row0(
 // judged token vector per live slot.
 // THE BATCH FAMILY. The 8-row batch at two live requests
 // stepped in 96.5 ms against 83 for two scalar replays (41.5 solo): the
-// padding rows pay the fixed graph's stateless compute, expert reads and
+// original padding rows paid the fixed graph's stateless compute, expert reads and
 // collective width, which is why the crossover sat at four. So the batch
 // is recorded per occupancy — 2 slots, 3 slots, and every slot — and the
 // smallest family whose slots cover the live ones replays. The scheduler

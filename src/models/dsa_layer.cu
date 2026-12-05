@@ -9,6 +9,7 @@
 #include "kernels/dsa.hpp"
 #include "kernels/packq_gemm.hpp"
 #include "kernels/packq_gemv.hpp"
+#include "kernels/padding.hpp"
 #include "kernels/scale_gemm.hpp"
 #include "models/dsa_layer.hpp"
 #include "models/dsa_state.hpp"
@@ -1004,7 +1005,7 @@ void DsaLayer::enqueue_decode(const void* hidden_in, DsaStatePool& state,
   // Zero them so a padding row's block output — and its share of the
   // boundary all-reduce — is deterministic by construction, the same
   // contract the KDA layer's padding rows already keep.
-  dsa_zero_padding_rows(out, pos, tokens, cfg_.hidden, stream);
+  zero_padding_rows_bf16(static_cast<uint16_t*>(out), pos, tokens, cfg_.hidden, stream);
 }
 
 // ---------------------------------------------------------------------

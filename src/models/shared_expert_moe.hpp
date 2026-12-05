@@ -1,13 +1,8 @@
 #pragma once
-// Qwen3.8-Flash-Next MoE: softmax top-k routed experts with optional
-// renormalization, plus a shared expert weighted by sigmoid(x . g).
-// The checkpoint uses 512 routed experts and top-10 selection.
-//
-// MoeLayer computes the routed FP8 or NVFP4 expert contributions with
-// SoftmaxTopk routing and no SwiGLU clamps. This layer adds the shared
-// expert, stored as BF16 or optional block FP8, to the unrounded FP32 fmaf
-// chain and rounds to BF16 once. Diagnostic, device-slot decode and grouped
-// prefill paths preserve that accumulation contract.
+// Routed experts followed by a separate, optionally sigmoid-gated shared
+// expert. Qwen Flash-Next and Qwen3.5 MoE use a learned gate. Flint uses a
+// unit gate and a sigmoid-bias router. The shared projection continues
+// the routed FP32 accumulation before the single BF16 output rounding.
 //
 // At TP world W, every rank holds each expert's I/W intermediate slice
 // and the shared expert's S/W slice. The router and shared gate are
@@ -25,8 +20,8 @@
 
 namespace dgpp {
 
-// Device-visible views (the loader's QwenMoeResident wires them).
-struct QwenMoeWeights {
+// Device views bound by the family loader for the current layer and TP rank.
+struct SharedExpertMoeWeights {
   const uint16_t* router = nullptr;            // bf16 [n_experts, hidden]
   const uint16_t* shared_gate = nullptr;       // bf16 [hidden] (shared_expert_gate); null: weight 1 (Flint's ungated shared expert)
   const uint16_t* shared_gate_proj = nullptr;  // bf16 [S, hidden]
@@ -48,7 +43,7 @@ struct QwenMoeWeights {
   bool experts_weight_only = false;                  // W4A16_NVFP4 (the QAD export's draft experts): no W4A4
 };
 
-class QwenMoeLayer {
+class SharedExpertMoeLayer {
  public:
   // The routed chain's configuration: SoftmaxTopk router, no shared
   // expert in the chain, no scaling factor, no swiglu clamps.
@@ -60,16 +55,16 @@ class QwenMoeLayer {
   // enqueue()'s rows.
   // decode_slots / graph_table_slots: the routed layer's decode-path
   // provisioning (models/moe_layer.hpp) — 0 keeps the host path only.
-  QwenMoeLayer(const QwenMoeWeights& weights, const MoeConfig& cfg,
+  SharedExpertMoeLayer(const SharedExpertMoeWeights& weights, const MoeConfig& cfg,
                IGemm& gemm, int max_tokens, int decode_slots = 0,
                int graph_table_slots = 0);
-  ~QwenMoeLayer();
+  ~SharedExpertMoeLayer();
   // The shared expert's fp8 projections: the streaming tensor-core GEMM
   // from this row count (scale_gemm.hpp; 0: the GEMV chunks to 128 rows).
   void set_mma_from_rows(int rows) { mma_from_rows_ = rows; }
   void set_prefill_dense_tile(bool enabled) { prefill_dense_tile_ = enabled; }
-  QwenMoeLayer(const QwenMoeLayer&) = delete;
-  QwenMoeLayer& operator=(const QwenMoeLayer&) = delete;
+  SharedExpertMoeLayer(const SharedExpertMoeLayer&) = delete;
+  SharedExpertMoeLayer& operator=(const SharedExpertMoeLayer&) = delete;
 
   // out[tokens, hidden] = bf16(sum_e w_e down_e(...) + sigma(x.g) shared(x)),
   // the fp32 chain in ascending expert order with the shared expert last.
@@ -85,7 +80,7 @@ class QwenMoeLayer {
   // then the BF16 shared expert and the single rounding — bitwise
   // enqueue() at the same routing. tokens <= decode_slots.
   void enqueue_decode(const uint16_t* hidden, uint16_t* out, int tokens,
-                      cudaStream_t stream, int table_slot = -1, MoeTraceStaging* trace = nullptr);
+                      cudaStream_t stream, int table_slot = -1, MoeTraceStaging* trace = nullptr, const int64_t* positions = nullptr);
   // The prefill path (Q7): the routed chain device-segmented on the
   // tensor-core kernel (the slice's 32/64 scale grid included, no host
   // round-trip), then the BF16 shared expert and the one rounding.
@@ -93,7 +88,7 @@ class QwenMoeLayer {
   // the stream's next sync) when given; last_ids()/last_weights() are not
   // updated by this path.
   void enqueue_prefill(const uint16_t* hidden, uint16_t* out, int tokens,
-                       cudaStream_t stream, MoeTraceStaging* trace = nullptr);
+                       cudaStream_t stream, MoeTraceStaging* trace = nullptr, const int64_t* positions = nullptr);
   void prepare_graph_table(int table_slot, cudaStream_t stream) {
     routed_.prepare_graph_table(table_slot, stream);
   }
@@ -102,7 +97,7 @@ class QwenMoeLayer {
   const MoeConfig& config() const { return cfg_; }
 
   // Streaming-weight interface: swap the views (shapes unchanged).
-  void rebind(const QwenMoeWeights& w);
+  void rebind(const SharedExpertMoeWeights& w);
 
   // Bytes the constructor allocates (device; pinned in *pinned_bytes),
   // the routed layer's included — the memory plan's line.
@@ -111,7 +106,7 @@ class QwenMoeLayer {
                               int graph_table_slots = 0);
 
  private:
-  static MoeWeights routed_view(const QwenMoeWeights& w);
+  static MoeWeights routed_view(const SharedExpertMoeWeights& w);
   void check_weights() const;
   // The shared expert's fp8 scale grid (log2 block rows / cols) and whether
   // it is the 128 x 128 form the block launchers take.
@@ -119,10 +114,10 @@ class QwenMoeLayer {
   bool shared_block128() const;
   // The chain's tail after the routed experts left d_acc_: the BF16 shared
   // expert, its sigmoid weight, the last fma and the one rounding.
-  void shared_tail(const uint16_t* hidden, uint16_t* out, int tokens, cudaStream_t stream, bool prefill = false);
+  void shared_tail(const uint16_t* hidden, uint16_t* out, int tokens, cudaStream_t stream, bool prefill = false, const int64_t* positions = nullptr);
 
   bool prefill_dense_tile_ = false;
-  QwenMoeWeights w_;
+  SharedExpertMoeWeights w_;
   MoeConfig cfg_;
   IGemm& gemm_;
   // The shared expert's gate/up half on a side stream beside the routed

@@ -20,6 +20,7 @@
 #include "glm_dsa_fixture.hpp"
 #include "inkling2_fixture.hpp"
 #include "mimo_fixture.hpp"
+#include "moe_padding_fixture.hpp"
 #include "models/dsv4/model.hpp"
 #include "models/dsv41/model.hpp"
 #include "models/glm/forward.hpp"
@@ -168,6 +169,8 @@ void check(Factory make, int vocab, int alignment = 1, bool compact_supported = 
       if (compact && !compact_supported) continue;
       auto model = make(mtp, compact);
       auto reference = make(mtp, compact);
+      if (!mtp && !compact)
+        moe_test::check_decoder_neighbor(*model, *reference, a, b, reserve, unit);
       // Same shape and same second request, a different first request. The
       // second request's target AND draft must be independent of its neighbor.
       const auto first = model->session_prefill_group({0, 1}, {&a, &b});

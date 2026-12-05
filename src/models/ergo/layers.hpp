@@ -162,12 +162,12 @@ class ErgoMoeLayer {
   // grouped form waits on the stream once (the longest segment sizes its
   // launches). The routes are left in ids() / weights().
   void enqueue_routes(const ErgoMoeResident& w, const MoeExpertView* views, const uint16_t* x, int tokens,
-                      uint16_t* routes, cudaStream_t stream);
+                      uint16_t* routes, cudaStream_t stream, const int64_t* positions = nullptr);
   // out[T, hidden] bf16 from the folded rows (kernels/ergo.hpp's combine).
   // `listed` (nullable): only the `tokens` token rows it names are combined,
   // each at its own row of routes and out.
   void enqueue_combine(const ErgoMoeResident& w, const uint16_t* routes, int tokens, uint16_t* out,
-                       cudaStream_t stream, const int32_t* listed = nullptr);
+                       cudaStream_t stream, const int32_t* listed = nullptr, const int64_t* positions = nullptr);
   const int32_t* ids() const { return d_ids_; }
   const float* weights() const { return d_weights_; }
   int routes_per_token() const { return router_.top_k + 1; }
@@ -193,7 +193,7 @@ class ErgoMoeLayer {
   uint16_t* d_xh_down_ = nullptr;  // [group slots, inter_max] fp16
   // The grouped form's state (allocated when max_tokens exceeds a group).
   void enqueue_routes_grouped(const ErgoMoeResident& w, const MoeExpertView* views, const uint16_t* x, int tokens,
-                              uint16_t* routes, cudaStream_t stream);
+                              uint16_t* routes, cudaStream_t stream, const int64_t* positions = nullptr);
   bool grouped_ = false;           // the layout the last enqueue_routes left in `routes`
   int32_t* d_rows_ = nullptr;      // [M * (top_k + 1)]: gathered row -> token
   int32_t* d_slot_row_ = nullptr;  // [M * top_k]: slot -> gathered row

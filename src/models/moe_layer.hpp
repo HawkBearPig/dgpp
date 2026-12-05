@@ -91,7 +91,7 @@ class MoeLayer {
   // readers enter the grouped chain; each row is computed once. A decoder-only
   // bounded phase bypasses the grouped chain entirely.
   void enqueue_prefill(const uint16_t* hidden, uint16_t* out, int tokens,
-                       MoeTraceStaging* trace, cudaStream_t stream, int decode_prefix = 0);
+                       MoeTraceStaging* trace, cudaStream_t stream, int decode_prefix = 0, const int64_t* positions = nullptr);
   // The prefill in phases, for a caller that overlaps its boundary folds
   // with the per-row ends of the layer (the DeepSeek-V4 walk, 2026-10-02):
   // the router over a row block ahead of the chain (route_prefill_rows on
@@ -102,7 +102,7 @@ class MoeLayer {
   // accumulation must pass the same prefix so those rows are retained.
   void route_prefill_rows(const uint16_t* hidden, int r0, int rows, cudaStream_t stream);
   void enqueue_prefill_phased(const uint16_t* hidden, int tokens, cudaStream_t stream,
-                             int decode_prefix = 0, uint16_t* out = nullptr);
+                             int decode_prefix = 0, uint16_t* out = nullptr, const int64_t* positions = nullptr);
   void accumulate_prefill_rows(uint16_t* out, int tokens, int r0, int rows, cudaStream_t stream,
                                int decode_prefix = 0);
   void enqueue(const uint16_t* hidden, uint16_t* out, int tokens,
@@ -110,7 +110,7 @@ class MoeLayer {
                MoeExpertKernel kernel = MoeExpertKernel::kGemv);
   // The host path with the fp32 chain handed back UNROUNDED (out
   // [tokens, hidden] f32) — the Qwen MoE continues it with its BF16 shared
-  // expert and rounds once after (models/qwen/moe_layer.hpp).
+  // expert and rounds once after (models/shared_expert_moe.hpp).
   void enqueue_f32(const uint16_t* hidden, float* out, int tokens,
                    cudaStream_t stream,
                    MoeExpertKernel kernel = MoeExpertKernel::kGemv);
@@ -120,7 +120,7 @@ class MoeLayer {
   void enqueue_prefill_f32(const uint16_t* hidden, float* out, int tokens,
                            MoeTraceStaging* trace, cudaStream_t stream,
                            MoeExpertKernel kernel = MoeExpertKernel::kMma,
-                           int decode_prefix = 0);
+                           int decode_prefix = 0, const int64_t* positions = nullptr);
   // Whether the tensor-core expert kernel takes this layer's fp8 scale grid:
   // the checkpoint's 128 x 128, or a re-blocked TP slice grid of 32/64 with
   // hidden and the slice both multiples of 32 (the ldmatrix tile kernel,
@@ -146,14 +146,14 @@ class MoeLayer {
   // upload node is recorded, so a replay moves no table bytes at all.
   void enqueue_decode(const uint16_t* hidden, uint16_t* out, int tokens,
                       MoeTraceStaging* trace, cudaStream_t stream,
-                      int table_slot = -1);
+                      int table_slot = -1, const int64_t* positions = nullptr);
   // The decode fast path's ROUTED chain alone, handed back unrounded in
   // fp32 (out [tokens, hidden]) — the Qwen decode (its BF16 shared expert
-  // continues the chain, models/qwen/moe_layer.cpp). Bitwise enqueue_f32
+  // continues the chain, models/shared_expert_moe.cpp). Bitwise enqueue_f32
   // at the same routing. Works without a shared expert.
   void enqueue_decode_f32(const uint16_t* hidden, float* out, int tokens,
                           MoeTraceStaging* trace, cudaStream_t stream,
-                          int table_slot = -1, bool accumulate = true);
+                          int table_slot = -1, bool accumulate = true, const int64_t* positions = nullptr);
   // The routed chain's per-slot down outputs (slot layout tokens *
   // (top_k + 1)) and the router weights of the most recent decode enqueue,
   // for a consumer that folds the accumulation itself (accumulate = false).
@@ -267,12 +267,12 @@ class MoeLayer {
   void enqueue_host(const uint16_t* hidden, uint16_t* out_bf16, float* out_f32,
                     int tokens, cudaStream_t stream, MoeExpertKernel kernel);
   void accumulate_grouped(uint16_t* out_bf16, float* out_f32, int shared_row0, int tokens,
-                          cudaStream_t stream);
+                          cudaStream_t stream, const int64_t* positions = nullptr);
   // enqueue_decode / enqueue_decode_f32: exactly one of out_bf16 (the
   // full chain with the shared expert) / out_f32 (the routed chain) is set.
   void enqueue_decode_impl(const uint16_t* hidden, uint16_t* out_bf16,
                            float* out_f32, int tokens, MoeTraceStaging* trace,
-                           cudaStream_t stream, int table_slot, bool accumulate = true);
+                           cudaStream_t stream, int table_slot, bool accumulate = true, const int64_t* positions = nullptr);
   // The eager paths' expert-table upload: fills the ring's next pinned
   // entry with every routed expert's three views (and the shared expert's
   // three after them when with_shared) and copies it to d_dst on stream —

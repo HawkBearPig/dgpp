@@ -142,10 +142,12 @@ void launch_dense_mma_f32(const uint16_t* act, size_t act_stride,
 // gathered rows behind the experts' lists, in token order (slot_row and
 // rows[] as for a routed slot), so every routed slot still names a gathered
 // row of its own. No launch computes those rows: the caller treats a
-// padding token's expert output as zero.
+// padding token's expert output as zero. With compact_shared the shared
+// segment starts at tokens * top_k and lists only live tokens via rows[].
 void launch_moe_segment(const int32_t* ids, int tokens, int top_k,
                         int n_experts, int32_t* rows, int32_t* slot_row,
-                        MoeSegment* segs, cudaStream_t stream, const int64_t* positions = nullptr);
+                        MoeSegment* segs, cudaStream_t stream, const int64_t* positions = nullptr,
+                        bool compact_shared = false);
 
 // Stable compaction of nonempty routed segments. Capacity bounds the number
 // of nonempty experts (min(experts, tokens * top_k)); unused entries are zero.
@@ -187,7 +189,7 @@ void launch_moe_accum_ordered(uint16_t* out, const float* down,
                               size_t down_stride, const int32_t* slot_row,
                               const int32_t* slot_ids, const float* slot_w,
                               int shared_row0, int tokens, int top_k,
-                              int hidden, cudaStream_t stream);
+                              int hidden, cudaStream_t stream, const int64_t* positions = nullptr);
 // The same chain left UNROUNDED in fp32 (out [tokens, hidden] f32) for a
 // caller that continues it; shared_row0 < 0 ends the chain after the
 // routed slots (no shared row) on both launchers.
@@ -195,7 +197,7 @@ void launch_moe_accum_ordered_f32(float* out, const float* down,
                                   size_t down_stride, const int32_t* slot_row,
                                   const int32_t* slot_ids, const float* slot_w,
                                   int shared_row0, int tokens, int top_k,
-                                  int hidden, cudaStream_t stream);
+                                  int hidden, cudaStream_t stream, const int64_t* positions = nullptr);
 
 // The same chain over bf16 down rows, rounded to bf16 or left in fp32 for a
 // caller that continues the sum. shared_row0 < 0: no shared row (the W4A4
@@ -205,11 +207,11 @@ void launch_moe_accum_ordered_f32(float* out, const float* down,
 void launch_moe_accum_ordered_bf16down(uint16_t* out, const uint16_t* down, size_t down_stride,
                                        const int32_t* slot_row, const int32_t* slot_ids,
                                        const float* slot_w, int tokens, int top_k, int hidden,
-                                       cudaStream_t stream, int shared_row0 = -1);
+                                       cudaStream_t stream, int shared_row0 = -1, const int64_t* positions = nullptr);
 void launch_moe_accum_ordered_f32_bf16down(float* out, const uint16_t* down, size_t down_stride,
                                            const int32_t* slot_row, const int32_t* slot_ids,
                                            const float* slot_w, int tokens, int top_k, int hidden,
-                                           cudaStream_t stream, int shared_row0 = -1);
+                                           cudaStream_t stream, int shared_row0 = -1, const int64_t* positions = nullptr);
 
 // out[i] = bf16(acc[i]) — the chain's single rounding, as the sum leaves for
 // the FFN all-reduce (bf16 on the wire).
@@ -259,12 +261,14 @@ DGPP_HD inline int moe_run_groups_max(int slots) { return slots / (kMoeRunTileRo
 // `shared_early`: the shared expert's slots interleaved with the first
 // routed ones instead of last (the kernel's comment: compute over
 // L2-resident weights beside the routed DRAM stream).
+// Negative positions produce -1 entries in the launch order. Slot consumers
+// skip those entries before reading any expert weights.
 // `runs` (nullable): runs[p] = the length of the equal-expert run starting
 // at position p of the order, 0 inside a run — the EXL3 slot kernels'
 // expert-run form (kernels/exl3_gemv.hpp).
 void launch_moe_slot_order(const int32_t* ids, int32_t* order, int slots,
                            int top_k, int n_experts, cudaStream_t stream,
-                           bool shared_early = false, int32_t* runs = nullptr);
+                           bool shared_early = false, int32_t* runs = nullptr, const int64_t* positions = nullptr);
 void launch_moe_slot_gate_up_swiglu(
     const uint16_t* x, size_t x_stride, const int32_t* ids,
     const int32_t* order, const MoeExpertView* views, int n_routed,
@@ -293,7 +297,7 @@ void launch_moe_slot_down(const uint16_t* act, size_t act_stride,
 // per segment, then launch_moe_round_bf16).
 void launch_moe_slot_accum(uint16_t* out, const float* contrib,
                            const float* weights, int tokens, int hidden,
-                           int top_k, cudaStream_t stream);
+                           int top_k, cudaStream_t stream, const int64_t* positions = nullptr);
 // The routed slots' chain alone, UNROUNDED fp32 (out [tokens, hidden]) —
 // the slot layout keeps its (unused) shared slot; the Qwen decode
 // continues the chain with its BF16 shared expert. The slot kernels above
@@ -301,7 +305,7 @@ void launch_moe_slot_accum(uint16_t* out, const float* contrib,
 void launch_moe_slot_accum_routed_f32(float* out, const float* contrib,
                                       const float* weights, int tokens,
                                       int hidden, int top_k,
-                                      cudaStream_t stream);
+                                      cudaStream_t stream, const int64_t* positions = nullptr);
 
 // ---- the NVFP4 routed experts (2026-09-08, docs/nvfp4_plan.md §3) ---------
 // The same contracts as the FP8 launchers above, over expert-view tables

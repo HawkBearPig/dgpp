@@ -58,7 +58,7 @@
 #include "models/flint/layers.hpp"
 #include "models/flint/loader.hpp"
 #include "models/kv_pool.hpp"
-#include "models/qwen/moe_layer.hpp"
+#include "models/shared_expert_moe.hpp"
 
 namespace dgpp {
 
@@ -160,7 +160,7 @@ class FlintModel : public SessionModel<FlintModel> {
   static constexpr size_t kSnapshotStamp = 16;
 
   void build_layer_objects(const FlintLayerResident& r);
-  static QwenMoeWeights moe_view(const FlintMoeResident& m);
+  static SharedExpertMoeWeights moe_view(const FlintMoeResident& m);
   int moe_ordinal(int layer) const { return moe_ordinal_[static_cast<size_t>(layer)]; }
   int table_slots() const;
   // The layer's two blocks over `resid` (the residual, updated in place).
@@ -209,7 +209,7 @@ class FlintModel : public SessionModel<FlintModel> {
   // Layer objects (built at first use, rebound per layer).
   std::unique_ptr<FlintAttentionLayer> attn_;
   std::unique_ptr<FlintBf16Mlp> dense_;
-  std::unique_ptr<QwenMoeLayer> moe_;
+  std::unique_ptr<SharedExpertMoeLayer> moe_;
 
   KvPool pool_;  // every layer's paged K/V
 

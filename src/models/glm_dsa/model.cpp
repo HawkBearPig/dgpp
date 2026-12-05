@@ -908,10 +908,10 @@ void GlmDsaModel::enqueue_layer(const GlmDsaLayerResident& r, int pool_layer, ui
             ? rows.trace->biased + static_cast<size_t>(row0) * cfg_.n_routed_experts : nullptr;
       }
       if (rows.decode)
-        moe_->enqueue_decode(x_ + offset, ffn_out + offset, count, nullptr, stream_, rows.moe_table_slot);
+        moe_->enqueue_decode(x_ + offset, ffn_out + offset, count, nullptr, stream_, rows.moe_table_slot, rows.pos + row0);
       else
         moe_->enqueue_prefill(x_ + offset, ffn_out + offset, count,
-                              rows.trace ? &trace : nullptr, stream_, decode ? count : 0);
+                              rows.trace ? &trace : nullptr, stream_, decode ? count : 0, decode ? rows.pos + row0 : nullptr);
     } else {
       gemm_.set_bf12_wide(decode);
       enqueue_dense(r.dense, x_ + offset, count, ffn_out + offset);

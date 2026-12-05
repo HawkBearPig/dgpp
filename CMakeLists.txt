@@ -196,6 +196,8 @@ add_library(dgpp_kernels STATIC
   src/kernels/l2_prefetch.cu
   src/kernels/segment_copy.cu
   src/kernels/glm_mhc.cu
+  src/kernels/padding.cu
+  src/kernels/moe_route_tables.cu
   src/kernels/moe.cu
   src/kernels/moe_w4a4.cu
   src/kernels/moe_a8w4.cu
@@ -476,14 +478,14 @@ target_link_libraries(dgpp_models_mimo_layers
 dgpp_set_common(dgpp_models_mimo_layers)
 
 # The Flint layers and model (docs/flint_plan.md §3): the sink-attention
-# kernels at qk 128, the BF16 dense MLP, QwenMoeLayer's routed chain and
+# kernels at qk 128, the BF16 dense MLP, SharedExpertMoeLayer's routed chain and
 # shared-expert tail, the MiMo paged pool at 128 / 128.
 add_library(dgpp_models_flint_layers STATIC
   src/models/flint/layers.cpp
   src/models/flint/forward.cpp)
 target_include_directories(dgpp_models_flint_layers PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(dgpp_models_flint_layers
-  PUBLIC dgpp_models_flint dgpp_models_flint_loader dgpp_models_kv_pool dgpp_models_qwen_moe dgpp_models_moe dgpp_models_glm dgpp_kernels CUDA::cudart)
+  PUBLIC dgpp_models_flint dgpp_models_flint_loader dgpp_models_kv_pool dgpp_models_moe dgpp_models_glm dgpp_kernels CUDA::cudart)
 dgpp_set_common(dgpp_models_flint_layers)
 
 # The Ergo layers and model (docs/ergo_plan.md §4): the EXL3 streaming
@@ -654,17 +656,8 @@ target_include_directories(dgpp_models_qwen_loader PUBLIC ${CMAKE_CURRENT_SOURCE
 target_link_libraries(dgpp_models_qwen_loader PUBLIC dgpp_models_qwen dgpp_loaders dgpp_kernels CUDA::cudart dgpp_device_ranges dgpp_models_dflash2)
 dgpp_set_common(dgpp_models_qwen_loader)
 
-# The Qwen layers (Q3): the MoE on the shared MoE layer, with its oracle.
-# The Qwen MoE layer (the routed chain + the BF16 / fp8 shared-expert
-# tail), on its own so the Flint family links it without the Qwen stack.
-add_library(dgpp_models_qwen_moe STATIC
-  src/models/qwen/moe_layer.cpp
-  src/models/qwen/moe_reference.cpp)
-target_include_directories(dgpp_models_qwen_moe PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
-target_link_libraries(dgpp_models_qwen_moe PUBLIC dgpp_models_qwen dgpp_models_moe dgpp_models_glm dgpp_kernels CUDA::cudart)
-dgpp_set_common(dgpp_models_qwen_moe)
-
 add_library(dgpp_models_qwen_layers STATIC
+  src/models/qwen/moe_reference.cpp
   src/models/qwen/layers.cpp
   src/models/qwen/kv_pool.cpp
   src/models/qwen/forward.cpp
@@ -672,7 +665,7 @@ add_library(dgpp_models_qwen_layers STATIC
   src/models/qwen/model35_kernels.cu)
 target_include_directories(dgpp_models_qwen_layers PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(dgpp_models_qwen_layers
-  PUBLIC dgpp_models_qwen dgpp_models_qwen_loader dgpp_models_qwen_moe dgpp_models_moe dgpp_models_glm dgpp_kernels CUDA::cudart)
+  PUBLIC dgpp_models_qwen dgpp_models_qwen_loader dgpp_models_moe dgpp_models_glm dgpp_kernels CUDA::cudart)
 dgpp_set_common(dgpp_models_qwen_layers)
 
 # The Qwen forward (Q4): fixture -> smoke; the python reference chain follows.
@@ -874,9 +867,10 @@ set_tests_properties(qwen35_image_prefill_test qwen35_mixed_image_prefill_test
 
 # The MoE layer both families run: GLM's sigmoid+bias router
 # with the FP8 shared expert in the chain, Qwen's softmax router without
-# it (models/qwen/moe_layer.hpp composes the BF16 shared expert on top).
+# it (models/shared_expert_moe.hpp composes the BF16 shared expert on top).
 add_library(dgpp_models_moe STATIC
-  src/models/moe_layer.cpp)
+  src/models/moe_layer.cpp
+  src/models/shared_expert_moe.cpp)
 target_include_directories(dgpp_models_moe PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(dgpp_models_moe PUBLIC dgpp_models_glm dgpp_kernels)
 dgpp_set_common(dgpp_models_moe)

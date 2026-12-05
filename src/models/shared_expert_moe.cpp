@@ -1,25 +1,23 @@
-#include "models/qwen/moe_layer.hpp"
-
-#include <string>
-
-#include <cstdlib>
-
-#include "kernels/fp8_dequant.hpp"
-#include "kernels/scale_gemm.hpp"
+#include "models/shared_expert_moe.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <limits>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 #include "common/cuda_check.hpp"
+#include "kernels/fp8_dequant.hpp"
 #include "kernels/moe_launch.hpp"
+#include "kernels/padding.hpp"
 #include "kernels/qwen_moe.hpp"
+#include "kernels/scale_gemm.hpp"
 
 namespace dgpp {
 
-MoeConfig QwenMoeLayer::routed_config(int hidden, int inter, int n_experts,
+MoeConfig SharedExpertMoeLayer::routed_config(int hidden, int inter, int n_experts,
                                          int top_k, bool norm_topk_prob) {
   MoeConfig c;
   c.hidden = hidden;
@@ -35,7 +33,7 @@ MoeConfig QwenMoeLayer::routed_config(int hidden, int inter, int n_experts,
   return c;
 }
 
-MoeWeights QwenMoeLayer::routed_view(const QwenMoeWeights& w) {
+MoeWeights SharedExpertMoeLayer::routed_view(const SharedExpertMoeWeights& w) {
   MoeWeights g;
   g.router_gate = w.router;
   g.router_bias = w.router_bias;
@@ -53,18 +51,18 @@ MoeWeights QwenMoeLayer::routed_view(const QwenMoeWeights& w) {
 // The shared expert's fp8 scale grid as the kernels' log2 block sizes:
 // 7 / 7 for the 128 x 128 blocks (engine.dense_weights = fp8, the AutoRound
 // hybrid), 0 / 5 for the QAD export's MXFP8. The three matrices share it.
-void QwenMoeLayer::shared_grid(int& rs, int& cs) const {
+void SharedExpertMoeLayer::shared_grid(int& rs, int& cs) const {
   rs = 7;
   cs = 7;
   if (!w_.shared_fp8) return;
   if (!quant_scale_shifts(w_.shared_fp8[0], rs, cs))
-    throw std::invalid_argument("QwenMoeLayer: the shared expert's scale grid is not a power-of-two block size");
+    throw std::invalid_argument("SharedExpertMoeLayer: the shared expert's scale grid is not a power-of-two block size");
 }
-bool QwenMoeLayer::shared_block128() const {
+bool SharedExpertMoeLayer::shared_block128() const {
   return w_.shared_fp8 && w_.shared_fp8[0].scale_block_rows == 128 && w_.shared_fp8[0].scale_block_cols == 128;
 }
 
-QwenMoeLayer::QwenMoeLayer(const QwenMoeWeights& weights, const MoeConfig& cfg,
+SharedExpertMoeLayer::SharedExpertMoeLayer(const SharedExpertMoeWeights& weights, const MoeConfig& cfg,
                            IGemm& gemm, int max_tokens, int decode_slots,
                            int graph_table_slots)
     : w_(weights), cfg_(cfg), gemm_(gemm), max_tokens_(max_tokens),
@@ -86,7 +84,7 @@ QwenMoeLayer::QwenMoeLayer(const QwenMoeWeights& weights, const MoeConfig& cfg,
   if (cfg_.n_shared_experts != 0 ||
       (cfg_.router_mode != MoeRouterMode::SoftmaxTopk && cfg_.router_mode != MoeRouterMode::SigmoidBias))
     throw std::invalid_argument(
-        "QwenMoeLayer: the routed config must be routed_config()'s (softmax "
+        "SharedExpertMoeLayer: the routed config must be routed_config()'s (softmax "
         "router, no shared expert in the chain) or a sigmoid router's");
   check_weights();
   const size_t M = static_cast<size_t>(max_tokens_);
@@ -112,7 +110,7 @@ QwenMoeLayer::QwenMoeLayer(const QwenMoeWeights& weights, const MoeConfig& cfg,
   if (w_.shared_fp8) DGPP_CUDA_OK(cudaMalloc(&d_shared_bridge_, S * H * 2));
 }
 
-QwenMoeLayer::~QwenMoeLayer() {
+SharedExpertMoeLayer::~SharedExpertMoeLayer() {
   if (shared_join_) cudaEventDestroy(shared_join_);
   if (shared_fork_) cudaEventDestroy(shared_fork_);
   if (shared_side_) cudaStreamDestroy(shared_side_);
@@ -127,38 +125,38 @@ QwenMoeLayer::~QwenMoeLayer() {
   cudaFree(gemm_ws_);
 }
 
-void QwenMoeLayer::check_weights() const {
+void SharedExpertMoeLayer::check_weights() const {
   const bool shared_ok = w_.shared_fp8 ? (w_.shared_fp8[0].payload && w_.shared_fp8[1].payload && w_.shared_fp8[2].payload)
                                        : (w_.shared_gate_proj && w_.shared_up_proj && w_.shared_down_proj);
   const int forms = (w_.experts != nullptr) + (w_.experts_fp4 != nullptr) + (w_.experts_packed != nullptr);
   // shared_gate null: the ungated shared expert at weight 1 (Flint).
   if (!w_.router || !shared_ok || forms == 0)
-    throw std::invalid_argument("QwenMoeLayer: null weight pointer");
+    throw std::invalid_argument("SharedExpertMoeLayer: null weight pointer");
   const bool mixed = forms == 2 && w_.experts && w_.experts_fp4 && w_.routed_fp4_mask != 0;
   if (forms != 1 && !mixed)
     throw std::invalid_argument(
-        "QwenMoeLayer: exactly one routed expert form (fp8, nvfp4, packed) may be bound, or the fp8 and NVFP4 "
+        "SharedExpertMoeLayer: exactly one routed expert form (fp8, nvfp4, packed) may be bound, or the fp8 and NVFP4 "
         "tables with a per-projection mask");
   if (w_.shared_inter <= 0 || w_.shared_inter % 8 != 0)
-    throw std::invalid_argument("QwenMoeLayer: shared_inter must be a positive multiple of 8");
+    throw std::invalid_argument("SharedExpertMoeLayer: shared_inter must be a positive multiple of 8");
   if (cfg_.hidden % 8 != 0)
-    throw std::invalid_argument("QwenMoeLayer: hidden must be a multiple of 8");
+    throw std::invalid_argument("SharedExpertMoeLayer: hidden must be a multiple of 8");
 }
 
-void QwenMoeLayer::rebind(const QwenMoeWeights& w) {
+void SharedExpertMoeLayer::rebind(const SharedExpertMoeWeights& w) {
   if (w.shared_inter != w_.shared_inter)
-    throw std::invalid_argument("QwenMoeLayer: rebind changes the shared slice width");
+    throw std::invalid_argument("SharedExpertMoeLayer: rebind changes the shared slice width");
   w_ = w;
   check_weights();
   routed_.rebind(routed_view(w_));
 }
 
-void QwenMoeLayer::enqueue(const uint16_t* hidden, uint16_t* out, int tokens,
+void SharedExpertMoeLayer::enqueue(const uint16_t* hidden, uint16_t* out, int tokens,
                            cudaStream_t stream, MoeExpertKernel kernel) {
   if (tokens <= 0) return;
   if (tokens > max_tokens_)
-    throw std::invalid_argument("QwenMoeLayer: tokens exceed max_tokens");
-  if (!hidden || !out) throw std::invalid_argument("QwenMoeLayer: null pointer");
+    throw std::invalid_argument("SharedExpertMoeLayer: tokens exceed max_tokens");
+  if (!hidden || !out) throw std::invalid_argument("SharedExpertMoeLayer: null pointer");
 
   // 1. The routed experts: the fp32 chain in ascending expert order, left
   //    unrounded in d_acc_.
@@ -166,12 +164,12 @@ void QwenMoeLayer::enqueue(const uint16_t* hidden, uint16_t* out, int tokens,
   shared_tail(hidden, out, tokens, stream);
 }
 
-void QwenMoeLayer::enqueue_decode(const uint16_t* hidden, uint16_t* out, int tokens,
-                                  cudaStream_t stream, int table_slot, MoeTraceStaging* trace) {
+void SharedExpertMoeLayer::enqueue_decode(const uint16_t* hidden, uint16_t* out, int tokens,
+                                  cudaStream_t stream, int table_slot, MoeTraceStaging* trace, const int64_t* positions) {
   if (tokens <= 0) return;
   if (tokens > max_tokens_)
-    throw std::invalid_argument("QwenMoeLayer: tokens exceed max_tokens");
-  if (!hidden || !out) throw std::invalid_argument("QwenMoeLayer: null pointer");
+    throw std::invalid_argument("SharedExpertMoeLayer: tokens exceed max_tokens");
+  if (!hidden || !out) throw std::invalid_argument("SharedExpertMoeLayer: null pointer");
   const int Hs = cfg_.hidden;
   const int Ss = static_cast<int>(w_.shared_inter);
   int rs = 7, cs = 7;
@@ -194,12 +192,12 @@ void QwenMoeLayer::enqueue_decode(const uint16_t* hidden, uint16_t* out, int tok
   // chain, one launch fewer per layer, 2026-09-29); the wide path and the
   // side-stream path take the accumulate kernel's output.
   const bool fold = tokens <= 8 && shared_side_ == nullptr;
-  routed_.enqueue_decode_f32(hidden, d_acc_, tokens, trace, stream, table_slot, /*accumulate=*/!fold);
+  routed_.enqueue_decode_f32(hidden, d_acc_, tokens, trace, stream, table_slot, /*accumulate=*/!fold, positions);
   // Preserve the small-row fused tail, including C1 MTP. Wider batches
   // use the dense interface (Lt for BF16, streaming MMA for FP8) so the
   // shared weights are not re-read by another four-row GEMV per chunk.
   if (tokens > 8) {
-    shared_tail(hidden, out, tokens, stream);
+    shared_tail(hidden, out, tokens, stream, false, positions);
     return;
   }
   // The fused two-launch tail (bitwise the chain; qwen_moe_test pins it),
@@ -213,9 +211,9 @@ void QwenMoeLayer::enqueue_decode(const uint16_t* hidden, uint16_t* out, int tok
     DGPP_CUDA_OK(cudaStreamWaitEvent(stream, shared_join_, 0));
     if (w_.shared_fp8)
       qwen_moe_shared_down_decode_fp8(d_sact_, w_.shared_fp8[2].payload, w_.shared_fp8[2].scales, d_sw_, d_acc_, out,
-                                      tokens, H, S, stream, rs, cs);
+                                      tokens, H, S, stream, rs, cs, positions);
     else
-      qwen_moe_shared_down_decode(d_sact_, w_.shared_down_proj, d_sw_, d_acc_, out, tokens, H, S, stream);
+      qwen_moe_shared_down_decode(d_sact_, w_.shared_down_proj, d_sw_, d_acc_, out, tokens, H, S, stream, positions);
     return;
   }
   const float* contrib = routed_.decode_slot_down();
@@ -225,31 +223,31 @@ void QwenMoeLayer::enqueue_decode(const uint16_t* hidden, uint16_t* out, int tok
     qwen_moe_shared_tail_decode_routed_fp8(hidden, static_cast<size_t>(H), w_.shared_fp8[0].payload,
                                            w_.shared_fp8[0].scales, w_.shared_fp8[1].payload, w_.shared_fp8[1].scales,
                                            w_.shared_fp8[2].payload, w_.shared_fp8[2].scales, w_.shared_gate, d_sact_,
-                                           d_sw_, contrib, weights, top_k, out, tokens, H, S, stream, rs, cs);
+                                           d_sw_, contrib, weights, top_k, out, tokens, H, S, stream, rs, cs, positions);
     return;
   }
   qwen_moe_shared_tail_decode_routed(hidden, static_cast<size_t>(H), w_.shared_gate_proj, w_.shared_up_proj,
                                      w_.shared_down_proj, w_.shared_gate, d_sact_, d_sw_, contrib, weights, top_k, out,
-                                     tokens, H, S, stream);
+                                     tokens, H, S, stream, positions);
 }
 
-void QwenMoeLayer::enqueue_prefill(const uint16_t* hidden, uint16_t* out, int tokens,
-                                   cudaStream_t stream, MoeTraceStaging* trace) {
+void SharedExpertMoeLayer::enqueue_prefill(const uint16_t* hidden, uint16_t* out, int tokens,
+                                   cudaStream_t stream, MoeTraceStaging* trace, const int64_t* positions) {
   if (tokens <= 0) return;
   if (tokens > max_tokens_)
-    throw std::invalid_argument("QwenMoeLayer: tokens exceed max_tokens");
-  if (!hidden || !out) throw std::invalid_argument("QwenMoeLayer: null pointer");
+    throw std::invalid_argument("SharedExpertMoeLayer: tokens exceed max_tokens");
+  if (!hidden || !out) throw std::invalid_argument("SharedExpertMoeLayer: null pointer");
   // The tensor-core chain on the grids it takes (the real slices: 160 on a
   // 32 grid at TP=4, 320 on 64 at TP=2, 640 on 128 at TP=1); the GEMV core
   // on any other (a small fixture's 16-wide slice).
   routed_.enqueue_prefill_f32(hidden, d_acc_, tokens, trace, stream,
                               routed_.mma_takes_grid() ? MoeExpertKernel::kMma
-                                                       : MoeExpertKernel::kGemv);
-  shared_tail(hidden, out, tokens, stream, true);
+                                                       : MoeExpertKernel::kGemv, 0, positions);
+  shared_tail(hidden, out, tokens, stream, true, positions);
 }
 
-void QwenMoeLayer::shared_tail(const uint16_t* hidden, uint16_t* out, int tokens,
-                               cudaStream_t stream, bool prefill) {
+void SharedExpertMoeLayer::shared_tail(const uint16_t* hidden, uint16_t* out, int tokens,
+                               cudaStream_t stream, bool prefill, const int64_t* positions) {
   const int H = cfg_.hidden;
   const int S = static_cast<int>(w_.shared_inter);
   // 2. The BF16 shared expert: gate/up (bf16 out), silu * up with the
@@ -317,9 +315,10 @@ void QwenMoeLayer::shared_tail(const uint16_t* hidden, uint16_t* out, int tokens
   qwen_moe_shared_gate_bf16(hidden, w_.shared_gate, d_sw_, tokens, H, stream);
   launch_moe_accum(d_acc_, d_sdown_, d_rows_, d_sw_, tokens, H, stream);
   launch_moe_round_bf16(out, d_acc_, static_cast<int64_t>(tokens) * H, stream);
+  if (positions) zero_padding_rows_bf16(out, positions, tokens, H, stream);
 }
 
-size_t QwenMoeLayer::scratch_bytes(const MoeConfig& cfg, int64_t shared_inter,
+size_t SharedExpertMoeLayer::scratch_bytes(const MoeConfig& cfg, int64_t shared_inter,
                                    int max_tokens, size_t* pinned_bytes, int decode_slots,
                                    int graph_table_slots) {
   const size_t M = static_cast<size_t>(std::max(max_tokens, 0));
