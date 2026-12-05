@@ -202,7 +202,7 @@ def serving_fixture(delayed, isolation_change=None, require_default_thinking=Fal
                     text = "answer 雪\n  exact whitespace"
                     if state["requests"]:
                         if isolation_change == "text":
-                            text = "answer 雪\n  changed whitespace"
+                            text = "answer 雪\n  changed whitespace 🧪"
                         elif isolation_change == "prefix":
                             text += " extended"
                         elif isolation_change == "tokens":
@@ -241,18 +241,20 @@ def serving_fixture(delayed, isolation_change=None, require_default_thinking=Fal
 
 class TimedLoadCliTest(unittest.TestCase):
     def test_mixed_sweep_without_warmup_or_isolation(self):
-        with tempfile.TemporaryDirectory() as directory, serving_fixture(delayed=False) as (port, state):
-            output = Path(directory) / "mixed.json"
-            result = subprocess.run([
-                sys.executable, str(ROOT / "scripts/timed_load.py"), "127.0.0.1", str(port),
-                "--warm", "0", "--concurrency", "1,4", "--max-tokens", "8",
-                "--json-out", str(output)], cwd=directory, text=True, capture_output=True, timeout=20)
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            report = json.loads(output.read_text())
-            self.assertNotIn("isolation", report)
-            self.assertEqual(len(state["requests"]), 5)
-            self.assertEqual([p["class"] for p in report["phases"]], ["mixed", "mixed"])
-            self.assertEqual([p["engine"]["tokens_per_s"] for p in report["phases"]], [500, 500])
+        for flags in ([], ["--isolation", "1"]):
+            with tempfile.TemporaryDirectory() as directory:
+                output = Path(directory) / "mixed.json"
+                with self.subTest(flags=flags), serving_fixture(delayed=False) as (port, state):
+                    result = subprocess.run([
+                        sys.executable, str(ROOT / "scripts/timed_load.py"), "127.0.0.1", str(port),
+                        "--warm", "0", "--concurrency", "1,4", "--max-tokens", "8", *flags,
+                        "--json-out", str(output)], cwd=directory, text=True, capture_output=True, timeout=20)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    report = json.loads(output.read_text())
+                    self.assertNotIn("isolation", report)
+                    self.assertEqual(len(state["requests"]), 5)
+                    self.assertEqual([p["class"] for p in report["phases"]], ["mixed", "mixed"])
+                    self.assertEqual([p["engine"]["tokens_per_s"] for p in report["phases"]], [500, 500])
 
     def test_warmup_isolation_repeated_classes_preserve_work(self):
         scripts = [ROOT / "scripts/serve_load.py", ROOT / "scripts/timed_load.py"]
@@ -291,6 +293,7 @@ class TimedLoadCliTest(unittest.TestCase):
             for change in ("text", "prefix", "tokens"):
                 with self.subTest(script=script, change=change), tempfile.TemporaryDirectory() as directory:
                     fallback = change == "text"
+                    stdout_encoding = "ascii" if script == "serve_load.py" else "utf-8"
                     with serving_fixture(False, change, fallback) as (port, state):
                         output = Path(directory) / "failed.json"
                         result = subprocess.run([
@@ -298,7 +301,7 @@ class TimedLoadCliTest(unittest.TestCase):
                             "--warm", "0", "--isolation", "2", "--concurrency", "1",
                             "--max-tokens", "8", "--temperature", "0.7", "--json-out", str(output)],
                             cwd=directory, text=True, capture_output=True, encoding="utf-8", timeout=20,
-                            env={**os.environ, "PYTHONIOENCODING": "utf-8"})
+                            env={**os.environ, "PYTHONIOENCODING": stdout_encoding})
                         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                         self.assertIn("transcript isolation failed", result.stderr)
                         report = json.loads(output.read_text())
@@ -317,12 +320,19 @@ class TimedLoadCliTest(unittest.TestCase):
                         alone = isolation["alone"]
                         batched = isolation["batched"]
                         self.assertEqual(alone["text"], "answer 雪\n  exact whitespace")
-                        expected = {"text": "answer 雪\n  changed whitespace",
+                        expected = {"text": "answer 雪\n  changed whitespace 🧪",
                                     "prefix": alone["text"] + " extended", "tokens": alone["text"]}[change]
                         self.assertEqual(batched[0]["text"], expected)
                         self.assertEqual(batched[0]["tokens"], 7 if change == "tokens" else 8)
-                        self.assertEqual(isolation["first_difference_char"],
-                                         {"text": 11, "prefix": len(alone["text"]), "tokens": None}[change])
+                        first_difference = {"text": 11, "prefix": len(alone["text"]), "tokens": None}[change]
+                        self.assertEqual(isolation["first_difference_char"], first_difference)
+                        if first_difference is None:
+                            self.assertNotIn("first difference at char", result.stdout)
+                            self.assertIn("completion token counts differ: alone 8 | batched 7", result.stdout)
+                        else:
+                            self.assertIn(f"first difference at char {first_difference}:", result.stdout)
+                        if change == "text":
+                            self.assertIn(r"\U0001f9ea" if stdout_encoding == "ascii" else "🧪", result.stdout)
                         captured = [r["request"] for r in [alone] + batched]
                         self.assertEqual(sorted(map(json.dumps, captured)),
                                          sorted(map(json.dumps, state["requests"])))

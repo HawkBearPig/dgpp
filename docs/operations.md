@@ -66,8 +66,9 @@ These host timings are not decode throughput. Use the serving procedure in
 ## Transcript comparison diagnostics
 
 `scripts/serve_load.py` and `scripts/timed_load.py` accept
-`--isolation C --json-out RUN.json` to compare prompt 0 alone with the same
-prompt alongside C-1 companions. A text or completion-token-count mismatch
+`--isolation C --json-out RUN.json` with C from 2 through 16 to compare
+prompt 0 alone with the same prompt alongside C-1 companions. Values 0
+and 1 skip the comparison. A text or completion-token-count mismatch
 still exits unsuccessfully. The JSON report is saved before that exit,
 with an `isolation` object containing the complete solo and batched response
 records, separate text and token-count match flags, and the first differing

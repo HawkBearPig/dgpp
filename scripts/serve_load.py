@@ -293,7 +293,8 @@ def main(*, phase_runner=None, settle=None):
     ap.add_argument("--think", action="store_true", help="use the server's default reasoning mode")
     ap.add_argument("--warm", type=int, default=1, help="warm requests before the phases")
     ap.add_argument("--isolation", type=int, default=0, metavar="C",
-                    help="the transcript-isolation check: prompt 0 alone, then beside C-1 others; its text must match")
+                    help="compare prompt 0 alone and beside C-1 others (C=2..16). "
+                         "Text and token count must match. C=0 or 1 skips the check")
     ap.add_argument("--classes", default=None, metavar="LIST",
                     help="run the sweep once per class (prose,code,json,math,chat), each phase drawing "
                          "its prompts from that class alone; 'all' runs every class")
@@ -354,13 +355,17 @@ def main(*, phase_runner=None, settle=None):
         for out in outs:
             if out.get("error"):
                 raise RuntimeError(out["error"])
-        same = alone["text"] == outs[0]["text"] and alone["tokens"] == outs[0]["tokens"]
         a, b = alone["text"], outs[0]["text"]
-        k = 0
-        while k < len(a) and k < len(b) and a[k] == b[k]: k += 1
+        text_match = a == b
+        token_count_match = alone["tokens"] == outs[0]["tokens"]
+        same = text_match and token_count_match
+        first_difference = None
+        if not text_match:
+            first_difference = next((i for i, (left, right) in enumerate(zip(a, b)) if left != right),
+                                    min(len(a), len(b)))
         isolation = {"concurrency": args.isolation, "matched": same,
-                     "text_match": a == b, "token_count_match": alone["tokens"] == outs[0]["tokens"],
-                     "first_difference_char": k if a != b else None,
+                     "text_match": text_match, "token_count_match": token_count_match,
+                     "first_difference_char": first_difference,
                      "alone": alone, "batched": outs}
         # Keep diagnostic requests separate from measured throughput phases.
         # Persist before the failure exits, and retain this section on later saves.
@@ -375,7 +380,13 @@ def main(*, phase_runner=None, settle=None):
         print(f"== isolation: prompt 0 alone ({alone['tokens']} tokens) vs beside {args.isolation - 1} others "
               f"({outs[0]['tokens']} tokens): {'IDENTICAL' if same else 'DIFFERENT'}")
         if not same:
-            print(f"   first difference at char {k}: alone {a[k:k+60]!r} | batched {b[k:k+60]!r}")
+            if first_difference is not None:
+                k = first_difference
+                detail = f"   first difference at char {k}: alone {a[k:k+60]!r} | batched {b[k:k+60]!r}"
+                encoding = sys.stdout.encoding or "utf-8"
+                print(detail.encode(encoding, errors="backslashreplace").decode(encoding))
+            if not token_count_match:
+                print(f"   completion token counts differ: alone {alone['tokens']} | batched {outs[0]['tokens']}")
             raise SystemExit("transcript isolation failed")
     draw = "greedy" if args.temperature == 0 else f"sampled T={args.temperature}"
     if args.classes:
