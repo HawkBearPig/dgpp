@@ -11,6 +11,7 @@
 
 #include "adapters/runtime.hpp"
 #include "common/cuda_check.hpp"
+#include "common/log.hpp"
 #include "kernels/bf12_companions.hpp"
 #include "kernels/dsa.hpp"
 #include "kernels/glm_norm.hpp"
@@ -127,15 +128,18 @@ GlmDsaModel::GlmDsaModel(const GlmDsaTextConfig& cfg, const std::string& checkpo
   // persistent kernels) — so the caches below take the memory the load
   // used rather than sit beside it (the plan counts the staging only
   // beyond what the caches replace).
-  // The bf16 decode weights' 12-bit companions are packed as each layer
-  // lands (under bf12-only residency the layer's bf16 bytes go back at once:
-  // no more than one layer's sit beside their companions).
+  // In bf12-only mode, finish packing and release each batch's raw weights
+  // before materializing the next batch.
   if (residency == GlmDsaResidency::Resident) {
     const int layers = cfg_.num_hidden_layers + (mtp && cfg_.mtp_layer() >= 0 ? 1 : 0);
+    const int workers = preload_worker_count(loader_preload_threads(), layers);
     const bool pack = Bf12Companions::enabled();
-    for (int l = 0; l < layers; ++l) {
-      const GlmDsaLayerResident& r = loader_.load_layer(l);
-      if (pack) pack_layer_companions(l, r);
+    const int batch = Bf12Companions::packed_only() ? workers : layers;
+    for (int first = 0; first < layers; first += batch) {
+      const int end = std::min(first + batch, layers);
+      loader_.load_layers_parallel(first, end, workers);
+      if (pack)
+        for (int l = first; l < end; ++l) pack_layer_companions(l, loader_.load_layer(l));
     }
     if (pack) finish_companions();
     loader_.release_sources();
@@ -483,7 +487,7 @@ GlmDsaModel::MemoryPlan GlmDsaModel::plan_memory(const GlmDsaTextConfig& cfg, in
   const size_t V = static_cast<size_t>(GlmDsaLayerStream::lm_vocab_count(cfg, tp_rank, tp_world, head));
   const DsaConfig dsa = dsa_config(cfg, tp_world, mtp, latent_format);
 
-  size_t staging = 0;
+  size_t staging = 0, raw_batch = 0;
   // bf12-only residency: the packable bf16 matrices load aside and give
   // their bytes back as each layer is packed (the companions and the
   // prefill scratch are their own lines; all of it precedes the caches).
@@ -493,7 +497,18 @@ GlmDsaModel::MemoryPlan GlmDsaModel::plan_memory(const GlmDsaTextConfig& cfg, in
     if (bf12_only) resident -= GlmDsaLayerStream::side_bytes(cfg, tp_rank, tp_world, head, mtp);
     plan.add(bf12_only ? "model weights (resident, packed bf16 matrices released)" : "model weights (resident)",
              resident);
-    staging = GlmDsaLayerStream::staging_plan_bytes(cfg, tp_rank, tp_world, head, mtp);
+    const int layers = cfg.num_hidden_layers + (mtp && cfg.mtp_layer() >= 0 ? 1 : 0);
+    const int workers = preload_worker_count(loader_preload_threads(), layers);
+    staging = GlmDsaLayerStream::staging_plan_bytes(cfg, tp_rank, tp_world, head, mtp, workers);
+    if (bf12_only && workers > 1) {
+      for (int first = 0; first < layers; first += workers) {
+        size_t raw = 0;
+        for (int l = first; l < std::min(first + workers, layers); ++l)
+          raw += GlmDsaLayerStream::layer_side_bytes(cfg, l, tp_rank, tp_world);
+        raw_batch = std::max(raw_batch, raw);
+      }
+      raw_batch += GlmDsaLayerStream::globals_side_bytes(cfg, tp_rank, tp_world, head);
+    }
   } else {
     size_t largest = 0;
     const int layers_total = cfg.num_hidden_layers + (cfg.mtp_layer() >= 0 ? 1 : 0);
@@ -543,7 +558,11 @@ GlmDsaModel::MemoryPlan GlmDsaModel::plan_memory(const GlmDsaTextConfig& cfg, in
     // The constructor materializes the stack before the caches, so the
     // staging mirror is gone when they are allocated: only the part the
     // caches do not replace stacks with the weights at the boot's peak.
-    const size_t later = plan.total_bytes() - after_weights;
+    size_t later = plan.total_bytes() - after_weights;
+    if (raw_batch > 0) {
+      plan.add("unpacked bf16 batch beyond the caches that replace it", raw_batch > later ? raw_batch - later : 0);
+      later -= std::min(later, raw_batch);
+    }
     plan.add("loader staging beyond the caches that replace it (pinned host, transient)", 0,
              staging > later ? staging - later : 0);
   }

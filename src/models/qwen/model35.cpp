@@ -324,6 +324,7 @@ Qwen35Model::Qwen35Model(const Qwen35TextConfig& cfg, const std::string& checkpo
   init_stream();
   loader_.set_reader_stream(stream_);
   globals_ = loader_.load_globals();
+  loader_.preload_if_requested(loader_preload_threads());
   const int H = cfg_.hidden_size;
   SessionParams sp;
   sp.max_tokens = max_tokens;
@@ -1574,7 +1575,7 @@ MemoryPlan Qwen35Model::plan_memory(const Qwen35TextConfig& cfg, int max_tokens,
     plan.add("model weights (resident)",
              Qwen35LayerStream::resident_bytes(cfg, rank, world, head, mtp));
     plan.add("loader staging (pinned host, freed when the last layer is resident)", 0,
-             Qwen35LayerStream::staging_plan_bytes(cfg, rank, world, head, mtp));
+             Qwen35LayerStream::staging_plan_bytes(cfg, rank, world, head, mtp, loader_preload_threads()));
   } else {
     size_t largest = 0;
     for (int l = 0; l < cfg.num_hidden_layers; ++l)

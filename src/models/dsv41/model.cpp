@@ -127,7 +127,10 @@ Dsv41Model::Dsv41Model(const Dsv41TextConfig& cfg, const std::string& checkpoint
     (void)loader_.load_engram_tables();
   }
   if (residency == Dsv41Residency::Resident) {
-    for (int l = 0; l < (mtp ? cfg_.max_layer() : cfg_.num_hidden_layers); ++l) (void)loader_.load_layer(l);
+    // Eager load, parallel when DGPP_PRELOAD_THREADS asks (unset keeps the
+    // serial loop); release_sources() still runs once everything is up.
+    loader_.load_layers_parallel(0, (mtp ? cfg_.max_layer() : cfg_.num_hidden_layers),
+                                 loader_preload_threads());
     loader_.release_sources();
   }
   log_memory_ledger("dsv41: layers resident, sources released");
@@ -460,7 +463,7 @@ Dsv41Model::MemoryPlan Dsv41Model::plan_memory(const Dsv41TextConfig& cfg, int m
   size_t staging = 0;
   if (residency == Dsv41Residency::Resident) {
     plan.add("model weights (resident)", Dsv41LayerStream::resident_bytes(cfg, tp_rank, tp_world, head, mtp));
-    staging = Dsv41LayerStream::staging_plan_bytes(cfg, tp_rank, tp_world, head, mtp);
+    staging = Dsv41LayerStream::staging_plan_bytes(cfg, tp_rank, tp_world, head, mtp, loader_preload_threads());
   } else {
     size_t largest = 0;
     for (int l = 0; l < (mtp ? cfg.max_layer() : cfg.num_hidden_layers); ++l)

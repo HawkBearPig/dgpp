@@ -113,6 +113,7 @@ QwenModel::QwenModel(const QwenTextConfig& cfg, const std::string& checkpoint_di
   loader_.set_reader_stream(stream_);
   const int H = cfg_.hidden_size, W = cfg_.hc_count * H;
   globals_ = loader_.load_globals();
+  loader_.preload_if_requested(loader_preload_threads());
   // The generic session core (engine/session_model.hpp) over this family's
   // geometry: the pool's 64-token blocks, snapshots at pool boundaries,
   // the draft block's hyper-state window.
@@ -444,7 +445,7 @@ QwenModel::MemoryPlan QwenModel::plan_memory(const QwenTextConfig& cfg, int max_
                                                  : "model weights (resident, n-gram table included)",
              QwenLayerStream::resident_bytes(cfg, tp_rank, tp_world, head, mtp));
     plan.add("loader staging (pinned host, freed when the last layer is resident)", 0,
-             QwenLayerStream::staging_plan_bytes(cfg, tp_rank, tp_world, head, mtp));
+             QwenLayerStream::staging_plan_bytes(cfg, tp_rank, tp_world, head, mtp, loader_preload_threads()));
   } else {
     size_t largest = 0;
     const int layers_total = cfg.num_hidden_layers + (cfg.mtp_layer() >= 0 ? 1 : 0);

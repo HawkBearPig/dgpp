@@ -88,6 +88,7 @@ MimoModel::MimoModel(const MimoTextConfig& cfg, const std::string& checkpoint_di
   loader_.set_reader_stream(stream_);
   const int H = cfg_.hidden_size;
   globals_ = loader_.load_globals();
+  if (!Bf12Companions::packed_only()) loader_.preload_if_requested(loader_preload_threads());
   {
     SessionParams sp;
     sp.max_tokens = max_tokens;
@@ -280,7 +281,7 @@ MimoModel::MemoryPlan MimoModel::plan_memory(const MimoTextConfig& cfg, int max_
     plan.add(bf12_only ? "model weights (resident, packed bf16 matrices released)" : "model weights (resident)",
              resident);
     plan.add("loader staging (pinned host, freed when the last layer is resident)", 0,
-             MimoLayerStream::staging_plan_bytes(cfg, tp_rank, tp_world, head, mtp));
+             MimoLayerStream::staging_plan_bytes(cfg, tp_rank, tp_world, head, mtp, bf12_only ? 1 : loader_preload_threads()));
   } else {
     size_t largest = 0;
     const int layers_total = cfg.num_hidden_layers + cfg.mtp_layers_loaded;

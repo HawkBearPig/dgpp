@@ -1,10 +1,14 @@
 #include "loaders/resident_image.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <limits>
+#include <numeric>
+#include <random>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -175,4 +179,40 @@ DGPP_TEST(resident_image_read_failure_rebuilds_without_reopening) {
   require(image.try_read_layer(0, output.data(), output.size()),
           "replacement blob passes verification");
   require(output == fixture.payload, "replacement blob bytes match");
+}
+
+DGPP_TEST(resident_image_concurrent_capture_and_reopen) {
+  constexpr int layers = 32;
+  Fixture fixture(layers);
+  std::mt19937 rng(97);
+  std::array<int, layers> order;
+  std::iota(order.begin(), order.end(), 0);
+  std::array<std::vector<uint8_t>, layers> expected;
+  for (int round = 0; round < 3; ++round) {
+    dgpp::ResidentImage image(fixture.dir.string(), kKey, layers);
+    std::shuffle(order.begin(), order.end(), rng);
+    for (int l : order) {
+      if (round > 0) {
+        std::vector<uint8_t> read(expected[l].size());
+        image.read_layer(l, read.data(), read.size(), true);
+        require(read == expected[l], "reopened blob matches its layer");
+      }
+      static constexpr size_t edges[] = {1, 7, 8, 255, 256, 4095, 4096, 4097};
+      expected[l].resize(l < 8 ? edges[l] : 1 + rng() % 16384);
+      for (auto& byte : expected[l]) byte = static_cast<uint8_t>(rng());
+    }
+    std::array<std::future<void>, 4> workers;
+    for (size_t i = 0; i < workers.size(); ++i) {
+      workers[i] = std::async(std::launch::async, [&, i] {
+        for (size_t j = i; j < order.size(); j += workers.size()) {
+          const int l = order[j];
+          image.write_layer(l, expected[l].data(), expected[l].size());
+          std::vector<uint8_t> read(expected[l].size());
+          image.read_layer(l, read.data(), read.size(), true);
+          require(read == expected[l], "concurrent published blob matches its layer");
+        }
+      });
+    }
+    for (auto& worker : workers) worker.get();
+  }
 }
