@@ -352,7 +352,7 @@ void ErgoMoeLayer::enqueue_routes(const ErgoMoeResident& w, const MoeExpertView*
   grouped_ = tokens > kGroupTokens;
   // The TP fold consumes the entire fixed-size route buffer before combine.
   // Initialize skipped routes, including the shared slot, before that read.
-  if (positions) zero_padding_rows_bf16(routes, positions, tokens, (K + 1) * H, stream);
+  if (positions && tokens > 1) zero_padding_rows_bf16(routes, positions, tokens, (K + 1) * H, stream);
   if (grouped_) return enqueue_routes_grouped(w, views, x, tokens, routes, stream, positions);
   for (int t0 = 0; t0 < tokens; t0 += kGroupTokens) {
     const int n = std::min(kGroupTokens, tokens - t0);
@@ -366,7 +366,10 @@ void ErgoMoeLayer::enqueue_routes(const ErgoMoeResident& w, const MoeExpertView*
     // it out of the cache before a last slot reached it.
     const int32_t* order = d_order1_;
     const int32_t* runs = nullptr;
-    if (n > 1 || positions) {
+    if (n == 1 && positions) {
+      ergo_prepare_single_routes(positions + t0, d_order_, routes, K, H, stream);
+      order = d_order_;
+    } else if (n > 1) {
       launch_moe_slot_order(ids, d_order_, slots, K, E, stream, /*shared_early=*/false, d_runs_,
                             positions ? positions + t0 : nullptr);
       order = d_order_;

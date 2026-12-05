@@ -107,6 +107,11 @@ void ergo_moe_combine(const uint16_t* y, const int32_t* ids, const float* weight
 // = t * (top_k + 1) + j for every route, and out_rows[tokens * top_k + t]
 // = t * (top_k + 1) + top_k for the shared expert's rows, which follow the
 // routed ones in token order. out_rows: int32 [tokens * (top_k + 1)].
+// A single decode row uses the prefetched shared expert first. Mask this
+// fixed order and initialize the TP route buffer if the row is closed.
+void ergo_prepare_single_routes(const int64_t* position, int32_t* order, uint16_t* routes,
+                                int top_k, int hidden, cudaStream_t stream);
+
 void ergo_route_out_rows(const int32_t* slot_row, int32_t* out_rows, int tokens, int top_k, cudaStream_t stream, const int32_t* shared_rows = nullptr);
 
 // h[r, :] = embed[tokens[r] - vocab_begin, :] (the whole table: vocab_begin 0).

@@ -207,6 +207,18 @@ __device__ __forceinline__ size_t combine_row_of(size_t t, int j, int top_k, con
                              : static_cast<size_t>(shared_row0) + t;
 }
 
+__global__ void ergo_prepare_single_routes_kernel(const int64_t* position, int32_t* order,
+                                                  uint16_t* routes, int top_k, int hidden) {
+  dgpp_pdl_wait();
+  const int slot = blockIdx.x;
+  const bool live = *position >= 0;
+  if (threadIdx.x == 0) order[slot] = live ? (slot == 0 ? top_k : slot - 1) : -1;
+  if (!live) {
+    auto* row = routes + static_cast<size_t>(slot) * hidden;
+    for (int h = threadIdx.x; h < hidden; h += blockDim.x) row[h] = 0;
+  }
+}
+
 __global__ __launch_bounds__(kRowThreads) void ergo_route_out_rows_kernel(const int32_t* __restrict__ slot_row,
                                                                           int32_t* __restrict__ out_rows, int tokens,
                                                                           int top_k, const int32_t* shared_rows) {
@@ -465,6 +477,12 @@ void ergo_relu2_rows_bf16(uint16_t* buf, size_t stride, int rows, int width, cud
   if (rows <= 0 || width <= 0) return;
   require(buf && stride >= static_cast<size_t>(width), "ergo_relu2_rows_bf16: arguments outside the contract");
   ergo_relu2_rows_bf16_kernel<<<rows, 256, 0, stream>>>(buf, stride, width);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+
+void ergo_prepare_single_routes(const int64_t* position, int32_t* order, uint16_t* routes,
+                                int top_k, int hidden, cudaStream_t stream) {
+  ergo_prepare_single_routes_kernel<<<top_k + 1, kRowThreads, 0, stream>>>(position, order, routes, top_k, hidden);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
