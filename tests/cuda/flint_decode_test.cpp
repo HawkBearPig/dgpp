@@ -24,6 +24,8 @@
 // sliding layer and one full layer, a change to token 0 of a 40-token
 // prompt leaves the rows W and later of the sliding layer's residual
 // bitwise (they see [pos - W + 1, pos]) while every earlier row moves.
+#include "moe_padding_fixture.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -578,6 +580,7 @@ int run_fixture(const std::string& dir) {
     FlintModel w(cfg, dir, /*max_tokens=*/64, /*max_cache_tokens=*/4096, FlintResidency::Resident, nullptr, 0, 1,
                  /*max_requests=*/3);
     const auto tokens = [&](int n, uint64_t seed) { return smoke_tokens(cfg, n, seed); };
+    dgpp::moe_test::check_decoder_neighbor(w, w, tokens(48, 13), tokens(16, 17), 96, 16);
     dgpp::test::attach_within_gate(w, tokens, cfg.vocab_size, /*mtp=*/false, "flint");
     dgpp::test::attach_within_decode_gate(w, tokens, cfg.vocab_size, /*mtp=*/false, "flint");
   }

@@ -46,4 +46,30 @@ void check_padding(int rows, int width, T* output, cudaStream_t stream, Enqueue 
     }
   }
 }
+
+// Retire the first of two decoder slots in a mixed batch. Both executions
+// place the same decoder in physical row one and read the same reader chunk.
+template <class Model>
+void check_decoder_neighbor(Model& model, Model& reference, const std::vector<int64_t>& reader_tokens,
+                            const std::vector<int64_t>& decoder_tokens, int reserve, int budget) {
+  const auto live_row = [&](Model& m, bool closed) {
+    if (!closed) (void)m.session_prefill(1, decoder_tokens);
+    const int width = m.session_prefill(2, decoder_tokens).lm_vocab_count;
+    auto reader = m.session_prefill_begin(0, reader_tokens, reserve, budget);
+    const std::vector<int64_t> neighbor = closed ? std::vector<int64_t>{} : std::vector<int64_t>{0};
+    (void)m.session_prefill_verify(reader, budget, {1, 2}, {neighbor, {7}}, 1);
+    std::vector<float> logits(width);
+    DGPP_CUDA_OK(cudaMemcpy(logits.data(), m.device_logits() + width, width * sizeof(float),
+                            cudaMemcpyDeviceToHost));
+    m.session_close(0);
+    if (!closed) m.session_close(1);
+    m.session_close(2);
+    return logits;
+  };
+  const auto padded = live_row(model, true);
+  const auto full = live_row(reference, false);
+  if (padded.empty() || padded.size() != full.size() ||
+      std::memcmp(padded.data(), full.data(), padded.size() * sizeof(float)) != 0)
+    throw std::runtime_error("a closed decoder changed its live neighbor at the same shape");
+}
 }  // namespace dgpp::moe_test

@@ -18,6 +18,8 @@
 //     mid-decode snapshot, each attached in another slot, continue bitwise;
 //   * the window: changing token 0 leaves the first sliding layer's rows
 //     at and past the window bitwise unmoved.
+#include "moe_padding_fixture.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -124,7 +126,8 @@ DGPP_TEST(ergo_session_decode_verify_rollback_and_slots) {
   const ErgoConfig cfg = ErgoConfig::from_checkpoint_dir(g_fixture);
   const int V = cfg.vocab_size, K = cfg.num_experts_per_tok;
   const std::vector<int64_t> A = make_tokens(cfg, 52, 0xA11CE), B = make_tokens(cfg, 23, 0xB0B);
-  ErgoModel m(cfg, g_fixture, 96, 512, ErgoResidency::Resident, nullptr, 0, 1, /*max_requests=*/2);
+  ErgoModel m(cfg, g_fixture, 96, 512, ErgoResidency::Resident, nullptr, 0, 1, /*max_requests=*/3);
+  dgpp::moe_test::check_decoder_neighbor(m, m, A, B, 96, 16);
   m.set_route_traces(true);
 
   // The cold forward's rows: the oracle of the prefill and of the steps.
