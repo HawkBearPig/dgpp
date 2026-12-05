@@ -182,6 +182,20 @@ DGPP_HD inline uint16_t latent_fp8_decode_bf16(uint8_t code, float scale) {
   return float_to_bf16_bits(fp8_e4m3_bits_to_float(code) * scale);
 }
 
+// The bf16 bits of a code's own value, with no scale. Every e4m3 value is
+// a bf16 value, so this is exact: what a kernel reads when it applies the
+// row's scale to its products instead of to each element.
+DGPP_HD inline uint16_t latent_fp8_code_bf16(uint8_t code) {
+  const uint16_t sign = static_cast<uint16_t>((code & 0x80u) << 8);
+  const uint32_t exp = (code >> 3) & 0xFu, man = code & 0x7u;
+  if (exp == 0xFu && man == 0x7u) return static_cast<uint16_t>(sign | 0x7FC0u);  // the format's NaN
+  if (exp != 0) return static_cast<uint16_t>(sign | ((exp + 120u) << 7) | (man << 4));
+  if (man == 0) return sign;
+  // A subnormal: man x 2^-9, with its leading one made the hidden bit.
+  const uint32_t lead = man >= 4u ? 2u : man >= 2u ? 1u : 0u;
+  return static_cast<uint16_t>(sign | ((118u + lead) << 7) | ((man - (1u << lead)) << (7u - lead)));
+}
+
 // ---- the fp4 row --------------------------------------------------------
 // row scale s_r = absmax / (6 * 448); a block's e4m3 scale code is
 // e4m3(block_absmax * 448 / absmax), so its decoded value times s_r is the

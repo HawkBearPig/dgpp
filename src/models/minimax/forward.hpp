@@ -8,7 +8,7 @@
 #include "engine/session_model.hpp"
 #include "kernels/bf12_companions.hpp"
 #include "kernels/gemm.hpp"
-#include "kernels/glm_spec.hpp"
+#include "kernels/spec_step.hpp"
 #include "kernels/latent_format.hpp"
 #include "models/dflash2/drafter.hpp"
 #include "models/minimax/layers.hpp"
@@ -85,7 +85,7 @@ class MinimaxModel : public SessionModel<MinimaxModel> {
   Outputs forward(const std::vector<int64_t>& ids, bool capture_layers = false);
   Outputs run_rows(const RowRun&);
   void reset_slot_state(int req);
-  GlmSpecSegments spec_segments(int, int = 0) const { return {}; }
+  SpecSegments spec_segments(int, int = 0) const { return {}; }
   size_t snapshot_state_bytes() const { return 16; }
   size_t draft_state_bytes() const { return 0; }
   void write_state_snapshot(int, uint8_t*, int);
@@ -102,6 +102,9 @@ class MinimaxModel : public SessionModel<MinimaxModel> {
   void snapshot_draft_state(int) {}
   void restore_draft_state(int) {}
   static constexpr bool kDraftChain = true;
+  // Every row's request and position come from the device tables, and a
+  // commit only advances the request's position (no rollback segment).
+  static constexpr bool kRaggedVerify = true;
   static constexpr bool kBatchedDraftChain = true;
   const uint16_t* draft_hidden_rows() const { return nullptr; }
   void snapshot_chain_state(int) {}

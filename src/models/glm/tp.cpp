@@ -64,7 +64,7 @@ GlmTpViews::SlabLayout GlmTpViews::layout(const GlmTextConfig& cfg,
   DsaConfig dc = cfg.dsa_config();
   dc.tp_size = world;
   const DsaGeometry dg = DsaGeometry::from_config(dc);
-  const GlmMoeConfig mc = cfg.moe_config();
+  const MoeConfig mc = cfg.moe_config();
   const int64_t H = cfg.hidden_size;
   const int64_t I = cfg.intermediate_size / world;      // dense inter slice
   const int64_t M = mc.inter / world;                   // shared inter slice
@@ -96,7 +96,7 @@ size_t GlmTpViews::slice_bytes(const GlmTextConfig& cfg, int world) {
 // Per expert: the packed down payload [H, M] then its scale grid, each
 // 256-aligned (the loader's grant alignment — the GEMV core wants 16).
 size_t GlmTpViews::expert_pack_bytes(const GlmTextConfig& cfg, int world) {
-  const GlmMoeConfig mc = cfg.moe_config();
+  const MoeConfig mc = cfg.moe_config();
   const size_t H = static_cast<size_t>(cfg.hidden_size);
   const size_t M = static_cast<size_t>(mc.inter / world);
   const size_t per_expert =
@@ -109,14 +109,14 @@ void GlmTpViews::ensure_expert_pack() {
   const size_t bytes = expert_pack_bytes(cfg_, world_);
   DGPP_CUDA_OK(cudaMalloc(&expert_pack_, bytes));
   experts_.assign(static_cast<size_t>(moe_cfg_.n_experts) * 3,
-                  GlmQuantMatrix{});
+                  QuantMatrix{});
   experts_fp4_.assign(static_cast<size_t>(moe_cfg_.n_experts) * 3,
-                      GlmFp4Matrix{});
+                      Fp4Matrix{});
 }
 
 // The NVFP4 column pack: nibble pairs and per-row block scales, both plain
 // strided copies (a 16-block boundary is 8 packed bytes and 1 scale byte).
-GlmFp4Matrix GlmTpViews::pack_fp4_cols(const GlmFp4Matrix& m, int64_t col_start,
+Fp4Matrix GlmTpViews::pack_fp4_cols(const Fp4Matrix& m, int64_t col_start,
                                        int64_t cols, uint8_t* payload,
                                        uint8_t* scales) {
   if (col_start < 0 || cols <= 0 || cols > m.cols || col_start > m.cols - cols)
@@ -130,7 +130,7 @@ GlmFp4Matrix GlmTpViews::pack_fp4_cols(const GlmFp4Matrix& m, int64_t col_start,
   copy2d(m.scales + col_start / kFp4Group, size_t(m.scale_cols()), scales,
          size_t(cols / kFp4Group), size_t(cols / kFp4Group), size_t(m.rows),
          stream_);
-  GlmFp4Matrix v;
+  Fp4Matrix v;
   v.payload = payload;
   v.scales = scales;
   v.global_scale = m.global_scale;
@@ -143,7 +143,7 @@ GlmFp4Matrix GlmTpViews::pack_fp4_cols(const GlmFp4Matrix& m, int64_t col_start,
 // stream. Column starts carry the same 128-alignment contract as row
 // slices: the local scale grid re-anchors at the pack origin, which is
 // exact only when the origin sits on a scale-block boundary.
-GlmQuantMatrix GlmTpViews::pack_quant_cols(const GlmQuantMatrix& m,
+QuantMatrix GlmTpViews::pack_quant_cols(const QuantMatrix& m,
                                            int64_t col_start, int64_t cols,
                                            uint8_t* payload, float* scales) {
   if (col_start < 0 || cols <= 0 || cols > m.cols || col_start > m.cols - cols)
@@ -159,7 +159,7 @@ GlmQuantMatrix GlmTpViews::pack_quant_cols(const GlmQuantMatrix& m,
   copy2d(m.scales + col_start / 128, size_t(sb_full) * 4, scales,
          size_t(sb_s) * 4, size_t(sb_s) * 4, size_t((m.rows + 127) / 128),
          stream_);
-  GlmQuantMatrix v;
+  QuantMatrix v;
   v.payload = payload;
   v.scales = scales;
   v.rows = m.rows;
@@ -291,10 +291,10 @@ GlmLayerBound GlmTpViews::bind(const GlmLayerResident& r, bool dense_mlp) {
                                   r.dsa.o_proj_q.rows, r.dsa.o_proj_q.cols, nullptr);
         DGPP_CUDA_OK(cudaStreamSynchronize(nullptr));
         dsa_.qkv_a = qkv;
-        dsa_.q_a_q = GlmQuantMatrix{};
-        dsa_.kv_a_q = GlmQuantMatrix{};
-        dsa_.q_b_q = GlmQuantMatrix{};
-        dsa_.o_proj_q = GlmQuantMatrix{};
+        dsa_.q_a_q = QuantMatrix{};
+        dsa_.kv_a_q = QuantMatrix{};
+        dsa_.q_b_q = QuantMatrix{};
+        dsa_.o_proj_q = QuantMatrix{};
         q_b_full = qb;
         o_full = ob;
       }

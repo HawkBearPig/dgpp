@@ -21,6 +21,7 @@
 #include "common/cuda_check.hpp"
 #include "common/dtypes.hpp"
 #include "kernels/bf12_gemv.hpp"
+#include "kernels/dflash2.hpp"
 #include "kernels/head_screen.hpp"
 #include "kernels/packq_head.hpp"
 #include "models/quant_matrix.hpp"
@@ -143,14 +144,14 @@ void run_case(const Case& cs, uint64_t seed) {
   uint16_t* d_bf16 = upload(h.bf16);
   uint8_t* d_fp8 = upload(h.fp8);
   float* d_scales = upload(h.scales);
-  dgpp::GlmQuantMatrix q;
+  dgpp::QuantMatrix q;
   q.payload = d_fp8;
   q.scales = d_scales;
   q.rows = n;
   q.cols = k;
   uint8_t* d_planes = upload(h.int8_planes);
   uint16_t* d_iscales = upload(h.int8_scales);
-  dgpp::GlmPackedMatrix pq;
+  dgpp::PackedMatrix pq;
   pq.packed = reinterpret_cast<const uint32_t*>(d_planes);
   pq.scales = d_iscales;
   pq.rows = n;
@@ -392,6 +393,190 @@ void run_case(const Case& cs, uint64_t seed) {
   DGPP_CUDA_OK(cudaFree(d_iscales));
 }
 
+// Draft-like rows for the two form tests: planted peaks (a row of the head
+// itself: a few candidate blocks), noise rows (every block inside the margin,
+// up to the cap), a zero row and a row with a NaN (no candidate at all, so
+// its top-K is the masked row's lowest ids at -inf).
+std::vector<uint16_t> form_rows(const Head& h, int rows, uint64_t seed) {
+  std::mt19937_64 rng(seed);
+  std::normal_distribution<float> nd(0.f, 1.f);
+  std::vector<uint16_t> a(static_cast<size_t>(rows) * h.k);
+  for (int r = 0; r < rows; ++r) {
+    const int kind = r % 4;
+    const size_t tok = rng() % static_cast<uint64_t>(h.n);
+    for (int c = 0; c < h.k; ++c) {
+      float v = nd(rng);
+      if (kind == 0 || kind == 2) v = 50.f * dgpp::bf16_bits_to_float(h.bf16[tok * h.k + c]) + 0.3f * v;
+      if (kind == 3 && (r / 4) % 2 == 0) v = 0.f;
+      a[static_cast<size_t>(r) * h.k + c] = dgpp::float_to_bf16_bits(v);
+    }
+    if (kind == 3 && (r / 4) % 2 == 1) a[static_cast<size_t>(r) * h.k + rng() % static_cast<uint64_t>(h.k)] = 0x7FC0;  // NaN
+  }
+  return a;
+}
+
+template <typename T>
+bool same_bits(const std::vector<T>& a, const std::vector<T>& b) {
+  return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(T)) == 0;
+}
+
+dgpp::Bf12Matrix upload_packed(const std::vector<uint16_t>& w, int n, int k) {
+  const dgpp::Bf12Host host = dgpp::bf12_encode(w.data(), n, k);
+  require(host.ok, "the head did not pack");
+  dgpp::Bf12Matrix m;
+  m.packed = upload(host.packed);
+  m.rows = upload(host.rows);
+  m.esc = upload(host.esc);
+  m.raw = upload(host.raw);
+  m.n = n;
+  m.k = k;
+  return m;
+}
+void free_packed(const dgpp::Bf12Matrix& m) {
+  DGPP_CUDA_OK(cudaFree(const_cast<uint8_t*>(m.packed)));
+  DGPP_CUDA_OK(cudaFree(const_cast<uint32_t*>(m.rows)));
+  DGPP_CUDA_OK(cudaFree(const_cast<uint32_t*>(m.esc)));
+  DGPP_CUDA_OK(cudaFree(const_cast<uint16_t*>(m.raw)));
+}
+
+// The screen's sums on the integer tensor cores are the dp4a launch's: every
+// block maximum and every candidate list bit for bit, at 8, 16, 32 and 64
+// rows, sixteen and thirty-two rows a launch, on a screen built from the bf16
+// rows and one built from the 12-bit companion, and with a partial last block.
+void test_screen_sums() {
+  struct Shape {
+    int n, k;
+    bool from_bf12;
+  };
+  const int cap = 8, max_rows = 64;
+  int cases = 0;
+  for (const Shape sh : {Shape{4096, 2304, false}, Shape{2048, 2048, true}, Shape{1000, 256, false}}) {
+    const Head h = make_head(100 + static_cast<uint64_t>(sh.k), sh.n, sh.k);
+    uint16_t* d_bf16 = upload(h.bf16);
+    void* storage = nullptr;
+    DGPP_CUDA_OK(cudaMalloc(&storage, dgpp::head_screen_bytes(sh.n, sh.k)));
+    const dgpp::HeadScreen s = dgpp::head_screen_carve(storage, sh.n, sh.k);
+    dgpp::Bf12Matrix packed;
+    if (sh.from_bf12) {
+      packed = upload_packed(h.bf16, sh.n, sh.k);
+      require(dgpp::head_screen_bf12_supported(packed), "screen sums: the companion is not a screen source");
+      dgpp::head_screen_build_bf12(s, packed, 77, nullptr);
+    } else {
+      dgpp::head_screen_build_bf16(s, d_bf16, 77, nullptr);
+    }
+    DGPP_CUDA_OK(cudaDeviceSynchronize());
+    void *sa = nullptr, *sb = nullptr;
+    const size_t scratch_bytes = dgpp::head_screen_scratch_bytes(max_rows, sh.k, s.nb, cap);
+    DGPP_CUDA_OK(cudaMalloc(&sa, scratch_bytes));
+    DGPP_CUDA_OK(cudaMalloc(&sb, scratch_bytes));
+    const dgpp::HeadScreenScratch ref = dgpp::head_screen_scratch_carve(sa, max_rows, sh.k, s.nb, cap);
+    const dgpp::HeadScreenScratch got = dgpp::head_screen_scratch_carve(sb, max_rows, sh.k, s.nb, cap);
+    // Sixteen rows a launch needs no wider bound at these widths. Thirty-two do.
+    for (const bool wide : {false, true}) {
+      if (wide && !dgpp::head_screen_opt_in_wide()) {
+        std::printf("[ .. ] screen sums: the device refused the wider shared-memory bound, 32 rows a launch not run\n");
+        continue;
+      }
+      for (const int rows : {8, 16, 32, 64}) {
+        uint16_t* d_act = upload(form_rows(h, rows, 500 + static_cast<uint64_t>(rows)));
+        dgpp::launch_head_screen(s, ref, d_act, static_cast<size_t>(sh.k), rows, dgpp::kHeadScreenDelta, nullptr,
+                                 dgpp::HeadScreenSums::Dp4a);
+        for (const dgpp::HeadScreenSums sums : {wide ? dgpp::HeadScreenSums::Mma32 : dgpp::HeadScreenSums::Mma16, dgpp::HeadScreenSums::Auto}) {
+          DGPP_CUDA_OK(cudaMemset(got.bmax, 0x5A, static_cast<size_t>(rows) * s.nb * 4));
+          DGPP_CUDA_OK(cudaMemset(got.cand, 0x5A, static_cast<size_t>(rows) * cap * 4));
+          dgpp::launch_head_screen(s, got, d_act, static_cast<size_t>(sh.k), rows, dgpp::kHeadScreenDelta, nullptr, sums);
+          DGPP_CUDA_OK(cudaDeviceSynchronize());
+          const std::string where = "n " + std::to_string(sh.n) + " k " + std::to_string(sh.k) + " rows " + std::to_string(rows) +
+                                    (wide ? ", 32 rows a launch" : ", 16 rows a launch") +
+                                    (sums == dgpp::HeadScreenSums::Auto ? " (auto)" : "");
+          require(same_bits(download(ref.bmax, static_cast<size_t>(rows) * s.nb), download(got.bmax, static_cast<size_t>(rows) * s.nb)),
+                  "screen sums: a block maximum differs from the dp4a launch's at " + where);
+          require(same_bits(download(ref.cand, static_cast<size_t>(rows) * cap), download(got.cand, static_cast<size_t>(rows) * cap)),
+                  "screen sums: a candidate list differs from the dp4a launch's at " + where);
+          ++cases;
+        }
+        DGPP_CUDA_OK(cudaFree(d_act));
+      }
+    }
+    if (sh.from_bf12) free_packed(packed);
+    DGPP_CUDA_OK(cudaFree(sa));
+    DGPP_CUDA_OK(cudaFree(sb));
+    DGPP_CUDA_OK(cudaFree(storage));
+    DGPP_CUDA_OK(cudaFree(d_bf16));
+  }
+  std::printf("[ OK ] screen sums: the tensor-core form's block maxima and candidates are the dp4a launch's (%d cases)\n", cases);
+}
+
+// The candidates straight to the top-K are the rescore followed by the
+// draft's top-K of the masked rows: every id and score bit for bit, at 8, 32
+// and 64 rows on the bf16 and the bf12 head, with rows whose top 16 hold a
+// -inf and with a partial last block.
+void test_screen_topk() {
+  const int cap = 8, max_rows = 64, K = dgpp::kHeadScreenTopK;
+  int cases = 0, minus_inf_rows = 0;
+  for (const int shape : {0, 1}) {
+    const int n = shape == 0 ? 4096 : 1000, k = shape == 0 ? 2304 : 256;
+    const Head h = make_head(300 + static_cast<uint64_t>(k), n, k);
+    uint16_t* d_bf16 = upload(h.bf16);
+    const dgpp::Bf12Matrix packed = upload_packed(h.bf16, n, k);
+    void *storage = nullptr, *scratch = nullptr, *topk_ws = nullptr, *lists_ws = nullptr;
+    DGPP_CUDA_OK(cudaMalloc(&storage, dgpp::head_screen_bytes(n, k)));
+    const dgpp::HeadScreen s = dgpp::head_screen_carve(storage, n, k);
+    dgpp::head_screen_build_bf16(s, d_bf16, 78, nullptr);
+    DGPP_CUDA_OK(cudaMalloc(&scratch, dgpp::head_screen_scratch_bytes(max_rows, k, s.nb, cap)));
+    const dgpp::HeadScreenScratch sc = dgpp::head_screen_scratch_carve(scratch, max_rows, k, s.nb, cap);
+    const size_t topk_ws_bytes = dgpp::dflash2_topk_ws_bytes(n, max_rows, K);
+    DGPP_CUDA_OK(cudaMalloc(&topk_ws, topk_ws_bytes));
+    const size_t lists_bytes = dgpp::head_screen_topk_ws_bytes(max_rows, cap);
+    DGPP_CUDA_OK(cudaMalloc(&lists_ws, lists_bytes));
+    float* d_logits = nullptr;
+    DGPP_CUDA_OK(cudaMalloc(&d_logits, static_cast<size_t>(max_rows) * n * 4));
+    int32_t *ids_ref = nullptr, *ids = nullptr;
+    float *sc_ref = nullptr, *scores = nullptr;
+    DGPP_CUDA_OK(cudaMalloc(&ids_ref, static_cast<size_t>(max_rows) * K * 4));
+    DGPP_CUDA_OK(cudaMalloc(&ids, static_cast<size_t>(max_rows) * K * 4));
+    DGPP_CUDA_OK(cudaMalloc(&sc_ref, static_cast<size_t>(max_rows) * K * 4));
+    DGPP_CUDA_OK(cudaMalloc(&scores, static_cast<size_t>(max_rows) * K * 4));
+    for (const int rows : {8, 32, 64}) {
+      uint16_t* d_act = upload(form_rows(h, rows, 900 + static_cast<uint64_t>(rows)));
+      dgpp::launch_head_screen(s, sc, d_act, static_cast<size_t>(k), rows, dgpp::kHeadScreenDelta, nullptr);
+      for (const bool bf12 : {false, true}) {
+        DGPP_CUDA_OK(cudaMemset(ids_ref, 0x11, static_cast<size_t>(rows) * K * 4));
+        DGPP_CUDA_OK(cudaMemset(ids, 0x22, static_cast<size_t>(rows) * K * 4));
+        if (bf12) dgpp::launch_head_rescore_bf12(s, sc, packed, d_act, static_cast<size_t>(k), rows, d_logits, static_cast<size_t>(n), nullptr);
+        else dgpp::launch_head_rescore_bf16(s, sc, d_bf16, d_act, static_cast<size_t>(k), rows, d_logits, static_cast<size_t>(n), nullptr);
+        dgpp::dflash2_topk_f32(d_logits, ids_ref, sc_ref, n, rows, K, nullptr, topk_ws, topk_ws_bytes);
+        const bool took = bf12 ? dgpp::launch_head_rescore_topk_bf12(s, sc, packed, d_act, static_cast<size_t>(k), rows, K, ids,
+                                                                     scores, lists_ws, lists_bytes, nullptr)
+                               : dgpp::launch_head_rescore_topk_bf16(s, sc, d_bf16, d_act, static_cast<size_t>(k), rows, K, ids,
+                                                                     scores, lists_ws, lists_bytes, nullptr);
+        require(took, "screen top-K: the candidate form refused a shape it is built for");
+        DGPP_CUDA_OK(cudaDeviceSynchronize());
+        const std::string where = "n " + std::to_string(n) + " k " + std::to_string(k) + " rows " + std::to_string(rows) +
+                                  (bf12 ? " (bf12 head)" : " (bf16 head)");
+        const std::vector<float> want = download(sc_ref, static_cast<size_t>(rows) * K);
+        require(same_bits(download(ids_ref, static_cast<size_t>(rows) * K), download(ids, static_cast<size_t>(rows) * K)),
+                "screen top-K: an id differs from the rescore and top-K at " + where);
+        require(same_bits(want, download(scores, static_cast<size_t>(rows) * K)),
+                "screen top-K: a score differs from the rescore and top-K at " + where);
+        for (int r = 0; r < rows; ++r) minus_inf_rows += std::isinf(want[static_cast<size_t>(r) * K + K - 1]) ? 1 : 0;
+        ++cases;
+      }
+      DGPP_CUDA_OK(cudaFree(d_act));
+    }
+    require(!dgpp::launch_head_rescore_topk_bf16(s, sc, d_bf16, d_bf16, static_cast<size_t>(k), 8, K + 1, ids, scores, lists_ws,
+                                                 lists_bytes, nullptr),
+            "screen top-K: a K the form is not built for was taken");
+    free_packed(packed);
+    for (void* p : {storage, scratch, topk_ws, lists_ws, static_cast<void*>(d_logits), static_cast<void*>(ids_ref),
+                    static_cast<void*>(ids), static_cast<void*>(sc_ref), static_cast<void*>(scores), static_cast<void*>(d_bf16)})
+      DGPP_CUDA_OK(cudaFree(p));
+  }
+  require(minus_inf_rows > 0, "screen top-K: no row's top 16 held a -inf");
+  std::printf("[ OK ] screen top-K: the candidate form is the rescore and the top-K (%d cases, %d rows with a -inf in their top %d)\n",
+              cases, minus_inf_rows, K);
+}
+
 }  // namespace
 
 int main() {
@@ -409,6 +594,8 @@ int main() {
     run_case({1024, 5120, 4, 8, true}, 6);    // the Qwen3.8-27B width
     run_case({512, 6144, 9, 4, true}, 7);     // the full GLM-5.3 width: 8 rows would stage exactly 48 KB (4-row chunks)
     run_case({512, 7168, 9, 4, true}, 8);     // a wider head (4-row screen chunks)
+    test_screen_sums();
+    test_screen_topk();
     std::printf("[ OK ] head_screen_test\n");
     return 0;
   } catch (const std::exception& e) {

@@ -6,9 +6,9 @@
 // the tensor core takes the codebook level the nibble indexes, exact in
 // bf16 like the offset code; the group's scale is applied per 64-deep
 // step as under the f16-per-128 format. The activation rotation that
-// checkpoint needs is the caller's (models/glm/moe_layer.cpp rotates the
+// checkpoint needs is the caller's (models/moe_layer.cpp rotates the
 // routed rows it feeds these launchers).
-#include "kernels/glm_moe_launch.hpp"
+#include "kernels/moe_launch.hpp"
 #include "models/quant_matrix.hpp"
 
 namespace dgpp {
@@ -32,15 +32,15 @@ constexpr int kPackqMmaFromRows = 128;
 // partial or fma); within the packed model's tolerance of the exact chain.
 // 4 / 5 (2026-09-30, engine.expert_gemm = wide4 / wide4r) = the four-warp
 // forms of 1 / 2 (64 x 32 warp tiles): bitwise, measured level in situ.
-void launch_packq_gemm_bf16(const uint16_t* act, size_t act_stride, const GlmPackedMatrix& w,
+void launch_packq_gemm_bf16(const uint16_t* act, size_t act_stride, const PackedMatrix& w,
                             uint16_t* out, int m, int n, int k, cudaStream_t stream);
-void launch_packq_gemm_f32(const uint16_t* act, size_t act_stride, const GlmPackedMatrix& w,
+void launch_packq_gemm_f32(const uint16_t* act, size_t act_stride, const PackedMatrix& w,
                            float* out, int m, int n, int k, cudaStream_t stream);
 // The same with the kernel pinned (the bench and the tests; the entries
 // above keep their signatures for the callers that take them by pointer).
-void launch_packq_gemm_bf16_variant(const uint16_t* act, size_t act_stride, const GlmPackedMatrix& w,
+void launch_packq_gemm_bf16_variant(const uint16_t* act, size_t act_stride, const PackedMatrix& w,
                                     uint16_t* out, int m, int n, int k, cudaStream_t stream, int variant);
-void launch_packq_gemm_f32_variant(const uint16_t* act, size_t act_stride, const GlmPackedMatrix& w,
+void launch_packq_gemm_f32_variant(const uint16_t* act, size_t act_stride, const PackedMatrix& w,
                                    float* out, int m, int n, int k, cudaStream_t stream, int variant);
 
 // Device-resident expert segments, including empty/ragged segments.

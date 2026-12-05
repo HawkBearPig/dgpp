@@ -43,15 +43,16 @@ void sink_attn_partial(int qk_dim, const uint16_t* q, int64_t q_stride, const ui
                        const uint16_t* v_cache, const int32_t* req_ids, const int64_t* pos, int rows,
                        int n_split, int local_heads, int kv_heads, int block_tokens, const int32_t* block_tables,
                        int blocks_per_request, int window, float scale, const float* sink, float* m_ws,
-                       float* l_ws, float* c_ws, cudaStream_t stream, const float* k_scale, const float* v_scale) {
+                       float* l_ws, float* c_ws, cudaStream_t stream, const float* k_scale, const float* v_scale,
+                       bool fp8_direct) {
   if (qk_dim == 192)
     sink_attn::attn_partial<192>(q, q_stride, k_cache, v_cache, req_ids, pos, rows, n_split, local_heads, kv_heads,
                                  block_tokens, block_tables, blocks_per_request, window, scale, sink, m_ws, l_ws, c_ws,
-                                 stream, k_scale, v_scale);
+                                 stream, k_scale, v_scale, fp8_direct);
   else if (qk_dim == 128)
     sink_attn::attn_partial<128>(q, q_stride, k_cache, v_cache, req_ids, pos, rows, n_split, local_heads, kv_heads,
                                  block_tokens, block_tables, blocks_per_request, window, scale, sink, m_ws, l_ws, c_ws,
-                                 stream, k_scale, v_scale);
+                                 stream, k_scale, v_scale, fp8_direct);
   else
     refuse_dim(qk_dim);
 }

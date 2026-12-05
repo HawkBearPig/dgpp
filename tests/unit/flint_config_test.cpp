@@ -64,7 +64,7 @@ DGPP_TEST(flint_config_parses_the_release) {
   require(c.expert_fp4(12, 1) && !c.expert_fp4(12, 0) && !c.expert_fp4(12, 2), "layer 12's up alone is nvfp4");
   require(c.expert_fp4(37, 0) && c.expert_fp4(37, 1) && !c.expert_fp4(37, 2), "layer 37's down alone is fp8");
   require(c.expert_fp4_mask[0] == 0 && c.expert_fp4_mask[1] == 0, "the dense layers carry no mask");
-  const dgpp::GlmMoeConfig m = c.moe_config(128);
+  const dgpp::MoeConfig m = c.moe_config(128);
   require(m.inter == 128 && m.n_experts == 256 && m.top_k == 6 && m.n_shared_experts == 0, "moe_config");
   require(m.routed_scaling_factor == 1.0f && m.norm_topk_prob, "moe_config router");
   require(m.router_mode == dgpp::MoeRouterMode::SigmoidBias && m.swiglu_limit > 1e30f, "moe_config mode");

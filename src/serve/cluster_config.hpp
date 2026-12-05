@@ -51,6 +51,9 @@ struct ClusterConfig {
     // Opt in to the separate Heretic research tools. Ordinary serving does
     // not allocate capture/adapter buffers or change its execution path.
     bool heretic_research = false;
+    bool runtime_adapters = false;
+    bool runtime_adapter_verify_weights = false;
+    std::string runtime_adapter_path;
     int max_concurrency = 8;
     int64_t kv_capacity = 8192;
     // The cache format: GLM-5.3's latent cache bf16 | fp8 | fp4; MiMo's
@@ -156,6 +159,9 @@ struct ClusterConfig {
     //     written in bf16 and its per-expert partials summed from bf16
     //     (half the bytes a chunk writes and reads back; the reference
     //     stack's form). Default: fp32 partials in the ordered chain.
+    //     DeepSeek-V4.1 under prefill_activations native takes the same
+    //     form on its block-scaled expert chain, the shared expert's rows
+    //     included (the release's projections return bf16).
     //   prefill_fold_scales: the wide packed expert GEMM with each
     //     group's scale folded into the bf16 weight values and one fp32
     //     accumulator across K (Marlin's form; no per-group fma).
@@ -179,7 +185,11 @@ struct ClusterConfig {
     //     the products on the block-scaled fp4 tensor cores, and its
     //     channel-FP8 projections and late MLPs from per-token e4m3 rows on
     //     the e4m3 tensor cores; the FP8 release's blockwise product; decode
-    //     rows keep bf16 activations).
+    //     rows keep bf16 activations. DeepSeek-V4.1's release: the input of
+    //     every fp8 and fp4 multiply quantized to fp8 e4m3 with an e8m0
+    //     scale per 32 values as its inference/model.py linear() does, and
+    //     the SwiGLU product weighted by its route before the down
+    //     projection; an EXL3 pack is refused).
     //   prefill_attention: "bf16" (the default: the attention products in
     //     bf16 — on an fp8 K/V pool the codes widened exactly) or "fp8"
     //     (2026-10-16, the Qwen3.5 family on engine.kv_dtype fp8: the
@@ -193,9 +203,17 @@ struct ClusterConfig {
     bool prefill_fp8_gemm = false;
     bool prefill_fp8_per_tensor = false;
     std::string prefill_activations = "bf16";
-    // MiniMax: the activation recipe on every target row, including decode.
-    // Independent of kv_dtype, so both precision controls can be measured.
+    // MiniMax and Inkling 2: the activation recipe on every target row,
+    // including decode ("native" is the checkpoint's own expert input
+    // recipe). Independent of kv_dtype, so both precision controls can be
+    // measured.
     std::string activations = "bf16";
+    // Inkling 2: loop guidance (models/inkling2/config.hpp). The layers after
+    // the core run a second time on the first pass's states and a request's
+    // logits move away from that readout's by its strength.
+    // loop_guidance_strength is the strength of a request that names none.
+    bool loop_guidance = false;
+    double loop_guidance_strength = 0.0;
     std::string prefill_attention = "bf16";
     // Flash-Next QSA decode arithmetic over its fp8 pool. Independent of
     // prefill_attention so either phase can retain bf16 compute.
@@ -326,7 +344,13 @@ struct ClusterConfig {
     double mtp_schedule_lambda = 0.0;
     int mtp_schedule_min_depth = 1;
     int mtp_schedule_options = 0;  // at most this many scheduled depths (0: as many as the graph-variant budget holds)
+    int mtp_schedule_max_live = 0;  // past this many live requests a step verifies and drafts the minimum depth only (0: no limit)
     bool mtp_schedule_adapt = true;  // lambda follows the modeled throughput, floored at mtp_schedule_lambda
+    // A batched pass verifies each request's own depth, where it otherwise
+    // takes one depth for the batch. Block drafters scheduled from depth 0,
+    // in a family whose pass may hold different rows a request.
+    bool mtp_schedule_per_request = false;
+    bool mtp_schedule_best_option = false;
     // A sampled request's acceptance per position as a fraction of the
     // confidence head's, when its drafts are the draft's argmax
     // (mtp_draft greedy); 0: sampled requests verify the whole block.
@@ -371,8 +395,11 @@ struct ClusterConfig {
     std::optional<float> frequency_penalty;
     std::optional<float> presence_penalty;
     double prefix_cache_gib = 1.5;
+    // What the memory plan check keeps free beyond the plan on each node.
+    double memory_headroom_gib = 0.0;
     int prefix_min_tokens = 1024;       // no prefix snapshot below this position (0: every cut)
     bool prefix_head_snapshots = true;  // a cold prompt also keeps its first structural cut (the system prompt's end)
+    bool prefix_partial_hits = true;    // a prompt opens on the tokens it shares with a deeper entry
     // prompt_cache_key pins protect their entries while the pinned entries
     // hold at most this share of the arena's slots and the NVMe slab's
     // pages; past it a pin protects nothing (100: always).
@@ -382,6 +409,8 @@ struct ClusterConfig {
     int prefill_budget_tokens = -1;  // automatic: 256 tokens, adjusted to engine geometry
     std::string model_alias = "";  // the served model name: listed, reported and required of requests (empty: the model id)
     int prefill_idle_budget_tokens = 0;  // auto busy: up to 4096 for grouped prefill; explicit busy: same budget
+    int prefill_chunk_tokens = 0;        // the most prompt tokens one forward takes; 0: the family's own
+    bool decode_attention_runs = true;   // a request's decode rows walk its keys together (the families with that form)
     int decode_gap_target_ms = sched::kDefaultDecodeGapTargetMs;
     int first_token_target_ms = sched::kDefaultFirstTokenTargetMs;
     sched::PrefillLatencyTuning prefill_latency;

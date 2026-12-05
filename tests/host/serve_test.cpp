@@ -26,6 +26,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <optional>
+#include <random>
 #include <poll.h>
 #include <stdexcept>
 #include <string>
@@ -38,6 +39,7 @@
 #include <vector>
 
 #include "../common/utf8.hpp"
+#include "common/base64.hpp"
 #include "common/log.hpp"
 #include "common/test.hpp"
 #include "sched/scheduler.hpp"
@@ -87,8 +89,13 @@ int32_t fake_token(size_t prompt_len, int index) {
 bool fake_eos_second(size_t prompt_len) { return prompt_len % 4 == 3; }
 bool fake_eos_prefill(size_t prompt_len) { return prompt_len % 4 == 2; }
 
+// A test switches the fake engine's loop guidance on before it builds a rig
+// (the service reads the capability once, at construction).
+std::atomic<bool> g_fake_loop_guidance{false};
+
 class FakeEngine : public SchedulerEngine {
  public:
+  bool supports_loop_guidance() const override { return g_fake_loop_guidance; }
   std::atomic<bool> report_decode_batch{false};
   DecodeBatchStats decode_batch_stats() const override {
     if (!report_decode_batch) return {};
@@ -556,6 +563,13 @@ class FakeFrontend : public ModelFrontend {
     if (!with_markers_) return m;
     m.think_open = {kThinkOpen, "<think>"};
     m.think_close = {kThinkClose, "</think>"};
+    if (json_call_format) {
+      // The JSON call format: the two call tokens around one JSON object.
+      m.tool_call_open = {kToolOpen, "<tool_call>"};
+      m.tool_call_close = {kToolClose, "</tool_call>"};
+      m.json_calls = true;
+      return m;
+    }
     if (with_dsml_) {
       m.dsml = {kDsml, "｜DSML｜"};
       m.dsml_dialect = dsml_dialect_;
@@ -575,9 +589,20 @@ class FakeFrontend : public ModelFrontend {
   }
   // The prefix cache's boundary token (M7): the byte '|' plays the role
   // marker — a prompt "ab|cd|ef" has boundaries at 2 and 5.
+  // A template without a generation prompt (Inkling 2): '|' is the user's
+  // marker and '^' the one the model opens its own turn with. The service
+  // reads both declarations when it is built, so a test sets the switch
+  // before it builds its rig.
+  static inline std::atomic<bool> model_opens_turn{false};
+  // A family whose call is one JSON object between the two call tokens
+  // (Amazon Ergo). The service reads the markers when it is built, so a test
+  // sets the switch before it builds its rig.
+  static inline std::atomic<bool> json_call_format{false};
   std::vector<int64_t> boundary_token_ids() const override {
+    if (model_opens_turn) return {static_cast<int64_t>('|'), static_cast<int64_t>('^')};
     return {static_cast<int64_t>('|')};
   }
+  int64_t self_opened_turn_marker() const override { return model_opens_turn ? static_cast<int64_t>('^') : -1; }
 
  private:
   bool with_markers_;
@@ -2373,6 +2398,133 @@ DGPP_TEST(serve_sampling_validationNamesTheField) {
           "only the valid top_p zero request reached the engine, as a singleton nucleus");
 }
 
+DGPP_TEST(serve_loopGuidance_strengthIsARequestFieldOfAGuidedDeployment) {
+  // GIVEN an engine without loop guidance,
+  {
+    ServiceRig rig(/*queue_limit=*/8, dgpp::sample::greedy_params(), /*can_sample=*/true);
+    Client models(rig.port());
+    models.send_all("GET /v1/models HTTP/1.1\r\nHost: t\r\n\r\n");
+    require(models.read_available(800).find("loop_guidance_strength") == std::string::npos,
+            "a deployment without loop guidance advertises no strength");
+    // THEN a request that asks for it is refused by capability,
+    const std::string refused = post_chat(rig, chat_body("abcd", 2, ",\"loop_guidance_strength\":0.3"));
+    require(refused.find("400 ") != std::string::npos &&
+                refused.find("\"code\":\"loop_guidance_unsupported\"") != std::string::npos &&
+                refused.find("\"param\":\"loop_guidance_strength\"") != std::string::npos,
+            "guidance refused by capability: " + refused.substr(0, 300));
+    // a strength of zero is the model's own output and is served,
+    const std::string zero = post_chat(rig, chat_body("abcd", 2, ",\"loop_guidance_strength\":0"), "usage");
+    require(zero.find("\"object\":\"chat.completion\"") != std::string::npos, "strength 0 is served");
+    // and a field-less request leaves the strength to the deployment.
+    const std::string plain = post_chat(rig, chat_body("abcd", 2), "usage");
+    require(plain.find("\"object\":\"chat.completion\"") != std::string::npos, "the field-less request is served");
+    const auto armed = rig.engine.armed();
+    require(armed.size() == 2 && armed[0].params.loop_guidance == 0.0f && armed[1].params.loop_guidance < 0.0f,
+            "an explicit zero and an unset strength reach the engine as such");
+  }
+  // GIVEN an engine with loop guidance and a deployment strength of 0.25,
+  g_fake_loop_guidance = true;
+  struct Reset {
+    ~Reset() { g_fake_loop_guidance = false; }
+  } reset;
+  dgpp::sample::Params defaults = dgpp::sample::greedy_params();
+  defaults.loop_guidance = 0.25f;
+  ServiceRig rig(/*queue_limit=*/8, defaults, /*can_sample=*/true);
+  Client models(rig.port());
+  models.send_all("GET /v1/models HTTP/1.1\r\nHost: t\r\n\r\n");
+  const std::string ml = models.read_available(800);
+  require(ml.find("\"loop_guidance_strength\":0.25") != std::string::npos,
+          "the deployment's strength is advertised: " + ml.substr(0, 400));
+  // THEN a field-less request inherits it, a request's own value replaces
+  // it, and zero switches guidance off for that request.
+  for (const char* extra : {"", ",\"loop_guidance_strength\":0.5", ",\"loop_guidance_strength\":0"}) {
+    const std::string ok = post_chat(rig, chat_body("abcd", 2, extra), "usage");
+    require(ok.find("\"object\":\"chat.completion\"") != std::string::npos, std::string("served: ") + extra);
+  }
+  const auto armed = rig.engine.armed();
+  require(armed.size() == 3 && armed[0].params.loop_guidance == 0.25f && armed[1].params.loop_guidance == 0.5f &&
+              armed[2].params.loop_guidance == 0.0f,
+          "the deployment's strength, a request's own and zero reach the engine");
+  // The range is the field's own.
+  for (const char* extra : {",\"loop_guidance_strength\":2.5", ",\"loop_guidance_strength\":-0.1",
+                            ",\"loop_guidance_strength\":\"high\""}) {
+    const std::string resp = post_chat(rig, chat_body("abcd", 2, extra));
+    require(resp.find("400 ") != std::string::npos &&
+                resp.find("\"param\":\"loop_guidance_strength\"") != std::string::npos,
+            std::string("expected a 400 naming loop_guidance_strength: ") + resp.substr(0, 300));
+  }
+}
+
+DGPP_TEST(serve_fuzz_loopGuidanceStrengthNeverBreaksARequest) {
+  // Random values in the request's loop_guidance_strength, beside random
+  // valid sampling fields: a finite number in [0, 2] reaches the engine as
+  // sent, an absent or null field as the deployment's strength, and every
+  // other value is a 400 that names the field. The server answers every one.
+  g_fake_loop_guidance = true;
+  struct Reset {
+    ~Reset() { g_fake_loop_guidance = false; }
+  } reset;
+  dgpp::sample::Params defaults = dgpp::sample::greedy_params();
+  defaults.loop_guidance = 0.25f;
+  ServiceRig rig(/*queue_limit=*/8, defaults, /*can_sample=*/true);
+  std::mt19937_64 rng(20261125);
+  struct Case {
+    std::string json;  // the field's value as written; empty: no field
+    bool ok;
+    float want;        // the strength the engine must see
+  };
+  const std::vector<Case> fixed = {
+      {"", true, 0.25f},          {"null", true, 0.25f},     {"0", true, 0.0f},        {"-0.0", true, 0.0f},
+      {"2", true, 2.0f},          {"2.0", true, 2.0f},       {"1e-9", true, 1e-9f},    {"0.30000000000000004", true, 0.3f},
+      {"2.0000001", false, 0.0f}, {"-1e-9", false, 0.0f},    {"-1", false, 0.0f},      {"1e300", false, 0.0f},
+      {"\"0.3\"", false, 0.0f},   {"true", false, 0.0f},     {"false", false, 0.0f},   {"[0.3]", false, 0.0f},
+      {"{\"s\":0.3}", false, 0.0f}, {"\"\"", false, 0.0f},   {"[]", false, 0.0f},      {"{}", false, 0.0f},
+  };
+  int accepted = 0, refused = 0;
+  for (int i = 0; i < 240; ++i) {
+    Case c;
+    if (i < static_cast<int>(fixed.size())) {
+      c = fixed[static_cast<size_t>(i)];
+    } else {
+      // A random number around the range's edges and inside it.
+      const double u = static_cast<double>(rng() >> 11) / 9007199254740992.0;
+      const double value = (rng() & 1) ? u * 2.0 : (u - 0.5) * 8.0;
+      char text[64];
+      std::snprintf(text, sizeof text, "%.17g", value);
+      c.json = text;
+      c.ok = value >= 0.0 && value <= 2.0;
+      c.want = static_cast<float>(value);
+    }
+    std::string extra;
+    if (!c.json.empty()) extra += ",\"loop_guidance_strength\":" + c.json;
+    // Valid fields beside it, in a random subset.
+    const uint64_t pick = rng();
+    if (pick & 1) extra += ",\"temperature\":0.7,\"seed\":" + std::to_string(rng() % 100000);
+    if (pick & 2) extra += ",\"top_k\":40";
+    if (pick & 4) extra += ",\"repetition_penalty\":1.1";
+    if (pick & 8) extra += ",\"presence_penalty\":0.5";
+    const size_t before = rig.engine.armed().size();
+    const std::string resp = post_chat(rig, chat_body("abcd", 2, extra), c.ok ? "usage" : "\"param\"");
+    if (c.ok) {
+      require(resp.find("\"object\":\"chat.completion\"") != std::string::npos,
+              "fuzz: a valid strength was not served: " + c.json + " -> " + resp.substr(0, 200));
+      const auto armed = rig.engine.armed();
+      require(armed.size() == before + 1 && armed.back().params.loop_guidance == c.want,
+              "fuzz: the engine did not see the strength " + c.json);
+      ++accepted;
+    } else {
+      require(resp.find("400 ") != std::string::npos &&
+                  resp.find("\"param\":\"loop_guidance_strength\"") != std::string::npos,
+              "fuzz: expected a 400 naming loop_guidance_strength for " + c.json + ": " + resp.substr(0, 200));
+      require(rig.engine.armed().size() == before, "fuzz: a refused strength reached the engine: " + c.json);
+      ++refused;
+    }
+  }
+  require(accepted > 60 && refused > 60, "fuzz: both verdicts were exercised");
+  const std::string after = post_chat(rig, chat_body("abcd", 2), "usage");
+  require(after.find("\"object\":\"chat.completion\"") != std::string::npos, "after the fuzz a completion still answers");
+}
+
 DGPP_TEST(serve_sampling_greedyEngineCollapsesDefaultsLoudly) {
   // GIVEN the checkpoint's stochastic defaults but an engine that cannot
   // sample (today's graph engine),
@@ -3348,6 +3500,67 @@ DGPP_TEST(serve_toolChoice_armsTheGrammarNotThePrompt) {
   }
 }
 
+DGPP_TEST(serve_toolChoice_jsonCallFormatArmsTheGrammar) {
+  // A family whose call is one JSON object between two tokens has the same
+  // guarantees: required and named choices, strict tools and a response
+  // format beside tools ride the request as a grammar, and every argument
+  // keeps its schema, which is all that types a JSON call body.
+  using Mode = dgpp::text::GrammarSpec::Mode;
+  struct Format {
+    Format() { FakeFrontend::json_call_format = true; }
+    ~Format() { FakeFrontend::json_call_format = false; }
+  } format;
+  ServiceRig rig(/*queue_limit=*/8, model_defaults(), /*can_sample=*/true, std::nullopt, /*with_markers=*/true);
+  {
+    Client models(rig.port());
+    models.send_all("GET /v1/models HTTP/1.1\r\nHost: t\r\n\r\n");
+    const std::string body = models.read_available(800);
+    require(body.find("\"tools\":{\"available\":true,\"constrained\":true}") != std::string::npos &&
+                body.find("\"response_format\":{\"json_object\":true,\"json_schema\":true}") != std::string::npos,
+            "models advertise constrained decoding for the JSON call format: " + body);
+  }
+  const auto tools = [](const char* strict) {
+    return std::string(",\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",") + strict +
+           "\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"},\"days\":{\"type\":"
+           "\"integer\"}},\"required\":[\"city\",\"days\"],\"additionalProperties\":false}}},{\"type\":\"function\","
+           "\"function\":{\"name\":\"get_time\"}}]";
+  };
+  rig.engine.script(5, script_of(rig, "Think</think><tool_call>{\"name\":\"get_weather\",\"arguments\":"
+                                      "{\"city\":\"Rome\",\"days\":2}}</tool_call>"));
+  const std::string required = post_until_usage(rig, chat_body("abcd", 96, tools("") + ",\"tool_choice\":\"required\""));
+  require(required.find("\"reasoning_content\":\"Think\"") != std::string::npos &&
+              required.find("\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\": \\\"Rome\\\", \\\"days\\\": 2}\"") !=
+                  std::string::npos &&
+              required.find("\"finish_reason\":\"tool_calls\"") != std::string::npos,
+          "required is served and the JSON call is parsed: " + required);
+  const std::string named = post_until_usage(
+      rig, chat_body("abcd", 96, tools("") + ",\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"get_time\"}}"));
+  const std::string strict = post_until_usage(rig, chat_body("abcd", 96, tools("\"strict\":true,")));
+  const std::string either = post_until_usage(
+      rig, chat_body("abcd", 96, tools("") + ",\"response_format\":{\"type\":\"json_object\"}"));
+  for (const std::string* response : {&named, &strict, &either})
+    require(response->find("\"error\"") == std::string::npos, "the request is served: " + *response);
+  const std::vector<dgpp::text::GrammarSpec> g = rig.engine.grammars();
+  require(g.size() == 4, "four requests armed a grammar, got " + std::to_string(g.size()));
+  require(g[0].mode == Mode::kRequired && g[1].mode == Mode::kNamed && g[1].named == "get_time" &&
+              g[2].mode == Mode::kAuto && g[2].tools[0].strict && g[3].mode == Mode::kJsonOrTools,
+          "required, named, strict under auto, and a response format beside tools");
+  for (const dgpp::text::GrammarSpec& spec : g) {
+    require(spec.tools.size() == 2 && spec.tools[0].args.size() == 2, "the tools ride with their arguments");
+    for (const dgpp::text::GrammarArg& arg : spec.tools[0].args)
+      require(arg.schema.find("\"$ref\"") != std::string::npos, "argument '" + arg.key + "' keeps its schema");
+    require(spec.tools[0].required_keys == std::vector<std::string>({"city", "days"}), "the required keys");
+  }
+  // A strict tool outside the enforceable subset is refused at the request.
+  const std::string outside = post_chat(
+      rig,
+      chat_body("abcd", 96,
+                ",\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"f\",\"strict\":true,\"parameters\":"
+                "{\"type\":\"object\",\"properties\":{\"x\":{\"oneOf\":[{\"type\":\"string\"}]}}}}}]"),
+      "\"error\"", 5000);
+  require(outside.find("\"code\":\"unsupported_schema\"") != std::string::npos, "a strict schema outside the subset: " + outside);
+}
+
 DGPP_TEST(serve_reasoning_foldKnobAndUnterminatedCallAtTheCap) {
   // The fold knob: reasoning rides as content with the model's own
   // </think>, no reasoning_content field.
@@ -4267,6 +4480,75 @@ DGPP_TEST(serve_prefixCache_boundariesAttachOptOutAndMetrics) {
               met.find("\"ttft_hit_count\":1") != std::string::npos &&
               met.find("\"ttft_miss_count\":2") != std::string::npos,
           "metrics: " + met);
+}
+
+// A template that writes no generation prompt: the model opens its turn
+// with its own marker ('^' here), so a prompt has no marker at its end. The
+// cuts then stand one token before every change of speaker and at the last
+// token of a prompt the model answers. The fake arena aligns at 4.
+DGPP_TEST(serve_prefixCache_cutsAtTurnEndsWhenTheModelOpensItsTurn) {
+  struct Switch {
+    Switch() { FakeFrontend::model_opens_turn = true; }
+    ~Switch() { FakeFrontend::model_opens_turn = false; }
+  } on;
+  ServiceRig rig(/*queue_limit=*/8, dgpp::sample::greedy_params(),
+                 /*can_sample=*/false, std::nullopt, /*with_markers=*/false,
+                 /*reasoning_in_content=*/false, dgpp::sched::AdmissionPolicy{},
+                 /*prefix_slots=*/8);
+  const auto post = [&](const std::string& content) {
+    const std::string body = chat_body(content, 3);
+    Client c(rig.port());
+    c.send_all("POST /v1/chat/completions HTTP/1.1\r\nHost: t\r\n"
+               "Content-Type: application/json\r\nContent-Length: " +
+               std::to_string(body.size()) + "\r\n\r\n" + body);
+    const std::string resp = c.read_until("usage", 5000) + c.read_available(300);
+    require(resp.find("200 OK") != std::string::npos, "the request answers: " + resp.substr(0, 160));
+    return resp;
+  };
+  const auto ops_since = [&](size_t from) {
+    const std::vector<std::string> ops = rig.engine.prefix_ops();
+    std::string joined;
+    for (size_t i = from; i < ops.size(); ++i) joined += ops[i] + " ";
+    return joined;
+  };
+  const auto has = [](const std::string& joined, const std::string& op) { return joined.find(op) != std::string::npos; };
+
+  // A prompt of nine tokens with no marker past its first: its end, position
+  // 8, is the cut. The first request stores the state there and an
+  // identical one attaches to it.
+  size_t mark = 0;
+  const std::string first = post("|abcdefgh");
+  std::string ops = ops_since(mark);
+  require(has(ops, "N:0:8 ") && !has(ops, "X:"), "a snapshot at the prompt's last token: " + ops);
+  mark = rig.engine.prefix_ops().size();
+  const std::string again = post("|abcdefgh");
+  ops = ops_since(mark);
+  require(has(ops, "X:0:8 "), "the repeated prompt attaches at its last token: " + ops);
+  require(again.find("\"cached_tokens\":8") != std::string::npos, "the usage reports the attach: " + again.substr(0, 600));
+
+  // The next turn: the same nine tokens, the model's answer under its own
+  // marker at 9, the user's marker at 12. Both changes of speaker cut one
+  // token earlier (8 and 11, the latter's aligned image is 8), and the
+  // prompt's end cuts at 16. The turn attaches at 8 and stores 16.
+  mark = rig.engine.prefix_ops().size();
+  post("|abcdefgh^xy|pqrs");
+  ops = ops_since(mark);
+  require(has(ops, "X:0:8 ") && has(ops, "N:0:16 "), "the next turn attaches at the turn's end and stores its own: " + ops);
+
+  // A marker that continues the same speaker cuts at itself: '|' at 4
+  // after '|' at 0. The deepest cut is still the prompt's end, 12.
+  mark = rig.engine.prefix_ops().size();
+  post("|xyz|uvwxyzab");
+  ops = ops_since(mark);
+  require(has(ops, "N:0:12 "), "the end of a prompt with two parts of one speaker: " + ops);
+
+  // A prompt that ends inside the model's own block is continued, not
+  // answered: no cut at its end. The change of speaker at 8 cuts at 7,
+  // whose aligned image is 4.
+  mark = rig.engine.prefix_ops().size();
+  post("|mnopqrs^tuvw");
+  ops = ops_since(mark);
+  require(has(ops, "N:0:4 ") && !has(ops, "N:0:12 "), "a prompt the model continues takes no cut at its end: " + ops);
 }
 
 DGPP_TEST(serve_throughputLog_reports_unfinished_prefill_work) {
@@ -5226,6 +5508,368 @@ DGPP_TEST(serve_timings_decodeRatesHandlePrefillOnlyAndSpeculativeChoices) {
       }
     }
   }
+}
+
+std::string post_responses(ServiceRig& rig, const std::string& body) {
+  Client client(rig.port());
+  client.send_all(
+      "POST /v1/responses HTTP/1.1\r\nHost: t\r\nContent-Type: application/json\r\n"
+      "Content-Length: " +
+      std::to_string(body.size()) + "\r\n\r\n" + body);
+  return client.read_response(5000);
+}
+
+// The parsed values borrow the raw HTTP response.
+std::vector<dgpp::minijson::Value> response_events(const std::string& raw) {
+  std::vector<dgpp::minijson::Value> events;
+  size_t pos = 0;
+  while ((pos = raw.find("event: ", pos)) != std::string::npos) {
+    const size_t end = raw.find('\n', pos);
+    const auto type = raw.substr(pos + 7, end - pos - 7);
+    require(raw.compare(end, 7, "\ndata: ") == 0, "missing SSE data");
+    pos = end + 7;
+    const size_t next = raw.find("\n\n", pos);
+    auto event = dgpp::minijson::parse_document(std::string_view(raw).substr(pos, next - pos)).root;
+    require(event.at("type").as_string() == type &&
+                event.at("sequence_number").as_int() == static_cast<int64_t>(events.size()),
+            "SSE name and sequence match the payload");
+    events.push_back(std::move(event));
+    pos = next + 2;
+  }
+  require(!events.empty(), "expected Responses events: " + raw.substr(0, 300));
+  return events;
+}
+
+DGPP_TEST(serve_responses_partial_output_and_wire_schema) {
+  for (bool fail : {false, true}) {
+    ServiceRig rig(8, dgpp::sample::greedy_params(), true, std::nullopt, true);
+    rig.engine.script(6, script_of(rig, "</think>Hello world."));
+    if (fail) rig.engine.fail_at_step(3);
+    const auto raw = post_responses(
+        rig,
+        R"({"stream":true,"model":"glm-5.3-flash-fp8","input":"Hello","max_output_tokens":4})");
+    const auto events = response_events(raw);
+    const auto& created = events.front().at("response");
+    require(created.at("parallel_tool_calls").as_bool() && created.at("tools").items().empty() &&
+                created.at("tool_choice").as_string() == "auto",
+            "creation includes the effective settings");
+    const auto& terminal = events.back().at("response");
+    require(terminal.at("status").as_string() == (fail ? "failed" : "incomplete"),
+            "terminal status");
+    if (fail) {
+      require(terminal.at("error").at("code").as_string() == "server_error",
+              "standard failure code");
+    } else {
+      require(
+          terminal.at("usage").at("input_tokens_details").at("cache_write_tokens").as_int(-1) == 0,
+          "disabled prefix pool has zero cache writes");
+    }
+    std::string deltas;
+    for (const auto& e : events) {
+      const auto type = e.at("type").as_string();
+      if (type == "response.output_text.delta") deltas += e.at("delta").as_string();
+      if (type == "response.output_text.delta" || type == "response.output_text.done")
+        require(e.at("logprobs").is_array(), "text events carry logprobs");
+    }
+    const auto& item = terminal.at("output").items().at(0);
+    require(!deltas.empty() && item.at("status").as_string() == "incomplete" &&
+                item.at("content").items().at(0).at("text").as_string() == deltas &&
+                json_of(events[events.size() - 2].at("item")) == json_of(item),
+            "interrupted item retains exactly the committed text");
+  }
+}
+
+DGPP_TEST(serve_responses_reasoning_replay_and_cache_policy) {
+  ServiceRig rig(8, dgpp::sample::greedy_params(), true, std::nullopt, true, false, {}, 4);
+  const std::string prefix = R"({"model":"glm-5.3-flash-fp8","stream":true,"input":"ab|cd|ef")";
+  const std::string options = R"(,"max_output_tokens":32})";
+  rig.engine.script(9, script_of(rig, "private</think>answer"));
+  const auto raw = post_responses(rig, prefix + R"(,"include":["reasoning.encrypted_content"])" + options);
+  const auto events = response_events(raw);
+  const auto& response = events.back().at("response");
+  const auto& item = response.at("output").items().at(0);
+  require(
+      raw.find("private") == std::string::npos &&
+          raw.find("reasoning_summary") == std::string::npos &&
+          item.at("summary").items().empty() &&
+          item.at("encrypted_content").as_string() == "dgpp-r1:" + dgpp::encode_base64("private"),
+      "reasoning is available only in the replay envelope");
+  const auto replay = post_responses(
+      rig,
+      R"({"model":"glm-5.3-flash-fp8","stream":true,"input":[)" + json_of(item) +
+          R"(,{"role":"assistant","content":[{"type":"input_text","text":"answer"}]},{"role":"user","content":"again"}]})");
+  require(replay.find("response.completed") != std::string::npos ||
+              replay.find("response.incomplete") != std::string::npos,
+          "assistant input parts and the reasoning envelope replay together");
+  require(rig.frontend.last_globals().find(R"("reasoning_content":"private")") != std::string::npos,
+          "the next turn recovers the hidden reasoning");
+  require(response.at("usage").at("input_tokens_details").at("cache_write_tokens").as_int() > 0,
+          "cold cache reports published input tokens");
+  for (const char* selection : {"", R"(,"include":[])"}) {
+    const auto plain = post_responses(rig, prefix + selection + options);
+    const auto plain_events = response_events(plain);
+    const auto& outputs = plain_events.back().at("response").at("output").items();
+    require(outputs.at(0).at("type").as_string() == "reasoning" &&
+                plain.find("encrypted_content") == std::string::npos &&
+                plain.find("private") == std::string::npos,
+            "reasoning replay is opt-in");
+  }
+  for (const char* field :
+       {R"(,"prompt_cache_options":{"mode":"explicit"})", R"(,"reasoning":{"summary":"auto"})",
+        R"(,"include":["message.output_text.logprobs"])", R"(,"top_logprobs":3)",
+        R"(,"include":"reasoning.encrypted_content")"}) {
+    const auto rejected = post_responses(rig, prefix + field + options);
+    require(rejected.starts_with("HTTP/1.1 400"),
+            "unsupported request controls fail before streaming");
+  }
+  const auto malformed =
+      prefix + ",\"instructions\":\"" + std::string(1, char(0xff)) + "\"" + options;
+  require(post_responses(rig, malformed).starts_with("HTTP/1.1 400"),
+          "reject invalid UTF-8 before SSE");
+  const auto bad_checkpoint = post_responses(
+      rig,
+      R"({"model":"glm-5.3-flash-fp8","stream":true,"input":[{"type":"compaction","encrypted_content":"dgpp-c1:/w=="}]})");
+  require(bad_checkpoint.starts_with("HTTP/1.1 400"), "replayed text must also be UTF-8");
+  const auto uncached = post_responses(rig, prefix + R"(,"prefix_cache":false)" + options);
+  const auto last = response_events(uncached);
+  const auto& usage = last.back().at("response").at("usage").at("input_tokens_details");
+  require(usage.at("cached_tokens").as_int() == 0 && usage.at("cache_write_tokens").as_int() == 0,
+          "cache opt-out neither attaches nor writes");
+}
+
+DGPP_TEST(serve_responses_only_dispatches_selected_direct_tools) {
+  ServiceRig rig(8, dgpp::sample::greedy_params(), true, std::nullopt, true);
+  const std::string prefix =
+      R"({"model":"glm-5.3-flash-fp8","stream":true,"max_output_tokens":64,"input":"hello")";
+  rig.engine.script(6, script_of(rig, "</think><tool_call>lookup</tool_call>"));
+  for (const char* selection : {"", R"(,"tools":[{"type":"function","name":"other"}])",
+       R"(,"tools":[{"type":"function","name":"lookup"}],"tool_choice":"none")",
+       R"(,"tools":[{"type":"function","name":"lookup"},{"type":"function","name":"other"}],"tool_choice":{"type":"function","name":"other"})"}) {
+    const auto rejected = post_responses(rig, prefix + selection + "}");
+    const auto events = response_events(rejected);
+    require(events.back().at("type").as_string() == "response.failed" &&
+                events.back().at("response").at("output").items().empty() &&
+                rejected.find("response.function_call_arguments") == std::string::npos &&
+                rejected.find("response.output_item.added") == std::string::npos,
+            "out-of-selection calls never reach the stream");
+  }
+  const std::string tool = R"(,"tools":[{"type":"function","name":"lookup",)";
+  for (const char* restriction : {R"("allowed_callers":["programmatic"])", R"("allowed_callers":[])",
+                                   R"("defer_loading":true)"}) {
+    require(post_responses(rig, prefix + tool + restriction + "}]}").starts_with("HTTP/1.1 400"),
+            "unsupported invocation restrictions fail before streaming");
+  }
+  const auto allowed = post_responses(rig, prefix + tool + R"("allowed_callers":["direct","programmatic"],"defer_loading":false}]})");
+  const auto events = response_events(allowed);
+  require(events.back().at("response").at("output").items().at(0).at("name").as_string() == "lookup",
+          "a tool allowing direct calls remains available");
+  rig.engine.script(6, script_of(rig, "</think><tool_call>lookup</tool_call><tool_call>lookup</tool_call>"));
+  const auto repeated = post_responses(
+      rig, prefix + R"(,"tools":[{"type":"function","name":"lookup"}],"parallel_tool_calls":false})");
+  const auto repeated_events = response_events(repeated);
+  require(repeated_events.back().at("type").as_string() == "response.failed" &&
+              repeated_events.back().at("response").at("output").items().size() == 1,
+          "a second call cannot escape a single-call selection");
+}
+
+DGPP_TEST(serve_responses_qwen_replays_instructions_and_matches_tool_results) {
+  const auto history = dgpp::minijson::parse_document(R"([
+    {"role":"system","content":"A"},{"role":"system","content":"B"},{"role":"user","content":"Q"},
+    {"role":"assistant","tool_calls":[
+      {"id":"paris","function":{"name":"population","arguments":{"city":"Paris"}}},
+      {"id":"berlin","function":{"name":"population","arguments":{"city":"Berlin"}}}]},
+    {"role":"tool","tool_call_id":"berlin","content":"3800000"},
+    {"role":"tool","tool_call_id":"paris","content":"2100000"}])");
+  auto messages = history.root.items();
+  dgpp::serve::prepare_qwen_responses_history(messages);
+  require(messages.size() == 5 && messages[0].at("content").as_string() == "A\n\nB" &&
+              messages[3].at("content").as_string() == "2100000" &&
+              messages[4].at("content").as_string() == "3800000",
+          "the initial system message and positional tool results preserve their meaning");
+  messages = history.root.items();
+  messages.pop_back();
+  dgpp::serve::prepare_qwen_responses_history(messages);
+  const auto partial = messages.back().at("content").as_string();
+  require(partial.find("Berlin") != std::string::npos && partial.ends_with("3800000"),
+          "a partial batch identifies the actual invocation");
+  const auto repeated = dgpp::minijson::parse_document(R"([
+    {"role":"assistant","tool_calls":[{"id":"a","function":{"name":"roll","arguments":{}}},
+                                     {"id":"b","function":{"name":"roll","arguments":{}}}]},
+    {"role":"tool","tool_call_id":"b","content":"6"}])");
+  messages = repeated.root.items();
+  dgpp::serve::prepare_qwen_responses_history(messages);
+  require(messages.back().at("tool_call_id").as_string() == "b" &&
+              messages.back().at("content").as_string().find("tool call 2 in message 1") != std::string::npos,
+          "a partial result distinguishes two identical invocations");
+}
+
+DGPP_TEST(serve_responses_tool_identity_position_and_updates) {
+  ServiceRig rig(8, dgpp::sample::greedy_params(), true, std::nullopt, true);
+  const std::string name(64, 'a');
+  const std::string body =
+      R"({"stream":true,"model":"glm-5.3-flash-fp8","tools":[)"
+      R"({"type":"function","name":"crm__list","parameters":null},)"
+      R"({"type":"namespace","name":"crm","description":"CRM tools","tools":[)"
+      R"({"type":"function","name":"list"},{"type":"function","name":")" +
+      name +
+      R"("}]}],)"
+      R"("input":[{"role":"user","content":"FIRST"},{"role":"assistant","content":"BEFORE"},)"
+      R"({"type":"additional_tools","role":"developer","tools":[{"type":"function","name":"late","description":"VERSION1"}]},)"
+      R"({"role":"user","content":"SECOND"},{"type":"additional_tools","role":"developer","tools":[)"
+      R"({"type":"function","name":"late","description":"VERSION2","parameters":{"type":"object","properties":{"new_arg":{"type":"string"}}}}]},)"
+      R"({"role":"user","content":"THIRD"}],"tool_choice":{"type":"function","name":"late"}})";
+  const auto posted = post_responses(rig, body);
+  require(posted.starts_with("HTTP/1.1 200"),
+          "valid names and null schema are accepted: " + posted.substr(0, 300));
+  const auto globals_json = rig.frontend.last_globals();
+  const auto globals = dgpp::minijson::parse_document(globals_json);
+  const auto prompt = dgpp::text::Dsv41Prompt::render(globals.root);
+  const auto first = prompt.find("VERSION1"), second = prompt.find("VERSION2");
+  require(prompt.find("BEFORE") < first && first < prompt.find("SECOND") &&
+              prompt.find("SECOND") < second && second < prompt.find("THIRD"),
+          "the real DeepSeek renderer preserves both declaration positions");
+  const auto& initial = globals.root.at("tools").items();
+  require(initial.size() == 3, "only request-level schemas go into the prefix");
+  const auto doc = dgpp::minijson::parse_document(body);
+  const auto translated = dgpp::serve::translate_responses(doc.root);
+  for (const auto& tool : initial) {
+    const auto alias = std::string(tool.at("function").at("name").as_string());
+    require(alias.size() <= 64 && translated.tools.contains(alias),
+            "bounded and reversible wire name");
+  }
+  const auto grammar = rig.engine.grammars().back();
+  require(
+      grammar.named == "late" && grammar.tools.size() == 4 && grammar.tools.back().args.size() == 1,
+      "only the latest tool schema is callable");
+  auto wrong_role = body;
+  wrong_role.replace(wrong_role.find("developer"), 9, "user");
+  require(post_responses(rig, wrong_role).starts_with("HTTP/1.1 400"),
+          "only a developer can add tools");
+}
+
+DGPP_TEST(serve_responses_compaction_preserves_request_settings) {
+  const std::string history =
+      R"({"stream":true,"instructions":"Use SI units.","input":[)"
+      R"({"type":"additional_tools","role":"developer","tools":[{"type":"function","name":"convert","description":"Convert a measurement."}]},)"
+      R"({"role":"user","content":"The length is two metres."})";
+  const std::string plain = history + "]}";
+  const std::string trigger = history + R"(,{"type":"compaction_trigger"}],"max_output_tokens":16000})";
+  const auto ordinary_body = dgpp::minijson::parse(plain);
+  const auto compact_body = dgpp::minijson::parse(trigger);
+  const auto ordinary = dgpp::serve::translate_responses(ordinary_body.root);
+  const auto compact = dgpp::serve::translate_responses(compact_body.root);
+  const auto& messages = ordinary.chat.at("messages").items();
+  const auto& compact_messages = compact.chat.at("messages").items();
+  require(messages.size() == 3 && compact_messages.size() == 4 &&
+              messages[0].at("content").as_string() == "Use SI units." &&
+              json_of(messages[0]) == json_of(compact_messages[0]) &&
+              json_of(messages[1]) == json_of(compact_messages[1]) &&
+              json_of(messages[2]) == json_of(compact_messages[2]),
+          "compaction preserves instructions and history before appending the summary request");
+  const auto& tools = ordinary.chat.at("tools");
+  require(tools.items().size() == 1 &&
+              tools.items()[0].at("function").at("description").as_string() == "Convert a measurement." &&
+              json_of(tools) == json_of(compact.chat.at("tools")),
+          "the caller's tool definition is the same on both turns");
+  require(compact.chat.at("max_completion_tokens").as_int() == 16000 &&
+              !ordinary.chat.find("max_completion_tokens"),
+          "forward the caller's budget and defer an omitted limit to service configuration");
+}
+
+DGPP_TEST(serve_responses_native_checkpoint_and_tool_roundtrip) {
+  ServiceRig rig(8, dgpp::sample::greedy_params(), true, std::nullopt, true, false, {}, 4);
+  const auto post = [&](const std::string& body) { return post_responses(rig, body); };
+  const std::string common =
+      R"({"model":"glm-5.3-flash-fp8","stream":true,"max_output_tokens":80,"tools":[{"type":"function","name":"lookup","parameters":{"type":"object","properties":{}}}],"input":[)";
+  const std::string history = "ab|cd|ef";
+  const std::string user = R"({"role":"user","content":")" + history + R"("})";
+  // Seed the prefix pool with a normal tool-enabled turn. The compact request
+  // appends a handoff instruction to that same history.
+  rig.engine.script(history.size() + 1, script_of(rig, "</think>OK"));
+  const auto cold = post(common + user + "]}");
+  require(cold.find(R"("cached_tokens":0)") != std::string::npos, "ordinary turn starts cold");
+  const std::string compact_request = common + user + R"(,{"type":"compaction_trigger"}]})";
+  const auto prepared =
+      dgpp::serve::translate_responses(dgpp::minijson::parse(compact_request).root);
+  const auto prompt_length = history.size() + 1;  // the fake template appends one thinking token
+  const auto compact_len =
+      prompt_length + prepared.chat.at("messages").items().back().at("content").as_string().size();
+  rig.engine.script(compact_len, script_of(rig, "THOUGHT</think>Keep Cobalt."));
+  const auto saved = post(compact_request);
+  require(saved.find("event: response.completed") != std::string::npos &&
+              saved.find(R"("cached_tokens":0)") == std::string::npos &&
+              saved.find(R"("cached_tokens":)") != std::string::npos,
+          "compaction reuses the ordinary prompt prefix");
+  const auto marker = std::string("dgpp-c1:") + dgpp::encode_base64("Keep Cobalt.");
+  require(saved.find(marker) != std::string::npos && saved.find("THOUGHT") == std::string::npos,
+          "completed summary envelope without leaking scratch text: " + saved.substr(0, 800));
+  require(rig.frontend.last_globals().find("lookup") != std::string::npos,
+          "compact rendered the tool catalog");
+  require(rig.engine.grammars().back().mode == dgpp::text::GrammarSpec::Mode::kForbidCalls,
+          "compact forbids calls");
+  const std::string replay =
+      common + R"({"type":"compaction","encrypted_content":")" + marker + R"("},)" + user +
+      R"(],"tool_choice":{"type":"function","name":"lookup"}})";
+  const auto replay_len =
+      prompt_length +
+      std::string("Conversation handoff from the preceding context window:\nKeep Cobalt.").size();
+  rig.engine.script(replay_len, script_of(rig, "</think><tool_call>lookup</tool_call>"));
+  const auto after = post(replay);
+  require(after.find(R"("type":"function_call")") != std::string::npos,
+          "resumed native tools: " + after.substr(0, 800));
+  const auto grammar = rig.engine.grammars().back();
+  require(grammar.mode == dgpp::text::GrammarSpec::Mode::kNamed && grammar.named == "lookup",
+          "the resumed turn enforces its named tool choice");
+  require(rig.frontend.last_globals().find("Keep Cobalt.") != std::string::npos,
+          "replayed summary");
+  rig.engine.script(compact_len, script_of(rig, std::string(120, 'x'), false));
+  const auto partial = post(compact_request);
+  require(partial.find("response.incomplete") != std::string::npos &&
+              partial.find("dgpp-c1:") == std::string::npos,
+          "token cap must never mint a checkpoint");
+  const auto bad =
+      post(common + R"({"type":"compaction","encrypted_content":"foreign:YWJj"}]})");
+  require(bad.find("400 Bad Request") != std::string::npos, "unknown envelopes fail clearly");
+
+  const auto hosted = post(
+      R"({"model":"glm-5.3-flash-fp8","stream":true,"input":"hello","tools":[{"type":"web_search"}]})");
+  require(hosted.find("400 Bad Request") != std::string::npos &&
+              hosted.find("unsupported Responses tool") != std::string::npos,
+          "unsupported hosted tools are reported to the caller");
+
+  // A failed generation after SSE headers have been sent must retire with a
+  // Responses error. It cannot publish a replayable partial summary.
+  rig.engine.fail_at_step(1);
+  const auto failed = post(compact_request);
+  require(failed.find("event: response.failed") != std::string::npos &&
+              failed.find(R"("type":"engine_failure")") != std::string::npos &&
+              failed.find("dgpp-c1:") == std::string::npos &&
+              failed.find("[DONE]") == std::string::npos,
+          "failed compaction terminates the Responses stream without a checkpoint");
+}
+
+DGPP_TEST(serve_responses_compaction_progress_and_disconnect_before_first_token) {
+  ServiceRig rig(8, dgpp::sample::greedy_params(), true, std::nullopt, true, false, {}, 0, {},
+                 std::nullopt, 0, 0, false, false, "{}", 1);
+  rig.gate = true;
+  Client client(rig.port());
+  const std::string request =
+      R"({"model":"glm-5.3-flash-fp8","stream":true,"input":[{"role":"user","content":"keep Cobalt"},{"type":"compaction_trigger"}]})";
+  client.send_all(
+      "POST /v1/responses HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: " +
+      std::to_string(request.size()) + "\r\n\r\n" + request);
+  const auto stream = client.read_until("event: response.in_progress", 3500);
+  require(stream.find("event: response.created") < stream.find("event: response.in_progress") &&
+              stream.find("event: response.in_progress") != std::string::npos,
+          "client receives Responses progress during queueing/prefill");
+  client.hard_close();
+  for (int i = 0; i < 500 && rig.service.stats().requests_cancelled == 0; ++i)
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  require(rig.service.stats().requests_cancelled == 1, "disconnect cancels queued compaction");
+  rig.gate = false;
+  for (int i = 0; i < 500 && !rig.service.drained(); ++i)
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  require(rig.service.drained(), "cancelled compaction releases the scheduler reservation");
 }
 
 int main() {

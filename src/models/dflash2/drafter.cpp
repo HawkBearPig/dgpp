@@ -11,22 +11,26 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <stdexcept>
 
 #include "common/cuda_check.hpp"
 #include "common/dtypes.hpp"
 #include "engine/decode_outputs.hpp"
+#include "kernels/add_rmsnorm.hpp"
 #include "kernels/dflash2.hpp"
 #include "kernels/dsv41_dspark.hpp"
 #include "kernels/gemm.hpp"
 #include "kernels/kernels.hpp"
 #include "kernels/minimax.hpp"
 #include "kernels/mxfp8_gemm.hpp"
+#include "kernels/exl3_gemv.hpp"
 #include "kernels/mma_gemv.hpp"
-#include "kernels/qsa.hpp"
+#include "kernels/paged_kv_append.hpp"
 #include "kernels/qwen_norm.hpp"
 #include "kernels/rope_scaling.hpp"
 #include "kernels/scale_gemm.hpp"
+#include "kernels/sink_attn.hpp"
 
 namespace dgpp {
 
@@ -47,6 +51,17 @@ void validate_host(const DFlash2Config& cfg, const DFlash2Host& h) {
         "DFlash2: the drafter's heads / kv heads / MLP rows must divide across the world");
   if (h.world > 1 && (!h.boundary || h.boundary() == nullptr))
     throw std::invalid_argument("DFlash2: a TP world needs the host's current boundary reducer");
+  if (cfg.exl3_pack() && (h.exl3_ws == nullptr || cfg.backbone != DFlash2Config::Backbone::DSparkQwen3))
+    throw std::invalid_argument("DFlash2: an EXL3 draft pack needs the DSpark layers and the host's EXL3 workspace");
+  if (cfg.own_head() && h.vocab_count != (h.world > 1 ? cfg.local_head_rows(h.world) : cfg.draft_vocab_size))
+    throw std::invalid_argument("DFlash2: the host's walk rows are not this rank's rows of the draft pack's head");
+  if (cfg.backbone == DFlash2Config::Backbone::Inkling2) {
+    if (!h.store_step_feature || !h.load_step_feature)
+      throw std::invalid_argument("DFlash2: the Inkling 2 draft needs the host's per-position feature store");
+    if (cfg.target_layer_ids.empty() || static_cast<int>(cfg.target_layer_ids.size()) > kInk2DraftMaxTaps ||
+        cfg.selector_rank > kInk2DraftMaxRank || cfg.head_dim != 128 || cfg.conv_taps != 0)
+      throw std::invalid_argument("DFlash2: the Inkling 2 draft's taps, rank or head width are past the kernels'");
+  }
 }
 }  // namespace
 
@@ -68,6 +83,9 @@ void DFlash2Drafter::init(const DFlash2Host& h, const DFlash2Config& cfg, DFlash
   cfg_ = cfg;
   validate_host(cfg_, h);
   h_ = h;
+  // The selector's confidence is its own logit until a host calibrates it.
+  // Inkling 2's bundled draft starts from its measured fit.
+  if (cfg_.backbone != DFlash2Config::Backbone::Inkling2) conf_fit_ = Ink2DraftConfidenceFit{0.0f, 1.0f};
   tap_.assign(h.num_target_layers + 1, -1);
   for (size_t t = 0; t < cfg_.target_layer_ids.size(); ++t)
     tap_[cfg_.target_layer_ids[t]] = static_cast<int>(t);
@@ -119,8 +137,24 @@ void DFlash2Drafter::init(const DFlash2Host& h, const DFlash2Config& cfg, DFlash
     DGPP_CUDA_OK(cudaMalloc(&df_native_codes_, elements));
     DGPP_CUDA_OK(cudaMalloc(&df_native_scales_, elements / 32));
   }
-  DGPP_CUDA_OK(cudaMalloc(&df_acc_, MT * H * 4));
-  DGPP_CUDA_OK(cudaMalloc(&df_t32_, MT * H * 4));
+  const bool ink = cfg_.backbone == DFlash2Config::Backbone::Inkling2;
+  if (ink) {
+    // The tapped states themselves: each draft layer mixes them on its own.
+    DGPP_CUDA_OK(cudaMalloc(&df_taps_, cfg_.target_layer_ids.size() * MT * H * 2));
+    DGPP_CUDA_OK(cudaMalloc(&df_frnn_, static_cast<size_t>(df_batch_) * H * 2));
+    DGPP_CUDA_OK(cudaMalloc(&df_ctx_, static_cast<size_t>(BD) * 3 * cfg_.selector_rank * 4));
+    DGPP_CUDA_OK(cudaMalloc(&df_state_, static_cast<size_t>(df_batch_) * cfg_.selector_rank * 2));
+    DGPP_CUDA_OK(cudaMalloc(&df_latent_, static_cast<size_t>(df_batch_) * cfg_.selector_rank * 2));
+    DGPP_CUDA_OK(cudaMalloc(&df_raw_, static_cast<size_t>(df_batch_) * 3 * cfg_.selector_rank * 4));
+    DGPP_CUDA_OK(cudaMalloc(&df_stop_, 16));
+    DGPP_CUDA_OK(cudaMemset(df_stop_, 0, 16));
+    DGPP_CUDA_OK(cudaMalloc(&df_surv_, static_cast<size_t>(std::max(df_batch_, 32)) * 4));
+    DGPP_CUDA_OK(cudaMallocHost(&df_floor_h_, static_cast<size_t>(h.max_requests + 1) * 4));
+    std::fill(df_floor_h_, df_floor_h_ + h.max_requests + 1, 0.0f);
+  } else {
+    DGPP_CUDA_OK(cudaMalloc(&df_acc_, MT * H * 4));
+    DGPP_CUDA_OK(cudaMalloc(&df_t32_, MT * H * 4));
+  }
   DGPP_CUDA_OK(cudaMalloc(&df_norm_, static_cast<size_t>(CR) * H * 2));
   DGPP_CUDA_OK(cudaMalloc(&df_kv_, static_cast<size_t>(CR) * 2 * df_kvr_ * 2));
   DGPP_CUDA_OK(cudaMalloc(&df_resid_, static_cast<size_t>(BR) * H * 2));
@@ -147,7 +181,9 @@ void DFlash2Drafter::init(const DFlash2Host& h, const DFlash2Config& cfg, DFlash
   df_topk_ws_bytes_ = dflash2_topk_ws_bytes(h.vocab_count, BR, cfg_.selector_top_k);
   DGPP_CUDA_OK(cudaMalloc(&df_topk_ws_, df_topk_ws_bytes_));
   DGPP_CUDA_OK(cudaMalloc(&df_hidden32_, static_cast<size_t>(BR) * cfg_.selector_rank * 4));
-  if (cfg_.backbone == DFlash2Config::Backbone::MiniMaxM3) {
+  DGPP_CUDA_OK(cudaMalloc(&df_sel_ws_, dflash2_selector_ws_elems(df_batch_, D, cfg_.selector_top_k) * 4));
+  if (cfg_.backbone == DFlash2Config::Backbone::MiniMaxM3 || cfg_.backbone == DFlash2Config::Backbone::DSparkQwen3 ||
+      ink) {
     DGPP_CUDA_OK(
         cudaMalloc(&df_markov_logits_, static_cast<size_t>(df_batch_) * h.vocab_count * 4));
     DGPP_CUDA_OK(
@@ -182,6 +218,24 @@ void DFlash2Drafter::free() {
   cudaFree(df_native_scales_);
   df_native_codes_ = nullptr;
   df_native_scales_ = nullptr;
+  cudaFree(df_taps_);
+  cudaFree(df_frnn_);
+  cudaFree(df_ctx_);
+  cudaFree(df_state_);
+  cudaFree(df_latent_);
+  cudaFree(df_raw_);
+  cudaFree(df_stop_);
+  cudaFree(df_surv_);
+  cudaFreeHost(df_floor_h_);
+  df_raw_ = nullptr;
+  df_stop_ = nullptr;
+  df_surv_ = nullptr;
+  df_floor_h_ = nullptr;
+  df_taps_ = nullptr;
+  df_frnn_ = nullptr;
+  df_ctx_ = nullptr;
+  df_state_ = nullptr;
+  df_latent_ = nullptr;
   cudaFree(df_inv_freq_);
   cudaFree(df_acc_);
   cudaFree(df_t32_);
@@ -204,6 +258,7 @@ void DFlash2Drafter::free() {
   cudaFree(df_logits_);
   cudaFree(df_topk_ws_);
   cudaFree(df_hidden32_);
+  cudaFree(df_sel_ws_);
   cudaFree(df_markov_logits_);
   cudaFree(df_markov_ids_);
   cudaFree(df_markov_scores_);
@@ -242,6 +297,7 @@ void DFlash2Drafter::free() {
   df_topk_ws_ = nullptr;
   df_topk_ws_bytes_ = 0;
   df_hidden32_ = nullptr;
+  df_sel_ws_ = nullptr;
   df_markov_logits_ = nullptr;
   df_markov_ids_ = nullptr;
   df_markov_scores_ = nullptr;
@@ -268,6 +324,12 @@ void DFlash2Drafter::free() {
 int DFlash2Drafter::tap(int layer) const {
   if (layer < 0 || layer >= static_cast<int>(tap_.size())) return -1;
   return tap_[layer];
+}
+
+uint16_t* DFlash2Drafter::tap_rows(int tap) const {
+  if (df_taps_ == nullptr || tap < 0 || tap >= static_cast<int>(cfg_.target_layer_ids.size()))
+    throw std::out_of_range("DFlash2Drafter: tap rows");
+  return df_taps_ + static_cast<size_t>(tap) * static_cast<size_t>(h_.max_tokens) * static_cast<size_t>(h_.hidden);
 }
 
 const int32_t* DFlash2Drafter::drafts_host(int req) const {
@@ -311,9 +373,12 @@ void DFlash2Drafter::plan_entries(const DFlash2Config& cfg, int world, int decod
                      "rest bf16)"
                    : "dflash2 drafter weights (this rank's slices)",
        native_weight_bytes ? native_weight_bytes : dflash2_weights_bytes(cfg, world, weights_fp8)});
-  // acc + tap F32, norm/kv scratch, rope table.
-  out->push_back({"dflash2 feature path", 2 * M * H * 4 + CR * H * 2 + CR * 2 * KV * 2 +
-                                              static_cast<size_t>(cfg.head_dim) / 2 * 4});
+  // acc + tap F32 (Inkling 2: the tapped states themselves), norm/kv
+  // scratch, rope table.
+  const bool ink = cfg.backbone == DFlash2Config::Backbone::Inkling2;
+  out->push_back({"dflash2 feature path",
+                  (ink ? cfg.target_layer_ids.size() * M * H * 2 : 2 * M * H * 4) + CR * H * 2 + CR * 2 * KV * 2 +
+                      static_cast<size_t>(cfg.head_dim) / 2 * 4});
   // resid, x, xc, o, h; mlp, gate, up; qkv; q, attn; the conv deltas; the
   // block's positions and tokens; the zero requests; the split-key partials.
   out->push_back({"dflash2 block scratch",
@@ -327,6 +392,12 @@ void DFlash2Drafter::plan_entries(const DFlash2Config& cfg, int world, int decod
                   dflash2_topk_ws_bytes(V, BR, K) + BR * (RANK * 4 + 2 * K * 4) + BD * 4});
   if (cfg.backbone == DFlash2Config::Backbone::MiniMaxM3)
     out->push_back({"MiniMax full-vocabulary Markov step", BW * (V * 4 + K * 8 + 8)});
+  if (cfg.backbone == DFlash2Config::Backbone::DSparkQwen3)
+    out->push_back({"DSpark full-vocabulary Markov step", BW * (V * 4 + K * 8 + 8)});
+  if (ink)
+    out->push_back({"Inkling 2 recurrent head (a step's logits, the context terms, the states)",
+                    BW * (V * 4 + K * 8 + 8) + BW * H * 2 + BD * 3 * RANK * 4 + 2 * BW * RANK * 2 +
+                        BW * 3 * RANK * 4});
   // The pinned readbacks and staging (the recorded drafts' mirrors, the
   // walked candidates) and the fold table at world > 1.
   out->push_back({"dflash2 pinned staging",
@@ -341,6 +412,10 @@ void DFlash2Drafter::plan_entries(const DFlash2Config& cfg, int world, int decod
 // ---- the feature path ----------------------------------------------------------
 
 void DFlash2Drafter::store_features(int T, const int32_t* d_req, const int64_t* d_pos) {
+  if (cfg_.backbone == DFlash2Config::Backbone::Inkling2) {
+    inkling2_store_features(T, d_req, d_pos);
+    return;
+  }
   const int H = h_.hidden;
   const int L = cfg_.num_hidden_layers, KV = df_kvr_;
   const int KVH = df_kvh_, HD = cfg_.head_dim;
@@ -375,23 +450,167 @@ void DFlash2Drafter::store_features(int T, const int32_t* d_req, const int64_t* 
         minimax_norm_rope(df_kv_, w.k_norm, df_kv_, d_pos + off, df_inv_freq_, rows, KVH,
                           cfg_.rotary_dim, cfg_.rms_norm_eps, h_.stream, 2 * KV, 2 * KV);
       } else {
-        h_.gemm->matmul(df_norm_, w.kv_rows, df_kv_, rows, 2 * KV, H, DType::BF16, GemmOut::BF16,
-                        static_cast<size_t>(H), h_.gemm_ws, h_.gemm_ws_bytes, h_.stream);
+        if (w.exl3())
+          // An EXL3 pack: the context's keys and values through the k | v
+          // rows the block's own product reads.
+          launch_exl3_gemm_bf16(df_norm_, static_cast<size_t>(H), w.x_kv(df_qw_), df_kv_, rows, 2 * KV, H,
+                                static_cast<size_t>(2 * KV), h_.stream, h_.exl3_ws, h_.exl3_ws_bytes);
+        else if (cfg_.backbone == DFlash2Config::Backbone::DSparkQwen3)
+          launch_mma_gemv_bf16_bf16(df_norm_, static_cast<size_t>(H), w.kv_rows, df_kv_, rows, 2 * KV, H,
+                                    static_cast<size_t>(2 * KV), h_.stream, h_.gemm_ws, h_.gemm_ws_bytes);
+        else
+          h_.gemm->matmul(df_norm_, w.kv_rows, df_kv_, rows, 2 * KV, H, DType::BF16, GemmOut::BF16,
+                          static_cast<size_t>(H), h_.gemm_ws, h_.gemm_ws_bytes, h_.stream);
         dflash2_norm_rope_bf16(df_kv_, 2 * KV, w.k_norm, d_pos + off, df_inv_freq_, df_kv_, 2 * KV,
                                rows, KVH, HD, cfg_.rms_norm_eps, h_.stream);
       }
       const auto plane = h_.plane(l);
-      qsa_kv_append(df_kv_, 2 * KV, df_kv_ + KV, 2 * KV, d_req + off, d_pos + off, rows, tables, bpr,
+      paged_kv_append(df_kv_, 2 * KV, df_kv_ + KV, 2 * KV, d_req + off, d_pos + off, rows, tables, bpr,
                     bt, KVH, HD, plane.k, plane.v, nullptr, nullptr, h_.stream);
     }
   }
 }
 
+// Inkling 2: every draft layer mixes the run's tapped states with its own
+// row of weights, normalizes the mix and projects it to that layer's context
+// keys and values. One more mix is the recurrent head's feature, which the
+// host keeps per position.
+void DFlash2Drafter::inkling2_store_features(int T, const int32_t* d_req, const int64_t* d_pos) {
+  const int H = h_.hidden, L = cfg_.num_hidden_layers, KV = df_kvr_, KVH = df_kvh_, HD = cfg_.head_dim;
+  const int taps = static_cast<int>(cfg_.target_layer_ids.size());
+  const size_t MT = static_cast<size_t>(h_.max_tokens);
+  for (int off = 0; off < T; off += rows_cap()) {
+    const int rows = std::min(rows_cap(), T - off);
+    Ink2DraftMixArgs mix;
+    for (int t = 0; t < taps; ++t) mix.tap[t] = df_taps_ + (static_cast<size_t>(t) * MT + off) * H;
+    mix.taps = taps;
+    mix.out = df_norm_;
+    mix.rows = rows;
+    mix.hidden = H;
+    mix.eps = cfg_.rms_norm_eps;
+    for (int l = 0; l < L; ++l) {
+      const auto& w = w_.layers[l];
+      mix.alpha = w_.ink.fuse_alpha + static_cast<size_t>(l) * taps;
+      mix.w = w.dflare_norm;
+      ink2_draft_mix_norm(mix, h_.stream);
+      h_.gemm->matmul(df_norm_, w.kv_ctx, df_kv_, rows, 2 * KV, H, DType::BF16, GemmOut::BF16,
+                      static_cast<size_t>(H), h_.gemm_ws, h_.gemm_ws_bytes, h_.stream);
+      ink2_draft_norm_rope(df_kv_, 2 * KV, w.k_norm_ctx, d_pos + off, df_inv_freq_, df_kv_, 2 * KV, rows, KVH,
+                           cfg_.rms_norm_eps, h_.stream);
+      const auto plane = h_.plane(l);
+      paged_kv_append(df_kv_, 2 * KV, df_kv_ + KV, 2 * KV, d_req + off, d_pos + off, rows, h_.device_tables,
+                    h_.total_blocks, h_.block_tokens, KVH, HD, plane.k, plane.v, nullptr, nullptr, h_.stream);
+    }
+    mix.alpha = w_.ink.fuse_alpha + static_cast<size_t>(L) * taps;
+    mix.w = w_.ink.feature_norm;
+    ink2_draft_mix_norm(mix, h_.stream);
+    h_.store_step_feature(df_norm_, rows, d_req + off, d_pos + off);
+  }
+}
+
 // ---- the block forward ----------------------------------------------------------
+
+// The stacked blocks' input rows: the target's input rows of the block's
+// tokens, through the target's embedding norm where it has one. Inkling 2's
+// bundled draft has no mask token: its anchor row is the target's normed
+// embedding and every other row a learned row.
+void DFlash2Drafter::embed_block(int rows, bool capture) {
+  const int H = h_.hidden;
+  if (h_.embed_rows) {
+    h_.embed_rows(df_tokens_, df_resid_, rows, capture);
+    return;
+  }
+  if (cfg_.backbone != DFlash2Config::Backbone::Inkling2) {
+    if (h_.embed_norm == nullptr) {
+      embed_gather_bf16(h_.embed, df_tokens_, df_resid_, rows, H, h_.stream);
+      return;
+    }
+    embed_gather_bf16(h_.embed, df_tokens_, df_xc_, rows, H, h_.stream);
+    add_rmsnorm_bf16_one(df_xc_, nullptr, h_.embed_norm, df_resid_, rows, H, h_.embed_norm_eps, h_.stream);
+    return;
+  }
+  embed_gather_bf16(h_.embed, df_tokens_, df_xc_, rows, H, h_.stream);
+  add_rmsnorm_bf16_one(df_xc_, nullptr, w_.ink.embed_norm, df_resid_, rows, H, cfg_.rms_norm_eps, h_.stream);
+  ink2_draft_mask_rows(w_.ink.mask_embed, df_resid_, rows, cfg_.query_rows(), H, h_.stream);
+}
+
+// Inkling 2's layers: pre-norm, each residual add fused with the norm that
+// follows it (the norm reads the sum before it is rounded), per-head norms
+// on q and k ahead of the rotation, and a window that ends at the block's
+// last row.
+void DFlash2Drafter::inkling2_block_layers(int slots, const int* reqs, bool capture) {
+  const int H = h_.hidden, QR = cfg_.query_rows(), R = slots * QR;
+  const int L = cfg_.num_hidden_layers, QW = df_qw_, KV = df_kvr_, I = df_i_;
+  const int KVH = df_kvh_, HD = cfg_.head_dim, NH = df_nh_;
+  const float eps = cfg_.rms_norm_eps;
+  const size_t S = static_cast<size_t>(QW) + 2 * KV;
+  const float scale = 1.0f / std::sqrt(static_cast<float>(HD));
+  BoundaryReducer* boundary = h_.boundary ? h_.boundary() : nullptr;
+  const auto stage = [&]() -> uint16_t* {
+    uint16_t* s = boundary ? boundary->stage(R, H) : nullptr;
+    if (boundary && s == nullptr && capture)
+      throw std::runtime_error("inkling2 draft: a capture fold does not fit the recorder's staged buffer");
+    return s ? s : df_o_;
+  };
+  const auto fold = [&](uint16_t* buf) {
+    if (!boundary) return;
+    if (!capture) DGPP_CUDA_OK(cudaStreamSynchronize(h_.stream));  // the host-driven fold's contract
+    boundary->reduce(buf, R, H);
+  };
+  const auto gemm = [&](const uint16_t* x, const uint16_t* w, uint16_t* y, int n, int k) {
+    h_.gemm->matmul(x, w, y, R, n, k, DType::BF16, GemmOut::BF16, static_cast<size_t>(k), h_.gemm_ws,
+                    h_.gemm_ws_bytes, h_.stream);
+  };
+  const uint16_t* pending = nullptr;
+  for (int l = 0; l < L; ++l) {
+    const DFlash2LayerWeights& w = w_.layers[l];
+    if (pending)
+      ink2_draft_add_norm(df_resid_, pending, w.input_norm, df_x_, R, H, eps, h_.stream);
+    else
+      add_rmsnorm_bf16_one(df_resid_, nullptr, w.input_norm, df_x_, R, H, eps, h_.stream);
+    gemm(df_x_, w.qkv, df_qkv_, static_cast<int>(S), H);
+    ink2_draft_norm_rope(df_qkv_, static_cast<int64_t>(S), w.q_norm, df_pos_, df_inv_freq_, df_q_, QW, R, NH, eps,
+                         h_.stream);
+    ink2_draft_norm_rope(df_qkv_ + QW, static_cast<int64_t>(S), w.k_norm, df_pos_, df_inv_freq_, df_qkv_ + QW,
+                         static_cast<int64_t>(S), R, KVH, eps, h_.stream);
+    const auto plane = h_.plane(l);
+    for (int k = 0; k < slots; ++k) {
+      const size_t ro = static_cast<size_t>(k) * QR;
+      const int32_t* table = h_.device_tables + static_cast<size_t>(reqs[k]) * h_.total_blocks;
+      const uint16_t* krow = df_qkv_ + ro * S + QW;
+      paged_kv_append(krow, S, krow + KV, S, df_zero_, df_pos_ + ro, QR, table, 1, h_.block_tokens, KVH, HD,
+                    plane.k, plane.v, nullptr, nullptr, h_.stream);
+      dflash2_block_attn_split(df_q_ + ro * QW, QW, plane.k, plane.v, table, h_.block_tokens, h_.total_blocks, QR,
+                               cfg_.layer_window(l), df_pos_ + ro, QR, NH, KVH, HD, scale,
+                               df_attn_part_ + ro * static_cast<size_t>(NH) * dflash2_block_attn_splits() * 130,
+                               df_attn_ + ro * QW, h_.stream, /*fp32_p=*/false, /*block_window=*/true);
+    }
+    uint16_t* ao = stage();
+    gemm(df_attn_, w.o, ao, H, QW);
+    fold(ao);
+    ink2_draft_add_norm(df_resid_, ao, w.post_norm, df_x_, R, H, eps, h_.stream);
+    gemm(df_x_, w.gate, df_gate_, I, H);
+    gemm(df_x_, w.up, df_up_, I, H);
+    swiglu_limit_bf16(df_gate_, df_up_, df_mlp_, static_cast<int64_t>(R) * I, INFINITY, h_.stream);
+    uint16_t* mo = stage();
+    gemm(df_mlp_, w.down, mo, H, I);
+    fold(mo);
+    pending = mo;
+  }
+  ink2_draft_add_norm(df_resid_, pending, w_.norm, df_h_, R, H, eps, h_.stream);
+}
 
 void DFlash2Drafter::block_layers(int slots, const int* reqs, bool capture) {
   if (cfg_.backbone == DFlash2Config::Backbone::MiniMaxM3) {
     minimax_block_layers(slots, reqs, capture);
+    return;
+  }
+  if (cfg_.backbone == DFlash2Config::Backbone::Inkling2) {
+    inkling2_block_layers(slots, reqs, capture);
+    return;
+  }
+  if (cfg_.backbone == DFlash2Config::Backbone::DSparkQwen3) {
+    dspark_qwen3_block_layers(slots, reqs, capture);
     return;
   }
   const int H = h_.hidden;
@@ -448,7 +667,7 @@ void DFlash2Drafter::block_layers(int slots, const int* reqs, bool capture) {
       const size_t ro = static_cast<size_t>(k) * QR;
       const int32_t* table = tables + static_cast<size_t>(reqs[k]) * h_.total_blocks;
       const uint16_t* krow = df_qkv_ + ro * qkv_stride + QW;
-      qsa_kv_append(krow, qkv_stride, krow + KV, qkv_stride, df_zero_, df_pos_ + ro, QR, table, 1, bt,
+      paged_kv_append(krow, qkv_stride, krow + KV, qkv_stride, df_zero_, df_pos_ + ro, QR, table, 1, bt,
                     KVH, HD, plane.k, plane.v, nullptr, nullptr, h_.stream);
       // The split-key form: the row's 2K window in parallel ranges.
       dflash2_block_attn_split(df_q_ + ro * QW, QW, plane.k, plane.v, table, bt, bpr, QR,
@@ -497,6 +716,111 @@ void DFlash2Drafter::block_layers(int slots, const int* reqs, bool capture) {
                               w.mlp_conv_base + static_cast<size_t>(TAPS) * H, df_xc_, R, QR, H, TAPS,
                               cfg_.conv_group_size, 2 * TAPS * G, h_.stream);
     add_inplace_bf16(df_resid_, df_xc_, static_cast<int64_t>(R) * H, h_.stream);
+  }
+  dflash2_rmsnorm_bf16(df_resid_, w_.norm, df_h_, R, H, eps, h_.stream);
+}
+
+// A DSpark draft on plain Qwen3 layers (Amazon's Ergo draft): the Qwen3
+// block above without its convolutions, every product a kernel launch (the
+// host has no cuBLAS object, and a recorded pass stays kernels only).
+void DFlash2Drafter::dspark_qwen3_block_layers(int slots, const int* reqs, bool capture) {
+  const int H = h_.hidden, QR = cfg_.query_rows(), R = slots * QR;
+  const int L = cfg_.num_hidden_layers, QW = df_qw_, KV = df_kvr_, I = df_i_;
+  const int KVH = df_kvh_, HD = cfg_.head_dim, NH = df_nh_;
+  const float eps = cfg_.rms_norm_eps;
+  const size_t S = static_cast<size_t>(QW) + 2 * KV;
+  const float scale = 1.0f / std::sqrt(static_cast<float>(HD));
+  BoundaryReducer* boundary = h_.boundary ? h_.boundary() : nullptr;
+  const auto stage = [&]() -> uint16_t* {
+    uint16_t* s = boundary ? boundary->stage(R, H) : nullptr;
+    if (boundary && s == nullptr && capture)
+      throw std::runtime_error("DSpark draft: a capture fold does not fit the recorder's staged buffer");
+    return s ? s : df_o_;
+  };
+  const auto fold = [&](uint16_t* buf) {
+    if (!boundary) return;
+    if (!capture) DGPP_CUDA_OK(cudaStreamSynchronize(h_.stream));  // the host-driven fold's contract
+    boundary->reduce(buf, R, H);
+  };
+  // A matrix is bf16, e4m3 codes with block-128 scales (a loader's fp8 form),
+  // or EXL3 (a quantized pack's).
+  const auto product = [&](const uint16_t* x, const uint16_t* w, const uint8_t* w8, const float* scales,
+                           const Exl3Matrix& wx, uint16_t* y, int n, int k) {
+    if (wx.tiles != nullptr)
+      launch_exl3_gemm_bf16(x, static_cast<size_t>(k), wx, y, R, n, k, static_cast<size_t>(n), h_.stream, h_.exl3_ws,
+                            h_.exl3_ws_bytes);
+    else if (w8 != nullptr)
+      launch_mma_gemv_fp8_bf16(x, static_cast<size_t>(k), w8, scales, y, R, n, k, static_cast<size_t>(n), 7, 7, h_.stream,
+                               h_.gemm_ws, h_.gemm_ws_bytes);
+    else
+      launch_mma_gemv_bf16_bf16(x, static_cast<size_t>(k), w, y, R, n, k, static_cast<size_t>(n), h_.stream, h_.gemm_ws,
+                                h_.gemm_ws_bytes);
+  };
+  for (int l = 0; l < L; ++l) {
+    const DFlash2LayerWeights& w = w_.layers[static_cast<size_t>(l)];
+    dflash2_rmsnorm_bf16(df_resid_, w.input_norm, df_x_, R, H, eps, h_.stream);
+    product(df_x_, w.qkv, w.qkv_fp8, w.qkv_scales, w.x_qkv, df_qkv_, static_cast<int>(S), H);
+    dflash2_norm_rope_bf16(df_qkv_, S, w.q_norm, df_pos_, df_inv_freq_, df_q_, QW, R, NH, HD, eps, h_.stream);
+    dflash2_norm_rope_bf16(df_qkv_ + QW, S, w.k_norm, df_pos_, df_inv_freq_, df_qkv_ + QW, S, R, KVH, HD, eps,
+                           h_.stream);
+    const auto plane = h_.plane(l);
+    for (int k = 0; k < slots; ++k) {
+      const size_t ro = static_cast<size_t>(k) * QR;
+      const int32_t* table = h_.device_tables + static_cast<size_t>(reqs[k]) * h_.total_blocks;
+      const uint16_t* krow = df_qkv_ + ro * S + QW;
+      paged_kv_append(krow, S, krow + KV, S, df_zero_, df_pos_ + ro, QR, table, 1, h_.block_tokens, KVH, HD, plane.k,
+                    plane.v, nullptr, nullptr, h_.stream);
+      float* part = df_attn_part_ + ro * static_cast<size_t>(NH) * dflash2_block_attn_splits() * 130;
+      // A causal block's rows are a decoder's: row r reads its window's
+      // keys up to itself, the block's rows among them once appended. The
+      // decode attention's runs take the block through its keys together on
+      // the tensor cores (kernels/sink_attn_rows.cu), their partials in
+      // this layer's workspace.
+      const bool runs = causal_runs_ && cfg_.block_causal && HD == kSinkAttnVDim && sink_attn_supported(HD) &&
+                        kSinkAttnRowsQueryVecs % (NH / KVH) == 0 && cfg_.sliding_window > 0 &&
+                        cfg_.sliding_window <= INT32_MAX;
+      if (runs) {
+        const int ns = sink_attn_rows_splits(KVH, dflash2_block_attn_splits());
+        const size_t heads = static_cast<size_t>(QR) * ns * NH;
+        SinkAttnRowsArgs a;
+        a.q = df_q_ + ro * QW;
+        a.q_stride = QW;
+        a.k_cache = plane.k;
+        a.v_cache = plane.v;
+        a.union_runs = true;
+        a.req_ids = df_zero_;
+        a.pos = df_pos_ + ro;
+        a.rows = QR;
+        a.n_split = ns;
+        a.local_heads = NH;
+        a.kv_heads = KVH;
+        a.block_tokens = h_.block_tokens;
+        a.block_tables = table;
+        a.blocks_per_request = h_.total_blocks;
+        a.window = static_cast<int>(cfg_.sliding_window);
+        a.scale = scale;
+        a.m_ws = part;
+        a.l_ws = part + heads;
+        a.c_ws = part + 2 * heads;
+        sink_attn_partial_rows(HD, a, h_.stream);
+        sink_attn_combine(a.m_ws, a.l_ws, a.c_ws, QR, ns, NH, df_attn_ + ro * QW, h_.stream);
+      } else {
+        dflash2_block_attn_split(df_q_ + ro * QW, QW, plane.k, plane.v, table, h_.block_tokens, h_.total_blocks, QR,
+                                 cfg_.sliding_window, df_pos_ + ro, QR, NH, KVH, HD, scale, part, df_attn_ + ro * QW,
+                                 h_.stream, /*fp32_p=*/false, /*block_window=*/false, cfg_.block_causal);
+      }
+    }
+    uint16_t* ao = stage();
+    product(df_attn_, w.o, w.o_fp8, w.o_scales, w.x_o, ao, H, QW);
+    fold(ao);
+    dflash2_add_rmsnorm_bf16(df_resid_, ao, w.post_norm, df_x_, R, H, eps, h_.stream);
+    product(df_x_, w.gate, w.gate_fp8, w.gate_scales, w.x_gate, df_gate_, I, H);
+    product(df_x_, w.up, w.up_fp8, w.up_scales, w.x_up, df_up_, I, H);
+    swiglu_limit_bf16(df_gate_, df_up_, df_mlp_, static_cast<int64_t>(R) * I, INFINITY, h_.stream);
+    uint16_t* mo = stage();
+    product(df_mlp_, w.down, w.down_fp8, w.down_scales, w.x_down, mo, H, I);
+    fold(mo);
+    add_inplace_bf16(df_resid_, mo, static_cast<int64_t>(R) * H, h_.stream);
   }
   dflash2_rmsnorm_bf16(df_resid_, w_.norm, df_h_, R, H, eps, h_.stream);
 }
@@ -551,7 +875,7 @@ void DFlash2Drafter::minimax_block_layers(int slots, const int* reqs, bool captu
       const size_t row = static_cast<size_t>(b) * QR;
       const auto* table = h_.device_tables + static_cast<size_t>(reqs[b]) * h_.total_blocks;
       const auto* k = df_qkv_ + row * S + Q;
-      qsa_kv_append(k, S, k + K, S, df_zero_, df_pos_ + row, QR, table, 1, h_.block_tokens, df_kvh_,
+      paged_kv_append(k, S, k + K, S, df_zero_, df_pos_ + row, QR, table, 1, h_.block_tokens, df_kvh_,
                     cfg_.head_dim, plane.k, plane.v, nullptr, nullptr, h_.stream);
       dflash2_block_attn_split(df_q_ + row * Q, Q, plane.k, plane.v, table, h_.block_tokens,
                                h_.total_blocks, QR, cfg_.sliding_window, df_pos_ + row, QR, df_nh_,
@@ -608,26 +932,69 @@ void DFlash2Drafter::block_select(int slots, const int* reqs, bool capture) {
   // rows k*QR + 1 .. k*QR + D; the anchor rows' logits and top-K go
   // unread).
   const int R = slots * QR;
-  h_.head(df_h_, df_logits_, R);
-  if (cfg_.backbone == DFlash2Config::Backbone::MiniMaxM3) {
-    minimax_select(slots, reqs, capture);
+  if (cfg_.backbone == DFlash2Config::Backbone::MiniMaxM3 || cfg_.backbone == DFlash2Config::Backbone::DSparkQwen3) {
+    // A pack with its own head proposes through it: this rank's rows of the
+    // head, vocab_count of them. The walk then runs over head rows, and the
+    // candidates leave it as target ids (gather_candidates).
+    if (w_.x.head.tiles != nullptr)
+      launch_exl3_gemm_f32(df_h_, static_cast<size_t>(H), w_.x.head, df_logits_, R, static_cast<int>(V), H,
+                           static_cast<size_t>(V), h_.stream, h_.exl3_ws, h_.exl3_ws_bytes);
+    else
+      h_.head(df_h_, df_logits_, R);
+    markov_select(slots, reqs, capture);
     return;
   }
-  dflash2_topk_f32(df_logits_, df_ids_, df_sc_, V, R, topk, h_.stream, df_topk_ws_, df_topk_ws_bytes_);
+  if (cfg_.backbone == DFlash2Config::Backbone::Inkling2) {
+    h_.head(df_h_, df_logits_, R);
+    inkling2_select(slots, reqs, capture);
+    return;
+  }
+  // The selector reads each row's top-K and nothing else of the head rows:
+  // a host whose head goes straight to that top-K writes it here, and the
+  // head rows and their scan are not launched.
+  if (!(h_.head_topk && h_.head_topk(df_h_, R, topk, df_ids_, df_sc_))) {
+    h_.head(df_h_, df_logits_, R);
+    dflash2_topk_f32(df_logits_, df_ids_, df_sc_, V, R, topk, h_.stream, df_topk_ws_, df_topk_ws_bytes_);
+  }
   gather_candidates(R, df_ids_, df_sc_, capture);
   h_.gemm->matmul(df_h_, w_.hidden_projection, df_hidden32_, R, rank, H, DType::BF16, GemmOut::F32,
                   static_cast<size_t>(H), h_.gemm_ws, h_.gemm_ws_bytes, h_.stream);
-  for (int k = 0; k < slots; ++k) {
+  const float unary_cap = cfg_.softcap_after_correction ? 0.0f : cfg_.logit_softcap;
+  const float score_cap = cfg_.softcap_after_correction ? cfg_.logit_softcap : 0.0f;
+  // A slot's walk arguments: its mask rows' candidates, scores and hidden
+  // projections, its anchor, and its request's spec, proposals and
+  // confidence row.
+  const auto slot_of = [&](int k) {
     const size_t ro = static_cast<size_t>(k) * QR, co = static_cast<size_t>(k) * D, mo = ro + 1;
     const size_t po =
         sampled ? static_cast<size_t>(reqs[k]) * static_cast<size_t>(df_props_stride_) : 0;
-    dflash2_selector_walk(df_ids_ + mo * topk, df_sc_ + mo * topk, df_hidden32_ + mo * rank,
-                          w_.pred_codebook, w_.succ_codebook, df_tokens_ + ro, df_tok_ + co, D,
-                          topk, rank, h_.stream, sampled ? df_pos_ + ro : nullptr,
-                          sampled ? df_specs_ + reqs[k] : nullptr,
-                          sampled ? df_props_ + po : nullptr,
-                          sampled && df_props_h_ != nullptr ? df_props_h_ + po : nullptr,
-                          reqs != nullptr ? df_conf_ + static_cast<size_t>(reqs[k]) * D : nullptr);
+    Dflash2SelectorSlot s;
+    s.ids = df_ids_ + mo * topk;
+    s.unary = df_sc_ + mo * topk;
+    s.hidden = df_hidden32_ + mo * rank;
+    s.anchor = df_tokens_ + ro;
+    s.tokens = df_tok_ + co;
+    s.pos = sampled ? df_pos_ + ro : nullptr;
+    s.spec = sampled ? df_specs_ + reqs[k] : nullptr;
+    s.proposal = sampled ? df_props_ + po : nullptr;
+    s.proposal_host = sampled && df_props_h_ != nullptr ? df_props_h_ + po : nullptr;
+    s.conf = reqs != nullptr ? df_conf_ + static_cast<size_t>(reqs[k]) * D : nullptr;
+    return s;
+  };
+  if (slots <= kDflash2SelectorMaxSlots && dflash2_selector_walk_slots_fits(D, topk, rank)) {
+    // Every slot's step tables side by side, then a walk a slot: two
+    // launches whatever the slot count.
+    Dflash2SelectorSlots all;
+    for (int k = 0; k < slots; ++k) all.s[k] = slot_of(k);
+    dflash2_selector_walk_slots(all, slots, w_.pred_codebook, w_.succ_codebook, D, topk, rank, df_sel_ws_, h_.stream,
+                                unary_cap, score_cap, conf_fit_.bias, conf_fit_.slope);
+    return;
+  }
+  for (int k = 0; k < slots; ++k) {
+    const Dflash2SelectorSlot s = slot_of(k);
+    dflash2_selector_walk(s.ids, s.unary, s.hidden, w_.pred_codebook, w_.succ_codebook, s.anchor, s.tokens, D, topk,
+                          rank, h_.stream, s.pos, s.spec, s.proposal, s.proposal_host, s.conf, unary_cap, score_cap,
+                          conf_fit_.bias, conf_fit_.slope);
   }
 }
 
@@ -646,11 +1013,13 @@ void DFlash2Drafter::gather_candidates(int rows, int32_t* ids, float* scores, bo
                        h_.stream);
     if (!capture) DGPP_CUDA_OK(cudaStreamSynchronize(h_.stream));  // the host-driven fold's contract
     boundary->reduce(table, 1, static_cast<int>(elems));
-    dflash2_topk_merge(table, rows, topk, h_.world, ids, scores, h_.stream);
+    dflash2_topk_merge(table, rows, topk, h_.world, ids, scores, h_.stream, w_.x.d2t);
+  } else if (w_.x.d2t != nullptr) {
+    dflash2_map_ids(ids, rows * topk, w_.x.d2t, h_.stream);
   }
 }
 
-void DFlash2Drafter::minimax_select(int slots, const int* reqs, bool capture) {
+void DFlash2Drafter::markov_select(int slots, const int* reqs, bool capture) {
   const int H = h_.hidden, QR = cfg_.query_rows(), D = cfg_.drafts();
   const int offset = cfg_.proposal_row_offset();
   const int K = cfg_.selector_top_k, rank = cfg_.selector_rank, V = h_.vocab_count;
@@ -660,8 +1029,11 @@ void DFlash2Drafter::minimax_select(int slots, const int* reqs, bool capture) {
     // Shortlisting the base logits first can remove its winning token.
     // Reuse the full-vocabulary FP32 projection and exchange the corrected
     // top-K once per step; all ranks then choose the same predecessor.
+    // The kernel indexes the successor table by vocabulary id from
+    // vocab_begin on: a table that starts at succ_row0 is addressed from
+    // where its row 0 would be.
     dsv41_dspark_markov_bias(df_logits_, static_cast<int64_t>(QR) * V, step + offset, w_.pred_codebook,
-                             w_.succ_codebook, rank, h_.vocab_begin, V,
+                             w_.succ_codebook - static_cast<ptrdiff_t>(w_.succ_row0) * rank, rank, h_.vocab_begin, V,
                              step == 0 ? df_tokens_ : df_markov_prev_, step == 0 ? QR : 1, slots,
                              df_markov_logits_, V, 1, h_.stream);
     dflash2_topk_f32(df_markov_logits_, df_markov_ids_, df_markov_scores_, V, slots, K, h_.stream,
@@ -688,11 +1060,70 @@ void DFlash2Drafter::minimax_select(int slots, const int* reqs, bool capture) {
   }
 }
 
+// Inkling 2's recurrent head: the mask rows' base logits are corrected one
+// proposal after another. A step's state comes from the previous proposal
+// and from terms fixed for the block (its hidden rows and the feature of
+// the last committed position), and its latent biases the whole vocabulary
+// through the folded head. The corrected top-K meets across the ranks once
+// per step, as MiniMax's does, so every rank takes the same predecessor.
+void DFlash2Drafter::inkling2_select(int slots, const int* reqs, bool capture) {
+  if (reqs == nullptr) throw std::invalid_argument("inkling2 draft: the select needs its slots' requests");
+  const int H = h_.hidden, QR = cfg_.query_rows(), D = cfg_.drafts();
+  const int offset = cfg_.proposal_row_offset();
+  const int K = cfg_.selector_top_k, rank = cfg_.selector_rank;
+  const int64_t V = h_.vocab_count;
+  const bool sampled = capture && df_specs_ != nullptr;
+  const DFlash2Inkling2Weights& ink = w_.ink;
+  for (int k = 0; k < slots; ++k)
+    h_.load_step_feature(reqs[k], df_pos_ + static_cast<size_t>(k) * QR, df_frnn_ + static_cast<size_t>(k) * H);
+  ink2_draft_markov_context(df_h_, QR, offset, df_frnn_, ink.rnn_w, ink.rnn_bias, df_ctx_, slots, D, H, rank,
+                            h_.stream);
+  // The head stops once no later proposal can be verified: the pass's floor
+  // (the first slot's cell, written by the engine before the pass) against
+  // the slots' mean survival. A stopped step launches and returns at once.
+  ink2_draft_stop_reset(df_stop_, df_surv_, slots, h_.stream);
+  // An eager draft (a slot's first block, a host re-draft) is verified
+  // whole, so it reads the cell past the requests', zero in serving.
+  const float* floor = df_floor_h_ + (capture ? reqs[0] : h_.max_requests);
+  const bool gated = slots <= 16 && mma_gemv_shape_ok(ink.fold_w, df_latent_, static_cast<size_t>(rank), slots, rank);
+  for (int step = 0; step < D; ++step) {
+    ink2_draft_markov_step(df_ctx_, D, step, ink.rnn_w, H, ink.markov_w1, step == 0 ? df_tokens_ : df_markov_prev_,
+                           step == 0 ? QR : 1, df_state_, df_latent_, df_raw_, df_stop_, slots, rank, h_.stream);
+    // The latent through the folded head: one read of the folded matrix
+    // for every slot, then the released add and cap in place.
+    if (gated)
+      launch_mma_gemv_bf16_f32_gated(df_latent_, static_cast<size_t>(rank), ink.fold_w, df_markov_logits_, slots,
+                                     static_cast<int>(V), rank, static_cast<size_t>(V), df_stop_, h_.stream);
+    else
+      h_.gemm->matmul(df_latent_, ink.fold_w, df_markov_logits_, slots, static_cast<int>(V), rank, DType::BF16,
+                      GemmOut::F32, static_cast<size_t>(rank), h_.gemm_ws, h_.gemm_ws_bytes, h_.stream);
+    ink2_draft_markov_logits(df_logits_ + static_cast<size_t>(offset + step) * V, static_cast<int64_t>(QR) * V, V,
+                             ink.fold_b, cfg_.logit_softcap, df_markov_logits_, df_stop_, slots, h_.stream);
+    dflash2_topk_f32(df_markov_logits_, df_markov_ids_, df_markov_scores_, V, slots, K, h_.stream, df_topk_ws_,
+                     df_topk_ws_bytes_, df_stop_);
+    gather_candidates(slots, df_markov_ids_, df_markov_scores_, capture);
+    for (int k = 0; k < slots; ++k) {
+      const size_t ro = static_cast<size_t>(k) * QR;
+      const size_t po = sampled ? static_cast<size_t>(reqs[k]) * df_props_stride_ + step : 0;
+      dflash2_sample_candidates(
+          df_markov_ids_ + k * K, df_markov_scores_ + k * K, K, step, df_tok_ + k * D + step, df_markov_prev_ + k,
+          df_ids_ + (ro + step + offset) * K, h_.stream, sampled ? df_pos_ + ro + step + offset : nullptr,
+          sampled ? df_specs_ + reqs[k] : nullptr, sampled ? df_props_ + po : nullptr,
+          sampled && df_props_h_ != nullptr ? df_props_h_ + po : nullptr, 1 - offset);
+      // The draft has no confidence head: a proposal's own mass among the
+      // step's candidates is its acceptance estimate.
+      ink2_draft_confidence(df_markov_scores_ + k * K, df_markov_ids_ + k * K, df_tok_ + k * D + step, K,
+                            conf_fit_, df_conf_ + static_cast<size_t>(reqs[k]) * D + step, df_stop_, df_surv_ + k,
+                            sampled ? df_specs_ + reqs[k] : nullptr, h_.stream);
+    }
+    if (step + 1 < D) ink2_draft_stop(df_surv_, slots, floor, df_stop_, h_.stream);
+  }
+}
+
 // ---- the eager (re)drafts ---------------------------------------------------------
 
 bool DFlash2Drafter::draft(int req, int64_t bonus, std::vector<int32_t>* drafts) {
   if (!on_) throw std::logic_error("dflash2_draft: no drafter loaded");
-  const int H = h_.hidden;
   const int QR = cfg_.query_rows(), D = cfg_.drafts();
   const int64_t pos = h_.session_position(req);
   if (pos < 0 || pos + D + 1 > h_.max_context) return false;
@@ -707,7 +1138,7 @@ bool DFlash2Drafter::draft(int req, int64_t bonus, std::vector<int32_t>* drafts)
   }
   DGPP_CUDA_OK(cudaMemcpyAsync(df_pos_, df_io64_h_, QR * 8, cudaMemcpyHostToDevice, h_.stream));
   DGPP_CUDA_OK(cudaMemcpyAsync(df_tokens_, df_io64_h_ + QR, QR * 8, cudaMemcpyHostToDevice, h_.stream));
-  embed_gather_bf16(h_.embed, df_tokens_, df_resid_, QR, H, h_.stream);
+  embed_block(QR, false);
   h_.gemm_rows(QR, true);
   const int reqs[1] = {req};
   block_layers(1, reqs, /*capture=*/false);
@@ -736,7 +1167,6 @@ void DFlash2Drafter::draft_batch(const std::vector<int>& reqs, const std::vector
   const int S = static_cast<int>(reqs.size());
   if (S > df_batch_)
     throw std::invalid_argument("dflash2_draft_batch: batch exceeds the stacked scratch");
-  const int H = h_.hidden;
   const int QR = cfg_.query_rows(), D = cfg_.drafts();
   drafts->assign(static_cast<size_t>(S), {});
   // Admission first (no shared state touched): positions and block growth
@@ -770,7 +1200,7 @@ void DFlash2Drafter::draft_batch(const std::vector<int>& reqs, const std::vector
                                h_.stream));
   DGPP_CUDA_OK(cudaMemcpyAsync(df_tokens_, df_io64_h_ + static_cast<size_t>(df_batch_) * QR,
                                static_cast<size_t>(R) * 8, cudaMemcpyHostToDevice, h_.stream));
-  embed_gather_bf16(h_.embed, df_tokens_, df_resid_, R, H, h_.stream);
+  embed_block(R, false);
   h_.gemm_rows(R, true);
   block_layers(NS, creqs.data(), /*capture=*/false);
   block_select(NS, creqs.data(), /*capture=*/false);
@@ -791,7 +1221,6 @@ void DFlash2Drafter::capture_block_draft(int req, const PickVerdict* verdict, co
   if (verdict == nullptr) throw std::invalid_argument("session_graph_capture_block_draft: null verdict");
   if (!cap.graph_device_positions || !cap.graph_device_tokens)
     throw std::logic_error("session_graph_capture_block_draft: the step must be captured with device positions and tokens");
-  const int H = h_.hidden;
   const int QR = cfg_.query_rows(), D = cfg_.drafts();
   if ((cap.graph_feed_rows > 0 ? cap.graph_feed_rows : cap.decode_rows) != D + 1)
     throw std::logic_error("session_graph_capture_block_draft: the token feed is [next, drafts] (T = query rows)");
@@ -800,7 +1229,7 @@ void DFlash2Drafter::capture_block_draft(int req, const PickVerdict* verdict, co
   // follow (positions past the context -1: no state write).
   dflash2_stage_block(verdict, h_.session_pos + req, cfg_.mask_token_id, QR, h_.max_context, df_pos_,
                       df_tokens_, h_.stream);
-  embed_gather_bf16(h_.embed, df_tokens_, df_resid_, QR, H, h_.stream);
+  embed_block(QR, true);
   h_.gemm_rows(QR, true);
   const int reqs[1] = {req};
   block_layers(1, reqs, /*capture=*/true);
@@ -824,7 +1253,6 @@ void DFlash2Drafter::capture_block_draft_batch(const PickVerdict* verdicts, int 
     throw std::logic_error("session_graph_capture_block_draft_batch: requires the device-driven fixed batch of these slots");
   if (cap.graph_batch_map_source != nullptr)
     throw std::logic_error("session_graph_capture_block_draft_batch: the block draft takes slot q as request q (no compaction)");
-  const int H = h_.hidden;
   const int QR = cfg_.query_rows(), D = cfg_.drafts();
   // The persistent feed is the whole block per slot ([next, drafts] at
   // query rows); a reduced-row verify (engine.dflash_batch_rows) reads it
@@ -835,7 +1263,7 @@ void DFlash2Drafter::capture_block_draft_batch(const PickVerdict* verdicts, int 
   const int R = requests * QR;
   dflash2_stage_block_batched(verdicts, h_.session_pos, cfg_.mask_token_id, QR, requests, h_.max_context,
                               df_pos_, df_tokens_, h_.stream);
-  embed_gather_bf16(h_.embed, df_tokens_, df_resid_, R, H, h_.stream);
+  embed_block(R, true);
   h_.gemm_rows(R, true);
   std::vector<int> reqs(static_cast<size_t>(requests));
   for (int q = 0; q < requests; ++q) reqs[static_cast<size_t>(q)] = q;

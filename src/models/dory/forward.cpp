@@ -233,7 +233,7 @@ void DoryModel::graph_prepare() {
 
 void DoryModel::reset_slot_state(int req) { pool_.release_request_blocks(req, stream_); }
 
-GlmSpecSegments DoryModel::spec_segments(int, int) const { return GlmSpecSegments{}; }
+SpecSegments DoryModel::spec_segments(int, int) const { return SpecSegments{}; }
 
 void DoryModel::write_state_snapshot(int, uint8_t* d, int) {
   DGPP_CUDA_OK(cudaMemsetAsync(d, 0, kSnapshotStamp, stream_));

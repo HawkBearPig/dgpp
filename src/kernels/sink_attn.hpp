@@ -37,8 +37,11 @@
 //               rows of one request overlaid on the staged tiles from the
 //               projection, never read from the cache another block is
 //               writing; the last block per (row, kv head) combines);
-//   prefill     the query-tiled tensor-core form (a block per 64 query
-//               vectors stages each 32-token tile once; mma.sync bf16).
+//   prefill     the query-tiled tensor-core form (a block per 128 query
+//               vectors takes them through each 32-token tile, which four
+//               more warps stage a tile ahead; mma.sync bf16);
+//   rows        the partials of a decode pass on the tensor cores: a run of
+//               one request's rows through each tile together, for combine.
 //
 // Every kernel is deterministic and capturable. Cache layout: bf16 K
 // [slots, kv_heads * qk] and V [slots, kv_heads * 128] per layer, or the
@@ -62,6 +65,9 @@ constexpr int kSinkAttnFusedMaxRows = 64;
 // each K/V tile for: the kernel's arithmetic intensity on the cache bytes.
 // The query heads per kv head must divide it.
 constexpr int kSinkAttnPrefillQueryVecs = 128;
+// Query vectors a decode block of the rows form takes: a run of rows x the
+// query heads of one kv head.
+constexpr int kSinkAttnRowsQueryVecs = 64;
 
 // Whether the kernels are compiled for this qk width (192 or 128).
 bool sink_attn_supported(int qk_dim);
@@ -96,6 +102,13 @@ void sink_qkv_finish(int qk_dim, const float* qkv, int64_t qkv_stride, const Sin
                      int block_tokens, uint16_t* q_out, int64_t q_out_stride, uint16_t* k_cache,
                      uint16_t* v_cache, cudaStream_t stream, float* k_scale = nullptr, float* v_scale = nullptr);
 
+// The direct form of an fp8 cache (fp8_direct, partial and prefill): the
+// kernels read a code as its own value, exact in bf16, and apply a token's K
+// scale once to its score and its V scale once to its probability before
+// that is rounded. In exact arithmetic these are the products over the
+// scaled rows. The other fp8 form multiplies and rounds every element, and
+// is bitwise the bf16 kernels over those rounded rows.
+//
 // The partials of row r, split s, head h: m_ws / l_ws fp32 [rows, n_split,
 // local_heads], c_ws fp32 [rows, n_split, local_heads, 128]. q: bf16 rows
 // of local_heads x qk_dim (row stride q_stride, heads contiguous). Every
@@ -108,12 +121,65 @@ void sink_attn_partial(int qk_dim, const uint16_t* q, int64_t q_stride, const ui
                        int n_split, int local_heads, int kv_heads, int block_tokens, const int32_t* block_tables,
                        int blocks_per_request, int window, float scale, const float* sink, float* m_ws,
                        float* l_ws, float* c_ws, cudaStream_t stream, const float* k_scale = nullptr,
-                       const float* v_scale = nullptr);
+                       const float* v_scale = nullptr, bool fp8_direct = false);
 
 // out[r, h * 128 + d] = bf16(sum_s e^(m_s - M) c_s / sum_s e^(m_s - M) l_s)
 // (0 when every split is empty); out rows local_heads * 128 wide.
 void sink_attn_combine(const float* m_ws, const float* l_ws, const float* c_ws, int rows, int n_split,
                        int local_heads, uint16_t* out, cudaStream_t stream);
+
+// The decode pass's partials on the tensor cores (kernels/sink_attn_rows.cu):
+// sink_attn_partial's workspaces, for sink_attn_combine, from blocks that
+// take a run of rows together. A run is neighbouring rows of one request
+// at consecutive positions with one split geometry (the first visible
+// token and the tiles a split), up to sink_attn_rows_per_block of them: a
+// pass's verify rows on a layer without a window. A block stages each K/V
+// tile once for the run and scores it with the prefill kernel's mma
+// arithmetic, so the keys cross the memory bus once a run and not once a
+// row. A row's tiles sit in the splits sink_attn_partial gives it, and its
+// partials do not depend on the rows it shares a block with. The products
+// are sink_attn_partial's (the direct form's scaled probability as three
+// bf16 pieces that sum to it), and the tensor core sums them in its own
+// order. The query heads per kv head must divide 64.
+//
+// union_runs: a run is any neighbouring rows of one request at consecutive
+// positions, whatever their geometry, and the splits partition the run's
+// range from its first row's first visible token to its last row's
+// position. Rows under a window that slides with them then share their
+// keys. A row's partials depend on its run, as they do on the split count:
+// for rows that only propose (a draft block's).
+//
+// A block fills an SM, so the splits that pay are the SMs over the kv
+// heads: sink_attn_rows_splits gives that count, at most max_splits.
+struct SinkAttnRowsArgs {
+  const uint16_t* q = nullptr;
+  int64_t q_stride = 0;
+  const uint16_t* k_cache = nullptr;
+  const uint16_t* v_cache = nullptr;
+  const float* k_scale = nullptr;  // fp8 cache: both planes; bf16: both null
+  const float* v_scale = nullptr;
+  bool fp8_direct = false;
+  bool union_runs = false;
+  const int32_t* req_ids = nullptr;
+  const int64_t* pos = nullptr;
+  int rows = 0;
+  int n_split = 1;
+  int local_heads = 0;
+  int kv_heads = 0;
+  int block_tokens = 0;
+  const int32_t* block_tables = nullptr;
+  int blocks_per_request = 0;
+  int window = 0;
+  float scale = 1.0f;
+  const float* sink = nullptr;
+  float* m_ws = nullptr;  // [rows, n_split, local_heads]
+  float* l_ws = nullptr;
+  float* c_ws = nullptr;  // [rows, n_split, local_heads, 128]
+};
+
+int sink_attn_rows_per_block(int local_heads, int kv_heads);
+int sink_attn_rows_splits(int kv_heads, int max_splits);
+void sink_attn_partial_rows(int qk_dim, const SinkAttnRowsArgs& a, cudaStream_t stream);
 
 // The fused decode launch's arguments (the counters: an int per (row, kv
 // head) that the kernel leaves zero again — allocate zeroed, never touch
@@ -164,6 +230,7 @@ struct SinkAttnPrefillArgs {
   const uint16_t* v_cache = nullptr;
   const float* k_scale = nullptr;  // fp8 cache: both planes; bf16: both null
   const float* v_scale = nullptr;
+  bool fp8_direct = false;         // fp8 cache: the direct form (below)
   const int32_t* req_ids = nullptr;
   const int64_t* pos = nullptr;
   int rows = 0;

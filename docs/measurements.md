@@ -74,6 +74,45 @@ run shows drops, retries, unstable throughput, or latency spikes, collect
 before/after pause, discard, retry, and out-of-buffer counters and inspect the
 switch configuration. No switch policy is inferred here.
 
+### Packet loss under incast (2026-12-03, four nodes)
+
+The switch is a MikroTik CRS804-4DDQ on RouterOS 7.20.8. Its LLDP frames
+advertise priority flow control off for every priority. The nodes' ports
+accept and send pause frames (`ethtool -a`: RX on, TX on) and have received
+none since boot. Each has sent 680 to 2,460, none of them during the runs
+below.
+
+`ib_write_bw` into the head node, 1 MiB messages, one queue pair a flow, 5 s:
+
+| senders | functions a sender | a flow | into the port | sequence errors | packets lost |
+|---|---:|---:|---:|---:|---:|
+| 1 | 1 | 109.2 Gb/s | 109.2 Gb/s | 0 | 0 |
+| 1 | 2 | 97.9 Gb/s | 195.8 Gb/s | 0 | 0 |
+| 2 | 1 | 59.9 Gb/s | 119.8 Gb/s | 0 | 0 |
+| 3 | 1 | 39.9 Gb/s | 119.7 Gb/s | 0 | 0 |
+| 3 | 2 | 32.6 Gb/s | 195.6 Gb/s | 67 | 991 of 33.9 million |
+
+Packets lost is the four ports' transmitted packets less their received
+packets (`tx_packets_phy`, `rx_packets_phy`). The nodes' discard counters
+(`rx_discards_phy`, `rx_out_of_buffer`) did not move in any run, so the
+switch drops them. Three senders that fill the receiver's port lose one
+packet in 34,000. One receiving function takes about 120 Gb/s, and the
+NICs' congestion control shares it between senders without loss.
+
+The engine's paths on the same fabric (Ergo, `ergo_forward_check`):
+
+| path | traffic | sequence errors | packets lost |
+|---|---|---:|---:|
+| decode folds on the flag transport, four requests, 800 steps | 104,000 folds of up to 590 KiB | 0 | 0 |
+| the fold alone on the flag transport, 1.1 MB rows | 20,000 folds | 0 | 0 |
+| a 68-token prefill (stream collectives and paced bulk) | 1.0 million packets | 0 | 0 |
+| a 1,024-token prefill (paced bulk) | 11.5 million packets | 27 to 40 | about 360 |
+
+A paced bulk fold loses one packet in 32,000, the fabric's rate. Global
+pause or priority flow control on the switch's four ports would remove the
+drops. `rdma statistic qp bind` gives one queue pair its own counter, which
+separates the bus's latency and bulk queue pairs on a node.
+
 ## Project RC protocol measurements
 
 The audit found unsignaled sends mislabeled as signaled and CQ polls writing

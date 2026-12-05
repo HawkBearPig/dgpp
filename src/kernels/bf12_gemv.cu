@@ -234,6 +234,106 @@ void launch_multi_rows(const Bf12GemvMulti& mp, bool out_f32, int k, cudaStream_
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
+// The multi-problem WIDE kernel (2026-11-28): bf12_gemv_wide_kernel's work
+// with the block's problem picked from the prefix table, so up to four packed
+// matrices of one k share a launch at five to eight rows too — and at the
+// narrow counts whose whole rows pass the smem bound. A looped Inkling 2
+// visit hands it its three controllers' rank-64 projections (442 KB each, a
+// launch of their own cost 15 us against 2 us of bytes) and every visit its
+// query, key and value projections. Each warp runs the single launch's
+// windows, loads and reduction for its row: every output is bitwise its own
+// launch's.
+template <int kRows, bool kOutF32>
+__global__ void bf12_gemv_wide_multi_kernel(Bf12GemvMulti mp, int k, size_t row_bytes) {
+  dgpp_pdl_wait();
+  extern __shared__ __align__(16) uint16_t sx[];
+  const int bid = static_cast<int>(blockIdx.x);
+  int which = 0;
+#pragma unroll
+  for (int i = 0; i < 3; ++i) which += (i + 1 < mp.n && bid >= mp.block_end[i]) ? 1 : 0;
+#define DGPP_PICK(field) \
+  (which == 0 ? mp.p[0].field : which == 1 ? mp.p[1].field : which == 2 ? mp.p[2].field : mp.p[3].field)
+  const uint16_t* act = DGPP_PICK(act);
+  const size_t act_stride = DGPP_PICK(act_row_stride);
+  const uint8_t* w = DGPP_PICK(packed.packed);
+  const uint32_t* rows = DGPP_PICK(packed.rows);
+  const uint32_t* esc = DGPP_PICK(packed.esc);
+  const uint16_t* raw = DGPP_PICK(packed.raw);
+  void* out = DGPP_PICK(out);
+  const int n = DGPP_PICK(n);
+#undef DGPP_PICK
+  const int block0 = which == 0 ? 0 : which == 1 ? mp.block_end[0] : which == 2 ? mp.block_end[1] : mp.block_end[2];
+  const int warp = threadIdx.x / 32;
+  const int lane = threadIdx.x % 32;
+  const int row = (bid - block0) * gemv::kWarps + warp;
+  // A warp past n keeps staging and meeting the barriers (they are the
+  // block's), and consumes nothing.
+  const bool live = row < n;
+  const Tail tl = tail_of(k);
+  const int nsb = tl.nsb;
+  const int windows = nsb + (tl.cols != 0 ? 1 : 0);
+  const uint8_t* wr = w + static_cast<size_t>(live ? row : 0) * row_bytes;
+  const uint32_t eb = live ? rows[2 * row] : 0u;
+  const uint32_t base23 = live ? rows[2 * row + 1] : 0u;
+  const uint32_t ee = live ? rows[2 * row + 2] : 0u;
+  const bool raw_row = (base23 & kBf12RawRow) != 0u;
+  const uint16_t* raw_w = raw + static_cast<size_t>(base23 & ~kBf12RawRow) * k;
+  float acc[kRows];
+#pragma unroll
+  for (int r = 0; r < kRows; ++r) acc[r] = 0.f;
+  for (int wi = 0; wi < windows; ++wi) {
+    const bool tail = wi >= nsb;
+    const int cols = tail ? tl.cols : kBf12Super;  // the staged window's row stride too
+    gemv::stage_activations<kRows>(act + static_cast<size_t>(wi) * kBf12Super, act_stride, cols, sx);
+    __syncthreads();
+    if (live) {
+      const int cw = lane * 8;                 // the window's column
+      const int cb = wi * kBf12Super + cw;     // the row's
+      if (raw_row) {
+        raw_window<kRows>(raw_w, wi * kBf12Super, cols, sx, cols, lane, acc);
+      } else if (tail) {
+        bf12_gemv::TailLoads v;
+        bf12_gemv::load_tail(wr + static_cast<size_t>(nsb) * kBf12SuperBytes, tl, lane, v);
+        bf12_gemv::consume_tail<kRows>(v, tl, lane, base23, sx, cols, cw, cb, esc, eb, ee, acc);
+      } else {
+        const uint8_t* p = wr + static_cast<size_t>(wi) * kBf12SuperBytes + lane * 16;
+        const uint4 a = *reinterpret_cast<const uint4*>(p);
+        const uint4 b = *reinterpret_cast<const uint4*>(p + 512);
+        const uint4 e = *reinterpret_cast<const uint4*>(p + 1024);
+        consume_step<kRows>(a.x, a.y, e.x, base23, sx, kBf12Super, cw, cb, esc, eb, ee, acc);
+        consume_step<kRows>(a.z, a.w, e.y, base23, sx, kBf12Super, cw + 256, cb + 256, esc, eb, ee, acc);
+        consume_step<kRows>(b.x, b.y, e.z, base23, sx, kBf12Super, cw + 512, cb + 512, esc, eb, ee, acc);
+        consume_step<kRows>(b.z, b.w, e.w, base23, sx, kBf12Super, cw + 768, cb + 768, esc, eb, ee, acc);
+      }
+    }
+    // Everyone is done with sx before it is restaged.
+    if (wi + 1 < windows) __syncthreads();
+  }
+  if (!live) return;
+  gemv::warp_reduce<kRows>(acc);
+  if (lane != 0) return;
+#pragma unroll
+  for (int r = 0; r < kRows; ++r) {
+    const size_t at = static_cast<size_t>(r) * n + row;
+    if (kOutF32)
+      static_cast<float*>(out)[at] = acc[r];
+    else
+      static_cast<uint16_t*>(out)[at] = float_to_bf16_bits(acc[r]);
+  }
+}
+
+template <int kRows>
+void launch_wide_multi(const Bf12GemvMulti& mp, bool out_f32, int k, cudaStream_t stream) {
+  const dim3 grid(static_cast<unsigned>(mp.block_end[mp.n - 1]));
+  const size_t smem = gemv::smem_bytes(kRows, kBf12Super);
+  const size_t rb = bf12_row_bytes(k);
+  if (out_f32)
+    bf12_gemv_wide_multi_kernel<kRows, true><<<grid, gemv::kThreads, smem, stream>>>(mp, k, rb);
+  else
+    bf12_gemv_wide_multi_kernel<kRows, false><<<grid, gemv::kThreads, smem, stream>>>(mp, k, rb);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+
 template <int kRows>
 void launch_wide(const uint16_t* act, size_t act_stride, const Bf12Matrix& w, void* out,
                  bool out_f32, cudaStream_t stream) {
@@ -571,6 +671,10 @@ void launch_bf12_gemv_multi(const Bf12GemvProblem* problems, int n_problems, boo
                             int k, cudaStream_t stream) {
   if (n_problems <= 0 || n_problems > kBf12GemvMaxProblems || problems == nullptr)
     throw std::invalid_argument("bf12_gemv_multi: 1..4 problems");
+  if (m < 1 || m > kBf12MaxRows) throw std::invalid_argument("bf12_gemv_multi: m outside 1..8");
+  // The single launch's rule (launch_bf12_gemv): whole staged rows while
+  // they fit, the windowed form past them.
+  const bool wide = !(m <= gemv::kMaxRows && gemv::smem_fits(m, k));
   Bf12GemvMulti mp{};
   mp.n = n_problems;
   int blocks = 0;
@@ -580,10 +684,9 @@ void launch_bf12_gemv_multi(const Bf12GemvProblem* problems, int n_problems, boo
     if (p.packed.packed != nullptr) {
       if (!bf12_gemv_accepts(p.packed, m) || p.packed.k != k || p.packed.n != p.n)
         throw std::invalid_argument("bf12_gemv_multi: the companion's shape disagrees with the problem");
-      if (m > gemv::kMaxRows || !gemv::smem_fits(m, k))
-        throw std::invalid_argument("bf12_gemv_multi: rows outside the narrow GEMV contract");
-    } else if (!p.weight || !bf16_gemv_accepts(p.weight, m, k)) {
-      throw std::invalid_argument("bf12_gemv_multi: shape outside the GEMV contract");
+    } else if (wide || !p.weight || !bf16_gemv_accepts(p.weight, m, k)) {
+      throw std::invalid_argument(wide ? "bf12_gemv_multi: the wide rows take packed matrices only"
+                                       : "bf12_gemv_multi: shape outside the GEMV contract");
     }
     if (p.act_row_stride < static_cast<size_t>(k))
       throw std::invalid_argument("bf12_gemv_multi: activation stride narrower than k");
@@ -592,6 +695,19 @@ void launch_bf12_gemv_multi(const Bf12GemvProblem* problems, int n_problems, boo
     mp.block_end[i] = blocks;
   }
   for (int i = n_problems; i < 4; ++i) mp.block_end[i] = blocks;
+  if (wide) {
+    switch (m) {
+      case 2: launch_wide_multi<2>(mp, out_f32, k, stream); break;
+      case 3: launch_wide_multi<3>(mp, out_f32, k, stream); break;
+      case 4: launch_wide_multi<4>(mp, out_f32, k, stream); break;
+      case 5: launch_wide_multi<5>(mp, out_f32, k, stream); break;
+      case 6: launch_wide_multi<6>(mp, out_f32, k, stream); break;
+      case 7: launch_wide_multi<7>(mp, out_f32, k, stream); break;
+      case 8: launch_wide_multi<8>(mp, out_f32, k, stream); break;
+      default: throw std::invalid_argument("bf12_gemv_multi: one row is never wide");
+    }
+    return;
+  }
   switch (m) {
     case 1: launch_multi_rows<1>(mp, out_f32, k, stream); break;
     case 2: launch_multi_rows<2>(mp, out_f32, k, stream); break;

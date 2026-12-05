@@ -14,8 +14,10 @@ bool raise_memlock_soft_limit(std::string* error = nullptr);
 // Capture before registration: a failed ibv_reg_mr rolls back its page charge.
 std::string memlock_status();
 
-// Pins every page the process currently maps into RAM (mlockall
-// MCL_CURRENT) and reports what happened.
+// Pins the pages of the process's current mappings into RAM as they are
+// touched (mlockall MCL_CURRENT | MCL_ONFAULT) and reports what happened. A
+// page nothing has touched stays on disk: the libraries' unused text is not
+// read in to be locked.
 //
 // Why a serving process wants this: the decode loop's host side is a few
 // hundred kilobytes of hot code and tables (tokenizer vocab, pick scratch,
@@ -37,10 +39,21 @@ std::string memlock_status();
 // (optional) receives the kernel's VmLck figure for the log line.
 bool lock_process_memory(std::string* error, size_t* locked_bytes = nullptr);
 
+// What the driver keeps for the device memory it hands out, as a share of
+// that memory: a page array, a descriptor and an IOMMU entry for every 4 KiB
+// page. Measured on a GB10 node holding 114.59 GiB for Ergo at world 4: 1.55
+// GiB (0.70 GiB of page arrays in vmalloc, 0.63 GiB of kernel slab and 0.22
+// GiB of IOMMU page tables). The memory checks add it to what they are about
+// to allocate, so they compare a node's free memory with what it will lose.
+inline constexpr double kDevicePageRecordShare = 0.0135;
+
 // /proc/meminfo's MemAvailable in bytes (0 when unreadable): what the kernel
-// will hand out once it reclaims the page cache — which cudaMemGetInfo's
-// "free" on the GB10's unified pool does not count (after one resident load
-// the checkpoint's file pages sit in that cache, reclaimable).
+// will hand out. It counts the page cache the kernel can drop, which
+// cudaMemGetInfo's "free" on the GB10's unified pool does not (after one
+// resident load the checkpoint's file pages sit in that cache), and it
+// leaves out what the kernel never hands out and that figure counts: the
+// low-memory zone's reserve (0.48 GiB on a GB10 node) and the watermarks
+// (0.1 to 0.3 GiB).
 size_t host_memory_available_bytes();
 
 // The process's resident memory split the way the residual ledger needs

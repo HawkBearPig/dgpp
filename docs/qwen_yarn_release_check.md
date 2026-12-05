@@ -64,7 +64,7 @@ hardware, and it belongs next to the deployment, not in a CI job.
 CONFIG=deploy/cluster_qwen-3.8-flash-next_nvfp4_w2_yarn512k.json
 cp deploy/cluster_qwen-3.8-flash-next_nvfp4_w2_yarn512k.example.json "$CONFIG"
 
-# 1. The plan first: it must fit under the 4 GiB headroom on both ranks.
+# 1. The plan first: it must fit under the 3 GiB headroom on both ranks.
 build-release/dgpp-serve --config "$CONFIG" --memory-plan   # or via dgpp-cluster up
 
 # 2. The world up, on an otherwise idle cluster.

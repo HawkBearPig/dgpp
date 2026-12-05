@@ -92,7 +92,7 @@ float fixture_f32(const Fixture& fx, const std::string& name) {
 }
 
 // An NVFP4 view against the checkpoint's row / column slice of `base`.
-void check_fp4(const Fixture& fx, const dgpp::GlmFp4Matrix& m, const std::string& base, bool rows_slice,
+void check_fp4(const Fixture& fx, const dgpp::Fp4Matrix& m, const std::string& base, bool rows_slice,
                int64_t start, int64_t count, const std::string& tag) {
   const auto& ep = fx.expected(base + ".weight");
   const int64_t N = ep.shape[0], K = ep.shape[1] * 2;
@@ -111,7 +111,7 @@ void check_fp4(const Fixture& fx, const dgpp::GlmFp4Matrix& m, const std::string
 
 // A requantized draft matrix against its BF16 source slice: the decoded
 // values within the format's error.
-void check_requant(const Fixture& fx, const dgpp::GlmFp4Matrix& m, const std::string& base, bool rows_slice,
+void check_requant(const Fixture& fx, const dgpp::Fp4Matrix& m, const std::string& base, bool rows_slice,
                    int64_t start, int64_t count, const std::string& tag) {
   const auto& e = fx.expected(base + ".weight");
   const int64_t N = e.shape[0], K = e.shape[1];

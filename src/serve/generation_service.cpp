@@ -1,6 +1,9 @@
 #include "serve/generation_service.hpp"
+#include "serve/api_name.hpp"
 #include "serve/image_inputs.hpp"
 #include "text/dsv41_prompt.hpp"
+#include "text/inkling_tool_grammar.hpp"
+#include "text/json_call_schema.hpp"
 #include "text/minimax_tool_grammar.hpp"
 
 #include <mutex>
@@ -76,16 +79,6 @@ bool bounded_integer(const minijson::Value& v, int64_t lo, int64_t hi) {
   const double x = v.as_double();
   return v.is_number() && std::isfinite(x) && x == std::floor(x) &&
          x >= static_cast<double>(lo) && x <= static_cast<double>(hi);
-}
-
-bool api_name_ok(const minijson::Value* value) {
-  if (!value || !value->is_string()) return false;
-  const auto name = value->as_string();
-  return !name.empty() && name.size() <= 64 &&
-         std::all_of(name.begin(), name.end(), [](unsigned char c) {
-           return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-                  (c >= '0' && c <= '9') || c == '_' || c == '-';
-         });
 }
 
 // OpenAI finish_reason from the scheduler's retire reason. A turn that
@@ -411,7 +404,7 @@ std::string model_object(const ServiceConfig& scfg, const std::string& model_id,
                          bool sampling_available, const sample::Params& d, bool tools_available,
                          bool constraints_available, bool reasoning_in_content,
                          const ModelFrontend& frontend, bool images_available,
-                         bool video_available) {
+                         bool video_available, bool loop_guidance_available) {
   std::string out;
   out.append("{\"id\":");
   append_json_string(&out, model_id);
@@ -433,6 +426,11 @@ std::string model_object(const ServiceConfig& scfg, const std::string& model_id,
   append_json_float(&out, d.frequency_penalty);
   out.append(",\"presence_penalty\":");
   append_json_float(&out, d.presence_penalty);
+  // A deployment with loop guidance names the strength a request inherits.
+  if (loop_guidance_available) {
+    out.append(",\"loop_guidance_strength\":");
+    append_json_float(&out, d.loop_guidance < 0.0f ? 0.0f : d.loop_guidance);
+  }
   out.append("}},\"tools\":{\"available\":");
   out.append(tools_available ? "true" : "false");
   out.append(",\"constrained\":");
@@ -567,6 +565,11 @@ GenerationService::GenerationService(const ServiceConfig& cfg,
   std::sort(boundary_ids_.begin(), boundary_ids_.end());
   boundary_ids_.erase(std::unique(boundary_ids_.begin(), boundary_ids_.end()),
                       boundary_ids_.end());
+  turn_marker_id_ = frontend_->self_opened_turn_marker();
+  if (turn_marker_id_ >= 0 &&
+      !std::binary_search(boundary_ids_.begin(), boundary_ids_.end(), turn_marker_id_))
+    throw std::invalid_argument(
+        "GenerationService: the self-opened turn marker is not one of the frontend's boundary tokens");
   const auto defaults = minijson::parse(cfg_.default_chat_template_kwargs);
   if (!defaults.root.is_object() ||
       cfg_.default_chat_template_kwargs.find_first_not_of(" \t\r\n", defaults.consumed) !=
@@ -593,13 +596,17 @@ GenerationService::GenerationService(const ServiceConfig& cfg,
   default_chat_template_kwargs_ = defaults.root;
   if (sched_.prefix_slots() > 0)
     DGPP_LOG_INFO(
-        "serve: prefix cache on — {} snapshot slots, {} boundary token(s)",
-        sched_.prefix_slots(), boundary_ids_.size());
+        "serve: prefix cache on — {} snapshot slots, {} boundary token(s){}",
+        sched_.prefix_slots(), boundary_ids_.size(),
+        turn_marker_id_ >= 0 ? ", turns cut one token before the next speaker's marker" : "");
   // The sampling surface: the defaults must be a valid spec (an operator
   // error otherwise), and an engine that cannot draw serves GREEDY defaults
   // — loudly — rather than a stochastic mode it would silently ignore.
   sample::validate_params(cfg_.sampling_defaults);
   sampling_available_ = engine_->supports_sampling();
+  loop_guidance_available_ = engine_->supports_loop_guidance();
+  if (!loop_guidance_available_ && cfg_.sampling_defaults.loop_guidance > 0.0f)
+    throw std::invalid_argument("GenerationService: a default loop guidance strength needs an engine with loop guidance");
   if (!sampling_available_ && cfg_.sampling_defaults.temperature > 0.0f) {
     DGPP_LOG_WARN(
         "serve: the bound engine cannot sample yet — the model's default "
@@ -762,13 +769,13 @@ void GenerationService::preparation_loop() {
     result.started = std::chrono::steady_clock::now();
     if (!stopped && !job->cancelled.load()) {
       try {
-        if (job->request.path == "/v1/chat/completions") {
-          if (!job->file_processed && FileInputs::needed(job->request))
-            result.needs_file = true;
-          else
-            prepare_chat_completions(job->request, result);
-        } else
+        if (job->request.path == "/v1/completions")
           prepare_completions(job->request, result);
+        else if (job->request.path == "/v1/chat/completions" &&
+                 !job->file_processed && FileInputs::needed(job->request))
+          result.needs_file = true;
+        else
+          prepare_chat_completions(job->request, result);
       } catch (const std::exception& e) {
         respond_error(result, 500, std::string("handler error: ") + e.what(), "server_error");
       } catch (...) {
@@ -1091,8 +1098,17 @@ bool GenerationService::parse_sampling(const dgpp::minijson::Value& body,
       !field("presence_penalty", -2.0, 2.0, false,
              [&](double x) { p.presence_penalty = static_cast<float>(x); }) ||
       !field("frequency_penalty", -2.0, 2.0, false,
-             [&](double x) { p.frequency_penalty = static_cast<float>(x); }))
+             [&](double x) { p.frequency_penalty = static_cast<float>(x); }) ||
+      !field("loop_guidance_strength", 0.0, 2.0, false,
+             [&](double x) { p.loop_guidance = static_cast<float>(x); }))
     return false;
+  if (p.loop_guidance > 0.0f && !loop_guidance_available_) {
+    respond_error(w, 400,
+                  "loop_guidance_strength moves the logits away from an earlier pass of a looped model; this "
+                  "deployment runs without engine.loop_guidance. Omit the field or set it to 0",
+                  "invalid_request_error", "loop_guidance_strength", "loop_guidance_unsupported");
+    return false;
+  }
   if (const auto* s = optional_field(body, "seed")) {
     if (s->kind() != minijson::Value::Kind::Int) {
       respond_error(w, 400, "seed must be a signed 64-bit integer", "invalid_request_error", "seed");
@@ -1135,8 +1151,8 @@ bool GenerationService::parse_sampling(const dgpp::minijson::Value& body,
 // The chat request's conversation and tools (M6 6f)
 // ---------------------------------------------------------------------------
 
-bool GenerationService::parse_chat(const dgpp::minijson::Value& body,
-                                   PreparedRequest& w, ChatPlan* plan) {
+bool GenerationService::parse_chat(const dgpp::minijson::Value& body, PreparedRequest& w,
+                                   ChatPlan* plan, const ResponsesRequest* responses) {
   using dgpp::minijson::Member;
   using dgpp::minijson::Value;
   const auto refuse = [&](const std::string& message, const std::string& param,
@@ -1200,6 +1216,15 @@ bool GenerationService::parse_chat(const dgpp::minijson::Value& body,
     }
     normalized_tools = Value::make_array(std::move(entries));
     tools = &normalized_tools;
+  }
+  Value prefix_tools, positioned_messages, active_tools;
+  const bool positioned = responses && !responses->updates.empty();
+  if (positioned) {
+    const bool initial_system_only = markers_.tool_format() == dgpp::text::ToolFormat::kQwenXml;
+    active_tools = responses->position_tools(normalized_tools, initial_system_only, prefix_tools,
+                                             positioned_messages, plan->custom_tools);
+    tools = &active_tools;
+    messages = &positioned_messages;
   }
   const auto is_custom = [&](std::string_view name) {
     return std::find(plan->custom_tools.begin(), plan->custom_tools.end(), name) != plan->custom_tools.end();
@@ -1364,6 +1389,8 @@ bool GenerationService::parse_chat(const dgpp::minijson::Value& body,
     }
     g.parallel = parallel;
     if (g.active() && !constraints_available()) {
+      if (responses && (responses->compact || (positioned && choice == Choice::kNone)))
+        return refuse("disabling tools retained in the prompt requires a tool-call mask", "tools");
       // tool_choice none is served by leaving the tools out of the render
       // on any engine (the grammar is belt and braces), and auto with
       // parallel calls asked for no guarantee; required, named and
@@ -1391,9 +1418,25 @@ bool GenerationService::parse_chat(const dgpp::minijson::Value& body,
         // the keyword path, a non-strict one leaves that value free.
         std::vector<std::string> warnings, notes;
         try {
+          // The formats whose arguments are not GLM's typed values keep
+          // every property's schema: MiniMax's recursive XML, Inkling 2's
+          // JSON call body and the JSON call format's.
+          const bool inkling = markers_.tool_format() == dgpp::text::ToolFormat::kInkling;
+          const bool json_call = markers_.tool_format() == dgpp::text::ToolFormat::kJsonCall;
           g.tools.push_back(
               dgpp::text::grammar_tool_from_function(def, &warnings, &notes,
-                markers_.tool_format() == dgpp::text::ToolFormat::kMiniMax));
+                markers_.tool_format() == dgpp::text::ToolFormat::kMiniMax || inkling || json_call));
+          // Refuse a schema the call grammar cannot compile at the request
+          // boundary, before a worker or a peer rank configures it.
+          if (json_call) (void)dgpp::text::compile_json_call_schema({&g.tools.back()}, "arguments", "parameters");
+          if (inkling) {
+            GrammarSpec one;
+            one.mode = GrammarSpec::Mode::kAuto;
+            one.tools.push_back(g.tools.back());
+            // Refuse a schema the call grammar cannot compile at the
+            // request boundary, before a worker or a peer rank configures it.
+            dgpp::text::InklingToolGrammar validate(nullptr, one);
+          }
           if (markers_.tool_format() == dgpp::text::ToolFormat::kMiniMax) {
             GrammarSpec one;
             one.tools.push_back(g.tools.back());
@@ -1893,16 +1936,25 @@ bool GenerationService::parse_chat(const dgpp::minijson::Value& body,
   }
 
   // ---- the template globals ----------------------------------------------
+  if (responses && markers_.tool_format() == dgpp::text::ToolFormat::kQwenXml) {
+    try {
+      prepare_qwen_responses_history(msgs);
+    } catch (const std::invalid_argument& e) {
+      return refuse(e.what(), "input");
+    }
+  }
   std::vector<Member> globals;
   globals.push_back(Member{"messages", Value::make_array(std::move(msgs))});
-  if (have_tools && choice != Choice::kNone) {
+  const auto* render_tools = positioned ? &prefix_tools : tools;
+  if (render_tools && !render_tools->items().empty() &&
+      (choice != Choice::kNone || (responses && responses->compact))) {
     // Keep function fields in their original wrapped or flat shape, plus
     // DeepSeek-V4.1 namespaces so rendered names agree with the tool grammar.
     // Omit unrelated metadata, such as BFCL's function-level response schemas.
     // DGPP_TOOLS_RAW=1 renders the tools verbatim.
     static const bool raw = std::getenv("DGPP_TOOLS_RAW") != nullptr;
     if (raw) {
-      globals.push_back(Member{"tools", *tools});
+      globals.push_back(Member{"tools", *render_tools});
     } else {
       const bool dsml = markers_.dsml_namespaces();
       const auto keep_function_field = [dsml](std::string_view key) {
@@ -1910,7 +1962,7 @@ bool GenerationService::parse_chat(const dgpp::minijson::Value& body,
                (dsml && key == "namespace");
       };
       std::vector<Value> clean;
-      for (const Value& t : tools->items()) {
+      for (const Value& t : render_tools->items()) {
         if (!t.is_object()) {
           clean.push_back(t);
           continue;
@@ -1993,7 +2045,7 @@ void GenerationService::handle(const HttpRequest& req,
     enqueue_file_work(req, w, false);
     return;
   }
-  if (p == "/v1/chat/completions" || p == "/v1/completions") {
+  if (p == "/v1/chat/completions" || p == "/v1/completions" || p == "/v1/responses") {
     if (req.method != "POST") {
       respond_error(w, 405, req.method + " is not allowed here; use POST",
                     "invalid_request_error");
@@ -2200,6 +2252,10 @@ bool GenerationService::parse_stream_options(const minijson::Value& body, Prepar
 
 void GenerationService::prepare_chat_completions(const HttpRequest& req,
                                               PreparedRequest& w) {
+  if (req.path == "/v1/responses" && !valid_utf8(req.body)) {
+    respond_error(w, 400, "Responses input must be UTF-8", "invalid_request_error", "body");
+    return;
+  }
   dgpp::minijson::ParseResult parsed;
   try {
     parsed = dgpp::minijson::parse_document(req.body);
@@ -2208,7 +2264,16 @@ void GenerationService::prepare_chat_completions(const HttpRequest& req,
                   "invalid_request_error", "body");
     return;
   }
-  const dgpp::minijson::Value& body = parsed.root;
+  std::optional<ResponsesRequest> responses;
+  if (req.path == "/v1/responses") {
+    try {
+      responses = translate_responses(parsed.root);
+    } catch (const std::invalid_argument& e) {
+      respond_error(w, 400, e.what(), "invalid_request_error", "input");
+      return;
+    }
+  }
+  const auto& body = responses ? responses->chat : parsed.root;
   if (!body.is_object()) {
     respond_error(w, 400, "the request body must be a JSON object",
                   "invalid_request_error", "body");
@@ -2328,7 +2393,7 @@ void GenerationService::prepare_chat_completions(const HttpRequest& req,
 
   // The conversation, the tools and the template knobs (M6 6f).
   ChatPlan plan;
-  if (!parse_chat(body, w, &plan)) return;
+  if (!parse_chat(body, w, &plan, responses ? &*responses : nullptr)) return;
 
   // The prompt: render the chat template over the globals, encode. A
   // constrained tool_choice changes nothing here — the grammar rides the
@@ -2363,6 +2428,33 @@ void GenerationService::prepare_chat_completions(const HttpRequest& req,
   popts.track_tokens = logprobs >= 0;
   popts.start_in_reasoning = opens_thinking;
   popts.model_may_open_thinking = markers_.prompt_leaves_thinking_to_model(prompt);
+
+  if (responses) {
+    // max_output_tokens is a ceiling. In particular a compaction trigger near
+    // the end of the window should still be able to use its remaining space.
+    const int64_t input = static_cast<int64_t>(prompt.size());
+    for (int64_t limit : {cfg_.position_ceiling, cfg_.kv_pool_tokens}) {
+      if (limit > 0) steps = static_cast<int>(std::min<int64_t>(steps, std::max<int64_t>(0, limit - input)));
+    }
+    // Some engines expose their KV capacity only through block reservations.
+    const int64_t blocks = engine_->pool_blocks_total();
+    if (engine_->blocks_for_tokens(input + steps) > blocks) {
+      int lo = 0, hi = steps;
+      while (lo < hi) {
+        const int mid = lo + (static_cast<int64_t>(hi) - lo + 1) / 2;
+        if (engine_->blocks_for_tokens(input + mid) <= blocks)
+          lo = mid;
+        else
+          hi = mid - 1;
+      }
+      steps = lo;
+    }
+    if (steps == 0) {
+      respond_error(w, 400, "the rendered input leaves no room for output",
+                    "invalid_request_error", "input", "context_length_exceeded");
+      return;
+    }
+  }
 
   // The positional ceiling (review item 7): a pool past it seats more
   // requests, never a longer one — beyond the ceiling the model has no
@@ -2413,7 +2505,7 @@ void GenerationService::prepare_chat_completions(const HttpRequest& req,
     char suffix[17];
     std::snprintf(suffix, sizeof(suffix), "%016llx",
                   static_cast<unsigned long long>(tag));
-    rid = "chatcmpl-" + std::string(suffix);
+    rid = (responses ? "resp_" : "chatcmpl-") + std::string(suffix);
   }
   const int64_t created = std::time(nullptr);
   auto group = std::make_shared<ChoiceGroup>();
@@ -2434,6 +2526,8 @@ void GenerationService::prepare_chat_completions(const HttpRequest& req,
     record->call_seed = tag ^ (static_cast<uint64_t>(choice) << 48);
     record->model = cfg_.model_id;
     record->created_unix = created;
+    if (responses)
+      record->responses = std::make_unique<ResponsesOutput>(rid, cfg_.model_id, created, *responses);
     record->chat = true;
     record->custom_tools = plan.custom_tools;
     record->stream = stream;
@@ -2692,9 +2786,10 @@ void GenerationService::route_models(const HttpRequest& req,
         200, "application/json",
         "{\"object\":\"list\",\"data\":[" +
             model_object(cfg_, cfg_.model_id, created, sampling_available_, cfg_.sampling_defaults,
-                         tool_calls_available(), constraints_available(), cfg_.reasoning_in_content,
-                         *frontend_, frontend_->supports_images() && engine_->supports_images(),
-                         frontend_->supports_video() && engine_->supports_video()) +
+                         tool_calls_available(), constraints_available(),
+                         cfg_.reasoning_in_content, *frontend_,
+                         frontend_->supports_images() && engine_->supports_images(),
+                         frontend_->supports_video() && engine_->supports_video(), loop_guidance_available_) +
             "]}");
     return;
   }
@@ -2703,9 +2798,10 @@ void GenerationService::route_models(const HttpRequest& req,
     w.respond(
         200, "application/json",
         model_object(cfg_, id, created, sampling_available_, cfg_.sampling_defaults,
-                     tool_calls_available(), constraints_available(), cfg_.reasoning_in_content,
-                     *frontend_, frontend_->supports_images() && engine_->supports_images(),
-                     frontend_->supports_video() && engine_->supports_video()));
+                     tool_calls_available(), constraints_available(),
+                     cfg_.reasoning_in_content, *frontend_,
+                     frontend_->supports_images() && engine_->supports_images(),
+                     frontend_->supports_video() && engine_->supports_video(), loop_guidance_available_));
     return;
   }
   respond_error(w, 404, "the model '" + id + "' does not exist",
@@ -2947,6 +3043,8 @@ void GenerationService::route_metrics_prometheus(HttpResponseWriter& w) {
   out.gauge("dgpp_prefix_cache_pinned", "Entries a prompt_cache_key pins against eviction.", static_cast<int64_t>(m.prefix_pinned));
   out.gauge("dgpp_prefix_cache_snapshot_bytes", "Bytes per arena snapshot.", pe.snapshot_bytes);
   out.counter("dgpp_prefix_cache_hits_total", "Admissions that attached to an entry.", m.prefix_hits);
+  out.counter("dgpp_prefix_cache_partial_hits_total", "Of the hits, admissions that attached inside an entry.",
+              m.prefix_partial_hits);
   out.counter("dgpp_prefix_cache_misses_total", "Admissions that found no entry.", m.prefix_misses);
   out.counter("dgpp_prefix_cache_queries_total", "Prefix-cache lookups (hits plus misses).",
               m.prefix_hits + m.prefix_misses);
@@ -3207,6 +3305,8 @@ void GenerationService::route_metrics(HttpResponseWriter& w) {  Scheduler::Meter
   append_json_int(&out, sched_.admission_policy().prefix_min_tokens);
   out.append(sched_.admission_policy().prefix_head_snapshots ? ",\"head_cuts\":true"
                                                                : ",\"head_cuts\":false");
+  out.append(sched_.admission_policy().prefix_partial_hits ? ",\"partial_hits_on\":true"
+                                                             : ",\"partial_hits_on\":false");
   out.append(",\"entries\":");
   append_json_int(&out, m.prefix_entries);
   out.append(",\"hits\":");
@@ -3215,6 +3315,8 @@ void GenerationService::route_metrics(HttpResponseWriter& w) {  Scheduler::Meter
   append_json_int(&out, m.prefix_misses);
   out.append(",\"tokens_saved\":");
   append_json_int(&out, m.prefix_tokens_saved);
+  out.append(",\"partial_hits\":");
+  append_json_int(&out, m.prefix_partial_hits);
   out.append(",\"snapshots\":");
   append_json_int(&out, m.prefix_snapshots);
   out.append(",\"head_snapshots\":");
@@ -3384,7 +3486,11 @@ void GenerationService::enqueue_group(
     ++stats_.requests_shed;
     return;
   }
-  if (records.front()->stream) records.front()->writer->begin_stream();
+  auto& first = *records.front();
+  if (first.stream) {
+    first.writer->begin_stream();
+    if (first.responses) first.responses->begin(*first.writer);
+  }
   for (size_t i = 0; i < records.size(); ++i)
     pending_admissions_.push_back(
         PendingAdmission{records[i], std::move(requests[i])});
@@ -3437,7 +3543,7 @@ void GenerationService::push_content(StreamRecord& r, std::string text) {
   if (text.empty()) return;
   r.content += text;
   mark_content_logprobs(r);
-  if (r.stream) {
+  if (r.stream && !(r.responses && r.responses->compact)) {
     ParserEvent ev;
     ev.kind = ParserEvent::Kind::kContent;
     ev.text = std::move(text);
@@ -3467,11 +3573,11 @@ void GenerationService::absorb(StreamRecord& r, ParserEvent ev) {
   // usage's reasoning_tokens: the ids up to and including </think>.
   if (ev.kind == ParserEvent::Kind::kReasoningClosed) r.reasoning_open = false;
   // Past a stop match nothing more is shown (the request is retiring).
-  if (r.stop.hit) return;
+  if (r.stop.hit || !r.generation_error.empty()) return;
   // The fold knob: reasoning rides as content text, the model's own
   // "</think>" included where it produced it — exactly the decode a
   // client of a server without a reasoning parser would see.
-  if (cfg_.reasoning_in_content) {
+  if (cfg_.reasoning_in_content && !r.responses) {
     if (ev.kind == ParserEvent::Kind::kReasoning) {
       ev.kind = ParserEvent::Kind::kContent;
     } else if (ev.kind == ParserEvent::Kind::kReasoningClosed) {
@@ -3481,7 +3587,8 @@ void GenerationService::absorb(StreamRecord& r, ParserEvent ev) {
   }
   switch (ev.kind) {
     case ParserEvent::Kind::kReasoning:
-      r.reasoning += ev.text;
+      if (r.responses && r.responses->compact) return;
+      if (!r.responses) r.reasoning += ev.text;
       break;
     case ParserEvent::Kind::kContent:
       if (ev.text.empty()) return;
@@ -3502,6 +3609,11 @@ void GenerationService::absorb(StreamRecord& r, ParserEvent ev) {
       mark_content_logprobs(r);
       break;
     case ParserEvent::Kind::kToolCall:
+      if (r.responses && !r.responses->permits_call(ev.call.name, r.calls.size())) {
+        r.generation_error = "the model produced a tool call outside this request's tool selection";
+        request_stop(r);
+        return;
+      }
       if (std::find(r.custom_tools.begin(), r.custom_tools.end(), ev.call.name) != r.custom_tools.end()) {
         try {
           const auto parsed = dgpp::minijson::parse(ev.call.arguments);
@@ -3521,7 +3633,7 @@ void GenerationService::absorb(StreamRecord& r, ParserEvent ev) {
     case ParserEvent::Kind::kReasoningClosed:
       return;  // structural only
   }
-  if (r.stream) r.pending.push_back(std::move(ev));
+  if (r.stream && !(r.responses && r.responses->compact)) r.pending.push_back(std::move(ev));
 }
 
 void GenerationService::on_token(const std::string& id, int64_t token,
@@ -3614,12 +3726,19 @@ void GenerationService::on_token(const std::string& id, int64_t token,
 
 void GenerationService::on_prefix(const std::string& id, const char* op,
                                   int64_t position, int slot) {
-  if (std::strcmp(op, "attach") == 0) {
+  const bool attach = std::strcmp(op, "attach") == 0;
+  const bool stored = std::strcmp(op, "snapshot") == 0 || std::strcmp(op, "close") == 0;
+  if (attach || stored) {
     std::lock_guard<std::mutex> lock(mutex_);
     for (auto& r : records_) {
       if (r->sched_id != id) continue;
-      r->prefix_hit = true;
-      r->prefix_position = position;
+      if (attach) {
+        r->prefix_hit = true;
+        r->prefix_position = position;
+      } else {
+        const int end = static_cast<int>(std::min<int64_t>(position, r->prompt_tokens));
+        r->cache_write_end = std::max(r->cache_write_end, end);
+      }
       break;
     }
   }
@@ -3642,9 +3761,31 @@ std::vector<int64_t> GenerationService::prompt_boundaries(
     const std::vector<int64_t>& prompt) const {
   std::vector<int64_t> out;
   if (boundary_ids_.empty()) return out;
-  for (size_t i = 1; i < prompt.size(); ++i)
-    if (std::binary_search(boundary_ids_.begin(), boundary_ids_.end(), prompt[i]))
-      out.push_back(static_cast<int64_t>(i));
+  const auto marker = [&](int64_t id) {
+    return std::binary_search(boundary_ids_.begin(), boundary_ids_.end(), id);
+  };
+  if (turn_marker_id_ < 0) {
+    for (size_t i = 1; i < prompt.size(); ++i)
+      if (marker(prompt[i])) out.push_back(static_cast<int64_t>(i));
+    return out;
+  }
+  // The model opens its own turn. A prompt that ends "…<end of message>"
+  // is answered from its last token on, and an answer's cached state stops
+  // at its end-of-sampling token, which is never fed. Both are one token
+  // before the marker of the speaker that follows, so that is where a
+  // change of speaker cuts. A marker that continues the same speaker (the
+  // blocks of one turn, a system prompt's parts) cuts at itself.
+  const auto push = [&](int64_t at) {
+    if (at >= 1 && (out.empty() || at > out.back())) out.push_back(at);
+  };
+  int64_t speaker = !prompt.empty() && marker(prompt[0]) ? prompt[0] : -1;
+  for (size_t i = 1; i < prompt.size(); ++i) {
+    if (!marker(prompt[i])) continue;
+    push(static_cast<int64_t>(i) - (prompt[i] != speaker ? 1 : 0));
+    speaker = prompt[i];
+  }
+  // The end of a chat prompt the model answers: its marker comes next.
+  if (speaker >= 0 && speaker != turn_marker_id_) push(static_cast<int64_t>(prompt.size()) - 1);
   return out;
 }
 
@@ -3957,6 +4098,10 @@ void GenerationService::flush_chat_stream(StreamRecord& r) {
     events.swap(r.pending);
     lp_json = take_content_logprobs(r);
   }
+  if (r.responses) {
+    for (const auto& ev : events) r.responses->consume(*r.writer, ev);
+    return;
+  }
   for (const ParserEvent& ev : events) {
     std::string delta;
     switch (ev.kind) {
@@ -4125,6 +4270,10 @@ void GenerationService::pump_records() {
                                       : "overloaded";
         if (g.ended) {
           // A sibling choice already answered for the request.
+        } else if (r->responses && r->writer->stream_open()) {
+          flush_chat_stream(*r);
+          r->responses->fail(*r->writer, code, msg);
+          g.ended = true;
         } else if (r->stream && r->writer->stream_open()) {
           if (shutdown && !r->reject_overloaded) {
             for (auto& sib : finished) {
@@ -4155,6 +4304,19 @@ void GenerationService::pump_records() {
           respond_error(*r->writer, 503, msg, "server_error", "", code);
           g.ended = true;
         }
+      } else if (r->responses) {
+        flush_chat_stream(*r);
+        if (r->reason == Scheduler::Result::Reason::kPoolExhausted) {
+          r->responses->fail(*r->writer, "overloaded", "KV pool exhausted during generation");
+        } else {
+          const bool incomplete = r->reason != Scheduler::Result::Reason::kEos &&
+                                  r->reason != Scheduler::Result::Reason::kStop;
+          const int written = std::max(0, r->cache_write_end - g.cached_tokens);
+          r->responses->finish(*r->writer, incomplete, r->prompt_tokens, g.cached_tokens, written,
+                               g.completion_tokens, g.reasoning_tokens, r->content,
+                               !r->calls.empty());
+        }
+        g.ended = true;
       } else if (r->stream) {
         // Flush any straggler events, then this choice's terminal chunk.
         // The final chunk carries any remaining visible-token logprobs.
@@ -4282,8 +4444,10 @@ void GenerationService::pump_records() {
   // clock per connection; sibling choices cannot cause duplicate pings. This
   // runs on the HTTP thread even while an engine pass is blocked in prefill.
   for (auto& r : live) {
-    if (r->stream && r->writer != nullptr && !r->writer_dead && !r->group->ended)
-      r->writer->ping_if_idle(r->group->sse_ping_interval);
+    if (!r->stream || !r->writer || r->writer_dead || r->group->ended) continue;
+    if (r->responses) {
+      if (r->writer->stream_idle(r->group->sse_ping_interval)) r->responses->progress(*r->writer);
+    } else r->writer->ping_if_idle(r->group->sse_ping_interval);
   }
 
   std::lock_guard<std::mutex> lock(mutex_);

@@ -4,12 +4,18 @@ Choose a template here, then use the [configuration reference](../docs/configura
 for site setup, defaults and the effect of each setting. Templates set model-specific
 values that can differ from the program defaults.
 
-The separate [Heretic research tools](../docs/heretic.md) require
-`engine.heretic_research: true` in a research config. This defaults to `false`
-and is omitted from all serving templates. It enables metadata inspection and
-a local baseline execution/capture worker, with no change to serving execution.
-The worker needs a dedicated world-1 config with the restrictions in its guide;
-serving templates are not worker configs.
+[LoRA adapter loading](../docs/runtime-adapters.md) uses
+`engine.runtime_adapters: true` and `engine.runtime_adapter_path`. Adapter
+serving retains the shipped Mixed346 template's graphs, MTP, prefix cache,
+memory formats and request limits. Copy that template and add only the two
+adapter fields. The guide's compatibility table covers other execution settings.
+Relative bundle paths are resolved beside the deployment JSON and staged to
+every node.
+
+Logits and activation capture require `engine.heretic_research: true` in a
+separate research config for one, two or four nodes. The worker is serial and
+has its own allowed settings and token limits. Both feature flags default to
+`false` and are omitted from the standard serving templates.
 
 One template per model, quantization and world size:
 `cluster_<model>_<quant>_w<n>.example.json`. An optional trailing
@@ -30,7 +36,8 @@ it. Rank 0 serves metrics on its HTTP endpoint. See the
   `deepseek-v4.1-flash`, `mimo-v2.6-flash` and `dory1.0-4b`.
   `deepseek-v4.1-flash`, `deepseek-v4.1-flash-1017` (the 2026-10-17
   refinement of V4.1-Flash: the same architecture and config, re-trained
-  weights), `mimo-v2.6-flash`, `flint` and `minimax-m3.1-flash`.
+  weights), `mimo-v2.6-flash`, `flint`, `minimax-m3.1-flash`,
+  `inkling-2-mini` and `ergo`.
 - The quant names the checkpoint representation: `fp8`, `nvfp4`,
   `nvfp4-fp8` for the custom GLM-5.3-Flash hybrid, `int4-int8` for the full
   GLM-5.3's pack-quantized release (int4 group-64 routed experts, int8
@@ -44,11 +51,17 @@ it. Rank 0 serves metrics on its HTTP endpoint. See the
   `fp8-nvfp4` for Flint's mixed export (FP8 or NVFP4 routed experts per
   projection as the export names them, every other tensor BF16),
   `nvfp4-mxfp8` for MiniMax M3.1 Flash (NVFP4 routed experts and MXFP8 dense
-  projections),
+  projections) and for Inkling 2 Mini (NVFP4 routed experts on layers 0 to
+  19, MXFP8 on layers 20 to 23, every other tensor BF16),
   `exl3-3.5bpw` for the EXL3 trellis re-pack of DeepSeek-V4.1-Flash-1017
   (every projection a 3–8-bit trellis-coded matrix under the pack's
   k-map, decoded by the engine's own kernels; the Engram tables read from
-  the base release through `engine.engram_source`). The
+  the base release through `engine.engram_source`),
+  `exl3-3.25bpw` for the EXL3 trellis pack of Amazon Ergo (2-bit to 4-bit
+  routed experts under the pack's per-layer widths, 6-bit attention, shared
+  experts, dense layer and head, the embedding and norms as released),
+  `exl3-3.08bpw` for its lighter pack (narrower routed experts, and 5-bit
+  attention, shared experts and dense matrices from layer 7 on). The
   JSON's `model` field gives the exact Hugging Face repository.
 - `w<n>` gives the participating node count. Nothing restricts that number to
   the counts in use today; a world is refused by the engine's geometry check or
@@ -70,6 +83,15 @@ native activations. It drafts seven proposals and adaptively verifies one,
 three, five or seven for greedy requests; sampled requests verify all seven.
 Use `--no-mtp-schedule` for full-seven verification or `--no-mtp` for plain
 decoding.
+Inkling 2 Mini runs its experts under the checkpoint's activation recipe
+(`"activations": "native"`: NVFP4 inputs with the four-over-six block scale
+choice, MXFP8 inputs on the last four layers). `"activations": "bf16"` feeds
+the experts BF16 inputs instead. Its templates run the bundled draft model:
+seven proposals a step, of which the schedule verifies the ones worth their
+rows. `mtp_schedule_row_ms` and `mtp_schedule_base_ms` are measured per
+world, and `"bf16_weights": "bf12+bf16"` keeps the attention matrices in BF16
+beside their 12-bit form so a verify pass of several requests reads each
+matrix once. Use `--no-mtp` for plain decoding. Image inputs are served.
 
 The long-context templates also carry a top-level `nvme_cache` block, off by
 default: set `enabled` to true and size `capacity_gib` to the node's free
@@ -92,7 +114,8 @@ to another checkpoint.
 
 The Qwen3.8-27B plan totals include the replicated BF16 vision tower and its
 workspace (about 1.17 GiB per rank), reserved even for text requests. The
-planner adds a separate 4 GiB headroom allowance to these totals.
+start-up check adds the driver's page records to these totals, 1.35 % of
+them.
 
 | Template | Deployment | The shapes it replaced, as knobs |
 |---|---|---|
@@ -127,9 +150,15 @@ planner adds a separate 4 GiB headroom allowance to these totals.
 | [cluster_flint_fp8-nvfp4_w1.example.json](cluster_flint_fp8-nvfp4_w1.example.json) | Flint (`HawkBearPig/flint-FP8-NVFP4`) as shipped on one Spark: the routed experts in the export's per-projection FP8 / NVFP4 formats, every BF16 matrix the GEMM interface serves resident in its 12-bit form (`"bf12"`), a 524288-token BF16 K/V pool (eight request slots at the model's 262144 context), no draft head (`"mtp": false` — the family has none) | the fp8 K/V row form: `--kv-dtype fp8` |
 | [cluster_flint_fp8-nvfp4_w2.example.json](cluster_flint_fp8-nvfp4_w2.example.json) | the same on two nodes: the heads, experts and MLP slices halved per rank | ditto |
 | [cluster_flint_fp8-nvfp4_w4.example.json](cluster_flint_fp8-nvfp4_w4.example.json) | the same on four nodes | ditto |
+| [cluster_inkling-2-mini_nvfp4-mxfp8_w1.example.json](cluster_inkling-2-mini_nvfp4-mxfp8_w1.example.json) | Inkling 2 Mini (`thinkingmachines/Inkling-2-Mini`) as shipped on one Spark: the looped model's 48 layer visits a token, native expert activations, the BF16 decode matrices in the lossless 12-bit form with their BF16 bytes kept for passes of more than eight rows (`"bf12+bf16"`), a BF16 K/V cache of 204 KiB a token with one plane per visit and per draft layer, a 393,216-token pool, eight request slots, the bundled draft model's seven proposals with the verify depth scheduled from its measured row cost (3.9 ms a row on a 39 ms pass), image inputs | plain decode: `--no-mtp`; BF16 expert inputs: `"activations": "bf16"` |
+| [cluster_inkling-2-mini_nvfp4-mxfp8_w2.example.json](cluster_inkling-2-mini_nvfp4-mxfp8_w2.example.json) | the same on two nodes: the heads and every expert's intermediate width halved per rank, 102 KiB of K/V a token a rank, a 786,432-token pool, 2.2 ms a verify row on a 25.7 ms pass | ditto |
+| [cluster_inkling-2-mini_nvfp4-mxfp8_w4.example.json](cluster_inkling-2-mini_nvfp4-mxfp8_w4.example.json) | the same on four nodes: 51 KiB of K/V a token a rank, a 1,572,864-token pool that seats one stream at the model's 1,048,576-token limit beside others, 1.4 ms a verify row on an 18.2 ms pass | ditto |
+| [cluster_inkling-2-mini_nvfp4-mxfp8_w4_guided.example.json](cluster_inkling-2-mini_nvfp4-mxfp8_w4_guided.example.json) | the four-node template with loop guidance (`"loop_guidance": true`): the last six layers run a second time for every token on the first pass's states, and a request's logits move away from that readout's by its `loop_guidance_strength` (0.3 unless the request sends its own, 0 for the model's own output). 57 KiB of K/V a token a rank, a 1,376,256-token pool in the same memory, 1.6 ms a verify row on a 21.1 ms pass | ditto |
+| [cluster_ergo_exl3-3.25bpw_w4.example.json](cluster_ergo_exl3-3.25bpw_w4.example.json) | Amazon Ergo in the 3.25 bpw EXL3 pack (`HawkBearPig/Ergo-EXL3-3.25bpw`) on four Sparks: every projection stays in its trellis form and the kernels decode it as they multiply, the routed experts at 2 to 4 bits and the dense matrices at 6, a 159296-token FP8 K/V pool for the sixteen full-attention layers and a 512-token window per request for the other forty-eight, four request slots, Amazon's DSpark draft as a 4-bit EXL3 pack with its own English and code output head (`dflash_model`) under the scheduled verify depth, a depth for each request | text in other scripts: `"dflash_model": "HawkBearPig/Ergo-dspark-EXL3-4bit"`, the same draft through Ergo's whole head. Either pack has to be in the Hugging Face cache of every node. The template fills a node (0.1 GiB available on the head node while it serves and 0.5 to 0.7 GiB on the others), so a build or another model on a node needs a smaller `kv_capacity`. The pool fits a head node that also runs 0.6 GiB of other processes, and the three nodes that run only the server accept `"kv_capacity": 201472`. One verify depth a batch needs 56 decode graphs in place of 122 and leaves room for the whole context: `"mtp_schedule_per_request": false` with `"kv_capacity": 262144` |
+| [cluster_ergo_exl3-3.08bpw_w4.example.json](cluster_ergo_exl3-3.08bpw_w4.example.json) | Amazon Ergo in the 3.08 bpw EXL3 pack (`HawkBearPig/Ergo-EXL3-3.08bpw`) on four Sparks: the 3.25 bpw template's engine and draft settings on weights that take 102.2 GiB a node in place of 107.7, which leaves room for a 491520-token FP8 K/V pool, a 1 GiB prefix cache and a verify depth for each request | the head node has 0.6 GiB available while it serves and the others 1.1 GiB. `"kv_capacity": 524288` boots and serves too and leaves the head node 0.2 to 0.4 GiB. The draft pack has to be in the Hugging Face cache of every node |
 | [cluster_mimo-v2.6-flash_mxfp4-fp8_w2.example.json](cluster_mimo-v2.6-flash_mxfp4-fp8_w2.example.json) | the same on two nodes: MTP depth 1, the K/V cache in the fp8 row form (`"kv_dtype": "fp8"`: 58 KiB per token per rank against 109 in bf16), 256K context (97.5 GiB of the 121.6 GiB per rank), four request slots | T=1: `--no-mtp` |
 | [cluster_deepseek-v4.1-flash_mxfp4-fp8_w4.example.json](cluster_deepseek-v4.1-flash_mxfp4-fp8_w4.example.json) | DeepSeek-V4.1-Flash as shipped on four nodes: six request slots at DSpark depth 4 (30 decode rows in one batched replay, the family's 32-row cap) with the confidence-scheduled verify depth (λ 0.045), the bounded prefill, the full 1M-token context (91.6 GiB planned a rank; 128K until 2026-10-17, its benchmark rows measure the same at both) — the six-stream shape; single and dual streams measure the same as the two-slot shapes did | the two-slot depth-5 shape: `--max-concurrency 2 --mtp-depth 5`; the two-slot depth-4 shape: `--max-concurrency 2`; T=1 at four slots: `--no-mtp --max-concurrency 4` |
-| [cluster_deepseek-v4.1-flash-1017_mxfp4-fp8_w4.example.json](cluster_deepseek-v4.1-flash-1017_mxfp4-fp8_w4.example.json) | DeepSeek-V4.1-Flash-1017 as shipped on four nodes — the V4.1-Flash template's shape (six request slots at DSpark depth 4 with the confidence-scheduled verify depth, the bounded prefill, the full 1M-token context) with the indexer budget carried as a key at the checkpoint's value (`engine.index_topk`: 512 entries per query out of the 2048 × 8 candidate pool). A wider budget shows every query on a compressing layer more of its context, the lever against the sparse attention's misses on long inputs; 2048 was measured against 512 on the same binary on 2026-10-18 (the [card](../docs/model_cards/DeepSeek-V4.1-Flash-1017.md) has both): short-context decode level, cold prefill 9 % (2K) to 48 % (32K) longer, decode at 32K–512K of context 3–8 % slower per pass, quality unchanged — so the template ships 512 | the widened budget: `"index_topk": 2048`; the pool's shape: `engine.candidate_topk_blocks`, `engine.candidate_block_size` |
+| [cluster_deepseek-v4.1-flash-1017_mxfp4-fp8_w4.example.json](cluster_deepseek-v4.1-flash-1017_mxfp4-fp8_w4.example.json) | DeepSeek-V4.1-Flash-1017 as shipped on four nodes — the V4.1-Flash template's shape (six request slots at DSpark depth 4 with the confidence-scheduled verify depth, the bounded prefill, the full 1M-token context) with the indexer budget carried as a key at the checkpoint's value (`engine.index_topk`: 512 entries per query out of the 2048 × 8 candidate pool). A wider budget shows every query on a compressing layer more of its context, the lever against the sparse attention's misses on long inputs; 2048 was measured against 512 on the same binary on 2026-10-18 (the [card](../docs/model_cards/DeepSeek-V4.1-Flash-1017.md) has both): short-context decode level, cold prefill 9 % (2K) to 48 % (32K) longer, decode at 32K–512K of context 3–8 % slower per pass, quality unchanged — so the template ships 512. Prompt rows take the checkpoint's own activation recipe (`engine.prefill_activations: "native"`: FP8 activations in front of every quantized multiply) with each rank's expert outputs kept in BF16 (`engine.prefill_bf16_partials`). The card measures both against BF16 prompt rows: cold prefill 9 to 11 % shorter, the quality set inside its run-to-run band | the widened budget: `"index_topk": 2048`; the pool's shape: `engine.candidate_topk_blocks`, `engine.candidate_block_size`; BF16 prompt rows: `"prefill_activations": "bf16"` without `prefill_bf16_partials` |
 | [cluster_deepseek-v4.1-flash-1017_exl3-3.5bpw_w4.example.json](cluster_deepseek-v4.1-flash-1017_exl3-3.5bpw_w4.example.json) | The EXL3 3.5 bpw re-pack of DeepSeek-V4.1-Flash-1017 on four nodes — the 1017 template's shape at sixteen slots (DSpark depth 5 — the block's five drafts under the schedule's three options 1, 3 and 5 — on the family's 96-row decode batch since 2026-10-23, the verify schedule's row and base costs measured on the pack — 2.95 and 19.9 ms, the bounded prefill with a 4,096-token first chunk when idle, the full 1M-token context, `engine.index_topk` 512) on the trellis-coded weights: routed experts at 4 bits (layers 0–9, 30–39) and 3 bits (10–29), the shared experts, attention, drafts and head at 6, the indexer keys at 8, served through the engine's EXL3 kernels without a dequantization pass; the pack ships no Engram tables, so `engine.engram_source` names the base release whose shards hold them (that repository must be in the model cache). Lossy against the release (the [card](../docs/model_cards/DeepSeek-V4.1-Flash-1017-EXL3-3.5bpw.md) has the task evaluations) | the indexer budget: `engine.index_topk` |
 | [cluster_deepseek-v4-flash_mxfp4-fp8_w4.example.json](cluster_deepseek-v4-flash_mxfp4-fp8_w4.example.json) | DeepSeek-V4-Flash (the 0731 release) as shipped on four nodes: MXFP4 routed experts and FP8 dense projections consumed as they are, the DSpark block draft (five drafts) under the confidence-scheduled verify depth (`"mtp_schedule": true` with this world's measured row and base costs: a pass verifies as many drafts as their survival pays for, any depth from one to five — mostly two or three on prose, the whole block on code and JSON), sampled requests scheduled too with the draft's most likely tokens (`engine.mtp_draft` greedy for this family, `engine.mtp_schedule_sampled_scale` 0.93), six request slots, the model's full 1M-token context (63.2 GiB per rank with the 14 GiB prefix cache; the compressed caches take 6.2 GiB per rank at 1M) | T=1: `--no-mtp`; a fixed depth instead of the schedule: set `"mtp_schedule": false` and `"mtp_depth"` (3 measured best fixed on prose, 5 on code and JSON); sampled requests drafting by draw: `--mtp-draft sampled` |
 | [cluster_deepseek-v4-flash_mxfp4-fp8_w2.example.json](cluster_deepseek-v4-flash_mxfp4-fp8_w2.example.json) | the same on two nodes: the scheduled DSpark depth with the two-node costs, four request slots, the full 1M-token context (95.8 GiB of the 121.6 GiB per rank with an 8 GiB prefix cache) | T=1: `--no-mtp` |
@@ -273,9 +302,8 @@ checkpoint's 262144-token total context, including output; it does not reserve
 blocks. Increase KV capacity separately when concurrent contexts need more
 space, using the engine's startup memory plan.
 
-Since 2026-09-28 the templates give the prefix arena (`prefix_cache_gib`) the
-memory the node has left under the memory plan's 4 GiB headroom, less a 1 GiB
-margin, because a snapshot slot is only ever spent on a prompt above
+The templates give the prefix arena (`prefix_cache_gib`) the memory the node
+has left beyond its memory plan, less about 5 GiB, because a snapshot slot is only ever spent on a prompt above
 `engine.prefix_min_tokens` (1024 by default) and an idle GiB buys nothing. The
 one-node Qwen templates are the exception: their n-gram table is mmap'ed, and
 the memory they leave free is the page cache that keeps fresh-text prefill at
@@ -345,8 +373,8 @@ Memory headroom: at TP=2 the resident weights are 44.1 GiB per rank, the pool is
 7.45 GiB at 565 248 tokens (14.68 GiB at 1 114 112) and the plan's activations,
 the prefix arena and the engine's tables come on top — 96.8 GiB per rank for
 this shape with its 40 GiB arena (56.8 GiB without it, as the plan of
-2026-09-28 measures it), plus the 4 GiB headroom the pre-flight check adds
-(`--memory-plan` prints the itemised total and refuses the configuration before
+2026-09-28 measures it), plus the driver's page records the pre-flight check
+adds, 1.35 % of the plan (`--memory-plan` prints the itemised total and refuses the configuration before
 the first allocation if the node cannot cover it). The 1 114 112-token variant
 adds about 9.3 GiB per rank, which is why the arena stops at 40 GiB rather than
 filling the node. Nothing about the rope ramp changes those numbers: they move

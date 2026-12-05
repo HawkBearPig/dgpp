@@ -152,6 +152,10 @@ DGPP_TEST(cluster_config_parses_engine_rope_scaling) {
 }
 
 DGPP_TEST(cluster_config_early_prefill_admission_preserves_automatic_and_explicit_values) {
+  for (const std::string transport : {"write", "flag", "send"})
+    require(dgpp::serve::parse_cluster_config(engine_json("{\"collective_transport\":\"" + transport + "\"}"), "t")
+                    .engine.collective_transport == transport,
+            "every collective transport parses");
   require(!dgpp::serve::parse_cluster_config(engine_json("{}"), "t").engine.prefill_early_admission.has_value(),
           "omitted admission policy is resolved from the execution backend");
   require(dgpp::serve::parse_cluster_config(engine_json(R"({"prefill_early_admission":false})"), "t")
@@ -179,7 +183,7 @@ DGPP_TEST(cluster_config_parses_fills_defaults_and_derives_the_world) {
                "admission": "grow", "stats_interval_s": 0, "mtp_depth": 2, "prefill": "exact",
                "prefill_budget_tokens": 256, "prefill_idle_budget_tokens": 2048,
                "prefill_early_admission": true,
-               "prefix_min_tokens": 512, "prefix_head_snapshots": false, "mtp_draft": "greedy",
+               "prefix_min_tokens": 512, "prefix_head_snapshots": false, "prefix_partial_hits": false, "mtp_draft": "greedy",
                "mtp_schedule_sampled_scale": 0.5, "mtp_draft_temperature": 0.7, "mtp_verify": "block",
                "prefill_dense": "streaming", "prefill_fold_overlap": false, "decode_pdl": false, "prefill_window": "scalar", "decode_window": "scalar", "collective_transport": "send",
                "dflash_batch_rows": 32, "dflash_weights": "fp8", "prefill_group": false,
@@ -201,7 +205,7 @@ DGPP_TEST(cluster_config_parses_fills_defaults_and_derives_the_world) {
               c.engine.admission == "grow" && c.engine.stats_interval_s == 0.0 && c.engine.prefill == "exact" &&
               c.engine.prefill_budget_tokens == 256 && c.engine.prefill_idle_budget_tokens == 2048 &&
               c.engine.prefill_early_admission == std::optional<bool>(true) &&
-              c.engine.prefix_min_tokens == 512 && !c.engine.prefix_head_snapshots &&
+              c.engine.prefix_min_tokens == 512 && !c.engine.prefix_head_snapshots && !c.engine.prefix_partial_hits &&
               c.engine.mtp_draft == "greedy" && c.engine.mtp_schedule_sampled_scale == 0.5 &&
               c.engine.prefill_dense == "streaming" && !c.engine.prefill_fold_overlap && !c.engine.decode_pdl && c.engine.prefill_window == "scalar" &&
               c.engine.decode_window == "scalar" &&
@@ -321,6 +325,21 @@ DGPP_TEST(cluster_config_parses_fills_defaults_and_derives_the_world) {
           std::string(R"({"model":"m","nodes":["h"],"engine":{"activations":")") + value + R"("}})", "t");
     } catch (const std::exception&) { refused = true; }
     require(refused, "unsupported target activation recipe rejected");
+  }
+  // The looped family's loop guidance (2026-11-25): the switch and the strength of a request that names none.
+  const auto lp = dgpp::serve::parse_cluster_config(
+      R"({"model":"m","nodes":["h"],"engine":{"loop_guidance":true,"loop_guidance_strength":0.25}})", "t");
+  require(lp.engine.loop_guidance && lp.engine.loop_guidance_strength == 0.25, "the loop guidance keys parse");
+  require(!all_rows.engine.loop_guidance && all_rows.engine.loop_guidance_strength == 0.0,
+          "loop guidance is off unless asked");
+  for (const auto* bad : {R"("loop_guidance":"logits")", R"("loop_guidance_strength":2.5)", R"("loop_guidance_strength":-0.1)",
+                          R"("loop_guidance_adaptive":true)"}) {
+    bool refused = false;
+    try {
+      (void)dgpp::serve::parse_cluster_config(
+          std::string(R"({"model":"m","nodes":["h"],"engine":{)") + bad + "}}", "t");
+    } catch (const std::exception&) { refused = true; }
+    require(refused, "an unsupported loop guidance value is rejected");
   }
   // The prefill attention's arithmetic on the fp8 K/V pool (2026-10-16): "bf16" (the default) or "fp8".
   const auto pa = dgpp::serve::parse_cluster_config(
@@ -545,7 +564,9 @@ DGPP_TEST(cluster_config_refusesUnknownKeysAndBadValuesByName) {
       {R"({"model":"m","nodes":["h"],"engine":{"mtp_depth":8}})",
        "'engine.mtp_depth' must be in [1, 7]"},
       {R"({"model":"m","nodes":["h"],"engine":{"mtp_schedule_min_depth":8}})",
-       "'engine.mtp_schedule_min_depth' must be in [1, 7]"},
+       "'engine.mtp_schedule_min_depth' must be in [0, 7]"},
+      {R"({"model":"m","nodes":["h"],"engine":{"mtp_schedule_max_live":65}})",
+       "'engine.mtp_schedule_max_live' must be in [0, 64]"},
       {R"({"model":"m","nodes":["h"],"engine":{"dflash_depth":8}})",
        "'engine.dflash_depth' must be in [0, 7]"},
       {R"({"model":"m","nodes":["h"],"engine":{"dflash_verify_graph":"yes"}})",
@@ -577,7 +598,7 @@ DGPP_TEST(cluster_config_refusesUnknownKeysAndBadValuesByName) {
       {R"({"model":"m","nodes":["h"],"engine":{"decode_window":"split"}})",
        "'engine.decode_window' must be \"flash\" or \"scalar\""},
       {R"({"model":"m","nodes":["h"],"engine":{"collective_transport":"doorbell"}})",
-       "'engine.collective_transport' must be \"write\" or \"send\""},
+       "'engine.collective_transport' must be \"write\", \"flag\" or \"send\""},
       {R"({"model":"m","nodes":["h"],"engine":{"admission":"fast"}})",
        "'engine.admission' must be \"full\" or \"grow\""},
       {R"({"model":"m","nodes":["h"],"engine":{"prefix_cache_gib":-1}})",
@@ -586,6 +607,8 @@ DGPP_TEST(cluster_config_refusesUnknownKeysAndBadValuesByName) {
        "'engine.prefix_min_tokens' must be in [0, 1073741824]"},
       {R"({"model":"m","nodes":["h"],"engine":{"prefix_head_snapshots":"yes"}})",
        "'engine.prefix_head_snapshots' must be true or false"},
+      {R"({"model":"m","nodes":["h"],"engine":{"prefix_partial_hits":1}})",
+       "'engine.prefix_partial_hits' must be true or false"},
       {R"({"model":"m","nodes":["h"],"engine":{"kv_dtype":"int8"}})",
        "'engine.kv_dtype' must be \"bf16\", \"fp8\" or \"fp4\""},
       {R"({"model":"m","nodes":["h"],"engine":{"kv_dtype":8}})",
@@ -945,10 +968,109 @@ DGPP_TEST(cluster_config_parses_nvme_cache) {
 DGPP_TEST(cluster_config_accepts_seven_draft_block) {
   const auto c = dgpp::serve::parse_cluster_config(
       engine_json(
-          R"({"mtp":true,"decode_graph":true,"mtp_depth":7,"mtp_schedule":true,"mtp_schedule_min_depth":6})"),
+          R"({"mtp":true,"decode_graph":true,"mtp_depth":7,"mtp_schedule":true,"mtp_schedule_min_depth":6,"mtp_schedule_max_live":1})"),
       "MiniMax DSpark");
   require(c.engine.mtp && c.engine.mtp_depth_set && c.engine.mtp_depth == 7,
           "the seven-proposal MiniMax block must survive deployment parsing");
   require(c.engine.mtp_schedule && c.engine.mtp_schedule_min_depth == 6,
           "the MiniMax schedule must accept a six-draft minimum");
+  require(c.engine.mtp_schedule_max_live == 1, "the schedule's live-request limit must survive deployment parsing");
+  require(!c.engine.mtp_schedule_per_request, "the per-request verify depth is off unless asked for");
+  require(!c.engine.mtp_schedule_best_option, "the expected-gain choice of depth is off unless asked for");
+  require(c.engine.prefill_chunk_tokens == 0, "the prefill chunk is the family's own unless asked for");
+  require(c.engine.decode_attention_runs, "a request's decode rows walk its keys together unless turned off");
+  require(!dgpp::serve::parse_cluster_config(engine_json(R"({"decode_attention_runs":false})"), "runs")
+               .engine.decode_attention_runs,
+          "the decode attention's shared walk, turned off, must survive deployment parsing");
+  require(dgpp::serve::parse_cluster_config(engine_json(R"({"prefill_chunk_tokens":2048})"), "chunk")
+                  .engine.prefill_chunk_tokens == 2048,
+          "the prefill chunk must survive deployment parsing");
+  require(dgpp::serve::parse_cluster_config(engine_json(R"({"mtp_schedule":true,"mtp_schedule_best_option":true})"), "best option")
+              .engine.mtp_schedule_best_option,
+          "the expected-gain choice of depth must survive deployment parsing");
+  require(dgpp::serve::parse_cluster_config(engine_json(R"({"mtp_schedule":true,"mtp_schedule_per_request":true})"), "by request")
+              .engine.mtp_schedule_per_request,
+          "the per-request verify depth must survive deployment parsing");
+  require(dgpp::serve::parse_cluster_config(engine_json(R"({"mtp":true})"), "defaults").engine.mtp_schedule_max_live == 0,
+          "the schedule's live-request limit defaults to none");
+  // The plan check keeps no reserve unless the template asks for one.
+  require(dgpp::serve::parse_cluster_config(engine_json(R"({"mtp":true})"), "defaults").engine.memory_headroom_gib == 0.0,
+          "the memory plan's reserve defaults to none");
+  require(dgpp::serve::parse_cluster_config(engine_json(R"({"memory_headroom_gib":0.5})"), "headroom")
+                  .engine.memory_headroom_gib == 0.5,
+          "the memory plan's headroom must survive deployment parsing");
+  for (const char* bad : {R"({"memory_headroom_gib":-1})", R"({"memory_headroom_gib":65})"}) {
+    bool refused = false;
+    try {
+      (void)dgpp::serve::parse_cluster_config(engine_json(bad), "headroom");
+    } catch (const std::exception& e) {
+      refused = std::string(e.what()).find("memory_headroom_gib") != std::string::npos;
+    }
+    require(refused, "a headroom outside 0 to 64 GiB is refused");
+  }
+}
+
+DGPP_TEST(cluster_config_runtime_adapters_preserve_native_serving_settings) {
+  require(!dgpp::serve::parse_cluster_config(engine_json("{}"), "t").engine.runtime_adapters,
+          "runtime adapters default off");
+  const std::string enabled = R"("runtime_adapters":true)";
+  const auto cfg = dgpp::serve::parse_cluster_config(engine_json("{" + enabled + "}"), "t");
+  require(cfg.engine.runtime_adapters, "runtime adapter explicit opt in");
+  require(!cfg.engine.runtime_adapter_verify_weights,
+          "enabling adapters must not enable a full weight scan");
+  require(
+      dgpp::serve::parse_cluster_config(
+          engine_json(R"({"runtime_adapters":true,"runtime_adapter_verify_weights":true})"), "t")
+          .engine.runtime_adapter_verify_weights,
+      "full weight verification requires explicit opt in");
+  require(refusal(engine_json(R"({"runtime_adapter_verify_weights":true})"))
+                  .find("engine.runtime_adapter_verify_weights requires") != std::string::npos,
+          "weight verification requires runtime adapters");
+  require(cfg.engine.max_concurrency == 8, "adapters retain the normal concurrency default");
+  std::ifstream file(DGPP_SOURCE_DIR "/deploy/cluster_glm-5.3_mixed346_w4.example.json");
+  require(file.good(), "read shipped Mixed346 deployment");
+  std::string shipped{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+  // Deployment templates receive site addresses from the launcher before
+  // reaching the C++ parser; supply an isolated four-rank site here.
+  shipped.insert(shipped.find('{') + 1,
+                 R"("nodes":["127.0.0.1","127.0.0.2","127.0.0.3","127.0.0.4"],)");
+  shipped = std::regex_replace(shipped, std::regex(R"("world_size"\s*:\s*4\s*,)"), "");
+  const auto engine = shipped.find("\"engine\"");
+  require(engine != std::string::npos, "shipped deployment has engine settings");
+  shipped.insert(shipped.find('{', engine) + 1,
+                 R"("runtime_adapters":true,"runtime_adapter_path":"/tmp/adapter",)");
+  const auto optimized = dgpp::serve::parse_cluster_config(shipped, "shipped Mixed346 + adapter");
+  require(
+      optimized.engine.mtp && optimized.engine.decode_graph &&
+          optimized.engine.prefix_cache_gib == 1 && optimized.engine.kv_dtype == "fp8" &&
+          optimized.engine.bf16_weights == "bf12" && optimized.engine.embed_sharding == "vocab" &&
+          optimized.engine.kv_capacity == 278528 && optimized.engine.default_max_tokens == 32768 &&
+          optimized.engine.l2_prefetch_full_form == "48x4",
+      "adapter loading must preserve optimized serving options");
+  for (int concurrency : {1, 8, 16}) {
+    const auto batched = dgpp::serve::parse_cluster_config(
+        engine_json("{" + enabled + ",\"max_concurrency\":" + std::to_string(concurrency) + "}"),
+        "t");
+    require(batched.engine.max_concurrency == concurrency, "adapters preserve configured slots");
+  }
+  for (const std::string extra :
+       {R"("kv_dtype":"fp4")", R"("attention_weights":"int4")", R"("prefill_bf16_partials":true)",
+        R"("prefill_fold_scales":true)", R"("expert_gemm":"wide4")", R"("expert_gemm_prefetch":4)",
+        R"("expert_tile_list":false)", R"("expert_gemm_pair":true)",
+        R"("collective_transport":"send")"})
+    require(
+        refusal(engine_json("{" + enabled + "," + extra + "}")).find("engine.runtime_adapters") !=
+            std::string::npos,
+        "runtime adapters reject unsupported numerical recipes");
+  require(refusal(engine_json(R"({"runtime_adapter_path":"/tmp/adapter"})"))
+                  .find("runtime_adapters=true") != std::string::npos,
+          "a path never implicitly enables runtime adapters");
+  for (const std::string bad : {"null", "1", "[]", "\"true\""}) {
+    require(refusal(engine_json("{\"runtime_adapters\":" + bad + "}"))
+                    .find("engine.runtime_adapters") != std::string::npos,
+            "runtime flag is strictly boolean");
+    require(refusal(engine_json("{" + enabled + ",\"runtime_adapter_verify_weights\":" + bad + "}"))
+                    .find("engine.runtime_adapter_verify_weights") != std::string::npos,
+            "verification flag is strictly boolean");
+  }
 }

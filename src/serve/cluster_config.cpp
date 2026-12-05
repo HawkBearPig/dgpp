@@ -284,6 +284,12 @@ ClusterConfig parse_cluster_config(const std::string& json, const std::string& w
           e.activations = text(x, ek, what);
           if (e.activations != "bf16" && e.activations != "native")
             fail(what, "'" + ek + "' must be \"bf16\" or \"native\"");
+        } else if (p.key == "loop_guidance") {
+          e.loop_guidance = boolean(x, ek, what);
+        } else if (p.key == "loop_guidance_strength") {
+          e.loop_guidance_strength = number(x, ek, what);
+          if (!(e.loop_guidance_strength >= 0.0 && e.loop_guidance_strength <= 2.0))
+            fail(what, "'" + ek + "' must be in [0, 2]");
         } else if (p.key == "prefill_attention") {
           e.prefill_attention = text(x, ek, what);
           if (e.prefill_attention != "bf16" && e.prefill_attention != "fp8")
@@ -333,8 +339,9 @@ ClusterConfig parse_cluster_config(const std::string& json, const std::string& w
             fail(what, "'" + ek + "' must be \"flash\" or \"scalar\"");
         } else if (p.key == "collective_transport") {
           e.collective_transport = text(x, ek, what);
-          if (e.collective_transport != "write" && e.collective_transport != "send")
-            fail(what, "'" + ek + "' must be \"write\" or \"send\"");
+          if (e.collective_transport != "write" && e.collective_transport != "flag" &&
+              e.collective_transport != "send")
+            fail(what, "'" + ek + "' must be \"write\", \"flag\" or \"send\"");
         } else if (p.key == "rope_scaling") {
           if (!x.is_object()) fail(what, "'" + ek + "' must be an object");
           dgpp::RopeScaling rs;
@@ -396,6 +403,12 @@ ClusterConfig parse_cluster_config(const std::string& json, const std::string& w
         else if (p.key == "max_connections") e.max_connections = static_cast<int>(integer(x, ek, what, 1, 1 << 20));
         else if (p.key == "no_eos") e.no_eos = boolean(x, ek, what);
         else if (p.key == "heretic_research") e.heretic_research = boolean(x, ek, what);
+        else if (p.key == "runtime_adapters")
+          e.runtime_adapters = boolean(x, ek, what);
+        else if (p.key == "runtime_adapter_verify_weights")
+          e.runtime_adapter_verify_weights = boolean(x, ek, what);
+        else if (p.key == "runtime_adapter_path")
+          e.runtime_adapter_path = expand_home(text(x, ek, what));
         else if (p.key == "decode_graph") e.decode_graph = boolean(x, ek, what);
         else if (p.key == "mtp") e.mtp = boolean(x, ek, what);
         else if (p.key == "dflash_model") e.dflash_model = text(x, ek, what);
@@ -446,9 +459,12 @@ ClusterConfig parse_cluster_config(const std::string& json, const std::string& w
           e.mtp_schedule_lambda = number(x, ek, what);
           if (!(e.mtp_schedule_lambda >= 0.0)) fail(what, "'" + ek + "' must be >= 0 (0: the reservation rate)");
         } else if (p.key == "mtp_schedule_min_depth")
-          e.mtp_schedule_min_depth = static_cast<int>(integer(x, ek, what, 1, 7));
+          e.mtp_schedule_min_depth = static_cast<int>(integer(x, ek, what, 0, 7));
         else if (p.key == "mtp_schedule_options") e.mtp_schedule_options = static_cast<int>(integer(x, ek, what, 0, 6));
+        else if (p.key == "mtp_schedule_max_live") e.mtp_schedule_max_live = static_cast<int>(integer(x, ek, what, 0, 64));
         else if (p.key == "mtp_schedule_adapt") e.mtp_schedule_adapt = boolean(x, ek, what);
+        else if (p.key == "mtp_schedule_per_request") e.mtp_schedule_per_request = boolean(x, ek, what);
+        else if (p.key == "mtp_schedule_best_option") e.mtp_schedule_best_option = boolean(x, ek, what);
         else if (p.key == "mtp_schedule_sampled_scale") {
           e.mtp_schedule_sampled_scale = number(x, ek, what);
           if (!(e.mtp_schedule_sampled_scale >= 0.0 && e.mtp_schedule_sampled_scale <= 1.0))
@@ -494,11 +510,16 @@ ClusterConfig parse_cluster_config(const std::string& json, const std::string& w
           e.prefix_cache_gib = number(x, ek, what);
           if (e.prefix_cache_gib < 0.0)
             fail(what, "'" + ek + "' must be >= 0 (0 turns the cache off)");
+        } else if (p.key == "memory_headroom_gib") {
+          e.memory_headroom_gib = number(x, ek, what);
+          if (e.memory_headroom_gib < 0.0 || e.memory_headroom_gib > 64.0)
+            fail(what, "'" + ek + "' must be from 0 to 64");
         } else if (p.key == "prefix_min_tokens")
           e.prefix_min_tokens = static_cast<int>(integer(x, ek, what, 0, 1 << 30));
         else if (p.key == "prefix_pin_max_pct")
           e.prefix_pin_max_pct = static_cast<int>(integer(x, ek, what, 0, 100));
         else if (p.key == "prefix_head_snapshots") e.prefix_head_snapshots = boolean(x, ek, what);
+        else if (p.key == "prefix_partial_hits") e.prefix_partial_hits = boolean(x, ek, what);
         else if (p.key == "admission") {
           e.admission = text(x, ek, what);
           if (e.admission != "full" && e.admission != "grow")
@@ -507,6 +528,8 @@ ClusterConfig parse_cluster_config(const std::string& json, const std::string& w
         else if (p.key == "prefill_budget_tokens") e.prefill_budget_tokens = static_cast<int>(integer(x, ek, what, -1, 1 << 30));
         else if (p.key == "model_alias") e.model_alias = text(p.value, ek, what);
         else if (p.key == "prefill_idle_budget_tokens") e.prefill_idle_budget_tokens = static_cast<int>(integer(x, ek, what, 0, 1 << 30));
+        else if (p.key == "prefill_chunk_tokens") e.prefill_chunk_tokens = static_cast<int>(integer(x, ek, what, 0, 1 << 20));
+        else if (p.key == "decode_attention_runs") e.decode_attention_runs = boolean(x, ek, what);
         else if (p.key == "decode_gap_target_ms") e.decode_gap_target_ms = static_cast<int>(integer(x, ek, what, 0, sched::kMaxLatencyTargetMs));
         else if (p.key == "first_token_target_ms") e.first_token_target_ms = static_cast<int>(integer(x, ek, what, 0, sched::kMaxLatencyTargetMs));
         else if (p.key == "prefill_latency_headroom_pct") e.prefill_latency.headroom_pct = static_cast<int>(integer(x, ek, what, 0, 50));
@@ -583,6 +606,23 @@ ClusterConfig parse_cluster_config(const std::string& json, const std::string& w
     fail(what, "'ports.fabric' and 'ports.journal' must differ");
   if (c.metrics_port != 0 && (c.metrics_port == c.fabric_port || c.metrics_port == c.journal_port))
     fail(what, "'ports.metrics' must differ from 'ports.fabric' and 'ports.journal'");
+  if (!c.engine.runtime_adapter_path.empty() && !c.engine.runtime_adapters)
+    fail(what, "engine.runtime_adapter_path requires engine.runtime_adapters=true");
+  if (c.engine.runtime_adapter_verify_weights && !c.engine.runtime_adapters)
+    fail(what, "engine.runtime_adapter_verify_weights requires engine.runtime_adapters=true");
+  if (c.engine.runtime_adapters &&
+      ((c.engine.kv_dtype != "bf16" && c.engine.kv_dtype != "fp8") ||
+       (c.engine.bf16_weights != "checkpoint" && c.engine.bf16_weights != "bf12") ||
+       c.engine.attention_weights != "checkpoint"))
+    fail(what,
+         "engine.runtime_adapters requires BF16/FP8 KV, checkpoint/BF12 weights and "
+         "checkpoint attention weights");
+  if (c.engine.runtime_adapters &&
+      (c.engine.prefill_bf16_partials || c.engine.prefill_fold_scales ||
+       c.engine.expert_gemm != "wide" || c.engine.expert_gemm_prefetch != 3 ||
+       !c.engine.expert_tile_list || c.engine.expert_gemm_pair ||
+       c.engine.collective_transport != "write"))
+    fail(what, "engine.runtime_adapters requires the default expert/prefill/transport recipe");
   return c;
 }
 

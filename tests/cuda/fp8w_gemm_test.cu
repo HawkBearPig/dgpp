@@ -21,7 +21,7 @@
 #include "kernels/fp8w_gemm.hpp"
 #include "kernels/scale_gemm.hpp"
 #include "kernels/mma_gemv.hpp"
-#include "kernels/glm_moe_launch.hpp"
+#include "kernels/moe_launch.hpp"
 
 namespace {
 
@@ -145,7 +145,7 @@ void run(const Shape& sh, std::mt19937& rng, dgpp::Fp8wScale form) {
     }
   }
   if (per_weight && k % 16 == 0) {
-    // The scale GEMM's tile kernel (glm_moe_launch's dense form) computes
+    // The scale GEMM's tile kernel (moe_launch's dense form) computes
     // the same per-weight terms in the same ascending-k16 mma chain: the
     // two must agree bit for bit (the large-row route swaps one for the
     // other, #89).

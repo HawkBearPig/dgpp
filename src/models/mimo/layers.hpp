@@ -15,7 +15,7 @@
 //                       decode rows)
 //   MimoDenseMlp        the fp8 dense MLP of layer 0 and the draft (gate/up,
 //                       swiglu, down) on the same fp8 cores
-// The MoE layers run GlmMoeLayer directly (the sigmoid router, the MXFP4
+// The MoE layers run MoeLayer directly (the sigmoid router, the MXFP4
 // routed chain, no shared expert).
 #include <cstddef>
 #include <cstdint>
@@ -24,7 +24,7 @@
 
 #include "kernels/gemm.hpp"
 #include "models/mimo/config.hpp"
-#include "models/mimo/kv_pool.hpp"
+#include "models/kv_pool.hpp"
 #include "models/mimo/loader.hpp"
 
 namespace dgpp {
@@ -62,7 +62,7 @@ class MimoAttentionLayer {
   // (K/V of every row appended to `cache` at its slot), the attention over
   // the row's visible range, the output projection into `out` (a partial
   // at world > 1).
-  void enqueue(const uint16_t* x, int tokens, const MimoAttnRows& rows, const MimoKvCache& cache,
+  void enqueue(const uint16_t* x, int tokens, const MimoAttnRows& rows, const KvCache& cache,
                uint16_t* out, cudaStream_t stream);
 
   static size_t scratch_bytes(const MimoTextConfig& cfg, int local_heads, int max_tokens, int decode_rows,

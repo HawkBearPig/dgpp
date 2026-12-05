@@ -39,7 +39,8 @@ size_t DraftHead::plan_bytes(int n, int k, int max_rows) {
   const int blocks = g_settings.blocks;
   if (blocks <= 0 || n <= 0 || k <= 0 || k % kHeadScreenBlock != 0 || k > kHeadScreenMaxK) return 0;
   const int nb = (n + kHeadScreenBlock - 1) / kHeadScreenBlock;
-  return head_screen_bytes(n, k) + head_screen_scratch_bytes(std::max(1, max_rows), k, nb, blocks);
+  return head_screen_bytes(n, k) + head_screen_scratch_bytes(std::max(1, max_rows), k, nb, blocks) +
+         head_screen_topk_ws_bytes(std::max(1, max_rows), blocks);
 }
 
 bool DraftHead::init(const HeadMatrix& head, int max_rows, int rank, cudaStream_t stream, bool quiet) {
@@ -78,13 +79,19 @@ bool DraftHead::init(const HeadMatrix& head, int max_rows, int rank, cudaStream_
     return false;
   }
   if (max_rows < 1) max_rows = 1;
+  // The screen's tensor-core sums take thirty-two rows a launch under the
+  // wider shared-memory bound. This is construction time, never a capture.
+  (void)head_screen_opt_in_wide();
   const auto t0 = std::chrono::steady_clock::now();
   const size_t screen_bytes = head_screen_bytes(n, k);
   DGPP_CUDA_OK(cudaMalloc(&storage_, screen_bytes));
   screen_ = head_screen_carve(storage_, n, k);
+  // The scratch, then the candidate top-K's lists behind it.
   const size_t scratch_bytes = head_screen_scratch_bytes(max_rows, k, screen_.nb, blocks);
-  DGPP_CUDA_OK(cudaMalloc(&scratch_storage_, scratch_bytes));
+  topk_ws_bytes_ = head_screen_topk_ws_bytes(max_rows, blocks);
+  DGPP_CUDA_OK(cudaMalloc(&scratch_storage_, scratch_bytes + topk_ws_bytes_));
   scratch_ = head_screen_scratch_carve(scratch_storage_, max_rows, k, screen_.nb, blocks);
+  topk_ws_ = scratch_storage_ + scratch_bytes;
   const char* built_from = head.form();
   if (fp8)
     head_screen_build_fp8(screen_, *head.fp8, kRotationSeed, stream);
@@ -100,7 +107,7 @@ bool DraftHead::init(const HeadMatrix& head, int max_rows, int rank, cudaStream_
   DGPP_CUDA_OK(cudaStreamSynchronize(stream));
   blocks_ = blocks;
   max_rows_ = max_rows;
-  bytes_ = screen_bytes + scratch_bytes;
+  bytes_ = screen_bytes + scratch_bytes + topk_ws_bytes_;
   DGPP_LOG_INFO("rank {} draft head screen: {} x {} in 2 bits ({:.1f} MB, {} blocks; cap {} blocks per draft, up to {} "
                 "rows; {} form) built in {:.0f} ms",
                 rank, n, k, static_cast<double>(screen_.nb) * (k / 16) * 128 * 4 / 1e6, screen_.nb, blocks, max_rows,
@@ -125,6 +132,25 @@ bool DraftHead::logits(const HeadMatrix& head, const uint16_t* hidden, size_t st
     launch_head_rescore_bf16(screen_, scratch_, head.bf16, hidden, stride, rows, out, out_stride, stream);
   else
     throw std::invalid_argument("DraftHead::logits: the head's form has no rescore");
+  return true;
+}
+
+bool DraftHead::topk(const HeadMatrix& head, const uint16_t* hidden, size_t stride, int rows, int k_top, int32_t* ids,
+                     float* scores, cudaStream_t stream) {
+  if (blocks_ <= 0 || rows <= 0 || rows > max_rows_ || k_top != kHeadScreenTopK) return false;
+  // The fp8 and int8 plane heads keep the masked row and the caller's top-K.
+  if ((head.fp8 != nullptr && head.fp8->payload != nullptr) || (head.packq != nullptr && head.packq->packed != nullptr))
+    return false;
+  const bool bf12 = head.bf12 != nullptr && head.bf12->packed != nullptr;
+  if (!bf12 && head.bf16 == nullptr) return false;
+  if (head.n != screen_.n || head.k != screen_.k)
+    throw std::invalid_argument("DraftHead::topk: the head's shape is not the screen's");
+  launch_head_screen(screen_, scratch_, hidden, stride, rows, kHeadScreenDelta, stream);
+  const bool took = bf12 ? launch_head_rescore_topk_bf12(screen_, scratch_, *head.bf12, hidden, stride, rows, k_top, ids,
+                                                         scores, topk_ws_, topk_ws_bytes_, stream)
+                         : launch_head_rescore_topk_bf16(screen_, scratch_, head.bf16, hidden, stride, rows, k_top, ids,
+                                                         scores, topk_ws_, topk_ws_bytes_, stream);
+  if (!took) throw std::logic_error("DraftHead::topk: the candidate top-K refused a shape its checks passed");
   return true;
 }
 

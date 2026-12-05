@@ -99,7 +99,7 @@ std::vector<uint8_t> f32_bytes(const std::vector<float>& v) {
 // (`ranges` empty), or the packed column ranges of every row. The scale
 // grid: the e8m0 bytes of the slice's blocks as fp32.
 using Ranges = std::vector<std::pair<int64_t, int64_t>>;
-void check_fp8(const Fixture& fx, const dgpp::GlmQuantMatrix& q, const std::string& base, int64_t row0, int64_t rows,
+void check_fp8(const Fixture& fx, const dgpp::QuantMatrix& q, const std::string& base, int64_t row0, int64_t rows,
                const Ranges& ranges, const std::string& tag) {
   const auto& ew = fx.expected(base + ".weight");
   const auto& es = fx.expected(base + ".scale");
@@ -129,12 +129,12 @@ void check_fp8(const Fixture& fx, const dgpp::GlmQuantMatrix& q, const std::stri
   expect_device_equals(q.payload, want_w, tag + " payload");
   expect_device_equals(q.scales, f32_bytes(want_s), tag + " scales");
 }
-void check_fp8_full(const Fixture& fx, const dgpp::GlmQuantMatrix& q, const std::string& base, const std::string& tag) {
+void check_fp8_full(const Fixture& fx, const dgpp::QuantMatrix& q, const std::string& base, const std::string& tag) {
   check_fp8(fx, q, base, 0, fx.expected(base + ".weight").shape[0], {}, tag);
 }
 
 // An MXFP4 matrix against the checkpoint's row / column slice.
-void check_mxfp4(const Fixture& fx, const dgpp::GlmFp4Matrix& m, const std::string& base, bool rows_slice, int64_t start,
+void check_mxfp4(const Fixture& fx, const dgpp::Fp4Matrix& m, const std::string& base, bool rows_slice, int64_t start,
                  int64_t count, const std::string& tag) {
   const auto& ew = fx.expected(base + ".weight");
   const int64_t N = ew.shape[0], K = ew.shape[1] * 2;

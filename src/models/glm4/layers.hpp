@@ -11,7 +11,7 @@
 //   Glm4DenseMlp        the NVFP4 dense MLP of the first layers (gate/up,
 //                       swiglu, down) on the fp4 GEMV core (decode rows)
 //                       or the fp4 tile kernel (prefill)
-// The MoE layers run GlmMoeLayer directly (the GLM router and chain, the
+// The MoE layers run MoeLayer directly (the GLM router and chain, the
 // NVFP4 shared expert as view-table entry E).
 #include <cstddef>
 #include <cstdint>

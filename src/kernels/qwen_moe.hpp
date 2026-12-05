@@ -1,6 +1,6 @@
 #pragma once
 // Qwen3.8-Flash-Next MoE pieces that are not the shared MoE kernels
-// (kernels/glm_moe_launch.hpp carries the router — its SoftmaxTopk mode —
+// (kernels/moe_launch.hpp carries the router — its SoftmaxTopk mode —
 // the expert chain and the accumulation): the BF16 shared expert's scalar
 // gate. Deterministic, capturable.
 #include <cstdint>

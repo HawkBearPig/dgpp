@@ -53,7 +53,7 @@ struct MimoAttnResident {
   // fp8 [(chunks - 1) * chunk_stride + chunk_rows, hidden], the rank's
   // chunks of the fused projection (scale grid [chunks * scale rows per
   // chunk, hidden / 128]).
-  GlmQuantMatrix qkv;
+  QuantMatrix qkv;
   int chunks = 0;
   int64_t chunk_rows = 0;    // real rows per chunk
   int64_t chunk_stride = 0;  // padded rows per chunk (ceil(chunk_rows / 128) * 128)
@@ -69,16 +69,16 @@ struct MimoAttnResident {
 };
 
 struct MimoDenseMlpResident {
-  GlmQuantMatrix gate, up, down;  // gate/up [I/W, hidden], down [hidden, I/W]
+  QuantMatrix gate, up, down;  // gate/up [I/W, hidden], down [hidden, I/W]
   int64_t local_inter = 0;
 };
 
 struct MimoMoeResident {
   const uint16_t* router = nullptr;     // BF16 [E, hidden]
   const float* router_bias = nullptr;   // F32 [E]
-  std::vector<GlmFp4Matrix> experts;    // [E * 3]: gate, up, down per expert (MXFP4, inter-sliced)
+  std::vector<Fp4Matrix> experts;    // [E * 3]: gate, up, down per expert (MXFP4, inter-sliced)
   int64_t local_inter = 0;              // I/W
-  const GlmFp4Matrix& expert(int e, int i) const {
+  const Fp4Matrix& expert(int e, int i) const {
     return experts[static_cast<size_t>(e) * 3 + i];
   }
 };

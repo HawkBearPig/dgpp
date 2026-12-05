@@ -111,13 +111,13 @@ std::vector<double> oracle(const Problem& p) {
 struct DevMatrix {
   uint32_t* packed = nullptr;
   uint16_t* scales = nullptr;
-  dgpp::GlmPackedMatrix view;
+  dgpp::PackedMatrix view;
   explicit DevMatrix(const Problem& p) {
     DGPP_CUDA_OK(cudaMallocManaged(&packed, p.packed.size() * 4));
     DGPP_CUDA_OK(cudaMallocManaged(&scales, p.scales.size() * 2));
     std::memcpy(packed, p.packed.data(), p.packed.size() * 4);
     std::memcpy(scales, p.scales.data(), p.scales.size() * 2);
-    view = dgpp::GlmPackedMatrix{packed, scales, p.n, p.k, p.bits, p.sf};
+    view = dgpp::PackedMatrix{packed, scales, p.n, p.k, p.bits, p.sf};
   }
   ~DevMatrix() {
     cudaFree(packed);
@@ -458,7 +458,7 @@ struct DevA8 {
   uint16_t* scales = nullptr;
   int8_t* codes = nullptr;
   float* ascales = nullptr;
-  dgpp::GlmPackedMatrix view;
+  dgpp::PackedMatrix view;
   explicit DevA8(const ProblemA8& p) {
     DGPP_CUDA_OK(cudaMallocManaged(&packed, p.packed.size() * 4));
     DGPP_CUDA_OK(cudaMallocManaged(&scales, p.scales.size() * 2));
@@ -468,7 +468,7 @@ struct DevA8 {
     std::memcpy(scales, p.scales.data(), p.scales.size() * 2);
     std::memcpy(codes, p.codes.data(), p.codes.size());
     std::memcpy(ascales, p.ascales.data(), p.ascales.size() * 4);
-    view = dgpp::GlmPackedMatrix{packed, scales, p.n, p.k, p.bits, dgpp::kPackedScaleBf16G128Mixed346};
+    view = dgpp::PackedMatrix{packed, scales, p.n, p.k, p.bits, dgpp::kPackedScaleBf16G128Mixed346};
   }
   ~DevA8() {
     cudaFree(packed);
@@ -571,7 +571,7 @@ DGPP_TEST(packq_a8_mixed346_core_matches_oracle) {
   {
     // The contract: format 3 at 3 / 4 / 6 bits, k a multiple of 128 in the compiled set.
     auto rejects = [](int bits, int k, int fmt = dgpp::kPackedScaleBf16G128Mixed346) {
-      dgpp::GlmPackedMatrix w;
+      dgpp::PackedMatrix w;
       w.bits = bits;
       w.scale_fmt = fmt;
       w.cols = k;

@@ -50,7 +50,7 @@ inline void check_decode_graph(cudaGraph_t graph, int rank,
       // about one relaunch in five — the graph never started on one rank
       // while its peer spun in the first collective. The pipelined
       // replay's verdict is published by a kernel node instead
-      // (glm_publish_seq).
+      // (spec_publish_seq).
       case cudaGraphNodeTypeEventRecord: ++events; break;
       default: ++others; break;
     }

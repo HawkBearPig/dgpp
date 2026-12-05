@@ -1,0 +1,568 @@
+// Amazon Ergo's row kernels — see ergo.hpp.
+#include "kernels/ergo.hpp"
+
+#include <cmath>
+#include <stdexcept>
+
+#include "common/cuda_check.hpp"
+#include "common/dtypes.hpp"
+#include "kernels/latent_format.hpp"
+#include "kernels/pdl.cuh"
+
+namespace dgpp {
+namespace {
+
+constexpr int kRowThreads = 256;  // a block per row: eight warps
+constexpr int kRowWarps = kRowThreads / 32;
+
+// The sum of one value per thread over the block, in a fixed order: the
+// lanes of a warp in a shuffle tree, the warps in ascending order. `slot`
+// is the caller's shared scratch of kRowWarps + 1 floats; every thread
+// returns the block's sum.
+__device__ __forceinline__ float block_sum(float v, float* slot) {
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) v = __fadd_rn(v, __shfl_xor_sync(0xFFFFFFFFu, v, o));
+  const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+  if (lane == 0) slot[warp] = v;
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    float s = slot[0];
+#pragma unroll
+    for (int w = 1; w < kRowWarps; ++w) s = __fadd_rn(s, slot[w]);
+    slot[kRowWarps] = s;
+  }
+  __syncthreads();
+  const float total = slot[kRowWarps];
+  __syncthreads();  // the scratch is free for the next sum
+  return total;
+}
+
+// A thread's share of a row's sum of squares: its elements in ascending order.
+template <class Load>
+__device__ __forceinline__ float thread_squares(int hidden, Load&& load) {
+  float s = 0.0f;
+  for (int c = static_cast<int>(threadIdx.x); c < hidden; c += kRowThreads) {
+    const float v = load(c);
+    s = __fadd_rn(s, __fmul_rn(v, v));
+  }
+  return s;
+}
+
+__global__ __launch_bounds__(kRowThreads) void ergo_norm_bf16_kernel(const float* __restrict__ h,
+                                                                     const float* __restrict__ weight,
+                                                                     uint16_t* __restrict__ x, int hidden, float eps) {
+  dgpp_pdl_wait();
+  __shared__ float slot[kRowWarps + 1];
+  const float* row = h + static_cast<size_t>(blockIdx.x) * hidden;
+  const float ss = block_sum(thread_squares(hidden, [&](int c) { return row[c]; }), slot);
+  const float r = rsqrtf(__fadd_rn(ss / static_cast<float>(hidden), eps));
+  uint16_t* out = x + static_cast<size_t>(blockIdx.x) * hidden;
+  for (int c = static_cast<int>(threadIdx.x); c < hidden; c += kRowThreads)
+    out[c] = float_to_bf16_bits(__fmul_rn(__fmul_rn(row[c], r), weight[c]));
+}
+
+__global__ __launch_bounds__(kRowThreads) void ergo_branch_merge_kernel(const uint16_t* __restrict__ branch,
+                                                                        size_t branch_stride,
+                                                                        const float* __restrict__ weight,
+                                                                        const float* __restrict__ gate_branch,
+                                                                        const float* __restrict__ gate_residual,
+                                                                        float* __restrict__ h, int hidden, float eps) {
+  dgpp_pdl_wait();
+  __shared__ float slot[kRowWarps + 1];
+  const uint16_t* b = branch + static_cast<size_t>(blockIdx.x) * branch_stride;
+  const float ss = block_sum(thread_squares(hidden, [&](int c) { return bf16_bits_to_float(b[c]); }), slot);
+  const float r = rsqrtf(__fadd_rn(ss / static_cast<float>(hidden), eps));
+  float* row = h + static_cast<size_t>(blockIdx.x) * hidden;
+  for (int c = static_cast<int>(threadIdx.x); c < hidden; c += kRowThreads) {
+    const float n = __fmul_rn(__fmul_rn(bf16_bits_to_float(b[c]), r), weight[c]);
+    row[c] = __fadd_rn(__fmul_rn(gate_branch[c], n), __fmul_rn(gate_residual[c], row[c]));
+  }
+}
+
+__global__ void ergo_rope_table_kernel(const int64_t* __restrict__ pos, const float* __restrict__ inv_freq,
+                                       float* __restrict__ out, int rows) {
+  dgpp_pdl_wait();
+  const int i = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
+  const int row = i / (kErgoHeadDim / 2), pair = i % (kErgoHeadDim / 2);
+  if (row >= rows) return;
+  const int64_t p = pos[row];
+  if (p < 0) return;
+  const double angle = static_cast<double>(p) * static_cast<double>(inv_freq[pair]);
+  float* o = out + static_cast<size_t>(row) * kErgoHeadDim + 2 * pair;
+  o[0] = static_cast<float>(cos(angle));
+  o[1] = static_cast<float>(sin(angle));
+}
+
+// One warp per (row, head): lane l holds elements 4 l .. 4 l + 3 of the
+// head, which are the rotary pairs 2 l and 2 l + 1.
+__global__ void ergo_qkv_finish_kernel(const float* __restrict__ qkv, int64_t qkv_stride,
+                                       const float* __restrict__ q_norm, const float* __restrict__ k_norm,
+                                       const float* __restrict__ rope, float eps,
+                                       const int32_t* __restrict__ req_ids, const int64_t* __restrict__ pos, int rows,
+                                       int local_heads, int kv_heads, const int32_t* __restrict__ block_tables,
+                                       int blocks_per_request, int block_tokens, uint16_t* __restrict__ q_out,
+                                       int64_t q_stride, uint16_t* __restrict__ k_cache,
+                                       uint16_t* __restrict__ v_cache, float* __restrict__ k_scale,
+                                       float* __restrict__ v_scale) {
+  dgpp_pdl_wait();
+  const int lane = threadIdx.x % 32;
+  const int heads = local_heads + 2 * kv_heads;
+  const int64_t gw = static_cast<int64_t>(blockIdx.x) * (blockDim.x / 32) + threadIdx.x / 32;
+  const int row = static_cast<int>(gw / heads), head = static_cast<int>(gw % heads);
+  if (row >= rows) return;
+  const int64_t p = pos[row];
+  if (p < 0) return;
+  const float4 raw = *reinterpret_cast<const float4*>(qkv + static_cast<size_t>(row) * qkv_stride +
+                                                      static_cast<size_t>(head) * kErgoHeadDim + 4 * lane);
+  // The Linear's rounding.
+  float v[4] = {bf16_bits_to_float(float_to_bf16_bits(raw.x)), bf16_bits_to_float(float_to_bf16_bits(raw.y)),
+                bf16_bits_to_float(float_to_bf16_bits(raw.z)), bf16_bits_to_float(float_to_bf16_bits(raw.w))};
+  const bool is_q = head < local_heads, is_k = !is_q && head < local_heads + kv_heads;
+  if (is_q || is_k) {
+    float ss = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) ss = __fadd_rn(ss, __fmul_rn(v[i], v[i]));
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) ss = __fadd_rn(ss, __shfl_xor_sync(0xFFFFFFFFu, ss, o));
+    const float r = rsqrtf(__fadd_rn(ss / static_cast<float>(kErgoHeadDim), eps));
+    const float4 w = *reinterpret_cast<const float4*>((is_q ? q_norm : k_norm) + 4 * lane);
+    const float wv[4] = {w.x, w.y, w.z, w.w};
+#pragma unroll
+    for (int i = 0; i < 4; ++i) v[i] = bf16_bits_to_float(float_to_bf16_bits(__fmul_rn(__fmul_rn(v[i], r), wv[i])));
+    if (rope != nullptr) {
+      // q' = q cos + rotate_half(q) sin on pairs (2i, 2i + 1):
+      // rotate_half gives (-q[2i + 1], q[2i]).
+      const float4 cs = *reinterpret_cast<const float4*>(rope + static_cast<size_t>(row) * kErgoHeadDim + 4 * lane);
+      const float a0 = __fadd_rn(__fmul_rn(v[0], cs.x), __fmul_rn(-v[1], cs.y));
+      const float a1 = __fadd_rn(__fmul_rn(v[1], cs.x), __fmul_rn(v[0], cs.y));
+      const float a2 = __fadd_rn(__fmul_rn(v[2], cs.z), __fmul_rn(-v[3], cs.w));
+      const float a3 = __fadd_rn(__fmul_rn(v[3], cs.z), __fmul_rn(v[2], cs.w));
+      v[0] = a0;
+      v[1] = a1;
+      v[2] = a2;
+      v[3] = a3;
+    }
+  }
+  uint2 bits;
+  bits.x = static_cast<uint32_t>(float_to_bf16_bits(v[0])) | (static_cast<uint32_t>(float_to_bf16_bits(v[1])) << 16);
+  bits.y = static_cast<uint32_t>(float_to_bf16_bits(v[2])) | (static_cast<uint32_t>(float_to_bf16_bits(v[3])) << 16);
+  if (is_q) {
+    *reinterpret_cast<uint2*>(q_out + static_cast<size_t>(row) * q_stride + static_cast<size_t>(head) * kErgoHeadDim +
+                              4 * lane) = bits;
+    return;
+  }
+  const int32_t block = block_tables[static_cast<size_t>(req_ids[row]) * blocks_per_request + p / block_tokens];
+  const size_t slot = static_cast<size_t>(block) * block_tokens + static_cast<size_t>(p % block_tokens);
+  const int kv = is_k ? head - local_heads : head - local_heads - kv_heads;
+  uint16_t* cache = is_k ? k_cache : v_cache;
+  const size_t at = slot * static_cast<size_t>(kv_heads) * kErgoHeadDim + static_cast<size_t>(kv) * kErgoHeadDim +
+                    4 * lane;
+  if (k_scale == nullptr) {
+    *reinterpret_cast<uint2*>(cache + at) = bits;
+    return;
+  }
+  // The fp8 row: the codes of the row's bf16 values under its own scale.
+  const float x[4] = {bf16_bits_to_float(static_cast<uint16_t>(bits.x)), bf16_bits_to_float(static_cast<uint16_t>(bits.x >> 16)),
+                      bf16_bits_to_float(static_cast<uint16_t>(bits.y)), bf16_bits_to_float(static_cast<uint16_t>(bits.y >> 16))};
+  float absmax = fmaxf(fmaxf(fabsf(x[0]), fabsf(x[1])), fmaxf(fabsf(x[2]), fabsf(x[3])));
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) absmax = fmaxf(absmax, __shfl_xor_sync(0xFFFFFFFFu, absmax, o));
+  const LatentFp8Scale sc = latent_fp8_row_scale(absmax);
+  const uint32_t codes = static_cast<uint32_t>(latent_fp8_encode(x[0], sc.inv)) |
+                         (static_cast<uint32_t>(latent_fp8_encode(x[1], sc.inv)) << 8) |
+                         (static_cast<uint32_t>(latent_fp8_encode(x[2], sc.inv)) << 16) |
+                         (static_cast<uint32_t>(latent_fp8_encode(x[3], sc.inv)) << 24);
+  *reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(cache) + at) = codes;
+  if (lane == 0) (is_k ? k_scale : v_scale)[slot * static_cast<size_t>(kv_heads) + kv] = sc.scale;
+}
+
+__global__ void ergo_relu2_bf16_kernel(const uint16_t* __restrict__ in, uint16_t* __restrict__ out, int64_t n) {
+  dgpp_pdl_wait();
+  const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  // The reference's ReLU: a NaN stays a NaN.
+  const float x = bf16_bits_to_float(in[i]);
+  const float u = x < 0.0f ? 0.0f : x;
+  out[i] = float_to_bf16_bits(u * u);
+}
+
+__global__ void ergo_relu2_rows_bf16_kernel(uint16_t* __restrict__ buf, size_t stride, int width) {
+  dgpp_pdl_wait();
+  uint16_t* row = buf + static_cast<size_t>(blockIdx.x) * stride;
+  for (int c = static_cast<int>(threadIdx.x); c < width; c += static_cast<int>(blockDim.x)) {
+    const float x = bf16_bits_to_float(row[c]);
+    const float u = x < 0.0f ? 0.0f : x;
+    row[c] = float_to_bf16_bits(u * u);
+  }
+}
+
+// The combine in two launches, so a row's work spreads over the device
+// instead of one block: a block per route row for its sum of squares (the
+// fixed order of block_sum), then a block per 256 elements of a token row
+// for the element chain.
+constexpr int kCombineMaxRoutes = 16;
+__device__ __forceinline__ size_t combine_row_of(size_t t, int j, int top_k, const int32_t* slot_row, int shared_row0) {
+  return slot_row == nullptr ? t * static_cast<size_t>(top_k + 1) + j
+         : j < top_k         ? static_cast<size_t>(slot_row[t * top_k + j])
+                             : static_cast<size_t>(shared_row0) + t;
+}
+
+__global__ __launch_bounds__(kRowThreads) void ergo_route_out_rows_kernel(const int32_t* __restrict__ slot_row,
+                                                                          int32_t* __restrict__ out_rows, int tokens,
+                                                                          int top_k) {
+  dgpp_pdl_wait();
+  const int i = static_cast<int>(blockIdx.x) * kRowThreads + static_cast<int>(threadIdx.x);
+  if (i >= tokens * (top_k + 1)) return;
+  const int t = i / (top_k + 1), j = i - t * (top_k + 1);
+  out_rows[j < top_k ? slot_row[t * top_k + j] : tokens * top_k + t] = i;
+}
+
+__global__ __launch_bounds__(kRowThreads) void ergo_route_norms_kernel(const uint16_t* __restrict__ y,
+                                                                       float* __restrict__ rnorm, int hidden,
+                                                                       int top_k, float eps,
+                                                                       const int32_t* __restrict__ slot_row,
+                                                                       int shared_row0,
+                                                                       const int32_t* __restrict__ tokens) {
+  dgpp_pdl_wait();
+  __shared__ float slot[kRowWarps + 1];
+  const size_t listed = blockIdx.x / static_cast<unsigned>(top_k + 1);
+  const size_t t = tokens != nullptr ? static_cast<size_t>(tokens[listed]) : listed;
+  const int j = static_cast<int>(blockIdx.x % static_cast<unsigned>(top_k + 1));
+  const uint16_t* yj = y + combine_row_of(t, j, top_k, slot_row, shared_row0) * static_cast<size_t>(hidden);
+  const float ss = block_sum(thread_squares(hidden, [&](int c) { return bf16_bits_to_float(yj[c]); }), slot);
+  if (threadIdx.x == 0) rnorm[blockIdx.x] = rsqrtf(__fadd_rn(ss / static_cast<float>(hidden), eps));
+}
+
+__global__ __launch_bounds__(kRowThreads) void ergo_moe_combine_kernel(const uint16_t* __restrict__ y,
+                                                                       const float* __restrict__ rnorm,
+                                                                       const int32_t* __restrict__ ids,
+                                                                       const float* __restrict__ weights,
+                                                                       const float* __restrict__ expert_scale,
+                                                                       const float* __restrict__ shared_scale,
+                                                                       uint16_t* __restrict__ out, int hidden,
+                                                                       int top_k, int blocks_per_row,
+                                                                       const int32_t* __restrict__ slot_row,
+                                                                       int shared_row0,
+                                                                       const int32_t* __restrict__ tokens) {
+  dgpp_pdl_wait();
+  const size_t listed = blockIdx.x / static_cast<unsigned>(blocks_per_row);
+  const size_t t = tokens != nullptr ? static_cast<size_t>(tokens[listed]) : listed;
+  const int c = static_cast<int>(blockIdx.x % static_cast<unsigned>(blocks_per_row)) * kRowThreads +
+                static_cast<int>(threadIdx.x);
+  if (c >= hidden) return;
+  const float* r = rnorm + listed * static_cast<size_t>(top_k + 1);
+  const int32_t* id = ids + t * top_k;
+  const float* wt = weights + t * top_k;
+  float acc = 0.0f;
+  for (int j = 0; j < top_k; ++j) {
+    const float yv = bf16_bits_to_float(y[combine_row_of(t, j, top_k, slot_row, shared_row0) * hidden + c]);
+    const float scale = expert_scale[static_cast<size_t>(id[j]) * hidden + c];
+    const float z = bf16_bits_to_float(float_to_bf16_bits(__fmul_rn(__fmul_rn(yv, r[j]), scale)));
+    const float w = bf16_bits_to_float(float_to_bf16_bits(wt[j]));
+    acc = __fadd_rn(acc, __fmul_rn(z, w));
+  }
+  const float routed = bf16_bits_to_float(float_to_bf16_bits(acc));
+  const float ys = bf16_bits_to_float(y[combine_row_of(t, top_k, top_k, slot_row, shared_row0) * hidden + c]);
+  const float zs = bf16_bits_to_float(float_to_bf16_bits(__fmul_rn(__fmul_rn(ys, r[top_k]), shared_scale[c])));
+  out[t * static_cast<size_t>(hidden) + c] = float_to_bf16_bits(__fadd_rn(routed, zs));
+}
+
+__global__ void ergo_embed_gather_kernel(const float* __restrict__ embed, const int64_t* __restrict__ tokens,
+                                         int vocab_begin, float* __restrict__ h, int hidden) {
+  dgpp_pdl_wait();
+  const size_t row = blockIdx.x;
+  const float* src = embed + static_cast<size_t>(tokens[row] - vocab_begin) * hidden;
+  float* dst = h + row * static_cast<size_t>(hidden);
+  for (int c = static_cast<int>(threadIdx.x); c < hidden; c += static_cast<int>(blockDim.x)) dst[c] = src[c];
+}
+
+__global__ void ergo_embed_gather_bf16_kernel(const float* __restrict__ embed, const int64_t* __restrict__ tokens,
+                                              int vocab_begin, int vocab_count, uint16_t* __restrict__ out,
+                                              int hidden) {
+  dgpp_pdl_wait();
+  const size_t row = blockIdx.x;
+  const int64_t local = tokens[row] - vocab_begin;
+  const bool mine = local >= 0 && local < vocab_count;
+  const float* src = embed + static_cast<size_t>(mine ? local : 0) * hidden;
+  uint16_t* dst = out + row * static_cast<size_t>(hidden);
+  for (int c = static_cast<int>(threadIdx.x); c < hidden; c += static_cast<int>(blockDim.x))
+    dst[c] = mine ? float_to_bf16_bits(src[c]) : uint16_t{0};
+}
+
+__global__ void ergo_round_bf16_kernel(const float* __restrict__ x, uint16_t* __restrict__ out, int64_t elems) {
+  dgpp_pdl_wait();
+  const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < elems) out[i] = float_to_bf16_bits(x[i]);
+}
+
+__global__ void ergo_place_cols_bf16_kernel(const float* __restrict__ x, int cols, int col0, uint16_t* __restrict__ out,
+                                            int width) {
+  dgpp_pdl_wait();
+  const size_t row = blockIdx.x;
+  const float* src = x + row * static_cast<size_t>(cols);
+  uint16_t* dst = out + row * static_cast<size_t>(width);
+  for (int c = static_cast<int>(threadIdx.x); c < width; c += static_cast<int>(blockDim.x)) {
+    const int local = c - col0;
+    dst[c] = local >= 0 && local < cols ? float_to_bf16_bits(src[local]) : uint16_t{0};
+  }
+}
+
+__global__ void ergo_widen_f32_kernel(const uint16_t* __restrict__ x, float* __restrict__ out, int64_t elems) {
+  dgpp_pdl_wait();
+  const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < elems) out[i] = bf16_bits_to_float(x[i]);
+}
+
+__global__ void ergo_embed_gather_terms_kernel(const float* __restrict__ embed, const int64_t* __restrict__ tokens,
+                                               int vocab_begin, int vocab_count, uint16_t* __restrict__ terms,
+                                               int hidden) {
+  dgpp_pdl_wait();
+  const size_t row = blockIdx.x;
+  const int64_t local = tokens[row] - vocab_begin;
+  const bool mine = local >= 0 && local < vocab_count;
+  const float* src = embed + static_cast<size_t>(mine ? local : 0) * hidden;
+  uint16_t* dst = terms + row * static_cast<size_t>(3) * hidden;
+  for (int c = static_cast<int>(threadIdx.x); c < hidden; c += static_cast<int>(blockDim.x)) {
+    uint16_t a = 0, b = 0, d = 0;
+    if (mine) {
+      const float x = src[c];
+      a = float_to_bf16_bits(x);
+      const float r1 = __fsub_rn(x, bf16_bits_to_float(a));
+      b = float_to_bf16_bits(r1);
+      d = float_to_bf16_bits(__fsub_rn(r1, bf16_bits_to_float(b)));
+    }
+    dst[c] = a;
+    dst[hidden + c] = b;
+    dst[2 * hidden + c] = d;
+  }
+}
+
+__global__ void ergo_embed_merge_kernel(const uint16_t* __restrict__ terms, float* __restrict__ h, int hidden) {
+  dgpp_pdl_wait();
+  const size_t row = blockIdx.x;
+  const uint16_t* src = terms + row * static_cast<size_t>(3) * hidden;
+  float* dst = h + row * static_cast<size_t>(hidden);
+  for (int c = static_cast<int>(threadIdx.x); c < hidden; c += static_cast<int>(blockDim.x))
+    dst[c] = __fadd_rn(__fadd_rn(bf16_bits_to_float(src[c]), bf16_bits_to_float(src[hidden + c])),
+                       bf16_bits_to_float(src[2 * hidden + c]));
+}
+
+// Block (x, y) = window row x of layer y: the K row, then the V row.
+__global__ void ergo_window_snapshot_kernel(const uint16_t* __restrict__ k_planes,
+                                            const uint16_t* __restrict__ v_planes, size_t plane_elems, int width,
+                                            int req, int ring_tokens, int64_t pos, int rows,
+                                            uint8_t* __restrict__ blob) {
+  dgpp_pdl_wait();
+  const int i = static_cast<int>(blockIdx.x), layer = static_cast<int>(blockIdx.y);
+  if (i == 0 && layer == 0 && threadIdx.x == 0) *reinterpret_cast<int64_t*>(blob) = pos;
+  const int64_t p = pos - rows + i;
+  const size_t slot = static_cast<size_t>(req) * ring_tokens + static_cast<size_t>(p < 0 ? 0 : p % ring_tokens);
+  const size_t at = static_cast<size_t>(layer) * plane_elems + slot * width;
+  uint16_t* dst = reinterpret_cast<uint16_t*>(blob + kErgoWindowBlobHead) +
+                  (static_cast<size_t>(layer) * 2 * rows + i) * width;
+  uint16_t* dst_v = dst + static_cast<size_t>(rows) * width;
+  for (int c = static_cast<int>(threadIdx.x); c < width; c += static_cast<int>(blockDim.x)) {
+    dst[c] = p < 0 ? uint16_t{0} : k_planes[at + c];
+    dst_v[c] = p < 0 ? uint16_t{0} : v_planes[at + c];
+  }
+}
+
+__global__ void ergo_window_restore_kernel(const uint8_t* __restrict__ blob, uint16_t* __restrict__ k_planes,
+                                           uint16_t* __restrict__ v_planes, size_t plane_elems, int width, int req,
+                                           int ring_tokens, int rows) {
+  dgpp_pdl_wait();
+  const int i = static_cast<int>(blockIdx.x), layer = static_cast<int>(blockIdx.y);
+  const int64_t pos = *reinterpret_cast<const int64_t*>(blob);
+  const int64_t p = pos - rows + i;
+  if (p < 0) return;
+  const size_t slot = static_cast<size_t>(req) * ring_tokens + static_cast<size_t>(p % ring_tokens);
+  const size_t at = static_cast<size_t>(layer) * plane_elems + slot * width;
+  const uint16_t* src = reinterpret_cast<const uint16_t*>(blob + kErgoWindowBlobHead) +
+                        (static_cast<size_t>(layer) * 2 * rows + i) * width;
+  const uint16_t* src_v = src + static_cast<size_t>(rows) * width;
+  for (int c = static_cast<int>(threadIdx.x); c < width; c += static_cast<int>(blockDim.x)) {
+    k_planes[at + c] = src[c];
+    v_planes[at + c] = src_v[c];
+  }
+}
+
+void require(bool ok, const char* what) {
+  if (!ok) throw std::invalid_argument(what);
+}
+
+}  // namespace
+
+void ergo_norm_bf16(const float* h, const float* weight, uint16_t* x, int rows, int hidden, float eps,
+                    cudaStream_t stream) {
+  if (rows <= 0) return;
+  require(h && weight && x && hidden > 0, "ergo_norm_bf16: arguments outside the contract");
+  ergo_norm_bf16_kernel<<<rows, kRowThreads, 0, stream>>>(h, weight, x, hidden, eps);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+
+void ergo_branch_merge(const uint16_t* branch, size_t branch_stride, const float* weight, const float* gate_branch,
+                       const float* gate_residual, float* h, int rows, int hidden, float eps, cudaStream_t stream) {
+  if (rows <= 0) return;
+  require(branch && weight && gate_branch && gate_residual && h && hidden > 0 &&
+              branch_stride >= static_cast<size_t>(hidden),
+          "ergo_branch_merge: arguments outside the contract");
+  ergo_branch_merge_kernel<<<rows, kRowThreads, 0, stream>>>(branch, branch_stride, weight, gate_branch, gate_residual,
+                                                             h, hidden, eps);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+
+// inv_freq[i] = 1 / theta^(2 i / 128) as the reference builds it: fp32
+// exponents, an fp32 power, an fp32 reciprocal. The angles the table takes
+// are float64 products of these fp32 values.
+void ergo_rope_inv_freq(double theta, float* inv_freq) {
+  const float base = static_cast<float>(theta);
+  for (int i = 0; i < kErgoHeadDim / 2; ++i) {
+    const float exponent = static_cast<float>(2 * i) / static_cast<float>(kErgoHeadDim);
+    const float power = static_cast<float>(std::pow(static_cast<double>(base), static_cast<double>(exponent)));
+    inv_freq[i] = 1.0f / power;
+  }
+}
+
+void ergo_rope_table(const int64_t* pos, const float* inv_freq, float* out, int rows, cudaStream_t stream) {
+  if (rows <= 0) return;
+  require(pos && inv_freq && out, "ergo_rope_table: arguments outside the contract");
+  const int n = rows * (kErgoHeadDim / 2);
+  ergo_rope_table_kernel<<<(n + 255) / 256, 256, 0, stream>>>(pos, inv_freq, out, rows);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+
+void ergo_qkv_finish(const ErgoQkvFinish& a, cudaStream_t stream) {
+  if (a.rows <= 0) return;
+  const int heads = a.local_heads + 2 * a.kv_heads;
+  require(a.qkv && a.q_norm && a.k_norm && a.req_ids && a.pos && a.block_tables && a.q_out && a.k_cache &&
+              a.v_cache && a.local_heads > 0 && a.kv_heads > 0 && a.block_tokens > 0 && a.blocks_per_request > 0 &&
+              a.qkv_stride >= static_cast<int64_t>(heads) * kErgoHeadDim && a.qkv_stride % 4 == 0 &&
+              a.q_stride >= static_cast<int64_t>(a.local_heads) * kErgoHeadDim && a.q_stride % 4 == 0 &&
+              (reinterpret_cast<uintptr_t>(a.qkv) & 15u) == 0 && (a.k_scale == nullptr) == (a.v_scale == nullptr),
+          "ergo_qkv_finish: arguments outside the contract");
+  const int64_t warps = static_cast<int64_t>(a.rows) * heads;
+  ergo_qkv_finish_kernel<<<static_cast<unsigned>((warps + 7) / 8), 256, 0, stream>>>(
+      a.qkv, a.qkv_stride, a.q_norm, a.k_norm, a.rope, a.eps, a.req_ids, a.pos, a.rows, a.local_heads, a.kv_heads,
+      a.block_tables, a.blocks_per_request, a.block_tokens, a.q_out, a.q_stride, a.k_cache, a.v_cache, a.k_scale,
+      a.v_scale);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+
+void ergo_relu2_bf16(const uint16_t* in, uint16_t* out, int64_t n, cudaStream_t stream) {
+  if (n <= 0) return;
+  require(in && out, "ergo_relu2_bf16: null pointer");
+  ergo_relu2_bf16_kernel<<<static_cast<unsigned>((n + 255) / 256), 256, 0, stream>>>(in, out, n);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+
+void ergo_relu2_rows_bf16(uint16_t* buf, size_t stride, int rows, int width, cudaStream_t stream) {
+  if (rows <= 0 || width <= 0) return;
+  require(buf && stride >= static_cast<size_t>(width), "ergo_relu2_rows_bf16: arguments outside the contract");
+  ergo_relu2_rows_bf16_kernel<<<rows, 256, 0, stream>>>(buf, stride, width);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+
+void ergo_route_out_rows(const int32_t* slot_row, int32_t* out_rows, int tokens, int top_k, cudaStream_t stream) {
+  if (tokens <= 0) return;
+  require(slot_row && out_rows && top_k > 0, "ergo_route_out_rows: arguments outside the contract");
+  const unsigned n = static_cast<unsigned>(tokens) * static_cast<unsigned>(top_k + 1);
+  ergo_route_out_rows_kernel<<<(n + kRowThreads - 1) / kRowThreads, kRowThreads, 0, stream>>>(slot_row, out_rows,
+                                                                                            tokens, top_k);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+
+void ergo_moe_combine(const uint16_t* y, const int32_t* ids, const float* weights, const float* expert_scale,
+                      const float* shared_scale, uint16_t* out, float* rnorm, int rows, int hidden, int top_k,
+                      float eps, cudaStream_t stream, const int32_t* slot_row, int shared_row0,
+                      const int32_t* tokens) {
+  if (rows <= 0) return;
+  require(y && ids && weights && expert_scale && shared_scale && out && rnorm && hidden > 0 && top_k > 0 &&
+              top_k <= kCombineMaxRoutes,
+          "ergo_moe_combine: arguments outside the contract");
+  ergo_route_norms_kernel<<<static_cast<unsigned>(rows) * static_cast<unsigned>(top_k + 1), kRowThreads, 0, stream>>>(
+      y, rnorm, hidden, top_k, eps, slot_row, shared_row0, tokens);
+  DGPP_CUDA_OK(cudaGetLastError());
+  const int blocks_per_row = (hidden + kRowThreads - 1) / kRowThreads;
+  ergo_moe_combine_kernel<<<static_cast<unsigned>(rows) * static_cast<unsigned>(blocks_per_row), kRowThreads, 0,
+                            stream>>>(y, rnorm, ids, weights, expert_scale, shared_scale, out, hidden, top_k,
+                                      blocks_per_row, slot_row, shared_row0, tokens);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+
+void ergo_embed_gather(const float* embed, const int64_t* tokens, int vocab_begin, float* h, int rows, int hidden,
+                       cudaStream_t stream) {
+  if (rows <= 0) return;
+  require(embed && tokens && h && hidden > 0, "ergo_embed_gather: arguments outside the contract");
+  ergo_embed_gather_kernel<<<rows, 256, 0, stream>>>(embed, tokens, vocab_begin, h, hidden);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+
+void ergo_embed_gather_terms(const float* embed, const int64_t* tokens, int vocab_begin, int vocab_count,
+                             uint16_t* terms, int rows, int hidden, cudaStream_t stream) {
+  if (rows <= 0) return;
+  require(embed && tokens && terms && hidden > 0 && vocab_count > 0,
+          "ergo_embed_gather_terms: arguments outside the contract");
+  ergo_embed_gather_terms_kernel<<<rows, 256, 0, stream>>>(embed, tokens, vocab_begin, vocab_count, terms, hidden);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+
+void ergo_embed_gather_bf16(const float* embed, const int64_t* tokens, int vocab_begin, int vocab_count, uint16_t* out,
+                            int rows, int hidden, cudaStream_t stream) {
+  if (rows <= 0) return;
+  require(embed && tokens && out && hidden > 0 && vocab_count > 0, "ergo_embed_gather_bf16: arguments outside the contract");
+  ergo_embed_gather_bf16_kernel<<<rows, 256, 0, stream>>>(embed, tokens, vocab_begin, vocab_count, out, hidden);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+
+void ergo_round_bf16(const float* x, uint16_t* out, int64_t elems, cudaStream_t stream) {
+  if (elems <= 0) return;
+  require(x && out, "ergo_round_bf16: arguments outside the contract");
+  ergo_round_bf16_kernel<<<static_cast<unsigned>((elems + 255) / 256), 256, 0, stream>>>(x, out, elems);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+
+void ergo_place_cols_bf16(const float* x, int rows, int cols, int col0, uint16_t* out, int width, cudaStream_t stream) {
+  if (rows <= 0) return;
+  require(x && out && cols > 0 && col0 >= 0 && col0 + cols <= width, "ergo_place_cols_bf16: arguments outside the contract");
+  ergo_place_cols_bf16_kernel<<<rows, 256, 0, stream>>>(x, cols, col0, out, width);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+
+void ergo_widen_f32(const uint16_t* x, float* out, int64_t elems, cudaStream_t stream) {
+  if (elems <= 0) return;
+  require(x && out, "ergo_widen_f32: arguments outside the contract");
+  ergo_widen_f32_kernel<<<static_cast<unsigned>((elems + 255) / 256), 256, 0, stream>>>(x, out, elems);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+
+void ergo_embed_merge(const uint16_t* terms, float* h, int rows, int hidden, cudaStream_t stream) {
+  if (rows <= 0) return;
+  require(terms && h && hidden > 0, "ergo_embed_merge: arguments outside the contract");
+  ergo_embed_merge_kernel<<<rows, 256, 0, stream>>>(terms, h, hidden);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+
+void ergo_window_snapshot(const uint16_t* k_planes, const uint16_t* v_planes, size_t plane_elems, int layers,
+                          int width, int req, int ring_tokens, int64_t pos, int rows, uint8_t* blob,
+                          cudaStream_t stream) {
+  require(k_planes && v_planes && blob && layers > 0 && width > 0 && req >= 0 && ring_tokens > rows && rows > 0 &&
+              pos >= 0 && (reinterpret_cast<uintptr_t>(blob) & 7u) == 0,
+          "ergo_window_snapshot: arguments outside the contract");
+  const dim3 grid(static_cast<unsigned>(rows), static_cast<unsigned>(layers));
+  ergo_window_snapshot_kernel<<<grid, 128, 0, stream>>>(k_planes, v_planes, plane_elems, width, req, ring_tokens, pos,
+                                                        rows, blob);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+
+void ergo_window_restore(const uint8_t* blob, uint16_t* k_planes, uint16_t* v_planes, size_t plane_elems, int layers,
+                         int width, int req, int ring_tokens, int rows, cudaStream_t stream) {
+  require(k_planes && v_planes && blob && layers > 0 && width > 0 && req >= 0 && ring_tokens > rows && rows > 0 &&
+              (reinterpret_cast<uintptr_t>(blob) & 7u) == 0,
+          "ergo_window_restore: arguments outside the contract");
+  const dim3 grid(static_cast<unsigned>(rows), static_cast<unsigned>(layers));
+  ergo_window_restore_kernel<<<grid, 128, 0, stream>>>(blob, k_planes, v_planes, plane_elems, width, req, ring_tokens,
+                                                       rows);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+
+}  // namespace dgpp

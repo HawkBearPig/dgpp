@@ -50,6 +50,10 @@
 
 namespace dgpp::text {
 
+namespace detail {
+class SpmBpe;
+}
+
 class Tokenizer {
  public:
   struct AddedToken {
@@ -67,6 +71,11 @@ class Tokenizer {
   // BPE; every other byte passes through the pinned pipeline (Split ->
   // ByteLevel -> BPE with ignore_merges).
   std::vector<int64_t> encode(std::string_view text) const;
+  // Message text. A SentencePiece-style tokenizer (text/spm_bpe.hpp, Amazon
+  // Ergo's) never turns it into a special token, as SentencePiece itself
+  // does not: a message cannot write the chat format's control tokens. The
+  // ByteLevel tokenizers encode it as encode() does.
+  std::vector<int64_t> encode_content(std::string_view text) const;
 
   // ids -> text. HF 0.23's decode defaults to skip_special_tokens=true:
   // added tokens marked special are omitted; non-special ones decode
@@ -131,6 +140,9 @@ class Tokenizer {
 
   void merge_word(std::string_view mapped, std::vector<int64_t>* out) const;
   std::unique_ptr<detail::WordCache> word_cache_;
+  // A SentencePiece-style BPE file (byte fallback, no pre-tokenizer): the
+  // whole tokenizer is this object and the ByteLevel state below stays empty.
+  std::shared_ptr<const detail::SpmBpe> spm_;
 
   // The raw file and its parse tree both stay members: minijson object
   // keys (Member.key) are tree-owned std::strings, so the vocab/merge keys

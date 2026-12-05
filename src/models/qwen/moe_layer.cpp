@@ -14,14 +14,14 @@
 #include <vector>
 
 #include "common/cuda_check.hpp"
-#include "kernels/glm_moe_launch.hpp"
+#include "kernels/moe_launch.hpp"
 #include "kernels/qwen_moe.hpp"
 
 namespace dgpp {
 
-GlmMoeConfig QwenMoeLayer::routed_config(int hidden, int inter, int n_experts,
+MoeConfig QwenMoeLayer::routed_config(int hidden, int inter, int n_experts,
                                          int top_k, bool norm_topk_prob) {
-  GlmMoeConfig c;
+  MoeConfig c;
   c.hidden = hidden;
   c.inter = inter;
   c.n_experts = n_experts;
@@ -31,12 +31,12 @@ GlmMoeConfig QwenMoeLayer::routed_config(int hidden, int inter, int n_experts,
   c.norm_topk_prob = norm_topk_prob;
   c.swiglu_limit = std::numeric_limits<float>::infinity();
   c.router_mode = MoeRouterMode::SoftmaxTopk;
-  GlmMoeConfig::validate_config(c);
+  MoeConfig::validate_config(c);
   return c;
 }
 
-GlmMoeWeights QwenMoeLayer::routed_view(const QwenMoeWeights& w) {
-  GlmMoeWeights g;
+MoeWeights QwenMoeLayer::routed_view(const QwenMoeWeights& w) {
+  MoeWeights g;
   g.router_gate = w.router;
   g.router_bias = w.router_bias;
   g.experts = w.experts;
@@ -64,7 +64,7 @@ bool QwenMoeLayer::shared_block128() const {
   return w_.shared_fp8 && w_.shared_fp8[0].scale_block_rows == 128 && w_.shared_fp8[0].scale_block_cols == 128;
 }
 
-QwenMoeLayer::QwenMoeLayer(const QwenMoeWeights& weights, const GlmMoeConfig& cfg,
+QwenMoeLayer::QwenMoeLayer(const QwenMoeWeights& weights, const MoeConfig& cfg,
                            IGemm& gemm, int max_tokens, int decode_slots,
                            int graph_table_slots)
     : w_(weights), cfg_(cfg), gemm_(gemm), max_tokens_(max_tokens),
@@ -319,13 +319,13 @@ void QwenMoeLayer::shared_tail(const uint16_t* hidden, uint16_t* out, int tokens
   launch_moe_round_bf16(out, d_acc_, static_cast<int64_t>(tokens) * H, stream);
 }
 
-size_t QwenMoeLayer::scratch_bytes(const GlmMoeConfig& cfg, int64_t shared_inter,
+size_t QwenMoeLayer::scratch_bytes(const MoeConfig& cfg, int64_t shared_inter,
                                    int max_tokens, size_t* pinned_bytes, int decode_slots,
                                    int graph_table_slots) {
   const size_t M = static_cast<size_t>(std::max(max_tokens, 0));
   const size_t H = static_cast<size_t>(cfg.hidden);
   const size_t S = static_cast<size_t>(std::max<int64_t>(shared_inter, 0));
-  size_t dev = GlmMoeLayer::scratch_bytes(cfg, max_tokens, decode_slots, graph_table_slots, pinned_bytes);
+  size_t dev = MoeLayer::scratch_bytes(cfg, max_tokens, decode_slots, graph_table_slots, pinned_bytes);
   dev += M * H * sizeof(float) * 2;  // d_acc_, d_sdown_
   dev += M * S * 2 * 3;              // d_sgate_, d_sup_, d_sact_
   dev += M * sizeof(float);          // d_sw_

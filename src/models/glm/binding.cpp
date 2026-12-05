@@ -459,7 +459,7 @@ void glm_tp_validate_geometry(const GlmTextConfig& cfg, int rank, int world) {
   DsaConfig dc = cfg.dsa_config();
   dc.tp_size = world;
   DsaGeometry::from_config(dc);
-  const GlmMoeConfig mc = cfg.moe_config();
+  const MoeConfig mc = cfg.moe_config();
   // The inter quotients carry the quantized scale-grid slice contract:
   // every rank's slice start (rank * inter/world) must be 128-aligned,
   // which the quotient being a 128-multiple guarantees for all ranks at

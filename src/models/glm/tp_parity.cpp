@@ -51,16 +51,16 @@ struct BoundCmp {
                                " vs " + std::to_string(b) + ")");
     ++checked;
   }
-  void fp4(const std::string& what, const dgpp::GlmFp4Matrix& a,
-           const dgpp::GlmFp4Matrix& b) {
+  void fp4(const std::string& what, const dgpp::Fp4Matrix& a,
+           const dgpp::Fp4Matrix& b) {
     ints(what + ".rows", a.rows, b.rows);
     ints(what + ".cols", a.cols, b.cols);
     bytes(what, a.payload, b.payload, a.payload_bytes());
     bytes(what + ".scales", a.scales, b.scales, a.scale_bytes());
     bytes(what + ".global_scale", a.global_scale, b.global_scale, 4);
   }
-  void quant(const std::string& what, const dgpp::GlmQuantMatrix& a,
-             const dgpp::GlmQuantMatrix& b) {
+  void quant(const std::string& what, const dgpp::QuantMatrix& a,
+             const dgpp::QuantMatrix& b) {
     ints(what + ".rows", a.rows, b.rows);
     ints(what + ".cols", a.cols, b.cols);
     bytes(what, a.payload, b.payload,
@@ -130,8 +130,8 @@ struct BoundCmp {
         throw std::runtime_error(tag("dsa.form") +
                                  ": one side carries the fp8 pairs, the other the bf16 bridge");
       if (a.dsa->quantized()) {
-        auto quant = [&](const std::string& name, const GlmQuantMatrix& x,
-                         const GlmQuantMatrix& y) {
+        auto quant = [&](const std::string& name, const QuantMatrix& x,
+                         const QuantMatrix& y) {
           if (x.rows != y.rows || x.cols != y.cols)
             throw std::runtime_error(tag(name.c_str()) + ": fp8 geometry differs");
           bytes(tag((name + ".payload").c_str()), x.payload, y.payload,

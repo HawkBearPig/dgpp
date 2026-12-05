@@ -20,7 +20,7 @@ namespace dgpp {
 // 16-byte-aligned act, act_stride a multiple of 8 with act_stride >= k,
 // and the non-null NVFP4 triple (e2m1 payload [n, k/2], e4m3 scales
 // [n, k/16], F32 global).
-void launch_fp4w_gemm_bf16(const uint16_t* act, size_t act_stride, const GlmFp4Matrix& w,
+void launch_fp4w_gemm_bf16(const uint16_t* act, size_t act_stride, const Fp4Matrix& w,
                            uint16_t* out, int m, int n, int k, cudaStream_t stream,
                            size_t out_stride = 0);
 
@@ -31,7 +31,7 @@ bool fp4w_gemm_shape_ok(const void* act, size_t act_stride, int k);
 // separate projection/activation calls. Only the final activation is stored.
 // Supports the same activation and output layouts as launch_fp4w_gemm_bf16.
 void launch_fp4w_gate_up_swiglu_bf16(const uint16_t* act, size_t act_stride,
-                                     const GlmFp4Matrix& gate, const GlmFp4Matrix& up,
+                                     const Fp4Matrix& gate, const Fp4Matrix& up,
                                      uint16_t* out, int m, int n, int k, cudaStream_t stream,
                                      size_t out_stride = 0);
 

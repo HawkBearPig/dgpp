@@ -117,7 +117,7 @@ struct Glm4LoaderFamily::Builder : WeightBuilder<Glm4ExpectedTensor> {
   // ---- NVFP4 slices in the modelopt layout --------------------------------
   // Rows [row_start, +rows) of the [N, K] matrix `base`: payload rows and
   // scale rows are contiguous.
-  GlmFp4Matrix load_fp4_rows_mo(const std::string& base, int64_t row_start, int64_t rows) {
+  Fp4Matrix load_fp4_rows_mo(const std::string& base, int64_t row_start, int64_t rows) {
     const Glm4ExpectedTensor& ep = expected(base + ".weight");
     const Glm4ExpectedTensor& es = expected(base + ".weight_scale");
     const int64_t N = ep.shape[0];
@@ -127,7 +127,7 @@ struct Glm4LoaderFamily::Builder : WeightBuilder<Glm4ExpectedTensor> {
     if (es.shape[0] != N || es.shape[1] != cols / kFp4Group)
       fail("NVFP4 scale geometry mismatch on " + base);
     const size_t pc = static_cast<size_t>(cols / 2), sc = static_cast<size_t>(cols / kFp4Group);
-    GlmFp4Matrix q;
+    Fp4Matrix q;
     q.rows = rows;
     q.cols = cols;
     q.payload = static_cast<const uint8_t*>(bump.alloc(static_cast<size_t>(rows) * pc));
@@ -152,7 +152,7 @@ struct Glm4LoaderFamily::Builder : WeightBuilder<Glm4ExpectedTensor> {
 
   // Columns [col_start, +cols) of every row of the [N, K] matrix `base`,
   // packed: col_start on a 16-block boundary.
-  GlmFp4Matrix load_fp4_cols_mo(const std::string& base, int64_t col_start, int64_t cols) {
+  Fp4Matrix load_fp4_cols_mo(const std::string& base, int64_t col_start, int64_t cols) {
     const Glm4ExpectedTensor& ep = expected(base + ".weight");
     const Glm4ExpectedTensor& es = expected(base + ".weight_scale");
     const int64_t N = ep.shape[0];
@@ -166,7 +166,7 @@ struct Glm4LoaderFamily::Builder : WeightBuilder<Glm4ExpectedTensor> {
       fail("NVFP4 scale geometry mismatch on " + base);
     const size_t pc = static_cast<size_t>(cols / 2), pc_full = static_cast<size_t>(full / 2);
     const size_t sc = static_cast<size_t>(cols / kFp4Group), sc_full = static_cast<size_t>(full / kFp4Group);
-    GlmFp4Matrix q;
+    Fp4Matrix q;
     q.rows = N;
     q.cols = cols;
     q.payload = static_cast<const uint8_t*>(bump.alloc(static_cast<size_t>(N) * pc));
@@ -200,7 +200,7 @@ struct Glm4LoaderFamily::Builder : WeightBuilder<Glm4ExpectedTensor> {
   // rows_slice: rows [start, +count) of every column; else columns
   // [start, +count) of every row. The slice is one tensor of the recipe
   // (its own amax and per-tensor scale).
-  GlmFp4Matrix requant_bf16(const std::string& base, bool rows_slice, int64_t start, int64_t count) {
+  Fp4Matrix requant_bf16(const std::string& base, bool rows_slice, int64_t start, int64_t count) {
     const Glm4ExpectedTensor& e = expected(base + ".weight");
     if (e.role != Glm4TensorRole::Bf16Expert || e.shape.size() != 2)
       fail("'" + e.name + "' is not a BF16 expert matrix");
@@ -212,7 +212,7 @@ struct Glm4LoaderFamily::Builder : WeightBuilder<Glm4ExpectedTensor> {
       fail("requant column slice of '" + base + "' must start on a 16-element block boundary");
     check_range(base, start, count, rows_slice ? N : K);
     const size_t pc = static_cast<size_t>(cols / 2), sc = static_cast<size_t>(cols / kFp4Group);
-    GlmFp4Matrix q;
+    Fp4Matrix q;
     q.rows = rows;
     q.cols = cols;
     q.payload = static_cast<const uint8_t*>(bump.alloc(static_cast<size_t>(rows) * pc));
@@ -288,7 +288,7 @@ struct Glm4LoaderFamily::Builder : WeightBuilder<Glm4ExpectedTensor> {
     m.experts.resize(static_cast<size_t>(E) * 3);
     for (int e = 0; e < E; ++e) {
       const std::string ep = p + "experts." + std::to_string(e) + ".";
-      GlmFp4Matrix* t = m.experts.data() + static_cast<size_t>(e) * 3;
+      Fp4Matrix* t = m.experts.data() + static_cast<size_t>(e) * 3;
       if (bf16_experts) {
         t[0] = requant_bf16(ep + "gate_proj", true, r * I, I);
         t[1] = requant_bf16(ep + "up_proj", true, r * I, I);

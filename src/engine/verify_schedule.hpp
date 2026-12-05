@@ -37,6 +37,7 @@
 //
 // Confidence is replicated across ranks and lambda is a scalar the caller keeps
 // identical on every rank, so all ranks derive the same k.
+#include <algorithm>
 #include <cmath>
 #include <vector>
 
@@ -112,6 +113,48 @@ inline double verify_lambda_update(double lambda, int committed, int rows, float
   return lambda + alpha * (sample - lambda);
 }
 
+// The policy option of the largest expected gain (engine.mtp_schedule_best_option).
+// An engine records a graph for a few depths only, and the depth the rule
+// above wants often lies between two of them. Verifying the first d drafts
+// yields the sum of their prefix survivals and costs d rows, so against
+// verifying none an option of depth d gains sum_{i <= d} (S_i - threshold).
+// The survivals fall with i, so the gain rises up to the wanted depth and
+// falls after it: the best option is one of the two around it. Taking the
+// deeper one always (verify_depth_option) pays for rows the rule had judged
+// not worth their time. A tie keeps the shallower. `slots` > 1: the batch's
+// one depth on the mean survival, as scheduled_verify_depth_batch. Options
+// deeper than `available` do not count. -1: no policy option fits (the
+// caller takes verify_depth_option's).
+inline int scheduled_verify_best_option(const float* const* conf_logit, int slots, int block, float row_ms,
+                                        float lambda_tok_per_ms, const double* accept_scale,
+                                        const std::vector<int>& depths, int first_policy, int available) {
+  if (block <= 0 || slots <= 0) return -1;
+  const double threshold = static_cast<double>(lambda_tok_per_ms) * row_ms;
+  std::vector<double> survival(static_cast<size_t>(slots), 1.0);
+  int best = -1;
+  double best_gain = 0.0, gain = 0.0;
+  int option = first_policy, done = 0;
+  const int count = static_cast<int>(depths.size());
+  for (; option < count && depths[static_cast<size_t>(option)] <= available; ++option) {
+    const int d = std::min(depths[static_cast<size_t>(option)], block);
+    for (; done < d; ++done) {
+      double sum = 0.0;
+      for (int s = 0; s < slots; ++s) {
+        const float c = conf_logit[s][done];
+        survival[static_cast<size_t>(s)] *=
+            (accept_scale != nullptr ? accept_scale[s] : 1.0) / (1.0 + std::exp(-static_cast<double>(c)));
+        sum += survival[static_cast<size_t>(s)];
+      }
+      gain += sum / slots - threshold;
+    }
+    if (best < 0 || gain > best_gain) {
+      best = option;
+      best_gain = gain;
+    }
+  }
+  return best;
+}
+
 // accept_scale: per slot (null: 1 for every slot), as the scalar rule's.
 inline int scheduled_verify_depth_batch(const float* const* conf_logit, int slots, int block,
                                         float row_ms, float lambda_tok_per_ms,
@@ -134,6 +177,215 @@ inline int scheduled_verify_depth_batch(const float* const* conf_logit, int slot
       break;
   }
   return k;
+}
+
+// The batch's rows by request (a ragged batch: every request verifies its
+// own depth in the one pass). A candidate row (request s, draft i) is worth
+// its prefix survival S_i(s) and costs one row, so the Dinkelbach gain of a
+// row is S_i(s) - lambda * row whichever request holds it: the batch verifies
+// its rows of highest survival while they exceed lambda * row. Survival
+// falls along a request, so those rows are a prefix of each request's block.
+// The engine holds a graph for some totals of verify rows (`totals`,
+// ascending from 0): between the two totals around the wanted count the rule
+// takes the one of higher gain, and the rows it adds or drops are the ones
+// nearest the threshold.
+// conf_logit[s]: request s's block of logits. avail[s]: the drafts request s
+// holds. accept_scale: as the scalar rule's (null: 1). Writes depths[s] and
+// returns their sum, one of `totals`.
+inline int scheduled_verify_rows_batch(const float* const* conf_logit, int slots, int block, const int* avail,
+                                       float row_ms, float lambda_tok_per_ms, const double* accept_scale,
+                                       const int* totals, int total_count, int* depths) {
+  for (int s = 0; s < slots; ++s) depths[s] = 0;
+  if (block <= 0 || slots <= 0 || total_count <= 0) return 0;
+  const double threshold = static_cast<double>(lambda_tok_per_ms) * row_ms;
+  std::vector<double> survival(static_cast<size_t>(slots) * block, 0.0);
+  std::vector<int> width(static_cast<size_t>(slots), 0);
+  for (int s = 0; s < slots; ++s) {
+    width[static_cast<size_t>(s)] = std::min(block, std::max(0, avail[s]));
+    double running = 1.0;
+    for (int i = 0; i < width[static_cast<size_t>(s)]; ++i) {
+      running *= (accept_scale != nullptr ? accept_scale[s] : 1.0) /
+                 (1.0 + std::exp(-static_cast<double>(conf_logit[s][i])));
+      survival[static_cast<size_t>(s) * block + i] = running;
+    }
+  }
+  // The rows in the order the batch would take them: the highest survival
+  // among the requests' next drafts, the lower request on a tie.
+  const int most = totals[total_count - 1];
+  std::vector<int> owner;
+  std::vector<double> worth;
+  std::vector<int> next(static_cast<size_t>(slots), 0);
+  while (static_cast<int>(owner.size()) < most) {
+    int best = -1;
+    double best_s = 0.0;
+    for (int s = 0; s < slots; ++s) {
+      const int i = next[static_cast<size_t>(s)];
+      if (i >= width[static_cast<size_t>(s)]) continue;
+      const double v = survival[static_cast<size_t>(s) * block + i];
+      if (best < 0 || v > best_s) {
+        best = s;
+        best_s = v;
+      }
+    }
+    if (best < 0) break;
+    owner.push_back(best);
+    worth.push_back(best_s);
+    ++next[static_cast<size_t>(best)];
+  }
+  const int have = static_cast<int>(owner.size());
+  int wanted = 0;
+  while (wanted < have && worth[static_cast<size_t>(wanted)] > threshold) ++wanted;
+  int lo = 0, hi = -1;
+  for (int t = 0; t < total_count; ++t) {
+    if (totals[t] <= wanted) lo = totals[t];
+    else if (hi < 0 && totals[t] <= have) hi = totals[t];
+  }
+  int total = lo;
+  if (hi >= 0) {
+    // What the rows between the wanted count and the next total lose
+    // against what the rows between the total below and the wanted count gain.
+    double lose = 0.0, gain = 0.0;
+    for (int j = wanted; j < hi; ++j) lose += threshold - worth[static_cast<size_t>(j)];
+    for (int j = lo; j < wanted; ++j) gain += worth[static_cast<size_t>(j)] - threshold;
+    if (gain > lose) total = hi;
+  }
+  for (int j = 0; j < total; ++j) ++depths[owner[static_cast<size_t>(j)]];
+  return total;
+}
+
+// The totals of verify rows a family of `requests` slots holds a graph for
+// under the per-request depths: every count up to four rows, then wider
+// steps to its slots' whole blocks or the decode rows left beside its pending
+// tokens, the multiples of a seven-draft block among them (a request with no
+// schedulable confidence verifies its whole block). Ascending from 0.
+inline std::vector<int> verify_rows_totals(int requests, int depth, int max_rows) {
+  static constexpr int kTotals[] = {0, 1, 2, 3, 4, 6, 7, 8, 10, 14, 21, 28, 35, 42, 49, 56};
+  const int most = std::min(requests * depth, max_rows - requests);
+  std::vector<int> totals;
+  for (const int t : kTotals)
+    if (t <= most) totals.push_back(t);
+  return totals;
+}
+
+// The graph variants a scheduled block drafter's engine records at warm-up,
+// for the memory plan: two (parities) for each slot and each batch family at
+// the full block, for each slot at every reduced depth option, for each
+// family at every reduced option and, by request, also at every total of
+// verify rows. The families are those of an engine whose slots' whole blocks fit
+// its decode rows: 2, 3, 4, 6, 8 and 12 slots under the batch's width, and
+// that width. `options`: the scheduled depth options, the full block among
+// them (1: no schedule).
+// `shared_rows` (optional): how many of them are the per-request variants,
+// a family's graph for one total of verify rows shared out by request. They
+// hold less than the others (the memory plan sizes the two kinds apart).
+inline int scheduled_graph_variants(int slots, int depth, int max_rows, int options, bool per_request,
+                                    int* shared_rows = nullptr) {
+  const int rows_per_request = 1 + depth;
+  const int batch_slots = std::min(slots, max_rows / std::max(1, rows_per_request));
+  std::vector<int> families;
+  if (batch_slots >= 2) {
+    for (const int k : {2, 3, 4, 6, 8, 12})
+      if (k < batch_slots) families.push_back(k);
+    families.push_back(batch_slots);
+  }
+  const int reduced = std::max(0, options - 1);
+  int variants = 2 * slots * (1 + reduced) + 2 * static_cast<int>(families.size());
+  int shared = 0;
+  for (const int k : families) {
+    variants += 2 * reduced;
+    if (per_request) shared += 2 * static_cast<int>(verify_rows_totals(k, depth, max_rows).size());
+  }
+  if (shared_rows) *shared_rows = shared;
+  return variants + shared;
+}
+
+// The variants the same warm-up records for steps that also prefill (the
+// graph engine's mixed variants: the pick and draft tail of a verify that
+// ran beside a prefill group): two for each batch family at every depth
+// option. They hold far less than a whole pass, so the memory plan sizes
+// them apart.
+inline int scheduled_mixed_graph_variants(int slots, int depth, int max_rows, int options) {
+  const int rows_per_request = 1 + depth;
+  const int batch_slots = std::min(slots, max_rows / std::max(1, rows_per_request));
+  int families = batch_slots >= 2 ? 1 : 0;
+  for (const int k : {2, 3, 4, 6, 8, 12})
+    if (batch_slots >= 2 && k < batch_slots) ++families;
+  return 2 * families * std::max(1, options);
+}
+
+// The depth options a scheduled step chooses among, in the order the engine
+// indexes them: [narrow] [refill] policy options.
+//
+// The policy's options are `options` depths spread evenly over [min_depth,
+// depth], ascending, the last always the full block (one option is the full
+// block alone). A policy depth rounds UP to the next of them, and each of
+// them drafts the whole block.
+//
+// The narrow option (engine.mtp_schedule_max_live) verifies and drafts the
+// minimum depth only, and every step past the live limit takes it. A slot
+// leaves such a step holding min_depth drafts, so its next step may verify no
+// more than those, and has to draft the whole block again before a deeper
+// option can follow. The policy's own minimum-depth option does that when the
+// policy has one. When it has none (a single option: the full block) the set
+// carries the REFILL option: the minimum depth verified, the whole block
+// drafted, taken only by a step whose slot holds fewer drafts than the
+// policy's lowest option covers.
+struct VerifyDepthOptions {
+  std::vector<int> depths;  // the drafts each option verifies
+  int first_block = 0;      // the first option that drafts the whole block (1 behind the narrow option)
+  int first_policy = 0;     // the first option a policy depth rounds to (past the refill option)
+  bool narrow() const { return first_block > 0; }
+  bool refill() const { return first_policy > first_block; }
+};
+
+inline VerifyDepthOptions verify_depth_option_set(int depth, int min_depth, int options, bool narrow) {
+  std::vector<int> policy;
+  for (int i = 0; i < options; ++i) {
+    const int d = options == 1
+                      ? depth
+                      : min_depth + static_cast<int>(std::lround(static_cast<double>(i) * (depth - min_depth) /
+                                                                 static_cast<double>(options - 1)));
+    if (policy.empty() || policy.back() != d) policy.push_back(d);
+  }
+  if (policy.empty() || policy.back() != depth) policy.push_back(depth);
+  VerifyDepthOptions set;
+  set.depths.reserve(policy.size() + 2);
+  if (narrow) {
+    set.depths.push_back(min_depth);
+    set.first_block = 1;
+    if (policy.front() > min_depth) set.depths.push_back(min_depth);  // the refill option
+  }
+  set.first_policy = static_cast<int>(set.depths.size());
+  set.depths.insert(set.depths.end(), policy.begin(), policy.end());
+  return set;
+}
+
+// The drafts option `option` of a `depth`-draft block leaves in the slot's
+// feed for the next step: its own depth for the narrow option, the block for
+// every other.
+inline int verify_depth_option_drafts(const std::vector<int>& depths, int first_block, int option, int depth) {
+  return option < first_block ? depths[static_cast<size_t>(option)] : depth;
+}
+
+// The option a step replays when the policy asks for `k` drafts and the slot
+// holds `available` (what its last replay drafted): the policy's lowest
+// option covering k, the full block when none does, and never an option
+// deeper than the drafts available, in whose place the deepest block-drafting
+// option within them stands. A draft row past the available ones is an older
+// step's token and proposal, which no verify may test. The caller checks the
+// result against `available`: it exceeds them only when no block-drafting
+// option fits, which a set built by verify_depth_option_set never leaves.
+inline int verify_depth_option(const std::vector<int>& depths, int first_block, int first_policy, int k,
+                               int available) {
+  const int count = static_cast<int>(depths.size());
+  int option = count - 1;
+  for (int i = first_policy; i < count; ++i)
+    if (depths[static_cast<size_t>(i)] >= k) {
+      option = i;
+      break;
+    }
+  while (option > first_block && depths[static_cast<size_t>(option)] > available) --option;
+  return option;
 }
 
 }  // namespace dgpp

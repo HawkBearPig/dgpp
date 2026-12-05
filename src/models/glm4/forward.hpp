@@ -52,9 +52,9 @@
 #include "kernels/bf12_companions.hpp"
 #include "kernels/draft_head.hpp"
 #include "kernels/gemm.hpp"
-#include "kernels/glm_spec.hpp"
+#include "kernels/spec_step.hpp"
 #include "kernels/l2_prefetch.hpp"
-#include "models/glm/moe_layer.hpp"
+#include "models/moe_layer.hpp"
 #include "models/glm4/config.hpp"
 #include "models/glm4/kv_pool.hpp"
 #include "models/glm4/layers.hpp"
@@ -128,7 +128,10 @@ class Glm4Model : public SessionModel<Glm4Model> {
   // ---- the session core's hooks (engine/session_model.hpp) --------------------
   Outputs run_rows(const RowRun& run);
   void reset_slot_state(int req);
-  GlmSpecSegments spec_segments(int req, int snapshot_row0 = 0) const;
+  SpecSegments spec_segments(int req, int snapshot_row0 = 0) const;
+  // The snapshot is the pool's blocks and the two counters: a request may
+  // open on the first tokens of a deeper one.
+  bool attaches_within_snapshot() const { return true; }
   size_t snapshot_state_bytes() const { return kSnapshotStamp; }
   size_t draft_state_bytes() const { return 0; }
   void write_state_snapshot(int req, uint8_t* dst, int spec_row);
@@ -162,7 +165,7 @@ class Glm4Model : public SessionModel<Glm4Model> {
   static constexpr size_t kSnapshotStamp = 16;
 
   void build_layer_objects(const Glm4LayerResident& r);
-  static GlmMoeWeights moe_view(const Glm4MoeResident& m);
+  static MoeWeights moe_view(const Glm4MoeResident& m);
   int moe_ordinal(int layer) const { return layer - cfg_.first_k_dense_replace; }
   int table_slots() const;
   int pool_layers() const { return cfg_.num_hidden_layers + (mtp_ ? 1 : 0); }
@@ -203,13 +206,13 @@ class Glm4Model : public SessionModel<Glm4Model> {
   size_t gemm_ws_bytes_ = 0;
   Glm4GemmWorkspace gw_;
   Glm4GlobalsResident globals_;
-  GlmMoeConfig moe_cfg_;
+  MoeConfig moe_cfg_;
   int n_split_ = 32;
 
   // Layer objects (built at first use, rebound per layer).
   std::unique_ptr<Glm4AttentionLayer> attn_;
   std::unique_ptr<Glm4DenseMlp> dense_;
-  std::unique_ptr<GlmMoeLayer> moe_;
+  std::unique_ptr<MoeLayer> moe_;
 
   Glm4KvPool pool_;  // every layer's paged K/V (the draft's too)
 
@@ -232,7 +235,7 @@ class Glm4Model : public SessionModel<Glm4Model> {
   void prefetch_attention_side(int layer);
   void prefetch_head();
   void prefetch_attn(const Glm4AttnResident& a);
-  void prefetch_fp4(const GlmFp4Matrix& m);
+  void prefetch_fp4(const Fp4Matrix& m);
 
   // The draft block (mtp_): its fusion scratch and residual (the window,
   // the counters and the feeds are the core's).

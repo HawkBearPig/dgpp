@@ -22,6 +22,21 @@ import prepare_data
 import site_env
 
 
+def shipped_scripts():
+    """Names of the files scripts/ ships. In a checkout that is what Git
+    tracks, because a working tree may also hold local files. Elsewhere it is
+    every file in the directory."""
+    try:
+        listed = subprocess.run(["git", "-C", str(ROOT), "ls-files", "-z", "--", "scripts"],
+                                capture_output=True, text=True, timeout=30)
+    except OSError:
+        listed = None
+    if listed is not None and listed.returncode == 0 and listed.stdout:
+        names = (name.partition("/")[2] for name in listed.stdout.split("\0") if name)
+        return sorted(name for name in names if "/" not in name)
+    return sorted(path.name for path in (ROOT / "scripts").iterdir() if path.is_file())
+
+
 class PortabilityTest(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -262,9 +277,8 @@ class PortabilityTest(unittest.TestCase):
 
     def test_scripts_index_and_setup_document_links(self):
         index = (ROOT / "scripts/README.md").read_text()
-        for path in (ROOT / "scripts").iterdir():
-            if path.is_file():
-                self.assertIn(f"[{path.name}]({path.name})", index)
+        for name in shipped_scripts():
+            self.assertIn(f"[{name}]({name})", index)
         for name in ("README.md", "CONTRIBUTING.md", "deploy/README.md", "scripts/README.md", "docs/getting-started.md", "docs/dependencies.md", "docs/networking.md", "docs/testing.md", "docs/operations.md"):
             source = ROOT / name
             for target in re.findall(r"\[[^\]]+\]\(([^)]+)\)", source.read_text()):
@@ -308,13 +322,18 @@ class PortabilityTest(unittest.TestCase):
             "nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-NVFP4": "dory1.0-4b_nvfp4",
             "HawkBearPig/flint-FP8-NVFP4": "flint_fp8-nvfp4",
             "MiniMaxAI/MiniMax-M3.1-Flash": "minimax-m3.1-flash_nvfp4-mxfp8",
+            "thinkingmachines/Inkling-2-Mini": "inkling-2-mini_nvfp4-mxfp8",
+            "HawkBearPig/Ergo-EXL3-3.25bpw": "ergo_exl3-3.25bpw",
+            "HawkBearPig/Ergo-EXL3-3.08bpw": "ergo_exl3-3.08bpw",
         }
         # Families whose checkpoint ships no draft layer: their templates run
         # plain (the spec keys are refused by name at boot, not merely off) —
         # docs/dory_plan.md D4 for the Dory1.0-4B one, and the families
         # without a draft head (2026-10-22) keep MTP off the same way.
         draftless_models = {"nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-NVFP4",
-                            "HawkBearPig/flint-FP8-NVFP4"}
+                            "HawkBearPig/flint-FP8-NVFP4",
+                            "HawkBearPig/Ergo-EXL3-3.25bpw",
+                            "HawkBearPig/Ergo-EXL3-3.08bpw"}
         values = {**site_env.DEFAULTS, "DGPP_NODES": "head peer1 peer2 peer3", "DGPP_SSH_USER": "ops"}
         templates = list((ROOT / "deploy").glob("*.example.json"))
         self.assertTrue(templates)

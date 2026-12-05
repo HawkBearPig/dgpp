@@ -151,6 +151,9 @@ bool bus_slab_layout(size_t lat_slots, size_t lat_slot_bytes, size_t bulk_slots,
   l.write_row_bytes = bus_write_row_bytes(lat_slot_bytes);
   l.write_ring_off = off;
   off += static_cast<size_t>(kBusWriteRing) * l.write_row_bytes;
+  off = round_up_64(off);
+  l.write_flag_off = off;
+  off += static_cast<size_t>(kBusWriteRing) * kBusFlagMaxParts * kBusWriteFlagStride;
   l.total_bytes = off;
 
   *out = l;
@@ -229,6 +232,15 @@ uint64_t BusSlabLayout::write_row_remote_addr(uint64_t peer_slab_base,
                                               uint32_t row) const {
   return peer_slab_base + write_ring_off +
          static_cast<uint64_t>(row) * write_row_bytes;
+}
+
+uint8_t* BusSlabLayout::write_flag(uint8_t* base, uint32_t row, uint32_t part) const {
+  return base + write_flag_off + (static_cast<size_t>(row) * kBusFlagMaxParts + part) * kBusWriteFlagStride;
+}
+
+uint64_t BusSlabLayout::write_flag_remote_addr(uint64_t peer_slab_base, uint32_t row, uint32_t part) const {
+  return peer_slab_base + write_flag_off +
+         (static_cast<uint64_t>(row) * kBusFlagMaxParts + part) * kBusWriteFlagStride;
 }
 
 uint64_t BusSlabLayout::completion_remote_addr(uint64_t peer_slab_base,

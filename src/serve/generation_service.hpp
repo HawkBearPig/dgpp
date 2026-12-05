@@ -12,6 +12,7 @@
 // an engine that supports token masks.
 //
 
+//   POST /v1/responses          stateless text and tool history, named SSE events.
 //   POST /v1/chat/completions   messages[] (developer/system/user/assistant/tool;
 //                               string or content-part content, assistant
 //                               tool_calls and reasoning_content, tool
@@ -21,7 +22,10 @@
 //                               temperature, top_p, presence_penalty,
 //                               frequency_penalty, seed (the OpenAI
 //                               fields) plus top_k, min_p and
-//                               repetition_penalty (HF extensions) —
+//                               repetition_penalty (HF extensions) and
+//                               loop_guidance_strength (a looped model
+//                               under engine.loop_guidance; 0 is the
+//                               model's own logits) —
 //                               every omitted field takes the model's
 //                               generation_config.json default (M6 6b,
 //                               DESIGN §10); temperature 0 is the exact
@@ -97,6 +101,7 @@
 #include "sched/scheduler.hpp"
 #include "text/tool_parser.hpp"
 #include "serve/http_server.hpp"
+#include "serve/responses.hpp"
 #include "serve/prometheus.hpp"
 #include "serve/rank_metrics.hpp"
 
@@ -170,6 +175,16 @@ class ModelFrontend {
   // turns of one conversation cut at the same positions. Empty: no
   // boundaries (the cache still cuts at chunk multiples).
   virtual std::vector<int64_t> boundary_token_ids() const { return {}; }
+  // A template that writes no generation prompt (Inkling 2): the model
+  // opens its turn with its own role marker, so a prompt carries no marker
+  // at its end and a finished answer stops one token short of the next
+  // speaker's marker. Such a frontend names the model's marker (one of its
+  // boundary tokens). The service then cuts one token before every change
+  // of speaker, and at the last token of a prompt the model will answer:
+  // the positions a prompt's prefill and an answer's close snapshot stand
+  // at, so the next turn and a repeated prompt attach there. -1: the
+  // template writes the generation prompt and the markers are the cuts.
+  virtual int64_t self_opened_turn_marker() const { return -1; }
 };
 
 struct ServiceConfig {
@@ -419,9 +434,9 @@ class GenerationService : public HttpHandler,
   bool tool_calls_available() const {
     return markers_.tool_calls_available();
   }
-  bool constraints_available() const {
-    return tool_calls_available() && engine_->supports_constraints();
-  }
+  // The same mask guarantees a JSON answer (response_format json_object and
+  // json_schema).
+  bool constraints_available() const { return tool_calls_available() && engine_->supports_constraints(); }
 
  private:
   using ParserEvent = dgpp::text::ToolCallParser::Event;
@@ -467,6 +482,7 @@ class GenerationService : public HttpHandler,
     uint64_t call_seed = 0;  // tool_call ids: the tag and the choice
     std::string model;
     int64_t created_unix = 0;
+    std::unique_ptr<ResponsesOutput> responses;
     bool chat = false;       // chat route (the parser path) vs legacy
     bool stream = false;
     bool include_usage = false;
@@ -513,6 +529,7 @@ class GenerationService : public HttpHandler,
     size_t last_pass_tokens = 0;
     bool prefix_hit = false;
     int64_t prefix_position = 0;
+    int cache_write_end = 0;  // furthest input token included in a published prefix
     // UTF-8 carries (the soak's find, 2026-09-05): a byte-level BPE token
     // can end inside a multi-byte character, and JSON text must be UTF-8 —
     // an incomplete trailing sequence is held here and prepended to the
@@ -620,8 +637,8 @@ class GenerationService : public HttpHandler,
     dgpp::text::ToolSchemas schemas;
     std::vector<std::string> custom_tools;
   };
-  bool parse_chat(const dgpp::minijson::Value& body, PreparedRequest& w,
-                  ChatPlan* plan);
+  bool parse_chat(const dgpp::minijson::Value& body, PreparedRequest& w, ChatPlan* plan,
+                  const ResponsesRequest* responses);
   void enqueue_file_work(const HttpRequest& req, HttpResponseWriter& writer, bool chat,
                          uint64_t tag = 0,
                          std::chrono::steady_clock::time_point arrived = {});
@@ -679,7 +696,10 @@ class GenerationService : public HttpHandler,
   // A request got its slot: the queue-time / prefill-time split.
   void on_admit(const std::string& id, int slot) override;
   // The prompt's structural boundaries: every position (>= 1) holding one
-  // of the frontend's boundary tokens.
+  // of the frontend's boundary tokens. Under a self-opened turn marker
+  // (ModelFrontend::self_opened_turn_marker) a marker that changes the
+  // speaker counts one position earlier, and so does the end of a prompt
+  // the model will answer.
   std::vector<int64_t> prompt_boundaries(const std::vector<int64_t>& prompt) const;
 
   // idle()'s record pump: flushes deltas, finishes done records.
@@ -709,6 +729,7 @@ class GenerationService : public HttpHandler,
   const ModelFrontend* frontend_;
   dgpp::text::ChatMarkers markers_;
   std::vector<int64_t> boundary_ids_;  // the frontend's, sorted (M7)
+  int64_t turn_marker_id_ = -1;        // the frontend's self-opened turn marker, or -1
   dgpp::sched::Scheduler sched_;  // engine thread only (except try_submit
                                  // under the lock via engine_pass)
   // Engine-thread-only (set once before the loop, read in the observer
@@ -750,6 +771,7 @@ class GenerationService : public HttpHandler,
                                  static_cast<uint64_t>(std::random_device{}())};
   Stats stats_;  // written under mutex_ (cheap, exact)
   bool sampling_available_ = false;
+  bool loop_guidance_available_ = false;  // the engine's model takes a per-request guidance strength
   std::mt19937_64 seed_rng_;  // HTTP thread only (prepared request handoff)
   std::mt19937_64 obfuscation_rng_{std::random_device{}()};  // independent of sampler seeds
 

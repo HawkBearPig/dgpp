@@ -28,7 +28,7 @@
 
 #include "kernels/dsv4_attn.hpp"
 #include "kernels/gemm.hpp"
-#include "kernels/glm_moe_launch.hpp"
+#include "kernels/moe_launch.hpp"
 #include "kernels/l2_prefetch.hpp"
 #include "models/dsv4/compressor.hpp"
 #include "models/dsv4/state.hpp"
@@ -60,12 +60,12 @@ struct Dsv4AttnConfig {
 };
 
 struct Dsv4AttnWeights {
-  GlmQuantMatrix wq_a, wkv, wq_b, wo_a, wo_b;  // fp8, 128 x 128 grids
+  QuantMatrix wq_a, wkv, wq_b, wo_a, wo_b;  // fp8, 128 x 128 grids
   const uint16_t* q_norm = nullptr;
   const uint16_t* kv_norm = nullptr;
   const float* attn_sink = nullptr;    // f32 [local_heads]
   Dsv4CompressorResident comp;         // ratio > 0
-  GlmQuantMatrix idx_wq_b;             // ratio 4
+  QuantMatrix idx_wq_b;             // ratio 4
   const uint16_t* idx_wp = nullptr;
   Dsv4CompressorResident idx_comp;
   const float* inv_freq = nullptr;     // device [32]: the layer's rotary table
@@ -224,7 +224,7 @@ class Dsv4AttnLayer {
   // The decode windows (see set_prefetcher): opened at the points of the
   // chain where the bytes before them have been consumed.
   bool windows() const { return prefetch_windows_ && prefetch_ != nullptr && prefetch_->enabled(); }
-  void window_fp8(const GlmQuantMatrix& m);
+  void window_fp8(const QuantMatrix& m);
   void open_compress_window(cudaStream_t stream);   // a window-only layer's output window, before wq_b
   void open_output_window(cudaStream_t stream);     // wo_a / wo_b, before the latency-bound attention
   WeightPrefetcher* prefetch_ = nullptr;

@@ -253,10 +253,8 @@ __device__ __forceinline__ void chunk_to_bf16x8(const uint4& c, float s, uint32_
   for (int q = 0; q < 4; ++q) {
     const float2 w01 = fp8_gemv::e4m3x2_to_float2(static_cast<uint16_t>(words[q] & 0xFFFFu));
     const float2 w23 = fp8_gemv::e4m3x2_to_float2(static_cast<uint16_t>(words[q] >> 16));
-    const uint32_t d0 = float_to_bf16_bits(w01.x * s), d1 = float_to_bf16_bits(w01.y * s);
-    const uint32_t d2 = float_to_bf16_bits(w23.x * s), d3 = float_to_bf16_bits(w23.y * s);
-    w[2 * q] = d0 | (d1 << 16);
-    w[2 * q + 1] = d2 | (d3 << 16);
+    w[2 * q] = fp8_gemv::dequant_bf16x2(w01, s);
+    w[2 * q + 1] = fp8_gemv::dequant_bf16x2(w23, s);
   }
 }
 
@@ -305,8 +303,12 @@ __global__ __launch_bounds__(kW * 32, 2) void mma_gemv_kernel(const uint16_t* __
                                                             int blocks0,
                                                             const uint32_t* __restrict__ b12_rows,
                                                             const uint32_t* __restrict__ b12_esc,
-                                                            const uint16_t* __restrict__ b12_raw) {
+                                                            const uint16_t* __restrict__ b12_raw,
+                                                            const int32_t* __restrict__ gate) {
   dgpp_pdl_wait();
+  // A gated launch (launch_mma_gemv_bf16_f32_gated) writes nothing while its
+  // gate is set: a recorded step whose result nothing will read.
+  if (gate != nullptr && *gate != 0) return;
   // The two-segment form (2026-10-20): blocks from blocks0 on compute a
   // second matrix (its own activations, weights, scales, output and n) at
   // the same k, width and split, so each row's chain is the single
@@ -386,9 +388,16 @@ __global__ __launch_bounds__(kW * 32, 2) void mma_gemv_kernel(const uint16_t* __
   // row's slice whole or absent past k.
   // The bf12 form's units: this lane's row's super-block, in registers
   // (b12_u[i]: unit 8 g + 2 t + v of segment i / 8 — A, B, then E — at
-  // i = 8 seg + 2 g + v: the units lane t's fragments decode).
+  // i = 8 seg + 2 g + v: the units lane t's fragments decode). A row whose
+  // k is not whole super-blocks ends in a tail of whole 256-column steps
+  // (bf12_gemv.cuh: a pair unit, a full unit, or both), loaded at the tail's
+  // first window: the pair unit's sign+mantissa vectors at [2 g + v] and its
+  // exponent vectors at [8 + g], the full unit's at [12 + g] and [16 + g].
   uint4 b12_u[kBf12 ? 24 : 1];
-  const size_t b12_row_bytes = static_cast<size_t>(k / kBf12Super) * kBf12SuperBytes;
+  const bf12_gemv::Tail b12_tail = bf12_gemv::tail_of(k);
+  const size_t b12_row_bytes =
+      static_cast<size_t>(b12_tail.nsb) * kBf12SuperBytes + static_cast<size_t>(bf12_gemv::tail_bytes(b12_tail));
+  const int b12_tail_k = b12_tail.nsb * kBf12Super;  // the tail's first column
   const uint8_t* b12_rowp = w8 + (row_live ? static_cast<size_t>(row) * b12_row_bytes : 0);
   auto issue = [&](int win) {
     if constexpr (L::kOn) {
@@ -435,14 +444,36 @@ __global__ __launch_bounds__(kW * 32, 2) void mma_gemv_kernel(const uint16_t* __
     if constexpr (kBf12) {
       // A super-block's first window: the lane's 24 units of its row (a
       // raw row's slot holds nothing it reads; rows past n read nothing).
-      const int win = base / W::kK;
-      if ((win & 3) == 0) {
-        const uint8_t* sbp = b12_rowp + static_cast<size_t>(win >> 2) * kBf12SuperBytes;
+      // The tail's first window: its units (group j = 8 g + 2 t + v of a
+      // step is the packed format's lane j).
+      if ((base % kBf12Super) == 0) {
+        const uint8_t* sbp = b12_rowp + static_cast<size_t>(base / kBf12Super) * kBf12SuperBytes;
         const bool in = row_live && !b12_raw_row;
+        const uint4 zero = make_uint4(0u, 0u, 0u, 0u);
+        if (base < b12_tail_k) {
 #pragma unroll
-        for (int i = 0; i < 24; ++i) {
-          const int u = (i / 8) * 32 + ((i % 8) / 2) * 8 + 2 * t + (i & 1);
-          b12_u[i] = in ? *reinterpret_cast<const uint4*>(sbp + u * 16) : make_uint4(0u, 0u, 0u, 0u);
+          for (int i = 0; i < 24; ++i) {
+            const int u = (i / 8) * 32 + ((i % 8) / 2) * 8 + 2 * t + (i & 1);
+            b12_u[i] = in ? *reinterpret_cast<const uint4*>(sbp + u * 16) : zero;
+          }
+        } else {
+          const uint8_t* up = sbp;
+          if (b12_tail.pair != 0) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+              b12_u[i] = in ? *reinterpret_cast<const uint4*>(up + ((i / 2) * 8 + 2 * t + (i & 1)) * 16) : zero;
+#pragma unroll
+            for (int gg = 0; gg < 4; ++gg)
+              b12_u[8 + gg] = in ? *reinterpret_cast<const uint4*>(up + 512 + (4 * gg + t) * 16) : zero;
+            up += bf12_gemv::kTailPairBytes;
+          }
+          if (b12_tail.full != 0) {
+#pragma unroll
+            for (int gg = 0; gg < 4; ++gg) {
+              b12_u[12 + gg] = in ? *reinterpret_cast<const uint4*>(up + (4 * gg + t) * 16) : zero;
+              b12_u[16 + gg] = in ? *reinterpret_cast<const uint4*>(up + 256 + (2 * gg + (t >> 1)) * 16) : zero;
+            }
+          }
         }
       }
       stage_a<kTiles, kFp8, F::kLaneUnits, kW>(act, act_stride, m, k, base + W::kK, sA[buf ^ 1], act2, limit);
@@ -512,10 +543,32 @@ __global__ __launch_bounds__(kW * 32, 2) void mma_gemv_kernel(const uint16_t* __
           if (b12_raw_row) {
             if (row_live && col < k) e = *reinterpret_cast<const uint4*>(b12_raw_p + col);
           } else {
-            const int step = (base / W::kK) & 3;
-            const uint4 sm = step < 2 ? b12_u[2 * g + v] : b12_u[8 + 2 * g + v];
-            const uint32_t lo = (step & 1) ? sm.z : sm.x, hi = (step & 1) ? sm.w : sm.y;
-            const uint32_t ew = bf12_gemv::word_of(b12_u[16 + 2 * g + v], step);
+            // The 256-column step this window lies in and the lane run's
+            // group within it (a window is a whole step in the one- and
+            // two-tile forms, the ones launched).
+            const int step = (base / 256) & 3;
+            const int gs = (base % 256) / F::kQuadSpan + g;
+            uint32_t lo, hi, ew;
+            if (base < b12_tail_k) {
+              const uint4 sm = step < 2 ? b12_u[2 * gs + v] : b12_u[8 + 2 * gs + v];
+              lo = (step & 1) ? sm.z : sm.x;
+              hi = (step & 1) ? sm.w : sm.y;
+              ew = bf12_gemv::word_of(b12_u[16 + 2 * gs + v], step);
+            } else if (b12_tail.pair != 0 && step < 2) {
+              // The pair unit: a lane's two steps in one vector, its
+              // exponent words in the vector its lane pair shares.
+              const uint4 sm = b12_u[2 * gs + v];
+              lo = step ? sm.z : sm.x;
+              hi = step ? sm.w : sm.y;
+              ew = bf12_gemv::word_of(b12_u[8 + gs], 2 * v + step);
+            } else {
+              // The full unit: a lane pair's step in one vector, four
+              // lanes' exponent words in another.
+              const uint4 sm = b12_u[12 + gs];
+              lo = v ? sm.z : sm.x;
+              hi = v ? sm.w : sm.y;
+              ew = bf12_gemv::word_of(b12_u[16 + gs], 2 * (t & 1) + v);
+            }
             e = bf12_gemv::expand_step(lo, hi, ew, b12_base7, col, b12_esc, b12_eb, b12_ee);
           }
           w[0] = e.x; w[1] = e.y; w[2] = e.z; w[3] = e.w;
@@ -672,7 +725,8 @@ int split_k_for(int n, int k, const void* ws, size_t ws_bytes) {
 template <int kTiles, bool kFp8, int kW, typename OutT, typename ScaleT>
 void launch_decode_form(const uint16_t* a, size_t act_stride, const void* w, const ScaleT* scales, OutT* o,
                         int rows, int n, int k, size_t out_stride, int rs, int cs, cudaStream_t stream,
-                        void* ws, size_t ws_bytes, const uint16_t* act2 = nullptr, float limit = 0.f) {
+                        void* ws, size_t ws_bytes, const uint16_t* act2 = nullptr, float limit = 0.f,
+                        const int32_t* gate = nullptr) {
   using L = WarpLoads<kTiles, kFp8, kW>;
   static bool opted_in = false;
   if (!opted_in) {
@@ -686,18 +740,22 @@ void launch_decode_form(const uint16_t* a, size_t act_stride, const void* w, con
   if (splits > 1) {
     float* part = static_cast<float*>(ws);
     mma_gemv_kernel<kTiles, kFp8, kW, OutT, ScaleT><<<dim3(blocks, splits), kW * 32, L::kSmemBytes, stream>>>(
-        a, act_stride, w, scales, o, rows, n, k, out_stride, rs, cs, part, act2, limit, nullptr, nullptr, nullptr, nullptr, 0, 0, 0, nullptr, nullptr, nullptr);
+        a, act_stride, w, scales, o, rows, n, k, out_stride, rs, cs, part, act2, limit, nullptr, nullptr, nullptr, nullptr, 0, 0, 0, nullptr, nullptr, nullptr, nullptr);
     const int total = rows * n;
     mma_gemv_split_reduce_kernel<OutT><<<(total + 255) / 256, 256, 0, stream>>>(part, splits, rows, n, o,
                                                                                  out_stride);
     return;
   }
   mma_gemv_kernel<kTiles, kFp8, kW, OutT, ScaleT><<<dim3(blocks), kW * 32, L::kSmemBytes, stream>>>(
-      a, act_stride, w, scales, o, rows, n, k, out_stride, rs, cs, nullptr, act2, limit, nullptr, nullptr, nullptr, nullptr, 0, 0, 0, nullptr, nullptr, nullptr);
+      a, act_stride, w, scales, o, rows, n, k, out_stride, rs, cs, nullptr, act2, limit, nullptr, nullptr, nullptr, nullptr, 0, 0, 0, nullptr, nullptr, nullptr, gate);
 }
 // The bf12 form's launch (two warps a block; the unsplit chain — the
 // caller refused the shapes the bf16 form would split).
 int g_bf12_width = 2;  // mma_gemv_set_bf12_width: the sweep's knob (two warps: 226 GB/s on the head; four 218, eight 212)
+// The two-tile forms (17 to 32 rows) stage twice the activations a window, with plain loads that hold
+// the block: four warps share that wait (the head at 24 rows 3.58 ms at two warps, 3.10 at four; an
+// output projection [2304 x 3072] 82.6 us against 66.9). Bitwise at every width.
+int g_bf12_width_two_tiles = 4;
 template <int kTiles, int kW, typename OutT>
 void launch_bf12_decode_form(const uint16_t* a, size_t act_stride, const Bf12Matrix& w, OutT* o, int rows, int n,
                              int k, size_t out_stride, cudaStream_t stream) {
@@ -712,19 +770,25 @@ void launch_bf12_decode_form(const uint16_t* a, size_t act_stride, const Bf12Mat
   const int blocks = (n + kW * kRowsPerWarp - 1) / (kW * kRowsPerWarp);
   mma_gemv_kernel<kTiles, false, kW, OutT, float, true><<<dim3(blocks), kW * 32, L::kSmemBytes, stream>>>(
       a, act_stride, w.packed, nullptr, o, rows, n, k, out_stride, 0, 0, nullptr, nullptr, 0.f, nullptr, nullptr, nullptr,
-      nullptr, 0, 0, 0, w.rows, w.esc, w.raw);
+      nullptr, 0, 0, 0, w.rows, w.esc, w.raw, nullptr);
   DGPP_CUDA_OK(cudaGetLastError());
+}
+// The shapes the form's launches take: whole super-blocks, then at most a
+// tail of whole 256-column steps (a partial last step keeps the bf16 form).
+bool bf12_form_takes(const Bf12Matrix& w, int m) {
+  return w.packed != nullptr && w.rows != nullptr && w.esc != nullptr && w.raw != nullptr && m >= 1 &&
+         m <= kMmaGemvMaxRows && w.n >= 1 && w.k >= kBf12Super && (w.k % 256) == 0;
 }
 template <typename OutT>
 bool launch_bf12(const uint16_t* act, size_t act_stride, const Bf12Matrix& w, OutT* out, int m, int n, int k,
                  size_t out_stride, cudaStream_t stream, void* ws, size_t ws_bytes) {
-  if (!mma_gemv_bf12_accepts(w, m) || w.n != n || w.k != k || act == nullptr || out == nullptr) return false;
+  if (!bf12_form_takes(w, m) || w.n != n || w.k != k || act == nullptr || out == nullptr) return false;
   if (!mma_gemv_shape_ok(w.packed, act, act_stride, m, k)) return false;
   if (out_stride == 0) out_stride = static_cast<size_t>(n);
   if (out_stride < static_cast<size_t>(n)) return false;
   // The bf16 form's split rule at the shape: a split launch keeps its bytes.
   if (split_k_for(n, k, ws, ws_bytes) > 1) return false;
-  const int width = g_bf12_width;
+  const int width = m <= 16 ? g_bf12_width : g_bf12_width_two_tiles;
   if (m <= 16) {
     if (width == 8) launch_bf12_decode_form<1, 8, OutT>(act, act_stride, w, out, m, n, k, out_stride, stream);
     else if (width == 2) launch_bf12_decode_form<1, 2, OutT>(act, act_stride, w, out, m, n, k, out_stride, stream);
@@ -735,6 +799,267 @@ bool launch_bf12(const uint16_t* act, size_t act_stride, const Bf12Matrix& w, Ou
     else launch_bf12_decode_form<2, 4, OutT>(act, act_stride, w, out, m, n, k, out_stride, stream);
   }
   return true;
+}
+
+// ---- the packed tensor-core form for mid-size matrices (2026-11-29) --------
+//
+// The bf12 form above stages every window's activations with plain loads,
+// and a load holds its warp until the data is back: at 17 to 32 rows a block
+// spends most of its life behind them (an output projection [2304 x 3072] at
+// 24 rows reads its packed bytes at 129 GB/s, slower in time than the BF16
+// launch). Here the next window's activations travel by cp.async while this
+// one is multiplied, a block is four warps, and up to four products of the
+// same m and k share one launch, blocks [block0[i], block0[i + 1]) running
+// product i, so the query side, the keys and the values of a visit ramp and
+// drain once. A lane's loads, its fragments and the order of its mma
+// instructions are the bf12 form's, so every output is bitwise the BF16
+// launch's without a workspace (the unsplit chain).
+//
+// Measured cold on Inkling 2's one-node shapes (q_side [6552 x 2304], k and v
+// [1024 x 2304] in one launch, then o_proj [2304 x 3072]; us a visit against
+// the launches production takes today: BF16 for q, k and v, the bf12 form at
+// two warps for o_proj): 250 -> 204 at 9 rows, 256 -> 204 at 16, 307 -> 211
+// at 24, 309 -> 215 at 32; the three projections in one launch read 200 to
+// 207 GB/s of packed bytes, the output projection 172 to 184.
+//
+// Not for a small matrix: a lone block needs about 2.2 us a window (the
+// decode is some 600 instructions a warp a window, against 150 in the BF16
+// form), so a launch that is a handful of blocks is slower than the BF16
+// launch ([64 x 4608] 41 us against 18, [1024 x 2304] alone 34 against 27).
+// mma_gemv_bf12_multi_pays is the rule: 8 MB of packed bytes a launch.
+//
+// k: whole super-blocks, then no tail, one full step (2304) or two (4608,
+// 1536). TRIED and not taken (bench fd_dense.cu, all bitwise): the units of
+// the next super-block requested two windows early into registers (level: a
+// register load holds its warp, so nothing overlaps); L2 hints a super-block
+// ahead (5 to 10 % slower); whole-line loads with the odd units taken from
+// the partner lane (level: the request pattern is not the limit); 128-k and
+// 64-k activation windows in rings of 3, 4 and 8 (30 % slower: a barrier per
+// window); the activations of a whole phase of k staged once, no barrier
+// inside (level to 20 % slower, 4 to 16 warps a block); two, three, five to
+// eight warps a block and three to five blocks an SM (within 3 %).
+struct Bf12MultiDev {
+  const uint16_t* act[kMmaBf12MaxProblems];
+  const uint8_t* packed[kMmaBf12MaxProblems];
+  const uint32_t* rows[kMmaBf12MaxProblems];
+  const uint32_t* esc[kMmaBf12MaxProblems];
+  const uint16_t* raw[kMmaBf12MaxProblems];
+  void* out[kMmaBf12MaxProblems];
+  int n[kMmaBf12MaxProblems];
+  int block0[kMmaBf12MaxProblems + 1];
+  int count;
+};
+namespace bf12_multi {
+constexpr int kW = 4;                 // warps a block
+constexpr int kWinK = 256;            // an activation window: one packed step
+constexpr int kStride = kWinK + 8;    // the staged row stride (Win's)
+template <int kTiles> constexpr size_t smem_bytes() { return static_cast<size_t>(2) * kTiles * 16 * kStride * 2; }
+}  // namespace bf12_multi
+
+template <int kTiles, typename OutT>
+__global__ __launch_bounds__(bf12_multi::kW * 32, 2) void mma_gemv_bf12_multi_kernel(const Bf12MultiDev p,
+                                                                                    size_t act_stride, int m, int k) {
+  dgpp_pdl_wait();
+  using namespace bf12_multi;
+  int pi = 0;
+#pragma unroll
+  for (int i = 1; i < kMmaBf12MaxProblems; ++i)
+    if (i < p.count && static_cast<int>(blockIdx.x) >= p.block0[i]) pi = i;
+  const uint16_t* __restrict__ act = p.act[pi];
+  const uint8_t* __restrict__ w8 = p.packed[pi];
+  const uint32_t* __restrict__ b12_rows = p.rows[pi];
+  const uint32_t* __restrict__ b12_esc = p.esc[pi];
+  const uint16_t* __restrict__ b12_raw = p.raw[pi];
+  OutT* __restrict__ out = static_cast<OutT*>(p.out[pi]);
+  const int n = p.n[pi];
+  const int bx = static_cast<int>(blockIdx.x) - p.block0[pi];
+  const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+  const int r = lane / 4, t = lane % 4;
+  const int n0 = (bx * kW + warp) * kRowsPerWarp;  // this warp's first weight row
+  const int row = n0 + r;                          // this lane's weight row
+  const bool row_live = row < n;
+  // The lane's row: its window base (at the bf16 exponent field), its escape
+  // range and, for a row the encoder kept bf16, its raw bytes.
+  uint32_t b12_eb = 0, b12_ee = 0, b12_base7 = 0;
+  bool b12_raw_row = false;
+  const uint16_t* b12_raw_p = nullptr;
+  if (row_live) {
+    b12_eb = b12_rows[2 * row];
+    const uint32_t word = b12_rows[2 * row + 1];
+    b12_ee = b12_rows[2 * row + 2];
+    b12_raw_row = (word & kBf12RawRow) != 0u;
+    b12_base7 = (word >> 23) << 7;
+    b12_raw_p = b12_raw + static_cast<size_t>(word & ~kBf12RawRow) * k;
+  }
+  float c[kTiles][4];
+#pragma unroll
+  for (int tt = 0; tt < kTiles; ++tt)
+#pragma unroll
+    for (int i = 0; i < 4; ++i) c[tt][i] = 0.f;
+
+  constexpr int kRows = kTiles * 16;
+  constexpr int kUnits = kWinK / 8;  // 16-byte units a staged row
+  constexpr int kThreads = kW * 32;
+  extern __shared__ __align__(16) uint16_t sA_raw[];
+  uint16_t* sA[2] = {sA_raw, sA_raw + smem_bytes<kTiles>() / 4};
+  const int rows_live = m < kRows ? m : kRows;
+
+  const bf12_gemv::Tail tail = bf12_gemv::tail_of(k);
+  const size_t row_bytes =
+      static_cast<size_t>(tail.nsb) * kBf12SuperBytes + static_cast<size_t>(bf12_gemv::tail_bytes(tail));
+  const int tail_k = tail.nsb * kBf12Super;  // the tail's first column
+  const uint8_t* rowp = w8 + (row_live ? static_cast<size_t>(row) * row_bytes : 0);
+  const bool in = row_live && !b12_raw_row;
+  const uint4 zero = make_uint4(0u, 0u, 0u, 0u);
+
+  // The lane's units of the super-block being multiplied: unit 8 g + 2 t + v
+  // of its A, B and E segments at [2 g + v]. A tail of two steps keeps its
+  // sign+mantissa units in uA as a super-block's A segment and its exponent
+  // vectors (one a lane pair) in uE[0..3]; a tail of one step its
+  // sign+mantissa vectors (one a lane pair) in uA[0..3] and its exponent
+  // vectors (one a lane quad) in uE[0..3].
+  uint4 uA[8], uB[8], uE[8];
+  auto load_sb = [&](int sb) {
+    const uint8_t* sbp = rowp + static_cast<size_t>(sb) * kBf12SuperBytes;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const int u = (i / 2) * 8 + 2 * t + (i & 1);
+      uA[i] = in ? *reinterpret_cast<const uint4*>(sbp + u * 16) : zero;
+      uB[i] = in ? *reinterpret_cast<const uint4*>(sbp + 512 + u * 16) : zero;
+      uE[i] = in ? *reinterpret_cast<const uint4*>(sbp + 1024 + u * 16) : zero;
+    }
+  };
+  auto load_tail = [&]() {
+    const uint8_t* up = rowp + static_cast<size_t>(tail.nsb) * kBf12SuperBytes;
+    if (tail.pair != 0) {
+#pragma unroll
+      for (int i = 0; i < 8; ++i)
+        uA[i] = in ? *reinterpret_cast<const uint4*>(up + ((i / 2) * 8 + 2 * t + (i & 1)) * 16) : zero;
+#pragma unroll
+      for (int gg = 0; gg < 4; ++gg)
+        uE[gg] = in ? *reinterpret_cast<const uint4*>(up + 512 + (4 * gg + t) * 16) : zero;
+    } else {
+#pragma unroll
+      for (int gg = 0; gg < 4; ++gg) {
+        uA[gg] = in ? *reinterpret_cast<const uint4*>(up + (4 * gg + t) * 16) : zero;
+        uE[gg] = in ? *reinterpret_cast<const uint4*>(up + 256 + (2 * gg + (t >> 1)) * 16) : zero;
+      }
+    }
+  };
+  // A window's live rows into a buffer, asynchronously: one group a window.
+  auto stage = [&](int base, uint16_t* dst) {
+    if (base < k) {
+      for (int i = threadIdx.x; i < rows_live * kUnits; i += kThreads) {
+        const int srow = i / kUnits, u = i - srow * kUnits;
+        cp_async_16(dst + static_cast<size_t>(srow) * kStride + u * 8,
+                    act + static_cast<size_t>(srow) * act_stride + base + u * 8, true);
+      }
+    }
+    cp_async_commit();
+  };
+  // Rows past m never change: zeroed once in both buffers.
+  for (int i = rows_live * kUnits + static_cast<int>(threadIdx.x); i < kRows * kUnits; i += kThreads) {
+    const int srow = i / kUnits, u = i - srow * kUnits;
+    *reinterpret_cast<uint4*>(sA[0] + static_cast<size_t>(srow) * kStride + u * 8) = zero;
+    *reinterpret_cast<uint4*>(sA[1] + static_cast<size_t>(srow) * kStride + u * 8) = zero;
+  }
+  stage(0, sA[0]);
+  cp_async_wait<0>();
+  __syncthreads();
+  int buf = 0;
+  for (int base = 0; base < k; base += kWinK, buf ^= 1) {
+    const int step = (base / 256) & 3;
+    stage(base + kWinK, sA[buf ^ 1]);  // in flight while this window is multiplied
+    if (base < tail_k) {
+      if (step == 0) load_sb(base / kBf12Super);
+    } else if (base == tail_k) {
+      load_tail();
+    }
+    const uint16_t* sAc = sA[buf];
+#pragma unroll
+    for (int g = 0; g < 4; ++g) {
+      const int c0 = base + g * 64 + t * 16;  // the lane's run of the group
+      const int u0 = (c0 - base) / 8;         // its first activation unit (window-local)
+#pragma unroll
+      for (int v = 0; v < 2; ++v) {
+        // The vector's eight elements as the bf16 words the BF16 form loads
+        // (mma_gemv_kernel's bf12 branch, word for word).
+        const int col = c0 + v * 8;
+        uint4 e = zero;
+        if (b12_raw_row) {
+          if (row_live && col < k) e = *reinterpret_cast<const uint4*>(b12_raw_p + col);
+        } else {
+          uint32_t lo, hi, ew;
+          if (base < tail_k) {
+            const uint4 sm = step < 2 ? uA[2 * g + v] : uB[2 * g + v];
+            lo = (step & 1) ? sm.z : sm.x;
+            hi = (step & 1) ? sm.w : sm.y;
+            ew = bf12_gemv::word_of(uE[2 * g + v], step);
+          } else if (tail.pair != 0) {
+            const uint4 sm = uA[2 * g + v];
+            lo = step ? sm.z : sm.x;
+            hi = step ? sm.w : sm.y;
+            ew = bf12_gemv::word_of(uE[g], 2 * v + step);
+          } else {
+            const uint4 sm = uA[g];
+            lo = v ? sm.z : sm.x;
+            hi = v ? sm.w : sm.y;
+            ew = bf12_gemv::word_of(uE[g], 2 * (t & 1) + v);
+          }
+          e = bf12_gemv::expand_step(lo, hi, ew, b12_base7, col, b12_esc, b12_eb, b12_ee);
+        }
+#pragma unroll
+        for (int tt = 0; tt < kTiles; ++tt) {
+          const uint16_t* row0 = sAc + static_cast<size_t>(tt * 16 + r) * kStride;
+          const uint16_t* row8 = row0 + static_cast<size_t>(8) * kStride;
+          const int u = (u0 + v) * 8;
+          const uint4 a0 = *reinterpret_cast<const uint4*>(row0 + u);
+          const uint4 a8 = *reinterpret_cast<const uint4*>(row8 + u);
+          mma_bf16(c[tt], a0.x, a8.x, a0.y, a8.y, e.x, e.y);
+          mma_bf16(c[tt], a0.z, a8.z, a0.w, a8.w, e.z, e.w);
+        }
+      }
+    }
+    cp_async_wait<0>();  // the next window's activations landed for this thread
+    __syncthreads();     // ... and for every thread, and this window is consumed
+  }
+  // Epilogue: C fragment (m16n8): (r, 2t), (r, 2t+1), (r+8, 2t), (r+8, 2t+1).
+  const int col0 = n0 + 2 * t;
+#pragma unroll
+  for (int tt = 0; tt < kTiles; ++tt) {
+    const int mrow = tt * 16 + r;
+    if (mrow < m) {
+      if (col0 < n) fp8_gemv::store_dot(out + static_cast<size_t>(mrow) * n + col0, c[tt][0]);
+      if (col0 + 1 < n) fp8_gemv::store_dot(out + static_cast<size_t>(mrow) * n + col0 + 1, c[tt][1]);
+    }
+    if (mrow + 8 < m) {
+      if (col0 < n) fp8_gemv::store_dot(out + static_cast<size_t>(mrow + 8) * n + col0, c[tt][2]);
+      if (col0 + 1 < n) fp8_gemv::store_dot(out + static_cast<size_t>(mrow + 8) * n + col0 + 1, c[tt][3]);
+    }
+  }
+}
+
+template <int kTiles, typename OutT>
+void launch_bf12_multi_form(const MmaBf12Problem* problems, int count, size_t act_stride, int m, int k,
+                            cudaStream_t stream) {
+  using namespace bf12_multi;
+  Bf12MultiDev p{};
+  p.count = count;
+  int blocks = 0;
+  for (int i = 0; i < count; ++i) {
+    p.act[i] = problems[i].act;
+    p.packed[i] = problems[i].w.packed;
+    p.rows[i] = problems[i].w.rows;
+    p.esc[i] = problems[i].w.esc;
+    p.raw[i] = problems[i].w.raw;
+    p.out[i] = problems[i].out;
+    p.n[i] = problems[i].w.n;
+    p.block0[i] = blocks;
+    blocks += (problems[i].w.n + kW * kRowsPerWarp - 1) / (kW * kRowsPerWarp);
+  }
+  p.block0[count] = blocks;
+  mma_gemv_bf12_multi_kernel<kTiles, OutT><<<blocks, kW * 32, smem_bytes<kTiles>(), stream>>>(p, act_stride, m, k);
+  DGPP_CUDA_OK(cudaGetLastError());
 }
 
 // The two-segment reduce: segment 0's partials [splits][m][n0] then
@@ -779,14 +1104,14 @@ void launch_decode_form_pair(const uint16_t* a0, const void* w0, const ScaleT* s
   if (splits > 1) {
     float* part = static_cast<float*>(ws);
     mma_gemv_kernel<kTiles, kFp8, kW, OutT, ScaleT><<<dim3(blocks0 + blocks1, splits), kW * 32, L::kSmemBytes, stream>>>(
-        a0, act_stride, w0, s0, o0, rows, n0, k, stride0, rs, cs, part, nullptr, 0.f, a1, w1, s1, o1, n1, stride1, blocks0, nullptr, nullptr, nullptr);
+        a0, act_stride, w0, s0, o0, rows, n0, k, stride0, rs, cs, part, nullptr, 0.f, a1, w1, s1, o1, n1, stride1, blocks0, nullptr, nullptr, nullptr, nullptr);
     const int total = rows * (n0 + n1);
     mma_gemv_split_reduce_pair_kernel<OutT><<<(total + 255) / 256, 256, 0, stream>>>(part, splits, rows, n0, o0, stride0,
                                                                                       n1, o1, stride1);
     return;
   }
   mma_gemv_kernel<kTiles, kFp8, kW, OutT, ScaleT><<<dim3(blocks0 + blocks1), kW * 32, L::kSmemBytes, stream>>>(
-      a0, act_stride, w0, s0, o0, rows, n0, k, stride0, rs, cs, nullptr, nullptr, 0.f, a1, w1, s1, o1, n1, stride1, blocks0, nullptr, nullptr, nullptr);
+      a0, act_stride, w0, s0, o0, rows, n0, k, stride0, rs, cs, nullptr, nullptr, 0.f, a1, w1, s1, o1, n1, stride1, blocks0, nullptr, nullptr, nullptr, nullptr);
 }
 
 // The 33..64-row form (four tiles, eight warps, direct loads) with the
@@ -802,14 +1127,14 @@ void launch_wide_split(const uint16_t* a, size_t act_stride, const void* w, cons
   if (splits > 1) {
     float* part = static_cast<float*>(ws);
     mma_gemv_kernel<kTiles, kFp8, kWideWarps, OutT, ScaleT><<<dim3(blocks, splits), kWideThreads, Win<kTiles, kFp8>::kSmemBytes, stream>>>(
-        a, act_stride, w, scales, o, rows, n, k, out_stride, rs, cs, part, act2, limit, nullptr, nullptr, nullptr, nullptr, 0, 0, 0, nullptr, nullptr, nullptr);
+        a, act_stride, w, scales, o, rows, n, k, out_stride, rs, cs, part, act2, limit, nullptr, nullptr, nullptr, nullptr, 0, 0, 0, nullptr, nullptr, nullptr, nullptr);
     const int total = rows * n;
     mma_gemv_split_reduce_kernel<OutT><<<(total + 255) / 256, 256, 0, stream>>>(part, splits, rows, n, o,
                                                                                  out_stride);
     return;
   }
   mma_gemv_kernel<kTiles, kFp8, kWideWarps, OutT, ScaleT><<<dim3(blocks), kWideThreads, Win<kTiles, kFp8>::kSmemBytes, stream>>>(
-      a, act_stride, w, scales, o, rows, n, k, out_stride, rs, cs, nullptr, act2, limit, nullptr, nullptr, nullptr, nullptr, 0, 0, 0, nullptr, nullptr, nullptr);
+      a, act_stride, w, scales, o, rows, n, k, out_stride, rs, cs, nullptr, act2, limit, nullptr, nullptr, nullptr, nullptr, 0, 0, 0, nullptr, nullptr, nullptr, nullptr);
 }
 template <int kTiles, bool kFp8, typename OutT, typename ScaleT>
 void launch_decode(const uint16_t* a, size_t act_stride, const void* w, const ScaleT* scales, OutT* o, int rows,
@@ -885,6 +1210,7 @@ void launch(const uint16_t* act, size_t act_stride, const void* w, const ScaleT*
 void mma_gemv_set_bf12_width(int warps) {
   if (warps != 2 && warps != 4 && warps != 8) throw std::invalid_argument("mma_gemv_set_bf12_width: 2, 4 or 8");
   g_bf12_width = warps;
+  g_bf12_width_two_tiles = warps;
 }
 void mma_gemv_set_decode_width(int warps) {
   if (warps != 0 && warps != 1 && warps != 2 && warps != 4 && warps != 8)
@@ -906,8 +1232,7 @@ void launch_mma_gemv_fp8_bf16(const uint16_t* act, size_t act_stride, const uint
 }
 
 bool mma_gemv_bf12_accepts(const Bf12Matrix& w, int m) {
-  return w.packed != nullptr && w.rows != nullptr && w.esc != nullptr && w.raw != nullptr && m >= 1 &&
-         m <= kMmaGemvMaxRows && w.n >= 1 && w.k >= kBf12Super && (w.k % kBf12Super) == 0;
+  return bf12_form_takes(w, m) && (w.k % kBf12Super) == 0;
 }
 bool launch_mma_gemv_bf12_f32(const uint16_t* act, size_t act_stride, const Bf12Matrix& w, float* out, int m, int n,
                               int k, size_t out_stride, cudaStream_t stream, void* ws, size_t ws_bytes) {
@@ -916,6 +1241,30 @@ bool launch_mma_gemv_bf12_f32(const uint16_t* act, size_t act_stride, const Bf12
 bool launch_mma_gemv_bf12_bf16(const uint16_t* act, size_t act_stride, const Bf12Matrix& w, uint16_t* out, int m,
                                int n, int k, size_t out_stride, cudaStream_t stream, void* ws, size_t ws_bytes) {
   return launch_bf12<uint16_t>(act, act_stride, w, out, m, n, k, out_stride, stream, ws, ws_bytes);
+}
+
+bool mma_gemv_bf12_multi_accepts(const Bf12Matrix& w, const void* act, size_t act_stride, int m) {
+  const int tail = w.k % kBf12Super;
+  return w.packed != nullptr && w.rows != nullptr && w.esc != nullptr && w.raw != nullptr && w.n >= 1 &&
+         w.k >= kBf12Super && (tail == 0 || tail == 256 || tail == 512) && m >= 1 && m <= kMmaGemvMaxRows &&
+         mma_gemv_shape_ok(w.packed, act, act_stride, m, w.k);
+}
+bool mma_gemv_bf12_multi_pays(size_t packed_bytes) { return packed_bytes >= (static_cast<size_t>(8) << 20); }
+void launch_mma_gemv_bf12_multi(const MmaBf12Problem* problems, int count, bool out_f32, size_t act_stride, int m,
+                                int k, cudaStream_t stream) {
+  if (problems == nullptr || count < 1 || count > kMmaBf12MaxProblems)
+    throw std::invalid_argument("mma_gemv bf12 multi: 1 to 4 products");
+  for (int i = 0; i < count; ++i)
+    if (problems[i].act == nullptr || problems[i].out == nullptr || problems[i].w.k != k ||
+        !mma_gemv_bf12_multi_accepts(problems[i].w, problems[i].act, act_stride, m))
+      throw std::invalid_argument("mma_gemv bf12 multi: a product outside the form's contract");
+  if (out_f32) {
+    if (m <= 16) launch_bf12_multi_form<1, float>(problems, count, act_stride, m, k, stream);
+    else launch_bf12_multi_form<2, float>(problems, count, act_stride, m, k, stream);
+  } else {
+    if (m <= 16) launch_bf12_multi_form<1, uint16_t>(problems, count, act_stride, m, k, stream);
+    else launch_bf12_multi_form<2, uint16_t>(problems, count, act_stride, m, k, stream);
+  }
 }
 
 bool mma_gemv_pair_ok(const void* w0, const void* w1, const uint16_t* a0, const uint16_t* a1, size_t act_stride, int m,
@@ -993,6 +1342,28 @@ void launch_mma_gemv_bf16_f32(const uint16_t* act, size_t act_stride, const uint
                               float* out, int m, int n, int k, size_t out_stride,
                               cudaStream_t stream, void* ws, size_t ws_bytes) {
   launch<false, float, float>(act, act_stride, w, nullptr, out, m, n, k, out_stride, 7, 7, stream, ws, ws_bytes);
+}
+
+void launch_mma_gemv_bf16_f32_gated(const uint16_t* act, size_t act_stride, const uint16_t* w, float* out, int m,
+                                    int n, int k, size_t out_stride, const int32_t* gate, cudaStream_t stream) {
+  if (m < 1 || m > 16) throw std::invalid_argument("mma_gemv gated: m outside [1, 16]");
+  if (n <= 0 || k <= 0 || (k % 64) != 0) throw std::invalid_argument("mma_gemv gated: k a multiple of 64");
+  if (!mma_gemv_shape_ok(w, act, act_stride, m, k)) throw std::invalid_argument("mma_gemv gated: alignment");
+  if (gate == nullptr) throw std::invalid_argument("mma_gemv gated: null gate");
+  if (out_stride == 0) out_stride = static_cast<size_t>(n);
+  if (out_stride < static_cast<size_t>(n)) throw std::invalid_argument("mma_gemv gated: out stride");
+  // The unsplit one-tile form at the decode width: the chain of the plain
+  // launch without a workspace.
+  const int width = decode_width(n);
+  if (width == 8)
+    launch_decode_form<1, false, 8, float, float>(act, act_stride, w, nullptr, out, m, n, k, out_stride, 7, 7, stream, nullptr, 0, nullptr, 0.f, gate);
+  else if (width == 4)
+    launch_decode_form<1, false, 4, float, float>(act, act_stride, w, nullptr, out, m, n, k, out_stride, 7, 7, stream, nullptr, 0, nullptr, 0.f, gate);
+  else if (width == 2)
+    launch_decode_form<1, false, 2, float, float>(act, act_stride, w, nullptr, out, m, n, k, out_stride, 7, 7, stream, nullptr, 0, nullptr, 0.f, gate);
+  else
+    launch_decode_form<1, false, 1, float, float>(act, act_stride, w, nullptr, out, m, n, k, out_stride, 7, 7, stream, nullptr, 0, nullptr, 0.f, gate);
+  DGPP_CUDA_OK(cudaGetLastError());
 }
 
 }  // namespace dgpp

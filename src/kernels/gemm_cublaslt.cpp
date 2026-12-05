@@ -62,6 +62,7 @@ struct CublasLtGemm::Impl {
   bool warned_pinned_algo = false;
   bool bf12_wide = false;                    // companions take 5..8-row calls too (set_bf12_wide)
   bool mma_split_k = false;                  // the tensor-core form's split-K (set_decode_split_k)
+  bool bf12_mma_multi = false;               // mid-size companions on the packed multi form (set_bf12_mma_multi)
   cublasLtHandle_t lt{};
   float* dev_unit_scale{};  // fp8 tensor-wise scale == 1.0f
   struct Plan {
@@ -429,6 +430,7 @@ void CublasLtGemm::set_plan_rows(int rows) {
 
 void CublasLtGemm::set_bf12_wide(bool on) { impl_->bf12_wide = on; }
 void CublasLtGemm::set_decode_split_k(bool on) { impl_->mma_split_k = on; }
+void CublasLtGemm::set_bf12_mma_multi(bool on) { impl_->bf12_mma_multi = on; }
 
 void CublasLtGemm::register_bf12(const void* weight, const Bf12Matrix& packed) {
   if (weight == nullptr || !bf12_gemv_accepts(packed, 1))
@@ -535,8 +537,23 @@ void CublasLtGemm::matmul(const void* act, const void* weight, void* out,
     // form, 2026-10-20: the chain of the bf16 launch at three quarters of
     // its bytes — the lm head, read twice a pass); a shape or width the
     // form declines runs the bf16 launch below.
+    // The interface's own rule (mma_gemv_bf12_accepts): whole super-blocks.
+    // The launches also take a tailed matrix, for a caller that picks the
+    // form for a matrix of its own.
+    // A mid-size companion on the multi form (2026-11-29): the same chain with the activations
+    // staged asynchronously, where the launch is unsplit (a split BF16 launch has another chain)
+    // and large enough to pay.
+    if (impl_->bf12_mma_multi && split_ws == nullptr && m <= kMmaGemvMaxRows) {
+      const Impl::Bf12Entry* mid = impl_->bf12_for(weight, n, k);
+      if (mid != nullptr && mma_gemv_bf12_multi_accepts(mid->m, x, act_row_stride, m) &&
+          mma_gemv_bf12_multi_pays(bf12_packed_bytes(n, k))) {
+        const MmaBf12Problem one{x, mid->m, y};
+        launch_mma_gemv_bf12_multi(&one, 1, out_dtype == GemmOut::F32, act_row_stride, m, k, stream);
+        return;
+      }
+    }
     if (const Impl::Bf12Entry* packed12 = m <= kMmaGemvMaxRows ? impl_->bf12_for(weight, n, k) : nullptr;
-        packed12 != nullptr) {
+        packed12 != nullptr && mma_gemv_bf12_accepts(packed12->m, m)) {
       const bool took = out_dtype == GemmOut::F32
                             ? launch_mma_gemv_bf12_f32(x, act_row_stride, packed12->m, reinterpret_cast<float*>(y), m, n, k,
                                                        static_cast<size_t>(n), stream, split_ws, split_bytes)
@@ -659,6 +676,86 @@ void CublasLtGemm::matmul(const void* act, const void* weight, void* out,
 
 size_t CublasLtGemm::query_workspace_bytes(int, int, int, DType) {
   return kRecommendedWorkspace;
+}
+
+void CublasLtGemm::matmul_group(const GemmProduct* products, int count, int m, int k, GemmOut out_dtype,
+                                size_t act_row_stride, void* workspace, size_t ws_bytes, cudaStream_t stream) {
+  if (count <= 0) return;
+  if (products == nullptr) throw std::invalid_argument("CublasLtGemm::matmul_group: null products");
+  const auto separate = [&] {
+    for (int i = 0; i < count; ++i)
+      matmul(products[i].act, products[i].weight, products[i].out, m, products[i].n, k, DType::BF16, out_dtype,
+             act_row_stride, workspace, ws_bytes, stream);
+  };
+  // matmul()'s own dispatch, product by product: the tensor-core form's row
+  // range comes first there, then the packed GEMV of a single launch.
+  const bool mma = impl_->decode_mma && m >= impl_->decode_mma_min_rows &&
+                   (impl_->decode_mma_max_rows == 0 || m <= impl_->decode_mma_max_rows);
+  if (mma) {
+    // The tensor-core row range: the packed products in one launch of the multi form where it
+    // takes every one of them, each would take the tensor-core branch unsplit, and the launch pays.
+    if (!impl_->bf12_mma_multi || count < 2 || count > kMmaBf12MaxProblems || m > kMmaGemvMaxRows ||
+        (impl_->mma_split_k && workspace != nullptr))
+      return separate();
+    MmaBf12Problem group[kMmaBf12MaxProblems];
+    size_t bytes = 0;
+    for (int i = 0; i < count; ++i) {
+      const GemmProduct& p = products[i];
+      const Impl::Bf12Entry* packed = impl_->bf12_for(p.weight, p.n, k);
+      if (packed == nullptr || p.act == nullptr || p.out == nullptr ||
+          !mma_gemv_shape_ok(p.weight, p.act, act_row_stride, m, k) ||
+          !mma_gemv_bf12_multi_accepts(packed->m, p.act, act_row_stride, m))
+        return separate();
+      group[i] = MmaBf12Problem{p.act, packed->m, p.out};
+      bytes += bf12_packed_bytes(p.n, k);
+    }
+    if (!mma_gemv_bf12_multi_pays(bytes)) return separate();
+    launch_mma_gemv_bf12_multi(group, count, out_dtype == GemmOut::F32, act_row_stride, m, k, stream);
+    return;
+  }
+  if (count < 2 || count > kBf12GemvMaxProblems || count > kBf16GemvMaxProblems || m < 1 || m > kBf12MaxRows)
+    return separate();
+  const bool kernel_only = impl_->kernel_only_min_rows > 0 && m >= impl_->kernel_only_min_rows &&
+                           m <= impl_->kernel_only_max_rows;
+  // Unpacked matrices on the GEMV chain (a rank-wide product such as the
+  // controllers' gains): the bf16 multi launch, rows in groups of four,
+  // each row the chunked single launches' chain.
+  bool unpacked = true;
+  for (int i = 0; i < count; ++i) unpacked = unpacked && impl_->bf12_for(products[i].weight, products[i].n, k) == nullptr;
+  if (unpacked) {
+    if (!(kernel_only || m <= impl_->gemv_rows(nullptr))) return separate();
+    Bf16GemvProblem plain[kBf16GemvMaxProblems];
+    for (int i = 0; i < count; ++i) {
+      const GemmProduct& p = products[i];
+      if (p.act == nullptr || p.weight == nullptr || p.out == nullptr || p.n <= 0 ||
+          !bf16_gemv_accepts(p.weight, std::min(m, 4), k) || !bf16_gemv_accepts(p.weight, /*m=*/1, k))
+        return separate();
+      plain[i].act = p.act;
+      plain[i].act_row_stride = act_row_stride;
+      plain[i].weight = p.weight;
+      plain[i].out = p.out;
+      plain[i].n = p.n;
+    }
+    launch_bf16_gemv_multi_rows(plain, count, out_dtype == GemmOut::F32, m, k, stream);
+    return;
+  }
+  Bf12GemvProblem problems[kBf12GemvMaxProblems];
+  for (int i = 0; i < count; ++i) {
+    const GemmProduct& p = products[i];
+    const Impl::Bf12Entry* packed = impl_->bf12_for(p.weight, p.n, k);
+    if (packed == nullptr || p.act == nullptr || p.out == nullptr) return separate();
+    const bool released = packed->released;
+    if (!(kernel_only || m <= impl_->gemv_rows(packed) || (released && impl_->bf12_wide)) ||
+        !bf16_gemv_accepts(p.weight, /*m=*/1, k) || !bf12_gemv_accepts(packed->m, m))
+      return separate();
+    problems[i].act = p.act;
+    problems[i].act_row_stride = act_row_stride;
+    problems[i].packed = packed->m;
+    problems[i].weight = p.weight;
+    problems[i].out = p.out;
+    problems[i].n = p.n;
+  }
+  launch_bf12_gemv_multi(problems, count, out_dtype == GemmOut::F32, m, k, stream);
 }
 
 void CublasLtGemm::matmul_batched_bf16(const uint16_t* act, const uint16_t* weight, float* out,

@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -20,6 +21,7 @@
 
 #include <cuda_runtime.h>
 
+#include "common/cpu_wait.hpp"
 #include "common/log.hpp"
 #include "net/bus_kernel.hpp"
 #include "net/collective_bus.hpp"
@@ -56,7 +58,9 @@ double percentile(std::vector<double> v, double frac) {
 // 2026-10-19 one-sided write ring and the send pairs); the eager and
 // harness scenarios use the send machinery either way.
 BusLatencyTransport g_transport = BusLatencyTransport::kSend;
-const char* transport_name() { return g_transport == BusLatencyTransport::kWrite ? "write" : "send"; }
+const char* transport_name() {
+  return g_transport == BusLatencyTransport::kWrite ? "write" : g_transport == BusLatencyTransport::kFlag ? "flag" : "send";
+}
 
 BusOptions base_options(int rank, uint16_t port) {
   BusOptions o;
@@ -450,7 +454,8 @@ __global__ void staged_fill_kernel(uint16_t* dst, size_t elems, int rank) {
 // implicit-sync call in the workers into a hang).
 std::vector<std::unique_ptr<CollectiveBus>> start_world(
     int world, uint16_t port, bool one_lane = false,
-    int rank0_pass_delay_us = 0, size_t lat_slot_bytes = 8192) {
+    int rank0_pass_delay_us = 0, size_t lat_slot_bytes = 8192,
+    bool rank0_flight_park_decoy = false) {
   std::vector<std::unique_ptr<CollectiveBus>> out;
   for (int r = 0; r < world; ++r) {
     BusOptions o = base_options(r, port);
@@ -461,6 +466,9 @@ std::vector<std::unique_ptr<CollectiveBus>> start_world(
     // Fault injection (scenario_allreduce_done_before_posted): rank 0's
     // engine dawdles between its control-cell reads.
     if (r == 0) o.debug_pass_delay_us = rank0_pass_delay_us;
+    // Fault injection (the flight park's breaker): rank 0's engine parks
+    // beside its kernel's block records.
+    if (r == 0) o.debug_flight_park_decoy = rank0_flight_park_decoy;
     out.push_back(std::make_unique<CollectiveBus>(o));
   }
   std::vector<std::string> errors(world);
@@ -1054,12 +1062,209 @@ int allreduce_bulk_rank_work(CollectiveBus& bus, int world, int my_rank,
       ++failures;
       break;
     }
+
+    // ---- the bulk machine in place, the form the models fold in ----------
+    // A stripe the kernel has to fold a second time (a short last stripe is
+    // read stale through the completion queue) still needs this rank's own
+    // term, which the first fold wrote over.
+    if (cudaMemcpyAsync(dev_dst, dev_src, elems * 2, cudaMemcpyDeviceToDevice, stream) != cudaSuccess ||
+        cudaStreamSynchronize(stream) != cudaSuccess) {
+      DGPP_LOG_ERROR("rank {}: in-place bulk copy failed", my_rank);
+      ++failures;
+      break;
+    }
+    {
+      std::string error;
+      const uint64_t id = bus.allreduce_bulk(dev_dst, dev_dst, elems, &error);
+      const dgpp::net::BusAllReduceResult r =
+          id != 0 ? bus.wait_allreduce(id, 60000) : dgpp::net::BusAllReduceResult{};
+      if (id == 0 || !r.ok) {
+        DGPP_LOG_ERROR("rank {}: in-place bulk collective failed: {}", my_rank, id == 0 ? error : r.error);
+        ++failures;
+        break;
+      }
+    }
+    cudaMemcpyAsync(got.data(), dev_dst, elems * 2, cudaMemcpyDeviceToHost, stream);
+    cudaStreamSynchronize(stream);
+    if (got != bulk_run) {
+      DGPP_LOG_ERROR("rank {} iter {}: the in-place bulk fold differs from the fold into a second buffer", my_rank,
+                     iter);
+      ++failures;
+      break;
+    }
   }
 
   cudaFree(dev_src);
   cudaFree(dev_dst);
   cudaStreamDestroy(stream);
   return failures;
+}
+
+// ---- the reduce-scatter entry ------------------------------------------------
+//
+// reduce_scatter_bulk (collective_bus.hpp) is the bulk fold's first half over
+// stripes of the caller's size. In place, every stripe has to come out
+// complete on the rank bulk_stripe_owner() names, bitwise the canonical
+// chain, and unchanged on every other rank.
+// A rank's device buffer and stream come from the scenario: a rank that owns
+// nothing finishes while the others' kernels still wait, and a cudaFree or
+// a stream create in its worker would wait for the whole device and hold up
+// the other ranks' launches behind it.
+int reduce_scatter_rank_work(CollectiveBus& bus, int world, int my_rank, size_t elems, size_t stripe,
+                             const std::vector<uint16_t>* want, uint16_t* dev, cudaStream_t stream) {
+  std::vector<uint16_t> host_src;
+  fill_rank_bf16(&host_src, elems, my_rank);
+  int failures = 0;
+  std::vector<uint16_t> got(elems, 0);
+  for (int iter = 0; iter < 2 && failures == 0; ++iter) {
+    if (cudaMemcpyAsync(dev, host_src.data(), elems * 2, cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+        cudaStreamSynchronize(stream) != cudaSuccess) {
+      DGPP_LOG_ERROR("rank {}: reduce-scatter H2D failed", my_rank);
+      ++failures;
+      break;
+    }
+    std::string error;
+    const uint64_t id = bus.reduce_scatter_bulk(dev, dev, elems, stripe, &error);
+    if (id == 0) {
+      DGPP_LOG_ERROR("rank {}: reduce_scatter_bulk rejected: {}", my_rank, error);
+      ++failures;
+      break;
+    }
+    const dgpp::net::BusAllReduceResult r = bus.wait_allreduce(id, 60000);
+    if (!r.ok) {
+      DGPP_LOG_ERROR("rank {}: reduce-scatter failed: {}", my_rank, r.error);
+      ++failures;
+      break;
+    }
+    if (cudaMemcpyAsync(got.data(), dev, elems * 2, cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+        cudaStreamSynchronize(stream) != cudaSuccess) {
+      DGPP_LOG_ERROR("rank {}: reduce-scatter D2H failed", my_rank);
+      ++failures;
+      break;
+    }
+    const size_t stripes = (elems + stripe - 1) / stripe;
+    size_t owned = 0, bad_owned = 0, bad_kept = 0;
+    for (size_t s = 0; s < stripes; ++s) {
+      const bool mine = bus.bulk_stripe_owner(s, stripes) == my_rank;
+      owned += mine ? 1 : 0;
+      for (size_t i = s * stripe; i < std::min(elems, (s + 1) * stripe); ++i) {
+        if (mine && got[i] != (*want)[i]) ++bad_owned;
+        if (!mine && got[i] != host_src[i]) ++bad_kept;
+      }
+    }
+    if (bad_owned != 0 || bad_kept != 0) {
+      DGPP_LOG_ERROR("rank {} reduce-scatter iter {}: {} of its {} owned stripes' elements differ from the chain, {} "
+                     "elements of the other stripes changed",
+                     my_rank, iter, bad_owned, owned, bad_kept);
+      // What the first wrong element holds, beside the chain's value and
+      // every rank's term of it: a missing, doubled or foreign term shows.
+      for (size_t i = 0; i < elems; ++i) {
+        const bool mine = bus.bulk_stripe_owner(i / stripe, stripes) == my_rank;
+        if (got[i] == (mine ? (*want)[i] : host_src[i])) continue;
+        std::string terms;
+        for (int r = 0; r < world; ++r) {
+          std::vector<uint16_t> src_r;
+          fill_rank_bf16(&src_r, elems, r);
+          terms += " r" + std::to_string(r) + "=" + std::to_string(dgpp::net::bf16_to_f32(src_r[i]));
+        }
+        DGPP_LOG_ERROR("  element {} (stripe {}, {}): got {} want {};{}", i, i / stripe, mine ? "owned" : "kept",
+                       dgpp::net::bf16_to_f32(got[i]), dgpp::net::bf16_to_f32(mine ? (*want)[i] : host_src[i]), terms);
+        break;
+      }
+      ++failures;
+    }
+  }
+  return failures;
+}
+
+void scenario_reduce_scatter_bulk() {
+  // Stripes of one unit (an Ergo token's nine rows of 8192), a whole slot,
+  // one tile and a few KiB. Counts below a world's ranks (ranks that own
+  // nothing and finish at once), past a segment (16 stripes on two lanes),
+  // and buffers that end in a stripe of a few bytes: such a payload reaches
+  // its receive buffer through the completion queue, the kernel reads it
+  // stale and has to fold that stripe again, in place.
+  struct Case {
+    size_t stripe;
+    size_t elems;
+  };
+  const size_t unit = 9 * 8192, slot = 262144 / 2;
+  const Case cases[] = {{unit, unit},        {unit, 3 * unit},         {unit, 5 * unit},        {unit, 16 * unit},
+                        {unit, 17 * unit},   {unit, 37 * unit + 4096}, {unit, 5 * unit + 8},    {slot, 20 * slot + 6},
+                        {slot, 3 * slot + 6}, {8192, 8192},            {8192, 3 * 8192},        {8192, 98 * 8192},
+                        {2048, 3 * 2048},    {2304, 25 * 2304 - 1152}};
+  int failures = 0;
+  uint64_t refolds = 0;
+  // A stripe below the bus's bound is refused (kBusMinStripeBytes).
+  {
+    std::vector<std::unique_ptr<CollectiveBus>> two = start_world(2, 29912);
+    std::string error;
+    CHECK(!two.empty() && two[0]->reduce_scatter_bulk(nullptr, nullptr, 12, 4, &error) == 0 &&
+              error.find("at least 4 KiB") != std::string::npos,
+          "reduce-scatter: a stripe of a few elements is refused");
+    for (auto& bus : two) bus->quiesce();
+    for (auto& bus : two) bus->stop();
+  }
+  for (const int world : {2, 4}) {
+    const uint16_t port = world == 2 ? 29912 : 29913;
+    for (const Case& cs : cases) {
+      std::vector<std::unique_ptr<CollectiveBus>> world_buses = start_world(world, port);
+      if (world_buses.empty()) {
+        DGPP_LOG_ERROR("reduce-scatter world {} failed to start", world);
+        ++failures;
+        break;
+      }
+      std::vector<std::vector<uint16_t>> all_src(static_cast<size_t>(world));
+      for (int r = 0; r < world; ++r) fill_rank_bf16(&all_src[static_cast<size_t>(r)], cs.elems, r);
+      std::vector<uint16_t> want(cs.elems, 0);
+      for (size_t i = 0; i < cs.elems; ++i) {
+        float acc = 0.0f;
+        for (int r = 0; r < world; ++r) acc += dgpp::net::bf16_to_f32(all_src[static_cast<size_t>(r)][i]);
+        want[i] = dgpp::net::bf16_from_f32_rne(acc);
+      }
+      // Every stripe has exactly one owner, and every rank names the same one.
+      const size_t stripes = (cs.elems + cs.stripe - 1) / cs.stripe;
+      for (size_t s = 0; s < stripes; ++s) {
+        const int owner = world_buses[0]->bulk_stripe_owner(s, stripes);
+        bool agreed = owner >= 0 && owner < world;
+        for (int r = 1; r < world; ++r)
+          agreed = agreed && world_buses[static_cast<size_t>(r)]->bulk_stripe_owner(s, stripes) == owner;
+        if (!agreed) ++failures;
+      }
+      std::vector<uint16_t*> dev(static_cast<size_t>(world), nullptr);
+      std::vector<cudaStream_t> streams(static_cast<size_t>(world), nullptr);
+      bool ready = true;
+      for (int r = 0; r < world; ++r)
+        ready = ready && cudaMalloc(&dev[static_cast<size_t>(r)], cs.elems * 2) == cudaSuccess &&
+                cudaStreamCreateWithFlags(&streams[static_cast<size_t>(r)], cudaStreamNonBlocking) == cudaSuccess;
+      CHECK(ready, "reduce-scatter: device buffers and streams");
+      std::vector<std::thread> workers;
+      std::vector<int> rank_failures(static_cast<size_t>(world), 0);
+      for (int r = 0; r < world && ready; ++r)
+        workers.emplace_back([&, r] {
+          rank_failures[static_cast<size_t>(r)] =
+              reduce_scatter_rank_work(*world_buses[static_cast<size_t>(r)], world, r, cs.elems, cs.stripe, &want,
+                                       dev[static_cast<size_t>(r)], streams[static_cast<size_t>(r)]);
+        });
+      for (auto& t : workers) t.join();
+      for (int r = 0; r < world; ++r) refolds += world_buses[static_cast<size_t>(r)]->stats().bulk_gate_redos;
+      for (int r = 0; r < world; ++r) {
+        cudaFree(dev[static_cast<size_t>(r)]);
+        if (streams[static_cast<size_t>(r)]) cudaStreamDestroy(streams[static_cast<size_t>(r)]);
+      }
+      int world_failures = 0;
+      for (int r = 0; r < world; ++r) world_failures += rank_failures[static_cast<size_t>(r)];
+      CHECK(world_failures == 0, "reduce-scatter world " + std::to_string(world) + " stripe " +
+                                     std::to_string(cs.stripe) + " elems " + std::to_string(cs.elems) + " had " +
+                                     std::to_string(world_failures) + " failures");
+      DGPP_LOG_INFO("reduce-scatter case world={} stripe={} elems={}: {}", world, cs.stripe, cs.elems,
+                    world_failures == 0 ? "clean" : "FAILED");
+      for (auto& bus : world_buses) bus->quiesce();
+      for (auto& bus : world_buses) bus->stop();
+    }
+  }
+  g_failures += failures;
+  DGPP_LOG_INFO("scenario reduce_scatter_bulk: {} ownership failures, {} stripes folded again", failures, refolds);
 }
 
 std::vector<size_t> bulk_case_sizes(bool one_lane) {
@@ -2014,6 +2219,501 @@ void scenario_allreduce_stream() {
   g_failures += failures;
 }
 
+// ---- quiet rounds ----------------------------------------------------------
+//
+// Once a decode graph is recorded, an engine with nothing to do parks on its
+// kick word instead of polling (where the CPU parks; collective_bus.cpp,
+// engine_loop). Every hand-off must end that park: a window arm, an eager
+// collective, a stream generation. The rounds below hand work to engines in
+// every state. A gap of a few hundred microseconds finds the engine still
+// polling, a gap of a few milliseconds finds it about to park or just
+// parked, and a long gap finds it parked for good. In the first half every
+// rank starts a round at the same instant, which makes a round's duration a
+// measurement of what the park costs. In the second half each rank adds a
+// delay of its own, so one rank's window is live while its peers are still
+// parked.
+//
+// On the write transport the engine also parks while a generation is in
+// flight, on the block record its kernel stores next. The same rounds cover
+// that park: a window's and a stream collective's generations each wait for
+// the kernel twice, and in the second half a rank's kernel waits on peers
+// that have not started. The row length sets how many blocks a generation
+// has, and so how many records the engine parks on in turn.
+
+enum class QuietKind { kWindow, kEager, kStream };
+
+struct QuietRound {
+  QuietKind kind = QuietKind::kWindow;
+  double gap_us = 0;  // quiet time before the round, the same on every rank
+};
+
+struct QuietShared {
+  int world = 0;
+  std::vector<QuietRound> rounds;
+  int aligned_rounds = 0;  // the first rounds start on every rank at one instant
+  std::atomic<int> finished{0};  // rounds finished, summed over the ranks
+  std::vector<std::atomic<int64_t>> finish_ns;  // per rank: when its last round ended
+  std::atomic<bool> abort{false};
+  // Every rank stops before this round until `resume` is set, so that the
+  // scenario can read the buses while no collective is in flight (-1: no
+  // pause). `paused` counts the ranks that have arrived.
+  int pause_round = -1;
+  std::atomic<int> paused{0};
+  std::atomic<bool> resume{false};
+  explicit QuietShared(int w) : world(w), finish_ns(static_cast<size_t>(w)) {}
+};
+
+struct QuietRankBuffers {
+  cudaStream_t stream = nullptr;
+  uint16_t* dev_src = nullptr;
+  uint16_t* dev_dst = nullptr;
+  float* warm_buf = nullptr;
+};
+
+// One sample of the aligned half: the quiet time before a window and how
+// long the window took from arm to finish.
+struct QuietSample {
+  double gap_us = 0;
+  double window_us = 0;
+};
+
+int64_t quiet_now_ns() {
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
+std::vector<QuietRound> quiet_schedule(int rounds, uint64_t seed) {
+  std::mt19937_64 rng(seed);
+  std::vector<QuietRound> out(static_cast<size_t>(rounds));
+  for (QuietRound& round : out) {
+    const uint64_t kind = rng() % 10;
+    round.kind = kind < 6 ? QuietKind::kWindow : kind < 8 ? QuietKind::kEager : QuietKind::kStream;
+    const uint64_t gap_class = rng() % 100;
+    const double unit = static_cast<double>(rng() % 1000000) / 1e6;
+    if (gap_class < 30) round.gap_us = 0;                               // back to back
+    else if (gap_class < 45) round.gap_us = 300.0 * unit;               // still polling
+    else if (gap_class < 75) round.gap_us = 300.0 + 5700.0 * unit;      // about to park, or just parked
+    else if (gap_class < 97) round.gap_us = 10000.0 + 30000.0 * unit;   // parked
+    else round.gap_us = 100000.0 + 150000.0 * unit;                     // parked for long
+  }
+  return out;
+}
+
+// One rank's share of the quiet rounds. The device buffers come from the
+// scenario: an allocation in a rank's thread would wait on a peer's
+// spinning collective kernel.
+int quiet_rank_work(CollectiveBus& bus, QuietShared& shared, int my_rank, size_t elems,
+                    int gens_per_window, uint64_t seed, const QuietRankBuffers& buf,
+                    const std::vector<uint16_t>* want, std::vector<QuietSample>* samples) {
+  int failures = 0;
+  auto fail = [&](const std::string& why) {
+    DGPP_LOG_ERROR("rank {}: {}", my_rank, why);
+    ++failures;
+    shared.abort.store(true, std::memory_order_release);
+  };
+  std::vector<uint16_t> host_src;
+  fill_rank_bf16(&host_src, elems, my_rank);
+  if (cudaMemcpyAsync(buf.dev_src, host_src.data(), elems * 2, cudaMemcpyHostToDevice,
+                      buf.stream) != cudaSuccess ||
+      cudaMemsetAsync(buf.warm_buf, 0, 256 * 4, buf.stream) != cudaSuccess ||
+      cudaStreamSynchronize(buf.stream) != cudaSuccess) {
+    fail("quiet rounds H2D failed");
+    return failures;
+  }
+
+  // Record one window. From here on the engine parks when it is quiet.
+  std::string error;
+  cudaGraph_t graph = nullptr;
+  cudaGraphExec_t exec = nullptr;
+  if (!bus.graph_record_begin(&error)) {
+    fail("graph_record_begin rejected: " + error);
+  } else {
+    if (cudaStreamBeginCapture(buf.stream, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+      fail("stream capture begin failed");
+    } else {
+      for (int g = 0; g < gens_per_window; ++g) {
+        dgpp::net::launch_bus_warm_work(buf.stream, buf.warm_buf, 4000);
+        if (!bus.allreduce_record(buf.stream, buf.dev_src, buf.dev_dst, elems, &error)) {
+          fail("allreduce_record rejected: " + error);
+          break;
+        }
+      }
+      dgpp::net::launch_bus_warm_work(buf.stream, buf.warm_buf, 4000);
+      if (cudaStreamEndCapture(buf.stream, &graph) != cudaSuccess || graph == nullptr)
+        fail("stream capture end failed");
+    }
+    std::string end_error;
+    if (!bus.graph_record_end(&end_error) && failures == 0)
+      fail("graph_record_end rejected: " + end_error);
+  }
+  if (failures == 0 && cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0) != cudaSuccess)
+    fail("graph instantiate failed");
+
+  // This rank's own delays in the second half.
+  std::mt19937_64 own(seed * 0x9E3779B97F4A7C15ull + static_cast<uint64_t>(my_rank) + 1);
+  std::vector<uint16_t> got(elems, 0);
+  const int total = static_cast<int>(shared.rounds.size());
+  for (int r = 0; r < total && failures == 0; ++r) {
+    const QuietRound& round = shared.rounds[static_cast<size_t>(r)];
+    // The round starts gap_us after the last rank finished the round before.
+    while (shared.finished.load(std::memory_order_acquire) < r * shared.world) {
+      if (shared.abort.load(std::memory_order_acquire)) break;
+      dgpp::cpu_wait::spin_hint();
+    }
+    if (shared.abort.load(std::memory_order_acquire)) break;
+    if (r == shared.pause_round) {
+      shared.paused.fetch_add(1, std::memory_order_release);
+      while (!shared.resume.load(std::memory_order_acquire) && !shared.abort.load(std::memory_order_acquire))
+        std::this_thread::sleep_for(std::chrono::microseconds(200));
+      if (shared.abort.load(std::memory_order_acquire)) break;
+    }
+    int64_t start = 0;
+    for (const auto& f : shared.finish_ns) start = std::max(start, f.load(std::memory_order_relaxed));
+    if (start == 0) start = quiet_now_ns();
+    start += static_cast<int64_t>(round.gap_us * 1000.0) + 100000;  // 100 us for every rank to get here
+    if (r >= shared.aligned_rounds) start += static_cast<int64_t>(own() % 3000000);
+    // Sleep through most of a long gap, as an idle forward thread does, and
+    // poll the clock for the rest so the ranks start together.
+    const int64_t ahead = start - quiet_now_ns();
+    if (ahead > 2000000)
+      std::this_thread::sleep_for(std::chrono::nanoseconds(ahead - 1000000));
+    while (quiet_now_ns() < start) dgpp::cpu_wait::spin_hint();
+
+    const auto t0 = std::chrono::steady_clock::now();
+    if (round.kind == QuietKind::kWindow) {
+      if (!bus.graph_replay_arm(&error)) {
+        fail("round " + std::to_string(r) + ": arm rejected: " + error);
+        break;
+      }
+      if (cudaGraphLaunch(exec, buf.stream) != cudaSuccess ||
+          cudaStreamSynchronize(buf.stream) != cudaSuccess) {
+        fail("round " + std::to_string(r) + ": replay failed");
+        break;
+      }
+      if (!bus.graph_replay_finish(30000, &error)) {
+        fail("round " + std::to_string(r) + ": finish rejected: " + error);
+        bus.dump_graph_cells("quiet round finish");
+        break;
+      }
+    } else if (round.kind == QuietKind::kEager) {
+      const uint64_t id = bus.allreduce(buf.dev_src, buf.dev_dst, elems, &error);
+      if (id == 0) {
+        fail("round " + std::to_string(r) + ": eager collective rejected: " + error);
+        break;
+      }
+      const dgpp::net::BusAllReduceResult result = bus.wait_allreduce(id, 30000);
+      if (!result.ok) {
+        fail("round " + std::to_string(r) + ": eager collective failed: " + result.error);
+        break;
+      }
+    } else {
+      if (bus.allreduce_stream(buf.stream, buf.dev_src, buf.dev_dst, elems, &error) == 0) {
+        fail("round " + std::to_string(r) + ": stream collective rejected: " + error);
+        break;
+      }
+      if (!bus.allreduce_settle(30000, &error)) {
+        fail("round " + std::to_string(r) + ": settle failed: " + error);
+        break;
+      }
+      if (cudaStreamSynchronize(buf.stream) != cudaSuccess) {
+        fail("round " + std::to_string(r) + ": stream sync failed");
+        break;
+      }
+    }
+    const double us =
+        std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+    if (cudaMemcpyAsync(got.data(), buf.dev_dst, elems * 2, cudaMemcpyDeviceToHost, buf.stream) !=
+            cudaSuccess ||
+        cudaStreamSynchronize(buf.stream) != cudaSuccess) {
+      fail("round " + std::to_string(r) + ": D2H failed");
+      break;
+    }
+    if (std::memcmp(got.data(), want->data(), elems * 2) != 0) {
+      fail("round " + std::to_string(r) + " diverged from the canonical-chain oracle");
+      break;
+    }
+    if (round.kind == QuietKind::kWindow && r < shared.aligned_rounds)
+      samples->push_back({round.gap_us, us});
+    shared.finish_ns[static_cast<size_t>(my_rank)].store(quiet_now_ns(), std::memory_order_relaxed);
+    shared.finished.fetch_add(1, std::memory_order_release);
+  }
+  if (exec != nullptr) cudaGraphExecDestroy(exec);
+  if (graph != nullptr) cudaGraphDestroy(graph);
+  return failures;
+}
+
+// The shape of the quiet rounds' collectives. `decoy` puts rank 0's engine
+// on the fault injection of the flight park (it parks beside the records),
+// so its breaker turns the flight parks off somewhere in the schedule.
+struct QuietShape {
+  size_t elems = 4096;
+  int gens_per_window = 4;
+  bool decoy = false;
+};
+
+// `rounds` quiet rounds in one world, half aligned and half with each
+// rank's own delay. Returns the failures.
+int quiet_rounds_world(int world, uint16_t port, int rounds, uint64_t seed, const QuietShape& shape) {
+  const size_t elems = shape.elems;
+  const int gens_per_window = shape.gens_per_window;
+  // The suite's 4096-element rows fit the default slot. A longer row takes
+  // the row scenario's geometry.
+  const size_t lat_slot_bytes =
+      elems <= 4096 ? 8192 : std::max<size_t>(98304, (elems * 2 + 63) / 64 * 64);
+  std::vector<std::unique_ptr<CollectiveBus>> buses =
+      start_world(world, port, /*one_lane=*/false, /*rank0_pass_delay_us=*/0, lat_slot_bytes, shape.decoy);
+  if (buses.empty()) {
+    DGPP_LOG_ERROR("quiet rounds: world {} failed to start", world);
+    return 1;
+  }
+  std::vector<std::vector<uint16_t>> all_src(static_cast<size_t>(world));
+  for (int r = 0; r < world; ++r) fill_rank_bf16(&all_src[static_cast<size_t>(r)], elems, r);
+  std::vector<uint16_t> want(elems, 0);
+  for (size_t i = 0; i < elems; ++i) {
+    float acc = 0.0f;
+    for (int r = 0; r < world; ++r) acc += dgpp::net::bf16_to_f32(all_src[static_cast<size_t>(r)][i]);
+    want[i] = dgpp::net::bf16_from_f32_rne(acc);
+  }
+  int failures = 0;
+  std::vector<QuietRankBuffers> bufs(static_cast<size_t>(world));
+  for (QuietRankBuffers& b : bufs) {
+    if (cudaStreamCreateWithFlags(&b.stream, cudaStreamNonBlocking) != cudaSuccess ||
+        cudaMalloc(&b.dev_src, elems * 2) != cudaSuccess ||
+        cudaMalloc(&b.dev_dst, elems * 2) != cudaSuccess ||
+        cudaMalloc(&b.warm_buf, 256 * 4) != cudaSuccess) {
+      DGPP_LOG_ERROR("quiet rounds: device allocation failed");
+      ++failures;
+    }
+  }
+  if (failures == 0) {
+    QuietShared shared(world);
+    shared.rounds = quiet_schedule(rounds, seed);
+    shared.aligned_rounds = rounds / 2;
+    std::vector<int> rank_failures(static_cast<size_t>(world), 0);
+    std::vector<std::vector<QuietSample>> samples(static_cast<size_t>(world));
+    std::vector<std::thread> workers;
+    for (int r = 0; r < world; ++r)
+      workers.emplace_back([&, r] {
+        rank_failures[static_cast<size_t>(r)] = quiet_rank_work(
+            *buses[static_cast<size_t>(r)], shared, r, elems, gens_per_window, seed,
+            bufs[static_cast<size_t>(r)], &want, &samples[static_cast<size_t>(r)]);
+      });
+    for (auto& t : workers) t.join();
+    for (int r = 0; r < world; ++r) failures += rank_failures[static_cast<size_t>(r)];
+
+    // Every engine parked where the CPU parks, and none did elsewhere.
+    for (int r = 0; r < world; ++r) {
+      const uint64_t parks = buses[static_cast<size_t>(r)]->stats().engine_parks;
+      if (dgpp::cpu_wait::supported() ? parks == 0 : parks != 0) {
+        DGPP_LOG_ERROR("quiet rounds: rank {} counted {} engine parks on a CPU that {}", r, parks,
+                       dgpp::cpu_wait::supported() ? "parks" : "cannot park");
+        ++failures;
+      }
+    }
+    // Flight parks. On the write and flag transports, where the CPU parks, every
+    // engine parked while its generations walked and none turned the parks
+    // off. A rank on the decoy is the exception: it has to turn them off
+    // once enough of its kernel's stores have landed during its parks.
+    // Elsewhere no engine parks in a flight.
+    int walked_rounds = 0;
+    for (const QuietRound& round : shared.rounds) walked_rounds += round.kind != QuietKind::kEager ? 1 : 0;
+    const bool flight_parks = dgpp::cpu_wait::supported() && g_transport != BusLatencyTransport::kSend;
+    uint64_t store_parks = 0, late_wakes = 0, posts = 0, post_wakes = 0;
+    for (int r = 0; r < world; ++r) {
+      const dgpp::net::BusStats st = buses[static_cast<size_t>(r)]->stats();
+      const bool on_decoy = shape.decoy && r == 0;
+      if (!on_decoy) {
+        store_parks += st.engine_flight_store_parks;
+        late_wakes += st.engine_flight_late_wakes;
+        posts += st.engine_flight_posts;
+        post_wakes += st.engine_flight_post_wakes;
+      }
+      if (!flight_parks && st.engine_flight_parks != 0) {
+        DGPP_LOG_ERROR("quiet rounds: rank {} counted {} flight parks where no engine parks in a flight", r,
+                       st.engine_flight_parks);
+        ++failures;
+      }
+      if (flight_parks && walked_rounds >= 16 && st.engine_flight_parks == 0) {
+        DGPP_LOG_ERROR("quiet rounds: rank {} never parked in a flight over {} walked rounds", r, walked_rounds);
+        ++failures;
+      }
+      if (st.engine_flight_parks_off && !on_decoy) {
+        DGPP_LOG_ERROR("quiet rounds: rank {} turned its flight parks off ({} late wakes over {} store parks)",
+                       r, st.engine_flight_late_wakes, st.engine_flight_store_parks);
+        ++failures;
+      }
+      if (on_decoy && flight_parks && st.engine_flight_store_parks >= 2 * 4096 && !st.engine_flight_parks_off) {
+        DGPP_LOG_ERROR("quiet rounds: rank {} on the decoy kept its flight parks on ({} late wakes over {} "
+                       "store parks)", r, st.engine_flight_late_wakes, st.engine_flight_store_parks);
+        ++failures;
+      }
+    }
+    // What the aligned windows took, by the quiet time before them.
+    std::vector<double> polling, edge, parked;
+    for (const auto& rank_samples : samples)
+      for (const QuietSample& sample : rank_samples)
+        (sample.gap_us < 300.0 ? polling : sample.gap_us < 10000.0 ? edge : parked)
+            .push_back(sample.window_us);
+    DGPP_LOG_INFO(
+        "quiet rounds ({}, world {}, seed {}, {} elems, {} gens a window{}): {} rounds, {} failures; "
+        "window us p50/p99/max "
+        "after under 0.3 ms quiet {:.1f}/{:.1f}/{:.1f} (n={}), after 0.3-6 ms {:.1f}/{:.1f}/{:.1f} "
+        "(n={}), after 10 ms or more {:.1f}/{:.1f}/{:.1f} (n={}); engine parks on rank 0: {} quiet, "
+        "{} in flights; the world's kernels stored during {} flight parks, {} of them woke late; the first "
+        "pass after a park found the ready store of {} of {} generations",
+        transport_name(), world, seed, elems, gens_per_window, shape.decoy ? ", rank 0 on the decoy" : "",
+        rounds, failures, percentile(polling, 0.5),
+        percentile(polling, 0.99), percentile(polling, 1.0), polling.size(), percentile(edge, 0.5),
+        percentile(edge, 0.99), percentile(edge, 1.0), edge.size(), percentile(parked, 0.5),
+        percentile(parked, 0.99), percentile(parked, 1.0), parked.size(),
+        buses[0]->stats().engine_parks, buses[0]->stats().engine_flight_parks, store_parks, late_wakes,
+        post_wakes, posts);
+  }
+  for (auto& bus : buses) bus->quiesce();
+  for (auto& bus : buses) bus->stop();
+  for (QuietRankBuffers& b : bufs) {
+    if (b.dev_src) cudaFree(b.dev_src);
+    if (b.dev_dst) cudaFree(b.dev_dst);
+    if (b.warm_buf) cudaFree(b.warm_buf);
+    if (b.stream) cudaStreamDestroy(b.stream);
+  }
+  return failures;
+}
+
+// Both worlds under every latency transport.
+void scenario_quiet_rounds(int rounds, uint64_t seed, const QuietShape& shape = {}) {
+  const BusLatencyTransport before = g_transport;
+  int failures = 0;
+  for (const BusLatencyTransport transport :
+       {BusLatencyTransport::kSend, BusLatencyTransport::kWrite, BusLatencyTransport::kFlag}) {
+    g_transport = transport;
+    failures += quiet_rounds_world(2, 29861, rounds, seed, shape);
+    failures += quiet_rounds_world(4, 29862, rounds, seed + 1, shape);
+  }
+  g_transport = before;
+  CHECK(failures == 0, "quiet rounds had " + std::to_string(failures) + " failures");
+  DGPP_LOG_INFO("scenario quiet_rounds: {} rounds a world, {} failures", rounds, failures);
+}
+
+// ---- the flight park's breaker ---------------------------------------------
+//
+// While a write-transport generation is in flight the engine parks on the
+// block record its kernel stores next, and that store ends the park
+// (collective_bus.cpp, engine_loop). That a GPU store ends a host park is a
+// property of the platform. On one that lost it, every such park would run
+// to its bound and every collective would wait for it. Rank 0 runs as that
+// platform here: its engine parks on a word nothing writes. Its breaker has
+// to turn the flight parks off, every window has to stay exact before and
+// after, the engine must not park in a flight again, and rank 1, which
+// parks on the records, has to keep its parks.
+void scenario_flight_park_breaker() {
+  if (!dgpp::cpu_wait::supported()) {
+    DGPP_LOG_INFO("scenario flight_park_breaker: skipped (this CPU cannot park)");
+    return;
+  }
+  constexpr int world = 2;
+  const size_t elems = 4096;
+  const int gens_per_window = 16;
+  const int windows = 800;
+  const BusLatencyTransport before = g_transport;
+  g_transport = BusLatencyTransport::kWrite;
+  std::vector<std::unique_ptr<CollectiveBus>> buses =
+      start_world(world, 29863, /*one_lane=*/false, /*rank0_pass_delay_us=*/0, 8192,
+                  /*rank0_flight_park_decoy=*/true);
+  g_transport = before;
+  if (buses.empty()) {
+    CHECK(false, "flight park breaker: the world failed to start");
+    return;
+  }
+  std::vector<std::vector<uint16_t>> all_src(static_cast<size_t>(world));
+  for (int r = 0; r < world; ++r) fill_rank_bf16(&all_src[static_cast<size_t>(r)], elems, r);
+  std::vector<uint16_t> want(elems, 0);
+  for (size_t i = 0; i < elems; ++i) {
+    float acc = 0.0f;
+    for (int r = 0; r < world; ++r) acc += dgpp::net::bf16_to_f32(all_src[static_cast<size_t>(r)][i]);
+    want[i] = dgpp::net::bf16_from_f32_rne(acc);
+  }
+  int failures = 0;
+  std::vector<QuietRankBuffers> bufs(static_cast<size_t>(world));
+  for (QuietRankBuffers& b : bufs) {
+    if (cudaStreamCreateWithFlags(&b.stream, cudaStreamNonBlocking) != cudaSuccess ||
+        cudaMalloc(&b.dev_src, elems * 2) != cudaSuccess ||
+        cudaMalloc(&b.dev_dst, elems * 2) != cudaSuccess ||
+        cudaMalloc(&b.warm_buf, 256 * 4) != cudaSuccess) {
+      DGPP_LOG_ERROR("flight park breaker: device allocation failed");
+      ++failures;
+    }
+  }
+  if (failures == 0) {
+    // Windows only, back to back, every rank starting a window together.
+    // The ranks pause once, late in the run, with no collective in flight.
+    // By then rank 0's kernel has stored during several times the parks its
+    // breaker judges at a time: its start stamp and its `done` store of
+    // every generation land during a park.
+    const int pause_round = windows - 100;
+    QuietShared shared(world);
+    shared.rounds.assign(static_cast<size_t>(windows), QuietRound{QuietKind::kWindow, 0.0});
+    shared.aligned_rounds = windows;
+    shared.pause_round = pause_round;
+    std::vector<int> rank_failures(static_cast<size_t>(world), 0);
+    std::vector<std::vector<QuietSample>> samples(static_cast<size_t>(world));
+    std::vector<std::thread> workers;
+    for (int r = 0; r < world; ++r)
+      workers.emplace_back([&, r] {
+        rank_failures[static_cast<size_t>(r)] = quiet_rank_work(
+            *buses[static_cast<size_t>(r)], shared, r, elems, gens_per_window, /*seed=*/1,
+            bufs[static_cast<size_t>(r)], &want, &samples[static_cast<size_t>(r)]);
+      });
+    while (shared.paused.load(std::memory_order_acquire) < world &&
+           !shared.abort.load(std::memory_order_acquire))
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    const dgpp::net::BusStats decoy_at_pause = buses[0]->stats();
+    const dgpp::net::BusStats peer_at_pause = buses[1]->stats();
+    shared.resume.store(true, std::memory_order_release);
+    for (auto& t : workers) t.join();
+    for (int r = 0; r < world; ++r) failures += rank_failures[static_cast<size_t>(r)];
+    const dgpp::net::BusStats decoy = buses[0]->stats();
+    const dgpp::net::BusStats peer = buses[1]->stats();
+    CHECK(failures == 0, "flight park breaker: " + std::to_string(failures) + " window failures");
+    CHECK(decoy_at_pause.engine_flight_parks_off,
+          "flight park breaker: rank 0 on the decoy kept its flight parks on over " +
+              std::to_string(pause_round) + " windows (" +
+              std::to_string(decoy_at_pause.engine_flight_late_wakes) + " late wakes over " +
+              std::to_string(decoy_at_pause.engine_flight_store_parks) + " store parks)");
+    CHECK(decoy.engine_flight_parks == decoy_at_pause.engine_flight_parks,
+          "flight park breaker: rank 0 parked in a flight after its breaker tripped (" +
+              std::to_string(decoy_at_pause.engine_flight_parks) + " parks at the pause, " +
+              std::to_string(decoy.engine_flight_parks) + " at the end)");
+    CHECK(!peer.engine_flight_parks_off && peer.engine_flight_parks > peer_at_pause.engine_flight_parks &&
+              peer_at_pause.engine_flight_parks != 0,
+          "flight park breaker: rank 1 parks on the records and should have kept parking (" +
+              std::to_string(peer_at_pause.engine_flight_parks) + " parks at the pause, " +
+              std::to_string(peer.engine_flight_parks) + " at the end, " +
+              std::to_string(peer.engine_flight_late_wakes) + " late wakes over " +
+              std::to_string(peer.engine_flight_store_parks) + " store parks)");
+    DGPP_LOG_INFO(
+        "scenario flight_park_breaker: {} windows of {} generations, {} failures; rank 0 (decoy) turned its "
+        "flight parks off after {} parks ({} late wakes over {} store parks) and walked the last {} windows "
+        "without one; rank 1 parked {} times ({} late wakes over {} store parks; the first pass after a park "
+        "found the ready store of {} of {} generations)",
+        windows, gens_per_window, failures, decoy.engine_flight_parks, decoy.engine_flight_late_wakes,
+        decoy.engine_flight_store_parks, windows - pause_round, peer.engine_flight_parks,
+        peer.engine_flight_late_wakes, peer.engine_flight_store_parks, peer.engine_flight_post_wakes,
+        peer.engine_flight_posts);
+  } else {
+    CHECK(false, "flight park breaker: setup failed");
+  }
+  for (auto& bus : buses) bus->quiesce();
+  for (auto& bus : buses) bus->stop();
+  for (QuietRankBuffers& b : bufs) {
+    if (b.dev_src) cudaFree(b.dev_src);
+    if (b.dev_dst) cudaFree(b.dev_dst);
+    if (b.warm_buf) cudaFree(b.warm_buf);
+    if (b.stream) cudaStreamDestroy(b.stream);
+  }
+}
+
 void scenario_idle_gap_collective() {
   // The real-mesh shape, found by the M5 exit-gate fabric run:
   // buses sit IDLE for seconds while a host loads weights (a cold peer's
@@ -2219,6 +2919,39 @@ int main(int argc, char** argv) {
     return 2;
   }
 
+  // bus_test --quiet-rounds N [--seed S] [--elems E] [--gens G] [--decoy]:
+  // the quiet rounds alone, N a world, for long runs over many schedules
+  // and shapes. E is the row length (it sets the blocks a generation has),
+  // G the generations of a window, and --decoy puts rank 0's engine on the
+  // flight park's fault injection.
+  if (argc > 1 && std::string(argv[1]) == "--quiet-rounds") {
+    try {
+      const char* usage = "use --quiet-rounds N [--seed S] [--elems E] [--gens G] [--decoy]";
+      if (argc < 3) throw std::invalid_argument(usage);
+      const int rounds = std::stoi(argv[2]);
+      uint64_t seed = 1;
+      QuietShape shape;
+      for (int i = 3; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (arg == "--decoy") { shape.decoy = true; continue; }
+        if (i + 1 >= argc) throw std::invalid_argument(usage);
+        const std::string value = argv[++i];
+        if (arg == "--seed") seed = std::stoull(value);
+        else if (arg == "--elems") shape.elems = std::stoull(value);
+        else if (arg == "--gens") shape.gens_per_window = std::stoi(value);
+        else throw std::invalid_argument(usage);
+      }
+      if (rounds < 2) throw std::invalid_argument("at least two rounds");
+      if (shape.elems < 1 || shape.elems > 768000) throw std::invalid_argument("--elems from 1 to 768000");
+      if (shape.gens_per_window < 1 || shape.gens_per_window > 64)
+        throw std::invalid_argument("--gens from 1 to 64");
+      scenario_quiet_rounds(rounds, seed, shape);
+      return g_failures == 0 ? 0 : 1;
+    } catch (const std::exception& e) {
+      DGPP_LOG_ERROR("quiet rounds: {}", e.what());
+      return 2;
+    }
+  }
   if (argc > 1) {
     int rank = -1, world = 0, port = 29924;
     std::string peer;
@@ -2253,13 +2986,26 @@ int main(int argc, char** argv) {
   scenario_graph_snapshot_hash();
   if (const char* f = std::getenv("DGPP_TEST_FILTER"); f && std::string(f) == "graph_snapshot_hash")
     return g_failures == 0 ? 0 : 1;
-  // DGPP_TEST_FILTER=write: the one-sided transport's graph, row and
-  // stream scenarios alone.
-  if (const char* f = std::getenv("DGPP_TEST_FILTER"); f && std::string(f) == "write") {
-    g_transport = BusLatencyTransport::kWrite;
+  // DGPP_TEST_FILTER=write or flag: that one-sided transport's graph, row
+  // and stream scenarios alone.
+  if (const char* f = std::getenv("DGPP_TEST_FILTER");
+      f && (std::string(f) == "write" || std::string(f) == "flag")) {
+    g_transport = std::string(f) == "write" ? BusLatencyTransport::kWrite : BusLatencyTransport::kFlag;
     scenario_allreduce_graph();
     scenario_allreduce_graph_rows();
     scenario_allreduce_stream();
+    return g_failures == 0 ? 0 : 1;
+  }
+  if (const char* f = std::getenv("DGPP_TEST_FILTER"); f && std::string(f) == "reduce_scatter") {
+    scenario_reduce_scatter_bulk();
+    return g_failures == 0 ? 0 : 1;
+  }
+  if (const char* f = std::getenv("DGPP_TEST_FILTER"); f && std::string(f) == "quiet_rounds") {
+    scenario_quiet_rounds(200, 1);
+    return g_failures == 0 ? 0 : 1;
+  }
+  if (const char* f = std::getenv("DGPP_TEST_FILTER"); f && std::string(f) == "flight_park_breaker") {
+    scenario_flight_park_breaker();
     return g_failures == 0 ? 0 : 1;
   }
   if (const char* f = std::getenv("DGPP_TEST_FILTER");
@@ -2291,14 +3037,19 @@ int main(int argc, char** argv) {
   scenario_allreduce_done_before_posted();
   scenario_allreduce_staged();
   scenario_allreduce_bulk();
+  scenario_reduce_scatter_bulk();
   scenario_allreduce_graph();
   scenario_allreduce_graph_rows();
   scenario_allreduce_stream();
-  g_transport = BusLatencyTransport::kWrite;
-  scenario_allreduce_graph();
-  scenario_allreduce_graph_rows();
-  scenario_allreduce_stream();
+  for (const BusLatencyTransport transport : {BusLatencyTransport::kWrite, BusLatencyTransport::kFlag}) {
+    g_transport = transport;
+    scenario_allreduce_graph();
+    scenario_allreduce_graph_rows();
+    scenario_allreduce_stream();
+  }
   g_transport = BusLatencyTransport::kSend;
+  scenario_quiet_rounds(200, 1);
+  scenario_flight_park_breaker();
   scenario_idle_gap_collective();
   scenario_geometry_mismatch();
   scenario_stop_releases_waiters();
