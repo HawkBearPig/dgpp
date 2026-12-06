@@ -10,6 +10,7 @@ inline std::string numerical_environment() {
   // intentionally rank-local; every other DGPP override joins the identity.
   const std::set<std::string> local = {"DGPP_ROCE_DEVICES",
                                        "DGPP_ROCE_GID_INDICES",
+                                       "DGPP_ROCE_PEER_DEVICES",
                                        "DGPP_RESIDENT_CACHE_DIR",
                                        "DGPP_RESIDENT_CACHE_VERIFY",
                                        "DGPP_LOG_LEVEL",

@@ -90,6 +90,7 @@ of the parallel network paths used between nodes.
 | `DGPP_JOURNAL_PORT` | Rank 0's TCP port for sending ordered work to peers. It must differ from the fabric and API ports. Keep both internal ports private to the cluster. | 29971 |
 | `DGPP_ROCE_DEVICES` | One or two local RDMA device names, in lane order. These are device names reported by `discover_roce.py`, not Linux network interface names. Match lane count and subnet order across nodes so they can communicate. | Discover active Ethernet RDMA devices |
 | `DGPP_ROCE_GID_INDICES` | One RoCE-v2 network-address index per explicitly selected RDMA device, in the same order. Set these when a device has multiple networks and automatic selection chooses the wrong one; discover values separately on each host. | Automatic RoCE-v2 selection |
+| `DGPP_ROCE_PEER_DEVICES` | For nodes cabled to each other without a switch. Per-node only, inside `DGPP_NODE_OVERRIDES`: space-separated `NODE=DEVICE[@GID]` entries, each saying which RDMA device, and optionally which RoCE-v2 GID index on it, leads to one other node of `DGPP_NODES`. Nodes that are not listed use the lane device. One lane only. See [without a switch](networking.md#without-a-switch). | Every peer through the lane device |
 | `DGPP_NODE_OVERRIDES` | JSON map of per-node settings, keyed by the exact names in `DGPP_NODES`. Use it when peers need different device names or cache directories. See [.env.example](../.env.example) and [per-node settings](networking.md#per-node-differences). | None |
 
 ### Directories and caches
@@ -740,7 +741,8 @@ one worker batch at a time. MiMo and GLM-4 keep their existing per-layer
 packing during graph preparation.
 
 The native binary accepts these keys in `node_env`: `DGPP_ROCE_DEVICES`,
-`DGPP_ROCE_GID_INDICES`, `HF_HUB_CACHE`, `DGPP_RESIDENT_CACHE_DIR`,
+`DGPP_ROCE_GID_INDICES`, `DGPP_ROCE_PEER_DEVICES` (as `RANK=DEVICE[@GID]`: the
+launcher writes each peer's rank in place of its node name), `HF_HUB_CACHE`, `DGPP_RESIDENT_CACHE_DIR`,
 `DGPP_LOG_LEVEL`, `DGPP_MLOCK`, `DGPP_BUS_TIMELINE`, `DGPP_BUS_TIMELINE_DUMP` (a directory: every rank appends its collectives' stamps to `bus_gens_rank<r>.tsv` there, the cross-rank alignment's input), `DGPP_DSV41_DENSE_GEMV`,
 `DGPP_DENSE_GEMV_ROWS` and `DGPP_DSV41_EAGER_FOLD`. `DGPP_NO_SWAP` is used
 only by the launcher and is not written into the resolved file.

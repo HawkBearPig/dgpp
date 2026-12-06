@@ -243,7 +243,8 @@ struct CollectiveBus::Impl {
 
   BusOptions opt;
   BusSlabLayout layout{};
-  std::vector<std::unique_ptr<VerbsDevice>> devices;  // deduped by name
+  std::vector<std::unique_ptr<VerbsDevice>> devices;  // the lane devices, then any per-peer ones
+  std::unordered_map<int, VerbsDevice*> peer_device;  // peer rank -> its own device, if it has one
   std::vector<int> peer_ranks;                       // ascending
   std::vector<std::vector<LaneState>> peers;         // [peer][lane]
 
@@ -3731,6 +3732,19 @@ bool CollectiveBus::start(std::string* error) {
     *error = "1..2 lane devices required";
     return false;
   }
+  std::vector<PeerDevice> peer_devices;
+  try {
+    peer_devices = parse_peer_devices(opt.peer_devices);
+  } catch (const std::invalid_argument& invalid) {
+    *error = invalid.what();
+    return false;
+  }
+  if (const std::string invalid =
+          peer_devices_error(peer_devices, opt.world_size, opt.my_rank, opt.lane_devices.size());
+      !invalid.empty()) {
+    *error = invalid;
+    return false;
+  }
   if (opt.my_rank != 0 && opt.rendezvous_host.empty()) {
     *error = "rendezvous_host is required for non-zero ranks";
     return false;
@@ -3780,6 +3794,30 @@ bool CollectiveBus::start(std::string* error) {
       return false;
     }
     impl.devices.push_back(std::move(device));
+  }
+
+  // Nodes cabled without a switch: open the device each listed peer is
+  // reached through. These go into the same list as the lane devices, so the
+  // staging buffer below is registered on them too. A device that is already
+  // open with the same GID is used as it is, not opened twice.
+  for (const PeerDevice& peer : peer_devices) {
+    std::string open_error;
+    auto device = std::make_unique<VerbsDevice>(peer.device, &open_error, peer.gid_index);
+    if (!device->ok()) {
+      *error =
+          "bus device open failed for peer rank " + std::to_string(peer.rank) + ": " + open_error;
+      return false;
+    }
+    VerbsDevice* chosen = nullptr;
+    for (auto& d : impl.devices)
+      if (d->name() == device->name() && d->gid_index() == device->gid_index()) chosen = d.get();
+    if (!chosen) {
+      chosen = device.get();
+      impl.devices.push_back(std::move(device));
+    }
+    impl.peer_device[peer.rank] = chosen;
+    DGPP_LOG_INFO("bus: rank {} reaches rank {} through {} (GID index {})", opt.my_rank, peer.rank,
+                  chosen->name(), chosen->gid_index());
   }
 
   impl.peer_ranks.clear();
@@ -3851,8 +3889,13 @@ bool CollectiveBus::start(std::string* error) {
     for (size_t l = 0; l < opt.lane_devices.size(); ++l) {
       Impl::LaneState& state = impl.peers[p][l];
       VerbsDevice* dev = nullptr;
+      // The lane's device, unless this peer has one of its own. The lane
+      // devices were opened first, so the first name match is the lane's (a
+      // per-peer device can carry the same name with another GID).
       for (auto& d : impl.devices)
-        if (d->name() == opt.lane_devices[l]) dev = d.get();
+        if (!dev && d->name() == opt.lane_devices[l]) dev = d.get();
+      if (const auto own = impl.peer_device.find(impl.peer_ranks[p]); own != impl.peer_device.end())
+        dev = own->second;
       std::string lane_error;
       state.lane = std::make_unique<RcLane>(*dev, impl.layout, opt.qp_depth,
                                             &lane_error);
@@ -3862,8 +3905,8 @@ bool CollectiveBus::start(std::string* error) {
                  std::to_string(l) + "): " + lane_error;
         return false;
       }
-      // The staging MR registered on this lane's device (devices are
-      // deduped by name; stage_mrs follows the same order).
+      // The staging MR registered on this lane's device (stage_mrs is in
+      // the same order as devices).
       for (size_t di = 0; di < impl.devices.size(); ++di)
         if (impl.devices[di].get() == dev)
           state.stage_lkey = impl.stage_mrs[di]->lkey;

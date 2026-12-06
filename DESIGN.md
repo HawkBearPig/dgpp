@@ -478,7 +478,10 @@ receive buffers. Each (peer, lane) has one pinned, remotely-writable slab
 registered as a single MR, holding send slots, completion cells, receive
 slots, doorbell and ack cells, credit staging, and a control cell. Bulk
 chunks are striped round-robin across the lanes; small messages use the
-lower-latency lane.
+lower-latency lane. Nodes cabled to each other without a switch cannot
+reach every peer through one device, so a single-lane world can name the
+device for a peer (`DGPP_ROCE_PEER_DEVICES`), and that peer's queue pairs
+are created there instead of on the lane's device.
 
 Receive protocol for slot `S`:
 

@@ -94,6 +94,71 @@ Read-only starting points are `rdma link`, `ip -br address`, `ip link`, and
 Only run the fabric probes on an idle test allocation;
 they open QPs, use GPU memory and generate traffic.
 
+## Without a switch
+
+A DGX Spark has two QSFP ports, so Sparks can be cabled straight to each
+other: four in a chain take three cables and no switch. Two nodes joined by
+one cable need nothing on this page, because one device reaches the only
+peer. From three nodes up, a node has a different neighbour on each port, and
+no single device reaches all of its peers. `DGPP_ROCE_PEER_DEVICES` tells
+such a node which device leads to which peer.
+
+Set it per node, inside `DGPP_NODE_OVERRIDES`. Each entry is
+`NODE=DEVICE[@GID]`: the other node as `DGPP_NODES` names it, the local
+verbs device that leads to it and, if you need to pin it, the RoCE-v2 GID
+index on that device. Peers that are not listed use the lane device. Only
+one lane is supported.
+
+Four nodes cabled as a chain `a - b - c - d`, each node's second port to the
+next node's first. The end nodes have one cable and need no entry. Each
+middle node takes the port that leads to two of its peers as its lane device
+and names the other port for the third:
+
+```dotenv
+DGPP_NODES="a b c d"
+DGPP_NODE_OVERRIDES='{"a":{"DGPP_ROCE_DEVICES":"rocep1s0f1"},"b":{"DGPP_ROCE_DEVICES":"rocep1s0f1","DGPP_ROCE_PEER_DEVICES":"a=rocep1s0f0"},"c":{"DGPP_ROCE_DEVICES":"rocep1s0f0","DGPP_ROCE_PEER_DEVICES":"d=rocep1s0f1"},"d":{"DGPP_ROCE_DEVICES":"rocep1s0f0"}}'
+```
+
+The launcher turns the node names into ranks and leaves out entries for
+nodes that are not in the deployment, so one `.env` serves deployments of
+different sizes. `scripts/dgpp-cluster doctor --config "$CONFIG"` checks
+these devices the way it checks lane devices, and each rank logs the device
+it uses for a listed peer when the bus starts.
+
+The setting only chooses devices. The cabling still has to get a RoCE frame
+from one end of the chain to the other, through the nodes in between, and IP
+routing does not do that: a card with RoCE enabled takes a RoCE frame
+addressed to its own MAC as its own traffic and drops it. A ConnectX-7 can
+forward between its two ports in hardware instead, which keeps every pair of
+nodes on hardware RDMA. On DGX Sparks:
+
+- Give the cable ports addresses in one subnet, with a host route and a
+  permanent neighbour entry for each peer, so that a frame for a node further
+  along the chain carries that node's own MAC address.
+- On each middle node, forward those frames through the second PCIe function
+  of the ports. Disable RoCE on it (`devlink dev param set pci/0002:01:00.0
+  name enable_roce value false cmode driverinit`, then `devlink dev reload`),
+  register the far nodes' MAC addresses on it (`bridge fdb add MAC dev
+  enP2p1s0f0np0 self permanent`) and redirect them to the other port with an
+  offloaded rule (`tc filter add dev enP2p1s0f0np0 ingress protocol all flower
+  skip_sw dst_mac MAC action mirred egress redirect dev enP2p1s0f1np1`). The
+  card then forwards them without the kernel seeing them. The first function
+  keeps RoCE for the node's own queue pairs, which is why the second function
+  cannot also be a lane.
+- Raise the second function's `hairpin_queue_size` to 8192 and
+  `hairpin_num_queues` to 16 (both `devlink` parameters), so that bursts from
+  several senders queue in the card instead of being dropped.
+
+Measured on four Sparks cabled this way (2026-12-06): a 4 KiB
+`ibv_rc_pingpong` round trip takes 5.7 µs between neighbours, 8.2 µs across
+one middle node and 10.6 µs across two, and `ib_send_bw` carries 109 Gb/s on
+every route.
+
+A chain of four is the layout this has run on. Three Sparks cabled in a
+triangle have a cable for every pair and need the setting but no forwarding.
+A ring of four needs the same forwarding as the chain, on every node, for
+the one peer that is not a neighbour. Neither has been run.
+
 ## Per-node differences
 
 Shared defaults and overrides live in `.env`, not each deployment JSON:
@@ -106,7 +171,7 @@ DGPP_NODE_OVERRIDES='{"192.0.2.12":{"DGPP_ROCE_DEVICES":"rocep1s0f0 roceP2p1s0f0
 ```
 
 Override keys must match a host in `DGPP_NODES` exactly. Accepted settings
-include RoCE devices, GID indices, HF hub cache, resident cache directory,
+include RoCE devices, GID indices, peer devices, HF hub cache, resident cache directory,
 `DGPP_LOG_LEVEL` and `DGPP_MLOCK` (the L2 weight prefetcher's knobs are the
 engine's `l2_prefetch*` keys since 2026-10-05, not node settings). `~/`
 expands on the destination host; `$VARIABLE` substitution

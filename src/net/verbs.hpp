@@ -39,8 +39,9 @@ inline constexpr int kQpMaxRdAtomic = 1;
 class VerbsDevice {
  public:
   // `name_hint` matches by exact name or substring; empty takes the first
-  // device with an ACTIVE non-InfiniBand port.
-  VerbsDevice(const std::string& name_hint, std::string* error);
+  // device with an ACTIVE non-InfiniBand port. Pass `gid_index` to use that
+  // GID; -1 takes the configured one, or picks one automatically.
+  VerbsDevice(const std::string& name_hint, std::string* error, int gid_index = -1);
   ~VerbsDevice();
 
   VerbsDevice(const VerbsDevice&) = delete;

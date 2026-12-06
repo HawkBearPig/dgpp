@@ -50,6 +50,10 @@ struct BusOptions {
   // Lane devices in lane order; configured locally or discovered from sysfs.
   // Lane counts and order must match on every rank.
   std::vector<std::string> lane_devices = configured_lane_devices();
+  // Without a switch, one device may not reach every peer. This says which
+  // device to use for the peers that need another one, as
+  // "RANK=DEVICE[@GID] ..." (PeerDevice in site_options.hpp). One lane only.
+  std::string peer_devices = configured_peer_devices();
 
   // Rendezvous: rank 0 listens on `rendezvous_port`; every other rank
   // connects to `rendezvous_host:rendezvous_port` (roster precedent: the

@@ -136,6 +136,41 @@ class PortabilityTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 site_env.node_environments({**values, "DGPP_NODE_OVERRIDES": json.dumps(override)})
 
+    def test_peer_device_overrides(self):
+        values = {**self.values, "DGPP_NODES": "head left right far",
+                  "DGPP_ROCE_DEVICES": "nic1", "DGPP_ROCE_GID_INDICES": "5"}
+        def environments(overrides, nodes=None, **site):
+            return site_env.node_environments({**values, **site, "DGPP_NODE_OVERRIDES": json.dumps(overrides)}, nodes)
+        overrides = {"head": {"DGPP_ROCE_PEER_DEVICES": "far=nic0@5"},
+                     "left": {"DGPP_ROCE_PEER_DEVICES": "right=nic0 far=nic2@3"}}
+        # Node names become ranks. A three-node deployment drops the entries for the fourth node.
+        self.assertEqual([env.get("DGPP_ROCE_PEER_DEVICES") for env in environments(overrides)],
+                         ["3=nic0@5", "2=nic0 3=nic2@3", None, None])
+        self.assertEqual([env.get("DGPP_ROCE_PEER_DEVICES") for env in environments(overrides, ["head", "left", "right"])],
+                         [None, "2=nic0", None])
+        for peers in ("left=nic0", "outsider=nic0", "right", "right=", "right=nic0@", "right=nic0@256",
+                      "right=nic0 right=nic2"):
+            with self.subTest(peers=peers), self.assertRaisesRegex(ValueError, "DGPP_ROCE_PEER_DEVICES for left"):
+                environments({"left": {"DGPP_ROCE_PEER_DEVICES": peers}})
+        with self.assertRaisesRegex(ValueError, "exactly one device"):
+            environments(overrides, DGPP_ROCE_DEVICES="nic1 nic3", DGPP_ROCE_GID_INDICES="5 5")
+
+    def test_roce_device_check(self):
+        port = self.root / "nic0/ports/1"
+        (port / "gid_attrs/types").mkdir(parents=True)
+        (port / "gids").mkdir()
+        (port / "state").write_text("4: ACTIVE")
+        (port / "link_layer").write_text("Ethernet")
+        for index, gid in enumerate(("fe80:0000:0000:0000:4ebb:47ff:fe00:0001", "0000:0000:0000:0000:0000:ffff:c000:0201")):
+            (port / "gid_attrs/types" / str(index)).write_text("RoCE v2")
+            (port / "gids" / str(index)).write_text(gid)
+        self.assertEqual(cluster_doctor.roce_device_check("nic0", None, "note", self.root),
+                         ("ok", "port 1, routable v2 GIDs: [('1', '0000:0000:0000:0000:0000:ffff:c000:0201')]; note"))
+        self.assertEqual(cluster_doctor.roce_device_check("nic0", "1", "note", self.root)[0], "ok")
+        self.assertEqual(cluster_doctor.roce_device_check("nic0", "0", "note", self.root)[0], "fail")
+        self.assertEqual(cluster_doctor.roce_device_check("nic9", None, "note", self.root),
+                         ("fail", "device port 1 is not active Ethernet"))
+
     def test_paths_are_namespaced(self):
         a = site_env.run_paths(self.config, self.values)
         b = site_env.run_paths(self.root / "other.json", self.values)

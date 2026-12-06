@@ -28,7 +28,7 @@ SITE_KEYS = (
     # ranks' walks differ.
     "DGPP_BUS_TIMELINE", "DGPP_BUS_TIMELINE_DUMP", "DGPP_DSV41_DENSE_GEMV", "DGPP_DENSE_GEMV_ROWS", "DGPP_DSV41_EAGER_FOLD",
 )
-NODE_KEYS = ("DGPP_ROCE_DEVICES", "DGPP_ROCE_GID_INDICES", "HF_HUB_CACHE", "DGPP_RESIDENT_CACHE_DIR",
+NODE_KEYS = ("DGPP_ROCE_DEVICES", "DGPP_ROCE_GID_INDICES", "DGPP_ROCE_PEER_DEVICES", "HF_HUB_CACHE", "DGPP_RESIDENT_CACHE_DIR",
     "DGPP_RESIDENT_CACHE_VERIFY",
     "DGPP_LOG_LEVEL", "DGPP_MLOCK", "DGPP_NO_SWAP",
     # The engine's L2 weight-prefetch knobs (src/kernels/l2_prefetch.hpp): an A/B runs
@@ -286,6 +286,26 @@ def node_environments(values, nodes=None):
         gids = env.get("DGPP_ROCE_GID_INDICES", "").split()
         if gids and (len(gids) != len(devices) or any(not g.isdigit() or int(g) > 255 for g in gids)):
             raise ValueError(f"RoCE GID indices for {host} must match the device count and be in [0, 255]")
+        # Nodes cabled without a switch: which device leads to which node.
+        # People write node names here, as in DGPP_NODES; the binary wants
+        # ranks (src/net/site_options.hpp), so translate. Entries for nodes
+        # that are not in this deployment are dropped, so one .env also works
+        # for a smaller deployment. One lane only.
+        peers = []
+        for entry in env.pop("DGPP_ROCE_PEER_DEVICES", "").split():
+            peer, _, device = entry.partition("=")
+            device, _, gid = device.partition("@")
+            if (peer not in site_nodes(values) or peer == host or peer in (seen for seen, _ in peers)
+                    or not re.fullmatch(r"[A-Za-z0-9_.:-]+", device)
+                    or ("@" in entry and (not gid.isdigit() or int(gid) > 255))):
+                raise ValueError(f"DGPP_ROCE_PEER_DEVICES for {host} must be NODE=DEVICE[@GID] entries, one per "
+                                 f"other node in DGPP_NODES, with GID indices in [0, 255]; got '{entry}'")
+            peers.append((peer, entry.partition("=")[2]))
+        peers = [f"{nodes.index(peer)}={device}" for peer, device in peers if peer in nodes]
+        if peers:
+            if len(devices) != 1:
+                raise ValueError(f"DGPP_ROCE_PEER_DEVICES for {host} needs exactly one device in DGPP_ROCE_DEVICES")
+            env["DGPP_ROCE_PEER_DEVICES"] = " ".join(peers)
         for key in ("HF_HUB_CACHE", "DGPP_RESIDENT_CACHE_DIR"):
             if env.get(key) and not env[key].startswith(("/", "~/")):
                 raise ValueError(f"{key} for {host} must be an absolute or ~/ path")
