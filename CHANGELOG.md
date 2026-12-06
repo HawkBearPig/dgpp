@@ -41,7 +41,9 @@ project procedures and design guidance live in `docs/`.
 
   A turn that opens on a cached reply keeps the reply's rows as decoding
   wrote them, where a turn that reads the reply again computes them as
-  prefill rows. Under the fp8 key/value cache the two differ: over 25
+  prefill rows. Decoding and prefill run different attention kernels,
+  which add the same terms in a different order, so the two differ in
+  their last bits and the difference grows through the layers. Over 25
   such turns the first token's top logprob moved by 0.10 at the median
   and 0.40 at most against the same prompt computed cold, and a greedy
   reply forked within eight tokens on 7 of them. A turn that reads the

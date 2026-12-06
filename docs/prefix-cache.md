@@ -124,11 +124,11 @@ cut, because its last token is never fed. Such an answer is read again.
 
 A turn that opens on a cached answer keeps the answer's rows as decoding
 wrote them. A turn that reads the answer again computes them as prefill
-rows, and a prefill chunk reads its own rows before they are stored. With
-an fp8 key/value cache the two are close and not equal: on Amazon Ergo the
-first token's top logprob moves by about 0.1, and a greedy reply can take
-another branch at a near tie. A request that must equal the same prompt
-computed cold sends `"prefix_cache": false`.
+rows. Decoding and prefill run different attention kernels, which add the
+same terms in a different order, so the two sets of rows are close and not
+equal. On Amazon Ergo the first token's top logprob moves by about 0.1, and
+a greedy reply can take another branch at a near tie. A request that must
+equal the same prompt computed cold sends `"prefix_cache": false`.
 
 ## Tool calls in the history
 
