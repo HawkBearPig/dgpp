@@ -3,7 +3,7 @@
 The history by milestone. `PLAN.md` has the milestones' exit gates;
 project procedures and design guidance live in `docs/`.
 
-## Unreleased
+## v0.3.4 — 2026-12-06
 
 - **Ergo's next turn reuses the previous reply.** In an agent loop every
   request carries the reply before it, and the turn should open on the
