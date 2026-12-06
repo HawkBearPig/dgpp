@@ -36,7 +36,11 @@ parser.add_argument("--tokenizer", type=Path, help="checkpoint tokenizer.json; s
 args = parser.parse_args()
 HOST, PORT = args.host, args.port
 MODEL = args.model or served_model(HOST, PORT)
-FORCE_ID, FORCE_TEXT = 100, None
+# Without a tokenizer the forced-token probe tries these ids in turn and keeps
+# the first that decodes to visible text: the low ids of some vocabularies
+# are control tokens (Dory reserves 0..999, Ergo's ids below 249 are its
+# control tokens), and a forced control token writes nothing to read back.
+FORCE_IDS, FORCE_TEXT = [100, 1000, 3000, 10000, 30000], None
 if args.tokenizer:
     tokenizer = json.loads(args.tokenizer.read_text())
     special = {t["id"] for t in tokenizer.get("added_tokens", []) if t.get("special")}
@@ -45,7 +49,7 @@ if args.tokenizer:
     for text in ("!", "~", "^"):
         token = tokenizer["model"]["vocab"].get(text)
         if token is not None and token not in special:
-            FORCE_ID, FORCE_TEXT = token, text
+            FORCE_IDS, FORCE_TEXT = [token], text
             break
     else:
         parser.error("tokenizer has no regular ASCII token for the logit_bias probe")
@@ -180,17 +184,22 @@ check("n=2 stream",
 # forced-token probe: forcing a token inside an open chat reasoning block
 # never closes that block, and Chat logprobs cover visible content only.
 # The unit and loopback gates cover the ban's exact arithmetic.
-forced = {"model": MODEL, "prompt": "Continue: ", "temperature": 0,
-          "logit_bias": {str(FORCE_ID): 100}, "max_tokens": 6}
-st, r = post("/v1/completions", forced)
-forced_text = r["choices"][0]["text"] if st == 200 else str(r)
-st2, r2 = post("/v1/completions", dict(forced, logprobs=1))
-toks = r2["choices"][0]["logprobs"]["tokens"] if st2 == 200 else []
+for FORCE_ID in FORCE_IDS:
+    forced = {"model": MODEL, "prompt": "Continue: ", "temperature": 0,
+              "logit_bias": {str(FORCE_ID): 100}, "max_tokens": 6}
+    st, r = post("/v1/completions", forced)
+    forced_text = r["choices"][0]["text"] if st == 200 else str(r)
+    st2, r2 = post("/v1/completions", dict(forced, logprobs=1))
+    toks = r2["choices"][0]["logprobs"]["tokens"] if st2 == 200 else []
+    # An id the model refuses (past its vocabulary) or one that writes no
+    # visible text says nothing about the bias: the next candidate decides.
+    if st == 200 and st2 == 200 and forced_text:
+        break
 check("logit_bias force",
       st == 200 and st2 == 200 and len(set(toks)) == 1 and len(toks) == 6
       and (FORCE_TEXT is None or forced_text == FORCE_TEXT * 6)
       and forced_text == r2["choices"][0]["text"],
-      f"tokens={toks} text={forced_text!r}")
+      f"id={FORCE_ID} tokens={toks} text={forced_text!r}")
 st, r = post("/v1/chat/completions", chat(prompt, logit_bias={str(FORCE_ID): -100}, **no_think))
 check("logit_bias ban",
       st == 200 and content_of(r) == base_text,

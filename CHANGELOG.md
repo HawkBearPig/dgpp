@@ -51,6 +51,14 @@ project procedures and design guidance live in `docs/`.
   two-turn recall check 109 of 109 turns that opened on a cached reply
   repeated the reply's last line exactly.
 
+- **The request-field check finds a visible token by itself.**
+  `scripts/serve_api_check.py` forced token id 100 in its `logit_bias` case
+  unless it was given a tokenizer file. On a model whose low ids are
+  control tokens (Amazon Ergo, Dory) that token writes nothing, so the
+  check the install guide ends with failed there. Without a tokenizer file
+  the check now tries a few ids and keeps the first that decodes to
+  visible text.
+
 ## v0.3.3 — 2026-12-05
 
 - **Ergo reuses a system prompt across conversations.** The prefix cache
