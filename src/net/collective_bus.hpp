@@ -62,6 +62,8 @@ struct BusOptions {
   // message, no striping. Bulk pool: striped round-robin across lanes.
   int lat_slots = 32;
   size_t lat_slot_bytes = 8192;  // 4096 hidden x BF16, the decode unit
+  // Pair cooperative segments for the four-rank, two-lane 32 x 256 KiB geometry.
+  bool pair_bulk_segments = false;
   int bulk_slots = 16;
   size_t bulk_slot_bytes = 262144;
   // Bulk collective pacing: at most this many stripes in
@@ -363,7 +365,11 @@ class CollectiveBus {
   // resources another rank's kernels need to reach the same collective.
   bool allreduce_record(cudaStream_t capture_stream, const void* device_src,
                         void* device_dst, size_t bf16_elems,
-                        std::string* error, bool release_dependents = false);
+                        std::string* error, bool release_dependents = false, BusTokenPartition partition = {});
+  bool supports_token_partition() const {
+    return options_.world_size == 4 && options_.lane_devices.size() == 2 &&
+           options_.latency_transport == BusLatencyTransport::kFlag;
+  }
   bool graph_record_end(std::string* error);
   bool graph_replay_arm(std::string* error, int variant = 0);
   // %globaltimer - CLOCK_MONOTONIC, calibrated at start() (bus_kernel.hpp).
@@ -432,9 +438,7 @@ class CollectiveBus {
     return cls == BusMessageClass::kLatency ? options_.lat_slot_bytes
                                             : options_.bulk_slot_bytes;
   }
-  size_t bulk_segment_bytes() const {
-    return static_cast<size_t>(options_.bulk_slots) * options_.lane_devices.size() * options_.bulk_slot_bytes;
-  }
+  size_t bulk_segment_bytes() const;
 
   // Receive-side view of one peer/lane (doorbells, acks, payloads, control).
   BusRecvView recv_view(int peer_rank, int lane) const;

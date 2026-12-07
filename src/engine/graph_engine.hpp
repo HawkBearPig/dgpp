@@ -590,6 +590,8 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
           "has {} slot{}, so the batch is selected only at full occupancy",
           rank_, batch_min_live, batch_min_live_, slots_,
           slots_ == 1 ? "" : "s");
+    if constexpr (requires { model_->set_graph_batch_min_live(batch_min_live_); })
+      model_->set_graph_batch_min_live(batch_min_live_);
   }
 
   ~GraphEngineAdapter() override {

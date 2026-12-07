@@ -138,6 +138,7 @@ class ErgoModel : public SessionModel<ErgoModel> {
   const KvPool& kv_pool() const { return pool_; }
   LatentFormat kv_format() const { return pool_.shape().format; }
   int64_t kv_blocks_in_use() const { return pool_.blocks_in_use(); }
+  void set_graph_batch_min_live(int live) { multi_request_graphs_only_ = live >= 2; }
   // Route traces on the eager walks' rows (off by default: a copy per MoE
   // layer per walk). The diagnostic forward's captures carry them always.
   void set_route_traces(bool on) { trace_routes_ = on; }
@@ -222,6 +223,7 @@ class ErgoModel : public SessionModel<ErgoModel> {
     const int64_t* pos = nullptr;
     bool decode = false;
     bool capture = false;
+    bool owned_routes = false;
   };
   void build_layer_objects();
   void enqueue_layer(const ErgoLayerResident& r, int T, const WalkRows& rows);
@@ -305,6 +307,7 @@ class ErgoModel : public SessionModel<ErgoModel> {
   std::vector<float> captured_embedding_;
   bool capturing_states_ = false;
   bool trace_routes_ = false;
+  bool multi_request_graphs_only_ = false;
   void capture_state(std::vector<std::vector<float>>& into, int T);
   int32_t* h_route_ids_ = nullptr;    // pinned [moe layers][M][top_k] (the diagnostic forward)
   float* h_route_weights_ = nullptr;

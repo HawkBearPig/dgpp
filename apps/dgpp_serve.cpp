@@ -4416,6 +4416,7 @@ int main(int argc, char** argv) {
         bus_options.latency_transport = collective_transport == "write"  ? dgpp::net::BusLatencyTransport::kWrite
                                         : collective_transport == "flag" ? dgpp::net::BusLatencyTransport::kFlag
                                                                          : dgpp::net::BusLatencyTransport::kSend;
+        bus_options.pair_bulk_segments = collective_transport == "flag" && std::string_view(family->name()) == "ergo";
         bus = std::make_unique<dgpp::net::CollectiveBus>(bus_options);
         std::string err;
         if (!bus->start(&err))

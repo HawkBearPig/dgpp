@@ -87,7 +87,7 @@ inline uint64_t bus_fold64(const uint64_t* words, size_t word_count) {
 // header (32 bytes):
 //   u32 magic | u8 version | u8 lane_count | u8 peer_count | u8 reserved |
 //   i32 rank | u32 lat_slots | u32 lat_slot_bytes | u32 bulk_slots |
-//   u32 bulk_slot_bytes | u32 reserved2
+//   u32 bulk_slot_bytes | u32 bulk_segment_stripes
 // lane entry (48 bytes):
 //   u32 qpn_lat | u32 psn_lat | u32 qpn_bulk | u32 psn_bulk |
 //   u8 gid[16] | u32 rkey | u32 reserved | u64 slab_base
@@ -105,7 +105,8 @@ constexpr uint32_t kBusGoMagic = 0x4f424744;        // 'DGBO' little-endian
 // Version 2 includes a final u32 in collective placement hashes. Reject
 // older peers before they can disagree on the visibility gate. Version 3
 // (2026-10-19) appends the write ring to the slab layout.
-constexpr uint8_t kBusExchangeVersion = 3;
+// Version 4 agrees the bulk segment shape and supports token-partitioned graph nodes.
+constexpr uint8_t kBusExchangeVersion = 4;
 constexpr size_t kBusExchangeHeaderBytes = 32;
 constexpr size_t kBusExchangeLaneBytes = 48;
 constexpr size_t kBusMaxLanes = 2;
@@ -139,6 +140,7 @@ struct BusRankExchange {
   uint32_t lat_slot_bytes = 0;
   uint32_t bulk_slots = 0;
   uint32_t bulk_slot_bytes = 0;
+  uint32_t bulk_segment_stripes = 0;
   BusLaneEndpoint peers[kBusMaxPeers][kBusMaxLanes] = {};
 };
 
@@ -253,6 +255,31 @@ inline uint32_t bus_write_chunks(size_t bf16_elems) {
 inline size_t bus_write_row_bytes(size_t payload_bytes) {
   return static_cast<size_t>(bus_write_chunks(payload_bytes / 2)) * kBusWriteChunkBytes;
 }
+
+// Contiguous token owners. Edge chunks may be delivered to two owners so both
+// can prove the whole 512-byte payload. Only the owner's BF16 elements are used.
+struct BusTokenPartition {
+  uint32_t width = 0;  // BF16 elements per token, zero for a replicated fold
+  bool gather = false;
+  DGPP_BUS_HD uint32_t rank_elems(uint32_t elems, uint32_t world) const {
+    return ((elems / width + world - 1) / world) * width;
+  }
+  DGPP_BUS_HD void clip(uint32_t elems, int world, int rank, uint32_t& begin, uint32_t& end) const {
+    if (!width) return;
+    if (!elems) { end = begin; return; }
+    const uint32_t stride = rank_elems(elems, world);
+    if (static_cast<uint32_t>(rank) > (elems - 1) / stride) {
+      end = begin;
+      return;
+    }
+    const uint32_t first = static_cast<uint32_t>(rank) * stride;
+    const uint32_t last = elems - first < stride ? elems : first + stride;
+    const uint32_t lo = first / kBusWriteChunkElems;
+    const uint32_t hi = 1 + (last - 1) / kBusWriteChunkElems;
+    if (lo > begin) begin = lo;
+    if (hi < end) end = hi;
+  }
+};
 // Lane striping (2026-10-19): with two lanes (the Spark's two PCIe
 // functions of one port) a row's chunks split into contiguous runs, run
 // l written through lane l's queue pair into the peer's lane-l slab ring

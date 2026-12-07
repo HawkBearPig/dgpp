@@ -265,6 +265,8 @@ struct BusAllReduceGraphView {
   // (kernels/pdl.cuh): the kernel behind it parks beside the round trip
   // with whatever it loaded before its wait.
   int release_dependents = 0;
+  BusTokenPartition partition;
+  uint32_t (*part_ready)[kBusFlagMaxParts] = nullptr;
 };
 
 // Records one collective node onto `stream` (the caller's capturing
@@ -418,7 +420,7 @@ uint64_t bus_write_chunk_hash(uint32_t gen, uint32_t chunk, const void* lanes496
 // (`staged_hashes`, pinned, after the staged counters) before releasing
 // the counters; the engine posts from it instead of hashing 256 KB per
 // stripe on the collective thread.
-constexpr int kBusMaxBulkSegStripes = 64;   // >= bulk_slots * kBusMaxLanes
+constexpr int kBusMaxBulkSegStripes = 64;   // per-peer stripe tables and masks
 constexpr int kBusMaxPeersSized = 8;        // >= kBusMaxPeers
 // Flat bulk receive cells the collective kernel can track (the claimed
 // bitmap behind the deferred-ack flush): peers x lanes x bulk_slots must
@@ -461,7 +463,7 @@ struct BusBulkScratch {
   // worker blocks to fold while later stripes are on the wire (RS: stripe
   // k. AG: peer << 8 | k), how many, and the end of the claims. Zero between
   // segments: a kernel clears them as it exits.
-  uint32_t inc_item[kBusMaxBulkSegStripes];
+  uint32_t inc_item[2 * kBusMaxBulkSegStripes];  // the combined AG arrivals of a paired segment
   uint32_t inc_n;
   uint32_t inc_stop;
   uint64_t prof_ns[4];
@@ -469,6 +471,8 @@ struct BusBulkScratch {
   uint64_t prof_first_ns;   // staged to the first claimed stripe
   uint64_t prof_rounds;     // claim rounds
   uint64_t prof_t_first;    // this segment's first claim (scratch)
+  // Device-local generations shared by the flag receiver blocks, one row per in-flight slot.
+  uint32_t part_ready[kBusWriteRing][kBusFlagMaxParts];
 };
 
 // Per-segment launch plan; `send_payload[p]` in the view is peer p's

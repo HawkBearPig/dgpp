@@ -377,6 +377,7 @@ int main(int argc, char** argv) {
                                                                        : dgpp::net::BusLatencyTransport::kSend;
       if (lanes > 0 && static_cast<size_t>(lanes) < bus_options.lane_devices.size())
         bus_options.lane_devices.resize(static_cast<size_t>(lanes));
+      bus_options.pair_bulk_segments = collective_transport == "flag";
       bus = std::make_unique<dgpp::net::CollectiveBus>(bus_options);
       std::string err;
       if (!bus->start(&err)) throw std::runtime_error("rank " + std::to_string(rank) + " bus start: " + err);

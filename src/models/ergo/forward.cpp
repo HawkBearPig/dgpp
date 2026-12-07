@@ -757,7 +757,15 @@ void ErgoModel::enqueue_layer(const ErgoLayerResident& r, int T, const WalkRows&
     const int64_t* positions = rows.decode || (rows.run && rows.run->decode_spans) ? rows.pos : nullptr;
     moe_->enqueue_routes(r.moe_w, views_of(r, rows.capture), x_, T, routes, stream_, positions);
     if (rows.decode) prefetch_attention_side(r.layer + 1);
-    if (!fold_routes_owned(r.moe_w, routes, T, rows.capture, positions)) {
+    if (rows.owned_routes && boundary_ &&
+        boundary_->token_partition(routes, T, R * H, /*gather=*/false)) {
+      const int per = (T + world_ - 1) / world_;
+      const int first = std::min(T, per * rank_);
+      const int count = std::min(T - first, per);
+      moe_->enqueue_combine(r.moe_w, routes, count, y_, stream_, nullptr, positions, first);
+      if (!boundary_->token_partition(y_, T, H, /*gather=*/true))
+        throw std::logic_error("Ergo: token dissemination exceeds the route slot");
+    } else if (!fold_routes_owned(r.moe_w, routes, T, rows.capture, positions)) {
       fold(routes, T * R, H, rows.capture);  // every route's partial row
       moe_->enqueue_combine(r.moe_w, routes, T, y_, stream_, nullptr, positions);
     }
@@ -792,6 +800,10 @@ ErgoModel::Outputs ErgoModel::run_rows(const RowRun& run) {
   rows.pos = in.pos;
   rows.decode = run.decode;
   rows.capture = run.capture;
+  // A single speculative request can fill several rows. Only a batch graph
+  // that the engine reserves for concurrent requests can shard its routes.
+  rows.owned_routes = run.capture && run.decode && multi_request_graphs_only_ &&
+                      run.batch_requests > 1 && T >= 3;
   const size_t K = static_cast<size_t>(cfg_.num_experts_per_tok);
   capturing_states_ = run.capture_layers;
   if (run.capture_layers) {

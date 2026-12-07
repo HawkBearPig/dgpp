@@ -446,10 +446,12 @@ void ErgoMoeLayer::enqueue_routes_grouped(const ErgoMoeResident& w, const MoeExp
 }
 
 void ErgoMoeLayer::enqueue_combine(const ErgoMoeResident& w, const uint16_t* routes, int tokens, uint16_t* out,
-                                   cudaStream_t stream, const int32_t* listed, const int64_t* positions) {
+                                   cudaStream_t stream, const int32_t* listed, const int64_t* positions, int first) {
   if (tokens <= 0) return;
-  ergo_moe_combine(routes, d_ids_, d_weights_, w.expert_scale, w.shared_scale, out, d_rnorm_, tokens, hidden_,
-                   router_.top_k, eps_, stream, nullptr, 0, listed, positions);
+  const size_t k = router_.top_k;
+  ergo_moe_combine(routes + first * (k + 1) * hidden_, d_ids_ + first * k, d_weights_ + first * k,
+                   w.expert_scale, w.shared_scale, out + static_cast<size_t>(first) * hidden_, d_rnorm_, tokens,
+                   hidden_, router_.top_k, eps_, stream, nullptr, 0, listed, positions ? positions + first : nullptr);
 }
 
 }  // namespace dgpp

@@ -175,7 +175,7 @@ struct BusRequest {
   // segment's stripes across the ranks (its plan).
   bool is_bulk = false;
   uint32_t bulk_stripes = 0;       // C = ceil(elems / stripe_elems)
-  uint32_t bulk_seg_stripes = 0;    // bulk_slots * lanes (pool-bounded)
+  uint32_t bulk_seg_stripes = 0;    // physical pool stripes, or twice that for a paired launch
   uint32_t bulk_seg_count = 0;     // ceil(C / bulk_seg_stripes)
   uint32_t bulk_stripe_bytes = 0;  // a stripe: a bulk slot, or the caller's unit (reduce_scatter_bulk)
   bool bulk_rs_only = false;       // done after the reduce-scatter phase
@@ -242,6 +242,7 @@ struct CollectiveBus::Impl {
   };
 
   BusOptions opt;
+  uint32_t bulk_segments_per_launch = 1;
   BusSlabLayout layout{};
   std::vector<std::unique_ptr<VerbsDevice>> devices;  // deduped by name
   std::vector<int> peer_ranks;                       // ascending
@@ -543,7 +544,7 @@ struct CollectiveBus::Impl {
     return stage_block +
            ((peer_ranks.size() + 1) * static_cast<size_t>(kStageRing) *
                 stage_pitch()) +
-           peer * static_cast<size_t>(bulk_seg_bytes());
+           peer * static_cast<size_t>(bulk_arena_row_bytes());
   }
   // The bulk pace clock: one tick for all of this rank's lanes. A tick opens
   // when the previous one's wire time has passed and a lane has a stripe to
@@ -562,12 +563,12 @@ struct CollectiveBus::Impl {
   uint64_t* bulk_staged_hashes() const {
     return bulk_staged_counters() + kBusMaxPeersSized;
   }
-  size_t bulk_seg_bytes() const {
+  size_t bulk_arena_row_bytes() const {
     return static_cast<size_t>(opt.bulk_slots) * lane_count() *
            static_cast<size_t>(opt.bulk_slot_bytes);
   }
   uint32_t bulk_seg_stripes() const {
-    return static_cast<uint32_t>(bulk_seg_bytes() / opt.bulk_slot_bytes);
+    return bulk_segments_per_launch * static_cast<uint32_t>(bulk_arena_row_bytes() / opt.bulk_slot_bytes);
   }
   // Submit-thread handout state (guarded by coll_mu with the queue).
   void* stage_held_ptr = nullptr;
@@ -609,6 +610,7 @@ struct CollectiveBus::Impl {
     // era) with no other synchronization — atomic, relaxed.
     std::atomic<bool> recorded{false};  // at least one graph exists
     struct GenMeta {        // per node; write-once before the era publishes
+      BusTokenPartition partition;
       uint32_t elems;       // the post length (bytes = elems*2)
     };
     struct Variant {
@@ -1239,11 +1241,11 @@ struct CollectiveBus::Impl {
         n_peers == 0 ? 0 : peer_index((opt.my_rank + 1) % opt.world_size);
     // A send slot's credit returns when the receiver has consumed its
     // stripe, at the end of the stripe's segment. A queue pair therefore
-    // holds its whole share of a segment in flight (bulk_slots / world
-    // stripes), and a window under that share could never complete one
+    // holds its whole share of a segment in flight. A window under
+    // that share could never complete one
     // (measured: 32 slots at window 4 stopped at 24 of 48 arrivals).
     const size_t segment_share =
-        (static_cast<size_t>(opt.bulk_slots) + static_cast<size_t>(opt.world_size) - 1) /
+        (bulk_segments_per_launch * static_cast<size_t>(opt.bulk_slots) + static_cast<size_t>(opt.world_size) - 1) /
         static_cast<size_t>(std::max(opt.world_size, 1));
     const size_t inflight_cap =
         opt.bulk_inflight_per_lane > 0
@@ -1797,12 +1799,13 @@ struct CollectiveBus::Impl {
     const uint64_t gen = graph.walk_seq;
     BusAllReduceCtl* const cell =
         &cells[(gen - graph.adopted_first) % gens];
-    const uint32_t elems = shape.meta[(gen - graph.adopted_first) % gens].elems;
+    const auto& meta = shape.meta[(gen - graph.adopted_first) % gens];
+    const uint32_t elems = meta.elems;
     ++graph.tl.passes;
     bool completed = false;
     const bool flew =
         gen_flight_pass(cell, gen, elems, cells, shape.gens, graph.carrier,
-                        &graph.tl, "graph walk", &completed);
+                        &graph.tl, "graph walk", &completed, meta.partition);
     if (completed) {
       ++graph.walk_seq;
       graph.walk_pub.store(graph.walk_seq, std::memory_order_release);
@@ -1823,7 +1826,7 @@ struct CollectiveBus::Impl {
                        const BusAllReduceCtl* cells, int ncells,
                        const std::shared_ptr<BusRequest>& carrier,
                        GraphState::Timeline* tl, const char* what,
-                       bool* completed) {
+                       bool* completed, BusTokenPartition partition = {}) {
     bool worked = false;
     const uint32_t seq = static_cast<uint32_t>(gen);
     const uint64_t ready = acquire_u64(&cell->ready_bits);
@@ -1961,26 +1964,32 @@ struct CollectiveBus::Impl {
             for (int l = 0; l < lanes; ++l) {
               uint32_t run_begin = 0, run_end = 0;
               bus_write_lane_run(chunks, lanes, l, &run_begin, &run_end);
-              const uint32_t part_begin = run_begin + s * part_chunks;
+              uint32_t part_begin = run_begin + s * part_chunks;
               if (part_begin >= run_end) continue;
-              const uint32_t part_end = std::min(run_end, part_begin + part_chunks);
+              uint32_t part_end = std::min(run_end, part_begin + part_chunks);
+              partition.clip(elems, opt.world_size, partition.gather ? opt.my_rank : peer_ranks[p], part_begin, part_end);
+              if (part_begin >= part_end) continue;
               LaneState& lane = peers[p][static_cast<size_t>(l)];
               const size_t off = static_cast<size_t>(part_begin) * kBusWriteChunkBytes;
               const uint32_t part_bytes =
                   static_cast<uint32_t>(static_cast<size_t>(part_end - part_begin) * kBusWriteChunkBytes);
-              const bool signaled = ((lane.write_posts + 1) % 16) == 15;
+              const unsigned wr_count = partition.width ? 1 : 2;
+              const bool signaled = lane.write_posts % 16 + wr_count >= 16;
+              const uint64_t remote = lane.lane->layout().write_row_remote_addr(lane.peer_endpoint.slab_base, row) + off;
               std::string error;
-              if (!lane.lane->post_write_flagged(
-                      BusPool::kLatency, src_row + off, lane.stage_lkey, part_bytes,
-                      lane.lane->layout().write_row_remote_addr(lane.peer_endpoint.slab_base, row) + off,
-                      static_cast<uint32_t>(gen),
-                      lane.lane->layout().write_flag_remote_addr(lane.peer_endpoint.slab_base, row, s),
-                      lane.peer_endpoint.rkey, signaled, &error)) {
+              const bool posted = partition.width
+                  ? lane.lane->post_write(BusPool::kLatency, src_row + off, lane.stage_lkey, part_bytes, remote,
+                                          lane.peer_endpoint.rkey, signaled, &error)
+                  : lane.lane->post_write_flagged(
+                        BusPool::kLatency, src_row + off, lane.stage_lkey, part_bytes, remote, static_cast<uint32_t>(gen),
+                        lane.lane->layout().write_flag_remote_addr(lane.peer_endpoint.slab_base, row, s),
+                        lane.peer_endpoint.rkey, signaled, &error);
+              if (!posted) {
                 fail_lane(lane, error);
                 graph_fail("graph row write failed: " + error);
                 return true;
               }
-              lane.write_posts += 2;
+              lane.write_posts += wr_count;
               lane.last_progress = Clock::now();
               ++lane.stats.posts;
               lane.stats.bytes_sent += part_bytes;
@@ -3313,6 +3322,7 @@ struct CollectiveBus::Impl {
     ex.peer_count = static_cast<uint8_t>(peer_ranks.size());
     ex.lat_slots = static_cast<uint32_t>(opt.lat_slots);
     ex.lat_slot_bytes = static_cast<uint32_t>(opt.lat_slot_bytes);
+    ex.bulk_segment_stripes = bulk_seg_stripes();
     ex.bulk_slots = static_cast<uint32_t>(opt.bulk_slots);
     ex.bulk_slot_bytes = static_cast<uint32_t>(opt.bulk_slot_bytes);
     for (size_t p = 0; p < peer_ranks.size(); ++p)
@@ -3394,6 +3404,11 @@ struct CollectiveBus::Impl {
                                  std::to_string(ex_.peer_count));
       *error = "rendezvous: lane/peer count mismatch with rank " +
                std::to_string(peer_out->rank);
+      return false;
+    }
+    if (peer_out->bulk_segment_stripes != ex_.bulk_segment_stripes) {
+      *error = "rendezvous: bulk segment stripe count mismatch with rank " + std::to_string(peer_out->rank);
+      send_error_frame(conn, *error);
       return false;
     }
     if (peer_out->lat_slots != ex_.lat_slots ||
@@ -3629,7 +3644,16 @@ struct CollectiveBus::Impl {
 CollectiveBus::CollectiveBus(BusOptions options)
     : impl_(std::make_unique<Impl>()), options_(std::move(options)) {
   impl_->opt = options_;
+  // A paired 128-stripe segment assigns 32 stripes per owner. Each QP uses
+  // at most 16 of its 32 slots before the deferred acknowledgments arrive.
+  if (options_.pair_bulk_segments && options_.world_size == 4 && options_.lane_devices.size() == 2 &&
+      options_.bulk_slots == 32 && options_.bulk_slot_bytes == 262144)
+    impl_->bulk_segments_per_launch = 2;
   g_live_buses.fetch_add(1, std::memory_order_relaxed);
+}
+
+size_t CollectiveBus::bulk_segment_bytes() const {
+  return impl_->bulk_segments_per_launch * impl_->bulk_arena_row_bytes();
 }
 
 CollectiveBus::~CollectiveBus() {
@@ -3757,7 +3781,7 @@ bool CollectiveBus::start(std::string* error) {
         (impl.peer_ranks.size() + 1) *
         static_cast<size_t>(Impl::kStageRing) * impl.stage_pitch();
     const size_t arena_bytes =
-        impl.peer_ranks.size() * impl.bulk_seg_bytes();
+        impl.peer_ranks.size() * impl.bulk_arena_row_bytes();
     const size_t counters_bytes =  // the staged counters, then the
         (kBusMaxPeersSized +       // staging kernel's stripe hashes
          static_cast<size_t>(kBusMaxPeersSized) * kBusMaxBulkSegStripes) *
@@ -4422,9 +4446,8 @@ uint64_t CollectiveBus::submit_bulk(const void* device_src, void* device_dst, si
     }
   }
 
-  // Geometry: the bulk-slot grid and segments of at most bulk_slots x
-  // lanes stripes (every posting wave then fits the pool depths by
-  // construction); the shards are split per segment in the engine's plan.
+  // RS and AG split each segment across ranks. Only one owner's share
+  // occupies each peer's staging row and per-lane send slots.
   const uint32_t C = static_cast<uint32_t>(
       (bf16_elems + stripe_elems - 1) / stripe_elems);
   const uint32_t seg_stripes = impl.bulk_seg_stripes();
@@ -5051,7 +5074,13 @@ bool CollectiveBus::graph_record_begin(std::string* error, int variant) {
 bool CollectiveBus::allreduce_record(cudaStream_t capture_stream,
                                      const void* device_src, void* device_dst,
                                      size_t bf16_elems, std::string* error,
-                                     bool release_dependents) {
+                                     bool release_dependents, BusTokenPartition partition) {
+  if ((partition.gather || partition.width) &&
+      (!supports_token_partition() || !partition.width || partition.width % 8 || !bf16_elems ||
+       bf16_elems > UINT32_MAX || bf16_elems % partition.width)) {
+    *error = "token partition needs four ranks, two flag lanes and complete eight-BF16-aligned rows";
+    return false;
+  }
   if (impl_->world1) {
     Impl& w = *impl_;
     std::lock_guard<std::mutex> lock(w.w1_mu);
@@ -5096,6 +5125,7 @@ bool CollectiveBus::allreduce_record(cudaStream_t capture_stream,
   // The recv slabs and the staging block are pinned for the bus's
   // lifetime; src/dst are the caller's contract (documented).
   BusAllReduceGraphView v{};
+  v.part_ready = impl.bulk_scratch->part_ready;
   int vi = 0;
   for (size_t p = 0; p < impl.peer_ranks.size(); ++p)
     for (const Impl::LaneState& lane : impl.peers[p])
@@ -5106,6 +5136,7 @@ bool CollectiveBus::allreduce_record(cudaStream_t capture_stream,
   v.send_peers = static_cast<int>(impl.peer_ranks.size());
   v.stage_ring = Impl::kStageRing;
   v.stage_row_bytes = static_cast<uint32_t>(impl.stage_pitch());
+  v.partition = partition;
   v.release_dependents =
       release_dependents && g_live_buses.load(std::memory_order_relaxed) == 1 ? 1 : 0;
 
@@ -5135,7 +5166,7 @@ bool CollectiveBus::allreduce_record(cudaStream_t capture_stream,
     return false;
   }
   shape.meta.push_back(
-      Impl::GraphState::GenMeta{static_cast<uint32_t>(bf16_elems)});
+      Impl::GraphState::GenMeta{partition, static_cast<uint32_t>(bf16_elems)});
   ++shape.gens;
   return true;
 }

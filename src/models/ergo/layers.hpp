@@ -167,7 +167,7 @@ class ErgoMoeLayer {
   // `listed` (nullable): only the `tokens` token rows it names are combined,
   // each at its own row of routes and out.
   void enqueue_combine(const ErgoMoeResident& w, const uint16_t* routes, int tokens, uint16_t* out,
-                       cudaStream_t stream, const int32_t* listed = nullptr, const int64_t* positions = nullptr);
+                       cudaStream_t stream, const int32_t* listed = nullptr, const int64_t* positions = nullptr, int first = 0);
   const int32_t* ids() const { return d_ids_; }
   const float* weights() const { return d_weights_; }
   int routes_per_token() const { return router_.top_k + 1; }

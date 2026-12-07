@@ -1,5 +1,12 @@
 # DGPP implementation status
 
+## Four-rank Ergo collectives
+
+The two-lane flag transport assigns token rows to ranks in eligible
+multi-request decode graphs and pairs cooperative segments for long prefill.
+The single-request decode path keeps its replicated route fold. The selection
+and its numerical contract are described in [the design](DESIGN.md).
+
 ## Runtime adapters and research inference
 
 The opt-in inspection command describes GLM-5.3's modifiable
