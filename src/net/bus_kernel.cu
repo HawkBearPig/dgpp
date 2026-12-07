@@ -1694,10 +1694,10 @@ template <int Threads, class View>
 __global__ __launch_bounds__(Threads) void bus_allreduce_flag_kernel(
     View v, int my_rank, const __nv_bfloat16* src_bf, __nv_bfloat16* dst_bf,
     uint32_t elems, BusAllReduceCtl* cell, BusWriteBlockRecord* recs, uint64_t deadline_cycles) {
+  dgpp_pdl_wait();
   constexpr bool Partitioned = std::is_same_v<View, BusTokenGraphView>;
   BusTokenPartition partition{};
   if constexpr (Partitioned) partition = v.partition;
-  dgpp_pdl_wait();
   constexpr int kWarps = Threads / 32;
   using SysRef = cuda::atomic_ref<uint64_t, cuda::thread_scope_system>;
   __shared__ uint32_t s_gen;
