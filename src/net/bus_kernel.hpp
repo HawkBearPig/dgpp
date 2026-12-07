@@ -161,8 +161,8 @@ struct alignas(64) BusAllReduceCtl {
   uint64_t gt_claim_first_neg[kBusMaxPeers] = {};
   uint64_t reserved_[2] = {};
 };
-static_assert(sizeof(BusAllReduceCtl) == 256,
-              "BusAllReduceCtl occupies exactly four cache lines");
+static_assert(sizeof(BusAllReduceCtl) % 64 == 0 && sizeof(BusAllReduceCtl) <= 384,
+              "BusAllReduceCtl occupies whole cache lines (four at three peers, five at five)");
 
 // Everything the kernel needs, built by the engine at claim time.
 struct BusAllReduceView {
@@ -323,7 +323,8 @@ struct alignas(64) BusWriteBlockRecord {
   uint64_t gt_peer[kBusMaxPeers] = {};  // this block's last chunk of peer p proved
   uint64_t pad2 = 0;
 };
-static_assert(sizeof(BusWriteBlockRecord) == 64, "one line");
+static_assert(sizeof(BusWriteBlockRecord) % 64 == 0 && sizeof(BusWriteBlockRecord) <= 128,
+              "whole cache lines (one at three peers, two at five)");
 
 cudaError_t launch_bus_allreduce_write(const BusAllReduceGraphView& v,
                                        int my_rank, const __nv_bfloat16* src,
@@ -438,7 +439,7 @@ constexpr int kBusMaxPeersSized = 8;        // >= kBusMaxPeers
 // bitmap behind the deferred-ack flush): peers x lanes x bulk_slots must
 // fit, or claimed cells stop acking (their credits never return) — the
 // bus validates this at start, config-error class.
-constexpr int kBusMaxBulkCells = 192;  // three peers x two lanes x 32 slots
+constexpr int kBusMaxBulkCells = 320;  // five peers x two lanes x 32 slots
 
 // The bulk kernel's grid-shared records (device memory, one per bus; the
 // kernel resets what it uses at entry). Block 0 writes the claim records

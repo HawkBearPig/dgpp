@@ -375,8 +375,9 @@ ErgoModel::ExchangeWire ErgoModel::exchange_wire(size_t M, size_t W, size_t H, s
 
 size_t ErgoModel::session_snapshot_bytes(const ErgoConfig& cfg, int tp_world, bool) {
   if (cfg.num_sliding_layers() == 0) return kSnapshotStamp;
-  return ErgoWindowCache::snapshot_bytes(
-      window_shape(cfg, cfg.num_key_value_heads / std::max(tp_world, 1), 1, kBlockTokens, 1));
+  return ErgoWindowCache::snapshot_bytes(window_shape(
+      cfg, (cfg.num_key_value_heads + std::max(tp_world, 1) - 1) / std::max(tp_world, 1), 1,
+      kBlockTokens, 1));
 }
 
 size_t ErgoModel::kv_block_bytes_static(const ErgoConfig& cfg, int tp_rank, int tp_world,

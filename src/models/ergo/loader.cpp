@@ -49,6 +49,20 @@ std::pair<int, int> lm_head_slice(const ErgoConfig& cfg, int rank, int world) {
   return {static_cast<int>(begin), static_cast<int>(count)};
 }
 
+// An intermediate width's slice of a rank: whole 128-blocks, the remainder
+// blocks on the HIGHEST ranks. Equal shares (rank * width / world) whenever
+// the world divides the blocks, so worlds 1, 2 and 4 keep their slices.
+void inter_block_split(int64_t total, int world, int rank, int64_t& begin, int64_t& count) {
+  if (total <= 0 || total % kExl3Block != 0 || world < 1 || rank < 0 || rank >= world)
+    throw std::invalid_argument("ergo loader: bad intermediate geometry");
+  const int64_t blocks = total / kExl3Block, base = blocks / world, rem = blocks % world;
+  if (base < 1) throw std::invalid_argument("ergo loader: fewer 128-blocks than ranks");
+  const int64_t first_heavy = world - rem;  // ranks >= first_heavy hold one more block
+  begin =
+      (static_cast<int64_t>(rank) * base + std::max<int64_t>(0, rank - first_heavy)) * kExl3Block;
+  count = (base + (rank >= first_heavy ? 1 : 0)) * kExl3Block;
+}
+
 // The embedding's rows of a rank: any split covers (a row gather).
 std::pair<int, int> embed_slice(const ErgoConfig& cfg, int rank, int world) {
   const int64_t V = cfg.vocab_size;
@@ -223,15 +237,16 @@ struct ErgoLoaderFamily::Builder : WeightBuilder<ErgoExpectedTensor> {
 
   void build_dense(const std::string& p) {
     ErgoDenseResident& d = out.dense;
-    const int64_t I = geo.local_dense_inter, r = rank;
+    const int64_t I = geo.local_dense_inter, I0 = geo.dense_inter_begin;
     d.local_inter = I;
-    d.up = exl3_load_rows(*this, p + "up", r * I, I);
-    d.down = exl3_load_cols(*this, p + "down", r * I, I);
+    d.up = exl3_load_rows(*this, p + "up", I0, I);
+    d.down = exl3_load_cols(*this, p + "down", I0, I);
   }
 
   void build_moe(const std::string& p, int layer) {
     ErgoMoeResident& m = out.moe_w;
-    const int64_t I = geo.local_inter, S = geo.local_shared_inter, r = rank;
+    const int64_t I = geo.local_inter, S = geo.local_shared_inter;
+    const int64_t I0 = geo.inter_begin, S0 = geo.shared_inter_begin;
     m.router = load_router(p + "gate_kernel");
     m.router_bias = load_f32(p + "router_bias");
     m.expert_scale = load_f32(p + "expert_output_norm.scale");
@@ -240,12 +255,12 @@ struct ErgoLoaderFamily::Builder : WeightBuilder<ErgoExpectedTensor> {
     m.local_shared_inter = S;
     // The down projections by input columns, or by the rank's output rows
     // over the whole intermediate width (ErgoPlacement).
-    const int64_t O = geo.local_out;
+    const int64_t O = geo.local_out, O0 = geo.out_begin;
     m.down_by_rows = geo.down_by_rows;
     m.local_out = O;
-    m.shared_up = exl3_load_rows(*this, p + "shared_up_proj", r * S, S);
-    m.shared_down = geo.down_by_rows ? exl3_load_rows(*this, p + "shared_down_proj", r * O, O)
-                                     : exl3_load_cols(*this, p + "shared_down_proj", r * S, S);
+    m.shared_up = exl3_load_rows(*this, p + "shared_up_proj", S0, S);
+    m.shared_down = geo.down_by_rows ? exl3_load_rows(*this, p + "shared_down_proj", O0, O)
+                                     : exl3_load_cols(*this, p + "shared_down_proj", S0, S);
     m.up_bits = cfg.up_bits(layer);
     m.down_bits = cfg.down_bits(layer);
     m.shared_bits = cfg.dense_bits(layer);
@@ -253,10 +268,10 @@ struct ErgoLoaderFamily::Builder : WeightBuilder<ErgoExpectedTensor> {
     m.experts.assign(static_cast<size_t>(E) * 2, Exl3Matrix{});
     for (int e = 0; e < E; ++e) {
       const std::string id = "." + std::to_string(e);
-      m.experts[static_cast<size_t>(e) * 2] = exl3_load_rows(*this, p + "up_proj" + id, r * I, I);
+      m.experts[static_cast<size_t>(e) * 2] = exl3_load_rows(*this, p + "up_proj" + id, I0, I);
       m.experts[static_cast<size_t>(e) * 2 + 1] =
-          geo.down_by_rows ? exl3_load_rows(*this, p + "down_proj" + id, r * O, O)
-                           : exl3_load_cols(*this, p + "down_proj" + id, r * I, I);
+          geo.down_by_rows ? exl3_load_rows(*this, p + "down_proj" + id, O0, O)
+                           : exl3_load_cols(*this, p + "down_proj" + id, I0, I);
     }
   }
 
@@ -288,15 +303,22 @@ ErgoLocalGeometry ErgoLocalGeometry::from_config(const ErgoConfig& cfg, int rank
   ErgoLocalGeometry g;
   g.world = world;
   g.rank = rank;
-  g.local_heads = cfg.num_attention_heads / world;
-  g.head_begin = g.local_heads * rank;
-  g.local_kv_heads = cfg.num_key_value_heads / world;
-  g.kv_head_begin = g.local_kv_heads * rank;
-  g.local_inter = cfg.moe_intermediate_size / world;
-  g.local_shared_inter = cfg.shared_intermediate_size / world;
-  g.local_dense_inter = cfg.first_dense_intermediate_size / world;
+  // Key/value heads go out whole, each with its query heads; when the world
+  // does not divide them the remainder heads sit on the lowest ranks.
+  const int per_kv = cfg.num_attention_heads / cfg.num_key_value_heads;
+  const int kv_base = cfg.num_key_value_heads / world, kv_rem = cfg.num_key_value_heads % world;
+  g.local_kv_heads = kv_base + (rank < kv_rem ? 1 : 0);
+  g.kv_head_begin = rank * kv_base + std::min(rank, kv_rem);
+  g.local_heads = g.local_kv_heads * per_kv;
+  g.head_begin = g.kv_head_begin * per_kv;
+  inter_block_split(cfg.moe_intermediate_size, world, rank, g.inter_begin, g.local_inter);
+  inter_block_split(cfg.shared_intermediate_size, world, rank, g.shared_inter_begin,
+                    g.local_shared_inter);
+  inter_block_split(cfg.first_dense_intermediate_size, world, rank, g.dense_inter_begin,
+                    g.local_dense_inter);
   g.down_by_rows = ErgoPlacement::down_by_rows() && world > 1;
   g.local_out = g.down_by_rows ? cfg.hidden_size / world : cfg.hidden_size;
+  g.out_begin = g.down_by_rows ? g.local_out * rank : 0;
   if (g.down_by_rows && (cfg.hidden_size % world != 0 || g.local_out % 128 != 0))
     throw std::invalid_argument("ergo loader: the experts' output rows do not divide into whole 128-blocks a rank");
   if (head == ErgoHeadSharding::VocabSharded) {

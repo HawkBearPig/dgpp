@@ -1570,7 +1570,12 @@ struct CollectiveBus::Impl {
     uint64_t claims[kBusMaxPeers];
     const size_t np = std::min<size_t>(peer_ranks.size(), kBusMaxPeers);
     for (size_t p = 0; p < np; ++p) claims[p] = c.gt_claim[p];
+#pragma GCC diagnostic push
+// GCC 13 walks std::sort's 16-element insertion threshold past a five-entry
+// array it cannot prove short (a false positive: np <= kBusMaxPeers).
+#pragma GCC diagnostic ignored "-Warray-bounds"
     std::sort(claims, claims + np);
+#pragma GCC diagnostic pop
     for (size_t p = 1; p < np; ++p) {
       const double gap = us(claims[p - 1], claims[p]);
       t.claim_gap_us[p] += gap;
@@ -3711,8 +3716,9 @@ bool CollectiveBus::start(std::string* error) {
     DGPP_LOG_INFO("bus: a world of one — no lanes, every collective the identity");
     return true;
   }
-  if (opt.world_size < 2 || opt.world_size > 4) {
-    *error = "world_size must be 1..4 (1: a world of one, no fabric)";
+  if (opt.world_size < 2 || opt.world_size > static_cast<int>(kBusMaxPeers) + 1) {
+    *error = "world_size must be 1.." + std::to_string(kBusMaxPeers + 1) +
+             " (1: a world of one, no fabric)";
     return false;
   }
   if (opt.my_rank < 0 || opt.my_rank >= opt.world_size) {

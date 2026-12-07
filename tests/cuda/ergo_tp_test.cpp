@@ -188,22 +188,45 @@ double row_error(const std::vector<float>& got, const std::vector<float>& want, 
 }
 
 void check_geometry(const ErgoConfig& cfg, int world) {
-  int vocab = 0, embed = 0;
+  int vocab = 0, embed = 0, kv = 0;
+  int64_t inter = 0, shared = 0, dense = 0;
+  const int per_kv = cfg.num_attention_heads / cfg.num_key_value_heads;
   for (int r = 0; r < world; ++r) {
     const ErgoLocalGeometry g = ErgoLocalGeometry::from_config(cfg, r, world, dgpp::ErgoHeadSharding::VocabSharded);
-    require(g.local_heads == cfg.num_attention_heads / world && g.head_begin == r * g.local_heads, "geometry: the query heads");
-    require(g.local_kv_heads == cfg.num_key_value_heads / world && g.kv_head_begin == r * g.local_kv_heads,
-            "geometry: the key/value heads");
-    require(g.head_begin / (cfg.num_attention_heads / cfg.num_key_value_heads) == g.kv_head_begin,
-            "geometry: the query heads straddle key/value heads");
-    require(g.local_inter % 128 == 0 && g.local_shared_inter % 128 == 0 && g.local_dense_inter % 128 == 0,
+    require(g.local_kv_heads >= 1 && g.kv_head_begin == kv,
+            "geometry: the key/value heads are contiguous");
+    require(g.local_heads == g.local_kv_heads * per_kv && g.head_begin == g.kv_head_begin * per_kv,
+            "geometry: the query heads sit on their own key/value heads");
+    if (cfg.num_key_value_heads % world == 0)
+      require(g.local_heads == cfg.num_attention_heads / world &&
+                  g.head_begin == r * g.local_heads &&
+                  g.local_kv_heads == cfg.num_key_value_heads / world,
+              "geometry: equal head shares when the world divides them");
+    require(g.local_inter > 0 && g.local_shared_inter > 0 && g.local_dense_inter > 0 &&
+                g.local_inter % 128 == 0 && g.local_shared_inter % 128 == 0 &&
+                g.local_dense_inter % 128 == 0,
             "geometry: the intermediate slices are whole 128-blocks");
+    require(
+        g.inter_begin == inter && g.shared_inter_begin == shared && g.dense_inter_begin == dense,
+        "geometry: the intermediate slices are contiguous");
+    if (cfg.moe_intermediate_size % (128 * world) == 0)
+      require(
+          g.local_inter == cfg.moe_intermediate_size / world && g.inter_begin == r * g.local_inter,
+          "geometry: equal expert shares when the world divides the blocks");
     require(g.lm_vocab_begin == vocab && g.lm_vocab_count % 128 == 0, "geometry: the head's vocabulary blocks");
     require(g.embed_vocab_begin == embed, "geometry: the embedding's vocabulary rows");
     vocab += g.lm_vocab_count;
     embed += g.embed_vocab_count;
+    kv += g.local_kv_heads;
+    inter += g.local_inter;
+    shared += g.local_shared_inter;
+    dense += g.local_dense_inter;
   }
   require(vocab == cfg.vocab_size && embed == cfg.vocab_size, "geometry: the vocabulary is covered once");
+  require(kv == cfg.num_key_value_heads, "geometry: the key/value heads are covered once");
+  require(inter == cfg.moe_intermediate_size && shared == cfg.shared_intermediate_size &&
+              dense == cfg.first_dense_intermediate_size,
+          "geometry: the intermediate widths are covered once");
 }
 
 void check_world(int world, uint16_t port, const std::string& dir, const ErgoConfig& cfg,
@@ -309,6 +332,57 @@ DGPP_TEST(ergo_tp_loopback_worlds_2_and_4_match_world_1) {
   }
   check_world(2, 29974, dir, cfg, tokens, ref);
   check_world(4, 29975, dir, cfg, tokens, ref);
+  // An uneven world: 4 key/value heads as 2/1/1, 4 expert blocks as 1/1/2.
+  check_world(3, 29976, dir, cfg, tokens, ref);
+}
+
+// Six ranks, the shape of a six-Spark cluster: the release's 8 key/value
+// heads go out as 2/2/1/1/1/1 and no width divides by six. The fixture
+// keeps the release's 8 key/value heads; its 7 expert blocks split as
+// 1/1/1/1/1/2, the shared expert's and the dense MLP's 8 as 1/1/1/1/2/2
+// and the head's 8 vocabulary blocks as 2/2/1/1/1/1.
+std::string six_rank_config_json() {
+  std::string s = ergofx::tiny_config_json();
+  const auto swap = [&](const std::string& from, const std::string& to) {
+    const size_t at = s.find(from);
+    if (at == std::string::npos)
+      throw std::runtime_error("six-rank fixture: '" + from + "' not in the tiny config");
+    s.replace(at, from.size(), to);
+  };
+  swap("\"hidden_size\": 2048", "\"hidden_size\": 4096");
+  swap("\"num_attention_heads\": 16", "\"num_attention_heads\": 32");
+  swap("\"num_key_value_heads\": 4", "\"num_key_value_heads\": 8");
+  swap("\"moe_intermediate_size\": 512", "\"moe_intermediate_size\": 896");
+  swap("\"vocab_size\": 512", "\"vocab_size\": 1024");
+  return s;
+}
+
+DGPP_TEST(ergo_tp_loopback_world_6_uneven_matches_world_1) {
+  const std::string dir = (fs::current_path() / "ergo_tp_fixture_w6").string();
+  const std::string json = six_rank_config_json();
+  const ErgoConfig cfg = ErgoConfig::parse(dgpp::minijson::parse(json).root);
+  ergofx::write_fixture(cfg, dir, json);
+  const std::vector<int64_t> tokens = make_tokens(cfg, 98);
+  Forward ref;
+  {
+    ErgoModel single(cfg, dir, static_cast<int>(tokens.size()), 256);
+    ref.out = single.forward(tokens, true);
+    ref.states = single.captured_states();
+    ref.mids = single.captured_mid_states();
+    ref.embedded = single.captured_embedding();
+  }
+  {
+    const ErgoLocalGeometry g0 =
+        ErgoLocalGeometry::from_config(cfg, 0, 6, dgpp::ErgoHeadSharding::VocabSharded);
+    const ErgoLocalGeometry g5 =
+        ErgoLocalGeometry::from_config(cfg, 5, 6, dgpp::ErgoHeadSharding::VocabSharded);
+    require(g0.local_kv_heads == 2 && g5.local_kv_heads == 1,
+            "six ranks: key/value heads 2/2/1/1/1/1");
+    require(g0.local_inter == 128 && g5.local_inter == 256, "six ranks: expert blocks 1/1/1/1/1/2");
+  }
+  check_world(4, 29977, dir, cfg, tokens, ref);
+  check_world(6, 29978, dir, cfg, tokens, ref);
+  check_world(5, 29979, dir, cfg, tokens, ref);
 }
 
 // engine.ergo_activation_gather: the down projections by output rows, the
