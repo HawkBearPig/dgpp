@@ -757,7 +757,7 @@ void ErgoModel::enqueue_layer(const ErgoLayerResident& r, int T, const WalkRows&
     const int64_t* positions = rows.decode || (rows.run && rows.run->decode_spans) ? rows.pos : nullptr;
     moe_->enqueue_routes(r.moe_w, views_of(r, rows.capture), x_, T, routes, stream_, positions);
     if (rows.decode) prefetch_attention_side(r.layer + 1);
-    if (rows.owned_routes && boundary_ &&
+    if (rows.owned_routes &&
         boundary_->token_partition(routes, T, R * H, /*gather=*/false)) {
       const int per = (T + world_ - 1) / world_;
       const int first = std::min(T, per * rank_);
@@ -803,7 +803,8 @@ ErgoModel::Outputs ErgoModel::run_rows(const RowRun& run) {
   // A single speculative request can fill several rows. Only a batch graph
   // that the engine reserves for concurrent requests can shard its routes.
   rows.owned_routes = run.capture && run.decode && multi_request_graphs_only_ &&
-                      run.batch_requests > 1 && T >= 3;
+                      run.batch_requests > 1 && T >= 3 && boundary_ &&
+                      boundary_->can_partition_tokens(cfg_.num_moe_layers());
   const size_t K = static_cast<size_t>(cfg_.num_experts_per_tok);
   capturing_states_ = run.capture_layers;
   if (run.capture_layers) {

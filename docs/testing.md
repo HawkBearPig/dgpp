@@ -516,6 +516,12 @@ reduction against the canonical BF16 chain. The normal collective watchdogs
 remain enabled. Require every process to exit successfully and report zero
 sanitizer errors and leaks.
 
+On four ranks with both lanes, add `--paired` to exercise Ergo's 32 MiB
+bulk segments and token-partitioned graph collectives. The graph gate changes
+its inputs on each ring rotation and fills non-owner rows with a poison value
+before the gather. It compares every output bit against the rank-order BF16
+reference on every rank.
+
 The normal `DGPP_TEST_FILTER=allreduce_bulk` loopback matrix still exercises
 multiple ranks in one process. On the tested CUDA 13.0 / Compute Sanitizer
 2025.3.1 stack, that shared-context memcheck run stalls at phase transitions;

@@ -245,8 +245,8 @@ class CollectiveBus {
   // Segment-quantized reduce-scatter + allgather over the bulk pool
   // (DESIGN §6.3, the prefill class): for boundaries well above one
   // latency slot. The buffer stripes on the bulk-slot grid; the bus drives
-  // segments of at most bulk_slots x lanes stripes internally (one kernel
-  // launch and one posting wave per segment, within every pool depth) and
+  // one staging and posting wave per segment and phase, within each peer
+  // and lane's slot pool. The bus
   // splits EACH SEGMENT's stripes across the ranks (a contiguous ceil
   // split within the segment), so every rank folds and broadcasts in every
   // segment — a global split had one rank working per segment of a
@@ -366,9 +366,13 @@ class CollectiveBus {
   bool allreduce_record(cudaStream_t capture_stream, const void* device_src,
                         void* device_dst, size_t bf16_elems,
                         std::string* error, bool release_dependents = false, BusTokenPartition partition = {});
-  bool supports_token_partition() const {
+  // A model enabling this automatically reserves one extra node for each
+  // partitioned layer. Explicitly recorded nodes use the caller's budget.
+  bool supports_token_partition(int extra_graph_nodes = 0) const {
     return options_.world_size == 4 && options_.lane_devices.size() == 2 &&
-           options_.latency_transport == BusLatencyTransport::kFlag;
+           options_.latency_transport == BusLatencyTransport::kFlag &&
+           (extra_graph_nodes == 0 ||
+            extra_graph_nodes <= options_.graph_nodes_per_variant - kBusMaxGraphGens);
   }
   bool graph_record_end(std::string* error);
   bool graph_replay_arm(std::string* error, int variant = 0);

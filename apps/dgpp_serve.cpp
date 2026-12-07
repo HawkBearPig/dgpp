@@ -4172,6 +4172,20 @@ int main(int argc, char** argv) {
                   *runtime_manifest, world,
                   dynamic_cast<GlmDsaFamily*>(family.get())->cfg.hidden_size)
             : 0;
+    // Every sharded MoE fold records a gather as well. Preserve the entire
+    // ordinary graph budget, including the drafter and sampling collectives.
+    const auto* ergo_family = dynamic_cast<const ErgoFamily*>(family.get());
+    const int route_graph_nodes =
+        ergo_family && decode_graph && graph_batch_min_live > 1 && max_concurrency > 1 &&
+                decode_rows >= 3 && world == 4 && collective_transport == "flag" &&
+                dgpp::net::configured_lane_devices().size() == 2
+            ? ergo_family->cfg.num_moe_layers()
+            : 0;
+    const int extra_graph_nodes = adapter_graph_nodes + route_graph_nodes;
+    const size_t extra_graph_bytes =
+        static_cast<size_t>(extra_graph_nodes) * dgpp::net::kBusMaxGraphVariants *
+        (sizeof(dgpp::net::BusAllReduceCtl) +
+         dgpp::net::kBusWriteMaxBlocks * sizeof(dgpp::net::BusWriteBlockRecord));
     const auto install_runtime = [&](dgpp::net::CollectiveBus* bus) {
       if (!runtime_manifest) return;
       adapter_base->check_unchanged(ckpt);
@@ -4202,9 +4216,6 @@ int main(int argc, char** argv) {
                   dgpp::adapters::Runtime::serving_scratch_bytes(
                       *runtime_manifest, world, forward_rows,
                       dynamic_cast<GlmDsaFamily*>(family.get())->cfg.hidden_size) +
-                  static_cast<size_t>(adapter_graph_nodes) * dgpp::net::kBusMaxGraphVariants *
-                      (sizeof(dgpp::net::BusAllReduceCtl) +
-                       dgpp::net::kBusWriteMaxBlocks * sizeof(dgpp::net::BusWriteBlockRecord)) +
                   (size_t{64} << 20)
             : 0;
     // The recorded decode graphs, for a family that says what one holds:
@@ -4238,7 +4249,7 @@ int main(int argc, char** argv) {
     const size_t engine_bytes =
         static_cast<size_t>(max_concurrency) * static_cast<size_t>(family->vocab_size()) * 8 +
         static_cast<size_t>(pool_tokens) * 16 + (size_t{64} << 20) + nvme_staging_bytes +
-        adapter_bytes + graph_bytes;
+        adapter_bytes + extra_graph_bytes + graph_bytes;
     // The tier's opening (issue #26), once the engine exists and before any
     // capture: the slab file at the planned capacity, the worker, the
     // staging buffers.
@@ -4410,7 +4421,7 @@ int main(int argc, char** argv) {
       try {
         dgpp::net::BusOptions bus_options = dgpp::fabric_bus_options(
             rank, world, fabric_port, peer, rendezvous_timeout_ms, family->lat_slot_bytes(decode_rows));
-        bus_options.graph_nodes_per_variant += adapter_graph_nodes;
+        bus_options.graph_nodes_per_variant += extra_graph_nodes;
         if (bulk_pace_gbps >= 0) bus_options.bulk_pace_gbps = bulk_pace_gbps;
         if (bulk_inflight >= 0) bus_options.bulk_inflight_per_lane = bulk_inflight;
         bus_options.latency_transport = collective_transport == "write"  ? dgpp::net::BusLatencyTransport::kWrite

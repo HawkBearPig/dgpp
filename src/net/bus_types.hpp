@@ -76,7 +76,7 @@ inline uint64_t bus_fold64(const uint64_t* words, size_t word_count) {
   return hash;
 }
 
-// ---- rendezvous exchange frame (little-endian, version 2) --------------------
+// ---- rendezvous exchange frame (little-endian) --------------------
 // Full-mesh bring-up: every rank's frame lists its QP endpoints for every
 // OTHER rank (peer entries ordered by peer rank ascending), so the listener
 // (rank 0) can distribute everyone's frame to everyone — TP=4 needs no

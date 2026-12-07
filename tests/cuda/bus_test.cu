@@ -1280,6 +1280,8 @@ std::vector<size_t> bulk_case_sizes(bool one_lane) {
 // non-owned row before gathering so a replicated fold or a wrong owner
 // cannot accidentally match the rank-order oracle.
 void partition_replay_cases(CollectiveBus& bus, int rank) {
+  if (!bus.supports_token_partition() || bus.supports_token_partition(1))
+    throw std::runtime_error("an explicit graph can partition but the model needs additional reserved nodes");
   std::string invalid;
   for (const auto bad : {dgpp::net::BusTokenPartition{0, true}, {7, false}, {24, false}})
     if (bus.allreduce_record(nullptr, nullptr, nullptr, 64, &invalid, false, bad) ||

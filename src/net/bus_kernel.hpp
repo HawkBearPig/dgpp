@@ -361,9 +361,9 @@ uint64_t bus_write_chunk_hash(uint32_t gen, uint32_t chunk, const void* lanes496
 // the bulk pool (one-shot's (W-1)x replication is wire-optimal only at
 // W=2; RS+AG pays 2(W-1)/W). The buffer is striped on the bulk-slot grid
 // (stripe = one bulk slot); shards are contiguous stripe ranges per rank
-// (ceil split); the machine processes SEGMENTS of at most
-// bulk_slots x lanes stripes so one kernel launch and one flight step
-// cover a bounded staging/posting/claiming wave within the pool depths.
+// within each segment. One cooperative launch covers each phase. The owner
+// shares bound per-peer staging and the credits needed on each lane. A
+// four-rank paired launch holds 32 stripes per owner across two lanes.
 //
 // Both phases share one sub-range table — each rank's owned stripes of
 // the current segment: RS stages every peer's sub-range TO that peer

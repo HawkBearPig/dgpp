@@ -378,6 +378,9 @@ int main(int argc, char** argv) {
       if (lanes > 0 && static_cast<size_t>(lanes) < bus_options.lane_devices.size())
         bus_options.lane_devices.resize(static_cast<size_t>(lanes));
       bus_options.pair_bulk_segments = collective_transport == "flag";
+      if (graph_steps > 0 && requests > 1 && world == 4 && bus_options.lane_devices.size() == 2 &&
+          bus_options.pair_bulk_segments)
+        bus_options.graph_nodes_per_variant += cfg.num_moe_layers();
       bus = std::make_unique<dgpp::net::CollectiveBus>(bus_options);
       std::string err;
       if (!bus->start(&err)) throw std::runtime_error("rank " + std::to_string(rank) + " bus start: " + err);

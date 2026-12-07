@@ -3729,8 +3729,8 @@ bool CollectiveBus::start(std::string* error) {
     return false;
   }
   // The bulk collective kernel's fixed plan/claim arrays bound the
-  // geometry: segments (bulk_slots x lanes stripes) must fit the plan
-  // tables, and every bulk receive cell (peers x lanes x bulk_slots)
+  // physical pool geometry. Each owner's share fits a plan table, including
+  // the 32 stripes of a paired launch. Every bulk receive cell
   // must fit the claim bitmap — beyond it, claimed cells stop acking
   // (credits never return) and the flight hangs. Config errors must be
   // legible, never a silent overflow.

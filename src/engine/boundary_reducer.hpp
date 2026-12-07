@@ -24,6 +24,7 @@ struct BoundaryReducer {
   virtual void reduce(uint16_t* partial, int rows, int hidden) = 0;
 
   // One recorded reduce-scatter of contiguous token rows, or their dissemination after the owner combines them.
+  virtual bool can_partition_tokens(int /*extra_graph_nodes*/) const { return false; }
   virtual bool token_partition(uint16_t*, int, int, bool) { return false; }
 
   // A rider: `elems` more bf16 elements folded by the SAME collective as the
