@@ -377,6 +377,14 @@ Thus a normal layer has one hidden-vector all-reduce after attention and one
 after FFN/MoE. Prefill may use reduce-scatter/all-gather internally for large
 chunks only if it restores the same replicated boundary and passes parity.
 
+With `engine.ergo_token_owned_decode` enabled, four-rank Ergo on two flag
+lanes splits a captured MoE decode batch by contiguous token rows. Each owner sums its routes in rank
+order, combines them locally and sends the resulting BF16 hidden rows to
+every rank. This requires at least three captured rows and a graph reserved
+for multiple live requests. Single-request graphs use the replicated route
+fold at every speculative depth. The receiver checks the generation and
+payload hash of each chunk, including chunks shared by adjacent owners.
+
 KDA heads and recurrent state are head-sharded. DSA MLA latent and indexer
 caches are replicated because every rank begins with the same hidden state and
 must make the same sparse-token selection; there is no global score gather.
@@ -504,7 +512,9 @@ Algorithm selection is size-based, and both machines are built (§6.3):
   by a per-collective kernel — recorded as graph nodes in the decode step
   (§6.2).
 - prefill chunks: the striped reduce-scatter + allgather over the bulk pool
-  (`allreduce_bulk`), both lanes.
+  (`allreduce_bulk`), both lanes. Four-rank Ergo serving on the flag transport
+  pairs two segments on the 32-slot, 256 KiB geometry. The resulting 32 MiB
+  segment needs 16 credits per peer and lane. Each lane retains its wire pacing.
 - control messages: TCP, never on the CUDA critical path (the roster, §5.3,
   and the admission journal, §11).
 

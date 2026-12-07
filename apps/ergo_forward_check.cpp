@@ -58,6 +58,7 @@
 //                      [--no-layer-windows] the windows inside the attention layer off
 //                      [--layer-rate light|full]  their rate
 //                      [--collective-transport write|flag|send]  the bus's latency transport
+//                      [--ergo-token-owned-decode] opt in to token-owned concurrent graphs
 //                                           (default write, as dgpp-serve)
 //                      [--lanes N]          the bus on the first N of the site's lane devices
 //                      [--bulk-slot-tokens N]  the bus's bulk slot sized to N tokens' route rows
@@ -169,6 +170,7 @@ int main(int argc, char** argv) {
   bool schedule_best_option = false;  // engine.mtp_schedule_best_option
   bool sampling_picker = false;       // the graph engine on the sampling picker, as dgpp-serve builds it
   bool warm_captures = false;         // record every graph variant before the first request, as dgpp-serve does
+  bool ergo_token_owned_decode = false;
   int schedule_options = 0;           // engine.mtp_schedule_options (0: every depth the bus's variants hold)
   float temperature = 0.0f;           // --temperature: the graph requests sample (top-k 16) where above 0
   std::string mtp_draft = "sampled";  // engine.mtp_draft for sampled requests: sampled (this drafter's auto) | greedy
@@ -270,6 +272,7 @@ int main(int argc, char** argv) {
       else if (a == "--schedule-best-option") schedule_best_option = true;
       else if (a == "--sampling-picker") sampling_picker = true;
       else if (a == "--warm-captures") warm_captures = true;
+      else if (a == "--ergo-token-owned-decode") ergo_token_owned_decode = true;
       else if (a == "--schedule-options") schedule_options = std::stoi(next(i));
       else if (a == "--mtp-draft") mtp_draft = next(i);
       else if (a == "--schedule-sampled-scale") schedule_sampled_scale = std::stof(next(i));
@@ -377,6 +380,11 @@ int main(int argc, char** argv) {
                                                                        : dgpp::net::BusLatencyTransport::kSend;
       if (lanes > 0 && static_cast<size_t>(lanes) < bus_options.lane_devices.size())
         bus_options.lane_devices.resize(static_cast<size_t>(lanes));
+      bus_options.pair_bulk_segments = collective_transport == "flag";
+      bus_options.token_owned_graphs = ergo_token_owned_decode;
+      if (ergo_token_owned_decode && graph_steps > 0 && requests > 1 && world == 4 && bus_options.lane_devices.size() == 2 &&
+          bus_options.pair_bulk_segments)
+        bus_options.graph_nodes_per_variant += cfg.num_moe_layers();
       bus = std::make_unique<dgpp::net::CollectiveBus>(bus_options);
       std::string err;
       if (!bus->start(&err)) throw std::runtime_error("rank " + std::to_string(rank) + " bus start: " + err);

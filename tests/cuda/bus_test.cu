@@ -22,6 +22,7 @@
 #include <cuda_runtime.h>
 
 #include "common/cpu_wait.hpp"
+#include "common/cuda_check.hpp"
 #include "common/log.hpp"
 #include "net/bus_kernel.hpp"
 #include "net/collective_bus.hpp"
@@ -1275,16 +1276,97 @@ std::vector<size_t> bulk_case_sizes(bool one_lane) {
           segment + 8192, segment + 8194, 41 * stripe - 32};
 }
 
+// Replay the same graph with new bytes on every rotation. Poison every
+// non-owned row before gathering so a replicated fold or a wrong owner
+// cannot accidentally match the rank-order oracle.
+void partition_replay_cases(CollectiveBus& bus, int rank) {
+  if (!bus.supports_token_partition() || bus.supports_token_partition(1))
+    throw std::runtime_error("an explicit graph can partition but the model needs additional reserved nodes");
+  std::string invalid;
+  for (const auto bad : {dgpp::net::BusTokenPartition{0, true}, {7, false}, {24, false}})
+    if (bus.allreduce_record(nullptr, nullptr, nullptr, 64, &invalid, false, bad) ||
+        invalid.find("token partition") == std::string::npos)
+      throw std::runtime_error("invalid token partition accepted or misdiagnosed");
+  std::mt19937 random(0xd6f04);
+  std::vector<std::pair<unsigned, unsigned>> shapes{
+      {1, 8}, {2, 120}, {3, 248}, {5, 256}, {7, 496}, {8, 8192}, {16, 16384}};
+  for (int i = 0; i < 32; ++i)
+    shapes.emplace_back(1 + random() % 23, 8 * (1 + random() % 384));
+  cudaStream_t stream;
+  DGPP_CUDA_OK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+  for (size_t variant = 0; variant < shapes.size(); ++variant) {
+    const auto [rows, width] = shapes[variant];
+    const size_t n = rows * width;
+    const size_t per = (rows + 3) / 4;
+    const size_t first = std::min<size_t>(rows, rank * per) * width;
+    const size_t last = std::min<size_t>(rows, (rank + 1) * per) * width;
+    uint16_t *input, *output;
+    DGPP_CUDA_OK(cudaMalloc(&input, 2 * n));
+    DGPP_CUDA_OK(cudaMalloc(&output, 2 * n));
+    std::string error;
+    if (!bus.graph_record_begin(&error, static_cast<int>(variant))) throw std::runtime_error(error);
+    DGPP_CUDA_OK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+    if (!bus.allreduce_record(stream, input, output, n, &error, false, {width, false}))
+      throw std::runtime_error(error);
+    if (first) DGPP_CUDA_OK(cudaMemsetAsync(output, 0xff, first * 2, stream));
+    if (last < n) DGPP_CUDA_OK(cudaMemsetAsync(output + last, 0xff, (n - last) * 2, stream));
+    if (!bus.allreduce_record(stream, output, output, n, &error, false, {width, true}))
+      throw std::runtime_error(error);
+    cudaGraph_t graph;
+    cudaGraphExec_t exec;
+    DGPP_CUDA_OK(cudaStreamEndCapture(stream, &graph));
+    if (!bus.graph_record_end(&error)) throw std::runtime_error(error);
+    DGPP_CUDA_OK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+    std::vector<uint16_t> local(n), want(n), got(n);
+    for (int replay = 0; replay < 9; ++replay) {
+      const int seed = static_cast<int>(random() % 100000);
+      std::vector<float> sum(n);
+      for (int r = 0; r < 4; ++r) {
+        std::vector<uint16_t> data;
+        fill_rank_bf16(&data, n, seed + r);
+        for (size_t j = 0; j < n; ++j) sum[j] += dgpp::net::bf16_to_f32(data[j]);
+        if (r == rank) local = std::move(data);
+      }
+      for (size_t j = 0; j < n; ++j) want[j] = dgpp::net::bf16_from_f32_rne(sum[j]);
+      DGPP_CUDA_OK(cudaMemcpyAsync(input, local.data(), n * 2, cudaMemcpyHostToDevice, stream));
+      if (!bus.graph_replay_arm(&error, static_cast<int>(variant))) throw std::runtime_error(error);
+      DGPP_CUDA_OK(cudaGraphLaunch(exec, stream));
+      DGPP_CUDA_OK(cudaMemcpyAsync(got.data(), output, n * 2, cudaMemcpyDeviceToHost, stream));
+      DGPP_CUDA_OK(cudaStreamSynchronize(stream));
+      if (!bus.graph_replay_finish(30000, &error)) throw std::runtime_error(error);
+      if (got != want)
+        throw std::runtime_error("token partition mismatch at shape " + std::to_string(variant) +
+                                 ", replay " + std::to_string(replay));
+    }
+    DGPP_CUDA_OK(cudaGraphExecDestroy(exec));
+    DGPP_CUDA_OK(cudaGraphDestroy(graph));
+    DGPP_CUDA_OK(cudaFree(input));
+    DGPP_CUDA_OK(cudaFree(output));
+  }
+  DGPP_CUDA_OK(cudaStreamDestroy(stream));
+  DGPP_LOG_INFO("rank {}: {} token partition shapes matched on all nine replays", rank, shapes.size());
+}
+
 // One process per GPU, as in serving. This also lets Compute Sanitizer check
 // the real distributed bulk/latency/stream composition without placing every
 // rank's spinning kernels in the same instrumented CUDA context.
 int distributed_bulk_cases(int rank, int world, const std::string& peer,
-                           uint16_t port, bool one_lane) {
+                           uint16_t port, bool one_lane, bool paired) {
   auto options = base_options(rank, port);
   options.world_size = world;
   options.rendezvous_host = rank == 0 ? "" : peer;
   options.launch_consumers = false;
   if (one_lane) options.lane_devices.resize(1);
+  if (paired) {
+    if (world != 4 || options.lane_devices.size() != 2)
+      throw std::invalid_argument("--paired needs four ranks and two lanes");
+    options.latency_transport = BusLatencyTransport::kFlag;
+    options.pair_bulk_segments = true;
+    options.token_owned_graphs = true;
+    options.bulk_slots = 32;
+    options.bulk_inflight_per_lane = 8;
+    options.lat_slot_bytes = 524288;
+  }
   CollectiveBus bus(options);
   std::string error;
   if (!bus.start(&error)) {
@@ -1292,7 +1374,17 @@ int distributed_bulk_cases(int rank, int world, const std::string& peer,
     return 1;
   }
   int failures = 0;
-  for (const size_t elems : bulk_case_sizes(one_lane)) {
+  auto sizes = bulk_case_sizes(one_lane);
+  if (paired) {
+    if (bus.bulk_segment_bytes() != (32u << 20)) throw std::runtime_error("paired segment size");
+    partition_replay_cases(bus, rank);
+    const size_t segment = bus.bulk_segment_bytes() / 2;
+    sizes = {segment / 2 + 6, segment - 2, segment, segment + 2, segment + 131074, 2 * segment + 2};
+    std::mt19937 random(42191);
+    for (int trial = 0; trial < 12; ++trial)
+      sizes.push_back(2 * (1 + random() % segment));
+  }
+  for (const size_t elems : sizes) {
     std::vector<std::vector<uint16_t>> sources(static_cast<size_t>(world));
     for (int r = 0; r < world; ++r) fill_rank_bf16(&sources[static_cast<size_t>(r)], elems, r);
     std::vector<uint16_t> want(elems);
@@ -2827,14 +2919,22 @@ void scenario_world_of_one() {
   dgpp::net::BusRankExchange frame{};
   frame.lane_count = 1;
   frame.peer_count = 1;
+  frame.bulk_segment_stripes = 128;
+  frame.token_owned_graphs = true;
   std::vector<uint8_t> wire(dgpp::net::kBusMaxExchangeBytes);
   const size_t wire_size = dgpp::net::bus_rank_exchange_encode(frame, wire.data(), wire.size());
   dgpp::net::BusRankExchange decoded{};
   CHECK(wire_size > 0 && dgpp::net::bus_rank_exchange_decode(wire.data(), wire_size, &decoded),
         "current collective protocol must round-trip");
-  wire[4] = 1;
+  CHECK(decoded.bulk_segment_stripes == 128, "exchange preserves the segment shape");
+  CHECK(decoded.token_owned_graphs, "exchange preserves the graph ownership setting");
+  wire[7] = 2;
   CHECK(!dgpp::net::bus_rank_exchange_decode(wire.data(), wire_size, &decoded),
-        "old peers must not use the incomplete placement hash");
+        "reject unsupported graph ownership values");
+  wire[7] = 0;
+  wire[4] = dgpp::net::kBusExchangeVersion - 1;
+  CHECK(!dgpp::net::bus_rank_exchange_decode(wire.data(), wire_size, &decoded),
+        "old peers must not join a world that partitions graph nodes");
   BusOptions o = base_options(0, 29899);
   o.world_size = 1;
   CollectiveBus bus(o);
@@ -2955,10 +3055,11 @@ int main(int argc, char** argv) {
   if (argc > 1) {
     int rank = -1, world = 0, port = 29924;
     std::string peer;
-    bool one_lane = false;
+    bool one_lane = false, paired = false;
     try {
       for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
+        if (arg == "--paired") { paired = true; continue; }
         if (arg == "--one-lane") { one_lane = true; continue; }
         if (i + 1 >= argc) throw std::invalid_argument("missing value for " + arg);
         const std::string value = argv[++i];
@@ -2970,8 +3071,8 @@ int main(int argc, char** argv) {
       }
       if ((world != 2 && world != 4) || rank < 0 || rank >= world ||
           (rank != 0 && peer.empty()) || port < 1 || port > 65535)
-        throw std::invalid_argument("use --bulk-rank R --world 2|4 --peer HOST [--port N] [--one-lane]");
-      return distributed_bulk_cases(rank, world, peer, static_cast<uint16_t>(port), one_lane);
+        throw std::invalid_argument("use --bulk-rank R --world 2|4 --peer HOST [--port N] [--one-lane | --paired]");
+      return distributed_bulk_cases(rank, world, peer, static_cast<uint16_t>(port), one_lane, paired);
     } catch (const std::exception& e) {
       DGPP_LOG_ERROR("distributed bulk: {}", e.what());
       return 2;

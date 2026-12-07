@@ -267,6 +267,13 @@ struct BusAllReduceGraphView {
   int release_dependents = 0;
 };
 
+// Only the token-owned flag kernel receives these fields. Replicated
+// replays use the original view size and kernel parameter offsets.
+struct BusTokenGraphView : BusAllReduceGraphView {
+  BusTokenPartition partition;
+  uint32_t (*part_ready)[kBusFlagMaxParts] = nullptr;
+};
+
 // Records one collective node onto `stream` (the caller's capturing
 // stream). The same fold as the eager one-shot (canonical rank order),
 // so a graph replay is bitwise the eager result. `cell` is this node's
@@ -347,6 +354,13 @@ cudaError_t launch_bus_allreduce_flag(const BusAllReduceGraphView& v,
                                       BusWriteBlockRecord* recs,
                                       uint64_t deadline_cycles,
                                       cudaStream_t stream);
+cudaError_t launch_bus_allreduce_flag(const BusTokenGraphView& v,
+                                      int my_rank, const __nv_bfloat16* src,
+                                      __nv_bfloat16* dst, uint32_t elems,
+                                      BusAllReduceCtl* cell,
+                                      BusWriteBlockRecord* recs,
+                                      uint64_t deadline_cycles,
+                                      cudaStream_t stream);
 
 // The host mirror of a chunk's trailer hash: over the 31 data lanes' 496
 // bytes (as laid out in the row) and the (generation, chunk) pair — the
@@ -359,9 +373,9 @@ uint64_t bus_write_chunk_hash(uint32_t gen, uint32_t chunk, const void* lanes496
 // the bulk pool (one-shot's (W-1)x replication is wire-optimal only at
 // W=2; RS+AG pays 2(W-1)/W). The buffer is striped on the bulk-slot grid
 // (stripe = one bulk slot); shards are contiguous stripe ranges per rank
-// (ceil split); the machine processes SEGMENTS of at most
-// bulk_slots x lanes stripes so one kernel launch and one flight step
-// cover a bounded staging/posting/claiming wave within the pool depths.
+// within each segment. One cooperative launch covers each phase. The owner
+// shares bound per-peer staging and the credits needed on each lane. A
+// four-rank paired launch holds 32 stripes per owner across two lanes.
 //
 // Both phases share one sub-range table — each rank's owned stripes of
 // the current segment: RS stages every peer's sub-range TO that peer
@@ -418,7 +432,7 @@ uint64_t bus_write_chunk_hash(uint32_t gen, uint32_t chunk, const void* lanes496
 // (`staged_hashes`, pinned, after the staged counters) before releasing
 // the counters; the engine posts from it instead of hashing 256 KB per
 // stripe on the collective thread.
-constexpr int kBusMaxBulkSegStripes = 64;   // >= bulk_slots * kBusMaxLanes
+constexpr int kBusMaxBulkSegStripes = 64;   // per-peer stripe tables and masks
 constexpr int kBusMaxPeersSized = 8;        // >= kBusMaxPeers
 // Flat bulk receive cells the collective kernel can track (the claimed
 // bitmap behind the deferred-ack flush): peers x lanes x bulk_slots must
@@ -461,7 +475,7 @@ struct BusBulkScratch {
   // worker blocks to fold while later stripes are on the wire (RS: stripe
   // k. AG: peer << 8 | k), how many, and the end of the claims. Zero between
   // segments: a kernel clears them as it exits.
-  uint32_t inc_item[kBusMaxBulkSegStripes];
+  uint32_t inc_item[2 * kBusMaxBulkSegStripes];  // the combined AG arrivals of a paired segment
   uint32_t inc_n;
   uint32_t inc_stop;
   uint64_t prof_ns[4];
@@ -469,6 +483,8 @@ struct BusBulkScratch {
   uint64_t prof_first_ns;   // staged to the first claimed stripe
   uint64_t prof_rounds;     // claim rounds
   uint64_t prof_t_first;    // this segment's first claim (scratch)
+  // Device-local generations shared by the flag receiver blocks, one row per in-flight slot.
+  uint32_t part_ready[kBusWriteRing][kBusFlagMaxParts];
 };
 
 // Per-segment launch plan; `send_payload[p]` in the view is peer p's

@@ -478,6 +478,20 @@ struct GraphRecordReducer final : BoundaryReducer {
                                "rejected: " + err);
   }
 
+  bool can_partition_tokens(int extra_graph_nodes) const override {
+    return bus_.supports_token_partition(extra_graph_nodes);
+  }
+
+  bool token_partition(uint16_t* buffer, int rows, int width, bool gather) override {
+    if (!bus_.supports_token_partition() || rows <= 0 || width <= 0 || width % 8 ||
+        static_cast<size_t>(rows) * width > max_elems_) return false;
+    std::string error;
+    if (!bus_.allreduce_record(stream_, buffer, buffer, static_cast<size_t>(rows) * width, &error, false,
+                               {static_cast<uint32_t>(width), gather}))
+      throw std::runtime_error("recording partitioned token rows: " + error);
+    return true;
+  }
+
   // The rider sits in the stable buffer behind the staged partial, inside
   // the same latency slot, and the recorded node folds both.
   uint16_t* rider(const uint16_t* partial, int rows, int hidden, size_t elems) override {

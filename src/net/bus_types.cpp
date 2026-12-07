@@ -49,14 +49,14 @@ size_t bus_rank_exchange_encode(const BusRankExchange& in, uint8_t* out,
   out[4] = kBusExchangeVersion;
   out[5] = static_cast<uint8_t>(lanes);
   out[6] = static_cast<uint8_t>(peers);
-  out[7] = 0;
+  out[7] = in.token_owned_graphs ? 1 : 0;
   const uint32_t rank = static_cast<uint32_t>(in.rank);
   put_u32(&out[8], rank);
   put_u32(&out[12], in.lat_slots);
   put_u32(&out[16], in.lat_slot_bytes);
   put_u32(&out[20], in.bulk_slots);
   put_u32(&out[24], in.bulk_slot_bytes);
-  // out[28..31] reserved
+  put_u32(&out[28], in.bulk_segment_stripes);
 
   for (size_t peer = 0; peer < peers; ++peer) {
     for (size_t lane = 0; lane < lanes; ++lane) {
@@ -88,7 +88,9 @@ bool bus_rank_exchange_decode(const uint8_t* in, size_t len,
   if (len != kBusExchangeHeaderBytes + peers * lanes * kBusExchangeLaneBytes)
     return false;
 
+  if (in[7] > 1) return false;
   *out = BusRankExchange{};
+  out->token_owned_graphs = in[7] != 0;
   out->rank = static_cast<int32_t>(get_u32(&in[8]));
   out->lane_count = static_cast<uint8_t>(lanes);
   out->peer_count = static_cast<uint8_t>(peers);
@@ -96,6 +98,7 @@ bool bus_rank_exchange_decode(const uint8_t* in, size_t len,
   out->lat_slot_bytes = get_u32(&in[16]);
   out->bulk_slots = get_u32(&in[20]);
   out->bulk_slot_bytes = get_u32(&in[24]);
+  out->bulk_segment_stripes = get_u32(&in[28]);
 
   for (size_t peer = 0; peer < peers; ++peer) {
     for (size_t lane = 0; lane < lanes; ++lane) {

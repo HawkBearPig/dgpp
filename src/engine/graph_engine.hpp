@@ -99,7 +99,7 @@ inline net::BusOptions fabric_bus_options(int rank, int world, uint16_t port,
   // bf16 hidden-4096 rows = 64 KiB). This is only a transport sizing knob;
   // the latency protocol and element-driven kernels are unchanged.
   o.lat_slot_bytes = lat_slot_bytes;
-  // A bulk segment is bulk_slots x lanes stripes, and each costs the bulk
+  // A default bulk segment is bulk_slots x lanes stripes, and each costs the bulk
   // kernel its grid barriers and the wait for the first stripe: 32 slots a
   // lane make a segment of the 64 stripes the kernel's masks hold. A queue
   // pair carries a segment's share of them before any credit returns (the
@@ -590,6 +590,8 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
           "has {} slot{}, so the batch is selected only at full occupancy",
           rank_, batch_min_live, batch_min_live_, slots_,
           slots_ == 1 ? "" : "s");
+    if constexpr (requires { model_->set_graph_batch_min_live(batch_min_live_); })
+      model_->set_graph_batch_min_live(batch_min_live_);
   }
 
   ~GraphEngineAdapter() override {

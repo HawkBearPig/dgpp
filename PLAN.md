@@ -1,5 +1,13 @@
 # DGPP implementation status
 
+## Four-rank Ergo collectives
+
+The two-lane flag transport pairs cooperative segments for long prefill.
+Ergo uses replicated decode by default. Concurrent deployments can enable
+`engine.ergo_token_owned_decode` to assign eligible MoE rows to ranks.
+Single-request graphs retain the replicated route fold at every depth. The selection
+and its numerical contract are described in [the design](DESIGN.md).
+
 ## Runtime adapters and research inference
 
 The opt-in inspection command describes GLM-5.3's modifiable
