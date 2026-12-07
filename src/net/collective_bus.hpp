@@ -62,9 +62,10 @@ struct BusOptions {
   // message, no striping. Bulk pool: striped round-robin across lanes.
   int lat_slots = 32;
   size_t lat_slot_bytes = 8192;  // 4096 hidden x BF16, the decode unit
-  // Pair cooperative segments for the four-rank, two-lane 32 x 256 KiB geometry.
-  bool pair_bulk_segments = false;
   int bulk_slots = 16;
+  // Optional four-rank, two-lane operations. Select each independently.
+  bool pair_bulk_segments = false;
+  bool token_owned_graphs = false;
   size_t bulk_slot_bytes = 262144;
   // Bulk collective pacing: at most this many stripes in
   // flight per (peer, lane) — the ring depth otherwise. The multi-block
@@ -369,7 +370,7 @@ class CollectiveBus {
   // A model enabling this automatically reserves one extra node for each
   // partitioned layer. Explicitly recorded nodes use the caller's budget.
   bool supports_token_partition(int extra_graph_nodes = 0) const {
-    return options_.world_size == 4 && options_.lane_devices.size() == 2 &&
+    return options_.token_owned_graphs && options_.world_size == 4 && options_.lane_devices.size() == 2 &&
            options_.latency_transport == BusLatencyTransport::kFlag &&
            (extra_graph_nodes == 0 ||
             extra_graph_nodes <= options_.graph_nodes_per_variant - kBusMaxGraphGens);

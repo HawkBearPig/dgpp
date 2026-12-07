@@ -1362,6 +1362,7 @@ int distributed_bulk_cases(int rank, int world, const std::string& peer,
       throw std::invalid_argument("--paired needs four ranks and two lanes");
     options.latency_transport = BusLatencyTransport::kFlag;
     options.pair_bulk_segments = true;
+    options.token_owned_graphs = true;
     options.bulk_slots = 32;
     options.bulk_inflight_per_lane = 8;
     options.lat_slot_bytes = 524288;
@@ -1378,7 +1379,10 @@ int distributed_bulk_cases(int rank, int world, const std::string& peer,
     if (bus.bulk_segment_bytes() != (32u << 20)) throw std::runtime_error("paired segment size");
     partition_replay_cases(bus, rank);
     const size_t segment = bus.bulk_segment_bytes() / 2;
-    sizes = {segment / 2 + 6, segment - 2, segment, segment + 2, segment + 131074};
+    sizes = {segment / 2 + 6, segment - 2, segment, segment + 2, segment + 131074, 2 * segment + 2};
+    std::mt19937 random(42191);
+    for (int trial = 0; trial < 12; ++trial)
+      sizes.push_back(2 * (1 + random() % segment));
   }
   for (const size_t elems : sizes) {
     std::vector<std::vector<uint16_t>> sources(static_cast<size_t>(world));
@@ -2916,13 +2920,19 @@ void scenario_world_of_one() {
   frame.lane_count = 1;
   frame.peer_count = 1;
   frame.bulk_segment_stripes = 128;
+  frame.token_owned_graphs = true;
   std::vector<uint8_t> wire(dgpp::net::kBusMaxExchangeBytes);
   const size_t wire_size = dgpp::net::bus_rank_exchange_encode(frame, wire.data(), wire.size());
   dgpp::net::BusRankExchange decoded{};
   CHECK(wire_size > 0 && dgpp::net::bus_rank_exchange_decode(wire.data(), wire_size, &decoded),
         "current collective protocol must round-trip");
   CHECK(decoded.bulk_segment_stripes == 128, "exchange preserves the segment shape");
-  wire[4] = 3;
+  CHECK(decoded.token_owned_graphs, "exchange preserves the graph ownership setting");
+  wire[7] = 2;
+  CHECK(!dgpp::net::bus_rank_exchange_decode(wire.data(), wire_size, &decoded),
+        "reject unsupported graph ownership values");
+  wire[7] = 0;
+  wire[4] = dgpp::net::kBusExchangeVersion - 1;
   CHECK(!dgpp::net::bus_rank_exchange_decode(wire.data(), wire_size, &decoded),
         "old peers must not join a world that partitions graph nodes");
   BusOptions o = base_options(0, 29899);

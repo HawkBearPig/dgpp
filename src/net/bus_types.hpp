@@ -85,7 +85,7 @@ inline uint64_t bus_fold64(const uint64_t* words, size_t word_count) {
 // before any QP transitions (roster precedent: bare closes hide bugs).
 //
 // header (32 bytes):
-//   u32 magic | u8 version | u8 lane_count | u8 peer_count | u8 reserved |
+//   u32 magic | u8 version | u8 lane_count | u8 peer_count | u8 token_owned_graphs |
 //   i32 rank | u32 lat_slots | u32 lat_slot_bytes | u32 bulk_slots |
 //   u32 bulk_slot_bytes | u32 bulk_segment_stripes
 // lane entry (48 bytes):
@@ -105,8 +105,8 @@ constexpr uint32_t kBusGoMagic = 0x4f424744;        // 'DGBO' little-endian
 // Version 2 includes a final u32 in collective placement hashes. Reject
 // older peers before they can disagree on the visibility gate. Version 3
 // (2026-10-19) appends the write ring to the slab layout.
-// Version 4 agrees the bulk segment shape and supports token-partitioned graph nodes.
-constexpr uint8_t kBusExchangeVersion = 4;
+// Version 5 agrees the bulk segment shape and whether token-owned graph nodes are enabled.
+constexpr uint8_t kBusExchangeVersion = 5;
 constexpr size_t kBusExchangeHeaderBytes = 32;
 constexpr size_t kBusExchangeLaneBytes = 48;
 constexpr size_t kBusMaxLanes = 2;
@@ -141,6 +141,7 @@ struct BusRankExchange {
   uint32_t bulk_slots = 0;
   uint32_t bulk_slot_bytes = 0;
   uint32_t bulk_segment_stripes = 0;
+  bool token_owned_graphs = false;
   BusLaneEndpoint peers[kBusMaxPeers][kBusMaxLanes] = {};
 };
 

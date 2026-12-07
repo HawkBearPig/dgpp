@@ -242,7 +242,6 @@ struct CollectiveBus::Impl {
   };
 
   BusOptions opt;
-  uint32_t bulk_segments_per_launch = 1;
   BusSlabLayout layout{};
   std::vector<std::unique_ptr<VerbsDevice>> devices;  // deduped by name
   std::vector<int> peer_ranks;                       // ascending
@@ -567,8 +566,9 @@ struct CollectiveBus::Impl {
     return static_cast<size_t>(opt.bulk_slots) * lane_count() *
            static_cast<size_t>(opt.bulk_slot_bytes);
   }
+  uint32_t bulk_segments_per_launch() const { return opt.pair_bulk_segments ? 2u : 1u; }
   uint32_t bulk_seg_stripes() const {
-    return bulk_segments_per_launch * static_cast<uint32_t>(bulk_arena_row_bytes() / opt.bulk_slot_bytes);
+    return bulk_segments_per_launch() * static_cast<uint32_t>(bulk_arena_row_bytes() / opt.bulk_slot_bytes);
   }
   // Submit-thread handout state (guarded by coll_mu with the queue).
   void* stage_held_ptr = nullptr;
@@ -1245,7 +1245,7 @@ struct CollectiveBus::Impl {
     // that share could never complete one
     // (measured: 32 slots at window 4 stopped at 24 of 48 arrivals).
     const size_t segment_share =
-        (bulk_segments_per_launch * static_cast<size_t>(opt.bulk_slots) + static_cast<size_t>(opt.world_size) - 1) /
+        (bulk_segments_per_launch() * static_cast<size_t>(opt.bulk_slots) + static_cast<size_t>(opt.world_size) - 1) /
         static_cast<size_t>(std::max(opt.world_size, 1));
     const size_t inflight_cap =
         opt.bulk_inflight_per_lane > 0
@@ -3333,6 +3333,7 @@ struct CollectiveBus::Impl {
     ex.lat_slots = static_cast<uint32_t>(opt.lat_slots);
     ex.lat_slot_bytes = static_cast<uint32_t>(opt.lat_slot_bytes);
     ex.bulk_segment_stripes = bulk_seg_stripes();
+    ex.token_owned_graphs = opt.token_owned_graphs;
     ex.bulk_slots = static_cast<uint32_t>(opt.bulk_slots);
     ex.bulk_slot_bytes = static_cast<uint32_t>(opt.bulk_slot_bytes);
     for (size_t p = 0; p < peer_ranks.size(); ++p)
@@ -3414,6 +3415,11 @@ struct CollectiveBus::Impl {
                                  std::to_string(ex_.peer_count));
       *error = "rendezvous: lane/peer count mismatch with rank " +
                std::to_string(peer_out->rank);
+      return false;
+    }
+    if (peer_out->token_owned_graphs != ex_.token_owned_graphs) {
+      *error = "rendezvous: token-owned graph setting mismatch with rank " + std::to_string(peer_out->rank);
+      send_error_frame(conn, *error);
       return false;
     }
     if (peer_out->bulk_segment_stripes != ex_.bulk_segment_stripes) {
@@ -3656,14 +3662,14 @@ CollectiveBus::CollectiveBus(BusOptions options)
   impl_->opt = options_;
   // A paired 128-stripe segment assigns 32 stripes per owner. Each QP uses
   // at most 16 of its 32 slots before the deferred acknowledgments arrive.
-  if (options_.pair_bulk_segments && options_.world_size == 4 && options_.lane_devices.size() == 2 &&
-      options_.bulk_slots == 32 && options_.bulk_slot_bytes == 262144)
-    impl_->bulk_segments_per_launch = 2;
+  impl_->opt.pair_bulk_segments = options_.pair_bulk_segments && options_.world_size == 4 &&
+                                  options_.lane_devices.size() == 2 && options_.bulk_slots == 32 &&
+                                  options_.bulk_slot_bytes == 262144;
   g_live_buses.fetch_add(1, std::memory_order_relaxed);
 }
 
 size_t CollectiveBus::bulk_segment_bytes() const {
-  return impl_->bulk_segments_per_launch * impl_->bulk_arena_row_bytes();
+  return impl_->bulk_segments_per_launch() * impl_->bulk_arena_row_bytes();
 }
 
 CollectiveBus::~CollectiveBus() {

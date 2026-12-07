@@ -262,6 +262,7 @@ struct ClusterConfig {
     // grid of warps as they prove; "send" = payload + doorbell SEND pairs
     // claimed through door cells by one block, hash-gated, acked, credited.
     std::string collective_transport = "write";
+    bool ergo_token_owned_decode = false;
     bool prefill_fold_overlap = true;
     // The decode graph's kernel edges programmatic (2026-10-20): a kernel's
     // blocks scheduled as its predecessor drains, each waiting for the

@@ -2145,6 +2145,7 @@ int main(int argc, char** argv) {
       "    [--fabric-port N (29970)] [--journal-port N (29971)]\n"
       "    [--rendezvous-timeout-ms N (120000)]\n"
       "    [--decode-graph [--mtp | --no-mtp]]\n"
+      "    [--ergo-token-owned-decode (shard concurrent Ergo MoE rows on four ranks and two flag lanes)]\n"
       "    [--graph-batch-min-live N (default min(2, max-concurrency);\n"
       "      must be in [1, max-concurrency])]\n"
       "      (the row batch needs max-concurrency * (1 + mtp depth) <= 8)\n"
@@ -2285,6 +2286,7 @@ int main(int argc, char** argv) {
   std::string prefill_window = "flash";  // the DeepSeek-V4.1 prefill's window attention: flash | scalar
   std::string decode_window = "flash";   // the DeepSeek-V4.1 decode's window attention: flash | scalar
   std::string collective_transport = "write";  // the latency collectives' transport: write | flag | send
+  bool ergo_token_owned_decode = false;
   // The opt-in YaRN rope ramp (engine.rope_scaling): absent = the plain
   // table, the default and the behaviour every earlier build had.
   std::optional<dgpp::RopeScaling> rope_scaling;
@@ -2462,6 +2464,7 @@ int main(int argc, char** argv) {
     prefill_window = e.prefill_window;
     decode_window = e.decode_window;
     collective_transport = e.collective_transport;
+    ergo_token_owned_decode = e.ergo_token_owned_decode;
     rope_scaling = e.rope_scaling;
     embed_sharding = e.embed_sharding;
     mtp_head = e.mtp_head;
@@ -2635,6 +2638,8 @@ int main(int argc, char** argv) {
     else if (a == "--max-connections") max_connections = std::stoi(next());
     else if (a == "--no-eos") no_eos = true;
     else if (a == "--decode-graph") decode_graph = true;
+    else if (a == "--ergo-token-owned-decode") ergo_token_owned_decode = true;
+    else if (a == "--no-ergo-token-owned-decode") ergo_token_owned_decode = false;
     else if (a == "--graph-batch-min-live")
       graph_batch_min_live = std::stoi(next());
     else if (a == "--mtp") {
@@ -3099,6 +3104,7 @@ int main(int argc, char** argv) {
         ws.prefill_window = prefill_window;
         ws.decode_window = decode_window;
         ws.collective_transport = collective_transport;
+        ws.ergo_token_owned_decode = ergo_token_owned_decode;
         ws.rope_scaling = rope_scaling;
         ws.embed_sharding = embed_sharding;
         ws.mtp_head = mtp_head;
@@ -3235,6 +3241,7 @@ int main(int argc, char** argv) {
         prefill_window = ws.prefill_window;
         decode_window = ws.decode_window;
         collective_transport = ws.collective_transport;
+        ergo_token_owned_decode = ws.ergo_token_owned_decode;
         rope_scaling = ws.rope_scaling;
         embed_sharding = ws.embed_sharding;
         mtp_head = ws.mtp_head;
@@ -4176,7 +4183,7 @@ int main(int argc, char** argv) {
     // ordinary graph budget, including the drafter and sampling collectives.
     const auto* ergo_family = dynamic_cast<const ErgoFamily*>(family.get());
     const int route_graph_nodes =
-        ergo_family && decode_graph && graph_batch_min_live > 1 && max_concurrency > 1 &&
+        ergo_token_owned_decode && ergo_family && decode_graph && graph_batch_min_live > 1 && max_concurrency > 1 &&
                 decode_rows >= 3 && world == 4 && collective_transport == "flag" &&
                 dgpp::net::configured_lane_devices().size() == 2
             ? ergo_family->cfg.num_moe_layers()
@@ -4428,6 +4435,7 @@ int main(int argc, char** argv) {
                                         : collective_transport == "flag" ? dgpp::net::BusLatencyTransport::kFlag
                                                                          : dgpp::net::BusLatencyTransport::kSend;
         bus_options.pair_bulk_segments = collective_transport == "flag" && std::string_view(family->name()) == "ergo";
+        bus_options.token_owned_graphs = route_graph_nodes > 0;
         bus = std::make_unique<dgpp::net::CollectiveBus>(bus_options);
         std::string err;
         if (!bus->start(&err))

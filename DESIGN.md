@@ -377,8 +377,8 @@ Thus a normal layer has one hidden-vector all-reduce after attention and one
 after FFN/MoE. Prefill may use reduce-scatter/all-gather internally for large
 chunks only if it restores the same replicated boundary and passes parity.
 
-On the four-rank, two-lane flag transport, Ergo can split a captured MoE
-decode batch by contiguous token rows. Each owner sums its routes in rank
+With `engine.ergo_token_owned_decode` enabled, four-rank Ergo on two flag
+lanes splits a captured MoE decode batch by contiguous token rows. Each owner sums its routes in rank
 order, combines them locally and sends the resulting BF16 hidden rows to
 every rank. This requires at least three captured rows and a graph reserved
 for multiple live requests. Single-request graphs use the replicated route

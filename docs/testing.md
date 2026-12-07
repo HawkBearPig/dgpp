@@ -517,7 +517,8 @@ remain enabled. Require every process to exit successfully and report zero
 sanitizer errors and leaks.
 
 On four ranks with both lanes, add `--paired` to exercise Ergo's 32 MiB
-bulk segments and token-partitioned graph collectives. The graph gate changes
+bulk segments and token-partitioned graph collectives. The bulk gate covers
+segment boundaries and twelve seeded random lengths. The graph gate changes
 its inputs on each ring rotation and fills non-owner rows with a poison value
 before the gather. It compares every output bit against the rank-order BF16
 reference on every rank.

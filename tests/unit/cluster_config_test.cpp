@@ -152,6 +152,8 @@ DGPP_TEST(cluster_config_parses_engine_rope_scaling) {
 }
 
 DGPP_TEST(cluster_config_early_prefill_admission_preserves_automatic_and_explicit_values) {
+  require(!dgpp::serve::parse_cluster_config(engine_json("{}"), "t").engine.ergo_token_owned_decode,
+          "Ergo uses replicated decode by default");
   for (const std::string transport : {"write", "flag", "send"})
     require(dgpp::serve::parse_cluster_config(engine_json("{\"collective_transport\":\"" + transport + "\"}"), "t")
                     .engine.collective_transport == transport,
@@ -186,7 +188,7 @@ DGPP_TEST(cluster_config_parses_fills_defaults_and_derives_the_world) {
                "prefix_min_tokens": 512, "prefix_head_snapshots": false, "prefix_partial_hits": false,
                "prefix_tail_snapshots": false, "model_call_text": false, "mtp_draft": "greedy",
                "mtp_schedule_sampled_scale": 0.5, "mtp_draft_temperature": 0.7, "mtp_verify": "block",
-               "prefill_dense": "streaming", "prefill_fold_overlap": false, "decode_pdl": false, "prefill_window": "scalar", "decode_window": "scalar", "collective_transport": "send",
+               "prefill_dense": "streaming", "prefill_fold_overlap": false, "decode_pdl": false, "prefill_window": "scalar", "decode_window": "scalar", "collective_transport": "send", "ergo_token_owned_decode": true,
                "dflash_batch_rows": 32, "dflash_weights": "fp8", "prefill_group": false,
                "l2_prefetch": false, "l2_prefetch_form": "touch", "l2_prefetch_full_form": "48x4", "l2_prefetch_window_mib": 8,
                "l2_prefetch_boundary_window_mib": 0, "l2_prefetch_boundary_rate": "full",
@@ -211,7 +213,7 @@ DGPP_TEST(cluster_config_parses_fills_defaults_and_derives_the_world) {
               c.engine.mtp_draft == "greedy" && c.engine.mtp_schedule_sampled_scale == 0.5 &&
               c.engine.prefill_dense == "streaming" && !c.engine.prefill_fold_overlap && !c.engine.decode_pdl && c.engine.prefill_window == "scalar" &&
               c.engine.decode_window == "scalar" &&
-              c.engine.collective_transport == "send" &&
+              c.engine.ergo_token_owned_decode && c.engine.collective_transport == "send" &&
               c.engine.mtp_draft_temperature == 0.7 && c.engine.mtp_verify == "block" &&
               c.engine.dflash_batch_rows == 32 && c.engine.dflash_weights == "fp8" && !c.engine.prefill_group &&
               !c.engine.l2_prefetch && c.engine.l2_prefetch_form == "touch" && c.engine.l2_prefetch_full_form == "48x4" &&
