@@ -1805,7 +1805,7 @@ struct CollectiveBus::Impl {
     bool completed = false;
     const bool flew =
         gen_flight_pass(cell, gen, elems, cells, shape.gens, graph.carrier,
-                        &graph.tl, "graph walk", &completed, meta.partition);
+                        &graph.tl, "graph walk", &completed, &meta.partition);
     if (completed) {
       ++graph.walk_seq;
       graph.walk_pub.store(graph.walk_seq, std::memory_order_release);
@@ -1814,6 +1814,62 @@ struct CollectiveBus::Impl {
     }
     return worked || flew;
   }
+
+  template <bool Partitioned>
+  bool post_flag_parts(uint32_t gen, uint32_t row, const uint8_t* src_row, uint32_t elems, uint32_t chunks,
+                       int lanes, BusTokenPartition partition) {
+    // Send one part on every queue pair before sending the next part.
+    // A replicated part chains a flag after its payload. An owned part
+    // carries the arrival generation in its last chunk trailer.
+    const uint32_t run = (chunks + static_cast<uint32_t>(lanes) - 1) / static_cast<uint32_t>(lanes);
+    const uint32_t part_chunks = bus_flag_part_chunks(run);
+    const uint32_t parts = (run + part_chunks - 1) / part_chunks;
+    // Peers from rank + 1 on, so the ranks' first parts go to different
+    // receivers (1 to 2 % of a fold at 147 KiB and above).
+    const size_t first_peer = peer_ranks.empty() ? 0 : peer_index((opt.my_rank + 1) % opt.world_size);
+    for (uint32_t s = 0; s < parts; ++s) {
+      for (size_t pi = 0; pi < peer_ranks.size(); ++pi) {
+        const size_t p = (first_peer + pi) % peer_ranks.size();
+        for (int l = 0; l < lanes; ++l) {
+          uint32_t run_begin = 0, run_end = 0;
+          bus_write_lane_run(chunks, lanes, l, &run_begin, &run_end);
+          uint32_t part_begin = run_begin + s * part_chunks;
+          if (part_begin >= run_end) continue;
+          uint32_t part_end = std::min(run_end, part_begin + part_chunks);
+          if constexpr (Partitioned) {
+            partition.clip(elems, opt.world_size, partition.gather ? opt.my_rank : peer_ranks[p], part_begin, part_end);
+            if (part_begin >= part_end) continue;
+          }
+          LaneState& lane = peers[p][static_cast<size_t>(l)];
+          const size_t off = static_cast<size_t>(part_begin) * kBusWriteChunkBytes;
+          const uint32_t part_bytes =
+              static_cast<uint32_t>(static_cast<size_t>(part_end - part_begin) * kBusWriteChunkBytes);
+          constexpr unsigned wr_count = Partitioned ? 1 : 2;
+          const bool signaled = lane.write_posts % 16 + wr_count >= 16;
+          const uint64_t remote = lane.lane->layout().write_row_remote_addr(lane.peer_endpoint.slab_base, row) + off;
+          std::string error;
+          const bool posted = Partitioned
+              ? lane.lane->post_write(BusPool::kLatency, src_row + off, lane.stage_lkey, part_bytes, remote,
+                                      lane.peer_endpoint.rkey, signaled, &error)
+              : lane.lane->post_write_flagged(
+                    BusPool::kLatency, src_row + off, lane.stage_lkey, part_bytes, remote, gen,
+                    lane.lane->layout().write_flag_remote_addr(lane.peer_endpoint.slab_base, row, s),
+                    lane.peer_endpoint.rkey, signaled, &error);
+          if (!posted) {
+            fail_lane(lane, error);
+            graph_fail("graph row write failed: " + error);
+            return false;
+          }
+          lane.write_posts += wr_count;
+          lane.last_progress = Clock::now();
+          ++lane.stats.posts;
+          lane.stats.bytes_sent += part_bytes;
+        }
+      }
+    }
+    return true;
+  }
+
   // The per-generation flight, shared by the replay walk and the stream
   // collectives (D9): activate before the done check, post each peer's
   // pair from the generation's staging row once the kernel's ready bits
@@ -1826,7 +1882,7 @@ struct CollectiveBus::Impl {
                        const BusAllReduceCtl* cells, int ncells,
                        const std::shared_ptr<BusRequest>& carrier,
                        GraphState::Timeline* tl, const char* what,
-                       bool* completed, BusTokenPartition partition = {}) {
+                       bool* completed, const BusTokenPartition* partition = nullptr) {
     bool worked = false;
     const uint32_t seq = static_cast<uint32_t>(gen);
     const uint64_t ready = acquire_u64(&cell->ready_bits);
@@ -1946,56 +2002,10 @@ struct CollectiveBus::Impl {
       const uint32_t chunks = bus_write_chunks(elems);
       const int lanes = static_cast<int>(lane_count());
       if (flag_transport()) {
-        // The flag transport: each lane's run in parts, every part a WRITE
-        // with its arrival flag chained behind it (bus_types.hpp). The posts
-        // go part by part across the peers and lanes, so every queue pair
-        // has its first part on the wire before any gets its second. Two
-        // work requests a part, the flag last: the sixteenth of a lane's
-        // requests is always a flag, and that one is signaled.
-        const uint32_t run = (chunks + static_cast<uint32_t>(lanes) - 1) / static_cast<uint32_t>(lanes);
-        const uint32_t part_chunks = bus_flag_part_chunks(run);
-        const uint32_t parts = (run + part_chunks - 1) / part_chunks;
-        // Peers from rank + 1 on, so the ranks' first parts go to different
-        // receivers (1 to 2 % of a fold at 147 KiB and above).
-        const size_t first_peer = peer_ranks.empty() ? 0 : peer_index((opt.my_rank + 1) % opt.world_size);
-        for (uint32_t s = 0; s < parts; ++s) {
-          for (size_t pi = 0; pi < peer_ranks.size(); ++pi) {
-            const size_t p = (first_peer + pi) % peer_ranks.size();
-            for (int l = 0; l < lanes; ++l) {
-              uint32_t run_begin = 0, run_end = 0;
-              bus_write_lane_run(chunks, lanes, l, &run_begin, &run_end);
-              uint32_t part_begin = run_begin + s * part_chunks;
-              if (part_begin >= run_end) continue;
-              uint32_t part_end = std::min(run_end, part_begin + part_chunks);
-              partition.clip(elems, opt.world_size, partition.gather ? opt.my_rank : peer_ranks[p], part_begin, part_end);
-              if (part_begin >= part_end) continue;
-              LaneState& lane = peers[p][static_cast<size_t>(l)];
-              const size_t off = static_cast<size_t>(part_begin) * kBusWriteChunkBytes;
-              const uint32_t part_bytes =
-                  static_cast<uint32_t>(static_cast<size_t>(part_end - part_begin) * kBusWriteChunkBytes);
-              const unsigned wr_count = partition.width ? 1 : 2;
-              const bool signaled = lane.write_posts % 16 + wr_count >= 16;
-              const uint64_t remote = lane.lane->layout().write_row_remote_addr(lane.peer_endpoint.slab_base, row) + off;
-              std::string error;
-              const bool posted = partition.width
-                  ? lane.lane->post_write(BusPool::kLatency, src_row + off, lane.stage_lkey, part_bytes, remote,
-                                          lane.peer_endpoint.rkey, signaled, &error)
-                  : lane.lane->post_write_flagged(
-                        BusPool::kLatency, src_row + off, lane.stage_lkey, part_bytes, remote, static_cast<uint32_t>(gen),
-                        lane.lane->layout().write_flag_remote_addr(lane.peer_endpoint.slab_base, row, s),
-                        lane.peer_endpoint.rkey, signaled, &error);
-              if (!posted) {
-                fail_lane(lane, error);
-                graph_fail("graph row write failed: " + error);
-                return true;
-              }
-              lane.write_posts += wr_count;
-              lane.last_progress = Clock::now();
-              ++lane.stats.posts;
-              lane.stats.bytes_sent += part_bytes;
-            }
-          }
-        }
+        const bool posted = partition && partition->width
+            ? post_flag_parts<true>(seq, row, src_row, elems, chunks, lanes, *partition)
+            : post_flag_parts<false>(seq, row, src_row, elems, chunks, lanes, {});
+        if (!posted) return true;
         graph.flight.posted_bits = all_peers_mask();
         graph.flight.progressed_at = Clock::now();
         worked = true;
@@ -5124,7 +5134,7 @@ bool CollectiveBus::allreduce_record(cudaStream_t capture_stream,
   // The replay-stable view: everything baked here must outlive the graph.
   // The recv slabs and the staging block are pinned for the bus's
   // lifetime; src/dst are the caller's contract (documented).
-  BusAllReduceGraphView v{};
+  BusTokenGraphView v{};
   v.part_ready = impl.bulk_scratch->part_ready;
   int vi = 0;
   for (size_t p = 0; p < impl.peer_ranks.size(); ++p)

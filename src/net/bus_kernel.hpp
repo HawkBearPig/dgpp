@@ -265,6 +265,11 @@ struct BusAllReduceGraphView {
   // (kernels/pdl.cuh): the kernel behind it parks beside the round trip
   // with whatever it loaded before its wait.
   int release_dependents = 0;
+};
+
+// Only the token-owned flag kernel receives these fields. Replicated
+// replays use the original view size and kernel parameter offsets.
+struct BusTokenGraphView : BusAllReduceGraphView {
   BusTokenPartition partition;
   uint32_t (*part_ready)[kBusFlagMaxParts] = nullptr;
 };
@@ -343,6 +348,13 @@ cudaError_t launch_bus_allreduce_write(const BusAllReduceGraphView& v,
 // the proof: a chunk that fails its trailer is read again. Results are
 // bitwise the write transport's.
 cudaError_t launch_bus_allreduce_flag(const BusAllReduceGraphView& v,
+                                      int my_rank, const __nv_bfloat16* src,
+                                      __nv_bfloat16* dst, uint32_t elems,
+                                      BusAllReduceCtl* cell,
+                                      BusWriteBlockRecord* recs,
+                                      uint64_t deadline_cycles,
+                                      cudaStream_t stream);
+cudaError_t launch_bus_allreduce_flag(const BusTokenGraphView& v,
                                       int my_rank, const __nv_bfloat16* src,
                                       __nv_bfloat16* dst, uint32_t elems,
                                       BusAllReduceCtl* cell,
