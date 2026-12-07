@@ -119,6 +119,54 @@ struct DFlash2Config {
   int local_q_row(int world) const { return local_heads(world) * head_dim; }
   int local_kv_row(int world) const { return local_kv_heads(world) * head_dim; }
   int local_intermediate(int world) const { return intermediate_size / world; }
+  // A rank's slice in a world that need not divide the heads or the MLP
+  // rows (a world of six, say): key/value heads go out whole with
+  // their query heads, the remainder on the lowest ranks; the MLP rows in
+  // whole 128-blocks, the remainder on the highest ranks. Equal shares,
+  // the local_* figures above, whenever the world divides them.
+  struct TpSlice {
+    int kv_begin = 0, kv_heads = 0, head_begin = 0, heads = 0, inter_begin = 0, inter = 0;
+  };
+  bool tp_splittable(int world) const {
+    if (tp_divisible(world)) return true;
+    return world >= 1 && num_key_value_heads > 0 &&
+           num_attention_heads % num_key_value_heads == 0 && world <= num_key_value_heads &&
+           intermediate_size % 128 == 0 && intermediate_size / 128 >= world;
+  }
+  TpSlice tp_slice(int rank, int world) const {
+    TpSlice s;
+    if (tp_divisible(world)) {
+      s.kv_heads = local_kv_heads(world);
+      s.kv_begin = rank * s.kv_heads;
+      s.heads = local_heads(world);
+      s.head_begin = rank * s.heads;
+      s.inter = local_intermediate(world);
+      s.inter_begin = rank * s.inter;
+      return s;
+    }
+    const int per_kv = num_attention_heads / num_key_value_heads;
+    const int kv_base = num_key_value_heads / world, kv_rem = num_key_value_heads % world;
+    s.kv_heads = kv_base + (rank < kv_rem ? 1 : 0);
+    s.kv_begin = rank * kv_base + (rank < kv_rem ? rank : kv_rem);
+    s.heads = s.kv_heads * per_kv;
+    s.head_begin = s.kv_begin * per_kv;
+    const int blocks = intermediate_size / 128, base = blocks / world, rem = blocks % world;
+    const int first_heavy = world - rem;
+    s.inter_begin = (rank * base + (rank > first_heavy ? rank - first_heavy : 0)) * 128;
+    s.inter = (base + (rank >= first_heavy ? 1 : 0)) * 128;
+    return s;
+  }
+  // The widest slice of any rank, a field at a time (a plan's bound).
+  TpSlice tp_slice_widest(int world) const {
+    TpSlice w;
+    for (int r = 0; r < world; ++r) {
+      const TpSlice s = tp_slice(r, world);
+      w.kv_heads = s.kv_heads > w.kv_heads ? s.kv_heads : w.kv_heads;
+      w.heads = s.heads > w.heads ? s.heads : w.heads;
+      w.inter = s.inter > w.inter ? s.inter : w.inter;
+    }
+    return w;
+  }
   int conv_groups() const { return hidden_size / conv_group_size; }
   // fc's input width: the taps' outputs concatenated.
   int fc_in() const { return static_cast<int>(target_layer_ids.size()) * hidden_size; }

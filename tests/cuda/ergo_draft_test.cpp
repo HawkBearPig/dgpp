@@ -396,8 +396,9 @@ struct RankOutcome {
   Blocks blocks;
 };
 
-void rank_work(int r, const ErgoConfig& cfg, const std::string& dir, const std::string& draft, CollectiveBus* bus,
-               ConstructBarrier* barrier, RankOutcome* out) {
+void rank_work(int r, int world, const ErgoConfig& cfg, const std::string& dir,
+               const std::string& draft, CollectiveBus* bus, ConstructBarrier* barrier,
+               RankOutcome* out) {
   bool arrived = false;
   const auto arrive_once = [&] {
     if (arrived) return;
@@ -407,12 +408,14 @@ void rank_work(int r, const ErgoConfig& cfg, const std::string& dir, const std::
   uint16_t* scratch = nullptr;
   try {
     BusBoundaryReducer reducer(*bus, wait_timeout_ms());
-    ErgoModel m(cfg, dir, kMaxTokens, kCache, ErgoResidency::Resident, &reducer, r, kWorld, 1, false, 0, false, draft);
-    DGPP_CUDA_OK(cudaHostAlloc(reinterpret_cast<void**>(&scratch), sizeof(uint16_t) * dgpp::kPickScratchElems(kWorld),
+    ErgoModel m(cfg, dir, kMaxTokens, kCache, ErgoResidency::Resident, &reducer, r, world, 1, false,
+                0, false, draft);
+    DGPP_CUDA_OK(cudaHostAlloc(reinterpret_cast<void**>(&scratch),
+                               sizeof(uint16_t) * dgpp::kPickScratchElems(world),
                                cudaHostAllocDefault));
     arrive_once();
-    EagerEngineAdapter<ErgoModel> eng(&m, 1,
-                                      dgpp::make_fabric_pick(bus, r, kWorld, scratch, cfg.vocab_size, wait_timeout_ms()));
+    EagerEngineAdapter<ErgoModel> eng(
+        &m, 1, dgpp::make_fabric_pick(bus, r, world, scratch, cfg.vocab_size, wait_timeout_ms()));
     out->blocks = blocks_of(m, eng);
     cudaFreeHost(scratch);
   } catch (const std::exception& e) {
@@ -422,19 +425,28 @@ void rank_work(int r, const ErgoConfig& cfg, const std::string& dir, const std::
   }
 }
 
-Blocks world2_blocks(const ErgoConfig& cfg, const std::string& dir, const std::string& draft, uint16_t port) {
-  std::vector<std::unique_ptr<CollectiveBus>> buses = start_world(kWorld, port);
+Blocks world_blocks(int world, const ErgoConfig& cfg, const std::string& dir,
+                    const std::string& draft, uint16_t port) {
+  std::vector<std::unique_ptr<CollectiveBus>> buses = start_world(world, port);
   require(!buses.empty(), "the loopback bus world failed to start");
-  std::vector<RankOutcome> outs(kWorld);
-  ConstructBarrier barrier(kWorld);
+  std::vector<RankOutcome> outs(static_cast<size_t>(world));
+  ConstructBarrier barrier(world);
   std::vector<std::thread> workers;
-  for (int r = 0; r < kWorld; ++r)
-    workers.emplace_back(rank_work, r, std::cref(cfg), std::cref(dir), std::cref(draft), buses[static_cast<size_t>(r)].get(),
-                         &barrier, &outs[static_cast<size_t>(r)]);
+  for (int r = 0; r < world; ++r)
+    workers.emplace_back(rank_work, r, world, std::cref(cfg), std::cref(dir), std::cref(draft),
+                         buses[static_cast<size_t>(r)].get(), &barrier,
+                         &outs[static_cast<size_t>(r)]);
   for (auto& t : workers) t.join();
   for (const auto& o : outs) require(o.error.empty(), o.error);
-  require(outs[1].blocks == outs[0].blocks, "the ranks of a world propose different blocks");
+  for (int r = 1; r < world; ++r)
+    require(outs[static_cast<size_t>(r)].blocks == outs[0].blocks,
+            "the ranks of a world propose different blocks");
   return outs[0].blocks;
+}
+
+Blocks world2_blocks(const ErgoConfig& cfg, const std::string& dir, const std::string& draft,
+                     uint16_t port) {
+  return world_blocks(kWorld, cfg, dir, draft, port);
 }
 
 // The proposals two drafts of one function share: a block counts up to its
@@ -506,6 +518,24 @@ DGPP_TEST(ergo_draft_packs_are_one_function_at_worlds_1_and_2) {
   same_function(exl3_2, exl3_1, "the EXL3 pack, world 2 against world 1");
   same_function(head_2, head_1, "the head pack, world 2 against world 1");
   head_follows(head_2, exl3_2, "world 2, the head pack");
+}
+
+// An uneven world: three ranks hold the draft's 4 key/value
+// heads as 2/1/1 and its 32 MLP blocks as 10/11/11, and the projection's
+// rows stay whole on every rank (2048 is not three whole 128-row shares).
+// The head pack's 256 rows do not go out in three equal shares of whole
+// blocks, so it is not served here.
+DGPP_TEST(ergo_draft_is_one_function_at_an_uneven_world_of_3) {
+  const ErgoConfig cfg = ergofx::tiny_config();
+  const std::string dir = "ergo_draft_target_fixture";
+  ergofx::write_fixture(dir);
+  const DraftDirs drafts = write_drafts(cfg);
+  const Blocks bf16_1 = world1_blocks(cfg, dir, drafts.bf16);
+  const Blocks exl3_1 = world1_blocks(cfg, dir, drafts.exl3);
+  const Blocks bf16_3 = world_blocks(3, cfg, dir, drafts.bf16, kPort + 6);
+  const Blocks exl3_3 = world_blocks(3, cfg, dir, drafts.exl3, kPort + 7);
+  same_function(bf16_3, bf16_1, "the bf16 checkpoint, world 3 against world 1");
+  same_function(exl3_3, exl3_1, "the EXL3 pack, world 3 against world 1");
 }
 
 // A snapshot behind a multi-row step carries the draft's context too. The

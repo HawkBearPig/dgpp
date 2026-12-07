@@ -46,9 +46,9 @@ void validate_host(const DFlash2Config& cfg, const DFlash2Host& h) {
   cfg.validate_against(
       DFlash2TargetShape{h.hidden, h.target_vocab, h.num_target_layers,
                          h.position_limit > 0 ? h.position_limit : int64_t{h.max_context}});
-  if (!cfg.tp_divisible(h.world))
+  if (!cfg.tp_splittable(h.world) || h.rank < 0 || h.rank >= h.world)
     throw std::invalid_argument(
-        "DFlash2: the drafter's heads / kv heads / MLP rows must divide across the world");
+        "DFlash2: the drafter's heads / kv heads / MLP rows do not split across the world");
   if (h.world > 1 && (!h.boundary || h.boundary() == nullptr))
     throw std::invalid_argument("DFlash2: a TP world needs the host's current boundary reducer");
   if (cfg.exl3_pack() && (h.exl3_ws == nullptr || cfg.backbone != DFlash2Config::Backbone::DSparkQwen3))
@@ -89,11 +89,12 @@ void DFlash2Drafter::init(const DFlash2Host& h, const DFlash2Config& cfg, DFlash
   tap_.assign(h.num_target_layers + 1, -1);
   for (size_t t = 0; t < cfg_.target_layer_ids.size(); ++t)
     tap_[cfg_.target_layer_ids[t]] = static_cast<int>(t);
-  df_nh_ = cfg_.local_heads(h.world);
-  df_kvh_ = cfg_.local_kv_heads(h.world);
-  df_qw_ = cfg_.local_q_row(h.world);
-  df_kvr_ = cfg_.local_kv_row(h.world);
-  df_i_ = cfg_.local_intermediate(h.world);
+  const DFlash2Config::TpSlice slice = cfg_.tp_slice(h.rank, h.world);
+  df_nh_ = slice.heads;
+  df_kvh_ = slice.kv_heads;
+  df_qw_ = slice.heads * cfg_.head_dim;
+  df_kvr_ = slice.kv_heads * cfg_.head_dim;
+  df_i_ = slice.inter;
   w_ = std::move(weights);
   // The draft's rope table: plain at the draft's own theta, or riding the
   // target's YaRN ramp (the same wavelengths at the draft's band — the
@@ -356,13 +357,18 @@ void DFlash2Drafter::plan_entries(const DFlash2Config& cfg, int world, int decod
                                   bool weights_fp8,
                                   std::vector<std::pair<std::string, size_t>>* out,
                                   size_t native_weight_bytes, bool native_activations) {
-  if (!cfg.tp_divisible(world))
-    throw std::invalid_argument("DFlash2 plan: the drafter's heads / kv heads / MLP rows must divide across the world");
-  const size_t H = cfg.hidden_size, I = cfg.local_intermediate(world);
+  if (!cfg.tp_splittable(world))
+    throw std::invalid_argument(
+        "DFlash2 plan: the drafter's heads / kv heads / MLP rows do not split across the world");
+  // The widest rank's slice: equal shares when the world divides them.
+  const DFlash2Config::TpSlice wide = cfg.tp_slice_widest(world);
+  const size_t H = cfg.hidden_size, I = static_cast<size_t>(wide.inter);
   const size_t QR = static_cast<size_t>(cfg.query_rows()), D = cfg.drafts();
   const size_t BW = batch_width(cfg, decode_rows, max_requests);
   const size_t BR = BW * QR, BD = BW * D, CR = rows_cap();
-  const size_t QW = cfg.local_q_row(world), KV = cfg.local_kv_row(world), NH = cfg.local_heads(world);
+  const size_t QW = static_cast<size_t>(wide.heads) * cfg.head_dim,
+               KV = static_cast<size_t>(wide.kv_heads) * cfg.head_dim,
+               NH = static_cast<size_t>(wide.heads);
   const size_t M = static_cast<size_t>(max_tokens), V = static_cast<size_t>(vocab_count);
   if (cfg.backbone == DFlash2Config::Backbone::MiniMaxM3 && native_activations)
     out->push_back({"MiniMax DSpark MXFP8 activation scratch",

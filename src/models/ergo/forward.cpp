@@ -47,8 +47,16 @@ KvPoolShape pool_shape(const ErgoConfig& cfg, int local_kv_heads, int max_reques
   if (draft) {
     if (draft->head_dim != kErgoHeadDim)
       throw std::invalid_argument("ErgoModel: the draft's head width differs from the pool's");
-    shape.kv_heads.insert(shape.kv_heads.end(), static_cast<size_t>(draft->num_hidden_layers),
-                          draft->local_kv_heads(world));
+    // The draft's key/value heads follow the target's split: the same count
+    // goes out by the same rule, so a rank's share of one is its share of
+    // the other (also when the world does not divide them).
+    if (draft->num_key_value_heads % world != 0 &&
+        draft->num_key_value_heads != cfg.num_key_value_heads)
+      throw std::invalid_argument(
+          "ErgoModel: an uneven world needs a draft with the target's key/value head count");
+    shape.kv_heads.insert(
+        shape.kv_heads.end(), static_cast<size_t>(draft->num_hidden_layers),
+        draft->num_key_value_heads % world == 0 ? draft->local_kv_heads(world) : local_kv_heads);
     // The drafter's kernels read and write bf16 rows.
     shape.bf16_tail_layers = draft->num_hidden_layers;
   }
@@ -298,7 +306,8 @@ ErgoModel::ErgoModel(const ErgoConfig& cfg, const std::string& checkpoint_dir, i
       // An EXL3 pack's products are the workspace's only writers: no other
       // product of the draft runs beside them.
       const int W = tp_world;
-      const int Q = draft->local_q_row(W), KV = draft->local_kv_row(W), I = draft->local_intermediate(W);
+      const DFlash2Config::TpSlice sl = draft->tp_slice(tp_rank, W);
+      const int Q = sl.heads * draft->head_dim, KV = sl.kv_heads * draft->head_dim, I = sl.inter;
       size_t need = std::max({exl3_gemm_ws_bytes_for(Q + 2 * KV, H), exl3_gemm_ws_bytes_for(2 * KV, H),
                               exl3_gemm_ws_bytes_for(H, Q), exl3_gemm_ws_bytes_for(I, H), exl3_gemm_ws_bytes_for(H, I),
                               exl3_gemm_ws_bytes_for(W > 1 && H % (W * kExl3Block) == 0 ? H / W : H, H)});
@@ -471,9 +480,10 @@ ErgoModel::MemoryPlan ErgoModel::plan_memory(const ErgoConfig& cfg, int max_toke
   }
   if (draft) {
     std::vector<std::pair<std::string, size_t>> entries;
-    DFlash2Drafter::plan_entries(*draft, tp_world, decode_rows, max_tokens, max_requests,
-                                 draft->own_head() ? int64_t{draft->local_head_rows(tp_world)} : static_cast<int64_t>(V),
-                                 false, &entries, ergo_dspark_weights_bytes(*draft, tp_world, draft_fp8));
+    DFlash2Drafter::plan_entries(
+        *draft, tp_world, decode_rows, max_tokens, max_requests,
+        draft->own_head() ? int64_t{draft->local_head_rows(tp_world)} : static_cast<int64_t>(V),
+        false, &entries, ergo_dspark_weights_bytes(*draft, tp_world, draft_fp8, tp_rank));
     for (const auto& [name, bytes] : entries) plan.add(name, bytes);
     plan.add("draft product workspace", kDraftWorkspaceBytes);
   }
