@@ -3,6 +3,16 @@
 The history by milestone. `PLAN.md` has the milestones' exit gates;
 project procedures and design guidance live in `docs/`.
 
+## Unreleased
+
+- Four-node Ergo serving pairs 16 MiB segments during bulk prefill on the
+  two-lane flag transport with 32 slots per lane and 256 KiB stripes.
+- Set `engine.ergo_token_owned_decode` to `true` to distribute eligible
+  multi-request MoE decode work across the four ranks. Each owner reduces
+  its token rows in rank order and shares the combined BF16 rows. A single
+  request uses the existing replicated collective at every speculative
+  depth. The option defaults to `false`.
+
 ## v0.3.4 — 2026-12-06
 
 - **Ergo's next turn reuses the previous reply.** In an agent loop every
