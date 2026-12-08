@@ -5,6 +5,19 @@ project procedures and design guidance live in `docs/`.
 
 ## Unreleased
 
+- **Ergo ranks can exchange activation slices in place of partial expert
+  rows.** `engine.ergo_activation_gather` gives each rank every expert's
+  down projection by its output rows. The ranks gather their slices of an
+  expert's activation, each computes its own columns of the expert's
+  output, and the columns are gathered. A token sends 10,240 values a layer
+  to each peer where the partial rows send 73,728. On four Sparks with the
+  3.08 bpw pack a 1,024-token prefill chunk takes 1,514 ms against
+  1,754 ms, and a verify pass of six rows 90.2 ms against 94.0 ms. A
+  one-row pass takes 43.0 ms against 41.1 ms. The 3.08 bpw template turns
+  it on. The placement has a resident image of its own, which a first boot
+  writes in about ten minutes a rank, and results differ from the other
+  placement by rounding. [The model's notes](docs/ergo_plan.md) have the
+  measurements.
 - Four-node Ergo serving pairs 16 MiB segments during bulk prefill on the
   two-lane flag transport with 32 slots per lane and 256 KiB stripes.
 - Set `engine.ergo_token_owned_decode` to `true` to distribute eligible
