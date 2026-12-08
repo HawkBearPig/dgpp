@@ -258,12 +258,23 @@ void launch(const uint16_t* act, size_t act_stride, const Exl3Matrix& w, OutT* o
 // the activation rows (which == 2) are read by position too, as the
 // gate-up run form wrote them. A slot whose matrix is narrower (the shared
 // expert's inter, an odd expert's slice) stops at its own width.
+// The 128-block at column `base` of slot (t, j)'s row in a gathered buffer
+// (kernels/moe_launch.hpp): the piece of the rank whose columns hold it.
+__device__ __forceinline__ const uint16_t* gathered_block(const MoeGatheredRows& g, int t, int j, int top_k,
+                                                          int base) {
+  const int piece = j < top_k ? g.routed_piece : g.shared_piece;
+  const int r = base / piece;
+  const int unit = g.units ? g.units[static_cast<size_t>(r) * g.unit_stride + t] : r * g.tokens + t;
+  return g.base + static_cast<size_t>(unit) * g.unit_elems + static_cast<size_t>(j < top_k ? j : top_k) * g.routed_piece +
+         (base - r * piece);
+}
+
 __global__ void exl3_moe_rotate_slots_kernel(const uint16_t* __restrict__ x, size_t x_stride,
                                              const int32_t* __restrict__ ids, const int32_t* __restrict__ order,
                                              const MoeExpertView* __restrict__ views, int slots, int top_k,
                                              int k_max, int shared_view_base, int n_shared, int which,
                                              uint16_t* __restrict__ xh0, uint16_t* __restrict__ xh1,
-                                             size_t xh_stride) {
+                                             size_t xh_stride, MoeGatheredRows g) {
   dgpp_pdl_wait();
   const int lane = threadIdx.x % 32;
   const int gw = static_cast<int>(blockIdx.x) * (static_cast<int>(blockDim.x) / 32) + static_cast<int>(threadIdx.x) / 32;
@@ -279,7 +290,8 @@ __global__ void exl3_moe_rotate_slots_kernel(const uint16_t* __restrict__ x, siz
   const int xrow = which == 2 ? p : t;
   const MoeExpertView v0 = views[vb + which];
   if (base >= v0.exl3_cols) return;
-  const uint16_t* src = x + static_cast<size_t>(xrow) * x_stride + base;
+  const uint16_t* src = g.base ? gathered_block(g, t, slot - t * (top_k + 1), top_k, base)
+                               : x + static_cast<size_t>(xrow) * x_stride + base;
   exl3::rotate_in_warp(src, v0.exl3_suh + base, xh0 + static_cast<size_t>(p) * xh_stride + base, lane);
   if (which == 0) {
     const MoeExpertView v1 = views[vb + 1];
@@ -436,7 +448,8 @@ __global__ void exl3_moe_rotate_segments_kernel(const uint16_t* __restrict__ act
                                                 const MoeSegment* __restrict__ segs,
                                                 const MoeExpertView* __restrict__ views, int which, int k,
                                                 uint16_t* __restrict__ xh0, uint16_t* __restrict__ xh1,
-                                                size_t xh_stride, const int32_t* __restrict__ src_rows) {
+                                                size_t xh_stride, const int32_t* __restrict__ src_rows,
+                                                MoeGatheredRows g, int top_k) {
   dgpp_pdl_wait();
   const int lane = threadIdx.x % 32;
   const MoeSegment seg = segs[blockIdx.y];
@@ -449,7 +462,9 @@ __global__ void exl3_moe_rotate_segments_kernel(const uint16_t* __restrict__ act
   const MoeExpertView v0 = views[seg.expert * 3 + which];
   if (base >= v0.exl3_cols) return;  // the launch's k is the widest matrix's; this expert's may be narrower
   const size_t src_row = src_rows ? static_cast<size_t>(src_rows[row]) : row;
-  const uint16_t* src = act + src_row * act_stride + base;
+  const int g_t = static_cast<int>(src_row) / (top_k + 1);
+  const uint16_t* src = g.base ? gathered_block(g, g_t, static_cast<int>(src_row) - g_t * (top_k + 1), top_k, base)
+                               : act + src_row * act_stride + base;
   exl3::rotate_in_warp(src, v0.exl3_suh + base, xh0 + row * xh_stride + base, lane);
   if (which == 0) {
     const MoeExpertView v1 = views[seg.expert * 3 + 1];
@@ -457,19 +472,26 @@ __global__ void exl3_moe_rotate_segments_kernel(const uint16_t* __restrict__ act
   }
 }
 
+// The grouped product's core: four A tiles (64 rows a block), or eight (128
+// rows) for the chunks whose segments hold that many. The wide form's
+// stage holds twice the rows, so it takes a budget of its own.
+constexpr size_t kGroupedWideBudget = 110 * 1024;
+template <int kBits, int kMT>
+using GroupedCore = Core<kBits, kMT, 8, (kMT > 4 ? kGroupedWideBudget : kSmemBudget)>;
+
 // The grouped kernel: block (x, y) = output block (x % n_blocks) of 64-row
 // group (x / n_blocks) of segment y — the segment's rows against its
 // expert's matrix `which`, the core at up to four A tiles, the rows
 // rotated and scaled into out rows [seg.row0 + 64 g, ...). One width per
 // launch (the routed segments' or the shared segment's).
-template <int kBits, typename OutT>
+template <int kBits, typename OutT, int kMT>
 __global__ __launch_bounds__(kThreads) void exl3_moe_grouped_kernel(const uint16_t* __restrict__ xh, size_t xh_stride,
                                                                     const MoeSegment* __restrict__ segs,
                                                                     const MoeExpertView* __restrict__ views, int which,
                                                                     int n_blocks, OutT* __restrict__ out,
                                                                     size_t out_stride, int k) {
   dgpp_pdl_wait();
-  using C = Core<kBits, 4>;
+  using C = GroupedCore<kBits, kMT>;
   extern __shared__ __align__(16) uint8_t smem[];
   const MoeSegment seg = segs[blockIdx.y];
   const int mg = static_cast<int>(blockIdx.x) / n_blocks, nb = static_cast<int>(blockIdx.x) - mg * n_blocks;
@@ -484,7 +506,7 @@ __global__ __launch_bounds__(kThreads) void exl3_moe_grouped_kernel(const uint16
   const int kk = static_cast<int>(v.exl3_cols) < k ? static_cast<int>(v.exl3_cols) : k;
   const size_t ntb = static_cast<size_t>(kk / kExl3Tile) * C::kTileBytes;
   const size_t grow = static_cast<size_t>(seg.row0) + row0;
-  float c[4][2][4];
+  float c[kMT][2][4];
   C::run(smem, xh + grow * xh_stride, xh_stride, rows, v.payload + static_cast<size_t>(n0 / kExl3Tile) * ntb, ntb, 0,
          kk / kWindowK, c);
   float* sC = reinterpret_cast<float*>(smem);
@@ -500,13 +522,13 @@ __global__ __launch_bounds__(kThreads) void exl3_moe_grouped_kernel(const uint16
 // product. On the same shapes in one process this kernel takes about 1 %
 // longer than the one above (4,988 against 4,900 us on the up projection
 // of a 1,024-token Ergo chunk, alternating layers).
-template <int kBits, typename OutT>
+template <int kBits, typename OutT, int kMT>
 __global__ __launch_bounds__(kThreads) void exl3_moe_grouped_mapped_kernel(
     const uint16_t* __restrict__ xh, size_t xh_stride, const MoeSegment* __restrict__ segs,
     const MoeExpertView* __restrict__ views, int which, int n_blocks, OutT* __restrict__ out, size_t out_stride, int k,
-    const int32_t* out_rows) {
+    const int32_t* out_rows, int relu2) {
   dgpp_pdl_wait();
-  using C = Core<kBits, 4>;
+  using C = GroupedCore<kBits, kMT>;
   extern __shared__ __align__(16) uint8_t smem[];
   const int32_t* volatile late_rows = out_rows;
   const MoeSegment seg = segs[blockIdx.y];
@@ -520,14 +542,14 @@ __global__ __launch_bounds__(kThreads) void exl3_moe_grouped_mapped_kernel(
   const int kk = static_cast<int>(v.exl3_cols) < k ? static_cast<int>(v.exl3_cols) : k;
   const size_t ntb = static_cast<size_t>(kk / kExl3Tile) * C::kTileBytes;
   const size_t grow = static_cast<size_t>(seg.row0) + row0;
-  float c[4][2][4];
+  float c[kMT][2][4];
   C::run(smem, xh + grow * xh_stride, xh_stride, rows, v.payload + static_cast<size_t>(n0 / kExl3Tile) * ntb, ntb, 0,
          kk / kWindowK, c);
   float* sC = reinterpret_cast<float*>(smem);
   C::fragments_to_smem(sC, c);
   __syncthreads();
   const int32_t* const map = late_rows;
-  C::rotate_store_rows(sC, rows, v.exl3_svh + n0, out + n0, out_stride, map + grow);
+  C::rotate_store_rows(sC, rows, v.exl3_svh + n0, out + n0, out_stride, map + grow, relu2 != 0);
 }
 
 // The slot forms' two run classes: the 16-row tile (kMT 1, the deep ring)
@@ -612,51 +634,65 @@ void dispatch_pair(int rb, int sb, F&& f) {
   throw std::invalid_argument("exl3 moe: the (routed, shared) width pair " + std::to_string(rb) + "/" +
                               std::to_string(sb) + " is not compiled");
 }
-template <int kBits, typename OutT>
+template <int kBits, typename OutT, int kMT>
 void launch_grouped(const uint16_t* xh, size_t xh_stride, const MoeSegment* segs, int n_segs, int max_rows,
                     const MoeExpertView* views, int which, OutT* out, size_t out_stride, int n, int k,
-                    cudaStream_t stream, const int32_t* out_rows) {
-  using C = Core<kBits, 4>;
+                    cudaStream_t stream, const int32_t* out_rows, bool relu2) {
+  using C = GroupedCore<kBits, kMT>;
   static bool opted_in = false;
   if (!opted_in) {
-    DGPP_CUDA_OK(cudaFuncSetAttribute(exl3_moe_grouped_kernel<kBits, OutT>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                      static_cast<int>(C::kSmemBytes)));
+    DGPP_CUDA_OK(cudaFuncSetAttribute(exl3_moe_grouped_kernel<kBits, OutT, kMT>,
+                                      cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(C::kSmemBytes)));
     opted_in = true;
   }
-  static_assert(C::kRows == kExl3MoeGroupRows, "the grouped product's rows a block");
+  static_assert(C::kRows == kExl3MoeGroupRows || C::kRows == kExl3MoeWideGroupRows, "the grouped product's rows a block");
   const int n_blocks = n / kExl3Block;
   const int groups = (max_rows + C::kRows - 1) / C::kRows;
   const dim3 grid(static_cast<unsigned>(n_blocks * groups), static_cast<unsigned>(n_segs));
   if (out_rows != nullptr) {
     static bool opted_mapped = false;
     if (!opted_mapped) {
-      DGPP_CUDA_OK(cudaFuncSetAttribute(exl3_moe_grouped_mapped_kernel<kBits, OutT>,
+      DGPP_CUDA_OK(cudaFuncSetAttribute(exl3_moe_grouped_mapped_kernel<kBits, OutT, kMT>,
                                         cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(C::kSmemBytes)));
       opted_mapped = true;
     }
-    exl3_moe_grouped_mapped_kernel<kBits, OutT><<<grid, kThreads, C::kSmemBytes, stream>>>(
-        xh, xh_stride, segs, views, which, n_blocks, out, out_stride, k, out_rows);
+    exl3_moe_grouped_mapped_kernel<kBits, OutT, kMT><<<grid, kThreads, C::kSmemBytes, stream>>>(
+        xh, xh_stride, segs, views, which, n_blocks, out, out_stride, k, out_rows, relu2 ? 1 : 0);
   } else {
-    exl3_moe_grouped_kernel<kBits, OutT><<<grid, kThreads, C::kSmemBytes, stream>>>(xh, xh_stride, segs, views, which,
-                                                                                     n_blocks, out, out_stride, k);
+    exl3_moe_grouped_kernel<kBits, OutT, kMT><<<grid, kThreads, C::kSmemBytes, stream>>>(
+        xh, xh_stride, segs, views, which, n_blocks, out, out_stride, k);
   }
   DGPP_CUDA_OK(cudaGetLastError());
 }
 template <typename OutT>
 void launch_grouped_bits(int bits, const uint16_t* xh, size_t xh_stride, const MoeSegment* segs, int n_segs,
                          int max_rows, const MoeExpertView* views, int which, OutT* out, size_t out_stride, int n,
-                         int k, cudaStream_t stream, const int32_t* out_rows = nullptr) {
+                         int k, cudaStream_t stream, const int32_t* out_rows = nullptr,
+                         int block_rows = kExl3MoeGroupRows, bool relu2 = false) {
   if (n_segs <= 0 || max_rows <= 0) return;
   if (!xh || !segs || !views || !out || n <= 0 || k <= 0 || n % kExl3Block != 0 || k % kExl3Block != 0 ||
-      (xh_stride * 2) % 16 != 0 || out_stride < static_cast<size_t>(n))
+      (xh_stride * 2) % 16 != 0 || out_stride < static_cast<size_t>(n) ||
+      (block_rows != kExl3MoeGroupRows && block_rows != kExl3MoeWideGroupRows) || (relu2 && out_rows == nullptr))
     throw std::invalid_argument("exl3_moe_grouped: shape outside the contract");
+  if (block_rows == kExl3MoeWideGroupRows) {
+    switch (bits) {
+      case 2: launch_grouped<2, OutT, 8>(xh, xh_stride, segs, n_segs, max_rows, views, which, out, out_stride, n, k, stream, out_rows, relu2); break;
+      case 3: launch_grouped<3, OutT, 8>(xh, xh_stride, segs, n_segs, max_rows, views, which, out, out_stride, n, k, stream, out_rows, relu2); break;
+      case 4: launch_grouped<4, OutT, 8>(xh, xh_stride, segs, n_segs, max_rows, views, which, out, out_stride, n, k, stream, out_rows, relu2); break;
+      case 5: launch_grouped<5, OutT, 8>(xh, xh_stride, segs, n_segs, max_rows, views, which, out, out_stride, n, k, stream, out_rows, relu2); break;
+      case 6: launch_grouped<6, OutT, 8>(xh, xh_stride, segs, n_segs, max_rows, views, which, out, out_stride, n, k, stream, out_rows, relu2); break;
+      case 8: launch_grouped<8, OutT, 8>(xh, xh_stride, segs, n_segs, max_rows, views, which, out, out_stride, n, k, stream, out_rows, relu2); break;
+      default: throw std::invalid_argument("exl3_moe_grouped: bit width not compiled");
+    }
+    return;
+  }
   switch (bits) {
-    case 2: launch_grouped<2, OutT>(xh, xh_stride, segs, n_segs, max_rows, views, which, out, out_stride, n, k, stream, out_rows); break;
-    case 3: launch_grouped<3, OutT>(xh, xh_stride, segs, n_segs, max_rows, views, which, out, out_stride, n, k, stream, out_rows); break;
-    case 4: launch_grouped<4, OutT>(xh, xh_stride, segs, n_segs, max_rows, views, which, out, out_stride, n, k, stream, out_rows); break;
-    case 5: launch_grouped<5, OutT>(xh, xh_stride, segs, n_segs, max_rows, views, which, out, out_stride, n, k, stream, out_rows); break;
-    case 6: launch_grouped<6, OutT>(xh, xh_stride, segs, n_segs, max_rows, views, which, out, out_stride, n, k, stream, out_rows); break;
-    case 8: launch_grouped<8, OutT>(xh, xh_stride, segs, n_segs, max_rows, views, which, out, out_stride, n, k, stream, out_rows); break;
+    case 2: launch_grouped<2, OutT, 4>(xh, xh_stride, segs, n_segs, max_rows, views, which, out, out_stride, n, k, stream, out_rows, relu2); break;
+    case 3: launch_grouped<3, OutT, 4>(xh, xh_stride, segs, n_segs, max_rows, views, which, out, out_stride, n, k, stream, out_rows, relu2); break;
+    case 4: launch_grouped<4, OutT, 4>(xh, xh_stride, segs, n_segs, max_rows, views, which, out, out_stride, n, k, stream, out_rows, relu2); break;
+    case 5: launch_grouped<5, OutT, 4>(xh, xh_stride, segs, n_segs, max_rows, views, which, out, out_stride, n, k, stream, out_rows, relu2); break;
+    case 6: launch_grouped<6, OutT, 4>(xh, xh_stride, segs, n_segs, max_rows, views, which, out, out_stride, n, k, stream, out_rows, relu2); break;
+    case 8: launch_grouped<8, OutT, 4>(xh, xh_stride, segs, n_segs, max_rows, views, which, out, out_stride, n, k, stream, out_rows, relu2); break;
     default: throw std::invalid_argument("exl3_moe_grouped: bit width not compiled");
   }
 }
@@ -705,17 +741,28 @@ void launch_exl3_gemm_f32(const uint16_t* act, size_t act_stride, const Exl3Matr
   launch<float>(act, act_stride, w, out, m, n, k, out_stride, stream, ws, ws_bytes);
 }
 
+// A gathered row set's contract: the activation rows only (which == 2),
+// whole 128-blocks a piece, 8-byte aligned pieces.
+static bool gathered_rows_ok(const MoeGatheredRows& g, int which) {
+  if (!g.base) return true;
+  return which == 2 && g.routed_piece > 0 && g.shared_piece > 0 && g.routed_piece % kExl3Block == 0 &&
+         g.shared_piece % kExl3Block == 0 && g.unit_elems > 0 && g.unit_elems % 4 == 0 &&
+         (g.units ? g.unit_stride > 0 : g.tokens > 0);
+}
+
 void launch_exl3_moe_rotate_slots(const uint16_t* x, size_t x_stride, const int32_t* ids, const int32_t* order,
                                   const MoeExpertView* views, int slots, int top_k, int k_max, int shared_view_base,
                                   int n_shared, int which, uint16_t* xh0, uint16_t* xh1, size_t xh_stride,
-                                  cudaStream_t stream) {
+                                  cudaStream_t stream, const MoeGatheredRows& gathered) {
   if (slots <= 0) return;
-  if (!x || !ids || !views || !xh0 || (which == 0 && !xh1) || which < 0 || which > 2 || k_max <= 0 ||
-      k_max % kExl3Block != 0 || (x_stride * 2) % 8 != 0 || (xh_stride * 2) % 8 != 0 || shared_view_base < 0)
+  if ((!x && !gathered.base) || !ids || !views || !xh0 || (which == 0 && !xh1) || which < 0 || which > 2 || k_max <= 0 ||
+      k_max % kExl3Block != 0 || (x_stride * 2) % 8 != 0 || (xh_stride * 2) % 8 != 0 || shared_view_base < 0 ||
+      !gathered_rows_ok(gathered, which))
     throw std::invalid_argument("exl3_moe_rotate_slots: arguments outside the contract");
   const int warps = slots * (k_max / kWindowK);
   exl3_moe_rotate_slots_kernel<<<(warps + 7) / 8, 256, 0, stream>>>(
-      x, x_stride, ids, order, views, slots, top_k, k_max, shared_view_base, n_shared, which, xh0, xh1, xh_stride);
+      x, x_stride, ids, order, views, slots, top_k, k_max, shared_view_base, n_shared, which, xh0, xh1, xh_stride,
+      gathered);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
@@ -754,26 +801,28 @@ void launch_exl3_moe_slot_down(const uint16_t* xh_d, size_t xh_stride, const int
 void launch_exl3_moe_rotate_segments(const uint16_t* act, size_t act_stride, const MoeSegment* segs, int n_segs,
                                      int max_rows, const MoeExpertView* views, int which, int k, uint16_t* xh0,
                                      uint16_t* xh1, size_t xh_stride, cudaStream_t stream,
-                                     const int32_t* src_rows) {
+                                     const int32_t* src_rows, const MoeGatheredRows& gathered, int top_k) {
   if (n_segs <= 0 || max_rows <= 0) return;
   // Rows read through a map are not rotated in place: a row may be the
   // source of several segments' rows.
-  if (!act || !segs || !views || !xh0 || (which == 0 && !xh1) || which < 0 || which > 2 || k <= 0 ||
+  if ((!act && !gathered.base) || !segs || !views || !xh0 || (which == 0 && !xh1) || which < 0 || which > 2 || k <= 0 ||
       k % kExl3Block != 0 || (act_stride * 2) % 8 != 0 || (xh_stride * 2) % 8 != 0 ||
-      (src_rows && (act == xh0 || act == xh1)))
+      (src_rows && act && (act == xh0 || act == xh1)) || !gathered_rows_ok(gathered, which) ||
+      (gathered.base && (!src_rows || top_k <= 0)))
     throw std::invalid_argument("exl3_moe_rotate_segments: arguments outside the contract");
   const int warps = max_rows * (k / kWindowK);
   const dim3 grid(static_cast<unsigned>((warps + 7) / 8), static_cast<unsigned>(n_segs));
   exl3_moe_rotate_segments_kernel<<<grid, 256, 0, stream>>>(act, act_stride, segs, views, which, k, xh0, xh1,
-                                                            xh_stride, src_rows);
+                                                            xh_stride, src_rows, gathered, top_k);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
 void launch_exl3_moe_grouped_bf16(const uint16_t* xh, size_t xh_stride, const MoeSegment* segs, int n_segs,
                                   int max_rows, const MoeExpertView* views, int which, int bits, uint16_t* out,
-                                  size_t out_stride, int n, int k, cudaStream_t stream, const int32_t* out_rows) {
+                                  size_t out_stride, int n, int k, cudaStream_t stream, const int32_t* out_rows,
+                                  int block_rows, bool relu2) {
   launch_grouped_bits<uint16_t>(bits, xh, xh_stride, segs, n_segs, max_rows, views, which, out, out_stride, n, k, stream,
-                                out_rows);
+                                out_rows, block_rows, relu2);
 }
 void launch_exl3_moe_grouped_f32(const uint16_t* xh, size_t xh_stride, const MoeSegment* segs, int n_segs,
                                  int max_rows, const MoeExpertView* views, int which, int bits, float* out,

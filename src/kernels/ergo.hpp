@@ -103,6 +103,66 @@ void ergo_moe_combine(const uint16_t* y, const int32_t* ids, const float* weight
                       float eps, cudaStream_t stream, const int32_t* slot_row = nullptr, int shared_row0 = 0,
                       const int32_t* tokens = nullptr, const int64_t* positions = nullptr);
 
+// ---- the activation exchange (models/ergo/loader.hpp, ErgoPlacement) --------
+// With the down projections sliced by output rows a rank computes its
+// columns of every route's row from the whole activation, so the ranks
+// exchange three things a layer, each as an all-gather of per-rank units: a
+// token's activation pieces, the sums of squares of its route rows over a
+// rank's columns, and its combined output columns. A token's unit of rank
+// r is unit(r, t) = units ? units[r * unit_stride + t] : r * tokens + t
+// (the contiguous layout: world runs of `tokens` units).
+//
+// An activation unit holds a token's routed pieces, routed_piece values
+// each, then its shared piece (shared_piece values).
+inline int ergo_act_unit_elems(int top_k, int routed_piece, int shared_piece) {
+  return top_k * routed_piece + shared_piece;
+}
+// A token's sums of squares: four bf16 a route row, the bytes of the fp32
+// sum as the integers 0 to 255, low byte first. A byte is exact as a bf16
+// through a gather and through a fold in which the other ranks hold zeros.
+inline int ergo_square_unit_elems(int top_k) { return ((top_k + 1) * 4 + 7) / 8 * 8; }
+
+// The slot form's activation rows, by position of `order` (null: the slot
+// index) as the up kernel writes them, into rank `rank`'s units of wire.
+void ergo_act_pack(const uint16_t* act, size_t act_stride, const int32_t* order, int slots, int top_k,
+                   int routed_piece, int shared_piece, uint16_t* wire, const int32_t* units, int unit_stride,
+                   int tokens, int rank, cudaStream_t stream);
+// The grouped form's piece rows. Gathered row i stands at slot
+// slot_of_row[i] = t * (top_k + 1) + j. A routed row goes to row
+// unit(rank, t) * routed_per_unit + j of the units counted in routed pieces,
+// a shared row to row unit(rank, t) * shared_per_unit + shared_offset of the
+// units counted in shared pieces: the rows the up products write.
+void ergo_act_out_rows(const int32_t* slot_of_row, int32_t* act_rows, int tokens, int top_k, int routed_per_unit,
+                       int shared_per_unit, int shared_offset, const int32_t* units, int unit_stride, int rank,
+                       cudaStream_t stream);
+// max(x, 0)^2 in place over rank `rank`'s activation units (the grouped
+// form, whose up products write their rows into the units).
+void ergo_relu2_units(uint16_t* wire, int unit_elems, const int32_t* units, int unit_stride, int tokens, int rank,
+                      cudaStream_t stream);
+// y: bf16 [rows * (top_k + 1), cols] in the slot layout, a rank's columns of
+// every route row. Each row's sum of squares, in the fixed order of the
+// whole row's sum, into rank `rank`'s run of squares (contiguous layout,
+// ergo_square_unit_elems a token).
+void ergo_route_squares(const uint16_t* y, int rows, int cols, int top_k, uint16_t* squares, int rank,
+                        cudaStream_t stream, const int64_t* positions = nullptr);
+// The combine over a rank's columns [col0, col0 + cols) of `hidden`: each
+// route row's normalizer from the ranks' sums of squares, added in rank
+// order, then ergo_moe_combine's chain element for element. out is the
+// rank's units of cols values (the units of the combined rows' gather).
+void ergo_moe_combine_cols(const uint16_t* y, const uint16_t* squares, int world, const int32_t* ids,
+                           const float* weights, const float* expert_scale, const float* shared_scale, uint16_t* out,
+                           const int32_t* units, int unit_stride, int rank, int rows, int hidden, int col0, int cols,
+                           int top_k, float eps, cudaStream_t stream, const int64_t* positions = nullptr);
+// y bf16 [rows, world * cols] from the ranks' units of cols values.
+void ergo_place_cols(const uint16_t* wire, int cols, int world, const int32_t* units, int unit_stride, int rows,
+                     uint16_t* y, cudaStream_t stream);
+
+// dst = src over rank `rank`'s run of run_elems bf16 and zero over the other
+// world - 1 runs (dst may be src): a gather's buffer as the summand of a
+// fold that stands in for the gather.
+void ergo_gather_stage(const uint16_t* src, uint16_t* dst, size_t run_elems, int world, int rank,
+                       cudaStream_t stream);
+
 // A single decode row uses the prefetched shared expert first. Mask this
 // fixed order and initialize the TP route buffer if the row is closed.
 void ergo_prepare_single_routes(const int64_t* position, int32_t* order, uint16_t* routes,

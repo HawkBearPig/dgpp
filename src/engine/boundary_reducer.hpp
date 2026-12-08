@@ -1,4 +1,5 @@
 #pragma once
+#include <cstddef>
 #include <cstdint>
 
 namespace dgpp {
@@ -26,6 +27,21 @@ struct BoundaryReducer {
   // One recorded reduce-scatter of contiguous token rows, or their dissemination after the owner combines them.
   virtual bool can_partition_tokens(int /*extra_graph_nodes*/) const { return false; }
   virtual bool token_partition(uint16_t*, int, int, bool) { return false; }
+
+  // An all-gather of `units` units of unit_elems bf16: on entry a rank holds
+  // the units it owns, on return every rank holds all of them, bit for bit.
+  // gather_owner() names a unit's owner. The default deal is `world` equal
+  // contiguous runs in rank order (units a multiple of world), and
+  // gather_dealt() says when the reducer's gather deals a shape otherwise,
+  // so the caller lays its units out by gather_owner(). all_gather() false:
+  // the shape has no gather form here. The caller then folds the buffer
+  // with zeros in the units it does not own, which gives the same bits for
+  // values a sum with zero leaves alone.
+  virtual bool gather_dealt(int /*units*/, size_t /*unit_elems*/) const { return false; }
+  virtual int gather_owner(int unit, int units, size_t /*unit_elems*/, int world) const {
+    return unit / (units / world);
+  }
+  virtual bool all_gather(uint16_t*, int /*units*/, size_t /*unit_elems*/) { return false; }
 
   // A rider: `elems` more bf16 elements folded by the SAME collective as the
   // staged partial, for a small payload that would otherwise be a collective

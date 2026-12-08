@@ -21,6 +21,8 @@
 //                                           calibration inputs
 //                      [--context TOKENS] [--max-tokens ROWS]
 //                      [--prefill-chunk-tokens N]  engine.prefill_chunk_tokens: the engine's prefill chunk
+//                      [--moe-wide-min-rows N]  a 128-row block for a segment with N rows left (0: none; default 65)
+//                      [--moe-exchange-batch-rows N]  the rows the exchange's grouped form multiplies at a time
 //                      [--no-decode-attention-runs]  engine.decode_attention_runs false: every decode row walks its keys alone
 //                      [--no-draft-attention-runs]  the draft's rows alone on their own walk (a measurement's switch)
 //                      [--world W --rank R --peer HOST --port N] [--streaming]
@@ -171,6 +173,7 @@ int main(int argc, char** argv) {
   bool sampling_picker = false;       // the graph engine on the sampling picker, as dgpp-serve builds it
   bool warm_captures = false;         // record every graph variant before the first request, as dgpp-serve does
   bool ergo_token_owned_decode = false;
+  bool ergo_activation_gather = false;
   int schedule_options = 0;           // engine.mtp_schedule_options (0: every depth the bus's variants hold)
   float temperature = 0.0f;           // --temperature: the graph requests sample (top-k 16) where above 0
   std::string mtp_draft = "sampled";  // engine.mtp_draft for sampled requests: sampled (this drafter's auto) | greedy
@@ -224,6 +227,8 @@ int main(int argc, char** argv) {
       else if (a == "--context") context = std::stoll(next(i));
       else if (a == "--max-tokens") max_tokens = std::stoi(next(i));
       else if (a == "--prefill-chunk-tokens") dgpp::ErgoModel::set_prefill_chunk_tokens(std::stoi(next(i)));
+      else if (a == "--moe-wide-min-rows") dgpp::ErgoMoeLayer::set_wide_min_rows(std::stoi(next(i)));
+      else if (a == "--moe-exchange-batch-rows") dgpp::ErgoMoeLayer::set_exchange_batch_rows(std::stoi(next(i)));
       else if (a == "--no-decode-attention-runs") {
         dgpp::ErgoAttentionLayer::set_decode_runs(false);
         dgpp::DFlash2Drafter::set_causal_runs(false);
@@ -273,6 +278,11 @@ int main(int argc, char** argv) {
       else if (a == "--sampling-picker") sampling_picker = true;
       else if (a == "--warm-captures") warm_captures = true;
       else if (a == "--ergo-token-owned-decode") ergo_token_owned_decode = true;
+      else if (a == "--ergo-activation-gather") {
+        // engine.ergo_activation_gather: the experts' down projections by output rows (a resident image of its own).
+        ergo_activation_gather = true;
+        dgpp::ErgoPlacement::set_down_by_rows(true);
+      }
       else if (a == "--schedule-options") schedule_options = std::stoi(next(i));
       else if (a == "--mtp-draft") mtp_draft = next(i);
       else if (a == "--schedule-sampled-scale") schedule_sampled_scale = std::stof(next(i));
@@ -385,6 +395,11 @@ int main(int argc, char** argv) {
       if (ergo_token_owned_decode && graph_steps > 0 && requests > 1 && world == 4 && bus_options.lane_devices.size() == 2 &&
           bus_options.pair_bulk_segments)
         bus_options.graph_nodes_per_variant += cfg.num_moe_layers();
+      // The activation exchange records three gathers a MoE layer in place of one fold.
+      if (ergo_activation_gather && world == 4 && bus_options.lane_devices.size() == 2 && bus_options.pair_bulk_segments) {
+        bus_options.token_owned_graphs = true;
+        bus_options.graph_nodes_per_variant += 2 * cfg.num_moe_layers();
+      }
       bus = std::make_unique<dgpp::net::CollectiveBus>(bus_options);
       std::string err;
       if (!bus->start(&err)) throw std::runtime_error("rank " + std::to_string(rank) + " bus start: " + err);

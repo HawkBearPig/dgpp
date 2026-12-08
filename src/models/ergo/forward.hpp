@@ -238,6 +238,26 @@ class ErgoModel : public SessionModel<ErgoModel> {
   // ranks) gives every rank every token's row. False: the reducer or the
   // shape has no such form and nothing was done.
   bool fold_routes_owned(const ErgoMoeResident& w, uint16_t* routes, int T, bool capture, const int64_t* positions);
+  // The activation exchange (ErgoPlacement::down_by_rows): a MoE layer's
+  // three gathers of per-rank units (kernels/ergo.hpp). A gather's units
+  // stand as `world` contiguous runs of T, or, where the reducer's gather
+  // deals them (a prefill chunk on the bulk machine), at the places a map
+  // names: unit(r, t) = map[r * max_tokens + t].
+  struct GatherMap {
+    int32_t* d = nullptr;   // device [world][max_tokens]
+    int32_t* h = nullptr;   // pinned
+    int cap = 0;            // the buffer's units
+    int built_for = -1;     // the T the table was last built for
+    int built_units = 0;
+    int units = 0;          // the units of the gather in hand
+    bool dealt = false;     // the table applies to the gather in hand
+  };
+  // Lays out a gather of T tokens' units: the device table, or null for
+  // the contiguous runs.
+  const int32_t* gather_layout(GatherMap& map, size_t unit_elems, int T, bool capture);
+  void gather(uint16_t* buf, const GatherMap& map, size_t unit_elems, int T, bool capture);
+  void enqueue_moe_exchange(const ErgoLayerResident& r, int T, const WalkRows& rows);
+  static int gather_slack_units(size_t unit_elems);
   // The draft's side of a walk. A tapped layer's output, rounded to bf16,
   // goes through its slice of the draft's projection into the drafter's
   // accumulator. draft_embed writes a block's input rows.
@@ -295,6 +315,18 @@ class ErgoModel : public SessionModel<ErgoModel> {
   int32_t* h_owned_ = nullptr;  // pinned [M]
   int owned_for_ = -1;
   int owned_count_ = 0;
+  // The activation exchange's buffers: routes_ then holds this rank's
+  // columns of the route rows, [M x (top_k + 1), hidden / world].
+  uint16_t* act_wire_ = nullptr;  // the activation pieces' units
+  uint16_t* squares_ = nullptr;   // [world x M] units of the route rows' sums of squares
+  uint16_t* out_wire_ = nullptr;  // the combined columns' units (act_wire_ when they fit it)
+  // What the pieces' buffer also holds: out_wire_ and terms_ when they fit.
+  struct ExchangeWire {
+    size_t act_elems = 0, out_elems = 0;
+    bool out_shares = false, terms_share = false;
+  };
+  static ExchangeWire exchange_wire(size_t M, size_t W, size_t H, size_t act_unit, size_t cols);
+  GatherMap act_map_, out_map_, squares_map_;
 
   // The MoE layers' expert-view tables: one per MoE layer on a resident
   // stack (written once), one rewritten per layer on a streaming one.

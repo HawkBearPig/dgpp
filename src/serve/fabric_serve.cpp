@@ -593,6 +593,7 @@ std::string encode_journal_settings(const WorldSettings& s) {
   out += ",\"ctr\":";
   append_json_string(&out, s.collective_transport);
   if (s.ergo_token_owned_decode) out += ",\"ergo_token_owned_decode\":1";
+  if (s.ergo_activation_gather) out += ",\"ergo_activation_gather\":1";
   // The opt-in YaRN ramp: absent when off, so a record from a plain run
   // carries no key at all (an older peer decodes it to "off", which is
   // what it would have run anyway — a world never mixes the two).
@@ -964,6 +965,7 @@ JournalRecord decode_journal_line(std::string_view line) {
     if (const dgpp::minijson::Value* ctr = v.find("ctr")) s.collective_transport = std::string(ctr->as_string());
     else s.collective_transport = "send";
     s.ergo_token_owned_decode = v.find("ergo_token_owned_decode") && flag("ergo_token_owned_decode");
+    s.ergo_activation_gather = v.find("ergo_activation_gather") && flag("ergo_activation_gather");
     // Records without the rope ramp key carry none: the plain table
     // (records before the knob, 2026-09-18, and every plain run since).
     if (const dgpp::minijson::Value* rs = v.find("rs")) {

@@ -179,6 +179,7 @@ struct BusRequest {
   uint32_t bulk_seg_count = 0;     // ceil(C / bulk_seg_stripes)
   uint32_t bulk_stripe_bytes = 0;  // a stripe: a bulk slot, or the caller's unit (reduce_scatter_bulk)
   bool bulk_rs_only = false;       // done after the reduce-scatter phase
+  bool bulk_ag_only = false;       // the allgather phase alone: every stripe already whole on its owner
 
   int outstanding = 0;  // stripes credited back so far are subtracted
   std::vector<BusStripe> stripes;
@@ -1113,7 +1114,7 @@ struct CollectiveBus::Impl {
         req.ctl_seq =
             ctl_seq_counter.fetch_add(1, std::memory_order_relaxed) + 1;
       req.stripe_hashes.assign(peer_ranks.size(), 0);
-      bulk.phase = 0;
+      bulk.phase = req.bulk_ag_only ? 1 : 0;
       bulk.segment = 0;
       bulk.launched = false;
       worked = true;
@@ -4372,7 +4373,7 @@ uint64_t CollectiveBus::allreduce(const void* device_src, void* device_dst,
 
 uint64_t CollectiveBus::allreduce_bulk(const void* device_src, void* device_dst,
                                       size_t bf16_elems, std::string* error) {
-  return submit_bulk(device_src, device_dst, bf16_elems, options_.bulk_slot_bytes / 2, false, error);
+  return submit_bulk(device_src, device_dst, bf16_elems, options_.bulk_slot_bytes / 2, false, false, error);
 }
 
 uint64_t CollectiveBus::reduce_scatter_bulk(const void* device_src, void* device_dst, size_t bf16_elems,
@@ -4382,7 +4383,17 @@ uint64_t CollectiveBus::reduce_scatter_bulk(const void* device_src, void* device
     *error = "a reduce-scatter stripe is a multiple of 64 bytes, at least 4 KiB and at most a bulk slot";
     return 0;
   }
-  return submit_bulk(device_src, device_dst, bf16_elems, stripe_elems, true, error);
+  return submit_bulk(device_src, device_dst, bf16_elems, stripe_elems, true, false, error);
+}
+
+uint64_t CollectiveBus::all_gather_bulk(void* device_buf, size_t bf16_elems, size_t stripe_elems,
+                                        std::string* error) {
+  if (stripe_elems * 2 < kBusMinStripeBytes || (stripe_elems * 2) % 64 != 0 ||
+      stripe_elems * 2 > options_.bulk_slot_bytes) {
+    *error = "an all-gather stripe is a multiple of 64 bytes, at least 4 KiB and at most a bulk slot";
+    return 0;
+  }
+  return submit_bulk(device_buf, device_buf, bf16_elems, stripe_elems, false, true, error);
 }
 
 int CollectiveBus::bulk_stripe_owner(size_t stripe, size_t stripes) const {
@@ -4401,7 +4412,7 @@ int CollectiveBus::bulk_stripe_owner(size_t stripe, size_t stripes) const {
 }
 
 uint64_t CollectiveBus::submit_bulk(const void* device_src, void* device_dst, size_t bf16_elems,
-                                    size_t stripe_elems, bool rs_only, std::string* error) {
+                                    size_t stripe_elems, bool rs_only, bool ag_only, std::string* error) {
   if (impl_->world1) {
     Impl& w = *impl_;
     std::lock_guard<std::mutex> lock(w.w1_mu);
@@ -4482,6 +4493,7 @@ uint64_t CollectiveBus::submit_bulk(const void* device_src, void* device_dst, si
   req->bulk_seg_count = seg_count;
   req->bulk_stripe_bytes = static_cast<uint32_t>(stripe_elems * 2);
   req->bulk_rs_only = rs_only;
+  req->bulk_ag_only = ag_only;
   req->submitted = Clock::now();
   {
     std::lock_guard<std::mutex> lock(impl.registry_mu);
