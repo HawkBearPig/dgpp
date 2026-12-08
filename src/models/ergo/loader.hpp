@@ -16,7 +16,10 @@
 //              kernel transposed to [experts, hidden]) with its selection
 //              bias; the shared expert's up rows and down columns at
 //              8192 / W; every routed expert's up rows and down columns at
-//              4096 / W; the expert norm scales replicated.
+//              4096 / W; the expert norm scales replicated. With
+//              engine.ergo_activation_gather a down projection is the
+//              rank's hidden / W OUTPUT rows over the whole intermediate
+//              width instead (ErgoPlacement).
 //   layer      the four norms replicated; each residual gate as the two
 //              fp32 vectors the stream update multiplies by (branch and
 //              residual, computed once from the checkpoint's weight).
@@ -45,6 +48,25 @@ namespace dgpp {
 
 using ErgoResidency = LoaderResidency;
 using ErgoHeadSharding = LoaderHeadSharding;
+
+// engine.ergo_activation_gather: which slice of an expert's down projection
+// a rank holds at world > 1. By input columns (the default), a rank
+// multiplies its own slice of the activation and its output is a partial of
+// the whole row: the ranks' rows are summed, nine rows of 8,192 values a
+// token because each expert's norm needs the whole row first. By output
+// rows, a rank computes its hidden / W values of every row from the whole
+// activation: the ranks exchange their activation slices (10,240 values a
+// token instead of 73,728), each normalizes and combines its own columns,
+// and the columns are gathered. The bytes a rank reads per token are the
+// same either way. Set before a stream is built or planned, the same on
+// every rank; a resident image is keyed by it.
+struct ErgoPlacement {
+  static void set_down_by_rows(bool on) { down_by_rows_ = on; }
+  static bool down_by_rows() { return down_by_rows_; }
+
+ private:
+  inline static bool down_by_rows_ = false;
+};
 
 // The residual gate of one learned weight (ErgoResidualGate): the stream
 // update is h = branch * b + residual * h with branch = sigmoid(w) and
@@ -90,6 +112,10 @@ struct ErgoMoeResident {
   std::vector<Exl3Matrix> experts;       // [experts * 2]: up [I / W, hidden], down [hidden, I / W]
   int64_t local_inter = 0;               // I / W
   int64_t local_shared_inter = 0;        // S / W
+  // ErgoPlacement::down_by_rows at world > 1: the down matrices are
+  // [hidden / W, I] and [hidden / W, S], the rank's output rows.
+  bool down_by_rows = false;
+  int64_t local_out = 0;                 // the down matrices' output rows here: hidden, or hidden / W
   int up_bits = 0, down_bits = 0, shared_bits = 0;
 };
 
@@ -129,6 +155,8 @@ struct ErgoLocalGeometry {
   int64_t local_inter = 0;         // moe_intermediate_size / W
   int64_t local_shared_inter = 0;  // shared_intermediate_size / W
   int64_t local_dense_inter = 0;   // first_dense_intermediate_size / W
+  bool down_by_rows = false;       // the experts' down projections by output rows (ErgoPlacement, world > 1)
+  int64_t local_out = 0;           // their output rows here: hidden_size, or hidden_size / W
   int lm_vocab_begin = 0, lm_vocab_count = 0;
   int embed_vocab_begin = 0, embed_vocab_count = 0;
   static ErgoLocalGeometry from_config(const ErgoConfig& cfg, int rank, int world, ErgoHeadSharding head);
@@ -144,7 +172,8 @@ struct ErgoLoaderFamily {
   using PresentMap = std::unordered_map<std::string, ErgoTensorDesc>;
   struct Builder;  // models/ergo/loader.cpp
   static const char* who() { return "ergo loader"; }
-  static uint64_t loader_format() { return 1; }
+  // The resident layout's version: the down projections' slicing is part of it.
+  static uint64_t loader_format() { return ErgoPlacement::down_by_rows() ? 2 : 1; }
   static int max_layer(const Config& c) { return c.num_hidden_layers; }
   static int main_layers(const Config& c) { return c.num_hidden_layers; }
   static std::vector<Expected> layer_table(const Config& c, int layer) { return ergo_expected_layer_tensors(c, layer); }

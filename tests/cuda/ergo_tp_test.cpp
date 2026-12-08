@@ -311,4 +311,28 @@ DGPP_TEST(ergo_tp_loopback_worlds_2_and_4_match_world_1) {
   check_world(4, 29975, dir, cfg, tokens, ref);
 }
 
+// engine.ergo_activation_gather: the down projections by output rows, the
+// ranks' activation pieces, sums of squares and combined columns gathered.
+// The same forward against the same reference, at both worlds.
+DGPP_TEST(ergo_tp_activation_exchange_worlds_2_and_4_match_world_1) {
+  const std::string dir = (fs::current_path() / "ergo_tp_exchange_fixture").string();
+  const ErgoConfig cfg = ergofx::tiny_config();
+  ergofx::write_fixture(dir);
+  const std::vector<int64_t> tokens = make_tokens(cfg, 98);
+  Forward ref;
+  {
+    ErgoModel single(cfg, dir, static_cast<int>(tokens.size()), 256);
+    ref.out = single.forward(tokens, true);
+    ref.states = single.captured_states();
+    ref.mids = single.captured_mid_states();
+    ref.embedded = single.captured_embedding();
+  }
+  struct Placement {
+    Placement() { dgpp::ErgoPlacement::set_down_by_rows(true); }
+    ~Placement() { dgpp::ErgoPlacement::set_down_by_rows(false); }
+  } placement;
+  check_world(2, 29978, dir, cfg, tokens, ref);
+  check_world(4, 29979, dir, cfg, tokens, ref);
+}
+
 int main() { return dgpp::test::run_all(); }

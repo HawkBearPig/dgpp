@@ -154,6 +154,11 @@ DGPP_TEST(cluster_config_parses_engine_rope_scaling) {
 DGPP_TEST(cluster_config_early_prefill_admission_preserves_automatic_and_explicit_values) {
   require(!dgpp::serve::parse_cluster_config(engine_json("{}"), "t").engine.ergo_token_owned_decode,
           "Ergo uses replicated decode by default");
+  require(!dgpp::serve::parse_cluster_config(engine_json("{}"), "t").engine.ergo_activation_gather,
+          "Ergo's experts are sliced by input columns by default");
+  require(dgpp::serve::parse_cluster_config(engine_json(R"({"ergo_activation_gather":true})"), "t")
+              .engine.ergo_activation_gather,
+          "engine.ergo_activation_gather is read");
   for (const std::string transport : {"write", "flag", "send"})
     require(dgpp::serve::parse_cluster_config(engine_json("{\"collective_transport\":\"" + transport + "\"}"), "t")
                     .engine.collective_transport == transport,

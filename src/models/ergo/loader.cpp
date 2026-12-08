@@ -238,8 +238,14 @@ struct ErgoLoaderFamily::Builder : WeightBuilder<ErgoExpectedTensor> {
     m.shared_scale = load_f32(p + "shared_expert_output_norm.scale");
     m.local_inter = I;
     m.local_shared_inter = S;
+    // The down projections by input columns, or by the rank's output rows
+    // over the whole intermediate width (ErgoPlacement).
+    const int64_t O = geo.local_out;
+    m.down_by_rows = geo.down_by_rows;
+    m.local_out = O;
     m.shared_up = exl3_load_rows(*this, p + "shared_up_proj", r * S, S);
-    m.shared_down = exl3_load_cols(*this, p + "shared_down_proj", r * S, S);
+    m.shared_down = geo.down_by_rows ? exl3_load_rows(*this, p + "shared_down_proj", r * O, O)
+                                     : exl3_load_cols(*this, p + "shared_down_proj", r * S, S);
     m.up_bits = cfg.up_bits(layer);
     m.down_bits = cfg.down_bits(layer);
     m.shared_bits = cfg.dense_bits(layer);
@@ -248,7 +254,9 @@ struct ErgoLoaderFamily::Builder : WeightBuilder<ErgoExpectedTensor> {
     for (int e = 0; e < E; ++e) {
       const std::string id = "." + std::to_string(e);
       m.experts[static_cast<size_t>(e) * 2] = exl3_load_rows(*this, p + "up_proj" + id, r * I, I);
-      m.experts[static_cast<size_t>(e) * 2 + 1] = exl3_load_cols(*this, p + "down_proj" + id, r * I, I);
+      m.experts[static_cast<size_t>(e) * 2 + 1] =
+          geo.down_by_rows ? exl3_load_rows(*this, p + "down_proj" + id, r * O, O)
+                           : exl3_load_cols(*this, p + "down_proj" + id, r * I, I);
     }
   }
 
@@ -287,6 +295,10 @@ ErgoLocalGeometry ErgoLocalGeometry::from_config(const ErgoConfig& cfg, int rank
   g.local_inter = cfg.moe_intermediate_size / world;
   g.local_shared_inter = cfg.shared_intermediate_size / world;
   g.local_dense_inter = cfg.first_dense_intermediate_size / world;
+  g.down_by_rows = ErgoPlacement::down_by_rows() && world > 1;
+  g.local_out = g.down_by_rows ? cfg.hidden_size / world : cfg.hidden_size;
+  if (g.down_by_rows && (cfg.hidden_size % world != 0 || g.local_out % 128 != 0))
+    throw std::invalid_argument("ergo loader: the experts' output rows do not divide into whole 128-blocks a rank");
   if (head == ErgoHeadSharding::VocabSharded) {
     std::tie(g.lm_vocab_begin, g.lm_vocab_count) = lm_head_slice(cfg, rank, world);
     std::tie(g.embed_vocab_begin, g.embed_vocab_count) = embed_slice(cfg, rank, world);

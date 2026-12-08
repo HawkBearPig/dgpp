@@ -186,7 +186,32 @@ ErgoModel::ErgoModel(const ErgoConfig& cfg, const std::string& checkpoint_dir, i
   resid_ = dev_alloc<float>(M * H);
   x_ = dev_alloc<uint16_t>(M * H);
   y_ = dev_alloc<uint16_t>(M * H);
-  if (cfg_.num_moe_layers() > 0) routes_ = dev_alloc<uint16_t>(M * R * H);
+  if (cfg_.num_moe_layers() > 0) {
+    if (geo.down_by_rows) {
+      // The activation exchange: this rank's columns of the route rows, and
+      // the three gathers' units with room for a dealt layout's spare ones.
+      const size_t W = static_cast<size_t>(world_), cols = static_cast<size_t>(geo.local_out);
+      const size_t act_unit = static_cast<size_t>(
+          ergo_act_unit_elems(cfg_.num_experts_per_tok, static_cast<int>(geo.local_inter),
+                              static_cast<int>(geo.local_shared_inter)));
+      const size_t sq_unit = static_cast<size_t>(ergo_square_unit_elems(cfg_.num_experts_per_tok));
+      routes_ = dev_alloc<uint16_t>(M * R * cols);
+      act_map_.cap = static_cast<int>(W * M) + gather_slack_units(act_unit);
+      out_map_.cap = static_cast<int>(W * M) + gather_slack_units(cols);
+      act_wire_ = dev_alloc<uint16_t>(static_cast<size_t>(act_map_.cap) * act_unit);
+      out_wire_ = dev_alloc<uint16_t>(static_cast<size_t>(out_map_.cap) * cols);
+      squares_ = dev_alloc<uint16_t>(W * M * sq_unit);
+      DGPP_CUDA_OK(cudaMemset(act_wire_, 0, static_cast<size_t>(act_map_.cap) * act_unit * 2));
+      DGPP_CUDA_OK(cudaMemset(out_wire_, 0, static_cast<size_t>(out_map_.cap) * cols * 2));
+      DGPP_CUDA_OK(cudaMemset(squares_, 0, W * M * sq_unit * 2));
+      for (GatherMap* m : {&act_map_, &out_map_}) {
+        m->d = dev_alloc<int32_t>(W * M);
+        m->h = pinned_alloc<int32_t>(W * M);
+      }
+    } else {
+      routes_ = dev_alloc<uint16_t>(M * R * H);
+    }
+  }
   // The boundary windows' budget (engine.l2_prefetch_boundary_window_mib).
   prefetch_window_bytes_ = l2_prefetch_settings().boundary_window_bytes;
   {
@@ -302,6 +327,13 @@ ErgoModel::~ErgoModel() {
   cudaFree(x_);
   cudaFree(y_);
   cudaFree(routes_);
+  cudaFree(act_wire_);
+  cudaFree(out_wire_);
+  cudaFree(squares_);
+  for (GatherMap* m : {&act_map_, &out_map_}) {
+    cudaFree(m->d);
+    cudaFreeHost(m->h);
+  }
   cudaFree(terms_);
   cudaFree(d_owned_);
   cudaFreeHost(h_owned_);
@@ -387,7 +419,19 @@ ErgoModel::MemoryPlan ErgoModel::plan_memory(const ErgoConfig& cfg, int max_toke
     const size_t moe_layers = static_cast<size_t>(cfg.num_moe_layers());
     const size_t K = static_cast<size_t>(cfg.num_experts_per_tok);
     size_t dev = core_dev + M * H * 4 + 2 * M * H * 2 + M * kErgoHeadDim * 4 + (kErgoHeadDim / 2) * 4;
-    if (moe_layers > 0) dev += M * R * H * 2;
+    if (moe_layers > 0 && geo.down_by_rows) {
+      // The activation exchange: the route rows' columns here, and the gathers' units and tables.
+      const size_t W = static_cast<size_t>(tp_world), cols = static_cast<size_t>(geo.local_out);
+      const size_t act_unit = static_cast<size_t>(
+          ergo_act_unit_elems(cfg.num_experts_per_tok, static_cast<int>(geo.local_inter),
+                              static_cast<int>(geo.local_shared_inter)));
+      const size_t sq_unit = static_cast<size_t>(ergo_square_unit_elems(cfg.num_experts_per_tok));
+      dev += M * R * cols * 2 + (W * M + static_cast<size_t>(gather_slack_units(act_unit))) * act_unit * 2 +
+             (W * M + static_cast<size_t>(gather_slack_units(cols))) * cols * 2 + W * M * sq_unit * 2 + 2 * W * M * 4;
+      core_pin += 2 * W * M * 4;
+    } else if (moe_layers > 0) {
+      dev += M * R * H * 2;
+    }
     if (tp_world > 1) dev += M * 3 * H * 2;
     plan.add("activations (session core, residual, branch io, route rows)", dev, core_pin + moe_layers * M * K * 8);
   }
@@ -517,6 +561,97 @@ bool ErgoModel::fold_routes_owned(const ErgoMoeResident& w, uint16_t* routes, in
   moe_->enqueue_combine(w, routes, owned_count_, y_, stream_, d_owned_, positions);
   fold(y_, T, static_cast<int>(H), false);
   return true;
+}
+
+// ---------------------------------------------------------------------------
+// The activation exchange (ErgoPlacement::down_by_rows).
+// ---------------------------------------------------------------------------
+// A dealt layout's spare units: the bus deals a segment's stripes among the
+// ranks to within one stripe, so a rank reaches its T units a few stripes
+// past world x T. Two megabytes of units cover eight stripes of a bulk slot.
+int ErgoModel::gather_slack_units(size_t unit_elems) {
+  return static_cast<int>((size_t{2} << 20) / (unit_elems * 2)) + 8;
+}
+
+const int32_t* ErgoModel::gather_layout(GatherMap& map, size_t unit_elems, int T, bool capture) {
+  map.units = world_ * T;
+  map.dealt = !capture && boundary_ && map.d && boundary_->gather_dealt(world_ * T, unit_elems);
+  if (!map.dealt) return nullptr;
+  if (map.built_for != T) {
+    // Enough units that every rank owns T of them, each rank's tokens in
+    // the order of its units.
+    int units = world_ * T;
+    std::vector<int> have(static_cast<size_t>(world_));
+    for (int round = 0;; ++round) {
+      if (units > map.cap || round > 64 || !boundary_->gather_dealt(units, unit_elems))
+        throw std::runtime_error("ErgoModel: no gather layout gives every rank " + std::to_string(T) + " units");
+      std::fill(have.begin(), have.end(), 0);
+      for (int u = 0; u < units; ++u) {
+        const int owner = boundary_->gather_owner(u, units, unit_elems, world_);
+        if (owner < 0 || owner >= world_) throw std::logic_error("ErgoModel: a gather unit has no owner");
+        int& n = have[static_cast<size_t>(owner)];
+        if (n < T) map.h[static_cast<size_t>(owner) * max_tokens_ + n] = u;
+        ++n;
+      }
+      const int least = *std::min_element(have.begin(), have.end());
+      if (least >= T) break;
+      units += (T - least) * world_;
+    }
+    DGPP_CUDA_OK(cudaMemcpyAsync(map.d, map.h, static_cast<size_t>(world_) * max_tokens_ * sizeof(int32_t),
+                                 cudaMemcpyHostToDevice, stream_));
+    map.built_for = T;
+    map.built_units = units;
+    DGPP_LOG_INFO("ergo rank {}: a gather of {} tokens' units of {} bf16 as {} dealt units", rank_, T, unit_elems,
+                  units);
+  }
+  map.units = map.built_units;
+  return map.d;
+}
+
+void ErgoModel::gather(uint16_t* buf, const GatherMap& map, size_t unit_elems, int T, bool capture) {
+  if (!boundary_) return;
+  const size_t run = static_cast<size_t>(T) * unit_elems;
+  if (capture) {
+    // A recorded gather of the ranks' runs. A bus without one folds the
+    // runs with zeros in the other ranks' places through the recorder's
+    // staged buffer.
+    if (boundary_->token_partition(buf, world_, static_cast<int>(run), /*gather=*/true)) return;
+    uint16_t* staged = boundary_->stage(world_ * T, static_cast<int>(unit_elems));
+    if (staged == nullptr) throw std::runtime_error("run_rows: a capture gather does not fit the recorder's staged buffer");
+    ergo_gather_stage(buf, staged, run, world_, rank_, stream_);
+    boundary_->reduce(staged, world_ * T, static_cast<int>(unit_elems));
+    copy_rows_bf16(buf, staged, world_ * T, static_cast<int>(unit_elems), stream_);
+    return;
+  }
+  if (map.dealt) {
+    if (!boundary_->stream_ordered()) DGPP_CUDA_OK(cudaStreamSynchronize(stream_));
+    if (!boundary_->all_gather(buf, map.units, unit_elems))
+      throw std::logic_error("ErgoModel: the reducer dealt a gather's units and has no gather for them");
+    return;
+  }
+  ergo_gather_stage(buf, buf, run, world_, rank_, stream_);
+  fold(buf, world_ * T, static_cast<int>(unit_elems), false);
+}
+
+// A MoE layer's branch: the ranks' activation pieces gathered, each rank's
+// columns of the route rows, those rows' sums of squares gathered, the
+// combine over the rank's columns, and the columns gathered into y_.
+void ErgoModel::enqueue_moe_exchange(const ErgoLayerResident& r, int T, const WalkRows& rows) {
+  const int64_t* positions = rows.decode || (rows.run && rows.run->decode_spans) ? rows.pos : nullptr;
+  const size_t act_unit = static_cast<size_t>(moe_->act_unit_elems());
+  const size_t cols = static_cast<size_t>(moe_->out_cols());
+  const MoeExpertView* views = views_of(r, rows.capture);
+  const int32_t* act_units = gather_layout(act_map_, act_unit, T, rows.capture);
+  moe_->enqueue_up_pieces(r.moe_w, views, x_, T, act_wire_, act_units, routes_, stream_, positions);
+  gather(act_wire_, act_map_, act_unit, T, rows.capture);
+  moe_->enqueue_down_cols(r.moe_w, views, T, act_wire_, act_units, routes_, squares_, stream_, positions);
+  if (rows.decode) prefetch_attention_side(r.layer + 1);
+  gather_layout(squares_map_, static_cast<size_t>(moe_->square_unit_elems()), T, rows.capture);
+  gather(squares_, squares_map_, static_cast<size_t>(moe_->square_unit_elems()), T, rows.capture);
+  const int32_t* out_units = gather_layout(out_map_, cols, T, rows.capture);
+  moe_->enqueue_combine_cols(r.moe_w, routes_, squares_, T, out_wire_, out_units, stream_, positions);
+  gather(out_wire_, out_map_, cols, T, rows.capture);
+  ergo_place_cols(out_wire_, static_cast<int>(cols), world_, out_units, max_tokens_, T, y_, stream_);
 }
 
 // ---------------------------------------------------------------------------
@@ -751,6 +886,9 @@ void ErgoModel::enqueue_layer(const ErgoLayerResident& r, int T, const WalkRows&
     if (rows.decode) prefetch_attention_side(r.layer + 1);
     fold(ffn_out, T, H, rows.capture);  // the down projection's partial
     branch = ffn_out;
+  } else if (moe_->exchanges_activations()) {
+    enqueue_moe_exchange(r, T, rows);
+    branch = y_;
   } else {
     const int R = moe_->routes_per_token();
     uint16_t* routes = stage(routes_, T * R, H, rows.capture);

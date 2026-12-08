@@ -263,6 +263,11 @@ struct ClusterConfig {
     // claimed through door cells by one block, hash-gated, acked, credited.
     std::string collective_transport = "write";
     bool ergo_token_owned_decode = false;
+    // Ergo at world > 1: a rank holds every expert's down projection by its
+    // output rows, and the ranks exchange activation slices, sums of squares
+    // and combined columns in place of nine partial rows a token
+    // (models/ergo/loader.hpp, ErgoPlacement). A resident image of its own.
+    bool ergo_activation_gather = false;
     bool prefill_fold_overlap = true;
     // The decode graph's kernel edges programmatic (2026-10-20): a kernel's
     // blocks scheduled as its predecessor drains, each waiting for the

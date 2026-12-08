@@ -339,6 +339,8 @@ ClusterConfig parse_cluster_config(const std::string& json, const std::string& w
             fail(what, "'" + ek + "' must be \"flash\" or \"scalar\"");
         } else if (p.key == "ergo_token_owned_decode") {
           e.ergo_token_owned_decode = boolean(x, ek, what);
+        } else if (p.key == "ergo_activation_gather") {
+          e.ergo_activation_gather = boolean(x, ek, what);
         } else if (p.key == "collective_transport") {
           e.collective_transport = text(x, ek, what);
           if (e.collective_transport != "write" && e.collective_transport != "flag" &&

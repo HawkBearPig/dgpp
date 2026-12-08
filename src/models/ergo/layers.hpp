@@ -172,6 +172,36 @@ class ErgoMoeLayer {
   const float* weights() const { return d_weights_; }
   int routes_per_token() const { return router_.top_k + 1; }
 
+  // ---- the activation exchange (ErgoPlacement::down_by_rows, world > 1) -------
+  // The down projections are the rank's output rows, so a route's row needs
+  // the whole activation: the ranks gather their activation pieces, each
+  // computes its columns of every route row, they gather those rows' sums
+  // of squares, each normalizes and combines its own columns, and the model
+  // gathers the columns. Three steps around the model's three gathers. A
+  // gather's buffer holds per-rank units, a token's at unit(r, t) = units ?
+  // units[r * max_tokens + t] : r * tokens + t (kernels/ergo.hpp).
+  bool exchanges_activations() const { return gather_; }
+  int act_unit_elems() const { return router_.top_k * inter_loc_ + shared_loc_; }
+  int square_unit_elems() const;
+  int out_cols() const { return out_loc_; }
+  // 1. The router, the up projections and the squared ReLU: this rank's
+  //    activation pieces into its units of act_wire. routes: the route
+  //    rows' buffer of step 2 (a closed single row's rows are zeroed here).
+  void enqueue_up_pieces(const ErgoMoeResident& w, const MoeExpertView* views, const uint16_t* x, int tokens,
+                         uint16_t* act_wire, const int32_t* act_units, uint16_t* routes, cudaStream_t stream,
+                         const int64_t* positions = nullptr);
+  // 2. Behind the activations' gather: the down projections over the whole
+  //    rows into routes [T * (top_k + 1), out_cols] (the slot layout), and
+  //    each row's sum of squares into this rank's run of `squares`.
+  void enqueue_down_cols(const ErgoMoeResident& w, const MoeExpertView* views, int tokens, const uint16_t* act_wire,
+                         const int32_t* act_units, uint16_t* routes, uint16_t* squares, cudaStream_t stream,
+                         const int64_t* positions = nullptr);
+  // 3. Behind the squares' gather: the combine over this rank's columns
+  //    into its units of out_wire (out_cols values a token).
+  void enqueue_combine_cols(const ErgoMoeResident& w, const uint16_t* routes, const uint16_t* squares, int tokens,
+                            uint16_t* out_wire, const int32_t* out_units, cudaStream_t stream,
+                            const int64_t* positions = nullptr);
+
   static size_t scratch_bytes(const ErgoConfig& cfg, const ErgoLocalGeometry& geo, int max_tokens);
 
  private:
@@ -206,6 +236,18 @@ class ErgoMoeLayer {
   MoeSegment* h_sub_ = nullptr;    // pinned
   uint16_t* d_gather_ = nullptr;   // [M * (top_k + 1), hidden]: the gathered rows, rotated in place
   uint16_t* d_gact_ = nullptr;     // [M * (top_k + 1), inter_max]: the activations, rotated in place
+  // The activation exchange's state. The pieces are the rank's slices of
+  // the intermediate widths (inter_loc_, shared_loc_); the down matrices
+  // take the whole widths (inter_full_, shared_full_) and write out_loc_
+  // columns.
+  bool gather_ = false;
+  int world_ = 1, rank_ = 0;
+  int inter_loc_ = 0, shared_loc_ = 0, inter_full_ = 0, shared_full_ = 0, out_loc_ = 0;
+  const int32_t* step_order_ = nullptr;  // the slot form's order and runs of the step in hand
+  const int32_t* step_runs_ = nullptr;
+  int n_sub_ = 0;                        // the grouped form's routed sub-segments of the step in hand
+  int32_t* d_act_row_ = nullptr;   // [M * (top_k + 1)]: gathered row -> its piece's row in this rank's units
+  uint16_t* d_gfull_ = nullptr;    // [M * top_k, inter_full] then [M, shared_full]: the whole activation rows, rotated
 };
 
 }  // namespace dgpp

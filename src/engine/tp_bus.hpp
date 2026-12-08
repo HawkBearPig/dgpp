@@ -92,6 +92,27 @@ struct BusBoundaryReducer final : BoundaryReducer {
     return bus_.bulk_stripe_owner(static_cast<size_t>(unit) / per, stripes) == bus_.my_rank();
   }
 
+  // The bulk class's gather: the bus deals a segment's stripes among the
+  // ranks, as many units a stripe as fit a bulk slot.
+  bool gather_dealt(int units, size_t unit_elems) const override {
+    return units_per_stripe(unit_elems) != 0 && static_cast<size_t>(units) * unit_elems > 2 * max_elems_;
+  }
+  int gather_owner(int unit, int units, size_t unit_elems, int world) const override {
+    if (!gather_dealt(units, unit_elems)) return BoundaryReducer::gather_owner(unit, units, unit_elems, world);
+    const size_t per = units_per_stripe(unit_elems);
+    const size_t stripes = (static_cast<size_t>(units) + per - 1) / per;
+    return bus_.bulk_stripe_owner(static_cast<size_t>(unit) / per, stripes);
+  }
+  bool all_gather(uint16_t* buf, int units, size_t unit_elems) override {
+    if (!gather_dealt(units, unit_elems) || staged_ != nullptr) return false;
+    const size_t per = units_per_stripe(unit_elems);
+    std::string err;
+    const uint64_t id = bus_.all_gather_bulk(buf, static_cast<size_t>(units) * unit_elems, per * unit_elems, &err);
+    if (id == 0) throw std::runtime_error("boundary all-gather: rejected: " + err);
+    wait_collective(id, "boundary all-gather");
+    return true;
+  }
+
   // The Q0 probe: one eager collective over a device scratch buffer, after
   // the fold (no handout may be held). Clamped to one latency slot.
   void probe(int rows, int cols) override {
