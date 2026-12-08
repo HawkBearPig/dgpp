@@ -147,6 +147,11 @@ void launch_exl3_moe_slot_down(const uint16_t* xh_d, size_t xh_stride, const int
 // up to this many rows of a segment. A segment table whose segments hold no
 // more rows than this launches no block without work.
 constexpr int kExl3MoeGroupRows = 64;
+// The wide block: twice the rows against one pass over the matrix, for the
+// chunks whose segments hold them (block_rows of the bf16 launch). relu2
+// (with out_rows): the rows' squared ReLU is stored, bitwise what a pass
+// over the stored rows writes.
+constexpr int kExl3MoeWideGroupRows = 128;
 // src_rows (nullable): row r of the segment table's numbering is read from
 // row src_rows[r] of `act`, which then must not be xh0 or xh1.
 // gathered (which == 2 only): row r is read from the pieces of a gathered
@@ -160,7 +165,8 @@ void launch_exl3_moe_rotate_segments(const uint16_t* act, size_t act_stride, con
 void launch_exl3_moe_grouped_bf16(const uint16_t* xh, size_t xh_stride, const MoeSegment* segs, int n_segs,
                                   int max_rows, const MoeExpertView* views, int which, int bits, uint16_t* out,
                                   size_t out_stride, int n, int k, cudaStream_t stream,
-                                  const int32_t* out_rows = nullptr);
+                                  const int32_t* out_rows = nullptr, int block_rows = kExl3MoeGroupRows,
+                                  bool relu2 = false);
 void launch_exl3_moe_grouped_f32(const uint16_t* xh, size_t xh_stride, const MoeSegment* segs, int n_segs,
                                  int max_rows, const MoeExpertView* views, int which, int bits, float* out,
                                  size_t out_stride, int n, int k, cudaStream_t stream);

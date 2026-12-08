@@ -4,7 +4,7 @@
   "release": "",
   "engine": {
     "max_concurrency": 4,
-    "kv_capacity": 491520,
+    "kv_capacity": 481280,
     "kv_dtype": "fp8",
     "default_max_tokens": 32768,
     "queue_limit": 8,
@@ -12,6 +12,8 @@
     "decode_graph": true,
     "collective_transport": "flag",
     "ergo_activation_gather": true,
+    "prefill_chunk_tokens": 2048,
+    "prefill_idle_floor_tokens": 2048,
     "mtp": false,
     "dflash_model": "HawkBearPig/Ergo-dspark-EXL3-4bit-english-code",
     "mtp_schedule": true,

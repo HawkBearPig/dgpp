@@ -96,7 +96,7 @@ ErgoWindowShape ErgoModel::window_shape(const ErgoConfig& cfg, int local_kv_head
   s.max_requests = max_requests;
   s.max_context = context;
   s.window = cfg.local_attention_window;
-  s.max_rows = max_tokens;
+  s.max_rows = ErgoAttentionLayer::walk_rows(max_tokens);  // an attention walk's part
   return s;
 }
 
@@ -198,12 +198,18 @@ ErgoModel::ErgoModel(const ErgoConfig& cfg, const std::string& checkpoint_dir, i
       routes_ = dev_alloc<uint16_t>(M * R * cols);
       act_map_.cap = static_cast<int>(W * M) + gather_slack_units(act_unit);
       out_map_.cap = static_cast<int>(W * M) + gather_slack_units(cols);
-      act_wire_ = dev_alloc<uint16_t>(static_cast<size_t>(act_map_.cap) * act_unit);
-      out_wire_ = dev_alloc<uint16_t>(static_cast<size_t>(out_map_.cap) * cols);
+      const ExchangeWire wire = exchange_wire(M, W, H, act_unit, cols);
+      act_wire_ = dev_alloc<uint16_t>(wire.act_elems);
+      // A layer's activation pieces are spent once its down projections have
+      // their rows, before its combine writes a column: the columns' units
+      // take the pieces' place.
+      out_wire_ = wire.out_shares ? act_wire_ : dev_alloc<uint16_t>(wire.out_elems);
       squares_ = dev_alloc<uint16_t>(W * M * sq_unit);
-      DGPP_CUDA_OK(cudaMemset(act_wire_, 0, static_cast<size_t>(act_map_.cap) * act_unit * 2));
-      DGPP_CUDA_OK(cudaMemset(out_wire_, 0, static_cast<size_t>(out_map_.cap) * cols * 2));
+      DGPP_CUDA_OK(cudaMemset(act_wire_, 0, wire.act_elems * 2));
+      if (!wire.out_shares) DGPP_CUDA_OK(cudaMemset(out_wire_, 0, wire.out_elems * 2));
       DGPP_CUDA_OK(cudaMemset(squares_, 0, W * M * sq_unit * 2));
+      // The embedding's terms are folded before the first layer runs.
+      if (wire.terms_share) terms_ = act_wire_;
       for (GatherMap* m : {&act_map_, &out_map_}) {
         m->d = dev_alloc<int32_t>(W * M);
         m->h = pinned_alloc<int32_t>(W * M);
@@ -221,7 +227,7 @@ ErgoModel::ErgoModel(const ErgoConfig& cfg, const std::string& checkpoint_dir, i
     DGPP_CUDA_OK(cudaGetDeviceProperties(&prop, device));
     l2_bytes_ = static_cast<size_t>(prop.l2CacheSize);
   }
-  if (world_ > 1) terms_ = dev_alloc<uint16_t>(M * 3 * H);
+  if (world_ > 1 && terms_ == nullptr) terms_ = dev_alloc<uint16_t>(M * 3 * H);
   if (world_ > 1 && cfg_.num_moe_layers() > 0) {
     d_owned_ = dev_alloc<int32_t>(M);
     DGPP_CUDA_OK(cudaHostAlloc(reinterpret_cast<void**>(&h_owned_), M * sizeof(int32_t), cudaHostAllocDefault));
@@ -327,14 +333,14 @@ ErgoModel::~ErgoModel() {
   cudaFree(x_);
   cudaFree(y_);
   cudaFree(routes_);
+  if (out_wire_ != act_wire_) cudaFree(out_wire_);
+  if (terms_ != act_wire_) cudaFree(terms_);
   cudaFree(act_wire_);
-  cudaFree(out_wire_);
   cudaFree(squares_);
   for (GatherMap* m : {&act_map_, &out_map_}) {
     cudaFree(m->d);
     cudaFreeHost(m->h);
   }
-  cudaFree(terms_);
   cudaFree(d_owned_);
   cudaFreeHost(h_owned_);
   cudaFree(rope_);
@@ -353,6 +359,18 @@ void ErgoModel::build_layer_objects() {
   if (cfg_.num_dense_blocks > 0)
     dense_ = std::make_unique<ErgoDenseMlp>(cfg_, geo.local_dense_inter, gw_, max_tokens_);
   if (cfg_.num_moe_layers() > 0) moe_ = std::make_unique<ErgoMoeLayer>(cfg_, geo, max_tokens_);
+}
+
+// The exchange's wire buffers: the activation pieces' units are the
+// largest and idle outside a layer's up projections, their gather and the
+// rotation behind it.
+ErgoModel::ExchangeWire ErgoModel::exchange_wire(size_t M, size_t W, size_t H, size_t act_unit, size_t cols) {
+  ExchangeWire wire;
+  wire.act_elems = (W * M + static_cast<size_t>(gather_slack_units(act_unit))) * act_unit;
+  wire.out_elems = (W * M + static_cast<size_t>(gather_slack_units(cols))) * cols;
+  wire.out_shares = wire.out_elems <= wire.act_elems;
+  wire.terms_share = W > 1 && M * 3 * H <= wire.act_elems;
+  return wire;
 }
 
 size_t ErgoModel::session_snapshot_bytes(const ErgoConfig& cfg, int tp_world, bool) {
@@ -419,6 +437,7 @@ ErgoModel::MemoryPlan ErgoModel::plan_memory(const ErgoConfig& cfg, int max_toke
     const size_t moe_layers = static_cast<size_t>(cfg.num_moe_layers());
     const size_t K = static_cast<size_t>(cfg.num_experts_per_tok);
     size_t dev = core_dev + M * H * 4 + 2 * M * H * 2 + M * kErgoHeadDim * 4 + (kErgoHeadDim / 2) * 4;
+    bool terms_own = true;
     if (moe_layers > 0 && geo.down_by_rows) {
       // The activation exchange: the route rows' columns here, and the gathers' units and tables.
       const size_t W = static_cast<size_t>(tp_world), cols = static_cast<size_t>(geo.local_out);
@@ -426,13 +445,15 @@ ErgoModel::MemoryPlan ErgoModel::plan_memory(const ErgoConfig& cfg, int max_toke
           ergo_act_unit_elems(cfg.num_experts_per_tok, static_cast<int>(geo.local_inter),
                               static_cast<int>(geo.local_shared_inter)));
       const size_t sq_unit = static_cast<size_t>(ergo_square_unit_elems(cfg.num_experts_per_tok));
-      dev += M * R * cols * 2 + (W * M + static_cast<size_t>(gather_slack_units(act_unit))) * act_unit * 2 +
-             (W * M + static_cast<size_t>(gather_slack_units(cols))) * cols * 2 + W * M * sq_unit * 2 + 2 * W * M * 4;
+      const ExchangeWire wire = exchange_wire(M, W, H, act_unit, cols);
+      dev += M * R * cols * 2 + wire.act_elems * 2 + (wire.out_shares ? 0 : wire.out_elems * 2) + W * M * sq_unit * 2 +
+             2 * W * M * 4;
       core_pin += 2 * W * M * 4;
+      terms_own = !wire.terms_share;
     } else if (moe_layers > 0) {
       dev += M * R * H * 2;
     }
-    if (tp_world > 1) dev += M * 3 * H * 2;
+    if (tp_world > 1 && terms_own) dev += M * 3 * H * 2;
     plan.add("activations (session core, residual, branch io, route rows)", dev, core_pin + moe_layers * M * K * 8);
   }
   {

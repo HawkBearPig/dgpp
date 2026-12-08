@@ -333,6 +333,22 @@ DGPP_TEST(ergo_tp_activation_exchange_worlds_2_and_4_match_world_1) {
   } placement;
   check_world(2, 29978, dir, cfg, tokens, ref);
   check_world(4, 29979, dir, cfg, tokens, ref);
+  // The grouped form's rows in several batches, the attention walk in
+  // parts, and then the 64-row blocks alone.
+  struct Parts {
+    Parts() {
+      dgpp::ErgoMoeLayer::set_exchange_batch_rows(128);
+      dgpp::ErgoAttentionLayer::set_walk_rows(40);
+    }
+    ~Parts() {
+      dgpp::ErgoMoeLayer::set_exchange_batch_rows(dgpp::ErgoMoeLayer::kExchangeBatchRows);
+      dgpp::ErgoAttentionLayer::set_walk_rows(dgpp::ErgoAttentionLayer::kWalkRows);
+      dgpp::ErgoMoeLayer::set_wide_min_rows(dgpp::ErgoMoeLayer::kWideMinRows);
+    }
+  } parts;
+  check_world(4, 29984, dir, cfg, tokens, ref);
+  dgpp::ErgoMoeLayer::set_wide_min_rows(0);
+  check_world(2, 29985, dir, cfg, tokens, ref);
 }
 
 int main() { return dgpp::test::run_all(); }

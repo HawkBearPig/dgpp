@@ -34,6 +34,13 @@ __device__ __forceinline__ void cp_async_wait() {
 
 __device__ __forceinline__ void store_out(uint16_t* p, float v) { *p = float_to_bf16_bits(v); }
 __device__ __forceinline__ void store_out(float* p, float v) { *p = v; }
+// The squared ReLU of the stored value: what a pass over the stored bf16
+// rows computes (the value rounded, then squared and rounded), in the store.
+__device__ __forceinline__ float relu2_of_stored(float v) {
+  const float x = bf16_bits_to_float(float_to_bf16_bits(v));
+  const float u = x < 0.0f ? 0.0f : x;
+  return u * u;
+}
 
 // The block core: one 128-output block of one EXL3 matrix against up to
 // kRows rotated activation rows (xh, fp16, stride xh_stride), over the
@@ -43,7 +50,7 @@ __device__ __forceinline__ void store_out(float* p, float v) { *p = v; }
 // consumed, both operands by cp.async (no compute on the staging path).
 // The accumulators come back as mma C fragments; the epilogues below turn
 // them into pre-rotation partials or rotated, scaled outputs.
-template <int kBits, int kMT, int kStageCap = 8>
+template <int kBits, int kMT, int kStageCap = 8, size_t kBudget = kSmemBudget>
 struct Core {
   static constexpr int kRows = kMT * 16;
   static constexpr int kTileBytes = 32 * kBits;
@@ -51,7 +58,7 @@ struct Core {
   static constexpr int kBChunks = kWindowBytes / 16;                 // per warp per window
   static constexpr size_t kABytes = static_cast<size_t>(kRows) * kAStride * 2;
   static constexpr size_t kStageBytes = kABytes + static_cast<size_t>(kWarps) * kWindowBytes;
-  static constexpr int kStagesRaw = static_cast<int>(kSmemBudget / kStageBytes);
+  static constexpr int kStagesRaw = static_cast<int>(kBudget / kStageBytes);
   // As many stages as the budget holds, up to kStageCap: the slot forms
   // take eight (one-row forms: 3-bit 8, 4-bit 8, 6-bit 6 — at one decode
   // row the slot kernels fill 35 of 48 SMs and ran at 72 % of the DRAM rate
@@ -173,16 +180,23 @@ struct Core {
       store_out(o + 3, v3);
     }
   }
-  // The same rows, row r of the tile at row rows_to[r] of out.
+  // The same rows, row r of the tile at row rows_to[r] of out. relu2: the
+  // stored values' squared ReLU in their place.
   template <typename OutT>
   __device__ static void rotate_store_rows(const float* sC, int rows, const uint16_t* __restrict__ svh_block,
                                            OutT* __restrict__ out, size_t out_stride,
-                                           const int32_t* __restrict__ rows_to) {
+                                           const int32_t* __restrict__ rows_to, bool relu2 = false) {
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     for (int r = warp; r < rows && r < kRows; r += kWarps) {
       const float4 v = *reinterpret_cast<const float4*>(sC + r * kExl3Block + 4 * lane);
       float v0 = v.x, v1 = v.y, v2 = v.z, v3 = v.w;
       exl3::rotate_out_warp(v0, v1, v2, v3, svh_block, lane);
+      if (relu2) {
+        v0 = relu2_of_stored(v0);
+        v1 = relu2_of_stored(v1);
+        v2 = relu2_of_stored(v2);
+        v3 = relu2_of_stored(v3);
+      }
       OutT* o = out + static_cast<size_t>(rows_to[r]) * out_stride + 4 * lane;
       store_out(o, v0);
       store_out(o + 1, v1);

@@ -319,7 +319,13 @@ class ErgoModel : public SessionModel<ErgoModel> {
   // columns of the route rows, [M x (top_k + 1), hidden / world].
   uint16_t* act_wire_ = nullptr;  // the activation pieces' units
   uint16_t* squares_ = nullptr;   // [world x M] units of the route rows' sums of squares
-  uint16_t* out_wire_ = nullptr;  // the combined columns' units
+  uint16_t* out_wire_ = nullptr;  // the combined columns' units (act_wire_ when they fit it)
+  // What the pieces' buffer also holds: out_wire_ and terms_ when they fit.
+  struct ExchangeWire {
+    size_t act_elems = 0, out_elems = 0;
+    bool out_shares = false, terms_share = false;
+  };
+  static ExchangeWire exchange_wire(size_t M, size_t W, size_t H, size_t act_unit, size_t cols);
   GatherMap act_map_, out_map_, squares_map_;
 
   // The MoE layers' expert-view tables: one per MoE layer on a resident

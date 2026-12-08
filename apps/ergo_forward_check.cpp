@@ -21,6 +21,8 @@
 //                                           calibration inputs
 //                      [--context TOKENS] [--max-tokens ROWS]
 //                      [--prefill-chunk-tokens N]  engine.prefill_chunk_tokens: the engine's prefill chunk
+//                      [--moe-wide-min-rows N]  a 128-row block for a segment with N rows left (0: none; default 65)
+//                      [--moe-exchange-batch-rows N]  the rows the exchange's grouped form multiplies at a time
 //                      [--no-decode-attention-runs]  engine.decode_attention_runs false: every decode row walks its keys alone
 //                      [--no-draft-attention-runs]  the draft's rows alone on their own walk (a measurement's switch)
 //                      [--world W --rank R --peer HOST --port N] [--streaming]
@@ -225,6 +227,8 @@ int main(int argc, char** argv) {
       else if (a == "--context") context = std::stoll(next(i));
       else if (a == "--max-tokens") max_tokens = std::stoi(next(i));
       else if (a == "--prefill-chunk-tokens") dgpp::ErgoModel::set_prefill_chunk_tokens(std::stoi(next(i)));
+      else if (a == "--moe-wide-min-rows") dgpp::ErgoMoeLayer::set_wide_min_rows(std::stoi(next(i)));
+      else if (a == "--moe-exchange-batch-rows") dgpp::ErgoMoeLayer::set_exchange_batch_rows(std::stoi(next(i)));
       else if (a == "--no-decode-attention-runs") {
         dgpp::ErgoAttentionLayer::set_decode_runs(false);
         dgpp::DFlash2Drafter::set_causal_runs(false);

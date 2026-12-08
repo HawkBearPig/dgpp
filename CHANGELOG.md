@@ -18,6 +18,17 @@ project procedures and design guidance live in `docs/`.
   writes in about ten minutes a rank, and results differ from the other
   placement by rounding. [The model's notes](docs/ergo_plan.md) have the
   measurements.
+- **The 3.08 bpw Ergo template prefills in 2,048-token chunks.** With the
+  activation exchange a chunk's scratch no longer grows with every row it
+  holds: the expert layer rotates and multiplies 8,192 rows at a time
+  through one buffer, attention walks a chunk in parts of 1,024 rows, and
+  the gathers share a buffer. A 4,096-token chunk's scratch fell from
+  2.14 GiB to 1.06 GiB a rank. Experts with 65 or more rows in a chunk
+  take 128-row blocks, and the up projection's store writes the squared
+  ReLU. The template sets `prefill_chunk_tokens` and
+  `prefill_idle_floor_tokens` to 2,048 and its pool to 481,280 tokens.
+  Served, cold prompts of 6,000 to 24,000 tokens prefill at 781 tokens/s
+  against 701, and decode is unchanged.
 - Four-node Ergo serving pairs 16 MiB segments during bulk prefill on the
   two-lane flag transport with 32 slots per lane and 256 KiB stripes.
 - Set `engine.ergo_token_owned_decode` to `true` to distribute eligible

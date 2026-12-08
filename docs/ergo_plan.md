@@ -268,6 +268,22 @@ the ranks, and the model lays the chunk's units out by that deal. Plain
 and drafted decoding write the same tokens, since a gather gives a row the
 same bits whatever rows cross beside it.
 
+A prefill chunk's scratch is small enough that a longer chunk fits beside
+the pool. The expert layer rotates 8,192 rows at a time into one buffer
+and multiplies them before it rotates the next batch, on both sides of the
+first gather, so the rotated rows of a chunk never stand in memory
+together. The combined columns and the embedding's terms use the
+activation units' buffer while it is idle. Attention walks a chunk in
+parts of 1,024 rows, so its scratch and a sliding layer's ring hold one
+part whatever the chunk. A part's keys and values are in the caches before
+the next part reads them, so the parts see what one pass would.
+
+Two details of the products follow from the longer chunk. An expert with
+65 or more rows left takes a block of 128 rows against one pass over its
+matrix, and the rest take blocks of 64. The up projection's store writes
+the squared ReLU of the value it rounds, which is bitwise what a second
+pass over the stored rows wrote.
+
 The 3.08 bpw template turns the exchange on. Section 7.3 has its
 measurements.
 
@@ -538,17 +554,23 @@ select the same eight experts, and each half-layer differs by 1.2e-3 to
 3.6e-3 per row (median), the 3.25 pack's range. A forward at four ranks
 gives the same 130 digests on every rank.
 
-Its template holds a 491,520-token pool, a depth for each request with the
-146 decode graphs, and a 1 GiB prefix cache. The plan is 114.62 GiB with
-1.55 GiB of page records. The head node's check leaves 0.2 to 0.7 GiB, by
-what else that node runs, and it has 0.4 to 0.6 GiB available while it
-serves. The other nodes have 1.1 to 1.2 GiB, and nothing of the server is
-in swap. A token of pool costs 13.4 KiB with its page records.
+Its template holds a 481,280-token pool, a prefill chunk of 2,048 tokens,
+a depth for each request with the 146 decode graphs, and a 1 GiB prefix
+cache. The plan is 114.61 GiB with 1.55 GiB of page records. The head
+node's check leaves 0.2 to 0.7 GiB, by what else that node runs, and it
+has about 0.4 GiB available while it serves. The other nodes have 0.9 to
+1.0 GiB, and nothing of the server is in swap. A token of pool costs
+13.4 KiB with its page records.
 
-The pool stops short of 524,288 tokens to leave the head node that room.
-A 524,288-token pool boots and serves too, with 0.2 to 0.4 GiB available
-on the head node: 97 and 94 ms a pass and 75 to 76 tokens/s summed at four
-requests on one boot, 105 ms and 66 on another.
+The pool stops short of 524,288 tokens to leave the head node that room,
+and the 2,048-token chunk takes 10,240 tokens of it. The idle floor is the
+chunk (`engine.prefill_idle_floor_tokens`), so a prompt that prefills
+alone takes whole chunks: a chunk runs about 2.7 s, past the allowance the
+3 s first-token target gives. While another request decodes the targets
+size the chunk as before. With 1,024-token chunks a 524,288-token pool
+boots and serves too, with 0.2 to 0.4 GiB available on the head node: 97
+and 94 ms a pass and 75 to 76 tokens/s summed at four requests on one
+boot, 105 ms and 66 on another.
 
 The template's measured rows are in [benchmarks.md](benchmarks.md). Over
 the five prompt classes the engine decodes at 33 to 53 tokens/s at one
@@ -603,6 +625,15 @@ Over HTTP on the release build, one request at a time, greedy answers of
 two placements ran passes 2.4 to 4.8 % shorter with the exchange (math
 80.6 ms against 84.7 ms at 4.11 tokens a pass). Cold prompts of 6,081 and
 24,082 tokens prefilled at 699 and 697 tokens/s against 608 and 607.
+
+The longer chunk, on the build that batches the rotations: 8,192 tokens
+prefill at 665, 761 and 825 tokens/s with chunks of 1,024, 2,048 and
+4,096, and the same build with one batch and 64-row blocks alone reads
+658, 759 and 811. The scratch of a 4,096-token chunk fell from 2.14 GiB
+to 1.06 GiB a rank. Over HTTP, one cold prompt at a time, prompts of 6,081,
+12,083 and 24,080 tokens prefill at 779, 788 and 781 tokens/s with the
+template's 2,048-token chunk, against 701 with 1,024, and decode reads the
+same in the five prompt classes.
 
 Two forms were measured and left out. A two-exchange form for passes of
 a few rows gathers the route rows' columns and skips the sums of squares:
@@ -764,18 +795,27 @@ Open levers, largest first:
   pace gains. Stripes of four tokens lose seven to ten times as many, so
   the stripe stays at one token. With flow control on the switch the pace
   could rise to the port's rate, about 15 % less wire time a fold.
-* A longer prefill chunk (`engine.prefill_chunk_tokens`). A chunk reads
-  every expert's weights it touches once, and from about a thousand tokens
-  it touches all of them, so a longer chunk shares that pass among more
-  tokens: 8,192 tokens prefill at 666, 760 and 808 tokens/s with chunks of
-  1,024, 2,048 and 4,096 under the activation exchange, and at 575, 645
-  and 681 with the partial rows. The gain flattens because an expert's rows run
-  in groups of 64 and each group reads the weights again. Each 1,024 rows
-  cost 0.75 GiB a rank, which neither template has beside its pool, and
-  the scheduler takes a chunk only when it fits the first-token target
-  (3.3 s for 2,048 tokens against the default 3 s). With a 409,600-token
-  pool and a 5 s target the 3.08 bpw pack reads a 14,301-token prompt at
-  575 tokens/s against 547. The templates keep 1,024.
+* A prefill chunk of 4,096 tokens (`engine.prefill_chunk_tokens`). The
+  tool prefills 8,192 tokens at 665, 761 and 825 tokens/s with chunks of
+  1,024, 2,048 and 4,096. Served with the idle floor at the chunk, prompts
+  of 6,000 to 24,000 tokens read at 781 tokens/s with 2,048 and at 816 with
+  4,096. The 3.08 bpw template takes 2,048, which costs 0.13 GiB a rank,
+  10,240 tokens of pool. 4,096 costs 0.70 GiB a rank, 53,248 tokens of
+  pool, and holds an arrival behind a chunk of about 5 s. Of that memory
+  0.20 GiB per 1,024 rows is the walk's activations, 0.06 the draft's
+  feature rows and 0.03 the dense layer's scratch.
+* Where a 4,096-token chunk's 4.9 s go: the bulk exchange 28 %, the expert
+  products 32 %, the dense products 11 %, the row rotations 11 %, the
+  residual merges and norms 6 %, the router's dots 4.5 %. The exchange runs
+  at about 88 % of the paced port. The expert products run at about
+  55 TFLOPS where the dense products reach 75. The rotations move 120 GB a
+  chunk at the memory system's rate. The router's dots do not use the
+  tensor cores: its prefill form is bitwise its decode form, which a
+  tensor-core product would end.
+* Smaller rotation batches, to keep the rotated rows in the GPU's cache,
+  lose: a 4,096-token chunk reads at 828, 816, 786, 755 and 719 tokens/s
+  with 1, 4, 16, 32 and 64 batches. The launches cost more than the cache
+  gives.
 * A layer as two row blocks, one block's fold on the wire while the other
   computes, is 4 % slower than the one-block walk: the fold's copies and
   the experts share the memory system.

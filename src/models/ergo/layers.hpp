@@ -85,6 +85,13 @@ class ErgoAttentionLayer {
   // The K/V of every row is appended to `cache` at its position. rope: the
   // walk's rotary table [T, 128] (read on the sliding layers).
   // windows: a decode walk's prefetch windows (null: none).
+  // A prefill walk of more than kWalkRows rows goes through in parts of
+  // that many: a part's rows are in the caches before the next part reads
+  // them, so the layer's scratch and a sliding layer's ring hold a part,
+  // whatever the chunk.
+  static constexpr int kWalkRows = 1024;
+  static int walk_rows(int max_tokens) { return max_tokens < walk_rows_setting_ ? max_tokens : walk_rows_setting_; }
+  static void set_walk_rows(int rows);  // a test's part; set before a model is built
   void enqueue(const ErgoAttnResident& w, const uint16_t* x, int tokens, const ErgoAttnRows& rows,
                const ErgoKvView& cache, const float* rope, uint16_t* out, cudaStream_t stream,
                ErgoAttnWindows* windows = nullptr);
@@ -110,6 +117,7 @@ class ErgoAttentionLayer {
   ErgoGemmWorkspace g_;
   int64_t qkv_cols_ = 0;
   size_t part_rows_ = 0;
+  inline static int walk_rows_setting_ = kWalkRows;
   float* qkv_ = nullptr;   // [M, qkv_cols] fp32
   uint16_t* q_ = nullptr;  // [M, lh * 128] bf16
   uint16_t* o_ = nullptr;  // [M, lh * 128] bf16
@@ -141,6 +149,16 @@ class ErgoMoeLayer {
   // The slot launches take up to kGroupTokens token rows each (the run
   // tiles' bound); a longer batch runs group after group.
   static constexpr int kGroupTokens = 64;
+  // The exchange's grouped form gives a block of the wide form
+  // (kExl3MoeWideGroupRows rows against one pass over the expert's matrix)
+  // to a segment that still holds at least this many rows, and blocks of
+  // kExl3MoeGroupRows to the rest. 0: no wide blocks. Set before a model is built.
+  static constexpr int kWideMinRows = 65;  // one more than a 64-row block holds
+  static void set_wide_min_rows(int rows);
+  // The rows that form rotates and multiplies at a time: a chunk of 1,024
+  // tokens in one batch, a longer one in several through the same buffer.
+  static constexpr int kExchangeBatchRows = 8192;
+  static void set_exchange_batch_rows(int rows);
   ErgoMoeLayer(const ErgoConfig& cfg, const ErgoLocalGeometry& geo, int max_tokens);
   ~ErgoMoeLayer();
   ErgoMoeLayer(const ErgoMoeLayer&) = delete;
@@ -184,6 +202,10 @@ class ErgoMoeLayer {
   int act_unit_elems() const { return router_.top_k * inter_loc_ + shared_loc_; }
   int square_unit_elems() const;
   int out_cols() const { return out_loc_; }
+  // The grouped form of the exchange rotates and multiplies its rows a
+  // batch at a time.
+  static int exchange_batch_rows(int max_tokens, int top_k);
+  static size_t exchange_row_elems(const ErgoConfig& cfg);
   // 1. The router, the up projections and the squared ReLU: this rank's
   //    activation pieces into its units of act_wire. routes: the route
   //    rows' buffer of step 2 (a closed single row's rows are zeroed here).
@@ -234,6 +256,10 @@ class ErgoMoeLayer {
   // on the host from h_segs_: the routed launches' table.
   MoeSegment* d_sub_ = nullptr;    // [experts + M * top_k / 64 + 1]
   MoeSegment* h_sub_ = nullptr;    // pinned
+  inline static int wide_min_setting_ = kWideMinRows;
+  inline static int exchange_batch_rows_setting_ = kExchangeBatchRows;
+  int wide_min_ = 0;               // set_wide_min_rows at construction
+  int shared_block_rows(int rows) const;
   uint16_t* d_gather_ = nullptr;   // [M * (top_k + 1), hidden]: the gathered rows, rotated in place
   uint16_t* d_gact_ = nullptr;     // [M * (top_k + 1), inter_max]: the activations, rotated in place
   // The activation exchange's state. The pieces are the rank's slices of
@@ -247,7 +273,18 @@ class ErgoMoeLayer {
   const int32_t* step_runs_ = nullptr;
   int n_sub_ = 0;                        // the grouped form's routed sub-segments of the step in hand
   int32_t* d_act_row_ = nullptr;   // [M * (top_k + 1)]: gathered row -> its piece's row in this rank's units
-  uint16_t* d_gfull_ = nullptr;    // [M * top_k, inter_full] then [M, shared_full]: the whole activation rows, rotated
+  // The exchange's grouped form: d_gather_ is one batch's rotated rows
+  // [batch_rows_, the widest of hidden, inter_full and shared_full], on the
+  // up side and then on the down side.
+  struct ExchangeBatch {
+    int first = 0;             // sub-segments d_sub_[first, first + narrow + wide):
+    int narrow = 0, wide = 0;  // the 64-row blocks' then the wide blocks'
+    int row0 = 0;              // their first row
+  };
+  int batch_rows_ = 0;
+  std::vector<ExchangeBatch> batches_;  // the step in hand's routed batches
+  std::vector<MoeSegment> narrow_, wide_;  // a batch being built
+  int n_shared_sub_ = 0;                // and its shared pieces, d_sub_[n_sub_, n_sub_ + n_shared_sub_)
 };
 
 }  // namespace dgpp
