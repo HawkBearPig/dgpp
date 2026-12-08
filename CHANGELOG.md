@@ -3,7 +3,7 @@
 The history by milestone. `PLAN.md` has the milestones' exit gates;
 project procedures and design guidance live in `docs/`.
 
-## Unreleased
+## v0.3.5 — 2026-12-08
 
 - **Ergo ranks can exchange activation slices in place of partial expert
   rows.** `engine.ergo_activation_gather` gives each rank every expert's
