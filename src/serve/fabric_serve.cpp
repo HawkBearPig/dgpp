@@ -630,6 +630,8 @@ std::string encode_journal_settings(const WorldSettings& s) {
   // The per-request verify depth: absent when off, like the two above.
   if (s.mtp_schedule_per_request) out += ",\"mspr\":1";
   if (s.mtp_schedule_best_option) out += ",\"msbo\":1";
+  // Drawn drafts under the schedule: absent when off, like the two above.
+  if (s.mtp_schedule_drawn) out += ",\"msdr\":1";
   out += ",\"mdr\":";
   append_json_string(&out, s.mtp_draft);
   out += std::format(",\"mdt\":{:.17g}", s.mtp_draft_temperature);
@@ -1022,6 +1024,8 @@ JournalRecord decode_journal_line(std::string_view line) {
       else s.mtp_schedule_per_request = false;
       if (const dgpp::minijson::Value* msbo = v.find("msbo")) s.mtp_schedule_best_option = msbo->as_int() != 0;
       else s.mtp_schedule_best_option = false;
+      if (const dgpp::minijson::Value* msdr = v.find("msdr")) s.mtp_schedule_drawn = msdr->as_int() != 0;
+      else s.mtp_schedule_drawn = false;
       // Records before the adaptive lambda (2026-09-14, later) carry no msad: fixed.
       if (const dgpp::minijson::Value* msad = v.find("msad")) s.mtp_schedule_adapt = msad->as_int() != 0;
       else s.mtp_schedule_adapt = false;

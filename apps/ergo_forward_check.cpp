@@ -50,6 +50,10 @@
 //                                           dgpp-serve does, and print the device memory they hold
 //                      [--mtp-draft sampled|greedy] [--schedule-sampled-scale X]  engine.mtp_draft and
 //                                           engine.mtp_schedule_sampled_scale for sampled requests
+//                      [--mtp-draft-temperature X] [--top-p X] [--top-k N]  engine.mtp_draft_temperature
+//                                           and the sampling requests' nucleus and top-k (16, 0: off)
+//                      [--schedule-drawn] [--seed N]  drawn drafts follow the schedule; request r draws
+//                                           with seed N + r (1234)
 //                                           (engine.mtp_schedule_*; --schedule-fixed: adapt off)
 //                      [--bulk-slots N] [--bulk-inflight N] [--bulk-pace-gbps X] [--bulk-slot-tokens N]
 //                                           the bus's bulk geometry for the prefill folds: slots a
@@ -178,6 +182,11 @@ int main(int argc, char** argv) {
   float temperature = 0.0f;           // --temperature: the graph requests sample (top-k 16) where above 0
   std::string mtp_draft = "sampled";  // engine.mtp_draft for sampled requests: sampled (this drafter's auto) | greedy
   float schedule_sampled_scale = 0.93f;  // engine.mtp_schedule_sampled_scale
+  float mtp_draft_temperature = 1.0f;    // engine.mtp_draft_temperature: the drawn drafts' share of the temperature
+  float top_p = 1.0f;                    // --top-p: the graph requests' nucleus (1: off)
+  int top_k = 16;                        // --top-k: the graph requests' top-k (0: off)
+  bool schedule_drawn = false;           // --schedule-drawn: drawn drafts follow the schedule
+  uint64_t sample_seed = 1234;           // --seed: request r draws with seed + r
   int draft_trace = 0;      // 1: a line a request a pass (confidence, depth, committed); 2: and the whole block verified
   std::vector<std::vector<int64_t>> more_ids;  // --more-ids: request r > 0 reads more_ids[r - 1] where one is given
   auto next = [&](int& i) -> std::string {
@@ -286,6 +295,11 @@ int main(int argc, char** argv) {
       else if (a == "--schedule-options") schedule_options = std::stoi(next(i));
       else if (a == "--mtp-draft") mtp_draft = next(i);
       else if (a == "--schedule-sampled-scale") schedule_sampled_scale = std::stof(next(i));
+      else if (a == "--mtp-draft-temperature") mtp_draft_temperature = std::stof(next(i));
+      else if (a == "--top-p") top_p = std::stof(next(i));
+      else if (a == "--top-k") top_k = std::stoi(next(i));
+      else if (a == "--schedule-drawn") schedule_drawn = true;
+      else if (a == "--seed") sample_seed = std::stoull(next(i));
       else if (a == "--temperature") {
         temperature = std::stof(next(i));
         sampling_picker = true;
@@ -516,9 +530,11 @@ int main(int argc, char** argv) {
                                                    static_cast<uint16_t*>(sample_gather));
       if (mtp_draft != "sampled" && mtp_draft != "greedy") throw std::runtime_error("--mtp-draft is sampled or greedy");
       if (sampling_picker && model.dflash2_enabled()) eng.set_proposal_drafts(mtp_draft == "sampled");
+      if (sampling_picker) eng.set_proposal_temperature_scale(mtp_draft_temperature);
       if (schedule) {
         if (!model.dflash2_enabled()) throw std::runtime_error("--mtp-schedule needs --draft-dir");
         if (sampling_picker) eng.set_sampled_schedule_scale(schedule_sampled_scale);
+        if (sampling_picker && schedule_drawn) eng.set_sampled_schedule_drawn(true);
         // No lambda given: the rate of a pass that verifies one row, as the serve app derives it.
         const float lambda = schedule_lambda > 0 ? schedule_lambda
                                                  : dgpp::verify_reservation_lambda(schedule_base_ms, schedule_row_ms);
@@ -571,8 +587,9 @@ int main(int argc, char** argv) {
           if (sampling_picker) {
             dgpp::sample::Params params;
             params.temperature = temperature;
-            params.top_k = 16;
-            eng.configure_sampling(r, params, 1234 + static_cast<uint64_t>(r));
+            params.top_k = top_k;
+            params.top_p = top_p;
+            eng.configure_sampling(r, params, sample_seed + static_cast<uint64_t>(r));
           }
           const auto p0 = std::chrono::steady_clock::now();
           gen[static_cast<size_t>(r)].push_back(eng.prefill(r, prompt));
@@ -596,6 +613,12 @@ int main(int argc, char** argv) {
             for (const float c : row.conf) std::printf(" %.3f", c);
             std::printf("\n");
           }
+          // A request the schedule does not cover (drawn drafts verify the
+          // whole block) never reaches the hook: its pass still prints.
+          if (draft_trace != 0 && trace_rows.empty())
+            for (int r = 0; r < live_count; ++r)
+              std::printf("dpass live %d pass %d req %d committed %zu ms %.2f\n", live_count, s, r,
+                          t[static_cast<size_t>(r)].size(), step_ms.back());
           trace_rows.clear();
           for (int r = 0; r < live_count; ++r)
             for (const int32_t x : t[static_cast<size_t>(r)]) gen[static_cast<size_t>(r)].push_back(x);
@@ -606,6 +629,13 @@ int main(int argc, char** argv) {
         std::printf("prefill: %d tokens in %.1f ms a request (%.1f tok/s)\n", T, prefill_ms / live_count,
                     1000.0 * T * live_count / prefill_ms);
         report_steps("graph", step_ms, gen[0], prefill_ms / live_count);
+        // A trace reads every request's text against its passes.
+        if (draft_trace != 0)
+          for (int r = 1; r < live_count; ++r) {
+            std::printf("graph request %d tokens:", r);
+            for (const int64_t g : gen[static_cast<size_t>(r)]) std::printf(" %lld", static_cast<long long>(g));
+            std::printf("\n");
+          }
         // A draft's rate past the passes that record a graph: a scheduled
         // run records one for each verify depth it uses.
         if (model.dflash2_enabled() && step_ms.size() > 16) {
