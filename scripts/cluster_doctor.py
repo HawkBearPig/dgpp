@@ -187,7 +187,10 @@ def host_routes():
 
     A host route with no gateway says a port leads directly to that address.
     Nodes cabled to each other without a switch carry one for each peer, so
-    the table already holds which port reaches which node.
+    the table already holds which port reaches which node. Each address maps
+    to the source address its route names, or to "" when it names none: a
+    port that carries a second address has a GID for each, and the route's
+    source says which of them the peer is reached from.
     """
     routes = {}
     for family in ("-4", "-6"):
@@ -199,10 +202,11 @@ def host_routes():
         for entry in entries:
             try:
                 address = ipaddress.ip_address(entry.get("dst", ""))  # not "default", not a prefix
+                source = str(ipaddress.ip_address(entry["prefsrc"])) if entry.get("prefsrc") else ""
             except ValueError:
                 continue
             if entry.get("dev") and "gateway" not in entry and not address.is_link_local:
-                routes.setdefault(entry["dev"], []).append(str(address))
+                routes.setdefault(entry["dev"], {})[str(address)] = source
     return routes
 
 
@@ -232,10 +236,13 @@ def roce_inventory(root=Path("/sys/class/infiniband")):
                 except OSError:
                     interface = ""
                 network = addresses.get(interface, {})
-                gids.append({"index": int(index), "address": str(address.ipv4_mapped or address),
+                own = str(address.ipv4_mapped or address)
+                gids.append({"index": int(index), "address": own,
                              "interface": interface, "mtu": network.get("mtu"),
                              "ips": [f"{a['local']}/{a['prefixlen']}" for a in network.get("addr_info", [])],
-                             "host_routes": sorted(routes.get(interface, []))})
+                             # A route that names a source belongs to that address's GID alone.
+                             "host_routes": sorted(peer for peer, source in routes.get(interface, {}).items()
+                                                   if source in ("", own))})
             rows.append({"device": device.name, "port": port.name,
                          "active": active_roce_port(port), "gids": gids,
                          "usable": port.name == "1" and active_roce_port(port) and bool(gids)})

@@ -235,9 +235,33 @@ class PortabilityTest(unittest.TestCase):
             return subprocess.CompletedProcess(argv, 0, json.dumps(routes[argv[2]]), "")
         with patch.object(cluster_doctor, "command", ip):
             self.assertEqual(cluster_doctor.host_routes(),
-                             {"eth_nic1": ["198.51.100.30", "198.51.100.40", "2001:db8::30"]})
+                             {"eth_nic1": {"198.51.100.30": "", "198.51.100.40": "", "2001:db8::30": ""}})
+        # A route may name its source address, which is how a port with two addresses says which one it means.
+        routes["-4"][2]["prefsrc"] = "198.51.100.21"
+        with patch.object(cluster_doctor, "command", ip):
+            self.assertEqual(cluster_doctor.host_routes()["eth_nic1"]["198.51.100.30"], "198.51.100.21")
         with patch.object(cluster_doctor, "command", side_effect=OSError("no ip")):
             self.assertEqual(cluster_doctor.host_routes(), {})
+
+    def test_a_port_with_two_addresses_takes_the_gid_its_routes_name(self):
+        """Cable ports that already carry an address get a second one for the host
+        routes, so each has two GIDs. The routes' source picks the GID."""
+        nodes = ["a", "b", "c", "d"]
+        inventories = self.chain_inventories()
+        for rows in inventories.values():
+            for row in rows:
+                first = row["gids"][0]
+                # The older address sits at a lower index and carries no host routes of its own.
+                row["gids"] = [{**first, "index": 3, "address": first["address"].replace("198.51.100.", "192.0.2."),
+                                "host_routes": []}, {**first, "index": 5}]
+        found = discover_roce.peer_devices(inventories, nodes)
+        self.assertEqual(found, {"b": {"device": "nic1", "gid": 5, "peers": {"a": ("nic0", 5)}},
+                                 "c": {"device": "nic0", "gid": 5, "peers": {"d": ("nic1", 5)}}})
+        # Routes that name no source leave both GIDs of a port claiming the peer, which is not guessed at.
+        for rows in inventories.values():
+            for row in rows:
+                row["gids"][0]["host_routes"] = list(row["gids"][1]["host_routes"])
+        self.assertEqual(discover_roce.peer_devices(inventories, nodes), {})
 
     def test_roce_device_check(self):
         port = self.root / "nic0/ports/1"
