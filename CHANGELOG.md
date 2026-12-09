@@ -3,6 +3,22 @@
 The history by milestone. `PLAN.md` has the milestones' exit gates;
 project procedures and design guidance live in `docs/`.
 
+## Unreleased
+
+- **Sparks cabled to each other, without a switch.** Four DGX Sparks joined
+  by three cables in a chain form a world, on hardware RDMA between every
+  pair. A node in the middle of a chain has a different neighbour on each
+  port, and one device had to reach every peer. `DGPP_ROCE_PEER_DEVICES`,
+  set per node in `DGPP_NODE_OVERRIDES`, says which device leads to which
+  node. The bus opens that device next to the lane device and creates the
+  peer's queue pairs on it. The launcher turns node names into ranks, and
+  the doctor checks these devices the way it checks lane devices. Such a
+  node takes one lane. Every rank sees the layout in the rendezvous table
+  and paces its bulk queue pairs at the two-lane share. Discovery and
+  guided setup read the device for each peer from the nodes' host routes.
+  "Without a switch" in `docs/networking.md` has the setting and the
+  forwarding that the middle nodes' cards do.
+
 ## v0.3.6 — 2026-12-09
 
 - **Drawn drafts can follow the scheduled verify depth.**
@@ -50,16 +66,6 @@ project procedures and design guidance live in `docs/`.
   its token rows in rank order and shares the combined BF16 rows. A single
   request uses the existing replicated collective at every speculative
   depth. The option defaults to `false`.
-- **Sparks cabled to each other, without a switch.** Four DGX Sparks joined
-  by three cables in a chain form a world, on hardware RDMA between every
-  pair. A node in the middle of a chain has a different neighbour on each
-  port, and one device had to reach every peer. `DGPP_ROCE_PEER_DEVICES`,
-  set per node in `DGPP_NODE_OVERRIDES`, says which device leads to which
-  node. The bus opens that device next to the lane device and creates the
-  peer's queue pairs on it; the launcher turns node names into ranks, and
-  the doctor checks these devices the way it checks lane devices. One lane
-  only. "Without a switch" in `docs/networking.md` has the setting and the
-  forwarding that the middle nodes' cards do.
 
 ## v0.3.4 — 2026-12-06
 

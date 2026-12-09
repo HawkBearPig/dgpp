@@ -106,8 +106,8 @@ such a node which device leads to which peer.
 Set it per node, inside `DGPP_NODE_OVERRIDES`. Each entry is
 `NODE=DEVICE[@GID]`: the other node as `DGPP_NODES` names it, the local
 verbs device that leads to it and, if you need to pin it, the RoCE-v2 GID
-index on that device. Peers that are not listed use the lane device. Only
-one lane is supported.
+index on that device. Peers that are not listed use the lane device. A node
+with this setting takes one lane.
 
 Four nodes cabled as a chain `a - b - c - d`, each node's second port to the
 next node's first. The end nodes have one cable and need no entry. Each
@@ -149,15 +149,30 @@ nodes on hardware RDMA. On DGX Sparks:
   `hairpin_num_queues` to 16 (both `devlink` parameters), so that bursts from
   several senders queue in the card instead of being dropped.
 
-Measured on four Sparks cabled this way (2026-12-06): a 4 KiB
-`ibv_rc_pingpong` round trip takes 5.7 µs between neighbours, 8.2 µs across
-one middle node and 10.6 µs across two, and `ib_send_bw` carries 109 Gb/s on
-every route.
+On four Sparks cabled this way a 4 KiB `ibv_rc_pingpong` round trip takes
+5.7 µs between neighbours, 8.2 µs across one middle node and 10.6 µs across
+two, and `ib_send_bw` carries 109 Gb/s on every route.
 
-A chain of four is the layout this has run on. Three Sparks cabled in a
+With the host routes in place, discovery and guided setup read the layout
+from them. A host route through a port names a peer that port leads to, so
+`scripts/discover_roce.py --config "$CONFIG"` prints the
+`DGPP_NODE_OVERRIDES` that match the cabling, and `scripts/setup.sh` offers
+the same values as the defaults of its RoCE prompts. Each node takes the
+device most of its peers sit behind as its lane.
+
+The bus paces bulk traffic for this layout on its own. Behind a switch it
+divides the port rate over the queue pairs that send into a port. Here a
+node sends from both of its ports at once and one PCIe function carries a
+port's RDMA traffic, so each queue pair keeps the share it has with two
+lanes: 28.3 Gb/s on four Sparks. Every rank sees the layout in the
+rendezvous table, so the end nodes pace the same way without a setting of
+their own. `engine.bulk_pace_gbps` overrides the derived rate as it does
+behind a switch.
+
+A chain of four is the layout that has run. Three Sparks cabled in a
 triangle have a cable for every pair and need the setting but no forwarding.
 A ring of four needs the same forwarding as the chain, on every node, for
-the one peer that is not a neighbour. Neither has been run.
+the one peer that is not a neighbour. Nobody has run either yet.
 
 ## Per-node differences
 
