@@ -277,6 +277,13 @@ class CollectiveBus {
   // single-outstanding contract; wait via wait_allreduce().
   uint64_t reduce_scatter_bulk(const void* device_src, void* device_dst, size_t bf16_elems,
                                size_t stripe_elems, std::string* error);
+  // The allgather half alone, in place: on entry every stripe is whole on
+  // the rank bulk_stripe_owner() names (what the other ranks hold there is
+  // not read), on return every rank holds every stripe. Nothing is summed:
+  // the bits a rank holds are the bits every rank ends with. The wire
+  // carries each rank's own stripes once to each peer. Same v1
+  // single-outstanding contract; wait via wait_allreduce().
+  uint64_t all_gather_bulk(void* device_buf, size_t bf16_elems, size_t stripe_elems, std::string* error);
   // The rank that owns stripe `stripe` of a bulk collective of `stripes`
   // stripes: the contiguous split of each segment's stripes, the same on
   // every rank and for every stripe size.
@@ -453,9 +460,9 @@ class CollectiveBus {
   BusRecvView recv_view(int peer_rank, int lane) const;
 
  private:
-  // allreduce_bulk and reduce_scatter_bulk: the checks and the request.
+  // allreduce_bulk, reduce_scatter_bulk and all_gather_bulk: the checks and the request.
   uint64_t submit_bulk(const void* device_src, void* device_dst, size_t bf16_elems, size_t stripe_elems,
-                       bool rs_only, std::string* error);
+                       bool rs_only, bool ag_only, std::string* error);
   struct Impl;
   std::unique_ptr<Impl> impl_;
   BusOptions options_;

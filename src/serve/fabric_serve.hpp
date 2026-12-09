@@ -177,6 +177,7 @@ struct WorldSettings {
   std::string decode_window = "flash";       // the DeepSeek-V4.1 decode's window attention: flash | scalar
   std::string collective_transport = "write"; // the latency collectives' transport: write | flag | send
   bool ergo_token_owned_decode = false;
+  bool ergo_activation_gather = false;        // engine.ergo_activation_gather
   std::optional<dgpp::RopeScaling> rope_scaling;  // the opt-in YaRN ramp: absent = plain
   std::string embed_sharding = "replicated";  // the full GLM-5.3's embedding: replicated | vocab
   std::string mtp_head = "checkpoint";        // the full GLM-5.3 draft head: checkpoint | fp8
@@ -207,6 +208,7 @@ struct WorldSettings {
   bool mtp_schedule_per_request = false;  // engine.mtp_schedule_per_request
   bool mtp_schedule_best_option = false;  // engine.mtp_schedule_best_option
   double mtp_schedule_sampled_scale = 0.93;  // engine.mtp_schedule_sampled_scale
+  bool mtp_schedule_drawn = false;  // engine.mtp_schedule_drawn
   std::string mtp_draft = "auto";  // engine.mtp_draft: every rank resolves the same rule
   double mtp_draft_temperature = 1.0;  // engine.mtp_draft_temperature: every rank draws the same chain
   // engine.lookup_draft*: every rank fuses the same drafts (deterministic

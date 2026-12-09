@@ -311,4 +311,44 @@ DGPP_TEST(ergo_tp_loopback_worlds_2_and_4_match_world_1) {
   check_world(4, 29975, dir, cfg, tokens, ref);
 }
 
+// engine.ergo_activation_gather: the down projections by output rows, the
+// ranks' activation pieces, sums of squares and combined columns gathered.
+// The same forward against the same reference, at both worlds.
+DGPP_TEST(ergo_tp_activation_exchange_worlds_2_and_4_match_world_1) {
+  const std::string dir = (fs::current_path() / "ergo_tp_exchange_fixture").string();
+  const ErgoConfig cfg = ergofx::tiny_config();
+  ergofx::write_fixture(dir);
+  const std::vector<int64_t> tokens = make_tokens(cfg, 98);
+  Forward ref;
+  {
+    ErgoModel single(cfg, dir, static_cast<int>(tokens.size()), 256);
+    ref.out = single.forward(tokens, true);
+    ref.states = single.captured_states();
+    ref.mids = single.captured_mid_states();
+    ref.embedded = single.captured_embedding();
+  }
+  struct Placement {
+    Placement() { dgpp::ErgoPlacement::set_down_by_rows(true); }
+    ~Placement() { dgpp::ErgoPlacement::set_down_by_rows(false); }
+  } placement;
+  check_world(2, 29978, dir, cfg, tokens, ref);
+  check_world(4, 29979, dir, cfg, tokens, ref);
+  // The grouped form's rows in several batches, the attention walk in
+  // parts, and then the 64-row blocks alone.
+  struct Parts {
+    Parts() {
+      dgpp::ErgoMoeLayer::set_exchange_batch_rows(128);
+      dgpp::ErgoAttentionLayer::set_walk_rows(40);
+    }
+    ~Parts() {
+      dgpp::ErgoMoeLayer::set_exchange_batch_rows(dgpp::ErgoMoeLayer::kExchangeBatchRows);
+      dgpp::ErgoAttentionLayer::set_walk_rows(dgpp::ErgoAttentionLayer::kWalkRows);
+      dgpp::ErgoMoeLayer::set_wide_min_rows(dgpp::ErgoMoeLayer::kWideMinRows);
+    }
+  } parts;
+  check_world(4, 29984, dir, cfg, tokens, ref);
+  dgpp::ErgoMoeLayer::set_wide_min_rows(0);
+  check_world(2, 29985, dir, cfg, tokens, ref);
+}
+
 int main() { return dgpp::test::run_all(); }

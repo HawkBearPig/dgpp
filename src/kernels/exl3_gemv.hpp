@@ -100,10 +100,12 @@ size_t exl3_gemm_ws_bytes_for(int n, int k);
 // contiguous. xh rows at xh_stride (16-byte multiple). n_shared: the
 // shared expert's width in this launch (0: the shared slots hold nothing —
 // their blocks return before reading a view).
+// gathered (which == 2 only): the slots' rows are read from the pieces of a
+// gathered buffer (kernels/moe_launch.hpp) instead of x, which may be null.
 void launch_exl3_moe_rotate_slots(const uint16_t* x, size_t x_stride, const int32_t* ids, const int32_t* order,
                                   const MoeExpertView* views, int slots, int top_k, int k_max, int shared_view_base,
                                   int n_shared, int which, uint16_t* xh0, uint16_t* xh1, size_t xh_stride,
-                                  cudaStream_t stream);
+                                  cudaStream_t stream, const MoeGatheredRows& gathered = {});
 // Gate + up + SwiGLU into act [slots, act_stride] bf16, rows by position:
 // the gate and up dots through the core at the rotated rows (k = hidden),
 // rotated and scaled, rounded to bf16, then the SwiGLU as the fp8 / fp4
@@ -145,16 +147,26 @@ void launch_exl3_moe_slot_down(const uint16_t* xh_d, size_t xh_stride, const int
 // up to this many rows of a segment. A segment table whose segments hold no
 // more rows than this launches no block without work.
 constexpr int kExl3MoeGroupRows = 64;
+// The wide block: twice the rows against one pass over the matrix, for the
+// chunks whose segments hold them (block_rows of the bf16 launch). relu2
+// (with out_rows): the rows' squared ReLU is stored, bitwise what a pass
+// over the stored rows writes.
+constexpr int kExl3MoeWideGroupRows = 128;
 // src_rows (nullable): row r of the segment table's numbering is read from
 // row src_rows[r] of `act`, which then must not be xh0 or xh1.
+// gathered (which == 2 only): row r is read from the pieces of a gathered
+// buffer, src_rows[r] then naming its slot t * (top_k + 1) + j, and act may
+// be null.
 void launch_exl3_moe_rotate_segments(const uint16_t* act, size_t act_stride, const MoeSegment* segs, int n_segs,
                                      int max_rows, const MoeExpertView* views, int which, int k, uint16_t* xh0,
                                      uint16_t* xh1, size_t xh_stride, cudaStream_t stream,
-                                     const int32_t* src_rows = nullptr);
+                                     const int32_t* src_rows = nullptr, const MoeGatheredRows& gathered = {},
+                                     int top_k = 0);
 void launch_exl3_moe_grouped_bf16(const uint16_t* xh, size_t xh_stride, const MoeSegment* segs, int n_segs,
                                   int max_rows, const MoeExpertView* views, int which, int bits, uint16_t* out,
                                   size_t out_stride, int n, int k, cudaStream_t stream,
-                                  const int32_t* out_rows = nullptr);
+                                  const int32_t* out_rows = nullptr, int block_rows = kExl3MoeGroupRows,
+                                  bool relu2 = false);
 void launch_exl3_moe_grouped_f32(const uint16_t* xh, size_t xh_stride, const MoeSegment* segs, int n_segs,
                                  int max_rows, const MoeExpertView* views, int which, int bits, float* out,
                                  size_t out_stride, int n, int k, cudaStream_t stream);

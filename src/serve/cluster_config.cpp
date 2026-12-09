@@ -340,6 +340,8 @@ ClusterConfig parse_cluster_config(const std::string& json, const std::string& w
             fail(what, "'" + ek + "' must be \"flash\" or \"scalar\"");
         } else if (p.key == "ergo_token_owned_decode") {
           e.ergo_token_owned_decode = boolean(x, ek, what);
+        } else if (p.key == "ergo_activation_gather") {
+          e.ergo_activation_gather = boolean(x, ek, what);
         } else if (p.key == "collective_transport") {
           e.collective_transport = text(x, ek, what);
           if (e.collective_transport != "write" && e.collective_transport != "flag" &&
@@ -468,6 +470,7 @@ ClusterConfig parse_cluster_config(const std::string& json, const std::string& w
         else if (p.key == "mtp_schedule_adapt") e.mtp_schedule_adapt = boolean(x, ek, what);
         else if (p.key == "mtp_schedule_per_request") e.mtp_schedule_per_request = boolean(x, ek, what);
         else if (p.key == "mtp_schedule_best_option") e.mtp_schedule_best_option = boolean(x, ek, what);
+        else if (p.key == "mtp_schedule_drawn") e.mtp_schedule_drawn = boolean(x, ek, what);
         else if (p.key == "mtp_schedule_sampled_scale") {
           e.mtp_schedule_sampled_scale = number(x, ek, what);
           if (!(e.mtp_schedule_sampled_scale >= 0.0 && e.mtp_schedule_sampled_scale <= 1.0))

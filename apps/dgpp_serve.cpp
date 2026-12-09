@@ -288,6 +288,8 @@ struct ServeGraphEngine {
   virtual void configure_block_rows_budget(int budget) = 0;
   // engine.mtp_schedule_sampled_scale, before the warm capture.
   virtual void set_sampled_schedule_scale(float scale) = 0;
+  // engine.mtp_schedule_drawn: drawn drafts follow the schedule, before the warm capture.
+  virtual void set_sampled_schedule_drawn(bool on) = 0;
   // engine.lookup_draft*: fuse strong prompt-history matches into MTP
   // drafts, before the warm capture.
   virtual void set_lookup_drafts(bool on, int nmin, int nstrong, int agree) = 0;
@@ -314,6 +316,7 @@ struct ServeGraphEngineOf final : ServeGraphEngine {
   void set_decode_pdl(bool on) override { eng.set_decode_pdl(on); }
   void configure_block_rows_budget(int budget) override { eng.configure_block_rows_budget(budget); }
   void set_sampled_schedule_scale(float scale) override { eng.set_sampled_schedule_scale(scale); }
+  void set_sampled_schedule_drawn(bool on) override { eng.set_sampled_schedule_drawn(on); }
   void set_lookup_drafts(bool on, int nmin, int nstrong, int agree) override {
     eng.set_lookup_drafts(on, nmin, nstrong, agree);
   }
@@ -2175,6 +2178,8 @@ int main(int argc, char** argv) {
       "      [--mtp-schedule-sampled-scale X (0.93; 0 = sampled requests verify\n"
       "        the whole block): a sampled request's acceptance as a fraction of\n"
       "        the confidence head's, with argmax drafts (--mtp-draft greedy)]\n"
+      "      [--mtp-schedule-drawn: a sampled request with drawn drafts\n"
+      "        (--mtp-draft sampled) follows the schedule at that scale]\n"
       "    [--sampling-candidates N (default 128, in [1, 256]): the sampled\n"
       "      pick's per-rank candidate width; narrower falls back more]\n"
       "  memory plan: [--memory-headroom-gib X (default 3)]: what the plan check keeps free\n"
@@ -2287,6 +2292,7 @@ int main(int argc, char** argv) {
   std::string decode_window = "flash";   // the DeepSeek-V4.1 decode's window attention: flash | scalar
   std::string collective_transport = "write";  // the latency collectives' transport: write | flag | send
   bool ergo_token_owned_decode = false;
+  bool ergo_activation_gather = false;  // engine.ergo_activation_gather
   // The opt-in YaRN rope ramp (engine.rope_scaling): absent = the plain
   // table, the default and the behaviour every earlier build had.
   std::optional<dgpp::RopeScaling> rope_scaling;
@@ -2349,6 +2355,7 @@ int main(int argc, char** argv) {
   bool mtp_schedule_best_option = false;  // engine.mtp_schedule_best_option: the recorded depth of the largest expected gain
   bool mtp_schedule_adapt = true;  // lambda follows the modeled throughput (floored at the configured lambda)
   double mtp_schedule_sampled_scale = 0.93;  // engine.mtp_schedule_sampled_scale
+  bool mtp_schedule_drawn = false;  // engine.mtp_schedule_drawn: drawn drafts follow the schedule
   std::string mtp_draft = "auto";  // engine.mtp_draft: auto | sampled | greedy
   double mtp_draft_temperature = 1.0;  // engine.mtp_draft_temperature: the drawn drafts' temperature / the request's
   std::string mtp_verify = "token";  // engine.mtp_verify: token | block
@@ -2465,6 +2472,7 @@ int main(int argc, char** argv) {
     decode_window = e.decode_window;
     collective_transport = e.collective_transport;
     ergo_token_owned_decode = e.ergo_token_owned_decode;
+    ergo_activation_gather = e.ergo_activation_gather;
     rope_scaling = e.rope_scaling;
     embed_sharding = e.embed_sharding;
     mtp_head = e.mtp_head;
@@ -2507,6 +2515,7 @@ int main(int argc, char** argv) {
     mtp_schedule_best_option = e.mtp_schedule_best_option;
     mtp_schedule_adapt = e.mtp_schedule_adapt;
     mtp_schedule_sampled_scale = e.mtp_schedule_sampled_scale;
+    mtp_schedule_drawn = e.mtp_schedule_drawn;
     mtp_draft = e.mtp_draft;
     mtp_draft_temperature = e.mtp_draft_temperature;
     mtp_verify = e.mtp_verify;
@@ -2640,6 +2649,8 @@ int main(int argc, char** argv) {
     else if (a == "--decode-graph") decode_graph = true;
     else if (a == "--ergo-token-owned-decode") ergo_token_owned_decode = true;
     else if (a == "--no-ergo-token-owned-decode") ergo_token_owned_decode = false;
+    else if (a == "--ergo-activation-gather") ergo_activation_gather = true;
+    else if (a == "--no-ergo-activation-gather") ergo_activation_gather = false;
     else if (a == "--graph-batch-min-live")
       graph_batch_min_live = std::stoi(next());
     else if (a == "--mtp") {
@@ -2700,6 +2711,7 @@ int main(int argc, char** argv) {
     else if (a == "--mtp-schedule-adapt") mtp_schedule_adapt = true;
     else if (a == "--mtp-schedule-fixed-lambda") mtp_schedule_adapt = false;
     else if (a == "--mtp-schedule-sampled-scale") mtp_schedule_sampled_scale = std::stod(next());
+    else if (a == "--mtp-schedule-drawn") mtp_schedule_drawn = true;
     else if (a == "--mtp-draft") mtp_draft = next();
     else if (a == "--mtp-draft-temperature") mtp_draft_temperature = std::stod(next());
     else if (a == "--mtp-verify") mtp_verify = next();
@@ -2957,7 +2969,7 @@ int main(int argc, char** argv) {
                "emsh={} maxtok={} queue={} "
                "eos={} graph={} compact={} mtp={} mtpd={} mss={} msrow={} msbase={} mslam={} "
                "msmin={} msopt={} msml={} "
-               "msad={} msss={} mdr={} mdt={} mvf={} dbr={} "
+               "msad={} msss={} msdr={} mdr={} mdt={} mvf={} dbr={} "
                "batchmin={} cand={} "
                "pcgib={} adm={} win={} pfbudget={} pfidle={} gapms={} ttftms={} pfhr={} pfgrow={} "
                "pfrec={} pfstart={} pfifloor={} pfearly={} pmin={} phead={} ppin={} ppart={} pace={} inflight={} "
@@ -2974,7 +2986,7 @@ int main(int argc, char** argv) {
                mtp ? 1 : 0, mtp_depth, mtp_schedule ? 1 : 0, mtp_schedule_row_ms,
                mtp_schedule_base_ms, mtp_schedule_lambda, mtp_schedule_min_depth,
                mtp_schedule_options, mtp_schedule_max_live, mtp_schedule_adapt ? 1 : 0, mtp_schedule_sampled_scale,
-               mtp_draft, mtp_draft_temperature, mtp_verify, dflash_batch_rows,
+               mtp_schedule_drawn ? 1 : 0, mtp_draft, mtp_draft_temperature, mtp_verify, dflash_batch_rows,
                effective_batch_min_live, sampling_candidates, prefix_cache_gib, admission_mode,
                admission_window, prefill_budget_tokens, prefill_idle_budget_tokens,
                decode_gap_target_ms, first_token_target_ms, prefill_latency.headroom_pct,
@@ -3105,6 +3117,7 @@ int main(int argc, char** argv) {
         ws.decode_window = decode_window;
         ws.collective_transport = collective_transport;
         ws.ergo_token_owned_decode = ergo_token_owned_decode;
+        ws.ergo_activation_gather = ergo_activation_gather;
         ws.rope_scaling = rope_scaling;
         ws.embed_sharding = embed_sharding;
         ws.mtp_head = mtp_head;
@@ -3129,6 +3142,7 @@ int main(int argc, char** argv) {
         ws.mtp_schedule_best_option = mtp_schedule_best_option;
         ws.mtp_schedule_adapt = mtp_schedule_adapt;
         ws.mtp_schedule_sampled_scale = mtp_schedule_sampled_scale;
+        ws.mtp_schedule_drawn = mtp_schedule_drawn;
         ws.mtp_draft = mtp_draft;
         ws.mtp_draft_temperature = mtp_draft_temperature;
         ws.mtp_verify = mtp_verify;
@@ -3242,6 +3256,7 @@ int main(int argc, char** argv) {
         decode_window = ws.decode_window;
         collective_transport = ws.collective_transport;
         ergo_token_owned_decode = ws.ergo_token_owned_decode;
+        ergo_activation_gather = ws.ergo_activation_gather;
         rope_scaling = ws.rope_scaling;
         embed_sharding = ws.embed_sharding;
         mtp_head = ws.mtp_head;
@@ -3266,6 +3281,7 @@ int main(int argc, char** argv) {
         mtp_schedule_best_option = ws.mtp_schedule_best_option;
         mtp_schedule_adapt = ws.mtp_schedule_adapt;
         mtp_schedule_sampled_scale = ws.mtp_schedule_sampled_scale;
+        mtp_schedule_drawn = ws.mtp_schedule_drawn;
         mtp_draft = ws.mtp_draft;
         mtp_draft_temperature = ws.mtp_draft_temperature;
         mtp_verify = ws.mtp_verify;
@@ -3787,6 +3803,19 @@ int main(int argc, char** argv) {
     std::unique_ptr<ServeFamily> family =
         make_family(ckpt, world, kv_format, rope_scaling, fp8_head == "mma", index_topk, candidate_topk_blocks,
                     candidate_block_size, activations, loop_options);
+    // engine.ergo_activation_gather, before the plan and the model: the
+    // loader's slices, the resident image's key and the model's buffers
+    // follow it.
+    if (ergo_activation_gather) {
+      if (dynamic_cast<const ErgoFamily*>(family.get()) == nullptr)
+        throw std::invalid_argument(std::string("engine.ergo_activation_gather: the ") + family->name() +
+                                    " family has no such placement");
+      if (world < 2)
+        throw std::invalid_argument("engine.ergo_activation_gather needs a world of several ranks");
+      dgpp::ErgoPlacement::set_down_by_rows(true);
+      DGPP_LOG_INFO("rank {}: the experts' down projections by output rows, the ranks exchange activation slices "
+                    "(engine.ergo_activation_gather)", rank);
+    }
     if (prefill_chunk_tokens > 0) {
       family->set_prefill_chunk_tokens(prefill_chunk_tokens);
       DGPP_LOG_INFO("rank {}: a prefill forward takes up to {} tokens (engine.prefill_chunk_tokens)", rank,
@@ -4182,13 +4211,19 @@ int main(int argc, char** argv) {
     // Every sharded MoE fold records a gather as well. Preserve the entire
     // ordinary graph budget, including the drafter and sampling collectives.
     const auto* ergo_family = dynamic_cast<const ErgoFamily*>(family.get());
+    // The activation exchange records three gathers a MoE layer in place of
+    // one fold, on any world, and takes the bus's partitioned collectives
+    // where it has them. It replaces the token-owned fold.
+    const int exchange_graph_nodes =
+        ergo_activation_gather && ergo_family && decode_graph ? 2 * ergo_family->cfg.num_moe_layers() : 0;
+    const bool partitioned_bus = world == 4 && collective_transport == "flag" &&
+                                 dgpp::net::configured_lane_devices().size() == 2;
     const int route_graph_nodes =
-        ergo_token_owned_decode && ergo_family && decode_graph && graph_batch_min_live > 1 && max_concurrency > 1 &&
-                decode_rows >= 3 && world == 4 && collective_transport == "flag" &&
-                dgpp::net::configured_lane_devices().size() == 2
+        ergo_token_owned_decode && !ergo_activation_gather && ergo_family && decode_graph && graph_batch_min_live > 1 &&
+                max_concurrency > 1 && decode_rows >= 3 && partitioned_bus
             ? ergo_family->cfg.num_moe_layers()
             : 0;
-    const int extra_graph_nodes = adapter_graph_nodes + route_graph_nodes;
+    const int extra_graph_nodes = adapter_graph_nodes + route_graph_nodes + exchange_graph_nodes;
     const size_t extra_graph_bytes =
         static_cast<size_t>(extra_graph_nodes) * dgpp::net::kBusMaxGraphVariants *
         (sizeof(dgpp::net::BusAllReduceCtl) +
@@ -4435,7 +4470,7 @@ int main(int argc, char** argv) {
                                         : collective_transport == "flag" ? dgpp::net::BusLatencyTransport::kFlag
                                                                          : dgpp::net::BusLatencyTransport::kSend;
         bus_options.pair_bulk_segments = collective_transport == "flag" && std::string_view(family->name()) == "ergo";
-        bus_options.token_owned_graphs = route_graph_nodes > 0;
+        bus_options.token_owned_graphs = route_graph_nodes > 0 || (exchange_graph_nodes > 0 && partitioned_bus);
         bus = std::make_unique<dgpp::net::CollectiveBus>(bus_options);
         std::string err;
         if (!bus->start(&err))
@@ -4644,6 +4679,7 @@ int main(int argc, char** argv) {
                                      : dgpp::verify_reservation_lambda(static_cast<float>(mtp_schedule_base_ms),
                                                                        static_cast<float>(mtp_schedule_row_ms));
             graph_engine->set_sampled_schedule_scale(static_cast<float>(mtp_schedule_sampled_scale));
+            graph_engine->set_sampled_schedule_drawn(mtp_schedule_drawn);
             graph_engine->configure_verify_schedule(true, static_cast<float>(mtp_schedule_row_ms), lambda,
                                                     mtp_schedule_min_depth,
                                                     static_cast<float>(mtp_schedule_base_ms), mtp_schedule_adapt,

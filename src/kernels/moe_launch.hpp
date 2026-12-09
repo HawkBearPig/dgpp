@@ -64,6 +64,24 @@ void launch_moe_accum(float* acc, const float* y, const int32_t* rows,
 // staged four at a time through the same fp8_gemv core the per-segment
 // scale GEMM used — every output row bitwise that path's. `act` rows are
 // bf16 with stride `act_stride`; `out` rows have stride `out_stride`.
+// Row sets that stand in pieces in a gathered buffer: the activation
+// exchange of a model whose ranks each hold a slice of an activation row
+// (models/ergo, engine.ergo_activation_gather). Slot (t, j)'s row is `world`
+// pieces, one a rank, rank r's at
+//   base + unit(r, t) * unit_elems + min(j, top_k) * routed_piece
+// with unit(r, t) = units ? units[r * unit_stride + t] : r * tokens + t.
+// A routed slot (j < top_k) has pieces of routed_piece values, the shared
+// slot of shared_piece. base == nullptr: the rows are not gathered.
+struct MoeGatheredRows {
+  const uint16_t* base = nullptr;
+  const int32_t* units = nullptr;  // device int32 [world][unit_stride]; null: world contiguous runs of `tokens`
+  int unit_stride = 0;
+  int tokens = 0;
+  int unit_elems = 0;
+  int routed_piece = 0;
+  int shared_piece = 0;
+};
+
 struct MoeSegment {
   int32_t row0 = 0;    // first row of the segment in `act` / `out`
   int32_t rows = 0;    // rows in the segment

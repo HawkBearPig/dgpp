@@ -3,8 +3,46 @@
 The history by milestone. `PLAN.md` has the milestones' exit gates;
 project procedures and design guidance live in `docs/`.
 
-## Unreleased
+## v0.3.6 — 2026-12-09
 
+- **Drawn drafts can follow the scheduled verify depth.**
+  `engine.mtp_schedule_drawn` lets a sampled request whose drafts are draws
+  (`engine.mtp_draft` `sampled`) take the schedule at
+  `engine.mtp_schedule_sampled_scale` of the confidence head's acceptance.
+  Until now such a request verified its whole block every pass. The key
+  defaults to `false`. The 3.08 bpw Ergo template turns it on with draws at
+  half the request's temperature: at temperature 1 a whole verified block
+  commits 3.01 tokens a pass against 2.82 for the block's argmax, and
+  served, sampled requests decode at 35.0 tokens/s against 34.6 one at a
+  time and at 62.2 against 60.1 summed four at a time. Greedy requests are
+  untouched.
+
+## v0.3.5 — 2026-12-08
+
+- **Ergo ranks can exchange activation slices in place of partial expert
+  rows.** `engine.ergo_activation_gather` gives each rank every expert's
+  down projection by its output rows. The ranks gather their slices of an
+  expert's activation, each computes its own columns of the expert's
+  output, and the columns are gathered. A token sends 10,240 values a layer
+  to each peer where the partial rows send 73,728. On four Sparks with the
+  3.08 bpw pack a 1,024-token prefill chunk takes 1,514 ms against
+  1,754 ms, and a verify pass of six rows 90.2 ms against 94.0 ms. A
+  one-row pass takes 43.0 ms against 41.1 ms. The 3.08 bpw template turns
+  it on. The placement has a resident image of its own, which a first boot
+  writes in about ten minutes a rank, and results differ from the other
+  placement by rounding. [The model's notes](docs/ergo_plan.md) have the
+  measurements.
+- **The 3.08 bpw Ergo template prefills in 2,048-token chunks.** With the
+  activation exchange a chunk's scratch no longer grows with every row it
+  holds: the expert layer rotates and multiplies 8,192 rows at a time
+  through one buffer, attention walks a chunk in parts of 1,024 rows, and
+  the gathers share a buffer. A 4,096-token chunk's scratch fell from
+  2.14 GiB to 1.06 GiB a rank. Experts with 65 or more rows in a chunk
+  take 128-row blocks, and the up projection's store writes the squared
+  ReLU. The template sets `prefill_chunk_tokens` and
+  `prefill_idle_floor_tokens` to 2,048 and its pool to 481,280 tokens.
+  Served, cold prompts of 6,000 to 24,000 tokens prefill at 781 tokens/s
+  against 701, and decode is unchanged.
 - Four-node Ergo serving pairs 16 MiB segments during bulk prefill on the
   two-lane flag transport with 32 slots per lane and 256 KiB stripes.
 - Set `engine.ergo_token_owned_decode` to `true` to distribute eligible

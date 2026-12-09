@@ -295,9 +295,10 @@ DGPP_TEST(ergo_model_rejects_decode_rows_above_family_cap) {
   }
 }
 
-DGPP_TEST(ergo_engines_loopback_world_2_graph_matches_eager) {
+// The loopback world of two against world 1 and against itself: the graph
+// engine's transcripts are the eager engine's.
+void world_2_graph_matches_eager(const std::string& dir) {
   const ErgoConfig cfg = ergofx::tiny_config();
-  const std::string dir = "ergo_engine_fixture";
   ergofx::write_fixture(dir);
   const std::vector<int64_t> A = smoke_tokens(cfg, 23, 0x9E3779B97F4A7C15ull);
   const std::vector<int64_t> B = smoke_tokens(cfg, 17, 0xD1B54A32D192ED03ull);
@@ -338,6 +339,20 @@ DGPP_TEST(ergo_engines_loopback_world_2_graph_matches_eager) {
   require(std::equal(o.bb.begin(), o.bb.end(), o.eb.begin()), "the batched graph transcript of B differs");
   require(std::equal(o.bc.begin(), o.bc.end(), o.ec.begin()), "the batched graph transcript of C differs");
   require(o.bb.size() == 46 && o.bc.size() == 36, "the batched transcripts' lengths");
+}
+
+DGPP_TEST(ergo_engines_loopback_world_2_graph_matches_eager) { world_2_graph_matches_eager("ergo_engine_fixture"); }
+
+// engine.ergo_activation_gather: the same world with the down projections
+// by output rows, the decode rows' activation pieces, sums of squares and
+// combined columns gathered (a recorded pass folds the runs with zeros in
+// the other rank's places: a world of two has no recorded gather).
+DGPP_TEST(ergo_engines_loopback_world_2_activation_exchange_graph_matches_eager) {
+  struct Placement {
+    Placement() { dgpp::ErgoPlacement::set_down_by_rows(true); }
+    ~Placement() { dgpp::ErgoPlacement::set_down_by_rows(false); }
+  } placement;
+  world_2_graph_matches_eager("ergo_engine_exchange_fixture");
 }
 
 int main() { return dgpp::test::run_all(); }
