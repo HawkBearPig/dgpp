@@ -14,6 +14,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 #include "kernels/flag_protocol_types.hpp"
 
@@ -150,6 +151,30 @@ struct BusRankExchange {
 // sits at this index in its table.
 inline size_t bus_peer_index(int my_rank, int peer_rank) {
   return static_cast<size_t>(my_rank > peer_rank ? my_rank - 1 : my_rank);
+}
+
+// True when some rank of `table` reaches its peers through more than one
+// device. That is how nodes cabled to each other without a switch look
+// (BusOptions::peer_devices). An endpoint carries the GID of the device it
+// sits on, and behind a switch a rank's lane has one GID for every peer.
+inline bool bus_world_is_split(const BusRankExchange* table, size_t world) {
+  for (size_t r = 0; r < world; ++r)
+    for (size_t l = 0; l < table[r].lane_count && l < kBusMaxLanes; ++l)
+      for (size_t p = 1; p + 1 < world && p < kBusMaxPeers; ++p)
+        if (std::memcmp(table[r].peers[p][l].gid, table[r].peers[0][l].gid, 16) != 0) return true;
+  return false;
+}
+
+// The bulk pace derived from a port rate, in Gb/s a queue pair: all of a
+// port's inbound queue pairs at the cap stay under 85 % of its rate. Behind
+// a switch a port takes (world - 1) x lanes of them. In a split world
+// (bus_world_is_split) a node sends from both of its ports at once and only
+// a card's forwarding queues stand between the senders and one PCIe
+// function, so a queue pair keeps the share it has when both functions of
+// the port carry lanes.
+inline double bus_derived_bulk_pace_gbps(double port_gbps, int world, size_t lanes, bool split) {
+  const size_t shares = split ? kBusMaxLanes : lanes;
+  return port_gbps / (static_cast<double>(world - 1) * static_cast<double>(shares)) * 0.85;
 }
 
 size_t bus_rank_exchange_encode(const BusRankExchange& in, uint8_t* out,

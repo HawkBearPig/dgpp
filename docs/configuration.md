@@ -651,7 +651,7 @@ show a problem.
 
 | Key | What it controls and what to expect | Default |
 |---|---|---|
-| `engine.bulk_pace_gbps` | Sender pacing rate per RDMA queue pair for bulk and prefill traffic, in gigabits/s. Lower rates can reduce network contention but slow transfers. Negative derives a rate from link speed; `0` disables pacing. This is not an API throughput limit. | -1 (automatic) |
+| `engine.bulk_pace_gbps` | Sender pacing rate per RDMA queue pair for bulk and prefill traffic, in gigabits/s. Lower rates can reduce network contention but slow transfers. Negative derives a rate from link speed and from whether the nodes sit behind a switch; `0` disables pacing. This is not an API throughput limit. | -1 (automatic) |
 | `engine.bulk_inflight` | Maximum bulk-transfer stripes in flight per lane. `-1` uses a segment's share per queue pair: the bulk slots divided by the world size, 8 on four ranks. The bus raises a smaller value to that share, because a stripe's credit returns when its segment ends. Larger values measured the same speed on four ranks. Normally leave automatic. | -1 (automatic) |
 | `engine.rendezvous_timeout_ms` | How long ranks may take to join the transport setup. Increase for slow starts or delayed peers. Does not extend HTTP request timeouts. | 120000 ms |
 | `engine.stats_interval_s` | Seconds between periodic throughput and server-state log lines. Shorter intervals give finer visibility and produce more logs. `0` disables these periodic lines. | 10 seconds |

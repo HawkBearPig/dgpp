@@ -9,9 +9,11 @@
 #include <atomic>
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <random>
 #include <stdexcept>
@@ -456,7 +458,8 @@ __global__ void staged_fill_kernel(uint16_t* dst, size_t elems, int rank) {
 std::vector<std::unique_ptr<CollectiveBus>> start_world(
     int world, uint16_t port, bool one_lane = false,
     int rank0_pass_delay_us = 0, size_t lat_slot_bytes = 8192,
-    bool rank0_flight_park_decoy = false) {
+    bool rank0_flight_park_decoy = false,
+    const std::function<void(int, BusOptions&)>& adjust = {}) {
   std::vector<std::unique_ptr<CollectiveBus>> out;
   for (int r = 0; r < world; ++r) {
     BusOptions o = base_options(r, port);
@@ -470,6 +473,7 @@ std::vector<std::unique_ptr<CollectiveBus>> start_world(
     // Fault injection (the flight park's breaker): rank 0's engine parks
     // beside its kernel's block records.
     if (r == 0) o.debug_flight_park_decoy = rank0_flight_park_decoy;
+    if (adjust) adjust(r, o);
     out.push_back(std::make_unique<CollectiveBus>(o));
   }
   std::vector<std::string> errors(world);
@@ -1466,6 +1470,88 @@ void scenario_allreduce_bulk() {
 
   g_failures += failures;
   DGPP_LOG_INFO("scenario allreduce_bulk: {} total failures", g_failures);
+}
+
+void scenario_peer_devices() {
+  // Nodes cabled to each other without a switch reach some peers through
+  // another device (BusOptions::peer_devices). A loopback world has no
+  // cables, but it can put one pair of ranks on the node's second device:
+  // ranks 0 and 2 of a one-lane world of four name it for each other, and
+  // every other pair stays on the first. Each of the two then holds a second
+  // device with its own staging registration and queue pairs, and the
+  // rendezvous table carries two GIDs for them. Both collective classes must
+  // stay bitwise, and every rank must pace for a world without a switch,
+  // ranks 1 and 3 with no setting of their own included.
+  const std::vector<std::string> devices = base_options(0, 29915).lane_devices;
+  if (devices.size() < 2) {
+    DGPP_LOG_INFO("scenario peer_devices: skipped, this node has one lane device");
+    return;
+  }
+  const int world = 4;
+  const uint16_t port = 29915;
+  int failures = 0;
+
+  double plain_pace = 0.0;
+  {
+    auto plain = start_world(world, port, /*one_lane=*/true);
+    if (plain.empty()) {
+      DGPP_LOG_ERROR("peer devices: the one-device world failed to start");
+      ++failures;
+    } else {
+      plain_pace = plain[0]->bulk_pace_gbps();
+      for (auto& bus : plain) bus->quiesce();
+      for (auto& bus : plain) bus->stop();
+    }
+  }
+
+  auto buses = start_world(world, port, /*one_lane=*/true, /*rank0_pass_delay_us=*/0, 8192,
+                           /*rank0_flight_park_decoy=*/false, [&devices](int rank, BusOptions& o) {
+                             if (rank == 0) o.peer_devices = "2=" + devices[1];
+                             if (rank == 2) o.peer_devices = "0=" + devices[1];
+                           });
+  if (buses.empty()) {
+    DGPP_LOG_ERROR("peer devices: the world with a second device failed to start");
+    g_failures += failures + 1;
+    return;
+  }
+  // A derived pace halves: one lane paces as one of two. A pace the bus
+  // could not derive (no port rate) stays what it was.
+  const double split_pace = buses[0]->bulk_pace_gbps();
+  for (auto& bus : buses)
+    CHECK(bus->bulk_pace_gbps() == split_pace, "every rank of a world must agree on its bulk pace");
+  CHECK(std::abs(split_pace * 2 - plain_pace) <= 1e-9 * plain_pace || (plain_pace == 28.0 && split_pace == 28.0),
+        "a world without a switch must pace a lane as one of two: " + std::to_string(split_pace) + " against " +
+            std::to_string(plain_pace) + " behind a switch");
+
+  // A multi-segment buffer with a partial tail stripe, through the bulk
+  // machine and the latency-chunked path.
+  const size_t stripe = 262144 / 2;
+  const size_t elems = stripe * 8 + 4098;
+  std::vector<std::vector<uint16_t>> all_src(static_cast<size_t>(world));
+  for (int r = 0; r < world; ++r) fill_rank_bf16(&all_src[static_cast<size_t>(r)], elems, r);
+  std::vector<uint16_t> want(elems, 0);
+  for (size_t i = 0; i < elems; ++i) {
+    float acc = 0.0f;
+    for (int r = 0; r < world; ++r) acc += dgpp::net::bf16_to_f32(all_src[static_cast<size_t>(r)][i]);
+    want[i] = dgpp::net::bf16_from_f32_rne(acc);
+  }
+  std::vector<std::thread> workers;
+  std::vector<int> rank_failures(static_cast<size_t>(world), 0);
+  for (int r = 0; r < world; ++r)
+    workers.emplace_back([&, r] {
+      rank_failures[static_cast<size_t>(r)] =
+          allreduce_bulk_rank_work(*buses[static_cast<size_t>(r)], world, r, elems, 2, &want);
+    });
+  for (auto& t : workers) t.join();
+  int world_failures = 0;
+  for (int r = 0; r < world; ++r) world_failures += rank_failures[static_cast<size_t>(r)];
+  CHECK(world_failures == 0,
+        "peer devices: " + std::to_string(world_failures) + " collective failures with one pair on " + devices[1]);
+  for (auto& bus : buses) bus->quiesce();
+  for (auto& bus : buses) bus->stop();
+  g_failures += failures;
+  DGPP_LOG_INFO("scenario peer_devices: ranks 0 and 2 through {}, the rest through {}, pace {:.1f} against {:.1f} Gb/s",
+                devices[1], devices[0], split_pace, plain_pace);
 }
 
 // One rank's share of a graph-era run (§6.2): the decode step's fixed
@@ -3119,6 +3205,10 @@ int main(int argc, char** argv) {
     scenario_allreduce_bulk();
     return g_failures == 0 ? 0 : 1;
   }
+  if (const char* f = std::getenv("DGPP_TEST_FILTER"); f && std::string(f) == "peer_devices") {
+    scenario_peer_devices();
+    return g_failures == 0 ? 0 : 1;
+  }
   if (const char* f = std::getenv("DGPP_TEST_FILTER");
       f && std::string(f) == "collective_progress") {
     scenario_collective_progress();
@@ -3138,6 +3228,7 @@ int main(int argc, char** argv) {
   scenario_allreduce_done_before_posted();
   scenario_allreduce_staged();
   scenario_allreduce_bulk();
+  scenario_peer_devices();
   scenario_reduce_scatter_bulk();
   scenario_allreduce_graph();
   scenario_allreduce_graph_rows();
