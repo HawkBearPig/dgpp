@@ -165,16 +165,39 @@ inline bool bus_world_is_split(const BusRankExchange* table, size_t world) {
   return false;
 }
 
+// The most peers that one device of one rank carries, read off the
+// rendezvous table: a rank's endpoints with the same GID sit on the same
+// device. Behind a switch that is every peer. Nodes cabled to each other
+// spread their peers over two ports: an end node of a chain of four still
+// has all three behind one port, and on a ring of four no port has more
+// than two.
+inline size_t bus_busiest_device_peers(const BusRankExchange* table, size_t world) {
+  size_t busiest = 0;
+  for (size_t r = 0; r < world; ++r)
+    for (size_t l = 0; l < table[r].lane_count && l < kBusMaxLanes; ++l)
+      for (size_t p = 0; p + 1 < world && p < kBusMaxPeers; ++p) {
+        size_t same = 0;
+        for (size_t q = 0; q + 1 < world && q < kBusMaxPeers; ++q)
+          if (std::memcmp(table[r].peers[q][l].gid, table[r].peers[p][l].gid, 16) == 0) ++same;
+        if (same > busiest) busiest = same;
+      }
+  return busiest;
+}
+
 // The bulk pace derived from a port rate, in Gb/s a queue pair: all of a
 // port's inbound queue pairs at the cap stay under 85 % of its rate. Behind
-// a switch a port takes (world - 1) x lanes of them. In a split world
-// (bus_world_is_split) a node sends from both of its ports at once and only
-// a card's forwarding queues stand between the senders and one PCIe
-// function, so a queue pair keeps the share it has when both functions of
-// the port carry lanes.
-inline double bus_derived_bulk_pace_gbps(double port_gbps, int world, size_t lanes, bool split) {
-  const size_t shares = split ? kBusMaxLanes : lanes;
-  return port_gbps / (static_cast<double>(world - 1) * static_cast<double>(shares)) * 0.85;
+// a switch a port takes (world - 1) x lanes of them, and `split_peers` is 0.
+// In a split world (bus_world_is_split) a node sends from both of its ports
+// at once and only a card's forwarding queues stand between the senders and
+// one PCIe function, which carries one of the port's kBusMaxLanes shares.
+// The queue pairs of the busiest device divide that share, so `split_peers`
+// is bus_busiest_device_peers: three on a chain of four, which gives the
+// pace of two lanes behind a switch, and two on a ring of four. A device
+// with a single peer paces as one of two, the highest rate that has run.
+inline double bus_derived_bulk_pace_gbps(double port_gbps, int world, size_t lanes, size_t split_peers) {
+  const size_t inbound = split_peers > 0 ? kBusMaxLanes * (split_peers > 2 ? split_peers : 2)
+                                         : static_cast<size_t>(world - 1) * lanes;
+  return port_gbps / static_cast<double>(inbound) * 0.85;
 }
 
 size_t bus_rank_exchange_encode(const BusRankExchange& in, uint8_t* out,
