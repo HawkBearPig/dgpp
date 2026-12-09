@@ -182,8 +182,33 @@ def roce_device_check(device, index, note, root=Path("/sys/class/infiniband")):
     return ("ok" if routable else "fail"), f"port {port.name}, routable v2 GIDs: {routable}; {note}"
 
 
+def host_routes():
+    """Addresses the kernel reaches straight through one interface, by interface.
+
+    A host route with no gateway says a port leads directly to that address.
+    Nodes cabled to each other without a switch carry one for each peer, so
+    the table already holds which port reaches which node.
+    """
+    routes = {}
+    for family in ("-4", "-6"):
+        try:
+            result = command(["ip", "-j", family, "route", "show"])
+            entries = json.loads(result.stdout) if result.returncode == 0 else []
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            continue
+        for entry in entries:
+            try:
+                address = ipaddress.ip_address(entry.get("dst", ""))  # not "default", not a prefix
+            except ValueError:
+                continue
+            if entry.get("dev") and "gateway" not in entry and not address.is_link_local:
+                routes.setdefault(entry["dev"], []).append(str(address))
+    return routes
+
+
 def roce_inventory(root=Path("/sys/class/infiniband")):
     """Map verbs ports and GIDs to Linux interfaces without opening any QPs."""
+    routes = host_routes()
     addresses = {}
     try:
         result = command(["ip", "-j", "address"])
@@ -209,7 +234,8 @@ def roce_inventory(root=Path("/sys/class/infiniband")):
                 network = addresses.get(interface, {})
                 gids.append({"index": int(index), "address": str(address.ipv4_mapped or address),
                              "interface": interface, "mtu": network.get("mtu"),
-                             "ips": [f"{a['local']}/{a['prefixlen']}" for a in network.get("addr_info", [])]})
+                             "ips": [f"{a['local']}/{a['prefixlen']}" for a in network.get("addr_info", [])],
+                             "host_routes": sorted(routes.get(interface, []))})
             rows.append({"device": device.name, "port": port.name,
                          "active": active_roce_port(port), "gids": gids,
                          "usable": port.name == "1" and active_roce_port(port) and bool(gids)})

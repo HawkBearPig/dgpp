@@ -267,10 +267,16 @@ def configure_roce(cfg, values, interactive):
     overrides = json.loads(values.get("DGPP_NODE_OVERRIDES") or "{}")
     print("RoCE devices may be the same interfaces used by your SSH/control addresses; a separate management network is optional.")
     print("Select corresponding subnets in the same lane order on every node. Software cannot verify your cabling.")
+    # Nodes cabled to each other without a switch: their host routes say which
+    # port leads to which peer, and those become the defaults below.
+    split = discover_roce.peer_devices(report["inventories"], cfg["nodes"])
+    if split:
+        print("Without a switch every node takes one lane, and names a device for each peer behind its other port.")
     for rank, host in enumerate(cfg["nodes"]):
         rows = {row["device"]: row for row in report["inventories"][host] if row["usable"]}
         current = cfg["node_env"][rank]
-        default = current.get("DGPP_ROCE_DEVICES", "") or " ".join(sorted(rows))
+        found = split.get(host)
+        default = current.get("DGPP_ROCE_DEVICES", "") or (found["device"] if found else " ".join(sorted(rows)))
         devices = ask(f"{host}: one or two verbs devices in lane order", default).split()
         if not 1 <= len(devices) <= 2 or len(set(devices)) != len(devices) or any(d not in rows for d in devices):
             raise ValueError(f"{host}: select one or two distinct locally eligible port-1 devices from the inventory")
@@ -280,12 +286,29 @@ def configure_roce(cfg, values, interactive):
         for device in devices:
             candidates = [str(gid["index"]) for gid in rows[device]["gids"]]
             default = old_indices.get(device, candidates[0] if len(candidates) == 1 else "")
+            if found and device == found["device"]:
+                default = old_indices.get(device, str(found["gid"]))
             index = ask(f"{host} {device}: GID index ({', '.join(candidates)})", default)
             if index not in candidates:
                 raise ValueError(f"{host} {device}: choose a routable RoCE-v2 GID from the inventory")
             indices.append(index)
-        overrides[host] = {**overrides.get(host, {}), "DGPP_ROCE_DEVICES": " ".join(devices),
-                           "DGPP_ROCE_GID_INDICES": " ".join(indices)}
+        chosen = {**overrides.get(host, {}), "DGPP_ROCE_DEVICES": " ".join(devices),
+                  "DGPP_ROCE_GID_INDICES": " ".join(indices)}
+        # A node asks only when it could need the answer: a saved or detected
+        # entry, or an eligible device that is not a lane.
+        saved = chosen.get("DGPP_ROCE_PEER_DEVICES", "") or (discover_roce.peer_device_setting(found) if found else "")
+        if len(cfg["nodes"]) > 2 and (saved or len(rows) > len(devices)):
+            peers = ask(f"{host}: a device for each peer the lane device does not reach, "
+                        "as NODE=DEVICE[@GID] (- for none)", saved or "-").split()
+            for entry in [] if peers == ["-"] else peers:
+                device, _, index = entry.partition("=")[2].partition("@")
+                if device not in rows or (index and index not in [str(gid["index"]) for gid in rows[device]["gids"]]):
+                    raise ValueError(f"{host}: '{entry}' must name a locally eligible device, "
+                                     "and a GID index from the inventory if it names one")
+            chosen.pop("DGPP_ROCE_PEER_DEVICES", None)
+            if peers != ["-"]:
+                chosen["DGPP_ROCE_PEER_DEVICES"] = " ".join(peers)
+        overrides[host] = chosen
     updates = {}
     change(values, updates, "DGPP_NODE_OVERRIDES", json.dumps(overrides, separators=(",", ":")))
     site_env.node_environments(values, cfg["nodes"])

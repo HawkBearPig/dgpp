@@ -1,5 +1,7 @@
 """Portable setup and process ownership checks; no GPU, SSH or model needed."""
 import argparse
+import contextlib
+import io
 import json
 import os
 import re
@@ -17,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 import cluster_doctor
 import cluster_process
+import discover_roce
 from humaneval_program import humaneval_program
 import prepare_data
 import site_env
@@ -154,6 +157,87 @@ class PortabilityTest(unittest.TestCase):
                 environments({"left": {"DGPP_ROCE_PEER_DEVICES": peers}})
         with self.assertRaisesRegex(ValueError, "exactly one device"):
             environments(overrides, DGPP_ROCE_DEVICES="nic1 nic3", DGPP_ROCE_GID_INDICES="5 5")
+        # The binary reads at most three digits of an index, so the launcher writes one spelling.
+        self.assertEqual(environments({"left": {"DGPP_ROCE_PEER_DEVICES": "right=nic0@0005"}})[1]["DGPP_ROCE_PEER_DEVICES"],
+                         "2=nic0@5")
+
+    def chain_inventories(self):
+        """Four nodes cabled a - b - c - d, as their own inventories report them:
+        one subnet, and a host route through the port that leads to each peer."""
+        def row(device, address, routes):
+            return {"device": device, "port": "1", "active": True, "usable": True, "gids": [
+                {"index": 3, "address": address, "interface": "eth_" + device, "mtu": 9000,
+                 "ips": [address + "/24"], "host_routes": routes}]}
+        a1, b0, b1, c0, c1, d0 = ("198.51.100." + last for last in ("11", "20", "21", "30", "31", "40"))
+        return {"a": [row("nic1", a1, [b0, c0, d0])],
+                "b": [row("nic0", b0, [a1]), row("nic1", b1, [c0, d0])],
+                "c": [row("nic0", c0, [a1, b1]), row("nic1", c1, [d0])],
+                "d": [row("nic0", d0, [a1, b1, c1])]}
+
+    def test_host_routes_show_which_device_leads_to_which_peer(self):
+        nodes = ["a", "b", "c", "d"]
+        inventories = self.chain_inventories()
+        found = discover_roce.peer_devices(inventories, nodes)
+        # The lane device is the one most peers sit behind. The end nodes have one port and need nothing.
+        self.assertEqual(found, {"b": {"device": "nic1", "gid": 3, "peers": {"a": ("nic0", 3)}},
+                                 "c": {"device": "nic0", "gid": 3, "peers": {"d": ("nic1", 3)}}})
+        # The printed candidates are settings the launcher takes, and it turns the names into ranks.
+        output = io.StringIO()
+        selections = {host: discover_roce.selection(inventories[host], {}) for host in nodes}
+        with contextlib.redirect_stdout(output):
+            discover_roce.print_report({"inventories": inventories, "selections": selections, "errors": {}}, nodes)
+        printed = re.search(r"^DGPP_NODE_OVERRIDES='(.*)'$", output.getvalue(), re.M)[1]
+        self.assertEqual(json.loads(printed)["b"], {"DGPP_ROCE_DEVICES": "nic1", "DGPP_ROCE_GID_INDICES": "3",
+                                                    "DGPP_ROCE_PEER_DEVICES": "a=nic0@3"})
+        self.assertIn("docs/networking.md#without-a-switch", output.getvalue())
+        environments = site_env.node_environments({**self.values, "DGPP_NODES": " ".join(nodes),
+                                                   "DGPP_NODE_OVERRIDES": printed})
+        self.assertEqual([env.get("DGPP_ROCE_PEER_DEVICES") for env in environments], [None, "0=nic0@3", "3=nic1@3", None])
+        self.assertEqual([env["DGPP_ROCE_DEVICES"] for env in environments], ["nic1", "nic1", "nic0", "nic0"])
+        # A configured node shows the device of each listed peer by name.
+        selections["b"] = discover_roce.selection(inventories["b"], environments[1])
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            discover_roce.print_report({"inventories": inventories, "selections": selections, "errors": {}}, nodes)
+        self.assertIn("Peer a: through nic0, GID index 3", output.getvalue())
+
+    def test_nodes_behind_a_switch_get_no_peer_devices(self):
+        nodes = ["a", "b", "c", "d"]
+        inventories = self.chain_inventories()
+        for rows in inventories.values():
+            for row in rows:
+                row["gids"][0]["host_routes"] = []
+        self.assertEqual(discover_roce.peer_devices(inventories, nodes), {})
+        # Two ports that both claim a peer are not a layout to guess at, and two nodes share one cable.
+        inventories = self.chain_inventories()
+        inventories["b"][1]["gids"][0]["host_routes"].append("198.51.100.11")
+        self.assertNotIn("b", discover_roce.peer_devices(inventories, nodes))
+        self.assertEqual(discover_roce.peer_devices(self.chain_inventories(), nodes[:2]), {})
+        # Without host routes the report still says why uneven device counts cannot be lanes.
+        inventories = self.chain_inventories()
+        for rows in inventories.values():
+            for row in rows:
+                row["gids"][0]["host_routes"] = []
+        output = io.StringIO()
+        selections = {host: discover_roce.selection(inventories[host], {}) for host in nodes}
+        with contextlib.redirect_stdout(output):
+            discover_roce.print_report({"inventories": inventories, "selections": selections, "errors": {}}, nodes)
+        self.assertIn("different numbers of eligible devices", output.getvalue())
+
+    def test_host_routes_are_read_by_interface(self):
+        routes = {"-4": [{"dst": "default", "gateway": "192.0.2.1", "dev": "eth0"},
+                         {"dst": "198.51.100.0/24", "dev": "eth_nic0", "scope": "link"},
+                         {"dst": "198.51.100.30", "dev": "eth_nic1", "scope": "link"},
+                         {"dst": "198.51.100.40", "dev": "eth_nic1", "scope": "link"},
+                         {"dst": "203.0.113.9", "gateway": "198.51.100.1", "dev": "eth_nic0"}],
+                  "-6": [{"dst": "fe80::1", "dev": "eth_nic0"}, {"dst": "2001:db8::30", "dev": "eth_nic1"}]}
+        def ip(argv, **_):
+            return subprocess.CompletedProcess(argv, 0, json.dumps(routes[argv[2]]), "")
+        with patch.object(cluster_doctor, "command", ip):
+            self.assertEqual(cluster_doctor.host_routes(),
+                             {"eth_nic1": ["198.51.100.30", "198.51.100.40", "2001:db8::30"]})
+        with patch.object(cluster_doctor, "command", side_effect=OSError("no ip")):
+            self.assertEqual(cluster_doctor.host_routes(), {})
 
     def test_roce_device_check(self):
         port = self.root / "nic0/ports/1"

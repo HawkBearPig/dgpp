@@ -300,7 +300,8 @@ def node_environments(values, nodes=None):
                     or ("@" in entry and (not gid.isdigit() or int(gid) > 255))):
                 raise ValueError(f"DGPP_ROCE_PEER_DEVICES for {host} must be NODE=DEVICE[@GID] entries, one per "
                                  f"other node in DGPP_NODES, with GID indices in [0, 255]; got '{entry}'")
-            peers.append((peer, entry.partition("=")[2]))
+            # One spelling of an index: the binary reads at most three digits.
+            peers.append((peer, device + (f"@{int(gid)}" if "@" in entry else "")))
         peers = [f"{nodes.index(peer)}={device}" for peer, device in peers if peer in nodes]
         if peers:
             if len(devices) != 1:

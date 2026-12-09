@@ -14,7 +14,58 @@ import cluster_doctor
 from site_env import config_argument, resolve_config
 
 
-def suggestions(inventory):
+def peer_devices(inventories, nodes):
+    """Find the devices of nodes cabled to each other without a switch.
+
+    Such a node has a different neighbour on each port, and its host routes
+    say which port leads to which peer. For every node whose routes use more
+    than one device this returns the lane device (the one most peers sit
+    behind), its GID index and the device for each remaining peer:
+    {node: {"device": name, "gid": index, "peers": {node: (name, index)}}}.
+    Nodes behind a switch have no such routes and are left out.
+    """
+    if len(nodes) < 3:
+        return {}
+    owner = {}
+    for host in nodes:
+        for row in inventories.get(host, []):
+            for gid in row["gids"]:
+                for address in [gid.get("address"), *(ip.split("/")[0] for ip in gid.get("ips", []))]:
+                    if address:
+                        owner.setdefault(address, host)
+    result = {}
+    for host in nodes:
+        leads = {}
+        for row in inventories.get(host, []):
+            for gid in row["gids"] if row["usable"] else []:
+                for address in gid.get("host_routes", []):
+                    if owner.get(address, host) != host:
+                        leads.setdefault(owner[address], set()).add((row["device"], gid["index"]))
+        # Two ports that both claim a peer are left to the operator.
+        if not leads or any(len(ways) > 1 for ways in leads.values()):
+            continue
+        leads = {peer: next(iter(ways)) for peer, ways in leads.items()}
+        counts = {}
+        for device, _ in leads.values():
+            counts[device] = counts.get(device, 0) + 1
+        if len(counts) < 2:
+            continue
+        lane = min(counts, key=lambda device: (-counts[device], device))
+        result[host] = {"device": lane,
+                        "gid": next(index for device, index in leads.values() if device == lane),
+                        "peers": {peer: leads[peer] for peer in nodes if peer in leads and leads[peer][0] != lane}}
+    return result
+
+
+def peer_device_setting(found):
+    """A node's DGPP_ROCE_PEER_DEVICES value, as .env takes it (node names)."""
+    return " ".join(f"{peer}={device}@{index}" for peer, (device, index) in found["peers"].items())
+
+
+def suggestions(inventory, found=None):
+    if found:
+        return {"DGPP_ROCE_DEVICES": found["device"], "DGPP_ROCE_GID_INDICES": str(found["gid"]),
+                "DGPP_ROCE_PEER_DEVICES": peer_device_setting(found)}
     devices = [row for row in inventory if row["usable"]]
     if not 1 <= len(devices) <= 2:
         return None
@@ -30,8 +81,12 @@ def selection(inventory, env):
     devices = explicit or sorted(row["device"] for row in inventory
                                  if row["port"] == "1" and row["active"])
     indices = env.get("DGPP_ROCE_GID_INDICES", "").split()
-    return {"mode": "configured" if explicit else "automatic", "devices": devices,
-            "gid_indices": indices or None}
+    chosen = {"mode": "configured" if explicit else "automatic", "devices": devices,
+              "gid_indices": indices or None}
+    if env.get("DGPP_ROCE_PEER_DEVICES"):
+        # The resolved form: RANK=DEVICE[@GID], one entry a peer.
+        chosen["peer_devices"] = env["DGPP_ROCE_PEER_DEVICES"].split()
+    return chosen
 
 
 def inspect_cluster(cfg=None):
@@ -66,6 +121,7 @@ def inspect_cluster(cfg=None):
 def print_report(report, nodes):
     inventories, selections, errors = (report[key] for key in ("inventories", "selections", "errors"))
     overrides = {}
+    split = peer_devices(inventories, nodes)
     for rank, host in enumerate(nodes):
         if host in errors:
             print(f"\nFAIL {host}: inventory unknown: {errors[host]}")
@@ -76,6 +132,9 @@ def print_report(report, nodes):
         print(f"  Deployment lane order ({chosen['mode']}): " + (" -> ".join(chosen["devices"]) or "none"))
         if chosen["devices"]:
             print("  GID indices: " + (" ".join(chosen["gid_indices"]) if chosen["gid_indices"] else "automatic; candidates below"))
+        for entry in chosen.get("peer_devices", []):
+            peer, _, device = entry.partition("=")
+            print(f"  Peer {nodes[int(peer)]}: through {device.replace('@', ', GID index ')}")
         if not rows:
             print("  No RDMA devices found. Check the driver and network setup.")
         for row in rows:
@@ -83,10 +142,12 @@ def print_report(report, nodes):
             print(f"  {row['device']} / {row['port']}: {status}")
             for gid in row["gids"]:
                 print(f"    {gid['interface'] or '?'}  {', '.join(gid['ips']) or gid['address']}  MTU {gid['mtu'] or '?'}  GID index {gid['index']} ({gid['address']})")
-        setting = suggestions(rows)
+        setting = suggestions(rows, split.get(host))
+        if host in split:
+            print("  Host routes lead to peers through more than one device: one lane, and a device for the other peers.")
         if setting is None:
             print("  Select one or two active port-1 devices with routable RoCE-v2 GIDs; no settings suggested.")
-        elif rank == 0:
+        elif rank == 0 and not split:
             print("  Candidate settings (not a connectivity recommendation):")
             for key, value in setting.items():
                 print(f'  {key}="{value}"')
@@ -95,6 +156,14 @@ def print_report(report, nodes):
     if overrides:
         print("\nPer-node candidate settings (merge with existing overrides):")
         print("DGPP_NODE_OVERRIDES='" + json.dumps(overrides, separators=(",", ":")) + "'")
+    counts = {sum(row["usable"] for row in inventories[host]) for host in nodes if host not in errors}
+    if split:
+        print("\nThese nodes look cabled to each other without a switch. Every node takes one lane, and the forwarding "
+              "between a node's two ports is network setup of its own: docs/networking.md#without-a-switch.")
+    elif len(nodes) > 2 and len(counts) > 1:
+        print("\nThe nodes have different numbers of eligible devices, and every node needs the same lane count. "
+              "Nodes cabled to each other without a switch take one lane and DGPP_ROCE_PEER_DEVICES: "
+              "docs/networking.md#without-a-switch.")
     print("\nBefore copying settings: match lane order by subnet across nodes, not by device name.")
     print("Multiple GIDs require choosing the intended network. Discovery does not test RDMA connectivity.")
     if errors:
