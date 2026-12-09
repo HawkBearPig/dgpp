@@ -23,6 +23,7 @@ project procedures and design guidance live in `docs/`.
   template as unsupported. `unique` reads string lists. `sort` reads string
   or numeric keys and can take them from one map key. Both keep the input
   order of equal keys.
+- The 3.08 bpw Ergo template's `default_max_tokens` is 131,072.
 
 ## v0.3.6 — 2026-12-09
 
