@@ -22,7 +22,10 @@ def peer_devices(inventories, nodes):
     than one device this returns the lane device (the one most peers sit
     behind), its GID index and the device for each remaining peer:
     {node: {"device": name, "gid": index, "peers": {node: (name, index)}}}.
-    Nodes behind a switch have no such routes and are left out.
+    Once one node shows the layout, a node whose routes all use one device
+    belongs to it too, with no peers of its own: the end of a chain. Its
+    routes still say which device and which GID. Nodes behind a switch have
+    no such routes and are left out.
     """
     if len(nodes) < 3:
         return {}
@@ -33,7 +36,7 @@ def peer_devices(inventories, nodes):
                 for address in [gid.get("address"), *(ip.split("/")[0] for ip in gid.get("ips", []))]:
                     if address:
                         owner.setdefault(address, host)
-    result = {}
+    result, one_device = {}, set()
     for host in nodes:
         leads = {}
         for row in inventories.get(host, []):
@@ -49,11 +52,13 @@ def peer_devices(inventories, nodes):
         for device, _ in leads.values():
             counts[device] = counts.get(device, 0) + 1
         if len(counts) < 2:
-            continue
+            one_device.add(host)
         lane = min(counts, key=lambda device: (-counts[device], device))
         result[host] = {"device": lane,
                         "gid": next(index for device, index in leads.values() if device == lane),
                         "peers": {peer: leads[peer] for peer in nodes if peer in leads and leads[peer][0] != lane}}
+    if len(result) == len(one_device):  # no node reaches its peers through two devices
+        return {}
     return result
 
 
@@ -64,8 +69,10 @@ def peer_device_setting(found):
 
 def suggestions(inventory, found=None):
     if found:
-        return {"DGPP_ROCE_DEVICES": found["device"], "DGPP_ROCE_GID_INDICES": str(found["gid"]),
-                "DGPP_ROCE_PEER_DEVICES": peer_device_setting(found)}
+        setting = {"DGPP_ROCE_DEVICES": found["device"], "DGPP_ROCE_GID_INDICES": str(found["gid"])}
+        if found["peers"]:
+            setting["DGPP_ROCE_PEER_DEVICES"] = peer_device_setting(found)
+        return setting
     devices = [row for row in inventory if row["usable"]]
     if not 1 <= len(devices) <= 2:
         return None
@@ -143,8 +150,10 @@ def print_report(report, nodes):
             for gid in row["gids"]:
                 print(f"    {gid['interface'] or '?'}  {', '.join(gid['ips']) or gid['address']}  MTU {gid['mtu'] or '?'}  GID index {gid['index']} ({gid['address']})")
         setting = suggestions(rows, split.get(host))
-        if host in split:
+        if host in split and split[host]["peers"]:
             print("  Host routes lead to peers through more than one device: one lane, and a device for the other peers.")
+        elif host in split:
+            print("  Host routes lead to every peer through one device: that device is the lane.")
         if setting is None:
             print("  Select one or two active port-1 devices with routable RoCE-v2 GIDs; no settings suggested.")
         elif rank == 0 and not split:

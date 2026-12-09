@@ -178,9 +178,11 @@ class PortabilityTest(unittest.TestCase):
         nodes = ["a", "b", "c", "d"]
         inventories = self.chain_inventories()
         found = discover_roce.peer_devices(inventories, nodes)
-        # The lane device is the one most peers sit behind. The end nodes have one port and need nothing.
-        self.assertEqual(found, {"b": {"device": "nic1", "gid": 3, "peers": {"a": ("nic0", 3)}},
-                                 "c": {"device": "nic0", "gid": 3, "peers": {"d": ("nic1", 3)}}})
+        # The lane device is the one most peers sit behind. The end nodes have one port and name no peer.
+        self.assertEqual(found, {"a": {"device": "nic1", "gid": 3, "peers": {}},
+                                 "b": {"device": "nic1", "gid": 3, "peers": {"a": ("nic0", 3)}},
+                                 "c": {"device": "nic0", "gid": 3, "peers": {"d": ("nic1", 3)}},
+                                 "d": {"device": "nic0", "gid": 3, "peers": {}}})
         # The printed candidates are settings the launcher takes, and it turns the names into ranks.
         output = io.StringIO()
         selections = {host: discover_roce.selection(inventories[host], {}) for host in nodes}
@@ -189,6 +191,7 @@ class PortabilityTest(unittest.TestCase):
         printed = re.search(r"^DGPP_NODE_OVERRIDES='(.*)'$", output.getvalue(), re.M)[1]
         self.assertEqual(json.loads(printed)["b"], {"DGPP_ROCE_DEVICES": "nic1", "DGPP_ROCE_GID_INDICES": "3",
                                                     "DGPP_ROCE_PEER_DEVICES": "a=nic0@3"})
+        self.assertEqual(json.loads(printed)["d"], {"DGPP_ROCE_DEVICES": "nic0", "DGPP_ROCE_GID_INDICES": "3"})
         self.assertIn("docs/networking.md#without-a-switch", output.getvalue())
         environments = site_env.node_environments({**self.values, "DGPP_NODES": " ".join(nodes),
                                                    "DGPP_NODE_OVERRIDES": printed})
@@ -255,8 +258,19 @@ class PortabilityTest(unittest.TestCase):
                 row["gids"] = [{**first, "index": 3, "address": first["address"].replace("198.51.100.", "192.0.2."),
                                 "host_routes": []}, {**first, "index": 5}]
         found = discover_roce.peer_devices(inventories, nodes)
-        self.assertEqual(found, {"b": {"device": "nic1", "gid": 5, "peers": {"a": ("nic0", 5)}},
-                                 "c": {"device": "nic0", "gid": 5, "peers": {"d": ("nic1", 5)}}})
+        self.assertEqual(found, {"a": {"device": "nic1", "gid": 5, "peers": {}},
+                                 "b": {"device": "nic1", "gid": 5, "peers": {"a": ("nic0", 5)}},
+                                 "c": {"device": "nic0", "gid": 5, "peers": {"d": ("nic1", 5)}},
+                                 "d": {"device": "nic0", "gid": 5, "peers": {}}})
+        # An end node may have another eligible device that its routes do not use, such as a software
+        # RDMA device. Its suggestion is still the one device and GID the routes name.
+        inventories["d"].append({"device": "soft0", "port": "1", "active": True, "usable": True, "gids": [
+            {"index": 1, "address": "203.0.113.4", "interface": "soft", "mtu": 1500, "ips": ["203.0.113.4/24"],
+             "host_routes": []}]})
+        found = discover_roce.peer_devices(inventories, nodes)
+        self.assertEqual(discover_roce.suggestions(inventories["d"], found["d"]),
+                         {"DGPP_ROCE_DEVICES": "nic0", "DGPP_ROCE_GID_INDICES": "5"})
+        inventories["d"].pop()
         # Routes that name no source leave both GIDs of a port claiming the peer, which is not guessed at.
         for rows in inventories.values():
             for row in rows:
