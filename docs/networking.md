@@ -164,7 +164,8 @@ The bus paces bulk traffic for this layout on its own. Behind a switch it
 divides the port rate over the queue pairs that send into a port. Here a
 node sends from both of its ports at once and one PCIe function carries a
 port's RDMA traffic, so each queue pair keeps the share it has with two
-lanes: 28.3 Gb/s on four Sparks. Every rank sees the layout in the
+lanes: 28.3 Gb/s on four Sparks, the rate the chain above ran at. Every
+rank sees the layout in the
 rendezvous table, so the end nodes pace the same way without a setting of
 their own. `engine.bulk_pace_gbps` overrides the derived rate as it does
 behind a switch.
