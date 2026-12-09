@@ -291,10 +291,17 @@ class SetupToolsTest(unittest.TestCase):
             (port / "gids" / index).write_text(gid)
         addresses = [{"ifname": "enp1s0f0np0", "mtu": 9000,
                       "addr_info": [{"local": "192.0.2.11", "prefixlen": 24}]}]
-        with patch.object(cluster_doctor, "command", return_value=Mock(returncode=0, stdout=json.dumps(addresses))):
+        # The subnet's own route is not a host route. The one to a single address through this port is.
+        routes = [{"dst": "192.0.2.0/24", "dev": "enp1s0f0np0", "scope": "link"},
+                  {"dst": "192.0.2.12", "dev": "enp1s0f0np0", "scope": "link"}]
+        def ip(argv, **_):
+            reply = addresses if argv[-1] == "address" else routes if argv[2] == "-4" else []
+            return Mock(returncode=0, stdout=json.dumps(reply))
+        with patch.object(cluster_doctor, "command", ip):
             rows = cluster_doctor.roce_inventory(self.root / "infiniband")
         self.assertTrue(rows[0]["usable"])
-        self.assertEqual(rows[0]["gids"], [{"index": 3, "address": "192.0.2.11", "interface": "enp1s0f0np0", "mtu": 9000, "ips": ["192.0.2.11/24"]}])
+        self.assertEqual(rows[0]["gids"], [{"index": 3, "address": "192.0.2.11", "interface": "enp1s0f0np0", "mtu": 9000,
+                                            "ips": ["192.0.2.11/24"], "host_routes": ["192.0.2.12"]}])
         self.assertEqual(discover_roce.suggestions(rows), {"DGPP_ROCE_DEVICES": "rocep1s0f0", "DGPP_ROCE_GID_INDICES": "3"})
         rows[0]["gids"].append({"index": 4})
         self.assertNotIn("DGPP_ROCE_GID_INDICES", discover_roce.suggestions(rows))
