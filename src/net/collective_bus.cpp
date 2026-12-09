@@ -244,7 +244,8 @@ struct CollectiveBus::Impl {
 
   BusOptions opt;
   BusSlabLayout layout{};
-  std::vector<std::unique_ptr<VerbsDevice>> devices;  // deduped by name
+  std::vector<std::unique_ptr<VerbsDevice>> devices;  // the lane devices, then any per-peer ones
+  std::unordered_map<int, VerbsDevice*> peer_device;  // peer rank -> its own device, if it has one
   std::vector<int> peer_ranks;                       // ascending
   std::vector<std::vector<LaneState>> peers;         // [peer][lane]
 
@@ -777,6 +778,11 @@ struct CollectiveBus::Impl {
   }
 
   BusRankExchange ex_{};  // our frame, built once during start()
+  // The port rate a derived bulk pace came from (0: the caller fixed the
+  // pace, or no rate could be read), and whether the rendezvous table shows
+  // a world without a switch (bus_world_is_split).
+  double pace_port_gbps = 0.0;
+  bool split_world = false;
   int64_t gt_offset_ns = 0;  // %globaltimer - CLOCK_MONOTONIC (start())
 
   // ---- helpers -----------------------------------------------------------
@@ -3617,6 +3623,7 @@ struct CollectiveBus::Impl {
   // Connect every pool's QP from the distributed table, then post the
   // initial receive pairs — the full initial credit grant.
   void install_table(const std::vector<BusRankExchange>& table) {
+    split_world = bus_world_is_split(table.data(), table.size());
     for (size_t p = 0; p < peer_ranks.size(); ++p) {
       const int peer_rank = peer_ranks[p];
       const BusRankExchange& peer_frame =
@@ -3732,6 +3739,19 @@ bool CollectiveBus::start(std::string* error) {
     *error = "1..2 lane devices required";
     return false;
   }
+  std::vector<PeerDevice> peer_devices;
+  try {
+    peer_devices = parse_peer_devices(opt.peer_devices);
+  } catch (const std::invalid_argument& invalid) {
+    *error = invalid.what();
+    return false;
+  }
+  if (const std::string invalid =
+          peer_devices_error(peer_devices, opt.world_size, opt.my_rank, opt.lane_devices.size());
+      !invalid.empty()) {
+    *error = invalid;
+    return false;
+  }
   if (opt.my_rank != 0 && opt.rendezvous_host.empty()) {
     *error = "rendezvous_host is required for non-zero ranks";
     return false;
@@ -3783,6 +3803,30 @@ bool CollectiveBus::start(std::string* error) {
     impl.devices.push_back(std::move(device));
   }
 
+  // Nodes cabled without a switch: open the device each listed peer is
+  // reached through. These go into the same list as the lane devices, so the
+  // staging buffer below is registered on them too. A device that is already
+  // open with the same GID is used as it is, not opened twice.
+  for (const PeerDevice& peer : peer_devices) {
+    std::string open_error;
+    auto device = std::make_unique<VerbsDevice>(peer.device, &open_error, peer.gid_index);
+    if (!device->ok()) {
+      *error =
+          "bus device open failed for peer rank " + std::to_string(peer.rank) + ": " + open_error;
+      return false;
+    }
+    VerbsDevice* chosen = nullptr;
+    for (auto& d : impl.devices)
+      if (d->name() == device->name() && d->gid_index() == device->gid_index()) chosen = d.get();
+    if (!chosen) {
+      chosen = device.get();
+      impl.devices.push_back(std::move(device));
+    }
+    impl.peer_device[peer.rank] = chosen;
+    DGPP_LOG_INFO("bus: rank {} reaches rank {} through {} (GID index {})", opt.my_rank, peer.rank,
+                  chosen->name(), chosen->gid_index());
+  }
+
   impl.peer_ranks.clear();
   for (int r = 0; r < opt.world_size; ++r)
     if (r != opt.my_rank) impl.peer_ranks.push_back(r);
@@ -3832,10 +3876,10 @@ bool CollectiveBus::start(std::string* error) {
       if (d->port_rate_gbps() > 0 &&
           (port_gbps == 0.0 || d->port_rate_gbps() < port_gbps))
         port_gbps = d->port_rate_gbps();
-    const int inbound_qps =
-        (opt.world_size - 1) * static_cast<int>(opt.lane_devices.size());
-    if (port_gbps > 0 && inbound_qps > 0) {
-      impl.opt.bulk_pace_gbps = port_gbps / inbound_qps * 0.85;
+    if (port_gbps > 0) {
+      impl.pace_port_gbps = port_gbps;
+      impl.opt.bulk_pace_gbps =
+          bus_derived_bulk_pace_gbps(port_gbps, opt.world_size, opt.lane_devices.size(), false);
     } else {
       impl.opt.bulk_pace_gbps = 28.0;  // the measured four-node value
       DGPP_LOG_WARN(
@@ -3852,8 +3896,13 @@ bool CollectiveBus::start(std::string* error) {
     for (size_t l = 0; l < opt.lane_devices.size(); ++l) {
       Impl::LaneState& state = impl.peers[p][l];
       VerbsDevice* dev = nullptr;
+      // The lane's device, unless this peer has one of its own. The lane
+      // devices were opened first, so the first name match is the lane's (a
+      // per-peer device can carry the same name with another GID).
       for (auto& d : impl.devices)
-        if (d->name() == opt.lane_devices[l]) dev = d.get();
+        if (!dev && d->name() == opt.lane_devices[l]) dev = d.get();
+      if (const auto own = impl.peer_device.find(impl.peer_ranks[p]); own != impl.peer_device.end())
+        dev = own->second;
       std::string lane_error;
       state.lane = std::make_unique<RcLane>(*dev, impl.layout, opt.qp_depth,
                                             &lane_error);
@@ -3863,8 +3912,8 @@ bool CollectiveBus::start(std::string* error) {
                  std::to_string(l) + "): " + lane_error;
         return false;
       }
-      // The staging MR registered on this lane's device (devices are
-      // deduped by name; stage_mrs follows the same order).
+      // The staging MR registered on this lane's device (stage_mrs is in
+      // the same order as devices).
       for (size_t di = 0; di < impl.devices.size(); ++di)
         if (impl.devices[di].get() == dev)
           state.stage_lkey = impl.stage_mrs[di]->lkey;
@@ -3898,6 +3947,15 @@ bool CollectiveBus::start(std::string* error) {
         *error = "bus bring-up failed on at least one lane (see log)";
         return false;
       }
+  // A world without a switch paces for one PCIe function. Every rank reads
+  // that off the same table, the ranks with no peer device of their own
+  // included, and the engine thread that paces has not started yet.
+  if (impl.split_world && impl.pace_port_gbps > 0) {
+    impl.opt.bulk_pace_gbps = bus_derived_bulk_pace_gbps(impl.pace_port_gbps, opt.world_size,
+                                                         opt.lane_devices.size(), true);
+    DGPP_LOG_INFO("bus: rank {} is in a world without a switch; bulk pace {:.1f} Gb/s per QP",
+                  opt.my_rank, impl.opt.bulk_pace_gbps);
+  }
 
   // Collective-mode plumbing (§6.3): the shared control cell and the
   // stream that serializes per-collective kernels. Allocated regardless of

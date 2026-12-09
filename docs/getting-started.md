@@ -28,7 +28,10 @@ its management IP. See [network layouts](networking.md#ssh-and-control-addresses
 for an example. Single-node deployments need no RoCE settings.
 For multiple nodes, it inventories verbs devices, interface addresses, MTUs and
 GIDs and asks you to choose corresponding lanes by subnet on each host. The same
-interfaces can carry SSH/control traffic and RDMA. Existing
+interfaces can carry SSH/control traffic and RDMA. For nodes cabled to each
+other [without a switch](networking.md#without-a-switch) it reads the device
+that leads to each peer from the nodes' host routes and offers it as the
+default. Existing
 per-node cache overrides are retained. Cabling, switch configuration and actual
 RDMA reachability still need your site's knowledge.
 
@@ -101,7 +104,9 @@ does not claim readiness. Neither mode installs packages or starts services.
 Without a terminal, setup never prompts: supply flags or saved settings.
 Multi-node unattended runs use existing RoCE settings, or the engine's automatic
 selection when unset; inspect the printed inventory and set explicit site/per-node
-overrides on hosts with multiple fabrics. Setup does not infer cable topology.
+overrides on hosts with multiple fabrics. Setup does not test cabling. For nodes
+cabled to each other without a switch it prints the per-node settings that their
+host routes imply, and only an interactive run saves them.
 
 `sync` and `verify` avoid Hugging Face, but an offline build also needs system
 packages and PCRE2 already available. Use
@@ -294,6 +299,10 @@ The first `world_size` entries in `DGPP_NODES` participate in the deployment.
 4. Match the **subnet order** across nodes. Lane 0 on each node must reach
    the other nodes' lane 0, and likewise for lane 1. Use the printed
    `DGPP_NODE_OVERRIDES` when device names or GID indices differ.
+5. Nodes cabled to each other without a switch take one lane, and each names
+   the device for the peers behind its other port. Discovery prints those
+   `DGPP_ROCE_PEER_DEVICES` entries from the nodes' host routes. See
+   [without a switch](networking.md#without-a-switch).
 
 Discovery does not change networking or test RDMA traffic. Failed nodes are
 reported individually; other inventories are retained and the command exits

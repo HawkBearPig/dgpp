@@ -90,6 +90,7 @@ of the parallel network paths used between nodes.
 | `DGPP_JOURNAL_PORT` | Rank 0's TCP port for sending ordered work to peers. It must differ from the fabric and API ports. Keep both internal ports private to the cluster. | 29971 |
 | `DGPP_ROCE_DEVICES` | One or two local RDMA device names, in lane order. These are device names reported by `discover_roce.py`, not Linux network interface names. Match lane count and subnet order across nodes so they can communicate. | Discover active Ethernet RDMA devices |
 | `DGPP_ROCE_GID_INDICES` | One RoCE-v2 network-address index per explicitly selected RDMA device, in the same order. Set these when a device has multiple networks and automatic selection chooses the wrong one; discover values separately on each host. | Automatic RoCE-v2 selection |
+| `DGPP_ROCE_PEER_DEVICES` | For nodes cabled to each other without a switch. Per-node only, inside `DGPP_NODE_OVERRIDES`: space-separated `NODE=DEVICE[@GID]` entries, each saying which RDMA device, and optionally which RoCE-v2 GID index on it, leads to one other node of `DGPP_NODES`. Nodes that are not listed use the lane device. One lane only. See [without a switch](networking.md#without-a-switch). | Every peer through the lane device |
 | `DGPP_NODE_OVERRIDES` | JSON map of per-node settings, keyed by the exact names in `DGPP_NODES`. Use it when peers need different device names or cache directories. See [.env.example](../.env.example) and [per-node settings](networking.md#per-node-differences). | None |
 
 ### Directories and caches
@@ -650,7 +651,7 @@ show a problem.
 
 | Key | What it controls and what to expect | Default |
 |---|---|---|
-| `engine.bulk_pace_gbps` | Sender pacing rate per RDMA queue pair for bulk and prefill traffic, in gigabits/s. Lower rates can reduce network contention but slow transfers. Negative derives a rate from link speed; `0` disables pacing. This is not an API throughput limit. | -1 (automatic) |
+| `engine.bulk_pace_gbps` | Sender pacing rate per RDMA queue pair for bulk and prefill traffic, in gigabits/s. Lower rates can reduce network contention but slow transfers. Negative derives a rate from link speed and from whether the nodes sit behind a switch; `0` disables pacing. This is not an API throughput limit. | -1 (automatic) |
 | `engine.bulk_inflight` | Maximum bulk-transfer stripes in flight per lane. `-1` uses a segment's share per queue pair: the bulk slots divided by the world size, 8 on four ranks. The bus raises a smaller value to that share, because a stripe's credit returns when its segment ends. Larger values measured the same speed on four ranks. Normally leave automatic. | -1 (automatic) |
 | `engine.rendezvous_timeout_ms` | How long ranks may take to join the transport setup. Increase for slow starts or delayed peers. Does not extend HTTP request timeouts. | 120000 ms |
 | `engine.stats_interval_s` | Seconds between periodic throughput and server-state log lines. Shorter intervals give finer visibility and produce more logs. `0` disables these periodic lines. | 10 seconds |
@@ -742,7 +743,8 @@ one worker batch at a time. MiMo and GLM-4 keep their existing per-layer
 packing during graph preparation.
 
 The native binary accepts these keys in `node_env`: `DGPP_ROCE_DEVICES`,
-`DGPP_ROCE_GID_INDICES`, `HF_HUB_CACHE`, `DGPP_RESIDENT_CACHE_DIR`,
+`DGPP_ROCE_GID_INDICES`, `DGPP_ROCE_PEER_DEVICES` (as `RANK=DEVICE[@GID]`: the
+launcher writes each peer's rank in place of its node name), `HF_HUB_CACHE`, `DGPP_RESIDENT_CACHE_DIR`,
 `DGPP_LOG_LEVEL`, `DGPP_MLOCK`, `DGPP_BUS_TIMELINE`, `DGPP_BUS_TIMELINE_DUMP` (a directory: every rank appends its collectives' stamps to `bus_gens_rank<r>.tsv` there, the cross-rank alignment's input), `DGPP_DSV41_DENSE_GEMV`,
 `DGPP_DENSE_GEMV_ROWS` and `DGPP_DSV41_EAGER_FOLD`. `DGPP_NO_SWAP` is used
 only by the launcher and is not written into the resolved file.

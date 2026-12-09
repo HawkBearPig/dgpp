@@ -521,6 +521,16 @@ DGPP_TEST(cluster_config_http_override_is_order_independent) {
   require(!refusal(R"({"model":"m","nodes":["h"],"node_env":[{"HF_TOKEN":"x"}]})").empty(), "credentials disallowed");
 }
 
+DGPP_TEST(cluster_config_accepts_per_rank_peer_devices) {
+  const auto c = dgpp::serve::parse_cluster_config(
+      R"({"model":"m","nodes":["h","w"],"node_env":[
+        {"DGPP_ROCE_DEVICES":"nic1","DGPP_ROCE_PEER_DEVICES":"1=nic0@5"},{}]})",
+      "t");
+  require(c.node_env.at(0).at("DGPP_ROCE_PEER_DEVICES") == "1=nic0@5" &&
+              !c.node_env.at(1).count("DGPP_ROCE_PEER_DEVICES"),
+          "a peer device map stays with its rank");
+}
+
 DGPP_TEST(cluster_config_accepts_per_rank_registration_diagnostics) {
   const auto c = dgpp::serve::parse_cluster_config(
       R"({"model":"m","nodes":["h","w"],"node_env":[

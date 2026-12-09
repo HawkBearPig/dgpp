@@ -172,8 +172,43 @@ def roce_gids(port):
     return result
 
 
+def roce_device_check(device, index, note, root=Path("/sys/class/infiniband")):
+    """Check that a device's port 1 is up and has a routable RoCE-v2 GID (the one at `index`, if given)."""
+    port = root / device / "ports/1"
+    if not active_roce_port(port):
+        return "fail", "device port 1 is not active Ethernet"
+    gids = [(i, gid) for i, gid in roce_gids(port) if index is None or i == index]
+    routable = [(i, gid) for i, gid in gids if not gid.startswith("fe80:") and gid != "0000:0000:0000:0000:0000:0000:0000:0000"]
+    return ("ok" if routable else "fail"), f"port {port.name}, routable v2 GIDs: {routable}; {note}"
+
+
+def host_routes():
+    """Addresses the kernel reaches straight through one interface, by interface.
+
+    A host route with no gateway says a port leads directly to that address.
+    Nodes cabled to each other without a switch carry one for each peer, so
+    the table already holds which port reaches which node.
+    """
+    routes = {}
+    for family in ("-4", "-6"):
+        try:
+            result = command(["ip", "-j", family, "route", "show"])
+            entries = json.loads(result.stdout) if result.returncode == 0 else []
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            continue
+        for entry in entries:
+            try:
+                address = ipaddress.ip_address(entry.get("dst", ""))  # not "default", not a prefix
+            except ValueError:
+                continue
+            if entry.get("dev") and "gateway" not in entry and not address.is_link_local:
+                routes.setdefault(entry["dev"], []).append(str(address))
+    return routes
+
+
 def roce_inventory(root=Path("/sys/class/infiniband")):
     """Map verbs ports and GIDs to Linux interfaces without opening any QPs."""
+    routes = host_routes()
     addresses = {}
     try:
         result = command(["ip", "-j", "address"])
@@ -199,7 +234,8 @@ def roce_inventory(root=Path("/sys/class/infiniband")):
                 network = addresses.get(interface, {})
                 gids.append({"index": int(index), "address": str(address.ipv4_mapped or address),
                              "interface": interface, "mtu": network.get("mtu"),
-                             "ips": [f"{a['local']}/{a['prefixlen']}" for a in network.get("addr_info", [])]})
+                             "ips": [f"{a['local']}/{a['prefixlen']}" for a in network.get("addr_info", [])],
+                             "host_routes": sorted(routes.get(interface, []))})
             rows.append({"device": device.name, "port": port.name,
                          "active": active_roce_port(port), "gids": gids,
                          "usable": port.name == "1" and active_roce_port(port) and bool(gids)})
@@ -307,18 +343,15 @@ def probe(spec):
             record("RoCE devices", "fail", "the transport supports at most two lanes; select DGPP_ROCE_DEVICES explicitly")
         indices = env.get("DGPP_ROCE_GID_INDICES", "").split()
         for index, device in enumerate(devices):
-            ports_dir = Path("/sys/class/infiniband") / device / "ports"
-            active = [p for p in ports_dir.glob("1") if active_roce_port(p)]
-            if not active:
-                record("RoCE " + device, "fail", "device port 1 is not active Ethernet")
-                continue
-            selected = active[0]
-            gids = roce_gids(selected)
-            if indices:
-                gids = [(i, gid) for i, gid in gids if i == indices[index]]
-            routable = [(i, gid) for i, gid in gids if not gid.startswith("fe80:") and gid != "0000:0000:0000:0000:0000:0000:0000:0000"]
-            record("RoCE " + device, "ok" if routable else "fail",
-                   f"port {selected.name}, routable v2 GIDs: {routable}; verify these subnets connect corresponding lanes on every node")
+            record("RoCE " + device, *roce_device_check(
+                device, indices[index] if indices else None,
+                "verify these subnets connect corresponding lanes on every node"))
+        # Without a switch a node may use another device for some peers; check those the same way.
+        for entry in env.get("DGPP_ROCE_PEER_DEVICES", "").split():
+            rank, _, device = entry.partition("=")
+            device, _, index = device.partition("@")
+            record(f"RoCE {device} to rank {rank}", *roce_device_check(
+                device, index or None, f"verify this device reaches rank {rank}"))
     binary = spec.get("binary")
     if binary:
         binary = os.path.expanduser(binary)

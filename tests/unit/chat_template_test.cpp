@@ -345,6 +345,64 @@ DGPP_TEST(chat_template_list_concatenation_builds_a_new_list) {
         "[1, 2, 3]|1|13");
 }
 
+DGPP_TEST(chat_template_list_filter_materializes_iterables) {
+  equal(render("{{ [1, 2]|list|tojson }}|{{ {'b': 2, 'a': 1}|list|tojson }}|"
+               "{{ 'é中😀'|list|tojson }}|{{ missing|list|tojson }}"),
+        R"([1, 2]|["b", "a"]|["é", "中", "😀"]|[])");
+  rejects("\n{{ none|list }}", {}, "list: not a list/map/string");
+  rejects("\n{{ []|list(1) }}", {}, "list: takes no arguments");
+  rejects("\n{{ []|list(foo=true) }}", {}, "list: takes no arguments");
+  rejects("\n{{ text|list }}", {{"text", Value::string_value(std::string(262145, 'x'))}},
+          "resource limit: collection elements");
+}
+
+DGPP_TEST(chat_template_unique_preserves_first_string_and_case) {
+  equal(render("{{ ['B', 'a', 'b', 'A', 'B']|unique|list|tojson }}|"
+               "{{ ['B', 'a', 'b', 'A', 'B']|unique(case_sensitive=true)|list|tojson }}|"
+               "{{ ['é', 'É', 'é']|unique(true)|tojson }}|{{ []|unique|list|length }}"),
+        R"(["B", "a"]|["B", "a", "b", "A"]|["é", "É"]|0)");
+  rejects("\n{{ ['é']|unique }}", {}, "unique: a key outside ASCII needs case_sensitive=true");
+  rejects("\n{{ [1]|unique }}", {}, "unique: only string lists are supported");
+  rejects("\n{{ 'aa'|unique }}", {}, "unique: not a list");
+  rejects("\n{{ []|unique(attribute='id') }}", {}, "unique: unsupported argument 'attribute'");
+  rejects("\n{{ []|unique(true, false) }}", {}, "unique: too many arguments");
+  rejects("\n{{ []|unique(true, case_sensitive=false) }}", {}, "unique: repeated argument 'case_sensitive'");
+}
+
+DGPP_TEST(chat_template_sort_is_stable_with_attribute_keys) {
+  equal(render("{% set xs = [{'id': 'b', 'i': 0}, {'id': 'A', 'i': 1}, {'id': 'a', 'i': 2}] %}"
+               "{% for x in xs|sort(attribute='id') %}{{ x.i }}{% endfor %}|"
+               "{% for x in xs|sort(reverse=true, attribute='id') %}{{ x.i }}{% endfor %}|"
+               "{% for x in xs|sort(false, true, 'id') %}{{ x.i }}{% endfor %}|"
+               "{% for x in xs|sort(attribute='i', reverse=true) %}{{ x.i }}{% endfor %}|"
+               "{% for x in xs %}{{ x.i }}{% endfor %}"),
+        "120|012|120|210|012");
+  equal(render("{{ [3, 1.5, 2, false, true]|sort|tojson }}|{{ ['é', 'z', 'É']|sort(case_sensitive=true)|tojson }}|"
+               "{{ [b, a]|sort|tojson }}|{{ []|sort(attribute='id')|tojson }}",
+               {{"a", Value::integer(kMax - 1)}, {"b", Value::integer(kMax)}}),
+        R"([false, true, 1.5, 2, 3]|["z", "É", "é"]|[9223372036854775806, 9223372036854775807]|[])");
+  rejects("\n{{ ['é']|sort }}", {}, "sort: a key outside ASCII needs case_sensitive=true");
+  rejects("\n{{ [1, 'a']|sort }}", {}, "sort: cannot mix string and numeric keys");
+  rejects("\n{{ [{}]|sort(attribute='missing') }}", {}, "sort: keys must be strings or numbers");
+  rejects("\n{{ []|sort(attribute='a.b') }}", {}, "sort: attribute must be a single map key or none");
+  rejects("\n{{ []|sort(attribute='a,b') }}", {}, "sort: attribute must be a single map key or none");
+  rejects("\n{{ []|sort(foo=true) }}", {}, "sort: unsupported argument 'foo'");
+  rejects("\n{{ []|sort(false, reverse=true) }}", {}, "sort: repeated argument 'reverse'");
+}
+
+DGPP_TEST(chat_template_tool_response_order_checks_duplicate_ids) {
+  const std::string source =
+      "{% if ids|unique(case_sensitive=true)|list|length != ids|length %}duplicate{% else %}"
+      "{% set pairs = [{'id': ids[0], 'i': 0}, {'id': ids[1], 'i': 1}] %}"
+      "{% for p in pairs|sort(attribute='id', case_sensitive=true) %}{{ p.i }}{% endfor %}{% endif %}";
+  equal(render(source, {{"ids", Value::list_value({Value::string_value("call_b"), Value::string_value("call_A")})}}),
+        "10");
+  equal(render(source, {{"ids", Value::list_value({Value::string_value("call_a"), Value::string_value("call_A")})}}),
+        "10");
+  equal(render(source, {{"ids", Value::list_value({Value::string_value("call_a"), Value::string_value("call_a")})}}),
+        "duplicate");
+}
+
 DGPP_TEST(chat_template_dictsort_orders_by_key) {
   const auto map = [](std::vector<std::pair<std::string, int64_t>> items) {
     Value::Members members;

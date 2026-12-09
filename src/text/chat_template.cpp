@@ -639,7 +639,8 @@ class ExprParser {
       if (e->name != "capitalize" && e->name != "tojson" &&
           e->name != "replace" && e->name != "length" && e->name != "trim" &&
           e->name != "default" && e->name != "string" && e->name != "safe" &&
-          e->name != "items" && e->name != "float" && e->name != "dictsort")
+          e->name != "items" && e->name != "float" && e->name != "dictsort" &&
+          e->name != "unique" && e->name != "list" && e->name != "sort")
         fail(line_, "unsupported filter '" + e->name + "'");
       a = std::move(e);
     }
@@ -1653,6 +1654,116 @@ struct Renderer {
   Value apply_filter(const Expr& e, const Value& v,
                      const std::vector<Value>& args) {
     const std::string& name = e.name;
+    if (name == "list") {
+      if (!args.empty() || !e.kwargs.empty()) fail(ctx_.line, "list: takes no arguments");
+      if (v.kind() == Value::Kind::List) return v;
+      std::vector<Value> out;
+      const auto push = [&](Value item) {
+        step();
+        if (out.size() == kRangeElements) fail(ctx_.line, "resource limit: collection elements");
+        out.push_back(std::move(item));
+      };
+      if (v.kind() == Value::Kind::Map) {
+        for (const auto& [key, value] : *v.as_members()) push(Value::string_value(key));
+      } else if (v.kind() == Value::Kind::String) {
+        const std::string& s = v.as_string();
+        for (size_t i = 0; i < s.size();) {
+          const unsigned char c = static_cast<unsigned char>(s[i]);
+          const size_t n = std::min<size_t>(c < 0x80 ? 1 : c < 0xE0 ? 2 : c < 0xF0 ? 3 : 4, s.size() - i);
+          push(Value::string_value(s.substr(i, n)));
+          i += n;
+        }
+      } else if (v.kind() != Value::Kind::Undefined) {
+        fail(ctx_.line, "list: not a list/map/string");
+      }
+      return Value::list_value(std::move(out));
+    }
+    if (name == "unique" || name == "sort") {
+      // Tool-response ordering in newer GLM templates: unique string IDs,
+      // then stable sorts by ID and by the original integer call position.
+      // Keep the supported subset explicit, as for dictsort below.
+      if (v.kind() != Value::Kind::List) fail(ctx_.line, name + ": not a list");
+      if (v.as_list().size() > kRangeElements) fail(ctx_.line, "resource limit: collection elements");
+      const bool sorting = name == "sort";
+      const std::vector<std::string> names = sorting
+          ? std::vector<std::string>{"reverse", "case_sensitive", "attribute"}
+          : std::vector<std::string>{"case_sensitive"};
+      if (args.size() > names.size()) fail(ctx_.line, name + ": too many arguments");
+      std::vector<Value> options(names.size(), Value::null_value());
+      std::vector<bool> assigned(names.size(), false);
+      for (size_t i = 0; i < args.size(); ++i) {
+        options[i] = args[i];
+        assigned[i] = true;
+      }
+      for (const auto& [key, expr] : e.kwargs) {
+        const auto found = std::find(names.begin(), names.end(), key);
+        if (found == names.end()) fail(ctx_.line, name + ": unsupported argument '" + key + "'");
+        const size_t i = static_cast<size_t>(found - names.begin());
+        if (assigned[i]) fail(ctx_.line, name + ": repeated argument '" + key + "'");
+        options[i] = eval(*expr);
+        assigned[i] = true;
+      }
+      const bool case_sensitive = options[sorting ? 1 : 0].truthy();
+      const auto string_key = [&](std::string key) {
+        if (!case_sensitive)
+          for (char& ch : key) {
+            if (static_cast<unsigned char>(ch) >= 0x80)
+              fail(ctx_.line, name + ": a key outside ASCII needs case_sensitive=true");
+            if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch + 32);
+          }
+        return key;
+      };
+      std::vector<Value> out;
+      out.reserve(v.as_list().size());
+      if (!sorting) {
+        std::unordered_set<std::string> seen;
+        for (const auto& item : v.as_list()) {
+          step();
+          if (item.kind() != Value::Kind::String) fail(ctx_.line, "unique: only string lists are supported");
+          if (seen.insert(string_key(item.as_string())).second) out.push_back(item);
+        }
+        return Value::list_value(std::move(out));
+      }
+      const Value& attribute = options[2];
+      if (attribute.kind() != Value::Kind::Null &&
+          (attribute.kind() != Value::Kind::String || attribute.as_string().empty() ||
+           attribute.as_string().find_first_of(".,") != std::string::npos))
+        fail(ctx_.line, "sort: attribute must be a single map key or none");
+      struct Entry {
+        std::string text;
+        long double number = 0;
+        const Value* item;
+      };
+      std::vector<Entry> order;
+      order.reserve(v.as_list().size());
+      bool strings = false;
+      for (const auto& item : v.as_list()) {
+        step();
+        const Value key = attribute.kind() == Value::Kind::Null ? item : item.get_item(attribute);
+        const bool is_string = key.kind() == Value::Kind::String;
+        const bool is_number = key.kind() == Value::Kind::Int || key.kind() == Value::Kind::Double ||
+                               key.kind() == Value::Kind::Bool;
+        if (!is_string && !is_number) fail(ctx_.line, "sort: keys must be strings or numbers");
+        if (!order.empty() && is_string != strings) fail(ctx_.line, "sort: cannot mix string and numeric keys");
+        strings = is_string;
+        Entry entry{{}, 0, &item};
+        if (is_string) entry.text = string_key(key.as_string());
+        else {
+          entry.number = key.kind() == Value::Kind::Int ? static_cast<long double>(key.as_int())
+                         : key.kind() == Value::Kind::Bool ? (key.truthy() ? 1 : 0) : key.as_double();
+          if (!std::isfinite(entry.number)) fail(ctx_.line, "sort: non-finite numeric key");
+        }
+        order.push_back(std::move(entry));
+      }
+      const bool reverse = options[0].truthy();
+      std::stable_sort(order.begin(), order.end(), [&](const Entry& a, const Entry& b) {
+        step();
+        if (strings) return reverse ? a.text > b.text : a.text < b.text;
+        return reverse ? a.number > b.number : a.number < b.number;
+      });
+      for (const auto& entry : order) out.push_back(*entry.item);
+      return Value::list_value(std::move(out));
+    }
     if (name == "capitalize") {
       if (v.kind() != Value::Kind::String)
         fail(ctx_.line, "capitalize: not a string");
