@@ -24,6 +24,16 @@ project procedures and design guidance live in `docs/`.
   or numeric keys and can take them from one map key. Both keep the input
   order of equal keys.
 - The 3.08 bpw Ergo template's `default_max_tokens` is 131,072.
+- **The per-request schedule holds 18 fewer decode graphs.** With a verify
+  depth for each request (`engine.mtp_schedule_per_request`) a batch
+  replays the graph of its total of verify rows and a pass that also
+  prefills replays a graph of its own. The engine still recorded a graph
+  for every batch family at every reduced depth, and no pass replayed
+  them. It records 104 graphs for Ergo's four slots where it recorded 122,
+  and the memory plan is 0.52 GiB smaller on every node: the head node of
+  the 3.08 bpw template has 1.3 GiB available while it serves, where it
+  had 0.4. The engine logs any graph it records after the warm-up and
+  counts them when it stops.
 
 ## v0.3.6 — 2026-12-09
 

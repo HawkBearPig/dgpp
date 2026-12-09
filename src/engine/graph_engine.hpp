@@ -655,6 +655,9 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
           sched_adapt_ ? std::format("; lambda ended at {:.4f} tok/ms after {} steps (floor {:.4f})",
                                      lambda_now(), sched_lambda_steps_, sched_lambda_)
                        : std::string());
+      DGPP_LOG_INFO("rank {}: {} graph variants recorded, {} of them while serving; {} batched replays of one reduced "
+                    "depth",
+                    rank_, graph_captures_, late_graph_captures_, reduced_batch_replays_);
     }
     for (std::array<cudaGraphExec_t, 2>& execs : scalar_execs_)
       for (cudaGraphExec_t exec : execs)
@@ -1371,12 +1374,17 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
             const int cap = families_[f].max_rows;  // > 0: no full-block variant, the options that fit
             if (cap > 0 && !family_usable(f)) continue;
             if (cap == 0) ensure_batch_graph(static_cast<int>(f));
-            // (With the per-request depths on, a family still replays a
-            // one-depth reduced variant for a step that also prefills or
-            // whose totals cut a whole block. The warm-up records those
-            // beside the graphs of its totals, so the whole set is held from
-            // the start and nothing is recorded while serving.)
-            if (schedule_ && spec_enabled())
+            // A family's graph of one reduced depth for the batch. With the
+            // per-request depths on, a family that holds the whole block has
+            // no step for it: its batch replays the graph of its total of
+            // verify rows whatever depths the requests take, a step that
+            // also prefills replays the mixed graph of its depth, and a
+            // request without a confidence gets its whole block within the
+            // totals (the multiples of the block are among them), failing
+            // which the batch verifies the full block. So the warm-up leaves
+            // those out, and the memory plan with it
+            // (scheduled_graph_variants). A depth-capped family keeps them.
+            if (schedule_ && spec_enabled() && !(sched_rows_ && cap == 0))
               for (size_t di = 0; di + 1 < depth_options_.size(); ++di)
                 if (cap == 0 || 1 + depth_options_[di] <= cap)
                   ensure_sched_batch_graph(static_cast<int>(f), static_cast<int>(di));
@@ -1416,7 +1424,15 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
         "rank {}: warm capture complete — {} scalar variant{}{} recorded "
         "before the first request",
         rank_, slots_, slots_ == 1 ? "" : "s", batches);
+    warm_done_ = true;
   }
+  // Every graph recorded so far, those recorded after warm_captures
+  // returned, and the batched replays of a family's graph of one reduced
+  // depth (none under the per-request depths on a family that holds the
+  // whole block).
+  uint64_t graph_captures() const { return graph_captures_; }
+  uint64_t late_graph_captures() const { return late_graph_captures_; }
+  uint64_t reduced_batch_replays() const { return reduced_batch_replays_; }
   int64_t pool_blocks_total() const override {
     return model_->kv_blocks_total();
   }
@@ -2103,7 +2119,10 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
       // A depth-capped family: the deepest option its rows hold.
       while (capped && di > first_sched_option() && 1 + depth_options_[static_cast<size_t>(di)] > fam.max_rows) --di;
       rows = 1 + depth_options_[static_cast<size_t>(di)];
-      if (di < full_depth_option()) ensure_sched_batch_graph(family, di);
+      // The family's graph of this one depth, unless the step also prefills:
+      // that step replays the mixed graph of the depth (launch), and by
+      // request it is the only one-depth step an uncapped family takes.
+      if (di < full_depth_option() && !(sched_rows_ && !prefill_reqs.empty())) ensure_sched_batch_graph(family, di);
       ++fam.sched_hist[static_cast<size_t>(di)];
       if (sched_narrow_)
         for (const int req : reqs) drafts_avail_[static_cast<size_t>(req)] = draft_width(di);
@@ -2688,6 +2707,14 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
   cudaGraphExec_t capture_variant(int variant, Build&& build) {
     drain();  // recording needs a quiet bus: no window live
     ensure_capture_resources();
+    ++graph_captures_;
+    if (warm_done_) {
+      // A family whose graphs are in the memory plan records them all at the
+      // warm-up, so one recorded here is outside that plan.
+      ++late_graph_captures_;
+      DGPP_LOG_INFO("rank {}: graph variant {} recorded while serving ({} since the warm-up)", rank_, variant,
+                    late_graph_captures_);
+    }
     BoundaryReducer* eager = model_->set_boundary(recorder_.get());
     bool record_open = false;
     bool capture_open = false;
@@ -3396,6 +3423,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
     while (inflight_.size() >= 2) settle_front();
     const bool reduced =
         r.depth_option >= 0 && r.depth_option < full_depth_option();
+    if (reduced && r.batched && !r.mixed && r.rows_option < 0) ++reduced_batch_replays_;
     const int variant = r.rows_option >= 0 ? rows_variant(r.family, r.rows_option, r.parity) :
         r.mixed ? mixed_variant(r.family, std::max(0, r.depth_option), r.parity) :
         r.batched ? (reduced ? sched_batch_variant(r.family, r.depth_option, r.parity)
@@ -4566,6 +4594,10 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
   // more live requests than the limit.
   bool sched_narrow_ = false;
   bool sched_rows_ = false;  // engine.mtp_schedule_per_request: a batch verifies each request's own depth
+  uint64_t graph_captures_ = 0;       // capture_variant calls
+  uint64_t late_graph_captures_ = 0;  // those after warm_captures returned
+  uint64_t reduced_batch_replays_ = 0;  // launches of a family's graph of one reduced depth
+  bool warm_done_ = false;
   std::vector<float> sched_certain_;  // the confidence of a request that verifies its whole block
   // The REFILL option, index 1 behind the narrow one when the policy has no
   // option at the minimum depth: that depth verified, the block drafted, for
