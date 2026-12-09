@@ -426,6 +426,13 @@ __device__ __forceinline__ SlotMatrix resolve_slot_matrix(
   if (j < top_k) {
     const int e = ids[static_cast<size_t>(t) * top_k + j];
     const MoeExpertView& v = views[static_cast<size_t>(e) * 3 + which];
+    // A re-encoded (32 x 32) expert also carries the compact 128 x 128 grid
+    // it was built from (qwen4 plan 4e): the GEMV reads THAT one — same
+    // values, a quarter of the cells per axis, so a row's scale sits in one
+    // line per 128 rows instead of per 32. Every dot is bitwise the 32 x 32
+    // read's.
+    if (v.scales_compact != nullptr)
+      return SlotMatrix{v.payload, v.scales_compact, n_routed, k_routed, 7, 7};
     return SlotMatrix{v.payload, v.scales, n_routed, k_routed, v.scale_shift_rows,
                       v.scale_shift_cols};
   }
@@ -1930,15 +1937,20 @@ void launch_moe_slot_gate_up_swiglu(
   const int max_k = k_routed > k_shared ? k_routed : k_shared;
   const dim3 grid((max_n + fp8_gemv::kWarps - 1) / fp8_gemv::kWarps,
                   static_cast<unsigned>(slots));
-  // The paired form on routed-only tables with more than one row of slots
-  // (the fabric A/B of 2026-09-09: at 96 registers it halves the slot
-  // kernel's occupancy — a 0.15–0.2 ms loss at one row, ~0.5 ms per token
-  // gained at two); DGPP_MOE_PAIR=0|1 forces either form.
+  // The paired form loads both gate and up weight rows' chunks before
+  // consuming either (row_dots_pair), halving the DRAM reads per row. It is
+  // bitwise identical to two row_dots calls (each row's chunks are consumed
+  // in k order into its own accumulator). Safe for shared experts: gate.cs
+  // == up.cs and gate.k == up.k for both routed (views[which=0/1]) and
+  // shared (sh_*_payload) entries. Register pressure (~96 vs ~56) halves
+  // blocks-per-SM, but decode grids are far below the SM count at c<=8, so
+  // occupancy is not the bottleneck — DRAM reads are. DGPP_MOE_PAIR=0|1
+  // forces either form.
   static const int pair_knob = [] {
     const char* v = std::getenv("DGPP_MOE_PAIR");
     return v == nullptr ? -1 : (std::string(v) == "0" ? 0 : 1);
   }();
-  const bool pair = n_shared == 0 && (pair_knob == 1 || (pair_knob < 0 && slots > top_k + 1));
+  const bool pair = pair_knob == 1;
   if (pair)
     moe_slot_gate_up_swiglu_kernel<true><<<grid, fp8_gemv::kThreads,
                                    fp8_gemv::smem_bytes(1, max_k), stream>>>(

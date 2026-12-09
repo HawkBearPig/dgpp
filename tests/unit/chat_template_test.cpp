@@ -423,6 +423,75 @@ DGPP_TEST(chat_template_dictsort_orders_by_key) {
   rejects("\n{{ m|dictsort }}", {{"m", map({{"\xC3\xA9", 1}})}}, "dictsort: a key outside ASCII needs case_sensitive=true");
   equal(render("{% for k, v in m|dictsort(true) %}{{ k }};{% endfor %}", {{"m", map({{"\xC3\xA9", 1}, {"z", 2}})}}),
         "z;\xC3\xA9;");
+  // reverse flips the comparison, not the sorted list: keys that fold to
+  // the same order stay in input order in both directions (Jinja's
+  // sorted() is stable).
+  equal(render("{% for k, v in m|dictsort(reverse=true) %}{{ k }};{% endfor %}|"
+               "{% for k, v in m|dictsort %}{{ k }};{% endfor %}",
+               {{"m", map({{"aB", 1}, {"AB", 2}, {"aa", 3}, {"AA", 4}})}}),
+        "aB;AB;aa;AA;|aa;AA;aB;AB;");
+}
+
+DGPP_TEST(chat_template_sort_keeps_ties_in_input_order) {
+  equal(render("{{ ([3, 1, 2]|sort)|tojson }}|{{ ([3, 1, 2]|sort(reverse=true))|tojson }}"),
+        "[1, 2, 3]|[3, 2, 1]");
+  // Equal keys keep their input order with reverse=true; reversing the
+  // ascending list would put b before a here.
+  const auto item = [](int64_t k, const char* v) {
+    Value::Members m;
+    m.emplace_back("k", Value::integer(k));
+    m.emplace_back("v", Value::string_value(v));
+    return Value::map_value(std::move(m));
+  };
+  const Value xs = Value::list_value({item(1, "a"), item(1, "b"), item(0, "c")});
+  equal(render("{% for x in xs|sort(attribute='k') %}{{ x.v }}{% endfor %}|"
+               "{% for x in xs|sort(attribute='k', reverse=true) %}{{ x.v }}{% endfor %}",
+               {{"xs", xs}}),
+        "cab|abc");
+}
+
+DGPP_TEST(chat_template_sort_folds_string_case_and_follows_dotted_attributes) {
+  // Jinja's string sort folds case unless case_sensitive is set.
+  equal(render("{% for c in ['B', 'a']|sort %}{{ c }}{% endfor %}|"
+               "{% for c in ['B', 'a']|sort(case_sensitive=true) %}{{ c }}{% endfor %}"),
+        "aB|Ba");
+  const auto nested = [](int64_t k, const char* v) {
+    Value::Members inner;
+    inner.emplace_back("k", Value::integer(k));
+    Value::Members m;
+    m.emplace_back("m", Value::map_value(std::move(inner)));
+    m.emplace_back("v", Value::string_value(v));
+    return Value::map_value(std::move(m));
+  };
+  const Value xs = Value::list_value({nested(2, "a"), nested(1, "b")});
+  equal(render("{% for x in xs|sort(attribute='m.k') %}{{ x.v }}{% endfor %}", {{"xs", xs}}), "ba");
+  // A miss sorts first: Jinja raises on the missing key, the interpreter's
+  // total order (miss/None, numbers, strings) keeps the render defined.
+  equal(render("{{ ([{'k': 2}, {}, {'k': 1}]|sort(attribute='k'))|tojson }}"),
+        "[{}, {\"k\": 1}, {\"k\": 2}]");
+  rejects("\n{{ ['\xC3\xA9', 'a']|sort }}", {},
+          "sort: a string key outside ASCII needs case_sensitive=true");
+  rejects("\n{{ [1, 2]|sort(attribute='a,b') }}", {}, "sort: a multi-attribute key is not supported");
+}
+
+DGPP_TEST(chat_template_dict_get_takes_an_optional_default) {
+  Value::Members m;
+  m.emplace_back("a", Value::integer(1));
+  const Value map = Value::map_value(std::move(m));
+  // Python's dict.get returns None (not Undefined) for a missing key.
+  equal(render("{{ m.get('a') }}|{{ m.get('z', 'd') }}|{{ m.get('a', 'd') }}|"
+               "{{ m.get('z') is none }}|{{ m.get('z') is defined }}",
+               {{"m", map}}),
+        "1|d|1|True|True");
+  rejects("\n{{ m.get(1) }}", {{"m", map}}, "get() takes a string key and an optional default");
+}
+
+DGPP_TEST(chat_template_comment_body_is_literal) {
+  // An apostrophe inside {# #} is not a string opener (the Qwen4 compat
+  // template's "processor's").
+  equal(render("a{# processor's note #}b"), "ab");
+  equal(render("{# 'a #}x{# \"b #}y"), "xy");
+  equal(render("{# #}"), "");
 }
 
 DGPP_TEST(chat_template_tojson_takes_json_dumps_arguments) {

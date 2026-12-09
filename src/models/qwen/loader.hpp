@@ -372,6 +372,18 @@ class QwenLayerStream : public ResidentLayerStream<QwenLoaderFamily> {
   // before the model is built (the activation scratch follows it).
   static void set_prefill_fp8_gemm(bool on);
   static bool prefill_fp8_gemm();
+  // The routed experts' UE8M0 re-encode (2026-12-08,
+  // engine.prefill_fp8_experts; NOT bitwise): the block-FP8 triples are
+  // re-encoded at load so every 128x128 block's scale is a power of two on
+  // a 32 x 32 grid (loaders/fp8_ue8m0.hpp — the reference stack's DeepGEMM
+  // recipe on this platform), and the prefill chain's routed multiplies run
+  // on the block-scaled tensor cores (models/moe_layer.hpp). Set before the
+  // stream is built; the memory plan and the resident image key follow it.
+  // The decode GEMV reads the re-encoded weights through the same core (the
+  // values shift within the recipe's tolerance). A no-op for a release
+  // whose routed experts are not the plain block-FP8 triples.
+  static void set_prefill_fp8_experts(bool on);
+  static bool prefill_fp8_experts();
   // The chunk-ahead n-gram staging (engine.ngram_prestage, default on;
   // round 19: the next chunk's rows gathered while this one runs, bitwise).
   // Off keeps the one-channel staging. Set before the model is built.

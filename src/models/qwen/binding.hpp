@@ -49,7 +49,7 @@ enum class QwenWeightClass : int {
 enum class QwenTensorRole : uint8_t {
   Plain,
   Fp8Payload,  // e4m3 [N, K], partner `_scale_inv`
-  Fp8Scale,    // BF16 [ceil(N/128), ceil(K/128)]
+  Fp8Scale,    // BF16 or F32 [ceil(N/128), ceil(K/128)] (the loader widens BF16)
   NgramShard,  // e4m3 [rows, head_dim], one of split_ngram_parts row shards
   NgramScale,  // BF16 [1], the table's per-tensor scale
   Fp4Payload,  // U8 [N, K/2] e2m1 pairs (the NVFP4 release's routed experts)

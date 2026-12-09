@@ -284,8 +284,17 @@ std::vector<Tok> lex(std::string_view src) {
     flush_text();
 
     const size_t body_start = i + 2 + (ltrim ? 1 : 0);
+    // A comment body runs to the first `#}`: unlike an expression, it can
+    // hold an apostrophe ("processor's") that must not open a quoted
+    // string, so it is scanned literally rather than through find_tag_end.
     const char close1 = is_out ? '}' : (is_comment ? '#' : '%');
-    const size_t body_end = find_tag_end(src, body_start, close1, line);
+    size_t body_end;
+    if (is_comment) {
+      body_end = src.find("#}", body_start);
+      if (body_end == std::string::npos) fail(line, "unterminated tag");
+    } else {
+      body_end = find_tag_end(src, body_start, close1, line);
+    }
     // A trailing '-' right before the closing delimiter is the trim
     // marker, not part of the expression.
     const bool rtrim = body_end > body_start && src[body_end - 1] == '-';
@@ -1385,6 +1394,12 @@ Value Value::get_attr(std::string_view name) const {
         v.method_ = 1;
         return v;
       }
+      if (name == "get") {  // dict.get(key[, default])
+        Value v;
+        v.kind_ = Kind::Method;
+        v.method_ = 8;
+        return v;
+      }
       for (const auto& m : *object_)
         if (m.first == name) return m.second;
       return Value();
@@ -1595,6 +1610,18 @@ struct Renderer {
         out.push_back(Value::list_value(std::move(pair)));
       }
       return Value::list_value(std::move(out));
+    }
+    if (method == 8) {  // get(key[, default])
+      if (recv.kind() != Value::Kind::Map)
+        fail(ctx_.line, "'get' called on a non-map");
+      if (args.empty() || args.size() > 2 || args[0].kind() != Value::Kind::String)
+        fail(ctx_.line, "get() takes a string key and an optional default");
+      for (const auto& m : *recv.as_members())
+        if (m.first == args[0].as_string()) return m.second;
+      // Python's dict.get returns None, not Undefined, when the key is
+      // absent and no default is given (so `x.get(k) is none` holds and
+      // `|default` does not substitute without the boolean form).
+      return args.size() == 2 ? args[1] : Value::null_value();
     }
     if (method == 2) {  // split(sep)
       if (recv.kind() != Value::Kind::String)
@@ -1865,9 +1892,12 @@ struct Renderer {
           }
         order.emplace_back(std::move(key), &m);
       }
-      std::stable_sort(order.begin(), order.end(),
-                       [](const auto& x, const auto& y) { return x.first < y.first; });
-      if (reverse) std::reverse(order.begin(), order.end());
+      // reverse flips the comparison, not the output: equal keys keep
+      // their insertion order in both directions, as Python's
+      // sorted(..., reverse=True) does.
+      std::stable_sort(order.begin(), order.end(), [&](const auto& x, const auto& y) {
+        return reverse ? y.first < x.first : x.first < y.first;
+      });
       std::vector<Value> out;
       out.reserve(order.size());
       for (const auto& [key, m] : order) {
@@ -1876,6 +1906,106 @@ struct Renderer {
         pair.push_back(m->second);
         out.push_back(Value::list_value(std::move(pair)));
       }
+      return Value::list_value(std::move(out));
+    }
+    if (name == "sort") {
+      // Jinja's sort: the list sorted by an optional attribute, reverse
+      // optional. Jinja raises when a key is missing or two kinds are
+      // unordered; this interpreter defines a total order instead (a miss
+      // and None first, then numbers, then strings) so a render never
+      // depends on Python's TypeError. Strings fold case unless
+      // case_sensitive is set (Jinja's ignore_case postprocess), and the
+      // attribute may be a dotted path. reverse flips the comparison, not
+      // the output: equal keys keep their input order in both directions,
+      // as Python's sorted() does.
+      if (v.kind() != Value::Kind::List) fail(ctx_.line, "sort: not a list");
+      std::string attr;
+      bool reverse = false, case_sensitive = false;
+      for (const auto& [k, kv] : e.kwargs) {
+        if (k == "attribute") {
+          const Value a = eval(*kv);
+          if (!(a.kind() == Value::Kind::String)) fail(ctx_.line, "sort: attribute is not a string");
+          attr = a.as_string();
+        } else if (k == "reverse") {
+          reverse = eval(*kv).truthy();
+        } else if (k == "case_sensitive") {
+          case_sensitive = eval(*kv).truthy();
+        } else {
+          fail(ctx_.line, "sort: unsupported argument '" + k + "'");
+        }
+      }
+      if (!args.empty()) fail(ctx_.line, "sort: positional arguments are not supported");
+      if (attr.find(',') != std::string::npos)
+        fail(ctx_.line, "sort: a multi-attribute key is not supported");
+      std::vector<Value> items = v.as_list();
+      auto key_of = [&](const Value& item) -> Value {
+        if (attr.empty()) return item;
+        Value key = item;
+        for (size_t start = 0;;) {
+          const size_t dot = attr.find('.', start);
+          const std::string_view part = std::string_view(attr).substr(
+              start, dot == std::string::npos ? std::string::npos : dot - start);
+          key = key.get_attr(part);
+          if (dot == std::string::npos) break;
+          start = dot + 1;
+        }
+        return key;
+      };
+      auto fold = [&](const std::string& s) -> std::string {
+        if (case_sensitive) return s;
+        std::string out = s;
+        for (char& ch : out) {
+          if (static_cast<unsigned char>(ch) >= 0x80)
+            fail(ctx_.line, "sort: a string key outside ASCII needs case_sensitive=true");
+          if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch + 32);
+        }
+        return out;
+      };
+      // Undefined keys sort first; numbers before strings; a key kind
+      // outside that (a map/list) is refused rather than guessed.
+      auto rank = [](const Value& k) -> int {
+        switch (k.kind()) {
+          case Value::Kind::Undefined:
+          case Value::Kind::Null: return 0;
+          case Value::Kind::Bool:
+          case Value::Kind::Int:
+          case Value::Kind::Double: return 1;
+          case Value::Kind::String: return 2;
+          default: return -1;
+        }
+      };
+      struct Keyed {
+        Value key;
+        std::string text;  // the folded string, empty for the other kinds
+        size_t index = 0;
+      };
+      std::vector<Keyed> keyed;
+      keyed.reserve(items.size());
+      for (size_t i = 0; i < items.size(); ++i) {
+        Keyed k;
+        k.key = key_of(items[i]);
+        const int r = rank(k.key);
+        if (r < 0) fail(ctx_.line, "sort: a key is not a scalar");
+        if (r == 2) k.text = fold(k.key.as_string());
+        k.index = i;
+        keyed.push_back(std::move(k));
+      }
+      std::stable_sort(keyed.begin(), keyed.end(), [&](const Keyed& a, const Keyed& b) {
+        const int ra = rank(a.key), rb = rank(b.key);
+        int c = 0;
+        if (ra != rb) {
+          c = ra < rb ? -1 : 1;
+        } else if (ra == 1) {
+          const double da = a.key.as_double(), db = b.key.as_double();
+          c = da < db ? -1 : db < da ? 1 : 0;
+        } else if (ra == 2) {
+          c = a.text < b.text ? -1 : b.text < a.text ? 1 : 0;
+        }
+        return reverse ? c > 0 : c < 0;
+      });
+      std::vector<Value> out;
+      out.reserve(items.size());
+      for (const Keyed& k : keyed) out.push_back(std::move(items[k.index]));
       return Value::list_value(std::move(out));
     }
     if (name == "replace") {

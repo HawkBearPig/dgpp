@@ -269,8 +269,10 @@ struct MoeExpertView {
     return s;
   }
   static MoeExpertView of(const QuantMatrix& m) {
-    return MoeExpertView{m.payload, m.scales, nullptr, nullptr,
-                         shift_of(m.scale_block_rows), shift_of(m.scale_block_cols)};
+    MoeExpertView v{m.payload, m.scales, nullptr, nullptr,
+                    shift_of(m.scale_block_rows), shift_of(m.scale_block_cols)};
+    v.scales_compact = m.scales_compact;
+    return v;
   }
   static MoeExpertView of(const Fp4Matrix& m) {
     MoeExpertView v{m.payload, nullptr, m.scales, m.global_scale, 7, 7};
@@ -317,6 +319,13 @@ struct MoeExpertView {
     v.exl3_cols = static_cast<int>(m.cols);
     return v;
   }
+  // The compact 128 x 128 grid beside a re-encoded 32 x 32 one (qwen4 plan
+  // 4e, 2026-12-09; QuantMatrix::scales_compact): the same values at a
+  // quarter of the cells per axis, which the decode GEMV reads instead of
+  // `scales` — four cells fewer per 128 rows, every dot bitwise `scales`'.
+  // The tensor-core kernels keep reading `scales` (its 32 x 32 granularity
+  // is the instruction's). Null on every view that is not such a re-encode.
+  const float* scales_compact = nullptr;
 };
 
 }  // namespace dgpp

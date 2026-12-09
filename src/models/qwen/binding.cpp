@@ -209,11 +209,11 @@ void expect_moe(TensorList& out, const std::string& p, const QwenTextConfig& cfg
     // expanded once at load.
     const bool csf = nvfp4 && cfg.experts_nvfp4_csf;
     add_quantized(out, ep + "gate_proj.weight", I, H, QwenWeightClass::RoutedExpert, layer, e, nvfp4,
-                  false, true, csf);
+                  cfg.experts_fp8_f32_scales, true, csf);
     add_quantized(out, ep + "up_proj.weight", I, H, QwenWeightClass::RoutedExpert, layer, e, nvfp4,
-                  false, true, csf);
+                  cfg.experts_fp8_f32_scales, true, csf);
     add_quantized(out, ep + "down_proj.weight", H, I, QwenWeightClass::RoutedExpert, layer, e, nvfp4,
-                  false, true, csf);
+                  cfg.experts_fp8_f32_scales, true, csf);
   }
 }
 
@@ -364,7 +364,17 @@ QwenBindReport qwen_validate_text_binding(
       continue;
     }
     consumed.emplace(e.name, 1);
-    if (it->second.dtype != e.dtype) {
+    // The e4m3 block scales ship as BF16 or F32 (Qwen3.8-Flash-Next and
+    // the QAD export BF16, Qwen4-35B-A3B F32) and the loader widens either
+    // onto its F32 grid, so the storage dtype is not a binding mismatch.
+    // The config's declared dtype stays the expected one for the report;
+    // a revision that flips it boots instead of failing on a form the
+    // loader already reads.
+    const bool scale_dtype_ok =
+        e.role == QwenTensorRole::Fp8Scale &&
+        ((it->second.dtype == DType::F32 && e.dtype == DType::BF16) ||
+         (it->second.dtype == DType::BF16 && e.dtype == DType::F32));
+    if (it->second.dtype != e.dtype && !scale_dtype_ok) {
       ++rep.dtype_mismatch;
       push_error(std::format("'{}' dtype {} != expected {}", e.name,
                              dtype_name(it->second.dtype), dtype_name(e.dtype)));

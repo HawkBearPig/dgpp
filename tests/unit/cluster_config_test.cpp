@@ -284,7 +284,7 @@ DGPP_TEST(cluster_config_parses_fills_defaults_and_derives_the_world) {
               c.engine.kv_dtype == "bf16" && c.engine.bf16_weights == "checkpoint" &&
               c.engine.fp8_head == "gemv" && c.engine.draft_head == "exact" && c.engine.draft_head_blocks == 32 &&
               !c.engine.prefill_bf16_partials && !c.engine.prefill_fold_scales &&
-              !c.engine.prefill_fp8_gemm && !c.engine.prefill_fp8_per_tensor && c.engine.prefill_activations == "bf16" &&
+              !c.engine.prefill_fp8_gemm && !c.engine.prefill_fp8_experts && !c.engine.prefill_fp8_per_tensor && c.engine.prefill_activations == "bf16" &&
               c.engine.prefill_attention == "bf16" && c.engine.decode_attention == "bf16" && c.engine.activations == "bf16" &&
               c.engine.dflash_model.empty() &&
               c.engine.dflash_verify_graph && c.engine.dflash_draft_batch && c.engine.dflash_depth == 0 &&
@@ -300,15 +300,16 @@ DGPP_TEST(cluster_config_parses_fills_defaults_and_derives_the_world) {
           "the expert GEMM keys parse");
   // The opt-in prefill levers (2026-09-30): off unless the config says so.
   for (const std::string key : {"prefill_bf16_partials", "prefill_fold_scales", "prefill_fp8_gemm",
-                                "prefill_fp8_per_tensor"}) {
+                                "prefill_fp8_experts", "prefill_fp8_per_tensor"}) {
     const auto on = dgpp::serve::parse_cluster_config(
         R"({"model":"m","nodes":["h"],"engine":{")" + key + R"(":true}})", "t");
     const bool got = key == "prefill_bf16_partials" ? on.engine.prefill_bf16_partials
                      : key == "prefill_fold_scales"  ? on.engine.prefill_fold_scales
                      : key == "prefill_fp8_gemm"     ? on.engine.prefill_fp8_gemm
+                     : key == "prefill_fp8_experts"  ? on.engine.prefill_fp8_experts
                                                      : on.engine.prefill_fp8_per_tensor;
     const int others = (on.engine.prefill_bf16_partials ? 1 : 0) + (on.engine.prefill_fold_scales ? 1 : 0) +
-                       (on.engine.prefill_fp8_gemm ? 1 : 0) + (on.engine.prefill_fp8_per_tensor ? 1 : 0);
+                       (on.engine.prefill_fp8_gemm ? 1 : 0) + (on.engine.prefill_fp8_experts ? 1 : 0) + (on.engine.prefill_fp8_per_tensor ? 1 : 0);
     require(got && others == 1, "engine." + key + " opt-in alone");
   }
   // The DeepSeek-V4.1 index budget (2026-10-18): 0 (the checkpoint's) unless the config says.

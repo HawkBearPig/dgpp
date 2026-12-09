@@ -54,6 +54,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -114,6 +115,7 @@
 #include "models/qwen/model35.hpp"
 #include "net/collective_bus.hpp"
 #include "sched/scheduler.hpp"
+#include "serve/checkpoint_asset.hpp"
 #include "serve/cluster_config.hpp"
 #include "serve/engine_watchdog.hpp"
 #include "serve/fabric_serve.hpp"
@@ -511,9 +513,10 @@ struct GlmFamily final : ServeFamily {
   }
 };
 
-// Qwen3.8-Flash-Next: the paged K/V + compressed-key pool (64-token
-// blocks, pool ids in 21 bits), bf16 caches, the resident fabric model /
-// the streaming world-1 one (172 GiB does not fit one rank resident).
+// The Qwen4 text stack (Qwen3.8-Flash-Next and Qwen4-35B-A3B): the paged
+// K/V + compressed-key pool (64-token blocks, pool ids in 21 bits), bf16
+// caches, the resident fabric model / the streaming world-1 one (172 GiB
+// does not fit one rank resident on the larger checkpoint).
 struct QwenFamily final : ServeFamily {
   dgpp::QwenTextConfig cfg;
   std::string ckpt;
@@ -521,12 +524,14 @@ struct QwenFamily final : ServeFamily {
   std::unique_ptr<dgpp::QwenModel> model;
   bool fp8_head_mma;
   dgpp::LatentFormat kv_format;
+  const char* name_;  // "qwen4_exp" or "qwen4_moe": the architecture it was built from
   QwenFamily(const std::string& checkpoint, const std::optional<dgpp::RopeScaling>& rope_scaling,
-             bool head_mma, dgpp::LatentFormat kv_fmt)
+             bool head_mma, dgpp::LatentFormat kv_fmt, const char* family_name)
       : cfg(dgpp::QwenTextConfig::from_json_file((fs::path(checkpoint) / "config.json").string())),
         ckpt(checkpoint),
         fp8_head_mma(head_mma),
-        kv_format(kv_fmt) {
+        kv_format(kv_fmt),
+        name_(family_name) {
     // The Qwen KV-cache format (engine.kv_dtype): bf16 or fp8 (e4m3 rows with
     // one scale per (slot, kv-head), with BF16 or native FP8 attention).
     // fp4 is rejected here (not implemented). See docs/qwen_fp8_kv_plan.md.
@@ -568,16 +573,16 @@ struct QwenFamily final : ServeFamily {
             "knob's value",
             rope_scaling->original_max_position_embeddings, cfg.max_position_embeddings);
       DGPP_LOG_INFO(
-          "qwen4_exp: YaRN rope on — factor {}, original {} positions, correction band from {} "
+          "{}: YaRN rope on — factor {}, original {} positions, correction band from {} "
           "(mrope cache x{}), beta_fast {} beta_slow {}, attention factor {:.10g} (mscale {:.10g}); "
           "context cap {}",
-          rope_scaling->factor, rope_scaling->original_max_position_embeddings,
+          name_, rope_scaling->factor, rope_scaling->original_max_position_embeddings,
           rope_scaling->correction_max_position(), rope_scaling->mrope_cache_factor,
           rope_scaling->beta_fast, rope_scaling->beta_slow, rope_scaling->attn_factor,
           static_cast<double>(rope_scaling->mscale()), cfg.context_limit());
     }
   }
-  const char* name() const override { return "qwen4_exp"; }
+  const char* name() const override { return name_; }
   int64_t vocab_size() const override { return cfg.vocab_size; }
   const std::vector<int64_t>& eos_token_ids() const override { return cfg.eos_token_ids; }
   int64_t block_tokens() const override { return dgpp::QwenModel::kv_block_tokens_static(); }
@@ -1666,7 +1671,9 @@ std::unique_ptr<ServeFamily> make_family(const std::string& ckpt, int world,
   if (arch == dgpp::ModelArchitecture::Inkling2Loop)
     return std::make_unique<Inkling2Family>(ckpt, kv_format, activations == "native", loop);
   if (arch == dgpp::ModelArchitecture::Qwen4Exp)
-    return std::make_unique<QwenFamily>(ckpt, rope_scaling, fp8_head_mma, kv_format);
+    return std::make_unique<QwenFamily>(ckpt, rope_scaling, fp8_head_mma, kv_format, "qwen4_exp");
+  if (arch == dgpp::ModelArchitecture::Qwen4Moe)
+    return std::make_unique<QwenFamily>(ckpt, rope_scaling, fp8_head_mma, kv_format, "qwen4_moe");
   if (arch == dgpp::ModelArchitecture::Qwen3_5)
     return std::make_unique<Qwen35Family>(ckpt, rope_scaling, kv_format);
   if (arch == dgpp::ModelArchitecture::Glm4Moe) return std::make_unique<Glm4Family>(ckpt);
@@ -1768,6 +1775,17 @@ int prefix_arena_slots(size_t bytes, double gib) {
   return static_cast<int>(std::min(slots, 4096.0));
 }
 
+// The checkpoint's text asset `name`, or the Qwen4 release's compatibility
+// copy under tokenizer-compat/ (dgpp::serve::checkpoint_text_asset, tested
+// in tests/unit/checkpoint_asset_test.cpp).
+using dgpp::serve::checkpoint_text_asset;
+
+// The checkpoints built on the qwen4 text stack: Qwen3.8-Flash-Next
+// (`qwen4_exp`) and Qwen4-35B-A3B (`qwen4_moe`). An engine lever written
+// for that stack applies to both; a family check that names one of them
+// alone would refuse the other's legitimate configuration.
+bool qwen4_family(std::string_view name) { return name == "qwen4_exp" || name == "qwen4_moe"; }
+
 int serve_openai(dgpp::sched::SchedulerEngine* engine, int64_t vocab_size,
                  const std::vector<int64_t>& eos_ids, const std::string& ckpt,
                  const std::string& model_display, const ServeKnobs& k,
@@ -1777,7 +1795,7 @@ int serve_openai(dgpp::sched::SchedulerEngine* engine, int64_t vocab_size,
                  bool model_opens_thinking,
                  const std::atomic<uint64_t>* collective_progress = nullptr) {
   const dgpp::text::Tokenizer tok = dgpp::text::Tokenizer::load(
-      (fs::path(ckpt) / "tokenizer.json").string(), k.tokenizer_word_cache_entries);
+      checkpoint_text_asset(ckpt, "tokenizer.json").string(), k.tokenizer_word_cache_entries);
   DGPP_LOG_INFO(
       "serve: tokenizer word cache {} entries (0 disables it; at most 256 mapped bytes per word)",
       k.tokenizer_word_cache_entries);
@@ -1815,7 +1833,7 @@ int serve_openai(dgpp::sched::SchedulerEngine* engine, int64_t vocab_size,
     template_hash = dgpp::text::ErgoPrompt::template_hash();
     DGPP_LOG_INFO("serve: tokenizer {:#x}, the Ergo prompt builder for template {:#x}", tok.revision_hash(), template_hash);
   } else {
-    tpl.emplace(dgpp::text::ChatTemplate::load((fs::path(ckpt) / "chat_template.jinja").string()));
+    tpl.emplace(dgpp::text::ChatTemplate::load(checkpoint_text_asset(ckpt, "chat_template.jinja").string()));
     template_hash = tpl->source_hash();
     DGPP_LOG_INFO("serve: tokenizer {:#x}, template {:#x} loaded", tok.revision_hash(), template_hash);
     // A family whose engine carries a vision tower serves images with it: the
@@ -1828,7 +1846,7 @@ int serve_openai(dgpp::sched::SchedulerEngine* engine, int64_t vocab_size,
       const auto ids = engine->image_token_ids();
       if (family_name == "glm5")
         vision_frontend = std::make_unique<dgpp::serve::GlmVisionFrontend>(&tok, &*tpl, ids);
-      else if (family_name == "qwen4_exp" || family_name == "qwen3_5")
+      else if (qwen4_family(family_name) || family_name == "qwen3_5")
         vision_frontend = std::make_unique<dgpp::serve::QwenVisionFrontend>(&tok, &*tpl, ids);
       else if (family_name == "minimax_m3")
         vision_frontend = std::make_unique<dgpp::serve::MinimaxVisionFrontend>(&tok, &*tpl, ids);
@@ -2135,7 +2153,7 @@ int main(int argc, char** argv) {
       "  [config: engine.rope_scaling {rope_type, factor,\n"
       "    original_max_position_embeddings, beta_fast, beta_slow,\n"
       "    attn_factor, mrope_cache_factor}]: the opt-in YaRN rope ramp\n"
-      "    (qwen4_exp only — set for another family it is a startup error,\n"
+      "    (qwen4_exp / qwen4_moe only — set for another family it is a startup error,\n"
       "    not a warning), off when absent. factor 2 with original\n"
       "    262144 and mrope_cache_factor 4 is the vLLM 512K recipe (the QSA\n"
       "    rope table, its attention mscale and the 524288-token context cap;\n"
@@ -2269,6 +2287,7 @@ int main(int argc, char** argv) {
   bool prefill_bf16_partials = false;       // the opt-in prefill levers (engine.prefill_*; 2026-09-30)
   bool prefill_fold_scales = false;
   bool prefill_fp8_gemm = false;
+  bool prefill_fp8_experts = false;  // the Qwen4 routed experts' UE8M0 re-encode + block-scaled prefill (opt-in)
   bool prefill_fp8_per_tensor = false;  // the Qwen3.8-27B per-tensor prefill recipe (opt-in)
   std::string prefill_activations = "bf16";  // "native": the checkpoint's activation recipe on prefill rows
   std::string activations = "bf16";  // MiniMax target: every row, including decode
@@ -2450,6 +2469,7 @@ int main(int argc, char** argv) {
     prefill_bf16_partials = e.prefill_bf16_partials;
     prefill_fold_scales = e.prefill_fold_scales;
     prefill_fp8_gemm = e.prefill_fp8_gemm;
+    prefill_fp8_experts = e.prefill_fp8_experts;
     prefill_fp8_per_tensor = e.prefill_fp8_per_tensor;
     prefill_activations = e.prefill_activations;
     activations = e.activations;
@@ -2627,6 +2647,7 @@ int main(int argc, char** argv) {
     else if (a == "--prefill-bf16-partials") prefill_bf16_partials = true;
     else if (a == "--prefill-fold-scales") prefill_fold_scales = true;
     else if (a == "--prefill-fp8-gemm") prefill_fp8_gemm = true;
+    else if (a == "--prefill-fp8-experts") prefill_fp8_experts = true;
     else if (a == "--prefill-fp8-per-tensor") prefill_fp8_per_tensor = true;
     else if (a == "--expert-gemm") expert_gemm = next();
     else if (a == "--expert-gemm-prefetch") expert_gemm_prefetch = std::stoi(next());
@@ -3081,6 +3102,7 @@ int main(int argc, char** argv) {
         ws.prefill_bf16_partials = prefill_bf16_partials;
         ws.prefill_fold_scales = prefill_fold_scales;
         ws.prefill_fp8_gemm = prefill_fp8_gemm;
+        ws.prefill_fp8_experts = prefill_fp8_experts;
         ws.prefill_fp8_per_tensor = prefill_fp8_per_tensor;
         ws.prefill_activations = prefill_activations;
         ws.activations = activations;
@@ -3220,6 +3242,7 @@ int main(int argc, char** argv) {
         prefill_bf16_partials = ws.prefill_bf16_partials;
         prefill_fold_scales = ws.prefill_fold_scales;
         prefill_fp8_gemm = ws.prefill_fp8_gemm;
+        prefill_fp8_experts = ws.prefill_fp8_experts;
         prefill_fp8_per_tensor = ws.prefill_fp8_per_tensor;
         activations = ws.activations;
         prefill_activations = ws.prefill_activations;
@@ -3510,6 +3533,10 @@ int main(int argc, char** argv) {
   dgpp::MoeLayer::set_prefill_options(prefill_bf16_partials, prefill_fold_scales, expert_tile_list,
                                          expert_gemm_pair);
   dgpp::QwenLayerStream::set_prefill_fp8_gemm(prefill_fp8_gemm);
+  // The Qwen4 routed experts' UE8M0 re-encode (2026-12-08): the loader's
+  // resident form and the prefill chain's routed kernels follow it; the
+  // memory plan reads it too. Set before the stream is built.
+  dgpp::QwenLayerStream::set_prefill_fp8_experts(prefill_fp8_experts);
   // The Qwen3.8-27B family's two opt-in FP8 levers beyond its checkpoint
   // (both read by its memory plan and its constructor): the per-tensor
   // prefill recipe and the BF16 lm head requantized to block FP8.
@@ -3554,9 +3581,11 @@ int main(int argc, char** argv) {
   if (expert_gemm != "wide" || expert_gemm_prefetch != 3 || !expert_tile_list || expert_gemm_pair || !ngram_prestage)
     DGPP_LOG_INFO("expert GEMM settings: form={} prefetch={} tile_list={} pair={} ngram_prestage={}", expert_gemm,
                   expert_gemm_prefetch, expert_tile_list ? 1 : 0, expert_gemm_pair ? 1 : 0, ngram_prestage ? 1 : 0);
-  if (prefill_bf16_partials || prefill_fold_scales || prefill_fp8_gemm)
-    DGPP_LOG_INFO("prefill levers on (not bitwise the default chain): bf16_partials={} fold_scales={} fp8_gemm={}",
-                  prefill_bf16_partials ? 1 : 0, prefill_fold_scales ? 1 : 0, prefill_fp8_gemm ? 1 : 0);
+  if (prefill_bf16_partials || prefill_fold_scales || prefill_fp8_gemm || prefill_fp8_experts)
+    DGPP_LOG_INFO("prefill levers on (not bitwise the default chain): bf16_partials={} fold_scales={} fp8_gemm={} "
+                  "fp8_experts={}",
+                  prefill_bf16_partials ? 1 : 0, prefill_fold_scales ? 1 : 0, prefill_fp8_gemm ? 1 : 0,
+                  prefill_fp8_experts ? 1 : 0);
   if (!draft_vocab.empty()) {
     std::string err;
     if (!dgpp::QwenLayerStream::set_draft_vocab(draft_vocab, &err)) {
@@ -3864,8 +3893,8 @@ int main(int argc, char** argv) {
         return 2;
       }
     }
-    if (fp8_head == "mma" && std::string(family->name()) != "qwen4_exp") {
-      DGPP_LOG_ERROR("engine.fp8_head mma requires the Qwen family and engine.dense_weights fp8");
+    if (fp8_head == "mma" && !qwen4_family(family->name())) {
+      DGPP_LOG_ERROR("engine.fp8_head mma requires the Qwen4 family and engine.dense_weights fp8");
       return 1;
     }
     const std::string family_name = std::string(family->name());
@@ -3885,7 +3914,7 @@ int main(int argc, char** argv) {
                      family_name);
       return 1;
     }
-    if (rope_scaling.has_value() && family_name != "qwen4_exp" && family_name != "qwen3_5") {
+    if (rope_scaling.has_value() && !qwen4_family(family_name) && family_name != "qwen3_5") {
       // A refused start, not a warning (review item 8, 2026-09-18): a WARN
       // scrolls past in a boot log and the world then serves with a knob the
       // operator asked for left unapplied — the same config digest on every
@@ -3896,10 +3925,9 @@ int main(int argc, char** argv) {
       // answer here is to stop and name what to change.
       DGPP_LOG_ERROR(
           "engine.rope_scaling is set but the loaded model is the {} family; this override "
-          "currently supports the Qwen3.8-Flash-Next (qwen4_exp) and Qwen3.8-27B (qwen3_5) "
-          "families only. Remove "
-          "engine.rope_scaling, or point --checkpoint at a Qwen3.8-Flash-Next or Qwen3.8-27B "
-          "checkpoint.",
+          "currently supports the Qwen3.8-Flash-Next (qwen4_exp), Qwen4-35B-A3B (qwen4_moe) and "
+          "Qwen3.8-27B (qwen3_5) families only. Remove engine.rope_scaling, or point --checkpoint "
+          "at a Qwen3.8-Flash-Next, Qwen4-35B-A3B or Qwen3.8-27B checkpoint.",
           family->name());
       return 1;
     }
@@ -3967,14 +3995,14 @@ int main(int argc, char** argv) {
                   decode_rows, max_concurrency, graph_rows_per_request, dgpp::kDecodeRows, family->name(),
                   family->decode_rows_cap());
     if (prefill_attention != "bf16" && std::string(family->name()) != "qwen3_5" &&
-        std::string(family->name()) != "qwen4_exp") {
+        !qwen4_family(family->name())) {
       DGPP_LOG_ERROR("serve: engine.prefill_attention {} requires Qwen3.5 or Qwen3.8-Flash-Next "
                      "with an fp8 K/V pool; the {} family has no such form",
                      prefill_attention, family->name());
       return 2;
     }
-    if (decode_attention != "bf16" && std::string(family->name()) != "qwen4_exp") {
-      DGPP_LOG_ERROR("serve: engine.decode_attention {} requires Qwen3.8-Flash-Next; got {}",
+    if (decode_attention != "bf16" && !qwen4_family(family->name())) {
+      DGPP_LOG_ERROR("serve: engine.decode_attention {} requires Qwen3.8-Flash-Next or Qwen4-35B-A3B; got {}",
                     decode_attention, family->name());
       return 2;
     }
@@ -3985,14 +4013,20 @@ int main(int argc, char** argv) {
                      prefill_activations, family->name());
       return 2;
     }
+    if (prefill_fp8_experts && !qwen4_family(family->name())) {
+      DGPP_LOG_ERROR("serve: engine.prefill_fp8_experts is the Qwen4 family's routed-expert lever (the Qwen "
+                     "loader's UE8M0 re-encode + the block-scaled prefill chain); the {} family has no such path",
+                     family->name());
+      return 2;
+    }
     if (std::string(family->name()) != "glm5" && std::string(family->name()) != "glm_moe_dsa" &&
         std::string(family->name()) != "mimo_v2" && std::string(family->name()) != "flint" &&
         std::string(family->name()) != "ergo" &&
-        std::string(family->name()) != "qwen3_5" && std::string(family->name()) != "qwen4_exp" && kv_dtype != "bf16")
+        std::string(family->name()) != "qwen3_5" && !qwen4_family(family->name()) && kv_dtype != "bf16")
       DGPP_LOG_WARN("serve: --kv-dtype {} applies to the GLM-5.3 latent caches, the MiMo-V2, Flint and Ergo K/V caches "
                     "and the Qwen3.5 / Qwen3.8-Flash-Next K/V pools only; the {} caches stay bf16",
                     kv_dtype, family->name());
-    if (std::string(family->name()) != "qwen4_exp" && ngram_table != "resident")
+    if (!qwen4_family(family->name()) && ngram_table != "resident")
       DGPP_LOG_WARN("serve: --ngram-table {} applies to the Qwen n-gram table only; the {} family has none",
                     ngram_table, family->name());
     if (prefill_fp8_per_tensor && std::string(family->name()) != "qwen3_5") {
@@ -4000,11 +4034,11 @@ int main(int argc, char** argv) {
                      family->name());
       return 1;
     }
-    if (std::string(family->name()) != "qwen4_exp" && std::string(family->name()) != "qwen3_5" &&
+    if (!qwen4_family(family->name()) && std::string(family->name()) != "qwen3_5" &&
         dense_weights != "checkpoint")
       DGPP_LOG_WARN("serve: --dense-weights {} applies to the Qwen dense stack only; the {} family loads as shipped",
                     dense_weights, family->name());
-    if (std::string(family->name()) != "qwen4_exp" &&
+    if (!qwen4_family(family->name()) &&
         std::string(family->name()) != "qwen3_5" && mtp_expert_format != "fp8")
       DGPP_LOG_WARN("serve: --mtp-expert-format {} applies to the Qwen draft experts only; the {} family loads as shipped",
                     mtp_expert_format, family->name());
@@ -4376,7 +4410,7 @@ int main(int argc, char** argv) {
     // they need.
     const dgpp::text::GrammarVocab grammar_vocab = [&] {
       const dgpp::text::Tokenizer tok = dgpp::text::Tokenizer::load(
-          (fs::path(ckpt) / "tokenizer.json").string());
+          checkpoint_text_asset(ckpt, "tokenizer.json").string());
       // The DSML tag spelling is the family's (the two DeepSeek families
       // share the tag token; the tokenizer cannot tell them apart).
       // Ergo's markers are control tokens its format names, not markers a

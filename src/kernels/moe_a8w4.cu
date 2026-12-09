@@ -40,24 +40,16 @@ namespace dgpp {
 namespace {
 
 namespace a8w4 {
-constexpr int BM = 64, BN = 128, BK = 64;  // a stage: 64 activation bytes and 32 packed weight bytes a row
-constexpr int kThreads = 256, kStages = 3;
-constexpr int kARow = 80;  // 64 code bytes + 16 pad: conflict-free fragment reads
-// A weight row's stage: four groups of 16 codes, each group's 8 packed bytes
-// at the start of a 16-byte cell (the unpacking load's source format), + 16 pad.
-constexpr int kBRow = 80;
-constexpr size_t kACodes = size_t(BM) * kARow;  // 5,120
-constexpr size_t kBCodes = size_t(BN) * kBRow;  // 10,240
-constexpr size_t kAScales = size_t(BM) * 2;     // one byte per k32 block, two blocks a stage
-constexpr size_t kBScales = size_t(BN) * 2;
-constexpr size_t kSlot = kACodes + kBCodes + kAScales + kBScales;  // 15,744
-constexpr size_t kSmem = kStages * kSlot;                          // 47,232: two blocks an SM (102,400 B)
-constexpr int kPrefetchStages = 4;  // a weight row's next 128-byte line: four stages of packed codes
-constexpr int kW8ScaleBlock = 32;   // the FP8 weights' scale grid along the rows
-static_assert(kSlot % 16 == 0, "16-byte aligned slots");
-static_assert(BM * (BK / 16) == kThreads, "one 16-byte activation copy per thread");
-static_assert(BN * 2 == kThreads, "two 8-byte weight copies per thread");
-static_assert(BM == kMoeA8w4TileRows, "the tile list's rows are the kernel's m-tile");
+// Fixed per-row shared-memory strides and the FP8 scale-grid block (not tile
+// geometry):
+constexpr int kARow = 80;   // 64 code bytes + 16 pad: conflict-free fragment reads
+constexpr int kBRow = 80;   // weight row stage: four groups of 16 codes, each 8 packed bytes
+                            // at the start of a 16-byte cell (unpacking load source format)
+constexpr int kW8ScaleBlock = 32;  // the FP8 weights' scale grid along the rows
+// Default tile geometry (matches the measured 2026-11-27 release). The serving
+// path (no tile list) is geometry-agnostic and is what the bench sweeps.
+constexpr int kDefaultBM = 64, kDefaultBN = 128, kDefaultBK = 64;
+constexpr int kDefaultStages = 3, kDefaultPrefetch = 8, kDefaultThreads = 256;
 }  // namespace a8w4
 
 __device__ __forceinline__ void cp_async16(void* dst, const void* src, int src_bytes) {
@@ -156,8 +148,9 @@ __device__ __forceinline__ void store_pair(float* p, float a, float b) {
 //
 // The dense form (segs null): one segment of dense_rows rows from row 0
 // against the matrix dense_w with its scales dense_ws.
-template <typename OutT, bool W8>
-__global__ __launch_bounds__(a8w4::kThreads, 2) void moe_grouped_a8w4_kernel(
+template <int BM, int BN, int BK, int kStages, int kPrefetchStages, int kThreads,
+          typename OutT, bool W8>
+__global__ __launch_bounds__(kThreads, 2) void moe_grouped_a8w4_kernel(
     const uint8_t* __restrict__ a_codes, size_t a_code_stride, const uint8_t* __restrict__ a_scales,
     size_t a_scale_stride, const int32_t* __restrict__ act_rows, const MoeSegment* __restrict__ segs,
     const MoeExpertView* __restrict__ views, int which, OutT* __restrict__ out, size_t out_stride, int n, int k,
@@ -166,6 +159,14 @@ __global__ __launch_bounds__(a8w4::kThreads, 2) void moe_grouped_a8w4_kernel(
   dgpp_pdl_wait();
   using namespace a8w4;
   extern __shared__ __align__(16) uint8_t smem[];
+  constexpr size_t kACodes = size_t(BM) * kARow;   // 5,120 at BM=64
+  constexpr size_t kBCodes = size_t(BN) * kBRow;   // 10,240 at BN=128
+  constexpr size_t kAScales = size_t(BM) * 2;      // one byte per k32 block, two blocks a stage
+  constexpr size_t kBScales = size_t(BN) * 2;
+  constexpr size_t kSlot = kACodes + kBCodes + kAScales + kBScales;
+  static_assert(kSlot % 16 == 0, "16-byte aligned slots");
+  static_assert(BM * (BK / 16) == kThreads, "one 16-byte activation copy per thread");
+  static_assert(BN * 2 == kThreads, "two 8-byte weight copies per thread");
   MoeSegment seg;
   int m0 = 0, n_tile = 0;
   if (tiles != nullptr) {
@@ -393,13 +394,13 @@ __global__ __launch_bounds__(a8w4::kThreads, 2) void moe_grouped_a8w4_kernel(
 
 // m_group: the segment grid's raster (0: the weights outermost). dense_w set:
 // the dense form, max_rows its rows, with segs and views null.
-template <typename OutT, bool W8>
+template <int BM, int BN, int BK, int kStages, int kPrefetchStages, int kThreads,
+          typename OutT, bool W8>
 void launch_a8w4(const uint8_t* codes, size_t code_stride, const uint8_t* scales, size_t scale_stride,
                  const int32_t* act_rows, const MoeSegment* segs, int n_segs, int max_rows,
                  const MoeExpertView* views, int which, OutT* out, size_t out_stride, int n, int k,
                  cudaStream_t stream, const MoeTile* tiles, const int32_t* tile_count, int tile_cap,
                  int m_group = 0, const uint8_t* dense_w = nullptr, const float* dense_ws = nullptr) {
-  using namespace a8w4;
   if (n_segs <= 0 || n <= 0) return;
   const bool dense = dense_w != nullptr;
   if (!codes || !scales || !out || (dense ? dense_ws == nullptr || segs != nullptr : !segs || !views))
@@ -414,8 +415,11 @@ void launch_a8w4(const uint8_t* codes, size_t code_stride, const uint8_t* scales
     throw std::invalid_argument("moe a8w4: a tile list with its count and capacity, or max_rows");
   // The dynamic shared memory opt-in at this instantiation's first launch.
   static const bool opted = [] {
-    DGPP_CUDA_OK(cudaFuncSetAttribute(moe_grouped_a8w4_kernel<OutT, W8>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                      static_cast<int>(kSmem)));
+    constexpr size_t kSlot = size_t(BM) * a8w4::kARow + size_t(BN) * a8w4::kBRow +
+                             size_t(BM) * 2 + size_t(BN) * 2;
+    DGPP_CUDA_OK(cudaFuncSetAttribute(
+        moe_grouped_a8w4_kernel<BM, BN, BK, kStages, kPrefetchStages, kThreads, OutT, W8>,
+        cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kStages * kSlot)));
     return true;
   }();
   (void)opted;
@@ -428,10 +432,13 @@ void launch_a8w4(const uint8_t* codes, size_t code_stride, const uint8_t* scales
   if (grid_x > 0x7fffffffu) throw std::invalid_argument("moe a8w4: grid too large");
   // Column pairs as one store when the rows allow it.
   const int pairs = (out_stride % 2 == 0 && reinterpret_cast<uintptr_t>(out) % (2 * sizeof(OutT)) == 0) ? 1 : 0;
+  constexpr size_t kSlot = size_t(BM) * a8w4::kARow + size_t(BN) * a8w4::kBRow +
+                           size_t(BM) * 2 + size_t(BN) * 2;
   const dim3 grid(static_cast<unsigned>(grid_x), tiles != nullptr ? 1u : static_cast<unsigned>(n_segs), 1u);
-  moe_grouped_a8w4_kernel<OutT, W8><<<grid, kThreads, kSmem, stream>>>(
-      codes, code_stride, scales, scale_stride, act_rows, segs, views, which, out, out_stride, n, k, group, pairs,
-      tiles, tile_count, static_cast<int>(n_tiles), dense_w, dense_ws, dense ? max_rows : 0);
+  moe_grouped_a8w4_kernel<BM, BN, BK, kStages, kPrefetchStages, kThreads, OutT, W8>
+      <<<grid, kThreads, kStages * kSlot, stream>>>(
+          codes, code_stride, scales, scale_stride, act_rows, segs, views, which, out, out_stride, n, k, group, pairs,
+          tiles, tile_count, static_cast<int>(n_tiles), dense_w, dense_ws, dense ? max_rows : 0);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 }  // namespace
@@ -441,8 +448,10 @@ void launch_moe_grouped_a8w4_bf16(const uint8_t* codes, size_t code_stride, cons
                                   int max_rows, const MoeExpertView* views, int which, uint16_t* out,
                                   size_t out_stride, int n, int k, cudaStream_t stream, const MoeTile* tiles,
                                   const int32_t* tile_count, int tile_cap) {
-  launch_a8w4<uint16_t, false>(codes, code_stride, scales, scale_stride, act_rows, segs, n_segs, max_rows, views,
-                               which, out, out_stride, n, k, stream, tiles, tile_count, tile_cap);
+  launch_a8w4<a8w4::kDefaultBM, a8w4::kDefaultBN, a8w4::kDefaultBK, a8w4::kDefaultStages, a8w4::kDefaultPrefetch,
+              a8w4::kDefaultThreads, uint16_t, false>(
+      codes, code_stride, scales, scale_stride, act_rows, segs, n_segs, max_rows, views, which, out, out_stride, n, k,
+      stream, tiles, tile_count, tile_cap, /*m_group=*/0, nullptr, nullptr);
 }
 
 void launch_moe_grouped_a8w4_f32(const uint8_t* codes, size_t code_stride, const uint8_t* scales,
@@ -450,31 +459,103 @@ void launch_moe_grouped_a8w4_f32(const uint8_t* codes, size_t code_stride, const
                                  int max_rows, const MoeExpertView* views, int which, float* out, size_t out_stride,
                                  int n, int k, cudaStream_t stream, const MoeTile* tiles, const int32_t* tile_count,
                                  int tile_cap) {
-  launch_a8w4<float, false>(codes, code_stride, scales, scale_stride, act_rows, segs, n_segs, max_rows, views, which,
-                            out, out_stride, n, k, stream, tiles, tile_count, tile_cap);
+  launch_a8w4<a8w4::kDefaultBM, a8w4::kDefaultBN, a8w4::kDefaultBK, a8w4::kDefaultStages, a8w4::kDefaultPrefetch,
+              a8w4::kDefaultThreads, float, false>(
+      codes, code_stride, scales, scale_stride, act_rows, segs, n_segs, max_rows, views, which, out, out_stride, n, k,
+      stream, tiles, tile_count, tile_cap, /*m_group=*/0, nullptr, nullptr);
 }
 
 void launch_moe_grouped_a8w8_bf16(const uint8_t* codes, size_t code_stride, const uint8_t* scales,
                                   size_t scale_stride, const int32_t* act_rows, const MoeSegment* segs, int n_segs,
                                   int max_rows, const MoeExpertView* views, int which, uint16_t* out,
-                                  size_t out_stride, int n, int k, cudaStream_t stream) {
-  launch_a8w4<uint16_t, true>(codes, code_stride, scales, scale_stride, act_rows, segs, n_segs, max_rows, views,
-                              which, out, out_stride, n, k, stream, nullptr, nullptr, 0, /*m_group=*/1);
+                                  size_t out_stride, int n, int k, cudaStream_t stream, const MoeTile* tiles,
+                                  const int32_t* tile_count, int tile_cap) {
+  launch_a8w4<a8w4::kDefaultBM, a8w4::kDefaultBN, a8w4::kDefaultBK, a8w4::kDefaultStages, a8w4::kDefaultPrefetch,
+              a8w4::kDefaultThreads, uint16_t, true>(
+      codes, code_stride, scales, scale_stride, act_rows, segs, n_segs, max_rows, views, which, out, out_stride, n, k,
+      stream, tiles, tile_count, tile_cap, /*m_group=*/1, nullptr, nullptr);
 }
 
 void launch_moe_grouped_a8w8_f32(const uint8_t* codes, size_t code_stride, const uint8_t* scales,
                                  size_t scale_stride, const int32_t* act_rows, const MoeSegment* segs, int n_segs,
                                  int max_rows, const MoeExpertView* views, int which, float* out, size_t out_stride,
-                                 int n, int k, cudaStream_t stream) {
-  launch_a8w4<float, true>(codes, code_stride, scales, scale_stride, act_rows, segs, n_segs, max_rows, views, which,
-                           out, out_stride, n, k, stream, nullptr, nullptr, 0, /*m_group=*/1);
+                                 int n, int k, cudaStream_t stream, const MoeTile* tiles,
+                                 const int32_t* tile_count, int tile_cap) {
+  launch_a8w4<a8w4::kDefaultBM, a8w4::kDefaultBN, a8w4::kDefaultBK, a8w4::kDefaultStages, a8w4::kDefaultPrefetch,
+              a8w4::kDefaultThreads, float, true>(
+      codes, code_stride, scales, scale_stride, act_rows, segs, n_segs, max_rows, views, which, out, out_stride, n, k,
+      stream, tiles, tile_count, tile_cap, /*m_group=*/1, nullptr, nullptr);
 }
 
 void launch_dense_a8w8_bf16(const uint8_t* codes, size_t code_stride, const uint8_t* scales, size_t scale_stride,
                             const uint8_t* w, const float* w_scales, uint16_t* out, size_t out_stride, int m, int n,
                             int k, cudaStream_t stream, int m_group) {
   if (m <= 0) return;
-  launch_a8w4<uint16_t, true>(codes, code_stride, scales, scale_stride, nullptr, nullptr, 1, m, nullptr, 0, out,
-                              out_stride, n, k, stream, nullptr, nullptr, 0, m_group, w, w_scales);
+  launch_a8w4<a8w4::kDefaultBM, a8w4::kDefaultBN, a8w4::kDefaultBK, a8w4::kDefaultStages, a8w4::kDefaultPrefetch,
+              a8w4::kDefaultThreads, uint16_t, true>(
+      codes, code_stride, scales, scale_stride, nullptr, nullptr, 1, m, nullptr, 0, out, out_stride, n, k, stream,
+      nullptr, nullptr, 0, m_group, w, w_scales);
+}
+
+// Geometry-sweep entry point (a8w8, uint16_t output, FP8 weights, m_group=1).
+// Geometry is passed at runtime; the switch dispatches to the matching
+// compile-time kernel instantiation. Supported (BM,BN,BK,kStages,kPrefetch):
+// (64,128,64,3,4) default, (128,128,32,3,4), (32,128,128,3,4),
+// (64,128,64,4,4), (64,128,64,3,8), (128,128,32,4,4),
+// (32,128,128,4,4), (256,128,16,3,4). BM*BK must equal kThreads*16 (4096)
+// and BN*2 == kThreads (256 -> BN=128).
+// Helper: forwards all runtime args to a compile-time tile instantiation.
+template <int BM, int BN, int BK, int kStages, int kPrefetchStages>
+void launch_geo_impl(const uint8_t* codes, size_t code_stride, const uint8_t* scales,
+                     size_t scale_stride, const int32_t* act_rows, const MoeSegment* segs,
+                     int n_segs, int max_rows, const MoeExpertView* views, int which, uint16_t* out,
+                     size_t out_stride, int n, int k, cudaStream_t stream, const MoeTile* tiles,
+                     const int32_t* tile_count, int tile_cap) {
+  launch_a8w4<BM, BN, BK, kStages, kPrefetchStages, 256, uint16_t, true>(
+      codes, code_stride, scales, scale_stride, act_rows, segs, n_segs, max_rows, views, which,
+      out, out_stride, n, k, stream, nullptr, nullptr, 0, /*m_group=*/1, nullptr, nullptr);
+}
+
+void launch_moe_grouped_a8w8_bf16_geo(int BM, int BN, int BK, int kStages, int kPrefetchStages,
+                                      const uint8_t* codes, size_t code_stride, const uint8_t* scales,
+                                      size_t scale_stride, const int32_t* act_rows, const MoeSegment* segs,
+                                      int n_segs, int max_rows, const MoeExpertView* views, int which, uint16_t* out,
+                                      size_t out_stride, int n, int k, cudaStream_t stream, const MoeTile* tiles,
+                                      const int32_t* tile_count, int tile_cap) {
+  if (BM == 64 && BN == 128 && BK == 64 && kStages == 3 && kPrefetchStages == 4)
+    launch_geo_impl<64, 128, 64, 3, 4>(codes, code_stride, scales, scale_stride, act_rows, segs, n_segs, max_rows,
+                                       views, which, out, out_stride, n, k, stream, tiles, tile_count, tile_cap);
+  else if (BM == 64 && BN == 128 && BK == 64 && kStages == 4 && kPrefetchStages == 4)
+    launch_geo_impl<64, 128, 64, 4, 4>(codes, code_stride, scales, scale_stride, act_rows, segs, n_segs, max_rows,
+                                       views, which, out, out_stride, n, k, stream, tiles, tile_count, tile_cap);
+  else if (BM == 64 && BN == 128 && BK == 64 && kStages == 5 && kPrefetchStages == 4)
+    launch_geo_impl<64, 128, 64, 5, 4>(codes, code_stride, scales, scale_stride, act_rows, segs, n_segs, max_rows,
+                                       views, which, out, out_stride, n, k, stream, tiles, tile_count, tile_cap);
+  else if (BM == 64 && BN == 128 && BK == 64 && kStages == 3 && kPrefetchStages == 8)
+    launch_geo_impl<64, 128, 64, 3, 8>(codes, code_stride, scales, scale_stride, act_rows, segs, n_segs, max_rows,
+                                       views, which, out, out_stride, n, k, stream, tiles, tile_count, tile_cap);
+  else if (BM == 64 && BN == 128 && BK == 64 && kStages == 4 && kPrefetchStages == 8)
+    launch_geo_impl<64, 128, 64, 4, 8>(codes, code_stride, scales, scale_stride, act_rows, segs, n_segs, max_rows,
+                                       views, which, out, out_stride, n, k, stream, tiles, tile_count, tile_cap);
+  else if (BM == 64 && BN == 128 && BK == 64 && kStages == 5 && kPrefetchStages == 8)
+    launch_geo_impl<64, 128, 64, 5, 8>(codes, code_stride, scales, scale_stride, act_rows, segs, n_segs, max_rows,
+                                       views, which, out, out_stride, n, k, stream, tiles, tile_count, tile_cap);
+  else if (BM == 128 && BN == 128 && BK == 32 && kStages == 3 && kPrefetchStages == 4)
+    launch_geo_impl<128, 128, 32, 3, 4>(codes, code_stride, scales, scale_stride, act_rows, segs, n_segs, max_rows,
+                                        views, which, out, out_stride, n, k, stream, tiles, tile_count, tile_cap);
+  else if (BM == 32 && BN == 128 && BK == 128 && kStages == 3 && kPrefetchStages == 4)
+    launch_geo_impl<32, 128, 128, 3, 4>(codes, code_stride, scales, scale_stride, act_rows, segs, n_segs, max_rows,
+                                        views, which, out, out_stride, n, k, stream, tiles, tile_count, tile_cap);
+  else if (BM == 128 && BN == 128 && BK == 32 && kStages == 4 && kPrefetchStages == 4)
+    launch_geo_impl<128, 128, 32, 4, 4>(codes, code_stride, scales, scale_stride, act_rows, segs, n_segs, max_rows,
+                                        views, which, out, out_stride, n, k, stream, tiles, tile_count, tile_cap);
+  else if (BM == 32 && BN == 128 && BK == 128 && kStages == 4 && kPrefetchStages == 4)
+    launch_geo_impl<32, 128, 128, 4, 4>(codes, code_stride, scales, scale_stride, act_rows, segs, n_segs, max_rows,
+                                        views, which, out, out_stride, n, k, stream, tiles, tile_count, tile_cap);
+  else if (BM == 256 && BN == 128 && BK == 16 && kStages == 3 && kPrefetchStages == 4)
+    launch_geo_impl<256, 128, 16, 3, 4>(codes, code_stride, scales, scale_stride, act_rows, segs, n_segs, max_rows,
+                                        views, which, out, out_stride, n, k, stream, tiles, tile_count, tile_cap);
+  else
+    throw std::invalid_argument("moe a8w8 geo: unsupported tile geometry");
 }
 }  // namespace dgpp

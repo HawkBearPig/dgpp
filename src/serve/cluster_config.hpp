@@ -170,6 +170,18 @@ struct ClusterConfig {
     //     checkpoint's 128 x 128 weight scales, fp32 promotion per group —
     //     the reference stack's cutlass blockwise GEMM) instead of the
     //     dequantized bf16 GEMM. Requires engine.dense_weights = fp8.
+    //   prefill_fp8_experts (2026-12-08, the Qwen4 family): the routed
+    //     experts' block-FP8 triples re-encoded at load so every 128 x 128
+    //     block's scale is a power of two (loaders/fp8_ue8m0.hpp — the
+    //     reference stack's DeepGEMM E8M0 recipe on this platform), and the
+    //     prefill's routed multiplies run on the block-scaled tensor cores
+    //     (kernels/moe_a8w4's a8w8 instruction) against per-32 E8M0
+    //     activation codes instead of decoding the weights to BF16. NOT
+    //     bitwise: the weights' scales lose their mantissas and the
+    //     activations quantize, the reference's own perturbations; the
+    //     decode GEMV reads the re-encoded weights through the same core.
+    //     A no-op for a release whose routed experts are not the plain
+    //     block-FP8 triples.
     //   prefill_fp8_per_tensor: the Qwen3.8-27B prefill recipe — every FP8
     //     projection's prefill GEMM (rows above the decode GEMV band, and
     //     every resumed chunk) on cuBLASLt's per-tensor-scale e4m3 kernels
@@ -201,6 +213,7 @@ struct ClusterConfig {
     bool prefill_bf16_partials = false;
     bool prefill_fold_scales = false;
     bool prefill_fp8_gemm = false;
+    bool prefill_fp8_experts = false;
     bool prefill_fp8_per_tensor = false;
     std::string prefill_activations = "bf16";
     // MiniMax and Inkling 2: the activation recipe on every target row,

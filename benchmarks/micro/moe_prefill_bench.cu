@@ -1,6 +1,7 @@
 // Matched FP8 prefill launches at sparse expert occupancy. The row-count
 // bound is the prompt length, as in serving; no CPU maximum is supplied.
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <functional>
@@ -15,6 +16,7 @@
 
 #include "common/cuda_check.hpp"
 #include "common/dtypes.hpp"
+#include "kernels/moe_a8w4.hpp"
 #include "kernels/moe_launch.hpp"
 #include "moe_prefill_variants.hpp"
 
@@ -115,17 +117,78 @@ void projection(const char* label, int n, int k, int rs, int cs, int tokens,
     std::fflush(stdout);
   }
 }
+
+// The a8w8 routed-expert product at serving shapes: E4M3 activations with
+// E8M0 scales (launch_act_quant_fp8_block's layout) against E4M3 weights
+// with power-of-two F32 scales on the 32 x 32 grid the loader re-encodes to.
+void a8w8_projection(const char* label, int n, int k, int tokens, const std::vector<MoeSegment>& segs,
+                     const std::vector<int32_t>& rows, int iters, std::mt19937& rng) {
+  const int experts = static_cast<int>(segs.size());
+  const size_t weight_count = static_cast<size_t>(n) * k;
+  const size_t scale_count = static_cast<size_t>((n + 31) / 32) * ((k + 31) / 32);
+  std::vector<uint8_t> codes(weight_count * experts);
+  std::vector<float> factors(scale_count * experts);
+  for (auto& v : codes) v = static_cast<uint8_t>(rng() % 120);  // finite e4m3
+  for (auto& v : factors) v = std::ldexp(1.0f, static_cast<int>(rng() % 8) - 6);
+  Buffer<uint8_t> weights(codes.size()); weights.upload(codes);
+  Buffer<float> scales(factors.size()); scales.upload(factors);
+  std::vector<MoeExpertView> views(static_cast<size_t>(experts) * 3);
+  for (int e = 0; e < experts; ++e) {
+    for (int which = 0; which < 3; ++which) {
+      MoeExpertView& v = views[e * 3 + which];
+      v.payload = weights.p + e * weight_count;
+      v.scales = scales.p + e * scale_count;
+      v.scale_shift_rows = 5;
+      v.scale_shift_cols = 5;
+    }
+  }
+  Buffer<MoeExpertView> device_views(views.size()); device_views.upload(views);
+  Buffer<MoeSegment> device_segs(segs.size()); device_segs.upload(segs);
+  Buffer<int32_t> device_rows(rows.size()); device_rows.upload(rows);
+  const size_t a_codes = static_cast<size_t>(tokens) * k, a_scales = static_cast<size_t>(tokens) * (k / 32);
+  std::vector<uint8_t> act_codes(a_codes), act_scales(a_scales);
+  for (auto& v : act_codes) v = static_cast<uint8_t>(rng() % 120);
+  for (auto& v : act_scales) v = static_cast<uint8_t>(120 + (rng() % 6));  // e8m0 exponents
+  Buffer<uint8_t> act(act_codes.size()); act.upload(act_codes);
+  Buffer<uint8_t> asc(act_scales.size()); asc.upload(act_scales);
+  Buffer<uint16_t> out(rows.size() * n);
+  int max_rows = 0;
+  double flops = 0;
+  for (const auto& s : segs) {
+    max_rows = std::max(max_rows, s.rows);
+    flops += 2.0 * s.rows * n * k;
+  }
+  // Sweep tile geometries. Each is a separate compile-time kernel instantiation.
+  // BM=64, BN=128, BK=64 are fixed by the stage copy/scale logic (64-byte stage,
+  // two k32 blocks per stage); only kStages and kPrefetchStages vary.
+  struct Geo { int bm, bn, bk, st, pf; };
+  const Geo geos[] = {{64, 128, 64, 3, 4}, {64, 128, 64, 4, 4}, {64, 128, 64, 5, 4},
+                      {64, 128, 64, 3, 8}, {64, 128, 64, 4, 8}, {64, 128, 64, 5, 8}};
+  std::printf("%s a8w8 n=%d k=%d segments=%d rows=%zu max_rows=%d\n", label, n, k, experts, rows.size(),
+              max_rows);
+  for (const Geo& g : geos) {
+    const double ms = milliseconds(iters, [&] {
+      launch_moe_grouped_a8w8_bf16_geo(g.bm, g.bn, g.bk, g.st, g.pf,
+                                       act.p, k, asc.p, k / 32, device_rows.p, device_segs.p, experts, max_rows,
+                                       device_views.p, 0, out.p, n, n, k, nullptr, nullptr, nullptr, 0);
+    });
+    std::printf("  geo BM=%d BN=%d BK=%d stages=%d prefetch=%d  ms=%.4f  tflops=%.2f\n", g.bm, g.bn, g.bk, g.st,
+                g.pf, ms, flops / (ms * 1e-3) / 1e12);
+    std::fflush(stdout);
+  }
+}
 }  // namespace
 
 int main(int argc, char** argv) try {
   int tokens = 256, experts = 512, top_k = 10, hidden = 2560, inter = 320, scale_block = 64, iters = 20;
-  std::string distribution = "uniform", variant_name = "compact";
+  std::string distribution = "uniform", variant_name = "compact", weights = "fp4";
   std::string segments_file;
   for (int i = 1; i < argc; i += 2) {
     if (i + 1 == argc) throw std::invalid_argument("missing option value");
     const std::string key = argv[i], value = argv[i + 1];
     if (key == "--distribution") distribution = value;
     else if (key == "--variant") variant_name = value;
+    else if (key == "--weights") weights = value;
     else if (key == "--segments-file") segments_file = value;
     else if (key == "--tokens") tokens = std::stoi(value);
     else if (key == "--experts") experts = std::stoi(value);
@@ -189,6 +252,12 @@ int main(int argc, char** argv) try {
               scale_block, distribution.c_str(), nonempty, maximum, tokens);
   projection<uint16_t>("gate", inter, hidden, shift, 7, tokens, segs, rows, true, iters, variant, rng);
   projection<float>("down", hidden, inter, 7, shift, tokens, segs, rows, false, iters, variant, rng);
+  if (weights == "fp8") {
+    // The Qwen4 routed chain: gate and up are one [2*inter, hidden] product,
+    // down is [hidden, inter]; both against the re-encoded E4M3 weights.
+    a8w8_projection("gate_up", 2 * inter, hidden, tokens, segs, rows, iters, rng);
+    a8w8_projection("down", hidden, inter, tokens, segs, rows, iters, rng);
+  }
 } catch (const std::exception& error) {
   std::fprintf(stderr, "moe_prefill_bench: %s\n", error.what());
   return 1;

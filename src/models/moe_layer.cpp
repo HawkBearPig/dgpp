@@ -1087,6 +1087,39 @@ bool MoeLayer::shared_a8w8_ok(int inter) {
   return a8w8_pow2_;
 }
 
+// The routed experts' block-scaled form (engine.prefill_fp8_experts): the
+// loader's UE8M0 re-encode (loaders/fp8_ue8m0.hpp) puts every triple on the
+// 32 x 32 power-of-two F32 grid kernels/moe_a8w4's W8 instruction reads.
+// Checked once per layer instance on the first expert's three matrices (the
+// grids are small; the scan is the dsv41 shared expert's guard's twin).
+bool MoeLayer::routed_a8w8_form() {
+  if (routed_a8w8_checked_) return routed_a8w8_pow2_;
+  routed_a8w8_checked_ = true;
+  routed_a8w8_pow2_ = false;
+  if (w_.experts == nullptr || w_.nvfp4() || w_.mixed() || w_.packq() || w_.exl3()) return false;
+  for (int i = 0; i < 3; ++i) {
+    const QuantMatrix& m = w_.experts[i];
+    if (m.payload == nullptr || m.scales == nullptr || m.scales_e8m0 != nullptr ||
+        m.scale_block_rows != 32 || m.scale_block_cols != 32 ||
+        reinterpret_cast<uintptr_t>(m.payload) % 16 != 0)
+      return false;
+  }
+  routed_a8w8_pow2_ = true;
+  for (int i = 0; i < 3; ++i) {
+    const QuantMatrix& m = w_.experts[i];
+    const size_t n = static_cast<size_t>((m.rows + 31) / 32) * static_cast<size_t>((m.cols + 31) / 32);
+    std::vector<uint32_t> bits(n);
+    DGPP_CUDA_OK(cudaMemcpy(bits.data(), m.scales, n * sizeof(float), cudaMemcpyDefault));
+    for (uint32_t b : bits) {
+      const uint32_t e = (b >> 23) & 0xFFu;
+      if ((b >> 31) != 0 || (b & 0x7FFFFFu) != 0 || e == 0 || e == 255) routed_a8w8_pow2_ = false;
+    }
+  }
+  if (!routed_a8w8_pow2_)
+    DGPP_LOG_INFO("moe: the routed experts' FP8 scales are not the power-of-two 32x32 grid; they keep the default chain");
+  return routed_a8w8_pow2_;
+}
+
 void MoeLayer::ensure_w4a4(size_t rows, int k) {
   if (rows <= q_rows_cap_ && static_cast<size_t>(k) <= q_k_cap_) return;
   const size_t r = std::max(rows, q_rows_cap_), kk = std::max(static_cast<size_t>(k), q_k_cap_);
@@ -1202,6 +1235,18 @@ void MoeLayer::grouped_expert_chain(MoeExpertKernel kernel,
   // The dequantized copy of the token rows then has no reader but the
   // chain dump below.
   const bool a8_rows_copy = a8w4 && (!a8w8 || std::getenv("DGPP_MOE_CHAIN_DUMP") != nullptr);
+  const bool w4a4 = fp4 && !packq && !w_.weight_only_fp4 && fp4_group == kFp4Group &&
+                    kernel == MoeExpertKernel::kMma && moe_w4a4_eligible(H, I_r, rows_total);
+  // The routed experts' own block-scaled prefill chain (engine.prefill_fp8_experts;
+  // NOT bitwise the default chain): the loader re-encoded the block-FP8 triples
+  // to power-of-two 32x32 scales (loaders/fp8_ue8m0.hpp), the token rows
+  // quantize to E4M3 codes with one E8M0 scale per 32 (kernels/act_quant), and
+  // the three projections run on launch_moe_grouped_a8w8_* — the instruction
+  // the reference stack's DeepGEMM sm120 backend emits on this platform. The
+  // shared segment (when a chain has one) keeps its kernel over the BF16 rows.
+  const bool a8r8 = !act_qdq_ && !fp4 && !packq && !exl3 && kernel == MoeExpertKernel::kMma &&
+                    w_.experts != nullptr && routed_a8w8_form() &&
+                    moe_grouped_a8w4_supported(H) && moe_grouped_a8w4_supported(I_r);
   if (act_qdq_) {
     // The release's linear() quantizes the input of its fp4 and fp8
     // projections alike: one quantize-dequantized copy of the token rows
@@ -1231,6 +1276,24 @@ void MoeLayer::grouped_expert_chain(MoeExpertKernel kernel,
     hidden = (a8w4 && !a8_rows_copy) ? nullptr : d_hidden_qdq_;
     routed_hidden = hidden;
   }
+  if (a8r8) {
+    // The token rows' codes for the routed gate / up (the gather folded into
+    // the kernel's row map, as the recipe's) and the tile list the launches
+    // take (64-row tiles: the grid is the real tiles alone).
+    static const bool logged = [] {
+      DGPP_LOG_INFO("moe: routed FP8 experts on the block-scaled tensor cores (engine.prefill_fp8_experts: "
+                    "UE8M0 re-encoded weights, E4M3 activations per 32; not bitwise the BF16-decode chain)");
+      return true;
+    }();
+    (void)logged;
+    ensure_a8w4(I_r);
+    launch_act_quant_fp8_block(hidden, static_cast<size_t>(H), d_a8_hidden_codes_, static_cast<size_t>(H),
+                               d_a8_hidden_scales_, act_fp8_block_scale_stride(H), tokens, H, stream);
+    const size_t a8_rows = shared_seg ? rows_total - static_cast<size_t>(tokens) : rows_total;
+    a8_tile_cap = moe_tile_list_capacity(n_segs, static_cast<int>(a8_rows), kMoeA8w4TileRows);
+    if (a8_tile_cap > a8_tiles_cap_) throw std::logic_error("MoeLayer: the a8w8 tile list outgrew its buffer");
+    launch_moe_tile_list(segs, n_segs, kMoeA8w4TileRows, d_a8_tiles_, d_a8_tile_count_, stream);
+  }
   if (a8 && kernel == MoeExpertKernel::kMma && !hidden_codes_ready_)
     // The Mixed346 tile kernel reads the token rows' int8 codes through
     // the row map (and the plain rows for an existing expert's tiles) —
@@ -1239,8 +1302,6 @@ void MoeLayer::grouped_expert_chain(MoeExpertKernel kernel,
                                       d_hidden_qs_, static_cast<size_t>(H / 128), tokens, H, 0, stream);
   hidden_codes_ready_ = false;
   const size_t I_max = static_cast<size_t>(std::max(I_r, I_s));
-  const bool w4a4 = fp4 && !packq && !w_.weight_only_fp4 && fp4_group == kFp4Group &&
-                    kernel == MoeExpertKernel::kMma && moe_w4a4_eligible(H, I_r, rows_total);
   // The W4A4 chain's down rows in bf16 (half the write and the ordered
   // accumulation's read; SGLang's CUTLASS MoE keeps a bf16 intermediate too)
   // unless DGPP_MOE_W4A4_F32_DOWN=1; only without a shared segment, whose
@@ -1263,7 +1324,12 @@ void MoeLayer::grouped_expert_chain(MoeExpertKernel kernel,
   // partials, rounded the same way. Half the 2 GB a 16,384-token pass
   // writes and reads back per layer; not bitwise the fp32 rows' chain.
   const bool a8w4_bf16_down = a8w4 && g_prefill_bf16_partials && !shared_fp4;
-  down_bf16_ = ((w4a4 || packq_mma_bf16_down) && shared_seg == nullptr && !f32_down) || a8w4_bf16_down;
+  // The routed experts' own block-scaled chain under the same key: the down
+  // rows in bf16, half the write and the ordered accumulation's read — only
+  // without a shared segment, whose rows would share the buffer in fp32.
+  const bool a8r8_bf16_down = a8r8 && g_prefill_bf16_partials && shared_seg == nullptr;
+  down_bf16_ = ((w4a4 || packq_mma_bf16_down) && shared_seg == nullptr && !f32_down) || a8w4_bf16_down ||
+               a8r8_bf16_down;
   if (act_qdq_ && w4a4)
     throw std::logic_error("MoeLayer: the fp8 block activation recipe does not take the NVFP4 activation chain");
   if (w4a4) {
@@ -1367,6 +1433,10 @@ void MoeLayer::grouped_expert_chain(MoeExpertKernel kernel,
       launch_moe_grouped_a8w4_bf16(d_a8_hidden_codes_, static_cast<size_t>(H), d_a8_hidden_scales_,
                                    act_fp8_block_scale_stride(H), d_rows_, sg, ns, mr, d_views_prefill_, which, out,
                                    I_max, n, H, stream, d_a8_tiles_, d_a8_tile_count_, a8_tile_cap);
+    else if (a8r8 && routed_arg)
+      launch_moe_grouped_a8w8_bf16(d_a8_hidden_codes_, static_cast<size_t>(H), d_a8_hidden_scales_,
+                                   act_fp8_block_scale_stride(H), d_rows_, sg, ns, mr, d_views_prefill_, which, out,
+                                   I_max, n, H, stream, d_a8_tiles_, d_a8_tile_count_, a8_tile_cap);
     else if (a8w8 && !routed_arg)
       launch_moe_grouped_a8w8_bf16(d_a8_hidden_codes_, static_cast<size_t>(H), d_a8_hidden_scales_,
                                    act_fp8_block_scale_stride(H), d_rows_, sg, ns, mr, d_views_prefill_, which, out,
@@ -1441,6 +1511,16 @@ void MoeLayer::grouped_expert_chain(MoeExpertKernel kernel,
     else if (a8w8 && !routed_arg)
       launch_moe_grouped_a8w8_f32(d_a8_act_codes_, a8_act_stride_, d_a8_act_scales_, act_fp8_block_scale_stride(k),
                                   nullptr, sg, ns, mr, d_views_prefill_, 2, d_down_, H, H, k, stream);
+    else if (a8r8 && routed_arg && down_bf16_)
+      launch_moe_grouped_a8w8_bf16(d_a8_act_codes_, a8_act_stride_, d_a8_act_scales_, act_fp8_block_scale_stride(k),
+                                   nullptr, sg, ns, mr, d_views_prefill_, 2, reinterpret_cast<uint16_t*>(d_down_), H,
+                                   H, k, stream, d_a8_tiles_, d_a8_tile_count_, a8_tile_cap);
+    else if (a8r8 && routed_arg)
+      // The routed rows' own codes (the SwiGLU rows in grouped order, no row
+      // map): the down multiply on the same instruction as gate / up.
+      launch_moe_grouped_a8w8_f32(d_a8_act_codes_, a8_act_stride_, d_a8_act_scales_, act_fp8_block_scale_stride(k),
+                                  nullptr, sg, ns, mr, d_views_prefill_, 2, d_down_, H, H, k, stream, d_a8_tiles_,
+                                  d_a8_tile_count_, a8_tile_cap);
     else if (a8w4_bf16_down && mma && !fp4_w)
       // The shared expert's rows behind the routed ones, bf16 like them.
       launch_moe_grouped_mma_bf16(d_act_, I_max, sg, ns, mr, split, d_views_prefill_, 2,
@@ -1518,6 +1598,14 @@ void MoeLayer::grouped_expert_chain(MoeExpertKernel kernel,
     launch_moe_swiglu_clamp(d_gate_, d_up_, d_act_,
                             static_cast<int64_t>(rows_total) * I_max,
                             cfg_.swiglu_limit, stream);
+    if (a8r8) {
+      // The routed rows as the down multiply's codes (the SwiGLU rows in
+      // grouped order); the shared rows past them, when a chain has one,
+      // keep their BF16 rows for their kernel.
+      const size_t a8_rows = shared_seg ? rows_total - static_cast<size_t>(tokens) : rows_total;
+      launch_act_quant_fp8_block(d_act_, I_max, d_a8_act_codes_, a8_act_stride_, d_a8_act_scales_,
+                                 act_fp8_block_scale_stride(I_r), static_cast<int>(a8_rows), I_r, stream);
+    }
     // The routed rows [0, tokens * top_k) of the SwiGLU output rotated in
     // place for the down projection; the shared rows past them stay. The
     // Mixed346 layer quantizes them into the code / scale copies instead

@@ -169,7 +169,8 @@ pre-flight check adds, and the YaRN knob itself moves nothing
 
 It does not run in CI, does not install anything, and does not bring the world up
 or down — read the boot log for the two YaRN lines (`serve: request context
-limit …`, and the refusal if the family is not `qwen4_exp`) yourself. It does not
+limit …`, and the refusal if the family is not the Qwen4 stack
+(`qwen4_exp` / `qwen4_moe`)) yourself. It does not
 test a checkpoint that already declares YaRN in its own `rope_parameters`; that
 shape is rejected at load today
 ([qwen38_flash_next_plan.md](qwen38_flash_next_plan.md) §1.9.1). It does not

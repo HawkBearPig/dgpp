@@ -557,7 +557,7 @@ def audit(root: Path, world: int, bandwidth_gbps: float) -> tuple[dict, str]:
     snapshot = resolve_snapshot(root)
     config = json.loads((snapshot / "config.json").read_text(encoding="utf-8"))
     arch = (config.get("architectures") or [""])[0]
-    if arch.startswith("Qwen4Exp"):
+    if arch.startswith("Qwen4Exp") or arch.startswith("Qwen4Moe"):
         return audit_qwen(root, snapshot, config, world, bandwidth_gbps)
     if arch.startswith("GlmMoeDsa"):
         return audit_glm53(root, snapshot, config, world, bandwidth_gbps)
@@ -978,15 +978,18 @@ def audit_qwen(root: Path, snapshot: Path, config: dict, world: int,
         if tensor_class == "other":
             unmatched.append((name, dtype, shape))
 
-    # FP8 contract: every E4M3 expert matrix carries a BF16 weight_scale_inv on
+    # FP8 contract: every E4M3 expert matrix carries a weight_scale_inv on
     # the ceil(dim/128) grid (the release's block 128x128); the n-gram shards
     # share one BF16 per-tensor weight_scale and are the only other E4M3.
+    # The block scale is BF16 on Qwen3.8-Flash-Next and F32 on
+    # Qwen4-35B-A3B; the engine widens either onto its F32 grid.
     fp8_weights = [
         (name, shape)
         for name, (_filename, dtype, shape) in tensors.items()
         if dtype == "F8_E4M3" and name.endswith(".weight")
     ]
     invalid_scales: list[str] = []
+    scale_dtypes: set[str] = set()
     table_shards: list[tuple[str, tuple[int, ...]]] = []
     for name, shape in fp8_weights:
         if ".ngram_embedding.shard_" in name:
@@ -998,11 +1001,13 @@ def audit_qwen(root: Path, snapshot: Path, config: dict, world: int,
             continue
         _scale_file, scale_dtype, scale_shape = scale
         expected_shape = tuple(math.ceil(dimension / 128) for dimension in shape)
-        if scale_dtype != "BF16" or scale_shape != expected_shape:
+        if scale_dtype not in ("BF16", "F32") or scale_shape != expected_shape:
             invalid_scales.append(name)
+        else:
+            scale_dtypes.add(scale_dtype)
     if invalid_scales:
         raise ValueError(
-            f"{len(invalid_scales)} FP8 weights have missing/invalid 128x128 BF16 "
+            f"{len(invalid_scales)} FP8 weights have missing/invalid 128x128 BF16/F32 "
             f"scales; first={invalid_scales[0]}"
         )
     table_rows = sum(shape[0] for _name, shape in table_shards)
@@ -1109,7 +1114,7 @@ def audit_qwen(root: Path, snapshot: Path, config: dict, world: int,
     resident = {w: resident_rank(w) for w in worlds}
 
     summary = {
-        "arch": "qwen4_exp",
+        "arch": "qwen4_moe" if str(config.get("architectures", [""])[0]).startswith("Qwen4Moe") else "qwen4_exp",
         "model": model_label(root, snapshot),
         "files": len(files),
         "tensors": len(tensors),
@@ -1133,8 +1138,10 @@ def audit_qwen(root: Path, snapshot: Path, config: dict, world: int,
     def ms(nbytes: float) -> float:
         return nbytes / (bandwidth_gbps * 1e9) * 1000
 
+    title = ("# Qwen4-35B-A3B Checkpoint Budget Report" if summary["arch"] == "qwen4_moe"
+             else "# Qwen3.8-Flash-Next Checkpoint Budget Report")
     lines = [
-        "# Qwen3.8-Flash-Next Checkpoint Budget Report",
+        title,
         "",
         f"- Model revision: `{summary['model']}`",
         f"- Files: {len(files)} shards; tensors: {len(tensors):,}",
@@ -1232,8 +1239,8 @@ def audit_qwen(root: Path, snapshot: Path, config: dict, world: int,
         "",
         f"- Unmatched tensors: **{len(unmatched)}**.",
         f"- FP8 scale contract: **{summary['fp8_scaled_weights']:,}** E4M3 matrices carry a "
-        "BF16 `weight_scale_inv` on the exact 128×128 grid; the n-gram shards carry the "
-        "per-tensor scale.",
+        f"{'/'.join(sorted(scale_dtypes)) or 'BF16/F32'} `weight_scale_inv` on the exact 128×128 "
+        "grid; the n-gram shards carry the per-tensor scale.",
         f"- Routed layers with all {experts} equal-size experts: {routed_layers}.",
     ])
     if unmatched:
@@ -2078,6 +2085,8 @@ def main(argv: list[str] | None = None) -> int:
         arch = summary.get("arch")
         if arch == "qwen4_exp":
             inventory_name, report_name = "qwen38_checkpoint_inventory.json", "qwen38_checkpoint_budget.md"
+        elif arch == "qwen4_moe":
+            inventory_name, report_name = "qwen4_35b_a3b_checkpoint_inventory.json", "checkpoint_budget_qwen4_35b_a3b.md"
         elif arch == "glm_moe_dsa":
             inventory_name, report_name = "glm53_checkpoint_inventory.json", "checkpoint_budget_glm53.md"
         elif arch == "deepseek_v41":

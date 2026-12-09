@@ -1249,8 +1249,10 @@ longer and decode at 32K–512K of context 3–8 % slower per pass. The keys'
 documentation is in [configuration](configuration.md#deepseek-v41-index-budget).
 
 **The opt-in prefill levers** (`engine.prefill_bf16_partials`,
-`engine.prefill_fold_scales`, `engine.prefill_fp8_gemm`; `--prefill-bf16-partials`,
-`--prefill-fold-scales`, `--prefill-fp8-gemm`; each default off) trade the
+`engine.prefill_fold_scales`, `engine.prefill_fp8_gemm`,
+`engine.prefill_fp8_experts`; `--prefill-bf16-partials`,
+`--prefill-fold-scales`, `--prefill-fp8-gemm`, `--prefill-fp8-experts`;
+each default off) trade the
 prefill's exact arithmetic for speed within the quantized model's tolerance
 — none is bitwise the default chain, so a deployment that turns one on can
 serve transcripts that differ from the default's; the benchmarks list a
@@ -1271,7 +1273,12 @@ setting (the config digest carries them). Measured on the AutoRound hybrid
 cold prefill, the fp8 GEMM 0 to −3 %, the fold no gain (+3 % at 32K); the
 first two together −3 to −6 % with HumanEval / GSM8K / extraction inside the
 default chain's band, which is why the AutoRound template turns those two
-on and no template turns on the fold.
+on and no template turns on the fold. `prefill_fp8_experts` is the Qwen4
+family's routed-expert lever (refused by name on the other families): it
+re-encodes the block-FP8 triples at load to power-of-two E8M0 scales and
+runs the prefill's routed multiplies on the block-scaled tensor cores
+(docs/qwen4_35b_a3b_perf_plan.md; the w1 template turns it on with
+`prefill_bf16_partials`).
 
 **The expert GEMM's form and companions** (`engine.expert_gemm`,
 `engine.expert_gemm_prefetch`, `engine.expert_tile_list`,

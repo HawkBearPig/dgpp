@@ -48,6 +48,25 @@ project procedures and design guidance live in `docs/`.
   the 3.08 bpw template has 1.3 GiB available while it serves, where it
   had 0.4. The engine logs any graph it records after the warm-up and
   counts them when it stops.
+- **Qwen4-35B-A3B on the engine.** The `qwen4_moe` family
+  (`Qwen4MoeForConditionalGeneration`) serves
+  [`Qwen/Qwen4-35B-A3B-FP8`](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8)
+  — the 40-layer hybrid (30 Gated-DeltaNet + 10 full-attention layers),
+  256 routed experts top-8 plus a 512-wide shared expert, PLE gathered from
+  the checkpoint's n-gram table — on one or two Sparks
+  (`engine.prefill_fp8_experts` re-encodes the routed experts' block-FP8
+  triples at load to the reference's power-of-two E8M0 scales and runs the
+  prefill's routed multiplies on the block-scaled tensor cores; lossy for
+  the prefill only, off by default). The DFlash2 drafter now supports
+  causal layers (`is_causal` / `dflash_config.causal`): the block's rows
+  read one another as a decoder's sequence, so
+  `incoai/Qwen4-35B-A3B-DFlash2` drafts behind this target
+  (`--dflash-model … --draft-head screen --mtp-schedule`); the kernels and
+  the decode-attention runs fast path already served DSpark. The published
+  row set (revision `67c0e74b`): cold prefill 0.33 ms/tok at 8K/32K,
+  decode 63.8–202 wall tok/s by class at C1–C8, HumanEval 94.5 %,
+  GSM8K 98.0 %, extraction 100/100
+  ([docs/qwen4_35b_a3b_perf_plan.md](docs/qwen4_35b_a3b_perf_plan.md)).
 
 ## v0.3.6 — 2026-12-09
 

@@ -1,0 +1,42 @@
+{
+  "model": "Qwen/Qwen4-35B-A3B-FP8",
+  "world_size": 1,
+  "release": "",
+  "engine": {
+    "max_concurrency": 8,
+    "kv_capacity": 1048576,
+    "kv_dtype": "fp8",
+    "bf16_weights": "bf12+bf16",
+    "ngram_table": "mmap",
+    "default_max_tokens": 32768,
+    "queue_limit": 8,
+    "max_connections": 64,
+    "decode_graph": true,
+    "mtp": true,
+    "mtp_depth": 2,
+    "l2_prefetch": false,
+    "dense_weights": "fp8",
+    "prefill_fp8_gemm": true,
+    "prefill_fp8_experts": true,
+    "prefill_bf16_partials": true,
+    "prefill_attention": "fp8",
+    "prefill_dense": "tile",
+    "model_alias": "Qwen4-35B-A3B",
+    "draft_head": "screen",
+    "fp8_head": "mma",
+    "prefix_cache_gib": 6,
+    "admission": "full",
+    "admission_window": 256,
+    "admission_gather_ms": 10,
+    "prefill_idle_budget_tokens": 4096,
+    "sampling_candidates": 128,
+    "stats_interval_s": 10
+  },
+  "paths": {
+    "resident_cache": ""
+  },
+  "http": {
+    "bind_host": "0.0.0.0",
+    "port": 8000
+  }
+}

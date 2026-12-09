@@ -97,6 +97,18 @@ DGPP_TEST(dflash2_config_parses_the_release) {
   require(c.num_hidden_layers == 5 && c.kv_row() == 8 * 128 && c.q_row() == 32 * 128, "widths");
   require(c.sliding_window == 2048, "window");
   require(c.rope_theta == 1e7, "theta");
+  require(!c.block_causal, "the release drafter is bidirectional");
+}
+
+// A causal drafter (incoai/Qwen4-35B-A3B-DFlash2): the block's rows read one
+// another as a decoder's sequence. The flag parses and the pair passes.
+DGPP_TEST(dflash2_config_reads_the_causal_flag) {
+  const auto c = parse(patched("\"is_causal\": false", "\"is_causal\": true"));
+  require(c.block_causal, "is_causal true sets the causal block");
+  c.validate_against(target_like());  // must not throw
+  const auto d = parse(patched("\"selector_top_k\": 16",
+                               "\"selector_top_k\": 16, \"causal\": true"));
+  require(d.block_causal, "dflash_config.causal sets the causal block");
 }
 
 DGPP_TEST(dflash2_config_refuses_the_wrong_checkpoints) {
@@ -108,8 +120,8 @@ DGPP_TEST(dflash2_config_refuses_the_wrong_checkpoints) {
                            "\"architectures\": [\"LlamaForCausalLM\"]"))
                .empty(),
           "a foreign architecture must be refused");
-  require(!refusal(patched("\"is_causal\": false", "\"is_causal\": true")).empty(),
-          "causal layers must be refused");
+  require(!refusal(patched("\"is_causal\": false", "\"is_causal\": \"yes\"")).empty(),
+          "a non-boolean is_causal must be refused");
   require(!refusal(patched("\"model_type\": \"qwen3\"", "\"model_type\": \"llama\"")).empty(),
           "a non-qwen3 backbone must be refused");
   require(!refusal(patched("\"conv_kernel_size\": 2", "\"conv_kernel_size\": 4")).empty(),
