@@ -3,7 +3,7 @@
 The history by milestone. `PLAN.md` has the milestones' exit gates;
 project procedures and design guidance live in `docs/`.
 
-## Unreleased
+## v0.3.6 — 2026-12-09
 
 - **Drawn drafts can follow the scheduled verify depth.**
   `engine.mtp_schedule_drawn` lets a sampled request whose drafts are draws
