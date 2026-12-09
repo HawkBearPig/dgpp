@@ -269,9 +269,13 @@ inline std::vector<int> verify_rows_totals(int requests, int depth, int max_rows
 
 // The graph variants a scheduled block drafter's engine records at warm-up,
 // for the memory plan: two (parities) for each slot and each batch family at
-// the full block, for each slot at every reduced depth option, for each
-// family at every reduced option and, by request, also at every total of
-// verify rows. The families are those of an engine whose slots' whole blocks fit
+// the full block, for each slot at every reduced depth option, and for each
+// family at every reduced option or, by request, at every total of verify
+// rows in their place. By request a batch replays the graph of its total
+// whatever depths its requests take, a step that also prefills replays a
+// graph of its own, and a request without a confidence takes its whole block
+// within the totals, so no step is left for a family's graph of one reduced
+// depth. The families are those of an engine whose slots' whole blocks fit
 // its decode rows: 2, 3, 4, 6, 8 and 12 slots under the batch's width, and
 // that width. `options`: the scheduled depth options, the full block among
 // them (1: no schedule).
@@ -292,8 +296,8 @@ inline int scheduled_graph_variants(int slots, int depth, int max_rows, int opti
   int variants = 2 * slots * (1 + reduced) + 2 * static_cast<int>(families.size());
   int shared = 0;
   for (const int k : families) {
-    variants += 2 * reduced;
     if (per_request) shared += 2 * static_cast<int>(verify_rows_totals(k, depth, max_rows).size());
+    else variants += 2 * reduced;
   }
   if (shared_rows) *shared_rows = shared;
   return variants + shared;

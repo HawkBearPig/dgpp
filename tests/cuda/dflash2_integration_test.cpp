@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <barrier>
 #include <chrono>
+#include <cstdio>
 #include <filesystem>
 #include <memory>
 #include <set>
@@ -143,6 +144,7 @@ auto check_graph(Factory make, uint16_t port, bool sampled = false, bool screene
   workers.clear();
   std::barrier ready(world);
   std::vector<std::vector<std::vector<int32_t>>> transcripts(world);
+  std::vector<int> mixed_steps(world, 0);  // the passes that also prefilled (the per-request run)
   for (int rank = 0; rank < world; ++rank) workers.emplace_back([&, rank] {
     uint16_t *scratch = nullptr, *prefix = nullptr, *gather = nullptr;
     bool arrived = false;
@@ -241,6 +243,37 @@ auto check_graph(Factory make, uint16_t port, bool sampled = false, bool screene
             live = std::vector<int>(live.begin() + 1, live.end());
           }
         }
+        if (per_request) {
+          // A step that also prefills takes one depth for the batch and
+          // replays the mixed graph of that depth: a closed slot reads a new
+          // prompt beside the request still decoding.
+          const int64_t unit = engine.prefill_chunk_alignment();
+          if (unit > 0 && engine.supports_mixed_prefill() && !live.empty()) {
+            const int reader = 0;
+            const std::vector<int64_t> late = prompt(40, 5);
+            engine.begin_prefill(reader, late, static_cast<int64_t>(late.size()) + 64, unit, {});
+            if (engine.can_mix_prefill(reader, live)) {
+              for (int chunk = 0; chunk < 64; ++chunk) {
+                for (int req : live) engine.reserve(req, model->session_position(req) + 8);
+                const auto mixed_step = engine.advance_prefill_and_step(reader, unit, live);
+                require(mixed_step.decoded.size() == live.size() && !mixed_step.decoded[0].empty(),
+                        "a decoder made no progress beside the prefill");
+                for (size_t i = 0; i < live.size(); ++i)
+                  transcripts[rank][live[i]].insert(transcripts[rank][live[i]].end(), mixed_step.decoded[i].begin(),
+                                                    mixed_step.decoded[i].end());
+                ++mixed_steps[rank];
+                if (mixed_step.prefill.first_token >= 0) break;
+              }
+              engine.drain();
+            }
+            engine.close(reader);  // the slot it opened, or the prefill it could not mix
+          }
+          // The warm-up holds every graph these passes replayed, and none of
+          // them was a family's graph of one reduced depth.
+          require(engine.late_graph_captures() == 0, "a graph was recorded after the warm-up under the per-request depths");
+          require(engine.reduced_batch_replays() == 0,
+                  "a batch replayed a graph of one reduced depth under the per-request depths");
+        }
         for (int req : live) engine.close(req);
       }
     } catch (const std::exception& e) {
@@ -255,6 +288,8 @@ auto check_graph(Factory make, uint16_t port, bool sampled = false, bool screene
   for (auto& bus : buses) bus->stop();
   for (const auto& error : errors) require(error.empty(), error);
   require(transcripts[0] == transcripts[1], "ranks produced different transcripts");
+  if (per_request)
+    std::printf("per-request run: %d passes also prefilled on rank 0, %d on rank 1\n", mixed_steps[0], mixed_steps[1]);
   return transcripts[0];
 }
 
