@@ -658,6 +658,10 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
       DGPP_LOG_INFO("rank {}: {} graph variants recorded, {} of them while serving; {} batched replays of one reduced "
                     "depth",
                     rank_, graph_captures_, late_graph_captures_, reduced_batch_replays_);
+      if (lookup_on_ && block_)
+        DGPP_LOG_INFO("rank {}: the lookup beyond the draft's reach fed {} passes: the target accepted {} of their {} "
+                      "proposals",
+                      rank_, lookup_block_fed_, lookup_block_accepted_, lookup_block_rows_);
     }
     for (std::array<cudaGraphExec_t, 2>& execs : scalar_execs_)
       for (cudaGraphExec_t exec : execs)
@@ -815,7 +819,19 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
   // A firing step reseeds the
   // slot's persistent feed (stream-ordered, no drain); silent steps cost
   // a host scan. May be set any time before serving (drains first).
-  void set_lookup_drafts(bool on, int nmin = 6, int nstrong = 8, int agree = 2) {
+  //
+  // A block drafter takes the lookup only for text its draft cannot read
+  // (maybe_feed_lookup_block). A draft model reads a window of the context
+  // behind its block, and where an answer repeats text from further back
+  // its proposals fail though the text is there to copy: Ergo's DSpark
+  // draft reads 32,768 positions and the target accepts 4.8 of its 7
+  // proposals on a file it repeats from 39,000 tokens back, against 7.0 of
+  // 7 when the file is in the draft's sight (2026-12-09). Inside the
+  // window the draft is the better proposer, a lookup there loses 4 to 8 %
+  // on diffs and quoted text, so the lookup stands in only beyond it.
+  // `block_reach` (tests): the positions the draft reads, in place of the
+  // drafter's own (-1).
+  void set_lookup_drafts(bool on, int nmin = 6, int nstrong = 8, int agree = 2, int64_t block_reach = -1) {
     drain();
     if (nmin < 1 || nstrong < nmin || agree < 0)
       throw std::invalid_argument("graph engine: lookup thresholds must satisfy 1 <= nmin <= nstrong");
@@ -823,12 +839,17 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
     lookup_nmin_ = nmin;
     lookup_nstrong_ = nstrong;
     lookup_agree_ = agree;
+    lookup_block_reach_ = block_reach;
     lookup_hist_.assign(static_cast<size_t>(slots_), {});
     lookup_fused_steps_ = 0;
     lookup_agree_fused_steps_ = 0;
     lookup_sampled_fused_steps_ = 0;
+    lookup_block_fed_ = lookup_block_rows_ = lookup_block_accepted_ = 0;
   }
   uint64_t lookup_fused_steps() const { return lookup_fused_steps_; }
+  // The passes a block drafter's lookup fed, and what the target accepted of them.
+  uint64_t lookup_block_fed() const { return lookup_block_fed_; }
+  uint64_t lookup_block_accepted() const { return lookup_block_accepted_; }
   // The block drafter's sampled proposals: the model's recorded walk reads
   // the slots' specs and writes the drawn-from sets to the proposal rows
   // the next verify tests against (the ratio rule); off, the walk is the
@@ -1995,6 +2016,13 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
         block_draft_eagerly(req, first);
         invalidate_proposal(req);
         refresh_confidence_eagerly(req);
+        if (lookup_on_) {
+          // The lookup's mirror: the whole prompt and the first pick, which
+          // is the pending token. Every verdict appends what it commits.
+          std::vector<int64_t>& lh = lookup_hist_[static_cast<size_t>(req)];
+          lh.assign(prompt.begin(), prompt.end());
+          lh.push_back(first);
+        }
       } else if (spec_enabled()) {
         // session_prefill filled the draft cache through the prompt. Advance
         // its one-row lag over the first generated token and pick the initial
@@ -3703,6 +3731,53 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
     if (!lu.strong) ++lookup_agree_fused_steps_;
   }
 
+  // The block drafter's lookup, for a request decoding alone: when the
+  // request's last tokens repeat text whose continuation lies wholly beyond
+  // the draft's reach, the pass verifies that continuation in place of the
+  // draft's block. Called before the pass is staged. It seeds the slot's
+  // feed behind the last replay's tail, whose draft the seed replaces, and
+  // the pass then verifies the whole block: the confidence published for
+  // the slot describes the draft's block, not these rows. The proposals are
+  // point masses, so a sampled slot's rows say "none" and the verify takes
+  // each with the target's own probability of it, as it takes an argmax
+  // draft. Exact either way: the target decides every token.
+  // The scan is one pass over the part of the history out of the draft's
+  // reach, nothing while the context fits the reach.
+  bool maybe_feed_lookup_block(int req) {
+    if (!lookup_on_ || !block_ || depth_ < 1 || pending_[static_cast<size_t>(req)] < 0) return false;
+    if (grammar_[static_cast<size_t>(req)] && grammar_[static_cast<size_t>(req)]->active())
+      return false;  // staged grammar masks follow the draft's rows
+    int64_t reach = lookup_block_reach_;
+    if (reach < 0) {
+      reach = INT64_MAX;
+      if constexpr (requires { model_->dflash2_context_reach(); }) reach = model_->dflash2_context_reach();
+    }
+    const std::vector<int64_t>& hist = lookup_hist_[static_cast<size_t>(req)];
+    const int64_t n = static_cast<int64_t>(hist.size());
+    // The last index an occurrence may end at: its `depth_` continuation
+    // tokens all lie more than `reach` positions behind the pending token.
+    if (reach == INT64_MAX || n - 1 - reach - depth_ < 0) return false;
+    if (hist.back() != pending_[static_cast<size_t>(req)]) return false;  // the mirror is not at the pending token
+    const LookupDraft lu = lookup_propose(hist.data(), n, depth_, lookup_nstrong_, 64, lookup_nstrong_,
+                                          n - 1 - reach - depth_);
+    if (!lu.strong || static_cast<int>(lu.drafts.size()) != depth_) return false;
+    std::vector<int64_t> feed{pending_[static_cast<size_t>(req)]};
+    for (const int32_t d : lu.drafts) {
+      if (d < 0 || d >= vocab_) return false;
+      feed.push_back(d);
+    }
+    DGPP_LOG_DEBUG("rank {}: lookup slot {} feeds a match of {} ending {} positions back", rank_, req, lu.match_len,
+                   n - 1 - lu.match_end);
+    // Behind the last replay's tail on the model stream, and synced: the
+    // tail's own rows and proposals are written before these replace them.
+    model_->session_graph_seed_feed(req, feed);
+    if (sampled_slot(req)) invalidate_proposal(req);
+    fed_drafts_[static_cast<size_t>(req)] = lu.drafts;
+    fed_frozen_[static_cast<size_t>(req)] = 1;
+    ++lookup_block_fed_;
+    return true;
+  }
+
   // `rows`: the verify's rows this replay decided (rows_per_request_, or a
   // scheduled scalar replay's 1 + verified drafts).
   // `row0`: the request's first row of a ragged batch (-1: the uniform
@@ -3892,14 +3967,15 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
       }
     }
     pending_[static_cast<size_t>(req)] = next;
-    if (lookup_on_ && !block_) {
+    if (lookup_on_) {
       // The mirror follows the decided transcript, whose last entry is the
       // new pending (verify.next reads the same row) — fused against it in
       // place, no extra append. Every slot's mirror stays complete so the
       // gate cannot desync ranks; only greedy MTP slots fuse (see helper).
+      // A block drafter's slot is fed at its next pass (maybe_feed_lookup_block).
       std::vector<int64_t>& lh = lookup_hist_[static_cast<size_t>(req)];
       for (int32_t t : decided) lh.push_back(t);
-      if (rows > 1) maybe_fuse_lookup(req);
+      if (!block_ && rows > 1) maybe_fuse_lookup(req);
     }
     if (std::unique_ptr<text::GrammarState>& grammar =
             grammar_[static_cast<size_t>(req)]) {
@@ -4140,8 +4216,11 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
     // verifies at; the full block when scheduling is off.
     int di = -1;
     int rows = rows_per_request_;
+    // A lookup beyond the draft's reach takes the pass: its rows are in the
+    // slot's feed and the pass verifies the whole block.
+    const bool looked = spec_enabled() && maybe_feed_lookup_block(req);
     if (schedule_ && spec_enabled()) {
-      di = choose_depth_option(req);
+      di = looked ? full_depth_option() : choose_depth_option(req);
       rows = 1 + depth_options_[static_cast<size_t>(di)];
       if (di < full_depth_option()) ensure_sched_graph(req, di);
       ++sched_hist_[static_cast<size_t>(di)];
@@ -4152,6 +4231,9 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
     // plain T=1 graph uploads the staged token at its start).
     if (spec_enabled()) {
       std::vector<int64_t> feed = feed_of(req);
+      if (looked)
+        for (int c = 0; c < depth_; ++c)
+          feed[static_cast<size_t>(1 + c)] = fed_drafts_[static_cast<size_t>(req)][static_cast<size_t>(c)];
       if (rows < static_cast<int>(feed.size())) feed.resize(static_cast<size_t>(rows));
       model_->session_graph_stage(req, feed);
     } else {
@@ -4184,6 +4266,10 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
     if (!pipeline_) drain();  // after the publish: the replay's gate waits on it
     std::vector<int32_t> out = collect_verdict(req, /*verdict_request=*/0, /*batched=*/false, rows);
     if (schedule_ && spec_enabled()) note_step_for_lambda(static_cast<int>(out.size()), rows);
+    if (looked) {
+      lookup_block_rows_ += static_cast<uint64_t>(rows - 1);
+      lookup_block_accepted_ += out.empty() ? 0 : static_cast<uint64_t>(out.size() - 1);
+    }
     return out;
   }
 
@@ -4475,6 +4561,11 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
   std::vector<std::vector<int64_t>> lookup_hist_;
   uint64_t lookup_fused_steps_ = 0;
   uint64_t lookup_agree_fused_steps_ = 0;  // the fused steps taken below nstrong, on agreement
+  // A block drafter's lookup (maybe_feed_lookup_block): the positions its
+  // draft reads when a test sets them (-1: the drafter's own), the passes
+  // fed, their draft rows and how many of those the target accepted.
+  int64_t lookup_block_reach_ = -1;
+  uint64_t lookup_block_fed_ = 0, lookup_block_rows_ = 0, lookup_block_accepted_ = 0;
   uint64_t lookup_sampled_fused_steps_ =
       0;  // reserved for sampled lookup support; currently always zero
   // A fused slot's fed_drafts_ holds its seeded rows until the next
