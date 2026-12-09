@@ -917,8 +917,8 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
   // engine.mtp_schedule_sampled_scale: a sampled slot follows the schedule
   // too, its acceptance per position this fraction of the confidence
   // head's (0, the engine's default: it verifies the whole block). Takes
-  // effect only with argmax drafts (set_proposal_drafts(false)). Before
-  // the first capture.
+  // effect with argmax drafts (set_proposal_drafts(false)), and with drawn
+  // ones under set_sampled_schedule_drawn. Before the first capture.
   // engine.mtp_schedule_per_request: a batched step verifies each request's
   // own depth in the one pass (verify_schedule.hpp,
   // scheduled_verify_rows_batch) on a graph captured for the pass's total
@@ -987,6 +987,20 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
     if (!(scale >= 0.f && scale <= 1.f))
       throw std::invalid_argument("graph engine: the sampled schedule scale must be in [0, 1]");
     sched_sampled_scale_ = scale;
+  }
+  // engine.mtp_schedule_drawn: a sampled slot whose drafts are draws follows
+  // the schedule as well, at the same scale of the head's acceptance. The
+  // head scored the block's argmax, so the scale stands in for the draw's
+  // own acceptance (Ergo's DSpark at a draft temperature of 0.5: 0.68 of
+  // first draws accepted where the head says 0.70, 2026-12-09). The ratio
+  // test is per row like the P(draft) one, so the rows left unverified
+  // change the pace and never the distribution. Before the first capture.
+  void set_sampled_schedule_drawn(bool on) {
+    drain();
+    for (const std::array<cudaGraphExec_t, 2>& e : scalar_execs_)
+      if (e[0] != nullptr)
+        throw std::logic_error("graph engine: set_sampled_schedule_drawn after a capture");
+    sched_sampled_drawn_ = on;
   }
   void configure_verify_schedule(bool on, float row_ms, float lambda_tok_per_ms,
                                  int min_depth = 1, float base_ms = 0.f, bool adapt = false,
@@ -1171,7 +1185,8 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
                                      sched_base_ms_)
                        : std::string(),
           sampled_slots_scheduled()
-              ? std::format("greedy slots, and sampled slots at {:.2f} of the head's acceptance", sched_sampled_scale_)
+              ? std::format("greedy slots, and sampled slots at {:.2f} of the head's acceptance{}", sched_sampled_scale_,
+                            proposal_drafts_enabled() ? ", their drafts drawn" : "")
               : std::string("greedy slots only"),
           draft_full_path_ ? "the draft head's own probabilities"
                            : "the model's confidence head");
@@ -4535,13 +4550,16 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
   int sched_min_depth_ = 1;
   // A sampled slot's acceptance per position as a fraction of the confidence
   // head's (verify_schedule.hpp: accept_scale); 0: a sampled slot verifies
-  // the whole block. Only with argmax drafts (set_proposal_drafts(false)) —
-  // a draw from the draft's distribution is not the token the head scored.
-  // The rows left unverified change the pace, never the distribution: the
-  // accept test is per row.
+  // the whole block. With argmax drafts (set_proposal_drafts(false)), and
+  // with draws only under set_sampled_schedule_drawn: a draw is not the
+  // token the head scored. The rows left unverified change the pace, never
+  // the distribution: the accept test is per row.
   float sched_sampled_scale_ = 0.f;  // set_sampled_schedule_scale (engine.mtp_schedule_sampled_scale)
   bool sched_best_option_ = false;   // set_schedule_best_option (engine.mtp_schedule_best_option)
-  bool sampled_slots_scheduled() const { return sched_sampled_scale_ > 0.f && !proposal_drafts_enabled(); }
+  bool sched_sampled_drawn_ = false;  // set_sampled_schedule_drawn
+  bool sampled_slots_scheduled() const {
+    return sched_sampled_scale_ > 0.f && (sched_sampled_drawn_ || !proposal_drafts_enabled());
+  }
   std::vector<int> depth_options_;  // ascending; the last is depth_ (the full block)
   // engine.mtp_schedule_max_live: with the limit on, option 0 is the NARROW
   // one (the minimum depth verified and drafted), taken by every step with

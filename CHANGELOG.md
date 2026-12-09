@@ -3,6 +3,20 @@
 The history by milestone. `PLAN.md` has the milestones' exit gates;
 project procedures and design guidance live in `docs/`.
 
+## Unreleased
+
+- **Drawn drafts can follow the scheduled verify depth.**
+  `engine.mtp_schedule_drawn` lets a sampled request whose drafts are draws
+  (`engine.mtp_draft` `sampled`) take the schedule at
+  `engine.mtp_schedule_sampled_scale` of the confidence head's acceptance.
+  Until now such a request verified its whole block every pass. The key
+  defaults to `false`. The 3.08 bpw Ergo template turns it on with draws at
+  half the request's temperature: at temperature 1 a whole verified block
+  commits 3.01 tokens a pass against 2.82 for the block's argmax, and
+  served, sampled requests decode at 35.0 tokens/s against 34.6 one at a
+  time and at 62.2 against 60.1 summed four at a time. Greedy requests are
+  untouched.
+
 ## v0.3.5 — 2026-12-08
 
 - **Ergo ranks can exchange activation slices in place of partial expert

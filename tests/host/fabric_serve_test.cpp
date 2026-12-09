@@ -368,6 +368,7 @@ void test_settings_handshake() {
   sent.mtp_schedule_max_live = 1;
   sent.mtp_schedule_per_request = true;
   sent.mtp_schedule_best_option = true;
+  sent.mtp_schedule_drawn = true;
   sent.prefill_chunk_tokens = 2048;
   sent.decode_attention_runs = false;
   sent.memory_headroom_gib = 0.5;
@@ -414,6 +415,7 @@ void test_settings_handshake() {
     require(got.mtp_schedule_max_live == 1, "the schedule's live-request limit must cross the wire");
     require(got.mtp_schedule_per_request, "the per-request verify depth must cross the wire");
     require(got.mtp_schedule_best_option, "the expected-gain choice of depth must cross the wire");
+    require(got.mtp_schedule_drawn, "the schedule for drawn drafts must cross the wire");
     require(got.prefill_chunk_tokens == 2048, "the prefill chunk must cross the wire");
     require(!got.decode_attention_runs, "the decode attention's shared walk, turned off, must cross the wire");
     require(got.memory_headroom_gib == 0.5, "the memory plan's headroom must cross the wire");

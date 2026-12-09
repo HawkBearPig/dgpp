@@ -556,7 +556,9 @@ gives the same 130 digests on every rank.
 
 Its template holds a 481,280-token pool, a prefill chunk of 2,048 tokens,
 a depth for each request with the 146 decode graphs, and a 1 GiB prefix
-cache. The plan is 114.61 GiB with 1.55 GiB of page records. The head
+cache. A sampled request draws its drafts at half its own temperature and
+follows the schedule (`engine.mtp_draft`, `engine.mtp_draft_temperature`,
+`engine.mtp_schedule_drawn`). The plan is 114.61 GiB with 1.55 GiB of page records. The head
 node's check leaves 0.2 to 0.7 GiB, by what else that node runs, and it
 has about 0.4 GiB available while it serves. The other nodes have 0.9 to
 1.0 GiB, and nothing of the server is in swap. A token of pool costs
@@ -705,13 +707,29 @@ The draft model runs and is not tuned:
   with one depth a batch, and four at temperature 0.8 at 61 to 68 against
   57 to 62. At one request the draft gives 42.1 against 25.6 on a code
   prompt and 38.9 on a chat answer.
-* A sampled request drafts the block's argmax (the family's
-  `engine.mtp_draft` default) and follows the schedule. At temperature 0.8
+* A sampled request drafts the block's argmax by the family's
+  `engine.mtp_draft` default and follows the schedule. At temperature 0.8
   the draft gives 70.2 tokens/s against 46.4 plain at four requests. A
   sampled transcript depends on the draft, so one prompt at one request
   does not compare two drafts: three drafts gave 36 to 48 tokens/s there,
-  each on its own text, against 25.4 plain. A draft drawn from the block's
-  distribution verifies the whole block every pass.
+  each on its own text, against 25.4 plain.
+* The 3.08 bpw template draws a sampled request's drafts from the block's
+  distribution at half the request's temperature, and
+  `engine.mtp_schedule_drawn` lets those draws follow the schedule. Without
+  that key a drawn draft verifies the whole block every pass. The target
+  accepts a draw more often than the argmax where its own distribution is
+  spread. At temperature 1 and top_p 0.99, with the whole block verified
+  over four prompts and four seeds, a pass commits 3.01 tokens against 2.82
+  and the first draft passes 68 % of the time against 65 %. Draft
+  temperatures of 1.0, 0.7 and 0.3 gave 2.96, 3.09 and 2.98 on one seed.
+  The confidence head scores the argmax, and its prediction holds for the
+  draws unscaled (0.70 predicted and 0.68 accepted at the first position),
+  so the template sets `engine.mtp_schedule_sampled_scale` to 1. Served,
+  sixteen 500-token answers on two boots a rule decode at 35.0 tokens/s
+  against 34.6 one at a time and at 62.2 against 60.1 summed four at a
+  time. The schedule mostly verifies positions the head is sure of, where
+  a draw is the argmax, so the gain shows where passes run deep. Greedy
+  requests are untouched.
 * A pass pays for the draft block and the tap sums whatever it verifies.
   The schedule values time at its own modeled rate from the two
   one-request constants, so at four requests its threshold sits above the
