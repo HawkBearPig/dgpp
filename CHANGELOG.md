@@ -18,6 +18,11 @@ project procedures and design guidance live in `docs/`.
   guided setup read the device for each peer from the nodes' host routes.
   "Without a switch" in `docs/networking.md` has the setting and the
   forwarding that the middle nodes' cards do.
+- **Chat templates take the `list`, `unique` and `sort` filters.** Newer GLM
+  templates order tool responses with them, and the engine refused such a
+  template as unsupported. `unique` reads string lists. `sort` reads string
+  or numeric keys and can take them from one map key. Both keep the input
+  order of equal keys.
 
 ## v0.3.6 — 2026-12-09
 
