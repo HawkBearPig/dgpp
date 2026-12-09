@@ -319,6 +319,25 @@ class BootstrapTest(unittest.TestCase):
             with self.subTest(entry=entry), self.assertRaisesRegex(ValueError, "locally eligible device"):
                 configure(lambda label, default="": next(answers))
 
+    def test_roce_choices_behind_a_switch_ask_nothing_new(self):
+        # Four nodes behind a switch, two eligible functions each. One lane or two, the prompts are the
+        # devices and their GID indices and nothing else: a further question would exhaust the answers.
+        nodes = ["a", "b", "c", "d"]
+        def row(device, address):
+            return {"device": device, "usable": True, "gids": [{"index": 3, "address": address, "host_routes": []}]}
+        inventories = {host: [row("nic0", f"198.51.100.{rank + 1}"), row("nic1", f"203.0.113.{rank + 1}")]
+                       for rank, host in enumerate(nodes)}
+        report = {"inventories": inventories, "selections": {}, "errors": {}}
+        for lanes, answers in (("nic0 nic1", ["nic0 nic1", "3", "3"] * 4), ("nic0", ["nic0", "3"] * 4)):
+            values = {**site_env.DEFAULTS, "DGPP_NODES": " ".join(nodes)}
+            cfg = {"nodes": nodes, "node_env": site_env.node_environments(values)}
+            with self.subTest(lanes=lanes), patch.object(setup.discover_roce, "inspect_cluster", return_value=report), \
+                    patch.object(setup.discover_roce, "print_report"), patch.object(setup, "ask", side_effect=answers) as ask:
+                overrides = json.loads(setup.configure_roce(cfg, values, True)["DGPP_NODE_OVERRIDES"])
+                self.assertEqual(ask.call_count, len(answers))
+                self.assertEqual(overrides["c"], {"DGPP_ROCE_DEVICES": lanes,
+                                                  "DGPP_ROCE_GID_INDICES": " ".join("3" for _ in lanes.split())})
+
     def test_preparation_probe_does_not_require_checkpoint_or_binary(self):
         spec = {"rank": 0, "nodes": ["127.0.0.1"], "model": "org/model", "env": {"HF_HUB_CACHE": str(self.root)},
                 "paths": {}, "http_bind": "127.0.0.1", "ports": {"http": 0}, "binary": None, "preparing": True}

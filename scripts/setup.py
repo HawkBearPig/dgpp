@@ -272,6 +272,10 @@ def configure_roce(cfg, values, interactive):
     split = discover_roce.peer_devices(report["inventories"], cfg["nodes"])
     if split:
         print("Without a switch every node takes one lane, and names a device for each peer behind its other port.")
+    # Behind a switch every node has the same number of eligible devices, and
+    # the prompts stay as they were. Uneven counts are what a chain looks like
+    # before its host routes exist.
+    uneven = len({sum(row["usable"] for row in rows) for rows in report["inventories"].values()}) > 1
     for rank, host in enumerate(cfg["nodes"]):
         rows = {row["device"]: row for row in report["inventories"][host] if row["usable"]}
         current = cfg["node_env"][rank]
@@ -295,9 +299,9 @@ def configure_roce(cfg, values, interactive):
         chosen = {**overrides.get(host, {}), "DGPP_ROCE_DEVICES": " ".join(devices),
                   "DGPP_ROCE_GID_INDICES": " ".join(indices)}
         # A node asks only when it could need the answer: a saved or detected
-        # entry, or an eligible device that is not a lane.
+        # entry, or an eligible device that is not a lane where the nodes differ.
         saved = chosen.get("DGPP_ROCE_PEER_DEVICES", "") or (discover_roce.peer_device_setting(found) if found else "")
-        if len(cfg["nodes"]) > 2 and (saved or len(rows) > len(devices)):
+        if len(cfg["nodes"]) > 2 and (saved or (uneven and len(rows) > len(devices))):
             peers = ask(f"{host}: a device for each peer the lane device does not reach, "
                         "as NODE=DEVICE[@GID] (- for none)", saved or "-").split()
             for entry in [] if peers == ["-"] else peers:
