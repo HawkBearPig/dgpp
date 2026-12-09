@@ -24,6 +24,20 @@ project procedures and design guidance live in `docs/`.
   or numeric keys and can take them from one map key. Both keep the input
   order of equal keys.
 - The 3.08 bpw Ergo template's `default_max_tokens` is 131,072.
+- **A lookup proposes the text a draft model cannot read.**
+  `engine.lookup_draft` now works with a draft model. A draft reads a
+  window of the context behind its block. Where an answer repeats text from
+  further back, its proposals fail though the text is there to copy. A
+  request decoding alone now takes the continuation of that text as its
+  proposals when all of it lies beyond the draft's window, and verifies the
+  whole block. Inside the window the draft proposes as before. A sampled
+  request takes each lookup proposal with the target's own probability of
+  it. The 3.08 bpw Ergo template turns the key on. Ergo's DSpark draft
+  reads 32,768 positions: a greedy request that rewrites a file from 39,000
+  tokens back decodes at 62.5 tokens/s against 50.7 in the engine's tool.
+  Served with reasoning on, it decodes at 47.3 against 44.4, and a sampled
+  one at 49.6 against 41.5. Requests with nothing to repeat from beyond the
+  window decode as before.
 - **The per-request schedule holds 18 fewer decode graphs.** With a verify
   depth for each request (`engine.mtp_schedule_per_request`) a batch
   replays the graph of its total of verify rows and a pass that also

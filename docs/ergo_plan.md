@@ -560,7 +560,9 @@ Its template holds a 481,280-token pool, a prefill chunk of 2,048 tokens,
 a depth for each request with the 128 decode graphs, and a 1 GiB prefix
 cache. A sampled request draws its drafts at half its own temperature and
 follows the schedule (`engine.mtp_draft`, `engine.mtp_draft_temperature`,
-`engine.mtp_schedule_drawn`). The plan is 114.09 GiB with 1.54 GiB of page records. The head
+`engine.mtp_schedule_drawn`). A request decoding alone takes a lookup
+proposal for text that lies beyond the draft's window
+(`engine.lookup_draft`). The plan is 114.09 GiB with 1.54 GiB of page records. The head
 node's check leaves 0.7 to 1.2 GiB, by what else that node runs, and it
 has about 1.3 GiB available while it serves. The other nodes have 1.5
 GiB, and nothing of the server is in swap. A token of pool costs
@@ -732,6 +734,26 @@ The draft model runs and is not tuned:
   time. The schedule mostly verifies positions the head is sure of, where
   a draw is the argmax, so the gain shows where passes run deep. Greedy
   requests are untouched.
+* The draft reads the last 32,768 positions. Where an answer repeats text
+  from further back, a file an agent read long ago, the draft cannot see
+  what it has to propose. On a file repeated from 39,000 tokens back the
+  target accepts 4.8 of the draft's 7 proposals a pass, against 7.0 of 7
+  with the file inside the window. The 3.08 bpw template sets
+  `engine.lookup_draft` for that case. A request decoding alone whose last
+  eight tokens or more repeat earlier text takes the continuation of that
+  text as its proposals when all of it lies beyond the window, and
+  verifies the whole block. The target accepts 99 % of those proposals on
+  the repeated file. In `ergo_forward_check` a greedy request that
+  rewrites the file decodes at 62.5 tokens/s against 50.7. Served with
+  reasoning on, where the rewrite is 1,400 of the reply's 3,600 tokens, it
+  decodes at 47.3 against 44.4, and a sampled one at 49.6 against 41.5 on
+  its own text. Inside the window the draft is the better proposer: in a
+  replay of full-depth traces a lookup there commits 4 to 8 % fewer tokens
+  a pass on diffs, tool calls and quotes, so the lookup stays out. A rewrite of a file inside the window, a 46,000-token prompt
+  that asks for a summary and a short question decode as they do without
+  the key, and the lookup feeds none of their passes. A draft with its
+  window widened to the whole context recovers half of the loss (5.6 of
+  7).
 * A pass pays for the draft block and the tap sums whatever it verifies.
   The schedule values time at its own modeled rate from the two
   one-request constants, so at four requests its threshold sits above the
