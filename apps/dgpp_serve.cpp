@@ -4633,7 +4633,11 @@ int main(int argc, char** argv) {
           graph_engine->set_decode_pdl(decode_pdl);
           graph_engine->set_prefill_group(prefill_group);
           graph_engine->set_lookup_drafts(lookup_draft, lookup_nmin, lookup_nstrong, lookup_agree);
-          if (lookup_draft)
+          if (lookup_draft && !dflash_dir.empty())
+            DGPP_LOG_INFO("rank {}: context-lookup drafting on (nstrong {}): a request decoding alone verifies the "
+                          "continuation of a match from beyond the draft model's reach in place of its block",
+                          rank, lookup_nstrong);
+          else if (lookup_draft)
             DGPP_LOG_INFO("rank {}: context-lookup drafting on (nmin {}/nstrong {}/agree {}): strong "
                           "prompt-history matches replace MTP drafts within the verify rows",
                           rank, lookup_nmin, lookup_nstrong, lookup_agree);

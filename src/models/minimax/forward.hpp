@@ -142,6 +142,7 @@ class MinimaxModel : public SessionModel<MinimaxModel> {
   }
   bool dflash2_proposals_armed() const { return df_.proposals_armed(); }
   const float* dflash2_confidence() const { return df_.confidence(); }
+  int64_t dflash2_context_reach() const { return df_.context_reach(); }
 
  private:
   class ImagePrefillScope;

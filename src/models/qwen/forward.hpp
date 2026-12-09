@@ -258,6 +258,7 @@ class QwenModel : public SessionModel<QwenModel> {
   // The selector's confidence per draft, [max_requests][drafts], written
   // by every walk (engine.mtp_schedule's input with a drafter).
   const float* dflash2_confidence() const { return df_.confidence(); }
+  int64_t dflash2_context_reach() const { return df_.context_reach(); }
 
 
   int64_t kv_block_tokens() const { return num_qsa_ > 0 ? kBlockTokens : 0; }

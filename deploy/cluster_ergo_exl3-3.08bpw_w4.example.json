@@ -27,6 +27,7 @@
     "mtp_draft_temperature": 0.5,
     "mtp_schedule_drawn": true,
     "mtp_schedule_sampled_scale": 1.0,
+    "lookup_draft": true,
     "prefix_cache_gib": 1.0,
     "admission": "full",
     "admission_window": 256,

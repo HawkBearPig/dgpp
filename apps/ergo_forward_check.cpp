@@ -46,6 +46,9 @@
 //                                           sampling picker, as dgpp-serve builds it, the
 //                                           requests greedy or sampling at X with top-k 16
 //                      [--schedule-options N]  engine.mtp_schedule_options: at most N scheduled depths
+//                      [--lookup-draft N]   engine.lookup_draft with engine.lookup_nstrong N: a request
+//                                           decoding alone verifies the continuation of a match of N
+//                                           tokens from beyond the draft's reach
 //                      [--warm-captures]    record every graph variant before the first request, as
 //                                           dgpp-serve does, and print the device memory they hold
 //                      [--mtp-draft sampled|greedy] [--schedule-sampled-scale X]  engine.mtp_draft and
@@ -179,6 +182,7 @@ int main(int argc, char** argv) {
   bool ergo_token_owned_decode = false;
   bool ergo_activation_gather = false;
   int schedule_options = 0;           // engine.mtp_schedule_options (0: every depth the bus's variants hold)
+  int lookup_nstrong = 0;             // --lookup-draft N: engine.lookup_draft with engine.lookup_nstrong N (0: off)
   float temperature = 0.0f;           // --temperature: the graph requests sample (top-k 16) where above 0
   std::string mtp_draft = "sampled";  // engine.mtp_draft for sampled requests: sampled (this drafter's auto) | greedy
   float schedule_sampled_scale = 0.93f;  // engine.mtp_schedule_sampled_scale
@@ -293,6 +297,7 @@ int main(int argc, char** argv) {
         dgpp::ErgoPlacement::set_down_by_rows(true);
       }
       else if (a == "--schedule-options") schedule_options = std::stoi(next(i));
+      else if (a == "--lookup-draft") lookup_nstrong = std::stoi(next(i));
       else if (a == "--mtp-draft") mtp_draft = next(i);
       else if (a == "--schedule-sampled-scale") schedule_sampled_scale = std::stof(next(i));
       else if (a == "--mtp-draft-temperature") mtp_draft_temperature = std::stof(next(i));
@@ -542,6 +547,7 @@ int main(int argc, char** argv) {
                                       schedule_adapt, schedule_options);
         if (schedule_per_request) eng.configure_schedule_per_request(true);
         eng.set_schedule_best_option(schedule_best_option);
+        if (lookup_nstrong > 0) eng.set_lookup_drafts(true, lookup_nstrong, lookup_nstrong, 0);
       }
       // The draft trace: what the schedule saw and chose for each request of
       // the pass being issued, printed beside what the pass committed.
@@ -656,6 +662,10 @@ int main(int argc, char** argv) {
         double sum = 0;
         int n = 0;
         for (size_t s = std::min<size_t>(8, step_ms.size() / 2); s < step_ms.size(); ++s, ++n) sum += step_ms[s];
+        if (lookup_nstrong > 0)
+          std::printf("lookup beyond the draft's reach: %llu passes fed, %llu proposals accepted\n",
+                      static_cast<unsigned long long>(eng.lookup_block_fed()),
+                      static_cast<unsigned long long>(eng.lookup_block_accepted()));
         std::printf("graph batch of %d: steady %.2f ms a step, %.1f tok/s aggregate\n", live_count, sum / n,
                     1000.0 * live_count * n / sum);
         for (int r = 1; r < live_count; ++r) {
