@@ -8,19 +8,19 @@ project procedures and design guidance live in `docs/`.
 - **Sparks cabled to each other, without a switch.** Four DGX Sparks joined
   by three cables in a chain, or by four in a ring, form a world, on
   hardware RDMA between every pair. A node in the middle of a chain has a
-  different neighbour on each port, and one device had to reach every peer. `DGPP_ROCE_PEER_DEVICES`,
-  set per node in `DGPP_NODE_OVERRIDES`, says which device leads to which
-  node. The bus opens that device next to the lane device and creates the
-  peer's queue pairs on it. The launcher turns node names into ranks, and
-  the doctor checks these devices the way it checks lane devices. Such a
-  node takes one lane. Every rank sees the layout in the rendezvous table
-  and paces its bulk queue pairs for one PCIe function and the most peers
-  a port carries: 28.3 Gb/s on a chain of four, 42.5 on a ring. Discovery
-  and guided setup read the device for each peer from the nodes' host
-  routes, the end nodes of a chain included, and take a port's GID from
-  the routes' source address where the port carries two. "Without a
-  switch" in `docs/networking.md` has the setting, both layouts and the
-  forwarding that the middle nodes' cards do.
+  different neighbour on each port, and one device had to reach every peer.
+  `DGPP_ROCE_PEER_DEVICES`, set per node in `DGPP_NODE_OVERRIDES`, says
+  which device leads to which node. The bus opens that device next to the
+  lane device and creates the peer's queue pairs on it. The launcher turns
+  node names into ranks, and the doctor checks these devices the way it
+  checks lane devices. Such a node takes one lane. Every rank sees the
+  layout in the rendezvous table and paces its bulk queue pairs for one
+  PCIe function and the most peers a port carries: 28.3 Gb/s on a chain of
+  four, 42.5 on a ring. Discovery and guided setup read the device for each
+  peer from the nodes' host routes, the end nodes of a chain included, and
+  take a port's GID from the routes' source address where the port carries
+  two. "Without a switch" in `docs/networking.md` has the setting, both
+  layouts and the forwarding that the middle nodes' cards do.
 - **Chat templates take the `list`, `unique` and `sort` filters.** Newer GLM
   templates order tool responses with them, and the engine refused such a
   template as unsupported. `unique` reads string lists. `sort` reads string

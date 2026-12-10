@@ -124,7 +124,7 @@ Every node then reaches its two neighbours directly, and each of the two
 pairs that are not neighbours goes through one node: `a` and `c` through
 `b`, and `b` and `d` through `c`. A queue pair sends and receives on one
 port, so a pair takes the same route in both directions. `b` and `c` keep
-the entries they have in the chain, and the end nodes get one each:
+the entries they have in the chain, and `a` and `d` get one each:
 
 ```dotenv
 DGPP_NODE_OVERRIDES='{"a":{"DGPP_ROCE_DEVICES":"rocep1s0f1","DGPP_ROCE_PEER_DEVICES":"d=rocep1s0f0"},"b":{"DGPP_ROCE_DEVICES":"rocep1s0f1","DGPP_ROCE_PEER_DEVICES":"a=rocep1s0f0"},"c":{"DGPP_ROCE_DEVICES":"rocep1s0f0","DGPP_ROCE_PEER_DEVICES":"d=rocep1s0f1"},"d":{"DGPP_ROCE_DEVICES":"rocep1s0f0","DGPP_ROCE_PEER_DEVICES":"a=rocep1s0f1"}}'
@@ -174,7 +174,7 @@ the same values as the defaults of its RoCE prompts. Each node takes the
 device most of its peers sit behind as its lane. A cable port that already
 has an address carries two GIDs once it gets the one for these routes. Name
 the new address as the routes' source (`ip route replace PEER/32 dev PORT
-src ADDRESS`) and discovery picks its GID; without a source it leaves both
+src ADDRESS`) and discovery picks its GID. Without a source it leaves both
 candidates to you.
 
 The bus paces bulk traffic for this layout on its own. Behind a switch it
