@@ -24,13 +24,6 @@ struct QuantMatrix {
   // the byte grid is read by the streaming MMA and the dequant bridge alone
   // (the loader keeps F32 for any matrix those cannot take).
   const uint8_t* scales_e8m0 = nullptr;
-  // The 128 x 128 F32 grid a re-encoded grid was built from (qwen4 plan 4e,
-  // 2026-12-09): the same power-of-two values at a sixteenth of the cells of
-  // the 32 x 32 grid loaders/fp8_ue8m0 writes, kept beside it so the decode
-  // GEMV's per-row scale reads touch four cells fewer per 128 rows. Null for
-  // every matrix that is not such a re-encode; a consumer that reads it takes
-  // 128 x 128 blocks (rs = cs = 7).
-  const float* scales_compact = nullptr;
   int64_t rows = 0;
   int64_t cols = 0;
   // The resident scale grid's block size per axis (Q2, 2026-09-09,
@@ -46,6 +39,13 @@ struct QuantMatrix {
   // CUtensorMap is `struct CUtensorMap_st`, forward-declared above so host-only
   // readers of this header need no CUDA include path.)
   const ::CUtensorMap_st* tma = nullptr;
+  // The 128 x 128 F32 grid beside a 32 x 32 grid that loaders/fp8_ue8m0
+  // wrote (engine.prefill_fp8_experts): the same power-of-two values, one
+  // cell per source block, so the decode GEMV's scale reads stay as dense as
+  // the checkpoint's own grid. Null for every other matrix. A reader of it
+  // takes 128 x 128 blocks (rs = cs = 7). It sits after the members a matrix
+  // built by position names (payload, scales, the e8m0 grid, rows, cols).
+  const float* scales_compact = nullptr;
   int64_t scale_rows() const { return (rows + scale_block_rows - 1) / scale_block_rows; }
   int64_t scale_cols() const { return (cols + scale_block_cols - 1) / scale_block_cols; }
   size_t scale_bytes() const {

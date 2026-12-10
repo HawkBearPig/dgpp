@@ -21,7 +21,7 @@ using dgpp::fp8_ue8m0::requant_matrix;
 
 // The reference's arithmetic, written independently of the implementation
 // (dequantize the whole block first, then amax, then re-encode).
-void reference_block(const std::vector<uint8_t>& codes, int64_t rows, int64_t cols, int64_t r0, int64_t r1,
+void reference_block(const std::vector<uint8_t>& codes, int64_t cols, int64_t r0, int64_t r1,
                      int64_t c0, int64_t c1, float s_old, std::vector<uint8_t>& out, float& sf_out) {
   float amax = 0.0f;
   std::vector<float> dq;
@@ -84,7 +84,7 @@ DGPP_TEST(fp8_ue8m0_matches_the_reference) {
     for (int bc = 0; bc < 2; ++bc) {
       std::vector<uint8_t> blk;
       float sf = 0.0f;
-      reference_block(codes, R, C, br * 128, br * 128 + 128, bc * 128, bc * 128 + 128, s128[br * 2 + bc], blk, sf);
+      reference_block(codes, C, br * 128, br * 128 + 128, bc * 128, bc * 128 + 128, s128[br * 2 + bc], blk, sf);
       for (int64_t r = 0; r < 128; ++r)
         for (int64_t c = 0; c < 128; ++c) {
           const size_t gi = static_cast<size_t>((br * 128 + r) * C + bc * 128 + c);

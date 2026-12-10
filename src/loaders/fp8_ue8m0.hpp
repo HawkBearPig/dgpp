@@ -28,6 +28,9 @@
 // each 128x128 block's sf replicated over its sixteen cells, as F32 powers
 // of two — kernels/moe_a8w4's W8 contract (read as their E8M0 exponents).
 #include <algorithm>
+#include <bit>
+#include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <thread>
 #include <vector>
