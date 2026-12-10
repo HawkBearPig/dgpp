@@ -1524,6 +1524,48 @@ struct Ctx {
   }
 };
 
+// Python's str.strip() with no argument removes the characters str.isspace()
+// names, and Jinja's trim filter is that call: space, the ASCII controls
+// \t \n \v \f \r and 0x1c to 0x1f, NEL (U+0085), the no-break space
+// (U+00A0) and the Unicode space separators (U+1680, U+2000 to U+200A,
+// U+2028, U+2029, U+202F, U+205F, U+3000). The byte length of such a
+// character at s[i], or 0.
+size_t python_space_at(std::string_view s, size_t i) {
+  const auto at = [&](size_t k) { return static_cast<unsigned char>(s[k]); };
+  const unsigned char c = at(i);
+  if (c == ' ' || (c >= 0x09 && c <= 0x0d) || (c >= 0x1c && c <= 0x1f)) return 1;
+  if (c == 0xC2 && i + 1 < s.size()) return (at(i + 1) == 0x85 || at(i + 1) == 0xA0) ? 2 : 0;
+  if (i + 2 >= s.size()) return 0;
+  const unsigned char d = at(i + 1), e = at(i + 2);
+  if (c == 0xE1) return (d == 0x9A && e == 0x80) ? 3 : 0;
+  if (c == 0xE2) {
+    if (d == 0x80 && ((e >= 0x80 && e <= 0x8A) || e == 0xA8 || e == 0xA9 || e == 0xAF)) return 3;
+    return (d == 0x81 && e == 0x9F) ? 3 : 0;
+  }
+  if (c == 0xE3) return (d == 0x80 && e == 0x80) ? 3 : 0;
+  return 0;
+}
+
+// s without the Python whitespace at its left end, its right end, or both.
+std::string python_strip(std::string_view s, bool left, bool right) {
+  size_t b = 0, e = s.size();
+  if (left)
+    while (b < e) {
+      const size_t n = python_space_at(s, b);
+      if (n == 0) break;
+      b += n;
+    }
+  if (right)
+    while (e > b) {
+      // The last character starts at most three continuation bytes back.
+      size_t start = e - 1;
+      while (start > b && e - start < 4 && (static_cast<unsigned char>(s[start]) & 0xC0) == 0x80) --start;
+      if (python_space_at(s.substr(0, e), start) != e - start) break;
+      e = start;
+    }
+  return std::string(s.substr(b, e - b));
+}
+
 struct Renderer {
   // Owned by this renderer, outside Ctx: macro frame replacement never resets
   // these counters. Each render() creates its own Renderer, including on error.
@@ -1653,9 +1695,10 @@ struct Renderer {
       return Value::boolean(method == 4 ? s.compare(0, p.size(), p) == 0
                                         : s.compare(s.size() - p.size(), p.size(), p) == 0);
     }
-    // strip() / rstrip() / lstrip() — Python's, over ' \t\n\r\x0b\x0c'
-    // without an argument, over the argument's characters with one (the
-    // GLM-4.7 template's rstrip('\n') / lstrip('\n'), 2026-09-10).
+    // strip() / rstrip() / lstrip() — Python's: over the whitespace
+    // str.isspace() names without an argument (python_strip), over the
+    // argument's characters with one (the GLM-4.7 template's rstrip('\n') /
+    // lstrip('\n'), 2026-09-10).
     const char* what = method == 6 ? "rstrip" : method == 7 ? "lstrip" : "strip";
     if (recv.kind() != Value::Kind::String) {
       std::string dbg = "kind=";
@@ -1665,8 +1708,8 @@ struct Renderer {
     }
     if (args.size() > 1 || (args.size() == 1 && args[0].kind() != Value::Kind::String))
       fail(ctx_.line, std::string(what) + "() takes at most one string argument");
-    static const char* kWs = " \t\n\r\x0b\x0c";
-    const std::string chars = args.empty() ? std::string(kWs) : args[0].as_string();
+    if (args.empty()) return Value::string_value(python_strip(recv.as_string(), method != 6, method != 7));
+    const std::string chars = args[0].as_string();
     const std::string& s = recv.as_string();
     size_t b = 0, e = s.size();
     if (method != 6) b = std::min(s.find_first_not_of(chars), s.size());
@@ -1908,106 +1951,6 @@ struct Renderer {
       }
       return Value::list_value(std::move(out));
     }
-    if (name == "sort") {
-      // Jinja's sort: the list sorted by an optional attribute, reverse
-      // optional. Jinja raises when a key is missing or two kinds are
-      // unordered; this interpreter defines a total order instead (a miss
-      // and None first, then numbers, then strings) so a render never
-      // depends on Python's TypeError. Strings fold case unless
-      // case_sensitive is set (Jinja's ignore_case postprocess), and the
-      // attribute may be a dotted path. reverse flips the comparison, not
-      // the output: equal keys keep their input order in both directions,
-      // as Python's sorted() does.
-      if (v.kind() != Value::Kind::List) fail(ctx_.line, "sort: not a list");
-      std::string attr;
-      bool reverse = false, case_sensitive = false;
-      for (const auto& [k, kv] : e.kwargs) {
-        if (k == "attribute") {
-          const Value a = eval(*kv);
-          if (!(a.kind() == Value::Kind::String)) fail(ctx_.line, "sort: attribute is not a string");
-          attr = a.as_string();
-        } else if (k == "reverse") {
-          reverse = eval(*kv).truthy();
-        } else if (k == "case_sensitive") {
-          case_sensitive = eval(*kv).truthy();
-        } else {
-          fail(ctx_.line, "sort: unsupported argument '" + k + "'");
-        }
-      }
-      if (!args.empty()) fail(ctx_.line, "sort: positional arguments are not supported");
-      if (attr.find(',') != std::string::npos)
-        fail(ctx_.line, "sort: a multi-attribute key is not supported");
-      std::vector<Value> items = v.as_list();
-      auto key_of = [&](const Value& item) -> Value {
-        if (attr.empty()) return item;
-        Value key = item;
-        for (size_t start = 0;;) {
-          const size_t dot = attr.find('.', start);
-          const std::string_view part = std::string_view(attr).substr(
-              start, dot == std::string::npos ? std::string::npos : dot - start);
-          key = key.get_attr(part);
-          if (dot == std::string::npos) break;
-          start = dot + 1;
-        }
-        return key;
-      };
-      auto fold = [&](const std::string& s) -> std::string {
-        if (case_sensitive) return s;
-        std::string out = s;
-        for (char& ch : out) {
-          if (static_cast<unsigned char>(ch) >= 0x80)
-            fail(ctx_.line, "sort: a string key outside ASCII needs case_sensitive=true");
-          if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch + 32);
-        }
-        return out;
-      };
-      // Undefined keys sort first; numbers before strings; a key kind
-      // outside that (a map/list) is refused rather than guessed.
-      auto rank = [](const Value& k) -> int {
-        switch (k.kind()) {
-          case Value::Kind::Undefined:
-          case Value::Kind::Null: return 0;
-          case Value::Kind::Bool:
-          case Value::Kind::Int:
-          case Value::Kind::Double: return 1;
-          case Value::Kind::String: return 2;
-          default: return -1;
-        }
-      };
-      struct Keyed {
-        Value key;
-        std::string text;  // the folded string, empty for the other kinds
-        size_t index = 0;
-      };
-      std::vector<Keyed> keyed;
-      keyed.reserve(items.size());
-      for (size_t i = 0; i < items.size(); ++i) {
-        Keyed k;
-        k.key = key_of(items[i]);
-        const int r = rank(k.key);
-        if (r < 0) fail(ctx_.line, "sort: a key is not a scalar");
-        if (r == 2) k.text = fold(k.key.as_string());
-        k.index = i;
-        keyed.push_back(std::move(k));
-      }
-      std::stable_sort(keyed.begin(), keyed.end(), [&](const Keyed& a, const Keyed& b) {
-        const int ra = rank(a.key), rb = rank(b.key);
-        int c = 0;
-        if (ra != rb) {
-          c = ra < rb ? -1 : 1;
-        } else if (ra == 1) {
-          const double da = a.key.as_double(), db = b.key.as_double();
-          c = da < db ? -1 : db < da ? 1 : 0;
-        } else if (ra == 2) {
-          c = a.text < b.text ? -1 : b.text < a.text ? 1 : 0;
-        }
-        return reverse ? c > 0 : c < 0;
-      });
-      std::vector<Value> out;
-      out.reserve(items.size());
-      for (const Keyed& k : keyed) out.push_back(std::move(items[k.index]));
-      return Value::list_value(std::move(out));
-    }
     if (name == "replace") {
       if (v.kind() != Value::Kind::String || args.size() != 2 ||
           args[0].kind() != Value::Kind::String ||
@@ -2059,14 +2002,9 @@ struct Renderer {
         return Value::integer(static_cast<int64_t>(utf8_length(v.as_string())));
       fail(ctx_.line, "length: not a list/map/string");
     }
-    if (name == "trim") {  // Python str.strip(), the whitespace set
+    if (name == "trim") {  // Python str.strip(): the whitespace str.isspace() names
       if (v.kind() != Value::Kind::String) fail(ctx_.line, "trim: not a string");
-      const std::string& x = v.as_string();
-      const char* ws = " \t\n\r\x0b\x0c";
-      const size_t b = x.find_first_not_of(ws);
-      if (b == std::string::npos) return Value::string_value("");
-      const size_t e = x.find_last_not_of(ws);
-      return Value::string_value(x.substr(b, e - b + 1));
+      return Value::string_value(python_strip(v.as_string(), true, true));
     }
     if (name == "default") {  // undefined -> the default; the two-value
                               // form (fallback, true) adds the truthiness

@@ -450,28 +450,23 @@ DGPP_TEST(chat_template_sort_keeps_ties_in_input_order) {
         "cab|abc");
 }
 
-DGPP_TEST(chat_template_sort_folds_string_case_and_follows_dotted_attributes) {
-  // Jinja's string sort folds case unless case_sensitive is set.
-  equal(render("{% for c in ['B', 'a']|sort %}{{ c }}{% endfor %}|"
-               "{% for c in ['B', 'a']|sort(case_sensitive=true) %}{{ c }}{% endfor %}"),
-        "aB|Ba");
-  const auto nested = [](int64_t k, const char* v) {
-    Value::Members inner;
-    inner.emplace_back("k", Value::integer(k));
-    Value::Members m;
-    m.emplace_back("m", Value::map_value(std::move(inner)));
-    m.emplace_back("v", Value::string_value(v));
-    return Value::map_value(std::move(m));
-  };
-  const Value xs = Value::list_value({nested(2, "a"), nested(1, "b")});
-  equal(render("{% for x in xs|sort(attribute='m.k') %}{{ x.v }}{% endfor %}", {{"xs", xs}}), "ba");
-  // A miss sorts first: Jinja raises on the missing key, the interpreter's
-  // total order (miss/None, numbers, strings) keeps the render defined.
-  equal(render("{{ ([{'k': 2}, {}, {'k': 1}]|sort(attribute='k'))|tojson }}"),
-        "[{}, {\"k\": 1}, {\"k\": 2}]");
-  rejects("\n{{ ['\xC3\xA9', 'a']|sort }}", {},
-          "sort: a string key outside ASCII needs case_sensitive=true");
-  rejects("\n{{ [1, 2]|sort(attribute='a,b') }}", {}, "sort: a multi-attribute key is not supported");
+DGPP_TEST(chat_template_trim_and_strip_remove_python_whitespace) {
+  // Jinja's trim is Python's str.strip(): the characters str.isspace()
+  // names, the no-break space and the ideographic space among them.
+  const std::string ws =
+      " \t\n\x0b\x0c\r\x1c\x1f\xC2\x85\xC2\xA0\xE1\x9A\x80\xE2\x80\x80\xE2\x80\x8A\xE2\x80\xA8\xE2\x80\xA9\xE2\x80\xAF"
+      "\xE2\x81\x9F\xE3\x80\x80";
+  equal(render("[{{ x|trim }}]", {{"x", Value::string_value(ws + "a b" + ws)}}), "[a b]");
+  equal(render("[{{ x|trim }}]", {{"x", Value::string_value(ws)}}), "[]");
+  equal(render("[{{ x.strip() }}|{{ x.lstrip() }}|{{ x.rstrip() }}]",
+               {{"x", Value::string_value("\xC2\xA0 a \xE3\x80\x80")}}),
+        "[a|a \xE3\x80\x80|\xC2\xA0 a]");
+  // Not whitespace to Python: the zero-width space, the byte order mark, a
+  // sign and a punctuation mark that share a lead byte with a space.
+  for (const std::string keep : {"\xE2\x80\x8B", "\xEF\xBB\xBF", "\xE2\x80\x8B" "x" "\xE2\x80\x8B", "\xC2\xA9", "\xE3\x80\x81"})
+    equal(render("[{{ x|trim }}]", {{"x", Value::string_value(keep)}}), "[" + keep + "]");
+  // An argument still names its own characters.
+  equal(render("[{{ x.strip('\\n') }}]", {{"x", Value::string_value("\n a \n")}}), "[ a ]");
 }
 
 DGPP_TEST(chat_template_dict_get_takes_an_optional_default) {
