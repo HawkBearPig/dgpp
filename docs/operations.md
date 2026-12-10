@@ -7,6 +7,24 @@ Other model templates use the same launcher with their own memory and
 engine settings. See the [configuration reference](configuration.md) for
 settings, defaults and their effects.
 
+For LoRA adapter loading or access to logits and activations, see
+[runtime adapters and research inference](runtime-adapters.md). Adapter serving
+uses `engine.runtime_adapters=true` and `engine.runtime_adapter_path`; the
+launcher stages the bundle on every node, and each server validates it against
+the base checkpoint. Changing the adapter requires restarting the serving world.
+Startup verifies metadata and factor hashes without scanning base weight contents.
+Set `engine.runtime_adapter_verify_weights=true` for full base-weight hashing on
+every rank, with per-shard progress logs; this can add minutes to startup.
+The shipped Mixed346 template retains its graphs, MTP, prefix caching and
+memory formats with the adapter flag and path added. The guide lists other
+supported settings and compatibility bounds.
+
+Inspection and tensor capture use a separate worker with
+`engine.heretic_research=true`. Inspection reads metadata only; the worker
+loads the checkpoint on demand across one, two or four nodes. Its launcher
+owns separate process records and research ports. Reserve the participating
+nodes for the worker and stop it before starting a serving deployment there.
+
 ## Sampling penalty defaults
 
 Set `engine.repetition_penalty`, `engine.frequency_penalty` and
@@ -53,6 +71,32 @@ defaults to `OFF`; leaving it unspecified keeps the existing algorithm.
 It is a CMake setting, not a deployment JSON field or environment variable.
 Use the same build setting on all ranks. See the
 [CPU replay procedure](json-mask-performance.md) for scope, controls and tests.
+
+## Transcript comparison diagnostics
+
+`scripts/serve_load.py` and `scripts/timed_load.py` accept
+`--isolation C --json-out RUN.json` with C from 2 through 16 to compare
+prompt 0 alone with the same prompt alongside C-1 companions. Values 0
+and 1 skip the comparison. A text or completion-token-count mismatch
+still exits unsuccessfully. The JSON report is saved before that exit,
+with an `isolation` object containing the complete solo and batched response
+records, separate text and token-count match flags, and the first differing
+Unicode code-point index (null when the texts match). The timed client also
+saves the comparison before its final scheduler-counter check. If that
+check fails, the client records `isolation.counter_reconciliation_error`
+and exits unsuccessfully even when the transcripts match. Isolation requests
+are separate from measured `phases`, which remain empty on either failure.
+
+Isolation response records include the effective JSON `request` body,
+including any retry without the thinking toggle. Measured phase records
+retain the prompt hash. Isolation requests use temperature zero
+even when `--temperature` selects sampled throughput phases, and both
+clients reject non-finite temperatures. The top-level thinking fields
+describe measured phase requests, or the requested mode if none ran.
+Read the isolation response records for any isolation-only fallback.
+Successful comparisons remain in the report as later phases are saved. This preserves
+evidence for investigating a mismatch without establishing its numerical
+cause or changing the exact comparison requirement.
 
 ## MiMo native MTP and prefill options
 
@@ -163,6 +207,7 @@ its node.
 | `cluster_deepseek-v4.1-flash-1017_mxfp4-fp8_w4.example.json` | DeepSeek-V4.1-Flash-1017 (the refined weights, the same architecture) as shipped, the V4.1-Flash shape; the indexer budget is a key (`engine.index_topk`, the checkpoint's 512 as shipped, 2048 priced in the card) |
 | `cluster_mimo-v2.6-flash_mxfp4-fp8_w{4,2}.example.json` | MiMo-V2.6-Flash as shipped (MXFP4 experts, fp8 dense, the BF16 matrices in their 12-bit form), four nodes with a 128K BF16 K/V pool or two nodes with a 256K K/V pool in the fp8 row form (`kv_dtype`), four request slots, MTP depth 1 |
 | `cluster_flint_fp8-nvfp4_w{1,2,4}.example.json` | Flint as shipped (the routed experts in the export's per-projection FP8 / NVFP4 formats, every BF16 matrix the GEMM interface serves in its 12-bit form), one, two or four nodes, a 512K BF16 K/V pool, eight request slots, no draft head (`mtp` off) |
+| `cluster_inkling-2-mini_nvfp4-mxfp8_w{1,2,4}.example.json` | Inkling 2 Mini as shipped (NVFP4 and MXFP8 routed experts under the checkpoint's activation recipe, the BF16 decode matrices in their 12-bit form), one, two or four nodes, the same matrices kept in BF16 for verify passes of several requests (`"bf12+bf16"`), a BF16 K/V pool of 384K, 768K or 1.5M tokens with one plane per layer visit and per draft layer, eight request slots, the bundled draft model with a scheduled verify depth, image inputs |
 
 One template per model, quant and world (2026-09-14): the modes a template
 does not name are knobs — `--no-mtp` for the plain T=1 world, `--mtp-depth N`,
@@ -346,6 +391,14 @@ the head process every two seconds; an exit reports its status and ten
 untruncated trailing log lines, then triggers peer cleanup. A living process
 that does not become ready still reaches the journal or HTTP timeout.
 
+The HTTP wait is 600 s, or 1,200 s with
+`engine.runtime_adapter_verify_weights`. A first boot builds every rank's
+weight image from the checkpoint and can need longer than that. When rank 0's
+log shows an image with layers missing, the launcher says so and waits up to
+an hour. `up --ready-timeout SECONDS` sets the wait yourself, which a boot
+needs when only a peer has an image to build. A boot that is stopped keeps
+the layers it wrote, and the next one builds the rest.
+
 `engine.kv_capacity` is one shared token pool across request slots, not a
 per-slot allocation multiplied by `engine.max_concurrency`. Four simultaneous
 262,144-token requests need 1,048,576 tokens plus prefix-snapshot bookkeeping
@@ -362,7 +415,7 @@ one fixed cache capacity for every deployment.
 
 **The same hybrid on two nodes.** Each rank then holds 94.71 GiB of weights
 instead of 50.74 GiB, which leaves about 12 GiB for the context once the
-4 GiB headroom is reserved (8 until 2026-09-12, 5 for a day; the residual after the plan check measured flat at 2.4–2.8 GiB and a one-hour soak held at 4). At four request slots with MTP the draft block's
+3 GiB headroom is reserved (a serving process holds 2.3 to 2.8 GiB beyond its plan, whatever the context or the load). At four request slots with MTP the draft block's
 hidden cache is what binds, so `cluster_glm-5.3-flash_nvfp4-fp8_w2.json`
 takes the latent cache to FP8 and settles at 163,840 tokens: 106.57 GiB
 planned against the 115.1 to 115.6 GiB these nodes report at boot. The boot's
@@ -613,6 +666,22 @@ needed for rollback.
   connect retrying within the same 120 s window. `up` encodes that order:
   the head, then the peers as soon as the journal listens.
 
+### CPU use of a serving rank
+
+Each rank keeps two threads on cores of their own: the bus engine, pinned to
+a fast core, and the serving thread while it decodes. On a GB10 both wait
+with `WFET`, a processor instruction that holds the core in a low-power
+state until the word the thread waits for is written. The thread never
+leaves its core, so `top` and `/proc` report it at 100 % whether it is
+working or parked. `perf stat -e cycles -t <tid>` tells the two apart: a
+parked thread runs a few percent of the core's cycles.
+
+An idle rank's engine parks once the decode graphs are captured. Every rank
+logs `host waits: park on the awaited word (WFET)` at startup, and its
+engine logs how many times it parked when it stops. On a CPU without `WFET`
+both threads poll instead and the startup line says so. The engine then
+holds a core at its full clock for as long as the rank runs.
+
 ### Memory on a serving node
 
 For prefix caching, size the snapshot arena and KV pool separately. Startup
@@ -633,24 +702,30 @@ check their allocations before loading:
   hidden cache, every activation and scratch buffer, the prefix cache
   arena and the engine's own buffers, from the same formulas the
   constructors use — logs it itemized, and refuses to boot (exit 1, the
-  world never forms) when the plan plus 4 GiB of headroom exceeds the
-  node's free memory. The refusal names the largest items and the largest
+  world never forms) when the plan and the driver's page records (1.35 %
+  of the plan) exceed the node's available memory (the kernel's
+  `MemAvailable`). The check keeps no margin and logs what the plan
+  leaves. `engine.memory_headroom_gib` sets memory aside for whatever else
+  the node runs. The refusal names the largest items and the largest
   `kv_capacity` the node would hold as configured. `dgpp-serve --config
   /path/to/cluster.resolved.json --rank R --memory-plan` runs the check alone and
-  exits 0 or 1. A standalone run reads about 0.6 GiB more free memory than a
-  boot does, because a booting rank locks its pinned memory before it plans;
-  leave that much slack when sizing `kv_capacity` from one, or read the
-  ceiling out of a refusal.
-- the loader's own check that the resident footprint (+ 4 GiB headroom)
-  fits the device's free memory remains as the second line and fails
-  immediately with a clear message — never three minutes into a load.
+  exits 0 or 1. A standalone run reads more available memory than a boot
+  does, because a booting rank has its bus buffers and libraries up before
+  it plans. The difference grows with the width of the model's bus slots
+  and is 1.7 GiB on Ergo. Leave that much slack when sizing `kv_capacity` from
+  one, or read the ceiling out of a refusal.
+- the loader's own check that the resident footprint, its staging mirror
+  and the driver's page records for both fit the node's available memory
+  remains as the second line and fails immediately with a clear message —
+  never three minutes into a load.
 - the loader reads each source tensor exactly once (prefetch, copy, drop),
   keeping the checkpoint page cache bounded during loading; the checkpoint's
   mmaps are released the
   moment the last layer is on the device (`GlmLayerStream::release_sources`).
-- the process *tries* to lock its memory (`mlockall(MCL_CURRENT)`, before
-  the model is constructed) as a safety net against swap-in faults in the
-  decode loop. This is optional: with the one-pass loader a rank with the
+- the process *tries* to lock its memory (`mlockall` with `MCL_CURRENT |
+  MCL_ONFAULT`, before the model is constructed) as a safety net against
+  swap-in faults in the decode loop. A page is locked once it is touched,
+  so the unused text of the CUDA libraries stays on disk. This is optional: with the one-pass loader a rank with the
   pin off measured identically (p99 46 ms, 0 stalls, no swap traffic over
   1000 steps). A finite `RLIMIT_MEMLOCK` is logged, not warned about;
   `DGPP_MLOCK=off` skips the attempt. RDMA registration still requires a
@@ -936,8 +1011,20 @@ prefill at the prompt's first structural boundary past its start (a long
 system prompt's end), where the next conversation under that prompt or the
 turn after a client-side compaction attaches. Both are world settings pushed
 to every peer; `/v1/metrics` shows them under `prefix_cache` as `min_tokens`
-and `head_cuts`, with `head_snapshots` counting the head entries taken. See
-[the sizing guide](prefix-cache.md).
+and `head_cuts`, with `head_snapshots` counting the head entries taken.
+`engine.prefix_partial_hits` (`--prefix-partial-hits`,
+`--no-prefix-partial-hits`, default on) lets a prompt that differs from every
+entry before a stored position open on the tokens it shares with the nearest
+one, on model families whose cached state is the KV rows alone. `/v1/metrics`
+counts those admissions as `partial_hits`. `engine.prefix_tail_snapshots`
+(`--prefix-tail-snapshots`, `--no-prefix-tail-snapshots`, default on) keeps a
+finished answer's entry at its last token when the answer ended partway
+through a multi-token step, on families that can save a request's state
+behind its position. `/v1/metrics` counts those as `tail_snapshots`.
+`engine.model_call_text` (`--model-call-text`, `--no-model-call-text`, default
+on) writes a tool call from the history as the model wrote it when the client
+returns the same arguments in another spelling, on models whose template
+writes argument text as given. See [the sizing guide](prefix-cache.md).
 
 Unfinished prefills share the selected budget in deterministic arrival order,
 with rotation when the budget cannot cover them all. Short prompts can
@@ -1066,7 +1153,9 @@ cost with the draft, default 28), `mtp_schedule_lambda`
 default, is the reservation rate `1 / (base + row)` — a verify row is
 taken only when it beats a plain step's rate), `mtp_schedule_min_depth`
 (`--mtp-schedule-min-depth`, the fewest drafts a step verifies, default
-1). The scheduled path gives up the pipelined replay's launch-ahead (the
+1), `mtp_schedule_max_live` (`--mtp-schedule-max-live`, default 0: past
+that many live requests a step verifies and drafts the minimum depth
+only, the pass a fixed depth of the minimum runs). The scheduled path gives up the pipelined replay's launch-ahead (the
 graph to launch is not known until the previous replay's confidence is
 published at its tail), so a stream that stays at the full block pays the
 graph launch (~0.5 ms a step) for nothing; the win is on the streams the
@@ -1177,8 +1266,10 @@ longer and decode at 32K–512K of context 3–8 % slower per pass. The keys'
 documentation is in [configuration](configuration.md#deepseek-v41-index-budget).
 
 **The opt-in prefill levers** (`engine.prefill_bf16_partials`,
-`engine.prefill_fold_scales`, `engine.prefill_fp8_gemm`; `--prefill-bf16-partials`,
-`--prefill-fold-scales`, `--prefill-fp8-gemm`; each default off) trade the
+`engine.prefill_fold_scales`, `engine.prefill_fp8_gemm`,
+`engine.prefill_fp8_experts`; `--prefill-bf16-partials`,
+`--prefill-fold-scales`, `--prefill-fp8-gemm`, `--prefill-fp8-experts`;
+each default off) trade the
 prefill's exact arithmetic for speed within the quantized model's tolerance
 — none is bitwise the default chain, so a deployment that turns one on can
 serve transcripts that differ from the default's; the benchmarks list a
@@ -1199,7 +1290,14 @@ setting (the config digest carries them). Measured on the AutoRound hybrid
 cold prefill, the fp8 GEMM 0 to −3 %, the fold no gain (+3 % at 32K); the
 first two together −3 to −6 % with HumanEval / GSM8K / extraction inside the
 default chain's band, which is why the AutoRound template turns those two
-on and no template turns on the fold.
+on and no template turns on the fold. `prefill_fp8_experts` is the Qwen4
+family's routed-expert setting, and the other families refuse it by name.
+It re-encodes the block-FP8 experts at load to power-of-two scales and runs
+the prefill's routed multiplies on the block-scaled tensor cores. Decode
+reads the re-encoded weights as well, so it is the one setting of this
+group that also changes decode. No template turns it on. The config digest
+names each of these settings when it is on, so a persistent NVMe cache
+written under one of them is not adopted without it.
 
 **The expert GEMM's form and companions** (`engine.expert_gemm`,
 `engine.expert_gemm_prefetch`, `engine.expert_tile_list`,

@@ -60,12 +60,12 @@
 #include "kernels/bf12_companions.hpp"
 #include "kernels/draft_head.hpp"
 #include "kernels/gemm.hpp"
-#include "kernels/glm_spec.hpp"
+#include "kernels/spec_step.hpp"
 #include "kernels/l2_prefetch.hpp"
 #include "kernels/latent_format.hpp"
-#include "models/glm/moe_layer.hpp"
+#include "models/moe_layer.hpp"
 #include "models/mimo/config.hpp"
-#include "models/mimo/kv_pool.hpp"
+#include "models/kv_pool.hpp"
 #include "models/mimo/layers.hpp"
 #include "models/mimo/loader.hpp"
 
@@ -92,7 +92,7 @@ class MimoModel : public SessionModel<MimoModel> {
   // batch's row ceiling — the slots times the verify rows per request (1 +
   // the MTP depth), the serving app's derivation (engine/decode_outputs.hpp);
   // 0 = kDecodeRows, the floor.
-  // kv_format: the K/V pool's storage (models/mimo/kv_pool.hpp: bf16, or the
+  // kv_format: the K/V pool's storage (models/kv_pool.hpp: bf16, or the
   // fp8 row form per head — engine.kv_dtype).
   MimoModel(const MimoTextConfig& cfg, const std::string& checkpoint_dir, int max_tokens,
             int64_t max_cache_tokens, MimoResidency residency = MimoResidency::Streaming,
@@ -135,7 +135,7 @@ class MimoModel : public SessionModel<MimoModel> {
   using Base::session_snapshot_bytes;
 
   const MimoTextConfig& config() const { return cfg_; }
-  const MimoKvPool& kv_pool() const { return pool_; }
+  const KvPool& kv_pool() const { return pool_; }
   LatentFormat kv_format() const { return pool_.shape().format; }
   // Route traces on the eager DECODE rows too (the prefill walk's are
   // always staged while the core's route traces are on): the decode
@@ -147,7 +147,11 @@ class MimoModel : public SessionModel<MimoModel> {
   // ---- the session core's hooks (engine/session_model.hpp) --------------------
   Outputs run_rows(const RowRun& run);
   void reset_slot_state(int req);
-  GlmSpecSegments spec_segments(int req, int snapshot_row0 = 0) const;
+  SpecSegments spec_segments(int req, int snapshot_row0 = 0) const;
+  // The snapshot is the pool's blocks and the two counters unless the
+  // native draft keeps its history rows in it: without them a request may
+  // open on the first tokens of a deeper snapshot.
+  bool attaches_within_snapshot() const { return !native_mtp(); }
   size_t snapshot_state_bytes() const { return kSnapshotStamp; }
   size_t draft_state_bytes() const {
     return native_mtp() ? size_t(kNativeHistoryRows) * cfg_.hidden_size * 2 : 0;
@@ -157,8 +161,8 @@ class MimoModel : public SessionModel<MimoModel> {
   void read_state_snapshot(int, const uint8_t*) {}
   void read_draft_snapshot(int req, const uint8_t* src);
   bool has_pool() const { return true; }
-  MimoKvPool& pool() { return pool_; }
-  const MimoKvPool& pool() const { return pool_; }
+  KvPool& pool() { return pool_; }
+  const KvPool& pool() const { return pool_; }
   void graph_prepare();
   void mtp_run_rows(int req, const int64_t* tokens, int64_t first_pos, int T, bool decode_row,
                     bool capture, int head_rows, int batch_requests, int hidden_row = 0);
@@ -183,7 +187,7 @@ class MimoModel : public SessionModel<MimoModel> {
   static constexpr size_t kSnapshotStamp = 16;
 
   void build_layer_objects(const MimoLayerResident& r);
-  static GlmMoeWeights moe_view(const MimoMoeResident& m);
+  static MoeWeights moe_view(const MimoMoeResident& m);
   int moe_ordinal(int layer) const { return moe_ordinal_[static_cast<size_t>(layer)]; }
   int table_slots() const;
   int pool_layers() const { return cfg_.num_hidden_layers + (mtp_ ? cfg_.mtp_layers_loaded : 0); }
@@ -238,16 +242,16 @@ class MimoModel : public SessionModel<MimoModel> {
   size_t gemm_ws_bytes_ = 0;
   MimoGemmWorkspace gw_;
   MimoGlobalsResident globals_;
-  GlmMoeConfig moe_cfg_;
+  MoeConfig moe_cfg_;
   int n_split_ = 32;
   std::vector<int> moe_ordinal_;  // [layers + 1]: the MoE layer's slot (the draft's last), -1 for dense
 
   // Layer objects (built at first use, rebound per layer).
   std::unique_ptr<MimoAttentionLayer> attn_;
   std::unique_ptr<MimoDenseMlp> dense_;
-  std::unique_ptr<GlmMoeLayer> moe_;
+  std::unique_ptr<MoeLayer> moe_;
 
-  MimoKvPool pool_;  // every layer's paged K/V (the draft's too)
+  KvPool pool_;  // every layer's paged K/V (the draft's too)
 
   // Activations [M rows] (the token rows, the head's outputs and the tail
   // mirrors are the core's).
@@ -279,13 +283,13 @@ class MimoModel : public SessionModel<MimoModel> {
   // The early (normal-priority) prefetch of the next layer's projection
   // from fold 1 on, sized to the fold's idle DRAM time (0: off; an
   // experiment behind DGPP_MIMO_EARLY_QKV_MB together with the fp4 slot
-  // kernels' streaming loads, -DDGPP_FP4_SLOT_STREAMING=1).
+  // kernels' streaming loads, the gate/up launcher's `streaming`).
   size_t early_qkv_bytes_ = 0;
   void prefetch_ffn_side(const MimoLayerResident& r);
   void prefetch_attention_side(int layer);
   void prefetch_head();
   void prefetch_attn(const MimoAttnResident& a);
-  void prefetch_fp8(const GlmQuantMatrix& m);
+  void prefetch_fp8(const QuantMatrix& m);
   void prefetch_bf16_view(const uint16_t* w, size_t bytes);
   bool bf16_side_grants_ = false;  // the raw bf16 matrices are side grants (bf12-only residency)
 

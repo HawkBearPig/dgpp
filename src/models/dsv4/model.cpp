@@ -119,7 +119,10 @@ Dsv4Model::Dsv4Model(const Dsv4Config& cfg, const std::string& checkpoint_dir, i
   if (embed_sharded_ && boundary == nullptr)
     throw std::invalid_argument("Dsv4Model: a vocab-sharded embedding needs the boundary reducer (world > 1)");
   if (residency == Dsv4Residency::Resident) {
-    for (int l = 0; l < (mtp ? cfg_.max_layer() : cfg_.num_hidden_layers); ++l) (void)loader_.load_layer(l);
+    // Eager load, parallel when DGPP_PRELOAD_THREADS asks (unset keeps the
+    // serial loop); release_sources() still runs once everything is up.
+    loader_.load_layers_parallel(0, (mtp ? cfg_.max_layer() : cfg_.num_hidden_layers),
+                                 loader_preload_threads());
     loader_.release_sources();
   }
   log_memory_ledger("dsv4: layers resident, sources released");
@@ -328,7 +331,7 @@ Dsv4Model::MemoryPlan Dsv4Model::plan_memory(const Dsv4Config& cfg, int max_toke
   size_t staging = 0;
   if (residency == Dsv4Residency::Resident) {
     plan.add("model weights (resident)", Dsv4LayerStream::resident_bytes(cfg, tp_rank, tp_world, head, mtp));
-    staging = Dsv4LayerStream::staging_plan_bytes(cfg, tp_rank, tp_world, head, mtp);
+    staging = Dsv4LayerStream::staging_plan_bytes(cfg, tp_rank, tp_world, head, mtp, loader_preload_threads());
   } else {
     size_t largest = 0;
     for (int l = 0; l < (mtp ? cfg.max_layer() : cfg.num_hidden_layers); ++l)
@@ -366,10 +369,10 @@ Dsv4Model::MemoryPlan Dsv4Model::plan_memory(const Dsv4Config& cfg, int max_toke
     plan.add("draft head screen (a block-FP8 copy of the lm head slice)",
              V * H + ((V + 127) / 128) * ((H + 127) / 128) * sizeof(float));
   {
-    const GlmMoeConfig moe_cfg = cfg.moe_config(static_cast<int>(geo.local_inter));
+    const MoeConfig moe_cfg = cfg.moe_config(static_cast<int>(geo.local_inter));
     const int slots = residency == Dsv4Residency::Resident ? (mtp ? cfg.max_layer() : cfg.num_hidden_layers) : 0;
     size_t moe_pinned = 0;
-    const size_t moe_dev = GlmMoeLayer::scratch_bytes(moe_cfg, max_tokens, rows, slots, &moe_pinned);
+    const size_t moe_dev = MoeLayer::scratch_bytes(moe_cfg, max_tokens, rows, slots, &moe_pinned);
     plan.add("moe scratch (routed slots, shared expert, graph tables)", moe_dev, moe_pinned);
   }
   if (staging > 0) {
@@ -418,8 +421,8 @@ Dsv4AttnWeights Dsv4Model::attn_view(const Dsv4LayerResident& r, int layer) cons
   return w;
 }
 
-GlmMoeWeights Dsv4Model::moe_view(const Dsv4MoeResident& m) const {
-  GlmMoeWeights w;
+MoeWeights Dsv4Model::moe_view(const Dsv4MoeResident& m) const {
+  MoeWeights w;
   w.router_gate = m.router;
   // A hash layer has no selection bias (its experts come from the table).
   w.router_bias = m.router_bias != nullptr ? m.router_bias : zero_bias_;
@@ -440,7 +443,7 @@ void Dsv4Model::build_layer_objects(const Dsv4LayerResident& r) {
   if (!moe_) {
     const int slots =
         loader_.residency() == Dsv4Residency::Resident ? (mtp_ ? cfg_.max_layer() : cfg_.num_hidden_layers) : 0;
-    moe_ = std::make_unique<GlmMoeLayer>(moe_view(r.moe), moe_cfg_, max_tokens_, max_decode_rows_, slots);
+    moe_ = std::make_unique<MoeLayer>(moe_view(r.moe), moe_cfg_, max_tokens_, max_decode_rows_, slots);
   } else {
     moe_->rebind(moe_view(r.moe));
   }
@@ -710,7 +713,7 @@ void Dsv4Model::draft_chain_row(int req, const int64_t* tokens, bool capture, in
 // ---------------------------------------------------------------------------
 // The decode walk's boundary prefetch windows (bit-identical on or off).
 // ---------------------------------------------------------------------------
-void Dsv4Model::prefetch_fp8(const GlmQuantMatrix& m) {
+void Dsv4Model::prefetch_fp8(const QuantMatrix& m) {
   if (m.payload) prefetch_.add(m.payload, static_cast<size_t>(m.rows) * static_cast<size_t>(m.cols));
   if (m.scales) prefetch_.add(m.scales, m.scale_bytes());
 }
@@ -731,7 +734,7 @@ void Dsv4Model::prefetch_ffn_side(const Dsv4LayerResident& r) {
   prefetch_mhc(r.mhc.ffn_fn, r.ffn_norm);
   if (r.moe.router) prefetch_.add(r.moe.router, static_cast<size_t>(cfg_.n_routed_experts) * H * 2);
   if (r.moe.router_bias) prefetch_.add(r.moe.router_bias, static_cast<size_t>(cfg_.n_routed_experts) * 4);
-  for (const GlmQuantMatrix& m : r.moe.shared) prefetch_fp8(m);
+  for (const QuantMatrix& m : r.moe.shared) prefetch_fp8(m);
 }
 
 // Before the MoE fold (and at the walk's start for the first layer): the
@@ -1041,7 +1044,7 @@ void Dsv4Model::enqueue_layer_overlap(const Dsv4LayerResident& r, int layer, int
   // The expert chain over every row (its cost is the weights it decodes);
   // then the accumulation per block, so block B's runs under A's fold.
   uint16_t* ffn_out = y_;
-  moe_->enqueue_prefill_phased(x_, T, stream_, decode_prefix, ffn_out);
+  moe_->enqueue_prefill_phased(x_, T, stream_, decode_prefix, ffn_out, rows.pos);
   moe_->set_hash_routing(nullptr, nullptr, 0);
   moe_->accumulate_prefill_rows(ffn_out, T, 0, TA, stream_, decode_prefix);
   const bool ffn_a = begin_fold(ffn_out, 0, TA);
@@ -1133,9 +1136,9 @@ void Dsv4Model::enqueue_layer(const Dsv4LayerResident& r, int layer, int T, cons
   // A hash layer's experts come from its token table (the rows' tokens).
   if (r.moe.tid2eid != nullptr) moe_->set_hash_routing(r.moe.tid2eid, rows.tokens, cfg_.vocab_size);
   if (rows.decode)
-    moe_->enqueue_decode(x_, ffn_out, T, nullptr, stream_, rows.moe_table_slot);
+    moe_->enqueue_decode(x_, ffn_out, T, nullptr, stream_, rows.moe_table_slot, rows.pos);
   else
-    moe_->enqueue_prefill(x_, ffn_out, T, rows.trace, stream_, decode_prefix);
+    moe_->enqueue_prefill(x_, ffn_out, T, rows.trace, stream_, decode_prefix, rows.pos);
   moe_->set_hash_routing(nullptr, nullptr, 0);
   if (pf) {
     // The next layer of the walk: a backbone layer's successor, a draft

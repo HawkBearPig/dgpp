@@ -1,6 +1,6 @@
 #include "kernels/qwen_ple.hpp"
 // The on-device greedy pick (kernels/glm_pick.hpp) and the step's device
-// commit (kernels/glm_spec.hpp) against their host oracles: glm_pick_local's top-2 vs sample::local_max plus the gen
+// commit (kernels/spec_step.hpp) against their host oracles: glm_pick_local's top-2 vs sample::local_max plus the gen
 // log's runner-up scan; glm_pick_verdict's merge vs sample::merge_greedy
 // and its judge vs judge_verify, over a SIMULATED world (each rank's table
 // produced by the kernel on its slice, the fold emulated as an exact host
@@ -25,7 +25,7 @@
 #include "kernels/glm_norm.hpp"
 #include "kernels/pick.hpp"
 #include "kernels/sample_pick.hpp"
-#include "kernels/glm_spec.hpp"
+#include "kernels/spec_step.hpp"
 #include "sample/sampler.hpp"
 #include "models/glm/speculative.hpp"
 
@@ -438,13 +438,13 @@ DGPP_TEST(spec_positions_rows64_fills_upper_half_and_rejects_overflow) {
   auto* out = device_alloc<int64_t>(dgpp::kPickMaxRows);
   DGPP_CUDA_OK(cudaMemcpy(pos, &start, sizeof(start), cudaMemcpyHostToDevice));
   DGPP_CUDA_OK(cudaMemset(out, 0xff, dgpp::kPickMaxRows * sizeof(int64_t)));
-  dgpp::glm_spec_positions(pos, dgpp::kPickMaxRows, INT64_MAX, out, nullptr);
+  dgpp::spec_positions(pos, dgpp::kPickMaxRows, INT64_MAX, out, nullptr);
   std::vector<int64_t> got(dgpp::kPickMaxRows);
   DGPP_CUDA_OK(cudaMemcpy(got.data(), out, dgpp::kPickMaxRows * sizeof(int64_t), cudaMemcpyDeviceToHost));
   for (int r = 0; r < dgpp::kPickMaxRows; ++r) require(got[r] == start + r, "full-row position coverage");
   bool rejected = false;
   try {
-    dgpp::glm_spec_positions(pos, dgpp::kPickMaxRows + 1, INT64_MAX, out, nullptr);
+    dgpp::spec_positions(pos, dgpp::kPickMaxRows + 1, INT64_MAX, out, nullptr);
   } catch (const std::invalid_argument&) {
     rejected = true;
   }
@@ -460,7 +460,7 @@ DGPP_TEST(spec_positions_rows64_fills_upper_half_and_rejects_overflow) {
   DGPP_CUDA_OK(cudaMemcpy(dp, positions.data(), 16 * sizeof(int64_t), cudaMemcpyHostToDevice));
   DGPP_CUDA_OK(cudaMemcpy(di, ids.data(), 64 * sizeof(int32_t), cudaMemcpyHostToDevice));
   DGPP_CUDA_OK(cudaMemset(out, 0, 64 * sizeof(int64_t)));
-  dgpp::glm_spec_positions_batched(dp, di, 64, 4, INT64_MAX, out, nullptr);
+  dgpp::spec_positions_batched(dp, di, 64, 4, INT64_MAX, out, nullptr);
   DGPP_CUDA_OK(cudaMemcpy(got.data(), out, 64 * sizeof(int64_t), cudaMemcpyDeviceToHost));
   for (int r = 0; r < 64; ++r)
     require(got[r] == (positions[r / 4] ? positions[r / 4] + r % 4 : -1),
@@ -481,14 +481,14 @@ DGPP_TEST(spec_positions_stage_padding_at_and_past_the_context_ceiling) {
   auto* out = device_alloc<int64_t>(64);
   DGPP_CUDA_OK(cudaMemcpy(pos, &start, sizeof(start), cudaMemcpyHostToDevice));
   DGPP_CUDA_OK(cudaMemset(out, 0, 64 * sizeof(int64_t)));
-  dgpp::glm_spec_positions(pos, 8, /*max_context=*/start + 4, out, nullptr);
+  dgpp::spec_positions(pos, 8, /*max_context=*/start + 4, out, nullptr);
   std::vector<int64_t> got(64);
   DGPP_CUDA_OK(cudaMemcpy(got.data(), out, 8 * sizeof(int64_t), cudaMemcpyDeviceToHost));
   for (int r = 0; r < 8; ++r)
     require(got[r] == (r < 4 ? start + r : -1), "rows from the ceiling on are padding");
   bool rejected = false;
   try {
-    dgpp::glm_spec_positions(pos, 8, 0, out, nullptr);
+    dgpp::spec_positions(pos, 8, 0, out, nullptr);
   } catch (const std::invalid_argument&) {
     rejected = true;
   }
@@ -499,14 +499,14 @@ DGPP_TEST(spec_positions_stage_padding_at_and_past_the_context_ceiling) {
   auto* di = device_alloc<int32_t>(12);
   DGPP_CUDA_OK(cudaMemcpy(dp, positions, sizeof(positions), cudaMemcpyHostToDevice));
   DGPP_CUDA_OK(cudaMemcpy(di, ids, sizeof(ids), cudaMemcpyHostToDevice));
-  dgpp::glm_spec_positions_batched(dp, di, 12, 4, /*max_context=*/302, out, nullptr);
+  dgpp::spec_positions_batched(dp, di, 12, 4, /*max_context=*/302, out, nullptr);
   DGPP_CUDA_OK(cudaMemcpy(got.data(), out, 12 * sizeof(int64_t), cudaMemcpyDeviceToHost));
   const int64_t want[12] = {100, 101, 102, 103, -1, -1, -1, -1, 300, 301, -1, -1};
   require(std::equal(std::begin(want), std::end(want), got.begin()),
           "the batch pads a closed slot and every row from the ceiling on");
   rejected = false;
   try {
-    dgpp::glm_spec_positions_batched(dp, di, 12, 4, 0, out, nullptr);
+    dgpp::spec_positions_batched(dp, di, 12, 4, 0, out, nullptr);
   } catch (const std::invalid_argument&) {
     rejected = true;
   }
@@ -542,10 +542,10 @@ DGPP_TEST(spec_commit_copies_snapshot_row_when_rejected_and_advances_position) {
                           cudaMemcpyHostToDevice));
   DGPP_CUDA_OK(cudaMemcpy(d_snaps_b, snaps_b.data(), snaps_b.size(),
                           cudaMemcpyHostToDevice));
-  dgpp::GlmSpecSegments segs;
+  dgpp::SpecSegments segs;
   segs.count = 2;
-  segs.seg[0] = dgpp::GlmSpecSegment{d_live_a, d_snaps_a, kBytesA, kBytesA};
-  segs.seg[1] = dgpp::GlmSpecSegment{d_live_b, d_snaps_b, kBytesB, kBytesB};
+  segs.seg[0] = dgpp::SpecSegment{d_live_a, d_snaps_a, kBytesA, kBytesA};
+  segs.seg[1] = dgpp::SpecSegment{d_live_b, d_snaps_b, kBytesB, kBytesB};
 
   for (int accepted = 1; accepted <= rows; ++accepted) {
     DGPP_CUDA_OK(cudaMemcpy(d_live_a, live_a.data(), kBytesA, cudaMemcpyHostToDevice));
@@ -556,8 +556,8 @@ DGPP_TEST(spec_commit_copies_snapshot_row_when_rejected_and_advances_position) {
     DGPP_CUDA_OK(cudaMemcpy(d_verdict, &v, sizeof(v), cudaMemcpyHostToDevice));
     const int64_t pos0 = 1000;
     DGPP_CUDA_OK(cudaMemcpy(d_pos, &pos0, 8, cudaMemcpyHostToDevice));
-    dgpp::glm_spec_commit(d_verdict, rows, segs, d_pos, nullptr);
-    dgpp::glm_spec_positions(d_pos, rows, INT64_MAX, d_step_pos, nullptr);
+    dgpp::spec_commit(d_verdict, rows, segs, d_pos, nullptr);
+    dgpp::spec_positions(d_pos, rows, INT64_MAX, d_step_pos, nullptr);
     DGPP_CUDA_OK(cudaDeviceSynchronize());
     std::vector<uint8_t> got_a(kBytesA), got_b(kBytesB);
     int64_t pos = 0;
@@ -589,7 +589,7 @@ DGPP_TEST(spec_commit_copies_snapshot_row_when_rejected_and_advances_position) {
   const int64_t position_only_start = 77;
   DGPP_CUDA_OK(cudaMemcpy(d_pos, &position_only_start, sizeof(int64_t),
                           cudaMemcpyHostToDevice));
-  dgpp::glm_spec_commit(d_verdict, rows, dgpp::GlmSpecSegments{}, d_pos,
+  dgpp::spec_commit(d_verdict, rows, dgpp::SpecSegments{}, d_pos,
                         nullptr);
   DGPP_CUDA_OK(cudaDeviceSynchronize());
   int64_t position_only_got = 0;
@@ -638,7 +638,7 @@ DGPP_TEST(spec_batch_positions_draft_rows_and_token_feeds_are_slot_local) {
                           cudaMemcpyHostToDevice));
   DGPP_CUDA_OK(cudaMemcpy(d_verify, verify, sizeof(verify),
                           cudaMemcpyHostToDevice));
-  dgpp::glm_spec_positions_batched(d_session, d_req, rows, per, INT64_MAX, d_pos,
+  dgpp::spec_positions_batched(d_session, d_req, rows, per, INT64_MAX, d_pos,
                                    nullptr);
   DGPP_CUDA_OK(cudaDeviceSynchronize());
   int64_t pos[rows];
@@ -651,7 +651,7 @@ DGPP_TEST(spec_batch_positions_draft_rows_and_token_feeds_are_slot_local) {
   const int64_t block_pos[requests] = {90, 190, 290};
   DGPP_CUDA_OK(cudaMemcpy(d_block, block_pos, sizeof(block_pos),
                           cudaMemcpyHostToDevice));
-  dgpp::glm_spec_draft_rows_batched(d_verify, requests, per, d_block, d_pos,
+  dgpp::spec_draft_rows_batched(d_verify, requests, per, d_block, d_pos,
                                     d_tokens, d_next, nullptr);
   DGPP_CUDA_OK(cudaDeviceSynchronize());
   int64_t draft_pos[rows], draft_tokens[rows], next[requests], block[requests];
@@ -685,7 +685,7 @@ DGPP_TEST(spec_batch_positions_draft_rows_and_token_feeds_are_slot_local) {
   PickVerdict* d_draft = device_alloc<PickVerdict>(requests);
   DGPP_CUDA_OK(cudaMemcpy(d_draft, draft, sizeof(draft),
                           cudaMemcpyHostToDevice));
-  dgpp::glm_spec_next_tokens_batched(d_next, d_draft, requests, per,
+  dgpp::spec_next_tokens_batched(d_next, d_draft, requests, per,
                                      d_tokens, nullptr);
   DGPP_CUDA_OK(cudaDeviceSynchronize());
   DGPP_CUDA_OK(cudaMemcpy(draft_tokens, d_tokens, sizeof(draft_tokens),
@@ -1347,6 +1347,108 @@ std::vector<uint32_t> list_mask_words(int vocab, const std::vector<int>& ids) {
 
 }  // namespace
 
+// A vocabulary of 2^18 ids (Amazon Ergo's) reaches the id an empty
+// candidate slot carries, so the slot's -inf logit is what marks it. With
+// every logit below zero, an empty slot read as a candidate of logit 0
+// would win: a greedy row has one candidate a rank and a masked row as many
+// as its mask allows. The rows decide as the host does over the listed
+// candidates, and id 262,143 is still a token when the mask allows it.
+DGPP_TEST(sample_pick_a_vocabulary_of_two_to_the_eighteen_skips_its_empty_slots) {
+  Rng rng(0x2e18);
+  constexpr int kWorld = 4;
+  constexpr int count = 65536;
+  constexpr int vocab = kWorld * count;  // 262,144
+  constexpr int candidates = 32;
+  constexpr int requests = 5;
+  require(static_cast<uint32_t>(vocab - 1) == dgpp::kSampleEmptyId, "the case this test is for");
+  const int stride = dgpp::device_sample_mask_words(vocab);
+  for (int trial = 0; trial < 3; ++trial) {
+    std::vector<float> full(static_cast<size_t>(requests) * vocab);
+    for (int q = 0; q < requests; ++q) {
+      float* row = full.data() + static_cast<size_t>(q) * vocab;
+      for (int v = 0; v < vocab; ++v) row[v] = -2.0f - static_cast<float>((rng.next() >> 8) % 41) * 0.25f;
+      row[static_cast<size_t>(rng.next() % vocab)] = -1.0f;  // the best logit, below zero
+    }
+    // 0: greedy, no mask; 1: greedy under an allow-list of three ids;
+    // 2: sampled under an allow-list of five ids on ranks 0..2;
+    // 3: sampled, no mask; 4: greedy, the last id the only one allowed.
+    std::vector<dgpp::SampleSpec> specs(requests);
+    specs[0].temperature = 0.0f;
+    specs[1].temperature = 0.0f;
+    specs[2].temperature = 1.0f; specs[2].top_p = 0.95f;
+    specs[3].temperature = 1.0f; specs[3].top_p = 0.9f;
+    specs[4].temperature = 0.0f;
+    for (int q = 0; q < requests; ++q) {
+      specs[q].seed = 0x5000 + q + 13 * trial;
+      specs[q].counter = 2 + q;
+    }
+    const std::vector<int> three = {17 + trial, count + 901, 3 * count + 4000 + trial};
+    const std::vector<int> five = {5 + trial, 40000, count + 3, count + 60000 + trial, 2 * count + 11};
+    std::vector<uint32_t> masks(static_cast<size_t>(requests) * stride, 0u);
+    const auto put = [&](int row, const std::vector<uint32_t>& m) {
+      std::copy(m.begin(), m.end(), masks.begin() + static_cast<long>(row) * stride);
+    };
+    put(1, list_mask_words(vocab, three));
+    put(2, list_mask_words(vocab, five));
+    put(4, list_mask_words(vocab, {vocab - 1}));
+    std::vector<int32_t> counts(static_cast<size_t>(requests) * vocab, 0);
+    std::vector<int64_t> fed(requests), positions(requests, 1);
+    for (int q = 0; q < requests; ++q) fed[q] = static_cast<int64_t>(rng.next() % vocab);
+    const SampleWorldRun run = run_sample_world(full, requests, kWorld, count, specs, counts, fed, positions, candidates,
+                                                0x4d4dull, 1, masks);
+    for (int q = 0; q < requests; ++q) {
+      const float* row = full.data() + static_cast<size_t>(q) * vocab;
+      const uint32_t* mask = masks.data() + static_cast<size_t>(q) * stride;
+      const bool constrained = mask[0] != 0u;
+      const int allowed = constrained ? static_cast<int>(mask[0]) : vocab;
+      dgpp::sample::Params p = params_of(specs[q]);
+      const bool greedy = p.temperature <= 0.0f;
+      if (greedy) p.temperature = 1.0f;
+      std::vector<float> adjusted(row, row + vocab);
+      if (constrained) dgpp::sample::apply_mask(adjusted.data(), vocab, 0, mask + 1, vocab);
+      std::vector<std::vector<Candidate>> shards;
+      std::vector<double> lses;
+      for (int k = 0; k < kWorld; ++k) {
+        const float* aslice = adjusted.data() + static_cast<size_t>(k) * count;
+        // A greedy row lists its one best id a rank, a sampled row its top candidates.
+        shards.push_back(dgpp::sample::local_topk(aslice, count, k * count, greedy ? 1 : candidates));
+        lses.push_back(dgpp::sample::slice_logsumexp(aslice, count, p.temperature));
+      }
+      const std::vector<Candidate> merged = dgpp::sample::merge_topk(shards, candidates);
+      const double Z = dgpp::sample::merge_logsumexp(lses);
+      const std::string tag = "request " + std::to_string(q) + " trial " + std::to_string(trial);
+      if (greedy) {
+        for (int k = 0; k < kWorld; ++k) {
+          const PickVerdict& v = run.verdicts[k][q];
+          require(v.next == merged[0].id && v.accepted == 1,
+                  "greedy row: the argmax of the listed candidates (got " + std::to_string(v.next) + ", want " +
+                      std::to_string(merged[0].id) + "), " + tag);
+          if (q == 4) require(v.next == vocab - 1, "the last id is a token when it is the one allowed, " + tag);
+          if (q != 4) require(v.next != vocab - 1, "an empty slot was read as the last id, " + tag);
+        }
+        continue;
+      }
+      dgpp::sample::Rng host_rng{specs[q].seed, specs[q].counter};
+      const dgpp::sample::PrefixDecision want = dgpp::sample::sample_from_prefix(merged, allowed, Z, p, host_rng);
+      if (q == 2) require(want.resolved && merged.size() == five.size(), "an allow-list inside the prefix resolves, " + tag);
+      for (int k = 0; k < kWorld; ++k) {
+        const PickVerdict& v = run.verdicts[k][q];
+        const dgpp::SampleOutcome& o = run.outcomes[k][q];
+        require(o.sampled == 1 && bits_equal(o.normalizer[0], Z), "the sampled row's normalizer, " + tag);
+        if (want.resolved) {
+          require(o.fallback == 0 && v.next == want.result.token,
+                  "sampled decision differs: device " + std::to_string(v.next) + " host " +
+                      std::to_string(want.result.token) + ", " + tag);
+          if (constrained)
+            require(((mask[1 + (v.next >> 5)] >> (v.next & 31)) & 1u) != 0u, "the decided token is inside the mask, " + tag);
+        } else {
+          require(o.fallback == 1, "an unresolved prefix falls back, " + tag);
+        }
+      }
+    }
+  }
+}
+
 DGPP_TEST(sample_pick_masked_rows_match_host_oracle_bitwise) {
   Rng rng(0x6a5c);
   constexpr int kWorld = 4;
@@ -1449,8 +1551,8 @@ DGPP_TEST(sample_pick_masked_rows_match_host_oracle_bitwise) {
                         " differs on rank " + std::to_string(k) + " request " +
                         std::to_string(q));
           } else {
-            require(id == dgpp::kSampleEmptyId,
-                    "an absent candidate slot must carry the empty id (rank " +
+            require(id == dgpp::kSampleEmptyId && decode_digits(slot, kPickLogitDigits) == dgpp::kSampleEmptyLogitBits,
+                    "an absent candidate slot must carry the empty id and a logit of -inf (rank " +
                         std::to_string(k) + " request " + std::to_string(q) + ")");
           }
         }
@@ -2863,11 +2965,11 @@ DGPP_TEST(compact_mapping_commit_draft_chain_and_ple_padding) {
     v.winners[0] = 5;
   }
   const auto* verify = allocate(verdicts);
-  dgpp::GlmSpecSegments segments;
+  dgpp::SpecSegments segments;
   segments.count = 1;
   segments.seg[0] = {live, snapshot, 16, 16, 16};
   for (int q = 0; q < groups; ++q)
-    dgpp::glm_spec_commit(verify + q, per, segments, position, nullptr, map, q);
+    dgpp::spec_commit(verify + q, per, segments, position, nullptr, map, q);
   require(read(position, groups) == std::vector<int64_t>({11, 20, 31}), "mapped commit positions");
   const auto committed = read(live, groups * 16);
   for (int i = 0; i < groups * 16; ++i)
@@ -2876,7 +2978,7 @@ DGPP_TEST(compact_mapping_commit_draft_chain_and_ple_padding) {
   auto* pos = allocate(std::vector<int64_t>(groups * per, 0));
   auto* tokens = allocate(std::vector<int64_t>(groups * per, 0));
   auto* next = allocate(std::vector<int64_t>(groups, -99));
-  dgpp::glm_spec_draft_rows_batched(verify, groups, per, block, pos, tokens, next, nullptr, map);
+  dgpp::spec_draft_rows_batched(verify, groups, per, block, pos, tokens, next, nullptr, map);
   require(read(block, groups) == std::vector<int64_t>({11, 20, 31}), "mapped draft positions");
   require(read(next, groups) == std::vector<int64_t>({7, -99, 7}), "draft preserves unmapped feed");
   require(read(pos, groups * per) == std::vector<int64_t>({30, -1, -1, -1, 10, -1}),
@@ -2886,7 +2988,7 @@ DGPP_TEST(compact_mapping_commit_draft_chain_and_ple_padding) {
   auto* window = allocate(std::vector<uint16_t>(groups * hidden, 0));
   auto* ids = allocate(std::vector<int32_t>(groups, 0));
   auto* spans = allocate(std::vector<int32_t>(groups * 2, 0));
-  dgpp::glm_spec_chain_rows_batched(verify, verify, groups, per, x, hidden, window, 1, hidden,
+  dgpp::spec_chain_rows_batched(verify, verify, groups, per, x, hidden, window, 1, hidden,
                                     block, 0, 100, pos, tokens, ids, spans, nullptr, map);
   require(read(pos, groups) == std::vector<int64_t>({31, -1, 11}), "mapped chain positions");
   require(read(ids, groups) == std::vector<int32_t>({2, -1, 0}), "mapped chain request IDs");

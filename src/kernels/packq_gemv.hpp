@@ -20,15 +20,15 @@ namespace dgpp {
 // (or f32 with the accumulators stored unrounded — bf16(out_f32) ==
 // out_bf16 bit for bit). Contract: packq_gemv::shape_ok(w.packed, w.bits, k).
 void launch_packq_gemv_bf16(const uint16_t* act, size_t act_row_stride_elems,
-                            const GlmPackedMatrix& w, uint16_t* out, int m, int n,
+                            const PackedMatrix& w, uint16_t* out, int m, int n,
                             int k, cudaStream_t stream);
 void launch_packq_gemv_f32(const uint16_t* act, size_t act_row_stride_elems,
-                           const GlmPackedMatrix& w, float* out, int m, int n,
+                           const PackedMatrix& w, float* out, int m, int n,
                            int k, cudaStream_t stream);
 
 // True when the core accepts this matrix (k a multiple of 64 in the
 // compiled set, the code width 4 or 8, a 16-byte aligned payload, k within
 // the smem budget at one row).
-bool packq_gemv_accepts(const GlmPackedMatrix& w);
+bool packq_gemv_accepts(const PackedMatrix& w);
 
 }  // namespace dgpp

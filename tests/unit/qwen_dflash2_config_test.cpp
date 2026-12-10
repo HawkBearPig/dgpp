@@ -97,6 +97,18 @@ DGPP_TEST(dflash2_config_parses_the_release) {
   require(c.num_hidden_layers == 5 && c.kv_row() == 8 * 128 && c.q_row() == 32 * 128, "widths");
   require(c.sliding_window == 2048, "window");
   require(c.rope_theta == 1e7, "theta");
+  require(!c.block_causal, "the release drafter is bidirectional");
+}
+
+// A causal drafter (incoai/Qwen4-35B-A3B-DFlash2): the block's rows read one
+// another as a decoder's sequence. The flag parses and the pair passes.
+DGPP_TEST(dflash2_config_reads_the_causal_flag) {
+  const auto c = parse(patched("\"is_causal\": false", "\"is_causal\": true"));
+  require(c.block_causal, "is_causal true sets the causal block");
+  c.validate_against(target_like());  // must not throw
+  const auto d = parse(patched("\"selector_top_k\": 16",
+                               "\"selector_top_k\": 16, \"causal\": true"));
+  require(d.block_causal, "dflash_config.causal sets the causal block");
 }
 
 DGPP_TEST(dflash2_config_refuses_the_wrong_checkpoints) {
@@ -108,8 +120,8 @@ DGPP_TEST(dflash2_config_refuses_the_wrong_checkpoints) {
                            "\"architectures\": [\"LlamaForCausalLM\"]"))
                .empty(),
           "a foreign architecture must be refused");
-  require(!refusal(patched("\"is_causal\": false", "\"is_causal\": true")).empty(),
-          "causal layers must be refused");
+  require(!refusal(patched("\"is_causal\": false", "\"is_causal\": \"yes\"")).empty(),
+          "a non-boolean is_causal must be refused");
   require(!refusal(patched("\"model_type\": \"qwen3\"", "\"model_type\": \"llama\"")).empty(),
           "a non-qwen3 backbone must be refused");
   require(!refusal(patched("\"conv_kernel_size\": 2", "\"conv_kernel_size\": 4")).empty(),
@@ -143,6 +155,49 @@ DGPP_TEST(dflash2_config_cross_checks_the_target) {
   auto big = parse(patched("\"block_size\": 8",
                            "\"block_size\": " + std::to_string(dgpp::kSpecRows + 1)));
   require(refusal_against(big, target_like()).empty() == false, "an over-deep block must be refused");
+}
+
+// A capped target head (incoai/Inkling-2-Mini-DFlash2): the cap and where the
+// selector applies it. A checkpoint that names no mode caps a candidate's own
+// logit, and one that names no cap applies none.
+DGPP_TEST(dflash2_config_reads_the_logit_cap) {
+  const auto plain = parse(kFixture);
+  require(plain.logit_softcap == 0.0f && !plain.softcap_after_correction, "no cap by default");
+  const auto before = parse(patched("\"selector_top_k\": 16", "\"selector_top_k\": 16, \"final_logit_softcapping\": 30.0"));
+  require(before.logit_softcap == 30.0f && !before.softcap_after_correction, "a cap without a mode sits before the correction");
+  const auto after = parse(patched("\"selector_top_k\": 16",
+                                   "\"selector_top_k\": 16, \"final_logit_softcapping\": 30.0, "
+                                   "\"selector_softcap_mode\": \"after_correction\""));
+  require(after.logit_softcap == 30.0f && after.softcap_after_correction, "the cap on the corrected score");
+  require(!refusal(patched("\"selector_top_k\": 16",
+                           "\"selector_top_k\": 16, \"final_logit_softcapping\": 30.0, "
+                           "\"selector_softcap_mode\": \"sideways\""))
+               .empty(),
+          "an unknown cap mode must be refused");
+  require(!refusal(patched("\"selector_top_k\": 16", "\"selector_top_k\": 16, \"final_logit_softcapping\": -1.0")).empty(),
+          "a negative cap must be refused");
+  // The Inkling 2 Mini pair: taps named as visits with the visit count for
+  // the final-norm output, the padded vocabulary in the token tables.
+  std::string text = patched("\"hidden_size\": 5120", "\"hidden_size\": 2304");
+  const auto swap = [&](const std::string& from, const std::string& to) {
+    const size_t at = text.find(from);
+    require(at != std::string::npos, "patch anchor missing: " + from);
+    text.replace(at, from.size(), to);
+  };
+  swap("\"vocab_size\": 248320", "\"vocab_size\": 201024");
+  swap("\"mask_token_id\": 248070", "\"mask_token_id\": 200056");
+  swap("\"target_layer_ids\": [5, 19, 33, 47, 61]", "\"target_layer_ids\": [5, 23, 41, 48]");
+  swap("\"max_position_embeddings\": 262144", "\"max_position_embeddings\": 1048576");
+  const auto ink = parse(text);
+  dgpp::DFlash2TargetShape t;
+  t.hidden_size = 2304;
+  t.vocab_size = 201024;
+  t.num_hidden_layers = 49;  // 48 visits and the final-norm output
+  t.context_limit = 1048576;
+  require(refusal_against(ink, t).empty(), "the Inkling 2 Mini pair must pass");
+  require(ink.fc_in() == 4 * 2304, "four tapped states");
+  t.num_hidden_layers = 48;
+  require(!refusal_against(ink, t).empty(), "the final-norm tap needs the host to name it");
 }
 
 // The Qwen3.8-Flash-Next target geometry (the 2026-10-20 drafter port):

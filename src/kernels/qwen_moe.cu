@@ -127,6 +127,7 @@ __global__ void shared_gate_up_swiglu_kernel(const uint16_t* __restrict__ x, siz
 // (2026-09-29: the accumulate launch leaves the layer; bitwise).
 struct SharedAcc {
   const float* acc = nullptr;
+  const int64_t* positions = nullptr;
   const float* contrib = nullptr;
   const float* weights = nullptr;
   int top_k = 0;
@@ -162,7 +163,7 @@ __global__ void shared_down_accum_round_kernel(const uint16_t* __restrict__ act,
       const int c = i % gemv::kWarps, j = (i / gemv::kWarps) % K, r = i / (gemv::kWarps * K);
       const int t = src.row0 + r;
       const int h = h0 + c;
-      s_contrib[r][j][c] = h < H ? src.contrib[(static_cast<size_t>(t) * (K + 1) + j) * H + h] : 0.f;
+      s_contrib[r][j][c] = h < H && (!src.positions || src.positions[t] >= 0) ? src.contrib[(static_cast<size_t>(t) * (K + 1) + j) * H + h] : 0.f;
     }
     for (int i = threadIdx.x; i < kRows * K; i += blockDim.x) {
       const int j = i % K, r = i / K;
@@ -185,6 +186,10 @@ __global__ void shared_down_accum_round_kernel(const uint16_t* __restrict__ act,
 #pragma unroll
   for (int r = 0; r < kRows; ++r) {
     const size_t at = static_cast<size_t>(r) * H + row;
+    if (src.positions && src.positions[src.row0 + r] < 0) {
+      if (lane == 0) out[at] = 0;
+      continue;
+    }
     float a;
     if (src.contrib != nullptr) {
       // The accumulate kernel's fma chain in slot order over the staged values.
@@ -352,10 +357,10 @@ void qwen_moe_shared_gate_up_decode(const uint16_t* x, size_t x_stride, const ui
 }
 void qwen_moe_shared_down_decode(const uint16_t* act, const uint16_t* down_w, const float* sw,
                                  const float* acc, uint16_t* out, int tokens, int H, int S,
-                                 cudaStream_t stream) {
+                                 cudaStream_t stream, const int64_t* positions) {
   if (tokens <= 0) return;
   if (!act || !down_w || !sw || !acc || !out) throw std::invalid_argument("qwen moe shared down: null pointer");
-  down_rows<false>(act, down_w, nullptr, sw, SharedAcc{acc}, out, tokens, H, S, stream, 7, 7);
+  down_rows<false>(act, down_w, nullptr, sw, SharedAcc{acc, positions}, out, tokens, H, S, stream, 7, 7);
 }
 // The fp8 forms' scale grid (rs, cs: log2 block rows / columns): a 16-byte
 // chunk must lie inside one scale block (cs >= 4).
@@ -375,11 +380,11 @@ void qwen_moe_shared_gate_up_decode_fp8(const uint16_t* x, size_t x_stride, cons
 }
 void qwen_moe_shared_down_decode_fp8(const uint16_t* act, const uint8_t* down_p, const float* down_s,
                                      const float* sw, const float* acc, uint16_t* out, int tokens, int H,
-                                     int S, cudaStream_t stream, int rs, int cs) {
+                                     int S, cudaStream_t stream, int rs, int cs, const int64_t* positions) {
   if (tokens <= 0) return;
   if (!act || !down_p || !down_s || !sw || !acc || !out) throw std::invalid_argument("qwen moe shared down fp8: null pointer");
   check_fp8_grid(rs, cs, "qwen moe shared down fp8");
-  down_rows<true>(act, down_p, down_s, sw, SharedAcc{acc}, out, tokens, H, S, stream, rs, cs);
+  down_rows<true>(act, down_p, down_s, sw, SharedAcc{acc, positions}, out, tokens, H, S, stream, rs, cs);
 }
 
 void qwen_moe_shared_tail_decode_fp8(const uint16_t* x, size_t x_stride, const uint8_t* gate_p,
@@ -411,7 +416,7 @@ void qwen_moe_shared_tail_decode_fp8(const uint16_t* x, size_t x_stride, const u
 void qwen_moe_shared_tail_decode_routed(const uint16_t* x, size_t x_stride, const uint16_t* gate_w,
                                         const uint16_t* up_w, const uint16_t* down_w, const uint16_t* g,
                                         uint16_t* act, float* sw, const float* contrib, const float* weights,
-                                        int top_k, uint16_t* out, int tokens, int H, int S, cudaStream_t stream) {
+                                        int top_k, uint16_t* out, int tokens, int H, int S, cudaStream_t stream, const int64_t* positions) {
   if (tokens <= 0) return;
   if (!contrib || !weights || top_k <= 0 || top_k > kSharedAccMaxK) throw std::invalid_argument("qwen_moe_shared_tail_decode_routed: slots");
   if (!x || !gate_w || !up_w || !down_w || !act || !sw || !out)
@@ -424,6 +429,7 @@ void qwen_moe_shared_tail_decode_routed(const uint16_t* x, size_t x_stride, cons
       (x_stride * 2) % 16 != 0 || !gemv::smem_fits(gemv::kMaxRows, H))
     throw std::invalid_argument("qwen_moe_shared_tail_decode_routed: H and S multiples of 8, 16-byte aligned operands");
   SharedAcc a;
+  a.positions = positions;
   a.contrib = contrib;
   a.weights = weights;
   a.top_k = top_k;
@@ -434,7 +440,7 @@ void qwen_moe_shared_tail_decode_routed_fp8(const uint16_t* x, size_t x_stride, 
                                             const uint8_t* down_p, const float* down_s, const uint16_t* g,
                                             uint16_t* act, float* sw, const float* contrib, const float* weights,
                                             int top_k, uint16_t* out, int tokens, int H, int S, cudaStream_t stream,
-                                            int rs, int cs) {
+                                            int rs, int cs, const int64_t* positions) {
   if (tokens <= 0) return;
   if (!contrib || !weights || top_k <= 0 || top_k > kSharedAccMaxK) throw std::invalid_argument("qwen_moe_shared_tail_decode_routed_fp8: slots");
   check_fp8_grid(rs, cs, "qwen_moe_shared_tail_decode_routed_fp8");
@@ -448,6 +454,7 @@ void qwen_moe_shared_tail_decode_routed_fp8(const uint16_t* x, size_t x_stride, 
       (x_stride * 2) % 16 != 0 || !gemv::smem_fits(gemv::kMaxRows, H))
     throw std::invalid_argument("qwen_moe_shared_tail_decode_routed_fp8: H and S multiples of 16, 16-byte aligned operands");
   SharedAcc a;
+  a.positions = positions;
   a.contrib = contrib;
   a.weights = weights;
   a.top_k = top_k;

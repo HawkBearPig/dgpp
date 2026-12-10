@@ -27,14 +27,14 @@
 #include "engine/cache_planes.hpp"
 #include "engine/paged_blocks.hpp"
 #include "engine/session_model.hpp"
-#include "models/glm/moe.hpp"
+#include "models/moe.hpp"
 #include "models/qwen/dflash.hpp"
-#include "models/qwen/moe_layer.hpp"
+#include "models/shared_expert_moe.hpp"
 #include "kernels/bf12_companions.hpp"
 #include "kernels/draft_head.hpp"
 #include "kernels/gemm.hpp"
-#include "kernels/glm_moe_launch.hpp"
-#include "kernels/glm_spec.hpp"
+#include "kernels/moe_launch.hpp"
+#include "kernels/spec_step.hpp"
 #include "loaders/resident_stream.hpp"
 #include "models/quant_matrix.hpp"
 #include "common/image_input.hpp"
@@ -323,7 +323,7 @@ class Qwen35Model : public SessionModel<Qwen35Model> {
   // ---- the session core's hooks (engine/session_model.hpp) --------------------
   typename Base::Outputs run_rows(const typename Base::RowRun& run);
   void reset_slot_state(int req);
-  GlmSpecSegments spec_segments(int req, int snapshot_row0 = 0) const;
+  SpecSegments spec_segments(int req, int snapshot_row0 = 0) const;
   size_t snapshot_state_bytes() const;
   // Paged K/V: the draft block reads its own pool plane, so there is no
   // draft ring to snapshot; the core's window row rides the core plan.
@@ -439,6 +439,7 @@ class Qwen35Model : public SessionModel<Qwen35Model> {
   // the scheduled verify depth's input for the block drafter
   // (engine.mtp_schedule with a drafter).
   const float* dflash2_confidence() const { return df_.confidence(); }
+  int64_t dflash2_context_reach() const { return df_.context_reach(); }
   // The mirror the recorded draft of slot `req` publishes (readable once
   // the replay's end event has passed).
   const int32_t* block_drafts_host(int req) const {
@@ -461,10 +462,10 @@ class Qwen35Model : public SessionModel<Qwen35Model> {
                          int* slots_out, std::vector<int>* offs_out);
   void build_layer_objects(const Qwen35LayerResident& r);
   // MoE MLP (is_moe): routed NVFP4 experts + BF16 shared tail via the
-  // shared QwenMoeLayer (decode fast path vs device prefill path).
-  QwenMoeWeights moe_view(const QwenMoeResident& m);
+  // shared SharedExpertMoeLayer (decode fast path vs device prefill path).
+  SharedExpertMoeWeights moe_view(const QwenMoeResident& m);
   void moe_mlp(const uint16_t* x, uint16_t* out, int tokens, const QwenMoeResident& m,
-               cudaStream_t stream, int table_slot, bool decode);
+               cudaStream_t stream, int table_slot, bool decode, const int64_t* positions);
   // The dense GEMM band for this model's own CublasLtGemm: the shared Qwen
   // rule, plus the streaming mma form for 17..128-row decode batches (the
   // drafter's stacked block forwards and the taps of a wide verify read
@@ -483,7 +484,7 @@ class Qwen35Model : public SessionModel<Qwen35Model> {
   // before the MLP fold. Bit-identical on or off: nothing is written.
   void prefetch_add(const void* p, size_t bytes);
   void prefetch_bf16(const uint16_t* w, size_t bytes);
-  void prefetch_fp8(const GlmQuantMatrix& q);
+  void prefetch_fp8(const QuantMatrix& q);
   void prefetch_ffn_side(const Qwen35LayerResident& r);
   void prefetch_attention_side(int layer);
   void prefetch_head();
@@ -520,7 +521,7 @@ class Qwen35Model : public SessionModel<Qwen35Model> {
   // head at construction under engine.draft_head.
   DraftHead draft_head_;
   HeadMatrix draft_head_matrix() const;
-  GlmQuantMatrix head_fp8_view_;  // the boot fp8 head copy as a matrix view (head_fp8_ / head_scales_)
+  QuantMatrix head_fp8_view_;  // the boot fp8 head copy as a matrix view (head_fp8_ / head_scales_)
   // The bf16 decode weights' 12-bit companions (engine.bf16_weights, #88):
   // the DFlash2 drafter's layers and fc taps, the MTP fc, the bf16 lm head.
   // This family keeps the bf16 bytes beside them under either packed mode
@@ -644,8 +645,8 @@ class Qwen35Model : public SessionModel<Qwen35Model> {
   MoeExpertView* fp4_views_ = nullptr;  // [layers x 3] resident, [3] slot streaming
   int fp4_view_layers_ = 0;             // 0 = slot mode (streaming)
   // MoE MLP (is_moe): the routed chain over this rank's expert slice.
-  GlmMoeConfig moe_cfg_ = {};
-  std::unique_ptr<QwenMoeLayer> moe_;
+  MoeConfig moe_cfg_ = {};
+  std::unique_ptr<SharedExpertMoeLayer> moe_;
   // MTP draft scratch at max_tokens rows (null when MTP is off): embed rows
   // and their norm, the gathered/gated main hidden and its norm, the
   // [M, 2H] concat, the draft residual, its norm (the chain rows), and the

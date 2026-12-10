@@ -1,0 +1,40 @@
+{
+  "model": "HawkBearPig/Ergo-EXL3-3.08bpw",
+  "world_size": 4,
+  "release": "",
+  "engine": {
+    "max_concurrency": 4,
+    "kv_capacity": 481280,
+    "kv_dtype": "fp8",
+    "default_max_tokens": 131072,
+    "queue_limit": 8,
+    "max_connections": 64,
+    "decode_graph": true,
+    "collective_transport": "flag",
+    "ergo_activation_gather": true,
+    "prefill_chunk_tokens": 2048,
+    "prefill_idle_floor_tokens": 2048,
+    "mtp": false,
+    "dflash_model": "HawkBearPig/Ergo-dspark-EXL3-4bit-english-code",
+    "mtp_schedule": true,
+    "mtp_schedule_row_ms": 9.5,
+    "mtp_schedule_base_ms": 46.3,
+    "mtp_schedule_min_depth": 0,
+    "mtp_schedule_options": 4,
+    "mtp_schedule_per_request": true,
+    "mtp_schedule_best_option": true,
+    "mtp_draft": "sampled",
+    "mtp_draft_temperature": 0.5,
+    "mtp_schedule_drawn": true,
+    "mtp_schedule_sampled_scale": 1.0,
+    "lookup_draft": true,
+    "prefix_cache_gib": 1.0,
+    "admission": "full",
+    "admission_window": 256,
+    "sampling_candidates": 128,
+    "stats_interval_s": 10
+  },
+  "paths": {
+    "resident_cache": ""
+  }
+}

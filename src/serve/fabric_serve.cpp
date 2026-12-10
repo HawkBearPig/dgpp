@@ -195,6 +195,15 @@ std::string encode_journal_tick(const GenerationService::PassEvents& events) {
           out += ',';
           append_json_int(&out, im.grid);
           out += ',';
+          // A padded canvas names its content region. An image without one
+          // keeps the entry it always had.
+          if (im.valid_width > 0) {
+            out += '[';
+            append_json_int(&out, im.valid_width);
+            out += ',';
+            append_json_int(&out, im.valid_height);
+            out += "],";
+          }
           if (im.is_video()) {
             append_json_int(&out, im.frames);
             out += ",[";
@@ -253,6 +262,13 @@ std::string encode_journal_tick(const GenerationService::PassEvents& events) {
         append_json_int(&out, g.logprobs);
         out += ",\"s\":\"" + hex64(r.seed) + "\"}";
       }
+      // The loop guidance strength rides on its own, only when the request
+      // names one (a deployment with loop guidance resolves every request's):
+      // a greedy guided request carries no sampling spec.
+      if (r.sampling.loop_guidance >= 0.0f) {
+        out += ",\"lg\":";
+        append_json_int(&out, float_bits(r.sampling.loop_guidance));
+      }
       // The grammar (M6 6g) rides only when active: mode, the parallel
       // flag, the named function, the tools with their closed key sets.
       if (r.grammar.active()) {
@@ -286,15 +302,21 @@ std::string encode_journal_tick(const GenerationService::PassEvents& events) {
             }
             out.push_back(']');
           }
-          // The typed arguments (M6 6i): only the constrained ones ride.
+          // The typed arguments (M6 6i): the constrained ones ride, and so
+          // does every argument that keeps its schema. The formats that type
+          // a call from the schemas alone (recursive XML, a JSON call body)
+          // keep a free string's and an enum's too, and a peer rank builds
+          // its grammar from them as rank 0 does.
+          const auto rides = [](const dgpp::text::GrammarArg& a) {
+            return a.kind != dgpp::text::GrammarArg::Kind::kFree || !a.schema.empty();
+          };
           bool any_typed = false;
-          for (const auto& a : gr.tools[t].args)
-            any_typed = any_typed || a.kind != dgpp::text::GrammarArg::Kind::kFree;
+          for (const auto& a : gr.tools[t].args) any_typed = any_typed || rides(a);
           if (any_typed) {
             out += ",\"a\":[";
             bool first = true;
             for (const auto& a : gr.tools[t].args) {
-              if (a.kind == dgpp::text::GrammarArg::Kind::kFree) continue;
+              if (!rides(a)) continue;
               if (!first) out.push_back(',');
               first = false;
               out += "{\"k\":";
@@ -303,12 +325,20 @@ std::string encode_journal_tick(const GenerationService::PassEvents& events) {
                 out += ",\"j\":";
                 append_json_string(&out, a.schema);
               } else {
-                out += ",\"t\":[";
-                for (size_t i = 0; i < a.texts.size(); ++i) {
-                  if (i != 0) out.push_back(',');
-                  append_json_string(&out, a.texts[i]);
+                if (a.kind == dgpp::text::GrammarArg::Kind::kText) {
+                  out += ",\"t\":[";
+                  for (size_t i = 0; i < a.texts.size(); ++i) {
+                    if (i != 0) out.push_back(',');
+                    append_json_string(&out, a.texts[i]);
+                  }
+                  out.push_back(']');
                 }
-                out.push_back(']');
+                // The kept schema of an argument the grammar does not run
+                // under the JSON machine by itself.
+                if (!a.schema.empty()) {
+                  out += ",\"x\":";
+                  append_json_string(&out, a.schema);
+                }
               }
               out.push_back('}');
             }
@@ -433,6 +463,8 @@ std::string encode_journal_warm(const dgpp::sched::AdmissionPolicy& policy,
   if (policy.prefill_early_admission) out += ",\"pfearly\":1";
   if (policy.prefix_min_tokens > 0) out += ",\"pmin\":" + std::to_string(policy.prefix_min_tokens);
   if (policy.prefix_head_snapshots) out += ",\"phead\":1";
+  if (policy.prefix_partial_hits) out += ",\"ppart\":1";
+  if (policy.prefix_tail_snapshots) out += ",\"ptail\":1";
   if (policy.prefix_pin_max_pct != 50) out += ",\"ppin\":" + std::to_string(policy.prefix_pin_max_pct);
   if (!config_digest.empty()) {
     out += ",\"cfg\":";
@@ -451,6 +483,10 @@ std::string encode_journal_settings(const WorldSettings& s) {
   append_json_string(&out, s.model);
   out += ",\"ckpt\":";
   append_json_string(&out, s.checkpoint);
+  if (!s.runtime_adapter_id.empty()) {
+    out += ",\"runtime_adapter_id\":";
+    append_json_string(&out, s.runtime_adapter_id);
+  }
   out += std::format(
       ",\"world\":{},\"fabric\":{},\"conc\":{},\"kv\":{},\"maxtok\":{},\"queue\":{},"
       "\"eos\":{},\"graph\":{},\"mtp\":{},\"mtpd\":{},\"batchmin\":{},\"cand\":{},\"pcgib\":{:.17g},"
@@ -461,6 +497,8 @@ std::string encode_journal_settings(const WorldSettings& s) {
   append_json_string(&out, s.admission);
   if (s.prefill_budget_tokens != 0) out += ",\"pfbudget\":" + std::to_string(s.prefill_budget_tokens);
   if (s.prefill_idle_budget_tokens > 0) out += ",\"pfidle\":" + std::to_string(s.prefill_idle_budget_tokens);
+  if (s.prefill_chunk_tokens > 0) out += ",\"pfchunk\":" + std::to_string(s.prefill_chunk_tokens);
+  if (!s.decode_attention_runs) out += ",\"attnruns\":0";
   if (s.decode_gap_target_ms > 0) out += ",\"gapms\":" + std::to_string(s.decode_gap_target_ms);
   if (s.first_token_target_ms > 0) out += ",\"ttftms\":" + std::to_string(s.first_token_target_ms);
   append_latency_tuning(out, s.prefill_latency);
@@ -468,6 +506,8 @@ std::string encode_journal_settings(const WorldSettings& s) {
   else if (*s.prefill_early_admission) out += ",\"pfearly\":1";
   if (s.prefix_min_tokens > 0) out += ",\"pmin\":" + std::to_string(s.prefix_min_tokens);
   if (s.prefix_head_snapshots) out += ",\"phead\":1";
+  if (s.prefix_partial_hits) out += ",\"ppart\":1";
+  if (s.prefix_tail_snapshots) out += ",\"ptail\":1";
   if (s.prefix_pin_max_pct != 50) out += ",\"ppin\":" + std::to_string(s.prefix_pin_max_pct);
   out += std::format(",\"win\":{},\"pace\":{:.17g},\"inflight\":{},\"rdv\":{},\"stats\":{:.17g},\"ric\":{},\"kvdt\":",
       s.admission_window, s.bulk_pace_gbps, s.bulk_inflight, s.rendezvous_timeout_ms,
@@ -499,13 +539,14 @@ std::string encode_journal_settings(const WorldSettings& s) {
   append_json_string(&out, s.bf16_weights);
   out += ",\"dv\":";
   append_json_string(&out, s.draft_vocab);
-  out += std::format(",\"pfb16\":{},\"pffold\":{},\"pffp8\":{},\"pfpt\":{}", s.prefill_bf16_partials ? 1 : 0,
+  out += std::format(",\"pfb16\":{},\"pffold\":{},\"pffp8\":{},\"pfpt\":{},\"pffp8x\":{}", s.prefill_bf16_partials ? 1 : 0,
                      s.prefill_fold_scales ? 1 : 0, s.prefill_fp8_gemm ? 1 : 0,
-                     s.prefill_fp8_per_tensor ? 1 : 0);
+                     s.prefill_fp8_per_tensor ? 1 : 0, s.prefill_fp8_experts ? 1 : 0);
   out += ",\"pfact\":";
   append_json_string(&out, s.prefill_activations);
   out += ",\"act\":";
   append_json_string(&out, s.activations);
+  out += std::format(",\"lpg\":{},\"lpgw\":{}", s.loop_guidance ? 1 : 0, float_bits(s.loop_guidance_strength));
   out += ",\"pfattn\":";
   append_json_string(&out, s.prefill_attention);
   out += ",\"dcattn\":";
@@ -551,6 +592,8 @@ std::string encode_journal_settings(const WorldSettings& s) {
   append_json_string(&out, s.decode_window);
   out += ",\"ctr\":";
   append_json_string(&out, s.collective_transport);
+  if (s.ergo_token_owned_decode) out += ",\"ergo_token_owned_decode\":1";
+  if (s.ergo_activation_gather) out += ",\"ergo_activation_gather\":1";
   // The opt-in YaRN ramp: absent when off, so a record from a plain run
   // carries no key at all (an older peer decodes it to "off", which is
   // what it would have run anyway — a world never mixes the two).
@@ -580,6 +623,15 @@ std::string encode_journal_settings(const WorldSettings& s) {
   // a missing key to 0; a peer without the key would differ in the digest
   // and refuse the world, as every setting does).
   if (s.mtp_schedule_options > 0) out += std::format(",\"msopt\":{}", s.mtp_schedule_options);
+  // The plan check's reserve: absent at its default of none.
+  if (s.memory_headroom_gib != 0.0) out += std::format(",\"mhgib\":{:.17g}", s.memory_headroom_gib);
+  // The live-request limit (2026-11-15): absent when 0, like the cap above.
+  if (s.mtp_schedule_max_live > 0) out += std::format(",\"msml\":{}", s.mtp_schedule_max_live);
+  // The per-request verify depth: absent when off, like the two above.
+  if (s.mtp_schedule_per_request) out += ",\"mspr\":1";
+  if (s.mtp_schedule_best_option) out += ",\"msbo\":1";
+  // Drawn drafts under the schedule: absent when off, like the two above.
+  if (s.mtp_schedule_drawn) out += ",\"msdr\":1";
   out += ",\"mdr\":";
   append_json_string(&out, s.mtp_draft);
   out += std::format(",\"mdt\":{:.17g}", s.mtp_draft_temperature);
@@ -702,6 +754,12 @@ JournalRecord decode_journal_line(std::string_view line) {
   if (op == "settings") {
     rec.settings = true;
     WorldSettings& s = rec.world_settings;
+    if (const auto* adapter = v.find("runtime_adapter_id")) {
+      if (!adapter->is_string() || adapter->as_string().size() != 64 ||
+          adapter->as_string().find_first_not_of("0123456789abcdef") != std::string_view::npos)
+        throw std::runtime_error("journal: invalid runtime_adapter_id");
+      s.runtime_adapter_id = std::string(adapter->as_string());
+    }
     const auto num = [&](const char* key) -> const dgpp::minijson::Value& {
       const dgpp::minijson::Value& f = field(v, key, "settings");
       if (!f.is_number())
@@ -746,6 +804,19 @@ JournalRecord decode_journal_line(std::string_view line) {
         throw std::runtime_error("journal: settings record with a bad idle prefill budget");
       s.prefill_idle_budget_tokens = static_cast<int>(budget->as_int());
     }
+    if (const auto* chunk = v.find("pfchunk")) {
+      if (!chunk->is_number() || chunk->as_int() < 0 || chunk->as_int() > (1 << 20))
+        throw std::runtime_error("journal: settings record with a bad prefill chunk");
+      s.prefill_chunk_tokens = static_cast<int>(chunk->as_int());
+    } else {
+      s.prefill_chunk_tokens = 0;
+    }
+    if (const auto* runs = v.find("attnruns")) {
+      if (!runs->is_number()) throw std::runtime_error("journal: settings record with a bad decode attention switch");
+      s.decode_attention_runs = runs->as_int() != 0;
+    } else {
+      s.decode_attention_runs = true;
+    }
     if (const auto* early = v.find("pfearly")) {
       if (!early->is_number() || (early->as_double() != -1 && early->as_double() != 0 && early->as_double() != 1))
         throw std::runtime_error("journal: settings record with a bad early admission mode");
@@ -760,6 +831,8 @@ JournalRecord decode_journal_line(std::string_view line) {
       s.prefix_min_tokens = static_cast<int>(pmin->as_int());
     }
     if (v.find("phead")) s.prefix_head_snapshots = flag("phead");
+    if (v.find("ppart")) s.prefix_partial_hits = flag("ppart");
+    if (v.find("ptail")) s.prefix_tail_snapshots = flag("ptail");
     if (const auto* ppin = v.find("ppin")) {
       if (!ppin->is_number() || ppin->as_int() < 0 || ppin->as_int() > 100)
         throw std::runtime_error("journal: settings record with a bad prefix pin cap");
@@ -834,10 +907,14 @@ JournalRecord decode_journal_line(std::string_view line) {
     if (v.find("pffold")) s.prefill_fold_scales = flag("pffold");
     if (v.find("pffp8")) s.prefill_fp8_gemm = flag("pffp8");
     if (v.find("pfpt")) s.prefill_fp8_per_tensor = flag("pfpt");  // 2026-10-03: the 27B recipe
+    if (v.find("pffp8x")) s.prefill_fp8_experts = flag("pffp8x");  // 2026-12-08: the Qwen4 experts' lever
     if (const dgpp::minijson::Value* pa = v.find("pfact")) s.prefill_activations = std::string(pa->as_string());
     if (const dgpp::minijson::Value* a = v.find("act")) s.activations = std::string(a->as_string());
     if (s.activations != "bf16" && s.activations != "native")
       throw std::runtime_error("journal: settings record with invalid activation recipe");
+    // Loop guidance (2026-11-25): records before it carry none (off).
+    if (v.find("lpg")) s.loop_guidance = flag("lpg");
+    if (v.find("lpgw")) s.loop_guidance_strength = float_from_bits(static_cast<uint32_t>(num("lpgw").as_int()));
     // The prefill attention's arithmetic (2026-10-16): records before it carry none (bf16).
     if (const dgpp::minijson::Value* pt = v.find("pfattn")) s.prefill_attention = std::string(pt->as_string());
     if (const dgpp::minijson::Value* dt = v.find("dcattn")) s.decode_attention = std::string(dt->as_string());
@@ -890,6 +967,8 @@ JournalRecord decode_journal_line(std::string_view line) {
     // the form every such binary runs.
     if (const dgpp::minijson::Value* ctr = v.find("ctr")) s.collective_transport = std::string(ctr->as_string());
     else s.collective_transport = "send";
+    s.ergo_token_owned_decode = v.find("ergo_token_owned_decode") && flag("ergo_token_owned_decode");
+    s.ergo_activation_gather = v.find("ergo_activation_gather") && flag("ergo_activation_gather");
     // Records without the rope ramp key carry none: the plain table
     // (records before the knob, 2026-09-18, and every plain run since).
     if (const dgpp::minijson::Value* rs = v.find("rs")) {
@@ -938,6 +1017,16 @@ JournalRecord decode_journal_line(std::string_view line) {
       s.mtp_schedule_min_depth = static_cast<int>(field(v, "msmin", "settings").as_int());
       if (const dgpp::minijson::Value* msopt = v.find("msopt")) s.mtp_schedule_options = static_cast<int>(msopt->as_int());
       else s.mtp_schedule_options = 0;
+      if (const dgpp::minijson::Value* mhgib = v.find("mhgib")) s.memory_headroom_gib = mhgib->as_double();
+      else s.memory_headroom_gib = 0.0;
+      if (const dgpp::minijson::Value* msml = v.find("msml")) s.mtp_schedule_max_live = static_cast<int>(msml->as_int());
+      else s.mtp_schedule_max_live = 0;
+      if (const dgpp::minijson::Value* mspr = v.find("mspr")) s.mtp_schedule_per_request = mspr->as_int() != 0;
+      else s.mtp_schedule_per_request = false;
+      if (const dgpp::minijson::Value* msbo = v.find("msbo")) s.mtp_schedule_best_option = msbo->as_int() != 0;
+      else s.mtp_schedule_best_option = false;
+      if (const dgpp::minijson::Value* msdr = v.find("msdr")) s.mtp_schedule_drawn = msdr->as_int() != 0;
+      else s.mtp_schedule_drawn = false;
       // Records before the adaptive lambda (2026-09-14, later) carry no msad: fixed.
       if (const dgpp::minijson::Value* msad = v.find("msad")) s.mtp_schedule_adapt = msad->as_int() != 0;
       else s.mtp_schedule_adapt = false;
@@ -982,7 +1071,8 @@ JournalRecord decode_journal_line(std::string_view line) {
         (s.prefill_dense != "auto" && s.prefill_dense != "tile" && s.prefill_dense != "streaming") ||
         (s.prefill_window != "flash" && s.prefill_window != "scalar") ||
         (s.decode_window != "flash" && s.decode_window != "scalar") ||
-        (s.collective_transport != "write" && s.collective_transport != "send") ||
+        (s.collective_transport != "write" && s.collective_transport != "flag" &&
+         s.collective_transport != "send") ||
         (s.embed_sharding != "replicated" && s.embed_sharding != "vocab") ||
         (s.mtp_head != "checkpoint" && s.mtp_head != "fp8") ||
         (s.prefill_attention != "bf16" && s.prefill_attention != "fp8") ||
@@ -1030,6 +1120,16 @@ JournalRecord decode_journal_line(std::string_view line) {
         if (!phead->is_number() || (phead->as_int() != 0 && phead->as_int() != 1))
           throw std::runtime_error("journal: warm record with a bad head-cut flag");
         rec.admission.prefix_head_snapshots = phead->as_int() == 1;
+      }
+      if (const auto* ppart = v.find("ppart")) {
+        if (!ppart->is_number() || (ppart->as_int() != 0 && ppart->as_int() != 1))
+          throw std::runtime_error("journal: warm record with a bad partial-hit flag");
+        rec.admission.prefix_partial_hits = ppart->as_int() == 1;
+      }
+      if (const auto* ptail = v.find("ptail")) {
+        if (!ptail->is_number() || (ptail->as_int() != 0 && ptail->as_int() != 1))
+          throw std::runtime_error("journal: warm record with a bad tail-snapshot flag");
+        rec.admission.prefix_tail_snapshots = ptail->as_int() == 1;
       }
       if (const auto* ppin = v.find("ppin")) {
         if (!ppin->is_number() || ppin->as_int() < 0 || ppin->as_int() > 100)
@@ -1119,11 +1219,12 @@ JournalRecord decode_journal_line(std::string_view line) {
           throw std::runtime_error("journal: invalid image list");
         size_t image_bytes = 0;
         for (const auto& entry : images->items()) {
-          if (!entry.is_array() ||
-              (entry.items().size() != 5 && entry.items().size() != 6 && entry.items().size() != 8))
+          if (!entry.is_array() || entry.items().size() < 5 || entry.items().size() > 8)
             throw std::runtime_error("journal: invalid image entry");
           const auto& a = entry.items();
-          const size_t scalars = a.size() == 8 ? 6 : a.size() - 1;
+          // Five fields predate the pixel grid, six carry it, seven add a
+          // still image's content region [width, height], eight are a video.
+          const size_t scalars = a.size() == 8 ? 6 : a.size() == 7 ? 5 : a.size() - 1;
           for (size_t j = 0; j < scalars; ++j)
             if (!a[j].is_number() || !std::isfinite(a[j].as_double()) || a[j].as_double() < 0 ||
                 a[j].as_double() > INT32_MAX || a[j].as_double() != std::floor(a[j].as_double()))
@@ -1136,6 +1237,16 @@ JournalRecord decode_journal_line(std::string_view line) {
           im.height = static_cast<int>(a[3].as_int());
           // A five-field entry predates the per-family pixel grid.
           im.grid = a.size() >= 6 ? static_cast<int>(a[4].as_int()) : 28;
+          if (a.size() == 7) {
+            if (!a[5].is_array() || a[5].items().size() != 2)
+              throw std::runtime_error("journal: invalid image content region");
+            for (const auto& side : a[5].items())
+              if (side.kind() != minijson::Value::Kind::Int || side.as_int() < 1 ||
+                  side.as_int() > INT32_MAX)
+                throw std::runtime_error("journal: invalid image content region");
+            im.valid_width = static_cast<int>(a[5].items()[0].as_int());
+            im.valid_height = static_cast<int>(a[5].items()[1].as_int());
+          }
           if (a.size() == 8) {
             im.frames = static_cast<int>(a[5].as_int());
             if (!a[6].is_array() || a[6].items().size() > 4)
@@ -1226,6 +1337,14 @@ JournalRecord decode_journal_line(std::string_view line) {
           throw std::runtime_error("journal: submit '" + r.id +
                                    "' logprobs fields disagree");
       }
+      if (const dgpp::minijson::Value* lg = item.find("lg")) {
+        if (!lg->is_number() || lg->as_int() < 0 || lg->as_int() > 0xFFFFFFFFll)
+          throw std::runtime_error("journal: submit '" + r.id + "' has a bad loop guidance strength");
+        r.sampling.loop_guidance = float_from_bits(static_cast<uint32_t>(lg->as_int()));
+        if (!std::isfinite(r.sampling.loop_guidance) || r.sampling.loop_guidance < 0.0f ||
+            r.sampling.loop_guidance > 2.0f)
+          throw std::runtime_error("journal: submit '" + r.id + "' carries an invalid loop guidance strength");
+      }
       if (const dgpp::minijson::Value* gr = item.find("gr")) {
         if (!gr->is_object())
           throw std::runtime_error("journal: submit '" + r.id +
@@ -1288,13 +1407,23 @@ JournalRecord decode_journal_line(std::string_view line) {
                 arg.kind = dgpp::text::GrammarArg::Kind::kJson;
                 arg.schema = std::string(j->as_string());
               } else {
-                const dgpp::minijson::Value& texts = field(a, "t", "grammar argument");
-                if (!texts.is_array())
-                  throw std::runtime_error("journal: submit '" + r.id +
-                                           "' has non-array argument texts");
-                arg.kind = dgpp::text::GrammarArg::Kind::kText;
-                for (const dgpp::minijson::Value& x : texts.items())
-                  arg.texts.emplace_back(x.as_string());
+                // An enum's texts, a kept schema, or both. One of them is there.
+                const dgpp::minijson::Value* kept = a.find("x");
+                if (kept == nullptr || a.find("t") != nullptr) {
+                  const dgpp::minijson::Value& texts = field(a, "t", "grammar argument");
+                  if (!texts.is_array())
+                    throw std::runtime_error("journal: submit '" + r.id +
+                                             "' has non-array argument texts");
+                  arg.kind = dgpp::text::GrammarArg::Kind::kText;
+                  for (const dgpp::minijson::Value& x : texts.items())
+                    arg.texts.emplace_back(x.as_string());
+                }
+                if (kept != nullptr) {
+                  if (!kept->is_string())
+                    throw std::runtime_error("journal: submit '" + r.id +
+                                             "' has a non-string kept argument schema");
+                  arg.schema = std::string(kept->as_string());
+                }
               }
               tool.args.push_back(std::move(arg));
             }
@@ -1448,6 +1577,20 @@ void JournalWriter::broadcast(const std::string& line) {
   }
 }
 
+void JournalWriter::broadcast_payload(const std::string& payload, int timeout_ms) {
+  if (payload.size() > 64u * 1024u * 1024u || timeout_ms <= 0)
+    throw std::invalid_argument("journal: invalid broadcast payload bounds");
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+  for (auto& peer : peers_) {
+    const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          deadline - std::chrono::steady_clock::now())
+                          .count();
+    if (left <= 0 ||
+        !peer.write_all_bounded(payload.data(), payload.size(), static_cast<int>(left)))
+      throw std::runtime_error("journal: binary broadcast failed");
+  }
+}
+
 bool JournalWriter::wait_peers_ready(int timeout_ms, const std::function<bool()>& should_stop,
                                      std::vector<std::pair<int, std::string>>* notes) {
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
@@ -1560,6 +1703,77 @@ JournalReader::JournalReader(const std::string& host, uint16_t port,
   const std::string hello = "hello " + std::to_string(rank) + "\n";
   if (!conn_.write_all(hello.data(), hello.size()))
     throw std::runtime_error("journal: could not send the hello to rank 0");
+}
+
+std::vector<std::pair<int, std::string>> JournalWriter::gather_peer_payloads(size_t max_bytes,
+                                                                             int timeout_ms) {
+  if (max_bytes == 0 || max_bytes > 128u * 1024u * 1024u || timeout_ms <= 0)
+    throw std::invalid_argument("journal: invalid binary gather bounds");
+  for (const auto& pending : peer_pending_)
+    if (!pending.empty()) throw std::logic_error("journal: binary phase has pending line data");
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+  std::vector<std::pair<int, std::string>> out;
+  for (size_t i = 0; i < peers_.size(); ++i) {
+    auto read = [&](char* dst, size_t size) {
+      while (size) {
+        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              deadline - std::chrono::steady_clock::now())
+                              .count();
+        if (left <= 0 || !peers_[i].wait_readable(static_cast<int>(left)))
+          throw std::runtime_error("journal: binary reply deadline on rank " +
+                                   std::to_string(peer_ranks_[i]));
+        const int got = peers_[i].read_some(dst, std::min<size_t>(size, 65536));
+        if (got <= 0)
+          throw std::runtime_error("journal: truncated binary reply on rank " +
+                                   std::to_string(peer_ranks_[i]));
+        dst += got;
+        size -= got;
+      }
+    };
+    unsigned char length[4];
+    read(reinterpret_cast<char*>(length), sizeof(length));
+    const uint32_t bytes = uint32_t{length[0]} | (uint32_t{length[1]} << 8) |
+                           (uint32_t{length[2]} << 16) | (uint32_t{length[3]} << 24);
+    if (bytes > max_bytes) throw std::runtime_error("journal: binary reply exceeds budget");
+    std::string payload(bytes, '\0');
+    read(payload.data(), payload.size());
+    out.emplace_back(peer_ranks_[i], std::move(payload));
+  }
+  std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+  return out;
+}
+
+bool JournalReader::send_payload(const std::string& payload, int timeout_ms) {
+  if (payload.size() > 128u * 1024u * 1024u || timeout_ms <= 0)
+    throw std::invalid_argument("journal: invalid binary reply bounds");
+  const auto n = static_cast<uint32_t>(payload.size());
+  const unsigned char length[4] = {
+      static_cast<unsigned char>(n), static_cast<unsigned char>(n >> 8),
+      static_cast<unsigned char>(n >> 16), static_cast<unsigned char>(n >> 24)};
+  conn_.set_io_deadline_ms(timeout_ms);
+  return conn_.write_all(length, sizeof(length)) && conn_.write_all(payload.data(), payload.size());
+}
+
+std::string JournalReader::read_payload(size_t expected_bytes, int timeout_ms) {
+  if (expected_bytes > 64u * 1024u * 1024u || timeout_ms <= 0)
+    throw std::invalid_argument("journal: invalid broadcast payload bounds");
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+  std::string result(expected_bytes, '\0');
+  size_t copied = std::min(expected_bytes, pending_.size());
+  std::copy_n(pending_.data(), copied, result.data());
+  pending_.erase(0, copied);
+  while (copied < expected_bytes) {
+    const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          deadline - std::chrono::steady_clock::now())
+                          .count();
+    if (left <= 0 || !conn_.wait_readable(static_cast<int>(left)))
+      throw std::runtime_error("journal: binary broadcast deadline");
+    const auto got =
+        conn_.read_some(result.data() + copied, std::min<size_t>(65536, expected_bytes - copied));
+    if (got <= 0) throw std::runtime_error("journal: truncated binary broadcast");
+    copied += got;
+  }
+  return result;
 }
 
 void JournalReader::send_ready(const std::string& note) {

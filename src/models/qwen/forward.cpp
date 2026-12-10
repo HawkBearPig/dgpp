@@ -1,6 +1,7 @@
 #include "models/qwen/forward.hpp"
 #include "models/qwen/image_stage_plan.hpp"
 
+#include "kernels/device_copy.hpp"
 #include "kernels/packq_gemm.hpp"
 #include "kernels/packq_gemv.hpp"
 #include "kernels/packq_head.hpp"
@@ -23,7 +24,7 @@
 #include "kernels/dflash2.hpp"
 #include "kernels/dsv41_dspark.hpp"
 #include "kernels/glm_norm.hpp"
-#include "kernels/glm_spec.hpp"
+#include "kernels/spec_step.hpp"
 #include "kernels/kernels.hpp"
 #include "kernels/qsa.hpp"
 #include "kernels/qwen_mtp.hpp"
@@ -112,6 +113,7 @@ QwenModel::QwenModel(const QwenTextConfig& cfg, const std::string& checkpoint_di
   loader_.set_reader_stream(stream_);
   const int H = cfg_.hidden_size, W = cfg_.hc_count * H;
   globals_ = loader_.load_globals();
+  loader_.preload_if_requested(loader_preload_threads());
   // The generic session core (engine/session_model.hpp) over this family's
   // geometry: the pool's 64-token blocks, snapshots at pool boundaries,
   // the draft block's hyper-state window.
@@ -173,7 +175,7 @@ QwenModel::QwenModel(const QwenTextConfig& cfg, const std::string& checkpoint_di
     (cfg_.layers[static_cast<size_t>(l)] == QwenLayerKind::Gdn ? num_gdn_ : num_qsa_) += 1;
   n_moe_layers_ = cfg_.num_hidden_layers;  // every layer carries the MoE
   // The routed chain on this rank's slice of the intermediate dim.
-  moe_cfg_ = QwenMoeLayer::routed_config(H, static_cast<int>(loader_.geometry().local_inter),
+  moe_cfg_ = SharedExpertMoeLayer::routed_config(H, static_cast<int>(loader_.geometry().local_inter),
                                          cfg_.num_experts, cfg_.num_experts_per_tok, cfg_.norm_topk_prob);
 
   // Per-slot state from the local geometry (the layer objects agree — they
@@ -443,7 +445,7 @@ QwenModel::MemoryPlan QwenModel::plan_memory(const QwenTextConfig& cfg, int max_
                                                  : "model weights (resident, n-gram table included)",
              QwenLayerStream::resident_bytes(cfg, tp_rank, tp_world, head, mtp));
     plan.add("loader staging (pinned host, freed when the last layer is resident)", 0,
-             QwenLayerStream::staging_plan_bytes(cfg, tp_rank, tp_world, head, mtp));
+             QwenLayerStream::staging_plan_bytes(cfg, tp_rank, tp_world, head, mtp, loader_preload_threads()));
   } else {
     size_t largest = 0;
     const int layers_total = cfg.num_hidden_layers + (cfg.mtp_layer() >= 0 ? 1 : 0);
@@ -530,16 +532,19 @@ QwenModel::MemoryPlan QwenModel::plan_memory(const QwenTextConfig& cfg, int max_
   if (pool_layers > 0) layers += QwenQsaLayer::scratch_bytes(cfg, geo.local_heads, geo.local_kv_heads, max_tokens, max_pools);
   if (has_ple) layers += QwenPleLayer::scratch_bytes(cfg, geo.hash_heads, max_tokens);
   plan.add("layer objects (GR sites, GDN, QSA, PLE)", layers);
-  const GlmMoeConfig moe_cfg = QwenMoeLayer::routed_config(cfg.hidden_size, static_cast<int>(geo.local_inter),
+  const MoeConfig moe_cfg = SharedExpertMoeLayer::routed_config(cfg.hidden_size, static_cast<int>(geo.local_inter),
                                                            cfg.num_experts, cfg.num_experts_per_tok, cfg.norm_topk_prob);
   size_t moe_pinned = 0;
   const int table_slots = residency == QwenResidency::Resident ? cfg.num_hidden_layers + (mtp ? 1 : 0) : 0;
-  const size_t moe_dev = QwenMoeLayer::scratch_bytes(moe_cfg, geo.local_shared_inter, max_tokens, &moe_pinned,
+  const size_t moe_dev = SharedExpertMoeLayer::scratch_bytes(moe_cfg, geo.local_shared_inter, max_tokens, &moe_pinned,
                                                      static_cast<int>(rows), table_slots);
   plan.add("moe scratch (routed slots, shared expert, graph tables)", moe_dev, moe_pinned);
   if (cfg.experts_nvfp4)
     plan.add("moe W4A4 activation workspace",
-             GlmMoeLayer::w4a4_scratch_bytes(moe_cfg, max_tokens, true));
+             MoeLayer::w4a4_scratch_bytes(moe_cfg, max_tokens, true));
+  if (QwenLayerStream::prefill_fp8_experts())
+    plan.add("moe fp8-expert prefill activations (e4m3 rows + per-32 E8M0 scales; engine.prefill_fp8_experts)",
+             MoeLayer::act_recipe_bytes(moe_cfg, max_tokens));
   if (cfg.lm_head_gptq_int8)
     plan.add("head argmax bounds and candidate list (four rows x vocab fp32, vocab int32)",
              4 * static_cast<size_t>(geo.lm_vocab_count) * 4 + static_cast<size_t>(geo.lm_vocab_count) * 4 + 64);
@@ -617,8 +622,8 @@ QwenModel::~QwenModel() {
   cudaFree(mtp_ein_);
 }
 
-QwenMoeWeights QwenModel::moe_view(const QwenMoeResident& m) {
-  QwenMoeWeights w;
+SharedExpertMoeWeights QwenModel::moe_view(const QwenMoeResident& m) {
+  SharedExpertMoeWeights w;
   w.router = m.router;
   w.shared_gate = m.shared_gate;
   w.shared_gate_proj = m.shared[0];
@@ -735,15 +740,16 @@ void QwenModel::lm_head_logits(const uint16_t* hidden, int rows, cudaStream_t st
       // The plane layout (kernels/packq_head.hpp): a decode call whose
       // rows all belong to greedy slots reads the argmax form; a prefill's
       // last row, an eager oracle (no flags) and sampled slots read the
-      // full form, bitwise the row layout's chain. The draft's call takes
-      // the vocabulary slice when one is configured (engine.draft_vocab):
-      // its rows scattered to their ids, every other id -inf.
+      // full form, bitwise the row layout's chain. A row's slot is the
+      // walk's own request id for that row, whatever the call's shape. The
+      // draft's call takes the vocabulary slice when one is configured
+      // (engine.draft_vocab): its rows scattered to their ids, every other
+      // id -inf.
       PackqHeadMode mode;
       if (!selected && rows <= max_decode_rows_) {
+        if (head_row_req_ == nullptr) throw std::logic_error("Qwen head: a decode-shaped call without its row table");
         mode.greedy = head_dump_site_ == 1 ? head_greedy_draft_ : head_greedy_verify_;
-        mode.request_map = graph_batch_map_source_ ? d_batch_map_ : nullptr;
-        mode.rows_per_request = graph_rows_per_request_ > 0 ? graph_rows_per_request_ : rows;
-        mode.req0 = head_req_;
+        mode.row_slots = head_row_req_;
       }
       PackqHeadScratch scratch{head_ab_, head_lo_, head_cand_, head_cand_count_};
       const bool slice = head_dump_site_ == 1 && globals_.draft_head_packed.packed != nullptr;
@@ -801,9 +807,9 @@ void QwenModel::head_dump_record(const uint16_t* hidden, int rows, cudaStream_t 
   const size_t slot_elems = static_cast<size_t>(max_decode_rows_) * H;
   const int slot = head_dump_next_++ % kHeadDumpSlots;
   // Kernel nodes only: the captured decode graph refuses copy-engine nodes.
-  glm_device_copy(head_dump_ring_ + static_cast<size_t>(slot) * slot_elems, hidden,
+  device_copy(head_dump_ring_ + static_cast<size_t>(slot) * slot_elems, hidden,
                   static_cast<size_t>(rows) * H * 2, stream);
-  glm_device_store_u8x2(head_dump_meta_ + static_cast<size_t>(slot) * 2, static_cast<uint8_t>(rows),
+  spec_store_u8x2(head_dump_meta_ + static_cast<size_t>(slot) * 2, static_cast<uint8_t>(rows),
                         static_cast<uint8_t>(head_dump_site_), stream);
 }
 
@@ -935,7 +941,7 @@ void QwenModel::build_layer_objects(const QwenLayerResident& r) {
     // graph table slot per MoE layer (resident stacks bake them in).
     const int table_slots =
         loader_.residency() == QwenResidency::Resident ? n_moe_layers_ + (mtp_ ? 1 : 0) : 0;
-    moe_ = std::make_unique<QwenMoeLayer>(moe_view(r.moe), moe_cfg_, gemm_, max_tokens_, max_decode_rows_,
+    moe_ = std::make_unique<SharedExpertMoeLayer>(moe_view(r.moe), moe_cfg_, gemm_, max_tokens_, max_decode_rows_,
                                           table_slots);
     moe_->set_mma_from_rows(gw_.mma_from_rows);
     moe_->set_prefill_dense_tile(prefill_dense_tile_enabled_);
@@ -1029,7 +1035,7 @@ void QwenModel::prefetch_bf16(const char* what, const uint16_t* w, size_t bytes)
 }
 
 // The FP8 form's payload and scale grid (adjacent grants of one image).
-void QwenModel::prefetch_fp8(const char* what, const GlmQuantMatrix& q) {
+void QwenModel::prefetch_fp8(const char* what, const QuantMatrix& q) {
   if (!q.payload) return;
   prefetch_add(what, q.payload, static_cast<size_t>(q.rows) * static_cast<size_t>(q.cols));
   const size_t grid = static_cast<size_t>(q.scale_rows()) * static_cast<size_t>(q.scale_cols());
@@ -1420,7 +1426,7 @@ QwenModel::Outputs QwenModel::run_rows(const RowRun& run) {
     pend = {};
     uint16_t* ffn_out = stage(y_, H);
     if (run.decode) {
-      moe_->enqueue_decode(x_, ffn_out, T, stream_, run.capture ? layer : -1);
+      moe_->enqueue_decode(x_, ffn_out, T, stream_, run.capture ? layer : -1, nullptr, d_pos);
     } else if (moe_prefill_host_path_) {
       moe_->enqueue(x_, ffn_out, T, stream_);  // the host-orchestrated reference chain
       if (traces) {
@@ -1445,7 +1451,7 @@ QwenModel::Outputs QwenModel::run_rows(const RowRun& run) {
         if (decode)
           moe_->enqueue_decode(x_ + static_cast<size_t>(row0) * H,
                                 ffn_out + static_cast<size_t>(row0) * H, count, stream_, -1,
-                                traces ? &group_trace : nullptr);
+                                traces ? &group_trace : nullptr, d_pos + row0);
         else
           moe_->enqueue_prefill(x_ + static_cast<size_t>(row0) * H,
                                  ffn_out + static_cast<size_t>(row0) * H, count, stream_,
@@ -1507,7 +1513,7 @@ QwenModel::Outputs QwenModel::run_rows(const RowRun& run) {
   const bool last_row_only = !run.decode && !run.all_rows && run.num_spans == 0 && T > 1 &&
                              (globals_.lm_head_fp8.payload != nullptr || globals_.lm_head_packed.packed != nullptr) &&
                              !mma_envelope && !head_all_rows;
-  head_req_ = req;
+  head_row_req_ = d_req;
   const bool packed_logits = packed_prefill_logits(run);
   if (packed_logits) {
     // FP8 and packed heads preserve the full product's dispatch. BF16
@@ -1517,7 +1523,6 @@ QwenModel::Outputs QwenModel::run_rows(const RowRun& run) {
       if (mixed && input == 0) {
         // Project the decoder prefix together, preserving decode dispatch.
         configure_gemm_rows(count, true);
-        head_req_ = 0;
         lm_head_logits(h_, count, stream_, false);
         configure_gemm_rows(T, false);
       } else {
@@ -1598,11 +1603,11 @@ QwenModel::Outputs QwenModel::forward(const std::vector<int64_t>& token_ids, boo
 // Sessions: the decode rows.
 // ---------------------------------------------------------------------------
 
-GlmSpecSegments QwenModel::spec_segments(int req, int snapshot_row0) const {
-  GlmSpecSegments segs;
+SpecSegments QwenModel::spec_segments(int req, int snapshot_row0) const {
+  SpecSegments segs;
   const auto add = [&](void* dst, const void* snapshots, size_t row_stride, size_t bytes) {
     if (segs.count >= kSpecMaxSegments) throw std::logic_error("spec_segments: too many state families");
-    segs.seg[segs.count++] = GlmSpecSegment{dst, snapshots, row_stride, bytes};
+    segs.seg[segs.count++] = SpecSegment{dst, snapshots, row_stride, bytes};
   };
   const size_t row0 = static_cast<size_t>(snapshot_row0);
   if (num_gdn_ > 0) {
@@ -1978,7 +1983,7 @@ void QwenModel::mtp_run_rows(int req, const int64_t* tokens, int64_t first_pos, 
   mlp_gr_->mix(mtp_r_, x_, T, stream_);
   uint16_t* ffn_out = stage(y_, H);
   if (decode_row)
-    moe_->enqueue_decode(x_, ffn_out, T, stream_, capture ? n_moe_layers_ : -1);
+    moe_->enqueue_decode(x_, ffn_out, T, stream_, capture ? n_moe_layers_ : -1, nullptr, d_pos);
   else if (moe_prefill_host_path_)
     moe_->enqueue(x_, ffn_out, T, stream_);
   else
@@ -1995,7 +2000,7 @@ void QwenModel::mtp_run_rows(int req, const int64_t* tokens, int64_t first_pos, 
   uint16_t* head_in = mtp_r_ + static_cast<size_t>(T - head_rows) * W;
   mtp_mixer_->mix(head_in, h_, head_rows, stream_);
   head_dump_site_ = 1;
-  head_req_ = req;
+  head_row_req_ = d_req + (T - head_rows);
   head_screen_site_ = decode_row && head_rows <= max_decode_rows_;
   lm_head_logits(h_, head_rows, stream_);
   head_screen_site_ = false;
@@ -2043,12 +2048,12 @@ QwenModel::Outputs QwenModel::mtp_forward(const std::vector<int64_t>& token_ids)
 }
 
 void QwenModel::snapshot_draft_state(int req) {
-  glm_device_copy(mtp_ring_snapshot_ + static_cast<size_t>(req) * ring_elems(), pool_.ring(num_qsa_, req),
+  device_copy(mtp_ring_snapshot_ + static_cast<size_t>(req) * ring_elems(), pool_.ring(num_qsa_, req),
                   ring_elems() * 2, stream_);
 }
 
 void QwenModel::restore_draft_state(int req) {
-  glm_device_copy(pool_.ring(num_qsa_, req), mtp_ring_snapshot_ + static_cast<size_t>(req) * ring_elems(),
+  device_copy(pool_.ring(num_qsa_, req), mtp_ring_snapshot_ + static_cast<size_t>(req) * ring_elems(),
                   ring_elems() * 2, stream_);
 }
 
@@ -2056,12 +2061,12 @@ void QwenModel::restore_draft_state(int req) {
 // back after the last — its own buffer, so the draft snapshot above (the
 // fallback's rollback point) stays the pre-draft ring.
 void QwenModel::snapshot_chain_state(int req) {
-  glm_device_copy(mtp_chain_ring_ + static_cast<size_t>(req) * ring_elems(), pool_.ring(num_qsa_, req),
+  device_copy(mtp_chain_ring_ + static_cast<size_t>(req) * ring_elems(), pool_.ring(num_qsa_, req),
                   ring_elems() * 2, stream_);
 }
 
 void QwenModel::restore_chain_state(int req) {
-  glm_device_copy(pool_.ring(num_qsa_, req), mtp_chain_ring_ + static_cast<size_t>(req) * ring_elems(),
+  device_copy(pool_.ring(num_qsa_, req), mtp_chain_ring_ + static_cast<size_t>(req) * ring_elems(),
                   ring_elems() * 2, stream_);
 }
 

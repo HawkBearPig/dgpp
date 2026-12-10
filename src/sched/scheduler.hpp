@@ -195,6 +195,11 @@ class SchedulerEngine {
       throw std::logic_error(
           "SchedulerEngine: this engine samples greedily only");
   }
+  // Loop guidance: an engine whose model moves a request's logits away from
+  // an earlier pass's readout takes the strength with the sampling spec
+  // (sampling.loop_guidance). The default engine has none, and the
+  // scheduler refuses a request that asks at submit.
+  virtual bool supports_loop_guidance() const { return false; }
   // Logprobs: an engine that reports them returns, after each prefill/step,
   // one Result per token that op returned (in order) for a slot whose spec
   // asked (sampling.logprobs >= 0 through configure_sampling with
@@ -257,6 +262,14 @@ class SchedulerEngine {
     int step_tokens_max = 1;   // tokens one step may commit (2: the MTP step)
     bool prefill_lookahead = false;  // MTP prefill snapshots also depend on prompt[position]
     bool body_snapshots = true;      // extra snapshots must preserve the prefill's computation
+    // A request may open on the first tokens of a deeper entry: the engine
+    // takes an attach position inside the attach slot's own.
+    bool attach_within = false;
+    // The engine can save a slot's state up to this many rows behind its
+    // position (prefix_snapshot_behind): an answer that ended on an earlier
+    // token of a multi-token step still leaves its entry at its last
+    // token. 0: only at the position.
+    int snapshot_behind_rows = 0;
   };
   virtual PrefixInfo prefix_info() const { return {}; }
   // The hop (M7 under a multi-token step): the request's next step may
@@ -294,8 +307,10 @@ class SchedulerEngine {
   // The prefill with the cache: `boundaries` (absolute positions, ascending)
   // are the request's structural cut positions — the cold chunking cuts at
   // every chunk multiple and at the aligned image of each; attach_slot >= 0
-  // opens the slot from that arena entry (at attach_position tokens, one
-  // of the prompt's cuts) and prefills prompt[attach_position..] only;
+  // opens the slot from that arena entry (at attach_position tokens: the
+  // entry's own position at one of the prompt's cuts, or a position inside
+  // the entry on an engine whose prefix_info() declares attach_within) and
+  // prefills prompt[attach_position..] only;
   // snap_slot >= 0 asks for a snapshot into that arena slot when a chunk
   // ends at snap_position (a cut, > attach_position), reported in
   // snap_taken. body_snap_slot names an optional earlier document cut in
@@ -383,6 +398,20 @@ class SchedulerEngine {
     (void)slot;
     (void)position;
     throw std::logic_error("SchedulerEngine: this engine has no prefix cache");
+  }
+  // The live slot's state `rows_behind` rows before its current position,
+  // at `position` (the scheduler's committed count after an answer ended
+  // on an earlier token of the step: the engine's position is `position +
+  // rows_behind`, verified), into arena slot `slot`, replacing whatever
+  // the slot held. Only with prefix_info().snapshot_behind_rows >=
+  // rows_behind. False: the pool had no block for the copy and the slot is
+  // empty.
+  virtual bool prefix_snapshot_behind(int req, int slot, int64_t position, int rows_behind) {
+    (void)req;
+    (void)slot;
+    (void)position;
+    (void)rows_behind;
+    throw std::logic_error("SchedulerEngine: this engine takes no snapshot behind a slot's position");
   }
   // Drops arena slot `slot`'s references (the blocks its entry pinned).
   virtual void prefix_release(int slot) {
@@ -655,10 +684,23 @@ struct AdmissionPolicy {
   // prompt, or the turn after a client compacted its history, attaches.
   int prefix_min_tokens = 0;
   bool prefix_head_snapshots = false;
+  // An answer that ended on an earlier token of a multi-token step keeps
+  // its entry at its last token all the same, on an engine that saves a
+  // slot's state behind its position (snapshot_behind_rows): the next
+  // turn cuts there, and a family that opens an entry at its own position
+  // only reads the whole answer again otherwise.
+  bool prefix_tail_snapshots = false;
   // prompt_cache_key pins protect their entries while the pinned entries
   // hold at most this share of the arena's slots and of the NVMe slab's
   // pages; past it a pin protects nothing. 100: always.
   int prefix_pin_max_pct = 50;
+  // A prompt that parts from every entry before the entry's position opens
+  // on the tokens it shares with the nearest one, on an engine that declares
+  // attach_within: a client that edits the middle of a long prompt (a clock
+  // in its system prompt, retrieved notes ahead of the history) shares a
+  // prefix that ends inside a message, where no cut of the cold walk
+  // stands. The suffix then walks chunks the cold prefill would not have.
+  bool prefix_partial_hits = false;
   // Resolved admission policy. Serving resolves automatic admission from the
   // engine's execution capabilities; old journal records retain false.
   // Engines without a shared walk can pay for additional decode passes.
@@ -671,7 +713,8 @@ struct AdmissionPolicy {
            prefill_budget_automatic == o.prefill_budget_automatic &&
            prefill_early_admission == o.prefill_early_admission &&
            prefix_min_tokens == o.prefix_min_tokens && prefix_head_snapshots == o.prefix_head_snapshots &&
-           prefix_pin_max_pct == o.prefix_pin_max_pct;
+           prefix_pin_max_pct == o.prefix_pin_max_pct && prefix_partial_hits == o.prefix_partial_hits &&
+           prefix_tail_snapshots == o.prefix_tail_snapshots;
   }
   bool operator!=(const AdmissionPolicy& o) const { return !(*this == o); }
   static const char* name(Mode m) {
@@ -746,6 +789,7 @@ class Scheduler {
     int prefix_slots = 0;
     int prefix_entries = 0;
     int64_t prefix_hits = 0;
+    int64_t prefix_partial_hits = 0;  // of the hits, attaches inside an entry
     int64_t prefix_misses = 0;
     int64_t prefix_tokens_saved = 0;
     int64_t prefix_snapshots = 0;
@@ -753,6 +797,7 @@ class Scheduler {
     int64_t prefix_close_entries = 0;
     int64_t prefix_rolling = 0;
     int64_t prefix_hops = 0;
+    int64_t prefix_tails = 0;
     int64_t prefix_evictions = 0;
     int64_t prefix_duplicates = 0;
     int64_t prefix_skipped = 0;
@@ -936,6 +981,13 @@ class Scheduler {
     std::vector<uint64_t> cut_hashes;
     int attach_entry = -1;
     int64_t attach_position = 0;
+    // The deepest position the prompt shares inside a live entry, kept
+    // while it stands (plan_prefix asks at every tick the request waits and
+    // after every eviction made for it; the answer is a pass over the
+    // entries' ids): until an entry is inserted, or its own entry evicted.
+    mutable uint64_t shared_inserts = ~uint64_t{0};
+    mutable int64_t shared_evictions = -1;
+    mutable PrefixCache::Shared shared;
     int rolling_slot = -1;
     int64_t rolling_position = -1;
     int64_t hop_armed = -1;    // the aligned position armed for the next step
@@ -964,8 +1016,8 @@ class Scheduler {
     int decode_passes = 0;
   };
   // The admission plan the cache proposes for a queued request: the entry
-  // to attach (or -1) and the position, and the cut a new entry would be
-  // taken at (0: none).
+  // to attach (or -1) and the position (the entry's own, or one inside it),
+  // and the cut a new entry would be taken at (0: none).
   struct PrefixPlan {
     int attach_entry = -1;
     int64_t attach_position = 0;
@@ -1016,6 +1068,7 @@ class Scheduler {
   // A miss explained at INFO: the cuts probed, the entries held, and where
   // the prompt parts from the entry it shares the most with.
   void log_prefix_miss(const Request& r) const;
+  void log_prefix_within(const Request& r, const PrefixPlan& plan) const;
   // The NVMe cold tier (issue #26). A memory entry worth keeping cold
   // spills as soon as it is inserted (up to the op bound; the tick's top
   // starts what the bound deferred), so it is busy — never evicted — from
@@ -1237,7 +1290,9 @@ class SchedulerObserver {
   // (a rolling snapshot became an entry at retire), "evict" (an entry
   // freed; `id` is the request whose admission, growth or snapshot needed
   // the slot or blocks),
-  // "drop" (a rolling slot released without becoming an entry), "hop"
+  // "drop" (a rolling slot released without becoming an entry), "tail"
+  // (a retire-time snapshot taken behind the slot's position: the answer
+  // ended on an earlier token of its last step), "hop"
   // (a snapshot captured inside an MTP step), "hop_fallback" (capture was
   // skipped before sampled fallback passed the hop; `position` is the old
   // snapshot or -1), or "hop_mismatch" (inconsistent snapshot dropped;

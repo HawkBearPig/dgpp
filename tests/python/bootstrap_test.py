@@ -276,6 +276,68 @@ class BootstrapTest(unittest.TestCase):
         setup.save_env(self.site, updates)
         self.assertEqual(site_env.read_env(self.site)["DGPP_NODE_OVERRIDES"], updates["DGPP_NODE_OVERRIDES"])
 
+    def test_roce_choices_offer_peer_devices_found_in_host_routes(self):
+        # Four nodes cabled a - b - c - d. Their host routes say which port leads to which peer.
+        def row(device, address, routes):
+            return {"device": device, "usable": True, "gids": [{"index": 3, "address": address, "host_routes": routes}]}
+        inventories = {"a": [row("nic1", "198.51.100.11", ["198.51.100.20", "198.51.100.30", "198.51.100.40"])],
+                       "b": [row("nic0", "198.51.100.20", ["198.51.100.11"]),
+                             row("nic1", "198.51.100.21", ["198.51.100.30", "198.51.100.40"])],
+                       "c": [row("nic0", "198.51.100.30", ["198.51.100.11", "198.51.100.21"]),
+                             row("nic1", "198.51.100.31", ["198.51.100.40"])],
+                       "d": [row("nic0", "198.51.100.40", ["198.51.100.11", "198.51.100.21", "198.51.100.31"])]}
+        report = {"inventories": inventories, "selections": {}, "errors": {}}
+        def configure(answers, overrides=None):
+            values = {**site_env.DEFAULTS, "DGPP_NODES": "a b c d", "DGPP_NODE_OVERRIDES": json.dumps(overrides or {})}
+            cfg = {"nodes": ["a", "b", "c", "d"], "node_env": site_env.node_environments(values)}
+            with patch.object(setup.discover_roce, "inspect_cluster", return_value=report), \
+                    patch.object(setup.discover_roce, "print_report"), patch.object(setup, "ask", side_effect=answers):
+                updates = setup.configure_roce(cfg, values, True)
+            return json.loads(updates["DGPP_NODE_OVERRIDES"]), site_env.node_environments(values)
+        # Accepting every default takes the detected layout: one lane a node, and the launcher gets ranks.
+        prompts = []
+        def accept(label, default=""):
+            prompts.append(label)
+            return default
+        overrides, environments = configure(accept)
+        self.assertEqual(overrides["b"], {"DGPP_ROCE_DEVICES": "nic1", "DGPP_ROCE_GID_INDICES": "3",
+                                          "DGPP_ROCE_PEER_DEVICES": "a=nic0@3"})
+        self.assertEqual(overrides["c"]["DGPP_ROCE_PEER_DEVICES"], "d=nic1@3")
+        self.assertEqual([env.get("DGPP_ROCE_PEER_DEVICES") for env in environments], [None, "0=nic0@3", "3=nic1@3", None])
+        # Only the nodes with a second port are asked about peers.
+        self.assertEqual([label.split(":")[0] for label in prompts if "NODE=DEVICE" in label], ["b", "c"])
+        # A saved entry is the default on a rerun, and "-" removes it.
+        saved = {"b": {"DGPP_ROCE_DEVICES": "nic1", "DGPP_ROCE_PEER_DEVICES": "a=nic0"}}
+        self.assertEqual(configure(accept, saved)[0]["b"]["DGPP_ROCE_PEER_DEVICES"], "a=nic0")
+        answers = iter(["nic1", "3", "nic1", "3", "-", "nic0", "3", "-", "nic0", "3"])
+        overrides, environments = configure(lambda label, default="": next(answers), saved)
+        self.assertNotIn("DGPP_ROCE_PEER_DEVICES", overrides["b"])
+        self.assertEqual([env.get("DGPP_ROCE_PEER_DEVICES") for env in environments], [None] * 4)
+        # A device or index that is not in the node's inventory is refused before anything is saved.
+        for entry in ("a=nic9", "a=nic0@7"):
+            answers = iter(["nic1", "3", "nic1", "3", entry])
+            with self.subTest(entry=entry), self.assertRaisesRegex(ValueError, "locally eligible device"):
+                configure(lambda label, default="": next(answers))
+
+    def test_roce_choices_behind_a_switch_ask_nothing_new(self):
+        # Four nodes behind a switch, two eligible functions each. One lane or two, the prompts are the
+        # devices and their GID indices and nothing else: a further question would exhaust the answers.
+        nodes = ["a", "b", "c", "d"]
+        def row(device, address):
+            return {"device": device, "usable": True, "gids": [{"index": 3, "address": address, "host_routes": []}]}
+        inventories = {host: [row("nic0", f"198.51.100.{rank + 1}"), row("nic1", f"203.0.113.{rank + 1}")]
+                       for rank, host in enumerate(nodes)}
+        report = {"inventories": inventories, "selections": {}, "errors": {}}
+        for lanes, answers in (("nic0 nic1", ["nic0 nic1", "3", "3"] * 4), ("nic0", ["nic0", "3"] * 4)):
+            values = {**site_env.DEFAULTS, "DGPP_NODES": " ".join(nodes)}
+            cfg = {"nodes": nodes, "node_env": site_env.node_environments(values)}
+            with self.subTest(lanes=lanes), patch.object(setup.discover_roce, "inspect_cluster", return_value=report), \
+                    patch.object(setup.discover_roce, "print_report"), patch.object(setup, "ask", side_effect=answers) as ask:
+                overrides = json.loads(setup.configure_roce(cfg, values, True)["DGPP_NODE_OVERRIDES"])
+                self.assertEqual(ask.call_count, len(answers))
+                self.assertEqual(overrides["c"], {"DGPP_ROCE_DEVICES": lanes,
+                                                  "DGPP_ROCE_GID_INDICES": " ".join("3" for _ in lanes.split())})
+
     def test_preparation_probe_does_not_require_checkpoint_or_binary(self):
         spec = {"rank": 0, "nodes": ["127.0.0.1"], "model": "org/model", "env": {"HF_HUB_CACHE": str(self.root)},
                 "paths": {}, "http_bind": "127.0.0.1", "ports": {"http": 0}, "binary": None, "preparing": True}

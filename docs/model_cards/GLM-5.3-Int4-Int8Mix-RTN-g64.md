@@ -85,7 +85,7 @@ carry a 144K-token bf16 cache without MTP (`plain`, plan 110.75 GiB), 120K
 bf16 with MTP (`mtp1`, 110.41) and 208K fp8 with MTP (`mtp1_large-cache`,
 110.35), the embedding vocab-sharded (`engine.embed_sharding: vocab`, −1.33
 GiB per rank, bitwise the replicated lookup) — the ceilings under the
-engine's 4 GiB headroom on a 121.6 GiB node, after the loader's 2.2 GiB
+4 GiB of headroom on a 121.6 GiB node, after the loader's 2.2 GiB
 staging mirror was measured, made a plan item and freed before the caches
 are allocated and a one-hour soak at the 120K shape showed flat memory and
 no reclaim on any node (2026-09-12/13, `docs/measurements.md`). Since

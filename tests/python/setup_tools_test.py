@@ -291,15 +291,57 @@ class SetupToolsTest(unittest.TestCase):
             (port / "gids" / index).write_text(gid)
         addresses = [{"ifname": "enp1s0f0np0", "mtu": 9000,
                       "addr_info": [{"local": "192.0.2.11", "prefixlen": 24}]}]
-        with patch.object(cluster_doctor, "command", return_value=Mock(returncode=0, stdout=json.dumps(addresses))):
+        # The subnet's own route is not a host route. The one to a single address through this port is.
+        routes = [{"dst": "192.0.2.0/24", "dev": "enp1s0f0np0", "scope": "link"},
+                  {"dst": "192.0.2.12", "dev": "enp1s0f0np0", "scope": "link"}]
+        def ip(argv, **_):
+            reply = addresses if argv[-1] == "address" else routes if argv[2] == "-4" else []
+            return Mock(returncode=0, stdout=json.dumps(reply))
+        with patch.object(cluster_doctor, "command", ip):
             rows = cluster_doctor.roce_inventory(self.root / "infiniband")
         self.assertTrue(rows[0]["usable"])
-        self.assertEqual(rows[0]["gids"], [{"index": 3, "address": "192.0.2.11", "interface": "enp1s0f0np0", "mtu": 9000, "ips": ["192.0.2.11/24"]}])
+        self.assertEqual(rows[0]["gids"], [{"index": 3, "address": "192.0.2.11", "interface": "enp1s0f0np0", "mtu": 9000,
+                                            "ips": ["192.0.2.11/24"], "host_routes": ["192.0.2.12"]}])
         self.assertEqual(discover_roce.suggestions(rows), {"DGPP_ROCE_DEVICES": "rocep1s0f0", "DGPP_ROCE_GID_INDICES": "3"})
         rows[0]["gids"].append({"index": 4})
         self.assertNotIn("DGPP_ROCE_GID_INDICES", discover_roce.suggestions(rows))
         rows[0]["usable"] = False
         self.assertIsNone(discover_roce.suggestions(rows))
+
+    def test_discovery_gives_a_route_to_the_gid_its_source_names(self):
+        # A cable port that kept its older address and got a second one for the host routes: two GIDs.
+        port = self.root / "infiniband/rocep1s0f1/ports/1"
+        for directory in ("gid_attrs/types", "gid_attrs/ndevs", "gids"):
+            (port / directory).mkdir(parents=True)
+        (port / "state").write_text("4: ACTIVE")
+        (port / "link_layer").write_text("Ethernet")
+        for index, gid in (("3", "::ffff:192.0.2.11"), ("5", "::ffff:198.51.100.11")):
+            (port / "gid_attrs/types" / index).write_text("RoCE v2")
+            (port / "gid_attrs/ndevs" / index).write_text("enp1s0f1np1")
+            (port / "gids" / index).write_text(gid)
+        addresses = [{"ifname": "enp1s0f1np1", "mtu": 9000, "addr_info": [
+            {"local": "192.0.2.11", "prefixlen": 31}, {"local": "198.51.100.11", "prefixlen": 32}]}]
+
+        def claimed(route):
+            def ip(argv, **_):
+                reply = addresses if argv[-1] == "address" else [route] if argv[2] == "-4" else []
+                return Mock(returncode=0, stdout=json.dumps(reply))
+            with patch.object(cluster_doctor, "command", ip):
+                rows = cluster_doctor.roce_inventory(self.root / "infiniband")
+            return {gid["index"]: gid["host_routes"] for gid in rows[0]["gids"]}
+
+        route = {"dst": "198.51.100.20", "dev": "enp1s0f1np1", "scope": "link"}
+        self.assertEqual(claimed({**route, "prefsrc": "198.51.100.11"}), {3: [], 5: ["198.51.100.20"]})
+        self.assertEqual(claimed({**route, "prefsrc": "192.0.2.11"}), {3: ["198.51.100.20"], 5: []})
+        # A route with no source belongs to every GID of its port. So does one whose source is an
+        # address this port does not carry: it picks none of them, and the peer must not vanish.
+        for source in ({}, {"prefsrc": "203.0.113.7"}):
+            with self.subTest(source=source):
+                self.assertEqual(claimed({**route, **source}), {3: ["198.51.100.20"], 5: ["198.51.100.20"]})
+        # With one address on the port such a route still names the peer, as it did before sources were read.
+        for name in ("gid_attrs/types/3", "gid_attrs/ndevs/3", "gids/3"):
+            (port / name).unlink()
+        self.assertEqual(claimed({**route, "prefsrc": "203.0.113.7"}), {5: ["198.51.100.20"]})
 
     def test_discovery_does_not_guess_more_than_two_lanes(self):
         self.assertIsNone(discover_roce.suggestions([]))

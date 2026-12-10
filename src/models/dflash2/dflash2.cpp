@@ -155,16 +155,31 @@ DFlash2Config DFlash2Config::parse(const minijson::Value& root) {
     reject("dflash_config.sample_from_anchor", "the anchor-as-bonus layout is required");
   if (double_at(d, "input_embedding_scale", 1.0) != 1.0)
     reject("dflash_config.input_embedding_scale", "only 1.0 is supported");
-  for (const char* k : {"final_logit_softcapping", "output_multiplier"})
-    if (const minijson::Value* s = d.find(k))
-      if (s->as_double(0.0) != 0.0 && s->as_double(1.0) != 1.0)
-        reject(std::string("dflash_config.") + k, "only 1.0 / unset is supported");
+  if (const minijson::Value* s = d.find("output_multiplier"))
+    if (s->as_double(0.0) != 0.0 && s->as_double(1.0) != 1.0)
+      reject("dflash_config.output_multiplier", "only 1.0 / unset is supported");
+  // The target head's cap and where the selector applies it. A checkpoint
+  // that names no mode caps a candidate's own logit, the reference's default.
+  {
+    const double cap = double_at(d, "final_logit_softcapping", 0.0);
+    if (cap < 0.0) reject("dflash_config.final_logit_softcapping", "must not be negative");
+    c.logit_softcap = static_cast<float>(cap);
+    const std::string mode = str_at(d, "selector_softcap_mode", "before_correction");
+    if (mode != "before_correction" && mode != "after_correction")
+      reject("dflash_config.selector_softcap_mode", "before_correction or after_correction required");
+    c.softcap_after_correction = mode == "after_correction";
+  }
   if (d.find("use_aux_hidden_state") && !d.at("use_aux_hidden_state").as_bool(true))
     reject("dflash_config.use_aux_hidden_state", "the fused feature input is required (fc)");
-  if (d.find("causal") && d.at("causal").as_bool(false))
-    reject("dflash_config.causal", "causal drafter layers are not supported");
-  if (root.find("is_causal") && root.at("is_causal").as_bool(false))
-    reject("is_causal", "causal drafter layers are not supported");
+  // A causal drafter's block rows read one another as a decoder's sequence
+  // (row r sees the rows before it and itself); a bidirectional block is the
+  // DFlash2 default. Both run the same block forward.
+  if (d.find("causal") && !d.at("causal").is_bool())
+    reject("dflash_config.causal", "true or false required");
+  if (root.find("is_causal") && !root.at("is_causal").is_bool())
+    reject("is_causal", "true or false required");
+  c.block_causal = (d.find("causal") && d.at("causal").as_bool(false)) ||
+                   (root.find("is_causal") && root.at("is_causal").as_bool(false));
   c.block_size = int_at(d, "block_size", 8, true);
   c.mask_token_id = int_at(d, "mask_token_id", -1, true);
   c.conv_taps = int_at(d, "conv_kernel_size", 2);

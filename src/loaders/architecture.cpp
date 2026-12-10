@@ -28,6 +28,12 @@ ModelArchitecture detect_architecture(const minijson::Value& root) {
     return ModelArchitecture::GlmMoeDsa;
   if (arch.rfind("Glm5", 0) == 0 || (arch.empty() && type == "glm5_next"))
     return ModelArchitecture::Glm5;
+  // Qwen4-35B-A3B (2026-12-04): `Qwen4MoeForConditionalGeneration` /
+  // `qwen4_moe` — the qwen4_exp text stack (Gated DeltaNet, QSA, the gated
+  // residual, the n-gram PLE, the MTP block) at its own geometry; the
+  // class is read first because its text_config says `qwen4_moe_text`.
+  if (arch.rfind("Qwen4Moe", 0) == 0 || (arch.empty() && type == "qwen4_moe"))
+    return ModelArchitecture::Qwen4Moe;
   if (arch.rfind("Qwen4Exp", 0) == 0 || (arch.empty() && type == "qwen4_exp"))
     return ModelArchitecture::Qwen4Exp;
   if (arch.rfind("Glm4Moe", 0) == 0 || (arch.empty() && type == "glm4_moe"))
@@ -59,10 +65,18 @@ ModelArchitecture detect_architecture(const minijson::Value& root) {
   if (arch == "MiniMaxM3SparseForConditionalGeneration" ||
       (arch.empty() && type == "minimax_m3_vl"))
     return ModelArchitecture::MinimaxM3;
+  // Inkling 2 Mini (docs/inkling2_mini_plan.md): `Inkling2LoopForConditionalGeneration`
+  // / `inkling2_loop`, the looped model. The loop-free `inkling2` checkpoints
+  // are another architecture.
+  if (arch.rfind("Inkling2Loop", 0) == 0 || (arch.empty() && type == "inkling2_loop"))
+    return ModelArchitecture::Inkling2Loop;
+  // Amazon Ergo (docs/ergo_plan.md): `ErgoForCausalLM` / `ergo`.
+  if (arch.rfind("ErgoFor", 0) == 0 || (arch.empty() && type == "ergo"))
+    return ModelArchitecture::Ergo;
   throw std::runtime_error(
       "config.json: unsupported architecture '" + arch + "' (model_type '" + type +
-      "'); the engine implements Glm5*, Qwen4Exp*, Glm4Moe*, GlmMoeDsa*, DeepseekV41*, "
-      "DeepseekV4*, MiMoV2*, Qwen3_5*, Flint*, MiniMaxM3Sparse* and Dory*");
+      "'); the engine implements Glm5*, Qwen4Exp*, Qwen4Moe*, Glm4Moe*, GlmMoeDsa*, DeepseekV41*, "
+      "DeepseekV4*, MiMoV2*, Qwen3_5*, Flint*, MiniMaxM3Sparse*, Inkling2Loop*, ErgoFor* and Dory*");
 }
 
 ModelArchitecture detect_architecture_file(const std::string& path) {

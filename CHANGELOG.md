@@ -3,7 +3,1538 @@
 The history by milestone. `PLAN.md` has the milestones' exit gates;
 project procedures and design guidance live in `docs/`.
 
-## Unreleased
+## v0.4.0 — 2026-12-10
+
+- **Sparks cabled to each other, without a switch.** Four DGX Sparks joined
+  by three cables in a chain, or by four in a ring, form a world, on
+  hardware RDMA between every pair. A node in the middle of a chain has a
+  different neighbour on each port, and one device had to reach every peer.
+  `DGPP_ROCE_PEER_DEVICES`, set per node in `DGPP_NODE_OVERRIDES`, says
+  which device leads to which node. The bus opens that device next to the
+  lane device and creates the peer's queue pairs on it. The launcher turns
+  node names into ranks, and the doctor checks these devices the way it
+  checks lane devices. Such a node takes one lane. Every rank sees the
+  layout in the rendezvous table and paces its bulk queue pairs for one
+  PCIe function and the most peers a port carries: 28.3 Gb/s on a chain of
+  four, 42.5 on a ring. Discovery and guided setup read the device for each
+  peer from the nodes' host routes, the end nodes of a chain included, and
+  take a port's GID from the routes' source address where the port carries
+  two. "Without a switch" in `docs/networking.md` has the setting, both
+  layouts and the forwarding that the middle nodes' cards do.
+- **Chat templates take the `list`, `unique` and `sort` filters.** Newer GLM
+  templates order tool responses with them, and the engine refused such a
+  template as unsupported. `unique` reads string lists. `sort` reads string
+  or numeric keys and can take them from one map key. Both keep the input
+  order of equal keys.
+- The 3.08 bpw Ergo template's `default_max_tokens` is 131,072.
+- **A lookup proposes the text a draft model cannot read.**
+  `engine.lookup_draft` now works with a draft model. A draft reads a
+  window of the context behind its block. Where an answer repeats text from
+  further back, its proposals fail though the text is there to copy. A
+  request decoding alone now takes the continuation of that text as its
+  proposals when all of it lies beyond the draft's window, and verifies the
+  whole block. Inside the window the draft proposes as before. A sampled
+  request takes each lookup proposal with the target's own probability of
+  it. The 3.08 bpw Ergo template turns the key on. Ergo's DSpark draft
+  reads 32,768 positions: a greedy request that rewrites a file from 39,000
+  tokens back decodes at 62.5 tokens/s against 50.7 in the engine's tool.
+  Served with reasoning on, it decodes at 47.3 against 44.4, and a sampled
+  one at 49.6 against 41.5. Requests with nothing to repeat from beyond the
+  window decode as before.
+- **The per-request schedule holds 18 fewer decode graphs.** With a verify
+  depth for each request (`engine.mtp_schedule_per_request`) a batch
+  replays the graph of its total of verify rows and a pass that also
+  prefills replays a graph of its own. The engine still recorded a graph
+  for every batch family at every reduced depth, and no pass replayed
+  them. It records 104 graphs for Ergo's four slots where it recorded 122,
+  and the memory plan is 0.52 GiB smaller on every node: the head node of
+  the 3.08 bpw template has 1.3 GiB available while it serves, where it
+  had 0.4. The engine logs any graph it records after the warm-up and
+  counts them when it stops.
+- **A first boot gets the time it takes to build weight images.** `up`
+  waited 600 s for rank 0 to serve and then stopped every rank. A first
+  boot builds each rank's weight image from the checkpoint, and on one set
+  of four Sparks that took 19.5 minutes. The launcher now waits up to an
+  hour when rank 0's log shows an image with layers missing, and says so.
+  `up --ready-timeout SECONDS` sets the wait.
+- **`scripts/roce_counters.sh snapshot` names a node it could not read.** A
+  node that refused SSH was left out of the snapshot without a word, and
+  the comparison then had nothing for it. The script now names the node on
+  stderr and exits 1.
+- **Qwen4-35B-A3B on one or two Sparks.** The `qwen4_moe` family serves
+  [`Qwen/Qwen4-35B-A3B-FP8`](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8)
+  on the Qwen4 text stack the engine runs for Qwen3.8-Flash-Next: 40 layers
+  of Gated DeltaNet and sparse attention, 256 routed experts, an n-gram
+  embedding and a native context of 1,048,576 tokens. The checkpoint loads
+  as shipped. The server and the launcher read its tokenizer and chat
+  template from `tokenizer-compat/`, where this release keeps them. The
+  one-Spark template drafts with the checkpoint's MTP layer at depth 2 and
+  the two-Spark template at depth 3. Measured as shipped, a request alone
+  decodes at 75.5 to 108.4 tokens/s on one Spark and at 94.9 to 171.3 on
+  two, eight requests together at 197.2 to 278.5 and at 190.8 to 332.2,
+  and a cold prompt of 32K tokens prefills in 10.7 s and in 8.09 s. The
+  [model card](docs/model_cards/Qwen4-35B-A3B-FP8.md) has the deployment
+  and the request settings.
+- **Qwen4-35B-A3B takes its own reasoning efforts.** Its template has the
+  levels `low`, `high` and `xhigh`, and `off` for no reasoning. A request
+  gets the level it names, `none` and `enable_thinking: false` also turn
+  reasoning off, and the server refuses `minimal`, `medium` and `max` with
+  an error that lists the levels. No level stands in for another.
+- **`engine.prefill_fp8_experts` re-encodes Qwen4's routed experts for the
+  block-scaled tensor cores.** It is off unless a deployment sets it. The
+  loader gives every 128 × 128 block a power-of-two scale and rounds its
+  weights again, and the prefill's routed multiplies then run in FP8. On one
+  Spark a cold prefill of 32K tokens takes 9.82 s with it and 10.7 s
+  without. Decode reads the re-encoded weights, so the setting changes the
+  model's answers in prefill and in decode.
+- **A DFlash2 drafter with causal layers runs on the Qwen families.** The
+  drafter's config says `is_causal`, and each row of a block then reads the
+  rows before it. `incoai/Qwen4-35B-A3B-DFlash2` is such a drafter. Inkling 2
+  refuses one at startup.
+- **Short FP8 expert rows decode with a batch of their own.** A lane of the
+  FP8 GEMV issues eight chunks of a weight row before it consumes any, and a
+  row of 2,048 bytes has four. Such rows now take a batch of four and stay
+  out of the paired gate and up form. On Qwen4-35B-A3B on one Spark that
+  took a pass from 29.2 ms to 27.8 alone, from 58.9 ms to 52.5 at four
+  requests and from 97.6 ms to 83.9 at eight. The results are bitwise the
+  same, and longer rows keep the code they had.
+- **`trim` and `strip()` in chat templates remove the whitespace Python
+  removes.** They removed the six ASCII characters. Python's `str.strip()`
+  also removes the no-break space, the ideographic space and the other
+  Unicode space separators, and a template that trims a reply now renders
+  such a reply as the reference does.
+- **The config digest names the prefill settings that are on.**
+  `prefill_bf16_partials`, `prefill_fold_scales`, `prefill_fp8_gemm`,
+  `prefill_fp8_per_tensor` and `prefill_fp8_experts` each add a token to the
+  effective config. A persistent NVMe cache written with one of them is no
+  longer adopted by a world without it. A deployment that has one on gets a
+  new cache binding once.
+
+## v0.3.6 — 2026-12-09
+
+- **Drawn drafts can follow the scheduled verify depth.**
+  `engine.mtp_schedule_drawn` lets a sampled request whose drafts are draws
+  (`engine.mtp_draft` `sampled`) take the schedule at
+  `engine.mtp_schedule_sampled_scale` of the confidence head's acceptance.
+  Until now such a request verified its whole block every pass. The key
+  defaults to `false`. The 3.08 bpw Ergo template turns it on with draws at
+  half the request's temperature: at temperature 1 a whole verified block
+  commits 3.01 tokens a pass against 2.82 for the block's argmax, and
+  served, sampled requests decode at 35.0 tokens/s against 34.6 one at a
+  time and at 62.2 against 60.1 summed four at a time. Greedy requests are
+  untouched.
+
+## v0.3.5 — 2026-12-08
+
+- **Ergo ranks can exchange activation slices in place of partial expert
+  rows.** `engine.ergo_activation_gather` gives each rank every expert's
+  down projection by its output rows. The ranks gather their slices of an
+  expert's activation, each computes its own columns of the expert's
+  output, and the columns are gathered. A token sends 10,240 values a layer
+  to each peer where the partial rows send 73,728. On four Sparks with the
+  3.08 bpw pack a 1,024-token prefill chunk takes 1,514 ms against
+  1,754 ms, and a verify pass of six rows 90.2 ms against 94.0 ms. A
+  one-row pass takes 43.0 ms against 41.1 ms. The 3.08 bpw template turns
+  it on. The placement has a resident image of its own, which a first boot
+  writes in about ten minutes a rank, and results differ from the other
+  placement by rounding. [The model's notes](docs/ergo_plan.md) have the
+  measurements.
+- **The 3.08 bpw Ergo template prefills in 2,048-token chunks.** With the
+  activation exchange a chunk's scratch no longer grows with every row it
+  holds: the expert layer rotates and multiplies 8,192 rows at a time
+  through one buffer, attention walks a chunk in parts of 1,024 rows, and
+  the gathers share a buffer. A 4,096-token chunk's scratch fell from
+  2.14 GiB to 1.06 GiB a rank. Experts with 65 or more rows in a chunk
+  take 128-row blocks, and the up projection's store writes the squared
+  ReLU. The template sets `prefill_chunk_tokens` and
+  `prefill_idle_floor_tokens` to 2,048 and its pool to 481,280 tokens.
+  Served, cold prompts of 6,000 to 24,000 tokens prefill at 781 tokens/s
+  against 701, and decode is unchanged.
+- Four-node Ergo serving pairs 16 MiB segments during bulk prefill on the
+  two-lane flag transport with 32 slots per lane and 256 KiB stripes.
+- Set `engine.ergo_token_owned_decode` to `true` to distribute eligible
+  multi-request MoE decode work across the four ranks. Each owner reduces
+  its token rows in rank order and shares the combined BF16 rows. A single
+  request uses the existing replicated collective at every speculative
+  depth. The option defaults to `false`.
+
+## v0.3.4 — 2026-12-06
+
+- **Ergo's next turn reuses the previous reply.** In an agent loop every
+  request carries the reply before it, and the turn should open on the
+  cached conversation through that reply. On Ergo it opened at the end of
+  the previous prompt and read the reply again, for two reasons.
+
+  A reply's cache entry stood short of the reply's end. A decode step with a
+  draft commits several tokens, and when the draft has the end of the turn
+  and the tokens after it right, the reply ends on an earlier token of its
+  last step. The retire-time snapshot was skipped then, because the model's
+  state had run past the reply's end. Ergo opens an entry at its own
+  position only, so the entry a few tokens short of the turn's end served
+  nothing. The state before a position does not depend on the rows written
+  after it, and Ergo's rings keep the window and a whole step's rows, so the
+  snapshot is now taken behind the step at the reply's last token
+  (`engine.prefix_tail_snapshots`, default on, for families that declare
+  it). On four Sparks 68 of 87 replies ended inside a step.
+
+  A call came back in another spelling. Hermes Agent returns every call's
+  arguments with sorted keys, and the prompt then parts from the reply at
+  the first call whose keys the model wrote in another order. The server
+  now remembers each call the model writes by the value of its arguments
+  and writes the model's own text for a call in the history with an equal
+  value (`engine.model_call_text`, default on, for templates that write
+  argument text as given). A call the client changed is written as sent.
+
+  On four Sparks with the 3.08 bpw template, an agent loop that returns its
+  history as Hermes does reused the reply on 8 of 8 later turns against 0
+  of 8, and those turns prefilled for 16.2 s against 20.6 s. Four sampled
+  conversations at a time reused it on 19 of 24 turns against 1, and
+  prefilled for 147.3 s against 168.2 s. The five other turns followed
+  replies cut by their token limit, which end one token short of the next
+  turn's cut. The saving of a turn is the length of the reply before it.
+  With both keys off the replies are those of 0.3.3 token for token.
+
+  A turn that opens on a cached reply keeps the reply's rows as decoding
+  wrote them, where a turn that reads the reply again computes them as
+  prefill rows. Decoding and prefill run different attention kernels,
+  which add the same terms in a different order, so the two differ in
+  their last bits and the difference grows through the layers. Over 25
+  such turns the first token's top logprob moved by 0.10 at the median
+  and 0.40 at most against the same prompt computed cold, and a greedy
+  reply forked within eight tokens on 7 of them. A turn that reads the
+  reply again matches the cold computation (0.002 at most over 29). In a
+  two-turn recall check 109 of 109 turns that opened on a cached reply
+  repeated the reply's last line exactly.
+
+- **The request-field check finds a visible token by itself.**
+  `scripts/serve_api_check.py` forced token id 100 in its `logit_bias` case
+  unless it was given a tokenizer file. On a model whose low ids are
+  control tokens (Amazon Ergo, Dory) that token writes nothing, so the
+  check the install guide ends with failed there. Without a tokenizer file
+  the check now tries a few ids and keeps the first that decodes to
+  visible text.
+
+## v0.3.3 — 2026-12-05
+
+- **Ergo reuses a system prompt across conversations.** The prefix cache
+  saves a snapshot at the end of a long system prompt, the first turn
+  marker past a prompt's start, so that the next conversation under it
+  opens there. Ergo's turns open with a label and then their marker, so
+  its first marker sat one token into the prompt and the cache took that
+  for the head: no snapshot of the system turn was ever saved, and every
+  new conversation prefilled its whole prompt. Ergo's boundary is now the
+  token that closes a turn, and the first cut is the end of the system
+  turn with its tool definitions. On four Sparks, under a 1,111-token
+  system prompt, a new conversation has 1,111 of its 1,127 prompt tokens
+  cached and returns 64 tokens in 1.8 to 2.2 s against 3.9 to 4.2 s. Four
+  such conversations at a time finish in 4.2 to 4.5 s against 11.7 to
+  12.0 s, 57 to 61 reply tokens/s by the wall against 21 to 22. Under a
+  4,492-token system prompt three at a time take 3.6 s against 11.1 s.
+
+- **No decode graph is recorded while serving.** A step that also prefills
+  replays a graph of its own, the pick and draft tail of a verify that ran
+  beside the prefill. The warm-up left those to the first such step of
+  each batch family and depth, 24 graphs on the Ergo templates, outside
+  the memory plan. The warm-up records them now, on every family whose
+  prefill can share a step with decoding, and Ergo's plan counts them at
+  2 MiB each (114.62 GiB for the 3.08 bpw template).
+
+## v0.3.2 — 2026-12-05
+
+- **Ergo's tool calls are guaranteed.** Its calls were parsed from the reply
+  and never masked, so `tool_choice` `required` or a named function, strict
+  tools, `parallel_tool_calls: false` and a `response_format` beside tools
+  were refused. A call's body, one JSON object between two control tokens,
+  now runs under a JSON schema built from the request's tools
+  (`text/json_call_schema.hpp`, shared with Inkling 2's call block): the
+  name is a declared tool's and the arguments follow its parameters, with
+  the declared keys, every required key and typed values. All of those
+  requests are served, and a turn of calls ends with the turn's own token.
+  On four Sparks a request told not to call any tool calls one under
+  `required`, a named choice calls the named tool, and one call a turn holds
+  where the model wrote two. Sampled and streamed requests give valid
+  calls too. With `tool_choice` `auto` the mask changes nothing the model
+  writes: five greedy requests gave the same reasoning, text and calls as
+  0.3.1, at 49.5, 54.3, 42.5, 56.2 and 51.5 decode tokens/s against 49.8,
+  54.2, 42.5, 55.9 and 52.3.
+
+- **A peer rank builds the grammar rank 0 built.** The record that carries
+  a request to the other ranks left out the schema of an argument the
+  grammar does not type by itself, a plain string or an enum. The formats
+  that type a call from its schemas alone need every one. With that record
+  a peer's grammar for Inkling 2 Mini refused a tool whose required
+  argument is a string, and a peer's grammar for MiniMax held fewer
+  arguments than rank 0's. The record carries every kept schema now. A
+  one-node world was never affected.
+
+## v0.3.1 — 2026-12-04
+
+- **Ergo decodes faster at a long context.** A pass carries several rows
+  of a request, the one it emits and the drafts it verifies, and they read
+  the same keys. Each row walked them alone with scalar products, so a
+  pass's attention grew with the context and with its rows. A request's
+  rows now walk the keys together on the tensor cores
+  (`engine.decode_attention_runs`, on by default,
+  `kernels/sink_attn_rows.cu`): half a block's warps stage the next 32-token
+  tile while the other half score the current one, and the keys cross the
+  memory bus once a pass. The target's 16 full-attention layers take it and
+  so do the draft's five layers. A full layer's launch over 262,144 tokens
+  takes 0.69 ms for three rows and 0.71 ms for eight, against 1.88 and
+  4.85 ms, and the memory floor is 0.58 ms. On four Sparks the 3.08 bpw pack
+  decodes a 32,768-token prompt at 41.5 tokens/s against 35.3, a pass at
+  81.6 ms against 94.3. In the template's campaign a pass takes 81 ms at
+  32,768 tokens, 85 ms at 131,072 and 92 ms at 262,144, against 89, 104
+  and 131, and the engine decodes there at 42.2, 35.6 and 32.8 tokens/s
+  against 38.0, 28.1 and 25.0.
+  The products are the ones the rows computed alone (the FP8 cache's scaled
+  probability enters as three bf16 pieces that sum to it) and the tensor
+  cores add them in their own order. Against the per-row kernel 99.88 % of
+  19.8 million test outputs are the same bits and the rest are one bf16
+  step away, and both sit as close to the unsplit reference. A reply can
+  differ where two tokens are nearly tied: of six greedy 200-token
+  completions three were the same and three parted where the candidates
+  were 0.005 to 0.06 nat apart. A decode step's logprobs move by 0.007 nat
+  at the median, and a decode step and the prefill already sit 0.008 nat
+  apart on one position. A row's result does not depend on the rows beside
+  it, so draft and plain decoding give the same replies.
+
+- **Long prompts prefill faster.** The prefill attention kernel staged each
+  tile of keys in the warps that score it and waited on the memory for
+  every tile. Four warps of their own now read a tile ahead and stage it
+  beside the eight that compute (`TileStage`, `kernels/sink_attn_tc.cuh`),
+  and the fp8 cache's codes decode four to a word. The outputs are the same
+  bit for bit over 192 hashed cases. A launch of 1,024 rows at 65,536 tokens
+  takes 12.6 ms against 26.5. On the 3.08 bpw pack a cold 261,662-token
+  prompt prefills in 569 s against 740, a 130,573-token one in 255 s
+  against 299 and a 33,000-token one in 61.0 s against 63.7. Ergo, MiMo
+  and Flint share the kernel.
+
+- **Ergo's 3.08 bpw rows are from this code.** One campaign on the
+  template as shipped, four Sparks, a release-preset build of `ad65be4f`:
+  32 to 50 decode tokens/s at one request over the five prompt classes, 41
+  to 70 at two and 59 to 82 at four, against 26.5 without the draft.
+  HumanEval 157 of 164, GSM8K 292 of 300, extraction 100 of 100, the API
+  check 9 of 9, and the boot without the draft gives the same fifteen
+  replies. The short prompts' replies part from the 0.3.0 campaign's at
+  near ties, so a class's rate moves with its text: where the two
+  campaigns' replies are the same tokens (JSON at two requests, math at
+  one) the pass times agree within 2 %.
+  [docs/benchmarks.md](docs/benchmarks.md) has the rows.
+
+## v0.3.0 — 2026-12-04
+
+- **Ergo's 3.08 bpw template has its row set.** One campaign on the
+  template as shipped, four Sparks, a release-preset build of `2f407153`:
+  32 to 51 decode tokens/s at one request over the five prompt classes, 44
+  to 70 at two and 59 to 78 at four, against 26.6 without the draft and 21
+  to 47 with all seven proposals verified every pass. Cold prefill takes
+  4.1 s at 2K, 15.3 s at 8K and 63.7 s at 32K. A pass takes 73 ms at an
+  empty context and 131 ms at 262,144 tokens. HumanEval 157 of 164, GSM8K
+  293 of 300, extraction 100 of 100, the API check 9 of 9, and the boot
+  without the draft gives the same fifteen replies. BF16 key/value rows
+  decode at the FP8 rows' rate and seat 63 % of the tokens in the same
+  memory. [docs/benchmarks.md](docs/benchmarks.md) has the rows.
+
+- **`dgpp-serve` serves Amazon Ergo.** The engine had the model and no way to
+  read or write its text: the server loaded the weights and stopped at the
+  tokenizer. Three pieces are new.
+  - *The tokenizer.* A SentencePiece-style BPE as `tokenizer.json` holds it
+    (`text/spm_bpe.hpp`): the Replace normalizer, no pre-tokenizer, byte
+    fallback, special tokens matched on the raw text and the user-defined
+    pieces on the normalized text, and the reference's merge order. Over
+    5,111 texts and 810,000 tokens it gives Hugging Face tokenizers' ids
+    with special tokens matched and with them split, and SentencePiece's ids
+    on `tokenizer.model`.
+  - *The chat format.* `text/ergo_prompt.hpp` builds the prompt the
+    checkpoint's template renders (the same string on 2,790 random
+    conversations, the same refusals on 210) as control-token ids around
+    message text. Message text never becomes a control token, as the
+    vendor's serving stack and the tokenizer config's
+    `sanitize_control_tokens` ask. The server refuses a checkpoint whose
+    template is not the one the builder ports.
+  - *The reply.* The reasoning between `<ctrl1>` and `<ctrl2>` and each call's
+    JSON object between `<ctrl3>` and `<ctrl4>` (`ToolFormat::kJsonCall`).
+    Ergo's calls are parsed and not masked, so forced tool choice and
+    strict tools are refused for it. A JSON answer is guaranteed
+    (`response_format` `json_object` and `json_schema`) when no tool call
+    is possible in the turn.
+  On four Sparks a chat request streams its first text after 0.28 s and 396
+  tokens of a code answer at 48 tokens/s, a tool request returns its call,
+  and a second turn reuses 2,410 of 2,465 prompt tokens from the prefix
+  cache.
+
+- **Ergo's draft reads its block as a decoder does.** The vendor's
+  reference runs the draft's `sliding_attention` layers causally: a row of
+  the block reads the rows before it and its own. The engine read the block
+  bidirectionally, as a DFlash2 block is read, and the draft's proposals
+  were accepted a third less often than the vendor's definition gives
+  (1.38 against 2.16 accepted proposals a block over 1,000 held-out blocks).
+  `DFlash2Config::block_causal` now carries the direction, the Ergo draft's
+  config sets it, and `dflash2_block_attn_split` takes it. On the same
+  build and settings the draft gives 39.9 tokens/s where it gave 33.8 on a
+  code prompt at one request, 36.9 where it gave 29.4 on a chat answer, and
+  63.2 where it gave 53.0 at four requests, with the same transcript. The
+  engine's draft now agrees with a reference forward of the vendor's
+  definition on the target's own states: the block's rows within bf16
+  rounding, the proposals the same tokens. `ergo_forward_check
+  --draft-probe` and `--dump-taps` give the engine's side of that check.
+- **Quantized draft packs for Ergo.** The engine loads a DSpark draft whose
+  matrices are EXL3 (`"exl3"` in the pack's `config.json` names each
+  class's bit width): a layer's q, k and v rows as one matrix, the other
+  four matrices and the projection of the tapped states, each sliced by
+  rank as stored. A pack may carry its own output head over part of the
+  vocabulary (`draft_vocab_size`, `draft_head`, `d2t`), and the draft then
+  proposes through it and the successor matrix's rows for the same tokens.
+  `tests/cuda/ergo_draft_test.cpp` holds one draft as a bf16 checkpoint, a
+  pack and a pack with its own head and compares their proposals at one
+  and two ranks.
+- **An empty sampling candidate is marked by its logit.** The candidate
+  table the ranks fold marked an empty slot with the largest id its 18
+  bits hold, 262,143, and a reader took every id below the vocabulary size
+  as a candidate. Amazon Ergo's vocabulary is 262,144 ids, so an empty slot
+  read as token 262,143 with a logit of zero. A greedy row lists one
+  candidate a rank and a masked row as many as its mask allows, so on Ergo
+  a greedy step whose best logit was below zero picked a wrong token, and a
+  sampled request under a mask stopped the server. An empty slot now also
+  carries a logit of minus infinity, which no listed candidate has, and the
+  host fold and the device kernels skip on it. Other vocabularies decode as
+  before. `glm_pick_test` runs greedy, masked and sampled rows at 262,144
+  ids with every logit below zero.
+- **`engine.prefill_chunk_tokens` for Ergo.** A prefill chunk streams
+  every routed expert it touches once, and from about a thousand tokens it
+  touches them all, so a longer chunk shares that pass among more tokens.
+  The key sets the chunk in multiples of 1,024 tokens: 8,192 tokens prefill
+  at 545, 613 and 633 tokens/s with chunks of 1,024, 2,048 and 4,096, with
+  the same tokens decoded after. Each 1,024 rows cost about 0.75 GiB a rank
+  and the scheduler needs `first_token_target_ms` above a chunk's time to
+  use it, so the templates keep 1,024.
+- **The block drafters' attention stages a block's context keys once.**
+  The rows of a draft block read the same context keys, and each row's
+  walk fetched them from memory itself, a key at a time. A grid block now
+  stages each tile of keys into shared memory once and every row and query
+  head of the block walks it from there, with the partials and outputs
+  unchanged bit for bit. On Ergo's draft at a 32,768-token context a
+  launch takes 0.99 ms against 2.32, and a decode pass 92.9 ms against
+  100.6 (34.2 against 31.6 tokens/s on the same tokens). The cost grows
+  with the context up to the draft's window, so short prompts see little.
+- **`engine.mtp_schedule_best_option`: the recorded verify depth of the
+  larger expected gain.** An engine records a graph for a few verify depths
+  and the depth the schedule wants often lies between two of them. A step
+  took the next deeper one, which verifies rows the schedule had judged not
+  worth their time. With the key a step weighs the two around the wanted
+  depth by the drafts' predicted survival against the time of their rows
+  and takes the better. Off by default, on in the Ergo templates: on the
+  3.08 bpw pack at one request 53.6 against 53.2 tokens/s on a code prompt
+  and 34.7 against 33.4 on a chat answer, the same tokens either way.
+- **A template for Ergo's 3.08 bpw pack.**
+  `deploy/cluster_ergo_exl3-3.08bpw_w4.example.json` serves
+  `HawkBearPig/Ergo-EXL3-3.08bpw` on four Sparks. Its weights take 102.2
+  GiB a node where the 3.25 bpw pack's take 107.7, so the template holds a
+  491,520-token pool, a verify depth for each request with all 122 decode
+  graphs, and a 1 GiB prefix cache, with 0.6 GiB available on the head node
+  and 1.1 GiB on the others while it serves. Checked against Amazon's
+  implementation across the layers where the dense width changes (the same
+  experts on all 960 rows, half-layers within 1.2e-3 to 3.6e-3), then
+  booted as shipped and driven from another node: chat with thinking on
+  and off, a tool call and its result, a long prompt, and one and four
+  concurrent requests. Decode summed: 50.7 tokens/s at one request, 75.0 at
+  four greedy and 70.1 at four at temperature 0.8. A 524,288-token pool
+  also boots and passes the 3.25 template's whole test set, with 0.2 to
+  0.4 GiB available on the head node.
+- **Ergo packs may give the dense width for each layer.**
+  `quantization_config.widths.dense` is one width or a list of one a layer,
+  as the 3.08 bpw pack writes it (6 bits in its first seven layers, 5 in the
+  rest). The engine parses the config files of the 3.25, 3.23 and 3.08 bpw
+  packs, and `ergo_forward_test` checks a checkpoint with 6-bit and 5-bit
+  layers against the host reference beside the two single-width ones.
+- **The Ergo template verifies a depth for each request.** Its
+  `engine.mtp_schedule_per_request` is on, with the whole set of 122 decode
+  graphs (3.36 GiB a node) and a 159,296-token pool, the largest the head
+  node accepted beside them at every settled boot with 0.6 GiB of other
+  processes on it. The three nodes that run only the server accept 201,472
+  tokens. Booted as shipped on four Sparks and driven from another node:
+  chat with thinking on and off, a tool call and its result, a
+  77,000-token prompt, and one to eight concurrent requests greedy and at
+  temperature 0.8. Four greedy requests decode at 66.3 tokens/s summed
+  against 59 with one depth a batch, and four sampled at 61 to 68 against
+  57 to 62. The head node had 0.10 GiB available at its lowest and the
+  others 0.46 to 0.66 GiB, with nothing of the server in swap and no graph
+  recorded after start-up. One depth a batch (56 graphs, 1.6 GiB) leaves
+  room for a 262,144-token pool and is two keys away (`deploy/README.md`).
+- **The per-request schedule records its whole graph set at start-up.**
+  With `engine.mtp_schedule_per_request` a batch family's one-depth graphs
+  were left to the first step that needed one (a step that also prefills),
+  so a rank took up to 0.5 GiB while serving that its memory plan did not
+  list. The warm-up now records them beside the graphs of the row totals
+  and the plan counts them: 122 graphs for Ergo at four slots, 3.36 GiB a
+  rank measured against 3.39 planned (the per-request variants at 27.5 MiB,
+  the others at 29.5).
+- **`dgpp-serve` gives Ergo's sampled requests the argmax draft and the
+  scheduled verify depth.** `engine.mtp_draft` `auto` read the family's
+  default on the bundled draft's branch only, so with a block drafter a
+  sampled Ergo request drew its drafts and verified the whole seven-row
+  block every pass, and in a batch held every request at the whole block.
+  The block drafter's branch now reads the same default. Four requests at
+  temperature 0.8 on four Sparks decode at 57 to 62 tokens/s summed against
+  48, with passes of 171 to 190 ms against 281 to 304.
+- **Ergo's recorded decode graphs are in its memory plan, and the memory
+  checks compare what a rank takes with what its node can hand out.** A
+  pass with the draft's block records a graph of about 28 MiB. The plan now
+  counts the variants a warm-up records for a family that says what one
+  holds (`graph_variant_bytes`, Ergo's 29 MiB with the draft and 11
+  without). The start-up check no longer keeps a fixed 3 GiB beyond the
+  plan. It adds the driver's page records to the plan, 1.35 % of it (a page
+  array, a descriptor and an IOMMU entry for every 4 KiB page, 1.55 GiB for
+  Ergo's plan), measures against the kernel's `MemAvailable` and logs what
+  the plan leaves. `engine.memory_headroom_gib` sets memory aside for
+  whatever else a node runs and is 0 by default. The resident loaders'
+  own checks follow the same rule in place of their 3 and 4 GiB: the
+  stack, its staging mirror and their page records against the available
+  memory. Two changes give a serving rank 1.2 GiB back: the start-up memory
+  lock takes pages as they are touched (`MCL_ONFAULT`), so the 600 MiB
+  cuBLASLt library that every family's server maps is no longer read in
+  whole and locked, and Ergo's tokenizer frees its parsed `tokenizer.json`.
+- **Two published draft packs for Ergo, and the template names one.**
+  `HawkBearPig/Ergo-dspark-EXL3-4bit` holds Amazon's draft with its layers
+  at 4 bits and proposes through Ergo's head.
+  `HawkBearPig/Ergo-dspark-EXL3-4bit-english-code` adds a 4-bit head over
+  the 152,064 English and code tokens, and the Ergo template now names it
+  in place of the BF16 checkpoint converted to FP8. The target accepts the
+  packs' proposals as often as the BF16 draft's (2.30 and 2.31 against 2.31
+  proposals a block over 10,160 held-out blocks). A draft step takes
+  6.1 ms and 4.3 ms against 7.5 ms, and with the same transcript the draft
+  gives 40.7 and 42.1 tokens/s against 39.9 on a code prompt at one
+  request, 37.9 and 38.9 against 36.9 on a chat answer, and 64.5 and 65.5
+  against 63.2 at four requests. A rank's draft is 0.54 and 0.67 GiB
+  against 0.92. The draft's activations pass fp16's range inside an EXL3
+  product, so a pack moves a power of two between the two factors of the
+  ten matrices that need it (`exl3_input_shift`). The engine reports once
+  when a draft's block is not finite, which is how a pack without that
+  step shows: a correct transcript at one token a pass.
+
+- **Amazon Ergo, the engine side.** The engine loads the EXL3 packs of
+  Amazon's 1.1-trillion-parameter Ergo (`HawkBearPig/Ergo-EXL3-3.25bpw`,
+  its 5-bit dense variant at 3.23 bpw and the 3.08 bpw pack) and runs them
+  on one, two and four nodes ([docs/ergo_plan.md](docs/ergo_plan.md)). The family follows
+  Amazon's own definition: an fp32 residual stream with bf16 branches and a
+  learned residual gate, full attention on every fourth layer and a
+  512-token rotary window on the rest, and a normalization per routed
+  expert ahead of the weighted sum. Every projection stays in its trellis
+  form, at 2 to 6 bits a weight.
+  - *Placement.* Every rank holds the same slice of every expert, and a
+    MoE layer's fold carries each route's row, since an expert's norm needs
+    the whole row. The sliding layers keep a 512-token ring per request
+    instead of a paged history.
+  - *Kernels.* The EXL3 streaming core gains 2-bit and 5-bit widths and a
+    two-matrix expert form that writes one row per route, as a slot launch
+    for decode batches and a grouped launch for prefill chunks that write
+    the same bits. A decode step prefetches the next known matrices into
+    the L2 cache under its folds and beside the products that already
+    compute out of that cache.
+  - *Checks.* On the 3.25 bpw pack the engine agrees with Amazon's
+    Transformers implementation at all 64 layers (`tools/ergo_reference_dump.py`):
+    bit-exact embedded rows, the same eight experts on every row, and each
+    half-layer within the reference's own bf16 rounding. Four nodes produce
+    the same bits on every rank.
+  - *Tools.* `apps/ergo_forward_check` runs a pack from token ids, one
+    process per rank, and `scripts/fabric_ergo_forward.sh` starts a world.
+  - *The draft model.* Amazon's DSpark draft (`Amazon-FMR/Ergo-dspark`)
+    runs on the shared block drafter as a new backbone, `DSparkQwen3`: five
+    plain Qwen3 layers in bf16, a rank-256 Markov head and a confidence
+    head, reading the target's residual stream after layers 1, 16, 31, 46
+    and 61. `engine.dflash_model` names it, and `ergo_forward_check
+    --draft-dir` runs it. The four-node templates schedule the verify
+    depth (`engine.mtp_schedule`, 9.5 ms a row over a 46.3 ms base), and a
+    request's tokens are plain decode's. A rank keeps its quarter of
+    the tap projection's output rows, and the ranks fold their columns of
+    the tap sums into whole rows behind the last tap: a pass is 2.1 to
+    2.6 ms shorter at one request, a 1,024-token prefill chunk with the
+    draft takes 1.86 s against 1.88 s, and a rank's draft is 0.92 GiB
+    against 1.15 GiB. The DSpark Markov head
+    reads its matrix once for up to four requests: a block a request read
+    it once each, 3.6 ms a pass at four requests where one takes 1.0 ms. A pass proposes seven tokens
+    where the model card's block is eight, since a verify pass holds eight
+    rows.
+  - *FP8 key/value rows.* `engine.kv_dtype: "fp8"` keeps the sixteen
+    full-attention layers' rows as e4m3 codes with a scale per head row,
+    8.25 KiB a token against 16.0 KiB. The attention kernels have a direct
+    form for an FP8 cache (`fp8_direct` in `kernels/sink_attn.hpp`): a code
+    is read as its own value, which is exact in bf16, and the row's scale is
+    applied once to the key's score and once to the value's probability.
+    Ergo uses it. MiMo and Flint keep the form that scales and rounds every
+    element. Over 1,024 positions of a text the FP8 cache finds the text's
+    next token as often as the bf16 cache (492 against 499 positions), and a
+    decode step at a 32,768-token context takes 42.5 ms against 42.9 ms.
+    The shared pool can keep its last layers in bf16 under an FP8 format
+    (`MimoKvPoolShape::bf16_tail_layers`), which the draft's planes use.
+  - *FP8 draft weights.* `engine.dflash_weights: "fp8"` converts the
+    draft's layer matrices and its projection at load, 1.15 GiB a rank
+    against 2.16 GiB, with the same tokens a pass on the same text and a
+    pass 5.5 ms shorter. The templates name a 4-bit draft pack instead.
+  - *Shared code.* The EXL3 streaming core moved into its own header
+    (`kernels/exl3_core.cuh`) so a second expert form can build on it, and
+    the dense and grouped EXL3 launches take 2-bit and 5-bit matrices. The
+    NVMe tier's family test covers Ergo.
+
+- **A batched draft pass verifies each request's own depth.** With
+  `engine.mtp_schedule_per_request` the batch takes the draft rows of
+  highest predicted survival across its requests, a confident request its
+  whole block beside one that verifies nothing, where the schedule took one
+  depth for the batch from the requests' mean survival. For block drafts
+  scheduled from depth 0 and greedy requests, in families whose pass can
+  hold different rows a request (Ergo and MiniMax declare `kRaggedVerify`),
+  on the greedy picker and on the sampling picker `dgpp-serve` builds. The
+  Ergo template turns it on.
+  - *Result.* Ergo on four nodes, four different prompts at four live
+    requests: 53.0 tokens/s against 46.5 plain, where one depth a batch
+    gave 46.7. Two prompts at two requests: 42.5 against 35.0 plain and
+    39.6. Every request's tokens equal plain decode's.
+  - *Why.* A verify row costs about what a plain row costs, so at four
+    requests it pays only above about one acceptance in two. Requests
+    differ pass by pass: in a traced pass one had seven proposals accepted
+    and three had none, and the batch verified three of each.
+  - *How.* A pass holds its requests' rows packed by request, and a graph
+    is captured for each total of verify rows a family uses (every count
+    to four, then 6, 7, 8, 10, 14, 21 and 28). The host stages the rows'
+    request table
+    before each launch. The walk, the attention, the caches and the block
+    draft already took every row's request and position from device
+    tables. The feed gather, the positions and the greedy verdict take a
+    request's span (`glm_spec_gather_feed_spans`,
+    `glm_spec_positions_spans`, `spans` in `device_pick_verdict_batched`).
+  - *Sampled requests.* The sampling kernels take a request's span too
+    (`spans` in `device_sample_local` and `device_sample_verdict`), with
+    the masks staged by pass row and the fallback's logits rows read at the
+    request's span. A request with no schedulable confidence, a fresh slot
+    or one that draws its drafts, verifies its whole block beside the
+    others' own depths. In a one-depth batch it held every request at the
+    whole block.
+  - *Ergo's sampled requests draft the argmax.* `engine.mtp_draft: auto`
+    resolves to greedy for Ergo, as for the DeepSeek DSpark drafts, so a
+    sampled request follows the schedule. At temperature 0.8 on four nodes:
+    39.5 tokens/s against 29.3 with drawn drafts at one request (25.4
+    plain), and 53.2 against 34.9 at four (46.4 plain).
+  - *Tools.* `ergo_forward_check --schedule-per-request`, `--sampling-picker`,
+    `--temperature`, `--mtp-draft`, `--more-ids` for
+    a real prompt per request (a request used to read the first prompt with
+    its body rotated, which is not text: the confidence head misjudges it),
+    and `--draft-trace`, `--draft-trace-full` and `--draft-trace-sweep`,
+    which print each pass's confidence, depth and committed tokens.
+
+- **Short prefill folds lose no packets, and a short Ergo prefill is 27 %
+  faster.** A prefill of up to 144 tokens folds rows that fit two latency
+  slots. The host-driven reducer sent each as one whole message a peer on
+  one lane, hashed on the host between posts, to its peers in ascending
+  rank order. Three ranks' first megabyte left for rank 0 together, and the
+  switch dropped part of it on a third of those folds: about 40 loss events
+  in a 68-token prefill, all of them on the head node's latency queue
+  pairs.
+  - *Order.* The eager all-reduce and the flag transport post to rank + 1
+    first, as the bulk machine does, so every rank's first row goes to a
+    different receiver. Four 68-token prefills lose no packet where they
+    had 490 to 520 sequence errors.
+  - *Kernel.* A host-driven reducer whose model bound its stream folds a
+    boundary of up to two latency slots as stream collectives on the bus's
+    latency transport, and returns when they are done. A 1.1 MB fold takes
+    189 us on the flag kernel against 992 us on the eager path. Ergo binds
+    its stream: a 68-token prefill takes 380 ms against 519 ms, with the
+    same tokens after it.
+  - *Baseline.* Decode folds on the flag transport lose no packet in
+    104,000 folds at four requests. A paced bulk fold loses one packet in
+    32,000, which is what three `ib_write_bw` senders into one port lose on
+    this fabric ([docs/measurements.md](docs/measurements.md)).
+  - *Tool.* `ergo_forward_check --fold-bench ... --fold-eager` times the
+    host-driven reducer's fold.
+
+- **Prefill-class folds, 18 % faster on Ergo.** The bus's bulk machine
+  overlaps a segment's staging, its wire time and its fold, for every
+  family that folds through it:
+  - *Staging.* The kernel stages and releases the outbound stripes in
+    groups (two a peer, then twice as many each time). The engine posts a
+    group while the grid stages the next, so the wire starts 35 us into a
+    segment and not after all of the staging.
+  - *Pace.* All of a rank's lanes post on one pace tick. Stripes posted
+    together leave the port interleaved, each queue pair at its share. With
+    a clock a lane, a queue pair that posted alone sent at the port's whole
+    rate: 133 to 447 sequence errors a prefill against 31 to 55.
+  - *Fold.* While block 0 claims arrivals, the other blocks fold each
+    stripe as soon as it is whole. The proof follows the last arrival by
+    9 us, where the fold took 90 us. The blocks read the published records
+    with volatile loads: a plain load can return the line as it stood
+    before another block's store.
+  - *Claims.* A claim round takes every stripe that has arrived. A round
+    used to take one, at a block barrier and a chain of system loads each.
+  - *Segments.* The serving bus runs 32 bulk slots a lane, so a segment is
+    64 stripes and its fixed costs are paid a quarter as often.
+  - *Grid.* The bulk kernel runs on 32 blocks. Its staging and fold are
+    copies through pinned memory and run a quarter faster than on 16.
+  - *Lost packets.* The queue pairs' acknowledgement timeout is 2.1 ms
+    (it was 67 ms). The fabric has no flow control and drops packets under
+    three senders. A lost last packet of a message waits for the timeout:
+    a prefill with 16 of them took 2.51 s where 2.33 s was normal.
+  - *Window.* The engine keeps a queue pair's in-flight window at a
+    segment's share or more. A smaller window could never complete a
+    segment, since a stripe's credit returns at its segment's end.
+  - *Result.* A 1,024-token Ergo prefill chunk takes 2.14 s against 2.61 s
+    (2.21 s with the draft, and 4.22 s for 2,048 tokens), with the same
+    tokens after it. Decode is unchanged. The bus logs a segment's phases
+    when it stops (staging, arrivals, consume, acks).
+
+- **A third latency transport, `engine.collective_transport: "flag"`.** It
+  keeps the write transport's chunked row, staging and per-chunk proof and
+  changes how a fold waits for its peers. The wait follows the RoCE gather
+  of TensorFold (github.com/ashhart/TensorFold, after b12x, Apache-2.0).
+  - *The wait.* The sender writes each lane's run of a row in parts of
+    16 KiB or more, at most four, and chains a 16-byte arrival flag behind
+    each part on the same queue pair. One thread per peer and lane in each
+    block polls that flag. The rest of the block stands at a barrier, so
+    nothing reads a part while the NIC fills it and the weight prefetch
+    beside the fold keeps the memory system to itself.
+  - *The read.* Once a part's flags are in, the warps read its chunks,
+    prove each by its trailer and fold in rank order while the next part is
+    on the wire. The flag is a hint. A chunk that fails its trailer is read
+    again.
+  - *The grid.* Eight blocks of sixteen warps at most, one block per
+    16 KiB of payload. Sixteen blocks of eight warps land a 147 KiB row
+    7 µs later, because every block brings its own polling threads.
+  - *Result.* The folds are bitwise the write transport's. On Ergo at four
+    nodes a decode step takes 38.9 ms at one live request, 53.8 ms at two
+    and 76.2 ms at four, against 39.8, 54.9 and 78.1 ms on `write`. The
+    default stays `write`. The Ergo template sets `flag`.
+  - *Checks.* `bus_test` runs its graph, row and stream scenarios and the
+    quiet rounds under all three transports.
+
+- **Ergo's grouped expert launches carry no empty blocks or empty tiles,
+  and rotate the routed rows where they stand.** A steady 1,024-token
+  chunk takes 1.83 s on four nodes (558 tokens/s) against 2.08 s, 1.88 s
+  with the draft, with the same tokens after the prompt and decode
+  unchanged. A process's first request takes 70 ms longer than a steady
+  one.
+  - *Tiles.* The EXL3 product core staged 64 rows of input and multiplied
+    four 16-row tiles a block whatever its group held. The four-tile core
+    now bounds both by the rows present, for every family's grouped and
+    dense EXL3 products. The one-tile core that decode uses keeps its
+    constant bounds.
+  - *Grids.* A routed launch sized its grid by the longest expert segment,
+    400 to 650 rows of a chunk's 8,192. The up rotation launched 0.8 to
+    1.3 million blocks for 65 thousand with rows, and the down product 115
+    to 180 thousand for 21 thousand. The layer now cuts the segments into
+    the product's 64-row groups on the host and launches on that table.
+    The groups are the ones the product formed inside a longer segment, so
+    the arithmetic is the same.
+  - *Rows.* The grouped form copied each route's token row into expert
+    order (151 MB a layer) and rotated the copy.
+    `launch_exl3_moe_rotate_segments` takes a row map and reads the token
+    rows through it, with the same bits out.
+
+- **Ergo prefill folds a MoE layer in two steps.** A reduce-scatter gives
+  each rank the whole sums of the tokens it owns. The rank normalizes and
+  combines those tokens' routes, and the ranks fold one row a token. Each
+  rank sends 138 MB a layer where it sent 226 MB. A 1,024-token chunk
+  takes 2.64 s on four nodes (388 tokens/s) against 3.07 s, and the tokens
+  after the prompt are the same.
+  - *Bus.* `CollectiveBus::reduce_scatter_bulk` runs the bulk fold's first
+    half over stripes of the caller's size, and `bulk_stripe_owner` names
+    the rank that holds a stripe. `BoundaryReducer::reduce_scatter` and
+    `owns_unit` carry it to a model.
+  - *Kernels.* The grouped EXL3 expert product takes an output row map, so
+    Ergo's down projection writes a token's routes and its shared row
+    together. The combine takes a list of tokens.
+
+- **A bulk fold in place folds a stripe twice correctly.** The bulk kernel
+  folds a stripe again when its first read fails the placement proof. An
+  in-place fold had by then written its sum over the rank's own term, so
+  the second fold added the peers to a wrong value. The kernel now folds
+  an in-place stripe from a copy of that term. The case arises when a
+  stripe is 32 bytes or less: the NIC driver delivers such a payload
+  through the completion queue and the kernel reads the buffer before the
+  CPU has copied it in. Full-size stripes showed no second fold in any
+  run. `bus_test` folds in place with short last stripes.
+
+- **Loopback worlds size the bulk fold's grid to a share of the GPU.**
+  Several buses in one process share a device. Three ranks waiting in
+  16-block fold grids held a block on every one of a GB10's 48 processors,
+  and a processor with a block resident takes no block that needs a larger
+  shared-memory configuration, so the fourth rank's expert product never
+  started. `ergo_tp_test` stalled in a fifth to a third of its runs. A
+  bus now takes processors divided by buses. One bus per process, as in
+  serving, keeps 16 blocks.
+
+## v0.2.2 — 2026-12-01
+
+- **Inkling 2 Mini decode, kernel by kernel.** A pass of eight rows ran
+  about 1,500 kernels, and a per-class account of the pass showed which of
+  them held memory round trips in series or asked memory for less than a
+  line at a time. Every change below is bit for bit the kernel it replaces,
+  and the forty one-request answers of the eight-kind chat set are the
+  same text.
+  - *Routed experts.* The NVFP4 register kernel asked memory for half a
+    128-byte line of eight rows an instruction. The memory system serves a
+    request per instruction and line, so half lines stream 207 GB/s where
+    whole lines stream 222. The two lane groups of a row pair now load one
+    row's line together: a pair of launches on thirty experts at eight rows
+    takes 616 us where it took 660. A launch of 17 to 32 rows runs a 32-row
+    tile and copies only the activation slabs its segment reaches. The MXFP8
+    experts have the same register form, and it reads the checkpoint's
+    exponent byte per 32 codes where the tile kernel reads a float (1,187 to
+    1,002 us a pair at eight rows). The bytes are resident beside the float
+    scales, 127 MB on one node, and the resident image's format is 2.
+  - *The expert stage's bookkeeping.* The quantizers' rounding helper
+    compiled to divergent branches and kept its candidates in local memory.
+    As selects on registers the NVFP4 quantizer takes 3.7 us where it took
+    7.5 and the MXFP8 requantizer 2.3 where it took 25.6. The five launches
+    that built the route tables are one (2.7 us where they took 9.7), and
+    the ordered accumulation loads a token's eight expert values first.
+  - *Attention.* The partial kernel brings a tile's keys and values as one
+    flight of `cp.async`, the finish kernels issue their loads together, the
+    query finish and the relative bias share a launch, and the combine forms
+    each split's weight once a block: 50 us a visit where the four launches
+    took 71.
+  - *The loop's controllers and mixes.* The rank projection and the gains
+    of a looped visit have kernels of their own that bring whole lines by
+    `cp.async`, the mix reads its sources once through shared memory, and
+    the destination and message mixes share a launch: a looped visit's
+    eleven small launches take 64 us where they took 132.
+  - *The draft.* The selector runs one block a request and step for every
+    request of a pass (35 us where four requests took 710), and the head
+    screen multiplies its 8-bit codes on the integer tensor cores.
+  - *Above eight rows.* The dense projections left the 12-bit packed form
+    at nine rows and read BF16 at about 177 GB/s. The packed tensor-core
+    form stages its activations by `cp.async` one window ahead, runs four
+    warps a block from 17 rows and takes the query, key and value
+    projections of a visit in one launch: 215 us a visit at 24 rows where
+    the four launches took 312. The controllers' rank projections share a
+    launch with a ring of windows in flight (49 us a looped visit where
+    they took 189), the staged mix serves up to 32 rows, and the batched
+    router stages its chunks by `cp.async` (16 us where it took 31).
+  - *The cold prompt.* The ring store decided for every element whether its
+    row stores, though only the last 16 rows of a run do. It decides once a
+    row from 129 rows up: 14 us a launch of 4,096 rows where it took 194.
+  The templates' schedule constants are the pass times measured on the new
+  kernels (a pass that verifies nothing and one that verifies the block:
+  28.5 and 50.5 ms on one node, 18.1 and 31.5 on two, 13.0 and 21.0 on four).
+  The campaigns of 2026-11-29 on the three templates: decode at one request,
+  by class, 56.1 to 89.0 tok/s on one node (50.6 to 80.7 before), 96.2 to 153.7
+  on two (84.9 to 133.3) and 138.4 to 255.4 on four (114.5 to 208.8), at eight
+  requests 187.8 to 258.8, 303.5 to 420.1 and 458.1 to 619.5 (154.7 to 224.9,
+  243.7 to 366.7, 363.6 to 539.4), and a cold 32K prompt in 10.52, 8.86 and
+  8.51 s (10.86, 9.02, 8.66).
+  With 64K tokens of context and more the three templates now decode faster
+  than the bundled draft's rows did (one node at 64K: 60.5 tok/s against
+  59.6, four nodes at 128K: 136.3 against 107.3), and at 32K they are 4 to
+  12 % behind them (one node: 66.9 against 70.0).
+
+- **A DFlash2 draft model for Inkling 2 Mini** (`engine.dflash_model` with
+  `mtp: false`, for example `incoai/Inkling-2-Mini-DFlash2`). The release's
+  bundled draft commits 3.5 tokens a pass on a set of forty chat prompts of
+  eight kinds and 2.2 on its prose; a DFlash2 draft trained for the release
+  commits 4.9 and 4.2 for the same verify rows. The Inkling 2 model now
+  hosts that draft on the shared block drafter: it feeds the draft the four
+  states the bundled draft taps (the entries of visits 5, 23 and 41 and the
+  final-norm output), so the target's passes do not change and the forty
+  answers are the same text with either draft. The drafter takes the
+  target's embedding norm for a block's inputs and a draft configuration's
+  `final_logit_softcapping` with `selector_softcap_mode`, which place the
+  target's logit cap before or after the selector's correction.
+  `mtp_schedule` reads the selector's confidence, and `draft_head: "screen"`
+  and `dflash_weights: "fp8"` apply. On one node with only the draft changed,
+  one request went from 65.2 to 83.8 tok/s as the mean of the eight kinds and
+  four requests together from 115.6 to 148.9. The draft's greedy transcript
+  is the plain one on the release weights at worlds 1, 2 and 4 on a loopback
+  bus.
+
+- **The Inkling 2 Mini templates serve the DFlash2 draft.** The one-, two-
+  and four-node templates name `incoai/Inkling-2-Mini-DFlash2` with
+  `dflash_weights: "fp8"` and `draft_head: "screen"` in place of the bundled
+  draft, and their schedule constants are the pass times measured with it on
+  each world (a pass that verifies nothing and one that verifies the block:
+  31.8 and 57.8 ms on one node, 20.7 and 36.9 on two, 15.3 and 25.1 on four).
+  Every rank loads its slice of the draft, so the draft checkpoint has to be
+  in every node's Hugging Face cache. A token of context takes 212 KiB of
+  cache on one node where it took 204, because the draft keeps five planes
+  where the bundled one keeps three. The loop guidance template keeps the
+  bundled draft. `engine.mtp: true` with `mtp_depth: 7` in place of
+  `dflash_model` still serves the bundled draft. The campaigns of 2026-11-29
+  on the three templates: decode at one request, by class, 50.6 to 80.7
+  tok/s on one node where the bundled draft measured 40.2 to 63.7, 84.9 to
+  133.3 on two (56.1 to 104.5) and 114.5 to 208.8 on four (90.2 to 151.4),
+  and at eight requests 154.7 to 224.9, 243.7 to 366.7 and 363.6 to 539.4.
+  The long-context probe goes the other way in one band: with 32K and 64K
+  tokens of context it decodes 13 to 24 % slower than with the bundled
+  draft (one node at 32K: 57.1 tok/s against 70.0), because the DFlash2
+  draft reads the last 2,048 positions and the bundled draft has a layer
+  over the whole context. With an empty context and from 256K it is faster.
+
+- **Inkling 2 decode launches a visit's small products together.** A decode
+  pass of up to eight rows launched every attention projection and every
+  controller stage on its own: the query, key and value projections as three
+  packed GEMV launches, and the three controllers of a looped visit as twelve
+  (a pair norm, a rank projection, the gains and a blend each). The
+  projections of a visit now share one launch and the three controllers four,
+  each block running one product's work, so every output is the bits of its
+  own launch (`IGemm::matmul_group`, the packed GEMV's multi-problem launch at
+  five to eight rows, `ink2_pair_norm_group`, `ink2_blend_norm_group`). The
+  mix kernel reduces every source's norm and dot behind one barrier instead
+  of a barrier pair a value, in the same order. All forty one-request answers
+  of the eight-kind chat set are the same text as before. On the template
+  with the bundled draft a pass went from 32.3 to 30.7 ms on two nodes and
+  from 22.4 to 20.7 on four.
+
+- **The NVFP4 register kernel takes the four-node expert slice.** The
+  register form of the decode expert kernel took widths of whole 64-k stages,
+  which left the four-rank slice of Inkling 2's expert width, 288, on the
+  tile kernel. A lane loads its 16-byte chunk of a window whole or not at
+  all, so the form now takes every width of whole 32-k chunks and stops at
+  the row's last step. `inkling2_kernels_test` holds it to the reference tile
+  kernel bit for bit at 96, 160, 288, 576 and 2,304.
+
+- **The Inkling 2 prefill attention kernel at twice its rate.** The kernel
+  ran at 11 TFLOP/s on a windowed layer and 20 on a global one, a fraction of
+  what the tensor cores give, because of how it asked for its operands. It
+  read the relative bias entry by entry from the table, two bytes a lane
+  from sixteen different lines an instruction, and on a windowed layer those
+  reads were half the launch. It divided in 64 bits for every staged
+  vector's page, scattered the values into a transposed tile sixteen bits at
+  a time, and held a tile's readers on its loads. A tile's keys, values and
+  bias entries now arrive by `cp.async` in a three-stage ring with the next
+  tile in flight, the values and keys reach the products by `ldmatrix`, and
+  a lane's query fragments stay in registers. Every output is the old
+  kernel's bit for bit (400 irregular walks compared: several requests a
+  launch, rows without a position, short contexts, several windows, extents
+  and page sizes). 4,096 rows at position 24,576: 4.68 to 2.35 ms at a
+  1,024-token window, 65.2 to 40.2 ms over the whole context. A cold
+  30.7K-token prompt on one node reads in 9.83 s where it took 11.40.
+
+- **Prompts that arrive together read the experts once.** A walk over
+  several short prompts keeps each prompt's projections apart, so a
+  prompt's arithmetic does not depend on its neighbours, and the Inkling 2
+  walk launched the routed experts once per prompt as well: four prompts
+  streamed every expert's weights from memory four times a layer visit. The
+  expert stage is one recipe per row whatever rows share its launches, so
+  it now takes all the walk's reader rows at once. Four prompts of 35 to 55
+  tokens arriving together reach their first tokens after 250 ms of prefill
+  where they took 502, and a prompt of up to 128 tokens read in beside
+  others is the prompt read in alone, bit for bit
+  (`shared_inkling2_group_is_each_prompt_alone`).
+
+- **The NVFP4 decode expert kernel loads its weights into registers.** A
+  decode pass multiplies a few rows against whole expert matrices, so a
+  launch is as fast as its weight bytes arrive, and the tile kernel copied
+  every weight byte into shared memory and read it back four times. That
+  traffic, not memory, set its pace: 171 GB/s where a GEMV's register loads
+  stream 230, the same with 48, 96 or 144 resident blocks. In the register
+  form a lane loads its weight row's codes directly and hands each step's
+  eight bytes to the three lanes that share the row by a warp shuffle. The
+  outputs are the tile kernel's bit for bit (the same ascending chain per
+  element). A launch of the NVFP4 tile kernel with at most 64 rows and no
+  row split takes it, whichever family issues it: about 200 GB/s, and an
+  Inkling 2 pass of eight rows 65.4 to 63.0 ms.
+
+- **The release's activation recipe on DeepSeek-V4.1 prompt rows**
+  (`engine.prefill_activations: native`, on in the DeepSeek-V4.1-Flash-1017
+  template). The checkpoint's reference code quantizes the input of every
+  FP8 and MXFP4 multiply to FP8 with a power-of-two scale per 32 values, and
+  weighs an expert's SwiGLU product by its route before the down
+  projection. Prompt rows now do the same. The routed experts multiply the
+  FP8 activation codes against the MXFP4 weight codes on the GB10's
+  block-scaled tensor-core instruction (`kernels/moe_a8w4.hpp`, FP32
+  accumulation, the release's `fp4_gemm`), and the other multiplies read
+  the rounded values through a rounding kernel in front of the
+  BF16-activation kernels. Against the release's own layer code on
+  the real weights the engine's layer outputs sit closer with the recipe
+  than without it (0.0058 / 0.0032 / 0.0020 / 0.0020 relative L2 on the
+  first four layers against 0.0100 / 0.0036 / 0.0025 / 0.0025) and more rows
+  route to the reference's experts. The quality set reads 158/164, 292/300
+  and 100/100 with the recipe against 156/164, 294/300 and 100/100 without.
+  The shared expert and the attention's dense projections multiply their
+  input's codes against FP8 weights on the instruction's FP8 by FP8 form
+  (the release's `fp8_gemm`).
+  The routed launches run over a list of the tiles that hold rows, because
+  one expert is among the routes of nearly every token in most layers and a
+  grid sized by the longest expert is almost all empty blocks.
+  A cold 33K prompt reads 10.17 s with the recipe against 10.87 s without
+  on four nodes at the template's `index_topk`, and a 2K prompt 1.04 s
+  either way. `engine.prefill_bf16_partials` under the recipe keeps every
+  down row in BF16, the release's rounding point applied to a rank's share
+  of an expert: 9.81 s and 0.95 s. The template turns that key on. On the
+  first 60 HumanEval items, the first 150 GSM8K items and the 100
+  extraction items it reads 58, 147 and 100, against 57, 146 and 100 for
+  BF16 prompt rows.
+  Decode rows, the draft stages and EXL3 packs keep BF16 activations. The key
+  joins the world's settings identity when it is not `bf16`, which gives a
+  Qwen3.8-27B deployment that already set it a new cache binding once.
+
+- **The bus engine parks while a decode window walks.** On the write
+  transport a collective in flight waits only for its own kernel, which
+  stores into a pinned record when its row is staged and again when the
+  fold is written. The engine polled those records at the full clock for the
+  whole decode step. It now parks in `WFET` on the record its last pass
+  found outstanding, for at most 50 µs at a time, and the kernel's store
+  ends the park. A park notices a store about a microsecond later than a
+  poll, and the rows a kernel stages are in every collective's time, so
+  the engine waits for a kernel's start stamp in the park and polls from
+  there to the staged row, the 2.5 to 3 µs the kernel spends copying it.
+  The engine parks only when the walk is all it has, and it stops parking
+  in flights, with a warning, if more than one in 32 of the stores fail to
+  end a park in time. The send transport, the prefill's bulk collectives
+  and CPUs without `WFET` keep polling. Every rank's stop line reports the
+  parks, the late wakes among them and how many posts followed a park
+  (issue #206, from jetnet's patch and measurements).
+
+- **Host waits park on the GB10.** A thread that waits for a word another
+  agent writes no longer polls it at the full clock. On a CPU with `WFET`
+  (the GB10's cores) the serving thread parks on the verdict and confidence
+  sequences the GPU publishes, the bus's waiters park on the words the
+  engine publishes, and the bus engine parks on a kick word whenever it has
+  nothing queued, in flight or live once the decode graphs are captured. A
+  parked thread stays on its core, so the scheduler cannot give the core
+  away, and a hand-off ends the engine's park at once. Other CPUs keep the
+  polling loops. Every rank logs the form it uses at startup and its
+  engine's park count when it stops (issue #203, from jetnet's patch and
+  measurements).
+
+## v0.2.1 — 2026-11-25
+
+- **Loop guidance for Inkling 2 Mini** (`engine.loop_guidance`, after arXiv
+  2610.02185): an optional decoding mode that runs the last six layers a
+  second time for every token, on the states the first pass over the looped
+  core left, and moves a request's logits away from that weaker readout's by
+  the request's strength. The second run has K/V planes and convolution state
+  of its own, so the model's own keys, values and the draft model's inputs do
+  not change, a prefix-cache entry serves every strength, and the output with
+  the draft model on is the output without it. `loop_guidance_strength` is a
+  request field (0 to 2, 0 for the model's own output) whose default is the
+  deployment's `engine.loop_guidance_strength`, reported by `/v1/models`. A
+  deployment without loop guidance refuses a nonzero strength with
+  `loop_guidance_unsupported`. `cluster_inkling-2-mini_nvfp4-mxfp8_w4_guided`
+  is the four-node template with guidance at strength 0.3.
+- The Inkling 2 decode test's first-visit state gate no longer fails on a
+  transcript that meets a router near-tie: rows whose routing differs from
+  the re-forward's, and the rows the MLP convolution carries them into, are
+  counted against a budget of 5 percent of the slots and left out of the
+  state comparison.
+
+## v0.2.0 — 2026-11-24
+
+- **Inkling 2 Mini** (`thinkingmachines/Inkling-2-Mini`, `inkling2_loop`): a
+  new family on the shared engine, served as shipped on one, two and four
+  nodes. The model is a looped transformer: 24 layers of weights with layers
+  6 to 17 walked three times, attention residuals over blocks of six in place
+  of a residual stream, loop messages blended by low-rank controllers, a
+  learned relative bias with a sink column and a gated output in attention,
+  short causal convolutions on four streams of every visit, and NVFP4 and
+  MXFP8 routed experts. `engine.activations` selects the expert input recipe:
+  `native` is the checkpoint's own (NVFP4 inputs with the four-over-six block
+  scale choice, MXFP8 inputs on the last four layers) and `bf16` is the
+  arithmetic of the transformers reference. Every visit owns a plane of the
+  K/V pool, convolution inputs live in a ring indexed by position so a
+  rolled-back row copies nothing, and a prefix snapshot carries the three
+  positions before its cut. Prefill attention is query-tiled on the tensor
+  cores and the NVFP4 experts of prefill rows run with both operands in four
+  bits. The text side reads the release's tokenizer and chat template
+  (float and dict literals, list concatenation, `float`, `dictsort` and the
+  `json.dumps` arguments of `tojson` are new to the template engine), parses
+  the model's typed reply blocks into reasoning, content and tool calls, and
+  constrains `tool_choice` and `response_format` over the same blocks. The
+  template writes no generation prompt, so the prefix cache cuts one token
+  before every change of speaker and at a prompt's last token
+  (`ModelFrontend::self_opened_turn_marker`), which is where a repeated
+  prompt and the next turn attach. The bundled draft model runs on the
+  shared block drafter (`engine.mtp`, on in the templates): seven proposals
+  a step from a three-layer model that reads four of the target's states,
+  with a recurrent head that corrects the whole vocabulary step by step and
+  stops once no later proposal could be verified, a verify depth scheduled
+  from a calibrated acceptance estimate that may verify nothing
+  (`engine.mtp_schedule_min_depth` 0), and verify passes of several requests
+  that read each attention matrix once (`"bf16_weights": "bf12+bf16"`). A
+  verify row is the plain step at its position bit for bit through a
+  request's eight rows, so greedy output is the same with and without the
+  draft. The vision tower is served: an image
+  keeps its size at one token per 40 x 40 pixel cell, and its rows take the
+  place of the placeholder tokens' embeddings. Templates
+  `deploy/cluster_inkling-2-mini_nvfp4-mxfp8_w{1,2,4}.example.json`, notes in
+  `docs/model_cards/Inkling-2-Mini.md` and `docs/inkling2_mini_plan.md`.
+- **The packed tensor-core GEMV takes widths with a tail**
+  (`kernels/mma_gemv`): the 12-bit form's launches read a matrix whose width
+  is whole 1,024-value blocks followed by whole 256-column steps (2,304,
+  2,560), bit for bit the BF16 launch. The GEMM interface's own rule is
+  unchanged, whole blocks only, because the form pays on a matrix whose
+  stream dominates the launch: Inkling 2 uses it for its vocabulary head
+  from nine to 32 rows, 2.9 ms against 4.0. A gated launch
+  (`launch_mma_gemv_bf16_f32_gated`) and a gate on `dflash2_topk_f32` let a
+  recorded pass skip a step whose result nothing will read.
+- **Padding rows read no experts** (`launch_moe_segment`'s `positions`):
+  given the rows' positions, the device-side segment builder leaves a
+  padding row (a closed slot's rows in a row batch, a row past the context)
+  in no expert's row list, so an expert only padding rows selected is not
+  read. Inkling 2 passes them: with five or seven requests decoding on one
+  node, plain decoding gained 10 to 13 percent and decoding with the draft 3
+  to 7 percent. The other routed-expert families do not pass positions yet.
+- **A schedule's minimum depth may be zero for a block drafter**
+  (`engine.mtp_schedule_min_depth`): a step then feeds the pending token
+  alone when its first proposal is not worth a verify row.
+- **A recorded copy takes any size and alignment**
+  (`kernels/device_copy.hpp`): the kernel copy every family's decode graph
+  uses moved out of `kernels/glm_spec` and picks 16-byte units, 4-byte words
+  or bytes from the span it is given. The verify snapshot of a sampled
+  request copied whole 16-byte units only, which an odd number of logits rows
+  of a vocabulary that is not a multiple of four values is not: a scheduled
+  verify depth on Inkling 2's 200,058 ids refused to capture.
+- **A scheduled step verifies only the drafts its request holds, with a
+  single scheduled depth too** (issue #193): with
+  `engine.mtp_schedule_options` 1 the policy's only option is the full
+  block, and under `engine.mtp_schedule_max_live` a step past the limit
+  drafts `engine.mtp_schedule_min_depth` tokens only. The first step a
+  request took back under the limit capped its depth at the drafts it held
+  and then rounded up to the next option, which was the full block, so it
+  verified rows its last replay had not drafted. A greedy request decided
+  the same tokens (such a row holds a token that stands only when it is the
+  model's own pick) and paid a verify row for nothing. A sampled request
+  could test a draft against a proposal the draft was not drawn from: after
+  a row-batched narrow step when the older proposal's token was id 0, and
+  after scalar narrow steps on the older draft itself. The option set now
+  carries a refill option beside a single policy option, the minimum depth
+  verified and the whole block drafted. The step after a narrow one takes
+  it and the full depth follows. For every set the chosen option is bounded
+  by the drafts the request holds, and the engine refuses a choice past
+  them. A set with two or more options, the default, chooses exactly as it
+  did. `verify_schedule_test` builds every option set of a 2 to 7 draft
+  block and checks every choice, `glm_dsa_engine_test` holds the issue's
+  sequence to one refill step
+  (`scheduled_verify_depth_single_option_refills_after_the_narrow_batch`)
+  and runs seeded random arrivals of greedy and sampled requests against
+  its own count of the drafts each slot holds
+  (`scheduled_verify_depth_random_walks_verify_only_the_drafts_held`).
+- **A chat template's names belong to the scope that assigns them, as in
+  the reference**: jinja2 decides from the syntax tree which scope owns a
+  name. A scope that assigns a name owns it for its whole extent, and when
+  the assignment is the scope's first mention of the name and is not under
+  an `if`, the name is undefined there until the assignment runs. The
+  interpreter looked a name up in the frames assigned so far and then in the
+  globals, so a nested scope that read the name before the assignment saw
+  the render's global where the reference sees nothing. With `label`
+  supplied,
+  `{% for b in xs %}[{{ label }}]{% endfor %}{% set label = 'local' %}`
+  rendered `[global]` and the reference renders `[]`. The same held for a
+  generation block, the body of a block set and a macro in place of the
+  loop. The interpreter now resolves ownership once at compile, for the top
+  level, a for body, a macro body, the body of a block set and a generation
+  block, and each scope starts with the names it owns that way undefined.
+  The body of a block set is a scope of its own, so what it assigns ends
+  with it, and a `break` inside one ends the enclosing loop. A macro
+  parameter's default is evaluated in the macro's scope, where it reads the
+  parameters before it and the top level, not the caller's names. `reads()`
+  follows the same ownership. A render differs only for a template that
+  re-binds a name the render supplies after a nested scope has read it, a
+  shape none of the supported templates has. The cases of
+  `chat_template_scope_owns_the_names_it_assigns_from_its_first_statement`,
+  `chat_template_block_set_and_macro_bodies_are_scopes` and
+  `chat_template_scope_ownership_decides_the_global_reads` are the
+  reference's strings, and `chat_template_generator_test` holds the
+  generator's environment, its generation block included, to the same
+  strings.
+- **The chat template interpreter reads transformers' `{% generation %}`
+  block**: the `Qwen/Qwen3.8-Flash-Next-FP8` repository's template now wraps
+  the assistant turn in `{% generation %}` ... `{% endgeneration %}`,
+  transformers' marker for the span an assistant turn generates (the source
+  of its assistant-token mask). The interpreter refused the template at load
+  with `unsupported statement 'generation'`, so a checkpoint downloaded since
+  that change did not get past the template. The block now parses and renders
+  as the reference does. A render takes the body as written. The reference
+  parses the block as a call block, so the body reads the enclosing scope,
+  its own assignments end with it, a namespace attribute stays set, and a
+  break may not leave it. The new template renders what the previous one
+  did: regenerating `tests/data/qwen_chat_template_goldens.jsonl` against it
+  changes the header's template hash and none of the 20 cases, renders and
+  token ids alike. The reference environment of
+  `tools/gen_chat_template_goldens.py` carries the same block and matches
+  transformers' own environment on every case.
+  `chat_template_generation_block_renders_its_body_in_its_own_scope` and
+  `chat_template_generation_block_scopes_the_global_reads` hold the
+  interpreter to the reference's strings and refusals.
+- **A prefill boundary's adapter rows fold in one bulk collective and
+  project a block of rows at a time**: two costs of a runtime adapter on a
+  long prompt, both bit for bit what they replace.
+  The fold. A runtime adapter's correction needs the ranks' FP32 rank-space
+  rows summed before B is applied, and they travel as byte digits through the
+  bf16 all-reduce (`adapters/bus_sum.hpp`). The eager walk sent them as
+  latency collectives, one slot at a time, each a host-driven collective of
+  its own. A decode step's rows are a fraction of a slot. A prefill
+  boundary's are not: 1,024 rows at rank 50 are 819,200 digits, six
+  294,912-byte slots, and the six collectives took 1.9 ms a boundary, as long
+  as the boundary's own 12.6 MB partial takes through the bulk machine. On
+  the full GLM-5.3 with a rank-50 adapter that was 8.3 % of a cold prefill's
+  kernel time. Past two latency slots the digits now take the bulk machine in
+  one collective, the rule a boundary's partial follows. Every element is one
+  rank's digit plus zeros, so the sum is the same bits on either machine, and
+  up to two slots (a decode step, a short prompt, a mixed walk's rows)
+  nothing changes. A bulk collective of fewer stripes than ranks folds
+  correctly, which the comment that kept these rows off it had doubted.
+  The projection. `low_rank_project` ran a block a value: 128 threads read
+  the row of x and the row of A from global memory, so a boundary of 1,024
+  rows at rank 50 was 51,200 blocks, each row of x read 50 times and all of A
+  read once a row. For 16 rows and more, while a block's rows of x fit the
+  default shared memory, a block is now four rows of x staged once against
+  every factor (`project_tile`): four lanes of 128 threads take the factors
+  in turn and run each factor's terms down the block's rows. A value is the
+  same chain over the same inputs in the same order and the same tree over
+  the 128 partials. A decode step's few rows keep a block a value.
+  `runtime_adapter_native_test`: `transport_sizes_check` runs the eager fold
+  at five sizes on worlds of two and four (half a latency slot, two slots
+  less a value, two slots plus a value where not every rank owns a stripe,
+  4,099 values and 70,001), each the FP32 rank-order sum bit for bit, and
+  `kernel_check` holds the tiled projection to the digit-writing one at the
+  two production widths, a last block of two rows, inputs that leave the
+  chains unequal or empty, a rank below the block's lanes and inputs too wide
+  for a tile.
+  Four nodes, GLM-5.3 Mixed346 with the rank-50 adapter on production's
+  recipe, one request, against master before and after in the same window,
+  cold prefill in seconds, master / the fold / the fold and the projection:
+  17.18, 17.32, 17.28 / 16.14 / 15.93 at 7.7K tokens; 54.60, 54.77, 54.71 /
+  51.23 / 50.25 at 24K; 160.88 / 150.86 / 150.89 at 65K; 17.51, 17.53, 17.55
+  / 16.29 / 16.10 and 23.69, 23.77, 23.65 / 22.05 / 21.81 on two repository
+  prompts. Together 6.2 to 8.1 % off the nearest baseline, of which the
+  projection is 1.1 to 1.9 % up to 24K and nothing at 65K. Decode level (78.5
+  to 79.0 ms a pass at 7.7K and 24K, 81.1 to 81.5 at 65K). Chat transcripts
+  identical on every prompt. Raw completions with the prefill controller
+  pinned, four prompts of 7.7K to 24K tokens, 300 tokens each with every
+  token's logprobs: equal to master's at every token, bit for bit.
+- **A request's head rows and mask rows follow the request, not the last
+  batch** (issue #182): two defects of concurrent requests on engines with
+  compacted batches, both from state a batch left behind for the request that
+  went on alone.
+  The server exit. The AutoRound hybrid's int8 plane head
+  (`kernels/packq_head`) reads only the argmax candidates for the rows of a
+  plain greedy slot and leaves every other logit `-inf`. Which slot a row
+  belonged to was derived from the last batch family's capture state
+  (`request_map[row / rows_per_request]`), and that state outlived the batch:
+  a slot's scalar graph captured after the families, every eager one-row
+  verify, a slot-prefix batch and the one-row-per-request chain of a batched
+  draft read the flag of whichever slot the last batched replay had put
+  first, or of slot 0. A closed slot is plain greedy. So when two sampled
+  requests decoded together and the one the batch listed first retired, the
+  survivor's rows came back in the argmax form: its draws came from the
+  argmax candidates alone, and a grammar-constrained request whose mask
+  excluded those candidates had no logit left. The sampled fallback's fold
+  threw `glm_sample: non-finite slice log-sum-exp` and the server exited. The
+  head now takes each row's slot from the walk's own per-row request table
+  (`PackqHeadMode::row_slots`), the one attention and the recurrent state
+  read and every decode-shaped walk already stages, so a row's flag no longer
+  depends on the shape of the call or on what was captured before it.
+  The leaked mask. A batch stages its token masks by position
+  (`stage_masks_compact`), and a request's position is not its slot when the
+  requests joined on different ticks (the round robin steps the later
+  arrival first). A request without a grammar never restaged its own rows, so
+  after a constrained neighbour retired it decoded alone under that
+  neighbour's last mask: a free answer beside a finished `json_object`
+  request trailed off into tabs and ended. An unconstrained slot now writes
+  zero headers into its own rows on every replay, a slot's host masks are
+  reset with its grammar, and the fallback's eagerly re-run rows take a mask
+  only from a slot that has a grammar.
+  Gates: `packq_head_test` (`packq_head_row_table_names_each_rows_slot`: the
+  slot each row reads for a lone slot's one and two rows, one row a request,
+  slots that are not a prefix, padding rows and a chunk boundary inside a
+  request), `qwen_engine_test`
+  (`qwen_engines_argmax_head_never_changes_a_transcript`: one seeded workload
+  of plain greedy and sampled requests on two engines over the hybrid
+  fixture, one with the head flags and one reading every row in full, every
+  transcript equal, at one and three drafts, over compacted and slot-prefix
+  batches and under the scheduled verify depth) and `glm_tp_test`
+  (`glm_tp_serving_graph_free_request_keeps_its_vocabulary_beside_a_constrained_one`:
+  free, JSON, schema and tool-constrained requests arriving together or
+  staggered, against the eager engine). Before the change the Qwen gate
+  reports 4 of 29 requests changed and a sampled slot's eager row holding 2
+  of 512 logits, and the GLM gate a free request repeating the one token its
+  neighbour's mask allowed. Seeded runs of both: 200 engine pairs (16,630
+  requests) and 5,280 transcripts against the eager engine, no difference.
+  One Spark, the hybrid at one draft (the report's settings) and at the
+  template's three, the report's pairs of strict `json_schema` requests at
+  temperature 1: master exits on pair 4 with the report's error after the
+  survivor's fallbacks (3 and 12 of about 21 steps), the change runs 330
+  pairs (strict and `json_object`) with every output valid, no fallback in
+  28,155 sampled steps and no engine failure. A free prose request beside a
+  `json_object` request: cut after 4 to 27 tokens in 14 of 14 runs before,
+  its full 200 tokens in 16 of 16 after. A fuzz of 1,403 mixed requests in
+  550 waves (greedy and sampled, free, `json_object`, strict schemas and
+  tools, one to four at a time): the server up throughout and every
+  constrained answer valid. Greedy requests still read the argmax form: four
+  prompts at three drafts decode at 40.1, 65.1, 53.1 and 63.6 tok/s before
+  and after (53 to 54 ms a pass) with identical transcripts.
+- **The rows of a request score against one staging of each index tile**: the
+  decode selection (`select_decode_kernel`) gave each block one row's stripe
+  of the context, so the rows of a request — a decode step's token and its
+  drafts, a token apart in the same context — each staged the whole index
+  from memory: three rows at 65K tokens were three passes over the same 8 MB
+  a launch, 22 launches a pass on the full GLM-5.3. Consecutive rows of one
+  request now share their blocks. A group of up to four such rows (two at 64
+  heads: a row's q and histogram are the block's shared memory) splits the
+  request's context between the rows' blocks, and a block stages a tile once
+  and scores every row of the group against it. A row's score is the same
+  instructions on the same operands, so the keys and the selection are bit
+  for bit what they were whatever rows share a launch
+  (`dsa_select_decode_rows_of_a_request_share_their_tiles`: eight rows as one
+  request, as runs of three, one, two and two, and as a request a row, with
+  a short context and a padding row inside a group). Rows of different
+  requests score as before.
+  The kernel alone (`dsa_select_bench --layers 24`: every launch's index
+  cold), us a launch at the full model's geometry: three rows 50.8 -> 48.3 at
+  24K tokens and 112.1 -> 101.3 at 65K; eight rows 78.9 -> 61.5 and 189.3 ->
+  137.6; level at 8K. At 64 heads, four rows: 121 -> 117 and 296 -> 268.
+  Four nodes, GLM-5.3 Mixed346 with a runtime adapter on production's recipe
+  (two drafts scheduled: three rows the common pass), one request, against
+  master before and after in the same window (the legs carried the staged
+  prefill attention as well, which does not run in decode): a pass at 65K
+  tokens of context 83.1 / 82.0 -> 81.1 ms (three readings, 81.1 to 81.2;
+  33.4 / 33.8 -> 34.2 tok/s); level at 24K (79.4 / 79.1 -> 79.1), at 7.7K, on
+  short prompts and at two and eight requests. Raw completions with the
+  prefill controller pinned, six prompts of 7.7K to 65K tokens, 300 tokens
+  each with every token's logprobs: equal to master's at every token, bit for
+  bit. GLM-5.3-Flash NVFP4-FP8 and DeepSeek-V4.1-Flash-1017: level,
+  transcripts identical.
+- **A prefill tile attends from one decoded copy of its distinct cache rows**:
+  past a prompt's first 2,048 tokens a query row attends to the tokens its
+  selection listed, and a prefill tile is 128 consecutive rows of one
+  request, whose lists mostly agree. On the full GLM-5.3 a tile's 257,000
+  (row, token) pairs name 11,500 distinct tokens on average and 38,000 at
+  most (prompts of 8K to 65K tokens). The listed kernel gathered and
+  dequantized a cache row once a pair, and it is a fifth of a cold prefill
+  (20.7 % at 24K tokens). `dsa_attn_listed_staged` puts three small launches
+  ahead of the attention's: every listed token's bit in a bitmap of the
+  request's tokens, the set bits numbered in token order, and each numbered
+  token's cache row through the format's own decode into a contiguous bf16
+  copy. The attention kernel (a staged instantiation of `attn_flash_kernel`)
+  resolves a list entry to its row in the copy and fetches bf16. The copy
+  holds the bits the decode produces, so the partials are bit for bit the
+  launch from the cache (`dsa_listed_attention_from_the_staged_copy_is_the_listed_attention`,
+  every quantized format). The host does not know a tile's distinct count (a
+  chunk is enqueued without a readback), so the copy is a fixed 40 MB of
+  rows and the kernel itself reads the cache, as before, for a tile that
+  lists more: one launch in a thousand here. The size is measured, not
+  derived: 19, 24, 32 and 40 MB held 77, 88, 98 and 99.9 % of the launches
+  and each step was level or better. The rule is the shared layers': the GLM
+  layers at the listed kernel's geometries over a quantized cache, and
+  DeepSeek-V4.1's two sources (the window's fp8_block rows, the compressed
+  fp4_block entries). A bf16 cache (DeepSeek-V4) is its own decoded copy and
+  keeps the launch from the cache. A model logs at shutdown how many
+  launches read the copy and how many the cache.
+  The kernel alone (`dsa_attn_tile_bench`, 512 + 64 over an fp8 cache, 128
+  rows of 2,048 tokens, every launch's cache cold), us a tile with the three
+  staging launches included: 841 -> 656 at 6,400 distinct rows, 843 -> 697 at
+  11,400, 841 -> 733 at 16,000, 844 -> 764 at 21,600; level at 30,000 and 3 %
+  behind at 38,000 over uniformly random lists, an edge the model's own lists
+  did not show on the fabric. The decode's launches are unchanged (the same
+  times at one to eight rows).
+  Four nodes, GLM-5.3 Mixed346 with a runtime adapter on production's recipe,
+  one request, against master before and after in the same window (the legs
+  carried the selection's shared index tiles as well, which do not run in
+  prefill): cold prefill 17.9 / 17.9 -> 17.3 s at 7.7K tokens, 56.7 / 56.5 ->
+  54.8 at 24K, 165.5 / 164.6 -> 161.4 at 65K, and 18.5 / 18.2 -> 17.6 and 24.7
+  / 24.6 -> 23.7 s on two repository prompts: 2.0 to 3.6 % off the nearer
+  baseline. 66,684 launches read the copy and 68 the cache. Short prompts and
+  two and eight requests level. Raw completions with the prefill controller
+  pinned, six prompts of 7.7K to 65K tokens, 300 tokens each with every
+  token's logprobs: equal to master's at every token, bit for bit.
+  DeepSeek-V4.1-Flash-1017 staged every launch (2,200 distinct rows on
+  average) and measured level, 8.74 -> 8.67 s at 24K tokens: its listed
+  attention is a small part of its prefill. GLM-5.3-Flash NVFP4-FP8 keeps a
+  bf16 cache: level, as it should be.
+
+- **The decode selection scores with the prefill select's arithmetic**: the
+  kernel that chooses a query's attended tokens (`select_decode_kernel`)
+  scores every token of the context for every query row. For the 32-head
+  indexers (GLM-5.3, GLM-5.3-Flash, DeepSeek-V4) that was a scalar chain,
+  128 separate multiply-adds a head a lane: 146 us of a 191 us launch at 32K
+  tokens and two rows, 22 launches a pass on GLM-5.3, the part of a decode
+  pass that grows with the context. The 32-head form is now the prefill
+  select's fused scoring, instruction for instruction
+  (`mma.m16n8k32` on the e4m3 codes, each head's dot times `w * scale`, the
+  same head-sum fold), over the blocked cache. A decode step scores an entry
+  to the same bits as a prefill tile does
+  (`dsa_select_decode_keys_are_the_prefill_select_keys`); until now the two
+  were different roundings of the same sums. Against the chain a score
+  agrees to the fp32 sums' rounding, not bit for bit (both within 1.3e-7 of
+  a row's score range of the exact logit), so two entries that tie that
+  closely at the selection's boundary can trade places. The selection's two
+  passes over a row's keys ask for eight keys a thread together. Alone, us a
+  launch at two rows: 61 -> 23 at 8K tokens, 191 -> 48 at 32K, 357 -> 80 at
+  65K, 705 -> 155 at 131K; at eight rows 715 -> 91 at 32K. The decode-select
+  tests hold every score to its exact (fp64) logit and the selection bitwise
+  to the top of the kernel's own keys, which are bitwise the same at another
+  grid and with other rows beside the row. The 64-head form
+  (DeepSeek-V4-Flash) is unchanged.
+  Four nodes, GLM-5.3 Mixed346 with a runtime adapter on production's recipe
+  (two drafts scheduled, the limit at one live request), one request, against
+  the same tree without this change: 79.1 -> 78.5 ms a pass at 7.7K tokens of
+  context, 84.1 -> 79.6 at 24K, 95.8 -> 83.3 at 65K (28.9 -> 33.3 tok/s);
+  decode on 8-21K prompts 30.7 -> 31.4, 30.1 -> 30.7 and 28.5 -> 29.9 tok/s;
+  short prompts, two and eight requests level. Against master every chat
+  transcript is identical (eight context probes to 65K, three long prompts of
+  640 tokens, the short classes). Raw completions of four long prompts, 300
+  tokens each with every token's logprobs: three equal master's at every
+  token, bit for bit; one (7.9K tokens) moves two of its first 28 tokens, by
+  up to 0.14 nat, and takes the other of two candidates 0.15 nat apart at the
+  28th. GLM-5.3-Flash NVFP4-FP8 and DeepSeek-V4.1-Flash-1017: level,
+  transcripts identical.
+
+- **The decode's attention over the selected tokens asks for its rows ahead
+  and runs three rows in one round of blocks**: the listed form of
+  `attn_flash_kernel` runs a block of two slabs (sixteen row-heads each) per
+  split of a row's selection. At an odd count of slabs the last block of
+  every split was half empty: three rows of sixteen local heads at 32 splits
+  were 64 blocks where 48 SMs hold one each, so the launch ran as two rounds
+  (alone: 46 us at two rows, 66 at three, 69 at four, 71 at six), and the
+  scheduled verify depth makes three rows the common pass at one request. An
+  odd count of slabs now pairs each slab's two consecutive splits in a block
+  (48 blocks at three rows). A slab also asks for a tile's rows four tiles
+  before it fetches them (`prefetch.global.L2`): a selected row is wherever
+  the selection put it, and the block, alone on its SM, had nothing to run
+  while it waited on DRAM. A slab's arithmetic is its own rows and its own
+  split's tokens either way: every partial is bit for bit the same. Alone,
+  2,048 selected tokens a row from DRAM: two rows 46.5 -> 42.8 us a launch,
+  three 66.2 -> 40.8, four 68.2 -> 59.6.
+  Four nodes, GLM-5.3 Mixed346 with a runtime adapter on production's recipe
+  (two drafts scheduled, the limit at one live request), one request: 80.5 ->
+  79.1 ms a pass at 7.7K tokens of context, 85.3 -> 84.1 at 24K (83.9 with
+  this change alone), 96.2 -> 95.8 at 65K; decode on 8-21K prompts 30.5 ->
+  30.7, 29.7 -> 30.1 and 28.2 -> 28.5 tok/s; short prompts, two and eight
+  requests, and cold prefill level. Every transcript is identical, and every
+  token's logprobs are equal on raw completions of four long prompts. (The
+  legs but the one named carried the adapter's tiled prefill add as well,
+  which does not run in decode.) GLM-5.3-Flash NVFP4-FP8 and
+  DeepSeek-V4.1-Flash-1017: level, transcripts identical.
+
+- **A runtime adapter's correction on a prefill tile's rows runs from shared
+  memory**: `low_rank_add` took the kernel written for a row at a time, in
+  which every thread read its column's `rank` values of B and its row's
+  `rank` values of z from global memory: 630 million loads and 1.6 ms a
+  launch at a 1,024-row tile of rank 50, 8.3 % of a cold prefill's kernel
+  time on GLM-5.3 Mixed346 with its adapter. From 16 rows up it is a tiled
+  kernel: a block is 128 columns by a tile of rows, its slice of B and its
+  rows of z go to shared memory once, and a thread runs its column's chains
+  from there in the same order, so every value is bit for bit the same.
+  Four nodes, GLM-5.3 Mixed346 with its runtime adapter, cold prefill: 19.3 ->
+  17.9 s at 7.7K tokens and 61.1 -> 56.9 s at 24K; 177.4 -> 164.8 s at 65K and
+  19.6 -> 18.2, 26.4 -> 24.7, 53.4 -> 49.7 s on 8K, 10.5K and 21K prompts
+  (those with the listed attention's change beside it, which measured no
+  prefill change alone). Decode level; every transcript identical, and every
+  token's logprobs equal on raw completions of four long prompts.
+
+- **The scheduled verify depth can stop at one live request**:
+  `engine.mtp_schedule_max_live` (`--mtp-schedule-max-live`, default 0: no
+  limit). Past that many live requests a step takes a new narrow replay
+  that verifies and drafts only `engine.mtp_schedule_min_depth` tokens, the
+  pass a fixed depth of that minimum runs. A reduced depth otherwise still
+  drafts the whole block, and a chained draft is a forward of the draft
+  layer and its head (2.0-2.2 ms a pass on GLM-5.3 at one request); with
+  several requests sharing a pass the deeper verify measured -6 % to +2 %
+  at two requests and -3 % to +1 % at eight against one draft. The step
+  after a narrow one verifies what that replay drafted. Chained drafters
+  only. Four nodes, GLM-5.3 Mixed346 with a runtime adapter, two drafts
+  scheduled with the limit at 1 against one draft: one request 29.2-32.0 ->
+  30.1-36.8 tok/s by class and 28.3, 27.9, 27.0 -> 30.4, 29.5, 28.1 on
+  8-21K prompts; two requests 40.8-47.2 -> 41.1-47.1; eight 59.8-66.7 ->
+  60.4-67.5; transcripts identical with the prefill controller pinned.
+
+- **The decode selection writes its token ids in order**: the kernel that
+  chooses a query's attended tokens (`select_decode_kernel`, GLM-5.3,
+  GLM-5.3-Flash and DeepSeek-V4) gathered the chosen keys in the order their
+  threads arrived and then rank-sorted the ids, n^2 / 256 compares a thread.
+  The sort was sized for GLM-5.3-Flash's 512 selected pools; at the full
+  model's 2,048 selected tokens it was 108 us of every launch at any context
+  over 2K, and it also ran on a context short enough to select every token.
+  The gather now marks the selection in a per-row bitmap (a warp's 32
+  consecutive keys are one ballot, one word) and writes the ids out by a
+  prefix count, in order by construction: the same ids, bitwise the same
+  list. Four nodes, GLM-5.3 Mixed346 with a runtime adapter, one request:
+  65.5 -> 63.6 ms a pass at 1.5K tokens of context, 68.5 -> 66.3 at 7.7K,
+  71.7 -> 69.4 at 24K; decode on 8-21K prompts 27.5 -> 28.5, 27.1 -> 28.1 and
+  24.9 -> 25.8 tok/s; short prompts, GLM-5.3-Flash and DeepSeek-V4.1 level;
+  every transcript identical. Alone, at two rows: 182 -> 78 us a launch at
+  10.5K tokens, 257 -> 148 at 24K, 127 -> 11 at 2,048. `dsa_select_bench`
+  takes `--kpool` and `--heads`: it only ran Flash's geometry, which is how
+  the sort went unmeasured.
+
+- **Prefix cache hits inside an entry**: a prompt that shares its first
+  tokens with a cached entry and differs from it before any stored position
+  opens on the shared tokens and prefills only the rest. A request used to
+  attach only where an entry stood at one of its own cuts, so a prompt with
+  an edit in the middle of a long message reused nothing. The request opens
+  one token short of the point where the prompts part, takes the entry's
+  complete KV blocks by reference and copies the block the position falls in.
+  The change applies to the model families whose snapshot holds nothing but
+  KV rows: GLM-5.3, GLM-4.7, MiMo without its native draft, Flint and Dory.
+  `engine.prefix_partial_hits` (default true) turns it off, and the suffix of
+  such a hit walks prefill chunks a cold prompt would not. On four nodes with
+  GLM-5.3 Mixed346 and a runtime adapter, twelve prompts of 4K to 12K tokens
+  shaped like a production log reuse 69 percent of their tokens where they
+  reused 24 percent, and their summed time to the first token falls from
+  198 s to 85 s. A prompt with one line changed 7K tokens into its 8K waits
+  3.0 s where it waited 20.5 s. Every answer names its own prompt's code
+  word. On one node with Dory 1.0 4B NVFP4 the same prompts reuse 69 percent
+  where they reused 54. A repeated prompt can be worded differently from its
+  first answer when one of the two opened inside an entry, 6 of 47 repeats in
+  the cold-tier fuzz, and `serve_nvme_cache_fuzz.py` reports those without
+  failing on such a world. The configuration digest that ranks compare at
+  startup carries the NVMe cache settings again, which a format string one
+  field short had dropped.
+  [Prefix reuse](docs/prefix-cache.md#hits-inside-an-entry) describes the
+  rule.
+
+- **A runtime adapter's boundary in one collective**: in graph execution a
+  rank's projection writes its rank-space values as byte digits directly
+  behind the boundary's BF16 partial, the boundary's collective folds both as
+  one message, and one kernel behind it sums the digits and adds the
+  correction. The collective releases that kernel once its own data is
+  staged, and the kernel reads its columns of B during the network round
+  trip. The adapter's rank-space rows live in device memory and its dot
+  products issue their loads sixteen at a time. The GLM RMSNorm kernels issue
+  a row's loads together and ask for their weights ahead of the first pass.
+  No value changes. On four nodes the GLM-5.3 Mixed346 decode step with a
+  runtime adapter is 4.7 percent shorter at one request, and the adapter adds
+  under 2 percent to a step where it added 6. Its decode rate at eight
+  requests is 1 percent higher and its cold prefill 4 percent shorter from 2K
+  to 32K tokens. Without an adapter GLM-5.3 Mixed346, GLM-5.3-Flash NVFP4-FP8
+  and DeepSeek-V4.1-Flash-1017 are unchanged. Transcripts are identical.
+  [Runtime adapters](docs/runtime-adapters.md) describes the boundary.
+
+- **bf16 rounding with one instruction in device code**: device kernels
+  round a float to bf16 with the GPU's conversion instruction, where they ran
+  an eight-instruction integer sequence, and the two FP8 dequantization loops
+  (the FP8 GEMV core and the tensor-core GEMV) round two weights with one
+  pack instruction. Every value that is not a NaN keeps its bits, checked on
+  all 2^32 floats, and a NaN stays a NaN. The shared expert's own launches
+  run one block per SM and issue no prefetch requests. On four nodes the
+  DeepSeek-V4.1-Flash-1017 decode step is 4 to 5 percent shorter at one
+  request and its cold prefill 3 to 4 percent shorter at 8K and 32K tokens.
+  GLM-5.3-Flash NVFP4-FP8 decode is 2 percent shorter and GLM-5.3 Mixed346
+  is unchanged. Transcripts are identical. The
+  [DeepSeek-V4.1 model card](docs/model_cards/DeepSeek-V4.1-Flash-1017.md)
+  has the measurements.
+
+- **The shared expert computed once for the rows of a decode pass**: a
+  decode launch of two rows or more computes the FP8 shared expert in two
+  launches of its own beside the router, each weight row decoded once for up
+  to four rows, and the routed expert launches run without it. The FP4 down
+  launch issues a block's own loads before its look-ahead. No value changes.
+  On four nodes the DeepSeek-V4.1-Flash-1017 decode step is 2 to 3 percent
+  shorter at one request and the decode rate 5 to 12 percent higher at eight
+  requests. GLM-5.3-Flash NVFP4-FP8 is 0.5 percent shorter and GLM-5.3
+  Mixed346 is unchanged. Transcripts are identical. The
+  [DeepSeek-V4.1 model card](docs/model_cards/DeepSeek-V4.1-Flash-1017.md)
+  has the measurements.
+
+- **Faster decode expert launches on every MoE family**: the shared
+  expert's slots run beside the first routed slots instead of as each
+  launch's tail, in every family that computes the shared expert in the slot
+  launches. The FP4 down launch prefetches a block's next unit while the
+  block computes the current one, and a one-row launch reads its routed gate
+  and up weights as streaming lines. No value changes. On four nodes at one
+  request the decode step is 7 to 8 percent shorter on
+  DeepSeek-V4.1-Flash-1017, 3 to 5 percent shorter on GLM-5.3-Flash
+  NVFP4-FP8 and 3 percent shorter on GLM-5.3 Mixed346, with identical
+  transcripts. The
+  [DeepSeek-V4.1 model card](docs/model_cards/DeepSeek-V4.1-Flash-1017.md)
+  has the measurements.
 
 - **Correct MiniMax DSpark predictions and native activations**: predict from
   the anchor row and use seven draft queries for seven proposals, while
@@ -1557,6 +3088,22 @@ project procedures and design guidance live in `docs/`.
   `benchmarks/results/` are no longer tracked. The measured
   latency/throughput tradeoffs are in
   [PR #112](https://github.com/HawkBearPig/dgpp/pull/112).
+
+- **Parallel eager layer load** (2026-10-07):
+  `ResidentLayerStream::load_layers_parallel` (new): each worker owns a
+  pinned staging mirror and a CUDA stream, so checkpoint slicing, host
+  packs and H2D uploads overlap across layers; the disk still serializes
+  at its line rate. `ResidentImage` takes a mutex (entry snapshot under
+  lock, blobs move outside it; concurrent captures reserve disjoint
+  ranges). Opt-in via `DGPP_PRELOAD_THREADS` (unset keeps the serial
+  loop), wired in serve for Qwen/MiMo/GLM-4/GLM-DSA/DSV4/DSV41/Qwen35 and
+  in the DSV41/DSV4 eager constructors; `qwen_load_check --threads N`
+  benchmarks it. Qwen3.8-Flash-Next on Spark took ~47s for the cold
+  build at four workers. The projected ~56s boot compares with a measured
+  ~96s baseline. Measured restores took ~20s either way. Serial vs parallel captures are bitwise identical
+  (per-layer bytes+fold), and the grant-tail `memset` makes all captures
+  deterministic. Loader suites green (qwen 9, glm 13, mimo 5, dsv41 6,
+  dsv4 4, glm_dsa 4, glm4 4).
 
 - **Qwen3.5-122B-A10B-NVFP4: MoE support** (2026-10-07/08):
   the `nvidia/Qwen3.5-122B-A10B-NVFP4` release serves on the `qwen3_5`

@@ -14,6 +14,66 @@ It is not an implementation of every OpenAI platform feature. Features depend
 on the checkpoint, tokenizer and engine; `/v1/models` reports DGPP capability
 extensions. Model sampling defaults come from the checkpoint configuration.
 
+## Streamed Responses
+
+`POST /v1/responses` accepts full-history text requests with `stream: true`.
+It uses the same model, scheduler, tokenization, tool grammar and prefix pool as
+Chat Completions. Functions, client-executed custom tools, namespace groups,
+tool results and reasoning items can be replayed in subsequent requests.
+Use the served model ID and omit `store` or set it to `false`.
+DGPP serves one streamed generation per request. The client retains the conversation
+and executes tools. The server fits the output budget to the context remaining after
+rendering the input. A prompt that fills the context receives HTTP 400.
+
+Send a text prompt with the ID from `GET /v1/models`.
+
+```json
+{
+  "model": "<served-model-id>",
+  "input": "Hello",
+  "stream": true
+}
+```
+
+The SSE stream starts with `response.created`, carries typed text, reasoning
+and tool events, and ends with `response.completed`, `response.incomplete` or
+`response.failed`. Closing the connection cancels the request.
+[OpenAI streaming guide](https://developers.openai.com/api/docs/guides/streaming-responses)
+
+Clients may declare functions and custom tools in the request’s `tools` array or
+in developer-role `additional_tools` input items. Each declaration stays at its
+position in the prompt. A later declaration of the same tool updates the schema
+for the next generation. Calls and replay use the public name and namespace.
+Tools execute directly in the client. A declaration with `defer_loading: true`
+or an `allowed_callers` list that excludes `direct` receives HTTP 400. If the
+model produces a call outside the request's tool selection, the stream ends
+with `response.failed` before emitting that call.
+A provider-hosted tool declaration, such as
+`{"type":"web_search"}`, returns HTTP 400.
+
+To compact a conversation, append `{"type":"compaction_trigger"}` as the final
+input item and send the history to the same endpoint. DGPP keeps the supplied
+instructions and tool definitions in the prompt and disables tool calls while
+generating the summary. A completed response contains a single `compaction`
+item. An interrupted or token-limited summary yields no checkpoint.
+[OpenAI compaction guide](https://developers.openai.com/api/docs/guides/compaction#request-compaction-with-an-explicit-trigger)
+
+On the next turn, send that item followed by the new user message, and supply
+any instructions and tools needed for the turn. DGPP checkpoints are
+self-contained and survive a server restart. The `encrypted_content` field
+contains a versioned, base64-encoded summary in DGPP’s format. Anyone with the
+item can read it. To receive the readable reasoning replay envelope, request
+`"include": ["reasoning.encrypted_content"]`. The public `summary` array is
+empty. Requests for output logprobs receive HTTP 400. An explicit request for
+`reasoning.summary` returns HTTP 400 because these engines provide raw reasoning
+and have no separate summarizer.
+
+`usage.input_tokens_details.cached_tokens` counts tokens reused from the
+rendered prefix. `cache_write_tokens` counts newly cached input tokens covered
+by published snapshots. Set the DGPP extension `prefix_cache: false` to skip
+both reuse and writes. Explicit breakpoint policies return HTTP 400. Changes
+to instructions, tool schemas or history can shorten the matching prefix.
+
 ## Chat Completions
 
 | Surface | DGPP behavior |
@@ -32,10 +92,17 @@ extensions. Model sampling defaults come from the checkpoint configuration.
 | Unsupported features | Stored-completion CRUD and `store: true`; remote media URLs, audio inputs and audio outputs; video on frontends without that modality; web search; predicted output; moderation configuration; explicit cache breakpoints/TTL/retention controls; verbosity; deprecated function-call API. Known unsupported API features return an error naming the field. |
 
 DGPP also accepts existing extensions: `top_k`, `min_p`,
-`repetition_penalty`, `prefix_cache`, `chat_template_kwargs`, object-valued
+`repetition_penalty`, `loop_guidance_strength`, `prefix_cache`,
+`chat_template_kwargs`, object-valued
 historical tool arguments, flat function definitions, and template-specific
 tool output lists. These extensions should not be assumed portable to OpenAI.
 Historical function arguments must be valid JSON objects for DGPP's templates.
+`loop_guidance_strength` (0 to 2) is a looped model's guidance strength on a
+deployment with `engine.loop_guidance`: an omitted field takes the
+deployment's strength, which `/v1/models` reports among the sampling
+defaults, and 0 asks for the model's own output. A deployment without loop
+guidance accepts 0 and refuses a larger value with
+`loop_guidance_unsupported`.
 `prefix_cache: false` opts one request out of the prefix cache: it attaches
 to no entry and publishes none, in memory or on NVMe. It prefills along the
 same structural cuts a cached prompt does: opting out changes what is kept,
@@ -206,7 +273,8 @@ Grammar formats require an engine with constrained decoding.
 | Model/template | Mapping |
 | --- | --- |
 | GLM effort-aware templates | minimal/low → low; medium/high → high; xhigh/max → max. `none` requires a native thinking switch and is rejected when thinking is always on. |
-| Qwen effort-aware templates | minimal/low → low; medium → medium; high/xhigh/max → xhigh; none → `enable_thinking: false`. |
+| Qwen3.8 effort-aware templates | minimal/low → low; medium → medium; high/xhigh/max → xhigh; none → `enable_thinking: false`. |
+| Qwen4-35B-A3B | low, high and xhigh pass through as themselves. `off` and `none` disable thinking. The model has no other level, so minimal, medium and max are rejected. |
 | DeepSeek-V4.1 | none → chat mode; minimal/low/medium/high/xhigh/max → native budgets 25/50/62/75/100/100. |
 | MiniMax M3.1 | minimal/low → low; medium → medium; high → high; xhigh/max → max. Thinking is adaptive. `none` and explicit thinking switches are unsupported. |
 | Templates with only a thinking switch | none disables thinking; positive efforts enable it without inventing additional budget levels. |

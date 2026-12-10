@@ -14,15 +14,17 @@ token prefix. It takes no fresh snapshot, and keeps the retained entry in
 memory without starting an NVMe spill, so live requests can reclaim its
 blocks immediately. Earlier prompt snapshots keep their ordinary disk policy.
 
-The next turn must match both the token prefix and a valid cold-prefill cut.
+Without [hits inside an entry](#hits-inside-an-entry), the next turn must
+match both the token prefix and a valid cold-prefill cut.
 Keep the delivered content and reasoning in the history; changed templates,
 trimmed whitespace, retokenization or undelivered tokens can shorten the match.
 Retention alone does not guarantee a deeper hit. With one-token snapshot
 alignment, for example, a saved position just before the final delivered
 token is not the next prompt's boundary after that token. A step-limited
 normal answer can have the same limitation. Earlier prompt entries can still
-serve the follow-up. The cache does not add cuts or relax matching to force
-an interrupted answer to attach.
+serve the follow-up. The cache does not add cuts to force an interrupted
+answer to attach. On a family that supports hits inside an entry the
+follow-up opens on the tokens it shares with the retained entry instead.
 
 ## Changed questions after a long document
 
@@ -33,7 +35,8 @@ Qwen, whose chunks are 4096 tokens). A new question
 after an unchanged document can attach there; an identical repeat can still
 use the deeper cut. This requires an exact token-prefix match, a valid cut
 in the new prompt, and, with MTP, the same token immediately after the cut.
-Changes earlier in the document can still miss. The policy does not discover
+Changes earlier in the document can still miss unless the family supports
+[hits inside an entry](#hits-inside-an-entry). The policy does not discover
 semantic document boundaries or cache every chunk.
 
 The extra snapshot pins existing complete KV blocks by reference. Later
@@ -73,6 +76,113 @@ after the deepest cut and before the body cut, and is off on a family
 whose prefill cannot take extra cuts (DeepSeek's bounded prefill).
 `/v1/metrics` reports `min_tokens`, `head_cuts` and the `head_snapshots`
 taken under `prefix_cache`.
+
+## Templates without a generation prompt
+
+Most templates end a prompt with the assistant's role marker, and that
+marker is where the prompt's deepest cut stands. Inkling 2's template ends
+a prompt with its last message, and the model opens its turn with its own
+marker. For such a family the service cuts one token before every change
+of speaker, and at the last token of a prompt the model answers.
+
+Those are the positions the cached state already stands at. A prompt's
+prefill stores its state at the prompt's end. A finished answer's snapshot
+stands one token before the next speaker's marker, because the token that
+ends sampling is never fed. A repeated prompt therefore attaches at its
+last token. The next turn attaches at the end of the previous prompt when
+the client drops the reasoning from its history, and at the end of the
+previous answer when the history returns the answer token for token.
+
+A marker that continues the same speaker cuts at itself: the parts of a
+system prompt, or the blocks of one answer. The head cut is therefore
+where it is for every other template. A prompt that ends inside the
+model's own block is continued, not answered, and takes no cut at its end.
+
+## Answers that end inside a step
+
+A decode step with a draft can commit several tokens at once. When the
+draft also predicts the end of the turn and the tokens after it, the answer
+ends on an earlier token of its last step, and the model's state has run a
+few rows past the answer's end.
+
+`engine.prefix_tail_snapshots` (`--prefix-tail-snapshots`, default on) saves
+the answer's entry at its last token all the same. The rows before that
+position do not depend on the rows written after it, so the saved state is
+the state a step that stopped there would have left. The next turn cuts at
+the token that closed the answer and opens on the whole conversation so far.
+
+This matters on a family that opens an entry at its own position only, such
+as Amazon Ergo. Without the snapshot the entry stays where the last step
+began, a few tokens short of any cut, and the next turn reads the whole
+answer again. A family that opens inside entries reuses all but the last
+block either way. `/v1/metrics` counts these snapshots as `tail_snapshots`
+and reports the key as `tail_snapshots_on`. The op stream records each one
+as `tail`.
+
+An answer cut by its token limit ends one token short of the next turn's
+cut, because its last token is never fed. Such an answer is read again.
+
+A turn that opens on a cached answer keeps the answer's rows as decoding
+wrote them. A turn that reads the answer again computes them as prefill
+rows. Decoding and prefill run different attention kernels, which add the
+same terms in a different order, so the two sets of rows are close and not
+equal. On Amazon Ergo the first token's top logprob moves by about 0.1, and
+a greedy reply can take another branch at a near tie. A request that must
+equal the same prompt computed cold sends `"prefix_cache": false`.
+
+## Tool calls in the history
+
+A reply's tool call returns to the server in the history of the next
+request, as a name and an arguments object. Clients return the arguments in
+their own spelling. Hermes Agent sorts the keys of every call. Other clients
+keep the order and change the spacing or the escapes.
+
+The prompt has to repeat the reply token for token for the next turn to
+reuse it. With `engine.model_call_text` (`--model-call-text`, default on) the
+server remembers each call the model writes, keyed by the tool's name and
+the value of its arguments. When a call in the history has the same name and
+an equal value, the template receives the model's own text for it. Key order,
+spacing and escapes do not matter. A call the client changed has another
+value and is written as the client sent it.
+
+The memory lives on rank 0, holds up to 8 MiB of calls and forgets the least
+recently used first. A restart empties it. It applies to models whose
+template writes argument text as given, which is Amazon Ergo today.
+
+## Hits inside an entry
+
+`engine.prefix_partial_hits` (`--prefix-partial-hits`, default on) lets a
+prompt reuse the leading part of a longer cached entry. A prompt that shares
+its first tokens with an entry and differs from it before any stored
+position opens on the shared tokens and prefills only the rest. Clients that
+change text in the middle of a long prompt send such prompts: a clock or a
+session line inside the system prompt, retrieved notes placed ahead of the
+history, an edited earlier message.
+
+The request opens one token short of the point where the two prompts part.
+With MTP the draft block's row before a position reads the token at that
+position, so that token has to be shared as well. The request takes the
+entry's complete KV blocks below the attach position by reference and its
+own copy of the block the position falls in. At least one whole block must
+be shared. When several entries offer the same position the shallowest one
+is used, because an attached entry cannot be evicted while its request runs.
+An entry that stands at one of the prompt's cuts is preferred when it is
+just as deep.
+
+A model family supports this when its cached state at a position is the KV
+rows before that position and nothing else. Families that carry recurrent
+or pooled state in their snapshots, or a draft block with state of its own,
+keep the cut rule above.
+
+A hit inside an entry prefills its suffix from the attach position, so the
+suffix walks chunks the cold prefill would not have walked. A greedy answer
+can then be worded differently from an earlier answer to the same prompt
+where the generation passes a near tie. See
+[Greedy transcripts and chunk shape](numerics.md#greedy-transcripts-and-chunk-shape).
+Set the key to false to keep every hit on the cold walk's cuts.
+`/v1/metrics` reports `partial_hits_on` and the `partial_hits` count under
+`prefix_cache`, and the server log names each such hit with its attach
+position and the entry's position.
 
 ## Current recipe capacities
 

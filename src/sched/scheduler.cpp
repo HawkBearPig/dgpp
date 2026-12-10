@@ -282,6 +282,26 @@ Scheduler::PrefixPlan Scheduler::plan_prefix(const Request& r) const {
     plan.attach_entry = e;
     plan.attach_position = cache_.entry(e).position;
   }
+  // An entry at none of the prompt's cuts still holds the cache rows of
+  // every token the two share (2026-11-13: 37 of a deployment's 83 requests
+  // prefilled cold beside an entry that shared 1.7K to 12.4K of their first
+  // tokens, 37 % of all the prompt tokens it computed; the prompts parted
+  // from the entries inside a message). Deeper than the cut's entry, and at
+  // least one block: below that nothing comes by reference.
+  if (policy_.prefix_partial_hits && prefix_info_.attach_within) {
+    const uint64_t inserts = cache_.inserts();
+    const int64_t evictions = cache_.stats().evictions;
+    if (r.shared_inserts != inserts ||
+        (r.shared_evictions != evictions && r.shared.entry >= 0 && !cache_.entry(r.shared.entry).live))
+      r.shared = cache_.shared(r.spec.prompt, r.cache_images);
+    r.shared_inserts = inserts;
+    r.shared_evictions = evictions;
+    if (r.shared.entry >= 0 && r.shared.position > plan.attach_position &&
+        r.shared.position >= std::max<int64_t>(1, prefix_info_.block_tokens)) {
+      plan.attach_entry = r.shared.entry;
+      plan.attach_position = r.shared.position;
+    }
+  }
   // No entry below the policy's floor: a short prompt attaches to what
   // exists but never takes a slot (the single-Spark replay of 2026-09-28:
   // three 45-token probes per turn pushed a 66K conversation out of a
@@ -475,6 +495,10 @@ void Scheduler::validate_new(const SchedulerRequest& request) const {
     throw std::invalid_argument(
         "Scheduler: request '" + request.id +
         "' asks for stochastic sampling but the engine is greedy-only");
+  if (request.sampling.loop_guidance > 0.0f && !engine_->supports_loop_guidance())
+    throw std::invalid_argument(
+        "Scheduler: request '" + request.id +
+        "' asks for loop guidance but the engine has none");
   if (request.logprobs >= 0 && !engine_->supports_logprobs())
     throw std::invalid_argument(
         "Scheduler: request '" + request.id +
@@ -698,9 +722,10 @@ void Scheduler::admit(int arrival) {
     }
   } else {
     // The prefix cache's plan (M7): attach to the deepest matching entry at
-    // one of the prompt's cuts, and save the deepest cut plus an earlier
-    // document cut for long prompts. The deepest cut gets an arena slot
-    // first; a full arena may skip the extra snapshot.
+    // one of the prompt's cuts, or deeper inside an entry the prompt shares
+    // more with, and save the deepest cut plus an earlier document cut for
+    // long prompts. The deepest cut gets an arena slot first; a full arena
+    // may skip the extra snapshot.
     const PrefixPlan plan = plan_prefix(r);
     const std::vector<int64_t> cuts = cut_boundaries(r);
     SchedulerEngine::PrefixPrefill pp;
@@ -713,10 +738,11 @@ void Scheduler::admit(int arrival) {
       // the arena full, was this very entry (the curve sweep's find of
       // 2026-09-05: "PrefixArena: slot 25 is empty" — the victim's slot came
       // back as the snapshot slot, and the prefill attached to nothing).
-      cache_.attach(plan.attach_entry, ticks_);
+      cache_.attach(plan.attach_entry, ticks_, "", plan.attach_position);
       if (const int d = cache_.entry(plan.attach_entry).disk; d >= 0) disk_.touch(d, ticks_);
       pp.attach_slot = cache_.entry(plan.attach_entry).slot;
       pp.attach_position = plan.attach_position;
+      log_prefix_within(r, plan);
     }
     if (plan.snap_position > 0) {
       snap_slot = acquire_arena_slot(r.spec.id);
@@ -789,13 +815,14 @@ void Scheduler::begin_prefill(int arrival, int64_t budget) {
     if (cache_on(r)) {
       const PrefixPlan plan = plan_prefix(r);
       if (plan.attach_entry >= 0) {
-        cache_.attach(plan.attach_entry, ticks_);
+        cache_.attach(plan.attach_entry, ticks_, "", plan.attach_position);
         if (const int d = cache_.entry(plan.attach_entry).disk; d >= 0) disk_.touch(d, ticks_);
         r.attach_entry = plan.attach_entry;
         r.attach_position = plan.attach_position;
         pp.attach_slot = cache_.entry(plan.attach_entry).slot;
         pp.attach_position = plan.attach_position;
         emit_prefix(r.spec.id, "attach", plan.attach_position, pp.attach_slot);
+        log_prefix_within(r, plan);
       } else {
         ++cache_.stats().misses;
         log_prefix_miss(r);
@@ -1326,9 +1353,17 @@ void Scheduler::retire(int arrival, Result::Status status,
   // every aligned position once the committed count is odd, so the
   // rolling slot alone may sit a pool or more behind).
   // A step cut short (the request completed on an earlier token of a
-  // multi-token pass) leaves the model's state past the committed position
-  // — the live snapshot cannot be taken there; the rolling entry stands.
-  if (r.slot >= 0 && cache_on(r) && r.step_tail == 0 &&
+  // multi-token pass) leaves the model's state step_tail rows past the
+  // committed position. An engine that saves a slot's state behind its
+  // position (snapshot_behind_rows) takes it there all the same, under
+  // prefix_tail_snapshots: the answer's last token is where the next turn
+  // cuts, and a family that opens an entry at its own position only would
+  // otherwise read the whole answer again (2026-12-05: four of an agent
+  // session's seven answers ended inside a step whose draft had the turn's
+  // end right). Without one the rolling entry stands.
+  const bool tail_snapshot = r.step_tail > 0 && policy_.prefix_tail_snapshots &&
+                             r.step_tail <= prefix_info_.snapshot_behind_rows;
+  if (r.slot >= 0 && cache_on(r) && (r.step_tail == 0 || tail_snapshot) &&
       (reason == Result::Reason::kEos || reason == Result::Reason::kSteps)) {
     const int64_t align = std::max<int64_t>(1, prefix_info_.align);
     const int64_t committed =
@@ -1341,13 +1376,21 @@ void Scheduler::retire(int arrival, Result::Status status,
       } else if (snapshot_needs_block(committed, r.rolling_position) &&
                  !ensure_free_blocks(1, r.spec.id)) {
         ++cache_.stats().skipped_no_block;
+      } else if (tail_snapshot &&
+                 !engine_->prefix_snapshot_behind(r.slot, r.rolling_slot, committed, r.step_tail)) {
+        // The pool had no block for the copy after all and the slot is
+        // empty: the request leaves no entry (the same outcome as a hop
+        // that found no block).
+        r.rolling_position = -1;
+        ++cache_.stats().skipped_no_block;
       } else {
-        engine_->prefix_snapshot(r.slot, r.rolling_slot, committed);
+        if (!tail_snapshot) engine_->prefix_snapshot(r.slot, r.rolling_slot, committed);
         r.rolling_position = committed;
         ++cache_.stats().rolling;
+        if (tail_snapshot) ++cache_.stats().tails;
         cache_.note(4, static_cast<uint64_t>(committed),
                     static_cast<uint64_t>(r.rolling_slot));
-        emit_prefix(r.spec.id, "rolling", committed, r.rolling_slot);
+        emit_prefix(r.spec.id, tail_snapshot ? "tail" : "rolling", committed, r.rolling_slot);
       }
     }
   }
@@ -2001,6 +2044,7 @@ Scheduler::Meters Scheduler::meters() const {
   m.prefix_slots = cache_.slots();
   m.prefix_entries = cache_.live_entries();
   m.prefix_hits = cache_.stats().hits;
+  m.prefix_partial_hits = cache_.stats().partial_hits;
   m.prefix_misses = cache_.stats().misses;
   m.prefix_tokens_saved = cache_.stats().tokens_saved;
   m.prefix_snapshots = cache_.stats().snapshots;
@@ -2008,6 +2052,7 @@ Scheduler::Meters Scheduler::meters() const {
   m.prefix_close_entries = cache_.stats().close_entries;
   m.prefix_rolling = cache_.stats().rolling;
   m.prefix_hops = cache_.stats().hops;
+  m.prefix_tails = cache_.stats().tails;
   m.prefix_evictions = cache_.stats().evictions;
   m.prefix_duplicates = cache_.stats().duplicates;
   m.prefix_skipped = cache_.stats().skipped_no_slot;
@@ -2125,6 +2170,18 @@ int Scheduler::acquire_arena_slot(const std::string& id) {
 void Scheduler::free_arena_slot(int slot) {
   engine_->prefix_release(slot);
   cache_.give_back_slot(slot);
+}
+
+// An attach inside an entry, at INFO beside the miss it replaces: where the
+// request opened and how deep the entry it opened on stands.
+void Scheduler::log_prefix_within(const Request& r, const PrefixPlan& plan) const {
+  if (plan.attach_entry < 0) return;
+  const PrefixCache::Entry& e = cache_.entry(plan.attach_entry);
+  if (plan.attach_position >= e.position) return;
+  DGPP_LOG_INFO(
+      "sched: request '{}' prefix cache hit inside an entry — opened at {} of the prompt's {} "
+      "tokens on the entry at position {}",
+      r.spec.id, plan.attach_position, r.spec.prompt.size(), e.position);
 }
 
 // A miss, explained at INFO: the live log of an agent session

@@ -162,7 +162,8 @@ __global__ void pick_verdict_kernel(const uint16_t* __restrict__ table,
                                     int position_stride,
                                     PickVerdict* __restrict__ verdicts,
                                     PickVerdict* __restrict__ device_verdicts,
-                                    uint64_t* __restrict__ carry_digest) {
+                                    uint64_t* __restrict__ carry_digest,
+                                    const int32_t* __restrict__ spans) {
   dgpp_pdl_wait();
   int32_t winners[kPickMaxRows];
   for (int r = 0; r < rows; ++r) {
@@ -183,14 +184,16 @@ __global__ void pick_verdict_kernel(const uint16_t* __restrict__ table,
   bool active[kPickMaxRequests];
   uint64_t digest = requests == 1 ? 0 : splitmix64(requests);
   for (int q = 0; q < requests; ++q) {
-    const int row0 = q * rows_per_request;
-    active[q] = positions == nullptr || positions[q * position_stride] >= 0;
+    // A request's rows: its span of a ragged batch, or the uniform share.
+    const int row0 = spans != nullptr ? spans[2 * q] : q * rows_per_request;
+    const int rows_q = spans != nullptr ? spans[2 * q + 1] : rows_per_request;
+    active[q] = positions == nullptr || positions[spans != nullptr ? row0 : q * position_stride] >= 0;
     accepted[q] = active[q] ? 1 : 0;
-    while (active[q] && accepted[q] < rows_per_request &&
+    while (active[q] && accepted[q] < rows_q &&
            winners[row0 + accepted[q] - 1] == fed[row0 + accepted[q]])
       ++accepted[q];
     const uint64_t one = verdict_digest(
-        active[q] ? rows_per_request : 0, accepted[q], winners + row0);
+        active[q] ? rows_q : 0, accepted[q], winners + row0);
     if (requests == 1)
       digest = one;
     else
@@ -211,13 +214,14 @@ __global__ void pick_verdict_kernel(const uint16_t* __restrict__ table,
     if (d != mine) digest_mismatch |= 1u << k;
   }
   for (int q = 0; q < requests; ++q) {
-    const int row0 = q * rows_per_request;
+    const int row0 = spans != nullptr ? spans[2 * q] : q * rows_per_request;
+    const int rows_q = spans != nullptr ? spans[2 * q + 1] : rows_per_request;
     PickVerdict v;
-    v.rows = active[q] ? rows_per_request : 0;
+    v.rows = active[q] ? rows_q : 0;
     v.accepted = accepted[q];
     v.next = active[q] ? winners[row0 + accepted[q] - 1] : -1;
     for (int r = 0; r < rows_per_request; ++r)
-      v.winners[r] = active[q] ? winners[row0 + r] : -1;
+      v.winners[r] = active[q] && r < rows_q ? winners[row0 + r] : -1;
     v.digest = digest;
     v.digest_mismatch = digest_mismatch;
     for (int k = 0; k < world; ++k) v.peer_digests[k] = peer_digests[k];
@@ -290,7 +294,7 @@ void device_pick_verdict(const uint16_t* table, int rows, int world, int rank,
   pick_verdict_kernel<<<1, 1, 0, stream>>>(
       table, rows, world, rank, fed, /*positions=*/nullptr, /*requests=*/1,
       /*rows_per_request=*/rows, /*position_stride=*/rows, verdict,
-      device_verdict, carry_digest);
+      device_verdict, carry_digest, /*spans=*/nullptr);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
@@ -299,19 +303,20 @@ void device_pick_verdict_batched(
     const int64_t* positions, int requests, int rows_per_request,
     int position_stride, PickVerdict* verdicts,
     PickVerdict* device_verdicts, uint64_t* carry_digest,
-    cudaStream_t stream) {
+    cudaStream_t stream, const int32_t* spans) {
   check_shape(rows, world, rank, "glm_pick_verdict_batched");
   if (requests < 1 || requests > kPickMaxRequests || rows_per_request < 1 ||
-      requests * rows_per_request != rows)
+      (spans == nullptr ? requests * rows_per_request != rows
+                        : rows < requests || rows > requests * rows_per_request))
     throw std::invalid_argument("glm_pick_verdict_batched: request shape");
-  if (positions != nullptr && position_stride < rows_per_request)
+  if (spans == nullptr && positions != nullptr && position_stride < rows_per_request)
     throw std::invalid_argument("glm_pick_verdict_batched: position stride");
   if (table == nullptr || fed == nullptr || verdicts == nullptr ||
       carry_digest == nullptr)
     throw std::invalid_argument("glm_pick_verdict_batched: null argument");
   pick_verdict_kernel<<<1, 1, 0, stream>>>(
       table, rows, world, rank, fed, positions, requests, rows_per_request,
-      position_stride, verdicts, device_verdicts, carry_digest);
+      position_stride, verdicts, device_verdicts, carry_digest, spans);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 

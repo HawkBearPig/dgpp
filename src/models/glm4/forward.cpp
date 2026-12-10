@@ -58,6 +58,7 @@ Glm4Model::Glm4Model(const Glm4TextConfig& cfg, const std::string& checkpoint_di
   loader_.set_reader_stream(stream_);
   const int H = cfg_.hidden_size;
   globals_ = loader_.load_globals();
+  if (!Bf12Companions::packed_only()) loader_.preload_if_requested(loader_preload_threads());
   {
     SessionParams sp;
     sp.max_tokens = max_tokens;
@@ -205,7 +206,7 @@ Glm4Model::MemoryPlan Glm4Model::plan_memory(const Glm4TextConfig& cfg, int max_
     plan.add(bf12_only ? "model weights (resident, packed bf16 matrices released)" : "model weights (resident)",
              resident);
     plan.add("loader staging (pinned host, freed when the last layer is resident)", 0,
-             Glm4LayerStream::staging_plan_bytes(cfg, tp_rank, tp_world, head, mtp));
+             Glm4LayerStream::staging_plan_bytes(cfg, tp_rank, tp_world, head, mtp, bf12_only ? 1 : loader_preload_threads()));
   } else {
     size_t largest = 0;
     const int layers_total = cfg.num_hidden_layers + (cfg.mtp_layer() >= 0 ? 1 : 0);
@@ -259,12 +260,12 @@ Glm4Model::MemoryPlan Glm4Model::plan_memory(const Glm4TextConfig& cfg, int max_
                                                       n_split);
     if (cfg.first_k_dense_replace > 0) layers += Glm4DenseMlp::scratch_bytes(cfg, geo.local_dense_inter, max_tokens);
     plan.add("layer objects (attention, dense MLP)", layers);
-    const GlmMoeConfig moe_cfg = cfg.moe_config(static_cast<int>(geo.local_inter));
+    const MoeConfig moe_cfg = cfg.moe_config(static_cast<int>(geo.local_inter));
     const int slots = residency == Glm4Residency::Resident ? cfg.num_moe_layers() + (mtp ? 1 : 0) : 0;
     size_t moe_pinned = 0;
-    const size_t moe_dev = GlmMoeLayer::scratch_bytes(moe_cfg, max_tokens, rows, slots, &moe_pinned);
+    const size_t moe_dev = MoeLayer::scratch_bytes(moe_cfg, max_tokens, rows, slots, &moe_pinned);
     plan.add("moe scratch (routed slots, shared expert, graph tables)", moe_dev, moe_pinned);
-    plan.add("moe W4A4 activation workspace", GlmMoeLayer::w4a4_scratch_bytes(moe_cfg, max_tokens));
+    plan.add("moe W4A4 activation workspace", MoeLayer::w4a4_scratch_bytes(moe_cfg, max_tokens));
   }
   if (mtp) plan.add("draft block (gathered hidden, the fused input, its residual)", M * H * 2 + M * 2 * H * 2 + M * H * 2);
   if (mtp) plan.add("draft head screen (2-bit rotated head copy, scratch)", DraftHead::plan_bytes(static_cast<int>(V), cfg.hidden_size, rows));
@@ -278,8 +279,8 @@ size_t Glm4Model::session_snapshot_bytes(const Glm4TextConfig& cfg, int, bool mt
   return bytes;
 }
 
-GlmMoeWeights Glm4Model::moe_view(const Glm4MoeResident& m) {
-  GlmMoeWeights w;
+MoeWeights Glm4Model::moe_view(const Glm4MoeResident& m) {
+  MoeWeights w;
   w.router_gate = m.router;
   w.router_bias = m.router_bias;
   for (int i = 0; i < 3; ++i) w.shared_fp4[i] = m.shared[i];
@@ -296,7 +297,7 @@ void Glm4Model::build_layer_objects(const Glm4LayerResident& r) {
   }
   if (r.moe) {
     if (!moe_) {
-      moe_ = std::make_unique<GlmMoeLayer>(moe_view(r.moe_w), moe_cfg_, max_tokens_, max_decode_rows_, table_slots());
+      moe_ = std::make_unique<MoeLayer>(moe_view(r.moe_w), moe_cfg_, max_tokens_, max_decode_rows_, table_slots());
     } else {
       moe_->rebind(moe_view(r.moe_w));
     }
@@ -313,7 +314,7 @@ void Glm4Model::build_layer_objects(const Glm4LayerResident& r) {
 // (the K/V rows are written before any row reads them).
 void Glm4Model::reset_slot_state(int req) { pool_.release_request_blocks(req, stream_); }
 
-GlmSpecSegments Glm4Model::spec_segments(int, int) const { return GlmSpecSegments{}; }
+SpecSegments Glm4Model::spec_segments(int, int) const { return SpecSegments{}; }
 
 void Glm4Model::write_state_snapshot(int, uint8_t* d, int) {
   DGPP_CUDA_OK(cudaMemsetAsync(d, 0, kSnapshotStamp, stream_));
@@ -322,7 +323,7 @@ void Glm4Model::write_state_snapshot(int, uint8_t* d, int) {
 // ---------------------------------------------------------------------------
 // The boundary prefetch windows (bit-identical on or off).
 // ---------------------------------------------------------------------------
-void Glm4Model::prefetch_fp4(const GlmFp4Matrix& m) {
+void Glm4Model::prefetch_fp4(const Fp4Matrix& m) {
   if (m.payload) prefetch_.add(m.payload, m.payload_bytes());
   if (m.scales) prefetch_.add(m.scales, m.scale_bytes());
 }
@@ -461,10 +462,10 @@ void Glm4Model::enqueue_layer(const Glm4LayerResident& r, int pool_layer, uint16
       }
       if (rows.decode)
         moe_->enqueue_decode(x_ + offset, ffn_out + offset, count, nullptr, stream_,
-                              rows.moe_table_slot);
+                              rows.moe_table_slot, rows.pos + row0);
       else
         moe_->enqueue_prefill(x_ + offset, ffn_out + offset, count,
-                               rows.trace ? &trace : nullptr, stream_, decode ? count : 0);
+                               rows.trace ? &trace : nullptr, stream_, decode ? count : 0, decode ? rows.pos + row0 : nullptr);
     } else {
       dense_->enqueue(x_ + offset, count, ffn_out + offset, stream_);
     }

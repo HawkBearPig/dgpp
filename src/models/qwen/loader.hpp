@@ -58,7 +58,7 @@ struct QwenGrResident {
   const uint16_t* inject = nullptr;   // BF16 [n, W]
   // engine.dense_weights = "fp8": the same two in block FP8,
   // the BF16 pointers null (loaders/fp8_quant.hpp).
-  GlmQuantMatrix down_fp8, up_fp8;
+  QuantMatrix down_fp8, up_fp8;
 };
 
 struct QwenGdnResident {
@@ -70,7 +70,7 @@ struct QwenGdnResident {
   // engine.dense_weights = fp8 (a, b stay BF16), the AutoRound hybrid's
   // shipped block FP8, or the QAD export's MXFP8 (a 1 x 32 e8m0 grid
   // widened to F32 at load; a and b, 0.12 MB each, decoded to BF16 exactly).
-  GlmQuantMatrix in_proj_qkv_fp8, in_proj_z_fp8, out_proj_fp8;
+  QuantMatrix in_proj_qkv_fp8, in_proj_z_fp8, out_proj_fp8;
   const float* a_log = nullptr;           // F32 [lv]
   const float* dt_bias = nullptr;         // F32 [lv]
   const uint16_t* norm = nullptr;         // BF16 [dv]
@@ -87,7 +87,7 @@ struct QwenQsaResident {
   const uint16_t* q_norm = nullptr;         // BF16 [d]
   const uint16_t* k_norm = nullptr;         // BF16 [d]
   const uint16_t* index_qk_proj = nullptr;  // BF16 [(nH + 1) * di, hidden]
-  GlmQuantMatrix q_proj_fp8, k_proj_fp8, v_proj_fp8, o_proj_fp8, index_qk_proj_fp8;  // dense_weights fp8
+  QuantMatrix q_proj_fp8, k_proj_fp8, v_proj_fp8, o_proj_fp8, index_qk_proj_fp8;  // dense_weights fp8
   const uint16_t* index_q_norm = nullptr;   // BF16 [di]
   const uint16_t* index_k_norm = nullptr;   // BF16 [di]
   int local_heads = 0;      // query heads on this rank
@@ -105,7 +105,7 @@ struct QwenFullAttnResident {
   const uint16_t* o_proj = nullptr;  // BF16 [hidden, lh * d] (packed columns)
   const uint16_t* q_norm = nullptr;  // BF16 [d]
   const uint16_t* k_norm = nullptr;  // BF16 [d]
-  GlmQuantMatrix q_proj_fp8, k_proj_fp8, v_proj_fp8, o_proj_fp8;  // dense_weights fp8
+  QuantMatrix q_proj_fp8, k_proj_fp8, v_proj_fp8, o_proj_fp8;  // dense_weights fp8
   // The mixed release's FP8 kv_cache_scheme scalars widened to F32 [2] in
   // the layer image (k_scale, v_scale): the fp8 K/V storage form's scales
   // (engine.kv_dtype = fp8). Null when the release ships none.
@@ -120,12 +120,12 @@ struct QwenMoeResident {
   const uint16_t* router = nullptr;       // BF16 [E, hidden]
   const uint16_t* shared_gate = nullptr;  // BF16 [1, hidden]
   const uint16_t* shared[3] = {};         // BF16 gate/up [S/W, hidden], down [hidden, S/W]
-  GlmQuantMatrix shared_fp8[3];           // dense_weights fp8: the same three
-  std::vector<GlmQuantMatrix> experts;    // gate, up, down per expert (inter-sliced), the FP8 form
-  std::vector<GlmFp4Matrix> experts_fp4;  // the same, the NVFP4 release's backbone experts
+  QuantMatrix shared_fp8[3];           // dense_weights fp8: the same three
+  std::vector<QuantMatrix> experts;    // gate, up, down per expert (inter-sliced), the FP8 form
+  std::vector<Fp4Matrix> experts_fp4;  // the same, the NVFP4 release's backbone experts
   // The AutoRound hybrid's int4 g128 experts (backbone and draft) in the
   // packed core's row layout, f16 scales (docs/qwen38_autoround_int4_plan.md).
-  std::vector<GlmPackedMatrix> experts_packed;
+  std::vector<PackedMatrix> experts_packed;
   bool packq() const { return !experts_packed.empty(); }
   float* expert_globals = nullptr;        // [E * 3] F32 on the device: 1 / weight_scale_2 per matrix
   // The layer's activation scales for W4A4 (max input_scale over the experts'
@@ -140,7 +140,7 @@ struct QwenMoeResident {
   int64_t local_inter = 0;                // I/W
   int64_t local_shared_inter = 0;         // S/W
   int scale_block = 128;                  // gcd(128, I/W): the experts' sliced-axis scale grid
-  const GlmQuantMatrix& expert(int e, int i) const {
+  const QuantMatrix& expert(int e, int i) const {
     return experts[static_cast<size_t>(e) * 3 + i];
   }
 };
@@ -148,7 +148,7 @@ struct QwenMoeResident {
 struct QwenPleResident {
   const uint16_t* key_proj = nullptr;    // BF16 [W, E/world] (packed columns)
   const uint16_t* value_proj = nullptr;  // BF16 [hidden, E/world] (packed columns)
-  GlmQuantMatrix key_proj_fp8, value_proj_fp8;  // dense_weights fp8
+  QuantMatrix key_proj_fp8, value_proj_fp8;  // dense_weights fp8
   const uint16_t* norm_key = nullptr;    // BF16 [W] (null when the F32 forms are set)
   const uint16_t* norm_query = nullptr;  // BF16 [W]
   const uint16_t* norm_conv = nullptr;   // BF16 [W]
@@ -179,11 +179,11 @@ struct QwenLayerResident {
 struct QwenGlobalsResident {
   const uint16_t* embed = nullptr;    // BF16 [vocab, hidden]
   const uint16_t* lm_head = nullptr;  // BF16 [lm_vocab_count, hidden]
-  GlmQuantMatrix lm_head_fp8;         // dense_weights fp8
-  GlmPackedMatrix lm_head_packed;     // the AutoRound hybrid's int8 g128 head (packed rows, f16 scales)
+  QuantMatrix lm_head_fp8;         // dense_weights fp8
+  PackedMatrix lm_head_packed;     // the AutoRound hybrid's int8 g128 head (packed rows, f16 scales)
   // The opt-in draft vocabulary slice (engine.draft_vocab): the head rows
   // of the set, in the plane layout, and the set's ids (device, ascending).
-  GlmPackedMatrix draft_head_packed;
+  PackedMatrix draft_head_packed;
   const int32_t* draft_vocab_ids = nullptr;
   int draft_vocab_count = 0;
   int lm_vocab_begin = 0;
@@ -372,6 +372,18 @@ class QwenLayerStream : public ResidentLayerStream<QwenLoaderFamily> {
   // before the model is built (the activation scratch follows it).
   static void set_prefill_fp8_gemm(bool on);
   static bool prefill_fp8_gemm();
+  // The routed experts' UE8M0 re-encode (2026-12-08,
+  // engine.prefill_fp8_experts; NOT bitwise): the block-FP8 triples are
+  // re-encoded at load so every 128x128 block's scale is a power of two on
+  // a 32 x 32 grid (loaders/fp8_ue8m0.hpp — the reference stack's DeepGEMM
+  // recipe on this platform), and the prefill chain's routed multiplies run
+  // on the block-scaled tensor cores (models/moe_layer.hpp). Set before the
+  // stream is built; the memory plan and the resident image key follow it.
+  // The decode GEMV reads the re-encoded weights through the same core (the
+  // values shift within the recipe's tolerance). A no-op for a release
+  // whose routed experts are not the plain block-FP8 triples.
+  static void set_prefill_fp8_experts(bool on);
+  static bool prefill_fp8_experts();
   // The chunk-ahead n-gram staging (engine.ngram_prestage, default on;
   // round 19: the next chunk's rows gathered while this one runs, bitwise).
   // Off keeps the one-channel staging. Set before the model is built.

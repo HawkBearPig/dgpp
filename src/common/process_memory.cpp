@@ -56,7 +56,13 @@ std::string memlock_status() {
 
 bool lock_process_memory(std::string* error, size_t* locked_bytes) {
   raise_memlock_soft_limit();
-  if (mlockall(MCL_CURRENT) != 0) {
+  // On fault: a page is locked once it is touched, and a page nothing has
+  // touched is not read in to be locked. The whole of every mapped library
+  // would otherwise sit in RAM (cuBLASLt alone is 600 MiB of file pages).
+  // A kernel without the flag takes the plain form.
+  int rc = mlockall(MCL_CURRENT | MCL_ONFAULT);
+  if (rc != 0 && errno == EINVAL) rc = mlockall(MCL_CURRENT);
+  if (rc != 0) {
     const int err = errno;
     rlimit lim{};
     getrlimit(RLIMIT_MEMLOCK, &lim);

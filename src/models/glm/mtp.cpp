@@ -25,8 +25,9 @@
 
 #include "common/cuda_check.hpp"
 #include "common/log.hpp"
+#include "kernels/device_copy.hpp"
 #include "kernels/glm_norm.hpp"
-#include "kernels/glm_spec.hpp"
+#include "kernels/spec_step.hpp"
 #include "kernels/kernels.hpp"
 #include "models/glm/step_timing.hpp"
 
@@ -138,7 +139,7 @@ void GlmDiagnosticModel::mtp_run_rows(int req, int64_t first_pos, int T,
   moe_->rebind(*b.moe);
   if (decode_row) {
     moe_->enqueue_decode(normed_, ffn_out, T, /*trace=*/nullptr, stream_,
-                         capture_mode ? n_moe_layers_ : -1);
+                         capture_mode ? n_moe_layers_ : -1, d_step_pos_);
   } else {
     moe_->enqueue(normed_, ffn_out, T, stream_);
   }
@@ -308,9 +309,9 @@ void GlmDiagnosticModel::chain_ring_copy(int req, bool restore) {
                    static_cast<size_t>(req) * ring;
   uint16_t* snap = mtp_chain_ring_ + static_cast<size_t>(req) * ring;
   if (restore)
-    glm_device_copy(live, snap, ring * 2, stream_);
+    device_copy(live, snap, ring * 2, stream_);
   else
-    glm_device_copy(snap, live, ring * 2, stream_);
+    device_copy(snap, live, ring * 2, stream_);
 }
 
 bool GlmDiagnosticModel::session_draft_chain_fits(int req, int index) const {
@@ -353,7 +354,7 @@ GlmDiagnosticModel::Outputs GlmDiagnosticModel::session_draft_chain(
   DGPP_CUDA_OK(cudaMemcpyAsync(d_tokens_, h_token_, sizeof(int64_t),
                                cudaMemcpyHostToDevice, stream_));
   // The block's previous output row is the row's hidden, at its position.
-  glm_device_copy(mtp_hidden_cache(req) + static_cast<size_t>(pos) * H,
+  device_copy(mtp_hidden_cache(req) + static_cast<size_t>(pos) * H,
                   mtp_x_ + static_cast<size_t>(mtp_draft_last_row_) * H,
                   static_cast<size_t>(H) * 2, stream_);
   mtp_run_rows(req, pos, /*T=*/1, /*decode_row=*/true, /*capture_mode=*/false);
@@ -382,7 +383,7 @@ void GlmDiagnosticModel::session_graph_capture_draft_chain(
   if (index < 0 || index >= kSpecRows - 1)
     throw std::invalid_argument("session_graph_capture_draft_chain: chain index");
   if (first) chain_ring_copy(req, /*restore=*/false);
-  glm_spec_chain_row(index == 0 ? verify_verdict : nullptr, /*src_row=*/0,
+  spec_chain_row(index == 0 ? verify_verdict : nullptr, /*src_row=*/0,
                      draft_verdict, mtp_x_, cfg_.hidden_size,
                      mtp_hidden_cache(req), d_mtp_pos_ + req, index,
                      static_cast<int64_t>(max_context_), d_step_pos_,
@@ -441,7 +442,7 @@ void GlmDiagnosticModel::session_graph_capture_draft(
   snapshot_draft_ring(req);
   // d_req_ids_/d_req_spans_ still describe T rows of `req` from the verify
   // (same batch shape); the rows' positions and tokens come off the verdict.
-  glm_spec_draft_rows(verify_verdict, T, d_mtp_pos_ + req, d_step_pos_,
+  spec_draft_rows(verify_verdict, T, d_mtp_pos_ + req, d_step_pos_,
                       step_tokens_, d_next_ + req, stream_);
   draft_rows_ = T;
   mtp_run_rows(req, /*first_pos=*/0, T, /*decode_row=*/true,
@@ -463,7 +464,7 @@ void GlmDiagnosticModel::session_graph_capture_draft_batch(
         "session_graph_capture_draft_batch: null verdicts");
   for (int req = 0; req < (graph_batch_map_source_ ? max_requests_ : graph_batch_requests_); ++req)
     snapshot_draft_ring(req);
-  glm_spec_draft_rows_batched(
+  spec_draft_rows_batched(
       verify_verdicts, graph_batch_requests_, graph_rows_per_request_,
       d_mtp_pos_, d_step_pos_, step_tokens_, d_next_, stream_,
       graph_batch_map_source_ ? d_batch_map_ : nullptr);
@@ -476,7 +477,7 @@ void GlmDiagnosticModel::session_graph_capture_draft_batch(
 
 void GlmDiagnosticModel::snapshot_draft_ring(int req) {
   const size_t ring = spec_tail_ring_elems();
-  glm_device_copy(mtp_ring_snapshot_ + static_cast<size_t>(req) * ring,
+  device_copy(mtp_ring_snapshot_ + static_cast<size_t>(req) * ring,
                   static_cast<const uint16_t*>(pool_.tail(main_dsa_layers_)) +
                       static_cast<size_t>(req) * ring,
                   ring * 2, stream_);
@@ -525,7 +526,7 @@ void GlmDiagnosticModel::session_graph_capture_next_tokens(
         "(T = 2)");
   if (draft_verdict == nullptr)
     throw std::invalid_argument("session_graph_capture_next_tokens: null verdict");
-  glm_spec_next_tokens(d_next_ + req, draft_verdict, step_tokens_, stream_);
+  spec_next_tokens(d_next_ + req, draft_verdict, step_tokens_, stream_);
 }
 
 void GlmDiagnosticModel::session_graph_capture_next_tokens(
@@ -545,14 +546,14 @@ void GlmDiagnosticModel::session_graph_capture_next_tokens(
     throw std::logic_error(
         "session_graph_capture_next_tokens: the token feed is [next, one "
         "draft per row after it] (T = 1 + drafts)");
-  GlmSpecDrafts d;
+  SpecDrafts d;
   d.count = static_cast<int>(draft_verdicts.size());
   for (int c = 0; c < d.count; ++c) {
     if (draft_verdicts[static_cast<size_t>(c)] == nullptr)
       throw std::invalid_argument("session_graph_capture_next_tokens: null verdict");
     d.v[c] = draft_verdicts[static_cast<size_t>(c)];
   }
-  glm_spec_next_tokens(d_next_ + req, d, step_tokens_, stream_);
+  spec_next_tokens(d_next_ + req, d, step_tokens_, stream_);
 }
 
 void GlmDiagnosticModel::session_graph_capture_next_tokens_batch(
@@ -576,7 +577,7 @@ void GlmDiagnosticModel::session_graph_capture_next_tokens_batch(
     throw std::logic_error(
         "session_graph_capture_next_tokens_batch: the token feed is [next, "
         "draft_1 .. draft_n] per request (T = 1 + n)");
-  GlmSpecDrafts drafts;
+  SpecDrafts drafts;
   drafts.count = static_cast<int>(draft_verdicts.size());
   for (int c = 0; c < drafts.count; ++c) {
     if (draft_verdicts[static_cast<size_t>(c)] == nullptr)
@@ -587,7 +588,7 @@ void GlmDiagnosticModel::session_graph_capture_next_tokens_batch(
   int64_t* feeds = (graph_feed_rows_ > 0 || graph_batch_map_source_)
                        ? d_tokens_ + static_cast<size_t>(max_decode_rows_)
                        : step_tokens_;
-  glm_spec_next_tokens_batched(d_next_, drafts, graph_batch_requests_, feed_rows, feeds, stream_,
+  spec_next_tokens_batched(d_next_, drafts, graph_batch_requests_, feed_rows, feeds, stream_,
                                graph_batch_map_source_ ? d_batch_map_ : nullptr);
 }
 
@@ -612,7 +613,7 @@ void GlmDiagnosticModel::session_graph_capture_draft_chain_batch(
   // the per-position hidden cache is the slot's window of max_context rows
   // (row pos % max_context = pos), its stride one slot's cache.
   const int H = cfg_.hidden_size;
-  glm_spec_chain_rows_batched(
+  spec_chain_rows_batched(
       verify_verdicts, draft_verdicts, k, graph_rows_per_request_, mtp_x_, H,
       mtp_hidden_, static_cast<int>(max_context_),
       static_cast<size_t>(max_context_) * static_cast<size_t>(H), d_mtp_pos_, index,

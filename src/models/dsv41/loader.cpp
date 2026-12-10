@@ -100,9 +100,9 @@ struct Dsv41LoaderFamily::Builder : WeightBuilder<Dsv41ExpectedTensor> {
       fail("fp8 scale geometry mismatch on " + base);
     return f;
   }
-  GlmQuantMatrix alloc_fp8(int64_t rows, int64_t cols) {
+  QuantMatrix alloc_fp8(int64_t rows, int64_t cols) {
     const int b = kDsv41Fp8Block;
-    GlmQuantMatrix q;
+    QuantMatrix q;
     q.rows = rows;
     q.cols = cols;
     q.scale_block_rows = b;
@@ -120,12 +120,12 @@ struct Dsv41LoaderFamily::Builder : WeightBuilder<Dsv41ExpectedTensor> {
   }
   // Rows [row_start, +rows): row_start on a block boundary (every row's
   // scale row is then its own block row).
-  GlmQuantMatrix load_fp8_rows(const std::string& base, int64_t row_start, int64_t rows) {
+  QuantMatrix load_fp8_rows(const std::string& base, int64_t row_start, int64_t rows) {
     const Fp8Source f = fp8_source(base);
     const int b = kDsv41Fp8Block;
     if (row_start % b != 0) fail("fp8 row slice of '" + base + "' must start on a 32-row block");
     check_range(base, row_start, rows, f.N);
-    GlmQuantMatrix q = alloc_fp8(rows, f.K);
+    QuantMatrix q = alloc_fp8(rows, f.K);
     const int64_t sr = (rows + b - 1) / b;
     if (copy) {
       const TensorInfo& tw = source(f.w->name);
@@ -142,13 +142,13 @@ struct Dsv41LoaderFamily::Builder : WeightBuilder<Dsv41ExpectedTensor> {
     note_read(*f.s, static_cast<size_t>(sr) * f.SC);
     return q;
   }
-  GlmQuantMatrix load_fp8(const std::string& base) {
+  QuantMatrix load_fp8(const std::string& base) {
     const Fp8Source f = fp8_source(base);
     return load_fp8_rows(base, 0, f.N);
   }
   // Column ranges [(start, count)] of every row, packed in order: every
   // range on 32-column blocks (the scale columns follow exactly).
-  GlmQuantMatrix load_fp8_col_ranges(const std::string& base,
+  QuantMatrix load_fp8_col_ranges(const std::string& base,
                                      const std::vector<std::pair<int64_t, int64_t>>& ranges) {
     const Fp8Source f = fp8_source(base);
     const int b = kDsv41Fp8Block;
@@ -159,7 +159,7 @@ struct Dsv41LoaderFamily::Builder : WeightBuilder<Dsv41ExpectedTensor> {
       check_range(base, start, count, f.K);
       cols += count;
     }
-    GlmQuantMatrix q = alloc_fp8(f.N, cols);
+    QuantMatrix q = alloc_fp8(f.N, cols);
     const int64_t sc = cols / b;
     if (copy) {
       const TensorInfo& tw = source(f.w->name);
@@ -192,7 +192,7 @@ struct Dsv41LoaderFamily::Builder : WeightBuilder<Dsv41ExpectedTensor> {
     note_read(*f.s, static_cast<size_t>(f.SR) * static_cast<size_t>(sc));
     return q;
   }
-  GlmQuantMatrix load_fp8_cols(const std::string& base, int64_t col_start, int64_t cols) {
+  QuantMatrix load_fp8_cols(const std::string& base, int64_t col_start, int64_t cols) {
     return load_fp8_col_ranges(base, {{col_start, cols}});
   }
 
@@ -216,8 +216,8 @@ struct Dsv41LoaderFamily::Builder : WeightBuilder<Dsv41ExpectedTensor> {
       fail("MXFP4 scale geometry mismatch on " + base);
     return f;
   }
-  GlmFp4Matrix alloc_mxfp4(int64_t rows, int64_t cols) {
-    GlmFp4Matrix q;
+  Fp4Matrix alloc_mxfp4(int64_t rows, int64_t cols) {
+    Fp4Matrix q;
     q.rows = rows;
     q.cols = cols;
     q.scale_group = kMxfp4Group;
@@ -227,11 +227,11 @@ struct Dsv41LoaderFamily::Builder : WeightBuilder<Dsv41ExpectedTensor> {
         bump.alloc(static_cast<size_t>(rows) * static_cast<size_t>(cols / kMxfp4Group)));
     return q;
   }
-  GlmFp4Matrix load_mxfp4_rows(const std::string& base, int64_t row_start, int64_t rows) {
+  Fp4Matrix load_mxfp4_rows(const std::string& base, int64_t row_start, int64_t rows) {
     const Fp4Source f = fp4_source(base);
     check_range(base, row_start, rows, f.N);
     const size_t pc = static_cast<size_t>(f.K / 2), sc = static_cast<size_t>(f.K / kMxfp4Group);
-    GlmFp4Matrix q = alloc_mxfp4(rows, f.K);
+    Fp4Matrix q = alloc_mxfp4(rows, f.K);
     if (copy) {
       const TensorInfo& tw = source(f.w->name);
       const TensorInfo& ts = source(f.s->name);
@@ -248,7 +248,7 @@ struct Dsv41LoaderFamily::Builder : WeightBuilder<Dsv41ExpectedTensor> {
     note_read(*f.s, static_cast<size_t>(rows) * sc);
     return q;
   }
-  GlmFp4Matrix load_mxfp4_cols(const std::string& base, int64_t col_start, int64_t cols) {
+  Fp4Matrix load_mxfp4_cols(const std::string& base, int64_t col_start, int64_t cols) {
     const Fp4Source f = fp4_source(base);
     fp4_check_cols(cols, who.c_str(), kMxfp4Group);
     if (col_start % kMxfp4Group != 0)
@@ -256,7 +256,7 @@ struct Dsv41LoaderFamily::Builder : WeightBuilder<Dsv41ExpectedTensor> {
     check_range(base, col_start, cols, f.K);
     const size_t pc = static_cast<size_t>(cols / 2), pc_full = static_cast<size_t>(f.K / 2);
     const size_t sc = static_cast<size_t>(cols / kMxfp4Group), sc_full = static_cast<size_t>(f.K / kMxfp4Group);
-    GlmFp4Matrix q = alloc_mxfp4(f.N, cols);
+    Fp4Matrix q = alloc_mxfp4(f.N, cols);
     if (copy) {
       const TensorInfo& tw = source(f.w->name);
       const TensorInfo& ts = source(f.s->name);
@@ -603,7 +603,7 @@ struct Dsv41LoaderFamily::Builder : WeightBuilder<Dsv41ExpectedTensor> {
     m.experts.resize(static_cast<size_t>(E) * 3);
     for (int e = 0; e < E; ++e) {
       const std::string ep = p + "experts." + std::to_string(e) + ".";
-      GlmFp4Matrix* t = m.experts.data() + static_cast<size_t>(e) * 3;
+      Fp4Matrix* t = m.experts.data() + static_cast<size_t>(e) * 3;
       t[0] = load_mxfp4_rows(ep + "w1", I0, I);  // gate
       t[1] = load_mxfp4_rows(ep + "w3", I0, I);  // up
       t[2] = load_mxfp4_cols(ep + "w2", I0, I);  // down

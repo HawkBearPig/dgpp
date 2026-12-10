@@ -32,7 +32,7 @@
 namespace dgpp {
 
 struct Dsv41EngramLayerWeights {
-  GlmQuantMatrix wkv;                   // fp8 [(hc + 1) * hidden, rows_local * head_dim] (this rank's K columns)
+  QuantMatrix wkv;                   // fp8 [(hc + 1) * hidden, rows_local * head_dim] (this rank's K columns)
   Exl3Matrix wkv_x;                     // the EXL3 pack's (the same K columns); set instead of wkv
   const uint16_t* q_weight = nullptr;   // bf16 [hc, hidden]
   const uint16_t* k_weight = nullptr;   // bf16 [hc, hidden]
@@ -90,8 +90,11 @@ class Dsv41EngramLayer {
   // null: the internal kv_partial()).
   // `r0`: the first row (the overlap walk projects a row block at a time:
   // e_ rows [r0, r0 + rows) into kv rows [r0, r0 + rows)).
+  // act_qdq: the release's linear() quantizes wkv's input (the gathered
+  // rows) to fp8 block-32 first (kernels/act_quant.hpp); the rows are
+  // quantize-dequantized in place. Prefill rows under the activation recipe.
   void project(const Dsv41EngramLayerWeights& w, int rows, uint16_t* kv_dst, cudaStream_t stream,
-               bool prefill_tile = false, int r0 = 0);
+               bool prefill_tile = false, int r0 = 0, bool act_qdq = false);
   // The stream update on the (folded) kv: x [rows, hc, hidden] in place.
   void gate(const Dsv41EngramLayerWeights& w, uint16_t* x, const uint16_t* kv, int rows, cudaStream_t stream);
   // A staging that failed on the host surfaces here (and at the next stage()).

@@ -14,6 +14,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 #include "kernels/flag_protocol_types.hpp"
 
@@ -76,7 +77,7 @@ inline uint64_t bus_fold64(const uint64_t* words, size_t word_count) {
   return hash;
 }
 
-// ---- rendezvous exchange frame (little-endian, version 2) --------------------
+// ---- rendezvous exchange frame (little-endian) --------------------
 // Full-mesh bring-up: every rank's frame lists its QP endpoints for every
 // OTHER rank (peer entries ordered by peer rank ascending), so the listener
 // (rank 0) can distribute everyone's frame to everyone — TP=4 needs no
@@ -85,9 +86,9 @@ inline uint64_t bus_fold64(const uint64_t* words, size_t word_count) {
 // before any QP transitions (roster precedent: bare closes hide bugs).
 //
 // header (32 bytes):
-//   u32 magic | u8 version | u8 lane_count | u8 peer_count | u8 reserved |
+//   u32 magic | u8 version | u8 lane_count | u8 peer_count | u8 token_owned_graphs |
 //   i32 rank | u32 lat_slots | u32 lat_slot_bytes | u32 bulk_slots |
-//   u32 bulk_slot_bytes | u32 reserved2
+//   u32 bulk_slot_bytes | u32 bulk_segment_stripes
 // lane entry (48 bytes):
 //   u32 qpn_lat | u32 psn_lat | u32 qpn_bulk | u32 psn_bulk |
 //   u8 gid[16] | u32 rkey | u32 reserved | u64 slab_base
@@ -105,7 +106,8 @@ constexpr uint32_t kBusGoMagic = 0x4f424744;        // 'DGBO' little-endian
 // Version 2 includes a final u32 in collective placement hashes. Reject
 // older peers before they can disagree on the visibility gate. Version 3
 // (2026-10-19) appends the write ring to the slab layout.
-constexpr uint8_t kBusExchangeVersion = 3;
+// Version 5 agrees the bulk segment shape and whether token-owned graph nodes are enabled.
+constexpr uint8_t kBusExchangeVersion = 5;
 constexpr size_t kBusExchangeHeaderBytes = 32;
 constexpr size_t kBusExchangeLaneBytes = 48;
 constexpr size_t kBusMaxLanes = 2;
@@ -139,6 +141,8 @@ struct BusRankExchange {
   uint32_t lat_slot_bytes = 0;
   uint32_t bulk_slots = 0;
   uint32_t bulk_slot_bytes = 0;
+  uint32_t bulk_segment_stripes = 0;
+  bool token_owned_graphs = false;
   BusLaneEndpoint peers[kBusMaxPeers][kBusMaxLanes] = {};
 };
 
@@ -147,6 +151,53 @@ struct BusRankExchange {
 // sits at this index in its table.
 inline size_t bus_peer_index(int my_rank, int peer_rank) {
   return static_cast<size_t>(my_rank > peer_rank ? my_rank - 1 : my_rank);
+}
+
+// True when some rank of `table` reaches its peers through more than one
+// device. That is how nodes cabled to each other without a switch look
+// (BusOptions::peer_devices). An endpoint carries the GID of the device it
+// sits on, and behind a switch a rank's lane has one GID for every peer.
+inline bool bus_world_is_split(const BusRankExchange* table, size_t world) {
+  for (size_t r = 0; r < world; ++r)
+    for (size_t l = 0; l < table[r].lane_count && l < kBusMaxLanes; ++l)
+      for (size_t p = 1; p + 1 < world && p < kBusMaxPeers; ++p)
+        if (std::memcmp(table[r].peers[p][l].gid, table[r].peers[0][l].gid, 16) != 0) return true;
+  return false;
+}
+
+// The most peers that one device of one rank carries, read off the
+// rendezvous table: a rank's endpoints with the same GID sit on the same
+// device. Behind a switch that is every peer. Nodes cabled to each other
+// spread their peers over two ports: an end node of a chain of four still
+// has all three behind one port, and on a ring of four no port has more
+// than two.
+inline size_t bus_busiest_device_peers(const BusRankExchange* table, size_t world) {
+  size_t busiest = 0;
+  for (size_t r = 0; r < world; ++r)
+    for (size_t l = 0; l < table[r].lane_count && l < kBusMaxLanes; ++l)
+      for (size_t p = 0; p + 1 < world && p < kBusMaxPeers; ++p) {
+        size_t same = 0;
+        for (size_t q = 0; q + 1 < world && q < kBusMaxPeers; ++q)
+          if (std::memcmp(table[r].peers[q][l].gid, table[r].peers[p][l].gid, 16) == 0) ++same;
+        if (same > busiest) busiest = same;
+      }
+  return busiest;
+}
+
+// The bulk pace derived from a port rate, in Gb/s a queue pair: all of a
+// port's inbound queue pairs at the cap stay under 85 % of its rate. Behind
+// a switch a port takes (world - 1) x lanes of them, and `split_peers` is 0.
+// In a split world (bus_world_is_split) a node sends from both of its ports
+// at once and only a card's forwarding queues stand between the senders and
+// one PCIe function, which carries one of the port's kBusMaxLanes shares.
+// The queue pairs of the busiest device divide that share, so `split_peers`
+// is bus_busiest_device_peers: three on a chain of four, which gives the
+// pace of two lanes behind a switch, and two on a ring of four. A device
+// with a single peer paces as one of two, the highest rate that has run.
+inline double bus_derived_bulk_pace_gbps(double port_gbps, int world, size_t lanes, size_t split_peers) {
+  const size_t inbound = split_peers > 0 ? kBusMaxLanes * (split_peers > 2 ? split_peers : 2)
+                                         : static_cast<size_t>(world - 1) * lanes;
+  return port_gbps / static_cast<double>(inbound) * 0.85;
 }
 
 size_t bus_rank_exchange_encode(const BusRankExchange& in, uint8_t* out,
@@ -170,6 +221,9 @@ bool bus_rank_exchange_decode(const uint8_t* in, size_t len,
 //   [ control cell ]                          <- orderly kernel stop
 //   [ write ring: kBusWriteRing rows ]        <- the peer's collective rows
 //                                                land here by RDMA WRITE
+//   [ write flags: kBusWriteRing rows ]       <- the peer's arrival flags for
+//                                                each row's parts (the flag
+//                                                transport)
 //
 // The write ring (2026-10-19, the one-sided latency transport): the
 // decode step's collectives no longer travel as SEND pairs claimed through
@@ -207,6 +261,7 @@ struct BusSlabLayout {
   size_t control_off = 0;
   size_t write_ring_off = 0;   // kBusWriteRing rows of write_row_bytes
   size_t write_row_bytes = 0;  // bus_write_row_bytes(lat_slot_bytes)
+  size_t write_flag_off = 0;   // kBusWriteRing rows of kBusFlagMaxParts flag cells, kBusWriteFlagStride apart
 
   size_t pool_slots(BusPool pool) const {
     return pool == BusPool::kLatency ? lat_slots : bulk_slots;
@@ -224,6 +279,7 @@ struct BusSlabLayout {
   uint8_t* credit_staging(uint8_t* base, BusPool pool, uint32_t slot) const;
   StartSlot* control_cell(uint8_t* base) const;
   uint8_t* write_row(uint8_t* base, uint32_t row) const;
+  uint8_t* write_flag(uint8_t* base, uint32_t row, uint32_t part) const;
 
   // Remote completion-cell address for pool/slot, given the peer's slab base
   // (both sides use the same layout, so the peer computes ours identically).
@@ -231,6 +287,8 @@ struct BusSlabLayout {
                                   uint32_t slot) const;
   // The peer's write-ring row our collective WRITE for `row` targets.
   uint64_t write_row_remote_addr(uint64_t peer_slab_base, uint32_t row) const;
+  // The peer's flag cell for part `part` of `row` (the flag transport).
+  uint64_t write_flag_remote_addr(uint64_t peer_slab_base, uint32_t row, uint32_t part) const;
 };
 
 // The write ring's geometry (see the slab layout above).
@@ -246,6 +304,31 @@ inline uint32_t bus_write_chunks(size_t bf16_elems) {
 inline size_t bus_write_row_bytes(size_t payload_bytes) {
   return static_cast<size_t>(bus_write_chunks(payload_bytes / 2)) * kBusWriteChunkBytes;
 }
+
+// Contiguous token owners. Edge chunks may be delivered to two owners so both
+// can prove the whole 512-byte payload. Only the owner's BF16 elements are used.
+struct BusTokenPartition {
+  uint32_t width = 0;  // BF16 elements per token, zero for a replicated fold
+  bool gather = false;
+  DGPP_BUS_HD uint32_t rank_elems(uint32_t elems, uint32_t world) const {
+    return ((elems / width + world - 1) / world) * width;
+  }
+  DGPP_BUS_HD void clip(uint32_t elems, int world, int rank, uint32_t& begin, uint32_t& end) const {
+    if (!width) return;
+    if (!elems) { end = begin; return; }
+    const uint32_t stride = rank_elems(elems, world);
+    if (static_cast<uint32_t>(rank) > (elems - 1) / stride) {
+      end = begin;
+      return;
+    }
+    const uint32_t first = static_cast<uint32_t>(rank) * stride;
+    const uint32_t last = elems - first < stride ? elems : first + stride;
+    const uint32_t lo = first / kBusWriteChunkElems;
+    const uint32_t hi = 1 + (last - 1) / kBusWriteChunkElems;
+    if (lo > begin) begin = lo;
+    if (hi < end) end = hi;
+  }
+};
 // Lane striping (2026-10-19): with two lanes (the Spark's two PCIe
 // functions of one port) a row's chunks split into contiguous runs, run
 // l written through lane l's queue pair into the peer's lane-l slab ring
@@ -268,6 +351,42 @@ DGPP_BUS_HD inline uint32_t bus_write_blocks(uint32_t chunks) {
   uint32_t blocks = (chunks + kBusWriteWarpsPerBlock - 1) / kBusWriteWarpsPerBlock;
   if (blocks == 0) blocks = 1;
   return blocks > kBusWriteMaxBlocks ? kBusWriteMaxBlocks : blocks;
+}
+// The flag transport's grid and arrival flags (collective_bus.hpp,
+// BusLatencyTransport::kFlag). The grid is sixteen warps a block and one
+// block for each 16 KiB of payload, rounded up to a power of two, at most
+// eight (sixteen blocks of eight warps landed a 147 KiB row 7 us later:
+// every block has its own polling threads).
+//
+// A lane's run of a row travels in PARTS, each a WRITE with its own flag
+// behind it on the same queue pair, so the receiver reads, proves and folds
+// a part while the next ones are still on the wire. Each lane slab carries
+// kBusFlagMaxParts flag cells a ring row; the sender writes the generation
+// into part s's cell and one thread a (peer, lane) of each block waits on it.
+constexpr uint32_t kBusFlagWarpsPerBlock = 16;
+constexpr uint32_t kBusFlagMaxBlocks = 8;
+constexpr uint32_t kBusFlagBlockElems = 8192;
+constexpr uint32_t kBusFlagMaxParts = 4;
+constexpr uint32_t kBusFlagPartChunks = 32;    // the shortest part worth its own flag (16 KiB)
+constexpr uint32_t kBusWriteFlagStride = 128;  // bytes between flag cells
+constexpr uint32_t kBusWriteFlagBytes = 16;    // {generation, ~generation, 0, 0}
+DGPP_BUS_HD inline uint32_t bus_flag_blocks(uint32_t elems) {
+  const uint32_t need = (elems + kBusFlagBlockElems - 1) / kBusFlagBlockElems;
+  uint32_t blocks = 1;
+  while (blocks < need && blocks < kBusFlagMaxBlocks) blocks <<= 1;
+  return blocks;
+}
+// The parts of a lane's run of `run_chunks` chunks, and each part's length
+// (the last may be shorter): part s is chunks [begin + s * len, begin + (s + 1) * len)
+// of the run, and chunk c of the run is in part (c - begin) / len.
+DGPP_BUS_HD inline uint32_t bus_flag_parts(uint32_t run_chunks) {
+  const uint32_t parts = run_chunks / kBusFlagPartChunks;
+  return parts == 0 ? 1 : parts > kBusFlagMaxParts ? kBusFlagMaxParts : parts;
+}
+DGPP_BUS_HD inline uint32_t bus_flag_part_chunks(uint32_t run_chunks) {
+  const uint32_t parts = bus_flag_parts(run_chunks);
+  const uint32_t len = (run_chunks + parts - 1) / parts;
+  return len == 0 ? 1 : len;
 }
 DGPP_BUS_HD inline int bus_write_lane_of(uint32_t chunks, int lanes, uint32_t chunk) {
   const uint32_t per = (chunks + static_cast<uint32_t>(lanes) - 1) / static_cast<uint32_t>(lanes);

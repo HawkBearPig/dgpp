@@ -38,6 +38,9 @@ struct BusRecvView {
   // kBusWriteRing rows of write_row_bytes.
   const uint8_t* write_ring = nullptr;
   uint32_t write_row_bytes = 0;
+  // This peer's arrival flags (the flag transport): kBusFlagMaxParts cells
+  // a ring row, kBusWriteFlagStride apart.
+  const uint32_t* write_flags = nullptr;
 };
 
 // Shared-memory cell budget for the consumer's per-slot last-seen table.
@@ -258,6 +261,17 @@ struct BusAllReduceGraphView {
   int send_peers = 0;
   uint32_t stage_ring = 0;      // rows per peer (kBusMaxGraphStageRing)
   uint32_t stage_row_bytes = 0; // == lat_slot_bytes
+  // The collective releases its dependents once it is running
+  // (kernels/pdl.cuh): the kernel behind it parks beside the round trip
+  // with whatever it loaded before its wait.
+  int release_dependents = 0;
+};
+
+// Only the token-owned flag kernel receives these fields. Replicated
+// replays use the original view size and kernel parameter offsets.
+struct BusTokenGraphView : BusAllReduceGraphView {
+  BusTokenPartition partition;
+  uint32_t (*part_ready)[kBusFlagMaxParts] = nullptr;
 };
 
 // Records one collective node onto `stream` (the caller's capturing
@@ -319,6 +333,35 @@ cudaError_t launch_bus_allreduce_write(const BusAllReduceGraphView& v,
                                        uint64_t deadline_cycles,
                                        cudaStream_t stream);
 
+// ---- the flag transport (2026-12-03) ----------------------------------------
+//
+// The write transport's row, staging, proof and records under the wait of
+// TensorFold's RoCE gather (github.com/ashhart/TensorFold, after b12x's
+// exchange, Apache-2.0). A grid of bus_flag_blocks(elems) blocks of sixteen
+// warps stages the row; the engine posts each lane's run in parts, each
+// with a 16-byte arrival flag chained behind it on the same queue pair
+// (RcLane::post_write_flagged); one thread a (peer, lane) of each block
+// spins on the part's flag while the rest of the block stands at the
+// barrier, so nothing reads a part while the NIC is filling it; then the
+// warps read that part's chunks once, prove each by its trailer and fold in
+// rank order while the next part is on the wire. The flag is a hint, not
+// the proof: a chunk that fails its trailer is read again. Results are
+// bitwise the write transport's.
+cudaError_t launch_bus_allreduce_flag(const BusAllReduceGraphView& v,
+                                      int my_rank, const __nv_bfloat16* src,
+                                      __nv_bfloat16* dst, uint32_t elems,
+                                      BusAllReduceCtl* cell,
+                                      BusWriteBlockRecord* recs,
+                                      uint64_t deadline_cycles,
+                                      cudaStream_t stream);
+cudaError_t launch_bus_allreduce_flag(const BusTokenGraphView& v,
+                                      int my_rank, const __nv_bfloat16* src,
+                                      __nv_bfloat16* dst, uint32_t elems,
+                                      BusAllReduceCtl* cell,
+                                      BusWriteBlockRecord* recs,
+                                      uint64_t deadline_cycles,
+                                      cudaStream_t stream);
+
 // The host mirror of a chunk's trailer hash: over the 31 data lanes' 496
 // bytes (as laid out in the row) and the (generation, chunk) pair — the
 // tests pin the row format with it.
@@ -330,9 +373,9 @@ uint64_t bus_write_chunk_hash(uint32_t gen, uint32_t chunk, const void* lanes496
 // the bulk pool (one-shot's (W-1)x replication is wire-optimal only at
 // W=2; RS+AG pays 2(W-1)/W). The buffer is striped on the bulk-slot grid
 // (stripe = one bulk slot); shards are contiguous stripe ranges per rank
-// (ceil split); the machine processes SEGMENTS of at most
-// bulk_slots x lanes stripes so one kernel launch and one flight step
-// cover a bounded staging/posting/claiming wave within the pool depths.
+// within each segment. One cooperative launch covers each phase. The owner
+// shares bound per-peer staging and the credits needed on each lane. A
+// four-rank paired launch holds 32 stripes per owner across two lanes.
 //
 // Both phases share one sub-range table — each rank's owned stripes of
 // the current segment: RS stages every peer's sub-range TO that peer
@@ -389,13 +432,13 @@ uint64_t bus_write_chunk_hash(uint32_t gen, uint32_t chunk, const void* lanes496
 // (`staged_hashes`, pinned, after the staged counters) before releasing
 // the counters; the engine posts from it instead of hashing 256 KB per
 // stripe on the collective thread.
-constexpr int kBusMaxBulkSegStripes = 64;   // >= bulk_slots * kBusMaxLanes
+constexpr int kBusMaxBulkSegStripes = 64;   // per-peer stripe tables and masks
 constexpr int kBusMaxPeersSized = 8;        // >= kBusMaxPeers
 // Flat bulk receive cells the collective kernel can track (the claimed
 // bitmap behind the deferred-ack flush): peers x lanes x bulk_slots must
 // fit, or claimed cells stop acking (their credits never return) — the
 // bus validates this at start, config-error class.
-constexpr int kBusMaxBulkCells = 96;
+constexpr int kBusMaxBulkCells = 192;  // three peers x two lanes x 32 slots
 
 // The bulk kernel's grid-shared records (device memory, one per bus; the
 // kernel resets what it uses at entry). Block 0 writes the claim records
@@ -403,7 +446,12 @@ constexpr int kBusMaxBulkCells = 96;
 // for the consume pass, and the pass's per-(peer, stripe) hash
 // accumulators fold in through atomic XOR. Stripe indices are sub-range
 // local: RS records index my sub-range, AG records the peer's.
-constexpr int kBusBulkBlocks = 16;  // the bulk kernel's cooperative grid
+// The bulk kernel's cooperative grid. Its staging and its fold are memory
+// copies through pinned memory, and they run about a quarter faster on 32
+// blocks than on 16 (a 64-stripe segment of the Ergo prefill: 121 and 90 us
+// against 153 and 128). 48 blocks gain little more and leave no processor
+// for a kernel beside it.
+constexpr int kBusBulkBlocks = 32;
 struct BusBulkScratch {
   // Staging: each block's partial of every outbound stripe's fold (the
   // door's hash, computed where the bytes are read; block 0 reduces the
@@ -419,6 +467,24 @@ struct BusBulkScratch {
   uint64_t pending_ag[kBusMaxPeersSized]; // AG: per peer
   int failed;
   int total_arrived;
+  // A segment's phases, summed over the bus's life (block 0 writes them,
+  // the bus logs their averages when it stops): staging the outbound
+  // stripes, the claim loop (the peers' stripes arriving), the consume
+  // rounds (fold or landing, and the proof), the acks and the done stamp.
+  // Incremental consume: the whole stripes block 0 has published for the
+  // worker blocks to fold while later stripes are on the wire (RS: stripe
+  // k. AG: peer << 8 | k), how many, and the end of the claims. Zero between
+  // segments: a kernel clears them as it exits.
+  uint32_t inc_item[2 * kBusMaxBulkSegStripes];  // the combined AG arrivals of a paired segment
+  uint32_t inc_n;
+  uint32_t inc_stop;
+  uint64_t prof_ns[4];
+  uint64_t prof_segments;
+  uint64_t prof_first_ns;   // staged to the first claimed stripe
+  uint64_t prof_rounds;     // claim rounds
+  uint64_t prof_t_first;    // this segment's first claim (scratch)
+  // Device-local generations shared by the flag receiver blocks, one row per in-flight slot.
+  uint32_t part_ready[kBusWriteRing][kBusFlagMaxParts];
 };
 
 // Per-segment launch plan; `send_payload[p]` in the view is peer p's
@@ -436,6 +502,18 @@ struct BusBulkSegPlan {
 
 // phase 0 = reduce-scatter (fold my sub-range from all peers' arrivals),
 // phase 1 = allgather (copy each peer's sub-range arrivals into dst).
+// `own` (a reduce-scatter in place, src == dst): device room for this rank's
+// stripes of a segment, stripe k at own + k * stripe_elems. The kernel folds
+// from that copy, so a stripe it has to fold again still has this rank's
+// term. Null: the fold reads the term from src, which a caller that passes
+// the same buffer as dst has by then overwritten.
+// `buses_on_device`: the buses that share this device (a loopback world's
+// ranks). The grid is then at most processors / buses, so the ranks that
+// wait in a fold cannot hold a block on every processor: a processor with a
+// block resident takes no block that needs a larger shared-memory
+// configuration, and the rank the others wait for may have such a kernel
+// to run (the grouped expert product on a GB10: 102 KB against the fold's
+// 32 KB, three grids of 16 on 48 processors).
 cudaError_t launch_bus_bulk_collective(const BusAllReduceView& v, int my_rank,
                                        int phase, const __nv_bfloat16* src,
                                        __nv_bfloat16* dst,
@@ -445,7 +523,8 @@ cudaError_t launch_bus_bulk_collective(const BusAllReduceView& v, int my_rank,
                                        uint32_t ctl_seq, BusAllReduceCtl* ctl,
                                        uint64_t deadline_cycles,
                                        BusBulkScratch* scratch,
-                                       cudaStream_t stream);
+                                       cudaStream_t stream, int buses_on_device = 1,
+                                       uint16_t* own = nullptr);
 
 // Host-side bf16 helpers matching the device intrinsics' round-to-nearest-
 // even. Consumers of the bus (tests, checks, the forward oracle) verify

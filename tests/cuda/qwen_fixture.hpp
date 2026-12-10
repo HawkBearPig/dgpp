@@ -204,6 +204,36 @@ inline QwenTextConfig tiny_qad_config() {
   return QwenTextConfig::parse(t.root, &q.root);
 }
 
+// Qwen4-35B-A3B's tiny twin (qwen4_moe_text, the Qwen4MoeForConditionalGeneration
+// wrapper): the same text stack with the F32 `weight_scale_inv` expert scales
+// (config.cpp's experts_fp8_f32_scales follows the model_type; the fixture's
+// is_scale_inv draw widens to F32 through tensor_bytes' dtype branch). The
+// routed experts' intermediate is 128 so the sliced-axis scale grid stays the
+// 128x128 the UE8M0 re-encode (engine.prefill_fp8_experts) requires.
+inline const char* tiny_qwen4_moe_text_json() {
+  static const std::string s = [] {
+    std::string t = tiny_text_json();
+    for (const char* key : {"\"moe_intermediate_size\": 64", "\"shared_expert_intermediate_size\": 64"}) {
+      const std::string from = key;
+      const size_t at = t.find(from);
+      if (at == std::string::npos) throw std::runtime_error("fixture: intermediate size anchor");
+      t.replace(at, from.size(), from.substr(0, from.size() - 2) + "128");
+    }
+    const std::string mt = "\"model_type\": \"qwen4_exp_text\"";
+    const size_t at = t.find(mt);
+    if (at == std::string::npos) throw std::runtime_error("fixture: model_type anchor");
+    t.replace(at, mt.size(), "\"model_type\": \"qwen4_moe_text\"");
+    return t;
+  }();
+  return s.c_str();
+}
+
+inline QwenTextConfig tiny_qwen4_moe_config() {
+  const auto t = dgpp::minijson::parse(tiny_qwen4_moe_text_json());
+  const auto q = dgpp::minijson::parse(tiny_quant_json());
+  return QwenTextConfig::parse(t.root, &q.root);
+}
+
 inline bool has(const std::string& name, const char* needle) {
   return name.find(needle) != std::string::npos;
 }
@@ -324,6 +354,7 @@ inline void write_fixture_for(const QwenTextConfig& cfg, const std::string& dir)
   else if (cfg.experts_nvfp4_csf) write_fixture(cfg, dir, tiny_qad_text_json(), tiny_fp4local_quant_json(), {});
   else if (cfg.dense_mxfp8_shipped) write_fixture(cfg, dir, tiny_qad_text_json(), tiny_qad_quant_json(), {});
   else if (cfg.experts_nvfp4) write_fixture(cfg, dir, tiny_text_json(), tiny_nvfp4_quant_json(), {});
+  else if (cfg.experts_fp8_f32_scales) write_fixture(cfg, dir, tiny_qwen4_moe_text_json(), tiny_quant_json(), {});
   else write_fixture(cfg, dir, tiny_text_json(), tiny_quant_json(), {});
 }
 
@@ -342,6 +373,8 @@ inline QwenTextConfig test_config() {
   if (q != nullptr && q[0] == '1') return tiny_qad_config();
   const char* n = std::getenv("DGPP_TEST_QWEN_NVFP4");
   if (n != nullptr && n[0] == '1') return tiny_nvfp4_config();
+  const char* m = std::getenv("DGPP_TEST_QWEN_QWEN4MOE");
+  if (m != nullptr && m[0] == '1') return tiny_qwen4_moe_config();
   return tiny_config();
 }
 
@@ -357,9 +390,12 @@ inline void write_fixture(const QwenTextConfig& cfg, const std::string& dir,
     const fs::path p = root / "config.json";
     std::FILE* f = std::fopen(p.c_str(), "wb");
     if (!f) throw std::runtime_error("cannot write config.json");
-    const std::string json = std::string("{\"architectures\":[\"Qwen4ExpForConditionalGeneration\"],"
-                                         "\"model_type\":\"qwen4_exp\",\"text_config\":") +
-                             text_json + ",\"quantization_config\":" + quant_json + "}";
+    const std::string json = std::string("{\"architectures\":[\"") +
+                             (cfg.experts_fp8_f32_scales ? "Qwen4MoeForConditionalGeneration"
+                                                         : "Qwen4ExpForConditionalGeneration") +
+                             "\"],\"model_type\":\"" +
+                             (cfg.experts_fp8_f32_scales ? "qwen4_moe" : "qwen4_exp") +
+                             "\",\"text_config\":" + text_json + ",\"quantization_config\":" + quant_json + "}";
     std::fwrite(json.data(), 1, json.size(), f);
     std::fclose(f);
   }

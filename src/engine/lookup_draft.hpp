@@ -41,8 +41,11 @@ struct LookupDraft {
 // a repeating period proposes from its own period. O(n * max_suffix) worst
 // case with an early-out on first mismatch — fine for C1-C8 host-side use at
 // moderate contexts; a 256K-context production path wants an index, not this.
+// last_end (>= 0): only occurrences that end at or before this history
+//   index count. A block drafter's lookup takes the text its draft cannot
+//   read, so it passes the last index out of the draft's reach. -1: any.
 inline LookupDraft lookup_propose(const int64_t* history, int64_t n, int max_drafts, int nmin = 6,
-                                  int max_suffix = 64, int nstrong = 8) {
+                                  int max_suffix = 64, int nstrong = 8, int64_t last_end = -1) {
   LookupDraft out;
   if (history == nullptr || n < 2 || max_drafts <= 0 || nmin <= 0) return out;
   if (max_suffix > n - 1) max_suffix = static_cast<int>(n - 1);
@@ -51,7 +54,7 @@ inline LookupDraft lookup_propose(const int64_t* history, int64_t n, int max_dra
   int64_t best_end = -1;
   // Most-recent-first: strictly-greater comparison keeps the first (most
   // recent) end on ties.
-  for (int64_t e = n - 2; e >= 0; --e) {
+  for (int64_t e = last_end >= 0 && last_end < n - 2 ? last_end : n - 2; e >= 0; --e) {
     if (history[e] != last) continue;
     // Max length this end could reach: bounded by history start, the suffix
     // cap, and the suffix itself (the occurrence must end before the current

@@ -57,6 +57,62 @@ struct BusBoundaryReducer final : BoundaryReducer {
   BusBoundaryReducer(const BusBoundaryReducer&) = delete;
   BusBoundaryReducer& operator=(const BusBoundaryReducer&) = delete;
 
+  // The model's stream. With one bound, a boundary of up to two latency
+  // slots folds on it as stream collectives, on the bus's latency
+  // transport, and reduce() returns when they are done: the reducer stays
+  // host-driven and the model still drains its stream before each fold.
+  // Without one the eager one-shot carries those boundaries: a whole row a
+  // peer on one lane, hashed on the host, about five times slower at a
+  // megabyte.
+  void bind_stream(void* stream) override { stream_ = static_cast<cudaStream_t>(stream); }
+
+  // The units a stripe holds: as many as fit a bulk slot, as long as the
+  // stripe meets the bus's bounds. 0: the shape has no reduce-scatter form.
+  size_t units_per_stripe(size_t unit_elems) const {
+    const size_t unit_bytes = unit_elems * 2;
+    if (unit_bytes == 0 || unit_bytes % 64 != 0) return 0;
+    const size_t fit = bus_.slot_bytes(net::BusMessageClass::kBulk) / unit_bytes;
+    return fit * unit_bytes < net::kBusMinStripeBytes ? 0 : fit;
+  }
+  bool reduce_scatter(uint16_t* partial, int units, size_t unit_elems) override {
+    const size_t per = units_per_stripe(unit_elems);
+    const size_t total = static_cast<size_t>(units) * unit_elems;
+    // The bulk class only, as reduce() picks it.
+    if (per == 0 || staged_ != nullptr || total <= 2 * max_elems_) return false;
+    std::string err;
+    const uint64_t id = bus_.reduce_scatter_bulk(partial, partial, total, per * unit_elems, &err);
+    if (id == 0) throw std::runtime_error("boundary reduce-scatter: rejected: " + err);
+    wait_collective(id, "boundary reduce-scatter");
+    return true;
+  }
+  bool owns_unit(int unit, int units, size_t unit_elems) const override {
+    const size_t per = units_per_stripe(unit_elems);
+    if (per == 0) return true;
+    const size_t stripes = (static_cast<size_t>(units) + per - 1) / per;
+    return bus_.bulk_stripe_owner(static_cast<size_t>(unit) / per, stripes) == bus_.my_rank();
+  }
+
+  // The bulk class's gather: the bus deals a segment's stripes among the
+  // ranks, as many units a stripe as fit a bulk slot.
+  bool gather_dealt(int units, size_t unit_elems) const override {
+    return units_per_stripe(unit_elems) != 0 && static_cast<size_t>(units) * unit_elems > 2 * max_elems_;
+  }
+  int gather_owner(int unit, int units, size_t unit_elems, int world) const override {
+    if (!gather_dealt(units, unit_elems)) return BoundaryReducer::gather_owner(unit, units, unit_elems, world);
+    const size_t per = units_per_stripe(unit_elems);
+    const size_t stripes = (static_cast<size_t>(units) + per - 1) / per;
+    return bus_.bulk_stripe_owner(static_cast<size_t>(unit) / per, stripes);
+  }
+  bool all_gather(uint16_t* buf, int units, size_t unit_elems) override {
+    if (!gather_dealt(units, unit_elems) || staged_ != nullptr) return false;
+    const size_t per = units_per_stripe(unit_elems);
+    std::string err;
+    const uint64_t id = bus_.all_gather_bulk(buf, static_cast<size_t>(units) * unit_elems, per * unit_elems, &err);
+    if (id == 0) throw std::runtime_error("boundary all-gather: rejected: " + err);
+    wait_collective(id, "boundary all-gather");
+    return true;
+  }
+
   // The Q0 probe: one eager collective over a device scratch buffer, after
   // the fold (no handout may be held). Clamped to one latency slot.
   void probe(int rows, int cols) override {
@@ -78,6 +134,7 @@ struct BusBoundaryReducer final : BoundaryReducer {
     if (hidden <= 0 || rows <= 0 || hidden % 2 != 0 ||
         static_cast<size_t>(rows) * static_cast<size_t>(hidden) > max_elems_)
       return nullptr;  // prefill-shaped boundary: device path
+    if (stream_ != nullptr) return nullptr;  // the stream collective reads the model's own buffer
     std::string err;
     void* p = bus_.stage_next(&err);
     if (p == nullptr)
@@ -157,6 +214,20 @@ struct BusBoundaryReducer final : BoundaryReducer {
     // Floor: rows folded per collective (hidden itself when hidden fills
     // the slot — the decode shape, one collective per boundary).
     const int rows_per = static_cast<int>(max_elems_ / hidden);
+    if (stream_ != nullptr) {
+      for (int row0 = 0; row0 < rows; row0 += rows_per) {
+        const int n = std::min(rows_per, rows - row0);
+        std::string err;
+        if (bus_.allreduce_stream(stream_, partial + static_cast<size_t>(row0) * hidden,
+                                  partial + static_cast<size_t>(row0) * hidden, static_cast<size_t>(n) * hidden,
+                                  &err) == 0)
+          throw std::runtime_error("boundary reduce: stream collective rejected: " + err);
+      }
+      std::string err;
+      if (!bus_.allreduce_settle(timeout_ms_, &err)) throw std::runtime_error("boundary reduce (stream): " + err);
+      DGPP_CUDA_OK(cudaStreamSynchronize(stream_));
+      return;
+    }
     for (int row0 = 0; row0 < rows; row0 += rows_per) {
       const int n = std::min(rows_per, rows - row0);
       const size_t elems = static_cast<size_t>(n) * hidden;
@@ -187,6 +258,7 @@ struct BusBoundaryReducer final : BoundaryReducer {
   net::CollectiveBus& bus_;
   int timeout_ms_ = 60000;
   size_t max_elems_ = 0;        // one latency slot, in bf16
+  cudaStream_t stream_ = nullptr;  // the model's stream, when it bound one
   uint16_t* staged_ = nullptr;  // held pre-stage handout, if any
   uint64_t async_id_ = 0;       // the outstanding asynchronous fold, if any
   uint16_t* probe_buf_ = nullptr;  // the Q0 probe's device scratch (lazy)
@@ -425,6 +497,39 @@ struct GraphRecordReducer final : BoundaryReducer {
     if (!bus_.allreduce_record(stream_, partial, partial, elems, &err))
       throw std::runtime_error("graph record reducer: allreduce_record "
                                "rejected: " + err);
+  }
+
+  bool can_partition_tokens(int extra_graph_nodes) const override {
+    return bus_.supports_token_partition(extra_graph_nodes);
+  }
+
+  bool token_partition(uint16_t* buffer, int rows, int width, bool gather) override {
+    if (!bus_.supports_token_partition() || rows <= 0 || width <= 0 || width % 8 ||
+        static_cast<size_t>(rows) * width > max_elems_) return false;
+    std::string error;
+    if (!bus_.allreduce_record(stream_, buffer, buffer, static_cast<size_t>(rows) * width, &error, false,
+                               {static_cast<uint32_t>(width), gather}))
+      throw std::runtime_error("recording partitioned token rows: " + error);
+    return true;
+  }
+
+  // The rider sits in the stable buffer behind the staged partial, inside
+  // the same latency slot, and the recorded node folds both.
+  uint16_t* rider(const uint16_t* partial, int rows, int hidden, size_t elems) override {
+    if (partial != stable_ || hidden <= 0 || rows <= 0 || elems == 0) return nullptr;
+    const size_t body = static_cast<size_t>(rows) * static_cast<size_t>(hidden);
+    if (body > max_elems_ || elems > max_elems_ - body) return nullptr;
+    return stable_ + body;
+  }
+  void reduce_with_rider(uint16_t* partial, int rows, int hidden, size_t rider_elems) override {
+    if (rider(partial, rows, hidden, rider_elems) == nullptr || hidden % 2 != 0)
+      throw std::invalid_argument("graph record reducer: the rider does not fit behind the staged partial");
+    std::string err;
+    const size_t elems = static_cast<size_t>(rows) * static_cast<size_t>(hidden) + rider_elems;
+    // The kernel recorded behind a rider's collective reads its own weights
+    // before its wait: the node releases it to run beside the round trip.
+    if (!bus_.allreduce_record(stream_, partial, partial, elems, &err, /*release_dependents=*/true))
+      throw std::runtime_error("graph record reducer: allreduce_record rejected: " + err);
   }
 
  private:
@@ -941,6 +1046,7 @@ inline SamplingFold bus_sampling_fold(
   for (int i = 0; i < candidate_k; ++i) {
     uint16_t* encoded = mine + static_cast<size_t>(i) * kPickSlotsPerRank;
     if (i >= static_cast<int>(local.size())) {
+      pick_encode_digits(encoded, kSampleEmptyLogitBits, kPickLogitDigits);
       pick_encode_digits(encoded + kPickLogitDigits, kSampleEmptyId,
                          kPickIdDigits);
       continue;
@@ -985,9 +1091,10 @@ inline SamplingFold bus_sampling_fold(
       sample::Candidate candidate;
       const uint32_t id = static_cast<uint32_t>(
           pick_decode_digits(encoded + kPickLogitDigits, kPickIdDigits));
-      if (id >= static_cast<uint32_t>(vocab_size)) break;  // the empty tail
       const uint32_t logit_bits = static_cast<uint32_t>(
           pick_decode_digits(encoded, kPickLogitDigits));
+      // The empty tail: its logit is -inf, which no listed candidate has.
+      if (id >= static_cast<uint32_t>(vocab_size) || logit_bits == kSampleEmptyLogitBits) break;
       std::memcpy(&candidate.logit, &logit_bits, sizeof(candidate.logit));
       candidate.id = static_cast<int32_t>(id);
       candidates.push_back(candidate);
@@ -1241,6 +1348,10 @@ class DevicePicker {
     int rows_per_request = 0;
     const int64_t* positions = nullptr;
     int position_stride = 0;
+    // A ragged verify batch: the device spans, request q's rows at
+    // [spans[2 q], + spans[2 q + 1]). rows_per_request is then the most rows
+    // a request may hold and positions is indexed by row.
+    const int32_t* spans = nullptr;
     const PickVerdict* row_select = nullptr;
     int source_row_stride = 0;
     // The SAMPLING pick (a picker built with sampling_candidates > 0): the
@@ -1305,7 +1416,7 @@ class DevicePicker {
     device_pick_verdict_batched(
         table_, in.rows, world_, rank_, in.fed, in.positions, in.requests,
         rows_per_request(in), position_stride(in), verdict_slot(in.slot),
-        device_verdict_slot(in.slot), carry_, stream);
+        device_verdict_slot(in.slot), carry_, stream, in.spans);
   }
 
   // EAGER: the same three with the eager collective between (the draft
@@ -1340,7 +1451,7 @@ class DevicePicker {
       device_pick_verdict_batched(
           table_, in.rows, world_, rank_, in.fed, in.positions, in.requests,
           rows_per_request(in), position_stride(in), verdict_slot(in.slot),
-          device_verdict_slot(in.slot), carry_, stream);
+          device_verdict_slot(in.slot), carry_, stream, in.spans);
     DGPP_CUDA_OK(cudaStreamSynchronize(stream));
     return verdict(in.slot);
   }
@@ -1438,9 +1549,10 @@ class DevicePicker {
       throw std::invalid_argument("device pick: vocab slice");
     if (in.requests < 1 || in.requests > kPickMaxRequests ||
         rows_per_request(in) < 1 ||
-        in.requests * rows_per_request(in) != in.rows)
+        (in.spans == nullptr ? in.requests * rows_per_request(in) != in.rows
+                             : in.rows < in.requests || in.rows > in.requests * rows_per_request(in)))
       throw std::invalid_argument("device pick: request shape");
-    if (in.positions != nullptr &&
+    if (in.spans == nullptr && in.positions != nullptr &&
         position_stride(in) < rows_per_request(in))
       throw std::invalid_argument("device pick: position stride");
     if (in.row_select != nullptr &&
@@ -1480,7 +1592,7 @@ class DevicePicker {
                         in.fed, in.positions, position_stride(in), in.counts, in.bias, in.masks,
                         in.mask_stride, carry_, table_, locals_ + in.slot * kPickMaxRows,
                         sample_scratch_, stream, in.row_select,
-                        in.row_select != nullptr ? source_stride(in) : 0, in.request_map);
+                        in.row_select != nullptr ? source_stride(in) : 0, in.request_map, in.spans);
   }
   void sample_verdict(cudaStream_t stream, const Inputs& in) {
     device_sample_verdict(table_, in.rows, world_, rank_, candidates_, in.vocab_size, in.specs,
@@ -1489,7 +1601,7 @@ class DevicePicker {
                           verdict_slot(in.slot), device_verdict_slot(in.slot),
                           outcomes_ + in.slot * kPickMaxRequests, carry_, stream, in.proposals_in,
                           in.proposals_out, in.proposals_out_host, in.draft_index, in.request_map,
-                          in.block_verify);
+                          in.block_verify, in.spans);
   }
 
   net::CollectiveBus& bus_;

@@ -76,8 +76,8 @@ struct MimoLoaderFamily::Builder : WeightBuilder<MimoExpectedTensor> {
       fail("MXFP4 scale geometry mismatch on " + base);
     return f;
   }
-  GlmFp4Matrix alloc_mxfp4(int64_t rows, int64_t cols) {
-    GlmFp4Matrix q;
+  Fp4Matrix alloc_mxfp4(int64_t rows, int64_t cols) {
+    Fp4Matrix q;
     q.rows = rows;
     q.cols = cols;
     q.scale_group = kMxfp4Group;
@@ -89,11 +89,11 @@ struct MimoLoaderFamily::Builder : WeightBuilder<MimoExpectedTensor> {
   }
   // Rows [row_start, +rows) of the [N, K] matrix `base`: payload and scale
   // rows are contiguous.
-  GlmFp4Matrix load_mxfp4_rows(const std::string& base, int64_t row_start, int64_t rows) {
+  Fp4Matrix load_mxfp4_rows(const std::string& base, int64_t row_start, int64_t rows) {
     const Fp4Source f = fp4_source(base);
     check_range(base, row_start, rows, f.N);
     const size_t pc = static_cast<size_t>(f.K / 2), sc = static_cast<size_t>(f.K / kMxfp4Group);
-    GlmFp4Matrix q = alloc_mxfp4(rows, f.K);
+    Fp4Matrix q = alloc_mxfp4(rows, f.K);
     if (copy) {
       const TensorInfo& tw = source(f.w->name);
       const TensorInfo& ts = source(f.s->name);
@@ -112,7 +112,7 @@ struct MimoLoaderFamily::Builder : WeightBuilder<MimoExpectedTensor> {
   }
   // Columns [col_start, +cols) of every row, packed: col_start on a
   // 32-block boundary.
-  GlmFp4Matrix load_mxfp4_cols(const std::string& base, int64_t col_start, int64_t cols) {
+  Fp4Matrix load_mxfp4_cols(const std::string& base, int64_t col_start, int64_t cols) {
     const Fp4Source f = fp4_source(base);
     fp4_check_cols(cols, who.c_str(), kMxfp4Group);
     if (col_start % kMxfp4Group != 0)
@@ -120,7 +120,7 @@ struct MimoLoaderFamily::Builder : WeightBuilder<MimoExpectedTensor> {
     check_range(base, col_start, cols, f.K);
     const size_t pc = static_cast<size_t>(cols / 2), pc_full = static_cast<size_t>(f.K / 2);
     const size_t sc = static_cast<size_t>(cols / kMxfp4Group), sc_full = static_cast<size_t>(f.K / kMxfp4Group);
-    GlmFp4Matrix q = alloc_mxfp4(f.N, cols);
+    Fp4Matrix q = alloc_mxfp4(f.N, cols);
     if (copy) {
       const TensorInfo& tw = source(f.w->name);
       const TensorInfo& ts = source(f.s->name);
@@ -154,7 +154,7 @@ struct MimoLoaderFamily::Builder : WeightBuilder<MimoExpectedTensor> {
   // scale rows at [i * sr, (i + 1) * sr) — local row x's block is x / 128,
   // exactly the source chunk's, so no value is touched. The padding rows
   // are zero (a zero payload dequantizes to zero whatever its scale).
-  GlmQuantMatrix load_qkv(const std::string& base, int layer, MimoAttnResident& a) {
+  QuantMatrix load_qkv(const std::string& base, int layer, MimoAttnResident& a) {
     const MimoExpectedTensor& ep = expected(base + ".weight");
     const MimoExpectedTensor& es = expected(base + ".weight_scale_inv");
     const int64_t H = cfg.hidden_size;
@@ -168,7 +168,7 @@ struct MimoLoaderFamily::Builder : WeightBuilder<MimoExpectedTensor> {
     const int chunks = geo.chunks;
     const int64_t stride = sr * 128;
     const int64_t rows = static_cast<int64_t>(chunks - 1) * stride + chunk_rows;
-    GlmQuantMatrix q;
+    QuantMatrix q;
     q.rows = rows;
     q.cols = H;
     q.payload = static_cast<const uint8_t*>(bump.alloc(static_cast<size_t>(rows) * static_cast<size_t>(H)));
@@ -240,7 +240,7 @@ struct MimoLoaderFamily::Builder : WeightBuilder<MimoExpectedTensor> {
     m.experts.resize(static_cast<size_t>(E) * 3);
     for (int e = 0; e < E; ++e) {
       const std::string ep = p + "experts." + std::to_string(e) + ".";
-      GlmFp4Matrix* t = m.experts.data() + static_cast<size_t>(e) * 3;
+      Fp4Matrix* t = m.experts.data() + static_cast<size_t>(e) * 3;
       t[0] = load_mxfp4_rows(ep + "gate_proj", r * I, I);
       t[1] = load_mxfp4_rows(ep + "up_proj", r * I, I);
       t[2] = load_mxfp4_cols(ep + "down_proj", r * I, I);

@@ -84,7 +84,7 @@ void expect_device_equals(const void* dev, const std::vector<uint8_t>& want, con
 
 // An fp8 block-128 view against the checkpoint's row / column slice of
 // `name` (the payload) and its re-anchored scale grid.
-void check_fp8(const Fixture& fx, const dgpp::GlmQuantMatrix& m, const std::string& name, bool rows_slice,
+void check_fp8(const Fixture& fx, const dgpp::QuantMatrix& m, const std::string& name, bool rows_slice,
                int64_t start, int64_t count, const std::string& tag) {
   const auto& ep = fx.expected(name);
   const int64_t N = ep.shape[0], K = ep.shape[1];
@@ -104,7 +104,7 @@ void check_fp8(const Fixture& fx, const dgpp::GlmQuantMatrix& m, const std::stri
 }
 
 // An MXFP4 view against the checkpoint's row / column slice of `base`.
-void check_mxfp4(const Fixture& fx, const dgpp::GlmFp4Matrix& m, const std::string& base, bool rows_slice,
+void check_mxfp4(const Fixture& fx, const dgpp::Fp4Matrix& m, const std::string& base, bool rows_slice,
                  int64_t start, int64_t count, const std::string& tag) {
   const auto& ep = fx.expected(base + ".weight");
   const int64_t N = ep.shape[0], K = ep.shape[1] * 2;

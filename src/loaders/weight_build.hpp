@@ -481,9 +481,9 @@ struct WeightBuilder {
   // (loaders/fp8_quant.hpp). The scale grid is anchored at the slice's
   // origin: a slice that starts on a 128 multiple carries the whole
   // matrix's blocks.
-  GlmQuantMatrix encode_fp8(const uint16_t* host_src, size_t src_stride, int64_t rows, int64_t cols) {
+  QuantMatrix encode_fp8(const uint16_t* host_src, size_t src_stride, int64_t rows, int64_t cols) {
     const int64_t sr = fp8_quant::scale_rows(rows), sc = fp8_quant::scale_cols(cols);
-    GlmQuantMatrix q;
+    QuantMatrix q;
     q.rows = rows;
     q.cols = cols;
     q.payload = static_cast<const uint8_t*>(bump.alloc(static_cast<size_t>(rows) * static_cast<size_t>(cols)));
@@ -493,7 +493,7 @@ struct WeightBuilder {
                                  bump.host(const_cast<float*>(q.scales)));
     return q;
   }
-  GlmQuantMatrix load_bf16_rows_fp8(const std::string& name, int64_t row_start, int64_t rows) {
+  QuantMatrix load_bf16_rows_fp8(const std::string& name, int64_t row_start, int64_t rows) {
     const Expected& e = expected(name);
     check_range(name, row_start, rows, e.shape[0]);
     const int64_t width = static_cast<int64_t>(e.numel()) / e.shape[0];
@@ -502,24 +502,24 @@ struct WeightBuilder {
       const TensorInfo& t = source(name);
       src = static_cast<const uint16_t*>(t.data) + static_cast<size_t>(row_start) * width;
     }
-    GlmQuantMatrix q = encode_fp8(src, static_cast<size_t>(width), rows, width);
+    QuantMatrix q = encode_fp8(src, static_cast<size_t>(width), rows, width);
     if (copy) consumed(source(name));
     note_read(e, static_cast<size_t>(rows) * width * 2);
     return q;
   }
-  GlmQuantMatrix load_bf16_cols_fp8(const std::string& name, int64_t col_start, int64_t cols) {
+  QuantMatrix load_bf16_cols_fp8(const std::string& name, int64_t col_start, int64_t cols) {
     const Expected& e = expected(name);
     if (e.shape.size() != 2) fail("'" + name + "' is not a matrix");
     const int64_t rows = e.shape[0], full = e.shape[1];
     check_range(name, col_start, cols, full);
     const uint16_t* src = nullptr;
     if (copy) src = static_cast<const uint16_t*>(source(name).data) + col_start;
-    GlmQuantMatrix q = encode_fp8(src, static_cast<size_t>(full), rows, cols);
+    QuantMatrix q = encode_fp8(src, static_cast<size_t>(full), rows, cols);
     if (copy) consumed(source(name));
     note_read(e, static_cast<size_t>(rows) * static_cast<size_t>(cols) * 2);
     return q;
   }
-  GlmQuantMatrix load_bf16_fp8(const std::string& name) {
+  QuantMatrix load_bf16_fp8(const std::string& name) {
     const Expected& e = expected(name);
     if (e.shape.size() != 2) fail("'" + name + "' is not a matrix");
     return load_bf16_rows_fp8(name, 0, e.shape[0]);
@@ -547,7 +547,7 @@ struct WeightBuilder {
   // axis at `scale_block_rows` (128: the §5.2 contract, a 128-aligned
   // start; a divisor of 128: every local block's scale is its parent
   // 128-block's, exact for any start aligned to it — D2).
-  GlmQuantMatrix load_quant_rows(const std::string& name, int64_t row_start,
+  QuantMatrix load_quant_rows(const std::string& name, int64_t row_start,
                                  int64_t rows, int scale_block_rows = 128) {
     const Expected& e = expected(name);
     if (scale_block_rows <= 0 || 128 % scale_block_rows != 0)
@@ -560,7 +560,7 @@ struct WeightBuilder {
     const int64_t cols = e.shape[1];
     const int64_t sb = (cols + 127) / 128;  // scale blocks per row
     const int64_t scale_rows = (rows + scale_block_rows - 1) / scale_block_rows;
-    GlmQuantMatrix q;
+    QuantMatrix q;
     q.rows = rows;
     q.cols = cols;
     q.scale_block_rows = scale_block_rows;
@@ -589,7 +589,7 @@ struct WeightBuilder {
 
   // Column slice -> PACKED payload + packed scale columns, re-blocked at
   // `scale_block_cols` on the sliced axis (the same rule as the rows).
-  GlmQuantMatrix load_quant_cols(const std::string& name, int64_t col_start,
+  QuantMatrix load_quant_cols(const std::string& name, int64_t col_start,
                                  int64_t cols, int scale_block_cols = 128) {
     const Expected& e = expected(name);
     if (scale_block_cols <= 0 || 128 % scale_block_cols != 0)
@@ -604,7 +604,7 @@ struct WeightBuilder {
     const int64_t sb_full = (full_cols + 127) / 128;
     const int64_t sb_s = (cols + scale_block_cols - 1) / scale_block_cols;
     const int64_t scale_rows = (rows + 127) / 128;
-    GlmQuantMatrix q;
+    QuantMatrix q;
     q.rows = rows;
     q.cols = cols;
     q.scale_block_cols = scale_block_cols;
@@ -639,11 +639,11 @@ struct WeightBuilder {
 
   // Compressed residency: payload + scales, byte-for-byte (F32 scales; a
   // BF16 scale partner goes through load_quant_rows(name, 0, rows)).
-  GlmQuantMatrix load_quant(const std::string& payload_name) {
+  QuantMatrix load_quant(const std::string& payload_name) {
     const Expected& e = expected(payload_name);
     const Expected& es = expected(payload_name + "_scale_inv");
     if (es.dtype != DType::F32) return load_quant_rows(payload_name, 0, e.shape[0]);
-    GlmQuantMatrix q;
+    QuantMatrix q;
     q.rows = e.shape[0];
     q.cols = e.shape[1];
     q.payload = static_cast<const uint8_t*>(load_raw(payload_name));
@@ -654,7 +654,7 @@ struct WeightBuilder {
   // Transient bridge for a bf16 interface: compressed copies land in the bump,
   // a dequant job writes the BF16 form alongside. Reads the full source.
   uint16_t* load_dequant_bf16(const std::string& payload_name) {
-    const GlmQuantMatrix q = load_quant(payload_name);
+    const QuantMatrix q = load_quant(payload_name);
     uint16_t* out = static_cast<uint16_t*>(
         bump.alloc(static_cast<size_t>(q.rows) * static_cast<size_t>(q.cols) * 2));
     jobs.push_back(DequantJob{q.payload, q.scales, out, q.rows, q.cols});
@@ -666,7 +666,7 @@ struct WeightBuilder {
   // triple is base_packed [N, K/2] U8, base_scale [N, K/16] F8_E4M3 and
   // base_global_scale [1] F32. Row slices need no alignment (every row
   // carries its own scales); column slices start and span whole 16-blocks.
-  GlmFp4Matrix load_fp4_rows(const std::string& base, int64_t row_start,
+  Fp4Matrix load_fp4_rows(const std::string& base, int64_t row_start,
                              int64_t rows, const float* global) {
     const Expected& ep = expected(base + "_packed");
     const Expected& es = expected(base + "_scale");
@@ -678,7 +678,7 @@ struct WeightBuilder {
       fail("NVFP4 scale geometry mismatch on " + base);
     const size_t pc = static_cast<size_t>(cols / 2);
     const size_t sc = static_cast<size_t>(cols / kFp4Group);
-    GlmFp4Matrix q;
+    Fp4Matrix q;
     q.rows = rows;
     q.cols = cols;
     q.global_scale = global;
@@ -701,7 +701,7 @@ struct WeightBuilder {
     return q;
   }
 
-  GlmFp4Matrix load_fp4_cols(const std::string& base, int64_t col_start,
+  Fp4Matrix load_fp4_cols(const std::string& base, int64_t col_start,
                              int64_t cols, const float* global) {
     const Expected& ep = expected(base + "_packed");
     const Expected& es = expected(base + "_scale");
@@ -716,7 +716,7 @@ struct WeightBuilder {
       fail("NVFP4 scale geometry mismatch on " + base);
     const size_t pc = static_cast<size_t>(cols / 2), pc_full = static_cast<size_t>(full_cols / 2);
     const size_t sc = static_cast<size_t>(cols / kFp4Group), sc_full = static_cast<size_t>(full_cols / kFp4Group);
-    GlmFp4Matrix q;
+    Fp4Matrix q;
     q.rows = N;
     q.cols = cols;
     q.global_scale = global;

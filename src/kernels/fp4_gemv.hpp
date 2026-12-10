@@ -21,14 +21,14 @@ namespace dgpp {
 // (or f32 with the accumulators stored unrounded — bf16(out_f32) ==
 // out_bf16 bit for bit). Contract: fp4_gemv::shape_ok(w.payload, k).
 void launch_fp4_gemv_bf16(const uint16_t* act, size_t act_row_stride_elems,
-                          const GlmFp4Matrix& w, uint16_t* out, int m, int n,
+                          const Fp4Matrix& w, uint16_t* out, int m, int n,
                           int k, cudaStream_t stream);
 void launch_fp4_gemv_f32(const uint16_t* act, size_t act_row_stride_elems,
-                         const GlmFp4Matrix& w, float* out, int m, int n,
+                         const Fp4Matrix& w, float* out, int m, int n,
                          int k, cudaStream_t stream);
 
 // True when the core accepts this matrix (k % 32 == 0, k in the group's
 // compiled set, 16-byte aligned payload, k within the smem budget at one row).
-bool fp4_gemv_accepts(const GlmFp4Matrix& w);
+bool fp4_gemv_accepts(const Fp4Matrix& w);
 
 }  // namespace dgpp

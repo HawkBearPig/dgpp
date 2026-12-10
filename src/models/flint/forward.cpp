@@ -12,7 +12,7 @@
 #include "common/log.hpp"
 #include "kernels/add_rmsnorm.hpp"
 #include "kernels/bf12_companions.hpp"
-#include "kernels/glm_moe_launch.hpp"
+#include "kernels/moe_launch.hpp"
 #include "kernels/glm_norm.hpp"
 #include "kernels/kernels.hpp"
 
@@ -45,9 +45,9 @@ std::vector<int> moe_ordinals(const FlintTextConfig& cfg) {
   return o;
 }
 
-MimoKvPoolShape pool_shape(const FlintTextConfig& cfg, int local_kv_heads, int max_requests, int64_t cache_tokens,
+KvPoolShape pool_shape(const FlintTextConfig& cfg, int local_kv_heads, int max_requests, int64_t cache_tokens,
                            LatentFormat kv_format) {
-  MimoKvPoolShape shape;
+  KvPoolShape shape;
   shape.kv_heads.assign(static_cast<size_t>(cfg.num_hidden_layers), local_kv_heads);
   shape.k_dim = kQk;
   shape.v_dim = kQk;
@@ -157,8 +157,8 @@ size_t FlintModel::kv_block_bytes_static(const FlintTextConfig& cfg, int tp_rank
   const FlintHeadSharding head = tp_world > 1 ? FlintHeadSharding::VocabSharded : FlintHeadSharding::Full;
   const FlintLocalGeometry geo = FlintLocalGeometry::from_config(cfg, tp_rank, tp_world, head);
   const auto bytes = [&](int64_t tokens) {
-    const MimoKvPoolShape shape = pool_shape(cfg, geo.local_kv_heads, 1, tokens, kv_format);
-    return MimoKvPool::cache_bytes(shape) - PagedBlockTable::table_bytes(1, tokens / kBlockTokens);
+    const KvPoolShape shape = pool_shape(cfg, geo.local_kv_heads, 1, tokens, kv_format);
+    return KvPool::cache_bytes(shape) - PagedBlockTable::table_bytes(1, tokens / kBlockTokens);
   };
   return bytes(2 * kBlockTokens) - bytes(kBlockTokens);
 }
@@ -227,10 +227,10 @@ FlintModel::MemoryPlan FlintModel::plan_memory(const FlintTextConfig& cfg, int m
   }
   plan.add("gemm workspace (at least)", size_t{64} << 20);
   {
-    const MimoKvPoolShape shape = pool_shape(cfg, geo.local_kv_heads, max_requests, cache_tokens, kv_format);
+    const KvPoolShape shape = pool_shape(cfg, geo.local_kv_heads, max_requests, cache_tokens, kv_format);
     plan.add(kv_format == LatentFormat::kFp8 ? "kv cache pool (K/V fp8 rows + scales, every layer)"
                                              : "kv cache pool (K/V bf16, every layer)",
-             MimoKvPool::cache_bytes(shape));
+             KvPool::cache_bytes(shape));
   }
   {
     size_t core_dev = 0, core_pin = 0;
@@ -247,18 +247,18 @@ FlintModel::MemoryPlan FlintModel::plan_memory(const FlintTextConfig& cfg, int m
                                                        n_split);
     layers += FlintBf16Mlp::scratch_bytes(geo.local_dense_inter, max_tokens);
     plan.add("layer objects (attention, dense MLP)", layers);
-    const GlmMoeConfig moe_cfg = cfg.moe_config(static_cast<int>(geo.local_inter));
+    const MoeConfig moe_cfg = cfg.moe_config(static_cast<int>(geo.local_inter));
     const int slots = residency == FlintResidency::Resident ? cfg.num_moe_layers() : 0;
     size_t moe_pinned = 0;
     const size_t moe_dev =
-        QwenMoeLayer::scratch_bytes(moe_cfg, geo.local_shared_inter, max_tokens, &moe_pinned, rows, slots);
+        SharedExpertMoeLayer::scratch_bytes(moe_cfg, geo.local_shared_inter, max_tokens, &moe_pinned, rows, slots);
     plan.add("moe scratch (routed slots, graph tables, the shared expert's tail)", moe_dev, moe_pinned);
   }
   return plan;
 }
 
-QwenMoeWeights FlintModel::moe_view(const FlintMoeResident& m) {
-  QwenMoeWeights w;
+SharedExpertMoeWeights FlintModel::moe_view(const FlintMoeResident& m) {
+  SharedExpertMoeWeights w;
   w.router = m.router;
   w.router_bias = m.router_bias;
   w.shared_gate = nullptr;  // the ungated shared expert: weight 1
@@ -267,7 +267,7 @@ QwenMoeWeights FlintModel::moe_view(const FlintMoeResident& m) {
   w.shared_down_proj = m.shared.down;
   w.shared_inter = m.shared.local_inter;
   // The layer's per-projection formats: a uniform layer binds one table,
-  // a mixed one both with the mask (models/glm/moe.hpp).
+  // a mixed one both with the mask (models/moe.hpp).
   const uint8_t mask = m.fp4_mask;
   w.experts = mask == 7 ? nullptr : m.experts_fp8.data();
   w.experts_fp4 = mask == 0 ? nullptr : m.experts_fp4.data();
@@ -283,7 +283,7 @@ void FlintModel::build_layer_objects(const FlintLayerResident& r) {
   }
   if (r.moe) {
     if (!moe_) {
-      moe_ = std::make_unique<QwenMoeLayer>(moe_view(r.moe_w), moe_cfg_, gemm_, max_tokens_, max_decode_rows_,
+      moe_ = std::make_unique<SharedExpertMoeLayer>(moe_view(r.moe_w), moe_cfg_, gemm_, max_tokens_, max_decode_rows_,
                                             table_slots());
     } else {
       moe_->rebind(moe_view(r.moe_w));
@@ -453,7 +453,7 @@ const uint16_t* FlintModel::enqueue_layer(const FlintLayerResident& r, int pool_
       // writes the block output directly.
       if (decode)
         moe_->enqueue_decode(x_ + offset, ffn_out + offset, count, stream_, rows.moe_table_slot,
-                             rows.trace ? &trace : nullptr);
+                             rows.trace ? &trace : nullptr, rows.pos + row0);
       else
         moe_->enqueue_prefill(x_ + offset, ffn_out + offset, count, stream_, rows.trace ? &trace : nullptr);
     } else {

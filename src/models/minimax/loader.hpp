@@ -8,19 +8,19 @@
 namespace dgpp {
 
 struct MinimaxAttnResident {
-  GlmQuantMatrix q, k, v, o, index_q, index_k;
+  QuantMatrix q, k, v, o, index_q, index_k;
   const uint16_t *q_norm = nullptr, *k_norm = nullptr;
   const uint16_t *index_q_norm = nullptr, *index_k_norm = nullptr;
   int local_heads = 0, local_kv_heads = 0, local_index_heads = 0;
 };
 struct MinimaxMlpResident {
-  GlmQuantMatrix gate, up, down;
+  QuantMatrix gate, up, down;
   int64_t local_inter = 0;
 };
 struct MinimaxMoeResident {
   const float *router = nullptr, *router_bias = nullptr;
   MinimaxMlpResident shared;
-  std::vector<GlmFp4Matrix> experts;  // [expert][gate, up, down]
+  std::vector<Fp4Matrix> experts;  // [expert][gate, up, down]
   // Preserve the published activation globals in the resident image. The
   // W4A16 path does not apply an activation quantizer; native dynamic NVFP4
   // computes its own scales (the upstream implementation neutralizes these).

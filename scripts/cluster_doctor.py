@@ -55,20 +55,39 @@ def cached_snapshot(model, root):
     return snapshot
 
 
+def checkpoint_text_asset(snapshot, name):
+    """Return where a checkpoint keeps the text asset `name`.
+
+    The top-level file wins. A release that ships its tokenizer.json and Jinja
+    template under tokenizer-compat/ (Qwen4) is read from there. With neither,
+    the top-level path comes back, so the caller's error names it. The server
+    resolves the same two places in the same order
+    (src/serve/checkpoint_asset.hpp).
+    """
+    snapshot = Path(snapshot)
+    top = snapshot / name
+    if top.exists():
+        return top
+    compat = snapshot / "tokenizer-compat" / name
+    return compat if compat.exists() else top
+
+
 def checkpoint_size(snapshot):
     """Validate required metadata and safetensors lengths without reading weights."""
     snapshot = Path(snapshot)
-    for name in ("config.json", "tokenizer.json"):
-        if not isinstance(json.loads((snapshot / name).read_text()), dict):
+    for name, path in (("config.json", snapshot / "config.json"),
+                       ("tokenizer.json", checkpoint_text_asset(snapshot, "tokenizer.json"))):
+        if not isinstance(json.loads(path.read_text()), dict):
             raise ValueError(f"{name} must contain a JSON object")
     # The prompt format: a Jinja template, or a DeepSeek release's own encoder
     # (V4.1's `encoding/encoding.py`, V4's `encoding/encoding_dsv4.py`; those
     # checkpoints ship no template).
     encoders = ("encoding.py", "encoding_dsv4.py")
-    if not (snapshot / "chat_template.jinja").is_file() and not any(
+    if not checkpoint_text_asset(snapshot, "chat_template.jinja").is_file() and not any(
         (snapshot / "encoding" / name).is_file() for name in encoders
     ):
-        raise ValueError(f"missing chat_template.jinja (or encoding/encoding.py, encoding/encoding_dsv4.py) in {snapshot}")
+        raise ValueError("missing chat_template.jinja (top level or tokenizer-compat/, or encoding/encoding.py, "
+                         f"encoding/encoding_dsv4.py) in {snapshot}")
     return shard_bytes(snapshot)
 
 
@@ -172,8 +191,47 @@ def roce_gids(port):
     return result
 
 
+def roce_device_check(device, index, note, root=Path("/sys/class/infiniband")):
+    """Check that a device's port 1 is up and has a routable RoCE-v2 GID (the one at `index`, if given)."""
+    port = root / device / "ports/1"
+    if not active_roce_port(port):
+        return "fail", "device port 1 is not active Ethernet"
+    gids = [(i, gid) for i, gid in roce_gids(port) if index is None or i == index]
+    routable = [(i, gid) for i, gid in gids if not gid.startswith("fe80:") and gid != "0000:0000:0000:0000:0000:0000:0000:0000"]
+    return ("ok" if routable else "fail"), f"port {port.name}, routable v2 GIDs: {routable}; {note}"
+
+
+def host_routes():
+    """Addresses the kernel reaches straight through one interface, by interface.
+
+    A host route with no gateway says a port leads directly to that address.
+    Nodes cabled to each other without a switch carry one for each peer, so
+    the table already holds which port reaches which node. Each address maps
+    to the source address its route names, or to "" when it names none: a
+    port that carries a second address has a GID for each, and the route's
+    source says which of them the peer is reached from.
+    """
+    routes = {}
+    for family in ("-4", "-6"):
+        try:
+            result = command(["ip", "-j", family, "route", "show"])
+            entries = json.loads(result.stdout) if result.returncode == 0 else []
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            continue
+        for entry in entries:
+            try:
+                address = ipaddress.ip_address(entry.get("dst", ""))  # not "default", not a prefix
+                source = str(ipaddress.ip_address(entry["prefsrc"])) if entry.get("prefsrc") else ""
+            except ValueError:
+                continue
+            if entry.get("dev") and "gateway" not in entry and not address.is_link_local:
+                routes.setdefault(entry["dev"], {})[str(address)] = source
+    return routes
+
+
 def roce_inventory(root=Path("/sys/class/infiniband")):
     """Map verbs ports and GIDs to Linux interfaces without opening any QPs."""
+    routes = host_routes()
     addresses = {}
     try:
         result = command(["ip", "-j", "address"])
@@ -184,7 +242,7 @@ def roce_inventory(root=Path("/sys/class/infiniband")):
     rows = []
     for device in sorted(root.glob("*")):
         for port in sorted((device / "ports").glob("*")):
-            gids = []
+            found = []
             for index, value in roce_gids(port):
                 try:
                     address = ipaddress.IPv6Address(value)
@@ -196,10 +254,18 @@ def roce_inventory(root=Path("/sys/class/infiniband")):
                     interface = (port / "gid_attrs/ndevs" / index).read_text().strip()
                 except OSError:
                     interface = ""
+                found.append((int(index), str(address.ipv4_mapped or address), interface))
+            gids = []
+            for index, own, interface in found:
                 network = addresses.get(interface, {})
-                gids.append({"index": int(index), "address": str(address.ipv4_mapped or address),
+                # A route that names a source belongs to that address's GID alone. A source that
+                # no GID of the interface carries picks none of them, and counts like no source.
+                carried = {address for _, address, ndev in found if ndev == interface}
+                gids.append({"index": index, "address": own,
                              "interface": interface, "mtu": network.get("mtu"),
-                             "ips": [f"{a['local']}/{a['prefixlen']}" for a in network.get("addr_info", [])]})
+                             "ips": [f"{a['local']}/{a['prefixlen']}" for a in network.get("addr_info", [])],
+                             "host_routes": sorted(peer for peer, source in routes.get(interface, {}).items()
+                                                   if source == own or source not in carried)})
             rows.append({"device": device.name, "port": port.name,
                          "active": active_roce_port(port), "gids": gids,
                          "usable": port.name == "1" and active_roce_port(port) and bool(gids)})
@@ -307,18 +373,15 @@ def probe(spec):
             record("RoCE devices", "fail", "the transport supports at most two lanes; select DGPP_ROCE_DEVICES explicitly")
         indices = env.get("DGPP_ROCE_GID_INDICES", "").split()
         for index, device in enumerate(devices):
-            ports_dir = Path("/sys/class/infiniband") / device / "ports"
-            active = [p for p in ports_dir.glob("1") if active_roce_port(p)]
-            if not active:
-                record("RoCE " + device, "fail", "device port 1 is not active Ethernet")
-                continue
-            selected = active[0]
-            gids = roce_gids(selected)
-            if indices:
-                gids = [(i, gid) for i, gid in gids if i == indices[index]]
-            routable = [(i, gid) for i, gid in gids if not gid.startswith("fe80:") and gid != "0000:0000:0000:0000:0000:0000:0000:0000"]
-            record("RoCE " + device, "ok" if routable else "fail",
-                   f"port {selected.name}, routable v2 GIDs: {routable}; verify these subnets connect corresponding lanes on every node")
+            record("RoCE " + device, *roce_device_check(
+                device, indices[index] if indices else None,
+                "verify these subnets connect corresponding lanes on every node"))
+        # Without a switch a node may use another device for some peers; check those the same way.
+        for entry in env.get("DGPP_ROCE_PEER_DEVICES", "").split():
+            rank, _, device = entry.partition("=")
+            device, _, index = device.partition("@")
+            record(f"RoCE {device} to rank {rank}", *roce_device_check(
+                device, index or None, f"verify this device reaches rank {rank}"))
     binary = spec.get("binary")
     if binary:
         binary = os.path.expanduser(binary)

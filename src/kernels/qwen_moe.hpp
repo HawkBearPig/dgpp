@@ -1,6 +1,6 @@
 #pragma once
 // Qwen3.8-Flash-Next MoE pieces that are not the shared MoE kernels
-// (kernels/glm_moe_launch.hpp carries the router — its SoftmaxTopk mode —
+// (kernels/moe_launch.hpp carries the router — its SoftmaxTopk mode —
 // the expert chain and the accumulation): the BF16 shared expert's scalar
 // gate. Deterministic, capturable.
 #include <cstdint>
@@ -51,13 +51,13 @@ void qwen_moe_shared_tail_decode(const uint16_t* x, size_t x_stride, const uint1
 void qwen_moe_shared_tail_decode_routed(const uint16_t* x, size_t x_stride, const uint16_t* gate_w,
                                         const uint16_t* up_w, const uint16_t* down_w, const uint16_t* g,
                                         uint16_t* act, float* sw, const float* contrib, const float* weights,
-                                        int top_k, uint16_t* out, int tokens, int H, int S, cudaStream_t stream);
+                                        int top_k, uint16_t* out, int tokens, int H, int S, cudaStream_t stream, const int64_t* positions = nullptr);
 void qwen_moe_shared_tail_decode_routed_fp8(const uint16_t* x, size_t x_stride, const uint8_t* gate_p,
                                             const float* gate_s, const uint8_t* up_p, const float* up_s,
                                             const uint8_t* down_p, const float* down_s, const uint16_t* g,
                                             uint16_t* act, float* sw, const float* contrib, const float* weights,
                                             int top_k, uint16_t* out, int tokens, int H, int S, cudaStream_t stream,
-                                            int rs = 7, int cs = 7);
+                                            int rs = 7, int cs = 7, const int64_t* positions = nullptr);
 void qwen_moe_shared_down_decode_routed(const uint16_t* act, const uint16_t* down_w, const float* sw,
                                         const float* contrib, const float* weights, int top_k, uint16_t* out,
                                         int tokens, int H, int S, cudaStream_t stream);
@@ -70,7 +70,7 @@ void qwen_moe_shared_gate_up_decode(const uint16_t* x, size_t x_stride, const ui
                                     int tokens, int H, int S, cudaStream_t stream);
 void qwen_moe_shared_down_decode(const uint16_t* act, const uint16_t* down_w, const float* sw,
                                  const float* acc, uint16_t* out, int tokens, int H, int S,
-                                 cudaStream_t stream);
+                                 cudaStream_t stream, const int64_t* positions = nullptr);
 void qwen_moe_shared_gate_up_decode_fp8(const uint16_t* x, size_t x_stride, const uint8_t* gate_p,
                                         const float* gate_s, const uint8_t* up_p, const float* up_s,
                                         const uint16_t* g, uint16_t* act, float* sw, int tokens, int H,
@@ -79,7 +79,7 @@ void qwen_moe_shared_gate_up_decode_fp8(const uint16_t* x, size_t x_stride, cons
 void qwen_moe_shared_down_decode_fp8(const uint16_t* act, const uint8_t* down_p, const float* down_s,
                                      const float* sw, const float* acc, uint16_t* out, int tokens, int H,
                                      int S, cudaStream_t stream,
-                                            int rs = 7, int cs = 7);
+                                            int rs = 7, int cs = 7, const int64_t* positions = nullptr);
 void qwen_moe_shared_tail_decode_fp8(const uint16_t* x, size_t x_stride, const uint8_t* gate_p,
                                      const float* gate_s, const uint8_t* up_p, const float* up_s,
                                      const uint8_t* down_p, const float* down_s, const uint16_t* g,

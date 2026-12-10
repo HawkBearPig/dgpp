@@ -1,0 +1,354 @@
+// The Ergo TP forwards (docs/ergo_plan.md §3): loopback worlds of 2 and 4
+// ranks in one process (real verbs QPs over 127.0.0.1, the bus the fabric
+// uses) over the tiny fixture, against the world-1 model. Asserted:
+//   * cross-rank: every layer's residual (after each branch), the final
+//     read and the routing decisions are bitwise identical on every rank
+//     (the canonical rank-order fold; a divergence is the silent-corruption
+//     class);
+//   * vs world 1: per-layer residuals within the numerics budget (the
+//     partials round to bf16 on the wire), the merged top-1 per token equal
+//     or a near tie;
+//   * the three folds: the attention output, every route's row of a MoE
+//     layer (the per-expert norm runs after the fold) and the dense MLP's
+//     output, and the vocabulary-sharded embedding's three bf16 terms,
+//     which must give the world-1 embedding EXACTLY;
+//   * 72 tokens: past the 40-token window, so the sliding rows read their
+//     window through the ring at every world.
+#include <algorithm>
+#include <cmath>
+#include <condition_variable>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <memory>
+#include <mutex>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <cuda_runtime.h>
+
+#include "common/cuda_check.hpp"
+#include "common/dtypes.hpp"
+#include "common/log.hpp"
+#include "common/test.hpp"
+#include "engine/tp_bus.hpp"
+#include "ergo_fixture.hpp"
+#include "ergo_reference_check.hpp"
+#include "models/ergo/config.hpp"
+#include "models/ergo/forward.hpp"
+#include "net/collective_bus.hpp"
+
+namespace fs = std::filesystem;
+using dgpp::BusBoundaryReducer;
+using dgpp::ErgoConfig;
+using dgpp::ErgoLocalGeometry;
+using dgpp::ErgoModel;
+using dgpp::ErgoResidency;
+using dgpp::net::BusOptions;
+using dgpp::net::CollectiveBus;
+
+namespace {
+
+void require(bool cond, const std::string& what) {
+  if (!cond) throw std::runtime_error(what);
+}
+
+// A numerics budget: DGPP_TEST_REPORT_ONLY=1 reports a miss and carries on.
+void budget(bool cond, const std::string& what) {
+  if (cond) return;
+  if (std::getenv("DGPP_TEST_REPORT_ONLY")) {
+    std::printf("[MISS] %s\n", what.c_str());
+    return;
+  }
+  throw std::runtime_error(what);
+}
+
+int wait_timeout_ms() {
+  const char* v = std::getenv("DGPP_TEST_WAIT_TIMEOUT_MS");
+  return v ? std::atoi(v) : 60000;
+}
+
+BusOptions loop_options(int rank, int world, uint16_t port) {
+  BusOptions o;
+  o.world_size = world;
+  o.my_rank = rank;
+  o.rendezvous_port = port;
+  o.rendezvous_host = rank == 0 ? "" : "127.0.0.1";
+  o.rendezvous_timeout_ms = 20000;
+  o.lat_slots = 8;
+  o.lat_slot_bytes = 262144;
+  o.bulk_slots = 8;
+  o.bulk_slot_bytes = 262144;
+  o.qp_depth = 1024;
+  o.completion_timeout_ms = [] {
+    const char* ms = std::getenv("DGPP_TEST_BUS_TIMEOUT_MS");
+    return ms ? std::atoi(ms) : 5000;
+  }();
+  o.consumer_deadline_s = [] {
+    const char* s = std::getenv("DGPP_TEST_CONSUMER_DEADLINE_S");
+    return s ? std::atof(s) : 20.0;
+  }();
+  o.launch_consumers = false;
+  return o;
+}
+
+std::vector<std::unique_ptr<CollectiveBus>> start_world(int world, uint16_t port) {
+  std::vector<std::unique_ptr<CollectiveBus>> out;
+  for (int r = 0; r < world; ++r) out.push_back(std::make_unique<CollectiveBus>(loop_options(r, world, port)));
+  std::vector<std::string> errors(static_cast<size_t>(world));
+  std::thread listener([&] {
+    if (!out[0]->start(&errors[0])) DGPP_LOG_ERROR("ergo tp world rank 0: {}", errors[0]);
+  });
+  std::vector<std::thread> connectors;
+  for (int r = 1; r < world; ++r)
+    connectors.emplace_back([&, r] {
+      if (!out[static_cast<size_t>(r)]->start(&errors[static_cast<size_t>(r)]))
+        DGPP_LOG_ERROR("ergo tp world rank {}: {}", r, errors[static_cast<size_t>(r)]);
+    });
+  listener.join();
+  for (auto& t : connectors) t.join();
+  for (int r = 0; r < world; ++r)
+    if (!errors[static_cast<size_t>(r)].empty()) return {};
+  return out;
+}
+
+struct ConstructBarrier {
+  std::mutex mu;
+  std::condition_variable cv;
+  int left;
+  explicit ConstructBarrier(int world) : left(world) {}
+  void arrive_and_wait() {
+    std::unique_lock<std::mutex> lock(mu);
+    if (--left == 0) cv.notify_all();
+    else cv.wait(lock, [this] { return left == 0; });
+  }
+};
+
+struct Forward {
+  std::string error;
+  ErgoModel::Outputs out;
+  std::vector<std::vector<float>> states;  // after each layer
+  std::vector<std::vector<float>> mids;    // after each layer's attention branch
+  std::vector<float> embedded;             // the rows the walk started from
+};
+
+void rank_work(int rank, int world, const std::string& dir, const ErgoConfig& cfg, const std::vector<int64_t>& tokens,
+               CollectiveBus* bus, ConstructBarrier* barrier, Forward* out) {
+  bool arrived = false;
+  auto arrive_once = [&] {
+    if (arrived) return;
+    arrived = true;
+    barrier->arrive_and_wait();
+  };
+  try {
+    BusBoundaryReducer reducer(*bus, wait_timeout_ms());
+    ErgoModel model(cfg, dir, static_cast<int>(tokens.size()), 256, ErgoResidency::Streaming, &reducer, rank, world);
+    arrive_once();
+    out->out = model.forward(tokens, true);
+    out->states = model.captured_states();
+    out->mids = model.captured_mid_states();
+    out->embedded = model.captured_embedding();
+  } catch (const std::exception& e) {
+    DGPP_LOG_ERROR("ergo tp rank {} failed: {}", rank, e.what());
+    out->error = "rank " + std::to_string(rank) + ": " + e.what();
+    arrive_once();
+  }
+}
+
+std::vector<int64_t> make_tokens(const ErgoConfig& cfg, int n) {
+  std::vector<int64_t> t(static_cast<size_t>(n));
+  uint64_t s = 0xA5A5F00DBEEF1234ull;
+  for (int i = 0; i < n; ++i) {
+    s ^= s << 13;
+    s ^= s >> 7;
+    s ^= s << 17;
+    t[static_cast<size_t>(i)] = static_cast<int64_t>(s % static_cast<uint64_t>(cfg.vocab_size));
+  }
+  return t;
+}
+
+template <class V>
+bool bits_equal(const V& a, const V& b) {
+  return a.size() == b.size() && (a.empty() || std::memcmp(a.data(), b.data(), a.size() * sizeof(a[0])) == 0);
+}
+
+// Row t's relative error |got - want| / |want| over [T, H].
+double row_error(const std::vector<float>& got, const std::vector<float>& want, int t, int H) {
+  double num = 0, den = 0;
+  for (int c = 0; c < H; ++c) {
+    const double g = got[static_cast<size_t>(t) * H + c], w = want[static_cast<size_t>(t) * H + c];
+    num += (g - w) * (g - w);
+    den += w * w;
+  }
+  return std::sqrt(num / std::max(den, 1e-300));
+}
+
+void check_geometry(const ErgoConfig& cfg, int world) {
+  int vocab = 0, embed = 0;
+  for (int r = 0; r < world; ++r) {
+    const ErgoLocalGeometry g = ErgoLocalGeometry::from_config(cfg, r, world, dgpp::ErgoHeadSharding::VocabSharded);
+    require(g.local_heads == cfg.num_attention_heads / world && g.head_begin == r * g.local_heads, "geometry: the query heads");
+    require(g.local_kv_heads == cfg.num_key_value_heads / world && g.kv_head_begin == r * g.local_kv_heads,
+            "geometry: the key/value heads");
+    require(g.head_begin / (cfg.num_attention_heads / cfg.num_key_value_heads) == g.kv_head_begin,
+            "geometry: the query heads straddle key/value heads");
+    require(g.local_inter % 128 == 0 && g.local_shared_inter % 128 == 0 && g.local_dense_inter % 128 == 0,
+            "geometry: the intermediate slices are whole 128-blocks");
+    require(g.lm_vocab_begin == vocab && g.lm_vocab_count % 128 == 0, "geometry: the head's vocabulary blocks");
+    require(g.embed_vocab_begin == embed, "geometry: the embedding's vocabulary rows");
+    vocab += g.lm_vocab_count;
+    embed += g.embed_vocab_count;
+  }
+  require(vocab == cfg.vocab_size && embed == cfg.vocab_size, "geometry: the vocabulary is covered once");
+}
+
+void check_world(int world, uint16_t port, const std::string& dir, const ErgoConfig& cfg,
+                 const std::vector<int64_t>& tokens, const Forward& ref) {
+  DGPP_LOG_INFO("ergo TP loopback world={} tokens={}", world, tokens.size());
+  check_geometry(cfg, world);
+  std::vector<std::unique_ptr<CollectiveBus>> buses = start_world(world, port);
+  require(!buses.empty(), "tp bus world failed to start");
+  std::vector<Forward> ranks(static_cast<size_t>(world));
+  ConstructBarrier barrier(world);
+  std::vector<std::thread> workers;
+  for (int r = 0; r < world; ++r)
+    workers.emplace_back(rank_work, r, world, dir, std::cref(cfg), std::cref(tokens), buses[static_cast<size_t>(r)].get(),
+                         &barrier, &ranks[static_cast<size_t>(r)]);
+  for (auto& t : workers) t.join();
+  for (int r = 0; r < world; ++r) require(ranks[static_cast<size_t>(r)].error.empty(), ranks[static_cast<size_t>(r)].error);
+  const int T = static_cast<int>(tokens.size()), L = cfg.num_hidden_layers, H = cfg.hidden_size;
+  const int K = cfg.num_experts_per_tok;
+  // ---- cross-rank bitwise ------------------------------------------------------
+  const Forward& o = ranks[0];
+  require(o.states.size() == static_cast<size_t>(L) && o.mids.size() == static_cast<size_t>(L), "layer captures missing");
+  for (int r = 1; r < world; ++r) {
+    const Forward& b = ranks[static_cast<size_t>(r)];
+    require(bits_equal(o.out.final_hidden_bits, b.out.final_hidden_bits), "final hidden differs across ranks");
+    for (int l = 0; l < L; ++l) {
+      require(bits_equal(o.mids[static_cast<size_t>(l)], b.mids[static_cast<size_t>(l)]),
+              "layer " + std::to_string(l) + " state after the attention branch differs across ranks");
+      require(bits_equal(o.states[static_cast<size_t>(l)], b.states[static_cast<size_t>(l)]),
+              "layer " + std::to_string(l) + " residual differs across ranks");
+    }
+    require(o.out.route_ids == b.out.route_ids, "routing differs across ranks");
+  }
+  // ---- vs world 1 ---------------------------------------------------------------
+  // The sharded embedding crosses the bus as three bf16 terms: exact.
+  for (int r = 0; r < world; ++r)
+    require(bits_equal(ranks[static_cast<size_t>(r)].embedded, ref.embedded),
+            "the sharded embedding differs from the whole table's rows");
+  // Against the host reference, teacher-forced half-layer by half-layer
+  // with this world's own routes (ergo_reference_check.hpp): the folds
+  // round each rank's partial to bf16 on the wire, which widens the
+  // world-1 bounds a little. The silent-corruption class (a wrong slice, a
+  // mis-stacked projection, a route's row normalized before its fold)
+  // moves every row by tens of percent.
+  {
+    std::vector<float> logits(static_cast<size_t>(T) * cfg.vocab_size);
+    for (const Forward& f : ranks)
+      for (int t = 0; t < T; ++t)
+        std::copy(f.out.logits.begin() + static_cast<size_t>(t) * f.out.lm_vocab_count,
+                  f.out.logits.begin() + static_cast<size_t>(t + 1) * f.out.lm_vocab_count,
+                  logits.begin() + static_cast<size_t>(t) * cfg.vocab_size + f.out.lm_vocab_begin);
+    ergoref::Bounds b;
+    b.attention = 8e-3;
+    b.ffn = 8e-3;
+    b.ffn_mean = 3e-3;
+    b.logit = 5e-4;
+    b.logit_mean = 2e-5;
+    ergoref::Capture cap;
+    cap.mids = &o.mids;
+    cap.states = &o.states;
+    cap.route_ids = &o.out.route_ids;
+    cap.route_weights = &o.out.route_weights;
+    cap.logits = &logits;
+    const int failures = ergoref::check_capture(cfg, dir, tokens, cap, b, "world " + std::to_string(world));
+    budget(failures == 0, "world " + std::to_string(world) + " differs from the host reference");
+  }
+  // Against world 1, as a report: the two worlds round at different places,
+  // so a router near tie can go the other way and move that row.
+  require(o.out.route_ids.size() == static_cast<size_t>(cfg.num_moe_layers()) &&
+              ref.out.route_ids.size() == o.out.route_ids.size(),
+          "route captures");
+  long flips = 0, slots = 0;
+  for (size_t m = 0; m < o.out.route_ids.size(); ++m)
+    for (size_t i = 0; i < o.out.route_ids[m].size(); ++i, ++slots)
+      flips += o.out.route_ids[m][i] != ref.out.route_ids[m][i];
+  double first = 0;
+  for (int t = 0; t < T; ++t) first = std::max(first, row_error(o.states[0], ref.states[0], t, H));
+  std::printf("[ .. ] world %d against world 1: layer 0 worst row %.3e, %ld of %ld routes differ\n", world, first, flips,
+              slots);
+  budget(first < 0.02, "world " + std::to_string(world) + " layer 0 against world 1");
+  budget(flips <= slots / 10, "too many routing flips against world 1");
+  (void)K;
+  (void)L;
+}
+
+}  // namespace
+
+DGPP_TEST(ergo_tp_loopback_worlds_2_and_4_match_world_1) {
+  const std::string dir = (fs::current_path() / "ergo_tp_fixture").string();
+  const ErgoConfig cfg = ergofx::tiny_config();
+  ergofx::write_fixture(dir);
+  // 98 tokens: past the window, and past the 64 rows of a slot launch, so
+  // the MoE layers take the grouped form.
+  const std::vector<int64_t> tokens = make_tokens(cfg, 98);
+  require(static_cast<int>(tokens.size()) > cfg.local_attention_window, "the prompt reaches past the window");
+  require(static_cast<int>(tokens.size()) > dgpp::ErgoMoeLayer::kGroupTokens, "the prompt takes the grouped MoE form");
+  Forward ref;
+  {
+    ErgoModel single(cfg, dir, static_cast<int>(tokens.size()), 256);
+    ref.out = single.forward(tokens, true);
+    ref.states = single.captured_states();
+    ref.mids = single.captured_mid_states();
+    ref.embedded = single.captured_embedding();
+  }
+  check_world(2, 29974, dir, cfg, tokens, ref);
+  check_world(4, 29975, dir, cfg, tokens, ref);
+}
+
+// engine.ergo_activation_gather: the down projections by output rows, the
+// ranks' activation pieces, sums of squares and combined columns gathered.
+// The same forward against the same reference, at both worlds.
+DGPP_TEST(ergo_tp_activation_exchange_worlds_2_and_4_match_world_1) {
+  const std::string dir = (fs::current_path() / "ergo_tp_exchange_fixture").string();
+  const ErgoConfig cfg = ergofx::tiny_config();
+  ergofx::write_fixture(dir);
+  const std::vector<int64_t> tokens = make_tokens(cfg, 98);
+  Forward ref;
+  {
+    ErgoModel single(cfg, dir, static_cast<int>(tokens.size()), 256);
+    ref.out = single.forward(tokens, true);
+    ref.states = single.captured_states();
+    ref.mids = single.captured_mid_states();
+    ref.embedded = single.captured_embedding();
+  }
+  struct Placement {
+    Placement() { dgpp::ErgoPlacement::set_down_by_rows(true); }
+    ~Placement() { dgpp::ErgoPlacement::set_down_by_rows(false); }
+  } placement;
+  check_world(2, 29978, dir, cfg, tokens, ref);
+  check_world(4, 29979, dir, cfg, tokens, ref);
+  // The grouped form's rows in several batches, the attention walk in
+  // parts, and then the 64-row blocks alone.
+  struct Parts {
+    Parts() {
+      dgpp::ErgoMoeLayer::set_exchange_batch_rows(128);
+      dgpp::ErgoAttentionLayer::set_walk_rows(40);
+    }
+    ~Parts() {
+      dgpp::ErgoMoeLayer::set_exchange_batch_rows(dgpp::ErgoMoeLayer::kExchangeBatchRows);
+      dgpp::ErgoAttentionLayer::set_walk_rows(dgpp::ErgoAttentionLayer::kWalkRows);
+      dgpp::ErgoMoeLayer::set_wide_min_rows(dgpp::ErgoMoeLayer::kWideMinRows);
+    }
+  } parts;
+  check_world(4, 29984, dir, cfg, tokens, ref);
+  dgpp::ErgoMoeLayer::set_wide_min_rows(0);
+  check_world(2, 29985, dir, cfg, tokens, ref);
+}
+
+int main() { return dgpp::test::run_all(); }

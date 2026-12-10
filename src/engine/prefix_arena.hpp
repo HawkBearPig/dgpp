@@ -123,6 +123,32 @@ class PrefixArena {
     filled_[static_cast<size_t>(slot)] = true;
     return true;
   }
+  // The state `rows_behind` rows behind a live session's position, at
+  // `expected_position`, into `slot`: a step committed past a position the
+  // scheduler wants (an answer that ended on an earlier token of a
+  // multi-row step). Only where model_->snapshots_behind().
+  // Returns false on pool exhaustion, leaving the slot empty even when
+  // this was a replacement. Other failures propagate.
+  bool snapshot_behind(int req, int slot, int64_t expected_position, int rows_behind) {
+    check(slot);
+    if (model_->session_position(req) != expected_position + rows_behind)
+      throw std::logic_error(
+          "PrefixArena: session " + std::to_string(req) + " sits at " +
+          std::to_string(model_->session_position(req)) + ", the snapshot " + std::to_string(rows_behind) +
+          " rows behind expects " + std::to_string(expected_position + rows_behind));
+    release(slot);
+    Timer& t = begin_timer();
+    try {
+      metas_[static_cast<size_t>(slot)] = model_->session_snapshot_behind(req, ptr(slot), rows_behind);
+    } catch (const CachePoolExhausted& e) {
+      DGPP_LOG_WARN("prefix cache: snapshot behind the position at {} skipped for session {}: {}",
+                    expected_position, req, e.what());
+      return false;
+    }
+    end_timer(t, &snapshot_ms_, &snapshots_);
+    filled_[static_cast<size_t>(slot)] = true;
+    return true;
+  }
   // The slot's bytes and metadata (the gates compare them).
   const void* slot_data(int slot) const {
     check(slot);
@@ -173,6 +199,27 @@ class PrefixArena {
     Timer& t = begin_timer();
     model_->session_attach(req, ptr(slot), metas_[static_cast<size_t>(slot)]);
     end_timer(t, &attach_ms_, &attaches_);
+  }
+
+  // Opens closed session `req` at `position`: the slot's own position, or
+  // one inside it on a family that opens on a snapshot's first tokens.
+  void attach(int req, int slot, int64_t position) {
+    check(slot);
+    if (!filled_[static_cast<size_t>(slot)])
+      throw std::logic_error("PrefixArena: attach from empty slot " + std::to_string(slot));
+    const auto& meta = metas_[static_cast<size_t>(slot)];
+    if (position == meta.position) {
+      attach(req, slot);
+      return;
+    }
+    if constexpr (requires { model_->session_attach_within(req, meta, position); }) {
+      Timer& t = begin_timer();
+      model_->session_attach_within(req, meta, position);
+      end_timer(t, &attach_ms_, &attaches_);
+    } else {
+      throw std::logic_error("PrefixArena: slot " + std::to_string(slot) + " sits at " +
+                             std::to_string(meta.position) + ", the attach expects " + std::to_string(position));
+    }
   }
 
   // Drops the slot's block references; the slot is empty afterwards.

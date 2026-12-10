@@ -1,5 +1,7 @@
 #include "text/tokenizer.hpp"
 
+#include <malloc.h>
+
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -11,6 +13,7 @@
 #include "text/bpe.hpp"
 #include "text/unicode_normalize.hpp"
 #include "text/unicode_tables.hpp"
+#include "text/spm_bpe.hpp"
 
 namespace dgpp::text {
 namespace {
@@ -42,8 +45,10 @@ constexpr const char* kSplitPatternQwen2 =
 constexpr const char* kSplitPatternNemotron =
     "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
 // MiniMax adds contraction suffixes and three-digit runs to these case
-// classes. Removed+invert retains regex matches; the pattern covers every
-// codepoint, so there are no unmatched gaps to remove.
+// classes. The pattern covers every codepoint, so a text has no unmatched
+// gaps: Removed with invert (MiniMax: keep the matches, drop the gaps) and
+// Isolated without invert (Inkling 2: every match and every gap its own
+// piece) cut the same pieces.
 constexpr const char* kSplitPatternMinimax =
     "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+(?i:'"
     "s|'t|'re|'ve|'m|'ll|'d)?|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}"
@@ -727,6 +732,19 @@ Tokenizer Tokenizer::load(const std::string& path, size_t word_cache_entries) {
   t.doc_ = minijson::parse(t.json_buf_);
   const minijson::Value& root = t.doc_.root;
 
+  // A SentencePiece-style BPE (Amazon Ergo's): its own implementation.
+  if (detail::SpmBpe::matches(root)) {
+    t.spm_ = std::make_shared<const detail::SpmBpe>(root);
+    for (const auto& a : t.spm_->added()) t.added_tokens_.push_back(AddedToken{a.id, a.content, a.special});
+    t.max_id_ = t.spm_->vocab_size() - 1;
+    // The object owns its strings, so the document (a few hundred MiB as a
+    // tree for a vocabulary of this size) goes back to the system.
+    t.doc_ = minijson::parse("null");
+    std::string().swap(t.json_buf_);
+    malloc_trim(0);
+    return t;
+  }
+
   // --- normalizer: none, or NFC ----------------------------------------
   if (const minijson::Value* n = root.find("normalizer")) {
     if (!n->is_null()) {
@@ -758,9 +776,11 @@ Tokenizer Tokenizer::load(const std::string& path, size_t word_cache_entries) {
     const bool minimax = splits == 1 && want_string(field(pres[k], "pattern", "Split"), "Regex",
                                                     "Split.pattern") == kSplitPatternMinimax;
     if (minimax) {
-      if (want_string(pres[k], "behavior", "Split") != "Removed" ||
-          !want_bool(pres[k], "invert", "Split"))
-        reject("MiniMax Split requires Removed with invert=true");
+      const std::string_view behavior = want_string(pres[k], "behavior", "Split");
+      const minijson::Value* inv = pres[k].find("invert");
+      const bool invert = inv && inv->kind() == minijson::Value::Kind::Bool && inv->as_bool();
+      if (!((behavior == "Removed" && invert) || (behavior == "Isolated" && !invert)))
+        reject("this Split pattern requires Removed with invert=true or Isolated with invert=false");
       continue;
     }
     if (want_string(pres[k], "behavior", "Split") != "Isolated") reject("Split behavior is not Isolated");
@@ -957,8 +977,19 @@ Tokenizer Tokenizer::load(const std::string& path, size_t word_cache_entries) {
 // ---------------------------------------------------------------------------
 // Encode.
 // ---------------------------------------------------------------------------
+std::vector<int64_t> Tokenizer::encode_content(std::string_view text) const {
+  if (!spm_) return encode(text);
+  std::vector<int64_t> ids;
+  spm_->encode(text, /*match_special=*/false, &ids);
+  return ids;
+}
+
 std::vector<int64_t> Tokenizer::encode(std::string_view text) const {
   std::vector<int64_t> ids;
+  if (spm_) {
+    spm_->encode(text, /*match_special=*/true, &ids);
+    return ids;
+  }
   size_t seg_start = 0;
   size_t i = 0;
   while (i < text.size()) {
@@ -1118,6 +1149,7 @@ std::string decode_verbatim(const Tokenizer& t, int64_t id) {
 }  // namespace
 
 std::string Tokenizer::decode(int64_t id, bool skip_special_tokens) const {
+  if (spm_) return spm_->decode(id, skip_special_tokens);
   if (skip_special_tokens) {
     for (const AddedToken& a : added_tokens_)
       if (a.id == id && a.special) return {};

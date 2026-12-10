@@ -55,7 +55,7 @@ int pick_rocev2_gid(ibv_context* ctx, int port) {
 
 }  // namespace
 
-VerbsDevice::VerbsDevice(const std::string& name_hint, std::string* error) {
+VerbsDevice::VerbsDevice(const std::string& name_hint, std::string* error, int gid_index) {
   int count = 0;
   ibv_device** list = ibv_get_device_list(&count);
   if (!list || count == 0) {
@@ -110,7 +110,7 @@ VerbsDevice::VerbsDevice(const std::string& name_hint, std::string* error) {
     return;
   }
 
-  gid_idx_ = configured_gid_index(name_);
+  gid_idx_ = gid_index >= 0 ? gid_index : configured_gid_index(name_);
   if (gid_idx_ < 0) gid_idx_ = pick_rocev2_gid(ctx_, port_);
   if (ibv_query_gid(ctx_, port_, gid_idx_, &gid_) != 0) {
     *error = "query_gid failed on " + name_ + " idx=" + std::to_string(gid_idx_);
@@ -392,6 +392,42 @@ bool RcLane::post_write(BusPool pool, const void* local, uint32_t lkey,
   ibv_send_wr* bad = nullptr;
   if (ibv_post_send(qp, &wr, &bad) != 0) {
     *error = "row WRITE post failed errno=" + std::to_string(errno);
+    return false;
+  }
+  return true;
+}
+
+bool RcLane::post_write_flagged(BusPool pool, const void* local, uint32_t lkey, uint32_t len,
+                                uint64_t remote_addr, uint32_t flag, uint64_t flag_remote_addr,
+                                uint32_t rkey, bool flag_signaled, std::string* error) {
+  ibv_qp* qp = qp_[pool == BusPool::kLatency ? 0 : 1];
+  const uint32_t cell[kBusWriteFlagBytes / 4] = {flag, ~flag, 0, 0};
+  ibv_sge flag_sge{};
+  flag_sge.addr = reinterpret_cast<uint64_t>(cell);
+  flag_sge.length = kBusWriteFlagBytes;
+  ibv_send_wr flag_wr{};
+  flag_wr.wr_id = bus_wr_id(pool, BusWr::kWrite, 0);
+  flag_wr.sg_list = &flag_sge;
+  flag_wr.num_sge = 1;
+  flag_wr.opcode = IBV_WR_RDMA_WRITE;
+  flag_wr.send_flags = IBV_SEND_INLINE | (flag_signaled ? IBV_SEND_SIGNALED : 0);
+  flag_wr.wr.rdma.remote_addr = flag_remote_addr;
+  flag_wr.wr.rdma.rkey = rkey;
+  ibv_sge sge{};
+  sge.addr = reinterpret_cast<uint64_t>(local);
+  sge.lkey = lkey;
+  sge.length = len;
+  ibv_send_wr wr{};
+  wr.wr_id = bus_wr_id(pool, BusWr::kWrite, 0);
+  wr.next = &flag_wr;
+  wr.sg_list = &sge;
+  wr.num_sge = 1;
+  wr.opcode = IBV_WR_RDMA_WRITE;
+  wr.wr.rdma.remote_addr = remote_addr;
+  wr.wr.rdma.rkey = rkey;
+  ibv_send_wr* bad = nullptr;
+  if (ibv_post_send(qp, &wr, &bad) != 0) {
+    *error = "row WRITE and flag post failed errno=" + std::to_string(errno);
     return false;
   }
   return true;

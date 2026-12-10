@@ -36,11 +36,11 @@ using DoryReplicatedDigest = ReplicatedDigest;
 // checkpoint's NVFP4 triples, kept packed; the three learned nGPT vectors
 // stay BF16.
 struct DoryAttentionResident {
-  GlmFp4Matrix q_proj;  // [q_size, hidden]
-  GlmFp4Matrix k_proj;  // [kv_size, hidden]
-  GlmFp4Matrix v_proj;  // [kv_size, hidden]
-  GlmFp4Matrix o_proj;  // [hidden, q_size]
-  GlmFp4Matrix g_proj;  // [q_size, hidden] — the attention output gate
+  Fp4Matrix q_proj;  // [q_size, hidden]
+  Fp4Matrix k_proj;  // [kv_size, hidden]
+  Fp4Matrix v_proj;  // [kv_size, hidden]
+  Fp4Matrix o_proj;  // [hidden, q_size]
+  Fp4Matrix g_proj;  // [q_size, hidden] — the attention output gate
   const uint16_t* s_gate = nullptr;      // BF16 [q_size]
   const uint16_t* sqk = nullptr;         // BF16 [q_size]
   const uint16_t* attn_alpha = nullptr;  // BF16 [hidden]
@@ -48,9 +48,9 @@ struct DoryAttentionResident {
 
 // One MLP layer's resident weights.
 struct DoryMlpResident {
-  GlmFp4Matrix gate;  // [intermediate, hidden]
-  GlmFp4Matrix up;    // [intermediate, hidden]
-  GlmFp4Matrix down;  // [hidden, intermediate]
+  Fp4Matrix gate;  // [intermediate, hidden]
+  Fp4Matrix up;    // [intermediate, hidden]
+  Fp4Matrix down;  // [hidden, intermediate]
   const uint16_t* suv_gate = nullptr;  // BF16 [intermediate]
   const uint16_t* suv_up = nullptr;    // BF16 [intermediate]
   const uint16_t* mlp_alpha = nullptr; // BF16 [hidden]

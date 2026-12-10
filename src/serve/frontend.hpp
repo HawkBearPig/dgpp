@@ -14,13 +14,18 @@
 // up by text among the tokenizer's added tokens at construction — the
 // service's parser keys on their ids, the forced tool_choice prefix on
 // their text.
+#include <algorithm>
+#include <stdexcept>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 #include "loaders/minijson.hpp"
 #include "text/chat_template.hpp"
 #include "text/dsv41_prompt.hpp"
 #include "text/dsv4_prompt.hpp"
+#include "text/ergo_prompt.hpp"
 #include "text/tokenizer.hpp"
 #include "text/tool_parser.hpp"
 #include "serve/generation_service.hpp"
@@ -54,7 +59,48 @@ class TextFrontend : public ModelFrontend {
 
   bool template_reads(std::string_view name) const override { return tpl_->reads(name); }
 
+  // The family's declaration that its template takes its own effort names
+  // (ServeFamily::reasoning_efforts): the positive levels, and `off` when
+  // the template has a word of its own for no reasoning. A request then
+  // names one of these levels and gets that level. Every other name is
+  // refused, so no level stands in for another. Without a declaration the
+  // API's names map onto the template's tool format (below).
+  void declare_reasoning_efforts(std::vector<std::string> levels, std::string off = {}) {
+    if (levels.empty() || !tpl_->reads("reasoning_effort"))
+      throw std::invalid_argument("TextFrontend: declared reasoning efforts need a template that reads reasoning_effort");
+    if (!off.empty() && !tpl_->reads("enable_thinking"))
+      throw std::invalid_argument("TextFrontend: a declared off word needs a template with a thinking switch");
+    efforts_ = std::move(levels);
+    effort_off_ = std::move(off);
+  }
+  std::string_view reasoning_off_name() const override { return effort_off_; }
+
   ReasoningSettings reasoning_settings(std::string_view effort) const override {
+    if (!efforts_.empty()) {
+      ReasoningSettings declared;
+      if (effort == "none" || (!effort_off_.empty() && effort == effort_off_)) {
+        if (!tpl_->reads("enable_thinking")) throw std::invalid_argument("this model cannot disable reasoning");
+        declared.enable_thinking = false;
+        return declared;
+      }
+      if (std::find(efforts_.begin(), efforts_.end(), effort) == efforts_.end()) {
+        std::string names;
+        for (const std::string& level : efforts_) names += (names.empty() ? "" : ", ") + level;
+        throw std::invalid_argument("this model has no " + std::string(effort) + " reasoning effort; it takes " + names +
+                                    (effort_off_.empty() ? "" : ", and " + effort_off_ + " or none for no reasoning"));
+      }
+      if (tpl_->reads("enable_thinking")) declared.enable_thinking = true;
+      declared.effort = std::string(effort);
+      return declared;
+    }
+    // Inkling 2's template takes every effort name itself, "none" included
+    // (a thinking effort level of 0, which lowers the reasoning without
+    // switching it off). It reads no thinking switch.
+    if (markers_.tool_format() == dgpp::text::ToolFormat::kInkling) {
+      ReasoningSettings inkling;
+      if (tpl_->reads("reasoning_effort")) inkling.effort = std::string(effort);
+      return inkling;
+    }
     auto out = ModelFrontend::reasoning_settings(effort);
     if (!out.effort) return out;
     // The checkpoint contracts differ: Qwen exposes low/medium/xhigh;
@@ -88,11 +134,18 @@ class TextFrontend : public ModelFrontend {
     for (const dgpp::text::ChatMarker& m : markers_.role_markers) ids.push_back(m.id);
     return ids;
   }
+  // Inkling 2's template writes no generation prompt: the model opens its
+  // turn with "<|message_model|>" itself.
+  int64_t self_opened_turn_marker() const override {
+    return markers_.tool_format() == dgpp::text::ToolFormat::kInkling ? markers_.message_model.id : -1;
+  }
 
  private:
   const dgpp::text::Tokenizer* tok_;
   const dgpp::text::ChatTemplate* tpl_;
   dgpp::text::ChatMarkers markers_;
+  std::vector<std::string> efforts_;  // the family's own positive levels; empty: the tool format's map
+  std::string effort_off_;            // the template's own word for no reasoning, when it has one
 };
 
 // The DeepSeek-V4.1 frontend (docs/deepseek_v41_flash_plan.md G6): the
@@ -161,6 +214,47 @@ class Dsv4Frontend : public ModelFrontend {
 
  private:
   const dgpp::text::Tokenizer* tok_;
+  dgpp::text::ChatMarkers markers_;
+};
+
+// The Amazon Ergo frontend: text/ergo_prompt builds the chat format the
+// checkpoint's template writes, as control-token ids around text that is
+// encoded as message text (it never becomes a control token). The reply's
+// markers are the control tokens the format names: <ctrl1> and <ctrl2> around
+// the reasoning, <ctrl3> and <ctrl4> around a call's JSON object, with
+// <ctrl100> ending the turn as a stop id of the generation config.
+class ErgoFrontend : public ModelFrontend {
+ public:
+  explicit ErgoFrontend(const dgpp::text::Tokenizer* tok) : tok_(tok) {
+    if (tok_ == nullptr) throw std::invalid_argument("ErgoFrontend: the tokenizer must be loaded");
+    controls_ = dgpp::text::ErgoPrompt::controls(*tok_);
+    markers_ = dgpp::text::ErgoPrompt::markers(*tok_);
+  }
+  // Text a client sent (a completion prompt, a stop string): message text.
+  std::vector<int64_t> encode_text(std::string_view text) const override { return tok_->encode_content(text); }
+  std::string decode_ids(const std::vector<int64_t>& ids) const override {
+    return tok_->decode(ids, /*skip_special_tokens=*/true);
+  }
+  bool template_reads(std::string_view name) const override { return dgpp::text::ErgoPrompt::reads(name); }
+  std::string render_chat(const minijson::Value& globals) const override {
+    return dgpp::text::ErgoPrompt::render(globals);
+  }
+  ChatInput prepare_chat(const minijson::Value& globals) const override {
+    return {dgpp::text::ErgoPrompt::encode(*tok_, controls_, globals), {}};
+  }
+  dgpp::text::ChatMarkers markers() const override { return markers_; }
+  // The template writes a string `arguments` between {"name":NAME,"arguments":
+  // and } as it is (text/ergo_prompt.cpp, as the model's own template).
+  bool writes_call_arguments_as_given() const override { return true; }
+  std::vector<int64_t> boundary_token_ids() const override {
+    std::vector<int64_t> ids;
+    for (const dgpp::text::ChatMarker& m : markers_.role_markers) ids.push_back(m.id);
+    return ids;
+  }
+
+ private:
+  const dgpp::text::Tokenizer* tok_;
+  dgpp::text::ErgoPrompt::Controls controls_;
   dgpp::text::ChatMarkers markers_;
 };
 

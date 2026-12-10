@@ -130,8 +130,8 @@ struct GlmDsaLoaderFamily::Builder : WeightBuilder<GlmDsaExpectedTensor> {
     note_read(*s.scales, static_cast<size_t>(rows) * spr * 2);
   }
 
-  GlmPackedMatrix alloc_packed(int64_t rows, int64_t cols, int bits, int scale_fmt) {
-    GlmPackedMatrix q;
+  PackedMatrix alloc_packed(int64_t rows, int64_t cols, int bits, int scale_fmt) {
+    PackedMatrix q;
     q.rows = rows;
     q.cols = cols;
     q.bits = bits;
@@ -144,9 +144,9 @@ struct GlmDsaLoaderFamily::Builder : WeightBuilder<GlmDsaExpectedTensor> {
 
   // Rows [row_start, +rows) of the [N, K] packed matrix `base` (rows are
   // independent: no alignment).
-  GlmPackedMatrix load_packq_rows(const std::string& base, int64_t row_start, int64_t rows) {
+  PackedMatrix load_packq_rows(const std::string& base, int64_t row_start, int64_t rows) {
     const PackedSource s = packed_source(base);
-    GlmPackedMatrix q = alloc_packed(rows, s.K, s.bits, s.scale_fmt);
+    PackedMatrix q = alloc_packed(rows, s.K, s.bits, s.scale_fmt);
     copy_packed_rows(s, row_start, rows, const_cast<uint32_t*>(q.packed), const_cast<uint16_t*>(q.scales), 0);
     return q;
   }
@@ -155,7 +155,7 @@ struct GlmDsaLoaderFamily::Builder : WeightBuilder<GlmDsaExpectedTensor> {
   // `base`, packed: col_start and cols on the triple's group boundaries
   // (a group is also whole words at either width, and whole 32-wide
   // rotation blocks under the codebook format).
-  GlmPackedMatrix load_packq_cols(const std::string& base, int64_t col_start, int64_t cols) {
+  PackedMatrix load_packq_cols(const std::string& base, int64_t col_start, int64_t cols) {
     const PackedSource s = packed_source(base);
     packed_check_cols(cols, s.bits, who.c_str(), s.scale_fmt);
     if (col_start % s.group != 0)
@@ -165,7 +165,7 @@ struct GlmDsaLoaderFamily::Builder : WeightBuilder<GlmDsaExpectedTensor> {
     const size_t wpr_full = static_cast<size_t>(s.K * s.bits / 32), wpr = static_cast<size_t>(cols * s.bits / 32);
     const size_t spr_full = static_cast<size_t>(s.K / s.group), spr = static_cast<size_t>(cols / s.group);
     const size_t w0 = static_cast<size_t>(col_start * s.bits / 32), s0 = static_cast<size_t>(col_start / s.group);
-    GlmPackedMatrix q = alloc_packed(s.N, cols, s.bits, s.scale_fmt);
+    PackedMatrix q = alloc_packed(s.N, cols, s.bits, s.scale_fmt);
     if (copy) {
       const TensorInfo& tw = source(s.words->name);
       const TensorInfo& ts = source(s.scales->name);
@@ -196,7 +196,7 @@ struct GlmDsaLoaderFamily::Builder : WeightBuilder<GlmDsaExpectedTensor> {
   // at 4 bits g64 with the RTN recipe (loaders/packq_quant.hpp) into `q` at
   // row dst_row — only the 4-bit triple lands in the arena.
   void requant_source_int4(const PackedSource& s, int64_t row_start, int64_t rows, int64_t col_start,
-                           int64_t cols, GlmPackedMatrix& q, int64_t dst_row) {
+                           int64_t cols, PackedMatrix& q, int64_t dst_row) {
     if (s.bits != 8 || s.scale_fmt != kPackedScaleBf16G64)
       fail("attention_weights int4 re-encodes the checkpoint's int8 g64 rows only ('" + s.words->name + "')");
     if (col_start % kPackedGroup != 0 || cols % kPackedGroup != 0)
@@ -224,24 +224,24 @@ struct GlmDsaLoaderFamily::Builder : WeightBuilder<GlmDsaExpectedTensor> {
     note_read(*s.words, static_cast<size_t>(rows) * wpr8 * 4);
     note_read(*s.scales, static_cast<size_t>(rows) * spr8 * 2);
   }
-  GlmPackedMatrix requant_rows_int4(const std::string& base, int64_t row_start, int64_t rows) {
+  PackedMatrix requant_rows_int4(const std::string& base, int64_t row_start, int64_t rows) {
     const PackedSource s = packed_source(base);
-    GlmPackedMatrix q = alloc_packed(rows, s.K, 4, kPackedScaleBf16G64);
+    PackedMatrix q = alloc_packed(rows, s.K, 4, kPackedScaleBf16G64);
     requant_source_int4(s, row_start, rows, 0, s.K, q, 0);
     return q;
   }
-  GlmPackedMatrix requant_cols_int4(const std::string& base, int64_t col_start, int64_t cols) {
+  PackedMatrix requant_cols_int4(const std::string& base, int64_t col_start, int64_t cols) {
     const PackedSource s = packed_source(base);
-    GlmPackedMatrix q = alloc_packed(s.N, cols, 4, kPackedScaleBf16G64);
+    PackedMatrix q = alloc_packed(s.N, cols, 4, kPackedScaleBf16G64);
     requant_source_int4(s, 0, s.N, col_start, cols, q, 0);
     return q;
   }
-  GlmPackedMatrix requant_fused_int4(const std::string& a, const std::string& b) {
+  PackedMatrix requant_fused_int4(const std::string& a, const std::string& b) {
     const PackedSource sa = packed_source(a);
     const PackedSource sb = packed_source(b);
     if (sa.K != sb.K || sa.bits != sb.bits || sa.scale_fmt != sb.scale_fmt)
       fail("fused packed rows of '" + a + "' and '" + b + "' disagree");
-    GlmPackedMatrix q = alloc_packed(sa.N + sb.N, sa.K, 4, kPackedScaleBf16G64);
+    PackedMatrix q = alloc_packed(sa.N + sb.N, sa.K, 4, kPackedScaleBf16G64);
     requant_source_int4(sa, 0, sa.N, 0, sa.K, q, 0);
     requant_source_int4(sb, 0, sb.N, 0, sb.K, q, sa.N);
     return q;
@@ -295,12 +295,12 @@ struct GlmDsaLoaderFamily::Builder : WeightBuilder<GlmDsaExpectedTensor> {
     return dst;
   }
   // The packed form of the same stack: q_a's rows then kv_a's, one matrix.
-  GlmPackedMatrix load_packq_fused(const std::string& a, const std::string& b) {
+  PackedMatrix load_packq_fused(const std::string& a, const std::string& b) {
     const PackedSource sa = packed_source(a);
     const PackedSource sb = packed_source(b);
     if (sa.K != sb.K || sa.bits != sb.bits || sa.scale_fmt != sb.scale_fmt)
       fail("fused packed rows of '" + a + "' and '" + b + "' disagree");
-    GlmPackedMatrix q = alloc_packed(sa.N + sb.N, sa.K, sa.bits, sa.scale_fmt);
+    PackedMatrix q = alloc_packed(sa.N + sb.N, sa.K, sa.bits, sa.scale_fmt);
     copy_packed_rows(sa, 0, sa.N, const_cast<uint32_t*>(q.packed), const_cast<uint16_t*>(q.scales), 0);
     copy_packed_rows(sb, 0, sb.N, const_cast<uint32_t*>(q.packed), const_cast<uint16_t*>(q.scales), sa.N);
     return q;
@@ -310,7 +310,7 @@ struct GlmDsaLoaderFamily::Builder : WeightBuilder<GlmDsaExpectedTensor> {
   // rows_slice: rows [start, +count) of every column; else columns
   // [start, +count) of every row; the slice encoded at `bits` with the
   // checkpoint's recipe (loaders/packq_quant.hpp).
-  GlmPackedMatrix requant_bf16(const std::string& base, bool rows_slice, int64_t start, int64_t count,
+  PackedMatrix requant_bf16(const std::string& base, bool rows_slice, int64_t start, int64_t count,
                                int bits) {
     const GlmDsaExpectedTensor& e = expected(base + ".weight");
     if (e.role != GlmDsaTensorRole::Bf16Expert || e.shape.size() != 2)
@@ -322,7 +322,7 @@ struct GlmDsaLoaderFamily::Builder : WeightBuilder<GlmDsaExpectedTensor> {
     if (!rows_slice && start % kPackedGroup != 0)
       fail("requant column slice of '" + base + "' must start on a 64-element group boundary");
     check_range(base, start, count, rows_slice ? N : K);
-    GlmPackedMatrix q = alloc_packed(rows, cols, bits, kPackedScaleBf16G64);
+    PackedMatrix q = alloc_packed(rows, cols, bits, kPackedScaleBf16G64);
     if (copy) {
       const TensorInfo& t = source(e.name);
       const uint16_t* src = static_cast<const uint16_t*>(t.data);
@@ -406,7 +406,7 @@ struct GlmDsaLoaderFamily::Builder : WeightBuilder<GlmDsaExpectedTensor> {
     m.experts.resize(static_cast<size_t>(E) * 3);
     for (int e = 0; e < E; ++e) {
       const std::string ep = p + "experts." + std::to_string(e) + ".";
-      GlmPackedMatrix* t = m.experts.data() + static_cast<size_t>(e) * 3;
+      PackedMatrix* t = m.experts.data() + static_cast<size_t>(e) * 3;
       if (draft) {
         t[0] = requant_bf16(ep + "gate_proj", true, r * I, I, eb);
         t[1] = requant_bf16(ep + "up_proj", true, r * I, I, eb);
@@ -602,7 +602,7 @@ void GlmDsaLoaderFamily::build_globals(const GlmDsaTextConfig& cfg, const GlmDsa
     // rows encoded from the checkpoint's BF16 — the FP8 releases' recipe
     // (loaders/fp8_quant.hpp) — resident beside the head's own form.
     const int64_t H = cfg.hidden_size;
-    GlmQuantMatrix q;
+    QuantMatrix q;
     q.rows = count;
     q.cols = H;
     q.payload = static_cast<const uint8_t*>(bump.alloc(static_cast<size_t>(count) * static_cast<size_t>(H)));

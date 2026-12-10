@@ -24,7 +24,10 @@ void require(bool cond, const std::string& what) {
 }
 
 dgpp::MimoTextConfig release_config() {
-  const auto t = dgpp::minijson::parse(mimo_test::config_json());
+  // A parse's values view the text they came from: it lives until the
+  // config has copied what it keeps.
+  const std::string text = mimo_test::config_json();
+  const auto t = dgpp::minijson::parse(text);
   return dgpp::MimoTextConfig::parse(t.root);
 }
 
@@ -109,8 +112,9 @@ DGPP_TEST(mimo_binding_ignores_the_unserved_classes) {
   require(!dgpp::mimo_ignored_tensor(cfg, "model.layers.3.mlp.experts.0.gate_proj.weight"), "a main layer");
   require(!dgpp::mimo_ignored_tensor(cfg, "lm_head.weight"), "the head");
   require(!dgpp::mimo_ignored_tensor(cfg, "model.mtp.layers.x.enorm.weight"), "a malformed draft index");
-  const auto t = dgpp::minijson::parse(
-      mimo_test::config_json("\"num_nextn_predict_layers\": 3", "\"num_nextn_predict_layers\": 0"));
+  const std::string no_mtp_text =
+      mimo_test::config_json("\"num_nextn_predict_layers\": 3", "\"num_nextn_predict_layers\": 0");
+  const auto t = dgpp::minijson::parse(no_mtp_text);
   const dgpp::MimoTextConfig no_mtp = dgpp::MimoTextConfig::parse(t.root);
   require(dgpp::mimo_ignored_tensor(no_mtp, "model.mtp.layers.0.enorm.weight"), "every draft layer without mtp");
 }

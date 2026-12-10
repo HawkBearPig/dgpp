@@ -62,7 +62,7 @@
 #include "kernels/draft_head.hpp"
 #include "kernels/l2_prefetch.hpp"
 #include "kernels/glm_mhc_launch.hpp"
-#include "kernels/glm_spec.hpp"
+#include "kernels/spec_step.hpp"
 #include "models/dsv41/config.hpp"
 #include "models/dsv41/csa2_layer.hpp"
 #include "models/dsv41/csa2_state.hpp"
@@ -70,7 +70,7 @@
 #include "models/dsv41/engram_tables.hpp"
 #include "models/dsv41/loader.hpp"
 #include "models/glm/mhc.hpp"
-#include "models/glm/moe_layer.hpp"
+#include "models/moe_layer.hpp"
 
 namespace dgpp {
 
@@ -132,6 +132,26 @@ class Dsv41Model : public SessionModel<Dsv41Model> {
     prefill_dense_tile_ = on;
     if (csa2_) csa2_->set_prefill_dense_tile(on);
   }
+  // The prefill rows' activations (engine.prefill_activations): BF16 as the
+  // weights decode (false, the default), or the release's own recipe (true:
+  // "native") — the input of every fp8 and fp4 projection quantized to fp8
+  // e4m3 with a power-of-two scale per 32 values, as the checkpoint's
+  // inference/model.py linear() does before fp8_gemm and fp4_gemm, here as a
+  // quantize-dequantize in front of the BF16-activation kernels
+  // (kernels/act_quant.hpp: the release's multiply up to the order of its
+  // fp32 sum). Covers the CSA2 projections, the attention output before
+  // wo_a, the Engram projection and the routed and shared experts, whose
+  // SwiGLU product takes its route weight before the down projection as in
+  // Expert.forward. Decode rows and the draft stages keep the BF16 chain.
+  // Every model built from here on takes the default.
+  static void set_default_prefill_act_native(bool on) { s_default_prefill_act_native = on; }
+  static bool default_prefill_act_native() { return s_default_prefill_act_native; }
+  void set_prefill_act_native(bool on) {
+    prefill_act_native_ = on;
+    if (csa2_) csa2_->set_prefill_act_qdq(on);
+    if (moe_) moe_->set_act_qdq_fp8_block(on);
+  }
+  bool prefill_act_native() const { return prefill_act_native_; }
   // The prefill walk's window attention (engine.prefill_window): the flash
   // listed kernel (true, the default) or the scalar partial kernel the
   // decode window runs. Every model built from here on takes the default.
@@ -211,7 +231,7 @@ class Dsv41Model : public SessionModel<Dsv41Model> {
   // ---- the session core's hooks --------------------------------------------------
   Outputs run_rows(const RowRun& run);
   void reset_slot_state(int req);
-  GlmSpecSegments spec_segments(int req, int snapshot_row0 = 0) const;
+  SpecSegments spec_segments(int req, int snapshot_row0 = 0) const;
   size_t snapshot_state_bytes() const;
   size_t draft_state_bytes() const { return 0; }
   void write_state_snapshot(int req, uint8_t* dst, int spec_row);
@@ -310,7 +330,7 @@ class Dsv41Model : public SessionModel<Dsv41Model> {
   };
   void build_layer_objects(const Dsv41LayerResident& r);
   Csa2LayerWeights csa2_view(const Dsv41LayerResident& r, int layer) const;
-  static GlmMoeWeights moe_view(const Dsv41MoeResident& m);
+  static MoeWeights moe_view(const Dsv41MoeResident& m);
   Dsv41EngramLayerWeights engram_view(const Dsv41EngramResident& e) const;
   int tail_ordinal(int layer) const;
   int cache_ordinal(int layer) const;
@@ -391,7 +411,7 @@ class Dsv41Model : public SessionModel<Dsv41Model> {
   bool prefetching(bool decode) const {
     return decode && prefetch_.enabled() && loader_.residency() == Dsv41Residency::Resident;
   }
-  void prefetch_fp8(const GlmQuantMatrix& m);
+  void prefetch_fp8(const QuantMatrix& m);
   void prefetch_exl3(const Exl3Matrix& m);
   void prefetch_bf16(const uint16_t* w, size_t bytes, int rows);
   // The lm head's logits (fp32 [rows, lm_vocab_count]) for `rows` hidden
@@ -423,16 +443,16 @@ class Dsv41Model : public SessionModel<Dsv41Model> {
   void* exl3_ws_ = nullptr;  // the EXL3 GEMV's own (head, DSpark main projection); zeroed at allocation
   size_t exl3_ws_bytes_ = 0;
   Dsv41GlobalsResident globals_;
-  GlmMoeConfig moe_cfg_;
+  MoeConfig moe_cfg_;
   GlmMhcConfig mhc_cfg_;
   Csa2Config csa2_cfg_;
   bool embed_sharded_ = false;
   int world_ = 1;
 
   std::unique_ptr<Csa2Layer> csa2_;
-  std::unique_ptr<GlmMoeLayer> moe_;
-  std::unique_ptr<GlmMoeLayer> draft_moe_;  // the draft stages' routed chain (mtp)
-  GlmMoeConfig draft_moe_cfg_;
+  std::unique_ptr<MoeLayer> moe_;
+  std::unique_ptr<MoeLayer> draft_moe_;  // the draft stages' routed chain (mtp)
+  MoeConfig draft_moe_cfg_;
   std::unique_ptr<Dsv41EngramLayer> engram_;
   Dsv41EngramSidecar sidecar_;
   Csa2StatePool pool_;
@@ -479,6 +499,8 @@ class Dsv41Model : public SessionModel<Dsv41Model> {
   bool prefill_bounded_ = s_default_prefill_bounded;
   static inline bool s_default_prefill_dense_tile = true;
   bool prefill_dense_tile_ = s_default_prefill_dense_tile;
+  static inline bool s_default_prefill_act_native = false;
+  bool prefill_act_native_ = s_default_prefill_act_native;
   static inline bool s_default_prefill_window_flash = true;
   bool prefill_window_flash_ = s_default_prefill_window_flash;
   static inline bool s_default_decode_window_flash = true;

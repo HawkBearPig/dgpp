@@ -31,7 +31,7 @@ __global__ void fp4_gemv_kernel(const uint16_t* __restrict__ act,
 }
 
 template <int kRows, typename OutT>
-void launch_rows(const uint16_t* act, size_t act_stride, const GlmFp4Matrix& w,
+void launch_rows(const uint16_t* act, size_t act_stride, const Fp4Matrix& w,
                  OutT* out, int n, int k, cudaStream_t stream) {
   const auto go = [&](auto kc, auto gc) {
     constexpr int K = decltype(kc)::value;
@@ -50,7 +50,7 @@ void launch_rows(const uint16_t* act, size_t act_stride, const GlmFp4Matrix& w,
 }
 
 template <typename OutT>
-void launch(const uint16_t* act, size_t act_stride, const GlmFp4Matrix& w,
+void launch(const uint16_t* act, size_t act_stride, const Fp4Matrix& w,
             OutT* out, int m, int n, int k, cudaStream_t stream) {
   if (m <= 0 || n <= 0) return;
   if (!act || !w.payload || !w.scales || !out)
@@ -83,18 +83,18 @@ void launch(const uint16_t* act, size_t act_stride, const GlmFp4Matrix& w,
 }  // namespace
 
 void launch_fp4_gemv_bf16(const uint16_t* act, size_t act_row_stride_elems,
-                          const GlmFp4Matrix& w, uint16_t* out, int m, int n,
+                          const Fp4Matrix& w, uint16_t* out, int m, int n,
                           int k, cudaStream_t stream) {
   launch<uint16_t>(act, act_row_stride_elems, w, out, m, n, k, stream);
 }
 
 void launch_fp4_gemv_f32(const uint16_t* act, size_t act_row_stride_elems,
-                         const GlmFp4Matrix& w, float* out, int m, int n,
+                         const Fp4Matrix& w, float* out, int m, int n,
                          int k, cudaStream_t stream) {
   launch<float>(act, act_row_stride_elems, w, out, m, n, k, stream);
 }
 
-bool fp4_gemv_accepts(const GlmFp4Matrix& w) {
+bool fp4_gemv_accepts(const Fp4Matrix& w) {
   return w.payload && w.scales && (w.mxfp4() || w.global_scale) && w.cols > 0 &&
          w.cols <= fp4_gemv::kMaxK &&
          fp4_gemv::shape_ok(w.payload, static_cast<int>(w.cols)) &&

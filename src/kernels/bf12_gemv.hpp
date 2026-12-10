@@ -119,7 +119,9 @@ bool bf12_gemv_accepts(const Bf12Matrix& w, int m);
 // the single launch's, so every output is bitwise its own launch — and
 // bitwise the bf16 launch's. A problem whose matrix did not pack
 // (packed.packed == nullptr) runs the bf16 chain on `weight` in its blocks.
-// m in 1..4 with the staged rows inside the smem bound (bf16_gemv_accepts).
+// m in 1..4 with the staged rows inside the smem bound (bf16_gemv_accepts)
+// takes the narrow kernel; five to eight rows, and the narrow counts past
+// the bound, the windowed one (2026-11-28), which takes packed matrices only.
 struct Bf12GemvProblem {
   const uint16_t* act = nullptr;
   size_t act_row_stride = 0;

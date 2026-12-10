@@ -1,7 +1,7 @@
 #pragma once
 // Experimental kernels linked only into moe_prefill_bench. They are not
 // serving alternatives: the measured variants did not clear the service gate.
-#include "kernels/glm_moe_launch.hpp"
+#include "kernels/moe_launch.hpp"
 
 namespace dgpp::bench {
 enum class Variant { kSmallTiles, kCompact, kPersistent };

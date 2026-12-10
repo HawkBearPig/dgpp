@@ -25,7 +25,7 @@ bool full_attn_supported(int dim, int local_heads, int kv_heads);
 
 // The decode form. out fp32 [rows, local_heads, 256]. q bf16 rows of
 // local_heads x dim pairs ([q|gate] interleave, row stride q_row_stride,
-// heads contiguous); caches as qsa_kv_append writes them (kv_heads local);
+// heads contiguous); caches as paged_kv_append writes them (kv_heads local);
 // every query head h reads kv head h / (local_heads / kv_heads). pos int64
 // [rows]: each row's position (a negative position is a padding row: zero
 // output); req_ids [rows] select the block table. `partials` (null, or

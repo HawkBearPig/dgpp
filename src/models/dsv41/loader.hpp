@@ -58,16 +58,16 @@ using Dsv41ReplicatedDigest = ReplicatedDigest;
 constexpr int kDsv41Fp8Block = 32;  // the release's fp8 grid (both axes)
 
 struct Dsv41AttnResident {
-  GlmQuantMatrix wq_a;   // fp8 [q_lora, hidden], replicated
-  GlmQuantMatrix wkv;    // fp8 [head_dim, hidden], replicated
-  GlmQuantMatrix wq_b;   // fp8 [local_heads * head_dim, q_lora]
-  GlmQuantMatrix wo_a;   // fp8 [local_groups * o_lora, heads_per_group * head_dim]
-  GlmQuantMatrix wo_b;   // fp8 [hidden, local_groups * o_lora] (packed columns)
+  QuantMatrix wq_a;   // fp8 [q_lora, hidden], replicated
+  QuantMatrix wkv;    // fp8 [head_dim, hidden], replicated
+  QuantMatrix wq_b;   // fp8 [local_heads * head_dim, q_lora]
+  QuantMatrix wo_a;   // fp8 [local_groups * o_lora, heads_per_group * head_dim]
+  QuantMatrix wo_b;   // fp8 [hidden, local_groups * o_lora] (packed columns)
   const uint16_t* q_norm = nullptr;   // bf16 [q_lora]
   const uint16_t* kv_norm = nullptr;  // bf16 [head_dim]
   const float* attn_sink = nullptr;   // f32 [local_heads]
   // The indexer (index sources) and the index keys (kv sources).
-  GlmQuantMatrix idx_wq_b;              // fp8 [index_heads * 128, q_lora]
+  QuantMatrix idx_wq_b;              // fp8 [index_heads * 128, q_lora]
   const uint16_t* idx_wp = nullptr;     // bf16 [index_heads, hidden]
   const uint16_t* idx_wk = nullptr;     // bf16 [128, head_dim] (kv sources)
   const uint16_t* idx_k_norm = nullptr; // bf16 [128] (kv sources)
@@ -95,8 +95,8 @@ struct Dsv41AttnResident {
 struct Dsv41MoeResident {
   const uint16_t* router = nullptr;     // bf16 [E, hidden]
   const float* router_bias = nullptr;   // f32 [E]
-  GlmQuantMatrix shared[3];             // fp8: w1, w3 [S/W, hidden]; w2 [hidden, S/W]
-  std::vector<GlmFp4Matrix> experts;    // [E * 3]: w1, w3, w2 per expert (MXFP4, inter-sliced)
+  QuantMatrix shared[3];             // fp8: w1, w3 [S/W, hidden]; w2 [hidden, S/W]
+  std::vector<Fp4Matrix> experts;    // [E * 3]: w1, w3, w2 per expert (MXFP4, inter-sliced)
   // The EXL3 pack's experts: [E * 3] gate, up, down per expert and the
   // shared triple, sliced on the intermediate in whole 128-blocks (the
   // uneven split alternating by parity, exl3_expert_block_split: a
@@ -109,7 +109,7 @@ struct Dsv41MoeResident {
   int64_t local_inter = 0;              // this rank's intermediate slice (I/W, or the EXL3 block split's widest)
   int64_t local_shared_inter = 0;       // this rank's shared slice
   // The view-table order the MoE layer expects: gate (w1), up (w3), down (w2).
-  const GlmFp4Matrix& expert(int e, int i) const { return experts[static_cast<size_t>(e) * 3 + i]; }
+  const Fp4Matrix& expert(int e, int i) const { return experts[static_cast<size_t>(e) * 3 + i]; }
 };
 
 struct Dsv41MhcResident {
@@ -124,14 +124,14 @@ struct Dsv41MhcResident {
 struct Dsv41EngramResident {
   bool present = false;
   int table_index = -1;                 // ordinal among the Engram layers
-  GlmQuantMatrix wkv;                   // fp8 [(hc + 1) * hidden, rows_local * head_dim]: this rank's K columns
+  QuantMatrix wkv;                   // fp8 [(hc + 1) * hidden, rows_local * head_dim]: this rank's K columns
   Exl3Matrix wkv_x;                     // the EXL3 pack's (the same K columns)
   const uint16_t* q_weight = nullptr;   // bf16 [hc, hidden]
   const uint16_t* k_weight = nullptr;   // bf16 [hc, hidden]
 };
 
 struct Dsv41DraftResident {
-  GlmQuantMatrix main_proj;                 // stage 0: fp8 [hidden, targets * hidden]
+  QuantMatrix main_proj;                 // stage 0: fp8 [hidden, targets * hidden]
   Exl3Matrix main_proj_x;                   // stage 0, the EXL3 pack
   const uint16_t* main_norm = nullptr;      // stage 0: bf16 [hidden]
   const uint16_t* norm = nullptr;           // last stage: bf16 [hidden]

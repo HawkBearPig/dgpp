@@ -141,21 +141,33 @@ constexpr int kMarkovWarps = 2;
 constexpr int kMarkovRowsPerWarp = 128;
 constexpr int kMarkovStageBytes = 32 * (256 * 2 + 16);  // 32 rows of rank 256 (16 of 512) at a 16-byte row pad
 static_assert(16 * (kMaxRank * 2 + 16) <= kMarkovStageBytes, "the stage holds a batch of the widest rank");
+// Groups a block walks against one read of its rows. A block a group read
+// the head once for every live request: 3.6 ms a pass at four requests on
+// Ergo's 65,536-row slice where one request takes 1.0 ms. Each group's row
+// keeps its own chain, so its values are the same bits.
+constexpr int kMarkovGroups = 4;
 template <int kUnitsPerLane>  // 16-byte units a lane loads per row: 1 (rank <= 256), 2 (rank <= 512)
 __global__ void __launch_bounds__(kMarkovWarps * 32) markov_bias_coalesced_kernel(
     const float* __restrict__ base, int64_t base_group_stride, int block_row, const uint16_t* __restrict__ markov_embed,
     const uint16_t* __restrict__ markov_head, int rank, int vocab_begin, int count, const int64_t* __restrict__ tok,
-    int tok_stride, float* __restrict__ out, int64_t out_group_stride, int rows_out, float* __restrict__ block_max) {
+    int tok_stride, int groups, float* __restrict__ out, int64_t out_group_stride, int rows_out,
+    float* __restrict__ block_max) {
   dgpp_pdl_wait();
   constexpr int kBatchRows = 32 / kUnitsPerLane;
   constexpr int kBatches = kMarkovRowsPerWarp / kBatchRows;
-  const int g = blockIdx.y;
-  __shared__ float e[kMaxRank];
+  const int g0 = static_cast<int>(blockIdx.y) * kMarkovGroups;
+  const int ng = groups - g0 < kMarkovGroups ? groups - g0 : kMarkovGroups;
+  __shared__ float e[kMarkovGroups][kMaxRank];
   __shared__ __align__(16) uint8_t stage[kMarkovWarps][kMarkovStageBytes];
-  __shared__ float s_max[kMarkovWarps];
-  const int64_t t = tok[static_cast<size_t>(g) * tok_stride];
-  for (int r = threadIdx.x; r < rank; r += blockDim.x)
-    e[r] = t < 0 ? 0.f : bf16_bits_to_float(markov_embed[static_cast<size_t>(t) * rank + r]);
+  __shared__ float s_max[kMarkovGroups][kMarkovWarps];
+  int64_t t[kMarkovGroups];
+#pragma unroll
+  for (int gi = 0; gi < kMarkovGroups; ++gi) {
+    t[gi] = gi < ng ? tok[static_cast<size_t>(g0 + gi) * tok_stride] : -1;
+    if (gi < ng)
+      for (int r = threadIdx.x; r < rank; r += blockDim.x)
+        e[gi][r] = t[gi] < 0 ? 0.f : bf16_bits_to_float(markov_embed[static_cast<size_t>(t[gi]) * rank + r]);
+  }
   const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
   const int units = rank / 8;                 // 16-byte units per row
   const int row_stride = rank * 2 + 16;       // the staged row's pitch
@@ -177,7 +189,9 @@ __global__ void __launch_bounds__(kMarkovWarps * 32) markov_bias_coalesced_kerne
   };
   load(0);
   __syncthreads();  // e[] staged
-  float running = -INFINITY;
+  float running[kMarkovGroups];
+#pragma unroll
+  for (int gi = 0; gi < kMarkovGroups; ++gi) running[gi] = -INFINITY;
   for (int b = 0; b < kBatches; ++b) {
 #pragma unroll
     for (int j = 0; j < kBatchRows; ++j)
@@ -191,39 +205,49 @@ __global__ void __launch_bounds__(kMarkovWarps * 32) markov_bias_coalesced_kerne
     __syncwarp();
     const int v = vbase + b * kBatchRows + lane;
     const bool live = lane < kBatchRows && v < count;
-    float val = -INFINITY;
-    if (live) {
-      float acc = 0.f;
-      if (t >= 0) {
-        const uint4* hv = reinterpret_cast<const uint4*>(&stage[warp][static_cast<size_t>(lane) * row_stride]);
-        for (int u = 0; u < units; ++u) {
-          const uint4 q4 = hv[u];
-          const uint32_t q[4] = {q4.x, q4.y, q4.z, q4.w};
+    const uint4* hv = reinterpret_cast<const uint4*>(&stage[warp][static_cast<size_t>(lane) * row_stride]);
 #pragma unroll
-          for (int i = 0; i < 4; ++i) {
-            acc = fmaf(e[8 * u + 2 * i], bf16_bits_to_float(static_cast<uint16_t>(q[i] & 0xFFFFu)), acc);
-            acc = fmaf(e[8 * u + 2 * i + 1], bf16_bits_to_float(static_cast<uint16_t>(q[i] >> 16)), acc);
+    for (int gi = 0; gi < kMarkovGroups; ++gi) {
+      if (gi >= ng) continue;
+      float val = -INFINITY;
+      if (live) {
+        float acc = 0.f;
+        if (t[gi] >= 0) {
+          for (int u = 0; u < units; ++u) {
+            const uint4 q4 = hv[u];
+            const uint32_t q[4] = {q4.x, q4.y, q4.z, q4.w};
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+              acc = fmaf(e[gi][8 * u + 2 * i], bf16_bits_to_float(static_cast<uint16_t>(q[i] & 0xFFFFu)), acc);
+              acc = fmaf(e[gi][8 * u + 2 * i + 1], bf16_bits_to_float(static_cast<uint16_t>(q[i] >> 16)), acc);
+            }
           }
         }
+        const int g = g0 + gi;
+        const float bv = base[static_cast<size_t>(g) * base_group_stride + static_cast<size_t>(block_row) * count + v];
+        val = bv + acc;
+        float* o = out + static_cast<size_t>(g) * out_group_stride + v;
+        for (int j = 0; j < rows_out; ++j) o[static_cast<size_t>(j) * count] = val;
       }
-      const float bv = base[static_cast<size_t>(g) * base_group_stride + static_cast<size_t>(block_row) * count + v];
-      val = bv + acc;
-      float* o = out + static_cast<size_t>(g) * out_group_stride + v;
-      for (int j = 0; j < rows_out; ++j) o[static_cast<size_t>(j) * count] = val;
+      running[gi] = fmaxf(running[gi], val);
     }
-    running = fmaxf(running, val);
     __syncwarp();
   }
   if (block_max != nullptr) {
-    float m = running;
-    for (int off = 16; off > 0; off >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, off));
-    if (lane == 0) s_max[warp] = m;
+#pragma unroll
+    for (int gi = 0; gi < kMarkovGroups; ++gi) {
+      float m = running[gi];
+      for (int off = 16; off > 0; off >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, off));
+      if (lane == 0) s_max[gi][warp] = m;
+    }
     __syncthreads();
     if (threadIdx.x == 0) {
-      float bm = s_max[0];
+      for (int gi = 0; gi < ng; ++gi) {
+        float bm = s_max[gi][0];
 #pragma unroll
-      for (int ww = 1; ww < kMarkovWarps; ++ww) bm = fmaxf(bm, s_max[ww]);
-      block_max[static_cast<size_t>(g) * gridDim.x + blockIdx.x] = bm;
+        for (int ww = 1; ww < kMarkovWarps; ++ww) bm = fmaxf(bm, s_max[gi][ww]);
+        block_max[static_cast<size_t>(g0 + gi) * gridDim.x + blockIdx.x] = bm;
+      }
     }
   }
 }
@@ -378,14 +402,16 @@ void dsv41_dspark_markov_bias(const float* base, int64_t base_group_stride, int 
   // slice 16-byte aligned); the per-thread kernel otherwise.
   const bool aligned = (rank % 8) == 0 && (reinterpret_cast<uintptr_t>(markov_head) & 15u) == 0 &&
                        ((static_cast<size_t>(vocab_begin) * rank * 2) % 16) == 0;
+  // The coalesced forms' blocks each walk kMarkovGroups groups.
+  const dim3 cgrid(grid.x, static_cast<unsigned>((groups + kMarkovGroups - 1) / kMarkovGroups));
   if (aligned && rank <= 256) {
-    markov_bias_coalesced_kernel<1><<<grid, kMarkovWarps * 32, 0, stream>>>(
-        base, base_group_stride, block_row, markov_embed, markov_head, rank, vocab_begin, count, tok, tok_stride, out,
-        out_group_stride, rows_out, block_max);
+    markov_bias_coalesced_kernel<1><<<cgrid, kMarkovWarps * 32, 0, stream>>>(
+        base, base_group_stride, block_row, markov_embed, markov_head, rank, vocab_begin, count, tok, tok_stride, groups,
+        out, out_group_stride, rows_out, block_max);
   } else if (aligned && rank <= 512) {
-    markov_bias_coalesced_kernel<2><<<grid, kMarkovWarps * 32, 0, stream>>>(
-        base, base_group_stride, block_row, markov_embed, markov_head, rank, vocab_begin, count, tok, tok_stride, out,
-        out_group_stride, rows_out, block_max);
+    markov_bias_coalesced_kernel<2><<<cgrid, kMarkovWarps * 32, 0, stream>>>(
+        base, base_group_stride, block_row, markov_embed, markov_head, rank, vocab_begin, count, tok, tok_stride, groups,
+        out, out_group_stride, rows_out, block_max);
   } else {
     markov_bias_kernel<<<grid, 256, 0, stream>>>(base, base_group_stride, block_row, markov_embed, markov_head, rank,
                                                  vocab_begin, count, tok, tok_stride, out, out_group_stride, rows_out,

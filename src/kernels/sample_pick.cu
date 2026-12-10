@@ -178,12 +178,14 @@ struct RowSpec {
 // allowed count (0: unconstrained), the words after it the bitmask over
 // [0, vocab_size). A constrained row takes the full path — its greedy
 // argmax must respect the mask too.
+// `first`: the request's first row of a ragged batch, where positions is
+// indexed by row (-1: the uniform layout, q * position_stride).
 __device__ inline RowSpec row_spec(const SampleSpec* specs, int q, const int64_t* positions,
                                    int position_stride, const uint32_t* masks, int mask_stride,
-                                   int row, bool draft, const int32_t* request_map) {
+                                   int row, bool draft, const int32_t* request_map, int first = -1) {
   const int req = request_map ? request_map[q] : q;
   RowSpec rs;
-  rs.active = req >= 0 && (positions == nullptr || positions[q * position_stride] >= 0);
+  rs.active = req >= 0 && (positions == nullptr || positions[first >= 0 ? first : q * position_stride] >= 0);
   rs.spec = req >= 0 ? specs[req] : SampleSpec{};
   // The draft pick samples at the draft temperature (SampleSpec).
   if (draft && rs.spec.draft_temperature > 0.0f && rs.spec.temperature > 0.0f)
@@ -211,6 +213,23 @@ __device__ inline RowSpec row_spec(const SampleSpec* specs, int q, const int64_t
 
 __device__ inline bool mask_allows(const uint32_t* mask, int id) {
   return ((mask[id >> 5] >> (id & 31)) & 1u) != 0u;
+}
+
+// A pass row's request and that request's first row: the uniform layout,
+// or a ragged batch's spans (request q's rows at [spans[2 q], + spans[2 q +
+// 1]), contiguous and in request order, so a short scan finds the owner).
+struct RowOwner {
+  int q;
+  int row0;
+};
+__device__ __forceinline__ RowOwner row_owner(int row, int rows_per_request, const int32_t* __restrict__ spans) {
+  if (spans == nullptr) {
+    const int q = row / rows_per_request;
+    return {q, q * rows_per_request};
+  }
+  int q = 0;
+  while (row >= spans[2 * q] + spans[2 * q + 1]) ++q;
+  return {q, spans[2 * q]};
 }
 
 // Row t's context count of id v: the request's table (every token
@@ -252,17 +271,19 @@ __global__ void __launch_bounds__(kChunkThreads)
                           const int32_t* __restrict__ counts, const float* __restrict__ bias,
                           const uint32_t* __restrict__ masks, int mask_stride,
                           double* __restrict__ maxes, const PickVerdict* __restrict__ row_select,
-                          int source_row_stride, const int32_t* request_map) {
+                          int source_row_stride, const int32_t* request_map,
+                          const int32_t* __restrict__ spans) {
   dgpp_pdl_wait();
   __shared__ float fred[32];
   __shared__ uint64_t kred[32];
   const int c = blockIdx.x;
   const int row = blockIdx.y;
-  const int q = row / rows_per_request;
+  const RowOwner owner = row_owner(row, rows_per_request, spans);
+  const int q = owner.q;
   const int req = request_map ? request_map[q] : q;
-  const int t = row % rows_per_request;
+  const int t = row - owner.row0;
   const RowSpec rs = row_spec(specs, q, positions, position_stride, masks, mask_stride, row,
-                              row_select != nullptr, request_map);
+                              row_select != nullptr, request_map, spans != nullptr ? owner.row0 : -1);
   const int nchunks = gridDim.x;
   float* slice = logits + source_row(row, q, rows_per_request, row_select,
                                      source_row_stride) * vocab_count;
@@ -287,7 +308,7 @@ __global__ void __launch_bounds__(kChunkThreads)
     float l = slice[i];
     if (rs.penalized && counts != nullptr) {
       const int32_t cnt = context_count(counts + static_cast<size_t>(req) * vocab_size,
-                                        vocab_begin + i, fed, q * rows_per_request, t);
+                                        vocab_begin + i, fed, owner.row0, t);
       if (cnt != 0) {
         l = penalize(l, cnt, rs.spec);
         slice[i] = l;
@@ -325,15 +346,16 @@ __global__ void __launch_bounds__(kChunkThreads)
                            const uint32_t* __restrict__ masks, int mask_stride,
                            const double* __restrict__ maxes, double* __restrict__ partials,
                            const PickVerdict* __restrict__ row_select, int source_row_stride,
-                           const int32_t* request_map) {
+                           const int32_t* request_map, const int32_t* __restrict__ spans) {
   dgpp_pdl_wait();
   __shared__ double terms[kChunkThreads];
   __shared__ float fred[32];
   const int c = blockIdx.x;
   const int row = blockIdx.y;
-  const int q = row / rows_per_request;
+  const RowOwner owner = row_owner(row, rows_per_request, spans);
+  const int q = owner.q;
   const RowSpec rs = row_spec(specs, q, positions, position_stride, masks, mask_stride, row,
-                              row_select != nullptr, request_map);
+                              row_select != nullptr, request_map, spans != nullptr ? owner.row0 : -1);
   if (!rs.sampled) return;
   const int nchunks = gridDim.x;
   float m = -INFINITY;
@@ -504,7 +526,7 @@ __global__ void __launch_bounds__(kLocalThreads) sample_local_kernel(
     int mask_stride, const double* __restrict__ maxes, const double* __restrict__ partials,
     int nchunks, const uint64_t* __restrict__ carry_digest, uint16_t* __restrict__ table,
     PickLocal* __restrict__ locals, const PickVerdict* __restrict__ row_select,
-    int source_row_stride, const int32_t* request_map) {
+    int source_row_stride, const int32_t* request_map, const int32_t* __restrict__ spans) {
   dgpp_pdl_wait();
   __shared__ uint32_t hist[kRadixBins];
   __shared__ int found[3];
@@ -521,12 +543,13 @@ __global__ void __launch_bounds__(kLocalThreads) sample_local_kernel(
   __shared__ uint64_t kred[32];
 
   const int row = blockIdx.x;
-  const int q = row / rows_per_request;
+  const RowOwner owner = row_owner(row, rows_per_request, spans);
+  const int q = owner.q;
   const int tid = threadIdx.x;
   const size_t group = device_sample_rank_group_slots(candidates);
   const size_t row_slots = static_cast<size_t>(world) * group;
   const RowSpec rs = row_spec(specs, q, positions, position_stride, masks, mask_stride, row,
-                              row_select != nullptr, request_map);
+                              row_select != nullptr, request_map, spans != nullptr ? owner.row0 : -1);
   uint16_t* row_base = table + static_cast<size_t>(row) * row_slots;
   uint16_t* mine = row_base + static_cast<size_t>(rank) * group;
   const float* slice = logits + source_row(row, q, rows_per_request, row_select,
@@ -570,6 +593,7 @@ __global__ void __launch_bounds__(kLocalThreads) sample_local_kernel(
         encode_digits(slot + kPickLogitDigits, static_cast<uint64_t>(best_id),
                       kPickIdDigits);
       } else {
+        encode_digits(slot, kSampleEmptyLogitBits, kPickLogitDigits);
         encode_digits(slot + kPickLogitDigits, kSampleEmptyId, kPickIdDigits);
       }
     }
@@ -770,6 +794,7 @@ __global__ void __launch_bounds__(kLocalThreads) sample_local_kernel(
         encode_digits(slot + kPickLogitDigits, static_cast<uint64_t>(id),
                       kPickIdDigits);
       } else {
+        encode_digits(slot, kSampleEmptyLogitBits, kPickLogitDigits);
         encode_digits(slot + kPickLogitDigits, kSampleEmptyId, kPickIdDigits);
       }
     }
@@ -1275,13 +1300,13 @@ constexpr size_t kVerdictDynamicSmemBytes =
 
 __global__ void __launch_bounds__(kVerdictThreads) sample_verdict_kernel(
     const uint16_t* __restrict__ table, int rows, int world, int candidates, int vocab_size,
-    SampleSpec* __restrict__ specs, int rows_per_request, const int64_t* __restrict__ fed,
+    SampleSpec* __restrict__ specs, int uniform_rows, const int64_t* __restrict__ fed,
     const int64_t* __restrict__ positions, int position_stride, int32_t* __restrict__ counts,
     const uint32_t* __restrict__ masks, int mask_stride, PickVerdict* __restrict__ verdicts,
     PickVerdict* __restrict__ device_verdicts, SampleOutcome* __restrict__ outcomes,
     const DraftProposal* __restrict__ proposals_in, DraftProposal* __restrict__ proposals_out,
     DraftProposal* __restrict__ proposals_out_host, int draft_index, const int32_t* request_map,
-    int block_verify) {
+    int block_verify, const int32_t* __restrict__ spans) {
   dgpp_pdl_wait();
   // One row's split composite keys at a time (hi = ~primary, lo = id; the
   // empty slot is the maximal key) — the merge is per row, and T rows of
@@ -1323,10 +1348,15 @@ __global__ void __launch_bounds__(kVerdictThreads) sample_verdict_kernel(
 
   const int q = blockIdx.x;
   const int req = request_map ? request_map[q] : q;
-  const int row0 = q * rows_per_request;
+  // The request's rows: its span of a ragged batch (positions then indexed
+  // by row), or its share of the uniform layout. Everything below works on
+  // the request's own count.
+  const int row0 = spans != nullptr ? spans[2 * q] : q * uniform_rows;
+  const int rows_per_request = spans != nullptr ? spans[2 * q + 1] : uniform_rows;
   const int tid = threadIdx.x;
   const size_t group = device_sample_rank_group_slots(candidates);
-  const bool active = req >= 0 && (positions == nullptr || positions[q * position_stride] >= 0);
+  const bool active =
+      req >= 0 && (positions == nullptr || positions[spans != nullptr ? row0 : q * position_stride] >= 0);
   if (!active) {
     if (tid == 0) {
       PickVerdict v;
@@ -1383,12 +1413,12 @@ __global__ void __launch_bounds__(kVerdictThreads) sample_verdict_kernel(
                              static_cast<size_t>(j) * kPickSlotsPerRank;
       const uint32_t id = static_cast<uint32_t>(
           decode_digits(slot + kPickLogitDigits, kPickIdDigits));
-      if (id >= static_cast<uint32_t>(vocab_size)) {
+      const uint32_t logit_bits = static_cast<uint32_t>(decode_digits(slot, kPickLogitDigits));
+      if (id >= static_cast<uint32_t>(vocab_size) || logit_bits == kSampleEmptyLogitBits) {
         c_hi[i] = kSplitMax;
         c_lo[i] = kSplitMax;
       } else {
-        const float l = __uint_as_float(
-            static_cast<uint32_t>(decode_digits(slot, kPickLogitDigits)));
+        const float l = __uint_as_float(logit_bits);
         c_hi[i] = ~primary_key(l);
         c_lo[i] = id;
         atomicAdd(&total[t], 1);
@@ -1943,9 +1973,11 @@ void device_sample_local(float* logits, int rows, int vocab_count, int vocab_beg
                          const uint32_t* masks, int mask_stride, const uint64_t* carry_digest,
                          uint16_t* table, PickLocal* locals, double* scratch, cudaStream_t stream,
                          const PickVerdict* row_select, int source_row_stride,
-                         const int32_t* request_map) {
+                         const int32_t* request_map, const int32_t* spans) {
   check_common(rows, world, rank, candidates, rows_per_request,
                "glm_sample_local");
+  if (spans != nullptr && (row_select != nullptr || request_map != nullptr))
+    throw std::invalid_argument("glm_sample_local: a ragged batch takes no row selection or request map");
   if (row_select != nullptr &&
       (rows_per_request != 1 || source_row_stride < 1))
     throw std::invalid_argument(
@@ -1969,7 +2001,7 @@ void device_sample_local(float* logits, int rows, int vocab_count, int vocab_beg
         "row block has threads");
   if (positions != nullptr && position_stride < 1)
     throw std::invalid_argument("glm_sample_local: position stride");
-  if (rows % rows_per_request != 0)
+  if (spans == nullptr && rows % rows_per_request != 0)
     throw std::invalid_argument("glm_sample_local: rows per request");
   double* maxes = scratch;
   double* partials = scratch + static_cast<size_t>(rows) * nchunks;
@@ -1977,16 +2009,16 @@ void device_sample_local(float* logits, int rows, int vocab_count, int vocab_beg
   sample_prepare_kernel<<<chunk_grid, kChunkThreads, 0, stream>>>(
       logits, vocab_count, vocab_begin, vocab_size, specs, rows_per_request, fed, positions,
       position_stride, counts, bias, masks, mask_stride, maxes, row_select, source_row_stride,
-      request_map);
+      request_map, spans);
   DGPP_CUDA_OK(cudaGetLastError());
   sample_partials_kernel<<<chunk_grid, kChunkThreads, 0, stream>>>(
       logits, vocab_count, specs, rows_per_request, positions, position_stride, masks, mask_stride,
-      maxes, partials, row_select, source_row_stride, request_map);
+      maxes, partials, row_select, source_row_stride, request_map, spans);
   DGPP_CUDA_OK(cudaGetLastError());
   sample_local_kernel<<<rows, kLocalThreads, 0, stream>>>(
       logits, rows, vocab_count, vocab_begin, rank, world, candidates, specs, rows_per_request,
       positions, position_stride, masks, mask_stride, maxes, partials, nchunks, carry_digest, table,
-      locals, row_select, source_row_stride, request_map);
+      locals, row_select, source_row_stride, request_map, spans);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
@@ -2010,9 +2042,11 @@ void device_sample_verdict(const uint16_t* table, int rows, int world, int rank,
                            SampleOutcome* outcomes, uint64_t* carry_digest, cudaStream_t stream,
                            const DraftProposal* proposals_in, DraftProposal* proposals_out,
                            DraftProposal* proposals_out_host, int draft_index,
-                           const int32_t* request_map, int block_verify) {
+                           const int32_t* request_map, int block_verify, const int32_t* spans) {
   check_common(rows, world, rank, candidates, rows_per_request,
                "glm_sample_verdict");
+  if (spans != nullptr && (proposals_out != nullptr || request_map != nullptr))
+    throw std::invalid_argument("glm_sample_verdict: a ragged batch is a verify of physical slots");
   if (proposals_out != nullptr &&
       (rows_per_request != 1 || draft_index < 0 ||
        draft_index >= kSampleProposalSlots))
@@ -2021,18 +2055,19 @@ void device_sample_verdict(const uint16_t* table, int rows, int world, int rank,
   if (masks != nullptr && mask_stride < device_sample_mask_words(vocab_size))
     throw std::invalid_argument("glm_sample_verdict: mask stride");
   if (requests < 1 || requests > kPickMaxRequests ||
-      requests * rows_per_request != rows)
+      (spans == nullptr ? requests * rows_per_request != rows
+                        : rows < requests || rows > requests * rows_per_request))
     throw std::invalid_argument("glm_sample_verdict: request shape");
   if (table == nullptr || specs == nullptr || verdicts == nullptr ||
       outcomes == nullptr || carry_digest == nullptr || fed == nullptr)
     throw std::invalid_argument("glm_sample_verdict: null argument");
-  if (positions != nullptr && position_stride < rows_per_request)
+  if (spans == nullptr && positions != nullptr && position_stride < rows_per_request)
     throw std::invalid_argument("glm_sample_verdict: position stride");
   device_sample_verdict_prepare();
   sample_verdict_kernel<<<requests, kVerdictThreads, kVerdictDynamicSmemBytes, stream>>>(
       table, rows, world, candidates, vocab_size, specs, rows_per_request, fed, positions,
       position_stride, counts, masks, mask_stride, verdicts, device_verdicts, outcomes,
-      proposals_in, proposals_out, proposals_out_host, draft_index, request_map, block_verify);
+      proposals_in, proposals_out, proposals_out_host, draft_index, request_map, block_verify, spans);
   DGPP_CUDA_OK(cudaGetLastError());
   const uint16_t* digests =
       table + static_cast<size_t>(rows) * world *

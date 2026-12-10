@@ -64,7 +64,7 @@ hardware, and it belongs next to the deployment, not in a CI job.
 CONFIG=deploy/cluster_qwen-3.8-flash-next_nvfp4_w2_yarn512k.json
 cp deploy/cluster_qwen-3.8-flash-next_nvfp4_w2_yarn512k.example.json "$CONFIG"
 
-# 1. The plan first: it must fit under the 4 GiB headroom on both ranks.
+# 1. The plan first: it must fit under the 3 GiB headroom on both ranks.
 build-release/dgpp-serve --config "$CONFIG" --memory-plan   # or via dgpp-cluster up
 
 # 2. The world up, on an otherwise idle cluster.
@@ -169,7 +169,8 @@ pre-flight check adds, and the YaRN knob itself moves nothing
 
 It does not run in CI, does not install anything, and does not bring the world up
 or down — read the boot log for the two YaRN lines (`serve: request context
-limit …`, and the refusal if the family is not `qwen4_exp`) yourself. It does not
+limit …`, and the refusal if the family is neither `qwen4_exp` nor
+`qwen4_moe`) yourself. It does not
 test a checkpoint that already declares YaRN in its own `rope_parameters`; that
 shape is rejected at load today
 ([qwen38_flash_next_plan.md](qwen38_flash_next_plan.md) §1.9.1). It does not

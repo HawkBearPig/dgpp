@@ -15,7 +15,7 @@
 
 #include "common/cuda_check.hpp"
 #include "common/dtypes.hpp"
-#include "kernels/glm_moe_launch.hpp"
+#include "kernels/moe_launch.hpp"
 #include "moe_prefill_variants.hpp"
 
 using namespace dgpp;

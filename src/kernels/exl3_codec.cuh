@@ -55,7 +55,8 @@ __device__ __forceinline__ uint32_t state_at(const uint32_t* words, int p) {
 // its two n8 fragments: b[0] = positions 0, 1 and b[1] = 2, 3 (column
 // t / 4), b[2] = 4, 5 and b[3] = 6, 7 (column t / 4 + 8). The fixed-width
 // forms read two words per group of states: a group's window — 16 + 3 or
-// 7 times the width bits — never spans three words at these widths (the
+// 7 times the width bits, 30 bits for a lane's eight states at width 2 and
+// 37 at width 3 — never spans three words at these widths (the
 // window starts 8 t bits + width - 16 into the stream; exllamav3's dq8 /
 // dq4 arithmetic), and the states inside the group are shifts of one
 // funnel result.
@@ -63,7 +64,7 @@ template <int kBits>
 __device__ __forceinline__ void lane_fragments(const uint32_t* words, int lane, uint32_t (&b)[4]) {
   constexpr int kWords = 8 * kBits;
   uint32_t w[8];
-  if constexpr (kBits == 3) {
+  if constexpr (kBits == 2 || kBits == 3) {
     const int b1 = (lane * 8 + 257) * kBits;  // one past position 0's last bit
     const int b0 = b1 - 16;
     const int b2 = b1 + kBits * 7;

@@ -170,4 +170,21 @@ DGPP_TEST(lookup_off_mtp_only_rejects_on_copy_workload) {
   require(accepted == 0, "the wrong drafter never verifies on a copy workload");
 }
 
+DGPP_TEST(lookup_propose_bounded_takes_only_occurrences_out_of_reach) {
+  // 5 6 7 8 occurs at 0..3 and at 10..13, and the suffix is 5 6 7 8 again.
+  const std::vector<int64_t> h = {5, 6, 7, 8, 1, 2, 3, 4, 9, 9, 5, 6, 7, 8, 30, 31, 32, 33, 5, 6, 7, 8};
+  const int64_t n = static_cast<int64_t>(h.size());
+  // Unbounded: the most recent occurrence, whose continuation is 30 31 32 33.
+  const dgpp::LookupDraft recent = dgpp::lookup_propose(h.data(), n, 4, 4, 64, 4);
+  require(recent.match_len == 4 && recent.match_end == 13 && recent.strong, "the most recent occurrence wins");
+  require(recent.drafts == std::vector<int32_t>({30, 31, 32, 33}), "its continuation is proposed");
+  // Bounded at index 9: only the first occurrence counts, whose continuation is 1 2 3 4.
+  const dgpp::LookupDraft far = dgpp::lookup_propose(h.data(), n, 4, 4, 64, 4, /*last_end=*/9);
+  require(far.match_len == 4 && far.match_end == 3 && far.strong, "an occurrence past the bound does not count");
+  require(far.drafts == std::vector<int32_t>({1, 2, 3, 4}), "the far occurrence's continuation is proposed");
+  // Bounded before any occurrence ends: nothing.
+  const dgpp::LookupDraft none = dgpp::lookup_propose(h.data(), n, 4, 4, 64, 4, /*last_end=*/2);
+  require(none.drafts.empty() && !none.strong, "no occurrence within the bound, no proposal");
+}
+
 }  // namespace

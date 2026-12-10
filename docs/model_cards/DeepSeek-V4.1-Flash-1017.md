@@ -48,9 +48,144 @@ measurement below prices 2048 against it on the same binary.
 
 Four DGX Spark nodes, tensor parallel, the V4.1-Flash template's shape: six
 request slots at DSpark depth 4 with the confidence-scheduled verify depth,
-the bounded prefill (the model's own SWA-replay recipe), the full
-1M-token context. The tokenizer, prompt renderer (`encoding/encoding.py`,
+the bounded prefill (the model's own SWA-replay recipe) with the release's
+activation recipe on prompt rows (`engine.prefill_activations: native`, with
+`engine.prefill_bf16_partials` for the release's BF16 expert rows), the
+full 1M-token context. The tokenizer, prompt renderer (`encoding/encoding.py`,
 no Jinja template) and DSML tool-call format are V4.1-Flash's.
+
+## The expert slot launches (2026-11-10)
+
+A decode pass computes each row's six routed experts and the shared expert
+as slots of two launches, gate and up then down. Three changes to how those
+launches use the memory shorten the pass, and none of them changes a value.
+
+**The shared expert's slots run beside the routed stream.** The slots ran in
+expert order with the shared expert's last, so its blocks ran alone at the
+end of each launch, over weights the routed stream had by then pushed out of
+L2. Every family that computes its shared expert in the slots now interleaves
+them with the first routed slots (`GlmMoeConfig::shared_slots_early`), where
+they compute while the memory streams the routed experts. The EXL3 pack keeps
+the expert order, because its launches compute the shared expert once for all
+rows.
+
+**The down launch keeps the memory busy.** A block of the down launch takes
+a unit of rows, reads it and computes it. It now takes its next unit first
+and prefetches that unit's rows into L2, so the memory streams while the
+block computes.
+
+**One-row launches read the routed gate and up weights as streaming lines.**
+That keeps the prefetched shared expert in L2 under the routed traffic. With
+more rows the launch keeps plain loads, because an expert two rows share is
+served to its second slot from L2.
+
+Measured on four nodes at one request against the same tree without the
+three, in bracketed legs, on the engine's decode steps:
+
+| Class | Pass before | Pass after | Decode tok/s |
+|---|---|---|---|
+| Prose | 35.9 ms | 33.1 ms | 54.7 → 59.2 (+8.3 %) |
+| Chat | 37.8 ms | 35.0 ms | 56.9 → 61.6 (+8.2 %) |
+| Code | 43.7 ms | 40.4 ms | 81.1 → 87.8 (+8.3 %) |
+| JSON | 46.7 ms | 43.1 ms | 89.6 → 97.1 (+8.3 %) |
+| Math | 42.2 ms | 39.1 ms | 86.3 → 93.2 (+8.0 %) |
+| Plain decode, one row | 24.3 ms | 22.6 ms | 41.2 → 44.4 (+7.6 %) |
+
+The accepted rows per pass and the transcripts are identical in every class.
+The streaming loads account for 0.8 percent of the one-row pass. The EXL3
+pack's passes are unchanged.
+
+## The shared expert's own launches (2026-11-12)
+
+The shared expert's weights are the same for every row of a pass. A decode
+launch of two rows or more computes it in two launches of its own instead of
+in a slot per row. The first computes its gate, up and SwiGLU and the second
+its down projection, each for runs of up to four rows that decode every
+weight row once. The layer forks them at its input on a side stream, so they
+start beside the router, and joins them before the expert sum. The routed
+gate, up and down launches then cover the routed slots alone and run the
+kernel forms without the shared expert's branch. One row keeps its shared
+slot beside the routed stream, where it costs almost nothing.
+
+The FP4 down launch also issues a block's own loads before its look-ahead
+takes and prefetches the next unit, which shortens the launch at every row
+count.
+
+No value changes. The shared runs use the same per-row arithmetic as the
+slot form, and `glm_moe_test` holds the two bitwise at two, three, five and
+eighty rows.
+
+Measured on four nodes against the same tree without the two changes, in
+bracketed legs, on the engine's decode steps:
+
+| Load | Before | After | Change |
+|---|---|---|---|
+| One request, prose | 33.2 ms a pass | 32.4 ms | 59.1 → 60.5 tok/s (+2.3 %) |
+| One request, chat | 34.9 ms | 34.2 ms | 61.6 → 62.9 tok/s (+2.1 %) |
+| One request, code | 40.4 ms | 39.3 ms | 87.8 → 90.2 tok/s (+2.7 %) |
+| One request, JSON | 43.0 ms | 41.9 ms | 97.3 → 99.9 tok/s (+2.7 %) |
+| One request, math | 39.1 ms | 38.1 ms | 93.3 → 95.8 tok/s (+2.6 %) |
+| Plain decode, one row, five classes | 22.4 to 22.7 ms | 22.2 ms | +1.2 to +2.2 % |
+| Eight requests, five classes | 93 to 126 tok/s | 103 to 136 tok/s | +5 to +12 % |
+
+The transcripts are identical in every class of every leg. The gain grows
+with the rows a pass carries, because the slot form computed the shared
+expert once per row. At one request the shared launches still cost part of
+what they save: they share the processors with the router and delay the
+routed launch's start by 20 to 30 microseconds a layer.
+
+## The bf16 rounding in device code (2026-11-12)
+
+Dequantizing an FP8 weight rounds the product of its code and its block
+scale to bf16. Device code does that rounding with the GPU's float-to-bf16
+conversion instruction. The FP8 GEMV core, which computes the shared expert,
+and the tensor-core GEMV, which computes the attention projections, round
+two weights with one pack instruction. Host code keeps the integer form of
+the same rounding. The two agree on every float that is not a NaN, and
+`scale_gemm_test` compares them on all 2^32 bit patterns. A NaN stays a NaN
+with the instruction's bit pattern. In the two dequantization loops that
+pattern does not reach an output: the rounded weight only feeds a
+multiply-add or the tensor-core multiply, which return the same NaN
+whatever the operand's pattern was, and `scale_gemm_test` holds the loop's
+accumulators to the integer form's with NaN weights.
+
+The integer form is eight instructions per value. In the FP8 GEMV core that
+was about 130 of the 330 instructions a 16-byte chunk of weights cost, and
+the core is bound by instruction issue whenever its weights come from L2.
+With its weights in L2 the shared expert's first launch takes 11.6
+microseconds at two rows, against 16.4 with the integer form. The prefill
+expert kernels round every weight through the same helper. The prefill gain
+below appears with the instruction in every device kernel and not with the
+two dequantization loops alone.
+
+The shared expert's two launches run one block per SM, which leaves room on
+each SM for the routed launches' blocks, and they issue no prefetch requests
+of their own. Lines requested with the bulk L2 prefetch instruction do not
+stay in L2. A launch 10 microseconds behind the requests found most of them
+gone.
+
+Measured on four nodes against the same tree without these changes, in
+bracketed legs, on the engine's decode steps:
+
+| Load | Before | After | Change |
+|---|---|---|---|
+| One request, prose | 32.5 ms a pass | 30.9 ms | 60.4 → 63.5 tok/s (+5.1 %) |
+| One request, chat | 34.3 ms | 32.8 ms | 62.7 → 65.7 tok/s (+4.8 %) |
+| One request, code | 39.3 ms | 37.5 ms | 90.2 → 94.4 tok/s (+4.6 %) |
+| One request, JSON | 42.0 ms | 40.0 ms | 99.5 → 104.5 tok/s (+5.1 %) |
+| One request, math | 38.1 ms | 36.4 ms | 95.5 → 100.0 tok/s (+4.7 %) |
+| Plain decode, one row, five classes | 22.3 ms | 21.5 to 21.6 ms | +3.2 to +3.7 % |
+| Eight requests, five classes | 96 to 137 tok/s | 104 to 143 tok/s | +0.3 to +7.8 % |
+
+Cold prefill, engine time, the same binaries:
+
+| Prompt | Before | After | Change |
+|---|---|---|---|
+| 2K tokens | 1.08 s | 1.07 s | −1.4 % |
+| 8K tokens | 3.25 s | 3.14 s | −3.4 % |
+| 32K tokens | 12.77 s | 12.24 s | −4.1 % |
+
+The transcripts are identical in every class of every leg.
 
 ## Decode levers (2026-10-18)
 
@@ -652,6 +787,125 @@ B's projection, B's under A's gate and attention; bitwise): 0.413 /
 little work: a block's fold of hidden x 2 bytes per row moves at about
 7 GB/s per rank on the paced bulk path, and block B's accumulation is
 shorter than block A's fold.
+
+## The release's activation recipe on prompt rows (2026-11-26)
+
+The checkpoint's `inference/model.py` quantizes the input of every FP8 and
+MXFP4 projection before it multiplies: FP8 e4m3 values with a power-of-two
+scale per 32 values of the row. The template sets
+`engine.prefill_activations: native`, and every prompt row then takes that
+recipe. The hidden rows are rounded once for `wq_a` and `wkv`, the normed
+low-rank query once for `wq_b` and the indexer's `wq_b`, the attention
+output before `wo_a`, the `wo_a` rows before `wo_b`, the gathered Engram
+rows before `wkv`, and the token rows before each expert's gate and up
+projections. An expert's SwiGLU product takes its route weight, one BF16
+rounding and the same quantization before the down projection, so the
+accumulation adds unweighted rows, which is the order of the release's
+`Expert.forward`. The router, the compressors, the indexer's
+`weights_proj` and the head read unquantized rows, as in the release.
+Decode rows and the draft stages keep BF16 activations. An EXL3 pack has no
+such recipe and is refused with the key at `native`.
+
+The routed experts multiply the quantized operands as they are stored.
+Their three projections run on the GB10's block-scaled tensor-core
+instruction for FP8 against FP4 operands (`kernels/moe_a8w4.hpp`): the
+activation's E4M3 codes and scale bytes against the checkpoint's MXFP4
+codes and scale bytes, accumulated in FP32, which is the release's
+`fp4_gemm`. The kernel takes widths that are multiples of 64, which covers
+this checkpoint at one, two and four ranks. The shared expert's three
+projections run on the same instruction for FP8 against FP8 operands, the
+release's `fp8_gemm`: the same codes against the checkpoint's E4M3 weights,
+whose scales the loader stores as powers of two on a 32 by 32 grid. On one
+GPU at 16,384 rows its gate or up projection takes 1.56 ms against 4.08 ms
+on the BF16-activation kernel, and its down projection 1.82 ms against
+3.45 ms. The attention's dense projections (`wq_a`, `wkv`, `wq_b`, the
+indexer's `wq_b`, `wo_a` and `wo_b`) take the same form over their input's
+codes. In isolation that is 2 to 20 % faster than the tile GEMM over
+rounded BF16 rows, since both run near the 65 TFLOP/s this tile shape can
+be fed at, and it writes one byte a value where the rounding kernel wrote
+two. The Engram projection reads its rounded rows through the rounding
+kernel in front of the BF16-activation GEMM (`kernels/act_quant.hpp`).
+Every scale is a power of two and the release accumulates in FP32, so each
+product is the release's up to the order of the sum. `moe_a8w4_test` holds
+every form to an FP64 sum of the same operands and to the BF16-activation
+kernels on the rounded rows.
+
+The routed launches run over a list of the tiles that hold rows. In most
+layers of this model one expert is among the routes of nearly every token,
+so a grid sized by the longest expert is almost all empty blocks: at 16,384
+tokens 3.8 million blocks for the down projection, under 2 % of them with
+rows. On one GPU at that size the down projection takes 16.2 ms over the
+tile list against 20.0 ms over the grid, and gate or up 10.2 ms against
+11.7 ms. The outputs are bitwise the same.
+
+`engine.prefill_bf16_partials` selects the form of the down projection's
+rows under the recipe. Off, a rank keeps each route's rows in FP32 and
+rounds the token's sum once. On, each route's rows and the shared expert's
+are rounded to BF16 before the sum, which is where the release rounds (its
+`fp4_gemm` and `fp8_gemm` return BF16), applied here to a rank's share of
+the expert. That halves the 2 GB a 16,384-token pass writes and reads back
+per layer, and the down projection takes 12.2 ms. The template turns the
+key on.
+
+Against the release's own layer code on the real weights
+(`tools/dsv41_torch_reference.py` over the engine's dump from
+`dsv41_forward_check`, with `--act-quant` and `--act-native` for the
+recipe), 192 text tokens through the first four layers on one rank, as the
+relative L2 of a layer's output over the rows that route alike:
+
+| Engine prompt rows | Reference | Layer 0 | Layer 1 | Layer 2 | Layer 3 | Rows routed alike |
+|---|---|---|---|---|---|---|
+| BF16 | activation quantization off | 0.0100 | 0.0036 | 0.0025 | 0.0025 | 165 to 178 of 192 |
+| `native` | activation quantization on | 0.0058 | 0.0032 | 0.0020 | 0.0020 | 186 to 189 |
+| `native` | activation quantization off | 0.0179 | 0.0192 | 0.0112 | 0.0093 | 159 to 179 |
+| BF16 | activation quantization on | 0.0193 | 0.0199 | 0.0096 | 0.0083 | 159 to 173 |
+
+The quality set on four nodes, one binary (source `ce34f867` plus this
+change, binary `2a9ad6e4152ebdcd`), the template with `index_topk` 2048 and
+the key the only difference, every rank at zero swap:
+
+| | BF16 | `native` |
+|---|---|---|
+| HumanEval | 156/164 | 158/164 |
+| GSM8K | 294/300 | 292/300 |
+| Extraction | 100/100 | 100/100 |
+
+Four items passed under BF16 only and four under `native` only. That
+binary ran every multiply of the recipe through the rounding kernel. The
+block-scaled kernels compute the same sums in another order.
+
+The template's own settings, `native` with `prefill_bf16_partials` and the
+multiplies on the block-scaled instruction (source `ef56e03b`, binary
+`6766cae6b6e75804`, the same shape), on the first 60 HumanEval items, the
+first 150 GSM8K items and the extraction items, against the two runs above
+on the same items:
+
+| | BF16 | `native` | `native` with `prefill_bf16_partials` |
+|---|---|---|---|
+| HumanEval, first 60 | 57/60 | 58/60 | 58/60 |
+| GSM8K, first 150 | 146/150 | 146/150 | 147/150 |
+| Extraction | 100/100 | 100/100 | 100/100 |
+
+Cold prefill on four nodes (source `ef56e03b`, binary `6766cae6b6e75804`,
+`index_topk` 512 as in the template with a 2 GiB prefix cache, one sample a
+length, every rank at zero swap, engine prefill time). The third column is
+binary `d029c280740c9bf8`, an earlier build of the same code:
+
+| Prompt tokens | BF16 | `native` | `native` with `prefill_bf16_partials` |
+|---|---|---|---|
+| 2,067 | 1.04 s | 1.04 s | 0.95 s |
+| 8,306 | 3.02 s | 2.78 s | 2.70 s |
+| 33,320 | 10.87 s | 10.17 s | 9.81 s |
+| 66,608 | 22.22 s | 20.98 s | 20.30 s |
+
+The first prompt of a boot at a length pays for pages and table rows no
+later prompt pays for. Five further cold prompts of 2,067 tokens on each
+boot had medians of 0.92 s, 0.87 s and 0.84 s.
+
+With `index_topk` 2048 and a 14 GiB prefix cache `native` with
+`prefill_bf16_partials` reads 0.98 s, 3.17 s, 11.85 s and 25.61 s on the
+earlier build. On that boot the engine recalled 8 of 8 codes planted
+through a 53,843-token document and passed 100 of 100 extraction items.
 
 ## Measured (2026-10-20, four nodes): the campaign of record
 

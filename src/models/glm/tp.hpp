@@ -36,7 +36,7 @@
 #include <cuda_runtime.h>
 
 #include "models/glm/loader.hpp"
-#include "models/glm/moe.hpp"
+#include "models/moe.hpp"
 
 namespace dgpp {
 
@@ -49,8 +49,8 @@ struct GlmLayerBound {
   const uint16_t* ln2 = nullptr;
   const KdaLayerWeights* kda = nullptr;   // KDA layers only
   const DsaLayerWeights* dsa = nullptr;   // DSA layers only
-  const GlmQuantMatrix* dense = nullptr;  // dense-MLP layers only
-  const GlmMoeWeights* moe = nullptr;     // MoE layers only
+  const QuantMatrix* dense = nullptr;  // dense-MLP layers only
+  const MoeWeights* moe = nullptr;     // MoE layers only
 };
 
 // quant_rows_view (the row-range view with the 128-aligned scale-grid
@@ -112,12 +112,12 @@ class GlmTpViews {
                    size_t dst_pitch_bytes, size_t width_bytes, size_t rows);
   // Column-slices a quantized [rows, full_cols] matrix into a packed
   // [rows, cols] payload + scale grid at `payload`/`scales` (device).
-  GlmQuantMatrix pack_quant_cols(const GlmQuantMatrix& m, int64_t col_start,
+  QuantMatrix pack_quant_cols(const QuantMatrix& m, int64_t col_start,
                                  int64_t cols, uint8_t* payload,
                                  float* scales);
   // The NVFP4 twin: packed nibbles [rows, cols/2] and per-row scales
   // [rows, cols/16] out of the full matrix; col_start on a 16-block.
-  GlmFp4Matrix pack_fp4_cols(const GlmFp4Matrix& m, int64_t col_start,
+  Fp4Matrix pack_fp4_cols(const Fp4Matrix& m, int64_t col_start,
                              int64_t cols, uint8_t* payload, uint8_t* scales);
   void ensure_expert_pack();
 
@@ -126,7 +126,7 @@ class GlmTpViews {
   DsaConfig dsa_cfg_;
   KdaGeometry kda_geo_;
   DsaGeometry dsa_geo_;
-  GlmMoeConfig moe_cfg_;
+  MoeConfig moe_cfg_;
   int rank_ = 0;
   int world_ = 1;
   int64_t dense_inter_ = 0;  // this rank's dense inter slice
@@ -147,11 +147,11 @@ class GlmTpViews {
   GlmLayerBound bound_{};
   KdaLayerWeights kda_{};
   DsaLayerWeights dsa_{};
-  GlmMoeWeights moe_{};
-  GlmQuantMatrix dense_[3]{};
-  GlmQuantMatrix shared_[3]{};
-  std::vector<GlmQuantMatrix> experts_;  // [n_experts * 3] sliced views (FP8)
-  std::vector<GlmFp4Matrix> experts_fp4_;  // the same, NVFP4 layers
+  MoeWeights moe_{};
+  QuantMatrix dense_[3]{};
+  QuantMatrix shared_[3]{};
+  std::vector<QuantMatrix> experts_;  // [n_experts * 3] sliced views (FP8)
+  std::vector<Fp4Matrix> experts_fp4_;  // the same, NVFP4 layers
 };
 
 }  // namespace dgpp

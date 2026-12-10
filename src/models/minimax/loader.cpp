@@ -48,14 +48,14 @@ struct MinimaxLoaderFamily::Builder : WeightBuilder<MinimaxExpectedTensor> {
 
   // Copy a rectangular MXFP8 slice, preserving both E4M3 payload and the
   // E8M0 scale grid. No scale inversion or conversion occurs at load time.
-  GlmQuantMatrix mxfp8(const std::string& base, int64_t row0, int64_t rows, int64_t col0,
+  QuantMatrix mxfp8(const std::string& base, int64_t row0, int64_t rows, int64_t col0,
                        int64_t cols) {
     const auto& e = expected(base + ".weight");
     const auto& es = expected(base + ".weight_scale_inv");
     check_range(e.name, row0, rows, e.shape.at(0));
     check_range(e.name, col0, cols, e.shape.at(1));
     if (col0 % 32 || cols <= 0 || cols % 32 || rows <= 0) fail("unaligned MXFP8 slice: " + base);
-    GlmQuantMatrix m;
+    QuantMatrix m;
     m.rows = rows;
     m.cols = cols;
     m.scale_block_rows = 1;
@@ -85,10 +85,10 @@ struct MinimaxLoaderFamily::Builder : WeightBuilder<MinimaxExpectedTensor> {
     note_read(es, payload_bytes / 32);
     return m;
   }
-  GlmQuantMatrix rows(const std::string& base, int64_t start, int64_t count) {
+  QuantMatrix rows(const std::string& base, int64_t start, int64_t count) {
     return mxfp8(base, start, count, 0, expected(base + ".weight").shape.at(1));
   }
-  GlmQuantMatrix cols(const std::string& base, int64_t start, int64_t count) {
+  QuantMatrix cols(const std::string& base, int64_t start, int64_t count) {
     return mxfp8(base, 0, expected(base + ".weight").shape.at(0), start, count);
   }
   void mlp(const std::string& p, int64_t i, MinimaxMlpResident& m) {

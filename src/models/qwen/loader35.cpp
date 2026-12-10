@@ -170,12 +170,12 @@ struct Qwen35LoaderFamily::Builder : WeightBuilder<QwenExpectedTensor> {
 
   // FP8 row range into the bump (128-aligned bounds: whole scale rows, so no
   // re-blocking — the scales concatenate exactly like the payload).
-  GlmQuantMatrix load_fp8_native_rows(const std::string& name, int64_t r0, int64_t rn) {
+  QuantMatrix load_fp8_native_rows(const std::string& name, int64_t r0, int64_t rn) {
     Fp8Native s = fp8_source(name);
     check_range(name, r0, rn, s.N);
     if (r0 % 128 != 0 || rn % 128 != 0)
       fail(name + ": fp8 row slice needs 128-aligned bounds");
-    GlmQuantMatrix q;
+    QuantMatrix q;
     q.rows = rn;
     q.cols = s.K;
     q.scale_block_rows = 128;
@@ -203,12 +203,12 @@ struct Qwen35LoaderFamily::Builder : WeightBuilder<QwenExpectedTensor> {
 
   // FP8 column range into the bump (128-aligned; payload rows packed, scale
   // rows packed + widened).
-  GlmQuantMatrix load_fp8_native_cols(const std::string& name, int64_t c0, int64_t cn) {
+  QuantMatrix load_fp8_native_cols(const std::string& name, int64_t c0, int64_t cn) {
     Fp8Native s = fp8_source(name);
     check_range(name + " cols", c0, cn, s.K);
     if (c0 % 128 != 0 || cn % 128 != 0)
       fail(name + ": fp8 column slice needs 128-aligned bounds");
-    GlmQuantMatrix q;
+    QuantMatrix q;
     q.rows = s.N;
     q.cols = cn;
     q.scale_block_rows = 128;
@@ -268,11 +268,11 @@ struct Qwen35LoaderFamily::Builder : WeightBuilder<QwenExpectedTensor> {
 
   // FP8 row segments (each 128-aligned) concatenated into one bump matrix
   // (the GDN's merged in_proj_qkv): payload and scale rows both concatenate.
-  GlmQuantMatrix merge_fp8_segments(const std::string& name, int64_t total_rows, int64_t K,
+  QuantMatrix merge_fp8_segments(const std::string& name, int64_t total_rows, int64_t K,
                                     const std::vector<std::array<int64_t, 3>>& segs) {
     Fp8Native s = fp8_source(name);
     if (K != s.K) fail(name + ": merged width disagrees with the checkpoint");
-    GlmQuantMatrix q;
+    QuantMatrix q;
     q.rows = total_rows;
     q.cols = K;
     q.scale_block_rows = 128;
@@ -360,8 +360,8 @@ struct Qwen35LoaderFamily::Builder : WeightBuilder<QwenExpectedTensor> {
     return s;
   }
 
-  GlmQuantMatrix channel_matrix(const ChannelSource& s, int64_t rows, int64_t cols) {
-    GlmQuantMatrix q;
+  QuantMatrix channel_matrix(const ChannelSource& s, int64_t rows, int64_t cols) {
+    QuantMatrix q;
     q.rows = rows;
     q.cols = cols;
     q.scale_block_rows = 1;
@@ -371,10 +371,10 @@ struct Qwen35LoaderFamily::Builder : WeightBuilder<QwenExpectedTensor> {
 
   // Rows [r0, +rn): payload rows contiguous, one widened F32 scale per row.
   // No 128-alignment contract: a channel matrix slices anywhere.
-  GlmQuantMatrix load_channel_rows(const std::string& module, int64_t r0, int64_t rn) {
+  QuantMatrix load_channel_rows(const std::string& module, int64_t r0, int64_t rn) {
     ChannelSource s = channel_source(module);
     check_range(module, r0, rn, s.N);
-    GlmQuantMatrix q = channel_matrix(s, rn, s.K);
+    QuantMatrix q = channel_matrix(s, rn, s.K);
     q.payload = static_cast<const uint8_t*>(bump.alloc(static_cast<size_t>(rn) * s.K));
     q.scales = static_cast<const float*>(bump.alloc(static_cast<size_t>(rn) * 4));
     if (copy) {
@@ -396,10 +396,10 @@ struct Qwen35LoaderFamily::Builder : WeightBuilder<QwenExpectedTensor> {
 
   // Column range: strided payload rows; the per-row scales are not a sliced
   // axis, so they copy whole.
-  GlmQuantMatrix load_channel_cols(const std::string& module, int64_t c0, int64_t cn) {
+  QuantMatrix load_channel_cols(const std::string& module, int64_t c0, int64_t cn) {
     ChannelSource s = channel_source(module);
     check_range(module + " cols", c0, cn, s.K);
-    GlmQuantMatrix q = channel_matrix(s, s.N, cn);
+    QuantMatrix q = channel_matrix(s, s.N, cn);
     q.payload = static_cast<const uint8_t*>(bump.alloc(static_cast<size_t>(s.N) * cn));
     q.scales = static_cast<const float*>(bump.alloc(static_cast<size_t>(s.N) * 4));
     if (copy) {
@@ -422,11 +422,11 @@ struct Qwen35LoaderFamily::Builder : WeightBuilder<QwenExpectedTensor> {
 
   // Channel-FP8 row segments concatenated (the GDN's merged in_proj_qkv):
   // payload and scale rows both concatenate row-for-row.
-  GlmQuantMatrix merge_channel_segments(const std::string& module, int64_t total_rows, int64_t K,
+  QuantMatrix merge_channel_segments(const std::string& module, int64_t total_rows, int64_t K,
                                         const std::vector<std::array<int64_t, 3>>& segs) {
     ChannelSource s = channel_source(module);
     if (K != s.K) fail(module + ": merged width disagrees with the checkpoint");
-    GlmQuantMatrix q = channel_matrix(s, total_rows, K);
+    QuantMatrix q = channel_matrix(s, total_rows, K);
     q.payload = static_cast<const uint8_t*>(bump.alloc(static_cast<size_t>(total_rows) * K));
     q.scales = static_cast<const float*>(bump.alloc(static_cast<size_t>(total_rows) * 4));
     if (copy) {
@@ -529,11 +529,11 @@ struct Qwen35LoaderFamily::Builder : WeightBuilder<QwenExpectedTensor> {
     note_read(ei, 4);
   }
 
-  GlmFp4Matrix load_fp4_rows(const std::string& module, int64_t r0, int64_t rn, float* global, float* in_slot = nullptr) {
+  Fp4Matrix load_fp4_rows(const std::string& module, int64_t r0, int64_t rn, float* global, float* in_slot = nullptr) {
     Fp4Source s = fp4_source(module);
     check_range(module, r0, rn, s.N);
     const int64_t pc = s.K / 2, sc = s.K / kFp4Group;
-    GlmFp4Matrix q;
+    Fp4Matrix q;
     q.rows = rn;
     q.cols = s.K;
     q.scale_group = kFp4Group;
@@ -558,13 +558,13 @@ struct Qwen35LoaderFamily::Builder : WeightBuilder<QwenExpectedTensor> {
 
   // Whole scale blocks on the sliced axis (16-aligned bounds), every row's
   // payload and scale rows packed.
-  GlmFp4Matrix load_fp4_cols(const std::string& module, int64_t c0, int64_t cn, float* global, float* in_slot = nullptr) {
+  Fp4Matrix load_fp4_cols(const std::string& module, int64_t c0, int64_t cn, float* global, float* in_slot = nullptr) {
     Fp4Source s = fp4_source(module);
     check_range(module + " cols", c0, cn, s.K);
     if (c0 % kFp4Group != 0 || cn % kFp4Group != 0)
       fail(module + ": fp4 column slice needs 16-aligned bounds");
     const int64_t pc = s.K / 2, lc = cn / 2, sc = s.K / kFp4Group, lsc = cn / kFp4Group;
-    GlmFp4Matrix q;
+    Fp4Matrix q;
     q.rows = s.N;
     q.cols = cn;
     q.scale_group = kFp4Group;
@@ -614,7 +614,7 @@ struct Qwen35LoaderFamily::Builder : WeightBuilder<QwenExpectedTensor> {
     note_read(ei, 4);
   }
 
-  GlmFp4Matrix load_fp4_mo_rows(const std::string& base, int64_t r0, int64_t rn,
+  Fp4Matrix load_fp4_mo_rows(const std::string& base, int64_t r0, int64_t rn,
                                 float* global) {
     const QwenExpectedTensor& ep = expected(base + ".weight");
     const QwenExpectedTensor& es = expected(base + ".weight_scale");
@@ -624,7 +624,7 @@ struct Qwen35LoaderFamily::Builder : WeightBuilder<QwenExpectedTensor> {
       fail(base + ".weight_scale: NVFP4 scale grid must be [N, K/16]");
     check_range(base, r0, rn, N);
     const int64_t pc = K / 2, sc = K / kFp4Group;
-    GlmFp4Matrix q;
+    Fp4Matrix q;
     q.rows = rn;
     q.cols = K;
     q.scale_group = kFp4Group;
@@ -647,7 +647,7 @@ struct Qwen35LoaderFamily::Builder : WeightBuilder<QwenExpectedTensor> {
     return q;
   }
 
-  GlmFp4Matrix load_fp4_mo_cols(const std::string& base, int64_t c0, int64_t cn,
+  Fp4Matrix load_fp4_mo_cols(const std::string& base, int64_t c0, int64_t cn,
                                 float* global) {
     const QwenExpectedTensor& ep = expected(base + ".weight");
     const QwenExpectedTensor& es = expected(base + ".weight_scale");
@@ -659,7 +659,7 @@ struct Qwen35LoaderFamily::Builder : WeightBuilder<QwenExpectedTensor> {
     if (es.shape.size() != 2 || es.shape[0] != N || es.shape[1] != K / kFp4Group)
       fail(base + ".weight_scale: NVFP4 scale grid must be [N, K/16]");
     const int64_t pc = K / 2, lc = cn / 2, sc = K / kFp4Group, lsc = cn / kFp4Group;
-    GlmFp4Matrix q;
+    Fp4Matrix q;
     q.rows = N;
     q.cols = cn;
     q.scale_group = kFp4Group;
@@ -689,7 +689,7 @@ struct Qwen35LoaderFamily::Builder : WeightBuilder<QwenExpectedTensor> {
   // A full/GDN projection's row slice in its release's format (the MLP's
   // NVFP4/BF16 forms do not reach here: form_of refuses NVFP4 off the MLP,
   // and the draft layer's BF16 matrices do).
-  GlmQuantMatrix load_attn_rows(const std::string& module, int64_t r0, int64_t rn,
+  QuantMatrix load_attn_rows(const std::string& module, int64_t r0, int64_t rn,
                                 const uint16_t** bf16_out) {
     switch (form_of(module)) {
       case Form::BlockFp8:
@@ -704,7 +704,7 @@ struct Qwen35LoaderFamily::Builder : WeightBuilder<QwenExpectedTensor> {
     return {};
   }
 
-  GlmQuantMatrix load_attn_cols(const std::string& module, int64_t c0, int64_t cn,
+  QuantMatrix load_attn_cols(const std::string& module, int64_t c0, int64_t cn,
                                 const uint16_t** bf16_out) {
     switch (form_of(module)) {
       case Form::BlockFp8:

@@ -12,6 +12,7 @@
 // an engine that supports token masks.
 //
 
+//   POST /v1/responses          stateless text and tool history, named SSE events.
 //   POST /v1/chat/completions   messages[] (developer/system/user/assistant/tool;
 //                               string or content-part content, assistant
 //                               tool_calls and reasoning_content, tool
@@ -21,7 +22,10 @@
 //                               temperature, top_p, presence_penalty,
 //                               frequency_penalty, seed (the OpenAI
 //                               fields) plus top_k, min_p and
-//                               repetition_penalty (HF extensions) —
+//                               repetition_penalty (HF extensions) and
+//                               loop_guidance_strength (a looped model
+//                               under engine.loop_guidance; 0 is the
+//                               model's own logits) —
 //                               every omitted field takes the model's
 //                               generation_config.json default (M6 6b,
 //                               DESIGN §10); temperature 0 is the exact
@@ -95,8 +99,10 @@
 
 #include "loaders/minijson.hpp"
 #include "sched/scheduler.hpp"
+#include "text/call_text.hpp"
 #include "text/tool_parser.hpp"
 #include "serve/http_server.hpp"
+#include "serve/responses.hpp"
 #include "serve/prometheus.hpp"
 #include "serve/rank_metrics.hpp"
 
@@ -152,6 +158,10 @@ class ModelFrontend {
   // a model whose template reads neither control (Flint, 2026-10-22: the
   // model opens its own <think> block) takes a positive effort as a
   // no-op — nothing to set — and refuses "none" as every always-on model.
+  // A family's own word for no reasoning, when its template has one beside
+  // the API's "none" (Qwen4-35B-A3B's "off"). A request may send it where it
+  // sends an effort, and it reads as "none". Empty: the API's names alone.
+  virtual std::string_view reasoning_off_name() const { return {}; }
   virtual ReasoningSettings reasoning_settings(std::string_view effort) const {
     ReasoningSettings out;
     if (effort == "none") {
@@ -170,6 +180,23 @@ class ModelFrontend {
   // turns of one conversation cut at the same positions. Empty: no
   // boundaries (the cache still cuts at chunk multiples).
   virtual std::vector<int64_t> boundary_token_ids() const { return {}; }
+  // A template that writes no generation prompt (Inkling 2): the model
+  // opens its turn with its own role marker, so a prompt carries no marker
+  // at its end and a finished answer stops one token short of the next
+  // speaker's marker. Such a frontend names the model's marker (one of its
+  // boundary tokens). The service then cuts one token before every change
+  // of speaker, and at the last token of a prompt the model will answer:
+  // the positions a prompt's prefill and an answer's close snapshot stand
+  // at, so the next turn and a repeated prompt attach there. -1: the
+  // template writes the generation prompt and the markers are the cuts.
+  virtual int64_t self_opened_turn_marker() const { return -1; }
+  // Whether the template writes a tool call's `arguments` into the prompt
+  // as they are when they arrive as a string (Ergo's does, between
+  // {"name":NAME,"arguments": and }). The service hands such a frontend
+  // the model's own text of a call it wrote earlier in place of the
+  // client's spelling of the same value (ServiceConfig::model_call_text),
+  // and a mapping otherwise.
+  virtual bool writes_call_arguments_as_given() const { return false; }
 };
 
 struct ServiceConfig {
@@ -202,6 +229,12 @@ struct ServiceConfig {
   // JSON object of defaults for supported template kwargs. Requests override
   // the same keys; native history names are never translated into each other.
   std::string default_chat_template_kwargs = "{}";
+  // A tool call in a request's history is written as the model wrote it
+  // when the model wrote that call in an earlier reply and the client sends
+  // the same arguments back in its own spelling (key order, spacing,
+  // escapes): the prompt then repeats the cached reply token for token.
+  // Only on a frontend that writes argument text as given.
+  bool model_call_text = true;
   // The prefix cache's key (M7), reported by /v1/metrics: the tokenizer
   // revision, the template hash and the checkpoint the entries were taken
   // under (the cache is per process; the key names what it is bound to).
@@ -419,9 +452,9 @@ class GenerationService : public HttpHandler,
   bool tool_calls_available() const {
     return markers_.tool_calls_available();
   }
-  bool constraints_available() const {
-    return tool_calls_available() && engine_->supports_constraints();
-  }
+  // The same mask guarantees a JSON answer (response_format json_object and
+  // json_schema).
+  bool constraints_available() const { return tool_calls_available() && engine_->supports_constraints(); }
 
  private:
   using ParserEvent = dgpp::text::ToolCallParser::Event;
@@ -467,6 +500,7 @@ class GenerationService : public HttpHandler,
     uint64_t call_seed = 0;  // tool_call ids: the tag and the choice
     std::string model;
     int64_t created_unix = 0;
+    std::unique_ptr<ResponsesOutput> responses;
     bool chat = false;       // chat route (the parser path) vs legacy
     bool stream = false;
     bool include_usage = false;
@@ -513,6 +547,7 @@ class GenerationService : public HttpHandler,
     size_t last_pass_tokens = 0;
     bool prefix_hit = false;
     int64_t prefix_position = 0;
+    int cache_write_end = 0;  // furthest input token included in a published prefix
     // UTF-8 carries (the soak's find, 2026-09-05): a byte-level BPE token
     // can end inside a multi-byte character, and JSON text must be UTF-8 —
     // an incomplete trailing sequence is held here and prepended to the
@@ -601,6 +636,10 @@ class GenerationService : public HttpHandler,
   // n, stop and logit_bias: validated per the schema, 400
   // naming the field otherwise; logit_bias also needs an engine that can
   // bias the pick and the vocabulary bound.
+  // A request's effort name as the service reads it: one of the API's
+  // names, or the family's own word for no reasoning read as "none".
+  // Empty for any other string.
+  std::optional<std::string> request_reasoning_effort(std::string_view name) const;
   bool parse_n(const dgpp::minijson::Value& body, PreparedRequest& w, int* n);
   bool parse_stop(const dgpp::minijson::Value& body, PreparedRequest& w,
                   std::vector<std::string>* stops);
@@ -620,8 +659,8 @@ class GenerationService : public HttpHandler,
     dgpp::text::ToolSchemas schemas;
     std::vector<std::string> custom_tools;
   };
-  bool parse_chat(const dgpp::minijson::Value& body, PreparedRequest& w,
-                  ChatPlan* plan);
+  bool parse_chat(const dgpp::minijson::Value& body, PreparedRequest& w, ChatPlan* plan,
+                  const ResponsesRequest* responses);
   void enqueue_file_work(const HttpRequest& req, HttpResponseWriter& writer, bool chat,
                          uint64_t tag = 0,
                          std::chrono::steady_clock::time_point arrived = {});
@@ -679,7 +718,10 @@ class GenerationService : public HttpHandler,
   // A request got its slot: the queue-time / prefill-time split.
   void on_admit(const std::string& id, int slot) override;
   // The prompt's structural boundaries: every position (>= 1) holding one
-  // of the frontend's boundary tokens.
+  // of the frontend's boundary tokens. Under a self-opened turn marker
+  // (ModelFrontend::self_opened_turn_marker) a marker that changes the
+  // speaker counts one position earlier, and so does the end of a prompt
+  // the model will answer.
   std::vector<int64_t> prompt_boundaries(const std::vector<int64_t>& prompt) const;
 
   // idle()'s record pump: flushes deltas, finishes done records.
@@ -694,6 +736,10 @@ class GenerationService : public HttpHandler,
   HttpWakeup work_wakeup_;
   // Parsed once at startup; string values borrow storage from cfg_.
   minijson::Value default_chat_template_kwargs_;
+  // The calls the model wrote, by value (null: off, or the frontend does
+  // not write argument text as given). Its own lock: the preparation
+  // workers recall while the engine thread remembers.
+  std::unique_ptr<dgpp::text::CallTextMemory> call_text_;
   FileInputs file_inputs_;
   struct PendingFileWork {
     uint64_t tag;
@@ -709,6 +755,7 @@ class GenerationService : public HttpHandler,
   const ModelFrontend* frontend_;
   dgpp::text::ChatMarkers markers_;
   std::vector<int64_t> boundary_ids_;  // the frontend's, sorted (M7)
+  int64_t turn_marker_id_ = -1;        // the frontend's self-opened turn marker, or -1
   dgpp::sched::Scheduler sched_;  // engine thread only (except try_submit
                                  // under the lock via engine_pass)
   // Engine-thread-only (set once before the loop, read in the observer
@@ -750,6 +797,7 @@ class GenerationService : public HttpHandler,
                                  static_cast<uint64_t>(std::random_device{}())};
   Stats stats_;  // written under mutex_ (cheap, exact)
   bool sampling_available_ = false;
+  bool loop_guidance_available_ = false;  // the engine's model takes a per-request guidance strength
   std::mt19937_64 seed_rng_;  // HTTP thread only (prepared request handoff)
   std::mt19937_64 obfuscation_rng_{std::random_device{}()};  // independent of sampler seeds
 

@@ -1,4 +1,5 @@
 #pragma once
+#include <cstddef>
 #include <cstdint>
 
 namespace dgpp {
@@ -22,6 +23,41 @@ struct BoundaryReducer {
   virtual uint16_t* stage(int /*rows*/, int /*hidden*/) { return nullptr; }
 
   virtual void reduce(uint16_t* partial, int rows, int hidden) = 0;
+
+  // One recorded reduce-scatter of contiguous token rows, or their dissemination after the owner combines them.
+  virtual bool can_partition_tokens(int /*extra_graph_nodes*/) const { return false; }
+  virtual bool token_partition(uint16_t*, int, int, bool) { return false; }
+
+  // An all-gather of `units` units of unit_elems bf16: on entry a rank holds
+  // the units it owns, on return every rank holds all of them, bit for bit.
+  // gather_owner() names a unit's owner. The default deal is `world` equal
+  // contiguous runs in rank order (units a multiple of world), and
+  // gather_dealt() says when the reducer's gather deals a shape otherwise,
+  // so the caller lays its units out by gather_owner(). all_gather() false:
+  // the shape has no gather form here. The caller then folds the buffer
+  // with zeros in the units it does not own, which gives the same bits for
+  // values a sum with zero leaves alone.
+  virtual bool gather_dealt(int /*units*/, size_t /*unit_elems*/) const { return false; }
+  virtual int gather_owner(int unit, int units, size_t /*unit_elems*/, int world) const {
+    return unit / (units / world);
+  }
+  virtual bool all_gather(uint16_t*, int /*units*/, size_t /*unit_elems*/) { return false; }
+
+  // A rider: `elems` more bf16 elements folded by the SAME collective as the
+  // staged partial, for a small payload that would otherwise be a collective
+  // of its own behind it (the runtime adapter's rank-space rows: a second
+  // round trip a boundary, 21 us on four nodes). rider() returns where to
+  // write them, directly behind the partial, or nullptr when the transport
+  // or its slot cannot carry them. reduce_with_rider() then folds the two as
+  // one message. Element for element it is the same sum as two collectives.
+  // The kernel the caller launches behind reduce_with_rider() may run its
+  // preamble (kernels/pdl.cuh) beside the collective: it consumes the rider.
+  virtual uint16_t* rider(const uint16_t* /*partial*/, int /*rows*/, int /*hidden*/, size_t /*elems*/) {
+    return nullptr;
+  }
+  virtual void reduce_with_rider(uint16_t* partial, int rows, int hidden, size_t /*rider_elems*/) {
+    reduce(partial, rows, hidden);
+  }
 
   // The stream-ordered form (2026-09-14, plan D9): reduce() launches the
   // fold on the model's stream after the producing kernels — the model
@@ -49,6 +85,17 @@ struct BoundaryReducer {
   // GPU keeps that work while the host submits the fold. The default folds
   // nothing (false): the caller drains and calls begin_async().
   virtual bool begin_async_after(uint16_t* /*partial*/, int /*rows*/, int /*hidden*/, void* /*ready*/) { return false; }
+
+  // The reduce-scatter form of a prefill-class fold, for a caller that
+  // finishes its work on each unit where the whole sum is and shares the
+  // smaller result with reduce(): partial[units, unit_elems] ends complete
+  // on the rank that owns a unit and keeps this rank's partial elsewhere.
+  // The wire carries the buffer once, not twice. False: this transport or
+  // shape has no such form and nothing was done (call reduce()). The
+  // producing kernels are quiesced, as for reduce().
+  virtual bool reduce_scatter(uint16_t* /*partial*/, int /*units*/, size_t /*unit_elems*/) { return false; }
+  // Whether this rank owns unit `unit` of `units` after reduce_scatter().
+  virtual bool owns_unit(int /*unit*/, int /*units*/, size_t /*unit_elems*/) const { return true; }
 
   // Measurement interface (2026-09-09, the Qwen plan's Q0): one extra collective
   // of `rows x cols` bf16 over a scratch buffer nobody reads, issued right

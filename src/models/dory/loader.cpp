@@ -100,7 +100,7 @@ struct DoryLoaderFamily::Builder : WeightBuilder<DoryExpectedTensor> {
   // The whole [N, K] matrix `base`: the U8 e2m1 pairs, the e4m3 scale grid,
   // and the gathered F32 reciprocal global scale. No slicing: the family is
   // one rank.
-  GlmFp4Matrix load_fp4(const std::string& base) {
+  Fp4Matrix load_fp4(const std::string& base) {
     const DoryExpectedTensor& ep = expected(base + ".weight");
     const DoryExpectedTensor& es = expected(base + ".weight_scale");
     const int64_t N = ep.shape[0];
@@ -109,7 +109,7 @@ struct DoryLoaderFamily::Builder : WeightBuilder<DoryExpectedTensor> {
     if (es.shape[0] != N || es.shape[1] != cols / kFp4Group)
       fail("NVFP4 scale geometry mismatch on " + base);
     const size_t pc = static_cast<size_t>(cols / 2), sc = static_cast<size_t>(cols / kFp4Group);
-    GlmFp4Matrix q;
+    Fp4Matrix q;
     q.rows = N;
     q.cols = cols;
     q.payload = static_cast<const uint8_t*>(bump.alloc(static_cast<size_t>(N) * pc));

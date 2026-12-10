@@ -36,7 +36,9 @@ import shlex
 import hashlib
 import json
 import os
+import re
 import signal
+import shutil
 import subprocess
 import sys
 import threading
@@ -49,6 +51,8 @@ import cluster_process
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SSH_OPTS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=5"]
+# A loader's line about its weight image: "... resident image PATH — 12/64 layers present, ...".
+WEIGHT_IMAGE = re.compile(r"resident image .+? (\d+)/(\d+) layers present")
 
 
 def say(msg=""):
@@ -106,6 +110,7 @@ class Cluster:
             raise ValueError("set model, topology, and HTTP options in the deployment or .env, not --knobs")
         self.replace = getattr(args, "replace", False)
         self.skip_preflight = getattr(args, "skip_preflight", False)
+        self.ready_timeout = getattr(args, "ready_timeout", None)
         # The profiling hook (2026-09-09, the Qwen decode session): rank 0's
         # command line prefixed with CMD (word-split) — e.g. `nsys profile
         # --trace=cuda -o /tmp/r0` — while the peers run bare. The head pid
@@ -188,7 +193,9 @@ class Cluster:
         record = cluster_process.running(self.state_path)
         return record["pid"] if record else None
 
-    def wait_log(self, path, needle, timeout_s, label, proc):
+    def wait_log(self, path, needle, timeout_s, label, proc, build_timeout_s=None):
+        """Wait for `needle` in rank 0's log. With `build_timeout_s`, a rank
+        that says it is building its weight image gets that long instead."""
         started = time.monotonic()
         deadline = started + timeout_s
         next_progress = started + 10
@@ -212,6 +219,15 @@ class Cluster:
             if needle in contents:
                 say(f"{label}: ok ({elapsed}s)")
                 return True
+            if build_timeout_s and build_timeout_s > timeout_s:
+                # The loaders say how much of the image they found. The layers
+                # that are missing are built from the checkpoint before the
+                # rank serves, and the log is silent until that is done.
+                building = [found for found in WEIGHT_IMAGE.findall(contents) if int(found[0]) < int(found[1])]
+                if building:
+                    timeout_s, deadline = build_timeout_s, started + build_timeout_s
+                    say(f"rank 0 is building its weight image ({building[0][0]} of {building[0][1]} layers present): "
+                        f"waiting up to {timeout_s}s for {label}")
             if now >= deadline:
                 say(f"TIMEOUT waiting for {label} ({timeout_s}s); rank 0 log: {path}")
                 self.tail(path, 10, width=None)
@@ -290,8 +306,33 @@ class Cluster:
         # DGPP_NO_SWAP controls the launcher, not the engine. Older binaries
         # reject unknown node_env keys, so keep this policy in the launch
         # environment without changing the server's configuration schema.
+        config = {**server_config(self.cfg), "engine": dict(self.cfg.get("engine", {}))}
+        artifact_files = []
+        engine = config.get("engine", {})
+        source_path = engine.get("runtime_adapter_path")
+        if source_path:
+            if engine.get("runtime_adapters") is not True:
+                raise ValueError("engine.runtime_adapter_path requires engine.runtime_adapters=true")
+            source = Path(expand(source_path))
+            if not source.is_absolute():
+                source = Path(self.deployment_path).parent / source
+            manifest = source / "dgpp_adapter.json"
+            tensors = source / "adapter_model.safetensors"
+            if manifest.stat().st_size > 1024**2 or tensors.stat().st_size > 1024**3 + 1024**2:
+                raise ValueError("runtime adapter exceeds staging budget")
+            identity = hashlib.sha256(manifest.read_bytes()).hexdigest()
+            destination = Path(expand(self.stage_dir)).resolve() / "runtime-adapters" / identity
+            destination.mkdir(parents=True, exist_ok=True)
+            for file in (manifest, tensors):
+                local = destination / file.name
+                if file.resolve() != local:
+                    temporary = local.with_suffix(local.suffix + ".staging")
+                    shutil.copyfile(file, temporary)
+                    os.replace(temporary, local)
+                artifact_files.append(local)
+            engine["runtime_adapter_path"] = str(destination)
         with tempfile.NamedTemporaryFile(mode="w", dir=self.log_dir, delete=False) as resolved:
-            json.dump(server_config(self.cfg), resolved, indent=2)
+            json.dump(config, resolved, indent=2)
             resolved.write("\n")
         os.replace(resolved.name, self.config_path)
         # The namespace is a hash of the deployment file's path; the scan
@@ -316,6 +357,14 @@ class Cluster:
             if self.installed and not self.ssh(host, f"test -x {self.peer_bin}"):
                 say(f"STAGE FAILED: {host} has no {self.peer_bin} (run `dgpp-cluster install` there)")
                 return False
+            if artifact_files:
+                remote = str(artifact_files[0].parent)
+                if not self.ssh(host, "mkdir -p " + shlex.quote(remote)):
+                    return False
+                for file in artifact_files:
+                    if not self.scp_to(host, str(file), str(file), timeout=180):
+                        say(f"STAGE FAILED to {host} (runtime adapter)")
+                        return False
             if not self.scp_to(host, self.config_path, f"{self.stage_dir}/cluster.json"):
                 say(f"STAGE FAILED to {host}")
                 return False
@@ -425,7 +474,16 @@ class Cluster:
             for rank, host in self.peers:
                 if not self.remote_control("status", rank, host):
                     say(f"WARN: peer rank {rank} not observed on {host}")
-        if not self.wait_log(r0, f"listening on :{self.http}", 600, "rank 0 serving", proc):
+        verify_weights = self.cfg.get("engine", {}).get("runtime_adapter_verify_weights", False)
+        ready_timeout = self.ready_timeout or (1200 if verify_weights else 600)
+        # A first boot builds every rank's weight image from the checkpoint,
+        # which takes as long as the checkpoint is large: 20 minutes has been
+        # seen. Rank 0 says so in its log, and such a boot gets an hour unless
+        # --ready-timeout set the wait.
+        if not self.wait_log(r0, f"listening on :{self.http}", ready_timeout, "rank 0 serving", proc,
+                             build_timeout_s=None if self.ready_timeout else 3600):
+            if proc.poll() is None:
+                say("rank 0 was still starting; up --ready-timeout SECONDS waits longer")
             raise RuntimeError("rank 0 did not become ready")
         bind = self.cfg["http"]["bind_host"]
         client_host = self.nodes[0] if bind == "0.0.0.0" else bind
@@ -655,6 +713,9 @@ def main():
     ap.add_argument("--all", action="store_true",
                     help="down/status: scan every deployment under DGPP_LOG_DIR/deployments; status also includes stopped deployments")
     ap.add_argument("--skip-preflight", action="store_true", help="skip environment checks, not process ownership checks")
+    ap.add_argument("--ready-timeout", type=int, default=None, metavar="SECONDS",
+                    help="up: how long to wait for rank 0 to serve (default: 600, 1200 with weight verification, "
+                         "3600 while rank 0 builds its weight image)")
     ap.add_argument("--local-only", action="store_true", help="doctor: inspect this node without SSH")
     ap.add_argument("--rank", type=int, default=0, help="signal: rank in this deployment")
     ap.add_argument("--signal", choices=("INT", "TERM", "KILL"), default="INT")

@@ -30,12 +30,12 @@
 #include "kernels/moe_w4a4.hpp"
 #include "kernels/fp8_gemm.hpp"
 #include "kernels/gemm.hpp"
-#include "kernels/glm_moe_launch.hpp"
+#include "kernels/moe_launch.hpp"
 #include "kernels/kernels.hpp"
 #include "kernels/mma_gemv.hpp"
 #include "kernels/qwen_mtp.hpp"
 #include "kernels/qwen_norm.hpp"
-#include "kernels/qsa.hpp"
+#include "kernels/paged_kv_append.hpp"
 #include "kernels/scale_gemm.hpp"
 #include "kernels/qwen_vision.hpp"
 #include "models/qwen/image_stage_plan.hpp"
@@ -324,6 +324,7 @@ Qwen35Model::Qwen35Model(const Qwen35TextConfig& cfg, const std::string& checkpo
   init_stream();
   loader_.set_reader_stream(stream_);
   globals_ = loader_.load_globals();
+  loader_.preload_if_requested(loader_preload_threads());
   const int H = cfg_.hidden_size;
   SessionParams sp;
   sp.max_tokens = max_tokens;
@@ -405,7 +406,7 @@ Qwen35Model::Qwen35Model(const Qwen35TextConfig& cfg, const std::string& checkpo
   // Activation scratch at max_tokens rows.
   const size_t M = static_cast<size_t>(max_tokens_);
   // Dense MLP width; the MoE variant runs the routed chain (its own
-  // scratch inside QwenMoeLayer) and needs no dense gate/up tmps.
+  // scratch inside SharedExpertMoeLayer) and needs no dense gate/up tmps.
   const size_t I = cfg_.is_moe ? 0 : static_cast<size_t>(cfg_.intermediate_size);
   DGPP_CUDA_OK(cudaMalloc(&resid_, M * H * 2));
   DGPP_CUDA_OK(cudaMalloc(&x_, M * H * 2));
@@ -415,7 +416,7 @@ Qwen35Model::Qwen35Model(const Qwen35TextConfig& cfg, const std::string& checkpo
     gate_tmp_ = nullptr;
     up_tmp_ = nullptr;
     // The routed chain on this rank's expert slice (norm_topk from config).
-    moe_cfg_ = QwenMoeLayer::routed_config(
+    moe_cfg_ = SharedExpertMoeLayer::routed_config(
         cfg_.hidden_size, static_cast<int>(loader_.geometry().local_moe_inter),
         cfg_.num_experts, cfg_.num_experts_per_tok, cfg_.norm_topk_prob);
   } else {
@@ -894,7 +895,7 @@ void Qwen35Model::build_layer_objects(const Qwen35LayerResident& r) {
       const int table_slots = loader_.residency() == LoaderResidency::Resident
                                   ? cfg_.num_hidden_layers + (mtp_ ? 1 : 0)
                                   : 0;
-      moe_ = std::make_unique<QwenMoeLayer>(moe_view(r.moe), moe_cfg_, gemm_, max_tokens_,
+      moe_ = std::make_unique<SharedExpertMoeLayer>(moe_view(r.moe), moe_cfg_, gemm_, max_tokens_,
                                             max_decode_rows_, table_slots);
     } else {
       moe_->rebind(moe_view(r.moe));
@@ -902,8 +903,8 @@ void Qwen35Model::build_layer_objects(const Qwen35LayerResident& r) {
   }
 }
 
-QwenMoeWeights Qwen35Model::moe_view(const QwenMoeResident& m) {
-  QwenMoeWeights w;
+SharedExpertMoeWeights Qwen35Model::moe_view(const QwenMoeResident& m) {
+  SharedExpertMoeWeights w;
   w.router = m.router;
   w.shared_gate = m.shared_gate;
   w.shared_gate_proj = m.shared[0];
@@ -922,15 +923,15 @@ QwenMoeWeights Qwen35Model::moe_view(const QwenMoeResident& m) {
 
 void Qwen35Model::moe_mlp(const uint16_t* x, uint16_t* out, int tokens,
                           const QwenMoeResident& m, cudaStream_t stream, int table_slot,
-                          bool decode) {
+                          bool decode, const int64_t* positions) {
   if (!moe_) throw std::logic_error("moe_mlp: no MoE layer (build_layer_objects first)");
   // Streaming stacks rebind one shared layer; resident stacks hold every
   // layer — either way the views must match this layer before enqueue.
   moe_->rebind(moe_view(m));
   if (decode)
-    moe_->enqueue_decode(x, out, tokens, stream, table_slot);
+    moe_->enqueue_decode(x, out, tokens, stream, table_slot, nullptr, positions);
   else
-    moe_->enqueue_prefill(x, out, tokens, stream, nullptr);
+    moe_->enqueue_prefill(x, out, tokens, stream, nullptr, positions);
 }
 
 // One GDN slot's boot requant: dequant each blockwise matrix to the bridge,
@@ -939,7 +940,7 @@ void Qwen35Model::requant_gdn_pt(int slot, const QwenGdnResident& w, cudaStream_
   const size_t H = static_cast<size_t>(cfg_.hidden_size);
   const size_t C = static_cast<size_t>(pt_gdn_C_), LV = static_cast<size_t>(pt_gdn_LV_);
   struct Task {
-    const GlmQuantMatrix* src;
+    const QuantMatrix* src;
     uint8_t* dst;
     int n, k;
   };
@@ -967,7 +968,7 @@ void Qwen35Model::requant_full_pt(int slot, const QwenFullAttnResident& w, cudaS
   const size_t QW = static_cast<size_t>(pt_full_QW_), KW = static_cast<size_t>(pt_full_KW_),
                FH = static_cast<size_t>(pt_full_FH_);
   struct Task {
-    const GlmQuantMatrix* src;
+    const QuantMatrix* src;
     uint8_t* dst;
     int n, k;
   };
@@ -1057,7 +1058,7 @@ void Qwen35Model::requant_mlp_pt(int slot, const Qwen35DenseMlpResident& m, cuda
   uint8_t* const dst[3] = {pt_gate_ + static_cast<size_t>(slot) * IH,
                            pt_up_ + static_cast<size_t>(slot) * IH,
                            pt_down_ + static_cast<size_t>(slot) * IH};
-  const GlmQuantMatrix* const src[3] = {&m.gate_fp8, &m.up_fp8, &m.down_fp8};
+  const QuantMatrix* const src[3] = {&m.gate_fp8, &m.up_fp8, &m.down_fp8};
   const int dims[3][2] = {{static_cast<int>(I), static_cast<int>(H)},
                           {static_cast<int>(I), static_cast<int>(H)},
                           {static_cast<int>(H), static_cast<int>(I)}};
@@ -1429,8 +1430,8 @@ size_t Qwen35Model::snapshot_state_bytes() const {
 // gate / up / down of the mixed release's NVFP4 layers, the matrix's `tma`
 // pointing at it; the vector is reserved once so the addresses stay put.
 void Qwen35Model::build_native_fp4_maps() {
-  std::vector<GlmFp4Matrix*> items;
-  const auto take = [&](GlmFp4Matrix& m) {
+  std::vector<Fp4Matrix*> items;
+  const auto take = [&](Fp4Matrix& m) {
     if (m.payload && m.scales && m.global_scale && !m.mxfp4() && dense_w4a4_tma_supported(static_cast<int>(m.cols)))
       items.push_back(&m);
   };
@@ -1442,7 +1443,7 @@ void Qwen35Model::build_native_fp4_maps() {
   }
   native_fp4_tmaps_.clear();
   native_fp4_tmaps_.reserve(items.size());
-  for (GlmFp4Matrix* m : items) {
+  for (Fp4Matrix* m : items) {
     native_fp4_tmaps_.push_back(nvfp4_code_tma_map(m->payload, m->rows, m->cols, 256));
     m->tma = &native_fp4_tmaps_.back();
   }
@@ -1450,8 +1451,8 @@ void Qwen35Model::build_native_fp4_maps() {
 }
 
 void Qwen35Model::build_native_maps() {
-  std::vector<GlmQuantMatrix*> items;
-  const auto take = [&](GlmQuantMatrix& m) {
+  std::vector<QuantMatrix*> items;
+  const auto take = [&](QuantMatrix& m) {
     if (m.payload && m.scales && m.scale_block_rows == 1 && fp8_channel_tma_supported(static_cast<int>(m.cols)))
       items.push_back(&m);
   };
@@ -1473,7 +1474,7 @@ void Qwen35Model::build_native_maps() {
   }
   native_tmaps_.clear();
   native_tmaps_.reserve(items.size());
-  for (GlmQuantMatrix* m : items) {
+  for (QuantMatrix* m : items) {
     native_tmaps_.push_back(fp8_channel_tma_map(m->payload, m->rows, m->cols, 256));
     m->tma = &native_tmaps_.back();
   }
@@ -1574,7 +1575,7 @@ MemoryPlan Qwen35Model::plan_memory(const Qwen35TextConfig& cfg, int max_tokens,
     plan.add("model weights (resident)",
              Qwen35LayerStream::resident_bytes(cfg, rank, world, head, mtp));
     plan.add("loader staging (pinned host, freed when the last layer is resident)", 0,
-             Qwen35LayerStream::staging_plan_bytes(cfg, rank, world, head, mtp));
+             Qwen35LayerStream::staging_plan_bytes(cfg, rank, world, head, mtp, loader_preload_threads()));
   } else {
     size_t largest = 0;
     for (int l = 0; l < cfg.num_hidden_layers; ++l)
@@ -1612,15 +1613,15 @@ MemoryPlan Qwen35Model::plan_memory(const Qwen35TextConfig& cfg, int max_tokens,
   plan.add("layer scratch", std::max(QwenFullAttnLayer::scratch_bytes(qc, lh, lkv, max_tokens),
                                     QwenGdnLayer::scratch_bytes(qc, lk, lv, max_tokens)));
   if (cfg.is_moe) {
-    // Routed NVFP4 chain + BF16 shared tail (QwenMoeLayer): decode slots at
+    // Routed NVFP4 chain + BF16 shared tail (SharedExpertMoeLayer): decode slots at
     // the row ceiling, with a graph route table for each resident layer.
     const Qwen35LocalGeometry geo = Qwen35LocalGeometry::from_config(cfg, rank, world, head);
-    const GlmMoeConfig moe_cfg = QwenMoeLayer::routed_config(
+    const MoeConfig moe_cfg = SharedExpertMoeLayer::routed_config(
         cfg.hidden_size, static_cast<int>(geo.local_moe_inter), cfg.num_experts,
         cfg.num_experts_per_tok, cfg.norm_topk_prob);
     size_t moe_pinned = 0;
     const int moe_tables = residency == LoaderResidency::Resident ? cfg.num_hidden_layers + (mtp ? 1 : 0) : 0;
-    const size_t moe_dev = QwenMoeLayer::scratch_bytes(
+    const size_t moe_dev = SharedExpertMoeLayer::scratch_bytes(
         moe_cfg, geo.local_shared_inter, max_tokens, &moe_pinned, decode_rows, moe_tables);
     plan.add("moe scratch (routed slots, shared expert)", moe_dev, moe_pinned);
   }
@@ -1823,11 +1824,11 @@ void Qwen35Model::materialize_gdn(int req, float* dst, int rows) {
   if (dst == nullptr) DGPP_CUDA_OK(cudaMemsetAsync(gdn_pending_ + req, 0, sizeof(int32_t), stream_));
 }
 
-GlmSpecSegments Qwen35Model::spec_segments(int req, int snapshot_row0) const {
-  GlmSpecSegments segs;
+SpecSegments Qwen35Model::spec_segments(int req, int snapshot_row0) const {
+  SpecSegments segs;
   const auto add = [&](void* dst, const void* snapshots, size_t row_stride, size_t bytes) {
     if (segs.count >= kSpecMaxSegments) throw std::logic_error("spec_segments: too many state families");
-    segs.seg[segs.count++] = GlmSpecSegment{dst, snapshots, row_stride, bytes};
+    segs.seg[segs.count++] = SpecSegment{dst, snapshots, row_stride, bytes};
   };
   const size_t row0 = static_cast<size_t>(snapshot_row0);
   if (num_gdn_ > 0) {
@@ -1978,7 +1979,7 @@ void Qwen35Model::mtp_run_rows(int req, const int64_t* tokens, int64_t first_pos
   uint16_t* mo = stage(mlp_out_, H);
   if (cfg_.is_moe)
     moe_mlp(x_, mo, T, r.moe, stream_, capture ? cfg_.num_hidden_layers : -1,
-            /*decode=*/decode_row);
+            /*decode=*/decode_row, decode_row ? d_pos : nullptr);
   else
     dense_mlp(x_, mo, T, r.mlp, stream_, cfg_.num_hidden_layers, first_pos > 0 && !decode_row, !decode_row);
   fold(mo, H);
@@ -2307,7 +2308,8 @@ Qwen35Model::Outputs Qwen35Model::run_rows(const RowRun& run) {
     qwen_add_rmsnorm_bf16(resid_, ao, r.post_norm, x_, T, H, eps, stream_);
     uint16_t* mo = stage(mlp_out_, H);
     if (cfg_.is_moe)
-      moe_mlp(x_, mo, T, r.moe, stream_, run.capture ? layer : -1, run.decode);
+      moe_mlp(x_, mo, T, r.moe, stream_, run.capture ? layer : -1, run.decode,
+              run.decode || run.decode_spans ? d_pos : nullptr);
     else if (run.num_spans > 0) {
       // Retain the decoder's projection chain. Small reader tails also
       // retain their streaming-MMA recipe when a large neighbor uses the
@@ -2415,7 +2417,7 @@ void Qwen35Model::prefetch_bf16(const uint16_t* w, size_t bytes) {
 }
 
 // The FP8 form's payload and scale grid (adjacent grants of one image).
-void Qwen35Model::prefetch_fp8(const GlmQuantMatrix& q) {
+void Qwen35Model::prefetch_fp8(const QuantMatrix& q) {
   if (q.payload == nullptr) return;
   prefetch_add(q.payload, static_cast<size_t>(q.rows) * static_cast<size_t>(q.cols));
   prefetch_add(q.scales, static_cast<size_t>(q.scale_rows()) * static_cast<size_t>(q.scale_cols()) * 4);
@@ -2548,7 +2550,7 @@ void Qwen35Model::df1_store_features(int T, const int32_t* d_req, const int64_t*
       dflash2_norm_rope_bf16(df1_k_, KV, df1w_.layers[l].k_norm, d_pos + off, df1_inv_freq_,
                              df1_k_, KV, rows, KVH, HD, df1cfg_.rms_norm_eps, stream_);
       const QwenFullAttnCache plane = pool_.view(num_full_ + l);
-      qsa_kv_append(df1_k_, KV, df1_v_, KV, d_req + off, d_pos + off, rows, tables, bpr, bt,
+      paged_kv_append(df1_k_, KV, df1_v_, KV, d_req + off, d_pos + off, rows, tables, bpr, bt,
                     KVH, HD, plane.k_cache, plane.v_cache, nullptr, nullptr, stream_);
     }
   }
@@ -2607,7 +2609,7 @@ void Qwen35Model::df1_block_layers(int req, cudaStream_t stream, bool capture) {
     const QwenFullAttnCache plane = pool_.view(num_full_ + l);
     // The block rows' own k/v join the planes (the prefix context arrived
     // via df1_store_features); single slot, all rows request zero's table.
-    qsa_kv_append(df1_k_, KV, df1_v_, KV, df1_zero_, df1_pos_, QR, table, bpr, bt, KVH,
+    paged_kv_append(df1_k_, KV, df1_v_, KV, df1_zero_, df1_pos_, QR, table, bpr, bt, KVH,
                   HD, plane.k_cache, plane.v_cache, nullptr, nullptr, stream);
     dflash2_block_attn_split(df1_q_, QW, plane.k_cache, plane.v_cache, table, bt, bpr, QR,
                              df1cfg_.attention_window(l), df1_pos_, QR, NH, KVH, HD, scale,
@@ -2845,10 +2847,10 @@ Qwen35Model::RowRun Qwen35Model::df_stage_padded(
     h_req_spans_[2 * s + 1] = kBlock;
   }
   decode_rows_ = kRows;
-  glm_upload_i64(h_token_, d_tokens_, kRows, stream_);
-  glm_upload_i32(h_req_ids_, d_req_ids_, kRows, stream_);
-  glm_upload_i64(h_step_pos_, d_step_pos_, kRows, stream_);
-  glm_upload_i32(h_req_spans_, d_req_spans_, 2 * slots, stream_);
+  spec_upload_i64(h_token_, d_tokens_, kRows, stream_);
+  spec_upload_i32(h_req_ids_, d_req_ids_, kRows, stream_);
+  spec_upload_i64(h_step_pos_, d_step_pos_, kRows, stream_);
+  spec_upload_i32(h_req_spans_, d_req_spans_, 2 * slots, stream_);
   if (slots_out) *slots_out = slots;
   if (offs_out) *offs_out = std::move(offs);
   RowRun run;

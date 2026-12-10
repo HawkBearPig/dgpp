@@ -65,15 +65,16 @@ class HttpResponseWriter {
   // --- SSE streaming ---------------------------------------------------
   // Sends the stream headers and marks the connection chunked.
   void begin_stream(std::string_view content_type = "text/event-stream");
-  // One `data: <data>\n\n` event (no trailing newline in `data`).
+  // One SSE event with an optional event name (no CR/LF in either field).
   // Returns false once the client is gone (later events are dropped;
   // on_disconnect has already fired).
-  bool write_event(std::string_view data);
+  bool write_event(std::string_view data, std::string_view event_name = {});
   // One SSE comment (no CR/LF in comment), invisible to event consumers.
   bool write_comment(std::string_view comment);
   // Called by the HTTP idle pass after draining events. The silence clock
   // belongs to the connection, including when multiple choices share it.
   // A non-positive interval disables pings; pending output suppresses them.
+  bool stream_idle(int interval_s) const;
   void ping_if_idle(int interval_s);
   // Ends the stream (the terminal chunk) and keeps the connection open
   // under keep-alive.

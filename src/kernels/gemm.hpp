@@ -15,6 +15,14 @@ namespace dgpp {
 
 enum class GemmOut : int { BF16, F32 };
 
+// One of a group's BF16 products (IGemm::matmul_group): out[m, n] = act[m, k] x weight[n, k]^T.
+struct GemmProduct {
+  const uint16_t* act = nullptr;
+  const uint16_t* weight = nullptr;
+  void* out = nullptr;
+  int n = 0;
+};
+
 class IGemm {
  public:
   virtual ~IGemm() = default;
@@ -29,6 +37,19 @@ class IGemm {
                       int n, int k, DType io_dtype, GemmOut out_dtype,
                       size_t act_row_stride, void* workspace, size_t ws_bytes,
                       cudaStream_t stream) = 0;
+
+  // Two to four BF16 products of the same rows, k and output type, each
+  // exactly its own matmul(). An implementation may run them in one launch
+  // when that leaves every output bitwise matmul()'s (CublasLtGemm: a decode
+  // batch of at most eight rows over registered 12-bit companions shares one
+  // packed GEMV launch, each block running one product's work). The grouping
+  // removes launches and nothing else.
+  virtual void matmul_group(const GemmProduct* products, int count, int m, int k, GemmOut out_dtype,
+                            size_t act_row_stride, void* workspace, size_t ws_bytes, cudaStream_t stream) {
+    for (int i = 0; i < count; ++i)
+      matmul(products[i].act, products[i].weight, products[i].out, m, products[i].n, k, DType::BF16, out_dtype,
+             act_row_stride, workspace, ws_bytes, stream);
+  }
 
   virtual size_t query_workspace_bytes(int m, int n, int k,
                                        DType io_dtype) = 0;
@@ -112,6 +133,9 @@ class CublasLtGemm : public IGemm {
               size_t act_row_stride, void* workspace, size_t ws_bytes,
               cudaStream_t stream) override;
 
+  void matmul_group(const GemmProduct* products, int count, int m, int k, GemmOut out_dtype, size_t act_row_stride,
+                    void* workspace, size_t ws_bytes, cudaStream_t stream) override;
+
   // Independent BF16 matrices with FP32 destinations. Batch strides are in
   // elements; rows within each matrix are contiguous. Always uses cuBLASLt,
   // including short query tiles (there is no decode/GEMV lowering).
@@ -177,6 +201,11 @@ class CublasLtGemm : public IGemm {
   // walks and off for its prefill walks when a short prefill chunk must stay
   // bitwise the rows of a long one. Off by default.
   void set_decode_split_k(bool on);
+  // Under the tensor-core form, registered companions of mid-size matrices take the packed multi
+  // form (mma_gemv.hpp's launch_mma_gemv_bf12_multi) where it accepts them, the launch is unsplit
+  // and it pays: one product from matmul, the products of a matmul_group in one launch. Bitwise the
+  // BF16 launch. Off by default: a model turns it on for its own shapes.
+  void set_bf12_mma_multi(bool on);
   int decode_mma_max_rows() const override;
 
   // A lossless 12-bit companion of a bf16 weight (bf12_gemv.hpp): the GEMV

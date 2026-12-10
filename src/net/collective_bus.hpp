@@ -36,7 +36,13 @@ enum class BusMessageClass { kLatency, kBulk };
 //            chunks prove themselves (bus_types.hpp, "The write ring").
 // The eager one-shot (allreduce/allreduce_staged) and the harness keep the
 // send machinery either way; the bulk class is separate.
-enum class BusLatencyTransport { kSend, kWrite };
+enum class BusLatencyTransport { kSend, kWrite, kFlag };
+
+// The shortest stripe a caller may choose for a bulk collective. A received
+// payload of 32 bytes or less reaches its buffer through the completion
+// queue (the mlx5 provider's scatter-to-CQE) and a kernel reads it stale.
+// This bound stays far above that.
+constexpr size_t kBusMinStripeBytes = 4096;
 
 struct BusOptions {
   int world_size = 2;  // TP group size; ranks are 0..world_size-1
@@ -44,6 +50,10 @@ struct BusOptions {
   // Lane devices in lane order; configured locally or discovered from sysfs.
   // Lane counts and order must match on every rank.
   std::vector<std::string> lane_devices = configured_lane_devices();
+  // Without a switch, one device may not reach every peer. This says which
+  // device to use for the peers that need another one, as
+  // "RANK=DEVICE[@GID] ..." (PeerDevice in site_options.hpp). One lane only.
+  std::string peer_devices = configured_peer_devices();
 
   // Rendezvous: rank 0 listens on `rendezvous_port`; every other rank
   // connects to `rendezvous_host:rendezvous_port` (roster precedent: the
@@ -57,6 +67,9 @@ struct BusOptions {
   int lat_slots = 32;
   size_t lat_slot_bytes = 8192;  // 4096 hidden x BF16, the decode unit
   int bulk_slots = 16;
+  // Optional four-rank, two-lane operations. Select each independently.
+  bool pair_bulk_segments = false;
+  bool token_owned_graphs = false;
   size_t bulk_slot_bytes = 262144;
   // Bulk collective pacing: at most this many stripes in
   // flight per (peer, lane) — the ring depth otherwise. The multi-block
@@ -76,7 +89,10 @@ struct BusOptions {
   // every sender bursts at the same receiver (the ack-driven credit
   // return aligns them: the receiver that finishes a segment releases
   // all three at once) — 28.3 Gb/s on the four-node 200 Gb/s fabric,
-  // where 15/28/40 all ran clean and unpaced lost packets. 0 = unpaced;
+  // where 15/28/40 all ran clean and unpaced lost packets. A world without
+  // a switch derives its pace from one PCIe function's share of the port
+  // and the most peers a device carries (bus_derived_bulk_pace_gbps):
+  // 28.3 Gb/s on a chain of four, 42.5 on a ring of four. 0 = unpaced;
   // positive = that rate. bulk_pace_gbps() reports the resolved value.
   double bulk_pace_gbps = -1.0;
 
@@ -86,8 +102,16 @@ struct BusOptions {
   // whose peers already posted can finish before its own engine has
   // posted. Production leaves it 0.
   int debug_pass_delay_us = 0;
+  // Fault injection for the tests: in a write-transport flight the engine
+  // parks on a word nothing writes instead of on its kernel's block
+  // record, which is how a platform whose GPU stores do not end a park
+  // behaves. Production leaves it false.
+  bool debug_flight_park_decoy = false;
 
   BusLatencyTransport latency_transport = BusLatencyTransport::kSend;
+  // Optional extra graph nodes, for model extensions that record additional
+  // collectives. The normal serving allocation remains kBusMaxGraphGens.
+  int graph_nodes_per_variant = kBusMaxGraphGens;
 
   int qp_depth = 1024;
   int completion_timeout_ms = 5000;  // engine watchdog per request
@@ -129,6 +153,31 @@ struct BusStats {
   // live proof the race is real; a large one is a wire-side stall).
   uint64_t bulk_segments = 0;
   uint64_t bulk_gate_redos = 0;
+  // Times the engine parked because it had nothing queued, in flight or
+  // live. It stays 0 on a CPU that cannot park and in a world of one.
+  uint64_t engine_parks = 0;
+  // Times the engine parked on a block record of a write-transport
+  // generation in flight, waiting for its kernel's store there. It stays 0
+  // on the send transport and on a CPU that cannot park.
+  uint64_t engine_flight_parks = 0;
+  // How those parks ended. A timeout ran to its bound with the record
+  // unchanged: the kernel had nothing to store yet. A store park is one
+  // during which the record changed, and a late wake is a store park that
+  // ran to its bound all the same, which a store that ends the park does
+  // only when it lands in the park's last instants.
+  uint64_t engine_flight_park_timeouts = 0;
+  uint64_t engine_flight_store_parks = 0;
+  uint64_t engine_flight_late_wakes = 0;
+  // Write-transport generations the engine posted while it parks in
+  // flights, and those of them whose `ready` store the first pass after a
+  // park found. The engine polls once a generation's kernel has started,
+  // so a poll notices nearly all of them.
+  uint64_t engine_flight_posts = 0;
+  uint64_t engine_flight_post_wakes = 0;
+  // True once too many wakes came late and the engine stopped parking in
+  // flights (the breaker in engine_loop). It polls during flights from
+  // then on.
+  bool engine_flight_parks_off = false;
 };
 
 struct BusSendResult {
@@ -204,8 +253,8 @@ class CollectiveBus {
   // Segment-quantized reduce-scatter + allgather over the bulk pool
   // (DESIGN §6.3, the prefill class): for boundaries well above one
   // latency slot. The buffer stripes on the bulk-slot grid; the bus drives
-  // segments of at most bulk_slots x lanes stripes internally (one kernel
-  // launch and one posting wave per segment, within every pool depth) and
+  // one staging and posting wave per segment and phase, within each peer
+  // and lane's slot pool. The bus
   // splits EACH SEGMENT's stripes across the ranks (a contiguous ceil
   // split within the segment), so every rank folds and broadcasts in every
   // segment — a global split had one rank working per segment of a
@@ -219,6 +268,30 @@ class CollectiveBus {
   // Same v1 single-outstanding contract; wait via wait_allreduce().
   uint64_t allreduce_bulk(const void* device_src, void* device_dst,
                           size_t bf16_elems, std::string* error);
+
+  // The reduce-scatter half of allreduce_bulk alone, over stripes of
+  // `stripe_elems` bf16 (a multiple of 64 bytes, at least
+  // kBusMinStripeBytes, at most a bulk slot): every stripe
+  // ends fully summed, by the same per-element chain, on the rank
+  // bulk_stripe_owner() names. In place (device_src == device_dst) the
+  // other ranks keep their own partial there. For a caller that folds a
+  // unit per stripe, finishes its work on the units it owns and shares the
+  // smaller result: the wire carries (W-1)/W of the buffer once. Same v1
+  // single-outstanding contract; wait via wait_allreduce().
+  uint64_t reduce_scatter_bulk(const void* device_src, void* device_dst, size_t bf16_elems,
+                               size_t stripe_elems, std::string* error);
+  // The allgather half alone, in place: on entry every stripe is whole on
+  // the rank bulk_stripe_owner() names (what the other ranks hold there is
+  // not read), on return every rank holds every stripe. Nothing is summed:
+  // the bits a rank holds are the bits every rank ends with. The wire
+  // carries each rank's own stripes once to each peer. Same v1
+  // single-outstanding contract; wait via wait_allreduce().
+  uint64_t all_gather_bulk(void* device_buf, size_t bf16_elems, size_t stripe_elems, std::string* error);
+  // The rank that owns stripe `stripe` of a bulk collective of `stripes`
+  // stripes: the contiguous split of each segment's stripes, the same on
+  // every rank and for every stripe size.
+  int bulk_stripe_owner(size_t stripe, size_t stripes) const;
+  int my_rank() const { return options_.my_rank; }
 
   // Blocks for the collective; on success the destination is stream-ordered
   // for the caller (waits for the stream after the engine's completion).
@@ -253,7 +326,7 @@ class CollectiveBus {
   //                              are bitwise the eager machine's.
   //   graph_record_end()      — close and publish to the engine. At least
   //                              one node required; at most
-  //                              kBusMaxGraphGens nodes.
+  //                              BusOptions::graph_nodes_per_variant nodes.
   //
   // Replay (per step):
   //   graph_replay_arm(error, variant) — select a recorded variant, reset
@@ -299,9 +372,23 @@ class CollectiveBus {
   // fails, a post fails) poisons the era: further arm/finish report it,
   // and the eager gate stays closed (the bus must be restarted).
   bool graph_record_begin(std::string* error, int variant = 0);
+  // release_dependents: the node releases the kernel recorded behind it
+  // once the collective is running (kernels/pdl.cuh), for a dependent that
+  // loads its own weights before its wait. Honored only while this bus is
+  // the process's only one. Beside another rank's bus on the same device
+  // (the loopback worlds) the parked blocks of one rank could hold the SM
+  // resources another rank's kernels need to reach the same collective.
   bool allreduce_record(cudaStream_t capture_stream, const void* device_src,
                         void* device_dst, size_t bf16_elems,
-                        std::string* error);
+                        std::string* error, bool release_dependents = false, BusTokenPartition partition = {});
+  // A model enabling this automatically reserves one extra node for each
+  // partitioned layer. Explicitly recorded nodes use the caller's budget.
+  bool supports_token_partition(int extra_graph_nodes = 0) const {
+    return options_.token_owned_graphs && options_.world_size == 4 && options_.lane_devices.size() == 2 &&
+           options_.latency_transport == BusLatencyTransport::kFlag &&
+           (extra_graph_nodes == 0 ||
+            extra_graph_nodes <= options_.graph_nodes_per_variant - kBusMaxGraphGens);
+  }
   bool graph_record_end(std::string* error);
   bool graph_replay_arm(std::string* error, int variant = 0);
   // %globaltimer - CLOCK_MONOTONIC, calibrated at start() (bus_kernel.hpp).
@@ -370,14 +457,15 @@ class CollectiveBus {
     return cls == BusMessageClass::kLatency ? options_.lat_slot_bytes
                                             : options_.bulk_slot_bytes;
   }
-  size_t bulk_segment_bytes() const {
-    return static_cast<size_t>(options_.bulk_slots) * options_.lane_devices.size() * options_.bulk_slot_bytes;
-  }
+  size_t bulk_segment_bytes() const;
 
   // Receive-side view of one peer/lane (doorbells, acks, payloads, control).
   BusRecvView recv_view(int peer_rank, int lane) const;
 
  private:
+  // allreduce_bulk, reduce_scatter_bulk and all_gather_bulk: the checks and the request.
+  uint64_t submit_bulk(const void* device_src, void* device_dst, size_t bf16_elems, size_t stripe_elems,
+                       bool rs_only, bool ag_only, std::string* error);
   struct Impl;
   std::unique_ptr<Impl> impl_;
   BusOptions options_;

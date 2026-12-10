@@ -18,6 +18,7 @@
 
 #include <cuda_runtime.h>
 
+#include "common/bf16_residency.hpp"
 #include "common/cuda_check.hpp"
 #include "common/dtypes.hpp"
 #include "common/test.hpp"
@@ -26,6 +27,7 @@
 #include "models/glm4/binding.hpp"
 #include "models/glm4/config.hpp"
 #include "models/glm4/loader.hpp"
+#include "resident_image_fixture.hpp"
 
 namespace {
 namespace fs = std::filesystem;
@@ -92,7 +94,7 @@ float fixture_f32(const Fixture& fx, const std::string& name) {
 }
 
 // An NVFP4 view against the checkpoint's row / column slice of `base`.
-void check_fp4(const Fixture& fx, const dgpp::GlmFp4Matrix& m, const std::string& base, bool rows_slice,
+void check_fp4(const Fixture& fx, const dgpp::Fp4Matrix& m, const std::string& base, bool rows_slice,
                int64_t start, int64_t count, const std::string& tag) {
   const auto& ep = fx.expected(base + ".weight");
   const int64_t N = ep.shape[0], K = ep.shape[1] * 2;
@@ -111,7 +113,7 @@ void check_fp4(const Fixture& fx, const dgpp::GlmFp4Matrix& m, const std::string
 
 // A requantized draft matrix against its BF16 source slice: the decoded
 // values within the format's error.
-void check_requant(const Fixture& fx, const dgpp::GlmFp4Matrix& m, const std::string& base, bool rows_slice,
+void check_requant(const Fixture& fx, const dgpp::Fp4Matrix& m, const std::string& base, bool rows_slice,
                    int64_t start, int64_t count, const std::string& tag) {
   const auto& e = fx.expected(base + ".weight");
   const int64_t N = e.shape[0], K = e.shape[1];
@@ -298,6 +300,81 @@ DGPP_TEST(glm4_loader_resident_mode_and_image_round_trip) {
   }
   Glm4LayerStream::set_resident_image_dir(saved);
   fs::remove_all(cache);
+}
+
+DGPP_TEST(glm4_parallel_preload_matches_serial_bytes_with_side_grants) {
+  const Fixture fx = write_fixture();
+  const auto head = dgpp::Glm4HeadSharding::VocabSharded;
+  const auto resident = dgpp::Glm4Residency::Resident;
+  const int layers = fx.cfg.num_hidden_layers + 1;
+  const size_t mirror = Glm4LayerStream::staging_plan_bytes(fx.cfg, 1, 2, head, true);
+  size_t largest = 0;
+  for (int l = 0; l < layers; ++l) largest = std::max(largest, Glm4LayerStream::layer_bytes(fx.cfg, l, 1, 2));
+  require(Glm4LayerStream::staging_plan_bytes(fx.cfg, 1, 2, head, true, 16) == mirror + (layers - 1) * largest,
+          "one mirror per useful worker, including the loader's original mirror");
+
+  std::vector<std::vector<uint8_t>> reference(layers);
+  {
+    imagefx::Cache<Glm4LayerStream> cache(fs::current_path() / "glm4_serial_image_cache");
+    Glm4LayerStream stream(fx.cfg, fx.dir, 1, 2, resident, head, true);
+    for (int l = 0; l < layers; ++l) {
+      reference[l].resize(stream.load_layer(l).bytes);
+      stream.copy_resident_layer(l, reference[l].data());
+    }
+  }
+  struct RestoreMode {
+    dgpp::Bf16Residency previous = dgpp::bf16_residency();
+    ~RestoreMode() { dgpp::set_bf16_residency(previous); }
+  } restore;
+  dgpp::set_bf16_residency(dgpp::Bf16Residency::Bf12);
+  imagefx::Cache<Glm4LayerStream> cache(fs::current_path() / "glm4_parallel_image_cache");
+  for (int pass = 0; pass < 2; ++pass) {
+    Glm4LayerStream stream(fx.cfg, fx.dir, 1, 2, resident, head, true);
+    require(stream.side_grants() && Glm4LayerStream::layer_side_bytes(fx.cfg, 1, 1, 2) > 0,
+            "fixture exercises separate device grants");
+    if (pass == 0) (void)stream.load_globals();
+    stream.load_layers_parallel(0, layers, 16);
+    require(stream.image_layers_captured() == (pass == 0 ? layers : 1), "capture only missing or corrupt layers");
+    require(stream.image_layers_restored() == (pass == 0 ? 0 : layers - 1), "restore intact layers");
+    stream.release_sources();
+    stream.load_layers_parallel(0, layers, 4);  // all hits after staging was freed
+    for (int l = 0; l < layers; ++l) {
+      std::vector<uint8_t> actual(stream.load_layer(l).bytes);
+      stream.copy_resident_layer(l, actual.data());
+      require(actual == reference[l], "serial and parallel bytes including padding");
+    }
+    if (pass == 0) cache.corrupt(16);
+  }
+}
+
+DGPP_TEST(glm4_parallel_preload_retries_failed_layer) {
+  const Fixture fx = write_fixture();
+  imagefx::Cache<Glm4LayerStream> cache(fs::current_path() / "glm4_retry_image_cache");
+  Glm4LayerStream stream(fx.cfg, fx.dir, 0, 1, dgpp::Glm4Residency::Resident);
+  const std::string path = (fs::path(fx.dir) / "model.safetensors").string();
+  const auto shard = dgpp::SafetensorsFile::open(path);
+  const auto& scale = shard->at("model.layers.0.mlp.gate_proj.weight_scale_2");
+  float original;
+  std::memcpy(&original, scale.data, sizeof(original));
+  std::fstream file(path, std::ios::binary | std::ios::in | std::ios::out);
+  const auto write_scale = [&](float value) {
+    file.seekp(static_cast<std::streamoff>(scale.data_begin));
+    file.write(reinterpret_cast<const char*>(&value), sizeof(value)).flush();
+    require(bool(file), "update fixture scale");
+  };
+  write_scale(0.f);
+  bool rejected = false;
+  try {
+    stream.load_layers_parallel(0, fx.cfg.num_hidden_layers, 2);
+  } catch (const std::runtime_error& e) {
+    rejected = std::string(e.what()).find("positive finite scale") != std::string::npos;
+  }
+  require(rejected, "invalid weight rejected during worker build");
+  require(stream.resident_layer_span(0).first == nullptr, "failed layer remains absent");
+  write_scale(original);
+  stream.load_layers_parallel(0, fx.cfg.num_hidden_layers, 2);
+  require(stream.image_layers_captured() == fx.cfg.num_hidden_layers, "one published image per layer across retry");
+  check_layer(fx, stream, stream.load_layer(0));
 }
 
 DGPP_TEST(glm4_loader_refuses_a_draft_head_that_is_not_the_embedding) {

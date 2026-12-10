@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string_view>
+#include <type_traits>
 
 #include "kernels/flag_protocol.cuh"
 #include "net/bus_types.hpp"
@@ -966,6 +967,9 @@ __global__ __launch_bounds__(Threads) void bus_allreduce_graph_kernel(
     for (int p = 0; p < v.send_peers; ++p) bits |= 1ULL << p;
     ready.store(bits, cuda::memory_order_release);
   }
+  // The source is staged and the engine can post: a dependent released here
+  // (kernels/pdl.cuh) loads beside the wait for the peers, not the staging.
+  if (v.release_dependents) dgpp_pdl_release();
 
   // Phase 2 — wait for every peer's doorbell (identical to eager).
   const int lat_slots_per_view = v.recv_views > 0 ? v.recv[0].lat_slots : 0;
@@ -1409,6 +1413,178 @@ __device__ __forceinline__ int write_chunk_state(const uint4& val, uint32_t lane
   return ((static_cast<uint64_t>(t_hi) << 32) | t_lo) == h ? 2 : 1;
 }
 
+// The block's shared words the fold reports through.
+struct WriteFoldShared {
+  int* peer_done;        // [kBusMaxPeers]: chunks of this block proved per peer
+  int* abort;
+  unsigned* gate_waits;
+  unsigned* gate_spins;
+};
+
+// The combine only initializes owned rows. Zero an adjacent owner's lanes
+// in a gathered edge chunk before hashing it, and never read those lanes
+// from the local source when consuming that chunk.
+template <bool Partitioned>
+__device__ __forceinline__ uint4 write_local_lane(const BusAllReduceGraphView& v, int rank, const uint16_t* src,
+                                                  uint32_t elems, uint32_t c, uint32_t lane, bool vec,
+                                                  BusTokenPartition partition) {
+  if (Partitioned && partition.gather) {
+    const uint32_t at = c * kBusWriteChunkElems + lane * 8;
+    if (at / partition.rank_elems(elems, v.send_peers + 1) != static_cast<uint32_t>(rank))
+      return make_uint4(0, 0, 0, 0);
+  }
+  return write_load_lane(src, elems, c, lane, vec);
+}
+
+// A warp's chunks of the source row into the generation's staging row,
+// each with its trailer.
+template <bool Partitioned = false>
+__device__ __forceinline__ void write_stage_chunks(const BusAllReduceGraphView& v, uint32_t gen, uint32_t row,
+                                                   const uint16_t* src, uint32_t elems, uint32_t chunks,
+                                                   uint32_t gwarp, uint32_t nwarps, uint32_t lane, bool vec, int rank = 0,
+                                                   BusTokenPartition partition = {}) {
+  uint8_t* stage = reinterpret_cast<uint8_t*>(v.stage_row_base) +
+                   static_cast<size_t>(row) * v.stage_row_bytes;
+  for (uint32_t c = gwarp; c < chunks; c += nwarps) {
+    uint4 val = write_local_lane<Partitioned>(v, rank, src, elems, c, lane, vec, partition);
+    const uint64_t h = write_chunk_hash_dev(
+        warp_xor_u64(lane < kBusWriteDataLanes ? write_lane_mix(val, lane) : 0), gen, c);
+    if (lane == kBusWriteDataLanes)
+      val = make_uint4(static_cast<uint32_t>(h), static_cast<uint32_t>(h >> 32), gen, c);
+    reinterpret_cast<uint4*>(stage + static_cast<size_t>(c) * kBusWriteChunkBytes)[lane] = val;
+  }
+}
+
+// One lane of a chunk folded: bf16 in, fp32 accumulation in rank order, one
+// rounding (block_fold_vectors' chain). `in` is by peer number.
+__device__ __forceinline__ uint4 write_fold_lane(const uint4& mine, const uint4* in, int world, int my_rank,
+                                                 uint32_t lane) {
+  float acc[8];
+#pragma unroll
+  for (int e = 0; e < 8; ++e) acc[e] = 0.0f;
+  for (int r = 0; r < world; ++r) {
+    const uint4 val = r == my_rank ? mine : in[r < my_rank ? r : r - 1];
+    if (lane < kBusWriteDataLanes) {
+      const uint32_t w[4] = {val.x, val.y, val.z, val.w};
+#pragma unroll
+      for (int e = 0; e < 8; ++e)
+        acc[e] += bf16_to_f32(static_cast<uint16_t>((e & 1) ? (w[e >> 1] >> 16) : (w[e >> 1] & 0xFFFFu)));
+    }
+  }
+  uint4 out;
+  uint32_t o[4];
+#pragma unroll
+  for (int q = 0; q < 4; ++q) {
+    const __nv_bfloat16 lo = __float2bfloat16(acc[2 * q]);
+    const __nv_bfloat16 hi = __float2bfloat16(acc[2 * q + 1]);
+    o[q] = static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(&lo)) |
+           (static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(&hi)) << 16);
+  }
+  out.x = o[0]; out.y = o[1]; out.z = o[2]; out.w = o[3];
+  return out;
+}
+
+// A warp's chunks c_first, c_first + c_step, ... below c_limit: every
+// peer's copy read until its trailer proves it, folded in rank order,
+// stored. Returns whether the warp gave up (the deadline or a poisoned
+// generation). `account` keeps the block's per-peer proof counts and stamps.
+template <bool Partitioned = false>
+__device__ __forceinline__ bool write_fold_chunks(const BusAllReduceGraphView& v, int my_rank, uint32_t gen,
+                                                  uint32_t row, const uint16_t* src, uint16_t* dst, uint32_t elems,
+                                                  uint32_t chunks, uint32_t c_first, uint32_t c_limit,
+                                                  uint32_t c_step, uint32_t lane, bool vec, BusAllReduceCtl* cell,
+                                                  BusWriteBlockRecord& rec, int block_chunks,
+                                                  const WriteFoldShared& sh, uint64_t start, uint64_t deadline_cycles,
+                                                  bool entry_failed, bool account, BusTokenPartition partition = {}) {
+  const int world = v.send_peers + 1;
+  const int lanes = v.lanes_per_peer;
+  auto abort_check = [&](uint32_t spin, uint32_t every_mask) -> bool {
+    if ((spin & every_mask) != every_mask) return false;
+    int abort = 0;
+    if (lane == 0) {
+      abort = *reinterpret_cast<volatile int*>(sh.abort);
+      if (abort == 0 && (clock64() - start > deadline_cycles ||
+                         sys_load_u64(&cell->done_seq) == gen)) {
+        abort = 1;
+        *reinterpret_cast<volatile int*>(sh.abort) = 1;
+      }
+    }
+    return __shfl_sync(0xffffffffu, abort, 0) != 0;
+  };
+  bool failed = entry_failed;
+  for (uint32_t c = c_first; c < c_limit && !failed; c += c_step) {
+    const int cl = bus_write_lane_of(chunks, lanes, c);
+    uint4 in[kBusMaxPeers];
+    const uint4* ptrs[kBusMaxPeers];
+    bool proven[kBusMaxPeers];
+    for (int p = 0; p < static_cast<int>(kBusMaxPeers); ++p) {
+      ptrs[p] = nullptr;
+      proven[p] = p >= v.send_peers;
+      if (p >= v.send_peers) continue;
+      if (Partitioned && partition.gather) {
+        uint32_t lo = c, hi = c + 1;
+        partition.clip(elems, world, p < my_rank ? p : p + 1, lo, hi);
+        if (lo >= hi) { proven[p] = true; continue; }
+      }
+      const BusRecvView& rv = v.recv[p * lanes + cl];
+      ptrs[p] = reinterpret_cast<const uint4*>(rv.write_ring + static_cast<size_t>(row) * rv.write_row_bytes +
+                                               static_cast<size_t>(c) * kBusWriteChunkBytes) +
+                lane;
+    }
+    const uint4 mine = write_local_lane<Partitioned>(v, my_rank, src, elems, c, lane, vec, partition);
+    for (uint32_t spin = 0;; ++spin) {
+      for (int p = 0; p < static_cast<int>(kBusMaxPeers); ++p)
+        if (!proven[p]) in[p] = sys_load_u128(ptrs[p]);
+      bool all = true;
+      bool torn = false;
+      for (int p = 0; p < static_cast<int>(kBusMaxPeers); ++p) {
+        if (proven[p]) continue;
+        const int state = write_chunk_state(in[p], lane, gen, c);
+        if (state == 1) torn = true;
+        if (state == 2) {
+          proven[p] = true;
+          if (account && lane == 0) {
+            const int before = atomicAdd(&sh.peer_done[p], 1);
+            if (before == 0 && blockIdx.x == 0 && spin > 0) {
+              // The row landed while this grid watched: the first proof of
+              // block 0 approximates the landing (instrumentation).
+              cell->gt_landed[p] = globaltimer_ns();
+            }
+            if (before == block_chunks - 1) rec.gt_peer[p] = globaltimer_ns();  // this block's last chunk of p
+          }
+        } else {
+          all = false;
+        }
+      }
+      if (all) break;
+      // A torn read on the write transport. On the flag transport (no
+      // accounting) also a chunk that its flag ran ahead of, counted once
+      // at its first read.
+      if (lane == 0 && (torn || (!account && spin == 0))) {
+        atomicAdd(sh.gate_waits, 1u);
+        atomicAdd(sh.gate_spins, 1u);
+      }
+      if (abort_check(spin, 15u)) {
+        failed = true;
+        break;
+      }
+      __nanosleep(kWritePollSleepNs);
+    }
+    if (failed) break;
+    if (Partitioned && partition.gather) {
+      const uint32_t at = c * kBusWriteChunkElems + lane * 8;
+      if (lane < kBusWriteDataLanes && at < elems) {
+        const int owner = at / partition.rank_elems(elems, world);
+        const uint4 result = owner == my_rank ? mine : in[owner < my_rank ? owner : owner - 1];
+        write_store_lane(dst, elems, c, lane, vec, result);
+      }
+      continue;
+    }
+    write_store_lane(dst, elems, c, lane, vec, write_fold_lane(mine, in, world, my_rank, lane));
+  }
+  return failed;
+}
+
 template <int Threads>
 __global__ __launch_bounds__(Threads) void bus_allreduce_write_kernel(
     BusAllReduceGraphView v, int my_rank, const __nv_bfloat16* src_bf, __nv_bfloat16* dst_bf,
@@ -1428,8 +1604,6 @@ __global__ __launch_bounds__(Threads) void bus_allreduce_write_kernel(
   uint16_t* dst = reinterpret_cast<uint16_t*>(dst_bf);
   const uint32_t chunks = (elems + kBusWriteChunkElems - 1) / kBusWriteChunkElems;
   const bool vec = aligned16(src) && aligned16(dst);
-  const int world = v.send_peers + 1;
-  const int lanes = v.lanes_per_peer;
   // This block's chunks: c = gwarp + k * nwarps over its warps.
   int block_chunks = 0;
   for (int w = 0; w < kWarps; ++w) {
@@ -1452,16 +1626,7 @@ __global__ __launch_bounds__(Threads) void bus_allreduce_write_kernel(
 
   // Phase 1 — my chunks into the generation's staging row; one fence per
   // block, then the block's ready bit (the engine posts on the full mask).
-  uint8_t* stage = reinterpret_cast<uint8_t*>(v.stage_row_base) +
-                   static_cast<size_t>(row) * v.stage_row_bytes;
-  for (uint32_t c = gwarp; c < chunks; c += nwarps) {
-    uint4 val = write_load_lane(src, elems, c, lane, vec);
-    const uint64_t h = write_chunk_hash_dev(
-        warp_xor_u64(lane < kBusWriteDataLanes ? write_lane_mix(val, lane) : 0), gen, c);
-    if (lane == kBusWriteDataLanes)
-      val = make_uint4(static_cast<uint32_t>(h), static_cast<uint32_t>(h >> 32), gen, c);
-    reinterpret_cast<uint4*>(stage + static_cast<size_t>(c) * kBusWriteChunkBytes)[lane] = val;
-  }
+  write_stage_chunks(v, gen, row, src, elems, chunks, gwarp, nwarps, lane, vec);
   __threadfence_system();
   __syncthreads();
   BusWriteBlockRecord& rec = recs[blockIdx.x];
@@ -1470,99 +1635,18 @@ __global__ __launch_bounds__(Threads) void bus_allreduce_write_kernel(
     cuda::atomic_ref<uint32_t, cuda::thread_scope_system> ready(rec.ready);
     ready.store(gen, cuda::memory_order_release);
   }
+  // My chunks are staged and the engine can post: from here the grid only
+  // waits on the peers, and a released dependent's loads (kernels/pdl.cuh)
+  // share the memory with polls that have nothing to find yet. Released
+  // before the staging, the dependent's loads delayed it (4 us a fold).
+  if (v.release_dependents) dgpp_pdl_release();
 
   // Phase 2 — my chunks: every peer's copy polled in flight, proven by
   // its trailer, folded in rank order, stored. The gentle cadence keeps the
   // grid's poll rate off the NIC's landing.
-  auto abort_check = [&](uint32_t spin, uint32_t every_mask) -> bool {
-    if ((spin & every_mask) != every_mask) return false;
-    int abort = 0;
-    if (lane == 0) {
-      abort = *reinterpret_cast<volatile int*>(&s_abort);
-      if (abort == 0 && (clock64() - start > deadline_cycles ||
-                         sys_load_u64(&cell->done_seq) == gen)) {
-        abort = 1;
-        *reinterpret_cast<volatile int*>(&s_abort) = 1;
-      }
-    }
-    return __shfl_sync(0xffffffffu, abort, 0) != 0;
-  };
-  bool failed = false;
-  for (uint32_t c = gwarp; c < chunks && !failed; c += nwarps) {
-    const int cl = bus_write_lane_of(chunks, lanes, c);
-    uint4 in[kBusMaxPeers];
-    const uint4* ptrs[kBusMaxPeers];
-    bool proven[kBusMaxPeers];
-    for (int p = 0; p < static_cast<int>(kBusMaxPeers); ++p) {
-      ptrs[p] = nullptr;
-      proven[p] = p >= v.send_peers;
-      if (p >= v.send_peers) continue;
-      const BusRecvView& rv = v.recv[p * lanes + cl];
-      ptrs[p] = reinterpret_cast<const uint4*>(rv.write_ring + static_cast<size_t>(row) * rv.write_row_bytes +
-                                               static_cast<size_t>(c) * kBusWriteChunkBytes) +
-                lane;
-    }
-    const uint4 mine = write_load_lane(src, elems, c, lane, vec);
-    for (uint32_t spin = 0;; ++spin) {
-      for (int p = 0; p < static_cast<int>(kBusMaxPeers); ++p)
-        if (!proven[p]) in[p] = sys_load_u128(ptrs[p]);
-      bool all = true;
-      bool torn = false;
-      for (int p = 0; p < static_cast<int>(kBusMaxPeers); ++p) {
-        if (proven[p]) continue;
-        const int state = write_chunk_state(in[p], lane, gen, c);
-        if (state == 1) torn = true;
-        if (state == 2) {
-          proven[p] = true;
-          if (lane == 0) {
-            const int before = atomicAdd(&s_peer_done[p], 1);
-            if (before == 0 && blockIdx.x == 0 && spin > 0) {
-              // The row landed while this grid watched: the first proof of
-              // block 0 approximates the landing (instrumentation).
-              cell->gt_landed[p] = globaltimer_ns();
-            }
-            if (before == block_chunks - 1) rec.gt_peer[p] = globaltimer_ns();  // this block's last chunk of p
-          }
-        } else {
-          all = false;
-        }
-      }
-      if (all) break;
-      if (torn && lane == 0) {
-        atomicAdd(&s_gate_waits, 1u);
-        atomicAdd(&s_gate_spins, 1u);
-      }
-      if (abort_check(spin, 15u)) {
-        failed = true;
-        break;
-      }
-      __nanosleep(kWritePollSleepNs);
-    }
-    if (failed) break;
-    float acc[8];
-#pragma unroll
-    for (int e = 0; e < 8; ++e) acc[e] = 0.0f;
-    for (int r = 0; r < world; ++r) {
-      const uint4 val = r == my_rank ? mine : in[r < my_rank ? r : r - 1];
-      if (lane < kBusWriteDataLanes) {
-        const uint32_t w[4] = {val.x, val.y, val.z, val.w};
-#pragma unroll
-        for (int e = 0; e < 8; ++e)
-          acc[e] += bf16_to_f32(static_cast<uint16_t>((e & 1) ? (w[e >> 1] >> 16) : (w[e >> 1] & 0xFFFFu)));
-      }
-    }
-    uint4 out;
-    uint32_t o[4];
-#pragma unroll
-    for (int q = 0; q < 4; ++q) {
-      const __nv_bfloat16 lo = __float2bfloat16(acc[2 * q]);
-      const __nv_bfloat16 hi = __float2bfloat16(acc[2 * q + 1]);
-      o[q] = static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(&lo)) |
-             (static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(&hi)) << 16);
-    }
-    out.x = o[0]; out.y = o[1]; out.z = o[2]; out.w = o[3];
-    write_store_lane(dst, elems, c, lane, vec, out);
-  }
+  const WriteFoldShared sh{s_peer_done, &s_abort, &s_gate_waits, &s_gate_spins};
+  const bool failed = write_fold_chunks(v, my_rank, gen, row, src, dst, elems, chunks, gwarp, chunks, nwarps, lane,
+                                        vec, cell, rec, block_chunks, sh, start, deadline_cycles, false, true);
   if (failed && lane == 0) *reinterpret_cast<volatile int*>(&s_abort) = 1;
   __syncthreads();
   if (threadIdx.x == 0) {
@@ -1578,7 +1662,206 @@ __global__ __launch_bounds__(Threads) void bus_allreduce_write_kernel(
   }
 }
 
+// ---- the flag transport (2026-12-03) ----------------------------------------
+// See bus_kernel.hpp (launch_bus_allreduce_flag). The write transport's row,
+// staging and proof under a different wait: nothing reads a row while the
+// NIC is filling it. One thread a (peer, lane) of each block spins on that
+// lane's 16-byte arrival flag and the rest of the block stands at the
+// barrier behind it, then every warp reads its chunks once.
+
+__device__ __forceinline__ uint32_t sys_load_acquire_u32(const uint32_t* p) {
+  uint32_t v;
+  asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+  return v;
+}
+
+constexpr int kFlagThreads = 32 * static_cast<int>(kBusFlagWarpsPerBlock);
+
+__device__ __forceinline__ void wait_flag_generation(const uint32_t* flag, uint32_t gen, uint64_t start,
+                                                     uint64_t deadline_cycles, const BusAllReduceCtl* cell,
+                                                     volatile int* abort) {
+  uint32_t spin = 0;
+  while (sys_load_acquire_u32(flag) != gen) {
+    if ((++spin & 1023u) == 0u &&
+        (clock64() - start > deadline_cycles || sys_load_u64(&cell->done_seq) == gen)) {
+      *abort = 1;
+      break;
+    }
+  }
+}
+
+template <int Threads, class View>
+__global__ __launch_bounds__(Threads) void bus_allreduce_flag_kernel(
+    View v, int my_rank, const __nv_bfloat16* src_bf, __nv_bfloat16* dst_bf,
+    uint32_t elems, BusAllReduceCtl* cell, BusWriteBlockRecord* recs, uint64_t deadline_cycles) {
+  dgpp_pdl_wait();
+  constexpr bool Partitioned = std::is_same_v<View, BusTokenGraphView>;
+  BusTokenPartition partition{};
+  if constexpr (Partitioned) partition = v.partition;
+  constexpr int kWarps = Threads / 32;
+  using SysRef = cuda::atomic_ref<uint64_t, cuda::thread_scope_system>;
+  __shared__ uint32_t s_gen;
+  __shared__ int s_peer_done[kBusMaxPeers];
+  __shared__ int s_abort;
+  __shared__ unsigned s_gate_waits, s_gate_spins;
+  const int warp = threadIdx.x / 32;
+  const uint32_t lane = threadIdx.x & 31;
+  const uint32_t gwarp = blockIdx.x * kWarps + warp;
+  const uint32_t nwarps = gridDim.x * kWarps;
+  const uint16_t* src = reinterpret_cast<const uint16_t*>(src_bf);
+  uint16_t* dst = reinterpret_cast<uint16_t*>(dst_bf);
+  const uint32_t chunks = (elems + kBusWriteChunkElems - 1) / kBusWriteChunkElems;
+  const bool vec = aligned16(src) && aligned16(dst);
+  const int lanes = v.lanes_per_peer;
+  int block_chunks = 0;
+  for (int w = 0; w < kWarps; ++w) {
+    const uint32_t g = blockIdx.x * kWarps + w;
+    if (g < chunks) block_chunks += static_cast<int>((chunks - 1 - g) / nwarps) + 1;
+  }
+  if (threadIdx.x == 0) {
+    SysRef gen_ref(cell->gen_seq);
+    s_gen = static_cast<uint32_t>(gen_ref.load(cuda::memory_order_acquire));
+    for (int p = 0; p < static_cast<int>(kBusMaxPeers); ++p) s_peer_done[p] = 0;
+    s_abort = 0;
+    s_gate_waits = 0;
+    s_gate_spins = 0;
+    if (blockIdx.x == 0) cell->gt_start = globaltimer_ns();
+  }
+  __syncthreads();
+  const uint32_t gen = s_gen;
+  const uint32_t row = (gen - 1) % kBusWriteRing;
+  const uint64_t start = clock64();
+
+  // 1. My chunks into the generation's staging row, every thread's stores
+  // fenced, then the block's ready word.
+  write_stage_chunks<Partitioned>(v, gen, row, src, elems, chunks, gwarp, nwarps, lane, vec, my_rank, partition);
+  __threadfence_system();
+  __syncthreads();
+  BusWriteBlockRecord& rec = recs[blockIdx.x];
+  if (threadIdx.x == 0) {
+    rec.gt_stage = globaltimer_ns();
+    cuda::atomic_ref<uint32_t, cuda::thread_scope_system> ready(rec.ready);
+    ready.store(gen, cuda::memory_order_release);
+  }
+  if (v.release_dependents) dgpp_pdl_release();
+
+  // 2. Part by part: thread (peer, lane) of the block spins on that lane's
+  // flag for the part, the block passes its barrier, and every warp reads
+  // its chunks of the part: proven, folded in rank order, stored. A chunk
+  // whose flag ran ahead of it fails its proof and is read again (the
+  // timeline's "gate waits").
+  const WriteFoldShared sh{s_peer_done, &s_abort, &s_gate_waits, &s_gate_spins};
+  const uint32_t run = (chunks + static_cast<uint32_t>(lanes) - 1) / static_cast<uint32_t>(lanes);  // a lane's run
+  const uint32_t part_chunks = bus_flag_part_chunks(run);
+  const uint32_t parts = (run + part_chunks - 1) / part_chunks;
+  const int flag_p = static_cast<int>(threadIdx.x) / lanes;
+  const int flag_l = static_cast<int>(threadIdx.x) - flag_p * lanes;
+  const bool flag_thread = flag_p < v.send_peers;
+  const uint32_t* flag_row = nullptr;
+  uint32_t flag_run = 0;  // chunks of this thread's lane
+  if (flag_thread) {
+    uint32_t run_begin = 0, run_end = 0;
+    bus_write_lane_run(chunks, lanes, flag_l, &run_begin, &run_end);
+    flag_run = run_end - run_begin;
+    flag_row = v.recv[flag_p * lanes + flag_l].write_flags +
+               static_cast<size_t>(row) * kBusFlagMaxParts * (kBusWriteFlagStride / sizeof(uint32_t));
+  }
+  bool failed = false;
+  for (uint32_t s = 0; s < parts; ++s) {
+    // A lane whose run ends before this part carries no flag for it.
+    if (flag_thread && s * part_chunks < flag_run && *reinterpret_cast<volatile int*>(&s_abort) == 0) {
+      if constexpr (Partitioned) {
+        if (blockIdx.x == 0) {
+          const int peer = flag_p < my_rank ? flag_p : flag_p + 1;
+          uint32_t lo = flag_l * run + s * part_chunks;
+          uint32_t hi = flag_l * run + min((s + 1) * part_chunks, flag_run);
+          partition.clip(elems, v.send_peers + 1, partition.gather ? peer : my_rank, lo, hi);
+          if (lo < hi) {
+            const BusRecvView& rv = v.recv[flag_p * lanes + flag_l];
+            const auto* end = rv.write_ring + static_cast<size_t>(row) * rv.write_row_bytes +
+                              static_cast<size_t>(hi) * kBusWriteChunkBytes;
+            const uint32_t* flag = reinterpret_cast<const uint32_t*>(end) - 2;  // last transmitted generation
+            wait_flag_generation(flag, gen, start, deadline_cycles, cell, &s_abort);
+          }
+        }
+      } else {
+        const uint32_t* flag = flag_row + static_cast<size_t>(s) * (kBusWriteFlagStride / sizeof(uint32_t));
+        wait_flag_generation(flag, gen, start, deadline_cycles, cell, &s_abort);
+      }
+    }
+    __syncthreads();
+    if constexpr (Partitioned) {
+      if (gridDim.x > 1 && threadIdx.x == 0) {
+        cuda::atomic_ref<uint32_t, cuda::thread_scope_device> ready(v.part_ready[row][s]);
+        if (blockIdx.x == 0) {
+          if (!s_abort) ready.store(gen, cuda::memory_order_release);
+        } else {
+          for (uint32_t spin = 0; ready.load(cuda::memory_order_acquire) != gen; ++spin) {
+            if ((spin & 255u) == 255u &&
+                (clock64() - start > deadline_cycles || sys_load_u64(&cell->done_seq) == gen)) {
+              s_abort = 1;
+              break;
+            }
+          }
+        }
+      }
+      __syncthreads();
+    }
+    // Instrumentation: block 0 past the last part's barrier, every flag seen.
+    if (s + 1 == parts && blockIdx.x == 0 && static_cast<int>(threadIdx.x) < v.send_peers)
+      cell->gt_landed[threadIdx.x] = globaltimer_ns();
+    if (*reinterpret_cast<volatile int*>(&s_abort) != 0) failed = true;
+    for (uint32_t c = gwarp; c < chunks && !failed; c += nwarps) {
+      if (Partitioned && !partition.gather) {
+        uint32_t lo = c, hi = c + 1;
+        partition.clip(elems, v.send_peers + 1, my_rank, lo, hi);
+        if (lo >= hi) continue;
+      }
+      if ((c % run) / part_chunks != s) continue;  // c % run: the chunk's place in its lane's run
+      failed = write_fold_chunks<Partitioned>(v, my_rank, gen, row, src, dst, elems, chunks, c, c + 1, 1, lane, vec, cell, rec,
+                                 block_chunks, sh, start, deadline_cycles, false, false, partition);
+    }
+    if (failed && lane == 0) *reinterpret_cast<volatile int*>(&s_abort) = 1;
+  }
+  if (failed && lane == 0) *reinterpret_cast<volatile int*>(&s_abort) = 1;
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    if (s_gate_waits != 0) {
+      atomicAdd_system(&cell->dbg_gate_waits, s_gate_waits);
+      atomicAdd_system(&cell->dbg_gate_spins, s_gate_spins);
+    }
+    rec.status = s_abort != 0 ? 1u : 0u;
+    rec.gt_done = globaltimer_ns();
+    for (int p = 0; p < v.send_peers; ++p) rec.gt_peer[p] = rec.gt_done;  // every peer's chunks folded
+    cuda::atomic_ref<uint32_t, cuda::thread_scope_system> done(rec.done);
+    done.store(gen, cuda::memory_order_release);
+  }
+}
+
 }  // namespace
+
+cudaError_t launch_bus_allreduce_flag(const BusAllReduceGraphView& v, int my_rank,
+                                      const __nv_bfloat16* src, __nv_bfloat16* dst,
+                                      uint32_t elems, BusAllReduceCtl* cell,
+                                      BusWriteBlockRecord* recs, uint64_t deadline_cycles,
+                                      cudaStream_t stream) {
+  bus_allreduce_flag_kernel<kFlagThreads><<<bus_flag_blocks(elems), kFlagThreads, 0, stream>>>(
+      v, my_rank, src, dst, elems, cell, recs, deadline_cycles);
+  return cudaGetLastError();
+}
+
+cudaError_t launch_bus_allreduce_flag(const BusTokenGraphView& v, int my_rank,
+                                      const __nv_bfloat16* src, __nv_bfloat16* dst,
+                                      uint32_t elems, BusAllReduceCtl* cell,
+                                      BusWriteBlockRecord* recs, uint64_t deadline_cycles,
+                                      cudaStream_t stream) {
+  if (!v.partition.width)
+    return launch_bus_allreduce_flag(static_cast<const BusAllReduceGraphView&>(v), my_rank, src, dst,
+                                     elems, cell, recs, deadline_cycles, stream);
+  bus_allreduce_flag_kernel<kFlagThreads><<<bus_flag_blocks(elems), kFlagThreads, 0, stream>>>(
+      v, my_rank, src, dst, elems, cell, recs, deadline_cycles);
+  return cudaGetLastError();
+}
 
 cudaError_t launch_bus_allreduce_write(const BusAllReduceGraphView& v, int my_rank,
                                        const __nv_bfloat16* src, __nv_bfloat16* dst,
@@ -1779,12 +2062,22 @@ __device__ inline void bulk_commit_hash(uint64_t h, uint64_t* s_h,
   __syncthreads();
 }
 
+// A record another block published while this block was running. A plain
+// load may be served from this block's cache, which can hold the line as it
+// stood before the publication (measured: a worker read the new item count
+// and the previous kernel's item beside it). A volatile load reads memory.
+template <typename T>
+__device__ __forceinline__ T bulk_fresh(const T* p) {
+  return *reinterpret_cast<const volatile T*>(p);
+}
+
 __global__ __launch_bounds__(kConsumerThreads) void bus_bulk_collective_kernel(
     BusAllReduceView v, int my_rank, int phase,
     const __nv_bfloat16* src_bf, __nv_bfloat16* dst_bf, BusBulkSegPlan plan,
     uint64_t* staged_counters, uint64_t* staged_hashes, uint32_t ctl_seq,
-    BusAllReduceCtl* ctl, uint64_t deadline_cycles, BusBulkScratch* sc) {
+    BusAllReduceCtl* ctl, uint64_t deadline_cycles, BusBulkScratch* sc, uint16_t* own) {
   dgpp_pdl_wait();
+  const uint64_t prof_t0 = globaltimer_ns();
   using BlockRef = cuda::atomic_ref<int, cuda::thread_scope_block>;
   using SysRef = cuda::atomic_ref<uint64_t, cuda::thread_scope_system>;
   namespace cg = cooperative_groups;
@@ -1795,9 +2088,12 @@ __global__ __launch_bounds__(kConsumerThreads) void bus_bulk_collective_kernel(
   // Block 0's claim-loop state (the other blocks never touch it).
   __shared__ int s_stop;
   __shared__ int s_failed;
-  __shared__ int s_go;         // 0 none, >0 = flat bulk cell index + 1
-  __shared__ uint32_t s_seq;   // claimed doorbell seq
-  __shared__ uint32_t s_len;   // claimed doorbell len (bytes)
+  // A claim round's arrivals, one entry per flat bulk cell.
+  __shared__ uint8_t s_new[kBulkScanCap];
+  __shared__ uint32_t s_new_seq[kBulkScanCap];   // the door's seq
+  __shared__ uint32_t s_new_len[kBulkScanCap];   // the door's len (bytes)
+  __shared__ uint64_t s_new_hash[kBulkScanCap];  // the door's hash
+  __shared__ int s_round_claims;
   __shared__ int s_total_arrived;
   __shared__ int s_expected[kBusMaxPeersSized];
   // Per (peer, lane): bulk arrivals consumed before this segment, summed
@@ -1845,7 +2141,6 @@ __global__ __launch_bounds__(kConsumerThreads) void bus_bulk_collective_kernel(
     return static_cast<uint32_t>((bytes + kBulkTileBytes - 1) / kBulkTileBytes);
   };
 
-  BlockRef go_ref(s_go);
   BlockRef stop_ref(s_stop);
   if (threadIdx.x == 0) {
     s_stop = 0;
@@ -1882,68 +2177,83 @@ __global__ __launch_bounds__(kConsumerThreads) void bus_bulk_collective_kernel(
   // RS: every peer's sub-range, from my src. AG: my (reduced) sub-range,
   // from dst, to every peer. Tiles round-robin over the blocks; each tile
   // folds the words it copies (bus_fold64's word-indexed XOR) and the
-  // block keeps a partial per stripe. After the grid barrier block 0
+  // block keeps a partial per stripe. After a grid barrier block 0
   // reduces the partials into the pinned hash table and then releases
   // the per-peer staged counters, which gate the engine's posting of that
   // row (stripe k lands at row + k*bulk_slot; the door carries the hash).
+  //
+  // The stripes are staged and released in groups: stripes [0, 2) of every
+  // peer, then [2, 4), [4, 8), [8, 16) and so on. The engine posts a group
+  // while the grid stages the next, so the wire starts two stripes a peer
+  // into the staging and not after all of it. A group is twice the stripes
+  // released before it, which keeps the staging ahead of the engine's pace
+  // at one barrier a doubling.
   {
     const uint16_t* from = phase == 0 ? src : dst;
-    uint32_t t = 0;
+    uint32_t max_count = 0;
     for (int p = 0; p < peers; ++p) {
-      const uint32_t base = phase == 0 ? plan.out_base[p] : plan.my_base;
       const uint32_t count = phase == 0 ? plan.out_count[p] : plan.my_count;
-      for (uint32_t k = 0; k < count; ++k) {
-        const uint32_t gs = plan.seg_first + base + k;
-        const uint64_t bytes = stripe_bytes(gs);
-        const uint32_t nt = tiles_of(bytes);
-        const uint16_t* s = from + static_cast<uint64_t>(gs) * stripe;
-        uint16_t* d = const_cast<uint16_t*>(v.send_payload[p]) +
-                      static_cast<uint64_t>(k) * stripe;
-        const bool al = aligned16(s) && aligned16(d);
-        const uint32_t nvec = static_cast<uint32_t>(bytes / 16);
-        uint64_t hb = 0;  // this block's partial of the stripe's fold
-        for (uint32_t ti = 0; ti < nt; ++ti, ++t) {
-          if (static_cast<int>(t % static_cast<uint32_t>(G)) != B) continue;
-          const uint32_t v0 = ti * kBulkTileVecs;
-          const uint32_t v1 = v0 + kBulkTileVecs < nvec ? v0 + kBulkTileVecs : nvec;
-          uint64_t h = 0;
-          for (uint32_t vi = v0 + threadIdx.x; vi < v1; vi += kConsumerThreads) {
-            const uint4 x = bulk_load_dev(s, vi, al);
-            bulk_store(d, vi, al, x);
-            h ^= bulk_hash_vec(x, 2 * static_cast<uint64_t>(vi));
-          }
-          if (ti + 1 == nt && threadIdx.x == 0 && (bytes & 15u) != 0) {
-            const uint32_t tail = static_cast<uint32_t>(bytes / 2) - nvec * 8;
-            const uint4 v = bulk_load_tail<false>(s + nvec * 8, tail);
-            bulk_store_tail(d + nvec * 8, v, tail);
-            h ^= bulk_hash_tail(v, tail, static_cast<uint64_t>(nvec) * 2);
-          }
-          hb ^= bulk_block_xor(h, s_h);
-        }
-        if (threadIdx.x == 0) sc->stage_part[B][p][k] = hb;
-      }
+      if (count > max_count) max_count = count;
     }
-    __threadfence_system();
-    grid.sync();
-    if (B == 0) {
-      for (int i = threadIdx.x; i < peers * kBusMaxBulkSegStripes;
-           i += kConsumerThreads) {
-        const int p = i / kBusMaxBulkSegStripes;
-        const int k = i % kBusMaxBulkSegStripes;
+    uint32_t t = 0;
+    for (uint32_t k0 = 0, k1 = max_count < 2 ? max_count : 2; k0 < max_count;
+         k0 = k1, k1 = k1 * 2 < max_count ? k1 * 2 : max_count) {
+      for (int p = 0; p < peers; ++p) {
+        const uint32_t base = phase == 0 ? plan.out_base[p] : plan.my_base;
         const uint32_t count = phase == 0 ? plan.out_count[p] : plan.my_count;
-        if (static_cast<uint32_t>(k) >= count) continue;
-        uint64_t h = 0;
-        for (int b = 0; b < G; ++b) h ^= sc->stage_part[b][p][k];
-        staged_hashes[p * kBusMaxBulkSegStripes + k] = h;
+        for (uint32_t k = k0; k < k1 && k < count; ++k) {
+          const uint32_t gs = plan.seg_first + base + k;
+          const uint64_t bytes = stripe_bytes(gs);
+          const uint32_t nt = tiles_of(bytes);
+          const uint16_t* s = from + static_cast<uint64_t>(gs) * stripe;
+          uint16_t* d = const_cast<uint16_t*>(v.send_payload[p]) +
+                        static_cast<uint64_t>(k) * stripe;
+          const bool al = aligned16(s) && aligned16(d);
+          const uint32_t nvec = static_cast<uint32_t>(bytes / 16);
+          uint64_t hb = 0;  // this block's partial of the stripe's fold
+          for (uint32_t ti = 0; ti < nt; ++ti, ++t) {
+            if (static_cast<int>(t % static_cast<uint32_t>(G)) != B) continue;
+            const uint32_t v0 = ti * kBulkTileVecs;
+            const uint32_t v1 = v0 + kBulkTileVecs < nvec ? v0 + kBulkTileVecs : nvec;
+            uint64_t h = 0;
+            for (uint32_t vi = v0 + threadIdx.x; vi < v1; vi += kConsumerThreads) {
+              const uint4 x = bulk_load_dev(s, vi, al);
+              bulk_store(d, vi, al, x);
+              h ^= bulk_hash_vec(x, 2 * static_cast<uint64_t>(vi));
+            }
+            if (ti + 1 == nt && threadIdx.x == 0 && (bytes & 15u) != 0) {
+              const uint32_t tail = static_cast<uint32_t>(bytes / 2) - nvec * 8;
+              const uint4 v = bulk_load_tail<false>(s + nvec * 8, tail);
+              bulk_store_tail(d + nvec * 8, v, tail);
+              h ^= bulk_hash_tail(v, tail, static_cast<uint64_t>(nvec) * 2);
+            }
+            hb ^= bulk_block_xor(h, s_h);
+          }
+          if (threadIdx.x == 0) sc->stage_part[B][p][k] = hb;
+        }
       }
       __threadfence_system();
-      __syncthreads();
-      if (threadIdx.x == 0) {
-        __threadfence_system();
-        for (int p = 0; p < peers; ++p) {
+      grid.sync();
+      if (B == 0) {
+        for (int i = threadIdx.x; i < peers * kBusMaxBulkSegStripes;
+             i += kConsumerThreads) {
+          const int p = i / kBusMaxBulkSegStripes;
+          const uint32_t k = static_cast<uint32_t>(i % kBusMaxBulkSegStripes);
           const uint32_t count = phase == 0 ? plan.out_count[p] : plan.my_count;
-          SysRef(staged_counters[p])
-              .store(static_cast<uint64_t>(count), cuda::memory_order_release);
+          if (k < k0 || k >= k1 || k >= count) continue;
+          uint64_t h = 0;
+          for (int b = 0; b < G; ++b) h ^= bulk_fresh(&sc->stage_part[b][p][k]);
+          staged_hashes[p * kBusMaxBulkSegStripes + static_cast<int>(k)] = h;
+        }
+        __threadfence_system();
+        __syncthreads();
+        if (threadIdx.x == 0) {
+          __threadfence_system();
+          for (int p = 0; p < peers; ++p) {
+            const uint32_t count = phase == 0 ? plan.out_count[p] : plan.my_count;
+            SysRef(staged_counters[p])
+                .store(static_cast<uint64_t>(k1 < count ? k1 : count), cuda::memory_order_release);
+          }
         }
       }
     }
@@ -1951,243 +2261,62 @@ __global__ __launch_bounds__(kConsumerThreads) void bus_bulk_collective_kernel(
 
 // Receive-side consumer for CollectiveBus validation (see bus_kernel.hpp).
 
+  // An in-place reduce-scatter (`own`): my own stripes, kept aside. The
+  // fold writes its sum where its own term stood, and a stripe whose proof
+  // misses is folded again, which needs that term as it was. The copy runs
+  // here, behind the release of the staged stripes, so it shares its time
+  // with the engine's posts and the wire. Every block reaches the first
+  // grid barrier of the rounds below only after its share of the copy.
+  if (phase == 0 && own != nullptr) {
+    uint32_t t = 0;
+    for (uint32_t k = 0; k < plan.my_count; ++k) {
+      const uint32_t gs = plan.seg_first + plan.my_base + k;
+      const uint64_t bytes = stripe_bytes(gs);
+      const uint32_t nt = tiles_of(bytes);
+      const uint16_t* s = src + static_cast<uint64_t>(gs) * stripe;
+      uint16_t* d = own + static_cast<uint64_t>(k) * stripe;
+      const bool al = aligned16(s) && aligned16(d);
+      const uint32_t nvec = static_cast<uint32_t>(bytes / 16);
+      for (uint32_t ti = 0; ti < nt; ++ti, ++t) {
+        if (static_cast<int>(t % static_cast<uint32_t>(G)) != B) continue;
+        const uint32_t v0 = ti * kBulkTileVecs;
+        const uint32_t v1 = v0 + kBulkTileVecs < nvec ? v0 + kBulkTileVecs : nvec;
+        for (uint32_t vi = v0 + threadIdx.x; vi < v1; vi += kConsumerThreads)
+          bulk_store(d, vi, al, bulk_load_dev(s, vi, al));
+        if (ti + 1 == nt && threadIdx.x == 0 && (bytes & 15u) != 0) {
+          const uint32_t tail = static_cast<uint32_t>(bytes / 2) - nvec * 8;
+          bulk_store_tail(d + nvec * 8, bulk_load_tail<false>(s + nvec * 8, tail), tail);
+        }
+      }
+    }
+    __threadfence();
+    // A worker block folds a stripe as soon as it is whole, and the fold
+    // reads this copy's tiles from every block: all of it lands first.
+    grid.sync();
+  }
+
+  const uint64_t prof_t1 = globaltimer_ns();  // staged
   const uint64_t start = clock64();
   SysRef done_ref(ctl->done_seq);
   const int slots_per_view = v.recv_views > 0 ? v.recv[0].bulk_slots : 0;
   const int total_cells = v.recv_views * slots_per_view;
   __shared__ int s_expected_total;
 
-  if (B == 0) {
-    // ---- expected arrivals + per-lane bases ------------------------------
-    for (int p = threadIdx.x; p < peers; p += kConsumerThreads)
-      s_expected[p] =
-          phase == 0 ? static_cast<int>(plan.my_count)
-                     : static_cast<int>(plan.out_count[p]);
-    // Per (peer, lane) view: sum our ack cells (each slot's seq counts the
-    // claims consumed on that slot). Spread views over threads.
-    for (int idx = threadIdx.x; idx < v.recv_views; idx += kConsumerThreads) {
-      const BusRecvView& rv = v.recv[idx];
-      uint64_t base = 0;
-      for (int c = 0; c < rv.bulk_slots; ++c)
-        base += flag_load_acquire(const_cast<uint32_t*>(&rv.ack_bulk[c].seq));
-      s_lane_base[idx] = base;
-    }
-    if (threadIdx.x == 0) {
-      int total = 0;
-      for (int p = 0; p < peers; ++p) total += s_expected[p];
-      s_expected_total = total;
-    }
-    __syncthreads();
-
-    // ---- claim loop (block 0) ----------------------------------------------
-    // One cell per round (the shared-CAS discipline); every claimed
-    // arrival is mapped to its stripe and RECORDED — pointer, the door's
-    // len and hash — for the grid's consume pass: the j-th arrival on a
-    // lane sits in ring slot j%depth with seq j/depth+1 (RC in-order per
-    // lane); the sender's round-robin striping (stripe k on lane
-    // k%lanes) maps the in-segment index i to k=i*lanes+l.
-    for (;;) {
-      if (threadIdx.x == 0) {
-        go_ref.store(0, cuda::memory_order_relaxed);
-        // Engine poison (the request failed) or the cycle deadline —
-        // either way this segment is over; exit through the common path.
-        if (done_ref.load(cuda::memory_order_acquire) == ctl_seq ||
-            clock64() - start > deadline_cycles) {
-          stop_ref.store(1, cuda::memory_order_relaxed);
-          s_failed = 1;
-        }
-      }
-      __syncthreads();
-      if (s_total_arrived >= s_expected_total ||
-          stop_ref.load(cuda::memory_order_relaxed))
-        break;
-
-      for (int cell = threadIdx.x;
-           cell < total_cells && go_ref.load(cuda::memory_order_relaxed) == 0 &&
-           stop_ref.load(cuda::memory_order_relaxed) == 0;
-           cell += blockDim.x) {
-        // This kernel's own claims re-present until the deferred ack flush
-        // (the ack rides at exit), and a re-presented cell would re-enter
-        // the shared CAS every round — lowest-thread-wins inside a warp —
-        // stealing the claim slot from a fresh doorbell owned by a higher
-        // thread of the same warp, forever (measured: arrived 1/2 with the
-        // second doorbell live in its cell for 5s). Skip our own claims;
-        // the CTA barrier between rounds publishes the bits.
-        if (cell < kBulkScanCap && s_claimed[cell] != 0) continue;
-        const int view_idx = cell / slots_per_view;
-        const int slot = cell % slots_per_view;
-        const StartSlot* door = &v.recv[view_idx].doorbell_bulk[slot];
-        const uint32_t seq =
-            flag_load_acquire(const_cast<uint32_t*>(&door->seq));
-        if (seq == 0) continue;
-        // Cross-collective generation gate (the segment window below only
-        // separates THIS collective's phases; a NEXT collective's early
-        // bulk pair would be claimed and acked away from its own kernel
-        // just as eagerly — see the one-shot kernel's gate).
-        if (sys_load_u32(&door->ctl) != ctl_seq) continue;
-        const uint32_t ack_seq = flag_load_acquire(
-            const_cast<uint32_t*>(&v.recv[view_idx].ack_bulk[slot].seq));
-        // Bring-up scan record (see BKFIN): what THIS kernel's acquire
-        // loads returned, kept per exclusive cell owner.
-        if (cell < kBulkScanCap) {
-          if (seq > s_scan_max[cell]) s_scan_max[cell] = seq;
-          s_scan_ack[cell] = ack_seq;
-        }
-        if (seq == ack_seq) continue;  // already consumed
-        // Segment window — load-bearing, not an optimization. The doorbell
-        // rings are flight- and phase-agnostic FIFOs, and senders do not
-        // progress in lockstep (shard geometry sees to that: a rank whose
-        // shard ends in segment 0 enters AG while peers still fold RS). A
-        // future segment/phase's doorbell lands in an active kernel's
-        // cells all the same; claiming it eagerly would ack it away from
-        // the kernel that maps it (measured: an RS kernel ate 16 AG
-        // doorbells — mapped past the stripe guard, acked anyway — and
-        // both phases deadlocked on the loss). j is the doorbell's
-        // ring-lifetime index, so this segment's stripes occupy exactly
-        // [base, base + this lane's stripe share); everything else stays
-        // put for the kernel whose window contains it.
-        const uint64_t j_arr =
-            (static_cast<uint64_t>(seq) - 1) * slots_per_view + slot;
-        const uint64_t in_seg_arr = j_arr - s_lane_base[view_idx];
-        const int lane_idx = view_idx % lanes;
-        const int peer_idx = view_idx / lanes;
-        const uint32_t seg_stripes =
-            phase == 0 ? plan.my_count : plan.out_count[peer_idx];
-        const uint32_t lane_stripes =
-            lane_idx < seg_stripes
-                ? (seg_stripes - lane_idx + static_cast<uint32_t>(lanes) - 1) /
-                      static_cast<uint32_t>(lanes)
-                : 0;
-        if (in_seg_arr >= lane_stripes) continue;  // not ours to claim
-        int expected = 0;
-        if (go_ref.compare_exchange_strong(expected, cell + 1,
-                                           cuda::memory_order_relaxed,
-                                           cuda::memory_order_relaxed)) {
-          s_seq = seq;
-          s_len = sys_load_u32(&door->len);
-        }
-      }
-      __syncthreads();
-      const int go = go_ref.load(cuda::memory_order_relaxed);
-      if (go == 0) {
-        flag_poll_pause();
-        continue;
-      }
-
-      // Claims are DEDUPED (the ack is deferred to the post-consume
-      // flush, so a claimed cell re-presents every round until then, and
-      // the re-claim must be a no-op — a double-counted arrival exits the
-      // loop early and leaves a stripe's contribution missing (measured:
-      // k=15 empty while 16 claims counted). The record carries the
-      // door's hash; the consume pass proves the payload against it.
-      if (threadIdx.x == 0) {
-        const int cell = go - 1;
-        const int view_idx = cell / slots_per_view;
-        const int slot = cell % slots_per_view;
-        const int lane = view_idx % lanes;
-        const int peer = view_idx / lanes;
-        const BusRecvView& rv = v.recv[view_idx];
-        const StartSlot* door = &rv.doorbell_bulk[slot];
-        const uint16_t* payload = reinterpret_cast<const uint16_t*>(
-            rv.payload_bulk +
-            static_cast<size_t>(slot) * (rv.bulk_slot_bytes / 8));
-        const uint64_t j =
-            (static_cast<uint64_t>(s_seq) - 1) * rv.bulk_slots + slot;
-        const uint64_t in_seg = j - s_lane_base[view_idx];
-        const uint32_t k = static_cast<uint32_t>(in_seg) *
-                               static_cast<uint32_t>(lanes) +
-                           lane;
-        s_claimed[cell] = 1;  // ack deferred; the consume pass reads the slot
-        const uint64_t bit = 1ULL << peer;
-        bool counted = false;
-        if (phase == 0) {
-          // RS: the (stripe k, peer) contribution, once.
-          if (k < plan.my_count && (sc->ready[k] & bit) == 0) {
-            sc->ready[k] |= bit;
-            counted = true;
-          }
-        } else {
-          // AG: peer p's stripe k, once.
-          if (k < plan.out_count[peer] && (sc->agot[peer] & (1ULL << k)) == 0) {
-            sc->agot[peer] |= 1ULL << k;
-            counted = true;
-          }
-        }
-        if (counted) {
-          sc->ptr[peer][k] = payload;
-          sc->len[peer][k] = s_len;
-          sc->want[peer][k] = sys_load_u64(&door->hash);
-          ++s_total_arrived;
-        }
-        // Bring-up claim log (see BKFIN): the mapping values of the first
-        // claims — base==0 or k past the guard here is a mapping
-        // rejection, not scan blindness, and the two need different fixes.
-        if (s_cl_n < kBulkClaimLog) {
-          s_cl_cell[s_cl_n] = static_cast<uint32_t>(cell);
-          s_cl_seq[s_cl_n] = s_seq;
-          s_cl_j[s_cl_n] = j;
-          s_cl_base[s_cl_n] = s_lane_base[view_idx];
-          s_cl_k[s_cl_n] = k;
-          s_cl_acc[s_cl_n] = counted ? 1u : 0u;
-          ++s_cl_n;
-        }
-      }
-      __syncthreads();  // claim records stable before the next claim round
-    }
-
-    // Validation before the grid touches dst: every stripe of my
-    // sub-range must hold all peers' contributions (RS) — a mapping bug
-    // must fail loudly, never fold a partial sum (the silent-corruption
-    // class). The consume plan — the stripes to fold or land — is
-    // published with the failure flag.
-    if (threadIdx.x == 0) {
-      if (s_failed == 0 && phase == 0) {
-        const uint64_t all_peers = bulk_mask_of(static_cast<uint32_t>(peers));
-        for (uint32_t k = 0; k < plan.my_count; ++k)
-          if (sc->ready[k] != all_peers) s_failed = 1;
-      }
-      sc->failed = s_failed;
-      sc->total_arrived = s_total_arrived;
-      if (s_failed == 0) {
-        if (phase == 0) {
-          sc->pending = bulk_mask_of(plan.my_count);
-        } else {
-          for (int p = 0; p < peers; ++p)
-            sc->pending_ag[p] = bulk_mask_of(plan.out_count[p]);
-        }
-      }
-      __threadfence();
-    }
-    __syncthreads();
-  }
-  grid.sync();
-
-  // ---- consume pass (the whole grid): RS fold / AG landing ---------------
-  // Tiles of the pending stripes round-robin over the blocks; every tile
-  // hashes the payload words it reads, and block 0 proves each stripe
-  // against its door's hash between rounds. RS: the canonical
-  // ascending-rank fp32 chain per element, bitwise the one-shot kernel's
-  // (the bit-reinterpret on the way out is load-bearing: __nv_bfloat16
-  // converts to uint16_t through its float operator, never its bits).
-  {
-    int failed = sc->failed;
-    uint64_t pend = sc->pending;
-    uint64_t pend_ag[kBusMaxPeersSized];
-#pragma unroll
-    for (int p = 0; p < kBusMaxPeersSized; ++p) pend_ag[p] = sc->pending_ag[p];
-
+  // The consume tiles: one 16 KB tile of an RS fold or an AG landing. Each
+  // hashes the payload words it reads and commits the block's partial.
     auto fold_tile = [&](uint32_t k, uint32_t ti, uint32_t nt) {
       const uint32_t gs = plan.seg_first + plan.my_base + k;
       const uint64_t bytes = stripe_bytes(gs);
-      const uint16_t* local = src + static_cast<uint64_t>(gs) * stripe;
+      const uint16_t* local = own != nullptr ? own + static_cast<uint64_t>(k) * stripe
+                                             : src + static_cast<uint64_t>(gs) * stripe;
       uint16_t* out = dst + static_cast<uint64_t>(gs) * stripe;
       const uint16_t* pp[kBusMaxPeersSized];
       uint32_t words[kBusMaxPeersSized];
       bool al = aligned16(local) && aligned16(out);
 #pragma unroll
       for (int p = 0; p < kBusMaxPeersSized; ++p) {
-        pp[p] = p < peers ? sc->ptr[p][k] : nullptr;
-        words[p] = p < peers ? sc->len[p][k] / 8 : 0;
+        pp[p] = p < peers ? bulk_fresh(&sc->ptr[p][k]) : nullptr;
+        words[p] = p < peers ? bulk_fresh(&sc->len[p][k]) / 8 : 0;
         if (p < peers) al = al && aligned16(pp[p]);
       }
       const uint32_t nvec = static_cast<uint32_t>(bytes / 16);
@@ -2261,8 +2390,8 @@ __global__ __launch_bounds__(kConsumerThreads) void bus_bulk_collective_kernel(
 
     auto land_tile = [&](int p, uint32_t k, uint32_t ti, uint32_t nt) {
       const uint32_t gs = plan.seg_first + plan.out_base[p] + k;
-      const uint16_t* payload = sc->ptr[p][k];
-      const uint32_t len = sc->len[p][k];
+      const uint16_t* payload = bulk_fresh(&sc->ptr[p][k]);
+      const uint32_t len = bulk_fresh(&sc->len[p][k]);
       uint16_t* out = dst + static_cast<uint64_t>(gs) * stripe;
       const bool al = aligned16(payload) && aligned16(out);
       const uint32_t nvec = len / 16;
@@ -2283,8 +2412,299 @@ __global__ __launch_bounds__(kConsumerThreads) void bus_bulk_collective_kernel(
       bulk_commit_hash(h, s_h, &sc->hash_acc[p][k]);
     };
 
+
+  // Incremental consume. While block 0 claims arrivals, the other blocks
+  // fold each stripe as soon as it is whole (RS: every peer's row has
+  // landed, AG: the stripe itself), so the fold runs under the wire and only
+  // the last stripes' tiles and the proof follow the last arrival. Block 0
+  // publishes the stripes through the scratch. A grid of fewer than four
+  // blocks folds after the claims, in the first proof round.
+  const bool inc = G >= 4;
+  __shared__ uint32_t s_inc_n;      // block 0: items published so far
+  __shared__ uint32_t s_wn, s_wstop;  // a worker block's view of the list
+  if (threadIdx.x == 0) s_inc_n = 0;
+
+  if (B == 0) {
+    // ---- expected arrivals + per-lane bases ------------------------------
+    for (int p = threadIdx.x; p < peers; p += kConsumerThreads)
+      s_expected[p] =
+          phase == 0 ? static_cast<int>(plan.my_count)
+                     : static_cast<int>(plan.out_count[p]);
+    // Per (peer, lane) view: sum our ack cells (each slot's seq counts the
+    // claims consumed on that slot). Spread views over threads.
+    for (int idx = threadIdx.x; idx < v.recv_views; idx += kConsumerThreads) {
+      const BusRecvView& rv = v.recv[idx];
+      uint64_t base = 0;
+      for (int c = 0; c < rv.bulk_slots; ++c)
+        base += flag_load_acquire(const_cast<uint32_t*>(&rv.ack_bulk[c].seq));
+      s_lane_base[idx] = base;
+    }
+    if (threadIdx.x == 0) {
+      int total = 0;
+      for (int p = 0; p < peers; ++p) total += s_expected[p];
+      s_expected_total = total;
+    }
+    __syncthreads();
+
+    // ---- claim loop (block 0) ----------------------------------------------
+    // One cell per round (the shared-CAS discipline); every claimed
+    // arrival is mapped to its stripe and RECORDED — pointer, the door's
+    // len and hash — for the grid's consume pass: the j-th arrival on a
+    // lane sits in ring slot j%depth with seq j/depth+1 (RC in-order per
+    // lane); the sender's round-robin striping (stripe k on lane
+    // k%lanes) maps the in-segment index i to k=i*lanes+l.
+    for (;;) {
+      if (threadIdx.x == 0) {
+        // Engine poison (the request failed) or the cycle deadline —
+        // either way this segment is over; exit through the common path.
+        if (done_ref.load(cuda::memory_order_acquire) == ctl_seq ||
+            clock64() - start > deadline_cycles) {
+          stop_ref.store(1, cuda::memory_order_relaxed);
+          s_failed = 1;
+        }
+      }
+      __syncthreads();
+      if (s_total_arrived >= s_expected_total ||
+          stop_ref.load(cuda::memory_order_relaxed))
+        break;
+
+      // Every cell's owner reads its door once a round, and a round claims
+      // every stripe that has arrived. A claim a round cost a block barrier
+      // and a chain of system loads per arrival, most of a segment's wait
+      // at twelve stripes a segment.
+      for (int cell = threadIdx.x; cell < total_cells && cell < kBulkScanCap;
+           cell += blockDim.x) {
+        s_new[cell] = 0;
+        // This kernel's own claims re-present until the deferred ack flush
+        // (the ack rides at exit): skip them. The CTA barrier between
+        // rounds publishes the bits.
+        if (s_claimed[cell] != 0) continue;
+        const int view_idx = cell / slots_per_view;
+        const int slot = cell % slots_per_view;
+        const StartSlot* door = &v.recv[view_idx].doorbell_bulk[slot];
+        const uint32_t seq =
+            flag_load_acquire(const_cast<uint32_t*>(&door->seq));
+        if (seq == 0) continue;
+        // Cross-collective generation gate (the segment window below only
+        // separates THIS collective's phases; a NEXT collective's early
+        // bulk pair would be claimed and acked away from its own kernel
+        // just as eagerly — see the one-shot kernel's gate).
+        if (sys_load_u32(&door->ctl) != ctl_seq) continue;
+        const uint32_t ack_seq = flag_load_acquire(
+            const_cast<uint32_t*>(&v.recv[view_idx].ack_bulk[slot].seq));
+        // Bring-up scan record (see BKFIN): what THIS kernel's acquire
+        // loads returned, kept per exclusive cell owner.
+        if (seq > s_scan_max[cell]) s_scan_max[cell] = seq;
+        s_scan_ack[cell] = ack_seq;
+        if (seq == ack_seq) continue;  // already consumed
+        // Segment window — load-bearing, not an optimization. The doorbell
+        // rings are flight- and phase-agnostic FIFOs, and senders do not
+        // progress in lockstep (shard geometry sees to that: a rank whose
+        // shard ends in segment 0 enters AG while peers still fold RS). A
+        // future segment/phase's doorbell lands in an active kernel's
+        // cells all the same; claiming it eagerly would ack it away from
+        // the kernel that maps it (measured: an RS kernel ate 16 AG
+        // doorbells — mapped past the stripe guard, acked anyway — and
+        // both phases deadlocked on the loss). j is the doorbell's
+        // ring-lifetime index, so this segment's stripes occupy exactly
+        // [base, base + this lane's stripe share); everything else stays
+        // put for the kernel whose window contains it.
+        const uint64_t j_arr =
+            (static_cast<uint64_t>(seq) - 1) * slots_per_view + slot;
+        const uint64_t in_seg_arr = j_arr - s_lane_base[view_idx];
+        const int lane_idx = view_idx % lanes;
+        const int peer_idx = view_idx / lanes;
+        const uint32_t seg_stripes =
+            phase == 0 ? plan.my_count : plan.out_count[peer_idx];
+        const uint32_t lane_stripes =
+            lane_idx < seg_stripes
+                ? (seg_stripes - lane_idx + static_cast<uint32_t>(lanes) - 1) /
+                      static_cast<uint32_t>(lanes)
+                : 0;
+        if (in_seg_arr >= lane_stripes) continue;  // not ours to claim
+        // The door's len shares its sequence number's 16 bytes. Its hash
+        // is in the next 16, which the NIC may place a moment later: the
+        // hash is read behind the barrier.
+        s_new_seq[cell] = seq;
+        s_new_len[cell] = sys_load_u32(&door->len);
+        s_new[cell] = 1;
+      }
+      __syncthreads();
+      for (int cell = threadIdx.x; cell < total_cells && cell < kBulkScanCap;
+           cell += blockDim.x) {
+        if (s_new[cell] == 0) continue;
+        const StartSlot* door =
+            &v.recv[cell / slots_per_view].doorbell_bulk[cell % slots_per_view];
+        s_new_hash[cell] = sys_load_u64(&door->hash);
+      }
+      __syncthreads();
+
+      // Claims are DEDUPED (the ack is deferred to the post-consume
+      // flush, so a claimed cell re-presents every round until then, and
+      // the re-claim must be a no-op — a double-counted arrival exits the
+      // loop early and leaves a stripe's contribution missing (measured:
+      // k=15 empty while 16 claims counted). The record carries the
+      // door's hash; the consume pass proves the payload against it.
+      if (threadIdx.x == 0) {
+        int round_claims = 0;
+        sc->prof_rounds += 1;
+        for (int cell = 0; cell < total_cells && cell < kBulkScanCap; ++cell) {
+          if (s_new[cell] == 0) continue;
+          if (s_total_arrived == 0 && round_claims == 0) sc->prof_t_first = globaltimer_ns();
+          ++round_claims;
+            const int view_idx = cell / slots_per_view;
+            const int slot = cell % slots_per_view;
+            const int lane = view_idx % lanes;
+            const int peer = view_idx / lanes;
+            const BusRecvView& rv = v.recv[view_idx];
+            const uint16_t* payload = reinterpret_cast<const uint16_t*>(
+                rv.payload_bulk +
+                static_cast<size_t>(slot) * (rv.bulk_slot_bytes / 8));
+            const uint64_t j =
+                (static_cast<uint64_t>(s_new_seq[cell]) - 1) * rv.bulk_slots + slot;
+            const uint64_t in_seg = j - s_lane_base[view_idx];
+            const uint32_t k = static_cast<uint32_t>(in_seg) *
+                                   static_cast<uint32_t>(lanes) +
+                               lane;
+            s_claimed[cell] = 1;  // ack deferred; the consume pass reads the slot
+            const uint64_t bit = 1ULL << peer;
+            bool counted = false;
+            if (phase == 0) {
+              // RS: the (stripe k, peer) contribution, once.
+              if (k < plan.my_count && (sc->ready[k] & bit) == 0) {
+                sc->ready[k] |= bit;
+                counted = true;
+              }
+            } else {
+              // AG: peer p's stripe k, once.
+              if (k < plan.out_count[peer] && (sc->agot[peer] & (1ULL << k)) == 0) {
+                sc->agot[peer] |= 1ULL << k;
+                counted = true;
+              }
+            }
+            if (counted) {
+              sc->ptr[peer][k] = payload;
+              sc->len[peer][k] = s_new_len[cell];
+              sc->want[peer][k] = s_new_hash[cell];
+              ++s_total_arrived;
+              if (inc && s_inc_n < 2 * kBusMaxBulkSegStripes) {
+                if (phase != 0) {
+                  sc->inc_item[s_inc_n++] = static_cast<uint32_t>(peer) << 8 | k;
+                } else if (sc->ready[k] == bulk_mask_of(static_cast<uint32_t>(peers))) {
+                  sc->inc_item[s_inc_n++] = k;
+                }
+              }
+            }
+            // Bring-up claim log (see BKFIN): the mapping values of the first
+            // claims — base==0 or k past the guard here is a mapping
+            // rejection, not scan blindness, and the two need different fixes.
+            if (s_cl_n < kBulkClaimLog) {
+              s_cl_cell[s_cl_n] = static_cast<uint32_t>(cell);
+              s_cl_seq[s_cl_n] = s_new_seq[cell];
+              s_cl_j[s_cl_n] = j;
+              s_cl_base[s_cl_n] = s_lane_base[view_idx];
+              s_cl_k[s_cl_n] = k;
+              s_cl_acc[s_cl_n] = counted ? 1u : 0u;
+              ++s_cl_n;
+            }
+        }
+        s_round_claims = round_claims;
+        // The round's records are in the scratch: publish its whole stripes.
+        if (inc && s_inc_n != sc->inc_n) {
+          __threadfence();
+          *reinterpret_cast<volatile uint32_t*>(&sc->inc_n) = s_inc_n;
+        }
+      }
+      __syncthreads();  // claim records stable before the next claim round
+      if (s_round_claims == 0) flag_poll_pause();
+    }
+
+    // Validation before the grid touches dst: every stripe of my
+    // sub-range must hold all peers' contributions (RS) — a mapping bug
+    // must fail loudly, never fold a partial sum (the silent-corruption
+    // class). The consume plan — the stripes to fold or land — is
+    // published with the failure flag.
+    if (threadIdx.x == 0) {
+      if (s_failed == 0 && phase == 0) {
+        const uint64_t all_peers = bulk_mask_of(static_cast<uint32_t>(peers));
+        for (uint32_t k = 0; k < plan.my_count; ++k)
+          if (sc->ready[k] != all_peers) s_failed = 1;
+      }
+      sc->failed = s_failed;
+      sc->total_arrived = s_total_arrived;
+      // The claims are over: the workers finish what is published and meet
+      // block 0 at the barrier.
+      __threadfence();
+      *reinterpret_cast<volatile uint32_t*>(&sc->inc_stop) = 1;
+      if (s_failed == 0) {
+        if (phase == 0) {
+          sc->pending = bulk_mask_of(plan.my_count);
+        } else {
+          for (int p = 0; p < peers; ++p)
+            sc->pending_ag[p] = bulk_mask_of(plan.out_count[p]);
+        }
+      }
+      __threadfence();
+    }
+    __syncthreads();
+  } else if (inc) {
+    // A worker block: fold the published stripes as they appear. The stop
+    // flag is read before the count, so a count read behind a set flag is
+    // the final one.
+    uint32_t next = 0;
+    for (;;) {
+      if (threadIdx.x == 0) {
+        s_wstop = *reinterpret_cast<volatile uint32_t*>(&sc->inc_stop);
+        s_wn = *reinterpret_cast<volatile uint32_t*>(&sc->inc_n);
+      }
+      __syncthreads();
+      const uint32_t n = s_wn;
+      const bool stop = s_wstop != 0;
+      __syncthreads();
+      for (uint32_t i = next; i < n; ++i) {
+        const uint32_t item = bulk_fresh(&sc->inc_item[i]);
+        if (phase == 0) {
+          const uint32_t k = item;
+          const uint32_t nt = tiles_of(stripe_bytes(plan.seg_first + plan.my_base + k));
+          for (uint32_t ti = 0; ti < nt; ++ti)
+            if (static_cast<int>((i * 7u + ti) % static_cast<uint32_t>(G - 1)) == B - 1)
+              fold_tile(k, ti, nt);
+        } else {
+          const int p = static_cast<int>(item >> 8);
+          const uint32_t k = item & 0xffu;
+          const uint32_t nt = tiles_of(bulk_fresh(&sc->len[p][k]));
+          for (uint32_t ti = 0; ti < nt; ++ti)
+            if (static_cast<int>((i * 7u + ti) % static_cast<uint32_t>(G - 1)) == B - 1)
+              land_tile(p, k, ti, nt);
+        }
+      }
+      if (stop) break;
+      if (n == next) flag_poll_pause();
+      next = n;
+    }
+    __threadfence();
+  }
+  grid.sync();
+
+  const uint64_t prof_t2 = globaltimer_ns();  // every expected stripe claimed
+  // ---- consume pass (the whole grid): RS fold / AG landing ---------------
+  // Tiles of the pending stripes round-robin over the blocks; every tile
+  // hashes the payload words it reads, and block 0 proves each stripe
+  // against its door's hash between rounds. RS: the canonical
+  // ascending-rank fp32 chain per element, bitwise the one-shot kernel's
+  // (the bit-reinterpret on the way out is load-bearing: __nv_bfloat16
+  // converts to uint16_t through its float operator, never its bits).
+  {
+    int failed = bulk_fresh(&sc->failed);
+    uint64_t pend = bulk_fresh(&sc->pending);
+    uint64_t pend_ag[kBusMaxPeersSized];
+#pragma unroll
+    for (int p = 0; p < kBusMaxPeersSized; ++p) pend_ag[p] = bulk_fresh(&sc->pending_ag[p]);
+
     for (int round = 0;; ++round) {
-      if (failed == 0) {
+      // With the incremental consume the first round's tiles are folded
+      // already and the round is the proof alone.
+      if (failed == 0 && !(round == 0 && inc)) {
         uint32_t t = 0;
         if (phase == 0) {
           for (uint32_t k = 0; k < plan.my_count; ++k) {
@@ -2298,7 +2718,7 @@ __global__ __launch_bounds__(kConsumerThreads) void bus_bulk_collective_kernel(
           for (int p = 0; p < peers; ++p) {
             for (uint32_t k = 0; k < plan.out_count[p]; ++k) {
               if ((pend_ag[p] >> k & 1ULL) == 0) continue;
-              const uint32_t nt = tiles_of(sc->len[p][k]);
+              const uint32_t nt = tiles_of(bulk_fresh(&sc->len[p][k]));
               for (uint32_t ti = 0; ti < nt; ++ti, ++t)
                 if (static_cast<int>(t % static_cast<uint32_t>(G)) == B)
                   land_tile(p, k, ti, nt);
@@ -2324,7 +2744,7 @@ __global__ __launch_bounds__(kConsumerThreads) void bus_bulk_collective_kernel(
               const bool live = phase == 0 ? (k < plan.my_count && (pend >> k & 1ULL) != 0)
                                            : (k < plan.out_count[p] &&
                                               (pend_ag[p] >> k & 1ULL) != 0);
-              if (live) mis = sc->hash_acc[p][k] != sc->want[p][k] ? 1 : 0;
+              if (live) mis = bulk_fresh(&sc->hash_acc[p][k]) != sc->want[p][k] ? 1 : 0;
             }
             s_mis[i] = mis;
           }
@@ -2380,12 +2800,12 @@ __global__ __launch_bounds__(kConsumerThreads) void bus_bulk_collective_kernel(
       }
       grid.sync();
 
-      failed = sc->failed;
-      pend = sc->pending;
+      failed = bulk_fresh(&sc->failed);
+      pend = bulk_fresh(&sc->pending);
       bool more = pend != 0;
 #pragma unroll
       for (int p = 0; p < kBusMaxPeersSized; ++p) {
-        pend_ag[p] = sc->pending_ag[p];
+        pend_ag[p] = bulk_fresh(&sc->pending_ag[p]);
         more = more || pend_ag[p] != 0;
       }
       if (failed != 0 || !more) break;
@@ -2394,6 +2814,7 @@ __global__ __launch_bounds__(kConsumerThreads) void bus_bulk_collective_kernel(
   }
 
   if (B != 0) return;
+  const uint64_t prof_t3 = globaltimer_ns();  // consumed and proved
 
   // ---- deferred ack flush (block 0) ---------------------------------------
   // The ack certifies the payload CONSUMED — the consume pass above, whose
@@ -2488,6 +2909,20 @@ __global__ __launch_bounds__(kConsumerThreads) void bus_bulk_collective_kernel(
              ctl->dbg_gate_waits, ctl->dbg_gate_spins);
     }
     ctl->status = failed == 0 ? 0 : 1;
+    {
+      const uint64_t prof_t4 = globaltimer_ns();
+      if (sc->prof_t_first > prof_t1) sc->prof_first_ns += sc->prof_t_first - prof_t1;
+      sc->prof_t_first = 0;
+      sc->prof_ns[0] += prof_t1 - prof_t0;
+      sc->prof_ns[1] += prof_t2 - prof_t1;
+      sc->prof_ns[2] += prof_t3 - prof_t2;
+      sc->prof_ns[3] += prof_t4 - prof_t3;
+      sc->prof_segments += 1;
+      // The next segment's workers read the list before any barrier.
+      *reinterpret_cast<volatile uint32_t*>(&sc->inc_n) = 0;
+      *reinterpret_cast<volatile uint32_t*>(&sc->inc_stop) = 0;
+      __threadfence();
+    }
     done_ref.store(ctl_seq, cuda::memory_order_release);
   }
 }
@@ -2503,31 +2938,46 @@ cudaError_t launch_bus_bulk_collective(const BusAllReduceView& v, int my_rank,
                                        uint32_t ctl_seq, BusAllReduceCtl* ctl,
                                        uint64_t deadline_cycles,
                                        BusBulkScratch* scratch,
-                                       cudaStream_t stream) {
+                                       cudaStream_t stream, int buses_on_device, uint16_t* own) {
   // The cooperative grid: kBulkBlocks, or fewer if the device cannot hold
   // that many co-resident (the launch contract the grid barriers rest
   // on; a cooperative launch that cannot co-schedule fails instead of
   // deadlocking). Computed once per process — one device per process.
-  static const int blocks = [] {
+  struct Grid {
+    int sms = 1;
+    int blocks = 1;
+  };
+  static const Grid device = [] {
+    Grid g;
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess) return 1;
+    if (cudaGetDevice(&dev) != cudaSuccess) return g;
     int sms = 0;
     if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) !=
         cudaSuccess || sms < 1)
-      return 1;
+      return g;
     int per_sm = 0;
     if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(
             &per_sm, bus_bulk_collective_kernel, kConsumerThreads, 0) !=
             cudaSuccess || per_sm < 1)
-      return 1;
+      return g;
     const int cap = sms * per_sm;
-    return cap < kBulkBlocks ? cap : kBulkBlocks;
+    g.sms = sms;
+    g.blocks = cap < kBulkBlocks ? cap : kBulkBlocks;
+    return g;
   }();
+  // Several buses on this device: no more than its share of the processors
+  // (bus_kernel.hpp).
+  int blocks = device.blocks;
+  if (buses_on_device > 1) {
+    const int share = device.sms / buses_on_device;
+    blocks = share < 1 ? 1 : share < blocks ? share : blocks;
+  }
   BusAllReduceView view = v;
   BusBulkSegPlan seg = plan;
   void* args[] = {&view,           &my_rank, &phase,          &src,
                   &dst,            &seg,     &staged_counters, &staged_hashes,
-                  &ctl_seq,        &ctl,     &deadline_cycles, &scratch};
+                  &ctl_seq,        &ctl,     &deadline_cycles, &scratch,
+                  &own};
   return cudaLaunchCooperativeKernel(
       reinterpret_cast<const void*>(bus_bulk_collective_kernel),
       dim3(static_cast<unsigned>(blocks)), dim3(kConsumerThreads), args, 0,
@@ -2606,6 +3056,8 @@ cudaError_t bus_preload_kernels() {
       reinterpret_cast<const void*>(bus_allreduce_graph_kernel<512, false>),
       reinterpret_cast<const void*>(bus_allreduce_graph_kernel<1024, false>),
       reinterpret_cast<const void*>(bus_allreduce_write_kernel<kWriteThreads>),
+      reinterpret_cast<const void*>(bus_allreduce_flag_kernel<kFlagThreads, BusTokenGraphView>),
+      reinterpret_cast<const void*>(bus_allreduce_flag_kernel<kFlagThreads, BusAllReduceGraphView>),
       reinterpret_cast<const void*>(bus_bulk_collective_kernel),
       reinterpret_cast<const void*>(bus_warm_work_kernel),
       reinterpret_cast<const void*>(bus_globaltimer_stamp_kernel),

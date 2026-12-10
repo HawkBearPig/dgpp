@@ -1,0 +1,227 @@
+// The EXL3 MoE decode form for two-matrix experts with one output row per
+// route — see exl3_moe_rows.hpp.
+#include "kernels/exl3_moe_rows.hpp"
+
+#include <stdexcept>
+#include <string>
+#include <type_traits>
+
+#include "common/cuda_check.hpp"
+#include "common/dtypes.hpp"
+#include "kernels/exl3_codec.cuh"
+#include "kernels/exl3_core.cuh"
+#include "kernels/exl3_moe_slots.cuh"
+#include "kernels/pdl.cuh"
+
+namespace dgpp {
+namespace {
+
+using exl3::Core;
+using exl3::kThreads;
+using exl3::kWarps;
+using exl3::kWindowK;
+using exl3::run_block_rows;
+using exl3::view_base_of;
+
+// One 128-output block of one matrix of the run's expert: the core, then
+// the block's [kRows][128] pre-rotation tile in the stages. The shared
+// expert's matrix runs the shared width's core.
+template <int kRBits, int kSBits, int kMT>
+__device__ __forceinline__ void run_matrix(uint8_t* smem, const uint16_t* __restrict__ a, size_t a_stride, int L,
+                                           const MoeExpertView& v, bool shared, int n0, int k, float* sC) {
+  using CR = Core<kRBits, kMT>;
+  using CS = Core<kSBits, kMT>;
+  const int nwin = k / kWindowK;
+  float c[kMT][2][4];
+  if (shared) {
+    const size_t ntb = static_cast<size_t>(k / kExl3Tile) * CS::kTileBytes;
+    CS::run(smem, a, a_stride, L, v.payload + static_cast<size_t>(n0 / kExl3Tile) * ntb, ntb, 0, nwin, c);
+    CS::fragments_to_smem(sC, c);
+  } else {
+    const size_t ntb = static_cast<size_t>(k / kExl3Tile) * CR::kTileBytes;
+    CR::run(smem, a, a_stride, L, v.payload + static_cast<size_t>(n0 / kExl3Tile) * ntb, ntb, 0, nwin, c);
+    CR::fragments_to_smem(sC, c);
+  }
+}
+
+// The up projection and the squared ReLU per expert run: block (x, y) =
+// output block x of POSITION y of the expert-sorted order; the run
+// leader's block takes its run's L rotated rows as one A tile. The 128
+// outputs per row through the core, rotated and scaled, rounded to bf16
+// (the projection's rounding), then max(u, 0)^2 rounded to bf16 — written
+// by position.
+template <int kRBits, int kSBits, int kMT>
+__global__ __launch_bounds__(kThreads) void exl3_moe_slot_up_relu2_kernel(
+    const uint16_t* __restrict__ xh, size_t xh_stride, const int32_t* __restrict__ ids,
+    const int32_t* __restrict__ order, const int32_t* __restrict__ runs, const MoeExpertView* __restrict__ views,
+    int k, uint16_t* __restrict__ act, int act_stride, int slots, int top_k, int shared_view_base, int n_shared) {
+  dgpp_pdl_wait();
+  extern __shared__ __align__(16) uint8_t smem[];
+  int p, L;
+  if (!run_block_rows<kMT>(runs, slots, &p, &L)) return;
+  const int slot = order ? order[p] : p;
+  if (slot < 0) return;
+  bool shared = false;
+  const int vb = view_base_of(ids, slot, top_k, shared_view_base, shared);
+  if (shared && n_shared == 0) return;
+  const MoeExpertView vu = views[vb + 1];
+  const int n0 = static_cast<int>(blockIdx.x) * kExl3Block;
+  if (n0 >= vu.exl3_rows) return;
+  float* sC = reinterpret_cast<float*>(smem);
+  run_matrix<kRBits, kSBits, kMT>(smem, xh + static_cast<size_t>(p) * xh_stride, xh_stride, L, vu, shared, n0, k, sC);
+  __syncthreads();
+  const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+  for (int r = warp; r < L; r += kWarps) {
+    const float4 v4 = *reinterpret_cast<const float4*>(sC + r * kExl3Block + 4 * lane);
+    float v[4] = {v4.x, v4.y, v4.z, v4.w};
+    exl3::rotate_out_warp(v[0], v[1], v[2], v[3], vu.exl3_svh + n0, lane);
+    uint16_t* o = act + static_cast<size_t>(p + r) * act_stride + n0 + 4 * lane;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const float ub = bf16_bits_to_float(float_to_bf16_bits(v[i]));
+      const float u = ub < 0.0f ? 0.0f : ub;  // the reference's ReLU: a NaN stays a NaN
+      o[i] = float_to_bf16_bits(u * u);
+    }
+  }
+}
+
+// The down projection per expert run: the run's rotated activation rows
+// (by position) against the run's expert's down matrix over that matrix's
+// own k, rotated and scaled, rounded to bf16 and stored at the rows'
+// LOGICAL slots.
+template <int kRBits, int kSBits, int kMT>
+__global__ __launch_bounds__(kThreads) void exl3_moe_slot_down_rows_kernel(
+    const uint16_t* __restrict__ xh_d, size_t xh_stride, const int32_t* __restrict__ ids,
+    const int32_t* __restrict__ order, const int32_t* __restrict__ runs, const MoeExpertView* __restrict__ views,
+    uint16_t* __restrict__ out, int out_stride, int slots, int top_k, int shared_view_base, int n_shared) {
+  dgpp_pdl_wait();
+  extern __shared__ __align__(16) uint8_t smem[];
+  int p, L;
+  if (!run_block_rows<kMT>(runs, slots, &p, &L)) return;
+  const int slot = order ? order[p] : p;
+  if (slot < 0) return;
+  bool shared = false;
+  const int vb = view_base_of(ids, slot, top_k, shared_view_base, shared);
+  if (shared && n_shared == 0) return;
+  const MoeExpertView vd = views[vb + 2];
+  const int n0 = static_cast<int>(blockIdx.x) * kExl3Block;
+  if (n0 >= vd.exl3_rows) return;
+  float* sC = reinterpret_cast<float*>(smem);
+  run_matrix<kRBits, kSBits, kMT>(smem, xh_d + static_cast<size_t>(p) * xh_stride, xh_stride, L, vd, shared, n0,
+                                  vd.exl3_cols, sC);
+  __syncthreads();
+  const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+  for (int r = warp; r < L; r += kWarps) {
+    const float4 v4 = *reinterpret_cast<const float4*>(sC + r * kExl3Block + 4 * lane);
+    float v0 = v4.x, v1 = v4.y, v2 = v4.z, v3 = v4.w;
+    exl3::rotate_out_warp(v0, v1, v2, v3, vd.exl3_svh + n0, lane);
+    const int dst = order ? order[p + r] : p + r;
+    uint16_t* o = out + static_cast<size_t>(dst) * out_stride + n0 + 4 * lane;
+    o[0] = float_to_bf16_bits(v0);
+    o[1] = float_to_bf16_bits(v1);
+    o[2] = float_to_bf16_bits(v2);
+    o[3] = float_to_bf16_bits(v3);
+  }
+}
+
+template <int kR, int kS, int kMT>
+constexpr size_t smem_bytes() {
+  return Core<kR, kMT>::kSmemBytes > Core<kS, kMT>::kSmemBytes ? Core<kR, kMT>::kSmemBytes
+                                                             : Core<kS, kMT>::kSmemBytes;
+}
+
+template <int kR, int kS, int kMT>
+void launch_up_mt(const uint16_t* xh, size_t xh_stride, const int32_t* ids, const int32_t* order, const int32_t* runs,
+                  const MoeExpertView* views, int n_max, int k, uint16_t* act, int act_stride, int slots, int top_k,
+                  int shared_view_base, int n_shared, cudaStream_t stream) {
+  constexpr size_t kSmem = smem_bytes<kR, kS, kMT>();
+  static bool opted_in = false;
+  if (!opted_in) {
+    DGPP_CUDA_OK(cudaFuncSetAttribute(exl3_moe_slot_up_relu2_kernel<kR, kS, kMT>,
+                                      cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kSmem)));
+    opted_in = true;
+  }
+  const dim3 grid(n_max / kExl3Block, kMT == 1 ? slots : moe_run_groups_max(slots));
+  exl3_moe_slot_up_relu2_kernel<kR, kS, kMT><<<grid, kThreads, kSmem, stream>>>(
+      xh, xh_stride, ids, order, runs, views, k, act, act_stride, slots, top_k, shared_view_base, n_shared);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+
+template <int kR, int kS, int kMT>
+void launch_down_mt(const uint16_t* xh_d, size_t xh_stride, const int32_t* ids, const int32_t* order,
+                    const int32_t* runs, const MoeExpertView* views, int n, uint16_t* out, int out_stride, int slots,
+                    int top_k, int shared_view_base, int n_shared, cudaStream_t stream) {
+  constexpr size_t kSmem = smem_bytes<kR, kS, kMT>();
+  static bool opted_in = false;
+  if (!opted_in) {
+    DGPP_CUDA_OK(cudaFuncSetAttribute(exl3_moe_slot_down_rows_kernel<kR, kS, kMT>,
+                                      cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kSmem)));
+    opted_in = true;
+  }
+  const dim3 grid(n / kExl3Block, kMT == 1 ? slots : moe_run_groups_max(slots));
+  exl3_moe_slot_down_rows_kernel<kR, kS, kMT><<<grid, kThreads, kSmem, stream>>>(
+      xh_d, xh_stride, ids, order, runs, views, out, out_stride, slots, top_k, shared_view_base, n_shared);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+
+// The compiled width pairs: routed 2 to 6, shared 5 or 6.
+template <class F>
+void dispatch_widths(int rb, int sb, F&& f) {
+  const auto with_shared = [&](auto r) {
+    if (sb == 5) return f(r, std::integral_constant<int, 5>{});
+    if (sb == 6) return f(r, std::integral_constant<int, 6>{});
+    throw std::invalid_argument("exl3 moe rows: the shared width " + std::to_string(sb) + " is not compiled");
+  };
+  switch (rb) {
+    case 2: return with_shared(std::integral_constant<int, 2>{});
+    case 3: return with_shared(std::integral_constant<int, 3>{});
+    case 4: return with_shared(std::integral_constant<int, 4>{});
+    case 5: return with_shared(std::integral_constant<int, 5>{});
+    case 6: return with_shared(std::integral_constant<int, 6>{});
+    default: throw std::invalid_argument("exl3 moe rows: the routed width " + std::to_string(rb) + " is not compiled");
+  }
+}
+
+}  // namespace
+
+bool exl3_moe_rows_widths_ok(int routed_bits, int shared_bits) {
+  return routed_bits >= 2 && routed_bits <= 6 && (shared_bits == 5 || shared_bits == 6);
+}
+
+void launch_exl3_moe_slot_up_relu2(const uint16_t* xh_u, size_t xh_stride, const int32_t* ids, const int32_t* order,
+                                   const int32_t* runs, const MoeExpertView* views, int n_max, int k, int routed_bits,
+                                   int shared_bits, uint16_t* act, int act_stride, int slots, int top_k,
+                                   int shared_view_base, int n_shared, cudaStream_t stream) {
+  if (slots <= 0) return;
+  if (!xh_u || !ids || !views || !act || n_max <= 0 || n_max % kExl3Block != 0 || k <= 0 || k % kExl3Block != 0 ||
+      (xh_stride * 2) % 16 != 0 || act_stride < n_max || shared_view_base < 0 || (runs && !order) || slots > 1024)
+    throw std::invalid_argument("exl3_moe_slot_up_relu2: arguments outside the contract");
+  dispatch_widths(routed_bits, shared_bits, [&](auto r, auto s) {
+    constexpr int kR = decltype(r)::value, kS = decltype(s)::value;
+    launch_up_mt<kR, kS, 1>(xh_u, xh_stride, ids, order, runs, views, n_max, k, act, act_stride, slots, top_k,
+                            shared_view_base, n_shared, stream);
+    if (runs && slots / (top_k + 1) > kMoeRunTileRows)
+      launch_up_mt<kR, kS, 4>(xh_u, xh_stride, ids, order, runs, views, n_max, k, act, act_stride, slots, top_k,
+                              shared_view_base, n_shared, stream);
+  });
+}
+
+void launch_exl3_moe_slot_down_rows(const uint16_t* xh_d, size_t xh_stride, const int32_t* ids, const int32_t* order,
+                                    const int32_t* runs, const MoeExpertView* views, int n, int routed_bits,
+                                    int shared_bits, uint16_t* out, int out_stride, int slots, int top_k,
+                                    int shared_view_base, int n_shared, cudaStream_t stream) {
+  if (slots <= 0) return;
+  if (!xh_d || !ids || !views || !out || n <= 0 || n % kExl3Block != 0 || (xh_stride * 2) % 16 != 0 ||
+      out_stride < n || shared_view_base < 0 || (runs && !order) || slots > 1024)
+    throw std::invalid_argument("exl3_moe_slot_down_rows: arguments outside the contract");
+  dispatch_widths(routed_bits, shared_bits, [&](auto r, auto s) {
+    constexpr int kR = decltype(r)::value, kS = decltype(s)::value;
+    launch_down_mt<kR, kS, 1>(xh_d, xh_stride, ids, order, runs, views, n, out, out_stride, slots, top_k,
+                              shared_view_base, n_shared, stream);
+    if (runs && slots / (top_k + 1) > kMoeRunTileRows)
+      launch_down_mt<kR, kS, 4>(xh_d, xh_stride, ids, order, runs, views, n, out, out_stride, slots, top_k,
+                                shared_view_base, n_shared, stream);
+  });
+}
+
+}  // namespace dgpp

@@ -2,6 +2,7 @@
 #include "kernels/packq_head.hpp"
 
 #include "loaders/fp8_quant.hpp"
+#include "loaders/fp8_ue8m0.hpp"
 #include "kernels/latent_format.hpp"
 
 #include <sys/mman.h>
@@ -186,6 +187,11 @@ bool read_npy_ids(const std::string& path, std::vector<int32_t>* ids, std::strin
 // The RadixArk MTP expert format (engine.mtp_expert_format = "bf16_fused"):
 // fused BF16 gate_up_proj + down_proj instead of per-expert FP8 tensors.
 bool g_mtp_experts_bf16_fused = false;
+// The routed experts' UE8M0 re-encode (engine.prefill_fp8_experts,
+// 2026-12-08): the block-FP8 triples re-encoded at load to power-of-two
+// 32x32 scales (loaders/fp8_ue8m0.hpp) so the prefill chain's routed
+// multiplies run on the block-scaled tensor cores (models/moe_layer.hpp).
+bool g_prefill_fp8_experts = false;
 }  // namespace
 
 // Expand ModelOpt NVFP4 CSF sidecars (codec
@@ -289,7 +295,7 @@ struct QwenLoaderFamily::Builder : WeightBuilder<QwenExpectedTensor> {
   // the local geometry) into one resident matrix: payload rows and their
   // 128-row scale rows concatenated. Every segment starts and spans whole
   // 128-row blocks.
-  GlmQuantMatrix load_quant_row_segments(const std::string& name,
+  QuantMatrix load_quant_row_segments(const std::string& name,
                                          std::initializer_list<std::pair<int64_t, int64_t>> segs) {
     const QwenExpectedTensor& e = expected(name);
     const QwenExpectedTensor& es = expected(name + "_scale_inv");
@@ -302,7 +308,7 @@ struct QwenLoaderFamily::Builder : WeightBuilder<QwenExpectedTensor> {
       check_range(name, s, n, e.shape[0]);
       total += n;
     }
-    GlmQuantMatrix q;
+    QuantMatrix q;
     q.rows = total;
     q.cols = cols;
     q.payload = static_cast<const uint8_t*>(bump.alloc(static_cast<size_t>(total) * cols));
@@ -339,10 +345,136 @@ struct QwenLoaderFamily::Builder : WeightBuilder<QwenExpectedTensor> {
     return q;
   }
 
+  // ---- the UE8M0 re-encode (engine.prefill_fp8_experts) ----------------------
+  // The checkpoint's block-FP8 triple re-encoded so every 128x128 block's
+  // scale is a power of two on a 32 x 32 grid — the form kernels/moe_a8w4's
+  // block-scaled instruction reads and the reference stack's DeepGEMM
+  // requires on this platform (loaders/fp8_ue8m0.hpp). The slicing contract
+  // is load_quant_rows' / load_quant_cols' exactly (the sliced axis starts
+  // and spans whole 128-blocks); the resident grid is 32 x 32 F32.
+  QuantMatrix load_quant_rows_ue8m0(const std::string& name, int64_t row_start, int64_t rows) {
+    const Expected& e = expected(name);
+    const Expected& es = expected(name + "_scale_inv");
+    if (row_start % 128 != 0)
+      fail("UE8M0 row slice of '" + name + "' must start at a 128-row block boundary");
+    check_range(name, row_start, rows, e.shape[0]);
+    const int64_t cols = e.shape[1];
+    const int64_t sb = (cols + 127) / 128;  // the source grid's blocks per row
+    const int64_t sbr = (rows + 127) / 128;
+    QuantMatrix q;
+    q.rows = rows;
+    q.cols = cols;
+    q.scale_block_rows = fp8_ue8m0::kOutBlock;
+    q.scale_block_cols = fp8_ue8m0::kOutBlock;
+    q.payload =
+        static_cast<const uint8_t*>(bump.alloc(static_cast<size_t>(rows) * static_cast<size_t>(cols)));
+    q.scales = static_cast<const float*>(bump.alloc(static_cast<size_t>(fp8_ue8m0::out_scale_rows(rows)) *
+                                                    static_cast<size_t>(fp8_ue8m0::out_scale_cols(cols)) * 4));
+    // The compact 128 x 128 grid the expanded one replicates (qwen4 plan 4e):
+    // the decode GEMV reads this one, the a8w8 prefill kernel the expanded
+    // grid. Granted in both passes so the plan and the build agree.
+    q.scales_compact = static_cast<const float*>(
+        bump.alloc(static_cast<size_t>(sbr) * static_cast<size_t>(sb) * 4));
+    if (copy) {
+      const TensorInfo& tp = source(name);
+      const TensorInfo& ts = source(es.name);
+      uint8_t* hp = bump.host(const_cast<uint8_t*>(q.payload));
+      std::memcpy(hp, static_cast<const uint8_t*>(tp.data) + static_cast<size_t>(row_start) * cols,
+                  static_cast<size_t>(rows) * cols);
+      // The slice's source scale rows, widened, then the payload re-encoded
+      // in place beside the 32x32 grid.
+      std::vector<float> s128(static_cast<size_t>(sbr) * static_cast<size_t>(sb));
+      for (int64_t r = 0; r < sbr; ++r) {
+        const int64_t src_row = ((row_start + r * 128) / 128) * sb;
+        if (ts.dtype == DType::F32) {
+          std::memcpy(s128.data() + r * sb, static_cast<const float*>(ts.data) + src_row,
+                      static_cast<size_t>(sb) * 4);
+        } else if (ts.dtype == DType::BF16) {
+          for (int64_t c = 0; c < sb; ++c) {
+            uint16_t bits;
+            std::memcpy(&bits, static_cast<const uint8_t*>(ts.data) + (src_row + c) * 2, 2);
+            s128[static_cast<size_t>(r) * sb + c] = bf16_bits_to_float(bits);
+          }
+        } else {
+          fail("scale tensor '" + es.name + "' is neither F32 nor BF16");
+        }
+      }
+      fp8_ue8m0::requant_matrix(hp, static_cast<size_t>(cols), s128.data(), static_cast<size_t>(sb), rows, cols, hp,
+                                bump.host(const_cast<float*>(q.scales)),
+                                /*threads=*/0, bump.host(const_cast<float*>(q.scales_compact)), sb);
+      consumed(tp);
+      consumed(ts);
+    }
+    note_read(e, static_cast<size_t>(rows) * cols +
+                     static_cast<size_t>(sbr) * sb * dtype_size(es.dtype));
+    return q;
+  }
+
+  QuantMatrix load_quant_cols_ue8m0(const std::string& name, int64_t col_start, int64_t cols) {
+    const Expected& e = expected(name);
+    const Expected& es = expected(name + "_scale_inv");
+    if (col_start % 128 != 0)
+      fail("UE8M0 column slice of '" + name + "' must start at a 128-column block boundary");
+    check_range(name, col_start, cols, e.shape[1]);
+    const int64_t rows = e.shape[0];
+    const int64_t full_cols = e.shape[1];
+    const int64_t sb_full = (full_cols + 127) / 128;
+    const int64_t sbc = (cols + 127) / 128;
+    const int64_t sbr = (rows + 127) / 128;
+    QuantMatrix q;
+    q.rows = rows;
+    q.cols = cols;
+    q.scale_block_rows = fp8_ue8m0::kOutBlock;
+    q.scale_block_cols = fp8_ue8m0::kOutBlock;
+    q.payload =
+        static_cast<const uint8_t*>(bump.alloc(static_cast<size_t>(rows) * static_cast<size_t>(cols)));
+    q.scales = static_cast<const float*>(bump.alloc(static_cast<size_t>(fp8_ue8m0::out_scale_rows(rows)) *
+                                                    static_cast<size_t>(fp8_ue8m0::out_scale_cols(cols)) * 4));
+    // The compact 128 x 128 grid beside the expanded one (qwen4 plan 4e), as
+    // in load_quant_rows_ue8m0.
+    q.scales_compact = static_cast<const float*>(
+        bump.alloc(static_cast<size_t>(sbr) * static_cast<size_t>(sbc) * 4));
+    if (copy) {
+      const TensorInfo& tp = source(name);
+      const TensorInfo& ts = source(es.name);
+      const uint8_t* sp = static_cast<const uint8_t*>(tp.data);
+      uint8_t* hp = bump.host(const_cast<uint8_t*>(q.payload));
+      if (cols == full_cols && col_start == 0) {
+        std::memcpy(hp, sp, static_cast<size_t>(rows) * static_cast<size_t>(cols));
+      } else {
+        for (int64_t r = 0; r < rows; ++r)
+          std::memcpy(hp + static_cast<size_t>(r) * cols, sp + static_cast<size_t>(r) * full_cols + col_start,
+                      static_cast<size_t>(cols));
+      }
+      std::vector<float> s128(static_cast<size_t>(sbr) * static_cast<size_t>(sbc));
+      for (int64_t r = 0; r < sbr; ++r)
+        for (int64_t c = 0; c < sbc; ++c) {
+          const int64_t src = r * sb_full + col_start / 128 + c;
+          if (ts.dtype == DType::F32) {
+            s128[static_cast<size_t>(r) * sbc + c] = static_cast<const float*>(ts.data)[src];
+          } else if (ts.dtype == DType::BF16) {
+            uint16_t bits;
+            std::memcpy(&bits, static_cast<const uint8_t*>(ts.data) + src * 2, 2);
+            s128[static_cast<size_t>(r) * sbc + c] = bf16_bits_to_float(bits);
+          } else {
+            fail("scale tensor '" + es.name + "' is neither F32 nor BF16");
+          }
+        }
+      fp8_ue8m0::requant_matrix(hp, static_cast<size_t>(cols), s128.data(), static_cast<size_t>(sbc), rows, cols, hp,
+                                bump.host(const_cast<float*>(q.scales)),
+                                /*threads=*/0, bump.host(const_cast<float*>(q.scales_compact)), sbc);
+      consumed(tp);
+      consumed(ts);
+    }
+    note_read(e, static_cast<size_t>(rows) * cols +
+                     static_cast<size_t>(sbr) * sbc * dtype_size(es.dtype));
+    return q;
+  }
+
   // ---- the QAD export's MXFP8 dense stack (config dense_mxfp8_shipped) ----
   // `name` is "...proj.weight", e4m3 [N, K]; its scale partner
   // `base.weight_scale` holds one e8m0 byte per 32 columns of a row (U8
-  // [N, K/32]). The resident form is the fp8 cores' GlmQuantMatrix on a
+  // [N, K/32]). The resident form is the fp8 cores' QuantMatrix on a
   // 1 x 32 grid (rs = 0, cs = 5): the scale bytes as shipped for the
   // attention-side projections (the streaming MMA and the dequant bridge
   // read the byte grid; the F32 grid cost 12.5 % of the payload's bytes a
@@ -382,8 +514,8 @@ struct QwenLoaderFamily::Builder : WeightBuilder<QwenExpectedTensor> {
   // otherwise (and for the shared experts, whose fused decode kernels read
   // F32 scales).
   static bool mxfp8_bytes_ok(int64_t cols, bool prefer_bytes) { return prefer_bytes && cols % 64 == 0; }
-  GlmQuantMatrix mxfp8_matrix(int64_t rows, int64_t cols, bool bytes) {
-    GlmQuantMatrix q;
+  QuantMatrix mxfp8_matrix(int64_t rows, int64_t cols, bool bytes) {
+    QuantMatrix q;
     q.rows = rows;
     q.cols = cols;
     q.scale_block_rows = 1;
@@ -397,7 +529,7 @@ struct QwenLoaderFamily::Builder : WeightBuilder<QwenExpectedTensor> {
     return q;
   }
   // The scale slice [index, +count) of the source into the resident grid, in its form.
-  void mxfp8_scales_into(const GlmQuantMatrix& q, const TensorInfo& ts, int64_t index, int64_t count, int64_t dst_index) {
+  void mxfp8_scales_into(const QuantMatrix& q, const TensorInfo& ts, int64_t index, int64_t count, int64_t dst_index) {
     if (q.scales_e8m0)
       copy_e8m0(ts, index, count, bump.host(const_cast<uint8_t*>(q.scales_e8m0)) + dst_index);
     else
@@ -405,7 +537,7 @@ struct QwenLoaderFamily::Builder : WeightBuilder<QwenExpectedTensor> {
   }
   // Row segments of an MXFP8 matrix concatenated (the GDN's q | k | v at
   // the local geometry; one segment = a plain row slice).
-  GlmQuantMatrix load_mxfp8_row_segments(const std::string& name,
+  QuantMatrix load_mxfp8_row_segments(const std::string& name,
                                          std::initializer_list<std::pair<int64_t, int64_t>> segs,
                                          bool prefer_bytes = true) {
     const QwenExpectedTensor& e = expected(name);
@@ -418,7 +550,7 @@ struct QwenLoaderFamily::Builder : WeightBuilder<QwenExpectedTensor> {
       check_range(name, st, n, e.shape[0]);
       total += n;
     }
-    GlmQuantMatrix q = mxfp8_matrix(total, cols, mxfp8_bytes_ok(cols, prefer_bytes));
+    QuantMatrix q = mxfp8_matrix(total, cols, mxfp8_bytes_ok(cols, prefer_bytes));
     if (copy) {
       const TensorInfo& tp = source(name);
       const TensorInfo& ts = source(es.name);
@@ -437,11 +569,11 @@ struct QwenLoaderFamily::Builder : WeightBuilder<QwenExpectedTensor> {
     note_read(es, static_cast<size_t>(total) * sb);
     return q;
   }
-  GlmQuantMatrix load_mxfp8_rows(const std::string& name, int64_t row_start, int64_t rows, bool prefer_bytes = true) {
+  QuantMatrix load_mxfp8_rows(const std::string& name, int64_t row_start, int64_t rows, bool prefer_bytes = true) {
     return load_mxfp8_row_segments(name, {{row_start, rows}}, prefer_bytes);
   }
   // A packed column slice [N, cols] of an MXFP8 [N, K]: whole 32-groups.
-  GlmQuantMatrix load_mxfp8_cols(const std::string& name, int64_t col_start, int64_t cols, bool prefer_bytes = true) {
+  QuantMatrix load_mxfp8_cols(const std::string& name, int64_t col_start, int64_t cols, bool prefer_bytes = true) {
     const QwenExpectedTensor& e = expected(name);
     const QwenExpectedTensor& es = expected(mxfp8_scale_name(name));
     check_mxfp8_pair(e, es, name);
@@ -450,7 +582,7 @@ struct QwenLoaderFamily::Builder : WeightBuilder<QwenExpectedTensor> {
       fail("MXFP8 column slice of '" + name + "' must start and span whole 32-groups");
     check_range(name, col_start, cols, full);
     const int64_t sb_full = full / kQwenMxfp8Group, sb = cols / kQwenMxfp8Group;
-    GlmQuantMatrix q = mxfp8_matrix(rows, cols, mxfp8_bytes_ok(cols, prefer_bytes));
+    QuantMatrix q = mxfp8_matrix(rows, cols, mxfp8_bytes_ok(cols, prefer_bytes));
     if (copy) {
       const TensorInfo& tp = source(name);
       const TensorInfo& ts = source(es.name);
@@ -519,7 +651,7 @@ struct QwenLoaderFamily::Builder : WeightBuilder<QwenExpectedTensor> {
   // sequential, as the counting build walks it).
   std::vector<GptqRepackJob> gptq_jobs_;
   std::vector<std::string> gptq_job_names_;
-  GlmPackedMatrix gptq_slice(const std::string& base, int bits, int64_t n0, int64_t n, int64_t k0,
+  PackedMatrix gptq_slice(const std::string& base, int bits, int64_t n0, int64_t n, int64_t k0,
                              int64_t kn) {
     const int g = cfg.gptq_group;
     const int per = 32 / bits;
@@ -535,7 +667,7 @@ struct QwenLoaderFamily::Builder : WeightBuilder<QwenExpectedTensor> {
       fail("GPTQ column slice of '" + base + "' must start and span whole groups of " +
            std::to_string(g) + " (world 1 serves the AutoRound hybrid; its down projection's K "
            "does not slice on the group grid)");
-    GlmPackedMatrix m;
+    PackedMatrix m;
     m.rows = n;
     m.cols = kn;
     m.bits = bits;
@@ -572,11 +704,11 @@ struct QwenLoaderFamily::Builder : WeightBuilder<QwenExpectedTensor> {
     note_read(ez, groups * (static_cast<size_t>(n) * bits / 32) * 4);
     return m;
   }
-  GlmPackedMatrix load_gptq_rows(const std::string& base, int64_t row_start, int64_t rows, int bits) {
+  PackedMatrix load_gptq_rows(const std::string& base, int64_t row_start, int64_t rows, int bits) {
     const QwenExpectedTensor& ew = expected(base + ".qweight");
     return gptq_slice(base, bits, row_start, rows, 0, ew.shape[0] * (32 / bits));
   }
-  GlmPackedMatrix load_gptq_cols(const std::string& base, int64_t col_start, int64_t cols, int bits) {
+  PackedMatrix load_gptq_cols(const std::string& base, int64_t col_start, int64_t cols, int bits) {
     const QwenExpectedTensor& ew = expected(base + ".qweight");
     return gptq_slice(base, bits, 0, ew.shape[1], col_start, cols);
   }
@@ -832,7 +964,7 @@ struct QwenLoaderFamily::Builder : WeightBuilder<QwenExpectedTensor> {
      // fused BF16 pair: gate_up_proj [E, 2*I_full, H] (gate || up along the
      // intermediate axis) and down_proj [E, H, I_full]. The loader encodes
      // each expert's row/column slice to the resident FP8 form at load; the
-     // resident GlmQuantMatrix is identical to the per-expert FP8 path, so
+     // resident QuantMatrix is identical to the per-expert FP8 path, so
      // the moE kernels are format-agnostic about the source. The two fused
      // tensors are consumed once and note_read'd once each (counting mode
      // allocates the same from the bump with a null host_src).
@@ -868,15 +1000,28 @@ struct QwenLoaderFamily::Builder : WeightBuilder<QwenExpectedTensor> {
        note_read(ed, static_cast<size_t>(E) * H * I * 2);
        return;
      }
-     m.experts.resize(static_cast<size_t>(E) * 3);
+    m.experts.resize(static_cast<size_t>(E) * 3);
+    // engine.prefill_fp8_experts: the triples re-encoded at load to
+    // power-of-two 32x32 scales (the reference stack's DeepGEMM recipe on
+    // this platform); the 128 grid is the only source form it takes.
+    const bool ue8m0 = g_prefill_fp8_experts;
+    if (ue8m0 && geo.scale_block != 128)
+      fail("engine.prefill_fp8_experts requires the experts' 128x128 scale grid (this geometry re-blocks it at " +
+           std::to_string(geo.scale_block) + ")");
     for (int e = 0; e < E; ++e) {
       const std::string ep = p + "experts." + std::to_string(e) + ".";
-      m.experts[static_cast<size_t>(e) * 3 + 0] =
-          load_quant_rows(ep + "gate_proj.weight", r * I, I, geo.scale_block);
-      m.experts[static_cast<size_t>(e) * 3 + 1] =
-          load_quant_rows(ep + "up_proj.weight", r * I, I, geo.scale_block);
-      m.experts[static_cast<size_t>(e) * 3 + 2] =
-          load_quant_cols(ep + "down_proj.weight", r * I, I, geo.scale_block);
+      if (ue8m0) {
+        m.experts[static_cast<size_t>(e) * 3 + 0] = load_quant_rows_ue8m0(ep + "gate_proj.weight", r * I, I);
+        m.experts[static_cast<size_t>(e) * 3 + 1] = load_quant_rows_ue8m0(ep + "up_proj.weight", r * I, I);
+        m.experts[static_cast<size_t>(e) * 3 + 2] = load_quant_cols_ue8m0(ep + "down_proj.weight", r * I, I);
+      } else {
+        m.experts[static_cast<size_t>(e) * 3 + 0] =
+            load_quant_rows(ep + "gate_proj.weight", r * I, I, geo.scale_block);
+        m.experts[static_cast<size_t>(e) * 3 + 1] =
+            load_quant_rows(ep + "up_proj.weight", r * I, I, geo.scale_block);
+        m.experts[static_cast<size_t>(e) * 3 + 2] =
+            load_quant_cols(ep + "down_proj.weight", r * I, I, geo.scale_block);
+      }
     }
   }
 
@@ -945,7 +1090,7 @@ struct QwenLoaderFamily::Builder : WeightBuilder<QwenExpectedTensor> {
     consumed(te);
     return plane;
   }
-  GlmFp4Matrix load_fp4_rows_mo(const std::string& base, int64_t row_start, int64_t rows, float* global,
+  Fp4Matrix load_fp4_rows_mo(const std::string& base, int64_t row_start, int64_t rows, float* global,
                                 bool with_input_scale, bool csf) {
     const QwenExpectedTensor& ep = expected(base + ".weight");
     const int64_t N = ep.shape[0];
@@ -964,7 +1109,7 @@ struct QwenLoaderFamily::Builder : WeightBuilder<QwenExpectedTensor> {
       if (es->shape[0] != N || es->shape[1] != cols / kFp4Group)
         fail("NVFP4 scale geometry mismatch on " + base);
     }
-    GlmFp4Matrix q;
+    Fp4Matrix q;
     q.rows = rows;
     q.cols = cols;
     q.payload = static_cast<const uint8_t*>(bump.alloc(static_cast<size_t>(rows) * pc));
@@ -993,7 +1138,7 @@ struct QwenLoaderFamily::Builder : WeightBuilder<QwenExpectedTensor> {
     q.global_scale = global;
     return q;
   }
-  GlmFp4Matrix load_fp4_cols_mo(const std::string& base, int64_t col_start, int64_t cols, float* global,
+  Fp4Matrix load_fp4_cols_mo(const std::string& base, int64_t col_start, int64_t cols, float* global,
                                 bool with_input_scale, bool csf) {
     const QwenExpectedTensor& ep = expected(base + ".weight");
     const int64_t N = ep.shape[0];
@@ -1013,7 +1158,7 @@ struct QwenLoaderFamily::Builder : WeightBuilder<QwenExpectedTensor> {
     }
     const size_t pc_full = static_cast<size_t>(full / 2), sc_full = static_cast<size_t>(full / kFp4Group);
     const size_t pc = static_cast<size_t>(cols / 2), sc = static_cast<size_t>(cols / kFp4Group);
-    GlmFp4Matrix q;
+    Fp4Matrix q;
     q.rows = N;
     q.cols = cols;
     q.payload = static_cast<const uint8_t*>(bump.alloc(static_cast<size_t>(N) * pc));
@@ -1276,11 +1421,11 @@ void QwenLoaderFamily::build_globals(const QwenTextConfig& cfg_, const QwenLocal
     return dst;
   };
   // A BF16 global encoded to block FP8 into the globals bump (dense_weights fp8).
-  auto encode_global_fp8 = [&](const std::string& name) -> GlmQuantMatrix {
+  auto encode_global_fp8 = [&](const std::string& name) -> QuantMatrix {
     const TensorInfo& t = lookup(name);
     if (t.shape.size() != 2) throw std::runtime_error("qwen loader: '" + name + "' is not a matrix");
     const int64_t rows = t.shape[0], cols = t.shape[1];
-    GlmQuantMatrix q;
+    QuantMatrix q;
     q.rows = rows;
     q.cols = cols;
     q.payload = static_cast<const uint8_t*>(globals_bump_->alloc(static_cast<size_t>(rows) * cols));
@@ -1323,7 +1468,7 @@ void QwenLoaderFamily::build_globals(const QwenTextConfig& cfg_, const QwenLocal
         tz.shape != std::vector<int64_t>{H / g, V / per})
       throw std::runtime_error("qwen loader: the lm_head GPTQ triple has the wrong geometry");
     const int begin = geo_.lm_vocab_begin, count = geo_.lm_vocab_count;
-    GlmPackedMatrix m;
+    PackedMatrix m;
     m.rows = count;
     m.cols = H;
     m.bits = bits;
@@ -1362,7 +1507,7 @@ void QwenLoaderFamily::build_globals(const QwenTextConfig& cfg_, const QwenLocal
         if (id < begin || id >= begin + count)
           throw std::runtime_error("qwen loader: engine.draft_vocab holds an id outside this rank's vocab slice");
       const size_t n_slice = ids.size();
-      GlmPackedMatrix d = m;
+      PackedMatrix d = m;
       d.rows = static_cast<int64_t>(n_slice);
       d.layout = kPackedLayoutPlanes8;
       d.packed = static_cast<const uint32_t*>(globals_bump_->alloc(n_slice * static_cast<size_t>(H)));
@@ -1405,7 +1550,7 @@ void QwenLoaderFamily::build_globals(const QwenTextConfig& cfg_, const QwenLocal
     const int begin = geo_.lm_vocab_begin, count = geo_.lm_vocab_count;
     if (g_dense_weights_fp8) {
       const int64_t H = cfg_.hidden_size;
-      GlmQuantMatrix q;
+      QuantMatrix q;
       q.rows = count;
       q.cols = H;
       q.payload = static_cast<const uint8_t*>(globals_bump_->alloc(static_cast<size_t>(count) * H));
@@ -1505,13 +1650,24 @@ void QwenLayerStream::set_ngram_prestage(bool on) { g_ngram_prestage = on; }
 bool QwenLayerStream::ngram_prestage() { return g_ngram_prestage; }
 // Bit 8: the NVFP4 experts' activation scales live in the layer image (a
 // resident image written without them is rebuilt, not misread).
+// Bit 16 (2026-12-08): the routed experts' UE8M0 re-encode
+// (engine.prefill_fp8_experts) — the image holds the re-encoded triples'
+// 32x32 power-of-two scale grid, so an image written without the lever can
+// never be restored into it (the layouts differ in size anyway; the bit
+// makes the mismatch explicit).
+// Bit 32 (2026-12-09): the compact 128 x 128 grid beside that 32 x 32 one
+// (qwen4 plan 4e) — the image carries the extra cells too.
 // The QAD export's forms need no bit of their own: the image key already
 // folds config.json and every shard header, which differ for that
 // checkpoint, and the layout of the existing checkpoints' images is
 // unchanged (nothing is recaptured).
 uint64_t QwenLoaderFamily::loader_format() {
-  return (g_dense_weights_fp8 ? 2 : 1) | (g_mtp_experts_bf16_fused ? 4 : 0) | 8;
+  return (g_dense_weights_fp8 ? 2 : 1) | (g_mtp_experts_bf16_fused ? 4 : 0) | 8 |
+         (g_prefill_fp8_experts ? 16 | 32 : 0);
 }
+
+void QwenLayerStream::set_prefill_fp8_experts(bool on) { g_prefill_fp8_experts = on; }
+bool QwenLayerStream::prefill_fp8_experts() { return g_prefill_fp8_experts; }
 
 void QwenLayerStream::set_mtp_expert_format(bool on) { g_mtp_experts_bf16_fused = on; }
 bool QwenLayerStream::mtp_experts_bf16_fused() { return g_mtp_experts_bf16_fused; }

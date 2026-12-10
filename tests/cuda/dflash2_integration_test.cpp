@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <barrier>
 #include <chrono>
+#include <cstdio>
 #include <filesystem>
 #include <memory>
 #include <set>
@@ -16,6 +17,8 @@
 #include "engine/nvme_tier.hpp"
 #include "engine/prefix_arena.hpp"
 #include "engine/tp_bus.hpp"
+#include "inkling2_fixture.hpp"
+#include "models/inkling2/forward.hpp"
 #include "models/minimax/forward.hpp"
 #include "models/qwen/forward.hpp"
 #include "models/qwen/model35.hpp"
@@ -52,6 +55,8 @@ auto draft_plane(Model& model, int layer) {
       uint16_t* v_cache;
     };
     return Plane{v.k, v.v};
+  } else if constexpr (std::is_same_v<Model, dgpp::Inkling2Model>) {
+    return model.pool().view(model.config().num_visits() + layer);  // the draft's planes follow the visits'
   } else if constexpr (requires { model.pool().draft_view(layer); })
     return model.pool().draft_view(layer);
   else
@@ -62,7 +67,8 @@ template <class Model>
 std::vector<uint16_t> context(Model& model, int req) {
   DGPP_CUDA_OK(cudaStreamSynchronize(model.stream()));
   const int rows = static_cast<int>(model.session_position(req));
-  constexpr int width = std::is_same_v<Model, dgpp::MinimaxModel> ? 4 * 128 : 2 * 128;
+  constexpr int width =
+      std::is_same_v<Model, dgpp::MinimaxModel> || std::is_same_v<Model, dgpp::Inkling2Model> ? 4 * 128 : 2 * 128;
   const auto* table = model.pool().request_table_row(req);
   const int block = model.kv_block_tokens();
   std::vector<uint16_t> out;
@@ -110,7 +116,8 @@ void check_prefix(Factory make) {
 
 template <class Model, class Factory>
 auto check_graph(Factory make, uint16_t port, bool sampled = false, bool screened = false,
-                 std::vector<std::vector<uint8_t>>* states = nullptr, int slots = 2) {
+                 std::vector<std::vector<uint8_t>>* states = nullptr, int slots = 2, bool per_request = false,
+                 bool sampling_picker = false, bool mixed = false, int lookup = 0) {
   constexpr int world = 2;
   std::vector<std::unique_ptr<dgpp::net::CollectiveBus>> buses;
   for (int rank = 0; rank < world; ++rank) {
@@ -137,6 +144,8 @@ auto check_graph(Factory make, uint16_t port, bool sampled = false, bool screene
   workers.clear();
   std::barrier ready(world);
   std::vector<std::vector<std::vector<int32_t>>> transcripts(world);
+  std::vector<int> mixed_steps(world, 0);  // the passes that also prefilled (the per-request run)
+  std::vector<uint64_t> lookup_fed(world, 0);  // the passes the lookup fed (the lookup run)
   for (int rank = 0; rank < world; ++rank) workers.emplace_back([&, rank] {
     uint16_t *scratch = nullptr, *prefix = nullptr, *gather = nullptr;
     bool arrived = false;
@@ -148,7 +157,9 @@ auto check_graph(Factory make, uint16_t port, bool sampled = false, bool screene
         if (screened) require(model->draft_head_blocks() == 1, "drafter did not initialize its requested head screen");
       DGPP_CUDA_OK(cudaHostAlloc(&scratch, sizeof(uint16_t) * dgpp::kPickScratchElems(world),
                                   cudaHostAllocDefault));
-      if (sampled) {
+      // The sampling picker (as dgpp-serve builds every engine), with greedy
+      // requests when `sampled` is off.
+      if (sampled || sampling_picker) {
         DGPP_CUDA_OK(cudaHostAlloc(&prefix, 2 * dgpp::fabric_sampling_prefix_scratch_elems(world),
                                     cudaHostAllocDefault));
         DGPP_CUDA_OK(cudaHostAlloc(&gather, 2 * dgpp::sampling_gather_scratch_elems(512),
@@ -157,12 +168,24 @@ auto check_graph(Factory make, uint16_t port, bool sampled = false, bool screene
       {
         dgpp::GraphEngineAdapter<Model> engine(model.get(), buses[rank].get(), rank, world,
                                                scratch, 512, 60000, 2, prefix, gather);
-        require(model->dflash2_proposals_armed() == sampled, "engine did not arm sampled draft proposals");
-        engine.configure_verify_schedule(true, 8.f, 0.045f, 1, 28.f, false, 3);
+        require(model->dflash2_proposals_armed() == (sampled || sampling_picker),
+                "engine did not arm sampled draft proposals");
+        // A block drafter's schedule may verify no draft at all: the
+        // pending token alone, then the next block.
+        engine.configure_verify_schedule(true, 8.f, 0.045f, 0, 28.f, false, 3);
+        // By request: each request of a batched pass verifies the depth the
+        // hook gives it (the hook turns once a request, so a pass of four
+        // holds 0, 1, 4 and 7 drafts), where the one-depth batch takes the
+        // deepest of them.
+        if (per_request) engine.configure_schedule_per_request(true);
+        // `lookup` 2: the lookup wherever the pending token has occurred
+        // before. A request decoding alone takes it, sampled or greedy.
+        // `lookup` 1: the same run without it, for the tokens to compare.
+        if (lookup == 2) engine.set_lookup_drafts(true, 1, 1, 0, /*block_reach=*/0);
         int tick = 0;
         engine.set_verify_depth_hook([&](int, int, const float*, int) {
-          const int depths[] = {1, 4, 7};
-          return depths[tick++ % 3];
+          const int depths[] = {0, 1, 4, 7};
+          return depths[tick++ % 4];
         });
         arrived = true;
         ready.arrive_and_wait();
@@ -172,7 +195,8 @@ auto check_graph(Factory make, uint16_t port, bool sampled = false, bool screene
         for (int req = 0; req < slots; ++req) live.push_back(req);
         for (int req : live) {
           dgpp::sample::Params params;
-          params.temperature = sampled ? .8f : 0.f;
+          // `mixed`: the even requests sample and the odd ones are greedy.
+          params.temperature = sampled && (!mixed || req % 2 == 0) ? .8f : 0.f;
           params.top_k = 16;
           engine.configure_sampling(req, params, 1234 + req);
           transcripts[rank][req].push_back(engine.prefill(req, prompt(48 + req * 4, req)));
@@ -224,6 +248,49 @@ auto check_graph(Factory make, uint16_t port, bool sampled = false, bool screene
             live = std::vector<int>(live.begin() + 1, live.end());
           }
         }
+        if (per_request) {
+          // A step that also prefills takes one depth for the batch and
+          // replays the mixed graph of that depth: a closed slot reads a new
+          // prompt beside the request still decoding.
+          const int64_t unit = engine.prefill_chunk_alignment();
+          if (unit > 0 && engine.supports_mixed_prefill() && !live.empty()) {
+            const int reader = 0;
+            const std::vector<int64_t> late = prompt(40, 5);
+            engine.begin_prefill(reader, late, static_cast<int64_t>(late.size()) + 64, unit, {});
+            if (engine.can_mix_prefill(reader, live)) {
+              for (int chunk = 0; chunk < 64; ++chunk) {
+                for (int req : live) engine.reserve(req, model->session_position(req) + 8);
+                const auto mixed_step = engine.advance_prefill_and_step(reader, unit, live);
+                require(mixed_step.decoded.size() == live.size() && !mixed_step.decoded[0].empty(),
+                        "a decoder made no progress beside the prefill");
+                for (size_t i = 0; i < live.size(); ++i)
+                  transcripts[rank][live[i]].insert(transcripts[rank][live[i]].end(), mixed_step.decoded[i].begin(),
+                                                    mixed_step.decoded[i].end());
+                ++mixed_steps[rank];
+                if (mixed_step.prefill.first_token >= 0) break;
+              }
+              engine.drain();
+            }
+            engine.close(reader);  // the slot it opened, or the prefill it could not mix
+          }
+          // The warm-up holds every graph these passes replayed, and none of
+          // them was a family's graph of one reduced depth.
+          require(engine.late_graph_captures() == 0, "a graph was recorded after the warm-up under the per-request depths");
+          require(engine.reduced_batch_replays() == 0,
+                  "a batch replayed a graph of one reduced depth under the per-request depths");
+        }
+        if (lookup != 0) {
+          // Alone from here: enough passes for the lookup to feed some.
+          for (int step = 0; step < 24 && !live.empty(); ++step) {
+            const int req = live.back();
+            engine.reserve(req, model->session_position(req) + 8);
+            const auto generated = engine.step_batch(std::vector<int>{req});
+            engine.drain();
+            require(!generated[0].empty(), "graph made no progress under the lookup");
+            transcripts[rank][req].insert(transcripts[rank][req].end(), generated[0].begin(), generated[0].end());
+          }
+          lookup_fed[rank] = engine.lookup_block_fed();
+        }
         for (int req : live) engine.close(req);
       }
     } catch (const std::exception& e) {
@@ -238,7 +305,121 @@ auto check_graph(Factory make, uint16_t port, bool sampled = false, bool screene
   for (auto& bus : buses) bus->stop();
   for (const auto& error : errors) require(error.empty(), error);
   require(transcripts[0] == transcripts[1], "ranks produced different transcripts");
+  if (per_request)
+    std::printf("per-request run: %d passes also prefilled on rank 0, %d on rank 1\n", mixed_steps[0], mixed_steps[1]);
+  if (lookup == 2) {
+    std::printf("lookup run: %llu passes fed on rank 0, %llu on rank 1\n", static_cast<unsigned long long>(lookup_fed[0]),
+                static_cast<unsigned long long>(lookup_fed[1]));
+    require(lookup_fed[0] > 0 && lookup_fed[0] == lookup_fed[1], "the lookup must feed the same passes on every rank");
+  }
   return transcripts[0];
+}
+
+// One request at a time through the recorded passes, with and without the
+// draft: the committed tokens must be the same, whatever depth a pass
+// verified. Two requests share the slot one after the other, the second with
+// a shorter prompt, so the second decodes over positions the first left
+// behind. A verify row is the plain step at its position bit for bit, or a
+// draft would change what the model writes.
+// `lookup`: the drafted run also takes a lookup proposal wherever the pending
+// token has occurred before (a reach of 0 and matches of one token, so it
+// feeds as many passes as the text allows, most of them wrong): the target
+// still decides every token, so the transcript is the plain one.
+template <class Model, class DraftFactory, class PlainFactory>
+void check_graph_matches_plain(DraftFactory make_draft, PlainFactory make_plain, uint16_t port, bool lookup = false) {
+  constexpr int world = 2, tokens = 40;
+  uint64_t lookup_fed = 0, lookup_accepted = 0;
+  const auto run = [&](auto make, bool draft) {
+    std::vector<std::unique_ptr<dgpp::net::CollectiveBus>> buses;
+    for (int rank = 0; rank < world; ++rank) {
+      dgpp::net::BusOptions o;
+      o.world_size = world;
+      o.my_rank = rank;
+      o.rendezvous_port = port;
+      o.rendezvous_host = rank ? "127.0.0.1" : "";
+      o.rendezvous_timeout_ms = 20000;
+      o.lat_slots = o.bulk_slots = 8;
+      o.lat_slot_bytes = o.bulk_slot_bytes = 262144;
+      o.qp_depth = 1024;
+      o.completion_timeout_ms = 10000;
+      o.consumer_deadline_s = 60;
+      o.launch_consumers = false;
+      buses.push_back(std::make_unique<dgpp::net::CollectiveBus>(o));
+    }
+    std::vector<std::string> errors(world);
+    std::vector<std::thread> workers;
+    for (int rank = 0; rank < world; ++rank)
+      workers.emplace_back([&, rank] { (void)buses[rank]->start(&errors[rank]); });
+    for (auto& worker : workers) worker.join();
+    for (const auto& error : errors) require(error.empty(), "start bus: " + error);
+    workers.clear();
+    std::barrier ready(world);
+    std::vector<std::vector<std::vector<int32_t>>> transcripts(world);
+    for (int rank = 0; rank < world; ++rank) workers.emplace_back([&, rank] {
+      uint16_t* scratch = nullptr;
+      bool arrived = false;
+      try {
+        dgpp::BusBoundaryReducer reducer(*buses[rank]);
+        auto model = make(&reducer, rank, world);
+        DGPP_CUDA_OK(cudaHostAlloc(&scratch, sizeof(uint16_t) * dgpp::kPickScratchElems(world), cudaHostAllocDefault));
+        {
+          dgpp::GraphEngineAdapter<Model> engine(model.get(), buses[rank].get(), rank, world, scratch, 512, 60000, 2,
+                                                 nullptr, nullptr);
+          int tick = 0;
+          if (draft) {
+            engine.configure_verify_schedule(true, 8.f, 0.045f, 0, 28.f, false, 6);
+            engine.set_verify_depth_hook([&](int, int, const float*, int) {
+              const int depths[] = {7, 4, 0, 1, 5, 2, 6, 3};
+              return depths[tick++ % 8];
+            });
+            if (lookup) engine.set_lookup_drafts(true, 1, 1, 0, /*block_reach=*/0);
+          }
+          arrived = true;
+          ready.arrive_and_wait();
+          engine.warm_captures(prompt(4, 0));
+          for (const int length : {61, 37, 44}) {
+            std::vector<int32_t> out{engine.prefill(0, prompt(length, 3 + length))};
+            while (static_cast<int>(out.size()) < tokens) {
+              engine.reserve(0, model->session_position(0) + 8);
+              const auto generated = engine.step_batch(std::vector<int>{0});
+              engine.drain();
+              require(!generated[0].empty(), "graph made no progress");
+              out.insert(out.end(), generated[0].begin(), generated[0].end());
+            }
+            engine.close(0);
+            out.resize(tokens);
+            transcripts[rank].push_back(std::move(out));
+          }
+          if (rank == 0) {
+            lookup_fed = engine.lookup_block_fed();
+            lookup_accepted = engine.lookup_block_accepted();
+          }
+        }
+      } catch (const std::exception& e) {
+        errors[rank] = e.what();
+        if (!arrived) ready.arrive_and_wait();
+      }
+      if (scratch) cudaFreeHost(scratch);
+    });
+    for (auto& worker : workers) worker.join();
+    for (auto& bus : buses) bus->stop();
+    for (const auto& error : errors) require(error.empty(), error);
+    require(transcripts[0] == transcripts[1], "ranks produced different transcripts");
+    return transcripts[0];
+  };
+  const auto plain = run(make_plain, false);
+  const auto drafted = run(make_draft, true);
+  if (lookup) {
+    std::printf("lookup run: %llu passes fed, %llu proposals accepted\n", static_cast<unsigned long long>(lookup_fed),
+                static_cast<unsigned long long>(lookup_accepted));
+    require(lookup_fed > 0, "the lookup fed no pass: the run does not test it");
+  }
+  for (size_t r = 0; r < plain.size(); ++r) {
+    size_t agree = 0;
+    while (agree < plain[r].size() && plain[r][agree] == drafted[r][agree]) ++agree;
+    require(agree == plain[r].size(), "request " + std::to_string(r) + ": the draft model changed the committed tokens after " +
+                                          std::to_string(agree) + " of " + std::to_string(plain[r].size()));
+  }
 }
 
 auto minimax_factory(bool draft = true, int slots = 2, bool native = false) {
@@ -249,6 +430,18 @@ auto minimax_factory(bool draft = true, int slots = 2, bool native = false) {
                                                 dgpp::LoaderResidency::Resident, reducer, rank,
                                                 world, slots, draft, slots * 8,
                                                 dgpp::LatentFormat::kBf16, false, native);
+  };
+}
+// Inkling 2's bundled draft model on the tiny release (all 512 rows served:
+// the prompts here draw over 512 ids).
+auto inkling_factory(int slots = 2, bool native = false, bool draft = true) {
+  const std::string dir = "inkling2_dflash2_fixture";
+  const auto cfg = ink2fx::with_test_loop(ink2fx::draft_config(/*full_vocabulary=*/true));
+  ink2fx::write_draft_fixture(dir, /*full_vocabulary=*/true);
+  return [=](dgpp::BoundaryReducer* reducer, int rank, int world) {
+    return std::make_unique<dgpp::Inkling2Model>(cfg, dir, 128, 1024, dgpp::Inkling2Residency::Resident, reducer,
+                                                 rank, world, slots, /*mtp=*/draft, slots * 8,
+                                                 dgpp::LatentFormat::kBf16, false, native);
   };
 }
 auto flash_factory() {
@@ -376,8 +569,83 @@ DGPP_TEST(minimax_dspark_four_slot_graph_tp) {
   // FC shape previously introduced cuBLAS memset nodes at 24 rows.
   check_graph<dgpp::MinimaxModel>(minimax_factory(true, 4), 29978, false, false, nullptr, 4);
 }
+DGPP_TEST(minimax_dspark_four_slot_graph_by_request_tp) {
+  // The same four requests with one verify depth a pass and with a depth a
+  // request: a request commits the same tokens either way, whatever its
+  // neighbours verify. The live set shrinks from the front, so the ragged
+  // passes also run beside a closed slot.
+  const auto one_depth = check_graph<dgpp::MinimaxModel>(minimax_factory(true, 4), 29978, false, false, nullptr, 4);
+  const auto by_request =
+      check_graph<dgpp::MinimaxModel>(minimax_factory(true, 4), 29978, false, false, nullptr, 4, /*per_request=*/true);
+  require(one_depth.size() == by_request.size(), "the two runs decoded different request counts");
+  for (size_t req = 0; req < one_depth.size(); ++req) {
+    const size_t n = std::min(one_depth[req].size(), by_request[req].size());
+    require(n >= 5, "a request committed too few tokens to compare");
+    require(std::equal(one_depth[req].begin(), one_depth[req].begin() + static_cast<std::ptrdiff_t>(n),
+                       by_request[req].begin()),
+            "a request's tokens differ between one depth a pass and a depth a request");
+  }
+}
+DGPP_TEST(minimax_dspark_four_slot_graph_by_request_sampling_picker_tp) {
+  // The engine as dgpp-serve builds it, with the sampling picker: greedy
+  // requests still take a depth each, on the greedy verdict, and commit the
+  // tokens of the one-depth run on the greedy picker.
+  const auto one_depth = check_graph<dgpp::MinimaxModel>(minimax_factory(true, 4), 29978, false, false, nullptr, 4);
+  const auto by_request = check_graph<dgpp::MinimaxModel>(minimax_factory(true, 4), 29978, false, false, nullptr, 4,
+                                                          /*per_request=*/true, /*sampling_picker=*/true);
+  require(one_depth.size() == by_request.size(), "the two runs decoded different request counts");
+  for (size_t req = 0; req < one_depth.size(); ++req) {
+    const size_t n = std::min(one_depth[req].size(), by_request[req].size());
+    require(n >= 5, "a request committed too few tokens to compare");
+    require(std::equal(one_depth[req].begin(), one_depth[req].begin() + static_cast<std::ptrdiff_t>(n),
+                       by_request[req].begin()),
+            "a greedy request's tokens differ on the sampling picker with a depth a request");
+  }
+}
+// Sampled requests verify their whole block in both forms, so they draw the
+// same numbers and commit the same tokens whether the batch is packed at one
+// depth or by request. In the mixed run the greedy requests beside them take
+// the hook's depths, which a one-depth batch cannot (a sampled request holds
+// it at the whole block), and still commit the one-depth run's tokens.
+DGPP_TEST(minimax_dspark_four_slot_sampled_graph_by_request_tp) {
+  const auto same_prefix = [](const auto& a, const auto& b, const char* what) {
+    require(a.size() == b.size(), "the two runs decoded different request counts");
+    for (size_t req = 0; req < a.size(); ++req) {
+      const size_t n = std::min(a[req].size(), b[req].size());
+      require(n >= 5, "a request committed too few tokens to compare");
+      require(std::equal(a[req].begin(), a[req].begin() + static_cast<std::ptrdiff_t>(n), b[req].begin()), what);
+    }
+  };
+  const auto one_depth = check_graph<dgpp::MinimaxModel>(minimax_factory(true, 4), 29978, true, false, nullptr, 4);
+  const auto by_request =
+      check_graph<dgpp::MinimaxModel>(minimax_factory(true, 4), 29978, true, false, nullptr, 4, /*per_request=*/true);
+  same_prefix(one_depth, by_request, "a sampled request's tokens differ between one depth a pass and a depth a request");
+  const auto mixed_one = check_graph<dgpp::MinimaxModel>(minimax_factory(true, 4), 29978, true, false, nullptr, 4,
+                                                         false, false, /*mixed=*/true);
+  const auto mixed_rows = check_graph<dgpp::MinimaxModel>(minimax_factory(true, 4), 29978, true, false, nullptr, 4,
+                                                          /*per_request=*/true, false, /*mixed=*/true);
+  same_prefix(mixed_one, mixed_rows, "a request's tokens differ in a batch of sampled and greedy requests");
+}
 DGPP_TEST(minimax_dspark_four_slot_sampled_graph_tp) {
   check_graph<dgpp::MinimaxModel>(minimax_factory(true, 4), 29978, true, false, nullptr, 4);
+}
+// The lookup on the engine as dgpp-serve builds it: greedy requests commit
+// the tokens they commit without it, and sampled requests take its proposals
+// as point masses and run to the end with the ranks in step.
+DGPP_TEST(minimax_dspark_lookup_beyond_the_draft_tp) {
+  const auto plain = check_graph<dgpp::MinimaxModel>(minimax_factory(true, 4), 29978, false, false, nullptr, 4,
+                                                     /*per_request=*/true, /*sampling_picker=*/true, false,
+                                                     /*lookup=*/1);
+  const auto looked = check_graph<dgpp::MinimaxModel>(minimax_factory(true, 4), 29978, false, false, nullptr, 4,
+                                                      /*per_request=*/true, /*sampling_picker=*/true, false,
+                                                      /*lookup=*/2);
+  for (size_t req = 0; req < plain.size(); ++req) {
+    const size_t n = std::min(plain[req].size(), looked[req].size());
+    require(n >= 5 && std::equal(plain[req].begin(), plain[req].begin() + static_cast<std::ptrdiff_t>(n), looked[req].begin()),
+            "a greedy request's tokens differ under the lookup");
+  }
+  (void)check_graph<dgpp::MinimaxModel>(minimax_factory(true, 4), 29978, true, false, nullptr, 4, /*per_request=*/true,
+                                        false, false, /*lookup=*/2);
 }
 DGPP_TEST(minimax_dspark_eight_slot_graph_tp) {
   check_graph<dgpp::MinimaxModel>(minimax_factory(true, 8), 29978, false, false, nullptr, 8);
@@ -508,6 +776,33 @@ DGPP_TEST(minimax_dspark_eager_transcripts_match_plain) {
     return out;
   };
   require(transcript(true) == transcript(false), "DSpark changes the greedy transcript");
+}
+
+DGPP_TEST(inkling2_draft_prefix_snapshot) { check_prefix<dgpp::Inkling2Model>(inkling_factory()); }
+DGPP_TEST(inkling2_draft_prefix_tier) { check_prefix_tier<dgpp::Inkling2Model>(inkling_factory(), "inkling2"); }
+DGPP_TEST(inkling2_draft_graph_matches_plain) {
+  check_graph_matches_plain<dgpp::Inkling2Model>(inkling_factory(1, false, true), inkling_factory(1, false, false), 29980);
+}
+DGPP_TEST(inkling2_draft_native_graph_matches_plain) {
+  check_graph_matches_plain<dgpp::Inkling2Model>(inkling_factory(1, true, true), inkling_factory(1, true, false), 29980);
+}
+DGPP_TEST(inkling2_draft_graph_with_lookup_matches_plain) {
+  check_graph_matches_plain<dgpp::Inkling2Model>(inkling_factory(1, false, true), inkling_factory(1, false, false), 29980,
+                                                 /*lookup=*/true);
+}
+DGPP_TEST(inkling2_draft_graph_reducer_tp) { check_graph<dgpp::Inkling2Model>(inkling_factory(), 29980); }
+DGPP_TEST(inkling2_draft_sampled_graph_tp) { check_graph<dgpp::Inkling2Model>(inkling_factory(), 29980, true); }
+DGPP_TEST(inkling2_draft_four_slot_graph_tp) {
+  check_graph<dgpp::Inkling2Model>(inkling_factory(4), 29980, false, false, nullptr, 4);
+}
+DGPP_TEST(inkling2_draft_eight_slot_graph_tp) {
+  check_graph<dgpp::Inkling2Model>(inkling_factory(8), 29980, false, false, nullptr, 8);
+}
+DGPP_TEST(inkling2_draft_eight_slot_sampled_graph_tp) {
+  check_graph<dgpp::Inkling2Model>(inkling_factory(8), 29980, true, false, nullptr, 8);
+}
+DGPP_TEST(inkling2_draft_native_eight_slot_graph_tp) {
+  check_graph<dgpp::Inkling2Model>(inkling_factory(8, true), 29980, false, false, nullptr, 8);
 }
 
 DGPP_TEST(dflash2_flash_next_prefix_snapshot) { check_prefix<dgpp::QwenModel>(flash_factory()); }

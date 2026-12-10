@@ -14,6 +14,8 @@
 // bitwise; a chunked prefill (chunk == max_tokens, pool-aligned boundary
 // cuts) agrees with the one-shot; a closed and reopened slot restarts
 // bitwise; the pool's block accounting.
+#include "moe_padding_fixture.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -1251,6 +1253,8 @@ int run_fixture(const std::string& dir, bool fp8_head = false) {
     require(reference.max_decode_rows() == wide.max_decode_rows() &&
                 reference.fp8_head_mma() == wide.fp8_head_mma(),
             "eager/graph parity requires matching decode capacity and head mode");
+    dgpp::moe_test::check_decoder_neighbor(wide, reference, smoke_tokens(cfg, 48, 13),
+                                          smoke_tokens(cfg, 16, 17), 96, 16);
     wide.session_graph_prepare();
     const auto nll = [V](const float* row, int64_t token) {
       const double top = *std::max_element(row, row + V);

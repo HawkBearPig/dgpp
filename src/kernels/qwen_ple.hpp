@@ -102,7 +102,7 @@ void qwen_ple_gather_staged_fp4_bf16(const uint8_t* staged_codes, const uint8_t*
 // gather thread polls (the ids are already in pinned memory). One thread:
 // *pinned_rows = rows, then seq = ++*device_seq released to *pinned_seq.
 // The gather kernel's turn waits on the thread's answer through
-// glm_stage_wait (kernels/glm_spec.hpp). Capturable.
+// spec_stage_wait (kernels/spec_step.hpp). Capturable.
 void qwen_ple_publish_stage(uint64_t* device_seq, uint64_t* pinned_seq, int32_t* pinned_rows, int rows,
                             cudaStream_t stream);
 

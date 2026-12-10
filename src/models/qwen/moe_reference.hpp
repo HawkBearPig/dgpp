@@ -4,11 +4,11 @@
 // experts with the strict bf16 rounding points, the BF16 shared expert
 // weighed by its sigmoid gate, and the engine's fp32-chain semantics in
 // double — unrounded down dots, one fma per expert ascending, the shared
-// expert last, one bf16 rounding (models/qwen/moe_layer.hpp).
+// expert last, one bf16 rounding (models/shared_expert_moe.hpp).
 #include <cstdint>
 #include <vector>
 
-#include "models/glm/moe.hpp"
+#include "models/moe.hpp"
 #include "models/glm/moe_reference.hpp"
 
 namespace dgpp {
@@ -52,8 +52,8 @@ struct QwenMoeHostWeights {
 // receives the router's decision (ids ascending, bf16 weights, the logit
 // row in `biased`).
 void qwen_moe_ref_forward(const uint16_t* hidden, const QwenMoeHostWeights& w,
-                          const GlmMoeConfig& cfg, int tokens,
+                          const MoeConfig& cfg, int tokens,
                           std::vector<uint16_t>& out,
-                          GlmMoeRouterRef* route = nullptr);
+                          MoeRouterRef* route = nullptr);
 
 }  // namespace dgpp

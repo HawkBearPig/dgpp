@@ -17,6 +17,7 @@
 #include "kda_test_helpers.hpp"
 #include "kernels/dsa.hpp"
 #include "kernels/latent_format.hpp"
+#include "kernels/paged_kv_append.hpp"
 #include "kernels/qsa.hpp"
 
 using namespace dgpp::kda_test;
@@ -70,7 +71,7 @@ struct Fp8Geo {
   int slots() const { return block_tokens * blocks_per_request(); }
 };
 
-// Fill a paged K/V cache (as qsa_kv_append writes it) from bf16 source rows.
+// Fill a paged K/V cache (as paged_kv_append writes it) from bf16 source rows.
 void fill_cache(const std::vector<uint16_t>& k, const std::vector<uint16_t>& v, const Fp8Geo& g,
                 const int32_t* dtable, uint16_t* kc, uint16_t* vc, cudaStream_t st) {
   std::vector<int32_t> req_ids(static_cast<size_t>(g.seq), 0);
@@ -78,7 +79,7 @@ void fill_cache(const std::vector<uint16_t>& k, const std::vector<uint16_t>& v, 
   for (int i = 0; i < g.seq; ++i) pos[static_cast<size_t>(i)] = i;
   const int width = g.width();
   DevBuf dk = up(k), dv = up(v), dreq = up(req_ids), dpos = up(pos);
-  dgpp::qsa_kv_append(ptr<uint16_t>(dk), width, ptr<uint16_t>(dv), width, ptr<int32_t>(dreq),
+  dgpp::paged_kv_append(ptr<uint16_t>(dk), width, ptr<uint16_t>(dv), width, ptr<int32_t>(dreq),
                       ptr<int64_t>(dpos), g.seq, dtable, g.blocks_per_request(), g.block_tokens,
                       g.kv_heads, g.dim, kc, vc, nullptr, nullptr, st);
 }
@@ -240,7 +241,7 @@ DGPP_TEST(qwen_fp8_kv_attention_sample_match) {
           "fp8 attention output l2_rel exceeds the fixture regression threshold");
 }
 
-// The REAL Phase A path (not the host round-trip): qsa_kv_append quantizes the
+// The REAL Phase A path (not the host round-trip): paged_kv_append quantizes the
 // K/V to e4m3 + per-(slot, kv-head) scales, and qsa_attn_partial dequants
 // in-kernel. Compared against the bf16 pool over the same queries. This is the
 // acceptance test for the fp8 storage + dequant kernels.
@@ -268,7 +269,7 @@ DGPP_TEST(qwen_fp8_kv_real_path_matches_bf16) {
     std::vector<int64_t> pos(static_cast<size_t>(g.seq));
     for (int i = 0; i < g.seq; ++i) pos[static_cast<size_t>(i)] = i;
     DevBuf dk = up(k), dv = up(v), dreq = up(req_ids), dpos = up(pos);
-    dgpp::qsa_kv_append(ptr<uint16_t>(dk), width, ptr<uint16_t>(dv), width, ptr<int32_t>(dreq),
+    dgpp::paged_kv_append(ptr<uint16_t>(dk), width, ptr<uint16_t>(dv), width, ptr<int32_t>(dreq),
                         ptr<int64_t>(dpos), g.seq, ptr<int32_t>(dtable), g.blocks_per_request(),
                         g.block_tokens, g.kv_heads, g.dim,
                         reinterpret_cast<uint16_t*>(mptr<uint8_t>(kc8)),
@@ -417,7 +418,7 @@ DGPP_TEST(qwen_fp8_kv_fused_norm_rope_append_matches_chain) {
                            rotary, 1e-6f, 1.0f, st);
   DevBuf kcA(static_cast<size_t>(slots) * width), vcA(static_cast<size_t>(slots) * width),
       ksA(static_cast<size_t>(slots) * g.kv_heads * 4), vsA(static_cast<size_t>(slots) * g.kv_heads * 4);
-  dgpp::qsa_kv_append(ptr<uint16_t>(kn), width, ptr<uint16_t>(dv), width, ptr<int32_t>(dreq),
+  dgpp::paged_kv_append(ptr<uint16_t>(kn), width, ptr<uint16_t>(dv), width, ptr<int32_t>(dreq),
                       ptr<int64_t>(dpos), g.seq, ptr<int32_t>(dtable), g.blocks_per_request(),
                       g.block_tokens, g.kv_heads, g.dim,
                       reinterpret_cast<uint16_t*>(mptr<uint8_t>(kcA)),
@@ -432,7 +433,7 @@ DGPP_TEST(qwen_fp8_kv_fused_norm_rope_append_matches_chain) {
                                  ptr<int32_t>(dtable), g.blocks_per_request(), g.block_tokens, g.seq,
                                  g.kv_heads, g.dim, rotary, 1e-6f, 1.0f, mptr<uint8_t>(kcB),
                                  mptr<float>(ksB), st);
-  dgpp::qsa_kv_append(nullptr, 0, ptr<uint16_t>(dv), width, ptr<int32_t>(dreq), ptr<int64_t>(dpos),
+  dgpp::paged_kv_append(nullptr, 0, ptr<uint16_t>(dv), width, ptr<int32_t>(dreq), ptr<int64_t>(dpos),
                       g.seq, ptr<int32_t>(dtable), g.blocks_per_request(), g.block_tokens,
                       g.kv_heads, g.dim, reinterpret_cast<uint16_t*>(mptr<uint8_t>(kcB)),
                       reinterpret_cast<uint16_t*>(mptr<uint8_t>(vcB)), mptr<float>(ksB),

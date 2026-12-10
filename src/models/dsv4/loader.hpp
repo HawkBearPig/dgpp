@@ -50,17 +50,17 @@ using Dsv4Residency = LoaderResidency;
 using Dsv4HeadSharding = LoaderHeadSharding;
 
 struct Dsv4AttnResident {
-  GlmQuantMatrix wq_a;   // fp8 [q_lora, hidden], replicated
-  GlmQuantMatrix wkv;    // fp8 [head_dim, hidden], replicated
-  GlmQuantMatrix wq_b;   // fp8 [local_heads * head_dim, q_lora]
-  GlmQuantMatrix wo_a;   // fp8 [local_groups * o_lora, heads_per_group * head_dim]
-  GlmQuantMatrix wo_b;   // fp8 [hidden, local_groups * o_lora] (packed columns)
+  QuantMatrix wq_a;   // fp8 [q_lora, hidden], replicated
+  QuantMatrix wkv;    // fp8 [head_dim, hidden], replicated
+  QuantMatrix wq_b;   // fp8 [local_heads * head_dim, q_lora]
+  QuantMatrix wo_a;   // fp8 [local_groups * o_lora, heads_per_group * head_dim]
+  QuantMatrix wo_b;   // fp8 [hidden, local_groups * o_lora] (packed columns)
   const uint16_t* q_norm = nullptr;   // bf16 [q_lora]
   const uint16_t* kv_norm = nullptr;  // bf16 [head_dim]
   const float* attn_sink = nullptr;   // f32 [local_heads]
   Dsv4CompressorResident comp;        // ratio > 0
   // The indexer (ratio 4).
-  GlmQuantMatrix idx_wq_b;            // fp8 [index_heads * 128, q_lora]
+  QuantMatrix idx_wq_b;            // fp8 [index_heads * 128, q_lora]
   const uint16_t* idx_wp = nullptr;   // bf16 [index_heads, hidden]
   Dsv4CompressorResident idx_comp;
   int local_heads = 0;
@@ -73,8 +73,8 @@ struct Dsv4MoeResident {
   const uint16_t* router = nullptr;     // bf16 [E, hidden]
   const float* router_bias = nullptr;   // f32 [E] (null on a hash layer)
   const int32_t* tid2eid = nullptr;     // i32 [vocab, top_k], rows ascending (hash layers)
-  GlmQuantMatrix shared[3];             // fp8: w1, w3 [S/W, hidden]; w2 [hidden, S/W]
-  std::vector<GlmFp4Matrix> experts;    // [E * 3]: w1, w3, w2 per expert (MXFP4, inter-sliced)
+  QuantMatrix shared[3];             // fp8: w1, w3 [S/W, hidden]; w2 [hidden, S/W]
+  std::vector<Fp4Matrix> experts;    // [E * 3]: w1, w3, w2 per expert (MXFP4, inter-sliced)
   int n_experts = 0;
   int64_t local_inter = 0;              // I/W
   int64_t local_shared_inter = 0;       // S/W
@@ -101,7 +101,7 @@ struct Dsv4HcHeadResident {
 };
 
 struct Dsv4DraftResident {
-  GlmQuantMatrix main_proj;                 // stage 0: fp8 [hidden, targets * hidden]
+  QuantMatrix main_proj;                 // stage 0: fp8 [hidden, targets * hidden]
   const uint16_t* main_norm = nullptr;      // stage 0: bf16 [hidden]
   const uint16_t* norm = nullptr;           // last stage: bf16 [hidden]
   const uint16_t* markov_embed = nullptr;   // last stage: bf16 [vocab, rank], replicated

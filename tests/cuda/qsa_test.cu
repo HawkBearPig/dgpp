@@ -26,6 +26,7 @@
 #include "common/test.hpp"
 #include "kda_test_helpers.hpp"
 #include "kernels/dsa.hpp"
+#include "kernels/paged_kv_append.hpp"
 #include "kernels/qsa.hpp"
 #include "kernels/rope_scaling.hpp"
 #include "models/qwen/qsa_reference.hpp"
@@ -132,6 +133,57 @@ float rope_mscale(const RopeMode& m) { return m.yarn ? recipe().mscale() : 1.0f;
 
 }  // namespace
 
+DGPP_TEST(paged_kv_append_matches_shuffled_block_tables_and_strided_rows) {
+  std::mt19937 rng(214);
+  constexpr int requests = 3, blocks = 4, block_tokens = 8;
+  constexpr int slots = requests * blocks * block_tokens;
+  for (int trial = 0; trial < 64; ++trial) {
+    const int heads = 1 + rng() % 4, dim = 1 + rng() % 128, width = heads * dim;
+    const int k_stride = width + rng() % 9, v_stride = width + rng() % 9;
+    const int rows = 1 + rng() % slots;
+    std::vector<int32_t> table(requests * blocks), order(slots), req(rows);
+    std::iota(table.begin(), table.end(), 0);
+    std::iota(order.begin(), order.end(), 0);
+    std::shuffle(table.begin(), table.end(), rng);
+    std::shuffle(order.begin(), order.end(), rng);
+    std::vector<int64_t> pos(rows);
+    std::vector<uint16_t> k(rows * k_stride), v(rows * v_stride);
+    for (auto& value : k) value = static_cast<uint16_t>(rng());
+    for (auto& value : v) value = static_cast<uint16_t>(rng());
+    std::vector<uint16_t> expected_k(slots * width, 0xa55a), expected_v(slots * width, 0x5aa5);
+    DevBuf kc = up(expected_k), vc = up(expected_v);
+    for (int row = 0; row < rows; ++row) {
+      req[row] = order[row] / (blocks * block_tokens);
+      pos[row] = row % 7 == 0 ? -1 : order[row] % (blocks * block_tokens);
+      if (pos[row] < 0) continue;
+      const int block = table[req[row] * blocks + pos[row] / block_tokens];
+      const int offset = (block * block_tokens + pos[row] % block_tokens) * width;
+      std::copy_n(k.begin() + row * k_stride, width, expected_k.begin() + offset);
+      std::copy_n(v.begin() + row * v_stride, width, expected_v.begin() + offset);
+    }
+    DevBuf dk = up(k), dv = up(v), dreq = up(req), dpos = up(pos), dt = up(table);
+    dgpp::paged_kv_append(ptr<uint16_t>(dk), k_stride, ptr<uint16_t>(dv), v_stride, ptr<int32_t>(dreq),
+                          ptr<int64_t>(dpos), rows, ptr<int32_t>(dt), blocks, block_tokens, heads, dim,
+                          mptr<uint16_t>(kc), mptr<uint16_t>(vc), nullptr, nullptr, test_stream());
+    DGPP_CUDA_OK(cudaStreamSynchronize(test_stream()));
+    require(down<uint16_t>(kc, expected_k.size()) == expected_k, "paged K mismatch at trial " + std::to_string(trial));
+    require(down<uint16_t>(vc, expected_v.size()) == expected_v, "paged V mismatch at trial " + std::to_string(trial));
+  }
+}
+
+DGPP_TEST(paged_kv_append_reports_incomplete_cache_planes) {
+  DevBuf data(16);
+  try {
+    dgpp::paged_kv_append(ptr<uint16_t>(data), 1, ptr<uint16_t>(data), 1, ptr<int32_t>(data),
+                          ptr<int64_t>(data), 1, ptr<int32_t>(data), 1, 1, 1, 1, nullptr,
+                          mptr<uint16_t>(data));
+  } catch (const std::invalid_argument& error) {
+    require(std::string(error.what()) == "paged_kv_append: incomplete cache planes", error.what());
+    return;
+  }
+  throw std::runtime_error("incomplete cache planes were accepted");
+}
+
 DGPP_TEST(qsa_rope_inv_freq_is_frozen_and_yarn_rides_the_cos_sin) {
   // The plain table, frozen from the build that predates the YaRN knob
   // (2026-09-17): the knob must not move it.
@@ -224,8 +276,9 @@ struct IndexFixture {
   std::vector<float> inv;
   std::vector<int32_t> table;
   DevBuf draw, dwk, dinv, dtable;
-  explicit IndexFixture(uint64_t seed, const RopeMode& m = kPlain)
+  explicit IndexFixture(uint64_t seed, const RopeMode& m = kPlain, int idx_dim = 128)
       : mode(m), mscale(rope_mscale(m)) {
+    g.idx_dim = idx_dim;
     raw = random_bf16_normal(seed, static_cast<int64_t>(g.seq) * g.idx_dim, 1.0f);
     w_k = random_bf16_uniform(seed + 1, g.idx_dim, 0.5f);
     inv = rope_table(g, mode);
@@ -271,8 +324,8 @@ struct IndexFixture {
 // under one rope state, returning a checksum of the cache it built so the
 // caller can prove the two states really differ. Every invariant is a
 // bitwise one; the only tolerance is the two-ulp reference comparison.
-uint64_t index_compression_agreement(const RopeMode& mode) {
-  IndexFixture f(10, mode);
+uint64_t index_compression_agreement(const RopeMode& mode, int idx_dim = 128) {
+  IndexFixture f(10, mode, idx_dim);
   const Geo& g = f.g;
   cudaStream_t st = test_stream();
   const size_t cache_elems = static_cast<size_t>(g.pool_slots()) * g.idx_dim;
@@ -382,6 +435,14 @@ DGPP_TEST(qsa_index_compression_prefill_decode_and_split_agree) {
   const uint64_t yarn = index_compression_agreement(kYarn);
   require(plain != yarn, "the YaRN run rebuilt the plain cache: the mode is inert");
   std::printf("[ .. ] compressed keys: prefill, decode, split and snapshots agree under both tables\n");
+}
+
+// A key width between two powers of two: a block then has more threads
+// than the key has dims, and the threads past the width must still take
+// every block barrier of the compress kernel's reductions.
+DGPP_TEST(qsa_index_compression_agrees_at_a_key_width_between_powers_of_two) {
+  (void)index_compression_agreement(kPlain, 96);
+  std::printf("[ .. ] compressed keys of width 96: prefill, decode, split and snapshots agree\n");
 }
 
 namespace {
@@ -992,7 +1053,7 @@ DGPP_TEST(qsa_listed_attention_and_gate_match_the_reference) {
     std::vector<int64_t> pos(static_cast<size_t>(g.seq));
     for (int i = 0; i < g.seq; ++i) pos[static_cast<size_t>(i)] = i;
     DevBuf dreq = up(req_ids), dpos = up(pos);
-    dgpp::qsa_kv_append(ptr<uint16_t>(dk), width, ptr<uint16_t>(dv), width, ptr<int32_t>(dreq), ptr<int64_t>(dpos),
+    dgpp::paged_kv_append(ptr<uint16_t>(dk), width, ptr<uint16_t>(dv), width, ptr<int32_t>(dreq), ptr<int64_t>(dpos),
                         g.seq, ptr<int32_t>(sf.f.dtable), g.blocks_per_request, g.block_tokens, g.kv_heads, g.dim,
                         mptr<uint16_t>(kc), mptr<uint16_t>(vc), nullptr, nullptr, st);
   }

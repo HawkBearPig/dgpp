@@ -14,7 +14,7 @@
 //                        qk 128), the combine, the BF16 o_proj
 //   FlintBf16Mlp         the BF16 SwiGLU MLP of the dense layers (gate / up
 //                        through the GEMM interface, the swiglu, down)
-// The MoE layers run QwenMoeLayer (models/qwen/moe_layer.hpp): the sigmoid
+// The MoE layers run SharedExpertMoeLayer (models/shared_expert_moe.hpp): the sigmoid
 // router with the zero bias, the routed chain in the layer's per-projection
 // fp8 / NVFP4 formats, the ungated BF16 shared expert on its tail.
 #include <cstddef>
@@ -26,7 +26,7 @@
 #include "kernels/gemm.hpp"
 #include "models/flint/config.hpp"
 #include "models/flint/loader.hpp"
-#include "models/mimo/kv_pool.hpp"
+#include "models/kv_pool.hpp"
 
 namespace dgpp {
 
@@ -41,9 +41,9 @@ struct FlintGemmWorkspace {
 // device [T] request ids and positions (a padding row has pos < 0), decode
 // rows (every row's own split geometry, kernels-only) or a prefill chunk.
 using FlintAttnRows = PagedAttentionRows;
-// The paged K/V pool's per-layer view (models/mimo/kv_pool.hpp: the same
+// The paged K/V pool's per-layer view (models/kv_pool.hpp: the same
 // pool at 128 / 128 heads, bf16 or the fp8 row form).
-using FlintKvCache = MimoKvCache;
+using FlintKvCache = KvCache;
 
 class FlintAttentionLayer {
  public:
