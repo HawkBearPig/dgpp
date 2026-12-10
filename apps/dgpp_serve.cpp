@@ -3017,79 +3017,139 @@ int main(int argc, char** argv) {
   // the model build, exactly as before (its connect retries too).
   std::optional<dgpp::serve::JournalWriter> journal;
   std::optional<dgpp::serve::JournalReader> reader;
+  const auto make_world_settings = [&] {
+    dgpp::serve::WorldSettings ws;
+    ws.version = DGPP_VERSION;
+    ws.runtime_adapter_id = runtime_adapter_id;
+    ws.model = model_id;
+    ws.checkpoint = ckpt;
+    ws.world = world;
+    ws.fabric_port = fabric_port;
+    ws.max_concurrency = max_concurrency;
+    ws.kv_capacity = kv_capacity;
+    ws.kv_dtype = kv_dtype;
+    ws.ngram_table = ngram_table;
+    ws.dense_weights = dense_weights;
+    ws.fp8_head = fp8_head;
+    ws.draft_head = draft_head;
+    ws.draft_head_blocks = draft_head_blocks;
+    ws.mtp_expert_format = mtp_expert_format;
+    ws.bf16_weights = bf16_weights;
+    ws.draft_vocab = draft_vocab;
+    ws.prefill_bf16_partials = prefill_bf16_partials;
+    ws.prefill_fold_scales = prefill_fold_scales;
+    ws.prefill_fp8_gemm = prefill_fp8_gemm;
+    ws.prefill_fp8_experts = prefill_fp8_experts;
+    ws.prefill_fp8_per_tensor = prefill_fp8_per_tensor;
+    ws.prefill_activations = prefill_activations;
+    ws.activations = activations;
+    ws.loop_guidance = loop_guidance;
+    ws.loop_guidance_strength = loop_guidance_strength;
+    ws.prefill_attention = prefill_attention;
+    ws.decode_attention = decode_attention;
+    ws.dflash_model = dflash_model;
+    ws.dflash_verify_graph = dflash_verify_graph;
+    ws.prefill_group = prefill_group;
+    ws.l2_prefetch = l2_prefetch;
+    ws.l2_prefetch_form = l2_prefetch_form;
+    ws.l2_prefetch_full_form = l2_prefetch_full_form;
+    ws.l2_prefetch_window_mib = l2_prefetch_window_mib;
+    ws.l2_prefetch_boundary_window_mib = l2_prefetch_boundary_window_mib;
+    ws.l2_prefetch_boundary_rate = l2_prefetch_boundary_rate;
+    ws.l2_prefetch_layer_rate = l2_prefetch_layer_rate;
+    ws.l2_prefetch_merge = l2_prefetch_merge;
+    ws.dflash_draft_batch = dflash_draft_batch;
+    ws.dflash_depth = dflash_depth;
+    ws.dflash_weights = dflash_weights;
+    ws.expert_gemm = expert_gemm;
+    ws.expert_gemm_prefetch = expert_gemm_prefetch;
+    ws.expert_tile_list = expert_tile_list;
+    ws.expert_gemm_pair = expert_gemm_pair;
+    ws.ngram_prestage = ngram_prestage;
+    ws.prefill = prefill;
+    ws.dory_loops = dory_loops;
+    ws.dory_kv_cache = dory_kv_cache;
+    ws.prefill_dense = prefill_dense;
+    ws.prefill_fold_overlap = prefill_fold_overlap;
+    ws.decode_pdl = decode_pdl;
+    ws.prefill_window = prefill_window;
+    ws.decode_window = decode_window;
+    ws.collective_transport = collective_transport;
+    ws.ergo_token_owned_decode = ergo_token_owned_decode;
+    ws.ergo_activation_gather = ergo_activation_gather;
+    ws.rope_scaling = rope_scaling;
+    ws.embed_sharding = embed_sharding;
+    ws.mtp_head = mtp_head;
+    ws.attention_weights = attention_weights;
+    ws.index_topk = index_topk;
+    ws.candidate_topk_blocks = candidate_topk_blocks;
+    ws.candidate_block_size = candidate_block_size;
+    ws.default_max_tokens = default_max_tokens;
+    ws.queue_limit = queue_limit;
+    ws.no_eos = no_eos;
+    ws.decode_graph = decode_graph;
+    ws.mtp = mtp;
+    ws.mtp_depth = mtp_depth;
+    ws.mtp_schedule = mtp_schedule;
+    ws.mtp_schedule_row_ms = mtp_schedule_row_ms;
+    ws.mtp_schedule_base_ms = mtp_schedule_base_ms;
+    ws.mtp_schedule_lambda = mtp_schedule_lambda;
+    ws.mtp_schedule_min_depth = mtp_schedule_min_depth;
+    ws.mtp_schedule_options = mtp_schedule_options;
+    ws.mtp_schedule_max_live = mtp_schedule_max_live;
+    ws.mtp_schedule_per_request = mtp_schedule_per_request;
+    ws.mtp_schedule_best_option = mtp_schedule_best_option;
+    ws.mtp_schedule_adapt = mtp_schedule_adapt;
+    ws.mtp_schedule_sampled_scale = mtp_schedule_sampled_scale;
+    ws.mtp_schedule_drawn = mtp_schedule_drawn;
+    ws.mtp_draft = mtp_draft;
+    ws.mtp_draft_temperature = mtp_draft_temperature;
+    ws.mtp_verify = mtp_verify;
+    ws.dflash_batch_rows = dflash_batch_rows;
+    ws.lookup_draft = lookup_draft;
+    ws.lookup_nmin = lookup_nmin;
+    ws.lookup_nstrong = lookup_nstrong;
+    ws.lookup_agree = lookup_agree;
+    ws.lookup_tail = lookup_tail;
+    ws.compact_batches = compact_batches;
+    ws.graph_batch_min_live = graph_batch_min_live;
+    ws.sampling_candidates = sampling_candidates;
+    ws.prefix_cache_gib = prefix_cache_gib;
+    ws.memory_headroom_gib = memory_headroom_gib;
+    ws.admission = admission_mode;
+    ws.admission_window = admission_window;
+    ws.prefill_budget_tokens = prefill_budget_tokens;
+    ws.prefill_idle_budget_tokens = prefill_idle_budget_tokens;
+    ws.prefill_chunk_tokens = prefill_chunk_tokens;
+    ws.decode_attention_runs = decode_attention_runs;
+    ws.expert_parallel = expert_parallel;
+    ws.decode_gap_target_ms = decode_gap_target_ms;
+    ws.first_token_target_ms = first_token_target_ms;
+    ws.prefill_latency = prefill_latency;
+    ws.prefill_early_admission = prefill_early_admission_override;
+    ws.prefix_min_tokens = prefix_min_tokens;
+    ws.prefix_head_snapshots = prefix_head_snapshots;
+    ws.prefix_partial_hits = prefix_partial_hits;
+    ws.prefix_tail_snapshots = prefix_tail_snapshots;
+    ws.prefix_pin_max_pct = prefix_pin_max_pct;
+    ws.bulk_pace_gbps = bulk_pace_gbps;
+    ws.bulk_inflight = bulk_inflight;
+    ws.rendezvous_timeout_ms = rendezvous_timeout_ms;
+    ws.stats_interval_s = stats_interval_s;
+    ws.reasoning_in_content = reasoning_in_content;
+    ws.nvme_cache = nvme_cache;
+    ws.nvme_cache_capacity_gib = nvme_cache ? nvme_cache_gib : 0.0;
+    ws.nvme_cache_min_tokens = nvme_cache ? nvme_cache_min_tokens : 0;
+    ws.nvme_cache_chunk_mib = nvme_cache_chunk_mib;
+    ws.nvme_cache_max_ops = nvme_cache_max_ops;
+    ws.nvme_cache_reserve_gib = nvme_cache_reserve_gib;
+    ws.nvme_cache_persist = nvme_cache_persist;
+    ws.nvme_cache_reuse_binding = nvme_cache_reuse_binding;
+    ws.nvme_cache_op_timeout_s = nvme_cache_op_timeout_s;
+    return ws;
+  };
   const auto canonical = [&] {
-    // Compare effective values: peers may still have the automatic sentinel
-    // while rank 0 has already resolved it for the settings record.
-    const int effective_batch_min_live =
-        graph_batch_min_live == 0 ? std::min(2, max_concurrency) : graph_batch_min_live;
-    return std::format(
-               "model={} world={} fabric={} journal={} conc={} kv={} kvdt={} act={} pfattn={} "
-               "dcattn={} ngt={} dw={} mtpef={} bfw={} "
-               "fp8head={} dh={} dhb={} mtph={} attw={} itopk={} ctb={} cbs={} pf={} pfd={} pfo={} "
-               "pfw={} dcw={} ctr={} pdl={} dlp={} dkv={} "
-               "emsh={} maxtok={} queue={} "
-               "eos={} graph={} compact={} mtp={} mtpd={} mss={} msrow={} msbase={} mslam={} "
-               "msmin={} msopt={} msml={} "
-               "msad={} msss={} msdr={} mdr={} mdt={} mvf={} dbr={} "
-               "batchmin={} cand={} "
-               "pcgib={} adm={} win={} pfbudget={} pfidle={} gapms={} ttftms={} pfhr={} pfgrow={} "
-               "pfrec={} pfstart={} pfifloor={} pfearly={} pmin={} phead={} ppin={} ppart={} pace={} inflight={} "
-               "reasoning_in_content={} "
-               "rs={} dflash={} dfw={} lk={} lkn={} lks={} lka={} lkt={} nvme={}",
-               model_id.empty() ? ckpt : model_id, world, fabric_port, journal_port,
-               max_concurrency, kv_capacity, kv_dtype, activations, prefill_attention,
-               decode_attention, ngram_table, dense_weights, mtp_expert_format, bf16_weights,
-               fp8_head, draft_head, draft_head_blocks, mtp_head, attention_weights, index_topk,
-               candidate_topk_blocks, candidate_block_size, prefill, prefill_dense,
-               prefill_fold_overlap ? 1 : 0, prefill_window, decode_window, collective_transport,
-               decode_pdl ? 1 : 0, dory_loops, dory_kv_cache, embed_sharding, default_max_tokens,
-               queue_limit, no_eos ? 0 : 1, decode_graph ? 1 : 0, compact_batches ? 1 : 0,
-               mtp ? 1 : 0, mtp_depth, mtp_schedule ? 1 : 0, mtp_schedule_row_ms,
-               mtp_schedule_base_ms, mtp_schedule_lambda, mtp_schedule_min_depth,
-               mtp_schedule_options, mtp_schedule_max_live, mtp_schedule_adapt ? 1 : 0, mtp_schedule_sampled_scale,
-               mtp_schedule_drawn ? 1 : 0, mtp_draft, mtp_draft_temperature, mtp_verify, dflash_batch_rows,
-               effective_batch_min_live, sampling_candidates, prefix_cache_gib, admission_mode,
-               admission_window, prefill_budget_tokens, prefill_idle_budget_tokens,
-               decode_gap_target_ms, first_token_target_ms, prefill_latency.headroom_pct,
-               prefill_latency.growth_factor, prefill_latency.recovery_pct,
-               prefill_latency.initial_tokens, prefill_latency.idle_floor_tokens,
-               prefill_early_admission_override.has_value()
-                   ? (*prefill_early_admission_override ? 1 : 0)
-                   : -1,
-               prefix_min_tokens, prefix_head_snapshots ? 1 : 0, prefix_pin_max_pct,
-               prefix_partial_hits ? 1 : 0, bulk_pace_gbps,
-               bulk_inflight, reasoning_in_content ? 1 : 0,
-               rope_scaling
-                   ? std::format("yarn:{}:{}:{}:{}:{}:{}", rope_scaling->factor,
-                                 rope_scaling->original_max_position_embeddings,
-                                 rope_scaling->beta_fast, rope_scaling->beta_slow,
-                                 rope_scaling->attn_factor, rope_scaling->mrope_cache_factor)
-                   : "off",
-               dflash_model.empty() ? "off" : dflash_model, dflash_weights, lookup_draft ? 1 : 0,
-               lookup_nmin, lookup_nstrong, lookup_agree, lookup_tail,
-               nvme_cache
-                   ? std::format("{}:{}:{}:{}:{}:{}:{}", nvme_cache_gib, nvme_cache_min_tokens,
-                                 nvme_cache_chunk_mib, nvme_cache_max_ops, nvme_cache_reserve_gib,
-                                 nvme_cache_persist ? 1 : 0, nvme_cache_op_timeout_s)
-                   : std::string("off")) +
-           (nvme_cache_reuse_binding.empty() ? std::string()
-                                             : " nvme_reuse=" + nvme_cache_reuse_binding) +
-           (runtime_adapter_id.empty() ? "" : " runtime_adapter=" + runtime_adapter_id) +
-           // On by default and absent from the line then, so a world that
-           // leaves it alone keeps the identity it had before the key.
-           (prefix_tail_snapshots ? "" : " ptail=0") +
-           // Prefill rows computed under the checkpoint's activation recipe
-           // are not the BF16 chain's rows: the recipe is part of the
-           // world's identity (and of what a cache binding names).
-           (prefill_activations == "bf16" ? std::string() : " pfact=" + prefill_activations) +
-           // The opt-in prefill levers compute other prefill rows, and the
-           // expert re-encode changes the weights every pass reads, so each
-           // is part of the identity a cache binding names. A lever that is
-           // off is absent from the line: a world that leaves them alone
-           // keeps the identity it had.
-           (prefill_bf16_partials ? " pfb16=1" : "") + (prefill_fold_scales ? " pffold=1" : "") +
-           (prefill_fp8_gemm ? " pffp8=1" : "") + (prefill_fp8_per_tensor ? " pfpt=1" : "") +
-           (prefill_fp8_experts ? " pffp8x=1" : "");
+    return dgpp::serve::canonical_world_config(make_world_settings(), journal_port);
   };
   // Dory1.0-4B is a one-rank family (the reference refuses
   // tensor_parallel_size != 1; docs/dory_plan.md §2): refuse a world > 1
@@ -3129,134 +3189,7 @@ int main(int argc, char** argv) {
         // (2026-09-06: `batchmin=0` on one line, `=4` on the next).
         if (graph_batch_min_live == 0)
           graph_batch_min_live = std::min(2, max_concurrency);
-        dgpp::serve::WorldSettings ws;
-        ws.version = DGPP_VERSION;
-        ws.runtime_adapter_id = runtime_adapter_id;
-        ws.model = model_id;
-        ws.checkpoint = ckpt;
-        ws.world = world;
-        ws.fabric_port = fabric_port;
-        ws.max_concurrency = max_concurrency;
-        ws.kv_capacity = kv_capacity;
-        ws.kv_dtype = kv_dtype;
-        ws.ngram_table = ngram_table;
-        ws.dense_weights = dense_weights;
-        ws.fp8_head = fp8_head;
-        ws.draft_head = draft_head;
-        ws.draft_head_blocks = draft_head_blocks;
-        ws.mtp_expert_format = mtp_expert_format;
-        ws.bf16_weights = bf16_weights;
-        ws.draft_vocab = draft_vocab;
-        ws.prefill_bf16_partials = prefill_bf16_partials;
-        ws.prefill_fold_scales = prefill_fold_scales;
-        ws.prefill_fp8_gemm = prefill_fp8_gemm;
-        ws.prefill_fp8_experts = prefill_fp8_experts;
-        ws.prefill_fp8_per_tensor = prefill_fp8_per_tensor;
-        ws.prefill_activations = prefill_activations;
-        ws.activations = activations;
-        ws.loop_guidance = loop_guidance;
-        ws.loop_guidance_strength = loop_guidance_strength;
-        ws.prefill_attention = prefill_attention;
-        ws.decode_attention = decode_attention;
-        ws.dflash_model = dflash_model;
-        ws.dflash_verify_graph = dflash_verify_graph;
-        ws.prefill_group = prefill_group;
-        ws.l2_prefetch = l2_prefetch;
-        ws.l2_prefetch_form = l2_prefetch_form;
-        ws.l2_prefetch_full_form = l2_prefetch_full_form;
-        ws.l2_prefetch_window_mib = l2_prefetch_window_mib;
-        ws.l2_prefetch_boundary_window_mib = l2_prefetch_boundary_window_mib;
-        ws.l2_prefetch_boundary_rate = l2_prefetch_boundary_rate;
-        ws.l2_prefetch_layer_rate = l2_prefetch_layer_rate;
-        ws.l2_prefetch_merge = l2_prefetch_merge;
-        ws.dflash_draft_batch = dflash_draft_batch;
-        ws.dflash_depth = dflash_depth;
-        ws.dflash_weights = dflash_weights;
-        ws.expert_gemm = expert_gemm;
-        ws.expert_gemm_prefetch = expert_gemm_prefetch;
-        ws.expert_tile_list = expert_tile_list;
-        ws.expert_gemm_pair = expert_gemm_pair;
-        ws.ngram_prestage = ngram_prestage;
-        ws.prefill = prefill;
-        ws.dory_loops = dory_loops;
-        ws.dory_kv_cache = dory_kv_cache;
-        ws.prefill_dense = prefill_dense;
-        ws.prefill_fold_overlap = prefill_fold_overlap;
-        ws.decode_pdl = decode_pdl;
-        ws.prefill_window = prefill_window;
-        ws.decode_window = decode_window;
-        ws.collective_transport = collective_transport;
-        ws.ergo_token_owned_decode = ergo_token_owned_decode;
-        ws.ergo_activation_gather = ergo_activation_gather;
-        ws.rope_scaling = rope_scaling;
-        ws.embed_sharding = embed_sharding;
-        ws.mtp_head = mtp_head;
-        ws.attention_weights = attention_weights;
-        ws.index_topk = index_topk;
-        ws.candidate_topk_blocks = candidate_topk_blocks;
-        ws.candidate_block_size = candidate_block_size;
-        ws.default_max_tokens = default_max_tokens;
-        ws.queue_limit = queue_limit;
-        ws.no_eos = no_eos;
-        ws.decode_graph = decode_graph;
-        ws.mtp = mtp;
-        ws.mtp_depth = mtp_depth;
-        ws.mtp_schedule = mtp_schedule;
-        ws.mtp_schedule_row_ms = mtp_schedule_row_ms;
-        ws.mtp_schedule_base_ms = mtp_schedule_base_ms;
-        ws.mtp_schedule_lambda = mtp_schedule_lambda;
-        ws.mtp_schedule_min_depth = mtp_schedule_min_depth;
-        ws.mtp_schedule_options = mtp_schedule_options;
-        ws.mtp_schedule_max_live = mtp_schedule_max_live;
-        ws.mtp_schedule_per_request = mtp_schedule_per_request;
-        ws.mtp_schedule_best_option = mtp_schedule_best_option;
-        ws.mtp_schedule_adapt = mtp_schedule_adapt;
-        ws.mtp_schedule_sampled_scale = mtp_schedule_sampled_scale;
-        ws.mtp_schedule_drawn = mtp_schedule_drawn;
-        ws.mtp_draft = mtp_draft;
-        ws.mtp_draft_temperature = mtp_draft_temperature;
-        ws.mtp_verify = mtp_verify;
-        ws.dflash_batch_rows = dflash_batch_rows;
-        ws.lookup_draft = lookup_draft;
-        ws.lookup_nmin = lookup_nmin;
-        ws.lookup_nstrong = lookup_nstrong;
-        ws.lookup_agree = lookup_agree;
-        ws.lookup_tail = lookup_tail;
-        ws.compact_batches = compact_batches;
-        ws.graph_batch_min_live = graph_batch_min_live;
-        ws.sampling_candidates = sampling_candidates;
-        ws.prefix_cache_gib = prefix_cache_gib;
-        ws.memory_headroom_gib = memory_headroom_gib;
-        ws.admission = admission_mode;
-        ws.admission_window = admission_window;
-        ws.prefill_budget_tokens = prefill_budget_tokens;
-        ws.prefill_idle_budget_tokens = prefill_idle_budget_tokens;
-        ws.prefill_chunk_tokens = prefill_chunk_tokens;
-        ws.decode_attention_runs = decode_attention_runs;
-        ws.expert_parallel = expert_parallel;
-        ws.decode_gap_target_ms = decode_gap_target_ms;
-        ws.first_token_target_ms = first_token_target_ms;
-        ws.prefill_latency = prefill_latency;
-        ws.prefill_early_admission = prefill_early_admission_override;
-        ws.prefix_min_tokens = prefix_min_tokens;
-        ws.prefix_head_snapshots = prefix_head_snapshots;
-        ws.prefix_partial_hits = prefix_partial_hits;
-        ws.prefix_tail_snapshots = prefix_tail_snapshots;
-        ws.prefix_pin_max_pct = prefix_pin_max_pct;
-        ws.bulk_pace_gbps = bulk_pace_gbps;
-        ws.bulk_inflight = bulk_inflight;
-        ws.rendezvous_timeout_ms = rendezvous_timeout_ms;
-        ws.stats_interval_s = stats_interval_s;
-        ws.reasoning_in_content = reasoning_in_content;
-        ws.nvme_cache = nvme_cache;
-        ws.nvme_cache_capacity_gib = nvme_cache ? nvme_cache_gib : 0.0;
-        ws.nvme_cache_min_tokens = nvme_cache ? nvme_cache_min_tokens : 0;
-        ws.nvme_cache_chunk_mib = nvme_cache_chunk_mib;
-        ws.nvme_cache_max_ops = nvme_cache_max_ops;
-        ws.nvme_cache_reserve_gib = nvme_cache_reserve_gib;
-        ws.nvme_cache_persist = nvme_cache_persist;
-        ws.nvme_cache_reuse_binding = nvme_cache_reuse_binding;
-        ws.nvme_cache_op_timeout_s = nvme_cache_op_timeout_s;
+        const dgpp::serve::WorldSettings ws = make_world_settings();
         journal->broadcast(dgpp::serve::encode_journal_settings(ws));
         DGPP_LOG_INFO("journal: settings pushed to {} peer(s): {}", world - 1,
                       canonical());

@@ -261,6 +261,9 @@ struct WorldSettings {
   bool operator==(const WorldSettings&) const = default;
 };
 std::string encode_journal_settings(const WorldSettings& s);
+// Canonical effective configuration string used for cross-rank digest checks
+// and automatic NVMe prefix-cache binding (config_digest(canonical_world_config(...))).
+std::string canonical_world_config(const WorldSettings& s, uint16_t journal_port);
 
 struct JournalRecord {
   bool stop = false;
