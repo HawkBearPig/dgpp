@@ -3,7 +3,7 @@
 The history by milestone. `PLAN.md` has the milestones' exit gates;
 project procedures and design guidance live in `docs/`.
 
-## Unreleased
+## v0.4.0 — 2026-12-10
 
 - **Sparks cabled to each other, without a switch.** Four DGX Sparks joined
   by three cables in a chain, or by four in a ring, form a world, on
