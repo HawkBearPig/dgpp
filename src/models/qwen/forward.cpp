@@ -542,6 +542,9 @@ QwenModel::MemoryPlan QwenModel::plan_memory(const QwenTextConfig& cfg, int max_
   if (cfg.experts_nvfp4)
     plan.add("moe W4A4 activation workspace",
              MoeLayer::w4a4_scratch_bytes(moe_cfg, max_tokens, true));
+  if (QwenLayerStream::prefill_fp8_experts())
+    plan.add("moe fp8-expert prefill activations (e4m3 rows + per-32 E8M0 scales; engine.prefill_fp8_experts)",
+             MoeLayer::act_recipe_bytes(moe_cfg, max_tokens));
   if (cfg.lm_head_gptq_int8)
     plan.add("head argmax bounds and candidate list (four rows x vocab fp32, vocab int32)",
              4 * static_cast<size_t>(geo.lm_vocab_count) * 4 + static_cast<size_t>(geo.lm_vocab_count) * 4 + 64);

@@ -143,6 +143,7 @@ struct WorldSettings {
   bool prefill_bf16_partials = false;        // the opt-in prefill levers (2026-09-30); absent legacy field = off
   bool prefill_fold_scales = false;
   bool prefill_fp8_gemm = false;
+  bool prefill_fp8_experts = false;  // the Qwen4 routed experts' UE8M0 re-encode + block-scaled prefill (opt-in)
   bool prefill_fp8_per_tensor = false;  // the Qwen3.8-27B per-tensor prefill recipe (opt-in)
   std::string prefill_activations = "bf16";  // "native": the checkpoint's activation recipe on prefill rows
   std::string activations = "bf16";  // MiniMax and Inkling 2 targets: every row, including decode

@@ -136,8 +136,17 @@ __device__ __forceinline__ void consume_chunk(const uint4& wchunk, float s,
   }
 }
 
+// The batch a row of at most kShortBatch chunks a lane takes (k of at most
+// kShortBatch * kWarpSpan bytes): its loads all fit one round of that depth,
+// so the deeper batch would only hold registers for chunks the row does not
+// have. A launcher that knows its rows are that short instantiates row_dots
+// and row_dots_pair with it. The loads and the order they are consumed in
+// are the same, so the dots are bitwise the full batch's.
+constexpr int kShortBatch = 4;
+
 // One warp, one weight row, kRows activation rows: acc[r] = dot(w_row, sx[r]).
-// Every lane returns the full reduced dot for each row.
+// Every lane returns the full reduced dot for each row. kB is the number of
+// chunks a lane issues before it consumes any.
 //   w_row     fp8 row (k bytes, 16B aligned)
 //   scale_row this row's scale block row ([ceil(k / 2^cs)] f32)
 //   sx        staged activations [kRows][k] bf16
@@ -145,7 +154,7 @@ __device__ __forceinline__ void consume_chunk(const uint4& wchunk, float s,
 //             128; a TP slice re-blocked at gcd(128, slice) passes 6, 5 or
 //             4 — docs/qwen38_flash_next_plan.md D2). A 16-byte chunk must
 //             lie inside one block: cs >= 4.
-template <int kRows>
+template <int kRows, int kB = kBatch>
 __device__ __forceinline__ void row_dots(const uint8_t* __restrict__ w_row,
                                          const float* __restrict__ scale_row,
                                          const uint16_t* __restrict__ sx, int k,
@@ -155,18 +164,18 @@ __device__ __forceinline__ void row_dots(const uint8_t* __restrict__ w_row,
   for (int r = 0; r < kRows; ++r) acc[r] = 0.f;
 
   const int lane_off = lane * kChunkBytes;
-  for (int base = 0; base < k; base += kWarpSpan * kBatch) {
+  for (int base = 0; base < k; base += kWarpSpan * kB) {
     // Issue the whole batch before consuming any of it: the bytes in flight
     // are the point of this kernel.
-    uint4 w[kBatch];
+    uint4 w[kB];
 #pragma unroll
-    for (int b = 0; b < kBatch; ++b) {
+    for (int b = 0; b < kB; ++b) {
       const int c0 = base + b * kWarpSpan + lane_off;
       w[b] = (c0 < k) ? *reinterpret_cast<const uint4*>(w_row + c0)
                       : make_uint4(0u, 0u, 0u, 0u);
     }
 #pragma unroll
-    for (int b = 0; b < kBatch; ++b) {
+    for (int b = 0; b < kB; ++b) {
       const int c0 = base + b * kWarpSpan + lane_off;
       if (c0 >= k) break;  // per lane: each lane only consumes its own chunks
       consume_chunk<kRows>(w[b], scale_row[c0 >> cs], sx, k, c0, acc);
@@ -181,7 +190,7 @@ __device__ __forceinline__ void row_dots(const uint8_t* __restrict__ w_row,
 // warp, 82 % of DRAM rate). Each row's chunks are consumed in k order into
 // its own accumulator through consume_chunk, so acc_a and acc_b are
 // bitwise row_dots' for the two rows.
-template <int kRows>
+template <int kRows, int kB = kBatch>
 __device__ __forceinline__ void row_dots_pair(
     const uint8_t* __restrict__ w_a, const float* __restrict__ scale_a,
     const uint8_t* __restrict__ w_b, const float* __restrict__ scale_b,
@@ -193,22 +202,22 @@ __device__ __forceinline__ void row_dots_pair(
     acc_b[r] = 0.f;
   }
   const int lane_off = lane * kChunkBytes;
-  for (int base = 0; base < k; base += kWarpSpan * kBatch) {
-    uint4 wa[kBatch], wb[kBatch];
+  for (int base = 0; base < k; base += kWarpSpan * kB) {
+    uint4 wa[kB], wb[kB];
 #pragma unroll
-    for (int b = 0; b < kBatch; ++b) {
+    for (int b = 0; b < kB; ++b) {
       const int c0 = base + b * kWarpSpan + lane_off;
       wa[b] = (c0 < k) ? *reinterpret_cast<const uint4*>(w_a + c0) : make_uint4(0u, 0u, 0u, 0u);
       wb[b] = (c0 < k) ? *reinterpret_cast<const uint4*>(w_b + c0) : make_uint4(0u, 0u, 0u, 0u);
     }
 #pragma unroll
-    for (int b = 0; b < kBatch; ++b) {
+    for (int b = 0; b < kB; ++b) {
       const int c0 = base + b * kWarpSpan + lane_off;
       if (c0 >= k) break;
       consume_chunk<kRows>(wa[b], scale_a[c0 >> cs], sx, k, c0, acc_a);
     }
 #pragma unroll
-    for (int b = 0; b < kBatch; ++b) {
+    for (int b = 0; b < kB; ++b) {
       const int c0 = base + b * kWarpSpan + lane_off;
       if (c0 >= k) break;
       consume_chunk<kRows>(wb[b], scale_b[c0 >> cs], sx, k, c0, acc_b);

@@ -28,14 +28,17 @@ int main(int argc, char** argv) {
   // --27b: the Qwen3.8-27B dense shapes (the exact prefill's bridge vs the
   // fp8-weight tile GEMM the scale GEMM routes m > 128 to).
   const bool shapes27b = argc > 2 && std::string(argv[2]) == "--27b";
+  const bool shapesqwen4 = argc > 2 && std::string(argv[2]) == "--qwen4";
   const Shape flash[] = {{2560, 2560, "q/k/v-like [2560 x 2560]"},   {5120, 2560, "in_proj-like [5120 x 2560]"},
                          {2560, 5120, "out_proj-like [2560 x 5120]"}, {320, 10240, "GR down [320 x 10240]"},
                          {10240, 2560, "PLE key [10240 x 2560]"}};
   const Shape b27[] = {{17408, 5120, "27B gate/up [17408 x 5120]"}, {5120, 17408, "27B down [5120 x 17408]"},
                        {12288, 5120, "27B q [12288 x 5120]"},       {10240, 5120, "27B GDN qkv [10240 x 5120]"},
                        {5120, 6144, "27B out/o [5120 x 6144]"}};
-  const Shape* shapes = shapes27b ? b27 : flash;
-  const int n_shapes = shapes27b ? 5 : 5;
+  const Shape qwen4[] = {{512, 2048, "Qwen4 gate [512 x 2048]"}, {512, 2048, "Qwen4 up [512 x 2048]"},
+                         {2048, 512, "Qwen4 down [2048 x 512]"}};
+  const Shape* shapes = shapesqwen4 ? qwen4 : (shapes27b ? b27 : flash);
+  const int n_shapes = shapesqwen4 ? 3 : (shapes27b ? 5 : 5);
   std::mt19937 rng(7);
   std::normal_distribution<float> normal(0.f, 1.f);
   dgpp::CublasLtGemm gemm;

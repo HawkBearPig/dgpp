@@ -10,7 +10,7 @@ import hashlib
 import json
 from pathlib import Path
 
-from cluster_doctor import cache_root, cached_snapshot
+from cluster_doctor import cache_root, cached_snapshot, checkpoint_text_asset
 from qwen_yarn_release_check import Lane, filler, save_record
 from site_env import cache_environment
 from timed_load import COUNTERS, reconciled_metrics
@@ -53,7 +53,7 @@ def main():
     args = parser.parse_args()
     from tokenizers import Tokenizer
     snapshot = cached_snapshot(args.model, cache_root(cache_environment()))
-    tokenizer_path = snapshot / "tokenizer.json"
+    tokenizer_path = checkpoint_text_asset(snapshot, "tokenizer.json")
     tokenizer = Tokenizer.from_file(str(tokenizer_path))
     lane = Lane(f"http://{args.host}:{args.port}")
     limit = lane.reported_limit()

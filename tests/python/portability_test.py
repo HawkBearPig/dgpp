@@ -422,6 +422,33 @@ class PortabilityTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "length"):
             cluster_doctor.checkpoint_size(snapshot)
 
+    def test_text_assets_under_tokenizer_compat(self):
+        # A release that keeps its tokenizer.json and template under
+        # tokenizer-compat/ (Qwen4) is a complete checkpoint. The server
+        # reads the same two places in the same order.
+        snapshot = self.checkpoint()
+        compat = snapshot / "tokenizer-compat"
+        compat.mkdir()
+        for name in ("tokenizer.json", "chat_template.jinja"):
+            (snapshot / name).rename(compat / name)
+            self.assertEqual(cluster_doctor.checkpoint_text_asset(snapshot, name), compat / name)
+        self.assertGreater(cluster_doctor.checkpoint_size(snapshot), 4)
+        # The top-level file wins when both exist.
+        (snapshot / "tokenizer.json").write_text("[]")
+        self.assertEqual(cluster_doctor.checkpoint_text_asset(snapshot, "tokenizer.json"), snapshot / "tokenizer.json")
+        with self.assertRaisesRegex(ValueError, "tokenizer.json must contain a JSON object"):
+            cluster_doctor.checkpoint_size(snapshot)
+        # With neither copy, the error names the top-level path.
+        (snapshot / "tokenizer.json").unlink()
+        (compat / "tokenizer.json").unlink()
+        self.assertEqual(cluster_doctor.checkpoint_text_asset(snapshot, "tokenizer.json"), snapshot / "tokenizer.json")
+        with self.assertRaisesRegex(FileNotFoundError, r"revision/tokenizer\.json"):
+            cluster_doctor.checkpoint_size(snapshot)
+        (compat / "tokenizer.json").write_text("{}")
+        (compat / "chat_template.jinja").unlink()
+        with self.assertRaisesRegex(ValueError, "missing chat_template.jinja"):
+            cluster_doctor.checkpoint_size(snapshot)
+
     def test_indexed_nested_shards_and_invalid_paths(self):
         snapshot = self.checkpoint()
         (snapshot / "tensors").mkdir()
@@ -547,6 +574,7 @@ class PortabilityTest(unittest.TestCase):
             "deepseek-ai/DeepSeek-V4-Flash-0731": "deepseek-v4-flash_mxfp4-fp8",
             "Saren/Qwen3.8-Flash-Next-W4A16-AutoRound-hybrid-MTP_int4RTN": "qwen-3.8-flash-next_autoround-int4",
             "Qwen/Qwen3.8-27B-FP8": "qwen3.8-27b_fp8",
+            "Qwen/Qwen4-35B-A3B-FP8": "qwen4-35b-a3b_fp8",
             "unsloth/Qwen3.8-27B-NVFP4": "qwen3.8-27b_nvfp4",
             "nvidia/Qwen3.5-122B-A10B-NVFP4": "qwen3.5-122b-a10b_nvfp4",
             "local-inference-lab/Qwen3.8-Flash-Next-NVFP4": "qwen-3.8-flash-next_nvfp4-qad",

@@ -499,6 +499,25 @@ class FakeFrontend : public ModelFrontend {
   // own native control names.
   std::atomic<bool> reads_preserve_thinking{false};
   std::atomic<bool> reads_clear_thinking{false};
+  // A family's own word for no reasoning (Qwen4-35B-A3B's "off"), and the
+  // positive levels its template takes when it takes its own set: any other
+  // name is refused, as TextFrontend refuses it under a declaration.
+  std::string off_name;
+  std::vector<std::string> own_levels;
+  std::string_view reasoning_off_name() const override { return off_name; }
+  ReasoningSettings reasoning_settings(std::string_view effort) const override {
+    if (own_levels.empty()) return ModelFrontend::reasoning_settings(effort);
+    ReasoningSettings out;
+    if (effort == "none") {
+      out.enable_thinking = false;
+      return out;
+    }
+    if (std::find(own_levels.begin(), own_levels.end(), effort) == own_levels.end())
+      throw std::invalid_argument("this model has no " + std::string(effort) + " reasoning effort");
+    out.enable_thinking = true;
+    out.effort = std::string(effort);
+    return out;
+  }
   bool template_reads(std::string_view name) const override {
     return (name == "reasoning_effort" && reads_reasoning_effort) || (name == "enable_thinking" && reads_enable_thinking) ||
            (name == "preserve_thinking" && reads_preserve_thinking) ||
@@ -5219,6 +5238,52 @@ DGPP_TEST(serve_edge_reasoningAliasesAndSwitchOnlyModels) {
   expect_invalid_request(post_chat(rig, chat_body("abcd", 2, R"(,"reasoning_effort":"none")"),
                                   "\"param\""),
                          "reasoning_effort");
+}
+
+// A family that takes its own effort names (Qwen4-35B-A3B: low, high, xhigh,
+// and off): a request gets the level it names, the family's off word reads
+// as the API's "none", and a name the model does not have is refused.
+DGPP_TEST(serve_edge_ownReasoningLevelsAndOffWord) {
+  ServiceRig rig;
+  rig.frontend.reads_enable_thinking = true;
+  // Without an off word of the family's, "off" is not an effort name.
+  expect_invalid_request(post_chat(rig, chat_body("abcd", 2, R"(,"reasoning_effort":"off")"), "\"param\""),
+                         "reasoning_effort");
+  rig.frontend.off_name = "off";
+  rig.frontend.own_levels = {"low", "high", "xhigh"};
+  for (const std::string spelling : {R"(,"reasoning_effort":"off")", R"(,"chat_template_kwargs":{"reasoning_effort":"off"})",
+                                     R"(,"reasoning_effort":"none")",
+                                     R"(,"reasoning_effort":"off","chat_template_kwargs":{"reasoning_effort":"none"})"}) {
+    const auto result = post_until_usage(rig, chat_body("abcd", 2, spelling));
+    require(result.find("200 OK") != std::string::npos, "the off word is accepted: " + spelling);
+    const auto globals = rig.frontend.last_globals();
+    require(globals.find(R"("enable_thinking":false)") != std::string::npos &&
+                globals.find("reasoning_effort") == std::string::npos,
+            "the off word turns the switch off and names no level: " + globals);
+  }
+  for (const std::string level : {"low", "high", "xhigh"}) {
+    const auto result = post_until_usage(rig, chat_body("abcd", 2, R"(,"reasoning_effort":")" + level + "\""));
+    require(result.find("200 OK") != std::string::npos, "the model's own level is accepted: " + level);
+    const auto globals = rig.frontend.last_globals();
+    require(globals.find(R"("reasoning_effort":")" + level + "\"") != std::string::npos &&
+                globals.find(R"("enable_thinking":true)") != std::string::npos,
+            "the template receives the level the request named: " + globals);
+  }
+  for (const std::string other : {"minimal", "medium", "max"}) {
+    const auto refused = post_chat(rig, chat_body("abcd", 2, R"(,"reasoning_effort":")" + other + "\""), "\"param\"");
+    expect_invalid_request(refused, "reasoning_effort");
+    require(refused.find("unsupported_reasoning_effort") != std::string::npos &&
+                refused.find("this model has no " + other + " reasoning effort") != std::string::npos,
+            "a level the model does not have is refused by name: " + refused);
+  }
+  // The off word and an explicit thinking switch that says on disagree.
+  expect_invalid_request(post_chat(rig, chat_body("abcd", 2, R"(,"reasoning_effort":"off","chat_template_kwargs":{"enable_thinking":true})"),
+                                   "\"param\""),
+                         "chat_template_kwargs.enable_thinking");
+  // Two spellings that name different levels still disagree.
+  expect_invalid_request(post_chat(rig, chat_body("abcd", 2, R"(,"reasoning_effort":"off","chat_template_kwargs":{"reasoning_effort":"low"})"),
+                                   "\"param\""),
+                         "chat_template_kwargs.reasoning_effort");
 }
 
 DGPP_TEST(serve_edge_filePreprocessingPipeliningAndDisconnect) {

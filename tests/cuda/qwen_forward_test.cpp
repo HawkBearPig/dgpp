@@ -164,6 +164,10 @@ Stats compare_bf16(const uint16_t* got, const uint16_t* want, size_t n, int soft
 QwenTextConfig load_test_config(const std::string& dir) {
   QwenTextConfig cfg = QwenTextConfig::from_json_file((fs::path(dir) / "config.json").string());
   if (cfg.dense_fp8_shipped) dgpp::QwenLayerStream::set_dense_weights_fp8(true);
+  // engine.prefill_fp8_experts: the routed experts' UE8M0 re-encode at load
+  // (the Qwen4 fixture chain runs the loader through it).
+  if (const char* e = std::getenv("DGPP_TEST_PREFILL_FP8_EXPERTS"); e != nullptr && e[0] == '1')
+    dgpp::QwenLayerStream::set_prefill_fp8_experts(true);
   return cfg;
 }
 
@@ -631,7 +635,8 @@ int main(int argc, char** argv) {
 
   std::string fixture, smoke, checkpoint, dump, cross_limit, qsa_prefill, logits_path;
   std::string rope_scaling_arg;
-  bool plan_check = false, w4a4_plan_check = false, gptq = false, qad = false, fp4local = false, nvfp4 = false;
+  bool plan_check = false, w4a4_plan_check = false, gptq = false, qad = false, fp4local = false, nvfp4 = false,
+       qwen4moe = false;
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
     if (a == "--write-fixture" && i + 1 < argc) fixture = argv[++i];
@@ -645,6 +650,7 @@ int main(int argc, char** argv) {
     else if (a == "--qad") qad = true;
     else if (a == "--fp4local") fp4local = true;
     else if (a == "--nvfp4") nvfp4 = true;
+    else if (a == "--qwen4moe") qwen4moe = true;
     else if (a == "--w4a4-plan-check")
       w4a4_plan_check = true;
     else if (a == "--checkpoint-dir" && i + 1 < argc) checkpoint = argv[++i];
@@ -678,6 +684,7 @@ int main(int argc, char** argv) {
                                 : fp4local ? qwenfx::tiny_fp4local_config()
                                 : qad ? qwenfx::tiny_qad_config()
                                 : nvfp4 ? qwenfx::tiny_nvfp4_config()
+                                : qwen4moe ? qwenfx::tiny_qwen4_moe_config()
                                         : qwenfx::tiny_config(),
                                 fixture);
       std::printf("[ OK ] wrote the fixture to %s\n", fixture.c_str());

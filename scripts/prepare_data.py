@@ -14,7 +14,7 @@ import sys
 import tempfile
 import urllib.request
 
-from cluster_doctor import cache_root, cached_snapshot
+from cluster_doctor import cache_root, cached_snapshot, checkpoint_text_asset
 from data_paths import data_dir, require_file
 from site_env import config_argument, config_path, deployment, cache_environment
 
@@ -73,7 +73,7 @@ def tokens(model, text, output):
     except ImportError as error:
         raise ValueError("install requirements-tools.txt in a venv to generate token IDs") from error
     snapshot = cached_snapshot(model, cache_root(cache_environment()))
-    tokenizer = Tokenizer.from_file(str(snapshot / "tokenizer.json"))
+    tokenizer = Tokenizer.from_file(str(checkpoint_text_asset(snapshot, "tokenizer.json")))
     ids = tokenizer.encode(require_file(text).read_text(), add_special_tokens=False).ids
     if not ids:
         raise ValueError("input text produced no tokens")

@@ -171,10 +171,15 @@ DFlash2Config DFlash2Config::parse(const minijson::Value& root) {
   }
   if (d.find("use_aux_hidden_state") && !d.at("use_aux_hidden_state").as_bool(true))
     reject("dflash_config.use_aux_hidden_state", "the fused feature input is required (fc)");
-  if (d.find("causal") && d.at("causal").as_bool(false))
-    reject("dflash_config.causal", "causal drafter layers are not supported");
-  if (root.find("is_causal") && root.at("is_causal").as_bool(false))
-    reject("is_causal", "causal drafter layers are not supported");
+  // A causal drafter's block rows read one another as a decoder's sequence
+  // (row r sees the rows before it and itself); a bidirectional block is the
+  // DFlash2 default. Both run the same block forward.
+  if (d.find("causal") && !d.at("causal").is_bool())
+    reject("dflash_config.causal", "true or false required");
+  if (root.find("is_causal") && !root.at("is_causal").is_bool())
+    reject("is_causal", "true or false required");
+  c.block_causal = (d.find("causal") && d.at("causal").as_bool(false)) ||
+                   (root.find("is_causal") && root.at("is_causal").as_bool(false));
   c.block_size = int_at(d, "block_size", 8, true);
   c.mask_token_id = int_at(d, "mask_token_id", -1, true);
   c.conv_taps = int_at(d, "conv_kernel_size", 2);

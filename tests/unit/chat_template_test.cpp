@@ -423,6 +423,70 @@ DGPP_TEST(chat_template_dictsort_orders_by_key) {
   rejects("\n{{ m|dictsort }}", {{"m", map({{"\xC3\xA9", 1}})}}, "dictsort: a key outside ASCII needs case_sensitive=true");
   equal(render("{% for k, v in m|dictsort(true) %}{{ k }};{% endfor %}", {{"m", map({{"\xC3\xA9", 1}, {"z", 2}})}}),
         "z;\xC3\xA9;");
+  // reverse flips the comparison, not the sorted list: keys that fold to
+  // the same order stay in input order in both directions (Jinja's
+  // sorted() is stable).
+  equal(render("{% for k, v in m|dictsort(reverse=true) %}{{ k }};{% endfor %}|"
+               "{% for k, v in m|dictsort %}{{ k }};{% endfor %}",
+               {{"m", map({{"aB", 1}, {"AB", 2}, {"aa", 3}, {"AA", 4}})}}),
+        "aB;AB;aa;AA;|aa;AA;aB;AB;");
+}
+
+DGPP_TEST(chat_template_sort_keeps_ties_in_input_order) {
+  equal(render("{{ ([3, 1, 2]|sort)|tojson }}|{{ ([3, 1, 2]|sort(reverse=true))|tojson }}"),
+        "[1, 2, 3]|[3, 2, 1]");
+  // Equal keys keep their input order with reverse=true; reversing the
+  // ascending list would put b before a here.
+  const auto item = [](int64_t k, const char* v) {
+    Value::Members m;
+    m.emplace_back("k", Value::integer(k));
+    m.emplace_back("v", Value::string_value(v));
+    return Value::map_value(std::move(m));
+  };
+  const Value xs = Value::list_value({item(1, "a"), item(1, "b"), item(0, "c")});
+  equal(render("{% for x in xs|sort(attribute='k') %}{{ x.v }}{% endfor %}|"
+               "{% for x in xs|sort(attribute='k', reverse=true) %}{{ x.v }}{% endfor %}",
+               {{"xs", xs}}),
+        "cab|abc");
+}
+
+DGPP_TEST(chat_template_trim_and_strip_remove_python_whitespace) {
+  // Jinja's trim is Python's str.strip(): the characters str.isspace()
+  // names, the no-break space and the ideographic space among them.
+  const std::string ws =
+      " \t\n\x0b\x0c\r\x1c\x1f\xC2\x85\xC2\xA0\xE1\x9A\x80\xE2\x80\x80\xE2\x80\x8A\xE2\x80\xA8\xE2\x80\xA9\xE2\x80\xAF"
+      "\xE2\x81\x9F\xE3\x80\x80";
+  equal(render("[{{ x|trim }}]", {{"x", Value::string_value(ws + "a b" + ws)}}), "[a b]");
+  equal(render("[{{ x|trim }}]", {{"x", Value::string_value(ws)}}), "[]");
+  equal(render("[{{ x.strip() }}|{{ x.lstrip() }}|{{ x.rstrip() }}]",
+               {{"x", Value::string_value("\xC2\xA0 a \xE3\x80\x80")}}),
+        "[a|a \xE3\x80\x80|\xC2\xA0 a]");
+  // Not whitespace to Python: the zero-width space, the byte order mark, a
+  // sign and a punctuation mark that share a lead byte with a space.
+  for (const std::string keep : {"\xE2\x80\x8B", "\xEF\xBB\xBF", "\xE2\x80\x8B" "x" "\xE2\x80\x8B", "\xC2\xA9", "\xE3\x80\x81"})
+    equal(render("[{{ x|trim }}]", {{"x", Value::string_value(keep)}}), "[" + keep + "]");
+  // An argument still names its own characters.
+  equal(render("[{{ x.strip('\\n') }}]", {{"x", Value::string_value("\n a \n")}}), "[ a ]");
+}
+
+DGPP_TEST(chat_template_dict_get_takes_an_optional_default) {
+  Value::Members m;
+  m.emplace_back("a", Value::integer(1));
+  const Value map = Value::map_value(std::move(m));
+  // Python's dict.get returns None (not Undefined) for a missing key.
+  equal(render("{{ m.get('a') }}|{{ m.get('z', 'd') }}|{{ m.get('a', 'd') }}|"
+               "{{ m.get('z') is none }}|{{ m.get('z') is defined }}",
+               {{"m", map}}),
+        "1|d|1|True|True");
+  rejects("\n{{ m.get(1) }}", {{"m", map}}, "get() takes a string key and an optional default");
+}
+
+DGPP_TEST(chat_template_comment_body_is_literal) {
+  // An apostrophe inside {# #} is not a string opener (the Qwen4 compat
+  // template's "processor's").
+  equal(render("a{# processor's note #}b"), "ab");
+  equal(render("{# 'a #}x{# \"b #}y"), "xy");
+  equal(render("{# #}"), "");
 }
 
 DGPP_TEST(chat_template_tojson_takes_json_dumps_arguments) {

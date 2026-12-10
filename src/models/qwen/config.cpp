@@ -116,8 +116,16 @@ QwenTextConfig QwenTextConfig::parse(const minijson::Value& tc,
   if (!tc.is_object()) reject("text_config", "not an object");
   QwenTextConfig c;
   const std::string model_type = optional_string(tc, "model_type", "qwen4_exp_text");
-  if (model_type != "qwen4_exp_text")
-    reject("model_type", "expected qwen4_exp_text, got " + model_type);
+  // The two checkpoints that share this text stack: Qwen3.8-Flash-Next
+  // (`qwen4_exp_text`, e4m3 experts with BF16 block scales) and
+  // Qwen4-35B-A3B (`qwen4_moe_text`, the Qwen4MoeForConditionalGeneration
+  // wrapper, whose e4m3 experts carry F32 `weight_scale_inv` — the same
+  // 128x128 dequant blocks, a different storage dtype the loader already
+  // widens). Everything below is read from the fields, so the second
+  // geometry needs no branch — only the name is admitted here, and the
+  // scale dtype follows it.
+  if (model_type != "qwen4_exp_text" && model_type != "qwen4_moe_text")
+    reject("model_type", "expected qwen4_exp_text or qwen4_moe_text, got " + model_type);
 
   c.hidden_size = require_int(tc, "hidden_size");
   c.vocab_size = require_int(tc, "vocab_size");
@@ -560,6 +568,9 @@ QwenTextConfig QwenTextConfig::parse(const minijson::Value& tc,
     if (const std::string scheme = optional_string(q, "activation_scheme", "dynamic"); scheme != "dynamic")
       throw std::runtime_error("Qwen quantization_config.activation_scheme: only dynamic is implemented");
     c.experts_fp8 = true;
+    // Qwen4-35B-A3B ships its expert block scales as F32 (Qwen3.8-Flash-
+    // Next's are BF16); the loader widens either to its F32 grid.
+    c.experts_fp8_f32_scales = (model_type == "qwen4_moe_text");
     c.ngram_table_fp8 = false;
     if (const minijson::Value* mc = q.find("modules_to_convert"); mc && mc->is_array())
       for (const auto& item : mc->items())

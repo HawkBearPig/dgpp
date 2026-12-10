@@ -284,8 +284,17 @@ std::vector<Tok> lex(std::string_view src) {
     flush_text();
 
     const size_t body_start = i + 2 + (ltrim ? 1 : 0);
+    // A comment body runs to the first `#}`: unlike an expression, it can
+    // hold an apostrophe ("processor's") that must not open a quoted
+    // string, so it is scanned literally rather than through find_tag_end.
     const char close1 = is_out ? '}' : (is_comment ? '#' : '%');
-    const size_t body_end = find_tag_end(src, body_start, close1, line);
+    size_t body_end;
+    if (is_comment) {
+      body_end = src.find("#}", body_start);
+      if (body_end == std::string::npos) fail(line, "unterminated tag");
+    } else {
+      body_end = find_tag_end(src, body_start, close1, line);
+    }
     // A trailing '-' right before the closing delimiter is the trim
     // marker, not part of the expression.
     const bool rtrim = body_end > body_start && src[body_end - 1] == '-';
@@ -1385,6 +1394,12 @@ Value Value::get_attr(std::string_view name) const {
         v.method_ = 1;
         return v;
       }
+      if (name == "get") {  // dict.get(key[, default])
+        Value v;
+        v.kind_ = Kind::Method;
+        v.method_ = 8;
+        return v;
+      }
       for (const auto& m : *object_)
         if (m.first == name) return m.second;
       return Value();
@@ -1509,6 +1524,48 @@ struct Ctx {
   }
 };
 
+// Python's str.strip() with no argument removes the characters str.isspace()
+// names, and Jinja's trim filter is that call: space, the ASCII controls
+// \t \n \v \f \r and 0x1c to 0x1f, NEL (U+0085), the no-break space
+// (U+00A0) and the Unicode space separators (U+1680, U+2000 to U+200A,
+// U+2028, U+2029, U+202F, U+205F, U+3000). The byte length of such a
+// character at s[i], or 0.
+size_t python_space_at(std::string_view s, size_t i) {
+  const auto at = [&](size_t k) { return static_cast<unsigned char>(s[k]); };
+  const unsigned char c = at(i);
+  if (c == ' ' || (c >= 0x09 && c <= 0x0d) || (c >= 0x1c && c <= 0x1f)) return 1;
+  if (c == 0xC2 && i + 1 < s.size()) return (at(i + 1) == 0x85 || at(i + 1) == 0xA0) ? 2 : 0;
+  if (i + 2 >= s.size()) return 0;
+  const unsigned char d = at(i + 1), e = at(i + 2);
+  if (c == 0xE1) return (d == 0x9A && e == 0x80) ? 3 : 0;
+  if (c == 0xE2) {
+    if (d == 0x80 && ((e >= 0x80 && e <= 0x8A) || e == 0xA8 || e == 0xA9 || e == 0xAF)) return 3;
+    return (d == 0x81 && e == 0x9F) ? 3 : 0;
+  }
+  if (c == 0xE3) return (d == 0x80 && e == 0x80) ? 3 : 0;
+  return 0;
+}
+
+// s without the Python whitespace at its left end, its right end, or both.
+std::string python_strip(std::string_view s, bool left, bool right) {
+  size_t b = 0, e = s.size();
+  if (left)
+    while (b < e) {
+      const size_t n = python_space_at(s, b);
+      if (n == 0) break;
+      b += n;
+    }
+  if (right)
+    while (e > b) {
+      // The last character starts at most three continuation bytes back.
+      size_t start = e - 1;
+      while (start > b && e - start < 4 && (static_cast<unsigned char>(s[start]) & 0xC0) == 0x80) --start;
+      if (python_space_at(s.substr(0, e), start) != e - start) break;
+      e = start;
+    }
+  return std::string(s.substr(b, e - b));
+}
+
 struct Renderer {
   // Owned by this renderer, outside Ctx: macro frame replacement never resets
   // these counters. Each render() creates its own Renderer, including on error.
@@ -1596,6 +1653,18 @@ struct Renderer {
       }
       return Value::list_value(std::move(out));
     }
+    if (method == 8) {  // get(key[, default])
+      if (recv.kind() != Value::Kind::Map)
+        fail(ctx_.line, "'get' called on a non-map");
+      if (args.empty() || args.size() > 2 || args[0].kind() != Value::Kind::String)
+        fail(ctx_.line, "get() takes a string key and an optional default");
+      for (const auto& m : *recv.as_members())
+        if (m.first == args[0].as_string()) return m.second;
+      // Python's dict.get returns None, not Undefined, when the key is
+      // absent and no default is given (so `x.get(k) is none` holds and
+      // `|default` does not substitute without the boolean form).
+      return args.size() == 2 ? args[1] : Value::null_value();
+    }
     if (method == 2) {  // split(sep)
       if (recv.kind() != Value::Kind::String)
         fail(ctx_.line, "'split' called on a non-string");
@@ -1626,9 +1695,10 @@ struct Renderer {
       return Value::boolean(method == 4 ? s.compare(0, p.size(), p) == 0
                                         : s.compare(s.size() - p.size(), p.size(), p) == 0);
     }
-    // strip() / rstrip() / lstrip() — Python's, over ' \t\n\r\x0b\x0c'
-    // without an argument, over the argument's characters with one (the
-    // GLM-4.7 template's rstrip('\n') / lstrip('\n'), 2026-09-10).
+    // strip() / rstrip() / lstrip() — Python's: over the whitespace
+    // str.isspace() names without an argument (python_strip), over the
+    // argument's characters with one (the GLM-4.7 template's rstrip('\n') /
+    // lstrip('\n'), 2026-09-10).
     const char* what = method == 6 ? "rstrip" : method == 7 ? "lstrip" : "strip";
     if (recv.kind() != Value::Kind::String) {
       std::string dbg = "kind=";
@@ -1638,8 +1708,8 @@ struct Renderer {
     }
     if (args.size() > 1 || (args.size() == 1 && args[0].kind() != Value::Kind::String))
       fail(ctx_.line, std::string(what) + "() takes at most one string argument");
-    static const char* kWs = " \t\n\r\x0b\x0c";
-    const std::string chars = args.empty() ? std::string(kWs) : args[0].as_string();
+    if (args.empty()) return Value::string_value(python_strip(recv.as_string(), method != 6, method != 7));
+    const std::string chars = args[0].as_string();
     const std::string& s = recv.as_string();
     size_t b = 0, e = s.size();
     if (method != 6) b = std::min(s.find_first_not_of(chars), s.size());
@@ -1865,9 +1935,12 @@ struct Renderer {
           }
         order.emplace_back(std::move(key), &m);
       }
-      std::stable_sort(order.begin(), order.end(),
-                       [](const auto& x, const auto& y) { return x.first < y.first; });
-      if (reverse) std::reverse(order.begin(), order.end());
+      // reverse flips the comparison, not the output: equal keys keep
+      // their insertion order in both directions, as Python's
+      // sorted(..., reverse=True) does.
+      std::stable_sort(order.begin(), order.end(), [&](const auto& x, const auto& y) {
+        return reverse ? y.first < x.first : x.first < y.first;
+      });
       std::vector<Value> out;
       out.reserve(order.size());
       for (const auto& [key, m] : order) {
@@ -1929,14 +2002,9 @@ struct Renderer {
         return Value::integer(static_cast<int64_t>(utf8_length(v.as_string())));
       fail(ctx_.line, "length: not a list/map/string");
     }
-    if (name == "trim") {  // Python str.strip(), the whitespace set
+    if (name == "trim") {  // Python str.strip(): the whitespace str.isspace() names
       if (v.kind() != Value::Kind::String) fail(ctx_.line, "trim: not a string");
-      const std::string& x = v.as_string();
-      const char* ws = " \t\n\r\x0b\x0c";
-      const size_t b = x.find_first_not_of(ws);
-      if (b == std::string::npos) return Value::string_value("");
-      const size_t e = x.find_last_not_of(ws);
-      return Value::string_value(x.substr(b, e - b + 1));
+      return Value::string_value(python_strip(v.as_string(), true, true));
     }
     if (name == "default") {  // undefined -> the default; the two-value
                               // form (fallback, true) adds the truthiness
