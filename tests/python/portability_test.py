@@ -277,6 +277,31 @@ class PortabilityTest(unittest.TestCase):
             discover_roce.print_report({"inventories": inventories, "selections": selections, "errors": {}}, nodes)
         self.assertIn("different numbers of eligible devices", output.getvalue())
 
+    def test_a_counter_snapshot_names_a_node_it_could_not_read(self):
+        # A stand-in ssh: the node "bad" refuses the connection, every other node prints one device.
+        tools = self.root / "tools"
+        tools.mkdir()
+        (tools / "ssh").write_text('#!/bin/bash\ncat > /dev/null\n'
+                                   'case "$*" in *@bad\\ *) echo "Host key verification failed." >&2; exit 255 ;; esac\n'
+                                   'echo "nic0 xmit_data=12 out_of_sequence=3"\n')
+        (tools / "ssh").chmod(0o755)
+        self.config.write_text(json.dumps({"model": "org/model", "world_size": 2}))
+        env = {**self.env, "PATH": f"{tools}:{self.env['PATH']}"}
+
+        def snapshot(nodes):
+            self.env_file.write_text(f'DGPP_NODES="{nodes}"\nDGPP_SSH_USER="tester"\n')
+            return subprocess.run(["bash", str(ROOT / "scripts/roce_counters.sh"), "snapshot"], env=env, text=True,
+                                  capture_output=True, timeout=30)
+
+        result = snapshot("good fine")
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertEqual(result.stdout, "good nic0 xmit_data=12 out_of_sequence=3\nfine nic0 xmit_data=12 out_of_sequence=3\n")
+        # The nodes that answered are still printed. The one that did not is named, and the exit status says so.
+        result = snapshot("bad good")
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, "good nic0 xmit_data=12 out_of_sequence=3\n")
+        self.assertIn("no counters from bad: ssh tester@bad exited with status 255", result.stderr)
+
     def test_host_routes_are_read_by_interface(self):
         routes = {"-4": [{"dst": "default", "gateway": "192.0.2.1", "dev": "eth0"},
                          {"dst": "198.51.100.0/24", "dev": "eth_nic0", "scope": "link"},

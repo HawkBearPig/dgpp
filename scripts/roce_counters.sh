@@ -12,7 +12,9 @@
 #        scripts/roce_counters.sh snapshot > after.txt
 #        scripts/roce_counters.sh diff before.txt after.txt
 # Nodes come from .env, limited to the selected deployment's world_size.
-# Devices with no traffic at all are skipped.
+# Devices with no traffic at all are skipped. A node that cannot be read is
+# named on stderr and the snapshot exits 1, so a missing node is never taken
+# for a node without traffic.
 set -u
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 . "$ROOT/scripts/cluster_env.sh" || exit 1
@@ -22,6 +24,7 @@ NODES=$(dgpp_nodes) || exit 1
 mode=${1:-snapshot}
 case "$mode" in
   snapshot)
+    unread=0
     for h in $NODES; do
       ssh -o ConnectTimeout=5 -o BatchMode=yes "$SSH_USER@$h" bash -s 2>/dev/null <<'REMOTE' | sed "s/^/$h /"
 for d in /sys/class/infiniband/*/ports/1; do
@@ -45,7 +48,13 @@ for d in /sys/class/infiniband/*/ports/1; do
   echo "$line"
 done
 REMOTE
-    done ;;
+      status=${PIPESTATUS[0]}
+      if [ "$status" -ne 0 ]; then
+        echo "roce_counters: no counters from $h: ssh $SSH_USER@$h exited with status $status" >&2
+        unread=1
+      fi
+    done
+    exit $unread ;;
   diff)
     python3 "$ROOT/scripts/roce_report.py" "$2" "$3"
     ;;

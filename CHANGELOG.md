@@ -57,6 +57,10 @@ project procedures and design guidance live in `docs/`.
   of four Sparks that took 19.5 minutes. The launcher now waits up to an
   hour when rank 0's log shows an image with layers missing, and says so.
   `up --ready-timeout SECONDS` sets the wait.
+- **`scripts/roce_counters.sh snapshot` names a node it could not read.** A
+  node that refused SSH was left out of the snapshot without a word, and
+  the comparison then had nothing for it. The script now names the node on
+  stderr and exits 1.
 
 ## v0.3.6 — 2026-12-09
 
