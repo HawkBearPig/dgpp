@@ -1069,4 +1069,169 @@ DGPP_TEST(json_grammar_edge_larkOfficialExampleAndMalformedGrammar) {
   }
 }
 
+DGPP_TEST(json_grammar_extendedConstraintsScopedToActiveCursors) {
+  // Multi-tool union schema: one branch has pattern/format/multipleOf/container
+  // enum constraints while a sibling tool takes unconstrained strings. Unrelated
+  // branches and unconstrained fields must stay on the structural fast path
+  // (uses_trie_mask() == false) while remaining bit-identical to brute force at
+  // every byte and token boundary.
+  const auto multi_tool = compile(R"({
+    "anyOf": [
+      {
+        "type": "object",
+        "properties": {
+          "tool": {"const": "write"},
+          "path": {"type": "string"},
+          "content": {"type": "string"}
+        },
+        "required": ["tool", "path", "content"],
+        "additionalProperties": false
+      },
+      {
+        "type": "object",
+        "properties": {
+          "tool": {"const": "query"},
+          "code": {"type": "string", "pattern": "^[A-Z]{2}[0-9]{2}$"},
+          "email": {"type": "string", "format": "email"},
+          "step": {"type": "integer", "multipleOf": 5, "minimum": 0, "maximum": 50},
+          "scale": {"type": "number", "multipleOf": 0.25},
+          "cfg": {"enum": [{"a": 1}, [false, "z"]]}
+        },
+        "required": ["tool"],
+        "additionalProperties": false
+      }
+    ]
+  })");
+  // Sibling fields in one closed object: unconstrained text beside pattern,
+  // multipleOf, and container enum (cross-field token boundaries).
+  const auto mixed_siblings = compile(R"({
+    "type": "object",
+    "properties": {
+      "body": {"type": "string"},
+      "code": {"type": "string", "pattern": "^[A-Z]{2}[0-9]{2}$"},
+      "n": {"type": "integer", "multipleOf": 5, "minimum": -20, "maximum": 40},
+      "d": {"type": "number", "multipleOf": 0.5, "minimum": -2, "maximum": 2},
+      "box": {"enum": [{"k": true}, [1, 2]]}
+    },
+    "required": ["body"],
+    "additionalProperties": false
+  })");
+  // Open object (additionalProperties: true) with declared constrained properties:
+  // exercises kInKey single-quote tokens that close a named key into a value.
+  const auto open_mixed = compile(R"({
+    "type": "object",
+    "properties": {
+      "code": {"type": "string", "pattern": "^[A-Z]{2}$"},
+      "n": {"type": "integer", "multipleOf": 5}
+    }
+  })");
+
+  // 1. Verify fast-path scoping on the unconstrained tool branch.
+  {
+    JsonMachine m(multi_tool, &tables());
+    const std::string doc = R"({"tool":"write","path":"/tmp/a.py","content":"hello \"world\"\nline 2"})";
+    for (size_t i = 0; i < doc.size(); ++i) {
+      require(!m.uses_trie_mask(), "unconstrained tool branch must stay off the trie path");
+      TokenMask actual, oracle;
+      m.mask(vocab(), &actual);
+      m.mask_brute_force(vocab(), &oracle);
+      require(actual.words == oracle.words && actual.allowed == oracle.allowed,
+              "unconstrained tool mask matches brute force at byte " + std::to_string(i));
+      require(m.feed(static_cast<uint8_t>(doc[i])), "feed unconstrained tool byte");
+    }
+    require(m.done() && !m.uses_trie_mask(), "unconstrained tool finishes off the trie path");
+  }
+
+  // 2. Verify trie-path scoping transitions on constrained vs unconstrained siblings.
+  {
+    JsonMachine m(mixed_siblings, &tables());
+    const auto check_step = [&](const std::string& bytes, bool expect_trie_after, const char* label) {
+      for (unsigned char c : bytes) {
+        TokenMask actual, oracle;
+        m.mask(vocab(), &actual);
+        m.mask_brute_force(vocab(), &oracle);
+        require(actual.words == oracle.words && actual.allowed == oracle.allowed,
+                std::string("mixed_siblings mask matches brute force during ") + label);
+        require(m.feed(c), std::string("feed failed during ") + label);
+      }
+      require(m.uses_trie_mask() == expect_trie_after,
+              std::string("uses_trie_mask mismatch after ") + label);
+    };
+    check_step(R"({"body":"free text \"escaped\")", /*expect_trie_after=*/false, "unconstrained body string");
+    check_step(R"(","code":)", /*expect_trie_after=*/false, "before pattern opening quote");
+    check_step(R"(")", /*expect_trie_after=*/true, "entering pattern string");
+    check_step(R"(AB12)", /*expect_trie_after=*/true, "inside pattern string");
+    check_step(R"(")", /*expect_trie_after=*/false, "leaving pattern string");
+    check_step(R"(,"n":15,"d":-1.5,"box":)", /*expect_trie_after=*/false, "multipleOf numbers and before container enum");
+    check_step(R"([)", /*expect_trie_after=*/true, "entering container enum");
+    check_step(R"(1, 2])", /*expect_trie_after=*/false, "leaving container enum");
+    check_step(R"(})", /*expect_trie_after=*/false, "closing object");
+    require(m.done(), "mixed_siblings document complete");
+  }
+
+  // 3. Randomized oracle walks across all three mixed schemas (bit-identical to brute force).
+  // Steer away from raw high bytes (0x80..0xff) so ASCII-only regex/format fields
+  // don't terminate on an uncompletable single-byte UTF-8 lead prefix in fake_vocab.
+  const auto walk_mixed = [](const std::string& which, std::shared_ptr<const JsonSchema> schema,
+                             int walks, uint32_t seed) {
+    std::mt19937 rng(seed);
+    int finished = 0;
+    long positions = 0;
+    for (int w = 0; w < walks; ++w) {
+      JsonMachine m(schema, &tables());
+      std::string text;
+      for (int step = 0; step < 80; ++step) {
+        TokenMask fast, slow;
+        m.mask(vocab(), &fast);
+        m.mask_brute_force(vocab(), &slow);
+        ++positions;
+        if (fast.words != slow.words || fast.allowed != slow.allowed) {
+          std::string diff;
+          for (int id = 0; id < kVocab; ++id)
+            if (fast.allows(id) != slow.allows(id))
+              diff += " " + std::to_string(id) + "('" + vocab().text(id) + "')" +
+                      (fast.allows(id) ? "+" : "-");
+          throw std::runtime_error(which + ": mask differs from brute force after '" + text +
+                                   "' (" + m.state_name() + "):" + diff);
+        }
+        if (fast.allowed == 0) break;
+        for (int k = 0; k < 4; ++k) {
+          const int id = static_cast<int>(rng() % kVocab);
+          require(m.allows(vocab(), id) == fast.allows(id),
+                  which + ": allows() disagrees at id " + std::to_string(id) + " after '" + text + "'");
+        }
+        if (m.done()) {
+          ++finished;
+          break;
+        }
+        std::vector<int> ascii_allowed, steering;
+        for (int id = 0; id < kVocab; ++id) {
+          if (!fast.allows(id)) continue;
+          const std::string& t = vocab().text(id);
+          if (t.empty()) continue;
+          bool ascii = true;
+          for (unsigned char ch : t) ascii = ascii && ch < 0x80;
+          if (!ascii) continue;
+          ascii_allowed.push_back(id);
+          if (t.find_first_of("\"}],:") != std::string::npos) steering.push_back(id);
+        }
+        if (ascii_allowed.empty()) break;
+        const bool steer = step > 3 && !steering.empty() && rng() % 100 < 70;
+        const std::vector<int>& pool = steer ? steering : ascii_allowed;
+        const std::string& t = vocab().text(pool[rng() % pool.size()]);
+        for (const char c : t)
+          require(m.feed(static_cast<uint8_t>(c)),
+                  which + ": an allowed token rejected: '" + t + "' after '" + text + "'");
+        text += t;
+      }
+    }
+    std::printf("      %s: %d walks, %ld positions, %d finished\n", which.c_str(), walks,
+                positions, finished);
+    require(finished > 15, which + ": too few mixed walks finished");
+  };
+  walk_mixed("multi_tool", multi_tool, 120, 20261208u);
+  walk_mixed("mixed_siblings", mixed_siblings, 150, 20261209u);
+  walk_mixed("open_mixed", open_mixed, 100, 20261210u);
+}
+
 }  // namespace

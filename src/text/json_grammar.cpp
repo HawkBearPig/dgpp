@@ -1371,7 +1371,8 @@ namespace {
 // enum were checked at its value start).
 bool frame_trivial(const JsonSchemaNode& n) {
   return n.property_names.empty() && n.additional == JsonSchemaNode::kAny &&
-         n.items == JsonSchemaNode::kAny && n.min_items == 0 && n.max_items < 0;
+         n.items == JsonSchemaNode::kAny && n.min_items == 0 && n.max_items < 0 &&
+         !n.has_enum;
 }
 
 // Exact decimal divisibility. Separating powers of 2 and 5 avoids either
@@ -1873,18 +1874,21 @@ bool JsonMachine::schema_constrains_here() const {
   for (const Cursor& c : cursors_) {
     if (c.stack.empty()) return true;  // the root value's class
     for (const Frame& f : c.stack) {
+      if (!f.enum_targets.empty()) return true;
       if (f.node == JsonSchemaNode::kAny) continue;
       if (!frame_trivial(schema_->nodes[static_cast<size_t>(f.node)])) return true;
     }
-    if (c.target_node >= 0 || c.integer_only || c.bound_node >= 0) return true;
+    if (c.target_node >= 0 || c.integer_only || c.bound_node >= 0 || c.string_node >= 0) return true;
   }
   return false;
 }
 
-bool JsonMachine::extended_constraints_live() const {
-  for (const auto& n : schema_->nodes)
-    if (!n.strings.empty() || !n.multiple_of.empty() ||
-        (n.has_enum && (n.types & (JsonSchemaNode::kObject | JsonSchemaNode::kArray)))) return true;
+bool JsonMachine::active_extended_constraint() const {
+  for (const Cursor& c : cursors_) {
+    if (c.string_node >= 0) return true;
+    for (const Frame& f : c.stack)
+      if (!f.enum_targets.empty()) return true;
+  }
   return false;
 }
 
@@ -1904,7 +1908,7 @@ bool JsonMachine::bounds_live_here(bool value_start) const {
     for (const int leaf : options) {
       if (leaf == JsonSchemaNode::kAny) continue;
       const auto& n = schema_->nodes[static_cast<size_t>(leaf)];
-      if (n.bounds.active() || n.decimal_bounds.active()) return true;
+      if (n.bounds.active() || n.decimal_bounds.active() || !n.multiple_of.empty()) return true;
     }
   }
   return false;
@@ -1915,12 +1919,15 @@ bool JsonMachine::numeric_token_ok(const std::string& text, bool value_start) co
   while (i < text.size() && JsonLexer::is_ws(static_cast<uint8_t>(text[i]))) ++i;
   if (!value_start) {
     // Inside the number (a leading whitespace would have ended it, and the
-    // static table refused such a token already). An enum target beside a
-    // bound is the one shape the arithmetic does not cover: simulate.
-    for (const Cursor& c : cursors_)
-      if (c.target_node >= 0 ||
-          (c.bound_node >= 0 && schema_->nodes[static_cast<size_t>(c.bound_node)].decimal_bounds.active()))
-        return simulate(text);
+    // static table refused such a token already). An enum target, decimal
+    // bound, or multipleOf beside a bound is simulated directly.
+    for (const Cursor& c : cursors_) {
+      if (c.target_node >= 0) return simulate(text);
+      if (c.bound_node >= 0) {
+        const auto& n = schema_->nodes[static_cast<size_t>(c.bound_node)];
+        if (n.decimal_bounds.active() || !n.multiple_of.empty()) return simulate(text);
+      }
+    }
     for (const Cursor& c : cursors_) {
       if (c.bound_node < 0) return true;
       IntegerPrefix p = c.number;
@@ -1942,7 +1949,7 @@ bool JsonMachine::numeric_token_ok(const std::string& text, bool value_start) co
       const JsonSchemaNode& n = schema_->nodes[static_cast<size_t>(leaf)];
       if ((n.types & (JsonSchemaNode::kNumber | JsonSchemaNode::kInteger)) == 0) continue;
       if (n.has_enum) return simulate(text);
-      if (n.decimal_bounds.active()) return simulate(text);
+      if (n.decimal_bounds.active() || !n.multiple_of.empty()) return simulate(text);
       if (!n.bounds.active()) return true;
       IntegerPrefix p;
       for (size_t j = i; j < text.size(); ++j) p.push(static_cast<uint8_t>(text[j]));
@@ -1982,13 +1989,16 @@ void JsonMachine::mask_brute_force(const GrammarVocab& vocab, TokenMask* out) co
 }
 
 void JsonMachine::mask(const GrammarVocab& vocab, TokenMask* out) const {
-  // Content constraints cannot use the structural representatives. Traverse
-  // the vocabulary trie instead, evaluating each shared byte prefix once.
-  if (extended_constraints_live()) {
+  // Content constraints (active pattern/format string or container enum)
+  // cannot use the structural representatives. Traverse the vocabulary trie
+  // instead, evaluating each shared byte prefix once.
+  if (active_extended_constraint()) {
     out->vocab = vocab.vocab_size();
     out->words.assign(static_cast<size_t>(tables_->words()), 0u);
     out->allowed = 0;
     if (!alive_) return;
+    JsonMachine root = *this;
+    root.cache_ = Cache{};  // avoid copying string-mask cache vectors at every trie edge
     const auto& trie = tables_->token_trie();
     const auto visit = [&](const auto& self, int node, const JsonMachine& machine) -> void {
       for (int id : trie[node].ids) set_bit(out->words, id);
@@ -1997,7 +2007,7 @@ void JsonMachine::mask(const GrammarVocab& vocab, TokenMask* out) const {
         if (next.feed(byte)) self(self, child, next);
       }
     };
-    visit(visit, 0, *this);
+    visit(visit, 0, root);
     out->allowed = popcount(out->words);
     return;
   }
@@ -2127,9 +2137,25 @@ void JsonMachine::mask(const GrammarVocab& vocab, TokenMask* out) const {
     return;
   }
 
+  // Inside an open-object key with declared properties, the bytes before '"'
+  // pick which property's value schema follows, so single-quote tokens cannot
+  // share a post-quote tail representative or the string-position cache.
+  bool open_named_key = false;
+  if (st == JsonLexer::State::kInKey) {
+    for (const Cursor& c : cursors_) {
+      if (c.stack.empty()) continue;
+      const Frame& f = c.stack.back();
+      if (f.node != JsonSchemaNode::kAny &&
+          !schema_->nodes[static_cast<size_t>(f.node)].property_names.empty()) {
+        open_named_key = true;
+        break;
+      }
+    }
+  }
+
   // Schema mode. Inside a string the answer only changes at the next
   // structural event (or when the frontier shrinks): reuse it.
-  if (in_string && cache_.epoch == epoch_ && cache_.state == st &&
+  if (in_string && !open_named_key && cache_.epoch == epoch_ && cache_.state == st &&
       cache_.top == lexer_.top()) {
     for (size_t i = 0; i < tables_->single_quote_ids().size(); ++i) {
       const int32_t id = tables_->single_quote_ids()[i];
@@ -2216,9 +2242,13 @@ void JsonMachine::mask(const GrammarVocab& vocab, TokenMask* out) const {
       const JsonTables::Shape& sh = tables_->shape(id);
       bool ok = false;
       if (in_string) {
-        int8_t& t = tail_ok[static_cast<size_t>(sh.tail_group)];
-        if (t < 0) t = simulate("\"" + tables_->tails()[static_cast<size_t>(sh.tail_group)]) ? 1 : 0;
-        ok = t == 1;
+        if (open_named_key) {
+          ok = simulate(vocab.text(id));
+        } else {
+          int8_t& t = tail_ok[static_cast<size_t>(sh.tail_group)];
+          if (t < 0) t = simulate("\"" + tables_->tails()[static_cast<size_t>(sh.tail_group)]) ? 1 : 0;
+          ok = t == 1;
+        }
       } else {
         int8_t& p = prefix_ok[static_cast<size_t>(sh.prefix_group)];
         if (p < 0) {
@@ -2231,7 +2261,9 @@ void JsonMachine::mask(const GrammarVocab& vocab, TokenMask* out) const {
               alive = false;
               break;
             }
-          p = !alive ? 0 : after.content_constrained() ? 2 : 1;
+          p = !alive ? 0
+                     : (after.content_constrained() || after.active_extended_constraint()) ? 2
+                                                                                           : 1;
         }
         ok = p == 1 || (p == 2 && simulate(vocab.text(id)));
       }
@@ -2246,7 +2278,7 @@ void JsonMachine::mask(const GrammarVocab& vocab, TokenMask* out) const {
       if (!ok) clear_bit(out->words, id);
       multi_answers[i] = ok ? 1 : 0;
     }
-    if (in_string) {
+    if (in_string && !open_named_key) {
       cache_.epoch = epoch_;
       cache_.state = st;
       cache_.top = lexer_.top();
