@@ -4260,7 +4260,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
     else
       fed_drafts_[static_cast<size_t>(req)] = drafts_[static_cast<size_t>(req)];
     if (block_cands_ > 0) fed_cands_[static_cast<size_t>(req)] = drafts_cands_[static_cast<size_t>(req)];
-    stage_masks(req);
+    stage_masks(req, rows);
     publish_stage(req);
     wait_verdict(inflight_.back());
     if (!pipeline_) drain();  // after the publish: the replay's gate waits on it
@@ -4280,8 +4280,9 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
   // and leaves row 1 unconstrained — it is discarded either way). Written
   // to the device table on the model stream ahead of the graph launch; an
   // unconstrained position writes a zero header.
-  void stage_masks(int req) {
+  void stage_masks(int req, int rows = -1) {
     if (!sampling_) return;
+    const int n = rows > 0 ? rows : rows_per_request_;
     std::unique_ptr<text::GrammarState>& grammar = grammar_[static_cast<size_t>(req)];
     uint32_t* h = h_masks_ + static_cast<size_t>(req) * rows_per_request_ * mask_stride_;
     if (!grammar) {
@@ -4289,10 +4290,10 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
       // batch stages its masks by position (stage_masks_compact), so the
       // rows of this slot may hold the mask of whichever request last sat
       // at that position, and that request may have retired since.
-      for (int t = 0; t < rows_per_request_; ++t) h[static_cast<size_t>(t) * mask_stride_] = 0u;
+      for (int t = 0; t < n; ++t) h[static_cast<size_t>(t) * mask_stride_] = 0u;
       return;
     }
-    stage_mask_rows(req, rows_per_request_, h);
+    stage_mask_rows(req, n, h);
     // The device table takes the rows through the replay's upload node,
     // behind the stage handshake (record_stage_gate).
   }

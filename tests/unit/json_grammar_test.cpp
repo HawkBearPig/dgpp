@@ -1069,4 +1069,371 @@ DGPP_TEST(json_grammar_edge_larkOfficialExampleAndMalformedGrammar) {
   }
 }
 
+DGPP_TEST(json_grammar_extendedConstraintsScopedToActiveCursors) {
+  // Multi-tool union schema: one branch has pattern/format/multipleOf/container
+  // enum constraints while a sibling tool takes unconstrained strings. Unrelated
+  // branches and unconstrained fields must stay on the structural fast path
+  // (uses_trie_mask() == false) while remaining bit-identical to brute force at
+  // every byte and token boundary.
+  const auto multi_tool = compile(R"({
+    "anyOf": [
+      {
+        "type": "object",
+        "properties": {
+          "tool": {"const": "write"},
+          "path": {"type": "string"},
+          "content": {"type": "string"}
+        },
+        "required": ["tool", "path", "content"],
+        "additionalProperties": false
+      },
+      {
+        "type": "object",
+        "properties": {
+          "tool": {"const": "query"},
+          "code": {"type": "string", "pattern": "^[A-Z]{2}[0-9]{2}$"},
+          "email": {"type": "string", "format": "email"},
+          "step": {"type": "integer", "multipleOf": 5, "minimum": 0, "maximum": 50},
+          "scale": {"type": "number", "multipleOf": 0.25},
+          "cfg": {"enum": [{"a": 1}, [false, "z"]]}
+        },
+        "required": ["tool"],
+        "additionalProperties": false
+      }
+    ]
+  })");
+  // Sibling fields in one closed object: unconstrained text beside pattern,
+  // multipleOf, and container enum (cross-field token boundaries).
+  const auto mixed_siblings = compile(R"({
+    "type": "object",
+    "properties": {
+      "body": {"type": "string"},
+      "code": {"type": "string", "pattern": "^[A-Z]{2}[0-9]{2}$"},
+      "n": {"type": "integer", "multipleOf": 5, "minimum": -20, "maximum": 40},
+      "d": {"type": "number", "multipleOf": 0.5, "minimum": -2, "maximum": 2},
+      "box": {"enum": [{"k": true}, [1, 2]]}
+    },
+    "required": ["body"],
+    "additionalProperties": false
+  })");
+  // Open object (additionalProperties: true) with declared constrained properties:
+  // exercises kInKey single-quote tokens that close a named key into a value.
+  const auto open_mixed = compile(R"({
+    "type": "object",
+    "properties": {
+      "code": {"type": "string", "pattern": "^[A-Z]{2}$"},
+      "n": {"type": "integer", "multipleOf": 5}
+    }
+  })");
+
+  // 1. Verify fast-path scoping on the unconstrained tool branch.
+  {
+    JsonMachine m(multi_tool, &tables());
+    const std::string doc = R"({"tool":"write","path":"/tmp/a.py","content":"hello \"world\"\nline 2"})";
+    for (size_t i = 0; i < doc.size(); ++i) {
+      require(!m.uses_trie_mask(), "unconstrained tool branch must stay off the trie path");
+      TokenMask actual, oracle;
+      m.mask(vocab(), &actual);
+      m.mask_brute_force(vocab(), &oracle);
+      require(actual.words == oracle.words && actual.allowed == oracle.allowed,
+              "unconstrained tool mask matches brute force at byte " + std::to_string(i));
+      require(m.feed(static_cast<uint8_t>(doc[i])), "feed unconstrained tool byte");
+    }
+    require(m.done() && !m.uses_trie_mask(), "unconstrained tool finishes off the trie path");
+  }
+
+  // 2. Verify trie-path scoping transitions on constrained vs unconstrained siblings.
+  {
+    JsonMachine m(mixed_siblings, &tables());
+    const auto check_step = [&](const std::string& bytes, bool expect_trie_after, const char* label) {
+      for (unsigned char c : bytes) {
+        TokenMask actual, oracle;
+        m.mask(vocab(), &actual);
+        m.mask_brute_force(vocab(), &oracle);
+        require(actual.words == oracle.words && actual.allowed == oracle.allowed,
+                std::string("mixed_siblings mask matches brute force during ") + label);
+        require(m.feed(c), std::string("feed failed during ") + label);
+      }
+      require(m.uses_trie_mask() == expect_trie_after,
+              std::string("uses_trie_mask mismatch after ") + label);
+    };
+    check_step(R"({"body":"free text \"escaped\")", /*expect_trie_after=*/false, "unconstrained body string");
+    check_step(R"(","code":)", /*expect_trie_after=*/false, "before pattern opening quote");
+    check_step(R"(")", /*expect_trie_after=*/true, "entering pattern string");
+    check_step(R"(AB12)", /*expect_trie_after=*/true, "inside pattern string");
+    check_step(R"(")", /*expect_trie_after=*/false, "leaving pattern string");
+    check_step(R"(,"n":15,"d":-1.5,"box":)", /*expect_trie_after=*/false, "multipleOf numbers and before container enum");
+    check_step(R"([)", /*expect_trie_after=*/true, "entering container enum");
+    check_step(R"(1, 2])", /*expect_trie_after=*/false, "leaving container enum");
+    check_step(R"(})", /*expect_trie_after=*/false, "closing object");
+    require(m.done(), "mixed_siblings document complete");
+  }
+
+  // 3. Randomized oracle walks across all three mixed schemas (bit-identical to brute force).
+  // Steer away from raw high bytes (0x80..0xff) so ASCII-only regex/format fields
+  // don't terminate on an uncompletable single-byte UTF-8 lead prefix in fake_vocab.
+  const auto walk_mixed = [](const std::string& which, std::shared_ptr<const JsonSchema> schema,
+                             int walks, uint32_t seed) {
+    std::mt19937 rng(seed);
+    int finished = 0;
+    long positions = 0;
+    for (int w = 0; w < walks; ++w) {
+      JsonMachine m(schema, &tables());
+      std::string text;
+      for (int step = 0; step < 80; ++step) {
+        TokenMask fast, slow;
+        m.mask(vocab(), &fast);
+        m.mask_brute_force(vocab(), &slow);
+        ++positions;
+        if (fast.words != slow.words || fast.allowed != slow.allowed) {
+          std::string diff;
+          for (int id = 0; id < kVocab; ++id)
+            if (fast.allows(id) != slow.allows(id))
+              diff += " " + std::to_string(id) + "('" + vocab().text(id) + "')" +
+                      (fast.allows(id) ? "+" : "-");
+          throw std::runtime_error(which + ": mask differs from brute force after '" + text +
+                                   "' (" + m.state_name() + "):" + diff);
+        }
+        if (fast.allowed == 0) break;
+        for (int k = 0; k < 4; ++k) {
+          const int id = static_cast<int>(rng() % kVocab);
+          require(m.allows(vocab(), id) == fast.allows(id),
+                  which + ": allows() disagrees at id " + std::to_string(id) + " after '" + text + "'");
+        }
+        if (m.done()) {
+          ++finished;
+          break;
+        }
+        std::vector<int> ascii_allowed, steering;
+        for (int id = 0; id < kVocab; ++id) {
+          if (!fast.allows(id)) continue;
+          const std::string& t = vocab().text(id);
+          if (t.empty()) continue;
+          bool ascii = true;
+          for (unsigned char ch : t) ascii = ascii && ch < 0x80;
+          if (!ascii) continue;
+          ascii_allowed.push_back(id);
+          if (t.find_first_of("\"}],:") != std::string::npos) steering.push_back(id);
+        }
+        if (ascii_allowed.empty()) break;
+        const bool steer = step > 3 && !steering.empty() && rng() % 100 < 70;
+        const std::vector<int>& pool = steer ? steering : ascii_allowed;
+        const std::string& t = vocab().text(pool[rng() % pool.size()]);
+        for (const char c : t)
+          require(m.feed(static_cast<uint8_t>(c)),
+                  which + ": an allowed token rejected: '" + t + "' after '" + text + "'");
+        text += t;
+      }
+    }
+    std::printf("      %s: %d walks, %ld positions, %d finished\n", which.c_str(), walks,
+                positions, finished);
+    require(finished > 15, which + ": too few mixed walks finished");
+  };
+  walk_mixed("multi_tool", multi_tool, 120, 20261208u);
+  walk_mixed("mixed_siblings", mixed_siblings, 150, 20261209u);
+  walk_mixed("open_mixed", open_mixed, 100, 20261210u);
+}
+
+DGPP_TEST(json_grammar_doneMaskRespectsWhitespaceRunLimit) {
+  const int limit = JsonLexer::kMaxWsRun;
+  const GrammarVocab small({" ", std::string(limit, ' '), std::string(limit + 1, ' ')},
+                           ChatMarkers{}, {}, 3);
+  const auto& tables = small.json_tables();
+  for (const char* schema : {R"({"type":"string","format":"date"})",
+                             R"({"type":"string"})"}) {
+    JsonMachine machine(compile(schema), &tables);
+    for (const unsigned char ch : std::string("\"2026-12-09\"")) {
+      require(machine.feed(ch), "valid date text");
+    }
+    require(machine.done(), "complete JSON value");
+    TokenMask fast, oracle;
+    machine.mask(small, &fast);
+    machine.mask_brute_force(small, &oracle);
+    require(fast.words == oracle.words && fast.allowed == oracle.allowed,
+            "completed value mask matches the lexer");
+    require(fast.allows(0) && fast.allows(1) && !fast.allows(2),
+            "whitespace cap is inclusive at ws_run == 0");
+    require(machine.feed(' '), "one trailing space");
+    machine.mask(small, &fast);
+    machine.mask_brute_force(small, &oracle);
+    require(fast.words == oracle.words && fast.allowed == oracle.allowed,
+            "completed value mask matches after trailing whitespace");
+    require(fast.allows(0) && !fast.allows(1) && !fast.allows(2),
+            "remaining whitespace budget enforced at ws_run > 0");
+  }
+}
+
+DGPP_TEST(json_grammar_numericAnyOfOrderIndependentAndIntegerOnly) {
+  const std::vector<std::string> toks = {
+      "-3.5", "-3", ".5", ".2", "3.5", "1.5", "-2.5", "-0", "0", "1", "2", "4",
+      "1e2", "e+2", "e-2", "-10", "10", "-", " -3.5", " 2", ",", "}", "]", " ",
+      "\"2026-12-09\"", "\"a\"", "{", "["};
+  const GrammarVocab small(toks, ChatMarkers{}, {}, static_cast<int>(toks.size()));
+  const auto& tables = small.json_tables();
+
+  // Direct reproduction: integer branch + multipleOf/bounded number branch must
+  // reject "-3.5" regardless of anyOf branch order.
+  for (const char* schema : {
+           R"({"anyOf":[{"type":"integer","maximum":0},{"type":"number","minimum":0,"multipleOf":2}]})",
+           R"({"anyOf":[{"type":"number","minimum":0,"multipleOf":2},{"type":"integer","maximum":0}]})",
+           R"({"anyOf":[{"type":"integer","maximum":0},{"type":"number","minimum":0}]})",
+           R"({"anyOf":[{"type":"number","minimum":0},{"type":"integer","maximum":0}]})",
+           R"({"anyOf":[{"type":"integer"},{"type":"number","minimum":0,"multipleOf":2}]})",
+           R"({"anyOf":[{"type":"number","minimum":0,"multipleOf":2},{"type":"integer"}]})"}) {
+    JsonMachine m(compile(schema), &tables);
+    TokenMask fast, oracle;
+    m.mask(small, &fast);
+    m.mask_brute_force(small, &oracle);
+    require(!oracle.allows(0), std::string("oracle should reject -3.5 for ") + schema);
+    require(!fast.allows(0), std::string("fast mask wrongly admitted -3.5 for ") + schema);
+    require(fast.words == oracle.words && fast.allowed == oracle.allowed,
+            std::string("root mask mismatch for ") + schema);
+  }
+
+  // Exhaustive pairwise anyOf branch-order and mid-number parity check.
+  const std::vector<std::string> branches = {
+      R"({"type":"integer"})",
+      R"({"type":"integer","maximum":0})",
+      R"({"type":"integer","minimum":-10,"maximum":0})",
+      R"({"type":"integer","minimum":0,"maximum":10})",
+      R"({"type":"integer","multipleOf":2})",
+      R"({"type":"number","minimum":0})",
+      R"({"type":"number","minimum":0,"multipleOf":2})",
+      R"({"type":"number","multipleOf":0.5,"maximum":0})",
+      R"({"type":"number","enum":[1.5,-2.5]})",
+      R"({"type":"string","format":"date"})",
+  };
+  const std::vector<std::string> prefixes = {"", "-", "-3", "0", "1", "2", "-2", "1e"};
+  for (size_t a = 0; a < branches.size(); ++a) {
+    for (size_t b = a + 1; b < branches.size(); ++b) {
+      const auto sa = compile(R"({"anyOf":[)" + branches[a] + "," + branches[b] + "]}");
+      const auto sb = compile(R"({"anyOf":[)" + branches[b] + "," + branches[a] + "]}");
+      for (const std::string& pfx : prefixes) {
+        JsonMachine ma(sa, &tables), mb(sb, &tables);
+        bool oka = true, okb = true;
+        for (unsigned char ch : pfx) {
+          if (oka && !ma.feed(ch)) oka = false;
+          if (okb && !mb.feed(ch)) okb = false;
+        }
+        require(oka == okb, "prefix acceptance differs by anyOf order: " + pfx);
+        if (!oka) continue;
+        TokenMask fa, oa, fb, ob;
+        ma.mask(small, &fa);
+        ma.mask_brute_force(small, &oa);
+        mb.mask(small, &fb);
+        mb.mask_brute_force(small, &ob);
+        require(fa.words == oa.words && fa.allowed == oa.allowed,
+                "mask != oracle for anyOf(" + branches[a] + "," + branches[b] + ") after '" + pfx + "'");
+        require(fb.words == ob.words && fb.allowed == ob.allowed,
+                "mask != oracle for anyOf(" + branches[b] + "," + branches[a] + ") after '" + pfx + "'");
+        require(fa.words == fb.words && fa.allowed == fb.allowed,
+                "mask depends on anyOf order for (" + branches[a] + "," + branches[b] + ") after '" + pfx + "'");
+      }
+    }
+  }
+}
+
+DGPP_TEST(json_grammar_mixedStringEnumAndCompletedNumericEnumParity) {
+  // 1. Mixed string-enum + free-string anyOf frontier inside a string:
+  //    - False acceptance (P1): after `{"x":"red`, single-quote token `x"}`
+  //      produces `{"x":"redx"}`, violating both branches; tail_ok must NOT
+  //      discard leading `x`.
+  //    - False rejection (P2): after `{"x":"r`, token `ed"}` must be allowed;
+  //      after `{"x":"red` with byte-by-byte mask() calls, `"}` must NOT be
+  //      rejected by a stale string-position cache.
+  {
+    const std::vector<std::string> toks = {
+        "{\"x\":", "\"red", "\"r", "x\"}", "ed\"}", "\"}", "x", "e", "d", "\"", "}", ",", " "};
+    const GrammarVocab small(toks, ChatMarkers{}, {}, static_cast<int>(toks.size()));
+    const auto& tables = small.json_tables();
+    const auto schema = compile(
+        R"({"anyOf":[{"type":"object","properties":{"q":{"type":"string","format":"date"}},"required":["q"],"additionalProperties":true},{"type":"object","additionalProperties":{"enum":["red","blue"]}}]})");
+
+    // Case 1a: P1 over-allow (`{"x":"red` + `x"}`)
+    {
+      JsonMachine m(schema, &tables);
+      TokenMask fast, oracle;
+      m.mask(small, &fast);
+      require(fast.allows(0), "prefix {\"x\": allowed");
+      for (unsigned char ch : toks[0]) require(m.feed(ch), "feed {\"x\":");
+      m.mask(small, &fast);
+      require(fast.allows(1), "prefix \"red allowed");
+      for (unsigned char ch : toks[1]) require(m.feed(ch), "feed \"red");
+      m.mask(small, &fast);
+      m.mask_brute_force(small, &oracle);
+      require(!oracle.allows(3), "oracle rejects x\"} after {\"x\":\"red");
+      require(!fast.allows(3), "fast mask must reject x\"} after {\"x\":\"red");
+      require(fast.allows(5), "fast mask allows \"} after {\"x\":\"red");
+      require(fast.words == oracle.words && fast.allowed == oracle.allowed,
+              "mixed string-enum parity at {\"x\":\"red");
+    }
+
+    // Case 1b: P2 over-reject (`{"x":"r` + `ed"}`)
+    {
+      JsonMachine m(schema, &tables);
+      for (unsigned char ch : std::string("{\"x\":\"r")) require(m.feed(ch), "feed {\"x\":\"r");
+      TokenMask fast, oracle;
+      m.mask(small, &fast);
+      m.mask_brute_force(small, &oracle);
+      require(oracle.allows(4) && fast.allows(4), "fast mask allows ed\"} after {\"x\":\"r");
+      require(fast.words == oracle.words && fast.allowed == oracle.allowed,
+              "mixed string-enum parity at {\"x\":\"r");
+    }
+
+    // Case 1c: P2 stale string cache (`{"x":"red` byte-by-byte with mask() at every byte)
+    {
+      JsonMachine m(schema, &tables);
+      for (unsigned char ch : std::string("{\"x\":\"red")) {
+        TokenMask fast, oracle;
+        m.mask(small, &fast);
+        m.mask_brute_force(small, &oracle);
+        require(fast.words == oracle.words && fast.allowed == oracle.allowed,
+                "mixed string-enum byte-step parity");
+        require(m.feed(ch), "feed byte");
+      }
+      TokenMask fast, oracle;
+      m.mask(small, &fast);
+      m.mask_brute_force(small, &oracle);
+      require(oracle.allows(5) && fast.allows(5), "fast mask allows \"} after byte-stepped {\"x\":\"red");
+      require(!fast.allows(3), "fast mask still rejects x\"} after byte-stepped {\"x\":\"red");
+      require(fast.words == oracle.words && fast.allowed == oracle.allowed,
+              "mixed string-enum parity after byte-stepped {\"x\":\"red");
+    }
+  }
+
+  // 2. P2 over-reject after completed numeric/literal enum value:
+  //    delimiter tokens carrying quotes (e.g. `,"`, `,"code":"`) or following
+  //    scalars (e.g. `,10`) must be simulated when a content-constrained target
+  //    is already complete.
+  {
+    const std::vector<std::string> toks = {
+        ",\"", ",\"code\":\"", ",\"code\":\"AB\"}", ",10]", ",true]", ",", "}", "]", " ", "0", "5"};
+    const GrammarVocab small(toks, ChatMarkers{}, {}, static_cast<int>(toks.size()));
+    const auto& tables = small.json_tables();
+    const auto obj_schema = compile(
+        R"({"type":"object","properties":{"code":{"type":"string","pattern":"^[A-Z]{2}$"},"n":{"enum":[5,10]}},"additionalProperties":false})");
+    JsonMachine m(obj_schema, &tables);
+    for (unsigned char ch : std::string("{\"n\":5")) require(m.feed(ch), "feed {\"n\":5");
+    TokenMask fast, oracle;
+    m.mask(small, &fast);
+    m.mask_brute_force(small, &oracle);
+    require(oracle.allows(0) && fast.allows(0), "fast mask allows ,\" after {\"n\":5");
+    require(oracle.allows(1) && fast.allows(1), "fast mask allows ,\"code\":\" after {\"n\":5");
+    require(oracle.allows(2) && fast.allows(2), "fast mask allows ,\"code\":\"AB\"} after {\"n\":5");
+    require(fast.words == oracle.words && fast.allowed == oracle.allowed,
+            "completed numeric enum parity in object");
+
+    const auto arr_schema = compile(
+        R"({"type":"array","items":{"enum":[5,10,true]}})");
+    JsonMachine a(arr_schema, &tables);
+    for (unsigned char ch : std::string("[5")) require(a.feed(ch), "feed [5");
+    a.mask(small, &fast);
+    a.mask_brute_force(small, &oracle);
+    require(oracle.allows(3) && fast.allows(3), "fast mask allows ,10] after [5");
+    require(oracle.allows(4) && fast.allows(4), "fast mask allows ,true] after [5");
+    require(fast.words == oracle.words && fast.allowed == oracle.allowed,
+            "completed numeric enum parity in array");
+  }
+}
+
 }  // namespace
