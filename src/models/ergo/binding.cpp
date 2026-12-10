@@ -164,8 +164,14 @@ void ergo_tp_validate_geometry(const ErgoConfig& cfg, int rank, int world, bool 
       fail(std::string(name) + " / world must be whole 128-blocks (the EXL3 rotations act per block)");
   };
   if (expert_parallel) {
-    if (cfg.num_experts < world || cfg.num_experts % world != 0)
-      fail("num_experts must be a multiple of world in expert-parallel mode");
+    if (tw < world && !(world == 5 && tw == 4))
+      fail("hybrid expert-parallel currently supports only world=5 (4 TP+EP + 1 ep_only)");
+    if (tw == world) {
+      if (cfg.num_experts < world || cfg.num_experts % world != 0)
+        fail("num_experts must be a multiple of world in non-hybrid expert-parallel mode");
+    } else if (cfg.num_experts < world) {
+      fail("num_experts must be at least world in hybrid expert-parallel mode");
+    }
     if (cfg.moe_intermediate_size % kExl3Block != 0)
       fail("moe_intermediate_size must be whole 128-blocks in expert-parallel mode");
   } else {

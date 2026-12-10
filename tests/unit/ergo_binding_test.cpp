@@ -107,6 +107,15 @@ DGPP_TEST(ergo_tp_geometry_at_the_deployment_worlds) {
     }
     require(refused, "TP world " + std::to_string(world) + " is refused");
   }
+  for (const int world : {3, 6, 7}) {
+    bool refused = false;
+    try {
+      dgpp::ergo_tp_validate_geometry(cfg, 0, world, /*expert_parallel=*/true);
+    } catch (const std::invalid_argument&) {
+      refused = true;
+    }
+    require(refused, "EP refuses unvalidated hybrid world " + std::to_string(world));
+  }
   {
     dgpp::ErgoConfig uneven = cfg;
     uneven.num_experts = 9;
@@ -116,7 +125,7 @@ DGPP_TEST(ergo_tp_geometry_at_the_deployment_worlds) {
     } catch (const std::invalid_argument&) {
       refused = true;
     }
-    require(refused, "EP refuses num_experts not divisible by world");
+    require(refused, "EP refuses num_experts not divisible by world on non-hybrid worlds");
   }
 }
 

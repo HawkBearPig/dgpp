@@ -261,6 +261,11 @@ ErgoModel::ErgoModel(const ErgoConfig& cfg, const std::string& checkpoint_dir, i
     h_route_weights_ = pinned_alloc<float>(layers * M * K);
   }
   build_layer_objects();
+  if (geo.expert_parallel && geo.tp_world < geo.world)
+    DGPP_LOG_INFO("ergo rank {}: hybrid EP={} ({} TP+EP + {} ep_only, role={}, experts [{}, {}))",
+                  rank_, geo.world, geo.tp_world, geo.world - geo.tp_world,
+                  geo.ep_only ? "ep_only" : "tp+ep",
+                  geo.expert_begin, geo.expert_begin + geo.expert_count);
   log_memory_ledger(std::format("ergo rank {} with its activations and layer objects", rank_));
   if (draft) {
     DFlash2Host host;

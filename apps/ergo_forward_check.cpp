@@ -738,26 +738,33 @@ int main(int argc, char** argv) {
       std::printf("final hidden digest %016llx\n", static_cast<unsigned long long>(h));
     }
     // This rank's vocabulary slice: the top-k with GLOBAL ids and the logits.
+    // On an ep_only rank (hybrid 4+1 EP=5), V == 0 so skip local top-k/argmax
+    // reporting and continue into any requested collectives (--draft-probe,
+    // --decode-steps).
     const int V = out.lm_vocab_count;
-    std::string argmax_ids = "argmax ids:", argmax_logits = "argmax logits:";
-    for (int t = 0; t < T; ++t) {
-      const float* row = out.logits.data() + static_cast<size_t>(t) * V;
-      std::vector<int> order(static_cast<size_t>(V));
-      for (int i = 0; i < V; ++i) order[static_cast<size_t>(i)] = i;
-      const int k = std::min(topk, V);
-      std::partial_sort(order.begin(), order.begin() + k, order.end(), [&](int a, int b) { return row[a] > row[b]; });
-      if (T <= 64 || t >= T - 8) {
-        std::printf("pos %4d id %7lld ->", t, static_cast<long long>(ids[static_cast<size_t>(t)]));
-        for (int i = 0; i < k; ++i) std::printf(" %d(%.3f)", order[static_cast<size_t>(i)] + out.lm_vocab_begin, row[order[static_cast<size_t>(i)]]);
-        std::printf("\n");
+    if (V > 0) {
+      std::string argmax_ids = "argmax ids:", argmax_logits = "argmax logits:";
+      for (int t = 0; t < T; ++t) {
+        const float* row = out.logits.data() + static_cast<size_t>(t) * V;
+        std::vector<int> order(static_cast<size_t>(V));
+        for (int i = 0; i < V; ++i) order[static_cast<size_t>(i)] = i;
+        const int k = std::min(topk, V);
+        std::partial_sort(order.begin(), order.begin() + k, order.end(), [&](int a, int b) { return row[a] > row[b]; });
+        if (T <= 64 || t >= T - 8) {
+          std::printf("pos %4d id %7lld ->", t, static_cast<long long>(ids[static_cast<size_t>(t)]));
+          for (int i = 0; i < k; ++i) std::printf(" %d(%.3f)", order[static_cast<size_t>(i)] + out.lm_vocab_begin, row[order[static_cast<size_t>(i)]]);
+          std::printf("\n");
+        }
+        char buf[48];
+        std::snprintf(buf, sizeof buf, "%s%d", t ? "," : " ", order[0] + out.lm_vocab_begin);
+        argmax_ids += buf;
+        std::snprintf(buf, sizeof buf, "%s%.4f", t ? "," : " ", row[order[0]]);
+        argmax_logits += buf;
       }
-      char buf[48];
-      std::snprintf(buf, sizeof buf, "%s%d", t ? "," : " ", order[0] + out.lm_vocab_begin);
-      argmax_ids += buf;
-      std::snprintf(buf, sizeof buf, "%s%.4f", t ? "," : " ", row[order[0]]);
-      argmax_logits += buf;
+      std::printf("%s\n%s\n", argmax_ids.c_str(), argmax_logits.c_str());
+    } else {
+      std::printf("rank %d: ep_only (0 vocab rows)\n", rank);
     }
-    std::printf("%s\n%s\n", argmax_ids.c_str(), argmax_logits.c_str());
     std::printf("forward of %d tokens %.1f ms\n", T, ms(t2, t3));
     if (!dump_states.empty()) {
       // int32 header [T, hidden, layers, moe layers, top_k], the ids as
