@@ -1895,7 +1895,7 @@ bool JsonMachine::active_extended_constraint() const {
 bool JsonMachine::bounds_live_here(bool value_start) const {
   for (const Cursor& c : cursors_) {
     if (!value_start) {
-      if (c.bound_node >= 0) return true;
+      if (c.bound_node >= 0 || c.target_node >= 0) return true;
       continue;
     }
     if (!c.stack.empty() && c.stack.back().kind == '[' &&
@@ -1917,6 +1917,7 @@ bool JsonMachine::bounds_live_here(bool value_start) const {
 bool JsonMachine::numeric_token_ok(const std::string& text, bool value_start) const {
   size_t i = 0;
   while (i < text.size() && JsonLexer::is_ws(static_cast<uint8_t>(text[i]))) ++i;
+  const bool has_non_int = text.find_first_of(".eE", i) != std::string::npos;
   if (!value_start) {
     // Inside the number (a leading whitespace would have ended it, and the
     // static table refused such a token already). An enum target, decimal
@@ -1929,6 +1930,7 @@ bool JsonMachine::numeric_token_ok(const std::string& text, bool value_start) co
       }
     }
     for (const Cursor& c : cursors_) {
+      if (c.integer_only && has_non_int) continue;
       if (c.bound_node < 0) return true;
       IntegerPrefix p = c.number;
       for (size_t j = i; j < text.size(); ++j) p.push(static_cast<uint8_t>(text[j]));
@@ -1948,6 +1950,8 @@ bool JsonMachine::numeric_token_ok(const std::string& text, bool value_start) co
       if (leaf == JsonSchemaNode::kAny) return true;
       const JsonSchemaNode& n = schema_->nodes[static_cast<size_t>(leaf)];
       if ((n.types & (JsonSchemaNode::kNumber | JsonSchemaNode::kInteger)) == 0) continue;
+      const bool integer_only = (n.types & JsonSchemaNode::kNumber) == 0;
+      if (integer_only && has_non_int) continue;
       if (n.has_enum) return simulate(text);
       if (n.decimal_bounds.active() || !n.multiple_of.empty()) return simulate(text);
       if (!n.bounds.active()) return true;

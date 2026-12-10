@@ -1263,4 +1263,74 @@ DGPP_TEST(json_grammar_doneMaskRespectsWhitespaceRunLimit) {
   }
 }
 
+DGPP_TEST(json_grammar_numericAnyOfOrderIndependentAndIntegerOnly) {
+  const std::vector<std::string> toks = {
+      "-3.5", "-3", ".5", ".2", "3.5", "1.5", "-2.5", "-0", "0", "1", "2", "4",
+      "1e2", "e+2", "e-2", "-10", "10", "-", " -3.5", " 2", ",", "}", "]", " ",
+      "\"2026-12-09\"", "\"a\"", "{", "["};
+  const GrammarVocab small(toks, ChatMarkers{}, {}, static_cast<int>(toks.size()));
+  const auto& tables = small.json_tables();
+
+  // Direct reproduction: integer branch + multipleOf/bounded number branch must
+  // reject "-3.5" regardless of anyOf branch order.
+  for (const char* schema : {
+           R"({"anyOf":[{"type":"integer","maximum":0},{"type":"number","minimum":0,"multipleOf":2}]})",
+           R"({"anyOf":[{"type":"number","minimum":0,"multipleOf":2},{"type":"integer","maximum":0}]})",
+           R"({"anyOf":[{"type":"integer","maximum":0},{"type":"number","minimum":0}]})",
+           R"({"anyOf":[{"type":"number","minimum":0},{"type":"integer","maximum":0}]})",
+           R"({"anyOf":[{"type":"integer"},{"type":"number","minimum":0,"multipleOf":2}]})",
+           R"({"anyOf":[{"type":"number","minimum":0,"multipleOf":2},{"type":"integer"}]})"}) {
+    JsonMachine m(compile(schema), &tables);
+    TokenMask fast, oracle;
+    m.mask(small, &fast);
+    m.mask_brute_force(small, &oracle);
+    require(!oracle.allows(0), std::string("oracle should reject -3.5 for ") + schema);
+    require(!fast.allows(0), std::string("fast mask wrongly admitted -3.5 for ") + schema);
+    require(fast.words == oracle.words && fast.allowed == oracle.allowed,
+            std::string("root mask mismatch for ") + schema);
+  }
+
+  // Exhaustive pairwise anyOf branch-order and mid-number parity check.
+  const std::vector<std::string> branches = {
+      R"({"type":"integer"})",
+      R"({"type":"integer","maximum":0})",
+      R"({"type":"integer","minimum":-10,"maximum":0})",
+      R"({"type":"integer","minimum":0,"maximum":10})",
+      R"({"type":"integer","multipleOf":2})",
+      R"({"type":"number","minimum":0})",
+      R"({"type":"number","minimum":0,"multipleOf":2})",
+      R"({"type":"number","multipleOf":0.5,"maximum":0})",
+      R"({"type":"number","enum":[1.5,-2.5]})",
+      R"({"type":"string","format":"date"})",
+  };
+  const std::vector<std::string> prefixes = {"", "-", "-3", "0", "1", "2", "-2", "1e"};
+  for (size_t a = 0; a < branches.size(); ++a) {
+    for (size_t b = a + 1; b < branches.size(); ++b) {
+      const auto sa = compile(R"({"anyOf":[)" + branches[a] + "," + branches[b] + "]}");
+      const auto sb = compile(R"({"anyOf":[)" + branches[b] + "," + branches[a] + "]}");
+      for (const std::string& pfx : prefixes) {
+        JsonMachine ma(sa, &tables), mb(sb, &tables);
+        bool oka = true, okb = true;
+        for (unsigned char ch : pfx) {
+          if (oka && !ma.feed(ch)) oka = false;
+          if (okb && !mb.feed(ch)) okb = false;
+        }
+        require(oka == okb, "prefix acceptance differs by anyOf order: " + pfx);
+        if (!oka) continue;
+        TokenMask fa, oa, fb, ob;
+        ma.mask(small, &fa);
+        ma.mask_brute_force(small, &oa);
+        mb.mask(small, &fb);
+        mb.mask_brute_force(small, &ob);
+        require(fa.words == oa.words && fa.allowed == oa.allowed,
+                "mask != oracle for anyOf(" + branches[a] + "," + branches[b] + ") after '" + pfx + "'");
+        require(fb.words == ob.words && fb.allowed == ob.allowed,
+                "mask != oracle for anyOf(" + branches[b] + "," + branches[a] + ") after '" + pfx + "'");
+        require(fa.words == fb.words && fa.allowed == fb.allowed,
+                "mask depends on anyOf order for (" + branches[a] + "," + branches[b] + ") after '" + pfx + "'");
+      }
+    }
+  }
+}
+
 }  // namespace
