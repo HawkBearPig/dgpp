@@ -63,6 +63,15 @@ build-ci/host_penalties_bench
 These host timings are not decode throughput. Use the serving procedure in
 [the benchmark guide](benchmarks.md#reproduce) for model-level measurements.
 
+## Optional JSON mask optimization
+
+Build with `-DDGPP_JSON_FREE_STRING_MASK=ON` to use table masks inside
+unconstrained JSON value strings in mixed-constraint schemas. The option
+defaults to `OFF`; leaving it unspecified keeps the existing algorithm.
+It is a CMake setting, not a deployment JSON field or environment variable.
+Use the same build setting on all ranks. See the
+[CPU replay procedure](json-mask-performance.md) for scope, controls and tests.
+
 ## Transcript comparison diagnostics
 
 `scripts/serve_load.py` and `scripts/timed_load.py` accept
