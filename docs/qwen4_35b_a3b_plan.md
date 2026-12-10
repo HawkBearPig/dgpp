@@ -61,7 +61,7 @@ splits the experts and the 2 kv heads (one per rank) and carries the same
 replicates a kv head across the rank pair (the Flash-Next geometry). The
 templates carry `model_alias: Qwen4-35B-A3B`: that alias is the name
 `/v1/models` advertises and the name every request must send
-([configuration](configuration.md#engine-model_alias)).
+([configuration](configuration.md#deployment-and-endpoint)).
 
 ## 1. The checkpoint
 
