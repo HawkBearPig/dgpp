@@ -837,6 +837,7 @@ void exl3_preload_grouped_bf16_kernels() {
   opt_in_grouped<4, uint16_t, 8>();
   opt_in_grouped<5, uint16_t, 8>();
   opt_in_grouped<6, uint16_t, 8>();
+  opt_in_grouped<8, uint16_t, 8>();
 }
 void launch_exl3_moe_grouped_f32(const uint16_t* xh, size_t xh_stride, const MoeSegment* segs, int n_segs,
                                  int max_rows, const MoeExpertView* views, int which, int bits, float* out,

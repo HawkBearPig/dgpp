@@ -3838,6 +3838,8 @@ int main(int argc, char** argv) {
       DGPP_LOG_INFO("rank {}: every decode row walks its keys alone (engine.decode_attention_runs false)", rank);
     }
     if (expert_parallel) {
+      if (world < 2)
+        throw std::invalid_argument("engine.expert_parallel needs a world of several ranks");
       family->set_expert_parallel(true);
       DGPP_LOG_INFO("rank {}: expert-parallel routed experts enabled (engine.expert_parallel true)", rank);
     }
@@ -4240,8 +4242,8 @@ int main(int argc, char** argv) {
     const bool partitioned_bus = world == 4 && collective_transport == "flag" &&
                                  dgpp::net::configured_lane_devices().size() == 2;
     const int route_graph_nodes =
-        ergo_token_owned_decode && !ergo_activation_gather && ergo_family && decode_graph && graph_batch_min_live > 1 &&
-                max_concurrency > 1 && decode_rows >= 3 && partitioned_bus
+        ergo_token_owned_decode && !ergo_activation_gather && !expert_parallel && ergo_family && decode_graph &&
+                graph_batch_min_live > 1 && max_concurrency > 1 && decode_rows >= 3 && partitioned_bus
             ? ergo_family->cfg.num_moe_layers()
             : 0;
     const int extra_graph_nodes = adapter_graph_nodes + route_graph_nodes + exchange_graph_nodes;

@@ -102,6 +102,17 @@ DGPP_TEST(ergo_tp_geometry_at_the_deployment_worlds) {
     }
     require(refused, "world " + std::to_string(world) + " is refused");
   }
+  {
+    dgpp::ErgoConfig uneven = cfg;
+    uneven.num_experts = 9;
+    bool refused = false;
+    try {
+      dgpp::ergo_tp_validate_geometry(uneven, 0, 4, /*expert_parallel=*/true);
+    } catch (const std::invalid_argument&) {
+      refused = true;
+    }
+    require(refused, "EP refuses num_experts not divisible by world");
+  }
 }
 
 // The landed pack's headers against the table, when its snapshot is cached.
