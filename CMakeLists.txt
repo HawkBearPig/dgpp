@@ -1331,6 +1331,9 @@ set_tests_properties(dory_grammar_repro PROPERTIES SKIP_RETURN_CODE 2)
 add_test(NAME qwen_chat_template_test
   COMMAND chat_template_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/qwen_chat_template_goldens.jsonl)
 set_tests_properties(qwen_chat_template_test PROPERTIES SKIP_RETURN_CODE 2)
+add_test(NAME qwen4_chat_template_test
+  COMMAND chat_template_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/qwen4_chat_template_goldens.jsonl)
+set_tests_properties(qwen4_chat_template_test PROPERTIES SKIP_RETURN_CODE 2)
 add_test(NAME glm4_chat_template_test
   COMMAND chat_template_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/glm4_chat_template_goldens.jsonl)
 set_tests_properties(glm4_chat_template_test PROPERTIES SKIP_RETURN_CODE 2)
@@ -3428,7 +3431,7 @@ if(TARGET dgpp_serve_app)
   set_tests_properties(serve_startup_test PROPERTIES LABELS "host;python" TIMEOUT 180)
 endif()
 set_tests_properties(tokenizer_test qwen_tokenizer_test glm4_tokenizer_test dsv41_tokenizer_test
-  chat_template_test qwen_chat_template_test glm4_chat_template_test dsv41_prompt_test
+  chat_template_test qwen_chat_template_test qwen4_chat_template_test glm4_chat_template_test dsv41_prompt_test
   dsv4_tokenizer_test dsv4_prompt_test glm_dsa_tokenizer_test mimo_tokenizer_test flint_tokenizer_test
   inkling2_tokenizer_test
   glm_dsa_chat_template_test mimo_chat_template_test flint_chat_template_test inkling2_chat_template_test

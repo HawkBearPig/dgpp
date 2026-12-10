@@ -52,7 +52,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from cluster_doctor import cache_root, cached_snapshot
+from cluster_doctor import cache_root, cached_snapshot, checkpoint_text_asset
 from site_env import cache_environment
 
 
@@ -502,6 +502,101 @@ QWEN_CASES = [
     ("no_generation_prompt", {
         "messages": [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Hello!"}],
         "add_generation_prompt": False,
+    }),
+]
+
+
+# The Qwen4-35B-A3B template (the release's tokenizer-compat/ copy): a
+# leading system turn that states the reasoning effort (low, high, xhigh or
+# off) and carries the tools, the conversation's own system and developer
+# turns after it, assistant turns that always open the think block, tool
+# calls in the function / parameter form with dict arguments, tool results
+# as `tool` role turns put in the order of the calls they answer, and a
+# generation prompt that leaves the think block open or closes it at once.
+# The Qwen3.8 cases that render on it, plus its own levels and switches.
+QWEN4_SKIP = {"effort_medium_system"}
+QWEN4_CASES = [c for c in QWEN_CASES if c[0] not in QWEN4_SKIP] + [
+    ("effort_high_explicit", {
+        "messages": [{"role": "user", "content": "Hi"}],
+        "add_generation_prompt": True, "reasoning_effort": "high",
+    }),
+    ("effort_xhigh_with_system", {
+        "messages": [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "Hi"}],
+        "add_generation_prompt": True, "reasoning_effort": "xhigh",
+    }),
+    ("effort_off", {
+        "messages": [{"role": "user", "content": "Hi"}],
+        "add_generation_prompt": True, "reasoning_effort": "off",
+    }),
+    ("thinking_enabled_with_effort_low", {
+        "messages": [{"role": "user", "content": "Hi"}],
+        "add_generation_prompt": True, "enable_thinking": True, "reasoning_effort": "low",
+    }),
+    ("developer_turn_renders_as_system", {
+        "messages": [{"role": "developer", "content": "Answer in one sentence."},
+                     {"role": "user", "content": "What is the capital of Italy?"}],
+        "add_generation_prompt": True,
+    }),
+    ("thinking_off_history_without_reasoning", {
+        "messages": [
+            {"role": "user", "content": "Q1"},
+            {"role": "assistant", "content": "A1"},
+            {"role": "user", "content": "Q2"},
+        ],
+        "add_generation_prompt": True, "enable_thinking": False,
+    }),
+    ("reasoning_field_and_parts", {
+        "messages": [
+            {"role": "user", "content": "Q1"},
+            {"role": "assistant", "content": "A1", "reasoning": "from the reasoning field"},
+            {"role": "user", "content": "Q2"},
+            {"role": "assistant", "content": [{"type": "text", "text": "A2"}],
+             "reasoning_content": [{"type": "text", "text": "part one, "}, "part two"]},
+            {"role": "user", "content": "Q3"},
+        ],
+        "add_generation_prompt": True,
+    }),
+    ("tool_results_put_in_call_order", {
+        "messages": [
+            {"role": "user", "content": "Weather in Paris and Rome?"},
+            {"role": "assistant", "content": "", "reasoning_content": "Two calls.",
+             "tool_calls": [qwen_call("call_a", "get_weather", {"city": "Paris"}),
+                            qwen_call("call_b", "get_weather", {"city": "Rome", "days": 2})]},
+            {"role": "tool", "tool_call_id": "call_b", "content": "Rome: 25C"},
+            {"role": "tool", "tool_call_id": "call_a", "content": "Paris: 21C"},
+        ],
+        "tools": [weather_tool()], "add_generation_prompt": True,
+    }),
+    ("tool_results_with_an_unknown_id_keep_their_order", {
+        "messages": [
+            {"role": "user", "content": "Weather in Paris and Rome?"},
+            {"role": "assistant", "content": "",
+             "tool_calls": [qwen_call("call_a", "get_weather", {"city": "Paris"}),
+                            qwen_call("call_b", "get_weather", {"city": "Rome"})]},
+            {"role": "tool", "tool_call_id": "call_b", "content": "Rome: 25C"},
+            {"role": "tool", "tool_call_id": "call_z", "content": "Paris: 21C"},
+        ],
+        "tools": [weather_tool()], "add_generation_prompt": True,
+    }),
+    ("tools_wrapped_and_bare", {
+        "messages": [{"role": "user", "content": "What's the weather in Paris?"}],
+        "tools": [{"type": "function", "function": weather_tool()}, weather_tool()],
+        "add_generation_prompt": True, "reasoning_effort": "low",
+    }),
+    ("image_and_text_parts", {
+        "messages": [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": "What is in this image?"}]}],
+        "add_generation_prompt": True,
+    }),
+    ("tool_call_then_answer_preserve_thinking_false", {
+        "messages": [
+            {"role": "user", "content": "Weather?"},
+            {"role": "assistant", "content": "", "reasoning_content": "Call the tool.",
+             "tool_calls": [qwen_call("c1", "get_weather", {"city": "Oslo"})]},
+            {"role": "tool", "tool_call_id": "c1", "content": "cold"},
+            {"role": "assistant", "content": "It is cold in Oslo.", "reasoning_content": "Report it."},
+            {"role": "user", "content": "And tomorrow?"},
+        ],
+        "tools": [weather_tool()], "add_generation_prompt": True, "preserve_thinking": False,
     }),
 ]
 
@@ -1021,13 +1116,16 @@ def main():
     ap.add_argument("--out", dest="out_opt", default=None)
     args = ap.parse_args()
     model = args.model
-    is_qwen = "Qwen" in model
+    is_qwen4 = "Qwen4" in model
+    is_qwen = "Qwen" in model and not is_qwen4
     is_glm4 = "GLM-4" in model
     is_mimo = "MiMo" in model
     is_flint = "flint" in model.lower()
     is_inkling = "inkling" in model.lower()
-    cases = INKLING_CASES if is_inkling else FLINT_CASES if is_flint else MIMO_CASES if is_mimo else QWEN_CASES if is_qwen else GLM4_CASES if is_glm4 else CASES
+    cases = (INKLING_CASES if is_inkling else FLINT_CASES if is_flint else MIMO_CASES if is_mimo else
+             QWEN4_CASES if is_qwen4 else QWEN_CASES if is_qwen else GLM4_CASES if is_glm4 else CASES)
     out_path = args.out_opt or args.out or (
+        "tests/data/qwen4_chat_template_goldens.jsonl" if is_qwen4 else
         "tests/data/inkling2_chat_template_goldens.jsonl" if is_inkling else
         "tests/data/flint_chat_template_goldens.jsonl" if is_flint else
         "tests/data/mimo_chat_template_goldens.jsonl" if is_mimo else
@@ -1037,13 +1135,14 @@ def main():
         tpl_path, tok_path = args.template, args.tokenizer_json
     else:
         snap = cached_snapshot(model, cache_root(cache_environment()))
-        tpl_path = str(snap / "chat_template.jinja")
-        tok_path = str(snap / "tokenizer.json")
+        tpl_path = str(checkpoint_text_asset(snap, "chat_template.jinja"))
+        tok_path = str(checkpoint_text_asset(snap, "tokenizer.json"))
     tpl_raw = pathlib.Path(tpl_path).read_bytes()
     tok_raw = pathlib.Path(tok_path).read_bytes()
     template_hash = f"{fnv1a64(tpl_raw):016x}"
     tok_hash = f"{fnv1a64(tok_raw):016x}"
-    if not is_qwen and not is_glm4 and not is_mimo and not is_flint and not is_inkling and tok_hash != "700b4469fc43f23b":
+    if (not is_qwen and not is_qwen4 and not is_glm4 and not is_mimo and not is_flint and not is_inkling
+            and tok_hash != "700b4469fc43f23b"):
         sys.exit(f"unexpected tokenizer revision {tok_hash} — the tokenizer "
                  "goldens are keyed to 700b4469fc43f23b")
 
