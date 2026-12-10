@@ -1333,4 +1333,107 @@ DGPP_TEST(json_grammar_numericAnyOfOrderIndependentAndIntegerOnly) {
   }
 }
 
+DGPP_TEST(json_grammar_mixedStringEnumAndCompletedNumericEnumParity) {
+  // 1. Mixed string-enum + free-string anyOf frontier inside a string:
+  //    - False acceptance (P1): after `{"x":"red`, single-quote token `x"}`
+  //      produces `{"x":"redx"}`, violating both branches; tail_ok must NOT
+  //      discard leading `x`.
+  //    - False rejection (P2): after `{"x":"r`, token `ed"}` must be allowed;
+  //      after `{"x":"red` with byte-by-byte mask() calls, `"}` must NOT be
+  //      rejected by a stale string-position cache.
+  {
+    const std::vector<std::string> toks = {
+        "{\"x\":", "\"red", "\"r", "x\"}", "ed\"}", "\"}", "x", "e", "d", "\"", "}", ",", " "};
+    const GrammarVocab small(toks, ChatMarkers{}, {}, static_cast<int>(toks.size()));
+    const auto& tables = small.json_tables();
+    const auto schema = compile(
+        R"({"anyOf":[{"type":"object","properties":{"q":{"type":"string","format":"date"}},"required":["q"],"additionalProperties":true},{"type":"object","additionalProperties":{"enum":["red","blue"]}}]})");
+
+    // Case 1a: P1 over-allow (`{"x":"red` + `x"}`)
+    {
+      JsonMachine m(schema, &tables);
+      TokenMask fast, oracle;
+      m.mask(small, &fast);
+      require(fast.allows(0), "prefix {\"x\": allowed");
+      for (unsigned char ch : toks[0]) require(m.feed(ch), "feed {\"x\":");
+      m.mask(small, &fast);
+      require(fast.allows(1), "prefix \"red allowed");
+      for (unsigned char ch : toks[1]) require(m.feed(ch), "feed \"red");
+      m.mask(small, &fast);
+      m.mask_brute_force(small, &oracle);
+      require(!oracle.allows(3), "oracle rejects x\"} after {\"x\":\"red");
+      require(!fast.allows(3), "fast mask must reject x\"} after {\"x\":\"red");
+      require(fast.allows(5), "fast mask allows \"} after {\"x\":\"red");
+      require(fast.words == oracle.words && fast.allowed == oracle.allowed,
+              "mixed string-enum parity at {\"x\":\"red");
+    }
+
+    // Case 1b: P2 over-reject (`{"x":"r` + `ed"}`)
+    {
+      JsonMachine m(schema, &tables);
+      for (unsigned char ch : std::string("{\"x\":\"r")) require(m.feed(ch), "feed {\"x\":\"r");
+      TokenMask fast, oracle;
+      m.mask(small, &fast);
+      m.mask_brute_force(small, &oracle);
+      require(oracle.allows(4) && fast.allows(4), "fast mask allows ed\"} after {\"x\":\"r");
+      require(fast.words == oracle.words && fast.allowed == oracle.allowed,
+              "mixed string-enum parity at {\"x\":\"r");
+    }
+
+    // Case 1c: P2 stale string cache (`{"x":"red` byte-by-byte with mask() at every byte)
+    {
+      JsonMachine m(schema, &tables);
+      for (unsigned char ch : std::string("{\"x\":\"red")) {
+        TokenMask fast, oracle;
+        m.mask(small, &fast);
+        m.mask_brute_force(small, &oracle);
+        require(fast.words == oracle.words && fast.allowed == oracle.allowed,
+                "mixed string-enum byte-step parity");
+        require(m.feed(ch), "feed byte");
+      }
+      TokenMask fast, oracle;
+      m.mask(small, &fast);
+      m.mask_brute_force(small, &oracle);
+      require(oracle.allows(5) && fast.allows(5), "fast mask allows \"} after byte-stepped {\"x\":\"red");
+      require(!fast.allows(3), "fast mask still rejects x\"} after byte-stepped {\"x\":\"red");
+      require(fast.words == oracle.words && fast.allowed == oracle.allowed,
+              "mixed string-enum parity after byte-stepped {\"x\":\"red");
+    }
+  }
+
+  // 2. P2 over-reject after completed numeric/literal enum value:
+  //    delimiter tokens carrying quotes (e.g. `,"`, `,"code":"`) or following
+  //    scalars (e.g. `,10`) must be simulated when a content-constrained target
+  //    is already complete.
+  {
+    const std::vector<std::string> toks = {
+        ",\"", ",\"code\":\"", ",\"code\":\"AB\"}", ",10]", ",true]", ",", "}", "]", " ", "0", "5"};
+    const GrammarVocab small(toks, ChatMarkers{}, {}, static_cast<int>(toks.size()));
+    const auto& tables = small.json_tables();
+    const auto obj_schema = compile(
+        R"({"type":"object","properties":{"code":{"type":"string","pattern":"^[A-Z]{2}$"},"n":{"enum":[5,10]}},"additionalProperties":false})");
+    JsonMachine m(obj_schema, &tables);
+    for (unsigned char ch : std::string("{\"n\":5")) require(m.feed(ch), "feed {\"n\":5");
+    TokenMask fast, oracle;
+    m.mask(small, &fast);
+    m.mask_brute_force(small, &oracle);
+    require(oracle.allows(0) && fast.allows(0), "fast mask allows ,\" after {\"n\":5");
+    require(oracle.allows(1) && fast.allows(1), "fast mask allows ,\"code\":\" after {\"n\":5");
+    require(oracle.allows(2) && fast.allows(2), "fast mask allows ,\"code\":\"AB\"} after {\"n\":5");
+    require(fast.words == oracle.words && fast.allowed == oracle.allowed,
+            "completed numeric enum parity in object");
+
+    const auto arr_schema = compile(
+        R"({"type":"array","items":{"enum":[5,10,true]}})");
+    JsonMachine a(arr_schema, &tables);
+    for (unsigned char ch : std::string("[5")) require(a.feed(ch), "feed [5");
+    a.mask(small, &fast);
+    a.mask_brute_force(small, &oracle);
+    require(oracle.allows(3) && fast.allows(3), "fast mask allows ,10] after [5");
+    require(oracle.allows(4) && fast.allows(4), "fast mask allows ,true] after [5");
+    require(fast.words == oracle.words && fast.allowed == oracle.allowed,
+            "completed numeric enum parity in array");
+  }
+}
+
 }  // namespace

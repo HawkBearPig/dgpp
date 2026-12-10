@@ -2062,10 +2062,14 @@ void JsonMachine::mask(const GrammarVocab& vocab, TokenMask* out) const {
         }
       }
     }
-    // A number or literal target already complete: the delimiters decide.
-    if (complete)
-      for (const int32_t id : tables_->structural_ids())
-        if (simulate(vocab.text(id))) set_bit(out->words, id);
+    // A number or literal target already complete: any delimiter, quote-bearing
+    // delimiter, or scalar-tail token decides what may follow.
+    if (complete) {
+      for (const auto* ids : {&tables_->structural_ids(), &tables_->single_quote_ids(),
+                              &tables_->multi_quote_ids(), &tables_->scalar_tail_ids()})
+        for (const int32_t id : *ids)
+          if (!get_bit(out->words, id) && simulate(vocab.text(id))) set_bit(out->words, id);
+    }
     finish();
     return;
   }
@@ -2141,17 +2145,26 @@ void JsonMachine::mask(const GrammarVocab& vocab, TokenMask* out) const {
     return;
   }
 
-  // Inside an open-object key with declared properties, the bytes before '"'
-  // pick which property's value schema follows, so single-quote tokens cannot
-  // share a post-quote tail representative or the string-position cache.
-  bool open_named_key = false;
+  // Inside an open-object key with declared properties, or a mixed string
+  // frontier where some (not all) cursors carry a scalar-enum target, the
+  // bytes before '"' decide which branch survives after closing, so
+  // single-quote tokens cannot share a post-quote tail representative or
+  // reuse the string-position cache.
+  bool content_sensitive_string = false;
   if (st == JsonLexer::State::kInKey) {
     for (const Cursor& c : cursors_) {
       if (c.stack.empty()) continue;
       const Frame& f = c.stack.back();
       if (f.node != JsonSchemaNode::kAny &&
           !schema_->nodes[static_cast<size_t>(f.node)].property_names.empty()) {
-        open_named_key = true;
+        content_sensitive_string = true;
+        break;
+      }
+    }
+  } else if (st == JsonLexer::State::kInString) {
+    for (const Cursor& c : cursors_) {
+      if (c.target_node >= 0) {
+        content_sensitive_string = true;
         break;
       }
     }
@@ -2159,7 +2172,7 @@ void JsonMachine::mask(const GrammarVocab& vocab, TokenMask* out) const {
 
   // Schema mode. Inside a string the answer only changes at the next
   // structural event (or when the frontier shrinks): reuse it.
-  if (in_string && !open_named_key && cache_.epoch == epoch_ && cache_.state == st &&
+  if (in_string && !content_sensitive_string && cache_.epoch == epoch_ && cache_.state == st &&
       cache_.top == lexer_.top()) {
     for (size_t i = 0; i < tables_->single_quote_ids().size(); ++i) {
       const int32_t id = tables_->single_quote_ids()[i];
@@ -2246,7 +2259,7 @@ void JsonMachine::mask(const GrammarVocab& vocab, TokenMask* out) const {
       const JsonTables::Shape& sh = tables_->shape(id);
       bool ok = false;
       if (in_string) {
-        if (open_named_key) {
+        if (content_sensitive_string) {
           ok = simulate(vocab.text(id));
         } else {
           int8_t& t = tail_ok[static_cast<size_t>(sh.tail_group)];
@@ -2282,7 +2295,7 @@ void JsonMachine::mask(const GrammarVocab& vocab, TokenMask* out) const {
       if (!ok) clear_bit(out->words, id);
       multi_answers[i] = ok ? 1 : 0;
     }
-    if (in_string && !open_named_key) {
+    if (in_string && !content_sensitive_string) {
       cache_.epoch = epoch_;
       cache_.state = st;
       cache_.top = lexer_.top();
