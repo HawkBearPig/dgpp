@@ -33,6 +33,21 @@ MoeExpertView routed_view(const MoeWeights& w, size_t i) {
   if (w.packq()) return MoeExpertView::of(w.experts_packed[i]);
   return MoeExpertView::of(w.experts[i]);
 }
+// The same view for the decode tables. A matrix the loader re-encoded onto
+// a 32 x 32 grid (engine.prefill_fp8_experts) also keeps the 128 x 128 grid
+// it came from, with the same values, and the decode GEMV reads that one:
+// a sixteenth of the cells, bitwise the same dots. The prefill table keeps
+// the 32 x 32 grid, which is what the block-scaled tensor-core kernel takes.
+MoeExpertView routed_view_decode(const MoeWeights& w, size_t i) {
+  MoeExpertView v = routed_view(w, i);
+  if (w.experts != nullptr && !w.exl3() && !w.packq() && !w.fp4_of(static_cast<int>(i % 3)) &&
+      w.experts[i].scales_compact != nullptr) {
+    v.scales = w.experts[i].scales_compact;
+    v.scale_shift_rows = 7;
+    v.scale_shift_cols = 7;
+  }
+  return v;
+}
 // The routed inter slice: expert 0's gate rows in whichever table holds it
 // — under EXL3 the widest expert's (the slices alternate by parity:
 // exl3_expert_block_split), the buffers' width.
@@ -395,7 +410,7 @@ void MoeLayer::prepare_graph_table(int table_slot, cudaStream_t stream) {
   const size_t off = static_cast<size_t>(table_slot) * stride;
   MoeExpertView* src = h_expert_views_graph_ + off;
   for (size_t i = 0; i < E3; ++i)
-    src[i] = routed_view(w_, i);
+    src[i] = routed_view_decode(w_, i);
   // The shared triple is entry E of the table in the view-table forms
   // (NVFP4, packed-int and EXL3): the same branches as upload_expert_views,
   // the eager table — the decode graph read a stale shared view on an
@@ -730,6 +745,9 @@ void MoeLayer::accumulate_grouped(uint16_t* out_bf16, float* out_f32, int shared
 
 void MoeLayer::upload_expert_views(MoeExpertView* d_dst, bool with_shared,
                                       cudaStream_t stream) {
+  // The eager decode table reads the decode view, the prefill table the
+  // plain one (routed_view_decode).
+  const bool decode_table = d_dst == d_expert_views_;
   const int E = cfg_.n_experts;
   const int slot = view_ring_next_;
   view_ring_next_ = (view_ring_next_ + 1) % kViewRing;
@@ -740,7 +758,7 @@ void MoeLayer::upload_expert_views(MoeExpertView* d_dst, bool with_shared,
     DGPP_CUDA_OK(cudaEventSynchronize(view_ring_event_[slot]));
   MoeExpertView* h = h_view_ring_ + static_cast<size_t>(slot) * view_table_entries_;
   for (size_t i = 0; i < static_cast<size_t>(E) * 3; ++i)
-    h[i] = routed_view(w_, i);
+    h[i] = decode_table ? routed_view_decode(w_, i) : routed_view(w_, i);
   size_t n = static_cast<size_t>(E) * 3;
   if (with_shared) {
     for (int w = 0; w < 3; ++w)

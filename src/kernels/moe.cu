@@ -426,12 +426,6 @@ __device__ __forceinline__ SlotMatrix resolve_slot_matrix(
   if (j < top_k) {
     const int e = ids[static_cast<size_t>(t) * top_k + j];
     const MoeExpertView& v = views[static_cast<size_t>(e) * 3 + which];
-    // A re-encoded (32 x 32) expert also carries the 128 x 128 grid it was
-    // built from (engine.prefill_fp8_experts): the GEMV reads that one. It
-    // holds the same values in a quarter of the cells per axis, so every dot
-    // is bitwise the 32 x 32 read's.
-    if (v.scales_compact != nullptr)
-      return SlotMatrix{v.payload, v.scales_compact, n_routed, k_routed, 7, 7};
     return SlotMatrix{v.payload, v.scales, n_routed, k_routed, v.scale_shift_rows,
                       v.scale_shift_cols};
   }
