@@ -477,6 +477,12 @@ class SchedulerEngine {
     // stuck read or write come back when the worker does — so the requests
     // waiting on a restore admit cold instead of never (0: never).
     int op_timeout_s = 0;
+    // Logical slab geometry for zero-plane ranks (e.g., ep_only rank in 4+1 EP=5):
+    // when a rank holds no local KV planes, page_bytes and blob_pages floor to these
+    // world-wide sizes so DiskCache page allocation, eviction, and persisted index
+    // headers stay identical across every rank.
+    size_t logical_block_bytes = 0;
+    size_t logical_blob_bytes = 0;
     // A test hook on every page read (write=false) or write: 0 proceeds,
     // a positive value sleeps that many milliseconds first, a negative one
     // fails the I/O.

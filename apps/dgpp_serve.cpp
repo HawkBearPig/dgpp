@@ -4337,6 +4337,8 @@ int main(int argc, char** argv) {
       en.require_existing = !nvme_cache_reuse_binding.empty();
       en.allow_buffered = nvme_cache_allow_buffered;
       en.op_timeout_s = static_cast<int>(nvme_cache_op_timeout_s);
+      en.logical_block_bytes = family->cache_block_bytes(world, mtp && graph_world);
+      en.logical_blob_bytes = snapshot_bytes;
       eng->disk_enable(en);
       const dgpp::sched::SchedulerEngine::DiskInfo info = eng->disk_info();
       // The pre-flight sized the slab from the family's static estimate of a

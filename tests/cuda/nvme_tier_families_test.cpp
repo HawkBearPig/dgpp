@@ -19,8 +19,11 @@
 #include <cuda_runtime.h>
 
 #include "common/cuda_check.hpp"
+#include "engine/boundary_reducer.hpp"
 #include "engine/nvme_tier.hpp"
 #include "engine/prefix_arena.hpp"
+#include "sched/disk_cache.hpp"
+#include "serve/nvme_cache_check.hpp"
 #include "dory_fixture.hpp"
 #include "ergo_fixture.hpp"
 #include "flint_fixture.hpp"
@@ -160,6 +163,194 @@ void check_tier(Model& m, int vocab, const std::string& family, const std::strin
   std::printf("[ OK ] %s: NVMe tier spill/restore bitwise, attach and step bitwise\n", family.c_str());
 }
 
+struct NoopReducer final : dgpp::BoundaryReducer {
+  void reduce(uint16_t*, int, int) override {}
+};
+
+// Hybrid 4+1 EP=5 (world=5): rank 0 holds TP=4 KV planes and sliding-window
+// snapshots while rank 4 (ep_only) holds zero KV planes and a 16-byte stamp.
+// Both ranks must expose identical DiskCache geometry, complete spills and
+// restores in lockstep (with rank 4 moving zero block/blob bytes), and agree
+// on the persisted candidate_digest() across restarts.
+void check_ergo_ep5_zero_plane_tier(const std::string& ckpt_dir, const std::string& slab_dir) {
+  const bool prev_ep = dgpp::ErgoModel::expert_parallel();
+  dgpp::ErgoModel::set_expert_parallel(true);
+  try {
+    const dgpp::ErgoConfig cfg = dgpp::ErgoConfig::from_checkpoint_dir(ckpt_dir);
+    NoopReducer noop;
+    constexpr int kWorld = 5;
+    dgpp::ErgoModel m0(cfg, ckpt_dir, /*max_tokens=*/128, /*max_cache_tokens=*/512, dgpp::ErgoResidency::Resident,
+                       &noop, /*tp_rank=*/0, kWorld, /*max_requests=*/2, /*mtp=*/false);
+    dgpp::ErgoModel m4(cfg, ckpt_dir, /*max_tokens=*/128, /*max_cache_tokens=*/512, dgpp::ErgoResidency::Resident,
+                       &noop, /*tp_rank=*/4, kWorld, /*max_requests=*/2, /*mtp=*/false);
+    require(!m0.cache_planes().empty(), "Ergo 4+1 rank 0: expected non-empty KV planes");
+    require(m4.cache_planes().empty(), "Ergo 4+1 rank 4 (ep_only): expected zero KV planes");
+
+    const size_t logical_block_bytes = dgpp::ErgoModel::kv_block_bytes_static(cfg, 0, kWorld, "", dgpp::LatentFormat::kBf16);
+    const size_t logical_blob_bytes = dgpp::ErgoModel::session_snapshot_bytes(cfg, kWorld, false);
+    require(logical_block_bytes == dgpp::cache_block_bytes(m0.cache_planes()),
+            "Ergo 4+1: static block bytes match rank 0 planes");
+
+    const int64_t bt = m0.kv_block_tokens();
+    const int64_t cut = bt + 4;
+    const std::vector<int64_t> A = tokens(cfg.vocab_size, static_cast<int>(bt + 12), 0xA5A5A5A55A5A5A5Aull);
+    const std::vector<int64_t> bounds{cut};
+
+    dgpp::PrefixArena<dgpp::ErgoModel> arena0(&m0, /*slots=*/2);
+    dgpp::PrefixArena<dgpp::ErgoModel> arena4(&m4, /*slots=*/2);
+    auto snap0 = arena0.request(0, cut);
+    auto snap4 = arena4.request(0, cut);
+    (void)m0.session_prefill(0, A, bounds, &snap0);
+    (void)m4.session_prefill(0, A, bounds, &snap4);
+    arena0.commit(0, snap0);
+    arena4.commit(0, snap4);
+    m0.session_close(0);
+    m4.session_close(0);
+    require(m0.kv_blocks_in_use() == m4.kv_blocks_in_use(), "Ergo 4+1: lockstep pool blocks after snapshot");
+
+    fs::remove_all(slab_dir);
+    fs::create_directories(slab_dir);
+    const std::string binding = "0123456789abcdef";
+    const double cap_gib = 0.25;  // 256 MiB
+    const size_t chunk_bytes = size_t{4} << 20;
+    const auto plan0 = dgpp::serve::plan_nvme_cache(slab_dir, cap_gib, /*rank=*/0, logical_block_bytes,
+                                                    logical_blob_bytes, bt, 512, /*create_directory=*/true,
+                                                    /*reserve_bytes=*/0, binding, chunk_bytes, "",
+                                                    /*allow_buffered=*/true);
+    const auto plan4 = dgpp::serve::plan_nvme_cache(slab_dir, cap_gib, /*rank=*/4, logical_block_bytes,
+                                                    logical_blob_bytes, bt, 512, /*create_directory=*/true,
+                                                    /*reserve_bytes=*/0, binding, chunk_bytes, "",
+                                                    /*allow_buffered=*/true);
+    require(plan0.error.empty() && plan4.error.empty(), "Ergo 4+1: preflight plans succeeded");
+    require(plan0.page_bytes == plan4.page_bytes && plan0.pages == plan4.pages && plan0.blob_pages == plan4.blob_pages,
+            "Ergo 4+1: preflight plans match across rank 0 and rank 4");
+
+    const auto make_cfg = [&](int rank, const dgpp::serve::NvmeCachePlan& p) {
+      dgpp::sched::SchedulerEngine::DiskEnable en;
+      en.slab_path = p.slab;
+      en.capacity_bytes = p.capacity_bytes;
+      en.chunk_bytes = chunk_bytes;
+      en.rank = rank;
+      en.persist = true;
+      en.binding = binding;
+      en.allow_buffered = true;
+      en.logical_block_bytes = logical_block_bytes;
+      en.logical_blob_bytes = logical_blob_bytes;
+      return en;
+    };
+    const auto en0 = make_cfg(0, plan0);
+    const auto en4 = make_cfg(4, plan4);
+
+    const auto wait_op = [](dgpp::NvmeTier<dgpp::ErgoModel>& t, uint64_t op, const char* who) {
+      for (int i = 0; i < 4000; ++i) {
+        t.pump();
+        for (const auto& c : t.poll())
+          if (c.op == op) return c.ok;
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      }
+      throw std::runtime_error(std::string(who) + ": op never completed");
+    };
+
+    {
+      dgpp::NvmeTier<dgpp::ErgoModel> tier0(&m0, &arena0, en0);
+      dgpp::NvmeTier<dgpp::ErgoModel> tier4(&m4, &arena4, en4);
+      const auto info0 = tier0.info();
+      const auto info4 = tier4.info();
+      require(info0.page_bytes == plan0.page_bytes && info0.pages == plan0.pages, "Ergo 4+1 rank 0: info matches plan");
+      require(info4.page_bytes == plan4.page_bytes && info4.pages == plan4.pages && info4.blob_pages == info0.blob_pages,
+              "Ergo 4+1 rank 4: DiskCache geometry matches rank 0");
+
+      dgpp::sched::SchedulerEngine::DiskSpill spill;
+      spill.op = 1;
+      spill.slot = 0;
+      spill.blob_page = 0;
+      spill.ids.assign(A.begin(), A.begin() + cut);
+      spill.ids_page = info0.blob_pages;
+      spill.ids_pages = 1;
+      spill.pages = {info0.blob_pages + 1};
+      spill.partial_page = info0.blob_pages + 2;
+      tier0.spill_begin(spill);
+      tier4.spill_begin(spill);
+      require(wait_op(tier0, 1, "Ergo 4+1 rank 0 spill"), "Ergo 4+1 rank 0: spill ok");
+      require(wait_op(tier4, 1, "Ergo 4+1 rank 4 spill"), "Ergo 4+1 rank 4: spill ok");
+      require(tier4.stats().bytes_written == static_cast<int64_t>(info4.page_bytes),
+              "Ergo 4+1 rank 4: zero-plane spill writes only its ids page");
+      require(tier0.stats().bytes_written > tier4.stats().bytes_written,
+              "Ergo 4+1 rank 0: KV rank writes blocks + blob + ids");
+
+      // Persist an identical DiskCache index on both ranks with each rank's
+      // own CRC digest.
+      dgpp::sched::DiskCache::Header hdr;
+      hdr.pages = static_cast<uint64_t>(info0.pages);
+      hdr.page_bytes = info0.page_bytes;
+      hdr.blob_pages = static_cast<uint64_t>(info0.blob_pages);
+      hdr.block_tokens = static_cast<uint64_t>(bt);
+      dgpp::sched::DiskCache::Record rec;
+      rec.position = cut;
+      rec.mtp_position = arena0.meta(0).mtp_position;
+      rec.blob_page = spill.blob_page;
+      rec.block_pages = spill.pages;
+      rec.partial_page = spill.partial_page;
+      rec.ids_pages = static_cast<uint32_t>(spill.ids_pages);
+      const std::vector<int64_t> rec_pages = dgpp::sched::DiskCache::record_pages(rec, info0.blob_pages);
+      const std::vector<uint8_t> idx_bytes = dgpp::sched::DiskCache::write(hdr, {rec});
+      tier0.persist_index(idx_bytes, {tier0.pages_digest(rec_pages, static_cast<uint64_t>(cut))});
+      tier4.persist_index(idx_bytes, {tier4.pages_digest(rec_pages, static_cast<uint64_t>(cut))});
+
+      // Restore on both ranks and verify lockstep pool blocks + bitwise stamp.
+      dgpp::sched::SchedulerEngine::DiskRestore rs;
+      rs.op = 2;
+      rs.slot = 1;
+      rs.position = cut;
+      rs.mtp_position = arena0.meta(0).mtp_position;
+      rs.blob_page = spill.blob_page;
+      rs.pages = spill.pages;
+      rs.partial_page = spill.partial_page;
+      (void)tier0.restore_begin(rs);
+      (void)tier4.restore_begin(rs);
+      require(m0.kv_blocks_in_use() == m4.kv_blocks_in_use(), "Ergo 4+1: lockstep blocks after restore_begin");
+      require(wait_op(tier0, 2, "Ergo 4+1 rank 0 restore"), "Ergo 4+1 rank 0: restore ok");
+      require(wait_op(tier4, 2, "Ergo 4+1 rank 4 restore"), "Ergo 4+1 rank 4: restore ok");
+      require(tier4.stats().bytes_read == 0, "Ergo 4+1 rank 4: zero-plane restore reads 0 disk bytes");
+
+      DGPP_CUDA_OK(cudaStreamSynchronize(m4.stream()));
+      std::vector<uint8_t> s0(arena4.bytes()), s1(arena4.bytes());
+      DGPP_CUDA_OK(cudaMemcpy(s0.data(), arena4.slot_data(0), s0.size(), cudaMemcpyDeviceToHost));
+      DGPP_CUDA_OK(cudaMemcpy(s1.data(), arena4.slot_data(1), s1.size(), cudaMemcpyDeviceToHost));
+      require(s0 == s1, "Ergo 4+1 rank 4: restored stamp matches spilled stamp");
+
+      arena0.release(1);
+      arena0.release(0);
+      arena4.release(1);
+      arena4.release(0);
+    }
+
+    // Reopen both tiers under the same binding: restart adoption must agree.
+    require(dgpp::serve::check_nvme_cache_reuse(plan0, binding, 0, bt).empty(),
+            "Ergo 4+1 rank 0: check_nvme_cache_reuse passed");
+    require(dgpp::serve::check_nvme_cache_reuse(plan4, binding, 4, bt).empty(),
+            "Ergo 4+1 rank 4: check_nvme_cache_reuse passed");
+    {
+      dgpp::NvmeTier<dgpp::ErgoModel> reopen0(&m0, &arena0, en0);
+      dgpp::NvmeTier<dgpp::ErgoModel> reopen4(&m4, &arena4, en4);
+      require(reopen0.candidate_digest() != "0", "Ergo 4+1 rank 0: persisted index reloaded");
+      require(reopen0.candidate_digest() == reopen4.candidate_digest(),
+              "Ergo 4+1: rank 0 and ep_only rank 4 agree on persisted candidate_digest");
+      std::vector<uint8_t> raw0(reopen0.page_bytes()), raw4(reopen4.page_bytes());
+      require(reopen0.read_pages(reopen0.blob_pages(), 1, raw0.data()), "Ergo 4+1 rank 0: read_pages ids");
+      require(reopen4.read_pages(reopen4.blob_pages(), 1, raw4.data()), "Ergo 4+1 rank 4: read_pages ids");
+      require(std::memcmp(raw0.data(), A.data(), static_cast<size_t>(cut) * sizeof(int64_t)) == 0 &&
+                  std::memcmp(raw4.data(), A.data(), static_cast<size_t>(cut) * sizeof(int64_t)) == 0,
+              "Ergo 4+1: recovered token ids match on both rank 0 and rank 4");
+    }
+    std::printf("[ OK ] Ergo 4+1 EP=5: NVMe tier zero-plane rank 4 spill/restore/persist matches rank 0\n");
+  } catch (...) {
+    dgpp::ErgoModel::set_expert_parallel(prev_ep);
+    throw;
+  }
+  dgpp::ErgoModel::set_expert_parallel(prev_ep);
+}
+
 }  // namespace
 
 int main() {
@@ -208,6 +399,7 @@ int main() {
       dgpp::ErgoModel m(cfg, dir, /*max_tokens=*/128, /*max_cache_tokens=*/512, dgpp::ErgoResidency::Resident, nullptr,
                         0, 1, /*max_requests=*/2, /*mtp=*/false);
       check_tier(m, cfg.vocab_size, "Ergo", base + "/ergo-slab");
+      check_ergo_ep5_zero_plane_tier(dir, base + "/ergo-ep5-slab");
     }
     {
       // A snapshot carries the convolution rings' last three positions.
