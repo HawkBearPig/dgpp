@@ -396,6 +396,34 @@ struct RankOutcome {
   Blocks blocks;
 };
 
+struct CountingReducer final : dgpp::BoundaryReducer {
+  BusBoundaryReducer inner;
+  int conf_elems = 0;
+  int conf_broadcasts = 0;
+  CountingReducer(CollectiveBus& bus, int timeout_ms, int conf_elems_in)
+      : inner(bus, timeout_ms), conf_elems(conf_elems_in) {}
+  uint16_t* stage(int rows, int hidden) override { return inner.stage(rows, hidden); }
+  void reduce(uint16_t* partial, int rows, int hidden) override {
+    if (rows == 1 && hidden == conf_elems) ++conf_broadcasts;
+    inner.reduce(partial, rows, hidden);
+  }
+  bool can_partition_tokens(int extra_graph_nodes) const override {
+    return inner.can_partition_tokens(extra_graph_nodes);
+  }
+  bool token_partition(uint16_t* p, int r, int h, bool scatter) override {
+    return inner.token_partition(p, r, h, scatter);
+  }
+  bool gather_dealt(int units, size_t unit_elems) const override {
+    return inner.gather_dealt(units, unit_elems);
+  }
+  int gather_owner(int unit, int units, size_t unit_elems, int world) const override {
+    return inner.gather_owner(unit, units, unit_elems, world);
+  }
+  bool all_gather(uint16_t* buf, int units, size_t unit_elems) override {
+    return inner.all_gather(buf, units, unit_elems);
+  }
+};
+
 void rank_work(int r, const ErgoConfig& cfg, const std::string& dir, const std::string& draft, CollectiveBus* bus,
                ConstructBarrier* barrier, RankOutcome* out) {
   bool arrived = false;
@@ -406,7 +434,7 @@ void rank_work(int r, const ErgoConfig& cfg, const std::string& dir, const std::
   };
   uint16_t* scratch = nullptr;
   try {
-    BusBoundaryReducer reducer(*bus, wait_timeout_ms());
+    CountingReducer reducer(*bus, wait_timeout_ms(), /*conf_elems=*/7 * 6);
     ErgoModel m(cfg, dir, kMaxTokens, kCache, ErgoResidency::Resident, &reducer, r, kWorld, 1, false, 0, false, draft);
     DGPP_CUDA_OK(cudaHostAlloc(reinterpret_cast<void**>(&scratch), sizeof(uint16_t) * dgpp::kPickScratchElems(kWorld),
                                cudaHostAllocDefault));
@@ -414,6 +442,8 @@ void rank_work(int r, const ErgoConfig& cfg, const std::string& dir, const std::
     EagerEngineAdapter<ErgoModel> eng(&m, 1,
                                       dgpp::make_fabric_pick(bus, r, kWorld, scratch, cfg.vocab_size, wait_timeout_ms()));
     out->blocks = blocks_of(m, eng);
+    require(reducer.conf_broadcasts == 0,
+            "ordinary TP world=2 should not issue hybrid confidence broadcasts");
     cudaFreeHost(scratch);
   } catch (const std::exception& e) {
     if (scratch) cudaFreeHost(scratch);
@@ -633,7 +663,7 @@ DGPP_TEST(ergo_draft_ep_loopback_world_5_4plus1) {
         };
         uint16_t* scratch = nullptr;
         try {
-          BusBoundaryReducer reducer(*buses[static_cast<size_t>(r)], wait_timeout_ms());
+          CountingReducer reducer(*buses[static_cast<size_t>(r)], wait_timeout_ms(), /*conf_elems=*/7 * 6);
           ErgoModel m(cfg, dir, kMaxTokens, kCache, ErgoResidency::Resident, &reducer, r, kEpWorld, 1, false, 0, false,
                       draft);
           DGPP_CUDA_OK(cudaHostAlloc(reinterpret_cast<void**>(&scratch),
@@ -644,6 +674,8 @@ DGPP_TEST(ergo_draft_ep_loopback_world_5_4plus1) {
               dgpp::make_fabric_pick(buses[static_cast<size_t>(r)].get(), r, kEpWorld, scratch, cfg.vocab_size,
                                      wait_timeout_ms()));
           outs[static_cast<size_t>(r)].blocks = blocks_of(m, eng);
+          require(reducer.conf_broadcasts == static_cast<int>(outs[static_cast<size_t>(r)].blocks.size()),
+                  "EP=5 hybrid world should issue one confidence broadcast per proposal pass");
           confs[static_cast<size_t>(r)].resize(outs[static_cast<size_t>(r)].blocks.back().size());
           DGPP_CUDA_OK(cudaMemcpy(confs[static_cast<size_t>(r)].data(), m.dflash2_confidence(),
                                   confs[static_cast<size_t>(r)].size() * sizeof(float), cudaMemcpyDeviceToHost));

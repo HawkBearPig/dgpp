@@ -47,6 +47,8 @@ void validate_host(const DFlash2Config& cfg, const DFlash2Host& h) {
   cfg.validate_against(
       DFlash2TargetShape{h.hidden, h.target_vocab, h.num_target_layers,
                          h.position_limit > 0 ? h.position_limit : int64_t{h.max_context}});
+  if (h.tp_world < 0 || h.tp_world > h.world)
+    throw std::invalid_argument("DFlash2: tp_world must be in [0, world]");
   const int tw = h.tp_world > 0 ? h.tp_world : h.world;
   if (!cfg.tp_divisible(tw))
     throw std::invalid_argument(
@@ -92,13 +94,14 @@ void DFlash2Drafter::init(const DFlash2Host& h, const DFlash2Config& cfg, DFlash
   cfg_ = cfg;
   validate_host(cfg_, h);
   h_ = h;
+  const int tw = h.tp_world > 0 ? h.tp_world : h.world;
+  h_.tp_world = tw;
   // The selector's confidence is its own logit until a host calibrates it.
   // Inkling 2's bundled draft starts from its measured fit.
   if (cfg_.backbone != DFlash2Config::Backbone::Inkling2) conf_fit_ = Ink2DraftConfidenceFit{0.0f, 1.0f};
   tap_.assign(h.num_target_layers + 1, -1);
   for (size_t t = 0; t < cfg_.target_layer_ids.size(); ++t)
     tap_[cfg_.target_layer_ids[t]] = static_cast<int>(t);
-  const int tw = h.tp_world > 0 ? h.tp_world : h.world;
   w_ = std::move(weights);
   if (h.zero_contributor) {
     df_nh_ = df_kvh_ = df_qw_ = df_kvr_ = df_i_ = 0;
@@ -1126,11 +1129,11 @@ void DFlash2Drafter::markov_select(int slots, const int* reqs, bool capture) {
                                   cfg_.vocab_size, h_.stream);
     }
   }
-  // Hybrid worlds (tp_world < world, e.g. 4+1 EP=5): zero-contributor ep_only
+  // Hybrid worlds (0 < tp_world < world, e.g. 4+1 EP=5): zero-contributor ep_only
   // ranks skip the confidence head, so broadcast rank 0's confidence floats
   // bit-exactly across the bus so mtp_schedule picks identical verify depths
   // and CUDA graph variants on every rank.
-  if (reqs != nullptr && h_.tp_world < h_.world) {
+  if (reqs != nullptr && h_.tp_world > 0 && h_.tp_world < h_.world) {
     if (BoundaryReducer* boundary = h_.boundary ? h_.boundary() : nullptr) {
       const int n_elems = slots * D * 6;
       uint16_t* staged = boundary->stage(1, n_elems);

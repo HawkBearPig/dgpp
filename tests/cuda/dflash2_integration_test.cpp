@@ -777,6 +777,72 @@ DGPP_TEST(minimax_dspark_eager_transcripts_match_plain) {
   };
   require(transcript(true) == transcript(false), "DSpark changes the greedy transcript");
 }
+DGPP_TEST(minimax_dspark_ordinary_tp_skips_hybrid_confidence_broadcast) {
+  // MiniMax leaves DFlash2Host::tp_world at its default (0 => full world).
+  // Verify that ordinary multi-rank TP does not inject the hybrid 4+1
+  // confidence broadcast collective (rows=1, hidden=slots*D*6).
+  struct CountingReducer final : dgpp::BoundaryReducer {
+    dgpp::BusBoundaryReducer inner;
+    int conf_elems = 0;
+    int conf_broadcasts = 0;
+    CountingReducer(dgpp::net::CollectiveBus& bus, int ce) : inner(bus), conf_elems(ce) {}
+    uint16_t* stage(int rows, int hidden) override { return inner.stage(rows, hidden); }
+    void reduce(uint16_t* partial, int rows, int hidden) override {
+      if (rows == 1 && hidden == conf_elems) ++conf_broadcasts;
+      inner.reduce(partial, rows, hidden);
+    }
+  };
+  constexpr int kWorld = 2;
+  constexpr uint16_t kPort = 29992;
+  std::vector<std::unique_ptr<dgpp::net::CollectiveBus>> buses;
+  for (int r = 0; r < kWorld; ++r) {
+    dgpp::net::BusOptions o;
+    o.world_size = kWorld;
+    o.my_rank = r;
+    o.rendezvous_port = kPort;
+    o.rendezvous_host = r ? "127.0.0.1" : "";
+    o.rendezvous_timeout_ms = 20000;
+    o.lat_slots = o.bulk_slots = 8;
+    o.lat_slot_bytes = o.bulk_slot_bytes = 262144;
+    o.qp_depth = 1024;
+    o.completion_timeout_ms = 10000;
+    o.consumer_deadline_s = 60;
+    o.launch_consumers = false;
+    buses.push_back(std::make_unique<dgpp::net::CollectiveBus>(o));
+  }
+  std::vector<std::string> errors(kWorld);
+  std::vector<std::thread> workers;
+  for (int r = 0; r < kWorld; ++r)
+    workers.emplace_back([&, r] { (void)buses[r]->start(&errors[r]); });
+  for (auto& w : workers) w.join();
+  for (const auto& e : errors) require(e.empty(), "start bus: " + e);
+  workers.clear();
+
+  std::barrier ready(kWorld);
+  std::vector<int> broadcasts(kWorld, -1);
+  auto make = minimax_factory();
+  for (int r = 0; r < kWorld; ++r) {
+    workers.emplace_back([&, r] {
+      try {
+        CountingReducer reducer(*buses[r], /*slots=1, D=7 -> 42*/ 7 * 6);
+        auto m = make(&reducer, r, kWorld);
+        ready.arrive_and_wait();
+        (void)m->session_prefill(0, prompt(33, 3));
+        std::vector<int32_t> proposals;
+        require(m->dflash2_draft(0, 7, &proposals) && proposals.size() == 7,
+                "MiniMax TP world=2 DSpark draft failed");
+        broadcasts[r] = reducer.conf_broadcasts;
+        m->session_close(0);
+      } catch (const std::exception& e) {
+        errors[r] = e.what();
+      }
+    });
+  }
+  for (auto& w : workers) w.join();
+  for (const auto& e : errors) require(e.empty(), e);
+  for (int r = 0; r < kWorld; ++r)
+    require(broadcasts[r] == 0, "ordinary TP MiniMax DSpark emitted hybrid confidence broadcast");
+}
 
 DGPP_TEST(inkling2_draft_prefix_snapshot) { check_prefix<dgpp::Inkling2Model>(inkling_factory()); }
 DGPP_TEST(inkling2_draft_prefix_tier) { check_prefix_tier<dgpp::Inkling2Model>(inkling_factory(), "inkling2"); }
