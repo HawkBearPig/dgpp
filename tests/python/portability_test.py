@@ -161,26 +161,43 @@ class PortabilityTest(unittest.TestCase):
         self.assertEqual(environments({"left": {"DGPP_ROCE_PEER_DEVICES": "right=nic0@0005"}})[1]["DGPP_ROCE_PEER_DEVICES"],
                          "2=nic0@5")
 
+    @staticmethod
+    def cable_port(device, address, routes):
+        """A cabled port as a node's inventory reports it: one address, and the host routes through it."""
+        return {"device": device, "port": "1", "active": True, "usable": True, "gids": [
+            {"index": 3, "address": address, "interface": "eth_" + device, "mtu": 9000,
+             "ips": [address + "/24"], "host_routes": routes}]}
+
     def chain_inventories(self):
         """Four nodes cabled a - b - c - d, as their own inventories report them:
         one subnet, and a host route through the port that leads to each peer."""
-        def row(device, address, routes):
-            return {"device": device, "port": "1", "active": True, "usable": True, "gids": [
-                {"index": 3, "address": address, "interface": "eth_" + device, "mtu": 9000,
-                 "ips": [address + "/24"], "host_routes": routes}]}
+        row = self.cable_port
         a1, b0, b1, c0, c1, d0 = ("198.51.100." + last for last in ("11", "20", "21", "30", "31", "40"))
         return {"a": [row("nic1", a1, [b0, c0, d0])],
                 "b": [row("nic0", b0, [a1]), row("nic1", b1, [c0, d0])],
                 "c": [row("nic0", c0, [a1, b1]), row("nic1", c1, [d0])],
                 "d": [row("nic0", d0, [a1, b1, c1])]}
 
+    def ring_inventories(self):
+        """The same four with a fourth cable from d back to a. Every node reaches its two
+        neighbours directly, a and c reach each other through b, and b and d through c."""
+        row = self.cable_port
+        a0, a1, b0, b1, c0, c1, d0, d1 = ("198.51.100." + last
+                                          for last in ("10", "11", "20", "21", "30", "31", "40", "41"))
+        return {"a": [row("nic0", a0, [d1]), row("nic1", a1, [b0, c0])],
+                "b": [row("nic0", b0, [a1]), row("nic1", b1, [c0, d0])],
+                "c": [row("nic0", c0, [a1, b1]), row("nic1", c1, [d0])],
+                "d": [row("nic0", d0, [b1, c1]), row("nic1", d1, [a0])]}
+
     def test_host_routes_show_which_device_leads_to_which_peer(self):
         nodes = ["a", "b", "c", "d"]
         inventories = self.chain_inventories()
         found = discover_roce.peer_devices(inventories, nodes)
-        # The lane device is the one most peers sit behind. The end nodes have one port and need nothing.
-        self.assertEqual(found, {"b": {"device": "nic1", "gid": 3, "peers": {"a": ("nic0", 3)}},
-                                 "c": {"device": "nic0", "gid": 3, "peers": {"d": ("nic1", 3)}}})
+        # The lane device is the one most peers sit behind. The end nodes have one port and name no peer.
+        self.assertEqual(found, {"a": {"device": "nic1", "gid": 3, "peers": {}},
+                                 "b": {"device": "nic1", "gid": 3, "peers": {"a": ("nic0", 3)}},
+                                 "c": {"device": "nic0", "gid": 3, "peers": {"d": ("nic1", 3)}},
+                                 "d": {"device": "nic0", "gid": 3, "peers": {}}})
         # The printed candidates are settings the launcher takes, and it turns the names into ranks.
         output = io.StringIO()
         selections = {host: discover_roce.selection(inventories[host], {}) for host in nodes}
@@ -189,6 +206,7 @@ class PortabilityTest(unittest.TestCase):
         printed = re.search(r"^DGPP_NODE_OVERRIDES='(.*)'$", output.getvalue(), re.M)[1]
         self.assertEqual(json.loads(printed)["b"], {"DGPP_ROCE_DEVICES": "nic1", "DGPP_ROCE_GID_INDICES": "3",
                                                     "DGPP_ROCE_PEER_DEVICES": "a=nic0@3"})
+        self.assertEqual(json.loads(printed)["d"], {"DGPP_ROCE_DEVICES": "nic0", "DGPP_ROCE_GID_INDICES": "3"})
         self.assertIn("docs/networking.md#without-a-switch", output.getvalue())
         environments = site_env.node_environments({**self.values, "DGPP_NODES": " ".join(nodes),
                                                    "DGPP_NODE_OVERRIDES": printed})
@@ -200,6 +218,41 @@ class PortabilityTest(unittest.TestCase):
         with contextlib.redirect_stdout(output):
             discover_roce.print_report({"inventories": inventories, "selections": selections, "errors": {}}, nodes)
         self.assertIn("Peer a: through nic0, GID index 3", output.getvalue())
+
+    def test_a_ring_gives_every_node_a_device_for_one_peer(self):
+        nodes = ["a", "b", "c", "d"]
+        inventories = self.ring_inventories()
+        # Two peers sit behind one port and the third behind the other, on every node.
+        self.assertEqual(discover_roce.peer_devices(inventories, nodes),
+                         {"a": {"device": "nic1", "gid": 3, "peers": {"d": ("nic0", 3)}},
+                          "b": {"device": "nic1", "gid": 3, "peers": {"a": ("nic0", 3)}},
+                          "c": {"device": "nic0", "gid": 3, "peers": {"d": ("nic1", 3)}},
+                          "d": {"device": "nic0", "gid": 3, "peers": {"a": ("nic1", 3)}}})
+        output = io.StringIO()
+        selections = {host: discover_roce.selection(inventories[host], {}) for host in nodes}
+        with contextlib.redirect_stdout(output):
+            discover_roce.print_report({"inventories": inventories, "selections": selections, "errors": {}}, nodes)
+        self.assertNotIn("every peer through one device", output.getvalue())
+        printed = re.search(r"^DGPP_NODE_OVERRIDES='(.*)'$", output.getvalue(), re.M)[1]
+        environments = site_env.node_environments({**self.values, "DGPP_NODES": " ".join(nodes),
+                                                   "DGPP_NODE_OVERRIDES": printed})
+        self.assertEqual([env["DGPP_ROCE_DEVICES"] for env in environments], ["nic1", "nic1", "nic0", "nic0"])
+        self.assertEqual([env.get("DGPP_ROCE_PEER_DEVICES") for env in environments],
+                         ["3=nic0@3", "0=nic0@3", "3=nic1@3", "0=nic1@3"])
+
+    def test_the_networking_guide_shows_the_settings_discovery_finds(self):
+        """The chain and the ring in docs/networking.md carry the settings discovery prints for those cables."""
+        guide = (ROOT / "docs/networking.md").read_text()
+        shown = [json.loads(line) for line in re.findall(r"^DGPP_NODE_OVERRIDES='(\{\"a\".*)'$", guide, re.M)]
+        nodes = ["a", "b", "c", "d"]
+        found = []
+        for inventories in (self.chain_inventories(), self.ring_inventories()):
+            split = discover_roce.peer_devices(inventories, nodes)
+            # The guide names a Spark's devices and leaves the GID index to the bus.
+            found.append({host: {key: value.replace("nic", "rocep1s0f").replace("@3", "")
+                                 for key, value in discover_roce.suggestions(inventories[host], split[host]).items()
+                                 if key != "DGPP_ROCE_GID_INDICES"} for host in nodes})
+        self.assertEqual(shown, found)
 
     def test_nodes_behind_a_switch_get_no_peer_devices(self):
         nodes = ["a", "b", "c", "d"]
@@ -224,6 +277,31 @@ class PortabilityTest(unittest.TestCase):
             discover_roce.print_report({"inventories": inventories, "selections": selections, "errors": {}}, nodes)
         self.assertIn("different numbers of eligible devices", output.getvalue())
 
+    def test_a_counter_snapshot_names_a_node_it_could_not_read(self):
+        # A stand-in ssh: the node "bad" refuses the connection, every other node prints one device.
+        tools = self.root / "tools"
+        tools.mkdir()
+        (tools / "ssh").write_text('#!/bin/bash\ncat > /dev/null\n'
+                                   'case "$*" in *@bad\\ *) echo "Host key verification failed." >&2; exit 255 ;; esac\n'
+                                   'echo "nic0 xmit_data=12 out_of_sequence=3"\n')
+        (tools / "ssh").chmod(0o755)
+        self.config.write_text(json.dumps({"model": "org/model", "world_size": 2}))
+        env = {**self.env, "PATH": f"{tools}:{self.env['PATH']}"}
+
+        def snapshot(nodes):
+            self.env_file.write_text(f'DGPP_NODES="{nodes}"\nDGPP_SSH_USER="tester"\n')
+            return subprocess.run(["bash", str(ROOT / "scripts/roce_counters.sh"), "snapshot"], env=env, text=True,
+                                  capture_output=True, timeout=30)
+
+        result = snapshot("good fine")
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertEqual(result.stdout, "good nic0 xmit_data=12 out_of_sequence=3\nfine nic0 xmit_data=12 out_of_sequence=3\n")
+        # The nodes that answered are still printed. The one that did not is named, and the exit status says so.
+        result = snapshot("bad good")
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, "good nic0 xmit_data=12 out_of_sequence=3\n")
+        self.assertIn("no counters from bad: ssh tester@bad exited with status 255", result.stderr)
+
     def test_host_routes_are_read_by_interface(self):
         routes = {"-4": [{"dst": "default", "gateway": "192.0.2.1", "dev": "eth0"},
                          {"dst": "198.51.100.0/24", "dev": "eth_nic0", "scope": "link"},
@@ -235,9 +313,44 @@ class PortabilityTest(unittest.TestCase):
             return subprocess.CompletedProcess(argv, 0, json.dumps(routes[argv[2]]), "")
         with patch.object(cluster_doctor, "command", ip):
             self.assertEqual(cluster_doctor.host_routes(),
-                             {"eth_nic1": ["198.51.100.30", "198.51.100.40", "2001:db8::30"]})
+                             {"eth_nic1": {"198.51.100.30": "", "198.51.100.40": "", "2001:db8::30": ""}})
+        # A route may name its source address, which is how a port with two addresses says which one it means.
+        routes["-4"][2]["prefsrc"] = "198.51.100.21"
+        with patch.object(cluster_doctor, "command", ip):
+            self.assertEqual(cluster_doctor.host_routes()["eth_nic1"]["198.51.100.30"], "198.51.100.21")
         with patch.object(cluster_doctor, "command", side_effect=OSError("no ip")):
             self.assertEqual(cluster_doctor.host_routes(), {})
+
+    def test_a_port_with_two_addresses_takes_the_gid_its_routes_name(self):
+        """Cable ports that already carry an address get a second one for the host
+        routes, so each has two GIDs. The routes' source picks the GID."""
+        nodes = ["a", "b", "c", "d"]
+        inventories = self.chain_inventories()
+        for rows in inventories.values():
+            for row in rows:
+                first = row["gids"][0]
+                # The older address sits at a lower index and carries no host routes of its own.
+                row["gids"] = [{**first, "index": 3, "address": first["address"].replace("198.51.100.", "192.0.2."),
+                                "host_routes": []}, {**first, "index": 5}]
+        found = discover_roce.peer_devices(inventories, nodes)
+        self.assertEqual(found, {"a": {"device": "nic1", "gid": 5, "peers": {}},
+                                 "b": {"device": "nic1", "gid": 5, "peers": {"a": ("nic0", 5)}},
+                                 "c": {"device": "nic0", "gid": 5, "peers": {"d": ("nic1", 5)}},
+                                 "d": {"device": "nic0", "gid": 5, "peers": {}}})
+        # An end node may have another eligible device that its routes do not use, such as a software
+        # RDMA device. Its suggestion is still the one device and GID the routes name.
+        inventories["d"].append({"device": "soft0", "port": "1", "active": True, "usable": True, "gids": [
+            {"index": 1, "address": "203.0.113.4", "interface": "soft", "mtu": 1500, "ips": ["203.0.113.4/24"],
+             "host_routes": []}]})
+        found = discover_roce.peer_devices(inventories, nodes)
+        self.assertEqual(discover_roce.suggestions(inventories["d"], found["d"]),
+                         {"DGPP_ROCE_DEVICES": "nic0", "DGPP_ROCE_GID_INDICES": "5"})
+        inventories["d"].pop()
+        # Routes that name no source leave both GIDs of a port claiming the peer, which is not guessed at.
+        for rows in inventories.values():
+            for row in rows:
+                row["gids"][0]["host_routes"] = list(row["gids"][1]["host_routes"])
+        self.assertEqual(discover_roce.peer_devices(inventories, nodes), {})
 
     def test_roce_device_check(self):
         port = self.root / "nic0/ports/1"
