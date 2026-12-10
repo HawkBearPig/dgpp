@@ -675,14 +675,13 @@ void launch_grouped_bits(int bits, const uint16_t* xh, size_t xh_stride, const M
       (xh_stride * 2) % 16 != 0 || out_stride < static_cast<size_t>(n) ||
       (block_rows != kExl3MoeGroupRows && block_rows != kExl3MoeWideGroupRows) || (relu2 && out_rows == nullptr))
     throw std::invalid_argument("exl3_moe_grouped: shape outside the contract");
-  if (block_rows == kExl3MoeWideGroupRows) {
+  if (block_rows == kExl3MoeWideGroupRows && bits <= 6) {
     switch (bits) {
       case 2: launch_grouped<2, OutT, 8>(xh, xh_stride, segs, n_segs, max_rows, views, which, out, out_stride, n, k, stream, out_rows, relu2); break;
       case 3: launch_grouped<3, OutT, 8>(xh, xh_stride, segs, n_segs, max_rows, views, which, out, out_stride, n, k, stream, out_rows, relu2); break;
       case 4: launch_grouped<4, OutT, 8>(xh, xh_stride, segs, n_segs, max_rows, views, which, out, out_stride, n, k, stream, out_rows, relu2); break;
       case 5: launch_grouped<5, OutT, 8>(xh, xh_stride, segs, n_segs, max_rows, views, which, out, out_stride, n, k, stream, out_rows, relu2); break;
       case 6: launch_grouped<6, OutT, 8>(xh, xh_stride, segs, n_segs, max_rows, views, which, out, out_stride, n, k, stream, out_rows, relu2); break;
-      case 8: launch_grouped<8, OutT, 8>(xh, xh_stride, segs, n_segs, max_rows, views, which, out, out_stride, n, k, stream, out_rows, relu2); break;
       default: throw std::invalid_argument("exl3_moe_grouped: bit width not compiled");
     }
     return;
@@ -837,7 +836,8 @@ void exl3_preload_grouped_bf16_kernels() {
   opt_in_grouped<4, uint16_t, 8>();
   opt_in_grouped<5, uint16_t, 8>();
   opt_in_grouped<6, uint16_t, 8>();
-  opt_in_grouped<8, uint16_t, 8>();
+  // GroupedCore<8, 8>::kSmemBytes exceeds GB10's 101,376 B dynamic shared-memory
+  // limit (cudaErrorInvalidValue); launch_grouped_bits falls back to kMT=4 for 8-bit.
 }
 void launch_exl3_moe_grouped_f32(const uint16_t* xh, size_t xh_stride, const MoeSegment* segs, int n_segs,
                                  int max_rows, const MoeExpertView* views, int which, int bits, float* out,
