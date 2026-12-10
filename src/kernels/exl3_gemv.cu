@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -635,27 +636,27 @@ void dispatch_pair(int rb, int sb, F&& f) {
                               std::to_string(sb) + " is not compiled");
 }
 template <int kBits, typename OutT, int kMT>
+void opt_in_grouped() {
+  using C = GroupedCore<kBits, kMT>;
+  static std::once_flag once;
+  std::call_once(once, [] {
+    DGPP_CUDA_OK(cudaFuncSetAttribute(exl3_moe_grouped_kernel<kBits, OutT, kMT>,
+                                      cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(C::kSmemBytes)));
+    DGPP_CUDA_OK(cudaFuncSetAttribute(exl3_moe_grouped_mapped_kernel<kBits, OutT, kMT>,
+                                      cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(C::kSmemBytes)));
+  });
+}
+template <int kBits, typename OutT, int kMT>
 void launch_grouped(const uint16_t* xh, size_t xh_stride, const MoeSegment* segs, int n_segs, int max_rows,
                     const MoeExpertView* views, int which, OutT* out, size_t out_stride, int n, int k,
                     cudaStream_t stream, const int32_t* out_rows, bool relu2) {
   using C = GroupedCore<kBits, kMT>;
-  static bool opted_in = false;
-  if (!opted_in) {
-    DGPP_CUDA_OK(cudaFuncSetAttribute(exl3_moe_grouped_kernel<kBits, OutT, kMT>,
-                                      cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(C::kSmemBytes)));
-    opted_in = true;
-  }
+  opt_in_grouped<kBits, OutT, kMT>();
   static_assert(C::kRows == kExl3MoeGroupRows || C::kRows == kExl3MoeWideGroupRows, "the grouped product's rows a block");
   const int n_blocks = n / kExl3Block;
   const int groups = (max_rows + C::kRows - 1) / C::kRows;
   const dim3 grid(static_cast<unsigned>(n_blocks * groups), static_cast<unsigned>(n_segs));
   if (out_rows != nullptr) {
-    static bool opted_mapped = false;
-    if (!opted_mapped) {
-      DGPP_CUDA_OK(cudaFuncSetAttribute(exl3_moe_grouped_mapped_kernel<kBits, OutT, kMT>,
-                                        cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(C::kSmemBytes)));
-      opted_mapped = true;
-    }
     exl3_moe_grouped_mapped_kernel<kBits, OutT, kMT><<<grid, kThreads, C::kSmemBytes, stream>>>(
         xh, xh_stride, segs, views, which, n_blocks, out, out_stride, k, out_rows, relu2 ? 1 : 0);
   } else {
@@ -823,6 +824,19 @@ void launch_exl3_moe_grouped_bf16(const uint16_t* xh, size_t xh_stride, const Mo
                                   int block_rows, bool relu2) {
   launch_grouped_bits<uint16_t>(bits, xh, xh_stride, segs, n_segs, max_rows, views, which, out, out_stride, n, k, stream,
                                 out_rows, block_rows, relu2);
+}
+void exl3_preload_grouped_bf16_kernels() {
+  opt_in_grouped<2, uint16_t, 4>();
+  opt_in_grouped<3, uint16_t, 4>();
+  opt_in_grouped<4, uint16_t, 4>();
+  opt_in_grouped<5, uint16_t, 4>();
+  opt_in_grouped<6, uint16_t, 4>();
+  opt_in_grouped<8, uint16_t, 4>();
+  opt_in_grouped<2, uint16_t, 8>();
+  opt_in_grouped<3, uint16_t, 8>();
+  opt_in_grouped<4, uint16_t, 8>();
+  opt_in_grouped<5, uint16_t, 8>();
+  opt_in_grouped<6, uint16_t, 8>();
 }
 void launch_exl3_moe_grouped_f32(const uint16_t* xh, size_t xh_stride, const MoeSegment* segs, int n_segs,
                                  int max_rows, const MoeExpertView* views, int which, int bits, float* out,

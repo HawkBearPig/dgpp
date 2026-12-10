@@ -434,6 +434,7 @@ struct ClusterConfig {
     int prefill_idle_budget_tokens = 0;  // auto busy: up to 4096 for grouped prefill; explicit busy: same budget
     int prefill_chunk_tokens = 0;        // the most prompt tokens one forward takes; 0: the family's own
     bool decode_attention_runs = true;   // a request's decode rows walk its keys together (the families with that form)
+    bool expert_parallel = false;        // whole routed experts per rank (Ergo EP mode)
     int decode_gap_target_ms = sched::kDefaultDecodeGapTargetMs;
     int first_token_target_ms = sched::kDefaultFirstTokenTargetMs;
     sched::PrefillLatencyTuning prefill_latency;

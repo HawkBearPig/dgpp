@@ -89,7 +89,10 @@ DGPP_TEST(ergo_binding_validator_reports_by_name) {
 DGPP_TEST(ergo_tp_geometry_at_the_deployment_worlds) {
   const dgpp::ErgoConfig cfg = pack_config();
   for (const int world : {1, 2, 4, 8})
-    for (int r = 0; r < world; ++r) dgpp::ergo_tp_validate_geometry(cfg, r, world);
+    for (int r = 0; r < world; ++r) {
+      dgpp::ergo_tp_validate_geometry(cfg, r, world, false);
+      dgpp::ergo_tp_validate_geometry(cfg, r, world, true);
+    }
   for (const int world : {3, 16}) {
     bool refused = false;
     try {

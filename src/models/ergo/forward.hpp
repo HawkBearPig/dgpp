@@ -122,6 +122,8 @@ class ErgoModel : public SessionModel<ErgoModel> {
   // planned, and the same on every rank.
   static int prefill_chunk_tokens() { return prefill_chunk_tokens_; }
   static void set_prefill_chunk_tokens(int tokens);
+  static bool expert_parallel() { return ErgoLoaderFamily::expert_parallel(); }
+  static void set_expert_parallel(bool on) { ErgoLoaderFamily::set_expert_parallel(on); }
   static constexpr int default_prefill_chunk_tokens() { return kPrefillChunkTokens; }
   static constexpr int max_prefill_chunk_tokens() { return 8 * kPrefillChunkTokens; }
   static constexpr int kv_block_tokens_static() { return kBlockTokens; }
@@ -306,7 +308,8 @@ class ErgoModel : public SessionModel<ErgoModel> {
   float* resid_ = nullptr;      // [M, H] fp32: the residual stream
   uint16_t* x_ = nullptr;       // [M, H] the normed branch input
   uint16_t* y_ = nullptr;       // [M, H] a branch output (a fold's fallback)
-  uint16_t* routes_ = nullptr;  // [M x (top_k + 1), H] the MoE routes' rows (a fold's fallback)
+  uint16_t* routes_ = nullptr;  // [M x (top_k + 1), H] TP route rows / EP local routed scratch
+  uint16_t* ep_buf_ = nullptr;  // [2 x M, H] EP fold buffer ([y_routed | shared_partial])
   uint16_t* terms_ = nullptr;   // [M, 3 H] the sharded embedding's terms (world > 1)
   float* rope_ = nullptr;       // [M, 128] the walk's rotary table
   float* d_inv_freq_ = nullptr; // [64]

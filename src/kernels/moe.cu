@@ -464,7 +464,8 @@ __device__ __forceinline__ SlotMatrix resolve_slot_matrix(
 // the expert once.
 __global__ void moe_slot_order_kernel(const int32_t* __restrict__ ids,
                                       int32_t* __restrict__ order, int32_t* __restrict__ runs,
-                                      int slots, int top_k, int n_experts, int shared_early, const int64_t* __restrict__ positions) {
+                                      int slots, int top_k, int n_experts, int shared_early,
+                                      const int64_t* __restrict__ positions, int expert_begin, int expert_end) {
   dgpp_pdl_wait();
   extern __shared__ int32_t keys[];  // [slots] by slot, then (runs) [slots] by position, [slots] group counts
   int32_t* sorted = keys + slots;
@@ -476,8 +477,13 @@ __global__ void moe_slot_order_kernel(const int32_t* __restrict__ ids,
     // Keep the routed prefix (including its holes) ahead of shared slots.
     // A distinct padding key also keeps a hole out of an EXL3 expert run.
     const bool pad = positions && positions[t] < 0;
-    if (j == top_k) keys[s] = n_experts + 1 + static_cast<int>(pad);
-    else keys[s] = pad ? n_experts : ids[static_cast<size_t>(t) * top_k + j];
+    if (j == top_k) {
+      keys[s] = n_experts + 1 + static_cast<int>(pad);
+    } else {
+      const int32_t e = pad ? -1 : ids[static_cast<size_t>(t) * top_k + j];
+      const bool skip = pad || e < expert_begin || e >= expert_end;
+      keys[s] = skip ? n_experts : e;
+    }
   }
   __syncthreads();
   if (s < slots) {
@@ -1858,14 +1864,16 @@ void check_slot_args(const void* x, const int32_t* ids,
 
 void launch_moe_slot_order(const int32_t* ids, int32_t* order, int slots,
                            int top_k, int n_experts, cudaStream_t stream, bool shared_early,
-                           int32_t* runs, const int64_t* positions) {
+                           int32_t* runs, const int64_t* positions, int expert_begin, int expert_end) {
   if (slots <= 0) return;
   if (!ids || !order) throw std::invalid_argument("moe_slot_order: null");
   if (slots > 1024)
     throw std::invalid_argument("moe_slot_order: more slots than one block");
+  if (expert_end < 0) expert_end = n_experts;
   moe_slot_order_kernel<<<1, static_cast<unsigned>(slots),
                           static_cast<size_t>(slots) * sizeof(int32_t) * (runs ? 3 : 1),
-                          stream>>>(ids, order, runs, slots, top_k, n_experts, shared_early ? 1 : 0, positions);
+                          stream>>>(ids, order, runs, slots, top_k, n_experts, shared_early ? 1 : 0, positions,
+                                    expert_begin, expert_end);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 

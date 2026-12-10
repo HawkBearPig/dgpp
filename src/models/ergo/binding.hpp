@@ -99,6 +99,6 @@ ErgoBindReport ergo_validate_binding(const ErgoConfig& cfg,
 // key/value heads), and every sliced width — the expert, shared and dense
 // intermediates and the vocabulary — must leave each rank whole 128-blocks
 // (the EXL3 rotations act per block).
-void ergo_tp_validate_geometry(const ErgoConfig& cfg, int rank, int world);
+void ergo_tp_validate_geometry(const ErgoConfig& cfg, int rank, int world, bool expert_parallel = false);
 
 }  // namespace dgpp

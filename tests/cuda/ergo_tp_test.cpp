@@ -187,8 +187,8 @@ double row_error(const std::vector<float>& got, const std::vector<float>& want, 
   return std::sqrt(num / std::max(den, 1e-300));
 }
 
-void check_geometry(const ErgoConfig& cfg, int world) {
-  int vocab = 0, embed = 0;
+void check_geometry(const ErgoConfig& cfg, int world, bool ep) {
+  int vocab = 0, embed = 0, experts = 0;
   for (int r = 0; r < world; ++r) {
     const ErgoLocalGeometry g = ErgoLocalGeometry::from_config(cfg, r, world, dgpp::ErgoHeadSharding::VocabSharded);
     require(g.local_heads == cfg.num_attention_heads / world && g.head_begin == r * g.local_heads, "geometry: the query heads");
@@ -198,18 +198,35 @@ void check_geometry(const ErgoConfig& cfg, int world) {
             "geometry: the query heads straddle key/value heads");
     require(g.local_inter % 128 == 0 && g.local_shared_inter % 128 == 0 && g.local_dense_inter % 128 == 0,
             "geometry: the intermediate slices are whole 128-blocks");
+    require(g.expert_parallel == (world > 1 && ep), "geometry: expert_parallel flag");
+    if (g.expert_parallel) {
+      require(g.local_inter == cfg.moe_intermediate_size, "geometry: EP keeps whole expert intermediate");
+      require(g.expert_begin == experts && g.expert_count > 0, "geometry: EP expert range");
+      experts += g.expert_count;
+    } else {
+      require(g.local_inter == cfg.moe_intermediate_size / world, "geometry: TP slices expert intermediate");
+      require(g.expert_begin == 0 && g.expert_count == cfg.num_experts, "geometry: TP owns all expert slices");
+    }
     require(g.lm_vocab_begin == vocab && g.lm_vocab_count % 128 == 0, "geometry: the head's vocabulary blocks");
     require(g.embed_vocab_begin == embed, "geometry: the embedding's vocabulary rows");
     vocab += g.lm_vocab_count;
     embed += g.embed_vocab_count;
   }
   require(vocab == cfg.vocab_size && embed == cfg.vocab_size, "geometry: the vocabulary is covered once");
+  if (world > 1 && ep) require(experts == cfg.num_experts, "geometry: EP covers every expert once");
 }
 
+struct EpGuard {
+  bool prev;
+  explicit EpGuard(bool on) : prev(ErgoModel::expert_parallel()) { ErgoModel::set_expert_parallel(on); }
+  ~EpGuard() { ErgoModel::set_expert_parallel(prev); }
+};
+
 void check_world(int world, uint16_t port, const std::string& dir, const ErgoConfig& cfg,
-                 const std::vector<int64_t>& tokens, const Forward& ref) {
-  DGPP_LOG_INFO("ergo TP loopback world={} tokens={}", world, tokens.size());
-  check_geometry(cfg, world);
+                 const std::vector<int64_t>& tokens, const Forward& ref, bool ep = false) {
+  EpGuard guard(ep);
+  DGPP_LOG_INFO("ergo {} loopback world={} tokens={}", ep ? "EP" : "TP", world, tokens.size());
+  check_geometry(cfg, world, ep);
   std::vector<std::unique_ptr<CollectiveBus>> buses = start_world(world, port);
   require(!buses.empty(), "tp bus world failed to start");
   std::vector<Forward> ranks(static_cast<size_t>(world));
@@ -307,8 +324,51 @@ DGPP_TEST(ergo_tp_loopback_worlds_2_and_4_match_world_1) {
     ref.mids = single.captured_mid_states();
     ref.embedded = single.captured_embedding();
   }
-  check_world(2, 29974, dir, cfg, tokens, ref);
-  check_world(4, 29975, dir, cfg, tokens, ref);
+  check_world(2, 29974, dir, cfg, tokens, ref, /*ep=*/false);
+  check_world(4, 29975, dir, cfg, tokens, ref, /*ep=*/false);
+}
+
+DGPP_TEST(ergo_ep_loopback_worlds_2_and_4_match_world_1) {
+  const std::string dir = (fs::current_path() / "ergo_tp_fixture").string();
+  const ErgoConfig cfg = ergofx::tiny_config();
+  ergofx::write_fixture(dir);
+  // Loader format separates TP and EP resident images.
+  {
+    EpGuard tp(false);
+    const uint64_t tp_fmt = dgpp::ErgoLoaderFamily::loader_format();
+    EpGuard ep(true);
+    const uint64_t ep_fmt = dgpp::ErgoLoaderFamily::loader_format();
+    require(tp_fmt != ep_fmt, "EP and TP must use distinct resident image loader formats");
+  }
+  // 1. Grouped MoE path (98 tokens > kGroupTokens).
+  {
+    const std::vector<int64_t> tokens = make_tokens(cfg, 98);
+    Forward ref;
+    {
+      ErgoModel single(cfg, dir, static_cast<int>(tokens.size()), 256);
+      ref.out = single.forward(tokens, true);
+      ref.states = single.captured_states();
+      ref.mids = single.captured_mid_states();
+      ref.embedded = single.captured_embedding();
+    }
+    check_world(2, 29978, dir, cfg, tokens, ref, /*ep=*/true);
+    check_world(4, 29979, dir, cfg, tokens, ref, /*ep=*/true);
+  }
+  // 2. Slot MoE path (12 tokens <= kGroupTokens, plus 1 token — exercises
+  //    both multi-token slot order and single-row EP route filtering,
+  //    including 0-hit ranks at world=4).
+  for (const int n : {1, 12}) {
+    const std::vector<int64_t> tokens = make_tokens(cfg, n);
+    Forward ref;
+    {
+      ErgoModel single(cfg, dir, static_cast<int>(tokens.size()), 256);
+      ref.out = single.forward(tokens, true);
+      ref.states = single.captured_states();
+      ref.mids = single.captured_mid_states();
+      ref.embedded = single.captured_embedding();
+    }
+    check_world(4, static_cast<uint16_t>(29980 + n), dir, cfg, tokens, ref, /*ep=*/true);
+  }
 }
 
 // engine.ergo_activation_gather: the down projections by output rows, the

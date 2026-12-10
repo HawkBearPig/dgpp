@@ -539,6 +539,7 @@ ClusterConfig parse_cluster_config(const std::string& json, const std::string& w
         else if (p.key == "prefill_idle_budget_tokens") e.prefill_idle_budget_tokens = static_cast<int>(integer(x, ek, what, 0, 1 << 30));
         else if (p.key == "prefill_chunk_tokens") e.prefill_chunk_tokens = static_cast<int>(integer(x, ek, what, 0, 1 << 20));
         else if (p.key == "decode_attention_runs") e.decode_attention_runs = boolean(x, ek, what);
+        else if (p.key == "expert_parallel") e.expert_parallel = boolean(x, ek, what);
         else if (p.key == "decode_gap_target_ms") e.decode_gap_target_ms = static_cast<int>(integer(x, ek, what, 0, sched::kMaxLatencyTargetMs));
         else if (p.key == "first_token_target_ms") e.first_token_target_ms = static_cast<int>(integer(x, ek, what, 0, sched::kMaxLatencyTargetMs));
         else if (p.key == "prefill_latency_headroom_pct") e.prefill_latency.headroom_pct = static_cast<int>(integer(x, ek, what, 0, 50));
@@ -633,6 +634,8 @@ ClusterConfig parse_cluster_config(const std::string& json, const std::string& w
        !c.engine.expert_tile_list || c.engine.expert_gemm_pair ||
        c.engine.collective_transport != "write"))
     fail(what, "engine.runtime_adapters requires the default expert/prefill/transport recipe");
+  if (c.engine.expert_parallel && c.engine.ergo_activation_gather)
+    fail(what, "engine.expert_parallel and engine.ergo_activation_gather cannot both be true");
   return c;
 }
 

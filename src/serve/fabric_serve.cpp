@@ -499,6 +499,7 @@ std::string encode_journal_settings(const WorldSettings& s) {
   if (s.prefill_idle_budget_tokens > 0) out += ",\"pfidle\":" + std::to_string(s.prefill_idle_budget_tokens);
   if (s.prefill_chunk_tokens > 0) out += ",\"pfchunk\":" + std::to_string(s.prefill_chunk_tokens);
   if (!s.decode_attention_runs) out += ",\"attnruns\":0";
+  if (s.expert_parallel) out += ",\"ep\":1";
   if (s.decode_gap_target_ms > 0) out += ",\"gapms\":" + std::to_string(s.decode_gap_target_ms);
   if (s.first_token_target_ms > 0) out += ",\"ttftms\":" + std::to_string(s.first_token_target_ms);
   append_latency_tuning(out, s.prefill_latency);
@@ -816,6 +817,12 @@ JournalRecord decode_journal_line(std::string_view line) {
       s.decode_attention_runs = runs->as_int() != 0;
     } else {
       s.decode_attention_runs = true;
+    }
+    if (const auto* ep = v.find("ep")) {
+      if (!ep->is_number()) throw std::runtime_error("journal: settings record with a bad expert_parallel switch");
+      s.expert_parallel = ep->as_int() != 0;
+    } else {
+      s.expert_parallel = false;
     }
     if (const auto* early = v.find("pfearly")) {
       if (!early->is_number() || (early->as_double() != -1 && early->as_double() != 0 && early->as_double() != 1))

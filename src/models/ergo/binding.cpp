@@ -132,7 +132,7 @@ ErgoBindReport ergo_validate_binding(const ErgoConfig& cfg,
   return rep;
 }
 
-void ergo_tp_validate_geometry(const ErgoConfig& cfg, int rank, int world) {
+void ergo_tp_validate_geometry(const ErgoConfig& cfg, int rank, int world, bool expert_parallel) {
   auto fail = [](const std::string& what) { throw std::invalid_argument("ergo tp geometry: " + what); };
   if (world < 1 || rank < 0 || rank >= world) fail("rank/world out of range");
   if (cfg.num_key_value_heads % world != 0)
@@ -143,7 +143,13 @@ void ergo_tp_validate_geometry(const ErgoConfig& cfg, int rank, int world) {
     if (width % world != 0 || (width / world) % kExl3Block != 0)
       fail(std::string(name) + " / world must be whole 128-blocks (the EXL3 rotations act per block)");
   };
-  blocks(cfg.moe_intermediate_size, "moe_intermediate_size");
+  if (expert_parallel) {
+    if (cfg.num_experts < world) fail("num_experts must be at least world in expert-parallel mode");
+    if (cfg.moe_intermediate_size % kExl3Block != 0)
+      fail("moe_intermediate_size must be whole 128-blocks in expert-parallel mode");
+  } else {
+    blocks(cfg.moe_intermediate_size, "moe_intermediate_size");
+  }
   blocks(cfg.shared_intermediate_size, "shared_intermediate_size");
   if (cfg.num_dense_blocks > 0) blocks(cfg.first_dense_intermediate_size, "first_dense_intermediate_size");
   blocks(cfg.vocab_size, "vocab_size");

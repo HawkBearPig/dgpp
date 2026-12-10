@@ -219,6 +219,125 @@ __global__ void ergo_prepare_single_routes_kernel(const int64_t* position, int32
   }
 }
 
+__global__ void ergo_prepare_single_routes_ep_kernel(const int32_t* __restrict__ ids,
+                                                     const int64_t* __restrict__ position,
+                                                     int32_t* __restrict__ order, int top_k,
+                                                     int expert_begin, int expert_end) {
+  dgpp_pdl_wait();
+  const int slot = static_cast<int>(threadIdx.x);
+  if (slot > top_k) return;
+  const bool live = position == nullptr || *position >= 0;
+  if (!live) {
+    order[slot] = -1;
+    return;
+  }
+  if (slot == 0) {
+    order[0] = top_k;
+    return;
+  }
+  const int j = slot - 1;
+  const int32_t e = ids[j];
+  order[slot] = (e >= expert_begin && e < expert_end) ? j : -1;
+}
+
+__global__ __launch_bounds__(kRowThreads) void ergo_ep_slot_norms_kernel(
+    const uint16_t* __restrict__ routes, const int32_t* __restrict__ ids, float* __restrict__ rnorm,
+    int hidden, int top_k, int expert_begin, int expert_end, float eps, const int64_t* __restrict__ positions) {
+  dgpp_pdl_wait();
+  __shared__ float slot[kRowWarps + 1];
+  const size_t b = blockIdx.x;
+  const size_t t = b / static_cast<unsigned>(top_k);
+  if (positions && positions[t] < 0) return;
+  const int32_t e = ids[b];
+  if (e < expert_begin || e >= expert_end) return;
+  const int j = static_cast<int>(b - t * static_cast<size_t>(top_k));
+  const uint16_t* yj = routes + (t * static_cast<size_t>(top_k + 1) + static_cast<size_t>(j)) *
+                                    static_cast<size_t>(hidden);
+  const float ss = block_sum(thread_squares(hidden, [&](int c) { return bf16_bits_to_float(yj[c]); }), slot);
+  if (threadIdx.x == 0) rnorm[b] = rsqrtf(__fadd_rn(ss / static_cast<float>(hidden), eps));
+}
+
+__global__ __launch_bounds__(kRowThreads) void ergo_ep_grouped_norms_kernel(
+    const uint16_t* __restrict__ routes, float* __restrict__ rnorm, int hidden, float eps) {
+  dgpp_pdl_wait();
+  __shared__ float slot[kRowWarps + 1];
+  const uint16_t* yj = routes + static_cast<size_t>(blockIdx.x) * static_cast<size_t>(hidden);
+  const float ss = block_sum(thread_squares(hidden, [&](int c) { return bf16_bits_to_float(yj[c]); }), slot);
+  if (threadIdx.x == 0) rnorm[blockIdx.x] = rsqrtf(__fadd_rn(ss / static_cast<float>(hidden), eps));
+}
+
+__global__ __launch_bounds__(kRowThreads) void ergo_ep_combine_routed_kernel(
+    const uint16_t* __restrict__ routes, const float* __restrict__ rnorm, const int32_t* __restrict__ ids,
+    const float* __restrict__ weights, const float* __restrict__ expert_scale, uint16_t* __restrict__ out_routed,
+    uint16_t* __restrict__ out_shared, int hidden, int top_k, int expert_begin, int expert_end, int blocks_per_row,
+    const int32_t* __restrict__ slot_row, const int64_t* __restrict__ positions) {
+  dgpp_pdl_wait();
+  const size_t t = blockIdx.x / static_cast<unsigned>(blocks_per_row);
+  const int c = static_cast<int>(blockIdx.x % static_cast<unsigned>(blocks_per_row)) * kRowThreads +
+                static_cast<int>(threadIdx.x);
+  if (c >= hidden) return;
+  const size_t out_idx = t * static_cast<size_t>(hidden) + static_cast<size_t>(c);
+  if (positions && positions[t] < 0) {
+    out_routed[out_idx] = 0;
+    if (out_shared != nullptr) out_shared[out_idx] = 0;
+    return;
+  }
+  const int32_t* id = ids + t * static_cast<size_t>(top_k);
+  const float* wt = weights + t * static_cast<size_t>(top_k);
+  float acc = 0.0f;
+  for (int j = 0; j < top_k; ++j) {
+    const int32_t e = id[j];
+    if (e < expert_begin || e >= expert_end) continue;
+    const size_t route_row = slot_row != nullptr
+                                 ? static_cast<size_t>(slot_row[t * static_cast<size_t>(top_k) + static_cast<size_t>(j)])
+                                 : t * static_cast<size_t>(top_k + 1) + static_cast<size_t>(j);
+    const size_t rnorm_idx = slot_row != nullptr ? route_row
+                                                 : t * static_cast<size_t>(top_k) + static_cast<size_t>(j);
+    const float yv = bf16_bits_to_float(routes[route_row * static_cast<size_t>(hidden) + static_cast<size_t>(c)]);
+    const float scale = expert_scale[static_cast<size_t>(e) * static_cast<size_t>(hidden) + static_cast<size_t>(c)];
+    const float z = bf16_bits_to_float(float_to_bf16_bits(__fmul_rn(__fmul_rn(yv, rnorm[rnorm_idx]), scale)));
+    const float w = bf16_bits_to_float(float_to_bf16_bits(wt[j]));
+    acc = __fadd_rn(acc, __fmul_rn(z, w));
+  }
+  out_routed[out_idx] = float_to_bf16_bits(acc);
+  if (out_shared != nullptr) {
+    const size_t shared_row = t * static_cast<size_t>(top_k + 1) + static_cast<size_t>(top_k);
+    out_shared[out_idx] = routes[shared_row * static_cast<size_t>(hidden) + static_cast<size_t>(c)];
+  }
+}
+
+__global__ __launch_bounds__(kRowThreads) void ergo_ep_shared_norms_kernel(
+    const uint16_t* __restrict__ shared, float* __restrict__ rnorm, int hidden, float eps,
+    const int64_t* __restrict__ positions) {
+  dgpp_pdl_wait();
+  __shared__ float slot[kRowWarps + 1];
+  const size_t t = blockIdx.x;
+  if (positions && positions[t] < 0) return;
+  const uint16_t* ys = shared + t * static_cast<size_t>(hidden);
+  const float ss = block_sum(thread_squares(hidden, [&](int c) { return bf16_bits_to_float(ys[c]); }), slot);
+  if (threadIdx.x == 0) rnorm[t] = rsqrtf(__fadd_rn(ss / static_cast<float>(hidden), eps));
+}
+
+__global__ __launch_bounds__(kRowThreads) void ergo_ep_finish_kernel(
+    const uint16_t* __restrict__ routed, const uint16_t* __restrict__ shared, const float* __restrict__ rnorm,
+    const float* __restrict__ shared_scale, uint16_t* __restrict__ out, int hidden, int blocks_per_row,
+    const int64_t* __restrict__ positions) {
+  dgpp_pdl_wait();
+  const size_t t = blockIdx.x / static_cast<unsigned>(blocks_per_row);
+  const int c = static_cast<int>(blockIdx.x % static_cast<unsigned>(blocks_per_row)) * kRowThreads +
+                static_cast<int>(threadIdx.x);
+  if (c >= hidden) return;
+  const size_t idx = t * static_cast<size_t>(hidden) + static_cast<size_t>(c);
+  if (positions && positions[t] < 0) {
+    out[idx] = 0;
+    return;
+  }
+  const float rv = bf16_bits_to_float(routed[idx]);
+  const float ys = bf16_bits_to_float(shared[idx]);
+  const float zs = bf16_bits_to_float(float_to_bf16_bits(__fmul_rn(__fmul_rn(ys, rnorm[t]), shared_scale[c])));
+  out[idx] = float_to_bf16_bits(__fadd_rn(rv, zs));
+}
+
 __global__ __launch_bounds__(kRowThreads) void ergo_route_out_rows_kernel(const int32_t* __restrict__ slot_row,
                                                                           int32_t* __restrict__ out_rows, int tokens,
                                                                           int top_k, const int32_t* shared_rows) {
@@ -638,6 +757,60 @@ void ergo_relu2_rows_bf16(uint16_t* buf, size_t stride, int rows, int width, cud
 void ergo_prepare_single_routes(const int64_t* position, int32_t* order, uint16_t* routes,
                                 int top_k, int hidden, cudaStream_t stream) {
   ergo_prepare_single_routes_kernel<<<top_k + 1, kRowThreads, 0, stream>>>(position, order, routes, top_k, hidden);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+
+void ergo_prepare_single_routes_ep(const int32_t* ids, const int64_t* position, int32_t* order,
+                                   int top_k, int expert_begin, int expert_end, cudaStream_t stream) {
+  require(ids && order && top_k > 0 && top_k <= kCombineMaxRoutes,
+          "ergo_prepare_single_routes_ep: arguments outside the contract");
+  ergo_prepare_single_routes_ep_kernel<<<1, 32, 0, stream>>>(ids, position, order, top_k, expert_begin, expert_end);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+
+void ergo_moe_ep_combine_routed(const uint16_t* routes, const int32_t* ids, const float* weights,
+                                const float* expert_scale, uint16_t* out_routed, uint16_t* out_shared,
+                                float* rnorm, int rows, int hidden, int top_k, int expert_begin,
+                                int expert_end, float eps, cudaStream_t stream,
+                                const int32_t* slot_row, int local_row0, int local_rows,
+                                const int64_t* positions) {
+  if (rows <= 0) return;
+  require(routes && ids && weights && expert_scale && out_routed && rnorm && hidden > 0 && top_k > 0 &&
+              top_k <= kCombineMaxRoutes && ((slot_row == nullptr) == (out_shared != nullptr)),
+          "ergo_moe_ep_combine_routed: arguments outside the contract");
+  if (slot_row != nullptr) {
+    if (local_rows <= 0) {
+      DGPP_CUDA_OK(cudaMemsetAsync(out_routed, 0, static_cast<size_t>(rows) * static_cast<size_t>(hidden) * sizeof(uint16_t),
+                                   stream));
+      return;
+    }
+    ergo_ep_grouped_norms_kernel<<<static_cast<unsigned>(local_rows), kRowThreads, 0, stream>>>(
+        routes + static_cast<size_t>(local_row0) * static_cast<size_t>(hidden), rnorm + local_row0, hidden, eps);
+    DGPP_CUDA_OK(cudaGetLastError());
+  } else {
+    ergo_ep_slot_norms_kernel<<<static_cast<unsigned>(rows) * static_cast<unsigned>(top_k), kRowThreads, 0, stream>>>(
+        routes, ids, rnorm, hidden, top_k, expert_begin, expert_end, eps, positions);
+    DGPP_CUDA_OK(cudaGetLastError());
+  }
+  const int blocks_per_row = (hidden + kRowThreads - 1) / kRowThreads;
+  ergo_ep_combine_routed_kernel<<<static_cast<unsigned>(rows) * static_cast<unsigned>(blocks_per_row), kRowThreads, 0,
+                                  stream>>>(routes, rnorm, ids, weights, expert_scale, out_routed, out_shared, hidden,
+                                            top_k, expert_begin, expert_end, blocks_per_row, slot_row, positions);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+
+void ergo_moe_ep_finish(const uint16_t* routed, const uint16_t* shared, const float* shared_scale,
+                        uint16_t* out, float* rnorm, int rows, int hidden, float eps, cudaStream_t stream,
+                        const int64_t* positions) {
+  if (rows <= 0) return;
+  require(routed && shared && shared_scale && out && rnorm && hidden > 0,
+          "ergo_moe_ep_finish: arguments outside the contract");
+  ergo_ep_shared_norms_kernel<<<static_cast<unsigned>(rows), kRowThreads, 0, stream>>>(shared, rnorm, hidden, eps,
+                                                                                        positions);
+  DGPP_CUDA_OK(cudaGetLastError());
+  const int blocks_per_row = (hidden + kRowThreads - 1) / kRowThreads;
+  ergo_ep_finish_kernel<<<static_cast<unsigned>(rows) * static_cast<unsigned>(blocks_per_row), kRowThreads, 0,
+                          stream>>>(routed, shared, rnorm, shared_scale, out, hidden, blocks_per_row, positions);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 

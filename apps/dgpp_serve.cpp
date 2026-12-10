@@ -347,6 +347,11 @@ struct ServeFamily {
       throw std::invalid_argument(std::string("engine.decode_attention_runs false: the ") + name() +
                                   " family's decode rows have no shared walk to turn off (leave the key out)");
   }
+  virtual void set_expert_parallel(bool on) {
+    if (on)
+      throw std::invalid_argument(std::string("engine.expert_parallel true: the ") + name() +
+                                  " family does not support expert-parallel routed experts");
+  }
   // Empty when a pool of `pool_tokens` fits the family's id spaces.
   virtual std::string pool_check(int64_t pool_tokens) const = 0;
   virtual const char* kv_format_name() const = 0;
@@ -1278,14 +1283,18 @@ struct ErgoFamily final : ServeFamily {
     dgpp::ErgoAttentionLayer::set_decode_runs(on);
     dgpp::DFlash2Drafter::set_causal_runs(on);
   }
+  void set_expert_parallel(bool on) override { dgpp::ErgoModel::set_expert_parallel(on); }
   std::string pool_check(int64_t) const override { return ""; }
   const char* kv_format_name() const override { return dgpp::latent_format_name(kv_format); }
   int decode_rows_cap() const override { return dgpp::ErgoModel::decode_rows_cap(); }
   // The widest fold the decode graph records: every route's row of a MoE
-  // layer, [rows x (top_k + 1), hidden].
+  // layer in TP mode, or the sharded embedding's 3-bf16-term fold in EP mode
+  // (where MoE folds only 2 rows: [y_routed | shared_partial]).
   size_t lat_slot_bytes(int decode_rows) const override {
-    return static_cast<size_t>(decode_rows) * static_cast<size_t>(cfg.num_experts_per_tok + 1) *
-           static_cast<size_t>(cfg.hidden_size) * 2;
+    const size_t mult = dgpp::ErgoModel::expert_parallel()
+                            ? size_t{3}
+                            : static_cast<size_t>(cfg.num_experts_per_tok + 1);
+    return static_cast<size_t>(decode_rows) * mult * static_cast<size_t>(cfg.hidden_size) * 2;
   }
   // Amazon's DSpark draft is a checkpoint of its own: engine.dflash_model.
   // engine.dflash_weights fp8: its matrices as fp8, converted at load.
@@ -2363,6 +2372,7 @@ int main(int argc, char** argv) {
   int prefill_idle_budget_tokens = 0;
   int prefill_chunk_tokens = 0;  // engine.prefill_chunk_tokens: the most prompt tokens one forward takes; 0: the family's own
   bool decode_attention_runs = true;  // engine.decode_attention_runs: a request's decode rows walk its keys together
+  bool expert_parallel = false;  // engine.expert_parallel: whole routed experts per rank (Ergo EP mode)
   int decode_gap_target_ms = dgpp::sched::kDefaultDecodeGapTargetMs;
   int first_token_target_ms = dgpp::sched::kDefaultFirstTokenTargetMs;
   dgpp::sched::PrefillLatencyTuning prefill_latency;
@@ -2600,6 +2610,7 @@ int main(int argc, char** argv) {
     prefill_idle_budget_tokens = e.prefill_idle_budget_tokens;
     prefill_chunk_tokens = e.prefill_chunk_tokens;
     decode_attention_runs = e.decode_attention_runs;
+    expert_parallel = e.expert_parallel;
     decode_gap_target_ms = e.decode_gap_target_ms;
     first_token_target_ms = e.first_token_target_ms;
     prefill_latency = e.prefill_latency;
@@ -2787,6 +2798,7 @@ int main(int argc, char** argv) {
     else if (a == "--prefill-idle-budget-tokens") prefill_idle_budget_tokens = std::stoi(next());
     else if (a == "--prefill-chunk-tokens") prefill_chunk_tokens = std::stoi(next());
     else if (a == "--no-decode-attention-runs") decode_attention_runs = false;
+    else if (a == "--expert-parallel") expert_parallel = true;
     else if (a == "--decode-gap-target-ms" || a == "--first-token-target-ms") {
       const std::string value = next();
       int& target = a == "--decode-gap-target-ms" ? decode_gap_target_ms : first_token_target_ms;
@@ -3221,6 +3233,7 @@ int main(int argc, char** argv) {
         ws.prefill_idle_budget_tokens = prefill_idle_budget_tokens;
         ws.prefill_chunk_tokens = prefill_chunk_tokens;
         ws.decode_attention_runs = decode_attention_runs;
+        ws.expert_parallel = expert_parallel;
         ws.decode_gap_target_ms = decode_gap_target_ms;
         ws.first_token_target_ms = first_token_target_ms;
         ws.prefill_latency = prefill_latency;
@@ -3361,6 +3374,7 @@ int main(int argc, char** argv) {
         prefill_idle_budget_tokens = ws.prefill_idle_budget_tokens;
         prefill_chunk_tokens = ws.prefill_chunk_tokens;
         decode_attention_runs = ws.decode_attention_runs;
+        expert_parallel = ws.expert_parallel;
         decode_gap_target_ms = ws.decode_gap_target_ms;
         first_token_target_ms = ws.first_token_target_ms;
         prefill_latency = ws.prefill_latency;
@@ -3889,6 +3903,10 @@ int main(int argc, char** argv) {
     if (!decode_attention_runs) {
       family->set_decode_attention_runs(false);
       DGPP_LOG_INFO("rank {}: every decode row walks its keys alone (engine.decode_attention_runs false)", rank);
+    }
+    if (expert_parallel) {
+      family->set_expert_parallel(true);
+      DGPP_LOG_INFO("rank {}: expert-parallel routed experts enabled (engine.expert_parallel true)", rank);
     }
     if (runtime_adapters) {
       const auto* glm = dynamic_cast<GlmDsaFamily*>(family.get());

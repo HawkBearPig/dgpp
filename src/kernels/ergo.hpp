@@ -168,6 +168,33 @@ void ergo_gather_stage(const uint16_t* src, uint16_t* dst, size_t run_elems, int
 void ergo_prepare_single_routes(const int64_t* position, int32_t* order, uint16_t* routes,
                                 int top_k, int hidden, cudaStream_t stream);
 
+// Single-row EP order: shared expert first (prefetched), then routed slots
+// owned by [expert_begin, expert_end), masking out unowned experts and
+// padding rows (position != nullptr && *position < 0) to -1.
+void ergo_prepare_single_routes_ep(const int32_t* ids, const int64_t* position, int32_t* order,
+                                   int top_k, int expert_begin, int expert_end, cudaStream_t stream);
+
+// EP local routed combine: normalize each locally-owned routed expert output
+// (id in [expert_begin, expert_end)) with its expert_scale, accumulate in
+// fp32 in ascending expert order, and write bf16 out_routed[rows, hidden].
+// Slot mode (slot_row == nullptr): routes has [rows * (top_k + 1), hidden],
+// and out_shared (non-null) receives each row's shared partial (zeroed on
+// padding). Grouped mode (slot_row != nullptr, out_shared == nullptr):
+// locally-owned routed rows live contiguously at routes[local_row0 ..
+// local_row0 + local_rows) and slot_row[t * top_k + j] maps to them.
+void ergo_moe_ep_combine_routed(const uint16_t* routes, const int32_t* ids, const float* weights,
+                                const float* expert_scale, uint16_t* out_routed, uint16_t* out_shared,
+                                float* rnorm, int rows, int hidden, int top_k, int expert_begin,
+                                int expert_end, float eps, cudaStream_t stream,
+                                const int32_t* slot_row = nullptr, int local_row0 = 0, int local_rows = 0,
+                                const int64_t* positions = nullptr);
+
+// EP post-fold finish: normalize the folded shared expert rows with
+// shared_scale and add them to the folded routed rows in bf16.
+void ergo_moe_ep_finish(const uint16_t* routed, const uint16_t* shared, const float* shared_scale,
+                        uint16_t* out, float* rnorm, int rows, int hidden, float eps, cudaStream_t stream,
+                        const int64_t* positions = nullptr);
+
 // Map grouped rows back to token/slot order. The shared segment's token map
 // is supplied when its live rows have been compacted.
 void ergo_route_out_rows(const int32_t* slot_row, int32_t* out_rows, int tokens, int top_k, cudaStream_t stream, const int32_t* shared_rows = nullptr);
