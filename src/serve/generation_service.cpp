@@ -443,9 +443,13 @@ std::string model_object(const ServiceConfig& scfg, const std::string& model_id,
   out.append(reasoning_in_content ? "true" : "false");
   out.append(",\"effort_mapping\":{");
   bool first = true;
-  for (const char* effort : {"none", "minimal", "low", "medium", "high", "xhigh", "max"}) {
+  // The API's names, then the family's own word for no reasoning when its
+  // template has one. A name the model does not take is absent.
+  std::vector<std::string> efforts{"none", "minimal", "low", "medium", "high", "xhigh", "max"};
+  if (!frontend.reasoning_off_name().empty()) efforts.emplace_back(frontend.reasoning_off_name());
+  for (const std::string& effort : efforts) {
     try {
-      auto settings = frontend.reasoning_settings(effort);
+      auto settings = frontend.reasoning_settings(effort == frontend.reasoning_off_name() ? "none" : effort);
       if (!first) out += ',';
       first = false;
       append_json_string(&out, effort); out += ":{";
@@ -586,9 +590,9 @@ GenerationService::GenerationService(const ServiceConfig& cfg,
           !frontend_->template_reads("enable_thinking"))
         throw std::invalid_argument(where + ": this template has no thinking switch");
     } else if (m.key == "reasoning_effort") {
-      if (!m.value.is_string() || !valid_reasoning_effort(m.value.as_string()))
+      if (!m.value.is_string() || !request_reasoning_effort(m.value.as_string()))
         throw std::invalid_argument(where + ": unsupported reasoning effort");
-      (void)frontend_->reasoning_settings(m.value.as_string());
+      (void)frontend_->reasoning_settings(*request_reasoning_effort(m.value.as_string()));
     } else {
       throw std::invalid_argument(where + ": unsupported template parameter");
     }
@@ -940,6 +944,13 @@ namespace {
 constexpr int kMaxChoices = 128;         // OpenAI's schema bound; queue capacity still applies
 constexpr size_t kMaxLogitBias = 1024;   // logit_bias entries
 }  // namespace
+
+std::optional<std::string> GenerationService::request_reasoning_effort(std::string_view name) const {
+  if (valid_reasoning_effort(name)) return std::string(name);
+  const std::string_view off = frontend_->reasoning_off_name();
+  if (!off.empty() && name == off) return std::string("none");
+  return std::nullopt;
+}
 
 bool GenerationService::parse_n(const dgpp::minijson::Value& body,
                                 PreparedRequest& w, int* n) {
@@ -1571,10 +1582,10 @@ bool GenerationService::parse_chat(const dgpp::minijson::Value& body, PreparedRe
   // ---- reasoning_effort / chat_template_kwargs --------------------------
   std::optional<std::string> effort;
   if (const Value* re = optional_field(body, "reasoning_effort")) {
-    if (!re->is_string() || !valid_reasoning_effort(re->as_string()))
+    if (re->is_string()) effort = request_reasoning_effort(re->as_string());
+    if (!effort)
       return refuse("reasoning_effort must be none, minimal, low, medium, high, xhigh or max",
                     "reasoning_effort");
-    effort = std::string(re->as_string());
   }
   // Merge by exact key before validating/rendering. Explicit false is an
   // override; an omitted key inherits its server default. Top-level history
@@ -1607,14 +1618,16 @@ bool GenerationService::parse_chat(const dgpp::minijson::Value& body, PreparedRe
       // conflict checks are applied, including for preserve_reasoning.
       extra.push_back(m);
     } else if (m.key == "reasoning_effort") {
-      if (!m.value.is_string() || !valid_reasoning_effort(m.value.as_string()))
+      const std::optional<std::string> named =
+          m.value.is_string() ? request_reasoning_effort(m.value.as_string()) : std::nullopt;
+      if (!named)
         return refuse(where + " must be none, minimal, low, medium, high, xhigh or max",
                       where);
-      if (effort.has_value() && *effort != m.value.as_string())
+      if (effort.has_value() && *effort != *named)
         return refuse("reasoning_effort and chat_template_kwargs."
                       "reasoning_effort disagree; send one",
                       where);
-      effort = std::string(m.value.as_string());
+      effort = named;
     } else if (m.key == "enable_thinking") {
       // A knob of the templates that read it (Qwen3.8-Flash-Next,
       // GLM-4.7: false closes the think block in the generation prompt);

@@ -273,7 +273,8 @@ Grammar formats require an engine with constrained decoding.
 | Model/template | Mapping |
 | --- | --- |
 | GLM effort-aware templates | minimal/low → low; medium/high → high; xhigh/max → max. `none` requires a native thinking switch and is rejected when thinking is always on. |
-| Qwen effort-aware templates | minimal/low → low; medium → medium; high/xhigh/max → xhigh; none → `enable_thinking: false`. |
+| Qwen3.8 effort-aware templates | minimal/low → low; medium → medium; high/xhigh/max → xhigh; none → `enable_thinking: false`. |
+| Qwen4-35B-A3B | low, high and xhigh pass through as themselves. `off` and `none` disable thinking. The model has no other level, so minimal, medium and max are rejected. |
 | DeepSeek-V4.1 | none → chat mode; minimal/low/medium/high/xhigh/max → native budgets 25/50/62/75/100/100. |
 | MiniMax M3.1 | minimal/low → low; medium → medium; high → high; xhigh/max → max. Thinking is adaptive. `none` and explicit thinking switches are unsupported. |
 | Templates with only a thinking switch | none disables thinking; positive efforts enable it without inventing additional budget levels. |

@@ -14,7 +14,11 @@
 // up by text among the tokenizer's added tokens at construction — the
 // service's parser keys on their ids, the forced tool_choice prefix on
 // their text.
+#include <algorithm>
+#include <stdexcept>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 #include "loaders/minijson.hpp"
@@ -55,7 +59,40 @@ class TextFrontend : public ModelFrontend {
 
   bool template_reads(std::string_view name) const override { return tpl_->reads(name); }
 
+  // The family's declaration that its template takes its own effort names
+  // (ServeFamily::reasoning_efforts): the positive levels, and `off` when
+  // the template has a word of its own for no reasoning. A request then
+  // names one of these levels and gets that level. Every other name is
+  // refused, so no level stands in for another. Without a declaration the
+  // API's names map onto the template's tool format (below).
+  void declare_reasoning_efforts(std::vector<std::string> levels, std::string off = {}) {
+    if (levels.empty() || !tpl_->reads("reasoning_effort"))
+      throw std::invalid_argument("TextFrontend: declared reasoning efforts need a template that reads reasoning_effort");
+    if (!off.empty() && !tpl_->reads("enable_thinking"))
+      throw std::invalid_argument("TextFrontend: a declared off word needs a template with a thinking switch");
+    efforts_ = std::move(levels);
+    effort_off_ = std::move(off);
+  }
+  std::string_view reasoning_off_name() const override { return effort_off_; }
+
   ReasoningSettings reasoning_settings(std::string_view effort) const override {
+    if (!efforts_.empty()) {
+      ReasoningSettings declared;
+      if (effort == "none" || (!effort_off_.empty() && effort == effort_off_)) {
+        if (!tpl_->reads("enable_thinking")) throw std::invalid_argument("this model cannot disable reasoning");
+        declared.enable_thinking = false;
+        return declared;
+      }
+      if (std::find(efforts_.begin(), efforts_.end(), effort) == efforts_.end()) {
+        std::string names;
+        for (const std::string& level : efforts_) names += (names.empty() ? "" : ", ") + level;
+        throw std::invalid_argument("this model has no " + std::string(effort) + " reasoning effort; it takes " + names +
+                                    (effort_off_.empty() ? "" : ", and " + effort_off_ + " or none for no reasoning"));
+      }
+      if (tpl_->reads("enable_thinking")) declared.enable_thinking = true;
+      declared.effort = std::string(effort);
+      return declared;
+    }
     // Inkling 2's template takes every effort name itself, "none" included
     // (a thinking effort level of 0, which lowers the reasoning without
     // switching it off). It reads no thinking switch.
@@ -107,6 +144,8 @@ class TextFrontend : public ModelFrontend {
   const dgpp::text::Tokenizer* tok_;
   const dgpp::text::ChatTemplate* tpl_;
   dgpp::text::ChatMarkers markers_;
+  std::vector<std::string> efforts_;  // the family's own positive levels; empty: the tool format's map
+  std::string effort_off_;            // the template's own word for no reasoning, when it has one
 };
 
 // The DeepSeek-V4.1 frontend (docs/deepseek_v41_flash_plan.md G6): the

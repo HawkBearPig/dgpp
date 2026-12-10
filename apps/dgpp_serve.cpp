@@ -363,6 +363,16 @@ struct ServeFamily {
   // to the frontend's markers and the grammar vocabulary
   // (ChatMarkers::model_opens_thinking); a prompt's tokens never decide it.
   virtual bool model_opens_thinking() const { return false; }
+  // The reasoning effort names of the family's chat template, when the
+  // template takes its own set: the positive levels, and the template's own
+  // word for no reasoning. A request then gets the level it names and any
+  // other name is refused (TextFrontend::declare_reasoning_efforts). Empty
+  // levels: the frontend maps the API's names for the template's tool format.
+  struct ReasoningEfforts {
+    std::vector<std::string> levels;
+    std::string off;
+  };
+  virtual ReasoningEfforts reasoning_efforts() const { return {}; }
   // The decode rows the family serves in one fixed batch at most (2026-09-10,
   // engine/decode_outputs.hpp): the session-core families take the derived
   // shape up to kDecodeRowsMax; GLM-5.3-Flash takes it up to 32 since
@@ -583,6 +593,13 @@ struct QwenFamily final : ServeFamily {
     }
   }
   const char* name() const override { return name_; }
+  // Qwen4-35B-A3B's template takes low, high and xhigh, and off for no
+  // reasoning (its model card's levels). Qwen3.8-Flash-Next's low, medium
+  // and xhigh stay on the frontend's map.
+  ReasoningEfforts reasoning_efforts() const override {
+    if (std::string_view(name_) == "qwen4_moe") return {{"low", "high", "xhigh"}, "off"};
+    return {};
+  }
   int64_t vocab_size() const override { return cfg.vocab_size; }
   const std::vector<int64_t>& eos_token_ids() const override { return cfg.eos_token_ids; }
   int64_t block_tokens() const override { return dgpp::QwenModel::kv_block_tokens_static(); }
@@ -1792,7 +1809,7 @@ int serve_openai(dgpp::sched::SchedulerEngine* engine, int64_t vocab_size,
                  bool no_eos, double boot_s,
                  dgpp::serve::JournalWriter* journal,
                  dgpp::serve::OpStreamObserver* oplog, const std::string& family_name,
-                 bool model_opens_thinking,
+                 bool model_opens_thinking, const ServeFamily::ReasoningEfforts& reasoning_efforts,
                  const std::atomic<uint64_t>* collective_progress = nullptr) {
   const dgpp::text::Tokenizer tok = dgpp::text::Tokenizer::load(
       checkpoint_text_asset(ckpt, "tokenizer.json").string(), k.tokenizer_word_cache_entries);
@@ -1855,6 +1872,17 @@ int serve_openai(dgpp::sched::SchedulerEngine* engine, int64_t vocab_size,
     }
     frontend = vision_frontend ? std::move(vision_frontend)
                                : std::make_unique<dgpp::serve::TextFrontend>(&tok, &*tpl, model_opens_thinking);
+    if (!reasoning_efforts.levels.empty()) {
+      // Every template frontend is a TextFrontend (the vision ones derive
+      // from it).
+      static_cast<dgpp::serve::TextFrontend&>(*frontend).declare_reasoning_efforts(reasoning_efforts.levels,
+                                                                                    reasoning_efforts.off);
+      std::string names;
+      for (const std::string& level : reasoning_efforts.levels) names += (names.empty() ? "" : ", ") + level;
+      DGPP_LOG_INFO("serve: the {} template takes the reasoning efforts {}{} (the family's declaration); "
+                    "other names are refused",
+                    family_name, names, reasoning_efforts.off.empty() ? "" : " and " + reasoning_efforts.off);
+    }
     if (model_opens_thinking)
       DGPP_LOG_INFO("serve: the {} template leaves the reasoning block to the model (the family's declaration)",
                     family_name);
@@ -4862,7 +4890,8 @@ int main(int argc, char** argv) {
         open_ops_file(&oplog, "serve_rank0.ops");
         const int rc = serve_openai(engine_ptr(), family->vocab_size(), generation_eos, ckpt,
                                     model_display, knobs, no_eos, boot_s(), journal ? &*journal : nullptr, &oplog,
-                                    family->name(), family->model_opens_thinking(), &bus->completion_epoch());
+                                    family->name(), family->model_opens_thinking(), family->reasoning_efforts(),
+                                    &bus->completion_epoch());
         engine_release();
         cudaFreeHost(pick_scratch);
         bus->stop();
@@ -4909,7 +4938,8 @@ int main(int argc, char** argv) {
     enable_nvme_cache(engine.get());
     const int rc = serve_openai(engine.get(), family->vocab_size(), generation_eos, ckpt,
                                 model_display, knobs, no_eos, boot_s(), /*journal=*/nullptr,
-                                /*oplog=*/nullptr, family->name(), family->model_opens_thinking());
+                                /*oplog=*/nullptr, family->name(), family->model_opens_thinking(),
+                                family->reasoning_efforts());
     engine.reset();
     family->destroy_model();
     return rc;
