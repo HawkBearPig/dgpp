@@ -6,18 +6,21 @@ project procedures and design guidance live in `docs/`.
 ## Unreleased
 
 - **Sparks cabled to each other, without a switch.** Four DGX Sparks joined
-  by three cables in a chain form a world, on hardware RDMA between every
-  pair. A node in the middle of a chain has a different neighbour on each
-  port, and one device had to reach every peer. `DGPP_ROCE_PEER_DEVICES`,
-  set per node in `DGPP_NODE_OVERRIDES`, says which device leads to which
-  node. The bus opens that device next to the lane device and creates the
-  peer's queue pairs on it. The launcher turns node names into ranks, and
-  the doctor checks these devices the way it checks lane devices. Such a
-  node takes one lane. Every rank sees the layout in the rendezvous table
-  and paces its bulk queue pairs at the two-lane share. Discovery and
-  guided setup read the device for each peer from the nodes' host routes.
-  "Without a switch" in `docs/networking.md` has the setting and the
-  forwarding that the middle nodes' cards do.
+  by three cables in a chain, or by four in a ring, form a world, on
+  hardware RDMA between every pair. A node in the middle of a chain has a
+  different neighbour on each port, and one device had to reach every peer.
+  `DGPP_ROCE_PEER_DEVICES`, set per node in `DGPP_NODE_OVERRIDES`, says
+  which device leads to which node. The bus opens that device next to the
+  lane device and creates the peer's queue pairs on it. The launcher turns
+  node names into ranks, and the doctor checks these devices the way it
+  checks lane devices. Such a node takes one lane. Every rank sees the
+  layout in the rendezvous table and paces its bulk queue pairs for one
+  PCIe function and the most peers a port carries: 28.3 Gb/s on a chain of
+  four, 42.5 on a ring. Discovery and guided setup read the device for each
+  peer from the nodes' host routes, the end nodes of a chain included, and
+  take a port's GID from the routes' source address where the port carries
+  two. "Without a switch" in `docs/networking.md` has the setting, both
+  layouts and the forwarding that the middle nodes' cards do.
 - **Chat templates take the `list`, `unique` and `sort` filters.** Newer GLM
   templates order tool responses with them, and the engine refused such a
   template as unsupported. `unique` reads string lists. `sort` reads string
@@ -48,6 +51,16 @@ project procedures and design guidance live in `docs/`.
   the 3.08 bpw template has 1.3 GiB available while it serves, where it
   had 0.4. The engine logs any graph it records after the warm-up and
   counts them when it stops.
+- **A first boot gets the time it takes to build weight images.** `up`
+  waited 600 s for rank 0 to serve and then stopped every rank. A first
+  boot builds each rank's weight image from the checkpoint, and on one set
+  of four Sparks that took 19.5 minutes. The launcher now waits up to an
+  hour when rank 0's log shows an image with layers missing, and says so.
+  `up --ready-timeout SECONDS` sets the wait.
+- **`scripts/roce_counters.sh snapshot` names a node it could not read.** A
+  node that refused SSH was left out of the snapshot without a word, and
+  the comparison then had nothing for it. The script now names the node on
+  stderr and exits 1.
 
 ## v0.3.6 — 2026-12-09
 

@@ -779,10 +779,12 @@ struct CollectiveBus::Impl {
 
   BusRankExchange ex_{};  // our frame, built once during start()
   // The port rate a derived bulk pace came from (0: the caller fixed the
-  // pace, or no rate could be read), and whether the rendezvous table shows
-  // a world without a switch (bus_world_is_split).
+  // pace, or no rate could be read), whether the rendezvous table shows
+  // a world without a switch (bus_world_is_split), and the most peers one
+  // device carries there (bus_busiest_device_peers).
   double pace_port_gbps = 0.0;
   bool split_world = false;
+  size_t split_peers = 0;
   int64_t gt_offset_ns = 0;  // %globaltimer - CLOCK_MONOTONIC (start())
 
   // ---- helpers -----------------------------------------------------------
@@ -3624,6 +3626,7 @@ struct CollectiveBus::Impl {
   // initial receive pairs — the full initial credit grant.
   void install_table(const std::vector<BusRankExchange>& table) {
     split_world = bus_world_is_split(table.data(), table.size());
+    split_peers = split_world ? bus_busiest_device_peers(table.data(), table.size()) : 0;
     for (size_t p = 0; p < peer_ranks.size(); ++p) {
       const int peer_rank = peer_ranks[p];
       const BusRankExchange& peer_frame =
@@ -3879,7 +3882,7 @@ bool CollectiveBus::start(std::string* error) {
     if (port_gbps > 0) {
       impl.pace_port_gbps = port_gbps;
       impl.opt.bulk_pace_gbps =
-          bus_derived_bulk_pace_gbps(port_gbps, opt.world_size, opt.lane_devices.size(), false);
+          bus_derived_bulk_pace_gbps(port_gbps, opt.world_size, opt.lane_devices.size(), 0);
     } else {
       impl.opt.bulk_pace_gbps = 28.0;  // the measured four-node value
       DGPP_LOG_WARN(
@@ -3947,14 +3950,16 @@ bool CollectiveBus::start(std::string* error) {
         *error = "bus bring-up failed on at least one lane (see log)";
         return false;
       }
-  // A world without a switch paces for one PCIe function. Every rank reads
-  // that off the same table, the ranks with no peer device of their own
-  // included, and the engine thread that paces has not started yet.
+  // A world without a switch paces for one PCIe function and the most
+  // peers a device carries. Every rank reads both off the same table, the
+  // ranks with no peer device of their own included, and the engine thread
+  // that paces has not started yet.
   if (impl.split_world && impl.pace_port_gbps > 0) {
     impl.opt.bulk_pace_gbps = bus_derived_bulk_pace_gbps(impl.pace_port_gbps, opt.world_size,
-                                                         opt.lane_devices.size(), true);
-    DGPP_LOG_INFO("bus: rank {} is in a world without a switch; bulk pace {:.1f} Gb/s per QP",
-                  opt.my_rank, impl.opt.bulk_pace_gbps);
+                                                         opt.lane_devices.size(), impl.split_peers);
+    DGPP_LOG_INFO("bus: rank {} is in a world without a switch, at most {} peer(s) behind one device; "
+                  "bulk pace {:.1f} Gb/s per QP",
+                  opt.my_rank, impl.split_peers, impl.opt.bulk_pace_gbps);
   }
 
   // Collective-mode plumbing (§6.3): the shared control cell and the

@@ -382,6 +382,14 @@ the head process every two seconds; an exit reports its status and ten
 untruncated trailing log lines, then triggers peer cleanup. A living process
 that does not become ready still reaches the journal or HTTP timeout.
 
+The HTTP wait is 600 s, or 1,200 s with
+`engine.runtime_adapter_verify_weights`. A first boot builds every rank's
+weight image from the checkpoint and can need longer than that. When rank 0's
+log shows an image with layers missing, the launcher says so and waits up to
+an hour. `up --ready-timeout SECONDS` sets the wait yourself, which a boot
+needs when only a peer has an image to build. A boot that is stopped keeps
+the layers it wrote, and the next one builds the rest.
+
 `engine.kv_capacity` is one shared token pool across request slots, not a
 per-slot allocation multiplied by `engine.max_concurrency`. Four simultaneous
 262,144-token requests need 1,048,576 tokens plus prefix-snapshot bookkeeping

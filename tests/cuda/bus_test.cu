@@ -1475,13 +1475,16 @@ void scenario_allreduce_bulk() {
 void scenario_peer_devices() {
   // Nodes cabled to each other without a switch reach some peers through
   // another device (BusOptions::peer_devices). A loopback world has no
-  // cables, but it can put one pair of ranks on the node's second device:
-  // ranks 0 and 2 of a one-lane world of four name it for each other, and
-  // every other pair stays on the first. Each of the two then holds a second
+  // cables, but it can put pairs of ranks on the node's second device, in
+  // the two layouts four nodes can form. As a chain: ranks 0 and 2 of a
+  // one-lane world name the second device for each other, and ranks 1 and 3
+  // keep all three peers behind the first, as the end nodes of a chain do.
+  // As a ring: every rank names it for one peer (0 with 3, 1 with 2), so no
+  // device carries more than two. A rank with such a peer holds a second
   // device with its own staging registration and queue pairs, and the
-  // rendezvous table carries two GIDs for them. Both collective classes must
-  // stay bitwise, and every rank must pace for a world without a switch,
-  // ranks 1 and 3 with no setting of their own included.
+  // rendezvous table carries two GIDs for it. Both collective classes must
+  // stay bitwise, and every rank must pace for the layout the table shows,
+  // the ranks with no setting of their own included.
   const std::vector<std::string> devices = base_options(0, 29915).lane_devices;
   if (devices.size() < 2) {
     DGPP_LOG_INFO("scenario peer_devices: skipped, this node has one lane device");
@@ -1504,25 +1507,6 @@ void scenario_peer_devices() {
     }
   }
 
-  auto buses = start_world(world, port, /*one_lane=*/true, /*rank0_pass_delay_us=*/0, 8192,
-                           /*rank0_flight_park_decoy=*/false, [&devices](int rank, BusOptions& o) {
-                             if (rank == 0) o.peer_devices = "2=" + devices[1];
-                             if (rank == 2) o.peer_devices = "0=" + devices[1];
-                           });
-  if (buses.empty()) {
-    DGPP_LOG_ERROR("peer devices: the world with a second device failed to start");
-    g_failures += failures + 1;
-    return;
-  }
-  // A derived pace halves: one lane paces as one of two. A pace the bus
-  // could not derive (no port rate) stays what it was.
-  const double split_pace = buses[0]->bulk_pace_gbps();
-  for (auto& bus : buses)
-    CHECK(bus->bulk_pace_gbps() == split_pace, "every rank of a world must agree on its bulk pace");
-  CHECK(std::abs(split_pace * 2 - plain_pace) <= 1e-9 * plain_pace || (plain_pace == 28.0 && split_pace == 28.0),
-        "a world without a switch must pace a lane as one of two: " + std::to_string(split_pace) + " against " +
-            std::to_string(plain_pace) + " behind a switch");
-
   // A multi-segment buffer with a partial tail stripe, through the bulk
   // machine and the latency-chunked path.
   const size_t stripe = 262144 / 2;
@@ -1535,23 +1519,56 @@ void scenario_peer_devices() {
     for (int r = 0; r < world; ++r) acc += dgpp::net::bf16_to_f32(all_src[static_cast<size_t>(r)][i]);
     want[i] = dgpp::net::bf16_from_f32_rne(acc);
   }
-  std::vector<std::thread> workers;
-  std::vector<int> rank_failures(static_cast<size_t>(world), 0);
-  for (int r = 0; r < world; ++r)
-    workers.emplace_back([&, r] {
-      rank_failures[static_cast<size_t>(r)] =
-          allreduce_bulk_rank_work(*buses[static_cast<size_t>(r)], world, r, elems, 2, &want);
-    });
-  for (auto& t : workers) t.join();
-  int world_failures = 0;
-  for (int r = 0; r < world; ++r) world_failures += rank_failures[static_cast<size_t>(r)];
-  CHECK(world_failures == 0,
-        "peer devices: " + std::to_string(world_failures) + " collective failures with one pair on " + devices[1]);
-  for (auto& bus : buses) bus->quiesce();
-  for (auto& bus : buses) bus->stop();
+
+  // The peer each rank reaches through the second device (-1: none), and the
+  // derived pace as a share of the one-lane pace behind a switch. Three peers
+  // behind one device pace a lane as one of two. Two behind the busiest
+  // device divide one function's share between them: three quarters.
+  struct Layout {
+    const char* name;
+    int partner[4];
+    double share;
+  };
+  const Layout layouts[] = {{"chain", {2, -1, 0, -1}, 0.5}, {"ring", {3, 2, 1, 0}, 0.75}};
+  for (const Layout& layout : layouts) {
+    auto buses = start_world(world, port, /*one_lane=*/true, /*rank0_pass_delay_us=*/0, 8192,
+                             /*rank0_flight_park_decoy=*/false, [&devices, &layout](int rank, BusOptions& o) {
+                               if (layout.partner[rank] >= 0)
+                                 o.peer_devices = std::to_string(layout.partner[rank]) + "=" + devices[1];
+                             });
+    if (buses.empty()) {
+      DGPP_LOG_ERROR("peer devices: the {} world with a second device failed to start", layout.name);
+      ++failures;
+      continue;
+    }
+    // A pace the bus could not derive (no port rate) stays what it was.
+    const double split_pace = buses[0]->bulk_pace_gbps();
+    for (auto& bus : buses)
+      CHECK(bus->bulk_pace_gbps() == split_pace, "every rank of a world must agree on its bulk pace");
+    CHECK(std::abs(split_pace - plain_pace * layout.share) <= 1e-9 * plain_pace ||
+              (plain_pace == 28.0 && split_pace == 28.0),
+          std::string("a world without a switch cabled as a ") + layout.name + " must pace at " +
+              std::to_string(layout.share) + " of the one-lane pace: " + std::to_string(split_pace) + " against " +
+              std::to_string(plain_pace) + " behind a switch");
+
+    std::vector<std::thread> workers;
+    std::vector<int> rank_failures(static_cast<size_t>(world), 0);
+    for (int r = 0; r < world; ++r)
+      workers.emplace_back([&, r] {
+        rank_failures[static_cast<size_t>(r)] =
+            allreduce_bulk_rank_work(*buses[static_cast<size_t>(r)], world, r, elems, 2, &want);
+      });
+    for (auto& t : workers) t.join();
+    int world_failures = 0;
+    for (int r = 0; r < world; ++r) world_failures += rank_failures[static_cast<size_t>(r)];
+    CHECK(world_failures == 0, std::string("peer devices: ") + std::to_string(world_failures) +
+                                   " collective failures in the " + layout.name + " layout on " + devices[1]);
+    for (auto& bus : buses) bus->quiesce();
+    for (auto& bus : buses) bus->stop();
+    DGPP_LOG_INFO("scenario peer_devices: {} layout through {} and {}, pace {:.1f} against {:.1f} Gb/s", layout.name,
+                  devices[0], devices[1], split_pace, plain_pace);
+  }
   g_failures += failures;
-  DGPP_LOG_INFO("scenario peer_devices: ranks 0 and 2 through {}, the rest through {}, pace {:.1f} against {:.1f} Gb/s",
-                devices[1], devices[0], split_pace, plain_pace);
 }
 
 // One rank's share of a graph-era run (§6.2): the decode step's fixed

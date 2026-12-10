@@ -477,6 +477,49 @@ class LauncherScanTest(unittest.TestCase):
                         redirect_stdout(io.StringIO()):
                     self.assertEqual(cluster.start_ranks(), 0)
                 self.assertEqual(wait.call_args.args[2], expected)
+                # A boot that builds its weight image may take an hour.
+                self.assertEqual(wait.call_args.kwargs, {"build_timeout_s": 3600})
+        # A wait the operator set is the whole wait, whatever the boot does.
+        cluster.ready_timeout = 900
+        with patch.object(cluster, "boot_head", return_value=object()), \
+                patch.object(cluster, "wait_log", return_value=True) as wait, redirect_stdout(io.StringIO()):
+            self.assertEqual(cluster.start_ranks(), 0)
+        self.assertEqual((wait.call_args.args[2], wait.call_args.kwargs), (900, {"build_timeout_s": None}))
+
+    def test_a_boot_that_builds_its_weight_image_gets_longer(self):
+        namespace = self.namespace("building", "org/model")
+        cluster = self.cluster(namespace)
+        proc = self.launch(namespace)
+        log = namespace / "serve_r0.log"
+        clock = [0.0]
+
+        def advance(seconds):
+            clock[0] += seconds
+
+        def wait(line, **options):
+            log.write_text(line)
+            clock[0] = 0.0
+            with patch("time.monotonic", side_effect=lambda: clock[0]), \
+                    patch("time.sleep", side_effect=advance), redirect_stdout(io.StringIO()) as output:
+                self.assertFalse(cluster.wait_log(log, "listening on :18080", 600, "rank 0 serving", proc, **options))
+            return clock[0], output.getvalue()
+
+        building = "INFO  ergo loader: rank 0 resident image /cache/4a741f93.img — 12/64 layers present, direct I/O\n"
+        # An image with every layer present loads in seconds, and the wait stays what it was.
+        elapsed, out = wait(building.replace("12/64", "64/64"), build_timeout_s=3600)
+        self.assertEqual(elapsed, 600)
+        self.assertIn("TIMEOUT waiting for rank 0 serving (600s)", out)
+        # Missing layers are built from the checkpoint before the rank serves.
+        elapsed, out = wait(building, build_timeout_s=3600)
+        self.assertEqual(elapsed, 3600)
+        self.assertEqual(out.count("rank 0 is building its weight image (12 of 64 layers present)"), 1)
+        self.assertIn("TIMEOUT waiting for rank 0 serving (3600s)", out)
+        # Without the allowance the wait is the one that was asked for.
+        self.assertEqual(wait(building)[0], 600)
+        # The loaders write the line this reads.
+        for source in ("src/loaders/resident_stream.hpp", "src/models/glm/loader.cpp"):
+            with self.subTest(source=source):
+                self.assertIn("resident image {} — {}/{} layers present", (ROOT / source).read_text())
 
     def test_peer_staging_cleans_stale_streams_in_bash(self):
         self.check_peer_staging(["bash"])

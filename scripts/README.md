@@ -181,7 +181,7 @@ the test. They are not passive checks against an existing production service.
 | File | What it does | When to use it |
 | --- | --- | --- |
 | [node_probe.sh](node_probe.sh) | Samples local memory-pressure counters, GPU clocks/power/throttling, CPU utilization, and busy processes once per second. | Record host conditions alongside a latency or soak run; it runs until stopped. |
-| [roce_counters.sh](roce_counters.sh) | Takes hardware-counter snapshots over SSH for the selected nodes, or delegates comparison of saved snapshots to `roce_report.py`. | Measure network traffic, retransmissions, congestion notifications, and discards around a run. |
+| [roce_counters.sh](roce_counters.sh) | Takes hardware-counter snapshots over SSH for the selected nodes, or delegates comparison of saved snapshots to `roce_report.py`. A snapshot names any node it could not read and exits 1. | Measure network traffic, retransmissions, congestion notifications, and discards around a run. |
 | [soak.sh](soak.sh) | Repeatedly starts two-node `bus_check` sessions with concurrent bulk traffic and latency probes at rotating transfer sizes. | Stress collective transport independently of serving. Uses the first two site nodes; the peer binary must already be staged. |
 
 ## Offline analysis and shared helpers
