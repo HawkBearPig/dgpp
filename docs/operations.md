@@ -382,6 +382,14 @@ the head process every two seconds; an exit reports its status and ten
 untruncated trailing log lines, then triggers peer cleanup. A living process
 that does not become ready still reaches the journal or HTTP timeout.
 
+The HTTP wait is 600 s, or 1,200 s with
+`engine.runtime_adapter_verify_weights`. A first boot builds every rank's
+weight image from the checkpoint and can need longer than that. When rank 0's
+log shows an image with layers missing, the launcher says so and waits up to
+an hour. `up --ready-timeout SECONDS` sets the wait yourself, which a boot
+needs when only a peer has an image to build. A boot that is stopped keeps
+the layers it wrote, and the next one builds the rest.
+
 `engine.kv_capacity` is one shared token pool across request slots, not a
 per-slot allocation multiplied by `engine.max_concurrency`. Four simultaneous
 262,144-token requests need 1,048,576 tokens plus prefix-snapshot bookkeeping
@@ -1249,8 +1257,10 @@ longer and decode at 32K–512K of context 3–8 % slower per pass. The keys'
 documentation is in [configuration](configuration.md#deepseek-v41-index-budget).
 
 **The opt-in prefill levers** (`engine.prefill_bf16_partials`,
-`engine.prefill_fold_scales`, `engine.prefill_fp8_gemm`; `--prefill-bf16-partials`,
-`--prefill-fold-scales`, `--prefill-fp8-gemm`; each default off) trade the
+`engine.prefill_fold_scales`, `engine.prefill_fp8_gemm`,
+`engine.prefill_fp8_experts`; `--prefill-bf16-partials`,
+`--prefill-fold-scales`, `--prefill-fp8-gemm`, `--prefill-fp8-experts`;
+each default off) trade the
 prefill's exact arithmetic for speed within the quantized model's tolerance
 — none is bitwise the default chain, so a deployment that turns one on can
 serve transcripts that differ from the default's; the benchmarks list a
@@ -1271,7 +1281,14 @@ setting (the config digest carries them). Measured on the AutoRound hybrid
 cold prefill, the fp8 GEMM 0 to −3 %, the fold no gain (+3 % at 32K); the
 first two together −3 to −6 % with HumanEval / GSM8K / extraction inside the
 default chain's band, which is why the AutoRound template turns those two
-on and no template turns on the fold.
+on and no template turns on the fold. `prefill_fp8_experts` is the Qwen4
+family's routed-expert setting, and the other families refuse it by name.
+It re-encodes the block-FP8 experts at load to power-of-two scales and runs
+the prefill's routed multiplies on the block-scaled tensor cores. Decode
+reads the re-encoded weights as well, so it is the one setting of this
+group that also changes decode. No template turns it on. The config digest
+names each of these settings when it is on, so a persistent NVMe cache
+written under one of them is not adopted without it.
 
 **The expert GEMM's form and companions** (`engine.expert_gemm`,
 `engine.expert_gemm_prefetch`, `engine.expert_tile_list`,

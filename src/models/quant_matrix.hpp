@@ -39,6 +39,13 @@ struct QuantMatrix {
   // CUtensorMap is `struct CUtensorMap_st`, forward-declared above so host-only
   // readers of this header need no CUDA include path.)
   const ::CUtensorMap_st* tma = nullptr;
+  // The 128 x 128 F32 grid beside a 32 x 32 grid that loaders/fp8_ue8m0
+  // wrote (engine.prefill_fp8_experts): the same power-of-two values, one
+  // cell per source block, so the decode GEMV's scale reads stay as dense as
+  // the checkpoint's own grid. Null for every other matrix. A reader of it
+  // takes 128 x 128 blocks (rs = cs = 7). It sits after the members a matrix
+  // built by position names (payload, scales, the e8m0 grid, rows, cols).
+  const float* scales_compact = nullptr;
   int64_t scale_rows() const { return (rows + scale_block_rows - 1) / scale_block_rows; }
   int64_t scale_cols() const { return (cols + scale_block_cols - 1) / scale_block_cols; }
   size_t scale_bytes() const {

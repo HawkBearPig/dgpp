@@ -669,11 +669,13 @@ void DFlash2Drafter::block_layers(int slots, const int* reqs, bool capture) {
       const uint16_t* krow = df_qkv_ + ro * qkv_stride + QW;
       paged_kv_append(krow, qkv_stride, krow + KV, qkv_stride, df_zero_, df_pos_ + ro, QR, table, 1, bt,
                     KVH, HD, plane.k, plane.v, nullptr, nullptr, h_.stream);
-      // The split-key form: the row's 2K window in parallel ranges.
+      // The split-key form: the row's 2K window in parallel ranges. A
+      // causal drafter's rows read the block's rows up to their own.
       dflash2_block_attn_split(df_q_ + ro * QW, QW, plane.k, plane.v, table, bt, bpr, QR,
                                cfg_.sliding_window, df_pos_ + ro, QR, NH, KVH, HD, scale,
                                df_attn_part_ + ro * static_cast<size_t>(NH) * dflash2_block_attn_splits() * 130,
-                               df_attn_ + ro * QW, h_.stream);
+                               df_attn_ + ro * QW, h_.stream, /*fp32_p=*/false,
+                               /*block_window=*/false, cfg_.block_causal);
     }
     uint16_t* ao = stage(df_o_, H);
     if (w.o_fp8 != nullptr)

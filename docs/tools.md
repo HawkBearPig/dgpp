@@ -92,7 +92,9 @@ Chat `reasoning_effort` accepts `minimal`, `low`, `medium`, `high` and
 `xhigh`, either at the top level or in `chat_template_kwargs`. The Qwen
 frontend maps minimal to low and high to xhigh; low, medium and xhigh pass
 through. Qwen's checkpoint template adds short/extended thinking instructions
-for low/xhigh, while medium uses its neutral thinking prompt. Other model
+for low/xhigh, while medium uses its neutral thinking prompt. Qwen4-35B-A3B
+takes its own levels (low, high, xhigh, and off for no reasoning) and the
+server refuses any other name for it. Other model
 families receive the requested name unchanged and apply their own template.
 Inkling 2's template also reads `none` and `max` and writes the level it maps
 a name to into the prompt. Its `none` is the lowest level and does not switch

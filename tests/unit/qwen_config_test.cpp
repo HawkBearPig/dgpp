@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 
 #include "common/test.hpp"
 #include "loaders/architecture.hpp"
@@ -12,6 +13,7 @@
 #include "models/glm/config.hpp"
 #include "models/qwen/binding.hpp"
 #include "models/qwen/config.hpp"
+#include "qwen4_moe_config_json.hpp"
 
 namespace {
 
@@ -103,6 +105,9 @@ DGPP_TEST(qwen_config_parses_the_release) {
   require(c.hyper_width() == 10240, "4 x 2560");
   require(c.eos_token_ids.size() == 1 && c.eos_token_ids[0] == 248044, "eos");
   require(c.experts_fp8 && c.ngram_table_fp8, "fp8 classes");
+  // Flash-Next stores the expert block scales as BF16; Qwen4-35B-A3B as
+  // F32 (the flag the binding's expected scale dtype follows).
+  require(!c.experts_fp8_f32_scales, "BF16 expert block scales");
   // The rope knob is the engine's, never the checkpoint's: the parsed
   // config carries none and reports the checkpoint's own ceiling.
   require(!c.rope_scaling.has_value(), "no rope scaling from the checkpoint");
@@ -456,4 +461,95 @@ DGPP_TEST(architecture_detection_names_the_families) {
     refused = true;
   }
   require(refused, "an unknown family is refused");
+}
+
+// ---- Qwen4-35B-A3B (qwen4_moe, 2026-12-04) --------------------------------
+
+DGPP_TEST(qwen4_moe_config_parses_the_release) {
+  const dgpp::QwenTextConfig c = parse(qwen4_moe_fixture::text_json(), qwen4_moe_fixture::quant_json());
+  require(c.hidden_size == 2048 && c.vocab_size == 248320 && c.num_hidden_layers == 40, "shape");
+  require(c.num_gdn_layers() == 30 && c.num_qsa_layers() == 10, "30 GDN + 10 QSA");
+  require(c.layers[3] == dgpp::QwenLayerKind::Qsa && c.layers[39] == dgpp::QwenLayerKind::Qsa &&
+              c.layers[0] == dgpp::QwenLayerKind::Gdn,
+          "layer kinds");
+  require(c.mtp_layer() == 40 && c.ple_layer() == 1, "the draft layer, the PLE on layer index 1");
+  require(c.hyper_width() == 8192 && c.hc_lowrank == 256, "4 x 2048 branches, 256-wide gate");
+  require(c.num_attention_heads == 16 && c.num_key_value_heads == 2 && c.head_dim == 256,
+          "16 q / 2 kv heads of 256");
+  require(c.gdn_key_heads == 16 && c.gdn_value_heads == 32 && c.gdn_key_head_dim == 128,
+          "GDN 16 key / 32 value heads");
+  require(c.rotary_dim == 64 && c.rope_theta == 1e7, "rope");
+  require(c.mrope_section.size() == 3 && c.mrope_interleaved, "mrope");
+  require(c.indexer_block_topk() == 512 && c.indexer_compress_ratio == 4, "top-512 blocks");
+  require(c.num_experts == 256 && c.num_experts_per_tok == 8 && c.moe_intermediate_size == 512 &&
+              c.shared_expert_intermediate_size == 512,
+          "256 experts top-8, 512-wide");
+  require(c.experts_fp8 && c.ngram_table_fp8, "fp8 classes");
+  require(c.experts_fp8_f32_scales, "the release's F32 expert block scales");
+  require(c.ngram_vocab_divisor == 512 && c.split_ngram_parts == 128, "the release's table split");
+  require(c.eos_token_ids.size() == 1 && c.eos_token_ids[0] == 248044, "eos");
+  require(c.context_limit() == 1048576, "the release's 1M ceiling");
+}
+
+DGPP_TEST(qwen4_moe_ngram_geometry_matches_the_release) {
+  const dgpp::QwenTextConfig c = parse(qwen4_moe_fixture::text_json(), qwen4_moe_fixture::quant_json());
+  const dgpp::QwenNgramGeometry g = c.ngram_geometry();
+  require(g.heads == 16 && g.head_dim == 128, "16 heads of 128");
+  require(g.total_rows == 160003086 && g.padded_rows == 160003584, "rows");
+  require(g.padded_rows / c.split_ngram_parts == 1250028, "the release's shard rows");
+  // The checkpoint's layer_multipliers (shard 0, 2026-12-04).
+  require(g.multipliers.size() == 3 && g.multipliers[0] == 23703573157769 &&
+              g.multipliers[1] == 20109073645365 && g.multipliers[2] == 8052911324071,
+          "hash multipliers");
+}
+
+DGPP_TEST(qwen4_moe_vision_tower_matches_the_text_width) {
+  const auto root = dgpp::minijson::parse(qwen4_moe_fixture::vision_root_json());
+  const dgpp::QwenVisionConfig v = dgpp::QwenVisionConfig::parse(root.root, 2048);
+  require(v.depth == 27 && v.hidden == 1152 && v.heads == 16 && v.output == 2048, "the tower");
+  require(v.tokens.start == 248053 && v.tokens.pad == 248056 && v.tokens.end == 248054,
+          "image delimiters");
+  bool refused = false;
+  try {
+    (void)dgpp::QwenVisionConfig::parse(root.root, 2560);
+  } catch (const std::invalid_argument& e) {
+    refused = std::string(e.what()).find("out_hidden_size") != std::string::npos;
+  }
+  require(refused, "a tower whose width differs from the text model is refused by name");
+}
+
+DGPP_TEST(qwen4_moe_architecture_detection) {
+  const auto by_class =
+      dgpp::minijson::parse(R"({"architectures": ["Qwen4MoeForConditionalGeneration"], "model_type": "qwen4_moe"})");
+  require(dgpp::detect_architecture(by_class.root) == dgpp::ModelArchitecture::Qwen4Moe, "by class name");
+  const auto by_type = dgpp::minijson::parse(R"({"model_type": "qwen4_moe"})");
+  require(dgpp::detect_architecture(by_type.root) == dgpp::ModelArchitecture::Qwen4Moe, "by model_type");
+  const auto exp =
+      dgpp::minijson::parse(R"({"architectures": ["Qwen4ExpForConditionalGeneration"], "model_type": "qwen4_exp"})");
+  require(dgpp::detect_architecture(exp.root) == dgpp::ModelArchitecture::Qwen4Exp, "qwen4_exp unchanged");
+  require(std::string(dgpp::model_architecture_name(dgpp::ModelArchitecture::Qwen4Moe)) == "qwen4_moe",
+          "the family name");
+}
+
+DGPP_TEST(qwen4_moe_binding_accepts_either_block_scale_dtype) {
+  const dgpp::QwenTextConfig c = parse(qwen4_moe_fixture::text_json(), qwen4_moe_fixture::quant_json());
+  require(c.experts_fp8_f32_scales, "the release's scales are F32");
+  // Every expected tensor present as declared: the binding is complete.
+  const auto expected = dgpp::qwen_expected_text_tensors(c);
+  std::unordered_map<std::string, dgpp::QwenTensorDesc> present;
+  for (const auto& e : expected) present.emplace(e.name, dgpp::QwenTensorDesc{e.dtype, e.shape});
+  const dgpp::QwenBindReport exact = dgpp::qwen_validate_text_binding(c, present, 8);
+  require(exact.ok() && exact.missing == 0 && exact.dtype_mismatch == 0, "the declared table validates");
+  // The loader widens BF16 block scales onto its F32 grid, so a revision
+  // that stores them BF16 (or a Flash-Next config naming this family)
+  // must not fail the binding on a dtype the load path reads anyway.
+  size_t flipped = 0;
+  for (const auto& e : expected) {
+    if (e.role != dgpp::QwenTensorRole::Fp8Scale) continue;
+    present.at(e.name).dtype = dgpp::DType::BF16;
+    ++flipped;
+  }
+  require(flipped > 0, "an F32 block scale to flip");
+  const dgpp::QwenBindReport widened = dgpp::qwen_validate_text_binding(c, present, 8);
+  require(widened.ok() && widened.dtype_mismatch == 0, "BF16 scales are accepted");
 }

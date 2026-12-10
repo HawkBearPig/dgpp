@@ -50,6 +50,10 @@ struct BusOptions {
   // Lane devices in lane order; configured locally or discovered from sysfs.
   // Lane counts and order must match on every rank.
   std::vector<std::string> lane_devices = configured_lane_devices();
+  // Without a switch, one device may not reach every peer. This says which
+  // device to use for the peers that need another one, as
+  // "RANK=DEVICE[@GID] ..." (PeerDevice in site_options.hpp). One lane only.
+  std::string peer_devices = configured_peer_devices();
 
   // Rendezvous: rank 0 listens on `rendezvous_port`; every other rank
   // connects to `rendezvous_host:rendezvous_port` (roster precedent: the
@@ -85,7 +89,10 @@ struct BusOptions {
   // every sender bursts at the same receiver (the ack-driven credit
   // return aligns them: the receiver that finishes a segment releases
   // all three at once) — 28.3 Gb/s on the four-node 200 Gb/s fabric,
-  // where 15/28/40 all ran clean and unpaced lost packets. 0 = unpaced;
+  // where 15/28/40 all ran clean and unpaced lost packets. A world without
+  // a switch derives its pace from one PCIe function's share of the port
+  // and the most peers a device carries (bus_derived_bulk_pace_gbps):
+  // 28.3 Gb/s on a chain of four, 42.5 on a ring of four. 0 = unpaced;
   // positive = that rate. bulk_pace_gbps() reports the resolved value.
   double bulk_pace_gbps = -1.0;
 

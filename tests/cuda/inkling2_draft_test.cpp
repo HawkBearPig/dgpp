@@ -36,13 +36,17 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
+
+#include <unistd.h>
 
 #include <cuda_runtime.h>
 
@@ -519,6 +523,31 @@ int run_dflash_checks(const std::string& dir, const DraftChoice& choice, bool na
     }
     require(refused, "the bundled draft and a draft checkpoint together must be refused");
     std::printf("[ OK ] the plan and a cache block (+%zu bytes) carry the draft checkpoint, a snapshot nothing\n", planes);
+  }
+
+  // A causal draft checkpoint is refused by name: this family's block forward
+  // reads the whole block from every row.
+  {
+    namespace fs = std::filesystem;
+    const fs::path causal = fs::temp_directory_path() / ("dgpp_inkling2_causal_" + std::to_string(::getpid()));
+    fs::create_directories(causal);
+    std::ifstream in(fs::path(choice.dflash) / "config.json");
+    std::string json((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    const size_t brace = json.find('{');
+    require(brace != std::string::npos, "the draft checkpoint's config.json is not an object");
+    json.insert(brace + 1, "\"is_causal\": true, ");
+    std::ofstream(causal / "config.json") << json;
+    Inkling2Config c = base;
+    std::string why;
+    try {
+      dgpp::inkling2_use_dflash2(c, causal.string(), false);
+    } catch (const std::invalid_argument& e) {
+      why = e.what();
+    }
+    fs::remove_all(causal);
+    require(why.find("causal drafter layers") != std::string::npos,
+            "a causal draft checkpoint must be refused by name (got: " + why + ")");
+    std::printf("[ OK ] a causal draft checkpoint is refused\n");
   }
 
   // 2. The draft reads the target and never moves it.

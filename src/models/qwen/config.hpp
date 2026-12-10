@@ -109,6 +109,10 @@ struct QwenTextConfig {
   // the n-gram table e4m3 with one BF16 per-tensor scale; everything else
   // BF16. The engine has no other format for this family yet.
   bool experts_fp8 = true;
+  // The FP8 release's routed-expert `weight_scale_inv` storage dtype:
+  // Qwen3.8-Flash-Next ships BF16, Qwen4-35B-A3B (qwen4_moe_text) F32.
+  // The resident grid is F32 either way (the loader widens BF16).
+  bool experts_fp8_f32_scales = false;
   // The NVIDIA NVFP4 release: the backbone's routed experts as
   // e2m1 codes x e4m3 scales per 16 x an F32 per-tensor scale; the MTP
   // layer's experts stay FP8 block-128, the n-gram table FP8 as before.

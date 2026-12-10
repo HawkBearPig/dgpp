@@ -158,6 +158,10 @@ class ModelFrontend {
   // a model whose template reads neither control (Flint, 2026-10-22: the
   // model opens its own <think> block) takes a positive effort as a
   // no-op — nothing to set — and refuses "none" as every always-on model.
+  // A family's own word for no reasoning, when its template has one beside
+  // the API's "none" (Qwen4-35B-A3B's "off"). A request may send it where it
+  // sends an effort, and it reads as "none". Empty: the API's names alone.
+  virtual std::string_view reasoning_off_name() const { return {}; }
   virtual ReasoningSettings reasoning_settings(std::string_view effort) const {
     ReasoningSettings out;
     if (effort == "none") {
@@ -632,6 +636,10 @@ class GenerationService : public HttpHandler,
   // n, stop and logit_bias: validated per the schema, 400
   // naming the field otherwise; logit_bias also needs an engine that can
   // bias the pick and the vocabulary bound.
+  // A request's effort name as the service reads it: one of the API's
+  // names, or the family's own word for no reasoning read as "none".
+  // Empty for any other string.
+  std::optional<std::string> request_reasoning_effort(std::string_view name) const;
   bool parse_n(const dgpp::minijson::Value& body, PreparedRequest& w, int* n);
   bool parse_stop(const dgpp::minijson::Value& body, PreparedRequest& w,
                   std::vector<std::string>* stops);

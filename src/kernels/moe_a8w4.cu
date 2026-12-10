@@ -457,17 +457,19 @@ void launch_moe_grouped_a8w4_f32(const uint8_t* codes, size_t code_stride, const
 void launch_moe_grouped_a8w8_bf16(const uint8_t* codes, size_t code_stride, const uint8_t* scales,
                                   size_t scale_stride, const int32_t* act_rows, const MoeSegment* segs, int n_segs,
                                   int max_rows, const MoeExpertView* views, int which, uint16_t* out,
-                                  size_t out_stride, int n, int k, cudaStream_t stream) {
+                                  size_t out_stride, int n, int k, cudaStream_t stream, const MoeTile* tiles,
+                                  const int32_t* tile_count, int tile_cap) {
   launch_a8w4<uint16_t, true>(codes, code_stride, scales, scale_stride, act_rows, segs, n_segs, max_rows, views,
-                              which, out, out_stride, n, k, stream, nullptr, nullptr, 0, /*m_group=*/1);
+                              which, out, out_stride, n, k, stream, tiles, tile_count, tile_cap, /*m_group=*/1);
 }
 
 void launch_moe_grouped_a8w8_f32(const uint8_t* codes, size_t code_stride, const uint8_t* scales,
                                  size_t scale_stride, const int32_t* act_rows, const MoeSegment* segs, int n_segs,
                                  int max_rows, const MoeExpertView* views, int which, float* out, size_t out_stride,
-                                 int n, int k, cudaStream_t stream) {
+                                 int n, int k, cudaStream_t stream, const MoeTile* tiles, const int32_t* tile_count,
+                                 int tile_cap) {
   launch_a8w4<float, true>(codes, code_stride, scales, scale_stride, act_rows, segs, n_segs, max_rows, views, which,
-                           out, out_stride, n, k, stream, nullptr, nullptr, 0, /*m_group=*/1);
+                           out, out_stride, n, k, stream, tiles, tile_count, tile_cap, /*m_group=*/1);
 }
 
 void launch_dense_a8w8_bf16(const uint8_t* codes, size_t code_stride, const uint8_t* scales, size_t scale_stride,

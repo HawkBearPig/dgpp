@@ -539,9 +539,9 @@ std::string encode_journal_settings(const WorldSettings& s) {
   append_json_string(&out, s.bf16_weights);
   out += ",\"dv\":";
   append_json_string(&out, s.draft_vocab);
-  out += std::format(",\"pfb16\":{},\"pffold\":{},\"pffp8\":{},\"pfpt\":{}", s.prefill_bf16_partials ? 1 : 0,
+  out += std::format(",\"pfb16\":{},\"pffold\":{},\"pffp8\":{},\"pfpt\":{},\"pffp8x\":{}", s.prefill_bf16_partials ? 1 : 0,
                      s.prefill_fold_scales ? 1 : 0, s.prefill_fp8_gemm ? 1 : 0,
-                     s.prefill_fp8_per_tensor ? 1 : 0);
+                     s.prefill_fp8_per_tensor ? 1 : 0, s.prefill_fp8_experts ? 1 : 0);
   out += ",\"pfact\":";
   append_json_string(&out, s.prefill_activations);
   out += ",\"act\":";
@@ -907,6 +907,7 @@ JournalRecord decode_journal_line(std::string_view line) {
     if (v.find("pffold")) s.prefill_fold_scales = flag("pffold");
     if (v.find("pffp8")) s.prefill_fp8_gemm = flag("pffp8");
     if (v.find("pfpt")) s.prefill_fp8_per_tensor = flag("pfpt");  // 2026-10-03: the 27B recipe
+    if (v.find("pffp8x")) s.prefill_fp8_experts = flag("pffp8x");  // 2026-12-08: the Qwen4 experts' lever
     if (const dgpp::minijson::Value* pa = v.find("pfact")) s.prefill_activations = std::string(pa->as_string());
     if (const dgpp::minijson::Value* a = v.find("act")) s.activations = std::string(a->as_string());
     if (s.activations != "bf16" && s.activations != "native")

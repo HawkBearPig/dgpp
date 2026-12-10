@@ -439,6 +439,7 @@ class Qwen35Model : public SessionModel<Qwen35Model> {
   // the scheduled verify depth's input for the block drafter
   // (engine.mtp_schedule with a drafter).
   const float* dflash2_confidence() const { return df_.confidence(); }
+  int64_t dflash2_context_reach() const { return df_.context_reach(); }
   // The mirror the recorded draft of slot `req` publishes (readable once
   // the replay's end event has passed).
   const int32_t* block_drafts_host(int req) const {

@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <barrier>
 #include <chrono>
+#include <cstdio>
 #include <filesystem>
 #include <memory>
 #include <set>
@@ -116,7 +117,7 @@ void check_prefix(Factory make) {
 template <class Model, class Factory>
 auto check_graph(Factory make, uint16_t port, bool sampled = false, bool screened = false,
                  std::vector<std::vector<uint8_t>>* states = nullptr, int slots = 2, bool per_request = false,
-                 bool sampling_picker = false, bool mixed = false) {
+                 bool sampling_picker = false, bool mixed = false, int lookup = 0) {
   constexpr int world = 2;
   std::vector<std::unique_ptr<dgpp::net::CollectiveBus>> buses;
   for (int rank = 0; rank < world; ++rank) {
@@ -143,6 +144,8 @@ auto check_graph(Factory make, uint16_t port, bool sampled = false, bool screene
   workers.clear();
   std::barrier ready(world);
   std::vector<std::vector<std::vector<int32_t>>> transcripts(world);
+  std::vector<int> mixed_steps(world, 0);  // the passes that also prefilled (the per-request run)
+  std::vector<uint64_t> lookup_fed(world, 0);  // the passes the lookup fed (the lookup run)
   for (int rank = 0; rank < world; ++rank) workers.emplace_back([&, rank] {
     uint16_t *scratch = nullptr, *prefix = nullptr, *gather = nullptr;
     bool arrived = false;
@@ -175,6 +178,10 @@ auto check_graph(Factory make, uint16_t port, bool sampled = false, bool screene
         // holds 0, 1, 4 and 7 drafts), where the one-depth batch takes the
         // deepest of them.
         if (per_request) engine.configure_schedule_per_request(true);
+        // `lookup` 2: the lookup wherever the pending token has occurred
+        // before. A request decoding alone takes it, sampled or greedy.
+        // `lookup` 1: the same run without it, for the tokens to compare.
+        if (lookup == 2) engine.set_lookup_drafts(true, 1, 1, 0, /*block_reach=*/0);
         int tick = 0;
         engine.set_verify_depth_hook([&](int, int, const float*, int) {
           const int depths[] = {0, 1, 4, 7};
@@ -241,6 +248,49 @@ auto check_graph(Factory make, uint16_t port, bool sampled = false, bool screene
             live = std::vector<int>(live.begin() + 1, live.end());
           }
         }
+        if (per_request) {
+          // A step that also prefills takes one depth for the batch and
+          // replays the mixed graph of that depth: a closed slot reads a new
+          // prompt beside the request still decoding.
+          const int64_t unit = engine.prefill_chunk_alignment();
+          if (unit > 0 && engine.supports_mixed_prefill() && !live.empty()) {
+            const int reader = 0;
+            const std::vector<int64_t> late = prompt(40, 5);
+            engine.begin_prefill(reader, late, static_cast<int64_t>(late.size()) + 64, unit, {});
+            if (engine.can_mix_prefill(reader, live)) {
+              for (int chunk = 0; chunk < 64; ++chunk) {
+                for (int req : live) engine.reserve(req, model->session_position(req) + 8);
+                const auto mixed_step = engine.advance_prefill_and_step(reader, unit, live);
+                require(mixed_step.decoded.size() == live.size() && !mixed_step.decoded[0].empty(),
+                        "a decoder made no progress beside the prefill");
+                for (size_t i = 0; i < live.size(); ++i)
+                  transcripts[rank][live[i]].insert(transcripts[rank][live[i]].end(), mixed_step.decoded[i].begin(),
+                                                    mixed_step.decoded[i].end());
+                ++mixed_steps[rank];
+                if (mixed_step.prefill.first_token >= 0) break;
+              }
+              engine.drain();
+            }
+            engine.close(reader);  // the slot it opened, or the prefill it could not mix
+          }
+          // The warm-up holds every graph these passes replayed, and none of
+          // them was a family's graph of one reduced depth.
+          require(engine.late_graph_captures() == 0, "a graph was recorded after the warm-up under the per-request depths");
+          require(engine.reduced_batch_replays() == 0,
+                  "a batch replayed a graph of one reduced depth under the per-request depths");
+        }
+        if (lookup != 0) {
+          // Alone from here: enough passes for the lookup to feed some.
+          for (int step = 0; step < 24 && !live.empty(); ++step) {
+            const int req = live.back();
+            engine.reserve(req, model->session_position(req) + 8);
+            const auto generated = engine.step_batch(std::vector<int>{req});
+            engine.drain();
+            require(!generated[0].empty(), "graph made no progress under the lookup");
+            transcripts[rank][req].insert(transcripts[rank][req].end(), generated[0].begin(), generated[0].end());
+          }
+          lookup_fed[rank] = engine.lookup_block_fed();
+        }
         for (int req : live) engine.close(req);
       }
     } catch (const std::exception& e) {
@@ -255,6 +305,13 @@ auto check_graph(Factory make, uint16_t port, bool sampled = false, bool screene
   for (auto& bus : buses) bus->stop();
   for (const auto& error : errors) require(error.empty(), error);
   require(transcripts[0] == transcripts[1], "ranks produced different transcripts");
+  if (per_request)
+    std::printf("per-request run: %d passes also prefilled on rank 0, %d on rank 1\n", mixed_steps[0], mixed_steps[1]);
+  if (lookup == 2) {
+    std::printf("lookup run: %llu passes fed on rank 0, %llu on rank 1\n", static_cast<unsigned long long>(lookup_fed[0]),
+                static_cast<unsigned long long>(lookup_fed[1]));
+    require(lookup_fed[0] > 0 && lookup_fed[0] == lookup_fed[1], "the lookup must feed the same passes on every rank");
+  }
   return transcripts[0];
 }
 
@@ -264,9 +321,14 @@ auto check_graph(Factory make, uint16_t port, bool sampled = false, bool screene
 // a shorter prompt, so the second decodes over positions the first left
 // behind. A verify row is the plain step at its position bit for bit, or a
 // draft would change what the model writes.
+// `lookup`: the drafted run also takes a lookup proposal wherever the pending
+// token has occurred before (a reach of 0 and matches of one token, so it
+// feeds as many passes as the text allows, most of them wrong): the target
+// still decides every token, so the transcript is the plain one.
 template <class Model, class DraftFactory, class PlainFactory>
-void check_graph_matches_plain(DraftFactory make_draft, PlainFactory make_plain, uint16_t port) {
+void check_graph_matches_plain(DraftFactory make_draft, PlainFactory make_plain, uint16_t port, bool lookup = false) {
   constexpr int world = 2, tokens = 40;
+  uint64_t lookup_fed = 0, lookup_accepted = 0;
   const auto run = [&](auto make, bool draft) {
     std::vector<std::unique_ptr<dgpp::net::CollectiveBus>> buses;
     for (int rank = 0; rank < world; ++rank) {
@@ -310,6 +372,7 @@ void check_graph_matches_plain(DraftFactory make_draft, PlainFactory make_plain,
               const int depths[] = {7, 4, 0, 1, 5, 2, 6, 3};
               return depths[tick++ % 8];
             });
+            if (lookup) engine.set_lookup_drafts(true, 1, 1, 0, /*block_reach=*/0);
           }
           arrived = true;
           ready.arrive_and_wait();
@@ -327,6 +390,10 @@ void check_graph_matches_plain(DraftFactory make_draft, PlainFactory make_plain,
             out.resize(tokens);
             transcripts[rank].push_back(std::move(out));
           }
+          if (rank == 0) {
+            lookup_fed = engine.lookup_block_fed();
+            lookup_accepted = engine.lookup_block_accepted();
+          }
         }
       } catch (const std::exception& e) {
         errors[rank] = e.what();
@@ -342,6 +409,11 @@ void check_graph_matches_plain(DraftFactory make_draft, PlainFactory make_plain,
   };
   const auto plain = run(make_plain, false);
   const auto drafted = run(make_draft, true);
+  if (lookup) {
+    std::printf("lookup run: %llu passes fed, %llu proposals accepted\n", static_cast<unsigned long long>(lookup_fed),
+                static_cast<unsigned long long>(lookup_accepted));
+    require(lookup_fed > 0, "the lookup fed no pass: the run does not test it");
+  }
   for (size_t r = 0; r < plain.size(); ++r) {
     size_t agree = 0;
     while (agree < plain[r].size() && plain[r][agree] == drafted[r][agree]) ++agree;
@@ -557,6 +629,24 @@ DGPP_TEST(minimax_dspark_four_slot_sampled_graph_by_request_tp) {
 DGPP_TEST(minimax_dspark_four_slot_sampled_graph_tp) {
   check_graph<dgpp::MinimaxModel>(minimax_factory(true, 4), 29978, true, false, nullptr, 4);
 }
+// The lookup on the engine as dgpp-serve builds it: greedy requests commit
+// the tokens they commit without it, and sampled requests take its proposals
+// as point masses and run to the end with the ranks in step.
+DGPP_TEST(minimax_dspark_lookup_beyond_the_draft_tp) {
+  const auto plain = check_graph<dgpp::MinimaxModel>(minimax_factory(true, 4), 29978, false, false, nullptr, 4,
+                                                     /*per_request=*/true, /*sampling_picker=*/true, false,
+                                                     /*lookup=*/1);
+  const auto looked = check_graph<dgpp::MinimaxModel>(minimax_factory(true, 4), 29978, false, false, nullptr, 4,
+                                                      /*per_request=*/true, /*sampling_picker=*/true, false,
+                                                      /*lookup=*/2);
+  for (size_t req = 0; req < plain.size(); ++req) {
+    const size_t n = std::min(plain[req].size(), looked[req].size());
+    require(n >= 5 && std::equal(plain[req].begin(), plain[req].begin() + static_cast<std::ptrdiff_t>(n), looked[req].begin()),
+            "a greedy request's tokens differ under the lookup");
+  }
+  (void)check_graph<dgpp::MinimaxModel>(minimax_factory(true, 4), 29978, true, false, nullptr, 4, /*per_request=*/true,
+                                        false, false, /*lookup=*/2);
+}
 DGPP_TEST(minimax_dspark_eight_slot_graph_tp) {
   check_graph<dgpp::MinimaxModel>(minimax_factory(true, 8), 29978, false, false, nullptr, 8);
 }
@@ -695,6 +785,10 @@ DGPP_TEST(inkling2_draft_graph_matches_plain) {
 }
 DGPP_TEST(inkling2_draft_native_graph_matches_plain) {
   check_graph_matches_plain<dgpp::Inkling2Model>(inkling_factory(1, true, true), inkling_factory(1, true, false), 29980);
+}
+DGPP_TEST(inkling2_draft_graph_with_lookup_matches_plain) {
+  check_graph_matches_plain<dgpp::Inkling2Model>(inkling_factory(1, false, true), inkling_factory(1, false, false), 29980,
+                                                 /*lookup=*/true);
 }
 DGPP_TEST(inkling2_draft_graph_reducer_tp) { check_graph<dgpp::Inkling2Model>(inkling_factory(), 29980); }
 DGPP_TEST(inkling2_draft_sampled_graph_tp) { check_graph<dgpp::Inkling2Model>(inkling_factory(), 29980, true); }

@@ -71,6 +71,11 @@ void inkling2_use_dflash2(Inkling2Config& cfg, const std::string& dir, bool weig
   } catch (const std::exception& e) {
     refuse(e.what());
   }
+  // This family's block forward reads the whole block from every row. A
+  // causal draft would run with each row reading the rows after it, so it
+  // is refused here by name.
+  if (d.block_causal)
+    refuse("causal drafter layers (is_causal / dflash_config.causal) are not supported on the Inkling 2 family");
   // The embedding the engine keeps holds the rows the head reads.
   if (d.mask_token_id >= cfg.vocab_size) refuse("dflash_config.mask_token_id is outside the served vocabulary");
   if (d.logit_softcap != cfg.final_logit_softcapping)

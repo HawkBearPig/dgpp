@@ -3,6 +3,113 @@
 The history by milestone. `PLAN.md` has the milestones' exit gates;
 project procedures and design guidance live in `docs/`.
 
+## v0.4.0 — 2026-12-10
+
+- **Sparks cabled to each other, without a switch.** Four DGX Sparks joined
+  by three cables in a chain, or by four in a ring, form a world, on
+  hardware RDMA between every pair. A node in the middle of a chain has a
+  different neighbour on each port, and one device had to reach every peer.
+  `DGPP_ROCE_PEER_DEVICES`, set per node in `DGPP_NODE_OVERRIDES`, says
+  which device leads to which node. The bus opens that device next to the
+  lane device and creates the peer's queue pairs on it. The launcher turns
+  node names into ranks, and the doctor checks these devices the way it
+  checks lane devices. Such a node takes one lane. Every rank sees the
+  layout in the rendezvous table and paces its bulk queue pairs for one
+  PCIe function and the most peers a port carries: 28.3 Gb/s on a chain of
+  four, 42.5 on a ring. Discovery and guided setup read the device for each
+  peer from the nodes' host routes, the end nodes of a chain included, and
+  take a port's GID from the routes' source address where the port carries
+  two. "Without a switch" in `docs/networking.md` has the setting, both
+  layouts and the forwarding that the middle nodes' cards do.
+- **Chat templates take the `list`, `unique` and `sort` filters.** Newer GLM
+  templates order tool responses with them, and the engine refused such a
+  template as unsupported. `unique` reads string lists. `sort` reads string
+  or numeric keys and can take them from one map key. Both keep the input
+  order of equal keys.
+- The 3.08 bpw Ergo template's `default_max_tokens` is 131,072.
+- **A lookup proposes the text a draft model cannot read.**
+  `engine.lookup_draft` now works with a draft model. A draft reads a
+  window of the context behind its block. Where an answer repeats text from
+  further back, its proposals fail though the text is there to copy. A
+  request decoding alone now takes the continuation of that text as its
+  proposals when all of it lies beyond the draft's window, and verifies the
+  whole block. Inside the window the draft proposes as before. A sampled
+  request takes each lookup proposal with the target's own probability of
+  it. The 3.08 bpw Ergo template turns the key on. Ergo's DSpark draft
+  reads 32,768 positions: a greedy request that rewrites a file from 39,000
+  tokens back decodes at 62.5 tokens/s against 50.7 in the engine's tool.
+  Served with reasoning on, it decodes at 47.3 against 44.4, and a sampled
+  one at 49.6 against 41.5. Requests with nothing to repeat from beyond the
+  window decode as before.
+- **The per-request schedule holds 18 fewer decode graphs.** With a verify
+  depth for each request (`engine.mtp_schedule_per_request`) a batch
+  replays the graph of its total of verify rows and a pass that also
+  prefills replays a graph of its own. The engine still recorded a graph
+  for every batch family at every reduced depth, and no pass replayed
+  them. It records 104 graphs for Ergo's four slots where it recorded 122,
+  and the memory plan is 0.52 GiB smaller on every node: the head node of
+  the 3.08 bpw template has 1.3 GiB available while it serves, where it
+  had 0.4. The engine logs any graph it records after the warm-up and
+  counts them when it stops.
+- **A first boot gets the time it takes to build weight images.** `up`
+  waited 600 s for rank 0 to serve and then stopped every rank. A first
+  boot builds each rank's weight image from the checkpoint, and on one set
+  of four Sparks that took 19.5 minutes. The launcher now waits up to an
+  hour when rank 0's log shows an image with layers missing, and says so.
+  `up --ready-timeout SECONDS` sets the wait.
+- **`scripts/roce_counters.sh snapshot` names a node it could not read.** A
+  node that refused SSH was left out of the snapshot without a word, and
+  the comparison then had nothing for it. The script now names the node on
+  stderr and exits 1.
+- **Qwen4-35B-A3B on one or two Sparks.** The `qwen4_moe` family serves
+  [`Qwen/Qwen4-35B-A3B-FP8`](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8)
+  on the Qwen4 text stack the engine runs for Qwen3.8-Flash-Next: 40 layers
+  of Gated DeltaNet and sparse attention, 256 routed experts, an n-gram
+  embedding and a native context of 1,048,576 tokens. The checkpoint loads
+  as shipped. The server and the launcher read its tokenizer and chat
+  template from `tokenizer-compat/`, where this release keeps them. The
+  one-Spark template drafts with the checkpoint's MTP layer at depth 2 and
+  the two-Spark template at depth 3. Measured as shipped, a request alone
+  decodes at 75.5 to 108.4 tokens/s on one Spark and at 94.9 to 171.3 on
+  two, eight requests together at 197.2 to 278.5 and at 190.8 to 332.2,
+  and a cold prompt of 32K tokens prefills in 10.7 s and in 8.09 s. The
+  [model card](docs/model_cards/Qwen4-35B-A3B-FP8.md) has the deployment
+  and the request settings.
+- **Qwen4-35B-A3B takes its own reasoning efforts.** Its template has the
+  levels `low`, `high` and `xhigh`, and `off` for no reasoning. A request
+  gets the level it names, `none` and `enable_thinking: false` also turn
+  reasoning off, and the server refuses `minimal`, `medium` and `max` with
+  an error that lists the levels. No level stands in for another.
+- **`engine.prefill_fp8_experts` re-encodes Qwen4's routed experts for the
+  block-scaled tensor cores.** It is off unless a deployment sets it. The
+  loader gives every 128 × 128 block a power-of-two scale and rounds its
+  weights again, and the prefill's routed multiplies then run in FP8. On one
+  Spark a cold prefill of 32K tokens takes 9.82 s with it and 10.7 s
+  without. Decode reads the re-encoded weights, so the setting changes the
+  model's answers in prefill and in decode.
+- **A DFlash2 drafter with causal layers runs on the Qwen families.** The
+  drafter's config says `is_causal`, and each row of a block then reads the
+  rows before it. `incoai/Qwen4-35B-A3B-DFlash2` is such a drafter. Inkling 2
+  refuses one at startup.
+- **Short FP8 expert rows decode with a batch of their own.** A lane of the
+  FP8 GEMV issues eight chunks of a weight row before it consumes any, and a
+  row of 2,048 bytes has four. Such rows now take a batch of four and stay
+  out of the paired gate and up form. On Qwen4-35B-A3B on one Spark that
+  took a pass from 29.2 ms to 27.8 alone, from 58.9 ms to 52.5 at four
+  requests and from 97.6 ms to 83.9 at eight. The results are bitwise the
+  same, and longer rows keep the code they had.
+- **`trim` and `strip()` in chat templates remove the whitespace Python
+  removes.** They removed the six ASCII characters. Python's `str.strip()`
+  also removes the no-break space, the ideographic space and the other
+  Unicode space separators, and a template that trims a reply now renders
+  such a reply as the reference does.
+- **The config digest names the prefill settings that are on.**
+  `prefill_bf16_partials`, `prefill_fold_scales`, `prefill_fp8_gemm`,
+  `prefill_fp8_per_tensor` and `prefill_fp8_experts` each add a token to the
+  effective config. A persistent NVMe cache written with one of them is no
+  longer adopted by a world without it. A deployment that has one on gets a
+  new cache binding once.
+
 ## v0.3.6 — 2026-12-09
 
 - **Drawn drafts can follow the scheduled verify depth.**

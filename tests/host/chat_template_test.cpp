@@ -33,6 +33,7 @@ char** g_argv = nullptr;
 #include "text/tool_parser.hpp"
 #include "text/tool_grammar.hpp"
 #include "models/glm/config.hpp"
+#include "serve/checkpoint_asset.hpp"
 #include "serve/frontend.hpp"
 
 namespace {
@@ -72,6 +73,12 @@ bool corpus_is_mimo(const std::string& golden_path) {
 }
 bool corpus_is_qwen(const std::string& golden_path) {
   return corpus_model(golden_path).find("Qwen") != std::string::npos || corpus_is_mimo(golden_path);
+}
+// The Qwen4-35B-A3B corpus: the Qwen gates' family, with its own reasoning
+// effort levels (low, high, xhigh, and off), which its serve family
+// declares to the frontend.
+bool corpus_is_qwen4(const std::string& golden_path) {
+  return corpus_model(golden_path).find("Qwen4") != std::string::npos;
 }
 // The Flint corpus (2026-10-22): the GLM marker family, but the generation
 // prompt ends at <|assistant|> and the model opens its own <think> block —
@@ -120,8 +127,8 @@ EosVocab eos_and_vocab(const std::string& config_path) {
 
 DGPP_TEST(qwen_reasoning_effort_renders_each_level) {
   const std::string golden = golden_path(g_argc, g_argv);
-  if (!corpus_is_qwen(golden) || corpus_is_mimo(golden))
-    dgpp::test::skip("requires the Qwen corpus, excluding MiMo");
+  if (!corpus_is_qwen(golden) || corpus_is_mimo(golden) || corpus_is_qwen4(golden))
+    dgpp::test::skip("requires the Qwen3.8 corpus (Qwen4 has its own levels and its own gate)");
   std::string err;
   const std::string snap = dgpp::hf::model_dir(corpus_model(golden), &err);
   if (snap.empty()) {
@@ -129,9 +136,9 @@ DGPP_TEST(qwen_reasoning_effort_renders_each_level) {
     std::exit(2);
   }
   const auto tpl = dgpp::text::ChatTemplate::load(
-      (std::filesystem::path(snap) / "chat_template.jinja").string());
+      dgpp::serve::checkpoint_text_asset(snap, "chat_template.jinja").string());
   const auto tok = dgpp::text::Tokenizer::load(
-      (std::filesystem::path(snap) / "tokenizer.json").string());
+      dgpp::serve::checkpoint_text_asset(snap, "tokenizer.json").string());
   const dgpp::serve::TextFrontend frontend(&tok, &tpl);
   std::map<std::string, std::string> renders;
   for (const std::string effort : {"minimal", "low", "medium", "high", "xhigh", "max"}) {
@@ -156,6 +163,69 @@ DGPP_TEST(qwen_reasoning_effort_renders_each_level) {
           "aliases match and the three Qwen reasoning modes differ");
 }
 
+// Qwen4-35B-A3B's template takes low, high and xhigh, and off for no
+// reasoning. Its serve family declares them, so a request gets the level
+// it names and every other name is refused: no level stands in for another.
+DGPP_TEST(qwen4_reasoning_effort_takes_its_own_levels_and_refuses_the_rest) {
+  const std::string golden = golden_path(g_argc, g_argv);
+  if (!corpus_is_qwen4(golden)) dgpp::test::skip("requires the Qwen4 corpus");
+  std::string err;
+  const std::string snap = dgpp::hf::model_dir(corpus_model(golden), &err);
+  if (snap.empty()) {
+    DGPP_LOG_WARN("Qwen4 reasoning effort gate: checkpoint unavailable ({})", err);
+    std::exit(2);
+  }
+  const auto tpl = dgpp::text::ChatTemplate::load(dgpp::serve::checkpoint_text_asset(snap, "chat_template.jinja").string());
+  const auto tok = dgpp::text::Tokenizer::load(dgpp::serve::checkpoint_text_asset(snap, "tokenizer.json").string());
+  dgpp::serve::TextFrontend frontend(&tok, &tpl);
+  frontend.declare_reasoning_efforts({"low", "high", "xhigh"}, "off");
+  require(frontend.reasoning_off_name() == "off", "the frontend names the template's off word");
+  const auto render = [&](const dgpp::serve::ModelFrontend::ReasoningSettings& settings) {
+    std::string payload = R"({"messages":[{"role":"user","content":"Hi"}])";
+    if (settings.effort) payload += R"(,"reasoning_effort":")" + *settings.effort + "\"";
+    if (settings.enable_thinking) payload += std::string(R"(,"enable_thinking":)") + (*settings.enable_thinking ? "true" : "false");
+    payload += "}";
+    return frontend.render_chat(dgpp::minijson::parse(payload).root);
+  };
+  for (const std::string level : {"low", "high", "xhigh"}) {
+    const auto settings = frontend.reasoning_settings(level);
+    require(settings.effort && *settings.effort == level && settings.enable_thinking == true,
+            "Qwen4 takes " + level + " as itself, with thinking on");
+    const std::string rendered = render(settings);
+    require(rendered.find("Reasoning effort is set to " + level + ".") != std::string::npos,
+            "the Qwen4 template renders " + level);
+    require(rendered.ends_with("<|im_start|>assistant\n<think>"), "a positive level leaves the think block open");
+  }
+  for (const std::string off : {"none", "off"}) {
+    const auto settings = frontend.reasoning_settings(off);
+    require(!settings.effort && settings.enable_thinking == false, off + " turns the thinking switch off and names no level");
+    const std::string rendered = render(settings);
+    require(rendered.find("Reasoning effort is set to off.") != std::string::npos, off + " renders the off level");
+    require(rendered.ends_with("<|im_start|>assistant\n<think></think>"), off + " closes the think block in the prompt");
+  }
+  for (const std::string other : {"minimal", "medium", "max"}) {
+    std::string why;
+    try {
+      (void)frontend.reasoning_settings(other);
+    } catch (const std::invalid_argument& e) {
+      why = e.what();
+    }
+    require(why.find("no " + other + " reasoning effort") != std::string::npos &&
+                why.find("low, high, xhigh") != std::string::npos && why.find("off or none") != std::string::npos,
+            "Qwen4 refuses " + other + " and names its levels (got: " + why + ")");
+  }
+  // Without the declaration the frontend's map for this tool format would
+  // hand the template a level it does not have.
+  const dgpp::serve::TextFrontend undeclared(&tok, &tpl);
+  bool rejected = false;
+  try {
+    (void)render(undeclared.reasoning_settings("medium"));
+  } catch (const std::exception&) {
+    rejected = true;
+  }
+  require(rejected, "the template itself rejects medium");
+}
+
 DGPP_TEST(structured_output_with_tools_over_the_real_tokenizer) {
   const std::string golden = golden_path(g_argc, g_argv);
   if (corpus_is_inkling(golden)) dgpp::test::skip("the Inkling corpus has its own grammar gate");
@@ -166,7 +236,7 @@ DGPP_TEST(structured_output_with_tools_over_the_real_tokenizer) {
     std::exit(2);
   }
   const auto tok = dgpp::text::Tokenizer::load(
-      (std::filesystem::path(snap) / "tokenizer.json").string());
+      dgpp::serve::checkpoint_text_asset(snap, "tokenizer.json").string());
   const auto cfg = eos_and_vocab((std::filesystem::path(snap) / "config.json").string());
   const auto vocab = dgpp::text::GrammarVocab::from_tokenizer(tok, cfg.eos, cfg.vocab);
   const auto& mk = vocab.markers();
@@ -211,8 +281,10 @@ DGPP_TEST(reasoning_effort_edge_nativeControlsForEveryCheckpoint) {
   std::string err;
   const auto snap = dgpp::hf::model_dir(corpus_model(golden_path(g_argc, g_argv)), &err);
   if (snap.empty()) { DGPP_LOG_WARN("reasoning checkpoint unavailable ({})", err); std::exit(2); }
-  const auto tok = dgpp::text::Tokenizer::load((std::filesystem::path(snap) / "tokenizer.json").string());
-  const auto tpl = dgpp::text::ChatTemplate::load((std::filesystem::path(snap) / "chat_template.jinja").string());
+  const auto tok = dgpp::text::Tokenizer::load(dgpp::serve::checkpoint_text_asset(snap, "tokenizer.json").string());
+  const auto tpl = dgpp::text::ChatTemplate::load(dgpp::serve::checkpoint_text_asset(snap, "chat_template.jinja").string());
+  if (corpus_is_qwen4(golden_path(g_argc, g_argv)))
+    dgpp::test::skip("the Qwen4 corpus declares its own levels (qwen4_reasoning_effort_takes_its_own_levels_and_refuses_the_rest)");
   const dgpp::serve::TextFrontend frontend(&tok, &tpl);
   if (frontend.markers().tool_format() == dgpp::text::ToolFormat::kInkling) {
     // The template maps every name itself, "none" included (an effort level
@@ -268,7 +340,9 @@ DGPP_TEST(generation_prompt_tails_across_the_cached_checkpoints) {
     if (name.rfind("models--", 0) != 0 || !fs::is_directory(entry.path() / "snapshots")) continue;
     fs::path snap;
     for (const auto& s : fs::directory_iterator(entry.path() / "snapshots"))
-      if (fs::exists(s.path() / "config.json") && fs::exists(s.path() / "tokenizer.json") && fs::exists(s.path() / "chat_template.jinja"))
+      if (fs::exists(s.path() / "config.json") &&
+          fs::exists(dgpp::serve::checkpoint_text_asset(s.path().string(), "tokenizer.json")) &&
+          fs::exists(dgpp::serve::checkpoint_text_asset(s.path().string(), "chat_template.jinja")))
         snap = s.path();
     if (snap.empty()) continue;
     dgpp::ModelArchitecture arch;
@@ -284,8 +358,9 @@ DGPP_TEST(generation_prompt_tails_across_the_cached_checkpoints) {
     const bool family_declares = arch == dgpp::ModelArchitecture::Flint ||
                                  arch == dgpp::ModelArchitecture::MimoV2 ||
                                  arch == dgpp::ModelArchitecture::MinimaxM3;
-    const auto tok = dgpp::text::Tokenizer::load((snap / "tokenizer.json").string());
-    const auto tpl = dgpp::text::ChatTemplate::load((snap / "chat_template.jinja").string());
+    const auto tok = dgpp::text::Tokenizer::load(dgpp::serve::checkpoint_text_asset(snap.string(), "tokenizer.json").string());
+    const auto tpl =
+        dgpp::text::ChatTemplate::load(dgpp::serve::checkpoint_text_asset(snap.string(), "chat_template.jinja").string());
     dgpp::text::ChatMarkers silent = dgpp::text::ChatMarkers::from_tokenizer(tok);
     if (!silent.reasoning_available()) continue;
     silent.model_opens_thinking = false;
@@ -352,7 +427,7 @@ DGPP_TEST(custom_tools_and_references_over_the_real_tokenizer) {
   std::string err;
   const auto snap = dgpp::hf::model_dir(corpus_model(golden_path(g_argc, g_argv)), &err);
   if (snap.empty()) { DGPP_LOG_WARN("custom tools checkpoint unavailable ({})", err); std::exit(2); }
-  const auto tok = dgpp::text::Tokenizer::load((std::filesystem::path(snap) / "tokenizer.json").string());
+  const auto tok = dgpp::text::Tokenizer::load(dgpp::serve::checkpoint_text_asset(snap, "tokenizer.json").string());
   const auto cfg = eos_and_vocab((std::filesystem::path(snap) / "config.json").string());
   const auto vocab = dgpp::text::GrammarVocab::from_tokenizer(tok, cfg.eos, cfg.vocab);
   const auto& mk = vocab.markers();
@@ -402,13 +477,11 @@ DGPP_TEST(glm_chat_template_differential_goldens) {
     std::exit(2);
   }
   const std::string tpl_path =
-      (std::filesystem::path(snap) / "chat_template.jinja").string();
+      dgpp::serve::checkpoint_text_asset(snap, "chat_template.jinja").string();
 
   const dgpp::text::ChatTemplate tpl = dgpp::text::ChatTemplate::load(tpl_path);
   const dgpp::text::Tokenizer tok =
-      dgpp::text::Tokenizer::load((std::filesystem::path(snap) /
-                                "tokenizer.json")
-                                   .string());
+      dgpp::text::Tokenizer::load(dgpp::serve::checkpoint_text_asset(snap, "tokenizer.json").string());
 
   // The corpus: header + one JSON line per case; minijson decodes the
   // escapes (the file is written with ensure_ascii=False, so the markers
@@ -611,9 +684,9 @@ DGPP_TEST(glm_tool_call_render_encode_parse_roundTrip) {
     std::exit(2);
   }
   const dgpp::text::ChatTemplate tpl = dgpp::text::ChatTemplate::load(
-      (std::filesystem::path(snap) / "chat_template.jinja").string());
+      dgpp::serve::checkpoint_text_asset(snap, "chat_template.jinja").string());
   const dgpp::text::Tokenizer tok = dgpp::text::Tokenizer::load(
-      (std::filesystem::path(snap) / "tokenizer.json").string());
+      dgpp::serve::checkpoint_text_asset(snap, "tokenizer.json").string());
   const dgpp::text::ChatMarkers markers = dgpp::text::ChatMarkers::from_tokenizer(tok);
   require(markers.reasoning_available() && markers.tool_calls_available(),
           "the tokenizer carries the template's markers");
@@ -745,9 +818,9 @@ DGPP_TEST(qwen_tool_call_render_encode_parse_roundTrip) {
     std::exit(2);
   }
   const dgpp::text::ChatTemplate tpl = dgpp::text::ChatTemplate::load(
-      (std::filesystem::path(snap) / "chat_template.jinja").string());
+      dgpp::serve::checkpoint_text_asset(snap, "chat_template.jinja").string());
   const dgpp::text::Tokenizer tok = dgpp::text::Tokenizer::load(
-      (std::filesystem::path(snap) / "tokenizer.json").string());
+      dgpp::serve::checkpoint_text_asset(snap, "tokenizer.json").string());
   const dgpp::text::ChatMarkers markers = dgpp::text::ChatMarkers::from_tokenizer(tok);
   require(markers.tool_format() == dgpp::text::ToolFormat::kQwenXml, "the Qwen tokenizer carries the two markers");
   const std::vector<int64_t> im_end = tok.encode("<|im_end|>");
@@ -804,9 +877,10 @@ DGPP_TEST(qwen_tool_call_render_encode_parse_roundTrip) {
               name + ": the turn ends with <|im_end|>");
       turn.erase(turn.size() - kEnd.size());
       // Qwen's prompt opens the block (the turn's "<think>\n" is the
-      // prompt's); MiMo's leaves it to the model (the turn's "<think>" is
-      // the model's first id — the service's model_may_open_thinking).
-      const bool thinks = !mimo && turn.compare(0, 8, "<think>\n") == 0;
+      // prompt's, and Qwen4's "<think>" with no newline after it); MiMo's
+      // leaves it to the model (the turn's "<think>" is the model's first
+      // id — the service's model_may_open_thinking).
+      const bool thinks = !mimo && turn.compare(0, 7, "<think>") == 0;
       std::vector<int64_t> ids = tok.encode(turn);
       ids.push_back(im_end[0]);
       dgpp::text::ToolCallParser::Options opts;
@@ -977,9 +1051,9 @@ DGPP_TEST(qwen_tool_grammar_accepts_the_golden_turns_over_the_real_tokenizer) {
     std::exit(2);
   }
   const dgpp::text::ChatTemplate tpl = dgpp::text::ChatTemplate::load(
-      (std::filesystem::path(snap) / "chat_template.jinja").string());
+      dgpp::serve::checkpoint_text_asset(snap, "chat_template.jinja").string());
   const dgpp::text::Tokenizer tok = dgpp::text::Tokenizer::load(
-      (std::filesystem::path(snap) / "tokenizer.json").string());
+      dgpp::serve::checkpoint_text_asset(snap, "tokenizer.json").string());
   // The serving EOS set (generation_config.json): <|im_end|> ends a turn,
   // <|endoftext|> the text.
   std::vector<int64_t> eos;
@@ -1193,9 +1267,9 @@ DGPP_TEST(glm_tool_grammar_accepts_the_golden_turns_over_the_real_tokenizer) {
     std::exit(2);
   }
   const dgpp::text::ChatTemplate tpl = dgpp::text::ChatTemplate::load(
-      (std::filesystem::path(snap) / "chat_template.jinja").string());
+      dgpp::serve::checkpoint_text_asset(snap, "chat_template.jinja").string());
   const dgpp::text::Tokenizer tok = dgpp::text::Tokenizer::load(
-      (std::filesystem::path(snap) / "tokenizer.json").string());
+      dgpp::serve::checkpoint_text_asset(snap, "tokenizer.json").string());
   const EosVocab cfg = eos_and_vocab((std::filesystem::path(snap) / "config.json").string());
   const dgpp::text::GrammarVocab vocab = dgpp::text::GrammarVocab::from_tokenizer(tok, cfg.eos, cfg.vocab);
   require(vocab.usable(), "the grammar vocabulary is usable");
@@ -1411,7 +1485,7 @@ DGPP_TEST(glm_json_grammar_accepts_tokenized_documents_over_the_real_tokenizer) 
     std::exit(2);
   }
   const dgpp::text::Tokenizer tok = dgpp::text::Tokenizer::load(
-      (std::filesystem::path(snap) / "tokenizer.json").string());
+      dgpp::serve::checkpoint_text_asset(snap, "tokenizer.json").string());
   const EosVocab cfg = eos_and_vocab((std::filesystem::path(snap) / "config.json").string());
   // Flint's family declares the model's own <think> (the vocabulary
   // carries it, as the server builds it); GLM's prompt opens the block.
@@ -1714,8 +1788,8 @@ DGPP_TEST(inkling_turns_render_encode_parse_roundTrip) {
     std::exit(2);
   }
   const dgpp::text::ChatTemplate tpl =
-      dgpp::text::ChatTemplate::load((std::filesystem::path(snap) / "chat_template.jinja").string());
-  const dgpp::text::Tokenizer tok = dgpp::text::Tokenizer::load((std::filesystem::path(snap) / "tokenizer.json").string());
+      dgpp::text::ChatTemplate::load(dgpp::serve::checkpoint_text_asset(snap, "chat_template.jinja").string());
+  const dgpp::text::Tokenizer tok = dgpp::text::Tokenizer::load(dgpp::serve::checkpoint_text_asset(snap, "tokenizer.json").string());
   const dgpp::text::ChatMarkers markers = dgpp::text::ChatMarkers::from_tokenizer(tok);
   require(markers.tool_format() == dgpp::text::ToolFormat::kInkling && markers.reasoning_available(),
           "the tokenizer carries Inkling's block markers");
@@ -1817,7 +1891,7 @@ DGPP_TEST(inkling_parser_reads_irregular_replies) {
   std::string err;
   const std::string snap = dgpp::hf::model_dir(corpus_model(kGoldenPath), &err);
   if (snap.empty()) std::exit(2);
-  const dgpp::text::Tokenizer tok = dgpp::text::Tokenizer::load((std::filesystem::path(snap) / "tokenizer.json").string());
+  const dgpp::text::Tokenizer tok = dgpp::text::Tokenizer::load(dgpp::serve::checkpoint_text_asset(snap, "tokenizer.json").string());
   const dgpp::text::ChatMarkers mk = dgpp::text::ChatMarkers::from_tokenizer(tok);
   const std::string M = mk.message_model.text, TH = mk.content_thinking.text, TX = mk.content_text.text,
                     TJ = mk.content_tool_json.text, E = mk.end_message.text;
@@ -1867,7 +1941,7 @@ DGPP_TEST(inkling_grammar_enforces_each_mode_over_the_real_tokenizer) {
   std::string err;
   const std::string snap = dgpp::hf::model_dir(corpus_model(kGoldenPath), &err);
   if (snap.empty()) std::exit(2);
-  const dgpp::text::Tokenizer tok = dgpp::text::Tokenizer::load((std::filesystem::path(snap) / "tokenizer.json").string());
+  const dgpp::text::Tokenizer tok = dgpp::text::Tokenizer::load(dgpp::serve::checkpoint_text_asset(snap, "tokenizer.json").string());
   const EosVocab cfg = eos_and_vocab((std::filesystem::path(snap) / "config.json").string());
   const dgpp::text::GrammarVocab vocab = dgpp::text::GrammarVocab::from_tokenizer(tok, cfg.eos, cfg.vocab);
   const dgpp::text::ChatMarkers& mk = vocab.markers();

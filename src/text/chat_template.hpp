@@ -32,7 +32,7 @@
 // lists, like Jinja's foo.0), subscripts and slices (negative indexes
 // included), method calls (items/split/strip/startswith/endswith/rstrip/
 // lstrip), filters (capitalize/tojson/replace/length/trim/default/string/
-// safe/items/float/dictsort), the is-tests (defined/undefined/none/string/
+// safe/items/float/dictsort/list/unique/sort), the is-tests (defined/undefined/none/string/
 // mapping/iterable/sequence/true/false/boolean, with `is not`), in/not in,
 // ==/!=/</<=/>/>=, and/or/not, + on numbers, strings and lists, - on
 // numbers, ~ concatenation, unary minus on number literals, and a if b else
@@ -44,6 +44,10 @@
 // named in the error. Rendering errors (undefined names, bad call targets,
 // non-serializable tojson input) throw std::runtime_error with the
 // template line number.
+// unique accepts string lists; sort accepts lists with string or numeric
+// keys, optionally selected by one map-key attribute. Both preserve input
+// order for equal keys. Case folding is ASCII only; non-ASCII strings need
+// case_sensitive=true. Unsupported filter forms fail during rendering.
 //
 // Validation uses differential golden tests
 // (tests/data/glm_chat_template_goldens.jsonl) — byte-exact renders AND
@@ -60,6 +64,7 @@
 // elements. Identity replacement returns an existing value without this check.
 // Exhaustion throws std::runtime_error. These are selective guards, not a bound
 // on all work, collections, allocations, helper recursion, RSS or elapsed time.
+// list materialization, unique and sort also cap collections at 262144 items.
 // Input construction, implicit Value copies, tojson/equality traversal and
 // shared-object cycles are outside this policy.
 //

@@ -55,6 +55,12 @@ not certified. See the
 [implementation record](docs/minimax_m31_flash_plan.md) and
 [deployment notes](docs/model_cards/MiniMax-M3.1-Flash.md).
 
+Qwen4-35B-A3B-FP8 (`qwen4_moe`) runs on the Qwen4 text stack the engine
+serves as Qwen3.8-Flash-Next, with its published block-FP8 experts and BF16
+rest, on one or two Sparks, with the MTP draft and optionally the DFlash2
+drafter. See the [port record](docs/qwen4_35b_a3b_plan.md) and the
+[model card](docs/model_cards/Qwen4-35B-A3B-FP8.md).
+
 NVMe slab startup acquires its exclusive lock before truncation. Duplicate-open
 regressions check size and content preservation for fresh persistent and
 nonpersistent slabs, then verify that both modes clear stale contents after

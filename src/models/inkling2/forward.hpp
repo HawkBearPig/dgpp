@@ -220,6 +220,7 @@ class Inkling2Model : public SessionModel<Inkling2Model> {
   }
   bool dflash2_proposals_armed() const { return df_.proposals_armed(); }
   const float* dflash2_confidence() const { return df_.confidence(); }
+  int64_t dflash2_context_reach() const { return df_.context_reach(); }
   // The recurrent head's stop floor, one cell per request (the scheduled
   // engine's threshold: models/dflash2/drafter.hpp).
   float* dflash2_stop_floor() { return df_.on() ? df_.stop_floor() : nullptr; }

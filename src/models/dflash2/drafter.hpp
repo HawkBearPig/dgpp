@@ -16,6 +16,7 @@
 // (arm_proposals, the Qwen35 family's rule): null specs keep every walk
 // the argmax. Every walk writes the slot's confidence (the scheduled
 // verify depth's input, confidence()).
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -148,6 +149,13 @@ class DFlash2Drafter {
   void free();
   bool on() const { return on_; }
   const DFlash2Config& cfg() const { return cfg_; }
+  // How many positions back the draft reads: the widest of its layers'
+  // windows (INT64_MAX when a layer reads the whole context).
+  int64_t context_reach() const {
+    int64_t reach = 0;
+    for (int l = 0; l < cfg_.num_hidden_layers; ++l) reach = std::max(reach, cfg_.layer_window(l));
+    return reach;
+  }
   const DFlash2Weights& weights() const { return w_; }
   // The target layer's fc slice (the family's tap site reads the layer's
   // output through it into tap_gemm_out and folds into acc), -1 = no tap.

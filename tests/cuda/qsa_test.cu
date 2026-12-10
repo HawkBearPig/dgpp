@@ -276,8 +276,9 @@ struct IndexFixture {
   std::vector<float> inv;
   std::vector<int32_t> table;
   DevBuf draw, dwk, dinv, dtable;
-  explicit IndexFixture(uint64_t seed, const RopeMode& m = kPlain)
+  explicit IndexFixture(uint64_t seed, const RopeMode& m = kPlain, int idx_dim = 128)
       : mode(m), mscale(rope_mscale(m)) {
+    g.idx_dim = idx_dim;
     raw = random_bf16_normal(seed, static_cast<int64_t>(g.seq) * g.idx_dim, 1.0f);
     w_k = random_bf16_uniform(seed + 1, g.idx_dim, 0.5f);
     inv = rope_table(g, mode);
@@ -323,8 +324,8 @@ struct IndexFixture {
 // under one rope state, returning a checksum of the cache it built so the
 // caller can prove the two states really differ. Every invariant is a
 // bitwise one; the only tolerance is the two-ulp reference comparison.
-uint64_t index_compression_agreement(const RopeMode& mode) {
-  IndexFixture f(10, mode);
+uint64_t index_compression_agreement(const RopeMode& mode, int idx_dim = 128) {
+  IndexFixture f(10, mode, idx_dim);
   const Geo& g = f.g;
   cudaStream_t st = test_stream();
   const size_t cache_elems = static_cast<size_t>(g.pool_slots()) * g.idx_dim;
@@ -434,6 +435,14 @@ DGPP_TEST(qsa_index_compression_prefill_decode_and_split_agree) {
   const uint64_t yarn = index_compression_agreement(kYarn);
   require(plain != yarn, "the YaRN run rebuilt the plain cache: the mode is inert");
   std::printf("[ .. ] compressed keys: prefill, decode, split and snapshots agree under both tables\n");
+}
+
+// A key width between two powers of two: a block then has more threads
+// than the key has dims, and the threads past the width must still take
+// every block barrier of the compress kernel's reductions.
+DGPP_TEST(qsa_index_compression_agrees_at_a_key_width_between_powers_of_two) {
+  (void)index_compression_agreement(kPlain, 96);
+  std::printf("[ .. ] compressed keys of width 96: prefill, decode, split and snapshots agree\n");
 }
 
 namespace {

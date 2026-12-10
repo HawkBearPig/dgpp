@@ -35,8 +35,25 @@ import kda_reference_dump as krd  # noqa: E402
 from dsa_reference_dump import fp8_from_bits  # noqa: E402
 from glm_reference_dump import read_safetensors_index, load_tensor  # noqa: E402
 
+try:
+    import numpy as np
+except ImportError:  # the pure-python path stays the default
+    np = None
+
 MAGIC = b"DGPPQWND"
 VERSION = 1
+
+# --fast swaps the inner products for float64 BLAS and loads only the routed
+# experts. It changes summation order inside a float64 dot (never the bf16
+# rounding points), so the dump stays within the forward test's tolerance.
+_FAST = False
+
+
+def set_fast(on: bool) -> None:
+    global _FAST
+    if on and np is None:
+        raise RuntimeError("--fast needs numpy")
+    _FAST = on
 
 bf16_round = krd.bf16_round
 bf16_bits = krd.bf16_bits
@@ -63,16 +80,63 @@ def softplus(x: float) -> float:
 
 
 def dot(a, b) -> float:
+    if _FAST:
+        return float(np.dot(np.asarray(a, dtype=np.float64), np.asarray(b, dtype=np.float64)))
     return sum(map(mul, a, b))
 
 
 def gemv(x, rows):
     """[bf16(x . row) for row in rows] — a bf16 Linear."""
+    if _FAST:
+        xa = np.asarray(x, dtype=np.float64)
+        y = np.asarray(rows, dtype=np.float64) @ xa
+        return [bf16_round(float(v)) for v in y]
     return [bf16_round(dot(x, r)) for r in rows]
 
 
 def as_rows(flat, n, k):
     return [flat[i * k:(i + 1) * k] for i in range(n)]
+
+
+class ShardCodes:
+    """Lazy flat view over the n-gram table's shards.
+
+    The reference indexes `codes[row*hd:(row+1)*hd]`; materializing the whole
+    table as python ints is tens of GB. This serves each contiguous slice from
+    the safetensors payload with a pread, so only the touched rows are read.
+    """
+
+    def __init__(self, entries, names, rows, hd):
+        self.entries, self.names, self.rows, self.hd = entries, names, rows, hd
+        self.offsets, acc = [], 0
+        for r in rows:
+            self.offsets.append(acc)
+            acc += r * hd
+        self.total = acc
+
+    def __len__(self):
+        return self.total
+
+    def __getitem__(self, sl):
+        if not isinstance(sl, slice) or (sl.step not in (None, 1)):
+            raise TypeError("ShardCodes supports contiguous slices")
+        start = 0 if sl.start is None else sl.start
+        stop = self.total if sl.stop is None else sl.stop
+        if start < 0 or stop > self.total or start > stop:
+            raise IndexError("ShardCodes slice out of range")
+        out = bytearray()
+        i = 0
+        while start < stop:
+            while i + 1 < len(self.rows) and start >= self.offsets[i] + self.rows[i] * self.hd:
+                i += 1
+            local = start - self.offsets[i]
+            take = min(stop - start, self.rows[i] * self.hd - local)
+            path, off, _nbytes, _dtype, _shape = self.entries[self.names[i]]
+            with open(path, "rb") as f:
+                f.seek(off + local)
+                out.extend(f.read(take))
+            start += take
+        return out
 
 
 # ---------------------------------------------------------------------------
@@ -93,6 +157,30 @@ def load_bf16(entries, name):
     if dtype not in ("BF16", "F32"):
         raise ValueError("expected BF16/F32 for %s" % name)
     return shape, values
+
+
+def embed_rows(entries, name, tokens, h):
+    """The [len(tokens)][h] embedding rows read straight from the payload.
+
+    The full table as python floats is ~16 GB; the forward needs one row per
+    prompt token, so --fast preads only those rows.
+    """
+    path, offset, _nbytes, dtype, shape = entries[name]
+    if dtype not in ("BF16", "F32"):
+        raise ValueError("expected BF16/F32 for %s" % name)
+    if shape[-1] != h:
+        raise ValueError("embedding row width disagrees")
+    width = 2 if dtype == "BF16" else 4
+    rows = []
+    with open(path, "rb") as f:
+        for tok in tokens:
+            f.seek(offset + tok * h * width)
+            buf = f.read(h * width)
+            if dtype == "BF16":
+                rows.append([krd.bf16_from_bits(w) for w in struct.unpack("<%dH" % h, buf)])
+            else:
+                rows.append(list(struct.unpack("<%df" % h, buf)))
+    return rows
 
 
 def fp16_from_bits(h: int) -> float:
@@ -146,6 +234,35 @@ def load_head(entries):
     if "lm_head.qweight" in entries:
         return dequant_gptq(entries, "lm_head", 8)[2]
     return load_bf16(entries, "lm_head.weight")[1]
+
+
+def head_logits(entries, h_rows, vocab, h, chunk=8192):
+    """[len(h_rows)][vocab] f32 logits, streaming the BF16 head rows.
+
+    Same arithmetic as `f32(dot(h, row))`; only the summation order inside the
+    float64 dot moves (the forward test's tolerance covers it).
+    """
+    name = "lm_head.weight"
+    if "lm_head.qweight" in entries or entries[name][3] not in ("BF16", "F32"):
+        lm = load_head(entries)
+        rows = as_rows(lm, vocab, h)
+        return [[f32(dot(x, r)) for r in rows] for x in h_rows]
+    path, offset, _nbytes, dtype, _shape = entries[name]
+    width = 2 if dtype == "BF16" else 4
+    out = [[] for _ in h_rows]
+    with open(path, "rb") as f:
+        for r0 in range(0, vocab, chunk):
+            r1 = min(vocab, r0 + chunk)
+            f.seek(offset + r0 * h * width)
+            buf = f.read((r1 - r0) * h * width)
+            if dtype == "BF16":
+                vals = [krd.bf16_from_bits(w) for w in struct.unpack("<%dH" % ((r1 - r0) * h), buf)]
+            else:
+                vals = list(struct.unpack("<%df" % ((r1 - r0) * h), buf))
+            mat = np.asarray(vals, dtype=np.float64).reshape(r1 - r0, h)
+            for ti, x in enumerate(h_rows):
+                out[ti].extend(float(v) for v in (mat @ np.asarray(x, dtype=np.float64)))
+    return [[f32(v) for v in row] for row in out]
 
 
 def load_dense(entries, name):
@@ -315,8 +432,13 @@ def layer_weights(cfg, entries, layer, prefix=None):
         }
     m = p + "mlp."
     (E, _), gate = load_bf16(entries, m + "gate.weight")
-    experts = []
-    for e in range(E):
+    I = cfg["inter"]
+    expert_cache = {}
+
+    def load_expert(e):
+        hit = expert_cache.get(e)
+        if hit is not None:
+            return hit
         ep = m + "experts.%d." % e
         if (ep + "gate_proj.qweight") in entries:
             _, _, g = dequant_gptq(entries, ep + "gate_proj", 4)
@@ -330,11 +452,13 @@ def layer_weights(cfg, entries, layer, prefix=None):
             _, _, g = dequant_blocks(entries, ep + "gate_proj.weight")
             _, _, u = dequant_blocks(entries, ep + "up_proj.weight")
             _, _, d = dequant_blocks(entries, ep + "down_proj.weight")
-        I = cfg["inter"]
-        experts.append((as_rows(g, I, H), as_rows(u, I, H), as_rows(d, H, I)))
+        out = (as_rows(g, I, H), as_rows(u, I, H), as_rows(d, H, I))
+        expert_cache[e] = out
+        return out
+
     S = cfg["shared_inter"]
     lw["moe"] = {
-        "gate": as_rows(gate, E, H), "experts": experts,
+        "gate": as_rows(gate, E, H), "expert": load_expert,
         "s_gate": as_rows(load_dense(entries, m + "shared_expert.gate_proj.weight")[1], S, H),
         "s_up": as_rows(load_dense(entries, m + "shared_expert.up_proj.weight")[1], S, H),
         "s_down": as_rows(load_dense(entries, m + "shared_expert.down_proj.weight")[1], H, S),
@@ -357,27 +481,34 @@ def layer_weights(cfg, entries, layer, prefix=None):
         if nvfp4_table:
             _, _, (table_global,) = load_tensor(entries, ep + "ngram_embedding.weight_scale_2")
             values = []
-        for s in range(cfg["ngram_parts"]):
-            _, (rows, hd2), payload = load_tensor(entries, ep + "ngram_embedding.shard_%d.weight" % s)
-            if nvfp4_table:
-                # e2m1 pairs [rows, hd/2] with e4m3 scales [rows, hd/16]: value =
-                # bf16((e2m1 x e4m3) x global), modelopt's dequant in its order
-                # (the device gather's arithmetic).
-                if hd2 * 2 != hd:
-                    raise ValueError("NVFP4 table head_dim disagrees")
-                _, (srows, sg), sc = load_tensor(entries, ep + "ngram_embedding.shard_%d.weight_scale" % s)
-                if srows != rows or sg * 16 != hd:
-                    raise ValueError("NVFP4 table scale geometry disagrees")
-                for r in range(rows):
-                    for k in range(hd):
-                        byte = payload[r * hd2 + k // 2]
-                        nib = (byte >> 4) if (k & 1) else (byte & 0xF)
-                        v = f32(f32(e2m1_from_bits(nib) * fp8_from_bits(sc[r * sg + k // 16])) * table_global)
-                        values.append(bf16_round(v))
-                continue
-            if hd2 != hd:
-                raise ValueError("table head_dim disagrees")
-            codes.extend(payload)
+        if not nvfp4_table:
+            names = [ep + "ngram_embedding.shard_%d.weight" % s for s in range(cfg["ngram_parts"])]
+            for n in names:
+                if entries[n][4][1] != hd:
+                    raise ValueError("table head_dim disagrees")
+            codes = ShardCodes(entries, names, [entries[n][4][0] for n in names], hd)
+        else:
+            values = []
+            for s in range(cfg["ngram_parts"]):
+                _, (rows, hd2), payload = load_tensor(entries, ep + "ngram_embedding.shard_%d.weight" % s)
+                if nvfp4_table:
+                    # e2m1 pairs [rows, hd/2] with e4m3 scales [rows, hd/16]: value =
+                    # bf16((e2m1 x e4m3) x global), modelopt's dequant in its order
+                    # (the device gather's arithmetic).
+                    if hd2 * 2 != hd:
+                        raise ValueError("NVFP4 table head_dim disagrees")
+                    _, (srows, sg), sc = load_tensor(entries, ep + "ngram_embedding.shard_%d.weight_scale" % s)
+                    if srows != rows or sg * 16 != hd:
+                        raise ValueError("NVFP4 table scale geometry disagrees")
+                    for r in range(rows):
+                        for k in range(hd):
+                            byte = payload[r * hd2 + k // 2]
+                            nib = (byte >> 4) if (k & 1) else (byte & 0xF)
+                            v = f32(f32(e2m1_from_bits(nib) * fp8_from_bits(sc[r * sg + k // 16])) * table_global)
+                            values.append(bf16_round(v))
+                    continue
+                if hd2 != hd:
+                    raise ValueError("table head_dim disagrees")
         if (len(values) if nvfp4_table else len(codes)) != padded * hd:
             raise ValueError("table rows != padded %d" % padded)
         conv_shape, conv = load_bf16(entries, pp + "conv1d.weight")
@@ -600,12 +731,16 @@ def moe_forward(x_rows, w, cfg):
         weights = [bf16_round(p[i] / denom) for i in sel]
         acc = [0.0] * H
         for e, we in zip(sel, weights):
-            g_, u_, d_ = w["experts"][e]
+            g_, u_, d_ = w["expert"](e)
             g = gemv(x, g_)
             u = gemv(x, u_)
             act = [bf16_round(bf16_round(silu(gi)) * ui) for gi, ui in zip(g, u)]
-            for j in range(H):
-                acc[j] += we * dot(act, d_[j])
+            if _FAST:
+                da = np.asarray(d_, dtype=np.float64)
+                acc = (np.asarray(acc, dtype=np.float64) + we * (da @ np.asarray(act, dtype=np.float64))).tolist()
+            else:
+                for j in range(H):
+                    acc[j] += we * dot(act, d_[j])
         g = gemv(x, w["s_gate"])
         u = gemv(x, w["s_up"])
         act = [bf16_round(bf16_round(silu(gi)) * ui) for gi, ui in zip(g, u)]
@@ -677,8 +812,8 @@ def ple_forward(R_rows, tokens, w, cfg, T):
 def reference_forward(cfg, entries, tokens, progress=False):
     H, hc = cfg["hidden"], cfg["hc"]
     T = len(tokens)
-    _, embed = load_bf16(entries, "model.language_model.embed_tokens.weight")
-    R = [list(embed[tok * H:(tok + 1) * H]) * hc for tok in tokens]
+    rows = embed_rows(entries, "model.language_model.embed_tokens.weight", tokens, H)
+    R = [row * hc for row in rows]
     layer_states, routes = [], []
     for layer in range(cfg["num_layers"]):
         w = layer_weights(cfg, entries, layer)
@@ -703,9 +838,12 @@ def reference_forward(cfg, entries, tokens, progress=False):
         routes.append(route)
     mixer = gr_site(entries, "model.language_model.hyper_connection_mixer.", False)
     h_rows = [gr_mix(R[t], mixer, hc, H, cfg["eps"])[0] for t in range(T)]
-    lm = load_head(entries)
-    lm_rows = as_rows(lm, cfg["vocab"], H)
-    logits = [[f32(dot(h, r)) for r in lm_rows] for h in h_rows]
+    if _FAST:
+        logits = head_logits(entries, h_rows, cfg["vocab"], H)
+    else:
+        lm = load_head(entries)
+        lm_rows = as_rows(lm, cfg["vocab"], H)
+        logits = [[f32(dot(h, r)) for r in lm_rows] for h in h_rows]
     return layer_states, h_rows, logits, routes
 
 
@@ -748,9 +886,12 @@ def mtp_forward(cfg, entries, tokens, R_last, progress=False):
         gr_combine(R[t], mixed[t][1], y[t], w["mlp_gr"], hc, H)
     mixer = gr_site(entries, "mtp.hyper_connection_mixer.", False)
     h_rows = [gr_mix(R[t], mixer, hc, H, eps)[0] for t in range(T)]
-    lm = load_head(entries)
-    lm_rows = as_rows(lm, cfg["vocab"], H)
-    logits = [[f32(dot(h, r)) for r in lm_rows] for h in h_rows]
+    if _FAST:
+        logits = head_logits(entries, h_rows, cfg["vocab"], H)
+    else:
+        lm = load_head(entries)
+        lm_rows = as_rows(lm, cfg["vocab"], H)
+        logits = [[f32(dot(h, r)) for r in lm_rows] for h in h_rows]
     return h_rows, logits
 
 
@@ -775,6 +916,7 @@ def write_dump(path, cfg_summary, tensors):
 
 
 def gen_pure(args):
+    set_fast(bool(args.fast))
     cfg = text_config(args.checkpoint_dir)
     entries = read_safetensors_index(args.checkpoint_dir)
     rng = make_rng(args.seed)
@@ -826,6 +968,8 @@ def main(argv=None):
     g.add_argument("--seed", type=int, default=7)
     g.add_argument("--mtp", action=argparse.BooleanOptionalAction, default=True,
                    help="also dump the draft block's rows over the prompt (default on)")
+    g.add_argument("--fast", action="store_true",
+                   help="float64 BLAS inner products and lazy expert loads (dev gate)")
     g.set_defaults(func=gen_pure)
     args = ap.parse_args(argv)
     return args.func(args)

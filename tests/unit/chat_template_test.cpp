@@ -345,6 +345,64 @@ DGPP_TEST(chat_template_list_concatenation_builds_a_new_list) {
         "[1, 2, 3]|1|13");
 }
 
+DGPP_TEST(chat_template_list_filter_materializes_iterables) {
+  equal(render("{{ [1, 2]|list|tojson }}|{{ {'b': 2, 'a': 1}|list|tojson }}|"
+               "{{ 'é中😀'|list|tojson }}|{{ missing|list|tojson }}"),
+        R"([1, 2]|["b", "a"]|["é", "中", "😀"]|[])");
+  rejects("\n{{ none|list }}", {}, "list: not a list/map/string");
+  rejects("\n{{ []|list(1) }}", {}, "list: takes no arguments");
+  rejects("\n{{ []|list(foo=true) }}", {}, "list: takes no arguments");
+  rejects("\n{{ text|list }}", {{"text", Value::string_value(std::string(262145, 'x'))}},
+          "resource limit: collection elements");
+}
+
+DGPP_TEST(chat_template_unique_preserves_first_string_and_case) {
+  equal(render("{{ ['B', 'a', 'b', 'A', 'B']|unique|list|tojson }}|"
+               "{{ ['B', 'a', 'b', 'A', 'B']|unique(case_sensitive=true)|list|tojson }}|"
+               "{{ ['é', 'É', 'é']|unique(true)|tojson }}|{{ []|unique|list|length }}"),
+        R"(["B", "a"]|["B", "a", "b", "A"]|["é", "É"]|0)");
+  rejects("\n{{ ['é']|unique }}", {}, "unique: a key outside ASCII needs case_sensitive=true");
+  rejects("\n{{ [1]|unique }}", {}, "unique: only string lists are supported");
+  rejects("\n{{ 'aa'|unique }}", {}, "unique: not a list");
+  rejects("\n{{ []|unique(attribute='id') }}", {}, "unique: unsupported argument 'attribute'");
+  rejects("\n{{ []|unique(true, false) }}", {}, "unique: too many arguments");
+  rejects("\n{{ []|unique(true, case_sensitive=false) }}", {}, "unique: repeated argument 'case_sensitive'");
+}
+
+DGPP_TEST(chat_template_sort_is_stable_with_attribute_keys) {
+  equal(render("{% set xs = [{'id': 'b', 'i': 0}, {'id': 'A', 'i': 1}, {'id': 'a', 'i': 2}] %}"
+               "{% for x in xs|sort(attribute='id') %}{{ x.i }}{% endfor %}|"
+               "{% for x in xs|sort(reverse=true, attribute='id') %}{{ x.i }}{% endfor %}|"
+               "{% for x in xs|sort(false, true, 'id') %}{{ x.i }}{% endfor %}|"
+               "{% for x in xs|sort(attribute='i', reverse=true) %}{{ x.i }}{% endfor %}|"
+               "{% for x in xs %}{{ x.i }}{% endfor %}"),
+        "120|012|120|210|012");
+  equal(render("{{ [3, 1.5, 2, false, true]|sort|tojson }}|{{ ['é', 'z', 'É']|sort(case_sensitive=true)|tojson }}|"
+               "{{ [b, a]|sort|tojson }}|{{ []|sort(attribute='id')|tojson }}",
+               {{"a", Value::integer(kMax - 1)}, {"b", Value::integer(kMax)}}),
+        R"([false, true, 1.5, 2, 3]|["z", "É", "é"]|[9223372036854775806, 9223372036854775807]|[])");
+  rejects("\n{{ ['é']|sort }}", {}, "sort: a key outside ASCII needs case_sensitive=true");
+  rejects("\n{{ [1, 'a']|sort }}", {}, "sort: cannot mix string and numeric keys");
+  rejects("\n{{ [{}]|sort(attribute='missing') }}", {}, "sort: keys must be strings or numbers");
+  rejects("\n{{ []|sort(attribute='a.b') }}", {}, "sort: attribute must be a single map key or none");
+  rejects("\n{{ []|sort(attribute='a,b') }}", {}, "sort: attribute must be a single map key or none");
+  rejects("\n{{ []|sort(foo=true) }}", {}, "sort: unsupported argument 'foo'");
+  rejects("\n{{ []|sort(false, reverse=true) }}", {}, "sort: repeated argument 'reverse'");
+}
+
+DGPP_TEST(chat_template_tool_response_order_checks_duplicate_ids) {
+  const std::string source =
+      "{% if ids|unique(case_sensitive=true)|list|length != ids|length %}duplicate{% else %}"
+      "{% set pairs = [{'id': ids[0], 'i': 0}, {'id': ids[1], 'i': 1}] %}"
+      "{% for p in pairs|sort(attribute='id', case_sensitive=true) %}{{ p.i }}{% endfor %}{% endif %}";
+  equal(render(source, {{"ids", Value::list_value({Value::string_value("call_b"), Value::string_value("call_A")})}}),
+        "10");
+  equal(render(source, {{"ids", Value::list_value({Value::string_value("call_a"), Value::string_value("call_A")})}}),
+        "10");
+  equal(render(source, {{"ids", Value::list_value({Value::string_value("call_a"), Value::string_value("call_a")})}}),
+        "duplicate");
+}
+
 DGPP_TEST(chat_template_dictsort_orders_by_key) {
   const auto map = [](std::vector<std::pair<std::string, int64_t>> items) {
     Value::Members members;
@@ -365,6 +423,70 @@ DGPP_TEST(chat_template_dictsort_orders_by_key) {
   rejects("\n{{ m|dictsort }}", {{"m", map({{"\xC3\xA9", 1}})}}, "dictsort: a key outside ASCII needs case_sensitive=true");
   equal(render("{% for k, v in m|dictsort(true) %}{{ k }};{% endfor %}", {{"m", map({{"\xC3\xA9", 1}, {"z", 2}})}}),
         "z;\xC3\xA9;");
+  // reverse flips the comparison, not the sorted list: keys that fold to
+  // the same order stay in input order in both directions (Jinja's
+  // sorted() is stable).
+  equal(render("{% for k, v in m|dictsort(reverse=true) %}{{ k }};{% endfor %}|"
+               "{% for k, v in m|dictsort %}{{ k }};{% endfor %}",
+               {{"m", map({{"aB", 1}, {"AB", 2}, {"aa", 3}, {"AA", 4}})}}),
+        "aB;AB;aa;AA;|aa;AA;aB;AB;");
+}
+
+DGPP_TEST(chat_template_sort_keeps_ties_in_input_order) {
+  equal(render("{{ ([3, 1, 2]|sort)|tojson }}|{{ ([3, 1, 2]|sort(reverse=true))|tojson }}"),
+        "[1, 2, 3]|[3, 2, 1]");
+  // Equal keys keep their input order with reverse=true; reversing the
+  // ascending list would put b before a here.
+  const auto item = [](int64_t k, const char* v) {
+    Value::Members m;
+    m.emplace_back("k", Value::integer(k));
+    m.emplace_back("v", Value::string_value(v));
+    return Value::map_value(std::move(m));
+  };
+  const Value xs = Value::list_value({item(1, "a"), item(1, "b"), item(0, "c")});
+  equal(render("{% for x in xs|sort(attribute='k') %}{{ x.v }}{% endfor %}|"
+               "{% for x in xs|sort(attribute='k', reverse=true) %}{{ x.v }}{% endfor %}",
+               {{"xs", xs}}),
+        "cab|abc");
+}
+
+DGPP_TEST(chat_template_trim_and_strip_remove_python_whitespace) {
+  // Jinja's trim is Python's str.strip(): the characters str.isspace()
+  // names, the no-break space and the ideographic space among them.
+  const std::string ws =
+      " \t\n\x0b\x0c\r\x1c\x1f\xC2\x85\xC2\xA0\xE1\x9A\x80\xE2\x80\x80\xE2\x80\x8A\xE2\x80\xA8\xE2\x80\xA9\xE2\x80\xAF"
+      "\xE2\x81\x9F\xE3\x80\x80";
+  equal(render("[{{ x|trim }}]", {{"x", Value::string_value(ws + "a b" + ws)}}), "[a b]");
+  equal(render("[{{ x|trim }}]", {{"x", Value::string_value(ws)}}), "[]");
+  equal(render("[{{ x.strip() }}|{{ x.lstrip() }}|{{ x.rstrip() }}]",
+               {{"x", Value::string_value("\xC2\xA0 a \xE3\x80\x80")}}),
+        "[a|a \xE3\x80\x80|\xC2\xA0 a]");
+  // Not whitespace to Python: the zero-width space, the byte order mark, a
+  // sign and a punctuation mark that share a lead byte with a space.
+  for (const std::string keep : {"\xE2\x80\x8B", "\xEF\xBB\xBF", "\xE2\x80\x8B" "x" "\xE2\x80\x8B", "\xC2\xA9", "\xE3\x80\x81"})
+    equal(render("[{{ x|trim }}]", {{"x", Value::string_value(keep)}}), "[" + keep + "]");
+  // An argument still names its own characters.
+  equal(render("[{{ x.strip('\\n') }}]", {{"x", Value::string_value("\n a \n")}}), "[ a ]");
+}
+
+DGPP_TEST(chat_template_dict_get_takes_an_optional_default) {
+  Value::Members m;
+  m.emplace_back("a", Value::integer(1));
+  const Value map = Value::map_value(std::move(m));
+  // Python's dict.get returns None (not Undefined) for a missing key.
+  equal(render("{{ m.get('a') }}|{{ m.get('z', 'd') }}|{{ m.get('a', 'd') }}|"
+               "{{ m.get('z') is none }}|{{ m.get('z') is defined }}",
+               {{"m", map}}),
+        "1|d|1|True|True");
+  rejects("\n{{ m.get(1) }}", {{"m", map}}, "get() takes a string key and an optional default");
+}
+
+DGPP_TEST(chat_template_comment_body_is_literal) {
+  // An apostrophe inside {# #} is not a string opener (the Qwen4 compat
+  // template's "processor's").
+  equal(render("a{# processor's note #}b"), "ab");
+  equal(render("{# 'a #}x{# \"b #}y"), "xy");
+  equal(render("{# #}"), "");
 }
 
 DGPP_TEST(chat_template_tojson_takes_json_dumps_arguments) {

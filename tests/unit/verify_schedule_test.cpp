@@ -215,6 +215,21 @@ DGPP_TEST(verify_schedule_options_spread_evenly_and_keep_the_full_block) {
           "no limit: the policy's options alone");
 }
 
+DGPP_TEST(verify_schedule_graph_variants_by_request_leave_out_one_depth_batches) {
+  // Four slots of a seven-draft block in 32 decode rows: families of 2, 3
+  // and 4 slots. One depth for a batch: two graphs for each slot and each
+  // family at every option. By request a family holds the graphs of its
+  // totals of verify rows (10, 11 and 12 of them) and none of one reduced depth.
+  int shared = 0;
+  require(dgpp::scheduled_graph_variants(4, 7, 32, 4, false, &shared) == 2 * (4 + 3) * 4 && shared == 0,
+          "one depth for a batch: every slot and family at every option");
+  require(dgpp::scheduled_graph_variants(4, 7, 32, 4, true, &shared) == 2 * 4 * 4 + 2 * 3 + 66 && shared == 66,
+          "by request: the slots at every option, the families at the full block and at their totals");
+  require(dgpp::scheduled_graph_variants(4, 7, 32, 6, true, &shared) == 2 * 4 * 6 + 2 * 3 + 66 && shared == 66,
+          "two more options are two more graphs a slot and parity");
+  require(dgpp::scheduled_mixed_graph_variants(4, 7, 32, 6) == 2 * 3 * 6, "a step that also prefills: every family at every option");
+}
+
 DGPP_TEST(verify_schedule_single_option_refills_the_block_after_a_narrow_step) {
   // Two drafts, a minimum of one, a single option and a live limit: two
   // requests share narrow steps that draft one token each. When one retires

@@ -55,7 +55,7 @@ int pick_rocev2_gid(ibv_context* ctx, int port) {
 
 }  // namespace
 
-VerbsDevice::VerbsDevice(const std::string& name_hint, std::string* error) {
+VerbsDevice::VerbsDevice(const std::string& name_hint, std::string* error, int gid_index) {
   int count = 0;
   ibv_device** list = ibv_get_device_list(&count);
   if (!list || count == 0) {
@@ -110,7 +110,7 @@ VerbsDevice::VerbsDevice(const std::string& name_hint, std::string* error) {
     return;
   }
 
-  gid_idx_ = configured_gid_index(name_);
+  gid_idx_ = gid_index >= 0 ? gid_index : configured_gid_index(name_);
   if (gid_idx_ < 0) gid_idx_ = pick_rocev2_gid(ctx_, port_);
   if (ibv_query_gid(ctx_, port_, gid_idx_, &gid_) != 0) {
     *error = "query_gid failed on " + name_ + " idx=" + std::to_string(gid_idx_);

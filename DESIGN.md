@@ -478,7 +478,14 @@ receive buffers. Each (peer, lane) has one pinned, remotely-writable slab
 registered as a single MR, holding send slots, completion cells, receive
 slots, doorbell and ack cells, credit staging, and a control cell. Bulk
 chunks are striped round-robin across the lanes; small messages use the
-lower-latency lane.
+lower-latency lane. Nodes cabled to each other without a switch cannot
+reach every peer through one device, so a single-lane world can name the
+device for a peer (`DGPP_ROCE_PEER_DEVICES`), and that peer's queue pairs
+are created there instead of on the lane's device. Every rank recognises
+such a world in the rendezvous table, where a rank's endpoints carry more
+than one GID, and paces its bulk queue pairs for one PCIe function and the
+most peers any device carries: 28.3 Gb/s on a chain of four Sparks, 42.5 on
+a ring.
 
 Receive protocol for slot `S`:
 
@@ -1600,6 +1607,20 @@ store, with a scalar fallback for unaligned views or odd tails. Long walks
 use three M tiles per cache group; shorter walks use four. Resident view
 tables include the MTP layer only when MTP is enabled, matching the loader's
 memory plan.
+
+**Qwen4 block-FP8 experts.** The routed experts of Qwen4-35B-A3B are
+E4M3 codes under one F32 scale per 128 × 128 block, and the engine reads
+them as shipped. `engine.prefill_fp8_experts` is an optional second form.
+The loader re-encodes each block to a power-of-two scale
+(`loaders/fp8_ue8m0.hpp`), which is the form the block-scaled tensor-core
+instruction takes, and the prefill's routed multiplies then run on that
+instruction against FP8 activations. The decode GEMV reads the same
+re-encoded weights through a 128 × 128 copy of the scale grid
+(`QuantMatrix::scales_compact`). The re-encode rounds every weight a second
+time, so the setting changes prefill and decode alike, and the templates
+leave it off. A DFlash2 drafter with causal layers (`is_causal`) runs the
+split-key block attention with each row's span cut at its own position,
+which is the form the DSpark draft uses.
 
 **Row-independent GEMV.** The BF16 and FP8 cores use a warp per weight
 row and vectorized loads. Small row batches preserve each row's scalar

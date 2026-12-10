@@ -371,6 +371,19 @@ class MoeLayer {
   bool a8w8_checked_ = false;
   bool a8w8_pow2_ = false;
   bool shared_a8w8_ok(int inter);
+  // The routed experts' own block-scaled chain (engine.prefill_fp8_experts,
+  // 2026-12-08): the loader re-encoded the block-FP8 triples to power-of-two
+  // 32 x 32 scales (loaders/fp8_ue8m0.hpp — the reference stack's DeepGEMM
+  // recipe on this platform); the prefill's routed multiplies then run on
+  // launch_moe_grouped_a8w8_* against E4M3 activation codes (one E8M0 scale
+  // per 32 along the row, kernels/act_quant) instead of decoding the weights
+  // to BF16 for the BF16-activation kernels. NOT bitwise the default chain.
+  // The form is checked once per layer instance (the first expert's three
+  // matrices: the 32 x 32 grid, 16-byte-aligned payloads, powers of two);
+  // any other form keeps the default chain.
+  bool routed_a8w8_checked_ = false;
+  bool routed_a8w8_pow2_ = false;
+  bool routed_a8w8_form();
   // The routed segments' real tiles (launch_moe_tile_list at the kernel's
   // rows a tile): the launches' grid, whatever the longest segment.
   MoeTile* d_a8_tiles_ = nullptr;      // [a8_tiles_cap_]

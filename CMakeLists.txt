@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(dgpp VERSION 0.3.6 LANGUAGES CXX)
+project(dgpp VERSION 0.4.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -773,6 +773,25 @@ add_test(NAME qwen_qad_forward_test
           --dump-file ${CMAKE_CURRENT_BINARY_DIR}/qwen_qad_ref.qwndump)
 set_tests_properties(qwen_qad_forward_test PROPERTIES DEPENDS qwen_qad_generate)
 
+# Qwen4-35B-A3B's twin (qwen4_moe_text, the Qwen4MoeForConditionalGeneration
+# wrapper): the same text stack with F32 `weight_scale_inv` expert scales —
+# the fixture chain through the architecture detection the serve path uses.
+set(QWEN_QWEN4MOE_FIXTURE ${CMAKE_CURRENT_BINARY_DIR}/qwen_qwen4moe_fixture)
+add_test(NAME qwen_qwen4moe_fixture COMMAND qwen_forward_test --write-fixture ${QWEN_QWEN4MOE_FIXTURE} --qwen4moe)
+add_test(NAME qwen_qwen4moe_smoke
+  COMMAND ${CMAKE_COMMAND} -E env DGPP_TEST_PREFILL_FP8_EXPERTS=1
+          $<TARGET_FILE:qwen_forward_test> --smoke ${QWEN_QWEN4MOE_FIXTURE})
+set_tests_properties(qwen_qwen4moe_smoke PROPERTIES DEPENDS qwen_qwen4moe_fixture)
+add_test(NAME qwen_qwen4moe_generate
+  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/qwen_reference_dump.py
+          gen-pure --checkpoint-dir ${QWEN_QWEN4MOE_FIXTURE}
+          --out ${CMAKE_CURRENT_BINARY_DIR}/qwen_qwen4moe_ref.qwndump)
+set_tests_properties(qwen_qwen4moe_generate PROPERTIES DEPENDS qwen_qwen4moe_fixture)
+add_test(NAME qwen_qwen4moe_forward_test
+  COMMAND qwen_forward_test --checkpoint-dir ${QWEN_QWEN4MOE_FIXTURE}
+          --dump-file ${CMAKE_CURRENT_BINARY_DIR}/qwen_qwen4moe_ref.qwndump)
+set_tests_properties(qwen_qwen4moe_forward_test PROPERTIES DEPENDS qwen_qwen4moe_generate)
+
 # The CSF export is lossless: compare its nested-shard fixture against the
 # independent Python reference generated from the identical plain QAD bytes.
 set(QWEN_FP4LOCAL_FIXTURE ${CMAKE_CURRENT_BINARY_DIR}/qwen_fp4local_fixture)
@@ -1099,12 +1118,14 @@ add_executable(unit_tests
   tests/unit/minijson_test.cpp
   tests/unit/chat_template_test.cpp
   tests/unit/chat_template_limits_test.cpp
+  tests/unit/checkpoint_asset_test.cpp
   tests/unit/prometheus_test.cpp
   tests/unit/utf8_test.cpp
   tests/unit/arena_test.cpp
   tests/unit/safetensors_test.cpp
   tests/unit/resident_image_test.cpp
   tests/unit/fp8_test.cpp
+  tests/unit/fp8_ue8m0_test.cpp
   tests/unit/fp4_test.cpp
   tests/unit/latent_format_test.cpp
   tests/unit/shardspec_test.cpp
@@ -1180,7 +1201,7 @@ target_link_libraries(unit_tests PRIVATE CUDA::cudart dgpp_loaders dgpp_adapters
 target_compile_definitions(unit_tests PRIVATE DGPP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 dgpp_set_common(unit_tests)
 add_test(NAME unit_tests COMMAND unit_tests)
-target_sources(unit_tests PRIVATE tests/unit/site_options_test.cpp tests/unit/cpu_wait_test.cpp)
+target_sources(unit_tests PRIVATE tests/unit/site_options_test.cpp tests/unit/bus_exchange_test.cpp tests/unit/cpu_wait_test.cpp)
 
 # The vLLM YaRN oracle, offline (2026-09-19): tests/python/qwen_yarn_oracle.py
 # --emit records the recipe's rope goldens — the YaRN table, the attention
@@ -1310,6 +1331,9 @@ set_tests_properties(dory_grammar_repro PROPERTIES SKIP_RETURN_CODE 2)
 add_test(NAME qwen_chat_template_test
   COMMAND chat_template_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/qwen_chat_template_goldens.jsonl)
 set_tests_properties(qwen_chat_template_test PROPERTIES SKIP_RETURN_CODE 2)
+add_test(NAME qwen4_chat_template_test
+  COMMAND chat_template_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/qwen4_chat_template_goldens.jsonl)
+set_tests_properties(qwen4_chat_template_test PROPERTIES SKIP_RETURN_CODE 2)
 add_test(NAME glm4_chat_template_test
   COMMAND chat_template_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/glm4_chat_template_goldens.jsonl)
 set_tests_properties(glm4_chat_template_test PROPERTIES SKIP_RETURN_CODE 2)
@@ -3321,6 +3345,9 @@ if(DGPP_BUILD_BENCHMARKS)
   dgpp_add_benchmark(moe_prefill_bench
     SOURCES benchmarks/micro/moe_prefill_bench.cu benchmarks/micro/moe_prefill_variants.cu
     LIBRARIES dgpp_kernels CUDA::cudart)
+  dgpp_add_benchmark(moe_slot_gemv_bench
+    SOURCES benchmarks/micro/moe_slot_gemv_bench.cu
+    LIBRARIES dgpp_kernels CUDA::cudart)
   dgpp_add_benchmark(packq_prefill_bench
     SOURCES benchmarks/micro/packq_prefill_bench.cu
     LIBRARIES dgpp_kernels CUDA::cudart)
@@ -3404,7 +3431,7 @@ if(TARGET dgpp_serve_app)
   set_tests_properties(serve_startup_test PROPERTIES LABELS "host;python" TIMEOUT 180)
 endif()
 set_tests_properties(tokenizer_test qwen_tokenizer_test glm4_tokenizer_test dsv41_tokenizer_test
-  chat_template_test qwen_chat_template_test glm4_chat_template_test dsv41_prompt_test
+  chat_template_test qwen_chat_template_test qwen4_chat_template_test glm4_chat_template_test dsv41_prompt_test
   dsv4_tokenizer_test dsv4_prompt_test glm_dsa_tokenizer_test mimo_tokenizer_test flint_tokenizer_test
   inkling2_tokenizer_test
   glm_dsa_chat_template_test mimo_chat_template_test flint_chat_template_test inkling2_chat_template_test
@@ -3413,7 +3440,8 @@ set_tests_properties(tokenizer_test qwen_tokenizer_test glm4_tokenizer_test dsv4
 foreach(_test qwen_forward_fixture qwen_forward_generate glm4_forward_fixture
     glm4_forward_generate mimo_forward_fixture mimo_forward_generate mimo_forward_generate_teacher
     flint_forward_fixture flint_forward_generate flint_forward_generate_teacher
-    glm_forward_fixture glm_forward_generate dsa_dump_generate kda_dump_generate)
+    glm_forward_fixture glm_forward_generate dsa_dump_generate kda_dump_generate
+    qwen_qwen4moe_fixture qwen_qwen4moe_generate)
   set_tests_properties(${_test} PROPERTIES LABELS "fixture")
 endforeach()
 if(DGPP_ENABLE_IBV)

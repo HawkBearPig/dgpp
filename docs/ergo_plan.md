@@ -497,10 +497,10 @@ decode graphs of the per-request schedule. Available is the kernel's
 | Activations, expert scratch and layer objects | 0.6 | |
 | Draft weights and workspace | 0.8 | |
 | Prefix cache | 0.2 | |
-| 146 decode graphs and engine buffers | 3.5 | 2.2 |
-| The driver's page records for all of that | 1.55 | 0.65 |
+| 128 decode graphs and engine buffers | 3.0 | 2.7 |
+| The driver's page records for all of that | 1.55 | 1.15 |
 
-The server's memory plan is the seven model rows, 115.09 GiB. The start-up
+The server's memory plan is the seven model rows, 114.57 GiB. The start-up
 check runs when the bus is up and passes when the plan and the page
 records fit in the available memory it reads. It keeps no margin, and its
 log line gives what the plan leaves. `engine.memory_headroom_gib` sets
@@ -509,17 +509,17 @@ memory aside for whatever else a node runs, and the template sets none.
 The pool is the largest the head node accepted. That node also ran 0.6 GiB
 of an operator's sessions, its available memory at the check moved between
 116.65 and 116.94 GiB from boot to boot, and 159,296 tokens fit the lowest
-of those. Its check leaves 0.15 GiB on the boot measured here and it had
-0.10 GiB available at its lowest. The three nodes that run only the server
-have 0.58 to 0.74 GiB by their checks, 0.69 to 0.75 GiB when they listen
-and 0.46 to 0.66 GiB at their lowest under eight concurrent streams and a
+of those. Its check leaves 0.67 GiB on the boot measured here and it had
+0.62 GiB available at its lowest. The three nodes that run only the server
+have 1.10 to 1.26 GiB by their checks, 1.21 to 1.27 GiB when they listen
+and 0.98 to 1.18 GiB at their lowest under eight concurrent streams and a
 77,000-token prompt. They accept a 201,472-token pool with the same
 graphs. No part of the server is in swap on any node.
 
 The page records are the driver's bookkeeping. It keeps a page array, a
 descriptor and an IOMMU entry for every 4 KiB page it hands out, which
 comes to 1.35 % of the memory: 0.70 GiB of page arrays, 0.63 GiB of kernel
-slab and 0.22 GiB of IOMMU page tables for a 114.59 GiB plan.
+slab and 0.22 GiB of IOMMU page tables for a 114.07 GiB plan.
 
 `MemFree` reads 0.2 to 0.7 GiB above these figures. The kernel never
 hands out the reserve of its low-memory zone (0.48 GiB,
@@ -533,15 +533,17 @@ The load does not peak above the running footprint: the loader frees its
 A pass with the draft's block is about 2,000 kernel nodes and its graph
 holds 26 to 31 MiB, half on the device and half on the host. The template
 schedules a verify depth for each request from four options
-(`engine.mtp_schedule_per_request`), which makes 122 graphs: 32 for the
+(`engine.mtp_schedule_per_request`), which makes 104 graphs: 32 for the
 slots at the block and at three reduced depths, 6 for the batch families
-at the block, 18 for them at the reduced depths and 66 for them at each
-total of verify rows. They take 3.36 GiB a node. A step that also prefills
-runs its verify beside the prefill and replays only the pick and draft
-tail, a graph of 2 MiB: 24 more, one for each batch family, depth option
-and parity. The warm-up records all 146, so no graph is recorded while
-serving. One depth for the whole batch needs 56 of the large ones, 1.63
-GiB, which leaves room for a 262,144-token pool.
+at the block and 66 for them at each total of verify rows. They take 2.87
+GiB a node. A batch replays the graph of its total whatever depths its
+requests take, so a family holds no graph of one reduced depth. A step
+that also prefills runs its verify beside the prefill and replays only the
+pick and draft tail, a graph of 2 MiB: 24 more, one for each batch family,
+depth option and parity. The warm-up records all 128, the engine logs any
+graph it records later, and none is recorded while serving. One depth for
+the whole batch needs 56 of the large ones, 1.63 GiB, which leaves room
+for a 262,144-token pool.
 
 ### 7.2 The 3.08 bpw pack
 
@@ -555,13 +557,15 @@ select the same eight experts, and each half-layer differs by 1.2e-3 to
 gives the same 130 digests on every rank.
 
 Its template holds a 481,280-token pool, a prefill chunk of 2,048 tokens,
-a depth for each request with the 146 decode graphs, and a 1 GiB prefix
+a depth for each request with the 128 decode graphs, and a 1 GiB prefix
 cache. A sampled request draws its drafts at half its own temperature and
 follows the schedule (`engine.mtp_draft`, `engine.mtp_draft_temperature`,
-`engine.mtp_schedule_drawn`). The plan is 114.61 GiB with 1.55 GiB of page records. The head
-node's check leaves 0.2 to 0.7 GiB, by what else that node runs, and it
-has about 0.4 GiB available while it serves. The other nodes have 0.9 to
-1.0 GiB, and nothing of the server is in swap. A token of pool costs
+`engine.mtp_schedule_drawn`). A request decoding alone takes a lookup
+proposal for text that lies beyond the draft's window
+(`engine.lookup_draft`). The plan is 114.09 GiB with 1.54 GiB of page records. The head
+node's check leaves 0.7 to 1.2 GiB, by what else that node runs, and it
+has about 1.3 GiB available while it serves. The other nodes have 1.5
+GiB, and nothing of the server is in swap. A token of pool costs
 13.4 KiB with its page records.
 
 The pool stops short of 524,288 tokens to leave the head node that room,
@@ -730,6 +734,26 @@ The draft model runs and is not tuned:
   time. The schedule mostly verifies positions the head is sure of, where
   a draw is the argmax, so the gain shows where passes run deep. Greedy
   requests are untouched.
+* The draft reads the last 32,768 positions. Where an answer repeats text
+  from further back, a file an agent read long ago, the draft cannot see
+  what it has to propose. On a file repeated from 39,000 tokens back the
+  target accepts 4.8 of the draft's 7 proposals a pass, against 7.0 of 7
+  with the file inside the window. The 3.08 bpw template sets
+  `engine.lookup_draft` for that case. A request decoding alone whose last
+  eight tokens or more repeat earlier text takes the continuation of that
+  text as its proposals when all of it lies beyond the window, and
+  verifies the whole block. The target accepts 99 % of those proposals on
+  the repeated file. In `ergo_forward_check` a greedy request that
+  rewrites the file decodes at 62.5 tokens/s against 50.7. Served with
+  reasoning on, where the rewrite is 1,400 of the reply's 3,600 tokens, it
+  decodes at 47.3 against 44.4, and a sampled one at 49.6 against 41.5 on
+  its own text. Inside the window the draft is the better proposer: in a
+  replay of full-depth traces a lookup there commits 4 to 8 % fewer tokens
+  a pass on diffs, tool calls and quotes, so the lookup stays out. A rewrite of a file inside the window, a 46,000-token prompt
+  that asks for a summary and a short question decode as they do without
+  the key, and the lookup feeds none of their passes. A draft with its
+  window widened to the whole context recovers half of the loss (5.6 of
+  7).
 * A pass pays for the draft block and the tap sums whatever it verifies.
   The schedule values time at its own modeled rate from the two
   one-request constants, so at four requests its threshold sits above the

@@ -655,6 +655,13 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
           sched_adapt_ ? std::format("; lambda ended at {:.4f} tok/ms after {} steps (floor {:.4f})",
                                      lambda_now(), sched_lambda_steps_, sched_lambda_)
                        : std::string());
+      DGPP_LOG_INFO("rank {}: {} graph variants recorded, {} of them while serving; {} batched replays of one reduced "
+                    "depth",
+                    rank_, graph_captures_, late_graph_captures_, reduced_batch_replays_);
+      if (lookup_on_ && block_)
+        DGPP_LOG_INFO("rank {}: the lookup beyond the draft's reach fed {} passes: the target accepted {} of their {} "
+                      "proposals",
+                      rank_, lookup_block_fed_, lookup_block_accepted_, lookup_block_rows_);
     }
     for (std::array<cudaGraphExec_t, 2>& execs : scalar_execs_)
       for (cudaGraphExec_t exec : execs)
@@ -812,7 +819,19 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
   // A firing step reseeds the
   // slot's persistent feed (stream-ordered, no drain); silent steps cost
   // a host scan. May be set any time before serving (drains first).
-  void set_lookup_drafts(bool on, int nmin = 6, int nstrong = 8, int agree = 2) {
+  //
+  // A block drafter takes the lookup only for text its draft cannot read
+  // (maybe_feed_lookup_block). A draft model reads a window of the context
+  // behind its block, and where an answer repeats text from further back
+  // its proposals fail though the text is there to copy: Ergo's DSpark
+  // draft reads 32,768 positions and the target accepts 4.8 of its 7
+  // proposals on a file it repeats from 39,000 tokens back, against 7.0 of
+  // 7 when the file is in the draft's sight (2026-12-09). Inside the
+  // window the draft is the better proposer, a lookup there loses 4 to 8 %
+  // on diffs and quoted text, so the lookup stands in only beyond it.
+  // `block_reach` (tests): the positions the draft reads, in place of the
+  // drafter's own (-1).
+  void set_lookup_drafts(bool on, int nmin = 6, int nstrong = 8, int agree = 2, int64_t block_reach = -1) {
     drain();
     if (nmin < 1 || nstrong < nmin || agree < 0)
       throw std::invalid_argument("graph engine: lookup thresholds must satisfy 1 <= nmin <= nstrong");
@@ -820,12 +839,17 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
     lookup_nmin_ = nmin;
     lookup_nstrong_ = nstrong;
     lookup_agree_ = agree;
+    lookup_block_reach_ = block_reach;
     lookup_hist_.assign(static_cast<size_t>(slots_), {});
     lookup_fused_steps_ = 0;
     lookup_agree_fused_steps_ = 0;
     lookup_sampled_fused_steps_ = 0;
+    lookup_block_fed_ = lookup_block_rows_ = lookup_block_accepted_ = 0;
   }
   uint64_t lookup_fused_steps() const { return lookup_fused_steps_; }
+  // The passes a block drafter's lookup fed, and what the target accepted of them.
+  uint64_t lookup_block_fed() const { return lookup_block_fed_; }
+  uint64_t lookup_block_accepted() const { return lookup_block_accepted_; }
   // The block drafter's sampled proposals: the model's recorded walk reads
   // the slots' specs and writes the drawn-from sets to the proposal rows
   // the next verify tests against (the ratio rule); off, the walk is the
@@ -1371,12 +1395,17 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
             const int cap = families_[f].max_rows;  // > 0: no full-block variant, the options that fit
             if (cap > 0 && !family_usable(f)) continue;
             if (cap == 0) ensure_batch_graph(static_cast<int>(f));
-            // (With the per-request depths on, a family still replays a
-            // one-depth reduced variant for a step that also prefills or
-            // whose totals cut a whole block. The warm-up records those
-            // beside the graphs of its totals, so the whole set is held from
-            // the start and nothing is recorded while serving.)
-            if (schedule_ && spec_enabled())
+            // A family's graph of one reduced depth for the batch. With the
+            // per-request depths on, a family that holds the whole block has
+            // no step for it: its batch replays the graph of its total of
+            // verify rows whatever depths the requests take, a step that
+            // also prefills replays the mixed graph of its depth, and a
+            // request without a confidence gets its whole block within the
+            // totals (the multiples of the block are among them), failing
+            // which the batch verifies the full block. So the warm-up leaves
+            // those out, and the memory plan with it
+            // (scheduled_graph_variants). A depth-capped family keeps them.
+            if (schedule_ && spec_enabled() && !(sched_rows_ && cap == 0))
               for (size_t di = 0; di + 1 < depth_options_.size(); ++di)
                 if (cap == 0 || 1 + depth_options_[di] <= cap)
                   ensure_sched_batch_graph(static_cast<int>(f), static_cast<int>(di));
@@ -1416,7 +1445,15 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
         "rank {}: warm capture complete — {} scalar variant{}{} recorded "
         "before the first request",
         rank_, slots_, slots_ == 1 ? "" : "s", batches);
+    warm_done_ = true;
   }
+  // Every graph recorded so far, those recorded after warm_captures
+  // returned, and the batched replays of a family's graph of one reduced
+  // depth (none under the per-request depths on a family that holds the
+  // whole block).
+  uint64_t graph_captures() const { return graph_captures_; }
+  uint64_t late_graph_captures() const { return late_graph_captures_; }
+  uint64_t reduced_batch_replays() const { return reduced_batch_replays_; }
   int64_t pool_blocks_total() const override {
     return model_->kv_blocks_total();
   }
@@ -1979,6 +2016,13 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
         block_draft_eagerly(req, first);
         invalidate_proposal(req);
         refresh_confidence_eagerly(req);
+        if (lookup_on_) {
+          // The lookup's mirror: the whole prompt and the first pick, which
+          // is the pending token. Every verdict appends what it commits.
+          std::vector<int64_t>& lh = lookup_hist_[static_cast<size_t>(req)];
+          lh.assign(prompt.begin(), prompt.end());
+          lh.push_back(first);
+        }
       } else if (spec_enabled()) {
         // session_prefill filled the draft cache through the prompt. Advance
         // its one-row lag over the first generated token and pick the initial
@@ -2103,7 +2147,10 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
       // A depth-capped family: the deepest option its rows hold.
       while (capped && di > first_sched_option() && 1 + depth_options_[static_cast<size_t>(di)] > fam.max_rows) --di;
       rows = 1 + depth_options_[static_cast<size_t>(di)];
-      if (di < full_depth_option()) ensure_sched_batch_graph(family, di);
+      // The family's graph of this one depth, unless the step also prefills:
+      // that step replays the mixed graph of the depth (launch), and by
+      // request it is the only one-depth step an uncapped family takes.
+      if (di < full_depth_option() && !(sched_rows_ && !prefill_reqs.empty())) ensure_sched_batch_graph(family, di);
       ++fam.sched_hist[static_cast<size_t>(di)];
       if (sched_narrow_)
         for (const int req : reqs) drafts_avail_[static_cast<size_t>(req)] = draft_width(di);
@@ -2688,6 +2735,14 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
   cudaGraphExec_t capture_variant(int variant, Build&& build) {
     drain();  // recording needs a quiet bus: no window live
     ensure_capture_resources();
+    ++graph_captures_;
+    if (warm_done_) {
+      // A family whose graphs are in the memory plan records them all at the
+      // warm-up, so one recorded here is outside that plan.
+      ++late_graph_captures_;
+      DGPP_LOG_INFO("rank {}: graph variant {} recorded while serving ({} since the warm-up)", rank_, variant,
+                    late_graph_captures_);
+    }
     BoundaryReducer* eager = model_->set_boundary(recorder_.get());
     bool record_open = false;
     bool capture_open = false;
@@ -3396,6 +3451,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
     while (inflight_.size() >= 2) settle_front();
     const bool reduced =
         r.depth_option >= 0 && r.depth_option < full_depth_option();
+    if (reduced && r.batched && !r.mixed && r.rows_option < 0) ++reduced_batch_replays_;
     const int variant = r.rows_option >= 0 ? rows_variant(r.family, r.rows_option, r.parity) :
         r.mixed ? mixed_variant(r.family, std::max(0, r.depth_option), r.parity) :
         r.batched ? (reduced ? sched_batch_variant(r.family, r.depth_option, r.parity)
@@ -3675,6 +3731,53 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
     if (!lu.strong) ++lookup_agree_fused_steps_;
   }
 
+  // The block drafter's lookup, for a request decoding alone: when the
+  // request's last tokens repeat text whose continuation lies wholly beyond
+  // the draft's reach, the pass verifies that continuation in place of the
+  // draft's block. Called before the pass is staged. It seeds the slot's
+  // feed behind the last replay's tail, whose draft the seed replaces, and
+  // the pass then verifies the whole block: the confidence published for
+  // the slot describes the draft's block, not these rows. The proposals are
+  // point masses, so a sampled slot's rows say "none" and the verify takes
+  // each with the target's own probability of it, as it takes an argmax
+  // draft. Exact either way: the target decides every token.
+  // The scan is one pass over the part of the history out of the draft's
+  // reach, nothing while the context fits the reach.
+  bool maybe_feed_lookup_block(int req) {
+    if (!lookup_on_ || !block_ || depth_ < 1 || pending_[static_cast<size_t>(req)] < 0) return false;
+    if (grammar_[static_cast<size_t>(req)] && grammar_[static_cast<size_t>(req)]->active())
+      return false;  // staged grammar masks follow the draft's rows
+    int64_t reach = lookup_block_reach_;
+    if (reach < 0) {
+      reach = INT64_MAX;
+      if constexpr (requires { model_->dflash2_context_reach(); }) reach = model_->dflash2_context_reach();
+    }
+    const std::vector<int64_t>& hist = lookup_hist_[static_cast<size_t>(req)];
+    const int64_t n = static_cast<int64_t>(hist.size());
+    // The last index an occurrence may end at: its `depth_` continuation
+    // tokens all lie more than `reach` positions behind the pending token.
+    if (reach == INT64_MAX || n - 1 - reach - depth_ < 0) return false;
+    if (hist.back() != pending_[static_cast<size_t>(req)]) return false;  // the mirror is not at the pending token
+    const LookupDraft lu = lookup_propose(hist.data(), n, depth_, lookup_nstrong_, 64, lookup_nstrong_,
+                                          n - 1 - reach - depth_);
+    if (!lu.strong || static_cast<int>(lu.drafts.size()) != depth_) return false;
+    std::vector<int64_t> feed{pending_[static_cast<size_t>(req)]};
+    for (const int32_t d : lu.drafts) {
+      if (d < 0 || d >= vocab_) return false;
+      feed.push_back(d);
+    }
+    DGPP_LOG_DEBUG("rank {}: lookup slot {} feeds a match of {} ending {} positions back", rank_, req, lu.match_len,
+                   n - 1 - lu.match_end);
+    // Behind the last replay's tail on the model stream, and synced: the
+    // tail's own rows and proposals are written before these replace them.
+    model_->session_graph_seed_feed(req, feed);
+    if (sampled_slot(req)) invalidate_proposal(req);
+    fed_drafts_[static_cast<size_t>(req)] = lu.drafts;
+    fed_frozen_[static_cast<size_t>(req)] = 1;
+    ++lookup_block_fed_;
+    return true;
+  }
+
   // `rows`: the verify's rows this replay decided (rows_per_request_, or a
   // scheduled scalar replay's 1 + verified drafts).
   // `row0`: the request's first row of a ragged batch (-1: the uniform
@@ -3864,14 +3967,15 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
       }
     }
     pending_[static_cast<size_t>(req)] = next;
-    if (lookup_on_ && !block_) {
+    if (lookup_on_) {
       // The mirror follows the decided transcript, whose last entry is the
       // new pending (verify.next reads the same row) — fused against it in
       // place, no extra append. Every slot's mirror stays complete so the
       // gate cannot desync ranks; only greedy MTP slots fuse (see helper).
+      // A block drafter's slot is fed at its next pass (maybe_feed_lookup_block).
       std::vector<int64_t>& lh = lookup_hist_[static_cast<size_t>(req)];
       for (int32_t t : decided) lh.push_back(t);
-      if (rows > 1) maybe_fuse_lookup(req);
+      if (!block_ && rows > 1) maybe_fuse_lookup(req);
     }
     if (std::unique_ptr<text::GrammarState>& grammar =
             grammar_[static_cast<size_t>(req)]) {
@@ -4112,8 +4216,11 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
     // verifies at; the full block when scheduling is off.
     int di = -1;
     int rows = rows_per_request_;
+    // A lookup beyond the draft's reach takes the pass: its rows are in the
+    // slot's feed and the pass verifies the whole block.
+    const bool looked = spec_enabled() && maybe_feed_lookup_block(req);
     if (schedule_ && spec_enabled()) {
-      di = choose_depth_option(req);
+      di = looked ? full_depth_option() : choose_depth_option(req);
       rows = 1 + depth_options_[static_cast<size_t>(di)];
       if (di < full_depth_option()) ensure_sched_graph(req, di);
       ++sched_hist_[static_cast<size_t>(di)];
@@ -4124,6 +4231,9 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
     // plain T=1 graph uploads the staged token at its start).
     if (spec_enabled()) {
       std::vector<int64_t> feed = feed_of(req);
+      if (looked)
+        for (int c = 0; c < depth_; ++c)
+          feed[static_cast<size_t>(1 + c)] = fed_drafts_[static_cast<size_t>(req)][static_cast<size_t>(c)];
       if (rows < static_cast<int>(feed.size())) feed.resize(static_cast<size_t>(rows));
       model_->session_graph_stage(req, feed);
     } else {
@@ -4156,6 +4266,10 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
     if (!pipeline_) drain();  // after the publish: the replay's gate waits on it
     std::vector<int32_t> out = collect_verdict(req, /*verdict_request=*/0, /*batched=*/false, rows);
     if (schedule_ && spec_enabled()) note_step_for_lambda(static_cast<int>(out.size()), rows);
+    if (looked) {
+      lookup_block_rows_ += static_cast<uint64_t>(rows - 1);
+      lookup_block_accepted_ += out.empty() ? 0 : static_cast<uint64_t>(out.size() - 1);
+    }
     return out;
   }
 
@@ -4448,6 +4562,11 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
   std::vector<std::vector<int64_t>> lookup_hist_;
   uint64_t lookup_fused_steps_ = 0;
   uint64_t lookup_agree_fused_steps_ = 0;  // the fused steps taken below nstrong, on agreement
+  // A block drafter's lookup (maybe_feed_lookup_block): the positions its
+  // draft reads when a test sets them (-1: the drafter's own), the passes
+  // fed, their draft rows and how many of those the target accepted.
+  int64_t lookup_block_reach_ = -1;
+  uint64_t lookup_block_fed_ = 0, lookup_block_rows_ = 0, lookup_block_accepted_ = 0;
   uint64_t lookup_sampled_fused_steps_ =
       0;  // reserved for sampled lookup support; currently always zero
   // A fused slot's fed_drafts_ holds its seeded rows until the next
@@ -4567,6 +4686,10 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
   // more live requests than the limit.
   bool sched_narrow_ = false;
   bool sched_rows_ = false;  // engine.mtp_schedule_per_request: a batch verifies each request's own depth
+  uint64_t graph_captures_ = 0;       // capture_variant calls
+  uint64_t late_graph_captures_ = 0;  // those after warm_captures returned
+  uint64_t reduced_batch_replays_ = 0;  // launches of a family's graph of one reduced depth
+  bool warm_done_ = false;
   std::vector<float> sched_certain_;  // the confidence of a request that verifies its whole block
   // The REFILL option, index 1 behind the narrow one when the policy has no
   // option at the minimum depth: that depth verified, the block drafted, for

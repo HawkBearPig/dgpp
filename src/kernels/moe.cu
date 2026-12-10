@@ -614,7 +614,9 @@ __global__ void moe_slot_down_kernel(
 // keep the two row_dots calls in their own instantiation — one kernel
 // carrying both paths sat at 96 registers and GLM's slot kernel lost
 // occupancy (T=1 29.9 → 30.5–30.9, MTP 40.4 → 41.4 ms per step).
-template <bool kPair>
+// kB: the chunks a lane issues before it consumes any (fp8_gemv::row_dots).
+// The launch gives rows of at most four chunks a lane the four-deep batch.
+template <bool kPair, int kB>
 __global__ void moe_slot_gate_up_swiglu_kernel(
     const uint16_t* __restrict__ x, size_t x_stride,
     const int32_t* __restrict__ ids, const int32_t* __restrict__ order,
@@ -652,16 +654,16 @@ __global__ void moe_slot_gate_up_swiglu_kernel(
   float g_acc[1], u_acc[1];
   if constexpr (kPair) {
     // Both rows' batches in flight together, bitwise the two row_dots.
-    fp8_gemv::row_dots_pair<1>(gate.payload + static_cast<size_t>(row) * gate.k,
-                               gate.scales + scale_row,
-                               up.payload + static_cast<size_t>(row) * up.k,
-                               up.scales + scale_row, sx, gate.k, lane, g_acc, u_acc,
-                               gate.cs);
+    fp8_gemv::row_dots_pair<1, kB>(gate.payload + static_cast<size_t>(row) * gate.k,
+                                   gate.scales + scale_row,
+                                   up.payload + static_cast<size_t>(row) * up.k,
+                                   up.scales + scale_row, sx, gate.k, lane, g_acc, u_acc,
+                                   gate.cs);
   } else {
-    fp8_gemv::row_dots<1>(gate.payload + static_cast<size_t>(row) * gate.k,
-                          gate.scales + scale_row, sx, gate.k, lane, g_acc, gate.cs);
-    fp8_gemv::row_dots<1>(up.payload + static_cast<size_t>(row) * up.k,
-                          up.scales + scale_row, sx, up.k, lane, u_acc, up.cs);
+    fp8_gemv::row_dots<1, kB>(gate.payload + static_cast<size_t>(row) * gate.k,
+                              gate.scales + scale_row, sx, gate.k, lane, g_acc, gate.cs);
+    fp8_gemv::row_dots<1, kB>(up.payload + static_cast<size_t>(row) * up.k,
+                              up.scales + scale_row, sx, up.k, lane, u_acc, up.cs);
   }
   if (lane != 0) return;
   // moe_swiglu_clamp_kernel, op for op, on the bf16-rounded dots.
@@ -1930,27 +1932,35 @@ void launch_moe_slot_gate_up_swiglu(
   const int max_k = k_routed > k_shared ? k_routed : k_shared;
   const dim3 grid((max_n + fp8_gemv::kWarps - 1) / fp8_gemv::kWarps,
                   static_cast<unsigned>(slots));
-  // The paired form on routed-only tables with more than one row of slots
-  // (the fabric A/B of 2026-09-09: at 96 registers it halves the slot
-  // kernel's occupancy — a 0.15–0.2 ms loss at one row, ~0.5 ms per token
-  // gained at two); DGPP_MOE_PAIR=0|1 forces either form.
+  // A lane holds one 16-byte chunk of every 512 bytes of a row and issues a
+  // batch of chunks before it consumes any. Rows of at most four chunks a
+  // lane (k of at most 2,048 bytes) take the four-deep batch: the same loads
+  // in the same round, without the registers of the slots only a longer row
+  // fills. Bitwise the full batch.
+  const bool short_rows = max_k <= fp8_gemv::kShortBatch * fp8_gemv::kWarpSpan;
+  // The paired form on routed-only tables of longer rows with more than one
+  // row of slots (the fabric A/B of 2026-09-09 on Qwen3.8-Flash-Next's
+  // 2,560-byte rows: at 96 registers it halves the slot kernel's occupancy —
+  // a 0.15–0.2 ms loss at one row, ~0.5 ms per token gained at two). Short
+  // rows stay unpaired: a row's whole batch is already in flight, and on
+  // Qwen4-35B-A3B's 2,048-byte rows the paired form ran 2 % slower at one
+  // request, 3 % at four and 5 % at eight (2026-12-10, one Spark).
+  // DGPP_MOE_PAIR=0|1 forces either form.
   static const int pair_knob = [] {
     const char* v = std::getenv("DGPP_MOE_PAIR");
     return v == nullptr ? -1 : (std::string(v) == "0" ? 0 : 1);
   }();
-  const bool pair = n_shared == 0 && (pair_knob == 1 || (pair_knob < 0 && slots > top_k + 1));
-  if (pair)
-    moe_slot_gate_up_swiglu_kernel<true><<<grid, fp8_gemv::kThreads,
-                                   fp8_gemv::smem_bytes(1, max_k), stream>>>(
-      x, x_stride, ids, order, views, n_routed, k_routed, n_shared, k_shared,
-      sh_gate_payload, sh_gate_scales, sh_up_payload, sh_up_scales, act,
-      act_stride, slots, top_k, limit, sh_rs, sh_cs);
-  else
-    moe_slot_gate_up_swiglu_kernel<false><<<grid, fp8_gemv::kThreads,
-                                   fp8_gemv::smem_bytes(1, max_k), stream>>>(
-      x, x_stride, ids, order, views, n_routed, k_routed, n_shared, k_shared,
-      sh_gate_payload, sh_gate_scales, sh_up_payload, sh_up_scales, act,
-      act_stride, slots, top_k, limit, sh_rs, sh_cs);
+  const bool pair = n_shared == 0 && (pair_knob == 1 || (pair_knob < 0 && !short_rows && slots > top_k + 1));
+  const size_t smem = fp8_gemv::smem_bytes(1, max_k);
+#define DGPP_SLOT_GATE_UP(PAIR, BATCH)                                                              \
+  moe_slot_gate_up_swiglu_kernel<PAIR, BATCH><<<grid, fp8_gemv::kThreads, smem, stream>>>(          \
+      x, x_stride, ids, order, views, n_routed, k_routed, n_shared, k_shared, sh_gate_payload,      \
+      sh_gate_scales, sh_up_payload, sh_up_scales, act, act_stride, slots, top_k, limit, sh_rs, sh_cs)
+  if (pair && short_rows) DGPP_SLOT_GATE_UP(true, fp8_gemv::kShortBatch);
+  else if (pair) DGPP_SLOT_GATE_UP(true, fp8_gemv::kBatch);
+  else if (short_rows) DGPP_SLOT_GATE_UP(false, fp8_gemv::kShortBatch);
+  else DGPP_SLOT_GATE_UP(false, fp8_gemv::kBatch);
+#undef DGPP_SLOT_GATE_UP
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
