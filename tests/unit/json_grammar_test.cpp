@@ -1234,4 +1234,33 @@ DGPP_TEST(json_grammar_extendedConstraintsScopedToActiveCursors) {
   walk_mixed("open_mixed", open_mixed, 100, 20261210u);
 }
 
+DGPP_TEST(json_grammar_doneMaskRespectsWhitespaceRunLimit) {
+  const int limit = JsonLexer::kMaxWsRun;
+  const GrammarVocab small({" ", std::string(limit, ' '), std::string(limit + 1, ' ')},
+                           ChatMarkers{}, {}, 3);
+  const auto& tables = small.json_tables();
+  for (const char* schema : {R"({"type":"string","format":"date"})",
+                             R"({"type":"string"})"}) {
+    JsonMachine machine(compile(schema), &tables);
+    for (const unsigned char ch : std::string("\"2026-12-09\"")) {
+      require(machine.feed(ch), "valid date text");
+    }
+    require(machine.done(), "complete JSON value");
+    TokenMask fast, oracle;
+    machine.mask(small, &fast);
+    machine.mask_brute_force(small, &oracle);
+    require(fast.words == oracle.words && fast.allowed == oracle.allowed,
+            "completed value mask matches the lexer");
+    require(fast.allows(0) && fast.allows(1) && !fast.allows(2),
+            "whitespace cap is inclusive at ws_run == 0");
+    require(machine.feed(' '), "one trailing space");
+    machine.mask(small, &fast);
+    machine.mask_brute_force(small, &oracle);
+    require(fast.words == oracle.words && fast.allowed == oracle.allowed,
+            "completed value mask matches after trailing whitespace");
+    require(fast.allows(0) && !fast.allows(1) && !fast.allows(2),
+            "remaining whitespace budget enforced at ws_run > 0");
+  }
+}
+
 }  // namespace

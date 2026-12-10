@@ -1161,7 +1161,7 @@ JsonTables::JsonTables(const GrammarVocab& vocab)
       if (numeric) numeric_.push_back(id);
     }
     if (i == text.size()) {
-      set_bit(ws_, id);
+      if (i <= JsonLexer::kMaxWsRun) set_bit(ws_, id);
     } else {
       const uint8_t b = static_cast<uint8_t>(text[i]);
       int cls = -1;
