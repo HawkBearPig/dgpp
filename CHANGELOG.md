@@ -61,25 +61,54 @@ project procedures and design guidance live in `docs/`.
   node that refused SSH was left out of the snapshot without a word, and
   the comparison then had nothing for it. The script now names the node on
   stderr and exits 1.
-- **Qwen4-35B-A3B on the engine.** The `qwen4_moe` family
-  (`Qwen4MoeForConditionalGeneration`) serves
+- **Qwen4-35B-A3B on one or two Sparks.** The `qwen4_moe` family serves
   [`Qwen/Qwen4-35B-A3B-FP8`](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8)
-  — the 40-layer hybrid (30 Gated-DeltaNet + 10 full-attention layers),
-  256 routed experts top-8 plus a 512-wide shared expert, PLE gathered from
-  the checkpoint's n-gram table — on one or two Sparks
-  (`engine.prefill_fp8_experts` re-encodes the routed experts' block-FP8
-  triples at load to the reference's power-of-two E8M0 scales and runs the
-  prefill's routed multiplies on the block-scaled tensor cores; lossy for
-  the prefill only, off by default). The DFlash2 drafter now supports
-  causal layers (`is_causal` / `dflash_config.causal`): the block's rows
-  read one another as a decoder's sequence, so
-  `incoai/Qwen4-35B-A3B-DFlash2` drafts behind this target
-  (`--dflash-model … --draft-head screen --mtp-schedule`); the kernels and
-  the decode-attention runs fast path already served DSpark. The published
-  row set (revision `67c0e74b`): cold prefill 0.33 ms/tok at 8K/32K,
-  decode 63.8–202 wall tok/s by class at C1–C8, HumanEval 94.5 %,
-  GSM8K 98.0 %, extraction 100/100
-  ([docs/qwen4_35b_a3b_perf_plan.md](docs/qwen4_35b_a3b_perf_plan.md)).
+  on the Qwen4 text stack the engine runs for Qwen3.8-Flash-Next: 40 layers
+  of Gated DeltaNet and sparse attention, 256 routed experts, an n-gram
+  embedding and a native context of 1,048,576 tokens. The checkpoint loads
+  as shipped. The server and the launcher read its tokenizer and chat
+  template from `tokenizer-compat/`, where this release keeps them. The
+  one-Spark template drafts with the checkpoint's MTP layer at depth 2 and
+  the two-Spark template at depth 3. Measured as shipped, a request alone
+  decodes at 75.5 to 108.4 tokens/s on one Spark and at 94.9 to 171.3 on
+  two, eight requests together at 197.2 to 278.5 and at 190.8 to 332.2,
+  and a cold prompt of 32K tokens prefills in 10.7 s and in 8.09 s. The
+  [model card](docs/model_cards/Qwen4-35B-A3B-FP8.md) has the deployment
+  and the request settings.
+- **Qwen4-35B-A3B takes its own reasoning efforts.** Its template has the
+  levels `low`, `high` and `xhigh`, and `off` for no reasoning. A request
+  gets the level it names, `none` and `enable_thinking: false` also turn
+  reasoning off, and the server refuses `minimal`, `medium` and `max` with
+  an error that lists the levels. No level stands in for another.
+- **`engine.prefill_fp8_experts` re-encodes Qwen4's routed experts for the
+  block-scaled tensor cores.** It is off unless a deployment sets it. The
+  loader gives every 128 × 128 block a power-of-two scale and rounds its
+  weights again, and the prefill's routed multiplies then run in FP8. On one
+  Spark a cold prefill of 32K tokens takes 9.82 s with it and 10.7 s
+  without. Decode reads the re-encoded weights, so the setting changes the
+  model's answers in prefill and in decode.
+- **A DFlash2 drafter with causal layers runs on the Qwen families.** The
+  drafter's config says `is_causal`, and each row of a block then reads the
+  rows before it. `incoai/Qwen4-35B-A3B-DFlash2` is such a drafter. Inkling 2
+  refuses one at startup.
+- **Short FP8 expert rows decode with a batch of their own.** A lane of the
+  FP8 GEMV issues eight chunks of a weight row before it consumes any, and a
+  row of 2,048 bytes has four. Such rows now take a batch of four and stay
+  out of the paired gate and up form. On Qwen4-35B-A3B on one Spark that
+  took a pass from 29.2 ms to 27.8 alone, from 58.9 ms to 52.5 at four
+  requests and from 97.6 ms to 83.9 at eight. The results are bitwise the
+  same, and longer rows keep the code they had.
+- **`trim` and `strip()` in chat templates remove the whitespace Python
+  removes.** They removed the six ASCII characters. Python's `str.strip()`
+  also removes the no-break space, the ideographic space and the other
+  Unicode space separators, and a template that trims a reply now renders
+  such a reply as the reference does.
+- **The config digest names the prefill settings that are on.**
+  `prefill_bf16_partials`, `prefill_fold_scales`, `prefill_fp8_gemm`,
+  `prefill_fp8_per_tensor` and `prefill_fp8_experts` each add a token to the
+  effective config. A persistent NVMe cache written with one of them is no
+  longer adopted by a world without it. A deployment that has one on gets a
+  new cache binding once.
 
 ## v0.3.6 — 2026-12-09
 

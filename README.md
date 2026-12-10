@@ -68,6 +68,8 @@ prompt classes, and C is the number of concurrent client requests.
 | Qwen3.8-Flash-Next NVFP4 | 2 | 62-75 | | 2.13 / 7.87 / 28.8 |
 | Qwen3.8-Flash-Next FP8 | 4 | 73-87 | | 1.58 / 5.61 / 23.0 |
 | Qwen3.8-Flash-Next FP4-Local | 1 | 35-76 | 66-133 | 1.62 / 5.75 / 23.0 |
+| Qwen4-35B-A3B FP8 | 1 | 76-108 | 197-279 | 0.83 / 2.71 / 10.7 |
+| Qwen4-35B-A3B FP8 | 2 | 95-171 | 191-332 | 0.56 / 2.00 / 8.09 |
 | Qwen3.8-27B NVFP4 | 1 | 25-60 | 119-244 | 1.20 / 3.94 / 16.6 |
 | Qwen3.8-27B NVFP4 | 2 | 45-105 | 175-369 | 1.20 / 4.23 / 17.3 |
 | Qwen3.8-27B NVFP4 | 4 | 64-166 | 245-431 | 1.06 / 3.90 / 15.6 |
@@ -151,7 +153,7 @@ mechanism and depth the template ships with.
 | [Qwen3.8-Flash-Next](docs/model_cards/Qwen3.8-Flash-Next-NVFP4-QAD.md) | [local-inference-lab/Qwen3.8-Flash-Next-NVFP4](https://huggingface.co/local-inference-lab/Qwen3.8-Flash-Next-NVFP4) | NVFP4 experts, MXFP8 dense | [1](deploy/cluster_qwen-3.8-flash-next_nvfp4-qad_w1.example.json) | 128K | MTP 1 | yes |
 | [Qwen3.8-Flash-Next Swift 1.5](docs/model_cards/Qwen3.8-Flash-Next-Swift1.5-NVFP4.md) | [kaushikvira/Qwen3.8-Flash-Next-swift15-nvfp4-dgpp](https://huggingface.co/kaushikvira/Qwen3.8-Flash-Next-swift15-nvfp4-dgpp) | NVFP4 | [2](deploy/cluster_qwen-3.8-flash-next_nvfp4-swift15_w2.example.json) | 256K | MTP 4 | yes |
 | [Qwen3.8-Flash-Next](docs/qwen38_autoround_int4_plan.md) | [Saren/Qwen3.8-Flash-Next-W4A16-AutoRound-hybrid-MTP_int4RTN](https://huggingface.co/Saren/Qwen3.8-Flash-Next-W4A16-AutoRound-hybrid-MTP_int4RTN) | AutoRound int4 experts, int8 head | [1](deploy/cluster_qwen-3.8-flash-next_autoround-int4_w1.example.json) | 256K | MTP 3 | yes |
-| [Qwen4-35B-A3B](docs/model_cards/Qwen4-35B-A3B-FP8.md) | [Qwen/Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8) | FP8 experts, BF16 rest | [1](deploy/cluster_qwen4-35b-a3b_fp8_w1.example.json), [2](deploy/cluster_qwen4-35b-a3b_fp8_w2.example.json) | 1M | MTP 3 | yes |
+| [Qwen4-35B-A3B](docs/model_cards/Qwen4-35B-A3B-FP8.md) | [Qwen/Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8) | FP8 experts, BF16 rest | [1](deploy/cluster_qwen4-35b-a3b_fp8_w1.example.json), [2](deploy/cluster_qwen4-35b-a3b_fp8_w2.example.json) | 1M | MTP 2 on one, MTP 3 on two | yes |
 | [Qwen3.8-27B](docs/model_cards/Qwen3.8-27B-FP8.md) | [Qwen/Qwen3.8-27B-FP8](https://huggingface.co/Qwen/Qwen3.8-27B-FP8) | FP8 | [1](deploy/cluster_qwen3.8-27b_fp8_w1.example.json), [2](deploy/cluster_qwen3.8-27b_fp8_w2.example.json), [4](deploy/cluster_qwen3.8-27b_fp8_w4.example.json) | 256K | DFlash2 | yes |
 | [Qwen3.8-27B](docs/model_cards/Qwen3.8-27B-NVFP4.md) | [unsloth/Qwen3.8-27B-NVFP4](https://huggingface.co/unsloth/Qwen3.8-27B-NVFP4) | NVFP4 MLPs, FP8 attention | [1](deploy/cluster_qwen3.8-27b_nvfp4_w1.example.json), [2](deploy/cluster_qwen3.8-27b_nvfp4_w2.example.json), [4](deploy/cluster_qwen3.8-27b_nvfp4_w4.example.json) | 256K, [512K](deploy/cluster_qwen3.8-27b_nvfp4_w1_yarn512k.example.json) and [768K](deploy/cluster_qwen3.8-27b_nvfp4_w1_yarn768k.example.json) on one | DFlash2 | yes |
 | [Qwen3.5-122B-A10B](docs/model_cards/Qwen3.5-122B-A10B-NVFP4.md) | [nvidia/Qwen3.5-122B-A10B-NVFP4](https://huggingface.co/nvidia/Qwen3.5-122B-A10B-NVFP4) | NVFP4 experts, BF16 rest | [1](deploy/cluster_qwen3.5-122b-a10b_nvfp4_w1.example.json), [2](deploy/cluster_qwen3.5-122b-a10b_nvfp4_w2.example.json), [4](deploy/cluster_qwen3.5-122b-a10b_nvfp4_w4.example.json) | 256K | MTP 2 | |

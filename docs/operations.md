@@ -1282,11 +1282,13 @@ cold prefill, the fp8 GEMM 0 to −3 %, the fold no gain (+3 % at 32K); the
 first two together −3 to −6 % with HumanEval / GSM8K / extraction inside the
 default chain's band, which is why the AutoRound template turns those two
 on and no template turns on the fold. `prefill_fp8_experts` is the Qwen4
-family's routed-expert lever (refused by name on the other families): it
-re-encodes the block-FP8 triples at load to power-of-two E8M0 scales and
-runs the prefill's routed multiplies on the block-scaled tensor cores
-(docs/qwen4_35b_a3b_perf_plan.md; the w1 template turns it on with
-`prefill_bf16_partials`).
+family's routed-expert setting, and the other families refuse it by name.
+It re-encodes the block-FP8 experts at load to power-of-two scales and runs
+the prefill's routed multiplies on the block-scaled tensor cores. Decode
+reads the re-encoded weights as well, so it is the one setting of this
+group that also changes decode. No template turns it on. The config digest
+names each of these settings when it is on, so a persistent NVMe cache
+written under one of them is not adopted without it.
 
 **The expert GEMM's form and companions** (`engine.expert_gemm`,
 `engine.expert_gemm_prefetch`, `engine.expert_tile_list`,

@@ -55,18 +55,10 @@ not certified. See the
 [implementation record](docs/minimax_m31_flash_plan.md) and
 [deployment notes](docs/model_cards/MiniMax-M3.1-Flash.md).
 
-Qwen4-35B-A3B-FP8 (`qwen4_moe`) is implemented on the shared engine with
-its published block-FP8 experts and BF16 rest, the FP8 expert prefill
-levers (`engine.prefill_fp8_experts`, `engine.prefill_bf16_partials`),
-dual-grid decode scales and the mma head, one- and two-Spark templates,
-and the MTP and DFlash2 drafter worlds (the drafter's causal layers
-supported since 2026-12-09). The published w1 row set (revision
-`67c0e74b`) passes the campaign validity gates (zero swap, cold probes,
-op-stream match, plain-boot transcript match) with HumanEval 94.5 %,
-GSM8K 98.0 % and extraction 100/100; w2 TP parity is blocked on this
-node (single-node cluster). See the
-[port record](docs/qwen4_35b_a3b_plan.md),
-[performance plan](docs/qwen4_35b_a3b_perf_plan.md) and
+Qwen4-35B-A3B-FP8 (`qwen4_moe`) runs on the Qwen4 text stack the engine
+serves as Qwen3.8-Flash-Next, with its published block-FP8 experts and BF16
+rest, on one or two Sparks, with the MTP draft and optionally the DFlash2
+drafter. See the [port record](docs/qwen4_35b_a3b_plan.md) and the
 [model card](docs/model_cards/Qwen4-35B-A3B-FP8.md).
 
 NVMe slab startup acquires its exclusive lock before truncation. Duplicate-open

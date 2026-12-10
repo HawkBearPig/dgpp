@@ -1608,19 +1608,19 @@ use three M tiles per cache group; shorter walks use four. Resident view
 tables include the MTP layer only when MTP is enabled, matching the loader's
 memory plan.
 
-**Qwen4 block-FP8 experts.** The Qwen4-35B-A3B routed experts are the
-plain block-FP8 triples, so `engine.prefill_fp8_experts` re-encodes them at
-load to the reference's power-of-two E8M0 block scales
-(`loaders/fp8_ue8m0.hpp`, the DeepGEMM `requant_weight_ue8m0_inplace`
-recipe) and runs the prefill's routed multiplies on the block-scaled
-tensor cores against per-32 E8M0 activation codes; the decode GEMV reads
-the same re-encoded weights through a compact 128 × 128 scale grid kept
-beside the 32 × 32 prefill grid (`QuantMatrix::scales_compact`, bitwise
-equal values). Lossy for the prefill only, opt-in. The DFlash2 drafter's
-causal layers (`is_causal`) run the same split-key block attention as the
-bidirectional draft with the row's block span cut at its own position — the
-DSpark draft's causal form — including the decode-attention runs fast path
-(`engine.decode_attention_runs`).
+**Qwen4 block-FP8 experts.** The routed experts of Qwen4-35B-A3B are
+E4M3 codes under one F32 scale per 128 × 128 block, and the engine reads
+them as shipped. `engine.prefill_fp8_experts` is an optional second form.
+The loader re-encodes each block to a power-of-two scale
+(`loaders/fp8_ue8m0.hpp`), which is the form the block-scaled tensor-core
+instruction takes, and the prefill's routed multiplies then run on that
+instruction against FP8 activations. The decode GEMV reads the same
+re-encoded weights through a 128 × 128 copy of the scale grid
+(`QuantMatrix::scales_compact`). The re-encode rounds every weight a second
+time, so the setting changes prefill and decode alike, and the templates
+leave it off. A DFlash2 drafter with causal layers (`is_causal`) runs the
+split-key block attention with each row's span cut at its own position,
+which is the form the DSpark draft uses.
 
 **Row-independent GEMV.** The BF16 and FP8 cores use a warp per weight
 row and vectorized loads. Small row batches preserve each row's scalar

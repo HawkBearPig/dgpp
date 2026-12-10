@@ -1,100 +1,190 @@
 # Qwen4-35B-A3B-FP8 on DGPP
 
-This documents how DGPP serves
-[Qwen/Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8) —
-the sparse 35B of the Qwen4 line (`Qwen4MoeForConditionalGeneration`,
-`qwen4_moe`, the qwen4_exp text stack) with its BF16 vision tower — and, on
-one Spark, the
-[incoai/Qwen4-35B-A3B-DFlash2](https://huggingface.co/incoai/Qwen4-35B-A3B-DFlash2)
-block drafter beside it. Neither is a republished checkpoint: the engine
-loads both releases as shipped.
+This documents how DGPP, a C++/CUDA inference engine for DGX Spark, serves
+[Qwen/Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8).
+It is not a republished checkpoint. The engine loads the release as shipped,
+with no conversion pass.
 
 ## The checkpoint, as loaded
 
-56 GiB across 33 shards. The routed experts are FP8 e4m3 with F32 scales on
-128 × 128 blocks (the plain block-FP8 triples the reference stack's
-DeepGEMM recipe expects); the rest — the Gated-DeltaNet projections, the
-QSA layers, the shared expert, the PLE n-gram table, the lm head — is BF16
-(`engine.bf16_weights: bf12+bf16` packs the BF16 decode weights lossless
-12-bit). The default chain is exact. One lossy lever is shipped on:
-`engine.prefill_fp8_experts` re-encodes the routed experts' triples at load
-so every 128 × 128 block's scale is a power of two (E8M0, the reference's
-own `requant_weight_ue8m0_inplace`) and runs the prefill's routed multiplies
-on the block-scaled tensor cores against per-32 E8M0 activation codes —
-lossy for the prefill only (the decode GEMV reads the same re-encoded
-weights), validated at serving scale. `engine.prefill_bf16_partials` keeps
-the down projection's ordered accumulation in BF16 partials, the form the
-release's reference code has. The K/V pool is fp8 e4m3 codes
-(`engine.kv_dtype: "fp8"`), half the bf16 pool's bytes.
+The release is 56 GiB in 33 shards. The routed experts are E4M3 codes with
+one F32 scale for each 128 × 128 block. The n-gram embedding table is E4M3
+with one scale. Every other tensor is BF16: the Gated DeltaNet and attention
+projections, the shared experts, the routers, the gated residual, the
+embedding, the output head, the draft layer and the vision tower.
+
+The engine decodes every expert code exactly. The templates serve the BF16
+decode weights from a lossless 12-bit packing (`bf16_weights`). The one-Spark
+template also requantizes the dense projections and the output head to block
+FP8 at load (`dense_weights`, `fp8_head`), as the one-Spark Qwen3.8-Flash-Next
+templates do. The two-Spark template keeps them BF16.
+
+The release keeps its `tokenizer.json` and its Jinja chat template under
+`tokenizer-compat/`. The server and the launcher read them from there.
 
 ## Architecture
 
-40 layers at hidden size 2048: 30 Gated-DeltaNet layers (a 4-tap causal
-conv, the swish output gate, an fp32 recurrent state) and 10 full-attention
-QSA layers (16 query heads and 2 kv heads of 128, a sigmoid output gate,
-rotate-half RoPE, θ = 10⁷), each followed by a SwiGLU MLP; 256 routed
-experts top-8 plus a 512-wide shared expert with its sigmoid gate; PLE
-gathered from the checkpoint's n-gram table. The context is 1,048,576
-tokens. The BF16 vision tower (27 layers at 1152, 16 heads, patch 16,
-spatial merge 2, output width 2048) is served for image inputs; its width
-is cross-checked against the text model at load and its weights stay
-resident (executed on image prefills only). The DFlash2 drafter is a
-five-layer causal Qwen3 backbone (16 heads of 128, 2 kv heads, MLP 6144)
-fed the target's residual at five taps ([19, 23, 27, 31, 35]) through a
-split `fc`, two-tap dynamic grouped convolutions around its attention and
-MLP, and a rank-256 top-16 selector walk that proposes a block of seven
-drafts from one anchor; its block rows read one another causally
-(`is_causal`), the same block-attention kernels the DSpark draft serves.
+Qwen4-35B-A3B is the Qwen4 text stack at a hidden width of 2,048 with a
+native context of 1,048,576 tokens. It has 40 layers in ten groups of four:
+three Gated DeltaNet layers and one sparse attention layer. Every layer ends
+in a mixture of experts.
+
+**Gated DeltaNet.** A linear-attention layer with a recurrent state: 16 key
+heads and 32 value heads of width 128 behind a causal convolution over four
+positions. Its cost per token does not grow with the context.
+
+**Sparse attention.** 16 query heads over 2 key and value heads of width
+256. An indexer of four query heads scores compressed keys, one for every
+four tokens, and each row attends over the 2,048 tokens it selects.
+
+**Experts.** Each token takes 8 of 256 routed experts and one shared expert,
+all 512 wide.
+
+**Gated residual.** Four parallel residual branches are mixed through a
+rank-256 projection before and after each sublayer.
+
+**N-gram embedding.** The second layer adds an embedding of the last two and
+three tokens, gathered from a table of 160 million rows. On one Spark the
+table stays on disk and the server maps it.
+
+**Draft layer.** One extra layer predicts the tokens after the next one from
+the last hidden state. The engine verifies its drafts in the next pass.
+
+The vision tower has 27 blocks of width 1,152 and writes image rows at the
+text width.
 
 ## Serving
 
-**One Spark** (`cluster_qwen4-35b-a3b_fp8_w1`): the MTP recipe — one draft
-layer at depth 2 behind the screened head, eight request slots (32 decode
-rows), a 1,048,576-token fp8 K/V pool and a 6 GiB prefix arena; the memory
-plan is 79.58 GiB of the node's 115.5 (68.75 with the fp8 pool as
-shipped). The DFlash2 drafter world is the same template with
-`--dflash-model incoai/Qwen4-35B-A3B-DFlash2 --draft-head screen
---mtp-schedule`: the block proposal recorded inside the graph step, the
-drafter's 0.74 GiB of weights and five K/V planes in the shared pool (plan
-70.64 GiB, 43.5 GiB headroom).
+| Template | Nodes | Draft | K/V pool | Slots | Memory plan |
+|---|---|---|---|---|---|
+| [`cluster_qwen4-35b-a3b_fp8_w1`](../../deploy/cluster_qwen4-35b-a3b_fp8_w1.example.json) | 1 | MTP depth 2 | 1,048,576 tokens, FP8 | 8 | 66.4 GiB |
+| [`cluster_qwen4-35b-a3b_fp8_w2`](../../deploy/cluster_qwen4-35b-a3b_fp8_w2.example.json) | 2 | MTP depth 3 | 1,048,576 tokens, BF16 | 8 | 61.1 GiB a rank |
 
-**Two Sparks** (`cluster_qwen4-35b-a3b_fp8_w2`): tensor parallel over the
-experts, the attention heads and the 2 kv heads, MTP depth 3, the n-gram
-table resident, the same 1,048,576-token pool shared by eight slots; 61.10
-GiB planned a rank.
+The pool is shared. One request can take all of it, or eight requests can
+hold 128K tokens each. Both templates name the model `Qwen4-35B-A3B`, which
+is what `/v1/models` reports and what a request sends.
 
-## Numerics and gates
+On two Sparks the ranks split the experts, the attention heads and the
+Gated DeltaNet heads, and each rank holds one of the two key and value heads.
 
-`qwen_forward_test` fixture chain (`qwen_forward_fixture`, `_smoke`,
-`_generate`, `qwen_decode_test` incl. chunked-prefill 8-row and
-boundary-cut invariance, `qwen_qsa_prefill`) passes on the WIP stack, and
-the `qwen_qwen4moe` chain runs the Qwen4MoeForConditionalGeneration
-detection and the loader's UE8M0 re-encode (`engine.prefill_fp8_experts`)
-end to end (fixture → smoke → pure-python reference → dump parity);
-`unit_tests` green except a pre-existing QAD snapshot-drift case; the
-vision tower's config (depth/width/heads, the image delimiters, the
-width cross-check) is unit-tested. The vision numerical gate
-(`qwen_vision_reference.py` against the live checkpoint's tower) and an
-end-to-end image request are not yet run on the weights. The eval
-gate at serving scale: HumanEval 153–155/164 (94.5 %), GSM8K 293–294/300
-(98.0 %), extraction 100/100; the plain (no-MTP) boot's transcripts match
-the shipped ones on 5/5 classes. w2 TP parity is blocked on this node
-(single-node cluster). The reference-dump bitwise parity is deferred (the
-pure-python head-logits pass over the 248k vocabulary is prohibitively
-slow); the eval gate and transcript smoke are the substantive quality
-checks. The DFlash2 drafter world's C1 transcripts are recorded in
-`/tmp/opencode/qwen4_dflash2c` (untracked).
+The draft depth is the number of tokens the draft layer proposes for each
+pass to verify. A deeper draft commits more tokens when the proposals hold
+and costs a row of the pass for each one. On one Spark depth 2 is faster
+than depth 3 on prose and chat and slower on JSON, math and code, and the
+template takes depth 2. On two Sparks a row costs less: depth 3 is faster
+on code, JSON and math and within 2 % of depth 2 on prose and chat, and
+the template takes depth 3. `--mtp-depth` changes it at start-up. The
+engine's adaptive verify depth (`engine.mtp_schedule`) gains nothing over
+these fixed depths on this model.
+
+## Requests
+
+**Reasoning.** The model thinks by default. Its template takes three effort
+levels, `low`, `high` and `xhigh`, and `off` for no reasoning. `high` is the
+default. A request names a level in `reasoning_effort`, at the top level or
+in `chat_template_kwargs`, and gets that level. `none` and
+`enable_thinking: false` also turn reasoning off. The model has no other
+level, so the server refuses `minimal`, `medium` and `max` with an error that
+lists the levels. `preserve_thinking: false` drops the reasoning of turns
+before the last user message.
+
+**Tools.** The model writes a call as a function tag with one parameter tag
+for each argument. The server parses calls into `tool_calls`, and
+`tool_choice` and strict schemas constrain them. Tool results are rendered in
+the order of the calls they answer.
+
+**Images.** The checkpoint's own vision tower reads image parts, and an
+image becomes one row for each 32 × 32 pixels of its resized form. See
+[vision](../vision.md).
+
+**Sampling.** Without request settings the server uses the checkpoint's
+defaults: temperature 1.0, top-p 0.95 and top-k 20.
+
+## The expert re-encode
+
+`engine.prefill_fp8_experts` is an optional second form of the routed
+experts. It exists because the block-scaled tensor-core multiply takes
+power-of-two scales, and the checkpoint's block scales are arbitrary. With
+the setting on, the loader re-encodes each 128 × 128 block under the smallest
+power-of-two scale that holds it, and the prefill's routed multiplies run on
+that instruction against activations rounded to FP8.
+
+The second rounding moves a weight by up to about 6 % of its value, and the
+decode step reads the re-encoded weights as well. On one Spark, with
+`engine.prefill_bf16_partials` beside it, the setting shortens a cold
+prefill of 8K tokens from 2.71 s to 2.44 s and of 32K tokens from 10.7 s to
+9.82 s, and leaves decode speed where it was. It also changes what the model
+writes. Greedy answers part from the default's within the first tokens, and
+in one of five probes the model with the setting wrote 15 in a list of
+primes where the default gives 17 a probability above 0.99. The quality set
+does not tell the two apart: with the setting it scores 154 of 164 on
+HumanEval, 293 of 300 on GSM8K and 100 of 100 on schema extraction, against
+152, 294 and 100 without it.
+
+The templates leave the setting off.
+
+## The DFlash2 drafter
+
+[`incoai/Qwen4-35B-A3B-DFlash2`](https://huggingface.co/incoai/Qwen4-35B-A3B-DFlash2)
+is a block drafter for this model. It proposes seven tokens from one anchor
+and the engine verifies them in the next pass, so the answers are those of
+plain decoding. `--dflash-model incoai/Qwen4-35B-A3B-DFlash2 --mtp-schedule`
+runs it in place of the checkpoint's draft layer.
+
+On one Spark the drafter is faster than decoding without a draft and slower
+than the draft layer the template ships. A request alone decodes at 54.9 to
+93.3 tokens a second across the five prompt classes with the drafter under
+its schedule, at 75.5 to 108.4 with the draft layer and at 51 without a
+draft. The drafter matches the draft layer on math and trails it on the
+other four classes. The drafter's rows have not been compared with its
+reference implementation.
+
+## Validation
+
+The text stack is the one the engine serves as Qwen3.8-Flash-Next, and the
+two releases' configs have the same keys. What is specific to this model is
+tested here.
+
+- A small model of this type runs through the loader and the forward against
+  the Python reference (`qwen_qwen4moe` in the test suite), and unit tests pin
+  the release config, its n-gram geometry and the F32 expert scales.
+- The chat template is checked against Jinja2 and the release's tokenizer on a
+  corpus of 31 conversations (`qwen4_chat_template_test`), tool calls
+  included. The release's reference chat encoder gives the same text on all of
+  them, and 2,800 random conversations render and tokenize the same in the
+  engine and in Jinja2.
+- The quality set scores 152 of 164 on HumanEval, 294 of 300 on GSM8K and
+  100 of 100 on schema extraction on one Spark, and 155, 292 and 100 on two.
+- On both templates the campaign's 15 greedy transcripts are the same with
+  the draft layer and without it, and the API check passes.
+- A request of 1,048,068 prompt tokens, the whole context, prefills on one
+  Spark in 18 minutes and then decodes at 57 tokens a second. Its answer
+  lists the cities of the document's first 16 records, a million tokens
+  back, and all 16 are right. On two Sparks the longest request run has
+  523,764 tokens.
+- On both templates every rank stays at zero swap and the ranks' operation
+  streams are identical at shutdown.
+
+The full checkpoint has not been compared with the Python reference, which
+is pure Python. Two ranks sum some products in another order than one rank,
+so their greedy answers part at near ties, as they do between the exact BF16
+settings and the one-Spark template's FP8 projections. A request that
+decodes alone and the same request beside seven others part at a near tie
+too.
 
 ## Measurements
 
-The serving numbers are the
-[benchmarks page](../benchmarks.md)'s Qwen4-35B-A3B rows, measured on the
-template as shipped at revision `67c0e74b` (2026-12-09, binary
-`7993e4dd…`): cold prefill 0.290 / 0.877 / 2.743 / 11.313 s at
-512 / 2K / 8K / 32K (0.33–0.34 ms/tok at 8K and 32K); decode (wall tok/s,
-engine in parens) at C1/C2/C4/C8 — prose 70.9 (73.2) / 91.2 / 140.5 /
-182.2, code 83.8 / 114.1 / 181.3 / 231.0, json 97.7 / 135.2 / 193.4 /
-251.8, math 85.4 / 125.3 / 183.6 / 234.0, chat 68.6 / 96.6 / 152.5 /
-201.7. Context matrix 98.0 tok/s at 0 ctx falling to 67.9 at 512K; the
-full method and the per-leg validity are
-[docs/qwen4_35b_a3b_perf_plan.md](../qwen4_35b_a3b_perf_plan.md).
+Both templates were measured as shipped, and the
+[benchmark tables](../benchmarks.md) have every row with its method.
+
+| | One Spark | Two Sparks |
+|---|---|---|
+| Decode alone, tokens/s across five prompt classes | 75.5 to 108.4 | 94.9 to 171.3 |
+| Decode with eight requests together, tokens/s | 197.2 to 278.5 | 190.8 to 332.2 |
+| Decode alone without a draft, tokens/s | 51 | 66 |
+| Cold prefill of 2K, 8K and 32K tokens | 0.83, 2.71 and 10.7 s | 0.56, 2.00 and 8.09 s |
+| Cold prefill of 512K tokens | 360 s | 314 s |
+| Decode alone behind 512K tokens of context, tokens/s | 71.8 | 102.4 |
+
+On two Sparks eight requests decode about as fast as four, because a pass
+for eight requests at depth 3 verifies 32 rows.
