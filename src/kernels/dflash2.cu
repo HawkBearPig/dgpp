@@ -1159,6 +1159,27 @@ __global__ void map_ids_kernel(int32_t* __restrict__ ids, int n, const int32_t* 
   if (i < n && ids[i] != 0x7fffffff) ids[i] = map[ids[i]];
 }
 
+__global__ void pack_f32_digits_kernel(const float* __restrict__ src, uint16_t* __restrict__ dst, int n) {
+  dgpp_pdl_wait();
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  const uint32_t bits = __float_as_uint(src[i]);
+  uint16_t* slot = dst + static_cast<size_t>(i) * 6;
+#pragma unroll
+  for (int d = 0; d < 6; ++d) slot[d] = digit_bits((bits >> (6 * d)) & 63u);
+}
+
+__global__ void unpack_f32_digits_kernel(const uint16_t* __restrict__ src, float* __restrict__ dst, int n) {
+  dgpp_pdl_wait();
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  const uint16_t* slot = src + static_cast<size_t>(i) * 6;
+  uint32_t bits = 0;
+#pragma unroll
+  for (int d = 0; d < 6; ++d) bits |= digit_value(slot[d]) << (6 * d);
+  dst[i] = __uint_as_float(bits);
+}
+
 }  // namespace
 
 void dflash2_grouped_conv_bf16(const uint16_t* x, const uint16_t* delta, const uint16_t* base,
@@ -1494,6 +1515,20 @@ void dflash2_topk_merge(const uint16_t* table, int rows, int k, int world, int32
   if (table == nullptr || ids == nullptr || scores == nullptr || world < 1 || world > kPickMaxWorld)
     throw std::invalid_argument("dflash2_topk_merge: arguments");
   topk_merge_kernel<16><<<rows, 128, 0, stream>>>(table, world, ids, scores, map);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+
+void dflash2_pack_f32_digits(const float* src, uint16_t* dst, int n, cudaStream_t stream) {
+  if (n <= 0) return;
+  if (src == nullptr || dst == nullptr) throw std::invalid_argument("dflash2_pack_f32_digits: arguments");
+  pack_f32_digits_kernel<<<(n + 127) / 128, 128, 0, stream>>>(src, dst, n);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+
+void dflash2_unpack_f32_digits(const uint16_t* src, float* dst, int n, cudaStream_t stream) {
+  if (n <= 0) return;
+  if (src == nullptr || dst == nullptr) throw std::invalid_argument("dflash2_unpack_f32_digits: arguments");
+  unpack_f32_digits_kernel<<<(n + 127) / 128, 128, 0, stream>>>(src, dst, n);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 

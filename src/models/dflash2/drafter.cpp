@@ -1126,6 +1126,31 @@ void DFlash2Drafter::markov_select(int slots, const int* reqs, bool capture) {
                                   cfg_.vocab_size, h_.stream);
     }
   }
+  // Hybrid worlds (tp_world < world, e.g. 4+1 EP=5): zero-contributor ep_only
+  // ranks skip the confidence head, so broadcast rank 0's confidence floats
+  // bit-exactly across the bus so mtp_schedule picks identical verify depths
+  // and CUDA graph variants on every rank.
+  if (reqs != nullptr && h_.tp_world < h_.world) {
+    if (BoundaryReducer* boundary = h_.boundary ? h_.boundary() : nullptr) {
+      const int n_elems = slots * D * 6;
+      uint16_t* staged = boundary->stage(1, n_elems);
+      if (staged == nullptr && capture)
+        throw std::runtime_error("DSpark: confidence broadcast does not fit the recorder's staged buffer");
+      uint16_t* buf = staged ? staged : df_table_;
+      if (h_.rank == 0) {
+        for (int k = 0; k < slots; ++k)
+          dflash2_pack_f32_digits(df_conf_ + static_cast<size_t>(reqs[k]) * D,
+                                  buf + static_cast<size_t>(k) * D * 6, D, h_.stream);
+      } else {
+        ergo_zero_bf16(buf, n_elems, h_.stream);
+      }
+      if (!capture) DGPP_CUDA_OK(cudaStreamSynchronize(h_.stream));
+      boundary->reduce(buf, 1, n_elems);
+      for (int k = 0; k < slots; ++k)
+        dflash2_unpack_f32_digits(buf + static_cast<size_t>(k) * D * 6,
+                                  df_conf_ + static_cast<size_t>(reqs[k]) * D, D, h_.stream);
+    }
+  }
 }
 
 // Inkling 2's recurrent head: the mask rows' base logits are corrected one

@@ -259,6 +259,11 @@ void dflash2_topk_stage(const int32_t* ids, const float* scores, int rows, int k
 // the ids, so the canonical order stands.
 void dflash2_topk_merge(const uint16_t* table, int rows, int k, int world, int32_t* ids,
                         float* scores, cudaStream_t stream, const int32_t* map = nullptr);
+// Bit-exact fp32 broadcast over the bus's bf16 SUM all-reduce using the same
+// 6-bit digit encoding (6 bf16 elements per float, always an even count):
+// rank 0 packs, all other ranks zero, reduce folds, all ranks unpack.
+void dflash2_pack_f32_digits(const float* src, uint16_t* dst, int n, cudaStream_t stream);
+void dflash2_unpack_f32_digits(const uint16_t* src, float* dst, int n, cudaStream_t stream);
 // ids[i] = map[ids[i]] over n entries: a single rank's lists of such a head.
 void dflash2_map_ids(int32_t* ids, int n, const int32_t* map, cudaStream_t stream);
 

@@ -620,6 +620,7 @@ DGPP_TEST(ergo_draft_ep_loopback_world_5_4plus1) {
     std::vector<std::unique_ptr<CollectiveBus>> buses = start_world(kEpWorld, port);
     require(!buses.empty(), "the EP=5 draft loopback bus world failed to start");
     std::vector<RankOutcome> outs(kEpWorld);
+    std::vector<std::vector<float>> confs(kEpWorld);
     ConstructBarrier barrier(kEpWorld);
     std::vector<std::thread> workers;
     for (int r = 0; r < kEpWorld; ++r) {
@@ -643,6 +644,9 @@ DGPP_TEST(ergo_draft_ep_loopback_world_5_4plus1) {
               dgpp::make_fabric_pick(buses[static_cast<size_t>(r)].get(), r, kEpWorld, scratch, cfg.vocab_size,
                                      wait_timeout_ms()));
           outs[static_cast<size_t>(r)].blocks = blocks_of(m, eng);
+          confs[static_cast<size_t>(r)].resize(outs[static_cast<size_t>(r)].blocks.back().size());
+          DGPP_CUDA_OK(cudaMemcpy(confs[static_cast<size_t>(r)].data(), m.dflash2_confidence(),
+                                  confs[static_cast<size_t>(r)].size() * sizeof(float), cudaMemcpyDeviceToHost));
           cudaFreeHost(scratch);
         } catch (const std::exception& e) {
           if (scratch) cudaFreeHost(scratch);
@@ -653,9 +657,16 @@ DGPP_TEST(ergo_draft_ep_loopback_world_5_4plus1) {
     }
     for (auto& t : workers) t.join();
     for (const auto& o : outs) require(o.error.empty(), o.error);
-    for (int r = 1; r < kEpWorld; ++r)
+    bool any_nonzero_conf = false;
+    for (float c : confs[0])
+      if (c != 0.0f) any_nonzero_conf = true;
+    require(any_nonzero_conf, "EP=5 draft rank 0 confidence should be non-zero");
+    for (int r = 1; r < kEpWorld; ++r) {
       require(outs[static_cast<size_t>(r)].blocks == outs[0].blocks,
               "EP=5 draft ranks propose different blocks (rank " + std::to_string(r) + ")");
+      require(confs[static_cast<size_t>(r)] == confs[0],
+              "EP=5 draft ranks disagree on confidence scores (rank " + std::to_string(r) + ")");
+    }
     return outs[0].blocks;
   };
 
