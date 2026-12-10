@@ -3041,7 +3041,15 @@ int main(int argc, char** argv) {
            // Prefill rows computed under the checkpoint's activation recipe
            // are not the BF16 chain's rows: the recipe is part of the
            // world's identity (and of what a cache binding names).
-           (prefill_activations == "bf16" ? std::string() : " pfact=" + prefill_activations);
+           (prefill_activations == "bf16" ? std::string() : " pfact=" + prefill_activations) +
+           // The opt-in prefill levers compute other prefill rows, and the
+           // expert re-encode changes the weights every pass reads, so each
+           // is part of the identity a cache binding names. A lever that is
+           // off is absent from the line: a world that leaves them alone
+           // keeps the identity it had.
+           (prefill_bf16_partials ? " pfb16=1" : "") + (prefill_fold_scales ? " pffold=1" : "") +
+           (prefill_fp8_gemm ? " pffp8=1" : "") + (prefill_fp8_per_tensor ? " pfpt=1" : "") +
+           (prefill_fp8_experts ? " pffp8x=1" : "");
   };
   // Dory1.0-4B is a one-rank family (the reference refuses
   // tensor_parallel_size != 1; docs/dory_plan.md §2): refuse a world > 1
