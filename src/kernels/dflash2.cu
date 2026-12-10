@@ -1102,8 +1102,8 @@ __global__ void topk_stage_kernel(const int32_t* __restrict__ ids, const float* 
       for (int d = 0; d < kDflash2TopkDigits; ++d) slot[d] = 0;
       continue;
     }
-    const uint32_t bits = __float_as_uint(scores[static_cast<size_t>(r) * k + c]);
-    const uint32_t id = static_cast<uint32_t>(ids[static_cast<size_t>(r) * k + c] + vocab_begin);
+    const uint32_t bits = __float_as_uint(scores ? scores[static_cast<size_t>(r) * k + c] : -INFINITY);
+    const uint32_t id = ids ? static_cast<uint32_t>(ids[static_cast<size_t>(r) * k + c] + vocab_begin) : 0u;
 #pragma unroll
     for (int d = 0; d < 6; ++d) slot[d] = digit_bits((bits >> (6 * d)) & 63u);
 #pragma unroll
@@ -1469,7 +1469,7 @@ void dflash2_publish_drafts_batched(const int32_t* drafts, int32_t* pinned, int 
 void dflash2_topk_stage(const int32_t* ids, const float* scores, int rows, int k, int32_t vocab_begin,
                         int rank, int world, uint16_t* table, cudaStream_t stream) {
   if (rows <= 0) return;
-  if (ids == nullptr || scores == nullptr || table == nullptr || k < 1 || world < 1 ||
+  if (((ids == nullptr) != (scores == nullptr)) || table == nullptr || k < 1 || world < 1 ||
       world > kPickMaxWorld || rank < 0 || rank >= world || vocab_begin < 0)
     throw std::invalid_argument("dflash2_topk_stage: arguments");
   const size_t elems = dflash2_topk_table_elems(rows, k, world);

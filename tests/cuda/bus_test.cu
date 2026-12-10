@@ -818,8 +818,8 @@ void scenario_allreduce_done_before_posted() {
   // stripe is out; every collective completes bitwise on every rank.
   const size_t elems = 4096;
   int failures = 0;
-  for (const int world : {2, 4}) {
-    const uint16_t port = world == 2 ? 29906 : 29907;
+  for (const int world : {2, 4, 5}) {
+    const uint16_t port = world == 2 ? 29906 : (world == 4 ? 29907 : 29919);
     std::vector<std::unique_ptr<CollectiveBus>> world_buses =
         start_world(world, port, /*one_lane=*/false,
                     /*rank0_pass_delay_us=*/300);
@@ -2095,8 +2095,8 @@ void scenario_allreduce_graph() {
   const int gens_per_step = 12;
   const int replays = 8;
 
-  for (const int world : {2, 4}) {
-    const uint16_t port = world == 2 ? 29906 : 29907;
+  for (const int world : {2, 4, 5}) {
+    const uint16_t port = world == 2 ? 29906 : (world == 4 ? 29907 : 29919);
     std::vector<std::unique_ptr<CollectiveBus>> world_buses =
         start_world(world, port);
     if (world_buses.empty()) {
@@ -3224,6 +3224,41 @@ int main(int argc, char** argv) {
   }
   if (const char* f = std::getenv("DGPP_TEST_FILTER"); f && std::string(f) == "peer_devices") {
     scenario_peer_devices();
+    return g_failures == 0 ? 0 : 1;
+  }
+  if (const char* f = std::getenv("DGPP_TEST_FILTER");
+      f && std::string(f) == "world5") {
+    for (const BusLatencyTransport transport :
+         {BusLatencyTransport::kSend, BusLatencyTransport::kWrite, BusLatencyTransport::kFlag}) {
+      g_transport = transport;
+      const size_t elems = 4096;
+      const int world = 5;
+      std::vector<std::unique_ptr<CollectiveBus>> world_buses = start_world(world, 29919);
+      if (world_buses.empty()) {
+        DGPP_LOG_ERROR("world5 ({}) failed to start", transport_name());
+        ++g_failures;
+        continue;
+      }
+      std::vector<std::vector<uint16_t>> all_src(world);
+      for (int r = 0; r < world; ++r) fill_rank_bf16(&all_src[r], elems, r);
+      std::vector<uint16_t> want(elems, 0);
+      for (size_t i = 0; i < elems; ++i) {
+        float acc = 0.0f;
+        for (int r = 0; r < world; ++r) acc += dgpp::net::bf16_to_f32(all_src[r][i]);
+        want[i] = dgpp::net::bf16_from_f32_rne(acc);
+      }
+      std::vector<std::thread> workers;
+      std::vector<int> rank_failures(world, 0);
+      for (int r = 0; r < world; ++r)
+        workers.emplace_back([&, r] {
+          rank_failures[r] = allreduce_graph_rank_work(*world_buses[r], world, r, elems, 12, 6, &want);
+        });
+      for (auto& t : workers) t.join();
+      for (int r = 0; r < world; ++r) g_failures += rank_failures[r];
+      for (auto& bus : world_buses) bus->quiesce();
+      for (auto& bus : world_buses) bus->stop();
+      DGPP_LOG_INFO("world5 ({}): failures={}", transport_name(), g_failures);
+    }
     return g_failures == 0 ? 0 : 1;
   }
   if (const char* f = std::getenv("DGPP_TEST_FILTER");

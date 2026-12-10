@@ -574,6 +574,7 @@ inline Result sample_reference(const float* logits, int vocab,
 
 // Path 1 — greedy. Each rank contributes its slice maximum.
 inline Candidate local_max(const float* logits, int n, int slice_begin) {
+  if (n <= 0) return Candidate{0, -INFINITY};
   // Ascending scan with strict '>' keeps the LOWEST id on ties — the
   // canonical order's tie-break, for free.
   Candidate best{slice_begin, logits[0]};

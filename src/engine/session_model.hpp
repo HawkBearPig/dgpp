@@ -908,8 +908,9 @@ typename SessionModel<D>::Outputs SessionModel<D>::finish_run(const RowRun& run,
   }
   const size_t first = every_row ? 0 : static_cast<size_t>(T - 1);
   if (run.decode && (!run.capture || decode_tail_mirrors_)) {
-    DGPP_CUDA_OK(cudaMemcpyAsync(h_tail_logits_, logits_, rows_out * lm_vocab_count_ * sizeof(float),
-                                 cudaMemcpyDeviceToHost, stream_));
+    if (lm_vocab_count_ > 0)
+      DGPP_CUDA_OK(cudaMemcpyAsync(h_tail_logits_, logits_, rows_out * lm_vocab_count_ * sizeof(float),
+                                   cudaMemcpyDeviceToHost, stream_));
     DGPP_CUDA_OK(cudaMemcpyAsync(h_tail_hidden_, h_, rows_out * H * 2, cudaMemcpyDeviceToHost, stream_));
   }
   if (run.capture) return Outputs{};  // nothing executed, nothing to materialize
@@ -942,17 +943,19 @@ typename SessionModel<D>::Outputs SessionModel<D>::finish_run(const RowRun& run,
         const size_t last = static_cast<size_t>(source);
         DGPP_CUDA_OK(cudaMemcpy(out.final_hidden_bits.data() + static_cast<size_t>(output) * H,
                                 h_ + last * H, H * 2, cudaMemcpyDeviceToHost));
-        DGPP_CUDA_OK(cudaMemcpy(out.logits.data() + static_cast<size_t>(output) * lm_vocab_count_,
-                                logits_ + (packed_logits ? static_cast<size_t>(output + std::max(0, last_packed_row)) : last) * lm_vocab_count_,
-                                static_cast<size_t>(lm_vocab_count_) * 4, cudaMemcpyDeviceToHost));
+        if (lm_vocab_count_ > 0)
+          DGPP_CUDA_OK(cudaMemcpy(out.logits.data() + static_cast<size_t>(output) * lm_vocab_count_,
+                                  logits_ + (packed_logits ? static_cast<size_t>(output + std::max(0, last_packed_row)) : last) * lm_vocab_count_,
+                                  static_cast<size_t>(lm_vocab_count_) * 4, cudaMemcpyDeviceToHost));
       }
       at += run.span_lens[s];
     }
   } else {
     DGPP_CUDA_OK(cudaMemcpy(out.final_hidden_bits.data(), h_ + first * H, out.final_hidden_bits.size() * 2,
                             cudaMemcpyDeviceToHost));
-    DGPP_CUDA_OK(cudaMemcpy(out.logits.data(), logits_ + (packed_logits ? std::max(0, last_packed_row) : first) * lm_vocab_count_, out.logits.size() * 4,
-                            cudaMemcpyDeviceToHost));
+    if (lm_vocab_count_ > 0)
+      DGPP_CUDA_OK(cudaMemcpy(out.logits.data(), logits_ + (packed_logits ? std::max(0, last_packed_row) : first) * lm_vocab_count_, out.logits.size() * 4,
+                              cudaMemcpyDeviceToHost));
   }
   return std::move(out);
 }
@@ -1814,8 +1817,9 @@ typename SessionModel<D>::Outputs SessionModel<D>::session_graph_outputs(int req
   if (!decode_tail_mirrors_) {
     // The kernels-only graph carried no D2H nodes: mirror the tail now
     // (the caller synced the stream and finished the bus window).
-    DGPP_CUDA_OK(cudaMemcpyAsync(h_tail_logits_, logits_, rows * lm_vocab_count_ * sizeof(float),
-                                 cudaMemcpyDeviceToHost, stream_));
+    if (lm_vocab_count_ > 0)
+      DGPP_CUDA_OK(cudaMemcpyAsync(h_tail_logits_, logits_, rows * lm_vocab_count_ * sizeof(float),
+                                   cudaMemcpyDeviceToHost, stream_));
     DGPP_CUDA_OK(cudaMemcpyAsync(h_tail_hidden_, h_, rows * H * 2, cudaMemcpyDeviceToHost, stream_));
     DGPP_CUDA_OK(cudaStreamSynchronize(stream_));
   }

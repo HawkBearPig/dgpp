@@ -219,10 +219,16 @@ __global__ void ergo_prepare_single_routes_kernel(const int64_t* position, int32
   }
 }
 
+__global__ void ergo_zero_bf16_kernel(uint16_t* __restrict__ dst, int64_t elems) {
+  dgpp_pdl_wait();
+  const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < elems) dst[i] = 0;
+}
+
 __global__ void ergo_prepare_single_routes_ep_kernel(const int32_t* __restrict__ ids,
                                                      const int64_t* __restrict__ position,
                                                      int32_t* __restrict__ order, int top_k,
-                                                     int expert_begin, int expert_end) {
+                                                     int expert_begin, int expert_end, int include_shared) {
   dgpp_pdl_wait();
   const int slot = static_cast<int>(threadIdx.x);
   if (slot > top_k) return;
@@ -232,7 +238,7 @@ __global__ void ergo_prepare_single_routes_ep_kernel(const int32_t* __restrict__
     return;
   }
   if (slot == 0) {
-    order[0] = top_k;
+    order[0] = include_shared ? top_k : -1;
     return;
   }
   const int j = slot - 1;
@@ -760,11 +766,20 @@ void ergo_prepare_single_routes(const int64_t* position, int32_t* order, uint16_
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
+void ergo_zero_bf16(uint16_t* dst, int64_t elems, cudaStream_t stream) {
+  if (elems <= 0) return;
+  require(dst != nullptr, "ergo_zero_bf16: null pointer");
+  ergo_zero_bf16_kernel<<<static_cast<unsigned>((elems + 255) / 256), 256, 0, stream>>>(dst, elems);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+
 void ergo_prepare_single_routes_ep(const int32_t* ids, const int64_t* position, int32_t* order,
-                                   int top_k, int expert_begin, int expert_end, cudaStream_t stream) {
+                                   int top_k, int expert_begin, int expert_end, cudaStream_t stream,
+                                   bool include_shared) {
   require(ids && order && top_k > 0 && top_k <= kCombineMaxRoutes,
           "ergo_prepare_single_routes_ep: arguments outside the contract");
-  ergo_prepare_single_routes_ep_kernel<<<1, 32, 0, stream>>>(ids, position, order, top_k, expert_begin, expert_end);
+  ergo_prepare_single_routes_ep_kernel<<<1, 32, 0, stream>>>(ids, position, order, top_k, expert_begin, expert_end,
+                                                             include_shared ? 1 : 0);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
@@ -776,7 +791,7 @@ void ergo_moe_ep_combine_routed(const uint16_t* routes, const int32_t* ids, cons
                                 const int64_t* positions) {
   if (rows <= 0) return;
   require(routes && ids && weights && expert_scale && out_routed && rnorm && hidden > 0 && top_k > 0 &&
-              top_k <= kCombineMaxRoutes && ((slot_row == nullptr) == (out_shared != nullptr)),
+              top_k <= kCombineMaxRoutes && !(slot_row != nullptr && out_shared != nullptr),
           "ergo_moe_ep_combine_routed: arguments outside the contract");
   if (slot_row != nullptr) {
     if (local_rows <= 0) {

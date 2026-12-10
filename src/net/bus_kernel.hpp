@@ -133,10 +133,10 @@ struct alignas(64) BusAllReduceCtl {
   // claimed (the engine's own claim slots are send-side bookkeeping
   // and do not track the kernel's scan). One entry per round, in claim
   // order; 0 = no claim in that slot.
-  uint32_t dbg_cl_cell[3] = {};
-  uint32_t dbg_cl_len[3] = {};
-  uint32_t dbg_cl_seq[3] = {};
-  uint32_t dbg_cl_hash[3] = {};  // the claimed door's hash, low 32 bits
+  uint32_t dbg_cl_cell[kBusMaxPeers] = {};
+  uint32_t dbg_cl_len[kBusMaxPeers] = {};
+  uint32_t dbg_cl_seq[kBusMaxPeers] = {};
+  uint32_t dbg_cl_hash[kBusMaxPeers] = {};  // the claimed door's hash, low 32 bits
   // Phase timeline in %globaltimer ns (constant-rate, unlike clock64 under
   // a ramping SM clock): kernel entry, staging rows written, first peer
   // claimed (payload gated), last peer claimed, fold done. The graph walk
@@ -149,7 +149,6 @@ struct alignas(64) BusAllReduceCtl {
   uint64_t gt_done = 0;
   uint64_t gt_claim[kBusMaxPeers] = {};  // per peer (peer index), gated
   // Graph/stream snapshot's placement hash, published before ready_bits.
-  // Fits the final eight bytes of this cell's first three cache lines.
   uint64_t stage_hash = 0;
   // The write transport's landing stamps (2026-10-19): block 0's first
   // proof of a chunk of peer p (its row has landed) — the handshake splits
@@ -159,10 +158,10 @@ struct alignas(64) BusAllReduceCtl {
   // from the block records): the spread to gt_claim[p], the last block,
   // separates a straggler from uniformly slow proving.
   uint64_t gt_claim_first_neg[kBusMaxPeers] = {};
-  uint64_t reserved_[2] = {};
+  uint64_t reserved_[5] = {};
 };
-static_assert(sizeof(BusAllReduceCtl) == 256,
-              "BusAllReduceCtl occupies exactly four cache lines");
+static_assert(sizeof(BusAllReduceCtl) == 320,
+              "BusAllReduceCtl occupies exactly five cache lines");
 
 // Everything the kernel needs, built by the engine at claim time.
 struct BusAllReduceView {
@@ -321,7 +320,6 @@ struct alignas(64) BusWriteBlockRecord {
   uint64_t gt_stage = 0;
   uint64_t gt_done = 0;
   uint64_t gt_peer[kBusMaxPeers] = {};  // this block's last chunk of peer p proved
-  uint64_t pad2 = 0;
 };
 static_assert(sizeof(BusWriteBlockRecord) == 64, "one line");
 
@@ -438,7 +436,7 @@ constexpr int kBusMaxPeersSized = 8;        // >= kBusMaxPeers
 // bitmap behind the deferred-ack flush): peers x lanes x bulk_slots must
 // fit, or claimed cells stop acking (their credits never return) — the
 // bus validates this at start, config-error class.
-constexpr int kBusMaxBulkCells = 192;  // three peers x two lanes x 32 slots
+constexpr int kBusMaxBulkCells = 256;  // four peers x two lanes x 32 slots
 
 // The bulk kernel's grid-shared records (device memory, one per bus; the
 // kernel resets what it uses at entry). Block 0 writes the claim records

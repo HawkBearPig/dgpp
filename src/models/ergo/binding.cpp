@@ -132,15 +132,35 @@ ErgoBindReport ergo_validate_binding(const ErgoConfig& cfg,
   return rep;
 }
 
+int ergo_tp_world(const ErgoConfig& cfg, int world, bool expert_parallel) {
+  if (world <= 1 || !expert_parallel) return world;
+  const auto tp_ok = [&](int tw) {
+    if (cfg.num_key_value_heads % tw != 0) return false;
+    if (cfg.num_attention_heads % tw != 0) return false;
+    if (cfg.shared_intermediate_size % tw != 0 || (cfg.shared_intermediate_size / tw) % kExl3Block != 0) return false;
+    if (cfg.num_dense_blocks > 0 &&
+        (cfg.first_dense_intermediate_size % tw != 0 ||
+         (cfg.first_dense_intermediate_size / tw) % kExl3Block != 0))
+      return false;
+    if (cfg.vocab_size % tw != 0 || (cfg.vocab_size / tw) % kExl3Block != 0) return false;
+    return true;
+  };
+  if (tp_ok(world)) return world;
+  for (int tw = world - 1; tw >= 1; --tw)
+    if (tp_ok(tw)) return tw;
+  return 1;
+}
+
 void ergo_tp_validate_geometry(const ErgoConfig& cfg, int rank, int world, bool expert_parallel) {
   auto fail = [](const std::string& what) { throw std::invalid_argument("ergo tp geometry: " + what); };
   if (world < 1 || rank < 0 || rank >= world) fail("rank/world out of range");
-  if (cfg.num_key_value_heads % world != 0)
+  const int tw = ergo_tp_world(cfg, world, expert_parallel);
+  if (cfg.num_key_value_heads % tw != 0)
     fail("world must divide num_key_value_heads (a rank's query heads sit on its own key/value heads: worlds 1, 2, "
          "4 and 8 for the release)");
-  if (cfg.num_attention_heads % world != 0) fail("num_attention_heads must divide by world");
+  if (cfg.num_attention_heads % tw != 0) fail("num_attention_heads must divide by world");
   const auto blocks = [&](int64_t width, const char* name) {
-    if (width % world != 0 || (width / world) % kExl3Block != 0)
+    if (width % tw != 0 || (width / tw) % kExl3Block != 0)
       fail(std::string(name) + " / world must be whole 128-blocks (the EXL3 rotations act per block)");
   };
   if (expert_parallel) {

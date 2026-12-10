@@ -594,4 +594,78 @@ DGPP_TEST(ergo_draft_pack_refuses_the_fp8_conversion) {
   require(refused, "an EXL3 draft pack took the load-time fp8 conversion");
 }
 
-int main() { return dgpp::test::run_all(); }
+DGPP_TEST(ergo_draft_ep_loopback_world_5_4plus1) {
+  struct EpGuard {
+    bool prev;
+    explicit EpGuard(bool on) : prev(ErgoModel::expert_parallel()) { ErgoModel::set_expert_parallel(on); }
+    ~EpGuard() { ErgoModel::set_expert_parallel(prev); }
+  };
+  const ErgoConfig cfg = ergofx::tiny_config();
+  const std::string dir = "ergo_draft_target_fixture";
+  ergofx::write_fixture(dir);
+  const DraftDirs drafts = write_drafts(cfg);
+
+  const Blocks bf16_1 = world1_blocks(cfg, dir, drafts.bf16);
+  const Blocks exl3_1 = world1_blocks(cfg, dir, drafts.exl3);
+
+  EpGuard ep(true);
+  constexpr int kEpWorld = 5;
+  auto run_world5 = [&](const std::string& draft, uint16_t port) -> Blocks {
+    const auto plan0 = ErgoModel::plan_memory(cfg, kMaxTokens, kCache, 0, kEpWorld, ErgoResidency::Resident, 1, false,
+                                              0, false, draft);
+    const auto plan4 = ErgoModel::plan_memory(cfg, kMaxTokens, kCache, 4, kEpWorld, ErgoResidency::Resident, 1, false,
+                                              0, false, draft);
+    require(plan4.total_bytes() < plan0.total_bytes(),
+            "ep_only rank 4 memory plan with DSpark should be smaller than KV rank 0");
+    std::vector<std::unique_ptr<CollectiveBus>> buses = start_world(kEpWorld, port);
+    require(!buses.empty(), "the EP=5 draft loopback bus world failed to start");
+    std::vector<RankOutcome> outs(kEpWorld);
+    ConstructBarrier barrier(kEpWorld);
+    std::vector<std::thread> workers;
+    for (int r = 0; r < kEpWorld; ++r) {
+      workers.emplace_back([&, r] {
+        bool arrived = false;
+        const auto arrive_once = [&] {
+          if (arrived) return;
+          arrived = true;
+          barrier.arrive_and_wait();
+        };
+        uint16_t* scratch = nullptr;
+        try {
+          BusBoundaryReducer reducer(*buses[static_cast<size_t>(r)], wait_timeout_ms());
+          ErgoModel m(cfg, dir, kMaxTokens, kCache, ErgoResidency::Resident, &reducer, r, kEpWorld, 1, false, 0, false,
+                      draft);
+          DGPP_CUDA_OK(cudaHostAlloc(reinterpret_cast<void**>(&scratch),
+                                     sizeof(uint16_t) * dgpp::kPickScratchElems(kEpWorld), cudaHostAllocDefault));
+          arrive_once();
+          EagerEngineAdapter<ErgoModel> eng(
+              &m, 1,
+              dgpp::make_fabric_pick(buses[static_cast<size_t>(r)].get(), r, kEpWorld, scratch, cfg.vocab_size,
+                                     wait_timeout_ms()));
+          outs[static_cast<size_t>(r)].blocks = blocks_of(m, eng);
+          cudaFreeHost(scratch);
+        } catch (const std::exception& e) {
+          if (scratch) cudaFreeHost(scratch);
+          outs[static_cast<size_t>(r)].error = "rank " + std::to_string(r) + ": " + e.what();
+          arrive_once();
+        }
+      });
+    }
+    for (auto& t : workers) t.join();
+    for (const auto& o : outs) require(o.error.empty(), o.error);
+    for (int r = 1; r < kEpWorld; ++r)
+      require(outs[static_cast<size_t>(r)].blocks == outs[0].blocks,
+              "EP=5 draft ranks propose different blocks (rank " + std::to_string(r) + ")");
+    return outs[0].blocks;
+  };
+
+  const Blocks bf16_5 = run_world5(drafts.bf16, kPort + 10);
+  const Blocks exl3_5 = run_world5(drafts.exl3, kPort + 11);
+  same_function(bf16_5, bf16_1, "the bf16 draft, EP=5 (4+1) against world 1");
+  same_function(exl3_5, exl3_1, "the EXL3 draft, EP=5 (4+1) against world 1");
+}
+
+int main() {
+  ::setenv("CUDA_DEVICE_MAX_CONNECTIONS", "32", 0);
+  return dgpp::test::run_all();
+}

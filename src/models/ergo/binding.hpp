@@ -93,12 +93,16 @@ ErgoBindReport ergo_validate_binding(const ErgoConfig& cfg,
                                      const std::unordered_map<std::string, ErgoTensorDesc>& present,
                                      size_t max_errors = 32);
 
-// Tensor-parallel geometry acceptance (docs/ergo_plan.md §3): throws
-// std::invalid_argument naming the dimension that does not divide. world
-// must divide the key/value head count (a rank's query heads sit on its own
-// key/value heads), and every sliced width — the expert, shared and dense
-// intermediates and the vocabulary — must leave each rank whole 128-blocks
-// (the EXL3 rotations act per block).
+// Number of tensor-parallel (KV / attention / dense / shared / vocab) ranks in
+// a world. Equals `world` in TP mode or whenever `world` divides every TP
+// dimension; in expert-parallel mode at a non-dividing world (e.g. 4+1 EP=5),
+// returns the largest `tw < world` whose TP slices are whole 128-blocks (4 for
+// Ergo at world 5), with ranks `tw .. world-1` serving routed experts only.
+int ergo_tp_world(const ErgoConfig& cfg, int world, bool expert_parallel = false);
+
+// Tensor-parallel / hybrid expert-parallel geometry acceptance
+// (docs/ergo_plan.md §3): throws std::invalid_argument naming the dimension
+// that does not divide.
 void ergo_tp_validate_geometry(const ErgoConfig& cfg, int rank, int world, bool expert_parallel = false);
 
 }  // namespace dgpp

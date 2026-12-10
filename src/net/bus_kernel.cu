@@ -783,7 +783,7 @@ __global__ __launch_bounds__(kConsumerThreads) void bus_allreduce_kernel(
       s_gate_matched = 0;
       // The claim record for this round (the hunt's stall dump reads it):
       // the kernel's ACTUAL cell + its door's triple.
-      const int rn = s_round < 3 ? s_round : 2;
+      const int rn = s_round < static_cast<int>(kBusMaxPeers) ? s_round : static_cast<int>(kBusMaxPeers) - 1;
       ctl->dbg_cl_cell[rn] = static_cast<uint32_t>(cell + 1);
       ctl->dbg_cl_len[rn] = sys_load_u32(&door->len);
       ctl->dbg_cl_seq[rn] = s_seq[peer];
@@ -1115,7 +1115,7 @@ __global__ __launch_bounds__(Threads) void bus_allreduce_graph_kernel(
             if (spin == 0) {
               // The claim record (the hunt's stall dump reads it): the
               // kernel's ACTUAL cell + its door's triple, as claimed.
-              const int rn = s_round < 3 ? s_round : 2;
+              const int rn = s_round < static_cast<int>(kBusMaxPeers) ? s_round : static_cast<int>(kBusMaxPeers) - 1;
               ctl->dbg_cl_cell[rn] = static_cast<uint32_t>(s_go[cp]);
               ctl->dbg_cl_len[rn] = s_len[cp];
               ctl->dbg_cl_seq[rn] = s_seq[cp];
@@ -1190,7 +1190,7 @@ __global__ __launch_bounds__(Threads) void bus_allreduce_graph_kernel(
         s_gate_matched = 0;
         // The claim record for this round (the hunt's stall dump reads it):
         // the kernel's ACTUAL cell + its door's triple.
-        const int rn = s_round < 3 ? s_round : 2;
+        const int rn = s_round < static_cast<int>(kBusMaxPeers) ? s_round : static_cast<int>(kBusMaxPeers) - 1;
         ctl->dbg_cl_cell[rn] = static_cast<uint32_t>(cell + 1);
         ctl->dbg_cl_len[rn] = sys_load_u32(&door->len);
         ctl->dbg_cl_seq[rn] = s_seq[peer];

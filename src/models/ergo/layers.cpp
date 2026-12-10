@@ -411,8 +411,13 @@ void ErgoMoeLayer::fill_views(const ErgoMoeResident& w, int experts, MoeExpertVi
   }
   const size_t s = static_cast<size_t>(experts) * 3;
   table[s] = MoeExpertView{};
-  table[s + 1] = MoeExpertView::of(w.shared_up);
-  table[s + 2] = MoeExpertView::of(w.shared_down);
+  if (w.local_shared_inter > 0) {
+    table[s + 1] = MoeExpertView::of(w.shared_up);
+    table[s + 2] = MoeExpertView::of(w.shared_down);
+  } else {
+    table[s + 1] = MoeExpertView{};
+    table[s + 2] = MoeExpertView{};
+  }
 }
 
 void ErgoMoeLayer::enqueue_routes(const ErgoMoeResident& w, const MoeExpertView* views, const uint16_t* x, int tokens,
@@ -731,13 +736,14 @@ void ErgoMoeLayer::enqueue_ep_partials(const ErgoMoeResident& w, const MoeExpert
   grouped_ = tokens > kGroupTokens;
   if (grouped_) return enqueue_ep_partials_grouped(w, views, x, tokens, routes, ep_buf, stream, positions);
   const int slots = tokens * (K + 1);
+  const bool include_shared = I_s > 0;
   const int32_t* order = d_order_;
   const int32_t* runs = nullptr;
   if (tokens == 1) {
-    ergo_prepare_single_routes_ep(d_ids_, positions, d_order_, K, e_begin, e_end, stream);
+    ergo_prepare_single_routes_ep(d_ids_, positions, d_order_, K, e_begin, e_end, stream, include_shared);
   } else {
     launch_moe_slot_order(d_ids_, d_order_, slots, K, E, stream, /*shared_early=*/false, d_runs_, positions, e_begin,
-                          e_end);
+                          e_end, include_shared);
     runs = d_runs_;
   }
   launch_exl3_moe_rotate_slots(x, static_cast<size_t>(H), d_ids_, order, views, slots, K, H, E * 3, I_s, 1, d_xh_up_,
@@ -750,8 +756,10 @@ void ErgoMoeLayer::enqueue_ep_partials(const ErgoMoeResident& w, const MoeExpert
                                  w.down_bits, w.shared_bits, routes, H, slots, K, E * 3, I_s, stream);
   uint16_t* ep_routed = ep_buf;
   uint16_t* ep_shared = ep_buf + static_cast<size_t>(tokens) * static_cast<size_t>(H);
-  ergo_moe_ep_combine_routed(routes, d_ids_, d_weights_, w.expert_scale, ep_routed, ep_shared, d_rnorm_, tokens, H, K,
-                             e_begin, e_end, eps_, stream, /*slot_row=*/nullptr, 0, 0, positions);
+  ergo_moe_ep_combine_routed(routes, d_ids_, d_weights_, w.expert_scale, ep_routed,
+                             include_shared ? ep_shared : nullptr, d_rnorm_, tokens, H, K, e_begin, e_end, eps_,
+                             stream, /*slot_row=*/nullptr, 0, 0, positions);
+  if (!include_shared) ergo_zero_bf16(ep_shared, static_cast<int64_t>(tokens) * static_cast<int64_t>(H), stream);
 }
 
 void ErgoMoeLayer::enqueue_ep_partials_grouped(const ErgoMoeResident& w, const MoeExpertView* views, const uint16_t* x,
@@ -819,7 +827,7 @@ void ErgoMoeLayer::enqueue_ep_partials_grouped(const ErgoMoeResident& w, const M
                                    nullptr, GW);
     }
   }
-  if (shared_rows > 0) {
+  if (I_s > 0 && shared_rows > 0) {
     const int sblock = shared_block_rows(shared_rows);
     if (positions) zero_padding_rows_bf16(ep_shared, positions, tokens, H, stream);
     launch_exl3_moe_rotate_segments(x, Hs, shared, 1, shared_rows, views, 1, H, d_gather_, nullptr, Hs, stream, d_rows_);
@@ -830,7 +838,7 @@ void ErgoMoeLayer::enqueue_ep_partials_grouped(const ErgoMoeResident& w, const M
     launch_exl3_moe_grouped_bf16(d_gact_, Is, shared, 1, shared_rows, views, 2, w.shared_bits, ep_shared, Hs, H, I_s,
                                  stream, d_rows_, sblock);
   } else {
-    DGPP_CUDA_OK(cudaMemsetAsync(ep_shared, 0, static_cast<size_t>(tokens) * Hs * sizeof(uint16_t), stream));
+    ergo_zero_bf16(ep_shared, static_cast<int64_t>(tokens) * static_cast<int64_t>(H), stream);
   }
   ergo_moe_ep_combine_routed(routes, d_ids_, d_weights_, w.expert_scale, ep_routed, /*out_shared=*/nullptr, d_rnorm_,
                              tokens, H, K, e_begin, e_end, eps_, stream, d_slot_row_, local_row0, local_rows, positions);

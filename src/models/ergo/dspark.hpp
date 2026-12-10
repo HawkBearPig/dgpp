@@ -46,5 +46,10 @@ size_t ergo_dspark_weights_bytes(const DFlash2Config& cfg, int world, bool fp8 =
 // vocab_begin and vocab_count then name head rows, not target ids.
 DFlash2Weights load_ergo_dspark(const DFlash2Config& cfg, const std::string& directory, cudaStream_t stream, int rank,
                                 int world, bool fp8 = false, int vocab_begin = 0, int vocab_count = 0);
+// Minimal load for an expert-only rank (hybrid EP world): loads only `d2t`
+// when the draft pack carries its own head so top-K merges produce target ids;
+// zero device bytes otherwise.
+size_t ergo_dspark_ep_only_weights_bytes(const DFlash2Config& cfg);
+DFlash2Weights load_ergo_dspark_ep_only(const DFlash2Config& cfg, const std::string& directory, cudaStream_t stream);
 
 }  // namespace dgpp

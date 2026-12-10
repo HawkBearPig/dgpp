@@ -417,15 +417,17 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
         prefill_sample_ = make_fabric_sample(
             bus_, rank_, world_, sample_prefix_scratch_,
             sample_gather_scratch_, vocab_, pick_timeout_ms_);
-        DGPP_CUDA_OK(cudaMalloc(reinterpret_cast<void**>(&d_specs_),
-                                sizeof(SampleSpec) * slots_));
-        DGPP_CUDA_OK(cudaMemset(d_specs_, 0, sizeof(SampleSpec) * slots_));
-        DGPP_CUDA_OK(cudaMalloc(reinterpret_cast<void**>(&d_draft_specs_),
-                                sizeof(SampleSpec) * slots_));
-        DGPP_CUDA_OK(cudaMemset(d_draft_specs_, 0, sizeof(SampleSpec) * slots_));
         DGPP_CUDA_OK(cudaMallocHost(reinterpret_cast<void**>(&h_specs_),
                                     sizeof(SampleSpec) * slots_));
         for (int i = 0; i < slots_; ++i) h_specs_[i] = SampleSpec{};
+        DGPP_CUDA_OK(cudaMalloc(reinterpret_cast<void**>(&d_specs_),
+                                sizeof(SampleSpec) * slots_));
+        DGPP_CUDA_OK(cudaMemcpy(d_specs_, h_specs_, sizeof(SampleSpec) * slots_,
+                                cudaMemcpyHostToDevice));
+        DGPP_CUDA_OK(cudaMalloc(reinterpret_cast<void**>(&d_draft_specs_),
+                                sizeof(SampleSpec) * slots_));
+        DGPP_CUDA_OK(cudaMemcpy(d_draft_specs_, h_specs_, sizeof(SampleSpec) * slots_,
+                                cudaMemcpyHostToDevice));
         // The argmax-only head flags (kernels/packq_head.hpp): a slot whose
         // verify (resp. draft) rows need only the argmax, written with the
         // specs; a family without a plane head ignores the setter.

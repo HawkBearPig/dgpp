@@ -2385,7 +2385,7 @@ struct CollectiveBus::Impl {
         // split; matching words with a wrong door hash is a sender
         // discrepancy; the fold matching the door means the gate has
         // already passed and the stall is elsewhere.
-        for (int i = 0; i < 3; ++i) {
+        for (int i = 0; i < static_cast<int>(kBusMaxPeers); ++i) {
           const uint32_t rec = ar_ctl->dbg_cl_cell[i];
           if (rec == 0) continue;
           const int lat_slots = opt.lat_slots;
@@ -2502,7 +2502,7 @@ struct CollectiveBus::Impl {
       // PLACEMENT-gate telemetry reset (the 2026-09-01 fix's proof).
       __atomic_store_n(&ar_ctl->dbg_gate_waits, 0, __ATOMIC_RELAXED);
       __atomic_store_n(&ar_ctl->dbg_gate_spins, 0, __ATOMIC_RELAXED);
-      for (int i = 0; i < 3; ++i) {
+      for (int i = 0; i < static_cast<int>(kBusMaxPeers); ++i) {
         ar_ctl->dbg_cl_cell[i] = 0;
         ar_ctl->dbg_cl_len[i] = 0;
         ar_ctl->dbg_cl_seq[i] = 0;
@@ -3711,8 +3711,9 @@ bool CollectiveBus::start(std::string* error) {
     DGPP_LOG_INFO("bus: a world of one — no lanes, every collective the identity");
     return true;
   }
-  if (opt.world_size < 2 || opt.world_size > 4) {
-    *error = "world_size must be 1..4 (1: a world of one, no fabric)";
+  if (opt.world_size < 2 || opt.world_size > static_cast<int>(kBusMaxPeers + 1)) {
+    *error = "world_size must be 1.." + std::to_string(kBusMaxPeers + 1) +
+             " (1: a world of one, no fabric)";
     return false;
   }
   if (opt.my_rank < 0 || opt.my_rank >= opt.world_size) {

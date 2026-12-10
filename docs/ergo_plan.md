@@ -909,3 +909,52 @@ their TP sharding. `engine.expert_parallel` is mutually exclusive with
     `kv_capacity` from `180,224` to `212,992` (+18.2%) at zero swap,
     with cold prefill at `3.616 / 13.470 / 54.211 s` (`chunk = 1024`,
     `bulk_pace_gbps = 45`) and C1 decode mean 38.64 tok/s.
+
+### Hybrid `4+1` `EP=5` (`world_size = 5`, `engine.expert_parallel: true`)
+
+Because Ergo has 8 key/value heads (divisible by 1, 2, 4, 8 — not 5),
+extending EP to five DGX Sparks splits the world into `tp_world = 4`
+KV/attention ranks (`0..3`) plus one expert-only rank (`4`,
+`ep_only = true`):
+
+* **Sharding & memory placement (`ergo_tp_world`, `ErgoLocalGeometry`):**
+  * Ranks `0..3` keep standard `TP=4` slices of attention (16 Q / 2 KV
+    heads), dense MLP, shared expert, embeddings, LM head, DSpark draft
+    and full/sliding KV caches, plus `51` whole routed experts each
+    (`204` total). Dropping 13 experts per KV rank frees ~20.5 GiB/rank
+    on `Ergo-EXL3-3.23bpw`, giving room for `>= 512K`–`1M` FP8 KV tokens
+    at zero swap.
+  * Rank `4` (`ep_only`) holds the remaining `52` whole routed experts
+    (`[51, 51, 51, 51, 52]`) plus replicated norms/gates/router/scales,
+    and **zero** KV cache planes, sliding-window rings, attention, dense
+    MLP, shared expert, embeddings, LM head (`vocab_count = 0`), or
+    DSpark layer weights (loading only `d2t` when the draft carries its
+    own head).
+* **Lockstep execution & collectives (`kBusMaxPeers = 4`):**
+  * All 5 ranks participate in every `CollectiveBus` fold (`kSend`,
+    `kWrite`, `kFlag`, CUDA graph nodes, and bulk RS/AG). Rank `4`
+    contributes zeros via the PDL-wired `ergo_zero_bf16` kernel on
+    non-MoE folds (embedding, attention, dense MLP, shared expert
+    partial, DSpark layers and tap projection), keeping 0 memcpy/memset
+    nodes in captured decode graphs and bitwise-identical residuals
+    across all 5 ranks.
+  * Rank `4` keeps `KvPool`'s `PagedBlockTable` with zero-byte KV planes
+    so `Scheduler` admission, prefix-cache eviction, attach-within, and
+    block accounting stay deterministic and identical across all 5 ranks
+    (`ErgoFamily::model_snapshot_bytes` aligns `prefix_slots` with rank 0
+    while `PrefixArena` allocates only 16-byte stamps on rank `4`).
+  * `DevicePicker`, `device_sample_local`, `bus_greedy_pick_rows`,
+    `bus_sampling_fold`, and `dflash2_topk_stage` accept `vocab_count = 0`
+    and round odd-world wire tables to even bf16 element counts.
+* **Topology-agnostic physical fabric (5-ring and 5-chain):**
+  * The binary is 100% topology-agnostic — physical link routing is
+    configured purely via `.env` (`DGPP_RANK_PEER_DEVICES`) and switchless
+    `tc flower` L2 forwarding rules.
+  * **Recommended production topology (closed 5-ring):** max 2 hops
+    between any pair, every node uses 2 × 200 GbE ports symmetrically
+    (400 Gb/s/node), and all 4 peers stay reachable over at most 1 relay.
+  * **Validation topology (open 5-chain):** supported with the same
+    binary for validation testing (max 4 hops end-to-end; interior relay
+    links carry up to 6 peer pairs, so expect higher bulk contention and
+    use lower `bulk_pace_gbps` when benchmarking a chain).
+  * Ready template: `deploy/cluster_ergo_exl3-3.23bpw_w5_ep.example.json`.

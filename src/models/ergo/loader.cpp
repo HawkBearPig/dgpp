@@ -114,7 +114,7 @@ struct GlobalsBuild {
 
   void build(const ErgoConfig& cfg, const ErgoLocalGeometry& geo, ErgoGlobalsResident& out) {
     const size_t H = static_cast<size_t>(cfg.hidden_size);
-    {
+    if (geo.embed_vocab_count > 0) {
       const ErgoExpectedTensor& e = expected("tok_embeddings.weight");
       const size_t bytes = static_cast<size_t>(geo.embed_vocab_count) * H * 4;
       float* dst = static_cast<float*>(bump.alloc(bytes));
@@ -135,6 +135,10 @@ struct GlobalsBuild {
       out.embed = dst;
       out.embed_vocab_begin = geo.embed_vocab_begin;
       out.embed_vocab_count = geo.embed_vocab_count;
+    } else {
+      out.embed = nullptr;
+      out.embed_vocab_begin = 0;
+      out.embed_vocab_count = 0;
     }
     {
       const ErgoExpectedTensor& e = expected("norm.weight");
@@ -143,7 +147,11 @@ struct GlobalsBuild {
       note_read(e, e.nbytes());
       out.final_norm = dst;
     }
-    out.lm_head = exl3_load_rows(*this, "output", geo.lm_vocab_begin, geo.lm_vocab_count);
+    if (geo.lm_vocab_count > 0) {
+      out.lm_head = exl3_load_rows(*this, "output", geo.lm_vocab_begin, geo.lm_vocab_count);
+    } else {
+      out.lm_head = Exl3Matrix{};
+    }
     out.lm_vocab_begin = geo.lm_vocab_begin;
     out.lm_vocab_count = geo.lm_vocab_count;
   }
@@ -210,12 +218,19 @@ struct ErgoLoaderFamily::Builder : WeightBuilder<ErgoExpectedTensor> {
 
   void build_attention(const std::string& p, int layer) {
     ErgoAttnResident& a = out.attn;
-    const int64_t D = cfg.head_dim, H = cfg.hidden_size;
     a.sliding = cfg.is_sliding_layer(layer);
     a.local_heads = geo.local_heads;
     a.head_begin = geo.head_begin;
     a.local_kv_heads = geo.local_kv_heads;
     a.kv_head_begin = geo.kv_head_begin;
+    if (geo.local_heads == 0) {
+      a.qkv = Exl3Matrix{};
+      a.o_proj = Exl3Matrix{};
+      a.q_norm = nullptr;
+      a.k_norm = nullptr;
+      return;
+    }
+    const int64_t D = cfg.head_dim, H = cfg.hidden_size;
     const int64_t q0 = static_cast<int64_t>(geo.head_begin) * D, qn = static_cast<int64_t>(geo.local_heads) * D;
     const int64_t kn = static_cast<int64_t>(geo.local_kv_heads) * D;
     const int64_t k0 = static_cast<int64_t>(cfg.num_attention_heads + geo.kv_head_begin) * D;
@@ -230,6 +245,11 @@ struct ErgoLoaderFamily::Builder : WeightBuilder<ErgoExpectedTensor> {
     ErgoDenseResident& d = out.dense;
     const int64_t I = geo.local_dense_inter, r = rank;
     d.local_inter = I;
+    if (I == 0) {
+      d.up = Exl3Matrix{};
+      d.down = Exl3Matrix{};
+      return;
+    }
     d.up = exl3_load_rows(*this, p + "up", r * I, I);
     d.down = exl3_load_cols(*this, p + "down", r * I, I);
   }
@@ -251,9 +271,14 @@ struct ErgoLoaderFamily::Builder : WeightBuilder<ErgoExpectedTensor> {
     m.expert_parallel = geo.expert_parallel;
     m.expert_begin = geo.expert_begin;
     m.expert_count = geo.expert_count;
-    m.shared_up = exl3_load_rows(*this, p + "shared_up_proj", r * S, S);
-    m.shared_down = geo.down_by_rows ? exl3_load_rows(*this, p + "shared_down_proj", r * O, O)
-                                     : exl3_load_cols(*this, p + "shared_down_proj", r * S, S);
+    if (S > 0) {
+      m.shared_up = exl3_load_rows(*this, p + "shared_up_proj", r * S, S);
+      m.shared_down = geo.down_by_rows ? exl3_load_rows(*this, p + "shared_down_proj", r * O, O)
+                                       : exl3_load_cols(*this, p + "shared_down_proj", r * S, S);
+    } else {
+      m.shared_up = Exl3Matrix{};
+      m.shared_down = Exl3Matrix{};
+    }
     m.up_bits = cfg.up_bits(layer);
     m.down_bits = cfg.down_bits(layer);
     m.shared_bits = cfg.dense_bits(layer);
@@ -308,37 +333,51 @@ ErgoLocalGeometry ErgoLocalGeometry::from_config(const ErgoConfig& cfg, int rank
   ErgoLocalGeometry g;
   g.world = world;
   g.rank = rank;
-  g.local_heads = cfg.num_attention_heads / world;
-  g.head_begin = g.local_heads * rank;
-  g.local_kv_heads = cfg.num_key_value_heads / world;
-  g.kv_head_begin = g.local_kv_heads * rank;
+  g.tp_world = ergo_tp_world(cfg, world, ep);
+  g.ep_only = ep && rank >= g.tp_world;
   g.expert_parallel = ep;
+  if (g.ep_only) {
+    g.local_heads = g.head_begin = 0;
+    g.local_kv_heads = g.kv_head_begin = 0;
+    g.local_shared_inter = 0;
+    g.local_dense_inter = 0;
+    g.lm_vocab_begin = g.lm_vocab_count = 0;
+    g.embed_vocab_begin = g.embed_vocab_count = 0;
+  } else {
+    g.local_heads = cfg.num_attention_heads / g.tp_world;
+    g.head_begin = g.local_heads * rank;
+    g.local_kv_heads = cfg.num_key_value_heads / g.tp_world;
+    g.kv_head_begin = g.local_kv_heads * rank;
+    g.local_shared_inter = cfg.shared_intermediate_size / g.tp_world;
+    g.local_dense_inter = cfg.first_dense_intermediate_size / g.tp_world;
+    if (head == ErgoHeadSharding::VocabSharded) {
+      std::tie(g.lm_vocab_begin, g.lm_vocab_count) = lm_head_slice(cfg, rank, g.tp_world);
+      std::tie(g.embed_vocab_begin, g.embed_vocab_count) = embed_slice(cfg, rank, g.tp_world);
+    } else {
+      g.lm_vocab_begin = g.embed_vocab_begin = 0;
+      g.lm_vocab_count = g.embed_vocab_count = cfg.vocab_size;
+    }
+  }
   if (ep) {
     const int base = cfg.num_experts / world;
     const int rem = cfg.num_experts % world;
-    g.expert_begin = rank * base + std::min(rank, rem);
-    g.expert_count = base + (rank < rem ? 1 : 0);
+    // Place remainder experts on the highest ranks so KV-carrying ranks
+    // 0..tp_world-1 stay uniform while ep_only ranks absorb any extra.
+    const int extra_from = world - rem;
+    g.expert_begin = rank * base + std::max(0, rank - extra_from);
+    g.expert_count = base + (rank >= extra_from ? 1 : 0);
     g.local_inter = cfg.moe_intermediate_size;
   } else {
     g.expert_begin = 0;
     g.expert_count = cfg.num_experts;
-    g.local_inter = cfg.moe_intermediate_size / world;
+    g.local_inter = cfg.moe_intermediate_size / g.tp_world;
   }
-  g.local_shared_inter = cfg.shared_intermediate_size / world;
-  g.local_dense_inter = cfg.first_dense_intermediate_size / world;
   g.down_by_rows = ErgoPlacement::down_by_rows() && world > 1;
   if (ep && g.down_by_rows)
     throw std::invalid_argument("ergo loader: expert_parallel and ergo_activation_gather cannot both be enabled");
-  g.local_out = g.down_by_rows ? cfg.hidden_size / world : cfg.hidden_size;
-  if (g.down_by_rows && (cfg.hidden_size % world != 0 || g.local_out % 128 != 0))
+  g.local_out = g.down_by_rows ? cfg.hidden_size / g.tp_world : cfg.hidden_size;
+  if (g.down_by_rows && (cfg.hidden_size % g.tp_world != 0 || g.local_out % 128 != 0))
     throw std::invalid_argument("ergo loader: the experts' output rows do not divide into whole 128-blocks a rank");
-  if (head == ErgoHeadSharding::VocabSharded) {
-    std::tie(g.lm_vocab_begin, g.lm_vocab_count) = lm_head_slice(cfg, rank, world);
-    std::tie(g.embed_vocab_begin, g.embed_vocab_count) = embed_slice(cfg, rank, world);
-  } else {
-    g.lm_vocab_begin = g.embed_vocab_begin = 0;
-    g.lm_vocab_count = g.embed_vocab_count = cfg.vocab_size;
-  }
   return g;
 }
 

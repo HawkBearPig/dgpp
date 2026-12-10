@@ -153,13 +153,15 @@ struct ErgoGlobalsResident {
 // and the views use, in one place.
 struct ErgoLocalGeometry {
   int world = 1, rank = 0;
+  int tp_world = 1;                // TP ranks carrying KV/attention/dense/shared/vocab
+  bool ep_only = false;            // rank >= tp_world: routed experts only
   int local_heads = 0, head_begin = 0;        // query heads
   int local_kv_heads = 0, kv_head_begin = 0;  // key/value heads
   int64_t local_inter = 0;         // moe_intermediate_size / W (TP) or moe_intermediate_size (EP)
-  int64_t local_shared_inter = 0;  // shared_intermediate_size / W
-  int64_t local_dense_inter = 0;   // first_dense_intermediate_size / W
+  int64_t local_shared_inter = 0;  // shared_intermediate_size / tp_world (0 on ep_only)
+  int64_t local_dense_inter = 0;   // first_dense_intermediate_size / tp_world (0 on ep_only)
   bool down_by_rows = false;       // the experts' down projections by output rows (ErgoPlacement, world > 1)
-  int64_t local_out = 0;           // their output rows here: hidden_size, or hidden_size / W
+  int64_t local_out = 0;           // their output rows here: hidden_size, or hidden_size / tp_world
   bool expert_parallel = false;    // routed experts sharded by expert ID (whole intermediate)
   int expert_begin = 0, expert_count = 0;
   int lm_vocab_begin = 0, lm_vocab_count = 0;

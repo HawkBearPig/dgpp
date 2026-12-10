@@ -1335,7 +1335,11 @@ struct ErgoFamily final : ServeFamily {
         fabric ? world_ : 1, slots, /*mtp=*/false, decode_rows, /*serving_logits=*/true, draft, kv_format, draft_fp8);
   }
   void destroy_model() override { model.reset(); }
-  size_t model_snapshot_bytes() const override { return model ? model->session_snapshot_bytes() : 0; }
+  size_t model_snapshot_bytes() const override {
+    if (!model) return 0;
+    return std::max(model->session_snapshot_bytes(),
+                    dgpp::ErgoModel::session_snapshot_bytes(cfg, model->tp_world(), false));
+  }
   std::unique_ptr<ServeGraphEngine> make_graph_engine(dgpp::net::CollectiveBus* bus, int rank,
                                                       int world_, uint16_t* pick_scratch,
                                                       int batch_min_live, uint16_t* prefix_scratch,

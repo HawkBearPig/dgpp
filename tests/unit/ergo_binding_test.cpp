@@ -90,17 +90,22 @@ DGPP_TEST(ergo_tp_geometry_at_the_deployment_worlds) {
   const dgpp::ErgoConfig cfg = pack_config();
   for (const int world : {1, 2, 4, 8})
     for (int r = 0; r < world; ++r) {
+      require(dgpp::ergo_tp_world(cfg, world, false) == world, "TP tp_world");
+      require(dgpp::ergo_tp_world(cfg, world, true) == world, "EP dividing tp_world");
       dgpp::ergo_tp_validate_geometry(cfg, r, world, false);
       dgpp::ergo_tp_validate_geometry(cfg, r, world, true);
     }
-  for (const int world : {3, 16}) {
+  // Hybrid 4+1 EP=5: refused in TP mode, accepted in EP mode with tp_world=4.
+  require(dgpp::ergo_tp_world(cfg, 5, true) == 4, "EP world=5 selects 4+1 (tp_world=4)");
+  for (int r = 0; r < 5; ++r) dgpp::ergo_tp_validate_geometry(cfg, r, 5, true);
+  for (const int world : {3, 5, 16}) {
     bool refused = false;
     try {
-      dgpp::ergo_tp_validate_geometry(cfg, 0, world);
+      dgpp::ergo_tp_validate_geometry(cfg, 0, world, false);
     } catch (const std::invalid_argument&) {
       refused = true;
     }
-    require(refused, "world " + std::to_string(world) + " is refused");
+    require(refused, "TP world " + std::to_string(world) + " is refused");
   }
   {
     dgpp::ErgoConfig uneven = cfg;

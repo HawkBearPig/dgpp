@@ -294,6 +294,8 @@ class ErgoModel : public SessionModel<ErgoModel> {
   ErgoLayerStream loader_;
   ErgoGlobalsResident globals_;
   ErgoGemmWorkspace gw_;
+  int tp_world_ = 1;
+  bool ep_only_ = false;
   int n_split_ = ErgoAttentionLayer::default_decode_splits();
   size_t snapshot_bytes_ = kSnapshotStamp;
 
