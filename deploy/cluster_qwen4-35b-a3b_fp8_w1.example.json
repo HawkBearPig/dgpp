@@ -17,8 +17,6 @@
     "l2_prefetch": false,
     "dense_weights": "fp8",
     "prefill_fp8_gemm": true,
-    "prefill_fp8_experts": true,
-    "prefill_bf16_partials": true,
     "prefill_attention": "fp8",
     "prefill_dense": "tile",
     "model_alias": "Qwen4-35B-A3B",
