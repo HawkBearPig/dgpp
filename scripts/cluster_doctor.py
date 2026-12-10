@@ -55,20 +55,39 @@ def cached_snapshot(model, root):
     return snapshot
 
 
+def checkpoint_text_asset(snapshot, name):
+    """Return where a checkpoint keeps the text asset `name`.
+
+    The top-level file wins. A release that ships its tokenizer.json and Jinja
+    template under tokenizer-compat/ (Qwen4) is read from there. With neither,
+    the top-level path comes back, so the caller's error names it. The server
+    resolves the same two places in the same order
+    (src/serve/checkpoint_asset.hpp).
+    """
+    snapshot = Path(snapshot)
+    top = snapshot / name
+    if top.exists():
+        return top
+    compat = snapshot / "tokenizer-compat" / name
+    return compat if compat.exists() else top
+
+
 def checkpoint_size(snapshot):
     """Validate required metadata and safetensors lengths without reading weights."""
     snapshot = Path(snapshot)
-    for name in ("config.json", "tokenizer.json"):
-        if not isinstance(json.loads((snapshot / name).read_text()), dict):
+    for name, path in (("config.json", snapshot / "config.json"),
+                       ("tokenizer.json", checkpoint_text_asset(snapshot, "tokenizer.json"))):
+        if not isinstance(json.loads(path.read_text()), dict):
             raise ValueError(f"{name} must contain a JSON object")
     # The prompt format: a Jinja template, or a DeepSeek release's own encoder
     # (V4.1's `encoding/encoding.py`, V4's `encoding/encoding_dsv4.py`; those
     # checkpoints ship no template).
     encoders = ("encoding.py", "encoding_dsv4.py")
-    if not (snapshot / "chat_template.jinja").is_file() and not any(
+    if not checkpoint_text_asset(snapshot, "chat_template.jinja").is_file() and not any(
         (snapshot / "encoding" / name).is_file() for name in encoders
     ):
-        raise ValueError(f"missing chat_template.jinja (or encoding/encoding.py, encoding/encoding_dsv4.py) in {snapshot}")
+        raise ValueError("missing chat_template.jinja (top level or tokenizer-compat/, or encoding/encoding.py, "
+                         f"encoding/encoding_dsv4.py) in {snapshot}")
     return shard_bytes(snapshot)
 
 

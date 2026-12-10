@@ -240,9 +240,10 @@ def run_campaign(a):
                  "--limit", "300", "--concurrency", str(slots), "--allow-code-execution", "--data", "data"], out / "eval.log", env,
                 timeout=4 * 3600)
         if "api" in phases:
-            from cluster_doctor import cache_root, cached_snapshot
+            from cluster_doctor import cache_root, cached_snapshot, checkpoint_text_asset
             from site_env import cache_environment
-            tokenizer = cached_snapshot(cfg["model"], cache_root(cache_environment())) / "tokenizer.json"
+            tokenizer = checkpoint_text_asset(cached_snapshot(cfg["model"], cache_root(cache_environment())),
+                                              "tokenizer.json")
             run(["python3", "scripts/serve_api_check.py", host, port, "--tokenizer", tokenizer],
                 out / "api.log", env, check=False)
         if "transcripts" in phases:
