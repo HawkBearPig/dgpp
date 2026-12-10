@@ -171,10 +171,7 @@ __global__ __launch_bounds__(kPrepThreads) void gdn_chunk_prep_kernel(
   // The serial critical path is 16 steps and 6 barriers instead of 63.
   for (int e = tid; e < C * C; e += kPrepThreads) s.t[e / C][e % C] = 0.f;
   __syncthreads();
-  // Diagonal-block inversion: each warp owns one diagonal block. Warps past
-  // C/16 spin on __syncwarp so they don't idle between barriers, keeping all
-  // warps resident and avoiding a partial-warp stall on the diagonal path.
-  if (warp < C / 16) {
+  if (warp < C / 16) {  // one warp per diagonal block (warps past C/16 idle here)
     const int b0 = warp * 16;
     const int c = lane & 15;
     if (lane < 16) s.t[b0 + c][b0 + c] = 1.f;
@@ -186,8 +183,6 @@ __global__ __launch_bounds__(kPrepThreads) void gdn_chunk_prep_kernel(
         s.t[b0 + i][b0 + c] = acc;
       }
     }
-  } else {
-    for (int i = 1; i < 16; ++i) __syncwarp();
   }
   __syncthreads();
   for (int d = 1; d < 4; ++d) {

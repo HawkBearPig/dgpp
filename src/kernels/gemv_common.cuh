@@ -18,7 +18,7 @@ constexpr int kThreads = kWarps * 32;
 constexpr int kMaxRows = 4;           // activation rows per pass (smem: rows * k * 2B)
 constexpr int kChunkBytes = 16;       // one uint4 per lane per step
 constexpr int kWarpSpan = 32 * kChunkBytes;  // 512 weight bytes per warp step
-constexpr int kBatch = 4;            // chunks in flight per lane
+constexpr int kBatch = 8;             // chunks in flight per lane
 
 // Shared-memory bytes the caller must provide for `rows` activation rows.
 __host__ __device__ constexpr size_t smem_bytes(int rows, int k) {

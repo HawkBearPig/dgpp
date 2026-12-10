@@ -54,7 +54,10 @@ void launch_moe_grouped_a8w4_f32(const uint8_t* codes, size_t code_stride, const
 // F32 scales that are powers of two on a 32 x 32 grid (scale_shift_rows and
 // scale_shift_cols 5, as the DeepSeek-V4.1 loader stores them), read as
 // their E8M0 exponents. A segment's tiles run rows outermost. Segment, view
-// and out conventions as above; k % 64 == 0.
+// and out conventions as above; k % 64 == 0. With a tile list
+// (launch_moe_tile_list at kMoeA8w4TileRows) the grid is the segments' real
+// tiles, as for the MXFP4 form, which is how a routed table of many experts
+// launches. Without one the grid is n_segs by the longest segment's tiles.
 void launch_moe_grouped_a8w8_bf16(const uint8_t* codes, size_t code_stride, const uint8_t* scales,
                                   size_t scale_stride, const int32_t* act_rows, const MoeSegment* segs, int n_segs,
                                   int max_rows, const MoeExpertView* views, int which, uint16_t* out,
@@ -67,20 +70,6 @@ void launch_moe_grouped_a8w8_f32(const uint8_t* codes, size_t code_stride, const
                                  int n, int k, cudaStream_t stream,
                                  const MoeTile* tiles = nullptr, const int32_t* tile_count = nullptr,
                                  int tile_cap = 0);
-
-// Geometry-sweep entry point (a8w8, uint16_t output, FP8 weights, m_group=1).
-// Geometry is passed at runtime and dispatched to the matching compile-time
-// kernel instantiation. Supported (BM,BN,BK,kStages,kPrefetch):
-// (64,128,64,3,4) default, (128,128,32,3,4), (32,128,128,3,4),
-// (64,128,64,4,4), (64,128,64,3,8), (128,128,32,4,4),
-// (32,128,128,4,4), (256,128,16,3,4). BM*BK == kThreads*16 (4096),
-// BN*2 == kThreads (256 -> BN=128).
-void launch_moe_grouped_a8w8_bf16_geo(int BM, int BN, int BK, int kStages, int kPrefetchStages,
-                                      const uint8_t* codes, size_t code_stride, const uint8_t* scales,
-                                      size_t scale_stride, const int32_t* act_rows, const MoeSegment* segs,
-                                      int n_segs, int max_rows, const MoeExpertView* views, int which, uint16_t* out,
-                                      size_t out_stride, int n, int k, cudaStream_t stream, const MoeTile* tiles,
-                                      const int32_t* tile_count, int tile_cap);
 
 // The dense form of the FP8-weight product, the release's fp8_gemm on a
 // projection: out[m, n] = act[m, k] . W[n, k]^T, W an E4M3 payload [n, k]

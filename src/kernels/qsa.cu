@@ -177,11 +177,6 @@ __device__ inline void compress_finish(float* xs, const uint16_t* __restrict__ w
   if (threadIdx.x < dim) out[threadIdx.x] = o;
 }
 
-// Compress + write: one block per kCompressPoolsPerBlock pools. Each thread
-// averages kpool/kCompressPoolsPerBlock keys per dim; uses 256 threads so
-// each SM can host multiple blocks and the reduction dims amortize better.
-constexpr int kCompressPoolsPerBlock = 4;
-
 __global__ void index_compress_write_kernel(const uint16_t* __restrict__ raw_k, int64_t k_stride,
                                             const uint16_t* __restrict__ w_k,
                                             const float* __restrict__ inv_freq,
@@ -192,58 +187,39 @@ __global__ void index_compress_write_kernel(const uint16_t* __restrict__ raw_k, 
   dgpp_pdl_wait();
   extern __shared__ float xs[];
   __shared__ float scratch[33];
-  const int64_t block_start = static_cast<int64_t>(blockIdx.x) * kCompressPoolsPerBlock;
-  if (block_start >= n_pools) return;
-  const int64_t block_end = min(static_cast<int64_t>(block_start + kCompressPoolsPerBlock),
-                                static_cast<int64_t>(n_pools));
+  const int i = blockIdx.x;
+  if (i >= n_pools) return;
+  const int64_t pool = first_pool + i;
+  const int32_t blk = block_table[pool / pools_per_block];
+  const int64_t slot = static_cast<int64_t>(blk) * pools_per_block + pool % pools_per_block;
   const int d = threadIdx.x;
-  for (int64_t i = block_start; i < block_end; ++i) {
-    if (d < dim) {
-      float acc = 0.f;
-      for (int s = 0; s < kpool; ++s)
-        acc += bf16_bits_to_float(raw_k[(static_cast<int64_t>(i) * kpool + s) * k_stride + d]);
-      xs[static_cast<size_t>((i - block_start) * dim) + d] =
-          round_bf16(acc / static_cast<float>(kpool));
-    }
+  if (d < dim) {
+    float acc = 0.f;
+    for (int s = 0; s < kpool; ++s)
+      acc += bf16_bits_to_float(raw_k[(static_cast<int64_t>(i) * kpool + s) * k_stride + d]);
+    xs[d] = round_bf16(acc / static_cast<float>(kpool));
   }
   __syncthreads();
-  // compress_finish expects xs laid out as [dim] per pool; our layout is
-  // [kCompressPoolsPerBlock][dim], so call per pool.
-  for (int64_t i = block_start; i < block_end; ++i) {
-    const int64_t pool = first_pool + i;
-    const int32_t blk = block_table[pool / pools_per_block];
-    const int64_t slot = static_cast<int64_t>(blk) * pools_per_block + pool % pools_per_block;
-    if (d < dim) compress_finish(xs + static_cast<size_t>((i - block_start) * dim), w_k, inv_freq,
-                                 pool * kpool, dim, rotary_dim, eps, mscale, scratch,
-                                 index_cache + slot * dim);
-  }
+  compress_finish(xs, w_k, inv_freq, pool * kpool, dim, rotary_dim, eps, mscale, scratch,
+                  index_cache + slot * dim);
 }
-
-// Tail seed: one block per kpool tokens (each block writes the last token's
-// dims into the ring). Each block processes kTailTokensPerBlock tokens; only
-// the final token of each kpool window is retained.
-constexpr int kTailTokensPerBlock = 4;
 
 __global__ void index_tail_seed_kernel(const uint16_t* __restrict__ raw_k, int64_t k_stride,
                                        const int32_t* __restrict__ req_ids,
                                        const int64_t* __restrict__ pos, int64_t tokens,
                                        uint16_t* __restrict__ ring, int kpool, int dim) {
   dgpp_pdl_wait();
-  const int64_t block_start = static_cast<int64_t>(blockIdx.x) * kTailTokensPerBlock;
-  if (block_start >= tokens) return;
-  const int64_t block_end = min(block_start + kTailTokensPerBlock, tokens);
-  const int32_t* req = req_ids;
-  const int64_t* p = pos;
-  for (int64_t i = block_start; i < block_end; ++i) {
-    if (p[i] < 0) continue;
-    const int64_t ahead_idx = min(i + kpool, tokens - 1);
-    const bool ahead_same = (i + kpool < tokens) && req[ahead_idx] == req[i] && p[ahead_idx] >= 0;
-    if (ahead_same) continue;
-    const int slot = static_cast<int>(p[i] % kpool);
-    const int tid = threadIdx.x;
-    if (tid < dim) ring[(static_cast<int64_t>(req[i]) * kpool + slot) * dim + tid] =
-        raw_k[i * k_stride + tid];
-  }
+  const int64_t i = blockIdx.x;
+  if (i >= tokens) return;
+  const int32_t req = req_ids[i];
+  const int64_t p = pos[i];
+  if (p < 0) return;
+  const int64_t ahead_idx = min(i + kpool, tokens - 1);
+  const bool ahead_same = (i + kpool < tokens) && req_ids[ahead_idx] == req && pos[ahead_idx] >= 0;
+  if (ahead_same) return;
+  const int slot = static_cast<int>(p % kpool);
+  const int d = threadIdx.x;
+  if (d < dim) ring[(static_cast<int64_t>(req) * kpool + slot) * dim + d] = raw_k[i * k_stride + d];
 }
 
 __global__ void index_decode_update_kernel(
@@ -917,12 +893,7 @@ void qsa_index_compress_write(const uint16_t* raw_k, int64_t k_stride, const uin
     throw std::invalid_argument("qsa_index_compress: null pointer");
   if (dim <= 0 || dim > 1024) throw std::invalid_argument("qsa_index_compress: bad dim");
   const int threads = block_threads_for(dim);
-  // Each block now processes kCompressPoolsPerBlock pools; smem holds
-  // kCompressPoolsPerBlock pools of dim floats each.
-  index_compress_write_kernel<<<(static_cast<unsigned>(n_pools) + kCompressPoolsPerBlock - 1) / kCompressPoolsPerBlock,
-                                threads,
-                                kCompressPoolsPerBlock * dim * sizeof(float),
-                                stream>>>(
+  index_compress_write_kernel<<<static_cast<unsigned>(n_pools), threads, dim * sizeof(float), stream>>>(
       raw_k, k_stride, w_k, inv_freq, block_table, pools_per_block, first_pool, n_pools,
       index_cache, kpool, dim, rotary_dim, eps, mscale);
   DGPP_CUDA_OK(cudaGetLastError());
@@ -933,8 +904,7 @@ void qsa_index_tail_seed(const uint16_t* raw_k, int64_t k_stride, const int32_t*
                          cudaStream_t stream) {
   if (tokens <= 0) return;
   if (!raw_k || !req_ids || !pos || !ring) throw std::invalid_argument("qsa_index_tail_seed: null pointer");
-  index_tail_seed_kernel<<<(static_cast<unsigned>(tokens) + kTailTokensPerBlock - 1) / kTailTokensPerBlock,
-                           block_threads_for(dim), 0, stream>>>(
+  index_tail_seed_kernel<<<static_cast<unsigned>(tokens), block_threads_for(dim), 0, stream>>>(
       raw_k, k_stride, req_ids, pos, tokens, ring, kpool, dim);
   DGPP_CUDA_OK(cudaGetLastError());
 }
@@ -985,15 +955,8 @@ void qsa_index_score(const uint16_t* q, int64_t q_row_stride, const int32_t* req
   // causal bounds and output addresses stay identical. Short contexts and
   // decode retain their original traversal. The pool-id bound above caps
   // stripes at 8192, within CUDA's grid.y limit in either orientation.
-  // Enable stripe-first traversal once there are at least 2 stripes and
-  // enough rows to amortize grid launch. A stripe is 256 pools x 256 B =
-  // 64 KB, which fits in GB10's 24 MiB L2, so keys loaded for one stripe
-  // are reused across all rows processing that stripe. The previous
-  // threshold (98304 pools ~ 393K tokens at kpool=4) never fired at
-  // realistic 8K-32K contexts.
-  constexpr int64_t kMinStripesForStripeFirst = 2;
-  constexpr int kMinRowsForStripeFirst = 32;
-  const bool stripe_first = rows >= kMinRowsForStripeFirst && stripes >= kMinStripesForStripeFirst;
+  constexpr int64_t cache_pools = (24 << 20) / (128 * sizeof(uint16_t));
+  const bool stripe_first = rows >= 128 && pools >= cache_pools;
   const dim3 grid(static_cast<unsigned>(stripe_first ? rows : stripes),
                   static_cast<unsigned>(stripe_first ? stripes : rows));
   index_score_kernel<<<grid, kScoreThreads, 0, stream>>>(

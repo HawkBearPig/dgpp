@@ -209,39 +209,38 @@ __global__ void __launch_bounds__(kGrGemvThreads)
                         const float* __restrict__ down_s,
                         uint16_t* __restrict__ t, int lowrank,
                         const uint16_t* __restrict__ w_inject, float* __restrict__ gates,
-                        float inv_hc, int total_rows) {
+                        float inv_hc) {
   dgpp_pdl_wait();
   extern __shared__ __align__(16) uint16_t smem_u16[];
   const int W = hc * hidden;
   uint16_t* sx = smem_u16;  // [kRows, W] the normalized rows
   float* staged = reinterpret_cast<float*>(smem_u16 + static_cast<size_t>(kRows) * W);
   __shared__ float warp_sums[32];
-  const int row_start = static_cast<int>(blockIdx.y) * kRows;
-  if (row_start >= total_rows) return;
-  const int rows_in_block = min(kRows, total_rows - row_start);
-  const uint16_t* rr = r + static_cast<size_t>(row_start) * r_stride;
-  uint16_t* sx_r = sx;
-  uint16_t* rn_r = rn ? rn + static_cast<size_t>(row_start) * W : nullptr;
 #pragma unroll 1
-  for (int row = 0; row < rows_in_block; ++row) {
+  for (int row = 0; row < kRows; ++row) {
     for (int g = 0; g < hc; ++g) {
-      const uint16_t* xr = rr + static_cast<size_t>(row) * r_stride + static_cast<size_t>(g) * hidden;
+      const uint16_t* xr = r + static_cast<size_t>(row) * r_stride + static_cast<size_t>(g) * hidden;
       const NormW* wr = norm_w + static_cast<size_t>(g) * hidden;
       const float total = qwen_norm::block_sum_squares(xr, hidden, staged, warp_sums);
       const float rstd = rsqrtf(total / static_cast<float>(hidden) + eps);
-      uint16_t* sx_g = sx_r + static_cast<size_t>(row) * W + static_cast<size_t>(g) * hidden;
-      uint16_t* rn_g = rn_r ? rn_r + static_cast<size_t>(row) * W + static_cast<size_t>(g) * hidden : nullptr;
-      const bool write_rn = rn_g && blockIdx.x == 0 && blockIdx.y == 0;
+      uint16_t* sx_g = sx + static_cast<size_t>(row) * W + static_cast<size_t>(g) * hidden;
+      uint16_t* rn_g = rn ? rn + static_cast<size_t>(row) * W + static_cast<size_t>(g) * hidden : nullptr;
       for (int i = threadIdx.x; i < hidden; i += blockDim.x) {
         const float w1 = 1.0f + qwen_norm::norm_weight(wr[i]);
         const uint16_t v = float_to_bf16_bits(staged[i] * rstd * w1);
         sx_g[i] = v;
-        if (write_rn) rn_g[i] = v;
+        if (rn_g && blockIdx.x == 0) rn_g[i] = v;
       }
       __syncthreads();  // staged / warp_sums reused by the next group
     }
   }
   const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+  // The combine's inject dots ride the mix: a gate reads only
+  // the normalized row, which every block has just staged, so the hc inject
+  // rows become the row space's last rows — the same warp-per-row chain
+  // (bf16_gemv::row_dots) as the down matrix's, over the staged Rn — and
+  // what was a 21 us one-block kernel on the chain between the boundary
+  // collective and the apply leaves the step.
   const int n_row = static_cast<int>(blockIdx.x) * gemv::kWarps + warp;
   const int rows_total = lowrank + (gates != nullptr ? hc : 0);
   if (n_row >= rows_total) return;
@@ -250,8 +249,8 @@ __global__ void __launch_bounds__(kGrGemvThreads)
     const int i = n_row - lowrank;
     const uint16_t* wi = w_inject + static_cast<size_t>(i) * W;
 #pragma unroll 1
-    for (int row = 0; row < rows_in_block; ++row) {
-      const float acc = inject_dot_strided(sx_r + static_cast<size_t>(row) * W, wi, W, lane);
+    for (int row = 0; row < kRows; ++row) {
+      const float acc = inject_dot_strided(sx + static_cast<size_t>(row) * W, wi, W, lane);
       if (lane == 0) {
         const float dot = round_bf16(acc);  // the linear's bf16 output
         gates[static_cast<size_t>(row) * hc + i] =
@@ -261,10 +260,10 @@ __global__ void __launch_bounds__(kGrGemvThreads)
     return;
   }
   float acc[kRows];
-  weight_row_dots<kRows, kFp8>(down_w, down_s, n_row, W, sx_r, lane, acc);
+  weight_row_dots<kRows, kFp8>(down_w, down_s, n_row, W, sx, lane, acc);
   if (lane != 0) return;
 #pragma unroll
-  for (int row = 0; row < rows_in_block; ++row)
+  for (int row = 0; row < kRows; ++row)
     t[static_cast<size_t>(row) * lowrank + n_row] = float_to_bf16_bits(acc[row]);
 }
 
@@ -668,8 +667,7 @@ template <int kRows, bool kFp8, typename NormW>
 void launch_norm_down_rows(const uint16_t* r, size_t r_stride, const NormW* norm_w, int hc,
                            int hidden, float eps, uint16_t* rn, const void* down_w,
                            const float* down_s, uint16_t* t, int lowrank,
-                           const uint16_t* w_inject, float* gates, cudaStream_t stream,
-                           int total_rows) {
+                           const uint16_t* w_inject, float* gates, cudaStream_t stream) {
   const int W = hc * hidden;
   const size_t smem = gemv::smem_bytes(kRows, W) + static_cast<size_t>(hidden) * sizeof(float);
   // Beyond the 48 KB default (four 20 KB rows plus a group of floats at
@@ -683,16 +681,11 @@ void launch_norm_down_rows(const uint16_t* r, size_t r_stride, const NormW* norm
   }
   const bool inject = w_inject != nullptr && gates != nullptr;
   const int rows_total = lowrank + (inject ? hc : 0);
-  // 2D grid: grid.x over weight row groups, grid.y over row chunks of kRows.
-  // Each block processes kRows rows across all weight row groups. For
-  // prefill-scale row counts this is one kernel launch instead of
-  // rows/kMaxRows launches.
-  const dim3 grid(static_cast<unsigned>((rows_total + gemv::kWarps - 1) / gemv::kWarps),
-                  static_cast<unsigned>((total_rows + kRows - 1) / kRows));
+  const dim3 grid(static_cast<unsigned>((rows_total + gemv::kWarps - 1) / gemv::kWarps));
   gr_norm_down_kernel<kRows, kFp8, NormW><<<grid, kGrGemvThreads, smem, stream>>>(
       r, r_stride, norm_w, hc, hidden, eps, rn, down_w, down_s, t, lowrank,
       inject ? w_inject : nullptr, inject ? gates : nullptr,
-      1.0f / static_cast<float>(hc), total_rows);
+      1.0f / static_cast<float>(hc));
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
@@ -714,17 +707,20 @@ void norm_down_rows_t(const void* r, size_t r_stride, const NormW* nw, int hc, i
                       int64_t rows, cudaStream_t stream, const void* w_inject, float* gates) {
   const int W = hc * hidden;
   cudaGetLastError();
-  // Single launch with 2D grid: grid.x over weight row groups, grid.y over
-  // row chunks of gemv::kMaxRows. The kernel handles partial row chunks via
-  // total_rows.
-  const dim3 grid(static_cast<unsigned>((lowrank + (w_inject && gates ? hc : 0) + gemv::kWarps - 1) / gemv::kWarps),
-                  static_cast<unsigned>((rows + gemv::kMaxRows - 1) / gemv::kMaxRows));
-  launch_norm_down_rows<gemv::kMaxRows, kFp8, NormW>(static_cast<const uint16_t*>(r), r_stride, nw, hc, hidden, eps,
-                                                     static_cast<uint16_t*>(rn), down_w, down_s,
-                                                     static_cast<uint16_t*>(t), lowrank,
-                                                     static_cast<const uint16_t*>(w_inject), gates, stream,
-                                                     static_cast<int>(rows));
-  DGPP_CUDA_OK(cudaGetLastError());
+  for (int64_t row0 = 0; row0 < rows; row0 += gemv::kMaxRows) {
+    const int n = static_cast<int>(rows - row0 < gemv::kMaxRows ? rows - row0 : gemv::kMaxRows);
+    const uint16_t* rr = static_cast<const uint16_t*>(r) + static_cast<size_t>(row0) * r_stride;
+    uint16_t* rnr = rn ? static_cast<uint16_t*>(rn) + static_cast<size_t>(row0) * W : nullptr;
+    uint16_t* tr = static_cast<uint16_t*>(t) + static_cast<size_t>(row0) * lowrank;
+    const uint16_t* wi = static_cast<const uint16_t*>(w_inject);
+    float* gr = gates ? gates + static_cast<size_t>(row0) * hc : nullptr;
+    switch (n) {
+      case 1: launch_norm_down_rows<1, kFp8, NormW>(rr, r_stride, nw, hc, hidden, eps, rnr, down_w, down_s, tr, lowrank, wi, gr, stream); break;
+      case 2: launch_norm_down_rows<2, kFp8, NormW>(rr, r_stride, nw, hc, hidden, eps, rnr, down_w, down_s, tr, lowrank, wi, gr, stream); break;
+      case 3: launch_norm_down_rows<3, kFp8, NormW>(rr, r_stride, nw, hc, hidden, eps, rnr, down_w, down_s, tr, lowrank, wi, gr, stream); break;
+      default: launch_norm_down_rows<4, kFp8, NormW>(rr, r_stride, nw, hc, hidden, eps, rnr, down_w, down_s, tr, lowrank, wi, gr, stream); break;
+    }
+  }
 }
 // The norm weight's dtype picked at the launch (BF16, or the QAD export's F32).
 template <bool kFp8>
@@ -857,7 +853,7 @@ void qwen_gr_norm_down_fp8(const void* r, size_t r_stride, const void* norm_w, i
                            float* gates, bool norm_f32) {
   if (rows <= 0) return;
   if (!r || !norm_w || !down_p || !down_s || !t) throw std::invalid_argument("qwen gr norm_down fp8: null pointer");
-  if (!qwen_gr_fused_mix_accepts(hc, hidden, lowrank) || r_stride < static_cast<size_t>(hc) * hidden ||
+  if (rows > 8 || !qwen_gr_fused_mix_accepts(hc, hidden, lowrank) || r_stride < static_cast<size_t>(hc) * hidden ||
       !gemv::aligned16(r) || !gemv::aligned16(down_p) || (r_stride * 2) % 16 != 0 || (hc * hidden) % 16 != 0)
     throw std::invalid_argument("qwen gr norm_down fp8: shape outside the fused contract");
   norm_down_rows<true>(r, r_stride, norm_w, hc, hidden, eps, rn, down_p, down_s, t, lowrank, rows, stream,
@@ -1027,7 +1023,7 @@ void qwen_gr_act_up_mix_bf16(const void* t, int lowrank, int hc, const void* up_
                              int hidden, int64_t rows, cudaStream_t stream) {
   if (rows <= 0) return;
   if (!t || !up_w || !rn || !x) throw std::invalid_argument("qwen gr act_up_mix: null pointer");
-  if ((hc != 2 && hc != 4 && hc != 8) || !qwen_gr_fused_mix_accepts(hc, hidden, lowrank) ||
+  if (rows > 8 || (hc != 2 && hc != 4 && hc != 8) || !qwen_gr_fused_mix_accepts(hc, hidden, lowrank) ||
       !gemv::aligned16(t) || !gemv::aligned16(up_w))
     throw std::invalid_argument("qwen gr act_up_mix: shape outside the fused contract");
   act_up_mix_rows<false>(t, lowrank, hc, up_w, nullptr, rn, x, hidden, rows, stream);
@@ -1037,7 +1033,7 @@ void qwen_gr_act_up_mix_fp8(const void* t, int lowrank, int hc, const uint8_t* u
                             const void* rn, void* x, int hidden, int64_t rows, cudaStream_t stream) {
   if (rows <= 0) return;
   if (!t || !up_p || !up_s || !rn || !x) throw std::invalid_argument("qwen gr act_up_mix fp8: null pointer");
-  if ((hc != 2 && hc != 4 && hc != 8) || !qwen_gr_fused_mix_accepts(hc, hidden, lowrank) ||
+  if (rows > 8 || (hc != 2 && hc != 4 && hc != 8) || !qwen_gr_fused_mix_accepts(hc, hidden, lowrank) ||
       !gemv::aligned16(t) || !gemv::aligned16(up_p) || lowrank % 16 != 0)
     throw std::invalid_argument("qwen gr act_up_mix fp8: shape outside the fused contract");
   act_up_mix_rows<true>(t, lowrank, hc, up_p, up_s, rn, x, hidden, rows, stream);
