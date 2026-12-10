@@ -484,8 +484,9 @@ device for a peer (`DGPP_ROCE_PEER_DEVICES`), and that peer's queue pairs
 are created there instead of on the lane's device. Every rank recognises
 such a world in the rendezvous table, where a rank's endpoints carry more
 than one GID, and paces its bulk queue pairs for one PCIe function and the
-most peers any device carries: 28.3 Gb/s on a chain of four Sparks, 42.5 on
-a ring.
+busiest cut: 28.3 Gb/s on a chain of four Sparks, 14.2 on a chain of five
+(where the center card forwards the six-QP bisection cut), and 42.5 on a
+ring of four or five.
 
 Receive protocol for slot `S`:
 

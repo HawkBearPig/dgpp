@@ -26,7 +26,6 @@
     "admission_window": 256,
     "sampling_candidates": 128,
     "stats_interval_s": 10,
-    "bulk_pace_gbps": 45,
     "prefill_chunk_tokens": 2048,
     "prefill_idle_budget_tokens": 2048,
     "first_token_target_ms": 5000
