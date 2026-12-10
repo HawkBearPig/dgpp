@@ -223,7 +223,7 @@ def roce_inventory(root=Path("/sys/class/infiniband")):
     rows = []
     for device in sorted(root.glob("*")):
         for port in sorted((device / "ports").glob("*")):
-            gids = []
+            found = []
             for index, value in roce_gids(port):
                 try:
                     address = ipaddress.IPv6Address(value)
@@ -235,14 +235,18 @@ def roce_inventory(root=Path("/sys/class/infiniband")):
                     interface = (port / "gid_attrs/ndevs" / index).read_text().strip()
                 except OSError:
                     interface = ""
+                found.append((int(index), str(address.ipv4_mapped or address), interface))
+            gids = []
+            for index, own, interface in found:
                 network = addresses.get(interface, {})
-                own = str(address.ipv4_mapped or address)
-                gids.append({"index": int(index), "address": own,
+                # A route that names a source belongs to that address's GID alone. A source that
+                # no GID of the interface carries picks none of them, and counts like no source.
+                carried = {address for _, address, ndev in found if ndev == interface}
+                gids.append({"index": index, "address": own,
                              "interface": interface, "mtu": network.get("mtu"),
                              "ips": [f"{a['local']}/{a['prefixlen']}" for a in network.get("addr_info", [])],
-                             # A route that names a source belongs to that address's GID alone.
                              "host_routes": sorted(peer for peer, source in routes.get(interface, {}).items()
-                                                   if source in ("", own))})
+                                                   if source == own or source not in carried)})
             rows.append({"device": device.name, "port": port.name,
                          "active": active_roce_port(port), "gids": gids,
                          "usable": port.name == "1" and active_roce_port(port) and bool(gids)})
