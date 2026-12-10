@@ -51,6 +51,12 @@ project procedures and design guidance live in `docs/`.
   the 3.08 bpw template has 1.3 GiB available while it serves, where it
   had 0.4. The engine logs any graph it records after the warm-up and
   counts them when it stops.
+- **A first boot gets the time it takes to build weight images.** `up`
+  waited 600 s for rank 0 to serve and then stopped every rank. A first
+  boot builds each rank's weight image from the checkpoint, and on one set
+  of four Sparks that took 19.5 minutes. The launcher now waits up to an
+  hour when rank 0's log shows an image with layers missing, and says so.
+  `up --ready-timeout SECONDS` sets the wait.
 
 ## v0.3.6 — 2026-12-09
 

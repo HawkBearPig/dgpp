@@ -36,6 +36,7 @@ import shlex
 import hashlib
 import json
 import os
+import re
 import signal
 import shutil
 import subprocess
@@ -50,6 +51,8 @@ import cluster_process
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SSH_OPTS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=5"]
+# A loader's line about its weight image: "... resident image PATH — 12/64 layers present, ...".
+WEIGHT_IMAGE = re.compile(r"resident image .+? (\d+)/(\d+) layers present")
 
 
 def say(msg=""):
@@ -107,6 +110,7 @@ class Cluster:
             raise ValueError("set model, topology, and HTTP options in the deployment or .env, not --knobs")
         self.replace = getattr(args, "replace", False)
         self.skip_preflight = getattr(args, "skip_preflight", False)
+        self.ready_timeout = getattr(args, "ready_timeout", None)
         # The profiling hook (2026-09-09, the Qwen decode session): rank 0's
         # command line prefixed with CMD (word-split) — e.g. `nsys profile
         # --trace=cuda -o /tmp/r0` — while the peers run bare. The head pid
@@ -189,7 +193,9 @@ class Cluster:
         record = cluster_process.running(self.state_path)
         return record["pid"] if record else None
 
-    def wait_log(self, path, needle, timeout_s, label, proc):
+    def wait_log(self, path, needle, timeout_s, label, proc, build_timeout_s=None):
+        """Wait for `needle` in rank 0's log. With `build_timeout_s`, a rank
+        that says it is building its weight image gets that long instead."""
         started = time.monotonic()
         deadline = started + timeout_s
         next_progress = started + 10
@@ -213,6 +219,15 @@ class Cluster:
             if needle in contents:
                 say(f"{label}: ok ({elapsed}s)")
                 return True
+            if build_timeout_s and build_timeout_s > timeout_s:
+                # The loaders say how much of the image they found. The layers
+                # that are missing are built from the checkpoint before the
+                # rank serves, and the log is silent until that is done.
+                building = [found for found in WEIGHT_IMAGE.findall(contents) if int(found[0]) < int(found[1])]
+                if building:
+                    timeout_s, deadline = build_timeout_s, started + build_timeout_s
+                    say(f"rank 0 is building its weight image ({building[0][0]} of {building[0][1]} layers present): "
+                        f"waiting up to {timeout_s}s for {label}")
             if now >= deadline:
                 say(f"TIMEOUT waiting for {label} ({timeout_s}s); rank 0 log: {path}")
                 self.tail(path, 10, width=None)
@@ -460,8 +475,15 @@ class Cluster:
                 if not self.remote_control("status", rank, host):
                     say(f"WARN: peer rank {rank} not observed on {host}")
         verify_weights = self.cfg.get("engine", {}).get("runtime_adapter_verify_weights", False)
-        ready_timeout = 1200 if verify_weights else 600
-        if not self.wait_log(r0, f"listening on :{self.http}", ready_timeout, "rank 0 serving", proc):
+        ready_timeout = self.ready_timeout or (1200 if verify_weights else 600)
+        # A first boot builds every rank's weight image from the checkpoint,
+        # which takes as long as the checkpoint is large: 20 minutes has been
+        # seen. Rank 0 says so in its log, and such a boot gets an hour unless
+        # --ready-timeout set the wait.
+        if not self.wait_log(r0, f"listening on :{self.http}", ready_timeout, "rank 0 serving", proc,
+                             build_timeout_s=None if self.ready_timeout else 3600):
+            if proc.poll() is None:
+                say("rank 0 was still starting; up --ready-timeout SECONDS waits longer")
             raise RuntimeError("rank 0 did not become ready")
         bind = self.cfg["http"]["bind_host"]
         client_host = self.nodes[0] if bind == "0.0.0.0" else bind
@@ -691,6 +713,9 @@ def main():
     ap.add_argument("--all", action="store_true",
                     help="down/status: scan every deployment under DGPP_LOG_DIR/deployments; status also includes stopped deployments")
     ap.add_argument("--skip-preflight", action="store_true", help="skip environment checks, not process ownership checks")
+    ap.add_argument("--ready-timeout", type=int, default=None, metavar="SECONDS",
+                    help="up: how long to wait for rank 0 to serve (default: 600, 1200 with weight verification, "
+                         "3600 while rank 0 builds its weight image)")
     ap.add_argument("--local-only", action="store_true", help="doctor: inspect this node without SSH")
     ap.add_argument("--rank", type=int, default=0, help="signal: rank in this deployment")
     ap.add_argument("--signal", choices=("INT", "TERM", "KILL"), default="INT")
