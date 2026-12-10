@@ -3,6 +3,38 @@
 The history by milestone. `PLAN.md` has the milestones' exit gates;
 project procedures and design guidance live in `docs/`.
 
+## Unreleased
+
+- **A tool call no longer pays for another tool's constrained argument.**
+  A `pattern`, a `format`, a `multipleOf` or a container-valued `enum`
+  anywhere in a request's schemas sent every position of every tool call
+  through a walk of the whole vocabulary, 100 to 130 ms a mask on Ergo's
+  262,144 ids. An agent whose tool list held one such argument wrote all
+  of its calls at a fraction of the usual rate. The mask now walks the
+  vocabulary only while the text is inside such a string or enum, and
+  reads the per-vocabulary tables everywhere else. A request decoding
+  alone at a reduced draft depth also computes only the mask rows that
+  pass verifies. On the 3.08 bpw Ergo template a request that writes a
+  file through a `write` tool, listed beside two tools with a pattern,
+  formats and `multipleOf`, decodes at 46.7 tokens/s against 11.5 (87 ms
+  a pass against 353) and writes the same text. A tool list without these
+  keywords decodes as before. A mask inside a constrained string still
+  walks the vocabulary and takes 2 to 40 ms there.
+- **The JSON mask agrees with the exhaustive mask in five more places.**
+  None of them needs the keywords above, and the first shows up in
+  ordinary tool calls. At a key of an object that declares properties and
+  leaves `additionalProperties` open (the items of a todo list, say), the
+  mask kept the answer of an earlier key byte and allowed tokens that end
+  the key and open a value of the wrong type. Where an `anyOf` puts a string
+  `enum` beside a free string, a token that ends the string was judged
+  without the bytes before its quote. An integer alternative listed before
+  a bounded number let a fraction through. After a finished numeric `enum`
+  value the mask refused a token that carries the comma together with the
+  next quote or value. After the finished document it allowed a whitespace
+  token longer than the 16 bytes the lexer accepts. Random schemas walked
+  on the Ergo, Qwen3.8-Flash-Next and GLM-5.3-Flash vocabularies agree
+  with the exhaustive mask at all 238,013 positions.
+
 ## v0.4.0 — 2026-12-10
 
 - **Sparks cabled to each other, without a switch.** Four DGX Sparks joined
