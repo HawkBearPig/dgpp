@@ -364,4 +364,14 @@ DGPP_TEST(ergo_engines_loopback_uneven_world_3_graph_matches_eager) {
   engines_world_graph_matches_eager(3, kPort + 1, "ergo_engine_fixture");
 }
 
+// The activation exchange at the uneven world: the gathers' units of one
+// size over unequal pieces, recorded as folds.
+DGPP_TEST(ergo_engines_loopback_uneven_world_3_activation_exchange_graph_matches_eager) {
+  struct Placement {
+    Placement() { dgpp::ErgoPlacement::set_down_by_rows(true); }
+    ~Placement() { dgpp::ErgoPlacement::set_down_by_rows(false); }
+  } placement;
+  engines_world_graph_matches_eager(3, kPort + 2, "ergo_engine_exchange_fixture");
+}
+
 int main() { return dgpp::test::run_all(); }

@@ -146,6 +146,35 @@ struct ErgoGlobalsResident {
   size_t bytes = 0;
 };
 
+// The activation exchange's shapes at a world (ErgoPlacement), the same on
+// every rank. The intermediate widths split as the up projections do (whole
+// 128-blocks, the remainder on the highest ranks); the experts' output rows
+// split in whole 128-blocks with the remainder on the LOWEST ranks, so a
+// rank with a wider up slice holds a narrower down slice. A gather's units
+// are one size on every rank: a rank whose piece is the smaller one leaves
+// the tail of its place unwritten, and nothing reads it. Where the world
+// divides every width these are the equal shares and the units hold
+// nothing spare.
+struct ErgoExchangeLayout {
+  int world = 1, top_k = 0;
+  // A token's pieces: routed_piece (shared_piece) values on the ranks below
+  // routed_heavy_from (shared_heavy_from), one 128-block more from there on.
+  int routed_piece = 0, routed_heavy_from = 1;
+  int shared_piece = 0, shared_heavy_from = 1;
+  // An activation unit: the routed pieces routed_stride apart, then the
+  // shared piece at shared_off; both strides divide the unit, so the grouped
+  // products address it as rows of either.
+  int routed_stride = 0, shared_stride = 0, shared_off = 0, act_unit = 0;
+  // The output columns: out_piece on the ranks from out_heavy_until on, one
+  // 128-block more below it. A unit of the columns' gather holds out_unit.
+  int out_piece = 0, out_heavy_until = 0, out_unit = 0;
+  int out_cols(int rank) const { return out_piece + (rank < out_heavy_until ? 128 : 0); }
+  int out_begin(int rank) const {
+    return rank * out_piece + (rank < out_heavy_until ? rank : out_heavy_until) * 128;
+  }
+  static ErgoExchangeLayout from_config(const ErgoConfig& cfg, int world);
+};
+
 // The local TP geometry at (rank, world): every slice bound the builders
 // and the views use, in one place.
 struct ErgoLocalGeometry {

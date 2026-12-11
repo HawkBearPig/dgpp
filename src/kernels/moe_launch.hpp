@@ -68,10 +68,15 @@ void launch_moe_accum(float* acc, const float* y, const int32_t* rows,
 // exchange of a model whose ranks each hold a slice of an activation row
 // (models/ergo, engine.ergo_activation_gather). Slot (t, j)'s row is `world`
 // pieces, one a rank, rank r's at
-//   base + unit(r, t) * unit_elems + min(j, top_k) * routed_piece
+//   base + unit(r, t) * unit_elems + (j < top_k ? j * routed_stride : shared_off)
 // with unit(r, t) = units ? units[r * unit_stride + t] : r * tokens + t.
 // A routed slot (j < top_k) has pieces of routed_piece values, the shared
 // slot of shared_piece. base == nullptr: the rows are not gathered.
+// A world that does not divide a width: the ranks from routed_heavy_from
+// (shared_heavy_from) on hold one 128-block more than routed_piece
+// (shared_piece), and a rank's piece starts where the pieces below it end.
+// routed_stride 0: the routed pieces stand routed_piece apart; shared_off
+// 0: the shared piece stands behind top_k routed places.
 struct MoeGatheredRows {
   const uint16_t* base = nullptr;
   const int32_t* units = nullptr;  // device int32 [world][unit_stride]; null: world contiguous runs of `tokens`
@@ -80,6 +85,10 @@ struct MoeGatheredRows {
   int unit_elems = 0;
   int routed_piece = 0;
   int shared_piece = 0;
+  int routed_heavy_from = 1 << 30;
+  int shared_heavy_from = 1 << 30;
+  int routed_stride = 0;
+  int shared_off = 0;
 };
 
 struct MoeSegment {

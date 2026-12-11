@@ -124,8 +124,11 @@ inline int ergo_square_unit_elems(int top_k) { return ((top_k + 1) * 4 + 7) / 8 
 
 // The slot form's activation rows, by position of `order` (null: the slot
 // index) as the up kernel writes them, into rank `rank`'s units of wire.
-void ergo_act_pack(const uint16_t* act, size_t act_stride, const int32_t* order, int slots, int top_k,
-                   int routed_piece, int shared_piece, uint16_t* wire, const int32_t* units, int unit_stride,
+// A unit of unit_elems values holds the routed pieces routed_stride apart
+// and the shared piece at shared_off (ErgoExchangeLayout).
+void ergo_act_pack(const uint16_t* act, size_t act_stride, const int32_t* order, int slots,
+                   int top_k, int routed_piece, int shared_piece, int routed_stride, int shared_off,
+                   int unit_elems, uint16_t* wire, const int32_t* units, int unit_stride,
                    int tokens, int rank, cudaStream_t stream);
 // The grouped form's piece rows. Gathered row i stands at slot
 // slot_of_row[i] = t * (top_k + 1) + j. A routed row goes to row
@@ -148,14 +151,20 @@ void ergo_route_squares(const uint16_t* y, int rows, int cols, int top_k, uint16
 // The combine over a rank's columns [col0, col0 + cols) of `hidden`: each
 // route row's normalizer from the ranks' sums of squares, added in rank
 // order, then ergo_moe_combine's chain element for element. out is the
-// rank's units of cols values (the units of the combined rows' gather).
-void ergo_moe_combine_cols(const uint16_t* y, const uint16_t* squares, int world, const int32_t* ids,
-                           const float* weights, const float* expert_scale, const float* shared_scale, uint16_t* out,
-                           const int32_t* units, int unit_stride, int rank, int rows, int hidden, int col0, int cols,
-                           int top_k, float eps, cudaStream_t stream, const int64_t* positions = nullptr);
-// y bf16 [rows, world * cols] from the ranks' units of cols values.
-void ergo_place_cols(const uint16_t* wire, int cols, int world, const int32_t* units, int unit_stride, int rows,
-                     uint16_t* y, cudaStream_t stream);
+// rank's units of the combined rows' gather: unit_elems values each, the
+// first cols of them this rank's columns.
+void ergo_moe_combine_cols(const uint16_t* y, const uint16_t* squares, int world,
+                           const int32_t* ids, const float* weights, const float* expert_scale,
+                           const float* shared_scale, uint16_t* out, const int32_t* units,
+                           int unit_stride, int rank, int rows, int hidden, int col0, int cols,
+                           int unit_elems, int top_k, float eps, cudaStream_t stream,
+                           const int64_t* positions = nullptr);
+// y bf16 [rows, hidden] from the ranks' units of unit_elems values: the
+// ranks below heavy_until hold piece + 128 columns each, the others piece,
+// in rank order.
+void ergo_place_cols(const uint16_t* wire, int unit_elems, int piece, int heavy_until, int hidden,
+                     const int32_t* units, int unit_stride, int rows, uint16_t* y,
+                     cudaStream_t stream);
 
 // dst = src over rank `rank`'s run of run_elems bf16 and zero over the other
 // world - 1 runs (dst may be src): a gather's buffer as the summand of a
