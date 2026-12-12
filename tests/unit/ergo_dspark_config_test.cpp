@@ -91,7 +91,14 @@ DGPP_TEST(ergo_dspark_config_exl3_pack) {
           "a width a matrix class");
   const auto h = parse(pack(std::string("\"draft_vocab_size\": 152064, ") + kWidths + ", \"head\": 4}"));
   require(h.exl3_pack() && h.own_head() && h.exl3.head == 4 && h.draft_vocab_size == 152064, "a pack with its own head");
-  require(h.local_head_rows(4) == 38016 && h.vocab_size == 262144, "a rank's share of the head rows");
+  require(h.head_slice(1, 4) == std::pair{38016, 38016} && h.vocab_size == 262144, "equal four-way head slices");
+  int next = 0;
+  for (int rank = 0; rank < 5; ++rank) {
+    const auto [begin, count] = h.head_slice(rank, 5);
+    require(begin == next && count == (rank < 3 ? 238 : 237) * 128, "five contiguous whole-block head slices");
+    next += count;
+  }
+  require(next == h.draft_vocab_size, "five ranks cover every draft row exactly once");
 }
 
 DGPP_TEST(ergo_dspark_config_rejects_bad_packs) {
