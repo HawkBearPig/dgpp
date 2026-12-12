@@ -125,14 +125,18 @@ class NvmeTier {
       off += p.block_bytes;
     }
     block_bytes_ = off;
-    zero_plane_ = planes_.empty();
-    const size_t logical_block = zero_plane_ ? std::max(block_bytes_, cfg_.logical_block_bytes) : block_bytes_;
+    // A model can have no paged planes and still need its recurrent state
+    // on disk. Skip payload I/O only for an explicitly metadata-only rank.
+    if constexpr (requires { model_->cache_metadata_only(); }) metadata_only_ = model_->cache_metadata_only();
+    if (metadata_only_ && (!planes_.empty() || !cfg_.logical_block_bytes || !cfg_.logical_blob_bytes))
+      throw std::invalid_argument("NvmeTier: a metadata-only rank needs shared geometry and no local planes");
+    const size_t logical_block = std::max(block_bytes_, cfg_.logical_block_bytes);
     page_bytes_ = std::max<size_t>(kAlign, (logical_block + kAlign - 1) / kAlign * kAlign);
     if (page_bytes_ > cfg_.chunk_bytes)
       throw std::invalid_argument("NvmeTier: one cache block (" + std::to_string(page_bytes_) +
                                   " bytes) exceeds the staging chunk");
     blob_bytes_ = arena_->bytes();
-    const size_t logical_blob = zero_plane_ ? std::max(blob_bytes_, cfg_.logical_blob_bytes) : blob_bytes_;
+    const size_t logical_blob = std::max(blob_bytes_, cfg_.logical_blob_bytes);
     blob_pages_ = static_cast<int64_t>((logical_blob + page_bytes_ - 1) / page_bytes_);
     if (blob_pages_ < 1) blob_pages_ = 1;
     pages_ = static_cast<int64_t>(cfg_.capacity_bytes / page_bytes_);
@@ -157,14 +161,14 @@ class NvmeTier {
       throw;
     }
     // Every CUDA object now, before the world's collectives (the fabric's
-    // rule: nothing creates or frees one between them). Zero-plane ranks
-    // (e.g., ep_only in 4+1 EP=5) move only host token-id pages, so they
+    // rule: nothing creates or frees one between them). Metadata-only ranks
+    // move only host token-id pages, so they
     // need no device staging buffers or segment tables.
     const size_t max_segments = static_cast<size_t>(per_chunk_) * std::max<size_t>(1, planes_.size());
     for (int b = 0; b < kBuffers; ++b) {
       Buffer& buf = buffers_[b];
       DGPP_CUDA_OK(cudaHostAlloc(&buf.pinned, cfg_.chunk_bytes, cudaHostAllocDefault));
-      if (!zero_plane_) {
+      if (!metadata_only_) {
         DGPP_CUDA_OK(cudaMalloc(&buf.device, cfg_.chunk_bytes));
         DGPP_CUDA_OK(cudaMalloc(reinterpret_cast<void**>(&buf.d_segs), max_segments * sizeof(CopySegment)));
         DGPP_CUDA_OK(cudaHostAlloc(reinterpret_cast<void**>(&buf.h_segs), max_segments * sizeof(CopySegment),
@@ -177,7 +181,7 @@ class NvmeTier {
         "rank {}: NVMe cache open — {} ({:.2f} GiB): {} pages of {} bytes ({} bytes of cache block in {} planes{}), "
         "{} pages per snapshot blob ({:.1f} MiB), {} MiB staging chunks, {} I/O",
         cfg_.rank, cfg_.slab_path, static_cast<double>(cfg_.capacity_bytes) / (1024.0 * 1024.0 * 1024.0), pages_,
-        page_bytes_, block_bytes_, planes_.size(), zero_plane_ ? ", zero-plane" : "", blob_pages_,
+        page_bytes_, block_bytes_, planes_.size(), metadata_only_ ? ", metadata-only" : "", blob_pages_,
         static_cast<double>(blob_bytes_) / (1024.0 * 1024.0), cfg_.chunk_bytes >> 20, direct_ ? "direct" : "buffered");
     if (cfg_.persist)
       DGPP_LOG_INFO("rank {}: NVMe cache: the slab outlives this process ({}, binding {}); {}", cfg_.rank,
@@ -410,7 +414,7 @@ class NvmeTier {
     // The slot owns the blocks from here: a release (a failed restore, an
     // eviction) returns them exactly as it returns a snapshot's.
     arena_->adopt(restore.slot, std::move(meta));
-    if (zero_plane_ && blob_bytes_ > 0)
+    if (metadata_only_ && blob_bytes_ > 0)
       DGPP_CUDA_OK(cudaMemsetAsync(arena_->slot_data_mutable(restore.slot), 0, blob_bytes_, model_->stream()));
     jobs_.push_back(std::move(job));
     return out;
@@ -918,8 +922,8 @@ class NvmeTier {
     Job job = std::move(jobs_.front());
     jobs_.pop_front();
     job.seq = ++job_seq_;
-    job.block_slices = zero_plane_ ? 0 : (static_cast<int64_t>(job.blocks.size()) + per_chunk_ - 1) / per_chunk_;
-    job.blob_slices = zero_plane_ ? 0 : (blob_pages_ + per_chunk_ - 1) / per_chunk_;
+    job.block_slices = metadata_only_ ? 0 : (static_cast<int64_t>(job.blocks.size()) + per_chunk_ - 1) / per_chunk_;
+    job.blob_slices = metadata_only_ ? 0 : (blob_pages_ + per_chunk_ - 1) / per_chunk_;
     const int64_t ids_slices = job.restore ? 0 : (job.ids_pages + per_chunk_ - 1) / per_chunk_;
     job.slices = job.block_slices + job.blob_slices + ids_slices;
     job.next_slice = 0;
@@ -1001,9 +1005,15 @@ class NvmeTier {
     if (sl.kind == Slice::kBlob) {
       const uint8_t* blob = static_cast<const uint8_t*>(arena_->slot_data(job.slot));
       const size_t offset = static_cast<size_t>(sl.first) * page_bytes_;
-      const size_t bytes = std::min(static_cast<size_t>(sl.count) * page_bytes_, blob_bytes_ - offset);
-      DGPP_CUDA_OK(cudaMemcpyAsync(buf.pinned, blob + offset, bytes, cudaMemcpyDeviceToHost, stream));
+      // The tail of a shared record can span entire chunks beyond this
+      // rank's snapshot. Write deterministic padding for the page CRC.
+      const size_t span = static_cast<size_t>(sl.count) * page_bytes_;
+      const size_t bytes = offset < blob_bytes_ ? std::min(span, blob_bytes_ - offset) : 0;
+      if (bytes < span) std::memset(static_cast<uint8_t*>(buf.pinned) + bytes, 0, span - bytes);
+      if (bytes) DGPP_CUDA_OK(cudaMemcpyAsync(buf.pinned, blob + offset, bytes, cudaMemcpyDeviceToHost, stream));
     } else {
+      if (page_bytes_ > block_bytes_)
+        DGPP_CUDA_OK(cudaMemsetAsync(buf.device, 0, static_cast<size_t>(sl.count) * page_bytes_, stream));
       size_t ns = 0;
       for (int64_t j = 0; j < sl.count; ++j) {
         const int32_t block = job.blocks[static_cast<size_t>(sl.first + j)].first;
@@ -1035,8 +1045,10 @@ class NvmeTier {
     if (sl.kind == Slice::kBlob) {
       uint8_t* blob = static_cast<uint8_t*>(arena_->slot_data_mutable(job.slot));
       const size_t offset = static_cast<size_t>(sl.first) * page_bytes_;
-      const size_t bytes = std::min(static_cast<size_t>(sl.count) * page_bytes_, blob_bytes_ - offset);
-      DGPP_CUDA_OK(cudaMemcpyAsync(blob + offset, buf.pinned, bytes, cudaMemcpyHostToDevice, stream));
+      if (offset < blob_bytes_) {
+        const size_t bytes = std::min(static_cast<size_t>(sl.count) * page_bytes_, blob_bytes_ - offset);
+        DGPP_CUDA_OK(cudaMemcpyAsync(blob + offset, buf.pinned, bytes, cudaMemcpyHostToDevice, stream));
+      }
     } else {
       DGPP_CUDA_OK(cudaMemcpyAsync(buf.device, buf.pinned, static_cast<size_t>(sl.count) * page_bytes_,
                                    cudaMemcpyHostToDevice, stream));
@@ -1253,7 +1265,7 @@ class NvmeTier {
   Config cfg_;
   std::vector<CachePlane> planes_;
   std::vector<size_t> plane_off_;
-  bool zero_plane_ = false;
+  bool metadata_only_ = false;
   size_t block_bytes_ = 0;
   size_t page_bytes_ = 0;
   size_t blob_bytes_ = 0;

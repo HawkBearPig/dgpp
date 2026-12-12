@@ -375,6 +375,10 @@ class JsonMachine {
   bool allows(const GrammarVocab& vocab, int64_t id) const;
   // Brute force: every token simulated (the gates' oracle).
   void mask_brute_force(const GrammarVocab& vocab, TokenMask* out) const;
+  // True when mask() must traverse the token trie (an active cursor is inside
+  // a pattern/format string or a container enum) rather than using the static
+  // structural tables.
+  bool uses_trie_mask() const { return active_extended_constraint(); }
   const char* state_name() const;
   const JsonLexer& lexer() const { return lexer_; }
 
@@ -430,10 +434,13 @@ class JsonMachine {
   bool schema_constrains_here() const;
   uint32_t allowed_classes_here() const;
   bool simulate(const std::string& text) const;
-  // A bounded integer is being spelled (or may start here): the numeric
-  // tokens need the digit arithmetic beyond the tables' lexical answer.
+  // A bounded or multipleOf number is being spelled (or may start here): the
+  // numeric tokens need checks beyond the tables' lexical answer.
   bool bounds_live_here(bool value_start) const;
-  bool extended_constraints_live() const;
+  // An active cursor is currently inside a content-constrained string
+  // (pattern/format) or a container enum whose byte sequence must be checked
+  // across the token trie.
+  bool active_extended_constraint() const;
   // Whether a numeric token (JsonTables::numeric_ids) survives every
   // cursor's bounds — the prefix arithmetic where the cursors are plain,
   // a simulation where an enum target shares the position.

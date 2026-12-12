@@ -27,6 +27,7 @@
 #include <cuda_runtime.h>
 
 #include "common/paged_attention_rows.hpp"
+#include "kernels/exl3_moe_policy.hpp"
 #include "kernels/moe_launch.hpp"
 #include "kernels/l2_prefetch.hpp"
 #include "models/ergo/config.hpp"
@@ -153,8 +154,10 @@ class ErgoMoeLayer {
   // (kExl3MoeWideGroupRows rows against one pass over the expert's matrix)
   // to a segment that still holds at least this many rows, and blocks of
   // kExl3MoeGroupRows to the rest. 0: no wide blocks. Set before a model is built.
-  static constexpr int kWideMinRows = 65;  // one more than a 64-row block holds
+  static constexpr int kWideMinRows = Exl3MoePolicy::kDefaultWideMinRows;  // one more than a 64-row block holds
   static void set_wide_min_rows(int rows);
+  // Between drained graph captures. Leaves slot, batch and workspace sizes fixed.
+  void set_exl3_policy(Exl3MoePolicy policy);
   // The rows that form rotates and multiplies at a time: a chunk of 1,024
   // tokens in one batch, a longer one in several through the same buffer.
   static constexpr int kExchangeBatchRows = 8192;
@@ -213,9 +216,13 @@ class ErgoMoeLayer {
   // gather's buffer holds per-rank units, a token's at unit(r, t) = units ?
   // units[r * max_tokens + t] : r * tokens + t (kernels/ergo.hpp).
   bool exchanges_activations() const { return gather_; }
-  int act_unit_elems() const { return router_.top_k * inter_loc_ + shared_loc_; }
+  // The gathers' units are one size on every rank (ErgoExchangeLayout); a
+  // rank's own pieces and columns may be smaller.
+  int act_unit_elems() const { return xl_.act_unit; }
   int square_unit_elems() const;
   int out_cols() const { return out_loc_; }
+  int out_unit_elems() const { return xl_.out_unit; }
+  const ErgoExchangeLayout& exchange_layout() const { return xl_; }
   // The grouped form of the exchange rotates and multiplies its rows a
   // batch at a time.
   static int exchange_batch_rows(int max_tokens, int top_k);
@@ -275,7 +282,7 @@ class ErgoMoeLayer {
   MoeSegment* h_sub_ = nullptr;    // pinned
   inline static int wide_min_setting_ = kWideMinRows;
   inline static int exchange_batch_rows_setting_ = kExchangeBatchRows;
-  int wide_min_ = 0;               // set_wide_min_rows at construction
+  Exl3MoePolicy exl3_;
   int shared_block_rows(int rows) const;
   uint16_t* d_gather_ = nullptr;   // [M * (top_k + 1), hidden]: the gathered rows, rotated in place
   uint16_t* d_gact_ = nullptr;     // [M * (top_k + 1), inter_max]: the activations, rotated in place
@@ -285,7 +292,9 @@ class ErgoMoeLayer {
   // columns.
   bool gather_ = false;
   int world_ = 1, rank_ = 0;
-  int inter_loc_ = 0, shared_loc_ = 0, inter_full_ = 0, shared_full_ = 0, out_loc_ = 0;
+  int inter_loc_ = 0, shared_loc_ = 0, inter_full_ = 0, shared_full_ = 0, out_loc_ = 0,
+      out_begin_ = 0;
+  ErgoExchangeLayout xl_;
   const int32_t* step_order_ = nullptr;  // the slot form's order and runs of the step in hand
   const int32_t* step_runs_ = nullptr;
   int n_sub_ = 0;                        // the grouped form's routed sub-segments of the step in hand

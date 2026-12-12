@@ -47,8 +47,16 @@ KvPoolShape pool_shape(const ErgoConfig& cfg, int local_kv_heads, int max_reques
   if (draft) {
     if (draft->head_dim != kErgoHeadDim)
       throw std::invalid_argument("ErgoModel: the draft's head width differs from the pool's");
-    shape.kv_heads.insert(shape.kv_heads.end(), static_cast<size_t>(draft->num_hidden_layers),
-                          local_kv_heads > 0 ? draft->local_kv_heads(world) : 0);
+    // The draft's key/value heads follow the target's split: the same count
+    // goes out by the same rule, so a rank's share of one is its share of
+    // the other (also when the world does not divide them).
+    if (draft->num_key_value_heads % world != 0 &&
+        draft->num_key_value_heads != cfg.num_key_value_heads)
+      throw std::invalid_argument(
+          "ErgoModel: an uneven world needs a draft with the target's key/value head count");
+    shape.kv_heads.insert(
+        shape.kv_heads.end(), static_cast<size_t>(draft->num_hidden_layers),
+        local_kv_heads > 0 && draft->num_key_value_heads % world == 0 ? draft->local_kv_heads(world) : local_kv_heads);
     // The drafter's kernels read and write bf16 rows.
     shape.bf16_tail_layers = draft->num_hidden_layers;
   }
@@ -196,14 +204,14 @@ ErgoModel::ErgoModel(const ErgoConfig& cfg, const std::string& checkpoint_dir, i
       // The activation exchange: this rank's columns of the route rows, and
       // the three gathers' units with room for a dealt layout's spare ones.
       const size_t W = static_cast<size_t>(world_), cols = static_cast<size_t>(geo.local_out);
-      const size_t act_unit = static_cast<size_t>(
-          ergo_act_unit_elems(cfg_.num_experts_per_tok, static_cast<int>(geo.local_inter),
-                              static_cast<int>(geo.local_shared_inter)));
+      const ErgoExchangeLayout xl = ErgoExchangeLayout::from_config(cfg_, world_);
+      const size_t act_unit = static_cast<size_t>(xl.act_unit),
+                   out_unit = static_cast<size_t>(xl.out_unit);
       const size_t sq_unit = static_cast<size_t>(ergo_square_unit_elems(cfg_.num_experts_per_tok));
       routes_ = dev_alloc<uint16_t>(M * R * cols);
-      act_map_.cap = static_cast<int>(W * M) + gather_slack_units(act_unit);
-      out_map_.cap = static_cast<int>(W * M) + gather_slack_units(cols);
-      const ExchangeWire wire = exchange_wire(M, W, H, act_unit, cols);
+      act_map_.cap = static_cast<int>(gather_units_cap(W, M, act_unit));
+      out_map_.cap = static_cast<int>(gather_units_cap(W, M, out_unit));
+      const ExchangeWire wire = exchange_wire(M, W, H, act_unit, out_unit);
       act_wire_ = dev_alloc<uint16_t>(wire.act_elems);
       // A layer's activation pieces are spent once its down projections have
       // their rows, before its combine writes a column: the columns' units
@@ -229,7 +237,9 @@ ErgoModel::ErgoModel(const ErgoConfig& cfg, const std::string& checkpoint_dir, i
     }
   }
   // The boundary windows' budget (engine.l2_prefetch_boundary_window_mib).
-  prefetch_window_bytes_ = l2_prefetch_settings().boundary_window_bytes;
+  const auto& windows = l2_prefetch_settings();
+  set_prefetch_windows(prefetch_.boundary_rate(), windows.ffn_rate.value_or(prefetch_.boundary_rate()),
+                       prefetch_.layer_rate(), windows.boundary_window_bytes);
   {
     int device = 0;
     cudaDeviceProp prop{};
@@ -306,13 +316,7 @@ ErgoModel::ErgoModel(const ErgoConfig& cfg, const std::string& checkpoint_dir, i
       DGPP_LOG_INFO("ergo rank {}: DSpark draft {} (ep-only zero-contributor, {} layers, {} proposals a pass)", rank_,
                     draft_dir, draft->num_hidden_layers, draft->drafts());
     } else {
-      // The rows the draft's walk runs over: this rank's slice of the target's
-      // head, or of the head a draft pack brings (equal shares in row order).
-      const int draft_rows = draft->own_head() ? draft->local_head_rows(tp_world_) : lm_vocab_count_;
-      const int draft_row0 = draft->own_head() ? tp_rank * draft_rows : lm_vocab_begin_;
-      if (draft->own_head() && (draft->draft_vocab_size % tp_world_ != 0 || draft_rows % kExl3Block != 0))
-        throw std::invalid_argument(
-            "ErgoModel: the draft pack's head rows do not split across the world in 128-row blocks");
+      const auto [draft_row0, draft_rows] = draft->head_slice(tp_rank, tp_world_);
       host.vocab_count = draft_rows;
       host.vocab_begin = draft_row0;
       host.plane = [this](int l) {
@@ -327,7 +331,8 @@ ErgoModel::ErgoModel(const ErgoConfig& cfg, const std::string& checkpoint_dir, i
         // An EXL3 pack's products are the workspace's only writers: no other
         // product of the draft runs beside them.
         const int W = tp_world_;
-        const int Q = draft->local_q_row(W), KV = draft->local_kv_row(W), I = draft->local_intermediate(W);
+        const DFlash2Config::TpSlice sl = draft->tp_slice(tp_rank, W);
+        const int Q = sl.heads * draft->head_dim, KV = sl.kv_heads * draft->head_dim, I = sl.inter;
         size_t need = std::max({exl3_gemm_ws_bytes_for(Q + 2 * KV, H), exl3_gemm_ws_bytes_for(2 * KV, H),
                                 exl3_gemm_ws_bytes_for(H, Q), exl3_gemm_ws_bytes_for(I, H), exl3_gemm_ws_bytes_for(H, I),
                                 exl3_gemm_ws_bytes_for(W > 1 && H % (W * kExl3Block) == 0 ? H / W : H, H)});
@@ -398,8 +403,8 @@ void ErgoModel::build_layer_objects() {
 // rotation behind it.
 ErgoModel::ExchangeWire ErgoModel::exchange_wire(size_t M, size_t W, size_t H, size_t act_unit, size_t cols) {
   ExchangeWire wire;
-  wire.act_elems = (W * M + static_cast<size_t>(gather_slack_units(act_unit))) * act_unit;
-  wire.out_elems = (W * M + static_cast<size_t>(gather_slack_units(cols))) * cols;
+  wire.act_elems = gather_units_cap(W, M, act_unit) * act_unit;
+  wire.out_elems = gather_units_cap(W, M, cols) * cols;
   wire.out_shares = wire.out_elems <= wire.act_elems;
   wire.terms_share = W > 1 && M * 3 * H <= wire.act_elems;
   return wire;
@@ -408,8 +413,9 @@ ErgoModel::ExchangeWire ErgoModel::exchange_wire(size_t M, size_t W, size_t H, s
 size_t ErgoModel::session_snapshot_bytes(const ErgoConfig& cfg, int tp_world, bool) {
   if (cfg.num_sliding_layers() == 0) return kSnapshotStamp;
   const int tw = ergo_tp_world(cfg, std::max(tp_world, 1), expert_parallel());
-  return ErgoWindowCache::snapshot_bytes(
-      window_shape(cfg, cfg.num_key_value_heads / std::max(tw, 1), 1, kBlockTokens, 1));
+  return ErgoWindowCache::snapshot_bytes(window_shape(
+      cfg, (cfg.num_key_value_heads + tw - 1) / tw, 1,
+      kBlockTokens, 1));
 }
 
 size_t ErgoModel::kv_block_bytes_static(const ErgoConfig& cfg, int tp_rank, int tp_world,
@@ -474,11 +480,10 @@ ErgoModel::MemoryPlan ErgoModel::plan_memory(const ErgoConfig& cfg, int max_toke
     if (moe_layers > 0 && geo.down_by_rows) {
       // The activation exchange: the route rows' columns here, and the gathers' units and tables.
       const size_t W = static_cast<size_t>(tp_world), cols = static_cast<size_t>(geo.local_out);
-      const size_t act_unit = static_cast<size_t>(
-          ergo_act_unit_elems(cfg.num_experts_per_tok, static_cast<int>(geo.local_inter),
-                              static_cast<int>(geo.local_shared_inter)));
+      const ErgoExchangeLayout xl = ErgoExchangeLayout::from_config(cfg, tp_world);
+      const size_t act_unit = static_cast<size_t>(xl.act_unit);
       const size_t sq_unit = static_cast<size_t>(ergo_square_unit_elems(cfg.num_experts_per_tok));
-      const ExchangeWire wire = exchange_wire(M, W, H, act_unit, cols);
+      const ExchangeWire wire = exchange_wire(M, W, H, act_unit, static_cast<size_t>(xl.out_unit));
       dev += M * R * cols * 2 + wire.act_elems * 2 + (wire.out_shares ? 0 : wire.out_elems * 2) + W * M * sq_unit * 2 +
              2 * W * M * 4;
       core_pin += 2 * W * M * 4;
@@ -514,8 +519,8 @@ ErgoModel::MemoryPlan ErgoModel::plan_memory(const ErgoConfig& cfg, int max_toke
     } else {
       DFlash2Drafter::plan_entries(
           *draft, geo.tp_world, decode_rows, max_tokens, max_requests,
-          draft->own_head() ? int64_t{draft->local_head_rows(geo.tp_world)} : static_cast<int64_t>(V), false, &entries,
-          ergo_dspark_weights_bytes(*draft, geo.tp_world, draft_fp8), false, tp_world, /*zero_contributor=*/false);
+          draft->head_slice(tp_rank, geo.tp_world).second, false, &entries,
+          ergo_dspark_weights_bytes(*draft, geo.tp_world, draft_fp8, tp_rank), false, tp_world, /*zero_contributor=*/false);
       for (const auto& [name, bytes] : entries) plan.add(name, bytes);
       plan.add("draft product workspace", kDraftWorkspaceBytes);
     }
@@ -638,6 +643,28 @@ int ErgoModel::gather_slack_units(size_t unit_elems) {
   return static_cast<int>((size_t{2} << 20) / (unit_elems * 2)) + 8;
 }
 
+// The bus splits each segment's stripes among the ranks in contiguous runs
+// and gives the remainder to the lowest ranks. Where the world divides a
+// segment's stripes every rank owns the same share and W x M units (and the
+// slack) seat M a rank. Where it does not, the highest ranks own
+// floor(S / W) of a segment's S stripes: the buffer holds the units that
+// give such a rank M at the smallest pool the bus runs (16 stripes a
+// segment; a larger pool needs fewer), and one more segment of the largest.
+size_t ErgoModel::gather_units_cap(size_t W, size_t M, size_t unit_elems) {
+  constexpr size_t kSegStripes = 16, kSegBytesMax = size_t{8} << 20;
+  size_t units = W * M;
+  size_t slack = static_cast<size_t>(gather_slack_units(unit_elems));
+  const bool uneven = W > 1 && kSegStripes % W != 0;
+  if (uneven) {
+    const size_t share = std::max<size_t>(kSegStripes / W, 1);
+    units = (M * kSegStripes + share - 1) / share;
+  }
+  // A last, short segment gives its few stripes to the lowest ranks: past
+  // four ranks the slack above no longer covers the ranks it leaves out.
+  if (uneven || W > 4) slack += kSegBytesMax / (unit_elems * 2);
+  return units + slack;
+}
+
 const int32_t* ErgoModel::gather_layout(GatherMap& map, size_t unit_elems, int T, bool capture) {
   map.units = world_ * T;
   map.dealt = !capture && boundary_ && map.d && boundary_->gather_dealt(world_ * T, unit_elems);
@@ -704,7 +731,8 @@ void ErgoModel::gather(uint16_t* buf, const GatherMap& map, size_t unit_elems, i
 void ErgoModel::enqueue_moe_exchange(const ErgoLayerResident& r, int T, const WalkRows& rows) {
   const int64_t* positions = rows.decode || (rows.run && rows.run->decode_spans) ? rows.pos : nullptr;
   const size_t act_unit = static_cast<size_t>(moe_->act_unit_elems());
-  const size_t cols = static_cast<size_t>(moe_->out_cols());
+  const size_t cols = static_cast<size_t>(moe_->out_unit_elems());  // a unit of the columns' gather
+  const ErgoExchangeLayout& xl = moe_->exchange_layout();
   const MoeExpertView* views = views_of(r, rows.capture);
   const int32_t* act_units = gather_layout(act_map_, act_unit, T, rows.capture);
   moe_->enqueue_up_pieces(r.moe_w, views, x_, T, act_wire_, act_units, routes_, stream_, positions);
@@ -716,13 +744,19 @@ void ErgoModel::enqueue_moe_exchange(const ErgoLayerResident& r, int T, const Wa
   const int32_t* out_units = gather_layout(out_map_, cols, T, rows.capture);
   moe_->enqueue_combine_cols(r.moe_w, routes_, squares_, T, out_wire_, out_units, stream_, positions);
   gather(out_wire_, out_map_, cols, T, rows.capture);
-  ergo_place_cols(out_wire_, static_cast<int>(cols), world_, out_units, max_tokens_, T, y_, stream_);
+  ergo_place_cols(out_wire_, xl.out_unit, xl.out_piece, xl.out_heavy_until, cfg_.hidden_size,
+                  out_units, max_tokens_, T, y_, stream_);
 }
 
 // ---------------------------------------------------------------------------
 // The boundary prefetch windows (bit-identical on or off).
 // ---------------------------------------------------------------------------
 void ErgoModel::set_layer_windows(bool on) { layer_windows_ = on; }
+
+void ErgoModel::set_exl3_policy(Exl3MoePolicy policy) {
+  if (!moe_) throw std::invalid_argument("EXL3 expert tuning requires MoE layers");
+  moe_->set_exl3_policy(policy);
+}
 
 // The windows inside the attention layer. Beside the fused projection: the
 // output projection. Beside the output projection: what prefetch_ffn_side
@@ -743,15 +777,15 @@ void ErgoModel::fill_layer_windows(const ErgoLayerResident& r, ErgoAttnWindows& 
   const size_t slack = size_t{1} << 20;
   const size_t room = l2_bytes_ > qkv_bytes + slack ? l2_bytes_ - qkv_bytes - slack : 0;
   const size_t first = std::min(o.tiles_bytes(), room) & ~size_t{4095};
-  w.beside_qkv.rate = prefetch_.layer_rate();
+  w.beside_qkv.rate = layer_rate_;
   w.beside_qkv.add(o.tiles, first);
   w.beside_qkv.budget = first;
-  w.beside_attention.rate = prefetch_.layer_rate();
+  w.beside_attention.rate = layer_rate_;
   w.beside_attention.add(o.tiles + first, o.tiles_bytes() - first);
   w.beside_attention.add(o.suh, o.suh_bytes());
   w.beside_attention.add(o.svh, o.svh_bytes());
   w.beside_attention.budget = o.tiles_bytes() - first + o.suh_bytes() + o.svh_bytes();
-  w.beside_output.rate = prefetch_.boundary_rate();
+  w.beside_output.rate = ffn_rate_;
   if (r.moe) {
     const size_t router_bytes = static_cast<size_t>(cfg_.num_experts) * H * 2;
     const size_t bias_bytes = static_cast<size_t>(cfg_.num_experts) * 4;
@@ -786,13 +820,13 @@ void ErgoModel::prefetch_ffn_side(const ErgoLayerResident& r) {
     const size_t router_bytes = static_cast<size_t>(cfg_.num_experts) * H * 2;
     const size_t want = router_bytes + m.shared_up.tiles_bytes() + m.shared_up.suh_bytes() + m.shared_up.svh_bytes() +
                         static_cast<size_t>(cfg_.num_experts) * 4;
-    prefetch_.open_window(stream_, std::min(prefetch_window_bytes_, want), prefetch_.boundary_rate());
+    prefetch_.open_window(stream_, std::min(prefetch_window_bytes_, want), ffn_rate_);
     prefetch_.add(m.router, router_bytes);
     prefetch_.add(m.router_bias, static_cast<size_t>(cfg_.num_experts) * 4);
     prefetch_matrix(m.shared_up);
   } else {
     if (r.dense.up.tiles == nullptr) return;
-    prefetch_.open_window(stream_, prefetch_window_bytes_, prefetch_.boundary_rate());
+    prefetch_.open_window(stream_, prefetch_window_bytes_, ffn_rate_);
     prefetch_matrix(r.dense.up);
   }
 }
@@ -804,7 +838,7 @@ void ErgoModel::prefetch_attention_side(int layer) {
   if (!prefetch_.enabled()) return;
   const size_t H = static_cast<size_t>(cfg_.hidden_size);
   if (layer >= cfg_.num_hidden_layers) {
-    prefetch_.open_window(stream_, prefetch_window_bytes_, prefetch_.boundary_rate());
+    prefetch_.open_window(stream_, prefetch_window_bytes_, attention_rate_);
     prefetch_.add(globals_.final_norm, H * 4);
     prefetch_matrix(globals_.lm_head);
     return;
@@ -815,7 +849,7 @@ void ErgoModel::prefetch_attention_side(int layer) {
   // the output projection has a window beside that projection.
   const size_t through_qkv = 8 * H * 4 + r.attn.qkv.tiles_bytes() + r.attn.qkv.suh_bytes() + r.attn.qkv.svh_bytes();
   prefetch_.open_window(stream_, layer_windows_ ? std::min(prefetch_window_bytes_, through_qkv) : prefetch_window_bytes_,
-                        prefetch_.boundary_rate());
+                        attention_rate_);
   prefetch_.add(r.attention_norm, H * 4);
   prefetch_.add(r.post_attention_norm, H * 4);
   prefetch_.add(r.ffn_norm, H * 4);

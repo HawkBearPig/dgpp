@@ -67,9 +67,6 @@ constexpr int kH = 2048, kVocab = 512, kLayers = 2, kHeads = 16, kKvHeads = 4, k
 constexpr int kQ = kHeads * 128, kKv = kKvHeads * 128;
 const int kTaps[] = {0, 2, 4};
 constexpr int kTapCount = 3;
-// The head pack's rows: blocks 0 and 2 of the target's head.
-constexpr int kHeadRows = 256;
-int head_id(int row) { return row < 128 ? row : 128 + row; }
 
 struct Tensor {
   std::string name;
@@ -172,7 +169,9 @@ struct DraftDirs {
 };
 
 // The three checkpoints of one draft, beside the tiny target in `target_dir`.
-DraftDirs write_drafts(const ErgoConfig& target) {
+DraftDirs write_drafts(const ErgoConfig& target, int head_rows = 256) {
+  // Take blocks 0 and 2, plus block 3 in the uneven head test.
+  const auto head_id = [](int row) { return row < 128 ? row : 128 + row; };
   using glmrng::Rng;
   using glmrng::seed_for;
   const auto random = [](const std::string& name, int64_t rows, int64_t cols, int bits) {
@@ -227,7 +226,7 @@ DraftDirs write_drafts(const ErgoConfig& target) {
     for (auto& v : w2) v = 0.08f * rng.unit();
   }
   const Tensor w2_full = bf16_tensor("markov_head.markov_w2.weight", {kVocab, kRank}, [&](size_t i) { return w2[i]; });
-  const Tensor w2_head = bf16_tensor("markov_head.markov_w2.weight", {kHeadRows, kRank}, [&](size_t i) {
+  const Tensor w2_head = bf16_tensor("markov_head.markov_w2.weight", {head_rows, kRank}, [&](size_t i) {
     return w2[static_cast<size_t>(head_id(static_cast<int>(i / kRank))) * kRank + i % kRank];
   });
 
@@ -248,7 +247,7 @@ DraftDirs write_drafts(const ErgoConfig& target) {
     const int bits = static_cast<int>(et.shape[2] / kExl3Tile);
     require(kt_n == kH / kExl3Tile && nt_n == kVocab / kExl3Tile, "the target head's geometry");
     const size_t tb = dgpp::exl3_tile_bytes(bits);
-    const int64_t nd = kHeadRows / kExl3Tile;
+    const int64_t nd = head_rows / kExl3Tile;
     Tensor t{"draft_head.trellis", DType::I16, {kt_n, nd, et.shape[2]}, std::vector<uint8_t>(static_cast<size_t>(kt_n * nd) * tb)};
     for (int64_t kt = 0; kt < kt_n; ++kt)
       for (int64_t n = 0; n < nd; ++n)
@@ -256,15 +255,15 @@ DraftDirs write_drafts(const ErgoConfig& target) {
                     &trellis[static_cast<size_t>(kt * nt_n + head_id(static_cast<int>(n) * kExl3Tile) / kExl3Tile) * tb], tb);
     head_tensors.push_back(std::move(t));
     head_tensors.push_back(Tensor{"draft_head.suh", DType::F16, {kH}, suh});
-    Tensor v{"draft_head.svh", DType::F16, {kHeadRows}, std::vector<uint8_t>(static_cast<size_t>(kHeadRows) * 2)};
-    for (int r = 0; r < kHeadRows; ++r) std::memcpy(&v.bytes[static_cast<size_t>(r) * 2], &svh[static_cast<size_t>(head_id(r)) * 2], 2);
+    Tensor v{"draft_head.svh", DType::F16, {head_rows}, std::vector<uint8_t>(static_cast<size_t>(head_rows) * 2)};
+    for (int r = 0; r < head_rows; ++r) std::memcpy(&v.bytes[static_cast<size_t>(r) * 2], &svh[static_cast<size_t>(head_id(r)) * 2], 2);
     head_tensors.push_back(std::move(v));
     Tensor marker{"draft_head.mul1", DType::I32, {}, std::vector<uint8_t>(4)};
     const int32_t value = dgpp::kExl3Mul1Marker;
     std::memcpy(marker.bytes.data(), &value, 4);
     head_tensors.push_back(std::move(marker));
-    Tensor d2t{"d2t", DType::I32, {kHeadRows}, std::vector<uint8_t>(static_cast<size_t>(kHeadRows) * 4)};
-    for (int r = 0; r < kHeadRows; ++r) {
+    Tensor d2t{"d2t", DType::I32, {head_rows}, std::vector<uint8_t>(static_cast<size_t>(head_rows) * 4)};
+    for (int r = 0; r < head_rows; ++r) {
       const int32_t id = head_id(r);
       std::memcpy(&d2t.bytes[static_cast<size_t>(r) * 4], &id, 4);
     }
@@ -280,7 +279,7 @@ DraftDirs write_drafts(const ErgoConfig& target) {
   const std::string widths = "\"exl3\": {\"qkv\": 5, \"o\": 4, \"gate\": 4, \"up\": 3, \"down\": 6, \"fc\": 4";
   write_dir(dirs.bf16, draft_config_json(""), with(with(shared, dense), {w2_full}));
   write_dir(dirs.exl3, draft_config_json(",\n  " + widths + "}"), with(with(shared, packed), {w2_full}));
-  write_dir(dirs.head, draft_config_json(",\n  \"draft_vocab_size\": 256,\n  " + widths + ", \"head\": 6}"),
+  write_dir(dirs.head, draft_config_json(",\n  \"draft_vocab_size\": " + std::to_string(head_rows) + ",\n  " + widths + ", \"head\": 6}"),
             with(with(with(shared, packed), {w2_head}), head_tensors));
   return dirs;
 }
@@ -424,8 +423,9 @@ struct CountingReducer final : dgpp::BoundaryReducer {
   }
 };
 
-void rank_work(int r, const ErgoConfig& cfg, const std::string& dir, const std::string& draft, CollectiveBus* bus,
-               ConstructBarrier* barrier, RankOutcome* out) {
+void rank_work(int r, int world, const ErgoConfig& cfg, const std::string& dir,
+               const std::string& draft, CollectiveBus* bus, ConstructBarrier* barrier,
+               RankOutcome* out) {
   bool arrived = false;
   const auto arrive_once = [&] {
     if (arrived) return;
@@ -435,12 +435,12 @@ void rank_work(int r, const ErgoConfig& cfg, const std::string& dir, const std::
   uint16_t* scratch = nullptr;
   try {
     CountingReducer reducer(*bus, wait_timeout_ms(), /*conf_elems=*/7 * 6);
-    ErgoModel m(cfg, dir, kMaxTokens, kCache, ErgoResidency::Resident, &reducer, r, kWorld, 1, false, 0, false, draft);
-    DGPP_CUDA_OK(cudaHostAlloc(reinterpret_cast<void**>(&scratch), sizeof(uint16_t) * dgpp::kPickScratchElems(kWorld),
+    ErgoModel m(cfg, dir, kMaxTokens, kCache, ErgoResidency::Resident, &reducer, r, world, 1, false, 0, false, draft);
+    DGPP_CUDA_OK(cudaHostAlloc(reinterpret_cast<void**>(&scratch), sizeof(uint16_t) * dgpp::kPickScratchElems(world),
                                cudaHostAllocDefault));
     arrive_once();
-    EagerEngineAdapter<ErgoModel> eng(&m, 1,
-                                      dgpp::make_fabric_pick(bus, r, kWorld, scratch, cfg.vocab_size, wait_timeout_ms()));
+    EagerEngineAdapter<ErgoModel> eng(
+        &m, 1, dgpp::make_fabric_pick(bus, r, world, scratch, cfg.vocab_size, wait_timeout_ms()));
     out->blocks = blocks_of(m, eng);
     require(reducer.conf_broadcasts == 0,
             "ordinary TP world=2 should not issue hybrid confidence broadcasts");
@@ -452,19 +452,28 @@ void rank_work(int r, const ErgoConfig& cfg, const std::string& dir, const std::
   }
 }
 
-Blocks world2_blocks(const ErgoConfig& cfg, const std::string& dir, const std::string& draft, uint16_t port) {
-  std::vector<std::unique_ptr<CollectiveBus>> buses = start_world(kWorld, port);
+Blocks world_blocks(int world, const ErgoConfig& cfg, const std::string& dir,
+                    const std::string& draft, uint16_t port) {
+  std::vector<std::unique_ptr<CollectiveBus>> buses = start_world(world, port);
   require(!buses.empty(), "the loopback bus world failed to start");
-  std::vector<RankOutcome> outs(kWorld);
-  ConstructBarrier barrier(kWorld);
+  std::vector<RankOutcome> outs(static_cast<size_t>(world));
+  ConstructBarrier barrier(world);
   std::vector<std::thread> workers;
-  for (int r = 0; r < kWorld; ++r)
-    workers.emplace_back(rank_work, r, std::cref(cfg), std::cref(dir), std::cref(draft), buses[static_cast<size_t>(r)].get(),
-                         &barrier, &outs[static_cast<size_t>(r)]);
+  for (int r = 0; r < world; ++r)
+    workers.emplace_back(rank_work, r, world, std::cref(cfg), std::cref(dir), std::cref(draft),
+                         buses[static_cast<size_t>(r)].get(), &barrier,
+                         &outs[static_cast<size_t>(r)]);
   for (auto& t : workers) t.join();
   for (const auto& o : outs) require(o.error.empty(), o.error);
-  require(outs[1].blocks == outs[0].blocks, "the ranks of a world propose different blocks");
+  for (int r = 1; r < world; ++r)
+    require(outs[static_cast<size_t>(r)].blocks == outs[0].blocks,
+            "the ranks of a world propose different blocks");
   return outs[0].blocks;
+}
+
+Blocks world2_blocks(const ErgoConfig& cfg, const std::string& dir, const std::string& draft,
+                     uint16_t port) {
+  return world_blocks(kWorld, cfg, dir, draft, port);
 }
 
 // The proposals two drafts of one function share: a block counts up to its
@@ -536,6 +545,33 @@ DGPP_TEST(ergo_draft_packs_are_one_function_at_worlds_1_and_2) {
   same_function(exl3_2, exl3_1, "the EXL3 pack, world 2 against world 1");
   same_function(head_2, head_1, "the head pack, world 2 against world 1");
   head_follows(head_2, exl3_2, "world 2, the head pack");
+}
+
+DGPP_TEST(ergo_draft_uneven_head_uses_whole_rotation_blocks) {
+  const ErgoConfig cfg = ergofx::tiny_config();
+  const std::string dir = "ergo_draft_target_fixture";
+  ergofx::write_fixture(dir);
+  const DraftDirs drafts = write_drafts(cfg, 384);
+  const Blocks reference = world1_blocks(cfg, dir, drafts.head);
+  const Blocks split = world2_blocks(cfg, dir, drafts.head, kPort + 8);
+  same_function(split, reference, "the head pack, 256 and 128 rows against one rank");
+}
+
+// An uneven world: three ranks hold the draft's 4 key/value
+// heads as 2/1/1 and its 32 MLP blocks as 10/11/11, and the projection's
+// rows stay whole on every rank (2048 is not three whole 128-row shares).
+// The small head pack has only two blocks for these three ranks.
+DGPP_TEST(ergo_draft_is_one_function_at_an_uneven_world_of_3) {
+  const ErgoConfig cfg = ergofx::tiny_config();
+  const std::string dir = "ergo_draft_target_fixture";
+  ergofx::write_fixture(dir);
+  const DraftDirs drafts = write_drafts(cfg);
+  const Blocks bf16_1 = world1_blocks(cfg, dir, drafts.bf16);
+  const Blocks exl3_1 = world1_blocks(cfg, dir, drafts.exl3);
+  const Blocks bf16_3 = world_blocks(3, cfg, dir, drafts.bf16, kPort + 6);
+  const Blocks exl3_3 = world_blocks(3, cfg, dir, drafts.exl3, kPort + 7);
+  same_function(bf16_3, bf16_1, "the bf16 checkpoint, world 3 against world 1");
+  same_function(exl3_3, exl3_1, "the EXL3 pack, world 3 against world 1");
 }
 
 // A snapshot behind a multi-row step carries the draft's context too. The

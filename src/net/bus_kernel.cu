@@ -626,7 +626,7 @@ namespace {
 __global__ __launch_bounds__(kConsumerThreads) void bus_allreduce_kernel(
     BusAllReduceView v, int my_rank, const __nv_bfloat16* src,
     __nv_bfloat16* dst, uint32_t elems, uint32_t ctl_seq,
-    BusAllReduceCtl* ctl, uint64_t deadline_cycles) {
+    BusEagerCtl* ctl, uint64_t deadline_cycles) {
   dgpp_pdl_wait();
   using BlockRef = cuda::atomic_ref<int, cuda::thread_scope_block>;
   using SysRef = cuda::atomic_ref<uint64_t, cuda::thread_scope_system>;
@@ -916,7 +916,6 @@ __global__ __launch_bounds__(Threads) void bus_allreduce_graph_kernel(
   __shared__ uint64_t s_hash[Threads / 32];  // per-warp fold partials
   __shared__ uint64_t s_hash_want;   // the claimed door's placement-gate hash
   __shared__ int s_gate_matched;     // 1 once the payload folds to s_hash_want
-  __shared__ int s_round;            // claim records filled so far
   // One election per PEER per round (2026-09-19; the eager kernel elects
   // one cell per round): 0 none, >0 = flat cell index + 1. The decode
   // timeline's claim gaps were pinned at one round's length — 7-10 us, none
@@ -930,7 +929,6 @@ __global__ __launch_bounds__(Threads) void bus_allreduce_graph_kernel(
   // hashes, how many are left, and the per-peer fold partials.
   __shared__ int s_pending[kBusMaxPeers];
   __shared__ uint64_t s_want[kBusMaxPeers];
-  __shared__ uint32_t s_len[kBusMaxPeers];  // the claimed door's len, as the claimant read it
   __shared__ int s_pending_left;
   __shared__ uint64_t s_hash_multi[kBusMaxPeers * (Threads / 32)];
   __shared__ int s_stop;  // any exit condition
@@ -942,7 +940,6 @@ __global__ __launch_bounds__(Threads) void bus_allreduce_graph_kernel(
   if (threadIdx.x == 0) {
     s_stop = 0;
     s_failed = 0;
-    s_round = 0;
   }
   __syncthreads();
 
@@ -1030,7 +1027,6 @@ __global__ __launch_bounds__(Threads) void bus_allreduce_graph_kernel(
                                             cuda::memory_order_relaxed,
                                             cuda::memory_order_relaxed)) {
           s_seq[peer] = seq;
-          s_len[peer] = d0.y;
           s_words[peer] = d0.y / 8;
           s_half_words[peer] = (d0.y & 4u) != 0;
           s_want[peer] = static_cast<uint64_t>(d1.x) | (static_cast<uint64_t>(d1.y) << 32);
@@ -1112,16 +1108,6 @@ __global__ __launch_bounds__(Threads) void bus_allreduce_graph_kernel(
           for (int cp = 0; cp < static_cast<int>(kBusMaxPeers); ++cp) {
             s_pending[cp] = 0;
             if (pending[cp] == 0) continue;
-            if (spin == 0) {
-              // The claim record (the hunt's stall dump reads it): the
-              // kernel's ACTUAL cell + its door's triple, as claimed.
-              const int rn = s_round < static_cast<int>(kBusMaxPeers) ? s_round : static_cast<int>(kBusMaxPeers) - 1;
-              ctl->dbg_cl_cell[rn] = static_cast<uint32_t>(s_go[cp]);
-              ctl->dbg_cl_len[rn] = s_len[cp];
-              ctl->dbg_cl_seq[rn] = s_seq[cp];
-              ctl->dbg_cl_hash[rn] = static_cast<uint32_t>(s_want[cp] & 0xFFFFFFFFu);
-              s_round = rn + 1;
-            }
             // PLACEMENT gate (the eager kernel's — see there), per peer:
             // against the door's hash as the claimant read it (s_want).
             if (totals[cp] != s_want[cp]) {
@@ -1188,15 +1174,6 @@ __global__ __launch_bounds__(Threads) void bus_allreduce_graph_kernel(
       if (threadIdx.x == 0) {
         s_hash_want = sys_load_u64(&door->hash);
         s_gate_matched = 0;
-        // The claim record for this round (the hunt's stall dump reads it):
-        // the kernel's ACTUAL cell + its door's triple.
-        const int rn = s_round < static_cast<int>(kBusMaxPeers) ? s_round : static_cast<int>(kBusMaxPeers) - 1;
-        ctl->dbg_cl_cell[rn] = static_cast<uint32_t>(cell + 1);
-        ctl->dbg_cl_len[rn] = sys_load_u32(&door->len);
-        ctl->dbg_cl_seq[rn] = s_seq[peer];
-        ctl->dbg_cl_hash[rn] = static_cast<uint32_t>(
-            sys_load_u64(&door->hash) & 0xFFFFFFFFu);
-        s_round = rn + 1;
       }
       __syncthreads();
       uint64_t total_hash = 0;
@@ -1289,7 +1266,7 @@ cudaError_t launch_bus_consumer(const BusRecvView& view,
 cudaError_t launch_bus_allreduce(const BusAllReduceView& v, int my_rank,
                                    const __nv_bfloat16* src, __nv_bfloat16* dst,
                                    uint32_t elems, uint32_t ctl_seq,
-                                   BusAllReduceCtl* ctl,
+                                   BusEagerCtl* ctl,
                                    uint64_t deadline_cycles,
                                    cudaStream_t stream) {
   bus_allreduce_kernel<<<1, kConsumerThreads, 0, stream>>>(
@@ -1654,7 +1631,7 @@ __global__ __launch_bounds__(Threads) void bus_allreduce_write_kernel(
       atomicAdd_system(&cell->dbg_gate_waits, s_gate_waits);
       atomicAdd_system(&cell->dbg_gate_spins, s_gate_spins);
     }
-    rec.status = s_abort != 0 ? 1u : 0u;
+    if (s_abort) cell->write_failed[blockIdx.x] = 1;
     rec.gt_done = globaltimer_ns();
     __threadfence_system();
     cuda::atomic_ref<uint32_t, cuda::thread_scope_system> done(rec.done);
@@ -1677,11 +1654,19 @@ __device__ __forceinline__ uint32_t sys_load_acquire_u32(const uint32_t* p) {
 
 constexpr int kFlagThreads = 32 * static_cast<int>(kBusFlagWarpsPerBlock);
 
+template <bool Profile>
 __device__ __forceinline__ void wait_flag_generation(const uint32_t* flag, uint32_t gen, uint64_t start,
                                                      uint64_t deadline_cycles, const BusAllReduceCtl* cell,
-                                                     volatile int* abort) {
+                                                     volatile int* abort, uint64_t& observed) {
   uint32_t spin = 0;
-  while (sys_load_acquire_u32(flag) != gen) {
+  for (;;) {
+    if (sys_load_acquire_u32(flag) == gen) {
+      // Sample on the successful poll, before the warp reconverges or
+      // the CTA waits for other peers. This is a local upper bound on
+      // arrival, especially for parts polled after an earlier fold.
+      if constexpr (Profile) observed = globaltimer_ns();
+      break;
+    }
     if ((++spin & 1023u) == 0u &&
         (clock64() - start > deadline_cycles || sys_load_u64(&cell->done_seq) == gen)) {
       *abort = 1;
@@ -1690,7 +1675,7 @@ __device__ __forceinline__ void wait_flag_generation(const uint32_t* flag, uint3
   }
 }
 
-template <int Threads, class View>
+template <int Threads, class View, bool Profile = false>
 __global__ __launch_bounds__(Threads) void bus_allreduce_flag_kernel(
     View v, int my_rank, const __nv_bfloat16* src_bf, __nv_bfloat16* dst_bf,
     uint32_t elems, BusAllReduceCtl* cell, BusWriteBlockRecord* recs, uint64_t deadline_cycles) {
@@ -1768,6 +1753,7 @@ __global__ __launch_bounds__(Threads) void bus_allreduce_flag_kernel(
   }
   bool failed = false;
   for (uint32_t s = 0; s < parts; ++s) {
+    uint64_t observed = 0;
     // A lane whose run ends before this part carries no flag for it.
     if (flag_thread && s * part_chunks < flag_run && *reinterpret_cast<volatile int*>(&s_abort) == 0) {
       if constexpr (Partitioned) {
@@ -1781,13 +1767,19 @@ __global__ __launch_bounds__(Threads) void bus_allreduce_flag_kernel(
             const auto* end = rv.write_ring + static_cast<size_t>(row) * rv.write_row_bytes +
                               static_cast<size_t>(hi) * kBusWriteChunkBytes;
             const uint32_t* flag = reinterpret_cast<const uint32_t*>(end) - 2;  // last transmitted generation
-            wait_flag_generation(flag, gen, start, deadline_cycles, cell, &s_abort);
+            wait_flag_generation<Profile>(flag, gen, start, deadline_cycles, cell, &s_abort, observed);
           }
         }
       } else {
         const uint32_t* flag = flag_row + static_cast<size_t>(s) * (kBusWriteFlagStride / sizeof(uint32_t));
-        wait_flag_generation(flag, gen, start, deadline_cycles, cell, &s_abort);
+        wait_flag_generation<Profile>(flag, gen, start, deadline_cycles, cell, &s_abort, observed);
       }
+    }
+    if constexpr (Profile) {
+      // Explicitly overwrite clipped slots on every replay. Only block
+      // zero samples into the spare records, ordered by its done release.
+      if (blockIdx.x == 0 && flag_thread)
+        recs[bus_flag_observation_record(s, flag_l)].gt_peer[flag_p] = observed;
     }
     __syncthreads();
     if constexpr (Partitioned) {
@@ -1830,7 +1822,7 @@ __global__ __launch_bounds__(Threads) void bus_allreduce_flag_kernel(
       atomicAdd_system(&cell->dbg_gate_waits, s_gate_waits);
       atomicAdd_system(&cell->dbg_gate_spins, s_gate_spins);
     }
-    rec.status = s_abort != 0 ? 1u : 0u;
+    if (s_abort) cell->write_failed[blockIdx.x] = 1;
     rec.gt_done = globaltimer_ns();
     for (int p = 0; p < v.send_peers; ++p) rec.gt_peer[p] = rec.gt_done;  // every peer's chunks folded
     cuda::atomic_ref<uint32_t, cuda::thread_scope_system> done(rec.done);
@@ -1844,9 +1836,13 @@ cudaError_t launch_bus_allreduce_flag(const BusAllReduceGraphView& v, int my_ran
                                       const __nv_bfloat16* src, __nv_bfloat16* dst,
                                       uint32_t elems, BusAllReduceCtl* cell,
                                       BusWriteBlockRecord* recs, uint64_t deadline_cycles,
-                                      cudaStream_t stream) {
-  bus_allreduce_flag_kernel<kFlagThreads><<<bus_flag_blocks(elems), kFlagThreads, 0, stream>>>(
-      v, my_rank, src, dst, elems, cell, recs, deadline_cycles);
+                                      cudaStream_t stream, bool detailed) {
+  if (detailed)
+    bus_allreduce_flag_kernel<kFlagThreads, BusAllReduceGraphView, true>
+        <<<bus_flag_blocks(elems), kFlagThreads, 0, stream>>>(v, my_rank, src, dst, elems, cell, recs, deadline_cycles);
+  else
+    bus_allreduce_flag_kernel<kFlagThreads><<<bus_flag_blocks(elems), kFlagThreads, 0, stream>>>(
+        v, my_rank, src, dst, elems, cell, recs, deadline_cycles);
   return cudaGetLastError();
 }
 
@@ -1854,12 +1850,16 @@ cudaError_t launch_bus_allreduce_flag(const BusTokenGraphView& v, int my_rank,
                                       const __nv_bfloat16* src, __nv_bfloat16* dst,
                                       uint32_t elems, BusAllReduceCtl* cell,
                                       BusWriteBlockRecord* recs, uint64_t deadline_cycles,
-                                      cudaStream_t stream) {
+                                      cudaStream_t stream, bool detailed) {
   if (!v.partition.width)
     return launch_bus_allreduce_flag(static_cast<const BusAllReduceGraphView&>(v), my_rank, src, dst,
-                                     elems, cell, recs, deadline_cycles, stream);
-  bus_allreduce_flag_kernel<kFlagThreads><<<bus_flag_blocks(elems), kFlagThreads, 0, stream>>>(
-      v, my_rank, src, dst, elems, cell, recs, deadline_cycles);
+                                     elems, cell, recs, deadline_cycles, stream, detailed);
+  if (detailed)
+    bus_allreduce_flag_kernel<kFlagThreads, BusTokenGraphView, true>
+        <<<bus_flag_blocks(elems), kFlagThreads, 0, stream>>>(v, my_rank, src, dst, elems, cell, recs, deadline_cycles);
+  else
+    bus_allreduce_flag_kernel<kFlagThreads><<<bus_flag_blocks(elems), kFlagThreads, 0, stream>>>(
+        v, my_rank, src, dst, elems, cell, recs, deadline_cycles);
   return cudaGetLastError();
 }
 
@@ -3040,7 +3040,7 @@ cudaError_t bus_globaltimer_offset(int64_t* offset_ns, uint64_t* uncertainty_ns)
   return cudaSuccess;
 }
 
-cudaError_t bus_preload_kernels() {
+cudaError_t bus_preload_kernels(bool detailed) {
   // cudaFuncGetAttributes forces the lazy loader to materialize a kernel
   // NOW, while nothing spins on the device — see the header for why that
   // matters (a kernel's first launch otherwise waits for an idle device,
@@ -3062,6 +3062,13 @@ cudaError_t bus_preload_kernels() {
       reinterpret_cast<const void*>(bus_warm_work_kernel),
       reinterpret_cast<const void*>(bus_globaltimer_stamp_kernel),
   };
+  if (detailed) {
+    for (const void* k : {reinterpret_cast<const void*>(bus_allreduce_flag_kernel<kFlagThreads, BusTokenGraphView, true>),
+                          reinterpret_cast<const void*>(bus_allreduce_flag_kernel<kFlagThreads, BusAllReduceGraphView, true>)}) {
+      const cudaError_t err = cudaFuncGetAttributes(&attr, k);
+      if (err != cudaSuccess) return err;
+    }
+  }
   for (const void* k : kernels) {
     const cudaError_t err = cudaFuncGetAttributes(&attr, k);
     if (err != cudaSuccess) return err;

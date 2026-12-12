@@ -819,7 +819,7 @@ void scenario_allreduce_done_before_posted() {
   const size_t elems = 4096;
   int failures = 0;
   for (const int world : {2, 4, 5}) {
-    const uint16_t port = world == 2 ? 29906 : (world == 4 ? 29907 : 29919);
+    const uint16_t port = world == 2 ? 29906 : world == 4 ? 29907 : 29919;
     std::vector<std::unique_ptr<CollectiveBus>> world_buses =
         start_world(world, port, /*one_lane=*/false,
                     /*rank0_pass_delay_us=*/300);
@@ -1718,6 +1718,8 @@ int allreduce_graph_rank_work(CollectiveBus& bus, int world, int my_rank,
   } else {
     if (my_rank == 0) {
       std::string pin_error;
+      if (bus.graph_release_recordings(&pin_error))
+        fail("allowed releasing recordings during capture");
       if (bus.graph_replay_arm(&pin_error) ||
           pin_error.find("no recorded graph") == std::string::npos)
         fail("arm during an open session not rejected: " + pin_error);
@@ -1787,10 +1789,11 @@ int allreduce_graph_rank_work(CollectiveBus& bus, int world, int my_rank,
     // waiting for the previous window.
     cudaGraph_t alt_graph = nullptr;
     cudaGraphExec_t alt_exec = nullptr;
+    constexpr int alt_variant = dgpp::net::kBusMaxGraphVariants - 1;
     const int alt_gens = gens_per_step - 3;
     const size_t alt_elems = std::max<size_t>(2, (elems / 2) & ~size_t{1});
     if (failures == 0) {
-      if (!bus.graph_record_begin(&error, /*variant=*/1)) {
+      if (!bus.graph_record_begin(&error, alt_variant)) {
         fail("second graph variant record_begin rejected: " + error);
       } else {
         const cudaError_t cap = cudaStreamBeginCapture(
@@ -1825,7 +1828,7 @@ int allreduce_graph_rank_work(CollectiveBus& bus, int world, int my_rank,
       std::vector<uint16_t> got(elems, 0);
       std::vector<uint16_t> bulk_got(bulk_elems, 0);
       const uint64_t completions_before = bus.completion_epoch().load();
-      if (!bus.graph_replay_arm(&error, /*variant=*/1)) {
+      if (!bus.graph_replay_arm(&error, alt_variant)) {
         fail("second graph variant arm rejected: " + error);
       } else if (cudaGraphLaunch(alt_exec, stream) != cudaSuccess ||
                  cudaStreamSynchronize(stream) != cudaSuccess) {
@@ -1853,6 +1856,8 @@ int allreduce_graph_rank_work(CollectiveBus& bus, int world, int my_rank,
         // and coll_mu-serialized, so pinning here is race-free.
         if (replay == 3 && my_rank == 0) {
           std::string pin_error;
+          if (bus.graph_release_recordings(&pin_error))
+            fail("allowed releasing recordings during an armed replay");
           if (bus.allreduce(dev_src, dev_dst, elems, &pin_error) != 0 ||
               pin_error.find("armed") == std::string::npos)
             fail("eager allreduce during an armed window not rejected: " +
@@ -1984,7 +1989,7 @@ int allreduce_graph_rank_work(CollectiveBus& bus, int world, int my_rank,
     }
     // ---- the pipelined replay: two windows armed at once --
     // The engine arms the NEXT replay's window while the previous replay
-    // still runs, on the other variant. Variant 1 then variant 0, both
+    // still runs, on the other variant. The last variant then variant 0, both
     // launched back to back on the stream before either is finished; a
     // third arm is rejected (two windows live), an arm of a live variant
     // is rejected, the eager gate stays closed, and the finishes retire
@@ -1993,16 +1998,16 @@ int allreduce_graph_rank_work(CollectiveBus& bus, int world, int my_rank,
     if (exec != nullptr && alt_exec != nullptr && failures == 0) {
       std::vector<uint16_t> got(elems, 0);
       for (int round = 0; round < 6 && failures == 0; ++round) {
-        if (!bus.graph_replay_arm(&error, /*variant=*/1)) {
-          fail("pipelined arm (variant 1) rejected: " + error);
+        if (!bus.graph_replay_arm(&error, alt_variant)) {
+          fail("pipelined arm (last variant) rejected: " + error);
           break;
         }
         if (cudaGraphLaunch(alt_exec, stream) != cudaSuccess) {
-          fail("pipelined launch (variant 1) failed");
+          fail("pipelined launch (last variant) failed");
           break;
         }
         if (!bus.graph_replay_arm(&error, /*variant=*/0)) {
-          fail("pipelined arm (variant 0) while variant 1 is live rejected: " +
+          fail("pipelined arm (variant 0) while last variant is live rejected: " +
                error);
           break;
         }
@@ -2012,7 +2017,7 @@ int allreduce_graph_rank_work(CollectiveBus& bus, int world, int my_rank,
         }
         if (round == 0 && my_rank == 0) {
           std::string pin_error;
-          if (bus.graph_replay_arm(&pin_error, /*variant=*/1) ||
+          if (bus.graph_replay_arm(&pin_error, alt_variant) ||
               pin_error.find("already armed") == std::string::npos)
             fail("a third window was not rejected: " + pin_error);
           if (bus.allreduce(dev_src, dev_dst, elems, &pin_error) != 0 ||
@@ -2025,8 +2030,8 @@ int allreduce_graph_rank_work(CollectiveBus& bus, int world, int my_rank,
           break;
         }
         if (!bus.graph_replay_finish(30000, &error)) {
-          fail("pipelined finish (variant 1's window) rejected: " + error);
-          bus.dump_graph_cells("pipelined finish 1");
+          fail("pipelined finish (last variant's window) rejected: " + error);
+          bus.dump_graph_cells("pipelined finish last");
           break;
         }
         if (round == 0 && my_rank == 0) {
@@ -2070,6 +2075,10 @@ int allreduce_graph_rank_work(CollectiveBus& bus, int world, int my_rank,
     if (alt_exec != nullptr) cudaGraphExecDestroy(alt_exec);
     if (alt_graph) cudaGraphDestroy(alt_graph);
     if (graph) cudaGraphDestroy(graph);
+    if (failures == 0) {
+      if (!bus.graph_release_recordings(&error)) fail("releasing idle recordings: " + error);
+      else if (bus.graph_replay_arm(&error)) fail("armed a released recording");
+    }
   }
 
   cudaFree(dev_src);
@@ -2095,8 +2104,8 @@ void scenario_allreduce_graph() {
   const int gens_per_step = 12;
   const int replays = 8;
 
-  for (const int world : {2, 4, 5}) {
-    const uint16_t port = world == 2 ? 29906 : (world == 4 ? 29907 : 29919);
+  for (const int world : {2, 4, 5, 6}) {
+    const uint16_t port = world == 2 ? 29906 : world == 4 ? 29907 : 29914 + world;
     std::vector<std::unique_ptr<CollectiveBus>> world_buses =
         start_world(world, port);
     if (world_buses.empty()) {
@@ -2139,6 +2148,66 @@ void scenario_allreduce_graph() {
 
   g_failures += failures;
   DGPP_LOG_INFO("scenario allreduce_graph: {} total failures", g_failures);
+}
+
+// Force every block through the abort path with an absent peer. The last
+// lane of the last part must fit in the detailed slice. A guard record
+// right after the selected slice must survive even a full grid.
+void scenario_block_records() {
+  using namespace dgpp::net;
+  static_assert(bus_records_per_cell(BusLatencyTransport::kSend, BusProfiling::kOff) == 0);
+  static_assert(bus_records_per_cell(BusLatencyTransport::kFlag, BusProfiling::kTiming) == kBusFlagMaxBlocks);
+  static_assert(bus_records_per_cell(BusLatencyTransport::kFlag, BusProfiling::kOff) == kBusFlagMaxBlocks);
+  static_assert(bus_records_per_cell(BusLatencyTransport::kWrite, BusProfiling::kOff) == kBusWriteMaxBlocks);
+  constexpr uint32_t elems = 65536;
+  const size_t bytes = bus_write_row_bytes(2 * elems);
+  BusAllReduceCtl* cell = nullptr;
+  BusAllReduceGraphView view{};
+  uint8_t* empty = nullptr;
+  __nv_bfloat16* data = nullptr;
+  DGPP_CUDA_OK(cudaMallocHost(&cell, sizeof(*cell)));
+  DGPP_CUDA_OK(cudaMallocHost(&view.stage_row_base, bytes));
+  DGPP_CUDA_OK(cudaMalloc(&data, 2 * elems));
+  DGPP_CUDA_OK(cudaMemset(data, 0, 2 * elems));
+  DGPP_CUDA_OK(cudaMalloc(&empty, bytes));
+  DGPP_CUDA_OK(cudaMemset(empty, 0, bytes));
+  view.send_peers = 1;
+  view.recv_views = view.lanes_per_peer = kBusMaxLanes;
+  view.stage_row_bytes = static_cast<uint32_t>(bytes);
+  for (int lane = 0; lane < view.lanes_per_peer; ++lane) {
+    view.recv[lane].write_ring = empty;
+    view.recv[lane].write_row_bytes = view.stage_row_bytes;
+    view.recv[lane].write_flags = reinterpret_cast<uint32_t*>(empty);
+  }
+  for (auto transport : {BusLatencyTransport::kWrite, BusLatencyTransport::kFlag}) {
+    for (auto profile : {BusProfiling::kOff, BusProfiling::kDetailed}) {
+      const bool flag = transport == BusLatencyTransport::kFlag;
+      const bool detailed = profile == BusProfiling::kDetailed;
+      if (!flag && detailed) continue;
+      const size_t n = bus_records_per_cell(transport, profile);
+      BusWriteBlockRecord* recs = nullptr;
+      DGPP_CUDA_OK(cudaMallocHost(&recs, (n + 1) * sizeof(*recs)));
+      std::fill_n(recs, n + 1, BusWriteBlockRecord{});
+      for (size_t i = 0; i <= n; ++i) recs[i].gt_peer[0] = 42;
+      const auto guard = recs[n];
+      *cell = {};
+      cell->gen_seq = 1;
+      if (flag)
+        DGPP_CUDA_OK(launch_bus_allreduce_flag(view, 0, data, data, elems, cell, recs, 1, nullptr, detailed));
+      else
+        DGPP_CUDA_OK(launch_bus_allreduce_write(view, 0, data, data, elems, cell, recs, 1, nullptr));
+      DGPP_CUDA_OK(cudaDeviceSynchronize());
+      for (size_t b = 0; b < (flag ? kBusFlagMaxBlocks : kBusWriteMaxBlocks); ++b)
+        CHECK(recs[b].ready == 1 && recs[b].done == 1 && cell->write_failed[b], "missing block abort");
+      if (detailed) CHECK(recs[n - 1].gt_peer[0] == 0, "missing last flag observation");
+      CHECK(std::memcmp(&guard, &recs[n], sizeof(guard)) == 0, "wrote into next cell's records");
+      cudaFreeHost(recs);
+    }
+  }
+  cudaFree(empty);
+  cudaFree(data);
+  cudaFreeHost(view.stage_row_base);
+  cudaFreeHost(cell);
 }
 
 void scenario_graph_snapshot_hash() {
@@ -3187,6 +3256,7 @@ int main(int argc, char** argv) {
   // no loopback fabric needed).
   if (const char* f = std::getenv("DGPP_TEST_FILTER"); f && std::string(f) == "world_of_one")
     return g_failures == 0 ? 0 : 1;
+  scenario_block_records();
   scenario_graph_snapshot_hash();
   if (const char* f = std::getenv("DGPP_TEST_FILTER"); f && std::string(f) == "graph_snapshot_hash")
     return g_failures == 0 ? 0 : 1;
@@ -3224,41 +3294,6 @@ int main(int argc, char** argv) {
   }
   if (const char* f = std::getenv("DGPP_TEST_FILTER"); f && std::string(f) == "peer_devices") {
     scenario_peer_devices();
-    return g_failures == 0 ? 0 : 1;
-  }
-  if (const char* f = std::getenv("DGPP_TEST_FILTER");
-      f && std::string(f) == "world5") {
-    for (const BusLatencyTransport transport :
-         {BusLatencyTransport::kSend, BusLatencyTransport::kWrite, BusLatencyTransport::kFlag}) {
-      g_transport = transport;
-      const size_t elems = 4096;
-      const int world = 5;
-      std::vector<std::unique_ptr<CollectiveBus>> world_buses = start_world(world, 29919);
-      if (world_buses.empty()) {
-        DGPP_LOG_ERROR("world5 ({}) failed to start", transport_name());
-        ++g_failures;
-        continue;
-      }
-      std::vector<std::vector<uint16_t>> all_src(world);
-      for (int r = 0; r < world; ++r) fill_rank_bf16(&all_src[r], elems, r);
-      std::vector<uint16_t> want(elems, 0);
-      for (size_t i = 0; i < elems; ++i) {
-        float acc = 0.0f;
-        for (int r = 0; r < world; ++r) acc += dgpp::net::bf16_to_f32(all_src[r][i]);
-        want[i] = dgpp::net::bf16_from_f32_rne(acc);
-      }
-      std::vector<std::thread> workers;
-      std::vector<int> rank_failures(world, 0);
-      for (int r = 0; r < world; ++r)
-        workers.emplace_back([&, r] {
-          rank_failures[r] = allreduce_graph_rank_work(*world_buses[r], world, r, elems, 12, 6, &want);
-        });
-      for (auto& t : workers) t.join();
-      for (int r = 0; r < world; ++r) g_failures += rank_failures[r];
-      for (auto& bus : world_buses) bus->quiesce();
-      for (auto& bus : world_buses) bus->stop();
-      DGPP_LOG_INFO("world5 ({}): failures={}", transport_name(), g_failures);
-    }
     return g_failures == 0 ? 0 : 1;
   }
   if (const char* f = std::getenv("DGPP_TEST_FILTER");

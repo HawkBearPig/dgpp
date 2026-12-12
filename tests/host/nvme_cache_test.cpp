@@ -223,6 +223,18 @@ DGPP_TEST(nvme_cache_expert_parallel_changes_automatic_binding) {
   require(tp_binding != ep_binding,
           "flipping TP to EP changes the automatic NVMe binding at identical geometry");
 
+  auto exchange = tp;
+  exchange.ergo_activation_gather = true;
+  const auto digest = [](const dgpp::serve::WorldSettings& settings) {
+    return dgpp::serve::config_digest(dgpp::serve::canonical_world_config(settings, 29971));
+  };
+  const auto exchange_digest = digest(exchange);
+  require(exchange_digest != tp_digest && exchange_digest != ep_digest, "each placement has a distinct binding");
+  exchange.exl3_moe = {4, 3, 80};
+  require(digest(exchange) != exchange_digest, "the tuned kernel policy survives the canonical config refactor");
+  const auto peer = dgpp::serve::decode_journal_line(dgpp::serve::encode_journal_settings(exchange));
+  require(peer.settings && digest(peer.world_settings) == digest(exchange), "peer recovers tuned exchange identity");
+
   // Peer ranks decoding the journal settings record recover the identical EP binding.
   const auto decoded = dgpp::serve::decode_journal_line(dgpp::serve::encode_journal_settings(ep));
   require(decoded.settings && decoded.world_settings.expert_parallel,

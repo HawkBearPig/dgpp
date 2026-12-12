@@ -204,7 +204,7 @@ dtype and shape, and the loader checks a pack against that table before it
 reads a byte of payload. The kernels are compiled for routed widths 2 to 6
 and dense widths 5 and 6.
 
-## 3. Placement by world size W in {1, 2, 4}
+## 3. Placement by world size W
 
 Rank r holds query heads `[64r/W, +64/W)` with their key/value heads.
 
@@ -221,6 +221,22 @@ Slicing every expert, instead of giving whole experts to ranks, keeps a
 rank's bytes per token the same for every routing, so no rank waits on the
 busiest one. Every slice is a whole number of 128-value blocks, which the
 trellis form's rotations need.
+
+The release has eight key/value heads. The collective bus supports up to
+six ranks. Worlds of one, two and four keep the equal slices above.
+For other sizes, each key/value head stays with its eight query heads.
+The lowest ranks receive the remainder heads (2/2/1/1/1/1 at W = 6).
+The highest ranks receive the remainder 128-value intermediate blocks.
+At W = 6 the routed experts split 5/5/5/5/6/6 and the shared expert
+splits 10/10/11/11/11/11. The DSpark draft follows the same rules.
+Its optional output head and successor table split together at 128-row
+boundaries, with extra blocks on the lowest ranks.
+
+Each rank stores its own K/V planes and sliding windows. The widest
+slice determines the number of prefix slots and the NVMe page layout,
+so every rank can apply the same eviction and restore decisions.
+`ergo_tp_test`, `ergo_engine_test` and `ergo_draft_test` cover uneven
+worlds on loopback. The six-rank example uses the physical fabric.
 
 A layer costs two collectives. The attention fold carries one row of 8,192
 bf16 values per token. The feed-forward fold carries nine: a rank's
@@ -259,6 +275,20 @@ send 73,728. A gather moves bits, so a row's value is rounded once where
 the fold sums four rounded partials. On the test fixture the feed-forward
 half sits 3e-4 from the host reference with the exchange and 2.3e-3 with
 the partial rows.
+
+At a world that does not divide the widths the ranks' slices differ, and a
+gather needs every rank's unit to be the same size with the pieces at the
+same offsets. `ErgoExchangeLayout` fixes one layout for the world. A routed
+slice sits at a stride sized for the widest rank's piece and the shared
+slice behind the eight routed ones at a multiple of its own stride, so a
+narrower rank leaves the tail of its slots unused. The 8,192 output rows go
+out in whole 128-row blocks with the remainder on the lowest ranks, the
+opposite end from the intermediate remainder, and a rank's columns ride in
+a slot sized for the widest share. At W = 6 a routed slot is 768 values
+for pieces of 640 and 768, the shared slot 1,536 for 1,280 and 1,408, a
+token's unit 7,680 values, and the rows go 11/11/11/11/10/10 blocks. The
+dealt gathers of a prefill chunk reserve room for a stripe count the world
+does not divide. W = 2 and 4 keep the layout above and their images.
 
 A rank reads the same weight bytes per token under either placement, and
 each placement has a resident image of its own. A recorded decode pass
@@ -387,7 +417,7 @@ reply token for token and the next turn opens on the whole conversation.
 | `ergo_kernels_test` | every row kernel bitwise against a host statement of its arithmetic. The EXL3 expert kernels against the strict host oracle, stage by stage. Row results independent of the batch. The grouped form bitwise equal to the slot form |
 | `exl3_gemv_test` | the streaming core at Ergo's shapes and widths, 2-bit and 5-bit included |
 | `ergo_forward_test` | a five-layer synthetic checkpoint against a host reference written from Amazon's code: exact routes in every MoE layer, each half-layer within its rounding bound, at dense widths 6 and 5 |
-| `ergo_tp_test` | worlds of two and four ranks: bitwise agreement across ranks, the sharded embedding exact, each half-layer within bound of the reference |
+| `ergo_tp_test` | worlds of two to six ranks, uneven ones included, with and without the activation exchange: bitwise agreement across ranks, the sharded embedding exact, each half-layer within bound of the reference |
 | `ergo_decode_test` | the session surface: verify rows equal scalar steps bitwise, rollback, interleaved requests, ring wrap, prefix snapshots hot against cold, snapshots behind a multi-row step in both cache formats, the window's edge |
 | `ergo_engine_test` | the graph engine's transcripts equal the eager engine's |
 | `tools/ergo_reference_dump.py` | Amazon's Transformers implementation, layer by layer, on a pack's weights through an independent EXL3 decoder, compared with a state dump of the engine |
@@ -866,95 +896,53 @@ Open levers, largest first:
 * The shared expert's down projection is the one known-ahead matrix no
   window reaches.
 
-### Whole-expert EP mode (`engine.expert_parallel`)
+### Whole-expert parallelism
 
-Setting `"expert_parallel": true` in `engine` (or `--expert-parallel` on
-`ergo_forward_check`) switches Ergo's 63 MoE layers from tensor-parallel
-intermediate slicing to whole-expert sharding when `world_size > 1` and
-`num_experts % world_size == 0` (64 contiguous whole experts per rank at
-`world_size = 4`, full `local_inter = 4096`). Attention, the dense layer,
-the shared expert, the embeddings, the LM head and the DSpark draft keep
-their TP sharding. `engine.expert_parallel` is mutually exclusive with
-`engine.ergo_activation_gather`.
+Set `engine.expert_parallel` to `true` to distribute whole routed experts
+across two, four or five ranks. In `ergo_forward_check` use `--expert-parallel`.
+Leave `engine.ergo_activation_gather` off. The two placements require
+different down-projection layouts.
 
-* **No extra collective per layer:** every rank already owns the full
-  output of its local routed experts, so it runs per-expert RMSNorm,
-  `expert_scale`, and router-weighted summation locally
-  (`ergo_moe_ep_combine_routed`), then folds a single `2 * T * H` buffer
-  (`[y_routed | shared_partial]`) across ranks and finishes with
-  `ergo_moe_ep_finish`. That cuts MoE collective traffic by 4.5× (from
-  9 rows/token to 2 rows/token) and shrinks the latency slot by 3×
-  (from `9 * H` to `3 * H`, freeing ~285–500 MiB per node).
-* **Wide-block prefill:** `enqueue_ep_partials_grouped` uses the same
-  128-row `GroupedCore<kBits, 8>` wide blocks (`kWideMinRows = 65`) for
-  both routed and shared experts, with `exl3_preload_grouped_bf16_kernels()`
-  materializing dynamic SMEM attributes up front via `std::call_once`.
-* **Resident cache isolation:** EP images use loader format `3` (versus
-  `1` for TP and `2` for TP activation exchange) so EP and TP resident
-  images coexist cleanly under `~/.cache/dgpp/resident/`. Resident startup
-  takes ~32–36 s because each rank loads a quarter as many routed experts.
-* **Measured impact on four DGX Sparks (`Ergo-EXL3-3.08bpw`, `491,520`
-  FP8 KV, zero swap, pre-v0.3.5 TP baseline):**
-  * At `prefill_chunk_tokens: 1024`, `bulk_pace_gbps: 28`: cold prefill
-    drops from `5.086 / 19.318 / 78.460 s` (TP=4) to
-    `3.665 / 13.579 / 55.423 s` (+39–42%), while C1 decode is 39.05 vs
-    41.37 tok/s (−5.6% from single-token expert skew) and C4 wall rate
-    rises on code/JSON/math (+8.0% / +15.8% / +15.7%).
-  * Using the freed memory headroom for `prefill_chunk_tokens: 2048`
-    (`prefill_idle_budget_tokens: 2048`, `first_token_target_ms: 5000`,
-    `prefix_cache_gib: 0.5`) and `bulk_pace_gbps: 45` pushes cold prefill
-    to `3.286 / 12.197 / 48.924 s` (645 / 695 / 692 tok/s, +58–64% over
-    TP=4) with unchanged C1 decode and zero swap across all four ranks.
-  * On `Ergo-EXL3-3.23bpw`, the saved memory headroom supports raising
-    `kv_capacity` from `180,224` to `212,992` (+18.2%) at zero swap,
-    with cold prefill at `3.616 / 13.470 / 54.211 s` (`chunk = 1024`,
-    `bulk_pace_gbps = 45`) and C1 decode mean 38.64 tok/s.
+At four ranks, each owns 64 contiguous experts with all 4,096 intermediate
+values. The attention layers, dense MLP, shared expert, embeddings, output
+head and DSpark draft keep their tensor-parallel slices. Each rank
+normalizes, scales and combines its local routed results before the fold.
+The fold carries two rows per token, the routed sum and the shared
+expert's partial result. Ordinary TP carries nine. The embedding fold
+sets the latency slot size at three rows per token. Routed work per rank
+depends on which experts the router selects.
 
-### Hybrid `4+1` `EP=5` (`world_size = 5`, `engine.expert_parallel: true`)
+The grouped prefill kernels use 64- and 128-row tiles. Eight-bit weights
+use 64-row tiles to fit the device's shared memory. The loader sets the
+kernels' shared-memory attributes before starting the collectives.
 
-Because Ergo has 8 key/value heads (divisible by 1, 2, 4, 8 — not 5),
-extending EP to five DGX Sparks splits the world into `tp_world = 4`
-KV/attention ranks (`0..3`) plus one expert-only rank (`4`,
-`ep_only = true`):
+The resident layouts use separate format numbers (1 for ordinary TP,
+2 for activation exchange and 3 for EP). The automatic persistent NVMe
+binding also distinguishes all three because the reductions can round
+differently. An existing activation-exchange deployment gets a fresh
+automatic binding on the first boot with this change.
 
-* **Sharding & memory placement (`ergo_tp_world`, `ErgoLocalGeometry`):**
-  * Ranks `0..3` keep standard `TP=4` slices of attention (16 Q / 2 KV
-    heads), dense MLP, shared expert, embeddings, LM head, DSpark draft
-    and full/sliding KV caches, plus `51` whole routed experts each
-    (`204` total). Dropping 13 experts per KV rank frees ~20.5 GiB/rank
-    on `Ergo-EXL3-3.23bpw`, giving room for `>= 512K`–`1M` FP8 KV tokens
-    at zero swap.
-  * Rank `4` (`ep_only`) holds the remaining `52` whole routed experts
-    (`[51, 51, 51, 51, 52]`) plus replicated norms/gates/router/scales,
-    and **zero** KV cache planes, sliding-window rings, attention, dense
-    MLP, shared expert, embeddings, LM head (`vocab_count = 0`), or
-    DSpark layer weights (loading only `d2t` when the draft carries its
-    own head).
-* **Lockstep execution & collectives (`kBusMaxPeers = 4`):**
-  * All 5 ranks participate in every `CollectiveBus` fold (`kSend`,
-    `kWrite`, `kFlag`, CUDA graph nodes, and bulk RS/AG). Rank `4`
-    contributes zeros via the PDL-wired `ergo_zero_bf16` kernel on
-    non-MoE folds (embedding, attention, dense MLP, shared expert
-    partial, DSpark layers and tap projection), keeping 0 memcpy/memset
-    nodes in captured decode graphs and bitwise-identical residuals
-    across all 5 ranks.
-  * Rank `4` keeps `KvPool`'s `PagedBlockTable` with zero-byte KV planes
-    so `Scheduler` admission, prefix-cache eviction, attach-within, and
-    block accounting stay deterministic and identical across all 5 ranks
-    (`ErgoFamily::model_snapshot_bytes` aligns `prefix_slots` with rank 0
-    while `PrefixArena` allocates only 16-byte stamps on rank `4`).
-  * `DevicePicker`, `device_sample_local`, `bus_greedy_pick_rows`,
-    `bus_sampling_fold`, and `dflash2_topk_stage` accept `vocab_count = 0`
-    and round odd-world wire tables to even bf16 element counts.
-* **Topology-agnostic physical fabric (5-ring and 5-chain):**
-  * The binary is 100% topology-agnostic — physical link routing is
-    configured purely via `.env` (`DGPP_RANK_PEER_DEVICES`) and switchless
-    `tc flower` L2 forwarding rules.
-  * **Recommended production topology (closed 5-ring):** max 2 hops
-    between any pair, every node uses 2 × 200 GbE ports symmetrically
-    (400 Gb/s/node), and all 4 peers stay reachable over at most 1 relay.
-  * **Validation topology (open 5-chain):** supported with the same
-    binary for validation testing (max 4 hops end-to-end; interior relay
-    links carry up to 6 peer pairs, so expect higher bulk contention and
-    use lower `bulk_pace_gbps` when benchmarking a chain).
-  * Ready template: `deploy/cluster_ergo_exl3-3.23bpw_w5_ep.example.json`.
+### Five ranks with four tensor-parallel shards
+
+With five nodes and `engine.expert_parallel` off, all five ranks take
+tensor-parallel slices, including uneven K/V head counts of 2/2/2/1/1.
+With it on, four ranks carry attention and all five own routed experts.
+
+| Ranks | Routed experts per rank | Key/value heads per rank | Other state |
+|---|---:|---:|---|
+| 0–3 | 51 | 2 | Four-way slices of the dense and shared layers, embeddings, output head and DSpark draft |
+| 4 | 52 | 0 | Replicated router and scales, block table, and draft vocabulary mapping when needed |
+
+Rank 4 participates in the same collective sequence, contributing zeros
+to the attention, shared and vocabulary operations. Rank 0 broadcasts
+DSpark confidence scores so every rank picks the same verification depth.
+Rank 4 tracks prefix block ownership and persists token IDs and metadata.
+Its slab uses the same page numbering as the other ranks while skipping
+their K/V payloads. Other models can have no paged K/V planes and still
+need to persist their recurrent states.
+
+The [five-node example](../deploy/cluster_ergo_exl3-3.23bpw_w5_ep.example.json)
+sets four request slots, 524,288 FP8 K/V tokens and a 0.5 GiB prefix cache.
+The NVMe tier is optional. The example uses automatic bus pacing. The
+contributor exercised an open chain. Throughput on a closed five-node
+ring remains unmeasured.

@@ -95,10 +95,14 @@ DGPP_TEST(ergo_tp_geometry_at_the_deployment_worlds) {
       dgpp::ergo_tp_validate_geometry(cfg, r, world, false);
       dgpp::ergo_tp_validate_geometry(cfg, r, world, true);
     }
-  // Hybrid 4+1 EP=5: refused in TP mode, accepted in EP mode with tp_world=4.
+  // World five uses all ranks for ordinary TP and four TP ranks in hybrid EP.
   require(dgpp::ergo_tp_world(cfg, 5, true) == 4, "EP world=5 selects 4+1 (tp_world=4)");
   for (int r = 0; r < 5; ++r) dgpp::ergo_tp_validate_geometry(cfg, r, 5, true);
-  for (const int world : {3, 5, 16}) {
+  // Every world up to the key/value heads: the heads and the 128-blocks go
+  // out unevenly where the world does not divide them (3, 5, 6 and 7).
+  for (const int world : {1, 2, 3, 4, 5, 6, 7, 8})
+    for (int r = 0; r < world; ++r) dgpp::ergo_tp_validate_geometry(cfg, r, world);
+  for (const int world : {9, 16}) {
     bool refused = false;
     try {
       dgpp::ergo_tp_validate_geometry(cfg, 0, world, false);

@@ -604,9 +604,10 @@ inline std::vector<int32_t> bus_greedy_pick_rows(
   // Before the generation-gated claim this raced a peer's in-flight
   // collective kernel (corruption or stall, whichever way the claim
   // fell); the gate pins the claim to this collective's doorbells.
-  const size_t raw_elems =
-      static_cast<size_t>(rows) * world * kPickSlotsPerRank;
-  const size_t gather_elems = raw_elems + (raw_elems & 1);  // even bf16 count for the bus
+  // An odd world's rows give an odd count: the bus folds an even number of
+  // bf16 values, so one zero slot rides along (kPickScratchElems is even).
+  const size_t gather_used = static_cast<size_t>(rows) * world * kPickSlotsPerRank;
+  const size_t gather_elems = gather_used + (gather_used & 1);
   const auto allreduce_wait = [&](std::string* err) -> uint64_t {
     const uint64_t id = bus.allreduce(scratch, scratch, gather_elems, err);
     if (id == 0) return 0;

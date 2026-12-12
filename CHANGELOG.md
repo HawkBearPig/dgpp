@@ -3,6 +3,59 @@
 The history by milestone. `PLAN.md` has the milestones' exit gates;
 project procedures and design guidance live in `docs/`.
 
+## Unreleased
+
+- **The activation exchange works at an uneven world.**
+  `engine.ergo_activation_gather` refused a world that does not divide the
+  hidden size. One layout per world now gives every rank's unit the same
+  size, with slots sized for the widest rank, and the output rows go out in
+  whole 128-row blocks. Worlds 2 and 4 keep their layout and images. On six
+  Sparks with a 3.79 bpw pack a 27,510-token prompt reads at 715 tokens/s
+  against 607 and a 109,817-token one at 660 against 566; four requests at
+  once decode at 62.8 tokens/s in total against 58.5, and a request alone
+  takes about 3 % longer a pass. The six-node template turns the exchange
+  on.
+- **Ergo runs on a world that does not divide its heads or widths.** Worlds
+  were 1, 2 and 4; any world up to the eight key/value heads now loads.
+  Key/value heads go out whole with the remainder on the lowest ranks, the
+  intermediate widths in whole 128-value blocks with the remainder on the
+  highest, and the DSpark draft by the same rule. Worlds 1, 2 and 4 keep
+  their slices and their resident images. The bus carries up to five peers
+  and `bus_check` accepts a world of six. Checked on six Sparks with the
+  3.25 bpw pack and a 3.79 bpw pack.
+  `deploy/cluster_ergo_exl3-3.79bpw_w6.example.json` serves the 3.79 bpw
+  pack (`Jerrith2/Ergo-EXL3-3.79bpw`) on six Sparks with a 1,048,576-token
+  K/V pool, the whole context.
+- **A tool call no longer pays for another tool's constrained argument.**
+  A `pattern`, a `format`, a `multipleOf` or a container-valued `enum`
+  anywhere in a request's schemas sent every position of every tool call
+  through a walk of the whole vocabulary, 100 to 130 ms a mask on Ergo's
+  262,144 ids. An agent whose tool list held one such argument wrote all
+  of its calls at a fraction of the usual rate. The mask now walks the
+  vocabulary only while the text is inside such a string or enum, and
+  reads the per-vocabulary tables everywhere else. A request decoding
+  alone at a reduced draft depth also computes only the mask rows that
+  pass verifies. On the 3.08 bpw Ergo template a request that writes a
+  file through a `write` tool, listed beside two tools with a pattern,
+  formats and `multipleOf`, decodes at 46.7 tokens/s against 11.5 (87 ms
+  a pass against 353) and writes the same text. A tool list without these
+  keywords decodes as before. A mask inside a constrained string still
+  walks the vocabulary and takes 2 to 40 ms there.
+- **The JSON mask agrees with the exhaustive mask in five more places.**
+  None of them needs the keywords above, and the first shows up in
+  ordinary tool calls. At a key of an object that declares properties and
+  leaves `additionalProperties` open (the items of a todo list, say), the
+  mask kept the answer of an earlier key byte and allowed tokens that end
+  the key and open a value of the wrong type. Where an `anyOf` puts a string
+  `enum` beside a free string, a token that ends the string was judged
+  without the bytes before its quote. An integer alternative listed before
+  a bounded number let a fraction through. After a finished numeric `enum`
+  value the mask refused a token that carries the comma together with the
+  next quote or value. After the finished document it allowed a whitespace
+  token longer than the 16 bytes the lexer accepts. Random schemas walked
+  on the Ergo, Qwen3.8-Flash-Next and GLM-5.3-Flash vocabularies agree
+  with the exhaustive mask at all 238,013 positions.
+
 ## v0.4.0 — 2026-12-10
 
 - **Sparks cabled to each other, without a switch.** Four DGX Sparks joined

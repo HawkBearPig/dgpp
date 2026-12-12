@@ -66,7 +66,7 @@ uint64_t bus_consumer_deadline_cycles(double seconds);
 // environment for this: start() preloads. Callers with their OWN kernels
 // launched beside a live collective (the loopback tests' forward passes)
 // still need CUDA_MODULE_LOADING=EAGER or their own preload.
-cudaError_t bus_preload_kernels();
+cudaError_t bus_preload_kernels(bool detailed = false);
 
 // %globaltimer's offset from CLOCK_MONOTONIC (gt = mono + offset), with
 // the bracket half-width as its uncertainty — the bridge between the
@@ -89,7 +89,7 @@ uint64_t bus_fold(const void* data, size_t bytes);
 // passes treat these messages exactly like harness traffic; the wire
 // protocol is unchanged.
 
-// Pinned 64B handoff cell, one per in-flight eager collective (the bus's
+// Pinned handoff cell, one per in-flight eager collective (the bus's
 // single ar_ctl) and one per recorded graph generation (the per-gen cell
 // array, §6.2 graph mode). Published fields, in order:
 //   ready_bits — bit p set (release) once peer p's send slot is staged;
@@ -127,16 +127,6 @@ struct alignas(64) BusAllReduceCtl {
   // total spin iterations those waits took.
   uint32_t dbg_gate_waits = 0;
   uint32_t dbg_gate_spins = 0;
-  // Per-claim records (all rounds, not just the first): the kernel's
-  // ACTUAL claimed cells with their doors' len/seq/hash-low — the
-  // engine's stall dump reads these to print what the kernel really
-  // claimed (the engine's own claim slots are send-side bookkeeping
-  // and do not track the kernel's scan). One entry per round, in claim
-  // order; 0 = no claim in that slot.
-  uint32_t dbg_cl_cell[kBusMaxPeers] = {};
-  uint32_t dbg_cl_len[kBusMaxPeers] = {};
-  uint32_t dbg_cl_seq[kBusMaxPeers] = {};
-  uint32_t dbg_cl_hash[kBusMaxPeers] = {};  // the claimed door's hash, low 32 bits
   // Phase timeline in %globaltimer ns (constant-rate, unlike clock64 under
   // a ramping SM clock): kernel entry, staging rows written, first peer
   // claimed (payload gated), last peer claimed, fold done. The graph walk
@@ -158,10 +148,27 @@ struct alignas(64) BusAllReduceCtl {
   // from the block records): the spread to gt_claim[p], the last block,
   // separates a straggler from uniformly slow proving.
   uint64_t gt_claim_first_neg[kBusMaxPeers] = {};
-  uint64_t reserved_[5] = {};
+  // One byte per block, reset before publishing gen_seq. A failing block
+  // sets its own byte before releasing done. The engine reads the bytes
+  // after acquiring every done word. Each block has a single writer.
+  uint8_t write_failed[kBusWriteMaxBlocks] = {};
 };
-static_assert(sizeof(BusAllReduceCtl) == 320,
-              "BusAllReduceCtl occupies exactly five cache lines");
+static_assert(sizeof(BusAllReduceCtl) <= 256, "at most four cache lines per graph or stream cell");
+
+// Only the eager stall dump consumes these claim records. Keep its single
+// cell separate from the thousands of graph and stream cells.
+struct BusEagerCtl : BusAllReduceCtl {
+  // Per-claim records (all rounds, not just the first): the kernel's
+  // ACTUAL claimed cells with their doors' len/seq/hash-low — the
+  // engine's stall dump reads these to print what the kernel really
+  // claimed (the engine's own claim slots are send-side bookkeeping
+  // and do not track the kernel's scan). One entry per round, in claim
+  // order; 0 = no claim in that slot.
+  uint32_t dbg_cl_cell[kBusMaxPeers] = {};
+  uint32_t dbg_cl_len[kBusMaxPeers] = {};
+  uint32_t dbg_cl_seq[kBusMaxPeers] = {};
+  uint32_t dbg_cl_hash[kBusMaxPeers] = {};  // the claimed door's hash, low 32 bits
+};
 
 // Everything the kernel needs, built by the engine at claim time.
 struct BusAllReduceView {
@@ -185,7 +192,7 @@ struct BusAllReduceView {
 cudaError_t launch_bus_allreduce(const BusAllReduceView& v, int my_rank,
                                    const __nv_bfloat16* src, __nv_bfloat16* dst,
                                    uint32_t elems, uint32_t ctl_seq,
-                                   BusAllReduceCtl* ctl,
+                                   BusEagerCtl* ctl,
                                    uint64_t deadline_cycles,
                                    cudaStream_t stream);
 
@@ -305,23 +312,19 @@ cudaError_t launch_bus_allreduce_graph(const BusAllReduceGraphView& v,
 // meaning: gt_stage = the last block's row staged, gt_first/gt_last = the
 // first/last peer whose every chunk proved, gt_done = the fold written.
 
-// `recs` is this node's pinned per-block record array (kBusWriteMaxBlocks
-// entries): block b stages its chunks, fences and stores ready = gen; it
-// proves and folds, fences and stores done = gen with its status and
-// stamps. The engine posts when every block's ready carries the
-// generation and completes the generation when every block's done does
-// (it fills the cell's stamps from the records) — no atomics, no last
-// block, nothing a block waits on but the peers' rows.
+// Each node has a pinned record per block. Block b stages its chunks,
+// fences and stores ready = gen. It proves and folds, publishes any failure
+// in the control cell and releases done = gen with its stamps. The engine
+// posts once all blocks are ready and reads the stamps and failure bytes
+// once all blocks are done. Blocks wait only for the peers' rows.
 struct alignas(64) BusWriteBlockRecord {
   uint32_t ready = 0;   // the generation whose row this block staged
   uint32_t done = 0;    // the generation this block finished
-  uint32_t status = 0;  // 0 = folded, 1 = deadline/poison exit
-  uint32_t pad = 0;
   uint64_t gt_stage = 0;
   uint64_t gt_done = 0;
   uint64_t gt_peer[kBusMaxPeers] = {};  // this block's last chunk of peer p proved
 };
-static_assert(sizeof(BusWriteBlockRecord) == 64, "one line");
+static_assert(sizeof(BusWriteBlockRecord) == 64, "one cache line per write or flag block");
 
 cudaError_t launch_bus_allreduce_write(const BusAllReduceGraphView& v,
                                        int my_rank, const __nv_bfloat16* src,
@@ -345,20 +348,29 @@ cudaError_t launch_bus_allreduce_write(const BusAllReduceGraphView& v,
 // rank order while the next part is on the wire. The flag is a hint, not
 // the proof: a chunk that fails its trailer is read again. Results are
 // bitwise the write transport's.
+//
+// Detailed profiling appends observation records to each flag node.
+// Block zero publishes one observation per (part, lane, peer) before
+// done. A clipped or inactive lane writes zero. The hot specialization
+// never accesses these records.
+static_assert(kBusFlagMaxBlocks <= kBusWriteMaxBlocks);
+__host__ __device__ constexpr size_t bus_flag_observation_record(uint32_t part, int lane) {
+  return kBusFlagMaxBlocks + part * kBusMaxLanes + static_cast<size_t>(lane);
+}
 cudaError_t launch_bus_allreduce_flag(const BusAllReduceGraphView& v,
                                       int my_rank, const __nv_bfloat16* src,
                                       __nv_bfloat16* dst, uint32_t elems,
                                       BusAllReduceCtl* cell,
                                       BusWriteBlockRecord* recs,
                                       uint64_t deadline_cycles,
-                                      cudaStream_t stream);
+                                      cudaStream_t stream, bool detailed = false);
 cudaError_t launch_bus_allreduce_flag(const BusTokenGraphView& v,
                                       int my_rank, const __nv_bfloat16* src,
                                       __nv_bfloat16* dst, uint32_t elems,
                                       BusAllReduceCtl* cell,
                                       BusWriteBlockRecord* recs,
                                       uint64_t deadline_cycles,
-                                      cudaStream_t stream);
+                                      cudaStream_t stream, bool detailed = false);
 
 // The host mirror of a chunk's trailer hash: over the 31 data lanes' 496
 // bytes (as laid out in the row) and the (generation, chunk) pair — the
@@ -436,7 +448,7 @@ constexpr int kBusMaxPeersSized = 8;        // >= kBusMaxPeers
 // bitmap behind the deferred-ack flush): peers x lanes x bulk_slots must
 // fit, or claimed cells stop acking (their credits never return) — the
 // bus validates this at start, config-error class.
-constexpr int kBusMaxBulkCells = 256;  // four peers x two lanes x 32 slots
+constexpr int kBusMaxBulkCells = 320;  // five peers x two lanes x 32 slots
 
 // The bulk kernel's grid-shared records (device memory, one per bus; the
 // kernel resets what it uses at entry). Block 0 writes the claim records

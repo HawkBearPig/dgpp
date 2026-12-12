@@ -183,10 +183,15 @@ struct Layout {
   // The successor matrix's rows this rank keeps (count 0: all).
   int succ_begin = 0, succ_count = 0;
   void build(const DFlash2Config& c, int rank, int world, bool fp8, DFlash2Weights& w) {
-    if (c.backbone != DFlash2Config::Backbone::DSparkQwen3 || !c.tp_divisible(world) || rank < 0 || rank >= world)
-      throw std::invalid_argument("Ergo DSpark: the draft's heads and MLP rows must divide across the world");
-    const int H = c.hidden_size, Q = c.local_q_row(world), K = c.local_kv_row(world);
-    const int I = c.local_intermediate(world), HD = c.head_dim;
+    if (c.backbone != DFlash2Config::Backbone::DSparkQwen3 || !c.tp_splittable(world) || rank < 0 ||
+        rank >= world)
+      throw std::invalid_argument(
+          "Ergo DSpark: the draft's heads and MLP rows do not split across the world");
+    const DFlash2Config::TpSlice sl = c.tp_slice(rank, world);
+    const int H = c.hidden_size, HD = c.head_dim, Q = sl.heads * HD, K = sl.kv_heads * HD,
+              I = sl.inter;
+    // Where this rank's query rows, key/value rows and MLP rows begin.
+    const int q0 = sl.head_begin * HD, k0 = sl.kv_begin * HD, i0 = sl.inter_begin;
     w.layers.resize(static_cast<size_t>(c.num_hidden_layers));
     for (int l = 0; l < c.num_hidden_layers; ++l) {
       auto& x = w.layers[static_cast<size_t>(l)];
@@ -200,43 +205,48 @@ struct Layout {
         // stacked q | k | v matrix, its columns of o and down, its rows of
         // gate and up.
         const int64_t QF = c.q_row(), KF = c.kv_row(), IF = c.intermediate_size;
-        x.x_qkv = exl3(p + "self_attn.qkv_proj", QF + 2 * KF, H, c.exl3.qkv,
-                       {{int64_t{rank} * Q, Q}, {QF + int64_t{rank} * K, K}, {QF + KF + int64_t{rank} * K, K}}, {{0, H}});
-        x.x_o = exl3(p + "self_attn.o_proj", H, QF, c.exl3.o, {{0, H}}, {{int64_t{rank} * Q, Q}});
-        x.x_gate = exl3(p + "mlp.gate_proj", IF, H, c.exl3.gate, {{int64_t{rank} * I, I}}, {{0, H}});
-        x.x_up = exl3(p + "mlp.up_proj", IF, H, c.exl3.up, {{int64_t{rank} * I, I}}, {{0, H}});
-        x.x_down = exl3(p + "mlp.down_proj", H, IF, c.exl3.down, {{0, H}}, {{int64_t{rank} * I, I}});
+        x.x_qkv =
+            exl3(p + "self_attn.qkv_proj", QF + 2 * KF, H, c.exl3.qkv,
+                 {{int64_t{q0}, Q}, {QF + int64_t{k0}, K}, {QF + KF + int64_t{k0}, K}}, {{0, H}});
+        x.x_o = exl3(p + "self_attn.o_proj", H, QF, c.exl3.o, {{0, H}}, {{int64_t{q0}, Q}});
+        x.x_gate = exl3(p + "mlp.gate_proj", IF, H, c.exl3.gate, {{int64_t{i0}, I}}, {{0, H}});
+        x.x_up = exl3(p + "mlp.up_proj", IF, H, c.exl3.up, {{int64_t{i0}, I}}, {{0, H}});
+        x.x_down = exl3(p + "mlp.down_proj", H, IF, c.exl3.down, {{0, H}}, {{int64_t{i0}, I}});
         continue;
       }
       if (fp8) {
         // q | k | v rows stacked as one fp8 matrix, and the k | v rows once
         // more in bf16 for the context's product.
-        gather(p + "self_attn.q_proj.weight", c.q_row(), H, rank * Q, Q, 0, H, true);
-        gather(p + "self_attn.k_proj.weight", c.kv_row(), H, rank * K, K, 0, H, false);
-        gather(p + "self_attn.v_proj.weight", c.kv_row(), H, rank * K, K, 0, H, false);
+        gather(p + "self_attn.q_proj.weight", c.q_row(), H, q0, Q, 0, H, true);
+        gather(p + "self_attn.k_proj.weight", c.kv_row(), H, k0, K, 0, H, false);
+        gather(p + "self_attn.v_proj.weight", c.kv_row(), H, k0, K, 0, H, false);
         quant_gathered(Q + 2 * K, H, x.qkv_fp8, x.qkv_scales);
         const size_t kv = alloc(static_cast<size_t>(2 * K) * H * 2);
-        slice(p + "self_attn.k_proj.weight", c.kv_row(), H, rank * K, K, 0, H, kv);
-        slice(p + "self_attn.v_proj.weight", c.kv_row(), H, rank * K, K, 0, H, kv + static_cast<size_t>(K) * H * 2);
+        slice(p + "self_attn.k_proj.weight", c.kv_row(), H, k0, K, 0, H, kv);
+        slice(p + "self_attn.v_proj.weight", c.kv_row(), H, k0, K, 0, H,
+              kv + static_cast<size_t>(K) * H * 2);
         x.kv_rows = ptr<uint16_t>(kv);
-        quant(p + "self_attn.o_proj.weight", H, c.q_row(), 0, H, rank * Q, Q, x.o_fp8, x.o_scales);
-        quant(p + "mlp.gate_proj.weight", c.intermediate_size, H, rank * I, I, 0, H, x.gate_fp8, x.gate_scales);
-        quant(p + "mlp.up_proj.weight", c.intermediate_size, H, rank * I, I, 0, H, x.up_fp8, x.up_scales);
-        quant(p + "mlp.down_proj.weight", H, c.intermediate_size, 0, H, rank * I, I, x.down_fp8, x.down_scales);
+        quant(p + "self_attn.o_proj.weight", H, c.q_row(), 0, H, q0, Q, x.o_fp8, x.o_scales);
+        quant(p + "mlp.gate_proj.weight", c.intermediate_size, H, i0, I, 0, H, x.gate_fp8,
+              x.gate_scales);
+        quant(p + "mlp.up_proj.weight", c.intermediate_size, H, i0, I, 0, H, x.up_fp8, x.up_scales);
+        quant(p + "mlp.down_proj.weight", H, c.intermediate_size, 0, H, i0, I, x.down_fp8,
+              x.down_scales);
         continue;
       }
       // q | k | v rows stacked: one product a layer.
       const size_t qkv = alloc(static_cast<size_t>(Q + 2 * K) * H * 2);
-      slice(p + "self_attn.q_proj.weight", c.q_row(), H, rank * Q, Q, 0, H, qkv);
-      slice(p + "self_attn.k_proj.weight", c.kv_row(), H, rank * K, K, 0, H, qkv + static_cast<size_t>(Q) * H * 2);
-      slice(p + "self_attn.v_proj.weight", c.kv_row(), H, rank * K, K, 0, H,
+      slice(p + "self_attn.q_proj.weight", c.q_row(), H, q0, Q, 0, H, qkv);
+      slice(p + "self_attn.k_proj.weight", c.kv_row(), H, k0, K, 0, H,
+            qkv + static_cast<size_t>(Q) * H * 2);
+      slice(p + "self_attn.v_proj.weight", c.kv_row(), H, k0, K, 0, H,
             qkv + static_cast<size_t>(Q + K) * H * 2);
       x.qkv = ptr<uint16_t>(qkv);
       x.kv_rows = device ? x.qkv + static_cast<size_t>(Q) * H : nullptr;
-      x.o = matrix(p + "self_attn.o_proj.weight", H, c.q_row(), 0, H, rank * Q, Q);
-      x.gate = matrix(p + "mlp.gate_proj.weight", c.intermediate_size, H, rank * I, I, 0, H);
-      x.up = matrix(p + "mlp.up_proj.weight", c.intermediate_size, H, rank * I, I, 0, H);
-      x.down = matrix(p + "mlp.down_proj.weight", H, c.intermediate_size, 0, H, rank * I, I);
+      x.o = matrix(p + "self_attn.o_proj.weight", H, c.q_row(), 0, H, q0, Q);
+      x.gate = matrix(p + "mlp.gate_proj.weight", c.intermediate_size, H, i0, I, 0, H);
+      x.up = matrix(p + "mlp.up_proj.weight", c.intermediate_size, H, i0, I, 0, H);
+      x.down = matrix(p + "mlp.down_proj.weight", H, c.intermediate_size, 0, H, i0, I);
     }
     const int nt = static_cast<int>(c.target_layer_ids.size());
     // A rank of a world keeps its share of the projection's output rows.
@@ -312,13 +322,18 @@ struct Layout {
 
 }  // namespace
 
-size_t ergo_dspark_weights_bytes(const DFlash2Config& c, int world, bool fp8) {
-  Layout plan;
-  // A rank of a world serves an equal share of the head's rows.
-  if (world > 1) plan.succ_count = (c.own_head() ? c.draft_vocab_size : c.vocab_size) / world;
-  DFlash2Weights views;
-  plan.build(c, 0, world, fp8, views);
-  return plan.bytes;
+size_t ergo_dspark_weights_bytes(const DFlash2Config& c, int world, bool fp8, int rank) {
+  // One rank's bytes, or the widest rank's (rank < 0): the slices differ
+  // when the world does not divide the heads or the MLP rows.
+  size_t bytes = 0;
+  for (int r = rank < 0 ? 0 : rank; r < (rank < 0 ? world : rank + 1); ++r) {
+    Layout plan;
+    if (world > 1) std::tie(plan.succ_begin, plan.succ_count) = c.head_slice(r, world);
+    DFlash2Weights views;
+    plan.build(c, r, world, fp8, views);
+    bytes = std::max(bytes, static_cast<size_t>(plan.bytes));
+  }
+  return bytes;
 }
 
 DFlash2Weights load_ergo_dspark(const DFlash2Config& c, const std::string& dir, cudaStream_t stream, int rank,

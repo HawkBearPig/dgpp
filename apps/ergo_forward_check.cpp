@@ -6,8 +6,14 @@
 //                      --ids 1,2,3,... | --ids-file FILE
 //                      [--topk K] [--dump-states FILE]
 //                      [--decode-steps N]   greedy steps on the eager engine, ms a step
+//                      [--tune-prefetch medium/light,light/full]  offline attention/FFN pairs between controls
+//                      [--tune-exl3-slots 3/8,8/3,3/3]  EXL3 slot up/down pipeline caps between 8/8 controls
+//                      [--tune-exl3-groups 0,96]  wide expert thresholds between --moe-wide-min-rows controls
+//                      [--tune-decode light/light/medium/12/4/8]  attention/ffn/layer/boundary_MiB/up/down
+//                      [--discovery-rounds N]  rotate the listed policies or "grid", with no implicit baseline
 //                      [--graph-steps N]    greedy steps on the graph engine (the serving
 //                                           path's replays), ms a step; instead of the forward
+//                      [--max-concurrency N]  provision the serving slot count even for a smaller live set
 //                      [--requests N[,M...]] with --graph-steps: N requests live at once, each
 //                                           on the prompt with its body rotated (different
 //                                           texts), stepped as one batch. A list runs each
@@ -62,10 +68,10 @@
 //                                           the bus's bulk geometry for the prefill folds: slots a
 //                                           lane, stripes in flight a lane, the pace of a queue pair
 //                                           (0: unpaced), a slot of N tokens' route rows
-//                      [--no-prefetch] [--prefetch-window-mib N] [--prefetch-rate light|full]
+//                      [--no-prefetch] [--prefetch-window-mib N] [--prefetch-rate off|light|medium|full]
 //                                           the L2 prefetch windows off, their budget, their rate
 //                      [--no-layer-windows] the windows inside the attention layer off
-//                      [--layer-rate light|full]  their rate
+//                      [--layer-rate off|light|medium|full]  their rate
 //                      [--collective-transport write|flag|send]  the bus's latency transport
 //                      [--ergo-token-owned-decode] opt in to token-owned concurrent graphs
 //                                           (default write, as dgpp-serve)
@@ -115,10 +121,15 @@
 #include "loaders/hf_cache.hpp"
 #include "models/ergo/config.hpp"
 #include "kernels/exl3_gemv.hpp"
+#include "kernel_sweep.hpp"
 #include "models/ergo/forward.hpp"
 #include "net/collective_bus.hpp"
 
 namespace {
+
+using dgpp::tuning::Policy;
+using dgpp::tuning::Sweep;
+using dgpp::tuning::policy_number;
 
 uint64_t digest(const std::vector<float>& v) {
   uint64_t h = 1469598103934665603ull;
@@ -155,6 +166,7 @@ int main(int argc, char** argv) {
   std::vector<int> draft_probe;
   std::vector<int> tap_layers{1, 16, 31, 46, 61};
   int decode_steps = 0, graph_steps = 0, topk = 5, world = 1, rank = 0, port = 29950, max_tokens = 0, requests = 1;
+  int max_concurrency = 0;
   std::vector<int> request_counts{1};
   int64_t context = 0;
   std::string draft_dir;
@@ -167,7 +179,11 @@ int main(int argc, char** argv) {
   int schedule_min_depth = 0;
   bool resident = true, build_image = false, prefetch = true, layer_windows = true;
   int prefetch_window_mib = -1;
-  std::string prefetch_rate, layer_rate, collective_transport = "write";
+  std::string prefetch_rate, ffn_rate, layer_rate, collective_transport = "write";
+  Sweep sweep = Sweep::None;
+  int discovery_rounds = 0;
+  std::string policies;
+  Policy control;
   std::vector<int> fold_bench_kib;
   int bulk_slot_tokens = 0;  // 0: the bus's own bulk slot
   int bulk_slots = 0;        // 0: the bus's own count of bulk slots a lane
@@ -240,7 +256,10 @@ int main(int argc, char** argv) {
       else if (a == "--context") context = std::stoll(next(i));
       else if (a == "--max-tokens") max_tokens = std::stoi(next(i));
       else if (a == "--prefill-chunk-tokens") dgpp::ErgoModel::set_prefill_chunk_tokens(std::stoi(next(i)));
-      else if (a == "--moe-wide-min-rows") dgpp::ErgoMoeLayer::set_wide_min_rows(std::stoi(next(i)));
+      else if (a == "--moe-wide-min-rows") {
+        control.exl3.wide_min_rows = policy_number(next(i));
+        dgpp::ErgoMoeLayer::set_wide_min_rows(control.exl3.wide_min_rows);
+      }
       else if (a == "--moe-exchange-batch-rows") dgpp::ErgoMoeLayer::set_exchange_batch_rows(std::stoi(next(i)));
       else if (a == "--expert-parallel") dgpp::ErgoModel::set_expert_parallel(true);
       else if (a == "--no-decode-attention-runs") {
@@ -259,6 +278,20 @@ int main(int argc, char** argv) {
       else if (a == "--no-layer-windows") layer_windows = false;
       else if (a == "--prefetch-window-mib") prefetch_window_mib = std::stoi(next(i));
       else if (a == "--prefetch-rate") prefetch_rate = next(i);
+      else if (a == "--ffn-prefetch-rate") ffn_rate = next(i);
+      else if (a == "--discovery-rounds") {
+        if (discovery_rounds) throw std::invalid_argument("duplicate --discovery-rounds");
+        discovery_rounds = policy_number(next(i));
+        if (!discovery_rounds) throw std::invalid_argument("--discovery-rounds needs a count in 3..16");
+      }
+      else if (a == "--tune-prefetch" || a == "--tune-exl3-slots" || a == "--tune-exl3-groups" || a == "--tune-decode") {
+        if (sweep != Sweep::None) throw std::invalid_argument("choose only one tuning sweep");
+        if (a == "--tune-prefetch") sweep = Sweep::Prefetch;
+        else if (a == "--tune-exl3-slots") sweep = Sweep::Exl3Slots;
+        else if (a == "--tune-exl3-groups") sweep = Sweep::Exl3Groups;
+        else sweep = Sweep::Decode;
+        policies = next(i);
+      }
       else if (a == "--layer-rate") layer_rate = next(i);
       else if (a == "--collective-transport") collective_transport = next(i);
       else if (a == "--bulk-slot-tokens") bulk_slot_tokens = std::stoi(next(i));
@@ -318,6 +351,7 @@ int main(int argc, char** argv) {
       else if (a == "--draft-dir") draft_dir = next(i);
       else if (a == "--draft-weights") draft_weights = next(i);
       else if (a == "--decode-rows") decode_rows = std::stoi(next(i));
+      else if (a == "--max-concurrency") max_concurrency = std::stoi(next(i));
       else if (a == "--kv-dtype") kv_dtype = next(i);
       else if (a == "--mtp-schedule") schedule = true;
       else if (a == "--schedule-row-ms") schedule_row_ms = std::stof(next(i));
@@ -326,6 +360,38 @@ int main(int argc, char** argv) {
       else if (a == "--schedule-min-depth") schedule_min_depth = std::stoi(next(i));
       else if (a == "--schedule-fixed") schedule_adapt = false;
       else throw std::runtime_error("unknown argument " + a);
+    }
+    if (max_concurrency) {
+      if (max_concurrency < requests || max_concurrency > 64 || graph_steps <= 0)
+        throw std::invalid_argument("--max-concurrency must cover all live requests on a graph run");
+      requests = max_concurrency;
+    }
+    if (!prefetch_rate.empty()) control.attention = dgpp::l2_prefetch_rate(prefetch_rate);
+    control.ffn = ffn_rate.empty() ? control.attention : dgpp::l2_prefetch_rate(ffn_rate);
+    if (!layer_rate.empty()) control.layer = dgpp::l2_prefetch_rate(layer_rate);
+    if (prefetch_window_mib >= 0) control.boundary_mib = prefetch_window_mib;
+    if (sweep == Sweep::Decode && (!prefetch || !layer_windows))
+      throw std::invalid_argument("--tune-decode requires boundary and in-layer windows");
+    const auto candidates = dgpp::tuning::sweep_policies(sweep, policies, control, discovery_rounds);
+    if (dgpp::ErgoModel::expert_parallel() && (world < 2 || ergo_activation_gather))
+      throw std::invalid_argument("--expert-parallel requires a multi-rank world without --ergo-activation-gather");
+    const char* tag = dgpp::tuning::sweep_tag(sweep);
+    if (!candidates.empty()) {
+      if ((world != 2 && world != 4) || graph_steps <= 0 || (sweep == Sweep::Prefetch && !prefetch) ||
+          !resident || build_image || !fold_bench_kib.empty() ||
+          !draft_probe.empty() || decode_steps || draft_trace)
+        throw std::runtime_error("tuning requires a resident two- or four-rank --graph-steps run and the selected feature");
+      if (sweep == Sweep::Exl3Groups && !ergo_activation_gather)
+        throw std::invalid_argument("--tune-exl3-groups requires --ergo-activation-gather");
+      // Match dgpp-serve's row capacity before sizing the bus and the model.
+      // A block draft can fit one slot in the default eight rows. Using that
+      // default for C4 silently serializes the entire measurement.
+      const int per_slot = draft_dir.empty() ? 1 : dgpp::kSpecRows;
+      const int needed = std::max(dgpp::kDecodeRows, requests * per_slot);
+      if (!decode_rows) decode_rows = std::min(needed, dgpp::ErgoModel::decode_rows_cap());
+      if (decode_rows < *std::max_element(request_counts.begin(), request_counts.end()) * per_slot)
+        throw std::invalid_argument("insufficient --decode-rows for a batched tuning run");
+      warm_captures = true;  // keep graph recording out of timed steps
     }
     if (ckpt.empty()) {
       if (model_id.empty()) throw std::runtime_error("--model or --checkpoint-dir is required");
@@ -375,6 +441,9 @@ int main(int argc, char** argv) {
     if (max_tokens <= 0)
       max_tokens = graph_steps > 0 ? std::min(std::max(T, 8), dgpp::ErgoModel::prefill_chunk_tokens()) : std::max(T, 8);
     if (requests < 1 || requests > 64) throw std::runtime_error("--requests is 1 to 64");
+    if (sweep == Sweep::Exl3Groups &&
+        std::min({T, max_tokens, dgpp::ErgoModel::prefill_chunk_tokens()}) <= dgpp::ErgoMoeLayer::kGroupTokens)
+      throw std::invalid_argument("--tune-exl3-groups needs a prompt and chunk of more than 64 tokens");
     // A pass with the draft commits up to kSpecRows tokens.
     const int64_t pass_tokens = draft_dir.empty() ? 1 : dgpp::kSpecRows;
     if (context <= 0) context = (static_cast<int64_t>(T) + (steps + 1) * pass_tokens + 64 + 63) / 64 * 64 * requests;
@@ -414,15 +483,15 @@ int main(int argc, char** argv) {
       if (lanes > 0 && static_cast<size_t>(lanes) < bus_options.lane_devices.size())
         bus_options.lane_devices.resize(static_cast<size_t>(lanes));
       bus_options.pair_bulk_segments = collective_transport == "flag";
-      bus_options.token_owned_graphs = ergo_token_owned_decode;
-      if (ergo_token_owned_decode && graph_steps > 0 && requests > 1 && world == 4 && bus_options.lane_devices.size() == 2 &&
-          bus_options.pair_bulk_segments)
-        bus_options.graph_nodes_per_variant += cfg.num_moe_layers();
-      // The activation exchange records three gathers a MoE layer in place of one fold.
-      if (ergo_activation_gather && world == 4 && bus_options.lane_devices.size() == 2 && bus_options.pair_bulk_segments) {
-        bus_options.token_owned_graphs = true;
+      const bool partitioned = world == 4 && bus_options.lane_devices.size() == 2 && bus_options.pair_bulk_segments;
+      bus_options.token_owned_graphs = partitioned && !dgpp::ErgoModel::expert_parallel() &&
+                                       (ergo_activation_gather || ergo_token_owned_decode);
+      // Match the server. Even when a gather uses a zero-padded fold, the
+      // exchange still records three collectives in place of one per layer.
+      if (graph_steps > 0 && ergo_activation_gather)
         bus_options.graph_nodes_per_variant += 2 * cfg.num_moe_layers();
-      }
+      else if (graph_steps > 0 && requests > 1 && bus_options.token_owned_graphs)
+        bus_options.graph_nodes_per_variant += cfg.num_moe_layers();
       bus = std::make_unique<dgpp::net::CollectiveBus>(bus_options);
       std::string err;
       if (!bus->start(&err)) throw std::runtime_error("rank " + std::to_string(rank) + " bus start: " + err);
@@ -434,8 +503,9 @@ int main(int argc, char** argv) {
       dgpp::L2PrefetchSettings s = dgpp::l2_prefetch_settings();
       s.enabled = prefetch;
       if (prefetch_window_mib >= 0) s.boundary_window_bytes = static_cast<size_t>(prefetch_window_mib) << 20;
-      if (!prefetch_rate.empty()) s.boundary_rate = dgpp::l2_prefetch_rate(prefetch_rate);
-      if (!layer_rate.empty()) s.layer_rate = dgpp::l2_prefetch_rate(layer_rate);
+      if (!prefetch_rate.empty()) s.boundary_rate = control.attention;
+      if (!layer_rate.empty()) s.layer_rate = control.layer;
+      if (!ffn_rate.empty()) s.ffn_rate = control.ffn;
       dgpp::l2_prefetch_configure(s);
     }
     const auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
@@ -532,7 +602,12 @@ int main(int argc, char** argv) {
       std::fflush(stdout);
     };
 
-    if (graph_steps > 0) {
+    // Rebuild the adapter and its graph execs for each policy, retaining
+    // the model, KV allocation and fabric. All ranks execute the same
+    // finite schedule. A local timer must never decide what to run next.
+    using Outputs = std::vector<std::vector<int64_t>>;
+    std::vector<Outputs> reference;
+    const auto run_graph = [&](size_t trial) {
       if (world < 2) throw std::runtime_error("--graph-steps needs a world of two or more (the graph engine's bus)");
       dgpp::GraphEngineAdapter<dgpp::ErgoModel> eng(&model, bus.get(), rank, world, scratch, cfg.vocab_size, 600000,
                                                    /*batch_min_live=*/2, static_cast<uint16_t*>(sample_prefix),
@@ -574,7 +649,11 @@ int main(int argc, char** argv) {
         DGPP_CUDA_OK(cudaMemGetInfo(&free0, &total_bytes));
         const auto w0 = std::chrono::steady_clock::now();
         dgpp::log_memory_ledger("before the warm captures");
-        eng.warm_captures(ids);
+        // Match the server's throwaway sessions during a sweep. Passing a
+        // long test prompt here would prefill it once per provisioned slot
+        // on every visit before timing the real request.
+        if (candidates.empty()) eng.warm_captures(ids);
+        else eng.warm_captures(std::vector<int64_t>(4, 0));
         eng.drain();
         dgpp::log_memory_ledger("after the warm captures");
         DGPP_CUDA_OK(cudaMemGetInfo(&free1, &total_bytes));
@@ -583,6 +662,7 @@ int main(int argc, char** argv) {
                     ms(w0, std::chrono::steady_clock::now()) / 1000.0);
         std::fflush(stdout);
       }
+      size_t sample = 0;
       for (const int live_count : request_counts) {
         std::vector<std::vector<int64_t>> gen(static_cast<size_t>(live_count));
         std::vector<int> live;
@@ -607,6 +687,7 @@ int main(int argc, char** argv) {
           eng.reserve(r, static_cast<int64_t>(prompt.size()) + (static_cast<int64_t>(graph_steps) + 1) * pass_tokens + 1);
           live.push_back(r);
         }
+        const auto before = eng.decode_batch_stats();
         std::vector<double> step_ms;
         std::vector<int> step_tokens;  // every request's tokens a pass
         for (int s = 0; s < graph_steps; ++s) {
@@ -635,6 +716,43 @@ int main(int argc, char** argv) {
         }
         for (int r = 0; r < live_count; ++r) eng.close(r);
         eng.drain();
+        if (!candidates.empty()) {
+          // Use existing engine counters outside the timers. A scalar
+          // fallback or graph capture invalidates the entire comparison.
+          const auto after = eng.decode_batch_stats();
+          const auto replays = after.replays - before.replays;
+          const auto rows = after.rows - before.rows;
+          if (after.slots < live_count || after.active != live_count ||
+              replays != static_cast<uint64_t>(graph_steps) ||
+              after.replays_by_slots[after.slots] - before.replays_by_slots[after.slots] != replays ||
+              eng.late_graph_captures() != 0)
+            throw std::runtime_error("tuning requires one warm graph replay covering every live slot per step");
+          if (!trial) reference.push_back(gen);
+          if (gen != reference.at(sample))
+            throw std::runtime_error("tuning sweep generated different tokens at trial " + std::to_string(trial));
+          double decode_ms = 0;
+          int64_t committed = 0;
+          for (size_t step = 0; step < step_ms.size(); ++step) {
+            decode_ms += step_ms[step];
+            committed += step_tokens[step];
+          }
+          // Also compare the ranks in the offline report. Delimit the
+          // requests so moving a token between slots changes the digest.
+          uint64_t digest = 14695981039346656037ull;
+          for (const auto& output : gen) {
+            digest = (digest ^ output.size()) * 1099511628211ull;
+            for (const auto token : output)
+              digest = (digest ^ static_cast<uint64_t>(token)) * 1099511628211ull;
+          }
+          std::printf("%s_TRIAL %zu %s %zu %d %d %lld %d %d %d %llu %llu %.6f %.6f %016llx\n", tag, trial,
+                      candidates[trial].fields(sweep).c_str(), sample++,
+                      live_count, graph_steps, static_cast<long long>(committed), requests, model.max_decode_rows(),
+                      after.slots, static_cast<unsigned long long>(replays), static_cast<unsigned long long>(rows),
+                      decode_ms, prefill_ms,
+                      static_cast<unsigned long long>(digest));
+          std::fflush(stdout);
+          continue;
+        }
         std::printf("== %d live\n", live_count);
         std::printf("prefill: %d tokens in %.1f ms a request (%.1f tok/s)\n", T, prefill_ms / live_count,
                     1000.0 * T * live_count / prefill_ms);
@@ -679,6 +797,31 @@ int main(int argc, char** argv) {
         }
         std::fflush(stdout);
       }
+    };
+    if (graph_steps > 0) {
+      if (candidates.empty()) {
+        run_graph(0);
+      } else {
+        for (size_t i = 0; i < candidates.size(); ++i) {
+          if (i) {
+            std::string error;
+            if (!bus->graph_release_recordings(&error)) throw std::runtime_error(error);
+          }
+          const auto& p = candidates[i];
+          if (sweep == Sweep::Prefetch || sweep == Sweep::Decode)
+            model.set_prefetch_windows(p.attention, p.ffn, p.layer, static_cast<size_t>(p.boundary_mib) << 20);
+          if (sweep != Sweep::Prefetch) model.set_exl3_policy(p.exl3);
+          run_graph(i);
+        }
+        if (discovery_rounds)
+          std::printf("%s_DISCOVERY_COMPLETE %d %d %zu %zu %d\n", tag, rank, world, candidates.size(),
+                      request_counts.size(), discovery_rounds);
+        else
+          std::printf("%s_COMPLETE %d %d %zu %zu\n", tag, rank, world, candidates.size(), request_counts.size());
+        std::fflush(stdout);
+      }
+      if (sample_gather) cudaFreeHost(sample_gather);
+      if (sample_prefix) cudaFreeHost(sample_prefix);
       cudaFreeHost(scratch);
       return 0;
     }
