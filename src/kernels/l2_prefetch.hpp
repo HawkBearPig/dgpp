@@ -11,6 +11,7 @@
 // Capture-safe: the side stream forks from and joins the main stream
 // through events, which under stream capture become graph edges.
 #include <cstddef>
+#include <optional>
 #include <string>
 #include <cstdint>
 
@@ -25,7 +26,7 @@ namespace dgpp {
 // the peers' handshakes during a collective. Full keeps enough in flight
 // for line rate; Light caps the in-flight bytes so the collective's
 // latency-sensitive path stays fast while DRAM still moves ~150 GB/s.
-enum class PrefetchRate { Off, Light, Full };
+enum class PrefetchRate { Off, Light, Full, Medium };
 
 // Streams [ptr, ptr + bytes) through L2 (cache-global loads, no L1) with a
 // modest grid so a concurrently running chain kernel still finds SM slots.
@@ -87,10 +88,11 @@ struct L2PrefetchSettings {
   size_t boundary_window_bytes = size_t{20} << 20;  // engine.l2_prefetch_boundary_window_mib (0: the window budget)
   PrefetchRate boundary_rate = PrefetchRate::Light;
   PrefetchRate layer_rate = PrefetchRate::Light;
+  std::optional<PrefetchRate> ffn_rate;  // otherwise inherit boundary_rate
 };
 void l2_prefetch_configure(const L2PrefetchSettings& s);
 const L2PrefetchSettings& l2_prefetch_settings();
-// "off" | "light" | "full" (throws on anything else).
+// "off" | "light" | "medium" | "full" (throws on anything else).
 PrefetchRate l2_prefetch_rate(const std::string& name);
 // "load" | "lines" | "touch" (throws on anything else).
 L2PrefetchForm l2_prefetch_form(const std::string& name);

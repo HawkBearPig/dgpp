@@ -37,6 +37,7 @@ enum class BusMessageClass { kLatency, kBulk };
 // The eager one-shot (allreduce/allreduce_staged) and the harness keep the
 // send machinery either way; the bulk class is separate.
 enum class BusLatencyTransport { kSend, kWrite, kFlag };
+enum class BusProfiling { kOff, kTiming, kDetailed };
 
 // The shortest stripe a caller may choose for a bulk collective. A received
 // payload of 32 bytes or less reaches its buffer through the completion
@@ -109,6 +110,7 @@ struct BusOptions {
   bool debug_flight_park_decoy = false;
 
   BusLatencyTransport latency_transport = BusLatencyTransport::kSend;
+  BusProfiling profiling = BusProfiling::kOff;
   // Optional extra graph nodes, for model extensions that record additional
   // collectives. The normal serving allocation remains kBusMaxGraphGens.
   int graph_nodes_per_variant = kBusMaxGraphGens;
@@ -371,6 +373,10 @@ class CollectiveBus {
   // Any graph failure (a generation exits on deadline/poison, a lane
   // fails, a post fails) poisons the era: further arm/finish report it,
   // and the eager gate stays closed (the bus must be restarted).
+  // Offline replay only. After draining and destroying all graph execs,
+  // allow the next capture to reuse variant IDs without restarting the
+  // fabric. Generation, ring and window sequences must keep advancing.
+  bool graph_release_recordings(std::string* error);
   bool graph_record_begin(std::string* error, int variant = 0);
   // release_dependents: the node releases the kernel recorded behind it
   // once the collective is running (kernels/pdl.cuh), for a dependent that
