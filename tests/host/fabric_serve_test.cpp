@@ -770,6 +770,27 @@ void test_journal_codec() {
       require(decoded.world_settings.prefill_budget_tokens == budget,
               "automatic, disabled and explicit prefill budgets survive the settings handshake");
     }
+    for (const std::string mode : {"off", "timing", "detailed"}) {
+      auto recipe = ws;
+      recipe.collective_transport = "flag";
+      recipe.profiling = mode;
+      recipe.l2_prefetch_ffn_rate = "medium";
+      const auto line = dgpp::serve::encode_journal_settings(recipe);
+      const auto decoded = dgpp::serve::decode_journal_line(line).world_settings;
+      require(decoded.profiling == mode && decoded.l2_prefetch_ffn_rate == "medium",
+              "profiling and FFN rate reach every rank");
+      require((line.find("\"profiling\"") == std::string::npos) == (mode == "off"),
+              "unprofiled worlds keep the original journal format");
+    }
+    for (const std::string mode : {"debug", "detailed"}) {
+      auto bad = ws;
+      bad.profiling = mode;
+      bad.collective_transport = "send";
+      bool refused = false;
+      try { (void)dgpp::serve::decode_journal_line(dgpp::serve::encode_journal_settings(bad)); }
+      catch (const std::runtime_error&) { refused = true; }
+      require(refused, "invalid profiling policy rejected before joining the world");
+    }
     for (const std::string mode : {"bf16", "native"}) {
       auto recipe = ws;
       recipe.activations = mode;

@@ -159,6 +159,7 @@ struct WorldSettings {
   bool l2_prefetch = true, l2_prefetch_merge = true;
   std::string l2_prefetch_form = "load", l2_prefetch_full_form = "16x8", l2_prefetch_boundary_rate = "light",
               l2_prefetch_layer_rate = "light";
+  std::string l2_prefetch_ffn_rate;
   int l2_prefetch_window_mib = 12, l2_prefetch_boundary_window_mib = 20;
   bool dflash_draft_batch = true;
   int dflash_depth = 0;
@@ -176,6 +177,7 @@ struct WorldSettings {
   bool decode_pdl = true;                    // the decode graph's kernel edges programmatic          // the DeepSeek-V4.1 prefill's boundary folds under the other row block's compute
   std::string prefill_window = "flash";      // the DeepSeek-V4.1 prefill's window attention: flash | scalar
   std::string decode_window = "flash";       // the DeepSeek-V4.1 decode's window attention: flash | scalar
+  std::string profiling = "off";
   std::string collective_transport = "write"; // the latency collectives' transport: write | flag | send
   bool ergo_token_owned_decode = false;
   bool ergo_activation_gather = false;        // engine.ergo_activation_gather

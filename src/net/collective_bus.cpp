@@ -341,6 +341,14 @@ struct CollectiveBus::Impl {
   std::vector<GenRecord> gen_dump;
   FILE* gen_dump_file = nullptr;
   bool gen_dump_checked = false;
+  struct FlagPart {
+    uint64_t gen, window, start, stage, done;
+    int variant, node;
+    uint32_t elems, part;
+    const char* op;
+    uint64_t observed[kBusMaxPeers][kBusMaxLanes]{};
+  };
+  std::vector<FlagPart> flag_dump;
 
   // One stream per consumer kernel: a persistent kernel starves every
   // launch queued behind it on the same stream, so the lane-1 consumer
@@ -1503,7 +1511,49 @@ struct CollectiveBus::Impl {
   //              peer's arrival)
   //   skew       first -> last peer gated: the slowest peer's lag
   //   fold       last peer gated -> fold done
-  void accumulate_timeline(GraphState::Timeline& t, const BusAllReduceCtl& c) {
+  // Only the detailed specialization writes the spare block records.
+  // The engine has acquired every block's done word. Copy before this
+  // cell is reused, defer formatting and file I/O until the window ends.
+  void collect_flags(BusAllReduceCtl& c, uint32_t elems, const BusTokenPartition* partition) {
+    const size_t lanes = lane_count();
+    const uint32_t chunks = bus_write_chunks(elems);
+    const uint32_t run = static_cast<uint32_t>((chunks + lanes - 1) / lanes);
+    const uint32_t len = bus_flag_part_chunks(run);
+    const BusWriteBlockRecord* recs = write_recs_of_cell(&c);
+    const bool captured = partition != nullptr;
+    const char* op = !captured ? "stream" : !partition->width ? "fold" : partition->gather ? "gather" : "scatter";
+    // Flag waits can complete before another block stages. Keep the raw
+    // values in the trace. The additive timeline starts at all-block stage.
+    c.gt_first = c.gt_last = 0;
+    for (size_t p = 0; p < peer_ranks.size(); ++p)
+      c.gt_claim[p] = c.gt_claim_first_neg[p] = c.gt_landed[p] = 0;
+    for (uint32_t s = 0; s * len < run; ++s) {
+      FlagPart& row = flag_dump.emplace_back(FlagPart{
+          c.gen_seq, captured ? graph.adopted_count : 0, c.gt_start, c.gt_stage, c.gt_done,
+          captured ? graph.adopted_variant : -1, captured ? static_cast<int>(c.gen_seq - graph.adopted_first) : -1,
+          elems, s, op});
+      for (size_t p = 0; p < peer_ranks.size(); ++p) {
+        for (size_t l = 0; l < lanes; ++l) {
+          const uint64_t t = recs[bus_flag_observation_record(s, static_cast<int>(l))].gt_peer[p];
+          row.observed[p][l] = t;
+          if (!t) continue;  // no transmission for this peer, rail and part
+          if (!c.gt_landed[p] || t < c.gt_landed[p]) c.gt_landed[p] = t;
+          c.gt_claim[p] = std::max(c.gt_claim[p], t);
+        }
+      }
+    }
+    for (size_t p = 0; p < peer_ranks.size(); ++p) {
+      if (!c.gt_claim[p]) continue;
+      c.gt_claim_first_neg[p] = ~c.gt_landed[p];
+      const uint64_t ready = std::max(c.gt_stage, c.gt_claim[p]);
+      if (!c.gt_first || ready < c.gt_first) c.gt_first = ready;
+      c.gt_last = std::max(c.gt_last, ready);
+    }
+    if (!c.gt_first) c.gt_first = c.gt_last = c.gt_stage;
+  }
+
+  void accumulate_timeline(GraphState::Timeline& t, BusAllReduceCtl& c, uint32_t elems,
+                           const BusTokenPartition* partition) {
     if (c.gt_start == 0 || c.gt_done < c.gt_start) return;
     if (!gen_dump_checked) {
       gen_dump_checked = true;
@@ -1517,7 +1567,9 @@ struct CollectiveBus::Impl {
         }
       }
     }
-    if (gen_dump_file) {
+    if (gen_dump_file && opt.profiling == BusProfiling::kDetailed) {
+      collect_flags(c, elems, partition);
+    } else if (gen_dump_file) {
       GenRecord g{c.gen_seq, c.gt_start, c.gt_stage, c.gt_first, c.gt_last, c.gt_done, {}, {}};
       for (size_t p = 0; p < kBusMaxPeers; ++p) { g.landed[p] = c.gt_landed[p]; g.claim[p] = c.gt_claim[p]; }
       gen_dump.push_back(g);
@@ -1565,18 +1617,28 @@ struct CollectiveBus::Impl {
       if (c.gt_claim_first_neg[p] != 0) t.peer_first_us[p] += us(c.gt_stage, ~c.gt_claim_first_neg[p]);
       if (c.gt_claim[p] > c.gt_claim[last]) last = p;
     }
-    ++t.peer_last[last];
-    // The claims in claim order and the gaps between them.
+    if (c.gt_claim[last]) ++t.peer_last[last];
+    // A partition may receive nothing from a peer. Its zero is not
+    // an arrival and must not become the origin of a claim gap.
     uint64_t claims[kBusMaxPeers];
     const size_t np = std::min<size_t>(peer_ranks.size(), kBusMaxPeers);
     for (size_t p = 0; p < np; ++p) claims[p] = c.gt_claim[p];
     std::sort(claims, claims + np);
     for (size_t p = 1; p < np; ++p) {
+      if (!claims[p - 1]) continue;
       const double gap = us(claims[p - 1], claims[p]);
       t.claim_gap_us[p] += gap;
       const int gb = gap < 3 ? 0 : gap < 5 ? 1 : gap < 7 ? 2 : gap < 10 ? 3 : gap < 15 ? 4 : gap < 25 ? 5 : 6;
       ++t.claim_gap_hist[p][gb];
     }
+  }
+
+  bool timing_enabled() const {
+    static const bool legacy = [] {
+      const char* e = std::getenv("DGPP_BUS_TIMELINE");
+      return e != nullptr && e[0] == '1';
+    }();
+    return opt.profiling != BusProfiling::kOff || legacy;
   }
 
   void log_window_timeline() {
@@ -1589,10 +1651,7 @@ struct CollectiveBus::Impl {
     // the very skew the timeline measures (a debug-level run showed 0.5
     // ms stalls at two fixed positions per step that an info-level trace
     // does not have).
-    static const bool forced = [] {
-      const char* e = std::getenv("DGPP_BUS_TIMELINE");
-      return e != nullptr && e[0] == '1';
-    }();
+    const bool forced = timing_enabled();
     if (!forced && dgpp::current_log_level() > dgpp::LogLevel::Debug) {
       t = GraphState::Timeline{};
       return;
@@ -1655,7 +1714,24 @@ struct CollectiveBus::Impl {
   // The per-generation stamps buffered by accumulate_timeline, appended to
   // the dump file (DGPP_BUS_TIMELINE_DUMP).
   void flush_gen_dump() {
-    if (gen_dump_file == nullptr || gen_dump.empty()) return;
+    if (gen_dump_file == nullptr) return;
+    if (!flag_dump.empty()) {
+      for (const FlagPart& row : flag_dump) {
+        std::fprintf(gen_dump_file, "%llu\t%llu\t%d\t%d\t%s\t%u\t%u\t%llu\t%llu\t%llu",
+                     static_cast<unsigned long long>(row.gen), static_cast<unsigned long long>(row.window),
+                     row.variant, row.node, row.op, row.elems, row.part, static_cast<unsigned long long>(row.start),
+                     static_cast<unsigned long long>(row.stage), static_cast<unsigned long long>(row.done));
+        for (size_t p = 0; p < peer_ranks.size(); ++p)
+          for (size_t l = 0; l < lane_count(); ++l)
+            std::fprintf(gen_dump_file, "\t%llu", static_cast<unsigned long long>(row.observed[p][l]));
+        std::fputc('\n', gen_dump_file);
+      }
+      flag_dump.clear();
+      if (std::fflush(gen_dump_file) || std::ferror(gen_dump_file))
+        DGPP_LOG_WARN("bus: could not flush rank {} flag trace", opt.my_rank);
+      return;
+    }
+    if (gen_dump.empty()) return;
     for (const GenRecord& g : gen_dump) {
       std::fprintf(gen_dump_file, "%llu %llu %llu %llu %llu %llu", static_cast<unsigned long long>(g.gen),
                    static_cast<unsigned long long>(g.start), static_cast<unsigned long long>(g.stage),
@@ -1936,7 +2012,7 @@ struct CollectiveBus::Impl {
       }
       if (graph.flight.posted_bits == all_peers_mask()) {
         last_gt_done = std::max(last_gt_done, cell->gt_done);
-        accumulate_timeline(*tl, *cell);
+        accumulate_timeline(*tl, *cell, elems, partition);
         record_latency(BusMessageClass::kLatency,
                        elapsed_us(graph.flight.started_at));
         graph.flight = {};
@@ -2207,10 +2283,7 @@ struct CollectiveBus::Impl {
   // DGPP_BUS_TIMELINE=1: every 32nd stream generation's decomposition at
   // INFO (the eager fold's sampled line, in the stream form).
   void log_stream_gen(const BusAllReduceCtl& c, uint64_t gen, uint32_t elems) {
-    static const bool forced = [] {
-      const char* e = std::getenv("DGPP_BUS_TIMELINE");
-      return e != nullptr && e[0] == '1';
-    }();
+    const bool forced = timing_enabled();
     if (!forced || (gen % 32) != 0) return;
     auto us = [](uint64_t a, uint64_t b) {
       return b > a ? static_cast<double>(b - a) / 1000.0 : 0.0;
@@ -2231,10 +2304,7 @@ struct CollectiveBus::Impl {
   void log_stream_timeline() {
     GraphState::Timeline& t = strm.tl;
     if (t.n == 0) return;
-    static const bool forced = [] {
-      const char* e = std::getenv("DGPP_BUS_TIMELINE");
-      return e != nullptr && e[0] == '1';
-    }();
+    const bool forced = timing_enabled();
     if (!forced && dgpp::current_log_level() > dgpp::LogLevel::Debug) {
       t = GraphState::Timeline{};
       return;
@@ -2755,10 +2825,7 @@ struct CollectiveBus::Impl {
       // prefill-class folds' decomposition at INFO, every 32nd of them —
       // the eager walk's boundary reductions (2026-09-14: the eager fold
       // kernel is the first cost of a short prompt's prefill).
-      static const bool timeline_forced = [] {
-        const char* e = std::getenv("DGPP_BUS_TIMELINE");
-        return e != nullptr && e[0] == '1';
-      }();
+      const bool timeline_forced = timing_enabled();
       const bool sampled_prefill = timeline_forced && req.elems > 64 && (req.ctl_seq % 32) == 0;
       if (req.elems <= 64 || total_us > 2000.0 || sampled_prefill) {
         auto us = [](uint64_t a, uint64_t b) {
@@ -3692,6 +3759,10 @@ bool CollectiveBus::start(std::string* error) {
   Impl& impl = *impl_;
   const BusOptions& opt = options_;
 
+  if (opt.profiling == BusProfiling::kDetailed && (opt.world_size < 2 || !impl.flag_transport())) {
+    *error = "detailed profiling requires a multi-rank flag transport";
+    return false;
+  }
   if (opt.graph_nodes_per_variant < 1 || opt.graph_nodes_per_variant > 4096) {
     *error = "graph_nodes_per_variant must be in 1..4096";
     return false;
@@ -3721,7 +3792,7 @@ bool CollectiveBus::start(std::string* error) {
   }
   // Before anything can spin: materialize the bus kernels (bus_kernel.hpp,
   // bus_preload_kernels — the lazy-loading deadlock).
-  if (const cudaError_t err = bus_preload_kernels(); err != cudaSuccess) {
+  if (const cudaError_t err = bus_preload_kernels(opt.profiling == BusProfiling::kDetailed); err != cudaSuccess) {
     *error = std::string("bus kernel preload failed: ") +
              cudaGetErrorString(err);
     return false;
@@ -3833,6 +3904,22 @@ bool CollectiveBus::start(std::string* error) {
   impl.peer_ranks.clear();
   for (int r = 0; r < opt.world_size; ++r)
     if (r != opt.my_rank) impl.peer_ranks.push_back(r);
+  if (opt.profiling == BusProfiling::kDetailed) {
+    const std::string path = "serve_rank" + std::to_string(opt.my_rank) + ".flags.tsv";
+    impl.gen_dump_file = std::fopen(path.c_str(), "w");
+    if (!impl.gen_dump_file) {
+      *error = "could not create detailed flag trace " + path;
+      return false;
+    }
+    impl.gen_dump_checked = true;
+    impl.flag_dump.reserve(static_cast<size_t>(opt.graph_nodes_per_variant) * kBusFlagMaxParts);
+    std::fprintf(impl.gen_dump_file, "gen\twindow\tvariant\tnode\top\telems\tpart\tstart_ns\tstage_ns\tdone_ns");
+    for (int peer : impl.peer_ranks)
+      for (size_t l = 0; l < impl.lane_count(); ++l)
+        std::fprintf(impl.gen_dump_file, "\tpeer%d_lane%zu_ns", peer, l);
+    std::fputc('\n', impl.gen_dump_file);
+    DGPP_LOG_INFO("bus: rank {} detailed flag observations in {}", opt.my_rank, path);
+  }
 
   // Collective staging superblock: (peers + 1) staging rows x kStageRing
   // x one latency slot (the peer rows are collective send sources; the
@@ -4717,7 +4804,8 @@ uint64_t CollectiveBus::allreduce_stream(cudaStream_t stream, const void* device
           ? launch_bus_allreduce_flag(
                 v, options_.my_rank, static_cast<const __nv_bfloat16*>(device_src),
                 static_cast<__nv_bfloat16*>(device_dst), static_cast<uint32_t>(bf16_elems), cell,
-                impl.write_recs_of_stream(cell_idx), impl.strm.deadline_cycles, stream)
+                impl.write_recs_of_stream(cell_idx), impl.strm.deadline_cycles, stream,
+                options_.profiling == BusProfiling::kDetailed)
       : impl.write_transport()
           ? launch_bus_allreduce_write(
                 v, options_.my_rank, static_cast<const __nv_bfloat16*>(device_src),
@@ -5074,6 +5162,23 @@ bool CollectiveBus::graph_replay_finish(int timeout_ms, std::string* error) {
   return true;
 }
 
+bool CollectiveBus::graph_release_recordings(std::string* error) {
+  Impl& impl = *impl_;
+  std::lock_guard<std::mutex> lock(impl.coll_mu);
+  if (impl.world1 || impl.stopping.load(std::memory_order_relaxed) || impl.coll_poisoned ||
+      impl.graph.failed.load(std::memory_order_relaxed) || impl.graph.recording || impl.graph.live_windows ||
+      impl.stage_held_ptr || impl.stream_outstanding() || impl.coll_active.load(std::memory_order_relaxed) ||
+      !impl.coll_q.empty()) {
+    *error = "releasing graph recordings requires a healthy, idle multi-rank bus";
+    return false;
+  }
+  // The caller has finished every armed window (walk_pub acquire). Only
+  // forget registrations. graph_record_begin clears metadata on reuse.
+  for (auto& shape : impl.graph.variants) shape.recorded = false;
+  impl.graph.recorded.store(false, std::memory_order_relaxed);
+  return true;
+}
+
 bool CollectiveBus::graph_record_begin(std::string* error, int variant) {
   if (impl_->world1) {
     Impl& w = *impl_;
@@ -5238,7 +5343,7 @@ bool CollectiveBus::allreduce_record(cudaStream_t capture_stream,
                 static_cast<__nv_bfloat16*>(device_dst), static_cast<uint32_t>(bf16_elems),
                 &impl.graph_variant_cells(variant)[shape.gens],
                 impl.write_recs_of(variant, shape.gens), impl.graph.deadline_cycles,
-                capture_stream)
+                capture_stream, options_.profiling == BusProfiling::kDetailed)
       : impl.write_transport()
           ? launch_bus_allreduce_write(
                 v, options_.my_rank, static_cast<const __nv_bfloat16*>(device_src),
@@ -5437,6 +5542,12 @@ void CollectiveBus::stop() {
     }
     impl.consumer_streams.clear();
     impl.consumers_launched = false;
+  }
+
+  if (impl.gen_dump_file) {
+    impl.flush_gen_dump();
+    std::fclose(impl.gen_dump_file);
+    impl.gen_dump_file = nullptr;
   }
 
   // Waiters must never hang: fail and release anything still registered.

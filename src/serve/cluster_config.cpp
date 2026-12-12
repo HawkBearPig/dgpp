@@ -344,6 +344,10 @@ ClusterConfig parse_cluster_config(const std::string& json, const std::string& w
           e.ergo_token_owned_decode = boolean(x, ek, what);
         } else if (p.key == "ergo_activation_gather") {
           e.ergo_activation_gather = boolean(x, ek, what);
+        } else if (p.key == "profiling") {
+          e.profiling = text(x, ek, what);
+          if (e.profiling != "off" && e.profiling != "timing" && e.profiling != "detailed")
+            fail(what, "'" + ek + "' must be off, timing or detailed");
         } else if (p.key == "collective_transport") {
           e.collective_transport = text(x, ek, what);
           if (e.collective_transport != "write" && e.collective_transport != "flag" &&
@@ -440,10 +444,14 @@ ClusterConfig parse_cluster_config(const std::string& json, const std::string& w
         else if (p.key == "l2_prefetch_window_mib") e.l2_prefetch_window_mib = static_cast<int>(integer(x, ek, what, 1, 64));
         else if (p.key == "l2_prefetch_boundary_window_mib")
           e.l2_prefetch_boundary_window_mib = static_cast<int>(integer(x, ek, what, 0, 64));
-        else if (p.key == "l2_prefetch_boundary_rate" || p.key == "l2_prefetch_layer_rate") {
+        else if (p.key == "l2_prefetch_boundary_rate" || p.key == "l2_prefetch_layer_rate" ||
+                 p.key == "l2_prefetch_ffn_rate") {
           const std::string r = text(x, ek, what);
-          if (r != "off" && r != "light" && r != "full") fail(what, "'" + ek + "' must be off, light or full");
-          (p.key == "l2_prefetch_boundary_rate" ? e.l2_prefetch_boundary_rate : e.l2_prefetch_layer_rate) = r;
+          if (r != "off" && r != "light" && r != "medium" && r != "full")
+            fail(what, "'" + ek + "' must be off, light, medium or full");
+          if (p.key == "l2_prefetch_ffn_rate") e.l2_prefetch_ffn_rate = r;
+          else if (p.key == "l2_prefetch_boundary_rate") e.l2_prefetch_boundary_rate = r;
+          else e.l2_prefetch_layer_rate = r;
         }
         else if (p.key == "l2_prefetch_merge") e.l2_prefetch_merge = boolean(x, ek, what);
         else if (p.key == "dflash_draft_batch") e.dflash_draft_batch = boolean(x, ek, what);
@@ -616,6 +624,8 @@ ClusterConfig parse_cluster_config(const std::string& json, const std::string& w
     fail(what, "'ports.fabric' and 'ports.journal' must differ");
   if (c.metrics_port != 0 && (c.metrics_port == c.fabric_port || c.metrics_port == c.journal_port))
     fail(what, "'ports.metrics' must differ from 'ports.fabric' and 'ports.journal'");
+  if (c.engine.profiling == "detailed" && (c.engine.collective_transport != "flag" || c.nodes.size() < 2))
+    fail(what, "engine.profiling detailed requires multiple ranks and engine.collective_transport flag");
   if (!c.engine.runtime_adapter_path.empty() && !c.engine.runtime_adapters)
     fail(what, "engine.runtime_adapter_path requires engine.runtime_adapters=true");
   if (c.engine.runtime_adapter_verify_weights && !c.engine.runtime_adapters)

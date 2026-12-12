@@ -708,7 +708,8 @@ void test_moe_rows() {
     Dev<uint16_t> dx(x);
     Dev<int32_t> dids(ids);
     // One run of the layer's sequence over tokens [t0, t0 + n).
-    const auto run = [&](int t0, int n, std::vector<int32_t>* order_out, std::vector<uint16_t>* act_out) {
+    const auto run = [&](int t0, int n, std::vector<int32_t>* order_out, std::vector<uint16_t>* act_out,
+                         int up_cap = 8, int down_cap = 8) {
       const int slots = n * (K + 1);
       const int32_t* gids = dids.p + static_cast<size_t>(t0) * K;
       const uint16_t* gx = dx.p + static_cast<size_t>(t0) * H;
@@ -722,11 +723,11 @@ void test_moe_rows() {
       dgpp::launch_exl3_moe_rotate_slots(gx, static_cast<size_t>(H), gids, order, dviews.p, slots, K, H, E * 3, I_s, 1,
                                          dxh_up.p, nullptr, static_cast<size_t>(H), 0);
       dgpp::launch_exl3_moe_slot_up_relu2(dxh_up.p, static_cast<size_t>(H), gids, order, runs, dviews.p, inter_max, H,
-                                          mc.up_bits, mc.shared_bits, dact.p, inter_max, slots, K, E * 3, I_s, 0);
+                                          mc.up_bits, mc.shared_bits, dact.p, inter_max, slots, K, E * 3, I_s, 0, up_cap);
       dgpp::launch_exl3_moe_rotate_slots(dact.p, static_cast<size_t>(inter_max), gids, order, dviews.p, slots, K,
                                          inter_max, E * 3, I_s, 2, dxh_down.p, nullptr, static_cast<size_t>(inter_max), 0);
       dgpp::launch_exl3_moe_slot_down_rows(dxh_down.p, static_cast<size_t>(inter_max), gids, order, runs, dviews.p, H,
-                                           mc.down_bits, mc.shared_bits, droutes.p, H, slots, K, E * 3, I_s, 0);
+                                           mc.down_bits, mc.shared_bits, droutes.p, H, slots, K, E * 3, I_s, 0, down_cap);
       std::vector<uint16_t> routes = droutes.get();
       routes.resize(static_cast<size_t>(slots) * H);
       if (order_out) {
@@ -750,6 +751,13 @@ void test_moe_rows() {
       std::vector<int32_t> order;
       std::vector<uint16_t> act;
       const std::vector<uint16_t> routes = run(0, n, &order, &act);
+      // The same fragments and bf16 rounding at every cp.async ring depth.
+      for (const int cap : {3, 4}) {
+        std::vector<uint16_t> other_act;
+        const auto other = run(0, n, nullptr, &other_act, cap, 7 - cap);
+        require_same(other_act, act, "EXL3 up projection at another stage cap");
+        require_same(other, routes, "EXL3 down projection at another stage cap");
+      }
       if (n == 64) batch = routes;
       const int slots = n * (K + 1);
       std::vector<char> seen(static_cast<size_t>(slots), 0);

@@ -1718,6 +1718,8 @@ int allreduce_graph_rank_work(CollectiveBus& bus, int world, int my_rank,
   } else {
     if (my_rank == 0) {
       std::string pin_error;
+      if (bus.graph_release_recordings(&pin_error))
+        fail("allowed releasing recordings during capture");
       if (bus.graph_replay_arm(&pin_error) ||
           pin_error.find("no recorded graph") == std::string::npos)
         fail("arm during an open session not rejected: " + pin_error);
@@ -1853,6 +1855,8 @@ int allreduce_graph_rank_work(CollectiveBus& bus, int world, int my_rank,
         // and coll_mu-serialized, so pinning here is race-free.
         if (replay == 3 && my_rank == 0) {
           std::string pin_error;
+          if (bus.graph_release_recordings(&pin_error))
+            fail("allowed releasing recordings during an armed replay");
           if (bus.allreduce(dev_src, dev_dst, elems, &pin_error) != 0 ||
               pin_error.find("armed") == std::string::npos)
             fail("eager allreduce during an armed window not rejected: " +
@@ -2070,6 +2074,10 @@ int allreduce_graph_rank_work(CollectiveBus& bus, int world, int my_rank,
     if (alt_exec != nullptr) cudaGraphExecDestroy(alt_exec);
     if (alt_graph) cudaGraphDestroy(alt_graph);
     if (graph) cudaGraphDestroy(graph);
+    if (failures == 0) {
+      if (!bus.graph_release_recordings(&error)) fail("releasing idle recordings: " + error);
+      else if (bus.graph_replay_arm(&error)) fail("armed a released recording");
+    }
   }
 
   cudaFree(dev_src);

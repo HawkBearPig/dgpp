@@ -55,6 +55,7 @@ core.*
 glm_gen.tokens.txt
 # glm_serve writes rank 0's op stream beside the binary; serve_run.sh moves it into the run log
 /serve_rank*.ops
+/serve_rank*.flags.tsv
 dist/
 # The TP tests write this fixture into their working directory; never track a copy
 glm_tp_fixture/

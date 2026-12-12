@@ -275,6 +275,7 @@ struct ClusterConfig {
     // grid of warps as they prove; "send" = payload + doorbell SEND pairs
     // claimed through door cells by one block, hash-gated, acked, credited.
     std::string collective_transport = "write";
+    std::string profiling = "off";
     bool ergo_token_owned_decode = false;
     // Ergo at world > 1: a rank holds every expert's down projection by its
     // output rows, and the ranks exchange activation slices, sums of squares
@@ -337,7 +338,7 @@ struct ClusterConfig {
     // L2 prefetch per 128-byte line; or touch one line per 64 KB for the
     // page walks alone), the window budget
     // in MiB, the boundary windows' budget (0: the window budget), the
-    // rates (off | light | full) of the windows beside a collective and
+    // rates (off | light | medium | full) of the windows beside a collective and
     // inside the attention layers, and whether adjacent ranges merge.
     bool l2_prefetch = true;
     std::string l2_prefetch_form = "load";
@@ -345,6 +346,7 @@ struct ClusterConfig {
     int l2_prefetch_window_mib = 12;
     int l2_prefetch_boundary_window_mib = 20;
     std::string l2_prefetch_boundary_rate = "light";
+    std::string l2_prefetch_ffn_rate;  // empty inherits l2_prefetch_boundary_rate
     std::string l2_prefetch_layer_rate = "light";
     bool l2_prefetch_merge = true;
     bool dflash_draft_batch = true;

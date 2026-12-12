@@ -151,6 +151,25 @@ DGPP_TEST(cluster_config_parses_engine_rope_scaling) {
           "only yarn");
 }
 
+DGPP_TEST(cluster_config_opt_in_profiling_and_prefetch_rates) {
+  const auto defaults = dgpp::serve::parse_cluster_config(engine_json("{}"), "t").engine;
+  require(defaults.profiling == "off" && defaults.l2_prefetch_ffn_rate.empty() &&
+              defaults.l2_prefetch_boundary_rate == "light",
+          "profiling stays off and the FFN inherits the boundary rate");
+  for (const std::string mode : {"off", "timing", "detailed"}) {
+    const auto engine = dgpp::serve::parse_cluster_config(
+        engine_json("{\"collective_transport\":\"flag\",\"profiling\":\"" + mode + "\"}"), "t").engine;
+    require(engine.profiling == mode, "explicit profiling mode");
+  }
+  const auto mixed = dgpp::serve::parse_cluster_config(
+      engine_json(R"({"l2_prefetch_boundary_rate":"medium","l2_prefetch_ffn_rate":"off"})"), "t").engine;
+  require(mixed.l2_prefetch_boundary_rate == "medium" && mixed.l2_prefetch_ffn_rate == "off",
+          "independent attention and FFN prefetch intensities");
+  for (const std::string bad : {R"({"profiling":"detailed"})", R"({"profiling":true})",
+                                R"({"profiling":"debug"})", R"({"l2_prefetch_ffn_rate":"fast"})"})
+    require(!refusal(engine_json(bad)).empty(), "invalid profiling or prefetch policy rejected");
+}
+
 DGPP_TEST(cluster_config_early_prefill_admission_preserves_automatic_and_explicit_values) {
   require(!dgpp::serve::parse_cluster_config(engine_json("{}"), "t").engine.ergo_token_owned_decode,
           "Ergo uses replicated decode by default");
@@ -604,7 +623,7 @@ DGPP_TEST(cluster_config_refusesUnknownKeysAndBadValuesByName) {
       {R"({"model":"m","nodes":["h"],"engine":{"mtp_expert_format":"int8"}})",
        "'engine.mtp_expert_format' must be \"fp8\", \"bf16_fused\" or \"bf16\""},
       {R"({"model":"m","nodes":["h"],"engine":{"l2_prefetch_layer_rate":"heavy"}})",
-       "'engine.l2_prefetch_layer_rate' must be off, light or full"},
+       "'engine.l2_prefetch_layer_rate' must be off, light, medium or full"},
       {R"({"model":"m","nodes":["h"],"engine":{"l2_prefetch_form":"walk"}})",
        "'engine.l2_prefetch_form' must be load, lines or touch"},
       {R"({"model":"m","nodes":["h"],"engine":{"l2_prefetch_full_form":"32x8"}})",
