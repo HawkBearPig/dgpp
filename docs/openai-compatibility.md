@@ -301,9 +301,18 @@ array indices, with JSON Pointer escaping and index validation.
 Container-valued enums generate a canonical JSON spelling of an allowed value.
 Constraints beside `$ref` and composition keywords outside this implementation
 remain unsupported. Strict requests receive an
-error instead of silently losing constraints. The new constraints travel in
-the existing grammar journal to every rank. Token masks share vocabulary
-prefixes through a trie and are checked against the exhaustive mask oracle.
+error instead of silently losing constraints. The constraints travel in the
+grammar journal to every rank.
+
+Every byte of a `pattern` or `format` string, and of a container-valued enum,
+decides which tokens fit next. A position inside such a value takes its mask
+from a walk of the vocabulary that shares token prefixes through a trie. On a
+vocabulary of 262,144 ids that mask takes 2 to 40 ms, more the more tokens the
+constraint admits. Every other position reads its mask from tables built once
+per vocabulary, whatever the rest of the schema holds. A constrained argument
+of one tool therefore costs nothing while the model writes another tool's
+call, or another argument of the same call. The unit gate checks both paths
+against the exhaustive mask oracle.
 
 Unknown top-level client/provider extensions are accepted and ignored, as in
 earlier DGPP versions. This includes `preserveThinking`, which OpenCode can

@@ -533,6 +533,10 @@ std::string canonical_world_config(const WorldSettings& s, uint16_t journal_port
          (s.nvme_cache_reuse_binding.empty() ? std::string()
                                              : " nvme_reuse=" + s.nvme_cache_reuse_binding) +
          (s.runtime_adapter_id.empty() ? "" : " runtime_adapter=" + s.runtime_adapter_id) +
+         (s.exl3_moe == dgpp::Exl3MoePolicy{} ? std::string()
+               : std::format(" exl3_moe={}/{}/{}", s.exl3_moe.up_stages, s.exl3_moe.down_stages, s.exl3_moe.wide_min_rows)) +
+         (s.profiling == "off" ? std::string() : " profiling=" + s.profiling) +
+         (s.l2_prefetch_ffn_rate.empty() ? std::string() : " l2ffn=" + s.l2_prefetch_ffn_rate) +
          // On by default and absent from the line then, so a world that
          // leaves it alone keeps the identity it had before the key.
          (s.prefix_tail_snapshots ? "" : " ptail=0") +
@@ -671,6 +675,19 @@ std::string encode_journal_settings(const WorldSettings& s) {
   append_json_string(&out, s.decode_window);
   out += ",\"ctr\":";
   append_json_string(&out, s.collective_transport);
+  if (s.exl3_moe != Exl3MoePolicy{}) {
+    out += ",\"exl3_moe_up_stages\":" + std::to_string(s.exl3_moe.up_stages);
+    out += ",\"exl3_moe_down_stages\":" + std::to_string(s.exl3_moe.down_stages);
+    out += ",\"exl3_moe_wide_min_rows\":" + std::to_string(s.exl3_moe.wide_min_rows);
+  }
+  if (s.profiling != "off") {
+    out += ",\"profiling\":";
+    append_json_string(&out, s.profiling);
+  }
+  if (!s.l2_prefetch_ffn_rate.empty()) {
+    out += ",\"l2_prefetch_ffn_rate\":";
+    append_json_string(&out, s.l2_prefetch_ffn_rate);
+  }
   if (s.ergo_token_owned_decode) out += ",\"ergo_token_owned_decode\":1";
   if (s.ergo_activation_gather) out += ",\"ergo_activation_gather\":1";
   // The opt-in YaRN ramp: absent when off, so a record from a plain run
@@ -1052,6 +1069,16 @@ JournalRecord decode_journal_line(std::string_view line) {
     // the form every such binary runs.
     if (const dgpp::minijson::Value* ctr = v.find("ctr")) s.collective_transport = std::string(ctr->as_string());
     else s.collective_transport = "send";
+    if (v.find("exl3_moe_up_stages") || v.find("exl3_moe_down_stages") || v.find("exl3_moe_wide_min_rows")) {
+      s.exl3_moe.up_stages = optional_policy_integer(v, "exl3_moe_up_stages", 3, 8);
+      s.exl3_moe.down_stages = optional_policy_integer(v, "exl3_moe_down_stages", 3, 8);
+      s.exl3_moe.wide_min_rows = optional_policy_integer(v, "exl3_moe_wide_min_rows", 0, Exl3MoePolicy::kWideRows);
+      if (!v.find("exl3_moe_wide_min_rows") || !Exl3MoePolicy::valid_cap(s.exl3_moe.up_stages) ||
+          !Exl3MoePolicy::valid_cap(s.exl3_moe.down_stages))
+        throw std::runtime_error("journal: invalid EXL3 expert policy");
+    }
+    if (const auto* p = v.find("profiling")) s.profiling = std::string(p->as_string());
+    if (const auto* r = v.find("l2_prefetch_ffn_rate")) s.l2_prefetch_ffn_rate = std::string(r->as_string());
     s.ergo_token_owned_decode = v.find("ergo_token_owned_decode") && flag("ergo_token_owned_decode");
     s.ergo_activation_gather = v.find("ergo_activation_gather") && flag("ergo_activation_gather");
     // Records without the rope ramp key carry none: the plain table
@@ -1156,6 +1183,12 @@ JournalRecord decode_journal_line(std::string_view line) {
         (s.prefill_dense != "auto" && s.prefill_dense != "tile" && s.prefill_dense != "streaming") ||
         (s.prefill_window != "flash" && s.prefill_window != "scalar") ||
         (s.decode_window != "flash" && s.decode_window != "scalar") ||
+        (!s.ergo_activation_gather && s.exl3_moe.wide_min_rows != Exl3MoePolicy::kDefaultWideMinRows) ||
+        (s.profiling != "off" && s.profiling != "timing" && s.profiling != "detailed") ||
+        (s.profiling == "detailed" && s.collective_transport != "flag") ||
+        (!s.l2_prefetch_ffn_rate.empty() && s.l2_prefetch_ffn_rate != "off" &&
+         s.l2_prefetch_ffn_rate != "light" && s.l2_prefetch_ffn_rate != "medium" &&
+         s.l2_prefetch_ffn_rate != "full") ||
         (s.collective_transport != "write" && s.collective_transport != "flag" &&
          s.collective_transport != "send") ||
         (s.embed_sharding != "replicated" && s.embed_sharding != "vocab") ||

@@ -111,7 +111,7 @@ constexpr uint8_t kBusExchangeVersion = 5;
 constexpr size_t kBusExchangeHeaderBytes = 32;
 constexpr size_t kBusExchangeLaneBytes = 48;
 constexpr size_t kBusMaxLanes = 2;
-constexpr size_t kBusMaxPeers = 3;  // TP=4 world
+constexpr size_t kBusMaxPeers = 5;  // a world of six
 constexpr size_t kBusMaxExchangeBytes =
     kBusExchangeHeaderBytes +
     kBusMaxPeers * kBusMaxLanes * kBusExchangeLaneBytes;

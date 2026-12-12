@@ -59,7 +59,8 @@ std::vector<int64_t> tokens(int vocab, int n, uint64_t seed) {
 }
 
 template <class Model>
-void check_tier(Model& m, int vocab, const std::string& family, const std::string& slab_dir) {
+void check_tier(Model& m, int vocab, const std::string& family, const std::string& slab_dir,
+                size_t logical_block = 0, size_t logical_blob = 0) {
   const int64_t bt = m.kv_block_tokens();
   require(bt > 0 && bt <= 100, family + ": a paged pool with blocks of at most 100 tokens");
   const int64_t cut = bt + 4;  // one full block and a four-token partial
@@ -81,11 +82,20 @@ void check_tier(Model& m, int vocab, const std::string& family, const std::strin
   dgpp::sched::SchedulerEngine::DiskEnable en;
   en.slab_path = slab_dir + "/rank0.slab";
   en.capacity_bytes = size_t{256} << 20;
-  en.chunk_bytes = size_t{4} << 20;
+  en.logical_block_bytes = logical_block;
+  en.logical_blob_bytes = logical_blob;
+  en.chunk_bytes = logical_block ? (logical_block + 4095) / 4096 * 4096 : size_t{4} << 20;
   en.rank = 0;
   en.allow_buffered = true;
   dgpp::NvmeTier<Model> tier(&m, &arena, en);
   require(tier.block_bytes() == dgpp::cache_block_bytes(m.cache_planes()), family + ": the record is the planes' bytes");
+  if (logical_block) {
+    require(tier.block_bytes() < logical_block, family + ": expected a smaller K/V shard");
+    require(tier.page_bytes() == en.chunk_bytes, family + ": one shared page per chunk");
+    require(tier.blob_pages() == static_cast<int64_t>((logical_blob + en.chunk_bytes - 1) / en.chunk_bytes),
+            family + ": shared blob pages");
+    require(arena.bytes() + en.chunk_bytes < logical_blob, family + ": expected at least one padding chunk");
+  }
   const auto wait = [&](uint64_t op) {
     for (int i = 0; i < 4000; ++i) {
       tier.pump();
@@ -208,6 +218,18 @@ int main() {
       dgpp::ErgoModel m(cfg, dir, /*max_tokens=*/128, /*max_cache_tokens=*/512, dgpp::ErgoResidency::Resident, nullptr,
                         0, 1, /*max_requests=*/2, /*mtp=*/false);
       check_tier(m, cfg.vocab_size, "Ergo", base + "/ergo-slab");
+
+      // Four K/V heads at TP3 split 2/1/1. Exercise the smaller shard with
+      // the widest rank's disk geometry and compare its own data bitwise.
+      struct LocalReducer final : dgpp::BoundaryReducer {
+        void reduce(uint16_t*, int, int) override {}
+      } local;
+      auto uneven = cfg;
+      uneven.local_attention_window = 512;  // make the padding span multiple chunks
+      dgpp::ErgoModel narrow(uneven, dir, 128, 512, dgpp::ErgoResidency::Resident, &local, 2, 3, 2, false);
+      check_tier(narrow, cfg.vocab_size, "Ergo TP3", base + "/ergo-tp3-slab",
+                 dgpp::ErgoModel::kv_block_bytes_static(uneven, 0, 3, "", dgpp::LatentFormat::kBf16),
+                 dgpp::ErgoModel::session_snapshot_bytes(uneven, 3, false));
     }
     {
       // A snapshot carries the convolution rings' last three positions.

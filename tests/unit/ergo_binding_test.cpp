@@ -93,7 +93,11 @@ DGPP_TEST(ergo_tp_geometry_at_the_deployment_worlds) {
       dgpp::ergo_tp_validate_geometry(cfg, r, world, false);
       dgpp::ergo_tp_validate_geometry(cfg, r, world, true);
     }
-  for (const int world : {3, 16}) {
+  // Every world up to the key/value heads: the heads and the 128-blocks go
+  // out unevenly where the world does not divide them (3, 5, 6 and 7).
+  for (const int world : {1, 2, 3, 4, 5, 6, 7, 8})
+    for (int r = 0; r < world; ++r) dgpp::ergo_tp_validate_geometry(cfg, r, world);
+  for (const int world : {9, 16}) {
     bool refused = false;
     try {
       dgpp::ergo_tp_validate_geometry(cfg, 0, world);

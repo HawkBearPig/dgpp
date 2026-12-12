@@ -537,6 +537,10 @@ class Cluster:
                 say(f"WARN: no serve_rank{rank}.ops on {host}")
             self.scp_from(host, f"{self.stage_dir}/serve_r{rank}.log",
                           os.path.join(self.log_dir, f"serve_r{rank}.log"))
+            if self.cfg.get("engine", {}).get("profiling") == "detailed":
+                name = f"serve_rank{rank}.flags.tsv"
+                if not self.scp_from(host, f"{self.stage_dir}/{name}", os.path.join(self.log_dir, name)):
+                    say(f"WARN: missing flag trace from rank {rank}")
         say("=== op-stream identity (every rank)")
         digests = {}
         for rank in range(len(self.nodes)):

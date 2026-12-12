@@ -295,7 +295,8 @@ class SiteEnvTest(unittest.TestCase):
             with self.subTest(path=path.name):
                 cfg = json.loads(path.read_text())
                 self.assertFalse(set(cfg) & {"nodes", "ssh_user", "ports"})
-                resolved = site_env.resolve_config(path, self.values())
+                # Six nodes: the largest world a template names (Ergo on six Sparks).
+                resolved = site_env.resolve_config(path, self.values(DGPP_NODES="head peer1 peer2 peer3 peer4 peer5"))
                 self.assertEqual(len(resolved["nodes"]), cfg["world_size"])
                 self.assertEqual(resolved["engine"], cfg["engine"])
 

@@ -24,7 +24,9 @@ DFlash2Config ergo_dspark_config(const minijson::Value& root);
 DFlash2Config ergo_dspark_config_file(const std::string& path);
 // This rank's device bytes of the draft's weights. fp8: the load-time
 // conversion below.
-size_t ergo_dspark_weights_bytes(const DFlash2Config& cfg, int world, bool fp8 = false);
+// `rank`: that rank's slices, or the widest rank's when negative.
+size_t ergo_dspark_weights_bytes(const DFlash2Config& cfg, int world, bool fp8 = false,
+                                 int rank = -1);
 // The successor matrix of the Markov head is kept for the rows of this
 // rank's served vocabulary only, [vocab_begin, + vocab_count): a step reads
 // no others. vocab_count 0: every row.

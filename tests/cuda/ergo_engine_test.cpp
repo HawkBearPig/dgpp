@@ -154,7 +154,7 @@ constexpr int kSlots = 3;
 constexpr int kSteps = 60;
 constexpr int kMaxTokens = 64;
 constexpr int64_t kCache = 512;
-constexpr int kWorld = 2;
+int kWorld = 2;  // the world a test runs: 2, or the uneven 3 (2/1/1 key/value heads)
 constexpr uint16_t kPort = 29976;
 
 
@@ -295,9 +295,10 @@ DGPP_TEST(ergo_model_rejects_decode_rows_above_family_cap) {
   }
 }
 
-// The loopback world of two against world 1 and against itself: the graph
-// engine's transcripts are the eager engine's.
-void world_2_graph_matches_eager(const std::string& dir) {
+// A loopback world against world 1 and against itself: the graph engine's
+// transcripts are the eager engine's.
+void engines_world_graph_matches_eager(int world, uint16_t port, const std::string& dir) {
+  kWorld = world;
   const ErgoConfig cfg = ergofx::tiny_config();
   ergofx::write_fixture(dir);
   const std::vector<int64_t> A = smoke_tokens(cfg, 23, 0x9E3779B97F4A7C15ull);
@@ -306,9 +307,9 @@ void world_2_graph_matches_eager(const std::string& dir) {
   const Ref ref = world1_reference(cfg, dir, A, B, C);
   DGPP_LOG_INFO("world 1 eager: A {} | B {} | C {}", ids_text(ref.a), ids_text(ref.b), ids_text(ref.c));
 
-  std::vector<std::unique_ptr<CollectiveBus>> buses = start_world(kWorld, kPort);
+  std::vector<std::unique_ptr<CollectiveBus>> buses = start_world(kWorld, port);
   require(!buses.empty(), "the loopback bus world failed to start");
-  std::vector<RankOutcome> outs(kWorld);
+  std::vector<RankOutcome> outs(static_cast<size_t>(kWorld));
   ConstructBarrier barrier(kWorld);
   std::vector<std::thread> workers;
   for (int r = 0; r < kWorld; ++r)
@@ -341,7 +342,9 @@ void world_2_graph_matches_eager(const std::string& dir) {
   require(o.bb.size() == 46 && o.bc.size() == 36, "the batched transcripts' lengths");
 }
 
-DGPP_TEST(ergo_engines_loopback_world_2_graph_matches_eager) { world_2_graph_matches_eager("ergo_engine_fixture"); }
+DGPP_TEST(ergo_engines_loopback_world_2_graph_matches_eager) {
+  engines_world_graph_matches_eager(2, kPort, "ergo_engine_fixture");
+}
 
 // engine.ergo_activation_gather: the same world with the down projections
 // by output rows, the decode rows' activation pieces, sums of squares and
@@ -352,7 +355,23 @@ DGPP_TEST(ergo_engines_loopback_world_2_activation_exchange_graph_matches_eager)
     Placement() { dgpp::ErgoPlacement::set_down_by_rows(true); }
     ~Placement() { dgpp::ErgoPlacement::set_down_by_rows(false); }
   } placement;
-  world_2_graph_matches_eager("ergo_engine_exchange_fixture");
+  engines_world_graph_matches_eager(2, kPort, "ergo_engine_exchange_fixture");
+}
+
+// The uneven world: the graph engine's recorded folds and the
+// fabric pick over three ranks' unequal slices.
+DGPP_TEST(ergo_engines_loopback_uneven_world_3_graph_matches_eager) {
+  engines_world_graph_matches_eager(3, kPort + 1, "ergo_engine_fixture");
+}
+
+// The activation exchange at the uneven world: the gathers' units of one
+// size over unequal pieces, recorded as folds.
+DGPP_TEST(ergo_engines_loopback_uneven_world_3_activation_exchange_graph_matches_eager) {
+  struct Placement {
+    Placement() { dgpp::ErgoPlacement::set_down_by_rows(true); }
+    ~Placement() { dgpp::ErgoPlacement::set_down_by_rows(false); }
+  } placement;
+  engines_world_graph_matches_eager(3, kPort + 2, "ergo_engine_exchange_fixture");
 }
 
 DGPP_TEST(ergo_engines_ep_loopback_world_4_graph_matches_eager) {

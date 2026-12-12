@@ -204,7 +204,7 @@ dtype and shape, and the loader checks a pack against that table before it
 reads a byte of payload. The kernels are compiled for routed widths 2 to 6
 and dense widths 5 and 6.
 
-## 3. Placement by world size W in {1, 2, 4}
+## 3. Placement by world size W
 
 Rank r holds query heads `[64r/W, +64/W)` with their key/value heads.
 
@@ -221,6 +221,22 @@ Slicing every expert, instead of giving whole experts to ranks, keeps a
 rank's bytes per token the same for every routing, so no rank waits on the
 busiest one. Every slice is a whole number of 128-value blocks, which the
 trellis form's rotations need.
+
+The release has eight key/value heads. The collective bus supports up to
+six ranks. Worlds of one, two and four keep the equal slices above.
+For other sizes, each key/value head stays with its eight query heads.
+The lowest ranks receive the remainder heads (2/2/1/1/1/1 at W = 6).
+The highest ranks receive the remainder 128-value intermediate blocks.
+At W = 6 the routed experts split 5/5/5/5/6/6 and the shared expert
+splits 10/10/11/11/11/11. The DSpark draft follows the same rules.
+Its optional output head and successor table split together at 128-row
+boundaries, with extra blocks on the lowest ranks.
+
+Each rank stores its own K/V planes and sliding windows. The widest
+slice determines the number of prefix slots and the NVMe page layout,
+so every rank can apply the same eviction and restore decisions.
+`ergo_tp_test`, `ergo_engine_test` and `ergo_draft_test` cover uneven
+worlds on loopback. The six-rank example uses the physical fabric.
 
 A layer costs two collectives. The attention fold carries one row of 8,192
 bf16 values per token. The feed-forward fold carries nine: a rank's
@@ -259,6 +275,20 @@ send 73,728. A gather moves bits, so a row's value is rounded once where
 the fold sums four rounded partials. On the test fixture the feed-forward
 half sits 3e-4 from the host reference with the exchange and 2.3e-3 with
 the partial rows.
+
+At a world that does not divide the widths the ranks' slices differ, and a
+gather needs every rank's unit to be the same size with the pieces at the
+same offsets. `ErgoExchangeLayout` fixes one layout for the world. A routed
+slice sits at a stride sized for the widest rank's piece and the shared
+slice behind the eight routed ones at a multiple of its own stride, so a
+narrower rank leaves the tail of its slots unused. The 8,192 output rows go
+out in whole 128-row blocks with the remainder on the lowest ranks, the
+opposite end from the intermediate remainder, and a rank's columns ride in
+a slot sized for the widest share. At W = 6 a routed slot is 768 values
+for pieces of 640 and 768, the shared slot 1,536 for 1,280 and 1,408, a
+token's unit 7,680 values, and the rows go 11/11/11/11/10/10 blocks. The
+dealt gathers of a prefill chunk reserve room for a stripe count the world
+does not divide. W = 2 and 4 keep the layout above and their images.
 
 A rank reads the same weight bytes per token under either placement, and
 each placement has a resident image of its own. A recorded decode pass
@@ -387,7 +417,7 @@ reply token for token and the next turn opens on the whole conversation.
 | `ergo_kernels_test` | every row kernel bitwise against a host statement of its arithmetic. The EXL3 expert kernels against the strict host oracle, stage by stage. Row results independent of the batch. The grouped form bitwise equal to the slot form |
 | `exl3_gemv_test` | the streaming core at Ergo's shapes and widths, 2-bit and 5-bit included |
 | `ergo_forward_test` | a five-layer synthetic checkpoint against a host reference written from Amazon's code: exact routes in every MoE layer, each half-layer within its rounding bound, at dense widths 6 and 5 |
-| `ergo_tp_test` | worlds of two and four ranks: bitwise agreement across ranks, the sharded embedding exact, each half-layer within bound of the reference |
+| `ergo_tp_test` | worlds of two to six ranks, uneven ones included, with and without the activation exchange: bitwise agreement across ranks, the sharded embedding exact, each half-layer within bound of the reference |
 | `ergo_decode_test` | the session surface: verify rows equal scalar steps bitwise, rollback, interleaved requests, ring wrap, prefix snapshots hot against cold, snapshots behind a multi-row step in both cache formats, the window's edge |
 | `ergo_engine_test` | the graph engine's transcripts equal the eager engine's |
 | `tools/ergo_reference_dump.py` | Amazon's Transformers implementation, layer by layer, on a pack's weights through an independent EXL3 decoder, compared with a state dump of the engine |
