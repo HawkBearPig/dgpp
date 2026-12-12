@@ -135,13 +135,18 @@ ErgoBindReport ergo_validate_binding(const ErgoConfig& cfg,
 void ergo_tp_validate_geometry(const ErgoConfig& cfg, int rank, int world) {
   auto fail = [](const std::string& what) { throw std::invalid_argument("ergo tp geometry: " + what); };
   if (world < 1 || rank < 0 || rank >= world) fail("rank/world out of range");
-  if (cfg.num_key_value_heads % world != 0)
-    fail("world must divide num_key_value_heads (a rank's query heads sit on its own key/value heads: worlds 1, 2, "
-         "4 and 8 for the release)");
-  if (cfg.num_attention_heads % world != 0) fail("num_attention_heads must divide by world");
+  if (cfg.num_key_value_heads <= 0 || cfg.num_attention_heads % cfg.num_key_value_heads != 0)
+    fail("num_attention_heads must be a multiple of num_key_value_heads");
+  if (world > cfg.num_key_value_heads)
+    fail(
+        "world must not exceed num_key_value_heads (every rank holds at least one key/value head "
+        "with its query "
+        "heads: worlds 1 to 8 for the release; the heads are uneven when the world does not divide "
+        "them)");
   const auto blocks = [&](int64_t width, const char* name) {
-    if (width % world != 0 || (width / world) % kExl3Block != 0)
-      fail(std::string(name) + " / world must be whole 128-blocks (the EXL3 rotations act per block)");
+    if (width % kExl3Block != 0 || width / kExl3Block < world)
+      fail(std::string(name) +
+           " must be whole 128-blocks, at least one per rank (the EXL3 rotations act per block)");
   };
   blocks(cfg.moe_intermediate_size, "moe_intermediate_size");
   blocks(cfg.shared_intermediate_size, "shared_intermediate_size");

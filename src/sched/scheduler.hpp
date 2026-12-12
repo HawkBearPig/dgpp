@@ -477,6 +477,10 @@ class SchedulerEngine {
     // stuck read or write come back when the worker does — so the requests
     // waiting on a restore admit cold instead of never (0: never).
     int op_timeout_s = 0;
+    // Optional shared slab geometry. Ranks can hold different numbers of
+    // K/V heads, but their schedulers allocate the same page numbers.
+    size_t logical_block_bytes = 0;
+    size_t logical_blob_bytes = 0;
     // A test hook on every page read (write=false) or write: 0 proceeds,
     // a positive value sleeps that many milliseconds first, a negative one
     // fails the I/O.

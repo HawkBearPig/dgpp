@@ -385,7 +385,7 @@ struct CollectiveBus::Impl {
   bool w1_recording = false;
   int w1_armed = 0;
   cudaStream_t collective_stream = nullptr;
-  BusAllReduceCtl* ar_ctl = nullptr;
+  BusEagerCtl* ar_ctl = nullptr;
   BusBulkScratch* bulk_scratch = nullptr;  // the bulk grid's shared records
   // Behind the records in the same allocation: this rank's stripes of a
   // segment, for an in-place reduce-scatter (launch_bus_bulk_collective).
@@ -395,27 +395,22 @@ struct CollectiveBus::Impl {
     const size_t world = static_cast<size_t>(std::max(opt.world_size, 2));
     return (bulk_seg_stripes() + world - 1) / world * opt.bulk_slot_bytes;
   }
-  // The one-sided transport's per-block records (pinned): one array of
-  // kBusWriteMaxBlocks per graph cell, then per stream cell.
+  // Graph nodes precede the stream ring. Captured kernels retain these
+  // addresses, so the stride is fixed for the lifetime of the bus.
   BusWriteBlockRecord* write_recs = nullptr;
-  size_t write_record_cells() const {
-    return static_cast<size_t>(kBusMaxGraphVariants) * opt.graph_nodes_per_variant + kBusStreamRing;
+  size_t records_per_cell = 0;
+  size_t graph_cell_count() const {
+    return static_cast<size_t>(kBusMaxGraphVariants) * opt.graph_nodes_per_variant;
   }
   BusWriteBlockRecord* write_recs_of(int variant, int node) const {
-    return write_recs + (static_cast<size_t>(variant) * opt.graph_nodes_per_variant +
-                         static_cast<size_t>(node)) *
-                            kBusWriteMaxBlocks;
+    return write_recs + (static_cast<size_t>(variant) * opt.graph_nodes_per_variant + node) * records_per_cell;
   }
   BusWriteBlockRecord* write_recs_of_stream(int cell) const {
-    return write_recs + (static_cast<size_t>(kBusMaxGraphVariants) * opt.graph_nodes_per_variant +
-                         static_cast<size_t>(cell)) *
-                            kBusWriteMaxBlocks;
+    return write_recs + (graph_cell_count() + cell) * records_per_cell;
   }
-  // The records of a cell, graph or stream (the cell arrays are contiguous).
   BusWriteBlockRecord* write_recs_of_cell(const BusAllReduceCtl* cell) const {
-    if (cell >= graph_cells && cell < graph_cells + static_cast<size_t>(kBusMaxGraphVariants) *
-                                                        opt.graph_nodes_per_variant)
-      return write_recs + static_cast<size_t>(cell - graph_cells) * kBusWriteMaxBlocks;
+    if (cell >= graph_cells && cell < graph_cells + graph_cell_count())
+      return write_recs + static_cast<size_t>(cell - graph_cells) * records_per_cell;
     return write_recs_of_stream(static_cast<int>(cell - strm.cells));
   }
   // What a write-transport generation still waits for, per phase: the first
@@ -429,8 +424,8 @@ struct CollectiveBus::Impl {
     uint32_t done_seen = 0;
   };
   // The write transport's aggregate of a generation's block records: every
-  // block staged (post) / every block done (complete; the cell's stamps and
-  // status are filled from the records). `wait` takes what is outstanding.
+  // block staged (post) / every block done (collect stamps and status).
+  // `wait` takes what is outstanding.
   void write_aggregate(BusAllReduceCtl* cell, uint32_t seq, uint32_t elems, bool* ready_all, bool* done_all,
                        WriteWait* wait) {
     const BusWriteBlockRecord* recs = write_recs_of_cell(cell);
@@ -461,7 +456,7 @@ struct CollectiveBus::Impl {
     for (uint32_t b = 0; b < blocks; ++b) {
       stage = std::max(stage, recs[b].gt_stage);
       finish = std::max(finish, recs[b].gt_done);
-      status |= recs[b].status;
+      status |= cell->write_failed[b];
       for (size_t p = 0; p < peer_ranks.size() && p < kBusMaxPeers; ++p) {
         claim[p] = std::max(claim[p], recs[b].gt_peer[p]);
         if (recs[b].gt_peer[p] != 0 && (claim_first[p] == 0 || recs[b].gt_peer[p] < claim_first[p]))
@@ -1511,7 +1506,7 @@ struct CollectiveBus::Impl {
   //              peer's arrival)
   //   skew       first -> last peer gated: the slowest peer's lag
   //   fold       last peer gated -> fold done
-  // Only the detailed specialization writes the spare block records.
+  // Only the detailed specialization writes the additional observation records.
   // The engine has acquired every block's done word. Copy before this
   // cell is reused, defer formatting and file I/O until the window ends.
   void collect_flags(BusAllReduceCtl& c, uint32_t elems, const BusTokenPartition* partition) {
@@ -1623,7 +1618,12 @@ struct CollectiveBus::Impl {
     uint64_t claims[kBusMaxPeers];
     const size_t np = std::min<size_t>(peer_ranks.size(), kBusMaxPeers);
     for (size_t p = 0; p < np; ++p) claims[p] = c.gt_claim[p];
+#pragma GCC diagnostic push
+// GCC 13 walks std::sort's 16-element insertion threshold past a five-entry
+// array it cannot prove short (a false positive: np <= kBusMaxPeers).
+#pragma GCC diagnostic ignored "-Warray-bounds"
     std::sort(claims, claims + np);
+#pragma GCC diagnostic pop
     for (size_t p = 1; p < np; ++p) {
       if (!claims[p - 1]) continue;
       const double gap = us(claims[p - 1], claims[p]);
@@ -2455,7 +2455,7 @@ struct CollectiveBus::Impl {
         // split; matching words with a wrong door hash is a sender
         // discrepancy; the fold matching the door means the gate has
         // already passed and the stall is elsewhere.
-        for (int i = 0; i < 3; ++i) {
+        for (int i = 0; i < static_cast<int>(kBusMaxPeers); ++i) {
           const uint32_t rec = ar_ctl->dbg_cl_cell[i];
           if (rec == 0) continue;
           const int lat_slots = opt.lat_slots;
@@ -2572,7 +2572,7 @@ struct CollectiveBus::Impl {
       // PLACEMENT-gate telemetry reset (the 2026-09-01 fix's proof).
       __atomic_store_n(&ar_ctl->dbg_gate_waits, 0, __ATOMIC_RELAXED);
       __atomic_store_n(&ar_ctl->dbg_gate_spins, 0, __ATOMIC_RELAXED);
-      for (int i = 0; i < 3; ++i) {
+      for (int i = 0; i < static_cast<int>(kBusMaxPeers); ++i) {
         ar_ctl->dbg_cl_cell[i] = 0;
         ar_ctl->dbg_cl_len[i] = 0;
         ar_ctl->dbg_cl_seq[i] = 0;
@@ -3782,8 +3782,9 @@ bool CollectiveBus::start(std::string* error) {
     DGPP_LOG_INFO("bus: a world of one — no lanes, every collective the identity");
     return true;
   }
-  if (opt.world_size < 2 || opt.world_size > 4) {
-    *error = "world_size must be 1..4 (1: a world of one, no fabric)";
+  if (opt.world_size < 2 || opt.world_size > static_cast<int>(kBusMaxPeers) + 1) {
+    *error = "world_size must be 1.." + std::to_string(kBusMaxPeers + 1) +
+             " (1: a world of one, no fabric)";
     return false;
   }
   if (opt.my_rank < 0 || opt.my_rank >= opt.world_size) {
@@ -4051,23 +4052,23 @@ bool CollectiveBus::start(std::string* error) {
 
   // Collective-mode plumbing (§6.3): the shared control cell and the
   // stream that serializes per-collective kernels. Allocated regardless of
-  // use — two pointers and one cache line, and teardown stays symmetric.
+  // use so teardown stays symmetric.
   // The graph era's per-generation cells ride along: one
   // configured slab per selectable variant, pinned for the bus's
   // lifetime (baked into recorded kernel launches).
   {
     const cudaError_t ctl_err =
         cudaMallocHost(reinterpret_cast<void**>(&impl.ar_ctl),
-                       sizeof(BusAllReduceCtl));
+                       sizeof(BusEagerCtl));
     if (ctl_err != cudaSuccess || impl.ar_ctl == nullptr) {
       *error = std::string("collective control cell alloc failed: ") +
                cudaGetErrorString(ctl_err);
       return false;
     }
-    *impl.ar_ctl = BusAllReduceCtl{};
+    *impl.ar_ctl = BusEagerCtl{};
     const cudaError_t cells_err = cudaMallocHost(
         reinterpret_cast<void**>(&impl.graph_cells),
-        kBusMaxGraphVariants * opt.graph_nodes_per_variant * sizeof(BusAllReduceCtl));
+        impl.graph_cell_count() * sizeof(BusAllReduceCtl));
     if (cells_err != cudaSuccess || impl.graph_cells == nullptr) {
       cudaFreeHost(impl.ar_ctl);
       impl.ar_ctl = nullptr;
@@ -4075,7 +4076,7 @@ bool CollectiveBus::start(std::string* error) {
                cudaGetErrorString(cells_err);
       return false;
     }
-    for (int i = 0; i < kBusMaxGraphVariants * opt.graph_nodes_per_variant; ++i)
+    for (size_t i = 0; i < impl.graph_cell_count(); ++i)
       impl.graph_cells[i] = BusAllReduceCtl{};
     const cudaError_t strm_err = cudaMallocHost(
         reinterpret_cast<void**>(&impl.strm.cells), kBusStreamRing * sizeof(BusAllReduceCtl));
@@ -4110,29 +4111,30 @@ bool CollectiveBus::start(std::string* error) {
                cudaGetErrorString(scratch_err);
       return false;
     }
-    // The one-sided transport's per-block records: pinned, zeroed once (a
-    // record carries its generation, so stale values never match).
-    const cudaError_t recs_err = cudaMallocHost(
-        reinterpret_cast<void**>(&impl.write_recs),
-        impl.write_record_cells() * kBusWriteMaxBlocks * sizeof(BusWriteBlockRecord));
-    if (recs_err != cudaSuccess || impl.write_recs == nullptr) {
-      cudaFree(impl.bulk_scratch);
-      impl.bulk_scratch = nullptr;
-      cudaFreeHost(impl.strm.cells);
-      impl.strm.cells = nullptr;
-      cudaFreeHost(impl.graph_cells);
-      impl.graph_cells = nullptr;
-      cudaFreeHost(impl.ar_ctl);
-      impl.ar_ctl = nullptr;
-      *error = std::string("write record alloc failed: ") + cudaGetErrorString(recs_err);
-      return false;
+    // A send-only bus never launches a kernel that takes block records.
+    impl.records_per_cell = bus_records_per_cell(opt.latency_transport, opt.profiling);
+    const size_t records = (impl.graph_cell_count() + kBusStreamRing) * impl.records_per_cell;
+    if (records) {
+      const cudaError_t recs_err =
+          cudaMallocHost(reinterpret_cast<void**>(&impl.write_recs), records * sizeof(BusWriteBlockRecord));
+      if (recs_err != cudaSuccess || impl.write_recs == nullptr) {
+        cudaFree(impl.bulk_scratch);
+        impl.bulk_scratch = nullptr;
+        cudaFreeHost(impl.strm.cells);
+        impl.strm.cells = nullptr;
+        cudaFreeHost(impl.graph_cells);
+        impl.graph_cells = nullptr;
+        cudaFreeHost(impl.ar_ctl);
+        impl.ar_ctl = nullptr;
+        *error = std::string("write record alloc failed: ") + cudaGetErrorString(recs_err);
+        return false;
+      }
+      std::fill_n(impl.write_recs, records, BusWriteBlockRecord{});
     }
-    for (size_t i = 0; i < impl.write_record_cells() * kBusWriteMaxBlocks; ++i)
-      impl.write_recs[i] = BusWriteBlockRecord{};
     const cudaError_t stream_err = cudaStreamCreateWithFlags(
         &impl.collective_stream, cudaStreamNonBlocking);
     if (stream_err != cudaSuccess) {
-      cudaFreeHost(impl.write_recs);
+      if (impl.write_recs) cudaFreeHost(impl.write_recs);
       impl.write_recs = nullptr;
       cudaFree(impl.bulk_scratch);
       impl.bulk_scratch = nullptr;
@@ -4772,6 +4774,7 @@ uint64_t CollectiveBus::allreduce_stream(cudaStream_t stream, const void* device
     __atomic_store_n(&cell->ready_bits, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&cell->done_seq, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&cell->status, 0, __ATOMIC_RELAXED);
+    std::memset(cell->write_failed, 0, sizeof(cell->write_failed));
     cell->stamp_stage = 0;
     cell->stamp_first_claim = 0;
     cell->stamp_reduce_done = 0;
@@ -5053,6 +5056,7 @@ bool CollectiveBus::graph_replay_arm(std::string* error, int variant) {
       __atomic_store_n(&cell->ready_bits, 0, __ATOMIC_RELAXED);
       __atomic_store_n(&cell->done_seq, 0, __ATOMIC_RELAXED);
       __atomic_store_n(&cell->status, 0, __ATOMIC_RELAXED);
+      std::memset(cell->write_failed, 0, sizeof(cell->write_failed));
       cell->stamp_stage = 0;
       cell->stamp_first_claim = 0;
       cell->stamp_reduce_done = 0;

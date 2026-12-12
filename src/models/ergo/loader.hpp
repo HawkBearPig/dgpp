@@ -152,11 +152,16 @@ struct ErgoLocalGeometry {
   int world = 1, rank = 0;
   int local_heads = 0, head_begin = 0;        // query heads
   int local_kv_heads = 0, kv_head_begin = 0;  // key/value heads
-  int64_t local_inter = 0;         // moe_intermediate_size / W
-  int64_t local_shared_inter = 0;  // shared_intermediate_size / W
-  int64_t local_dense_inter = 0;   // first_dense_intermediate_size / W
-  bool down_by_rows = false;       // the experts' down projections by output rows (ErgoPlacement, world > 1)
-  int64_t local_out = 0;           // their output rows here: hidden_size, or hidden_size / W
+  // The intermediate slices: equal shares when the world divides the width's
+  // 128-blocks, otherwise whole blocks with the remainder on the HIGHEST
+  // ranks (the lowest ranks carry the remainder key/value heads).
+  int64_t local_inter = 0, inter_begin = 0;                // moe_intermediate_size
+  int64_t local_shared_inter = 0, shared_inter_begin = 0;  // shared_intermediate_size
+  int64_t local_dense_inter = 0, dense_inter_begin = 0;    // first_dense_intermediate_size
+  bool down_by_rows =
+      false;  // the experts' down projections by output rows (ErgoPlacement, world > 1)
+  int64_t local_out = 0,
+          out_begin = 0;  // their output rows here: all of hidden_size, or this rank's share
   int lm_vocab_begin = 0, lm_vocab_count = 0;
   int embed_vocab_begin = 0, embed_vocab_count = 0;
   static ErgoLocalGeometry from_config(const ErgoConfig& cfg, int rank, int world, ErgoHeadSharding head);

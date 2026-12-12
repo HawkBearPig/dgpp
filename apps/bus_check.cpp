@@ -998,7 +998,8 @@ int main(int argc, char** argv) {
       if (d.empty()) args_ok = false;
       else c.devs.push_back(d);
     } else if (a == "--world") {
-      if (!parse_long(val(), 2, 4, &n)) args_ok = false;
+      if (!parse_long(val(), 2, 6, &n))
+        args_ok = false;
       else c.world = static_cast<int>(n);
     } else if (a == "--duration-ms") {
       if (!parse_long(val(), 100, 3600000, &n)) args_ok = false;
@@ -1044,7 +1045,8 @@ int main(int argc, char** argv) {
       if (!parse_long(val(), 0, 64, &n)) args_ok = false;
       else graph_gens = n;
     } else if (a == "--rank") {
-      if (!parse_long(val(), 0, 3, &n)) args_ok = false;
+      if (!parse_long(val(), 0, 5, &n))
+        args_ok = false;
       else c.rank = static_cast<int>(n);
     } else if (a == "--timeout-ms") {
       if (!parse_long(val(), 100, 600000, &n)) args_ok = false;

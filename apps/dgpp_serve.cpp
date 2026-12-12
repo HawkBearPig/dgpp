@@ -1328,7 +1328,11 @@ struct ErgoFamily final : ServeFamily {
     if (exl3_moe != dgpp::Exl3MoePolicy{}) model->set_exl3_policy(exl3_moe);
   }
   void destroy_model() override { model.reset(); }
-  size_t model_snapshot_bytes() const override { return model ? model->session_snapshot_bytes() : 0; }
+  size_t model_snapshot_bytes() const override {
+    // Keep prefix slot counts identical even on the ranks with fewer heads.
+    if (!model) return 0;
+    return std::max(model->session_snapshot_bytes(), snapshot_bytes(model->tp_world(), false));
+  }
   std::unique_ptr<ServeGraphEngine> make_graph_engine(dgpp::net::CollectiveBus* bus, int rank,
                                                       int world_, uint16_t* pick_scratch,
                                                       int batch_min_live, uint16_t* prefix_scratch,
@@ -4321,10 +4325,14 @@ int main(int argc, char** argv) {
             ? ergo_family->cfg.num_moe_layers()
             : 0;
     const int extra_graph_nodes = adapter_graph_nodes + route_graph_nodes + exchange_graph_nodes;
-    const size_t extra_graph_bytes =
-        static_cast<size_t>(extra_graph_nodes) * dgpp::net::kBusMaxGraphVariants *
-        (sizeof(dgpp::net::BusAllReduceCtl) +
-         dgpp::net::kBusWriteMaxBlocks * sizeof(dgpp::net::BusWriteBlockRecord));
+    const auto bus_profiling = profiling == "detailed" ? dgpp::net::BusProfiling::kDetailed
+                               : profiling == "timing" ? dgpp::net::BusProfiling::kTiming
+                                                       : dgpp::net::BusProfiling::kOff;
+    const auto bus_transport = collective_transport == "write"  ? dgpp::net::BusLatencyTransport::kWrite
+                               : collective_transport == "flag" ? dgpp::net::BusLatencyTransport::kFlag
+                                                                 : dgpp::net::BusLatencyTransport::kSend;
+    const size_t extra_graph_bytes = static_cast<size_t>(extra_graph_nodes) * dgpp::net::kBusMaxGraphVariants *
+                                     dgpp::net::bus_cell_bytes(bus_transport, bus_profiling);
     const auto install_runtime = [&](dgpp::net::CollectiveBus* bus) {
       if (!runtime_manifest) return;
       adapter_base->check_unchanged(ckpt);
@@ -4407,6 +4415,12 @@ int main(int argc, char** argv) {
       en.require_existing = !nvme_cache_reuse_binding.empty();
       en.allow_buffered = nvme_cache_allow_buffered;
       en.op_timeout_s = static_cast<int>(nvme_cache_op_timeout_s);
+      if (ergo_family) {
+        // Rank zero holds a widest K/V slice. The preflight uses that slice
+        // on every rank, including for the persisted cache binding.
+        en.logical_block_bytes = nvme_plan.page_bytes;
+        en.logical_blob_bytes = snapshot_bytes;
+      }
       eng->disk_enable(en);
       const dgpp::sched::SchedulerEngine::DiskInfo info = eng->disk_info();
       // The pre-flight sized the slab from the family's static estimate of a
@@ -4563,12 +4577,8 @@ int main(int argc, char** argv) {
         bus_options.graph_nodes_per_variant += extra_graph_nodes;
         if (bulk_pace_gbps >= 0) bus_options.bulk_pace_gbps = bulk_pace_gbps;
         if (bulk_inflight >= 0) bus_options.bulk_inflight_per_lane = bulk_inflight;
-        bus_options.profiling = profiling == "detailed" ? dgpp::net::BusProfiling::kDetailed
-                                 : profiling == "timing" ? dgpp::net::BusProfiling::kTiming
-                                                        : dgpp::net::BusProfiling::kOff;
-        bus_options.latency_transport = collective_transport == "write"  ? dgpp::net::BusLatencyTransport::kWrite
-                                        : collective_transport == "flag" ? dgpp::net::BusLatencyTransport::kFlag
-                                                                         : dgpp::net::BusLatencyTransport::kSend;
+        bus_options.profiling = bus_profiling;
+        bus_options.latency_transport = bus_transport;
         bus_options.pair_bulk_segments = collective_transport == "flag" && std::string_view(family->name()) == "ergo";
         bus_options.token_owned_graphs = route_graph_nodes > 0 || (exchange_graph_nodes > 0 && partitioned_bus);
         bus = std::make_unique<dgpp::net::CollectiveBus>(bus_options);
