@@ -328,8 +328,7 @@ size_t ergo_dspark_weights_bytes(const DFlash2Config& c, int world, bool fp8, in
   size_t bytes = 0;
   for (int r = rank < 0 ? 0 : rank; r < (rank < 0 ? world : rank + 1); ++r) {
     Layout plan;
-    // A rank of a world serves an equal share of the head's rows.
-    if (world > 1) plan.succ_count = (c.own_head() ? c.draft_vocab_size : c.vocab_size) / world;
+    if (world > 1) std::tie(plan.succ_begin, plan.succ_count) = c.head_slice(r, world);
     DFlash2Weights views;
     plan.build(c, r, world, fp8, views);
     bytes = std::max(bytes, static_cast<size_t>(plan.bytes));

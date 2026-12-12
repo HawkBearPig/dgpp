@@ -267,12 +267,7 @@ ErgoModel::ErgoModel(const ErgoConfig& cfg, const std::string& checkpoint_dir, i
     host.hidden = H;
     host.num_target_layers = cfg_.num_hidden_layers;
     host.target_vocab = cfg_.vocab_size;
-    // The rows the draft's walk runs over: this rank's slice of the target's
-    // head, or of the head a draft pack brings (equal shares in row order).
-    const int draft_rows = draft->own_head() ? draft->local_head_rows(tp_world) : lm_vocab_count_;
-    const int draft_row0 = draft->own_head() ? tp_rank * draft_rows : lm_vocab_begin_;
-    if (draft->own_head() && (draft->draft_vocab_size % tp_world != 0 || draft_rows % kExl3Block != 0))
-      throw std::invalid_argument("ErgoModel: the draft pack's head rows do not split across the world in 128-row blocks");
+    const auto [draft_row0, draft_rows] = draft->head_slice(tp_rank, tp_world);
     host.vocab_count = draft_rows;
     host.vocab_begin = draft_row0;
     host.rank = tp_rank;
@@ -484,7 +479,7 @@ ErgoModel::MemoryPlan ErgoModel::plan_memory(const ErgoConfig& cfg, int max_toke
     std::vector<std::pair<std::string, size_t>> entries;
     DFlash2Drafter::plan_entries(
         *draft, tp_world, decode_rows, max_tokens, max_requests,
-        draft->own_head() ? int64_t{draft->local_head_rows(tp_world)} : static_cast<int64_t>(V),
+        draft->head_slice(tp_rank, tp_world).second,
         false, &entries, ergo_dspark_weights_bytes(*draft, tp_world, draft_fp8, tp_rank));
     for (const auto& [name, bytes] : entries) plan.add(name, bytes);
     plan.add("draft product workspace", kDraftWorkspaceBytes);
