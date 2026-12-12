@@ -433,7 +433,7 @@ DGPP_TEST(ergo_tp_loopback_world_6_uneven_matches_world_1) {
   check_world(5, 29979, dir, cfg, tokens, ref);
 }
 
-DGPP_TEST(ergo_ep_loopback_worlds_2_and_4_match_world_1) {
+DGPP_TEST(ergo_ep_loopback_worlds_2_4_and_5_match_world_1) {
   const std::string dir = (fs::current_path() / "ergo_tp_fixture").string();
   const ErgoConfig cfg = ergofx::tiny_config();
   ergofx::write_fixture(dir);

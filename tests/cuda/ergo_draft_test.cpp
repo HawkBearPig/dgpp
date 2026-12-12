@@ -1,13 +1,12 @@
 // The Ergo DSpark draft on the tiny fixture (models/ergo/dspark.hpp): one
 // draft as three checkpoints that hold the same function, and the proposals
-// each gives at worlds 1 and 2.
+// each gives under tensor and expert parallelism.
 //   bf16      the published layout, its matrices the EXL3 pack's decoded
 //             weights rounded to bf16
 //   exl3      a quantized pack: the layers' matrices and the projection as
 //             EXL3, the q, k and v rows as one matrix
-//   exl3 head the same pack with its own output head over half of the
-//             vocabulary: two whole 128-row blocks of the target's head, so
-//             its rows are the target's rows for those ids
+//   exl3 head the same pack with its own reduced vocabulary, keeping
+//             whole 128-row blocks of the target's head for those ids
 // A draft's first proposal is the argmax of a head row and every later one
 // follows the proposal before it, so two drafts of one function give the
 // same block until a near tie breaks the other way, and two different

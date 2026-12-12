@@ -162,8 +162,8 @@ class NvmeTier {
     }
     // Every CUDA object now, before the world's collectives (the fabric's
     // rule: nothing creates or frees one between them). Metadata-only ranks
-    // move only host token-id pages, so they
-    // need no device staging buffers or segment tables.
+    // move only host token-id pages, so they need no device staging
+    // buffers or segment tables.
     const size_t max_segments = static_cast<size_t>(per_chunk_) * std::max<size_t>(1, planes_.size());
     for (int b = 0; b < kBuffers; ++b) {
       Buffer& buf = buffers_[b];

@@ -2090,7 +2090,7 @@ int allreduce_graph_rank_work(CollectiveBus& bus, int world, int my_rank,
   return failures;
 }
 
-void scenario_allreduce_graph() {
+void scenario_allreduce_graph(int only_world = 0) {
   // The decode step (§6.2): capture the fixed launch sequence once,
   // replay it per step. Pins: bitwise vs the oracle and the eager
   // machine across replays and ring generations, the contract pins
@@ -2105,6 +2105,7 @@ void scenario_allreduce_graph() {
   const int replays = 8;
 
   for (const int world : {2, 4, 5, 6}) {
+    if (only_world && world != only_world) continue;
     const uint16_t port = world == 2 ? 29906 : world == 4 ? 29907 : 29914 + world;
     std::vector<std::unique_ptr<CollectiveBus>> world_buses =
         start_world(world, port);
@@ -3260,6 +3261,17 @@ int main(int argc, char** argv) {
   scenario_graph_snapshot_hash();
   if (const char* f = std::getenv("DGPP_TEST_FILTER"); f && std::string(f) == "graph_snapshot_hash")
     return g_failures == 0 ? 0 : 1;
+  // Run the same graph checks as the full suite for just one large world.
+  if (const char* f = std::getenv("DGPP_TEST_FILTER");
+      f && (std::string(f) == "world5" || std::string(f) == "world6")) {
+    const int world = std::string(f) == "world5" ? 5 : 6;
+    for (const auto transport :
+         {BusLatencyTransport::kSend, BusLatencyTransport::kWrite, BusLatencyTransport::kFlag}) {
+      g_transport = transport;
+      scenario_allreduce_graph(world);
+    }
+    return g_failures == 0 ? 0 : 1;
+  }
   // DGPP_TEST_FILTER=write or flag: that one-sided transport's graph, row
   // and stream scenarios alone.
   if (const char* f = std::getenv("DGPP_TEST_FILTER");
