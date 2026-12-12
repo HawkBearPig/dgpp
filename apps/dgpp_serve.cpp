@@ -1328,7 +1328,11 @@ struct ErgoFamily final : ServeFamily {
     if (exl3_moe != dgpp::Exl3MoePolicy{}) model->set_exl3_policy(exl3_moe);
   }
   void destroy_model() override { model.reset(); }
-  size_t model_snapshot_bytes() const override { return model ? model->session_snapshot_bytes() : 0; }
+  size_t model_snapshot_bytes() const override {
+    // Keep prefix slot counts identical even on the ranks with fewer heads.
+    if (!model) return 0;
+    return std::max(model->session_snapshot_bytes(), snapshot_bytes(model->tp_world(), false));
+  }
   std::unique_ptr<ServeGraphEngine> make_graph_engine(dgpp::net::CollectiveBus* bus, int rank,
                                                       int world_, uint16_t* pick_scratch,
                                                       int batch_min_live, uint16_t* prefix_scratch,
@@ -4411,6 +4415,12 @@ int main(int argc, char** argv) {
       en.require_existing = !nvme_cache_reuse_binding.empty();
       en.allow_buffered = nvme_cache_allow_buffered;
       en.op_timeout_s = static_cast<int>(nvme_cache_op_timeout_s);
+      if (ergo_family) {
+        // Rank zero holds a widest K/V slice. The preflight uses that slice
+        // on every rank, including for the persisted cache binding.
+        en.logical_block_bytes = nvme_plan.page_bytes;
+        en.logical_blob_bytes = snapshot_bytes;
+      }
       eng->disk_enable(en);
       const dgpp::sched::SchedulerEngine::DiskInfo info = eng->disk_info();
       // The pre-flight sized the slab from the family's static estimate of a

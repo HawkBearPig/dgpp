@@ -125,12 +125,14 @@ class NvmeTier {
       off += p.block_bytes;
     }
     block_bytes_ = off;
-    page_bytes_ = std::max<size_t>(kAlign, (block_bytes_ + kAlign - 1) / kAlign * kAlign);
+    const size_t logical_block = std::max(block_bytes_, cfg_.logical_block_bytes);
+    page_bytes_ = std::max<size_t>(kAlign, (logical_block + kAlign - 1) / kAlign * kAlign);
     if (page_bytes_ > cfg_.chunk_bytes)
       throw std::invalid_argument("NvmeTier: one cache block (" + std::to_string(page_bytes_) +
                                   " bytes) exceeds the staging chunk");
     blob_bytes_ = arena_->bytes();
-    blob_pages_ = static_cast<int64_t>((blob_bytes_ + page_bytes_ - 1) / page_bytes_);
+    const size_t logical_blob = std::max(blob_bytes_, cfg_.logical_blob_bytes);
+    blob_pages_ = static_cast<int64_t>((logical_blob + page_bytes_ - 1) / page_bytes_);
     if (blob_pages_ < 1) blob_pages_ = 1;
     pages_ = static_cast<int64_t>(cfg_.capacity_bytes / page_bytes_);
     if (pages_ < blob_pages_ + 1)
@@ -977,8 +979,10 @@ class NvmeTier {
       const uint8_t* src = reinterpret_cast<const uint8_t*>(job.ids.data());
       const size_t total = job.ids.size() * sizeof(int64_t);
       const size_t offset = static_cast<size_t>(sl.first) * page_bytes_;
-      const size_t bytes = std::min(static_cast<size_t>(sl.count) * page_bytes_, total - offset);
+      const size_t slice_bytes = static_cast<size_t>(sl.count) * page_bytes_;
+      const size_t bytes = std::min(slice_bytes, total - offset);
       std::memcpy(buf.pinned, src + offset, bytes);
+      if (bytes < slice_bytes) std::memset(static_cast<uint8_t*>(buf.pinned) + bytes, 0, slice_bytes - bytes);
       std::lock_guard<std::mutex> lock(mutex_);
       buf.slice = s;
       buf.job_seq = job.seq;
@@ -990,9 +994,15 @@ class NvmeTier {
     if (sl.kind == Slice::kBlob) {
       const uint8_t* blob = static_cast<const uint8_t*>(arena_->slot_data(job.slot));
       const size_t offset = static_cast<size_t>(sl.first) * page_bytes_;
-      const size_t bytes = std::min(static_cast<size_t>(sl.count) * page_bytes_, blob_bytes_ - offset);
-      DGPP_CUDA_OK(cudaMemcpyAsync(buf.pinned, blob + offset, bytes, cudaMemcpyDeviceToHost, stream));
+      // The tail of a shared record can span entire chunks beyond this
+      // rank's snapshot. Write deterministic padding for the page CRC.
+      const size_t span = static_cast<size_t>(sl.count) * page_bytes_;
+      const size_t bytes = offset < blob_bytes_ ? std::min(span, blob_bytes_ - offset) : 0;
+      if (bytes < span) std::memset(static_cast<uint8_t*>(buf.pinned) + bytes, 0, span - bytes);
+      if (bytes) DGPP_CUDA_OK(cudaMemcpyAsync(buf.pinned, blob + offset, bytes, cudaMemcpyDeviceToHost, stream));
     } else {
+      if (page_bytes_ > block_bytes_)
+        DGPP_CUDA_OK(cudaMemsetAsync(buf.device, 0, static_cast<size_t>(sl.count) * page_bytes_, stream));
       size_t ns = 0;
       for (int64_t j = 0; j < sl.count; ++j) {
         const int32_t block = job.blocks[static_cast<size_t>(sl.first + j)].first;
@@ -1024,8 +1034,10 @@ class NvmeTier {
     if (sl.kind == Slice::kBlob) {
       uint8_t* blob = static_cast<uint8_t*>(arena_->slot_data_mutable(job.slot));
       const size_t offset = static_cast<size_t>(sl.first) * page_bytes_;
-      const size_t bytes = std::min(static_cast<size_t>(sl.count) * page_bytes_, blob_bytes_ - offset);
-      DGPP_CUDA_OK(cudaMemcpyAsync(blob + offset, buf.pinned, bytes, cudaMemcpyHostToDevice, stream));
+      if (offset < blob_bytes_) {
+        const size_t bytes = std::min(static_cast<size_t>(sl.count) * page_bytes_, blob_bytes_ - offset);
+        DGPP_CUDA_OK(cudaMemcpyAsync(blob + offset, buf.pinned, bytes, cudaMemcpyHostToDevice, stream));
+      }
     } else {
       DGPP_CUDA_OK(cudaMemcpyAsync(buf.device, buf.pinned, static_cast<size_t>(sl.count) * page_bytes_,
                                    cudaMemcpyHostToDevice, stream));
