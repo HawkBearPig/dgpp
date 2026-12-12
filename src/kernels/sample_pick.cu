@@ -576,31 +576,44 @@ __global__ void __launch_bounds__(kLocalThreads) sample_local_kernel(
     // The greedy row: the canonical argmax (the smallest composite key)
     // over the chunk minima sample_prepare_kernel left in `maxes`,
     // written as the one candidate; every other slot carries the empty id.
-    uint64_t best = kKeyMax;
-    for (int j = tid; j < nchunks; j += kLocalThreads) {
-      const uint64_t key = static_cast<uint64_t>(
-          __double_as_longlong(maxes[static_cast<size_t>(row) * nchunks + j]));
-      best = key < best ? key : best;
-    }
-    best = block_min_key(best, kred);
-    const int32_t best_id = key_id(best);
-    const float best_logit = slice[best_id - vocab_begin];
-    for (int j = tid; j < candidates; j += kLocalThreads) {
-      uint16_t* slot = mine + static_cast<size_t>(j) * kPickSlotsPerRank;
-      if (j == 0) {
-        encode_digits(slot, static_cast<uint64_t>(__float_as_uint(best_logit)),
-                      kPickLogitDigits);
-        encode_digits(slot + kPickLogitDigits, static_cast<uint64_t>(best_id),
-                      kPickIdDigits);
-      } else {
+    if (vocab_count == 0) {
+      for (int j = tid; j < candidates; j += kLocalThreads) {
+        uint16_t* slot = mine + static_cast<size_t>(j) * kPickSlotsPerRank;
         encode_digits(slot, kSampleEmptyLogitBits, kPickLogitDigits);
         encode_digits(slot + kPickLogitDigits, kSampleEmptyId, kPickIdDigits);
       }
-    }
-    if (tid == 0) {
-      locals[row].best_id = best_id;
-      locals[row].best_logit = best_logit;
-      locals[row].second_logit = -INFINITY;
+      if (tid == 0) {
+        locals[row].best_id = kNoId;
+        locals[row].best_logit = -INFINITY;
+        locals[row].second_logit = -INFINITY;
+      }
+    } else {
+      uint64_t best = kKeyMax;
+      for (int j = tid; j < nchunks; j += kLocalThreads) {
+        const uint64_t key = static_cast<uint64_t>(
+            __double_as_longlong(maxes[static_cast<size_t>(row) * nchunks + j]));
+        best = key < best ? key : best;
+      }
+      best = block_min_key(best, kred);
+      const int32_t best_id = key_id(best);
+      const float best_logit = slice[best_id - vocab_begin];
+      for (int j = tid; j < candidates; j += kLocalThreads) {
+        uint16_t* slot = mine + static_cast<size_t>(j) * kPickSlotsPerRank;
+        if (j == 0) {
+          encode_digits(slot, static_cast<uint64_t>(__float_as_uint(best_logit)),
+                        kPickLogitDigits);
+          encode_digits(slot + kPickLogitDigits, static_cast<uint64_t>(best_id),
+                        kPickIdDigits);
+        } else {
+          encode_digits(slot, kSampleEmptyLogitBits, kPickLogitDigits);
+          encode_digits(slot + kPickLogitDigits, kSampleEmptyId, kPickIdDigits);
+        }
+      }
+      if (tid == 0) {
+        locals[row].best_id = best_id;
+        locals[row].best_logit = best_logit;
+        locals[row].second_logit = -INFINITY;
+      }
     }
   } else {
     // ---- the sampled row ------------------------------------------------
@@ -1985,16 +1998,16 @@ void device_sample_local(float* logits, int rows, int vocab_count, int vocab_beg
         "source stride");
   if (masks != nullptr && mask_stride < device_sample_mask_words(vocab_size))
     throw std::invalid_argument("glm_sample_local: mask stride");
-  if (logits == nullptr || specs == nullptr || fed == nullptr ||
+  if ((vocab_count > 0 && logits == nullptr) || specs == nullptr || fed == nullptr ||
       carry_digest == nullptr || table == nullptr ||
       locals == nullptr || scratch == nullptr)
     throw std::invalid_argument("glm_sample_local: null argument");
-  if (vocab_count < 1 || vocab_begin < 0 || vocab_size < 1 ||
+  if (vocab_count < 0 || vocab_begin < 0 || vocab_size < 1 ||
       vocab_begin + vocab_count > vocab_size ||
       vocab_size > (1 << (6 * kPickIdDigits)) || vocab_size > (1 << kKeyIdxBits))
     throw std::invalid_argument(
         "glm_sample_local: vocab slice outside the id encodings");
-  const int nchunks = (vocab_count + kSampleLseChunk - 1) / kSampleLseChunk;
+  const int nchunks = vocab_count > 0 ? (vocab_count + kSampleLseChunk - 1) / kSampleLseChunk : 0;
   if (nchunks > kSampleMaxChunks)
     throw std::invalid_argument(
         "glm_sample_local: the slice has more normalizer chunks than the "
@@ -2004,17 +2017,19 @@ void device_sample_local(float* logits, int rows, int vocab_count, int vocab_beg
   if (spans == nullptr && rows % rows_per_request != 0)
     throw std::invalid_argument("glm_sample_local: rows per request");
   double* maxes = scratch;
-  double* partials = scratch + static_cast<size_t>(rows) * nchunks;
-  const dim3 chunk_grid(static_cast<unsigned>(nchunks), static_cast<unsigned>(rows));
-  sample_prepare_kernel<<<chunk_grid, kChunkThreads, 0, stream>>>(
-      logits, vocab_count, vocab_begin, vocab_size, specs, rows_per_request, fed, positions,
-      position_stride, counts, bias, masks, mask_stride, maxes, row_select, source_row_stride,
-      request_map, spans);
-  DGPP_CUDA_OK(cudaGetLastError());
-  sample_partials_kernel<<<chunk_grid, kChunkThreads, 0, stream>>>(
-      logits, vocab_count, specs, rows_per_request, positions, position_stride, masks, mask_stride,
-      maxes, partials, row_select, source_row_stride, request_map, spans);
-  DGPP_CUDA_OK(cudaGetLastError());
+  double* partials = scratch + static_cast<size_t>(rows) * std::max(nchunks, 1);
+  if (nchunks > 0) {
+    const dim3 chunk_grid(static_cast<unsigned>(nchunks), static_cast<unsigned>(rows));
+    sample_prepare_kernel<<<chunk_grid, kChunkThreads, 0, stream>>>(
+        logits, vocab_count, vocab_begin, vocab_size, specs, rows_per_request, fed, positions,
+        position_stride, counts, bias, masks, mask_stride, maxes, row_select, source_row_stride,
+        request_map, spans);
+    DGPP_CUDA_OK(cudaGetLastError());
+    sample_partials_kernel<<<chunk_grid, kChunkThreads, 0, stream>>>(
+        logits, vocab_count, specs, rows_per_request, positions, position_stride, masks, mask_stride,
+        maxes, partials, row_select, source_row_stride, request_map, spans);
+    DGPP_CUDA_OK(cudaGetLastError());
+  }
   sample_local_kernel<<<rows, kLocalThreads, 0, stream>>>(
       logits, rows, vocab_count, vocab_begin, rank, world, candidates, specs, rows_per_request,
       positions, position_stride, masks, mask_stride, maxes, partials, nchunks, carry_digest, table,

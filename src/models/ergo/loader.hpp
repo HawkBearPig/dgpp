@@ -182,6 +182,8 @@ struct ErgoExchangeLayout {
 // and the views use, in one place.
 struct ErgoLocalGeometry {
   int world = 1, rank = 0;
+  int tp_world = 1;                // TP ranks carrying KV/attention/dense/shared/vocab
+  bool ep_only = false;            // rank >= tp_world: routed experts only
   int local_heads = 0, head_begin = 0;        // query heads
   int local_kv_heads = 0, kv_head_begin = 0;  // key/value heads
   // The intermediate slices: equal shares when the world divides the width's

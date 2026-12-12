@@ -377,4 +377,41 @@ DFlash2Weights load_ergo_dspark(const DFlash2Config& c, const std::string& dir, 
   return w;
 }
 
+size_t ergo_dspark_ep_only_weights_bytes(const DFlash2Config& c) {
+  if (!c.own_head()) return 0;
+  return (static_cast<size_t>(c.draft_vocab_size) * 4 + 255) & ~size_t{255};
+}
+
+DFlash2Weights load_ergo_dspark_ep_only(const DFlash2Config& c, const std::string& dir, cudaStream_t stream) {
+  DFlash2Weights w;
+  if (!c.own_head()) return w;
+  std::vector<std::filesystem::path> paths;
+  for (const auto& entry : std::filesystem::directory_iterator(dir))
+    if (entry.path().extension() == ".safetensors") paths.push_back(entry.path());
+  std::sort(paths.begin(), paths.end());
+  if (paths.empty()) throw std::invalid_argument("Ergo DSpark: no safetensors file in " + dir);
+  std::vector<std::unique_ptr<SafetensorsFile>> files;
+  const TensorInfo* d2t = nullptr;
+  for (const auto& path : paths) {
+    files.push_back(SafetensorsFile::open(path.string()));
+    files.back()->for_each([&](const TensorInfo& t) {
+      if (t.name == "d2t") d2t = &t;
+    });
+  }
+  if (!d2t) throw std::invalid_argument("Ergo DSpark: missing tensor d2t");
+  if (d2t->dtype != DType::I32 || d2t->shape != std::vector<int64_t>{c.draft_vocab_size})
+    throw std::invalid_argument("Ergo DSpark: tensor dtype or shape: d2t");
+  const auto* ids = static_cast<const int32_t*>(d2t->data);
+  for (int i = 0; i < c.draft_vocab_size; ++i)
+    if (ids[i] < 0 || ids[i] >= c.vocab_size || (i > 0 && ids[i] <= ids[i - 1]))
+      throw std::invalid_argument("Ergo DSpark: d2t must hold ascending ids of the target's vocabulary");
+  w.bytes = ergo_dspark_ep_only_weights_bytes(c);
+  DGPP_CUDA_OK(cudaMalloc(&w.arena, w.bytes));
+  DGPP_CUDA_OK(cudaMemcpyAsync(w.arena, ids, static_cast<size_t>(c.draft_vocab_size) * 4, cudaMemcpyHostToDevice, stream));
+  DGPP_CUDA_OK(cudaStreamSynchronize(stream));
+  w.x.d2t = static_cast<const int32_t*>(w.arena);
+  for (auto& f : files) f->close_mapping(true);
+  return w;
+}
+
 }  // namespace dgpp

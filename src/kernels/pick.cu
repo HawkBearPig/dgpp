@@ -251,7 +251,7 @@ void device_pick_local(const float* logits, int rows, int vocab_count,
   check_shape(rows, world, rank, "glm_pick_local");
   if (row_select != nullptr && rows != 1)
     throw std::invalid_argument("glm_pick_local: row_select needs rows == 1");
-  if (vocab_count < 1 || vocab_begin < 0 ||
+  if (vocab_count < 0 || vocab_begin < 0 ||
       vocab_begin + vocab_count > (1 << (6 * kPickIdDigits)))
     throw std::invalid_argument(
         "glm_pick_local: vocab slice outside the 18-bit id encoding");
@@ -276,7 +276,7 @@ void device_pick_local_batched(
     throw std::invalid_argument(
         "glm_pick_local_batched: selected rows need one candidate per "
         "request and a positive source stride");
-  if (vocab_count < 1 || vocab_begin < 0 ||
+  if (vocab_count < 0 || vocab_begin < 0 ||
       vocab_begin + vocab_count > (1 << (6 * kPickIdDigits)))
     throw std::invalid_argument(
         "glm_pick_local_batched: vocab slice outside the 18-bit id encoding");

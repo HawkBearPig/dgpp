@@ -585,6 +585,7 @@ class PortabilityTest(unittest.TestCase):
             "thinkingmachines/Inkling-2-Mini": "inkling-2-mini_nvfp4-mxfp8",
             "HawkBearPig/Ergo-EXL3-3.25bpw": "ergo_exl3-3.25bpw",
             "HawkBearPig/Ergo-EXL3-3.08bpw": "ergo_exl3-3.08bpw",
+            "HawkBearPig/Ergo-EXL3-3.23bpw": "ergo_exl3-3.23bpw",
             "Jerrith2/Ergo-EXL3-3.79bpw": "ergo_exl3-3.79bpw",
         }
         # Families whose checkpoint ships no draft layer: their templates run
@@ -595,6 +596,7 @@ class PortabilityTest(unittest.TestCase):
                             "HawkBearPig/flint-FP8-NVFP4",
                             "HawkBearPig/Ergo-EXL3-3.25bpw",
                             "HawkBearPig/Ergo-EXL3-3.08bpw",
+                            "HawkBearPig/Ergo-EXL3-3.23bpw",
                             "Jerrith2/Ergo-EXL3-3.79bpw"}
         values = {**site_env.DEFAULTS, "DGPP_NODES": "head peer1 peer2 peer3 peer4 peer5", "DGPP_SSH_USER": "ops"}
         templates = list((ROOT / "deploy").glob("*.example.json"))

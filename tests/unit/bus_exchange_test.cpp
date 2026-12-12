@@ -68,13 +68,28 @@ DGPP_TEST(bus_busiest_device_counts_the_peers_behind_one_port) {
     return 10 * (rank + 1) + (other_port ? 1 : 0);
   });
   const auto triangle = table(3, [](int rank, int peer) { return 10 * rank + peer; });
+  // A chain 0 - 1 - 2 - 3 - 4: end ranks have all four peers behind one port.
+  const auto chain5 = table(5, [](int rank, int peer) {
+    if (rank == 0 || rank == 4) return 10 + rank;
+    return 10 * (rank + 1) + (peer < rank ? 0 : 1);
+  });
+  // A ring 0 - 1 - 2 - 3 - 4 - 0: every rank has two clockwise peers on one port
+  // and two counter-clockwise peers on the other.
+  const auto ring5 = table(5, [](int rank, int peer) {
+    const int cw = (peer - rank + 5) % 5;
+    return 10 * (rank + 1) + (cw <= 2 ? 0 : 1);
+  });
   if (bus_busiest_device_peers(switched.data(), switched.size()) != 3 ||
       bus_busiest_device_peers(chain.data(), chain.size()) != 3 ||
       bus_busiest_device_peers(ring.data(), ring.size()) != 2 ||
-      bus_busiest_device_peers(triangle.data(), triangle.size()) != 1)
+      bus_busiest_device_peers(triangle.data(), triangle.size()) != 1 ||
+      bus_busiest_device_peers(chain5.data(), chain5.size()) != 4 ||
+      bus_busiest_device_peers(ring5.data(), ring5.size()) != 2)
     throw std::runtime_error("the peers behind the busiest device were miscounted");
-  if (!dgpp::net::bus_world_is_split(ring.data(), ring.size()))
-    throw std::runtime_error("a ring was not read as a world without a switch");
+  if (!dgpp::net::bus_world_is_split(ring.data(), ring.size()) ||
+      !dgpp::net::bus_world_is_split(chain5.data(), chain5.size()) ||
+      !dgpp::net::bus_world_is_split(ring5.data(), ring5.size()))
+    throw std::runtime_error("a ring or chain was not read as a world without a switch");
 }
 
 DGPP_TEST(bus_derived_bulk_pace_follows_the_layout_without_a_switch) {
@@ -82,14 +97,19 @@ DGPP_TEST(bus_derived_bulk_pace_follows_the_layout_without_a_switch) {
   // Behind a switch: the port rate over the inbound queue pairs, at 85 %.
   if (bus_derived_bulk_pace_gbps(200.0, 4, 2, 0) != 200.0 / 6 * 0.85 ||
       bus_derived_bulk_pace_gbps(200.0, 4, 1, 0) != 200.0 / 3 * 0.85 ||
+      bus_derived_bulk_pace_gbps(200.0, 5, 1, 0) != 200.0 / 4 * 0.85 ||
       bus_derived_bulk_pace_gbps(100.0, 2, 1, 0) != 100.0 / 1 * 0.85)
     throw std::runtime_error("the derived pace behind a switch changed");
   // Without one, a chain of four has three peers behind an end node's port: a lane paces as one of two.
   if (bus_derived_bulk_pace_gbps(200.0, 4, 1, 3) != bus_derived_bulk_pace_gbps(200.0, 4, 2, 0))
     throw std::runtime_error("a chain of four must pace a lane as one of two");
-  // A ring of four has two: half of one function's share each.
-  if (bus_derived_bulk_pace_gbps(200.0, 4, 1, 2) != 200.0 / 4 * 0.85)
-    throw std::runtime_error("a ring of four must pace two queue pairs a function");
+  // A ring of four or five has two peers behind each port: half of one function's share each.
+  if (bus_derived_bulk_pace_gbps(200.0, 4, 1, 2) != 200.0 / 4 * 0.85 ||
+      bus_derived_bulk_pace_gbps(200.0, 5, 1, 2) != 200.0 / 4 * 0.85)
+    throw std::runtime_error("a ring of four or five must pace two queue pairs a function");
+  // A chain of five carries a 6-QP bisection cut through the center card (14.2 Gb/s at 200 Gb/s).
+  if (bus_derived_bulk_pace_gbps(200.0, 5, 1, 4) != 200.0 / 12 * 0.85)
+    throw std::runtime_error("a chain of five must pace for the six-QP center bisection cut");
   // A device with one peer keeps the pace of two, as a triangle did before.
   if (bus_derived_bulk_pace_gbps(200.0, 3, 1, 1) != 200.0 / 4 * 0.85)
     throw std::runtime_error("a device with one peer must pace as one of two");

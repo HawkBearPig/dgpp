@@ -90,9 +90,14 @@ DGPP_TEST(ergo_tp_geometry_at_the_deployment_worlds) {
   const dgpp::ErgoConfig cfg = pack_config();
   for (const int world : {1, 2, 4, 8})
     for (int r = 0; r < world; ++r) {
+      require(dgpp::ergo_tp_world(cfg, world, false) == world, "TP tp_world");
+      require(dgpp::ergo_tp_world(cfg, world, true) == world, "EP dividing tp_world");
       dgpp::ergo_tp_validate_geometry(cfg, r, world, false);
       dgpp::ergo_tp_validate_geometry(cfg, r, world, true);
     }
+  // World five uses all ranks for ordinary TP and four TP ranks in hybrid EP.
+  require(dgpp::ergo_tp_world(cfg, 5, true) == 4, "EP world=5 selects 4+1 (tp_world=4)");
+  for (int r = 0; r < 5; ++r) dgpp::ergo_tp_validate_geometry(cfg, r, 5, true);
   // Every world up to the key/value heads: the heads and the 128-blocks go
   // out unevenly where the world does not divide them (3, 5, 6 and 7).
   for (const int world : {1, 2, 3, 4, 5, 6, 7, 8})
@@ -100,11 +105,20 @@ DGPP_TEST(ergo_tp_geometry_at_the_deployment_worlds) {
   for (const int world : {9, 16}) {
     bool refused = false;
     try {
-      dgpp::ergo_tp_validate_geometry(cfg, 0, world);
+      dgpp::ergo_tp_validate_geometry(cfg, 0, world, false);
     } catch (const std::invalid_argument&) {
       refused = true;
     }
-    require(refused, "world " + std::to_string(world) + " is refused");
+    require(refused, "TP world " + std::to_string(world) + " is refused");
+  }
+  for (const int world : {3, 6, 7}) {
+    bool refused = false;
+    try {
+      dgpp::ergo_tp_validate_geometry(cfg, 0, world, /*expert_parallel=*/true);
+    } catch (const std::invalid_argument&) {
+      refused = true;
+    }
+    require(refused, "EP refuses unvalidated hybrid world " + std::to_string(world));
   }
   {
     dgpp::ErgoConfig uneven = cfg;
@@ -115,7 +129,7 @@ DGPP_TEST(ergo_tp_geometry_at_the_deployment_worlds) {
     } catch (const std::invalid_argument&) {
       refused = true;
     }
-    require(refused, "EP refuses num_experts not divisible by world");
+    require(refused, "EP refuses num_experts not divisible by world on non-hybrid worlds");
   }
 }
 

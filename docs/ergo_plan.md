@@ -899,7 +899,7 @@ Open levers, largest first:
 ### Whole-expert parallelism
 
 Set `engine.expert_parallel` to `true` to distribute whole routed experts
-across two or four ranks. In `ergo_forward_check` use `--expert-parallel`.
+across two, four or five ranks. In `ergo_forward_check` use `--expert-parallel`.
 Leave `engine.ergo_activation_gather` off. The two placements require
 different down-projection layouts.
 
@@ -921,3 +921,28 @@ The resident layouts use separate format numbers (1 for ordinary TP,
 binding also distinguishes all three because the reductions can round
 differently. An existing activation-exchange deployment gets a fresh
 automatic binding on the first boot with this change.
+
+### Five ranks with four tensor-parallel shards
+
+With five nodes and `engine.expert_parallel` off, all five ranks take
+tensor-parallel slices, including uneven K/V head counts of 2/2/2/1/1.
+With it on, four ranks carry attention and all five own routed experts.
+
+| Ranks | Routed experts per rank | Key/value heads per rank | Other state |
+|---|---:|---:|---|
+| 0–3 | 51 | 2 | Four-way slices of the dense and shared layers, embeddings, output head and DSpark draft |
+| 4 | 52 | 0 | Replicated router and scales, block table, and draft vocabulary mapping when needed |
+
+Rank 4 participates in the same collective sequence, contributing zeros
+to the attention, shared and vocabulary operations. Rank 0 broadcasts
+DSpark confidence scores so every rank picks the same verification depth.
+Rank 4 tracks prefix block ownership and persists token IDs and metadata.
+Its slab uses the same page numbering as the other ranks while skipping
+their K/V payloads. Other models can have no paged K/V planes and still
+need to persist their recurrent states.
+
+The [five-node example](../deploy/cluster_ergo_exl3-3.23bpw_w5_ep.example.json)
+sets four request slots, 524,288 FP8 K/V tokens and a 0.5 GiB prefix cache.
+The NVMe tier is optional. The example uses automatic bus pacing. The
+contributor exercised an open chain. Throughput on a closed five-node
+ring remains unmeasured.

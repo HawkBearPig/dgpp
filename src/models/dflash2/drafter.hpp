@@ -46,6 +46,12 @@ struct DFlash2Host {
   int64_t vocab_count = 0;  // the served head's rows (the walk's domain)
   int vocab_begin = 0;      // the first served id (the sharded head's slice)
   int rank = 0, world = 1;
+  // Hybrid EP worlds (e.g. 4+1 EP=5): tp_world (0 => world) counts the ranks
+  // holding draft weights and KV planes; ranks >= tp_world set
+  // zero_contributor so they zero-fold layer outputs and join top-K merges
+  // without holding draft weights or KV planes.
+  int tp_world = 0;
+  bool zero_contributor = false;
   cudaStream_t stream = nullptr;
   int max_requests = 0;
   int max_tokens = 0;         // the target's row bound (the feature accumulator's depth)
@@ -234,7 +240,8 @@ class DFlash2Drafter {
   static void plan_entries(const DFlash2Config& cfg, int world, int decode_rows, int max_tokens,
                            int max_requests, int64_t vocab_count, bool weights_fp8,
                            std::vector<std::pair<std::string, size_t>>* out,
-                           size_t native_weight_bytes = 0, bool native_activations = false);
+                           size_t native_weight_bytes = 0, bool native_activations = false,
+                           int comm_world = 0, bool zero_contributor = false);
 
   // engine.decode_attention_runs: a causal block's rows walk their keys
   // together (the DSpark draft's layers). Off: the block attention's own

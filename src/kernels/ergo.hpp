@@ -177,11 +177,16 @@ void ergo_gather_stage(const uint16_t* src, uint16_t* dst, size_t run_elems, int
 void ergo_prepare_single_routes(const int64_t* position, int32_t* order, uint16_t* routes,
                                 int top_k, int hidden, cudaStream_t stream);
 
-// Single-row EP order: shared expert first (prefetched), then routed slots
-// owned by [expert_begin, expert_end), masking out unowned experts and
-// padding rows (position != nullptr && *position < 0) to -1.
+// Zero a bf16 buffer on stream as a PDL-wired kernel (CUDA-graph-safe with no
+// memset node; used by expert-only ranks on non-MoE folds).
+void ergo_zero_bf16(uint16_t* dst, int64_t elems, cudaStream_t stream);
+
+// Single-row EP order: shared expert first (prefetched) when include_shared is
+// true, then routed slots owned by [expert_begin, expert_end), masking out
+// unowned experts and padding rows (position != nullptr && *position < 0) to -1.
 void ergo_prepare_single_routes_ep(const int32_t* ids, const int64_t* position, int32_t* order,
-                                   int top_k, int expert_begin, int expert_end, cudaStream_t stream);
+                                   int top_k, int expert_begin, int expert_end, cudaStream_t stream,
+                                   bool include_shared = true);
 
 // EP local routed combine: normalize each locally-owned routed expert output
 // (id in [expert_begin, expert_end)) with its expert_scale, accumulate in

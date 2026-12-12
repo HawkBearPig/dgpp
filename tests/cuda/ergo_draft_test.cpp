@@ -1,13 +1,12 @@
 // The Ergo DSpark draft on the tiny fixture (models/ergo/dspark.hpp): one
 // draft as three checkpoints that hold the same function, and the proposals
-// each gives at worlds 1 and 2.
+// each gives under tensor and expert parallelism.
 //   bf16      the published layout, its matrices the EXL3 pack's decoded
 //             weights rounded to bf16
 //   exl3      a quantized pack: the layers' matrices and the projection as
 //             EXL3, the q, k and v rows as one matrix
-//   exl3 head the same pack with its own output head over half of the
-//             vocabulary: two whole 128-row blocks of the target's head, so
-//             its rows are the target's rows for those ids
+//   exl3 head the same pack with its own reduced vocabulary, keeping
+//             whole 128-row blocks of the target's head for those ids
 // A draft's first proposal is the argmax of a head row and every later one
 // follows the proposal before it, so two drafts of one function give the
 // same block until a near tie breaks the other way, and two different
@@ -141,14 +140,14 @@ Tensor decoded_rows(const std::string& name, const std::vector<double>& w, int64
                      [&](size_t i) { return static_cast<float>(w[static_cast<size_t>(row0) * cols + i]); });
 }
 
-std::string draft_config_json(const std::string& extra) {
+std::string draft_config_json(int vocab, const std::string& extra) {
   return R"json({
   "architectures": ["DSparkDraftModel"], "model_type": "qwen3", "hidden_act": "silu",
   "block_size": 8, "head_dim": 128, "hidden_size": 2048, "intermediate_size": 4096,
   "num_attention_heads": 16, "num_key_value_heads": 4, "num_hidden_layers": 2,
   "layer_types": ["sliding_attention", "sliding_attention"],
   "max_position_embeddings": 4096, "sliding_window": 64, "rms_norm_eps": 1e-12, "rope_theta": 1000000,
-  "vocab_size": 512,
+  "vocab_size": )json" + std::to_string(vocab) + R"json(,
   "dflash_config": {"attention_mode": "gqa", "markov_head_type": "vanilla", "markov_rank": 256, "mask_token_id": 4,
                     "projector_type": "dspark", "target_layer_ids": [0, 2, 4]})json" +
          extra + "\n}\n";
@@ -170,7 +169,7 @@ struct DraftDirs {
 
 // The three checkpoints of one draft, beside the tiny target in `target_dir`.
 DraftDirs write_drafts(const ErgoConfig& target, int head_rows = 256) {
-  // Take blocks 0 and 2, plus block 3 in the uneven head test.
+  // Keep block 0, skip block 1 and take the remaining blocks in order.
   const auto head_id = [](int row) { return row < 128 ? row : 128 + row; };
   using glmrng::Rng;
   using glmrng::seed_for;
@@ -216,16 +215,16 @@ DraftDirs write_drafts(const ErgoConfig& target, int head_rows = 256) {
   norm("norm.weight", kH);
   {
     Rng rng(seed_for("draft.heads"));
-    shared.push_back(bf16_tensor("markov_head.markov_w1.weight", {kVocab, kRank}, [&](size_t) { return 0.08f * rng.unit(); }));
+    shared.push_back(bf16_tensor("markov_head.markov_w1.weight", {target.vocab_size, kRank}, [&](size_t) { return 0.08f * rng.unit(); }));
     shared.push_back(bf16_tensor("confidence_head.proj.weight", {1, kH + kRank}, [&](size_t) { return 0.02f * rng.unit(); }));
     shared.push_back(bf16_tensor("confidence_head.proj.bias", {1}, [&](size_t) { return 0.1f; }));
   }
-  std::vector<float> w2(static_cast<size_t>(kVocab) * kRank);
+  std::vector<float> w2(static_cast<size_t>(target.vocab_size) * kRank);
   {
     Rng rng(seed_for("draft.w2"));
     for (auto& v : w2) v = 0.08f * rng.unit();
   }
-  const Tensor w2_full = bf16_tensor("markov_head.markov_w2.weight", {kVocab, kRank}, [&](size_t i) { return w2[i]; });
+  const Tensor w2_full = bf16_tensor("markov_head.markov_w2.weight", {target.vocab_size, kRank}, [&](size_t i) { return w2[i]; });
   const Tensor w2_head = bf16_tensor("markov_head.markov_w2.weight", {head_rows, kRank}, [&](size_t i) {
     return w2[static_cast<size_t>(head_id(static_cast<int>(i / kRank))) * kRank + i % kRank];
   });
@@ -245,7 +244,7 @@ DraftDirs write_drafts(const ErgoConfig& target, int head_rows = 256) {
                                svh = ergofx::tensor_bytes(find("output.svh"));
     const int64_t kt_n = et.shape[0], nt_n = et.shape[1];
     const int bits = static_cast<int>(et.shape[2] / kExl3Tile);
-    require(kt_n == kH / kExl3Tile && nt_n == kVocab / kExl3Tile, "the target head's geometry");
+    require(kt_n == kH / kExl3Tile && nt_n == target.vocab_size / kExl3Tile, "the target head's geometry");
     const size_t tb = dgpp::exl3_tile_bytes(bits);
     const int64_t nd = head_rows / kExl3Tile;
     Tensor t{"draft_head.trellis", DType::I16, {kt_n, nd, et.shape[2]}, std::vector<uint8_t>(static_cast<size_t>(kt_n * nd) * tb)};
@@ -277,9 +276,9 @@ DraftDirs write_drafts(const ErgoConfig& target, int head_rows = 256) {
     return a;
   };
   const std::string widths = "\"exl3\": {\"qkv\": 5, \"o\": 4, \"gate\": 4, \"up\": 3, \"down\": 6, \"fc\": 4";
-  write_dir(dirs.bf16, draft_config_json(""), with(with(shared, dense), {w2_full}));
-  write_dir(dirs.exl3, draft_config_json(",\n  " + widths + "}"), with(with(shared, packed), {w2_full}));
-  write_dir(dirs.head, draft_config_json(",\n  \"draft_vocab_size\": " + std::to_string(head_rows) + ",\n  " + widths + ", \"head\": 6}"),
+  write_dir(dirs.bf16, draft_config_json(target.vocab_size, ""), with(with(shared, dense), {w2_full}));
+  write_dir(dirs.exl3, draft_config_json(target.vocab_size, ",\n  " + widths + "}"), with(with(shared, packed), {w2_full}));
+  write_dir(dirs.head, draft_config_json(target.vocab_size, ",\n  \"draft_vocab_size\": " + std::to_string(head_rows) + ",\n  " + widths + ", \"head\": 6}"),
             with(with(with(shared, packed), {w2_head}), head_tensors));
   return dirs;
 }
@@ -395,6 +394,34 @@ struct RankOutcome {
   Blocks blocks;
 };
 
+struct CountingReducer final : dgpp::BoundaryReducer {
+  BusBoundaryReducer inner;
+  int conf_elems = 0;
+  int conf_broadcasts = 0;
+  CountingReducer(CollectiveBus& bus, int timeout_ms, int conf_elems_in)
+      : inner(bus, timeout_ms), conf_elems(conf_elems_in) {}
+  uint16_t* stage(int rows, int hidden) override { return inner.stage(rows, hidden); }
+  void reduce(uint16_t* partial, int rows, int hidden) override {
+    if (rows == 1 && hidden == conf_elems) ++conf_broadcasts;
+    inner.reduce(partial, rows, hidden);
+  }
+  bool can_partition_tokens(int extra_graph_nodes) const override {
+    return inner.can_partition_tokens(extra_graph_nodes);
+  }
+  bool token_partition(uint16_t* p, int r, int h, bool scatter) override {
+    return inner.token_partition(p, r, h, scatter);
+  }
+  bool gather_dealt(int units, size_t unit_elems) const override {
+    return inner.gather_dealt(units, unit_elems);
+  }
+  int gather_owner(int unit, int units, size_t unit_elems, int world) const override {
+    return inner.gather_owner(unit, units, unit_elems, world);
+  }
+  bool all_gather(uint16_t* buf, int units, size_t unit_elems) override {
+    return inner.all_gather(buf, units, unit_elems);
+  }
+};
+
 void rank_work(int r, int world, const ErgoConfig& cfg, const std::string& dir,
                const std::string& draft, CollectiveBus* bus, ConstructBarrier* barrier,
                RankOutcome* out) {
@@ -406,16 +433,16 @@ void rank_work(int r, int world, const ErgoConfig& cfg, const std::string& dir,
   };
   uint16_t* scratch = nullptr;
   try {
-    BusBoundaryReducer reducer(*bus, wait_timeout_ms());
-    ErgoModel m(cfg, dir, kMaxTokens, kCache, ErgoResidency::Resident, &reducer, r, world, 1, false,
-                0, false, draft);
-    DGPP_CUDA_OK(cudaHostAlloc(reinterpret_cast<void**>(&scratch),
-                               sizeof(uint16_t) * dgpp::kPickScratchElems(world),
+    CountingReducer reducer(*bus, wait_timeout_ms(), /*conf_elems=*/7 * 6);
+    ErgoModel m(cfg, dir, kMaxTokens, kCache, ErgoResidency::Resident, &reducer, r, world, 1, false, 0, false, draft);
+    DGPP_CUDA_OK(cudaHostAlloc(reinterpret_cast<void**>(&scratch), sizeof(uint16_t) * dgpp::kPickScratchElems(world),
                                cudaHostAllocDefault));
     arrive_once();
     EagerEngineAdapter<ErgoModel> eng(
         &m, 1, dgpp::make_fabric_pick(bus, r, world, scratch, cfg.vocab_size, wait_timeout_ms()));
     out->blocks = blocks_of(m, eng);
+    require(reducer.conf_broadcasts == 0,
+            "ordinary TP world=2 should not issue hybrid confidence broadcasts");
     cudaFreeHost(scratch);
   } catch (const std::exception& e) {
     if (scratch) cudaFreeHost(scratch);
@@ -632,4 +659,99 @@ DGPP_TEST(ergo_draft_pack_refuses_the_fp8_conversion) {
   require(refused, "an EXL3 draft pack took the load-time fp8 conversion");
 }
 
-int main() { return dgpp::test::run_all(); }
+DGPP_TEST(ergo_draft_ep_loopback_world_5_4plus1) {
+  struct EpGuard {
+    bool prev;
+    explicit EpGuard(bool on) : prev(ErgoModel::expert_parallel()) { ErgoModel::set_expert_parallel(on); }
+    ~EpGuard() { ErgoModel::set_expert_parallel(prev); }
+  };
+  // The reduced vocabulary needs a whole rotation block for each of
+  // the four tensor-parallel ranks and a mapping on the fifth rank.
+  std::string json = ergofx::tiny_config_json();
+  const std::string vocab = "\"vocab_size\": 512";
+  json.replace(json.find(vocab), vocab.size(), "\"vocab_size\": 1024");
+  const ErgoConfig cfg = ErgoConfig::parse(dgpp::minijson::parse(json).root);
+  const std::string dir = "ergo_draft_target_fixture";
+  ergofx::write_fixture(cfg, dir, json);
+  const DraftDirs drafts = write_drafts(cfg, 512);
+
+  const Blocks bf16_1 = world1_blocks(cfg, dir, drafts.bf16);
+  const Blocks exl3_1 = world1_blocks(cfg, dir, drafts.exl3);
+
+  const Blocks head_1 = world1_blocks(cfg, dir, drafts.head);
+  EpGuard ep(true);
+  constexpr int kEpWorld = 5;
+  auto run_world5 = [&](const std::string& draft, uint16_t port) -> Blocks {
+    const auto plan0 = ErgoModel::plan_memory(cfg, kMaxTokens, kCache, 0, kEpWorld, ErgoResidency::Resident, 1, false,
+                                              0, false, draft);
+    const auto plan4 = ErgoModel::plan_memory(cfg, kMaxTokens, kCache, 4, kEpWorld, ErgoResidency::Resident, 1, false,
+                                              0, false, draft);
+    require(plan4.total_bytes() < plan0.total_bytes(),
+            "ep_only rank 4 memory plan with DSpark should be smaller than KV rank 0");
+    std::vector<std::unique_ptr<CollectiveBus>> buses = start_world(kEpWorld, port);
+    require(!buses.empty(), "the EP=5 draft loopback bus world failed to start");
+    std::vector<RankOutcome> outs(kEpWorld);
+    std::vector<std::vector<float>> confs(kEpWorld);
+    ConstructBarrier barrier(kEpWorld);
+    std::vector<std::thread> workers;
+    for (int r = 0; r < kEpWorld; ++r) {
+      workers.emplace_back([&, r] {
+        bool arrived = false;
+        const auto arrive_once = [&] {
+          if (arrived) return;
+          arrived = true;
+          barrier.arrive_and_wait();
+        };
+        uint16_t* scratch = nullptr;
+        try {
+          CountingReducer reducer(*buses[static_cast<size_t>(r)], wait_timeout_ms(), /*conf_elems=*/7 * 6);
+          ErgoModel m(cfg, dir, kMaxTokens, kCache, ErgoResidency::Resident, &reducer, r, kEpWorld, 1, false, 0, false,
+                      draft);
+          DGPP_CUDA_OK(cudaHostAlloc(reinterpret_cast<void**>(&scratch),
+                                     sizeof(uint16_t) * dgpp::kPickScratchElems(kEpWorld), cudaHostAllocDefault));
+          arrive_once();
+          EagerEngineAdapter<ErgoModel> eng(
+              &m, 1,
+              dgpp::make_fabric_pick(buses[static_cast<size_t>(r)].get(), r, kEpWorld, scratch, cfg.vocab_size,
+                                     wait_timeout_ms()));
+          outs[static_cast<size_t>(r)].blocks = blocks_of(m, eng);
+          require(reducer.conf_broadcasts == static_cast<int>(outs[static_cast<size_t>(r)].blocks.size()),
+                  "EP=5 hybrid world should issue one confidence broadcast per proposal pass");
+          confs[static_cast<size_t>(r)].resize(outs[static_cast<size_t>(r)].blocks.back().size());
+          DGPP_CUDA_OK(cudaMemcpy(confs[static_cast<size_t>(r)].data(), m.dflash2_confidence(),
+                                  confs[static_cast<size_t>(r)].size() * sizeof(float), cudaMemcpyDeviceToHost));
+          cudaFreeHost(scratch);
+        } catch (const std::exception& e) {
+          if (scratch) cudaFreeHost(scratch);
+          outs[static_cast<size_t>(r)].error = "rank " + std::to_string(r) + ": " + e.what();
+          arrive_once();
+        }
+      });
+    }
+    for (auto& t : workers) t.join();
+    for (const auto& o : outs) require(o.error.empty(), o.error);
+    bool any_nonzero_conf = false;
+    for (float c : confs[0])
+      if (c != 0.0f) any_nonzero_conf = true;
+    require(any_nonzero_conf, "EP=5 draft rank 0 confidence should be non-zero");
+    for (int r = 1; r < kEpWorld; ++r) {
+      require(outs[static_cast<size_t>(r)].blocks == outs[0].blocks,
+              "EP=5 draft ranks propose different blocks (rank " + std::to_string(r) + ")");
+      require(confs[static_cast<size_t>(r)] == confs[0],
+              "EP=5 draft ranks disagree on confidence scores (rank " + std::to_string(r) + ")");
+    }
+    return outs[0].blocks;
+  };
+
+  const Blocks bf16_5 = run_world5(drafts.bf16, kPort + 10);
+  const Blocks exl3_5 = run_world5(drafts.exl3, kPort + 11);
+  const Blocks head_5 = run_world5(drafts.head, kPort + 12);
+  same_function(head_5, head_1, "the independent draft head, EP=5 (4+1) against world 1");
+  same_function(bf16_5, bf16_1, "the bf16 draft, EP=5 (4+1) against world 1");
+  same_function(exl3_5, exl3_1, "the EXL3 draft, EP=5 (4+1) against world 1");
+}
+
+int main() {
+  ::setenv("CUDA_DEVICE_MAX_CONNECTIONS", "32", 0);
+  return dgpp::test::run_all();
+}

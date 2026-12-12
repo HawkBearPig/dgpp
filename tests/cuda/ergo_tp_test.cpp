@@ -231,27 +231,38 @@ void check_geometry_tp(const ErgoConfig& cfg, int world) {
 
 void check_geometry(const ErgoConfig& cfg, int world, bool ep) {
   if (!ep) return check_geometry_tp(cfg, world);
+  const int tw = dgpp::ergo_tp_world(cfg, world, ep);
   int vocab = 0, embed = 0, experts = 0;
   for (int r = 0; r < world; ++r) {
     const ErgoLocalGeometry g = ErgoLocalGeometry::from_config(cfg, r, world, dgpp::ErgoHeadSharding::VocabSharded);
-    require(g.local_heads == cfg.num_attention_heads / world && g.head_begin == r * g.local_heads, "geometry: the query heads");
-    require(g.local_kv_heads == cfg.num_key_value_heads / world && g.kv_head_begin == r * g.local_kv_heads,
-            "geometry: the key/value heads");
-    require(g.head_begin / (cfg.num_attention_heads / cfg.num_key_value_heads) == g.kv_head_begin,
-            "geometry: the query heads straddle key/value heads");
-    require(g.local_inter % 128 == 0 && g.local_shared_inter % 128 == 0 && g.local_dense_inter % 128 == 0,
-            "geometry: the intermediate slices are whole 128-blocks");
+    const bool ep_only = world > 1 && ep && r >= tw;
+    require(g.tp_world == tw && g.ep_only == ep_only, "geometry: tp_world / ep_only");
+    if (ep_only) {
+      require(g.local_heads == 0 && g.local_kv_heads == 0 && g.local_shared_inter == 0 && g.local_dense_inter == 0 &&
+                  g.lm_vocab_count == 0 && g.embed_vocab_count == 0,
+              "geometry: ep_only rank carries zero TP slices");
+    } else {
+      require(g.local_heads == cfg.num_attention_heads / tw && g.head_begin == r * g.local_heads,
+              "geometry: the query heads");
+      require(g.local_kv_heads == cfg.num_key_value_heads / tw && g.kv_head_begin == r * g.local_kv_heads,
+              "geometry: the key/value heads");
+      require(g.head_begin / (cfg.num_attention_heads / cfg.num_key_value_heads) == g.kv_head_begin,
+              "geometry: the query heads straddle key/value heads");
+      require(g.local_shared_inter % 128 == 0 && g.local_dense_inter % 128 == 0,
+              "geometry: the intermediate slices are whole 128-blocks");
+      require(g.lm_vocab_begin == vocab && g.lm_vocab_count % 128 == 0, "geometry: the head's vocabulary blocks");
+      require(g.embed_vocab_begin == embed, "geometry: the embedding's vocabulary rows");
+    }
+    require(g.local_inter % 128 == 0, "geometry: local_inter is whole 128-blocks");
     require(g.expert_parallel == (world > 1 && ep), "geometry: expert_parallel flag");
     if (g.expert_parallel) {
       require(g.local_inter == cfg.moe_intermediate_size, "geometry: EP keeps whole expert intermediate");
       require(g.expert_begin == experts && g.expert_count > 0, "geometry: EP expert range");
       experts += g.expert_count;
     } else {
-      require(g.local_inter == cfg.moe_intermediate_size / world, "geometry: TP slices expert intermediate");
+      require(g.local_inter == cfg.moe_intermediate_size / tw, "geometry: TP slices expert intermediate");
       require(g.expert_begin == 0 && g.expert_count == cfg.num_experts, "geometry: TP owns all expert slices");
     }
-    require(g.lm_vocab_begin == vocab && g.lm_vocab_count % 128 == 0, "geometry: the head's vocabulary blocks");
-    require(g.embed_vocab_begin == embed, "geometry: the embedding's vocabulary rows");
     vocab += g.lm_vocab_count;
     embed += g.embed_vocab_count;
   }
@@ -422,7 +433,7 @@ DGPP_TEST(ergo_tp_loopback_world_6_uneven_matches_world_1) {
   check_world(5, 29979, dir, cfg, tokens, ref);
 }
 
-DGPP_TEST(ergo_ep_loopback_worlds_2_and_4_match_world_1) {
+DGPP_TEST(ergo_ep_loopback_worlds_2_4_and_5_match_world_1) {
   const std::string dir = (fs::current_path() / "ergo_tp_fixture").string();
   const ErgoConfig cfg = ergofx::tiny_config();
   ergofx::write_fixture(dir);
@@ -447,10 +458,11 @@ DGPP_TEST(ergo_ep_loopback_worlds_2_and_4_match_world_1) {
     }
     check_world(2, 29978, dir, cfg, tokens, ref, /*ep=*/true);
     check_world(4, 29979, dir, cfg, tokens, ref, /*ep=*/true);
+    check_world(5, 29980, dir, cfg, tokens, ref, /*ep=*/true);
   }
   // 2. Slot MoE path (12 tokens <= kGroupTokens, plus 1 token — exercises
   //    both multi-token slot order and single-row EP route filtering,
-  //    including 0-hit ranks at world=4).
+  //    including 0-hit ranks at world=4 and hybrid 4+1 EP=5 with ep_only rank 4).
   for (const int n : {1, 12}) {
     const std::vector<int64_t> tokens = make_tokens(cfg, n);
     Forward ref;
@@ -462,6 +474,7 @@ DGPP_TEST(ergo_ep_loopback_worlds_2_and_4_match_world_1) {
       ref.embedded = single.captured_embedding();
     }
     check_world(4, static_cast<uint16_t>(29980 + n), dir, cfg, tokens, ref, /*ep=*/true);
+    check_world(5, static_cast<uint16_t>(29995 + n), dir, cfg, tokens, ref, /*ep=*/true);
   }
 }
 
@@ -631,4 +644,7 @@ DGPP_TEST(ergo_tp_activation_exchange_uneven_worlds_match_world_1) {
   }
 }
 
-int main() { return dgpp::test::run_all(); }
+int main() {
+  ::setenv("CUDA_DEVICE_MAX_CONNECTIONS", "32", 0);
+  return dgpp::test::run_all();
+}

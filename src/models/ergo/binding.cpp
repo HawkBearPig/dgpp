@@ -132,25 +132,51 @@ ErgoBindReport ergo_validate_binding(const ErgoConfig& cfg,
   return rep;
 }
 
+int ergo_tp_world(const ErgoConfig& cfg, int world, bool expert_parallel) {
+  if (world <= 1 || !expert_parallel) return world;
+  const auto tp_ok = [&](int tw) {
+    if (cfg.num_key_value_heads % tw != 0) return false;
+    if (cfg.num_attention_heads % tw != 0) return false;
+    if (cfg.shared_intermediate_size % tw != 0 || (cfg.shared_intermediate_size / tw) % kExl3Block != 0) return false;
+    if (cfg.num_dense_blocks > 0 &&
+        (cfg.first_dense_intermediate_size % tw != 0 ||
+         (cfg.first_dense_intermediate_size / tw) % kExl3Block != 0))
+      return false;
+    if (cfg.vocab_size % tw != 0 || (cfg.vocab_size / tw) % kExl3Block != 0) return false;
+    return true;
+  };
+  if (tp_ok(world)) return world;
+  for (int tw = world - 1; tw >= 1; --tw)
+    if (tp_ok(tw)) return tw;
+  return 1;
+}
+
 void ergo_tp_validate_geometry(const ErgoConfig& cfg, int rank, int world, bool expert_parallel) {
   auto fail = [](const std::string& what) { throw std::invalid_argument("ergo tp geometry: " + what); };
   if (world < 1 || rank < 0 || rank >= world) fail("rank/world out of range");
+  const int tw = ergo_tp_world(cfg, world, expert_parallel);
   if (cfg.num_key_value_heads <= 0 || cfg.num_attention_heads % cfg.num_key_value_heads != 0)
     fail("num_attention_heads must be a multiple of num_key_value_heads");
-  if (world > cfg.num_key_value_heads)
+  if (tw > cfg.num_key_value_heads)
     fail(
         "world must not exceed num_key_value_heads (every rank holds at least one key/value head "
         "with its query "
         "heads: worlds 1 to 8 for the release; the heads are uneven when the world does not divide "
         "them)");
   const auto blocks = [&](int64_t width, const char* name) {
-    if (width % kExl3Block != 0 || width / kExl3Block < world)
+    if (width % kExl3Block != 0 || width / kExl3Block < tw)
       fail(std::string(name) +
            " must be whole 128-blocks, at least one per rank (the EXL3 rotations act per block)");
   };
   if (expert_parallel) {
-    if (cfg.num_experts < world || cfg.num_experts % world != 0)
-      fail("num_experts must be a multiple of world in expert-parallel mode");
+    if (tw < world && !(world == 5 && tw == 4))
+      fail("hybrid expert-parallel currently supports only world=5 (4 TP+EP + 1 ep_only)");
+    if (tw == world) {
+      if (cfg.num_experts < world || cfg.num_experts % world != 0)
+        fail("num_experts must be a multiple of world in non-hybrid expert-parallel mode");
+    } else if (cfg.num_experts < world) {
+      fail("num_experts must be at least world in hybrid expert-parallel mode");
+    }
     if (cfg.moe_intermediate_size % kExl3Block != 0)
       fail("moe_intermediate_size must be whole 128-blocks in expert-parallel mode");
   } else {

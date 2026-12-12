@@ -572,7 +572,8 @@ struct GraphRecordReducer final : BoundaryReducer {
 // The digit constants live with the device half (kernels/glm_pick.hpp):
 // both paths speak the same wire format.
 constexpr size_t kPickScratchElems(int world) {
-  return static_cast<size_t>(kPickMaxRows) * world * kPickSlotsPerRank;
+  const size_t raw = static_cast<size_t>(kPickMaxRows) * world * kPickSlotsPerRank;
+  return raw + (raw & 1);
 }
 
 inline void pick_encode_digits(uint16_t* slots, uint64_t value, int digits) {
@@ -931,8 +932,8 @@ inline void bus_gather_logits(net::CollectiveBus& bus, int rank, int world,
                               std::vector<float>* full) {
   if (world < 1 || world > kPickMaxWorld || rank < 0 || rank >= world)
     throw std::invalid_argument("logit gather: rank/world");
-  if (slice == nullptr || scratch == nullptr || full == nullptr ||
-      vocab_count <= 0 || vocab_begin < 0 || vocab_size <= 0 ||
+  if ((vocab_count > 0 && slice == nullptr) || scratch == nullptr || full == nullptr ||
+      vocab_count < 0 || vocab_begin < 0 || vocab_size <= 0 ||
       vocab_begin + vocab_count > vocab_size)
     throw std::invalid_argument("logit gather: invalid vocab slice");
   const size_t elems = sampling_gather_scratch_elems(vocab_size);
@@ -1011,7 +1012,7 @@ inline SamplingFold bus_sampling_fold(
     throw std::invalid_argument(
         "sampling prefix: temperature must be finite and > 0 "
         "(temperature <= 0 is bus_greedy_pick's path)");
-  if (logits == nullptr || scratch == nullptr || vocab_count <= 0 ||
+  if ((vocab_count > 0 && logits == nullptr) || scratch == nullptr || vocab_count < 0 ||
       vocab_begin < 0 || vocab_size <= 0 ||
       vocab_begin + vocab_count > vocab_size)
     throw std::invalid_argument("sampling prefix: invalid vocab slice");
@@ -1031,17 +1032,20 @@ inline SamplingFold bus_sampling_fold(
     throw std::invalid_argument(
         "sampling prefix: candidate table exceeds one latency slot");
 
-  std::vector<float> adjusted(logits, logits + vocab_count);
-  sample::apply_context_penalties(adjusted.data(), vocab_count, vocab_begin, params, context_ids);
-  sample::apply_bias(adjusted.data(), vocab_count, vocab_begin, bias);
+  std::vector<float> adjusted;
+  std::vector<sample::Candidate> local;
+  double local_lse = -INFINITY;
   const bool constrained = mask != nullptr && mask->constrained();
-  if (constrained)
-    sample::apply_mask(adjusted.data(), vocab_count, vocab_begin,
-                           mask->words.data(), vocab_size);
-  const std::vector<sample::Candidate> local = sample::local_topk(
-      adjusted.data(), vocab_count, vocab_begin, candidate_k);
-  const double local_lse = sample::slice_logsumexp(
-      adjusted.data(), vocab_count, params.temperature);
+  if (vocab_count > 0) {
+    adjusted.assign(logits, logits + vocab_count);
+    sample::apply_context_penalties(adjusted.data(), vocab_count, vocab_begin, params, context_ids);
+    sample::apply_bias(adjusted.data(), vocab_count, vocab_begin, bias);
+    if (constrained)
+      sample::apply_mask(adjusted.data(), vocab_count, vocab_begin,
+                         mask->words.data(), vocab_size);
+    local = sample::local_topk(adjusted.data(), vocab_count, vocab_begin, candidate_k);
+    local_lse = sample::slice_logsumexp(adjusted.data(), vocab_count, params.temperature);
+  }
 
   std::memset(scratch, 0, elems * sizeof(uint16_t));
   uint16_t* mine = scratch + static_cast<size_t>(rank) * rank_elems;
@@ -1541,13 +1545,13 @@ class DevicePicker {
   }
   void validate(const Inputs& in) const {
     check_slot(in.slot);
-    if (in.logits == nullptr || in.fed == nullptr)
+    if ((in.vocab_count > 0 && in.logits == nullptr) || in.fed == nullptr)
       throw std::invalid_argument("device pick: null inputs");
     if (in.rows < 1 || in.rows > max_rows_)
       throw std::invalid_argument("device pick: rows outside [1, " +
                                   std::to_string(max_rows_) +
                                   "] (the picker's max_rows)");
-    if (in.vocab_count < 1 || in.vocab_begin < 0)
+    if (in.vocab_count < 0 || in.vocab_begin < 0)
       throw std::invalid_argument("device pick: vocab slice");
     if (in.requests < 1 || in.requests > kPickMaxRequests ||
         rows_per_request(in) < 1 ||

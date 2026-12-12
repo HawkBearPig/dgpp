@@ -14,7 +14,7 @@ void validate(const KvPoolShape& s) {
       s.token_slots <= 0)
     throw std::invalid_argument("KvPool: every shape field must be positive");
   for (int h : s.kv_heads)
-    if (h <= 0) throw std::invalid_argument("KvPool: every layer's kv head count must be positive");
+    if (h < 0) throw std::invalid_argument("KvPool: every layer's kv head count must be non-negative");
   if (s.token_slots % s.block_tokens != 0)
     throw std::invalid_argument("KvPool: token_slots must be a multiple of block_tokens");
   if (s.format != LatentFormat::kBf16 && s.format != LatentFormat::kFp8)
@@ -62,7 +62,9 @@ void KvPool::init(const KvPoolShape& shape) {
   validate(shape);
   shape_ = shape;
   plane_offsets(shape_, k_off_, v_off_, s_off_);
-  auto alloc = [](void** p, size_t bytes) { DGPP_CUDA_OK(cudaMalloc(p, std::max<size_t>(bytes, 1))); };
+  auto alloc = [](void** p, size_t bytes) {
+    if (bytes > 0) DGPP_CUDA_OK(cudaMalloc(p, bytes));
+  };
   alloc(reinterpret_cast<void**>(&k_base_), k_off_.back());
   alloc(reinterpret_cast<void**>(&v_base_), v_off_.back());
   if (shape_.fp8()) {
@@ -96,11 +98,11 @@ KvCache KvPool::view(int layer) const {
 
 void KvPool::reset_all(cudaStream_t stream) {
   if (!initialized_) throw std::logic_error("KvPool: reset_all before init");
-  DGPP_CUDA_OK(cudaMemsetAsync(k_base_, 0, k_off_.back(), stream));
-  DGPP_CUDA_OK(cudaMemsetAsync(v_base_, 0, v_off_.back(), stream));
+  if (k_base_) DGPP_CUDA_OK(cudaMemsetAsync(k_base_, 0, k_off_.back(), stream));
+  if (v_base_) DGPP_CUDA_OK(cudaMemsetAsync(v_base_, 0, v_off_.back(), stream));
   if (shape_.fp8()) {
-    DGPP_CUDA_OK(cudaMemsetAsync(ks_base_, 0, s_off_.back() * sizeof(float), stream));
-    DGPP_CUDA_OK(cudaMemsetAsync(vs_base_, 0, s_off_.back() * sizeof(float), stream));
+    if (ks_base_) DGPP_CUDA_OK(cudaMemsetAsync(ks_base_, 0, s_off_.back() * sizeof(float), stream));
+    if (vs_base_) DGPP_CUDA_OK(cudaMemsetAsync(vs_base_, 0, s_off_.back() * sizeof(float), stream));
   }
   table_.reset_all(stream);
 }
@@ -110,6 +112,7 @@ std::vector<CachePlane> KvPool::planes() const {
   if (!initialized_) return out;
   for (int l = 0; l < shape_.layers(); ++l) {
     const KvCache c = view(l);
+    if (c.kv_heads == 0) continue;
     const size_t eb = elem_bytes(l);
     const size_t kblk = static_cast<size_t>(shape_.block_tokens) * static_cast<size_t>(c.kv_heads) * shape_.k_dim * eb;
     const size_t vblk = static_cast<size_t>(shape_.block_tokens) * static_cast<size_t>(c.kv_heads) * shape_.v_dim * eb;
@@ -130,6 +133,7 @@ void KvPool::copy_block_contents(int32_t src, int32_t dst, cudaStream_t stream) 
   if (src == dst) return;
   for (int l = 0; l < shape_.layers(); ++l) {
     const KvCache c = view(l);
+    if (c.kv_heads == 0) continue;
     const size_t eb = elem_bytes(l);
     const size_t kblk = static_cast<size_t>(shape_.block_tokens) * static_cast<size_t>(c.kv_heads) * shape_.k_dim * eb;
     const size_t vblk = static_cast<size_t>(shape_.block_tokens) * static_cast<size_t>(c.kv_heads) * shape_.v_dim * eb;

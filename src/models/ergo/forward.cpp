@@ -56,7 +56,7 @@ KvPoolShape pool_shape(const ErgoConfig& cfg, int local_kv_heads, int max_reques
           "ErgoModel: an uneven world needs a draft with the target's key/value head count");
     shape.kv_heads.insert(
         shape.kv_heads.end(), static_cast<size_t>(draft->num_hidden_layers),
-        draft->num_key_value_heads % world == 0 ? draft->local_kv_heads(world) : local_kv_heads);
+        local_kv_heads > 0 && draft->num_key_value_heads % world == 0 ? draft->local_kv_heads(world) : local_kv_heads);
     // The drafter's kernels read and write bf16 rows.
     shape.bf16_tail_layers = draft->num_hidden_layers;
   }
@@ -110,6 +110,7 @@ ErgoWindowShape ErgoModel::window_shape(const ErgoConfig& cfg, int local_kv_head
 
 // The streaming GEMM's workspace for the widest dense site.
 size_t ErgoModel::gemm_ws_bytes(const ErgoConfig& cfg, const ErgoLocalGeometry& geo) {
+  if (geo.ep_only) return 0;
   const int H = cfg.hidden_size;
   const int Q = geo.local_heads * cfg.head_dim;
   const int qkv = (geo.local_heads + 2 * geo.local_kv_heads) * cfg.head_dim;
@@ -176,14 +177,18 @@ ErgoModel::ErgoModel(const ErgoConfig& cfg, const std::string& checkpoint_dir, i
     init_session(sp);
   }
   const ErgoLocalGeometry& geo = loader_.geometry();
+  tp_world_ = geo.tp_world;
+  ep_only_ = geo.ep_only;
   gw_.bytes = gemm_ws_bytes(cfg_, geo);
-  gw_.ws = dev_alloc<char>(gw_.bytes);
-  DGPP_CUDA_OK(cudaMemset(gw_.ws, 0, gw_.bytes));
+  if (gw_.bytes > 0) {
+    gw_.ws = dev_alloc<char>(gw_.bytes);
+    DGPP_CUDA_OK(cudaMemset(gw_.ws, 0, gw_.bytes));
+  }
 
   const std::unique_ptr<DFlash2Config> draft = draft_config(draft_dir);
   draft_planes_ = draft ? draft->num_hidden_layers : 0;
-  pool_.init(pool_shape(cfg_, geo.local_kv_heads, max_requests_, max_cache_tokens_, draft.get(), tp_world, kv_format));
-  if (cfg_.num_sliding_layers() > 0) {
+  pool_.init(pool_shape(cfg_, geo.local_kv_heads, max_requests_, max_cache_tokens_, draft.get(), tp_world_, kv_format));
+  if (!ep_only_ && cfg_.num_sliding_layers() > 0) {
     const ErgoWindowShape ws = window_shape(cfg_, geo.local_kv_heads, max_requests_, max_context_, max_tokens_);
     window_.init(ws);
     snapshot_bytes_ = ErgoWindowCache::snapshot_bytes(ws);
@@ -266,17 +271,21 @@ ErgoModel::ErgoModel(const ErgoConfig& cfg, const std::string& checkpoint_dir, i
     h_route_weights_ = pinned_alloc<float>(layers * M * K);
   }
   build_layer_objects();
+  if (geo.expert_parallel && geo.tp_world < geo.world)
+    DGPP_LOG_INFO("ergo rank {}: hybrid EP={} ({} TP+EP + {} ep_only, role={}, experts [{}, {}))",
+                  rank_, geo.world, geo.tp_world, geo.world - geo.tp_world,
+                  geo.ep_only ? "ep_only" : "tp+ep",
+                  geo.expert_begin, geo.expert_begin + geo.expert_count);
   log_memory_ledger(std::format("ergo rank {} with its activations and layer objects", rank_));
   if (draft) {
     DFlash2Host host;
     host.hidden = H;
     host.num_target_layers = cfg_.num_hidden_layers;
     host.target_vocab = cfg_.vocab_size;
-    const auto [draft_row0, draft_rows] = draft->head_slice(tp_rank, tp_world);
-    host.vocab_count = draft_rows;
-    host.vocab_begin = draft_row0;
     host.rank = tp_rank;
     host.world = tp_world;
+    host.tp_world = tp_world_;
+    host.zero_contributor = ep_only_;
     host.stream = stream_;
     host.max_requests = max_requests_;
     host.max_tokens = max_tokens_;
@@ -292,46 +301,60 @@ ErgoModel::ErgoModel(const ErgoConfig& cfg, const std::string& checkpoint_dir, i
     host.ensure_request_blocks = [this](int req, int64_t pos, cudaStream_t st) {
       return pool_.ensure_request_blocks(req, pos, st);
     };
-    host.plane = [this](int l) {
-      const KvCache v = pool_.view(cfg_.num_full_layers() + l);
-      return DFlash2Host::Plane{v.k_cache, v.v_cache};
-    };
     host.session_position = [this](int req) { return session_position(req); };
     host.embed_rows = [this](const int64_t* tokens, uint16_t* out, int rows, bool capture) {
       draft_embed(tokens, out, rows, capture);
     };
-    draft_ws_ = dev_alloc<char>(kDraftWorkspaceBytes);
-    DGPP_CUDA_OK(cudaMemset(draft_ws_, 0, kDraftWorkspaceBytes));
-    host.gemm_ws = draft_ws_;
-    host.gemm_ws_bytes = kDraftWorkspaceBytes;
-    if (draft->exl3_pack()) {
-      // An EXL3 pack's products are the workspace's only writers: no other
-      // product of the draft runs beside them.
-      const int W = tp_world;
-      const DFlash2Config::TpSlice sl = draft->tp_slice(tp_rank, W);
-      const int Q = sl.heads * draft->head_dim, KV = sl.kv_heads * draft->head_dim, I = sl.inter;
-      size_t need = std::max({exl3_gemm_ws_bytes_for(Q + 2 * KV, H), exl3_gemm_ws_bytes_for(2 * KV, H),
-                              exl3_gemm_ws_bytes_for(H, Q), exl3_gemm_ws_bytes_for(I, H), exl3_gemm_ws_bytes_for(H, I),
-                              exl3_gemm_ws_bytes_for(W > 1 && H % (W * kExl3Block) == 0 ? H / W : H, H)});
-      if (draft->own_head()) need = std::max(need, exl3_gemm_ws_bytes_for(draft_rows, H));
-      if (need > kDraftWorkspaceBytes)
-        throw std::invalid_argument("ErgoModel: the draft pack's products need a larger draft workspace");
-      host.exl3_ws = draft_ws_;
-      host.exl3_ws_bytes = kDraftWorkspaceBytes;
-    }
     host.gemm_rows = [](int, bool) {};
     host.boundary = [this] { return boundary_; };
-    host.head = [this](const uint16_t* hidden, float* out, int rows) {
-      const int V = lm_vocab_count_;
-      launch_exl3_gemm_f32(hidden, static_cast<size_t>(cfg_.hidden_size), globals_.lm_head, out, rows, V,
-                           cfg_.hidden_size, static_cast<size_t>(V), stream_, gw_.ws, gw_.bytes);
-    };
-    df_.init(host, *draft,
-             load_ergo_dspark(*draft, draft_dir, stream_, tp_rank, tp_world, draft_fp8, draft_row0,
-                              tp_world > 1 ? draft_rows : 0));
-    DGPP_LOG_INFO("ergo rank {}: DSpark draft {} ({} layers, {} proposals a pass, taps after {} target layers, {} weights)",
-                  rank_, draft_dir, draft->num_hidden_layers, draft->drafts(), draft->target_layer_ids.size(),
-                  draft->exl3_pack() ? (draft->own_head() ? "exl3 weights and head" : "exl3") : draft_fp8 ? "fp8" : "bf16");
+    if (ep_only_) {
+      host.vocab_count = 0;
+      host.vocab_begin = 0;
+      host.plane = [](int) { return DFlash2Host::Plane{}; };
+      host.head = [](const uint16_t*, float*, int) {};
+      df_.init(host, *draft, load_ergo_dspark_ep_only(*draft, draft_dir, stream_));
+      DGPP_LOG_INFO("ergo rank {}: DSpark draft {} (ep-only zero-contributor, {} layers, {} proposals a pass)", rank_,
+                    draft_dir, draft->num_hidden_layers, draft->drafts());
+    } else {
+      const auto [draft_row0, draft_rows] = draft->head_slice(tp_rank, tp_world_);
+      host.vocab_count = draft_rows;
+      host.vocab_begin = draft_row0;
+      host.plane = [this](int l) {
+        const KvCache v = pool_.view(cfg_.num_full_layers() + l);
+        return DFlash2Host::Plane{v.k_cache, v.v_cache};
+      };
+      draft_ws_ = dev_alloc<char>(kDraftWorkspaceBytes);
+      DGPP_CUDA_OK(cudaMemset(draft_ws_, 0, kDraftWorkspaceBytes));
+      host.gemm_ws = draft_ws_;
+      host.gemm_ws_bytes = kDraftWorkspaceBytes;
+      if (draft->exl3_pack()) {
+        // An EXL3 pack's products are the workspace's only writers: no other
+        // product of the draft runs beside them.
+        const int W = tp_world_;
+        const DFlash2Config::TpSlice sl = draft->tp_slice(tp_rank, W);
+        const int Q = sl.heads * draft->head_dim, KV = sl.kv_heads * draft->head_dim, I = sl.inter;
+        size_t need = std::max({exl3_gemm_ws_bytes_for(Q + 2 * KV, H), exl3_gemm_ws_bytes_for(2 * KV, H),
+                                exl3_gemm_ws_bytes_for(H, Q), exl3_gemm_ws_bytes_for(I, H), exl3_gemm_ws_bytes_for(H, I),
+                                exl3_gemm_ws_bytes_for(W > 1 && H % (W * kExl3Block) == 0 ? H / W : H, H)});
+        if (draft->own_head()) need = std::max(need, exl3_gemm_ws_bytes_for(draft_rows, H));
+        if (need > kDraftWorkspaceBytes)
+          throw std::invalid_argument("ErgoModel: the draft pack's products need a larger draft workspace");
+        host.exl3_ws = draft_ws_;
+        host.exl3_ws_bytes = kDraftWorkspaceBytes;
+      }
+      host.head = [this](const uint16_t* hidden, float* out, int rows) {
+        const int V = lm_vocab_count_;
+        launch_exl3_gemm_f32(hidden, static_cast<size_t>(cfg_.hidden_size), globals_.lm_head, out, rows, V,
+                             cfg_.hidden_size, static_cast<size_t>(V), stream_, gw_.ws, gw_.bytes);
+      };
+      df_.init(host, *draft,
+               load_ergo_dspark(*draft, draft_dir, stream_, tp_rank, tp_world_, draft_fp8, draft_row0,
+                                tp_world_ > 1 ? draft_rows : 0));
+      DGPP_LOG_INFO(
+          "ergo rank {}: DSpark draft {} ({} layers, {} proposals a pass, taps after {} target layers, {} weights)",
+          rank_, draft_dir, draft->num_hidden_layers, draft->drafts(), draft->target_layer_ids.size(),
+          draft->exl3_pack() ? (draft->own_head() ? "exl3 weights and head" : "exl3") : draft_fp8 ? "fp8" : "bf16");
+    }
     log_memory_ledger(std::format("ergo rank {} with its draft", rank_));
   }
   DGPP_CUDA_OK(cudaStreamSynchronize(stream_));
@@ -365,10 +388,12 @@ ErgoModel::~ErgoModel() {
 
 void ErgoModel::build_layer_objects() {
   const ErgoLocalGeometry& geo = loader_.geometry();
-  attn_ = std::make_unique<ErgoAttentionLayer>(cfg_, geo.local_heads, geo.local_kv_heads, gw_, max_tokens_,
-                                               max_decode_rows_, n_split_);
-  attn_->set_prefetcher(&prefetch_);
-  if (cfg_.num_dense_blocks > 0)
+  if (geo.local_heads > 0) {
+    attn_ = std::make_unique<ErgoAttentionLayer>(cfg_, geo.local_heads, geo.local_kv_heads, gw_, max_tokens_,
+                                                 max_decode_rows_, n_split_);
+    attn_->set_prefetcher(&prefetch_);
+  }
+  if (cfg_.num_dense_blocks > 0 && geo.local_dense_inter > 0)
     dense_ = std::make_unique<ErgoDenseMlp>(cfg_, geo.local_dense_inter, gw_, max_tokens_);
   if (cfg_.num_moe_layers() > 0) moe_ = std::make_unique<ErgoMoeLayer>(cfg_, geo, max_tokens_);
 }
@@ -387,8 +412,9 @@ ErgoModel::ExchangeWire ErgoModel::exchange_wire(size_t M, size_t W, size_t H, s
 
 size_t ErgoModel::session_snapshot_bytes(const ErgoConfig& cfg, int tp_world, bool) {
   if (cfg.num_sliding_layers() == 0) return kSnapshotStamp;
+  const int tw = ergo_tp_world(cfg, std::max(tp_world, 1), expert_parallel());
   return ErgoWindowCache::snapshot_bytes(window_shape(
-      cfg, (cfg.num_key_value_heads + std::max(tp_world, 1) - 1) / std::max(tp_world, 1), 1,
+      cfg, (cfg.num_key_value_heads + tw - 1) / tw, 1,
       kBlockTokens, 1));
 }
 
@@ -398,7 +424,7 @@ size_t ErgoModel::kv_block_bytes_static(const ErgoConfig& cfg, int tp_rank, int 
   const ErgoLocalGeometry geo = ErgoLocalGeometry::from_config(cfg, tp_rank, tp_world, head);
   const std::unique_ptr<DFlash2Config> draft = draft_config(draft_dir);
   const auto bytes = [&](int64_t tokens) {
-    const KvPoolShape shape = pool_shape(cfg, geo.local_kv_heads, 1, tokens, draft.get(), tp_world, kv_format);
+    const KvPoolShape shape = pool_shape(cfg, geo.local_kv_heads, 1, tokens, draft.get(), geo.tp_world, kv_format);
     return KvPool::cache_bytes(shape) - PagedBlockTable::table_bytes(1, tokens / kBlockTokens);
   };
   return bytes(2 * kBlockTokens) - bytes(kBlockTokens);
@@ -437,9 +463,9 @@ ErgoModel::MemoryPlan ErgoModel::plan_memory(const ErgoConfig& cfg, int max_toke
   plan.add("streaming GEMM workspace", gemm_ws_bytes(cfg, geo));
   plan.add(kv_format == LatentFormat::kFp8 ? "kv cache pool (K/V fp8 rows, the full layers)"
                                            : "kv cache pool (K/V bf16, the full layers)",
-           KvPool::cache_bytes(pool_shape(cfg, geo.local_kv_heads, max_requests, cache_tokens, draft.get(), tp_world,
-                                              kv_format)));
-  if (cfg.num_sliding_layers() > 0)
+           KvPool::cache_bytes(pool_shape(cfg, geo.local_kv_heads, max_requests, cache_tokens, draft.get(),
+                                          geo.tp_world, kv_format)));
+  if (!geo.ep_only && cfg.num_sliding_layers() > 0)
     plan.add("window caches (K/V bf16, the sliding layers)",
              ErgoWindowCache::cache_bytes(
                  window_shape(cfg, geo.local_kv_heads, max_requests, plan.context_tokens, max_tokens)));
@@ -485,12 +511,19 @@ ErgoModel::MemoryPlan ErgoModel::plan_memory(const ErgoConfig& cfg, int max_toke
   }
   if (draft) {
     std::vector<std::pair<std::string, size_t>> entries;
-    DFlash2Drafter::plan_entries(
-        *draft, tp_world, decode_rows, max_tokens, max_requests,
-        draft->head_slice(tp_rank, tp_world).second,
-        false, &entries, ergo_dspark_weights_bytes(*draft, tp_world, draft_fp8, tp_rank));
-    for (const auto& [name, bytes] : entries) plan.add(name, bytes);
-    plan.add("draft product workspace", kDraftWorkspaceBytes);
+    if (geo.ep_only) {
+      DFlash2Drafter::plan_entries(*draft, geo.tp_world, decode_rows, max_tokens, max_requests, 0, false, &entries,
+                                   ergo_dspark_ep_only_weights_bytes(*draft), false, tp_world,
+                                   /*zero_contributor=*/true);
+      for (const auto& [name, bytes] : entries) plan.add(name, bytes);
+    } else {
+      DFlash2Drafter::plan_entries(
+          *draft, geo.tp_world, decode_rows, max_tokens, max_requests,
+          draft->head_slice(tp_rank, geo.tp_world).second, false, &entries,
+          ergo_dspark_weights_bytes(*draft, geo.tp_world, draft_fp8, tp_rank), false, tp_world, /*zero_contributor=*/false);
+      for (const auto& [name, bytes] : entries) plan.add(name, bytes);
+      plan.add("draft product workspace", kDraftWorkspaceBytes);
+    }
   }
   // The staging mirror is released before the caches are allocated (the
   // constructor): only what it holds beyond them is a peak of its own.
@@ -508,7 +541,7 @@ ErgoModel::MemoryPlan ErgoModel::plan_memory(const ErgoConfig& cfg, int max_toke
 void ErgoModel::reset_slot_state(int req) { pool_.release_request_blocks(req, stream_); }
 
 void ErgoModel::write_state_snapshot(int req, uint8_t* dst, int spec_row) {
-  if (cfg_.num_sliding_layers() == 0) {
+  if (ep_only_ || cfg_.num_sliding_layers() == 0) {
     DGPP_CUDA_OK(cudaMemsetAsync(dst, 0, kSnapshotStamp, stream_));
     return;
   }
@@ -518,7 +551,7 @@ void ErgoModel::write_state_snapshot(int req, uint8_t* dst, int spec_row) {
 }
 
 void ErgoModel::read_state_snapshot(int req, const uint8_t* src) {
-  if (cfg_.num_sliding_layers() == 0) return;
+  if (ep_only_ || cfg_.num_sliding_layers() == 0) return;
   window_.read_snapshot(req, src, stream_);
 }
 
@@ -792,6 +825,7 @@ void ErgoModel::prefetch_ffn_side(const ErgoLayerResident& r) {
     prefetch_.add(m.router_bias, static_cast<size_t>(cfg_.num_experts) * 4);
     prefetch_matrix(m.shared_up);
   } else {
+    if (r.dense.up.tiles == nullptr) return;
     prefetch_.open_window(stream_, prefetch_window_bytes_, ffn_rate_);
     prefetch_matrix(r.dense.up);
   }
@@ -835,8 +869,12 @@ void ErgoModel::gather_embedding(const int64_t* tokens, int T, bool capture, boo
     return;
   }
   uint16_t* terms = stage(terms_, T, 3 * H, capture);
-  ergo_embed_gather_terms(globals_.embed, tokens, globals_.embed_vocab_begin, globals_.embed_vocab_count, terms, T, H,
-                          stream_);
+  if (ep_only_) {
+    ergo_zero_bf16(terms, static_cast<int64_t>(T) * 3 * H, stream_);
+  } else {
+    ergo_embed_gather_terms(globals_.embed, tokens, globals_.embed_vocab_begin, globals_.embed_vocab_count, terms, T, H,
+                            stream_);
+  }
   if (decode) prefetch_attention_side(0);
   fold(terms, T, 3 * H, capture);
   ergo_embed_merge(terms, resid_, T, H, stream_);
@@ -852,6 +890,16 @@ void ErgoModel::accumulate_draft_tap(int completed_layer, int rows, bool capture
   if (tap < 0) return;
   const int H = cfg_.hidden_size;
   const int64_t elems = static_cast<int64_t>(rows) * H;
+  if (ep_only_) {
+    const auto& taps = df_.cfg().target_layer_ids;
+    if (tp_world_ <= 1 || H % (tp_world_ * 128) != 0 ||
+        completed_layer != *std::max_element(taps.begin(), taps.end()))
+      return;
+    uint16_t* staged = stage(x_, rows, H, capture);
+    ergo_zero_bf16(staged, elems, stream_);
+    fold(staged, rows, H, capture);
+    return;
+  }
   ergo_round_bf16(resid_, x_, elems, stream_);
   const DFlash2Weights& dw = df_.weights();
   // In a world a rank holds FR of the projection's H output rows and sums
@@ -895,11 +943,15 @@ void ErgoModel::draft_embed(const int64_t* tokens, uint16_t* out, int rows, bool
     ergo_embed_gather_bf16(globals_.embed, tokens, 0, globals_.embed_vocab_count, out, rows, H, stream_);
     return;
   }
-  uint16_t* staged = stage(out, rows, H, capture);
-  ergo_embed_gather_bf16(globals_.embed, tokens, globals_.embed_vocab_begin, globals_.embed_vocab_count, staged, rows, H,
-                         stream_);
+  uint16_t* staged = stage(out ? out : y_, rows, H, capture);
+  if (ep_only_) {
+    ergo_zero_bf16(staged, static_cast<int64_t>(rows) * H, stream_);
+  } else {
+    ergo_embed_gather_bf16(globals_.embed, tokens, globals_.embed_vocab_begin, globals_.embed_vocab_count, staged, rows,
+                           H, stream_);
+  }
   fold(staged, rows, H, capture);
-  if (staged != out) copy_rows_bf16(out, staged, rows, H, stream_);
+  if (out && staged != out) copy_rows_bf16(out, staged, rows, H, stream_);
 }
 
 DFlash2CaptureCtx ErgoModel::df_capture_ctx() const {
@@ -917,38 +969,47 @@ void ErgoModel::enqueue_layer(const ErgoLayerResident& r, int T, const WalkRows&
   const int H = cfg_.hidden_size;
   const float eps = cfg_.rms_norm_eps;
   // ---- the attention branch ---------------------------------------------------
-  ergo_norm_bf16(resid_, r.attention_norm, x_, T, H, eps, stream_);
   uint16_t* attn_out = stage(y_, T, H, rows.capture);
-  const ErgoKvView cache = cache_view(r.layer);
-  // A decode walk's windows inside the layer (issued once, by the first
-  // group of rows that reaches each point).
-  ErgoAttnWindows windows;
-  const bool windowed = rows.decode && layer_windows_ && prefetch_.enabled();
-  if (windowed) fill_layer_windows(r, windows);
-  const auto enqueue_attention = [&](int row0, int count, bool decode, int) {
-    ErgoAttnRows arows;
-    arows.req_ids = rows.req_ids + row0;
-    arows.pos = rows.pos + row0;
-    arows.decode = decode;
-    const size_t offset = static_cast<size_t>(row0) * H;
-    attn_->enqueue(r.attn, x_ + offset, count, arows, cache, rope_ + static_cast<size_t>(row0) * kErgoHeadDim,
-                   attn_out + offset, stream_, windowed ? &windows : nullptr);
-  };
-  if (rows.run)
-    rows.run->for_each_kernel_group([](int count, int next) { return count > 128 && next > 128; }, enqueue_attention);
-  else
-    enqueue_attention(0, T, rows.decode, 0);
-  if (rows.decode && !windows.beside_output.issued) prefetch_ffn_side(r);
+  if (ep_only_) {
+    ergo_zero_bf16(attn_out, static_cast<int64_t>(T) * H, stream_);
+    if (rows.decode) prefetch_ffn_side(r);
+  } else {
+    ergo_norm_bf16(resid_, r.attention_norm, x_, T, H, eps, stream_);
+    const ErgoKvView cache = cache_view(r.layer);
+    // A decode walk's windows inside the layer (issued once, by the first
+    // group of rows that reaches each point).
+    ErgoAttnWindows windows;
+    const bool windowed = rows.decode && layer_windows_ && prefetch_.enabled();
+    if (windowed) fill_layer_windows(r, windows);
+    const auto enqueue_attention = [&](int row0, int count, bool decode, int) {
+      ErgoAttnRows arows;
+      arows.req_ids = rows.req_ids + row0;
+      arows.pos = rows.pos + row0;
+      arows.decode = decode;
+      const size_t offset = static_cast<size_t>(row0) * H;
+      attn_->enqueue(r.attn, x_ + offset, count, arows, cache, rope_ + static_cast<size_t>(row0) * kErgoHeadDim,
+                     attn_out + offset, stream_, windowed ? &windows : nullptr);
+    };
+    if (rows.run)
+      rows.run->for_each_kernel_group([](int count, int next) { return count > 128 && next > 128; }, enqueue_attention);
+    else
+      enqueue_attention(0, T, rows.decode, 0);
+    if (rows.decode && !windows.beside_output.issued) prefetch_ffn_side(r);
+  }
   fold(attn_out, T, H, rows.capture);  // wo's partial
   ergo_branch_merge(attn_out, static_cast<size_t>(H), r.post_attention_norm, r.attention_gate.branch,
                     r.attention_gate.residual, resid_, T, H, eps, stream_);
   if (capturing_states_) capture_state(captured_mid_states_, T);
   // ---- the MLP / MoE branch ---------------------------------------------------
-  ergo_norm_bf16(resid_, r.ffn_norm, x_, T, H, eps, stream_);
+  if (r.moe || !ep_only_) ergo_norm_bf16(resid_, r.ffn_norm, x_, T, H, eps, stream_);
   const uint16_t* branch = nullptr;
   if (!r.moe) {
     uint16_t* ffn_out = stage(y_, T, H, rows.capture);
-    dense_->enqueue(r.dense, x_, T, ffn_out, stream_);
+    if (ep_only_) {
+      ergo_zero_bf16(ffn_out, static_cast<int64_t>(T) * H, stream_);
+    } else {
+      dense_->enqueue(r.dense, x_, T, ffn_out, stream_);
+    }
     if (rows.decode) prefetch_attention_side(r.layer + 1);
     fold(ffn_out, T, H, rows.capture);  // the down projection's partial
     branch = ffn_out;
@@ -1004,7 +1065,7 @@ ErgoModel::Outputs ErgoModel::run_rows(const RowRun& run) {
   const int H = cfg_.hidden_size;
   const RowInputs in = begin_run(run);
   gather_embedding(in.tokens, T, run.capture, run.decode);
-  if (cfg_.num_sliding_layers() > 0) ergo_rope_table(in.pos, d_inv_freq_, rope_, T, stream_);
+  if (!ep_only_ && cfg_.num_sliding_layers() > 0) ergo_rope_table(in.pos, d_inv_freq_, rope_, T, stream_);
   Outputs out;
   WalkRows rows;
   rows.run = &run;
@@ -1046,6 +1107,7 @@ ErgoModel::Outputs ErgoModel::run_rows(const RowRun& run) {
   ergo_norm_bf16(resid_, globals_.final_norm, h_, T, H, cfg_.rms_norm_eps, stream_);
   const int V = lm_vocab_count_;
   const bool packed_logits = project_head_rows(run, [&](int input_row, int output_row, int n) {
+    if (V == 0) return;
     launch_exl3_gemm_f32(h_ + static_cast<size_t>(input_row) * H, static_cast<size_t>(H), globals_.lm_head,
                          logits_ + static_cast<size_t>(output_row) * V, n, V, H, static_cast<size_t>(V), stream_,
                          gw_.ws, gw_.bytes);

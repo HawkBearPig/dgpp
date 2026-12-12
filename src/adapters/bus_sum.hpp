@@ -17,7 +17,7 @@ inline SumFp32Stream bus_sum_stream(net::CollectiveBus& bus, int rank, int world
     uint16_t* digits = nullptr;
     ~Scratch() { cudaFree(digits); }
   };
-  if (world < 2 || world > 4 || rank < 0 || rank >= world || capacity == 0 ||
+  if (world < 2 || world > static_cast<int>(net::kBusMaxPeers + 1) || rank < 0 || rank >= world || capacity == 0 ||
       capacity > SIZE_MAX / (world * 4 * sizeof(uint16_t)))
     throw std::invalid_argument("runtime adapter stream fold geometry");
   auto scratch = std::make_shared<Scratch>();
@@ -74,7 +74,7 @@ inline SumFp32 bus_sum(net::CollectiveBus& bus, int rank, int world, size_t capa
     std::vector<float> gathered;
     ~Scratch() { cudaFreeHost(digits); }
   };
-  if (world < 2 || world > 4 || rank < 0 || rank >= world || capacity == 0 ||
+  if (world < 2 || world > static_cast<int>(net::kBusMaxPeers + 1) || rank < 0 || rank >= world || capacity == 0 ||
       capacity > 2048u * kMaxAdapterRank)
     throw std::invalid_argument("runtime adapter fold geometry");
   auto scratch = std::make_shared<Scratch>();

@@ -160,6 +160,9 @@ class ErgoModel : public SessionModel<ErgoModel> {
   Outputs run_rows(const RowRun& run);
   void reset_slot_state(int req);
   SpecSegments spec_segments(int, int = 0) const { return SpecSegments{}; }
+  // An expert-only rank has a block table and a zero stamp, but no K/V
+  // payload or local state to persist.
+  bool cache_metadata_only() const { return ep_only_; }
   size_t snapshot_state_bytes() const { return snapshot_bytes_; }
   size_t draft_state_bytes() const { return 0; }
   void write_state_snapshot(int req, uint8_t* dst, int spec_row);
@@ -306,6 +309,8 @@ class ErgoModel : public SessionModel<ErgoModel> {
   ErgoLayerStream loader_;
   ErgoGlobalsResident globals_;
   ErgoGemmWorkspace gw_;
+  int tp_world_ = 1;
+  bool ep_only_ = false;
   int n_split_ = ErgoAttentionLayer::default_decode_splits();
   size_t snapshot_bytes_ = kSnapshotStamp;
 

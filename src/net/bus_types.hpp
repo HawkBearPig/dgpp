@@ -192,10 +192,18 @@ inline size_t bus_busiest_device_peers(const BusRankExchange* table, size_t worl
 // one PCIe function, which carries one of the port's kBusMaxLanes shares.
 // The queue pairs of the busiest device divide that share, so `split_peers`
 // is bus_busiest_device_peers: three on a chain of four, which gives the
-// pace of two lanes behind a switch, and two on a ring of four. A device
-// with a single peer paces as one of two, the highest rate that has run.
+// pace of two lanes behind a switch, and two on a ring of four or five. On
+// an open chain of five or more (`split_peers >= world - 1`), the center
+// card hairpin-forwards the chain's bisection cut `floor(W/2) * ceil(W/2)`
+// (six QPs per direction on five Sparks, vs four behind an end port), so
+// that cut divides the share (14.2 Gb/s on a 200 Gb/s chain of five). A
+// device with a single peer paces as one of two, the highest rate that has
+// run.
 inline double bus_derived_bulk_pace_gbps(double port_gbps, int world, size_t lanes, size_t split_peers) {
-  const size_t inbound = split_peers > 0 ? kBusMaxLanes * (split_peers > 2 ? split_peers : 2)
+  size_t split_cut = split_peers > 2 ? split_peers : 2;
+  if (world >= 5 && split_peers >= static_cast<size_t>(world - 1))
+    split_cut = static_cast<size_t>((world / 2) * ((world + 1) / 2));
+  const size_t inbound = split_peers > 0 ? kBusMaxLanes * split_cut
                                          : static_cast<size_t>(world - 1) * lanes;
   return port_gbps / static_cast<double>(inbound) * 0.85;
 }
