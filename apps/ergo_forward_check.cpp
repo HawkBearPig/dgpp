@@ -261,6 +261,7 @@ int main(int argc, char** argv) {
         dgpp::ErgoMoeLayer::set_wide_min_rows(control.exl3.wide_min_rows);
       }
       else if (a == "--moe-exchange-batch-rows") dgpp::ErgoMoeLayer::set_exchange_batch_rows(std::stoi(next(i)));
+      else if (a == "--expert-parallel") dgpp::ErgoModel::set_expert_parallel(true);
       else if (a == "--no-decode-attention-runs") {
         dgpp::ErgoAttentionLayer::set_decode_runs(false);
         dgpp::DFlash2Drafter::set_causal_runs(false);
@@ -372,6 +373,8 @@ int main(int argc, char** argv) {
     if (sweep == Sweep::Decode && (!prefetch || !layer_windows))
       throw std::invalid_argument("--tune-decode requires boundary and in-layer windows");
     const auto candidates = dgpp::tuning::sweep_policies(sweep, policies, control, discovery_rounds);
+    if (dgpp::ErgoModel::expert_parallel() && (world < 2 || ergo_activation_gather))
+      throw std::invalid_argument("--expert-parallel requires a multi-rank world without --ergo-activation-gather");
     const char* tag = dgpp::tuning::sweep_tag(sweep);
     if (!candidates.empty()) {
       if ((world != 2 && world != 4) || graph_steps <= 0 || (sweep == Sweep::Prefetch && !prefetch) ||
@@ -452,10 +455,13 @@ int main(int argc, char** argv) {
     std::unique_ptr<dgpp::BusBoundaryReducer> reducer;
     if (world > 1) {
       if (peer.empty() && rank != 0) throw std::runtime_error("--peer is required on ranks > 0");
-      // The widest decode fold: every route's row of a MoE layer for the
-      // decode rows. The prefill-sized folds ride the chunked path.
+      // The widest decode fold: every route's row of a MoE layer in TP mode,
+      // or the sharded embedding's 3-bf16-term fold in EP mode.
+      const size_t fold_mult = dgpp::ErgoModel::expert_parallel()
+                                   ? size_t{3}
+                                   : static_cast<size_t>(cfg.num_experts_per_tok + 1);
       size_t lat_slot_bytes = static_cast<size_t>(std::max(dgpp::kDecodeRows, decode_rows)) *
-                              (cfg.num_experts_per_tok + 1) * static_cast<size_t>(H) * 2 + 4096;
+                              fold_mult * static_cast<size_t>(H) * 2 + 4096;
       for (const int kib : fold_bench_kib) lat_slot_bytes = std::max(lat_slot_bytes, (static_cast<size_t>(kib) << 10) + 4096);
       // The serve app's bus: the write transport for the latency collectives
       // unless the caller asks for the send form.
@@ -478,7 +484,8 @@ int main(int argc, char** argv) {
         bus_options.lane_devices.resize(static_cast<size_t>(lanes));
       bus_options.pair_bulk_segments = collective_transport == "flag";
       const bool partitioned = world == 4 && bus_options.lane_devices.size() == 2 && bus_options.pair_bulk_segments;
-      bus_options.token_owned_graphs = partitioned && (ergo_activation_gather || ergo_token_owned_decode);
+      bus_options.token_owned_graphs = partitioned && !dgpp::ErgoModel::expert_parallel() &&
+                                       (ergo_activation_gather || ergo_token_owned_decode);
       // Match the server. Even when a gather uses a zero-padded fold, the
       // exchange still records three collectives in place of one per layer.
       if (graph_steps > 0 && ergo_activation_gather)

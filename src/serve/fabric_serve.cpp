@@ -476,6 +476,91 @@ std::string encode_journal_warm(const dgpp::sched::AdmissionPolicy& policy,
   return out;
 }
 
+std::string canonical_world_config(const WorldSettings& s, uint16_t journal_port) {
+  // Compare effective values: peers may still have the automatic sentinel
+  // while rank 0 has already resolved it for the settings record.
+  const int effective_batch_min_live =
+      s.graph_batch_min_live == 0 ? std::min(2, s.max_concurrency) : s.graph_batch_min_live;
+  return std::format(
+             "model={} world={} fabric={} journal={} conc={} kv={} kvdt={} act={} pfattn={} "
+             "dcattn={} ngt={} dw={} mtpef={} bfw={} "
+             "fp8head={} dh={} dhb={} mtph={} attw={} itopk={} ctb={} cbs={} pf={} pfd={} pfo={} "
+             "pfw={} dcw={} ctr={} pdl={} dlp={} dkv={} "
+             "emsh={} maxtok={} queue={} "
+             "eos={} graph={} compact={} mtp={} mtpd={} mss={} msrow={} msbase={} mslam={} "
+             "msmin={} msopt={} msml={} "
+             "msad={} msss={} msdr={} mdr={} mdt={} mvf={} dbr={} "
+             "batchmin={} cand={} "
+             "pcgib={} adm={} win={} pfbudget={} pfidle={} gapms={} ttftms={} pfhr={} pfgrow={} "
+             "pfrec={} pfstart={} pfifloor={} pfearly={} pmin={} phead={} ppin={} ppart={} pace={} inflight={} "
+             "reasoning_in_content={} "
+             "rs={} dflash={} dfw={} lk={} lkn={} lks={} lka={} lkt={} nvme={}",
+             s.model.empty() ? s.checkpoint : s.model, s.world, s.fabric_port, journal_port,
+             s.max_concurrency, s.kv_capacity, s.kv_dtype, s.activations, s.prefill_attention,
+             s.decode_attention, s.ngram_table, s.dense_weights, s.mtp_expert_format, s.bf16_weights,
+             s.fp8_head, s.draft_head, s.draft_head_blocks, s.mtp_head, s.attention_weights, s.index_topk,
+             s.candidate_topk_blocks, s.candidate_block_size, s.prefill, s.prefill_dense,
+             s.prefill_fold_overlap ? 1 : 0, s.prefill_window, s.decode_window, s.collective_transport,
+             s.decode_pdl ? 1 : 0, s.dory_loops, s.dory_kv_cache, s.embed_sharding, s.default_max_tokens,
+             s.queue_limit, s.no_eos ? 0 : 1, s.decode_graph ? 1 : 0, s.compact_batches ? 1 : 0,
+             s.mtp ? 1 : 0, s.mtp_depth, s.mtp_schedule ? 1 : 0, s.mtp_schedule_row_ms,
+             s.mtp_schedule_base_ms, s.mtp_schedule_lambda, s.mtp_schedule_min_depth,
+             s.mtp_schedule_options, s.mtp_schedule_max_live, s.mtp_schedule_adapt ? 1 : 0,
+             s.mtp_schedule_sampled_scale, s.mtp_schedule_drawn ? 1 : 0, s.mtp_draft,
+             s.mtp_draft_temperature, s.mtp_verify, s.dflash_batch_rows, effective_batch_min_live,
+             s.sampling_candidates, s.prefix_cache_gib, s.admission, s.admission_window,
+             s.prefill_budget_tokens, s.prefill_idle_budget_tokens, s.decode_gap_target_ms,
+             s.first_token_target_ms, s.prefill_latency.headroom_pct, s.prefill_latency.growth_factor,
+             s.prefill_latency.recovery_pct, s.prefill_latency.initial_tokens,
+             s.prefill_latency.idle_floor_tokens,
+             s.prefill_early_admission.has_value() ? (*s.prefill_early_admission ? 1 : 0) : -1,
+             s.prefix_min_tokens, s.prefix_head_snapshots ? 1 : 0, s.prefix_pin_max_pct,
+             s.prefix_partial_hits ? 1 : 0, s.bulk_pace_gbps, s.bulk_inflight,
+             s.reasoning_in_content ? 1 : 0,
+             s.rope_scaling
+                 ? std::format("yarn:{}:{}:{}:{}:{}:{}", s.rope_scaling->factor,
+                               s.rope_scaling->original_max_position_embeddings,
+                               s.rope_scaling->beta_fast, s.rope_scaling->beta_slow,
+                               s.rope_scaling->attn_factor, s.rope_scaling->mrope_cache_factor)
+                 : "off",
+             s.dflash_model.empty() ? "off" : s.dflash_model, s.dflash_weights, s.lookup_draft ? 1 : 0,
+             s.lookup_nmin, s.lookup_nstrong, s.lookup_agree, s.lookup_tail,
+             s.nvme_cache
+                 ? std::format("{}:{}:{}:{}:{}:{}:{}", s.nvme_cache_capacity_gib, s.nvme_cache_min_tokens,
+                               s.nvme_cache_chunk_mib, s.nvme_cache_max_ops, s.nvme_cache_reserve_gib,
+                               s.nvme_cache_persist ? 1 : 0, s.nvme_cache_op_timeout_s)
+                 : std::string("off")) +
+         (s.nvme_cache_reuse_binding.empty() ? std::string()
+                                             : " nvme_reuse=" + s.nvme_cache_reuse_binding) +
+         (s.runtime_adapter_id.empty() ? "" : " runtime_adapter=" + s.runtime_adapter_id) +
+         (s.exl3_moe == dgpp::Exl3MoePolicy{} ? std::string()
+               : std::format(" exl3_moe={}/{}/{}", s.exl3_moe.up_stages, s.exl3_moe.down_stages, s.exl3_moe.wide_min_rows)) +
+         (s.profiling == "off" ? std::string() : " profiling=" + s.profiling) +
+         (s.l2_prefetch_ffn_rate.empty() ? std::string() : " l2ffn=" + s.l2_prefetch_ffn_rate) +
+         // On by default and absent from the line then, so a world that
+         // leaves it alone keeps the identity it had before the key.
+         (s.prefix_tail_snapshots ? "" : " ptail=0") +
+         // Prefill rows computed under the checkpoint's activation recipe
+         // are not the BF16 chain's rows: the recipe is part of the
+         // world's identity (and of what a cache binding names).
+         (s.prefill_activations == "bf16" ? std::string() : " pfact=" + s.prefill_activations) +
+         // The opt-in prefill levers compute other prefill rows, and the
+         // expert re-encode changes the weights every pass reads, so each
+         // is part of the identity a cache binding names. A lever that is
+         // off is absent from the line: a world that leaves them alone
+         // keeps the identity it had.
+         (s.prefill_bf16_partials ? " pfb16=1" : "") + (s.prefill_fold_scales ? " pffold=1" : "") +
+         (s.prefill_fp8_gemm ? " pffp8=1" : "") + (s.prefill_fp8_per_tensor ? " pfpt=1" : "") +
+         (s.prefill_fp8_experts ? " pffp8x=1" : "") +
+         // The output-row exchange changes the rounding of the down
+         // projection, even with the same K/V geometry and model pack.
+         (s.ergo_activation_gather ? " ergo_activation_gather=1" : "") +
+         // Expert-parallel routed experts round MoE differently from TP at
+         // the same world and KV geometry, so EP carries its own identity
+         // (and NVMe cache binding) while TP keeps its existing digest.
+         (s.expert_parallel ? " ep=1" : "");
+}
+
 std::string encode_journal_settings(const WorldSettings& s) {
   std::string out = "{\"op\":\"settings\",\"ver\":";
   append_json_string(&out, s.version);
@@ -499,6 +584,7 @@ std::string encode_journal_settings(const WorldSettings& s) {
   if (s.prefill_idle_budget_tokens > 0) out += ",\"pfidle\":" + std::to_string(s.prefill_idle_budget_tokens);
   if (s.prefill_chunk_tokens > 0) out += ",\"pfchunk\":" + std::to_string(s.prefill_chunk_tokens);
   if (!s.decode_attention_runs) out += ",\"attnruns\":0";
+  if (s.expert_parallel) out += ",\"ep\":1";
   if (s.decode_gap_target_ms > 0) out += ",\"gapms\":" + std::to_string(s.decode_gap_target_ms);
   if (s.first_token_target_ms > 0) out += ",\"ttftms\":" + std::to_string(s.first_token_target_ms);
   append_latency_tuning(out, s.prefill_latency);
@@ -829,6 +915,12 @@ JournalRecord decode_journal_line(std::string_view line) {
       s.decode_attention_runs = runs->as_int() != 0;
     } else {
       s.decode_attention_runs = true;
+    }
+    if (const auto* ep = v.find("ep")) {
+      if (!ep->is_number()) throw std::runtime_error("journal: settings record with a bad expert_parallel switch");
+      s.expert_parallel = ep->as_int() != 0;
+    } else {
+      s.expert_parallel = false;
     }
     if (const auto* early = v.find("pfearly")) {
       if (!early->is_number() || (early->as_double() != -1 && early->as_double() != 0 && early->as_double() != 1))

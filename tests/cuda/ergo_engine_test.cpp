@@ -374,4 +374,114 @@ DGPP_TEST(ergo_engines_loopback_uneven_world_3_activation_exchange_graph_matches
   engines_world_graph_matches_eager(3, kPort + 2, "ergo_engine_exchange_fixture");
 }
 
+DGPP_TEST(ergo_engines_ep_loopback_world_4_graph_matches_eager) {
+  struct EpGuard {
+    bool prev;
+    explicit EpGuard(bool on) : prev(ErgoModel::expert_parallel()) { ErgoModel::set_expert_parallel(on); }
+    ~EpGuard() { ErgoModel::set_expert_parallel(prev); }
+  };
+  const ErgoConfig cfg = ergofx::tiny_config();
+  const std::string dir = "ergo_engine_fixture";
+  ergofx::write_fixture(dir);
+  const std::vector<int64_t> A = smoke_tokens(cfg, 23, 0x9E3779B97F4A7C15ull);
+  const std::vector<int64_t> B = smoke_tokens(cfg, 17, 0xD1B54A32D192ED03ull);
+  const std::vector<int64_t> C = smoke_tokens(cfg, 11, 0x2545F4914F6CDD1Dull);
+  const Ref ref = world1_reference(cfg, dir, A, B, C);
+
+  EpGuard ep(true);
+  constexpr int kEpWorld = 4;
+  constexpr uint16_t kEpPort = 29977;
+  std::vector<std::unique_ptr<CollectiveBus>> buses = start_world(kEpWorld, kEpPort);
+  require(!buses.empty(), "the EP loopback bus world failed to start");
+  std::vector<RankOutcome> outs(kEpWorld);
+  ConstructBarrier barrier(kEpWorld);
+  std::vector<std::thread> workers;
+  for (int r = 0; r < kEpWorld; ++r) {
+    workers.emplace_back([&, r] {
+      bool arrived = false;
+      const auto arrive_once = [&] {
+        if (arrived) return;
+        arrived = true;
+        barrier.arrive_and_wait();
+      };
+      uint16_t* scratch = nullptr;
+      try {
+        BusBoundaryReducer reducer(*buses[static_cast<size_t>(r)], wait_timeout_ms());
+        ErgoModel eager(cfg, dir, kMaxTokens, kCache, ErgoResidency::Resident, &reducer, r, kEpWorld, kSlots);
+        ErgoModel graph(cfg, dir, kMaxTokens, kCache, ErgoResidency::Resident, &reducer, r, kEpWorld, kSlots,
+                        /*mtp=*/false, /*decode_rows=*/0, /*serving_logits=*/true);
+        DGPP_CUDA_OK(cudaHostAlloc(reinterpret_cast<void**>(&scratch),
+                                   sizeof(uint16_t) * dgpp::kPickScratchElems(kEpWorld), cudaHostAllocDefault));
+        arrive_once();
+        EagerEngineAdapter<ErgoModel> eager_engine(
+            &eager, kSlots,
+            dgpp::make_fabric_pick(buses[static_cast<size_t>(r)].get(), r, kEpWorld, scratch, cfg.vocab_size,
+                                   wait_timeout_ms()));
+        GraphEngineAdapter<ErgoModel> graph_engine(&graph, buses[static_cast<size_t>(r)].get(), r, kEpWorld, scratch,
+                                                   cfg.vocab_size, wait_timeout_ms(), /*batch_min_live=*/2);
+        outs[static_cast<size_t>(r)].ea = solo(eager_engine, 0, A, kSteps);
+        outs[static_cast<size_t>(r)].eb = solo(eager_engine, 1, B, kSteps);
+        outs[static_cast<size_t>(r)].ec = solo(eager_engine, 2, C, kSteps);
+        outs[static_cast<size_t>(r)].ga = solo(graph_engine, 1, A, kSteps);
+        graph_engine.drain();
+
+        outs[static_cast<size_t>(r)].ba.push_back(graph_engine.prefill(0, A));
+        graph_engine.reserve(0, static_cast<int64_t>(A.size()) + kSteps + 1);
+        outs[static_cast<size_t>(r)].bb.push_back(graph_engine.prefill(1, B));
+        graph_engine.reserve(1, static_cast<int64_t>(B.size()) + kSteps + 1);
+        for (int s = 0; s < 25; ++s) {
+          const auto t = graph_engine.step_batch({0, 1});
+          require(t.size() == 2 && t[0].size() == 1 && t[1].size() == 1, "EP batch step shape");
+          outs[static_cast<size_t>(r)].ba.push_back(t[0][0]);
+          outs[static_cast<size_t>(r)].bb.push_back(t[1][0]);
+        }
+        graph_engine.drain();
+        outs[static_cast<size_t>(r)].bc.push_back(graph_engine.prefill(2, C));
+        graph_engine.reserve(2, static_cast<int64_t>(C.size()) + kSteps + 1);
+        for (int s = 0; s < 20; ++s) {
+          const auto t = graph_engine.step_batch({0, 1, 2});
+          require(t.size() == 3, "EP batch step shape");
+          outs[static_cast<size_t>(r)].ba.push_back(t[0][0]);
+          outs[static_cast<size_t>(r)].bb.push_back(t[1][0]);
+          outs[static_cast<size_t>(r)].bc.push_back(t[2][0]);
+        }
+        graph_engine.close(1);
+        for (int s = 0; s < 15; ++s) {
+          const auto t = graph_engine.step_batch({0, 2});
+          require(t.size() == 2, "EP batch step shape");
+          outs[static_cast<size_t>(r)].ba.push_back(t[0][0]);
+          outs[static_cast<size_t>(r)].bc.push_back(t[1][0]);
+        }
+        graph_engine.close(0);
+        graph_engine.close(2);
+        graph_engine.drain();
+        cudaFreeHost(scratch);
+      } catch (const std::exception& e) {
+        if (scratch) cudaFreeHost(scratch);
+        outs[static_cast<size_t>(r)].error = "rank " + std::to_string(r) + ": " + e.what();
+        arrive_once();
+      }
+    });
+  }
+  for (auto& t : workers) t.join();
+  for (int r = 0; r < kEpWorld; ++r)
+    require(outs[static_cast<size_t>(r)].error.empty(), outs[static_cast<size_t>(r)].error);
+  for (int r = 1; r < kEpWorld; ++r) {
+    require(outs[static_cast<size_t>(r)].ea == outs[0].ea && outs[static_cast<size_t>(r)].ga == outs[0].ga &&
+                outs[static_cast<size_t>(r)].ba == outs[0].ba,
+            "EP ranks' transcripts differ");
+  }
+  const RankOutcome& o = outs[0];
+  const size_t pa = agreeing_prefix(o.ea, ref.a), pb = agreeing_prefix(o.eb, ref.b), pc = agreeing_prefix(o.ec, ref.c);
+  DGPP_LOG_INFO("EP world 4 vs world 1 agreeing prefixes: A {}/{} B {}/{} C {}/{}", pa, ref.a.size(), pb, ref.b.size(),
+                pc, ref.c.size());
+  require(std::max({pa, pb, pc}) >= kAgreeTokens,
+          "no EP world-4 transcript follows world 1's for " + std::to_string(kAgreeTokens) + " tokens");
+  require(o.ga == o.ea, "EP scalar graph transcript differs from eager engine");
+  require(o.ba == o.ea, "EP batched graph transcript of A differs from eager engine");
+  require(std::equal(o.bb.begin(), o.bb.end(), o.eb.begin()), "EP batched graph transcript of B differs");
+  require(std::equal(o.bc.begin(), o.bc.end(), o.ec.begin()), "EP batched graph transcript of C differs");
+  require(o.bb.size() == 46 && o.bc.size() == 36, "EP batched transcripts' lengths");
+}
+
 int main() { return dgpp::test::run_all(); }

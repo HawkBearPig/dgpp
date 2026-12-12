@@ -321,6 +321,7 @@ ErgoMoeLayer::ErgoMoeLayer(const ErgoConfig& cfg, const ErgoLocalGeometry& geo, 
   d_act_ = dev_alloc<uint16_t>(S * static_cast<size_t>(inter_max_));
   d_xh_down_ = dev_alloc<uint16_t>(S * static_cast<size_t>(gather_ ? shared_full_ : inter_max_));
   if (max_tokens_ > kGroupTokens) {
+    exl3_preload_grouped_bf16_kernels();
     const size_t rows = M * (K + 1);
     d_rows_ = dev_alloc<int32_t>(rows);
     d_slot_row_ = dev_alloc<int32_t>(M * K);
@@ -738,6 +739,136 @@ void ErgoMoeLayer::enqueue_combine(const ErgoMoeResident& w, const uint16_t* rou
   ergo_moe_combine(routes + first * (k + 1) * hidden_, d_ids_ + first * k, d_weights_ + first * k,
                    w.expert_scale, w.shared_scale, out + static_cast<size_t>(first) * hidden_, d_rnorm_, tokens,
                    hidden_, router_.top_k, eps_, stream, nullptr, 0, listed, positions ? positions + first : nullptr);
+}
+
+void ErgoMoeLayer::enqueue_ep_partials(const ErgoMoeResident& w, const MoeExpertView* views, const uint16_t* x,
+                                       int tokens, uint16_t* routes, uint16_t* ep_buf, cudaStream_t stream,
+                                       const int64_t* positions) {
+  if (tokens <= 0) return;
+  if (tokens > max_tokens_) throw std::invalid_argument("ErgoMoeLayer: tokens exceed max_tokens");
+  if (!x || !routes || !ep_buf || !views || !w.router || !w.router_bias || !w.expert_scale)
+    throw std::invalid_argument("ErgoMoeLayer: null pointer");
+  if (!exl3_moe_rows_widths_ok(w.up_bits, w.shared_bits) || !exl3_moe_rows_widths_ok(w.down_bits, w.shared_bits))
+    throw std::invalid_argument("ErgoMoeLayer: the layer's EXL3 widths are not compiled (routed 2 to 6, shared 5 or 6)");
+  const int H = hidden_, K = router_.top_k, E = router_.n_experts;
+  const int I_s = static_cast<int>(w.local_shared_inter);
+  const int e_begin = w.expert_begin, e_end = w.expert_begin + w.expert_count;
+  launch_moe_router(x, w.router, w.router_bias, d_ids_, d_weights_, d_scores_, d_biased_, router_, tokens, stream,
+                    d_counters_);
+  grouped_ = tokens > kGroupTokens;
+  if (grouped_) return enqueue_ep_partials_grouped(w, views, x, tokens, routes, ep_buf, stream, positions);
+  const int slots = tokens * (K + 1);
+  const int32_t* order = d_order_;
+  const int32_t* runs = nullptr;
+  if (tokens == 1) {
+    ergo_prepare_single_routes_ep(d_ids_, positions, d_order_, K, e_begin, e_end, stream);
+  } else {
+    launch_moe_slot_order(d_ids_, d_order_, slots, K, E, stream, /*shared_early=*/false, d_runs_, positions, e_begin,
+                          e_end);
+    runs = d_runs_;
+  }
+  launch_exl3_moe_rotate_slots(x, static_cast<size_t>(H), d_ids_, order, views, slots, K, H, E * 3, I_s, 1, d_xh_up_,
+                               nullptr, static_cast<size_t>(H), stream);
+  launch_exl3_moe_slot_up_relu2(d_xh_up_, static_cast<size_t>(H), d_ids_, order, runs, views, inter_max_, H, w.up_bits,
+                                w.shared_bits, d_act_, inter_max_, slots, K, E * 3, I_s, stream, exl3_.up_stages);
+  launch_exl3_moe_rotate_slots(d_act_, static_cast<size_t>(inter_max_), d_ids_, order, views, slots, K, inter_max_,
+                               E * 3, I_s, 2, d_xh_down_, nullptr, static_cast<size_t>(inter_max_), stream);
+  launch_exl3_moe_slot_down_rows(d_xh_down_, static_cast<size_t>(inter_max_), d_ids_, order, runs, views, H,
+                                 w.down_bits, w.shared_bits, routes, H, slots, K, E * 3, I_s, stream, exl3_.down_stages);
+  uint16_t* ep_routed = ep_buf;
+  uint16_t* ep_shared = ep_buf + static_cast<size_t>(tokens) * static_cast<size_t>(H);
+  ergo_moe_ep_combine_routed(routes, d_ids_, d_weights_, w.expert_scale, ep_routed, ep_shared, d_rnorm_, tokens, H, K,
+                             e_begin, e_end, eps_, stream, /*slot_row=*/nullptr, 0, 0, positions);
+}
+
+void ErgoMoeLayer::enqueue_ep_partials_grouped(const ErgoMoeResident& w, const MoeExpertView* views, const uint16_t* x,
+                                               int tokens, uint16_t* routes, uint16_t* ep_buf, cudaStream_t stream,
+                                               const int64_t* positions) {
+  const int H = hidden_, K = router_.top_k, E = router_.n_experts;
+  const int I = static_cast<int>(w.local_inter), I_s = static_cast<int>(w.local_shared_inter);
+  const int e_begin = w.expert_begin, e_end = w.expert_begin + w.expert_count;
+  const size_t Hs = static_cast<size_t>(H), Is = static_cast<size_t>(inter_max_);
+  const int routed_rows = tokens * K;
+  launch_moe_segment(d_ids_, tokens, K, E, d_rows_, d_slot_row_, d_segs_, stream, positions, /*compact_shared=*/true);
+  DGPP_CUDA_OK(cudaMemcpyAsync(h_segs_, d_segs_, static_cast<size_t>(E + 1) * sizeof(MoeSegment), cudaMemcpyDeviceToHost,
+                               stream));
+  DGPP_CUDA_OK(cudaStreamSynchronize(stream));
+  const int G = kExl3MoeGroupRows, GW = kExl3MoeWideGroupRows;
+  std::vector<MoeSegment> narrow_segs, wide_segs;
+  for (int e = e_begin; e < e_end; ++e) {
+    const MoeSegment seg = h_segs_[e];
+    for (int r = 0; r < seg.rows;) {
+      const int rem = seg.rows - r;
+      const bool wide = exl3_.use_wide(rem);
+      MoeSegment sub = seg;
+      sub.row0 = seg.row0 + r;
+      sub.rows = std::min(wide ? GW : G, rem);
+      (wide ? wide_segs : narrow_segs).push_back(sub);
+      r += sub.rows;
+    }
+  }
+  const int n_narrow = static_cast<int>(narrow_segs.size());
+  const int n_wide = static_cast<int>(wide_segs.size());
+  const int n_sub = n_narrow + n_wide;
+  for (int i = 0; i < n_narrow; ++i) h_sub_[i] = narrow_segs[static_cast<size_t>(i)];
+  for (int i = 0; i < n_wide; ++i) h_sub_[n_narrow + i] = wide_segs[static_cast<size_t>(i)];
+  const int local_row0 = w.expert_count > 0 ? h_segs_[e_begin].row0 : 0;
+  const int local_end = w.expert_count > 0 ? h_segs_[e_end - 1].row0 + h_segs_[e_end - 1].rows : 0;
+  const int local_rows = local_end - local_row0;
+  const int shared_rows = h_segs_[E].rows;
+  const MoeSegment* shared = d_segs_ + E;
+  uint16_t* ep_routed = ep_buf;
+  uint16_t* ep_shared = ep_buf + static_cast<size_t>(tokens) * Hs;
+  if (n_sub > 0) {
+    DGPP_CUDA_OK(cudaMemcpyAsync(d_sub_, h_sub_, static_cast<size_t>(n_sub) * sizeof(MoeSegment), cudaMemcpyHostToDevice,
+                                 stream));
+    const MoeSegment* narrow = d_sub_;
+    const MoeSegment* wide = d_sub_ + n_narrow;
+    if (n_narrow > 0) {
+      launch_exl3_moe_rotate_segments(x, Hs, narrow, n_narrow, G, views, 1, H, d_gather_, nullptr, Hs, stream, d_rows_);
+      launch_exl3_moe_grouped_bf16(d_gather_, Hs, narrow, n_narrow, G, views, 1, w.up_bits, d_gact_, Is, I, H, stream,
+                                   nullptr, G);
+    }
+    if (n_wide > 0) {
+      launch_exl3_moe_rotate_segments(x, Hs, wide, n_wide, GW, views, 1, H, d_gather_, nullptr, Hs, stream, d_rows_);
+      launch_exl3_moe_grouped_bf16(d_gather_, Hs, wide, n_wide, GW, views, 1, w.up_bits, d_gact_, Is, I, H, stream,
+                                   nullptr, GW);
+    }
+    ergo_relu2_rows_bf16(d_gact_ + static_cast<size_t>(local_row0) * Is, Is, local_rows, I, stream);
+    if (n_narrow > 0) {
+      launch_exl3_moe_rotate_segments(d_gact_, Is, narrow, n_narrow, G, views, 2, I, d_gact_, nullptr, Is, stream);
+      launch_exl3_moe_grouped_bf16(d_gact_, Is, narrow, n_narrow, G, views, 2, w.down_bits, routes, Hs, H, I, stream,
+                                   nullptr, G);
+    }
+    if (n_wide > 0) {
+      launch_exl3_moe_rotate_segments(d_gact_, Is, wide, n_wide, GW, views, 2, I, d_gact_, nullptr, Is, stream);
+      launch_exl3_moe_grouped_bf16(d_gact_, Is, wide, n_wide, GW, views, 2, w.down_bits, routes, Hs, H, I, stream,
+                                   nullptr, GW);
+    }
+  }
+  if (shared_rows > 0) {
+    const int sblock = shared_block_rows(shared_rows);
+    if (positions) zero_padding_rows_bf16(ep_shared, positions, tokens, H, stream);
+    launch_exl3_moe_rotate_segments(x, Hs, shared, 1, shared_rows, views, 1, H, d_gather_, nullptr, Hs, stream, d_rows_);
+    launch_exl3_moe_grouped_bf16(d_gather_, Hs, shared, 1, shared_rows, views, 1, w.shared_bits, d_gact_, Is, I_s, H,
+                                 stream, nullptr, sblock);
+    ergo_relu2_rows_bf16(d_gact_ + static_cast<size_t>(routed_rows) * Is, Is, shared_rows, I_s, stream);
+    launch_exl3_moe_rotate_segments(d_gact_, Is, shared, 1, shared_rows, views, 2, I_s, d_gact_, nullptr, Is, stream);
+    launch_exl3_moe_grouped_bf16(d_gact_, Is, shared, 1, shared_rows, views, 2, w.shared_bits, ep_shared, Hs, H, I_s,
+                                 stream, d_rows_, sblock);
+  } else {
+    DGPP_CUDA_OK(cudaMemsetAsync(ep_shared, 0, static_cast<size_t>(tokens) * Hs * sizeof(uint16_t), stream));
+  }
+  ergo_moe_ep_combine_routed(routes, d_ids_, d_weights_, w.expert_scale, ep_routed, /*out_shared=*/nullptr, d_rnorm_,
+                             tokens, H, K, e_begin, e_end, eps_, stream, d_slot_row_, local_row0, local_rows, positions);
+}
+
+void ErgoMoeLayer::enqueue_ep_finish(const ErgoMoeResident& w, const uint16_t* ep_buf, int tokens, uint16_t* out,
+                                     cudaStream_t stream, const int64_t* positions) {
+  if (tokens <= 0) return;
+  const uint16_t* ep_routed = ep_buf;
+  const uint16_t* ep_shared = ep_buf + static_cast<size_t>(tokens) * static_cast<size_t>(hidden_);
+  ergo_moe_ep_finish(ep_routed, ep_shared, w.shared_scale, out, d_rnorm_, tokens, hidden_, eps_, stream, positions);
 }
 
 }  // namespace dgpp

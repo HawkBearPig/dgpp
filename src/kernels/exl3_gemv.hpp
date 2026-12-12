@@ -167,6 +167,10 @@ void launch_exl3_moe_grouped_bf16(const uint16_t* xh, size_t xh_stride, const Mo
                                   size_t out_stride, int n, int k, cudaStream_t stream,
                                   const int32_t* out_rows = nullptr, int block_rows = kExl3MoeGroupRows,
                                   bool relu2 = false);
+// Materialize dynamic shared-memory attributes for all grouped bf16 kernels
+// (64- and 128-row forms) up front so lazy kernel init never runs alongside
+// a spinning collective kernel.
+void exl3_preload_grouped_bf16_kernels();
 void launch_exl3_moe_grouped_f32(const uint16_t* xh, size_t xh_stride, const MoeSegment* segs, int n_segs,
                                  int max_rows, const MoeExpertView* views, int which, int bits, float* out,
                                  size_t out_stride, int n, int k, cudaStream_t stream);

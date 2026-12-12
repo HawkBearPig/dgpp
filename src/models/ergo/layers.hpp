@@ -189,6 +189,20 @@ class ErgoMoeLayer {
   // each at its own row of routes and out.
   void enqueue_combine(const ErgoMoeResident& w, const uint16_t* routes, int tokens, uint16_t* out,
                        cudaStream_t stream, const int32_t* listed = nullptr, const int64_t* positions = nullptr, int first = 0);
+
+  // Expert-parallel form: compute only locally-owned routed experts (whole
+  // intermediate) and the TP-sliced shared expert, apply local per-expert
+  // RMSNorm + weighted accumulate into ep_buf[0 .. tokens), and place the
+  // shared partial in ep_buf[tokens .. 2 * tokens). `routes` is scratch of
+  // at least max(tokens * top_k, min(tokens, kGroupTokens) * (top_k + 1))
+  // rows of `hidden` bf16s. CUDA-graph capturable for tokens <= kGroupTokens.
+  void enqueue_ep_partials(const ErgoMoeResident& w, const MoeExpertView* views, const uint16_t* x, int tokens,
+                           uint16_t* routes, uint16_t* ep_buf, cudaStream_t stream,
+                           const int64_t* positions = nullptr);
+  // Post-fold finish for EP: normalize folded shared rows with shared_scale
+  // and add to folded routed rows into out[tokens, hidden].
+  void enqueue_ep_finish(const ErgoMoeResident& w, const uint16_t* ep_buf, int tokens, uint16_t* out,
+                         cudaStream_t stream, const int64_t* positions = nullptr);
   const int32_t* ids() const { return d_ids_; }
   const float* weights() const { return d_weights_; }
   int routes_per_token() const { return router_.top_k + 1; }
@@ -253,6 +267,9 @@ class ErgoMoeLayer {
   // The grouped form's state (allocated when max_tokens exceeds a group).
   void enqueue_routes_grouped(const ErgoMoeResident& w, const MoeExpertView* views, const uint16_t* x, int tokens,
                               uint16_t* routes, cudaStream_t stream, const int64_t* positions = nullptr);
+  void enqueue_ep_partials_grouped(const ErgoMoeResident& w, const MoeExpertView* views, const uint16_t* x, int tokens,
+                                   uint16_t* routes, uint16_t* ep_buf, cudaStream_t stream,
+                                   const int64_t* positions = nullptr);
   bool grouped_ = false;           // the layout the last enqueue_routes left in `routes`
   int32_t* d_rows_ = nullptr;      // [M * (top_k + 1)]: gathered row -> token
   int32_t* d_slot_row_ = nullptr;  // [M * top_k]: slot -> gathered row

@@ -41,6 +41,11 @@ std::string& resident_image_dir_storage() {
   return dir;
 }
 
+bool& expert_parallel_storage() {
+  static bool on = false;
+  return on;
+}
+
 // The head's vocabulary rows of a rank: whole 128-blocks (the output
 // rotation), the remainder blocks on the lowest ranks.
 std::pair<int, int> lm_head_slice(const ErgoConfig& cfg, int rank, int world) {
@@ -258,6 +263,9 @@ struct ErgoLoaderFamily::Builder : WeightBuilder<ErgoExpectedTensor> {
     const int64_t O = geo.local_out, O0 = geo.out_begin;
     m.down_by_rows = geo.down_by_rows;
     m.local_out = O;
+    m.expert_parallel = geo.expert_parallel;
+    m.expert_begin = geo.expert_begin;
+    m.expert_count = geo.expert_count;
     m.shared_up = exl3_load_rows(*this, p + "shared_up_proj", S0, S);
     m.shared_down = geo.down_by_rows ? exl3_load_rows(*this, p + "shared_down_proj", O0, O)
                                      : exl3_load_cols(*this, p + "shared_down_proj", S0, S);
@@ -266,12 +274,20 @@ struct ErgoLoaderFamily::Builder : WeightBuilder<ErgoExpectedTensor> {
     m.shared_bits = cfg.dense_bits(layer);
     const int E = cfg.num_experts;
     m.experts.assign(static_cast<size_t>(E) * 2, Exl3Matrix{});
-    for (int e = 0; e < E; ++e) {
-      const std::string id = "." + std::to_string(e);
-      m.experts[static_cast<size_t>(e) * 2] = exl3_load_rows(*this, p + "up_proj" + id, I0, I);
-      m.experts[static_cast<size_t>(e) * 2 + 1] =
-          geo.down_by_rows ? exl3_load_rows(*this, p + "down_proj" + id, O0, O)
-                           : exl3_load_cols(*this, p + "down_proj" + id, I0, I);
+    if (geo.expert_parallel) {
+      for (int e = geo.expert_begin; e < geo.expert_begin + geo.expert_count; ++e) {
+        const std::string id = "." + std::to_string(e);
+        m.experts[static_cast<size_t>(e) * 2] = exl3_load(*this, p + "up_proj" + id);
+        m.experts[static_cast<size_t>(e) * 2 + 1] = exl3_load(*this, p + "down_proj" + id);
+      }
+    } else {
+      for (int e = 0; e < E; ++e) {
+        const std::string id = "." + std::to_string(e);
+        m.experts[static_cast<size_t>(e) * 2] = exl3_load_rows(*this, p + "up_proj" + id, I0, I);
+        m.experts[static_cast<size_t>(e) * 2 + 1] =
+            geo.down_by_rows ? exl3_load_rows(*this, p + "down_proj" + id, O0, O)
+                             : exl3_load_cols(*this, p + "down_proj" + id, I0, I);
+      }
     }
   }
 
@@ -296,6 +312,9 @@ struct ErgoLoaderFamily::Builder : WeightBuilder<ErgoExpectedTensor> {
 };
 
 // ---------------------------------------------------------------------------
+
+void ErgoLoaderFamily::set_expert_parallel(bool on) { expert_parallel_storage() = on; }
+bool ErgoLoaderFamily::expert_parallel() { return expert_parallel_storage(); }
 
 ErgoExchangeLayout ErgoExchangeLayout::from_config(const ErgoConfig& cfg, int world) {
   static_assert(kExl3Block == 128, "the layout's accessors count 128-blocks");
@@ -333,7 +352,8 @@ ErgoExchangeLayout ErgoExchangeLayout::from_config(const ErgoConfig& cfg, int wo
 
 ErgoLocalGeometry ErgoLocalGeometry::from_config(const ErgoConfig& cfg, int rank, int world, ErgoHeadSharding head) {
   if (world < 1 || rank < 0 || rank >= world) throw std::invalid_argument("ergo loader: rank/world out of range");
-  if (world > 1) ergo_tp_validate_geometry(cfg, rank, world);
+  const bool ep = world > 1 && ErgoLoaderFamily::expert_parallel();
+  if (world > 1) ergo_tp_validate_geometry(cfg, rank, world, ep);
   ErgoLocalGeometry g;
   g.world = world;
   g.rank = rank;
@@ -345,12 +365,25 @@ ErgoLocalGeometry ErgoLocalGeometry::from_config(const ErgoConfig& cfg, int rank
   g.kv_head_begin = rank * kv_base + std::min(rank, kv_rem);
   g.local_heads = g.local_kv_heads * per_kv;
   g.head_begin = g.kv_head_begin * per_kv;
-  inter_block_split(cfg.moe_intermediate_size, world, rank, g.inter_begin, g.local_inter);
+  g.expert_parallel = ep;
+  if (ep) {
+    const int base = cfg.num_experts / world;
+    const int rem = cfg.num_experts % world;
+    g.expert_begin = rank * base + std::min(rank, rem);
+    g.expert_count = base + (rank < rem ? 1 : 0);
+    g.local_inter = cfg.moe_intermediate_size;
+  } else {
+    g.expert_begin = 0;
+    g.expert_count = cfg.num_experts;
+    inter_block_split(cfg.moe_intermediate_size, world, rank, g.inter_begin, g.local_inter);
+  }
   inter_block_split(cfg.shared_intermediate_size, world, rank, g.shared_inter_begin,
                     g.local_shared_inter);
   inter_block_split(cfg.first_dense_intermediate_size, world, rank, g.dense_inter_begin,
                     g.local_dense_inter);
   g.down_by_rows = ErgoPlacement::down_by_rows() && world > 1;
+  if (ep && g.down_by_rows)
+    throw std::invalid_argument("ergo loader: expert_parallel and ergo_activation_gather cannot both be enabled");
   g.local_out = cfg.hidden_size;
   g.out_begin = 0;
   if (g.down_by_rows) {

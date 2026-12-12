@@ -295,7 +295,8 @@ DGPP_HD inline int moe_run_groups_max(int slots) { return slots / (kMoeRunTileRo
 // expert-run form (kernels/exl3_gemv.hpp).
 void launch_moe_slot_order(const int32_t* ids, int32_t* order, int slots,
                            int top_k, int n_experts, cudaStream_t stream,
-                           bool shared_early = false, int32_t* runs = nullptr, const int64_t* positions = nullptr);
+                           bool shared_early = false, int32_t* runs = nullptr, const int64_t* positions = nullptr,
+                           int expert_begin = 0, int expert_end = -1);
 void launch_moe_slot_gate_up_swiglu(
     const uint16_t* x, size_t x_stride, const int32_t* ids,
     const int32_t* order, const MoeExpertView* views, int n_routed,

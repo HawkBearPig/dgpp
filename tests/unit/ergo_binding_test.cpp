@@ -88,6 +88,11 @@ DGPP_TEST(ergo_binding_validator_reports_by_name) {
 
 DGPP_TEST(ergo_tp_geometry_at_the_deployment_worlds) {
   const dgpp::ErgoConfig cfg = pack_config();
+  for (const int world : {1, 2, 4, 8})
+    for (int r = 0; r < world; ++r) {
+      dgpp::ergo_tp_validate_geometry(cfg, r, world, false);
+      dgpp::ergo_tp_validate_geometry(cfg, r, world, true);
+    }
   // Every world up to the key/value heads: the heads and the 128-blocks go
   // out unevenly where the world does not divide them (3, 5, 6 and 7).
   for (const int world : {1, 2, 3, 4, 5, 6, 7, 8})
@@ -100,6 +105,17 @@ DGPP_TEST(ergo_tp_geometry_at_the_deployment_worlds) {
       refused = true;
     }
     require(refused, "world " + std::to_string(world) + " is refused");
+  }
+  {
+    dgpp::ErgoConfig uneven = cfg;
+    uneven.num_experts = 9;
+    bool refused = false;
+    try {
+      dgpp::ergo_tp_validate_geometry(uneven, 0, 4, /*expert_parallel=*/true);
+    } catch (const std::invalid_argument&) {
+      refused = true;
+    }
+    require(refused, "EP refuses num_experts not divisible by world");
   }
 }
 

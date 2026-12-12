@@ -222,6 +222,11 @@ ErgoModel::ErgoModel(const ErgoConfig& cfg, const std::string& checkpoint_dir, i
         m->d = dev_alloc<int32_t>(W * M);
         m->h = pinned_alloc<int32_t>(W * M);
       }
+    } else if (geo.expert_parallel) {
+      const size_t route_rows = std::max(M * static_cast<size_t>(cfg_.num_experts_per_tok),
+                                         std::min<size_t>(M, ErgoMoeLayer::kGroupTokens) * R);
+      routes_ = dev_alloc<uint16_t>(route_rows * H);
+      ep_buf_ = dev_alloc<uint16_t>(2 * M * H);
     } else {
       routes_ = dev_alloc<uint16_t>(M * R * H);
     }
@@ -238,7 +243,7 @@ ErgoModel::ErgoModel(const ErgoConfig& cfg, const std::string& checkpoint_dir, i
     l2_bytes_ = static_cast<size_t>(prop.l2CacheSize);
   }
   if (world_ > 1 && terms_ == nullptr) terms_ = dev_alloc<uint16_t>(M * 3 * H);
-  if (world_ > 1 && cfg_.num_moe_layers() > 0) {
+  if (world_ > 1 && cfg_.num_moe_layers() > 0 && !geo.expert_parallel) {
     d_owned_ = dev_alloc<int32_t>(M);
     DGPP_CUDA_OK(cudaHostAlloc(reinterpret_cast<void**>(&h_owned_), M * sizeof(int32_t), cudaHostAllocDefault));
   }
@@ -339,6 +344,7 @@ ErgoModel::~ErgoModel() {
   cudaFree(x_);
   cudaFree(y_);
   cudaFree(routes_);
+  cudaFree(ep_buf_);
   if (out_wire_ != act_wire_) cudaFree(out_wire_);
   if (terms_ != act_wire_) cudaFree(terms_);
   cudaFree(act_wire_);
@@ -456,6 +462,9 @@ ErgoModel::MemoryPlan ErgoModel::plan_memory(const ErgoConfig& cfg, int max_toke
              2 * W * M * 4;
       core_pin += 2 * W * M * 4;
       terms_own = !wire.terms_share;
+    } else if (moe_layers > 0 && geo.expert_parallel) {
+      const size_t route_rows = std::max(M * K, std::min<size_t>(M, ErgoMoeLayer::kGroupTokens) * R);
+      dev += route_rows * H * 2 + 2 * M * H * 2;
     } else if (moe_layers > 0) {
       dev += M * R * H * 2;
     }
@@ -945,6 +954,14 @@ void ErgoModel::enqueue_layer(const ErgoLayerResident& r, int T, const WalkRows&
     branch = ffn_out;
   } else if (moe_->exchanges_activations()) {
     enqueue_moe_exchange(r, T, rows);
+    branch = y_;
+  } else if (r.moe_w.expert_parallel) {
+    uint16_t* ep_buf = stage(ep_buf_, 2 * T, H, rows.capture);
+    const int64_t* positions = rows.decode || (rows.run && rows.run->decode_spans) ? rows.pos : nullptr;
+    moe_->enqueue_ep_partials(r.moe_w, views_of(r, rows.capture), x_, T, routes_, ep_buf, stream_, positions);
+    if (rows.decode) prefetch_attention_side(r.layer + 1);
+    fold(ep_buf, 2 * T, H, rows.capture);  // [y_routed | shared_partial]
+    moe_->enqueue_ep_finish(r.moe_w, ep_buf, T, y_, stream_, positions);
     branch = y_;
   } else {
     const int R = moe_->routes_per_token();

@@ -109,14 +109,17 @@ struct ErgoMoeResident {
   const float* shared_scale = nullptr;   // F32 [hidden]: the shared expert's
   Exl3Matrix shared_up;                  // [S / W, hidden]
   Exl3Matrix shared_down;                // [hidden, S / W]
-  std::vector<Exl3Matrix> experts;       // [experts * 2]: up [I / W, hidden], down [hidden, I / W]
-  int64_t local_inter = 0;               // I / W
+  std::vector<Exl3Matrix> experts;       // [experts * 2]: up [local_inter, hidden], down [hidden, local_inter]
+  int64_t local_inter = 0;               // I / W in TP mode, I (whole) in EP mode
   int64_t local_shared_inter = 0;        // S / W
   // ErgoPlacement::down_by_rows at world > 1: the down matrices are
   // [hidden / W, I] and [hidden / W, S], the rank's output rows.
   bool down_by_rows = false;
   int64_t local_out = 0;                 // the down matrices' output rows here: hidden, or hidden / W
   int up_bits = 0, down_bits = 0, shared_bits = 0;
+  bool expert_parallel = false;          // whole routed experts owned per rank
+  int expert_begin = 0;                  // first routed expert owned by this rank
+  int expert_count = 0;                  // routed experts owned by this rank
 };
 
 struct ErgoLayerResident {
@@ -191,6 +194,8 @@ struct ErgoLocalGeometry {
       false;  // the experts' down projections by output rows (ErgoPlacement, world > 1)
   int64_t local_out = 0,
           out_begin = 0;  // their output rows here: all of hidden_size, or this rank's share
+  bool expert_parallel = false;    // routed experts sharded by expert ID (whole intermediate)
+  int expert_begin = 0, expert_count = 0;
   int lm_vocab_begin = 0, lm_vocab_count = 0;
   int embed_vocab_begin = 0, embed_vocab_count = 0;
   static ErgoLocalGeometry from_config(const ErgoConfig& cfg, int rank, int world, ErgoHeadSharding head);
@@ -206,8 +211,12 @@ struct ErgoLoaderFamily {
   using PresentMap = std::unordered_map<std::string, ErgoTensorDesc>;
   struct Builder;  // models/ergo/loader.cpp
   static const char* who() { return "ergo loader"; }
-  // The resident layout's version: the down projections' slicing is part of it.
-  static uint64_t loader_format() { return ErgoPlacement::down_by_rows() ? 2 : 1; }
+  static void set_expert_parallel(bool on);
+  static bool expert_parallel();
+  // The resident layout's version: 1 = TP, 2 = TP activation exchange, 3 = whole-expert EP.
+  static uint64_t loader_format() {
+    return expert_parallel() ? 3 : (ErgoPlacement::down_by_rows() ? 2 : 1);
+  }
   static int max_layer(const Config& c) { return c.num_hidden_layers; }
   static int main_layers(const Config& c) { return c.num_hidden_layers; }
   static std::vector<Expected> layer_table(const Config& c, int layer) { return ergo_expected_layer_tensors(c, layer); }

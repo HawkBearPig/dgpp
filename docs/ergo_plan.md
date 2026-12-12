@@ -895,3 +895,29 @@ Open levers, largest first:
   slot launch and sets that launch's length on the 2-bit layers.
 * The shared expert's down projection is the one known-ahead matrix no
   window reaches.
+
+### Whole-expert parallelism
+
+Set `engine.expert_parallel` to `true` to distribute whole routed experts
+across two or four ranks. In `ergo_forward_check` use `--expert-parallel`.
+Leave `engine.ergo_activation_gather` off. The two placements require
+different down-projection layouts.
+
+At four ranks, each owns 64 contiguous experts with all 4,096 intermediate
+values. The attention layers, dense MLP, shared expert, embeddings, output
+head and DSpark draft keep their tensor-parallel slices. Each rank
+normalizes, scales and combines its local routed results before the fold.
+The fold carries two rows per token, the routed sum and the shared
+expert's partial result. Ordinary TP carries nine. The embedding fold
+sets the latency slot size at three rows per token. Routed work per rank
+depends on which experts the router selects.
+
+The grouped prefill kernels use 64- and 128-row tiles. Eight-bit weights
+use 64-row tiles to fit the device's shared memory. The loader sets the
+kernels' shared-memory attributes before starting the collectives.
+
+The resident layouts use separate format numbers (1 for ordinary TP,
+2 for activation exchange and 3 for EP). The automatic persistent NVMe
+binding also distinguishes all three because the reductions can round
+differently. An existing activation-exchange deployment gets a fresh
+automatic binding on the first boot with this change.

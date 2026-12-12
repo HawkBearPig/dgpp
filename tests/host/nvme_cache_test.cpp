@@ -11,6 +11,7 @@
 #include "sched/disk_cache.hpp"
 #include "sched/nvme_index.hpp"
 #include "serve/cluster_config.hpp"
+#include "serve/fabric_serve.hpp"
 #include "serve/nvme_cache_check.hpp"
 
 namespace {
@@ -176,6 +177,71 @@ DGPP_TEST(nvme_cache_reuse_config_requires_explicit_valid_selection) {
     catch (const std::runtime_error& e) { refused = std::string(e.what()).find("reuse_binding") != std::string::npos; }
     require(refused, "invalid selection refused: " + fields);
   }
+}
+
+DGPP_TEST(nvme_cache_expert_parallel_changes_automatic_binding) {
+  dgpp::serve::WorldSettings tp;
+  tp.version = "0.3.6";
+  tp.model = "HawkBearPig/Ergo-EXL3-3.23bpw";
+  tp.checkpoint = "/ckpt/ergo";
+  tp.world = 4;
+  tp.fabric_port = 29970;
+  tp.max_concurrency = 4;
+  tp.kv_capacity = 262144;
+  tp.kv_dtype = "fp8";
+  tp.default_max_tokens = 256;
+  tp.queue_limit = 8;
+  tp.sampling_candidates = 128;
+  tp.prefix_cache_gib = 1.5;
+  tp.admission = "full";
+  tp.admission_window = 256;
+  tp.bulk_inflight = 4;
+  tp.rendezvous_timeout_ms = 120000;
+  tp.nvme_cache = true;
+  tp.nvme_cache_capacity_gib = 64.0;
+  tp.nvme_cache_persist = true;
+  tp.expert_parallel = false;
+
+  dgpp::serve::WorldSettings ep = tp;
+  ep.expert_parallel = true;
+
+  const std::string tp_canon = dgpp::serve::canonical_world_config(tp, 29971);
+  const std::string ep_canon = dgpp::serve::canonical_world_config(ep, 29971);
+  require(tp_canon.find(" ep=1") == std::string::npos,
+          "TP canonical config omits ep=1 to preserve existing bindings");
+  require(ep_canon == tp_canon + " ep=1",
+          "EP appends ep=1 to the canonical effective config");
+
+  const std::string tp_digest = dgpp::serve::config_digest(tp_canon);
+  const std::string ep_digest = dgpp::serve::config_digest(ep_canon);
+  require(tp_digest != ep_digest, "flipping TP to EP changes the config digest");
+
+  const std::string tp_binding = dgpp::serve::nvme_cache_binding(
+      tp.version, tp_digest, tp.checkpoint, 4096, 8192, 64.0, 256, 4);
+  const std::string ep_binding = dgpp::serve::nvme_cache_binding(
+      ep.version, ep_digest, ep.checkpoint, 4096, 8192, 64.0, 256, 4);
+  require(tp_binding != ep_binding,
+          "flipping TP to EP changes the automatic NVMe binding at identical geometry");
+
+  auto exchange = tp;
+  exchange.ergo_activation_gather = true;
+  const auto digest = [](const dgpp::serve::WorldSettings& settings) {
+    return dgpp::serve::config_digest(dgpp::serve::canonical_world_config(settings, 29971));
+  };
+  const auto exchange_digest = digest(exchange);
+  require(exchange_digest != tp_digest && exchange_digest != ep_digest, "each placement has a distinct binding");
+  exchange.exl3_moe = {4, 3, 80};
+  require(digest(exchange) != exchange_digest, "the tuned kernel policy survives the canonical config refactor");
+  const auto peer = dgpp::serve::decode_journal_line(dgpp::serve::encode_journal_settings(exchange));
+  require(peer.settings && digest(peer.world_settings) == digest(exchange), "peer recovers tuned exchange identity");
+
+  // Peer ranks decoding the journal settings record recover the identical EP binding.
+  const auto decoded = dgpp::serve::decode_journal_line(dgpp::serve::encode_journal_settings(ep));
+  require(decoded.settings && decoded.world_settings.expert_parallel,
+          "journal settings round-trip preserves expert_parallel");
+  const std::string peer_digest =
+      dgpp::serve::config_digest(dgpp::serve::canonical_world_config(decoded.world_settings, 29971));
+  require(peer_digest == ep_digest, "peer rank derives identical EP config digest");
 }
 
 int main() { return dgpp::test::run_all(); }

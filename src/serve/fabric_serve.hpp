@@ -233,6 +233,7 @@ struct WorldSettings {
   int prefill_idle_budget_tokens = 0;
   int prefill_chunk_tokens = 0;  // engine.prefill_chunk_tokens; 0: the family's own
   bool decode_attention_runs = true;  // engine.decode_attention_runs
+  bool expert_parallel = false;  // engine.expert_parallel
   int decode_gap_target_ms = 0;  // absent legacy fields retain fixed budgeting
   int first_token_target_ms = 0;
   sched::PrefillLatencyTuning prefill_latency;
@@ -264,6 +265,9 @@ struct WorldSettings {
   bool operator==(const WorldSettings&) const = default;
 };
 std::string encode_journal_settings(const WorldSettings& s);
+// Canonical effective configuration string used for cross-rank digest checks
+// and automatic NVMe prefix-cache binding (config_digest(canonical_world_config(...))).
+std::string canonical_world_config(const WorldSettings& s, uint16_t journal_port);
 
 struct JournalRecord {
   bool stop = false;

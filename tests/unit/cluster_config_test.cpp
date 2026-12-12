@@ -1134,3 +1134,12 @@ DGPP_TEST(cluster_config_runtime_adapters_preserve_native_serving_settings) {
             "verification flag is strictly boolean");
   }
 }
+
+DGPP_TEST(cluster_config_expertParallelFlagAndMutualExclusion) {
+  const auto ep = dgpp::serve::parse_cluster_config(
+      R"({"model":"m","nodes":["h","w"],"engine":{"expert_parallel":true}})", "t");
+  require(ep.engine.expert_parallel, "expert_parallel flag parses");
+  require(refusal(R"({"model":"m","nodes":["h","w"],"engine":{"expert_parallel":true,"ergo_activation_gather":true}})")
+              .find("engine.expert_parallel") != std::string::npos,
+          "expert_parallel and ergo_activation_gather are mutually exclusive");
+}
