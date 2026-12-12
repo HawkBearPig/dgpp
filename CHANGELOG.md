@@ -13,7 +13,8 @@ project procedures and design guidance live in `docs/`.
   Sparks with a 3.79 bpw pack a 27,510-token prompt reads at 715 tokens/s
   against 607 and a 109,817-token one at 660 against 566; four requests at
   once decode at 62.8 tokens/s in total against 58.5, and a request alone
-  takes about 3 % longer a pass.
+  takes about 3 % longer a pass. The six-node template turns the exchange
+  on.
 - **Ergo runs on a world that does not divide its heads or widths.** Worlds
   were 1, 2 and 4; any world up to the eight key/value heads now loads.
   Key/value heads go out whole with the remainder on the lowest ranks, the
