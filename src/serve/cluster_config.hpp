@@ -23,6 +23,7 @@
 #include <string>
 #include <vector>
 
+#include "kernels/exl3_moe_policy.hpp"
 #include "kernels/rope_scaling.hpp"
 #include "serve/http_limits.hpp"
 #include "sched/prefill_latency.hpp"
@@ -275,6 +276,7 @@ struct ClusterConfig {
     // grid of warps as they prove; "send" = payload + doorbell SEND pairs
     // claimed through door cells by one block, hash-gated, acked, credited.
     std::string collective_transport = "write";
+    Exl3MoePolicy exl3_moe;  // expert stage caps and wide tile threshold
     std::string profiling = "off";
     bool ergo_token_owned_decode = false;
     // Ergo at world > 1: a rank holds every expert's down projection by its

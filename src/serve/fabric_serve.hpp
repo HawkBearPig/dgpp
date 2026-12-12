@@ -48,6 +48,7 @@
 #include <utility>
 #include <vector>
 
+#include "kernels/exl3_moe_policy.hpp"
 #include "kernels/rope_scaling.hpp"
 #include "sched/scheduler.hpp"
 #include "net/tcp.hpp"
@@ -177,6 +178,7 @@ struct WorldSettings {
   bool decode_pdl = true;                    // the decode graph's kernel edges programmatic          // the DeepSeek-V4.1 prefill's boundary folds under the other row block's compute
   std::string prefill_window = "flash";      // the DeepSeek-V4.1 prefill's window attention: flash | scalar
   std::string decode_window = "flash";       // the DeepSeek-V4.1 decode's window attention: flash | scalar
+  Exl3MoePolicy exl3_moe;
   std::string profiling = "off";
   std::string collective_transport = "write"; // the latency collectives' transport: write | flag | send
   bool ergo_token_owned_decode = false;

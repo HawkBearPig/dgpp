@@ -1241,6 +1241,7 @@ struct ErgoFamily final : ServeFamily {
   dgpp::ErgoConfig cfg;
   std::string ckpt;
   std::unique_ptr<dgpp::ErgoModel> model;
+  dgpp::Exl3MoePolicy exl3_moe;
   dgpp::LatentFormat kv_format;  // the full layers' K/V rows: bf16 or the fp8 row form
   ErgoFamily(const std::string& checkpoint, dgpp::LatentFormat fmt)
       : cfg(dgpp::ErgoConfig::from_checkpoint_dir(checkpoint)), ckpt(checkpoint), kv_format(fmt) {
@@ -1324,6 +1325,7 @@ struct ErgoFamily final : ServeFamily {
         cfg, ckpt, forward_rows, pool_tokens,
         fabric ? dgpp::ErgoResidency::Resident : dgpp::ErgoResidency::Streaming, reducer, fabric ? rank : 0,
         fabric ? world_ : 1, slots, /*mtp=*/false, decode_rows, /*serving_logits=*/true, draft, kv_format, draft_fp8);
+    if (exl3_moe != dgpp::Exl3MoePolicy{}) model->set_exl3_policy(exl3_moe);
   }
   void destroy_model() override { model.reset(); }
   size_t model_snapshot_bytes() const override { return model ? model->session_snapshot_bytes() : 0; }
@@ -2337,6 +2339,7 @@ int main(int argc, char** argv) {
   bool decode_pdl = true;              // the decode graph's kernel edges programmatic (engine/graph_pdl.hpp)
   std::string prefill_window = "flash";  // the DeepSeek-V4.1 prefill's window attention: flash | scalar
   std::string decode_window = "flash";   // the DeepSeek-V4.1 decode's window attention: flash | scalar
+  dgpp::Exl3MoePolicy exl3_moe;
   std::string profiling = "off", l2_prefetch_ffn_rate;
   std::string collective_transport = "write";  // the latency collectives' transport: write | flag | send
   bool ergo_token_owned_decode = false;
@@ -2519,6 +2522,7 @@ int main(int argc, char** argv) {
     decode_pdl = e.decode_pdl;
     prefill_window = e.prefill_window;
     decode_window = e.decode_window;
+    exl3_moe = e.exl3_moe;
     profiling = e.profiling;
     l2_prefetch_ffn_rate = e.l2_prefetch_ffn_rate;
     collective_transport = e.collective_transport;
@@ -3066,6 +3070,10 @@ int main(int argc, char** argv) {
            (nvme_cache_reuse_binding.empty() ? std::string()
                                              : " nvme_reuse=" + nvme_cache_reuse_binding) +
            (runtime_adapter_id.empty() ? "" : " runtime_adapter=" + runtime_adapter_id) +
+           (exl3_moe == dgpp::Exl3MoePolicy{} ? std::string()
+               : std::format(" exl3_moe={}/{}/{}", exl3_moe.up_stages, exl3_moe.down_stages, exl3_moe.wide_min_rows)) +
+           (profiling == "off" ? std::string() : " profiling=" + profiling) +
+           (l2_prefetch_ffn_rate.empty() ? std::string() : " l2ffn=" + l2_prefetch_ffn_rate) +
            // On by default and absent from the line then, so a world that
            // leaves it alone keeps the identity it had before the key.
            (prefix_tail_snapshots ? "" : " ptail=0") +
@@ -3176,6 +3184,7 @@ int main(int argc, char** argv) {
         ws.decode_pdl = decode_pdl;
         ws.prefill_window = prefill_window;
         ws.decode_window = decode_window;
+        ws.exl3_moe = exl3_moe;
         ws.profiling = profiling;
         ws.l2_prefetch_ffn_rate = l2_prefetch_ffn_rate;
         ws.collective_transport = collective_transport;
@@ -3318,6 +3327,7 @@ int main(int argc, char** argv) {
         decode_pdl = ws.decode_pdl;
         prefill_window = ws.prefill_window;
         decode_window = ws.decode_window;
+        exl3_moe = ws.exl3_moe;
         profiling = ws.profiling;
         l2_prefetch_ffn_rate = ws.l2_prefetch_ffn_rate;
         collective_transport = ws.collective_transport;
@@ -3879,6 +3889,13 @@ int main(int argc, char** argv) {
     // engine.ergo_activation_gather, before the plan and the model: the
     // loader's slices, the resident image's key and the model's buffers
     // follow it.
+    if (exl3_moe != dgpp::Exl3MoePolicy{}) {
+      auto* adapter = dynamic_cast<ErgoFamily*>(family.get());
+      if (!adapter) throw std::invalid_argument("engine.exl3_moe_* requires EXL3 expert kernels");
+      if (!ergo_activation_gather && exl3_moe.wide_min_rows != dgpp::Exl3MoePolicy::kDefaultWideMinRows)
+        throw std::invalid_argument("engine.exl3_moe_wide_min_rows requires activation exchange");
+      adapter->exl3_moe = exl3_moe;
+    }
     if (!l2_prefetch_ffn_rate.empty() && dynamic_cast<const ErgoFamily*>(family.get()) == nullptr)
       throw std::invalid_argument("engine.l2_prefetch_ffn_rate requires Ergo");
     if (ergo_activation_gather) {

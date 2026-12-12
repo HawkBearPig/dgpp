@@ -151,6 +151,19 @@ DGPP_TEST(cluster_config_parses_engine_rope_scaling) {
           "only yarn");
 }
 
+DGPP_TEST(cluster_config_exl3_moe_policy) {
+  const auto defaults = dgpp::serve::parse_cluster_config(engine_json("{}"), "t").engine;
+  require(defaults.exl3_moe == dgpp::Exl3MoePolicy{8, 8, 65}, "preserve expert kernel defaults");
+  const auto cfg = dgpp::serve::parse_cluster_config(
+      engine_json(R"({"ergo_activation_gather":true,"exl3_moe_up_stages":4,"exl3_moe_down_stages":3,"exl3_moe_wide_min_rows":0})"),
+      "t");
+  require(cfg.engine.exl3_moe == dgpp::Exl3MoePolicy{4, 3, 0}, "independent caps and narrow tiles");
+  for (const std::string bad : {R"({"exl3_moe_up_stages":5})", R"({"exl3_moe_down_stages":2})",
+                                R"({"exl3_moe_wide_min_rows":32})",
+                                R"({"ergo_activation_gather":true,"exl3_moe_wide_min_rows":129})"})
+    require(!refusal(engine_json(bad)).empty(), "reject invalid or inactive EXL3 expert policies");
+}
+
 DGPP_TEST(cluster_config_opt_in_profiling_and_prefetch_rates) {
   const auto defaults = dgpp::serve::parse_cluster_config(engine_json("{}"), "t").engine;
   require(defaults.profiling == "off" && defaults.l2_prefetch_ffn_rate.empty() &&

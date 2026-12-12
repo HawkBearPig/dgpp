@@ -344,6 +344,13 @@ ClusterConfig parse_cluster_config(const std::string& json, const std::string& w
           e.ergo_token_owned_decode = boolean(x, ek, what);
         } else if (p.key == "ergo_activation_gather") {
           e.ergo_activation_gather = boolean(x, ek, what);
+        } else if (p.key == "exl3_moe_up_stages" || p.key == "exl3_moe_down_stages") {
+          const int cap = static_cast<int>(integer(x, ek, what, 3, 8));
+          if (!Exl3MoePolicy::valid_cap(cap)) fail(what, "'" + ek + "' must be 3, 4 or 8");
+          if (p.key == "exl3_moe_up_stages") e.exl3_moe.up_stages = cap;
+          else e.exl3_moe.down_stages = cap;
+        } else if (p.key == "exl3_moe_wide_min_rows") {
+          e.exl3_moe.wide_min_rows = static_cast<int>(integer(x, ek, what, 0, Exl3MoePolicy::kWideRows));
         } else if (p.key == "profiling") {
           e.profiling = text(x, ek, what);
           if (e.profiling != "off" && e.profiling != "timing" && e.profiling != "detailed")
@@ -624,6 +631,8 @@ ClusterConfig parse_cluster_config(const std::string& json, const std::string& w
     fail(what, "'ports.fabric' and 'ports.journal' must differ");
   if (c.metrics_port != 0 && (c.metrics_port == c.fabric_port || c.metrics_port == c.journal_port))
     fail(what, "'ports.metrics' must differ from 'ports.fabric' and 'ports.journal'");
+  if (c.engine.exl3_moe.wide_min_rows != Exl3MoePolicy::kDefaultWideMinRows && !c.engine.ergo_activation_gather)
+    fail(what, "engine.exl3_moe_wide_min_rows requires activation exchange");
   if (c.engine.profiling == "detailed" && (c.engine.collective_transport != "flag" || c.nodes.size() < 2))
     fail(what, "engine.profiling detailed requires multiple ranks and engine.collective_transport flag");
   if (!c.engine.runtime_adapter_path.empty() && !c.engine.runtime_adapters)

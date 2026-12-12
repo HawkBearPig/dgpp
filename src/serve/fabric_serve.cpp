@@ -592,6 +592,11 @@ std::string encode_journal_settings(const WorldSettings& s) {
   append_json_string(&out, s.decode_window);
   out += ",\"ctr\":";
   append_json_string(&out, s.collective_transport);
+  if (s.exl3_moe != Exl3MoePolicy{}) {
+    out += ",\"exl3_moe_up_stages\":" + std::to_string(s.exl3_moe.up_stages);
+    out += ",\"exl3_moe_down_stages\":" + std::to_string(s.exl3_moe.down_stages);
+    out += ",\"exl3_moe_wide_min_rows\":" + std::to_string(s.exl3_moe.wide_min_rows);
+  }
   if (s.profiling != "off") {
     out += ",\"profiling\":";
     append_json_string(&out, s.profiling);
@@ -975,6 +980,14 @@ JournalRecord decode_journal_line(std::string_view line) {
     // the form every such binary runs.
     if (const dgpp::minijson::Value* ctr = v.find("ctr")) s.collective_transport = std::string(ctr->as_string());
     else s.collective_transport = "send";
+    if (v.find("exl3_moe_up_stages") || v.find("exl3_moe_down_stages") || v.find("exl3_moe_wide_min_rows")) {
+      s.exl3_moe.up_stages = optional_policy_integer(v, "exl3_moe_up_stages", 3, 8);
+      s.exl3_moe.down_stages = optional_policy_integer(v, "exl3_moe_down_stages", 3, 8);
+      s.exl3_moe.wide_min_rows = optional_policy_integer(v, "exl3_moe_wide_min_rows", 0, Exl3MoePolicy::kWideRows);
+      if (!v.find("exl3_moe_wide_min_rows") || !Exl3MoePolicy::valid_cap(s.exl3_moe.up_stages) ||
+          !Exl3MoePolicy::valid_cap(s.exl3_moe.down_stages))
+        throw std::runtime_error("journal: invalid EXL3 expert policy");
+    }
     if (const auto* p = v.find("profiling")) s.profiling = std::string(p->as_string());
     if (const auto* r = v.find("l2_prefetch_ffn_rate")) s.l2_prefetch_ffn_rate = std::string(r->as_string());
     s.ergo_token_owned_decode = v.find("ergo_token_owned_decode") && flag("ergo_token_owned_decode");
@@ -1081,6 +1094,7 @@ JournalRecord decode_journal_line(std::string_view line) {
         (s.prefill_dense != "auto" && s.prefill_dense != "tile" && s.prefill_dense != "streaming") ||
         (s.prefill_window != "flash" && s.prefill_window != "scalar") ||
         (s.decode_window != "flash" && s.decode_window != "scalar") ||
+        (!s.ergo_activation_gather && s.exl3_moe.wide_min_rows != Exl3MoePolicy::kDefaultWideMinRows) ||
         (s.profiling != "off" && s.profiling != "timing" && s.profiling != "detailed") ||
         (s.profiling == "detailed" && s.collective_transport != "flag") ||
         (!s.l2_prefetch_ffn_rate.empty() && s.l2_prefetch_ffn_rate != "off" &&

@@ -251,8 +251,18 @@ thresholds being compared. This sweep holds the slot kernels fixed.
 
 The launcher produces `exl3-slots.json` or `exl3-groups.json`. Pass
 `--mode exl3-slots` or `--mode exl3-groups` to `scripts/spark_tune.py`
-to rescore the logs. These two policy selectors are offline controls.
-Production retains its compiled defaults.
+to rescore the logs. To validate a finalist in a separate serving world, use the following
+optional deployment settings. The head validates the values and distributes
+them before allocating the model and capturing any graphs.
+
+| Setting | Default | Allowed values |
+|---|---:|---|
+| `engine.exl3_moe_up_stages` | 8 | 3, 4, 8 |
+| `engine.exl3_moe_down_stages` | 8 | 3, 4, 8 |
+| `engine.exl3_moe_wide_min_rows` | 65 | 0 through 128. A nondefault threshold requires activation exchange. |
+
+The stage caps select a compiled specialization on the host. The ordinary
+deployment keeps its previous specialization and journal format.
 
 ## Discovery without a preferred policy
 
