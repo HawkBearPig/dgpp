@@ -13,6 +13,9 @@ project procedures and design guidance live in `docs/`.
   their slices and their resident images. The bus carries up to five peers
   and `bus_check` accepts a world of six. Checked on six Sparks with the
   3.25 bpw pack and a 3.79 bpw pack.
+  `deploy/cluster_ergo_exl3-3.79bpw_w6.example.json` serves the 3.79 bpw
+  pack (`Jerrith2/Ergo-EXL3-3.79bpw`) on six Sparks with a 1,048,576-token
+  K/V pool, the whole context.
 - **A tool call no longer pays for another tool's constrained argument.**
   A `pattern`, a `format`, a `multipleOf` or a container-valued `enum`
   anywhere in a request's schemas sent every position of every tool call

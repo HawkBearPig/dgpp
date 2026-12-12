@@ -585,6 +585,7 @@ class PortabilityTest(unittest.TestCase):
             "thinkingmachines/Inkling-2-Mini": "inkling-2-mini_nvfp4-mxfp8",
             "HawkBearPig/Ergo-EXL3-3.25bpw": "ergo_exl3-3.25bpw",
             "HawkBearPig/Ergo-EXL3-3.08bpw": "ergo_exl3-3.08bpw",
+            "Jerrith2/Ergo-EXL3-3.79bpw": "ergo_exl3-3.79bpw",
         }
         # Families whose checkpoint ships no draft layer: their templates run
         # plain (the spec keys are refused by name at boot, not merely off) —
@@ -593,8 +594,9 @@ class PortabilityTest(unittest.TestCase):
         draftless_models = {"nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-NVFP4",
                             "HawkBearPig/flint-FP8-NVFP4",
                             "HawkBearPig/Ergo-EXL3-3.25bpw",
-                            "HawkBearPig/Ergo-EXL3-3.08bpw"}
-        values = {**site_env.DEFAULTS, "DGPP_NODES": "head peer1 peer2 peer3", "DGPP_SSH_USER": "ops"}
+                            "HawkBearPig/Ergo-EXL3-3.08bpw",
+                            "Jerrith2/Ergo-EXL3-3.79bpw"}
+        values = {**site_env.DEFAULTS, "DGPP_NODES": "head peer1 peer2 peer3 peer4 peer5", "DGPP_SSH_USER": "ops"}
         templates = list((ROOT / "deploy").glob("*.example.json"))
         self.assertTrue(templates)
         index = (ROOT / "deploy/README.md").read_text()
