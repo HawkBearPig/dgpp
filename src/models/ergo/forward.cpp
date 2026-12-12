@@ -227,7 +227,9 @@ ErgoModel::ErgoModel(const ErgoConfig& cfg, const std::string& checkpoint_dir, i
     }
   }
   // The boundary windows' budget (engine.l2_prefetch_boundary_window_mib).
-  prefetch_window_bytes_ = l2_prefetch_settings().boundary_window_bytes;
+  const auto& windows = l2_prefetch_settings();
+  set_prefetch_windows(prefetch_.boundary_rate(), windows.ffn_rate.value_or(prefetch_.boundary_rate()),
+                       prefetch_.layer_rate(), windows.boundary_window_bytes);
   {
     int device = 0;
     cudaDeviceProp prop{};
@@ -265,12 +267,7 @@ ErgoModel::ErgoModel(const ErgoConfig& cfg, const std::string& checkpoint_dir, i
     host.hidden = H;
     host.num_target_layers = cfg_.num_hidden_layers;
     host.target_vocab = cfg_.vocab_size;
-    // The rows the draft's walk runs over: this rank's slice of the target's
-    // head, or of the head a draft pack brings (equal shares in row order).
-    const int draft_rows = draft->own_head() ? draft->local_head_rows(tp_world) : lm_vocab_count_;
-    const int draft_row0 = draft->own_head() ? tp_rank * draft_rows : lm_vocab_begin_;
-    if (draft->own_head() && (draft->draft_vocab_size % tp_world != 0 || draft_rows % kExl3Block != 0))
-      throw std::invalid_argument("ErgoModel: the draft pack's head rows do not split across the world in 128-row blocks");
+    const auto [draft_row0, draft_rows] = draft->head_slice(tp_rank, tp_world);
     host.vocab_count = draft_rows;
     host.vocab_begin = draft_row0;
     host.rank = tp_rank;
@@ -481,7 +478,7 @@ ErgoModel::MemoryPlan ErgoModel::plan_memory(const ErgoConfig& cfg, int max_toke
     std::vector<std::pair<std::string, size_t>> entries;
     DFlash2Drafter::plan_entries(
         *draft, tp_world, decode_rows, max_tokens, max_requests,
-        draft->own_head() ? int64_t{draft->local_head_rows(tp_world)} : static_cast<int64_t>(V),
+        draft->head_slice(tp_rank, tp_world).second,
         false, &entries, ergo_dspark_weights_bytes(*draft, tp_world, draft_fp8, tp_rank));
     for (const auto& [name, bytes] : entries) plan.add(name, bytes);
     plan.add("draft product workspace", kDraftWorkspaceBytes);
@@ -714,6 +711,11 @@ void ErgoModel::enqueue_moe_exchange(const ErgoLayerResident& r, int T, const Wa
 // ---------------------------------------------------------------------------
 void ErgoModel::set_layer_windows(bool on) { layer_windows_ = on; }
 
+void ErgoModel::set_exl3_policy(Exl3MoePolicy policy) {
+  if (!moe_) throw std::invalid_argument("EXL3 expert tuning requires MoE layers");
+  moe_->set_exl3_policy(policy);
+}
+
 // The windows inside the attention layer. Beside the fused projection: the
 // output projection. Beside the output projection: what prefetch_ffn_side
 // names, which then has that projection's time and the fold's.
@@ -733,15 +735,15 @@ void ErgoModel::fill_layer_windows(const ErgoLayerResident& r, ErgoAttnWindows& 
   const size_t slack = size_t{1} << 20;
   const size_t room = l2_bytes_ > qkv_bytes + slack ? l2_bytes_ - qkv_bytes - slack : 0;
   const size_t first = std::min(o.tiles_bytes(), room) & ~size_t{4095};
-  w.beside_qkv.rate = prefetch_.layer_rate();
+  w.beside_qkv.rate = layer_rate_;
   w.beside_qkv.add(o.tiles, first);
   w.beside_qkv.budget = first;
-  w.beside_attention.rate = prefetch_.layer_rate();
+  w.beside_attention.rate = layer_rate_;
   w.beside_attention.add(o.tiles + first, o.tiles_bytes() - first);
   w.beside_attention.add(o.suh, o.suh_bytes());
   w.beside_attention.add(o.svh, o.svh_bytes());
   w.beside_attention.budget = o.tiles_bytes() - first + o.suh_bytes() + o.svh_bytes();
-  w.beside_output.rate = prefetch_.boundary_rate();
+  w.beside_output.rate = ffn_rate_;
   if (r.moe) {
     const size_t router_bytes = static_cast<size_t>(cfg_.num_experts) * H * 2;
     const size_t bias_bytes = static_cast<size_t>(cfg_.num_experts) * 4;
@@ -776,12 +778,12 @@ void ErgoModel::prefetch_ffn_side(const ErgoLayerResident& r) {
     const size_t router_bytes = static_cast<size_t>(cfg_.num_experts) * H * 2;
     const size_t want = router_bytes + m.shared_up.tiles_bytes() + m.shared_up.suh_bytes() + m.shared_up.svh_bytes() +
                         static_cast<size_t>(cfg_.num_experts) * 4;
-    prefetch_.open_window(stream_, std::min(prefetch_window_bytes_, want), prefetch_.boundary_rate());
+    prefetch_.open_window(stream_, std::min(prefetch_window_bytes_, want), ffn_rate_);
     prefetch_.add(m.router, router_bytes);
     prefetch_.add(m.router_bias, static_cast<size_t>(cfg_.num_experts) * 4);
     prefetch_matrix(m.shared_up);
   } else {
-    prefetch_.open_window(stream_, prefetch_window_bytes_, prefetch_.boundary_rate());
+    prefetch_.open_window(stream_, prefetch_window_bytes_, ffn_rate_);
     prefetch_matrix(r.dense.up);
   }
 }
@@ -793,7 +795,7 @@ void ErgoModel::prefetch_attention_side(int layer) {
   if (!prefetch_.enabled()) return;
   const size_t H = static_cast<size_t>(cfg_.hidden_size);
   if (layer >= cfg_.num_hidden_layers) {
-    prefetch_.open_window(stream_, prefetch_window_bytes_, prefetch_.boundary_rate());
+    prefetch_.open_window(stream_, prefetch_window_bytes_, attention_rate_);
     prefetch_.add(globals_.final_norm, H * 4);
     prefetch_matrix(globals_.lm_head);
     return;
@@ -804,7 +806,7 @@ void ErgoModel::prefetch_attention_side(int layer) {
   // the output projection has a window beside that projection.
   const size_t through_qkv = 8 * H * 4 + r.attn.qkv.tiles_bytes() + r.attn.qkv.suh_bytes() + r.attn.qkv.svh_bytes();
   prefetch_.open_window(stream_, layer_windows_ ? std::min(prefetch_window_bytes_, through_qkv) : prefetch_window_bytes_,
-                        prefetch_.boundary_rate());
+                        attention_rate_);
   prefetch_.add(r.attention_norm, H * 4);
   prefetch_.add(r.post_attention_norm, H * 4);
   prefetch_.add(r.ffn_norm, H * 4);

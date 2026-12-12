@@ -1241,6 +1241,7 @@ struct ErgoFamily final : ServeFamily {
   dgpp::ErgoConfig cfg;
   std::string ckpt;
   std::unique_ptr<dgpp::ErgoModel> model;
+  dgpp::Exl3MoePolicy exl3_moe;
   dgpp::LatentFormat kv_format;  // the full layers' K/V rows: bf16 or the fp8 row form
   ErgoFamily(const std::string& checkpoint, dgpp::LatentFormat fmt)
       : cfg(dgpp::ErgoConfig::from_checkpoint_dir(checkpoint)), ckpt(checkpoint), kv_format(fmt) {
@@ -1324,9 +1325,14 @@ struct ErgoFamily final : ServeFamily {
         cfg, ckpt, forward_rows, pool_tokens,
         fabric ? dgpp::ErgoResidency::Resident : dgpp::ErgoResidency::Streaming, reducer, fabric ? rank : 0,
         fabric ? world_ : 1, slots, /*mtp=*/false, decode_rows, /*serving_logits=*/true, draft, kv_format, draft_fp8);
+    if (exl3_moe != dgpp::Exl3MoePolicy{}) model->set_exl3_policy(exl3_moe);
   }
   void destroy_model() override { model.reset(); }
-  size_t model_snapshot_bytes() const override { return model ? model->session_snapshot_bytes() : 0; }
+  size_t model_snapshot_bytes() const override {
+    // Keep prefix slot counts identical even on the ranks with fewer heads.
+    if (!model) return 0;
+    return std::max(model->session_snapshot_bytes(), snapshot_bytes(model->tp_world(), false));
+  }
   std::unique_ptr<ServeGraphEngine> make_graph_engine(dgpp::net::CollectiveBus* bus, int rank,
                                                       int world_, uint16_t* pick_scratch,
                                                       int batch_min_live, uint16_t* prefix_scratch,
@@ -2209,8 +2215,8 @@ int main(int argc, char** argv) {
       "    [--no-dflash-verify-graph]  the multi-slot verify as an eager batch (engine.dflash_verify_graph)\n"
       "    [--no-prefill-group]  one cold prompt per prefill walk (engine.prefill_group false)\n"
       "    [--no-l2-prefetch] [--l2-prefetch-form load|lines|touch] [--l2-prefetch-window-mib N]\n"
-      "    [--l2-prefetch-boundary-window-mib N] [--l2-prefetch-boundary-rate off|light|full]\n"
-      "    [--l2-prefetch-layer-rate off|light|full] [--no-l2-prefetch-merge]  the L2 weight prefetcher (engine.l2_prefetch*)\n"
+      "    [--l2-prefetch-boundary-window-mib N] [--l2-prefetch-boundary-rate off|light|medium|full]\n"
+      "    [--l2-prefetch-layer-rate off|light|medium|full] [--no-l2-prefetch-merge]  the L2 weight prefetcher (engine.l2_prefetch*)\n"
       "    [--no-dflash-draft-batch]  one block forward per slot (engine.dflash_draft_batch)\n"
       "    [--dflash-depth N]  verify only the first N drafts per step, 0 = the block (engine.dflash_depth)\n"
       "    [--mtp-schedule]  the confidence-scheduled verify depth (DeepSeek-V4.1's\n"
@@ -2337,6 +2343,8 @@ int main(int argc, char** argv) {
   bool decode_pdl = true;              // the decode graph's kernel edges programmatic (engine/graph_pdl.hpp)
   std::string prefill_window = "flash";  // the DeepSeek-V4.1 prefill's window attention: flash | scalar
   std::string decode_window = "flash";   // the DeepSeek-V4.1 decode's window attention: flash | scalar
+  dgpp::Exl3MoePolicy exl3_moe;
+  std::string profiling = "off", l2_prefetch_ffn_rate;
   std::string collective_transport = "write";  // the latency collectives' transport: write | flag | send
   bool ergo_token_owned_decode = false;
   bool ergo_activation_gather = false;  // engine.ergo_activation_gather
@@ -2518,6 +2526,9 @@ int main(int argc, char** argv) {
     decode_pdl = e.decode_pdl;
     prefill_window = e.prefill_window;
     decode_window = e.decode_window;
+    exl3_moe = e.exl3_moe;
+    profiling = e.profiling;
+    l2_prefetch_ffn_rate = e.l2_prefetch_ffn_rate;
     collective_transport = e.collective_transport;
     ergo_token_owned_decode = e.ergo_token_owned_decode;
     ergo_activation_gather = e.ergo_activation_gather;
@@ -3063,6 +3074,10 @@ int main(int argc, char** argv) {
            (nvme_cache_reuse_binding.empty() ? std::string()
                                              : " nvme_reuse=" + nvme_cache_reuse_binding) +
            (runtime_adapter_id.empty() ? "" : " runtime_adapter=" + runtime_adapter_id) +
+           (exl3_moe == dgpp::Exl3MoePolicy{} ? std::string()
+               : std::format(" exl3_moe={}/{}/{}", exl3_moe.up_stages, exl3_moe.down_stages, exl3_moe.wide_min_rows)) +
+           (profiling == "off" ? std::string() : " profiling=" + profiling) +
+           (l2_prefetch_ffn_rate.empty() ? std::string() : " l2ffn=" + l2_prefetch_ffn_rate) +
            // On by default and absent from the line then, so a world that
            // leaves it alone keeps the identity it had before the key.
            (prefix_tail_snapshots ? "" : " ptail=0") +
@@ -3173,6 +3188,9 @@ int main(int argc, char** argv) {
         ws.decode_pdl = decode_pdl;
         ws.prefill_window = prefill_window;
         ws.decode_window = decode_window;
+        ws.exl3_moe = exl3_moe;
+        ws.profiling = profiling;
+        ws.l2_prefetch_ffn_rate = l2_prefetch_ffn_rate;
         ws.collective_transport = collective_transport;
         ws.ergo_token_owned_decode = ergo_token_owned_decode;
         ws.ergo_activation_gather = ergo_activation_gather;
@@ -3313,6 +3331,9 @@ int main(int argc, char** argv) {
         decode_pdl = ws.decode_pdl;
         prefill_window = ws.prefill_window;
         decode_window = ws.decode_window;
+        exl3_moe = ws.exl3_moe;
+        profiling = ws.profiling;
+        l2_prefetch_ffn_rate = ws.l2_prefetch_ffn_rate;
         collective_transport = ws.collective_transport;
         ergo_token_owned_decode = ws.ergo_token_owned_decode;
         ergo_activation_gather = ws.ergo_activation_gather;
@@ -3540,6 +3561,7 @@ int main(int argc, char** argv) {
       l2.form = dgpp::l2_prefetch_form(l2_prefetch_form);
       l2.full_form = dgpp::l2_prefetch_full_form(l2_prefetch_full_form);
       l2.boundary_rate = dgpp::l2_prefetch_rate(l2_prefetch_boundary_rate);
+      if (!l2_prefetch_ffn_rate.empty()) l2.ffn_rate = dgpp::l2_prefetch_rate(l2_prefetch_ffn_rate);
       l2.layer_rate = dgpp::l2_prefetch_rate(l2_prefetch_layer_rate);
       dgpp::l2_prefetch_configure(l2);
     } catch (const std::exception& e) {
@@ -3871,6 +3893,15 @@ int main(int argc, char** argv) {
     // engine.ergo_activation_gather, before the plan and the model: the
     // loader's slices, the resident image's key and the model's buffers
     // follow it.
+    if (exl3_moe != dgpp::Exl3MoePolicy{}) {
+      auto* adapter = dynamic_cast<ErgoFamily*>(family.get());
+      if (!adapter) throw std::invalid_argument("engine.exl3_moe_* requires EXL3 expert kernels");
+      if (!ergo_activation_gather && exl3_moe.wide_min_rows != dgpp::Exl3MoePolicy::kDefaultWideMinRows)
+        throw std::invalid_argument("engine.exl3_moe_wide_min_rows requires activation exchange");
+      adapter->exl3_moe = exl3_moe;
+    }
+    if (!l2_prefetch_ffn_rate.empty() && dynamic_cast<const ErgoFamily*>(family.get()) == nullptr)
+      throw std::invalid_argument("engine.l2_prefetch_ffn_rate requires Ergo");
     if (ergo_activation_gather) {
       if (dynamic_cast<const ErgoFamily*>(family.get()) == nullptr)
         throw std::invalid_argument(std::string("engine.ergo_activation_gather: the ") + family->name() +
@@ -4294,10 +4325,14 @@ int main(int argc, char** argv) {
             ? ergo_family->cfg.num_moe_layers()
             : 0;
     const int extra_graph_nodes = adapter_graph_nodes + route_graph_nodes + exchange_graph_nodes;
-    const size_t extra_graph_bytes =
-        static_cast<size_t>(extra_graph_nodes) * dgpp::net::kBusMaxGraphVariants *
-        (sizeof(dgpp::net::BusAllReduceCtl) +
-         dgpp::net::kBusWriteMaxBlocks * sizeof(dgpp::net::BusWriteBlockRecord));
+    const auto bus_profiling = profiling == "detailed" ? dgpp::net::BusProfiling::kDetailed
+                               : profiling == "timing" ? dgpp::net::BusProfiling::kTiming
+                                                       : dgpp::net::BusProfiling::kOff;
+    const auto bus_transport = collective_transport == "write"  ? dgpp::net::BusLatencyTransport::kWrite
+                               : collective_transport == "flag" ? dgpp::net::BusLatencyTransport::kFlag
+                                                                 : dgpp::net::BusLatencyTransport::kSend;
+    const size_t extra_graph_bytes = static_cast<size_t>(extra_graph_nodes) * dgpp::net::kBusMaxGraphVariants *
+                                     dgpp::net::bus_cell_bytes(bus_transport, bus_profiling);
     const auto install_runtime = [&](dgpp::net::CollectiveBus* bus) {
       if (!runtime_manifest) return;
       adapter_base->check_unchanged(ckpt);
@@ -4380,6 +4415,12 @@ int main(int argc, char** argv) {
       en.require_existing = !nvme_cache_reuse_binding.empty();
       en.allow_buffered = nvme_cache_allow_buffered;
       en.op_timeout_s = static_cast<int>(nvme_cache_op_timeout_s);
+      if (ergo_family) {
+        // Rank zero holds a widest K/V slice. The preflight uses that slice
+        // on every rank, including for the persisted cache binding.
+        en.logical_block_bytes = nvme_plan.page_bytes;
+        en.logical_blob_bytes = snapshot_bytes;
+      }
       eng->disk_enable(en);
       const dgpp::sched::SchedulerEngine::DiskInfo info = eng->disk_info();
       // The pre-flight sized the slab from the family's static estimate of a
@@ -4536,9 +4577,8 @@ int main(int argc, char** argv) {
         bus_options.graph_nodes_per_variant += extra_graph_nodes;
         if (bulk_pace_gbps >= 0) bus_options.bulk_pace_gbps = bulk_pace_gbps;
         if (bulk_inflight >= 0) bus_options.bulk_inflight_per_lane = bulk_inflight;
-        bus_options.latency_transport = collective_transport == "write"  ? dgpp::net::BusLatencyTransport::kWrite
-                                        : collective_transport == "flag" ? dgpp::net::BusLatencyTransport::kFlag
-                                                                         : dgpp::net::BusLatencyTransport::kSend;
+        bus_options.profiling = bus_profiling;
+        bus_options.latency_transport = bus_transport;
         bus_options.pair_bulk_segments = collective_transport == "flag" && std::string_view(family->name()) == "ergo";
         bus_options.token_owned_graphs = route_graph_nodes > 0 || (exchange_graph_nodes > 0 && partitioned_bus);
         bus = std::make_unique<dgpp::net::CollectiveBus>(bus_options);

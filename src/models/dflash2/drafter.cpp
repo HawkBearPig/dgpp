@@ -53,8 +53,11 @@ void validate_host(const DFlash2Config& cfg, const DFlash2Host& h) {
     throw std::invalid_argument("DFlash2: a TP world needs the host's current boundary reducer");
   if (cfg.exl3_pack() && (h.exl3_ws == nullptr || cfg.backbone != DFlash2Config::Backbone::DSparkQwen3))
     throw std::invalid_argument("DFlash2: an EXL3 draft pack needs the DSpark layers and the host's EXL3 workspace");
-  if (cfg.own_head() && h.vocab_count != (h.world > 1 ? cfg.local_head_rows(h.world) : cfg.draft_vocab_size))
-    throw std::invalid_argument("DFlash2: the host's walk rows are not this rank's rows of the draft pack's head");
+  if (cfg.own_head()) {
+    const auto [first, count] = cfg.head_slice(h.rank, h.world);
+    if (h.vocab_begin != first || h.vocab_count != count)
+      throw std::invalid_argument("DFlash2: the host's walk rows are not this rank's rows of the draft pack's head");
+  }
   if (cfg.backbone == DFlash2Config::Backbone::Inkling2) {
     if (!h.store_step_feature || !h.load_step_feature)
       throw std::invalid_argument("DFlash2: the Inkling 2 draft needs the host's per-position feature store");

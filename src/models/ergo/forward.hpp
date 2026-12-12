@@ -145,6 +145,14 @@ class ErgoModel : public SessionModel<ErgoModel> {
   // The window inside the attention layer (the output projection read
   // ahead beside the attention kernels), on by default.
   void set_layer_windows(bool on);
+  // Offline sweeps change policies only between drained captures.
+  void set_exl3_policy(Exl3MoePolicy policy);
+  void set_prefetch_windows(PrefetchRate attention, PrefetchRate ffn, PrefetchRate layer, size_t boundary_bytes) {
+    attention_rate_ = attention;
+    ffn_rate_ = ffn;
+    layer_rate_ = layer;
+    prefetch_window_bytes_ = boundary_bytes;
+  }
 
   // ---- the session core's hooks (engine/session_model.hpp) --------------------
   Outputs run_rows(const RowRun& run);
@@ -280,6 +288,7 @@ class ErgoModel : public SessionModel<ErgoModel> {
   // reading the weights the chain takes next while the fold holds it
   // (bit-identical on or off; engine.l2_prefetch).
   WeightPrefetcher prefetch_;
+  PrefetchRate attention_rate_, ffn_rate_, layer_rate_;
   size_t prefetch_window_bytes_ = 0;
   void prefetch_matrix(const Exl3Matrix& m);
   void prefetch_ffn_side(const ErgoLayerResident& r);

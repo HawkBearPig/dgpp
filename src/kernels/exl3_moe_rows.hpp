@@ -27,6 +27,7 @@
 
 #include <cuda_runtime.h>
 
+#include "kernels/exl3_moe_policy.hpp"
 #include "kernels/moe_launch.hpp"
 
 namespace dgpp {
@@ -35,6 +36,10 @@ namespace dgpp {
 // shared 5 or 6.
 bool exl3_moe_rows_widths_ok(int routed_bits, int shared_bits);
 
+// Pipeline depth for the common 1..16-row expert runs. The core also
+// clamps each bit width to the shared memory budget. Larger runs keep
+// their own geometry. The stage count never changes arithmetic order.
+
 // act [slots, act_stride] bf16 by position. n_max: the widest up width
 // among the views; a run's blocks past its own width return. k: the up
 // matrices' input width (the hidden size). n_shared: the shared expert's up
@@ -42,13 +47,15 @@ bool exl3_moe_rows_widths_ok(int routed_bits, int shared_bits);
 void launch_exl3_moe_slot_up_relu2(const uint16_t* xh_u, size_t xh_stride, const int32_t* ids, const int32_t* order,
                                    const int32_t* runs, const MoeExpertView* views, int n_max, int k, int routed_bits,
                                    int shared_bits, uint16_t* act, int act_stride, int slots, int top_k,
-                                   int shared_view_base, int n_shared, cudaStream_t stream);
+                                   int shared_view_base, int n_shared, cudaStream_t stream,
+                                   int stage_cap = Exl3MoePolicy::kDefaultStageCap);
 
 // out [slots, out_stride] bf16 at the logical slots. n: the down matrices'
 // output width (the hidden size); each matrix's input width is its view's.
 void launch_exl3_moe_slot_down_rows(const uint16_t* xh_d, size_t xh_stride, const int32_t* ids, const int32_t* order,
                                     const int32_t* runs, const MoeExpertView* views, int n, int routed_bits,
                                     int shared_bits, uint16_t* out, int out_stride, int slots, int top_k,
-                                    int shared_view_base, int n_shared, cudaStream_t stream);
+                                    int shared_view_base, int n_shared, cudaStream_t stream,
+                                   int stage_cap = Exl3MoePolicy::kDefaultStageCap);
 
 }  // namespace dgpp

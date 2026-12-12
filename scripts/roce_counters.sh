@@ -7,11 +7,11 @@
 # and prints the deltas, so a run's own retransmits and CNPs are legible
 # against the since-boot totals.
 #
-# Usage: scripts/roce_counters.sh snapshot > before.txt
+# Usage: scripts/roce_counters.sh snapshot [--world N] > before.txt
 #        ... run ...
 #        scripts/roce_counters.sh snapshot > after.txt
 #        scripts/roce_counters.sh diff before.txt after.txt
-# Nodes come from .env, limited to the selected deployment's world_size.
+# Nodes come from .env, limited to the deployment's world_size or --world.
 # Devices with no traffic at all are skipped. A node that cannot be read is
 # named on stderr and the snapshot exits 1, so a missing node is never taken
 # for a node without traffic.
@@ -20,10 +20,10 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 . "$ROOT/scripts/cluster_env.sh" || exit 1
 # The shared SSH login comes from .env (or an exported override).
 SSH_USER=$(dgpp_ssh_user) || exit 1
-NODES=$(dgpp_nodes) || exit 1
 mode=${1:-snapshot}
 case "$mode" in
   snapshot)
+    NODES=$(dgpp_nodes "${@:2}") || exit 1
     unread=0
     for h in $NODES; do
       ssh -o ConnectTimeout=5 -o BatchMode=yes "$SSH_USER@$h" bash -s 2>/dev/null <<'REMOTE' | sed "s/^/$h /"
@@ -58,5 +58,5 @@ REMOTE
   diff)
     python3 "$ROOT/scripts/roce_report.py" "$2" "$3"
     ;;
-  *) echo "usage: $0 snapshot | diff BEFORE AFTER" >&2; exit 2 ;;
+  *) echo "usage: $0 snapshot [--world N] | diff BEFORE AFTER" >&2; exit 2 ;;
 esac

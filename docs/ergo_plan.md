@@ -222,19 +222,21 @@ rank's bytes per token the same for every routing, so no rank waits on the
 busiest one. Every slice is a whole number of 128-value blocks, which the
 trellis form's rotations need.
 
-W need not divide the heads or the widths. Any W from 1 to the eight
-key/value heads is accepted, and W = 1, 2 and 4 keep the equal slices
-above. At any other W a key/value head still goes out whole with its eight
-query heads, and the remainder heads sit on the lowest ranks: 2/2/1/1/1/1
-at W = 6. An intermediate width goes out in whole 128-value blocks with the
-remainder blocks on the highest ranks, so the ranks with an extra head are
-not the ranks with an extra block: the routed experts' 32 blocks go
-5/5/5/5/6/6 at W = 6 and the shared expert's 64 go 10/10/11/11/11/11. The
-vocabulary shards and the folds are as before, since a fold carries whole
-rows whatever a rank's share of them. The DSpark draft is sliced by the
-same rule, and the bus carries up to five peers. `ergo_tp_test`,
-`ergo_engine_test` and `ergo_draft_test` cover uneven worlds on loopback;
-the fabric check is a world of six.
+The release has eight key/value heads. The collective bus supports up to
+six ranks. Worlds of one, two and four keep the equal slices above.
+For other sizes, each key/value head stays with its eight query heads.
+The lowest ranks receive the remainder heads (2/2/1/1/1/1 at W = 6).
+The highest ranks receive the remainder 128-value intermediate blocks.
+At W = 6 the routed experts split 5/5/5/5/6/6 and the shared expert
+splits 10/10/11/11/11/11. The DSpark draft follows the same rules.
+Its optional output head and successor table split together at 128-row
+boundaries, with extra blocks on the lowest ranks.
+
+Each rank stores its own K/V planes and sliding windows. The widest
+slice determines the number of prefix slots and the NVMe page layout,
+so every rank can apply the same eviction and restore decisions.
+`ergo_tp_test`, `ergo_engine_test` and `ergo_draft_test` cover uneven
+worlds on loopback. The six-rank example uses the physical fabric.
 
 A layer costs two collectives. The attention fold carries one row of 8,192
 bf16 values per token. The feed-forward fold carries nine: a rank's

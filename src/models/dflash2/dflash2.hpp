@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <cuda_runtime.h>
@@ -95,8 +96,13 @@ struct DFlash2Config {
   // target's head over the target's vocabulary).
   int draft_vocab_size = 0;
   bool own_head() const { return draft_vocab_size > 0; }
-  // The head rows a rank of `world` serves: equal shares in row order.
-  int local_head_rows(int world) const { return draft_vocab_size / world; }
+  // A draft pack's output rows and successor codebook share one slice.
+  // Keep each 128-row output rotation on one rank.
+  std::pair<int, int> head_slice(int rank, int world) const {
+    int64_t begin = 0, count = 0;
+    exl3_block_split(own_head() ? draft_vocab_size : vocab_size, world, rank, begin, count);
+    return {static_cast<int>(begin), static_cast<int>(count)};
+  }
 
   static DFlash2Config from_json_file(const std::string& path);
   static DFlash2Config parse(const minijson::Value& root);

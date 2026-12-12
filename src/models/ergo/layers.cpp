@@ -284,7 +284,7 @@ ErgoMoeLayer::ErgoMoeLayer(const ErgoConfig& cfg, const ErgoLocalGeometry& geo, 
       shared_full_(cfg.shared_intermediate_size),
       out_loc_(static_cast<int>(geo.local_out)),
       out_begin_(static_cast<int>(geo.out_begin)) {
-  wide_min_ = wide_min_setting_;
+  exl3_.wide_min_rows = wide_min_setting_;
   if (max_tokens_ <= 0) throw std::invalid_argument("ErgoMoeLayer: max_tokens must be positive");
   // The exchange's units put a token's shared piece behind its routed
   // pieces, and the grouped products write both through row maps: the
@@ -347,14 +347,19 @@ ErgoMoeLayer::ErgoMoeLayer(const ErgoConfig& cfg, const ErgoLocalGeometry& geo, 
 
 int ErgoMoeLayer::square_unit_elems() const { return ergo_square_unit_elems(router_.top_k); }
 
+static_assert(Exl3MoePolicy::kWideRows == kExl3MoeWideGroupRows);
 void ErgoMoeLayer::set_wide_min_rows(int rows) {
-  if (rows < 0 || rows > kExl3MoeWideGroupRows)
-    throw std::invalid_argument("ErgoMoeLayer: the wide block's least rows are 0 (never) to " +
-                                std::to_string(kExl3MoeWideGroupRows) + ", got " + std::to_string(rows));
+  Exl3MoePolicy{.wide_min_rows = rows}.validate();
   wide_min_setting_ = rows;
 }
+
+void ErgoMoeLayer::set_exl3_policy(Exl3MoePolicy policy) {
+  policy.validate();
+  exl3_ = policy;
+}
+
 int ErgoMoeLayer::shared_block_rows(int rows) const {
-  return wide_min_ > 0 && rows >= wide_min_ ? kExl3MoeWideGroupRows : kExl3MoeGroupRows;
+  return exl3_.use_wide(rows) ? kExl3MoeWideGroupRows : kExl3MoeGroupRows;
 }
 void ErgoMoeLayer::set_exchange_batch_rows(int rows) {
   if (rows < kExl3MoeWideGroupRows)
@@ -468,12 +473,12 @@ void ErgoMoeLayer::enqueue_routes(const ErgoMoeResident& w, const MoeExpertView*
     launch_exl3_moe_rotate_slots(xg, static_cast<size_t>(H), ids, order, views, slots, K, H, E * 3, I_s, 1, d_xh_up_,
                                  nullptr, static_cast<size_t>(H), stream);
     launch_exl3_moe_slot_up_relu2(d_xh_up_, static_cast<size_t>(H), ids, order, runs, views, inter_max_, H, w.up_bits,
-                                  w.shared_bits, d_act_, inter_max_, slots, K, E * 3, I_s, stream);
+                                  w.shared_bits, d_act_, inter_max_, slots, K, E * 3, I_s, stream, exl3_.up_stages);
     launch_exl3_moe_rotate_slots(d_act_, static_cast<size_t>(inter_max_), ids, order, views, slots, K, inter_max_,
                                  E * 3, I_s, 2, d_xh_down_, nullptr, static_cast<size_t>(inter_max_), stream);
     launch_exl3_moe_slot_down_rows(d_xh_down_, static_cast<size_t>(inter_max_), ids, order, runs, views, H,
                                    w.down_bits, w.shared_bits, routes + static_cast<size_t>(t0) * (K + 1) * H, H,
-                                   slots, K, E * 3, I_s, stream);
+                                   slots, K, E * 3, I_s, stream, exl3_.down_stages);
   }
 }
 
@@ -570,7 +575,7 @@ void ErgoMoeLayer::enqueue_up_pieces(const ErgoMoeResident& w, const MoeExpertVi
                                  d_xh_up_, nullptr, static_cast<size_t>(H), stream);
     launch_exl3_moe_slot_up_relu2(d_xh_up_, static_cast<size_t>(H), d_ids_, step_order_, step_runs_, views,
                                   inter_max_, H, w.up_bits, w.shared_bits, d_act_, inter_max_, slots, K, E * 3, I_s,
-                                  stream);
+                                  stream, exl3_.up_stages);
     ergo_act_pack(d_act_, static_cast<size_t>(inter_max_), step_order_, slots, K, I, I_s,
                   xl_.routed_stride, xl_.shared_off, unit, act_wire, act_units, max_tokens_, tokens,
                   rank_, stream);
@@ -613,7 +618,7 @@ void ErgoMoeLayer::enqueue_up_pieces(const ErgoMoeResident& w, const MoeExpertVi
     for (int r = 0; r < seg.rows;) {
       // A block of the wide form where the segment still holds the rows for it.
       const int left = seg.rows - r;
-      const bool wide = wide_min_ > 0 && left >= wide_min_;
+      const bool wide = exl3_.use_wide(left);
       MoeSegment sub = seg;
       sub.row0 = seg.row0 + r;
       sub.rows = std::min(wide ? kExl3MoeWideGroupRows : kExl3MoeGroupRows, left);
@@ -683,7 +688,7 @@ void ErgoMoeLayer::enqueue_down_cols(const ErgoMoeResident& w, const MoeExpertVi
     launch_exl3_moe_rotate_slots(nullptr, 0, d_ids_, step_order_, views, slots, K, shared_full_, E * 3, shared_full_,
                                  2, d_xh_down_, nullptr, stride, stream, g);
     launch_exl3_moe_slot_down_rows(d_xh_down_, stride, d_ids_, step_order_, step_runs_, views, out_loc_, w.down_bits,
-                                   w.shared_bits, routes, out_loc_, slots, K, E * 3, shared_full_, stream);
+                                   w.shared_bits, routes, out_loc_, slots, K, E * 3, shared_full_, stream, exl3_.down_stages);
   } else {
     // Whole rows a batch at a time, the routed batches at the routed width
     // and the shared pieces at the shared width, each rotated into the
