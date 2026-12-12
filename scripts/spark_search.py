@@ -31,7 +31,9 @@ def exl3_options(cfg, draft_dir):
     # Fail closed on execution choices this adapter cannot represent. The
     # single-sweep API still supports explicit nondefault prefetch controls.
     defaults = dict(mtp=False, dflash_batch_rows=0, mtp_schedule_max_live=0, decode_pdl=True,
+                    dflash_verify_graph=True, dflash_draft_batch=True, dflash_depth=0,
                     dflash_weights="checkpoint", sampling_candidates=128, lookup_tail=0,
+                    exl3_moe_up_stages=8, exl3_moe_down_stages=8, exl3_moe_wide_min_rows=65,
                     l2_prefetch=True, l2_prefetch_form="load", l2_prefetch_merge=True,
                     l2_prefetch_full_form="16x8", l2_prefetch_window_mib=12,
                     l2_prefetch_boundary_rate="light", l2_prefetch_boundary_window_mib=20,
@@ -40,11 +42,19 @@ def exl3_options(cfg, draft_dir):
     unsupported = [k for k, v in defaults.items() if engine.get(k, v) != v]
     if engine.get("graph_batch_min_live", 0) not in (0, min(2, slots)):
         unsupported.append("graph_batch_min_live")
+    # The server uses zero to disable the window. The forward adapter
+    # uses it to select the default window, so it cannot express that case.
+    if engine.get("bulk_inflight") == 0:
+        unsupported.append("bulk_inflight")
     if unsupported:
         raise ValueError("unsupported serving overrides: " + ", ".join(unsupported))
     args = ["--max-concurrency", slots, "--max-tokens", chunk, "--context", engine["kv_capacity"],
             "--prefill-chunk-tokens", chunk, "--kv-dtype", engine["kv_dtype"], "--ergo-activation-gather",
             "--collective-transport", engine.get("collective_transport", "write")]
+    if engine.get("bulk_pace_gbps", -1) >= 0:
+        args.extend(["--bulk-pace-gbps", engine["bulk_pace_gbps"]])
+    if engine.get("bulk_inflight", -1) > 0:
+        args.extend(["--bulk-inflight", engine["bulk_inflight"]])
     if bool(engine.get("dflash_model")) != bool(draft_dir):
         raise ValueError("supply --draft-dir exactly when the deployment uses a block drafter")
     if draft_dir:
@@ -52,6 +62,8 @@ def exl3_options(cfg, draft_dir):
             raise ValueError("use the draft snapshot's absolute path on each rank")
         if not engine.get("mtp_schedule"):
             raise ValueError("this draft adapter requires scheduled verification")
+        if engine.get("mtp_schedule_per_request") and engine.get("mtp_schedule_min_depth", 1):
+            raise ValueError("per-request verification requires minimum depth zero")
         args.extend(["--draft-dir", draft_dir, "--schedule-options", engine.get("mtp_schedule_options", 0),
                      "--schedule-row-ms", engine.get("mtp_schedule_row_ms", 8),
                      "--schedule-base-ms", engine.get("mtp_schedule_base_ms", 28),
@@ -65,7 +77,7 @@ def exl3_options(cfg, draft_dir):
             args.extend(["--schedule-lambda", engine["mtp_schedule_lambda"]])
         draft = engine.get("mtp_draft", "auto")
         args.extend(["--schedule-sampled-scale", engine.get("mtp_schedule_sampled_scale", .93),
-                     "--mtp-schedule", "--mtp-draft", "sampled" if draft == "auto" else draft,
+                     "--mtp-schedule", "--mtp-draft", "greedy" if draft == "auto" else draft,
                      "--mtp-draft-temperature", engine.get("mtp_draft_temperature", 1)])
     args.extend(["--temperature", 0, "--seed", 7])
     if engine.get("lookup_draft"):

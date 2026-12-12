@@ -14,7 +14,7 @@ requested kernels are active for its workload.
 
 ## What the search covers
 
-The first adapter explores seven controls. It holds the model, quantized
+The first resident adapter explores seven controls. It holds the model, quantized
 weights, tensor layout, world, collective path, KV format and draft settings
 fixed. A result is specific to that combination and the prompts used.
 
@@ -89,6 +89,120 @@ binary, options, prompt digests and work. A review launches no ranks.
 Keep the results untracked. Restore the original deployment after the
 reserved work. For published rows use the [serving campaign](../benchmarks.md#workload-and-timing)
 on an as-shipped deployment.
+
+## Checking a serving policy
+
+Speculative scheduling can change the number of verified rows for the
+same answer. Bulk transport and chunk size change the work of a prefill
+pass. Use a separate server per policy to measure these effects.
+
+```sh
+check=(python3 scripts/spark_serving.py
+  --config deploy/cluster_ergo_exl3-3.08bpw_w4.example.json
+  --resident "$OUT" --out "$SERVING_OUT"
+  --bin "$CANDIDATE_BINARY" --reference-bin "$ORIGINAL_BINARY")
+"${check[@]}"
+```
+
+The default command prints the plan. Use `--run` only on a reserved idle
+fabric without a running server or build, with a fresh output directory.
+Restore production after the reserved work. Use `--review` to rescore the
+logs and print the audit as JSON. `--run --resume` reuses completed boots
+with the same plan and executable hashes. Investigate incomplete or
+invalid results before retrying. Archive the failed boot outside the
+run directory before resuming.
+
+Budget for two control boots plus one per distinct alternative during
+screening. Confirmation takes two control boots, up to `--finalists`
+challenger boots and two more boots if using a reference executable.
+For example, 23 alternatives with four finalists and a reference require
+25 short boots and eight longer ones. If chunk sizes reach confirmation,
+add one idle-arrival boot per such finalist and two controls. Time one
+boot of each type, including weight loading, warmup and teardown, before
+estimating a reservation.
+The full serving campaign needs a separate time allowance. Increasing
+the resident grid only adds server boots if it contributes additional
+distinct finalists.
+
+### Which choices to explore
+
+| Lever | Reason to include or hold fixed |
+|---|---|
+| Verify cost and depth | Vary marginal row cost, minimum depth, number of depth choices, adaptive rate, per-request decisions and the best-option rule. Test a combined cost and depth change. Per-request verification needs minimum depth zero. Compare minimum depths zero and one with shared batch verification. Row cost changes the reservation rate even with a fixed base cost. |
+| Prefetch and expert products | Carry the highest-ranked alternative per resident grid and other concurrency winners into serving. Include disabled prefetch, separate launches and different ways of reading the lines. A memory-only test misses the overlap with the NIC. |
+| Bulk transport | Test pacing above and below the two-port setup's derived rate, a larger in-flight window and their combination. The bus clamps the nominal eight stripes to 16 for paired 32-slot segments on four ranks. Test 24 to exercise a different window. Revisit the rates if the topology changes. Keep the latency transport and physical fabric fixed. |
+| Prefill | Test 1,024 and 4,096 rows around 2,048, with the corresponding idle floor. Keep the pool fixed and check each memory plan. A faster cold request can delay an arrival. |
+| Memory and output contract | Preserve the checkpoint, weights, FP8 KV budget, slot count, prefix cache, activation placement and draft pack. Reducing the pool changes the supported context. Changes to arithmetic or placement require separate quality and capacity checks. |
+| Context lookup and sampling | Short greedy prompts give no evidence about matches beyond the draft window or the acceptance of sampled proposals. Hold those controls fixed until testing long-distance repetition and a multi-seed sampled corpus. |
+| Queues | Hold admission policy and arrival pattern fixed. Mixed latency can veto a change. A new scheduler needs an arrival-rate study. |
+
+Reject invalid comparisons for a failed memory plan, incorrect graph,
+nonmatching work, changed greedy answer or broken rank agreement.
+Budget limits have a different meaning. Discovery keeps every valid
+measurement. `discovery.json` distinguishes candidates awaiting retest
+from those with a changed transcript. Untested configurations may still
+be faster. Interactions between a draft schedule and a particular kernel
+can require a joint trial.
+
+### How to interpret the result
+
+Screen on code and chat at C1 and C4 and two cold prefill lengths.
+Within a concurrency the score is the geometric mean of per-class median
+engine decode rates. Minimize the worst percentage loss to the best rate
+at each concurrency. Rank cold prefill separately across lengths. The
+default budget allows four retests. The best decode and prefill
+alternatives go first, followed by concurrency winners, then remaining
+alternatives by decode rank.
+
+Retest on held-out math, JSON and prose at C1, C2 and C4, three cold
+lengths and the three mixed scenarios below. A candidate must win one
+phase across its cells, improve that phase in the screen, guard the
+other phase and preserve mixed service. One mixed trace can veto a change
+if a decoder's maximum gap or a request's time to first token grows by
+more than 10% over the control median. It cannot establish a speedup.
+
+A change to the idle prefill chunk cannot reduce the number of walks
+for a prompt that fits in both chunks. If every actual prompt in a length
+bucket fits both, keep that bucket as a regression check alone. Require
+an improvement on at least one affected length and a win on every affected
+length for a prefill recommendation.
+
+A warm decoder also masks the idle chunk. Give chunk finalists a second
+admission check with fresh controls. Start a 6,144-word document on an
+idle server, then introduce two short requests 250 ms apart. Require the
+first dispatch to overlap the document's native prefill. Compare median
+time to first token over three trials per request against the midpoint of
+the two control medians. Any increase over 10% vetoes that change.
+
+For each target cell, the held-out median has to beat the faster control
+median by more than the largest of 1%, twice the relative median absolute
+deviation and the difference between the controls. At least two of the
+three paired measurements must also beat both controls by this margin.
+For the other phase allow at most 1% lower decode or 3% longer prefill.
+The screen has the same regression limits relative to the midpoint of
+its two controls. These thresholds guide selection. They do not estimate statistical
+confidence. A failed gate calls for further measurements if the change
+is worth pursuing.
+
+The optional reference executable brackets the retest with the original
+server. Compare both unchanged boots with the original separately from
+policy gains. Each boot contributes its median in each cell. With two
+boots the midpoint of the two medians represents that executable. A
+proposed change must pass the 1%, 3% and 10% limits against the original
+executable too. If the unchanged policy misses a limit, withhold the
+recommendation and investigate the individual boot deltas and control
+drift. Keeping the same settings alone cannot establish that a new build
+is safe to deploy.
+
+The server log supplies the build revision. Each boot checks rank process
+identities, executable hashes, zero swap, operation streams and cold work.
+Match the prompts and greedy outputs across boots, including mixed and
+cold requests. NIC counters remain outside the score.
+
+`candidate.json` contains the template with the shortlisted patch, or its
+original settings if no alternative qualifies. `audit.json` records the
+comparisons. Check a proposed deployment with the full uninstrumented
+[serving campaign](../benchmarks.md#workload-and-timing) before publication.
 
 ## Collective profiling
 
@@ -399,6 +513,35 @@ cost of confirmation. Keep the control if the improvement disappears.
 Verify a repeatable candidate with profiling off, held-out prompts, longer
 contexts and the [serving campaign](../benchmarks.md#workload-and-timing).
 Use that campaign for published throughput, cold prefill and quality.
+
+## Checking queued decode
+
+The serving campaign submits C8 as a concurrent burst. On four slots,
+the admission order determines which requests wait for a slot, which
+sequences decode together and how many decode steps finish the workload.
+A change in that order can move a class median.
+
+Use `scripts/spark_queue.py` for a diagnostic comparison when a queued
+result changes. On an idle reserved cluster, pass the same deployment and
+two executables. The default prints a plan. Add `--run` for measurements,
+then `--review` for an offline audit.
+
+```sh
+python3 scripts/spark_queue.py --config deploy/cluster_ergo_exl3-3.08bpw_w4.example.json \
+  --bin "$CANDIDATE_BINARY" --reference-bin "$ORIGINAL_BINARY" \
+  --classes math prose --out "$QUEUE_OUT"
+```
+
+The client takes the C8 prompts used by the campaign, waits for the
+server to see each submission before sending the next, and verifies four
+active and four queued requests. The four rotations put each prompt in
+the leading group twice. Run the original, candidate, candidate and
+original executables in that order. The report compares the mean of
+each pair of engine decode rates within an order and gives the median
+change across orders. Check the transcript match, decode steps, executed
+rows and individual changes before interpreting the result. Even ordered
+admission leaves room for different scheduling decisions. The ordinary
+campaign remains the source of published C8 rates.
 
 ## Concurrency and mixed traffic
 

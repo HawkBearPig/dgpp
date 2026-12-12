@@ -15,7 +15,7 @@ import statistics
 import subprocess
 
 import serve_campaign as campaign
-import site_env
+import spark_search
 import spark_tune
 
 
@@ -30,7 +30,10 @@ BASE = dict(attention="light", ffn="light", layer="light", boundary_mib=20,
             up_stages=8, down_stages=8, wide_min_rows=65)
 SCREEN = dict(classes="code,chat", live="1,4", lengths=[2048, 8192], steps=96, repeat=2, seed=21)
 CHECK = dict(classes="math,json,prose", live="1,2,4", lengths=[512, 2048, 8192], steps=128, repeat=3, seed=79)
-SCENARIOS = ("mixed_short", "mixed_long", "sustained_busy")
+MIXED = {
+    "check": (("mixed_short", "mixed_long", "sustained_busy"), 1, 2048),
+    "arrival": (("sustained_idle",), 3, 6144),
+}
 
 
 def load(path):
@@ -56,6 +59,12 @@ def resident_alternatives(directory, cfg):
         actual, fixed, _ = spark_tune.sweep_metadata(path)
         if actual != mode or fixed[2][0] != cfg["model"] or (identity and fixed != identity):
             raise ValueError("resident sweep is from a different model, binary or set of fixed options")
+        flags = fixed[2]
+        if "--draft-dir" not in flags or flags.index("--draft-dir") + 1 >= len(flags):
+            raise ValueError("resident sweep has no draft snapshot")
+        draft = Path(flags[flags.index("--draft-dir") + 1])
+        if flags[1:] != spark_search.exl3_options(cfg, draft):
+            raise ValueError("resident transport, kernel or draft settings differ from the deployment")
         identity = fixed
         panel = spark_tune.summarize(path, cfg["world_size"], mode=mode)
         if not panel["discovery_rounds"] or panel["max_concurrency"] != cfg["engine"]["max_concurrency"]:
@@ -75,6 +84,8 @@ def alternatives(cfg, resident=None):
             or not e.get("decode_graph") or not e.get("dflash_model") or not e.get("mtp_schedule")
             or e.get("profiling", "off") != "off"):
         raise ValueError("expected the four-slot, four-rank EXL3 graph template with scheduled drafts and profiling off")
+    if e.get("mtp_schedule_per_request") and e.get("mtp_schedule_min_depth", 1):
+        raise ValueError("per-request verification requires minimum depth zero")
     if resident and any(e.get(FIELDS[k], v) != v for k, v in BASE.items()):
         raise ValueError("the resident grids assume the default EXL3 and prefetch controls")
     row = e["mtp_schedule_row_ms"]
@@ -82,18 +93,21 @@ def alternatives(cfg, resident=None):
         # Verify cost, available depths and the way a batch shares them.
         dict(mtp_schedule_row_ms=round(row * .75, 3)),
         dict(mtp_schedule_row_ms=round(row * 1.25, 3)),
-        dict(mtp_schedule_min_depth=1),
+        # Per-request verification requires minimum depth zero. Pair
+        # depth one with the shared-depth control below.
+        dict(mtp_schedule_min_depth=1, mtp_schedule_per_request=False),
         dict(mtp_schedule_options=6),
         dict(mtp_schedule_best_option=False),
         dict(mtp_schedule_per_request=False),
         dict(mtp_schedule_adapt=False),
         dict(mtp_schedule_options=3, mtp_schedule_row_ms=round(row * .75, 3)),
-        # The deployed path derives about 28 Gb/s per queue pair and
-        # keeps eight stripes in flight per lane on the two-port setup.
+        # Paired segments require 2 x 32 slots / 4 ranks = 16 stripes
+        # in flight. Anything smaller (including the nominal 8) rounds
+        # up to that floor. Probe above it, also at reduced pacing.
         dict(bulk_pace_gbps=24),
         dict(bulk_pace_gbps=31),
-        dict(bulk_inflight=4),
-        dict(bulk_pace_gbps=24, bulk_inflight=4),
+        dict(bulk_inflight=24),
+        dict(bulk_pace_gbps=24, bulk_inflight=24),
         dict(prefill_chunk_tokens=1024, prefill_idle_floor_tokens=1024),
         dict(prefill_chunk_tokens=4096, prefill_idle_floor_tokens=4096),
         dict(l2_prefetch_merge=False),
@@ -110,7 +124,17 @@ def alternatives(cfg, resident=None):
     return unique
 
 
+def admission_probes(boot, phase):
+    scenarios, trials, words = MIXED[phase]
+    campaign.run(["python3", "scripts/serve_admission_bench.py", "--url", f"http://{boot.host}:{boot.port}",
+                  "--label", boot.d.name, "--out", boot.d / "mixed.json", "--scenarios", *scenarios,
+                  "--trials", trials, "--prompt-words", words, "--decode-tokens", 384, "--arrival-tokens", 64,
+                  "--arrivals", 2, "--interval", .25], boot.d / "mixed.log", boot.env)
+
+
 def probes(boot, phase):
+    if phase == "arrival":
+        return admission_probes(boot, phase)
     spec = SCREEN if phase == "screen" else CHECK
     out = boot.d
     common = [boot.host, boot.port]
@@ -121,10 +145,7 @@ def probes(boot, phase):
                   "--repeat", spec["repeat"], "--no-think", "--tag", "spark-" + phase, "--seed", spec["seed"],
                   "--json-out", out / "prefill.json"], out / "prefill.log", boot.env)
     if phase == "check":
-        campaign.run(["python3", "scripts/serve_admission_bench.py", "--url", f"http://{boot.host}:{boot.port}",
-                      "--label", out.name, "--out", out / "mixed.json", "--scenarios", *SCENARIOS,
-                      "--trials", "1", "--prompt-words", "2048", "--decode-tokens", "384", "--arrival-tokens", "64",
-                      "--arrivals", "2", "--interval", "0.25"], out / "mixed.log", boot.env)
+        admission_probes(boot, phase)
 
 
 def counter_snapshot(boot, name):
@@ -133,7 +154,7 @@ def counter_snapshot(boot, name):
                             boot.d / name, env, check=False, timeout=60)
 
 
-def measure(directory, cfg, binary, phase):
+def measure(directory, cfg, binary, phase, client=probes):
     boot = campaign.Boot(directory, cfg, campaign.scoped_env(False), str(binary))
     try:
         boot.up()
@@ -147,7 +168,7 @@ def measure(directory, cfg, binary, phase):
                                            cwd=ROOT, text=True).strip()
         (directory / "source.txt").write_text(revision + "\n")
         before = counter_snapshot(boot, "roce-before.txt")
-        probes(boot, phase)
+        client(boot, phase)
         if counter_snapshot(boot, "roce-after.txt") and before:
             campaign.run(["python3", "scripts/roce_report.py", directory / "roce-before.txt", directory / "roce-after.txt"],
                          directory / "roce-delta.txt", boot.env, check=False)
@@ -164,7 +185,44 @@ def positive(value):
     return value
 
 
-def read_boot(directory, cfg, phase):
+def read_mixed(report, model, phase, inputs, outputs):
+    idle = phase == "arrival"
+    scenarios, trials, words = MIXED[phase]
+    args = report["arguments"]
+    if (report["model"] != model or args["prompt_words"] != words or args["arrival_tokens"] != 64
+            or args["arrivals"] != 2 or args["interval"] != .25 or args["decode_tokens"] != 384
+            or [(r["trial"], r["scenario"]) for r in report["runs"]] !=
+            [(i, scenario) for i in range(trials) for scenario in scenarios]):
+        raise ValueError("missing or different admission probes")
+    timings = defaultdict(list)
+    for r in report["runs"]:
+        if not idle and r["after"]["scheduler"]["mixed_steps"] <= r["before"]["scheduler"]["mixed_steps"]:
+            raise ValueError("no concurrent prefill and decode")
+        names = ["long", "arrival-0"] if idle else ["decoder", "long", "arrival-0"]
+        if r["scenario"].startswith("sustained"):
+            names.append("arrival-1")
+        if [req["name"] for req in r["requests"]] != names:
+            raise ValueError("incomplete mixed workload")
+        for req in r["requests"]:
+            if req["usage"]["prompt_tokens_details"]["cached_tokens"]:
+                raise ValueError("mixed probe used cached prompt tokens")
+            name = req["name"]
+            if name == "long":
+                observed = {o["phase"] for o in r["native_prefill_observation"] if o["id"] == req["id"]}
+                if not {"before_arrival", "after_first_dispatch"} <= observed:
+                    raise ValueError("first arrival did not overlap the long prompt")
+            inputs.append(req["body_sha256"])
+            outputs.append((req["output_sha256"], req["usage"]["completion_tokens"]))
+            metric = "update_gap_max_s" if name == "decoder" else "ttft_s"
+            timings[(r["scenario"], name)].append(positive(req[metric]))
+    return {key: statistics.median(v) for key, v in timings.items()}
+
+
+def digest(values):
+    return hashlib.sha256(json.dumps(values).encode()).hexdigest()
+
+
+def read_world(directory, cfg):
     """Reject incomplete work, including a successful client on a bad world."""
     if load(directory / "deployment.json") != cfg or not load(directory / "status.json").get("ok"):
         raise ValueError(f"{directory}: bad deployment or incomplete boot")
@@ -173,18 +231,36 @@ def read_boot(directory, cfg, phase):
     source = (directory / "source.txt").read_text().strip()
     if not re.fullmatch("[a-f0-9]{64}", sha) or not re.fullmatch("[a-f0-9]{40}", source):
         raise ValueError("missing executable or source identity")
+    processes = None
     for label in ("before", "after"):
         nodes = load(directory / f"nodes-{label}.json")
         if (len(nodes) != world or {n["rank"] for n in nodes} != set(range(world))
                 or any(n["sha"] != sha or n["swap_kib"] for n in nodes)):
             raise ValueError(f"{directory}: swap, missing rank or wrong executable")
+        current = {n["rank"]: (n["host"], n["pid"]) for n in nodes}
+        if processes is not None and processes != current:
+            raise ValueError(f"{directory}: rank process changed during measurement")
+        processes = current
     ops = load(directory / "opstreams.json")
-    if not ops["match"] or len(ops["hashes"]) != world or len(set(ops["hashes"].values())) != 1:
+    names = {f"serve_rank{rank}.ops" for rank in range(world)}
+    if (not ops["match"] or set(ops["hashes"]) != names or len(set(ops["hashes"].values())) != 1
+            or hashlib.md5(b"").hexdigest() in ops["hashes"].values()):
         raise ValueError(f"{directory}: rank operation streams disagree")
-    spec = SCREEN if phase == "screen" else CHECK
+    return sha, source
+
+
+def read_boot(directory, cfg, phase):
+    sha, source = read_world(directory, cfg)
     inputs, outputs = [], []
+    if phase == "arrival":
+        mixed = read_mixed(load(directory / "mixed.json"), cfg["model"], phase, inputs, outputs)
+        return dict(sha=sha, source=source, inputs=digest(inputs), outputs=digest(outputs), mixed=mixed)
+    sizes = defaultdict(list)
     rates, times = defaultdict(list), defaultdict(list)
     report = load(directory / "decode.json")
+    if (report["model"] != cfg["model"] or report["max_tokens"] != spec["steps"]
+            or report["temperature"] != 0 or report["thinking"] is not False):
+        raise ValueError("unexpected decode workload")
     expected = [(k, int(c)) for k in spec["classes"].split(",")
                 for c in spec["live"].split(",") for _ in range(spec["repeat"])]
     if [(p["class"], p["concurrency"]) for p in report["phases"]] != expected:
@@ -200,35 +276,24 @@ def read_boot(directory, cfg, phase):
         outputs.extend((r["text"], r["tokens"], r["finish"]) for r in requests)
         rates[(p["class"], c)].append(1000 * tokens / positive(engine["step_ms"]))
     cold = load(directory / "prefill.json")
-    if ([s["requested_tokens"] for s in cold["samples"]] !=
-            [n for n in spec["lengths"] for _ in range(spec["repeat"])]):
+    if (cold["model"] != cfg["model"] or cold["tag"] != "spark-" + phase or cold["seed"] != spec["seed"]
+            or [(s["requested_tokens"], s["repeat"]) for s in cold["samples"]] !=
+            [(n, i) for n in spec["lengths"] for i in range(spec["repeat"])]):
         raise ValueError("missing prefill samples")
     inputs.append((cold["data_sha256"], cold["tag"], cold["seed"]))
     for sample in cold["samples"]:
         if (sample["usage"]["prompt_tokens_details"]["cached_tokens"] != 0 or
                 sample["computed_tokens"] != sample["usage"]["prompt_tokens"]):
             raise ValueError("cold prompt was cached or partially measured")
-        inputs.append(sample["computed_tokens"])
+        inputs.append((sample["prompt_sha256"], positive(sample["computed_tokens"])))
+        outputs.append((sample["text"], sample["finish"]))
         times[sample["requested_tokens"]].append(positive(sample["prefill_ms"]) / 1000)
+        sizes[sample["requested_tokens"]].append(sample["computed_tokens"])
     mixed = {}
     if phase == "check":
-        runs = load(directory / "mixed.json")["runs"]
-        if [r["scenario"] for r in runs] != list(SCENARIOS):
-            raise ValueError("missing mixed probes")
-        for r in runs:
-            if r["after"]["scheduler"]["mixed_steps"] <= r["before"]["scheduler"]["mixed_steps"]:
-                raise ValueError("no concurrent prefill and decode")
-            for req in r["requests"]:
-                if req["usage"]["prompt_tokens_details"]["cached_tokens"]:
-                    raise ValueError("mixed probe used cached prompt tokens")
-                inputs.append(req["body_sha256"])
-                name = req["name"]
-                metric = "update_gap_max_s" if name == "decoder" else "ttft_s"
-                mixed[(r["scenario"], name)] = positive(req[metric])
-    def digest(x):
-        return hashlib.sha256(json.dumps(x).encode()).hexdigest()
+        mixed = read_mixed(load(directory / "mixed.json"), cfg["model"], phase, inputs, outputs)
     return dict(sha=sha, source=source, inputs=digest(inputs), outputs=digest(outputs),
-                rates=dict(rates), times=dict(times), mixed=mixed)
+                rates=dict(rates), times=dict(times), sizes=dict(sizes), mixed=mixed)
 
 
 def aggregate(boot):
@@ -280,9 +345,17 @@ def finalists(ranks, limit):
     return list(dict.fromkeys(r["id"] for r in queue + other))[:limit]
 
 
-def evaluate(boot, before, after, *, same_binary=True):
+def admission_guard(boot, before, after):
+    if not compatible(before, after) or not compatible(before, boot):
+        return dict(passed=False, reason="greedy transcript mismatch")
+    changes = {str(k): 100 * (v / statistics.median((before["mixed"][k], after["mixed"][k])) - 1)
+               for k, v in boot["mixed"].items()}
+    return dict(passed=bool(changes) and max(changes.values()) <= 10., change_pct=changes)
+
+
+def evaluate(boot, before, after, *, single_chunk=0):
     """Only paired, repeatable gains across a phase can justify a change."""
-    if not compatible(before, after) or not compatible(before, boot, same_binary):
+    if not compatible(before, after) or not compatible(before, boot):
         return dict(eligible=False, reason="greedy transcript mismatch")
     gains, guards = {}, {}
     for group, larger, tolerance in (("rates", True, 1.), ("times", False, 3.)):
@@ -301,18 +374,63 @@ def evaluate(boot, before, after, *, same_binary=True):
             paired = [delta(x, best(y, z)) for x, y, z in zip(values, left, right)]
             gain = delta(med(values), best(a, b))
             wins = sum(x > floor for x in paired)
+            # Both chunk sizes process a short prompt in one walk. Keep
+            # those samples as regression guards only, with no gain credit.
+            affected = group != "times" or not single_chunk or max(boot["sizes"][cell]) > single_chunk
             rows.append(dict(cell=str(cell), gain_pct=gain, drift_pct=drift, floor_pct=floor, wins=wins,
+                             affected=affected,
                              passed=len(values) >= 3 and gain > floor and 2 * wins > len(values)))
         gains[group] = rows
         guards[group] = all(r["gain_pct"] >= -tolerance for r in rows)
-    mixed = {str(k): 100 * (v / statistics.median((before["mixed"][k], after["mixed"][k])) - 1)
-             for k, v in boot["mixed"].items()}
     # One mixed probe can veto but cannot provide evidence of speedup.
-    guards["mixed"] = bool(mixed) and max(mixed.values()) <= 10.
+    mixed = admission_guard(boot, before, after)
+    guards["mixed"] = mixed["passed"]
     decode = all(row["passed"] for row in gains["rates"])
-    prefill = all(row["passed"] for row in gains["times"])
+    affected = [row for row in gains["times"] if row["affected"]]
+    prefill = bool(affected) and all(row["passed"] for row in affected)
     return dict(eligible=(decode or prefill) and all(guards.values()), decode=decode, prefill=prefill,
-                guards=guards, gains=gains, mixed_change_pct=mixed)
+                guards=guards, gains=gains, mixed_change_pct=mixed["change_pct"])
+
+
+def release_guard(boots, before, after, *, mixed=True):
+    """Compare serving performance across executables, independently of tuning gains.
+
+    Each boot has equal weight. Keep drift and per-cell changes visible,
+    including losses that cancel out in an average across text classes.
+    """
+    if not compatible(before, after):
+        raise ValueError("original executable produced inconsistent greedy transcripts")
+    if not boots or not all(compatible(before, b, same_binary=False) for b in boots):
+        return dict(passed=False, reason="greedy transcript mismatch")
+    for b in boots[1:]:
+        if not compatible(boots[0], b):
+            raise ValueError("candidate executable produced inconsistent greedy transcripts")
+
+    def median(boot, group, cell):
+        values = boot[group][cell]
+        return values if group == "mixed" else statistics.median(values)
+
+    groups = {}
+    limits = {"rates": 1., "times": 3.}
+    if mixed:
+        limits["mixed"] = 10.
+    for group, limit in limits.items():
+        sign = 1 if group == "rates" else -1
+        cells = []
+        keys = before[group].keys()
+        if not keys or any(b[group].keys() != keys for b in [after, *boots]):
+            raise ValueError("reference workload coverage changed")
+        for key in keys:
+            reference = [median(b, group, key) for b in (before, after)]
+            current = [median(b, group, key) for b in boots]
+            baseline = statistics.median(reference)
+            change = sign * 100 * (statistics.median(current) / baseline - 1)
+            drift = 100 * (max(reference) / min(reference) - 1)
+            cells.append(dict(cell=str(key), gain_pct=change, reference_drift_pct=drift,
+                              boot_gain_pct=[sign * 100 * (v / baseline - 1) for v in current],
+                              passed=change >= -limit))
+        groups[group] = cells
+    return dict(passed=all(row["passed"] for rows in groups.values() for row in rows), cells=groups)
 
 
 def search(args):
@@ -331,13 +449,22 @@ def search(args):
     elif load(out / "plan.json") != plan:
         raise ValueError("deployment, workload or candidate plan changed")
 
+    binaries = {}
+    if args.run:
+        for path in (args.bin, args.reference_bin):
+            if path is not None:
+                binaries[path] = hashlib.sha256(path.read_bytes()).hexdigest()
+
     def visit(phase, name):
         directory = out / (phase + "-" + name)
         config = {**cfg, "engine": cfg["engine"] | patches.get(name, {})}
         binary = args.reference_bin if name.startswith("production") else args.bin
         if args.run and not (args.resume and (directory / "status.json").exists()):
             measure(directory, config, binary.resolve(), phase)
-        return read_boot(directory, config, phase)
+        data = read_boot(directory, config, phase)
+        if args.run and data["sha"] != binaries[binary]:
+            raise ValueError(f"{directory}: result came from a different executable")
+        return data
 
     initial = {name: visit("screen", name) for name in ["start", *patches, "end"]}
     ranks, rejected = screen(initial)
@@ -346,7 +473,8 @@ def search(args):
                      untested=[row["id"] for row in ranks if row["id"] in patches and row["id"] not in chosen])
     if args.run:
         save(out / "discovery.json", discovery)
-    print("Discovery leaders", [r["id"] for r in ranks if r["decode"] == ranks[0]["decode"]], "retest", chosen)
+    if args.run:
+        print("Discovery leaders", [r["id"] for r in ranks if r["decode"] == ranks[0]["decode"]], "retest", chosen)
     if args.reference_bin:
         prior = visit("check", "production-before")
     start = visit("check", "start")
@@ -356,7 +484,9 @@ def search(args):
         raise ValueError("held-out control transcripts changed")
     if (start["sha"], start["source"]) != (initial["start"]["sha"], initial["start"]["source"]):
         raise ValueError("binary or source changed between screen and check")
-    comparisons = {k: evaluate(b, start, end) for k, b in checked.items()}
+    chunk_limits = {k: min(patches[k]["prefill_chunk_tokens"], cfg["engine"]["prefill_chunk_tokens"])
+                    for k in chosen if "prefill_chunk_tokens" in patches[k]}
+    comparisons = {k: evaluate(b, start, end, single_chunk=chunk_limits.get(k, 0)) for k, b in checked.items()}
     # A specialist earns a retest. A change still needs to improve the same
     # phase in discovery and on held-out classes.
     control = aggregate(initial["start"])
@@ -368,27 +498,59 @@ def search(args):
         point = aggregate(initial[key])
         target = 0 if result["decode"] else 1
         sign = 1 if target == 0 else -1
-        if all(sign * (v - statistics.median([control[target][k], closing[target][k]])) > 0
-               for k, v in point[target].items()):
+        targets = [k for k in point[target] if target == 0 or key not in chunk_limits or
+                   max(initial[key]["sizes"][k]) > chunk_limits[key]]
+        result["screen_gain"] = bool(targets) and all(
+            sign * (point[target][k] - statistics.median([control[target][k], closing[target][k]])) > 0 for k in targets)
+        # Code and chat only appear in discovery. A held-out gain cannot
+        # compensate for regressions in those classes or at a cold length.
+        result["screen_guard"] = release_guard([initial[key]], initial["start"], initial["end"], mixed=False)
+        if result["screen_gain"] and result["screen_guard"]["passed"]:
             passed.append(key)
 
     def score(key):
         result = comparisons[key]
         metric = "rates" if result["decode"] else "times"
-        return result["decode"], min(r["gain_pct"] for r in result["gains"][metric])
+        return result["decode"], min(r["gain_pct"] for r in result["gains"][metric] if r["affected"])
 
+    reference = None
+    if args.reference_bin:
+        last = visit("check", "production-after")
+        control_check = release_guard([start, end], prior, last)
+        candidate_checks = {k: release_guard([b], prior, last) for k, b in checked.items()}
+        reference = dict(source=prior["source"], binary_sha256=prior["sha"],
+                         unchanged=control_check, candidates=candidate_checks)
+        passed = [k for k in passed if control_check["passed"] and candidate_checks[k]["passed"]]
+    # Idle prefill uses a different chunk budget. Test a cold arrival
+    # while no request is decoding, even if the busy probe already failed.
+    if chunk_limits:
+        opening = visit("arrival", "start")
+        if (opening["sha"], opening["source"]) != (start["sha"], start["source"]):
+            raise ValueError("binary or source changed for idle arrival checks")
+        trials = {k: visit("arrival", k) for k in chunk_limits}
+        closing = visit("arrival", "end")
+        if not compatible(opening, closing):
+            raise ValueError("idle arrival control transcripts changed")
+        for key, trial in trials.items():
+            entry = admission_guard(trial, opening, closing)
+            comparisons[key]["idle_arrival"] = entry
+            if not entry["passed"] and key in passed:
+                passed.remove(key)
     winner = max(passed, key=score) if passed else None
     result = dict(discovery=discovery, confirmation=comparisons, shortlist=winner,
                   engine_patch=patches.get(winner, {}), source=start["source"], binary_sha256=start["sha"])
-    if args.reference_bin:
-        last = visit("check", "production-after")
-        result["production"] = [evaluate(test, prior, last, same_binary=False) for test in (start, end)]
-    print("Shortlist", winner, result["engine_patch"])
+    if reference:
+        result["production"] = reference
     if args.run:
+        if reference:
+            print("Unchanged policy vs original executable:", "within limits" if control_check["passed"] else "needs review")
+        print("Shortlist", winner, result["engine_patch"])
         save(out / "audit.json", result)
         template = load(args.config)
         template["engine"].update(result["engine_patch"])
         save(out / "candidate.json", template)
+    elif args.review:
+        print(json.dumps(result, indent=2, allow_nan=False))
     return result
 
 

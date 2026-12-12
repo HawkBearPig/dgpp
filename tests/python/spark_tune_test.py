@@ -289,6 +289,19 @@ cat "$FIXTURE/w2_r$2.log" """,
 
 
 class SearchTest(unittest.TestCase):
+    def test_adapter_keeps_transport_and_draft_controls(self):
+        config = Path(__file__).resolve().parents[2] / "deploy/cluster_ergo_exl3-3.08bpw_w4.example.json"
+        cfg = json.loads(config.read_text())
+        cfg["engine"].update(mtp_draft="auto", bulk_pace_gbps=24, bulk_inflight=4)
+        opts = spark_search.exl3_options(cfg, config.parent)
+        for flag, expected in (("--bulk-pace-gbps", "24"), ("--bulk-inflight", "4"), ("--mtp-draft", "greedy")):
+            self.assertEqual(opts[opts.index(flag) + 1], expected)
+        for key, value in (("bulk_inflight", 0), ("exl3_moe_up_stages", 4), ("exl3_moe_down_stages", 3),
+                           ("exl3_moe_wide_min_rows", 80), ("dflash_depth", 2), ("dflash_draft_batch", False),
+                           ("dflash_verify_graph", False)):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
+                spark_search.exl3_options(dict(cfg, engine=cfg["engine"] | {key: value}), config.parent)
+
     def test_template_drives_discovery_confirmation_and_review(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
