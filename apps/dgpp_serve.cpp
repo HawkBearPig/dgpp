@@ -4321,10 +4321,14 @@ int main(int argc, char** argv) {
             ? ergo_family->cfg.num_moe_layers()
             : 0;
     const int extra_graph_nodes = adapter_graph_nodes + route_graph_nodes + exchange_graph_nodes;
-    const size_t extra_graph_bytes =
-        static_cast<size_t>(extra_graph_nodes) * dgpp::net::kBusMaxGraphVariants *
-        (sizeof(dgpp::net::BusAllReduceCtl) +
-         dgpp::net::kBusWriteMaxBlocks * sizeof(dgpp::net::BusWriteBlockRecord));
+    const auto bus_profiling = profiling == "detailed" ? dgpp::net::BusProfiling::kDetailed
+                               : profiling == "timing" ? dgpp::net::BusProfiling::kTiming
+                                                       : dgpp::net::BusProfiling::kOff;
+    const auto bus_transport = collective_transport == "write"  ? dgpp::net::BusLatencyTransport::kWrite
+                               : collective_transport == "flag" ? dgpp::net::BusLatencyTransport::kFlag
+                                                                 : dgpp::net::BusLatencyTransport::kSend;
+    const size_t extra_graph_bytes = static_cast<size_t>(extra_graph_nodes) * dgpp::net::kBusMaxGraphVariants *
+                                     dgpp::net::bus_cell_bytes(bus_transport, bus_profiling);
     const auto install_runtime = [&](dgpp::net::CollectiveBus* bus) {
       if (!runtime_manifest) return;
       adapter_base->check_unchanged(ckpt);
@@ -4563,12 +4567,8 @@ int main(int argc, char** argv) {
         bus_options.graph_nodes_per_variant += extra_graph_nodes;
         if (bulk_pace_gbps >= 0) bus_options.bulk_pace_gbps = bulk_pace_gbps;
         if (bulk_inflight >= 0) bus_options.bulk_inflight_per_lane = bulk_inflight;
-        bus_options.profiling = profiling == "detailed" ? dgpp::net::BusProfiling::kDetailed
-                                 : profiling == "timing" ? dgpp::net::BusProfiling::kTiming
-                                                        : dgpp::net::BusProfiling::kOff;
-        bus_options.latency_transport = collective_transport == "write"  ? dgpp::net::BusLatencyTransport::kWrite
-                                        : collective_transport == "flag" ? dgpp::net::BusLatencyTransport::kFlag
-                                                                         : dgpp::net::BusLatencyTransport::kSend;
+        bus_options.profiling = bus_profiling;
+        bus_options.latency_transport = bus_transport;
         bus_options.pair_bulk_segments = collective_transport == "flag" && std::string_view(family->name()) == "ergo";
         bus_options.token_owned_graphs = route_graph_nodes > 0 || (exchange_graph_nodes > 0 && partitioned_bus);
         bus = std::make_unique<dgpp::net::CollectiveBus>(bus_options);

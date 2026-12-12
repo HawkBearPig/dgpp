@@ -39,6 +39,20 @@ enum class BusMessageClass { kLatency, kBulk };
 enum class BusLatencyTransport { kSend, kWrite, kFlag };
 enum class BusProfiling { kOff, kTiming, kDetailed };
 
+// One independent slice per graph node and stream slot. Its size is a
+// property of the kernel grid, independent of the number of live requests.
+constexpr size_t bus_records_per_cell(BusLatencyTransport transport, BusProfiling profiling) {
+  if (transport == BusLatencyTransport::kSend) return 0;
+  if (transport == BusLatencyTransport::kWrite) return kBusWriteMaxBlocks;
+  if (profiling == BusProfiling::kDetailed)
+    return bus_flag_observation_record(kBusFlagMaxParts - 1, kBusMaxLanes - 1) + 1;
+  return kBusFlagMaxBlocks;
+}
+
+constexpr size_t bus_cell_bytes(BusLatencyTransport transport, BusProfiling profiling) {
+  return sizeof(BusAllReduceCtl) + bus_records_per_cell(transport, profiling) * sizeof(BusWriteBlockRecord);
+}
+
 // The shortest stripe a caller may choose for a bulk collective. A received
 // payload of 32 bytes or less reaches its buffer through the completion
 // queue (the mlx5 provider's scatter-to-CQE) and a kernel reads it stale.
