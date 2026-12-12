@@ -270,20 +270,34 @@ void ErgoDenseMlp::enqueue(const ErgoDenseResident& w, const uint16_t* x, int to
 // ---- ErgoMoeLayer ---------------------------------------------------------------
 
 ErgoMoeLayer::ErgoMoeLayer(const ErgoConfig& cfg, const ErgoLocalGeometry& geo, int max_tokens)
-    : router_(cfg.router_config(static_cast<int>(geo.local_inter))), hidden_(cfg.hidden_size),
+    : router_(cfg.router_config(static_cast<int>(geo.local_inter))),
+      hidden_(cfg.hidden_size),
       max_tokens_(max_tokens),
-      inter_max_(static_cast<int>(std::max(geo.local_inter, geo.local_shared_inter))), eps_(cfg.rms_norm_eps),
-      gather_(geo.down_by_rows), world_(geo.world), rank_(geo.rank), inter_loc_(static_cast<int>(geo.local_inter)),
-      shared_loc_(static_cast<int>(geo.local_shared_inter)), inter_full_(cfg.moe_intermediate_size),
-      shared_full_(cfg.shared_intermediate_size), out_loc_(static_cast<int>(geo.local_out)) {
+      inter_max_(static_cast<int>(std::max(geo.local_inter, geo.local_shared_inter))),
+      eps_(cfg.rms_norm_eps),
+      gather_(geo.down_by_rows),
+      world_(geo.world),
+      rank_(geo.rank),
+      inter_loc_(static_cast<int>(geo.local_inter)),
+      shared_loc_(static_cast<int>(geo.local_shared_inter)),
+      inter_full_(cfg.moe_intermediate_size),
+      shared_full_(cfg.shared_intermediate_size),
+      out_loc_(static_cast<int>(geo.local_out)),
+      out_begin_(static_cast<int>(geo.out_begin)) {
   exl3_.wide_min_rows = wide_min_setting_;
   if (max_tokens_ <= 0) throw std::invalid_argument("ErgoMoeLayer: max_tokens must be positive");
   // The exchange's units put a token's shared piece behind its routed
-  // pieces, and the grouped products write both through row maps.
-  if (gather_ && (shared_loc_ % inter_loc_ != 0 || (router_.top_k * inter_loc_) % shared_loc_ != 0 ||
-                  inter_full_ % kExl3Block != 0 || shared_full_ % kExl3Block != 0 ||
-                  inter_loc_ * world_ != inter_full_ || shared_loc_ * world_ != shared_full_))
-    throw std::invalid_argument("ErgoMoeLayer: the activation exchange needs the shared slice a multiple of the routed one");
+  // pieces, and the grouped products write both through row maps: the
+  // layout's strides divide the unit at any world.
+  if (gather_) {
+    xl_ = ErgoExchangeLayout::from_config(cfg, world_);
+    if (inter_loc_ > xl_.routed_stride || shared_loc_ > xl_.shared_stride ||
+        out_loc_ > xl_.out_unit || xl_.act_unit % xl_.routed_stride != 0 ||
+        xl_.act_unit % xl_.shared_stride != 0 || xl_.shared_off % xl_.shared_stride != 0 ||
+        out_loc_ != xl_.out_cols(rank_) || out_begin_ != xl_.out_begin(rank_))
+      throw std::invalid_argument(
+          "ErgoMoeLayer: the geometry does not fit the activation exchange's layout");
+  }
   const size_t M = static_cast<size_t>(max_tokens_), K = static_cast<size_t>(router_.top_k);
   const size_t E = static_cast<size_t>(router_.n_experts);
   const size_t S = static_cast<size_t>(group_slots(router_.top_k));
@@ -562,8 +576,9 @@ void ErgoMoeLayer::enqueue_up_pieces(const ErgoMoeResident& w, const MoeExpertVi
     launch_exl3_moe_slot_up_relu2(d_xh_up_, static_cast<size_t>(H), d_ids_, step_order_, step_runs_, views,
                                   inter_max_, H, w.up_bits, w.shared_bits, d_act_, inter_max_, slots, K, E * 3, I_s,
                                   stream, exl3_.up_stages);
-    ergo_act_pack(d_act_, static_cast<size_t>(inter_max_), step_order_, slots, K, I, I_s, act_wire, act_units,
-                  max_tokens_, tokens, rank_, stream);
+    ergo_act_pack(d_act_, static_cast<size_t>(inter_max_), step_order_, slots, K, I, I_s,
+                  xl_.routed_stride, xl_.shared_off, unit, act_wire, act_units, max_tokens_, tokens,
+                  rank_, stream);
     return;
   }
   // The grouped form of enqueue_routes_grouped. The up products write this
@@ -574,8 +589,11 @@ void ErgoMoeLayer::enqueue_up_pieces(const ErgoMoeResident& w, const MoeExpertVi
   const int routed_rows = tokens * K;
   launch_moe_segment(d_ids_, tokens, K, E, d_rows_, d_slot_row_, d_segs_, stream, positions, true);
   ergo_route_out_rows(d_slot_row_, d_out_row_, tokens, K, stream, d_rows_ + routed_rows);
-  ergo_act_out_rows(d_out_row_, d_act_row_, tokens, K, unit / I, unit / I_s, K * I / I_s, act_units, max_tokens_,
-                    rank_, stream);
+  ergo_act_out_rows(d_out_row_, d_act_row_, tokens, K, unit / xl_.routed_stride,
+                    unit / xl_.shared_stride, xl_.shared_off / xl_.shared_stride, act_units,
+                    max_tokens_, rank_, stream);
+  const size_t routed_stride = static_cast<size_t>(xl_.routed_stride),
+               shared_stride = static_cast<size_t>(xl_.shared_stride);
   DGPP_CUDA_OK(cudaMemcpyAsync(h_segs_, d_segs_, static_cast<size_t>(E) * sizeof(MoeSegment), cudaMemcpyDeviceToHost,
                                stream));
   DGPP_CUDA_OK(cudaStreamSynchronize(stream));
@@ -630,10 +648,10 @@ void ErgoMoeLayer::enqueue_up_pieces(const ErgoMoeResident& w, const MoeExpertVi
     const MoeSegment* wide = narrow + b.narrow;
     launch_exl3_moe_rotate_segments(x, Hs, narrow, b.narrow, G, views, 1, H, xh, nullptr, Hs, stream, d_rows_);
     launch_exl3_moe_rotate_segments(x, Hs, wide, b.wide, GW, views, 1, H, xh, nullptr, Hs, stream, d_rows_);
-    launch_exl3_moe_grouped_bf16(xh, Hs, narrow, b.narrow, G, views, 1, w.up_bits, act_wire, static_cast<size_t>(I), I,
-                                 H, stream, d_act_row_, G, /*relu2=*/true);
-    launch_exl3_moe_grouped_bf16(xh, Hs, wide, b.wide, GW, views, 1, w.up_bits, act_wire, static_cast<size_t>(I), I, H,
-                                 stream, d_act_row_, GW, /*relu2=*/true);
+    launch_exl3_moe_grouped_bf16(xh, Hs, narrow, b.narrow, G, views, 1, w.up_bits, act_wire,
+                                 routed_stride, I, H, stream, d_act_row_, G, /*relu2=*/true);
+    launch_exl3_moe_grouped_bf16(xh, Hs, wide, b.wide, GW, views, 1, w.up_bits, act_wire,
+                                 routed_stride, I, H, stream, d_act_row_, GW, /*relu2=*/true);
   }
   for (int j = 0; j < n_shared_sub_; ++j) {
     const MoeSegment piece = h_sub_[n_sub_ + j];
@@ -641,8 +659,8 @@ void ErgoMoeLayer::enqueue_up_pieces(const ErgoMoeResident& w, const MoeExpertVi
     const MoeSegment* seg = d_sub_ + n_sub_ + j;
     launch_exl3_moe_rotate_segments(x, Hs, seg, 1, piece.rows, views, 1, H, xh, nullptr, Hs, stream, d_rows_);
     launch_exl3_moe_grouped_bf16(xh, Hs, seg, 1, piece.rows, views, 1, w.shared_bits, act_wire,
-                                 static_cast<size_t>(I_s), I_s, H, stream, d_act_row_, shared_block_rows(piece.rows),
-                                 /*relu2=*/true);
+                                 shared_stride, I_s, H, stream, d_act_row_,
+                                 shared_block_rows(piece.rows), /*relu2=*/true);
   }
 }
 
@@ -658,8 +676,12 @@ void ErgoMoeLayer::enqueue_down_cols(const ErgoMoeResident& w, const MoeExpertVi
   g.unit_stride = max_tokens_;
   g.tokens = tokens;
   g.unit_elems = act_unit_elems();
-  g.routed_piece = inter_loc_;
-  g.shared_piece = shared_loc_;
+  g.routed_piece = xl_.routed_piece;
+  g.shared_piece = xl_.shared_piece;
+  g.routed_heavy_from = xl_.routed_heavy_from;
+  g.shared_heavy_from = xl_.shared_heavy_from;
+  g.routed_stride = xl_.routed_stride;
+  g.shared_off = xl_.shared_off;
   if (!grouped_) {
     const int slots = tokens * (K + 1);
     const size_t stride = static_cast<size_t>(shared_full_);
@@ -704,9 +726,9 @@ void ErgoMoeLayer::enqueue_combine_cols(const ErgoMoeResident& w, const uint16_t
                                         int tokens, uint16_t* out_wire, const int32_t* out_units, cudaStream_t stream,
                                         const int64_t* positions) {
   if (tokens <= 0) return;
-  ergo_moe_combine_cols(routes, squares, world_, d_ids_, d_weights_, w.expert_scale, w.shared_scale, out_wire,
-                        out_units, max_tokens_, rank_, tokens, hidden_, rank_ * out_loc_, out_loc_, router_.top_k,
-                        eps_, stream, positions);
+  ergo_moe_combine_cols(routes, squares, world_, d_ids_, d_weights_, w.expert_scale, w.shared_scale,
+                        out_wire, out_units, max_tokens_, rank_, tokens, hidden_, out_begin_,
+                        out_loc_, xl_.out_unit, router_.top_k, eps_, stream, positions);
 }
 
 void ErgoMoeLayer::enqueue_combine(const ErgoMoeResident& w, const uint16_t* routes, int tokens, uint16_t* out,

@@ -262,11 +262,20 @@ void launch(const uint16_t* act, size_t act_stride, const Exl3Matrix& w, OutT* o
 // (kernels/moe_launch.hpp): the piece of the rank whose columns hold it.
 __device__ __forceinline__ const uint16_t* gathered_block(const MoeGatheredRows& g, int t, int j, int top_k,
                                                           int base) {
-  const int piece = j < top_k ? g.routed_piece : g.shared_piece;
-  const int r = base / piece;
+  const bool routed = j < top_k;
+  const int piece = routed ? g.routed_piece : g.shared_piece;
+  const int heavy_from = routed ? g.routed_heavy_from : g.shared_heavy_from;
+  int r = base / piece, off = base - r * piece;
+  if (r >= heavy_from) {  // past the smaller pieces: the ranks that hold one block more
+    const int past = base - heavy_from * piece;
+    r = heavy_from + past / (piece + kWindowK);
+    off = past - (r - heavy_from) * (piece + kWindowK);
+  }
   const int unit = g.units ? g.units[static_cast<size_t>(r) * g.unit_stride + t] : r * g.tokens + t;
-  return g.base + static_cast<size_t>(unit) * g.unit_elems + static_cast<size_t>(j < top_k ? j : top_k) * g.routed_piece +
-         (base - r * piece);
+  const int stride = g.routed_stride ? g.routed_stride : g.routed_piece;
+  const size_t at = routed ? static_cast<size_t>(j) * stride
+                           : static_cast<size_t>(g.shared_off ? g.shared_off : top_k * stride);
+  return g.base + static_cast<size_t>(unit) * g.unit_elems + at + off;
 }
 
 __global__ void exl3_moe_rotate_slots_kernel(const uint16_t* __restrict__ x, size_t x_stride,
@@ -745,9 +754,11 @@ void launch_exl3_gemm_f32(const uint16_t* act, size_t act_stride, const Exl3Matr
 // whole 128-blocks a piece, 8-byte aligned pieces.
 static bool gathered_rows_ok(const MoeGatheredRows& g, int which) {
   if (!g.base) return true;
-  return which == 2 && g.routed_piece > 0 && g.shared_piece > 0 && g.routed_piece % kExl3Block == 0 &&
-         g.shared_piece % kExl3Block == 0 && g.unit_elems > 0 && g.unit_elems % 4 == 0 &&
-         (g.units ? g.unit_stride > 0 : g.tokens > 0);
+  return which == 2 && g.routed_piece > 0 && g.shared_piece > 0 &&
+         g.routed_piece % kExl3Block == 0 && g.shared_piece % kExl3Block == 0 && g.unit_elems > 0 &&
+         g.unit_elems % 4 == 0 && g.routed_heavy_from > 0 && g.shared_heavy_from > 0 &&
+         g.routed_stride >= 0 && g.routed_stride % 4 == 0 && g.shared_off >= 0 &&
+         g.shared_off % 4 == 0 && (g.units ? g.unit_stride > 0 : g.tokens > 0);
 }
 
 void launch_exl3_moe_rotate_slots(const uint16_t* x, size_t x_stride, const int32_t* ids, const int32_t* order,

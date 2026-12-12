@@ -11,6 +11,7 @@
     "max_connections": 64,
     "decode_graph": true,
     "collective_transport": "flag",
+    "ergo_activation_gather": true,
     "prefill_chunk_tokens": 2048,
     "prefill_idle_floor_tokens": 2048,
     "mtp": false,

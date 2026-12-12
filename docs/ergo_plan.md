@@ -276,6 +276,20 @@ the fold sums four rounded partials. On the test fixture the feed-forward
 half sits 3e-4 from the host reference with the exchange and 2.3e-3 with
 the partial rows.
 
+At a world that does not divide the widths the ranks' slices differ, and a
+gather needs every rank's unit to be the same size with the pieces at the
+same offsets. `ErgoExchangeLayout` fixes one layout for the world. A routed
+slice sits at a stride sized for the widest rank's piece and the shared
+slice behind the eight routed ones at a multiple of its own stride, so a
+narrower rank leaves the tail of its slots unused. The 8,192 output rows go
+out in whole 128-row blocks with the remainder on the lowest ranks, the
+opposite end from the intermediate remainder, and a rank's columns ride in
+a slot sized for the widest share. At W = 6 a routed slot is 768 values
+for pieces of 640 and 768, the shared slot 1,536 for 1,280 and 1,408, a
+token's unit 7,680 values, and the rows go 11/11/11/11/10/10 blocks. The
+dealt gathers of a prefill chunk reserve room for a stripe count the world
+does not divide. W = 2 and 4 keep the layout above and their images.
+
 A rank reads the same weight bytes per token under either placement, and
 each placement has a resident image of its own. A recorded decode pass
 takes the bus's partitioned collectives for its gathers. A prefill chunk
@@ -403,7 +417,7 @@ reply token for token and the next turn opens on the whole conversation.
 | `ergo_kernels_test` | every row kernel bitwise against a host statement of its arithmetic. The EXL3 expert kernels against the strict host oracle, stage by stage. Row results independent of the batch. The grouped form bitwise equal to the slot form |
 | `exl3_gemv_test` | the streaming core at Ergo's shapes and widths, 2-bit and 5-bit included |
 | `ergo_forward_test` | a five-layer synthetic checkpoint against a host reference written from Amazon's code: exact routes in every MoE layer, each half-layer within its rounding bound, at dense widths 6 and 5 |
-| `ergo_tp_test` | worlds of two to six ranks, uneven ones included: bitwise agreement across ranks, the sharded embedding exact, each half-layer within bound of the reference |
+| `ergo_tp_test` | worlds of two to six ranks, uneven ones included, with and without the activation exchange: bitwise agreement across ranks, the sharded embedding exact, each half-layer within bound of the reference |
 | `ergo_decode_test` | the session surface: verify rows equal scalar steps bitwise, rollback, interleaved requests, ring wrap, prefix snapshots hot against cold, snapshots behind a multi-row step in both cache formats, the window's edge |
 | `ergo_engine_test` | the graph engine's transcripts equal the eager engine's |
 | `tools/ergo_reference_dump.py` | Amazon's Transformers implementation, layer by layer, on a pack's weights through an independent EXL3 decoder, compared with a state dump of the engine |

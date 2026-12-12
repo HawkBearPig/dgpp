@@ -267,6 +267,9 @@ class ErgoModel : public SessionModel<ErgoModel> {
   void gather(uint16_t* buf, const GatherMap& map, size_t unit_elems, int T, bool capture);
   void enqueue_moe_exchange(const ErgoLayerResident& r, int T, const WalkRows& rows);
   static int gather_slack_units(size_t unit_elems);
+  // The units a dealt gather's buffer holds so that every one of W ranks
+  // can own M of them.
+  static size_t gather_units_cap(size_t W, size_t M, size_t unit_elems);
   // The draft's side of a walk. A tapped layer's output, rounded to bf16,
   // goes through its slice of the draft's projection into the drafter's
   // accumulator. draft_embed writes a block's input rows.

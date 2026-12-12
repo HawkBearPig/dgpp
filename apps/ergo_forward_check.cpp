@@ -477,15 +477,14 @@ int main(int argc, char** argv) {
       if (lanes > 0 && static_cast<size_t>(lanes) < bus_options.lane_devices.size())
         bus_options.lane_devices.resize(static_cast<size_t>(lanes));
       bus_options.pair_bulk_segments = collective_transport == "flag";
-      bus_options.token_owned_graphs = ergo_token_owned_decode;
-      if (ergo_token_owned_decode && graph_steps > 0 && requests > 1 && world == 4 && bus_options.lane_devices.size() == 2 &&
-          bus_options.pair_bulk_segments)
-        bus_options.graph_nodes_per_variant += cfg.num_moe_layers();
-      // The activation exchange records three gathers a MoE layer in place of one fold.
-      if (ergo_activation_gather && world == 4 && bus_options.lane_devices.size() == 2 && bus_options.pair_bulk_segments) {
-        bus_options.token_owned_graphs = true;
+      const bool partitioned = world == 4 && bus_options.lane_devices.size() == 2 && bus_options.pair_bulk_segments;
+      bus_options.token_owned_graphs = partitioned && (ergo_activation_gather || ergo_token_owned_decode);
+      // Match the server. Even when a gather uses a zero-padded fold, the
+      // exchange still records three collectives in place of one per layer.
+      if (graph_steps > 0 && ergo_activation_gather)
         bus_options.graph_nodes_per_variant += 2 * cfg.num_moe_layers();
-      }
+      else if (graph_steps > 0 && requests > 1 && bus_options.token_owned_graphs)
+        bus_options.graph_nodes_per_variant += cfg.num_moe_layers();
       bus = std::make_unique<dgpp::net::CollectiveBus>(bus_options);
       std::string err;
       if (!bus->start(&err)) throw std::runtime_error("rank " + std::to_string(rank) + " bus start: " + err);

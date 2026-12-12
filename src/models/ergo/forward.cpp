@@ -199,14 +199,14 @@ ErgoModel::ErgoModel(const ErgoConfig& cfg, const std::string& checkpoint_dir, i
       // The activation exchange: this rank's columns of the route rows, and
       // the three gathers' units with room for a dealt layout's spare ones.
       const size_t W = static_cast<size_t>(world_), cols = static_cast<size_t>(geo.local_out);
-      const size_t act_unit = static_cast<size_t>(
-          ergo_act_unit_elems(cfg_.num_experts_per_tok, static_cast<int>(geo.local_inter),
-                              static_cast<int>(geo.local_shared_inter)));
+      const ErgoExchangeLayout xl = ErgoExchangeLayout::from_config(cfg_, world_);
+      const size_t act_unit = static_cast<size_t>(xl.act_unit),
+                   out_unit = static_cast<size_t>(xl.out_unit);
       const size_t sq_unit = static_cast<size_t>(ergo_square_unit_elems(cfg_.num_experts_per_tok));
       routes_ = dev_alloc<uint16_t>(M * R * cols);
-      act_map_.cap = static_cast<int>(W * M) + gather_slack_units(act_unit);
-      out_map_.cap = static_cast<int>(W * M) + gather_slack_units(cols);
-      const ExchangeWire wire = exchange_wire(M, W, H, act_unit, cols);
+      act_map_.cap = static_cast<int>(gather_units_cap(W, M, act_unit));
+      out_map_.cap = static_cast<int>(gather_units_cap(W, M, out_unit));
+      const ExchangeWire wire = exchange_wire(M, W, H, act_unit, out_unit);
       act_wire_ = dev_alloc<uint16_t>(wire.act_elems);
       // A layer's activation pieces are spent once its down projections have
       // their rows, before its combine writes a column: the columns' units
@@ -372,8 +372,8 @@ void ErgoModel::build_layer_objects() {
 // rotation behind it.
 ErgoModel::ExchangeWire ErgoModel::exchange_wire(size_t M, size_t W, size_t H, size_t act_unit, size_t cols) {
   ExchangeWire wire;
-  wire.act_elems = (W * M + static_cast<size_t>(gather_slack_units(act_unit))) * act_unit;
-  wire.out_elems = (W * M + static_cast<size_t>(gather_slack_units(cols))) * cols;
+  wire.act_elems = gather_units_cap(W, M, act_unit) * act_unit;
+  wire.out_elems = gather_units_cap(W, M, cols) * cols;
   wire.out_shares = wire.out_elems <= wire.act_elems;
   wire.terms_share = W > 1 && M * 3 * H <= wire.act_elems;
   return wire;
@@ -448,11 +448,10 @@ ErgoModel::MemoryPlan ErgoModel::plan_memory(const ErgoConfig& cfg, int max_toke
     if (moe_layers > 0 && geo.down_by_rows) {
       // The activation exchange: the route rows' columns here, and the gathers' units and tables.
       const size_t W = static_cast<size_t>(tp_world), cols = static_cast<size_t>(geo.local_out);
-      const size_t act_unit = static_cast<size_t>(
-          ergo_act_unit_elems(cfg.num_experts_per_tok, static_cast<int>(geo.local_inter),
-                              static_cast<int>(geo.local_shared_inter)));
+      const ErgoExchangeLayout xl = ErgoExchangeLayout::from_config(cfg, tp_world);
+      const size_t act_unit = static_cast<size_t>(xl.act_unit);
       const size_t sq_unit = static_cast<size_t>(ergo_square_unit_elems(cfg.num_experts_per_tok));
-      const ExchangeWire wire = exchange_wire(M, W, H, act_unit, cols);
+      const ExchangeWire wire = exchange_wire(M, W, H, act_unit, static_cast<size_t>(xl.out_unit));
       dev += M * R * cols * 2 + wire.act_elems * 2 + (wire.out_shares ? 0 : wire.out_elems * 2) + W * M * sq_unit * 2 +
              2 * W * M * 4;
       core_pin += 2 * W * M * 4;
@@ -602,6 +601,28 @@ int ErgoModel::gather_slack_units(size_t unit_elems) {
   return static_cast<int>((size_t{2} << 20) / (unit_elems * 2)) + 8;
 }
 
+// The bus splits each segment's stripes among the ranks in contiguous runs
+// and gives the remainder to the lowest ranks. Where the world divides a
+// segment's stripes every rank owns the same share and W x M units (and the
+// slack) seat M a rank. Where it does not, the highest ranks own
+// floor(S / W) of a segment's S stripes: the buffer holds the units that
+// give such a rank M at the smallest pool the bus runs (16 stripes a
+// segment; a larger pool needs fewer), and one more segment of the largest.
+size_t ErgoModel::gather_units_cap(size_t W, size_t M, size_t unit_elems) {
+  constexpr size_t kSegStripes = 16, kSegBytesMax = size_t{8} << 20;
+  size_t units = W * M;
+  size_t slack = static_cast<size_t>(gather_slack_units(unit_elems));
+  const bool uneven = W > 1 && kSegStripes % W != 0;
+  if (uneven) {
+    const size_t share = std::max<size_t>(kSegStripes / W, 1);
+    units = (M * kSegStripes + share - 1) / share;
+  }
+  // A last, short segment gives its few stripes to the lowest ranks: past
+  // four ranks the slack above no longer covers the ranks it leaves out.
+  if (uneven || W > 4) slack += kSegBytesMax / (unit_elems * 2);
+  return units + slack;
+}
+
 const int32_t* ErgoModel::gather_layout(GatherMap& map, size_t unit_elems, int T, bool capture) {
   map.units = world_ * T;
   map.dealt = !capture && boundary_ && map.d && boundary_->gather_dealt(world_ * T, unit_elems);
@@ -668,7 +689,8 @@ void ErgoModel::gather(uint16_t* buf, const GatherMap& map, size_t unit_elems, i
 void ErgoModel::enqueue_moe_exchange(const ErgoLayerResident& r, int T, const WalkRows& rows) {
   const int64_t* positions = rows.decode || (rows.run && rows.run->decode_spans) ? rows.pos : nullptr;
   const size_t act_unit = static_cast<size_t>(moe_->act_unit_elems());
-  const size_t cols = static_cast<size_t>(moe_->out_cols());
+  const size_t cols = static_cast<size_t>(moe_->out_unit_elems());  // a unit of the columns' gather
+  const ErgoExchangeLayout& xl = moe_->exchange_layout();
   const MoeExpertView* views = views_of(r, rows.capture);
   const int32_t* act_units = gather_layout(act_map_, act_unit, T, rows.capture);
   moe_->enqueue_up_pieces(r.moe_w, views, x_, T, act_wire_, act_units, routes_, stream_, positions);
@@ -680,7 +702,8 @@ void ErgoModel::enqueue_moe_exchange(const ErgoLayerResident& r, int T, const Wa
   const int32_t* out_units = gather_layout(out_map_, cols, T, rows.capture);
   moe_->enqueue_combine_cols(r.moe_w, routes_, squares_, T, out_wire_, out_units, stream_, positions);
   gather(out_wire_, out_map_, cols, T, rows.capture);
-  ergo_place_cols(out_wire_, static_cast<int>(cols), world_, out_units, max_tokens_, T, y_, stream_);
+  ergo_place_cols(out_wire_, xl.out_unit, xl.out_piece, xl.out_heavy_until, cfg_.hidden_size,
+                  out_units, max_tokens_, T, y_, stream_);
 }
 
 // ---------------------------------------------------------------------------
