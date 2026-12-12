@@ -2104,8 +2104,8 @@ void scenario_allreduce_graph() {
   const int gens_per_step = 12;
   const int replays = 8;
 
-  for (const int world : {2, 4}) {
-    const uint16_t port = world == 2 ? 29906 : 29907;
+  for (const int world : {2, 4, 5, 6}) {
+    const uint16_t port = world == 2 ? 29906 : world == 4 ? 29907 : 29914 + world;
     std::vector<std::unique_ptr<CollectiveBus>> world_buses =
         start_world(world, port);
     if (world_buses.empty()) {
