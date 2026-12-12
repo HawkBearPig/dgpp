@@ -31,9 +31,13 @@
 #include "models/inkling2/forward.hpp"
 #include "models/dory/forward.hpp"
 #include "models/mimo/forward.hpp"
-#include "serve/nvme_cache_check.hpp"
+#include "engine/boundary_reducer.hpp"
+#include "models/qwen/forward.hpp"
 #include "models/qwen/model35.hpp"
 #include "qwen35_fixture.hpp"
+#include "qwen_fixture.hpp"
+#include "sched/disk_cache.hpp"
+#include "serve/nvme_cache_check.hpp"
 
 namespace fs = std::filesystem;
 
@@ -45,6 +49,68 @@ void require(bool value, const std::string& message) {
 
 bool bitwise(const std::vector<float>& a, const std::vector<float>& b) {
   return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+}
+
+// With only linear attention and no drafter, the recurrent and convolution
+// state lives entirely in the snapshot. There are no paged K/V blocks.
+void check_qwen_recurrent_snapshot(const std::string& base) {
+  std::string text = qwenfx::tiny_text_json();
+  const std::string full = "full_attention";
+  text.replace(text.find(full), full.size(), "linear_attention");
+  const auto config = dgpp::minijson::parse(text);
+  const auto quant = dgpp::minijson::parse(qwenfx::tiny_quant_json());
+  const auto cfg = dgpp::QwenTextConfig::parse(config.root, &quant.root);
+  const std::string dir = base + "/qwen-recurrent";
+  qwenfx::write_fixture(cfg, dir, text.c_str());
+  dgpp::QwenModel m(cfg, dir, 64, 256, dgpp::QwenResidency::Resident, nullptr, 0, 1, 2);
+  require(m.kv_block_tokens() == 0 && m.cache_planes().empty(), "expected a Qwen model without a paged pool");
+  dgpp::PrefixArena<dgpp::QwenModel> arena(&m, 2);
+  const std::vector<int64_t> prompt{1, 2, 3, 4};
+  m.session_prefill(0, prompt);
+  arena.snapshot(0, 0, 4);
+  const auto cold = m.session_step(0, 5);
+  m.session_close(0);
+  arena.attach(1, 0);
+  require(bitwise(cold.logits, m.session_step(1, 5).logits), "RAM restore changed the next logits");
+  m.session_close(1);
+
+  dgpp::sched::SchedulerEngine::DiskEnable en;
+  en.slab_path = base + "/qwen-recurrent.slab";
+  en.capacity_bytes = size_t{64} << 20;
+  en.chunk_bytes = size_t{1} << 20;
+  en.allow_buffered = true;
+  dgpp::NvmeTier<dgpp::QwenModel> tier(&m, &arena, en);
+  const auto wait = [&](uint64_t op) {
+    for (int i = 0; i < 4000; ++i) {
+      tier.pump();
+      for (const auto& c : tier.poll())
+        if (c.op == op) return c.ok;
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    throw std::runtime_error("Qwen NVMe operation timed out");
+  };
+  dgpp::sched::SchedulerEngine::DiskSpill spill;
+  spill.op = 1;
+  spill.slot = 0;
+  spill.blob_page = 0;
+  spill.ids = prompt;
+  spill.ids_page = tier.blob_pages();
+  spill.ids_pages = 1;
+  tier.spill_begin(spill);
+  require(wait(1), "Qwen snapshot spill failed");
+
+  dgpp::sched::SchedulerEngine::DiskRestore restore;
+  restore.op = 2;
+  restore.slot = 1;
+  restore.position = 4;
+  restore.blob_page = 0;
+  restore.mtp_position = arena.meta(0).mtp_position;
+  tier.restore_begin(restore);
+  require(wait(2), "Qwen snapshot restore failed");
+  arena.attach(1, 1);
+  require(bitwise(cold.logits, m.session_step(1, 5).logits), "NVMe restore changed the next logits");
+  m.session_close(1);
+  std::printf("[ OK ] Qwen recurrent snapshot restored bitwise without paged K/V\n");
 }
 
 std::vector<int64_t> tokens(int vocab, int n, uint64_t seed) {
@@ -366,6 +432,7 @@ int main() {
     const std::string base = (fs::temp_directory_path() / "dgpp_nvme_tier_families").string();
     fs::remove_all(base);
     fs::create_directories(base);
+    check_qwen_recurrent_snapshot(base);
     {
       const std::string dir = base + "/dory";
       const dgpp::DoryConfig cfg = doryfx::tiny_config();

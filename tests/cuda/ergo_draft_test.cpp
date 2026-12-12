@@ -141,14 +141,14 @@ Tensor decoded_rows(const std::string& name, const std::vector<double>& w, int64
                      [&](size_t i) { return static_cast<float>(w[static_cast<size_t>(row0) * cols + i]); });
 }
 
-std::string draft_config_json(const std::string& extra) {
+std::string draft_config_json(int vocab, const std::string& extra) {
   return R"json({
   "architectures": ["DSparkDraftModel"], "model_type": "qwen3", "hidden_act": "silu",
   "block_size": 8, "head_dim": 128, "hidden_size": 2048, "intermediate_size": 4096,
   "num_attention_heads": 16, "num_key_value_heads": 4, "num_hidden_layers": 2,
   "layer_types": ["sliding_attention", "sliding_attention"],
   "max_position_embeddings": 4096, "sliding_window": 64, "rms_norm_eps": 1e-12, "rope_theta": 1000000,
-  "vocab_size": 512,
+  "vocab_size": )json" + std::to_string(vocab) + R"json(,
   "dflash_config": {"attention_mode": "gqa", "markov_head_type": "vanilla", "markov_rank": 256, "mask_token_id": 4,
                     "projector_type": "dspark", "target_layer_ids": [0, 2, 4]})json" +
          extra + "\n}\n";
@@ -170,7 +170,7 @@ struct DraftDirs {
 
 // The three checkpoints of one draft, beside the tiny target in `target_dir`.
 DraftDirs write_drafts(const ErgoConfig& target, int head_rows = 256) {
-  // Take blocks 0 and 2, plus block 3 in the uneven head test.
+  // Keep block 0, skip block 1 and take the remaining blocks in order.
   const auto head_id = [](int row) { return row < 128 ? row : 128 + row; };
   using glmrng::Rng;
   using glmrng::seed_for;
@@ -216,16 +216,16 @@ DraftDirs write_drafts(const ErgoConfig& target, int head_rows = 256) {
   norm("norm.weight", kH);
   {
     Rng rng(seed_for("draft.heads"));
-    shared.push_back(bf16_tensor("markov_head.markov_w1.weight", {kVocab, kRank}, [&](size_t) { return 0.08f * rng.unit(); }));
+    shared.push_back(bf16_tensor("markov_head.markov_w1.weight", {target.vocab_size, kRank}, [&](size_t) { return 0.08f * rng.unit(); }));
     shared.push_back(bf16_tensor("confidence_head.proj.weight", {1, kH + kRank}, [&](size_t) { return 0.02f * rng.unit(); }));
     shared.push_back(bf16_tensor("confidence_head.proj.bias", {1}, [&](size_t) { return 0.1f; }));
   }
-  std::vector<float> w2(static_cast<size_t>(kVocab) * kRank);
+  std::vector<float> w2(static_cast<size_t>(target.vocab_size) * kRank);
   {
     Rng rng(seed_for("draft.w2"));
     for (auto& v : w2) v = 0.08f * rng.unit();
   }
-  const Tensor w2_full = bf16_tensor("markov_head.markov_w2.weight", {kVocab, kRank}, [&](size_t i) { return w2[i]; });
+  const Tensor w2_full = bf16_tensor("markov_head.markov_w2.weight", {target.vocab_size, kRank}, [&](size_t i) { return w2[i]; });
   const Tensor w2_head = bf16_tensor("markov_head.markov_w2.weight", {head_rows, kRank}, [&](size_t i) {
     return w2[static_cast<size_t>(head_id(static_cast<int>(i / kRank))) * kRank + i % kRank];
   });
@@ -245,7 +245,7 @@ DraftDirs write_drafts(const ErgoConfig& target, int head_rows = 256) {
                                svh = ergofx::tensor_bytes(find("output.svh"));
     const int64_t kt_n = et.shape[0], nt_n = et.shape[1];
     const int bits = static_cast<int>(et.shape[2] / kExl3Tile);
-    require(kt_n == kH / kExl3Tile && nt_n == kVocab / kExl3Tile, "the target head's geometry");
+    require(kt_n == kH / kExl3Tile && nt_n == target.vocab_size / kExl3Tile, "the target head's geometry");
     const size_t tb = dgpp::exl3_tile_bytes(bits);
     const int64_t nd = head_rows / kExl3Tile;
     Tensor t{"draft_head.trellis", DType::I16, {kt_n, nd, et.shape[2]}, std::vector<uint8_t>(static_cast<size_t>(kt_n * nd) * tb)};
@@ -277,9 +277,9 @@ DraftDirs write_drafts(const ErgoConfig& target, int head_rows = 256) {
     return a;
   };
   const std::string widths = "\"exl3\": {\"qkv\": 5, \"o\": 4, \"gate\": 4, \"up\": 3, \"down\": 6, \"fc\": 4";
-  write_dir(dirs.bf16, draft_config_json(""), with(with(shared, dense), {w2_full}));
-  write_dir(dirs.exl3, draft_config_json(",\n  " + widths + "}"), with(with(shared, packed), {w2_full}));
-  write_dir(dirs.head, draft_config_json(",\n  \"draft_vocab_size\": " + std::to_string(head_rows) + ",\n  " + widths + ", \"head\": 6}"),
+  write_dir(dirs.bf16, draft_config_json(target.vocab_size, ""), with(with(shared, dense), {w2_full}));
+  write_dir(dirs.exl3, draft_config_json(target.vocab_size, ",\n  " + widths + "}"), with(with(shared, packed), {w2_full}));
+  write_dir(dirs.head, draft_config_json(target.vocab_size, ",\n  \"draft_vocab_size\": " + std::to_string(head_rows) + ",\n  " + widths + ", \"head\": 6}"),
             with(with(with(shared, packed), {w2_head}), head_tensors));
   return dirs;
 }
@@ -666,14 +666,20 @@ DGPP_TEST(ergo_draft_ep_loopback_world_5_4plus1) {
     explicit EpGuard(bool on) : prev(ErgoModel::expert_parallel()) { ErgoModel::set_expert_parallel(on); }
     ~EpGuard() { ErgoModel::set_expert_parallel(prev); }
   };
-  const ErgoConfig cfg = ergofx::tiny_config();
+  // The reduced vocabulary needs a whole rotation block for each of
+  // the four tensor-parallel ranks and a mapping on the fifth rank.
+  std::string json = ergofx::tiny_config_json();
+  const std::string vocab = "\"vocab_size\": 512";
+  json.replace(json.find(vocab), vocab.size(), "\"vocab_size\": 1024");
+  const ErgoConfig cfg = ErgoConfig::parse(dgpp::minijson::parse(json).root);
   const std::string dir = "ergo_draft_target_fixture";
-  ergofx::write_fixture(dir);
-  const DraftDirs drafts = write_drafts(cfg);
+  ergofx::write_fixture(cfg, dir, json);
+  const DraftDirs drafts = write_drafts(cfg, 512);
 
   const Blocks bf16_1 = world1_blocks(cfg, dir, drafts.bf16);
   const Blocks exl3_1 = world1_blocks(cfg, dir, drafts.exl3);
 
+  const Blocks head_1 = world1_blocks(cfg, dir, drafts.head);
   EpGuard ep(true);
   constexpr int kEpWorld = 5;
   auto run_world5 = [&](const std::string& draft, uint16_t port) -> Blocks {
@@ -740,6 +746,8 @@ DGPP_TEST(ergo_draft_ep_loopback_world_5_4plus1) {
 
   const Blocks bf16_5 = run_world5(drafts.bf16, kPort + 10);
   const Blocks exl3_5 = run_world5(drafts.exl3, kPort + 11);
+  const Blocks head_5 = run_world5(drafts.head, kPort + 12);
+  same_function(head_5, head_1, "the independent draft head, EP=5 (4+1) against world 1");
   same_function(bf16_5, bf16_1, "the bf16 draft, EP=5 (4+1) against world 1");
   same_function(exl3_5, exl3_1, "the EXL3 draft, EP=5 (4+1) against world 1");
 }
