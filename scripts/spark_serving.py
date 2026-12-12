@@ -251,6 +251,7 @@ def read_world(directory, cfg):
 
 def read_boot(directory, cfg, phase):
     sha, source = read_world(directory, cfg)
+    spec = SCREEN if phase == "screen" else CHECK
     inputs, outputs = [], []
     if phase == "arrival":
         mixed = read_mixed(load(directory / "mixed.json"), cfg["model"], phase, inputs, outputs)
