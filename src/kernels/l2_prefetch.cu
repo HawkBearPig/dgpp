@@ -114,6 +114,7 @@ const char* rate_name(PrefetchRate r) {
   switch (r) {
     case PrefetchRate::Off: return "off";
     case PrefetchRate::Light: return "light";
+    case PrefetchRate::Medium: return "medium";
     case PrefetchRate::Full: return "full";
   }
   return "?";
@@ -132,8 +133,9 @@ const L2PrefetchSettings& l2_prefetch_settings() { return g_l2_settings; }
 PrefetchRate l2_prefetch_rate(const std::string& name) {
   if (name == "off") return PrefetchRate::Off;
   if (name == "light") return PrefetchRate::Light;
+  if (name == "medium") return PrefetchRate::Medium;
   if (name == "full") return PrefetchRate::Full;
-  throw std::invalid_argument("l2 prefetch rate: off, light or full (got '" + name + "')");
+  throw std::invalid_argument("l2 prefetch rate: off, light, medium or full (got '" + name + "')");
 }
 const char* l2_prefetch_rate_name(PrefetchRate rate) { return rate_name(rate); }
 L2PrefetchForm l2_prefetch_form(const std::string& name) {
@@ -224,6 +226,8 @@ void launch_l2_prefetch(const void* ptr, size_t bytes, PrefetchRate rate,
       launch_persisting<kWideUnroll>(p, vecs, kWideBlocks, stream);
     else if (rate == PrefetchRate::Full)
       launch_persisting<kNarrowUnroll>(p, vecs, kNarrowBlocks, stream);
+    else if (rate == PrefetchRate::Medium)
+      launch_persisting<kWideUnroll>(p, vecs, kNarrowBlocks, stream);
     else
       launch_persisting<kLightUnroll>(p, vecs, light_blocks(), stream);
     return;
@@ -233,6 +237,9 @@ void launch_l2_prefetch(const void* ptr, size_t bytes, PrefetchRate rate,
       l2_prefetch_kernel<kWideUnroll><<<kWideBlocks, kThreads, 0, stream>>>(p, vecs);
     else
       l2_prefetch_kernel<kNarrowUnroll><<<kNarrowBlocks, kThreads, 0, stream>>>(p, vecs);
+  } else if (rate == PrefetchRate::Medium) {
+    // 16 blocks x 4 vector loads per thread: 256 KiB in flight.
+    l2_prefetch_kernel<kWideUnroll><<<kNarrowBlocks, kThreads, 0, stream>>>(p, vecs);
   } else if (env_prefetch_form_touch()) {
     const size_t sb = env_touch_stride_bytes();
     const size_t touches = (end_clamped - begin + sb - 1) / sb;

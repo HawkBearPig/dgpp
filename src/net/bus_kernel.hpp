@@ -66,7 +66,7 @@ uint64_t bus_consumer_deadline_cycles(double seconds);
 // environment for this: start() preloads. Callers with their OWN kernels
 // launched beside a live collective (the loopback tests' forward passes)
 // still need CUDA_MODULE_LOADING=EAGER or their own preload.
-cudaError_t bus_preload_kernels();
+cudaError_t bus_preload_kernels(bool detailed = false);
 
 // %globaltimer's offset from CLOCK_MONOTONIC (gt = mono + offset), with
 // the bracket half-width as its uncertainty — the bridge between the
@@ -348,20 +348,29 @@ cudaError_t launch_bus_allreduce_write(const BusAllReduceGraphView& v,
 // rank order while the next part is on the wire. The flag is a hint, not
 // the proof: a chunk that fails its trailer is read again. Results are
 // bitwise the write transport's.
+//
+// Detailed profiling reuses the unused tail of each flag node's write
+// records. Block zero publishes one local observation per (part, lane,
+// peer) before done. A clipped or inactive lane writes zero. The hot
+// specialization never accesses these records.
+static_assert(kBusFlagMaxBlocks + kBusFlagMaxParts * kBusMaxLanes <= kBusWriteMaxBlocks);
+__host__ __device__ inline size_t bus_flag_observation_record(uint32_t part, int lane) {
+  return kBusFlagMaxBlocks + part * kBusMaxLanes + static_cast<size_t>(lane);
+}
 cudaError_t launch_bus_allreduce_flag(const BusAllReduceGraphView& v,
                                       int my_rank, const __nv_bfloat16* src,
                                       __nv_bfloat16* dst, uint32_t elems,
                                       BusAllReduceCtl* cell,
                                       BusWriteBlockRecord* recs,
                                       uint64_t deadline_cycles,
-                                      cudaStream_t stream);
+                                      cudaStream_t stream, bool detailed = false);
 cudaError_t launch_bus_allreduce_flag(const BusTokenGraphView& v,
                                       int my_rank, const __nv_bfloat16* src,
                                       __nv_bfloat16* dst, uint32_t elems,
                                       BusAllReduceCtl* cell,
                                       BusWriteBlockRecord* recs,
                                       uint64_t deadline_cycles,
-                                      cudaStream_t stream);
+                                      cudaStream_t stream, bool detailed = false);
 
 // The host mirror of a chunk's trailer hash: over the 31 data lanes' 496
 // bytes (as laid out in the row) and the (generation, chunk) pair — the

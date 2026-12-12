@@ -1677,11 +1677,19 @@ __device__ __forceinline__ uint32_t sys_load_acquire_u32(const uint32_t* p) {
 
 constexpr int kFlagThreads = 32 * static_cast<int>(kBusFlagWarpsPerBlock);
 
+template <bool Profile>
 __device__ __forceinline__ void wait_flag_generation(const uint32_t* flag, uint32_t gen, uint64_t start,
                                                      uint64_t deadline_cycles, const BusAllReduceCtl* cell,
-                                                     volatile int* abort) {
+                                                     volatile int* abort, uint64_t& observed) {
   uint32_t spin = 0;
-  while (sys_load_acquire_u32(flag) != gen) {
+  for (;;) {
+    if (sys_load_acquire_u32(flag) == gen) {
+      // Sample on the successful poll, before the warp reconverges or
+      // the CTA waits for other peers. This is a local upper bound on
+      // arrival, especially for parts polled after an earlier fold.
+      if constexpr (Profile) observed = globaltimer_ns();
+      break;
+    }
     if ((++spin & 1023u) == 0u &&
         (clock64() - start > deadline_cycles || sys_load_u64(&cell->done_seq) == gen)) {
       *abort = 1;
@@ -1690,7 +1698,7 @@ __device__ __forceinline__ void wait_flag_generation(const uint32_t* flag, uint3
   }
 }
 
-template <int Threads, class View>
+template <int Threads, class View, bool Profile = false>
 __global__ __launch_bounds__(Threads) void bus_allreduce_flag_kernel(
     View v, int my_rank, const __nv_bfloat16* src_bf, __nv_bfloat16* dst_bf,
     uint32_t elems, BusAllReduceCtl* cell, BusWriteBlockRecord* recs, uint64_t deadline_cycles) {
@@ -1768,6 +1776,7 @@ __global__ __launch_bounds__(Threads) void bus_allreduce_flag_kernel(
   }
   bool failed = false;
   for (uint32_t s = 0; s < parts; ++s) {
+    uint64_t observed = 0;
     // A lane whose run ends before this part carries no flag for it.
     if (flag_thread && s * part_chunks < flag_run && *reinterpret_cast<volatile int*>(&s_abort) == 0) {
       if constexpr (Partitioned) {
@@ -1781,13 +1790,19 @@ __global__ __launch_bounds__(Threads) void bus_allreduce_flag_kernel(
             const auto* end = rv.write_ring + static_cast<size_t>(row) * rv.write_row_bytes +
                               static_cast<size_t>(hi) * kBusWriteChunkBytes;
             const uint32_t* flag = reinterpret_cast<const uint32_t*>(end) - 2;  // last transmitted generation
-            wait_flag_generation(flag, gen, start, deadline_cycles, cell, &s_abort);
+            wait_flag_generation<Profile>(flag, gen, start, deadline_cycles, cell, &s_abort, observed);
           }
         }
       } else {
         const uint32_t* flag = flag_row + static_cast<size_t>(s) * (kBusWriteFlagStride / sizeof(uint32_t));
-        wait_flag_generation(flag, gen, start, deadline_cycles, cell, &s_abort);
+        wait_flag_generation<Profile>(flag, gen, start, deadline_cycles, cell, &s_abort, observed);
       }
+    }
+    if constexpr (Profile) {
+      // Explicitly overwrite clipped slots on every replay. Only block
+      // zero samples into the spare records, ordered by its done release.
+      if (blockIdx.x == 0 && flag_thread)
+        recs[bus_flag_observation_record(s, flag_l)].gt_peer[flag_p] = observed;
     }
     __syncthreads();
     if constexpr (Partitioned) {
@@ -1844,9 +1859,13 @@ cudaError_t launch_bus_allreduce_flag(const BusAllReduceGraphView& v, int my_ran
                                       const __nv_bfloat16* src, __nv_bfloat16* dst,
                                       uint32_t elems, BusAllReduceCtl* cell,
                                       BusWriteBlockRecord* recs, uint64_t deadline_cycles,
-                                      cudaStream_t stream) {
-  bus_allreduce_flag_kernel<kFlagThreads><<<bus_flag_blocks(elems), kFlagThreads, 0, stream>>>(
-      v, my_rank, src, dst, elems, cell, recs, deadline_cycles);
+                                      cudaStream_t stream, bool detailed) {
+  if (detailed)
+    bus_allreduce_flag_kernel<kFlagThreads, BusAllReduceGraphView, true>
+        <<<bus_flag_blocks(elems), kFlagThreads, 0, stream>>>(v, my_rank, src, dst, elems, cell, recs, deadline_cycles);
+  else
+    bus_allreduce_flag_kernel<kFlagThreads><<<bus_flag_blocks(elems), kFlagThreads, 0, stream>>>(
+        v, my_rank, src, dst, elems, cell, recs, deadline_cycles);
   return cudaGetLastError();
 }
 
@@ -1854,12 +1873,16 @@ cudaError_t launch_bus_allreduce_flag(const BusTokenGraphView& v, int my_rank,
                                       const __nv_bfloat16* src, __nv_bfloat16* dst,
                                       uint32_t elems, BusAllReduceCtl* cell,
                                       BusWriteBlockRecord* recs, uint64_t deadline_cycles,
-                                      cudaStream_t stream) {
+                                      cudaStream_t stream, bool detailed) {
   if (!v.partition.width)
     return launch_bus_allreduce_flag(static_cast<const BusAllReduceGraphView&>(v), my_rank, src, dst,
-                                     elems, cell, recs, deadline_cycles, stream);
-  bus_allreduce_flag_kernel<kFlagThreads><<<bus_flag_blocks(elems), kFlagThreads, 0, stream>>>(
-      v, my_rank, src, dst, elems, cell, recs, deadline_cycles);
+                                     elems, cell, recs, deadline_cycles, stream, detailed);
+  if (detailed)
+    bus_allreduce_flag_kernel<kFlagThreads, BusTokenGraphView, true>
+        <<<bus_flag_blocks(elems), kFlagThreads, 0, stream>>>(v, my_rank, src, dst, elems, cell, recs, deadline_cycles);
+  else
+    bus_allreduce_flag_kernel<kFlagThreads><<<bus_flag_blocks(elems), kFlagThreads, 0, stream>>>(
+        v, my_rank, src, dst, elems, cell, recs, deadline_cycles);
   return cudaGetLastError();
 }
 
@@ -3040,7 +3063,7 @@ cudaError_t bus_globaltimer_offset(int64_t* offset_ns, uint64_t* uncertainty_ns)
   return cudaSuccess;
 }
 
-cudaError_t bus_preload_kernels() {
+cudaError_t bus_preload_kernels(bool detailed) {
   // cudaFuncGetAttributes forces the lazy loader to materialize a kernel
   // NOW, while nothing spins on the device — see the header for why that
   // matters (a kernel's first launch otherwise waits for an idle device,
@@ -3062,6 +3085,13 @@ cudaError_t bus_preload_kernels() {
       reinterpret_cast<const void*>(bus_warm_work_kernel),
       reinterpret_cast<const void*>(bus_globaltimer_stamp_kernel),
   };
+  if (detailed) {
+    for (const void* k : {reinterpret_cast<const void*>(bus_allreduce_flag_kernel<kFlagThreads, BusTokenGraphView, true>),
+                          reinterpret_cast<const void*>(bus_allreduce_flag_kernel<kFlagThreads, BusAllReduceGraphView, true>)}) {
+      const cudaError_t err = cudaFuncGetAttributes(&attr, k);
+      if (err != cudaSuccess) return err;
+    }
+  }
   for (const void* k : kernels) {
     const cudaError_t err = cudaFuncGetAttributes(&attr, k);
     if (err != cudaSuccess) return err;

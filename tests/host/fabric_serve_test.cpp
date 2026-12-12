@@ -770,6 +770,44 @@ void test_journal_codec() {
       require(decoded.world_settings.prefill_budget_tokens == budget,
               "automatic, disabled and explicit prefill budgets survive the settings handshake");
     }
+    {
+      auto recipe = ws;
+      require(dgpp::serve::encode_journal_settings(recipe).find("exl3_moe_") == std::string::npos,
+              "default world settings keep the original record");
+      recipe.ergo_activation_gather = true;
+      recipe.exl3_moe = {4, 3, 80};
+      const auto line = dgpp::serve::encode_journal_settings(recipe);
+      require(dgpp::serve::decode_journal_line(line).world_settings.exl3_moe == recipe.exl3_moe,
+              "EXL3 expert policy reaches every rank");
+      for (const auto policy : {dgpp::Exl3MoePolicy{6, 8, 65}, dgpp::Exl3MoePolicy{8, 8, 129}}) {
+        recipe.exl3_moe = policy;
+        bool refused = false;
+        try { (void)dgpp::serve::decode_journal_line(dgpp::serve::encode_journal_settings(recipe)); }
+        catch (const std::runtime_error&) { refused = true; }
+        require(refused, "bad expert policy refused at the handshake");
+      }
+    }
+    for (const std::string mode : {"off", "timing", "detailed"}) {
+      auto recipe = ws;
+      recipe.collective_transport = "flag";
+      recipe.profiling = mode;
+      recipe.l2_prefetch_ffn_rate = "medium";
+      const auto line = dgpp::serve::encode_journal_settings(recipe);
+      const auto decoded = dgpp::serve::decode_journal_line(line).world_settings;
+      require(decoded.profiling == mode && decoded.l2_prefetch_ffn_rate == "medium",
+              "profiling and FFN rate reach every rank");
+      require((line.find("\"profiling\"") == std::string::npos) == (mode == "off"),
+              "unprofiled worlds keep the original journal format");
+    }
+    for (const std::string mode : {"debug", "detailed"}) {
+      auto bad = ws;
+      bad.profiling = mode;
+      bad.collective_transport = "send";
+      bool refused = false;
+      try { (void)dgpp::serve::decode_journal_line(dgpp::serve::encode_journal_settings(bad)); }
+      catch (const std::runtime_error&) { refused = true; }
+      require(refused, "invalid profiling policy rejected before joining the world");
+    }
     for (const std::string mode : {"bf16", "native"}) {
       auto recipe = ws;
       recipe.activations = mode;
