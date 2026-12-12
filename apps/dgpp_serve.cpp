@@ -3845,6 +3845,8 @@ int main(int argc, char** argv) {
     }
     if (!l2_prefetch_ffn_rate.empty() && dynamic_cast<const ErgoFamily*>(family.get()) == nullptr)
       throw std::invalid_argument("engine.l2_prefetch_ffn_rate requires Ergo");
+    if (ergo_activation_gather && expert_parallel)
+      throw std::invalid_argument("engine.expert_parallel and engine.ergo_activation_gather cannot both be true");
     if (ergo_activation_gather) {
       if (dynamic_cast<const ErgoFamily*>(family.get()) == nullptr)
         throw std::invalid_argument(std::string("engine.ergo_activation_gather: the ") + family->name() +

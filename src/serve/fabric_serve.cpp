@@ -552,6 +552,9 @@ std::string canonical_world_config(const WorldSettings& s, uint16_t journal_port
          (s.prefill_bf16_partials ? " pfb16=1" : "") + (s.prefill_fold_scales ? " pffold=1" : "") +
          (s.prefill_fp8_gemm ? " pffp8=1" : "") + (s.prefill_fp8_per_tensor ? " pfpt=1" : "") +
          (s.prefill_fp8_experts ? " pffp8x=1" : "") +
+         // The output-row exchange changes the rounding of the down
+         // projection, even with the same K/V geometry and model pack.
+         (s.ergo_activation_gather ? " ergo_activation_gather=1" : "") +
          // Expert-parallel routed experts round MoE differently from TP at
          // the same world and KV geometry, so EP carries its own identity
          // (and NVMe cache binding) while TP keeps its existing digest.

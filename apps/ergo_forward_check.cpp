@@ -373,6 +373,8 @@ int main(int argc, char** argv) {
     if (sweep == Sweep::Decode && (!prefetch || !layer_windows))
       throw std::invalid_argument("--tune-decode requires boundary and in-layer windows");
     const auto candidates = dgpp::tuning::sweep_policies(sweep, policies, control, discovery_rounds);
+    if (dgpp::ErgoModel::expert_parallel() && (world < 2 || ergo_activation_gather))
+      throw std::invalid_argument("--expert-parallel requires a multi-rank world without --ergo-activation-gather");
     const char* tag = dgpp::tuning::sweep_tag(sweep);
     if (!candidates.empty()) {
       if ((world != 2 && world != 4) || graph_steps <= 0 || (sweep == Sweep::Prefetch && !prefetch) ||
@@ -482,7 +484,8 @@ int main(int argc, char** argv) {
         bus_options.lane_devices.resize(static_cast<size_t>(lanes));
       bus_options.pair_bulk_segments = collective_transport == "flag";
       const bool partitioned = world == 4 && bus_options.lane_devices.size() == 2 && bus_options.pair_bulk_segments;
-      bus_options.token_owned_graphs = partitioned && (ergo_activation_gather || ergo_token_owned_decode);
+      bus_options.token_owned_graphs = partitioned && !dgpp::ErgoModel::expert_parallel() &&
+                                       (ergo_activation_gather || ergo_token_owned_decode);
       // Match the server. Even when a gather uses a zero-padded fold, the
       // exchange still records three collectives in place of one per layer.
       if (graph_steps > 0 && ergo_activation_gather)

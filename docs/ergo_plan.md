@@ -896,46 +896,28 @@ Open levers, largest first:
 * The shared expert's down projection is the one known-ahead matrix no
   window reaches.
 
-### Whole-expert EP mode (`engine.expert_parallel`)
+### Whole-expert parallelism
 
-Setting `"expert_parallel": true` in `engine` (or `--expert-parallel` on
-`ergo_forward_check`) switches Ergo's 63 MoE layers from tensor-parallel
-intermediate slicing to whole-expert sharding when `world_size > 1` and
-`num_experts % world_size == 0` (64 contiguous whole experts per rank at
-`world_size = 4`, full `local_inter = 4096`). Attention, the dense layer,
-the shared expert, the embeddings, the LM head and the DSpark draft keep
-their TP sharding. `engine.expert_parallel` is mutually exclusive with
-`engine.ergo_activation_gather`.
+Set `engine.expert_parallel` to `true` to distribute whole routed experts
+across two or four ranks. In `ergo_forward_check` use `--expert-parallel`.
+Leave `engine.ergo_activation_gather` off. The two placements require
+different down-projection layouts.
 
-* **No extra collective per layer:** every rank already owns the full
-  output of its local routed experts, so it runs per-expert RMSNorm,
-  `expert_scale`, and router-weighted summation locally
-  (`ergo_moe_ep_combine_routed`), then folds a single `2 * T * H` buffer
-  (`[y_routed | shared_partial]`) across ranks and finishes with
-  `ergo_moe_ep_finish`. That cuts MoE collective traffic by 4.5× (from
-  9 rows/token to 2 rows/token) and shrinks the latency slot by 3×
-  (from `9 * H` to `3 * H`, freeing ~285–500 MiB per node).
-* **Wide-block prefill:** `enqueue_ep_partials_grouped` uses the same
-  128-row `GroupedCore<kBits, 8>` wide blocks (`kWideMinRows = 65`) for
-  both routed and shared experts, with `exl3_preload_grouped_bf16_kernels()`
-  materializing dynamic SMEM attributes up front via `std::call_once`.
-* **Resident cache isolation:** EP images use loader format `3` (versus
-  `1` for TP and `2` for TP activation exchange) so EP and TP resident
-  images coexist cleanly under `~/.cache/dgpp/resident/`. Resident startup
-  takes ~32–36 s because each rank loads a quarter as many routed experts.
-* **Measured impact on four DGX Sparks (`Ergo-EXL3-3.08bpw`, `491,520`
-  FP8 KV, zero swap, pre-v0.3.5 TP baseline):**
-  * At `prefill_chunk_tokens: 1024`, `bulk_pace_gbps: 28`: cold prefill
-    drops from `5.086 / 19.318 / 78.460 s` (TP=4) to
-    `3.665 / 13.579 / 55.423 s` (+39–42%), while C1 decode is 39.05 vs
-    41.37 tok/s (−5.6% from single-token expert skew) and C4 wall rate
-    rises on code/JSON/math (+8.0% / +15.8% / +15.7%).
-  * Using the freed memory headroom for `prefill_chunk_tokens: 2048`
-    (`prefill_idle_budget_tokens: 2048`, `first_token_target_ms: 5000`,
-    `prefix_cache_gib: 0.5`) and `bulk_pace_gbps: 45` pushes cold prefill
-    to `3.286 / 12.197 / 48.924 s` (645 / 695 / 692 tok/s, +58–64% over
-    TP=4) with unchanged C1 decode and zero swap across all four ranks.
-  * On `Ergo-EXL3-3.23bpw`, the saved memory headroom supports raising
-    `kv_capacity` from `180,224` to `212,992` (+18.2%) at zero swap,
-    with cold prefill at `3.616 / 13.470 / 54.211 s` (`chunk = 1024`,
-    `bulk_pace_gbps = 45`) and C1 decode mean 38.64 tok/s.
+At four ranks, each owns 64 contiguous experts with all 4,096 intermediate
+values. The attention layers, dense MLP, shared expert, embeddings, output
+head and DSpark draft keep their tensor-parallel slices. Each rank
+normalizes, scales and combines its local routed results before the fold.
+The fold carries two rows per token, the routed sum and the shared
+expert's partial result. Ordinary TP carries nine. The embedding fold
+sets the latency slot size at three rows per token. Routed work per rank
+depends on which experts the router selects.
+
+The grouped prefill kernels use 64- and 128-row tiles. Eight-bit weights
+use 64-row tiles to fit the device's shared memory. The loader sets the
+kernels' shared-memory attributes before starting the collectives.
+
+The resident layouts use separate format numbers (1 for ordinary TP,
+2 for activation exchange and 3 for EP). The automatic persistent NVMe
+binding also distinguishes all three because the reductions can round
+differently. An existing activation-exchange deployment gets a fresh
+automatic binding on the first boot with this change.
