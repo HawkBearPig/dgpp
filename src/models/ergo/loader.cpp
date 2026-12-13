@@ -8,6 +8,7 @@
 #include "common/cuda_check.hpp"
 #include "common/log.hpp"
 #include "loaders/exl3_build.hpp"
+#include "models/ergo/exponents.hpp"
 
 namespace dgpp {
 namespace {
@@ -126,16 +127,35 @@ struct GlobalsBuild {
     if (start < 0 || count < 0 || count > dim || start > dim - count) fail("slice of '" + name + "' out of bounds");
   }
 
+  template <int Bytes>
+  void decode_table(const std::string& name, size_t row, size_t rows, size_t hidden, void* dst) {
+    const auto span = [&](const char* suffix) {
+      const auto& t = source(name + suffix);
+      return std::span<const uint8_t>(static_cast<const uint8_t*>(t.data), t.nbytes());
+    };
+    const ErgoExponentDecoder decoder(span(".code"), span(".length"));
+    const size_t blocks = rows * hidden / ErgoExponentDecoder::kBlock;
+    const size_t stream_bytes = decoder.decode<Bytes>(
+        span(".raw"), span(".offset"), span(".stream"), row * hidden / ErgoExponentDecoder::kBlock, blocks,
+        {static_cast<uint8_t*>(dst), rows * hidden * Bytes});
+    source_bytes += rows * hidden * (Bytes - 1) + stream_bytes + (blocks + 1) * 4 + 256 * 9;
+  }
+
   void build(const ErgoConfig& cfg, const ErgoLocalGeometry& geo, ErgoGlobalsResident& out) {
     const size_t H = static_cast<size_t>(cfg.hidden_size);
     if (geo.embed_vocab_count > 0) {
-      const ErgoExpectedTensor& e = expected("tok_embeddings.weight");
       const size_t bytes = static_cast<size_t>(geo.embed_vocab_count) * H * 4;
       float* dst = static_cast<float*>(bump.alloc(bytes));
       if (copy) {
-        const TensorInfo& t = source(e.name);
         float* h = bump.host(dst);
-        std::memcpy(h, static_cast<const uint8_t*>(t.data) + static_cast<size_t>(geo.embed_vocab_begin) * H * 4, bytes);
+        if (cfg.exact_top) {
+          decode_table<4>("embedding", geo.embed_vocab_begin, geo.embed_vocab_count, H, h);
+        } else {
+          const auto& e = expected("tok_embeddings.weight");
+          const auto* src = static_cast<const uint8_t*>(source(e.name).data);
+          std::memcpy(h, src + static_cast<size_t>(geo.embed_vocab_begin) * H * 4, bytes);
+          note_read(e, bytes);
+        }
         if (geo.world > 1) {
           const size_t n = static_cast<size_t>(geo.embed_vocab_count) * H;
           for (size_t i = 0; i < n; ++i)
@@ -145,7 +165,6 @@ struct GlobalsBuild {
                    "): the sharded embedding's transport would round it");
         }
       }
-      note_read(e, bytes);
       out.embed = dst;
       out.embed_vocab_begin = geo.embed_vocab_begin;
       out.embed_vocab_count = geo.embed_vocab_count;
@@ -161,7 +180,11 @@ struct GlobalsBuild {
       note_read(e, e.nbytes());
       out.final_norm = dst;
     }
-    if (geo.lm_vocab_count > 0) {
+    if (geo.lm_vocab_count > 0 && cfg.exact_top) {
+      auto* dst = static_cast<uint16_t*>(bump.alloc(static_cast<size_t>(geo.lm_vocab_count) * H * 2));
+      if (copy) decode_table<2>("head", geo.lm_vocab_begin, geo.lm_vocab_count, H, bump.host(dst));
+      out.bf16_head = dst;
+    } else if (geo.lm_vocab_count > 0) {
       out.lm_head = exl3_load_rows(*this, "output", geo.lm_vocab_begin, geo.lm_vocab_count);
     } else {
       out.lm_head = Exl3Matrix{};

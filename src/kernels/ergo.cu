@@ -535,6 +535,75 @@ __device__ __forceinline__ size_t gather_unit(const int32_t* units, int unit_str
                : static_cast<size_t>(rank) * tokens + t;
 }
 
+// The production row gives each thread 32 elements. Keep them live
+// across the reduction to avoid a second read. The accumulator order is
+// thread_squares' and the two norms use the same block_sum as before.
+constexpr int kWideHidden = 8192;
+constexpr int kValues = kWideHidden / kRowThreads;
+
+__device__ __forceinline__ float row_scale(const float (&v)[kValues], float* slot, float eps) {
+  float sum = 0.0f;
+#pragma unroll
+  for (int i = 0; i < kValues; ++i) sum = __fadd_rn(sum, __fmul_rn(v[i], v[i]));
+  return rsqrtf(__fadd_rn(block_sum(sum, slot) / static_cast<float>(kWideHidden), eps));
+}
+
+__device__ __forceinline__ void norm_store(const float (&v)[kValues], const float* weight, uint16_t* out,
+                                            float* slot, float eps) {
+  const float scale = row_scale(v, slot, eps);
+#pragma unroll
+  for (int i = 0; i < kValues; ++i) {
+    const int c = i * kRowThreads + threadIdx.x;
+    out[c] = float_to_bf16_bits(__fmul_rn(__fmul_rn(v[i], scale), weight[c]));
+  }
+}
+
+__global__ __launch_bounds__(kRowThreads) void ergo_norm_wide_kernel(const float* h, const float* weight,
+                                                                    uint16_t* out, float eps) {
+  dgpp_pdl_wait();
+  __shared__ float slot[kRowWarps + 1];
+  const size_t base = static_cast<size_t>(blockIdx.x) * kWideHidden;
+  float v[kValues];
+#pragma unroll
+  for (int i = 0; i < kValues; ++i) v[i] = h[base + i * kRowThreads + threadIdx.x];
+  norm_store(v, weight, out + base, slot, eps);
+}
+
+template <bool Gather, bool Normalize>
+__global__ __launch_bounds__(kRowThreads) void ergo_merge_wide_kernel(
+    const uint16_t* branch, size_t stride, const int32_t* units, int unit_stride, const float* weight,
+    const float* gate_branch, const float* gate_residual, float* h, float eps, const float* next_weight,
+    uint16_t* next) {
+  dgpp_pdl_wait();
+  __shared__ float slot[kRowWarps + 1];
+  const size_t t = blockIdx.x;
+  float v[kValues];
+  if constexpr (Gather) {
+    constexpr int piece = kWideHidden / 4;
+#pragma unroll
+    for (int rank = 0; rank < 4; ++rank) {
+      const uint16_t* run = branch + gather_unit(units, unit_stride, gridDim.x, rank, t) * piece;
+#pragma unroll
+      for (int i = 0; i < piece / kRowThreads; ++i)
+        v[rank * (piece / kRowThreads) + i] = bf16_bits_to_float(run[i * kRowThreads + threadIdx.x]);
+    }
+  } else {
+#pragma unroll
+    for (int i = 0; i < kValues; ++i)
+      v[i] = bf16_bits_to_float(branch[t * stride + i * kRowThreads + threadIdx.x]);
+  }
+  const float scale = row_scale(v, slot, eps);
+  float* row = h + t * kWideHidden;
+#pragma unroll
+  for (int i = 0; i < kValues; ++i) {
+    const int c = i * kRowThreads + threadIdx.x;
+    const float n = __fmul_rn(__fmul_rn(v[i], scale), weight[c]);
+    v[i] = __fadd_rn(__fmul_rn(gate_branch[c], n), __fmul_rn(gate_residual[c], row[c]));
+    row[c] = v[i];
+  }
+  if constexpr (Normalize) norm_store(v, next_weight, next + t * kWideHidden, slot, eps);
+}
+
 __global__ __launch_bounds__(kRowThreads) void ergo_act_pack_kernel(
     const uint16_t* __restrict__ act, size_t act_stride, const int32_t* __restrict__ order,
     int top_k, int routed_piece, int shared_piece, int routed_stride, int shared_off,
@@ -658,6 +727,72 @@ __global__ __launch_bounds__(kRowThreads) void ergo_moe_combine_cols_kernel(
   *o = float_to_bf16_bits(__fadd_rn(routed, zs));
 }
 
+// Assign 128 values per warp. A packet contains an occupancy bit per
+// element and a 16-bit payload offset per warp. Preserve every nonzero
+// bit pattern, including signed zero, subnormals and NaNs.
+constexpr int kActWindows = kErgoActWidth / 128;
+constexpr int kPacketWindows = kErgoPacketRows * kActWindows;
+constexpr int kPayloadStart = kPacketWindows * 9;
+constexpr int kPayloadCapacity = kErgoPacketElems - kPayloadStart;
+static_assert(kActWindows % kRowWarps == 0 && kPayloadCapacity > 0 && kPayloadCapacity < 65536);
+
+__global__ void ergo_sparse_pack_kernel(const uint16_t* wire, const int32_t* units, uint16_t* packets,
+                                        const int32_t* packet_units, uint32_t* counters, int stride,
+                                        int rows, int groups, int rank) {
+  dgpp_pdl_wait();
+  const int lane = threadIdx.x % 32;
+  const int w = blockIdx.x * kRowWarps + threadIdx.x / 32;
+  const int t = w / kActWindows, g = t / kErgoPacketRows;
+  const int j = w % kPacketWindows;
+  const uint16_t* src = wire + gather_unit(units, stride, rows, rank, t) * kErgoActWidth + w % kActWindows * 128;
+  uint16_t* pkt = packets + gather_unit(packet_units, stride, groups, rank, g) * kErgoPacketElems;
+  uint16_t v[4];
+  uint32_t mask[4];
+  int count = 0, index[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    v[i] = src[i * 32 + lane];
+    mask[i] = __ballot_sync(0xffffffffu, v[i] != 0);
+    index[i] = count + __popc(mask[i] & ((1u << lane) - 1));
+    count += __popc(mask[i]);
+  }
+  unsigned base = lane == 0 ? atomicAdd(counters + 4 + g, static_cast<unsigned>(count)) : 0;
+  base = __shfl_sync(0xffffffffu, base, 0);
+  if (base + count > kPayloadCapacity) {
+    // The low BF16 word is 1.0, suitable for the ranks' BF16 sum.
+    if (lane == 0) atomicExch(counters, 0x00003f80u);
+    return;
+  }
+  if (lane == 0) {
+    reinterpret_cast<uint4*>(pkt)[j] = make_uint4(mask[0], mask[1], mask[2], mask[3]);
+    pkt[8 * kPacketWindows + j] = static_cast<uint16_t>(base);
+  }
+#pragma unroll
+  for (int i = 0; i < 4; ++i)
+    if (v[i]) pkt[kPayloadStart + base + index[i]] = v[i];
+}
+
+__global__ void ergo_sparse_unpack_kernel(const uint16_t* packets, const int32_t* packet_units, uint16_t* wire,
+                                          const int32_t* units, int stride, int rows, int groups, int rank) {
+  dgpp_pdl_wait();
+  const int owner = blockIdx.y < static_cast<unsigned>(rank) ? blockIdx.y : blockIdx.y + 1;
+  const int lane = threadIdx.x % 32;
+  const int w = blockIdx.x * kRowWarps + threadIdx.x / 32;
+  const int t = w / kActWindows, g = t / kErgoPacketRows;
+  const int j = w % kPacketWindows;
+  const uint16_t* pkt = packets + gather_unit(packet_units, stride, groups, owner, g) * kErgoPacketElems;
+  uint16_t* dst = wire + gather_unit(units, stride, rows, owner, t) * kErgoActWidth + w % kActWindows * 128;
+  const uint4 m = reinterpret_cast<const uint4*>(pkt)[j];
+  const uint32_t mask[4] = {m.x, m.y, m.z, m.w};
+  int base = kPayloadStart + pkt[8 * kPacketWindows + j];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const int index = base + __popc(mask[i] & ((1u << lane) - 1));
+    dst[i * 32 + lane] = mask[i] & (1u << lane) ? pkt[index] : 0;
+    base += __popc(mask[i]);
+  }
+}
+
 __global__ __launch_bounds__(kRowThreads) void ergo_place_cols_kernel(
     const uint16_t* __restrict__ wire, int unit_elems, int piece, int heavy_until, int hidden,
     const int32_t* __restrict__ units, int unit_stride, int rows, uint16_t* __restrict__ y,
@@ -704,18 +839,39 @@ void ergo_norm_bf16(const float* h, const float* weight, uint16_t* x, int rows, 
                     cudaStream_t stream) {
   if (rows <= 0) return;
   require(h && weight && x && hidden > 0, "ergo_norm_bf16: arguments outside the contract");
-  ergo_norm_bf16_kernel<<<rows, kRowThreads, 0, stream>>>(h, weight, x, hidden, eps);
+  if (hidden == kWideHidden && rows >= kErgoWideMinRows)
+    ergo_norm_wide_kernel<<<rows, kRowThreads, 0, stream>>>(h, weight, x, eps);
+  else
+    ergo_norm_bf16_kernel<<<rows, kRowThreads, 0, stream>>>(h, weight, x, hidden, eps);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
 void ergo_branch_merge(const uint16_t* branch, size_t branch_stride, const float* weight, const float* gate_branch,
-                       const float* gate_residual, float* h, int rows, int hidden, float eps, cudaStream_t stream) {
+                       const float* gate_residual, float* h, int rows, int hidden, float eps, cudaStream_t stream,
+                       const float* next_weight, uint16_t* next) {
   if (rows <= 0) return;
   require(branch && weight && gate_branch && gate_residual && h && hidden > 0 &&
-              branch_stride >= static_cast<size_t>(hidden),
+              branch_stride >= static_cast<size_t>(hidden) && (next_weight == nullptr) == (next == nullptr),
           "ergo_branch_merge: arguments outside the contract");
-  ergo_branch_merge_kernel<<<rows, kRowThreads, 0, stream>>>(branch, branch_stride, weight, gate_branch, gate_residual,
-                                                             h, hidden, eps);
+  if (hidden == kWideHidden && rows >= kErgoWideMinRows && next) {
+    ergo_merge_wide_kernel<false, true><<<rows, kRowThreads, 0, stream>>>(
+        branch, branch_stride, nullptr, 0, weight, gate_branch, gate_residual, h, eps, next_weight, next);
+  } else {
+    ergo_branch_merge_kernel<<<rows, kRowThreads, 0, stream>>>(branch, branch_stride, weight, gate_branch, gate_residual,
+                                                               h, hidden, eps);
+    if (next) ergo_norm_bf16(h, next_weight, next, rows, hidden, eps, stream);
+  }
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+
+void ergo_branch_merge_cols4(const uint16_t* wire, const int32_t* units, int unit_stride, const float* weight,
+                             const float* gate_branch, const float* gate_residual, float* h, int rows, float eps,
+                             cudaStream_t stream) {
+  if (rows <= 0) return;
+  require(wire && weight && gate_branch && gate_residual && h && (!units || unit_stride >= rows),
+          "ergo_branch_merge_cols4: arguments outside the contract");
+  ergo_merge_wide_kernel<true, false><<<rows, kRowThreads, 0, stream>>>(
+      wire, 0, units, unit_stride, weight, gate_branch, gate_residual, h, eps, nullptr, nullptr);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
@@ -931,6 +1087,29 @@ void ergo_moe_combine_cols(const uint16_t* y, const uint16_t* squares, int world
       y, squares, ergo_square_unit_elems(top_k), world, ids, weights, expert_scale, shared_scale,
       out, units, unit_stride, rank, rows, hidden, col0, cols, unit_elems, top_k, eps,
       blocks_per_row, positions);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+
+void ergo_sparse_pack(const uint16_t* wire, const int32_t* units, uint16_t* packets, const int32_t* packet_units,
+                      int packet_count, uint16_t* scratch, int stride, int rows, int rank, cudaStream_t stream) {
+  if (rows <= 0) return;
+  const int groups = (rows + kErgoPacketRows - 1) / kErgoPacketRows;
+  require(wire && packets && scratch && rank >= 0 && rank < 4 && stride >= rows && packet_count >= 4 * groups,
+          "ergo_sparse_pack: invalid geometry");
+  DGPP_CUDA_OK(cudaMemsetAsync(scratch, 0, (groups + 4) * sizeof(uint32_t), stream));
+  DGPP_CUDA_OK(cudaMemsetAsync(packets, 0, static_cast<size_t>(packet_count) * kErgoPacketElems * 2, stream));
+  ergo_sparse_pack_kernel<<<rows * (kActWindows / kRowWarps), kRowThreads, 0, stream>>>(
+      wire, units, packets, packet_units, reinterpret_cast<uint32_t*>(scratch), stride, rows, groups, rank);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+
+void ergo_sparse_unpack(const uint16_t* packets, const int32_t* packet_units, uint16_t* wire, const int32_t* units,
+                        int stride, int rows, int rank, cudaStream_t stream) {
+  if (rows <= 0) return;
+  require(wire && packets && rank >= 0 && rank < 4 && stride >= rows, "ergo_sparse_unpack: invalid geometry");
+  const int groups = (rows + kErgoPacketRows - 1) / kErgoPacketRows;
+  const dim3 grid(rows * (kActWindows / kRowWarps), 3);
+  ergo_sparse_unpack_kernel<<<grid, kRowThreads, 0, stream>>>(packets, packet_units, wire, units, stride, rows, groups, rank);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 

@@ -1,12 +1,13 @@
 #pragma once
-// Expected-tensor table for Amazon Ergo in the EXL3 trellis pack (layout
-// ergoq-1, docs/ergo_plan.md §2): every tensor the pack must contain, its
-// name, dtype and exact shape, derived from the parsed config. The table
+// Expected-tensor table for Amazon Ergo in the EXL3 trellis pack (layouts
+// ergoq-1 and ergoq-2, docs/ergo_plan.md §2). The two exponent streams
+// have data-dependent lengths, checked against the offset tables. The table
 // drives the offline validator, the resident loader and the test fixture.
 //
-// Naming is the pack's, which keeps Amazon's checkpoint keys: layers under
-// `layers.L.`, the globals `tok_embeddings.weight`, `norm.weight` and
-// `output`. A quantized matrix X of input width K and output width N is
+// Layers are under `layers.L.`. Both layouts have `norm.weight`. The
+// original globals are `tok_embeddings.weight` and `output`. In ergoq-2
+// the two tables are `embedding.*` and `head.*` (exponents.hpp).
+// A quantized matrix X of input width K and output width N is
 // the EXL3 quadruple (models/exl3_matrix.hpp)
 //   X.trellis I16 [K/16, N/16, 16 * bits]   X.suh F16 [K]
 //   X.svh     F16 [N]                        X.mul1 I32 []
@@ -26,8 +27,8 @@
 namespace dgpp {
 
 enum class ErgoWeightClass : int {
-  Embed,         // tok_embeddings.weight
-  LmHead,        // output (EXL3)
+  Embed,         // tok_embeddings.weight or embedding.*
+  LmHead,        // output (EXL3) or head.* (exact BF16)
   FinalNorm,     // norm.weight
   LayerNorm,     // attention_norm, post_attention_norm, ffn_norm, post_ffn_norm
   ResidualGate,  // post_attention_residual.scale, post_ffn_residual.scale
@@ -46,6 +47,7 @@ enum class ErgoTensorRole : uint8_t {
   Exl3Suh,
   Exl3Svh,
   Exl3Marker,
+  ExponentStream,  // one U8 vector, {0} in the table until the header is read
 };
 
 struct ErgoExpectedTensor {

@@ -1511,7 +1511,8 @@ struct CollectiveBus::Impl {
   // cell is reused, defer formatting and file I/O until the window ends.
   void collect_flags(BusAllReduceCtl& c, uint32_t elems, const BusTokenPartition* partition) {
     const size_t lanes = lane_count();
-    const uint32_t chunks = bus_write_chunks(elems);
+    const bool compact = partition && partition->one_run_each(elems, opt.world_size);
+    const uint32_t chunks = bus_write_chunks(compact ? partition->width : elems);
     const uint32_t run = static_cast<uint32_t>((chunks + lanes - 1) / lanes);
     const uint32_t len = bus_flag_part_chunks(run);
     const BusWriteBlockRecord* recs = write_recs_of_cell(&c);
@@ -1903,6 +1904,8 @@ struct CollectiveBus::Impl {
   template <bool Partitioned>
   bool post_flag_parts(uint32_t gen, uint32_t row, const uint8_t* src_row, uint32_t elems, uint32_t chunks,
                        int lanes, BusTokenPartition partition) {
+    const bool compact = Partitioned && partition.one_run_each(elems, opt.world_size);
+    if (compact) chunks = bus_write_chunks(partition.width);
     // Send one part on every queue pair before sending the next part.
     // A replicated part chains a flag after its payload. An owned part
     // carries the arrival generation in its last chunk trailer.
@@ -1921,7 +1924,7 @@ struct CollectiveBus::Impl {
           uint32_t part_begin = run_begin + s * part_chunks;
           if (part_begin >= run_end) continue;
           uint32_t part_end = std::min(run_end, part_begin + part_chunks);
-          if constexpr (Partitioned) {
+          if (Partitioned && !compact) {
             partition.clip(elems, opt.world_size, partition.gather ? opt.my_rank : peer_ranks[p], part_begin, part_end);
             if (part_begin >= part_end) continue;
           }

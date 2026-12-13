@@ -270,6 +270,7 @@ class ErgoModel : public SessionModel<ErgoModel> {
   // the contiguous runs.
   const int32_t* gather_layout(GatherMap& map, size_t unit_elems, int T, bool capture);
   void gather(uint16_t* buf, const GatherMap& map, size_t unit_elems, int T, bool capture);
+  bool gather_sparse_activations(const int32_t* act_units, int tokens);
   void enqueue_moe_exchange(const ErgoLayerResident& r, int T, const WalkRows& rows);
   static int gather_slack_units(size_t unit_elems);
   // The units a dealt gather's buffer holds so that every one of W ranks
@@ -347,7 +348,7 @@ class ErgoModel : public SessionModel<ErgoModel> {
     bool out_shares = false, terms_share = false;
   };
   static ExchangeWire exchange_wire(size_t M, size_t W, size_t H, size_t act_unit, size_t cols);
-  GatherMap act_map_, out_map_, squares_map_;
+  GatherMap act_map_, out_map_, squares_map_, packet_map_;
 
   // The MoE layers' expert-view tables: one per MoE layer on a resident
   // stack (written once), one rewritten per layer on a streaming one.

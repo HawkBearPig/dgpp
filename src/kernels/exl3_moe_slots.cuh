@@ -6,10 +6,53 @@
 // equal-expert runs of the expert-sorted order (kernels/moe_launch.hpp).
 #include <cstdint>
 
+#include "kernels/exl3_core.cuh"
 #include "kernels/moe_launch.hpp"
 
 namespace dgpp {
 namespace exl3 {
+
+// Both slot and grouped launches assign a whole block to one expert.
+// Dispatch once per block for mixed widths (kBits == 0), outside the
+// window loop. The fixed-width forms keep compile-time strides.
+template <int kBits, int kMT, int kCap = 8, size_t kBudget = kSmemBudget>
+struct ExpertCore : Core<kBits == 0 ? 4 : kBits, kMT, kCap, kBudget> {
+  template <int Bits>
+  using Form = Core<Bits, kMT, kCap, kBudget>;
+
+  // Ring depths vary with width. The widest form need not use the
+  // most shared memory.
+  static constexpr size_t kSmemBytes = [] {
+    if constexpr (kBits != 0) {
+      return Form<kBits>::kSmemBytes;
+    } else {
+      constexpr size_t a = Form<2>::kSmemBytes, b = Form<3>::kSmemBytes, d = Form<4>::kSmemBytes;
+      return a > b ? (a > d ? a : d) : (b > d ? b : d);
+    }
+  }();
+
+  template <int Bits>
+  __device__ static __forceinline__ void product(uint8_t* smem, const uint16_t* xh, size_t stride, int rows,
+                                                 const MoeExpertView& v, int n0, int k, float (&c)[kMT][2][4]) {
+    const size_t ntb = static_cast<size_t>(k / kExl3Tile) * Form<Bits>::kTileBytes;
+    Form<Bits>::run(smem, xh, stride, rows, v.payload + static_cast<size_t>(n0 / kExl3Tile) * ntb, ntb, 0,
+                    k / kWindowK, c);
+  }
+
+  __device__ static __forceinline__ void run_expert(uint8_t* smem, const uint16_t* xh, size_t stride, int rows,
+                                                    const MoeExpertView& v, int n0, int k, float (&c)[kMT][2][4]) {
+    if constexpr (kBits != 0) {
+      product<kBits>(smem, xh, stride, rows, v, n0, k, c);
+    } else {
+      switch (v.exl3_bits) {
+        case 2: return product<2>(smem, xh, stride, rows, v, n0, k, c);
+        case 3: return product<3>(smem, xh, stride, rows, v, n0, k, c);
+        case 4: return product<4>(smem, xh, stride, rows, v, n0, k, c);
+        default: asm volatile("trap;");
+      }
+    }
+  }
+};
 
 // The view-table base of a slot: its expert's triple, or the shared triple.
 __device__ __forceinline__ int view_base_of(const int32_t* __restrict__ ids, int slot, int top_k,

@@ -1,5 +1,6 @@
 #include "models/ergo/config.hpp"
 
+#include <algorithm>
 #include <cerrno>
 #include <cmath>
 #include <cstdio>
@@ -140,22 +141,72 @@ std::vector<int> width_or_list(const minijson::Value& widths, std::string_view f
   return std::vector<int>(static_cast<size_t>(layers), width(widths, field));
 }
 
+void parse_expert_rows(const minijson::Value& widths, std::string_view field, const ErgoConfig& c,
+                       std::vector<int>& uniform, std::vector<std::vector<int>>& mixed) {
+  const auto* rows = present(widths, field);
+  const std::string name = "quantization_config.widths." + std::string(field);
+  if (!rows || !rows->is_array() || rows->items().size() != static_cast<size_t>(c.num_hidden_layers))
+    reject(name, "expected one entry per layer");
+  uniform.resize(c.num_hidden_layers);
+  mixed.resize(c.num_hidden_layers);
+  for (int l = 0; l < c.num_hidden_layers; ++l) {
+    const auto& row = rows->items()[l];
+    if (!c.is_moe_layer(l)) {
+      if (!row.is_null()) reject(name, "expected null for a dense layer");
+      continue;
+    }
+    if (!row.is_array() || row.items().size() != static_cast<size_t>(c.num_experts))
+      reject(name, std::format("layer {} must list one width per expert", l));
+    std::vector<int> bits;
+    for (const auto& v : row.items()) {
+      if (!v.is_number() || !(v.as_double() == 2 || v.as_double() == 3 || v.as_double() == 4))
+        reject(name, std::format("unsupported width at layer {}, expert {} (expected 2, 3 or 4)", l, bits.size()));
+      bits.push_back(static_cast<int>(v.as_int()));
+    }
+    if (std::all_of(bits.begin(), bits.end(), [&](int b) { return b == bits.front(); }))
+      uniform[l] = bits.front();
+    else
+      mixed[l] = std::move(bits);
+  }
+}
+
 void parse_quantization(const minijson::Value& root, ErgoConfig& c) {
   const minijson::Value* qc = present(root, "quantization_config");
   if (!qc)
     reject("quantization_config",
-           "missing: this family serves the EXL3 trellis packs (quant_method exl3, layout ergoq-1). The BF16, "
+           "missing: this family serves the EXL3 trellis packs (quant_method exl3, layout ergoq-1 or ergoq-2). The BF16, "
            "MXFP8 and MXFP4 releases are not implemented");
   if (!qc->is_object()) reject("quantization_config", "not an object");
   if (const std::string method = optional_string(*qc, "quant_method", ""); method != "exl3")
     reject("quantization_config.quant_method", "only exl3 is implemented, got '" + method + "'");
   if (const std::string book = optional_string(*qc, "codebook", ""); book != "mul1")
     reject("quantization_config.codebook", "only the mul1 codebook is implemented, got '" + book + "'");
-  if (const std::string layout = optional_string(*qc, "layout", ""); layout != "ergoq-1")
-    reject("quantization_config.layout", "only the ergoq-1 tensor layout is implemented, got '" + layout + "'");
+  const std::string layout = optional_string(*qc, "layout", "");
+  c.exact_top = layout == "ergoq-2";
+  if (!c.exact_top && layout != "ergoq-1")
+    reject("quantization_config.layout", "expected ergoq-1 or ergoq-2, got '" + layout + "'");
   const minijson::Value* widths = present(*qc, "widths");
   if (!widths || !widths->is_object()) reject("quantization_config.widths", "missing");
   c.dense_layer_bits = width_or_list(*widths, "dense", c.num_hidden_layers);
+  if (c.exact_top) {
+    if (optional_string(*qc, "top_layout", "") != "exact_exponents_v1")
+      reject("quantization_config.top_layout", "expected exact_exponents_v1");
+    if (optional_string(*qc, "embedding", "") != "fp32_exact")
+      reject("quantization_config.embedding", "expected fp32_exact");
+    if (optional_string(*qc, "head_format", "") != "bf16_exact")
+      reject("quantization_config.head_format", "expected bf16_exact");
+    for (const auto* entry : {present(*widths, "head"), present(*qc, "head_bits")})
+      if (!entry || !entry->is_number() || entry->as_double() != 16)
+        reject("quantization_config.widths.head", "both head widths must be 16");
+    if (c.hidden_size % 256 != 0) reject("hidden_size", "exponent coding needs whole blocks of 256 values per row");
+    for (int l = c.num_dense_blocks; l < c.num_hidden_layers; ++l)
+      if (c.dense_bits(l) != 5 && c.dense_bits(l) != 6)
+        reject("quantization_config.widths.dense", "the shared expert requires 5 or 6 bits");
+    c.head_bits = 16;
+    parse_expert_rows(*widths, "expert_up", c, c.expert_up_bits, c.mixed_up);
+    parse_expert_rows(*widths, "expert_down", c, c.expert_down_bits, c.mixed_down);
+    return;
+  }
   c.head_bits = width(*widths, "head");
   c.expert_up_bits = width_list(*widths, "expert_up", c.num_hidden_layers);
   c.expert_down_bits = width_list(*widths, "expert_down", c.num_hidden_layers);

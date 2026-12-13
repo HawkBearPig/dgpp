@@ -34,13 +34,24 @@
 namespace dgpp {
 
 constexpr int kErgoHeadDim = 128;
+// Register-resident normalization pays off with enough rows to fill the
+// device. Keep the lower-register kernels for small batches and decode.
+constexpr int kErgoWideMinRows = 128;
 
 void ergo_norm_bf16(const float* h, const float* weight, uint16_t* x, int rows, int hidden, float eps,
                     cudaStream_t stream);
 
 // branch: bf16 rows of `hidden` at branch_stride elements.
+// Passing next_weight and next also computes the following input norm.
 void ergo_branch_merge(const uint16_t* branch, size_t branch_stride, const float* weight, const float* gate_branch,
-                       const float* gate_residual, float* h, int rows, int hidden, float eps, cudaStream_t stream);
+                       const float* gate_residual, float* h, int rows, int hidden, float eps, cudaStream_t stream,
+                       const float* next_weight = nullptr, uint16_t* next = nullptr);
+
+// The four equal 2048-column runs of an 8192-wide branch, read directly
+// from the all-gather. Units are rank-major or indexed as in ergo_place_cols.
+void ergo_branch_merge_cols4(const uint16_t* wire, const int32_t* units, int unit_stride, const float* weight,
+                             const float* gate_branch, const float* gate_residual, float* h, int rows, float eps,
+                             cudaStream_t stream);
 
 // inv_freq: fp32 [64], the reference's table (ergo_rope_inv_freq). out:
 // fp32 [rows, 128], pair i of a row at [2 i] (cos) and [2 i + 1] (sin).
@@ -121,6 +132,20 @@ inline int ergo_act_unit_elems(int top_k, int routed_piece, int shared_piece) {
 // sum as the integers 0 to 255, low byte first. A byte is exact as a bf16
 // through a gather and through a fold in which the other ranks hold zeros.
 inline int ergo_square_unit_elems(int top_k) { return ((top_k + 1) * 4 + 7) / 8 * 8; }
+
+// Lossless four-rank bulk gather of squared ReLU outputs. Eight local
+// tokens share a packet. Masks and offsets are opaque bytes, so only
+// a copy-only all-gather may transport them. A nonzero overflow flag
+// on any rank requires the original dense gather on every rank.
+constexpr int kErgoActWidth = 10240;
+constexpr int kErgoPacketRows = 8;
+constexpr int kErgoPacketElems = 32768;
+// Scratch holds 8 BF16 flags followed by one uint32 counter per packet.
+// Pack leaves source intact. Unpack writes only other ranks' pieces.
+void ergo_sparse_pack(const uint16_t* wire, const int32_t* units, uint16_t* packets, const int32_t* packet_units,
+                      int packet_count, uint16_t* scratch, int stride, int rows, int rank, cudaStream_t stream);
+void ergo_sparse_unpack(const uint16_t* packets, const int32_t* packet_units, uint16_t* wire, const int32_t* units,
+                        int stride, int rows, int rank, cudaStream_t stream);
 
 // The slot form's activation rows, by position of `order` (null: the slot
 // index) as the up kernel writes them, into rank `rank`'s units of wire.

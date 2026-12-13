@@ -113,6 +113,30 @@ DGPP_TEST(ergo_config_parses_a_dense_width_for_each_layer) {
   require_refused(edited("\"dense\": 6", "\"dense\": " + too_wide), "quantization_config.widths.dense");
 }
 
+DGPP_TEST(ergo_config_reads_independent_expert_widths) {
+  const auto c = parse(ergo_test::mixed_config_json());
+  require(c.exact_top && c.head_bits == 16, "the exact output matrix");
+  require(c.up_bits(1) == 0 && c.down_bits(1) == 0 && c.up_bits(2) == 3 && c.down_bits(2) == 0,
+          "only uniform projections select fixed-width kernels");
+  for (int e = 0; e < 3; ++e) {
+    require(c.up_bits(1, e) == 2 + e && c.down_bits(1, e) == 4 - e, "mixed widths");
+    require(c.up_bits(2, e) == 3 && c.down_bits(2, e) == (e == 0 ? 2 : 3), "one uniform projection");
+  }
+  const auto changed = [](const std::string& from, const std::string& to) {
+    auto s = ergo_test::mixed_config_json();
+    s.replace(s.find(from), from.size(), to);
+    return s;
+  };
+  require_refused(changed("null", "3"), "widths.expert_up");
+  require_refused(changed("[2,3,4]", "[2,3]"), "widths.expert_up");
+  require_refused(changed("[4,3,2]", "[4,3,5]"), "widths.expert_down");
+  require_refused(changed("[6,5,5]", "[6,4,5]"), "widths.dense");
+  require_refused(changed("bf16_exact", "exl3"), "head_format");
+  require_refused(changed("fp32_exact", "bf16_exact"), "embedding");
+  require_refused(changed("exact_exponents_v1", "unsupported"), "top_layout");
+  require_refused(changed("\"head\":16", "\"head\":6"), "widths.head");
+}
+
 DGPP_TEST(ergo_config_refuses_unsupported_shapes_by_name) {
   require_refused(edited("\"global_attention_scale\": null", "\"global_attention_scale\": 1.5"), "global_attention_scale");
   require_refused(edited("\"head_dim\": 128", "\"head_dim\": 64"), "head_dim");

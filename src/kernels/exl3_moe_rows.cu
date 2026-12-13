@@ -29,7 +29,7 @@ using exl3::view_base_of;
 template <int kRBits, int kSBits, int kMT, int kCap>
 __device__ __forceinline__ void run_matrix(uint8_t* smem, const uint16_t* __restrict__ a, size_t a_stride, int L,
                                            const MoeExpertView& v, bool shared, int n0, int k, float* sC) {
-  using CR = Core<kRBits, kMT, kCap>;
+  using CR = exl3::ExpertCore<kRBits, kMT, kCap>;
   using CS = Core<kSBits, kMT, kCap>;
   const int nwin = k / kWindowK;
   float c[kMT][2][4];
@@ -38,8 +38,7 @@ __device__ __forceinline__ void run_matrix(uint8_t* smem, const uint16_t* __rest
     CS::run(smem, a, a_stride, L, v.payload + static_cast<size_t>(n0 / kExl3Tile) * ntb, ntb, 0, nwin, c);
     CS::fragments_to_smem(sC, c);
   } else {
-    const size_t ntb = static_cast<size_t>(k / kExl3Tile) * CR::kTileBytes;
-    CR::run(smem, a, a_stride, L, v.payload + static_cast<size_t>(n0 / kExl3Tile) * ntb, ntb, 0, nwin, c);
+    CR::run_expert(smem, a, a_stride, L, v, n0, k, c);
     CR::fragments_to_smem(sC, c);
   }
 }
@@ -126,8 +125,9 @@ __global__ __launch_bounds__(kThreads) void exl3_moe_slot_down_rows_kernel(
 
 template <int kR, int kS, int kMT, int kCap = 8>
 constexpr size_t smem_bytes() {
-  return Core<kR, kMT, kCap>::kSmemBytes > Core<kS, kMT, kCap>::kSmemBytes ? Core<kR, kMT, kCap>::kSmemBytes
-                                                             : Core<kS, kMT, kCap>::kSmemBytes;
+  constexpr size_t routed = exl3::ExpertCore<kR, kMT, kCap>::kSmemBytes;
+  constexpr size_t shared = Core<kS, kMT, kCap>::kSmemBytes;
+  return routed > shared ? routed : shared;
 }
 
 template <int kR, int kS, int kMT, int kCap = 8>
@@ -176,7 +176,7 @@ void dispatch_stages(int cap, F&& f) {
   }
 }
 
-// The compiled width pairs: routed 2 to 6, shared 5 or 6.
+// The compiled width pairs: routed 2 to 6 or mixed 2/3/4, shared 5 or 6.
 template <class F>
 void dispatch_widths(int rb, int sb, F&& f) {
   const auto with_shared = [&](auto r) {
@@ -185,6 +185,7 @@ void dispatch_widths(int rb, int sb, F&& f) {
     throw std::invalid_argument("exl3 moe rows: the shared width " + std::to_string(sb) + " is not compiled");
   };
   switch (rb) {
+    case 0: return with_shared(std::integral_constant<int, 0>{});
     case 2: return with_shared(std::integral_constant<int, 2>{});
     case 3: return with_shared(std::integral_constant<int, 3>{});
     case 4: return with_shared(std::integral_constant<int, 4>{});
@@ -197,7 +198,7 @@ void dispatch_widths(int rb, int sb, F&& f) {
 }  // namespace
 
 bool exl3_moe_rows_widths_ok(int routed_bits, int shared_bits) {
-  return routed_bits >= 2 && routed_bits <= 6 && (shared_bits == 5 || shared_bits == 6);
+  return (routed_bits == 0 || (routed_bits >= 2 && routed_bits <= 6)) && (shared_bits == 5 || shared_bits == 6);
 }
 
 void launch_exl3_moe_slot_up_relu2(const uint16_t* xh_u, size_t xh_stride, const int32_t* ids, const int32_t* order,

@@ -107,7 +107,8 @@ constexpr uint32_t kBusGoMagic = 0x4f424744;        // 'DGBO' little-endian
 // older peers before they can disagree on the visibility gate. Version 3
 // (2026-10-19) appends the write ring to the slab layout.
 // Version 5 agrees the bulk segment shape and whether token-owned graph nodes are enabled.
-constexpr uint8_t kBusExchangeVersion = 5;
+// Version 6 stripes a gather of one run per rank within the sender's run.
+constexpr uint8_t kBusExchangeVersion = 6;
 constexpr size_t kBusExchangeHeaderBytes = 32;
 constexpr size_t kBusExchangeLaneBytes = 48;
 constexpr size_t kBusMaxLanes = 2;
@@ -318,6 +319,12 @@ inline size_t bus_write_row_bytes(size_t payload_bytes) {
 struct BusTokenPartition {
   uint32_t width = 0;  // BF16 elements per token, zero for a replicated fold
   bool gather = false;
+  // An activation exchange has one equally sized run per rank. In this
+  // case each sender numbers its chunks from zero in its own receive
+  // ring at the peer. Both lanes can then carry that sender's data.
+  bool one_run_each(uint32_t elems, int world) const {
+    return gather && width && static_cast<uint64_t>(width) * world == elems;
+  }
   DGPP_BUS_HD uint32_t rank_elems(uint32_t elems, uint32_t world) const {
     return ((elems / width + world - 1) / world) * width;
   }

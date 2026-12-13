@@ -162,6 +162,7 @@ void launch_exl3_moe_rotate_segments(const uint16_t* act, size_t act_stride, con
                                      uint16_t* xh1, size_t xh_stride, cudaStream_t stream,
                                      const int32_t* src_rows = nullptr, const MoeGatheredRows& gathered = {},
                                      int top_k = 0);
+// bits == 0 selects each expert view's own width (2, 3 or 4).
 void launch_exl3_moe_grouped_bf16(const uint16_t* xh, size_t xh_stride, const MoeSegment* segs, int n_segs,
                                   int max_rows, const MoeExpertView* views, int which, int bits, uint16_t* out,
                                   size_t out_stride, int n, int k, cudaStream_t stream,

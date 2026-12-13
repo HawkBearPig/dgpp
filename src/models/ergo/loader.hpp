@@ -116,6 +116,7 @@ struct ErgoMoeResident {
   // [hidden / W, I] and [hidden / W, S], the rank's output rows.
   bool down_by_rows = false;
   int64_t local_out = 0;                 // the down matrices' output rows here: hidden, or hidden / W
+  // Zero for up or down selects the width in each routed expert's view.
   int up_bits = 0, down_bits = 0, shared_bits = 0;
   bool expert_parallel = false;          // whole routed experts owned per rank
   int expert_begin = 0;                  // first routed expert owned by this rank
@@ -144,6 +145,7 @@ struct ErgoGlobalsResident {
   int embed_vocab_count = 0;
   const float* final_norm = nullptr;  // F32 [hidden]
   Exl3Matrix lm_head;                 // [lm_vocab_count, hidden]
+  const uint16_t* bf16_head = nullptr;  // ergoq-2, same row partition as lm_head
   int lm_vocab_begin = 0;
   int lm_vocab_count = 0;
   size_t bytes = 0;

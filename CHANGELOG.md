@@ -5,6 +5,21 @@ project procedures and design guidance live in `docs/`.
 
 ## Unreleased
 
+- **Ergo EXL3 v2 runs on four Sparks.** The
+  [four-node template](deploy/cluster_ergo_exl3-3.08bpw-v2_w4.example.json)
+  serves `HawkBearPig/Ergo-EXL3-3.08bpw-v2` with the English/code DSpark
+  draft. The loader restores the exact FP32 embedding and BF16 output
+  weights. The GPU reads each routed expert's up and down projections
+  at their own 2, 3 or 4 bits per weight. The template reserves 327,680
+  shared FP8 KV tokens for four request slots. See the
+  [model card](docs/model_cards/Ergo-EXL3-3.08bpw-v2.md).
+- **Ergo uses both links for equal-size activation gathers.** Each rank
+  splits its own data across the links. Large prefills fuse residual
+  updates with normalization and send squared ReLU activations in lossless
+  packets. If a packet fills up, all ranks send the original activations
+  for that layer. The bus protocol is now version 6. Upgrade all ranks
+  together before starting a deployment.
+
 - **The activation exchange works at an uneven world.**
   `engine.ergo_activation_gather` refused a world that does not divide the
   hidden size. One layout per world now gives every rank's unit the same

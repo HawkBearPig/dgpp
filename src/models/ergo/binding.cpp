@@ -60,8 +60,8 @@ std::vector<ErgoExpectedTensor> ergo_expected_layer_tensors(const ErgoConfig& cf
   add_exl3(out, f + "shared_down_proj", S, H, cfg.dense_bits(layer), ErgoWeightClass::SharedExpert, layer);
   for (int e = 0; e < cfg.num_experts; ++e) {
     const std::string id = "." + std::to_string(e);
-    add_exl3(out, f + "up_proj" + id, H, I, cfg.up_bits(layer), ErgoWeightClass::RoutedExpert, layer, e);
-    add_exl3(out, f + "down_proj" + id, I, H, cfg.down_bits(layer), ErgoWeightClass::RoutedExpert, layer, e);
+    add_exl3(out, f + "up_proj" + id, H, I, cfg.up_bits(layer, e), ErgoWeightClass::RoutedExpert, layer, e);
+    add_exl3(out, f + "down_proj" + id, I, H, cfg.down_bits(layer, e), ErgoWeightClass::RoutedExpert, layer, e);
   }
   return out;
 }
@@ -69,9 +69,21 @@ std::vector<ErgoExpectedTensor> ergo_expected_layer_tensors(const ErgoConfig& cf
 std::vector<ErgoExpectedTensor> ergo_expected_global_tensors(const ErgoConfig& cfg) {
   TensorList out;
   const int64_t H = cfg.hidden_size, V = cfg.vocab_size;
-  add(out, "tok_embeddings.weight", DType::F32, {V, H}, ErgoWeightClass::Embed, -1);
+  if (cfg.exact_top) {
+    const auto table = [&](const std::string& name, int raw_bytes, ErgoWeightClass cls) {
+      add(out, name + ".raw", DType::U8, {V, H, raw_bytes}, cls, -1);
+      add(out, name + ".code", DType::I64, {256}, cls, -1);
+      add(out, name + ".length", DType::U8, {256}, cls, -1);
+      add(out, name + ".offset", DType::I32, {V * H / 256 + 1}, cls, -1);
+      add(out, name + ".stream", DType::U8, {0}, cls, -1, -1, ErgoTensorRole::ExponentStream);
+    };
+    table("embedding", 3, ErgoWeightClass::Embed);
+    table("head", 1, ErgoWeightClass::LmHead);
+  } else {
+    add(out, "tok_embeddings.weight", DType::F32, {V, H}, ErgoWeightClass::Embed, -1);
+  }
   add(out, "norm.weight", DType::F32, {H}, ErgoWeightClass::FinalNorm, -1);
-  add_exl3(out, "output", H, V, cfg.head_bits, ErgoWeightClass::LmHead, -1);
+  if (!cfg.exact_top) add_exl3(out, "output", H, V, cfg.head_bits, ErgoWeightClass::LmHead, -1);
   return out;
 }
 
@@ -116,7 +128,14 @@ ErgoBindReport ergo_validate_binding(const ErgoConfig& cfg,
       push_error(std::format("'{}' dtype {} != expected {}", e.name, dtype_name(it->second.dtype), dtype_name(e.dtype)));
       continue;
     }
-    if (it->second.shape != e.shape) {
+    const auto& shape = it->second.shape;
+    if (e.role == ErgoTensorRole::ExponentStream) {
+      if (shape.size() != 1 || shape[0] < 1 || shape[0] > INT32_MAX) {
+        ++rep.shape_mismatch;
+        push_error(std::format("'{}' must be a nonempty byte vector with signed 32-bit offsets", e.name));
+        continue;
+      }
+    } else if (shape != e.shape) {
       ++rep.shape_mismatch;
       push_error(std::format("'{}' shape {} != expected {}", e.name, shape_str(it->second.shape), shape_str(e.shape)));
       continue;

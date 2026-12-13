@@ -493,12 +493,17 @@ int main(int argc, char** argv) {
       else if (graph_steps > 0 && requests > 1 && bus_options.token_owned_graphs)
         bus_options.graph_nodes_per_variant += cfg.num_moe_layers();
       bus = std::make_unique<dgpp::net::CollectiveBus>(bus_options);
-      std::string err;
-      if (!bus->start(&err)) throw std::runtime_error("rank " + std::to_string(rank) + " bus start: " + err);
-      // The first fold waits for the slowest rank's load (a first boot
-      // decodes the pack's slices and writes the resident image).
       reducer = std::make_unique<dgpp::BusBoundaryReducer>(*bus, 3600000);
     }
+    // The model constructor needs the reducer's geometry and binds its
+    // stream, but issues no collectives. Rendezvous after loading so a
+    // faster disk cannot run the first GPU receive into its inactivity
+    // deadline while another rank is still writing the resident image.
+    const auto start_bus = [&] {
+      if (!bus) return;
+      std::string err;
+      if (!bus->start(&err)) throw std::runtime_error("rank " + std::to_string(rank) + " bus start: " + err);
+    };
     {
       dgpp::L2PrefetchSettings s = dgpp::l2_prefetch_settings();
       s.enabled = prefetch;
@@ -513,6 +518,7 @@ int main(int argc, char** argv) {
       // The fold alone: stream-ordered collectives back to back on one
       // stream, the form a decode step records, with nothing else running.
       if (world < 2) throw std::runtime_error("--fold-bench needs a world of two or more");
+      start_bus();
       cudaStream_t stream = nullptr;
       DGPP_CUDA_OK(cudaStreamCreate(&stream));
       dgpp::BusStreamReducer stream_folds(*bus, 600000);
@@ -557,6 +563,7 @@ int main(int argc, char** argv) {
                           /*max_requests=*/requests, /*mtp=*/false, decode_rows,
                           /*serving_logits=*/graph_steps > 0, draft_dir, kv_format, draft_weights == "fp8");
     model.set_layer_windows(layer_windows);
+    start_bus();
     const auto t1 = std::chrono::steady_clock::now();
     std::printf("boot %.1f s\n", ms(t0, t1) / 1000.0);
     std::fflush(stdout);

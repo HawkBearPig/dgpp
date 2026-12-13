@@ -141,7 +141,7 @@ float row_scale(int r) { return r % 5 == 2 ? 3.0e4f : r % 5 == 3 ? 2.0e-7f : 1.0
 void test_norm() {
   Rng rng(0xE460);
   for (const int hidden : {8192, 2048, 1000}) {
-    const int rows = 7;
+    const int rows = hidden == 8192 ? dgpp::kErgoWideMinRows + 1 : 7;
     std::vector<float> h(static_cast<size_t>(rows) * hidden);
     for (int r = 0; r < rows; ++r)
       for (int c = 0; c < hidden; ++c)
@@ -174,7 +174,7 @@ void test_norm() {
 void test_merge() {
   Rng rng(0xE461);
   for (const int hidden : {8192, 2048}) {
-    const int rows = 6;
+    const int rows = hidden == 8192 ? dgpp::kErgoWideMinRows : 6;
     const size_t stride = static_cast<size_t>(hidden) + 24;
     std::vector<uint16_t> b(static_cast<size_t>(rows) * stride, 0x7FC0);  // the padding is never read
     for (int r = 0; r < rows; ++r)
@@ -206,6 +206,91 @@ void test_merge() {
     Dev<float> dw(w), dgb(gb), dgr(gr), dh(h);
     dgpp::ergo_branch_merge(db.p, stride, dw.p, dgb.p, dgr.p, dh.p, rows, hidden, kEps, 0);
     require_same(dh.get(), want, "merge at hidden " + std::to_string(hidden));
+    Dev<float> fused(h);
+    Dev<uint16_t> next(h.size()), reference(h.size());
+    dgpp::ergo_norm_bf16(dh.p, dgb.p, reference.p, rows, hidden, kEps, 0);
+    dgpp::ergo_branch_merge(db.p, stride, dw.p, dgb.p, dgr.p, fused.p, rows, hidden, kEps, 0, dgb.p, next.p);
+    require_same(fused.get(), want, "fused merge residual");
+    require_same(next.get(), reference.get(), "fused merge norm");
+    if (hidden == 8192) {
+      for (bool mapped : {false, true}) {
+        const int pitch = rows + 3;
+        std::vector<int32_t> map(4 * pitch, -1);
+        std::vector<uint16_t> wire(h.size());
+        for (int rank = 0; rank < 4; ++rank) {
+          for (int r = 0; r < rows; ++r) {
+            const int unit = mapped ? 4 * (rows - 1 - r) + rank : rank * rows + r;
+            map[rank * pitch + r] = unit;
+            std::copy_n(b.data() + r * stride + rank * 2048, 2048, wire.data() + unit * 2048);
+          }
+        }
+        Dev<uint16_t> gathered(wire);
+        Dev<int32_t> units(map);
+        Dev<float> residual(h);
+        dgpp::ergo_branch_merge_cols4(gathered.p, mapped ? units.p : nullptr, pitch, dw.p, dgb.p, dgr.p,
+                                      residual.p, rows, kEps, 0);
+        require_same(residual.get(), want, "merge from activation exchange");
+      }
+    }
+  }
+}
+
+// Four local packet builders and a byte-copy gather. Exercise the last
+// partial group, unaligned bit masks, signed zero and arbitrary BF16 bits.
+void test_sparse_exchange() {
+  constexpr int width = dgpp::kErgoActWidth;
+  constexpr int packet = dgpp::kErgoPacketElems;
+  constexpr int group = dgpp::kErgoPacketRows;
+  for (const int rows : {1, 16, 19}) {
+    const int groups = (rows + group - 1) / group, stride = rows + 1;
+    const bool mapped = rows > 1;
+    std::vector<int32_t> map(4 * stride, -1), packed_map(4 * stride, -1);
+    std::vector<uint16_t> expected(4 * rows * width), gathered(4 * groups * packet);
+    for (int rank = 0; rank < 4; ++rank) {
+      for (int t = 0; t < rows; ++t) {
+        const int u = mapped ? 4 * (rows - 1 - t) + rank : rank * rows + t;
+        map[rank * stride + t] = u;
+        for (int j = 0; j < width; ++j) {
+          if ((j + 7 * u) % 5 == 0) expected[u * width + j] = static_cast<uint16_t>(u * width + j);
+        }
+        expected[u * width + 31] = 0x8000;
+        expected[u * width + 32] = 0x7fc1;
+      }
+      for (int g = 0; g < groups; ++g)
+        packed_map[rank * stride + g] = mapped ? 4 * g + rank : rank * groups + g;
+    }
+    Dev<int32_t> raw(map), small(packed_map);
+    const int32_t* units = mapped ? raw.p : nullptr;
+    const int32_t* packet_units = mapped ? small.p : nullptr;
+    Dev<uint16_t> wire(expected), packets(gathered.size()), flags(8 + groups * 2);
+    for (int rank = 0; rank < 4; ++rank) {
+      dgpp::ergo_sparse_pack(wire.p, units, packets.p, packet_units, groups * 4, flags.p, stride, rows, rank, 0);
+      if (flags.get()[0]) throw std::runtime_error("unexpected overflow packing sparse rows");
+      const auto data = packets.get();
+      for (int g = 0; g < groups; ++g) {
+        const int start = packed_map[rank * stride + g] * packet;
+        std::copy_n(data.data() + start, packet, gathered.data() + start);
+      }
+    }
+    packets.put(gathered);
+    for (int rank = 0; rank < 4; ++rank) {
+      std::vector<uint16_t> local(expected.size(), 0xffff);
+      for (int t = 0; t < rows; ++t) {
+        const int start = map[rank * stride + t] * width;
+        std::copy_n(expected.data() + start, width, local.data() + start);
+      }
+      wire.put(local);
+      dgpp::ergo_sparse_unpack(packets.p, packet_units, wire.p, units, stride, rows, rank, 0);
+      require_same(wire.get(), expected, "remote activation pieces");
+    }
+    if (rows >= group) {
+      for (int t = 0; t < group; ++t)
+        std::fill_n(expected.data() + map[stride + t] * width, width, 0x3f80);
+      wire.put(expected);
+      dgpp::ergo_sparse_pack(wire.p, units, packets.p, packet_units, groups * 4, flags.p, stride, rows, 1, 0);
+      if (flags.get()[0] != 0x3f80) throw std::runtime_error("missing dense fallback flag");
+      require_same(wire.get(), expected, "input preserved for dense fallback");
+    }
   }
 }
 
@@ -671,15 +756,16 @@ void test_moe_rows() {
   Rng rng(0xE466);
   const int H = 1024, I = 256, I_s = 512, E = 6, K = 3, inter_max = std::max(I, I_s);
   const int max_tokens = 200, max_slots = 64 * (K + 1);  // the slot launches take up to 64 token rows
-  for (const MoeCase& mc : {MoeCase{2, 3, 6}, MoeCase{3, 4, 6}, MoeCase{4, 4, 5}, MoeCase{5, 6, 5}, MoeCase{6, 2, 6}}) {
+  for (const MoeCase& mc : {MoeCase{2, 3, 6}, MoeCase{3, 4, 6}, MoeCase{4, 4, 5}, MoeCase{5, 6, 5}, MoeCase{6, 2, 6},
+                            MoeCase{0, 0, 5}, MoeCase{0, 3, 6}, MoeCase{3, 0, 5}}) {
     require(dgpp::exl3_moe_rows_widths_ok(mc.up_bits, mc.shared_bits) && dgpp::exl3_moe_rows_widths_ok(mc.down_bits, mc.shared_bits),
             "the case's widths are compiled");
     std::vector<DevMatrix> up, down;
     up.reserve(E + 1);
     down.reserve(E + 1);
     for (int e = 0; e < E; ++e) {
-      up.emplace_back(rng, I, H, mc.up_bits);
-      down.emplace_back(rng, H, I, mc.down_bits);
+      up.emplace_back(rng, I, H, mc.up_bits ? mc.up_bits : 2 + e % 3);
+      down.emplace_back(rng, H, I, mc.down_bits ? mc.down_bits : 4 - e % 3);
     }
     up.emplace_back(rng, I_s, H, mc.shared_bits);    // the shared expert
     down.emplace_back(rng, H, I_s, mc.shared_bits);
@@ -852,6 +938,21 @@ void test_moe_rows() {
       dgpp::launch_exl3_moe_grouped_bf16(dgact.p, Is, dsegs.p, E, longest, dviews.p, 2, mc.down_bits, dgroutes.p, Hs, H, I, 0);
       dgpp::launch_exl3_moe_grouped_bf16(dgact.p, Is, shared, 1, T, dviews.p, 2, mc.shared_bits, dgroutes.p, Hs, H, I_s, 0);
       const std::vector<uint16_t> grouped = dgroutes.get();
+      // Mapped stores and both tile sizes must produce the same rows.
+      if (mc.down_bits == 0) {
+        std::vector<int32_t> reverse(routed);
+        for (int r = 0; r < routed; ++r) reverse[r] = routed - 1 - r;
+        Dev<int32_t> dmap(reverse);
+        for (int rows : {64, 128}) {
+          Dev<uint16_t> mapped(static_cast<size_t>(routed) * Hs);
+          dgpp::launch_exl3_moe_grouped_bf16(dgact.p, Is, dsegs.p, E, longest, dviews.p, 2, mc.down_bits, mapped.p,
+                                            Hs, H, I, 0, dmap.p, rows);
+          const auto result = mapped.get();
+          for (int r = 0; r < routed; ++r)
+            require(std::memcmp(grouped.data() + r * Hs, result.data() + reverse[r] * Hs, Hs * 2) == 0,
+                    "mixed widths with mapped stores");
+        }
+      }
       const std::vector<int32_t> slot_row = dslot_row.get();
       for (int t = 0; t < T; ++t)
         for (int j = 0; j <= K; ++j) {
@@ -894,6 +995,7 @@ int main() {
     void (*fn)();
   };
   const Case cases[] = {{"norm into a branch", test_norm},
+                        {"sparse activation exchange", test_sparse_exchange},
                         {"branch merge", test_merge},
                         {"rotary table", test_rope},
                         {"qkv finish", test_qkv_finish},

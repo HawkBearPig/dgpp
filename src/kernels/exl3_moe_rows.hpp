@@ -14,7 +14,8 @@
 // entries per expert with the shared expert's triple at shared_view_base:
 // entry + 1 is the up matrix, entry + 2 the down matrix, entry + 0 is not
 // read. Each matrix carries its own width and geometry in its view; a
-// launch takes the routed experts' width and the shared expert's.
+// launch takes the routed experts' width and the shared expert's. Zero
+// for routed_bits selects each routed view's own width (2, 3 or 4).
 //
 // Per row the chain is the EXL3 core's (kernels/exl3_core.cuh) whatever
 // rows share the launch:

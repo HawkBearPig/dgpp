@@ -18,6 +18,19 @@
 namespace dgpp {
 namespace {
 
+// DSpark can reuse the target head. Keep the same logits path for
+// drafts, ordinary decode and packed verification rows.
+void project_ergo_logits(const ErgoGlobalsResident& globals, const ErgoGemmWorkspace& gw, const uint16_t* hidden,
+                         float* logits, int rows, int hidden_size, cudaStream_t stream) {
+  const int vocab = globals.lm_vocab_count;
+  if (globals.bf16_head) {
+    launch_mma_gemv_bf16_f32(hidden, hidden_size, globals.bf16_head, logits, rows, vocab, hidden_size, vocab, stream);
+  } else {
+    launch_exl3_gemm_f32(hidden, hidden_size, globals.lm_head, logits, rows, vocab, hidden_size, vocab,
+                         stream, gw.ws, gw.bytes);
+  }
+}
+
 template <class T>
 T* dev_alloc(size_t n) {
   T* p = nullptr;
@@ -211,6 +224,7 @@ ErgoModel::ErgoModel(const ErgoConfig& cfg, const std::string& checkpoint_dir, i
       routes_ = dev_alloc<uint16_t>(M * R * cols);
       act_map_.cap = static_cast<int>(gather_units_cap(W, M, act_unit));
       out_map_.cap = static_cast<int>(gather_units_cap(W, M, out_unit));
+      packet_map_.cap = static_cast<int>(gather_units_cap(W, M, kErgoPacketElems));
       const ExchangeWire wire = exchange_wire(M, W, H, act_unit, out_unit);
       act_wire_ = dev_alloc<uint16_t>(wire.act_elems);
       // A layer's activation pieces are spent once its down projections have
@@ -223,7 +237,7 @@ ErgoModel::ErgoModel(const ErgoConfig& cfg, const std::string& checkpoint_dir, i
       DGPP_CUDA_OK(cudaMemset(squares_, 0, W * M * sq_unit * 2));
       // The embedding's terms are folded before the first layer runs.
       if (wire.terms_share) terms_ = act_wire_;
-      for (GatherMap* m : {&act_map_, &out_map_}) {
+      for (GatherMap* m : {&act_map_, &out_map_, &packet_map_}) {
         m->d = dev_alloc<int32_t>(W * M);
         m->h = pinned_alloc<int32_t>(W * M);
       }
@@ -343,9 +357,7 @@ ErgoModel::ErgoModel(const ErgoConfig& cfg, const std::string& checkpoint_dir, i
         host.exl3_ws_bytes = kDraftWorkspaceBytes;
       }
       host.head = [this](const uint16_t* hidden, float* out, int rows) {
-        const int V = lm_vocab_count_;
-        launch_exl3_gemm_f32(hidden, static_cast<size_t>(cfg_.hidden_size), globals_.lm_head, out, rows, V,
-                             cfg_.hidden_size, static_cast<size_t>(V), stream_, gw_.ws, gw_.bytes);
+        project_ergo_logits(globals_, gw_, hidden, out, rows, cfg_.hidden_size, stream_);
       };
       df_.init(host, *draft,
                load_ergo_dspark(*draft, draft_dir, stream_, tp_rank, tp_world_, draft_fp8, draft_row0,
@@ -372,7 +384,7 @@ ErgoModel::~ErgoModel() {
   if (terms_ != act_wire_) cudaFree(terms_);
   cudaFree(act_wire_);
   cudaFree(squares_);
-  for (GatherMap* m : {&act_map_, &out_map_}) {
+  for (GatherMap* m : {&act_map_, &out_map_, &packet_map_}) {
     cudaFree(m->d);
     cudaFreeHost(m->h);
   }
@@ -485,8 +497,8 @@ ErgoModel::MemoryPlan ErgoModel::plan_memory(const ErgoConfig& cfg, int max_toke
       const size_t sq_unit = static_cast<size_t>(ergo_square_unit_elems(cfg.num_experts_per_tok));
       const ExchangeWire wire = exchange_wire(M, W, H, act_unit, static_cast<size_t>(xl.out_unit));
       dev += M * R * cols * 2 + wire.act_elems * 2 + (wire.out_shares ? 0 : wire.out_elems * 2) + W * M * sq_unit * 2 +
-             2 * W * M * 4;
-      core_pin += 2 * W * M * 4;
+             3 * W * M * 4;
+      core_pin += 3 * W * M * 4;
       terms_own = !wire.terms_share;
     } else if (moe_layers > 0 && geo.expert_parallel) {
       const size_t route_rows = std::max(M * K, std::min<size_t>(M, ErgoMoeLayer::kGroupTokens) * R);
@@ -725,9 +737,34 @@ void ErgoModel::gather(uint16_t* buf, const GatherMap& map, size_t unit_elems, i
   fold(buf, world_ * T, static_cast<int>(unit_elems), false);
 }
 
+// A four-way prefill has 10240 squared ReLU values per rank and token.
+// Reuse the upcoming down projection's route buffer for a smaller
+// copy-only gather. All ranks agree on overflow before choosing either
+// collective. The original activation pieces are intact for fallback.
+bool ErgoModel::gather_sparse_activations(const int32_t* act_units, int tokens) {
+  if (!act_units || world_ != 4 || tokens < 384 || cfg_.hidden_size != 8192 ||
+      cfg_.num_experts_per_tok != 8 || moe_->act_unit_elems() != kErgoActWidth ||
+      moe_->out_unit_elems() != 2048)
+    return false;
+  const int groups = (tokens + kErgoPacketRows - 1) / kErgoPacketRows;
+  const int32_t* packet_units = gather_layout(packet_map_, kErgoPacketElems, groups, false);
+  const size_t capacity = static_cast<size_t>(tokens) * moe_->routes_per_token() * moe_->out_unit_elems();
+  if (!packet_units || static_cast<size_t>(packet_map_.units) * kErgoPacketElems > capacity) return false;
+  ergo_sparse_pack(act_wire_, act_units, routes_, packet_units, packet_map_.units, squares_, max_tokens_,
+                   tokens, rank_, stream_);
+  fold(squares_, 1, 8, false);
+  uint16_t overflow;
+  DGPP_CUDA_OK(cudaMemcpyAsync(&overflow, squares_, sizeof(overflow), cudaMemcpyDeviceToHost, stream_));
+  DGPP_CUDA_OK(cudaStreamSynchronize(stream_));
+  if (overflow != 0) return false;
+  gather(routes_, packet_map_, kErgoPacketElems, groups, false);
+  ergo_sparse_unpack(routes_, packet_units, act_wire_, act_units, max_tokens_, tokens, rank_, stream_);
+  return true;
+}
+
 // A MoE layer's branch: the ranks' activation pieces gathered, each rank's
 // columns of the route rows, those rows' sums of squares gathered, the
-// combine over the rank's columns, and the columns gathered into y_.
+// combine over the rank's columns, and the gathered columns merged into the residual.
 void ErgoModel::enqueue_moe_exchange(const ErgoLayerResident& r, int T, const WalkRows& rows) {
   const int64_t* positions = rows.decode || (rows.run && rows.run->decode_spans) ? rows.pos : nullptr;
   const size_t act_unit = static_cast<size_t>(moe_->act_unit_elems());
@@ -736,7 +773,8 @@ void ErgoModel::enqueue_moe_exchange(const ErgoLayerResident& r, int T, const Wa
   const MoeExpertView* views = views_of(r, rows.capture);
   const int32_t* act_units = gather_layout(act_map_, act_unit, T, rows.capture);
   moe_->enqueue_up_pieces(r.moe_w, views, x_, T, act_wire_, act_units, routes_, stream_, positions);
-  gather(act_wire_, act_map_, act_unit, T, rows.capture);
+  if (rows.capture || rows.decode || !gather_sparse_activations(act_units, T))
+    gather(act_wire_, act_map_, act_unit, T, rows.capture);
   moe_->enqueue_down_cols(r.moe_w, views, T, act_wire_, act_units, routes_, squares_, stream_, positions);
   if (rows.decode) prefetch_attention_side(r.layer + 1);
   gather_layout(squares_map_, static_cast<size_t>(moe_->square_unit_elems()), T, rows.capture);
@@ -744,8 +782,16 @@ void ErgoModel::enqueue_moe_exchange(const ErgoLayerResident& r, int T, const Wa
   const int32_t* out_units = gather_layout(out_map_, cols, T, rows.capture);
   moe_->enqueue_combine_cols(r.moe_w, routes_, squares_, T, out_wire_, out_units, stream_, positions);
   gather(out_wire_, out_map_, cols, T, rows.capture);
+  if (T >= kErgoWideMinRows && world_ == 4 && cfg_.hidden_size == 8192 && cols == 2048 && xl.out_piece == 2048 &&
+      !xl.out_heavy_until) {
+    ergo_branch_merge_cols4(out_wire_, out_units, max_tokens_, r.post_ffn_norm, r.ffn_gate.branch,
+                            r.ffn_gate.residual, resid_, T, cfg_.rms_norm_eps, stream_);
+    return;
+  }
   ergo_place_cols(out_wire_, xl.out_unit, xl.out_piece, xl.out_heavy_until, cfg_.hidden_size,
                   out_units, max_tokens_, T, y_, stream_);
+  ergo_branch_merge(y_, cfg_.hidden_size, r.post_ffn_norm, r.ffn_gate.branch, r.ffn_gate.residual, resid_, T,
+                    cfg_.hidden_size, cfg_.rms_norm_eps, stream_);
 }
 
 // ---------------------------------------------------------------------------
@@ -840,7 +886,10 @@ void ErgoModel::prefetch_attention_side(int layer) {
   if (layer >= cfg_.num_hidden_layers) {
     prefetch_.open_window(stream_, prefetch_window_bytes_, attention_rate_);
     prefetch_.add(globals_.final_norm, H * 4);
-    prefetch_matrix(globals_.lm_head);
+    if (globals_.bf16_head)
+      prefetch_.add(globals_.bf16_head, static_cast<size_t>(globals_.lm_vocab_count) * H * 2);
+    else
+      prefetch_matrix(globals_.lm_head);
     return;
   }
   if (loader_.residency() != ErgoResidency::Resident) return;
@@ -997,11 +1046,12 @@ void ErgoModel::enqueue_layer(const ErgoLayerResident& r, int T, const WalkRows&
     if (rows.decode && !windows.beside_output.issued) prefetch_ffn_side(r);
   }
   fold(attn_out, T, H, rows.capture);  // wo's partial
+  const bool need_ffn = r.moe || !ep_only_;
   ergo_branch_merge(attn_out, static_cast<size_t>(H), r.post_attention_norm, r.attention_gate.branch,
-                    r.attention_gate.residual, resid_, T, H, eps, stream_);
+                    r.attention_gate.residual, resid_, T, H, eps, stream_, need_ffn ? r.ffn_norm : nullptr,
+                    need_ffn ? x_ : nullptr);
   if (capturing_states_) capture_state(captured_mid_states_, T);
   // ---- the MLP / MoE branch ---------------------------------------------------
-  if (r.moe || !ep_only_) ergo_norm_bf16(resid_, r.ffn_norm, x_, T, H, eps, stream_);
   const uint16_t* branch = nullptr;
   if (!r.moe) {
     uint16_t* ffn_out = stage(y_, T, H, rows.capture);
@@ -1015,7 +1065,7 @@ void ErgoModel::enqueue_layer(const ErgoLayerResident& r, int T, const WalkRows&
     branch = ffn_out;
   } else if (moe_->exchanges_activations()) {
     enqueue_moe_exchange(r, T, rows);
-    branch = y_;
+    return;
   } else if (r.moe_w.expert_parallel) {
     uint16_t* ep_buf = stage(ep_buf_, 2 * T, H, rows.capture);
     const int64_t* positions = rows.decode || (rows.run && rows.run->decode_spans) ? rows.pos : nullptr;
@@ -1108,9 +1158,8 @@ ErgoModel::Outputs ErgoModel::run_rows(const RowRun& run) {
   const int V = lm_vocab_count_;
   const bool packed_logits = project_head_rows(run, [&](int input_row, int output_row, int n) {
     if (V == 0) return;
-    launch_exl3_gemm_f32(h_ + static_cast<size_t>(input_row) * H, static_cast<size_t>(H), globals_.lm_head,
-                         logits_ + static_cast<size_t>(output_row) * V, n, V, H, static_cast<size_t>(V), stream_,
-                         gw_.ws, gw_.bytes);
+    project_ergo_logits(globals_, gw_, h_ + static_cast<size_t>(input_row) * H,
+                         logits_ + static_cast<size_t>(output_row) * V, n, H, stream_);
   });
   if (df_.on()) df_.store_features(T, in.req_ids, in.pos);
   if (run.decode) prefetch_.join(stream_);

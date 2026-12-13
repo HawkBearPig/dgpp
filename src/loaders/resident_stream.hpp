@@ -963,7 +963,9 @@ ReplicatedDigest ResidentLayerStream<F>::compute_replicated_digest() const {
   uint64_t g = 0;
   for (const Expected& e : F::global_table(cfg_)) {
     const TensorInfo& t = lookup(e.name);
-    const size_t bytes = e.nbytes();
+    // Global encodings can be variable-length (Ergo's exponent streams).
+    // Hash the complete validated source span on each rank.
+    const size_t bytes = t.nbytes();
     g += fnv1a(t.data, bytes, fnv1a(e.name.data(), e.name.size(), 1469598103934665603ull));
     d.bytes += bytes;
     ++d.tensors;

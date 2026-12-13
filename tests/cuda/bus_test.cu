@@ -1293,7 +1293,8 @@ void partition_replay_cases(CollectiveBus& bus, int rank) {
       throw std::runtime_error("invalid token partition accepted or misdiagnosed");
   std::mt19937 random(0xd6f04);
   std::vector<std::pair<unsigned, unsigned>> shapes{
-      {1, 8}, {2, 120}, {3, 248}, {5, 256}, {7, 496}, {8, 8192}, {16, 16384}};
+      {1, 8}, {2, 120}, {3, 248}, {5, 256}, {7, 496}, {8, 8192}, {16, 16384},
+      {4, 8}, {4, 40}, {4, 248}, {4, 256}, {4, 2048}, {4, 10240}, {4, 30720}, {4, 65536}};
   for (int i = 0; i < 32; ++i)
     shapes.emplace_back(1 + random() % 23, 8 * (1 + random() % 384));
   cudaStream_t stream;
@@ -1314,7 +1315,8 @@ void partition_replay_cases(CollectiveBus& bus, int rank) {
       throw std::runtime_error(error);
     if (first) DGPP_CUDA_OK(cudaMemsetAsync(output, 0xff, first * 2, stream));
     if (last < n) DGPP_CUDA_OK(cudaMemsetAsync(output + last, 0xff, (n - last) * 2, stream));
-    if (!bus.allreduce_record(stream, output, output, n, &error, false, {width, true}))
+    uint16_t* gathered = rows == 4 && (variant % 2) ? input : output;
+    if (!bus.allreduce_record(stream, output, gathered, n, &error, false, {width, true}))
       throw std::runtime_error(error);
     cudaGraph_t graph;
     cudaGraphExec_t exec;
@@ -1335,7 +1337,7 @@ void partition_replay_cases(CollectiveBus& bus, int rank) {
       DGPP_CUDA_OK(cudaMemcpyAsync(input, local.data(), n * 2, cudaMemcpyHostToDevice, stream));
       if (!bus.graph_replay_arm(&error, static_cast<int>(variant))) throw std::runtime_error(error);
       DGPP_CUDA_OK(cudaGraphLaunch(exec, stream));
-      DGPP_CUDA_OK(cudaMemcpyAsync(got.data(), output, n * 2, cudaMemcpyDeviceToHost, stream));
+      DGPP_CUDA_OK(cudaMemcpyAsync(got.data(), gathered, n * 2, cudaMemcpyDeviceToHost, stream));
       DGPP_CUDA_OK(cudaStreamSynchronize(stream));
       if (!bus.graph_replay_finish(30000, &error)) throw std::runtime_error(error);
       if (got != want)

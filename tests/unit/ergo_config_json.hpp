@@ -5,6 +5,19 @@
 
 namespace ergo_test {
 
+inline std::string mixed_config_json() {
+  return R"json({
+    "hidden_size":512, "vocab_size":512, "num_hidden_layers":3,
+    "num_attention_heads":4, "num_key_value_heads":2, "num_experts":3, "num_experts_per_tok":2,
+    "quantization_config":{
+      "quant_method":"exl3", "codebook":"mul1", "layout":"ergoq-2",
+      "top_layout":"exact_exponents_v1", "embedding":"fp32_exact", "head_format":"bf16_exact", "head_bits":16,
+      "widths":{"head":16, "dense":[6,5,5],
+                "expert_up":[null,[2,3,4],[3,3,3]], "expert_down":[null,[4,3,2],[2,3,3]]}
+    }
+  })json";
+}
+
 inline std::string config_json() {
   return R"json({
  "architectures": [

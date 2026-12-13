@@ -403,6 +403,8 @@ DGPP_TEST(ergo_fp8_cache_follows_the_bf16_cache) {
           "an fp8 block is smaller than a bf16 one");
 
   // Teacher-forced on the bf16 cache's greedy tokens, row by row.
+  bf.set_route_traces(true);
+  f8.set_route_traces(true);
   const int steps = 24;
   const Transcript want = greedy(bf, 0, A, steps);
   bf.session_close(0);
@@ -411,10 +413,14 @@ DGPP_TEST(ergo_fp8_cache_follows_the_bf16_cache) {
   push_row(got, f8.session_prefill(0, A), K);
   for (int s = 0; s < steps; ++s) push_row(got, f8.session_step(0, want.tokens[static_cast<size_t>(s)]), K);
   f8.session_close(0);
+  bf.set_route_traces(false);
+  f8.set_route_traces(false);
   int agree = 0, compared = 0;
   double worst = 0, sum = 0;
   for (int s = 0; s <= steps; ++s) {
     // A row the two caches routed differently is another computation.
+    const size_t routes = static_cast<size_t>(cfg.num_moe_layers()) * K;
+    require(want.routes[s].size() == routes && got.routes[s].size() == routes, "fp8 cache: incomplete route traces");
     if (got.routes[static_cast<size_t>(s)] != want.routes[static_cast<size_t>(s)]) continue;
     const double e = rel_l2(got.rows[static_cast<size_t>(s)].data(), want.rows[static_cast<size_t>(s)].data(), V);
     worst = std::max(worst, e);

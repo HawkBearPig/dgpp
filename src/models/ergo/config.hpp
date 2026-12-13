@@ -29,11 +29,9 @@
 // The head reads bf16(norm(h)) and accumulates logits in fp32.
 //
 // The weight format this family serves is the EXL3 trellis pack
-// (quantization_config.quant_method exl3, layout ergoq-1,
-// HawkBearPig/Ergo-EXL3-*): every projection, expert and the head an EXL3
-// matrix (models/exl3_matrix.hpp) at the widths quantization_config.widths
-// names; the embedding, the norms, the gates, the routers and the expert
-// norm scales at the release's own widths.
+// (quantization_config.quant_method exl3). Layout ergoq-1 has per-layer
+// widths and an EXL3 head. Layout ergoq-2 gives each expert independent
+// widths and losslessly codes the FP32 embedding and BF16 output matrix.
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -78,8 +76,12 @@ struct ErgoConfig {
   // at 5.
   std::vector<int> dense_layer_bits;   // [num_hidden_layers]
   int head_bits = 6;
+  bool exact_top = false;
+  // A uniform projection keeps the fixed-width kernel. Zero selects
+  // per-expert dispatch and the corresponding row in the mixed table.
   std::vector<int> expert_up_bits;     // [num_hidden_layers]; a dense layer's entry is unused
   std::vector<int> expert_down_bits;   // [num_hidden_layers]
+  std::vector<std::vector<int>> mixed_up, mixed_down;
 
   static ErgoConfig parse(const minijson::Value& root);
   static ErgoConfig from_json_file(const std::string& path);
@@ -98,6 +100,8 @@ struct ErgoConfig {
   int dense_bits(int l) const { return dense_layer_bits[static_cast<size_t>(l)]; }
   int up_bits(int l) const { return expert_up_bits[static_cast<size_t>(l)]; }
   int down_bits(int l) const { return expert_down_bits[static_cast<size_t>(l)]; }
+  int up_bits(int l, int e) const { return up_bits(l) ? up_bits(l) : mixed_up.at(l).at(e); }
+  int down_bits(int l, int e) const { return down_bits(l) ? down_bits(l) : mixed_down.at(l).at(e); }
   // The fused [Q | K | V] projection's rows and the output projection's columns.
   int64_t qkv_rows() const {
     return static_cast<int64_t>(num_attention_heads + 2 * num_key_value_heads) * head_dim;
