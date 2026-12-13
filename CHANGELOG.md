@@ -3,7 +3,7 @@
 The history by milestone. `PLAN.md` has the milestones' exit gates;
 project procedures and design guidance live in `docs/`.
 
-## Unreleased
+## v0.4.1 — 2026-12-13
 
 - **Ergo EXL3 v2 runs on four Sparks.** The
   [four-node template](deploy/cluster_ergo_exl3-3.08bpw-v2_w4.example.json)
@@ -19,6 +19,15 @@ project procedures and design guidance live in `docs/`.
   packets. If a packet fills up, all ranks send the original activations
   for that layer. The bus protocol is now version 6. Upgrade all ranks
   together before starting a deployment.
+- **Ergo can place whole experts on separate ranks.** The
+  [five-node template](deploy/cluster_ergo_exl3-3.23bpw_w5_ep.example.json)
+  splits attention across four nodes and distributes routed experts
+  across all five. Choose either `engine.expert_parallel` or
+  `engine.ergo_activation_gather` for a deployment.
+- **Spark tuning tools** can profile collective waits and test EXL3
+  kernel settings while the model stays resident. The
+  [tuning guide](docs/experiments/spark-tuning.md) covers the controls
+  and how to validate candidates in the serving engine.
 
 - **The activation exchange works at an uneven world.**
   `engine.ergo_activation_gather` refused a world that does not divide the
