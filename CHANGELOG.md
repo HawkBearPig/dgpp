@@ -3,6 +3,22 @@
 The history by milestone. `PLAN.md` has the milestones' exit gates;
 project procedures and design guidance live in `docs/`.
 
+## v0.4.2 — 2026-12-13
+
+- **The four-node Ergo EXL3 v2 template holds 80% more KV tokens.**
+  Four request slots share 589,824 tokens, up from 327,680 in v0.4.1.
+  The 576 MiB prefix cache holds 24 snapshots, down from 42. Adaptive
+  DSpark verification and the 131,072-token default generation budget
+  are unchanged. Use the [updated template](deploy/cluster_ergo_exl3-3.08bpw-v2_w4.example.json)
+  with the new server on every rank. See the
+  [model card](docs/model_cards/Ergo-EXL3-3.08bpw-v2.md) for sizing.
+- **Ergo uses less memory for graphs and communication.** Per-request
+  DSpark scheduling shares one CUDA graph executable per shape across
+  two completion events. Activation exchange sizes its latency buffers
+  for the largest gather the deployment uses.
+- The server help now reports the existing default of zero GiB for
+  `--memory-headroom-gib`.
+
 ## v0.4.1 — 2026-12-13
 
 - **Ergo EXL3 v2 runs on four Sparks.** The
