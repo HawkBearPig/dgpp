@@ -275,7 +275,7 @@ struct ServeGraphEngine {
                                          bool adapt, int max_options, int max_live) = 0;
   // engine.mtp_schedule_per_request, behind configure_verify_schedule; throws
   // for a family whose pass keeps equal rows a request.
-  virtual void configure_schedule_per_request(bool on) = 0;
+  virtual void configure_schedule_per_request(bool on, bool reuse_graphs) = 0;
   // engine.mtp_schedule_best_option: the recorded depth of the largest
   // expected gain in place of the next deeper one.
   virtual void set_schedule_best_option(bool on) = 0;
@@ -310,7 +310,9 @@ struct ServeGraphEngineOf final : ServeGraphEngine {
                                  bool adapt, int max_options, int max_live) override {
     eng.configure_verify_schedule(on, row_ms, lambda, min_depth, base_ms, adapt, max_options, max_live);
   }
-  void configure_schedule_per_request(bool on) override { eng.configure_schedule_per_request(on); }
+  void configure_schedule_per_request(bool on, bool reuse_graphs) override {
+    eng.configure_schedule_per_request(on, reuse_graphs);
+  }
   void set_schedule_best_option(bool on) override { eng.set_schedule_best_option(on); }
   void set_proposal_drafts(bool on) override { eng.set_proposal_drafts(on); }
   void set_proposal_temperature_scale(float scale) override { eng.set_proposal_temperature_scale(scale); }
@@ -2243,7 +2245,7 @@ int main(int argc, char** argv) {
       "        (--mtp-draft sampled) follows the schedule at that scale]\n"
       "    [--sampling-candidates N (default 128, in [1, 256]): the sampled\n"
       "      pick's per-rank candidate width; narrower falls back more]\n"
-      "  memory plan: [--memory-headroom-gib X (default 3)]: what the plan check keeps free\n"
+      "  memory plan: [--memory-headroom-gib X (default 0)]: what the plan check keeps free\n"
       "  prefix cache (M7): [--prefix-cache-gib X (default 1.5)]: the\n"
       "    snapshot arena per rank (slots = X GiB / one session's state);\n"
       "    [--no-prefix-cache] turns it off; every rank takes rank 0's slot\n"
@@ -4319,6 +4321,9 @@ int main(int argc, char** argv) {
     // The recorded decode graphs, for a family that says what one holds:
     // the variants a warm-up records, counted as the engine counts its
     // scheduled depth options (configure_verify_schedule).
+    // Ergo's per-request DSpark schedule waits for confidence near the
+    // previous replay's end. Share one graph per shape across both events.
+    const bool reuse_graphs = ergo_family && mtp_schedule && mtp_schedule_per_request;
     size_t graph_bytes = 0;
     if (decode_graph && family->graph_variant_bytes(!dflash_dir.empty()) > 0) {
       const int depth = graph_rows_per_request - 1;
@@ -4335,8 +4340,9 @@ int main(int argc, char** argv) {
       }
       int shared_rows = 0;
       const int variants = dgpp::scheduled_graph_variants(max_concurrency, depth, decode_rows, options,
-                                                          mtp_schedule && mtp_schedule_per_request, &shared_rows);
-      const int mixed = dgpp::scheduled_mixed_graph_variants(max_concurrency, depth, decode_rows, options);
+                                                          mtp_schedule && mtp_schedule_per_request, &shared_rows,
+                                                          reuse_graphs);
+      const int mixed = dgpp::scheduled_mixed_graph_variants(max_concurrency, depth, decode_rows, options, reuse_graphs);
       graph_bytes = static_cast<size_t>(variants - shared_rows) * family->graph_variant_bytes(!dflash_dir.empty()) +
                     static_cast<size_t>(shared_rows) * family->graph_shared_rows_variant_bytes(!dflash_dir.empty()) +
                     static_cast<size_t>(mixed) * family->graph_mixed_variant_bytes(!dflash_dir.empty());
@@ -4523,8 +4529,15 @@ int main(int argc, char** argv) {
       PinnedWords sample_gather(dgpp::sampling_gather_scratch_elems(family->vocab_size()));
       std::unique_ptr<dgpp::net::CollectiveBus> bus;
       try {
+        // The activation exchange gathers intermediate slices in place of
+        // folding a full hidden row per route. Size all send, receive and
+        // staging rings for the collectives this placement actually uses.
+        const size_t slot_bytes = ergo_activation_gather && ergo_family && ergo_family->cfg.num_moe_layers() > 0
+                                      ? dgpp::ErgoExchangeLayout::from_config(ergo_family->cfg, world)
+                                            .decode_slot_bytes(decode_rows)
+                                      : family->lat_slot_bytes(decode_rows);
         dgpp::net::BusOptions bus_options = dgpp::fabric_bus_options(
-            rank, world, fabric_port, peer, rendezvous_timeout_ms, family->lat_slot_bytes(decode_rows));
+            rank, world, fabric_port, peer, rendezvous_timeout_ms, slot_bytes);
         bus_options.graph_nodes_per_variant += extra_graph_nodes;
         if (bulk_pace_gbps >= 0) bus_options.bulk_pace_gbps = bulk_pace_gbps;
         if (bulk_inflight >= 0) bus_options.bulk_inflight_per_lane = bulk_inflight;
@@ -4749,7 +4762,7 @@ int main(int argc, char** argv) {
                                                     mtp_schedule_min_depth,
                                                     static_cast<float>(mtp_schedule_base_ms), mtp_schedule_adapt,
                                                     mtp_schedule_options, mtp_schedule_max_live);
-            if (mtp_schedule_per_request) graph_engine->configure_schedule_per_request(true);
+            if (mtp_schedule_per_request) graph_engine->configure_schedule_per_request(true, reuse_graphs);
             graph_engine->set_schedule_best_option(mtp_schedule_best_option);
             if (mtp_schedule_best_option)
               DGPP_LOG_INFO("rank {}: between the recorded verify depths a step takes the one of the largest expected "

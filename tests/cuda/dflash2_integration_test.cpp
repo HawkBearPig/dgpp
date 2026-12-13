@@ -117,7 +117,7 @@ void check_prefix(Factory make) {
 template <class Model, class Factory>
 auto check_graph(Factory make, uint16_t port, bool sampled = false, bool screened = false,
                  std::vector<std::vector<uint8_t>>* states = nullptr, int slots = 2, bool per_request = false,
-                 bool sampling_picker = false, bool mixed = false, int lookup = 0) {
+                 bool sampling_picker = false, bool mixed = false, int lookup = 0, bool reuse_graphs = false) {
   constexpr int world = 2;
   std::vector<std::unique_ptr<dgpp::net::CollectiveBus>> buses;
   for (int rank = 0; rank < world; ++rank) {
@@ -177,7 +177,7 @@ auto check_graph(Factory make, uint16_t port, bool sampled = false, bool screene
         // hook gives it (the hook turns once a request, so a pass of four
         // holds 0, 1, 4 and 7 drafts), where the one-depth batch takes the
         // deepest of them.
-        if (per_request) engine.configure_schedule_per_request(true);
+        if (per_request) engine.configure_schedule_per_request(true, reuse_graphs);
         // `lookup` 2: the lookup wherever the pending token has occurred
         // before. A request decoding alone takes it, sampled or greedy.
         // `lookup` 1: the same run without it, for the tokens to compare.
@@ -577,6 +577,12 @@ DGPP_TEST(minimax_dspark_four_slot_graph_by_request_tp) {
   const auto one_depth = check_graph<dgpp::MinimaxModel>(minimax_factory(true, 4), 29978, false, false, nullptr, 4);
   const auto by_request =
       check_graph<dgpp::MinimaxModel>(minimax_factory(true, 4), 29978, false, false, nullptr, 4, /*per_request=*/true);
+  // The depth hook repeats one total across successive four-slot replays.
+  // Reusing its bus cells must also survive the switch to fewer slots,
+  // scalar decoding and the final prefill alongside a decoder.
+  const auto reused = check_graph<dgpp::MinimaxModel>(minimax_factory(true, 4), 29978, false, false, nullptr, 4,
+                                                     true, false, false, 0, /*reuse_graphs=*/true);
+  require(by_request == reused, "reusing the scheduled graphs changed the transcript");
   require(one_depth.size() == by_request.size(), "the two runs decoded different request counts");
   for (size_t req = 0; req < one_depth.size(); ++req) {
     const size_t n = std::min(one_depth[req].size(), by_request[req].size());

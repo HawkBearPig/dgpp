@@ -395,6 +395,16 @@ ErgoExchangeLayout ErgoExchangeLayout::from_config(const ErgoConfig& cfg, int wo
   return x;
 }
 
+size_t ErgoExchangeLayout::decode_slot_bytes(int rows) const {
+  // The embedding folds three BF16 terms for every hidden column.
+  // Gather slots must hold all ranks' padded units, even on a bus that
+  // sends only the local piece. Each route's activation uses at least a
+  // 128-element block, so the sums of squares fit in that space too.
+  const int hidden = out_begin(world);
+  const int width = std::max(3 * hidden, world * std::max(act_unit, out_unit));
+  return static_cast<size_t>(rows) * width * sizeof(uint16_t);
+}
+
 void ErgoLoaderFamily::set_expert_parallel(bool on) { expert_parallel_storage() = on; }
 bool ErgoLoaderFamily::expert_parallel() { return expert_parallel_storage(); }
 

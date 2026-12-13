@@ -532,6 +532,11 @@ DGPP_TEST(ergo_exchange_layout_at_even_and_uneven_worlds) {
               four.shared_stride == 2048 && four.shared_off == 8192 && four.act_unit == 10240 &&
               four.out_piece == 2048 && four.out_heavy_until == 0 && four.out_unit == 2048,
           "four ranks: the equal shares, a unit of 10,240 values with nothing spare");
+  require(four.decode_slot_bytes(32) == 32 * 4 * 10240 * 2, "four ranks: cover the full activation gather");
+  ErgoConfig narrow = cfg;
+  narrow.num_experts_per_tok = 1;
+  require(dgpp::ErgoExchangeLayout::from_config(narrow, 4).decode_slot_bytes(32) == 32 * 3 * 8192 * 2,
+          "small activation pieces still need the three embedding terms");
   const dgpp::ErgoExchangeLayout six = dgpp::ErgoExchangeLayout::from_config(cfg, 6);
   require(six.routed_piece == 640 && six.routed_heavy_from == 4 && six.shared_piece == 1280 &&
               six.shared_heavy_from == 2,
@@ -542,6 +547,7 @@ DGPP_TEST(ergo_exchange_layout_at_even_and_uneven_worlds) {
       "six ranks: a unit of 7,680 values, eight routed places of 768 and a shared place of 1,536");
   require(six.out_piece == 1280 && six.out_heavy_until == 4 && six.out_unit == 1408,
           "six ranks: the output rows 11/11/11/11/10/10 blocks");
+  require(six.decode_slot_bytes(32) == 32 * 6 * 7680 * 2, "six ranks: cover the padded units on every rank");
   for (const int world : {2, 3, 4, 5, 6}) {
     const dgpp::ErgoExchangeLayout x = dgpp::ErgoExchangeLayout::from_config(cfg, world);
     int cols = 0, inter = 0, shared = 0;

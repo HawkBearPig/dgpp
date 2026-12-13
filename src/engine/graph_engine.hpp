@@ -247,7 +247,8 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
     bool batched = false;
     bool mixed = false;       // verify ran eagerly with a prefill; replay its pick/draft tail
     int family = -1;          // the batch family (batched only)
-    int parity = 0;
+    int parity = 0;          // end event and compact batch map
+    int variant = -1;        // physical graph and its bus cells
     std::vector<int> reqs;    // the live slots the replay decided for
     std::vector<int> redrafted;  // slots the host re-drafted: skip their draft verdicts
     uint64_t verdict_seq = 0; // the pinned sequence its verdict node publishes
@@ -956,12 +957,17 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
   // cover, verifies its whole block beside the others' own depths. A step
   // with a prefill group or on a depth-capped family keeps the one-depth
   // replay.
-  void configure_schedule_per_request(bool on) {
+  // A scheduled step normally waits for the previous draft's confidence
+  // near the end of its graph. Reuse one executable per shape when that
+  // overlap is worth less than the memory of a second copy. Block drafts
+  // exclude compact batches, whose maps depend on alternating copies.
+  void configure_schedule_per_request(bool on, bool reuse_graphs = false) {
     drain();
     for (const std::array<cudaGraphExec_t, 2>& e : scalar_execs_)
       if (e[0] != nullptr)
         throw std::logic_error("graph engine: configure_schedule_per_request after a capture");
     sched_rows_ = false;
+    graph_copies_ = 2;
     for (BatchFamily& f : families_) {
       f.rows_totals.clear();
       f.rows_execs.clear();
@@ -973,9 +979,8 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
                                   "engine.mtp_schedule_min_depth 0");
     if (!ragged_verify())
       throw std::invalid_argument("engine.mtp_schedule_per_request: this family keeps equal rows a request in a pass");
-    // The totals a family replays (verify_rows_totals). A drafted graph is
-    // tens of MiB of device memory, two a total. Their variants follow the
-    // mixed ones.
+    // Keep the two bus IDs per shape even with one executable. This
+    // leaves the depth options and layout of every variant unchanged.
     const int depths = std::max(1, static_cast<int>(depth_options_.size()));
     const int family_count = static_cast<int>(families_.size());
     int variant = 2 * (slots_ + family_count) * depths + 2 * family_count * depths;
@@ -996,8 +1001,9 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
           variant, net::kBusMaxGraphVariants));
     sched_certain_.assign(static_cast<size_t>(std::max(1, depth_)), 30.0f);  // a logit of 30: survival 1
     sched_rows_ = true;
-    DGPP_LOG_INFO("rank {}: scheduled verify depth by request in a batch ({}; {} graph variants in all)", rank_, shape,
-                  variant);
+    graph_copies_ = reuse_graphs ? 1 : 2;
+    DGPP_LOG_INFO("rank {}: scheduled verify depth by request in a batch ({}; {} bus IDs, {} graph copies per shape)",
+                  rank_, shape, variant, graph_copies_);
   }
 
   // engine.mtp_schedule_best_option: between the recorded depths, the one
@@ -2440,7 +2446,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
       const int k = fam.requests;
       const int total = k + fam.rows_totals[static_cast<size_t>(ti)];
       const int index = batch_index(family);
-      for (int parity = 0; parity < 2; ++parity)
+      for (int parity = 0; parity < graph_copies_; ++parity)
         execs[static_cast<size_t>(parity)] = capture_variant(rows_variant(family, ti, parity), [&] {
           model_->session_graph_capture_batch_rows(total, k, rows_per_request_);
           record_stage_gate(index, 0, total);
@@ -2451,9 +2457,9 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
           model_->session_graph_capture_block_draft_batch(picker_->device_verdict(0), k);
           for (int q = 0; q < k; ++q) record_confidence_publish(q, q);
         });
-      DGPP_LOG_INFO("rank {}: serving row-batched graph variants {}/{} captured for {} slots and {} verify rows "
+      DGPP_LOG_INFO("rank {}: serving row-batched graph IDs {} captured for {} slots and {} verify rows "
                     "shared by request",
-                    rank_, rows_variant(family, ti, 0), rows_variant(family, ti, 1), k, total - k);
+                    rank_, graph_ids(rows_variant(family, ti, 0)), k, total - k);
     } else {
       throw std::logic_error("graph engine: this family has no ragged batch capture");
     }
@@ -2811,6 +2817,9 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
     }
   }
 
+  std::string graph_ids(int first) const {
+    return graph_copies_ == 1 ? std::to_string(first) : std::format("{}/{}", first, first + 1);
+  }
   int scalar_variant(int req, int parity) const { return 2 * req + parity; }
   int batch_variant(int family, int parity) const {
     return 2 * slots_ + 2 * family + parity;
@@ -2944,16 +2953,16 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
             req, picker_->device_verdict(0), /*rows=*/1);
       }
     };
-    for (int parity = 0; parity < 2; ++parity)
+    for (int parity = 0; parity < graph_copies_; ++parity)
       execs[static_cast<size_t>(parity)] =
           capture_variant(scalar_variant(req, parity), [&] { build(parity); });
     if (any_batch_captured())
       model_->session_graph_use_batch_contract(rows_per_request_,
                                                families_[static_cast<size_t>(full_family())].requests);
     DGPP_LOG_INFO(
-        "rank {}: serving scalar graph variants {}/{} captured for request "
+        "rank {}: serving scalar graph IDs {} captured for request "
         "slot {} ({} rows{})",
-        rank_, scalar_variant(req, 0), scalar_variant(req, 1), req,
+        rank_, graph_ids(scalar_variant(req, 0)), req,
         rows_per_request_, mtp ? ", MTP" : "");
   }
 
@@ -3018,7 +3027,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
     if (execs[0] != nullptr) return;
     const int rows = 1 + depth_options_.at(static_cast<size_t>(di));
     record_drafts_ = draft_width(di);
-    for (int parity = 0; parity < 2; ++parity)
+    for (int parity = 0; parity < graph_copies_; ++parity)
       execs[static_cast<size_t>(parity)] = capture_variant(
           sched_variant(req, di, parity), [&] { record_scalar_mtp(req, rows); });
     record_drafts_ = 0;
@@ -3026,9 +3035,9 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
       model_->session_graph_use_batch_contract(rows_per_request_,
                                                families_[static_cast<size_t>(full_family())].requests);
     DGPP_LOG_INFO(
-        "rank {}: serving reduced-depth graph variants {}/{} captured for "
+        "rank {}: serving reduced-depth graph IDs {} captured for "
         "request slot {} ({} rows: {} of the {} drafts)",
-        rank_, sched_variant(req, di, 0), sched_variant(req, di, 1), req,
+        rank_, graph_ids(sched_variant(req, di, 0)), req,
         rows, rows - 1, depth_);
   }
 
@@ -3319,7 +3328,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
       if (execs[0] != nullptr) return;
       model_->prepare_mixed_verify(rows);
       record_drafts_ = schedule_ && di >= 0 ? draft_width(di) : 0;
-      for (int parity = 0; parity < 2; ++parity) {
+      for (int parity = 0; parity < graph_copies_; ++parity) {
         set_batch_map_source(compact_batches() ? fam.request_maps[parity] : nullptr);
         execs[parity] = capture_variant(mixed_variant(family, std::max(0, di), parity),
             [&] {
@@ -3344,15 +3353,15 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
         // A step with a prefill group takes one depth for the batch, any of the options.
         for (int di = first_sched_option(); di <= full_depth_option(); ++di) {
           ensure_mixed_batch_graph(family, di, 1 + depth_options_[static_cast<size_t>(di)]);
-          recorded += 2;
+          recorded += graph_copies_;
         }
       } else if (block_ && block_rows_budget_ > 0 && !depth_options_.empty()) {
         const int di = block_depth_option(fam.requests);
         ensure_mixed_batch_graph(family, di, 1 + depth_options_[static_cast<size_t>(di)]);
-        recorded += 2;
+        recorded += graph_copies_;
       } else {
         ensure_mixed_batch_graph(family, -1, rows_per_request_);
-        recorded += 2;
+        recorded += graph_copies_;
       }
       model_->session_graph_use_batch_contract(rows_per_request_, fam.requests);
     }
@@ -3365,16 +3374,16 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
     const int rows = 1 + depth_options_.at(static_cast<size_t>(di));
     if (fam.max_rows > 0) set_batch_map_source(nullptr);  // no full-block capture ran before this one
     record_drafts_ = draft_width(di);
-    for (int parity = 0; parity < 2; ++parity)
+    for (int parity = 0; parity < graph_copies_; ++parity)
       execs[static_cast<size_t>(parity)] = capture_variant(
           sched_batch_variant(family, di, parity),
           [&] { record_batch_mtp(family, rows); });
     record_drafts_ = 0;
     model_->session_graph_use_batch_contract(fam.max_rows > 0 ? rows : rows_per_request_, fam.requests);
     DGPP_LOG_INFO(
-        "rank {}: serving reduced-depth row-batched graph variants {}/{} "
+        "rank {}: serving reduced-depth row-batched graph IDs {} "
         "captured for {} slots x {} rows ({} of the {} drafts)",
-        rank_, sched_batch_variant(family, di, 0), sched_batch_variant(family, di, 1),
+        rank_, graph_ids(sched_batch_variant(family, di, 0)),
         fam.requests, rows, rows - 1, depth_);
   }
 
@@ -3415,15 +3424,15 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
       }
       record_batch_plain(family);
     };
-    for (int parity = 0; parity < 2; ++parity)
+    for (int parity = 0; parity < graph_copies_; ++parity)
       fam.execs[static_cast<size_t>(parity)] = capture_variant(
           batch_variant(family, parity), [&] { build(parity); });
     model_->session_graph_use_batch_contract(rows_per_request_, k);
     DGPP_LOG_INFO(
-        "rank {}: serving row-batched graph variants {}/{} captured for {} "
+        "rank {}: serving row-batched graph IDs {} captured for {} "
         "slots x {} rows = {} fixed rows{} (a batch is selected at {}+ live "
         "requests, the smallest that covers the live slots)",
-        rank_, batch_variant(family, 0), batch_variant(family, 1), k,
+        rank_, graph_ids(batch_variant(family, 0)), k,
         rows_per_request_, rows, mtp ? ", MTP" : "", batch_min_live_);
   }
 
@@ -3454,24 +3463,36 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
     const bool reduced =
         r.depth_option >= 0 && r.depth_option < full_depth_option();
     if (reduced && r.batched && !r.mixed && r.rows_option < 0) ++reduced_batch_replays_;
-    const int variant = r.rows_option >= 0 ? rows_variant(r.family, r.rows_option, r.parity) :
-        r.mixed ? mixed_variant(r.family, std::max(0, r.depth_option), r.parity) :
-        r.batched ? (reduced ? sched_batch_variant(r.family, r.depth_option, r.parity)
-                             : batch_variant(r.family, r.parity))
-        : reduced ? sched_variant(r.req, r.depth_option, r.parity)
-                  : scalar_variant(r.req, r.parity);
-    cudaGraphExec_t exec = r.rows_option >= 0 ? families_[static_cast<size_t>(r.family)].rows_execs[static_cast<size_t>(r.rows_option)][static_cast<size_t>(r.parity)] :
-        r.mixed ? families_[static_cast<size_t>(r.family)].mixed_execs[static_cast<size_t>(std::max(0, r.depth_option))][static_cast<size_t>(r.parity)] :
-        r.batched ? (reduced ? families_[static_cast<size_t>(r.family)]
-                                   .sched_execs[static_cast<size_t>(r.depth_option)]
-                                               [static_cast<size_t>(r.parity)]
-                             : families_[static_cast<size_t>(r.family)]
-                                   .execs[static_cast<size_t>(r.parity)])
-        : reduced ? sched_execs_[static_cast<size_t>(r.req)]
-                                [static_cast<size_t>(r.depth_option)]
-                                [static_cast<size_t>(r.parity)]
-                  : scalar_execs_[static_cast<size_t>(r.req)]
-                                 [static_cast<size_t>(r.parity)];
+    const int copy = graph_copies_ == 1 ? 0 : r.parity;
+    const size_t idx = static_cast<size_t>(copy);
+    cudaGraphExec_t exec;
+    if (r.batched) {
+      const BatchFamily& fam = families_[static_cast<size_t>(r.family)];
+      if (r.rows_option >= 0) {
+        r.variant = rows_variant(r.family, r.rows_option, copy);
+        exec = fam.rows_execs[static_cast<size_t>(r.rows_option)][idx];
+      } else if (r.mixed) {
+        const int di = std::max(0, r.depth_option);
+        r.variant = mixed_variant(r.family, di, copy);
+        exec = fam.mixed_execs[static_cast<size_t>(di)][idx];
+      } else if (reduced) {
+        r.variant = sched_batch_variant(r.family, r.depth_option, copy);
+        exec = fam.sched_execs[static_cast<size_t>(r.depth_option)][idx];
+      } else {
+        r.variant = batch_variant(r.family, copy);
+        exec = fam.execs[idx];
+      }
+    } else if (reduced) {
+      r.variant = sched_variant(r.req, r.depth_option, copy);
+      exec = sched_execs_[static_cast<size_t>(r.req)][static_cast<size_t>(r.depth_option)][idx];
+    } else {
+      r.variant = scalar_variant(r.req, copy);
+      exec = scalar_execs_[static_cast<size_t>(r.req)][idx];
+    }
+    // At most one older replay remains. Its bus cells cannot be rearmed
+    // until its end event and graph_replay_finish. Different shapes keep
+    // overlapping, each with its own cells and alternating end events.
+    if (!inflight_.empty() && inflight_.front().variant == r.variant) settle_front();
     r.verdict_seq = ++verdict_seq_[static_cast<size_t>(
         r.batched ? batch_index(r.family) : r.req)];
     if (schedule_ && spec_enabled()) {
@@ -3489,12 +3510,12 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
       }
     }
     std::string err;
-    if (!bus_->graph_replay_arm(&err, variant))
+    if (!bus_->graph_replay_arm(&err, r.variant))
       throw std::runtime_error("graph engine replay arm: " + err);
     if (trace_)
       DGPP_LOG_INFO("rank {}: pipeline launch slot {} parity {} variant {} "
                     "(inflight {})",
-                    rank_, r.req, r.parity, variant, inflight_.size());
+                    rank_, r.req, r.parity, r.variant, inflight_.size());
     DGPP_CUDA_OK(cudaGraphLaunch(exec, model_->stream()));
     DGPP_CUDA_OK(cudaEventRecord(end_event(r), model_->stream()));
     const int slots = r.batched ? families_.at(static_cast<size_t>(r.family)).requests : 1;
@@ -4584,19 +4605,16 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
   std::unique_ptr<DevicePicker> picker_;
   // Recorder storage is referenced by graph nodes and must outlive the exec.
   std::unique_ptr<GraphRecordReducer> recorder_;
-  // The pipelined replay: two graph variants per slot and two
-  // for the batch, alternating per replay, so the next replay's bus window
-  // is armed on a variant whose cells are not in flight while the previous
-  // replay of the same shape still runs. A replay is launched, its verdict
-  // awaited on an event recorded in the graph right after the verify's
-  // pick, and its END (the draft block's tail) settled after the NEXT
-  // replay was launched — that is where the host's interface hides.
+  // Pipelined replay alternates end events. The verdict arrives at the
+  // verify pick, so the next launch can overlap the previous draft tail.
+  // Two executables per shape give repeated launches independent bus cells.
+  // With one executable, launch() first settles any replay using those
+  // cells. Its end event still follows the slot's own parity clock.
   std::vector<std::array<cudaGraphExec_t, 2>> scalar_execs_;
   std::vector<int> scalar_parity_;
   std::vector<std::array<cudaEvent_t, 2>> end_events_;
-  // The batch families: by slot count, ascending — 2, 3 and
-  // every slot where the rows allow — each with its two parities' execs
-  // and end events and its own parity clock; the steps each replayed.
+  // Batch families in ascending slot count. Each has its own parity clock,
+  // end events and one or two executables per shape, just like scalar slots.
   struct BatchFamily {
     int requests = 0;
     // > 0: a depth-capped family — its slots times the full block exceed
@@ -4687,6 +4705,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
   // one (the minimum depth verified and drafted), taken by every step with
   // more live requests than the limit.
   bool sched_narrow_ = false;
+  int graph_copies_ = 2;  // executables per shape, independent of event parity
   bool sched_rows_ = false;  // engine.mtp_schedule_per_request: a batch verifies each request's own depth
   uint64_t graph_captures_ = 0;       // capture_variant calls
   uint64_t late_graph_captures_ = 0;  // those after warm_captures returned

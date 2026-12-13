@@ -15,10 +15,12 @@ the release's `SHA256SUMS`. The template also requires
 for a separate resident image of about 101 GiB per rank if the resident
 cache is enabled.
 
-Build the server with `ergoq-2` support and run the following commands
-from the repository root with the cluster environment configured. Stage
-the same binary on all ranks. Bus protocol version 6 changes how peers
-split an equal-size gather across network links.
+Build the server from the same revision as the template. The larger pool
+depends on changes to CUDA graph reuse and collective buffers made after
+v0.4.1. With v0.4.1, use its 327,680-token template. Run the following
+commands from the repository root with the cluster environment configured.
+Stage the same binary on all ranks. Bus protocol version 6 changes how
+peers split an equal-size gather across network links.
 
 ```sh
 config=deploy/cluster_ergo_exl3-3.08bpw-v2_w4.example.json
@@ -45,15 +47,31 @@ Attention and shared projections use 6 bits in layers 0–6 and 5 bits
 thereafter.
 
 The four-way split places 103.26 GiB of target weights on each node.
-The template reserves 327,680 shared FP8 K/V tokens across four request
-slots, with a default generation limit of 131,072 tokens per request.
-Full admission counts prompt and generation tokens against the shared
-budget. A 1 GiB prefix cache and a 2,048-token prefill chunk are enabled.
+Four request slots share a 589,824-token pool. Each rank uses 7.45 GiB
+for the target's full-attention FP8 K/V rows and DSpark's BF16 rows.
+The prefill chunk is 2,048 tokens. Full admission counts the prompt and
+requested generation budget together. With the default 131,072-token
+generation limit, one request can fit a prompt of up to 458,752 tokens
+including chat formatting. Set a smaller `max_tokens` for longer prompts.
+
+The 576 MiB prefix cache holds 24 snapshots per rank. A conversation can
+use several snapshots. Their K/V blocks come from the same pool as live
+requests. A request that needs every block can run without caching its
+prefix. Check each rank's startup memory plan and reduce
+`engine.kv_capacity` if other processes need room. The template asks for
+no extra reserve beyond the plan and the driver's page records.
+
 The [release evaluation](https://huggingface.co/HawkBearPig/Ergo-EXL3-3.08bpw-v2/blob/4e6532c07de6f25e4cf09ac5fd71e66265c87825/README.md)
 measures next-token distributions on fixed prefixes. Serving precision,
 cache format and decoding choices can affect generated text.
 
 ## Four-node execution
+
+With adaptive DSpark verification, each graph shape shares one CUDA
+executable across two alternating completion events. The engine captures
+52 verify graphs and 12 tails for steps that also prefill. Each rank
+uses 2.5 MiB per latency slot for the largest activation exchange at
+32 decode rows.
 
 During graph decode each rank splits its own run of activation and
 output data across both links. Peers verify the generation, chunk index

@@ -268,7 +268,8 @@ inline std::vector<int> verify_rows_totals(int requests, int depth, int max_rows
 }
 
 // The graph variants a scheduled block drafter's engine records at warm-up,
-// for the memory plan: two (parities) for each slot and each batch family at
+// for the memory plan: one executable per parity, or a single shared
+// executable with reuse_graphs, for each slot and each batch family at
 // the full block, for each slot at every reduced depth option, and for each
 // family at every reduced option or, by request, at every total of verify
 // rows in their place. By request a batch replays the graph of its total
@@ -283,7 +284,7 @@ inline std::vector<int> verify_rows_totals(int requests, int depth, int max_rows
 // a family's graph for one total of verify rows shared out by request. They
 // hold less than the others (the memory plan sizes the two kinds apart).
 inline int scheduled_graph_variants(int slots, int depth, int max_rows, int options, bool per_request,
-                                    int* shared_rows = nullptr) {
+                                    int* shared_rows = nullptr, bool reuse_graphs = false) {
   const int rows_per_request = 1 + depth;
   const int batch_slots = std::min(slots, max_rows / std::max(1, rows_per_request));
   std::vector<int> families;
@@ -293,11 +294,12 @@ inline int scheduled_graph_variants(int slots, int depth, int max_rows, int opti
     families.push_back(batch_slots);
   }
   const int reduced = std::max(0, options - 1);
-  int variants = 2 * slots * (1 + reduced) + 2 * static_cast<int>(families.size());
+  const int copies = reuse_graphs ? 1 : 2;
+  int variants = copies * (slots * (1 + reduced) + static_cast<int>(families.size()));
   int shared = 0;
   for (const int k : families) {
-    if (per_request) shared += 2 * static_cast<int>(verify_rows_totals(k, depth, max_rows).size());
-    else variants += 2 * reduced;
+    if (per_request) shared += copies * static_cast<int>(verify_rows_totals(k, depth, max_rows).size());
+    else variants += copies * reduced;
   }
   if (shared_rows) *shared_rows = shared;
   return variants + shared;
@@ -305,16 +307,16 @@ inline int scheduled_graph_variants(int slots, int depth, int max_rows, int opti
 
 // The variants the same warm-up records for steps that also prefill (the
 // graph engine's mixed variants: the pick and draft tail of a verify that
-// ran beside a prefill group): two for each batch family at every depth
+// ran beside a prefill group): one or two per batch family at every depth
 // option. They hold far less than a whole pass, so the memory plan sizes
 // them apart.
-inline int scheduled_mixed_graph_variants(int slots, int depth, int max_rows, int options) {
+inline int scheduled_mixed_graph_variants(int slots, int depth, int max_rows, int options, bool reuse_graphs = false) {
   const int rows_per_request = 1 + depth;
   const int batch_slots = std::min(slots, max_rows / std::max(1, rows_per_request));
   int families = batch_slots >= 2 ? 1 : 0;
   for (const int k : {2, 3, 4, 6, 8, 12})
     if (batch_slots >= 2 && k < batch_slots) ++families;
-  return 2 * families * std::max(1, options);
+  return (reuse_graphs ? 1 : 2) * families * std::max(1, options);
 }
 
 // The depth options a scheduled step chooses among, in the order the engine

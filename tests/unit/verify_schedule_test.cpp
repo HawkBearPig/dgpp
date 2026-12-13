@@ -228,6 +228,10 @@ DGPP_TEST(verify_schedule_graph_variants_by_request_leave_out_one_depth_batches)
   require(dgpp::scheduled_graph_variants(4, 7, 32, 6, true, &shared) == 2 * 4 * 6 + 2 * 3 + 66 && shared == 66,
           "two more options are two more graphs a slot and parity");
   require(dgpp::scheduled_mixed_graph_variants(4, 7, 32, 6) == 2 * 3 * 6, "a step that also prefills: every family at every option");
+  require(dgpp::scheduled_graph_variants(4, 7, 32, 4, true, &shared, true) == 52 && shared == 33,
+          "sharing executable graphs preserves every slot, depth and row total");
+  require(dgpp::scheduled_mixed_graph_variants(4, 7, 32, 4, true) == 12,
+          "sharing mixed graphs keeps every family and depth");
 }
 
 DGPP_TEST(verify_schedule_single_option_refills_the_block_after_a_narrow_step) {

@@ -177,6 +177,8 @@ struct ErgoExchangeLayout {
   int out_begin(int rank) const {
     return rank * out_piece + (rank < out_heavy_until ? rank : out_heavy_until) * 128;
   }
+  // The widest recorded collective, including padding on uneven splits.
+  size_t decode_slot_bytes(int rows) const;
   static ErgoExchangeLayout from_config(const ErgoConfig& cfg, int world);
 };
 

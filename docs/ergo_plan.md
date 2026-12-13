@@ -511,6 +511,15 @@ the flag kernel. A 68-token prefill takes 380 ms (179 tokens/s).
 
 ### 7.1 Memory
 
+The measurements in sections 7.1 and 7.2 used two CUDA graph executables
+per shape. With per-request DSpark scheduling, Ergo now shares one
+executable between the two replay events. A repeated shape waits for
+its previous use of the collective buffers to finish. Different shapes
+can still overlap. The four-slot templates record 16 scalar graphs,
+3 full batches, 33 batches with variable verify depths and 12 tails for
+steps that also prefill. The [v2 model card](model_cards/Ergo-EXL3-3.08bpw-v2.md)
+describes the current memory budget.
+
 A node has 123.1 GiB and the weights are 107.7 of them. The table follows
 a node that runs only the server through a boot of the template: four
 request slots, a 159,296-token pool, a 0.25 GiB prefix cache and the
@@ -586,7 +595,7 @@ select the same eight experts, and each half-layer differs by 1.2e-3 to
 3.6e-3 per row (median), the 3.25 pack's range. A forward at four ranks
 gives the same 130 digests on every rank.
 
-Its template holds a 481,280-token pool, a prefill chunk of 2,048 tokens,
+The measured template held a 481,280-token pool, a prefill chunk of 2,048 tokens,
 a depth for each request with the 128 decode graphs, and a 1 GiB prefix
 cache. A sampled request draws its drafts at half its own temperature and
 follows the schedule (`engine.mtp_draft`, `engine.mtp_draft_temperature`,
