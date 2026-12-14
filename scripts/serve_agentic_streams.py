@@ -7,12 +7,15 @@ requests between turns — with the prefix cache's answer per turn read from
 the response's usage (prompt_tokens_details.cached_tokens).
     serve_agentic_streams.py HOST PORT [--streams N] [--turns T]
         [--system-words W] [--tool-words K] [--side-every M]
-        [--keep-reasoning] [--mutate-system-at TURN] [--reasoning-effort E]
+        [--keep-reasoning | --hermes-replay {verbatim,padded}] [--require-tool-close]
+        [--mutate-system-at TURN] [--reasoning-effort E]
         [--max-tokens N] [--stagger S] [--out DIR] [--label L]
 Each stream: a system prompt of ~W words unique to the stream, a user
 request, then T turns of `tool_choice: required` calls answered with a
-synthetic ~K-word tool result. Reasoning is dropped from the assistant
-messages sent back (Hermes's behavior) unless --keep-reasoning. Every
+synthetic ~K-word tool result. The default strips reasoning. Hermes replay
+sorts tool arguments and echoes reasoning, padding absent reasoning with a
+space only in padded mode. --require-tool-close checks Ergo's full reuse
+through the prior tool answer, excluding its final unconsumed token. Every
 --side-every turns a single-message request runs beside the stream (the
 agent's summary or memory calls). --mutate-system-at T appends a line to
 the system prompt before turn T (a saved memory injected by the client):
@@ -41,7 +44,10 @@ ap.add_argument("--turns", type=int, default=6)
 ap.add_argument("--system-words", type=int, default=1200)
 ap.add_argument("--tool-words", type=int, default=600)
 ap.add_argument("--side-every", type=int, default=0)
-ap.add_argument("--keep-reasoning", action="store_true")
+replay = ap.add_mutually_exclusive_group()
+replay.add_argument("--keep-reasoning", action="store_true")
+replay.add_argument("--hermes-replay", choices=["verbatim", "padded"])
+ap.add_argument("--require-tool-close", action="store_true")
 ap.add_argument("--mutate-system-at", type=int, default=0)
 ap.add_argument("--reasoning-effort", default="low")
 ap.add_argument("--max-tokens", type=int, default=400)
@@ -52,6 +58,11 @@ ap.add_argument("--seed", type=int, default=7)
 ap.add_argument("--prompt-mode", choices=["tools", "essay"], default="tools",
                 help="essay: no tools, each turn asks for a long answer (sustained decode)")
 args = ap.parse_args()
+if args.streams < 1 or args.turns < 1:
+    ap.error("--streams and --turns must be positive")
+if args.require_tool_close and (args.prompt_mode != "tools" or args.turns < 2 or
+                                (args.turns == 2 and args.mutate_system_at == 2)):
+    ap.error("--require-tool-close needs a tool follow-up with an unchanged system prompt")
 args.model = args.model or served_model(args.host, args.port)
 os.makedirs(args.out, exist_ok=True)
 lock = threading.Lock()
@@ -168,6 +179,10 @@ def side_request(stream, turn, rng):
             "stream": True, "stream_options": {"include_usage": True}}
     t0 = time.time()
     st, content, reasoning, calls, usage, finish, ttft, dec, nd = post_stream(body)
+    if st != 200 or not usage:
+        with lock:
+            failures.append("%s side request at turn %d: HTTP %s, no usage" % (stream, turn, st))
+        return
     u = usage or {}
     record({"stream": stream, "kind": "side", "turn": turn, "status": st,
             "prompt_tokens": u.get("prompt_tokens", 0),
@@ -190,6 +205,7 @@ def run_stream(idx):
                 {"role": "user", "content": "Begin the plan. Start with step 1 and keep going; "
                                             "after each result, call the next step."}]
     prev_prompt = 0
+    prev_close = 0
     if args.prompt_mode == "essay":
         messages[1] = {"role": "user", "content": "Write a long, detailed essay (many paragraphs) "
                                                   "about the history of navigation at sea."}
@@ -216,6 +232,7 @@ def run_stream(idx):
                "prompt_tokens": u.get("prompt_tokens", 0), "cached_tokens": cached,
                "computed": u.get("prompt_tokens", 0) - cached,
                "prev_prompt_tokens": prev_prompt,
+               "prev_close_tokens": prev_close,
                "completion_tokens": u.get("completion_tokens", 0),
                "reasoning_tokens": (u.get("completion_tokens_details") or {}).get("reasoning_tokens", 0),
                "ttft_s": ttft, "pace_ms": 1000.0 * dec / max(1, u.get("completion_tokens", 1) - 1),
@@ -223,11 +240,20 @@ def run_stream(idx):
                "expected_hit": expected_hit, "t_start": t0, "t_end": time.time(),
                "label": args.label}
         record(rec)
-        if expected_hit and cached == 0:
+        if args.require_tool_close and (not calls or finish != "tool_calls" or
+                                        not rec["prompt_tokens"] or not rec["completion_tokens"]):
+            with lock:
+                failures.append("%s turn %d: missing completed tool call or usage" % (name, turn))
+        if expected_hit and args.require_tool_close and cached < prev_close:
+            with lock:
+                failures.append("%s turn %d: reused %d tokens, expected at least %d through tool answer" %
+                                (name, turn, cached, prev_close))
+        elif expected_hit and cached == 0:
             with lock:
                 failures.append("%s turn %d: expected a cache hit, got 0 cached of %d" %
                                 (name, turn, rec["prompt_tokens"]))
         prev_prompt = rec["prompt_tokens"]
+        prev_close = prev_prompt + rec["completion_tokens"] - 1
         # The assistant message as the client sends it back.
         assistant = {"role": "assistant", "content": content or None}
         if calls:
@@ -235,14 +261,25 @@ def run_stream(idx):
                 {"id": c["id"] or ("call_%d_%d" % (idx, turn)), "type": "function",
                  "function": {"name": c["name"], "arguments": c["arguments"] or "{}"}}
                 for c in calls]
-        if args.keep_reasoning and reasoning:
+        if args.hermes_replay:
+            assistant["reasoning_content"] = reasoning or (" " if args.hermes_replay == "padded" else "")
+        elif args.keep_reasoning and reasoning:
             assistant["reasoning_content"] = reasoning
         messages.append(assistant)
-        for c in calls:
+        for index, c in enumerate(calls):
             try:
                 a = json.loads(c["arguments"] or "{}")
-            except json.JSONDecodeError:
+                if not isinstance(a, dict):
+                    raise ValueError("expected an object")
+            except ValueError as exc:
+                if args.hermes_replay or args.require_tool_close:
+                    with lock:
+                        failures.append("%s turn %d: invalid tool arguments (%s)" % (name, turn, exc))
+                    return
                 a = {}
+            if args.hermes_replay:
+                fn = assistant["tool_calls"][index]["function"]
+                fn["arguments"] = json.dumps(a, separators=(",", ":"), sort_keys=True)
             if c["name"] == "run_step":
                 result = "step %s output:\n%s" % (a.get("step"), words(rng, args.tool_words))
             elif c["name"] == "read_log":
@@ -277,9 +314,14 @@ wall = time.time() - t_all
 # ---- the summary ------------------------------------------------------------
 turns = [r for r in records if r["kind"] == "turn"]
 sides = [r for r in records if r["kind"] == "side"]
+if len(turns) != args.streams * args.turns:
+    failures.append("completed %d of %d requested turns" % (len(turns), args.streams * args.turns))
+if args.side_every > 0 and len(sides) != args.streams * (args.turns // args.side_every):
+    failures.append("incomplete side requests")
 lines = []
 lines.append("%s: %d streams x %d turns, %d side requests, %.0f s wall%s" % (
     args.label or "run", args.streams, args.turns, len(sides), wall,
+    ", Hermes " + args.hermes_replay if args.hermes_replay else
     ", reasoning kept" if args.keep_reasoning else ", reasoning stripped"))
 hits = [r for r in turns if r["turn"] > 1 and r["cached_tokens"] > 0]
 misses = [r for r in turns if r["turn"] > 1 and r["cached_tokens"] == 0]
@@ -287,6 +329,10 @@ lines.append("turns after the first: %d hit, %d missed; prompt tokens %d, cached
     len(hits), len(misses), sum(r["prompt_tokens"] for r in turns),
     sum(r["cached_tokens"] for r in turns),
     100.0 * sum(r["cached_tokens"] for r in turns) / max(1, sum(r["prompt_tokens"] for r in turns))))
+if args.prompt_mode == "tools" and (args.hermes_replay or args.require_tool_close):
+    followups = [r for r in turns if r["expected_hit"]]
+    full = sum(r["cached_tokens"] >= r["prev_close_tokens"] > 0 for r in followups)
+    lines.append("full prior answer reused on %d of %d unchanged follow-ups" % (full, len(followups)))
 if hits:
     # Where the attach landed: at the previous prompt's end (a header-cut
     # attach re-prefills the previous answer) or past it (a close entry).
