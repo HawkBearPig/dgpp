@@ -23,6 +23,9 @@
 //   --dflash DIR [--dflash-weights fp8]
 //       with --checkpoint-dir --ids --steps: the draft is the DFlash2
 //       checkpoint in DIR (engine.dflash_model) instead of the bundled one.
+//   --window-parity --checkpoint-dir DIR --ids FILE --dflash DIR
+//       compare full and shared window K/V with fixed inputs, batch shapes
+//       and rollback lengths. Both models must fit on the same GPU.
 //   --write-dflash-fixture DIR
 //       a tiny DFlash2 draft checkpoint for the tiny release.
 //   --fixture DIR --dflash DIR [--dflash-weights fp8]
@@ -54,6 +57,7 @@
 #include "common/log.hpp"
 #include "engine/eager_engine.hpp"
 #include "engine/graph_engine.hpp"
+#include "engine/prefix_arena.hpp"
 #include "engine/tp_bus.hpp"
 #include "inkling2_fixture.hpp"
 #include "inkling2_reference_compare.hpp"
@@ -341,6 +345,93 @@ bool same(const std::vector<float>& a, const std::vector<float>& b) {
   return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
 }
 
+// Replaying HTTP requests does not fix the order, widths or accepted lengths
+// of a batch. Drive the two layouts with exactly the same rows here, comparing
+// the complete vocabulary, including rejected rows. Branches start at a shared
+// prefix and continue writing after its cache entry has been evicted.
+void check_window_batches(const Inkling2Config& cfg, const std::string& dir, bool native,
+                          const std::vector<int64_t>& ids, int chunk) {
+  constexpr int slots = 8;
+  const int block = cfg.dflash2.block_size;
+  require(cfg.dflash2.on() && block >= 2 && block <= dgpp::kSpecRows, "expected a DFlash2 block");
+  constexpr int page = Inkling2Model::kv_block_tokens_static();
+  const int64_t capacity = ((static_cast<int64_t>(ids.size()) + page - 1) / page + slots * 4) * page;
+  auto win = cfg;
+  win.windowed_kv = true;
+  // Exercise the production planner on the checkpoint-sized walk. The
+  // short fixture still forces the one-set pool to stress reclamation.
+  if (chunk >= Inkling2Model::prefill_chunk_tokens()) {
+    constexpr size_t budget = size_t{3} << 30;
+    const auto base = Inkling2Model::window_budget(win, 1, false, slots, chunk, budget);
+    require(base.histories > 0, "window budget fell back to serialization");
+    const auto sized = base.grow(3 * slots, base.spare_bytes);
+    const auto bytes = [&](size_t sets) {
+      win.window_pin_sets = static_cast<int>(sets);
+      return Inkling2Model::plan_memory(win, chunk, capacity, 0, 1, Inkling2Residency::Resident, slots,
+                                        false, 2 * dgpp::kSpecRows, dgpp::LatentFormat::kBf16, false, native)
+          .total_bytes();
+    };
+    const size_t packed = Inkling2Model::session_snapshot_bytes(win, 1, false);
+    const size_t ceiling = bytes(0) + base.histories * packed;
+    const size_t planned = bytes(sized.histories) + sized.slots * sized.state_bytes;
+    require(planned + sized.spare_bytes == ceiling, "planned page and state bytes do not balance");
+    require(sized.state_bytes == Inkling2Model::session_snapshot_bytes(win, 1, false), "wrong private state size");
+    std::printf("[ OK ] window budget: %zu -> %zu histories, %zu state slots\n",
+                base.histories, sized.histories, sized.slots);
+  } else {
+    win.window_pin_sets = 1;
+  }
+  auto full = make_model(cfg, dir, chunk, capacity, nullptr, 0, 1, slots, false, native);
+  auto shared = make_model(win, dir, chunk, capacity, nullptr, 0, 1, slots, false, native);
+  const auto a = full->session_prefill(0, ids);
+  const auto b = shared->session_prefill(0, ids);
+  require(a.logits.size() == static_cast<size_t>(cfg.vocab_size) && same(a.logits, b.logits),
+          "window batch prefill logits");
+  for (auto* model : {full.get(), shared.get()}) {
+    dgpp::PrefixArena<Inkling2Model> arena(model, 1);
+    arena.snapshot(0, 0, static_cast<int64_t>(ids.size()));
+    for (int i = 1; i < slots; ++i) arena.attach(i, 0);
+    arena.release(0);
+  }
+  int rows = 0;
+  for (int batch : {1, 2, 4, 8}) {
+    for (int pass = 0; pass < block; ++pass) {
+      std::vector<int> reqs, offsets;
+      std::vector<std::vector<int64_t>> feeds;
+      for (int j = 0; j < batch; ++j) {
+        const int req = (pass + j) % slots;
+        const int count = pass % 2 == 0 ? block : 1 + (j + pass) % block;
+        reqs.push_back(req);
+        feeds.push_back(smoke_tokens(cfg, count, 1 + rows + req));
+        rows += count;
+      }
+      const auto x = full->session_verify_batch(reqs, feeds, &offsets);
+      const auto y = shared->session_verify_batch(reqs, feeds);
+      for (int j = 0; j < batch; ++j) {
+        const int n = static_cast<int>(feeds[j].size());
+        const int accepted = 1 + (j + pass) % n;
+        require(x[j].logits.size() == static_cast<size_t>(n) * cfg.vocab_size && same(x[j].logits, y[j].logits),
+                "window logits at batch " + std::to_string(batch) + ", pass " + std::to_string(pass) +
+                    ", slot " + std::to_string(reqs[j]));
+        for (auto* model : {full.get(), shared.get()})
+          model->session_rollback(reqs[j], accepted, n, offsets[j]);
+      }
+    }
+  }
+  for (int i = 0; i < slots; ++i) {
+    std::vector<int32_t> x, y;
+    require(full->dflash2_draft(i, 7, &x) && shared->dflash2_draft(i, 7, &y) && x == y,
+            "draft proposals after batched rollback");
+    require(same(full->session_step(i, 7).logits, shared->session_step(i, 7).logits),
+            "target logits after batched rollback");
+    full->session_close(i);
+    shared->session_close(i);
+  }
+  require(!full->kv_blocks_in_use() && !shared->kv_blocks_in_use(), "leaked batch K/V");
+  std::printf("[ OK ] identical full-vocabulary logits on %d target rows after %zu prompt tokens, "
+              "including batches 1/2/4/8 and rollback, with identical proposals\n", 1 + rows + slots, ids.size());
+}
+
 int run_checks(const std::string& dir, bool native) {
   const Inkling2Config cfg = ink2fx::with_test_loop(ink2fx::draft_config());
   const int B = cfg.draft.block_size;
@@ -499,6 +590,7 @@ int run_dflash_checks(const std::string& dir, const DraftChoice& choice, bool na
   const dgpp::DFlash2Config dcfg = dgpp::inkling2_dflash2_config(cfg);
   require(dcfg.softcap_after_correction && dcfg.logit_softcap == cfg.final_logit_softcapping,
           "the checkpoint's logit cap and its place");
+  check_window_batches(cfg, dir, native, smoke_tokens(cfg, 383, 41), kMaxTokens);
 
   // 1. The plan, a cache block and a snapshot.
   {
@@ -523,6 +615,160 @@ int run_dflash_checks(const std::string& dir, const DraftChoice& choice, bool na
     }
     require(refused, "the bundled draft and a draft checkpoint together must be refused");
     std::printf("[ OK ] the plan and a cache block (+%zu bytes) carry the draft checkpoint, a snapshot nothing\n", planes);
+  }
+
+  // Compare each window layout against full K/V at identical shapes.
+  // The first verify crosses a page boundary before a cross-slot cut.
+  for (bool shared : {false, true}) {
+    auto cyclic = cfg;
+    cyclic.windowed_kv = true;
+    if (shared) cyclic.window_pin_sets = 2;
+    auto paged = make_model(cfg, dir, 64, 1024, nullptr, 0, 1, 2, false, native);
+    auto rings = make_model(cyclic, dir, 64, 1024, nullptr, 0, 1, 2, false, native);
+    int globals = cfg.num_full_visits();
+    for (int v = cfg.num_visits(); v < cfg.num_visits() + cfg.reference_visits(); ++v)
+      if (!cfg.is_local_layer(cfg.visit(v).layer)) ++globals;
+    require(rings->pool().shape().layers() == globals, "only full-history visits are paged");
+    require(Inkling2Model::kv_block_bytes_static(cyclic, 0, 1, dgpp::LatentFormat::kBf16, false) ==
+                static_cast<size_t>(globals) * cfg.num_key_value_heads * cfg.head_dim * 4 * rings->kv_block_tokens(),
+            "the block planner drops both local and sliding draft planes");
+    const size_t bytes = rings->session_snapshot_bytes();
+    require((shared ? bytes == paged->session_snapshot_bytes() : bytes > paged->session_snapshot_bytes()) &&
+                bytes == Inkling2Model::session_snapshot_bytes(cyclic, 1, false), "window snapshot accounting");
+    const auto prompt = smoke_tokens(cfg, 382, 41);
+    require(same(paged->session_prefill(0, prompt).logits, rings->session_prefill(0, prompt).logits),
+            "windowed prefill after wrap");
+    int slot = 0;
+    auto check_draft = [&] {
+      std::vector<int32_t> a, b;
+      require(paged->dflash2_draft(0, 7, &a) && rings->dflash2_draft(slot, 7, &b) && a == b,
+              "windowed proposals");
+      const size_t n = static_cast<size_t>(B) * cfg.vocab_size;
+      std::vector<float> x(n), y(n);
+      DGPP_CUDA_OK(cudaMemcpy(x.data(), paged->drafter().block_logits(), n * sizeof(float), cudaMemcpyDeviceToHost));
+      DGPP_CUDA_OK(cudaMemcpy(y.data(), rings->drafter().block_logits(), n * sizeof(float), cudaMemcpyDeviceToHost));
+      require(same(x, y), "windowed draft logits");
+    };
+    check_draft();
+    for (int accepted = 1; accepted <= B; ++accepted) {
+      auto feed = smoke_tokens(cfg, B, 71 + accepted);
+      require(same(paged->session_verify(0, feed).logits, rings->session_verify(slot, feed).logits),
+              "windowed verify at every accepted length");
+      // Exercise both a cut inside the verified rows (before rollback)
+      // and the ordinary snapshot of a committed prefix.
+      auto move_prefix = [&](bool after_first) {
+        uint8_t* blob = nullptr;
+        DGPP_CUDA_OK(cudaMalloc(&blob, bytes));
+        auto meta = after_first ? rings->session_snapshot_post_row0(slot, blob, 0, B - 1)
+                                : rings->session_snapshot(slot, blob);
+        require(meta.window_blocks.empty() != shared, "window references in snapshot metadata");
+        rings->session_close(slot);
+        slot = 1 - slot;
+        rings->session_attach(slot, blob, meta);
+        rings->session_release_snapshot(meta);
+        DGPP_CUDA_OK(cudaFree(blob));
+      };
+      paged->session_rollback(0, accepted, B);
+      if (accepted == 1) {
+        move_prefix(true);
+      } else {
+        rings->session_rollback(slot, accepted, B);
+        if (accepted == 2) move_prefix(false);
+      }
+      require(paged->session_position(0) == rings->session_position(slot), "windowed prefix position");
+      check_draft();
+      require(same(paged->session_step(0, 23).logits, rings->session_step(slot, 23).logits),
+              "windowed decode after rollback and cross-slot restore");
+    }
+    rings->session_close(slot);
+    paged->session_close(0);
+    require(rings->kv_blocks_in_use() == 0, "windowed prefix released its blocks");
+    std::printf("[ OK ] windowed target and draft match after wrap, rollback and prefix restore\n");
+  }
+
+  // An aligned cut and a cut one row later fit together in one window
+  // reserve. A diverging branch would need another private tail. Reject
+  // that pin transactionally, then evict and recycle both source pages.
+  {
+    auto c = cfg;
+    c.windowed_kv = true;
+    c.window_pin_sets = 1;
+    auto model = make_model(c, dir, 64, 1024, nullptr, 0, 1, 2, false, native);
+    auto ref = make_model(cfg, dir, 64, 1024, nullptr, 0, 1, 2, false, native);
+    dgpp::PrefixArena<Inkling2Model> arena(model.get(), 3);
+    // The walk encounters 64 first. Its optional cut must not spend the
+    // pages promised to the deeper cut, even with both requests armed.
+    require(arena.reserve_window(0, 129) && !arena.reserve_window(1, 64), "reserve deepest cut first");
+    auto deep = arena.request(0, 129);
+    auto body = arena.request(1, 64);
+    body.next = &deep;
+    model->session_prefill(0, smoke_tokens(cfg, 130, 33), {64, 129}, &body);
+    arena.commit(0, deep);
+    arena.commit(1, body);
+    require(!body.taken && deep.taken, "an earlier cut consumed the deeper window reservation");
+    model->session_close(0);
+    arena.release(0);
+    arena.release(1);
+    require(arena.reserve_window(1, 65), "committed reservation leaked");
+    (void)arena.request(1, 65);
+    arena.release(1);  // cancellation before the cut
+    require(model->prefix_window_room(65), "cancelled reservation leaked");
+    const auto prompt = smoke_tokens(cfg, 64, 11);
+    model->session_prefill(0, prompt);
+    arena.snapshot(0, 0, 64);
+    model->session_step(0, 17);
+    arena.snapshot(0, 1, 65);
+    const auto& a = arena.meta(0).window_blocks;
+    const auto& b = arena.meta(1).window_blocks;
+    require(a.size() == 2 && b.size() == 4 && a[0] == b[0] && a[1] == b[2],
+            "target and external draft share the same complete pages between cuts");
+    arena.attach(1, 1);
+    for (int r : {0, 1}) {
+      ref->session_prefill(r, prompt);
+      ref->session_step(r, 17);
+    }
+    const auto step = [&](int r, int id) {
+      require(same(ref->session_step(r, id).logits, model->session_step(r, id).logits),
+              "divergent branches retain exact logits");
+    };
+    step(0, 21);
+    step(1, 22);
+    const int64_t before = model->kv_blocks_in_use();
+    bool full = false;
+    try {
+      arena.snapshot(1, 2, 66);
+    } catch (const dgpp::WindowPinsExhausted&) {
+      full = true;
+    }
+    require(full && !arena.filled(2) && before == model->kv_blocks_in_use(),
+            "window pressure leaked a global page or published an incomplete snapshot");
+    arena.release(1);
+    arena.snapshot(1, 2, 66);
+    arena.release(0);
+    arena.release(2);
+    for (int r : {1, 0}) {
+      step(r, 23);
+      std::vector<int32_t> x, y;
+      require(ref->dflash2_draft(r, 17, &x) && model->dflash2_draft(r, 17, &y) && x == y,
+              "draft after window snapshot eviction");
+      model->session_close(r);
+      ref->session_close(r);
+    }
+    require(model->kv_blocks_in_use() == 0 && model->prefix_window_room(65), "window pages recycled");
+
+    // A padded decoder span has no request or position. Advance a reader
+    // past a page boundary in the same walk and resume it on the next pass.
+    const auto reader = smoke_tokens(cfg, 119, 32);
+    auto mixed = [&](Inkling2Model& m) {
+      auto cursor = m.session_prefill_begin(1, reader, 128, 48);
+      m.session_prefill_verify(cursor, 48, {-1}, {{}}, B);
+      m.session_prefill_verify(cursor, 48, {-1}, {{}}, B);
+      require(m.session_prefill_advance(cursor), "reader did not finish after two padded batches");
+      auto logits = m.session_step(1, 29).logits;
+      m.session_close(1);
+      return logits;
+    };
+    require(same(mixed(*ref), mixed(*model)), "padded decoder spans changed the reader");
   }
 
   // A causal draft checkpoint is refused by name: this family's block forward
@@ -853,7 +1099,7 @@ int main(int argc, char** argv) {
   DraftChoice draft;
   int graph_depth = -2, slots = 1, forward_rows = 0;
   int64_t pool_tokens = 0;
-  bool warm = false;
+  bool warm = false, window_parity = false;
   std::vector<float> fit;
   int world = 1, port = 30070, steps = 0;
   for (int i = 1; i < argc; ++i) {
@@ -878,6 +1124,7 @@ int main(int argc, char** argv) {
       else if (a == "--graph") graph_depth = std::stoi(value());
       else if (a == "--slots") slots = std::stoi(value());
       else if (a == "--warm") warm = true;
+      else if (a == "--window-parity") window_parity = true;
       else if (a == "--forward-rows") forward_rows = std::stoi(value());
       else if (a == "--pool") pool_tokens = std::stoll(value());
       else if (a == "--dflash") draft.dflash = value();
@@ -930,6 +1177,12 @@ int main(int argc, char** argv) {
       return 2;
     }
     const Inkling2Config cfg = ink2fx::with_test_loop(Inkling2Config::from_checkpoint_dir(checkpoint));
+    if (window_parity) {
+      require(!ids_path.empty() && !draft.dflash.empty() && world == 1,
+              "--window-parity needs --ids and --dflash on one GPU");
+      check_window_batches(draft.config(cfg, true), checkpoint, native, ink2ref::read_ids(ids_path), 4096);
+      return 0;
+    }
     if (!dump.empty()) {
       const std::vector<int64_t> ids = ids_path.empty() ? smoke_tokens(cfg, 2200, 0x9E3779B97F4A7C15ull)
                                                         : ink2ref::read_ids(ids_path);

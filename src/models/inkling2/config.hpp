@@ -58,6 +58,7 @@ struct Inkling2Dflash2 {
   int num_hidden_layers = 0;
   int num_key_value_heads = 0;
   int block_size = 0;             // the anchor row plus block_size - 1 mask rows
+  int64_t sliding_window = INT64_MAX;  // full-history unless the checkpoint explicitly bounds every layer
   bool on() const { return !dir.empty(); }
 };
 
@@ -122,6 +123,8 @@ struct Inkling2Config {
   int gate_rank = 64;
   // Loop guidance as the deployment sets it (apply_loop_options).
   bool loop_guidance = false;
+  int window_pin_sets = 0;   // runtime budget in full sets of retained window pages
+  bool windowed_kv = false;  // deployment option, preserve the trained local attention masks
   float loop_guidance_strength = 0.0f;
 
   // --- attention -----------------------------------------------------------

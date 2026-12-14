@@ -280,6 +280,20 @@ DGPP_TEST(cluster_config_parses_fills_defaults_and_derives_the_world) {
           "the sampled requests' schedule scale defaults to the measured 0.93");
   require(dgpp::serve::parse_cluster_config(R"({"model":"m","nodes":["h"]})", "t").engine.mtp_draft == "auto",
           "the sampled requests' draft rule defaults to the family's");
+  {
+    const auto defaults = dgpp::serve::parse_cluster_config(engine_json("{}"), "t");
+    require(!defaults.engine.windowed_kv && defaults.engine.window_prefix_histories == 0 &&
+            !defaults.engine.dflash_attention_mix, "unchanged KV and tap defaults");
+    const auto opts = dgpp::serve::parse_cluster_config(
+        engine_json(R"({"windowed_kv":true,"window_prefix_histories":48,"dflash_attention_mix":true})"), "t");
+    require(opts.engine.windowed_kv && opts.engine.window_prefix_histories == 48 &&
+            opts.engine.dflash_attention_mix, "optional KV and tap modes");
+    for (const auto* bad : {R"({"window_prefix_histories":-1})", R"({"window_prefix_histories":4097})",
+                            R"({"window_prefix_histories":3.5})", R"({"window_prefix_histories":true})"})
+      require(!refusal(engine_json(bad)).empty(), "invalid window prefix target accepted");
+    for (const auto* bad : {R"({"windowed_kv":1})", R"({"dflash_attention_mix":"true"})"})
+      require(!refusal(engine_json(bad)).empty(), "KV and tap flags must be boolean");
+  }
   require(!dgpp::serve::parse_cluster_config(R"({"model":"m","nodes":["h"]})", "t").engine.lookup_draft,
           "context-lookup drafting is off by default");
   {

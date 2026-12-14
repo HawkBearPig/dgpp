@@ -226,6 +226,8 @@ struct ClusterConfig {
     // the core run a second time on the first pass's states and a request's
     // logits move away from that readout's by its strength.
     // loop_guidance_strength is the strength of a request that names none.
+    bool windowed_kv = false;  // bound local K/V by the trained attention mask
+    int window_prefix_histories = 0;  // target full windows, zero estimates from request slots and cuts
     bool loop_guidance = false;
     double loop_guidance_strength = 0.0;
     std::string prefill_attention = "bf16";
@@ -327,6 +329,7 @@ struct ClusterConfig {
     // graph (the measured best), the redrafts stacked across slots, and a
     // verify-depth cap (0 = the whole block; transcripts are exact at any
     // value — unverified drafts re-draft next step).
+    bool dflash_attention_mix = false;  // learned HC mix at the next attention site
     bool dflash_verify_graph = true;
     // Several cold prompts prefilled as the spans of one walk (the graph
     // worlds' admission). false: one prompt per walk — a prompt's prefill

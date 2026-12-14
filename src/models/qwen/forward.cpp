@@ -37,6 +37,13 @@ namespace dgpp {
 namespace {
 bool default_prefill_dense_tile = false;
 
+void validate_draft(const QwenTextConfig& cfg, const DFlash2Config& draft) {
+  draft.validate_against(DFlash2TargetShape{cfg.hidden_size, cfg.vocab_size, cfg.num_hidden_layers,
+                                             cfg.context_limit()});
+  if (cfg.dflash_attention_mix && draft.target_layer_ids.back() >= cfg.num_hidden_layers - 1)
+    throw std::invalid_argument("QwenModel: a DFlash2 attention mix tap needs a following target layer");
+}
+
 template <class T>
 T* dev_alloc(size_t n) {
   T* p = nullptr;
@@ -92,14 +99,7 @@ QwenModel::QwenModel(const QwenTextConfig& cfg, const std::string& checkpoint_di
       throw std::invalid_argument("QwenModel: the block drafter needs the DFlash2DraftModel "
                                   "architecture (got '" + darch + "')");
     dfcfg = DFlash2Config::from_json_file(dflash2_dir + "/config.json");
-    dfcfg.validate_against(DFlash2TargetShape{cfg_.hidden_size, cfg_.vocab_size,
-                                              cfg_.num_hidden_layers, cfg_.context_limit()});
-    // The tap SITES: layer t's output residual is x_ at layer t + 1's
-    // attention-mix launch (the mix applies layer t's pending combine in the
-    // same read of R); the last layer's output is the mixer's h_. Tap the
-    // site, never the target stack's layer loop itself. The component owns
-    // the map (df_.tap) from these 0-based layer ids (the vLLM reference
-    // contract).
+    validate_draft(cfg_, dfcfg);
     dflash2_ = true;
   }
   if (max_requests <= 0 || max_requests > kPickMaxRequests)
@@ -326,10 +326,8 @@ QwenModel::QwenModel(const QwenTextConfig& cfg, const std::string& checkpoint_di
     host.boundary = [this] { return boundary_; };
     host.head = [this](const uint16_t* hidden, float* out, int rows) { df_head(hidden, out, rows); };
     df_.init(host, dflash2_dir);
-    // The tap site's staging: one tap's mean over the hc streams (the mix
-    // sites' collapse), at the row bound.
-    const size_t M = static_cast<size_t>(max_tokens_);
-    DGPP_CUDA_OK(cudaMalloc(&df_mean_, M * H * 2));
+    if (!cfg_.dflash_attention_mix)
+      DGPP_CUDA_OK(cudaMalloc(&df_mean_, static_cast<size_t>(max_tokens_) * H * 2));
     DGPP_CUDA_OK(cudaStreamSynchronize(stream_));
   }
   DGPP_CUDA_OK(cudaStreamSynchronize(stream_));
@@ -416,8 +414,7 @@ QwenModel::MemoryPlan QwenModel::plan_memory(const QwenTextConfig& cfg, int max_
       throw std::invalid_argument("plan_memory: the Flash-Next block drafter needs the "
                                   "DFlash2DraftModel architecture (got '" + darch + "')");
     dfcfg = std::make_unique<DFlash2Config>(DFlash2Config::from_json_file(dflash2_dir + "/config.json"));
-    dfcfg->validate_against(DFlash2TargetShape{cfg.hidden_size, cfg.vocab_size,
-                                               cfg.num_hidden_layers, cfg.context_limit()});
+    validate_draft(cfg, *dfcfg);
   }
   if (decode_rows > kDecodeRowsMax) throw std::invalid_argument("plan_memory: decode_rows exceeds kDecodeRowsMax");
   if (mtp && cfg.mtp_layer() < 0) throw std::invalid_argument("plan_memory: the config has no draft layer");
@@ -571,7 +568,7 @@ QwenModel::MemoryPlan QwenModel::plan_memory(const QwenTextConfig& cfg, int max_
                                  static_cast<int64_t>(V), dflash2_fp8_, &dflash2_entries);
     for (const auto& e : dflash2_entries) plan.add(e.first, e.second);
     // The tap site's staging: one tap's mean over the hc streams.
-    plan.add("dflash2 tap staging", M * H * 2);
+    if (!cfg.dflash_attention_mix) plan.add("dflash2 tap staging", M * H * 2);
   }
   if (cfg.vision) {
     plan.add("vision tower weights (bf16, replicated)", cfg.vision->weight_bytes());
@@ -1301,6 +1298,12 @@ QwenModel::Outputs QwenModel::run_rows(const RowRun& run) {
     }
     mix_rows(*attn_gr_, x_);
     pend = {};
+    // The learned mix includes the pending MLP combine and any PLE
+    // update at this layer. Read x_ before attention reuses the scratch.
+    if (dflash2_ && cfg_.dflash_attention_mix) {
+      const int tap = df_.tap(layer - 1);
+      if (tap >= 0) df_.project_tap(tap, x_, T, run.capture);
+    }
     uint16_t* attn_out = stage(y_, H);
     if (r.kind == QwenLayerKind::Gdn) {
       KdaStateSnapshots rec_snap;
@@ -1466,25 +1469,13 @@ QwenModel::Outputs QwenModel::run_rows(const RowRun& run) {
     if (run.decode) prefetch_attention_side(layer + 1);
     fold(ffn_out, H);  // block boundary 2: the experts' sliced down projections
     pend = mlp_gr_->defer_combine(r_, ffn_out, T, stream_);
-    // The drafter's tap: the layer's whole output through its fc slice,
-    // fp32-accumulated into the drafter's fused feature (the reference's one
-    // wide cat-GEMM with the weight split columnwise: the same bytes, five
-    // roundings into fp32 instead of one). The feature tensor is the layer's
-    // COMPLETED output with its MLP combine materialized (the vLLM reference
-    // contract: the aux capture of the decode layer by the same 0-based id),
-    // collapsed to the mean over the hc streams — no norm, no gating; the
-    // drafter applies its own norms downstream. The result feeds only the
-    // drafter's context, never a served logit.
-    const int df_tap = dflash2_ ? df_.tap(layer) : -1;
+    // The residual-mean contract materializes the completed layer first.
+    const int df_tap = df_mean_ ? df_.tap(layer) : -1;
     if (df_tap >= 0) {
       QwenGrSite::apply_pending(r_, pend, T, H, stream_);
       pend = {};
       dsv41_stream_mean_bf16(r_, cfg_.hc_count, H, T, df_mean_, H, stream_);
-      const uint16_t* fc_t = df_.weights().fc + static_cast<size_t>(df_tap) * H * H;
-      gemm_.matmul(df_mean_, fc_t, df_.tap_gemm_out(), T, H, H, DType::BF16, GemmOut::F32, static_cast<size_t>(H),
-                   gemm_ws_, gemm_ws_bytes_, stream_);
-      dflash2_acc_f32(df_.acc(), df_.tap_gemm_out(), static_cast<int64_t>(T) * H, df_tap == 0 ? 0 : 1,
-                      stream_);
+      df_.project_tap(df_tap, df_mean_, T, run.capture);
     }
     if (run.capture_layers || (session_capture_layers_ && run.decode && !run.capture)) {
       QwenGrSite::apply_pending(r_, pend, T, H, stream_);

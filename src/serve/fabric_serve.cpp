@@ -6,6 +6,7 @@
 #include <cstdlib>
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -540,6 +541,10 @@ std::string canonical_world_config(const WorldSettings& s, uint16_t journal_port
          // On by default and absent from the line then, so a world that
          // leaves it alone keeps the identity it had before the key.
          (s.prefix_tail_snapshots ? "" : " ptail=0") +
+         // Both the KV layout and the features stored in draft planes
+         // belong to the identity of a persisted prefix.
+         (s.window_prefix_histories ? std::format(" wph={}", s.window_prefix_histories) : std::string()) +
+         (s.windowed_kv ? " windowed_kv=1" : "") + (s.dflash_attention_mix ? " dfmix=1" : "") +
          // Prefill rows computed under the checkpoint's activation recipe
          // are not the BF16 chain's rows: the recipe is part of the
          // world's identity (and of what a cache binding names).
@@ -632,6 +637,9 @@ std::string encode_journal_settings(const WorldSettings& s) {
   append_json_string(&out, s.prefill_activations);
   out += ",\"act\":";
   append_json_string(&out, s.activations);
+  if (s.window_prefix_histories) out += std::format(",\"wph\":{}", s.window_prefix_histories);
+  if (s.windowed_kv) out += ",\"wkv\":1";
+  if (s.dflash_attention_mix) out += ",\"dfmix\":1";
   out += std::format(",\"lpg\":{},\"lpgw\":{}", s.loop_guidance ? 1 : 0, float_bits(s.loop_guidance_strength));
   out += ",\"pfattn\":";
   append_json_string(&out, s.prefill_attention);
@@ -1018,6 +1026,13 @@ JournalRecord decode_journal_line(std::string_view line) {
     if (s.activations != "bf16" && s.activations != "native")
       throw std::runtime_error("journal: settings record with invalid activation recipe");
     // Loop guidance (2026-11-25): records before it carry none (off).
+    if (v.find("wph")) {
+      const auto histories = num("wph").as_int();
+      if (histories < 0 || histories > 4096) throw std::runtime_error("journal: invalid window prefix target");
+      s.window_prefix_histories = static_cast<int>(histories);
+    }
+    if (v.find("wkv")) s.windowed_kv = flag("wkv");
+    if (v.find("dfmix")) s.dflash_attention_mix = flag("dfmix");
     if (v.find("lpg")) s.loop_guidance = flag("lpg");
     if (v.find("lpgw")) s.loop_guidance_strength = float_from_bits(static_cast<uint32_t>(num("lpgw").as_int()));
     // The prefill attention's arithmetic (2026-10-16): records before it carry none (bf16).
@@ -1895,6 +1910,36 @@ std::string JournalReader::read_payload(size_t expected_bytes, int timeout_ms) {
     copied += got;
   }
   return result;
+}
+
+size_t agree_window_histories(JournalWriter* head, JournalReader* peer, size_t local, int timeout_ms) {
+  // Fixed width on the broadcast side so the next record is still the
+  // ordinary warm-up handshake. No device allocation or model collective.
+  constexpr size_t width = 8;
+  const auto encode = [](size_t n) { return std::format("wph={:04}", n); };
+  const auto decode = [](std::string_view payload) {
+    if (payload.size() != width || !payload.starts_with("wph="))
+      throw std::runtime_error("journal: missing window capacity");
+    size_t n = 0;
+    const auto end = payload.data() + payload.size();
+    const auto [p, ec] = std::from_chars(payload.data() + 4, end, n);
+    if (ec != std::errc{} || p != end || n > 4096)
+      throw std::runtime_error("journal: invalid window capacity");
+    return n;
+  };
+  if (local > 4096 || (head && peer)) throw std::invalid_argument("invalid window planning inputs");
+  if (head) {
+    for (const auto& item : head->gather_peer_payloads(width, timeout_ms))
+      local = std::min(local, decode(item.second));
+    head->broadcast_payload(encode(local), timeout_ms);
+  } else if (peer) {
+    if (!peer->send_payload(encode(local), timeout_ms))
+      throw std::runtime_error("journal: could not report window capacity");
+    const size_t agreed = decode(peer->read_payload(width, timeout_ms));
+    if (agreed > local) throw std::runtime_error("journal: window capacity exceeds local memory plan");
+    return agreed;
+  }
+  return local;
 }
 
 void JournalReader::send_ready(const std::string& note) {

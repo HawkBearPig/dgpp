@@ -104,7 +104,7 @@ void ErgoAttentionLayer::issue(ErgoWindow& w, cudaStream_t stream) {
 }
 
 void ErgoAttentionLayer::enqueue(const ErgoAttnResident& w, const uint16_t* x, int tokens, const ErgoAttnRows& rows,
-                                 const ErgoKvView& cache, const float* rope, uint16_t* out, cudaStream_t stream,
+                                 const KvCache& cache, const float* rope, uint16_t* out, cudaStream_t stream,
                                  ErgoAttnWindows* windows) {
   if (tokens <= 0) return;
   if (tokens > max_tokens_) throw std::invalid_argument("ErgoAttentionLayer: tokens exceed max_tokens");

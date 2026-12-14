@@ -390,6 +390,9 @@ class SchedulerEngine {
     (void)plan;
     throw std::logic_error("SchedulerEngine: this engine has no prefix cache");
   }
+  // Reserve pages until this prefill cut is taken or the slot is released.
+  // On failure the scheduler can evict an idle entry and retry.
+  virtual bool prefix_reserve_window(int, int64_t) { return true; }
   // The live slot's state at its current position (`position` tokens
   // committed, a multiple of align — the scheduler's view; the engine
   // verifies) into arena slot `slot`, replacing whatever the slot held.
@@ -1064,7 +1067,8 @@ class Scheduler {
   void rolling_snapshots();
   // A free arena slot, or the LRU unattached entry's (released on the
   // engine, an "evict" event under `id`); -1 when neither exists.
-  int acquire_arena_slot(const std::string& id);
+  int acquire_arena_slot(const std::string& id, int64_t prefill_position = 0);
+  bool save_rolling_snapshot(Request& r, int64_t position);
   // Releases a slot on the engine and returns it to the ledger.
   void free_arena_slot(int slot);
   void emit_prefix(const std::string& id, const char* op, int64_t position,

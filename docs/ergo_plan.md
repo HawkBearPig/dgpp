@@ -384,7 +384,7 @@ change in a row into a different near-tie. At a 32,768-token context a
 decode step takes 42.5 ms with FP8 rows and 42.9 ms with bf16.
 
 The 48 sliding layers never read more than 511 positions back, so each
-request owns a ring per layer (`ErgoWindowCache`) reached through a static
+request owns a ring per layer (`KvWindowCache`) reached through a static
 cyclic block table. A ring holds the window plus one walk's rows. Full
 history for these layers would cost about 12 GiB a rank at 262,144 tokens.
 The rings cost megabytes.

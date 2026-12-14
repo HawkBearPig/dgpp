@@ -44,13 +44,12 @@ class PrefixArena {
     }
   }
   ~PrefixArena() {
-    for (int s = 0; s < slots_; ++s)
-      if (filled_[static_cast<size_t>(s)]) {
-        try {
-          model_->session_release_snapshot(metas_[static_cast<size_t>(s)]);
-        } catch (...) {
-        }
+    for (int s = 0; s < slots_; ++s) {
+      try {
+        release(s);
+      } catch (...) {
       }
+    }
     if (slots_ > 0)
       for (Timer& t : timers_) {
         cudaEventDestroy(t.start);
@@ -173,11 +172,22 @@ class PrefixArena {
     filled_[static_cast<size_t>(slot)] = true;
   }
 
+  // Only prefill cuts need an advance claim. Rolling snapshots know
+  // their overlap with existing pages at the time they are taken.
+  bool reserve_window(int slot, int64_t position) {
+    if constexpr (requires { model_->reserve_windows(metas_[slot], position); }) {
+      check(slot);
+      if (filled_[slot]) throw std::logic_error("PrefixArena: reserve on a filled slot");
+      return model_->reserve_windows(metas_[slot], position);
+    }
+    return true;
+  }
+
   // A snapshot request for the model's prefill (taken mid-prefill when a
   // chunk ends at `position`); commit() afterwards records whether it was.
   typename Model::SnapshotRequest request(int slot, int64_t position) {
     check(slot);
-    release(slot);
+    if (filled_[slot]) release(slot);  // retain the empty slot's reservation
     typename Model::SnapshotRequest r;
     r.position = position;
     r.dst = ptr(slot);
@@ -225,6 +235,8 @@ class PrefixArena {
   // Drops the slot's block references; the slot is empty afterwards.
   void release(int slot) {
     check(slot);
+    if constexpr (requires { model_->cancel_window_reservation(metas_[slot]); })
+      model_->cancel_window_reservation(metas_[slot]);
     if (!filled_[static_cast<size_t>(slot)]) return;
     model_->session_release_snapshot(metas_[static_cast<size_t>(slot)]);
     metas_[static_cast<size_t>(slot)] = typename Model::SessionSnapshotMeta{};

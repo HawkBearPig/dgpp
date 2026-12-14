@@ -149,11 +149,14 @@ struct WorldSettings {
   std::string prefill_activations = "bf16";  // "native": the checkpoint's activation recipe on prefill rows
   std::string activations = "bf16";  // MiniMax and Inkling 2 targets: every row, including decode
   // Inkling 2's loop guidance (engine.loop_guidance*).
+  bool windowed_kv = false;  // bound local K/V by the trained attention mask
+  int window_prefix_histories = 0;  // target full windows, zero estimates from request slots and cuts
   bool loop_guidance = false;
   float loop_guidance_strength = 0.0f;
   std::string prefill_attention = "bf16";    // Qwen3.5 / Flash-Next attention over an fp8 pool
   std::string decode_attention = "bf16";     // Flash-Next QSA: bf16 or native fp8 compute
   std::string dflash_model;             // the DFlash2 drafter (Qwen3.8-27B, world 1); empty: none
+  bool dflash_attention_mix = false;  // learned HC mix at the next attention site
   bool dflash_verify_graph = true;
   bool prefill_group = true;  // engine.prefill_group (2026-10-05): every rank admits the same way
   // engine.l2_prefetch* (2026-10-05): every rank prefetches the same way (the step's timing).
@@ -440,6 +443,10 @@ class JournalReader {
   dgpp::net::TcpConn conn_;
   std::string pending_;
 };
+
+// Before allocating shared window pages, agree on the smallest capacity
+// any rank can afford. A plan-only invocation has neither endpoint.
+size_t agree_window_histories(JournalWriter* head, JournalReader* peer, size_t local, int timeout_ms);
 
 // The peer's startup hold: blocks until rank 0's warm record. Returns
 // false when the journal ended (EOF or the caller's stop flag) — the

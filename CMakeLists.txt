@@ -463,9 +463,10 @@ target_include_directories(dgpp_models_ergo_loader PUBLIC ${CMAKE_CURRENT_SOURCE
 target_link_libraries(dgpp_models_ergo_loader PUBLIC dgpp_models_ergo dgpp_models_dflash2 dgpp_loaders CUDA::cudart dgpp_device_ranges)
 dgpp_set_common(dgpp_models_ergo_loader)
 
-# Paged per-head K/V storage shared by MiMo, Flint, Ergo and Inkling.
+# Paged and sliding-window K/V storage shared by MiMo, Flint, Ergo and Inkling.
 add_library(dgpp_models_kv_pool STATIC
-  src/models/kv_pool.cpp)
+  src/models/kv_pool.cpp
+  src/models/window_cache.cpp)
 target_include_directories(dgpp_models_kv_pool PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(dgpp_models_kv_pool PUBLIC dgpp_kernels CUDA::cudart)
 dgpp_set_common(dgpp_models_kv_pool)
@@ -493,7 +494,6 @@ dgpp_set_common(dgpp_models_flint_layers)
 # projections, the attention on the paged pool and the window caches, the
 # per-route MoE, the fp32 residual walk on the session core.
 add_library(dgpp_models_ergo_layers STATIC
-  src/models/ergo/window_cache.cpp
   src/models/ergo/layers.cpp
   src/models/ergo/forward.cpp)
 target_include_directories(dgpp_models_ergo_layers PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -511,7 +511,7 @@ dgpp_set_common(dgpp_models_inkling2_loader)
 
 # The Inkling 2 layers and model: the relative-bias attention kernels, the
 # shared grouped expert kernels under the family's activation recipe, the
-# MiMo paged pool with one plane per visit.
+# shared paged and sliding-window K/V stores.
 add_library(dgpp_models_inkling2_layers STATIC
   src/models/inkling2/layers.cpp
   src/models/inkling2/draft.cpp
@@ -1111,6 +1111,7 @@ endif()
 
 enable_testing()
 add_executable(unit_tests
+  tests/unit/window_pages_test.cpp
   tests/unit/disk_cache_test.cpp
   tests/unit/image_inputs_test.cpp
   tests/unit/file_inputs_test.cpp
@@ -2310,6 +2311,18 @@ add_executable(inkling2_draft_test tests/cuda/inkling2_draft_test.cpp)
 target_include_directories(inkling2_draft_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/tests/cuda)
 target_link_libraries(inkling2_draft_test PRIVATE dgpp_models_inkling2_layers dgpp_bus dgpp_loaders dgpp_sched dgpp_text CUDA::cudart Threads::Threads)
 dgpp_set_common(inkling2_draft_test)
+
+# Opt-in accuracy experiment. The external encoder is built only into the
+# diagnostic executable. No downloads or dependencies for the server.
+if(DGPP_SEPPIA_SOURCE_DIR)
+  add_executable(inkling2_kv_quality EXCLUDE_FROM_ALL
+    tests/cuda/inkling2_kv_quality.cpp tests/cuda/kv_roundtrip.cu
+    "${DGPP_SEPPIA_SOURCE_DIR}/src/kernels/attn/seal_pack.cu")
+  target_include_directories(inkling2_kv_quality PRIVATE
+    "${DGPP_SEPPIA_SOURCE_DIR}/src" "${DGPP_SEPPIA_SOURCE_DIR}/include")
+  target_link_libraries(inkling2_kv_quality PRIVATE dgpp_models_inkling2_layers CUDA::cudart)
+  dgpp_set_common(inkling2_kv_quality)
+endif()
 set(INKLING2_DRAFT_FIXTURE ${CMAKE_CURRENT_BINARY_DIR}/inkling2_draft_fixture)
 add_test(NAME inkling2_draft_fixture COMMAND inkling2_draft_test --write-fixture ${INKLING2_DRAFT_FIXTURE})
 set(INKLING2_DRAFT_TESTS "")

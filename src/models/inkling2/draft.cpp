@@ -85,6 +85,7 @@ void inkling2_use_dflash2(Inkling2Config& cfg, const std::string& dir, bool weig
   cfg.dflash2.num_hidden_layers = d.num_hidden_layers;
   cfg.dflash2.num_key_value_heads = d.num_key_value_heads;
   cfg.dflash2.block_size = d.block_size;
+  cfg.dflash2.sliding_window = d.sliding_window;
 }
 
 namespace {

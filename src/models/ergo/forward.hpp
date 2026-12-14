@@ -22,7 +22,7 @@
 // State per request slot: its blocks of the paged K/V pool for the FULL
 // layers (models/kv_pool.hpp at 128 / 128, 64-token blocks) and its
 // rings of the window caches for the SLIDING layers
-// (models/ergo/window_cache.hpp). The prefix snapshot is the pool's block
+// (models/window_cache.hpp). The prefix snapshot is the pool's block
 // list plus the sliding layers' windows.
 //
 // TP: `tp_world` > 1 loads this rank's slices (models/ergo/loader.hpp) and
@@ -56,7 +56,7 @@
 #include "models/ergo/config.hpp"
 #include "models/ergo/layers.hpp"
 #include "models/ergo/loader.hpp"
-#include "models/ergo/window_cache.hpp"
+#include "models/window_cache.hpp"
 #include "models/kv_pool.hpp"
 
 namespace dgpp {
@@ -242,7 +242,7 @@ class ErgoModel : public SessionModel<ErgoModel> {
   void build_layer_objects();
   void enqueue_layer(const ErgoLayerResident& r, int T, const WalkRows& rows);
   void gather_embedding(const int64_t* tokens, int T, bool capture, bool decode);
-  ErgoKvView cache_view(int layer) const;
+  KvCache cache_view(int layer) const;
   const MoeExpertView* views_of(const ErgoLayerResident& r, bool capture);
   uint16_t* stage(uint16_t* fallback, int rows, int width, bool capture);
   void fold(uint16_t* buf, int rows, int width, bool capture);
@@ -302,7 +302,7 @@ class ErgoModel : public SessionModel<ErgoModel> {
   void fill_layer_windows(const ErgoLayerResident& r, ErgoAttnWindows& w);
   bool layer_windows_ = true;
   size_t l2_bytes_ = 0;  // the device's L2 cache: what the windows inside a layer share
-  static ErgoWindowShape window_shape(const ErgoConfig& cfg, int local_kv_heads, int max_requests, int64_t context,
+  static KvWindowShape window_shape(const ErgoConfig& cfg, int local_kv_heads, int max_requests, int64_t context,
                                       int max_tokens);
   static size_t gemm_ws_bytes(const ErgoConfig& cfg, const ErgoLocalGeometry& geo);
 
@@ -320,7 +320,7 @@ class ErgoModel : public SessionModel<ErgoModel> {
   std::unique_ptr<ErgoMoeLayer> moe_;
 
   KvPool pool_;         // the full layers' paged K/V
-  ErgoWindowCache window_;  // the sliding layers' rings
+  KvWindowCache window_;  // the sliding layers' rings
 
   // Activations [M rows].
   float* resid_ = nullptr;      // [M, H] fp32: the residual stream

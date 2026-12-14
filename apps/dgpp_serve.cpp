@@ -1715,15 +1715,28 @@ std::unique_ptr<ServeFamily> make_family(const std::string& ckpt, int world,
   return std::make_unique<GlmFamily>(ckpt, world, kv_format);
 }
 
+// Use one memory reading for both optional cache growth and preflight.
+struct RankMemory {
+  size_t free_bytes = 0, total_bytes = 0, available = 0;
+  size_t reserve;
+  explicit RankMemory(double headroom_gib) : reserve(static_cast<size_t>(headroom_gib * (1ull << 30))) {
+    DGPP_CUDA_OK(cudaMemGetInfo(&free_bytes, &total_bytes));
+    available = dgpp::host_memory_available_bytes();
+  }
+  size_t budget() const { return available ? available : free_bytes; }
+  size_t spare(size_t planned) const {
+    if (budget() <= reserve) return 0;
+    const size_t limit = static_cast<size_t>(static_cast<double>(budget() - reserve) / (1.0 + kPageRecordShare));
+    return limit > planned ? limit - planned : 0;
+  }
+};
+
 void check_memory_plan(
     int rank, const dgpp::MemoryPlan& plan,
     size_t prefix_arena_bytes, size_t engine_bytes, int64_t block_tokens,
-    const std::function<dgpp::MemoryPlan(int64_t)>& plan_at, double headroom_gib) {
-  const size_t kMemoryHeadroomBytes = static_cast<size_t>(headroom_gib * 1073741824.0);
-  size_t free_bytes = 0, total_bytes = 0;
-  DGPP_CUDA_OK(cudaMemGetInfo(&free_bytes, &total_bytes));
-  const size_t available = dgpp::host_memory_available_bytes();
-  const size_t budget = available ? available : free_bytes;
+    const std::function<dgpp::MemoryPlan(int64_t)>& plan_at, const RankMemory& memory) {
+  const size_t kMemoryHeadroomBytes = memory.reserve;
+  const size_t budget = memory.budget();
   const size_t planned = plan.total_bytes() + prefix_arena_bytes + engine_bytes;
   const size_t records = static_cast<size_t>(static_cast<double>(planned) * kPageRecordShare);
   const size_t need = planned + records;
@@ -1745,8 +1758,8 @@ void check_memory_plan(
       gib(static_cast<double>(records)), gib(static_cast<double>(budget)),
       gib(static_cast<double>(budget) - static_cast<double>(need)),
       gib(static_cast<double>(kMemoryHeadroomBytes)),
-      gib(static_cast<double>(free_bytes)), gib(static_cast<double>(total_bytes)),
-      gib(static_cast<double>(available)));
+      gib(static_cast<double>(memory.free_bytes)), gib(static_cast<double>(memory.total_bytes)),
+      gib(static_cast<double>(memory.available)));
   if (need + kMemoryHeadroomBytes <= budget) return;
   // The plan is affine in the context: its slope from two points names the
   // largest context this node could hold with everything else as configured.
@@ -2300,6 +2313,8 @@ int main(int argc, char** argv) {
       "    (DGPP_LOG_LEVEL=debug)\n";
 
   std::string ckpt, model_id, peer, dflash_model;
+  bool windowed_kv = false, dflash_attention_mix = false;
+  int window_prefix_histories = 0;
   bool dflash_verify_graph = true, dflash_draft_batch = true;
   bool prefill_group = true;  // engine.prefill_group: several cold prompts as one walk
   bool l2_prefetch = true, l2_prefetch_merge = true;  // engine.l2_prefetch*
@@ -2560,6 +2575,9 @@ int main(int argc, char** argv) {
     decode_graph = e.decode_graph;
     mtp = e.mtp;
     if (dflash_model.empty()) dflash_model = e.dflash_model;  // the flag wins
+    windowed_kv = e.windowed_kv;
+    window_prefix_histories = e.window_prefix_histories;
+    dflash_attention_mix = e.dflash_attention_mix;
     dflash_verify_graph = e.dflash_verify_graph;
     prefill_group = e.prefill_group;
     l2_prefetch = e.l2_prefetch;
@@ -3061,6 +3079,9 @@ int main(int argc, char** argv) {
     ws.prefill_attention = prefill_attention;
     ws.decode_attention = decode_attention;
     ws.dflash_model = dflash_model;
+    ws.windowed_kv = windowed_kv;
+    ws.window_prefix_histories = window_prefix_histories;
+    ws.dflash_attention_mix = dflash_attention_mix;
     ws.dflash_verify_graph = dflash_verify_graph;
     ws.prefill_group = prefill_group;
     ws.l2_prefetch = l2_prefetch;
@@ -3249,6 +3270,9 @@ int main(int argc, char** argv) {
         prefill_attention = ws.prefill_attention;
         decode_attention = ws.decode_attention;
         dflash_model = ws.dflash_model;
+        windowed_kv = ws.windowed_kv;
+        window_prefix_histories = ws.window_prefix_histories;
+        dflash_attention_mix = ws.dflash_attention_mix;
         dflash_verify_graph = ws.dflash_verify_graph;
         prefill_group = ws.prefill_group;
         l2_prefetch = ws.l2_prefetch;
@@ -3835,6 +3859,19 @@ int main(int argc, char** argv) {
     std::unique_ptr<ServeFamily> family =
         make_family(ckpt, world, kv_format, rope_scaling, fp8_head == "mma", index_topk, candidate_topk_blocks,
                     candidate_block_size, activations, loop_options);
+    if (window_prefix_histories && (!windowed_kv || nvme_cache || !prefix_cache_gib))
+      throw std::invalid_argument("engine.window_prefix_histories requires windowed_kv and an in-memory prefix cache");
+    if (windowed_kv) {
+      auto* ink = dynamic_cast<Inkling2Family*>(family.get());
+      if (!ink) throw std::invalid_argument("engine.windowed_kv currently requires Inkling 2");
+      ink->cfg.windowed_kv = true;
+    }
+    if (dflash_attention_mix) {
+      auto* qwen = dynamic_cast<QwenFamily*>(family.get());
+      if (!qwen || dflash_dir.empty())
+        throw std::invalid_argument("engine.dflash_attention_mix requires a Qwen hyper-connection target and DFlash2");
+      qwen->cfg.dflash_attention_mix = true;
+    }
     // engine.ergo_activation_gather, before the plan and the model: the
     // loader's slices, the resident image's key and the model's buffers
     // follow it.
@@ -4201,15 +4238,26 @@ int main(int argc, char** argv) {
     // The pre-flight memory check's inputs (see check_memory_plan): the
     // prefix arena at this shape, and the engine's own buffers (the sampler
     // tables per slot, the prompt id buffers per context token, a margin).
+    // The hot window pool and private state share one memory bound.
+    // NVMe deployments retain the self-contained serialized layout.
+    auto* window_cfg = windowed_kv && !nvme_cache && prefix_cache_gib > 0
+                           ? &dynamic_cast<Inkling2Family&>(*family).cfg
+                           : nullptr;
+    dgpp::WindowBudget windows;
+    double arena_gib = prefix_cache_gib;
+    const auto set_windows = [&](const dgpp::WindowBudget& plan) {
+      window_cfg->window_pin_sets = static_cast<int>(plan.histories);
+      if (plan.histories)
+        arena_gib = static_cast<double>(plan.slots * plan.state_bytes) / (1ull << 30);
+    };
+    if (window_cfg) {
+      const auto budget = static_cast<size_t>(prefix_cache_gib * (1ull << 30));
+      windows = dgpp::Inkling2Model::window_budget(*window_cfg, world, mtp && graph_world, max_concurrency,
+                                                   forward_rows, budget);
+      set_windows(windows);
+    }
     const size_t snapshot_bytes = family->snapshot_bytes(world, mtp && graph_world);
-    const int arena_slots = prefix_arena_slots(snapshot_bytes, prefix_cache_gib);
-    const size_t prefix_arena_bytes = static_cast<size_t>(arena_slots) * snapshot_bytes;
-    DGPP_LOG_INFO(
-        "rank {}: prefix cache plan — {} GiB budget, {} slots of {:.3f} MiB, {:.3f} GiB allocated; "
-        "cached K/V blocks share the {}-token pool",
-        rank, prefix_cache_gib, arena_slots,
-        static_cast<double>(snapshot_bytes) / (1024.0 * 1024.0),
-        static_cast<double>(prefix_arena_bytes) / (1024.0 * 1024.0 * 1024.0), pool_tokens);
+    int arena_slots = prefix_arena_slots(snapshot_bytes, arena_gib);
     // The NVMe cold tier's pre-flight (issue #26): the slab's directory,
     // the free space beside it and the minimum capacity, from the family's
     // block record and snapshot sizes, before anything is allocated; its
@@ -4411,18 +4459,51 @@ int main(int argc, char** argv) {
       // warm handshake, every rank's candidate compared.
       if (world == 1 && nvme_cache_persist) eng->disk_adopt(eng->disk_candidate_digest() != "0");
     };
-    if (memory_plan_only) {
-      // The check alone, for the shape this rank would run (world > 1: the
-      // resident, vocab-sharded fabric model; world 1: the streaming one).
-      const bool fabric = graph_world;
+    const auto check_rank_memory = [&] {
       const auto plan_at = [&](int64_t context) {
         return family->plan(static_cast<int>(std::min<int64_t>(context, forward_rows)), context, rank,
-                            world, fabric, max_concurrency, mtp, decode_rows);
+                            world, graph_world, max_concurrency, mtp && graph_world, decode_rows);
       };
+      auto plan = plan_at(pool_tokens);
+      const RankMemory memory(memory_headroom_gib);
+      if (window_cfg) {
+        // Estimate one deep cut per slot plus independently retained
+        // head and closing cuts when enabled. Overlap can seat more.
+        const size_t target = window_prefix_histories
+                                  ? window_prefix_histories
+                                  : max_concurrency * (1 + prefix_head_snapshots + prefix_tail_snapshots);
+        // Optional growth must leave the operator's reserve intact even
+        // on families with unpriced CUDA graphs. The measured gap between
+        // preflight and listening can reach 8 GiB (docs/benchmarks.md).
+        // This allowance never makes a previously viable plan fail.
+        const size_t unpriced = decode_graph && !graph_bytes ? size_t{8} << 30 : 0;
+        const size_t spare = memory.spare(plan.total_bytes() + engine_bytes + arena_slots * snapshot_bytes + unpriced);
+        const auto local = windows.grow(target, spare);
+        const size_t agreed = dgpp::serve::agree_window_histories(
+            journal ? &*journal : nullptr, reader ? &*reader : nullptr, local.histories, rendezvous_timeout_ms);
+        if (agreed < windows.histories)
+          throw std::runtime_error("inconsistent window prefix budgets across ranks");
+        if (agreed > windows.histories) {
+          set_windows(windows.grow(agreed, spare));
+          arena_slots = prefix_arena_slots(snapshot_bytes, arena_gib);
+          plan = plan_at(pool_tokens);
+        }
+        DGPP_LOG_INFO("rank {}: window prefix pool sized for {} independent histories "
+                      "(baseline {}, target {}, local capacity {}), state arena {:.3f} GiB",
+                      rank, agreed, windows.histories, target, local.histories, arena_gib);
+      }
+      const size_t prefix_arena_bytes = static_cast<size_t>(arena_slots) * snapshot_bytes;
+      DGPP_LOG_INFO(
+          "rank {}: prefix cache plan — {} GiB budget, {} slots of {:.3f} MiB, {:.3f} GiB allocated; "
+          "cached K/V blocks share the {}-token pool",
+          rank, prefix_cache_gib, arena_slots, static_cast<double>(snapshot_bytes) / (1024.0 * 1024.0),
+          static_cast<double>(prefix_arena_bytes) / (1ull << 30), pool_tokens);
+      check_memory_plan(rank, plan, prefix_arena_bytes, engine_bytes, block_tokens, plan_at, memory);
+      dgpp::log_memory_ledger(std::format("rank {} after the plan check", rank));
+    };
+    if (memory_plan_only) {
       try {
-        check_memory_plan(rank, plan_at(pool_tokens), prefix_arena_bytes, engine_bytes,
-                          block_tokens, plan_at, memory_headroom_gib);
-        dgpp::log_memory_ledger(std::format("rank {} after the plan check", rank));
+        check_rank_memory();
       } catch (const std::runtime_error& e) {
         DGPP_LOG_ERROR("{}", e.what());
         return 1;
@@ -4577,15 +4658,7 @@ int main(int argc, char** argv) {
         // where its record hooks are the identity).
         dgpp::BoundaryReducer* const model_reducer = world > 1 ? reducer_owner.get() : nullptr;
         dgpp::prepare_serving_process(rank);
-        {
-          const auto plan_at = [&](int64_t context) {
-            return family->plan(static_cast<int>(std::min<int64_t>(context, forward_rows)), context,
-                                rank, world, /*fabric=*/true, max_concurrency, mtp, decode_rows);
-          };
-          check_memory_plan(rank, plan_at(pool_tokens), prefix_arena_bytes, engine_bytes,
-                            block_tokens, plan_at, memory_headroom_gib);
-        dgpp::log_memory_ledger(std::format("rank {} after the plan check", rank));
-        }
+        check_rank_memory();
         const auto t_model = std::chrono::steady_clock::now();
         dgpp::log_memory_ledger(std::format("rank {} after the bus", rank));
         family->build_model(model_reducer, rank, world, /*fabric=*/true, forward_rows, pool_tokens,
@@ -4606,7 +4679,7 @@ int main(int argc, char** argv) {
         // budget holds; every rank computes the same count from the same
         // geometry, and the warm record carries rank 0's for the peers to
         // check against.
-        const int prefix_slots = prefix_arena_slots(family->model_snapshot_bytes(), prefix_cache_gib);
+        const int prefix_slots = prefix_arena_slots(family->model_snapshot_bytes(), arena_gib);
         DGPP_LOG_INFO(
             "rank {}: prefix cache {} — {} snapshot slot(s) of {:.1f} MiB "
             "({:.2f} GiB asked)",
@@ -4908,15 +4981,7 @@ int main(int argc, char** argv) {
 
     // ---- world 1: the local reference (Stage 4a) -----------------------
     dgpp::prepare_serving_process(/*rank=*/0);
-    {
-      const auto plan_at = [&](int64_t context) {
-        return family->plan(static_cast<int>(std::min<int64_t>(context, forward_rows)), context,
-                            /*rank=*/0, /*world=*/1, /*fabric=*/false, max_concurrency, /*mtp=*/false,
-                            decode_rows);
-      };
-      check_memory_plan(0, plan_at(pool_tokens), prefix_arena_bytes, engine_bytes,
-                        block_tokens, plan_at, memory_headroom_gib);
-    }
+    check_rank_memory();
     const auto t_model = std::chrono::steady_clock::now();
     family->build_model(/*reducer=*/nullptr, /*rank=*/0, /*world=*/1, /*fabric=*/false, forward_rows,
                         pool_tokens, max_concurrency, /*mtp=*/false, decode_rows);
@@ -4930,7 +4995,7 @@ int main(int argc, char** argv) {
         max_concurrency, pool_tokens, family->kv_format_name(),
         forward_rows);
 
-    const int prefix_slots = prefix_arena_slots(family->model_snapshot_bytes(), prefix_cache_gib);
+    const int prefix_slots = prefix_arena_slots(family->model_snapshot_bytes(), arena_gib);
     DGPP_LOG_INFO("serve: prefix cache {} — {} snapshot slot(s) of {:.1f} MiB",
                   prefix_slots > 0 ? "on" : "off", prefix_slots,
                   static_cast<double>(family->model_snapshot_bytes()) / (1024.0 * 1024.0));

@@ -12,7 +12,7 @@ ignored); the doc carries the cells.
   serve_campaign.py run --config deploy/cluster_<model>_<quant>_w<n>.example.json --out benchmarks/results/<label>
                         [--bin build-release/dgpp-serve] [--port 18081]
                         [--phases serving,prefill,context,quality,api,transcripts,plain]
-                        [--eval-tasks humaneval,gsm8k,extract]
+                        [--eval-tasks humaneval,gsm8k,extract] [--probe-tag TAG]
                         [--mode NAME="<knobs>" ...] [--no-swap-scope] [--dry-run]
   serve_campaign.py summarize DIR                     every cell, labelled
   serve_campaign.py rows DIR --label "Qwen3.8-27B FP8" --nodes 1 --options "DFlash2 drafter, ..."
@@ -107,7 +107,7 @@ def deployment_from(template, port):
     return cfg
 
 
-DRAFT_KEYS = ("dflash_model", "draft_head", "dflash_weights", "mtp_schedule", "mtp_schedule_row_ms", "mtp_schedule_base_ms",
+DRAFT_KEYS = ("dflash_model", "dflash_attention_mix", "draft_head", "dflash_weights", "mtp_schedule", "mtp_schedule_row_ms", "mtp_schedule_base_ms",
               "mtp_schedule_lambda", "mtp_schedule_min_depth", "mtp_schedule_options", "mtp_schedule_max_live", "mtp_schedule_adapt", "mtp_schedule_sampled_scale", "mtp_schedule_drawn",
               "mtp_schedule_per_request", "mtp_schedule_best_option", "mtp_draft",
               "mtp_draft_temperature", "mtp_verify", "mtp_depth", "lookup_draft", "lookup_tail", "dflash_batch_rows", "dflash_depth")
@@ -211,6 +211,9 @@ def run_campaign(a):
     slots = int(engine.get("max_concurrency", 8))
     label = a.label or pathlib.Path(a.config).name.replace(".example.json", "").replace(".json", "")
     status = {"config": a.config, "label": label, "started": utcnow(), "phases": sorted(phases)}
+    # Keep the timestamped default. A matched comparison can replay exactly
+    # the same cold prompts on separate fresh boots, even with different labels.
+    tag = a.probe_tag or f"{label}-{status['started'][:19]}"
     port = str(a.port)
     kw = dict(binary=a.bin)
 
@@ -228,12 +231,12 @@ def run_campaign(a):
                  "--max-tokens", "256", "--repeat", "3", "--json-out", out / "decode.json"], out / "decode.log", env)
         if "prefill" in phases:
             run(["python3", "scripts/serve_prefill_probe.py", host, port, *map(str, PREFILL_TARGETS), "--repeat", "3",
-                 "--no-think", "--tag", f"campaign-{label}-{status['started'][:19]}", "--json-out", out / "prefill.json"],
+                 "--no-think", "--tag", f"campaign-{tag}", "--json-out", out / "prefill.json"],
                 out / "prefill.log", env)
         if "context" in phases:
             py = ROOT / ".venv/bin/python"
             run([str(py) if py.exists() else "python3", "scripts/serve_context_matrix.py", host, port, "--model", cfg["model"],
-                 "--tag", f"ctx-{label}-{status['started'][:19]}", "--json-out", out / "context.json"], out / "context.log", env,
+                 "--tag", f"ctx-{tag}", "--json-out", out / "context.json"], out / "context.log", env,
                 timeout=6 * 3600)
         if "quality" in phases:
             run(["python3", "scripts/serve_eval.py", host, port, "--out", out / "eval", "--tasks", a.eval_tasks,
@@ -510,6 +513,7 @@ def main():
     r.add_argument("--bin", default=str(ROOT / "build-release/dgpp-serve"), help="the binary under test")
     r.add_argument("--port", type=int, default=18081)
     r.add_argument("--label", default=None)
+    r.add_argument("--probe-tag", help="reuse the same prefill and context prompts across fresh comparison boots")
     r.add_argument("--phases", default=",".join(PHASES))
     r.add_argument("--eval-tasks", default="humaneval,gsm8k,extract",
                    help="the quality phase's tasks; leave extract out for a server that refuses response_format")

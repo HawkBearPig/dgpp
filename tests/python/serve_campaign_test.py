@@ -54,7 +54,7 @@ def write_records(d):
     (d / "nodes-before.json").write_text(json.dumps([{"rank": 0, "swap_kib": 0}]))
     (d / "source.txt").write_text("0123456789abcdef\n")
     (d / "binary.sha256").write_text("f" * 64 + "\n")
-    (d / "deployment.json").write_text(json.dumps({"engine": {"max_concurrency": 8, "kv_capacity": 786432, "kv_dtype": "fp8",
+    (d / "deployment.json").write_text(json.dumps({"model": "fixture", "engine": {"max_concurrency": 8, "kv_capacity": 786432, "kv_dtype": "fp8",
                                                               "prefix_cache_gib": 20, "dflash_model": "x", "mtp_schedule": True}}))
 
 
@@ -79,6 +79,7 @@ def main():
         assert t["matched"] == 4 and t["detail"]["chat"]["plain_distinct"] == 1 and t["isolation"] == "different", t
         assert sc.drafts({"dflash_model": "z"}) and sc.drafts({"mtp": True}) and not sc.drafts({"mtp": False})
         plain = sc.plain_deployment({"engine": {"mtp": False, "dflash_model": "z", "mtp_schedule": True,
+                                               "dflash_attention_mix": True,
                                                "mtp_schedule_options": 3, "mtp_schedule_per_request": True,
                                                "mtp_schedule_best_option": True, "kv_capacity": 4}})["engine"]
         assert plain == {"mtp": False, "kv_capacity": 4}, plain
@@ -132,13 +133,23 @@ def main():
             (d / "deployment.json").write_text(json.dumps(cfg))
             args = SimpleNamespace(config=str(d / "deployment.json"), out=str(d / f"run-{slots}"),
                                    port=18081, phases="serving", no_swap_scope=True, label="fixture",
-                                   bin="fixture-binary", dry_run=False, mode=None)
+                                   bin="fixture-binary", dry_run=False, mode=None, probe_tag=None)
             with patch.object(sc, "Boot", FakeBoot), patch.object(sc, "run") as run, \
                     contextlib.redirect_stdout(io.StringIO()):
                 assert sc.run_campaign(args) == 0
             command = run.call_args.args[0]
             assert command[command.index("--concurrency") + 1] == wanted, command
             assert command[command.index("--repeat") + 1] == "3", command
+        for label, tag in (("control", "paired"), ("candidate", "paired"), ("default", None)):
+            args.label, args.probe_tag, args.phases = label, tag, "prefill,context"
+            args.out = str(d / label)
+            with patch.object(sc, "Boot", FakeBoot), patch.object(sc, "run") as run, \
+                    contextlib.redirect_stdout(io.StringIO()):
+                assert sc.run_campaign(args) == 0
+            started = json.loads((d / label / "status.json").read_text())["started"]
+            suffix = tag or f"{label}-{started[:19]}"
+            commands = [call.args[0] for call in run.call_args_list]
+            assert [cmd[cmd.index("--tag") + 1] for cmd in commands] == [f"campaign-{suffix}", f"ctx-{suffix}"]
     print("serve_campaign_test: ok")
 
 

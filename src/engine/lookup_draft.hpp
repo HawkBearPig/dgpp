@@ -11,8 +11,9 @@
 // block (a pinned mode; the device chain spans the full width and a strong
 // lookup match fuses over it). Adaptive (triggered) tail sizing is
 // follow-up work.
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <vector>
 
 namespace dgpp {
@@ -23,6 +24,8 @@ struct LookupDraft {
   int match_len = 0;            // length of the matched suffix (0: no usable match)
   int64_t match_end = -1;       // history index where the matched occurrence ends
   bool strong = false;          // match_len >= nstrong
+
+  bool covers(int depth) const { return strong && static_cast<int>(drafts.size()) == depth; }
 };
 
 // Propose a continuation from token history.
@@ -38,14 +41,15 @@ struct LookupDraft {
 //
 // Picks the most recent (largest match_end < n - 1) occurrence of the longest
 // suffix; ties go to the most recent. Overlapping occurrences are allowed, so
-// a repeating period proposes from its own period. O(n * max_suffix) worst
-// case with an early-out on first mismatch — fine for C1-C8 host-side use at
-// moderate contexts; a 256K-context production path wants an index, not this.
+// a repeating period proposes from its own period. The optional previous
+// array links earlier candidates sharing the last token's bucket. Always
+// compare actual tokens, including on a hash collision.
 // last_end (>= 0): only occurrences that end at or before this history
 //   index count. A block drafter's lookup takes the text its draft cannot
 //   read, so it passes the last index out of the draft's reach. -1: any.
 inline LookupDraft lookup_propose(const int64_t* history, int64_t n, int max_drafts, int nmin = 6,
-                                  int max_suffix = 64, int nstrong = 8, int64_t last_end = -1) {
+                                  int max_suffix = 64, int nstrong = 8, int64_t last_end = -1,
+                                  const int32_t* previous = nullptr) {
   LookupDraft out;
   if (history == nullptr || n < 2 || max_drafts <= 0 || nmin <= 0) return out;
   if (max_suffix > n - 1) max_suffix = static_cast<int>(n - 1);
@@ -54,7 +58,9 @@ inline LookupDraft lookup_propose(const int64_t* history, int64_t n, int max_dra
   int64_t best_end = -1;
   // Most-recent-first: strictly-greater comparison keeps the first (most
   // recent) end on ties.
-  for (int64_t e = last_end >= 0 && last_end < n - 2 ? last_end : n - 2; e >= 0; --e) {
+  const int64_t limit = last_end >= 0 && last_end < n - 2 ? last_end : n - 2;
+  for (int64_t e = previous ? previous[n - 1] : limit; e >= 0; e = previous ? previous[e] : e - 1) {
+    if (e > limit) continue;
     if (history[e] != last) continue;
     // Max length this end could reach: bounded by history start, the suffix
     // cap, and the suffix itself (the occurrence must end before the current
@@ -62,12 +68,13 @@ inline LookupDraft lookup_propose(const int64_t* history, int64_t n, int max_dra
     int64_t cap = e + 1;  // occurrence start >= 0
     if (cap > max_suffix) cap = max_suffix;
     if (cap > n - 1) cap = n - 1;
-    if (cap <= best_len) continue;  // cannot beat the incumbent
+    if (cap <= best_len) break;  // older candidates have an equal or smaller cap
     int len = 1;
     while (len < cap && history[e - len] == history[n - 1 - len]) ++len;
     if (len > best_len) {
       best_len = len;
       best_end = e;
+      if (len == max_suffix) break;
     }
   }
   if (best_len < nmin || best_end < 0) {
@@ -91,6 +98,53 @@ inline LookupDraft lookup_propose(const int64_t* history, int64_t n, int max_dra
   }
   return out;
 }
+
+// Request-local prompt, then the first pick, then every subsequent winner
+// exactly once. Appending to the index costs one link per token. Small
+// histories use the same scan without allocating a bucket table. Positions
+// outside the link type also fall back to the scan, never to truncation.
+class LookupHistory {
+ public:
+  void clear() {
+    tokens_.clear();
+    previous_.clear();
+    heads_.clear();
+  }
+  void reset(const std::vector<int64_t>& prompt, int32_t first) {
+    clear();
+    tokens_.reserve(prompt.size() + kShort);
+    tokens_.insert(tokens_.end(), prompt.begin(), prompt.end());
+    append(first);
+  }
+  void append(int64_t token) {
+    tokens_.push_back(token);
+    if (tokens_.size() <= kShort || tokens_.size() > INT32_MAX) return;
+    if (heads_.empty()) {
+      heads_.assign(kBuckets, -1);
+      previous_.reserve(tokens_.capacity());
+      for (int64_t t : tokens_) index(t);
+    } else {
+      index(token);
+    }
+  }
+  int64_t size() const { return static_cast<int64_t>(tokens_.size()); }
+  int64_t back() const { return tokens_.back(); }
+  LookupDraft propose(int depth, int nmin, int nstrong, int64_t last_end = -1, int cap = 64) const {
+    const int32_t* links = previous_.size() == tokens_.size() ? previous_.data() : nullptr;
+    return lookup_propose(tokens_.data(), size(), depth, nmin, cap, nstrong, last_end, links);
+  }
+
+ private:
+  static constexpr size_t kShort = 256;
+  static constexpr size_t kBuckets = 16384;
+  void index(int64_t token) {
+    int32_t& head = heads_[static_cast<uint64_t>(token) % kBuckets];
+    previous_.push_back(head);
+    head = static_cast<int32_t>(previous_.size() - 1);
+  }
+  std::vector<int64_t> tokens_;
+  std::vector<int32_t> previous_, heads_;
+};
 
 // Fuse MTP drafts with a lookup proposal (same depth, no extra rows).
 //

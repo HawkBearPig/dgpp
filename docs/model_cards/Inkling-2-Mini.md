@@ -102,6 +102,74 @@ two and 53 on four per rank. The
 templates size the cache at 393,216, 786,432 and 1,572,864 tokens. Only the
 four-node template seats a request at the model's position limit.
 
+**Optional windowed storage.** With `engine.windowed_kv`, the 40 local
+visits retain the preceding 1,023 BF16 positions, plus room for appends
+and rollback. A uniformly sliding external DFlash2 stack has its own
+window. The eight global visits stay in the ordinary paged pool, as does
+the bundled draft with its mixture of local and global layers.
+
+For an in-memory prefix cache, complete window pages can be shared by
+the active request, saved prefixes and branches resumed from them. The
+writer gets a private copy of a shared partial page before it can append.
+Leaving a window drops the request's reference. Evicting a prefix drops
+its references. The last release makes a page reusable. The allocator
+reserves room for active requests independently of the prefix pins, so
+pressure on saved pages can evict or skip a snapshot without preventing
+decode.
+
+**Sizing the shared pool.** A saved history needs pages in each
+sliding stack and a private state slot. A full history reserves enough
+pages even when it starts partway through a block. Overlapping histories
+can share pages. Short prefixes may use fewer pages. One conversation
+can take several histories when its cuts are far apart.
+
+The baseline covers as many independent full histories as
+`engine.prefix_cache_gib` could store inline. Active requests share one
+prefill append reserve because the total row count of a batch is bounded.
+This can leave room for more histories within the combined cost of
+private rings and inline snapshots. Growth preserves the baseline state
+slots and respects the private state budget, driver page records and
+`engine.memory_headroom_gib`. When decode graphs have no separate cost
+in the plan, growth leaves another 8 GiB available for startup overhead.
+
+By default the planner targets one deep prompt cut per request slot,
+plus one each for enabled head and tail snapshots. Set
+`engine.window_prefix_histories` to the number of independent histories
+you expect to reuse between evictions. This target can increase the
+baseline only as far as the available space allows. Raise
+`engine.prefix_cache_gib` if more independent histories must fit.
+`--memory-plan` reports a local estimate. At startup every rank uses
+the smallest capacity reported by the ranks before allocating the pool.
+
+The one-node template has eight request slots, 393,216 context tokens,
+an external draft and no loop guidance. With a 3 GiB prefix budget the
+allocations below include the retained pages in the window column.
+The private state is 1.828 MiB per snapshot with full-history K/V or
+shared pages and 201.652 MiB with inline window history.
+
+| Storage | Full-history K/V | Window K/V | Private state arena | State slots | Independent full windows |
+|---|---:|---:|---:|---:|---:|
+| Default | 79.50 GiB | 0 | 3.00 GiB | 1,680 | n/a |
+| Windowed, shared baseline | 12.00 GiB | 5.74 GiB | 0.46 GiB | 255 | 15 |
+| Windowed, automatic with room to grow | 12.00 GiB | 7.59 GiB | 0.73 GiB | 408 | 24 |
+| Windowed, serialized | 12.00 GiB | 7.29 GiB | 2.95 GiB | 15 | 15 |
+
+The automatic plan reserves 408 target pages and 792 draft pages for
+prefixes, each holding 64 positions across its stack. At this geometry
+a higher target can reach 32 full histories in the same combined
+allocation. The four-node template already covers 59 histories per rank
+at the 3 GiB setting, so automatic sizing leaves its allocation unchanged.
+The scheduler reserves the deepest prompt cut first. Check cache hits
+and evictions with a representative rotation of conversations.
+
+With the NVMe tier enabled the window history travels inline in a
+self-contained snapshot. The same serialized layout is used when the
+shared pool cannot cover as many independent full windows within that
+memory bound, or when there is no prefix arena. Check the startup plan
+for the selected layout. For numerical comparisons, keep cached token
+counts, batch shapes and prefill chunk sizes matched. Changed prefill
+work after an eviction can affect rounding with native activations.
+
 **Convolution state.** Each request keeps the last sixteen positions of every
 convolution input in a ring indexed by position. A rolled-back speculative row
 leaves nothing to undo, because the next row at that position overwrites its
@@ -299,6 +367,16 @@ The draft model has its own restatement in the same tool. The context keys
 and values the engine stores, the block's rows and all proposals are compared
 with it at one, two and four ranks on the synthetic checkpoint, and on the
 release, where every proposal matches.
+
+To compare full-history and shared window K/V on a local checkpoint,
+run `inkling2_draft_test --window-parity --checkpoint-dir MODEL --dflash DRAFT
+--dflash-weights fp8 --ids IDS --activations native` on one GPU with room for
+both models. Use a text file of token IDs separated by spaces or commas.
+A prompt of 16,383 tokens ends inside a page after both windows have
+advanced. The test branches eight requests from the same prefix, evicts
+the prefix and compares full-vocabulary logits bit for bit at identical
+batch shapes and rollback lengths. Repeat with `--activations bf16` for
+the BF16 activation path.
 
 The vision tower is compared stage by stage with a NumPy reference in
 `tools/inkling2_vision_reference.py`, and on the release with the image rows

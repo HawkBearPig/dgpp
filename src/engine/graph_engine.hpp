@@ -821,7 +821,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
   // choosing a lookup based on agreement changes the proposal distribution.
   // A firing step reseeds the
   // slot's persistent feed (stream-ordered, no drain); silent steps cost
-  // a host scan. May be set any time before serving (drains first).
+  // one index lookup. May be set any time before serving (drains first).
   //
   // A block drafter takes the lookup only for text its draft cannot read
   // (maybe_feed_lookup_block). A draft model reads a window of the context
@@ -843,7 +843,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
     lookup_nstrong_ = nstrong;
     lookup_agree_ = agree;
     lookup_block_reach_ = block_reach;
-    lookup_hist_.assign(static_cast<size_t>(slots_), {});
+    lookup_hist_.assign(on ? static_cast<size_t>(slots_) : 0, {});
     lookup_fused_steps_ = 0;
     lookup_agree_fused_steps_ = 0;
     lookup_sampled_fused_steps_ = 0;
@@ -1816,6 +1816,9 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
       return out;
     });
   }
+  bool prefix_reserve_window(int slot, int64_t pos) override {
+    return arena_.reserve_window(slot, pos);
+  }
   void prefix_snapshot(int req, int slot, int64_t position) override {
     check_live(req, "prefix_snapshot");
     arena_.snapshot(req, slot, position);
@@ -2017,6 +2020,9 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
         push_counter(req);
       }
       pending_[static_cast<size_t>(req)] = first;
+      // Prefix hits supply the whole prompt. Keep its first generated
+      // token too, so that the next verdict extends a contiguous history.
+      if (lookup_on_) lookup_hist_[static_cast<size_t>(req)].reset(prompt, first);
       if (block_) {
         // The first block off the prefill's pick, eagerly (the drafter's
         // planes hold the prompt's features); argmax drafts, so the slot's
@@ -2024,34 +2030,28 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
         block_draft_eagerly(req, first);
         invalidate_proposal(req);
         refresh_confidence_eagerly(req);
-        if (lookup_on_) {
-          // The lookup's mirror: the whole prompt and the first pick, which
-          // is the pending token. Every verdict appends what it commits.
-          std::vector<int64_t>& lh = lookup_hist_[static_cast<size_t>(req)];
-          lh.assign(prompt.begin(), prompt.end());
-          lh.push_back(first);
-        }
       } else if (spec_enabled()) {
         // session_prefill filled the draft cache through the prompt. Advance
         // its one-row lag over the first generated token and pick the initial
         // proposal directly from device logits (decode mirrors may already be
         // disabled after this graph's first capture).
         (void)model_->session_draft(req, {first});
-        std::vector<int32_t>& drafts = drafts_[static_cast<size_t>(req)];
-        drafts.assign(static_cast<size_t>(depth_), -1);
-        DevicePicker::Inputs first_draft = scalar_pick_inputs(1);
-        arm_draft_sampling(first_draft, req, /*draft_index=*/0);
-        drafts[0] = picker_->run(model_->stream(), first_draft).next;
-        chain_drafts_eagerly(req);
-        refresh_confidence_eagerly(req);
-        if (lookup_on_ && !block_) {
-          // The mirror starts at the full prompt (prefix hits attach a
-          // suffix, but `prompt` here is the whole request); the first
-          // pick is not in it yet, so it rides along explicitly.
-          lookup_hist_[static_cast<size_t>(req)].assign(prompt.begin(), prompt.end());
-          DGPP_LOG_INFO("rank {}: lookup slot {} mirror assigned ({} prompt tokens)", rank_, req,
-                        prompt.size());
-          maybe_fuse_lookup(req, {first});
+        auto& drafts = drafts_[static_cast<size_t>(req)];
+        const auto lu = mtp_lookup(req);
+        // A complete strong match needs no tentative MTP chain. The
+        // committed draft state above still advances. A scheduled pass
+        // needs the neural confidence, so keep its ordinary draft.
+        if (!schedule_ && lu.covers(depth_)) {
+          drafts = lu.drafts;
+          ++lookup_fused_steps_;
+        } else {
+          drafts.assign(static_cast<size_t>(depth_), -1);
+          DevicePicker::Inputs first_draft = scalar_pick_inputs(1);
+          arm_draft_sampling(first_draft, req, /*draft_index=*/0);
+          drafts[0] = picker_->run(model_->stream(), first_draft).next;
+          chain_drafts_eagerly(req);
+          refresh_confidence_eagerly(req);
+          maybe_fuse_lookup(req, lu);
         }
       }
       reserved_[static_cast<size_t>(req)] = false;
@@ -3707,38 +3707,25 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
     DGPP_CUDA_OK(cudaStreamSynchronize(model_->stream()));
   }
 
-  // Fuse a context-lookup match into drafts_[req] on greedy MTP slots.
-  // The mirror already ends at the
-  // pending token: collect_verdict's `decided` is the accepted row winners
-  // in order, whose last entry is the new pending (verify.next reads the
-  // same row), so the matched suffix ends at the pending with no extra
-  // append. `extra` completes the mirror only where the tail has not just
-  // appended it — the prefill path passes the first pick. A strong match
-  // (match_len >= nstrong) is taken on its own; a weak one only when its
-  // first `agree` tokens equal the device's own picks below (two sources
-  // agreeing — hidden state + text — is the cheap confidence signal that
-  // stops a coincidental short match from costing acceptance on prose).
+  // Only unconstrained greedy MTP may fuse on agreement. The history
+  // already ends at the pending token, both at open and after a verdict.
+  LookupDraft mtp_lookup(int req) const {
+    if (!lookup_on_ || block_ || !model_->mtp_enabled() || sampled_slot(req)) return {};
+    if (grammar_[static_cast<size_t>(req)] && grammar_[static_cast<size_t>(req)]->active()) return {};
+    if (depth_ < 1 || pending_[static_cast<size_t>(req)] < 0) return {};
+    return lookup_hist_[static_cast<size_t>(req)].propose(depth_, lookup_nmin_, lookup_nstrong_);
+  }
+
   // The device-pick base is fresh here: settle_older runs before every
   // collect, so drafts_ holds the tail picks of the replay just decided.
-  // Silent steps cost one host scan. A firing step reseeds the slot's
+  // Silent steps check the history index. A firing step reseeds the slot's
   // persistent feed so the next replay (scalar or batch) verifies the
   // fused rows, and fed_drafts_ follows so the next collect's mirror sees
   // what was actually fed. No drain: the seed rides the model stream
   // behind the in-flight tail (stream-ordered, synced inside the seed),
   // and the pipeline's settle cadence is unchanged. Point masses only —
   // the commit rule never sees the draft source.
-  void maybe_fuse_lookup(int req, const std::vector<int32_t>& extra = {}) {
-    if (!lookup_on_ || block_ || !model_->mtp_enabled() || sampled_slot(req)) return;
-    if (grammar_[static_cast<size_t>(req)] && grammar_[static_cast<size_t>(req)]->active())
-      return;  // v1: staged grammar masks follow the mirror's picks, not fused rows
-    if (depth_ < 1 || pending_[static_cast<size_t>(req)] < 0) return;
-    std::vector<int64_t> hist;
-    const std::vector<int64_t>& base = lookup_hist_[static_cast<size_t>(req)];
-    hist.reserve(base.size() + extra.size());
-    hist.insert(hist.end(), base.begin(), base.end());
-    for (int32_t t : extra) hist.push_back(t);
-    const LookupDraft lu = lookup_propose(hist.data(), static_cast<int64_t>(hist.size()),
-                                          depth_, lookup_nmin_, 64, lookup_nstrong_);
+  void maybe_fuse_lookup(int req, const LookupDraft& lu) {
     if (lu.drafts.empty()) return;
     std::vector<int32_t>& drafts = drafts_[static_cast<size_t>(req)];
     const std::vector<int32_t> fused =
@@ -3764,8 +3751,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
   // point masses, so a sampled slot's rows say "none" and the verify takes
   // each with the target's own probability of it, as it takes an argmax
   // draft. Exact either way: the target decides every token.
-  // The scan is one pass over the part of the history out of the draft's
-  // reach, nothing while the context fits the reach.
+  // Only earlier occurrences outside the draft's reach are eligible.
   bool maybe_feed_lookup_block(int req) {
     if (!lookup_on_ || !block_ || depth_ < 1 || pending_[static_cast<size_t>(req)] < 0) return false;
     if (grammar_[static_cast<size_t>(req)] && grammar_[static_cast<size_t>(req)]->active())
@@ -3775,15 +3761,14 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
       reach = INT64_MAX;
       if constexpr (requires { model_->dflash2_context_reach(); }) reach = model_->dflash2_context_reach();
     }
-    const std::vector<int64_t>& hist = lookup_hist_[static_cast<size_t>(req)];
-    const int64_t n = static_cast<int64_t>(hist.size());
+    const auto& hist = lookup_hist_[static_cast<size_t>(req)];
+    const int64_t n = hist.size();
     // The last index an occurrence may end at: its `depth_` continuation
     // tokens all lie more than `reach` positions behind the pending token.
     if (reach == INT64_MAX || n - 1 - reach - depth_ < 0) return false;
     if (hist.back() != pending_[static_cast<size_t>(req)]) return false;  // the mirror is not at the pending token
-    const LookupDraft lu = lookup_propose(hist.data(), n, depth_, lookup_nstrong_, 64, lookup_nstrong_,
-                                          n - 1 - reach - depth_);
-    if (!lu.strong || static_cast<int>(lu.drafts.size()) != depth_) return false;
+    const auto lu = hist.propose(depth_, lookup_nstrong_, lookup_nstrong_, n - 1 - reach - depth_);
+    if (!lu.covers(depth_)) return false;
     std::vector<int64_t> feed{pending_[static_cast<size_t>(req)]};
     for (const int32_t d : lu.drafts) {
       if (d < 0 || d >= vocab_) return false;
@@ -3996,9 +3981,9 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
       // place, no extra append. Every slot's mirror stays complete so the
       // gate cannot desync ranks; only greedy MTP slots fuse (see helper).
       // A block drafter's slot is fed at its next pass (maybe_feed_lookup_block).
-      std::vector<int64_t>& lh = lookup_hist_[static_cast<size_t>(req)];
-      for (int32_t t : decided) lh.push_back(t);
-      if (!block_ && rows > 1) maybe_fuse_lookup(req);
+      auto& lh = lookup_hist_[static_cast<size_t>(req)];
+      for (int32_t t : decided) lh.append(t);
+      if (!block_ && rows > 1) maybe_fuse_lookup(req, mtp_lookup(req));
     }
     if (std::unique_ptr<text::GrammarState>& grammar =
             grammar_[static_cast<size_t>(req)]) {
@@ -4582,7 +4567,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
   // pending). Sized on set_lookup_drafts; empty unless on.
   bool lookup_on_ = false;
   int lookup_nmin_ = 6, lookup_nstrong_ = 8, lookup_agree_ = 2;
-  std::vector<std::vector<int64_t>> lookup_hist_;
+  std::vector<LookupHistory> lookup_hist_;
   uint64_t lookup_fused_steps_ = 0;
   uint64_t lookup_agree_fused_steps_ = 0;  // the fused steps taken below nstrong, on agreement
   // A block drafter's lookup (maybe_feed_lookup_block): the positions its

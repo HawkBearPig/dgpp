@@ -10,15 +10,15 @@
 // layer, with its own K/V plane and convolution rings.
 //
 // State per request slot:
-//   its row of the paged K/V pool, one plane per visit (models/mimo/
-//   kv_pool.hpp at 128 / 128, 64-token blocks, the local visits read through
-//   their window);
+//   its row of the paged K/V pool and, with windowed_kv, bounded K/V
+//   for local visits and a uniformly sliding DFlash2 stack;
 //   its convolution rings: the inputs of the four short convolutions of
 //   every visit at the last kInk2RingSlots positions.
 // A rejected speculative row leaves K/V rows and ring slots past the
 // position that are rewritten before anything reads them, so rollback moves
 // the position alone. A prefix snapshot is the block list plus the three
-// ring slots before its position.
+// convolution slots before its position and references to the live window
+// pages. A serialized snapshot stores the live windows inline instead.
 //
 // TP: tp_world > 1 loads this rank's slices and folds the attention and MLP
 // outputs of every visit through `boundary`. Everything after a fold is
@@ -56,6 +56,7 @@
 #include "engine/decode_outputs.hpp"
 #include "engine/memory_plan.hpp"
 #include "engine/session_model.hpp"
+#include "engine/window_budget.hpp"
 #include "kernels/bf12_companions.hpp"
 #include "kernels/draft_head.hpp"
 #include "kernels/gemm.hpp"
@@ -68,6 +69,7 @@
 #include "models/inkling2/loader.hpp"
 #include "models/inkling2/vision.hpp"
 #include "models/kv_pool.hpp"
+#include "models/window_cache.hpp"
 
 namespace dgpp {
 
@@ -119,6 +121,8 @@ class Inkling2Model : public SessionModel<Inkling2Model> {
   static constexpr int decode_rows_cap() { return 64; }
   static constexpr int prefill_chunk_tokens() { return 4096; }
   static constexpr int kv_block_tokens_static() { return kBlockTokens; }
+  static WindowBudget window_budget(Inkling2Config cfg, int tp_world, bool mtp, int requests,
+                                    int max_rows, size_t budget);
   static size_t session_snapshot_bytes(const Inkling2Config& cfg, int tp_world, bool mtp);
   static size_t kv_block_bytes_static(const Inkling2Config& cfg, int tp_rank, int tp_world, LatentFormat kv_format,
                                       bool mtp = false);
@@ -171,6 +175,13 @@ class Inkling2Model : public SessionModel<Inkling2Model> {
   SpecSegments spec_segments(int, int = 0) const { return SpecSegments{}; }
   size_t snapshot_state_bytes() const { return snapshot_bytes_; }
   size_t draft_state_bytes() const { return 0; }
+  void advance_windows(int req, int64_t pos);
+  bool prefix_window_room(int64_t pos) const;
+  bool reserve_windows(SessionSnapshotMeta& meta, int64_t pos);
+  void cancel_window_reservation(SessionSnapshotMeta& meta);
+  void pin_windows(int req, int64_t pos, std::vector<int32_t>& ids);
+  void unpin_windows(int64_t pos, std::span<const int32_t> ids);
+  void attach_windows(int req, int64_t pos, std::span<const int32_t> ids);
   void write_state_snapshot(int req, uint8_t* dst, int spec_row);
   void write_draft_snapshot(int, uint8_t*, bool, int64_t) {}
   void read_state_snapshot(int req, const uint8_t* src);
@@ -248,8 +259,6 @@ class Inkling2Model : public SessionModel<Inkling2Model> {
   // that readout's by the row's strength.
   void keep_reference(const Walk& w);
   void reference_readout(const RowRun& run, Walk& w);
-  // The K/V plane of a visit: the reference readout's follow the draft's.
-  int plane_of(int visit) const { return visit < visits_ ? visit : visit + draft_planes_; }
   // The stack slot of block index n: the core's slots alternate between two
   // sets by pass parity, so a pass reads the previous pass's states while it
   // writes its own.
@@ -271,8 +280,8 @@ class Inkling2Model : public SessionModel<Inkling2Model> {
   DFlash2CaptureCtx df_capture_ctx() const;
   void init_drafter(const std::string& checkpoint_dir, int tp_rank, int tp_world);
   // One tapped state's rows of a run to the draft model: tap `tap` in the
-  // checkpoint's order, `decode` the run's kind.
-  void draft_tap(int tap, const uint16_t* rows, int T, bool decode);
+  // checkpoint's order. Capture never calls the diagnostic observer.
+  void draft_tap(int tap, const uint16_t* rows, int T, const RowRun& run);
   // The draft model's projections run on a GEMM object of their own: the
   // target's object holds released packed weights, which rule out the
   // tensor-core form the draft's rows take.
@@ -309,7 +318,7 @@ class Inkling2Model : public SessionModel<Inkling2Model> {
   int bank_rows_ = 0;
   int max_blocks_ = 0;
   int ref_visits_ = 0;        // the reference readout's visits (loop guidance)
-  int draft_planes_ = 0;      // the draft model's planes, between the visits' and the readout's
+  int draft_base_ = 0;       // first draft plane if paged
   int keep_visit_ = -1;       // the first pass's last core visit (-1: no guidance)
   // The reference readout's logits, a chunk of rows at a time.
   static constexpr int kReferenceLogitRows = 64;
@@ -317,7 +326,10 @@ class Inkling2Model : public SessionModel<Inkling2Model> {
   std::unique_ptr<Inkling2AttentionLayer> attn_;
   std::unique_ptr<Inkling2MoeLayer> moe_;
 
-  KvPool pool_;            // one plane per visit
+  KvPool pool_;
+  KvWindowCache local_kv_, draft_kv_;
+  std::vector<KvCache> visit_kv_;  // stable views in visit order, including the reference readout
+  size_t local_snapshot_offset_ = 0, draft_snapshot_offset_ = 0;
   uint16_t* ring_ = nullptr;   // [requests][kInk2RingSlots][slot_stride]
   int64_t ring_slot_stride_ = 0;
   int64_t ring_visit_width_ = 0;

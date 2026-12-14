@@ -1094,6 +1094,14 @@ python3 scripts/serve_campaign.py run \
   --mode plain=--no-mtp --mode full7=--no-mtp-schedule
 ```
 
+For matched comparisons across fresh boots, supply the same
+`--probe-tag` to both `serve_campaign.py run` commands. This holds the
+cold-prefill and context prompt text fixed across runs. By default the
+tag includes the label and start time. Check the prompt hashes and
+cached-token counts in both records, including the first repeat at each
+context length. A later cache hit can hide a missed snapshot on that first
+repeat.
+
 Measure an already running server with the maintained clients:
 
 ```bash

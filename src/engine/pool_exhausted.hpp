@@ -12,4 +12,10 @@ struct CachePoolExhausted : std::runtime_error {
   using std::runtime_error::runtime_error;
 };
 
+// The prefix-only reserve is full. Discarding the optional snapshot
+// leaves every active request's forward progress guaranteed.
+struct WindowPinsExhausted : CachePoolExhausted {
+  using CachePoolExhausted::CachePoolExhausted;
+};
+
 }  // namespace dgpp

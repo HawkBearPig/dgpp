@@ -63,24 +63,78 @@ void check_draft(const Inkling2Config& cfg, int world, int max_tokens, bool mtp)
     throw std::invalid_argument(std::string(key) + ": the draft's block is wider than the convolution ring covers");
 }
 
-// `draft`: a draft model is on (draft_on).
-KvPoolShape pool_shape(const Inkling2Config& cfg, int local_kv_heads, int max_requests, int64_t cache_tokens,
-                           LatentFormat kv_format, bool draft, int world) {
-  KvPoolShape shape;
-  // One plane per visit: a core layer's passes keep separate keys and values.
-  shape.kv_heads.assign(static_cast<size_t>(cfg.num_visits()), local_kv_heads);
-  if (draft)
-    shape.kv_heads.insert(shape.kv_heads.end(), static_cast<size_t>(draft_layers(cfg)), draft_kv_heads(cfg, world));
-  // The reference readout's visits (logit guidance) follow, so the planes
-  // before them sit where they do without guidance.
-  shape.kv_heads.insert(shape.kv_heads.end(), static_cast<size_t>(cfg.reference_visits()), local_kv_heads);
-  shape.k_dim = kInk2HeadDim;
-  shape.v_dim = kInk2HeadDim;
-  shape.block_tokens = 64;
-  shape.max_requests = max_requests;
-  shape.token_slots = cache_tokens;
-  shape.format = kv_format;
-  return shape;
+// Build the layout once for the pool, the memory plan and the prefix
+// snapshots. The default plane order remains visits, draft, reference.
+// Repeated visits to one physical layer always have separate state.
+struct KvLayout {
+  KvPoolShape paged;
+  KvWindowShape local, draft;
+  int draft_base = 0;
+  struct Plane {
+    bool local;
+    int ordinal;
+  };
+  std::vector<Plane> visits;
+};
+
+KvLayout kv_layout(const Inkling2Config& cfg, int heads, int requests, int64_t capacity,
+                   LatentFormat format, bool draft, int world, int max_rows) {
+  KvLayout kv;
+  auto& p = kv.paged;
+  p.k_dim = p.v_dim = kInk2HeadDim;
+  p.block_tokens = Inkling2Model::kv_block_tokens_static();
+  p.max_requests = requests;
+  p.token_slots = capacity;
+  p.format = format;
+  const auto window = [&](int h, int span) {
+    return KvWindowShape{0, h, kInk2HeadDim, p.block_tokens, requests, capacity, span, max_rows};
+  };
+  kv.local = window(heads, cfg.sliding_window_size);
+  const auto add_visit = [&](int v) {
+    if (cfg.windowed_kv && cfg.is_local_layer(cfg.visit(v).layer)) {
+      kv.visits.push_back({true, kv.local.layers++});
+    } else {
+      kv.visits.push_back({false, p.layers()});
+      p.kv_heads.push_back(heads);
+    }
+  };
+  for (int v = 0; v < cfg.num_visits(); ++v) add_visit(v);
+  kv.draft_base = p.layers();
+  if (draft) {
+    // The draft uses one block table across its layers. Only move the
+    // whole stack if every layer is bounded. The bundled draft has global
+    // layers. Account for the proposal rows written after verification.
+    const int h = draft_kv_heads(cfg, world);
+    if (cfg.windowed_kv && cfg.dflash2.on() && cfg.dflash2.sliding_window < cfg.max_position_embeddings) {
+      kv.draft = window(h, static_cast<int>(cfg.dflash2.sliding_window));
+      kv.draft.layers = draft_layers(cfg);
+      kv.draft.max_rows += cfg.dflash2.block_size;
+    } else {
+      p.kv_heads.insert(p.kv_heads.end(), static_cast<size_t>(draft_layers(cfg)), h);
+    }
+  }
+  for (int v = 0; v < cfg.reference_visits(); ++v) add_visit(cfg.num_visits() + v);
+  for (auto* s : {&kv.local, &kv.draft}) {
+    if (!s->layers || !cfg.window_pin_sets) continue;
+    s->pin_blocks = s->snapshot_blocks() * cfg.window_pin_sets;
+    // Keep one verify behind for rollback and two ahead for pipelined
+    // graph execution. Draft queries append beyond the verified rows.
+    const int guard = 3 * Inkling2Model::decode_rows_cap() +
+                      (s == &kv.draft ? cfg.dflash2.block_size : 0);
+    s->max_rows = std::max(s->max_rows, guard);
+    // The sum of all prefill spans in a walk is bounded by max_rows.
+    // Outside a walk every slot holds at most its history plus guard.
+    // Round the per-slot portions up, then reserve the append batch once.
+    auto steady = *s;
+    steady.max_rows = guard;
+    s->batch_blocks = std::min(requests * s->ring_blocks(),
+                               requests * steady.ring_blocks() + (max_rows + p.block_tokens - 1) / p.block_tokens);
+  }
+  return kv;
+}
+
+size_t window_snapshot_bytes(const KvWindowShape& s) {
+  return s.layers ? KvWindowCache::snapshot_bytes(s) : 0;
 }
 
 int64_t ring_visit_width(const Inkling2Config& cfg, int local_kv_heads) {
@@ -183,16 +237,24 @@ Inkling2Model::Inkling2Model(const Inkling2Config& cfg, const std::string& check
   bank_rows_ = cfg_.bank_rows();
   max_blocks_ = cfg_.max_blocks();
   ref_visits_ = cfg_.reference_visits();
-  draft_planes_ = draft ? draft_layers(cfg_) : 0;
   if (cfg_.loop_guidance) keep_visit_ = cfg_.visit_of(cfg_.core_end - 1, 0);
-  pool_.init(pool_shape(cfg_, geo.local_kv_heads, max_requests_, max_cache_tokens_, kv_format, draft, tp_world));
+  const auto kv = kv_layout(cfg_, geo.local_kv_heads, max_requests_, max_cache_tokens_, kv_format, draft, tp_world,
+                            max_tokens_);
+  pool_.init(kv.paged);
+  if (kv.local.layers) local_kv_.init(kv.local);
+  if (kv.draft.layers) draft_kv_.init(kv.draft);
+  draft_base_ = kv.draft_base;
+  for (auto [local, index] : kv.visits)
+    visit_kv_.push_back(local ? local_kv_.view(index) : pool_.view(index));
   ring_visit_width_ = ring_visit_width(cfg_, geo.local_kv_heads);
   ring_draft_offset_ = ring_visit_width_ * visits_;
   ring_draft_width_ = ring_row ? H : 0;
   ring_slot_stride_ = ring_slot_stride(cfg_, geo.local_kv_heads, ring_row);
   ring_ = dev_alloc_zero<uint16_t>(static_cast<size_t>(max_requests_) * kInk2RingSlots *
                                    static_cast<size_t>(ring_slot_stride_));
-  snapshot_bytes_ = snapshot_bytes_of(cfg_, geo.local_kv_heads, ring_row);
+  local_snapshot_offset_ = snapshot_bytes_of(cfg_, geo.local_kv_heads, ring_row);
+  draft_snapshot_offset_ = local_snapshot_offset_ + window_snapshot_bytes(kv.local);
+  snapshot_bytes_ = draft_snapshot_offset_ + window_snapshot_bytes(kv.draft);
 
   // Zeroed: a padding row of a fixed batch reads its own untouched rows.
   const size_t M = static_cast<size_t>(max_tokens_), Hs = static_cast<size_t>(H);
@@ -252,7 +314,7 @@ void Inkling2Model::init_drafter(const std::string& checkpoint_dir, int tp_rank,
   host.position_limit = cfg_.max_position_embeddings;
   host.session_pos = d_session_pos_;
   host.decode_tokens = d_tokens_;
-  const KvCache first = pool_.view(0);
+  const KvCache first = draft_kv_.initialized() ? draft_kv_.view(0) : pool_.view(draft_base_);
   host.device_tables = first.block_tables;
   host.total_blocks = first.blocks_per_request;
   host.block_tokens = kBlockTokens;
@@ -260,7 +322,7 @@ void Inkling2Model::init_drafter(const std::string& checkpoint_dir, int tp_rank,
     return pool_.ensure_request_blocks(req, pos, st);
   };
   host.plane = [this](int l) {
-    const KvCache v = pool_.view(visits_ + l);
+    const KvCache v = draft_kv_.initialized() ? draft_kv_.view(l) : pool_.view(draft_base_ + l);
     return DFlash2Host::Plane{v.k_cache, v.v_cache};
   };
   host.session_position = [this](int req) { return session_position(req); };
@@ -355,17 +417,14 @@ void Inkling2Model::init_drafter(const std::string& checkpoint_dir, int tp_rank,
 // slice as the visit that owns it runs, summed in FP32 in tap order. The
 // first tap starts the sum. A decode pass's products are recorded with the
 // pass, in the form the draft's other projections take.
-void Inkling2Model::draft_tap(int tap, const uint16_t* rows, int T, bool decode) {
+void Inkling2Model::draft_tap(int tap, const uint16_t* rows, int T, const RowRun& run) {
   const int H = cfg_.hidden_size;
   if (df_.cfg().backbone == DFlash2Config::Backbone::Inkling2) {
     copy_rows_bf16(df_.tap_rows(tap), rows, T, H, stream_);
     return;
   }
-  const uint16_t* slice = df_.weights().fc + static_cast<size_t>(tap) * static_cast<size_t>(H) * static_cast<size_t>(H);
-  draft_gemm_.set_decode_mma(decode);
-  draft_gemm_.matmul(rows, slice, df_.tap_gemm_out(), T, H, H, DType::BF16, GemmOut::F32, static_cast<size_t>(H),
-                     gemm_ws_, gemm_ws_bytes_, stream_);
-  dflash2_acc_f32(df_.acc(), df_.tap_gemm_out(), static_cast<int64_t>(T) * H, tap == 0 ? 0 : 1, stream_);
+  draft_gemm_.set_decode_mma(run.decode);
+  df_.project_tap(tap, rows, T, run.capture);
 }
 
 HeadMatrix Inkling2Model::draft_head_matrix() const {
@@ -408,8 +467,45 @@ Inkling2Model::~Inkling2Model() {
   cudaFree(gemm_ws_);
 }
 
+WindowBudget Inkling2Model::window_budget(Inkling2Config cfg, int world, bool mtp, int requests,
+                                          int max_rows, size_t budget) {
+  if (!cfg.windowed_kv || !budget) return {};
+  cfg.window_pin_sets = 0;
+  const int heads = cfg.num_key_value_heads / std::max(world, 1);
+  const auto layout = [&] {
+    return kv_layout(cfg, heads, requests, kBlockTokens, LatentFormat::kBf16, draft_on(cfg, mtp), world, max_rows);
+  };
+  const auto bytes = [](const KvLayout& kv) {
+    size_t sum = 0;
+    for (const auto* s : {&kv.local, &kv.draft})
+      if (s->layers) sum += KvWindowCache::cache_bytes(*s);
+    return sum;
+  };
+  const auto rings = layout();
+  const size_t state = snapshot_bytes_of(cfg, heads, draft_ring_row(cfg, mtp));
+  const size_t packed = state + window_snapshot_bytes(rings.local) + window_snapshot_bytes(rings.draft);
+  if (budget < packed || packed == state) return {};
+
+  // One set exposes both the fixed active reserve and the marginal
+  // cost of a full retained history, independent of the context length.
+  cfg.window_pin_sets = 1;
+  const auto shared = layout();
+  size_t history = 0, pages = 4096;
+  for (const auto* s : {&shared.local, &shared.draft}) {
+    if (!s->layers) continue;
+    history += s->pin_blocks * s->block_bytes();
+    pages = std::min(pages, static_cast<size_t>(s->pin_blocks));
+  }
+  return WindowBudget::make(budget, packed, state, bytes(rings), bytes(shared) - history, history, pages);
+}
+
 size_t Inkling2Model::session_snapshot_bytes(const Inkling2Config& cfg, int tp_world, bool mtp) {
-  return snapshot_bytes_of(cfg, cfg.num_key_value_heads / std::max(tp_world, 1), draft_ring_row(cfg, mtp));
+  const int heads = cfg.num_key_value_heads / std::max(tp_world, 1);
+  // Pinned pages live in the shared pool. Inline snapshots carry history
+  // only, independent of the request count, context and append guard.
+  const auto kv = kv_layout(cfg, heads, 1, kBlockTokens, LatentFormat::kBf16, draft_on(cfg, mtp), tp_world, 1);
+  return snapshot_bytes_of(cfg, heads, draft_ring_row(cfg, mtp)) +
+         window_snapshot_bytes(kv.local) + window_snapshot_bytes(kv.draft);
 }
 
 size_t Inkling2Model::kv_block_bytes_static(const Inkling2Config& cfg, int tp_rank, int tp_world,
@@ -418,7 +514,7 @@ size_t Inkling2Model::kv_block_bytes_static(const Inkling2Config& cfg, int tp_ra
   const Inkling2LocalGeometry geo = Inkling2LocalGeometry::from_config(cfg, tp_rank, tp_world, head);
   const auto bytes = [&](int64_t tokens) {
     const KvPoolShape shape =
-        pool_shape(cfg, geo.local_kv_heads, 1, tokens, kv_format, draft_on(cfg, mtp), tp_world);
+        kv_layout(cfg, geo.local_kv_heads, 1, tokens, kv_format, draft_on(cfg, mtp), tp_world, 1).paged;
     return KvPool::cache_bytes(shape) - PagedBlockTable::table_bytes(1, tokens / kBlockTokens);
   };
   return bytes(2 * kBlockTokens) - bytes(kBlockTokens);
@@ -489,11 +585,14 @@ Inkling2Model::MemoryPlan Inkling2Model::plan_memory(const Inkling2Config& cfg, 
   }
   plan.add("gemm workspace (at least)", size_t{64} << 20);
   {
-    const KvPoolShape shape =
-        pool_shape(cfg, geo.local_kv_heads, max_requests, cache_tokens, kv_format, draft, tp_world);
-    plan.add(draft ? "kv cache pool (K/V bf16, one plane per visit and per draft layer)"
-                   : "kv cache pool (K/V bf16, one plane per visit)",
-             KvPool::cache_bytes(shape));
+    const auto kv = kv_layout(cfg, geo.local_kv_heads, max_requests, cache_tokens, kv_format, draft, tp_world,
+                              max_tokens);
+    plan.add("kv cache pool (paged K/V bf16)", KvPool::cache_bytes(kv.paged));
+    auto add_window = [&](const KvWindowShape& s, const char* name) {
+      if (s.layers) plan.add(name, KvWindowCache::cache_bytes(s));
+    };
+    add_window(kv.local, "local attention K/V windows (bf16)");
+    add_window(kv.draft, "draft attention K/V windows (bf16)");
   }
   plan.add(ring_row ? "convolution rings (with the draft's feature rows)" : "convolution rings",
            static_cast<size_t>(max_requests) * kInk2RingSlots *
@@ -538,16 +637,99 @@ Inkling2Model::MemoryPlan Inkling2Model::plan_memory(const Inkling2Config& cfg, 
 // ---------------------------------------------------------------------------
 // State.
 // ---------------------------------------------------------------------------
-void Inkling2Model::reset_slot_state(int req) { pool_.release_request_blocks(req, stream_); }
+void Inkling2Model::reset_slot_state(int req) {
+  pool_.release_request_blocks(req, stream_);
+  for (auto* w : {&local_kv_, &draft_kv_})
+    if (w->shared()) w->close(req, stream_);
+}
+
+void Inkling2Model::advance_windows(int req, int64_t pos) {
+  if (!cfg_.window_pin_sets) return;
+  const int64_t keep = std::max<int64_t>(0, pos - max_decode_rows_);
+  const int64_t end = pos + 2 * max_decode_rows_;
+  if (local_kv_.shared()) local_kv_.prepare(req, keep, pos, end, stream_);
+  if (draft_kv_.shared()) draft_kv_.prepare(req, keep, pos, end + cfg_.dflash2.block_size, stream_);
+}
+
+bool Inkling2Model::prefix_window_room(int64_t pos) const {
+  for (const auto* w : {&local_kv_, &draft_kv_})
+    if (w->shared() && !w->pages().fits(-1, pos)) return false;
+  return true;
+}
+
+bool Inkling2Model::reserve_windows(SessionSnapshotMeta& meta, int64_t pos) {
+  if (!cfg_.window_pin_sets) return true;
+  if (meta.window_reservation) throw std::logic_error("duplicate window reservation");
+  if (!prefix_window_room(pos)) return false;
+  for (auto* w : {&local_kv_, &draft_kv_})
+    if (w->shared()) w->reserve(pos);
+  meta.window_reservation = pos;
+  return true;
+}
+
+void Inkling2Model::cancel_window_reservation(SessionSnapshotMeta& meta) {
+  if (!meta.window_reservation) return;
+  for (auto* w : {&local_kv_, &draft_kv_})
+    if (w->shared()) w->cancel(meta.window_reservation);
+  meta.window_reservation = 0;
+}
+
+void Inkling2Model::pin_windows(int req, int64_t pos, std::vector<int32_t>& ids) {
+  if (!cfg_.window_pin_sets) return;
+  size_t count = 0;
+  for (const auto* w : {&local_kv_, &draft_kv_}) {
+    if (!w->shared()) continue;
+    if (!w->pages().fits(req, pos)) throw WindowPinsExhausted(
+        "sliding window pin budget exhausted at " + std::to_string(pos) + " (span " +
+        std::to_string(w->shape().window) + ", free " + std::to_string(w->pages().available()) + ")");
+    count += w->pages().count(pos);
+  }
+  ids.resize(count);
+  std::span<int32_t> tail(ids);
+  for (auto* w : {&local_kv_, &draft_kv_}) {
+    if (!w->shared()) continue;
+    const size_t n = w->pages().count(pos);
+    w->pin(req, pos, tail.first(n));
+    tail = tail.subspan(n);
+  }
+  // A captured replay may be the next writer. Split the writable tail
+  // before it can run, retaining complete pages by reference.
+  advance_windows(req, session_position(req));
+}
+
+void Inkling2Model::unpin_windows(int64_t pos, std::span<const int32_t> ids) {
+  for (auto* w : {&local_kv_, &draft_kv_}) {
+    if (!w->shared()) continue;
+    const size_t n = w->pages().count(pos);
+    w->unpin(ids.first(n));
+    ids = ids.subspan(n);
+  }
+}
+
+void Inkling2Model::attach_windows(int req, int64_t pos, std::span<const int32_t> ids) {
+  const size_t count = (local_kv_.shared() ? local_kv_.pages().count(pos) : 0) +
+                       (draft_kv_.shared() ? draft_kv_.pages().count(pos) : 0);
+  if (ids.size() != count) throw std::invalid_argument("incompatible Inkling window snapshot");
+  for (auto* w : {&local_kv_, &draft_kv_}) {
+    if (!w->shared()) continue;
+    const size_t n = w->pages().count(pos);
+    w->attach(req, pos, ids.first(n), stream_);
+    ids = ids.subspan(n);
+  }
+}
 
 void Inkling2Model::write_state_snapshot(int req, uint8_t* dst, int spec_row) {
   // The live position, or the position after the step's row `spec_row`.
   const int64_t pos = session_pos_[static_cast<size_t>(req)] - (spec_row < 0 ? 0 : rows_after_for_snapshot_);
   ink2_ring_snapshot(ring_ + static_cast<size_t>(req) * kInk2RingSlots * static_cast<size_t>(ring_slot_stride_),
                      ring_slot_stride_, pos, dst, stream_);
+  if (local_kv_.initialized() && !local_kv_.shared()) local_kv_.write_snapshot(req, pos, dst + local_snapshot_offset_, stream_);
+  if (draft_kv_.initialized() && !draft_kv_.shared()) draft_kv_.write_snapshot(req, pos, dst + draft_snapshot_offset_, stream_);
 }
 
 void Inkling2Model::read_state_snapshot(int req, const uint8_t* src) {
+  if (local_kv_.initialized() && !local_kv_.shared()) local_kv_.read_snapshot(req, src + local_snapshot_offset_, stream_);
+  if (draft_kv_.initialized() && !draft_kv_.shared()) draft_kv_.read_snapshot(req, src + draft_snapshot_offset_, stream_);
   ink2_ring_restore(src, ring_slot_stride_,
                     ring_ + static_cast<size_t>(req) * kInk2RingSlots * static_cast<size_t>(ring_slot_stride_),
                     stream_);
@@ -747,7 +929,7 @@ void Inkling2Model::visit(int v, Walk& w, Outputs* capture_out) {
   // the model's own walk, never the reference readout.
   if (df_.on() && !w.reference) {
     const int tap = df_.tap(v);
-    if (tap >= 0) draft_tap(tap, partial, T, w.run->decode);
+    if (tap >= 0) draft_tap(tap, partial, T, *w.run);
   }
 
   // ---- the attention ----------------------------------------------------------
@@ -825,7 +1007,7 @@ void Inkling2Model::visit(int v, Walk& w, Outputs* capture_out) {
     rows.req_ids = w.req_ids + row0;
     rows.pos = w.pos + row0;
     rows.decode = decode;
-    attn_->enqueue(r.attn, xq, xk, xv, count, rows, pool_.view(plane_of(v)), ring, attn_out + off, stream_);
+    attn_->enqueue(r.attn, xq, xk, xv, count, rows, visit_kv_[static_cast<size_t>(v)], ring, attn_out + off, stream_);
   });
   fold(attn_out, T, H, w.capture);
 
@@ -949,6 +1131,18 @@ Inkling2Model::Outputs Inkling2Model::run_rows(const RowRun& run) {
   if (run.capture_layers && run.num_spans > 0)
     throw std::invalid_argument("run_rows: layer capture is the scalar diagnostic forward's");
   const int H = cfg_.hidden_size;
+  if (cfg_.window_pin_sets && !run.decode) {
+    // Prefill can be much larger than the decode lookahead. Map each
+    // independent reader before the first append. Leading decoder spans
+    // already have their lookahead and may include fixed-batch padding.
+    for (int i = run.decode_spans; i < std::max(run.num_spans, 1); ++i) {
+      const int req = run.num_spans ? run.span_reqs[i] : run.req;
+      const int64_t pos = run.num_spans ? run.span_pos0[i] : run.pos0;
+      const int rows = run.num_spans ? run.span_lens[i] : run.T;
+      for (auto* w : {&local_kv_, &draft_kv_})
+        if (w->shared()) w->prepare(req, pos, pos, pos + rows, stream_);
+    }
+  }
   decode_gemm(run.decode);
   const RowInputs in = begin_run(run);
   // The embedding through its norm is the first partial state.
@@ -1006,7 +1200,7 @@ Inkling2Model::Outputs Inkling2Model::run_rows(const RowRun& run) {
   // feed its planes at their positions, rejected verify rows included: the
   // next rows at those positions overwrite them.
   if (df_.on()) {
-    draft_tap(df_.tap(visits_), h_, T, run.decode);
+    draft_tap(df_.tap(visits_), h_, T, run);
     // A decode pass's context projections are recorded with the pass.
     draft_gemm_.set_decode_mma(run.decode);
     df_.store_features(T, in.req_ids, in.pos);
