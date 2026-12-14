@@ -5,7 +5,8 @@ It includes the server and CUDA runtime libraries, but not model weights.
 Run the following commands from the extracted package root on rank 0.
 Use a head with working DNS and outbound access for package/Python/model
 downloads, or prepare them offline first. A reachable RoCE address does not
-imply internet access. Peers receive checkpoints from rank 0 over SSH.
+imply internet access. Peers can read a shared checkpoint or receive a copy
+from rank 0 over SSH.
 
 ## Getting started
 
@@ -81,27 +82,35 @@ is Ubuntu 24.04; older distributions may not provide compatible glibc/libstdc++.
 Do not source `.env`; scripts parse it as data. Leave cache paths unset
 to use the standard `~/.cache/huggingface/hub` on each node.
 
-### 4. Download once and sync
+### 4. Prepare the checkpoint
 
 Check free disk space on every node first (`df -h` on each cache filesystem).
-The default GLM-5.3-Flash weights occupy about 181.7 GiB; allow roughly 250 GiB
-per node for that checkpoint, one four-rank resident image and transfer headroom.
+The default GLM-5.3-Flash weights occupy about 181.7 GiB. With separate caches,
+allow roughly 250 GiB per node for the checkpoint, one four-rank resident image
+and transfer headroom.
 Other models and extra cache variants need their own budget. Doctor reports
 free space but does not predict the combined future disk footprint.
 
-On rank 0:
+Only rank 0 downloads from Hugging Face. By default, peers receive the selected
+snapshot and blobs using rsync/SSH and need room for the full checkpoint.
+To share weights over NFS, set `HF_HUB_CACHE` to the mounted Hub directory
+and `DGPP_HF_CACHE_MODE=shared` in `.env` before downloading. Shared mode
+verifies the snapshot on each peer over SSH without copying files. Keep
+`DGPP_RESIDENT_CACHE_DIR` and Hugging Face credentials local to each node.
+
+Prepare the downloader on rank 0 once.
 
 ```bash
 python3 -m venv .venv
-. .venv/bin/activate
-python -m pip install -r requirements-download.txt
-python scripts/download_model.py --config "$CONFIG"
+.venv/bin/python -m pip install -r requirements-download.txt
 ```
 
-Use `hf auth login` first if authentication is required. Only rank 0 downloads
-from Hugging Face; it syncs the selected snapshot and blobs to peers
-sequentially using rsync/SSH. Credentials and other cached revisions are not
-copied. Peers need space for the full checkpoint plus their resident cache.
+Use `.venv/bin/hf auth login` first if authentication is required. Then run
+the downloader on rank 0.
+
+```bash
+.venv/bin/python scripts/download_model.py --config "$CONFIG"
+```
 
 If rank 0 already has the checkpoint, use `--sync-only` instead. Use
 `--verify-only` to check active snapshots on all nodes without downloads or

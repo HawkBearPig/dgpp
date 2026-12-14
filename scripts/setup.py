@@ -198,6 +198,9 @@ def configure(args, values, interactive):
         nodes = "127.0.0.1"
     if nodes is not None:
         change(values, updates, "DGPP_NODES", " ".join(nodes.split()))
+    if args.cache_mode is not None:
+        change(values, updates, "DGPP_HF_CACHE_MODE", args.cache_mode)
+    cache_mode = site_env.hf_cache_mode(values)
     fields = [("HF_HUB_CACHE", args.cache_dir, "Checkpoint cache on each node (~/ expands per node)",
                values.get("HF_HUB_CACHE") or (values.get("HF_HOME") or "~/.cache/huggingface").rstrip("/") + "/hub"),
               ("DGPP_RESIDENT_CACHE_DIR", args.resident_cache_dir, "Resident image cache on each node",
@@ -226,8 +229,11 @@ def configure(args, values, interactive):
     if len(cfg["nodes"]) > 1 and any(node in ("localhost", "127.0.0.1", "::1") for node in cfg["nodes"]):
         raise ValueError("multi-node deployments need network addresses, not loopback addresses")
     print(f"HTTP: {cfg['http']['bind_host']}:{cfg['http']['port']} (the service has no authentication or TLS)")
-    print("Each node needs the full checkpoint plus resident-cache and transfer space.")
-    if world == 4 and "GLM-5.3-Flash-NVFP4-FP8" in cfg["model"]:
+    if cache_mode == "shared":
+        print("Shared Hub cache. Peers verify the checkpoint in place. Keep resident images on local storage.")
+    else:
+        print("Each node needs the full checkpoint plus resident-cache and transfer space.")
+    if cache_mode == "separate" and world == 4 and "GLM-5.3-Flash-NVFP4-FP8" in cfg["model"]:
         print("For the Flash hybrid, plan roughly 250 GiB per node; other models need their own storage budget.")
     print("Existing per-node cache and RoCE overrides are retained; free space is reported below.")
     return source, target, cfg, updates
@@ -435,6 +441,8 @@ def parser():
     result.add_argument("--nodes", help="quoted SSH/control addresses, rank 0 first; management IPs, fabric IPs or a mixture")
     result.add_argument("--ssh-user", help="peer login")
     result.add_argument("--cache-dir", help="HF cache on each node, absolute or ~/ path; existing per-node overrides win")
+    result.add_argument("--cache-mode", choices=site_env.HF_CACHE_MODES,
+                        help="save shared for one Hub cache across all nodes or separate for per-node copies")
     result.add_argument("--resident-cache-dir", help="resident image cache on each node; existing per-node overrides win")
     result.add_argument("--http-port", type=int, help="HTTP port unless the deployment sets http.port")
     result.add_argument("--http-bind", help="HTTP IPv4 bind address (default: 0.0.0.0, all interfaces); deployment http.bind_host takes precedence")
@@ -496,7 +504,8 @@ def main(argv=None):
             raise ValueError("choose download, sync or verify")
     def prerequisites():
         failures = build_checks(action == "download", skip_build=args.skip_build)
-        failures += cluster_doctor.check_cluster(cfg, None, paths["log_dir"], paths["stage_dir"], cfg["ssh_user"], preparing=True)
+        failures += cluster_doctor.check_cluster(cfg, None, paths["log_dir"], paths["stage_dir"], cfg["ssh_user"],
+                                                 preparing=True, shared_cache=site_env.hf_cache_mode(values) == "shared")
         return failures
     # Lane choices come before preflight: automatic selection may include more
     # than two devices, or devices on an unintended fabric.

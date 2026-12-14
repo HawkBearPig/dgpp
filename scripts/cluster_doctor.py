@@ -287,7 +287,7 @@ def probe(spec):
         required += ["ssh", "scp", "curl", "jq"]
     if spec.get("preparing"):
         required += ["ip"]
-        if len(spec["nodes"]) > 1:
+        if len(spec["nodes"]) > 1 and not spec.get("shared_cache"):
             required += ["rsync"]
         if spec["rank"] == 0:
             required += ["pdftotext"]
@@ -312,8 +312,9 @@ def probe(spec):
         parent = ancestor(path)
         # Serving only READS the checkpoint cache (a read-only model store is a
         # legitimate site layout, and `up` runs this preflight); preparation
-        # downloads and syncs into it. Every other path here is written at run time.
-        writes = name != "model cache" or bool(spec.get("preparing"))
+        # writes only to rank 0's store when peers share it.
+        writes = name != "model cache" or (spec.get("preparing") and
+                                          (spec["rank"] == 0 or not spec.get("shared_cache")))
         usable = os.access(parent, (os.W_OK if writes else os.R_OK) | os.X_OK)
         free = shutil.disk_usage(parent).free
         record(name, "ok" if usable else "fail", f"{path}: parent {parent}, {free / 2**30:.1f} GiB free" +
@@ -325,7 +326,7 @@ def probe(spec):
             record("checkpoint", "ok", f"{snapshot}: {size / 2**30:.1f} GiB; all indexed shards have consistent lengths (not a content hash check)")
         except (OSError, ValueError, KeyError, TypeError) as error:
             record("checkpoint", "fail", f"checkpoint missing, incomplete or ambiguous: {error}; "
-                   "on rank 0 run python3 scripts/download_model.py --config FILE "
+                   "on rank 0 run .venv/bin/python scripts/download_model.py --config FILE "
                    "with this deployment's filename; add --sync-only if rank 0 already has the complete checkpoint")
         # The Qwen n-gram table from another snapshot (engine.ngram_table_model):
         # its shards' headers and lengths, nothing else is required of it.
@@ -336,7 +337,7 @@ def probe(spec):
                 record("n-gram table", "ok", f"{table}: {tsize / 2**30:.1f} GiB of shards")
             except (OSError, ValueError, KeyError, TypeError) as error:
                 record("n-gram table", "fail", f"the table snapshot is missing, incomplete or ambiguous: {error}; "
-                       "python3 scripts/download_model.py --config FILE downloads it beside the model")
+                       "on rank 0 run .venv/bin/python scripts/download_model.py --config FILE to download it beside the model")
     try:
         memory = next(line for line in Path("/proc/meminfo").read_text().splitlines() if line.startswith("MemAvailable:"))
         record("available memory", "ok", f"{int(memory.split()[1]) / 2**20:.1f} GiB; startup enforces the exact model memory plan")
@@ -412,7 +413,8 @@ def probe(spec):
     return {"rank": spec["rank"], "checks": checks, "devices": devices}
 
 
-def check_cluster(cfg, binary, log_dir, stage_dir, user, peer_binary=None, *, local_only=False, preparing=False):
+def check_cluster(cfg, binary, log_dir, stage_dir, user, peer_binary=None, *, local_only=False,
+                  preparing=False, shared_cache=False):
     reports = []
     for rank, host in enumerate(cfg["nodes"]):
         if local_only and rank:
@@ -424,7 +426,7 @@ def check_cluster(cfg, binary, log_dir, stage_dir, user, peer_binary=None, *, lo
                 "table_model": (cfg.get("engine", {}) or {}).get("ngram_table_model"),
                 "ports": cfg["ports"], "http_bind": cfg["http"]["bind_host"],
                 "env": probe_env, "binary": binary if rank == 0 else peer_binary,
-                "preparing": preparing,
+                "preparing": preparing, "shared_cache": shared_cache,
                 "paths": {"logs/staging": log_dir if rank == 0 else stage_dir,
                           "resident cache": cfg["node_env"][rank].get("DGPP_RESIDENT_CACHE_DIR") or
                                             cfg["paths"].get("resident_cache") or "~/.cache/dgpp/resident"}}
@@ -470,9 +472,10 @@ if __name__ == "__main__":
         result = {"root": str(root), "repository": str(root / ("models--" + spec["model"].replace("/", "--")))}
         if spec.get("verify"):
             snapshot = cached_snapshot(spec["model"], root)
-            result.update(snapshot=str(snapshot), size=checkpoint_size(snapshot))
             if spec.get("revision") and snapshot.name != spec["revision"]:
-                parser.exit(2, "active peer revision differs from the head; run download_model.py --config FILE --sync-only\n")
+                parser.exit(2, "active peer revision differs from the head\n")
+            validate = shard_bytes if spec.get("shards_only") else checkpoint_size
+            result.update(snapshot=str(snapshot), size=validate(snapshot))
             if spec.get("table_model"):
                 table = cached_snapshot(spec["table_model"], root)
                 result.update(table_snapshot=str(table), table_size=shard_bytes(table))

@@ -104,6 +104,17 @@ class SetupToolsTest(unittest.TestCase):
         hub.assert_called_once_with("org/model", "main", standard)
         sync.assert_not_called()
 
+    def test_standalone_model_uses_shared_site_cache_without_peers(self):
+        self.env["DGPP_HF_CACHE_MODE"] = "shared"
+        with patch.dict(os.environ, self.env, clear=True), \
+                patch.object(download_model, "download", return_value=self.snapshot) as hub, \
+                patch.object(download_model, "sync_snapshot") as sync, \
+                patch.object(download_model, "peer_cache") as verify:
+            download_model.main(["--model", "org/model"])
+        hub.assert_called_once_with("org/model", "main", self.cache)
+        sync.assert_not_called()
+        verify.assert_not_called()
+
     def test_cache_precedence(self):
         self.assertEqual(cluster_doctor.cache_root({"HF_HOME": "/hf"}), Path("/hf/hub"))
         self.assertEqual(cluster_doctor.cache_root({"HF_HOME": "/hf", "HF_HUB_CACHE": "/hub"}), Path("/hub"))
@@ -206,6 +217,90 @@ class SetupToolsTest(unittest.TestCase):
         self.assertFalse(any("--activate" in call.args[1] for call in ssh.call_args_list))
         self.assertIn("rmdir", ssh.call_args_list[-1].args[1])
 
+    def local_transport(self):
+        peer = self.root / "peer"
+        peer.mkdir()
+        binaries = self.root / "bin"
+        binaries.mkdir()
+        fake_ssh = binaries / "ssh"
+        shutil.copyfile(ROOT / "tests/fixtures/local_ssh.py", fake_ssh)
+        fake_ssh.chmod(0o755)
+        return {**self.env, "PATH": str(binaries) + os.pathsep + os.environ["PATH"],
+                "DGPP_TEST_PEER_HOME": str(peer)}
+
+    def test_shared_hub_download_sync_and_verify_without_rsync(self):
+        env = self.local_transport()
+        # The two ranks reach the same store at different paths.
+        alias = self.root / "peer/shared hub"
+        alias.symlink_to(self.cache, target_is_directory=True)
+        overrides = json.dumps({"fake-peer": {"HF_HUB_CACHE": str(alias)}})
+        self.env_file.write_text(
+            f'DGPP_NODES="127.0.0.1 fake-peer"\nDGPP_SSH_USER="tester"\nHF_HUB_CACHE="{self.cache}"\n'
+            f'DGPP_HF_CACHE_MODE=shared\nDGPP_NODE_OVERRIDES=\'{overrides}\'\n')
+        self.config.write_text(json.dumps({"model": "org/model", "world_size": 2,
+                                           "engine": {"ngram_table_model": "org/table"}}))
+        table = self.cache / "models--org--table/snapshots/v1"
+        table.mkdir(parents=True)
+        shutil.copyfile(self.snapshot / "model.safetensors", table / "table.safetensors")
+        before = {p: p.lstat().st_mtime_ns for p in self.cache.rglob("*")}
+        with patch.dict(os.environ, env, clear=True), \
+                patch.object(download_model, "download", side_effect=[self.snapshot, table]) as hub, \
+                patch.object(shutil, "which", side_effect=lambda name: name if name == "ssh" else None), \
+                patch.object(subprocess, "run", wraps=subprocess.run) as run:
+            for flags in ([], ["--sync-only"], ["--verify-only"]):
+                download_model.main(["--config", str(self.config), *flags])
+        self.assertEqual(hub.call_count, 2)
+        self.assertEqual(hub.call_args_list[0].args, ("org/model", "main", self.cache))
+        self.assertEqual(hub.call_args_list[1].args, ("org/table", "main", self.cache))
+        self.assertEqual(run.call_count, 6)
+        self.assertTrue(all(c.args[0][0] == "ssh" for c in run.call_args_list))
+        self.assertEqual(before, {p: p.lstat().st_mtime_ns for p in self.cache.rglob("*")})
+        self.assertFalse((table.parent.parent / "refs/main").exists())
+
+    def test_cache_mode_flag_overrides_site_in_both_directions(self):
+        for configured, flag in (("separate", "shared"), ("shared", "separate")):
+            self.env["DGPP_HF_CACHE_MODE"] = configured
+            with self.subTest(flag=flag), patch.object(download_model, "sync_snapshot") as sync, \
+                    patch.object(download_model, "peer_cache") as verify:
+                self.invoke("--sync-only", "--cache-mode", flag)
+                self.assertEqual(sync.call_count, 3 if flag == "separate" else 0)
+                self.assertEqual(verify.call_count, 3 if flag == "shared" else 0)
+                for call in verify.call_args_list:
+                    self.assertNotIn("DGPP_HF_CACHE_MODE", call.args[2])
+                    self.assertEqual(call.kwargs, {"verify": True, "revision": "revision"})
+
+    def test_invalid_site_mode_stops_before_download(self):
+        self.env["DGPP_HF_CACHE_MODE"] = "sharedd"
+        with patch.object(download_model, "download") as hub, self.assertRaisesRegex(ValueError, "DGPP_HF_CACHE_MODE"):
+            self.invoke()
+        hub.assert_not_called()
+
+    def test_shared_cache_verification_failure_does_not_try_to_copy(self):
+        env = self.local_transport()
+        peer = self.root / "peer/hub"
+        shutil.copytree(self.cache, peer, symlinks=True)
+        (peer / "models--org--model/refs/main").write_text("other")
+        (peer / "models--org--model/snapshots/other").mkdir()
+        self.env_file.write_text('DGPP_NODES="127.0.0.1 fake-peer"\nDGPP_SSH_USER="tester"\nHF_HUB_CACHE="~/hub"\n')
+        self.config.write_text(json.dumps({"model": "org/model", "world_size": 2}))
+        with patch.dict(os.environ, env, clear=True), patch.object(download_model, "sync_snapshot") as sync:
+            with self.assertRaisesRegex(RuntimeError, "revision"):
+                download_model.main(["--config", str(self.config), "--cache-mode", "shared", "--sync-only"])
+        sync.assert_not_called()
+
+    @unittest.skipUnless(shutil.which("rsync"), "rsync integration requires rsync")
+    def test_separate_cache_activates_standalone_table_without_tokenizer(self):
+        env = self.local_transport()
+        table = self.cache / "models--org--table/snapshots/v1"
+        table.mkdir(parents=True)
+        shutil.copyfile(self.snapshot / "model.safetensors", table / "table.safetensors")
+        with patch.dict(os.environ, env, clear=True):
+            cache_sync.sync_snapshot(table, "tester@fake-peer", {}, shards_only=True)
+            checked = cache_sync.peer_cache("tester@fake-peer", "org/table", {}, verify=True,
+                                            revision="v1", shards_only=True)
+        self.assertEqual(checked["size"], cluster_doctor.shard_bytes(table))
+        self.assertEqual((Path(checked["repository"]) / "refs/main").read_text().strip(), "v1")
+
     @unittest.skipUnless(shutil.which("rsync"), "rsync integration requires rsync")
     def test_real_rsync_over_local_test_transport(self):
         self.check_real_rsync()
@@ -226,15 +321,8 @@ class SetupToolsTest(unittest.TestCase):
             source_blob.rename(shared)
             source_blob.symlink_to(shared if shared_links == "absolute" else "../../blobs/9d/shared-weights")
         (self.cache / "token").write_text("not-for-peers")
-        peer = self.root / "peer"
-        peer.mkdir()
-        binaries = self.root / "bin"
-        binaries.mkdir()
-        fake_ssh = binaries / "ssh"
-        shutil.copyfile(ROOT / "tests/fixtures/local_ssh.py", fake_ssh)
-        fake_ssh.chmod(0o755)
-        env = {**self.env, "PATH": str(binaries) + os.pathsep + os.environ["PATH"],
-               "DGPP_TEST_PEER_HOME": str(peer)}
+        env = self.local_transport()
+        peer = Path(env["DGPP_TEST_PEER_HOME"])
         destination = peer / ".cache/huggingface/hub/models--org--model"
         (destination / "refs").mkdir(parents=True)
         (destination / "refs/main").write_text("old-revision")
@@ -535,7 +623,7 @@ class SetupToolsTest(unittest.TestCase):
             report = cluster_doctor.probe(spec)
         check = next(check for check in report["checks"] if check["check"] == "checkpoint")
         self.assertEqual(check["status"], "fail")
-        self.assertIn("on rank 0 run python3 scripts/download_model.py --config FILE", check["detail"])
+        self.assertIn("on rank 0 run .venv/bin/python scripts/download_model.py --config FILE", check["detail"])
         self.assertIn("--sync-only", check["detail"])
         self.assertNotIn("download the complete checkpoint on this node", check["detail"])
 
