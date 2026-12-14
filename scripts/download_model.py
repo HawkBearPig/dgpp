@@ -18,12 +18,34 @@ from cluster_doctor import cache_root, cached_snapshot, checkpoint_size, require
 from site_env import HF_CACHE_MODES, cache_environment, config_argument, hf_cache_mode, resolve_config, settings
 
 
-def download(model, revision, root):
+def read_token(path):
+    """Read a rank-0 credential without including its contents in errors."""
+    try:
+        token = path.expanduser().read_text(encoding="ascii").strip()
+    except (OSError, UnicodeError):
+        raise ValueError("cannot read --token-file on rank 0, expected a text file containing one Hugging Face token") from None
+    if not token or not token.isprintable() or " " in token:
+        raise ValueError("--token-file must contain one nonempty Hugging Face token")
+    return token
+
+
+def download(model, revision, root, *, token=None):
     try:
         from huggingface_hub import snapshot_download
+        from huggingface_hub.errors import HfHubHTTPError
     except ImportError as error:
         raise ValueError("use .venv/bin/python scripts/download_model.py with requirements-download.txt installed") from error
-    return Path(snapshot_download(repo_id=model, revision=revision, cache_dir=str(root), max_workers=4))
+    try:
+        # None preserves the Hub client's HF_TOKEN and saved-login behaviour.
+        return Path(snapshot_download(repo_id=model, revision=revision, cache_dir=str(root),
+                                      max_workers=4, token=token))
+    except HfHubHTTPError as error:
+        status = getattr(error.response, "status_code", None)
+        if status in (401, 403):
+            raise ValueError(f"Hugging Face denied access to {model} (HTTP {status}). "
+                             "Check the account's model approval and token read permissions. "
+                             "Use --token-file FILE, export HF_TOKEN or run hf auth login on rank 0.") from None
+        raise
 
 
 def main(argv=None):
@@ -31,6 +53,8 @@ def main(argv=None):
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--config", type=config_argument, help="deployment JSON for rank 0 and peer cache settings")
     source.add_argument("--model", help="Hugging Face repository for a local-only download")
+    parser.add_argument("--token-file", type=Path, metavar="FILE",
+                        help="read a Hugging Face token on rank 0 for this download, overriding HF_TOKEN and saved login")
     parser.add_argument("--cache-dir", type=Path, help="local-only override; use .env for deployment cache paths")
     parser.add_argument("--cache-mode", choices=HF_CACHE_MODES,
                         help="shared verifies peers in place, separate copies by rsync (overrides DGPP_HF_CACHE_MODE, default separate)")
@@ -69,8 +93,10 @@ def main(argv=None):
         if cache_mode == "shared":
             print("Shared Hub cache selected. Verifying peers in place without rsync.", flush=True)
     # Only rank 0 contacts the Hub, including for an optional n-gram table.
-    snapshot = (cached_snapshot(model, root) if args.sync_only or args.verify_only
-                else download(model, args.revision, root))
+    offline = args.sync_only or args.verify_only
+    token = read_token(args.token_file) if args.token_file and not offline else None
+    snapshot = (cached_snapshot(model, root) if offline
+                else download(model, args.revision, root, token=token))
     size = checkpoint_size(snapshot)
     if args.activate:
         activate(snapshot)
@@ -85,8 +111,8 @@ def main(argv=None):
         else:
             sync_snapshot(snapshot, target, cfg["node_env"][rank])
     if table_model:
-        table = (cached_snapshot(table_model, root) if args.sync_only or args.verify_only
-                 else download(table_model, "main", root))
+        table = (cached_snapshot(table_model, root) if offline
+                 else download(table_model, "main", root, token=token))
         tsize = shard_bytes(table)
         if cached_snapshot(table_model, root).resolve() != table.resolve():
             raise ValueError("another revision of the table repository is active; activate it before syncing")

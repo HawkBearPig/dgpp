@@ -415,7 +415,7 @@ def model_action(requested, cfg):
         return "download"
 
 
-def prepare_model(action, config):
+def prepare_model(action, config, token_file=None):
     python = sys.executable
     if action == "download":
         venv = ROOT / ".venv"
@@ -425,10 +425,12 @@ def prepare_model(action, config):
             run([python, "-m", "venv", venv])
         python = str(venv / "bin/python")
         run([python, "-m", "pip", "install", "-r", ROOT / "requirements-download.txt"])
-        print("Gated/private models need rank-0 HF authentication: .venv/bin/hf auth login (or export HF_TOKEN).", flush=True)
+        print("For gated or private models, use --token-file FILE, export HF_TOKEN or run .venv/bin/hf auth login on rank 0.", flush=True)
     command = [python, ROOT / "scripts/download_model.py", "--config", config]
     if action in ("sync", "verify"):
         command.append("--sync-only" if action == "sync" else "--verify-only")
+    elif token_file is not None:
+        command.extend(["--token-file", absolute(token_file)])
     run(command)
 
 
@@ -453,6 +455,8 @@ def parser():
     result.add_argument("--install-system-deps", action="store_true", help="install Ubuntu/Debian packages on all nodes using sudo; excludes driver/CUDA")
     result.add_argument("--model-action", choices=("auto", "download", "sync", "verify"), default="auto",
                         help="auto reuses a complete head cache, otherwise downloads; sync/verify never contact the Hub")
+    result.add_argument("--token-file", metavar="FILE",
+                        help="pass a local Hugging Face token file to the downloader on rank 0 for this run")
     result.add_argument("--skip-build", action="store_true", help="reuse the existing server; final preflight still checks it")
     result.add_argument("--jobs", type=int, default=4, help="parallel build jobs (default: 4)")
     result.add_argument("--cmake-arg", action="append", default=[], help="extra configure argument, e.g. --cmake-arg=-DFETCHCONTENT_SOURCE_DIR_PCRE2=/path")
@@ -526,7 +530,7 @@ def main(argv=None):
     if not args.skip_build:
         run(["cmake", "--preset", "release", "-B", build_dir, "-DDGPP_ENABLE_IBV=ON", *args.cmake_arg])
         run(["cmake", "--build", build_dir, "--target", "dgpp_serve_app", "-j", args.jobs])
-    prepare_model(action, config)
+    prepare_model(action, config, args.token_file)
     launcher = [sys.executable, ROOT / "scripts/dgpp-cluster"]
     run([*launcher, "doctor", "--config", config])
     print("\nSetup complete: build, checkpoint and serving preflight passed.")
