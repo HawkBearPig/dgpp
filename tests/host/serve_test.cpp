@@ -6298,7 +6298,9 @@ DGPP_TEST(serve_models_reports_the_active_rope_and_the_effective_limit) {
     models.send_all("GET /v1/models HTTP/1.1\r\nHost: t\r\n\r\n");
     const std::string ml = models.read_available(800);
     require(ml.find("\"rope_scaling\"") == std::string::npos &&
-                ml.find("\"context\"") == std::string::npos,
+                ml.find("\"context\"") == std::string::npos &&
+                ml.find("\"context_length\"") == std::string::npos &&
+                ml.find("\"max_model_len\"") == std::string::npos,
             "nothing advertised when nothing is set: " + ml.substr(0, 600));
   }
   // The 512K recipe: YaRN x2 over 262 144 positions, in a 1 048 576-token
@@ -6315,7 +6317,9 @@ DGPP_TEST(serve_models_reports_the_active_rope_and_the_effective_limit) {
                 ml.find("\"original_max_position_embeddings\":262144") != std::string::npos &&
                 ml.find("\"scaled_max_position_embeddings\":524288") != std::string::npos,
             "the active ramp: " + ml);
-    require(ml.find("\"context\":{\"request_limit_tokens\":524288,"
+    require(ml.find("\"context_length\":524288") != std::string::npos &&
+                ml.find("\"max_model_len\":524288") != std::string::npos &&
+                ml.find("\"context\":{\"request_limit_tokens\":524288,"
                     "\"position_ceiling_tokens\":524288,\"kv_pool_tokens\":1048576,"
                     "\"limited_by\":\"position-ceiling\"}") != std::string::npos,
             "the ceiling is the smaller bound: " + ml);
@@ -6334,6 +6338,75 @@ DGPP_TEST(serve_models_reports_the_active_rope_and_the_effective_limit) {
     require(ml.find("\"request_limit_tokens\":262144") != std::string::npos &&
                 ml.find("\"limited_by\":\"kv-pool\"") != std::string::npos,
             "the pool is the smaller bound: " + ml);
+    Client detail(rig.port());
+    detail.send_all("GET /v1/models/" + kModel + " HTTP/1.1\r\nHost: t\r\n\r\n");
+    const auto raw = detail.read_response(2000);
+    const auto parsed = dgpp::minijson::parse_document(std::string_view(raw).substr(raw.find("\r\n\r\n") + 4));
+    const auto& model = parsed.root;
+    require(model.at("context_length").as_int() == 262144 &&
+                model.at("max_model_len").as_int() == model.at("context").at("request_limit_tokens").as_int(),
+            "the detail endpoint advertises the same window to flat and nested readers");
+  }
+}
+
+DGPP_TEST(serve_outputBudget_clipsOnlyDefaultsAndResponses) {
+  // Both advertised bounds, and a third engine that quotes blocks only.
+  for (const int limit : {12, 16, 400}) {
+    ServiceRig rig(8, model_defaults(), true, std::nullopt, false, false, {}, 0, {}, std::nullopt,
+                   limit == 12 ? 12 : 0, limit == 400 ? 0 : 16);
+    const auto prompt = std::string(limit - 4, 'x');
+    const auto chat = "{\"model\":\"" + kModel + "\",\"messages\":[{\"role\":\"user\",\"content\":\"" +
+                      prompt + "\"}]";
+    const auto legacy = "{\"model\":\"" + kModel + "\",\"prompt\":\"" + prompt + "\"";
+    for (const std::string suffix : {"}", ",\"max_tokens\":null}"}) {
+      const auto one = post_full(rig, chat + suffix);
+      const auto two = post_legacy(rig, legacy + suffix, "reasoning_tokens\":");
+      for (const auto& result : {one, two})
+        require(json_number(result, "\"completion_tokens\":") == 4,
+                "an omitted cap uses just the remaining context: " + result);
+    }
+    for (const auto& over : {post_chat(rig, chat + ",\"max_completion_tokens\":8}", "context_length_exceeded"),
+                             post_legacy(rig, legacy + ",\"max_tokens\":8}", "context_length_exceeded")}) {
+      require(over.find("400 Bad Request") != over.npos &&
+                  over.find("maximum context length is " + std::to_string(limit) + " tokens") != over.npos &&
+                  over.find("prompt contains " + std::to_string(limit - 4) + " input tokens") != over.npos &&
+                  over.find("requested 8 output tokens") != over.npos,
+              "an explicit cap equal to the default yields a recoverable error: " + over);
+    }
+    const auto full = post_chat(rig, chat_body(std::string(limit, 'x'), 1), "context_length_exceeded");
+    require(full.find("no room for output") != full.npos && full.find("requested ") == full.npos,
+            "a full prompt cannot be retried with a smaller output cap: " + full);
+    const auto response = post_responses(rig, "{\"stream\":true,\"model\":\"" + kModel + "\",\"input\":\"" + prompt +
+                                              "\",\"max_output_tokens\":8}");
+    require(response.find("200 OK") != response.npos && json_number(response, "\"output_tokens\":") == 4,
+            "Responses keeps treating its explicit cap as a ceiling: " + response);
+  }
+}
+
+DGPP_TEST(serve_rejections_discoveryAndInferenceCountOnce) {
+  ServiceRig rig;
+  const auto get = [&](const std::string& path) {
+    Client c(rig.port());
+    c.send_all("GET " + path + " HTTP/1.1\r\nHost: t\r\n\r\n");
+    return c.read_response(2000);
+  };
+  require(get("/v1/props").find("404 Not Found") != std::string::npos, "foreign discovery probe");
+  require(get("/v1/models/missing").find("model_not_found") != std::string::npos, "detail lookup");
+  post_chat(rig, R"({"model":"missing","messages":[]})", "model_not_found");
+  post_chat(rig, chat_body("abcd", 0), "invalid_request_error");
+  post_chat(rig, chat_body("abcd", 400), "context_length_exceeded");
+  const auto raw = get("/metrics");
+  const auto metrics = dgpp::minijson::parse_document(std::string_view(raw).substr(raw.find("\r\n\r\n") + 4));
+  const auto& service = metrics.root.at("service");
+  require(service.at("rejects_bad").as_int() == 5 && service.at("requests_total").as_int() == 0,
+          "direct and prepared rejections count once and never reach admission");
+  const auto prom = get("/metrics/prometheus");
+  for (const char* reason : {"unknown_route", "model", "invalid_request", "context_length_exceeded"}) {
+    const int count = std::string_view(reason) == "model" ? 2 : 1;
+    require(service.at("rejects_by_reason").at(reason).as_int() == count &&
+                prom.find("dgpp_request_rejections_total{model_name=\"" + kModel + "\",reason=\"" +
+                          reason + "\"} " + std::to_string(count) + "\n") != prom.npos,
+            std::string("same rejection counts on both routes for ") + reason);
   }
 }
 

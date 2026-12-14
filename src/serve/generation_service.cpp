@@ -25,7 +25,17 @@
 
 namespace dgpp::serve {
 
+int64_t ServiceConfig::request_limit_tokens() const {
+  return position_ceiling > 0 && kv_pool_tokens > 0
+             ? std::min(position_ceiling, kv_pool_tokens)
+             : std::max(position_ceiling, kv_pool_tokens);
+}
+
 namespace {
+
+// Keep the label set bounded even when clients probe arbitrary paths.
+constexpr const char* kRejectionNames[GenerationService::Stats::kRejectionReasons] = {
+    "invalid_request", "unknown_route", "model", "context_length_exceeded"};
 
 // A tool definition's schema notes are per DEFINITION, and an agent client
 // sends the same definitions with every request: each distinct line is
@@ -501,10 +511,12 @@ std::string model_object(const ServiceConfig& scfg, const std::string& model_id,
   // past the pool asks for tokens the process never allocated — the two
   // numbers together are the honest answer, which is why all three ride the
   // response (docs/qwen_yarn_release_check.md reads them first).
-  if (scfg.position_ceiling > 0 || scfg.kv_pool_tokens > 0) {
-    const int64_t limit = scfg.position_ceiling > 0 && scfg.kv_pool_tokens > 0
-                              ? std::min(scfg.position_ceiling, scfg.kv_pool_tokens)
-                              : std::max(scfg.position_ceiling, scfg.kv_pool_tokens);
+  if (const int64_t limit = scfg.request_limit_tokens(); limit > 0) {
+    // OpenAI-compatible clients commonly read only top-level window keys.
+    out.append(",\"context_length\":");
+    append_json_int(&out, limit);
+    out.append(",\"max_model_len\":");
+    append_json_int(&out, limit);
     out.append(",\"context\":{\"request_limit_tokens\":");
     append_json_int(&out, limit);
     out.append(",\"position_ceiling_tokens\":");
@@ -858,7 +870,8 @@ void GenerationService::pump_preparations() {
       stats_.preparation_work_s.observe(
           std::chrono::duration<double>(result.finished - result.started).count());
       if (!stopped && result.error) {
-        if (result.error->status >= 400 && result.error->status < 500) ++stats_.rejects_bad;
+        if (result.error->status >= 400 && result.error->status < 500)
+          stats_.record_rejection(result.rejection);
         if (result.error->status == 503) ++stats_.requests_shed;
       }
     }
@@ -2030,18 +2043,22 @@ void GenerationService::respond_error(HttpResponseWriter& w, int status,
                                       const std::string& type,
                                       const std::string& param,
                                       const std::string& code) {
-  if (status >= 400 && status < 500) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    ++stats_.rejects_bad;
-  }
   PreparedRequest result;
   respond_error(result, status, message, type, param, code);
+  if (status >= 400 && status < 500) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    stats_.record_rejection(result.rejection);
+  }
   w.respond(status, "application/json", std::move(result.error->body));
 }
 
 void GenerationService::respond_error(PreparedRequest& w, int status, const std::string& message,
                                       const std::string& type, const std::string& param,
                                       const std::string& code) {
+  if (code == "unknown_route") w.rejection = Stats::kUnknownRoute;
+  else if (code == "context_length_exceeded") w.rejection = Stats::kContext;
+  else if (param == "model") w.rejection = Stats::kModel;
+  else w.rejection = Stats::kInvalidRequest;
   std::string body = "{\"error\":{\"message\":";
   append_json_string(&body, message);
   body.append(",\"type\":");
@@ -2114,7 +2131,7 @@ void GenerationService::handle(const HttpRequest& req,
     return;
   }
   respond_error(w, 404, "unknown route: " + req.method + " " + p,
-                "invalid_request_error");
+                "invalid_request_error", "", "unknown_route");
 }
 
 void GenerationService::route_health(HttpResponseWriter& w) const {
@@ -2206,7 +2223,8 @@ bool GenerationService::parse_max_tokens(const minijson::Value& body, PreparedRe
     return false;
   }
   const auto* limit = modern ? modern : legacy;
-  *steps = cfg_.default_max_tokens;
+  // Keep omission distinct from a client explicitly asking for the default.
+  *steps = 0;
   if (!limit) return true;
   if (!bounded_integer(*limit, 1, std::numeric_limits<int>::max())) {
     respond_error(w, 400, "token limit must be an integer in [1, 2147483647]",
@@ -2215,6 +2233,47 @@ bool GenerationService::parse_max_tokens(const minijson::Value& body, PreparedRe
   }
   *steps = static_cast<int>(limit->as_int());
   return true;
+}
+
+bool GenerationService::fit_output_budget(PreparedRequest& w, int64_t input, int* steps,
+                                           bool responses) {
+  // Chat and legacy Completions promise an explicit budget. An omitted cap
+  // and Responses' max_output_tokens are ceilings. Use the whole pool here:
+  // a busy slot can delay a request but must never shorten its answer.
+  const bool flexible = responses || *steps == 0;
+  const int requested = *steps == 0 ? cfg_.default_max_tokens : *steps;
+  const int64_t end = input + requested;
+  const int64_t limit = cfg_.request_limit_tokens();
+  int64_t upper = limit > 0 ? std::min(limit, end) : end;
+  const int64_t blocks = engine_->pool_blocks_total();
+  // Some engines expose capacity only in blocks. Use the scheduler's
+  // physical quote so speculative headroom also fits at the boundary.
+  if (engine_->reservation_blocks(upper) > blocks) {
+    int64_t lo = 0;
+    while (lo < upper) {
+      const int64_t mid = lo + (upper - lo + 1) / 2;
+      if (engine_->reservation_blocks(mid) <= blocks) lo = mid;
+      else upper = mid - 1;
+    }
+  }
+  if (upper > input && (flexible || upper == end)) {
+    *steps = static_cast<int>(upper - input);
+    return true;
+  }
+
+  // Clients such as Hermes can retry with a smaller output cap if the
+  // prompt fits. An input that fills the window needs a shorter history.
+  const std::string bound = upper == cfg_.position_ceiling
+                                ? std::to_string(upper) + "-token positional ceiling"
+                                : "KV capacity";
+  std::string message = "The maximum context length is " + std::to_string(upper) +
+                        " tokens (" + bound + "). The prompt contains " +
+                        std::to_string(input) + " input tokens. ";
+  if (upper > input) message += "You requested " + std::to_string(requested) + " output tokens.";
+  else message += "The prompt leaves no room for output.";
+  respond_error(w, 400, message, "invalid_request_error", responses ? "input" : "max_tokens",
+                "context_length_exceeded");
+  return false;
 }
 
 bool GenerationService::parse_ignore_eos(const minijson::Value& body, PreparedRequest& w,
@@ -2455,59 +2514,7 @@ void GenerationService::prepare_chat_completions(const HttpRequest& req,
   popts.start_in_reasoning = opens_thinking;
   popts.model_may_open_thinking = markers_.prompt_leaves_thinking_to_model(prompt);
 
-  if (responses) {
-    // max_output_tokens is a ceiling. In particular a compaction trigger near
-    // the end of the window should still be able to use its remaining space.
-    const int64_t input = static_cast<int64_t>(prompt.size());
-    for (int64_t limit : {cfg_.position_ceiling, cfg_.kv_pool_tokens}) {
-      if (limit > 0) steps = static_cast<int>(std::min<int64_t>(steps, std::max<int64_t>(0, limit - input)));
-    }
-    // Some engines expose their KV capacity only through block reservations.
-    const int64_t blocks = engine_->pool_blocks_total();
-    if (engine_->blocks_for_tokens(input + steps) > blocks) {
-      int lo = 0, hi = steps;
-      while (lo < hi) {
-        const int mid = lo + (static_cast<int64_t>(hi) - lo + 1) / 2;
-        if (engine_->blocks_for_tokens(input + mid) <= blocks)
-          lo = mid;
-        else
-          hi = mid - 1;
-      }
-      steps = lo;
-    }
-    if (steps == 0) {
-      respond_error(w, 400, "the rendered input leaves no room for output",
-                    "invalid_request_error", "input", "context_length_exceeded");
-      return;
-    }
-  }
-
-  // The positional ceiling (review item 7): a pool past it seats more
-  // requests, never a longer one — beyond the ceiling the model has no
-  // positions to encode and the engine stages no rows.
-  if (cfg_.position_ceiling > 0 &&
-      static_cast<int64_t>(prompt.size()) + steps > cfg_.position_ceiling) {
-    respond_error(
-        w, 400,
-        "the request's token budget (prompt " + std::to_string(prompt.size()) +
-            " + max_tokens " + std::to_string(steps) + ") exceeds the model's " +
-            std::to_string(cfg_.position_ceiling) + "-token positional ceiling",
-        "invalid_request_error", "max_tokens", "context_length_exceeded");
-    return;
-  }
-  // Full-reserve admission arithmetic — a request that can never fit is
-  // a 400, never a scheduler deadlock.
-  const int64_t reserve =
-      engine_->blocks_for_tokens(static_cast<int64_t>(prompt.size()) + steps);
-  if (reserve > engine_->pool_blocks_total()) {
-    respond_error(
-        w, 400,
-        "the request's token budget (prompt " +
-            std::to_string(prompt.size()) + " + max_tokens " +
-            std::to_string(steps) + ") exceeds the model's KV capacity",
-        "invalid_request_error", "max_tokens", "context_length_exceeded");
-    return;
-  }
+  if (!fit_output_budget(w, prompt.size(), &steps, responses.has_value())) return;
 
   // Charge the source JSON again per choice as a conservative allowance
   // for retained metadata, schemas and grammar strings.
@@ -2738,24 +2745,7 @@ void GenerationService::prepare_completions(const HttpRequest& req,
                   "invalid_request_error", "prompt");
     return;
   }
-  if (cfg_.position_ceiling > 0 &&
-      static_cast<int64_t>(ids.size()) + steps > cfg_.position_ceiling) {
-    respond_error(w, 400,
-                  "the request's token budget (prompt " + std::to_string(ids.size()) +
-                      " + max_tokens " + std::to_string(steps) + ") exceeds the model's " +
-                      std::to_string(cfg_.position_ceiling) + "-token positional ceiling",
-                  "invalid_request_error", "max_tokens", "context_length_exceeded");
-    return;
-  }
-  const int64_t reserve =
-      engine_->blocks_for_tokens(static_cast<int64_t>(ids.size()) + steps);
-  if (reserve > engine_->pool_blocks_total()) {
-    respond_error(w, 400,
-                  "the request's token budget exceeds the model's KV capacity",
-                  "invalid_request_error", "max_tokens",
-                  "context_length_exceeded");
-    return;
-  }
+  if (!fit_output_budget(w, ids.size(), &steps)) return;
 
   if (!reserve_prepared_payload(w, ids.size() * sizeof(int64_t))) return;
 
@@ -2996,6 +2986,9 @@ void GenerationService::route_metrics_prometheus(HttpResponseWriter& w) {
   out.counter("dgpp_requests_cancelled_total", "Client disconnects (and the stop).", st.requests_cancelled);
   out.counter("dgpp_requests_failed_total", "Live requests an engine failure cut off.", st.requests_failed);
   out.counter("dgpp_requests_rejected_total", "400-class refusals.", st.rejects_bad);
+  for (int i = 0; i < Stats::kRejectionReasons; ++i)
+    out.counter("dgpp_request_rejections_total", "400-class refusals by reason.", st.rejects_by_reason[i],
+                std::string("reason=\"") + kRejectionNames[i] + "\"");
   out.counter("dgpp_tool_calls_total", "Parsed tool calls returned.", st.tool_calls_out);
   out.counter("dgpp_reservations_grown_total", "Grow-on-demand reservation growth events.", m.reservations_grown);
   {
@@ -3313,6 +3306,14 @@ void GenerationService::route_metrics(HttpResponseWriter& w) {  Scheduler::Meter
   append_json_int(&out, static_cast<int64_t>(st.tokens_out));
   out.append(",\"rejects_bad\":");
   append_json_int(&out, static_cast<int64_t>(st.rejects_bad));
+  out.append(",\"rejects_by_reason\":{");
+  for (int i = 0; i < Stats::kRejectionReasons; ++i) {
+    if (i) out.push_back(',');
+    append_json_string(&out, kRejectionNames[i]);
+    out.push_back(':');
+    append_json_int(&out, static_cast<int64_t>(st.rejects_by_reason[i]));
+  }
+  out.push_back('}');
   out.append(",\"tool_calls_out\":");
   append_json_int(&out, static_cast<int64_t>(st.tool_calls_out));
   out.append("}");

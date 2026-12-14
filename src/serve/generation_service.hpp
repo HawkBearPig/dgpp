@@ -203,7 +203,7 @@ struct ServiceConfig {
   FileInputConfig file_inputs;
   // What /v1/models reports and what requests must name in "model".
   std::string model_id;
-  int default_max_tokens = 256;  // when the request omits max_tokens
+  int default_max_tokens = 256;  // capped to remaining context when omitted
   int queue_limit = 64;          // admission bound; beyond → 503
   int admission_gather_ms = 3;   // an idle engine's wait for the rest of an arriving burst (0: none)
   // Retained input and prepared payloads; transient parser/frontend scratch
@@ -254,6 +254,7 @@ struct ServiceConfig {
   std::optional<dgpp::RopeScaling> rope_scaling;
   int64_t position_ceiling = 0;
   int64_t kv_pool_tokens = 0;
+  int64_t request_limit_tokens() const;
   // The build and world /metrics/prometheus reports on dgpp_build_info
   // (the app fills them; empty / 1 in the host rigs).
   std::string build_version;
@@ -402,6 +403,12 @@ class GenerationService : public HttpHandler,
     uint64_t requests_failed = 0;    // live requests an engine failure cut off
     uint64_t tokens_out = 0;
     uint64_t rejects_bad = 0;        // 400-class refusals
+    enum Rejection { kInvalidRequest, kUnknownRoute, kModel, kContext, kRejectionReasons };
+    uint64_t rejects_by_reason[kRejectionReasons] = {};
+    void record_rejection(Rejection reason) {
+      ++rejects_bad;
+      ++rejects_by_reason[reason];
+    }
     uint64_t tool_calls_out = 0;     // parsed tool calls
     // The prefix cache's time to first token (M7), door to first token, for
     // requests that attached to an entry and for those that did not.
@@ -585,6 +592,7 @@ class GenerationService : public HttpHandler,
     size_t accounted_bytes = 0;
     bool needs_file = false, needs_seed = false;
     std::optional<FileResponse> error;
+    Stats::Rejection rejection = Stats::kInvalidRequest;
     std::vector<std::shared_ptr<StreamRecord>> records;
     std::vector<dgpp::sched::SchedulerRequest> requests;
   };
@@ -618,6 +626,7 @@ class GenerationService : public HttpHandler,
                   const std::vector<dgpp::PrefillMonitor::Request>& prefills) const;
   bool validate_chat_parameters(const minijson::Value& body, PreparedRequest& w);
   bool parse_max_tokens(const minijson::Value& body, PreparedRequest& w, int* steps, bool chat);
+  bool fit_output_budget(PreparedRequest& w, int64_t input, int* steps, bool responses = false);
   // OpenAI's ignore_eos: generate to the token limit whatever is drawn.
   bool parse_ignore_eos(const minijson::Value& body, PreparedRequest& w, bool* ignore);
   bool parse_sse_ping_interval(const minijson::Value& body, PreparedRequest& w, bool stream,
