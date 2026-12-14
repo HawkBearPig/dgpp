@@ -17,7 +17,55 @@ void require(bool cond, const std::string& what) {
   if (!cond) throw std::runtime_error(what);
 }
 
-// history: prompt [10..19] then a repeat of [10..15] currently ending at 15.
+// Deliberately independent of lookup_propose's reverse walk, early outs
+// and candidate links. A later end wins a tie on a nonempty suffix.
+dgpp::LookupDraft exhaustive(const std::vector<int64_t>& tokens, int depth, int nmin, int cap, int64_t end) {
+  dgpp::LookupDraft out;
+  const int64_t last = static_cast<int64_t>(tokens.size()) - 1;
+  for (int64_t i = 0; i < last && (end < 0 || i <= end); ++i) {
+    int len = 0;
+    while (len < cap && len <= i && tokens[i - len] == tokens[last - len]) ++len;
+    if (len > 0 && len >= out.match_len) {
+      out.match_len = len;
+      out.match_end = i;
+    }
+  }
+  out.strong = out.match_len >= 8;
+  if (out.match_len >= nmin)
+    for (int64_t j = out.match_end + 1; j <= last && j <= out.match_end + depth; ++j)
+      out.drafts.push_back(static_cast<int32_t>(tokens[j]));
+  return out;
+}
+
+DGPP_TEST(lookup_index_matches_exhaustive_scan) {
+  dgpp::LookupHistory hist;
+  uint32_t seed = 0x5ab10007u;
+  for (int round = 0; round < 4; ++round) {
+    // Exercise a short history growing into the index, an already-long
+    // prompt, hash collisions, exact ties, overlapping runs and slot reuse.
+    std::vector<int64_t> tokens(round == 1 ? 4096 : 3, 17);
+    hist.reset(tokens, 4);
+    tokens.push_back(4);
+    for (int i = 0; i < 1200; ++i) {
+      seed = seed * 1664525u + 1013904223u;
+      const int64_t t = round == 0 ? i % 5 : round == 1 ? 17 :
+                        round == 2 ? 3 + 16384 * ((seed >> 16) % 8) : (seed >> 16) % 512;
+      tokens.push_back(t);
+      hist.append(t);
+      const int depth = 1 + i % 7, nmin = 1 + i % 6, cap = 1 + i % 64;
+      for (int64_t end : {int64_t{-1}, static_cast<int64_t>(i / 2), hist.size() - 2}) {
+        const auto want = exhaustive(tokens, depth, nmin, cap, end);
+        const auto got = hist.propose(depth, nmin, 8, end, cap);
+        require(got.match_end == want.match_end && got.match_len == want.match_len &&
+                    got.strong == want.strong && got.drafts == want.drafts, "indexed match differs from full scan");
+      }
+    }
+    hist.clear();
+    require(hist.size() == 0 && hist.propose(7, 1, 1).drafts.empty(), "closed slot has no history");
+  }
+}
+
+// Prompt [10..19] then a repeat of [10..15] currently ending at 15.
 DGPP_TEST(lookup_propose_verbatim_copy) {
   const std::vector<int64_t> h = {10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
                                   10, 11, 12, 13, 14, 15};
@@ -98,12 +146,14 @@ struct CopyModel {
   int32_t wrong = 1;
   int64_t pos = 0;
   int depth = 2;
+  int committed_runs = 0, chain_runs = 0;
 
   int32_t truth(int64_t idx) const {
     const size_t p = static_cast<size_t>((pos + idx) % static_cast<int64_t>(pattern.size()));
     return pattern[p];
   }
   dgpp::DecodeOutputs session_draft(int, const std::vector<int64_t>&) {
+    ++committed_runs;
     dgpp::DecodeOutputs o;
     o.lm_vocab_begin = 0;
     o.lm_vocab_count = 16;
@@ -112,7 +162,10 @@ struct CopyModel {
     return o;
   }
   bool session_draft_chain_fits(int, int) const { return true; }
-  dgpp::DecodeOutputs session_draft_chain(int, int32_t, int, bool, bool) { return session_draft(0, {}); }
+  dgpp::DecodeOutputs session_draft_chain(int, int32_t, int, bool, bool) {
+    ++chain_runs;
+    return session_draft(0, {});
+  }
   dgpp::DecodeOutputs session_verify(int, const std::vector<int64_t>& fed) {
     const int T = static_cast<int>(fed.size());
     dgpp::DecodeOutputs o;
@@ -137,11 +190,12 @@ dgpp::SpecPickRows identity_pick() {
 
 DGPP_TEST(lookup_fused_speculator_copies_exactly) {
   // History seeds the copy: two full periods before decoding starts.
-  // history_fn carries prompt + committed; the hook appends the pending.
+  // Only the initial prompt should be read back from the caller.
   std::vector<int64_t> hist = {5, 6, 7, 8, 5, 6, 7, 8};
   CopyModel m;
   dgpp::GreedySpeculator<CopyModel> spec(m, 0, identity_pick(), /*depth=*/2);
-  spec.set_lookup([&hist]() { return hist; }, /*nmin=*/2, /*nstrong=*/4);
+  int history_reads = 0;
+  spec.set_lookup([&]() { ++history_reads; return hist; }, /*nmin=*/2, /*nstrong=*/4);
   spec.start(5);
   std::vector<int32_t> out;
   for (int i = 0; i < 6; ++i) {
@@ -150,10 +204,13 @@ DGPP_TEST(lookup_fused_speculator_copies_exactly) {
       hist.push_back(t);
     }
   }
-  // The copy target emits the period; every step verifies both drafts.
+  require(history_reads == 1, "lookup reads the prompt once");
+  // The copy target emits the period, and every step verifies both drafts.
   for (size_t i = 0; i < out.size(); ++i)
     require(out[i] == std::vector<int32_t>({5, 6, 7, 8})[i % 4], "lookup transcript follows the period");
   require(spec.accepted_drafts() == spec.steps() * 2, "every fused draft accepted");
+  require(m.committed_runs == spec.steps() + 1 && m.chain_runs == 0,
+          "strong full-depth matches advance MTP state but skip the tentative chain");
 }
 
 DGPP_TEST(lookup_off_mtp_only_rejects_on_copy_workload) {
@@ -168,6 +225,7 @@ DGPP_TEST(lookup_off_mtp_only_rejects_on_copy_workload) {
     accepted += spec.accepted_drafts() - before;
   }
   require(accepted == 0, "the wrong drafter never verifies on a copy workload");
+  require(m.chain_runs == spec.steps() + 1, "without lookup every chain runs");
 }
 
 DGPP_TEST(lookup_propose_bounded_takes_only_occurrences_out_of_reach) {

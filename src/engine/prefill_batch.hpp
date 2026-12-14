@@ -16,6 +16,20 @@ namespace dgpp {
 // snapshots and draft history; its executor owns only the physical row walk.
 template <class Core>
 struct PrefillBatch {
+  template <class Snapshot>
+  static void take_snapshot(Core& core, int req, Snapshot& snap) {
+    // Exchange this cut's worst-case reservation for its actual pins.
+    // Sibling cuts, including those in other readers, keep their claims.
+    if constexpr (requires { core.derived().cancel_window_reservation(*snap.meta); })
+      core.derived().cancel_window_reservation(*snap.meta);
+    try {
+      *snap.meta = core.session_snapshot(req, snap.dst);
+      snap.taken = true;
+    } catch (const CachePoolExhausted& e) {
+      DGPP_LOG_WARN("prefix cache: snapshot at {} skipped for slot {}: {}", snap.position, req, e.what());
+    }
+  }
+
   template <class Cursor>
   static std::vector<typename Core::Outputs> run(Core& core,
       const std::vector<Cursor*>& cursors, const std::vector<int64_t>& budgets,
@@ -213,12 +227,7 @@ struct PrefillBatch {
       }
       for (auto* snap = cursor.snap; snap; snap = snap->next) {
         if (snap->taken || snap->position != c1) continue;
-        try {
-          *snap->meta = core.session_snapshot(cursor.req, snap->dst);
-          snap->taken = true;
-        } catch (const CachePoolExhausted& e) {
-          DGPP_LOG_WARN("prefix cache: snapshot at {} skipped for slot {}: {}", c1, cursor.req, e.what());
-        }
+        take_snapshot(core, cursor.req, *snap);
       }
       if (cursor.cut_index < cursor.cuts.size() && cursor.cuts[cursor.cut_index] == c1) ++cursor.cut_index;
       cursor.span_start = last[reqs.size() + s];

@@ -263,7 +263,7 @@ void ergo_place_cols_bf16(const float* x, int rows, int cols, int col0, uint16_t
 // out = f32(x), element by element.
 void ergo_widen_f32(const uint16_t* x, float* out, int64_t elems, cudaStream_t stream);
 
-// The sliding layers' window caches (models/ergo/window_cache.hpp): each
+// The sliding layers' window caches (models/window_cache.hpp): each
 // layer's K and V plane is bf16 [requests * ring_tokens, width], a
 // request's positions at slot req * ring_tokens + pos % ring_tokens. A
 // snapshot blob holds a 16-byte head (the position, int64) and per layer

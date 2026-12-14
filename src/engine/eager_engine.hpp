@@ -414,6 +414,9 @@ class EagerEngineAdapter : public sched::SchedulerEngine {
       return out;
     });
   }
+  bool prefix_reserve_window(int slot, int64_t pos) override {
+    return arena_.reserve_window(slot, pos);
+  }
   void prefix_snapshot(int req, int slot, int64_t position) override {
     arena_.snapshot(req, slot, position);
   }

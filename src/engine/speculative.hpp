@@ -172,8 +172,8 @@ class GreedySpeculator {
   // Drafts the first proposal (the block's row P-1).
   void start(int32_t first) {
     next_ = first;
+    if (lookup_history_) history_.reset(lookup_history_(), first);
     drafts_ = draft_after({first});
-    if (lookup_history_) fuse_lookup({}, first);
   }
   // Test interface: the block still drafts its first row (its counter must
   // move), but the proposal fed to the first verify is `forced_draft` —
@@ -198,12 +198,9 @@ class GreedySpeculator {
   int last_verify_depth() const { return last_verify_depth_; }
 
   // Optional context-lookup fusion (engine/lookup_draft.hpp, default off).
-  // history_fn supplies the request's committed token history KNOWN TO THE
-  // CALLER (prompt ids + tokens committed by previous steps' returns, NOT
-  // including anything decided inside the current step — the caller records
-  // v.committed only after step() returns). The hook completes it with the
-  // in-flight verdict (this step's committed prefix + the new pending) so
-  // the matched suffix always ends at the pending token. The lookup
+  // At start(), history_fn supplies the committed history up to (but
+  // excluding) the pending token. Each verdict extends the index with
+  // committed[1..] and the new pending token, i.e. draft_rows. The lookup
   // proposal is fused with the MTP drafts within the same depth (same rows
   // verified, so the commit rule — and the transcript — are unchanged; only
   // which drafts are tested moves). Exact: lookup drafts are point masses.
@@ -236,8 +233,9 @@ class GreedySpeculator {
     ++steps_;
     accepted_drafts_ += v.accepted - 1;
     next_ = v.next;
+    if (lookup_history_)
+      for (int64_t token : v.draft_rows) history_.append(token);
     drafts_ = draft_after(v.draft_rows);
-    if (lookup_history_) fuse_lookup(v.committed, next_);
     return v.committed;
   }
 
@@ -252,27 +250,18 @@ class GreedySpeculator {
  private:
   std::vector<int32_t> draft_after(const std::vector<int64_t>& rows) {
     std::vector<int32_t> drafts(static_cast<size_t>(depth_), -1);
-    const auto d = model_.session_draft(req_, rows);
+    const auto d = model_.session_draft(req_, rows);  // always advance committed state
+    const auto lu = lookup_history_ ? history_.propose(depth_, lookup_nmin_, lookup_nstrong_) : LookupDraft{};
+    if (lu.covers(depth_)) return lu.drafts;
     drafts[0] = pick_rows_(local_row_maxes(d, 1))[0];
     chain_drafts(model_, req_, depth_, &drafts, [&](const DecodeOutputs& o) {
       return pick_rows_(local_row_maxes(o, 1))[0];
     });
+    if (!lu.drafts.empty()) return lookup_fuse(drafts, lu, lookup_nstrong_, lookup_agree_).drafts;
     return drafts;
   }
 
-  // Completes the caller's committed history with this step's in-flight
-  // verdict (newly committed prefix + new pending) and fuses the lookup
-  // proposal into drafts_. At start() nothing is committed yet: pass {}.
-  void fuse_lookup(const std::vector<int32_t>& committed, int32_t pending) {
-    std::vector<int64_t> hist = lookup_history_();
-    for (int32_t t : committed) hist.push_back(t);
-    hist.push_back(pending);
-    const LookupDraft lu = lookup_propose(hist.data(), static_cast<int64_t>(hist.size()),
-                                          depth_, lookup_nmin_, 64, lookup_nstrong_);
-    if (lu.drafts.empty()) return;
-    drafts_ = lookup_fuse(drafts_, lu, lookup_nstrong_, lookup_agree_).drafts;
-  }
-
+  LookupHistory history_;
   Model& model_;
   int req_ = 0;
   PickRows pick_rows_;

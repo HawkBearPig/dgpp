@@ -132,6 +132,8 @@ class SessionModel : public PrefillReporting {
     int64_t mtp_position = 0;
     std::vector<int32_t> full_blocks;  // physical ids, pinned by the entry
     int32_t partial_block = -1;        // the entry's own copy of the partial block
+    std::vector<int32_t> window_blocks;  // bounded windows, in the model's plane order
+    int64_t window_reservation = 0;      // pending prefill cut, cleared before pinning
   };
   struct SnapshotRequest {
     int64_t position = 0;
@@ -480,7 +482,14 @@ class SessionModel : public PrefillReporting {
   }
   // The generic part of a slot's opening (the family's reset first).
   void open_slot(int req);
+  void advance_windows(int req) {
+    if constexpr (requires { derived().advance_windows(req, int64_t{}); }) {
+      const int64_t pos = session_pos_[static_cast<size_t>(req)];
+      if (pos > 0) derived().advance_windows(req, pos);
+    }
+  }
   void push_position(int req) {
+    advance_windows(req);
     h_session_pos_[req] = session_pos_[static_cast<size_t>(req)];
     DGPP_CUDA_OK(cudaMemcpyAsync(d_session_pos_ + req, h_session_pos_ + req, sizeof(int64_t),
                                  cudaMemcpyHostToDevice, stream_));
@@ -1077,15 +1086,7 @@ void SessionModel<D>::prefill_chunk(PrefillCursor& cursor, int64_t budget) {
     push_mtp_position(req);
   }
   for (auto* at = snap; at != nullptr; at = at->next) {
-    if (!at->taken && at->position == c1) {
-      try {
-        *at->meta = session_snapshot(req, at->dst);
-        at->taken = true;
-      } catch (const CachePoolExhausted& e) {
-        // Untaken: the scheduler gives the arena slot back (no cache entry).
-        DGPP_LOG_WARN("prefix cache: snapshot at {} skipped for slot {}: {}", c1, req, e.what());
-      }
-    }
+    if (!at->taken && at->position == c1) PrefillBatch<SessionModel<D>>::take_snapshot(*this, req, *at);
   }
   cursor.next = c1;
   report_prefill_progress(req, c1);
@@ -1580,6 +1581,14 @@ typename SessionModel<D>::SessionSnapshotMeta SessionModel<D>::pin_blocks_at(int
     pool.copy_block_contents(row[n_full], b, stream_);
     meta.partial_block = b;
   }
+  if constexpr (requires { derived().pin_windows(req, pos, meta.window_blocks); }) {
+    try {
+      derived().pin_windows(req, pos, meta.window_blocks);
+    } catch (...) {
+      session_release_snapshot(meta);
+      throw;
+    }
+  }
   return meta;
 }
 
@@ -1656,6 +1665,8 @@ void SessionModel<D>::session_release_snapshot(const SessionSnapshotMeta& meta) 
   auto& pool = derived().pool();
   if (!meta.full_blocks.empty()) pool.unpin_blocks(meta.full_blocks.data(), static_cast<int64_t>(meta.full_blocks.size()));
   if (meta.partial_block >= 0) pool.unpin_blocks(&meta.partial_block, 1);
+  if constexpr (requires { derived().unpin_windows(meta.position, meta.window_blocks); })
+    if (!meta.window_blocks.empty()) derived().unpin_windows(meta.position, meta.window_blocks);
 }
 
 template <class D>
@@ -1695,6 +1706,8 @@ void SessionModel<D>::session_attach(int req, const void* src, const SessionSnap
       pool.copy_block_contents(meta.partial_block, row[n_full], stream_);
     }
   }
+  if constexpr (requires { derived().attach_windows(req, meta.position, meta.window_blocks); })
+    derived().attach_windows(req, meta.position, meta.window_blocks);
   session_pos_[static_cast<size_t>(req)] = meta.position;
   push_position(req);
 }
@@ -1805,6 +1818,7 @@ void SessionModel<D>::session_graph_settle(int req, int accepted, int rows) {
   // the draft in the graph the block's counter moved by the same rows.
   session_pos_[static_cast<size_t>(req)] += accepted;
   if (graph_has_draft_) mtp_pos_[static_cast<size_t>(req)] += accepted;
+  advance_windows(req);
   derived().head_dump_flush();
 }
 

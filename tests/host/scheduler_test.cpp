@@ -34,6 +34,7 @@
 #include "common/log.hpp"
 
 #include "common/test.hpp"
+#include "engine/pool_exhausted.hpp"
 #include "engine/row_batch.hpp"
 #include "sched/scheduler.hpp"
 #include "serve/prefill_policy.hpp"
@@ -2554,6 +2555,38 @@ DGPP_TEST(scheduler_growOnDemand_shedsYoungestOnlyAfterReclaimingIdleCache) {
               engine.op_stream().find("F:0") < engine.op_stream().find("C:1") &&
               engine.pool_blocks_in_use() == 0,
           "the idle history is released before any live request is shed");
+}
+
+DGPP_TEST(scheduler_window_pressure_evicts_or_skips_an_optional_pin) {
+  struct Engine : FakeEngine {
+    Engine() : FakeEngine(1, 100, 4) { set_prefix_arena(8, 1); }
+    bool blocked = false;
+    bool prefix_reserve_window(int, int64_t) override { return !blocked; }
+    void prefix_snapshot(int req, int slot, int64_t pos) override {
+      if (blocked) {
+        FakeEngine::prefix_release(slot);
+        throw dgpp::WindowPinsExhausted("test window full");
+      }
+      FakeEngine::prefix_snapshot(req, slot, pos);
+    }
+  } engine;
+  Scheduler sched(&engine, {kEos});
+  engine.arm(0, {1}, 1);
+  sched.submit(make_cached_request("seed", counted_prompt(13), {5}, 1));
+  sched.run_to_completion();
+  require(sched.meters().prefix_entries >= 1, "seeded victim");
+  engine.blocked = true;
+  engine.arm(0, {1, 2, 3}, 3);
+  sched.submit(make_cached_request("pressure", counted_prompt(16, 200), {5}, 3));
+  sched.run_to_completion();
+  require(sched.find("pressure")->steps_done == 3 && sched.meters().prefix_evictions > 0 &&
+              sched.meters().prefix_entries == 0 && engine.pinned_blocks() == 0,
+          "evict under window pressure, then finish even if no victim remains");
+  engine.blocked = false;
+  engine.arm(0, {1}, 1);
+  sched.submit(make_cached_request("again", counted_prompt(13), {5}, 1));
+  sched.run_to_completion();
+  require(sched.meters().prefix_entries >= 1, "snapshot resumes after pressure");
 }
 
 DGPP_TEST(scheduler_prefixCache_secondIdenticalPromptAttachesAtTheDeepestCut) {

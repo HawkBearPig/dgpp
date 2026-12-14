@@ -18,6 +18,7 @@
 #include "engine/prefix_arena.hpp"
 #include "engine/tp_bus.hpp"
 #include "inkling2_fixture.hpp"
+#include "models/inkling2/draft.hpp"
 #include "models/inkling2/forward.hpp"
 #include "models/minimax/forward.hpp"
 #include "models/qwen/forward.hpp"
@@ -56,7 +57,8 @@ auto draft_plane(Model& model, int layer) {
     };
     return Plane{v.k, v.v};
   } else if constexpr (std::is_same_v<Model, dgpp::Inkling2Model>) {
-    return model.pool().view(model.config().num_visits() + layer);  // the draft's planes follow the visits'
+    const auto& cfg = model.config();
+    return model.pool().view((cfg.windowed_kv ? cfg.num_full_visits() : cfg.num_visits()) + layer);
   } else if constexpr (requires { model.pool().draft_view(layer); })
     return model.pool().draft_view(layer);
   else
@@ -326,7 +328,8 @@ auto check_graph(Factory make, uint16_t port, bool sampled = false, bool screene
 // feeds as many passes as the text allows, most of them wrong): the target
 // still decides every token, so the transcript is the plain one.
 template <class Model, class DraftFactory, class PlainFactory>
-void check_graph_matches_plain(DraftFactory make_draft, PlainFactory make_plain, uint16_t port, bool lookup = false) {
+void check_graph_matches_plain(DraftFactory make_draft, PlainFactory make_plain, uint16_t port, bool lookup = false,
+                               int first_length = 61) {
   constexpr int world = 2, tokens = 40;
   uint64_t lookup_fed = 0, lookup_accepted = 0;
   const auto run = [&](auto make, bool draft) {
@@ -377,7 +380,7 @@ void check_graph_matches_plain(DraftFactory make_draft, PlainFactory make_plain,
           arrived = true;
           ready.arrive_and_wait();
           engine.warm_captures(prompt(4, 0));
-          for (const int length : {61, 37, 44}) {
+          for (const int length : {first_length, 37, 44}) {
             std::vector<int32_t> out{engine.prefill(0, prompt(length, 3 + length))};
             while (static_cast<int>(out.size()) < tokens) {
               engine.reserve(0, model->session_position(0) + 8);
@@ -432,15 +435,23 @@ auto minimax_factory(bool draft = true, int slots = 2, bool native = false) {
                                                 dgpp::LatentFormat::kBf16, false, native);
   };
 }
-// Inkling 2's bundled draft model on the tiny release (all 512 rows served:
-// the prompts here draw over 512 ids).
-auto inkling_factory(int slots = 2, bool native = false, bool draft = true) {
+// The prompts draw over all 512 ids in the tiny Inkling 2 release.
+enum class InklingDraft { None, Bundled, WindowedBundled, WindowedExternal };
+auto inkling_factory(int slots = 2, bool native = false, InklingDraft draft = InklingDraft::Bundled) {
   const std::string dir = "inkling2_dflash2_fixture";
-  const auto cfg = ink2fx::with_test_loop(ink2fx::draft_config(/*full_vocabulary=*/true));
+  auto cfg = ink2fx::with_test_loop(ink2fx::draft_config(/*full_vocabulary=*/true));
+  cfg.windowed_kv = draft == InklingDraft::WindowedBundled || draft == InklingDraft::WindowedExternal;
+  const bool bundled = draft == InklingDraft::Bundled || draft == InklingDraft::WindowedBundled;
   ink2fx::write_draft_fixture(dir, /*full_vocabulary=*/true);
+  if (draft == InklingDraft::WindowedExternal) {
+    const std::string external = "inkling2_external_draft_fixture";
+    ink2fx::write_dflash2_fixture(external);
+    dgpp::inkling2_use_dflash2(cfg, external, /*weights_fp8=*/true);
+    cfg.window_pin_sets = 2;
+  }
   return [=](dgpp::BoundaryReducer* reducer, int rank, int world) {
     return std::make_unique<dgpp::Inkling2Model>(cfg, dir, 128, 1024, dgpp::Inkling2Residency::Resident, reducer,
-                                                 rank, world, slots, /*mtp=*/draft, slots * 8,
+                                                 rank, world, slots, /*mtp=*/bundled, slots * 8,
                                                  dgpp::LatentFormat::kBf16, false, native);
   };
 }
@@ -481,7 +492,17 @@ void check_prefix_tier(Factory make, const char* tag) {
   model->session_prefill(1, prompt(prefix_tokens, 4));
   const auto peer = context(*model, 0), original = context(*model, 1);
   arena.snapshot(1, 0, prefix_tokens);
+  std::vector<float> cold;
+  if constexpr (std::is_same_v<Model, dgpp::Inkling2Model>) {
+    if (model->config().windowed_kv) cold = model->session_step(1, 29).logits;
+  }
   model->session_close(1);
+  if (!cold.empty()) {
+    // Overwrite the source ring so the tier needs the snapshot's local
+    // history even when restoring into the same request slot.
+    model->session_prefill(1, prompt(prefix_tokens, 9));
+    model->session_close(1);
+  }
   const int64_t blocks_before = model->kv_blocks_in_use();
   const std::string slab_dir =
       (std::filesystem::temp_directory_path() / ("dgpp_dflash2_tier_" + std::string(tag))).string();
@@ -543,6 +564,10 @@ void check_prefix_tier(Factory make, const char* tag) {
   require(context(*model, 0) == peer, "tier: the restore overwrote a neighboring request's draft context");
   std::vector<int32_t> drafts;
   require(model->dflash2_draft(1, 7, &drafts) && drafts.size() == 7, "tier: the restored prefix cannot draft");
+  if constexpr (std::is_same_v<Model, dgpp::Inkling2Model>) {
+    if (model->config().windowed_kv)
+      require(!cold.empty() && model->session_step(1, 29).logits == cold, "tier: restored window changed the logits");
+  }
   model->session_close(0);
   model->session_close(1);
   arena.release(0);
@@ -852,14 +877,31 @@ DGPP_TEST(minimax_dspark_ordinary_tp_skips_hybrid_confidence_broadcast) {
 
 DGPP_TEST(inkling2_draft_prefix_snapshot) { check_prefix<dgpp::Inkling2Model>(inkling_factory()); }
 DGPP_TEST(inkling2_draft_prefix_tier) { check_prefix_tier<dgpp::Inkling2Model>(inkling_factory(), "inkling2"); }
+DGPP_TEST(inkling2_windowed_draft_tier) {
+  check_prefix_tier<dgpp::Inkling2Model>(inkling_factory(2, false, InklingDraft::WindowedBundled), "inkling2-windowed");
+}
+DGPP_TEST(inkling2_windowed_draft_graph_matches_paged) {
+  check_graph_matches_plain<dgpp::Inkling2Model>(inkling_factory(1, false, InklingDraft::WindowedBundled),
+                                                 inkling_factory(1, false, InklingDraft::None), 29980, /*lookup=*/true);
+}
+DGPP_TEST(inkling2_windowed_external_graph_matches_paged) {
+  // The first request recycles both window page pools and builds the lookup index.
+  // The next two reuse that slot with short histories and different widths.
+  check_graph_matches_plain<dgpp::Inkling2Model>(inkling_factory(1, true, InklingDraft::WindowedExternal),
+                                                 inkling_factory(1, true, InklingDraft::None), 29980,
+                                                 /*lookup=*/true, /*first_length=*/319);
+}
 DGPP_TEST(inkling2_draft_graph_matches_plain) {
-  check_graph_matches_plain<dgpp::Inkling2Model>(inkling_factory(1, false, true), inkling_factory(1, false, false), 29980);
+  check_graph_matches_plain<dgpp::Inkling2Model>(inkling_factory(1),
+                                                 inkling_factory(1, false, InklingDraft::None), 29980);
 }
 DGPP_TEST(inkling2_draft_native_graph_matches_plain) {
-  check_graph_matches_plain<dgpp::Inkling2Model>(inkling_factory(1, true, true), inkling_factory(1, true, false), 29980);
+  check_graph_matches_plain<dgpp::Inkling2Model>(inkling_factory(1, true),
+                                                 inkling_factory(1, true, InklingDraft::None), 29980);
 }
 DGPP_TEST(inkling2_draft_graph_with_lookup_matches_plain) {
-  check_graph_matches_plain<dgpp::Inkling2Model>(inkling_factory(1, false, true), inkling_factory(1, false, false), 29980,
+  check_graph_matches_plain<dgpp::Inkling2Model>(inkling_factory(1),
+                                                 inkling_factory(1, false, InklingDraft::None), 29980,
                                                  /*lookup=*/true);
 }
 DGPP_TEST(inkling2_draft_graph_reducer_tp) { check_graph<dgpp::Inkling2Model>(inkling_factory(), 29980); }

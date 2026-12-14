@@ -370,6 +370,15 @@ int DFlash2Drafter::tap(int layer) const {
   return tap_[layer];
 }
 
+void DFlash2Drafter::project_tap(int tap, const uint16_t* features, int rows, bool capture) {
+  const int H = h_.hidden;
+  if (!capture && observer_) observer_(cfg_.target_layer_ids.at(tap), "tap", features, rows, H, h_.stream);
+  const uint16_t* slice = w_.fc + static_cast<size_t>(tap) * H * H;
+  h_.gemm->matmul(features, slice, df_t32_, rows, H, H, DType::BF16, GemmOut::F32, static_cast<size_t>(H),
+                  h_.gemm_ws, h_.gemm_ws_bytes, h_.stream);
+  dflash2_acc_f32(df_acc_, df_t32_, static_cast<int64_t>(rows) * H, tap == 0 ? 0 : 1, h_.stream);
+}
+
 uint16_t* DFlash2Drafter::tap_rows(int tap) const {
   if (df_taps_ == nullptr || tap < 0 || tap >= static_cast<int>(cfg_.target_layer_ids.size()))
     throw std::out_of_range("DFlash2Drafter: tap rows");

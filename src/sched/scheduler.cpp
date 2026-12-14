@@ -745,7 +745,7 @@ void Scheduler::admit(int arrival) {
       log_prefix_within(r, plan);
     }
     if (plan.snap_position > 0) {
-      snap_slot = acquire_arena_slot(r.spec.id);
+      snap_slot = acquire_arena_slot(r.spec.id, plan.snap_position);
       if (snap_slot >= 0) {
         pp.snap_slot = snap_slot;
         pp.snap_position = plan.snap_position;
@@ -756,14 +756,14 @@ void Scheduler::admit(int arrival) {
     // The head cut before the body cut: shared by every conversation under
     // the system prompt, it is the more valuable entry when slots are scarce.
     if (plan.head_snap_position > 0) {
-      pp.head_snap_slot = acquire_arena_slot(r.spec.id);
+      pp.head_snap_slot = acquire_arena_slot(r.spec.id, plan.head_snap_position);
       if (pp.head_snap_slot >= 0)
         pp.head_snap_position = plan.head_snap_position;
       else
         ++cache_.stats().skipped_no_slot;
     }
     if (plan.body_snap_position > 0) {
-      pp.body_snap_slot = acquire_arena_slot(r.spec.id);
+      pp.body_snap_slot = acquire_arena_slot(r.spec.id, plan.body_snap_position);
       if (pp.body_snap_slot >= 0)
         pp.body_snap_position = plan.body_snap_position;
       else
@@ -828,7 +828,7 @@ void Scheduler::begin_prefill(int arrival, int64_t budget) {
         log_prefix_miss(r);
       }
       if (plan.snap_position > 0) {
-        r.prefill_snap_slot = acquire_arena_slot(r.spec.id);
+        r.prefill_snap_slot = acquire_arena_slot(r.spec.id, plan.snap_position);
         r.prefill_snap_position = plan.snap_position;
         if (r.prefill_snap_slot >= 0) {
           pp.snap_slot = r.prefill_snap_slot;
@@ -836,7 +836,7 @@ void Scheduler::begin_prefill(int arrival, int64_t budget) {
         } else ++cache_.stats().skipped_no_slot;
       }
       if (plan.head_snap_position > 0) {
-        r.prefill_head_slot = acquire_arena_slot(r.spec.id);
+        r.prefill_head_slot = acquire_arena_slot(r.spec.id, plan.head_snap_position);
         r.prefill_head_position = plan.head_snap_position;
         if (r.prefill_head_slot >= 0) {
           pp.head_snap_slot = r.prefill_head_slot;
@@ -845,7 +845,7 @@ void Scheduler::begin_prefill(int arrival, int64_t budget) {
           ++cache_.stats().skipped_no_slot;
       }
       if (plan.body_snap_position > 0) {
-        r.prefill_body_slot = acquire_arena_slot(r.spec.id);
+        r.prefill_body_slot = acquire_arena_slot(r.spec.id, plan.body_snap_position);
         r.prefill_body_position = plan.body_snap_position;
         if (r.prefill_body_slot >= 0) {
           pp.body_snap_slot = r.prefill_body_slot;
@@ -1076,7 +1076,7 @@ void Scheduler::finish_prefill_snapshot(Request& r, int slot, int64_t position, 
     // A completed prefill reached every requested cut, but the model can
     // leave a snapshot untaken when its partial-block copy cannot fit.
     ++cache_.stats().skipped_no_block;
-    cache_.give_back_slot(slot);
+    free_arena_slot(slot);
     return;
   }
   const int64_t next_token =
@@ -1383,8 +1383,10 @@ void Scheduler::retire(int arrival, Result::Status status,
         // that found no block).
         r.rolling_position = -1;
         ++cache_.stats().skipped_no_block;
+      } else if (!tail_snapshot && !save_rolling_snapshot(r, committed)) {
+        r.rolling_position = -1;
+        ++cache_.stats().skipped_no_block;
       } else {
-        if (!tail_snapshot) engine_->prefix_snapshot(r.slot, r.rolling_slot, committed);
         r.rolling_position = committed;
         ++cache_.stats().rolling;
         if (tail_snapshot) ++cache_.stats().tails;
@@ -2147,7 +2149,11 @@ void Scheduler::rolling_snapshots() {
       ++cache_.stats().skipped_no_block;
       continue;
     }
-    engine_->prefix_snapshot(r.slot, r.rolling_slot, committed);
+    if (!save_rolling_snapshot(r, committed)) {
+      r.rolling_position = -1;
+      ++cache_.stats().skipped_no_block;
+      continue;
+    }
     r.rolling_position = committed;
     ++cache_.stats().rolling;
     cache_.note(4, static_cast<uint64_t>(committed),
@@ -2156,14 +2162,39 @@ void Scheduler::rolling_snapshots() {
   }
 }
 
-int Scheduler::acquire_arena_slot(const std::string& id) {
+bool Scheduler::save_rolling_snapshot(Request& r, int64_t position) {
+  // Only the model knows how many pages a rolling replacement shares
+  // after releasing the old cut. Retry after an eviction on actual pressure.
+  for (;;) {
+    try {
+      engine_->prefix_snapshot(r.slot, r.rolling_slot, position);
+      return true;
+    } catch (const WindowPinsExhausted&) {
+      const int victim = evict_memory_entry();
+      if (victim < 0) return false;
+      free_arena_slot(victim);
+      emit_prefix(r.spec.id, "evict", 0, victim);
+    }
+  }
+}
+
+int Scheduler::acquire_arena_slot(const std::string& id, int64_t prefill_position) {
   int slot = cache_.take_free_slot();
-  if (slot >= 0) return slot;
-  slot = evict_memory_entry();
-  if (slot < 0) return -1;
-  // The victim's state leaves the engine; the slot is the caller's now.
-  engine_->prefix_release(slot);
-  emit_prefix(id, "evict", 0, slot);
+  if (slot < 0) {
+    slot = evict_memory_entry();
+    if (slot < 0) return -1;
+    engine_->prefix_release(slot);
+    emit_prefix(id, "evict", 0, slot);
+  }
+  // Claim capacity in priority order, even if the walk will encounter
+  // an earlier cut first. Without a victim, an unreserved cut may still
+  // fit at execution through page sharing or a release by another reader.
+  while (prefill_position > 0 && !engine_->prefix_reserve_window(slot, prefill_position)) {
+    const int victim = evict_memory_entry();
+    if (victim < 0) break;
+    free_arena_slot(victim);
+    emit_prefix(id, "evict", 0, victim);
+  }
   return slot;
 }
 

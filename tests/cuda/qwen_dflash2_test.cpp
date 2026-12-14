@@ -17,6 +17,7 @@
 #include "engine/eager_engine.hpp"
 #include "engine/graph_engine.hpp"
 #include "models/qwen/forward.hpp"
+#include "models/qwen/gr_reference.hpp"
 #include "qwen_dflash2_fixture.hpp"
 #include "qwen_fixture.hpp"
 
@@ -168,6 +169,86 @@ DGPP_TEST(qwen_dflash2_draft_shape_determinism_and_invariance) {
   plain.session_close(0);
 }
 
+// Test the drafter's actual inputs, which a perfectly correct target
+// transcript cannot check. Choose taps whose following layers have no
+// PLE so the CPU mix can start from the captured residual directly.
+DGPP_TEST(qwen4_dflash2_attention_taps_and_projection) {
+  const std::string dir = "qwen4_df_target", draft = "qwen4_df_draft";
+  auto cfg = qwenfx::tiny_qwen4_moe_config();
+  constexpr int T = 7;
+  constexpr std::array<int, 2> layers = {1, 2};
+  qwenfx::write_fixture_for(cfg, dir);
+  qwenfx::write_dflash2_fixture(draft, 8, 2, layers);
+  const auto tokens = tokens_of(T, 21);
+  const auto plain = make_model(cfg, dir, "").forward(tokens, true);
+  cfg.dflash_attention_mix = true;
+  auto model = make_model(cfg, dir, draft);
+  const int H = cfg.hidden_size, C = cfg.hc_count;
+  std::vector<std::vector<uint16_t>> seen;
+  model.set_dflash2_observer([&](int layer, const char* name, const uint16_t* ptr, int rows, int width,
+                                 cudaStream_t stream) {
+    if (std::string(name) != "tap") return;
+    require(layer == layers.at(seen.size()) && rows == T && width == H, "checkpoint tap order and shape");
+    seen.emplace_back(T * H);
+    DGPP_CUDA_OK(cudaMemcpyAsync(seen.back().data(), ptr, T * H * 2, cudaMemcpyDeviceToHost, stream));
+    DGPP_CUDA_OK(cudaStreamSynchronize(stream));
+  });
+  const auto out = model.forward(tokens, true);
+  require(plain.logits == out.logits && plain.layer_states == out.layer_states, "target stays bitwise identical");
+  require(seen.size() == layers.size(), "each tap captured once");
+  const auto tensors = dgpp::qwen_expected_text_tensors(cfg);
+  for (size_t t = 0; t < layers.size(); ++t) {
+    const int layer = layers[t];
+    const auto prefix = dgpp::qwen_layer_prefix(cfg, layer + 1) + "attn_hyper_connection.";
+    const auto weight = [&](const std::string& suffix) {
+      for (const auto& tensor : tensors) {
+        if (tensor.name != prefix + suffix) continue;
+        const auto bytes = qwenfx::tensor_bytes(cfg, tensor);
+        std::vector<uint16_t> values(bytes.size() / 2);
+        std::memcpy(values.data(), bytes.data(), bytes.size());
+        return values;
+      }
+      throw std::runtime_error("missing test weight " + prefix + suffix);
+    };
+    std::vector<uint16_t> rn(T * H * C), ref(T * H);
+    dgpp::qwen_ref::gr_mix(plain.layer_states[layer].data(), weight("hc_norm.weight").data(),
+                            weight("input_mix_weight_down.weight").data(), weight("input_mix_weight_up.weight").data(),
+                            rn.data(), ref.data(), T, C, H, cfg.hc_lowrank, cfg.rms_norm_eps);
+    double error = 0, signal = 0;
+    for (int i = 0; i < T * H; ++i) {
+      const double expected = dgpp::bf16_bits_to_float(ref[i]);
+      const double delta = dgpp::bf16_bits_to_float(seen[t][i]) - expected;
+      error += delta * delta;
+      signal += expected * expected;
+    }
+    require(error < 1e-4 * signal, "next attention mix matches CPU reference within 1% relative L2");
+  }
+  // Rebuild the original row-major fc from the fixture's RNG, independently
+  // of the draft loader's transpose into contiguous tap matrices.
+  glmrng::Rng rng(glmrng::seed_for("fc.weight"));
+  std::vector<float> expected(T * H), got(T * H);
+  for (int o = 0; o < H; ++o)
+    for (const auto& tap : seen)
+      for (int j = 0; j < H; ++j) {
+        const float w = dgpp::bf16_bits_to_float(dgpp::float_to_bf16_bits(0.02f * static_cast<float>(rng.unit() - 1.0)));
+        for (int row = 0; row < T; ++row)
+          expected[row * H + o] += w * dgpp::bf16_bits_to_float(tap[row * H + j]);
+      }
+  DGPP_CUDA_OK(cudaMemcpy(got.data(), model.dflash2_diagnostics().acc(), got.size() * sizeof(float),
+                          cudaMemcpyDeviceToHost));
+  for (size_t i = 0; i < got.size(); ++i)
+    require(std::abs(got[i] - expected[i]) < 1e-5f, "tap projection matches the concatenated CPU product");
+  qwenfx::write_dflash2_fixture(draft, 8, 2, {1, cfg.num_hidden_layers - 1});
+  bool refused = false;
+  try {
+    (void)QwenModel::plan_memory(cfg, kMaxTokens, kCache, 0, 1, QwenResidency::Resident, kSlots, false,
+                                 0, false, dgpp::LatentFormat::kBf16, draft);
+  } catch (const std::invalid_argument&) {
+    refused = true;
+  }
+  require(refused, "a final-layer tap has no following attention mix");
+}
+
 DGPP_TEST(qwen_dflash2_plan_names_the_drafter_and_refuses_mtp) {
   const std::string dir = "qwen_dflash2_target_fixture", draft = "qwen_dflash2_draft_fixture";
   const QwenTextConfig cfg = tiny_target();
@@ -215,9 +296,8 @@ std::vector<std::unique_ptr<dgpp::net::CollectiveBus>> graph_world(uint16_t port
   return out;
 }
 
-DGPP_TEST(qwen_dflash2_graph_transcript_matches_eager) {
+void check_graph_drafts(const QwenTextConfig& cfg) {
   const std::string dir = "qwen_dflash2_target_fixture", draft = "qwen_dflash2_draft_fixture";
-  const QwenTextConfig cfg = tiny_target();
   qwenfx::write_fixture_for(cfg, dir);
   qwenfx::write_dflash2_fixture(draft);
   QwenModel::set_dflash_options(false, true, kDrafts);
@@ -287,6 +367,14 @@ DGPP_TEST(qwen_dflash2_graph_transcript_matches_eager) {
                              " vs " + std::to_string(w.size()) + ")");
   }
   QwenModel::set_dflash_options(false, true, 0);
+}
+
+DGPP_TEST(qwen_dflash2_graph_transcript_matches_eager) { check_graph_drafts(tiny_target()); }
+
+DGPP_TEST(qwen4_dflash2_mixed_graph_matches_eager) {
+  auto cfg = qwenfx::tiny_qwen4_moe_config();
+  cfg.dflash_attention_mix = true;
+  check_graph_drafts(cfg);
 }
 
 int main() { return dgpp::test::run_all(); }

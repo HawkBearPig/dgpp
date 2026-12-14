@@ -166,6 +166,9 @@ class DFlash2Drafter {
   // The target layer's fc slice (the family's tap site reads the layer's
   // output through it into tap_gemm_out and folds into acc), -1 = no tap.
   int tap(int layer) const;
+  // BF16 features through one slice of a dense fc. The host selects the
+  // tap site and GEMM row mode. The observer sees the unprojected features.
+  void project_tap(int tap, const uint16_t* features, int rows, bool capture);
   float* acc() const { return df_acc_; }
   float* tap_gemm_out() const { return df_t32_; }
   // Inkling 2: the family copies each tapped state's rows of a run here,

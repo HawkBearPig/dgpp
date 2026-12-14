@@ -5,6 +5,7 @@
 // tensor set load_dflash2_weights preflights (models/dflash2/dflash2.cpp).
 // Sized to the qwenfx tiny target: hidden 256, vocab 512, four target
 // layers, one full-attention layer (the taps land at mix sites 1 and 3).
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -15,7 +16,7 @@
 
 namespace qwenfx {
 inline void write_dflash2_fixture(const std::string& dir, int block_rows = 8,
-                                  int layers = 2) {
+                                  int layers = 2, std::array<int, 2> taps = {0, 2}) {
   fs::create_directories(dir);
   std::ofstream cfg(fs::path(dir) / "config.json");
   cfg << R"({"architectures":["DFlash2DraftModel"],"model_type":"qwen3",
@@ -24,7 +25,8 @@ inline void write_dflash2_fixture(const std::string& dir, int block_rows = 8,
     "intermediate_size":256,"rms_norm_eps":1e-06,
     "rope_parameters":{"rope_type":"default","rope_theta":10000000},
     "use_sliding_window":true,"sliding_window":128,"max_position_embeddings":4096,
-    "dflash_config":{"mask_token_id":511,"target_layer_ids":[0,2],"block_size":)"
+    "dflash_config":{"mask_token_id":511,"target_layer_ids":[)" << taps[0] << ',' << taps[1]
+      << R"(],"block_size":)"
       << block_rows
       << R"(,"conv_kernel_size":2,"conv_group_size":16,"selector_rank":8,
              "selector_top_k":16}})";

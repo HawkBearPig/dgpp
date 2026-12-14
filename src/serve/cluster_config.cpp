@@ -287,6 +287,10 @@ ClusterConfig parse_cluster_config(const std::string& json, const std::string& w
           e.activations = text(x, ek, what);
           if (e.activations != "bf16" && e.activations != "native")
             fail(what, "'" + ek + "' must be \"bf16\" or \"native\"");
+        } else if (p.key == "windowed_kv") {
+          e.windowed_kv = boolean(x, ek, what);
+        } else if (p.key == "window_prefix_histories") {
+          e.window_prefix_histories = static_cast<int>(integer(x, ek, what, 0, 4096));
         } else if (p.key == "loop_guidance") {
           e.loop_guidance = boolean(x, ek, what);
         } else if (p.key == "loop_guidance_strength") {
@@ -435,6 +439,7 @@ ClusterConfig parse_cluster_config(const std::string& json, const std::string& w
           if (e.dflash_weights != "checkpoint" && e.dflash_weights != "fp8")
             fail(what, "'" + ek + "' must be checkpoint or fp8");
         }
+        else if (p.key == "dflash_attention_mix") e.dflash_attention_mix = boolean(x, ek, what);
         else if (p.key == "dflash_verify_graph") e.dflash_verify_graph = boolean(x, ek, what);
         else if (p.key == "prefill_group") e.prefill_group = boolean(x, ek, what);
         else if (p.key == "l2_prefetch") e.l2_prefetch = boolean(x, ek, what);

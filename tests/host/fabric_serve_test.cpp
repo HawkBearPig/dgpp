@@ -379,6 +379,9 @@ void test_settings_handshake() {
   sent.decode_window = "scalar";
   sent.collective_transport = "send";
   sent.ergo_token_owned_decode = true;
+  sent.windowed_kv = true;
+  sent.window_prefix_histories = 27;
+  sent.dflash_attention_mix = true;
   sent.lookup_draft = true;
   sent.lookup_nmin = 3;
   sent.lookup_nstrong = 5;
@@ -431,6 +434,20 @@ void test_settings_handshake() {
     require(got.lookup_draft && got.lookup_nmin == 3 && got.lookup_nstrong == 5 && got.lookup_agree == 1,
             "the lookup thresholds travel with the settings");
     require(got.lookup_tail == 2, "the lookup tail travels with the settings");
+    require(got.windowed_kv && got.window_prefix_histories == 27 && got.dflash_attention_mix,
+            "the window and tap options travel to peers");
+    auto baseline = got;
+    baseline.window_prefix_histories = 0;
+    require(canonical_world_config(got, 0) != canonical_world_config(baseline, 0),
+            "the window target belongs to the world settings");
+    baseline.windowed_kv = baseline.dflash_attention_mix = false;
+    for (bool window : {false, true}) {
+      auto changed = baseline;
+      changed.windowed_kv = window;
+      changed.dflash_attention_mix = !window;
+      require(canonical_world_config(changed, 0) != canonical_world_config(baseline, 0),
+              "the cache identity must include each option independently");
+    }
   }
   {
     // A peer of another version refuses: a mixed-version world cannot form.
@@ -2596,6 +2613,42 @@ DGPP_TEST(journal_video_segments_preserve_frames_spans_and_pixels) {
       threw = true;
     }
     require(threw, "malformed video span admitted from journal");
+  }
+}
+
+DGPP_TEST(journal_window_planning_uses_the_tightest_rank_before_readiness) {
+  using namespace dgpp::serve;
+  JournalWriter head(0);
+  JournalReader a("127.0.0.1", head.port(), 5000, 1);
+  JournalReader b("127.0.0.1", head.port(), 5000, 2);
+  head.accept_peers(3, 5000);
+  for (size_t local : {0, 12, 24, 4096}) {
+    size_t x = 0, y = 0;
+    std::jthread first([&] { x = agree_window_histories(nullptr, &a, 35, 5000); });
+    std::jthread second([&] { y = agree_window_histories(nullptr, &b, 17, 5000); });
+    const size_t result = agree_window_histories(&head, nullptr, local, 5000);
+    first.join();
+    second.join();
+    require(result == std::min<size_t>(local, 17) && x == result && y == result, "rank-dependent page budget");
+  }
+  a.send_ready();
+  b.send_ready();
+  require(head.wait_peers_ready(5000, [] { return false; }), "capacity exchange consumed readiness");
+  require(agree_window_histories(nullptr, nullptr, 22, 5000) == 22, "local memory plan changed capacity");
+}
+
+DGPP_TEST(journal_window_planning_refuses_excess_capacity) {
+  using namespace dgpp::serve;
+  JournalWriter head(0);
+  JournalReader peer("127.0.0.1", head.port(), 5000, 1);
+  head.accept_peers(2, 5000);
+  for (const char* bad : {"wph=0021", "wph=20xx", "wph=-001", "bad=0000"}) {
+    head.broadcast_payload(bad, 5000);
+    bool threw = false;
+    try { agree_window_histories(nullptr, &peer, 20, 5000); }
+    catch (const std::runtime_error&) { threw = true; }
+    require(threw, "invalid head capacity accepted");
+    head.gather_peer_payloads(8, 5000);
   }
 }
 

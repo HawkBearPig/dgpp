@@ -42,6 +42,9 @@ struct QwenTextConfig {
   int num_hidden_layers = 48;
   float rms_norm_eps = 1e-6f;
   bool tie_word_embeddings = false;
+  // Deployment choice for an external DFlash2 checkpoint. Some drafters
+  // train on the following attention site's learned mix of the HC streams.
+  bool dflash_attention_mix = false;
   std::string hidden_act = "silu";
   int max_position_embeddings = 262144;
   std::vector<QwenLayerKind> layers;  // size == num_hidden_layers

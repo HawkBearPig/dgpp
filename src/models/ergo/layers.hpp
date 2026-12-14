@@ -32,7 +32,7 @@
 #include "kernels/l2_prefetch.hpp"
 #include "models/ergo/config.hpp"
 #include "models/ergo/loader.hpp"
-#include "models/ergo/window_cache.hpp"
+#include "models/window_cache.hpp"
 
 namespace dgpp {
 
@@ -94,7 +94,7 @@ class ErgoAttentionLayer {
   static int walk_rows(int max_tokens) { return max_tokens < walk_rows_setting_ ? max_tokens : walk_rows_setting_; }
   static void set_walk_rows(int rows);  // a test's part; set before a model is built
   void enqueue(const ErgoAttnResident& w, const uint16_t* x, int tokens, const ErgoAttnRows& rows,
-               const ErgoKvView& cache, const float* rope, uint16_t* out, cudaStream_t stream,
+               const KvCache& cache, const float* rope, uint16_t* out, cudaStream_t stream,
                ErgoAttnWindows* windows = nullptr);
   // The walk's prefetcher (null: none), for the windows.
   void set_prefetcher(WeightPrefetcher* prefetch) { prefetch_ = prefetch; }

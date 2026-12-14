@@ -214,6 +214,8 @@ class QwenModel : public SessionModel<QwenModel> {
   // selector walk. The family hosts one DFlash2Drafter (df_) over its own
   // pool planes, exact-head dispatch and gemm row envelope.
   bool dflash2_enabled() const { return dflash2_; }
+  void set_dflash2_observer(DFlash2Drafter::Observer observer) { df_.set_observer(std::move(observer)); }
+  const DFlash2Drafter& dflash2_diagnostics() const { return df_; }
   // The verifiable drafts a step proposes (the block; the engine caps the
   // verify at dflash_depth()).
   int dflash2_drafts() const { return dflash2_ ? df_.drafts() : 0; }
@@ -539,11 +541,8 @@ class QwenModel : public SessionModel<QwenModel> {
   // The DFlash2 drafter (dflash2_dir): the shared component
   // (models/dflash2/drafter.hpp) over this pool (the draft planes ride the
   // shared block table via pool_.draft_view) and the exact-head dispatch.
-  // The taps match the vLLM reference contract: df_.tap(layer) names the fc
-  // slice to accumulate on the tap layer's whole output — its multi-stream
-  // residual with the MLP combine materialized, collapsed to the mean over
-  // the hc streams (df_mean_) — captured at the end of that layer's run
-  // (run_rows).
+  // A tap t reads either the residual mean after t or the mixed
+  // attention input at t + 1. Both index the same fc slice.
   bool dflash2_ = false;
   DFlash2Drafter df_;
   uint16_t* df_mean_ = nullptr;        // [M, H] one tap's mean over the hc streams (the tap site's staging)

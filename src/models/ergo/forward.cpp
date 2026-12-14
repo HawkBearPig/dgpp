@@ -107,9 +107,9 @@ void check_shape(const ErgoConfig& cfg, int max_tokens, int max_requests, bool m
 
 }  // namespace
 
-ErgoWindowShape ErgoModel::window_shape(const ErgoConfig& cfg, int local_kv_heads, int max_requests, int64_t context,
+KvWindowShape ErgoModel::window_shape(const ErgoConfig& cfg, int local_kv_heads, int max_requests, int64_t context,
                                         int max_tokens) {
-  ErgoWindowShape s;
+  KvWindowShape s;
   s.layers = cfg.num_sliding_layers();
   s.kv_heads = local_kv_heads;
   s.head_dim = cfg.head_dim;
@@ -202,9 +202,9 @@ ErgoModel::ErgoModel(const ErgoConfig& cfg, const std::string& checkpoint_dir, i
   draft_planes_ = draft ? draft->num_hidden_layers : 0;
   pool_.init(pool_shape(cfg_, geo.local_kv_heads, max_requests_, max_cache_tokens_, draft.get(), tp_world_, kv_format));
   if (!ep_only_ && cfg_.num_sliding_layers() > 0) {
-    const ErgoWindowShape ws = window_shape(cfg_, geo.local_kv_heads, max_requests_, max_context_, max_tokens_);
+    const KvWindowShape ws = window_shape(cfg_, geo.local_kv_heads, max_requests_, max_context_, max_tokens_);
     window_.init(ws);
-    snapshot_bytes_ = ErgoWindowCache::snapshot_bytes(ws);
+    snapshot_bytes_ = KvWindowCache::snapshot_bytes(ws);
   }
   log_memory_ledger(std::format("ergo rank {} with its key/value pool and windows", rank_));
   const size_t M = static_cast<size_t>(max_tokens_);
@@ -425,7 +425,7 @@ ErgoModel::ExchangeWire ErgoModel::exchange_wire(size_t M, size_t W, size_t H, s
 size_t ErgoModel::session_snapshot_bytes(const ErgoConfig& cfg, int tp_world, bool) {
   if (cfg.num_sliding_layers() == 0) return kSnapshotStamp;
   const int tw = ergo_tp_world(cfg, std::max(tp_world, 1), expert_parallel());
-  return ErgoWindowCache::snapshot_bytes(window_shape(
+  return KvWindowCache::snapshot_bytes(window_shape(
       cfg, (cfg.num_key_value_heads + tw - 1) / tw, 1,
       kBlockTokens, 1));
 }
@@ -479,7 +479,7 @@ ErgoModel::MemoryPlan ErgoModel::plan_memory(const ErgoConfig& cfg, int max_toke
                                           geo.tp_world, kv_format)));
   if (!geo.ep_only && cfg.num_sliding_layers() > 0)
     plan.add("window caches (K/V bf16, the sliding layers)",
-             ErgoWindowCache::cache_bytes(
+             KvWindowCache::cache_bytes(
                  window_shape(cfg, geo.local_kv_heads, max_requests, plan.context_tokens, max_tokens)));
   {
     size_t core_dev = 0, core_pin = 0;
@@ -567,19 +567,9 @@ void ErgoModel::read_state_snapshot(int req, const uint8_t* src) {
   window_.read_snapshot(req, src, stream_);
 }
 
-ErgoKvView ErgoModel::cache_view(int layer) const {
+KvCache ErgoModel::cache_view(int layer) const {
   if (cfg_.is_sliding_layer(layer)) return window_.view(cfg_.sliding_ordinal(layer));
-  const KvCache c = pool_.view(cfg_.full_ordinal(layer));
-  ErgoKvView v;
-  v.k_cache = c.k_cache;
-  v.v_cache = c.v_cache;
-  v.k_scale = c.k_scale;
-  v.v_scale = c.v_scale;
-  v.block_tables = c.block_tables;
-  v.block_tokens = c.block_tokens;
-  v.blocks_per_request = c.blocks_per_request;
-  v.kv_heads = c.kv_heads;
-  return v;
+  return pool_.view(cfg_.full_ordinal(layer));
 }
 
 // A resident stack's table is written once per layer and read by every
@@ -1024,7 +1014,7 @@ void ErgoModel::enqueue_layer(const ErgoLayerResident& r, int T, const WalkRows&
     if (rows.decode) prefetch_ffn_side(r);
   } else {
     ergo_norm_bf16(resid_, r.attention_norm, x_, T, H, eps, stream_);
-    const ErgoKvView cache = cache_view(r.layer);
+    const KvCache cache = cache_view(r.layer);
     // A decode walk's windows inside the layer (issued once, by the first
     // group of rows that reaches each point).
     ErgoAttnWindows windows;

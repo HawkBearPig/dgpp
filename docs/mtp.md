@@ -62,6 +62,46 @@ before increasing capacity, and measure tokens per step as well as step
 latency. [Operations](operations.md) describes the depth tradeoff, and
 [benchmarks](benchmarks.md) records the results for each model.
 
+## DFlash2 feature checks
+
+Qwen targets with hyper-connections can expose two different features
+for a draft tap at zero-based layer `t`. The default is the mean over the
+completed layer's residual streams. With `engine.dflash_attention_mix`
+the drafter reads the normalized, gated input that the following
+attention layer already computes. This requires `t + 1` to exist for
+every tap. Select the feature the draft checkpoint was trained on.
+For the IncoAI Qwen4 draft the tap IDs are 19, 23, 27, 31 and 35, so the
+mixed inputs come from layers 20, 24, 28, 32 and 36.
+
+A target can reject every proposed token and still produce a correct
+transcript. The `qwen_dflash2_test` fixture therefore compares the eager
+tap rows with the CPU hyper-connection reference and the projection with
+the checkpoint's concatenated matrix. It also checks the proposals from
+a graph replay against an eager draft at the same position. To inspect a
+different checkpoint, register an eager `set_dflash2_observer` and collect
+the `tap` rows by target layer ID before their projection. Compare the
+draft's logits and selected IDs at fixed prompt and anchor tokens before
+evaluating acceptance or changing a deployment.
+
+For a matched check, hold the verification width and prefill chunk sizes
+fixed and give the other requests enough generation budget to stay active
+until the observed request finishes. An improved draft can finish a peer
+sooner and change the batch size of later target computations. Compare
+the top log probabilities up to the first different token. After that
+point the two models are predicting from different histories.
+
+## Context lookup
+
+The lookup history contains the prompt, the first pick and each subsequent
+winner exactly once. Beyond 256 tokens an index links positions that share
+a final-token bucket. Candidate comparisons use the actual token IDs.
+The longest suffix wins, with the most recent occurrence breaking ties.
+A block drafter considers only continuations wholly outside its reach.
+The eager MTP path and the graph's unscheduled MTP opening can skip the
+tentative chain for a strong match covering every draft row. The mandatory
+MTP state update still runs. Recorded decode graphs keep their neural
+proposal work, and sampled MTP keeps its original proposal distribution.
+
 ## The draft head's screen (every family)
 
 An MTP draft step ends in the vocabulary head, and on Qwen3.8-Flash-Next
