@@ -16,7 +16,8 @@ SITE_KEYS = (
     "DGPP_HTTP_PORT", "DGPP_FABRIC_PORT", "DGPP_JOURNAL_PORT",
     "DGPP_LOG_DIR", "DGPP_STAGE_DIR", "DGPP_RELEASE_DIR",
     "DGPP_HTTP_BIND", "DGPP_ROCE_DEVICES", "DGPP_ROCE_GID_INDICES",
-    "HF_HOME", "HF_HUB_CACHE", "DGPP_RESIDENT_CACHE_DIR", "DGPP_RESIDENT_CACHE_VERIFY", "DGPP_NODE_OVERRIDES",
+    "HF_HOME", "HF_HUB_CACHE", "DGPP_HF_CACHE_MODE",
+    "DGPP_RESIDENT_CACHE_DIR", "DGPP_RESIDENT_CACHE_VERIFY", "DGPP_NODE_OVERRIDES",
     "DGPP_BUILD_DIR", "DGPP_DATA_DIR",
     "DGPP_LOG_LEVEL", "DGPP_MLOCK", "DGPP_NO_SWAP",
     # The engine's L2 weight-prefetch knobs (src/kernels/l2_prefetch.hpp); site
@@ -41,6 +42,15 @@ DEFAULTS = {
     "DGPP_STAGE_DIR": "/tmp/bus4", "DGPP_RELEASE_DIR": "~/dgpp/releases",
     "DGPP_HTTP_BIND": "0.0.0.0",
 }
+HF_CACHE_MODES = ("separate", "shared")
+
+
+def hf_cache_mode(values):
+    """Only the coordinator needs to know how the Hub cache is distributed."""
+    mode = values.get("DGPP_HF_CACHE_MODE", "separate")
+    if mode not in HF_CACHE_MODES:
+        raise ValueError("DGPP_HF_CACHE_MODE must be separate or shared")
+    return mode
 
 
 def config_argument(value):

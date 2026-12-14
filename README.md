@@ -200,9 +200,10 @@ Each node is a DGX Spark on DGX OS or another Ubuntu 24.04 aarch64
 install, with the NVIDIA driver, rdma-core and Python 3.10 or newer.
 Rank 0 also builds, which needs CUDA 13, CMake 3.25 or newer and a C++20
 compiler. Multi-node deployments need RoCE between the Sparks and
-passwordless SSH from rank 0 to every peer. Each node holds the full
-checkpoint in its Hugging Face cache on local NVMe, from tens of
-gigabytes for the 27B models to several hundred for the largest. To
+passwordless SSH from rank 0 to every peer. Each node needs access to the
+full checkpoint, from tens of gigabytes for the 27B models to several
+hundred for the largest. Use a separate Hugging Face cache per node or
+share one over NFS. Keep per-rank resident images on local NVMe. To
 build on an x86 workstation instead, use the Docker
 [cross-build](docs/cross-compiling.md).
 
@@ -233,8 +234,9 @@ cd dgpp
 The wizard offers the templates by node count, saves the site settings,
 checks SSH and dependencies on every node, walks through RoCE lane
 selection, builds the release server, downloads the checkpoint once on
-rank 0 and syncs the peers, then runs the serving preflight. Reruns
-reuse the build and complete caches. Add `--start` to boot the world
+rank 0 and syncs the peers, then runs the serving preflight. For a shared
+Hub cache, pass `--cache-mode shared` to verify each peer's view in place.
+Reruns reuse the build and complete caches. Add `--start` to boot the world
 once every check passes, and wait for `READY` before sending requests.
 
 The API listens on `0.0.0.0:18080` by default and has no authentication

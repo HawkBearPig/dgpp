@@ -74,6 +74,16 @@ class BootstrapTest(unittest.TestCase):
             self.assertFalse(self.site.exists())
             self.assertFalse(self.config.exists())
 
+    def test_shared_cache_mode_persists_without_adding_server_keys(self):
+        args = [*self.args, "--configure-only"]
+        setup.main([*args, "--cache-mode", "shared", "--cache-dir", "/mnt/models/hub"])
+        setup.main(args)
+        values = site_env.settings()
+        self.assertEqual(site_env.hf_cache_mode(values), "shared")
+        env = site_env.resolve_config(self.config, values)["node_env"][0]
+        self.assertEqual(env["HF_HUB_CACHE"], "/mnt/models/hub")
+        self.assertNotIn("DGPP_HF_CACHE_MODE", env)
+
     def test_exported_conflict_is_reported_before_writes(self):
         with patch.dict(os.environ, {"DGPP_NODES": "head"}):
             with self.assertRaisesRegex(ValueError, "unset"):
@@ -375,6 +385,11 @@ class BootstrapTest(unittest.TestCase):
         check = cache_check()
         self.assertEqual(check["status"], "fail")
         self.assertIn("not writable", check["detail"])
+        spec.update(shared_cache=True, nodes=["127.0.0.1", "127.0.0.2"],
+                    ports={"http": 0, "fabric": 0, "journal": 0})
+        self.assertEqual(cache_check()["status"], "fail")
+        spec["rank"] = 1
+        self.assertEqual(cache_check()["status"], "ok")
 
     def test_dependency_checks_detect_old_cmake_and_cuda_and_missing_headers(self):
         def probe(command, **kwargs):

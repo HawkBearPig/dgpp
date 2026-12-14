@@ -638,10 +638,12 @@ needed for rollback.
 
 ## What a node needs
 
-- The checkpoint in the Hugging Face cache (`--model ORG/NAME` resolves it
-  per node) and the resident image cache (~82 GiB per rank, built on the
-  first boot; the two sections below have the memory and cache details
-  and knobs).
+- Access to the checkpoint in the Hugging Face cache (`--model ORG/NAME`
+  resolves it per node). For NFS, point `HF_HUB_CACHE` at the mounted Hub
+  directory and set `DGPP_HF_CACHE_MODE=shared` in `.env` before downloading.
+  Rank 0 downloads once and checks the active revision on each peer over SSH.
+  Keep `DGPP_RESIDENT_CACHE_DIR` on local storage for each rank's resident
+  image (about 82 GiB per rank for GLM, built on first boot).
 - Serving runs as a normal user and does not need locked clocks. Each rank
   needs a sufficient memlock limit for RDMA registration; increasing the
   launching session or service's hard limit may require administrator setup.

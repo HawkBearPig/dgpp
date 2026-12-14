@@ -48,10 +48,12 @@ Missing packages and failed checks include recovery instructions.
 
 After prerequisites pass, setup builds the release server with four parallel
 jobs, creates/reuses `.venv` and installs the downloader requirements if needed,
-downloads the checkpoint on rank 0, syncs peers sequentially, and runs the full
-serving preflight. `--jobs N` adjusts build parallelism. If a complete checkpoint
-already exists on the head, the default `--model-action auto` reuses and syncs
-it without contacting Hugging Face. For gated models, authenticate on the head
+downloads the checkpoint on rank 0 and runs the full serving preflight after
+preparing the peers. Setup copies weights to separate caches by default.
+Pass `--cache-mode shared` to verify a shared Hub cache on each peer in place.
+`--jobs N` adjusts build parallelism. If a complete checkpoint already exists
+on the head, the default `--model-action auto` reuses it without contacting
+Hugging Face. For gated models, authenticate on the head
 with `.venv/bin/hf auth login` or an exported `HF_TOKEN`, then rerun. Site-file
 credentials are preserved but are never loaded or copied to peers by setup.
 
@@ -359,64 +361,82 @@ that host compiler. Use a new build directory when changing compilers;
 an existing CMake cache retains its compiler selection. The test targets
 and commands in [testing](testing.md) also apply to this build directory.
 
-## 6. Download once and sync to peers
+## 6. Prepare the checkpoint on all nodes
 
 Before downloading, check storage on **every node**, for example
 `df -h "$HOME/.cache"` and `ssh USER@PEER_ADDRESS 'df -h "$HOME/.cache"'`.
 If that directory does not exist, check its existing parent; if you selected
 different cache paths in `.env`, check those disks instead.
 The default GLM-5.3-Flash checkpoint has about **181.7 GiB of weights**.
-Budget roughly **250 GiB per node** for this checkpoint, one four-rank resident
-image and transfer headroom. This is a planning estimate, not an enforced quota;
-other models, revisions and resident-cache variants need their own budget.
+With separate caches, budget roughly **250 GiB per node** for this checkpoint,
+one four-rank resident image and transfer headroom. A shared cache needs space
+for the checkpoint once, plus local storage on each node for its resident image.
+Other models, revisions and resident-cache variants need their own budget.
 `doctor` reports free space and writability, but does not calculate the combined
 future download/resident-cache footprint. Existing model files still occupy disk.
 
-1. On rank 0, prepare the downloader:
+Only rank 0 downloads from Hugging Face. The default cache on each node is
+`~/.cache/huggingface/hub`. For a shared filesystem such as NFS, mount it on
+every node and point `HF_HUB_CACHE` at the same Hub directory. Keep credentials
+in the local Hugging Face home and resident images on each node's local disk.
+For example, a site with the share mounted at `/mnt/models` can put these
+settings in `.env`.
 
-   ```bash
-   python3 -m venv .venv
-   . .venv/bin/activate
-   python -m pip install -r requirements-download.txt
-   ```
+```dotenv
+HF_HUB_CACHE="/mnt/models/huggingface/hub"
+DGPP_HF_CACHE_MODE="shared"
+DGPP_RESIDENT_CACHE_DIR="~/.cache/dgpp/resident"
+```
 
-2. If the model requires authentication, run `hf auth login` on rank 0.
-   Public checkpoints do not require a login.
-3. Run **one** command on rank 0:
+Choose `--cache-mode shared` for one invocation or save it with
+`scripts/setup.sh --cache-mode shared` during setup. In shared mode, peers
+verify the active revision, metadata and shard lengths over SSH. A missing
+or mismatched snapshot stops the command. Check the mount and cache paths
+on that node. Different mount paths work with per-node cache overrides.
 
-   ```bash
-   python scripts/download_model.py --config "$CONFIG"
-   ```
+The default `--cache-mode separate` is for independent caches. The downloader
+transfers the selected snapshot and its referenced blobs over rsync/SSH,
+checks matching files by checksum and preserves unrelated revisions.
+Rerun the command to resume a transfer. Each separate cache needs space
+for a full checkpoint and temporary files.
 
-The script downloads the complete checkpoint to rank 0, then syncs its selected
-snapshot and referenced blobs to each peer sequentially over rsync/SSH. Peers
-do not download from Hugging Face. Matching files are checksum-checked and
-reused; interrupted transfers can be resumed by rerunning the command.
-Other models, other cached revisions, `.env`, and HF login tokens are not copied.
-
-The default on each node is the standard `~/.cache/huggingface/hub` directory.
-Leave the cache settings unset to use it. `HF_HUB_CACHE`, `HF_HOME`, and
-per-node cache overrides are supported if you need another disk. Each node
-needs space for the **full checkpoint**, its resident image cache, and temporary
-transfer files—not just its tensor-parallel share of the download.
-
-If the checkpoint is already downloaded on rank 0, skip the Hub entirely:
+If setup has already prepared `.venv`, reuse it. Otherwise, install the
+downloader on rank 0 once.
 
 ```bash
-python scripts/download_model.py --config "$CONFIG" --sync-only
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements-download.txt
+```
+
+For gated models, run `.venv/bin/hf auth login` on rank 0 first. Run the
+downloader from the repository root. Calling the virtual environment's
+Python directly works in a fresh shell without activation.
+
+```bash
+.venv/bin/python scripts/download_model.py --config "$CONFIG"
+```
+
+To download a model without a deployment, use `--model ORG/NAME` in place
+of `--config "$CONFIG"`. This uses the configured Hub directory and skips SSH.
+
+If the checkpoint is already on rank 0, `--sync-only` skips the Hub.
+It checks the peers in shared mode and copies to peers in separate mode.
+
+```bash
+python3 scripts/download_model.py --config "$CONFIG" --sync-only
 ```
 
 Check the active snapshot on every node without modifying files:
 
 ```bash
-python scripts/download_model.py --config "$CONFIG" --verify-only
+python3 scripts/download_model.py --config "$CONFIG" --verify-only
 ```
 
 Use `--local-only` to verify or download on rank 0 without contacting peers.
 For a pinned revision, use `--revision COMMIT --activate` with the download
-command. Sync selects the same revision on peers after verification. Stop
-deployments using the checkpoint before changing it. Structural verification
-checks metadata and shard lengths; rsync checks file contents during sync.
+command. Stop deployments using the checkpoint before changing it. Structural
+verification checks metadata and shard lengths. Transfers between separate
+caches also check file contents with rsync.
 
 ### Offline preparation
 
@@ -451,8 +471,8 @@ those dependencies.
    ```
 
 4. Follow the configuration and build steps above. If the full checkpoint is
-   already cached on the head, `python scripts/download_model.py --config "$CONFIG" --sync-only`
-   distributes it without Hub access. `--sync-only` and `--verify-only` use the
+   already cached on the head, `python3 scripts/download_model.py --config "$CONFIG" --sync-only`
+   prepares the peers without Hub access. `--sync-only` and `--verify-only` use the
    standard library and do not require the downloader's Python packages.
    For an empty cache, download on a connected machine first, then transfer the
    selected `models--ORG--NAME` cache directory to the head, preserving its

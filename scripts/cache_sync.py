@@ -14,10 +14,11 @@ import cluster_doctor
 SSH_OPTIONS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
 
 
-def activate(snapshot):
+def activate(snapshot, *, shards_only=False):
     """Atomically update refs/main only after validating the checkpoint."""
     snapshot = Path(snapshot)
-    cluster_doctor.checkpoint_size(snapshot)
+    validate = cluster_doctor.shard_bytes if shards_only else cluster_doctor.checkpoint_size
+    validate(snapshot)
     reference = snapshot.parent.parent / "refs/main"
     reference.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(mode="w", dir=reference.parent, delete=False) as output:
@@ -63,13 +64,14 @@ def ssh(target, command, **kwargs):
     return result.stdout.strip()
 
 
-def peer_cache(target, model, env, *, verify=False, revision=None):
-    spec = {"env": env, "model": model, "verify": verify, "revision": revision}
+def peer_cache(target, model, env, *, verify=False, revision=None, shards_only=False):
+    spec = {"env": env, "model": model, "verify": verify, "revision": revision,
+            "shards_only": shards_only}
     command = "python3 - cache --spec " + shlex.quote(json.dumps(spec))
     return json.loads(ssh(target, command, input=Path(cluster_doctor.__file__).read_text()))
 
 
-def sync_snapshot(snapshot, target, env):
+def sync_snapshot(snapshot, target, env, *, shards_only=False):
     snapshot = Path(snapshot).resolve()
     model = snapshot.parent.parent.name.removeprefix("models--").replace("--", "/", 1)
     manifest = snapshot_files(snapshot)
@@ -96,7 +98,8 @@ def sync_snapshot(snapshot, target, env):
                         str(snapshot.parent.parent) + "/", f"{target}:{destination}/"],
                        input=manifest, text=True, check=True)
         remote_snapshot = str(Path(destination) / "snapshots" / snapshot.name)
-        ssh(target, f"python3 -B {temporary}/cache_sync.py --activate " + shlex.quote(remote_snapshot))
+        ssh(target, f"python3 -B {temporary}/cache_sync.py --activate " + shlex.quote(remote_snapshot)
+            + (" --shards-only" if shards_only else ""))
         print(f"Synced and verified {target}: {remote_snapshot}", flush=True)
     finally:
         try:
@@ -108,8 +111,9 @@ def sync_snapshot(snapshot, target, env):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--activate", type=Path, required=True)
+    parser.add_argument("--shards-only", action="store_true")
     args = parser.parse_args()
     try:
-        activate(args.activate)
+        activate(args.activate, shards_only=args.shards_only)
     except (OSError, ValueError) as error:
         parser.exit(2, f"cache activation: {error}\n")

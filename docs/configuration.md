@@ -102,9 +102,10 @@ of the parallel network paths used between nodes.
 | `DGPP_RELEASE_DIR` | Persistent directory on each node for installed server versions, stored as `dgpp-VERSION`. The SSH login must be able to write here. | `~/dgpp/releases` |
 | `DGPP_BUILD_DIR` | Build directory used by scripts. Relative paths start at the repository root. Leave unset to keep serving and testing builds separate. | `build-release` for serving and packaging; `build-ci` for tests, or `build-<preset>` when the test script uses `DGPP_PRESET` |
 | `DGPP_DATA_DIR` | Directory for evaluation data. Relative paths start at the repository root. | `data` |
-| `HF_HUB_CACHE` | Directory containing downloaded Hugging Face checkpoints. Choose a disk with room for the full checkpoint on each node. Overrides `HF_HOME/hub`. | `HF_HOME/hub`, otherwise `~/.cache/huggingface/hub` |
+| `HF_HUB_CACHE` | Directory containing downloaded Hugging Face checkpoints. Nodes can share one Hub directory over NFS. Overrides `HF_HOME/hub`. | `HF_HOME/hub`, otherwise `~/.cache/huggingface/hub` |
+| `DGPP_HF_CACHE_MODE` | How the downloader prepares peer caches. Choose `shared` to verify each peer's view of one Hub directory over SSH, or `separate` to copy the snapshot to each peer with rsync. The downloader's `--cache-mode` overrides this setting for one run. | `separate` |
 | `HF_HOME` | Base Hugging Face cache directory. DGPP uses its `hub` subdirectory when `HF_HUB_CACHE` is unset. | `~/.cache/huggingface` |
-| `DGPP_RESIDENT_CACHE_DIR` | Disk cache of prepared, per-rank weight images that make later starts faster. It uses additional disk space alongside the downloaded checkpoint. Overrides deployment `paths.resident_cache`. | `~/.cache/dgpp/resident` |
+| `DGPP_RESIDENT_CACHE_DIR` | Disk cache of prepared, per-rank weight images that make later starts faster. Keep this on local storage when sharing the Hub cache. Overrides deployment `paths.resident_cache`. | `~/.cache/dgpp/resident` |
 
 Stage and release directories must be absolute or begin with `~/`, without
 spaces or shell syntax. `~/` expands on each node. Log and stage subdirectories
