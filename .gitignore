@@ -100,6 +100,7 @@ deploy/cluster_*.json
 .env
 .env.*
 !.env.example
+.hf_token
 
 # Site operations that never belong in the tree: the node memory-reclaim
 # script stops and runtime-masks services and needs root on every node. It is

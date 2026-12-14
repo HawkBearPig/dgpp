@@ -21,6 +21,19 @@ import download_model
 import site_env
 
 
+class HubError(Exception):
+    def __init__(self, status, detail):
+        super().__init__(detail)
+        self.response = Mock(status_code=status)
+
+
+def fake_hub(snapshot_download):
+    return patch.dict(sys.modules, {
+        "huggingface_hub": Mock(snapshot_download=snapshot_download),
+        "huggingface_hub.errors": Mock(HfHubHTTPError=HubError),
+    })
+
+
 class SetupToolsTest(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -59,7 +72,8 @@ class SetupToolsTest(unittest.TestCase):
 
     def test_one_hub_download_then_ordered_peer_sync(self):
         events = []
-        def download(*args):
+        def download(*args, token):
+            self.assertIsNone(token)
             events.append(("hub", args))
             return self.snapshot
         def sync(snapshot, target, env):
@@ -68,7 +82,7 @@ class SetupToolsTest(unittest.TestCase):
             self.assertNotIn("HF_ACCESS_TOKEN", env)
         with patch.object(download_model, "download", side_effect=download) as hub, patch.object(download_model, "sync_snapshot", side_effect=sync):
             self.invoke()
-        hub.assert_called_once_with("org/model", "main", self.cache)
+        hub.assert_called_once_with("org/model", "main", self.cache, token=None)
         self.assertEqual([event[0] for event in events], ["hub", "tester@peer1", "tester@peer2", "tester@peer3"])
         self.assertEqual(events[2][1]["HF_HUB_CACHE"], "/peer/cache")
 
@@ -101,7 +115,7 @@ class SetupToolsTest(unittest.TestCase):
         snapshot = standard / "models--org--model/snapshots/revision"
         with patch.dict(os.environ, self.env, clear=True), patch.object(download_model, "download", return_value=snapshot) as hub, patch.object(download_model, "sync_snapshot") as sync:
             download_model.main(["--model", "org/model"])
-        hub.assert_called_once_with("org/model", "main", standard)
+        hub.assert_called_once_with("org/model", "main", standard, token=None)
         sync.assert_not_called()
 
     def test_standalone_model_uses_shared_site_cache_without_peers(self):
@@ -111,7 +125,7 @@ class SetupToolsTest(unittest.TestCase):
                 patch.object(download_model, "sync_snapshot") as sync, \
                 patch.object(download_model, "peer_cache") as verify:
             download_model.main(["--model", "org/model"])
-        hub.assert_called_once_with("org/model", "main", self.cache)
+        hub.assert_called_once_with("org/model", "main", self.cache, token=None)
         sync.assert_not_called()
         verify.assert_not_called()
 
@@ -121,9 +135,44 @@ class SetupToolsTest(unittest.TestCase):
 
     def test_hub_api_downloads_full_snapshot_into_selected_cache(self):
         snapshot_download = Mock(return_value=str(self.snapshot))
-        with patch.dict(sys.modules, {"huggingface_hub": Mock(snapshot_download=snapshot_download)}):
+        with fake_hub(snapshot_download):
             self.assertEqual(download_model.download("org/model", "commit", self.cache), self.snapshot)
-        snapshot_download.assert_called_once_with(repo_id="org/model", revision="commit", cache_dir=str(self.cache), max_workers=4)
+        snapshot_download.assert_called_once_with(repo_id="org/model", revision="commit", cache_dir=str(self.cache),
+                                                  max_workers=4, token=None)
+
+    def test_token_file_overrides_hub_defaults_for_standalone_download(self):
+        token_file = self.root / "head/.hf_token"
+        token_file.write_text("file-secret\n")
+        hub = Mock(return_value=str(self.snapshot))
+        with patch.dict(os.environ, {**self.env, "HF_TOKEN": "exported-secret"}, clear=True), fake_hub(hub):
+            download_model.main(["--model", "org/model", "--token-file", "~/.hf_token"])
+            self.assertEqual(hub.call_args.kwargs["token"], "file-secret")
+            self.assertEqual(os.environ["HF_TOKEN"], "exported-secret")
+        self.assertNotIn("secret", self.output.getvalue())
+
+    def test_invalid_token_file_fails_before_download_without_disclosing_contents(self):
+        path = self.root / "token"
+        for contents in (None, b"  \n", b"file-secret\nsecond", b"file-secret\x00", b"file-secret\xff"):
+            if contents is not None:
+                path.write_bytes(contents)
+            with self.subTest(contents=contents), patch.object(download_model, "download") as hub:
+                with self.assertRaisesRegex(ValueError, "--token-file") as error:
+                    self.invoke("--token-file", str(path))
+                self.assertNotIn("file-secret", str(error.exception))
+                hub.assert_not_called()
+
+    def test_access_denial_does_not_echo_hub_response_or_contact_peers(self):
+        path = self.root / "token"
+        path.write_text("file-secret")
+        for status in (401, 403):
+            with self.subTest(status=status), fake_hub(Mock(side_effect=HubError(status, "file-secret"))), \
+                    patch.object(download_model, "peer_cache") as peer, patch.object(download_model, "sync_snapshot") as sync:
+                with self.assertRaisesRegex(ValueError, f"org/model .*{status}.*approval") as error:
+                    self.invoke("--token-file", str(path))
+                self.assertNotIn("file-secret", str(error.exception))
+                self.assertNotIn("file-secret", self.output.getvalue())
+                peer.assert_not_called()
+                sync.assert_not_called()
 
     def test_pinned_revision_requires_activation_before_sync(self):
         pinned = self.snapshot.parent / "pinned"
@@ -230,6 +279,9 @@ class SetupToolsTest(unittest.TestCase):
 
     def test_shared_hub_download_sync_and_verify_without_rsync(self):
         env = self.local_transport()
+        env["HF_TOKEN"] = "exported-secret"
+        token_file = self.root / ".hf_token"
+        token_file.write_text("file-secret\n")
         # The two ranks reach the same store at different paths.
         alias = self.root / "peer/shared hub"
         alias.symlink_to(self.cache, target_is_directory=True)
@@ -247,13 +299,21 @@ class SetupToolsTest(unittest.TestCase):
                 patch.object(download_model, "download", side_effect=[self.snapshot, table]) as hub, \
                 patch.object(shutil, "which", side_effect=lambda name: name if name == "ssh" else None), \
                 patch.object(subprocess, "run", wraps=subprocess.run) as run:
-            for flags in ([], ["--sync-only"], ["--verify-only"]):
-                download_model.main(["--config", str(self.config), *flags])
+            args = ["--config", str(self.config), "--token-file", str(token_file)]
+            download_model.main(args)
+            token_file.unlink()
+            for flag in ("--sync-only", "--verify-only"):
+                download_model.main([*args, flag])
         self.assertEqual(hub.call_count, 2)
         self.assertEqual(hub.call_args_list[0].args, ("org/model", "main", self.cache))
         self.assertEqual(hub.call_args_list[1].args, ("org/table", "main", self.cache))
+        self.assertTrue(all(c.kwargs["token"] == "file-secret" for c in hub.call_args_list))
         self.assertEqual(run.call_count, 6)
         self.assertTrue(all(c.args[0][0] == "ssh" for c in run.call_args_list))
+        self.assertTrue(all("HF_TOKEN" not in c.kwargs["env"] for c in run.call_args_list))
+        for credential in ("exported-secret", "file-secret", str(token_file)):
+            self.assertNotIn(credential, str(run.call_args_list))
+            self.assertNotIn(credential, self.output.getvalue())
         self.assertEqual(before, {p: p.lstat().st_mtime_ns for p in self.cache.rglob("*")})
         self.assertFalse((table.parent.parent / "refs/main").exists())
 
@@ -322,6 +382,7 @@ class SetupToolsTest(unittest.TestCase):
             source_blob.symlink_to(shared if shared_links == "absolute" else "../../blobs/9d/shared-weights")
         (self.cache / "token").write_text("not-for-peers")
         env = self.local_transport()
+        env["HF_TOKEN"] = "exported-secret"
         peer = Path(env["DGPP_TEST_PEER_HOME"])
         destination = peer / ".cache/huggingface/hub/models--org--model"
         (destination / "refs").mkdir(parents=True)
@@ -341,6 +402,7 @@ class SetupToolsTest(unittest.TestCase):
         with patch.dict(os.environ, env, clear=True):
             with patch.object(cache_sync.subprocess, "run", wraps=subprocess.run) as run:
                 cache_sync.sync_snapshot(self.snapshot, "tester@fake-peer", {})
+            self.assertTrue(all("HF_TOKEN" not in call.kwargs["env"] for call in run.call_args_list))
             transfers = [call for call in run.call_args_list
                          if call.args[0][0] == "rsync" and "--files-from=-" in call.args[0]]
             self.assertEqual(len(transfers), 1)

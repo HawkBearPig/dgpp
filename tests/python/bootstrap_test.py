@@ -241,6 +241,21 @@ class BootstrapTest(unittest.TestCase):
         self.assertEqual(commands[1][1:4], ["-m", "pip", "install"])
         self.assertTrue(str(commands[2][1]).endswith("download_model.py"))
 
+    def test_token_file_is_only_forwarded_to_download_and_never_saved(self):
+        self.fake_prerequisites()
+        token_file = self.root / ".hf_token"
+        token_file.write_text("private-token")
+        with patch.object(setup, "run") as run:
+            setup.main([*self.args, "--token-file", str(token_file), "--model-action", "download"])
+            setup.main([*self.args, "--token-file", str(token_file), "--model-action", "sync"])
+        commands = [c.args[0] for c in run.call_args_list if "--token-file" in c.args[0]]
+        self.assertEqual(len(commands), 1)
+        self.assertTrue(str(commands[0][1]).endswith("download_model.py"))
+        self.assertEqual(commands[0][-2:], ["--token-file", token_file])
+        for text in (self.site.read_text(), self.config.read_text(), self.output.getvalue(), str(run.call_args_list)):
+            self.assertNotIn("private-token", text)
+        self.assertNotIn(str(token_file), self.site.read_text())
+
     def test_ssh_failure_has_recovery_and_does_not_disable_host_verification(self):
         cfg = {"nodes": ["head", "peer"], "ssh_user": "ops"}
         with patch.object(setup.subprocess, "run", return_value=Mock(returncode=255, stderr="Host key verification failed")) as run:

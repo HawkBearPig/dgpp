@@ -14,6 +14,12 @@ import cluster_doctor
 SSH_OPTIONS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
 
 
+def peer_environment():
+    """Keep Hub authentication out of SSH and rsync, including SSH SendEnv."""
+    private = {"HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "HF_ACCESS_TOKEN", "HF_TOKEN_PATH"}
+    return {key: value for key, value in os.environ.items() if key not in private}
+
+
 def activate(snapshot, *, shards_only=False):
     """Atomically update refs/main only after validating the checkpoint."""
     snapshot = Path(snapshot)
@@ -58,7 +64,7 @@ def snapshot_files(snapshot):
 
 def ssh(target, command, **kwargs):
     result = subprocess.run(["ssh", *SSH_OPTIONS, target, command], capture_output=True,
-                            text=True, timeout=120, **kwargs)
+                            text=True, timeout=120, env=peer_environment(), **kwargs)
     if result.returncode:
         raise RuntimeError(f"{target}: {result.stderr.strip() or 'SSH command failed'}")
     return result.stdout.strip()
@@ -86,7 +92,7 @@ def sync_snapshot(snapshot, target, env, *, shards_only=False):
     try:
         subprocess.run(["rsync", "-rt", "--protect-args", "-e", transport,
                         str(Path(__file__).resolve()), str(Path(cluster_doctor.__file__).resolve()),
-                        f"{target}:{temporary}/"], check=True)
+                        f"{target}:{temporary}/"], check=True, env=peer_environment())
         ssh(target, "mkdir -p -- " + shlex.quote(destination))
         # With the repository as the transfer root, snapshot links stay inside
         # the tree and are preserved; blob links to shared stores are outside
@@ -96,7 +102,7 @@ def sync_snapshot(snapshot, target, env, *, shards_only=False):
         subprocess.run(["rsync", "-rlt", "--links", "--copy-unsafe-links", "--checksum", "--protect-args",
                         "--info=progress2", "--partial-dir=.dgpp-partial", "--files-from=-", "-e", transport,
                         str(snapshot.parent.parent) + "/", f"{target}:{destination}/"],
-                       input=manifest, text=True, check=True)
+                       input=manifest, text=True, check=True, env=peer_environment())
         remote_snapshot = str(Path(destination) / "snapshots" / snapshot.name)
         ssh(target, f"python3 -B {temporary}/cache_sync.py --activate " + shlex.quote(remote_snapshot)
             + (" --shards-only" if shards_only else ""))

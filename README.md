@@ -236,6 +236,8 @@ checks SSH and dependencies on every node, walks through RoCE lane
 selection, builds the release server, downloads the checkpoint once on
 rank 0 and syncs the peers, then runs the serving preflight. For a shared
 Hub cache, pass `--cache-mode shared` to verify each peer's view in place.
+For a gated model, pass `--token-file FILE` with the path to a private
+Hugging Face token file on rank 0.
 Reruns reuse the build and complete caches. Add `--start` to boot the world
 once every check passes, and wait for `READY` before sending requests.
 

@@ -53,9 +53,9 @@ preparing the peers. Setup copies weights to separate caches by default.
 Pass `--cache-mode shared` to verify a shared Hub cache on each peer in place.
 `--jobs N` adjusts build parallelism. If a complete checkpoint already exists
 on the head, the default `--model-action auto` reuses it without contacting
-Hugging Face. For gated models, authenticate on the head
-with `.venv/bin/hf auth login` or an exported `HF_TOKEN`, then rerun. Site-file
-credentials are preserved but are never loaded or copied to peers by setup.
+Hugging Face. For gated models, pass `--token-file FILE` to setup, export
+`HF_TOKEN` or run `.venv/bin/hf auth login` on rank 0. Setup preserves
+credentials in the site file without loading or copying them to peers.
 
 No service starts unless you pass `--start`. Setup prints complete `up`, `status`
 and `down` commands, including a custom site-file path when used. The final
@@ -408,8 +408,7 @@ python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements-download.txt
 ```
 
-For gated models, run `.venv/bin/hf auth login` on rank 0 first. Run the
-downloader from the repository root. Calling the virtual environment's
+Run the downloader from the repository root. Calling the virtual environment's
 Python directly works in a fresh shell without activation.
 
 ```bash
@@ -418,6 +417,21 @@ Python directly works in a fresh shell without activation.
 
 To download a model without a deployment, use `--model ORG/NAME` in place
 of `--config "$CONFIG"`. This uses the configured Hub directory and skips SSH.
+
+For a gated or private model, use a read token from an account with access
+to the repository. For example, if rank 0 has a local `.hf_token` file
+containing only the token, run
+
+```bash
+chmod 600 .hf_token
+.venv/bin/python scripts/download_model.py --model ORG/NAME --token-file .hf_token
+```
+
+`--token-file` also works with `--config` and `scripts/setup.sh`. It takes
+precedence over the exported `HF_TOKEN` and saved login for this invocation,
+including any auxiliary n-gram table. Without the flag, the Hub client uses
+its usual authentication settings. Keep the file off the shared mount.
+Only rank 0 reads it. The downloader skips it during offline operations.
 
 If the checkpoint is already on rank 0, `--sync-only` skips the Hub.
 It checks the peers in shared mode and copies to peers in separate mode.

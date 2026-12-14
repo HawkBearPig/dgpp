@@ -642,6 +642,8 @@ needed for rollback.
   resolves it per node). For NFS, point `HF_HUB_CACHE` at the mounted Hub
   directory and set `DGPP_HF_CACHE_MODE=shared` in `.env` before downloading.
   Rank 0 downloads once and checks the active revision on each peer over SSH.
+  For gated checkpoints, pass `--token-file FILE` to the downloader with
+  a private token file on rank 0. Keep that file outside the shared directory.
   Keep `DGPP_RESIDENT_CACHE_DIR` on local storage for each rank's resident
   image (about 82 GiB per rank for GLM, built on first boot).
 - Serving runs as a normal user and does not need locked clocks. Each rank

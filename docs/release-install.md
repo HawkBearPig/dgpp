@@ -105,8 +105,11 @@ python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements-download.txt
 ```
 
-Use `.venv/bin/hf auth login` first if authentication is required. Then run
-the downloader on rank 0.
+For a gated model, use an account with access. Append `--token-file FILE`
+to the download command to use a private file containing the token on
+rank 0. Otherwise the Hub client uses its usual authentication settings,
+including an exported `HF_TOKEN` or a saved `.venv/bin/hf auth login`.
+Run the downloader on rank 0.
 
 ```bash
 .venv/bin/python scripts/download_model.py --config "$CONFIG"
