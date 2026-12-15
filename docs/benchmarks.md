@@ -18,6 +18,7 @@ change again, keep each row's recorded configuration with its numbers.
 |---|---|---|---|
 | DeepSeek-V4.1-Flash-1214 MXFP4/FP8 | 2026-12-15 | `47149cbe0aaa` (binary `90acfa116988ffc7`) | Four-node template as shipped, one `serve_campaign.py run` (08:27–09:28 UTC). Per-request DSpark, plain comparison and fixed depths 1–5. All eight launches passed the binary, swap and operation-stream checks. |
 | Qwen4-35B-A3B FP8 | 2026-12-10 | `8ac256de` (binary `98d33db6e6a75c33`) | The one-node and two-node templates as shipped, every row from one `serve_campaign.py run` per template (one node 12:02 to 12:40 UTC, two nodes 12:40 to 13:10): five classes at C1/C2/C4/C8, twelve cold prefill probes, the context matrix to 512K, the 564-item quality set at eight slots, the API check, the transcript checks with a boot without the draft layer, and the plain and fixed-depth mode boots. The checkpoint's MTP layer at a fixed depth, two drafts a pass on one node and three on two |
+| Ergo EXL3 3.08 bpw v2 | 2026-12-15 | `27cf659b2d6f` + Ergo changes in `ec1caecd2d5f` (binary `1d77400e5c898fe0`) | Four nodes, one `serve_campaign.py run` (19:39–21:56 UTC). Adaptive DSpark at C1/C2/C4/C8, twelve cold probes, six context buckets through 512K, 564 quality items, API and transcript checks, and plain, full-seven and BF16 KV controls |
 | Ergo EXL3 3.08 bpw | 2026-12-08 | `b0714e7e` (binary `008fe2df6eadceac`) | The four-node template as shipped, every row from one `serve_campaign.py run` (19:39 to 21:41 UTC): five classes at C1/C2/C4/C8, twelve cold prefill probes, the context matrix to the 481,280-token pool's limit, the 564-item quality set at four slots, the API check, the transcript checks with a boot without the draft model, and the plain, full-block and BF16 KV mode boots. Amazon's DSpark draft as a 4-bit EXL3 pack with its scheduled verify depth, a depth for each request. The ranks exchange activation slices (`engine.ergo_activation_gather`) and a prompt that prefills alone takes 2,048-token chunks |
 | Inkling 2 Mini NVFP4/MXFP8 | 2026-11-29 | `96a26d8d` (binary `79b3dbbe209e01ae`) | The three templates as shipped (one, two and four nodes), every row from one `serve_campaign.py run` per template (four nodes 17:19 to 17:42 UTC, two nodes 17:42 to 18:13, one node 18:13 to 18:49): five classes at C1/C2/C4/C8, twelve cold prefill probes, the context matrix to each pool's limit, the 564-item quality set at eight slots, the API check, the transcript checks with a boot without the draft model, and the plain and full-block mode boots. The DFlash2 draft model with its scheduled verify depth, under the checkpoint's native activation recipe |
 | Inkling 2 Mini NVFP4/MXFP8, loop guidance | 2026-11-25 | `754e7f87` plus the loop guidance working tree (binary `339cdb2c2a5c67da`) | The guided four-node template as shipped, every row from one `serve_campaign.py run` (19:21 to 19:52 UTC): five classes at C1/C2/C4/C8, twelve cold prefill probes, the context matrix to 512K, the 564-item quality set at eight slots, the API check, and the transcript checks with a boot without the draft model. Every request at the template's guidance strength of 0.3, with the bundled draft model and its scheduled verify depth, under the checkpoint's native activation recipe |
@@ -96,7 +97,8 @@ The shared QSA scorer now reuses key stripes beyond L2 capacity; the indexer's
 underlying quadratic cold-prefill work remains (see the
 [checkpoint and shared-path notes](fp4local_plan.md)).
 
-The Ergo row uses the 3.08 bpw template as shipped at `b0714e7e`, checkpoint
+The Ergo EXL3 3.08 bpw row measures v1. It uses the four-node template
+as shipped at `b0714e7e`, checkpoint
 `HawkBearPig/Ergo-EXL3-3.08bpw` at
 `dc4d327fa188f56324d341ff0f180f5f093dde1e`, draft pack
 `HawkBearPig/Ergo-dspark-EXL3-4bit-english-code` at
@@ -118,6 +120,30 @@ fabric was otherwise idle, every cold probe had zero cached tokens, every
 rank held zero swap on the binary under test, and the ranks' operation
 streams matched at teardown. The pool seats 481,280 tokens, so the 512K
 context bucket reads Limit. See [the model's notes](ergo_plan.md).
+
+The [v2 template](../deploy/cluster_ergo_exl3-3.08bpw-v2_w4.example.json)
+uses `HawkBearPig/Ergo-EXL3-3.08bpw-v2` at
+`4e6532c07de6f25e4cf09ac5fd71e66265c87825` and the same DSpark draft
+revision as v1. The release-preset build used
+`27cf659b2d6f4a9efe9c891a001cd3e380fb708b` with the
+[lossless output packing](model_cards/Ergo-EXL3-3.08bpw-v2.md), shared
+expert prefetch and EXL3 scheduling changes subsequently committed in
+`ec1caecd2d5f`. Server SHA-256 was
+`1d77400e5c898fe0d9fc9395286885daa1a93e8b949552b795771c095494464e`.
+All five launches used that binary on every rank with zero swap and
+matching operation streams. The fabric was otherwise idle throughout.
+No production deployment was running at entry or exit. All twelve cold
+probes and the first request at each context length had zero cached tokens.
+The 512-token prefill median was 0.953 s.
+
+V2 decoded faster than v1 in 14 of 20 class and concurrency pairs.
+The geometric mean of the unrounded median rates rose 3.30% overall
+(C1 +4.76%, C2 −0.24%, C4 +3.07%, C8 +5.69%). The 225 prompt hashes
+matched, but only nine completions did. Both the checkpoint and the
+server changed. At C2, v2 took less time per pass in every class, yet
+committed fewer tokens per pass on prose, JSON and chat. On C2 prose
+the median pass fell from 81.02 to 78.44 ms while the median number
+of passes for 510 decode tokens rose from 126 to 135.
 
 The Inkling 2 Mini rows use the three templates as shipped at `96a26d8d`,
 checkpoint
@@ -234,6 +260,7 @@ matched v0.4.3 in text, token count and finish reason. See the
 | Inkling 2 Mini NVFP4/MXFP8 | 2 | native activations, DFlash2 adaptive 0–7, 768K BF16 KV, 8 slots | 96.2–153.7 | 144.1–224.9 | 212.3–305.8 | 303.5–420.1 | 0.599 / 2.091 / 8.863 |
 | Inkling 2 Mini NVFP4/MXFP8 | 4 | native activations, DFlash2 adaptive 0–7, 1.5M BF16 KV, 8 slots | 138.4–255.4 | 223.6–353.6 | 318.3–423.1 | 458.1–619.5 | 0.568 / 2.028 / 8.512 |
 | Inkling 2 Mini NVFP4/MXFP8 | 4 | loop guidance 0.3, native activations, DSpark adaptive 0–7, 1.3M BF16 KV, 8 slots | 76.8–130.5 | 119.5–166.0 | 184.4–230.3 | 271.3–355.7 | 0.672 / 2.438 / 10.253 |
+| Ergo EXL3 3.08 bpw v2 | 4 | DSpark adaptive 0–7, 590K FP8 KV, 4 slots | 31.8–62.6 | 43.6–76.4 | 65.1–96.2 | 61.6–96.9 | 2.861 / 10.376 / 42.228 |
 | Ergo EXL3 3.08 bpw | 4 | DSpark adaptive 0–7, 481K FP8 KV, 4 slots | 32.3–52.9 | 44.5–76.7 | 62.7–91.7 | 60.4–88.1 | 3.056 / 11.317 / 45.642 |
 | Qwen4-35B-A3B FP8 | 1 | FP8 dense and head, mapped n-gram table, 1M FP8 KV, 8 slots, MTP2 | 75.5–108.4 | 96.3–148.3 | 151.5–210.1 | 197.2–278.5 | 0.834 / 2.706 / 10.706 |
 | Qwen4-35B-A3B FP8 | 2 | BF16 dense, resident n-gram table, 1M BF16 KV, 8 slots, MTP3 | 94.9–171.3 | 121.4–235.0 | 198.9–323.0 | 190.8–332.2 | 0.558 / 2.002 / 8.094 |
@@ -294,6 +321,7 @@ Request wall throughput, the service-level view: total completed output over the
 | Inkling 2 Mini NVFP4/MXFP8 | 2 | native activations, DFlash2 adaptive 0–7, 768K BF16 KV, 8 slots | 93.0–143.3 | 139.0–208.9 | 205.2–289.4 | 287.9–394.4 |
 | Inkling 2 Mini NVFP4/MXFP8 | 4 | native activations, DFlash2 adaptive 0–7, 1.5M BF16 KV, 8 slots | 132.5–232.1 | 212.9–321.3 | 306.3–397.9 | 435.6–577.4 |
 | Inkling 2 Mini NVFP4/MXFP8 | 4 | loop guidance 0.3, native activations, DSpark adaptive 0–7, 1.3M BF16 KV, 8 slots | 74.9–123.8 | 115.1–156.0 | 176.4–217.8 | 254.7–327.3 |
+| Ergo EXL3 3.08 bpw v2 | 4 | DSpark adaptive 0–7, 590K FP8 KV, 4 slots | 30.3–56.6 | 41.7–70.5 | 62.3–89.8 | 60.4–93.9 |
 | Ergo EXL3 3.08 bpw | 4 | DSpark adaptive 0–7, 481K FP8 KV, 4 slots | 30.7–48.2 | 42.6–70.8 | 60.2–85.9 | 59.4–85.7 |
 | Qwen4-35B-A3B FP8 | 1 | FP8 dense and head, mapped n-gram table, 1M FP8 KV, 8 slots, MTP2 | 73.0–102.3 | 93.5–141.5 | 147.1–201.6 | 192.4–267.3 |
 | Qwen4-35B-A3B FP8 | 2 | BF16 dense, resident n-gram table, 1M BF16 KV, 8 slots, MTP3 | 92.1–160.4 | 117.9–221.1 | 192.7–306.8 | 186.9–320.3 |
@@ -402,6 +430,7 @@ a row exactly.
 | Inkling 2 Mini NVFP4/MXFP8 | 2 | native activations, DFlash2 adaptive 0–7, 768K BF16 KV, 8 slots | 8 | 786,432 | bf16 | 3 | adaptive (default) | DFlash2 adaptive ≤7 | [JSON](../deploy/cluster_inkling-2-mini_nvfp4-mxfp8_w2.example.json) |
 | Inkling 2 Mini NVFP4/MXFP8 | 4 | native activations, DFlash2 adaptive 0–7, 1.5M BF16 KV, 8 slots | 8 | 1,572,864 | bf16 | 3 | adaptive (default) | DFlash2 adaptive ≤7 | [JSON](../deploy/cluster_inkling-2-mini_nvfp4-mxfp8_w4.example.json) |
 | Inkling 2 Mini NVFP4/MXFP8 | 4 | loop guidance 0.3, native activations, DSpark adaptive 0–7, 1.3M BF16 KV, 8 slots | 8 | 1,376,256 | bf16 | 3 | adaptive (default) | DSpark adaptive 0–7 | [JSON](../deploy/cluster_inkling-2-mini_nvfp4-mxfp8_w4_guided.example.json) |
+| Ergo EXL3 3.08 bpw v2 | 4 | DSpark adaptive 0–7, 590K FP8 KV, 4 slots | 4 | 589,824 | fp8 | 0.5625 | adaptive (default) | DSpark adaptive 0–7 | [JSON](../deploy/cluster_ergo_exl3-3.08bpw-v2_w4.example.json) |
 | Ergo EXL3 3.08 bpw | 4 | DSpark adaptive 0–7, 481K FP8 KV, 4 slots | 4 | 481,280 | fp8 | 1 | adaptive (default) | DSpark adaptive 0–7 | [JSON](../deploy/cluster_ergo_exl3-3.08bpw_w4.example.json) |
 | Qwen4-35B-A3B FP8 | 1 | FP8 dense and head, mapped n-gram table, 1M FP8 KV, 8 slots, MTP2 | 8 | 1,048,576 | fp8 | 6 | adaptive / idle cap 4096 | MTP2 | [JSON](../deploy/cluster_qwen4-35b-a3b_fp8_w1.example.json) |
 | Qwen4-35B-A3B FP8 | 2 | BF16 dense, resident n-gram table, 1M BF16 KV, 8 slots, MTP3 | 8 | 1,048,576 | bf16 | 6 | adaptive (default) | MTP3 | [JSON](../deploy/cluster_qwen4-35b-a3b_fp8_w2.example.json) |
@@ -531,6 +560,7 @@ Engine tokens/s, greedy; median of three repetitions.
 | Inkling 2 Mini NVFP4/MXFP8 | 2 | native activations, DFlash2 adaptive 0–7, 768K BF16 KV, 8 slots | 96.2 | 149.4 | 110.5 | 153.7 | 106.9 |
 | Inkling 2 Mini NVFP4/MXFP8 | 4 | native activations, DFlash2 adaptive 0–7, 1.5M BF16 KV, 8 slots | 164.6 | 227.3 | 164.0 | 255.4 | 138.4 |
 | Inkling 2 Mini NVFP4/MXFP8 | 4 | loop guidance 0.3, native activations, DSpark adaptive 0–7, 1.3M BF16 KV, 8 slots | 76.8 | 130.5 | 91.1 | 120.5 | 78.2 |
+| Ergo EXL3 3.08 bpw v2 | 4 | DSpark adaptive 0–7, 590K FP8 KV, 4 slots | 38.4 | 48.3 | 62.6 | 52.5 | 31.8 |
 | Ergo EXL3 3.08 bpw | 4 | DSpark adaptive 0–7, 481K FP8 KV, 4 slots | 40.1 | 45.2 | 52.9 | 49.6 | 32.3 |
 | Qwen4-35B-A3B FP8 | 1 | FP8 dense and head, mapped n-gram table, 1M FP8 KV, 8 slots, MTP2 | 77.0 | 93.1 | 108.4 | 94.1 | 75.5 |
 | Qwen4-35B-A3B FP8 | 2 | BF16 dense, resident n-gram table, 1M BF16 KV, 8 slots, MTP3 | 94.9 | 133.9 | 171.3 | 147.7 | 100.6 |
@@ -661,31 +691,31 @@ the schedule and its measured costs.
 
 ### Ergo DSpark
 
-The template ships Amazon's DSpark draft as a 4-bit EXL3 pack with four
-slots and a scheduled verify depth of zero to seven proposals. The modes of
-the row use the same executable, four-slot configuration and five-class C1
-sweep from the campaign recorded above. The plain control uses
-`--no-dflash`. Full-seven uses `--no-mtp-schedule`. The BF16 KV column keeps
-the schedule and holds the full-attention layers' rows in BF16
-(`--kv-dtype bf16 --kv-capacity 304128`, the memory of the template's FP8
-pool).
+Both templates use Amazon's DSpark draft as a 4-bit EXL3 pack with four
+slots and a scheduled verify depth of zero to seven proposals. Each row
+uses one executable and the same five-class C1 sweep for all four modes.
+The plain control uses `--no-dflash`. Full-seven uses `--no-mtp-schedule`.
+The BF16 KV column keeps the schedule and stores the full-attention
+layers' rows in BF16. To fit the FP8 pool's memory budget, it uses
+`--kv-dtype bf16` with `--kv-capacity 372096` for v2 and
+`--kv-capacity 304128` for v1.
 
 | Model / weights | Nodes | Options | Default | Plain | DSpark full 7 | DSpark adaptive | DSpark adaptive, BF16 KV |
 | --- | --- | --- | --- | --- | --- | --- | --- |
+| Ergo EXL3 3.08 bpw v2 | 4 | 590K FP8 KV, 4 slots | DSpark adaptive 0–7 | 25.2–25.4 | 24.2–61.4 | 31.8–62.6 | 33.5–59.8 |
 | Ergo EXL3 3.08 bpw | 4 | 481K FP8 KV, 4 slots | DSpark adaptive 0–7 | 25.2–25.2 | 23.9–49.7 | 32.3–52.9 | 31.7–51.4 |
 
-Adaptive verification is faster than plain decoding in every measured C1
-class, 1.28–2.09× its rate, least on chat and prose and most on math and
-JSON. Verifying all seven proposals every pass is slower than plain decoding
-on chat (24.2 against 25.4) and a quarter faster on prose (31.8), because
-every verify row reads its own experts. All fifteen replies of the boot
-without the draft model match the adaptive sweep exactly. BF16 rows decode
-at the FP8 rows' rate within the spread between prompts (prose 35.5 against
-40.3, code 51.7 against 46.1, JSON 50.1 against 52.8, math 51.0 against
-49.5, chat 31.9 against 32.5) and seat 63 % of the tokens in the same
-memory. This comparison does not establish an optimum for every workload or
-slot count. See [the model's notes](ergo_plan.md) for the schedule and its
-measured costs.
+Adaptive verification was faster than plain decoding in every C1 class,
+at 1.26–2.47× the plain rate on v2 and 1.28–2.10× on v1. Both saw the
+smallest gain on chat and the largest on JSON. On v2, verifying all seven
+proposals on every pass brought chat down to 24.2 tokens/s, below plain
+decode at 25.3. The adaptive schedule reached 31.8. All 15 greedy replies
+matched between the adaptive and no-draft boots for each checkpoint.
+
+BF16 KV seats about 63% as many tokens in the same memory. Changing the
+cache format changed the generated text in all five classes on both
+checkpoints. The rates include the resulting differences in draft
+acceptance. See [the model's notes](ergo_plan.md) for the schedule.
 
 <!-- END modes -->
 
@@ -748,6 +778,7 @@ These are the original campaigns' quality results, retained separately from the 
 | Inkling 2 Mini NVFP4/MXFP8 | 2 | native activations, DFlash2 adaptive 0–7, 768K BF16 KV, 8 slots | 160/164 | 292/300 | 100/100 | 5 | 4 (4 pass) |
 | Inkling 2 Mini NVFP4/MXFP8 | 4 | native activations, DFlash2 adaptive 0–7, 1.5M BF16 KV, 8 slots | 155/164 | 294/300 | 100/100 | 5 | 4 (4 pass) |
 | Inkling 2 Mini NVFP4/MXFP8 | 4 | loop guidance 0.3, native activations, DSpark adaptive 0–7, 1.3M BF16 KV, 8 slots | 158/164 | 291/300 | 100/100 | 4 | 4 (3 pass) |
+| Ergo EXL3 3.08 bpw v2 | 4 | DSpark adaptive 0–7, 590K FP8 KV, 4 slots | 153/164 | 293/300 | 100/100 | 14 | 13 (12 pass) |
 | Ergo EXL3 3.08 bpw | 4 | DSpark adaptive 0–7, 481K FP8 KV, 4 slots | 152/164 | 295/300 | 100/100 | 13 | 12 (11 pass) |
 | Qwen4-35B-A3B FP8 | 1 | FP8 dense and head, mapped n-gram table, 1M FP8 KV, 8 slots, MTP2 | 152/164 | 294/300 | 100/100 | 5 | 3 (2 pass) |
 | Qwen4-35B-A3B FP8 | 2 | BF16 dense, resident n-gram table, 1M BF16 KV, 8 slots, MTP3 | 155/164 | 292/300 | 100/100 | 4 | 4 (1 pass) |
@@ -786,12 +817,14 @@ same template counted answers the scorer salvaged from thinking text that
 leaked into content (HumanEval 145, GSM8K 276): that was the model-opened
 `<think>` defect fixed in `b3f9b538`, and those numbers are not tabled.
 
-The Ergo row ran at the eval's low reasoning effort, which its template
-serves as thinking on. Thirteen items reached the standard cap while the model
-was still thinking, twelve of them HumanEval items, and those twelve are
-that set's only misses. Twelve of the thirteen completed at the retry cap,
-eleven of those correctly. The extraction items are answered under a JSON schema
-(`response_format`).
+Both Ergo rows use low reasoning effort with thinking enabled and a JSON
+schema for extraction. On v2, all eleven HumanEval misses hit the 2,048-token
+cap. Ten completed and passed on retry. Three GSM8K responses hit the cap,
+all three completed on retry and two passed. The v2 run executed generated
+HumanEval programs in isolated Python processes with filesystem and network
+restrictions. On v1, twelve HumanEval items and one GSM8K item hit the
+standard cap. Twelve completed on retry and eleven passed. The scores in
+the table count only the first attempt.
 
 The Inkling 2 Mini rows ran at the eval's low reasoning effort, which the
 template writes into the prompt as its thinking level. Four or five items a
@@ -857,6 +890,7 @@ DeepSeek-V4's strict HumanEval scores count responses with unclosed code fences 
 | Inkling 2 Mini NVFP4/MXFP8 | 2 | native activations, DFlash2 adaptive 0–7, 768K BF16 KV, 8 slots | 9/9 | 5/5 classes | different |
 | Inkling 2 Mini NVFP4/MXFP8 | 4 | native activations, DFlash2 adaptive 0–7, 1.5M BF16 KV, 8 slots | 9/9 | 5/5 classes | different |
 | Inkling 2 Mini NVFP4/MXFP8 | 4 | loop guidance 0.3, native activations, DSpark adaptive 0–7, 1.3M BF16 KV, 8 slots | 9/9 | 5/5 classes | different |
+| Ergo EXL3 3.08 bpw v2 | 4 | DSpark adaptive 0–7, 590K FP8 KV, 4 slots | 9/9 | 5/5 classes | identical |
 | Ergo EXL3 3.08 bpw | 4 | DSpark adaptive 0–7, 481K FP8 KV, 4 slots | 9/9 | 5/5 classes | identical |
 | Qwen4-35B-A3B FP8 | 1 | FP8 dense and head, mapped n-gram table, 1M FP8 KV, 8 slots, MTP2 | 9/9 | 5/5 classes | different |
 | Qwen4-35B-A3B FP8 | 2 | BF16 dense, resident n-gram table, 1M BF16 KV, 8 slots, MTP3 | 9/9 | 5/5 classes | different |
@@ -893,6 +927,7 @@ One row per model/quantization and deployment configuration. **Context length (l
 | Checkpoint family | Declared context limit | Extension used in this matrix |
 |---|---|---|
 | GLM-5.3 and GLM-5.3-Flash | 1,048,576 tokens | None |
+| Ergo EXL3 3.08 bpw v1 and v2 | 1,048,576 tokens | None |
 | DeepSeek-V4 and DeepSeek-V4.1 Flash | 1,048,576 tokens | Checkpoint's YaRN settings |
 | MiMo-V2.6-Flash | 1,048,576 tokens | None |
 | Qwen3.8 Flash-Next and 27B | 262,144 tokens | Flash-Next's separate YaRN row extends to 524,288 tokens |
@@ -978,6 +1013,7 @@ The original matrix refresh fixed the three bottlenecks below. The completion ca
 | Inkling 2 Mini NVFP4/MXFP8 | 2 | native activations, DFlash2 adaptive 0–7, 768K BF16 KV, 8 slots | — | 8.671 | 26.52 | 147.9 | 34.37 | 101.6 | 37.94 | 100.3 | 44.68 | 85.2 | 58.10 | 69.7 | 80.56 | 42.8 |
 | Inkling 2 Mini NVFP4/MXFP8 | 4 | native activations, DFlash2 adaptive 0–7, 1.5M BF16 KV, 8 slots | — | 8.177 | 17.53 | 217.1 | 22.69 | 170.1 | 24.61 | 154.6 | 27.52 | 136.3 | 35.58 | 113.8 | 48.24 | 76.6 |
 | Inkling 2 Mini NVFP4/MXFP8 | 4 | loop guidance 0.3, native activations, DSpark adaptive 0–7, 1.3M BF16 KV, 8 slots | — | 10.037 | 26.67 | 122.6 | 37.41 | 145.0 | 41.93 | 126.7 | 49.25 | 77.3 | 71.05 | 45.4 | 108.72 | 30.5 |
+| Ergo EXL3 3.08 bpw v2 | 4 | DSpark adaptive 0–7, 590K FP8 KV, 4 slots | 589,824 | 40.600 | 74.21 | 42.6 | 87.36 | 51.1 | 81.00 | 39.4 | 86.41 | 41.5 | 89.21 | 32.4 | 98.77 | 29.3 |
 | Ergo EXL3 3.08 bpw | 4 | DSpark adaptive 0–7, 481K FP8 KV, 4 slots | 481,280 | 43.665 | 72.99 | 37.6 | 86.52 | 47.9 | 80.94 | 39.9 | 81.42 | 36.0 | 91.75 | 36.0 | Limit | Limit |
 | Qwen4-35B-A3B FP8 | 1 | FP8 dense and head, mapped n-gram table, 1M FP8 KV, 8 slots, MTP2 | 1,048,576 | 10.248 | 28.54 | 102.7 | 30.58 | 98.1 | 30.77 | 94.2 | 31.76 | 91.2 | 33.72 | 85.9 | 40.39 | 71.8 |
 | Qwen4-35B-A3B FP8 | 2 | BF16 dense, resident n-gram table, 1M BF16 KV, 8 slots, MTP3 | 1,048,576 | 7.759 | 23.00 | 163.1 | 25.35 | 154.7 | 25.26 | 148.4 | 26.35 | 144.4 | 28.68 | 136.8 | 37.15 | 102.4 |
@@ -1037,6 +1073,7 @@ Engine prefill seconds at each context bucket, one uncached sample per cell:
 | Inkling 2 Mini NVFP4/MXFP8 | 2 | native activations, DFlash2 adaptive 0–7, 768K BF16 KV, 8 slots | 0.081 | 8.671 | 18.870 | 44.404 | 115.712 | 357.922 |
 | Inkling 2 Mini NVFP4/MXFP8 | 4 | native activations, DFlash2 adaptive 0–7, 1.5M BF16 KV, 8 slots | 0.061 | 8.177 | 17.272 | 38.292 | 91.276 | 247.590 |
 | Inkling 2 Mini NVFP4/MXFP8 | 4 | loop guidance 0.3, native activations, DSpark adaptive 0–7, 1.3M BF16 KV, 8 slots | 0.081 | 10.037 | 21.710 | 50.525 | 132.817 | 417.892 |
+| Ergo EXL3 3.08 bpw v2 | 4 | DSpark adaptive 0–7, 590K FP8 KV, 4 slots | 0.392 | 40.600 | 85.174 | 184.497 | 422.843 | 1069.938 |
 | Ergo EXL3 3.08 bpw | 4 | DSpark adaptive 0–7, 481K FP8 KV, 4 slots | 0.435 | 43.665 | 91.989 | 202.219 | 469.057 | Limit |
 | Qwen4-35B-A3B FP8 | 1 | FP8 dense and head, mapped n-gram table, 1M FP8 KV, 8 slots, MTP2 | 0.103 | 10.248 | 21.844 | 49.802 | 125.623 | 360.034 |
 | Qwen4-35B-A3B FP8 | 2 | BF16 dense, resident n-gram table, 1M BF16 KV, 8 slots, MTP3 | 0.076 | 7.759 | 16.904 | 40.072 | 105.627 | 314.073 |
@@ -1123,6 +1160,19 @@ python3 scripts/serve_campaign.py run \
 python3 scripts/serve_campaign.py rows "$out" \
   --label "DeepSeek-V4.1-Flash-1214 MXFP4/FP8" --nodes 4 \
   --options "1M compressed KV, 6 slots"
+```
+
+For Ergo v2, include all three decode controls in the same campaign.
+Run the HumanEval programs in isolation.
+
+```bash
+out="benchmarks/results/ergo-v2-$(date -u +%Y%m%d-%H%M%S)"
+CUDA_DEVICE_MAX_CONNECTIONS=32 python3 scripts/serve_campaign.py run \
+  --config deploy/cluster_ergo_exl3-3.08bpw-v2_w4.example.json \
+  --bin build-release/dgpp-serve --port 18081 --out "$out" \
+  --mode plain=--no-dflash --mode full7=--no-mtp-schedule \
+  --mode bf16kv="--kv-dtype bf16 --kv-capacity 372096"
+python3 scripts/serve_campaign.py summarize "$out"
 ```
 
 For MiniMax, include both timing controls to reproduce its decode-mode table

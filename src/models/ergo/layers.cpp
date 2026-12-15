@@ -17,6 +17,13 @@ namespace {
 
 constexpr int kQk = kErgoHeadDim;
 
+// A single row on four ranks has only nine expert slots. A shorter
+// asynchronous copy pipeline costs less to fill and drain here. Keep the
+// configured depth for batches, which have more runs to overlap.
+int exchange_stages(int cap, int tokens, int world) {
+  return tokens == 1 && world == 4 ? std::min(cap, 4) : cap;
+}
+
 template <class T>
 T* dev_alloc(size_t n) {
   T* p = nullptr;
@@ -573,7 +580,9 @@ void ErgoMoeLayer::enqueue_up_pieces(const ErgoMoeResident& w, const MoeExpertVi
       ergo_prepare_single_routes(positions, d_order_, routes, K, out_loc_, stream);
       step_order_ = d_order_;
     } else if (tokens > 1) {
-      launch_moe_slot_order(d_ids_, d_order_, slots, K, E, stream, /*shared_early=*/false, d_runs_, positions);
+      // Consume the prefetched shared up matrix before routed experts evict
+      // it. Keep the shared rows together so the run reads it only once.
+      launch_moe_slot_order(d_ids_, d_order_, slots, K, E, stream, /*shared_early=*/true, d_runs_, positions);
       step_order_ = d_order_;
       step_runs_ = d_runs_;
     }
@@ -581,7 +590,7 @@ void ErgoMoeLayer::enqueue_up_pieces(const ErgoMoeResident& w, const MoeExpertVi
                                  d_xh_up_, nullptr, static_cast<size_t>(H), stream);
     launch_exl3_moe_slot_up_relu2(d_xh_up_, static_cast<size_t>(H), d_ids_, step_order_, step_runs_, views,
                                   inter_max_, H, w.up_bits, w.shared_bits, d_act_, inter_max_, slots, K, E * 3, I_s,
-                                  stream, exl3_.up_stages);
+                                  stream, exchange_stages(exl3_.up_stages, tokens, world_));
     ergo_act_pack(d_act_, static_cast<size_t>(inter_max_), step_order_, slots, K, I, I_s,
                   xl_.routed_stride, xl_.shared_off, unit, act_wire, act_units, max_tokens_, tokens,
                   rank_, stream);
@@ -694,7 +703,8 @@ void ErgoMoeLayer::enqueue_down_cols(const ErgoMoeResident& w, const MoeExpertVi
     launch_exl3_moe_rotate_slots(nullptr, 0, d_ids_, step_order_, views, slots, K, shared_full_, E * 3, shared_full_,
                                  2, d_xh_down_, nullptr, stride, stream, g);
     launch_exl3_moe_slot_down_rows(d_xh_down_, stride, d_ids_, step_order_, step_runs_, views, out_loc_, w.down_bits,
-                                   w.shared_bits, routes, out_loc_, slots, K, E * 3, shared_full_, stream, exl3_.down_stages);
+                                   w.shared_bits, routes, out_loc_, slots, K, E * 3, shared_full_, stream,
+                                   exchange_stages(exl3_.down_stages, tokens, world_));
   } else {
     // Whole rows a batch at a time, the routed batches at the routed width
     // and the shared pieces at the shared width, each rotated into the

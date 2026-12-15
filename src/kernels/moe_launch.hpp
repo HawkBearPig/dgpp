@@ -285,9 +285,9 @@ DGPP_HD inline int moe_run_groups_max(int slots) { return slots / (kMoeRunTileRo
 // slot, from launch_moe_slot_order — a multi-token batch sorted by expert
 // so a shared expert's second read is an L2 hit. Null = identity. Results
 // are indexed by logical slot either way (bitwise identical).
-// `shared_early`: the shared expert's slots interleaved with the first
-// routed ones instead of last (the kernel's comment: compute over
-// L2-resident weights beside the routed DRAM stream).
+// `shared_early`: consume the prefetched shared matrix before eviction.
+// With `runs`, the shared slots form one leading run. Without `runs`,
+// interleave them with the first routed slots.
 // Negative positions produce -1 entries in the launch order. Slot consumers
 // skip those entries before reading any expert weights.
 // `runs` (nullable): runs[p] = the length of the equal-expert run starting

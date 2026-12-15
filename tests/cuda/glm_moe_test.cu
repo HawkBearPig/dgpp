@@ -1761,6 +1761,7 @@ DGPP_TEST(moe_slot_order_padding_fuzz) {
         require(slot >= 0 && slot < slots && pos[slot / (K + 1)] >= 0, "dispatch reads a closed slot");
         const int t = slot / (K + 1), j = slot % (K + 1);
         if (!early) require((p < tokens * K) == (j < K), "routed launch prefix contains a shared slot");
+        if (early) require((p < tokens) == (j == K), "shared run must precede the routed runs");
         keys[p] = j == K ? E : ids[t * K + j];
         ++seen[slot];
       }
@@ -1777,6 +1778,18 @@ DGPP_TEST(moe_slot_order_padding_fuzz) {
       }
       groups.resize(group_cap, -1);
       require(std::equal(groups.begin(), groups.end(), runs.begin() + slots), "EXL3 long-run launch list");
+      if (pass == 0) {
+        // A launch without run lengths still interleaves shared slots
+        // with the first routed ones. Pass zero has every token live.
+        dgpp::launch_moe_slot_order(di.as<int32_t>(), ord.as<int32_t>(), slots, K, E, nullptr,
+                                    /*shared_early=*/true, nullptr, dp.as<int64_t>());
+        std::vector<int32_t> interleaved(slots);
+        ord.download(interleaved.data(), ord.bytes);
+        for (int t = 0; t < tokens; ++t) {
+          require(interleaved[2 * t] == order[t], "early routed slot order");
+          require(interleaved[2 * t + 1] == order[tokens * K + t], "early shared slot order");
+        }
+      }
     }
   }
 }

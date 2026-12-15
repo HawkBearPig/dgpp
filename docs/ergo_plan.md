@@ -337,6 +337,9 @@ weight from memory instead of 16.
 the up projections with the squared ReLU and one for the down projections
 over the rows' nine slots each, sorted by expert so that rows sharing an
 expert stream it once. The down launch writes one row per route.
+With activation exchange on four ranks, a one-row step caps the up and
+down projections' asynchronous copy pipelines at four stages. Larger
+batches keep their configured stage caps.
 
 **Experts at prefill.** A longer batch takes the grouped form: the routes
 sorted by expert on the device and one grouped launch per projection, so
@@ -360,9 +363,12 @@ feed-forward fold: the next layer's norms, gates and `wqkv`. Beside the
 `wqkv` product, which then computes out of the cache: as much of `wo` as
 the cache holds next to it, and the rest behind it. Beside the `wo`
 product and the attention fold: the router and the shared expert's up
-projection. A single row runs its shared expert first, so the routed
-experts' streams do not push that matrix out before it is read. Results
-are bit-identical with the windows on or off.
+projection. With activation exchange, the shared slots form one run at
+the front of the order. Batches of up to 32 rows process that run in
+one or two 16-row tiles in the first launch, before the routed experts
+can evict the shared weights. Larger batches use a separate launch for
+long runs. A window during the activation gather fetches the shared down
+projection. Results are bit-identical with the windows on or off.
 
 ## 5. Caches
 
@@ -436,9 +442,19 @@ reference tool reads.
 
 ## 7. The decode step
 
-One row at W = 4 reads 7.55 GB a rank: 3.38 GB of routed experts, 1.59 GB
-of shared experts, 1.81 GB of attention projections, 0.26 GB of routers,
-0.40 GB of head and 0.10 GB of dense MLP. At the Spark's 233.6 GB/s read
+On the [v2 template](model_cards/Ergo-EXL3-3.08bpw-v2.md), a plain decode
+step at W = 4 uses about 7.31 GB of target matrix weights per rank. This
+estimate combines 4.06 GB of fixed projections and routers with 3.25 GB
+of routed experts, weighted by the checkpoint's calibration routes. The
+unpacked BF16 head raises the total to 7.58 GB. These are logical weight
+bytes. They exclude K/V reads, scales, activations and communication.
+During speculative decoding, verification rows can share expert weights
+and one head read can cover several emitted tokens.
+
+On the earlier 3.25 bpw pack, one row at W = 4 reads 7.55 GB a rank.
+This includes 3.38 GB of routed experts, 1.59 GB of shared experts,
+1.81 GB of attention projections, 0.26 GB of routers, 0.40 GB of head
+and 0.10 GB of dense MLP. At the Spark's 233.6 GB/s read
 ceiling that is 32.3 ms. The routed experts are known only once the router
 has run. Everything else is known ahead and is what the windows fetch.
 
@@ -902,8 +918,6 @@ Open levers, largest first:
   the experts share the memory system.
 * The shared expert's up projection runs as 16 unsplit blocks inside the
   slot launch and sets that launch's length on the 2-bit layers.
-* The shared expert's down projection is the one known-ahead matrix no
-  window reaches.
 
 ### Whole-expert parallelism
 

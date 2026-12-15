@@ -23,6 +23,27 @@ using exl3::kWindowK;
 using exl3::run_block_rows;
 using exl3::view_base_of;
 
+// Each token selects a given expert at most once, so a run cannot
+// exceed the token count. Through two tiles, let the block 16 positions
+// after a long run's leader compute its tail in the same launch. Both
+// tiles then see the prefetched shared weights before the routed stream
+// evicts them. Larger batches keep the separate long-run launch.
+constexpr int kPairedRows = 2 * kMoeRunTileRows;
+
+template <int kMT>
+__device__ __forceinline__ bool projection_run(const int32_t* runs, int slots, int top_k, int& p, int& rows) {
+  if constexpr (kMT == 1) {
+    if (runs && slots > kMoeRunTileRows * (top_k + 1) && slots <= kPairedRows * (top_k + 1)) {
+      p = static_cast<int>(blockIdx.y);
+      rows = runs[p];
+      if (rows == 0 && p >= kMoeRunTileRows) rows = runs[p - kMoeRunTileRows] - kMoeRunTileRows;
+      rows = min(rows, kMoeRunTileRows);
+      return rows > 0;
+    }
+  }
+  return run_block_rows<kMT>(runs, slots, &p, &rows);
+}
+
 // One 128-output block of one matrix of the run's expert: the core, then
 // the block's [kRows][128] pre-rotation tile in the stages. The shared
 // expert's matrix runs the shared width's core.
@@ -57,7 +78,7 @@ __global__ __launch_bounds__(kThreads) void exl3_moe_slot_up_relu2_kernel(
   dgpp_pdl_wait();
   extern __shared__ __align__(16) uint8_t smem[];
   int p, L;
-  if (!run_block_rows<kMT>(runs, slots, &p, &L)) return;
+  if (!projection_run<kMT>(runs, slots, top_k, p, L)) return;
   const int slot = order ? order[p] : p;
   if (slot < 0) return;
   bool shared = false;
@@ -96,7 +117,7 @@ __global__ __launch_bounds__(kThreads) void exl3_moe_slot_down_rows_kernel(
   dgpp_pdl_wait();
   extern __shared__ __align__(16) uint8_t smem[];
   int p, L;
-  if (!run_block_rows<kMT>(runs, slots, &p, &L)) return;
+  if (!projection_run<kMT>(runs, slots, top_k, p, L)) return;
   const int slot = order ? order[p] : p;
   if (slot < 0) return;
   bool shared = false;
@@ -215,7 +236,7 @@ void launch_exl3_moe_slot_up_relu2(const uint16_t* xh_u, size_t xh_stride, const
       launch_up_mt<kR, kS, 1, decltype(cap)::value>(xh_u, xh_stride, ids, order, runs, views, n_max, k, act,
                                                   act_stride, slots, top_k, shared_view_base, n_shared, stream);
     });
-    if (runs && slots / (top_k + 1) > kMoeRunTileRows)
+    if (runs && slots / (top_k + 1) > kPairedRows)
       launch_up_mt<kR, kS, 4>(xh_u, xh_stride, ids, order, runs, views, n_max, k, act, act_stride, slots, top_k,
                               shared_view_base, n_shared, stream);
   });
@@ -235,7 +256,7 @@ void launch_exl3_moe_slot_down_rows(const uint16_t* xh_d, size_t xh_stride, cons
       launch_down_mt<kR, kS, 1, decltype(cap)::value>(xh_d, xh_stride, ids, order, runs, views, n, out, out_stride,
                                                     slots, top_k, shared_view_base, n_shared, stream);
     });
-    if (runs && slots / (top_k + 1) > kMoeRunTileRows)
+    if (runs && slots / (top_k + 1) > kPairedRows)
       launch_down_mt<kR, kS, 4>(xh_d, xh_stride, ids, order, runs, views, n, out, out_stride, slots, top_k,
                                 shared_view_base, n_shared, stream);
   });

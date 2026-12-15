@@ -55,6 +55,11 @@ class Bf12Companions {
   // rows. Synchronizes `stream`; call after the load, before any capture.
   bool pack(const uint16_t* weight, int64_t n, int64_t k, CublasLtGemm& gemm, cudaStream_t stream);
 
+  // A single matrix used directly by a kernel, without a GEMM registry
+  // or expansion scratch. Returns an empty view if the matrix stays bf16.
+  // The owner keeps the device storage and drops its host staging buffer.
+  Bf12Matrix pack_single(const uint16_t* weight, int64_t n, int64_t k, cudaStream_t stream);
+
   // pack(), then — under bf12-only residency — the matrix's own bytes go
   // back through `release` (the loader's release_packed for this matrix:
   // const void* -> bytes freed, 0 when it was not granted aside) and the
@@ -88,6 +93,7 @@ class Bf12Companions {
   void log_summary(int rank, double seconds) const;
 
  private:
+  Bf12Matrix pack_matrix(const uint16_t* weight, int64_t n, int64_t k, cudaStream_t stream);
   std::vector<void*> allocs_;
   std::vector<uint16_t> host_;
   size_t matrices_ = 0, kept_ = 0, raw_bytes_ = 0, packed_bytes_ = 0, escapes_ = 0, raw_rows_ = 0;

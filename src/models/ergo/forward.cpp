@@ -18,12 +18,24 @@
 namespace dgpp {
 namespace {
 
+bool pack_head(const ErgoConfig& cfg) {
+  return cfg.exact_top && Bf12Companions::enabled() && cfg.hidden_size % kBf12Super == 0;
+}
+
 // DSpark can reuse the target head. Keep the same logits path for
 // drafts, ordinary decode and packed verification rows.
-void project_ergo_logits(const ErgoGlobalsResident& globals, const ErgoGemmWorkspace& gw, const uint16_t* hidden,
-                         float* logits, int rows, int hidden_size, cudaStream_t stream) {
+void project_ergo_logits(const ErgoGlobalsResident& globals, const Bf12Matrix& packed, const ErgoGemmWorkspace& gw,
+                         const uint16_t* hidden, float* logits, int rows, int hidden_size, cudaStream_t stream) {
   const int vocab = globals.lm_vocab_count;
-  if (globals.bf16_head) {
+  if (packed.packed) {
+    // The pipelined form preserves the unsplit BF16 accumulation chain.
+    // Diagnostic forwards can ask for more than a decode batch of logits.
+    for (int i = 0; i < rows; i += kMmaGemvMaxRows) {
+      const MmaBf12Problem p{hidden + static_cast<size_t>(i) * hidden_size, packed,
+                             logits + static_cast<size_t>(i) * vocab};
+      launch_mma_gemv_bf12_multi(&p, 1, true, hidden_size, std::min(rows - i, kMmaGemvMaxRows), hidden_size, stream);
+    }
+  } else if (globals.bf16_head) {
     launch_mma_gemv_bf16_f32(hidden, hidden_size, globals.bf16_head, logits, rows, vocab, hidden_size, vocab, stream);
   } else {
     launch_exl3_gemm_f32(hidden, hidden_size, globals.lm_head, logits, rows, vocab, hidden_size, vocab,
@@ -159,6 +171,17 @@ ErgoModel::ErgoModel(const ErgoConfig& cfg, const std::string& checkpoint_dir, i
   loader_.set_reader_stream(stream_);
   const int H = cfg_.hidden_size;
   globals_ = loader_.load_globals();
+  // Pack before loading the layers, while there is room for the host
+  // encoder. Keep the original grant if the matrix doesn't compress.
+  if (globals_.bf16_head && pack_head(cfg_)) {
+    packed_head_ = head_storage_.pack_single(globals_.bf16_head, globals_.lm_vocab_count, H, stream_);
+    if (packed_head_.packed) {
+      const size_t released = loader_.release_packed(-1, globals_.bf16_head);
+      if (released) globals_.bf16_head = nullptr;
+      DGPP_LOG_INFO("ergo rank {}: lossless bf12 head, {} packed bytes, {} bf16 bytes released", tp_rank,
+                    head_storage_.packed_bytes(), released);
+    }
+  }
   // A resident stack is whole before any cache exists: the loader's
   // staging mirror and the shard mappings go back first, so the caches
   // take their place instead of standing beside them.
@@ -357,7 +380,7 @@ ErgoModel::ErgoModel(const ErgoConfig& cfg, const std::string& checkpoint_dir, i
         host.exl3_ws_bytes = kDraftWorkspaceBytes;
       }
       host.head = [this](const uint16_t* hidden, float* out, int rows) {
-        project_ergo_logits(globals_, gw_, hidden, out, rows, cfg_.hidden_size, stream_);
+        project_ergo_logits(globals_, packed_head_, gw_, hidden, out, rows, cfg_.hidden_size, stream_);
       };
       df_.init(host, *draft,
                load_ergo_dspark(*draft, draft_dir, stream_, tp_rank, tp_world_, draft_fp8, draft_row0,
@@ -471,6 +494,10 @@ ErgoModel::MemoryPlan ErgoModel::plan_memory(const ErgoConfig& cfg, int max_toke
     plan.add("model weights (one streamed layer + globals)",
              largest + ErgoLayerStream::globals_bytes(cfg, tp_rank, tp_world, head));
   }
+  // In bf12-only residency the original grant covers either the packed
+  // head or a matrix kept raw. Streaming loaders retain the raw grant.
+  if (pack_head(cfg) && (residency != ErgoResidency::Resident || !Bf12Companions::packed_only()))
+    plan.add("lossless bf12 output head", Bf12Companions::planned_bytes(V, H));
   const size_t before_caches = plan.total_bytes();
   plan.add("streaming GEMM workspace", gemm_ws_bytes(cfg, geo));
   plan.add(kv_format == LatentFormat::kFp8 ? "kv cache pool (K/V fp8 rows, the full layers)"
@@ -763,6 +790,12 @@ void ErgoModel::enqueue_moe_exchange(const ErgoLayerResident& r, int T, const Wa
   const MoeExpertView* views = views_of(r, rows.capture);
   const int32_t* act_units = gather_layout(act_map_, act_unit, T, rows.capture);
   moe_->enqueue_up_pieces(r.moe_w, views, x_, T, act_wire_, act_units, routes_, stream_, positions);
+  if (rows.decode && prefetch_.enabled() && loader_.residency() == ErgoResidency::Resident) {
+    // The first down run is the shared expert. Read it while the ranks
+    // exchange their up projections, before the down kernel needs it.
+    prefetch_.open_window(stream_, prefetch_window_bytes_, ffn_rate_);
+    prefetch_matrix(r.moe_w.shared_down);
+  }
   if (rows.capture || rows.decode || !gather_sparse_activations(act_units, T))
     gather(act_wire_, act_map_, act_unit, T, rows.capture);
   moe_->enqueue_down_cols(r.moe_w, views, T, act_wire_, act_units, routes_, squares_, stream_, positions);
@@ -876,7 +909,9 @@ void ErgoModel::prefetch_attention_side(int layer) {
   if (layer >= cfg_.num_hidden_layers) {
     prefetch_.open_window(stream_, prefetch_window_bytes_, attention_rate_);
     prefetch_.add(globals_.final_norm, H * 4);
-    if (globals_.bf16_head)
+    if (packed_head_.packed)
+      prefetch_.add_isolated(packed_head_.packed, bf12_packed_bytes(packed_head_.n, packed_head_.k));
+    else if (globals_.bf16_head)
       prefetch_.add(globals_.bf16_head, static_cast<size_t>(globals_.lm_vocab_count) * H * 2);
     else
       prefetch_matrix(globals_.lm_head);
@@ -1148,7 +1183,7 @@ ErgoModel::Outputs ErgoModel::run_rows(const RowRun& run) {
   const int V = lm_vocab_count_;
   const bool packed_logits = project_head_rows(run, [&](int input_row, int output_row, int n) {
     if (V == 0) return;
-    project_ergo_logits(globals_, gw_, h_ + static_cast<size_t>(input_row) * H,
+    project_ergo_logits(globals_, packed_head_, gw_, h_ + static_cast<size_t>(input_row) * H,
                          logits_ + static_cast<size_t>(output_row) * V, n, H, stream_);
   });
   if (df_.on()) df_.store_features(T, in.req_ids, in.pos);
