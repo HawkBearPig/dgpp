@@ -180,6 +180,7 @@ void open_ops_file(dgpp::serve::OpStreamObserver* oplog,
 }
 
 struct ServeKnobs {
+  std::string checkpoint_id;  // Hugging Face repository before any API model alias
   size_t tokenizer_word_cache_entries = 0;
   dgpp::serve::FileInputConfig file_inputs;
   int world = 1;  // dgpp_build_info's world_size
@@ -1851,14 +1852,15 @@ int serve_openai(dgpp::sched::SchedulerEngine* engine, int64_t vocab_size,
   DGPP_LOG_INFO(
       "serve: tokenizer word cache {} entries (0 disables it; at most 256 mapped bytes per word)",
       k.tokenizer_word_cache_entries);
-  // The prompt renderer: the checkpoint's chat_template.jinja, or the
-  // DeepSeek-V4.1 encoder's format (no Jinja ships with that model).
+  // DeepSeek's reference is its encoder, even when the release includes
+  // a Jinja example.
   std::optional<dgpp::text::ChatTemplate> tpl;
   std::unique_ptr<dgpp::serve::ModelFrontend> frontend;
   uint64_t template_hash = 0;
   if (family_name == "deepseek_v41") {
-    frontend = std::make_unique<dgpp::serve::Dsv41Frontend>(&tok);
-    template_hash = dgpp::text::Dsv41Prompt::source_hash();
+    const auto encoding = dgpp::text::Dsv41Prompt::encoding_for_checkpoint(ckpt, k.checkpoint_id);
+    frontend = std::make_unique<dgpp::serve::Dsv41Frontend>(&tok, encoding);
+    template_hash = dgpp::text::Dsv41Prompt::source_hash(encoding);
     DGPP_LOG_INFO("serve: tokenizer {:#x}, the DeepSeek-V4.1 prompt renderer {:#x}", tok.revision_hash(),
                   template_hash);
   } else if (family_name == "deepseek_v4") {
@@ -4563,6 +4565,7 @@ int main(int argc, char** argv) {
     };
 
     ServeKnobs knobs;
+    knobs.checkpoint_id = model_id;
     knobs.http_port = port;
     knobs.tokenizer_word_cache_entries = tokenizer_word_cache_entries;
     knobs.http_bind = http_bind;

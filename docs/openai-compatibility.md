@@ -257,6 +257,12 @@ names and descriptions agree with constrained decoding. Set
 `DGPP_TOOLS_RAW=1` in the server environment before startup if a client
 needs additional tool metadata rendered verbatim.
 
+On [DeepSeek-V4.1-Flash-1214](model_cards/DeepSeek-V4.1-Flash-1214.md#chat-encoding),
+chat messages, tool schemas and tool results can quote control markers
+such as `<think>`, `<｜User｜>` and `｜DSML｜` as ordinary text. The server
+preserves the control tokens it inserts around these fields. Raw
+`/v1/completions` prompts still use the full tokenizer.
+
 ## Custom tools
 
 Tools accept OpenAI's `{ "type": "custom", "custom": { "name": "code_exec",

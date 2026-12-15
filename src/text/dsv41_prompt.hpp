@@ -1,8 +1,7 @@
 #pragma once
 // The DeepSeek-V4.1 prompt renderer (docs/deepseek_v41_flash_plan.md G6):
-// the checkpoint ships no chat_template.jinja — `encoding/encoding.py`
-// (its `encode_messages`, text-only) is the reference, and this is that
-// function over the service's template globals. The prompt format
+// `encoding/encoding.py` (its `encode_messages`, text-only) is the reference,
+// including on Flash-1214, which also ships a Jinja example. The prompt format
 // (encoding/README.md):
 //   <｜begin▁of▁sentence｜>[<｜System｜>[effort prefix]{system}]
 //   <｜User｜>{user}<｜Assistant｜><think>{reasoning}</think>{content}[\n\n<｜DSML｜ calls>...]<｜end▁of▁sentence｜>
@@ -30,20 +29,30 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "loaders/minijson.hpp"
 
 namespace dgpp::text {
 
+class Tokenizer;
+
 class Dsv41Prompt {
  public:
+  enum class Encoding { kLegacy, kLiteral };
+  static Encoding encoding_for_checkpoint(const std::string& checkpoint, std::string_view model_id);
+
   // The service's globals: "messages" (the normalized OpenAI array; roles
   // system / user / assistant / tool), optional "tools" (the OpenAI
   // array), "reasoning_effort" (a string or an integer), "clear_thinking"
   // and "enable_thinking" (bools). Throws std::runtime_error naming the
   // offending field on anything the reference refuses (an unknown role,
   // image content, a namespace conflict).
-  static std::string render(const minijson::Value& globals);
+  static std::string render(const minijson::Value& globals, Encoding encoding = Encoding::kLegacy);
+  // Flash-1214's tokenize_prompt preserves control-token boundaries that
+  // are lost in render()'s display string. Earlier releases tokenize the
+  // entire rendered string, including added-token spellings in messages.
+  static std::vector<int64_t> encode(const Tokenizer& tok, const minijson::Value& globals, Encoding encoding);
   // One OpenAI tool entry's name as the schema lists it and the model
   // writes it in a DSML invoke: "namespace::name" when a namespace is
   // present (the entry's or the function's; a "ns::name" in the name
@@ -54,7 +63,7 @@ class Dsv41Prompt {
   static bool reads(std::string_view name);
   // The renderer's revision (the prefix cache's key stands on it, as on a
   // Jinja template's source hash): bumped whenever the render changes.
-  static uint64_t source_hash();
+  static uint64_t source_hash(Encoding encoding = Encoding::kLegacy);
 
   static constexpr const char* kBos = "<｜begin▁of▁sentence｜>";
   static constexpr const char* kEos = "<｜end▁of▁sentence｜>";

@@ -424,6 +424,10 @@ Python directly works in a fresh shell without activation.
 To download a model without a deployment, use `--model ORG/NAME` in place
 of `--config "$CONFIG"`. This uses the configured Hub directory and skips SSH.
 
+DeepSeek-V4.1-Flash-1214 also needs an
+[Engram file generated from its tokenizer](model_cards/DeepSeek-V4.1-Flash-1214.md#prepare-the-checkpoint).
+Prepare it once in the active snapshot before serving.
+
 For a gated or private model, use a read token from an account with access
 to the repository. For example, if rank 0 has a local `.hf_token` file
 containing only the token, run

@@ -2753,6 +2753,14 @@ format. Unsupported input modalities and request fields are rejected
 with errors naming the parameter. Supported schema constraints and
 tool-choice rules are enforced through token masks as described in §10.
 
+DeepSeek-V4.1-Flash-1214's frontend emits the control tokens for turns,
+reasoning and tool calls directly. It tokenizes the text between them with
+added-token matching disabled, so a quoted marker stays literal. Assistant
+history can also contain the checkpoint's eight grounding markers. The
+[1214 encoder](docs/model_cards/DeepSeek-V4.1-Flash-1214.md#chat-encoding)
+has a distinct prefix cache key. Earlier V4.1 releases tokenize the entire
+rendered prompt.
+
 Before rendering, assistant `thinking` content parts are folded into owned
 `reasoning_content` storage unless an explicit string already supplies it.
 Null reasoning is treated as absent. Redacted thinking and signatures are
