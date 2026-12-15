@@ -3,6 +3,33 @@
 The history by milestone. `PLAN.md` has the milestones' exit gates;
 project procedures and design guidance live in `docs/`.
 
+## v0.4.3 — 2026-12-15
+
+- **DeepSeek-V4.1-Flash-1214 runs on four Sparks.** The
+  [template](deploy/cluster_deepseek-v4.1-flash-1214_mxfp4-fp8_w4.example.json)
+  shares 1,048,576 KV tokens across six request slots. Chat messages can
+  quote control markers as plain text. The binary package includes the
+  [Engram metadata tool](docs/model_cards/DeepSeek-V4.1-Flash-1214.md#prepare-the-checkpoint).
+- **DeepSeek and Qwen can keep embedding lookups on local NVMe.** Set
+  [`DGPP_NGRAM_CACHE_DIR`](docs/configuration.md#local-n-gram-tables) in
+  `.env` to copy each rank's Engram or n-gram rows and scales on first
+  use. Later starts verify and reuse the files. Leaving it unset keeps
+  the original checkpoint reads. Setup preserves implicit cache locations
+  on upgrade and preflight respects `XDG_CACHE_HOME` for resident images.
+- **Nodes can share a Hugging Face cache over NFS.** Set
+  [`DGPP_HF_CACHE_MODE=shared`](docs/getting-started.md) to verify each
+  peer's snapshot over SSH. Separate caches remain the default. Setup
+  and the downloader accept a private `--token-file` on rank 0 for gated
+  checkpoints.
+- **Clients can discover the effective context window** through
+  [the models API](docs/openai-compatibility.md#chat-completions). Chat
+  and Completions fit omitted output budgets to the remaining space and
+  report token counts when an explicit limit is too large.
+- Lookup drafting indexes repeated text within a request. The
+  [engine settings](docs/configuration.md) add optional sliding-window
+  KV storage for Inkling 2 and attention input taps for compatible
+  Qwen DFlash2 drafts. Both are off by default.
+
 ## v0.4.2 — 2026-12-13
 
 - **The four-node Ergo EXL3 v2 template holds 80% more KV tokens.**
