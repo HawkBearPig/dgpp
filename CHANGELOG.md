@@ -3,6 +3,21 @@
 The history by milestone. `PLAN.md` has the milestones' exit gates;
 project procedures and design guidance live in `docs/`.
 
+## v0.4.4 — 2026-12-15
+
+- **DeepSeek-V4.1-Flash-1214 verifies drafts per request.** The updated
+  [four-node template](deploy/cluster_deepseek-v4.1-flash-1214_mxfp4-fp8_w4.example.json)
+  chooses zero to five drafts for each active request. Existing
+  deployments keep their configured schedule. Resident weight images
+  and local Engram files retain their paths and cache keys.
+- **DeepSeek V4.1 decode shares work in the residual mixer.** The
+  kernel reuses normalization and coefficient loads while keeping
+  the original reduction order. The [four-node comparison](docs/model_cards/DeepSeek-V4.1-Flash-1214.md#four-node-performance)
+  measured a 12.8% increase in geometric-mean decode throughput
+  at eight clients over v0.4.3. All 225 greedy responses matched.
+  The [full campaign](docs/benchmarks.md) includes cold prefill,
+  long contexts, quality and fixed draft depths 1–5.
+
 ## v0.4.3 — 2026-12-15
 
 - **DeepSeek-V4.1-Flash-1214 runs on four Sparks.** The
