@@ -13,6 +13,7 @@ inline std::string numerical_environment() {
                                        "DGPP_ROCE_PEER_DEVICES",
                                        "DGPP_RESIDENT_CACHE_DIR",
                                        "DGPP_RESIDENT_CACHE_VERIFY",
+                                       "DGPP_NGRAM_CACHE_DIR",
                                        "DGPP_LOG_LEVEL",
                                        "DGPP_MLOCK",
                                        "DGPP_NO_SWAP",

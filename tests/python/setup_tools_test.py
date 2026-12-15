@@ -277,6 +277,22 @@ class SetupToolsTest(unittest.TestCase):
         return {**self.env, "PATH": str(binaries) + os.pathsep + os.environ["PATH"],
                 "DGPP_TEST_PEER_HOME": str(peer)}
 
+    @unittest.skipUnless(shutil.which("rsync"), "rsync integration requires rsync")
+    def test_existing_site_syncs_separate_hubs_with_identical_home_relative_paths(self):
+        # The same ~/hub setting on both nodes still means two caches.
+        env = self.local_transport()
+        self.env_file.write_text('DGPP_NODES="127.0.0.1 fake-peer"\nDGPP_SSH_USER="tester"\nHF_HUB_CACHE="~/hub"\n')
+        self.config.write_text(json.dumps({"model": "org/model", "world_size": 2}))
+        peer = self.root / "peer/hub"
+        with patch.dict(os.environ, env, clear=True), patch.object(download_model, "download") as hub:
+            download_model.main(["--config", str(self.config), "--sync-only"])
+            download_model.main(["--config", str(self.config), "--verify-only"])
+            hub.assert_not_called()
+        copied = cluster_doctor.cached_snapshot("org/model", peer) / "model.safetensors"
+        self.assertEqual(copied.read_bytes(), (self.snapshot / "model.safetensors").read_bytes())
+        self.assertFalse(copied.samefile(self.snapshot / "model.safetensors"))
+        self.assertFalse(list(self.root.rglob("*.ngram")))
+
     def test_shared_hub_download_sync_and_verify_without_rsync(self):
         env = self.local_transport()
         env["HF_TOKEN"] = "exported-secret"

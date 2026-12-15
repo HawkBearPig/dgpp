@@ -35,6 +35,7 @@
 #include "models/dsv41/engram_tables.hpp"
 #include "models/dsv41/loader.hpp"
 #include "models/exl3_matrix.hpp"
+#include "ngram_cache_fixture.hpp"
 
 namespace {
 namespace fs = std::filesystem;
@@ -335,6 +336,42 @@ DGPP_TEST(dsv41_loader_globals_slices) {
   Dsv41LayerStream::set_embed_vocab_sharded(false);
 }
 
+DGPP_TEST(dsv41_loader_ngram_cache_maps_only_each_ranks_hash_buckets) {
+  dgpp::test::NgramCacheFixture cache;
+  const auto fx = write_fixture();
+  const auto sc = dsv41fx::fixture_sidecar(fx.cfg, fx.dir);
+  const int width = fx.cfg.engram_head_dim;
+  for (int rank = 0; rank < 4; ++rank) {
+    Dsv41LayerStream stream(fx.cfg, fx.dir, rank, 4, dgpp::Dsv41Residency::Streaming,
+                            dgpp::Dsv41HeadSharding::VocabSharded);
+    const auto& tables = stream.load_engram_tables();
+    for (int l = 0; l < sc.layers(); ++l) {
+      const auto& table = *tables.tables[l];
+      const auto prefix = dgpp::dsv41_layer_prefix(fx.cfg, sc.layer_ids[l]) + "engram.embed.";
+      const auto codes = fx.bytes(prefix + "weight"), scales = fx.bytes(prefix + "scale");
+      require(table.mapped_bytes() < codes.size(), "only rank-local Engram rows mapped");
+      for (int g = 0; g < sc.ngrams(); ++g) {
+        const int h = tables.head_begin;
+        const auto first = sc.offset(l, g, h);
+        const auto last = first + sc.prime(l, g, h) - 1;  // fixture has one head per rank
+        for (int64_t row = first; row <= last; ++row) {
+          require(!std::memcmp(table.payload_row(row), codes.data() + row * width, width),
+                  "cached Engram payload");
+          require(!std::memcmp(table.scale_row(row), scales.data() + row * (width / 32), width / 32),
+                  "cached Engram scales");
+        }
+        bool refused = false;
+        try {
+          (void)table.payload_row(sc.offset(l, g, (h + 1) % sc.n_heads));
+        } catch (const std::out_of_range&) {
+          refused = true;
+        }
+        require(refused, "a different head must not alias a cached row");
+      }
+    }
+  }
+}
+
 DGPP_TEST(dsv41_loader_engram_tables_mmap_and_gather) {
   const Fixture fx = write_fixture();
   const Dsv41TextConfig& cfg = fx.cfg;
@@ -428,8 +465,14 @@ DGPP_TEST(dsv41_loader_resident_mode_and_image_round_trip) {
     require(s.sources_released() && s.staging_released(), "the mappings and the staging mirror go together");
   }
   {
+    // Enabling local table storage on a later boot must keep using the
+    // entire image written by the original checkpoint-backed loader.
+    dgpp::test::NgramCacheFixture ngram;
+    const auto sidecar = dsv41fx::fixture_sidecar(fx.cfg, fx.dir);
     Dsv41LayerStream s(fx.cfg, fx.dir, 1, 2, dgpp::Dsv41Residency::Resident, dgpp::Dsv41HeadSharding::VocabSharded,
                        /*resident_mtp=*/true);
+    (void)s.load_engram_tables(&sidecar);
+    require(!fs::is_empty(ngram.dir.path()), "the local Engram cache was not used");
     const uint64_t before = s.source_bytes_read();
     for (int l = 0; l < layers; ++l) {
       const auto& r = s.load_layer(l);
@@ -437,7 +480,7 @@ DGPP_TEST(dsv41_loader_resident_mode_and_image_round_trip) {
       require(device_bytes(span.first, span.second) == built[static_cast<size_t>(l)], "restored layer bitwise the built one");
       check_layer(fx, s, r);
     }
-    require(s.image_layers_restored() == layers && s.source_bytes_read() == before,
+    require(s.image_layers_restored() == layers && !s.image_layers_captured() && s.source_bytes_read() == before,
             "every layer restored from the image, no source reads");
     const dgpp::Dsv41ReplicatedDigest d = s.hash_replicated();
     require(d.layer.size() == static_cast<size_t>(layers) && d.tensors > 0, "digest shape");
@@ -523,7 +566,11 @@ DGPP_TEST(dsv41_loader_engram_sidecar_loads_and_refuses_by_name) {
   require(refused, "a missing sidecar names the generator");
 }
 
-int main() { return dgpp::test::run_all(); }
+int main() {
+  // Only the cache-specific tests should write local table files.
+  ::unsetenv("DGPP_NGRAM_CACHE_DIR");
+  return dgpp::test::run_all();
+}
 
 // ---- the EXL3 pack (2026-10-22, docs/deepseek_v41_flash_exl3_plan.md §4-5) ----
 // The tiny EXL3 pack: every matrix an EXL3 quadruple re-tiled n-tile-major
@@ -838,6 +885,20 @@ DGPP_TEST(dsv41_loader_exl3_engram_tables_from_the_source_directory) {
               "exl3: a table row read from the source directory");
       for (int l = 0; l < fx.cfg.max_layer(); ++l) check_layer_exl3(fx, s, s.load_layer(l));
     }
+  }
+  // A pack can keep both the tables and the hash sidecar in the source
+  // snapshot. The local file still contains only this rank's buckets.
+  {
+    dgpp::test::NgramCacheFixture cache;
+    const auto sc = dsv41fx::fixture_sidecar(fx.cfg, tables);
+    Dsv41LayerStream s(fx.cfg, fx.dir, 3, 4, dgpp::Dsv41Residency::Streaming,
+                       dgpp::Dsv41HeadSharding::VocabSharded);
+    const auto& t = s.load_engram_tables();
+    const auto row = sc.offset(0, 0, t.head_begin);
+    const auto codes = fx.bytes(dgpp::dsv41_layer_prefix(fx.cfg, sc.layer_ids[0]) + "engram.embed.weight");
+    require(!fs::is_empty(cache.dir.path()) && t.tables[0]->mapped_bytes() < codes.size() &&
+                !std::memcmp(t.tables[0]->payload_row(row), codes.data() + row * fx.cfg.engram_head_dim,
+                             fx.cfg.engram_head_dim), "EXL3 cache reads the selected Engram source");
   }
   Dsv41LayerStream::set_engram_source_dir("");
 }

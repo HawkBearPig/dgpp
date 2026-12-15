@@ -261,6 +261,14 @@ from checkpoint shards. `DGPP_RESIDENT_CACHE`,
 `DGPP_RESIDENT_CACHE_DIR` and `DGPP_RESIDENT_CACHE_VERIFY` control the
 cache; see [operations](docs/operations.md).
 
+The optional [local n-gram cache](docs/configuration.md#local-n-gram-tables)
+stores each rank's embedding rows and block scales separately from the
+layer images. Loaders translate global hash IDs into offsets in these
+files. A writer locks one entry, copies the selected checkpoint ranges,
+then synchronizes and renames the file. A reader checks the source identity
+and the local CRC32C before reuse. DeepSeek and Qwen can map the files
+directly. Qwen can also upload the rows to device memory.
+
 Before allocation, the serving application checks a memory plan covering
 weights, caches, activations, scratch and engine buffers. The loader also
 checks its resident footprint plus 8 GiB of headroom. Memory locking is

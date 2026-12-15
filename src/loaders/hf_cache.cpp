@@ -61,9 +61,16 @@ std::string default_cache_root() {
   return std::string(home) + "/.cache/huggingface/hub";
 }
 
-std::string model_dir_in_root(const std::string& cache_root,
-                              const std::string& model_id,
-                              std::string* error) {
+namespace {
+
+std::string snapshot_dir(const std::string& cache_root, const std::string& model_id,
+                         std::string* error) {
+  if (cache_root.empty()) {
+    *error =
+        "cannot locate the hub cache (HF_HUB_CACHE, HF_HOME, and the home "
+        "directory are all unavailable)";
+    return {};
+  }
   if (model_id.empty() || model_id.front() == '/' || model_id.back() == '/') {
     *error = "malformed model id '" + model_id + "'";
     return {};
@@ -110,6 +117,16 @@ std::string model_dir_in_root(const std::string& cache_root,
     snapshot = found[0];
   }
 
+  return snapshot.string();
+}
+
+}  // namespace
+
+std::string model_dir_in_root(const std::string& cache_root,
+                              const std::string& model_id,
+                              std::string* error) {
+  const fs::path snapshot = snapshot_dir(cache_root, model_id, error);
+  if (snapshot.empty()) return {};
   // The GLM loader needs config.json in the snapshot; a broken symlink or a
   // half-finished blob fails HERE, in the cache's vocabulary, instead of
   // deep inside safetensors parsing.
@@ -122,14 +139,11 @@ std::string model_dir_in_root(const std::string& cache_root,
 }
 
 std::string model_dir(const std::string& model_id, std::string* error) {
-  const std::string root = default_cache_root();
-  if (root.empty()) {
-    *error =
-        "cannot locate the hub cache (HF_HUB_CACHE, HF_HOME, and the home "
-        "directory are all unavailable)";
-    return {};
-  }
-  return model_dir_in_root(root, model_id, error);
+  return model_dir_in_root(default_cache_root(), model_id, error);
+}
+
+std::string table_dir(const std::string& model_id, std::string* error) {
+  return snapshot_dir(default_cache_root(), model_id, error);
 }
 
 }  // namespace hf

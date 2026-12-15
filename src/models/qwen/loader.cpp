@@ -30,6 +30,7 @@
 #include "common/cuda_check.hpp"
 #include "common/log.hpp"
 #include "loaders/gptq_repack.hpp"
+#include "loaders/ngram_cache.hpp"
 
 namespace dgpp {
 namespace {
@@ -1706,9 +1707,9 @@ void QwenNgramTableMmap::map_plane(Plane& plane, std::unordered_map<std::string,
 }
 
 QwenNgramTableMmap::QwenNgramTableMmap(std::vector<Part> parts, int64_t capacity, int row_bytes,
-                                       std::vector<Part> scale_parts, int scale_row_bytes)
-    : capacity_(capacity), row_bytes_(row_bytes), scale_row_bytes_(scale_row_bytes) {
-  if (capacity_ <= 0 || row_bytes_ <= 0 || parts.empty())
+                                       std::vector<Part> scale_parts, int scale_row_bytes, int64_t row_begin)
+    : row_begin_(row_begin), capacity_(capacity), row_bytes_(row_bytes), scale_row_bytes_(scale_row_bytes) {
+  if (row_begin_ < 0 || capacity_ <= 0 || row_bytes_ <= 0 || parts.empty())
     throw std::invalid_argument("QwenNgramTableMmap: empty geometry");
   if ((scale_row_bytes_ > 0) != !scale_parts.empty() || (scale_row_bytes_ > 0 && scale_parts.size() != parts.size()))
     throw std::invalid_argument("QwenNgramTableMmap: the scale plane must mirror the code parts");
@@ -1732,8 +1733,10 @@ QwenNgramTableMmap::~QwenNgramTableMmap() {
 }
 
 const uint8_t* QwenNgramTableMmap::plane_row(const Plane& plane, int64_t row) const {
-  const int64_t s = row / capacity_, r = row - s * capacity_;
-  if (row < 0 || s >= static_cast<int64_t>(plane.parts.size()) || r >= plane.parts[static_cast<size_t>(s)].rows)
+  if (row < row_begin_) throw std::out_of_range("QwenNgramTableMmap: row before the mapped table");
+  const int64_t local = row - row_begin_;
+  const int64_t s = local / capacity_, r = local - s * capacity_;
+  if (s >= static_cast<int64_t>(plane.parts.size()) || r >= plane.parts[static_cast<size_t>(s)].rows)
     throw std::out_of_range("QwenNgramTableMmap: row " + std::to_string(row) + " outside the table");
   return plane.part_base[static_cast<size_t>(s)] + static_cast<size_t>(r) * static_cast<size_t>(plane.row_bytes);
 }
@@ -1866,70 +1869,100 @@ const QwenNgramTableResident& QwenLayerStream::load_ngram_table() {
   table_.row_begin = row_begin;
   table_.rows = rows;
   table_.head_dim = static_cast<int>(hd);
-  if (g_ngram_table_mmap) {
-    // The table stays in its shard(s): the parts' file offsets, mapped by
-    // the table object; the resident view keeps the geometry and the scale
-    // (the staged gather's), the device pointers null.
-    std::vector<QwenNgramTableMmap::Part> parts, scale_parts;
+  const int64_t cap = qwen_ngram_shard_capacity(cfg_);
+  const int64_t row_end = row_begin + rows;
+  const size_t bytes = static_cast<size_t>(rows) * (code_bytes + scale_bytes);
+  // Keep the original per-shard read order for a direct device load.
+  // Each rank owns a contiguous interval across the split table.
+  auto visit_local = [&](auto visit) {
     for (int s = 0; s < cfg_.split_ngram_parts; ++s) {
+      const int64_t start = static_cast<int64_t>(s) * cap;
+      const int64_t lo = std::max(row_begin, start);
+      const int64_t hi = std::min(row_end, start + qwen_ngram_shard_rows(cfg_, s));
+      if (lo >= hi) continue;
       const std::string sp = p + "ngram_embedding.shard_" + std::to_string(s);
-      const TensorInfo& t = tensor(sp + ".weight");
-      if (!t.owner) throw std::runtime_error("qwen loader: tensor not in checkpoint: " + sp + ".weight");
-      parts.push_back(QwenNgramTableMmap::Part{t.owner->path(), t.data_begin, t.shape[0]});
-      if (fp4) {
-        const TensorInfo& ts = tensor(sp + ".weight_scale");
-        if (!ts.owner) throw std::runtime_error("qwen loader: tensor not in checkpoint: " + sp + ".weight_scale");
-        scale_parts.push_back(QwenNgramTableMmap::Part{ts.owner->path(), ts.data_begin, ts.shape[0]});
+      visit(tensor(sp + ".weight"), (lo - start) * code_bytes, (hi - lo) * code_bytes, false);
+      if (fp4)
+        visit(tensor(sp + ".weight_scale"), (lo - start) * scale_bytes, (hi - lo) * scale_bytes, true);
+    }
+  };
+  std::string cached;
+  if (const auto dir = ngram_cache_dir(); !dir.empty()) {
+    // The cache file has the device layout: all codes, then all scales.
+    std::vector<NgramExtent> extents, scales;
+    size_t total = 0;
+    visit_local([&](const TensorInfo& t, size_t offset, size_t n, bool scale) {
+      if (!t.owner || offset + n > t.nbytes())
+        throw std::runtime_error("qwen loader: invalid n-gram part: " + t.name);
+      (scale ? scales : extents).push_back({t.owner->path(), t.data_begin + offset, n});
+      total += n;
+    });
+    if (total != bytes) throw std::runtime_error("qwen loader: incomplete n-gram table");
+    extents.insert(extents.end(), scales.begin(), scales.end());
+    cached = cache_ngram_table(dir, extents);
+  }
+  if (g_ngram_table_mmap) {
+    std::vector<QwenNgramTableMmap::Part> parts, scale_parts;
+    if (!cached.empty()) {
+      parts.push_back({cached, 0, rows});
+      if (fp4) scale_parts.push_back({cached, static_cast<size_t>(rows) * code_bytes, rows});
+    } else {
+      for (int s = 0; s < cfg_.split_ngram_parts; ++s) {
+        const std::string sp = p + "ngram_embedding.shard_" + std::to_string(s);
+        auto part = [&](const TensorInfo& t) {
+          if (!t.owner) throw std::runtime_error("qwen loader: tensor not in checkpoint: " + t.name);
+          return QwenNgramTableMmap::Part{t.owner->path(), t.data_begin, t.shape[0]};
+        };
+        parts.push_back(part(tensor(sp + ".weight")));
+        if (fp4) scale_parts.push_back(part(tensor(sp + ".weight_scale")));
       }
     }
-    mmap_table_ = std::make_unique<QwenNgramTableMmap>(std::move(parts), qwen_ngram_shard_capacity(cfg_),
-                                                       static_cast<int>(code_bytes), std::move(scale_parts),
-                                                       static_cast<int>(scale_bytes));
-    table_.rows_e4m3 = nullptr;
-    table_.rows_fp4 = nullptr;
-    table_.rows_fp4_scales = nullptr;
+    mmap_table_ = std::make_unique<QwenNgramTableMmap>(
+        std::move(parts), cached.empty() ? cap : rows, static_cast<int>(code_bytes),
+        std::move(scale_parts), static_cast<int>(scale_bytes), cached.empty() ? 0 : row_begin);
     table_.mmap = mmap_table_.get();
-    table_.bytes = 0;
-    DGPP_LOG_INFO("qwen loader: rank {} n-gram table rows [{}, {}) mmap'ed from the checkpoint ({:.2f} GiB mapped, "
+    DGPP_LOG_INFO("qwen loader: rank {} n-gram table rows [{}, {}) mmap'ed from {} ({:.2f} GiB mapped, "
                   "{}, scale {})",
-                  rank_, row_begin, row_begin + rows, mmap_table_->mapped_bytes() / (1024.0 * 1024.0 * 1024.0),
+                  rank_, row_begin, row_end, cached.empty() ? "the checkpoint" : cached,
+                  mmap_table_->mapped_bytes() / (1024.0 * 1024.0 * 1024.0),
                   fp4 ? "NVFP4 codes + scales" : "e4m3", table_.scale);
     return table_;
   }
-  const size_t bytes = static_cast<size_t>(rows) * (code_bytes + scale_bytes);
   DGPP_CUDA_OK(cudaMalloc(&table_device_, bytes));
-  const int64_t cap = qwen_ngram_shard_capacity(cfg_);
-  const int64_t row_end = row_begin + rows;
   uint8_t* dst_codes = static_cast<uint8_t*>(table_device_);
-  uint8_t* dst_scales = dst_codes + static_cast<size_t>(rows) * code_bytes;  // the scale plane after the codes
+  uint8_t* dst_scales = dst_codes + static_cast<size_t>(rows) * code_bytes;
   size_t done = 0;
-  // One tensor's row range [lo, hi) of shard s into dst (row_bytes a row)
-  // through the staging mirror.
-  auto copy_rows = [&](const TensorInfo& t, int64_t s_begin, int64_t lo, int64_t hi, size_t row_bytes, uint8_t* dst) {
-    if (t.owner) t.owner->prefetch(t);
-    const uint8_t* src = static_cast<const uint8_t*>(t.data) + static_cast<size_t>(lo - s_begin) * row_bytes;
-    size_t remaining = static_cast<size_t>(hi - lo) * row_bytes;
-    uint8_t* d = dst + static_cast<size_t>(lo - row_begin) * row_bytes;
+  auto upload = [&](uint8_t* dst, size_t remaining, auto fill) {
     while (remaining > 0) {
       const size_t chunk = std::min(remaining, staging_bytes_);
-      std::memcpy(staging_, src, chunk);
-      DGPP_CUDA_OK(cudaMemcpyAsync(d, staging_, chunk, cudaMemcpyHostToDevice, stream_));
+      fill(chunk);
+      DGPP_CUDA_OK(cudaMemcpyAsync(dst, staging_, chunk, cudaMemcpyHostToDevice, stream_));
       DGPP_CUDA_OK(cudaStreamSynchronize(stream_));
-      src += chunk;
-      d += chunk;
+      dst += chunk;
       done += chunk;
       remaining -= chunk;
     }
-    if (residency_ == QwenResidency::Resident && t.owner) t.owner->discard(t);
   };
-  for (int s = 0; s < cfg_.split_ngram_parts; ++s) {
-    const int64_t s_begin = static_cast<int64_t>(s) * cap;
-    const int64_t s_end = s_begin + qwen_ngram_shard_rows(cfg_, s);
-    const int64_t lo = std::max(row_begin, s_begin), hi = std::min(row_end, s_end);
-    if (lo >= hi) continue;
-    const std::string sp = p + "ngram_embedding.shard_" + std::to_string(s);
-    copy_rows(tensor(sp + ".weight"), s_begin, lo, hi, code_bytes, dst_codes);
-    if (fp4) copy_rows(tensor(sp + ".weight_scale"), s_begin, lo, hi, scale_bytes, dst_scales);
+  if (!cached.empty()) {
+    std::ifstream input(cached, std::ios::binary);
+    upload(dst_codes, bytes, [&](size_t chunk) {
+      if (!input.read(reinterpret_cast<char*>(staging_), chunk))
+        throw std::runtime_error("qwen loader: cannot read n-gram cache " + cached);
+    });
+  } else {
+    uint8_t* codes = dst_codes;
+    uint8_t* scales = dst_scales;
+    visit_local([&](const TensorInfo& t, size_t offset, size_t n, bool scale) {
+      if (t.owner) t.owner->prefetch(t);
+      const auto* src = static_cast<const uint8_t*>(t.data) + offset;
+      auto& dst = scale ? scales : codes;
+      upload(dst, n, [&](size_t chunk) {
+        std::memcpy(staging_, src, chunk);
+        src += chunk;
+      });
+      dst += n;
+      if (residency_ == QwenResidency::Resident && t.owner) t.owner->discard(t);
+    });
   }
   if (done != bytes)
     throw std::runtime_error("qwen loader: the n-gram shards did not cover this rank's rows");

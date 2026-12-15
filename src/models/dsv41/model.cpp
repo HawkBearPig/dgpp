@@ -124,7 +124,7 @@ Dsv41Model::Dsv41Model(const Dsv41TextConfig& cfg, const std::string& checkpoint
   const bool has_engram = !cfg_.engram_layer_ids.empty();
   if (has_engram) {
     sidecar_ = dsv41_load_engram_sidecar_for(checkpoint_dir, cfg_, Dsv41LayerStream::engram_source_dir());
-    (void)loader_.load_engram_tables();
+    (void)loader_.load_engram_tables(&sidecar_);
   }
   if (residency == Dsv41Residency::Resident) {
     // Eager load, parallel when DGPP_PRELOAD_THREADS asks (unset keeps the

@@ -435,10 +435,10 @@ QwenModel::MemoryPlan QwenModel::plan_memory(const QwenTextConfig& cfg, int max_
   const int pool_layers = num_qsa + (mtp ? 1 : 0);
   const bool has_ple = !cfg.ple_layer_ids.empty();
 
-  // The weights: every layer resident (the n-gram table always is), or
-  // one streamed layer beside the globals and the table.
+  // Every layer resident or one streamed layer beside the globals.
+  // The n-gram table has independent placement in both cases.
   if (residency == QwenResidency::Resident) {
-    plan.add(QwenLayerStream::ngram_table_mmap() ? "model weights (resident; the n-gram table mmap'ed from the checkpoint)"
+    plan.add(QwenLayerStream::ngram_table_mmap() ? "model weights (resident; the n-gram table mmap'ed)"
                                                  : "model weights (resident, n-gram table included)",
              QwenLayerStream::resident_bytes(cfg, tp_rank, tp_world, head, mtp));
     plan.add("loader staging (pinned host, freed when the last layer is resident)", 0,
@@ -467,7 +467,7 @@ QwenModel::MemoryPlan QwenModel::plan_memory(const QwenTextConfig& cfg, int max_
     // The table stays on the NVMe behind the page cache (nothing
     // reserved); the walk's ids and staged rows are pinned.
     const int hash_heads = (cfg.ngram_size - 1) * cfg.heads_per_ngram / std::max(tp_world, 1);
-    plan.add("n-gram table staging (pinned; the table mmap'ed from the checkpoint)", 0,
+    plan.add("n-gram table staging (pinned; the table mmap'ed)", 0,
              QwenPleLayer::staging_bytes(cfg, hash_heads, max_tokens));
   }
 

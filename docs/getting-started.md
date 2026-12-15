@@ -386,7 +386,13 @@ settings in `.env`.
 HF_HUB_CACHE="/mnt/models/huggingface/hub"
 DGPP_HF_CACHE_MODE="shared"
 DGPP_RESIDENT_CACHE_DIR="~/.cache/dgpp/resident"
+DGPP_NGRAM_CACHE_DIR="~/.cache/dgpp/ngram"
 ```
+
+Point the last two directories at local NVMe on every node. The optional
+[n-gram cache](configuration.md#local-n-gram-tables) copies each rank's
+DeepSeek Engram or Qwen n-gram rows on first use. You can also save its
+location with `scripts/setup.sh --ngram-cache-dir '~/.cache/dgpp/ngram'`.
 
 Choose `--cache-mode shared` for one invocation or save it with
 `scripts/setup.sh --cache-mode shared` during setup. In shared mode, peers

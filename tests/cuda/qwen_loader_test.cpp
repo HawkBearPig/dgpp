@@ -28,6 +28,7 @@
 #include "models/qwen/binding.hpp"
 #include "models/qwen/config.hpp"
 #include "models/qwen/loader.hpp"
+#include "ngram_cache_fixture.hpp"
 #include "qwen_fixture.hpp"
 #include "resident_image_fixture.hpp"
 
@@ -748,8 +749,13 @@ DGPP_TEST(qwen_loader_resident_mode_and_image_round_trip) {
     require(refused, "the digest is a boot check");
   }
   {
+    // Switching to a local table file must not change the resident
+    // image location or key used on the previous boot.
+    dgpp::test::NgramCacheFixture ngram;
     QwenLayerStream s(fx.cfg, fx.dir, 1, 2, dgpp::QwenResidency::Resident,
                       dgpp::QwenHeadSharding::VocabSharded, /*resident_mtp=*/true);
+    (void)s.load_ngram_table();
+    require(!fs::is_empty(ngram.dir.path()), "the local n-gram cache was not used");
     const uint64_t before = s.source_bytes_read();
     for (int l = 0; l < layers; ++l) {
       const auto& r = s.load_layer(l);
@@ -758,7 +764,7 @@ DGPP_TEST(qwen_loader_resident_mode_and_image_round_trip) {
               "restored layer bitwise the built one");
       check_layer(fx, s, r);
     }
-    require(s.image_layers_restored() == layers && s.source_bytes_read() == before,
+    require(s.image_layers_restored() == layers && !s.image_layers_captured() && s.source_bytes_read() == before,
             "every layer restored from the image, no source reads");
     // The digest note round trip.
     const dgpp::QwenReplicatedDigest d = s.hash_replicated();
@@ -832,7 +838,11 @@ DGPP_TEST(qwen_loader_refuses_tampered_hash_buffers) {
   require(refused, "a tampered multiplier is refused by name");
 }
 
-int main() { return dgpp::test::run_all(); }
+int main() {
+  // Only the cache-specific tests should write local table files.
+  ::unsetenv("DGPP_NGRAM_CACHE_DIR");
+  return dgpp::test::run_all();
+}
 
 // ---- the QAD export's twin (issue #113) --------------------------------------------
 namespace {
@@ -1030,6 +1040,59 @@ static void check_qad_loader(bool csf) {
 
 DGPP_TEST(qwen_loader_loads_the_qad_export_byte_exact_at_worlds_1_2_4) { check_qad_loader(false); }
 DGPP_TEST(qwen_loader_loads_nested_csf_export_byte_exact_at_worlds_1_2_4) { check_qad_loader(true); }
+
+DGPP_TEST(qwen_loader_ngram_cache_preserves_codes_scales_and_global_ids) {
+  dgpp::test::NgramCacheFixture cache;
+  for (const bool fp4 : {false, true}) {
+    const Fixture fx = fp4 ? write_qad_fixture() : write_fixture();
+    const auto& cfg = fx.cfg;
+    const int hd = cfg.ngram_geometry().head_dim;
+    const size_t cb = fp4 ? hd / 2 : hd, sb = fp4 ? hd / 16 : 0;
+    const auto prefix = dgpp::qwen_layer_prefix(cfg, cfg.ple_layer()) + "ple.ple_embedding.ngram_embedding.";
+    std::vector<uint8_t> codes, scales;
+    for (int s = 0; s < cfg.split_ngram_parts; ++s) {
+      const auto shard = prefix + "shard_" + std::to_string(s);
+      const auto c = fx.bytes(shard + ".weight");
+      codes.insert(codes.end(), c.begin(), c.end());
+      if (fp4) {
+        const auto sc = fx.bytes(shard + ".weight_scale");
+        scales.insert(scales.end(), sc.begin(), sc.end());
+      }
+    }
+    for (int rank = 0; rank < 2; ++rank) {
+      for (const bool mapped : {true, false}) {
+        QwenLayerStream::set_ngram_table_mmap(mapped);
+        struct Reset { ~Reset() { QwenLayerStream::set_ngram_table_mmap(false); } } reset;
+        QwenLayerStream stream(cfg, fx.dir, rank, 2, dgpp::QwenResidency::Streaming,
+                               dgpp::QwenHeadSharding::VocabSharded);
+        const auto& table = stream.load_ngram_table();
+        const auto first = table.row_begin, count = table.rows;
+        if (!mapped) {
+          expect_device_equals(fp4 ? table.rows_fp4 : table.rows_e4m3,
+                               host_rows(codes, cb, first, count), "cached resident codes");
+          if (fp4)
+            expect_device_equals(table.rows_fp4_scales, host_rows(scales, sb, first, count),
+                                 "cached resident scales");
+          continue;
+        }
+        require(table.mmap && table.mmap->mapped_bytes() < codes.size(), "only local rows mapped");
+        for (int64_t row = first; row < first + count; ++row) {
+          require(!std::memcmp(table.mmap->row(row), codes.data() + row * cb, cb), "cached codes");
+          if (fp4)
+            require(!std::memcmp(table.mmap->scale_row(row), scales.data() + row * sb, sb),
+                    "cached block scales");
+        }
+        bool refused = false;
+        try {
+          (void)table.mmap->row(rank ? first - 1 : first + count);
+        } catch (const std::out_of_range&) {
+          refused = true;
+        }
+        require(refused, "a different rank's row must not alias a cached row");
+      }
+    }
+  }
+}
 
 DGPP_TEST(qwen_loader_qad_ngram_table_resident_and_mmap) {
   const Fixture fx = write_qad_fixture();

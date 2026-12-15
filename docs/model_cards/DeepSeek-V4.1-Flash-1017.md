@@ -22,6 +22,10 @@ the NVMe, BF16 embedding and head, the trained fp4/fp8 cache formats. The
 Engram hash sidecar (`dgpp_engram_tables.json`, derived from the tokenizer)
 is identical to V4.1-Flash's and is regenerated beside the snapshot.
 
+With a shared Hugging Face cache, set
+[`DGPP_NGRAM_CACHE_DIR`](../configuration.md#local-n-gram-tables) in `.env`
+to stage each rank's Engram rows on local NVMe at startup.
+
 Because the headers match, the resident image cache's key (config plus
 shard headers) is the same for both checkpoints. Since 2026-10-18 every
 image keeps a weight-identity note beside it and an image whose note

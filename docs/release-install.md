@@ -98,6 +98,13 @@ and `DGPP_HF_CACHE_MODE=shared` in `.env` before downloading. Shared mode
 verifies the snapshot on each peer over SSH without copying files. Keep
 `DGPP_RESIDENT_CACHE_DIR` and Hugging Face credentials local to each node.
 
+Existing installations with separate Hub caches need no configuration
+changes on upgrade. Even if every node uses the same path, the downloader
+continues to sync independent copies unless you select shared mode.
+Embedding storage is a separate choice. Leave `DGPP_NGRAM_CACHE_DIR` unset
+to keep using the checkpoint directly, or set it to a local NVMe directory
+to [stage DeepSeek Engram and Qwen n-gram rows](configuration.md#local-n-gram-tables).
+
 Prepare the downloader on rank 0 once.
 
 ```bash

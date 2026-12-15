@@ -365,8 +365,10 @@ binary versions.
 
 After model and engine construction, each peer reports readiness over the
 journal connection. Rank 0 waits for all peers before releasing graph warm-up
-or eager serving. This wait uses `engine.rendezvous_timeout_ms`; a missing peer
-fails startup with its rank in the error. Slow checkpoint loading therefore
+or eager serving. This wait uses `engine.rendezvous_timeout_ms`. When rank 0
+uses the local n-gram cache, it allows at least an hour for this step in
+case another rank still needs to stage its tables. A missing peer fails
+startup with its rank in the error. Slow checkpoint loading therefore
 does not consume the first collective's execution timeout. Collective watchdogs
 retain their normal limits once execution begins.
 
@@ -385,9 +387,10 @@ that does not become ready still reaches the journal or HTTP timeout.
 The HTTP wait is 600 s, or 1,200 s with
 `engine.runtime_adapter_verify_weights`. A first boot builds every rank's
 weight image from the checkpoint and can need longer than that. When rank 0's
-log shows an image with layers missing, the launcher says so and waits up to
-an hour. `up --ready-timeout SECONDS` sets the wait yourself, which a boot
-needs when only a peer has an image to build. A boot that is stopped keeps
+log shows an image with layers missing or use of the n-gram cache, the
+launcher says so and waits up to an hour. Use `up --ready-timeout SECONDS`
+to override the HTTP wait, for example when only a peer has a weight
+image to build. A boot that is stopped keeps
 the layers it wrote, and the next one builds the rest.
 
 `engine.kv_capacity` is one shared token pool across request slots, not a
@@ -646,6 +649,10 @@ needed for rollback.
   a private token file on rank 0. Keep that file outside the shared directory.
   Keep `DGPP_RESIDENT_CACHE_DIR` on local storage for each rank's resident
   image (about 82 GiB per rank for GLM, built on first boot).
+  Set [`DGPP_NGRAM_CACHE_DIR`](configuration.md#local-n-gram-tables) to a
+  local NVMe directory for DeepSeek Engram and Qwen n-gram embeddings.
+  Look for `n-gram cache: staged` or `n-gram cache: verified` in each
+  rank's log to confirm the file used on this boot.
 - Serving runs as a normal user and does not need locked clocks. Each rank
   needs a sufficient memlock limit for RDMA registration; increasing the
   launching session or service's hard limit may require administrator setup.

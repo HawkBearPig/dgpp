@@ -203,8 +203,10 @@ compiler. Multi-node deployments need RoCE between the Sparks and
 passwordless SSH from rank 0 to every peer. Each node needs access to the
 full checkpoint, from tens of gigabytes for the 27B models to several
 hundred for the largest. Use a separate Hugging Face cache per node or
-share one over NFS. Keep per-rank resident images on local NVMe. To
-build on an x86 workstation instead, use the Docker
+share one over NFS. Keep per-rank resident images on local NVMe. With
+shared weights, set [`DGPP_NGRAM_CACHE_DIR`](docs/configuration.md#local-n-gram-tables)
+in `.env` to keep DeepSeek Engram and Qwen n-gram lookups local as well.
+To build on an x86 workstation, use the Docker
 [cross-build](docs/cross-compiling.md).
 
 ### Choose a first deployment

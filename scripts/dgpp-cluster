@@ -194,8 +194,8 @@ class Cluster:
         return record["pid"] if record else None
 
     def wait_log(self, path, needle, timeout_s, label, proc, build_timeout_s=None):
-        """Wait for `needle` in rank 0's log. With `build_timeout_s`, a rank
-        that says it is building its weight image gets that long instead."""
+        """Wait for `needle` in rank 0's log. Allow `build_timeout_s` when
+        building a weight image or using the local n-gram cache."""
         started = time.monotonic()
         deadline = started + timeout_s
         next_progress = started + 10
@@ -224,7 +224,12 @@ class Cluster:
                 # that are missing are built from the checkpoint before the
                 # rank serves, and the log is silent until that is done.
                 building = [found for found in WEIGHT_IMAGE.findall(contents) if int(found[0]) < int(found[1])]
-                if building:
+                # A peer may need to stage its table even when rank 0 has
+                # a warm copy. These files are independent of layer images.
+                if "n-gram cache: " in contents:
+                    timeout_s, deadline = build_timeout_s, started + build_timeout_s
+                    say(f"n-gram table cache enabled: waiting up to {timeout_s}s for {label}")
+                elif building:
                     timeout_s, deadline = build_timeout_s, started + build_timeout_s
                     say(f"rank 0 is building its weight image ({building[0][0]} of {building[0][1]} layers present): "
                         f"waiting up to {timeout_s}s for {label}")
@@ -719,7 +724,7 @@ def main():
     ap.add_argument("--skip-preflight", action="store_true", help="skip environment checks, not process ownership checks")
     ap.add_argument("--ready-timeout", type=int, default=None, metavar="SECONDS",
                     help="up: how long to wait for rank 0 to serve (default: 600, 1200 with weight verification, "
-                         "3600 while rank 0 builds its weight image)")
+                         "3600 while building weight images or using the n-gram cache)")
     ap.add_argument("--local-only", action="store_true", help="doctor: inspect this node without SSH")
     ap.add_argument("--rank", type=int, default=0, help="signal: rank in this deployment")
     ap.add_argument("--signal", choices=("INT", "TERM", "KILL"), default="INT")

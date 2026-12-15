@@ -142,6 +142,7 @@ add_library(dgpp_loaders STATIC
   src/loaders/shardspec.cpp
   src/loaders/hf_cache.cpp
   src/loaders/architecture.cpp
+  src/loaders/ngram_cache.cpp
   src/loaders/resident_image.cpp)
 target_link_libraries(dgpp_loaders PUBLIC dgpp_core)
 dgpp_set_common(dgpp_loaders)
@@ -1126,6 +1127,7 @@ add_executable(unit_tests
   tests/unit/arena_test.cpp
   tests/unit/safetensors_test.cpp
   tests/unit/resident_image_test.cpp
+  tests/unit/ngram_cache_test.cpp
   tests/unit/fp8_test.cpp
   tests/unit/fp8_ue8m0_test.cpp
   tests/unit/fp4_test.cpp

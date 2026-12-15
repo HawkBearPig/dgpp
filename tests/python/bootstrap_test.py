@@ -76,13 +76,43 @@ class BootstrapTest(unittest.TestCase):
 
     def test_shared_cache_mode_persists_without_adding_server_keys(self):
         args = [*self.args, "--configure-only"]
-        setup.main([*args, "--cache-mode", "shared", "--cache-dir", "/mnt/models/hub"])
+        setup.main([*args, "--cache-mode", "shared", "--cache-dir", "/mnt/models/hub",
+                    "--ngram-cache-dir", "~/local/ngram"])
         setup.main(args)
         values = site_env.settings()
         self.assertEqual(site_env.hf_cache_mode(values), "shared")
         env = site_env.resolve_config(self.config, values)["node_env"][0]
         self.assertEqual(env["HF_HUB_CACHE"], "/mnt/models/hub")
+        self.assertEqual(env["DGPP_NGRAM_CACHE_DIR"], "~/local/ngram")
         self.assertNotIn("DGPP_HF_CACHE_MODE", env)
+
+    def test_upgrade_keeps_existing_site_paths_and_server_config(self):
+        # A site set up before either cache option existed. The head uses
+        # HF_HOME, the peer has its own Hub and resident image locations.
+        self.site.write_text(
+            f'DGPP_CLUSTER_CONFIG="{self.config}"\nDGPP_NODES="head peer"\n'
+            'HF_HOME="~/models"\nDGPP_RESIDENT_CACHE_DIR="/local/resident"\n'
+            'DGPP_NODE_OVERRIDES=\'{"peer":{"HF_HUB_CACHE":"/data/hub",'
+            '"DGPP_RESIDENT_CACHE_DIR":"~/images"}}\'\n')
+        self.config.write_text(json.dumps({"model": "org/model", "world_size": 2,
+                                           "engine": {"ngram_table": "mmap"}}))
+        before = self.site.read_bytes(), self.config.read_bytes()
+        setup.main(["--non-interactive", "--configure-only", "--env-file", str(self.site)])
+        self.assertEqual((self.site.read_bytes(), self.config.read_bytes()), before)
+        values = site_env.settings()
+        self.assertEqual(site_env.hf_cache_mode(values), "separate")
+        original = site_env.resolve_config(self.config, values)
+        self.assertEqual(original["node_env"], [
+            {"HF_HUB_CACHE": "~/models/hub", "DGPP_RESIDENT_CACHE_DIR": "/local/resident"},
+            {"HF_HUB_CACHE": "/data/hub", "DGPP_RESIDENT_CACHE_DIR": "~/images"},
+        ])
+        # Distribution and local table storage are independent. Neither
+        # can introduce new keys into an installed server's strict JSON.
+        shared = site_env.resolve_config(self.config, {**values, "DGPP_HF_CACHE_MODE": "shared"})
+        self.assertEqual(shared, original)
+        local = {**values, "DGPP_NGRAM_CACHE_DIR": "~/tables"}
+        self.assertEqual(site_env.hf_cache_mode(local), "separate")
+        self.assertEqual(site_env.server_config(site_env.resolve_config(self.config, local)), original)
 
     def test_exported_conflict_is_reported_before_writes(self):
         with patch.dict(os.environ, {"DGPP_NODES": "head"}):
@@ -90,6 +120,36 @@ class BootstrapTest(unittest.TestCase):
                 setup.main([*self.args, "--configure-only", "--nodes", "127.0.0.1"])
         self.assertFalse(self.site.exists())
         self.assertFalse(self.config.exists())
+
+    def test_interactive_upgrade_leaves_implicit_cache_locations_unpinned(self):
+        self.site.write_text(f'DGPP_CLUSTER_CONFIG="{self.config}"\nDGPP_NODES="127.0.0.1"\n'
+                             'HF_HOME="/models"\nDGPP_NGRAM_CACHE_DIR="/local/existing-tables"\n')
+        for deployment in ("", "/prior/weights"):
+            with self.subTest(deployment=deployment), patch.dict(os.environ, {"XDG_CACHE_HOME": "/prior"}), \
+                    patch.object(sys.stdin, "isatty", return_value=True), \
+                    patch.object(setup, "ask", side_effect=lambda label, default="": default):
+                self.config.write_text(json.dumps({"model": "org/model", "world_size": 1,
+                                                   "paths": {"resident_cache": deployment}}))
+                setup.main(["--configure-only", "--env-file", str(self.site)])
+                settings = site_env.read_env(self.site)
+                self.assertNotIn("DGPP_RESIDENT_CACHE_DIR", settings)
+                self.assertNotIn("HF_HUB_CACHE", settings)
+                env = site_env.resolve_config(self.config, site_env.DEFAULTS | settings)["node_env"][0]
+                self.assertEqual(env["HF_HUB_CACHE"], "/models/hub")
+                self.assertEqual(env["DGPP_NGRAM_CACHE_DIR"], "/local/existing-tables")
+                self.assertEqual(cluster_doctor.resident_root({**os.environ, **env}, deployment),
+                                 deployment or "/prior/dgpp/resident")
+
+    def test_probe_uses_rank_resident_directory_before_deployment_and_xdg(self):
+        env = {"XDG_CACHE_HOME": "/xdg", "DGPP_NGRAM_CACHE_DIR": "/tables",
+               "HF_HUB_CACHE": "/hub", "DGPP_RESIDENT_CACHE_DIR": "/prior"}
+        self.assertEqual(cluster_doctor.resident_root(env, "/deployment"), "/prior")
+        self.assertIsNone(cluster_doctor.resident_root({**env, "DGPP_RESIDENT_CACHE": "off"}, "/deployment"))
+        del env["DGPP_RESIDENT_CACHE_DIR"]
+        self.assertEqual(cluster_doctor.resident_root(env, "/deployment"), "/deployment")
+        self.assertEqual(cluster_doctor.resident_root(env, ""), "/xdg/dgpp/resident")
+        del env["XDG_CACHE_HOME"]
+        self.assertEqual(cluster_doctor.resident_root(env, None), str(Path.home() / ".cache/dgpp/resident"))
 
     def test_exported_input_is_saved_even_when_file_does_not_exist(self):
         with patch.dict(os.environ, {"DGPP_NODES": "127.0.0.1"}):
