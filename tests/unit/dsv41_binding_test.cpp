@@ -11,7 +11,9 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 
+#include "../common/dsv41_checkpoints.hpp"
 #include "common/test.hpp"
 #include "dsv41_config_json.hpp"
 #include "loaders/minijson.hpp"
@@ -42,8 +44,12 @@ bool snapshot_complete(const std::filesystem::path& snap) {
   const auto parsed = dgpp::minijson::parse(text);
   const dgpp::minijson::Value* wm = parsed.root.find("weight_map");
   if (!wm || !wm->is_object()) return false;
-  for (const auto& m : wm->members())
-    if (!m.value.is_string() || !fs::exists(snap / std::string(m.value.as_string()))) return false;
+  std::unordered_set<std::string_view> shards;
+  for (const auto& m : wm->members()) {
+    if (!m.value.is_string()) return false;
+    const auto file = m.value.as_string();
+    if (shards.insert(file).second && !fs::exists(snap / file)) return false;
+  }
   return true;
 }
 
@@ -53,15 +59,10 @@ std::filesystem::path landed_snapshot() {
     const fs::path p(dir);
     return snapshot_complete(p) ? p : fs::path{};
   }
-  const char* home = std::getenv("HOME");
-  if (!home) return {};
-  // The 1017 refinement (2026-10-18) binds identically to the original
-  // release (the same tensors in the same shards); either snapshot serves.
-  for (const char* repo : {"models--deepseek-ai--DeepSeek-V4.1-Flash-1017", "models--deepseek-ai--DeepSeek-V4.1-Flash"}) {
-    const fs::path root = fs::path(home) / ".cache/huggingface/hub" / repo / "snapshots";
-    if (!fs::is_directory(root)) continue;
-    for (const auto& snap : fs::directory_iterator(root))
-      if (snapshot_complete(snap.path())) return snap.path();
+  std::string err;
+  for (const char* model : dgpp::test::kDsv41Checkpoints) {
+    const auto snap = dgpp::hf::model_dir(model, &err);
+    if (!snap.empty() && snapshot_complete(snap)) return snap;
   }
   return {};
 }
@@ -156,7 +157,7 @@ DGPP_TEST(dsv41_tp_geometry_accepts_the_deployment_worlds) {
 DGPP_TEST(dsv41_binding_matches_the_landed_checkpoint) {
   const auto snap = landed_snapshot();
   if (snap.empty())
-    dgpp::test::skip("required checkpoint snapshot unavailable: deepseek-ai/DeepSeek-V4.1-Flash");
+    dgpp::test::skip("no complete native DeepSeek-V4.1-Flash snapshot in cache");
   namespace fs = std::filesystem;
   const dgpp::Dsv41TextConfig cfg = dgpp::Dsv41TextConfig::from_json_file((snap / "config.json").string());
   std::unordered_map<std::string, dgpp::Dsv41TensorDesc> present;

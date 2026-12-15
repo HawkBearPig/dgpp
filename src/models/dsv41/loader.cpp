@@ -15,6 +15,8 @@
 
 #include "common/cuda_check.hpp"
 #include "common/log.hpp"
+#include "loaders/ngram_cache.hpp"
+#include "models/dsv41/engram_tables.hpp"
 
 namespace dgpp {
 namespace {
@@ -896,10 +898,20 @@ template class ResidentLayerStream<Dsv41LoaderFamily>;
 // ---- the Engram table mapping --------------------------------------------------
 
 Dsv41EngramTableMmap::Dsv41EngramTableMmap(const std::string& path, uint64_t payload_begin,
-                                           uint64_t scale_begin, int64_t rows, int head_dim)
-    : payload_begin_(payload_begin), scale_begin_(scale_begin), rows_(rows), head_dim_(head_dim) {
+                                           uint64_t scale_begin, int64_t rows, int head_dim,
+                                           std::vector<Interval> intervals)
+    : intervals_(std::move(intervals)), payload_begin_(payload_begin), scale_begin_(scale_begin),
+      rows_(rows), head_dim_(head_dim) {
   if (rows <= 0 || head_dim <= 0 || head_dim % 32 != 0)
     throw std::invalid_argument("Dsv41EngramTableMmap: bad geometry");
+  uint64_t mapped_rows = intervals_.empty() ? rows : 0;
+  int64_t previous = 0;
+  for (auto [begin, end] : intervals_) {
+    if (begin < previous || end <= begin || end > rows)
+      throw std::invalid_argument("Dsv41EngramTableMmap: invalid cached row range");
+    mapped_rows += end - begin;
+    previous = end;
+  }
   fd_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
   if (fd_ < 0) throw std::runtime_error("Dsv41EngramTableMmap: cannot open " + path);
   struct stat st {};
@@ -908,8 +920,8 @@ Dsv41EngramTableMmap::Dsv41EngramTableMmap(const std::string& path, uint64_t pay
     throw std::runtime_error("Dsv41EngramTableMmap: fstat " + path);
   }
   len_ = static_cast<size_t>(st.st_size);
-  const uint64_t pend = payload_begin + static_cast<uint64_t>(rows) * head_dim;
-  const uint64_t send = scale_begin + static_cast<uint64_t>(rows) * (head_dim / 32);
+  const uint64_t pend = payload_begin + mapped_rows * head_dim;
+  const uint64_t send = scale_begin + mapped_rows * (head_dim / 32);
   if (pend > len_ || send > len_) {
     ::close(fd_);
     throw std::runtime_error("Dsv41EngramTableMmap: the table runs past the end of " + path);
@@ -929,16 +941,23 @@ Dsv41EngramTableMmap::~Dsv41EngramTableMmap() {
   if (fd_ >= 0) ::close(fd_);
 }
 
+size_t Dsv41EngramTableMmap::local_row(int64_t row) const {
+  if (intervals_.empty() && row >= 0 && row < rows_) return static_cast<size_t>(row);
+  size_t offset = 0;
+  for (auto [begin, end] : intervals_) {
+    if (row < begin) break;
+    if (row < end) return offset + static_cast<size_t>(row - begin);
+    offset += end - begin;
+  }
+  throw std::out_of_range("Dsv41EngramTableMmap: row " + std::to_string(row) + " outside the mapped rows");
+}
+
 const uint8_t* Dsv41EngramTableMmap::payload_row(int64_t row) const {
-  if (row < 0 || row >= rows_)
-    throw std::out_of_range("Dsv41EngramTableMmap: row " + std::to_string(row) + " outside the table");
-  return base_ + payload_begin_ + static_cast<size_t>(row) * head_dim_;
+  return base_ + payload_begin_ + local_row(row) * head_dim_;
 }
 
 const uint8_t* Dsv41EngramTableMmap::scale_row(int64_t row) const {
-  if (row < 0 || row >= rows_)
-    throw std::out_of_range("Dsv41EngramTableMmap: row " + std::to_string(row) + " outside the table");
-  return base_ + scale_begin_ + static_cast<size_t>(row) * (head_dim_ / 32);
+  return base_ + scale_begin_ + local_row(row) * (head_dim_ / 32);
 }
 
 void Dsv41EngramTableMmap::gather(const int32_t* ids, int64_t ids_stride, const int32_t* sel,
@@ -1000,10 +1019,16 @@ const std::string& Dsv41LayerStream::resident_image_dir() { return resident_imag
 void Dsv41LayerStream::set_engram_source_dir(const std::string& dir) { engram_source_dir_storage() = dir; }
 const std::string& Dsv41LayerStream::engram_source_dir() { return engram_source_dir_storage(); }
 
-const Dsv41EngramTables& Dsv41LayerStream::load_engram_tables() {
+const Dsv41EngramTables& Dsv41LayerStream::load_engram_tables(const Dsv41EngramSidecar* sidecar) {
   if (engram_loaded_ || cfg_.engram_layer_ids.empty()) return engram_;
   if (sources_released_)
     throw std::runtime_error("dsv41 loader: load_engram_tables after the checkpoint sources were released");
+  const auto dir = ngram_cache_dir();
+  Dsv41EngramSidecar loaded;
+  if (!dir.empty() && !sidecar) {
+    loaded = dsv41_load_engram_sidecar_for(checkpoint_dir_, cfg_, engram_source_dir());
+    sidecar = &loaded;
+  }
   engram_.head_dim = cfg_.engram_head_dim;
   engram_.heads = cfg_.engram_n_heads;
   engram_.heads_local = geo_.engram_heads_local;
@@ -1027,13 +1052,39 @@ const Dsv41EngramTables& Dsv41LayerStream::load_engram_tables() {
       throw std::runtime_error("dsv41 loader: an Engram table's payload and scales must share a shard");
     if (tw.shape.size() != 2 || tw.shape[1] != cfg_.engram_head_dim || tw.shape[0] != cfg_.engram_num_embeddings[i])
       throw std::runtime_error("dsv41 loader: Engram table geometry mismatch on " + tw.name);
-    engram_.tables.push_back(std::make_unique<Dsv41EngramTableMmap>(tw.owner->path(), tw.data_begin, ts.data_begin,
-                                                                    tw.shape[0], cfg_.engram_head_dim));
+    auto path = tw.owner->path();
+    uint64_t codes = tw.data_begin, scales = ts.data_begin;
+    std::vector<Dsv41EngramTableMmap::Interval> intervals;
+    if (!dir.empty()) {
+      // Hash IDs stay global. Within an n-gram size the rank's heads
+      // occupy consecutive buckets, whose widths are the sidecar primes.
+      const int first = engram_.head_begin, last = first + engram_.heads_local - 1;
+      const int layer = static_cast<int>(i);
+      uint64_t local_rows = 0;
+      for (int g = 0; g < engram_.ngrams; ++g) {
+        const auto begin = sidecar->offset(layer, g, first);
+        const auto end = sidecar->offset(layer, g, last) + sidecar->prime(layer, g, last);
+        intervals.emplace_back(begin, end);
+        local_rows += end - begin;
+      }
+      std::vector<NgramExtent> extents;
+      for (const auto* tensor : {&tw, &ts}) {
+        const uint64_t width = tensor == &tw ? engram_.head_dim : engram_.head_dim / 32;
+        for (auto [begin, end] : intervals)
+          extents.push_back({path, tensor->data_begin + begin * width, (end - begin) * width});
+      }
+      path = cache_ngram_table(dir, extents);
+      codes = 0;
+      scales = local_rows * engram_.head_dim;
+    }
+    engram_.tables.push_back(std::make_unique<Dsv41EngramTableMmap>(
+        path, codes, scales, tw.shape[0], cfg_.engram_head_dim, std::move(intervals)));
   }
   engram_loaded_ = true;
-  DGPP_LOG_INFO("dsv41 loader: rank {} Engram tables mmap'ed from the checkpoint ({} tables, {:.2f} GiB mapped, "
+  DGPP_LOG_INFO("dsv41 loader: rank {} Engram tables mmap'ed from {} ({} tables, {:.2f} GiB mapped, "
                 "{} rows per token: {} heads x {} n-gram sizes)",
-                rank_, engram_.tables.size(), engram_.mapped_bytes() / (1024.0 * 1024.0 * 1024.0),
+                rank_, dir.empty() ? "the checkpoint" : dir, engram_.tables.size(),
+                engram_.mapped_bytes() / (1024.0 * 1024.0 * 1024.0),
                 engram_.rows_local(), engram_.heads_local, engram_.ngrams);
   return engram_;
 }

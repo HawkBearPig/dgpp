@@ -181,6 +181,7 @@ def choose_config(args, values, interactive):
 
 def configure(args, values, interactive):
     source, target, deployment = choose_config(args, values, interactive)
+    existing_site = target.exists() or bool(values.get("DGPP_NODES"))
     updates = {}
     print(f"Deployment: {deployment['model']} on {deployment['world_size']} node(s)\nConfig: {target}")
     world = deployment["world_size"]
@@ -200,6 +201,8 @@ def configure(args, values, interactive):
         change(values, updates, "DGPP_NODES", " ".join(nodes.split()))
     if args.cache_mode is not None:
         change(values, updates, "DGPP_HF_CACHE_MODE", args.cache_mode)
+    if args.ngram_cache_dir is not None:
+        change(values, updates, "DGPP_NGRAM_CACHE_DIR", args.ngram_cache_dir)
     cache_mode = site_env.hf_cache_mode(values)
     fields = [("HF_HUB_CACHE", args.cache_dir, "Checkpoint cache on each node (~/ expands per node)",
                values.get("HF_HUB_CACHE") or (values.get("HF_HOME") or "~/.cache/huggingface").rstrip("/") + "/hub"),
@@ -217,7 +220,17 @@ def configure(args, values, interactive):
         fields.append(("DGPP_HTTP_PORT", args.http_port, "HTTP port on rank 0", values["DGPP_HTTP_PORT"]))
     for key, option, label, default in fields:
         if option is not None or interactive:
-            value = str(option) if option is not None else ask(label, default)
+            # On a rerun, accepting an implicit cache path must not pin it
+            # in .env. That would override deployment-specific images,
+            # XDG_CACHE_HOME or the user's HF_HOME on the next launch.
+            preserve = key in ("HF_HUB_CACHE", "DGPP_RESIDENT_CACHE_DIR") and not values.get(key) and (
+                existing_site or (key == "DGPP_RESIDENT_CACHE_DIR" and os.environ.get("XDG_CACHE_HOME")))
+            if option is None and preserve:
+                value = ask(label + " (leave blank to keep each node's current path)")
+                if not value:
+                    continue
+            else:
+                value = str(option) if option is not None else ask(label, default)
             change(values, updates, key, value)
     if args.http_port is not None and "port" in deployment.get("http", {}) and args.http_port != deployment["http"]["port"]:
         raise ValueError("this deployment sets http.port; edit it there instead of using --http-port")
@@ -446,6 +459,7 @@ def parser():
     result.add_argument("--cache-mode", choices=site_env.HF_CACHE_MODES,
                         help="save shared for one Hub cache across all nodes or separate for per-node copies")
     result.add_argument("--resident-cache-dir", help="resident image cache on each node; existing per-node overrides win")
+    result.add_argument("--ngram-cache-dir", help="local NVMe directory on each node for Engram and n-gram tables")
     result.add_argument("--http-port", type=int, help="HTTP port unless the deployment sets http.port")
     result.add_argument("--http-bind", help="HTTP IPv4 bind address (default: 0.0.0.0, all interfaces); deployment http.bind_host takes precedence")
     result.add_argument("--non-interactive", action="store_true", help="use flags/existing settings; never prompt")

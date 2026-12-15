@@ -5,7 +5,7 @@
 // fp8 e4m3 with e8m0 scales on 32 x 32 blocks (converted to the fp32 grid
 // the fp8 core reads, plan D2), MXFP4 experts (e2m1 + e8m0 per 32, kept
 // as they are), the mHC coefficient matrices rounded fp32 -> bf16 at load
-// (plan D10), the Engram tables mmap'ed from their shards (plan D5). The
+// (plan D10), the memory-mapped Engram tables (plan D5). The
 // shared stream owns allocations, staging, resident images, byte
 // accounting and digests.
 //
@@ -22,7 +22,7 @@
 //   mHC:       replicated (fn as bf16, base / scale fp32).
 //   Engram:    wkv's K columns of this rank's hash heads (8/W per n-gram
 //              size, three ranges), q_weight / k_weight replicated; the
-//              tables stay in their shards, row-sharded by hash head.
+//              tables map the shards or a local copy of this rank's rows.
 //   draft:     as a main layer; main_proj, main_norm, norm, the Markov
 //              embedding, the Markov head and the confidence head
 //              replicated (a layer's bytes cannot depend on the head
@@ -50,6 +50,8 @@
 #include "models/quant_matrix.hpp"
 
 namespace dgpp {
+
+struct Dsv41EngramSidecar;
 
 using Dsv41Residency = LoaderResidency;
 using Dsv41HeadSharding = LoaderHeadSharding;
@@ -164,7 +166,7 @@ struct Dsv41GlobalsResident {
   size_t bytes = 0;
 };
 
-// One Engram table kept in its shard (plan D5): the payload tensor
+// One Engram table mapped from a shard or rank-local file. The payload
 // [rows, head_dim] e4m3 and the scale tensor [rows, head_dim / 32] e8m0,
 // mapped read-only with random-access advice, never copied to the device.
 // The host gathers the rows a step needs into pinned staging as [n,
@@ -172,8 +174,11 @@ struct Dsv41GlobalsResident {
 // the staged gather kernel converts them.
 class Dsv41EngramTableMmap {
  public:
+  // Global [begin,end) intervals stored in the packed file, one per
+  // n-gram size. An empty list maps the original unpartitioned table.
+  using Interval = std::pair<int64_t, int64_t>;
   Dsv41EngramTableMmap(const std::string& path, uint64_t payload_begin, uint64_t scale_begin,
-                       int64_t rows, int head_dim);
+                       int64_t rows, int head_dim, std::vector<Interval> intervals = {});
   ~Dsv41EngramTableMmap();
   Dsv41EngramTableMmap(const Dsv41EngramTableMmap&) = delete;
   Dsv41EngramTableMmap& operator=(const Dsv41EngramTableMmap&) = delete;
@@ -190,6 +195,8 @@ class Dsv41EngramTableMmap {
   size_t mapped_bytes() const { return len_; }
 
  private:
+  size_t local_row(int64_t row) const;
+  std::vector<Interval> intervals_;
   int fd_ = -1;
   uint8_t* base_ = nullptr;
   size_t len_ = 0;
@@ -303,10 +310,10 @@ class Dsv41LayerStream : public ResidentLayerStream<Dsv41LoaderFamily> {
   static void set_embed_vocab_sharded(bool on);
   static bool embed_vocab_sharded();
 
-  // The Engram tables mmap'ed from their shards (plan D5): built on the
-  // first call from the shard mappings, so it must precede
-  // release_sources(); the mappings outlive the release.
-  const Dsv41EngramTables& load_engram_tables();
+  // Call before release_sources(). The mappings outlive the release.
+  // A cache build uses the validated sidecar to select this rank's
+  // buckets, loading it from the checkpoint if the caller has none.
+  const Dsv41EngramTables& load_engram_tables(const Dsv41EngramSidecar* sidecar = nullptr);
 
  protected:
   const std::string& image_dir() const override { return resident_image_dir(); }

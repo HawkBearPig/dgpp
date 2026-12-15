@@ -71,10 +71,8 @@ class Tokenizer {
   // BPE; every other byte passes through the pinned pipeline (Split ->
   // ByteLevel -> BPE with ignore_merges).
   std::vector<int64_t> encode(std::string_view text) const;
-  // Message text. A SentencePiece-style tokenizer (text/spm_bpe.hpp, Amazon
-  // Ergo's) never turns it into a special token, as SentencePiece itself
-  // does not: a message cannot write the chat format's control tokens. The
-  // ByteLevel tokenizers encode it as encode() does.
+  // Literal message text, bypassing added-token matching. Used when the
+  // renderer supplies control tokens separately (Ergo, DeepSeek-V4.1-1214).
   std::vector<int64_t> encode_content(std::string_view text) const;
 
   // ids -> text. HF 0.23's decode defaults to skip_special_tokens=true:

@@ -33,5 +33,10 @@ std::string model_dir_in_root(const std::string& cache_root,
 // model_dir_in_root against default_cache_root().
 std::string model_dir(const std::string& model_id, std::string* error);
 
+// The same Hub root and active snapshot as model_dir. An auxiliary
+// embedding repository can contain just the table shards. The model's
+// loader validates those tensors against the main checkpoint's config.
+std::string table_dir(const std::string& model_id, std::string* error);
+
 }  // namespace hf
 }  // namespace dgpp

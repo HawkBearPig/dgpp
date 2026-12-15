@@ -148,14 +148,16 @@ class TextFrontend : public ModelFrontend {
   std::string effort_off_;            // the template's own word for no reasoning, when it has one
 };
 
-// The DeepSeek-V4.1 frontend (docs/deepseek_v41_flash_plan.md G6): the
-// checkpoint ships no chat template — text/dsv41_prompt renders its
-// encoder's format; the markers come off its tokenizer (<think>,
+// The DeepSeek-V4.1 frontend (docs/deepseek_v41_flash_plan.md G6):
+// text/dsv41_prompt implements the release's encoding.py, including the
+// control-token boundaries on Flash-1214. Markers come off its tokenizer (<think>,
 // </think>, the ｜DSML｜ tag token, the <｜User｜> / <｜Assistant｜> /
 // <｜System｜> turn markers as the prefix cache's boundaries).
 class Dsv41Frontend : public ModelFrontend {
  public:
-  explicit Dsv41Frontend(const dgpp::text::Tokenizer* tok) : tok_(tok) {
+  using Encoding = dgpp::text::Dsv41Prompt::Encoding;
+  explicit Dsv41Frontend(const dgpp::text::Tokenizer* tok, Encoding encoding = Encoding::kLegacy)
+      : tok_(tok), encoding_(encoding) {
     if (tok_ == nullptr) throw std::invalid_argument("Dsv41Frontend: the tokenizer must be loaded");
     markers_ = dgpp::text::ChatMarkers::from_tokenizer(*tok_);
   }
@@ -165,7 +167,10 @@ class Dsv41Frontend : public ModelFrontend {
   }
   bool template_reads(std::string_view name) const override { return dgpp::text::Dsv41Prompt::reads(name); }
   std::string render_chat(const minijson::Value& globals) const override {
-    return dgpp::text::Dsv41Prompt::render(globals);
+    return dgpp::text::Dsv41Prompt::render(globals, encoding_);
+  }
+  ChatInput prepare_chat(const minijson::Value& globals) const override {
+    return {dgpp::text::Dsv41Prompt::encode(*tok_, globals, encoding_), {}};
   }
   dgpp::text::ChatMarkers markers() const override { return markers_; }
   std::vector<int64_t> boundary_token_ids() const override {
@@ -176,6 +181,7 @@ class Dsv41Frontend : public ModelFrontend {
 
  private:
   const dgpp::text::Tokenizer* tok_;
+  Encoding encoding_;
   dgpp::text::ChatMarkers markers_;
 };
 

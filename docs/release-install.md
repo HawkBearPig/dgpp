@@ -98,6 +98,13 @@ and `DGPP_HF_CACHE_MODE=shared` in `.env` before downloading. Shared mode
 verifies the snapshot on each peer over SSH without copying files. Keep
 `DGPP_RESIDENT_CACHE_DIR` and Hugging Face credentials local to each node.
 
+Existing installations with separate Hub caches need no configuration
+changes on upgrade. Even if every node uses the same path, the downloader
+continues to sync independent copies unless you select shared mode.
+Embedding storage is a separate choice. Leave `DGPP_NGRAM_CACHE_DIR` unset
+to keep using the checkpoint directly, or set it to a local NVMe directory
+to [stage DeepSeek Engram and Qwen n-gram rows](configuration.md#local-n-gram-tables).
+
 Prepare the downloader on rank 0 once.
 
 ```bash
@@ -121,6 +128,18 @@ writes. Add `--local-only` to download or verify without contacting peers.
 Sync-only and verify-only do not require Hugging Face packages or internet
 access. For a disconnected head with an empty cache, see the source project's
 [offline preparation guide](https://github.com/HawkBearPig/dgpp/blob/master/docs/getting-started.md#offline-preparation).
+
+For **DeepSeek-V4.1-Flash-1214**, prepare the Engram metadata once per
+snapshot on rank 0. The tool writes `dgpp_engram_tables.json` beside the
+weights. If the file already exists, add `--check` to the tool command to
+verify it without writing. The last command distributes the file to
+separate caches or verifies the shared snapshot.
+
+```bash
+.venv/bin/python -m pip install 'tokenizers>=0.22,<0.24' numpy
+.venv/bin/python tools/dsv41_engram_tables.py --model deepseek-ai/DeepSeek-V4.1-Flash-1214
+python3 scripts/download_model.py --config "$CONFIG" --sync-only
+```
 
 ### 5. Install and start
 

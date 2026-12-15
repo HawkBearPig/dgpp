@@ -24,6 +24,7 @@ char** g_argv = nullptr;
 #include <random>
 #include <thread>
 
+#include "../common/dsv41_checkpoints.hpp"
 #include "common/test.hpp"
 #include "loaders/hf_cache.hpp"
 #include "text/tokenizer.hpp"
@@ -98,7 +99,9 @@ DGPP_TEST(glm_tokenizer_differential_goldens) {
   const bool qwen = model_id.find("Qwen") != std::string::npos || mimo;  // the NFC tokenizers
   const bool dsv41 = model_id.find("DeepSeek-V4") != std::string::npos;
   std::string err;
-  const std::string snap = dgpp::hf::model_dir(model_id, &err);
+  const std::string snap = (!env_model || !*env_model) && model_id == "deepseek-ai/DeepSeek-V4.1-Flash"
+                               ? dgpp::test::dsv41_tokenizer_snapshot()
+                               : dgpp::hf::model_dir(model_id, &err);
   if (snap.empty()) {
     DGPP_LOG_WARN("glm_tokenizer_test: model {} unavailable ({}); skipping",
                   model_id, err);

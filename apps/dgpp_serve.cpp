@@ -81,6 +81,7 @@
 #include "kernels/packq_gemm.hpp"
 #include "loaders/architecture.hpp"
 #include "loaders/hf_cache.hpp"
+#include "loaders/ngram_cache.hpp"
 #include "models/dory/binding.hpp"
 #include "models/dory/config.hpp"
 #include "models/dory/forward.hpp"
@@ -179,6 +180,7 @@ void open_ops_file(dgpp::serve::OpStreamObserver* oplog,
 }
 
 struct ServeKnobs {
+  std::string checkpoint_id;  // Hugging Face repository before any API model alias
   size_t tokenizer_word_cache_entries = 0;
   dgpp::serve::FileInputConfig file_inputs;
   int world = 1;  // dgpp_build_info's world_size
@@ -330,6 +332,7 @@ struct ServeGraphEngineOf final : ServeGraphEngine {
 struct ServeFamily {
   virtual ~ServeFamily() = default;
   virtual const char* name() const = 0;
+  virtual bool has_ngram_table() const { return false; }
   virtual int64_t vocab_size() const = 0;
   virtual const std::vector<int64_t>& eos_token_ids() const = 0;
   virtual int64_t block_tokens() const = 0;
@@ -600,6 +603,7 @@ struct QwenFamily final : ServeFamily {
     }
   }
   const char* name() const override { return name_; }
+  bool has_ngram_table() const override { return !cfg.ple_layer_ids.empty(); }
   // Qwen4-35B-A3B's template takes low, high and xhigh, and off for no
   // reasoning (its model card's levels). Qwen3.8-Flash-Next's low, medium
   // and xhigh stay on the frontend's map.
@@ -830,8 +834,9 @@ struct GlmDsaFamily final : ServeFamily {
 // kv sources, the fp8-block window rings on every layer, the compressor
 // tails) plus the Engram context — the prefix snapshot holds the rings,
 // the tails and the context (aligned at 128); the Engram tables stay
-// mmap'ed from the checkpoint (the sidecar `dgpp_engram_tables.json`
-// beside it, tools/dsv41_engram_tables.py); the DSpark draft is the mtp
+// mmap'ed from the checkpoint or the local n-gram cache (the sidecar
+// `dgpp_engram_tables.json` stays with the checkpoint, generated with
+// tools/dsv41_engram_tables.py); the DSpark draft is the mtp
 // block (depth = the verified block length, default 5).
 struct Dsv41Family final : ServeFamily {
   dgpp::Dsv41TextConfig cfg;
@@ -857,6 +862,7 @@ struct Dsv41Family final : ServeFamily {
                     shipped_blocks, shipped_block);
   }
   const char* name() const override { return "deepseek_v41"; }
+  bool has_ngram_table() const override { return !cfg.engram_layer_ids.empty(); }
   int64_t vocab_size() const override { return cfg.vocab_size; }
   const std::vector<int64_t>& eos_token_ids() const override { return eos; }
   int64_t block_tokens() const override { return dgpp::Dsv41Model::kv_block_tokens_static(); }
@@ -1846,14 +1852,15 @@ int serve_openai(dgpp::sched::SchedulerEngine* engine, int64_t vocab_size,
   DGPP_LOG_INFO(
       "serve: tokenizer word cache {} entries (0 disables it; at most 256 mapped bytes per word)",
       k.tokenizer_word_cache_entries);
-  // The prompt renderer: the checkpoint's chat_template.jinja, or the
-  // DeepSeek-V4.1 encoder's format (no Jinja ships with that model).
+  // DeepSeek's reference is its encoder, even when the release includes
+  // a Jinja example.
   std::optional<dgpp::text::ChatTemplate> tpl;
   std::unique_ptr<dgpp::serve::ModelFrontend> frontend;
   uint64_t template_hash = 0;
   if (family_name == "deepseek_v41") {
-    frontend = std::make_unique<dgpp::serve::Dsv41Frontend>(&tok);
-    template_hash = dgpp::text::Dsv41Prompt::source_hash();
+    const auto encoding = dgpp::text::Dsv41Prompt::encoding_for_checkpoint(ckpt, k.checkpoint_id);
+    frontend = std::make_unique<dgpp::serve::Dsv41Frontend>(&tok, encoding);
+    template_hash = dgpp::text::Dsv41Prompt::source_hash(encoding);
     DGPP_LOG_INFO("serve: tokenizer {:#x}, the DeepSeek-V4.1 prompt renderer {:#x}", tok.revision_hash(),
                   template_hash);
   } else if (family_name == "deepseek_v4") {
@@ -3422,7 +3429,7 @@ int main(int argc, char** argv) {
   // checkpoint (the loader admits only the table's tensors from it).
   if (!ngram_table_model.empty()) {
     std::string err;
-    const std::string dir = dgpp::hf::model_dir(ngram_table_model, &err);
+    const std::string dir = dgpp::hf::table_dir(ngram_table_model, &err);
     if (dir.empty()) {
       DGPP_LOG_ERROR("engine.ngram_table_model {}: {}", ngram_table_model, err);
       return 1;
@@ -3437,7 +3444,7 @@ int main(int argc, char** argv) {
   // key for any other family.
   if (!engram_source.empty()) {
     std::string err;
-    const std::string dir = dgpp::hf::model_dir(engram_source, &err);
+    const std::string dir = dgpp::hf::table_dir(engram_source, &err);
     if (dir.empty()) {
       DGPP_LOG_ERROR("engine.engram_source {}: {}", engram_source, err);
       return 1;
@@ -4558,6 +4565,7 @@ int main(int argc, char** argv) {
     };
 
     ServeKnobs knobs;
+    knobs.checkpoint_id = model_id;
     knobs.http_port = port;
     knobs.tokenizer_word_cache_entries = tokenizer_word_cache_entries;
     knobs.http_bind = http_bind;
@@ -4715,7 +4723,13 @@ int main(int argc, char** argv) {
           if (rank == 0) {
             if (journal) {
               std::vector<std::pair<int, std::string>> notes;
-              if (!journal->wait_peers_ready(rendezvous_timeout_ms,
+              // A peer can still be copying its tables from shared storage
+              // when this rank has a warm cache. Match the launcher's cold
+              // boot allowance here, leaving transport deadlines unchanged.
+              const int ready_ms = family->has_ngram_table() && !dgpp::ngram_cache_dir().empty()
+                                       ? std::max(rendezvous_timeout_ms, 3600000)
+                                       : rendezvous_timeout_ms;
+              if (!journal->wait_peers_ready(ready_ms,
                                              [rank] { return peer_should_stop(rank); }, &notes)) return false;
               bool adopt = false;
               if (persisted) {

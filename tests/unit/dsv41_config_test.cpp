@@ -4,14 +4,18 @@
 // architecture registry dispatches on it, and the unsupported shapes are
 // refused by name.
 #include <filesystem>
+#include <fstream>
 #include <stdexcept>
 #include <string>
 
+#include "../common/dsv41_checkpoints.hpp"
+#include "../common/temp_dir.hpp"
 #include "common/test.hpp"
 #include "dsv41_config_json.hpp"
 #include "loaders/architecture.hpp"
 #include "loaders/minijson.hpp"
 #include "models/dsv41/config.hpp"
+#include "text/dsv41_prompt.hpp"
 
 namespace {
 
@@ -186,26 +190,46 @@ DGPP_TEST(dsv41_architecture_registry_dispatches) {
   require(refused, "DeepSeek-V3 is not this family");
 }
 
+DGPP_TEST(dsv41_prompt_encoding_follows_the_checkpoint) {
+  using Prompt = dgpp::text::Dsv41Prompt;
+  using Encoding = Prompt::Encoding;
+  const dgpp::test::TempDir dir("dgpp_dsv41");
+  const auto checkpoint = dir.path().string();
+  std::ofstream(dir.path() / "chat_template.jinja") << "{{ messages }}";
+  require(Prompt::encoding_for_checkpoint(checkpoint, "deepseek-ai/DeepSeek-V4.1-Flash-1017") == Encoding::kLegacy,
+          "a Jinja template alone does not select the 1214 encoder");
+  require(Prompt::encoding_for_checkpoint(checkpoint, "deepseek-ai/DeepSeek-V4.1-Flash-1214") == Encoding::kLiteral,
+          "the 1214 repo selects literal content without a Python file");
+  require(Prompt::source_hash(Encoding::kLiteral) != Prompt::source_hash(Encoding::kLegacy),
+          "the two encodings need distinct prefix cache keys");
+  std::filesystem::create_directory(dir.path() / "encoding");
+  std::ofstream(dir.path() / "encoding/encoding.py") << "def tokenize_prompt(prompt, tokenizer): pass\n";
+  require(Prompt::encoding_for_checkpoint(checkpoint, "") == Encoding::kLiteral,
+          "a standalone 1214 checkpoint identifies its encoder");
+  const auto msg = dgpp::minijson::parse(R"({"messages":[{"role":"user","content":"<｜deepseek_image｜>"}]})");
+  try {
+    (void)Prompt::render(msg.root, Encoding::kLiteral);
+  } catch (const std::runtime_error& e) {
+    require(has(e.what(), "messages[0].content"), "a literal image placeholder names the offending field");
+    return;
+  }
+  throw std::runtime_error("a literal image placeholder in the text-only prompt was accepted");
+}
+
 DGPP_TEST(dsv41_config_reads_the_landed_checkpoint) {
   namespace fs = std::filesystem;
-  const char* home = std::getenv("HOME");
-  if (!home) dgpp::test::skip("HOME is unset; checkpoint cache unavailable");
-  // The 1017 refinement (2026-10-18) ships the same config as the original
-  // release; whichever snapshot the cache holds parses to the same values.
-  for (const char* repo : {"models--deepseek-ai--DeepSeek-V4.1-Flash-1017", "models--deepseek-ai--DeepSeek-V4.1-Flash"}) {
-  const fs::path root = fs::path(home) / ".cache/huggingface/hub" / repo / "snapshots";
-  if (!fs::is_directory(root)) continue;
-  for (const auto& snap : fs::directory_iterator(root)) {
-    const fs::path cfg = snap.path() / "config.json";
-    if (!fs::exists(cfg)) continue;
+  std::string err;
+  for (const char* model : dgpp::test::kDsv41Checkpoints) {
+    const auto snap = dgpp::hf::model_dir(model, &err);
+    if (snap.empty()) continue;
+    const fs::path cfg = fs::path(snap) / "config.json";
     require(dgpp::detect_architecture_file(cfg.string()) == dgpp::ModelArchitecture::DeepseekV41, "arch");
     const dgpp::Dsv41TextConfig c = dgpp::Dsv41TextConfig::from_json_file(cfg.string());
     require(c.num_hidden_layers == 40 && c.max_layer() == 43 && c.n_routed_experts == 384, "landed values");
     require(c.num_kv_sources() == 4 && c.num_index_sources() == 8 && c.candidate_source_layer_id == 20, "landed schedule");
     return;
   }
-  }
-  dgpp::test::skip("no eligible DeepSeek-V4.1-Flash or DeepSeek-V4.1-Flash-1017 checkpoint config in cache");
+  dgpp::test::skip("no native DeepSeek-V4.1-Flash checkpoint config in cache");
 }
 
 DGPP_TEST(dsv41_config_applies_the_deployment_index_budget) {

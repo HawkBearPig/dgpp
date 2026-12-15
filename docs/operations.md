@@ -196,6 +196,7 @@ its node.
 | `cluster_glm-5.3_mixed346_w4.example.json` | the full GLM-5.3 in the Mixed346 GPTQ H32 A8 g128 checkpoint (3/4/6-bit codebook experts with int8 activation codes, 116 int4 fallback experts, int8 attention and shared expert), four nodes, MTP depth 1, eight request slots, 272K fp8 context |
 | `cluster_deepseek-v4.1-flash_mxfp4-fp8_w4.example.json` | DeepSeek-V4.1-Flash as shipped, four nodes, six request slots, DSpark depth 4 with the scheduled verify depth, the bounded prefill, 128K context |
 | `cluster_deepseek-v4.1-flash-1017_mxfp4-fp8_w4.example.json` | DeepSeek-V4.1-Flash-1017 (the refined weights, the same architecture) as shipped, the V4.1-Flash shape; the indexer budget is a key (`engine.index_topk`, the checkpoint's 512 as shipped, 2048 priced in the card) |
+| [`cluster_deepseek-v4.1-flash-1214_mxfp4-fp8_w4.example.json`](../deploy/cluster_deepseek-v4.1-flash-1214_mxfp4-fp8_w4.example.json) | DeepSeek-V4.1-Flash-1214 on four nodes with six slots, a shared 1M-token pool and adaptive DSpark up to depth 4. [Prepare the checkpoint](model_cards/DeepSeek-V4.1-Flash-1214.md#prepare-the-checkpoint) before starting. |
 | `cluster_mimo-v2.6-flash_mxfp4-fp8_w{4,2}.example.json` | MiMo-V2.6-Flash as shipped (MXFP4 experts, fp8 dense, the BF16 matrices in their 12-bit form), four nodes with a 128K BF16 K/V pool or two nodes with a 256K K/V pool in the fp8 row form (`kv_dtype`), four request slots, MTP depth 1 |
 | `cluster_flint_fp8-nvfp4_w{1,2,4}.example.json` | Flint as shipped (the routed experts in the export's per-projection FP8 / NVFP4 formats, every BF16 matrix the GEMM interface serves in its 12-bit form), one, two or four nodes, a 512K BF16 K/V pool, eight request slots, no draft head (`mtp` off) |
 | `cluster_inkling-2-mini_nvfp4-mxfp8_w{1,2,4}.example.json` | Inkling 2 Mini as shipped (NVFP4 and MXFP8 routed experts under the checkpoint's activation recipe, the BF16 decode matrices in their 12-bit form), one, two or four nodes, the same matrices kept in BF16 for verify passes of several requests (`"bf12+bf16"`), a BF16 K/V pool of 384K, 768K or 1.5M tokens with one plane per layer visit and per draft layer, eight request slots, the bundled draft model with a scheduled verify depth, image inputs |
@@ -365,8 +366,10 @@ binary versions.
 
 After model and engine construction, each peer reports readiness over the
 journal connection. Rank 0 waits for all peers before releasing graph warm-up
-or eager serving. This wait uses `engine.rendezvous_timeout_ms`; a missing peer
-fails startup with its rank in the error. Slow checkpoint loading therefore
+or eager serving. This wait uses `engine.rendezvous_timeout_ms`. When rank 0
+uses the local n-gram cache, it allows at least an hour for this step in
+case another rank still needs to stage its tables. A missing peer fails
+startup with its rank in the error. Slow checkpoint loading therefore
 does not consume the first collective's execution timeout. Collective watchdogs
 retain their normal limits once execution begins.
 
@@ -385,9 +388,10 @@ that does not become ready still reaches the journal or HTTP timeout.
 The HTTP wait is 600 s, or 1,200 s with
 `engine.runtime_adapter_verify_weights`. A first boot builds every rank's
 weight image from the checkpoint and can need longer than that. When rank 0's
-log shows an image with layers missing, the launcher says so and waits up to
-an hour. `up --ready-timeout SECONDS` sets the wait yourself, which a boot
-needs when only a peer has an image to build. A boot that is stopped keeps
+log shows an image with layers missing or use of the n-gram cache, the
+launcher says so and waits up to an hour. Use `up --ready-timeout SECONDS`
+to override the HTTP wait, for example when only a peer has a weight
+image to build. A boot that is stopped keeps
 the layers it wrote, and the next one builds the rest.
 
 `engine.kv_capacity` is one shared token pool across request slots, not a
@@ -646,6 +650,10 @@ needed for rollback.
   a private token file on rank 0. Keep that file outside the shared directory.
   Keep `DGPP_RESIDENT_CACHE_DIR` on local storage for each rank's resident
   image (about 82 GiB per rank for GLM, built on first boot).
+  Set [`DGPP_NGRAM_CACHE_DIR`](configuration.md#local-n-gram-tables) to a
+  local NVMe directory for DeepSeek Engram and Qwen n-gram embeddings.
+  Look for `n-gram cache: staged` or `n-gram cache: verified` in each
+  rank's log to confirm the file used on this boot.
 - Serving runs as a normal user and does not need locked clocks. Each rank
   needs a sufficient memlock limit for RDMA registration; increasing the
   launching session or service's hard limit may require administrator setup.

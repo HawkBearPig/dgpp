@@ -105,7 +105,8 @@ of the parallel network paths used between nodes.
 | `HF_HUB_CACHE` | Directory containing downloaded Hugging Face checkpoints. Nodes can share one Hub directory over NFS. Overrides `HF_HOME/hub`. | `HF_HOME/hub`, otherwise `~/.cache/huggingface/hub` |
 | `DGPP_HF_CACHE_MODE` | How the downloader prepares peer caches. Choose `shared` to verify each peer's view of one Hub directory over SSH, or `separate` to copy the snapshot to each peer with rsync. The downloader's `--cache-mode` overrides this setting for one run. | `separate` |
 | `HF_HOME` | Base Hugging Face cache directory. DGPP uses its `hub` subdirectory when `HF_HUB_CACHE` is unset. | `~/.cache/huggingface` |
-| `DGPP_RESIDENT_CACHE_DIR` | Disk cache of prepared, per-rank weight images that make later starts faster. Keep this on local storage when sharing the Hub cache. Overrides deployment `paths.resident_cache`. | `~/.cache/dgpp/resident` |
+| `DGPP_RESIDENT_CACHE_DIR` | Disk cache of prepared, per-rank weight images that make later starts faster. Keep this on local storage when sharing the Hub cache. Overrides deployment `paths.resident_cache`. | The deployment's path, then `$XDG_CACHE_HOME/dgpp/resident` or `~/.cache/dgpp/resident` |
+| `DGPP_NGRAM_CACHE_DIR` | Directory on each node's local NVMe for that rank's [Engram and n-gram tables](#local-n-gram-tables). Independent of the resident weight images. | Empty or unset uses the checkpoint directly |
 
 Stage and release directories must be absolute or begin with `~/`, without
 spaces or shell syntax. `~/` expands on each node. Log and stage subdirectories
@@ -114,6 +115,45 @@ prints the effective locations. An explicit `--log-dir` is used as-is.
 
 Experimental and diagnostic environment switches are described in
 [operations](operations.md). Normal model tuning belongs in the deployment JSON.
+
+### Local n-gram tables
+
+To keep embedding lookups local while sharing a Hugging Face cache over NFS,
+add this line to the launcher's `.env` on rank 0.
+
+```dotenv
+DGPP_NGRAM_CACHE_DIR="~/.cache/dgpp/ngram"
+```
+
+On upgrade, keep your existing Hub and resident image paths. Neither
+`DGPP_HF_CACHE_MODE` nor `DGPP_NGRAM_CACHE_DIR` moves resident images or
+changes their keys. If the checkpoint already lives on NVMe, you can leave
+`DGPP_NGRAM_CACHE_DIR` unset and continue to read the original shards.
+Changing the table cache directory requests a separate copy. The loader
+only checks the selected directory.
+
+Choose an absolute path or a `~/` path on local NVMe. Each node expands
+`~/` using its own home directory. Use `DGPP_NODE_OVERRIDES` for different
+mount points. For a direct `dgpp-serve` invocation, export the variable on
+each node. NFS and SMB destinations are refused. If staging fails, the
+loader stops with an error.
+
+On the first start, each rank copies only its own embedding rows and block
+scales. Allow about 47.2 GiB per node for DeepSeek-V4.1-Flash-1214 on four
+nodes or 19.1 GiB for Qwen4-35B-A3B-FP8 on one node, in addition to the
+resident weight images. DeepSeek-V4.1 maps the local Engram tables.
+Qwen3.8-Flash-Next and Qwen4 map the local file with `engine.ngram_table`
+set to `mmap`, or load it into device memory with `resident`. Models
+without these embeddings skip the cache. Alternate table checkpoints
+selected by `engine.engram_source` or `engine.ngram_table_model` work
+the same way.
+
+Keep the checkpoint and any Engram JSON sidecar available. At startup the
+loader checks the source file versions and byte ranges, then verifies the
+local payload checksum. It rebuilds incomplete or corrupt entries and
+publishes each new file atomically. A new revision or rank layout can
+create new files. There is no automatic eviction. To reclaim space, stop
+deployments using the directory and remove obsolete `.ngram` files.
 
 ## Deployment and endpoint
 
@@ -133,7 +173,7 @@ lists the supported model and node combinations.
 | `http.stream_flush` | How quickly ready output reaches a streaming client. `pass` checks during the regular 25 ms poll; `wake` also wakes the HTTP loop as soon as output is ready. `wake` can reduce delivery delay at the cost of more CPU work and socket sends. `--stream-flush` overrides it. | `pass` |
 | `http.sse_ping_interval` | Seconds of stream silence before a keep-alive comment is sent, including during queueing and prefill. This helps keep idle streams open through clients and proxies; it does not extend engine deadlines. Accepts 1–2147483647, or `-1` to disable. The server flag `--sse-ping-interval` overrides the file; a request's `sse_ping_interval` overrides the server setting. | 30 seconds |
 | `tokenizer.word_cache_entries` | Number of short text pieces whose token IDs rank 0 caches across requests, from 0 to 10000. Repeated text may tokenize faster; mostly unique text pays extra cache overhead. `0` disables the cache. It uses bounded host memory and preserves token IDs. | 0 |
-| `paths.resident_cache` | Deployment-specific directory for prepared weight images, which speed later starts and consume extra disk space. Prefer the site setting unless this deployment needs a separate cache. | `~/.cache/dgpp/resident`; `DGPP_RESIDENT_CACHE_DIR` takes precedence |
+| `paths.resident_cache` | Deployment-specific directory for prepared weight images, which speed later starts and consume extra disk space. `DGPP_RESIDENT_CACHE_DIR` takes precedence. | `$XDG_CACHE_HOME/dgpp/resident` or `~/.cache/dgpp/resident` |
 | `ports.metrics` | Metrics port on each peer's own node address, from 1 to 65535; `0` disables it. Lets monitoring collect each peer's step, prefill and memory-pool measurements. Rank 0 includes its own measurements at `/metrics/prometheus`. Must differ from fabric and journal ports. This is the only `ports` key allowed in a deployment template. See [per-rank metrics](openai-compatibility.md#per-rank-families). | 0 (off) |
 | `engine.model_alias` | Model name advertised by `/v1/models`, responses and health status. Clients must send this exact name in their `model` field or receive HTTP 404 `model_not_found`. The loaded checkpoint is still selected by `model`. | Empty: use the `model` repository ID |
 | `engine.reasoning_in_content` | Include reasoning in response `content`, separated by the model's `</think>` marker, rather than in `reasoning_content`. Enable for clients that need the combined format. Reasoning itself remains enabled. | false |
@@ -392,7 +432,7 @@ during generation. They do not select a different checkpoint unless stated.
 | `engine.dense_weights` | Qwen's dense-projection storage. `checkpoint` keeps the shipped formats. `fp8` converts supported BF16 projections to FP8 at load time, saving memory and weight reads but introducing quantization error that can change answers. On Qwen3.8-27B this includes the BF16 vocabulary head; its templates enable it. Expert quantization is unchanged. Other families ignore this setting. | `checkpoint` |
 | `engine.attention_weights` | Full GLM-5.3 only: `checkpoint` keeps shipped attention projections; `int4` converts selected projections to 4-bit weights at load time. This saves memory and generation bandwidth but is lossy and can change answer quality. Other families ignore it. Validate quality before using it. | `checkpoint` |
 | `engine.embed_sharding` | Full GLM-5.3 and DeepSeek embedding-table placement. `replicated` keeps the full table on every rank. `vocab` divides vocabulary rows among ranks, saving memory but adding communication for token lookups. Other families ignore it. | `replicated` |
-| `engine.ngram_table` | Qwen3.8-Flash-Next's n-gram table, which supplies embeddings for token sequences. `resident` keeps it in device-accessible memory. `mmap` reads needed rows from local storage through the host page cache, saving resident memory but adding storage access that can slow requests. DeepSeek's Engram table uses its own mapped sidecar. | `resident` |
+| `engine.ngram_table` | Placement of Qwen3.8-Flash-Next and Qwen4 n-gram embeddings. `resident` keeps them in device-accessible memory. `mmap` reads rows through the host page cache, saving resident memory at the cost of storage access. DeepSeek-V4.1 always maps its Engram tables. See [local n-gram tables](#local-n-gram-tables) to put the backing files on NVMe. | `resident` |
 | `engine.ngram_table_model` | Hugging Face `ORG/NAME` repository supplying the n-gram table when the main Qwen checkpoint omits it, as with the AutoRound hybrid. Only table tensors come from this repository. It must be available in the model cache. | Empty: use the main checkpoint's table |
 | `engine.engram_source` | Hugging Face `ORG/NAME` repository supplying DeepSeek-V4.1's Engram tables when the checkpoint omits them, as the EXL3 re-pack does: the base release (`deepseek-ai/DeepSeek-V4.1-Flash-1017`). Only the table tensors come from this repository, and its Engram sidecar serves when the checkpoint has none. It must be available in the model cache. Refused for other families. | Empty: use the checkpoint's own tables |
 | `engine.ngram_prestage` | With Qwen's `ngram_table: "mmap"`, and with DeepSeek-V4.1's Engram tables (always mmap'ed), fetch the next prefill chunk's table rows while the current chunk runs: the next chunk's rows are hashed from its host ids behind the current chunk's last tokens and gathered on a side stream; the next chunk takes them when its identity matches. Overlapping the work reduces waiting without changing values (a 32K DeepSeek-V4.1 prefill had 110–160 ms of the gather exposed per 4,096-token chunk). `false` uses sequential staging. | true |
@@ -666,7 +706,7 @@ show a problem.
 |---|---|---|
 | `engine.bulk_pace_gbps` | Sender pacing rate per RDMA queue pair for bulk and prefill traffic, in gigabits/s. Lower rates can reduce network contention but slow transfers. Negative derives a rate from link speed and from whether the nodes sit behind a switch; `0` disables pacing. This is not an API throughput limit. | -1 (automatic) |
 | `engine.bulk_inflight` | Maximum bulk-transfer stripes in flight per lane. `-1` uses a segment's share per queue pair: the bulk slots divided by the world size, 8 on four ranks. The bus raises a smaller value to that share, because a stripe's credit returns when its segment ends. Larger values measured the same speed on four ranks. Normally leave automatic. | -1 (automatic) |
-| `engine.rendezvous_timeout_ms` | How long ranks may take to join the transport setup. Increase for slow starts or delayed peers. Does not extend HTTP request timeouts. | 120000 ms |
+| `engine.rendezvous_timeout_ms` | How long ranks may take to join the transport setup. Also controls the separate wait for peer models to load, which allows at least an hour when rank 0 uses the [local n-gram cache](#local-n-gram-tables). Does not extend HTTP request timeouts. | 120000 ms |
 | `engine.stats_interval_s` | Seconds between periodic throughput and server-state log lines. Shorter intervals give finer visibility and produce more logs. `0` disables these periodic lines. | 10 seconds |
 | `engine.no_eos` | Ignore the model's end-of-sequence token, which normally finishes an answer. Intended for measurements that need to run to the token budget. Leave false for normal serving so answers can finish naturally. | false |
 
@@ -760,7 +800,9 @@ The native binary accepts these keys in `node_env`: `DGPP_ROCE_DEVICES`,
 launcher writes each peer's rank in place of its node name), `HF_HUB_CACHE`, `DGPP_RESIDENT_CACHE_DIR`,
 `DGPP_LOG_LEVEL`, `DGPP_MLOCK`, `DGPP_BUS_TIMELINE`, `DGPP_BUS_TIMELINE_DUMP` (a directory: every rank appends its collectives' stamps to `bus_gens_rank<r>.tsv` there, the cross-rank alignment's input), `DGPP_DSV41_DENSE_GEMV`,
 `DGPP_DENSE_GEMV_ROWS` and `DGPP_DSV41_EAGER_FOLD`. `DGPP_NO_SWAP` is used
-only by the launcher and is not written into the resolved file.
+only by the launcher and is not written into the resolved file. The launcher
+passes `DGPP_NGRAM_CACHE_DIR` and `DGPP_RESIDENT_CACHE_VERIFY` through each
+rank's environment, outside the resolved JSON.
 
 ### Applying a changed configuration
 

@@ -171,6 +171,9 @@ DGPP_TEST(hf_cache_honors_hf_hub_cache_precedence) {
   const dgpp::test::TempDir fixture("dgpp_hf_cache_test_env");
   const fs::path& root = fixture.path();
   make_cache(root, "org/name", "abc123", true);
+  const auto table = make_cache(root, "org/table", "def456", true) / "snapshots/def456";
+  fs::rename(table / "config.json", table / "table.safetensors");
+  fs::create_directories(table.parent_path() / "other-revision");
   const char* saved = std::getenv("HF_HUB_CACHE");
   require(::setenv("HF_HUB_CACHE", root.string().c_str(), 1) == 0,
           "setenv failed");
@@ -178,6 +181,9 @@ DGPP_TEST(hf_cache_honors_hf_hub_cache_precedence) {
   // WHEN resolving by model id with no explicit root:
   std::string error;
   const std::string dir = dgpp::hf::model_dir("org/name", &error);
+  const auto table_dir = dgpp::hf::table_dir("org/table", &error);
+  std::string missing;
+  const auto as_model = dgpp::hf::model_dir("org/table", &missing);
 
   // THEN the env-pinned root is honored (and the env is restored):
   if (saved)
@@ -187,5 +193,8 @@ DGPP_TEST(hf_cache_honors_hf_hub_cache_precedence) {
   require(!dir.empty(), error);
   require(dir.rfind(root.string(), 0) == 0,
           "expected the HF_HUB_CACHE root to win, got: " + dir);
+  require(table_dir == table, "the auxiliary shards must resolve in the same Hub at refs/main");
+  require(as_model.empty() && missing.find("config.json") != std::string::npos,
+          "a table-only snapshot is not a model checkpoint");
   fs::remove_all(root);
 }

@@ -63,7 +63,7 @@ int run(int argc, char** argv) {
   if (!engram_model.empty()) {
     if (!engram_dir.empty()) throw std::runtime_error("--engram-source and --engram-source-dir are mutually exclusive");
     std::string err;
-    engram_dir = dgpp::hf::model_dir(engram_model, &err);
+    engram_dir = dgpp::hf::table_dir(engram_model, &err);
     if (engram_dir.empty()) throw std::runtime_error(std::format("--engram-source {}: {}", engram_model, err));
     std::printf("engram source: %s -> %s\n", engram_model.c_str(), engram_dir.c_str());
   }

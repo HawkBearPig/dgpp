@@ -142,6 +142,7 @@ add_library(dgpp_loaders STATIC
   src/loaders/shardspec.cpp
   src/loaders/hf_cache.cpp
   src/loaders/architecture.cpp
+  src/loaders/ngram_cache.cpp
   src/loaders/resident_image.cpp)
 target_link_libraries(dgpp_loaders PUBLIC dgpp_core)
 dgpp_set_common(dgpp_loaders)
@@ -1092,6 +1093,7 @@ if(DGPP_ENABLE_IBV)
             RENAME lib${_lib}.so.${CUDAToolkit_VERSION_MAJOR})
   endforeach()
   install(PROGRAMS scripts/dgpp-cluster scripts/serve_api_check.py scripts/vision_api_check.py DESTINATION scripts)
+  install(PROGRAMS tools/dsv41_engram_tables.py DESTINATION tools)
   install(FILES scripts/site_env.py scripts/cluster_process.py scripts/cluster_doctor.py
     scripts/serve_client.py scripts/download_model.py scripts/cache_sync.py
     scripts/discover_roce.py scripts/data_paths.py DESTINATION scripts)
@@ -1100,7 +1102,8 @@ if(DGPP_ENABLE_IBV)
   install(FILES ${DGPP_DEPLOYMENT_TEMPLATES} DESTINATION deploy)
   install(FILES deploy/README.md DESTINATION deploy)
   install(FILES docs/release-install.md DESTINATION . RENAME README.md)
-  install(FILES docs/model_cards/Ergo-EXL3-3.08bpw-v2.md DESTINATION docs/model_cards)
+  install(FILES docs/model_cards/Ergo-EXL3-3.08bpw-v2.md
+    docs/model_cards/DeepSeek-V4.1-Flash-1214.md DESTINATION docs/model_cards)
   install(FILES requirements-download.txt LICENSE DESTINATION .)
   install(FILES docs/dependencies.md docs/networking.md docs/vision.md DESTINATION docs)
   install(FILES docs/nvme-cache.md docs/configuration.md docs/prefix-cache.md DESTINATION docs)
@@ -1126,6 +1129,7 @@ add_executable(unit_tests
   tests/unit/arena_test.cpp
   tests/unit/safetensors_test.cpp
   tests/unit/resident_image_test.cpp
+  tests/unit/ngram_cache_test.cpp
   tests/unit/fp8_test.cpp
   tests/unit/fp8_ue8m0_test.cpp
   tests/unit/fp4_test.cpp

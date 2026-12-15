@@ -34,6 +34,17 @@ def cache_root(env=None):
                  "~/.cache/huggingface/hub")).expanduser()
 
 
+def resident_root(env, deployment_path):
+    """Mirror configure_resident_image_cache on the node doing the loading."""
+    if env.get("DGPP_RESIDENT_CACHE") == "off":
+        return None
+    # The server sets paths.resident_cache with setenv(overwrite=0).
+    selected = env.get("DGPP_RESIDENT_CACHE_DIR", deployment_path)
+    if selected:
+        return os.path.expanduser(selected)
+    return str(Path(env.get("XDG_CACHE_HOME") or "~/.cache").expanduser() / "dgpp/resident")
+
+
 def cached_snapshot(model, root):
     if len(model.split("/")) != 2 or any(part in ("", ".", "..") for part in model.split("/")):
         raise ValueError("model must be a Hugging Face ORG/NAME repository ID")
@@ -306,7 +317,9 @@ def probe(spec):
                gpu.stdout.strip() or gpu.stderr.strip())
     except (OSError, subprocess.TimeoutExpired) as error:
         record("GPU", "fail", str(error))
-    for name, path in {**spec["paths"], "model cache": str(cache_root(env))}.items():
+    for name, path in {**spec["paths"], "model cache": str(cache_root(env)),
+                       "resident cache": resident_root(env, spec["paths"].get("resident cache")),
+                       "n-gram cache": env.get("DGPP_NGRAM_CACHE_DIR")}.items():
         if not path:
             continue
         parent = ancestor(path)
@@ -420,6 +433,8 @@ def check_cluster(cfg, binary, log_dir, stage_dir, user, peer_binary=None, *, lo
         if local_only and rank:
             continue
         probe_env = dict(cfg["node_env"][rank])
+        if "DGPP_RESIDENT_CACHE" in os.environ:
+            probe_env["DGPP_RESIDENT_CACHE"] = os.environ["DGPP_RESIDENT_CACHE"]
         if "DGPP_NO_SWAP" in os.environ and "DGPP_NO_SWAP" not in probe_env:
             probe_env["DGPP_NO_SWAP"] = os.environ["DGPP_NO_SWAP"]
         spec = {"rank": rank, "nodes": cfg["nodes"], "model": cfg["model"],
@@ -428,8 +443,7 @@ def check_cluster(cfg, binary, log_dir, stage_dir, user, peer_binary=None, *, lo
                 "env": probe_env, "binary": binary if rank == 0 else peer_binary,
                 "preparing": preparing, "shared_cache": shared_cache,
                 "paths": {"logs/staging": log_dir if rank == 0 else stage_dir,
-                          "resident cache": cfg["node_env"][rank].get("DGPP_RESIDENT_CACHE_DIR") or
-                                            cfg["paths"].get("resident_cache") or "~/.cache/dgpp/resident"}}
+                          "resident cache": cfg["paths"].get("resident_cache")}}
         try:
             if rank == 0:
                 report = probe(spec)

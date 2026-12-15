@@ -26,9 +26,10 @@ as JSON beside the checkpoint:
   }
 
 Usage:
+  python3 tools/dsv41_engram_tables.py --model deepseek-ai/DeepSeek-V4.1-Flash-1214 [--check]
   python3 tools/dsv41_engram_tables.py --model-dir <snapshot or repo dir> [--out FILE] [--check]
 
-The venv needs tokenizers and numpy (requirements-tools.txt); sympy is used
+The venv needs tokenizers and numpy; sympy is used
 for the primality check when present, else a deterministic Miller-Rabin.
 """
 
@@ -202,11 +203,23 @@ def derive(model_dir: Path) -> dict:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--model-dir", type=Path, required=True, help="directory holding config.json and tokenizer.json")
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--model-dir", type=Path, help="directory holding config.json and tokenizer.json")
+    source.add_argument("--model", help="resolve ORG/NAME in rank 0's configured Hugging Face cache")
     parser.add_argument("--out", type=Path, help=f"output path (default: <model-dir>/{SIDECAR_NAME})")
     parser.add_argument("--check", action="store_true", help="compare against an existing sidecar instead of writing")
     args = parser.parse_args(argv)
-    model_dir = args.model_dir.expanduser()
+    if args.model is not None:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+        from cluster_doctor import cache_root, cached_snapshot
+        from site_env import cache_environment
+
+        try:
+            model_dir = cached_snapshot(args.model, cache_root(cache_environment()))
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
+    else:
+        model_dir = args.model_dir.expanduser()
     out = (args.out or model_dir / SIDECAR_NAME).expanduser()
     tables = derive(model_dir)
     summary = (

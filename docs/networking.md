@@ -201,11 +201,13 @@ Shared defaults and overrides live in `.env`, not each deployment JSON:
 DGPP_ROCE_DEVICES="rocep1s0f0 roceP2p1s0f0"
 HF_HUB_CACHE="~/models/hub"
 DGPP_RESIDENT_CACHE_DIR="~/dgpp/resident-cache"
-DGPP_NODE_OVERRIDES='{"192.0.2.12":{"DGPP_ROCE_DEVICES":"rocep1s0f0 roceP2p1s0f0","HF_HUB_CACHE":"/srv/models/hub"}}'
+DGPP_NGRAM_CACHE_DIR="~/.cache/dgpp/ngram"
+DGPP_NODE_OVERRIDES='{"192.0.2.12":{"DGPP_ROCE_DEVICES":"rocep1s0f0 roceP2p1s0f0","HF_HUB_CACHE":"/srv/models/hub","DGPP_NGRAM_CACHE_DIR":"/mnt/nvme/ngram"}}'
 ```
 
 Override keys must match a host in `DGPP_NODES` exactly. Accepted settings
-include RoCE devices, GID indices, peer devices, HF hub cache, resident cache directory,
+include RoCE devices, GID indices, peer devices, HF hub cache, resident cache
+directory, [local n-gram cache](configuration.md#local-n-gram-tables),
 `DGPP_LOG_LEVEL` and `DGPP_MLOCK` (the L2 weight prefetcher's knobs are the
 engine's `l2_prefetch*` keys since 2026-10-05, not node settings). `~/`
 expands on the destination host; `$VARIABLE` substitution
