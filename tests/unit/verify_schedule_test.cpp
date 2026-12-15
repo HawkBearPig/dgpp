@@ -232,6 +232,8 @@ DGPP_TEST(verify_schedule_graph_variants_by_request_leave_out_one_depth_batches)
           "sharing executable graphs preserves every slot, depth and row total");
   require(dgpp::scheduled_mixed_graph_variants(4, 7, 32, 4, true) == 12,
           "sharing mixed graphs keeps every family and depth");
+  require(dgpp::verify_rows_totals(6, 5, 36) == std::vector<int>{0, 1, 2, 3, 4, 5, 6, 8, 10, 15, 20, 25, 30},
+          "six slots can verify any number of fresh five-draft blocks");
 }
 
 DGPP_TEST(verify_schedule_single_option_refills_the_block_after_a_narrow_step) {

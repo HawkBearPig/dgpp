@@ -570,22 +570,20 @@ void rank_work_sched(int r, const Dsv41TextConfig& cfg, const std::string& dir, 
   }
 }
 
-// Six request slots at depth 4 (30 rows, the family's 32-row cap since
-// 2026-09-14; the six-stream serving shape): every slot batched in
-// the 6-slot family under the scheduled depth (forced per-slot depths so
-// the reduced batch variants replay), every transcript the plain eager
-// engine's, both ranks identical.
+// Force scheduled depths on the widest family and compare each slot's
+// transcript to plain eager decoding on both ranks.
 struct WideOutcome {
   std::string error;
   std::vector<std::vector<int32_t>> eager, wide;  // per slot
   std::vector<int> families;
   uint64_t steps6 = 0;
+  bool pending_only = false, uneven = false;
   std::vector<uint64_t> batch_hist;
 };
 
 void rank_work_wide(int r, const Dsv41TextConfig& cfg, const std::string& dir,
                     const std::vector<std::vector<int64_t>>& prompts, int slots, CollectiveBus* bus,
-                    ConstructBarrier* barrier, WideOutcome* out) {
+                    ConstructBarrier* barrier, WideOutcome* out, bool per_request) {
   bool arrived = false;
   const auto arrive_once = [&] {
     if (arrived) return;
@@ -594,8 +592,8 @@ void rank_work_wide(int r, const Dsv41TextConfig& cfg, const std::string& dir,
   };
   uint16_t* scratch = nullptr;
   try {
-    const int depth = 4;
-    const int decode_rows = slots * (1 + depth);  // 30 at six slots, 60 at twelve (the 64-row cap since 2026-10-23)
+    const int depth = per_request ? 5 : 4;
+    const int decode_rows = slots * (1 + depth);
     // Six slots x two 128-token blocks each (the prompt and its decode,
     // plus the chain rows) need more pool than the three-slot worlds' 512.
     const int64_t cache = static_cast<int64_t>((slots + 2) / 2) * kCache;
@@ -611,7 +609,7 @@ void rank_work_wide(int r, const Dsv41TextConfig& cfg, const std::string& dir,
     Dsv41Model mtp(cfg, dir, max_tokens, cache, Dsv41Residency::Resident, &reducer, r, kWorld,
                    slots,
                    /*mtp=*/true, decode_rows, /*serving_logits=*/true);
-    require(mtp.max_decode_rows() == decode_rows, "the model takes the slots x 5 decode batch");
+    require(mtp.max_decode_rows() == decode_rows, "the model takes the full decode batch");
     DGPP_CUDA_OK(cudaHostAlloc(reinterpret_cast<void**>(&scratch),
                                sizeof(uint16_t) * dgpp::kPickScratchElems(kWorld), cudaHostAllocDefault));
     arrive_once();
@@ -620,14 +618,21 @@ void rank_work_wide(int r, const Dsv41TextConfig& cfg, const std::string& dir,
     for (int q = 0; q < slots; ++q) out->eager.push_back(solo(eager_engine, q, prompts[static_cast<size_t>(q)], kSteps));
     {
       GraphEngineAdapter<Dsv41Model> eng(&mtp, bus, r, kWorld, scratch, cfg.vocab_size, wait_timeout_ms(),
-                                         /*batch_min_live=*/2, nullptr, nullptr, 0, nullptr, 0, /*mtp_depth=*/depth);
+                                         /*batch_min_live=*/2, nullptr, nullptr, 0, nullptr, 0, /*mtp_depth=*/depth,
+                                         /*compact_batches=*/per_request);
       out->families = eng.batch_families();
-      eng.configure_verify_schedule(true, 9.0f, dgpp::verify_reservation_lambda(20.0f, 9.0f), 1);
-      // One depth per step for every slot (the batch takes the deepest
-      // slot's, so per-slot variety would always reach the full block).
+      eng.configure_verify_schedule(true, 9.0f, dgpp::verify_reservation_lambda(20.0f, 9.0f), per_request ? 0 : 1);
+      if (per_request) {
+        eng.configure_schedule_per_request(true, /*reuse_graphs=*/true);
+        eng.warm_captures(prompts.front());
+        eng.set_verify_depth_hook([](int, int, const float*, int) { return 0; });
+        require(solo(eng, 0, prompts.front(), kSteps) == out->eager.front(), "pending-token-only scalar decode");
+      }
+      // Rotate unequal spans through the same graph, interleaved with
+      // pending-token-only steps. The fixed-width case varies by step.
       int bstep = 0;
       eng.set_verify_depth_hook([&](int req, int, const float*, int) {
-        const int k = 1 + bstep % depth;
+        const int k = per_request ? (bstep % 4 == 0 ? 0 : (req + bstep) % (depth + 1)) : 1 + bstep % depth;
         if (req == slots - 1) ++bstep;
         return k;
       });
@@ -640,7 +645,11 @@ void rank_work_wide(int r, const Dsv41TextConfig& cfg, const std::string& dir,
       }
       bool done = false;
       while (!done) {
+        const auto before = eng.decode_batch_stats().rows;
         const auto t = eng.step_batch(reqs);
+        const auto rows = eng.decode_batch_stats().rows - before;
+        out->pending_only |= rows == static_cast<uint64_t>(slots);
+        out->uneven |= rows % slots != 0;
         require(t.size() == static_cast<size_t>(slots), "wide batch step shape");
         ++out->steps6;
         done = true;
@@ -664,7 +673,7 @@ void rank_work_wide(int r, const Dsv41TextConfig& cfg, const std::string& dir,
   }
 }
 
-void check_wide_world(uint16_t port, int slots) {
+void check_wide_world(uint16_t port, int slots, bool per_request = false) {
   const Dsv41TextConfig cfg = dsv41fx::tiny_config();
   const std::string dir = (fs::current_path() / "dsv41_engine_fixture").string();
   dsv41fx::write_fixture(cfg, dir);
@@ -681,7 +690,7 @@ void check_wide_world(uint16_t port, int slots) {
   std::vector<std::thread> workers;
   for (int r = 0; r < kWorld; ++r)
     workers.emplace_back(rank_work_wide, r, std::cref(cfg), std::cref(dir), std::cref(prompts), slots,
-                         buses[static_cast<size_t>(r)].get(), &barrier, &outs[static_cast<size_t>(r)]);
+                         buses[static_cast<size_t>(r)].get(), &barrier, &outs[static_cast<size_t>(r)], per_request);
   for (auto& t : workers) t.join();
   for (int r = 0; r < kWorld; ++r) require(outs[static_cast<size_t>(r)].error.empty(), outs[static_cast<size_t>(r)].error);
   for (int r = 1; r < kWorld; ++r)
@@ -689,9 +698,11 @@ void check_wide_world(uint16_t port, int slots) {
   const WideOutcome& o = outs[0];
   std::string hist;
   for (size_t i = 0; i < o.batch_hist.size(); ++i) hist += (i ? " " : "") + std::to_string(o.batch_hist[i]);
-  DGPP_LOG_INFO("world 2 {} slots x depth 4 ({} rows): families {} | {} batched steps, widest family replays per depth option [{}]",
-                slots, slots * 5, ids_text(o.families), o.steps6, hist);
-  if (slots == 6)
+  DGPP_LOG_INFO("world 2 {} slots, per-request {}: families {} | {} batched steps, widest family replays per depth option [{}]",
+                slots, per_request, ids_text(o.families), o.steps6, hist);
+  if (per_request)
+    require(o.families == std::vector<int>{1, 2, 3, 4, 6}, "the serving engine also fits the singleton family");
+  else if (slots == 6)
     require(o.families == std::vector<int>{2, 3, 4, 6}, "the six-slot world builds the 2/3/4/6 families");
   else
     require(!o.families.empty() && o.families.back() == slots, "the wide world's widest family is the slot count");
@@ -704,7 +715,10 @@ void check_wide_world(uint16_t port, int slots) {
     total += h;
     used += h > 0 ? 1 : 0;
   }
-  require(total == o.steps6 && used >= 2, "the 6-slot family replayed at more than one scheduled depth");
+  if (per_request)
+    require(o.pending_only && o.uneven, "the batch verified zero drafts and unequal per-request depths");
+  else
+    require(total == o.steps6 && used >= 2, "the widest family replayed at more than one scheduled depth");
 }
 
 void check_sched_world(uint16_t port) {
@@ -804,6 +818,8 @@ DGPP_TEST(dsv41_engines_loopback_world_2_dspark_depth_2_matches_plain_decode) { 
 DGPP_TEST(dsv41_engines_loopback_world_2_scheduled_verify_depth_is_exact) { check_sched_world(kPort + 3); }
 
 DGPP_TEST(dsv41_engines_loopback_world_2_six_slots_at_depth_4_batched_scheduled_is_exact) { check_wide_world(kPort + 4, 6); }
+
+DGPP_TEST(dsv41_engines_loopback_world_2_per_request_depth_5_matches_plain_decode) { check_wide_world(kPort + 14, 6, true); }
 // Twelve slots x depth 4 = 60 rows: the family's 64-row decode batch
 // (2026-10-23) — the same gates as the six-slot world at its widest.
 DGPP_TEST(dsv41_engines_loopback_world_2_twelve_slots_at_depth_4_batched_scheduled_is_exact) {

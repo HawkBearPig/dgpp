@@ -47,7 +47,7 @@ constexpr size_t kUnit = 16;  // one uint4 per thread per iteration
 // advance so it happens exactly once whether or not anything copies.
 __global__ void spec_commit_kernel(const PickVerdict* __restrict__ verdict, int rows,
                                    SpecSegments segments, int64_t* __restrict__ session_pos,
-                                   const int32_t* request_map, int batch_index) {
+                                   const int32_t* request_map, int batch_index, const int32_t* spans) {
   dgpp_pdl_wait();
   const int req = request_map ? request_map[batch_index] : 0;
   if (req < 0) return;
@@ -70,14 +70,15 @@ __global__ void spec_commit_kernel(const PickVerdict* __restrict__ verdict, int 
       dst[i] = src[i];
     return;
   }
-  if (accepted >= rows) return;  // every row stood: nothing to retract
+  if (accepted >= (spans ? spans[2 * batch_index + 1] : rows)) return;
   if (blockIdx.y >= static_cast<unsigned>(segments.count)) return;  // position-only configuration
 
   const SpecSegment& s = segments.seg[blockIdx.y];
   const size_t units = s.bytes / kUnit;
+  const int row0 = spans ? spans[2 * batch_index] : 0;
   const uint4* src = reinterpret_cast<const uint4*>(
       static_cast<const char*>(s.snapshots) +
-      static_cast<size_t>(accepted - 1) * s.row_stride_bytes);
+      static_cast<size_t>(row0 + accepted - 1) * s.row_stride_bytes);
   uint4* dst = reinterpret_cast<uint4*>(static_cast<char*>(s.dst) + req * s.request_stride_bytes);
   for (size_t i = static_cast<size_t>(blockIdx.x) * kCopyThreads + threadIdx.x;
        i < units; i += static_cast<size_t>(gridDim.x) * kCopyThreads)
@@ -479,7 +480,7 @@ void spec_upload_words(const uint32_t* pinned_src, uint32_t* dst, size_t count,
 
 void spec_commit(const PickVerdict* verdict, int rows, const SpecSegments& segments,
                      int64_t* session_pos, cudaStream_t stream, const int32_t* request_map,
-                     int batch_index) {
+                     int batch_index, const int32_t* spans) {
   if (verdict == nullptr || session_pos == nullptr)
     throw std::invalid_argument("spec_commit: null verdict/position");
   if (rows < 1 || rows > kPickMaxRows)
@@ -512,7 +513,7 @@ void spec_commit(const PickVerdict* verdict, int rows, const SpecSegments& segme
   const dim3 grid(std::max(1u, chunks),
                   static_cast<unsigned>(std::max(1, segments.count + (replay ? 1 : 0))));
   spec_commit_kernel<<<grid, kCopyThreads, 0, stream>>>(verdict, rows, segments, session_pos,
-                                                        request_map, batch_index);
+                                                        request_map, batch_index, spans);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
@@ -707,7 +708,7 @@ void spec_chain_rows_batched(const PickVerdict* verify_verdicts,
       step_pos == nullptr || tokens == nullptr || req_ids == nullptr ||
       req_spans == nullptr)
     throw std::invalid_argument("spec_chain_rows_batched: null argument");
-  if (requests < 1 || requests > kPickMaxRequests || rows_per_request < 2 ||
+  if (requests < 1 || requests > kPickMaxRequests || rows_per_request < 1 ||
       requests * rows_per_request > kPickMaxRows)
     throw std::invalid_argument("spec_chain_rows_batched: request shape");
   if (hidden < 8 || hidden % 8 != 0 || !aligned16(block_x) || !aligned16(window))
@@ -729,7 +730,7 @@ __global__ void batch_rows_kernel(const int32_t* map, int requests, int rows, in
                                   int32_t* spans) {
   dgpp_pdl_wait();
   const int i = threadIdx.x;
-  if (i < requests * rows) ids[i] = map[i / rows];
+  if (i < requests * rows) ids[i] = map ? map[i / rows] : i / rows;
   if (i < requests) {
     spans[2 * i] = i * rows;
     spans[2 * i + 1] = rows;
@@ -737,7 +738,7 @@ __global__ void batch_rows_kernel(const int32_t* map, int requests, int rows, in
 }
 void spec_batch_rows(const int32_t* map, int requests, int rows, int32_t* ids, int32_t* spans,
                     cudaStream_t stream) {
-  if (!map || !ids || !spans || requests < 1 || requests > kPickMaxRequests || rows < 1 ||
+  if (!ids || !spans || requests < 1 || requests > kPickMaxRequests || rows < 1 ||
       requests * rows > kPickMaxRows)
     throw std::invalid_argument("spec_batch_rows: invalid map/shape");
   batch_rows_kernel<<<1, kPickMaxRows, 0, stream>>>(map, requests, rows, ids, spans);

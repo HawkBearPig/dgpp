@@ -55,11 +55,13 @@ struct SpecSegments {
 // The step's commit, behind the verdict: when verdict->accepted < rows,
 // copies every segment's snapshot row (accepted - 1) over its live state;
 // always advances *session_pos by verdict->accepted. `rows` is the
-// verify's row count (the graph's T); the kernel never trusts
-// verdict->rows for the copy bound.
+// verify's row count (the graph's T). With spans, use the request's
+// [first row, count] from spans[2 * batch_index] and the snapshot base
+// for the whole batch. The verdict never supplies the copy bound.
 void spec_commit(const PickVerdict* verdict, int rows, const SpecSegments& segments,
                      int64_t* session_pos, cudaStream_t stream,
-                     const int32_t* request_map = nullptr, int batch_index = 0);
+                     const int32_t* request_map = nullptr, int batch_index = 0,
+                     const int32_t* spans = nullptr);
 
 // The pipelined replay's stage handshake: the graph of a
 // slot is launched BEFORE the host has decided what its pick needs (the
@@ -273,7 +275,8 @@ inline void spec_next_tokens_batched(const int64_t* next,
 }  // namespace dgpp
 
 namespace dgpp {
-// Expand compact batch groups to physical request IDs; -1 is padding.
+// Expand batch groups to physical request IDs. A null map gives the
+// identity order, and a mapped ID of -1 is padding.
 void spec_batch_rows(const int32_t* map, int requests, int rows_per_request, int32_t* ids,
                     int32_t* spans, cudaStream_t stream);
 }  // namespace dgpp

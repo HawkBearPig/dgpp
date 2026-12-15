@@ -460,6 +460,110 @@ __global__ void mhc_dots_kernel(const uint16_t* __restrict__ streams,
   }
 }
 
+// DeepSeek V4.1 decode. One block per coefficient repeats the RMS
+// reduction 24 times per token. At sixteen rows the prefill tile needs
+// just four blocks, leaving most SMs idle. Split the coefficients into
+// groups, keeping each thread's ten vectors in registers. Both shapes
+// keep the same vector assignment, FMA order and finish as the scalar
+// coefficient grid. This matters when the same prompt changes batches.
+constexpr int kV41Hidden = 5120;
+
+template <int R, int C>
+__global__ __launch_bounds__(kThreads) void mhc_decode_grouped_kernel(
+    const uint16_t* __restrict__ streams, const uint16_t* __restrict__ fn,
+    float* __restrict__ logits, int tokens, float norm_eps, MhcFinishArgs fin) {
+  dgpp_pdl_wait();
+  constexpr int H = kV41Hidden;
+  constexpr int K = kN * H;
+  constexpr int V = K / 8 / kThreads;
+  static_assert(kCoeffs % C == 0 && K == V * kThreads * 8);
+  __shared__ float scratch[kThreads / 32];
+  __shared__ int last[R];
+  __shared__ float partial[R][C][kThreads / 32];
+  const int token0 = blockIdx.y * R;
+  const int coeff0 = blockIdx.x * C;
+  const int tid = threadIdx.x;
+  uint4 x[R][V];
+  float r[R];
+#pragma unroll
+  for (int t = 0; t < R; ++t) {
+    const int token = min(token0 + t, tokens - 1);
+    const uint4* xv = reinterpret_cast<const uint4*>(streams) + token * (K / 8);
+#pragma unroll
+    for (int v = 0; v < V; ++v) x[t][v] = xv[tid + v * kThreads];
+  }
+#pragma unroll
+  for (int t = 0; t < R; ++t) {
+    float ssq = 0.f;
+#pragma unroll
+    for (int v = 0; v < V; ++v) {
+      float f[8];
+      unpack8(x[t][v], f);
+#pragma unroll
+      for (int j = 0; j < 8; ++j) ssq = __fmaf_rn(f[j], f[j], ssq);
+    }
+    r[t] = rsqrtf(block_sum(ssq, scratch) / float(K) + norm_eps);
+  }
+  // Reuse a normalized vector across C dot products and each coefficient
+  // vector across R tokens. The last block may have only one live token.
+  float dots[R][C] = {};
+  const uint4* fv = reinterpret_cast<const uint4*>(fn) + coeff0 * (K / 8);
+#pragma unroll
+  for (int v = 0; v < V; ++v) {
+    float f[R][8];
+#pragma unroll
+    for (int t = 0; t < R; ++t) {
+      unpack8(x[t][v], f[t]);
+#pragma unroll
+      for (int j = 0; j < 8; ++j) f[t][j] *= r[t];
+    }
+#pragma unroll
+    for (int c = 0; c < C; ++c) {
+      float g[8];
+      unpack8(fv[c * (K / 8) + v * kThreads + tid], g);
+#pragma unroll
+      for (int t = 0; t < R; ++t)
+#pragma unroll
+        for (int j = 0; j < 8; ++j) dots[t][c] = __fmaf_rn(f[t][j], g[j], dots[t][c]);
+    }
+  }
+  // The warp tree and the ascending sum of warp partials match block_sum.
+  // A single barrier publishes the entire tile to its R logit writers.
+#pragma unroll
+  for (int t = 0; t < R; ++t) {
+#pragma unroll
+    for (int c = 0; c < C; ++c) {
+      const float val = warp_sum(dots[t][c]);
+      if (tid % 32 == 0) partial[t][c][tid / 32] = val;
+    }
+  }
+  __syncthreads();
+  if (tid < R && token0 + tid < tokens) {
+    const int token = token0 + tid;
+#pragma unroll
+    for (int c = 0; c < C; ++c) {
+      float total = partial[tid][c][0];
+#pragma unroll
+      for (int j = 1; j < kThreads / 32; ++j) total += partial[tid][c][j];
+      logits[token * kCoeffs + coeff0 + c] = total;
+    }
+    // The last group to publish for a token owns its finish, just as
+    // the last coefficient does in mhc_dots_kernel.
+    __threadfence();
+    last[tid] = atomicAdd(fin.counters + token, 1) == kCoeffs / C - 1;
+    if (last[tid]) fin.counters[token] = 0;
+  }
+  __syncthreads();
+#pragma unroll 1
+  for (int t = 0; t < R && token0 + t < tokens; ++t) {
+    if (last[t]) {
+      __threadfence();
+      mhc_finish_block<32>(token0 + t, streams, logits, fin, H, fin.defer_comb != 0);
+      __syncthreads();  // the next token reuses the finish scratch
+    }
+  }
+}
+
 // The prefill form of the dots: one block per FOUR tokens,
 // every coefficient in the same block. The per-coefficient form above
 // re-derives a token's inv_rms in 24 blocks and re-reads its streams 48
@@ -1076,6 +1180,19 @@ bool launch_mhc_compute_normed(const uint16_t* streams, const GlmMhcWeights& w,
     fin.one_round_norm = single_pass->one_round_norm ? 1 : 0;
     if (defer_comb && fin.comb_f32 != nullptr)
       throw std::invalid_argument("mhc_compute: a deferred comb takes its fp32 export from launch_mhc_comb");
+  }
+  if (decode_rows && fused && vec && cfg.hidden == kV41Hidden && fin.one_round_norm &&
+      g_mhc_tiled_enabled && tokens >= 3 && tokens <= 64) {
+    // At a few rows keep twelve blocks per token for parallelism. Wider
+    // batches can share the weights across pairs of tokens.
+    if (tokens <= 8)
+      mhc_decode_grouped_kernel<1, 2><<<dim3(kCoeffs / 2, tokens), kThreads, 0, stream>>>(
+          streams, w.fn, logits_scratch, tokens, cfg.norm_eps, fin);
+    else
+      mhc_decode_grouped_kernel<2, 6><<<dim3(kCoeffs / 6, (tokens + 1) / 2), kThreads, 0, stream>>>(
+          streams, w.fn, logits_scratch, tokens, cfg.norm_eps, fin);
+    DGPP_CUDA_OK(cudaGetLastError());
+    return fin.defer_comb != 0;
   }
   // The tiled prefill form runs the finish in-block with comb included,
   // whatever defer_comb says: only the fused per-coefficient form defers.

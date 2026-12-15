@@ -452,14 +452,13 @@ DGPP_TEST(mhc_deferred_comb_is_bitwise_the_fused_finish) {
   }
 }
 
-// A decode batch of sixteen rows and more takes the token-tiled dots
-// (2026-10-23): with the fused finish, the deferred comb and the
-// single-pass exports as the DeepSeek decode site asks them, the tiled
-// form's logits, post, normed, pre and comb are bitwise the per-
-// coefficient fused form's (mhc_set_tiled_form flips the form).
+// With the single-pass exports DeepSeek decode uses, compare the grouped
+// and tiled paths to the per-coefficient grid, including odd final tiles.
 DGPP_TEST(mhc_decode_rows_tiled_form_is_bitwise_the_fused_form) {
-  for (int T : {16, 20, 40}) {
-    Case c = make_case(real_config(), T, 0xD3C0 + T);
+  const auto check = [](int hidden, int T) {
+    auto cfg = real_config();
+    cfg.hidden = hidden;
+    Case c = make_case(cfg, T, 0xD3C0 + T);
     c.alloc();
     const int n = c.cfg.hc_mult, D = c.cfg.hidden;
     std::vector<uint16_t> ln(D);
@@ -484,6 +483,7 @@ DGPP_TEST(mhc_decode_rows_tiled_form_is_bitwise_the_fused_form) {
     };
     for (int tiled = 0; tiled < 2; ++tiled) {
       dgpp::mhc_set_tiled_form(tiled == 1);
+      DGPP_CUDA_OK(cudaMemset(c.d_logits, 0xff, logits_a.size() * sizeof(float)));
       DGPP_CUDA_OK(cudaMemset(c.d_post, 0xA5, size_t(T) * n * 2));
       DGPP_CUDA_OK(cudaMemset(c.d_comb, 0xA5, size_t(T) * n * n * 2));
       DGPP_CUDA_OK(cudaMemset(d_normed, 0xA5, size_t(T) * D * 2));
@@ -500,6 +500,7 @@ DGPP_TEST(mhc_decode_rows_tiled_form_is_bitwise_the_fused_form) {
                                                             /*defer_comb=*/true, &sp, /*decode_rows=*/true);
       require(deferred, "a decode batch defers its comb on either form");
       DGPP_CUDA_OK(cudaDeviceSynchronize());
+      for (int t = 0; t < T; ++t) require(d_counters[t] == 0, "the final coefficient group resets the row's counter");
       for (size_t i = 0; i < size_t(T) * n * n; ++i) require(c.d_comb[i] == 0xA5A5, "deferred finish must not write comb");
       dgpp::launch_mhc_comb(c.d_logits, c.dev_w, c.cfg, c.d_comb, T, nullptr);
       DGPP_CUDA_OK(cudaDeviceSynchronize());
@@ -520,10 +521,12 @@ DGPP_TEST(mhc_decode_rows_tiled_form_is_bitwise_the_fused_form) {
       }
     }
     dgpp::mhc_set_tiled_form(true);
-    std::printf("[ OK ] mhc decode tiled form: %d rows bitwise the fused per-coefficient form\n", T);
+    std::printf("[ OK ] mhc decode tiled form: %d rows at hidden %d bitwise the fused per-coefficient form\n", T, D);
     cudaFree(d_ln); cudaFree(d_normed); cudaFree(d_counters); cudaFree(d_pre_in); cudaFree(d_pre_out); cudaFree(d_post_f32);
     c.free_all();
-  }
+  };
+  for (int T : {16, 20, 40}) check(4096, T);
+  for (int T : {2, 3, 5, 8, 9, 12, 15, 16, 21, 30, 36, 64, 65}) check(5120, T);
 }
 
 DGPP_TEST(mhc_end_to_end_pipeline_is_deterministic) {
