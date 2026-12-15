@@ -578,6 +578,26 @@ DGPP_TEST(spec_commit_copies_snapshot_row_when_rejected_and_advances_position) {
     for (size_t i = 0; i < kBytesB; ++i)
       require(got_b[i] == want_b, "family B: accepted " + std::to_string(accepted));
   }
+  // The second request in a packed batch owns rows 1 and 2. Accepting
+  // one restores snapshot 1. Accepting both leaves the live state alone
+  // even though the graph can verify three rows per request.
+  const int32_t spans[] = {0, 1, 1, 2};
+  auto* d_spans = device_alloc<int32_t>(4);
+  DGPP_CUDA_OK(cudaMemcpy(d_spans, spans, sizeof(spans), cudaMemcpyHostToDevice));
+  for (int accepted : {1, 2}) {
+    PickVerdict v{};
+    v.accepted = accepted;
+    DGPP_CUDA_OK(cudaMemcpy(d_verdict, &v, sizeof(v), cudaMemcpyHostToDevice));
+    DGPP_CUDA_OK(cudaMemcpy(d_live_a, live_a.data(), kBytesA, cudaMemcpyHostToDevice));
+    DGPP_CUDA_OK(cudaMemcpy(d_live_b, live_b.data(), kBytesB, cudaMemcpyHostToDevice));
+    dgpp::spec_commit(d_verdict, rows, segs, d_pos, nullptr, nullptr, 1, d_spans);
+    uint8_t a = 0, b = 0;
+    DGPP_CUDA_OK(cudaMemcpy(&a, d_live_a, 1, cudaMemcpyDeviceToHost));
+    DGPP_CUDA_OK(cudaMemcpy(&b, d_live_b, 1, cudaMemcpyDeviceToHost));
+    require(a == (accepted == 1 ? 0x11 : 0xaa) && b == (accepted == 1 ? 0x21 : 0xbb),
+            "packed commit uses the request's snapshot offset and length");
+  }
+  cudaFree(d_spans);
   // A model with no stateful KDA/DSA family still uses the commit kernel to
   // advance its device position. A rejection must not index the empty
   // segment table.

@@ -39,6 +39,7 @@
 // identical on every rank, so all ranks derive the same k.
 #include <algorithm>
 #include <cmath>
+#include <span>
 #include <vector>
 
 namespace dgpp {
@@ -256,15 +257,14 @@ inline int scheduled_verify_rows_batch(const float* const* conf_logit, int slots
 // The totals of verify rows a family of `requests` slots holds a graph for
 // under the per-request depths: every count up to four rows, then wider
 // steps to its slots' whole blocks or the decode rows left beside its pending
-// tokens, the multiples of a seven-draft block among them (a request with no
-// schedulable confidence verifies its whole block). Ascending from 0.
+// tokens. Include multiples of the five- and seven-draft DSpark blocks in
+// their respective schedules so fresh requests can verify whole blocks.
 inline std::vector<int> verify_rows_totals(int requests, int depth, int max_rows) {
   static constexpr int kTotals[] = {0, 1, 2, 3, 4, 6, 7, 8, 10, 14, 21, 28, 35, 42, 49, 56};
+  static constexpr int kFive[] = {0, 1, 2, 3, 4, 5, 6, 8, 10, 15, 20, 25, 30, 35, 40};
   const int most = std::min(requests * depth, max_rows - requests);
-  std::vector<int> totals;
-  for (const int t : kTotals)
-    if (t <= most) totals.push_back(t);
-  return totals;
+  const std::span<const int> totals = depth == 5 ? std::span<const int>(kFive) : std::span<const int>(kTotals);
+  return {totals.begin(), std::upper_bound(totals.begin(), totals.end(), most)};
 }
 
 // The graph variants a scheduled block drafter's engine records at warm-up,

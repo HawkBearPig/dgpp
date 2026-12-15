@@ -4376,9 +4376,10 @@ int main(int argc, char** argv) {
     // The recorded decode graphs, for a family that says what one holds:
     // the variants a warm-up records, counted as the engine counts its
     // scheduled depth options (configure_verify_schedule).
-    // Ergo's per-request DSpark schedule waits for confidence near the
+    // The per-request DSpark schedule waits for confidence near the
     // previous replay's end. Share one graph per shape across both events.
-    const bool reuse_graphs = ergo_family && mtp_schedule && mtp_schedule_per_request;
+    const bool reuse_graphs = (ergo_family || dynamic_cast<const Dsv41Family*>(family.get())) &&
+                              mtp_schedule && mtp_schedule_per_request;
     size_t graph_bytes = 0;
     if (decode_graph && family->graph_variant_bytes(!dflash_dir.empty()) > 0) {
       const int depth = graph_rows_per_request - 1;

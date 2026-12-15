@@ -244,6 +244,10 @@ class Dsv41Model : public SessionModel<Dsv41Model> {
   void graph_prepare();
   void mtp_run_rows(int req, const int64_t* tokens, int64_t first_pos, int T, bool decode_row, bool capture,
                     int head_rows, int batch_requests);
+  // A mixed prefill captures the draft tail on its own. At depth zero its
+  // first pass has one row per request, the same shape as a chain pick.
+  // Start a new block even if the previous capture ended on a chain row.
+  void mtp_select_block(int index) { draft_row_ = index; }
   void snapshot_draft_state(int) {}
   void restore_draft_state(int) { draft_row_ = 0; }
   static constexpr bool kDraftChain = true;
@@ -252,6 +256,9 @@ class Dsv41Model : public SessionModel<Dsv41Model> {
   // per-position acceptance logits, [max_requests][block] on the device,
   // written by the step's draft (row 0 by the block, row c by chain row c).
   static constexpr bool kVerifyConfidence = true;
+  // Each request owns a span of verify rows. The compressor and Engram
+  // context have a rollback snapshot for each row in the packed pass.
+  static constexpr bool kRaggedVerify = true;
   int confidence_rows() const { return cfg_.dspark_block_size; }
   const float* device_confidence() const { return conf_; }
   const uint16_t* draft_hidden_rows() const { return main_gather_; }

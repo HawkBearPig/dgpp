@@ -783,9 +783,8 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
   // throughput; the reservation rate verify_reservation_lambda(base, row)
   // before it is measured) — the same constants on every rank, so every
   // rank derives the same depth from the replicated confidence.
-  // `min_depth`: never verify fewer drafts than this. A block drafter takes
-  // 0: a step whose first draft is not worth its row verifies the pending
-  // token alone and drafts the next block. A chained drafter's minimum is 1.
+  // `min_depth`: block drafters and native DSpark can verify the pending
+  // token alone and draft the next block when the first draft costs too much.
   // The depth options: every depth in [min_depth, depth] when the bus's
   // graph-variant budget (kBusMaxGraphVariants: two per slot per option
   // plus two per batch family) holds them — and `max_options`
@@ -950,8 +949,8 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
   // own depth in the one pass (verify_schedule.hpp,
   // scheduled_verify_rows_batch) on a graph captured for the pass's total
   // rows, where the schedule otherwise takes one depth for the batch. After
-  // configure_verify_schedule and before the first capture. For a block
-  // drafter scheduled from depth 0 in a family that declares kRaggedVerify.
+  // configure_verify_schedule and before the first capture. For a family
+  // that declares kRaggedVerify and schedules from depth 0.
   // On the sampling picker the pass records the sampling verdict over the
   // requests' spans. A fresh slot, or a sampled one the schedule does not
   // cover, verifies its whole block beside the others' own depths. A step
@@ -959,7 +958,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
   // replay.
   // A scheduled step normally waits for the previous draft's confidence
   // near the end of its graph. Reuse one executable per shape when that
-  // overlap is worth less than the memory of a second copy. Block drafts
+  // overlap is worth less than the memory of a second copy. Scheduled steps
   // exclude compact batches, whose maps depend on alternating copies.
   void configure_schedule_per_request(bool on, bool reuse_graphs = false) {
     drain();
@@ -974,13 +973,14 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
       f.rows_hist.clear();
     }
     if (!on) return;
-    if (!schedule_ || !block_ || sched_min_depth_ != 0 || sched_narrow_)
-      throw std::invalid_argument("engine.mtp_schedule_per_request needs engine.mtp_schedule with a block drafter and "
+    if (!schedule_ || (!block_ && !Model::kVerifyConfidence) || sched_min_depth_ != 0 || sched_narrow_)
+      throw std::invalid_argument("engine.mtp_schedule_per_request needs engine.mtp_schedule with a block or DSpark drafter and "
                                   "engine.mtp_schedule_min_depth 0");
     if (!ragged_verify())
       throw std::invalid_argument("engine.mtp_schedule_per_request: this family keeps equal rows a request in a pass");
-    // Keep the two bus IDs per shape even with one executable. This
-    // leaves the depth options and layout of every variant unchanged.
+    // Leave the fixed and mixed variants in place. The per-request
+    // variants follow them and need only one bus ID per executable.
+    const int copies = reuse_graphs ? 1 : 2;
     const int depths = std::max(1, static_cast<int>(depth_options_.size()));
     const int family_count = static_cast<int>(families_.size());
     int variant = 2 * (slots_ + family_count) * depths + 2 * family_count * depths;
@@ -989,7 +989,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
       if (f.max_rows > 0) continue;
       f.rows_totals = verify_rows_totals(f.requests, depth_, max_rows_);
       f.rows_variant0 = variant;
-      variant += 2 * static_cast<int>(f.rows_totals.size());
+      variant += copies * static_cast<int>(f.rows_totals.size());
       f.rows_execs.assign(f.rows_totals.size(), {{nullptr, nullptr}});
       f.rows_hist.assign(f.rows_totals.size(), 0);
       shape += std::format("{}{} slots up to {} rows", shape.empty() ? "" : ", ", f.requests, f.rows_totals.back());
@@ -1001,7 +1001,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
           variant, net::kBusMaxGraphVariants));
     sched_certain_.assign(static_cast<size_t>(std::max(1, depth_)), 30.0f);  // a logit of 30: survival 1
     sched_rows_ = true;
-    graph_copies_ = reuse_graphs ? 1 : 2;
+    graph_copies_ = copies;
     DGPP_LOG_INFO("rank {}: scheduled verify depth by request in a batch ({}; {} bus IDs, {} graph copies per shape)",
                   rank_, shape, variant, graph_copies_);
   }
@@ -1069,11 +1069,11 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
         throw std::invalid_argument(
             "graph engine: the scheduled verify depth needs row_ms > 0 and "
             "lambda > 0");
-      if (min_depth < (block_ ? 0 : 1) || min_depth > depth_)
+      const bool allow_zero = block_ || (ragged_verify() && Model::kVerifyConfidence && max_live == 0);
+      if (min_depth < (allow_zero ? 0 : 1) || min_depth > depth_)
         throw std::invalid_argument(
-            block_ ? "graph engine: the scheduled verify depth's min_depth must be in [0, depth]"
-                   : "graph engine: the scheduled verify depth's min_depth must be in [1, depth] "
-                     "(0 is a block drafter's)");
+            allow_zero ? "graph engine: the scheduled verify depth's min_depth must be in [0, depth]"
+                       : "graph engine: the scheduled verify depth's min_depth must be in [1, depth]");
       // Validate capacity before allocating confidence buffers or changing
       // draft reporting: a rejected schedule leaves ordinary MTP usable.
       const int variants_per_depth = 2 * (slots_ + static_cast<int>(families_.size()));
@@ -2407,7 +2407,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
   }
 
   int rows_variant(int family, int ti, int parity) const {
-    return families_[static_cast<size_t>(family)].rows_variant0 + 2 * ti + parity;
+    return families_[static_cast<size_t>(family)].rows_variant0 + graph_copies_ * ti + parity;
   }
 
   // The verify pick of a ragged batch: `total` rows, each request's span of
@@ -2439,10 +2439,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
     BatchFamily& fam = families_.at(static_cast<size_t>(family));
     std::array<cudaGraphExec_t, 2>& execs = fam.rows_execs.at(static_cast<size_t>(ti));
     if (execs[0] != nullptr) return;
-    if constexpr (requires {
-                    model_->session_graph_capture_batch_rows(1, 1, 1);
-                    model_->session_graph_capture_block_draft_batch(picker_->device_verdict(0), 1);
-                  }) {
+    if constexpr (ragged_verify()) {
       const int k = fam.requests;
       const int total = k + fam.rows_totals[static_cast<size_t>(ti)];
       const int index = batch_index(family);
@@ -2453,9 +2450,8 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
           picker_->record(model_->stream(), rows_pick_inputs(k, total));
           spec_publish_seq(d_verdict_seq_ + index, h_verdict_seq_ + index, model_->stream());
           snapshot_verify_rows(/*req=*/0, total, /*first_row=*/0);
-          model_->session_graph_capture_commit_batch(picker_->device_verdict(0));
-          model_->session_graph_capture_block_draft_batch(picker_->device_verdict(0), k);
-          for (int q = 0; q < k; ++q) record_confidence_publish(q, q);
+          model_->session_graph_capture_commit_batch_rows(picker_->device_verdict(0));
+          record_batch_drafts(k, rows_per_request_);
         });
       DGPP_LOG_INFO("rank {}: serving row-batched graph IDs {} captured for {} slots and {} verify rows "
                     "shared by request",
@@ -3279,6 +3275,10 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
                     model_->stream());
     snapshot_verify_rows(/*req=*/0, total, /*first_row=*/0);
     model_->session_graph_capture_commit_batch(picker_->device_verdict(0));
+    record_batch_drafts(k, rows);
+  }
+
+  void record_batch_drafts(int k, int rows) {
     if (block_) {
       // The block proposal for every slot: one stacked block forward off
       // the verdicts writes the slots' feeds and mirrors.
