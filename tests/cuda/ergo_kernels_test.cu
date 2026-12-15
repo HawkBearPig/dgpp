@@ -795,14 +795,14 @@ void test_moe_rows() {
     Dev<int32_t> dids(ids);
     // One run of the layer's sequence over tokens [t0, t0 + n).
     const auto run = [&](int t0, int n, std::vector<int32_t>* order_out, std::vector<uint16_t>* act_out,
-                         int up_cap = 8, int down_cap = 8) {
+                         int up_cap = 8, int down_cap = 8, bool shared_early = false) {
       const int slots = n * (K + 1);
       const int32_t* gids = dids.p + static_cast<size_t>(t0) * K;
       const uint16_t* gx = dx.p + static_cast<size_t>(t0) * H;
       const int32_t* order = nullptr;
       const int32_t* runs = nullptr;
       if (n > 1) {
-        dgpp::launch_moe_slot_order(gids, dorder.p, slots, K, E, 0, false, druns.p);
+        dgpp::launch_moe_slot_order(gids, dorder.p, slots, K, E, 0, shared_early, druns.p);
         order = dorder.p;
         runs = druns.p;
       }
@@ -882,10 +882,13 @@ void test_moe_rows() {
     }
     // A row's routes do not depend on the rows beside it: every token alone,
     // and windows of the batch, are the 64-row launch's rows.
-    const std::pair<int, int> windows[] = {{0, 1}, {7, 1}, {63, 1}, {3, 2}, {20, 8}, {32, 32}, {1, 63}};
+    const std::pair<int, int> windows[] = {{0, 1}, {7, 1}, {63, 1}, {3, 2}, {20, 8}, {4, 16},
+                                          {9, 17}, {0, 31}, {32, 32}, {7, 33}, {1, 63}};
     for (const auto& window : windows) {
       const int t0 = window.first, n = window.second;
       const std::vector<uint16_t> part = run(t0, n, nullptr, nullptr);
+      if (n >= 16 && n <= 33)
+        require_same(run(t0, n, nullptr, nullptr, 8, 8, true), part, "shared-first run across tile boundaries");
       if (std::memcmp(part.data(), batch.data() + static_cast<size_t>(t0) * (K + 1) * H, part.size() * 2) != 0)
         throw std::runtime_error("rows [" + std::to_string(t0) + ", +" + std::to_string(n) + ") are not the batch's rows at widths " +
                                  std::to_string(mc.up_bits) + "/" + std::to_string(mc.down_bits) + "/" + std::to_string(mc.shared_bits));

@@ -458,10 +458,10 @@ __device__ __forceinline__ SlotMatrix resolve_slot_matrix(
 //
 // RUNS (2026-10-23, the EXL3 expert-run slot form): with `runs` given,
 // runs[p] = the length of the equal-key run that starts at position p of
-// the order (0 inside a run) — the keys at consecutive positions, so an
-// interleaved shared_early order yields runs of one. The EXL3 slot
-// kernels' run leader then computes its run's rows as one tile and reads
-// the expert once.
+// the order (0 inside a run). The EXL3 slot kernels' run leader computes
+// its rows as one tile and reads the expert once. With shared_early, move
+// the whole shared run to the front. Interleaving would break up both it
+// and the first routed runs.
 __global__ void moe_slot_order_kernel(const int32_t* __restrict__ ids,
                                       int32_t* __restrict__ order, int32_t* __restrict__ runs,
                                       int slots, int top_k, int n_experts, int shared_early,
@@ -495,7 +495,10 @@ __global__ void moe_slot_order_kernel(const int32_t* __restrict__ ids,
       // pos: the routed slots' ranks 0 .. routed-1, then the shared ones.
       const int tokens = slots / (top_k + 1);
       const int routed = tokens * top_k;
-      pos = pos < routed ? pos + (pos < tokens ? pos : tokens) : 2 * (pos - routed) + 1;
+      if (runs)
+        pos = pos < routed ? pos + tokens : pos - routed;
+      else
+        pos = pos < routed ? pos + (pos < tokens ? pos : tokens) : 2 * (pos - routed) + 1;
     }
     const bool pad = keys[s] == n_experts || keys[s] == n_experts + 2;
     order[pos] = pad ? -1 : s;

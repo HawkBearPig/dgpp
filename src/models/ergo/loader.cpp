@@ -181,7 +181,7 @@ struct GlobalsBuild {
       out.final_norm = dst;
     }
     if (geo.lm_vocab_count > 0 && cfg.exact_top) {
-      auto* dst = static_cast<uint16_t*>(bump.alloc(static_cast<size_t>(geo.lm_vocab_count) * H * 2));
+      auto* dst = static_cast<uint16_t*>(bump.alloc_side(static_cast<size_t>(geo.lm_vocab_count) * H * 2));
       if (copy) decode_table<2>("head", geo.lm_vocab_begin, geo.lm_vocab_count, H, bump.host(dst));
       out.bf16_head = dst;
     } else if (geo.lm_vocab_count > 0) {
@@ -495,6 +495,12 @@ size_t ErgoLoaderFamily::globals_bytes(const ErgoConfig& cfg, int rank, int worl
   ErgoGlobalsResident out;
   build.build(cfg, ErgoLocalGeometry::from_config(cfg, rank, world, head), out);
   return bump.cursor;
+}
+
+size_t ErgoLoaderFamily::globals_side_bytes(const ErgoConfig& cfg, int rank, int world, LoaderHeadSharding head) {
+  if (!cfg.exact_top) return 0;
+  const int rows = ErgoLocalGeometry::from_config(cfg, rank, world, head).lm_vocab_count;
+  return align_up_256(static_cast<size_t>(rows) * cfg.hidden_size * 2);
 }
 
 void ErgoLoaderFamily::build_globals(const ErgoConfig& cfg, const ErgoLocalGeometry& geo, const LoaderTensorMap& tensors,
