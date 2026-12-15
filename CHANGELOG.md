@@ -3,6 +3,21 @@
 The history by milestone. `PLAN.md` has the milestones' exit gates;
 project procedures and design guidance live in `docs/`.
 
+## v0.4.5 — 2026-12-15
+
+- **Ergo EXL3 v2 decodes faster on four Sparks.** The updated
+  [template](deploy/cluster_ergo_exl3-3.08bpw-v2_w4.example.json)
+  sets `engine.bf16_weights` to `bf12`. Each rank stores the exact
+  BF16 output matrix in about 769 MiB and releases its 1 GiB copy.
+  The shared expert runs earlier and its down projection loads during
+  activation exchange. The KV pool and DSpark schedule are unchanged.
+- The [four-node campaign](docs/benchmarks.md) measured a 7.70% increase
+  over v0.4.4 on the same v2 checkpoint, using the geometric mean of
+  20 decode medians. All 225 greedy replies matched. Compared with the
+  earlier v1 checkpoint, decode rose 3.30% overall and fell 0.24% at
+  two concurrent clients. See the [model card](docs/model_cards/Ergo-EXL3-3.08bpw-v2.md)
+  for memory and configuration details.
+
 ## v0.4.4 — 2026-12-15
 
 - **DeepSeek-V4.1-Flash-1214 verifies drafts per request.** The updated
