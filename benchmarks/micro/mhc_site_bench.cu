@@ -4,6 +4,8 @@
 // row counts. The per-kernel split comes from nsys over this binary.
 //   mhc_site_bench [--tokens N] [--iters N] [--warmup N] [--no-update] [--unfused]
 //                  [--sinkhorn N] [--no-norm] [--defer] [--sublayer-us N]
+// --v41-decode selects DeepSeek V4.1's 5120-wide, single-rounding
+// decode site with the deferred comb and fp32 stream update.
 // --defer: the finish leaves comb to launch_mhc_comb on a side stream
 // (forked after the finish, joined before the update); --sublayer-us N puts
 // a spin kernel of N us between the finish and the update, as the real
@@ -53,6 +55,7 @@ int main(int argc, char** argv) {
   int sinkhorn = 20;
   bool norm = true;
   bool defer = false;
+  bool v41 = false;
   int sublayer_us = 0;
   int gemm = 1;
   for (int i = 1; i < argc; ++i) {
@@ -64,10 +67,19 @@ int main(int argc, char** argv) {
     else if (!std::strcmp(argv[i], "--sinkhorn") && i + 1 < argc) sinkhorn = std::atoi(argv[++i]);
     else if (!std::strcmp(argv[i], "--no-norm")) norm = false;
     else if (!std::strcmp(argv[i], "--defer")) defer = true;
+    else if (!std::strcmp(argv[i], "--v41-decode")) v41 = true;
     else if (!std::strcmp(argv[i], "--sublayer-us") && i + 1 < argc) sublayer_us = std::atoi(argv[++i]);
     else if (!std::strcmp(argv[i], "--gemm") && i + 1 < argc) gemm = std::atoi(argv[++i]);  // prefill dots: 1 tensor-core GEMM, 0 token-tiled
   }
   GlmMhcConfig cfg;  // the model's: n = 4, hidden = 4096, 20 Sinkhorn iterations
+  if (v41) {
+    if (!fused || !norm) {
+      std::fprintf(stderr, "--v41-decode requires the fused finish and norm\n");
+      return 2;
+    }
+    cfg.hidden = 5120;
+    defer = true;
+  }
   cfg.sinkhorn_iters = sinkhorn;
   mhc_set_prefill_gemm(gemm != 0);
   const int H = cfg.hidden, N = cfg.hc_mult, C = cfg.coeff_rows();
@@ -94,6 +106,17 @@ int main(int argc, char** argv) {
   float* base = dev_alloc<float>(C);
   float* scale = dev_alloc<float>(3);
   int* counters = dev_alloc<int>(tokens);
+  MhcSinglePass sp;
+  float* comb_f32 = nullptr;
+  if (v41) {
+    float* pre = dev_alloc<float>(tokens * N);
+    upload(pre, std::vector<float>(tokens * N, 0.25f));
+    sp.pre_in = pre;
+    sp.pre_out = dev_alloc<float>(tokens * N);
+    sp.post_f32 = dev_alloc<float>(tokens * N);
+    sp.one_round_norm = true;
+    comb_f32 = dev_alloc<float>(tokens * N * N);
+  }
   upload(streams, h_streams);
   upload(fn, h_fn);
   upload(ln, h_ln);
@@ -117,19 +140,20 @@ int main(int argc, char** argv) {
   uint16_t* cur = streams;
   uint16_t* nxt = streams + tokens * K;
   auto site = [&]() {
-    launch_mhc_compute_normed(cur, w, cfg, collapsed, post, comb, logits, norm ? ln : nullptr,
+    launch_mhc_compute_normed(cur, w, cfg, v41 ? nullptr : collapsed, post, comb, logits, norm ? ln : nullptr,
                               norm ? normed : nullptr, 1e-5f, tokens, s, fused ? counters : nullptr,
-                              defer);
+                              defer, v41 ? &sp : nullptr, /*decode_rows=*/v41);
     if (defer) {
       DGPP_CUDA_OK(cudaEventRecord(fork, s));
       DGPP_CUDA_OK(cudaStreamWaitEvent(side, fork, 0));
-      launch_mhc_comb(logits, w, cfg, comb, tokens, side);
+      launch_mhc_comb(logits, w, cfg, comb, tokens, side, comb_f32);
       DGPP_CUDA_OK(cudaEventRecord(join, side));
     }
     if (sublayer_us > 0) spin_kernel<<<1, 32, 0, s>>>(spin_cycles);
     if (defer) DGPP_CUDA_OK(cudaStreamWaitEvent(s, join, 0));
     if (update) {
-      launch_mhc_stream_update(post, comb, sub, cur, nxt, cfg, tokens, s);
+      if (v41) launch_mhc_stream_update_f32(sp.post_f32, comb_f32, sub, cur, nxt, cfg, tokens, s);
+      else launch_mhc_stream_update(post, comb, sub, cur, nxt, cfg, tokens, s);
       std::swap(cur, nxt);
     }
   };
