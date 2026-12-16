@@ -100,7 +100,7 @@ the file to detect `tokenize_prompt` and runs the encoder in C++.
 
 ## Four-node performance
 
-On 2026-12-16, we reran the [serving workload](../benchmarks.md#workload-and-timing)
+On 2026-12-16, we reran the [serving workload][timing]
 on four GB10 nodes. The six-slot build from December 15
 (`47149cbe0aaa`, binary SHA-256 prefix `90acfa116988ffc7`) and the
 eight-slot build (`719572f06d5c`, `63e0786e84634b24`) used the same checkpoint,
@@ -113,7 +113,7 @@ uses the generation at the end of each part to reduce RoCE polling
 for writes of at least 32 KiB on two rails.
 It gives each shared graph executable one bus ID, so all six draft
 depth choices fit with eight active requests. See the [Hyperflare
-comparison and experiments](../experiments/hyperflare-flash-1214.md#four-node-follow-up).
+comparison and experiments][experiments].
 
 ### Decode throughput
 
@@ -175,7 +175,7 @@ full concurrency. Generated programs ran in isolation.
 
 ## December 15 comparison with v0.4.3
 
-On 2026-12-15 we compared the [serving workload](../benchmarks.md#workload-and-timing)
+On 2026-12-15 we compared the [serving workload][timing]
 on four GB10 nodes with the template from each revision. The v0.4.3
 baseline (`7973f9134d7d`, binary SHA-256 prefix `ba8689d246af8db3`)
 scheduled one depth per batch. The tuned build (`47149cbe0aaa`,
@@ -228,7 +228,7 @@ matching again. Running just the cold probes on fresh boots gave
 32K medians of 9.603 seconds tuned and 9.624 seconds on v0.4.3.
 The table retains the full campaign's measurements.
 
-See the [full campaign](../benchmarks.md#reproduce) for the command
+See the [full campaign][campaign] for the command
 that also measures quality, long contexts, plain decoding and each
 fixed draft depth.
 
@@ -275,3 +275,7 @@ often neighboring rows select the same expert after sorting. Those
 rows could share weight loads. The 94 all-reduce writes averaged
 13.76 ms in total per step, including waits for other ranks. Compare
 arrival times across ranks before attributing that time to the network.
+
+[timing]: https://github.com/HawkBearPig/dgpp/blob/d73492fe76a3bbacf3029ddf17a6b7aa5b25a9b3/docs/benchmarks.md#workload-and-timing
+[campaign]: https://github.com/HawkBearPig/dgpp/blob/d73492fe76a3bbacf3029ddf17a6b7aa5b25a9b3/docs/benchmarks.md#reproduce
+[experiments]: https://github.com/HawkBearPig/dgpp/blob/d73492fe76a3bbacf3029ddf17a6b7aa5b25a9b3/docs/experiments/hyperflare-flash-1214.md#four-node-follow-up
