@@ -13,6 +13,7 @@
 #include "common/log.hpp"
 #include "kernels/act_quant.hpp"
 #include "kernels/moe_launch.hpp"
+#include "kernels/moe_mxfp4.hpp"
 #include "kernels/mma_gemv.hpp"
 #include "kernels/exl3_gemv.hpp"
 #include "kernels/hadamard32.hpp"
@@ -1910,16 +1911,20 @@ void MoeLayer::enqueue_decode_impl(const uint16_t* hidden, uint16_t* out_bf16,
   const float* sh_down_s = sh_args ? w_.shared[2].scales : nullptr;
   // Multi-token batches (a speculative verify) run their slots in
   // expert order so an expert two rows share is read from DRAM once (see
-  // launch_moe_slot_order); one token has nothing to share. The EXL3
-  // chain takes the order's equal-expert runs too: its run leader
-  // computes the run's rows as one tile (kernels/exl3_gemv.hpp).
+  // launch_moe_slot_order); one token has nothing to share. EXL3 tiles
+  // whole runs. Flash TP4 can share an MXFP4 load across two adjacent
+  // slots of a run once there are enough rows to pay for the extra work.
+  const bool mx_pairs = tokens >= 4 && !slot_shared && H == 5120 && I_r == 576 &&
+                        K == 6 && E == 384 && fp4 && fp4_group_of(w_) == kMxfp4Group;
   const int32_t* order = nullptr;
   const int32_t* runs = nullptr;
   // ... and the shared expert's slots run beside the first routed ones
   // (one token included: its shared slot would be the launch's tail too),
   // except in the EXL3 chain, whose run form wants them adjacent.
   const bool shared_early = cfg_.shared_slots_early && slot_shared && !exl3;
-  if (tokens > 1 || shared_early || positions) {
+  if (mx_pairs) {
+    launch_mxfp4_pair_order(d_ids_, d_slot_order_, d_slot_runs_, tokens, E, positions, stream);
+  } else if (tokens > 1 || shared_early || positions) {
     launch_moe_slot_order(d_ids_, d_slot_order_, slots, K, E, stream, shared_early,
                           exl3 ? d_slot_runs_ : nullptr, positions);
     order = d_slot_order_;
@@ -1937,7 +1942,10 @@ void MoeLayer::enqueue_decode_impl(const uint16_t* hidden, uint16_t* out_bf16,
   // find n == 0 and return).
   const int K_s = slot_shared ? H : 0;
   const int N_s = slot_shared ? H : 0;
-  if (exl3) {
+  if (mx_pairs) {
+    launch_mxfp4_pairs(hidden, d_ids_, d_slot_runs_, table, d_slot_act_, d_slot_down_, d_tile_counter_,
+                       tokens, cfg_.swiglu_limit, stream);
+  } else if (exl3) {
     // The EXL3 chain (kernels/exl3_gemv.hpp): the token rows rotated once
     // per slot by its expert's gate and up suh, gate + up + SwiGLU per
     // slot, the SwiGLU rows rotated by the down suh, the down projection;

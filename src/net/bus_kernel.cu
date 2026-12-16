@@ -1465,7 +1465,7 @@ __device__ __forceinline__ uint4 write_fold_lane(const uint4& mine, const uint4*
 // peer's copy read until its trailer proves it, folded in rank order,
 // stored. Returns whether the warp gave up (the deadline or a poisoned
 // generation). `account` keeps the block's per-peer proof counts and stamps.
-template <bool Partitioned = false, bool OneRunEach = false>
+template <bool Partitioned = false, bool OneRunEach = false, bool FourRanks = false>
 __device__ __forceinline__ bool write_fold_chunks(const BusAllReduceGraphView& v, int my_rank, uint32_t gen,
                                                   uint32_t row, const uint16_t* src, uint16_t* dst, uint32_t elems,
                                                   uint32_t chunks, uint32_t c_first, uint32_t c_limit,
@@ -1473,7 +1473,8 @@ __device__ __forceinline__ bool write_fold_chunks(const BusAllReduceGraphView& v
                                                   BusWriteBlockRecord& rec, int block_chunks,
                                                   const WriteFoldShared& sh, uint64_t start, uint64_t deadline_cycles,
                                                   bool entry_failed, bool account, BusTokenPartition partition = {}) {
-  const int world = v.send_peers + 1;
+  constexpr int kPeers = FourRanks ? 3 : static_cast<int>(kBusMaxPeers);
+  const int world = FourRanks ? 4 : v.send_peers + 1;
   const int lanes = v.lanes_per_peer;
   auto abort_check = [&](uint32_t spin, uint32_t every_mask) -> bool {
     if ((spin & every_mask) != every_mask) return false;
@@ -1491,13 +1492,13 @@ __device__ __forceinline__ bool write_fold_chunks(const BusAllReduceGraphView& v
   bool failed = entry_failed;
   for (uint32_t c = c_first; c < c_limit && !failed; c += c_step) {
     const int cl = bus_write_lane_of(chunks, lanes, c);
-    uint4 in[kBusMaxPeers];
-    const uint4* ptrs[kBusMaxPeers];
-    bool proven[kBusMaxPeers];
-    for (int p = 0; p < static_cast<int>(kBusMaxPeers); ++p) {
+    uint4 in[kPeers];
+    const uint4* ptrs[kPeers];
+    bool proven[kPeers];
+    for (int p = 0; p < kPeers; ++p) {
       ptrs[p] = nullptr;
-      proven[p] = p >= v.send_peers;
-      if (p >= v.send_peers) continue;
+      proven[p] = p >= world - 1;
+      if (p >= world - 1) continue;
       if (Partitioned && partition.gather) {
         uint32_t lo = c, hi = c + 1;
         partition.clip(elems, world, p < my_rank ? p : p + 1, lo, hi);
@@ -1510,11 +1511,11 @@ __device__ __forceinline__ bool write_fold_chunks(const BusAllReduceGraphView& v
     }
     const uint4 mine = write_local_lane<Partitioned>(v, my_rank, src, elems, c, lane, vec, partition);
     for (uint32_t spin = 0;; ++spin) {
-      for (int p = 0; p < static_cast<int>(kBusMaxPeers); ++p)
+      for (int p = 0; p < kPeers; ++p)
         if (!proven[p]) in[p] = sys_load_u128(ptrs[p]);
       bool all = true;
       bool torn = false;
-      for (int p = 0; p < static_cast<int>(kBusMaxPeers); ++p) {
+      for (int p = 0; p < kPeers; ++p) {
         if (proven[p]) continue;
         const int state = write_chunk_state(in[p], lane, gen, c);
         if (state == 1) torn = true;
@@ -1555,8 +1556,8 @@ __device__ __forceinline__ bool write_fold_chunks(const BusAllReduceGraphView& v
       uint16_t* local = dst + my_rank * elems;
       if (local != src) write_store_lane(local, elems, c, lane, vec, mine);
 #pragma unroll
-      for (int p = 0; p < static_cast<int>(kBusMaxPeers); ++p) {
-        if (p >= v.send_peers) break;
+      for (int p = 0; p < kPeers; ++p) {
+        if (p >= world - 1) break;
         const int owner = p < my_rank ? p : p + 1;
         write_store_lane(dst + owner * elems, elems, c, lane, vec, in[p]);
       }
@@ -1689,7 +1690,7 @@ __device__ __forceinline__ void wait_flag_generation(const uint32_t* flag, uint3
   }
 }
 
-template <int Threads, class View, bool Profile = false, bool OneRunEach = false>
+template <int Threads, class View, bool Profile = false, bool OneRunEach = false, bool TrailerWait = false>
 __global__ __launch_bounds__(Threads) void bus_allreduce_flag_kernel(
     View v, int my_rank, const __nv_bfloat16* src_bf, __nv_bfloat16* dst_bf,
     uint32_t elems, BusAllReduceCtl* cell, BusWriteBlockRecord* recs, uint64_t deadline_cycles) {
@@ -1765,16 +1766,21 @@ __global__ __launch_bounds__(Threads) void bus_allreduce_flag_kernel(
     uint32_t run_begin = 0, run_end = 0;
     bus_write_lane_run(chunks, lanes, flag_l, &run_begin, &run_end);
     flag_run = run_end - run_begin;
-    flag_row = v.recv[flag_p * lanes + flag_l].write_flags +
-               static_cast<size_t>(row) * kBusFlagMaxParts * (kBusWriteFlagStride / sizeof(uint32_t));
+    if constexpr (!Partitioned && !TrailerWait)
+      flag_row = v.recv[flag_p * lanes + flag_l].write_flags +
+                 static_cast<size_t>(row) * kBusFlagMaxParts * (kBusWriteFlagStride / sizeof(uint32_t));
   }
   bool failed = false;
   for (uint32_t s = 0; s < parts; ++s) {
     uint64_t observed = 0;
     // A lane whose run ends before this part carries no flag for it.
     if (flag_thread && s * part_chunks < flag_run && *reinterpret_cast<volatile int*>(&s_abort) == 0) {
-      if constexpr (Partitioned) {
-        if (blockIdx.x == 0) {
+      if constexpr (Partitioned || TrailerWait) {
+        // An ordinary one-write stripe has no part flags. Each block
+        // waits for the last chunk's generation as a hint only. The
+        // subsequent fold must still prove every chunk, including the
+        // trailer itself, in case the NIC made it visible out of order.
+        if (TrailerWait || blockIdx.x == 0) {
           const int peer = flag_p < my_rank ? flag_p : flag_p + 1;
           uint32_t lo = flag_l * run + s * part_chunks;
           uint32_t hi = flag_l * run + min((s + 1) * part_chunks, flag_run);
@@ -1827,9 +1833,9 @@ __global__ __launch_bounds__(Threads) void bus_allreduce_flag_kernel(
         if (lo >= hi) continue;
       }
       if ((c % run) / part_chunks != s) continue;  // c % run: the chunk's place in its lane's run
-      failed = write_fold_chunks<Clip, OneRunEach>(v, my_rank, gen, row, src, dst, elems, chunks, c, c + 1, 1, lane,
-                                                  vec, cell, rec, block_chunks, sh, start, deadline_cycles, false,
-                                                  false, partition);
+      failed = write_fold_chunks<Clip, OneRunEach, TrailerWait>(
+          v, my_rank, gen, row, src, dst, elems, chunks, c, c + 1, 1, lane, vec, cell, rec, block_chunks, sh,
+          start, deadline_cycles, false, false, partition);
     }
     if (failed && lane == 0) *reinterpret_cast<volatile int*>(&s_abort) = 1;
   }
@@ -1898,7 +1904,13 @@ cudaError_t launch_bus_allreduce_write(const BusAllReduceGraphView& v, int my_ra
                                        const __nv_bfloat16* src, __nv_bfloat16* dst,
                                        uint32_t elems, BusAllReduceCtl* cell,
                                        BusWriteBlockRecord* recs, uint64_t deadline_cycles,
-                                       cudaStream_t stream) {
+                                       cudaStream_t stream, bool trailer_wait) {
+  if (trailer_wait) {
+    if (v.send_peers != 3 || v.lanes_per_peer != 2) return cudaErrorInvalidValue;
+    bus_allreduce_flag_kernel<kFlagThreads, BusAllReduceGraphView, false, false, true>
+        <<<bus_flag_blocks(elems), kFlagThreads, 0, stream>>>(v, my_rank, src, dst, elems, cell, recs, deadline_cycles);
+    return cudaGetLastError();
+  }
   const uint32_t blocks = bus_write_blocks(bus_write_chunks(elems));
   bus_allreduce_write_kernel<kWriteThreads><<<blocks, kWriteThreads, 0, stream>>>(
       v, my_rank, src, dst, elems, cell, recs, deadline_cycles);
@@ -3087,6 +3099,7 @@ cudaError_t bus_preload_kernels(bool detailed) {
       reinterpret_cast<const void*>(bus_allreduce_graph_kernel<512, false>),
       reinterpret_cast<const void*>(bus_allreduce_graph_kernel<1024, false>),
       reinterpret_cast<const void*>(bus_allreduce_write_kernel<kWriteThreads>),
+      reinterpret_cast<const void*>(bus_allreduce_flag_kernel<kFlagThreads, BusAllReduceGraphView, false, false, true>),
       reinterpret_cast<const void*>(bus_allreduce_flag_kernel<kFlagThreads, BusTokenGraphView>),
       reinterpret_cast<const void*>(bus_allreduce_flag_kernel<kFlagThreads, BusTokenGraphView, false, true>),
       reinterpret_cast<const void*>(bus_allreduce_flag_kernel<kFlagThreads, BusAllReduceGraphView>),

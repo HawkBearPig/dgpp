@@ -267,6 +267,21 @@ inline std::vector<int> verify_rows_totals(int requests, int depth, int max_rows
   return {totals.begin(), std::upper_bound(totals.begin(), totals.end(), most)};
 }
 
+// Bus IDs index executables, independent of which of the two end events
+// a replay records. Reserve the same ranges at planning and capture.
+struct VerifyGraphIds {
+  int slots, families, depths, copies;
+
+  int full(int index, int copy) const { return copies * index + copy; }
+  int reduced(int index, int option, int copy) const {
+    return copies * (slots + families + index * (depths - 1) + option) + copy;
+  }
+  int mixed(int family, int option, int copy) const {
+    return copies * ((slots + families + family) * depths + option) + copy;
+  }
+  int packed_begin() const { return copies * (slots + 2 * families) * depths; }
+};
+
 // The graph variants a scheduled block drafter's engine records at warm-up,
 // for the memory plan: one executable per parity, or a single shared
 // executable with reuse_graphs, for each slot and each batch family at

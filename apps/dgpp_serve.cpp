@@ -4633,6 +4633,8 @@ int main(int argc, char** argv) {
         if (bulk_inflight >= 0) bus_options.bulk_inflight_per_lane = bulk_inflight;
         bus_options.profiling = bus_profiling;
         bus_options.latency_transport = bus_transport;
+        bus_options.write_trailer_wait = collective_transport == "write" &&
+                                         std::string_view(family->name()) == "deepseek_v41";
         bus_options.pair_bulk_segments = collective_transport == "flag" && std::string_view(family->name()) == "ergo";
         bus_options.token_owned_graphs = route_graph_nodes > 0 || (exchange_graph_nodes > 0 && partitioned_bus);
         bus = std::make_unique<dgpp::net::CollectiveBus>(bus_options);

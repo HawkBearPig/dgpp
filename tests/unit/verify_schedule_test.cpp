@@ -236,6 +236,31 @@ DGPP_TEST(verify_schedule_graph_variants_by_request_leave_out_one_depth_batches)
           "six slots can verify any number of fresh five-draft blocks");
 }
 
+DGPP_TEST(verify_schedule_graph_ids_follow_executable_count) {
+  // Eight request slots, six batch families and all five draft depths plus zero.
+  for (int copies : {1, 2}) {
+    const dgpp::VerifyGraphIds ids{8, 6, 6, copies};
+    std::vector<int> used;
+    for (int copy = 0; copy < copies; ++copy) {
+      for (int index = 0; index < ids.slots + ids.families; ++index) {
+        used.push_back(ids.full(index, copy));
+        for (int d = 0; d < ids.depths - 1; ++d) used.push_back(ids.reduced(index, d, copy));
+      }
+      for (int f = 0; f < ids.families; ++f)
+        for (int d = 0; d < ids.depths; ++d) used.push_back(ids.mixed(f, d, copy));
+    }
+    std::sort(used.begin(), used.end());
+    require(static_cast<int>(used.size()) == ids.packed_begin(), "packed IDs follow the mixed IDs");
+    for (int i = 0; i < ids.packed_begin(); ++i) require(used[i] == i, "unique contiguous bus IDs");
+    // The compact mixed walk also creates a singleton family, which the
+    // standard 2/3/4/6/8-slot memory estimate does not count.
+    int packed = 0;
+    for (int requests : {1, 2, 3, 4, 6, 8})
+      packed += static_cast<int>(dgpp::verify_rows_totals(requests, 5, 48).size());
+    require(ids.packed_begin() + copies * packed == 184 * copies, "eight slots fit 256 IDs with shared graphs");
+  }
+}
+
 DGPP_TEST(verify_schedule_single_option_refills_the_block_after_a_narrow_step) {
   // Two drafts, a minimum of one, a single option and a live limit: two
   // requests share narrow steps that draft one token each. When one retires

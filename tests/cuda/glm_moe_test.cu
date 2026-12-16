@@ -32,6 +32,7 @@
 #include "moe_padding_fixture.hpp"
 #include "kernels/fp4_gemv.hpp"
 #include "kernels/moe_launch.hpp"
+#include "kernels/moe_mxfp4.hpp"
 #include "kernels/latent_format.hpp"
 #include "kernels/hadamard32.hpp"
 #include "kernels/packq_gemv.hpp"
@@ -1727,6 +1728,81 @@ DGPP_TEST(moe_accumulation_order_is_ascending_expert) {
   std::printf("[ OK ] accumulation order: ids {5,6,7} ascending, output "
               "matches oracle\n");
   c.free_all();
+}
+
+// Flash TP4, with real projection sizes. Vary route multiplicity and
+// padding without clearing the order / run scratch between replays.
+DGPP_TEST(moe_mxfp4_pairs_match_slots) {
+  using dgpp::kda_test::DevBuf;
+  constexpr int H = 5120, I = 576, E = 12, K = 6, T = 13, slots = T * (K + 1);
+  constexpr int packed = H * I / 2, scales = H * I / 32;
+  std::mt19937 rng(260);
+  std::vector<dgpp::MoeExpertView> views(3 * E);
+  DevBuf w(views.size() * packed), sc(views.size() * scales), table(views.size() * sizeof(views[0]));
+  std::vector<uint8_t> values(w.bytes);
+  for (auto& v : values) v = static_cast<uint8_t>(rng());
+  w.upload(values.data(), w.bytes);
+  values.resize(sc.bytes);
+  for (auto& v : values) v = static_cast<uint8_t>(118 + rng() % 5);
+  sc.upload(values.data(), sc.bytes);
+  for (int j = 0; j < 3 * E; ++j) {
+    views[j].payload = w.as<uint8_t>() + j * packed;
+    views[j].fp4_scales = sc.as<uint8_t>() + j * scales;
+  }
+  table.upload(views.data(), table.bytes);
+  std::vector<uint16_t> x(T * H);
+  for (auto& v : x) v = float_to_bf16_bits((static_cast<int>(rng() % 2001) - 1000) * .001f);
+  DevBuf hidden(x.size() * sizeof(uint16_t)), act(slots * I * sizeof(uint16_t)),
+      out(slots * H * sizeof(float)), ctr(2 * sizeof(int));
+  hidden.upload(x.data(), hidden.bytes);
+  DGPP_CUDA_OK(cudaMemset(ctr.p, 0, ctr.bytes));
+  DevBuf di(T * K * sizeof(int32_t)), dp(T * sizeof(int64_t)), ord(slots * sizeof(int32_t)),
+      dr((slots + dgpp::moe_run_groups_max(slots)) * sizeof(int32_t));
+  auto* ids = di.as<int32_t>();
+  auto* order = ord.as<int32_t>();
+  auto* runs = dr.as<int32_t>();
+  auto* experts = table.as<dgpp::MoeExpertView>();
+  auto* y = act.as<uint16_t>();
+  auto* z = out.as<float>();
+  std::vector<uint8_t> ref_act(act.bytes), ref_out(out.bytes), got_act(act.bytes), got_out(out.bytes);
+  for (int pass = 0; pass < 4; ++pass) {
+    std::vector<int32_t> routes(T * K);
+    std::vector<int64_t> pos(T);
+    for (int t = 0; t < T; ++t) {
+      const bool pad = pass == 1 ? t % 3 == 1 : pass == 2 ? t != 7 : pass == 3;
+      pos[t] = pad ? -1 : t;
+      for (int j = 0; j < K; ++j) routes[t * K + j] = pad ? -1 : (j + (pass ? t : 0)) % E;
+    }
+    di.upload(routes.data(), di.bytes);
+    dp.upload(pos.data(), dp.bytes);
+    dgpp::launch_moe_slot_order(ids, order, slots, K, E, nullptr, false, runs, dp.as<int64_t>());
+    const auto reset = [&] {
+      DGPP_CUDA_OK(cudaMemset(y, 0x55, act.bytes));
+      DGPP_CUDA_OK(cudaMemset(z, 0xaa, out.bytes));
+    };
+    reset();
+    dgpp::launch_moe_slot_gate_up_swiglu_fp4(hidden.as<uint16_t>(), H, ids, order, experts, I, H, 0, 0,
+        nullptr, nullptr, nullptr, nullptr, y, I, slots, K, 1.5f, nullptr, -1, 32, 7, 7, false, T * K);
+    dgpp::launch_moe_slot_down_fp4(y, I, ids, order, experts, H, I, 0, 0, nullptr, nullptr,
+                                   z, H, slots, K, nullptr, -1, 32, 7, 7, ctr.as<int>(), T * K);
+    act.download(ref_act.data(), act.bytes);
+    out.download(ref_out.data(), out.bytes);
+    reset();
+    dgpp::launch_mxfp4_pair_order(ids, order, runs, T, E, dp.as<int64_t>(), nullptr);
+    dgpp::launch_mxfp4_pairs(hidden.as<uint16_t>(), ids, runs, experts, y, z, ctr.as<int>(), T, 1.5f, nullptr);
+    int count, counters[2];
+    dr.download(&count, sizeof(count));
+    int expected = 0;
+    for (int e = 0; e < E; ++e)
+      expected += (static_cast<int>(std::count(routes.begin(), routes.end(), e)) + 1) / 2;
+    require(count == expected, "paired MXFP4 tile count");
+    ctr.download(counters, sizeof(counters));
+    require(counters[0] == 0 && counters[1] == 0, "paired MXFP4 down left its queue live");
+    act.download(got_act.data(), act.bytes);
+    out.download(got_out.data(), out.bytes);
+    require(got_act == ref_act, "paired MXFP4 SwiGLU changed a slot");
+    require(got_out == ref_out, "paired MXFP4 down changed a slot");
+  }
 }
 
 // Fuzz the device dispatch table, including the persistent down kernel's

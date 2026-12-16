@@ -4,7 +4,7 @@ The [four-node template](../../deploy/cluster_deepseek-v4.1-flash-1214_mxfp4-fp8
 serves text and tool calls from
 [deepseek-ai/DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214).
 It uses the 1017 release's native MXFP4
-expert and FP8 projection kernels. Six request slots share 1,048,576 KV
+expert and FP8 projection kernels. Eight request slots share 1,048,576 KV
 tokens. The template keeps bounded prefill with native activations,
 512 index selections per query and a 14 GiB prefix cache on each rank.
 
@@ -18,9 +18,14 @@ checkpoint's confidence predictions and the 1017 timing estimates to
 decide which draft rows to verify. Steps that also prefill prompts use
 one depth for the batch.
 
-Use a server built with per-request verification for DeepSeek V4.1.
-For v0.4.3, use the template supplied with that release. It checks up
-to four drafts at one depth per batch.
+Use v0.4.6 or later on every rank for the eight-slot template. Older
+servers run out of collective graph IDs at eight slots with all six
+depth choices. Existing six-slot deployments can upgrade in place.
+To adopt the new capacity, set `engine.max_concurrency` to 8 after
+upgrading all four ranks. The resident images and Engram files are
+unchanged. On earlier releases use the template supplied with the
+server. The v0.4.3 template checks up to four drafts at one depth per
+batch.
 
 ## Prepare the checkpoint
 
@@ -95,6 +100,81 @@ the file to detect `tokenize_prompt` and runs the encoder in C++.
 
 ## Four-node performance
 
+On 2026-12-16, we reran the [serving workload](../benchmarks.md#workload-and-timing)
+on four GB10 nodes. The six-slot build from December 15
+(`47149cbe0aaa`, binary SHA-256 prefix `90acfa116988ffc7`) and the
+eight-slot build (`719572f06d5c`, `63e0786e84634b24`) used the same checkpoint,
+KV capacity and DSpark policy. Each measurement used one binary
+across the ranks, with zero swap and matching operation streams.
+
+The eight-slot build shares an MXFP4 weight load across pairs of
+routes to the same expert, keeps the down projection prefetched and
+uses the generation at the end of each part to reduce RoCE polling
+for writes of at least 32 KiB on two rails.
+It gives each shared graph executable one bus ID, so all six draft
+depth choices fit with eight active requests. See the [Hyperflare
+comparison and experiments](../experiments/hyperflare-flash-1214.md#four-node-follow-up).
+
+### Decode throughput
+
+Each cell shows six slots → eight slots in aggregate engine decode
+tokens/s. We took the median of three runs of 256 output tokens per
+request. At eight clients, the previous template queued two requests.
+
+| Prompt | 1 client | 2 clients | 4 clients | 8 clients |
+|---|---:|---:|---:|---:|
+| Prose | 66.9 → 68.1 | 91.7 → 93.3 | 125.2 → 127.9 | 120.6 → 160.9 |
+| Code | 102.8 → 104.2 | 127.7 → 133.8 | 158.9 → 170.7 | 161.4 → 203.5 |
+| JSON | 114.6 → 119.2 | 159.2 → 167.5 | 168.4 → 179.5 | 182.3 → 219.2 |
+| Math | 92.9 → 94.9 | 143.7 → 152.2 | 156.4 → 165.5 | 165.9 → 201.8 |
+| Chat | 67.2 → 66.1 | 96.0 → 99.1 | 131.5 → 135.8 | 133.6 → 170.4 |
+
+| Geometric mean of class medians | 1 client | 2 clients | 4 clients | 8 clients |
+|---|---:|---:|---:|---:|
+| Six slots | 86.80 | 120.78 | 147.11 | 151.05 |
+| Eight slots | 88.08 | 125.81 | 154.52 | 189.89 |
+| Change | +1.48% | +4.16% | +5.04% | +25.71% |
+
+The geometric mean across all 20 medians increased by 8.69%.
+All 225 greedy responses matched in text, token count and finish reason.
+
+### Cold prefill
+
+Medians in seconds over three prompts per length, all with zero
+cached tokens.
+
+| Template | 512 | 2K | 8K | 32K |
+|---|---:|---:|---:|---:|
+| Six slots | 0.347 | 0.886 | 2.505 | 10.270 |
+| Eight slots | 0.348 | 0.879 | 2.498 | 10.731 |
+
+### Follow-up checks
+
+Single-client chat was the one decode median that fell. It went from
+67.2 to 66.1 tokens/s. The longer 32K cold prefill also warranted a
+repeat. We left the full campaign measurements above and repeated the
+two workloads on fresh boots in reverse order. We used the new build
+first, then the shipped six-slot v0.4.5 server (`c871d60b78c6`,
+binary SHA-256 prefix `6f348b3739723152`). Each boot ran three eight-client
+math bursts, six single-client chat generations and the same cold
+prefill prompts. All four ranks had zero swap and matching operation
+streams. The repeat medians were 69.14 versus 68.60 chat tokens/s
+and 9.665 versus 9.646 seconds at 32K. All cold probes again computed
+the full prompt.
+
+In the main campaign HumanEval scored 157/164 versus 160/164,
+GSM8K 293/300 versus 292/300 and extraction 100/100 in both runs.
+HumanEval used the deployment's full concurrency in each case.
+Of the three additional misses, problems 32 and 36 reached the
+2,048-token cap and problem 91 failed its tests. We repeated these
+three at one client on both fresh boots with the same original cap.
+The two servers returned identical text, token counts and finish
+reasons. Problem 32 reached the cap on both, 36 passed on both and
+91 failed on both. This check does not explain the difference at
+full concurrency. Generated programs ran in isolation.
+
+## December 15 comparison with v0.4.3
+
 On 2026-12-15 we compared the [serving workload](../benchmarks.md#workload-and-timing)
 on four GB10 nodes with the template from each revision. The v0.4.3
 baseline (`7973f9134d7d`, binary SHA-256 prefix `ba8689d246af8db3`)
@@ -103,7 +183,7 @@ scheduled one depth per batch. The tuned build (`47149cbe0aaa`,
 kernel. Each run used a single binary across the four ranks with zero
 swap and matching operation streams.
 
-### Decode throughput
+### December 15 decode throughput
 
 Each cell shows baseline → tuned aggregate tokens/s during the engine's
 decode steps. Each number is the median of three runs of 256 tokens
@@ -128,7 +208,7 @@ A separate run with only the scheduler changes in `52d48694` gained
 1.2%, 3.2%, 2.7% and 8.3% over the same baseline. The profile below
 isolates the effect of changing the kernel with that scheduler in place.
 
-### Cold prefill
+### December 15 cold prefill
 
 These medians are in seconds for three distinct prompts per target
 length. The inputs matched across runs. Every probe reported zero
