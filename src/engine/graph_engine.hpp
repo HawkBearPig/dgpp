@@ -218,8 +218,8 @@ inline SpecRow0 make_fabric_spec_row0(
 // fills the lowest free slot, so two live requests usually sit in 0 and
 // 1 and pay four rows; a hole from churn (slots 0 and 2) falls to the next
 // family up. Each family has its own two parities, end events, stage and
-// verdict indices (slots_ + family) and bus variants (2 * slots_ + 2 *
-// family + parity). Ordinary single-request decode uses its scalar graph;
+// verdict indices (slots_ + family) and a bus ID per executable.
+// Ordinary single-request decode uses its scalar graph;
 // mixed prefill may use a one-request compact batch for the decoder tail.
 // SAMPLING (M6 6b, the device path): with both sampler scratch tables the
 // plain (T=1) graphs carry the on-device sampling pick
@@ -978,12 +978,11 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
                                   "engine.mtp_schedule_min_depth 0");
     if (!ragged_verify())
       throw std::invalid_argument("engine.mtp_schedule_per_request: this family keeps equal rows a request in a pass");
-    // Leave the fixed and mixed variants in place. The per-request
-    // variants follow them and need only one bus ID per executable.
+    // Packed graphs follow the fixed and mixed executables.
     const int copies = reuse_graphs ? 1 : 2;
     const int depths = std::max(1, static_cast<int>(depth_options_.size()));
     const int family_count = static_cast<int>(families_.size());
-    int variant = 2 * (slots_ + family_count) * depths + 2 * family_count * depths;
+    int variant = VerifyGraphIds{slots_, family_count, depths, copies}.packed_begin();
     std::string shape;
     for (BatchFamily& f : families_) {
       if (f.max_rows > 0) continue;
@@ -1577,7 +1576,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
       const int family = family_for(decoders);
       return family >= 0 && families_[family].max_rows == 0 &&
              families_[family].requests * rows_per_request_ + prefill_chunk_alignment() <= model_->max_tokens() &&
-             mixed_variant(family, std::max(0, full_depth_option()), 1) < net::kBusMaxGraphVariants;
+             mixed_variant(family, std::max(0, full_depth_option()), graph_copies_ - 1) < net::kBusMaxGraphVariants;
     }
     return false;
   }
@@ -2816,31 +2815,19 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
   std::string graph_ids(int first) const {
     return graph_copies_ == 1 ? std::to_string(first) : std::format("{}/{}", first, first + 1);
   }
-  int scalar_variant(int req, int parity) const { return 2 * req + parity; }
-  int batch_variant(int family, int parity) const {
-    return 2 * slots_ + 2 * family + parity;
+  VerifyGraphIds variant_ids() const {
+    return {slots_, static_cast<int>(families_.size()), std::max(1, static_cast<int>(depth_options_.size())),
+            graph_copies_};
   }
-  int mixed_variant(int family, int depth_option, int parity) const {
-    const int depths = std::max(1, static_cast<int>(depth_options_.size()));
-    return 2 * (slots_ + static_cast<int>(families_.size())) * depths +
-           2 * (family * depths + depth_option) + parity;
+  int scalar_variant(int req, int copy) const { return variant_ids().full(req, copy); }
+  int batch_variant(int family, int copy) const { return variant_ids().full(batch_index(family), copy); }
+  int mixed_variant(int family, int depth_option, int copy) const {
+    return variant_ids().mixed(family, depth_option, copy);
   }
-  // The reduced-depth scalar variants (the scheduled verify depth), after
-  // every scalar and batch variant: option `di` of slot `req` (the last
-  // option, the full block, is the slot's scalar variant itself).
-  int sched_variant(int req, int di, int parity) const {
-    const int reduced = static_cast<int>(depth_options_.size()) - 1;
-    return 2 * slots_ + 2 * static_cast<int>(families_.size()) +
-           2 * (req * reduced + di) + parity;
-  }
-  int full_depth_option() const {
-    return static_cast<int>(depth_options_.size()) - 1;
-  }
-  // The reduced-depth batch variants, after the reduced-depth scalar ones.
-  int sched_batch_variant(int family, int di, int parity) const {
-    const int reduced = static_cast<int>(depth_options_.size()) - 1;
-    return 2 * slots_ + 2 * static_cast<int>(families_.size()) +
-           2 * slots_ * reduced + 2 * (family * reduced + di) + parity;
+  int sched_variant(int req, int di, int copy) const { return variant_ids().reduced(req, di, copy); }
+  int full_depth_option() const { return static_cast<int>(depth_options_.size()) - 1; }
+  int sched_batch_variant(int family, int di, int copy) const {
+    return variant_ids().reduced(batch_index(family), di, copy);
   }
   // The stage handshake's and the verdict's index of a family.
   int batch_index(int family) const { return slots_ + family; }
@@ -3347,7 +3334,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
     if constexpr (MixedPrefillModel<Model>) {
       BatchFamily& fam = families_.at(static_cast<size_t>(family));
       if (!supports_mixed_prefill() || fam.max_rows != 0 ||
-          mixed_variant(family, std::max(0, full_depth_option()), 1) >= net::kBusMaxGraphVariants)
+          mixed_variant(family, std::max(0, full_depth_option()), graph_copies_ - 1) >= net::kBusMaxGraphVariants)
         return 0;
       if (schedule_ && spec_enabled()) {
         // A step with a prefill group takes one depth for the batch, any of the options.
