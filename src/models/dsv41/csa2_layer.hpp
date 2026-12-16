@@ -47,6 +47,7 @@ struct BoundaryReducer;
 // The captured four-rank decode walk can divide replicated projections
 // by output column. Every rank keeps the full weights for other walks.
 struct Dsv41DecodeColumns {
+  static constexpr int kMaxRows = 16;
   BoundaryReducer* reducer = nullptr;
   int rank = 0;
   void gather(uint16_t* buffer, int per_rank) const;

@@ -10,8 +10,10 @@
     "prefill_activations": "native",
     "prefill_bf16_partials": true,
     "prefill_replicate_attention": true,
-    "prefill_idle_budget_tokens": 17408,
-    "prefill_idle_floor_tokens": 17408,
+    "ngram_cache_keep_mib": 4096,
+    "prefill_initial_tokens": 1024,
+    "prefill_idle_budget_tokens": 33792,
+    "prefill_idle_floor_tokens": 33792,
     "bulk_pace_gbps": 30.0,
     "index_topk": 512,
     "default_max_tokens": 32768,
@@ -34,6 +36,9 @@
     "sampling_candidates": 128,
     "stats_interval_s": 10,
     "l2_prefetch_window_mib": 18
+  },
+  "http": {
+    "stream_flush": "wake"
   },
   "paths": {
     "resident_cache": ""

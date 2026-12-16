@@ -83,7 +83,10 @@ class Dsv41Model : public SessionModel<Dsv41Model> {
  public:
   using Base = SessionModel<Dsv41Model>;
   bool prefill_batch_fits(const RowRun& run) const;
-  int prefill_snapshot_suffix(const PrefillCursor& cursor, int64_t rows, int64_t budget) const;
+  int prefill_snapshot_suffix(const PrefillCursor& cursor, int64_t begin, int64_t rows, int64_t budget) const;
+  int prefill_snapshot_suffix(const PrefillCursor& cursor, int64_t rows, int64_t budget) const {
+    return prefill_snapshot_suffix(cursor, cursor.next, rows, budget);
+  }
   int max_mixed_prefill_readers(int decode_rows) const {
     return prefill_bounded_ ? std::max(0, (max_tokens_ - decode_rows) / cfg_.sliding_window) : max_requests_;
   }
@@ -218,9 +221,10 @@ class Dsv41Model : public SessionModel<Dsv41Model> {
                   const std::vector<std::vector<float>>* teacher_pre = nullptr);
 
   // A larger explicit prefill budget raises the allocated forward
-  // capacity. Leave space for tokenization overhead on two 16K spans
-  // when the template asks for it. Every cut ends on a pool block.
+  // capacity. Leave space for tokenization overhead on 16K and 32K
+  // prompts when the template asks for it. Every cut ends on a pool block.
   static constexpr int prefill_chunk_tokens(int capacity = 0) {
+    if (capacity >= 33 * 1024) return 33 * 1024;
     if (capacity >= 17 * 1024) return 17 * 1024;
     return std::clamp(capacity / kPrefillChunkTokens, 1, 4) * kPrefillChunkTokens;
   }
@@ -484,7 +488,7 @@ class Dsv41Model : public SessionModel<Dsv41Model> {
   void head_logits(const uint16_t* h, int rows, float* out, cudaStream_t stream);
   void prefetch_mhc(const uint16_t* fn, const uint16_t* norm, int rows);
   void prefetch_attention_weights(const Dsv41LayerResident& r, int rows);
-  Dsv41DecodeColumns decode_columns() const;
+  Dsv41DecodeColumns decode_columns(int rows) const;
   void prefetch_ffn_side(const Dsv41LayerResident& r, int rows);
   void prefetch_attention_side(int layer, int rows);
   void prefetch_head(const uint16_t* norm, bool draft, int rows);

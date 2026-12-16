@@ -962,7 +962,7 @@ void Dsv41Model::draft_first(int req, const int64_t* tokens, const int64_t* d_po
     const Dsv41DraftResident& d0 = draft_stage(0);
     if ((!d0.main_proj.payload && !d0.main_proj_x.tiles) || !d0.main_norm)
       throw std::runtime_error("mtp_run_rows: the DSpark main projection is unbound");
-    const auto columns = capture && decode_row && T <= 16 ? decode_columns() : Dsv41DecodeColumns{};
+    const auto columns = capture && decode_row ? decode_columns(T) : Dsv41DecodeColumns{};
     if (columns.reducer && !d0.main_proj_x.tiles) {
       // The first draft layer consumes the normalized projection of all
       // target taps. Reuse its idle output buffer for four contiguous runs.
@@ -1116,18 +1116,19 @@ void Dsv41Model::prefetch_mhc(const uint16_t* fn, const uint16_t* norm, int rows
   prefetch_bf16(norm, H * 2, rows);
 }
 
-// A layer's attention side in consumption order — its mHC coefficients,
-// the norm, wq_a, the q norm, wkv and wq_b — clamped to the open window.
-// The compressor and indexer projections behind wq_b are past the budget.
-Dsv41DecodeColumns Dsv41Model::decode_columns() const {
+Dsv41DecodeColumns Dsv41Model::decode_columns(int rows) const {
   // Only the short Flash decode graphs have been budgeted for an extra
   // gather at each input projection. Eager and bulk reducers stay local.
-  if (world_ != 4 || cfg_.hidden_size != 5120 || cfg_.q_lora_rank != 1280 || cfg_.num_hidden_layers != 40 ||
+  if (rows > Dsv41DecodeColumns::kMaxRows || world_ != 4 || cfg_.hidden_size != 5120 ||
+      cfg_.q_lora_rank != 1280 || cfg_.num_hidden_layers != 40 ||
       !dense_mma_ || cfg_.weights_exl3 || !boundary_ || !boundary_->can_gather_quarters())
     return {};
   return {boundary_, loader_.rank()};
 }
 
+// A layer's attention side in consumption order — its mHC coefficients,
+// the norm, wq_a, the q norm, wkv and wq_b — clamped to the open window.
+// The compressor and indexer projections behind wq_b are past the budget.
 void Dsv41Model::prefetch_attention_weights(const Dsv41LayerResident& r, int rows) {
   prefetch_mhc(r.mhc.attn_fn, r.attn_norm, rows);
   if (r.attn.exl3()) {
@@ -1137,7 +1138,7 @@ void Dsv41Model::prefetch_attention_weights(const Dsv41LayerResident& r, int row
     prefetch_exl3(r.attn.wq_b_x);
     return;
   }
-  const auto columns = rows <= 8 ? decode_columns() : Dsv41DecodeColumns{};
+  const auto columns = decode_columns(rows);
   const auto input = [&](const QuantMatrix& m) {
     if (!columns.reducer || !m.payload) return prefetch_fp8(m);
     const size_t bytes = static_cast<size_t>(m.rows) * m.cols / 4;
@@ -1901,7 +1902,7 @@ void Dsv41Model::enqueue_layer(const Dsv41LayerResident& r, int layer, int T, co
   uint16_t* attn_out = stage(y_, T, H, rows.capture);
   if (!csa2_->prepare(T)) throw std::runtime_error("run_rows: CSA2 GEMM plans unavailable");
   const int tail = tail_ordinal(layer);
-  const auto columns = rows.capture && rows.decode && T <= 8 ? decode_columns() : Dsv41DecodeColumns{};
+  const auto columns = rows.capture && rows.decode ? decode_columns(T) : Dsv41DecodeColumns{};
   if (draft) {
     csa2_->enqueue_draft_block(x_, pool_, rows.req_ids, rows.pos, T, T / rows.num_requests, attn_out, stream_, columns);
   } else if (rows.decode) {
@@ -1969,13 +1970,13 @@ void Dsv41Model::enqueue_layer(const Dsv41LayerResident& r, int layer, int T, co
   if (debug_capture_) debug_sites_.push_back(std::move(cap));
 }
 
-int Dsv41Model::prefill_snapshot_suffix(const PrefillCursor& cursor, int64_t rows,
+int Dsv41Model::prefill_snapshot_suffix(const PrefillCursor& cursor, int64_t begin, int64_t rows,
                                         int64_t budget) const {
   if (!prefill_bounded_ || !prefill_act_native_ || cfg_.weights_exl3 ||
-      cursor.cut_index + 1 != cursor.cuts.size())
+      cursor.cuts.empty() || cursor.cuts.back() != begin + rows)
     return 0;
-  const int64_t cut = cursor.span_end(), tail = cursor.end - cut;
-  if (tail <= 0 || tail >= kBlockTokens || cut % kBlockTokens || cut != cursor.next + rows ||
+  const int64_t cut = cursor.cuts.back(), tail = cursor.end - cut;
+  if (tail <= 0 || tail >= kBlockTokens || cut % kBlockTokens ||
       rows < cfg_.sliding_window || rows + tail > budget || rows + tail > max_tokens_ ||
       cfg_.sliding_window + tail > csa2_cfg_.ring_slots || !cursor.closes_span(cut))
     return 0;
@@ -2013,12 +2014,7 @@ Dsv41Model::Outputs Dsv41Model::run_prefill_group(const RowRun& run, const std::
     // Predict one more tick at today's budgets. A different budget,
     // a new reader or a changed cut falls back to the regular gather.
     const int64_t budget = budgets[i] ? budgets[i] : c.budget_tokens;
-    const auto cut = std::upper_bound(c.cuts.begin(), c.cuts.end(), begin);
-    const int64_t boundary = cut == c.cuts.end() ? c.end : *cut;
-    int64_t end = std::min(begin + budget, boundary);
-    if (end == boundary && c.end - end < kBlockTokens && c.end - begin <= budget &&
-        end - begin >= cfg_.sliding_window)
-      end = c.end;
+    const int64_t end = c.predict_end(*this, begin, budget);
     next.push_back(chunk(begin, static_cast<int>(end - begin)));
   }
   if (next.size() < 2) next.clear();

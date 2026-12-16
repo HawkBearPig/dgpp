@@ -1322,12 +1322,12 @@ std::vector<T> fused_dl(const DevBuf& d, size_t n) {
 }
 }  // namespace
 
-DGPP_TEST(csa2_norms_rope_is_bitwise_the_three_kernels) {
+static void check_norms_rope_columns(std::vector<int64_t> pos) {
   // The fused norms + kv rope launch against rmsnorm x2 and rope_apply on the same rows (2026-10-20).
-  const int rows = 5, q_dim = 1280, kv_dim = dgpp::kCsa2Latent, rope_dim = dgpp::kCsa2Rope, half = rope_dim / 2, off = kv_dim - rope_dim;
+  const int rows = static_cast<int>(pos.size()), q_dim = 1280, kv_dim = dgpp::kCsa2Latent;
+  const int rope_dim = dgpp::kCsa2Rope, half = rope_dim / 2, off = kv_dim - rope_dim;
   auto q = random_bf16_bits(0x51, int64_t(rows) * q_dim, -3, 3), kv = random_bf16_bits(0x52, int64_t(rows) * kv_dim, -3, 3);
   auto qw = random_bf16_bits(0x53, q_dim, -1, 1), kw = random_bf16_bits(0x54, kv_dim, -1, 1);
-  std::vector<int64_t> pos = {0, 7, 1000, -1, 65535};
   std::vector<float> inv_h(static_cast<size_t>(half), 0.0f);
   for (int i = 0; i < half; ++i) inv_h[size_t(i)] = 1.0f / std::pow(10000.0f, float(2 * i) / float(2 * half));
   DevBuf dqa = upload(q), dqb = upload(q), dka = upload(kv), dkb = upload(kv), dqw = upload(qw), dkw = upload(kw);
@@ -1363,6 +1363,11 @@ DGPP_TEST(csa2_norms_rope_is_bitwise_the_three_kernels) {
   sync();
   require(qa == fused_dl<uint16_t>(dqb, q.size()), "gathered query RMSNorm changed bits");
   require(ka == fused_dl<uint16_t>(dkb, kv.size()), "gathered latent RMSNorm and rotation changed bits");
+}
+
+DGPP_TEST(csa2_norms_rope_is_bitwise_the_three_kernels) {
+  check_norms_rope_columns({0, 7, 1000, -1, 65535});
+  check_norms_rope_columns({0, 1, 2, 3, 101, 102, 103, 104, 32765, 32766, 32767, 32768, 65534, 65535, -1, -1});
 }
 
 DGPP_TEST(csa2_gathered_draft_columns_match_contiguous_rmsnorm) {

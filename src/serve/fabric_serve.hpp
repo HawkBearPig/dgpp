@@ -173,6 +173,7 @@ struct WorldSettings {
   bool expert_tile_list = true;
   bool expert_gemm_pair = false;
   bool ngram_prestage = true;
+  int ngram_cache_keep_mib = 0;
   std::string prefill = "bounded";           // the DeepSeek-V4.1 prefill mode: bounded | exact
   int dory_loops = 0;                  // engine.dory_loops (Dory1.0-4B, world 1 only; 0 = the checkpoint's)
   std::string dory_kv_cache = "per_loop";    // engine.dory_kv_cache: per_loop | last_loop

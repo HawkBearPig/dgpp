@@ -37,6 +37,25 @@ struct Table {
 };
 }  // namespace
 
+DGPP_TEST(ngram_cache_page_budget_preserves_identity_and_checks_retained_bytes) {
+  Table t;
+  const auto path = t.stage();
+  const auto original = t.root.path() / "original";
+  fs::create_hard_link(path, original);
+  for (auto keep : {1u, 10u, 4096u, 0u}) {
+    const auto reused = dgpp::cache_ngram_table(t.dir, t.extents, keep);
+    require(reused == path && fs::equivalent(reused, original), "page budget replaced a verified copy");
+  }
+  {
+    std::fstream file(path, std::ios::in | std::ios::out | std::ios::binary);
+    file.seekp(9);
+    file.put('x');
+  }
+  const auto repaired = dgpp::cache_ngram_table(t.dir, t.extents, 4096);
+  require(read_bytes(repaired, 10) == "23456bcd89", "corruption in the retained region went undetected");
+  require(fs::equivalent(repaired, t.stage()), "repaired image unavailable with the default budget");
+}
+
 DGPP_TEST(ngram_cache_packs_ranges_and_reuses_a_complete_file) {
   Table t;
   const auto first = t.stage();

@@ -2377,6 +2377,7 @@ int main(int argc, char** argv) {
   bool expert_tile_list = true;
   bool expert_gemm_pair = false;
   bool ngram_prestage = true;               // engine.ngram_prestage (Qwen)
+  int ngram_cache_keep_mib = 0;
   std::string prefill = "bounded";  // the DeepSeek-V4.1 prefill: bounded | exact
   int dory_loops = 0;                   // engine.dory_loops (Dory1.0-4B; 0 = the checkpoint's)
   std::string dory_kv_cache = "per_loop";  // engine.dory_kv_cache: per_loop | last_loop
@@ -2562,6 +2563,7 @@ int main(int argc, char** argv) {
     expert_tile_list = e.expert_tile_list;
     expert_gemm_pair = e.expert_gemm_pair;
     ngram_prestage = e.ngram_prestage;
+    ngram_cache_keep_mib = e.ngram_cache_keep_mib;
     prefill = e.prefill;
     dory_loops = e.dory_loops;
     dory_kv_cache = e.dory_kv_cache;
@@ -3118,6 +3120,7 @@ int main(int argc, char** argv) {
     ws.expert_tile_list = expert_tile_list;
     ws.expert_gemm_pair = expert_gemm_pair;
     ws.ngram_prestage = ngram_prestage;
+    ws.ngram_cache_keep_mib = ngram_cache_keep_mib;
     ws.prefill = prefill;
     ws.dory_loops = dory_loops;
     ws.dory_kv_cache = dory_kv_cache;
@@ -3310,6 +3313,7 @@ int main(int argc, char** argv) {
         expert_tile_list = ws.expert_tile_list;
         expert_gemm_pair = ws.expert_gemm_pair;
         ngram_prestage = ws.ngram_prestage;
+        ngram_cache_keep_mib = ws.ngram_cache_keep_mib;
         prefill = ws.prefill;
         dory_loops = ws.dory_loops;
         dory_kv_cache = ws.dory_kv_cache;
@@ -3625,6 +3629,7 @@ int main(int argc, char** argv) {
   if (prefill_fp8_per_tensor)
     DGPP_LOG_INFO("serve: engine.prefill_fp8_per_tensor on — prefill GEMMs on per-tensor e4m3 (not transcript-preserving)");
   dgpp::QwenLayerStream::set_ngram_prestage(ngram_prestage);
+  dgpp::set_ngram_cache_keep_bytes(static_cast<uint64_t>(ngram_cache_keep_mib) << 20);
   dgpp::Dsv41EngramLayer::set_prestage(ngram_prestage);  // the DeepSeek-V4.1 Engram tables' chunk-ahead staging
   if (expert_gemm != "wide" || expert_gemm_prefetch != 3 || !expert_tile_list || expert_gemm_pair || !ngram_prestage)
     DGPP_LOG_INFO("expert GEMM settings: form={} prefetch={} tile_list={} pair={} ngram_prestage={}", expert_gemm,

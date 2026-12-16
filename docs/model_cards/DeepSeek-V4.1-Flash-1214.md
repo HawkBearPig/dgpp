@@ -9,9 +9,13 @@ snapshots and uses bounded prefill with native activations.
 
 ## Four-node prefill
 
-The template lets an idle server prefill up to 17,408 tokens in one
-pass. An active decode batch uses the smaller busy budget. With
-`engine.prefill_replicate_attention` enabled, each rank holds all
+The template starts with a 1,024-token prefill budget and lets an
+idle server process up to 33,792 tokens in one pass. This leaves
+room for formatting and tokenization around a 32K prompt. An active
+decode batch uses the smaller busy budget. The HTTP server wakes
+when streamed output is ready (`http.stream_flush` set to `wake`).
+
+With `engine.prefill_replicate_attention` enabled, each rank holds all
 encoder head shards for prefill and computes the attention outputs
 for its own query rows. Decode continues to partition the heads
 across ranks. The extra weights and the larger prefill workspace
@@ -53,6 +57,12 @@ The first start copies about 47.2 GiB of rows and scales to each node.
 Later starts verify and reuse those files. Without this setting each
 rank maps both tables directly from the checkpoint, so a page fault on
 NFS can put network I/O on the request path.
+
+The template sets `engine.ngram_cache_keep_mib` to 4,096. After staging
+or verifying the first local table, each rank leaves its last 4 GiB
+available in the OS page cache for early lookups. The OS can reclaim
+those pages. Set the value to zero to request eviction at startup. Changing
+the budget reuses the same Engram files and resident images.
 
 Before the first start, generate `dgpp_engram_tables.json` beside the
 1214 weights. Both Engram tables are in the checkpoint. This small file

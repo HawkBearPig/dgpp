@@ -663,8 +663,8 @@ void Csa2Layer::project_q_kv(const void* hidden_in, int tokens, const int64_t* p
     csa2_rmsnorm_bf16(qr_, cfg_.q_lora, w_.q_norm, qr_, cfg_.q_lora, tokens, cfg_.q_lora, cfg_.eps, stream);
     project_kv_rows(h, tokens, pos, stream);
   } else if (paired) {
-    const bool shard = columns.reducer && tokens <= 8 && cfg_.tp == 4 && cfg_.q_lora == 1280 &&
-                       cfg_.hidden == 5120 && lh * kCsa2Latent >= 1792;
+    const bool shard = columns.reducer && tokens <= Dsv41DecodeColumns::kMaxRows && cfg_.tp == 4 &&
+                       cfg_.q_lora == 1280 && cfg_.hidden == 5120 && lh * kCsa2Latent >= 1792;
     if (shard) {
       // The attention output buffer is still idle. Each rank writes a
       // contiguous run of [tokens, 320 query + 128 latent] BF16 values.

@@ -551,6 +551,8 @@ DGPP_TEST(dsv41_prefill_cuts_follow_forward_capacity) {
   static_assert(Model::prefill_chunk_tokens(16384) == 16384);
   static_assert(Model::prefill_chunk_tokens(17408) == 17408);
   static_assert(Model::prefill_chunk_tokens(32768) == 17408);
+  static_assert(Model::prefill_chunk_tokens(33791) == 17408);
+  static_assert(Model::prefill_chunk_tokens(33792) == 33792);
   const Fixture fx = make_fixture();
   auto cfg = fx.cfg;
   cfg.max_position_embeddings = 12288;
@@ -564,6 +566,27 @@ DGPP_TEST(dsv41_prefill_cuts_follow_forward_capacity) {
   require(cursor.next_end(256) == 256, "busy prefill budget exceeded");
   require(cursor.cuts == std::vector<int64_t>{8192, 8704}, "lost an aligned structural boundary");
   model.session_close(0);
+
+  // A snapshot at the last cut can share a walk with a short suffix.
+  // Predict it from the previous chunk, before its cursor has advanced.
+  model.set_prefill_bounded(true);
+  model.set_prefill_act_native(true);
+  Model::PrefillCursor reader;
+  reader.end = 8711;
+  reader.cuts = {8192, 8704};
+  Model::SnapshotRequest snapshot;
+  snapshot.position = 8704;
+  require(reader.predict_end(model, 8192, 1024) == 8704, "structural cut without a snapshot was crossed");
+  reader.snap = &snapshot;
+  require(reader.predict_end(model, 8192, 1024) == 8711, "missing suffix in next Engram gather");
+  require(reader.predict_end(model, 8192, 512) == 8704, "suffix exceeded next chunk budget");
+  require(reader.predict_end(model, 8064, 1024) == 8192, "ignored intermediate cut");
+  require(reader.next == 0 && reader.cut_index == 0 && !snapshot.taken, "prediction changed the cursor");
+  reader.next = 8192;
+  reader.cut_index = 1;
+  require(model.prefill_snapshot_suffix(reader, 512, 1024) == 7, "predicted and actual suffix differ");
+  snapshot.taken = true;
+  require(reader.predict_end(model, 8192, 1024) == 8704, "prediction reused an already taken snapshot");
 }
 
 DGPP_TEST(dsv41_shards_cover_prompt_tails_once) {

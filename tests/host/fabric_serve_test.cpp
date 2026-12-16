@@ -375,6 +375,7 @@ void test_settings_handshake() {
   sent.prefill_dense = "streaming";
   sent.prefill_fold_overlap = false;
   sent.prefill_replicate_attention = true;
+  sent.ngram_cache_keep_mib = 4096;
   sent.decode_pdl = false;
   sent.prefill_window = "scalar";
   sent.decode_window = "scalar";
@@ -428,6 +429,7 @@ void test_settings_handshake() {
     require(got.prefill_dense == "streaming", "the prefill dense form travels with the settings");
     require(!got.prefill_fold_overlap, "the prefill fold overlap flag travels with the settings");
     require(got.prefill_replicate_attention, "the replicated prefill attention flag travels with the settings");
+    require(got.ngram_cache_keep_mib == 4096, "the local table page budget travels with the settings");
     require(!got.decode_pdl, "the decode pdl flag travels with the settings");
     require(got.prefill_window == "scalar", "the prefill window kernel travels with the settings");
     require(got.decode_window == "scalar", "the decode window kernel travels with the settings");

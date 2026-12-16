@@ -1332,3 +1332,70 @@ per step on the first reply and about 0.01 ms on each of two repeats.
 | Short verification batches | `65fea339f6f3aa3550074264c90b03249ef525f1dd091aa90829081fa94f3d72` |
 | Streaming activation reads | `93fb9b5a032924b667127b79264a0d308e47f5fd26a9a989d34e885d1915072a` |
 | Combined residual update and projection | `4954aab873d2d816d9860dcb3af642bb15068cac5f6339565667947c65b04fe3` |
+
+### Four-rank verification through 16 rows
+
+We replayed five greedy prompts at 1, 2, 4 and 8 clients. Each client
+requested 256 tokens. The chat column is the first single-client chat
+request after the other four domains. The other columns average the
+five domains' engine decode rates at each concurrency. A step can
+accept multiple proposed tokens.
+
+| Development build | C1 chat, tokens/s | Steps | ms/step | C1 | C2 | C4 | C8 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Before calibrating the one-client schedule | 66.27 | 127 | 30.30 | 98.29 | 151.04 | 185.08 | 260.50 |
+| Calibrated schedule and fused residual update, three boots | 75.00 | 118 | 28.81 | 103.95 | 153.40 | 185.62 | 264.32 |
+| Also split the attention input projections through 16 rows, one boot | 74.96 | 118 | 28.83 | 104.59 | 155.79 | 188.22 | 265.51 |
+
+The first and last builds returned the same text on all 75 requests.
+Verification took nine fewer steps on the chat prompt. The 16-row
+change targets four clients, where verification frequently exceeded
+the old eight-row limit. Each rank computes a quarter of the query
+and latent columns, then gathers the four contiguous results before
+normalization and rotary embedding. The prefetch path uses the same
+row limit. CUDA tests compare the gathered and contiguous results
+bit for bit at five and sixteen rows.
+
+| Build | Source revision | Binary SHA-256 |
+|---|---|---|
+| Initial chat control | `ebb753abb3e1` with local changes | `f17c8841b409e8909ff4a99c35b56e90f2d831dae5e33da3d3f26e8784194c52` |
+| Three-boot control | `718906f65534` | `f993e80179364e491cf39c7fec3cde8efe27a65ded24eb277cb785a40e3b1c89` |
+| 16-row projections | `718906f65534` with local changes | `103d57262f206be5b532bbb85ed57079130fae4c0cc73ae3ee3836a18b3c3d5c` |
+
+### Short prompts and cold Engram reads
+
+The scheduler started a 519-token prompt with 256 tokens. The second
+chunk repeated the encoder walk. Starting with a 1,024-token budget
+lets this prompt run in one pass. A separate limit split a 33,466-token
+prompt at 17,408 even on a server with a 33,792-row workspace. The larger
+workspace now permits one regular span of 33,792 tokens. Smaller
+allocations retain the previous cut grid.
+
+We also found a redundant lookup. One chunk staged 16,000 rows ahead
+of time. The next walk could include another 58 rows after its prefix
+snapshot, so it discarded that work and gathered 16,058 rows. The
+prediction now uses the same suffix and budget checks as the advance.
+If the batch changes, the consumer still checks the exact spans before
+using staged data.
+
+On a fresh boot, the first Engram lookup can still wait for local NVMe.
+The loader already reads every byte of the local file to verify it.
+Leaving 8 GiB of its final pages in the OS cache triggered memory
+compaction on the busiest node. With 4 GiB on the first table, no rank
+recorded direct reclaim or compaction during this trial. The page
+budget changes the eviction hint without changing the checksum,
+filename or layout.
+
+| Four-node development trial | 512 | 2K | 8K | 32K |
+|---|---:|---:|---:|---:|
+| 16-row projections, 33,792-row workspace | 0.387 | 0.490 | 1.189 | 3.519 |
+| Larger initial budget and cut grid, immediate HTTP wakeup, 4 GiB of reclaimable table pages | 0.311 | 0.458 | 1.072 | 3.412 |
+
+These are seconds to the first token of the first single-client probe
+at each length, including HTTP delivery. Both runs used the same prompt
+sequence and had zero cached prompt tokens. The second trial used
+`718906f65534` with local changes, binary SHA-256
+`f4f958e735457de539547f5663cdc79ccba78ba03ecae33066ad34d10239aa4f`.
+All 75 greedy replies and 68 cold responses matched the control.
+Identical repeats and prompts with a changed suffix reused the same
+number of cached tokens. The results above cover one boot per build.

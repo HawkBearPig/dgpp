@@ -681,6 +681,7 @@ std::string encode_journal_settings(const WorldSettings& s) {
   append_json_string(&out, s.prefill_dense);
   out += std::format(",\"pfo\":{}", s.prefill_fold_overlap ? 1 : 0);
   if (s.prefill_replicate_attention) out += ",\"pra\":1";
+  if (s.ngram_cache_keep_mib) out += ",\"ngkeep\":" + std::to_string(s.ngram_cache_keep_mib);
   out += std::format(",\"pdl\":{}", s.decode_pdl ? 1 : 0);
   out += ",\"pfw\":";
   append_json_string(&out, s.prefill_window);
@@ -1065,6 +1066,7 @@ JournalRecord decode_journal_line(std::string_view line) {
     if (v.find("xtl")) s.expert_tile_list = flag("xtl");
     if (v.find("xpair")) s.expert_gemm_pair = flag("xpair");
     if (v.find("npre")) s.ngram_prestage = flag("npre");
+    if (v.find("ngkeep")) s.ngram_cache_keep_mib = optional_policy_integer(v, "ngkeep", 0, 1 << 30);
     // Records before 2026-09-14 carry no prefill mode: bounded.
     if (const dgpp::minijson::Value* pf = v.find("pf")) s.prefill = std::string(pf->as_string());
     // The Dory loop keys (2026-10-18): records before them carry none.

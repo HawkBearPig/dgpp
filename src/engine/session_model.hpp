@@ -1038,9 +1038,7 @@ void SessionModel<D>::prefill_chunk(PrefillCursor& cursor, int64_t budget) {
   cursor.span_start = run.last_chunk;
   if (c1 < end) {
     // The chunk after this one on the same grid and cuts.
-    int64_t c2 = cursor.cut_index < cursor.cuts.size() ? cursor.cuts[cursor.cut_index] : end;
-    if (budget > 0) c2 = cursor.relative_budget ? c1 + std::min(c2 - c1, budget)
-                                              : std::min(c2, (c1 / budget + 1) * budget);
+    const int64_t c2 = cursor.predict_end(derived(), c1, budget);
     if (c2 > c1 && c2 - c1 <= max_tokens_) {
       run.next_ids = ids + (c1 - start);
       run.next_T = static_cast<int>(c2 - c1);

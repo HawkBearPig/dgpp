@@ -318,6 +318,8 @@ ClusterConfig parse_cluster_config(const std::string& json, const std::string& w
           e.expert_gemm_pair = boolean(x, ek, what);
         } else if (p.key == "ngram_prestage") {
           e.ngram_prestage = boolean(x, ek, what);
+        } else if (p.key == "ngram_cache_keep_mib") {
+          e.ngram_cache_keep_mib = static_cast<int>(integer(x, ek, what, 0, 1 << 30));
         } else if (p.key == "prefill") {
           e.prefill = text(x, ek, what);
           if (e.prefill != "bounded" && e.prefill != "exact")

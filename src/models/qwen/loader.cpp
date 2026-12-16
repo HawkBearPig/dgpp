@@ -1899,7 +1899,7 @@ const QwenNgramTableResident& QwenLayerStream::load_ngram_table() {
     });
     if (total != bytes) throw std::runtime_error("qwen loader: incomplete n-gram table");
     extents.insert(extents.end(), scales.begin(), scales.end());
-    cached = cache_ngram_table(dir, extents);
+    cached = cache_ngram_table(dir, extents, g_ngram_table_mmap ? ngram_cache_keep_bytes() : 0);
   }
   if (g_ngram_table_mmap) {
     std::vector<QwenNgramTableMmap::Part> parts, scale_parts;

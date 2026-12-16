@@ -41,10 +41,23 @@ struct PrefillContinuation {
     return false;
   }
   int64_t span_end() const { return cut_index < cuts.size() ? cuts[cut_index] : end; }
-  int64_t next_end(int64_t budget) const {
-    if (budget <= 0) return span_end();
-    const auto limit = relative_budget ? next + budget : (next / budget + 1) * budget;
-    return std::min(span_end(), limit);
+  int64_t chunk_end(int64_t begin, int64_t boundary, int64_t budget) const {
+    if (budget <= 0) return boundary;
+    const auto limit = relative_budget ? begin + budget : (begin / budget + 1) * budget;
+    return std::min(boundary, limit);
+  }
+  int64_t next_end(int64_t budget) const { return chunk_end(next, span_end(), budget); }
+
+  // Predict the following walk without advancing this cursor. Include
+  // a short suffix when the next advance can take its snapshot in place.
+  // A change in budget or batch membership can still invalidate the hint.
+  template <class Model>
+  int64_t predict_end(const Model& model, int64_t begin, int64_t budget) const {
+    const auto cut = std::upper_bound(cuts.begin(), cuts.end(), begin);
+    const int64_t stop = chunk_end(begin, cut == cuts.end() ? end : *cut, budget);
+    if constexpr (requires { model.prefill_snapshot_suffix(*this, begin, stop - begin, budget); })
+      if (budget > 0) return stop + model.prefill_snapshot_suffix(*this, begin, stop - begin, budget);
+    return stop;
   }
 };
 

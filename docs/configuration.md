@@ -148,6 +148,14 @@ without these embeddings skip the cache. Alternate table checkpoints
 selected by `engine.engram_source` or `engine.ngram_table_model` work
 the same way.
 
+For a mapped local file, `engine.ngram_cache_keep_mib` lets the operating
+system keep pages it just read at startup. The budget applies per node to
+the end of the first table, which includes the block scales when present.
+The first lookup has little time to overlap computation. Later DeepSeek
+tables can load rows while the intervening layers run. The pages remain
+reclaimable. Reduce the budget on memory-constrained nodes. The default
+of zero retains the previous eviction hints.
+
 Keep the checkpoint and any Engram JSON sidecar available. At startup the
 loader checks the source file versions and byte ranges, then verifies the
 local payload checksum. It rebuilds incomplete or corrupt entries and
@@ -435,6 +443,7 @@ during generation. They do not select a different checkpoint unless stated.
 | `engine.ngram_table` | Placement of Qwen3.8-Flash-Next and Qwen4 n-gram embeddings. `resident` keeps them in device-accessible memory. `mmap` reads rows through the host page cache, saving resident memory at the cost of storage access. DeepSeek-V4.1 always maps its Engram tables. See [local n-gram tables](#local-n-gram-tables) to put the backing files on NVMe. | `resident` |
 | `engine.ngram_table_model` | Hugging Face `ORG/NAME` repository supplying the n-gram table when the main Qwen checkpoint omits it, as with the AutoRound hybrid. Only table tensors come from this repository. It must be available in the model cache. | Empty: use the main checkpoint's table |
 | `engine.engram_source` | Hugging Face `ORG/NAME` repository supplying DeepSeek-V4.1's Engram tables when the checkpoint omits them, as the EXL3 re-pack does: the base release (`deepseek-ai/DeepSeek-V4.1-Flash-1017`). Only the table tensors come from this repository, and its Engram sidecar serves when the checkpoint has none. It must be available in the model cache. Refused for other families. | Empty: use the checkpoint's own tables |
+| `engine.ngram_cache_keep_mib` | MiB of the first [local mapped table](#local-n-gram-tables) to leave in the OS page cache after staging or verification. Requires `DGPP_NGRAM_CACHE_DIR` to have an effect. Qwen tables in device memory are unaffected. | 0 |
 | `engine.ngram_prestage` | With Qwen's `ngram_table: "mmap"`, and with DeepSeek-V4.1's Engram tables (always mmap'ed), fetch the next prefill chunk's table rows while the current chunk runs: the next chunk's rows are hashed from its host ids behind the current chunk's last tokens and gathered on a side stream; the next chunk takes them when its identity matches. Overlapping the work reduces waiting without changing values (a 32K DeepSeek-V4.1 prefill had 110–160 ms of the gather exposed per 4,096-token chunk). `false` uses sequential staging. | true |
 | `engine.fp8_head` | Qwen FP8 vocabulary-head computation: `gemv` processes rows in chunks; `mma` uses a streaming tensor-core computation. `mma` can improve performance and uses the same head reduction across row counts, but does not remove numerical differences earlier in the model. Requires `dense_weights: "fp8"`; NVFP4 templates select `mma`. | `gemv` |
 | `engine.mtp_expert_format` | Qwen MTP draft-expert checkpoint layout. Use `fp8` for the NVIDIA release's separate FP8 experts, or `bf16_fused` for the RadixArk release's combined BF16 tensors, which are converted to FP8 at load time. The Qwen3.5 MoE release uses `bf16` for separate BF16 draft experts, converted to block FP8 at load time. This changes draft proposals; the target still verifies them. Match the checkpoint layout so the loader can read it. Other families ignore it. | `fp8` |

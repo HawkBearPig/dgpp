@@ -1121,7 +1121,7 @@ const Dsv41EngramTables& Dsv41LayerStream::load_engram_tables(const Dsv41EngramS
         for (auto [begin, end] : intervals)
           extents.push_back({path, tensor->data_begin + begin * width, (end - begin) * width});
       }
-      path = cache_ngram_table(dir, extents);
+      path = cache_ngram_table(dir, extents, i == 0 ? ngram_cache_keep_bytes() : 0);
       codes = 0;
       scales = local_rows * engram_.head_dim;
     }

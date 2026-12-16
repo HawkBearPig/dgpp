@@ -103,7 +103,8 @@ def scoped_env(no_swap_scope):
 
 def deployment_from(template, port):
     cfg = json.loads(pathlib.Path(template).read_text())
-    cfg["http"] = {"bind_host": "127.0.0.1", "port": int(port)}
+    # Relocate the listener while preserving the template's stream delivery policy.
+    cfg.setdefault("http", {}).update(bind_host="127.0.0.1", port=int(port))
     return cfg
 
 

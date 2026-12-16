@@ -252,6 +252,7 @@ struct ClusterConfig {
     bool expert_tile_list = true;
     bool expert_gemm_pair = false;
     bool ngram_prestage = true;
+    int ngram_cache_keep_mib = 0;
     // The DeepSeek-V4.1 prefill mode (docs/deepseek_v41_flash_plan.md
     // §1.8): "bounded" (the default: the encoder over every prompt row,
     // the decoder over the last window rows — the model's own serving
