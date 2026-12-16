@@ -3,6 +3,23 @@
 The history by milestone. `PLAN.md` has the milestones' exit gates;
 project procedures and design guidance live in `docs/`.
 
+## v0.4.6 — 2026-12-16
+
+- **DeepSeek-V4.1-Flash-1214 serves eight active requests on four Sparks.**
+  The [template](deploy/cluster_deepseek-v4.1-flash-1214_mxfp4-fp8_w4.example.json)
+  retains all six draft-depth choices. Update every rank before using
+  eight slots. Existing six-slot configurations remain supported.
+- Flash TP4 decode shares MXFP4 expert loads across pairs of routes.
+  Four-rank V4.1 writes on two RoCE rails use chunk trailers to reduce
+  polling from 32 KiB upward. Weight loading and cache paths are unchanged.
+- The [campaign](docs/benchmarks.md) measured 8.69% higher aggregate
+  decode throughput across 20 medians and a 25.71% gain at eight clients
+  relative to the December 15 run. All 225 greedy replies matched.
+  Single-client chat slowed 1.65% and 32K cold prefill took 10.731 s
+  versus 10.270 s. HumanEval scored 157/164 versus 160/164. See the
+  [model card](docs/model_cards/DeepSeek-V4.1-Flash-1214.md#four-node-performance)
+  for the individual measurements and follow-up checks.
+
 ## v0.4.5 — 2026-12-15
 
 - **Ergo EXL3 v2 decodes faster on four Sparks.** The updated
