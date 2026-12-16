@@ -252,9 +252,12 @@ DGPP_TEST(verify_schedule_graph_ids_follow_executable_count) {
     std::sort(used.begin(), used.end());
     require(static_cast<int>(used.size()) == ids.packed_begin(), "packed IDs follow the mixed IDs");
     for (int i = 0; i < ids.packed_begin(); ++i) require(used[i] == i, "unique contiguous bus IDs");
+    // The compact mixed walk also creates a singleton family, which the
+    // standard 2/3/4/6/8-slot memory estimate does not count.
     int packed = 0;
-    dgpp::scheduled_graph_variants(8, 5, 48, 6, true, &packed, copies == 1);
-    require(ids.packed_begin() + packed == 184 * copies, "eight slots fit 256 IDs with shared graphs");
+    for (int requests : {1, 2, 3, 4, 6, 8})
+      packed += static_cast<int>(dgpp::verify_rows_totals(requests, 5, 48).size());
+    require(ids.packed_begin() + copies * packed == 184 * copies, "eight slots fit 256 IDs with shared graphs");
   }
 }
 
