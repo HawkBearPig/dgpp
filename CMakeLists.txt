@@ -200,6 +200,7 @@ add_library(dgpp_kernels STATIC
   src/kernels/padding.cu
   src/kernels/moe_route_tables.cu
   src/kernels/moe.cu
+  src/kernels/moe_mxfp4.cu
   src/kernels/moe_w4a4.cu
   src/kernels/moe_a8w4.cu
   src/kernels/gdn_chunk.cu

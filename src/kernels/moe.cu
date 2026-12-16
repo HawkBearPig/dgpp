@@ -1,4 +1,5 @@
 #include "kernels/moe_launch.hpp"
+#include "kernels/moe_mxfp4.hpp"
 #include "kernels/pdl.cuh"
 
 #include <algorithm>
@@ -462,6 +463,7 @@ __device__ __forceinline__ SlotMatrix resolve_slot_matrix(
 // its rows as one tile and reads the expert once. With shared_early, move
 // the whole shared run to the front. Interleaving would break up both it
 // and the first routed runs.
+template <bool Pairs = false>
 __global__ void moe_slot_order_kernel(const int32_t* __restrict__ ids,
                                       int32_t* __restrict__ order, int32_t* __restrict__ runs,
                                       int slots, int top_k, int n_experts, int shared_early,
@@ -512,8 +514,12 @@ __global__ void moe_slot_order_kernel(const int32_t* __restrict__ ids,
       L = 1;
       while (s + L < slots && sorted[s + L] == sorted[s]) ++L;
     }
-    runs[s] = L;
-    groups[s] = L > kMoeRunTileRows ? (L + kMoeRunGroupRows - 1) / kMoeRunGroupRows : 0;
+    if constexpr (Pairs) {
+      groups[s] = (L + 1) / 2;
+    } else {
+      runs[s] = L;
+      groups[s] = L > kMoeRunTileRows ? (L + kMoeRunGroupRows - 1) / kMoeRunGroupRows : 0;
+    }
   }
   __syncthreads();
   // The long runs' 64-row groups as a launch list after the run lengths
@@ -521,6 +527,18 @@ __global__ void moe_slot_order_kernel(const int32_t* __restrict__ ids,
   if (s < slots) {
     int base = 0;
     for (int o = 0; o < s; ++o) base += groups[o];
+    if constexpr (Pairs) {
+      // Compact pairs in expert order. The high half stores the second
+      // slot plus one, or zero for an odd run's last slot. The count
+      // fits in the shared slots' unused space, even with no repeats.
+      for (int g = 0; g < groups[s]; ++g) {
+        const int first = s + 2 * g;
+        const int second = 2 * g + 1 < L ? order[first + 1] + 1 : 0;
+        runs[1 + base + g] = order[first] | (second << 16);
+      }
+      if (s == slots - 1) runs[0] = base + groups[s];
+      return;
+    }
     int32_t* list = runs + slots;
     for (int g = 0; g < groups[s]; ++g) {
       const int r0 = g * kMoeRunGroupRows;
@@ -1866,6 +1884,16 @@ void check_slot_args(const void* x, const int32_t* ids,
 
 }  // namespace
 
+void launch_mxfp4_pair_order(const int32_t* ids, int32_t* order, int32_t* pairs, int tokens,
+                              int experts, const int64_t* positions, cudaStream_t stream) {
+  if (tokens <= 0 || tokens > 1024 / 7 || !ids || !order || !pairs)
+    throw std::invalid_argument("mxfp4_pair_order: invalid shape or missing buffer");
+  const int slots = tokens * 7;
+  moe_slot_order_kernel<true><<<1, slots, 3 * slots * sizeof(int32_t), stream>>>(
+      ids, order, pairs, slots, 6, experts, 0, positions, 0, experts, 0);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+
 void launch_moe_slot_order(const int32_t* ids, int32_t* order, int slots,
                            int top_k, int n_experts, cudaStream_t stream, bool shared_early,
                            int32_t* runs, const int64_t* positions, int expert_begin, int expert_end,
@@ -1875,7 +1903,7 @@ void launch_moe_slot_order(const int32_t* ids, int32_t* order, int slots,
   if (slots > 1024)
     throw std::invalid_argument("moe_slot_order: more slots than one block");
   if (expert_end < 0) expert_end = n_experts;
-  moe_slot_order_kernel<<<1, static_cast<unsigned>(slots),
+  moe_slot_order_kernel<><<<1, static_cast<unsigned>(slots),
                           static_cast<size_t>(slots) * sizeof(int32_t) * (runs ? 3 : 1),
                           stream>>>(ids, order, runs, slots, top_k, n_experts, shared_early ? 1 : 0, positions,
                                     expert_begin, expert_end, include_shared ? 1 : 0);
