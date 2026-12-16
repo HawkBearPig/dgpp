@@ -2158,6 +2158,11 @@ void scenario_allreduce_graph(int only_world = 0) {
 // right after the selected slice must survive even a full grid.
 void scenario_block_records() {
   using namespace dgpp::net;
+  static_assert(!bus_write_trailer_wait(false, 4, 2, 16384));
+  static_assert(!bus_write_trailer_wait(true, 4, 2, 16383));
+  static_assert(!bus_write_trailer_wait(true, 4, 1, 16384));
+  static_assert(!bus_write_trailer_wait(true, 5, 2, 16384));
+  static_assert(bus_write_trailer_wait(true, 4, 2, 16384));
   static_assert(bus_records_per_cell(BusLatencyTransport::kSend, BusProfiling::kOff) == 0);
   static_assert(bus_records_per_cell(BusLatencyTransport::kFlag, BusProfiling::kTiming) == kBusFlagMaxBlocks);
   static_assert(bus_records_per_cell(BusLatencyTransport::kFlag, BusProfiling::kOff) == kBusFlagMaxBlocks);
@@ -2207,6 +2212,30 @@ void scenario_block_records() {
       cudaFreeHost(recs);
     }
   }
+  // Absent trailers must reach the same abort path without reading
+  // the separate flag array. Only the smaller grid's records are live.
+  view.send_peers = 3;
+  view.lanes_per_peer = 2;
+  view.recv_views = view.send_peers * view.lanes_per_peer;
+  for (int i = 0; i < view.recv_views; ++i) {
+    view.recv[i].write_ring = empty;
+    view.recv[i].write_row_bytes = view.stage_row_bytes;
+    view.recv[i].write_flags = nullptr;
+  }
+  BusWriteBlockRecord* recs = nullptr;
+  DGPP_CUDA_OK(cudaMallocHost(&recs, kBusWriteMaxBlocks * sizeof(*recs)));
+  std::fill_n(recs, kBusWriteMaxBlocks, BusWriteBlockRecord{});
+  *cell = {};
+  cell->gen_seq = 1;
+  DGPP_CUDA_OK(launch_bus_allreduce_write(view, 0, data, data, elems, cell, recs, 1, nullptr, true));
+  DGPP_CUDA_OK(cudaDeviceSynchronize());
+  for (uint32_t b = 0; b < kBusWriteMaxBlocks; ++b) {
+    if (b < bus_flag_blocks(elems))
+      CHECK(recs[b].ready == 1 && recs[b].done == 1 && cell->write_failed[b], "missing trailer timeout");
+    else
+      CHECK(!recs[b].ready && !recs[b].done, "trailer wait touched unused record");
+  }
+  cudaFreeHost(recs);
   cudaFree(empty);
   cudaFree(data);
   cudaFreeHost(view.stage_row_base);
@@ -2291,7 +2320,9 @@ void scenario_allreduce_graph_rows() {
     const size_t lat_slot_bytes = std::max<size_t>(98304, (elems * 2 + 63) / 64 * 64);
     std::vector<std::unique_ptr<CollectiveBus>> world_buses =
         start_world(world, ports[c], /*one_lane=*/false, /*rank0_pass_delay_us=*/0,
-                    lat_slot_bytes);
+                    lat_slot_bytes, false, [](int, BusOptions& o) {
+                      o.write_trailer_wait = o.latency_transport == BusLatencyTransport::kWrite;
+                    });
     if (world_buses.empty()) {
       DGPP_LOG_ERROR("graph rows world (elems {}) failed to start", elems);
       ++failures;

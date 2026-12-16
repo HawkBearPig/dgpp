@@ -124,6 +124,9 @@ struct BusOptions {
   bool debug_flight_park_decoy = false;
 
   BusLatencyTransport latency_transport = BusLatencyTransport::kSend;
+  // Let a four-rank, two-rail write wait on chunk trailers before
+  // reading each part. No additional RDMA writes or arrival flags.
+  bool write_trailer_wait = false;
   BusProfiling profiling = BusProfiling::kOff;
   // Optional extra graph nodes, for model extensions that record additional
   // collectives. The normal serving allocation remains kBusMaxGraphGens.

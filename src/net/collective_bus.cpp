@@ -480,8 +480,11 @@ struct CollectiveBus::Impl {
   // arrival flags and has its own grid.
   bool flag_transport() const { return opt.latency_transport == BusLatencyTransport::kFlag; }
   bool write_transport() const { return opt.latency_transport == BusLatencyTransport::kWrite || flag_transport(); }
+  bool trailer_wait(uint32_t elems) const {
+    return bus_write_trailer_wait(opt.write_trailer_wait, opt.world_size, static_cast<int>(lane_count()), elems);
+  }
   uint32_t write_blocks(uint32_t elems) const {
-    return flag_transport() ? bus_flag_blocks(elems) : bus_write_blocks(bus_write_chunks(elems));
+    return flag_transport() || trailer_wait(elems) ? bus_flag_blocks(elems) : bus_write_blocks(bus_write_chunks(elems));
   }
   // Collective sequence number: the engine thread is the only writer; the
   // submitter reads it (relaxed) for staging-handout rotation. Atomic so
@@ -4816,7 +4819,8 @@ uint64_t CollectiveBus::allreduce_stream(cudaStream_t stream, const void* device
           ? launch_bus_allreduce_write(
                 v, options_.my_rank, static_cast<const __nv_bfloat16*>(device_src),
                 static_cast<__nv_bfloat16*>(device_dst), static_cast<uint32_t>(bf16_elems), cell,
-                impl.write_recs_of_stream(cell_idx), impl.strm.deadline_cycles, stream)
+                impl.write_recs_of_stream(cell_idx), impl.strm.deadline_cycles, stream,
+                impl.trailer_wait(static_cast<uint32_t>(bf16_elems)))
           : launch_bus_allreduce_graph(
                 v, options_.my_rank, static_cast<const __nv_bfloat16*>(device_src),
                 static_cast<__nv_bfloat16*>(device_dst), static_cast<uint32_t>(bf16_elems), cell,
@@ -5357,7 +5361,7 @@ bool CollectiveBus::allreduce_record(cudaStream_t capture_stream,
                 static_cast<__nv_bfloat16*>(device_dst), static_cast<uint32_t>(bf16_elems),
                 &impl.graph_variant_cells(variant)[shape.gens],
                 impl.write_recs_of(variant, shape.gens), impl.graph.deadline_cycles,
-                capture_stream)
+                capture_stream, impl.trailer_wait(static_cast<uint32_t>(bf16_elems)))
           : launch_bus_allreduce_graph(
                 v, options_.my_rank, static_cast<const __nv_bfloat16*>(device_src),
                 static_cast<__nv_bfloat16*>(device_dst), static_cast<uint32_t>(bf16_elems),
