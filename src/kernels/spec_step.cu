@@ -342,11 +342,17 @@ __global__ void publish_seq_kernel(uint64_t* __restrict__ device_seq,
 __global__ void publish_f32_kernel(const float* __restrict__ src,
                                    float* __restrict__ pinned_dst, int count,
                                    uint64_t* __restrict__ device_seq,
-                                   uint64_t* __restrict__ pinned_seq) {
+                                   uint64_t* __restrict__ pinned_seq,
+                                   float* __restrict__ pinned_margins,
+                                   const PickVerdict* __restrict__ drafts) {
   dgpp_pdl_wait();
   for (int i = static_cast<int>(threadIdx.x); i < count; i += static_cast<int>(blockDim.x)) {
     const float v = src[i];
     asm volatile("st.relaxed.sys.global.f32 [%0], %1;" ::"l"(pinned_dst + i), "f"(v) : "memory");
+    if (pinned_margins) {
+      const float gap = drafts ? drafts[i * kPickMaxRequests].draft_margin : -1.f;
+      asm volatile("st.relaxed.sys.global.f32 [%0], %1;" ::"l"(pinned_margins + i), "f"(gap) : "memory");
+    }
   }
   __threadfence_system();
   __syncthreads();
@@ -430,12 +436,12 @@ void spec_publish_seq(uint64_t* device_seq, uint64_t* pinned_out,
 
 void spec_publish_f32(const float* src, float* pinned_dst, int count,
                      uint64_t* device_seq, uint64_t* pinned_seq,
-                     cudaStream_t stream) {
+                     cudaStream_t stream, float* pinned_margins, const PickVerdict* drafts) {
   if (src == nullptr || pinned_dst == nullptr || device_seq == nullptr ||
       pinned_seq == nullptr || count < 1 || count > 32)
     throw std::invalid_argument("spec_publish_f32: null argument/count");
   publish_f32_kernel<<<1, 32, 0, stream>>>(src, pinned_dst, count, device_seq,
-                                           pinned_seq);
+                                           pinned_seq, pinned_margins, drafts);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 

@@ -877,6 +877,38 @@ DGPP_TEST(dsv41_engram_prestage_is_bitwise_the_sequential_staging) {
     std::printf("[ OK ] 701 rows in three 256-row chunks (%s): 2 prestages claimed, logits and 4 decode steps bitwise "
                 "the sequential staging\n", group_api ? "the scheduler's batch walk" : "the cursor advance");
   }
+  auto second = prompt;
+  std::reverse(second.begin(), second.end());
+  const auto grouped = [&](bool prestage, bool change_budget) {
+    dgpp::Dsv41EngramLayer::set_prestage(prestage);
+    Dsv41Model model(cfg, dir, 1280, 4096, Dsv41Residency::Streaming, nullptr, 0, 1, /*max_requests=*/2);
+    model.set_decode_route_traces(false);
+    auto a = model.session_prefill_begin(0, prompt, 709, 256);
+    auto b = model.session_prefill_begin(1, second, 709, 256);
+    const std::vector<Dsv41Model::PrefillCursor*> open{&a, &b};
+    int steps = 0;
+    for (;;) {
+      const int budget = change_budget && steps ? 512 : 256;
+      const auto done = model.session_prefill_advance_group(open, {budget, budget});
+      require(done[0] == done[1], "grouped Engram prompts should finish together");
+      ++steps;
+      if (done[0]) break;
+    }
+    require(model.debug_engram_prestage_publishes() == (prestage ? uint64_t(steps - 1) : 0),
+            "grouped Engram should gather both prompts together");
+    require(model.debug_engram_prestage_claims() == (prestage && !change_budget ? 2u : 0u),
+            "grouped Engram must discard work for a changed budget");
+    std::vector<std::vector<float>> result{a.output.logits, b.output.logits};
+    for (int req = 0; req < 2; ++req) {
+      result.push_back(model.session_step(req, prompt[req]).logits);
+      model.session_close(req);
+    }
+    return result;
+  };
+  for (bool change_budget : {false, true}) {
+    const auto reference = grouped(false, change_budget);
+    require(grouped(true, change_budget) == reference, "grouped Engram changed prefill or decode logits");
+  }
 }
 
 // The lm head's 12-bit companion (engine.bf16_weights, 2026-10-19): under

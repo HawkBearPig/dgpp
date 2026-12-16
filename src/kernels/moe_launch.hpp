@@ -20,12 +20,14 @@ namespace dgpp {
 // scores the selection reads back), biased receives the full biased score
 // row — the hand-off between the two phases AND the exported selection
 // inputs (near-tie certification needs every expert's true biased score).
+// Native Flash prefill can use independent BF16 tensor-core partials
+// with an FP64 final reduction. Decode keeps the warp router's arithmetic.
 void launch_moe_router(const uint16_t* hidden, const uint16_t* gate,
                        const float* bias, int32_t* ids, float* weights,
                        float* scores, float* biased, const MoeConfig& cfg,
                        int tokens, cudaStream_t stream,
                        int* counters = nullptr,
-                       bool allow_tiled = true);
+                       bool allow_tiled = true, bool native_prefill = false);
 
 // Hash routing (DeepSeek-V4-Flash's first layers, 2026-10-01): after
 // launch_moe_router has left every expert's score in `scores` (run it with

@@ -1491,7 +1491,11 @@ __device__ __forceinline__ bool write_fold_chunks(const BusAllReduceGraphView& v
   };
   bool failed = entry_failed;
   for (uint32_t c = c_first; c < c_limit && !failed; c += c_step) {
-    const int cl = bus_write_lane_of(chunks, lanes, c);
+    int cl = bus_write_lane_of(chunks, lanes, c);
+    if (Partitioned && partition.stripe_owner) {
+      uint32_t lo, hi;
+      cl = c >= partition.owner_midpoint(elems, my_rank, lo, hi);
+    }
     uint4 in[kPeers];
     const uint4* ptrs[kPeers];
     bool proven[kPeers];
@@ -1755,7 +1759,8 @@ __global__ __launch_bounds__(Threads) void bus_allreduce_flag_kernel(
   // timeline's "gate waits").
   const WriteFoldShared sh{s_peer_done, &s_abort, &s_gate_waits, &s_gate_spins};
   const uint32_t run = (chunks + static_cast<uint32_t>(lanes) - 1) / static_cast<uint32_t>(lanes);  // a lane's run
-  const uint32_t part_chunks = bus_flag_part_chunks(run);
+  const bool striped = Clip && partition.stripe_owner;
+  const uint32_t part_chunks = striped ? run : bus_flag_part_chunks(run);
   const uint32_t parts = (run + part_chunks - 1) / part_chunks;
   const int flag_p = static_cast<int>(threadIdx.x) / lanes;
   const int flag_l = static_cast<int>(threadIdx.x) - flag_p * lanes;
@@ -1784,7 +1789,10 @@ __global__ __launch_bounds__(Threads) void bus_allreduce_flag_kernel(
           const int peer = flag_p < my_rank ? flag_p : flag_p + 1;
           uint32_t lo = flag_l * run + s * part_chunks;
           uint32_t hi = flag_l * run + min((s + 1) * part_chunks, flag_run);
-          if constexpr (Clip) partition.clip(elems, v.send_peers + 1, partition.gather ? peer : my_rank, lo, hi);
+          if (striped)
+            partition.owner_rail(elems, my_rank, flag_l, lo, hi);
+          else if constexpr (Clip)
+            partition.clip(elems, v.send_peers + 1, partition.gather ? peer : my_rank, lo, hi);
           if (lo < hi) {
             const BusRecvView& rv = v.recv[flag_p * lanes + flag_l];
             const auto* end = rv.write_ring + static_cast<size_t>(row) * rv.write_row_bytes +

@@ -90,10 +90,13 @@ void spec_publish_seq(uint64_t* device_seq, uint64_t* pinned_out,
 // to PINNED memory with system-scope stores, fences, then bumps the
 // slot's device counter and stores it to `pinned_seq` with a system-scope
 // release — the host, polling the counter with an acquire load, reads the
-// logits that describe the drafts its next replay will verify.
+// logits that describe the drafts its next replay will verify. If given,
+// pinned_margins receives the same step's greedy margins, or -1 for a
+// replay without them. Drafts start at picker slot 1 for this request.
 void spec_publish_f32(const float* src, float* pinned_dst, int count,
                      uint64_t* device_seq, uint64_t* pinned_seq,
-                     cudaStream_t stream);
+                     cudaStream_t stream, float* pinned_margins = nullptr,
+                     const PickVerdict* drafts = nullptr);
 
 // The reduced-depth fixed batch's token feed (2026-09-14, the scheduled
 // verify depth): every slot keeps its persistent feed at `feed_rows` rows

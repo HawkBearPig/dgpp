@@ -33,6 +33,7 @@
 #include "kernels/sample_pick.hpp"
 #include "text/tool_grammar.hpp"
 #include "engine/boundary_reducer.hpp"
+#include "engine/decode_outputs.hpp"
 #include "sample/sampler.hpp"
 #include "engine/step_timing.hpp"
 #include "net/collective_bus.hpp"
@@ -104,10 +105,17 @@ struct BusBoundaryReducer final : BoundaryReducer {
     return bus_.bulk_stripe_owner(static_cast<size_t>(unit) / per, stripes);
   }
   bool all_gather(uint16_t* buf, int units, size_t unit_elems) override {
+    return all_gather_packed(buf, units, unit_elems, unit_elems);
+  }
+  bool all_gather_packed(uint16_t* buf, int units, size_t unit_elems, size_t packed_elems) override {
     if (!gather_dealt(units, unit_elems) || staged_ != nullptr) return false;
     const size_t per = units_per_stripe(unit_elems);
+    // Keep exactly the same rows per stripe as in reduce_scatter(),
+    // even when more packed rows would fit a slot.
+    if (packed_elems > unit_elems || per * packed_elems * 2 < net::kBusMinStripeBytes ||
+        (per * packed_elems * 2) % 64 != 0) return false;
     std::string err;
-    const uint64_t id = bus_.all_gather_bulk(buf, static_cast<size_t>(units) * unit_elems, per * unit_elems, &err);
+    const uint64_t id = bus_.all_gather_bulk(buf, static_cast<size_t>(units) * packed_elems, per * packed_elems, &err);
     if (id == 0) throw std::runtime_error("boundary all-gather: rejected: " + err);
     wait_collective(id, "boundary all-gather");
     return true;
@@ -284,6 +292,10 @@ class BusStreamReducer final : public BoundaryReducer {
   BusStreamReducer(const BusStreamReducer&) = delete;
   BusStreamReducer& operator=(const BusStreamReducer&) = delete;
 
+  BoundaryReducer* prefill_shards() override {
+    return stream_ && !async_id_ ? &bulk_ : nullptr;
+  }
+
   bool stream_ordered() const override { return stream_ != nullptr; }
   void bind_stream(void* stream) override { stream_ = static_cast<cudaStream_t>(stream); }
 
@@ -411,6 +423,7 @@ class BusStreamReducer final : public BoundaryReducer {
   size_t max_elems_ = 0;
   cudaStream_t stream_ = nullptr;
   uint16_t* probe_buf_ = nullptr;
+  BusBoundaryReducer bulk_{bus_, timeout_ms_};
 };
 
 // ---------------------------------------------------------------------------
@@ -502,9 +515,11 @@ struct GraphRecordReducer final : BoundaryReducer {
   bool can_partition_tokens(int extra_graph_nodes) const override {
     return bus_.supports_token_partition(extra_graph_nodes);
   }
+  bool can_gather_quarters() const override { return bus_.supports_quarter_gather(); }
 
   bool token_partition(uint16_t* buffer, int rows, int width, bool gather) override {
-    if (!bus_.supports_token_partition() || rows <= 0 || width <= 0 || width % 8 ||
+    const bool compact = gather && rows == 4 && can_gather_quarters();
+    if ((!compact && !bus_.supports_token_partition()) || rows <= 0 || width <= 0 || width % 8 ||
         static_cast<size_t>(rows) * width > max_elems_) return false;
     std::string error;
     if (!bus_.allreduce_record(stream_, buffer, buffer, static_cast<size_t>(rows) * width, &error, false,
@@ -1253,9 +1268,8 @@ inline sample::SpecPrefixDecision bus_spec_accept(
 // ---------------------------------------------------------------------------
 class DevicePicker {
  public:
-  // The verify's pick and one per draft position (kSpecRows - 1 chained
-  // drafts at most, 2026-09-06; 6 since the DSpark block, 2026-09-13).
-  static constexpr int kSlots = 6;
+  // The verify pick and one pick per draft position.
+  static constexpr int kSlots = kSpecRows;
 
   // `sampling_candidates` > 0 arms the SAMPLING pick (kernels/
   // glm_sample_pick.hpp): a wider table (k candidates + the slice lse per
@@ -1389,6 +1403,7 @@ class DevicePicker {
     // (sample::block_verify, the whole block decided jointly), 0 = the
     // token-by-token test. Baked into the captured verdict node.
     int block_verify = 0;
+    bool report_margin = false;  // preserve one greedy draft gap per request
   };
   bool sampling() const { return candidates_ > 0; }
   int sampling_candidates() const { return candidates_; }
@@ -1414,7 +1429,7 @@ class DevicePicker {
     device_pick_local_batched(
         in.logits, in.rows, in.vocab_count, in.vocab_begin, rank_, world_,
         carry_, table_, locals_ + in.slot * kPickMaxRows, stream,
-        in.row_select, in.requests, source_stride(in));
+        in.row_select, in.requests, source_stride(in), in.report_margin);
     if (!bus_.allreduce_record(stream, table_, table_,
                                device_pick_table_elems(in.rows, world_), &err))
       throw std::runtime_error("device pick: allreduce_record rejected: " +
@@ -1439,7 +1454,7 @@ class DevicePicker {
       device_pick_local_batched(
           in.logits, in.rows, in.vocab_count, in.vocab_begin, rank_, world_,
           carry_, table_, locals_ + in.slot * kPickMaxRows, stream,
-          in.row_select, in.requests, source_stride(in));
+          in.row_select, in.requests, source_stride(in), in.report_margin);
     }
     DGPP_CUDA_OK(cudaStreamSynchronize(stream));
     std::string err;

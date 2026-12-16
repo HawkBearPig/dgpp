@@ -960,6 +960,61 @@ const uint8_t* Dsv41EngramTableMmap::scale_row(int64_t row) const {
   return base_ + scale_begin_ + local_row(row) * (head_dim_ / 32);
 }
 
+void Dsv41EngramTableMmap::prefetch(const int32_t* ids, int64_t ids_stride, const int32_t* sel,
+                                    int rows_local, int n) const {
+  // madvise rounds the end up to a page boundary. A row that fits on
+  // one page should not pull in the following page on every random read.
+  static const size_t page_bytes = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+  // A long prefill repeatedly hits the same pages, especially for the
+  // scales. Issue one hint per contiguous run and overlap submission to
+  // storage. Resolve every logical id here, before starting any threads.
+  const int64_t count = static_cast<int64_t>(n) * rows_local;
+  if (count >= 512 && size_t(head_dim_) <= page_bytes) {
+    std::vector<size_t> pages;
+    pages.reserve(size_t(count) * 2);
+    const auto add = [&](size_t off, size_t bytes) {
+      const size_t first = off / page_bytes, last = (off + bytes - 1) / page_bytes;
+      pages.push_back(first);
+      if (first != last) pages.push_back(last);
+    };
+    for (int t = 0; t < n; ++t) {
+      for (int j = 0; j < rows_local; ++j) {
+        const size_t row = local_row(ids[t * ids_stride + sel[j]]);
+        add(payload_begin_ + row * head_dim_, head_dim_);
+        add(scale_begin_ + row * (head_dim_ / 32), head_dim_ / 32);
+      }
+    }
+    std::sort(pages.begin(), pages.end());
+    pages.erase(std::unique(pages.begin(), pages.end()), pages.end());
+    const auto batch = [&](size_t first, size_t end) {
+      while (first < end) {
+        size_t last = first + 1;
+        while (last < end && last - first < 128 && pages[last] == pages[last - 1] + 1) ++last;
+        const size_t off = pages[first] * page_bytes;
+        madvise(base_ + off, std::min(len_ - off, (last - first) * page_bytes), MADV_WILLNEED);
+        first = last;
+      }
+    };
+    const size_t chunk = std::max<size_t>(256, (pages.size() + 7) / 8);
+    std::vector<std::jthread> requests;
+    for (size_t i = chunk; i < pages.size(); i += chunk)
+      requests.emplace_back(batch, i, std::min(pages.size(), i + chunk));
+    batch(0, std::min(pages.size(), chunk));
+    return;
+  }
+  const auto advise = [](const uint8_t* p, size_t bytes) {
+    const uintptr_t offset = reinterpret_cast<uintptr_t>(p) % page_bytes;
+    madvise(const_cast<uint8_t*>(p) - offset, offset + bytes, MADV_WILLNEED);
+  };
+  for (int t = 0; t < n; ++t) {
+    for (int j = 0; j < rows_local; ++j) {
+      const int32_t id = ids[t * ids_stride + sel[j]];
+      advise(payload_row(id), head_dim_);
+      advise(scale_row(id), head_dim_ / 32);
+    }
+  }
+}
+
 void Dsv41EngramTableMmap::gather(const int32_t* ids, int64_t ids_stride, const int32_t* sel,
                                   int rows_local, int n, uint8_t* dst) const {
   if (n <= 0 || rows_local <= 0) return;
@@ -978,14 +1033,7 @@ void Dsv41EngramTableMmap::gather(const int32_t* ids, int64_t ids_stride, const 
   // Every row's pages asked for up front (the faults in flight together),
   // then the copies: a decode step's few dozen rows in one thread, a
   // prefill chunk's thousands across a few.
-  for (int64_t pair = 0; pair < total; ++pair) {
-    const int64_t t = pair / rows_local, j = pair - t * rows_local;
-    const int32_t id = ids[t * ids_stride + sel[j]];
-    for (const uint8_t* p : {payload_row(id), scale_row(id)}) {
-      const uintptr_t page = reinterpret_cast<uintptr_t>(p) & ~uintptr_t{4095};
-      madvise(reinterpret_cast<void*>(page), 4096 + static_cast<size_t>(head_dim_), MADV_WILLNEED);
-    }
-  }
+  prefetch(ids, ids_stride, sel, rows_local, n);
   constexpr int64_t kPerThread = 256;
   if (total <= kPerThread) {
     copy_range(0, total);

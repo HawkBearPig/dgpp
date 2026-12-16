@@ -8,6 +8,7 @@
 // Sinkhorn pipeline vs the oracle's double (relative ~1e-6, so bf16 rounding
 // may flip by one ulp near boundaries), and accumulated bf16 rounding in the
 // update chain. See DESIGN §7.3 for the semantics.
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -522,6 +523,96 @@ DGPP_TEST(mhc_decode_rows_tiled_form_is_bitwise_the_fused_form) {
     }
     dgpp::mhc_set_tiled_form(true);
     std::printf("[ OK ] mhc decode tiled form: %d rows at hidden %d bitwise the fused per-coefficient form\n", T, D);
+    if (D == 5120 && T == 36) {
+      const int width = n * D, coeffs = cfg.coeff_rows();
+      const auto project = [&](int r, int count) {
+        dgpp::MhcSinglePass sp{d_pre_in + r * n, d_pre_out + r * n, d_post_f32 + r * n};
+        sp.one_round_norm = true;
+        sp.decode_partials = reinterpret_cast<float*>(c.d_collapsed + r * D);
+        const bool deferred = dgpp::launch_mhc_compute_normed(
+            c.d_streams + r * width, c.dev_w, cfg, nullptr, c.d_post + r * n, c.d_comb + r * n * n,
+            c.d_logits + r * coeffs, d_ln, d_normed + r * D, 1e-5f, count, nullptr,
+            d_counters + r, true, &sp, true);
+        require(deferred, "split decode must defer comb");
+      };
+      project(0, T);
+      DGPP_CUDA_OK(cudaDeviceSynchronize());
+      require(std::equal(normed_a.begin(), normed_a.end(), d_normed), "split changed normalized collapse");
+      const std::vector<float> split(c.d_logits, c.d_logits + T * coeffs);
+      double old_ss = 0, old_peak = 0, new_ss = 0, new_peak = 0;
+      for (int r = 0; r < T; ++r) {
+        double sq = 0;
+        for (int j = 0; j < width; ++j) {
+          const double x = bf16_bits_to_float(c.streams[r * width + j]);
+          sq += x * x;
+        }
+        const double inv = 1. / std::sqrt(sq / width + cfg.norm_eps);
+        for (int i = 0; i < coeffs; ++i) {
+          double dot = 0;
+          for (int j = 0; j < width; ++j)
+            dot += double(bf16_bits_to_float(c.streams[r * width + j])) * bf16_bits_to_float(c.host_w.fn[i * width + j]);
+          const double a = std::abs(logits_a[r * coeffs + i] - dot * inv);
+          const double b = std::abs(split[r * coeffs + i] - dot * inv);
+          old_ss += a * a;
+          new_ss += b * b;
+          old_peak = std::max(old_peak, a);
+          new_peak = std::max(new_peak, b);
+        }
+      }
+      require(new_ss <= old_ss && new_peak <= old_peak, "split decode error increased against FP64");
+      std::memset(c.d_logits, 0, split.size() * sizeof(float));
+      project(0, 1);
+      project(1, 7);
+      project(8, T - 8);
+      DGPP_CUDA_OK(cudaDeviceSynchronize());
+      require(std::equal(split.begin(), split.end(), c.d_logits), "split projection depends on adjacent rows");
+
+      // Match the decode walk's buffer reuse. In particular the finish
+      // overwrites the previous post, and the side launch replaces comb.
+      float* mix = nullptr;
+      DGPP_CUDA_OK(cudaMallocManaged(&mix, T * n * n * sizeof(float)));
+      for (int count : {1, 2, 3, 4, 5, 7, 8, 9, 12, 15, 16, 17}) {
+        const auto run = [&](bool fuse) {
+          for (int i = 0; i < count * n; ++i) d_post_f32[i] = 0.7f + 0.013f * (i % 17);
+          for (int i = 0; i < count * n * n; ++i) mix[i] = 0.125f + 0.023f * (i % 11);
+          std::memset(c.d_streams_out, fuse ? 0x55 : 0, count * width * 2);
+          std::memset(c.d_collapsed, fuse ? 0x55 : 0, count * D * 2);
+          const dgpp::MhcDecodeUpdate update{d_post_f32, mix, c.d_sub, c.d_streams_out};
+          if (!fuse)
+            dgpp::launch_mhc_stream_update_f32(d_post_f32, mix, c.d_sub, c.d_streams, c.d_streams_out, cfg,
+                                               count, nullptr);
+          dgpp::MhcSinglePass sp{d_pre_in, d_pre_out, d_post_f32};
+          sp.one_round_norm = true;
+          sp.decode_partials = reinterpret_cast<float*>(c.d_collapsed);
+          sp.decode_update = fuse ? &update : nullptr;
+          require(dgpp::launch_mhc_compute_normed(
+                      fuse ? c.d_streams : c.d_streams_out, c.dev_w, cfg, nullptr, c.d_post, c.d_comb, c.d_logits,
+                      d_ln, d_normed, 1e-5f, count, nullptr, d_counters, true, &sp, true), "update must defer comb");
+          dgpp::launch_mhc_comb(c.d_logits, c.dev_w, cfg, c.d_comb, count, nullptr, mix);
+          DGPP_CUDA_OK(cudaDeviceSynchronize());
+          std::vector<uint16_t> bits;
+          const auto append = [&](const auto* p, size_t size) {
+            const auto offset = bits.size();
+            bits.resize(offset + size * sizeof(*p) / 2);
+            std::memcpy(bits.data() + offset, p, size * sizeof(*p));
+          };
+          append(c.d_streams_out, count * width);
+          for (int i = 0; i < count * 80; ++i)
+            append(sp.decode_partials + i * 32, coeffs + 1);  // skip padding
+          append(d_normed, count * D);
+          append(c.d_logits, count * coeffs);
+          append(d_pre_out, count * n);
+          append(d_post_f32, count * n);
+          append(mix, count * n * n);
+          append(c.d_post, count * n);
+          append(c.d_comb, count * n * n);
+          return bits;
+        };
+        const auto separate = run(false);
+        require(run(true) == separate, "fusing the decode update changed a stream or site output");
+      }
+      cudaFree(mix);
+    }
     cudaFree(d_ln); cudaFree(d_normed); cudaFree(d_counters); cudaFree(d_pre_in); cudaFree(d_pre_out); cudaFree(d_post_f32);
     c.free_all();
   };
@@ -707,6 +798,107 @@ DGPP_TEST(mhc_collapse_normed_is_bitwise_the_finish_with_the_same_pre) {
     cudaFree(pre); cudaFree(ln); cudaFree(normed_a); cudaFree(normed_b); cudaFree(collapsed_b);
     c.free_all();
   }
+}
+
+DGPP_TEST(mhc_flash_prefill_update_projects_the_rounded_streams) {
+  GlmMhcConfig cfg = real_config();
+  cfg.hidden = 5120;
+  constexpr int rows = 35, n = 4, coeffs = 24;
+  const int width = cfg.hidden, k = n * width;
+  Case c = make_case(cfg, rows, 0x41214);
+  c.alloc();
+  float *pre = nullptr, *next = nullptr, *post = nullptr, *comb = nullptr;
+  DGPP_CUDA_OK(cudaMallocManaged(&pre, rows * n * sizeof(float)));
+  DGPP_CUDA_OK(cudaMallocManaged(&next, rows * n * sizeof(float)));
+  DGPP_CUDA_OK(cudaMallocManaged(&post, rows * n * sizeof(float)));
+  DGPP_CUDA_OK(cudaMallocManaged(&comb, rows * n * n * sizeof(float)));
+  Rng rng(287);
+  std::vector<float> init_post(rows * n), init_comb(rows * n * n);
+  for (int i = 0; i < rows * n; ++i) {
+    pre[i] = static_cast<float>(0.5 + 0.5 * rng.unit());
+    init_post[i] = static_cast<float>(1. + rng.unit());
+  }
+  for (float& x : init_comb) x = static_cast<float>(0.25 + 0.25 * rng.unit());
+  auto reset = [&] {
+    std::memcpy(post, init_post.data(), init_post.size() * sizeof(float));
+    std::memcpy(comb, init_comb.data(), init_comb.size() * sizeof(float));
+    std::memset(c.d_streams_out, 0, rows * k * sizeof(uint16_t));
+    std::memset(c.d_collapsed, 0, rows * width * sizeof(uint16_t));
+  };
+  reset();
+  dgpp::launch_mhc_stream_update_f32(post, comb, c.d_sub, c.d_streams, c.d_streams_out, cfg, rows, nullptr);
+  dgpp::MhcSinglePass sp{pre, next, post, comb};
+  dgpp::launch_mhc_compute_normed(c.d_streams_out, c.dev_w, cfg, c.d_collapsed, c.d_post, c.d_comb,
+                                  c.d_logits, nullptr, nullptr, cfg.norm_eps, rows, nullptr, nullptr, false, &sp);
+  DGPP_CUDA_OK(cudaDeviceSynchronize());
+  const auto streams = read_back(c.d_streams_out, rows * k);
+  const auto collapsed = read_back(c.d_collapsed, rows * width);
+  const std::vector<float> original(c.d_logits, c.d_logits + rows * coeffs);
+  auto launch = [&](int r, int count) {
+    dgpp::MhcSinglePass part{pre + r * n, next + r * n, post + r * n, comb + r * n * n};
+    require(dgpp::launch_mhc_prefill_update_site(
+                c.d_streams + r * k, c.d_sub + r * width, c.d_streams_out + r * k, c.dev_w, cfg,
+                c.d_collapsed + r * width, c.d_post + r * n, c.d_comb + r * n * n, c.d_logits + r * coeffs,
+                part, count, nullptr), "Flash prefill form unavailable");
+  };
+  reset();
+  launch(0, rows);
+  DGPP_CUDA_OK(cudaDeviceSynchronize());
+  require(read_back(c.d_streams_out, rows * k) == streams, "updated streams differ");
+  require(read_back(c.d_collapsed, rows * width) == collapsed, "collapse differs");
+  const std::vector<float> logits(c.d_logits, c.d_logits + rows * coeffs);
+  double old_sq = 0, new_sq = 0, old_max = 0, new_max = 0;
+  for (int t = 0; t < rows; ++t) {
+    double ss = 0;
+    for (int j = 0; j < k; ++j) {
+      const double f = bf16_bits_to_float(streams[t * k + j]);
+      ss += f * f;
+    }
+    const double inv = 1. / std::sqrt(ss / k + cfg.norm_eps);
+    for (int i = 0; i < coeffs; ++i) {
+      double dot = 0;
+      for (int j = 0; j < k; ++j)
+        dot += double(bf16_bits_to_float(streams[t * k + j])) * bf16_bits_to_float(c.host_w.fn[i * k + j]);
+      const double a = std::abs(original[t * coeffs + i] - dot * inv);
+      const double b = std::abs(logits[t * coeffs + i] - dot * inv);
+      old_sq += a * a;
+      new_sq += b * b;
+      old_max = std::max(old_max, a);
+      new_max = std::max(new_max, b);
+    }
+  }
+  require(new_sq <= old_sq && new_max <= old_max, "projection error increased against FP64");
+  GlmMhcRefResult ref;
+  dgpp::glm_mhc_ref_compute(streams.data(), c.host_w, cfg, rows, ref);
+  for (int i = 0; i < rows * n; ++i) {
+    require(std::abs(next[i] - ref.pre[i]) < 1e-5, "prefill pre");
+    require(std::abs(post[i] - ref.post[i]) < 1e-5, "prefill post");
+    require(c.d_post[i] == float_to_bf16_bits(post[i]), "post export");
+  }
+  for (int i = 0; i < rows * n * n; ++i) {
+    require(std::abs(comb[i] - ref.comb[i]) < 1e-5, "prefill comb");
+    require(c.d_comb[i] == float_to_bf16_bits(comb[i]), "comb export");
+  }
+  // A single row, partial tiles and a second block starting off a tile boundary.
+  reset();
+  std::memset(c.d_logits, 0, rows * coeffs * sizeof(float));
+  launch(0, 1);
+  launch(1, 17);
+  launch(18, rows - 18);
+  DGPP_CUDA_OK(cudaDeviceSynchronize());
+  require(std::equal(logits.begin(), logits.end(), c.d_logits), "projection depends on adjacent rows");
+  require(read_back(c.d_streams_out, rows * k) == streams, "split update differs");
+  require(read_back(c.d_collapsed, rows * width) == collapsed, "split collapse differs");
+  std::memset(c.d_collapsed, 0, rows * width * sizeof(uint16_t));
+  std::memset(c.d_logits, 0, rows * coeffs * sizeof(float));
+  require(dgpp::launch_mhc_prefill_update_site(c.d_streams_out, nullptr, nullptr, c.dev_w, cfg, c.d_collapsed,
+                                               c.d_post, c.d_comb, c.d_logits, sp, rows, nullptr),
+          "site after a separate update unavailable");
+  DGPP_CUDA_OK(cudaDeviceSynchronize());
+  require(std::equal(logits.begin(), logits.end(), c.d_logits), "projection depends on update fusion");
+  require(read_back(c.d_collapsed, rows * width) == collapsed, "standalone collapse differs");
+  cudaFree(pre); cudaFree(next); cudaFree(post); cudaFree(comb);
+  c.free_all();
 }
 
 DGPP_TEST(mhc_config_validation_pins_supported_geometry) {

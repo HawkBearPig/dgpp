@@ -83,6 +83,33 @@ inline int scheduled_verify_depth(const float* conf_logit, int block, float row_
   return k;
 }
 
+// Fit the conditional log-odds on teacher-forced passes. The learned
+// confidence and the gap between the top two draft logits both help.
+inline float dspark_greedy_logit(float confidence, float margin) {
+  return .75f * confidence + .55f * margin - .93f;
+}
+
+// For one greedy DSpark chain, maximize expected tokens per unit
+// time for this step. A one-row walk
+// costs about eight incremental rows (23.5 ms / 2.95 ms on four GB10s).
+// This keeps a previous request's acceptance rate out of the decision.
+inline int dspark_greedy_depth(const float* confidence, const float* margins, int available) {
+  constexpr double base_rows = 23.5 / 2.95;
+  double survival = 1., expected = 1., best = 1. / base_rows;
+  int count = 0;
+  for (int i = 0; i < available; ++i) {
+    const float logit = dspark_greedy_logit(confidence[i], margins[i]);
+    survival /= 1. + std::exp(-static_cast<double>(logit));
+    expected += survival;
+    const double rate = expected / (base_rows + i + 1);
+    if (rate > best) {
+      count = i + 1;
+      best = rate;
+    }
+  }
+  return count;
+}
+
 // The batched replay's one depth for `slots` live slots (conf[s]: slot s's
 // block of logits). Extending the batch by one draft position costs one
 // verify row PER SLOT (slots * row_ms) and yields the sum over the slots
@@ -180,6 +207,53 @@ inline int scheduled_verify_depth_batch(const float* const* conf_logit, int slot
   return k;
 }
 
+// Progress in emitted tokens, including the pending pick. The scheduler
+// supplies an upper bound when it admits the request. Keep the history
+// per physical slot so changing the batch layout cannot move it.
+struct VerifyProgress {
+  int remaining = 0;
+  double tokens = 0, rounds = 0;
+
+  void record(int count) {
+    remaining = std::max(0, remaining - count);
+    tokens = 0.94 * tokens + count;
+    rounds = 0.94 * rounds + 1.;
+  }
+
+  // Estimate the work left using two prior rounds at two tokens each.
+  // Weight the slower slots a little more to shorten the period when
+  // only the last few requests in a burst are still decoding.
+  double weight() const {
+    const double cost = 1. + (tokens + 4.) / (rounds + 2.);
+    return remaining / (cost * std::sqrt(cost));
+  }
+};
+
+// Only allocate optional rows by progress when every request is known.
+// Every request still gets its mandatory row. Clamp relative weights
+// before normalizing again so one very long limit cannot dominate.
+inline std::vector<double> verify_row_priorities(std::span<const VerifyProgress> progress,
+                                                 std::span<const int> requests, std::span<int> available) {
+  std::vector<double> weights;
+  weights.reserve(requests.size());
+  double sum = 0.;
+  for (int req : requests) {
+    const auto& p = progress[req];
+    if (p.remaining <= 0) return {};
+    weights.push_back(p.weight());
+    sum += weights.back();
+  }
+  double total = 0.;
+  for (size_t i = 0; i < requests.size(); ++i) {
+    weights[i] = std::clamp(weights[i] * requests.size() / sum, 0.25, 2.5);
+    total += weights[i];
+    // The pass also commits a token after its matching prefix.
+    available[i] = std::min(available[i], progress[requests[i]].remaining - 1);
+  }
+  for (double& w : weights) w *= requests.size() / total;
+  return weights;
+}
+
 // The batch's rows by request (a ragged batch: every request verifies its
 // own depth in the one pass). A candidate row (request s, draft i) is worth
 // its prefix survival S_i(s) and costs one row, so the Dinkelbach gain of a
@@ -192,10 +266,12 @@ inline int scheduled_verify_depth_batch(const float* const* conf_logit, int slot
 // nearest the threshold.
 // conf_logit[s]: request s's block of logits. avail[s]: the drafts request s
 // holds. accept_scale: as the scalar rule's (null: 1). Writes depths[s] and
-// returns their sum, one of `totals`.
+// returns their sum, one of `totals`. An optional priority weights
+// the value of each prefix once, leaving the probabilities unchanged.
 inline int scheduled_verify_rows_batch(const float* const* conf_logit, int slots, int block, const int* avail,
                                        float row_ms, float lambda_tok_per_ms, const double* accept_scale,
-                                       const int* totals, int total_count, int* depths) {
+                                       const int* totals, int total_count, int* depths,
+                                       const double* priority = nullptr, const float* const* margins = nullptr) {
   for (int s = 0; s < slots; ++s) depths[s] = 0;
   if (block <= 0 || slots <= 0 || total_count <= 0) return 0;
   const double threshold = static_cast<double>(lambda_tok_per_ms) * row_ms;
@@ -205,9 +281,11 @@ inline int scheduled_verify_rows_batch(const float* const* conf_logit, int slots
     width[static_cast<size_t>(s)] = std::min(block, std::max(0, avail[s]));
     double running = 1.0;
     for (int i = 0; i < width[static_cast<size_t>(s)]; ++i) {
+      const float logit = margins && margins[s] ? dspark_greedy_logit(conf_logit[s][i], margins[s][i])
+                                               : conf_logit[s][i];
       running *= (accept_scale != nullptr ? accept_scale[s] : 1.0) /
-                 (1.0 + std::exp(-static_cast<double>(conf_logit[s][i])));
-      survival[static_cast<size_t>(s) * block + i] = running;
+                 (1.0 + std::exp(-static_cast<double>(logit)));
+      survival[static_cast<size_t>(s) * block + i] = running * (priority ? priority[s] : 1.);
     }
   }
   // The rows in the order the batch would take them: the highest survival

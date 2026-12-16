@@ -201,6 +201,7 @@ add_library(dgpp_kernels STATIC
   src/kernels/moe_route_tables.cu
   src/kernels/moe.cu
   src/kernels/moe_mxfp4.cu
+  src/kernels/moe_mxfp4_tiled.cu
   src/kernels/moe_w4a4.cu
   src/kernels/moe_a8w4.cu
   src/kernels/gdn_chunk.cu
@@ -586,6 +587,7 @@ dgpp_set_common(dgpp_models_csa2)
 # layer over the mmap'ed tables (and, later, the model).
 add_library(dgpp_models_dsv41_layers STATIC
   src/models/dsv41/engram_layer.cpp
+  src/models/dsv41/prefill_heads.cpp
   src/models/dsv41/model.cpp)
 target_include_directories(dgpp_models_dsv41_layers PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(dgpp_models_dsv41_layers PUBLIC dgpp_models_dsv41_loader dgpp_models_csa2 dgpp_models_moe dgpp_models_glm dgpp_kernels CUDA::cudart)

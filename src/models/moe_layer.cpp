@@ -113,10 +113,9 @@ size_t MoeLayer::scratch_bytes(const MoeConfig& cfg, int max_tokens,
   pin += tk_max * 4;                 // h_slot_row_
   pin += segs_max * sizeof(MoeSegment);
   pin += static_cast<size_t>(kViewRing) * segs_max * 3 * sizeof(MoeExpertView);
-  dev += rows_total * H * 2;         // d_gather_
+  if (std::getenv("DGPP_MOE_CHAIN_DUMP")) dev += rows_total * H * 2;  // d_debug_gather_
   dev += rows_total * I * 2 * 3;     // d_gate_, d_up_, d_act_
   dev += rows_total * H * 4;         // d_down_
-  dev += M * H * 4;                  // d_acc_
   if (cfg.routed_int8_activations) {
     const size_t rows_h = std::max(rows_total, static_cast<size_t>(std::max(decode_slots, 0)));
     const size_t rows_a = std::max(rows_total, static_cast<size_t>(std::max(decode_slots, 0)) * (K + 1));
@@ -146,9 +145,8 @@ size_t MoeLayer::scratch_bytes(const MoeConfig& cfg, int max_tokens,
   return dev;
 }
 
-MoeLayer::MoeLayer(const MoeWeights& weights, const MoeConfig& cfg,
-                          int max_tokens, int decode_slots,
-                          int graph_table_slots)
+MoeLayer::MoeLayer(const MoeWeights& weights, const MoeConfig& cfg, int max_tokens,
+                   int decode_slots, int graph_table_slots, std::span<float> down_storage)
     : w_(weights), cfg_(cfg), max_tokens_(max_tokens),
       decode_slots_(decode_slots), graph_table_slots_(graph_table_slots) {
   MoeConfig::validate_config(cfg_);
@@ -193,6 +191,10 @@ MoeLayer::MoeLayer(const MoeWeights& weights, const MoeConfig& cfg,
   const int M = max_tokens_;
   const size_t H = static_cast<size_t>(cfg_.hidden);
   const size_t I = static_cast<size_t>(cfg_.inter);
+  const size_t rows_total = static_cast<size_t>(M) * (cfg_.top_k + 1);
+  if (!down_storage.empty() &&
+      (down_storage.size() < rows_total * H || reinterpret_cast<uintptr_t>(down_storage.data()) % 16))
+    throw std::invalid_argument("MoeLayer: invalid down projection storage");
   // Plain device memory, not managed: nothing on the host
   // ever dereferences these (the traces and the diagnostic path leave via
   // cudaMemcpyAsync), and on the GB10 managed pages are the slow
@@ -206,7 +208,6 @@ MoeLayer::MoeLayer(const MoeWeights& weights, const MoeConfig& cfg,
                                   static_cast<size_t>(M) * cfg_.n_experts * 4));
   // The grouped prefill path's rows: every routed (token, slot) plus the
   // tokens once more for the shared expert.
-  const size_t rows_total = static_cast<size_t>(M) * (cfg_.top_k + 1);
   const size_t tk_max = static_cast<size_t>(M) * cfg_.top_k;
   const size_t segs_max = static_cast<size_t>(cfg_.n_experts) + 1;
   DGPP_CUDA_OK(cudaMalloc(&d_rows_, rows_total * 4));
@@ -239,12 +240,17 @@ MoeLayer::MoeLayer(const MoeWeights& weights, const MoeConfig& cfg,
   for (int i = 0; i < kViewRing; ++i)
     DGPP_CUDA_OK(cudaEventCreateWithFlags(&view_ring_event_[i],
                                           cudaEventDisableTiming));
-  DGPP_CUDA_OK(cudaMalloc(&d_gather_, rows_total * H * 2));
+  if (std::getenv("DGPP_MOE_CHAIN_DUMP"))
+    DGPP_CUDA_OK(cudaMalloc(&d_debug_gather_, rows_total * H * 2));
   DGPP_CUDA_OK(cudaMalloc(&d_gate_, rows_total * I * 2));
   DGPP_CUDA_OK(cudaMalloc(&d_up_, rows_total * I * 2));
   DGPP_CUDA_OK(cudaMalloc(&d_act_, rows_total * I * 2));
-  DGPP_CUDA_OK(cudaMalloc(&d_down_, rows_total * H * sizeof(float)));
-  DGPP_CUDA_OK(cudaMalloc(&d_acc_, M * H * sizeof(float)));
+  if (down_storage.empty()) {
+    DGPP_CUDA_OK(cudaMalloc(&d_down_, rows_total * H * sizeof(float)));
+    owns_down_ = true;
+  } else {
+    d_down_ = down_storage.data();
+  }
   if (cfg_.routed_int8_activations) {
     if (H % 128 != 0 || I % 128 != 0)
       throw std::invalid_argument("MoeLayer: the int8 activation codes need hidden and inter multiples of 128");
@@ -349,7 +355,7 @@ MoeLayer::~MoeLayer() {
   cudaFree(d_scores_);
   cudaFree(d_rows_);
   cudaFree(d_row_w_);
-  cudaFree(d_gather_);
+  cudaFree(d_debug_gather_);
   cudaFree(d_gate_);
   cudaFree(d_up_);
   cudaFree(d_act_);
@@ -365,8 +371,7 @@ MoeLayer::~MoeLayer() {
   cudaFree(d_a8_tile_count_);
   cudaFree(d_act_row_w_);
   cudaFree(d_unit_w_);
-  cudaFree(d_down_);
-  cudaFree(d_acc_);
+  if (owns_down_) cudaFree(d_down_);
   cudaFree(d_slot_act_);
   cudaFree(d_xh_g_);
   cudaFree(d_xh_u_);
@@ -398,6 +403,37 @@ MoeLayer::~MoeLayer() {
   cudaFree(d_expert_views_);
   cudaFree(d_expert_views_graph_);
   cudaFreeHost(h_expert_views_graph_);
+}
+
+void MoeLayer::set_tiled_mxfp4(bool enable, cudaStream_t stream, std::span<uint8_t> scale_cache) {
+  if (enable == tiled_mxfp4_) return;
+  // Both readers must understand the new order, including one-row
+  // decode, the decoder prefix of a mixed walk and FP32 prefill outputs.
+  // d_hidden_rot_ is unused by MXFP4. Borrow it for the route plan.
+  // DSpark uses the decode path for every routed row, including rows
+  // that seed its draft history. Only the target runs native A8W4 prefill.
+  const bool draft = cfg_.top_k == kFlashDraftRoutes && cfg_.n_experts == kFlashDraftCount &&
+                     max_tokens_ == decode_slots_;
+  const bool target = cfg_.top_k == kFlashExpertRoutes && cfg_.n_experts == kFlashExpertCount &&
+                      act_qdq_ && act_native_mma_ && mma_takes_grid();
+  if (enable && (cfg_.hidden != 5120 || !(draft || target) ||
+                 !w_.experts_fp4 || w_.exl3() || fp4_group_of(w_) != kMxfp4Group ||
+                 routed_inter_of(w_, cfg_.n_experts) != 576 || !has_shared() || !shared_lane_takes(true, 2) ||
+                 decode_slots_ > kFlashExpertRows || !d_hidden_rot_ ||
+                 static_cast<size_t>(decode_slots_) * cfg_.hidden * sizeof(uint16_t) < kFlashExpertPlanBytes ||
+                 !d_expert_views_graph_ || !graph_table_slots_ ||
+                 !std::all_of(graph_table_ready_.begin(), graph_table_ready_.end(), [](bool x) { return x; })))
+    return;
+  const size_t stride = (cfg_.n_experts + 1) * 3;
+  const bool cache = enable && target && scale_cache.size() >= graph_table_slots_ * kFlashScaleBytesPerLayer;
+  for (int i = 0; i < graph_table_slots_; ++i) {
+    const auto* views = d_expert_views_graph_ + i * stride;
+    launch_mxfp4_retile(views, cfg_.n_experts, !enable, stream);
+    if (cache)
+      launch_mxfp4_pack_scales(views, cfg_.n_experts, scale_cache.data() + i * kFlashScaleBytesPerLayer, stream);
+  }
+  tiled_scales_ = cache ? scale_cache.data() : nullptr;
+  tiled_mxfp4_ = enable;
 }
 
 void MoeLayer::prepare_graph_table(int table_slot, cudaStream_t stream) {
@@ -440,7 +476,8 @@ void MoeLayer::prepare_graph_table(int table_slot, cudaStream_t stream) {
 // but the same hidden. Checked once per enqueue — the views can rebind.
 void MoeLayer::route(const uint16_t* hidden, int tokens, cudaStream_t stream, int* counters, int token_row) {
   launch_moe_router(hidden, w_.router_gate, w_.router_bias, d_ids_, d_weights_, d_scores_, d_biased_, cfg_,
-                    tokens, stream, counters);
+                    tokens, stream, counters, /*allow_tiled=*/true,
+                    /*native_prefill=*/!counters && act_qdq_ && act_native_mma_);
   if (hash_tid2eid_ != nullptr)
     launch_moe_hash_routes(hash_tokens_ + token_row, hash_tid2eid_, d_scores_, d_ids_, d_weights_, cfg_, hash_vocab_, tokens,
                            stream);
@@ -887,7 +924,8 @@ void MoeLayer::route_prefill_rows(const uint16_t* hidden, int r0, int rows, cuda
   if (r0 < 0 || r0 + rows > max_tokens_) throw std::invalid_argument("MoeLayer: router rows exceed max_tokens");
   const size_t E = static_cast<size_t>(cfg_.n_experts), K = static_cast<size_t>(cfg_.top_k), R = static_cast<size_t>(r0);
   launch_moe_router(hidden + R * cfg_.hidden, w_.router_gate, w_.router_bias, d_ids_ + R * K, d_weights_ + R * K,
-                    d_scores_ + R * E, d_biased_ + R * E, cfg_, rows, stream, nullptr);
+                    d_scores_ + R * E, d_biased_ + R * E, cfg_, rows, stream, nullptr,
+                    /*allow_tiled=*/true, /*native_prefill=*/act_qdq_ && act_native_mma_);
   if (hash_tid2eid_ != nullptr)
     launch_moe_hash_routes(hash_tokens_ + R, hash_tid2eid_, d_scores_ + R * E, d_ids_ + R * K, d_weights_ + R * K, cfg_,
                            hash_vocab_, rows, stream);
@@ -947,10 +985,39 @@ void MoeLayer::accumulate_prefill_rows(uint16_t* out, int tokens, int r0, int ro
                              shared_row0, rows, static_cast<int>(K), static_cast<int>(H), stream);
 }
 
+bool MoeLayer::can_pack_prefill() const {
+  // The layout decision depends only on the shared model geometry and
+  // activation recipe. A rank-local FP8 scale check on the shared expert
+  // may require a dequantized copy, but must never change the exchange.
+  return act_qdq_ && act_native_mma_ && cfg_.hidden == FlashMoeRow::hidden &&
+         cfg_.top_k == FlashMoeRow::routed && cfg_.n_experts == 384 && has_shared() &&
+         w_.nvfp4() && !w_.packq() && !w_.exl3() && fp4_group_of(w_) == kMxfp4Group &&
+         w_.fp4_of(0) && w_.fp4_of(1) && w_.fp4_of(2) && mma_takes_grid() &&
+         moe_grouped_a8w4_supported(routed_inter_of(w_, cfg_.n_experts));
+}
+
+void MoeLayer::pack_prefill_rows(const uint16_t* hidden, FlashMoeRow* packed, int first, int rows, cudaStream_t stream) {
+  if (!can_pack_prefill() || !packed || !hidden) throw std::invalid_argument("MoeLayer: invalid packed prefill");
+  route_prefill_rows(hidden, first, rows, stream);
+  const size_t offset = static_cast<size_t>(first) * FlashMoeRow::routed;
+  launch_pack_flash_moe_rows(hidden + static_cast<size_t>(first) * FlashMoeRow::hidden,
+                             d_ids_ + offset, d_weights_ + offset, packed + first, rows, stream);
+}
+
+void MoeLayer::enqueue_packed_prefill(const FlashMoeRow* packed, int tokens, cudaStream_t stream) {
+  step_timing::Scope tick(step_timing::kMoe);
+  if (!can_pack_prefill() || !packed || tokens <= 0 || tokens > max_tokens_)
+    throw std::invalid_argument("MoeLayer: invalid packed rows");
+  check_expert_geometry();
+  launch_unpack_flash_routes(packed, d_ids_, d_weights_, tokens, stream);
+  prefill_chain(nullptr, tokens, stream, 0, packed);
+}
+
 // The chain behind the router: the segmentation, the expert views, the
 // grouped kernels over every segment (the down rows left for the caller's
 // accumulation).
-void MoeLayer::prefill_chain(const uint16_t* hidden, int tokens, cudaStream_t stream, int route_row) {
+void MoeLayer::prefill_chain(const uint16_t* hidden, int tokens, cudaStream_t stream, int route_row,
+                              const FlashMoeRow* packed) {
   const int E = cfg_.n_experts, K = cfg_.top_k;
   const size_t tk = static_cast<size_t>(tokens) * K;
   // 2. Segmentation on the device: rows, slot map, segment table (every
@@ -978,7 +1045,7 @@ void MoeLayer::prefill_chain(const uint16_t* hidden, int tokens, cudaStream_t st
                        tile_cap ? std::max(tokens, 1)
                                 : routed_seg_max_rows(d_segs_, E, std::max(tokens, 1), stream),
                        d_segs_ + E, tokens, rows_total, stream, tile_cap ? d_tiles_ : nullptr,
-                       d_tile_count_, tile_cap, /*device_routes=*/true);
+                       d_tile_count_, tile_cap, /*device_routes=*/true, packed);
   chain_route_offset_ = 0;
 }
 
@@ -1202,7 +1269,8 @@ void MoeLayer::grouped_expert_chain(MoeExpertKernel kernel,
                                        int max_rows, const MoeSegment* shared_seg,
                                        int tokens, size_t rows_total,
                                        cudaStream_t stream, const MoeTile* tiles,
-                                       const int32_t* tile_count, int tile_cap, bool device_routes) {
+                                       const int32_t* tile_count, int tile_cap, bool device_routes,
+                                       const FlashMoeRow* packed) {
   const int H = static_cast<int>(cfg_.hidden);
   const bool fp4 = w_.nvfp4();
   const bool packq = w_.packq();
@@ -1231,11 +1299,15 @@ void MoeLayer::grouped_expert_chain(MoeExpertKernel kernel,
   const bool rotate = packq && w_.routed_hadamard32();
   const bool a8 = packq && w_.routed_activation_int8();
   const bool rotate_mma = rotate && !a8 && kernel == MoeExpertKernel::kMma;
+  // All gate and up reads of the gathered (or rotated) rows precede
+  // the down projections on this stream. Reuse their larger FP32
+  // destination. The diagnostic dump reads both stages at the end.
+  uint16_t* const gather = d_debug_gather_ ? d_debug_gather_ : reinterpret_cast<uint16_t*>(d_down_);
   const uint16_t* routed_hidden = hidden;
   if (rotate_mma) {
-    launch_hadamard32_rows(hidden, static_cast<size_t>(H), d_gather_, static_cast<size_t>(H), tokens, H,
+    launch_hadamard32_rows(hidden, static_cast<size_t>(H), gather, static_cast<size_t>(H), tokens, H,
                            stream);
-    routed_hidden = d_gather_;
+    routed_hidden = gather;
   }
   const int fp4_group = fp4_group_of(w_);
   // The recipe's routed multiplies on the block-scaled tensor cores
@@ -1246,6 +1318,7 @@ void MoeLayer::grouped_expert_chain(MoeExpertKernel kernel,
   const bool a8w4 = act_qdq_ && act_native_mma_ && fp4 && fp4_group == kMxfp4Group &&
                     kernel == MoeExpertKernel::kMma && w_.fp4_of(0) && w_.fp4_of(1) && w_.fp4_of(2) &&
                     moe_grouped_a8w4_supported(H) && moe_grouped_a8w4_supported(I_r);
+  if (tiled_mxfp4_ && !a8w4) throw std::logic_error("MoeLayer: tiled MXFP4 needs native prefill");
   // The block-scaled launches' grid: the routed segments' real tiles.
   int a8_tile_cap = 0;
   // The shared expert on the same instruction (E4M3 x E4M3, the release's
@@ -1253,7 +1326,8 @@ void MoeLayer::grouped_expert_chain(MoeExpertKernel kernel,
   const bool a8w8 = a8w4 && shared_seg != nullptr && I_r == I_s && shared_a8w8_ok(I_s);
   // The dequantized copy of the token rows then has no reader but the
   // chain dump below.
-  const bool a8_rows_copy = a8w4 && (!a8w8 || std::getenv("DGPP_MOE_CHAIN_DUMP") != nullptr);
+  const bool a8_rows_copy = a8w4 && (!a8w8 || d_debug_gather_ != nullptr);
+  if (packed && !a8w4) throw std::logic_error("MoeLayer: packed rows require native FP8 activations");
   const bool w4a4 = fp4 && !packq && !w_.weight_only_fp4 && fp4_group == kFp4Group &&
                     kernel == MoeExpertKernel::kMma && moe_w4a4_eligible(H, I_r, rows_total);
   // The routed experts' own block-scaled prefill chain (engine.prefill_fp8_experts;
@@ -1279,9 +1353,12 @@ void MoeLayer::grouped_expert_chain(MoeExpertKernel kernel,
       // weights, the BF16-activation kernel) the dequantized rows. One
       // pass writes both.
       ensure_a8w4(I_r);
-      launch_act_quant_fp8_block(hidden, static_cast<size_t>(H), d_a8_hidden_codes_, static_cast<size_t>(H),
-                                 d_a8_hidden_scales_, act_fp8_block_scale_stride(H), tokens, H, stream,
-                                 a8_rows_copy ? d_hidden_qdq_ : nullptr, static_cast<size_t>(H));
+      if (packed) {
+        if (a8_rows_copy) launch_expand_flash_moe_rows(packed, d_hidden_qdq_, tokens, stream);
+      } else {
+        launch_act_quant_fp8_block(hidden, H, d_a8_hidden_codes_, H, d_a8_hidden_scales_, act_fp8_block_scale_stride(H),
+                                   tokens, H, stream, a8_rows_copy ? d_hidden_qdq_ : nullptr, H);
+      }
       a8_tile_cap = moe_tile_list_capacity(n_segs, static_cast<int>(rows_total - static_cast<size_t>(tokens)),
                                            kMoeA8w4TileRows);
       if (a8_tile_cap > a8_tiles_cap_) throw std::logic_error("MoeLayer: the recipe's tile list outgrew its buffer");
@@ -1384,17 +1461,17 @@ void MoeLayer::grouped_expert_chain(MoeExpertKernel kernel,
   // reads the hidden rows through the row map directly (2026-09-05: the
   // gather was 1.26 ms per layer at 2048 tokens).
   if (!mma || exl3) {
-    launch_moe_gather_rows(hidden, d_rows_, d_gather_, static_cast<int>(rows_total),
+    launch_moe_gather_rows(hidden, d_rows_, gather, static_cast<int>(rows_total),
                            H, stream);
     if (a8 && rows_total > static_cast<size_t>(tokens))
       // The Mixed346 layer: the routed rows' int8 codes and scales beside
       // the plain gathered rows (an existing expert's and the shared
       // segment's input), kernels/hadamard32.cu.
-      launch_hadamard32_quant_int8_rows(d_gather_, static_cast<size_t>(H), d_hidden_q_, static_cast<size_t>(H),
+      launch_hadamard32_quant_int8_rows(gather, static_cast<size_t>(H), d_hidden_q_, static_cast<size_t>(H),
                                         d_hidden_qs_, static_cast<size_t>(H / 128),
                                         static_cast<int>(rows_total - tokens), H, 0, stream);
     else if (rotate && rows_total > static_cast<size_t>(tokens))
-      launch_hadamard32_rows(d_gather_, static_cast<size_t>(H), d_gather_, static_cast<size_t>(H),
+      launch_hadamard32_rows(gather, static_cast<size_t>(H), gather, static_cast<size_t>(H),
                              static_cast<int>(rows_total - tokens), H, stream);
   }
   // `routed` selects the routed experts' kernel family: the fp4 kernels
@@ -1411,12 +1488,16 @@ void MoeLayer::grouped_expert_chain(MoeExpertKernel kernel,
   // grouped GEMM per segment at the launch's width; the SwiGLU rows
   // likewise by the down suh before the down projection.
   if (exl3) {
-    launch_exl3_moe_rotate_segments(d_gather_, static_cast<size_t>(H), segs, n_segs, max_rows, d_views_prefill_, 0, H,
+    launch_exl3_moe_rotate_segments(gather, static_cast<size_t>(H), segs, n_segs, max_rows, d_views_prefill_, 0, H,
                                     d_xh_g_, d_xh_u_, static_cast<size_t>(H), stream);
     if (shared_seg)
-      launch_exl3_moe_rotate_segments(d_gather_, static_cast<size_t>(H), shared_seg, 1, tokens, d_views_prefill_, 0, H,
+      launch_exl3_moe_rotate_segments(gather, static_cast<size_t>(H), shared_seg, 1, tokens, d_views_prefill_, 0, H,
                                       d_xh_g_, d_xh_u_, static_cast<size_t>(H), stream);
   }
+  const uint8_t* codes = packed ? packed->codes : d_a8_hidden_codes_;
+  const uint8_t* scales = packed ? packed->scales : d_a8_hidden_scales_;
+  const size_t code_stride = packed ? sizeof(FlashMoeRow) : static_cast<size_t>(H);
+  const size_t scale_stride = packed ? sizeof(FlashMoeRow) : act_fp8_block_scale_stride(H);
   auto gemm_bf16 = [&](const MoeSegment* sg, int ns, int mr, int split, int which,
                        uint16_t* out, int n, bool routed_arg) {
     // The launch's format: a routed projection's own (the per-projection
@@ -1437,11 +1518,11 @@ void MoeLayer::grouped_expert_chain(MoeExpertKernel kernel,
                                         stream, d_rows_, routed_arg ? routed_sf : 0, packq_variant,
                                         routed_arg ? tiles : nullptr, tile_count, tile_cap);
     else if (a8 && routed_arg)
-      launch_moe_grouped_gemv_m346_bf16(d_gather_, H, d_hidden_q_, static_cast<size_t>(H), d_hidden_qs_,
+      launch_moe_grouped_gemv_m346_bf16(gather, H, d_hidden_q_, static_cast<size_t>(H), d_hidden_qs_,
                                         static_cast<size_t>(H / 128), sg, ns, mr, split, d_views_prefill_, which,
                                         out, I_max, n, H, stream);
     else if (packq)
-      launch_moe_grouped_gemv_packq_bf16(d_gather_, H, sg, ns, mr, split, d_views_prefill_,
+      launch_moe_grouped_gemv_packq_bf16(gather, H, sg, ns, mr, split, d_views_prefill_,
                                          which, out, I_max, n, H,
                                          routed_arg ? routed_bits : shared_bits, stream,
                                          routed_arg ? routed_sf : 0);
@@ -1449,17 +1530,14 @@ void MoeLayer::grouped_expert_chain(MoeExpertKernel kernel,
       launch_moe_grouped_w4a4_bf16(d_q_codes_, d_q_scales_, d_q_gs_, d_rows_, sg, ns, mr, d_views_prefill_, which, out,
                                    I_max, n, H, stream);
     else if (a8w4 && routed_arg)
-      launch_moe_grouped_a8w4_bf16(d_a8_hidden_codes_, static_cast<size_t>(H), d_a8_hidden_scales_,
-                                   act_fp8_block_scale_stride(H), d_rows_, sg, ns, mr, d_views_prefill_, which, out,
-                                   I_max, n, H, stream, d_a8_tiles_, d_a8_tile_count_, a8_tile_cap);
+      launch_moe_grouped_a8w4_bf16(codes, code_stride, scales, scale_stride, d_rows_, sg, ns, mr, d_views_prefill_,
+                                   which, out, I_max, n, H, stream, d_a8_tiles_, d_a8_tile_count_, a8_tile_cap, tiled_mxfp4_);
     else if (a8r8 && routed_arg)
-      launch_moe_grouped_a8w8_bf16(d_a8_hidden_codes_, static_cast<size_t>(H), d_a8_hidden_scales_,
-                                   act_fp8_block_scale_stride(H), d_rows_, sg, ns, mr, d_views_prefill_, which, out,
-                                   I_max, n, H, stream, d_a8_tiles_, d_a8_tile_count_, a8_tile_cap);
+      launch_moe_grouped_a8w8_bf16(codes, code_stride, scales, scale_stride, d_rows_, sg, ns, mr, d_views_prefill_,
+                                   which, out, I_max, n, H, stream, d_a8_tiles_, d_a8_tile_count_, a8_tile_cap);
     else if (a8w8 && !routed_arg)
-      launch_moe_grouped_a8w8_bf16(d_a8_hidden_codes_, static_cast<size_t>(H), d_a8_hidden_scales_,
-                                   act_fp8_block_scale_stride(H), d_rows_, sg, ns, mr, d_views_prefill_, which, out,
-                                   I_max, n, H, stream);
+      launch_moe_grouped_a8w8_bf16(codes, code_stride, scales, scale_stride, d_rows_, sg, ns, mr, d_views_prefill_,
+                                   which, out, I_max, n, H, stream);
     else if (mma && fp4_w)
       launch_moe_grouped_mma_fp4_bf16(hidden, H, sg, ns, mr, split, d_views_prefill_,
                                       which, out, I_max, n, H, stream, d_rows_, fp4_group);
@@ -1467,10 +1545,10 @@ void MoeLayer::grouped_expert_chain(MoeExpertKernel kernel,
       launch_moe_grouped_mma_bf16(hidden, H, sg, ns, mr, split, d_views_prefill_,
                                   which, out, I_max, n, H, stream, d_rows_);
     else if (fp4_w)
-      launch_moe_grouped_gemv_fp4_bf16(d_gather_, H, sg, ns, mr, split, d_views_prefill_,
+      launch_moe_grouped_gemv_fp4_bf16(gather, H, sg, ns, mr, split, d_views_prefill_,
                                        which, out, I_max, n, H, stream, fp4_group);
     else
-      launch_moe_grouped_gemv_bf16(d_gather_, H, sg, ns, mr, split, d_views_prefill_,
+      launch_moe_grouped_gemv_bf16(gather, H, sg, ns, mr, split, d_views_prefill_,
                                    which, out, I_max, n, H, stream);
   };
   auto gemm_f32 = [&](const MoeSegment* sg, int ns, int mr, int split, int k,
@@ -1518,11 +1596,11 @@ void MoeLayer::grouped_expert_chain(MoeExpertKernel kernel,
     else if (a8w4 && routed_arg && a8w4_bf16_down)
       launch_moe_grouped_a8w4_bf16(d_a8_act_codes_, a8_act_stride_, d_a8_act_scales_, act_fp8_block_scale_stride(k),
                                    nullptr, sg, ns, mr, d_views_prefill_, 2, reinterpret_cast<uint16_t*>(d_down_), H,
-                                   H, k, stream, d_a8_tiles_, d_a8_tile_count_, a8_tile_cap);
+                                   H, k, stream, d_a8_tiles_, d_a8_tile_count_, a8_tile_cap, tiled_mxfp4_);
     else if (a8w4 && routed_arg)
       launch_moe_grouped_a8w4_f32(d_a8_act_codes_, a8_act_stride_, d_a8_act_scales_, act_fp8_block_scale_stride(k),
                                   nullptr, sg, ns, mr, d_views_prefill_, 2, d_down_, H, H, k, stream, d_a8_tiles_,
-                                  d_a8_tile_count_, a8_tile_cap);
+                                  d_a8_tile_count_, a8_tile_cap, tiled_mxfp4_);
     else if (a8w8 && !routed_arg && a8w4_bf16_down)
       launch_moe_grouped_a8w8_bf16(d_a8_act_codes_, a8_act_stride_, d_a8_act_scales_, act_fp8_block_scale_stride(k),
                                    nullptr, sg, ns, mr, d_views_prefill_, 2, reinterpret_cast<uint16_t*>(d_down_), H,
@@ -1562,14 +1640,22 @@ void MoeLayer::grouped_expert_chain(MoeExpertKernel kernel,
   // default (2026-09-30, session P: level to +1 % on the fabric against
   // two launches — the activation re-gather is not what bounds the kernel).
   const bool paired = packq && mma && g_expert_gemm_pair && routed_bits == 4 && !a8;
-  if (paired)
+  const bool direct_act = tiled_mxfp4_ && a8w8 && !a8_rows_copy && H == 5120 && I_r == 576 && a8_act_stride_ == 576;
+  if (direct_act) {
+    const size_t tk = rows_total - static_cast<size_t>(tokens);
+    launch_scatter_row_weights(d_slot_row_ + chain_route_offset_, d_weights_ + chain_route_offset_,
+                               static_cast<int>(tk), d_act_row_w_, stream);
+    launch_flash_moe_swiglu(codes, code_stride, scales, scale_stride, d_rows_, segs, d_views_prefill_,
+                            d_a8_tiles_, d_a8_tile_count_, a8_tile_cap, d_a8_act_codes_, d_a8_act_scales_,
+                            d_act_row_w_, cfg_.swiglu_limit, stream);
+  } else if (paired)
     launch_moe_grouped_mma_packq_bf16(routed_hidden, H, segs, n_segs, max_rows, d_views_prefill_, 0, d_gate_,
                                       I_max, I_r, H, routed_bits, stream, d_rows_, routed_sf, packq_variant,
                                       tiles, tile_count, tile_cap, d_up_, 1);
   else
     gemm_bf16(segs, n_segs, max_rows, 0, 0, d_gate_, I_r, true);
   if (shared_seg) gemm_bf16(shared_seg, 1, tokens, shared_split, 0, d_gate_, I_s, false);
-  if (!paired) gemm_bf16(segs, n_segs, max_rows, 0, 1, d_up_, I_r, true);
+  if (!paired && !direct_act) gemm_bf16(segs, n_segs, max_rows, 0, 1, d_up_, I_r, true);
   if (shared_seg) gemm_bf16(shared_seg, 1, tokens, shared_split, 1, d_up_, I_s, false);
   // The down projection's activations to NVFP4 (routed rows; the shared
   // expert's rows, when present, sit past them and keep the bf16 path).
@@ -1586,6 +1672,15 @@ void MoeLayer::grouped_expert_chain(MoeExpertKernel kernel,
     launch_swiglu_quantize_rows_nvfp4(d_gate_, d_up_, I_max, static_cast<int>(rows_total), I_r, cfg_.swiglu_limit,
                                       d_q_codes_, d_q_scales_, d_q_gs_, stream,
                                       0.f, moe_w4a4_static() && w_.act_scales_dev ? w_.act_scales_dev + 1 : nullptr);
+  } else if (direct_act) {
+    // The routed rows already contain their codes. The shared FP8
+    // expert has separate projections and a unit route weight.
+    const size_t tk = rows_total - static_cast<size_t>(tokens);
+    const size_t stride = act_fp8_block_scale_stride(I_r);
+    launch_swiglu_weight_act_quant_fp8_block(d_gate_ + tk * I_max, d_up_ + tk * I_max, I_max,
+                                             d_a8_act_codes_ + tk * a8_act_stride_, a8_act_stride_,
+                                             d_a8_act_scales_ + tk * stride, stride, tokens, I_r,
+                                             cfg_.swiglu_limit, nullptr, stream);
   } else if (act_qdq_) {
     // Expert.forward: silu(gate) * up in fp32, times the route's weight,
     // one BF16 rounding, then the down projection's own act_quant. The
@@ -1641,11 +1736,11 @@ void MoeLayer::grouped_expert_chain(MoeExpertKernel kernel,
   }
   gemm_f32(segs, n_segs, max_rows, 0, I_r, true);
   if (shared_seg) gemm_f32(shared_seg, 1, tokens, shared_split, I_s, false);
-  if (std::getenv("DGPP_MOE_CHAIN_DUMP") != nullptr) {
+  if (d_debug_gather_) {
     // Hunt instrument: per-stage checksums of the chain's buffers.
     // Materialize stages bypassed by the optimized chain before reading them.
     if (mma)
-      launch_moe_gather_rows(hidden, d_rows_, d_gather_, static_cast<int>(rows_total), H, stream);
+      launch_moe_gather_rows(hidden, d_rows_, gather, static_cast<int>(rows_total), H, stream);
     if (fused_swiglu)
       launch_moe_swiglu_clamp(d_gate_, d_up_, d_act_, static_cast<int64_t>(rows_total) * I_max,
                               cfg_.swiglu_limit, stream);
@@ -1678,7 +1773,7 @@ void MoeLayer::grouped_expert_chain(MoeExpertKernel kernel,
     DGPP_LOG_INFO(
         "[chain {}] rows_total={} I_r={} I_s={} segs:{} | gather {:.6g} gate {:.6g} "
         "up {:.6g} act {:.6g} down {:.6g}",
-        mma ? "mma" : "gemv", rows_total, I_r, I_s, segtxt, sum_bf16(d_gather_, rows_total * H),
+        mma ? "mma" : "gemv", rows_total, I_r, I_s, segtxt, sum_bf16(gather, rows_total * H),
         sum_bf16(d_gate_, rows_total * I_max), sum_bf16(d_up_, rows_total * I_max),
         sum_bf16(d_act_, rows_total * I_max),
         down_bf16_ ? sum_bf16(reinterpret_cast<const uint16_t*>(d_down_), rows_total * H)
@@ -1731,7 +1826,7 @@ bool MoeLayer::shared_aside_takes(bool with_shared, int tokens) const {
 // (MoeConfig::shared_run_lane): two rows or more, an FP8 shared expert
 // on launch arguments, and shapes the fp8 core takes.
 bool MoeLayer::shared_lane_takes(bool with_shared, int tokens) const {
-  if (!cfg_.shared_run_lane || !with_shared || sh_lane_ == nullptr || tokens < 2) return false;
+  if (!cfg_.shared_run_lane || !with_shared || sh_lane_ == nullptr || (tokens < 2 && !tiled_mxfp4_)) return false;
   if (w_.shared_nvfp4() || w_.packq() || w_.exl3() || w_.shared[0].payload == nullptr) return false;
   const auto pow2 = [](int b) { return b > 0 && (b & (b - 1)) == 0; };
   for (int m = 0; m < 3; ++m) {
@@ -1830,16 +1925,23 @@ void MoeLayer::enqueue_decode_impl(const uint16_t* hidden, uint16_t* out_bf16,
       while ((1 << sft) < b) ++sft;
       return sft;
     };
-    const int run = moe_shared_run_rows(tokens, H);
     uint16_t* sh_act = d_slot_act_ + static_cast<size_t>(K) * I_row;
     const size_t act_step = static_cast<size_t>(K + 1) * I_row;
+    float* sh_out = d_slot_down_ + static_cast<size_t>(K) * H;
     DGPP_CUDA_OK(cudaStreamWaitEvent(sh_lane_, sh_lane_fork_));
-    launch_moe_shared_run_gate_up_swiglu(hidden, static_cast<size_t>(H), g.payload, g.scales, u.payload, u.scales, sh_act,
-                                         act_step, tokens, I_sh, H, cfg_.swiglu_limit, run, sh_lane_blocks_, sh_lane_,
-                                         log2_of(g.scale_block_rows), log2_of(g.scale_block_cols));
-    launch_moe_shared_run_down(sh_act, act_step, d.payload, d.scales, d_slot_down_ + static_cast<size_t>(K) * H,
-                               static_cast<size_t>(K + 1) * H, tokens, H, I_sh, run, sh_lane_blocks_, sh_lane_,
-                               log2_of(d.scale_block_rows), log2_of(d.scale_block_cols));
+    if (tiled_mxfp4_ && I_sh == 576 && I_row == 576 && H == 5120 &&
+        g.scale_block_rows == 32 && g.scale_block_cols == 32 && d.scale_block_rows == 32 && d.scale_block_cols == 32) {
+      launch_flash_shared(hidden, g.payload, g.scales, u.payload, u.scales, d.payload, d.scales,
+                          sh_act, sh_out, tokens, K, cfg_.swiglu_limit, sh_lane_);
+    } else {
+      const int run = moe_shared_run_rows(tokens, H);
+      launch_moe_shared_run_gate_up_swiglu(hidden, static_cast<size_t>(H), g.payload, g.scales, u.payload, u.scales, sh_act,
+                                           act_step, tokens, I_sh, H, cfg_.swiglu_limit, run, sh_lane_blocks_, sh_lane_,
+                                           log2_of(g.scale_block_rows), log2_of(g.scale_block_cols));
+      launch_moe_shared_run_down(sh_act, act_step, d.payload, d.scales, sh_out, static_cast<size_t>(K + 1) * H, tokens,
+                                 H, I_sh, run, sh_lane_blocks_, sh_lane_, log2_of(d.scale_block_rows),
+                                 log2_of(d.scale_block_cols));
+    }
     DGPP_CUDA_OK(cudaEventRecord(sh_lane_join_, sh_lane_));
   }
   // 2. Route traces ride ASYNC copies into the caller's pinned staging;
@@ -1914,16 +2016,22 @@ void MoeLayer::enqueue_decode_impl(const uint16_t* hidden, uint16_t* out_bf16,
   // launch_moe_slot_order); one token has nothing to share. EXL3 tiles
   // whole runs. Flash TP4 can share an MXFP4 load across two adjacent
   // slots of a run once there are enough rows to pay for the extra work.
-  const bool mx_pairs = tokens >= 4 && !slot_shared && H == 5120 && I_r == 576 &&
-                        K == 6 && E == 384 && fp4 && fp4_group_of(w_) == kMxfp4Group;
+  // The three-expert draft has fewer opportunities for reuse at
+  // small widths. Below 20 rows its slot kernel is typically faster.
+  const bool pair_target = K == 6 && E == 384 && tokens >= 2;
+  const bool pair_draft = K == 3 && E == 128 && tokens >= 20;
+  const bool mx_pairs = (pair_target || pair_draft) && !slot_shared && H == 5120 && I_r == 576 &&
+                        fp4 && fp4_group_of(w_) == kMxfp4Group;
   const int32_t* order = nullptr;
   const int32_t* runs = nullptr;
   // ... and the shared expert's slots run beside the first routed ones
   // (one token included: its shared slot would be the launch's tail too),
   // except in the EXL3 chain, whose run form wants them adjacent.
   const bool shared_early = cfg_.shared_slots_early && slot_shared && !exl3;
-  if (mx_pairs) {
-    launch_mxfp4_pair_order(d_ids_, d_slot_order_, d_slot_runs_, tokens, E, positions, stream);
+  if (tiled_mxfp4_) {
+    if (slot_shared) throw std::logic_error("MoeLayer: tiled MXFP4 needs a separate shared expert");
+  } else if (mx_pairs) {
+    launch_mxfp4_pair_order(d_ids_, d_slot_order_, d_slot_runs_, tokens, K, E, positions, stream);
   } else if (tokens > 1 || shared_early || positions) {
     launch_moe_slot_order(d_ids_, d_slot_order_, slots, K, E, stream, shared_early,
                           exl3 ? d_slot_runs_ : nullptr, positions);
@@ -1942,9 +2050,13 @@ void MoeLayer::enqueue_decode_impl(const uint16_t* hidden, uint16_t* out_bf16,
   // find n == 0 and return).
   const int K_s = slot_shared ? H : 0;
   const int N_s = slot_shared ? H : 0;
-  if (mx_pairs) {
+  if (tiled_mxfp4_) {
+    const auto* packed = tiled_scales_ && table_slot >= 0 ? tiled_scales_ + table_slot * kFlashScaleBytesPerLayer : nullptr;
+    launch_mxfp4_tiled(hidden, d_ids_, positions, table, d_slot_act_, d_slot_down_, d_hidden_rot_, tokens,
+                        K, cfg_.swiglu_limit, stream, packed);
+  } else if (mx_pairs) {
     launch_mxfp4_pairs(hidden, d_ids_, d_slot_runs_, table, d_slot_act_, d_slot_down_, d_tile_counter_,
-                       tokens, cfg_.swiglu_limit, stream);
+                       tokens, K, cfg_.swiglu_limit, stream);
   } else if (exl3) {
     // The EXL3 chain (kernels/exl3_gemv.hpp): the token rows rotated once
     // per slot by its expert's gate and up suh, gate + up + SwiGLU per

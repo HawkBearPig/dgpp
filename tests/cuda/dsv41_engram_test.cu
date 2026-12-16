@@ -277,6 +277,53 @@ DGPP_TEST(dsv41_engram_negative_request_padding_never_reads_context) {
   cudaFree(ctx); cudaFree(saved); cudaFree(ids);
 }
 
+DGPP_TEST(dsv41_engram_long_spans_preserve_every_rollback_point) {
+  const Geo g = make_geo(0xE8);
+  DevHash dh(g);
+  constexpr int width = dgpp::kDsv41EngramCtx;
+  constexpr int starts[] = {0, 513, 515, 819, 1104};
+  constexpr int rows = starts[4];
+  auto* tokens = managed<int64_t>(rows);
+  auto* requests = managed<int32_t>(rows);
+  auto* positions = managed<int64_t>(rows);
+  auto* spans = managed<int32_t>(8);
+  auto* ctx = managed<int32_t>(3 * width);
+  auto* saved = managed<int32_t>(rows * width);
+  for (int q = 0; q < 4; ++q) {
+    spans[2 * q] = starts[q];
+    spans[2 * q + 1] = starts[q + 1] - starts[q];
+    for (int t = starts[q]; t < starts[q + 1]; ++t) {
+      requests[t] = q == 3 ? -1 : q;
+      positions[t] = q == 2 && t % 11 == 0 ? -1 : t - starts[q];
+      tokens[t] = q == 3 || positions[t] < 0 ? -1 : t % 64;
+    }
+  }
+  for (int keep = 1; keep <= width; ++keep) {
+    for (int i = 0; i < 3 * width; ++i) ctx[i] = 100 + i;
+    dgpp::dsv41_engram_context_rows(tokens, rows, requests, positions, spans, 4, dh.token_map,
+                                   keep + 1, ctx, saved, nullptr);
+    DGPP_CUDA_OK(cudaDeviceSynchronize());
+    for (int q = 0; q < 4; ++q) {
+      int32_t history[width]{};
+      if (q < 3)
+        for (int i = 0; i < width; ++i) history[i] = 100 + q * width + i;
+      for (int t = starts[q]; t < starts[q + 1]; ++t) {
+        if (q < 3 && positions[t] >= 0) {
+          for (int i = keep - 1; i > 0; --i) history[i] = history[i - 1];
+          history[0] = g.token_map[tokens[t]];
+        }
+        for (int i = 0; i < width; ++i)
+          require(saved[t * width + i] == history[i], "long prefill context snapshot");
+      }
+      if (q < 3)
+        for (int i = 0; i < width; ++i)
+          require(ctx[q * width + i] == history[i], "long prefill final context");
+    }
+  }
+  cudaFree(tokens); cudaFree(requests); cudaFree(positions); cudaFree(spans);
+  cudaFree(ctx); cudaFree(saved);
+}
+
 DGPP_TEST(dsv41_engram_staged_gather_is_exact) {
   // Random e4m3 rows with random e8m0 block scales (2^-20 .. 2^8 and the
   // extremes 2^-100 / 2^0 — the products stay fp32 normals; a real table's

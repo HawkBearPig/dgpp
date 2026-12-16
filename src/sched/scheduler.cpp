@@ -617,6 +617,7 @@ int Scheduler::admit_prepare(int arrival) {
   // The spec lands on the slot before its first pick (the prefill's); the
   // grammar with it, so the prefill pick is the first constrained position.
   engine_->configure_sampling(slot, r.spec.sampling, r.spec.seed);
+  engine_->configure_output_budget(slot, r.spec.max_steps - r.steps_done);
   engine_->configure_logprobs(slot, r.spec.logprobs);
   engine_->configure_constraint(slot, r.spec.grammar);
   engine_->configure_logit_bias(slot, r.spec.logit_bias);

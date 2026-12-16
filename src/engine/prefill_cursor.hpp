@@ -7,6 +7,17 @@
 
 namespace dgpp {
 
+// The cache and the session must name the same regular cuts. A model
+// can opt into longer spans when the server has allocated a larger
+// forward workspace, while retaining its normal construction default.
+template <class Model>
+constexpr int prefill_chunk_for(const Model& model) {
+  if constexpr (requires { Model::prefill_chunk_tokens(model.max_tokens()); })
+    return Model::prefill_chunk_tokens(model.max_tokens());
+  else
+    return Model::prefill_chunk_tokens();
+}
+
 // A continuation borrows its prompt and snapshot chain. The owning engine
 // task keeps them alive; a session generation prevents reuse after close.
 template <class Output, class Snapshot>

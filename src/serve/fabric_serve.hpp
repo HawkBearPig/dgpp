@@ -178,6 +178,7 @@ struct WorldSettings {
   std::string dory_kv_cache = "per_loop";    // engine.dory_kv_cache: per_loop | last_loop
   std::string prefill_dense = "auto";        // family default | tile | streaming
   bool prefill_fold_overlap = true;
+  bool prefill_replicate_attention = false;  // Keep all encoder head shards for TP4 prefill
   bool decode_pdl = true;                    // the decode graph's kernel edges programmatic          // the DeepSeek-V4.1 prefill's boundary folds under the other row block's compute
   std::string prefill_window = "flash";      // the DeepSeek-V4.1 prefill's window attention: flash | scalar
   std::string decode_window = "flash";       // the DeepSeek-V4.1 decode's window attention: flash | scalar

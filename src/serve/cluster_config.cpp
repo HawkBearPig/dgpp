@@ -334,6 +334,8 @@ ClusterConfig parse_cluster_config(const std::string& json, const std::string& w
             fail(what, "'" + ek + "' must be \"auto\", \"tile\" or \"streaming\"");
         } else if (p.key == "prefill_fold_overlap") {
           e.prefill_fold_overlap = boolean(x, ek, what);
+        } else if (p.key == "prefill_replicate_attention") {
+          e.prefill_replicate_attention = boolean(x, ek, what);
         } else if (p.key == "decode_pdl") {
           e.decode_pdl = boolean(x, ek, what);
         } else if (p.key == "prefill_window") {

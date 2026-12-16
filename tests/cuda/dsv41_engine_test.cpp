@@ -592,7 +592,8 @@ void rank_work_wide(int r, const Dsv41TextConfig& cfg, const std::string& dir,
   };
   uint16_t* scratch = nullptr;
   try {
-    const int depth = per_request ? 5 : 4;
+    const int depth = per_request ? cfg.dspark_block_size : 4;
+    const bool adaptive = depth == 7;
     const int decode_rows = slots * (1 + depth);
     // Six slots x two 128-token blocks each (the prompt and its decode,
     // plus the chain rows) need more pool than the three-slot worlds' 512.
@@ -621,9 +622,11 @@ void rank_work_wide(int r, const Dsv41TextConfig& cfg, const std::string& dir,
                                          /*batch_min_live=*/2, nullptr, nullptr, 0, nullptr, 0, /*mtp_depth=*/depth,
                                          /*compact_batches=*/per_request);
       out->families = eng.batch_families();
-      eng.configure_verify_schedule(true, 9.0f, dgpp::verify_reservation_lambda(20.0f, 9.0f), per_request ? 0 : 1);
+      if (adaptive) eng.set_proposal_drafts(false);
+      eng.configure_verify_schedule(true, 9.0f, dgpp::verify_reservation_lambda(20.0f, 9.0f),
+                                    per_request ? 0 : 1, 20.f, adaptive);
       if (per_request) {
-        eng.configure_schedule_per_request(true, /*reuse_graphs=*/true);
+        eng.configure_schedule_per_request(true, /*reuse_graphs=*/true, adaptive);
         eng.warm_captures(prompts.front());
         eng.set_verify_depth_hook([](int, int, const float*, int) { return 0; });
         require(solo(eng, 0, prompts.front(), kSteps) == out->eager.front(), "pending-token-only scalar decode");
@@ -637,10 +640,41 @@ void rank_work_wide(int r, const Dsv41TextConfig& cfg, const std::string& dir,
         return k;
       });
       out->wide.assign(static_cast<size_t>(slots), {});
-      std::vector<int> reqs;
-      for (int q = 0; q < slots; ++q) {
+      const auto admit = [&](int q) {
         out->wide[static_cast<size_t>(q)].push_back(eng.prefill(q, prompts[static_cast<size_t>(q)]));
         eng.reserve(q, static_cast<int64_t>(prompts[static_cast<size_t>(q)].size()) + kSteps + 2 + depth);
+      };
+      if (adaptive) {
+        admit(1);
+        // Shorten the chain at a nonzero slot, then request a full
+        // verification. Only the freshly written prefix is available.
+        int forced = 0;
+        eng.set_verify_depth_hook([&](int, int, const float*, int) { return forced; });
+        const auto append = [&] {
+          const auto t = eng.step(1);
+          out->wide[1].insert(out->wide[1].end(), t.begin(), t.end());
+        };
+        append();
+        forced = depth;
+        for (int width : {2, 4, 6, 7}) {
+          const auto before = eng.verify_depth_histogram();
+          append();
+          require(eng.verify_depth_histogram()[width] == before[width] + 1,
+                  "scalar verification did not follow the growing draft window");
+        }
+        forced = 0;
+        append();
+        // Move this slot straight into the packed batch. Its first
+        // verify request will also ask for the entire seven-row chain.
+        eng.set_verify_depth_hook([&](int req, int, const float*, int) {
+          const int k = bstep == 0 ? depth : (bstep % 4 == 1 ? 0 : (req + bstep) % (depth + 1));
+          if (req == slots - 1) ++bstep;
+          return k;
+        });
+      }
+      std::vector<int> reqs;
+      for (int q = 0; q < slots; ++q) {
+        if (!adaptive || q != 1) admit(q);
         reqs.push_back(q);
       }
       bool done = false;
@@ -673,8 +707,9 @@ void rank_work_wide(int r, const Dsv41TextConfig& cfg, const std::string& dir,
   }
 }
 
-void check_wide_world(uint16_t port, int slots, bool per_request = false) {
-  const Dsv41TextConfig cfg = dsv41fx::tiny_config();
+void check_wide_world(uint16_t port, int slots, bool per_request = false, bool adaptive = false) {
+  Dsv41TextConfig cfg = dsv41fx::tiny_config();
+  if (adaptive) cfg.dspark_block_size = 7;
   const std::string dir = (fs::current_path() / "dsv41_engine_fixture").string();
   dsv41fx::write_fixture(cfg, dir);
   (void)dsv41fx::fixture_sidecar(cfg, dir);
@@ -777,10 +812,13 @@ void check_sched_world(uint16_t port) {
 }
 
 void check_mtp_world(int depth, uint16_t port) {
-  const Dsv41TextConfig cfg = dsv41fx::tiny_config();
+  Dsv41TextConfig cfg = dsv41fx::tiny_config();
   const std::string dir = (fs::current_path() / "dsv41_engine_fixture").string();
   dsv41fx::write_fixture(cfg, dir);
   (void)dsv41fx::fixture_sidecar(cfg, dir);
+  // The proposal width is a runtime choice. Leave the checkpoint at
+  // its original width and exercise the wider verification graph.
+  cfg.dspark_block_size = std::max(cfg.dspark_block_size, depth);
   const std::vector<int64_t> A = smoke_tokens(cfg, 23, 0x9E3779B97F4A7C15ull);
   const std::vector<int64_t> B = smoke_tokens(cfg, 17, 0xD1B54A32D192ED03ull);
   const std::vector<int64_t> C = smoke_tokens(cfg, 11, 0x2545F4914F6CDD1Dull);
@@ -815,11 +853,17 @@ DGPP_TEST(dsv41_engines_loopback_world_2_dspark_block_matches_plain_decode) { ch
 
 DGPP_TEST(dsv41_engines_loopback_world_2_dspark_depth_2_matches_plain_decode) { check_mtp_world(2, kPort + 2); }
 
+DGPP_TEST(dsv41_engines_loopback_world_2_dspark_depth_7_matches_plain_decode) { check_mtp_world(7, kPort + 15); }
+
 DGPP_TEST(dsv41_engines_loopback_world_2_scheduled_verify_depth_is_exact) { check_sched_world(kPort + 3); }
 
 DGPP_TEST(dsv41_engines_loopback_world_2_six_slots_at_depth_4_batched_scheduled_is_exact) { check_wide_world(kPort + 4, 6); }
 
 DGPP_TEST(dsv41_engines_loopback_world_2_per_request_depth_5_matches_plain_decode) { check_wide_world(kPort + 14, 6, true); }
+
+DGPP_TEST(dsv41_engines_short_scalar_chain_then_packed_verification_matches_plain_decode) {
+  check_wide_world(kPort + 15, 6, true, true);
+}
 // Twelve slots x depth 4 = 60 rows: the family's 64-row decode batch
 // (2026-10-23) — the same gates as the six-slot world at its widest.
 DGPP_TEST(dsv41_engines_loopback_world_2_twelve_slots_at_depth_4_batched_scheduled_is_exact) {

@@ -287,6 +287,7 @@ struct ClusterConfig {
     // (models/ergo/loader.hpp, ErgoPlacement). A resident image of its own.
     bool ergo_activation_gather = false;
     bool prefill_fold_overlap = true;
+    bool prefill_replicate_attention = false;  // Keep all encoder head shards for TP4 prefill
     // The decode graph's kernel edges programmatic (2026-10-20): a kernel's
     // blocks scheduled as its predecessor drains, each waiting for the
     // predecessor's completion before its first read (engine/graph_pdl.hpp).

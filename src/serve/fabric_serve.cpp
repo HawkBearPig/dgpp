@@ -485,7 +485,7 @@ std::string canonical_world_config(const WorldSettings& s, uint16_t journal_port
   return std::format(
              "model={} world={} fabric={} journal={} conc={} kv={} kvdt={} act={} pfattn={} "
              "dcattn={} ngt={} dw={} mtpef={} bfw={} "
-             "fp8head={} dh={} dhb={} mtph={} attw={} itopk={} ctb={} cbs={} pf={} pfd={} pfo={} "
+             "fp8head={} dh={} dhb={} mtph={} attw={} itopk={} ctb={} cbs={} pf={} pfd={} pfo={} pra={} "
              "pfw={} dcw={} ctr={} pdl={} dlp={} dkv={} "
              "emsh={} maxtok={} queue={} "
              "eos={} graph={} compact={} mtp={} mtpd={} mss={} msrow={} msbase={} mslam={} "
@@ -501,7 +501,8 @@ std::string canonical_world_config(const WorldSettings& s, uint16_t journal_port
              s.decode_attention, s.ngram_table, s.dense_weights, s.mtp_expert_format, s.bf16_weights,
              s.fp8_head, s.draft_head, s.draft_head_blocks, s.mtp_head, s.attention_weights, s.index_topk,
              s.candidate_topk_blocks, s.candidate_block_size, s.prefill, s.prefill_dense,
-             s.prefill_fold_overlap ? 1 : 0, s.prefill_window, s.decode_window, s.collective_transport,
+             s.prefill_fold_overlap ? 1 : 0, s.prefill_replicate_attention ? 1 : 0, s.prefill_window,
+             s.decode_window, s.collective_transport,
              s.decode_pdl ? 1 : 0, s.dory_loops, s.dory_kv_cache, s.embed_sharding, s.default_max_tokens,
              s.queue_limit, s.no_eos ? 0 : 1, s.decode_graph ? 1 : 0, s.compact_batches ? 1 : 0,
              s.mtp ? 1 : 0, s.mtp_depth, s.mtp_schedule ? 1 : 0, s.mtp_schedule_row_ms,
@@ -679,6 +680,7 @@ std::string encode_journal_settings(const WorldSettings& s) {
   out += ",\"pfd\":";
   append_json_string(&out, s.prefill_dense);
   out += std::format(",\"pfo\":{}", s.prefill_fold_overlap ? 1 : 0);
+  if (s.prefill_replicate_attention) out += ",\"pra\":1";
   out += std::format(",\"pdl\":{}", s.decode_pdl ? 1 : 0);
   out += ",\"pfw\":";
   append_json_string(&out, s.prefill_window);
@@ -1077,6 +1079,7 @@ JournalRecord decode_journal_line(std::string_view line) {
     else s.prefill_dense = "auto";
     // Records before the fold overlap key (2026-10-18) carry none: on.
     s.prefill_fold_overlap = v.find("pfo") ? flag("pfo") : true;
+    s.prefill_replicate_attention = v.find("pra") && flag("pra");
     s.decode_pdl = v.find("pdl") ? flag("pdl") : true;
     // Records before the window kernel key (2026-10-18) carry none: flash.
     if (const dgpp::minijson::Value* pfw = v.find("pfw")) s.prefill_window = std::string(pfw->as_string());

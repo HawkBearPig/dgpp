@@ -8,10 +8,13 @@
 #include <cmath>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #include "common/cuda_check.hpp"
 #include "common/dtypes.hpp"
+#include "kernels/latent_format.hpp"
+#include "kernels/csa2_finish.cuh"
 #include "kernels/rope_scaling.hpp"
 #include "kernels/topk_select.cuh"
 
@@ -72,44 +75,69 @@ __global__ void rmsnorm_kernel(const uint16_t* x, int64_t x_stride, const uint16
   }
 }
 
+// The input is [4, rows, Stride] with each rank's consecutive columns
+// at Offset in its own run. Reconstruct the original 256-thread RMSNorm
+// chains in registers so no intermediate transpose or copy is needed.
+template <int Dim, int Stride, int Offset>
+__device__ __forceinline__ void norm_columns(const uint16_t* input, const uint16_t* weight, uint16_t* output,
+                                             float eps, float* red) {
+  static_assert(Dim % kCsa2Threads == 0 && Offset + Dim / 4 <= Stride);
+  constexpr int count = Dim / kCsa2Threads;
+  constexpr int width = Dim / 4;
+  float values[count], ss = 0.f;
+#pragma unroll
+  for (int j = 0; j < count; ++j) {
+    const int i = threadIdx.x + j * kCsa2Threads;
+    const int row = (i / width) * gridDim.x + blockIdx.x;
+    values[j] = bf16_bits_to_float(input[row * Stride + Offset + i % width]);
+    ss = __fmaf_rn(values[j], values[j], ss);
+  }
+  const float total = block_sum_256(ss, red);
+  const float rs = rsqrtf(__fadd_rn(__fdiv_rn(total, float(Dim)), eps));
+#pragma unroll
+  for (int j = 0; j < count; ++j) {
+    const int i = threadIdx.x + j * kCsa2Threads;
+    output[i] = float_to_bf16_bits(__fmul_rn(bf16_bits_to_float(weight[i]), __fmul_rn(values[j], rs)));
+  }
+}
+
+__global__ void norm_draft_columns_kernel(const uint16_t* input, const uint16_t* weight, uint16_t* output, float eps) {
+  dgpp_pdl_wait();
+  __shared__ float red[8];
+  norm_columns<5120, 1280, 0>(input, weight, output + blockIdx.x * 5120, eps, red);
+}
+
 // The two norms behind the paired q/kv projection and the kv rope in one
 // launch per row (2026-10-20): rmsnorm_kernel's chain twice (block_sum_256
 // over the same 256 threads, the same ops) then rope_apply_kernel's per-pair
 // math over the kv row's rope pairs — bitwise the three kernels.
+template <bool Gathered>
 __global__ void __launch_bounds__(kCsa2Threads) norms_rope_kernel(
     uint16_t* q, int64_t q_stride, const uint16_t* q_w, int q_dim, uint16_t* kv, int64_t kv_stride,
     const uint16_t* kv_w, int kv_dim, float eps, int64_t rope_off, int half, const int64_t* pos,
-    const float* inv_freq) {
+    const float* inv_freq, const uint16_t* gathered) {
   dgpp_pdl_wait();
   __shared__ float red[8];
   const int64_t r = blockIdx.x;
-  {
-    uint16_t* xr = q + r * q_stride;
-    float ss = 0.0f;
-    for (int i = threadIdx.x; i < q_dim; i += blockDim.x) {
-      const float v = bf16_bits_to_float(xr[i]);
-      ss = __fmaf_rn(v, v, ss);
-    }
-    const float total = block_sum_256(ss, red);
-    const float rs = rsqrtf(__fadd_rn(__fdiv_rn(total, float(q_dim)), eps));
-    for (int i = threadIdx.x; i < q_dim; i += blockDim.x) {
-      const float v = __fmul_rn(bf16_bits_to_float(xr[i]), rs);
-      xr[i] = float_to_bf16_bits(__fmul_rn(bf16_bits_to_float(q_w[i]), v));
-    }
-  }
-  {
-    uint16_t* xr = kv + r * kv_stride;
-    float ss = 0.0f;
-    for (int i = threadIdx.x; i < kv_dim; i += blockDim.x) {
-      const float v = bf16_bits_to_float(xr[i]);
-      ss = __fmaf_rn(v, v, ss);
-    }
-    const float total = block_sum_256(ss, red);
-    const float rs = rsqrtf(__fadd_rn(__fdiv_rn(total, float(kv_dim)), eps));
-    for (int i = threadIdx.x; i < kv_dim; i += blockDim.x) {
-      const float v = __fmul_rn(bf16_bits_to_float(xr[i]), rs);
-      xr[i] = float_to_bf16_bits(__fmul_rn(bf16_bits_to_float(kv_w[i]), v));
-    }
+  if constexpr (Gathered) {
+    norm_columns<1280, 448, 0>(gathered, q_w, q + r * q_stride, eps, red);
+    norm_columns<512, 448, 320>(gathered, kv_w, kv + r * kv_stride, eps, red);
+  } else {
+    const auto norm = [&](uint16_t* x, const uint16_t* weight, int dim) {
+      float ss = 0.f;
+      for (int i = threadIdx.x; i < dim; i += blockDim.x) {
+        const float v = bf16_bits_to_float(x[i]);
+        ss = __fmaf_rn(v, v, ss);
+      }
+      const float total = block_sum_256(ss, red);
+      const float rs = rsqrtf(__fadd_rn(__fdiv_rn(total, float(dim)), eps));
+      for (int i = threadIdx.x; i < dim; i += blockDim.x) {
+        const float v = __fmul_rn(bf16_bits_to_float(x[i]), rs);
+        x[i] = float_to_bf16_bits(__fmul_rn(bf16_bits_to_float(weight[i]), v));
+      }
+    };
+    norm(q + r * q_stride, q_w, q_dim);
+    norm(kv + r * kv_stride, kv_w, kv_dim);
   }
   __syncthreads();  // the normed kv row is written before its rope
   const int64_t p = pos[r];
@@ -206,11 +234,12 @@ __global__ void dspark_window_slots_kernel(const int64_t* pos, int rows, int blo
   }
   if (threadIdx.x == 0) counts[r] = n;
 }
-__global__ void window_slots_prefill_kernel(int64_t pos0, int T, int window, int64_t floor, int32_t* list,
-                                            int32_t* counts) {
+__global__ void window_slots_prefill_kernel(int64_t pos0, int window, int64_t floor, int32_t* list,
+                                            int32_t* counts, const int32_t* selected, int row_base, int64_t* positions) {
   dgpp_pdl_wait();
   const int i = blockIdx.x;
-  const int64_t p = pos0 + i;
+  const int64_t p = pos0 + (selected ? selected[i] - row_base : i);
+  if (positions && threadIdx.x == 0) positions[i] = p;
   const int64_t first = p - window + 1 < floor ? floor : p - window + 1;
   const int n = int(p - first + 1);
   for (int k = threadIdx.x; k < window; k += blockDim.x) {
@@ -507,7 +536,8 @@ __device__ inline void csa_boundary_bin(const int32_t* hist, int remaining, int*
   __syncthreads();
 }
 
-__device__ inline void csa_select_radix(const uint64_t* keys, int64_t visible, int select_k,
+template <class KeyAt>
+__device__ inline void csa_select_radix(KeyAt key_at, int64_t visible, int select_k,
                                         uint32_t* best_hi, uint32_t* best_lo, uint32_t* tile_hi,
                                         uint32_t* tile_lo) {
   __shared__ int boundary, below, definite_count, candidate_count;
@@ -522,7 +552,7 @@ __device__ inline void csa_select_radix(const uint64_t* keys, int64_t visible, i
     for (int i = threadIdx.x; i < kCsaHistBins; i += blockDim.x) hist[i] = 0;
     __syncthreads();
     for (int64_t p = threadIdx.x; p < visible; p += blockDim.x) {
-      const uint64_t key = keys[p];
+      const uint64_t key = key_at(p);
       if ((key >> prefix_shift) == prefix) csa_hist_add(hist, int((key >> shift) & mask));
     }
     __syncthreads();
@@ -543,7 +573,7 @@ __device__ inline void csa_select_radix(const uint64_t* keys, int64_t visible, i
   if (threadIdx.x == 0) definite_count = candidate_count = 0;
   __syncthreads();
   for (int64_t p = threadIdx.x; p < visible; p += blockDim.x) {
-    const uint64_t key = keys[p];
+    const uint64_t key = key_at(p);
     const uint64_t top = key >> shift;
     if (top < prefix) {
       const int i = atomicAdd(&definite_count, 1);
@@ -675,12 +705,15 @@ __global__ void csa_decode_scores_kernel(
   }
 }
 
-template <bool Candidates>
-__global__ void csa_decode_select_kernel(const uint64_t* keys, int64_t keys_stride,
-                                         const int64_t* pos_sel, const int32_t* cand,
-                                         int cand_stride, const int32_t* cand_counts,
-                                         int block_size, int select_k, int32_t* out,
-                                         int32_t* counts) {
+// Decode provides composite keys. Prefill has the scores already and
+// forms the same keys as each digit is inspected. Only the boundary
+// bucket needs ranking and only the winning IDs need sorting.
+template <bool Candidates, class Input>
+__global__ void csa_select_kernel(const Input* keys, int64_t keys_stride,
+                                  const int64_t* pos_sel, const int32_t* cand,
+                                  int cand_stride, const int32_t* cand_counts,
+                                  int block_size, int select_k, int32_t* out,
+                                  int32_t* counts) {
   dgpp_pdl_wait();
   const int r = blockIdx.x;
   const int64_t p = pos_sel[r], visible = p + 1;
@@ -710,15 +743,27 @@ __global__ void csa_decode_select_kernel(const uint64_t* keys, int64_t keys_stri
   __shared__ int count;
   for (int i = threadIdx.x; i < select_k; i += blockDim.x) best_hi[i] = best_lo[i] = 0xffffffffu;
   __syncthreads();
-  csa_select_radix(keys + int64_t(r) * keys_stride, n, select_k, best_hi, best_lo, boundary_hi,
-                   boundary_lo);
+  const Input* row = keys + int64_t(r) * keys_stride;
+  const auto key_at = [&](int64_t i) -> uint64_t {
+    if constexpr (std::is_same_v<Input, uint64_t>) {
+      return row[i];
+    } else {
+      static_assert(!Candidates);
+      // A complete, ascending list of every block gives the identity map.
+      const int64_t e = cand && n_blocks < visible / block_size
+                            ? pool_entry(cand + int64_t(r) * cand_stride, n_blocks, block_size, visible, i)
+                            : i;
+      return e >= 0 && e <= p ? make_key(row[e], e) : kCsa2KeyMax;
+    }
+  };
+  csa_select_radix(key_at, n, select_k, best_hi, best_lo, boundary_hi, boundary_lo);
   const int64_t last = Candidates ? n - 1 : p;
   const int kept =
       expand_from_best(best_hi, best_lo, select_k, last, 1, select_k, dst, scratch, &count);
   if (threadIdx.x == 0) counts[r] = kept;
 }
 
-size_t decode_select_smem(int select_k) {
+size_t csa_select_smem(int select_k) {
   return size_t(select_k) * 12 + size_t(kCsaHistBins + kCsaBoundaryKeys) * 4;
 }
 
@@ -851,55 +896,6 @@ score_prefill_kernel(const uint8_t* q_fp8, const uint8_t* k, const float* w_fold
       if (lane < 4 && e < n) logits[int64_t(r) * logits_stride + e] = e < visible ? sum : -INFINITY;
     }
 }
-struct RowKeyFn {
-  static constexpr bool kWarpCooperative = false;
-  const float* logits;
-  const int32_t* cand;  // null: the entry is its index
-  int n_blocks;
-  int block_size;
-  int64_t pos_sel;
-  __device__ uint64_t operator()(int64_t i) const {
-    const int64_t e = cand ? pool_entry(cand, n_blocks, block_size, pos_sel + 1, i) : i;
-    if (e < 0 || e > pos_sel) return kCsa2KeyMax;
-    return make_key(logits[e], e);
-  }
-};
-// TILE: the streaming tile (kSelectTile for select_k <= 1024, kCandTile for
-// the 2048 of a widened index budget — the same network, twice the smem).
-template <int TILE>
-__global__ void select_rows_prefill_kernel(const float* logits, int64_t logits_stride,
-                                           const int64_t* pos_sel, int select_k, const int32_t* cand,
-                                           int cand_stride, const int32_t* cand_counts, int block_size,
-                                           int32_t* topk_out, int32_t* counts) {
-  dgpp_pdl_wait();
-  extern __shared__ uint8_t smem_raw[];
-  uint32_t* best_hi = reinterpret_cast<uint32_t*>(smem_raw);
-  uint32_t* best_lo = best_hi + select_k;
-  uint32_t* tile_hi = best_lo + select_k;
-  uint32_t* tile_lo = tile_hi + TILE;
-  int32_t* scratch = reinterpret_cast<int32_t*>(tile_lo + TILE);
-  __shared__ int smem_count;
-  const int r = blockIdx.x;
-  const int64_t p = pos_sel[r];
-  int32_t* out = topk_out + int64_t(r) * select_k;
-  if (p < 0) {
-    for (int i = threadIdx.x; i < select_k; i += blockDim.x) out[i] = -1;
-    if (threadIdx.x == 0) counts[r] = 0;
-    return;
-  }
-  for (int i = threadIdx.x; i < select_k; i += blockDim.x) {
-    best_hi[i] = 0xFFFFFFFFu;
-    best_lo[i] = 0xFFFFFFFFu;
-  }
-  __syncthreads();
-  const int n_blocks = cand ? cand_counts[r] : 0;
-  const int64_t n = cand ? pool_size(n_blocks, block_size, p + 1) : p + 1;
-  RowKeyFn fn{logits + int64_t(r) * logits_stride, cand ? cand + int64_t(r) * cand_stride : nullptr, n_blocks,
-              block_size, p};
-  if (n > 0) select_topk_stream<TILE>(fn, 0, n, best_hi, best_lo, tile_hi, tile_lo, select_k);
-  const int cnt = expand_from_best(best_hi, best_lo, select_k, p, 1, select_k, out, scratch, &smem_count);
-  if (threadIdx.x == 0) counts[r] = cnt;
-}
 struct RowBlockKeyFn {
   static constexpr bool kWarpCooperative = false;
   const float* logits;
@@ -931,16 +927,21 @@ __global__ void select_candidates_prefill_kernel(const float* logits, int64_t lo
     if (threadIdx.x == 0) cand_counts[r] = 0;
     return;
   }
+  const int64_t visible = p + 1;
+  const int64_t nb = visible / block_size;
+  if (nb <= topk_blocks) {
+    for (int i = threadIdx.x; i < cand_stride; i += blockDim.x) out[i] = i < nb ? i : -1;
+    if (threadIdx.x == 0) cand_counts[r] = int32_t(nb);
+    return;
+  }
   for (int i = threadIdx.x; i < topk_blocks; i += blockDim.x) {
     best_hi[i] = 0xFFFFFFFFu;
     best_lo[i] = 0xFFFFFFFFu;
   }
   __syncthreads();
-  const int64_t visible = p + 1;
-  const int64_t nb = visible / block_size;
   RowBlockKeyFn fn{logits + int64_t(r) * logits_stride, block_size,
                    (visible % block_size == 0) ? nb - 1 : -1};
-  if (nb > 0) select_topk_stream<kCandTile>(fn, 0, nb, best_hi, best_lo, tile_hi, tile_lo, topk_blocks);
+  select_topk_stream<kCandTile>(fn, 0, nb, best_hi, best_lo, tile_hi, tile_lo, topk_blocks);
   const int n = expand_from_best(best_hi, best_lo, topk_blocks, nb - 1, 1, cand_stride, out, scratch,
                                  &smem_count);
   if (threadIdx.x == 0) cand_counts[r] = n;
@@ -957,6 +958,75 @@ __global__ void select_candidates_prefill_kernel(const float* logits, int64_t lo
 // the sums are the full loops' bit for bit.
 constexpr int kFinishMaxSplits = 128;
 constexpr int kFinishBatch = 8;
+
+// A prefill tile has one window split and at most four main splits.
+// At these widths every lane can hold the weights and all four of its
+// output dimensions. Keep adjacent rotation pairs together so the BF16
+// round before the inverse rotation needs no shared memory or barrier.
+template <int Main, bool Quantize = false>
+__global__ void attn_finish_short_kernel(const float* m_main, const float* l_main, const float* c_main,
+                                        const float* m_win, const float* l_win, const float* c_win,
+                                        const float* sink, int heads, const int64_t* pos, const float* inv_freq,
+                                        void* out, uint8_t* scales) {
+  dgpp_pdl_wait();
+  constexpr int splits = Main + 1;
+  const int r = blockIdx.x, h = blockIdx.y, col = 4 * threadIdx.x;
+  const int64_t win = int64_t(r) * heads + h;
+  const int64_t first = int64_t(r) * Main * heads + h;
+  const int64_t offset = win * kCsa2Latent + col;
+  const int64_t p = pos[r];
+  if (p < 0) {
+    if constexpr (Quantize) {
+      static_cast<uint32_t*>(out)[offset / 4] = 0;
+      if (col % 32 == 0) scales[offset / 32] = latent_fp8_block_scale_byte(0.f);
+    } else {
+      static_cast<ushort4*>(out)[offset / 4] = make_ushort4(0, 0, 0, 0);
+    }
+    return;
+  }
+
+  float m[splits], l[splits], peak = -INFINITY;
+  float4 v[splits];
+#pragma unroll
+  for (int s = 0; s < splits; ++s) {
+    const int64_t i = s < Main ? first + s * heads : win;
+    m[s] = (s < Main ? m_main : m_win)[i];
+    l[s] = (s < Main ? l_main : l_win)[i];
+    peak = fmaxf(peak, m[s]);
+  }
+#pragma unroll
+  for (int s = 0; s < splits; ++s) {
+    if (m[s] == -INFINITY) continue;
+    const int64_t i = s < Main ? first + s * heads : win;
+    const float* src = (s < Main ? c_main : c_win) + i * kCsa2Latent + col;
+    v[s] = *reinterpret_cast<const float4*>(src);
+  }
+  float num[4]{}, den = 0.f;
+#pragma unroll
+  for (int s = 0; s < splits; ++s) {
+    if (m[s] == -INFINITY) continue;
+    const float w = expf(m[s] - peak);
+    den += w * l[s];
+    num[0] += w * v[s].x;
+    num[1] += w * v[s].y;
+    num[2] += w * v[s].z;
+    num[3] += w * v[s].w;
+  }
+  const bool empty = peak == -INFINITY;
+  if (!empty) den += expf(sink[h] - peak);
+  uint16_t bits[4];
+  // An empty live row still undergoes the rotation, including its signed
+  // zero results. Only a padding row can bypass it.
+#pragma unroll
+  for (int e = 0; e < 4; ++e) bits[e] = float_to_bf16_bits(empty ? 0.f : num[e] / den);
+  csa2_inverse_head(bits, col, p, inv_freq);
+  if constexpr (Quantize) {
+    csa2_store_fp8(bits, col, out, scales, offset);
+  } else {
+    static_cast<ushort4*>(out)[offset / 4] = make_ushort4(bits[0], bits[1], bits[2], bits[3]);
+  }
+}
+
 __global__ void attn_finish_kernel(const float* m_main, const float* l_main, const float* c_main,
                                    int n_main, const float* m_win, const float* l_win, const float* c_win,
                                    int n_win, const float* sink, int local_heads, const int64_t* pos,
@@ -1052,12 +1122,6 @@ __global__ void attn_finish_kernel(const float* m_main, const float* l_main, con
 }
 
 int g_csa2_smem_cap = -1;
-// The rows select's tile: kSelectTile serves select_k <= 1024 (the release's
-// 512), kCandTile the 2048 a deployment may widen the index budget to.
-int rows_tile(int select_k) { return select_k > kSelectTile / 2 ? kCandTile : kSelectTile; }
-size_t rows_smem(int select_k) {
-  return size_t(select_k) * 8 + size_t(rows_tile(select_k)) * 8 + size_t(select_k) * 4;
-}
 size_t cand_prefill_smem(int topk_blocks) {
   return size_t(topk_blocks) * 8 + size_t(kCandTile) * 8 + size_t(topk_blocks) * 4;
 }
@@ -1069,10 +1133,6 @@ void csa2_prepare_kernel_smem() {
   int cap = 0;
   DGPP_CUDA_OK(cudaDeviceGetAttribute(&cap, cudaDevAttrMaxSharedMemoryPerBlockOptin, 0));
   g_csa2_smem_cap = cap - 1024;
-  DGPP_CUDA_OK(cudaFuncSetAttribute(select_rows_prefill_kernel<kSelectTile>,
-                                    cudaFuncAttributeMaxDynamicSharedMemorySize, g_csa2_smem_cap));
-  DGPP_CUDA_OK(cudaFuncSetAttribute(select_rows_prefill_kernel<kCandTile>,
-                                    cudaFuncAttributeMaxDynamicSharedMemorySize, g_csa2_smem_cap));
   DGPP_CUDA_OK(cudaFuncSetAttribute(select_candidates_prefill_kernel,
                                     cudaFuncAttributeMaxDynamicSharedMemorySize, g_csa2_smem_cap));
 }
@@ -1087,18 +1147,31 @@ void csa2_rmsnorm_bf16(const void* x, int64_t x_stride, const void* w, void* y, 
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
+void csa2_norm_draft_columns(const uint16_t* input, const uint16_t* weight, uint16_t* output,
+                              int rows, float eps, cudaStream_t stream) {
+  if (rows <= 0) return;
+  norm_draft_columns_kernel<<<rows, kCsa2Threads, 0, stream>>>(input, weight, output, eps);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+
 void csa2_norms_rope(void* q, int64_t q_stride, const void* q_w, int q_dim, void* kv, int64_t kv_stride,
                      const void* kv_w, int kv_dim, float eps, int64_t rope_off, int rope_dim, const int64_t* pos,
-                     const float* inv_freq, int rows, cudaStream_t stream) {
+                     const float* inv_freq, int rows, cudaStream_t stream, const uint16_t* gathered) {
   if (rows <= 0) return;
   if (q_dim <= 0 || q_dim > 8192 || kv_dim <= 0 || kv_dim > 8192)
     throw std::invalid_argument("csa2_norms_rope: dims must be in [1, 8192]");
   if (rope_dim <= 0 || rope_dim % 2 != 0) throw std::invalid_argument("csa2_norms_rope: rope_dim must be even");
   const int half = rope_dim / 2;
   if (rope_off < 0 || rope_off + int64_t(rope_dim) > kv_dim) throw std::invalid_argument("csa2_norms_rope: rope past the kv row");
-  norms_rope_kernel<<<unsigned(rows), kCsa2Threads, 0, stream>>>(
-      static_cast<uint16_t*>(q), q_stride, static_cast<const uint16_t*>(q_w), q_dim, static_cast<uint16_t*>(kv),
-      kv_stride, static_cast<const uint16_t*>(kv_w), kv_dim, eps, rope_off, half, pos, inv_freq);
+  if (gathered && (q_dim != 1280 || kv_dim != 512))
+    throw std::invalid_argument("csa2_norms_rope: gathered columns require 1280 query and 512 KV components");
+  const auto launch = [&]<bool Gathered>() {
+    norms_rope_kernel<Gathered><<<unsigned(rows), kCsa2Threads, 0, stream>>>(
+        static_cast<uint16_t*>(q), q_stride, static_cast<const uint16_t*>(q_w), q_dim, static_cast<uint16_t*>(kv),
+        kv_stride, static_cast<const uint16_t*>(kv_w), kv_dim, eps, rope_off, half, pos, inv_freq, gathered);
+  };
+  if (gathered) launch.operator()<true>();
+  else launch.operator()<false>();
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
@@ -1162,10 +1235,12 @@ void csa2_dspark_window_slots(const int64_t* pos, int rows, int block, int windo
   DGPP_CUDA_OK(cudaGetLastError());
 }
 void csa2_window_slots_prefill(int64_t pos0, int T, int window, int32_t* list, int32_t* counts,
-                               cudaStream_t stream, int64_t floor) {
+                               cudaStream_t stream, int64_t floor, const int32_t* selected,
+                               int row_base, int64_t* positions) {
   if (T <= 0) return;
   if (pos0 < 0 || window <= 0 || floor < 0 || floor > pos0) throw std::invalid_argument("csa2_window_slots_prefill: shape");
-  window_slots_prefill_kernel<<<unsigned(T), 128, 0, stream>>>(pos0, T, window, floor, list, counts);
+  window_slots_prefill_kernel<<<unsigned(T), 128, 0, stream>>>(pos0, window, floor, list, counts, selected,
+                                                             row_base, positions);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 void csa2_window_scratch_prologue(const void* ring, int ring_slots, int64_t pos0, int window,
@@ -1269,8 +1344,8 @@ void csa2_select_candidates_decode(const void* q_fp8, const float* w_folded, con
           blocks_per_request, static_cast<const uint8_t*>(index_k), index_scale, entries_per_block,
           nullptr, 0, nullptr, block_size, topk_blocks, keys_ws, max_entries);
   DGPP_CUDA_OK(cudaGetLastError());
-  csa_decode_select_kernel<true>
-      <<<unsigned(rows), kCsa2Threads, decode_select_smem(topk_blocks), stream>>>(
+  csa_select_kernel<true>
+      <<<unsigned(rows), kCsa2Threads, csa_select_smem(topk_blocks), stream>>>(
           keys_ws, max_entries, pos_sel, nullptr, 0, nullptr, block_size, topk_blocks, cand_out,
           cand_counts);
   DGPP_CUDA_OK(cudaGetLastError());
@@ -1299,8 +1374,8 @@ void csa2_select_listed_decode(const void* q_fp8, const float* w_folded, const i
           blocks_per_request, static_cast<const uint8_t*>(index_k), index_scale, entries_per_block,
           cand, cand_stride, cand_counts, block_size, select_k, keys_ws, max_entries);
   DGPP_CUDA_OK(cudaGetLastError());
-  csa_decode_select_kernel<false>
-      <<<unsigned(rows), kCsa2Threads, decode_select_smem(select_k), stream>>>(
+  csa_select_kernel<false>
+      <<<unsigned(rows), kCsa2Threads, csa_select_smem(select_k), stream>>>(
           keys_ws, max_entries, pos_sel, cand, cand_stride, cand_counts, block_size, select_k,
           topk_out, counts);
   DGPP_CUDA_OK(cudaGetLastError());
@@ -1337,13 +1412,8 @@ void csa2_select_rows_prefill(const float* logits, int64_t logits_stride, const 
   check_select_common(32, select_k, "csa2_select_rows_prefill");
   if (cand != nullptr && (cand_counts == nullptr || cand_stride <= 0 || block_size <= 0))
     throw std::invalid_argument("csa2_select_rows_prefill: a candidate pool needs its counts, stride and block size");
-  csa2_prepare_kernel_smem();
-  if (rows_tile(select_k) == kCandTile)
-    select_rows_prefill_kernel<kCandTile><<<unsigned(rows), kCsa2Threads, rows_smem(select_k), stream>>>(
-        logits, logits_stride, pos_sel, select_k, cand, cand_stride, cand_counts, block_size, topk_out, counts);
-  else
-    select_rows_prefill_kernel<kSelectTile><<<unsigned(rows), kCsa2Threads, rows_smem(select_k), stream>>>(
-        logits, logits_stride, pos_sel, select_k, cand, cand_stride, cand_counts, block_size, topk_out, counts);
+  csa_select_kernel<false><<<unsigned(rows), kCsa2Threads, csa_select_smem(select_k), stream>>>(
+      logits, logits_stride, pos_sel, cand, cand_stride, cand_counts, block_size, select_k, topk_out, counts);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 void csa2_select_candidates_prefill(const float* logits, int64_t logits_stride, const int64_t* pos_sel,
@@ -1371,10 +1441,39 @@ void csa2_attn_finish(const float* m_main, const float* l_main, const float* c_m
   if (n_main + n_win > kFinishMaxSplits) throw std::invalid_argument("csa2_attn_finish: more splits than the kernel stages");
   if ((n_main > 0 && reinterpret_cast<uintptr_t>(c_main) % 16 != 0) || (n_win > 0 && reinterpret_cast<uintptr_t>(c_win) % 16 != 0))
     throw std::invalid_argument("csa2_attn_finish: the partial rows are read as 16-byte vectors");
+  if (rows >= 32 && n_win == 1 && reinterpret_cast<uintptr_t>(out) % alignof(ushort4) == 0) {
+    auto launch = [&]<int Main>() {
+      attn_finish_short_kernel<Main><<<dim3(rows, local_heads), kCsa2Latent / 4, 0, stream>>>(
+          m_main, l_main, c_main, m_win, l_win, c_win, sink, local_heads, pos, inv_freq, out, nullptr);
+      DGPP_CUDA_OK(cudaGetLastError());
+    };
+    if (n_main == 4) return launch.template operator()<4>();
+    if (n_main == 1) return launch.template operator()<1>();
+    if (n_main == 0) return launch.template operator()<0>();
+  }
   attn_finish_kernel<<<dim3(unsigned(rows), unsigned(local_heads)), 128, 0, stream>>>(
       m_main, l_main, c_main, n_main, m_win, l_win, c_win, n_win, sink, local_heads, pos, inv_freq,
       static_cast<uint16_t*>(out));
   DGPP_CUDA_OK(cudaGetLastError());
+}
+
+void csa2_attn_finish_fp8(const float* m_main, const float* l_main, const float* c_main,
+                          const float* m_win, const float* l_win, const float* c_win,
+                          const float* sink, int rows, int local_heads, const int64_t* pos,
+                          const float* inv_freq, uint8_t* codes, uint8_t* scales, cudaStream_t stream) {
+  if (rows <= 0) return;
+  if (local_heads <= 0 || !m_win || !l_win || !c_win || !sink || !pos || !inv_freq || !codes || !scales ||
+      bool(m_main) != bool(l_main) || bool(m_main) != bool(c_main) ||
+      reinterpret_cast<uintptr_t>(c_main) % 16 || reinterpret_cast<uintptr_t>(c_win) % 16 ||
+      reinterpret_cast<uintptr_t>(codes) % 4)
+    throw std::invalid_argument("csa2_attn_finish_fp8: invalid source or output");
+  const auto launch = [&]<int Main>() {
+    attn_finish_short_kernel<Main, true><<<dim3(rows, local_heads), kCsa2Latent / 4, 0, stream>>>(
+        m_main, l_main, c_main, m_win, l_win, c_win, sink, local_heads, pos, inv_freq, codes, scales);
+    DGPP_CUDA_OK(cudaGetLastError());
+  };
+  if (m_main) return launch.template operator()<1>();
+  launch.template operator()<0>();
 }
 
 }  // namespace dgpp

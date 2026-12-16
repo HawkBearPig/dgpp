@@ -17,12 +17,21 @@ namespace dgpp {
 template <class Core>
 struct PrefillBatch {
   template <class Snapshot>
-  static void take_snapshot(Core& core, int req, Snapshot& snap) {
+  static void take_snapshot(Core& core, int req, Snapshot& snap, int suffix = 0, int last_prefix_row = -1) {
     // Exchange this cut's worst-case reservation for its actual pins.
     // Sibling cuts, including those in other readers, keep their claims.
     if constexpr (requires { core.derived().cancel_window_reservation(*snap.meta); })
       core.derived().cancel_window_reservation(*snap.meta);
     try {
+      if constexpr (requires { core.derived().write_prefill_snapshot(req, snap, suffix, last_prefix_row); }) {
+        if (suffix > 0) {
+          core.derived().write_prefill_snapshot(req, snap, suffix, last_prefix_row);
+          *snap.meta = core.pin_blocks_at(req, snap.position, "prefill snapshot");
+          snap.meta->mtp_position = core.mtp_ ? snap.position : 0;
+          snap.taken = true;
+          return;
+        }
+      }
       *snap.meta = core.session_snapshot(req, snap.dst);
       snap.taken = true;
     } catch (const CachePoolExhausted& e) {
@@ -117,6 +126,25 @@ struct PrefillBatch {
     }
     if (prefill_rows + decode_rows > max_tokens_)
       throw std::invalid_argument("session_prefill_verify: no room for prefill rows");
+    // Some positional caches can still materialize an aligned snapshot
+    // after walking the short remainder of a prompt. Spend only spare
+    // capacity, leaving every other reader's allocation intact.
+    std::vector<int32_t> suffix;
+    if constexpr (requires { core.derived().prefill_snapshot_suffix(*cursors.front(), 0, 0); }) {
+      if (reqs.empty() && !separate_readers) {
+        for (size_t s = 0; s < cursors.size() && prefill_rows < target; ++s) {
+          const auto& cursor = *cursors[s];
+          const int64_t budget = budgets[s] ? budgets[s] : cursor.budget_tokens;
+          const auto room = std::min(budget, counts[s] + target - prefill_rows);
+          const int extra = core.derived().prefill_snapshot_suffix(cursor, counts[s], room);
+          if (!extra) continue;
+          if (suffix.empty()) suffix.resize(cursors.size());
+          suffix[s] = extra;
+          counts[s] += extra;
+          prefill_rows += extra;
+        }
+      }
+    }
     for (size_t s = 0; s < cursors.size(); ++s) {
       const auto& cursor = *cursors[s];
       ids.insert(ids.end(), cursor.ids + cursor.next - cursor.start,
@@ -148,6 +176,7 @@ struct PrefillBatch {
     run.output_spans = outputs.data();
     run.span_first_chunk = first.data();
     run.span_last_chunk = last.data();
+    run.span_suffix = suffix.empty() ? nullptr : suffix.data();
     run.decode_spans = static_cast<int>(reqs.size());
     run.device_decode_outputs = graph_rows > 0;
     run.snapshots = true;
@@ -186,7 +215,13 @@ struct PrefillBatch {
     for (auto* cursor : cursors)
       if constexpr (requires { core.derived().prepare_prefill_cursor(*cursor); })
         core.derived().prepare_prefill_cursor(*cursor);
-    Outputs all = core.derived().run_rows(run);
+    Outputs all = [&] {
+      // A grouped walk can stage the next prompt chunks while this
+      // one runs. The pointers into the cursors are valid for this call.
+      if constexpr (requires { core.derived().run_prefill_group(run, cursors, budgets); })
+        if (reqs.empty() && cursors.size() > 1) return core.derived().run_prefill_group(run, cursors, budgets);
+      return core.derived().run_rows(run);
+    }();
     const auto slice = [&](int first, int count) {
       Outputs out;
       out.lm_vocab_begin = all.lm_vocab_begin;
@@ -224,6 +259,13 @@ struct PrefillBatch {
         }
         core.mtp_pos_[cursor.req] = std::max(core.mtp_pos_[cursor.req], r1);
         core.push_mtp_position(cursor.req);
+      }
+      if (run.span_suffix && suffix[s]) {
+        const int64_t cut = c1 - suffix[s];
+        for (auto* snap = cursor.snap; snap; snap = snap->next)
+          if (!snap->taken && snap->position == cut)
+            take_snapshot(core, cursor.req, *snap, suffix[s], hidden_offset + static_cast<int>(cut - c0) - 1);
+        ++cursor.cut_index;
       }
       for (auto* snap = cursor.snap; snap; snap = snap->next) {
         if (snap->taken || snap->position != c1) continue;

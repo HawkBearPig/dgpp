@@ -26,7 +26,9 @@ namespace dgpp {
 // the peers' handshakes during a collective. Full keeps enough in flight
 // for line rate; Light caps the in-flight bytes so the collective's
 // latency-sensitive path stays fast while DRAM still moves ~150 GB/s.
-enum class PrefetchRate { Off, Light, Full, Medium };
+// Light8 and Light24 select smaller and larger grids for the Light
+// load kernel. They are internal choices for a known replay shape.
+enum class PrefetchRate { Off, Light, Full, Medium, Light8, Light24 };
 
 // Streams [ptr, ptr + bytes) through L2 (cache-global loads, no L1) with a
 // modest grid so a concurrently running chain kernel still finds SM slots.
@@ -114,6 +116,9 @@ class WeightPrefetcher {
   PrefetchRate boundary_rate() const { return boundary_rate_; }
   // The rate for windows inside a layer (beside the chain's small kernels).
   PrefetchRate layer_rate() const { return layer_rate_; }
+  // Select a grid at graph capture. Preserve explicit Off, Medium and
+  // Full settings as well as the sizes of already queued windows.
+  void set_light_rates(PrefetchRate boundary, PrefetchRate layer);
 
   // Opens a window at `main`'s current position with the given budget
   // (0 = the default) and rate. Adds before the next open_window() share

@@ -184,6 +184,8 @@ class Dsv41EngramTableMmap {
   Dsv41EngramTableMmap& operator=(const Dsv41EngramTableMmap&) = delete;
   const uint8_t* payload_row(int64_t row) const;
   const uint8_t* scale_row(int64_t row) const;
+  // Queue the same page reads as gather(), without copying or waiting for them.
+  void prefetch(const int32_t* ids, int64_t ids_stride, const int32_t* sel, int rows_local, int n) const;
   // dst[(t * rows_local + j) * row_bytes ..] = the payload then the scales
   // of row ids[t * ids_stride + sel[j]], for t < n, j < rows_local. Faults
   // the pages in parallel (a thread per 256 rows past the first 256).

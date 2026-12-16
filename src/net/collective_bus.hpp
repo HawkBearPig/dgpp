@@ -127,6 +127,9 @@ struct BusOptions {
   // Let a four-rank, two-rail write wait on chunk trailers before
   // reading each part. No additional RDMA writes or arrival flags.
   bool write_trailer_wait = false;
+  // Large graph reductions can use two generations on the trailer
+  // transport. The model opting in budgets a second node per such fold.
+  bool write_two_stage = false;
   BusProfiling profiling = BusProfiling::kOff;
   // Optional extra graph nodes, for model extensions that record additional
   // collectives. The normal serving allocation remains kBusMaxGraphGens.
@@ -412,6 +415,13 @@ class CollectiveBus {
            (extra_graph_nodes == 0 ||
             extra_graph_nodes <= options_.graph_nodes_per_variant - kBusMaxGraphGens);
   }
+  // A compact all-gather uses only the second half of a four-rank
+  // two-stage reduction. It needs one node in the caller's graph budget.
+  bool supports_quarter_gather() const {
+    return supports_token_partition() ||
+           (options_.latency_transport == BusLatencyTransport::kWrite && options_.write_trailer_wait &&
+            options_.write_two_stage && options_.world_size == 4 && options_.lane_devices.size() == 2);
+  }
   bool graph_record_end(std::string* error);
   bool graph_replay_arm(std::string* error, int variant = 0);
   // %globaltimer - CLOCK_MONOTONIC, calibrated at start() (bus_kernel.hpp).
@@ -486,6 +496,8 @@ class CollectiveBus {
   BusRecvView recv_view(int peer_rank, int lane) const;
 
  private:
+  bool record_reduction_node(cudaStream_t stream, const void* src, void* dst, size_t elems,
+                             std::string* error, bool release, BusTokenPartition partition);
   // allreduce_bulk, reduce_scatter_bulk and all_gather_bulk: the checks and the request.
   uint64_t submit_bulk(const void* device_src, void* device_dst, size_t bf16_elems, size_t stripe_elems,
                        bool rs_only, bool ag_only, std::string* error);

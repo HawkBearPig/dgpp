@@ -946,6 +946,132 @@ void launch_router_dots_tiled(const uint16_t* hidden, const uint16_t* gate, cons
 
 namespace {
 
+// Flash's native prefill, 16 input rows by 32 experts. A warp handles
+// every sixteenth 32-column slice. Each instruction forms a fresh partial
+// dot. Accumulating the pairs with round-to-nearest FP32 adds avoids a
+// long chain of tensor-core accumulator roundings. The last 16 terms
+// meet once in FP64. Every batch width uses the same reduction tree.
+__global__ void flash_prefill_router_dots_kernel(const uint16_t* __restrict__ hidden,
+                                                  const uint16_t* __restrict__ gate,
+                                                  const float* __restrict__ bias,
+                                                  float* __restrict__ scores,
+                                                  float* __restrict__ biased, int tokens) {
+  dgpp_pdl_wait();
+  constexpr int H = 5120, E = 384, kWarps = 16;
+  const int row0 = blockIdx.y * 16, expert0 = blockIdx.x * 32;
+  const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+  const int q = lane / 4, t = lane % 4;
+  const auto* x = reinterpret_cast<const uint4*>(hidden);
+  const auto* w = reinterpret_cast<const uint4*>(gate);
+  float sum[4][4]{};
+#pragma unroll 2
+  for (int k = warp; k < H / 32; k += kWarps) {
+    const int col = k * 4 + t;
+    // Pad a short last tile by reusing its last row. Only live rows store.
+    const uint4 a = x[min(tokens - 1, row0 + q) * (H / 8) + col];
+    const uint4 b = x[min(tokens - 1, row0 + q + 8) * (H / 8) + col];
+    uint4 weights[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) weights[j] = w[(expert0 + j * 8 + q) * (H / 8) + col];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const uint4 g = weights[j];
+      float dot[2][4];
+#pragma unroll
+      for (int half = 0; half < 2; ++half) {
+        asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};"
+            : "=f"(dot[half][0]), "=f"(dot[half][1]), "=f"(dot[half][2]), "=f"(dot[half][3])
+            : "r"(half ? a.z : a.x), "r"(half ? b.z : b.x), "r"(half ? a.w : a.y), "r"(half ? b.w : b.y),
+              "r"(half ? g.z : g.x), "r"(half ? g.w : g.y), "f"(0.f));
+      }
+#pragma unroll
+      for (int i = 0; i < 4; ++i) sum[j][i] += dot[0][i] + dot[1][i];
+    }
+  }
+  __shared__ float4 partial[kWarps][4 * 32];
+#pragma unroll
+  for (int j = 0; j < 4; ++j)
+    partial[warp][j * 32 + lane] = make_float4(sum[j][0], sum[j][1], sum[j][2], sum[j][3]);
+  __syncthreads();
+  if (warp >= 4) return;
+  double total[4]{};
+#pragma unroll
+  for (int j = 0; j < kWarps; ++j) {
+    const float4 v = partial[j][warp * 32 + lane];
+    total[0] += v.x;
+    total[1] += v.y;
+    total[2] += v.z;
+    total[3] += v.w;
+  }
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const int row = row0 + q + 8 * (i / 2), e = expert0 + warp * 8 + 2 * t + i % 2;
+    if (row < tokens) {
+      const float score = sqrt_softplus_acc(static_cast<float>(total[i]));
+      scores[row * E + e] = score;
+      biased[row * E + e] = score + bias[e];
+    }
+  }
+}
+
+// The Flash gate is nearly 4 MiB. Adjacent warps apply the same weight
+// rows to different token groups while the weights are hot. Each lane
+// still visits eight consecutive BF16 values at a time in increasing
+// order, then the warp uses the same shuffle tree as the scalar router.
+template <int Rows, int Experts, int Warps>
+__global__ __launch_bounds__(32 * Warps) void flash_decode_router_dots_kernel(
+    const uint16_t* __restrict__ hidden, const uint16_t* __restrict__ gate, const float* __restrict__ bias,
+    float* __restrict__ scores, float* __restrict__ biased, int tokens) {
+  dgpp_pdl_wait();
+  constexpr int H = 5120, E = 384;
+  static_assert(E % Experts == 0);
+  const int lane = threadIdx.x % 32;
+  const int warp = blockIdx.x * Warps + threadIdx.x / 32;
+  const int groups = (tokens + Rows - 1) / Rows;
+  const int e0 = warp / groups * Experts, r0 = (warp % groups) * Rows;
+  if (e0 >= E) return;
+  float dot[Rows][Experts]{};
+#pragma unroll (Experts == 2 ? 2 : 1)
+  for (int col = lane; col < H / 8; col += 32) {
+    uint4 a[Rows], b[Experts];
+#pragma unroll
+    for (int r = 0; r < Rows; ++r)
+      a[r] = reinterpret_cast<const uint4*>(hidden)[min(r0 + r, tokens - 1) * (H / 8) + col];
+#pragma unroll
+    for (int e = 0; e < Experts; ++e)
+      b[e] = reinterpret_cast<const uint4*>(gate)[(e0 + e) * (H / 8) + col];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      float w[Experts];
+#pragma unroll
+      for (int e = 0; e < Experts; ++e)
+        w[e] = bf16_bits_to_float(reinterpret_cast<const uint16_t*>(&b[e])[j]);
+#pragma unroll
+      for (int r = 0; r < Rows; ++r) {
+        const float x = bf16_bits_to_float(reinterpret_cast<const uint16_t*>(&a[r])[j]);
+#pragma unroll
+        for (int e = 0; e < Experts; ++e) dot[r][e] = __fmaf_rn(x, w[e], dot[r][e]);
+      }
+    }
+  }
+#pragma unroll
+  for (int r = 0; r < Rows; ++r) {
+#pragma unroll
+    for (int e = 0; e < Experts; ++e) {
+      float d = dot[r][e];
+#pragma unroll
+      for (int off = 16; off > 0; off >>= 1) d += __shfl_xor_sync(0xffffffffu, d, off);
+      if (lane == 0 && r0 + r < tokens) {
+        const float score = sqrt_softplus_acc(d);
+        const int at = (r0 + r) * E + e0 + e;
+        scores[at] = score;
+        biased[at] = score + bias[e0 + e];
+      }
+    }
+  }
+}
+
 template <int kMode>
 void launch_router_mode(const uint16_t* hidden, const uint16_t* gate,
                         const float* bias, int32_t* ids, float* weights,
@@ -961,7 +1087,18 @@ void launch_router_mode(const uint16_t* hidden, const uint16_t* gate,
   // against the tile's ~15 (2026-10-23). The fused select's counters stay
   // at rest when this branch runs.
   if (allow_tiled && vector_loads && tokens >= kRouterTileTokens) {
-    if (tokens <= kRouterTileNarrowTokens)
+    if (kMode == kRouterSqrtSoftplus && cfg.hidden == 5120 && cfg.n_experts == 384 &&
+        tokens > 16 && tokens <= kRouterTileNarrowTokens) {
+      const auto launch = [&]<int Rows, int Experts, int Warps>() {
+        const int warps = ((tokens + Rows - 1) / Rows) * (384 / Experts);
+        flash_decode_router_dots_kernel<Rows, Experts, Warps><<<(warps + Warps - 1) / Warps, 32 * Warps, 0, stream>>>(
+            hidden, gate, bias, scores, biased, tokens);
+        DGPP_CUDA_OK(cudaGetLastError());
+      };
+      if (tokens <= 32) launch.template operator()<4, 2, 4>();
+      else if (tokens <= 48) launch.template operator()<4, 4, 4>();
+      else launch.template operator()<8, 4, 4>();
+    } else if (tokens <= kRouterTileNarrowTokens)
       launch_router_dots_tiled<kMode, kRouterTileExpertsNarrow>(hidden, gate, bias, scores, biased, tokens, cfg.hidden,
                                                                 cfg.n_experts, stream);
     else
@@ -1004,7 +1141,7 @@ void launch_moe_router(const uint16_t* hidden, const uint16_t* gate,
                        const float* bias, int32_t* ids, float* weights,
                        float* scores, float* biased, const MoeConfig& cfg,
                        int tokens, cudaStream_t stream, int* counters,
-                       bool allow_tiled) {
+                       bool allow_tiled, bool native_prefill) {
   MoeConfig::validate_config(cfg);
   if (tokens <= 0) return;
   const bool softmax = cfg.router_mode == MoeRouterMode::SoftmaxTopk;
@@ -1012,6 +1149,18 @@ void launch_moe_router(const uint16_t* hidden, const uint16_t* gate,
                     /*bias_required=*/!softmax);
   if (cfg.n_experts > 65535 || tokens > 65535)
     throw std::invalid_argument("moe_router: grid dimension overflow");
+  if (native_prefill && allow_tiled && !counters && cfg.router_mode == MoeRouterMode::SqrtSoftplusBias &&
+      cfg.hidden == 5120 && cfg.n_experts == 384 && cfg.top_k == 6 && aligned16(hidden) && aligned16(gate)) {
+    flash_prefill_router_dots_kernel<<<dim3(12, (tokens + 15) / 16), 512, 0, stream>>>(
+        hidden, gate, bias, scores, biased, tokens);
+    DGPP_CUDA_OK(cudaGetLastError());
+    const size_t sel_smem = 2 * static_cast<size_t>(cfg.n_experts) * sizeof(float);
+    moe_router_select_kernel<kRouterSqrtSoftplus><<<tokens, kRouterSelectThreads, sel_smem, stream>>>(
+        scores, biased, ids, weights, tokens, cfg.n_experts, cfg.top_k,
+        cfg.routed_scaling_factor, cfg.norm_topk_prob ? 1 : 0);
+    DGPP_CUDA_OK(cudaGetLastError());
+    return;
+  }
   if (softmax)
     launch_router_mode<kRouterSoftmax>(hidden, gate, bias, ids, weights, scores, biased,
                                        cfg, tokens, stream, counters, allow_tiled);
@@ -1779,6 +1928,56 @@ void launch_moe_segment(const int32_t* ids, int tokens, int top_k,
 
 namespace {
 
+// The six routed BF16 rows and the shared row of a Flash prefill.
+// Rank the slots once per tile and reuse the row addresses and weights
+// across all 1024 columns. Equal expert ids retain their input order.
+__global__ void flash_accum_ordered_kernel(uint16_t* __restrict__ out, const uint16_t* __restrict__ down,
+                                           size_t stride, const int32_t* __restrict__ slot_row,
+                                           const int32_t* __restrict__ ids, const float* __restrict__ weights,
+                                           int shared_row0, int hidden, const int64_t* __restrict__ positions) {
+  dgpp_pdl_wait();
+  const int token = blockIdx.y;
+  const int h = (blockIdx.x * blockDim.x + threadIdx.x) * 8;
+  auto* dst = reinterpret_cast<uint4*>(out + static_cast<size_t>(token) * hidden);
+  if (positions && positions[token] < 0) {
+    if (h < hidden) dst[h / 8] = uint4{};
+    return;
+  }
+  __shared__ int row[6];
+  __shared__ float w[6];
+  if (threadIdx.x < 6) {
+    const int j = threadIdx.x, slot = token * 6 + j, key = ids[slot];
+    int rank = 0;
+#pragma unroll
+    for (int b = 0; b < 6; ++b) {
+      const int other = ids[token * 6 + b];
+      rank += other < key || (other == key && b < j);
+    }
+    row[rank] = slot_row[slot];
+    w[rank] = weights[slot];
+  }
+  __syncthreads();
+  if (h >= hidden) return;
+  uint4 values[7];
+#pragma unroll
+  for (int j = 0; j < 7; ++j) {
+    const int r = j == 6 ? shared_row0 + token : row[j];
+    values[j] = *reinterpret_cast<const uint4*>(down + static_cast<size_t>(r) * stride + h);
+  }
+  uint4 result;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    float acc = 0.f;
+#pragma unroll
+    for (int j = 0; j < 7; ++j) {
+      const float v = bf16_bits_to_float(reinterpret_cast<const uint16_t*>(&values[j])[i]);
+      acc = __fmaf_rn(j == 6 ? 1.f : w[j], v, acc);
+    }
+    reinterpret_cast<uint16_t*>(&result)[i] = float_to_bf16_bits(acc);
+  }
+  dst[h / 8] = result;
+}
+
 template <class OutT, class DownT = float>
 void launch_accum_ordered_t(OutT* out, const DownT* down, size_t down_stride,
                             const int32_t* slot_row, const int32_t* slot_ids,
@@ -1789,6 +1988,16 @@ void launch_accum_ordered_t(OutT* out, const DownT* down, size_t down_stride,
     throw std::invalid_argument("moe accum ordered: null pointer");
   if (top_k < 1 || top_k > kAccumMaxTopK)
     throw std::invalid_argument("moe accum ordered: top_k outside [1, 16]");
+  if constexpr (std::is_same_v<OutT, uint16_t> && std::is_same_v<DownT, uint16_t>) {
+    if (top_k == 6 && shared_row0 >= 0 && hidden == 5120 && tokens <= 65535 &&
+        down_stride % 8 == 0 && aligned16(out) && aligned16(down)) {
+      constexpr int threads = 128;
+      flash_accum_ordered_kernel<<<dim3(hidden / (threads * 8), tokens), threads, 0, stream>>>(
+          out, down, down_stride, slot_row, slot_ids, slot_w, shared_row0, hidden, positions);
+      DGPP_CUDA_OK(cudaGetLastError());
+      return;
+    }
+  }
   const int64_t n = static_cast<int64_t>(tokens) * hidden;
   const int64_t blocks = (n + kElemThreads - 1) / kElemThreads;
   moe_accum_ordered_kernel<OutT, DownT><<<static_cast<int>(blocks), kElemThreads, 0, stream>>>(
@@ -1885,12 +2094,13 @@ void check_slot_args(const void* x, const int32_t* ids,
 }  // namespace
 
 void launch_mxfp4_pair_order(const int32_t* ids, int32_t* order, int32_t* pairs, int tokens,
-                              int experts, const int64_t* positions, cudaStream_t stream) {
-  if (tokens <= 0 || tokens > 1024 / 7 || !ids || !order || !pairs)
+                              int routed, int experts, const int64_t* positions, cudaStream_t stream) {
+  if ((routed != 3 && routed != 6) || tokens <= 0 || tokens > 1024 / (routed + 1) ||
+      !ids || !order || !pairs)
     throw std::invalid_argument("mxfp4_pair_order: invalid shape or missing buffer");
-  const int slots = tokens * 7;
+  const int slots = tokens * (routed + 1);
   moe_slot_order_kernel<true><<<1, slots, 3 * slots * sizeof(int32_t), stream>>>(
-      ids, order, pairs, slots, 6, experts, 0, positions, 0, experts, 0);
+      ids, order, pairs, slots, routed, experts, 0, positions, 0, experts, 0);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 

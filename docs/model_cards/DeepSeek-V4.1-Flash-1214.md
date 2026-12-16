@@ -3,29 +3,39 @@
 The [four-node template](../../deploy/cluster_deepseek-v4.1-flash-1214_mxfp4-fp8_w4.example.json)
 serves text and tool calls from
 [deepseek-ai/DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214).
-It uses the 1017 release's native MXFP4
-expert and FP8 projection kernels. Eight request slots share 1,048,576 KV
-tokens. The template keeps bounded prefill with native activations,
-512 index selections per query and a 14 GiB prefix cache on each rank.
+Eight request slots share 1,048,576 KV tokens. Each query selects up
+to 512 index entries. The template reserves 1 GiB per rank for prefix
+snapshots and uses bounded prefill with native activations.
+
+## Four-node prefill
+
+The template lets an idle server prefill up to 17,408 tokens in one
+pass. An active decode batch uses the smaller busy budget. With
+`engine.prefill_replicate_attention` enabled, each rank holds all
+encoder head shards for prefill and computes the attention outputs
+for its own query rows. Decode continues to partition the heads
+across ranks. The extra weights and the larger prefill workspace
+leave less memory for prefix snapshots. The KV pool is unchanged.
+
+The template sets `engine.bulk_pace_gbps` to 30 per queue pair on
+the two-rail deployment. Omit this setting to derive the rate from
+the port speed and cluster topology.
 
 ## DSpark verification
 
-The checkpoint drafts five tokens per step. The template enables
-`engine.mtp_schedule_per_request` with `engine.mtp_schedule_min_depth` set
-to 0. Within a decode batch, one request can verify all five drafts
-while another verifies just its pending token. The scheduler uses the
-checkpoint's confidence predictions and the 1017 timing estimates to
-decide which draft rows to verify. Steps that also prefill prompts use
-one depth for the batch.
+The template enables `engine.mtp_schedule_per_request` and allows
+zero to seven draft tokens per step. One request can verify all
+seven drafts while another verifies just its pending token. The
+greedy scheduler uses the confidence prediction and the gap between
+the two highest draft scores. A single request can also shorten
+the next draft block. Steps that also prefill prompts use one
+depth for the batch.
 
-Use v0.4.6 or later on every rank for the eight-slot template. Older
-servers run out of collective graph IDs at eight slots with all six
-depth choices. Existing six-slot deployments can upgrade in place.
-To adopt the new capacity, set `engine.max_concurrency` to 8 after
-upgrading all four ranks. The resident images and Engram files are
-unchanged. On earlier releases use the template supplied with the
-server. The v0.4.3 template checks up to four drafts at one depth per
-batch.
+Use the server and template from the same release on all four ranks.
+The v0.4.6 template used five draft tokens and a 14 GiB prefix cache.
+Existing deployments can retain those settings. The resident images
+and Engram files are unchanged. See the [four-node measurements](../experiments/flash-1214-decode.md)
+for the development workload and timing comparisons.
 
 ## Prepare the checkpoint
 

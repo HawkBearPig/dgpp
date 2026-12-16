@@ -707,7 +707,7 @@ void SessionModel<D>::init_session(const SessionParams& p) {
   eos_ = p.eos;
   max_context_ = std::min<int64_t>(max_cache_tokens_, p.max_position_embeddings);
   {
-    const int chunk = D::prefill_chunk_tokens();
+    const int chunk = prefill_chunk_for(derived());
     chunk_tokens_ = max_tokens_ >= chunk ? chunk : (max_tokens_ / snapshot_align_) * snapshot_align_;
   }
   const size_t R = static_cast<size_t>(max_requests_);
@@ -1163,6 +1163,11 @@ bool SessionModel<D>::session_prefill_advance(PrefillCursor& cursor, int64_t chu
   const int64_t budget = chunk_tokens == 0 ? cursor.budget_tokens : chunk_tokens;
   if (budget < snapshot_align_ || budget > max_tokens_ || budget % snapshot_align_ != 0)
     throw std::invalid_argument("session_prefill_advance: chunk budget must fit max_tokens and snapshot alignment");
+  if constexpr (requires { derived().prefill_snapshot_suffix(cursor, 0, 0); }) {
+    const auto n = cursor.next_end(budget) - cursor.next;
+    if (derived().prefill_snapshot_suffix(cursor, n, budget))
+      return session_prefill_advance_group(std::vector<PrefillCursor*>{&cursor}, {budget}).front();
+  }
   if (cursor.suspended) {
     push_position(cursor.req);
     if (mtp_) push_mtp_position(cursor.req);
@@ -1679,7 +1684,10 @@ void SessionModel<D>::session_attach(int req, const void* src, const SessionSnap
   if (src == nullptr) throw std::invalid_argument("session_attach: null buffer");
   open_slot(req);
   const uint8_t* d = static_cast<const uint8_t*>(src);
-  derived().read_state_snapshot(req, d);
+  if constexpr (requires { derived().read_state_snapshot(req, d, meta.position); })
+    derived().read_state_snapshot(req, d, meta.position);
+  else
+    derived().read_state_snapshot(req, d);
   d += derived().snapshot_state_bytes();
   if (mtp_) {
     derived().read_draft_snapshot(req, d);
