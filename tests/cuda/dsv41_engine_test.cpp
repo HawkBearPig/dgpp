@@ -398,7 +398,16 @@ void rank_work_mtp(int r, const Dsv41TextConfig& cfg, const std::string& dir, co
       require(!mtp_engine.prefix_info().body_snapshots,
               "bounded graph prefill keeps its decoder spans");
       mtp.set_prefill_bounded(false);
+      // A final prefill pick must leave the drafter at its prefill
+      // position. Reopening this slot below must draft normally.
+      mtp_engine.configure_output_budget(0, 1);
+      require(mtp_engine.prefill(0, A) == out->ea.front(), "one-token request differs from plain decode");
+      mtp_engine.reserve(0, static_cast<int64_t>(A.size()) + 1);
+      require(mtp.session_draft_position(0) == static_cast<int64_t>(A.size()) - 1,
+              "one-token request launched an unused draft");
+      mtp_engine.close(0);
       out->ma.push_back(mtp_engine.prefill(0, A));
+      require(mtp.session_draft_position(0) == static_cast<int64_t>(A.size()), "reused slot needs a draft");
       mtp_engine.reserve(0, static_cast<int64_t>(A.size()) + kSteps + 2 + depth);
       while (out->ma.size() < static_cast<size_t>(kSteps) + 1) {
         const std::vector<int32_t> t = mtp_engine.step(0);

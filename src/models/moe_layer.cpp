@@ -2013,35 +2013,41 @@ void MoeLayer::enqueue_decode_impl(const uint16_t* hidden, uint16_t* out_bf16,
   const float* sh_down_s = sh_args ? w_.shared[2].scales : nullptr;
   // Multi-token batches (a speculative verify) run their slots in
   // expert order so an expert two rows share is read from DRAM once (see
-  // launch_moe_slot_order); one token has nothing to share. EXL3 tiles
-  // whole runs. Flash TP4 can share an MXFP4 load across two adjacent
-  // slots of a run once there are enough rows to pay for the extra work.
-  // The three-expert draft has fewer opportunities for reuse at
-  // small widths. Below 20 rows its slot kernel is typically faster.
-  const bool pair_target = K == 6 && E == 384 && tokens >= 2;
-  const bool pair_draft = K == 3 && E == 128 && tokens >= 20;
-  const bool mx_pairs = (pair_target || pair_draft) && !slot_shared && H == 5120 && I_r == 576 &&
-                        fp4 && fp4_group_of(w_) == kMxfp4Group;
+  // launch_moe_slot_order). EXL3 tiles whole runs. Pair kernels share the
+  // weight loads and expansion across two consecutive slots of a run.
+  // The three-route draft needs a longer batch to amortize pairing.
+  MoePairKernel pair_kernel = nullptr;
+  if (fp4 && !tiled_mxfp4_ && !slot_shared && tokens >= 2) {
+    const int group = fp4_group_of(w_);
+    if (group == kFp4Group || (K == 6 && E == 384) || (K == 3 && E == 128 && tokens >= 20))
+      pair_kernel = select_moe_fp4_pairs(tokens, K, H, I_r, group);
+  } else if (packq && !slot_shared && !w_.routed_hadamard32()) {
+    const auto& gate = w_.experts_packed[0];
+    pair_kernel = select_moe_int4_pairs(tokens, K, H, I_r, gate.bits, gate.scale_fmt);
+  }
   const int32_t* order = nullptr;
   const int32_t* runs = nullptr;
   // ... and the shared expert's slots run beside the first routed ones
   // (one token included: its shared slot would be the launch's tail too),
   // except in the EXL3 chain, whose run form wants them adjacent.
   const bool shared_early = cfg_.shared_slots_early && slot_shared && !exl3;
+  // Mixed346 keeps the same pairs across the intervening quantization.
+  const bool m346_pairs = shared_early && packq && w_.routed_activation_int8() && tokens >= 4 &&
+                          Mixed346Pairs::supports(H, I_r, I_s, K);
   if (tiled_mxfp4_) {
     if (slot_shared) throw std::logic_error("MoeLayer: tiled MXFP4 needs a separate shared expert");
-  } else if (mx_pairs) {
-    launch_mxfp4_pair_order(d_ids_, d_slot_order_, d_slot_runs_, tokens, K, E, positions, stream);
+  } else if (pair_kernel || m346_pairs) {
+    launch_moe_pair_order(d_ids_, d_slot_order_, d_slot_runs_, tokens, K, E, positions, stream, m346_pairs);
+    order = d_slot_runs_;
   } else if (tokens > 1 || shared_early || positions) {
     launch_moe_slot_order(d_ids_, d_slot_order_, slots, K, E, stream, shared_early,
                           exl3 ? d_slot_runs_ : nullptr, positions);
     order = d_slot_order_;
     if (exl3) runs = d_slot_runs_;
   }
-  // Without the shared expert in the slots the order's first tokens * K
-  // positions are the routed slots (the expert order sorts the shared ones
-  // last; one row's identity order has them first too): the fp4 launches'
-  // grids cover those alone.
+  // Expert order keeps shared slots last, including in the identity
+  // order for one token. When the shared expert runs separately, FP4
+  // and FP8 only need blocks for the routed prefix.
   const int live_slots = slot_shared ? slots : tokens * K;
   // Gate + up + swiglu in one launch (bit-identical to the three-launch
   // chain — see the launcher). Per-slot bounds are consumed downstream
@@ -2054,9 +2060,9 @@ void MoeLayer::enqueue_decode_impl(const uint16_t* hidden, uint16_t* out_bf16,
     const auto* packed = tiled_scales_ && table_slot >= 0 ? tiled_scales_ + table_slot * kFlashScaleBytesPerLayer : nullptr;
     launch_mxfp4_tiled(hidden, d_ids_, positions, table, d_slot_act_, d_slot_down_, d_hidden_rot_, tokens,
                         K, cfg_.swiglu_limit, stream, packed);
-  } else if (mx_pairs) {
-    launch_mxfp4_pairs(hidden, d_ids_, d_slot_runs_, table, d_slot_act_, d_slot_down_, d_tile_counter_,
-                       tokens, K, cfg_.swiglu_limit, stream);
+  } else if (pair_kernel) {
+    pair_kernel(hidden, d_ids_, order, table, d_slot_act_, d_slot_down_, d_tile_counter_,
+                tokens, cfg_.swiglu_limit, stream);
   } else if (exl3) {
     // The EXL3 chain (kernels/exl3_gemv.hpp): the token rows rotated once
     // per slot by its expert's gate and up suh, gate + up + SwiGLU per
@@ -2104,12 +2110,12 @@ void MoeLayer::enqueue_decode_impl(const uint16_t* hidden, uint16_t* out_bf16,
       hidden_codes_ready_ = false;
       launch_moe_slot_gate_up_swiglu_m346(hidden, H, d_hidden_q_, static_cast<size_t>(H), d_hidden_qs_,
                                           static_cast<size_t>(H / 128), d_ids_, order, table, I_r, H, I_s,
-                                          d_slot_act_, I_r, slots, K, cfg_.swiglu_limit, stream, sbase);
+                                          d_slot_act_, I_r, slots, K, cfg_.swiglu_limit, stream, sbase, m346_pairs);
       launch_hadamard32_quant_int8_rows(d_slot_act_, static_cast<size_t>(I_r), d_act_q_, static_cast<size_t>(I_r),
                                         d_act_qs_, static_cast<size_t>(I_r / 128), slots, I_r, K + 1, stream);
       launch_moe_slot_down_m346(d_slot_act_, I_r, d_act_q_, static_cast<size_t>(I_r), d_act_qs_,
                                 static_cast<size_t>(I_r / 128), d_ids_, order, table, H, I_r, N_s, d_slot_down_, H,
-                                slots, K, stream, sbase);
+                                slots, K, stream, sbase, m346_pairs);
     } else {
     if (rot)
       launch_hadamard32_rows(hidden, static_cast<size_t>(H), d_hidden_rot_, static_cast<size_t>(H),
@@ -2138,7 +2144,7 @@ void MoeLayer::enqueue_decode_impl(const uint16_t* hidden, uint16_t* out_bf16,
     } else if (!gate_fp4 && !up_fp4) {
       launch_moe_slot_gate_up_swiglu(
           hidden, H, d_ids_, order, table, I_r, H, I_s, K_s, sh_gate_p, sh_gate_s,
-          sh_up_p, sh_up_s, d_slot_act_, I_r, slots, K, cfg_.swiglu_limit, stream, sh_rs,
+          sh_up_p, sh_up_s, d_slot_act_, I_r, live_slots, K, cfg_.swiglu_limit, stream, sh_rs,
           sh_cs);
     } else {
       launch_moe_slot_gate_up_swiglu_mixed(hidden, H, d_ids_, order, table, I_r, H, I_s, K_s, sh_gate_p, sh_gate_s,
@@ -2151,15 +2157,15 @@ void MoeLayer::enqueue_decode_impl(const uint16_t* hidden, uint16_t* out_bf16,
                                stream, shared_view_base, fp4_group, sh_rs, sh_cs, d_tile_counter_, live_slots);
     else
       launch_moe_slot_down(d_slot_act_, I_r, d_ids_, order, table, H, I_r, N_s,
-                           I_s, sh_down_p, sh_down_s, d_slot_down_, H, slots, K,
+                           I_s, sh_down_p, sh_down_s, d_slot_down_, H, live_slots, K,
                            stream, sh_rs, sh_cs);
   } else {
     launch_moe_slot_gate_up_swiglu(
         hidden, H, d_ids_, order, table, I_r, H, I_s, K_s, sh_gate_p, sh_gate_s,
-        sh_up_p, sh_up_s, d_slot_act_, I_r, slots, K, cfg_.swiglu_limit, stream, sh_rs,
+        sh_up_p, sh_up_s, d_slot_act_, I_r, live_slots, K, cfg_.swiglu_limit, stream, sh_rs,
         sh_cs);
     launch_moe_slot_down(d_slot_act_, I_r, d_ids_, order, table, H, I_r, N_s,
-                         I_s, sh_down_p, sh_down_s, d_slot_down_, H, slots, K,
+                         I_s, sh_down_p, sh_down_s, d_slot_down_, H, live_slots, K,
                          stream, sh_rs, sh_cs);
   }
   if (shared_aside) DGPP_CUDA_OK(cudaStreamWaitEvent(stream, sh_join_));

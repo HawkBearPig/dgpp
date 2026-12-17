@@ -450,6 +450,55 @@ DGPP_TEST(verify_schedule_progress_tracks_physical_slots_and_limits) {
   require(weights().empty() && available[0] == 7, "unknown budget leaves the entire batch alone");
 }
 
+DGPP_TEST(verify_schedule_weighted_rows_match_exhaustive_prefix_search) {
+  // The graph grid can leave holes between attainable totals. Compare
+  // with every legal split of each total, including very short budgets.
+  uint64_t rng = 0x31bbd46a1120ULL;
+  const auto draw = [&](int n) { return static_cast<int>(next_random(&rng) % n); };
+  for (int iter = 0; iter < 2048; ++iter) {
+    constexpr int slots = 3;
+    const int block = 2 + draw(6);
+    auto totals = dgpp::verify_rows_totals(slots, block, slots + draw(slots * block + 1));
+    const float cost = static_cast<float>(draw(100)) / 100.f;
+    dgpp::VerifyProgress progress[5]{};
+    const int requests[slots] = {4, 0, 2};
+    int available[slots], depths[slots];
+    float scores[slots][7];
+    const float* conf[slots];
+    for (int s = 0; s < slots; ++s) {
+      auto& p = progress[requests[s]];
+      p.record(1 + draw(block));
+      p.remaining = 1 + draw(2 * block);
+      available[s] = draw(block + 1);
+      for (int i = 0; i < block; ++i) scores[s][i] = logit(0.01 * (1 + draw(99)));
+      conf[s] = scores[s];
+    }
+    auto weights = dgpp::verify_row_priorities(progress, requests, available);
+    const int rows = dgpp::scheduled_verify_rows_batch(conf, slots, block, available, 1.f, cost, nullptr,
+                                                       totals.data(), static_cast<int>(totals.size()), depths,
+                                                       weights.data());
+    const auto legal = [&](int n) { return std::binary_search(totals.begin(), totals.end(), n); };
+    require(legal(rows) && rows == depths[0] + depths[1] + depths[2], "missing graph for chosen depths");
+    double gain[slots][8]{};
+    double actual = 0.;
+    for (int s = 0; s < slots; ++s) {
+      require(depths[s] >= 0 && depths[s] <= available[s] && depths[s] < progress[requests[s]].remaining,
+              "too many drafts requested");
+      double survival = 1.;
+      for (int i = 0; i < available[s]; ++i) {
+        survival /= 1. + std::exp(-static_cast<double>(scores[s][i]));
+        gain[s][i + 1] = gain[s][i] + weights[s] * survival - cost;
+      }
+      actual += gain[s][depths[s]];
+    }
+    for (int a = 0; a <= available[0]; ++a)
+      for (int b = 0; b <= available[1]; ++b)
+        for (int c = 0; c <= available[2]; ++c)
+          if (legal(a + b + c))
+            require(actual + 1.e-10 >= gain[0][a] + gain[1][b] + gain[2][c], "better legal prefix split");
+  }
+}
+
 DGPP_TEST(verify_schedule_priority_applies_once_to_the_whole_prefix) {
   const std::vector<float> logits(3, logit(0.5));
   const float* conf[] = {logits.data(), logits.data()};

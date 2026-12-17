@@ -1095,8 +1095,8 @@ void GlmDiagnosticModel::session_graph_capture_batch_inputs(int rows_per_request
   // the batch families — as engine/session_model.hpp): every slot keeps
   // its persistent feed at `feed_rows` rows (the whole block), a variant
   // verifying rows_per_request < feed_rows rows per slot reads them
-  // compacted (spec_gather_feed), and the draft writes the block's
-  // full width back. The feeds sit behind the decode rows at kSpecRows per
+  // compacted (spec_gather_feed), and the draft updates the prefix
+  // it produces. The feeds sit behind the decode rows at kSpecRows per
   // slot.
   if (feed_rows < 0 || feed_rows > kSpecRows || (feed_rows > 0 && feed_rows < rows_per_request) ||
       (feed_rows > 0 && requests * feed_rows > max_requests_ * kSpecRows))

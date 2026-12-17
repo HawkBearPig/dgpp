@@ -3,7 +3,7 @@
 //   D[m, n] = Act[m, k] x W[n, k]^T
 // with W a compressed-tensors pack-quantized matrix (int4 or int8 codes
 // packed in I32 words [n, k*bits/32], one bf16 scale per 64 codes along k)
-// and bf16 activations. Rows are chunked four at a time through the same
+// and bf16 activations. Row tiles of up to eight use the same
 // core the MoE slot kernels use (packq_gemv.cuh), so every output row is
 // bitwise invariant to m and to the launcher — the test's reference for
 // the grouped and slot paths, and the oracle's subject.

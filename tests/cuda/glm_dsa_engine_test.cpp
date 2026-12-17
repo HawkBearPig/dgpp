@@ -668,6 +668,8 @@ void rank_work_sched(int r, const GlmDsaTextConfig& cfg, const std::string& dir,
         ++out->steps_a;
       }
       out->sa.resize(static_cast<size_t>(kSteps) + 1);
+      if (max_live > 0 && max_options == 1)
+        require(step == 0, "a single policy option never requests confidence for a depth decision");
       eng.close(0);
       // B (slot 1) and C (slot 2) in the batch under forced per-slot depths:
       // the batch takes the deeper, so both batch variants replay.

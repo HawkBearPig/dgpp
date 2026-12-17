@@ -125,14 +125,16 @@ struct DevMatrix {
   }
 };
 
-std::vector<uint16_t> run_bf16(const Problem& p) {
+std::vector<uint16_t> run_bf16(const Problem& p, int padding = 0) {
   DevMatrix w(p);
   uint16_t* act = nullptr;
   uint16_t* out = nullptr;
-  DGPP_CUDA_OK(cudaMallocManaged(&act, p.act.size() * 2));
+  const size_t stride = p.k + padding;
+  DGPP_CUDA_OK(cudaMallocManaged(&act, p.m * stride * 2));
   DGPP_CUDA_OK(cudaMallocManaged(&out, static_cast<size_t>(p.m) * p.n * 2));
-  std::memcpy(act, p.act.data(), p.act.size() * 2);
-  dgpp::launch_packq_gemv_bf16(act, p.k, w.view, out, p.m, p.n, p.k, nullptr);
+  for (int r = 0; r < p.m; ++r)
+    std::memcpy(act + r * stride, p.act.data() + r * p.k, p.k * 2);
+  dgpp::launch_packq_gemv_bf16(act, stride, w.view, out, p.m, p.n, p.k, nullptr);
   DGPP_CUDA_OK(cudaDeviceSynchronize());
   std::vector<uint16_t> got(static_cast<size_t>(p.m) * p.n);
   std::memcpy(got.data(), out, got.size() * 2);
@@ -791,6 +793,19 @@ DGPP_TEST(packq_gemv_rows_are_independent_of_row_count) {
       }
     }
   std::printf("[ OK ] packq gemv rows independent of m through m=8 chunks\n");
+}
+
+DGPP_TEST(packq_gemv_int8_decode_tiles_match_staged_rows) {
+  for (int k : {2048, 4096, 6144}) {
+    for (int m : {7, 8, 9, 12, 15, 16, 19, 32}) {
+      const Problem p = make_problem(8, m, 133, k, 0xFEED + k + m);
+      const auto b = run_bf16(p);
+      require(b == run_bf16(p, 16), "contiguous int8 decode matches padded rows");
+      const auto f = run_f32(p);
+      for (size_t i = 0; i < b.size(); ++i)
+        require(dgpp::float_to_bf16_bits(f[i]) == b[i], "int8 decode rounds exactly once");
+    }
+  }
 }
 
 DGPP_TEST(packq_gemv_f32_epilogue_is_the_unrounded_bf16) {

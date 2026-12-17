@@ -276,32 +276,6 @@ __device__ __forceinline__ void consume_chunk_mx(const uint4& wchunk, uint32_t s
   }
 }
 
-// A lane reads four 16-byte vectors per chunk. For a full warp per
-// row, permute the four vectors so each eight-lane transaction reads
-// all 32 shared banks. The permutation is its own inverse.
-__device__ __forceinline__ int swizzled_vector(int i) { return i ^ ((i >> 3) & 3); }
-
-// The 32 activation elements a chunk multiplies, per staged row: four
-// uint4 out of shared memory — loaded once per chunk column and reused
-// across the warp's row steps (2026-09-08: hardware counters put the
-// fp4 core's stalls on the shared-memory pipe — two codes per weight byte
-// is twice the activation traffic per byte of the fp8 core's, and the
-// per-step re-read doubled it again).
-template <int kRows, bool Swizzled = false>
-__device__ __forceinline__ void load_window(const uint16_t* __restrict__ sx,
-                                            int k, int e0,
-                                            uint4 (&xv)[kRows][4]) {
-#pragma unroll
-  for (int r = 0; r < kRows; ++r) {
-    const uint4* xp = reinterpret_cast<const uint4*>(sx + static_cast<size_t>(r) * k);
-#pragma unroll
-    for (int q = 0; q < 4; ++q) {
-      const int i = e0 / 8 + q;
-      xv[r][q] = xp[Swizzled ? swizzled_vector(i) : i];
-    }
-  }
-}
-
 // The decode of a byte (two codes): the hardware e2m1x2 -> f16x2
 // conversion (one F2FP on sm_121a; cuda_fp4.h's software form elsewhere),
 // then one f16x2 multiply by the group's scale. The product is exact in
@@ -454,7 +428,7 @@ __device__ __forceinline__ void consume_pass(const PassLoads<NC>& L,
   for (int c = 0; c < NC; ++c) {
     const int e0 = ((C0 + c) * G::lanes_per_row + lig) * kCodesPerChunk;
     uint4 xv[kRows][4];
-    load_window<kRows>(sx, K, e0, xv);
+    gemv::load_window<kRows>(sx, K, e0, xv);
 #pragma unroll
     for (int st = 0; st < kSteps; ++st) {
       const int row = row_base + st * G::rows_per_step + group;
@@ -552,7 +526,7 @@ __device__ __forceinline__ void consume_pass_pair(const PassLoads<NC>& L0, const
   for (int c = 0; c < NC; ++c) {
     const int e0 = ((C0 + c) * G::lanes_per_row + lig) * kCodesPerChunk;
     uint4 xv[kRows][4];
-    load_window<kRows, Swizzled>(sx, K, e0, xv);
+    gemv::load_window<kRows, Swizzled>(sx, K, e0, xv);
 #pragma unroll
     for (int st = 0; st < kSteps; ++st) {
       const int row = row_base + st * G::rows_per_step + group;

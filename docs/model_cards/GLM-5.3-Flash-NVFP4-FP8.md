@@ -64,9 +64,11 @@ FP8 weights elsewhere retain the source release's `weight` and
 
 ## Running the checkpoint
 
-The recorded serving configuration is world size 4: four DGX Spark (GB10)
-nodes, one rank per node, using tensor parallelism over RoCE. Other world
-sizes have not been validated for this checkpoint.
+The two- and four-node DGX Spark examples use one rank per node and
+tensor parallelism over RoCE. Both serve four requests at once. With
+one or two active requests, MTP drafts two tokens per step. With three
+or four, it drafts one. When the batch shrinks again, the next step
+checks the one available draft before filling both positions.
 
 In the DGPP repository, configure node addresses and SSH access in `.env`,
 then download once on rank 0 and sync the checkpoint to peers:

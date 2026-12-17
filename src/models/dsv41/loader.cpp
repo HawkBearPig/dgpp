@@ -11,11 +11,11 @@
 #include <cstring>
 #include <filesystem>
 #include <stdexcept>
-#include <thread>
 
 #include "common/cuda_check.hpp"
 #include "common/log.hpp"
 #include "loaders/ngram_cache.hpp"
+#include "loaders/ngram_gather.hpp"
 #include "models/dsv41/engram_tables.hpp"
 
 namespace dgpp {
@@ -962,57 +962,15 @@ const uint8_t* Dsv41EngramTableMmap::scale_row(int64_t row) const {
 
 void Dsv41EngramTableMmap::prefetch(const int32_t* ids, int64_t ids_stride, const int32_t* sel,
                                     int rows_local, int n) const {
-  // madvise rounds the end up to a page boundary. A row that fits on
-  // one page should not pull in the following page on every random read.
-  static const size_t page_bytes = static_cast<size_t>(sysconf(_SC_PAGESIZE));
-  // A long prefill repeatedly hits the same pages, especially for the
-  // scales. Issue one hint per contiguous run and overlap submission to
-  // storage. Resolve every logical id here, before starting any threads.
-  const int64_t count = static_cast<int64_t>(n) * rows_local;
-  if (count >= 512 && size_t(head_dim_) <= page_bytes) {
-    std::vector<size_t> pages;
-    pages.reserve(size_t(count) * 2);
-    const auto add = [&](size_t off, size_t bytes) {
-      const size_t first = off / page_bytes, last = (off + bytes - 1) / page_bytes;
-      pages.push_back(first);
-      if (first != last) pages.push_back(last);
-    };
+  ngram::prefetch(static_cast<int64_t>(n) * rows_local, false, [&](auto add) {
     for (int t = 0; t < n; ++t) {
       for (int j = 0; j < rows_local; ++j) {
         const size_t row = local_row(ids[t * ids_stride + sel[j]]);
-        add(payload_begin_ + row * head_dim_, head_dim_);
-        add(scale_begin_ + row * (head_dim_ / 32), head_dim_ / 32);
+        add(base_ + payload_begin_ + row * head_dim_, head_dim_);
+        add(base_ + scale_begin_ + row * (head_dim_ / 32), head_dim_ / 32);
       }
     }
-    std::sort(pages.begin(), pages.end());
-    pages.erase(std::unique(pages.begin(), pages.end()), pages.end());
-    const auto batch = [&](size_t first, size_t end) {
-      while (first < end) {
-        size_t last = first + 1;
-        while (last < end && last - first < 128 && pages[last] == pages[last - 1] + 1) ++last;
-        const size_t off = pages[first] * page_bytes;
-        madvise(base_ + off, std::min(len_ - off, (last - first) * page_bytes), MADV_WILLNEED);
-        first = last;
-      }
-    };
-    const size_t chunk = std::max<size_t>(256, (pages.size() + 7) / 8);
-    std::vector<std::jthread> requests;
-    for (size_t i = chunk; i < pages.size(); i += chunk)
-      requests.emplace_back(batch, i, std::min(pages.size(), i + chunk));
-    batch(0, std::min(pages.size(), chunk));
-    return;
-  }
-  const auto advise = [](const uint8_t* p, size_t bytes) {
-    const uintptr_t offset = reinterpret_cast<uintptr_t>(p) % page_bytes;
-    madvise(const_cast<uint8_t*>(p) - offset, offset + bytes, MADV_WILLNEED);
-  };
-  for (int t = 0; t < n; ++t) {
-    for (int j = 0; j < rows_local; ++j) {
-      const int32_t id = ids[t * ids_stride + sel[j]];
-      advise(payload_row(id), head_dim_);
-      advise(scale_row(id), head_dim_ / 32);
-    }
-  }
+  });
 }
 
 void Dsv41EngramTableMmap::gather(const int32_t* ids, int64_t ids_stride, const int32_t* sel,
@@ -1034,19 +992,7 @@ void Dsv41EngramTableMmap::gather(const int32_t* ids, int64_t ids_stride, const 
   // then the copies: a decode step's few dozen rows in one thread, a
   // prefill chunk's thousands across a few.
   prefetch(ids, ids_stride, sel, rows_local, n);
-  constexpr int64_t kPerThread = 256;
-  if (total <= kPerThread) {
-    copy_range(0, total);
-    return;
-  }
-  const int threads = static_cast<int>(std::min<int64_t>(16, (total + kPerThread - 1) / kPerThread));
-  const int64_t span = (total + threads - 1) / threads;
-  std::vector<std::thread> pool;
-  for (int w = 0; w < threads; ++w) {
-    const int64_t lo = w * span, hi = std::min(total, lo + span);
-    if (lo < hi) pool.emplace_back(copy_range, lo, hi);
-  }
-  for (auto& th : pool) th.join();
+  ngram::copy_rows(total, copy_range);
 }
 
 // ---------------------------------------------------------------------------

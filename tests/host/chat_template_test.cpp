@@ -347,7 +347,15 @@ DGPP_TEST(generation_prompt_tails_across_the_cached_checkpoints) {
     if (snap.empty()) continue;
     dgpp::ModelArchitecture arch;
     try {
-      arch = dgpp::detect_architecture_file((snap / "config.json").string());
+      const auto json = read_text_file((snap / "config.json").string());
+      const auto config = dgpp::minijson::parse(json);
+      arch = dgpp::detect_architecture(config.root);
+      // Bare backbones and unquantized derivatives can have their own
+      // prompt rules. Both sections are required by Qwen35TextConfig.
+      if (arch == dgpp::ModelArchitecture::Qwen3_5) {
+        const auto* quant = config.root.find("quantization_config");
+        if (!config.root.find("text_config") || !quant || quant->is_null()) continue;
+      }
     } catch (const std::exception&) {
       continue;  // a drafter or another non-served checkpoint
     }

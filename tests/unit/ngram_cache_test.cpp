@@ -1,4 +1,5 @@
 #include "loaders/ngram_cache.hpp"
+#include "loaders/ngram_gather.hpp"
 
 #include <filesystem>
 #include <fstream>
@@ -116,4 +117,18 @@ DGPP_TEST(ngram_cache_refuses_incomplete_sources_and_bad_destinations) {
     refused = true;
   }
   require(refused, "unavailable local cache silently fell back to checkpoint");
+}
+
+DGPP_TEST(ngram_advice_covers_only_pages_touched_by_the_row) {
+  const size_t page = dgpp::ngram::page_bytes();
+  std::vector<uint8_t> bytes(5 * page);
+  const auto base = reinterpret_cast<uintptr_t>(bytes.data());
+  const auto aligned = (base + page - 1) / page * page;
+  for (size_t offset : {size_t{0}, page / 2, page - 10, page - 1}) {
+    for (size_t width : {size_t{10}, size_t{160}, page, 2 * page + 1}) {
+      const auto row = dgpp::ngram::page_range(bytes.data() + (aligned - base) + offset, width);
+      require(reinterpret_cast<uintptr_t>(row.iov_base) == aligned, "incorrect page start");
+      require(row.iov_len == offset + width, "prefetch beyond the requested row");
+    }
+  }
 }

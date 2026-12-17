@@ -3213,6 +3213,8 @@ DGPP_TEST(glm_tp_serving_graph_sampling_matches_eager_engine) {
       {{"a", 8, with_logprobs(model_default), 11},
        {"g", 5, with_logprobs(dgpp::sample::greedy_params()), 0}},
       {{"n", 6, with_logprobs(narrow), 23}},
+      {{"last", 1, with_logprobs(model_default), 29},
+       {"continuing", 4, with_logprobs(narrow), 37}},
   };
   // The observer records every token's report as text: token, logprob bits,
   // and the alternatives' ids and logprob bits.
@@ -3240,7 +3242,7 @@ DGPP_TEST(glm_tp_serving_graph_sampling_matches_eager_engine) {
   std::vector<std::string> errors(kWorld);
   std::vector<std::vector<std::vector<int64_t>>> graph_seqs(kWorld);
   std::vector<uint64_t> fallbacks(kWorld, 0);
-  std::vector<int> sampled_steps(kWorld, 0);
+  std::vector<int> sampled_device_steps(kWorld, 0);
   ConstructBarrier barrier(kWorld);
   std::vector<std::thread> workers;
   for (int r = 0; r < kWorld; ++r) {
@@ -3343,7 +3345,7 @@ DGPP_TEST(glm_tp_serving_graph_sampling_matches_eager_engine) {
                   "' differs from the eager sampling engine's");
             graph_seqs[static_cast<size_t>(r)].push_back(got);
             if (spec.params.temperature > 0.0f)
-              sampled_steps[static_cast<size_t>(r)] += spec.max_steps;
+              sampled_device_steps[static_cast<size_t>(r)] += spec.max_steps - 1;
           }
         }
         // The logit bias: a greedy request that bans the greedy
@@ -3406,7 +3408,7 @@ DGPP_TEST(glm_tp_serving_graph_sampling_matches_eager_engine) {
                                        "picked at every step");
           graph_seqs[static_cast<size_t>(r)].push_back(got_gb);
           graph_seqs[static_cast<size_t>(r)].push_back(got_sf);
-          sampled_steps[static_cast<size_t>(r)] += 6;
+          sampled_device_steps[static_cast<size_t>(r)] += sf.max_steps - 1;
         }
         if (eager_lps.events.empty() || eager_lps.events != graph_lps.events)
           throw std::runtime_error(
@@ -3435,7 +3437,7 @@ DGPP_TEST(glm_tp_serving_graph_sampling_matches_eager_engine) {
   }
   // The prefill picks are host decisions; the device decided every other
   // sampled step, some inside the prefix and some through the fallback.
-  const int device_steps = sampled_steps[0] - 4;  // four sampled prefills
+  const int device_steps = sampled_device_steps[0];
   require(fallbacks[0] > 0, "the capped width must force some fallbacks");
   require(static_cast<int>(fallbacks[0]) < device_steps,
           "some sampled steps must resolve on the device");
@@ -5930,7 +5932,7 @@ DGPP_TEST(glm_tp_serving_mtp_depth2_twelve_row_batch_matches_independent_specula
 // other step. Every step's newly decided tokens, the feeds and each slot's
 // hidden cache are bitwise two eager speculators verifying at the same
 // per-step depth; both depth variants of the family replayed.
-DGPP_TEST(glm_tp_serving_mtp_depth2_scheduled_batch_matches_independent_speculators) {
+static void run_mtp_scheduled_batch(bool live_limit) {
   const GlmTextConfig cfg = glm_tp_test_config();
   const std::string dir = "glm_tp_fixture";
   glm_tp_write_fixture(dir);
@@ -5942,7 +5944,7 @@ DGPP_TEST(glm_tp_serving_mtp_depth2_scheduled_batch_matches_independent_speculat
   constexpr int kSlots = 3;
   constexpr int kDecodeRows = 9;  // three slots x (1 + depth): the 2- and 3-slot families
   const int max_tokens = 96;
-  std::vector<std::unique_ptr<CollectiveBus>> buses = start_world(kWorld, 29950);
+  std::vector<std::unique_ptr<CollectiveBus>> buses = start_world(kWorld, live_limit ? 30093 : 29950);
   require(!buses.empty(), "tp bus world failed to start");
   std::vector<std::string> errors(kWorld);
   std::vector<std::vector<int64_t>> rank_evidence(kWorld);
@@ -6031,7 +6033,8 @@ DGPP_TEST(glm_tp_serving_mtp_depth2_scheduled_batch_matches_independent_speculat
         if (!engine.supports_sampling())
           throw std::runtime_error("the world has no device sampler (the draft probabilities' source)");
         engine.configure_verify_schedule(true, /*row_ms=*/12.0f, dgpp::verify_reservation_lambda(20.0f, 12.0f),
-                                         /*min_depth=*/1);
+                                         /*min_depth=*/1, /*base_ms=*/0.f, /*adapt=*/false,
+                                         /*max_options=*/live_limit ? 1 : 0, /*max_live=*/live_limit ? 2 : 0);
         require(engine.max_tokens_per_step() == 1 + kDepth, "the engine's rows per request are not 1 + depth");
         const std::vector<int> fams = engine.batch_families();
         int two = -1, three = -1;
@@ -6073,8 +6076,11 @@ DGPP_TEST(glm_tp_serving_mtp_depth2_scheduled_batch_matches_independent_speculat
         for (int round = 0; round < kRounds; ++round) {
           engine.drain();
           forced_k = 1 + (round % kDepth);  // 1, 2, 1, 2, ... once the slots have confidence
-          engine_k = kDepth;
           const std::vector<int>& order = orders[static_cast<size_t>(round) % orders.size()];
+          // Three live slots draft and verify one. On returning to two,
+          // verify the one available draft, then refill the full feed.
+          const bool narrow = live_limit && order.size() > 2;
+          engine_k = narrow || (live_limit && round == 0) ? 1 : kDepth;
           const auto got = engine.step_batch(order);  // the engine's depth first: the oracle follows it
           engine.drain();  // the replay window closes before the eager models stage folds on the shared bus
           std::vector<std::vector<int32_t>> want;
@@ -6094,16 +6100,22 @@ DGPP_TEST(glm_tp_serving_mtp_depth2_scheduled_batch_matches_independent_speculat
                                          cudaMemcpyDeviceToHost, graph.stream()));
             DGPP_CUDA_OK(cudaStreamSynchronize(graph.stream()));
             const dgpp::GlmGreedySpeculator& spec = *specs[static_cast<size_t>(slot)];
-            const std::vector<int32_t> want_feed = {spec.next(), spec.drafts()[0], spec.drafts()[1]};
-            const std::vector<int32_t> got_feed = {static_cast<int32_t>(feed[0]), static_cast<int32_t>(feed[1]),
-                                                   static_cast<int32_t>(feed[2])};
+            const int written = narrow ? 1 : kDepth;
+            std::vector<int32_t> want_feed{spec.next()};
+            want_feed.insert(want_feed.end(), spec.drafts().begin(), spec.drafts().begin() + written);
+            const std::vector<int32_t> got_feed(feed, feed + 1 + written);
             if (got_feed != want_feed)
               throw std::runtime_error(std::string(what) + ": slot " + std::to_string(slot) + " feed differs at round " +
                                        std::to_string(round) + " (depth " + std::to_string(engine_k) + "): feed [" +
                                        list(got_feed) + "] want [" + list(want_feed) + "]");
             rank_evidence[static_cast<size_t>(r)].insert(rank_evidence[static_cast<size_t>(r)].end(),
-                                                         std::begin(feed), std::end(feed));
-            const std::string diff = cache_diff(slot, static_cast<int>(graph.session_position(slot)) + 2);
+                                                         std::begin(feed), std::begin(feed) + 1 + written);
+            // The eager speculator always runs the second draft. Its
+            // chain writes a temporary hidden row at session_position,
+            // which the narrow replay never reads or writes. Check all
+            // committed rows now and the full chain again on the refill.
+            const int committed = static_cast<int>(graph.session_position(slot));
+            const std::string diff = cache_diff(slot, committed + (narrow ? 0 : kDepth));
             if (!diff.empty())
               throw std::runtime_error(std::string(what) + ": slot " + std::to_string(slot) +
                                        " hidden cache differs from the oracle's at round " + std::to_string(round) +
@@ -6136,11 +6148,23 @@ DGPP_TEST(glm_tp_serving_mtp_depth2_scheduled_batch_matches_independent_speculat
     require(errors[static_cast<size_t>(r)].empty(), errors[static_cast<size_t>(r)]);
   require(rank_evidence[1] == rank_evidence[0] && hists[1] == hists[0],
           "the scheduled batch gate's ranks disagree");
+  if (live_limit) {
+    require(hists[0] == std::vector<uint64_t>{kRounds, 1, kRounds - 1}, "narrow batch, one refill, then full depth");
+    return;
+  }
   require(hists[0].size() == static_cast<size_t>(kDepth) && hists[0][0] > 0 && hists[0][1] > 0,
           "both depth variants of the 3-slot family replayed");
   DGPP_LOG_INFO("scheduled batch depth-2 gate w2: 3-slot family replays per depth [1:{} 2:{}] (three live, then a "
                 "hole), tokens, feeds and caches bitwise the eager speculators at the same depths",
                 hists[0][0], hists[0][1]);
+}
+
+DGPP_TEST(glm_tp_serving_mtp_depth2_scheduled_batch_matches_independent_speculators) {
+  run_mtp_scheduled_batch(false);
+}
+
+DGPP_TEST(glm_tp_serving_mtp_depth2_refills_the_batch_after_the_live_limit) {
+  run_mtp_scheduled_batch(true);
 }
 
 // Phase 2's T=1 form: two request slots occupy two fixed graph rows. Strict

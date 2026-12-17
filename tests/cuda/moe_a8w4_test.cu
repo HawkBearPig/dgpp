@@ -29,6 +29,7 @@
 #include <cstring>
 #include <initializer_list>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -811,9 +812,10 @@ int check_flash_expert_layout(int routes_per_token) {
       launch_mxfp4_tiled(hidden, routes, pos, views, act, out, scratch, tokens, routes_per_token,
                          10.f, nullptr, packed);
     } else {
-      launch_mxfp4_pair_order(routes, order, pairs, tokens, routes_per_token, E, pos, nullptr);
-      launch_mxfp4_pairs(hidden, routes, pairs, views, act, out, counter, tokens, routes_per_token,
-                         10.f, nullptr);
+      launch_moe_pair_order(routes, order, pairs, tokens, routes_per_token, E, pos, nullptr);
+      const auto pairs_kernel = select_moe_fp4_pairs(tokens, routes_per_token, H, I, kMxfp4Group);
+      if (!pairs_kernel) throw std::logic_error("missing Flash expert kernel");
+      pairs_kernel(hidden, routes, pairs, views, act, out, counter, tokens, 10.f, nullptr);
     }
     return std::make_pair(host(act, T * slots * I), host(out, T * slots * H));
   };

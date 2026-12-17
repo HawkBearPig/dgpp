@@ -4652,8 +4652,10 @@ int main(int argc, char** argv) {
         if (bulk_inflight >= 0) bus_options.bulk_inflight_per_lane = bulk_inflight;
         bus_options.profiling = bus_profiling;
         bus_options.latency_transport = bus_transport;
-        bus_options.write_trailer_wait = collective_transport == "write" &&
-                                         std::string_view(family->name()) == "deepseek_v41";
+        // On four ranks with two rails, wait on the trailer of a wide
+        // verification batch before reading the payload. The bus keeps
+        // the ordinary grid for small messages and other topologies.
+        bus_options.write_trailer_wait = bus_transport == dgpp::net::BusLatencyTransport::kWrite;
         // The 40-layer Flash walk fits two nodes per boundary in the
         // regular graph budget. The bus selects by message size and rails.
         if (const auto* flash = dynamic_cast<const Dsv41Family*>(family.get()))

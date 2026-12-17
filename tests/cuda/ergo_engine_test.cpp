@@ -640,6 +640,6 @@ DGPP_TEST(ergo_engines_ep_loopback_world_5_4plus1_graph_matches_eager) {
 }
 
 int main() {
-  ::setenv("CUDA_DEVICE_MAX_CONNECTIONS", "32", 0);
+  ergofx::configure_loopback();
   return dgpp::test::run_all();
 }

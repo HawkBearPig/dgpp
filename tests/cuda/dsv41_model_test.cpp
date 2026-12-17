@@ -578,13 +578,16 @@ DGPP_TEST(dsv41_prefill_cuts_follow_forward_capacity) {
   snapshot.position = 8704;
   require(reader.predict_end(model, 8192, 1024) == 8704, "structural cut without a snapshot was crossed");
   reader.snap = &snapshot;
-  require(reader.predict_end(model, 8192, 1024) == 8711, "missing suffix in next Engram gather");
+  // Only native FP8 prefill can combine the snapshot with this suffix.
+  // The EXL3 path must stage the suffix in a separate walk.
+  const int suffix = cfg.weights_exl3 ? 0 : 7;
+  require(reader.predict_end(model, 8192, 1024) == 8704 + suffix, "wrong suffix in next Engram gather");
   require(reader.predict_end(model, 8192, 512) == 8704, "suffix exceeded next chunk budget");
   require(reader.predict_end(model, 8064, 1024) == 8192, "ignored intermediate cut");
   require(reader.next == 0 && reader.cut_index == 0 && !snapshot.taken, "prediction changed the cursor");
   reader.next = 8192;
   reader.cut_index = 1;
-  require(model.prefill_snapshot_suffix(reader, 512, 1024) == 7, "predicted and actual suffix differ");
+  require(model.prefill_snapshot_suffix(reader, 512, 1024) == suffix, "predicted and actual suffix differ");
   snapshot.taken = true;
   require(reader.predict_end(model, 8192, 1024) == 8704, "prediction reused an already taken snapshot");
 }

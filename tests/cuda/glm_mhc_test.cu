@@ -396,7 +396,7 @@ DGPP_TEST(mhc_gemm_prefill_form_within_oracle_budgets) {
 // and comb bitwise — the same arithmetic on the same lanes, so an
 // equality, not a budget.
 DGPP_TEST(mhc_deferred_comb_is_bitwise_the_fused_finish) {
-  for (int T : {1, 2, 8}) {
+  for (int T : {1, 2, 3, 4, 5, 7, 8, 12, 15}) {
     Case c = make_case(real_config(), T, 0x5EED + T);
     c.alloc();
     const int n = c.cfg.hc_mult, D = c.cfg.hidden;
@@ -415,14 +415,17 @@ DGPP_TEST(mhc_deferred_comb_is_bitwise_the_fused_finish) {
     const auto require = [](bool ok, const char* what) {
       if (!ok) throw std::runtime_error(what);
     };
-    for (int deferred = 0; deferred < 2; ++deferred) {
+    // Compare both grouped finishes to the original per-coefficient grid.
+    for (int form = 0; form < 3; ++form) {
+      const bool deferred = form == 2;
+      dgpp::mhc_set_tiled_form(form != 0);
       DGPP_CUDA_OK(cudaMemset(c.d_collapsed, 0xA5, size_t(T) * D * 2));
       DGPP_CUDA_OK(cudaMemset(c.d_post, 0xA5, size_t(T) * n * 2));
       DGPP_CUDA_OK(cudaMemset(c.d_comb, 0xA5, size_t(T) * n * n * 2));
       DGPP_CUDA_OK(cudaMemset(d_normed, 0xA5, size_t(T) * D * 2));
       dgpp::launch_mhc_compute_normed(c.d_streams, c.dev_w, c.cfg, c.d_collapsed, c.d_post,
                                       c.d_comb, c.d_logits, d_ln, d_normed, 1e-5f, T, nullptr,
-                                      d_counters, deferred == 1);
+                                      d_counters, deferred);
       if (deferred) {
         // comb untouched by the finish; the standalone launch writes it.
         DGPP_CUDA_OK(cudaDeviceSynchronize());
@@ -431,7 +434,8 @@ DGPP_TEST(mhc_deferred_comb_is_bitwise_the_fused_finish) {
         dgpp::launch_mhc_comb(c.d_logits, c.dev_w, c.cfg, c.d_comb, T, nullptr);
       }
       DGPP_CUDA_OK(cudaDeviceSynchronize());
-      if (!deferred) {
+      for (int i = 0; i < T; ++i) require(d_counters[i] == 0, "finish counter left armed");
+      if (form == 0) {
         std::memcpy(col_a.data(), c.d_collapsed, col_a.size() * 2);
         std::memcpy(post_a.data(), c.d_post, post_a.size() * 2);
         std::memcpy(comb_a.data(), c.d_comb, comb_a.size() * 2);
@@ -618,6 +622,45 @@ DGPP_TEST(mhc_decode_rows_tiled_form_is_bitwise_the_fused_form) {
   };
   for (int T : {16, 20, 40}) check(4096, T);
   for (int T : {2, 3, 5, 8, 9, 12, 15, 16, 21, 30, 36, 64, 65}) check(5120, T);
+}
+
+DGPP_TEST(mhc_stream_update_keeps_both_rounding_rules_across_the_vector_cut) {
+  for (const int hidden : {4096, 5120}) {
+    auto cfg = real_config();
+    cfg.hidden = hidden;
+    constexpr int rows = 129;
+    Case c = make_case(cfg, rows, 0xc010 + hidden);
+    c.alloc();
+    Rng rng(0x45e8);
+    // The 24 logits per row can also hold four post and 16 mixer values.
+    float* post = c.d_logits;
+    float* comb = post + rows * 4;
+    for (int j = 0; j < rows * 4; ++j) {
+      post[j] = static_cast<float>(rng.unit());
+      c.d_post[j] = float_to_bf16_bits(post[j]);
+    }
+    for (int j = 0; j < rows * 16; ++j) {
+      comb[j] = static_cast<float>(rng.unit());
+      c.d_comb[j] = float_to_bf16_bits(comb[j]);
+    }
+    const auto update = [&](int count) {
+      DGPP_CUDA_OK(cudaMemset(c.d_streams_out, 0, c.streams.size() * 2));
+      if (hidden == 5120)
+        dgpp::launch_mhc_stream_update_f32(post, comb, c.d_sub, c.d_streams, c.d_streams_out,
+                                            cfg, count, nullptr);
+      else
+        dgpp::launch_mhc_stream_update(c.d_post, c.d_comb, c.d_sub, c.d_streams, c.d_streams_out,
+                                        cfg, count, nullptr);
+      DGPP_CUDA_OK(cudaDeviceSynchronize());
+      return read_back(c.d_streams_out, static_cast<size_t>(count) * 4 * hidden);
+    };
+    const auto scalar = update(rows);
+    for (int count : {1, 3, 8, 31, 64, 127, 128}) {
+      const auto paired = update(count);
+      require(std::equal(paired.begin(), paired.end(), scalar.begin()), "residual update changed with batch size");
+    }
+    c.free_all();
+  }
 }
 
 DGPP_TEST(mhc_end_to_end_pipeline_is_deterministic) {

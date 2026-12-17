@@ -254,7 +254,7 @@ inline void spec_next_tokens(const int64_t* next,
 // End-of-replay token feeds for the fixed batch. The plain T=1 graph takes
 // each verify verdict's next token. The MTP graph takes the parked verify
 // next plus one draft verdict per request and draft position (drafts.v[c]
-// is a [requests] array; rows_per_request == 1 + drafts.count). Inactive
+// is a [requests] array, rows_per_request >= 1 + drafts.count). Inactive
 // groups are zeroed so a later padded replay always embeds a valid token
 // id.
 void spec_verify_next_tokens_batched(const PickVerdict* verify_verdicts, int requests,

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <span>
 #include <stdexcept>
 
 #include "kernels/spec_step.hpp"
@@ -11,6 +12,41 @@ namespace dgpp {
 // Both session facades use the same feed gather, row map and rollback commit.
 template <class Core>
 struct GraphBatchMapping {
+  using Verdicts = std::span<const PickVerdict* const>;
+
+  // A narrow replay writes the prefix [next, draft_1 .. draft_n] of
+  // the persistent feed. The engine tracks how many drafts are valid
+  // and verifies only that prefix when filling the feed again.
+  static SpecDrafts feed_drafts(Verdicts verdicts, int feed_rows) {
+    if (verdicts.empty() || verdicts.size() > kSpecMaxDrafts)
+      throw std::invalid_argument("graph token feed: invalid draft count");
+    SpecDrafts drafts;
+    drafts.count = static_cast<int>(verdicts.size());
+    if (feed_rows < 1 + drafts.count)
+      throw std::logic_error("graph token feed: insufficient space for next token and drafts");
+    for (int i = 0; i < drafts.count; ++i) drafts.v[i] = verdicts[i];
+    return drafts;
+  }
+
+  static void next_tokens(Core& core, int req, Verdicts verdicts) {
+    core.check_req(req, "session_graph_capture_next_tokens");
+    if (!core.graph_device_tokens_ || !core.graph_has_draft_)
+      throw std::logic_error("session_graph_capture_next_tokens: needs a device-token capture with the draft");
+    const int rows = core.graph_feed_rows_ > 0 ? core.graph_feed_rows_ : core.decode_rows_;
+    spec_next_tokens(core.d_next_ + req, feed_drafts(verdicts, rows), core.step_tokens_, core.stream_);
+  }
+
+  static void next_tokens_batch(Core& core, Verdicts verdicts) {
+    const int rows = core.graph_feed_rows_ > 0 ? core.graph_feed_rows_ : core.graph_rows_per_request_;
+    if (!core.graph_device_tokens_ || !core.graph_has_draft_ || core.graph_batch_requests_ <= 0 || rows < 2)
+      throw std::logic_error("session_graph_capture_next_tokens_batch: requires the fixed draft graph");
+    auto* feeds = (core.graph_feed_rows_ > 0 || core.graph_batch_map_source_)
+                      ? core.d_tokens_ + core.max_decode_rows()
+                      : core.step_tokens_;
+    spec_next_tokens_batched(core.d_next_, feed_drafts(verdicts, rows), core.graph_batch_requests_, rows, feeds,
+                             core.stream_, core.graph_batch_map_source_ ? core.d_batch_map_ : nullptr);
+  }
+
   static void inputs(Core& core, int requests, int rows, int feed_rows) {
     auto* feeds = core.d_tokens_ + core.max_decode_rows();
     core.step_tokens_ = feeds;

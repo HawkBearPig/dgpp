@@ -4,6 +4,7 @@
 #include "common/dtypes.hpp"
 #include "kernels/fp8_gemv.cuh"
 #include "kernels/moe_mxfp4.hpp"
+#include "kernels/moe_activation.cuh"
 #include "kernels/pdl.cuh"
 
 namespace dgpp {
@@ -253,8 +254,7 @@ __global__ void tiled_kernel(const uint16_t* __restrict__ input,
       const float gate = fminf(limit, bf16_bits_to_float(float_to_bf16_bits(left[0][i])));
       const float up =
           fminf(fmaxf(bf16_bits_to_float(float_to_bf16_bits(right[0][i])), -limit), limit);
-      const uint16_t silu = float_to_bf16_bits(gate * (1.f / (1.f + expf(-gate))));
-      out[pos] = float_to_bf16_bits(bf16_bits_to_float(silu) * up);
+      out[pos] = swiglu_product(gate, up);
     }
   }
 }
@@ -330,8 +330,7 @@ __global__ __launch_bounds__(128, 3) void flash_shared_kernel(
         } else {
           const float g = fminf(limit, bf16_bits_to_float(float_to_bf16_bits(acc[j][r])));
           const float u = fminf(limit, fmaxf(-limit, bf16_bits_to_float(float_to_bf16_bits(acc[j + cols][r]))));
-          const uint16_t silu = float_to_bf16_bits(g * (1.f / (1.f + expf(-g))));
-          act[dst] = float_to_bf16_bits(bf16_bits_to_float(silu) * u);
+          act[dst] = swiglu_product(g, u);
         }
       }
     }

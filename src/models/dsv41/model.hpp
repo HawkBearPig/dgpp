@@ -286,7 +286,7 @@ class Dsv41Model : public SessionModel<Dsv41Model> {
   // per-position acceptance logits, [max_requests][block] on the device,
   // written by the step's draft (row 0 by the block, row c by chain row c).
   static constexpr bool kVerifyConfidence = true;
-  static constexpr bool kBalanceVerify = true;
+  static constexpr bool balance_verify(int depth) { return depth == 7; }
   // Each request owns a span of verify rows. The compressor and Engram
   // context have a rollback snapshot for each row in the packed pass.
   static constexpr bool kRaggedVerify = true;
