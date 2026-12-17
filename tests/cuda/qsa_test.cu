@@ -897,21 +897,29 @@ DGPP_TEST(qsa_index_large_paged_pools_match_every_host_key_and_token) {
   // Preserve the reviewer's 65322-pool / position-261288 case as a normal
   // gate, then cross the 128K-pool boundary. Neither the score stripe nor
   // the old selection tile divides these visible counts evenly.
-  constexpr int heads = 4, dim = 128, ppb = 16, kpool = 4, select_k = 512;
-  constexpr int rows = 3, width = select_k * kpool + kpool - 1;
+  constexpr int heads = 4, dim = 128, kpool = 4, select_k = 512;
+  constexpr int rows = 7, width = select_k * kpool + kpool - 1;
   cudaStream_t stream = test_stream();
-  for (int pools : {65322, 131071}) {
+  for (int pools : {65322, 131071, 130999}) {
+    const int ppb = pools == 130999 ? 15 : 16;  // Exercise the general page division too.
     const int blocks = (pools + ppb - 1) / ppb;
     const int stride = blocks * ppb;
-    std::vector<int32_t> table(blocks);
-    std::iota(table.begin(), table.end(), 0);
+    std::vector<int32_t> table(2 * blocks);
+    std::iota(table.begin(), table.begin() + blocks, 0);
+    std::iota(table.begin() + blocks, table.end(), 0);
     std::mt19937 rng(20260921);
-    std::shuffle(table.begin(), table.end(), rng);
+    std::shuffle(table.begin(), table.begin() + blocks, rng);
+    std::shuffle(table.begin() + blocks, table.end(), rng);
     const auto cache = random_bf16_normal(200, int64_t(stride) * dim, 1.0f);
-    const auto q = random_bf16_normal(201, rows * heads * dim, 1.0f);
-    std::vector<int64_t> pos{int64_t(pools) * kpool, int64_t(pools) * kpool - 2, -1};
+    auto q = random_bf16_normal(201, rows * heads * dim, 1.0f);
+    // A full tie, an inactive row and rows that use the small selector or
+    // skip scoring all share the compact workspace with a long random row.
+    std::fill_n(q.begin() + heads * dim, heads * dim, uint16_t{0});
+    std::vector<int64_t> pos{int64_t(pools) * kpool, int64_t(pools) * kpool - 2,
+                             -1, 4095, 49151, 49155, 255};
+    const std::vector<int32_t> requests{0, 0, -1, 1, 0, 1, 0};
     DevBuf dc = up(cache), dq = up(q), dt = up(table), dp = up(pos);
-    DevBuf dr = up(std::vector<int32_t>(rows, 0));
+    DevBuf dr = up(requests);
     DevBuf keys(size_t(rows) * stride * sizeof(uint64_t));
     DevBuf selected(rows * width * sizeof(int32_t)), counts(rows * sizeof(int32_t));
     DGPP_CUDA_OK(cudaMemsetAsync(keys.p, 0xff, keys.bytes, stream));
@@ -928,11 +936,21 @@ DGPP_TEST(qsa_index_large_paged_pools_match_every_host_key_and_token) {
     const auto got_keys = down<uint64_t>(keys, size_t(rows) * stride);
     const auto got_selected = down<int32_t>(selected, rows * width);
     const auto got_counts = down<int32_t>(counts, rows);
+    DevBuf compact_keys(size_t(rows) * pools * sizeof(uint32_t));
+    DevBuf candidates(size_t(rows) * dgpp::qsa_prefill_candidate_stride(pools, select_k) * sizeof(uint64_t));
+    dgpp::qsa_prefill_index(ptr<uint16_t>(dq), heads * dim, ptr<int32_t>(dr), ptr<int64_t>(dp),
+                            rows, ptr<int32_t>(dt), blocks, ptr<uint16_t>(dc), ppb, heads, dim,
+                            kpool, mptr<uint32_t>(compact_keys), pools, select_k, width, mptr<int32_t>(selected),
+                            mptr<int32_t>(counts), stream, true, mptr<uint64_t>(candidates));
+    DGPP_CUDA_OK(cudaStreamSynchronize(stream));
+    require(down<int32_t>(selected, rows * width) == got_selected, "compact score selection changed token ids");
+    require(down<int32_t>(counts, rows) == got_counts, "compact score selection changed token counts");
+    const auto got_scores = down<uint32_t>(compact_keys, size_t(rows) * pools);
     for (int r = 0; r < rows; ++r) {
       const int visible = pos[r] < 0 ? 0 : int((pos[r] + 1) / kpool);
       std::vector<float> scores(visible);
       for (int p = 0; p < visible; ++p) {
-        const int slot = table[p / ppb] * ppb + p % ppb;
+        const int slot = table[requests[r] * blocks + p / ppb] * ppb + p % ppb;
         const float score =
             dgpp::qwen_ref::qsa_index_score(q.data() + r * heads * dim, cache.data() + slot * dim);
         scores[p] = score;
@@ -941,6 +959,8 @@ DGPP_TEST(qsa_index_large_paged_pools_match_every_host_key_and_token) {
         const uint32_t sortable = bits >> 31 ? ~bits : bits | 0x80000000u;
         const uint64_t key = (uint64_t(~sortable) << 21) | uint64_t(p);
         require(got_keys[size_t(r) * stride + p] == key, "large paged score differs from host");
+        if (visible > select_k)
+          require(got_scores[size_t(r) * pools + p] == ~sortable, "paired prefill score differs from host");
       }
       for (int p = visible; p < stride; ++p)
         require(got_keys[size_t(r) * stride + p] == UINT64_MAX,

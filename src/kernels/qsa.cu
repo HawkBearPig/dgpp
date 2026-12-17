@@ -2,6 +2,7 @@
 #include "kernels/pdl.cuh"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdlib>
 #include <stdexcept>
@@ -286,11 +287,30 @@ constexpr int kScoreWarps = 8;
 constexpr int kScoreThreads = kScoreWarps * 32;
 constexpr int kScorePoolsPerBlock = 256;
 
+__device__ __forceinline__ uint32_t index_score_bits(float partial, float sqrt_dim) {
+  partial = __fadd_rn(partial, __shfl_xor_sync(~0u, partial, 1));
+  partial = __fadd_rn(partial, __shfl_xor_sync(~0u, partial, 2));
+  partial = __fadd_rn(partial, __shfl_xor_sync(~0u, partial, 4));
+  float total = fmaxf(partial, 0.f);
+  total = __fadd_rn(total, __shfl_xor_sync(~0u, total, 8));
+  total = __fadd_rn(total, __shfl_xor_sync(~0u, total, 16));
+  return ~sortable_f32_dev(__fdiv_rn(total, sqrt_dim));
+}
+
+__device__ __forceinline__ void load_index_key(const uint16_t* key, float2 (&values)[8]) {
+  const uint4 lo = reinterpret_cast<const uint4*>(key)[0];
+  const uint4 hi = reinterpret_cast<const uint4*>(key)[1];
+  const uint32_t words[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
+#pragma unroll
+  for (int j = 0; j < 8; ++j) values[j] = bf16x2_to_float2_q(words[j]);
+}
+
+template <typename Key>
 __global__ __launch_bounds__(kScoreThreads) void index_score_kernel(
     const uint16_t* __restrict__ q, int64_t q_row_stride, const int32_t* __restrict__ req_ids,
     const int64_t* __restrict__ pos, const int32_t* __restrict__ block_tables,
     int blocks_per_request, const uint16_t* __restrict__ index_cache, int pools_per_block,
-    int heads, int kpool, uint64_t* __restrict__ keys_ws, int64_t ws_stride, float sqrt_dim,
+    int heads, int kpool, Key* __restrict__ keys_ws, int64_t ws_stride, float sqrt_dim,
     int select_k, bool stripe_first) {
   dgpp_pdl_wait();
   __shared__ float qs[4 * 128];
@@ -316,36 +336,114 @@ __global__ __launch_bounds__(kScoreThreads) void index_score_kernel(
     const float* qrow = qs + h * 128 + c * 16;
     // 16 dims as two uint4 loads (8 bf16 each), the fma chain in dim order.
     float partial = 0.f;
-    const uint4 k0 = reinterpret_cast<const uint4*>(krow)[0];
-    const uint4 k1 = reinterpret_cast<const uint4*>(krow)[1];
-    const uint32_t kw[8] = {k0.x, k0.y, k0.z, k0.w, k1.x, k1.y, k1.z, k1.w};
+    float2 keys[8];
+    load_index_key(krow, keys);
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
-      const float2 kf = bf16x2_to_float2_q(kw[j]);
-      partial = __fmaf_rn(qrow[2 * j], kf.x, partial);
-      partial = __fmaf_rn(qrow[2 * j + 1], kf.y, partial);
+      partial = __fmaf_rn(qrow[2 * j], keys[j].x, partial);
+      partial = __fmaf_rn(qrow[2 * j + 1], keys[j].y, partial);
     }
-    // The head's 8 lanes: xor 1, 2, 4.
-    partial = __fadd_rn(partial, __shfl_xor_sync(~0u, partial, 1));
-    partial = __fadd_rn(partial, __shfl_xor_sync(~0u, partial, 2));
-    partial = __fadd_rn(partial, __shfl_xor_sync(~0u, partial, 4));
-    float total = fmaxf(partial, 0.f);
-    total = __fadd_rn(total, __shfl_xor_sync(~0u, total, 8));
-    total = __fadd_rn(total, __shfl_xor_sync(~0u, total, 16));
-    const float score = __fdiv_rn(total, sqrt_dim);
-    if (lane == 0)
-      keys_ws[r * ws_stride + pool] =
-          (static_cast<uint64_t>(~sortable_f32_dev(score)) << kIdxBits) | static_cast<uint64_t>(pool);
+    const uint32_t bits = index_score_bits(partial, sqrt_dim);
+    if (lane == 0) {
+      if constexpr (std::is_same_v<Key, uint32_t>)
+        keys_ws[r * ws_stride + pool] = bits;
+      else
+        keys_ws[r * ws_stride + pool] = (static_cast<uint64_t>(bits) << kIdxBits) | static_cast<uint64_t>(pool);
+    }
   }
 }
 
+// A prefill stripe covers two queries from the same request. Reuse the
+// loaded and converted key in two independent FMA chains, with the same
+// lane-to-dimension assignment and reduction tree as the single-row scorer.
+template <bool ShiftPage>
+__global__ __launch_bounds__(kScoreThreads) void index_score_pair_kernel(
+    const uint16_t* __restrict__ q, int64_t q_row_stride, const int32_t* __restrict__ req_ids,
+    const int64_t* __restrict__ pos, int rows, const int32_t* __restrict__ block_tables,
+    int blocks_per_request, const uint16_t* __restrict__ index_cache, int pools_per_block,
+    int heads, int kpool, uint32_t* __restrict__ scores, int64_t stride, float sqrt_dim,
+    int select_k, bool stripe_first, int page_shift) {
+  dgpp_pdl_wait();
+  const int r = 2 * (stripe_first ? blockIdx.x : blockIdx.y);
+  const int64_t lo = static_cast<int64_t>(stripe_first ? blockIdx.y : blockIdx.x) * kScorePoolsPerBlock;
+  const int64_t p0 = pos[r], p1 = r + 1 < rows ? pos[r + 1] : -1;
+  const int64_t v0 = (p0 + 1) / kpool, v1 = (p1 + 1) / kpool;
+  const bool live0 = v0 > select_k && lo < v0;
+  const bool live1 = v1 > select_k && lo < v1;
+  if (!live0 && !live1) return;
+
+  const int req0 = live0 ? req_ids[r] : req_ids[r + 1];
+  const int req1 = live1 ? req_ids[r + 1] : req0;
+  const int32_t* table0 = block_tables + static_cast<int64_t>(req0) * blocks_per_request;
+  const int32_t* table1 = block_tables + static_cast<int64_t>(req1) * blocks_per_request;
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  const int head = lane >> 3, offset = (lane & 7) * 16;
+  const int dim0 = head * 128 + offset;
+  float2 a[8]{}, b[8]{};
+  if (live0 && head < heads) load_index_key(q + r * q_row_stride + dim0, a);
+  if (live1 && head < heads) load_index_key(q + (r + 1) * q_row_stride + dim0, b);
+  auto read = [&](const int32_t* table, int64_t pool, float2 (&key)[8]) {
+    // Pool IDs fit the index key's 21-bit suffix. The page table may be
+    // shuffled, but its page size is fixed for every row in this launch.
+    const int64_t page = ShiftPage ? static_cast<unsigned>(pool) >> page_shift : pool / pools_per_block;
+    const int64_t col = ShiftPage ? static_cast<unsigned>(pool) & (pools_per_block - 1) : pool % pools_per_block;
+    const int64_t slot = static_cast<int64_t>(table[page]) * pools_per_block + col;
+    load_index_key(index_cache + slot * 128 + offset, key);
+  };
+  const int64_t end0 = live0 ? min(lo + kScorePoolsPerBlock, v0) : lo;
+  const int64_t end1 = live1 ? min(lo + kScorePoolsPerBlock, v1) : lo;
+  const int64_t common = req0 == req1 ? min(end0, end1) : lo;
+  int64_t pool = lo + warp;
+  for (; pool < common; pool += kScoreWarps) {
+    float2 key[8];
+    read(table0, pool, key);
+    float sum0 = 0.f, sum1 = 0.f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      sum0 = __fmaf_rn(a[j].x, key[j].x, sum0);
+      sum1 = __fmaf_rn(b[j].x, key[j].x, sum1);
+      sum0 = __fmaf_rn(a[j].y, key[j].y, sum0);
+      sum1 = __fmaf_rn(b[j].y, key[j].y, sum1);
+    }
+    const uint32_t bits0 = index_score_bits(sum0, sqrt_dim), bits1 = index_score_bits(sum1, sqrt_dim);
+    if (lane == 0) {
+      scores[r * stride + pool] = bits0;
+      scores[(r + 1) * stride + pool] = bits1;
+    }
+  }
+  auto score_tail = [&](const int32_t* table, int64_t end, const float2 (&query)[8], uint32_t* out) {
+    for (int64_t p = pool; p < end; p += kScoreWarps) {
+      float2 key[8];
+      read(table, p, key);
+      float sum = 0.f;
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        sum = __fmaf_rn(query[j].x, key[j].x, sum);
+        sum = __fmaf_rn(query[j].y, key[j].y, sum);
+      }
+      const uint32_t bits = index_score_bits(sum, sqrt_dim);
+      if (lane == 0) out[p] = bits;
+    }
+  };
+  if (live0) score_tail(table0, end0, a, scores + r * stride);
+  if (live1) score_tail(table1, end1, b, scores + (r + 1) * stride);
+}
+
+template <typename Key>
 struct KeysRowFn {
   static constexpr bool kWarpCooperative = false;
-  const uint64_t* keys;
-  __device__ uint64_t operator()(int64_t pool) const { return keys[pool]; }
+  const Key* keys;
+  int64_t pool_offset = 0;
+  __device__ uint64_t operator()(int64_t pool) const {
+    if constexpr (std::is_same_v<Key, uint32_t>)
+      return (static_cast<uint64_t>(keys[pool]) << kIdxBits) | static_cast<uint64_t>(pool_offset + pool);
+    else
+      return keys[pool];
+  }
 };
 
 constexpr int kSelectThreads = 256;
+constexpr int kPartitionPools = 16384;
 
 // Find the exact top-k boundary by radix digits. Sorting every 2048-key
 // tile leaves almost all SMs idle during long-context decode; only the
@@ -392,7 +490,8 @@ __device__ inline void qsa_boundary_bin(const int32_t* hist, int remaining, int*
   __syncthreads();
 }
 
-__device__ inline void qsa_select_radix(const uint64_t* keys, int64_t visible, int select_k,
+template <typename Key>
+__device__ inline void qsa_select_radix(KeysRowFn<Key> keys, int64_t visible, int select_k,
                                         uint32_t* best_hi, uint32_t* best_lo, uint32_t* tile_hi,
                                         uint32_t* tile_lo) {
   __shared__ int boundary, below, definite_count, candidate_count;
@@ -407,7 +506,7 @@ __device__ inline void qsa_select_radix(const uint64_t* keys, int64_t visible, i
     for (int i = threadIdx.x; i < kQsaHistBins; i += blockDim.x) hist[i] = 0;
     __syncthreads();
     for (int64_t p = threadIdx.x; p < visible; p += blockDim.x) {
-      const uint64_t key = keys[p];
+      const uint64_t key = keys(p);
       if ((key >> prefix_shift) == prefix) qsa_hist_add(hist, int((key >> shift) & mask));
     }
     __syncthreads();
@@ -428,7 +527,7 @@ __device__ inline void qsa_select_radix(const uint64_t* keys, int64_t visible, i
   if (threadIdx.x == 0) definite_count = candidate_count = 0;
   __syncthreads();
   for (int64_t p = threadIdx.x; p < visible; p += blockDim.x) {
-    const uint64_t key = keys[p];
+    const uint64_t key = keys(p);
     const uint64_t top = key >> shift;
     if (top < prefix) {
       const int i = atomicAdd(&definite_count, 1);
@@ -458,8 +557,33 @@ __device__ inline void qsa_select_radix(const uint64_t* keys, int64_t visible, i
   __syncthreads();
 }
 
+__global__ __launch_bounds__(kSelectThreads) void select_partition_kernel(
+    const uint32_t* __restrict__ scores, int64_t stride, const int64_t* __restrict__ pos,
+    int select_k, int kpool, uint64_t* __restrict__ candidates, int64_t candidate_stride) {
+  dgpp_pdl_wait();
+  const int64_t row = blockIdx.x, first = static_cast<int64_t>(blockIdx.y) * kPartitionPools;
+  const int64_t visible = (pos[row] + 1) / kpool;
+  if (visible <= select_k || first >= visible) return;
+  const int64_t count = min(visible - first, static_cast<int64_t>(kPartitionPools));
+  const KeysRowFn<uint32_t> key{scores + row * stride + first, first};
+  auto* out = candidates + row * candidate_stride + static_cast<int64_t>(blockIdx.y) * select_k;
+  if (count <= select_k) {
+    for (int i = threadIdx.x; i < count; i += blockDim.x) out[i] = key(i);
+    return;
+  }
+  extern __shared__ uint32_t scratch[];
+  uint32_t* best_hi = scratch;
+  uint32_t* best_lo = best_hi + select_k;
+  uint32_t* tile_hi = best_lo + select_k;
+  uint32_t* tile_lo = tile_hi + kQsaHistBins;
+  qsa_select_radix(key, count, select_k, best_hi, best_lo, tile_hi, tile_lo);
+  for (int i = threadIdx.x; i < select_k; i += blockDim.x)
+    out[i] = (static_cast<uint64_t>(best_hi[i]) << 32) | best_lo[i];
+}
+
+template <typename Key, bool Partitioned = false>
 __global__ __launch_bounds__(kSelectThreads) void select_from_keys_kernel(
-    const uint64_t* __restrict__ keys_ws, int64_t ws_stride, const int64_t* __restrict__ pos,
+    const Key* __restrict__ keys_ws, int64_t ws_stride, const int64_t* __restrict__ pos,
     int select_k, int kpool, int max_selected, int32_t* __restrict__ topk_out,
     int32_t* __restrict__ out_counts) {
   dgpp_pdl_wait();
@@ -492,13 +616,16 @@ __global__ __launch_bounds__(kSelectThreads) void select_from_keys_kernel(
     best_lo[i] = 0xFFFFFFFFu;
   }
   __syncthreads();
-  if (visible > kSelectTile)
-    qsa_select_radix(keys_ws + r * ws_stride, visible, select_k, best_hi, best_lo, tile_hi,
-                     tile_lo);
-  else {
-    KeysRowFn fn{keys_ws + r * ws_stride};
-    select_topk_stream(fn, 0, visible, best_hi, best_lo, tile_hi, tile_lo, select_k);
-  }
+  const KeysRowFn<Key> fn{keys_ws + r * ws_stride};
+  // A key omitted by its partition has at least select_k better keys in
+  // that partition. Merging its retained candidates is therefore exact.
+  const int64_t key_count = Partitioned
+      ? (visible / kPartitionPools) * select_k + min(visible % kPartitionPools, int64_t{select_k})
+      : visible;
+  if (key_count > kSelectTile)
+    qsa_select_radix(fn, key_count, select_k, best_hi, best_lo, tile_hi, tile_lo);
+  else
+    select_topk_stream(fn, 0, key_count, best_hi, best_lo, tile_hi, tile_lo, select_k);
   __syncthreads();
   const int cnt = expand_from_best(best_hi, best_lo, select_k, p, kpool, max_selected,
                                    topk_out + r * max_selected, scratch, smem_count);
@@ -928,10 +1055,11 @@ void qsa_index_decode_update(const uint16_t* raw_k, int64_t k_stride, const uint
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
-void qsa_index_score(const uint16_t* q, int64_t q_row_stride, const int32_t* req_ids,
+template <typename Key, bool Paired = false>
+static void launch_index_score(const uint16_t* q, int64_t q_row_stride, const int32_t* req_ids,
                      const int64_t* pos, int rows, const int32_t* block_tables,
                      int blocks_per_request, const uint16_t* index_cache, int pools_per_block,
-                     int heads, int dim, int kpool, uint64_t* keys_ws, int64_t ws_stride,
+                     int heads, int dim, int kpool, Key* keys_ws, int64_t ws_stride,
                      cudaStream_t stream, int64_t visible_pool_bound, int select_k) {
   if (rows <= 0) return;
   if (!q || !req_ids || !pos || !block_tables || !index_cache || !keys_ws)
@@ -957,17 +1085,32 @@ void qsa_index_score(const uint16_t* q, int64_t q_row_stride, const int32_t* req
   // stripes at 8192, within CUDA's grid.y limit in either orientation.
   constexpr int64_t cache_pools = (24 << 20) / (128 * sizeof(uint16_t));
   const bool stripe_first = rows >= 128 && pools >= cache_pools;
-  const dim3 grid(static_cast<unsigned>(stripe_first ? rows : stripes),
-                  static_cast<unsigned>(stripe_first ? stripes : rows));
-  index_score_kernel<<<grid, kScoreThreads, 0, stream>>>(
-      q, q_row_stride, req_ids, pos, block_tables, blocks_per_request, index_cache, pools_per_block,
-      heads, kpool, keys_ws, ws_stride, std::sqrt(static_cast<float>(dim)), select_k, stripe_first);
+  const int row_blocks = Paired ? (rows + 1) / 2 : rows;
+  const dim3 grid(static_cast<unsigned>(stripe_first ? row_blocks : stripes),
+                  static_cast<unsigned>(stripe_first ? stripes : row_blocks));
+  if constexpr (Paired) {
+    const auto page_width = static_cast<unsigned>(pools_per_block);
+    const int shift = pools_per_block > 0 && std::has_single_bit(page_width) ? std::countr_zero(page_width) : -1;
+    if (shift >= 0)
+      index_score_pair_kernel<true><<<grid, kScoreThreads, 0, stream>>>(
+          q, q_row_stride, req_ids, pos, rows, block_tables, blocks_per_request, index_cache, pools_per_block,
+          heads, kpool, keys_ws, ws_stride, std::sqrt(static_cast<float>(dim)), select_k, stripe_first, shift);
+    else
+      index_score_pair_kernel<false><<<grid, kScoreThreads, 0, stream>>>(
+          q, q_row_stride, req_ids, pos, rows, block_tables, blocks_per_request, index_cache, pools_per_block,
+          heads, kpool, keys_ws, ws_stride, std::sqrt(static_cast<float>(dim)), select_k, stripe_first, 0);
+  } else {
+    index_score_kernel<<<grid, kScoreThreads, 0, stream>>>(
+        q, q_row_stride, req_ids, pos, block_tables, blocks_per_request, index_cache, pools_per_block,
+        heads, kpool, keys_ws, ws_stride, std::sqrt(static_cast<float>(dim)), select_k, stripe_first);
+  }
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
-void qsa_select_from_keys(const uint64_t* keys_ws, int64_t ws_stride, const int64_t* pos, int rows,
-                          int select_k, int kpool, int max_selected, int32_t* topk_out,
-                          int32_t* out_counts, cudaStream_t stream) {
+template <typename Key, bool Partitioned = false>
+static void launch_select_from_keys(const Key* keys_ws, int64_t ws_stride, const int64_t* pos, int rows,
+                           int select_k, int kpool, int max_selected, int32_t* topk_out,
+                           int32_t* out_counts, cudaStream_t stream) {
   if (rows <= 0) return;
   if (!keys_ws || !pos || !topk_out || !out_counts)
     throw std::invalid_argument("qsa_select_from_keys: null pointer");
@@ -977,9 +1120,55 @@ void qsa_select_from_keys(const uint64_t* keys_ws, int64_t ws_stride, const int6
     throw std::invalid_argument("qsa_select_from_keys: max_selected too small for the budget + tail");
   const size_t smem = static_cast<size_t>(select_k) * 8 + static_cast<size_t>(kSelectTile) * 8 +
                       static_cast<size_t>(select_k + 1) * 4 + 8;
-  select_from_keys_kernel<<<static_cast<unsigned>(rows), kSelectThreads, smem, stream>>>(
+  select_from_keys_kernel<Key, Partitioned><<<static_cast<unsigned>(rows), kSelectThreads, smem, stream>>>(
       keys_ws, ws_stride, pos, select_k, kpool, max_selected, topk_out, out_counts);
   DGPP_CUDA_OK(cudaGetLastError());
+}
+
+void qsa_index_score(const uint16_t* q, int64_t q_row_stride, const int32_t* req_ids,
+                     const int64_t* pos, int rows, const int32_t* block_tables,
+                     int blocks_per_request, const uint16_t* index_cache, int pools_per_block,
+                     int heads, int dim, int kpool, uint64_t* keys_ws, int64_t ws_stride,
+                     cudaStream_t stream, int64_t visible_pool_bound, int select_k) {
+  launch_index_score(q, q_row_stride, req_ids, pos, rows, block_tables, blocks_per_request,
+                     index_cache, pools_per_block, heads, dim, kpool, keys_ws, ws_stride,
+                     stream, visible_pool_bound, select_k);
+}
+
+void qsa_select_from_keys(const uint64_t* keys_ws, int64_t ws_stride, const int64_t* pos, int rows,
+                          int select_k, int kpool, int max_selected, int32_t* topk_out,
+                          int32_t* out_counts, cudaStream_t stream) {
+  launch_select_from_keys(keys_ws, ws_stride, pos, rows, select_k, kpool, max_selected, topk_out,
+                          out_counts, stream);
+}
+
+void qsa_prefill_index(const uint16_t* q, int64_t q_row_stride, const int32_t* req_ids,
+                       const int64_t* pos, int rows, const int32_t* block_tables,
+                       int blocks_per_request, const uint16_t* index_cache, int pools_per_block,
+                       int heads, int dim, int kpool, uint32_t* scores, int64_t visible_pool_bound,
+                       int select_k, int max_selected, int32_t* topk_out, int32_t* out_counts,
+                        cudaStream_t stream, bool pair_queries, uint64_t* candidates) {
+  const bool aligned = q_row_stride % 8 == 0 && reinterpret_cast<uintptr_t>(q) % 16 == 0;
+  const auto score = pair_queries && aligned ? launch_index_score<uint32_t, true> : launch_index_score<uint32_t>;
+  score(q, q_row_stride, req_ids, pos, rows, block_tables, blocks_per_request, index_cache,
+        pools_per_block, heads, dim, kpool, scores, visible_pool_bound, stream, visible_pool_bound, select_k);
+  if (candidates && rows > 0 && select_k > 0 && visible_pool_bound > kPartitionPools) {
+    const int64_t stride = qsa_prefill_candidate_stride(visible_pool_bound, select_k);
+    const dim3 grid(static_cast<unsigned>(rows), static_cast<unsigned>(stride / select_k));
+    const size_t smem = (2 * static_cast<size_t>(select_k) + kQsaHistBins + kQsaBoundaryKeys) * sizeof(uint32_t);
+    select_partition_kernel<<<grid, kSelectThreads, smem, stream>>>(
+        scores, visible_pool_bound, pos, select_k, kpool, candidates, stride);
+    DGPP_CUDA_OK(cudaGetLastError());
+    launch_select_from_keys<uint64_t, true>(candidates, stride, pos, rows, select_k, kpool,
+                                            max_selected, topk_out, out_counts, stream);
+  } else {
+    launch_select_from_keys(scores, visible_pool_bound, pos, rows, select_k, kpool,
+                            max_selected, topk_out, out_counts, stream);
+  }
+}
+
+int64_t qsa_prefill_candidate_stride(int64_t pools, int select_k) {
+  return ((pools + kPartitionPools - 1) / kPartitionPools) * select_k;
 }
 
 void qsa_attn_partial(const uint16_t* q, int64_t q_row_stride, const uint16_t* k_cache,
