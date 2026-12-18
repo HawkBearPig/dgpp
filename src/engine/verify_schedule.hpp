@@ -39,6 +39,7 @@
 // identical on every rank, so all ranks derive the same k.
 #include <algorithm>
 #include <cmath>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -229,11 +230,31 @@ struct VerifyProgress {
   }
 };
 
+// A burst's aggregate rate can price even good drafts out of the next
+// single request. Keep the estimator from before the first batched step.
+// A batch draining to one live slot is still the same workload. Resume
+// the saved rate only when a fresh request starts decoding alone.
+struct VerifyBurstRate {
+  std::optional<double> before;
+
+  void batch(double rate) {
+    if (!before) before = rate;
+  }
+
+  void scalar(const VerifyProgress& request, double& rate) {
+    if (before && request.rounds == 0.) {
+      rate = *before;
+      before.reset();
+    }
+  }
+};
+
 // Only allocate optional rows by progress when every request is known.
 // Every request still gets its mandatory row. Clamp relative weights
 // before normalizing again so one very long limit cannot dominate.
 inline std::vector<double> verify_row_priorities(std::span<const VerifyProgress> progress,
-                                                 std::span<const int> requests, std::span<int> available) {
+                                                 std::span<const int> requests, std::span<int> available,
+                                                 int block = 0, double threshold = 0.) {
   std::vector<double> weights;
   weights.reserve(requests.size());
   double sum = 0.;
@@ -251,6 +272,14 @@ inline std::vector<double> verify_row_priorities(std::span<const VerifyProgress>
     available[i] = std::min(available[i], progress[requests[i]].remaining - 1);
   }
   for (double& w : weights) w *= requests.size() / total;
+  // With two requests, a weight at or below the row price rules out
+  // even a certain match. If that request can still use a full block,
+  // rank both prefixes by confidence alone. Keep the budget caps above
+  // and keep balancing when the shorter request is already finishing.
+  if (block > 0 && weights.size() == 2) {
+    for (size_t i = 0; i < weights.size(); ++i)
+      if (available[i] == block && weights[i] <= threshold) return {};
+  }
   return weights;
 }
 

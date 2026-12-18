@@ -14,6 +14,7 @@ Restart the deployment after changing either file.
 | I want to… | Start here |
 |---|---|
 | Choose nodes, network addresses or disk locations | [Site settings](#site-settings) |
+| Reduce intermittent decode stalls on dedicated Sparks | [Linux memory compaction](#linux-memory-compaction) |
 | Change the API address, model name or streaming behavior | [Deployment and endpoint](#deployment-and-endpoint) |
 | Accept larger file uploads or keep them across restarts | [File inputs](#file-inputs) |
 | Load a LoRA adapter or expose logits and activations to research tools | [Runtime adapters and research inference](#runtime-adapters-and-research-inference) |
@@ -162,6 +163,57 @@ local payload checksum. It rebuilds incomplete or corrupt entries and
 publishes each new file atomically. A new revision or rank layout can
 create new files. There is no automatic eviction. To reclaim space, stop
 deployments using the directory and remove obsolete `.ngram` files.
+
+## Linux memory compaction
+
+For dedicated inference hosts, we recommend setting
+`vm.compaction_proactiveness = 0` on **rank 0 and every peer**. On a
+Spark the CPU and GPU share memory bandwidth. When Linux moves pages in
+the background, one slow rank can make the whole cluster wait during
+decode, even with zero swap.
+
+This [Linux policy](https://docs.kernel.org/admin-guide/sysctl/vm.html#compaction-proactiveness)
+affects every process and every model on the host. Zero disables proactive
+scans. Linux can still compact memory to satisfy allocations. On shared
+machines, check with the administrator first because other applications
+may need large contiguous blocks. DGPP leaves this setting to the host
+administrator. Neither `.env` nor deployment JSON controls it.
+
+### Install and verify
+
+Run these steps once per host, including any node you add later. Record
+the current value for rollback and check for an existing site policy.
+
+```bash
+sysctl vm.compaction_proactiveness
+```
+
+From the checkout or extracted release, install the
+[example file](../deploy/99-dgpp-inference.example.conf). If a peer has
+only the server binary, copy the example there first and use its local
+path in the `install` command. Preserve any existing local overrides.
+
+```bash
+sudo install -o root -g root -m 0644 deploy/99-dgpp-inference.example.conf \
+    /etc/sysctl.d/99-dgpp-inference.conf
+sudo sysctl -p /etc/sysctl.d/99-dgpp-inference.conf
+sysctl -n vm.compaction_proactiveness
+```
+
+The last command should print `0` immediately and again after the next
+reboot. No DGPP restart is needed. If the value changes at boot, check
+the [sysctl.d loading order](https://www.freedesktop.org/software/systemd/man/latest/sysctl.d.html)
+for a later file setting the same key.
+
+### Roll back
+
+Remove the file you installed and restore the value recorded on **that
+host**. This example assumes the previous value was `20`.
+
+```bash
+sudo rm /etc/sysctl.d/99-dgpp-inference.conf
+sudo sysctl -w vm.compaction_proactiveness=20
+```
 
 ## Deployment and endpoint
 

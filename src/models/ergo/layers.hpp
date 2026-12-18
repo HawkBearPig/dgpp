@@ -248,6 +248,10 @@ class ErgoMoeLayer {
   static size_t scratch_bytes(const ErgoConfig& cfg, const ErgoLocalGeometry& geo, int max_tokens);
 
  private:
+  bool contiguous_tp4(const int32_t* units) const {
+    return world_ == 4 && !units && router_.top_k == 8 && inter_full_ == 4096 && shared_full_ == 8192 &&
+           inter_loc_ == 1024 && shared_loc_ == 2048;
+  }
   MoeConfig router_;
   int hidden_, max_tokens_;
   int inter_max_;  // the widest intermediate slice: the act rows' stride

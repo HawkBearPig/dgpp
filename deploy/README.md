@@ -4,6 +4,11 @@ Choose a template here, then use the [configuration reference](../docs/configura
 for site setup, defaults and the effect of each setting. Templates set model-specific
 values that can differ from the program defaults.
 
+For dedicated inference nodes, apply the [Linux memory compaction
+policy](../docs/configuration.md#linux-memory-compaction) once on each
+Spark. The same setting covers every deployment template. Switching models
+keeps the host policy in effect.
+
 [LoRA adapter loading](../docs/runtime-adapters.md) uses
 `engine.runtime_adapters: true` and `engine.runtime_adapter_path`. Adapter
 serving retains the shipped Mixed346 template's graphs, MTP, prefix cache,

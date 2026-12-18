@@ -1112,7 +1112,7 @@ if(DGPP_ENABLE_IBV)
   install(FILES docs/nvme-cache.md docs/configuration.md docs/prefix-cache.md DESTINATION docs)
   install(FILES docs/licenses/PCRE2.md docs/licenses/stb_image.md docs/licenses/simplewebp.md
                 docs/licenses/pytorch.md DESTINATION docs/licenses)
-  install(FILES deploy/nginx.example.conf DESTINATION deploy)
+  install(FILES deploy/nginx.example.conf deploy/99-dgpp-inference.example.conf DESTINATION deploy)
 endif()
 
 enable_testing()

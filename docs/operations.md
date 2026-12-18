@@ -642,6 +642,10 @@ needed for rollback.
 
 ## What a node needs
 
+- On dedicated inference nodes, we recommend
+  [disabling proactive memory compaction](configuration.md#linux-memory-compaction)
+  on every host. Check `sysctl -n vm.compaction_proactiveness` after
+  provisioning or rebooting a node. The expected value is `0`.
 - Access to the checkpoint in the Hugging Face cache (`--model ORG/NAME`
   resolves it per node). For NFS, point `HF_HUB_CACHE` at the mounted Hub
   directory and set `DGPP_HF_CACHE_MODE=shared` in `.env` before downloading.
@@ -762,6 +766,37 @@ The initial `MCL_CURRENT` pin covers only mappings present before model
 construction. Later host allocations can still be swapped during reclaim,
 even without a growing heap. The scope limit covers those allocations too.
 It does not replace the memory plan or its headroom requirement.
+
+**Decode stalls with zero rank swap.** On a Spark, the CPU and GPU share
+memory bandwidth. When Linux rearranges pages in the background, one
+rank's GPU work can slow down and the other ranks can spend the extra
+time waiting in collectives. The [four-rank Ergo trace](experiments/ergo-decode-profile.md)
+shows how to tell this apart from a slow link. Compare the following on
+each node before and after a steady decode interval, excluding startup.
+
+```bash
+sysctl vm.compaction_proactiveness
+grep -E '^(compact_daemon_migrate_scanned|compact_stall|pgmigrate_success) ' /proc/vmstat
+```
+
+The campaign runner records these values under `host_vm` in the existing
+before and after rank snapshots when the kernel exposes them. The
+snapshots include warmup and the other probes between the two readings.
+These counters cover the entire host. A rise in daemon scans is a reason
+to check timing. It does not prove that a scan delayed a particular step.
+If proactive compaction is enabled on a dedicated node, follow the
+[host setup and rollback instructions](configuration.md#linux-memory-compaction).
+The policy is independent of `DGPP_NO_SWAP`. Linux can still compact
+memory to satisfy allocations when proactive scans are disabled.
+
+Check for maintenance on **every** node if delays persist with the
+setting at zero. During one Ergo run, staggered package checks and DGX
+Dashboard update queries overlapped page migration and slow decode.
+Compare `journalctl --utc -u apt-news.service -u esm-cache.service -u packagekit.service`
+with the request window. On hosts running the dashboard, sample
+`systemctl show -p CPUUsageNSec dgx-dashboard-admin.service` at both
+ends of the window. Schedule latency-sensitive runs outside those checks.
+Their timing can differ across ranks and change after a reboot.
 
 **GLM-5.3-FP8 context memory.** With per-forward activations sized to the
 prefill chunk (2,048 rows) rather than the context, the memory that grows

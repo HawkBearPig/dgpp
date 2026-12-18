@@ -57,6 +57,12 @@ Rules that keep the numbers comparable:
 
 ### Decode latency
 
+Before tuning the engine, check `sysctl -n vm.compaction_proactiveness`
+on each rank host. We recommend [setting it to zero on dedicated Sparks](configuration.md#linux-memory-compaction).
+In the [four-node Ergo comparison](experiments/ergo-decode-profile.md#proactive-memory-compaction),
+42 of 384 matched C4 chat steps took over 10 ms longer with proactive
+scans enabled. No step took over 10 ms longer with scans disabled.
+
 | key | moves | trades |
 |---|---|---|
 | `engine.decode_graph` | replays each decode step as a CUDA graph | launch overhead; keep it on |

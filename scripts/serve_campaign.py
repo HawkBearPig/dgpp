@@ -130,10 +130,30 @@ def plain_deployment(cfg):
     return plain
 
 
-PROBE = ("import hashlib,json,pathlib,sys;st=json.loads(pathlib.Path(sys.argv[1]).read_text());p=pathlib.Path('/proc')/str(st['pid']);"
-         "s=dict(l.split(':',1) for l in (p/'status').read_text().splitlines() if ':' in l);"
-         "print(json.dumps(dict(pid=st['pid'],sha=hashlib.sha256((p/'exe').read_bytes()).hexdigest(),"
-         "swap_kib=int(s['VmSwap'].split()[0]),rss_kib=int(s['VmRSS'].split()[0]))))")
+# Sent to peers that may have only the serving binary. Read host counters
+# at the existing boundaries so collection adds no work to a decode step.
+PROBE = """
+import hashlib, json, pathlib, sys
+pid = json.loads(pathlib.Path(sys.argv[1]).read_text())['pid']
+proc = pathlib.Path('/proc')
+p = proc / str(pid)
+s = dict(line.split(':', 1) for line in (p / 'status').read_text().splitlines() if ':' in line)
+snapshot = dict(pid=pid, sha=hashlib.sha256((p / 'exe').read_bytes()).hexdigest(),
+                swap_kib=int(s['VmSwap'].split()[0]), rss_kib=int(s['VmRSS'].split()[0]))
+vm = {}
+try:
+    vm['compaction_proactiveness'] = int((proc / 'sys/vm/compaction_proactiveness').read_text())
+except (OSError, ValueError):
+    pass
+try:
+    for line in (proc / 'vmstat').read_text().splitlines():
+        key, value = line.split()
+        if key in ('compact_daemon_migrate_scanned', 'compact_stall', 'pgmigrate_success'):
+            vm[key] = int(value)
+except (OSError, ValueError):
+    pass
+print(json.dumps(dict(snapshot, host_vm=vm)))
+"""
 
 
 class Boot:

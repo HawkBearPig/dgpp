@@ -970,6 +970,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
         throw std::logic_error("graph engine: configure_schedule_per_request after a capture");
     sched_rows_ = false;
     verify_progress_.clear();
+    verify_burst_ = {};
     if (h_margins_) {
       DGPP_CUDA_OK(cudaFreeHost(h_margins_));
       h_margins_ = nullptr;
@@ -1193,6 +1194,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
       sched_base_ms_ = base_ms;
       sched_adapt_ = adapt && !live_only_schedule();
       sched_lambda_live_ = lambda_tok_per_ms;
+      verify_burst_ = {};
       sched_lambda_steps_ = 0;
       if (!live_only_schedule() && h_conf_ == nullptr) {
         DGPP_CUDA_OK(cudaHostAlloc(reinterpret_cast<void**>(&h_conf_),
@@ -2166,6 +2168,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
     const bool capped = fam.max_rows > 0;
     if (!capped) ensure_batch_graph(family);
     ++family_steps_[static_cast<size_t>(family)];
+    if (guard_verify_bursts()) verify_burst_.batch(sched_lambda_live_);
     // Each request's own depth, when the family and the step allow it.
     if (sched_rows_ && schedule_ && spec_enabled() && !capped && prefill_reqs.empty() && !fam.rows_totals.empty()) {
       std::vector<int> depths;
@@ -2394,7 +2397,8 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
     const int n = static_cast<int>(reqs.size());
     std::vector<double> priority;
     if (!verify_progress_.empty() && !any_whole)
-      priority = verify_row_priorities(verify_progress_, reqs, avail);
+      priority = verify_row_priorities(verify_progress_, reqs, avail, guard_verify_bursts() ? depth_ : 0,
+                                       static_cast<double>(lambda_now()) * sched_row_ms_);
     depths->assign(reqs.size(), 0);
     int total = scheduled_verify_rows_batch(confs.data(), n, depth_, avail.data(), sched_row_ms_, lambda_now(),
                                             scales.data(), fam.rows_totals.data(),
@@ -3228,6 +3232,12 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
       const float value = depth_hook_ ? 0.0f : kDraftFloorMargin * lambda_now() * sched_row_ms_;
       for (int i = 0; i < count; ++i) floor[reqs[i]] = value;
     }
+  }
+
+  bool guard_verify_bursts() const {
+    if constexpr (requires { Model::guard_verify_bursts(world_, depth_); })
+      return Model::guard_verify_bursts(world_, depth_) && sched_adapt_ && !verify_progress_.empty();
+    return false;
   }
 
   // The lambda in force: the configured constant, or the adaptive EWMA
@@ -4293,6 +4303,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
 
   std::vector<int32_t> step_scalar(int req) {
     ensure_scalar_graph(req);
+    if (step_live_ == 1 && guard_verify_bursts()) verify_burst_.scalar(verify_progress_[req], sched_lambda_live_);
     // The scheduled verify depth: the option (and its rows) this replay
     // verifies at; the full block when scheduling is off.
     int di = -1;
@@ -4766,6 +4777,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
   int graph_copies_ = 2;  // executables per shape, independent of event parity
   bool sched_rows_ = false;  // engine.mtp_schedule_per_request: a batch verifies each request's own depth
   std::vector<VerifyProgress> verify_progress_;
+  VerifyBurstRate verify_burst_;
   uint64_t graph_captures_ = 0;       // capture_variant calls
   uint64_t late_graph_captures_ = 0;  // those after warm_captures returned
   uint64_t reduced_batch_replays_ = 0;  // launches of a family's graph of one reduced depth

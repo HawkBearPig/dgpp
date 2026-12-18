@@ -429,6 +429,59 @@ DGPP_TEST(verify_schedule_rows_by_request_follow_each_request) {
           "the one-depth rule verifies one draft of each (mean 0.457) and no more");
 }
 
+DGPP_TEST(verify_schedule_resumes_single_rate_only_on_a_new_request) {
+  dgpp::VerifyBurstRate burst;
+  dgpp::VerifyProgress request{255};
+  double rate = 0.025;
+  burst.scalar(request, rate);
+  require(rate == 0.025, "an initial scalar step uses the configured rate");
+  burst.batch(rate);
+  rate = 0.067;
+  burst.batch(rate);
+  request.record(3);
+  burst.scalar(request, rate);
+  require(rate == 0.067, "the last live request keeps its burst history");
+  burst.batch(rate);
+  burst.scalar(dgpp::VerifyProgress{255}, rate);
+  require(rate == 0.025, "the first new request resumes the pre-burst rate");
+  rate = 0.032;
+  burst.scalar(dgpp::VerifyProgress{255}, rate);
+  require(rate == 0.032, "the saved estimate is consumed once");
+  burst.batch(rate);
+  rate = 0.072;
+  burst.scalar(dgpp::VerifyProgress{255}, rate);
+  require(rate == 0.032, "the next burst saves the updated rate");
+}
+
+DGPP_TEST(verify_schedule_pair_can_verify_a_profitable_block_despite_unequal_progress) {
+  dgpp::VerifyProgress progress[] = {{24}, {96}, {24}};
+  int requests[] = {1, 0};
+  int available[] = {7, 7};
+  auto weights = dgpp::verify_row_priorities(progress, requests, available);
+  require(weights.size() == 2 && weights[1] < .5, "the ordinary policy discounts the shorter request");
+  require(dgpp::verify_row_priorities(progress, requests, available, 7, weights[1] - .01) == weights,
+          "keep the weights when both slots can buy a row");
+  require(dgpp::verify_row_priorities(progress, requests, available, 7, weights[1]).empty(),
+          "a tie cannot buy a row, so use raw confidence");
+  const float hot[7]{12, 12, 12, 12, 12, 12, 12}, cold[7]{-12};
+  const float* conf[] = {cold, hot};
+  const int totals[] = {0, 7, 14};
+  int depths[2]{};
+  const auto choose = [&](const double* priority) {
+    return dgpp::scheduled_verify_rows_batch(conf, 2, 7, available, 1.f, .5f, nullptr, totals, 3, depths, priority);
+  };
+  require(choose(weights.data()) == 0, "the discounted slot would lose every draft");
+  weights = dgpp::verify_row_priorities(progress, requests, available, 7, .5);
+  require(choose(weights.empty() ? nullptr : weights.data()) == 7 && depths[1] == 7,
+          "the confident slot can take its full block");
+  int three[] = {0, 1, 2}, rows[] = {7, 7, 7};
+  require(dgpp::verify_row_priorities(progress, three, rows, 7, .6).size() == 3,
+          "a wider batch retains progress balancing");
+  progress[0].remaining = 7;
+  require(dgpp::verify_row_priorities(progress, requests, available, 7, .5).size() == 2 && available[1] == 6,
+          "a partial last block retains both progress balancing and the output cap");
+}
+
 DGPP_TEST(verify_schedule_progress_tracks_physical_slots_and_limits) {
   dgpp::VerifyProgress progress[] = {{10}, {}, {10}};
   int requests[] = {2, 0};

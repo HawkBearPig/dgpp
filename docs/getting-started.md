@@ -8,6 +8,11 @@ For the abbreviated command sequence, see the README's [getting started](../READ
 
 For compilation on an x86 Linux workstation, see [cross-compiling for Spark](cross-compiling.md).
 
+**Before guided or manual setup**, we recommend configuring
+[Linux memory compaction](configuration.md#linux-memory-compaction) on
+dedicated inference nodes. Apply the policy on rank 0 and every peer.
+The setup wizard leaves host settings unchanged.
+
 ## Guided setup
 
 From a source checkout, run:
@@ -190,6 +195,10 @@ Keep libibverbs installed even for one node: the current server links it.
 Multi-node production uses it for RoCE communication. Turning
 `DGPP_ENABLE_IBV` off omits the server; it is not a single-node build option.
 `rsync` is required on both ends of checkpoint transfers.
+
+On a dedicated Spark, check `sysctl -n vm.compaction_proactiveness`.
+The recommended value is `0`. Follow the [installation steps](configuration.md#install-and-verify)
+to keep it across reboots.
 
 ## 2. Copy a deployment template
 

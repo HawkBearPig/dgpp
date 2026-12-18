@@ -3,6 +3,9 @@
 and wall rates per class and concurrency, the cold-prefill medians, the
 context cells, the quality summary, the API tally, the plain/default match
 and the isolation verdict, and the plain-knobs derivation."""
+import contextlib
+import hashlib
+import io
 import json
 import os
 import pathlib
@@ -58,9 +61,40 @@ def write_records(d):
                                                               "prefix_cache_gib": 20, "dflash_model": "x", "mtp_schedule": True}}))
 
 
+def check_snapshot(d):
+    # Execute the same standalone script the launcher sends over SSH.
+    state = d / "rank0.process.json"
+    state.write_text(json.dumps({"pid": 42}))
+    proc = d / "proc"
+    rank = proc / "42"
+    rank.mkdir(parents=True)
+    (rank / "exe").write_bytes(b"server")
+    (rank / "status").write_text("VmSwap: 32 kB\nVmRSS: 1234 kB\n")
+    expected = dict(pid=42, sha=hashlib.sha256(b"server").hexdigest(), swap_kib=32, rss_kib=1234)
+
+    def probe():
+        out = io.StringIO()
+        path = pathlib.Path
+        with patch.object(sys, "argv", ["-c", str(state)]), contextlib.redirect_stdout(out), \
+                patch.object(pathlib, "Path", side_effect=lambda name: proc if name == "/proc" else path(name)):
+            exec(sc.PROBE, {})
+        return json.loads(out.getvalue())
+
+    # Host diagnostics are optional. A missing sysctl must not mask rank swap.
+    assert probe() == dict(expected, host_vm={})
+    (proc / "vmstat").write_text("pgfault 8\ncompact_daemon_migrate_scanned 12000\ncompact_stall 0\npgmigrate_success 12\n")
+    counters = dict(compact_daemon_migrate_scanned=12000, compact_stall=0, pgmigrate_success=12)
+    assert probe() == dict(expected, host_vm=counters)
+    policy = proc / "sys/vm/compaction_proactiveness"
+    policy.parent.mkdir(parents=True)
+    policy.write_text("0\n")
+    assert probe() == dict(expected, host_vm=dict(counters, compaction_proactiveness=0))
+
+
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         d = pathlib.Path(tmp)
+        check_snapshot(d)
         template = d / "template.json"
         listener = {"bind_host": "127.0.0.1", "port": 18081}
         template.write_text("{}")
@@ -101,7 +135,6 @@ def main():
         v = sc.validity(d)
         assert v["source"] == "0123456789ab" and v["swaps"]["nodes-before.json"] == [0]
         # The row writer runs end to end and names every table it has records for.
-        import io, contextlib
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             sc.rows(d, "Model X", 1, "opts")

@@ -247,6 +247,11 @@ Hugging Face token file on rank 0.
 Reruns reuse the build and complete caches. Add `--start` to boot the world
 once every check passes, and wait for `READY` before sending requests.
 
+**Dedicated inference nodes.** We recommend setting
+`vm.compaction_proactiveness=0` on every Spark to reduce intermittent
+decode stalls. This is a one-time Linux setting that the wizard leaves
+unchanged. See [setup and rollback](docs/configuration.md#linux-memory-compaction).
+
 The API listens on `0.0.0.0:18080` by default and has no authentication
 or TLS. Bind to `127.0.0.1` and put a reverse proxy in front for
 anything beyond a trusted network. The

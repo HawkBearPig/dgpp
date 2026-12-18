@@ -27,6 +27,10 @@ Select the deployment explicitly with `--config FILE`, or the positional
 N configured nodes. `.env` is parsed as data, not sourced as Bash, and unrelated
 entries such as access tokens are not loaded by the site helper.
 
+The setup and launch scripts leave Linux memory policy unchanged. For
+dedicated inference hosts, follow the [one-time setup for memory compaction](../docs/configuration.md#linux-memory-compaction)
+on every node.
+
 HTTP clients either take their endpoint as arguments or use the selected
 deployment's HTTP settings. Shared defaults bind to all IPv4 interfaces
 (`0.0.0.0`); setup prompts for the bind address and accepts `--http-bind` for

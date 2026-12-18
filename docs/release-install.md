@@ -82,6 +82,13 @@ is Ubuntu 24.04; older distributions may not provide compatible glibc/libstdc++.
 Do not source `.env`; scripts parse it as data. Leave cache paths unset
 to use the standard `~/.cache/huggingface/hub` on each node.
 
+**Dedicated inference hosts.** We recommend disabling proactive memory
+compaction to reduce decode stalls. Check `sysctl -n vm.compaction_proactiveness`
+on every host, including rank 0. The recommended value is `0`. The package
+includes `deploy/99-dgpp-inference.example.conf` and installation, verification
+and rollback steps under **Linux memory compaction** in `docs/configuration.md`.
+Installing a DGPP release leaves the host policy unchanged.
+
 ### 4. Prepare the checkpoint
 
 Check free disk space on every node first (`df -h` on each cache filesystem).
