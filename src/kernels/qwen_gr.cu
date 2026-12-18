@@ -277,7 +277,7 @@ __global__ void __launch_bounds__(kGrGemvThreads)
 // as the row space's last rows, each the lane-strided chain over the
 // staged Rn (combine_dots_kernel's order, so the gates are bitwise the
 // standalone kernel's). No norm prologue: Rn is the norm kernel's output.
-template <int kRows, bool kFp8>
+template <int kRows, bool kFp8, bool kGrouped = false>
 __global__ void __launch_bounds__(kGrGemvThreads)
     gr_down_inject_kernel(const uint16_t* __restrict__ rn, int W,
                           const void* __restrict__ down_w, const float* __restrict__ down_s,
@@ -285,12 +285,18 @@ __global__ void __launch_bounds__(kGrGemvThreads)
                           int lowrank, const uint16_t* __restrict__ w_inject,
                           float* __restrict__ gates, int hc, float inv_hc) {
   dgpp_pdl_wait();
+  if constexpr (kGrouped) {
+    const size_t row0 = static_cast<size_t>(blockIdx.y) * kRows;
+    rn += row0 * W;
+    t += row0 * lowrank;
+    if (gates) gates += row0 * hc;
+  }
   extern __shared__ __align__(16) uint16_t sx_di[];
   gemv::stage_activations<kRows>(rn, static_cast<size_t>(W), W, sx_di);
   __syncthreads();
   const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
   const int n_row = static_cast<int>(blockIdx.x) * gemv::kWarps + warp;
-  if (n_row >= lowrank + hc) return;
+  if (n_row >= lowrank + (w_inject ? hc : 0)) return;
   if (n_row >= lowrank) {
     const int i = n_row - lowrank;
     const uint16_t* wi = w_inject + static_cast<size_t>(i) * W;
@@ -493,20 +499,21 @@ void launch_down_inject_bf12_rows(const uint16_t* rn, int W, const Bf12Matrix& d
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
-template <int kRows, bool kFp8>
+template <int kRows, bool kFp8, bool kGrouped = false>
 void launch_down_inject_rows(const uint16_t* rn, int W, const void* down_w, const float* down_s,
                              uint16_t* t, int lowrank, const uint16_t* w_inject, float* gates,
-                             int hc, cudaStream_t stream) {
+                              int hc, cudaStream_t stream, int groups = 1) {
   const size_t smem = gemv::smem_bytes(kRows, W);
   static size_t opted = 0;
   if (smem > opted && smem > gemv::kMaxSmemBytes) {
-    DGPP_CUDA_OK(cudaFuncSetAttribute(gr_down_inject_kernel<kRows, kFp8>,
+    DGPP_CUDA_OK(cudaFuncSetAttribute(gr_down_inject_kernel<kRows, kFp8, kGrouped>,
                                       cudaFuncAttributeMaxDynamicSharedMemorySize,
                                       static_cast<int>(smem)));
     opted = smem;
   }
-  const dim3 grid(static_cast<unsigned>((lowrank + hc + gemv::kWarps - 1) / gemv::kWarps));
-  gr_down_inject_kernel<kRows, kFp8><<<grid, kGrGemvThreads, smem, stream>>>(
+  const int output_rows = lowrank + (w_inject ? hc : 0);
+  const dim3 grid((output_rows + gemv::kWarps - 1) / gemv::kWarps, groups);
+  gr_down_inject_kernel<kRows, kFp8, kGrouped><<<grid, kGrGemvThreads, smem, stream>>>(
       rn, W, down_w, down_s, t, lowrank, w_inject, gates, hc, 1.0f / static_cast<float>(hc));
   DGPP_CUDA_OK(cudaGetLastError());
 }
@@ -630,12 +637,18 @@ __device__ __forceinline__ void weight_rows_hc_dots(const void* __restrict__ w,
 // bf16 sigmoid gate, the bf16 product with Rn, the fp32 sum, the mean), so
 // x is bitwise the act_up + mix_finish chain. The site loses a launch and
 // the 2 * rows * W logits round trip.
-template <int kRows, bool kFp8, int HC, int kChunks>
+template <int kRows, bool kFp8, int HC, int kChunks, bool kGrouped = false>
 __global__ void __launch_bounds__(kGrGemvThreads)
     gr_act_up_mix_kernel(const uint16_t* __restrict__ t, int lowrank, float inv_hc,
                          const void* __restrict__ up_w, const float* __restrict__ up_s,
                          const uint16_t* __restrict__ rn, uint16_t* __restrict__ x, int hidden) {
   dgpp_pdl_wait();
+  if constexpr (kGrouped) {
+    const size_t row0 = static_cast<size_t>(blockIdx.y) * kRows;
+    t += row0 * lowrank;
+    rn += row0 * HC * hidden;
+    x += row0 * hidden;
+  }
   extern __shared__ __align__(16) uint16_t sx[];
   for (int i = threadIdx.x; i < kRows * lowrank; i += blockDim.x) {
     const float v = bf16_bits_to_float(t[i]) * inv_hc;
@@ -741,11 +754,21 @@ void down_inject_rows(const void* rn, const void* down_w, const float* down_s, v
                       cudaStream_t stream) {
   const int W = hc * hidden;
   cudaGetLastError();
-  for (int64_t row0 = 0; row0 < rows; row0 += gemv::kMaxRows) {
+  int64_t row0 = 0;
+  if constexpr (kFp8) {
+    if (rows > 8) {
+      const int groups = static_cast<int>(rows / gemv::kMaxRows);
+      launch_down_inject_rows<gemv::kMaxRows, true, true>(
+          static_cast<const uint16_t*>(rn), W, down_w, down_s, static_cast<uint16_t*>(t), lowrank,
+          static_cast<const uint16_t*>(w_inject), gates, hc, stream, groups);
+      row0 = static_cast<int64_t>(groups) * gemv::kMaxRows;
+    }
+  }
+  for (; row0 < rows; row0 += gemv::kMaxRows) {
     const int n = static_cast<int>(rows - row0 < gemv::kMaxRows ? rows - row0 : gemv::kMaxRows);
     const uint16_t* rr = static_cast<const uint16_t*>(rn) + static_cast<size_t>(row0) * W;
     uint16_t* tr = static_cast<uint16_t*>(t) + static_cast<size_t>(row0) * lowrank;
-    float* gr = gates + static_cast<size_t>(row0) * hc;
+    float* gr = gates ? gates + static_cast<size_t>(row0) * hc : nullptr;
     const uint16_t* wi = static_cast<const uint16_t*>(w_inject);
     switch (n) {
       case 1: launch_down_inject_rows<1, kFp8>(rr, W, down_w, down_s, tr, lowrank, wi, gr, hc, stream); break;
@@ -756,10 +779,10 @@ void down_inject_rows(const void* rn, const void* down_w, const float* down_s, v
   }
 }
 
-template <int kRows, bool kFp8>
+template <int kRows, bool kFp8, bool kGrouped = false>
 void launch_act_up_mix_rows(const uint16_t* t, int lowrank, int hc, const void* up_w, const float* up_s,
-                            const uint16_t* rn, uint16_t* x, int hidden, cudaStream_t stream) {
-  const dim3 grid(static_cast<unsigned>((hidden + gemv::kWarps - 1) / gemv::kWarps));
+                             const uint16_t* rn, uint16_t* x, int hidden, cudaStream_t stream, int groups = 1) {
+  const dim3 grid((hidden + gemv::kWarps - 1) / gemv::kWarps, groups);
   const size_t smem = gemv::smem_bytes(kRows, lowrank);
   // The row's chunks per lane: 512 weight bytes per warp step (256 bf16 /
   // 512 fp8 elements); the hybrid's lowrank 320 spans two.
@@ -767,7 +790,8 @@ void launch_act_up_mix_rows(const uint16_t* t, int lowrank, int hc, const void* 
   const int chunks = (lowrank + span - 1) / span;
   const auto go = [&](auto hc_tag, auto ch_tag) {
     constexpr int HC = decltype(hc_tag)::value, CH = decltype(ch_tag)::value;
-    gr_act_up_mix_kernel<kRows, kFp8, HC, CH><<<grid, kGrGemvThreads, smem, stream>>>(t, lowrank, 1.0f / hc, up_w, up_s, rn, x, hidden);
+    gr_act_up_mix_kernel<kRows, kFp8, HC, CH, kGrouped><<<grid, kGrGemvThreads, smem, stream>>>(
+        t, lowrank, 1.0f / hc, up_w, up_s, rn, x, hidden);
   };
   const auto by_chunks = [&](auto hc_tag) {
     if (chunks <= 1) go(hc_tag, std::integral_constant<int, 1>{});
@@ -790,7 +814,17 @@ void act_up_mix_rows(const void* t, int lowrank, int hc, const void* up_w, const
                      void* x, int hidden, int64_t rows, cudaStream_t stream) {
   const int W = hc * hidden;
   cudaGetLastError();
-  for (int64_t row0 = 0; row0 < rows; row0 += gemv::kMaxRows) {
+  int64_t row0 = 0;
+  if constexpr (kFp8) {
+    if (rows > 8) {
+      const int groups = static_cast<int>(rows / gemv::kMaxRows);
+      launch_act_up_mix_rows<gemv::kMaxRows, true, true>(
+          static_cast<const uint16_t*>(t), lowrank, hc, up_w, up_s,
+          static_cast<const uint16_t*>(rn), static_cast<uint16_t*>(x), hidden, stream, groups);
+      row0 = static_cast<int64_t>(groups) * gemv::kMaxRows;
+    }
+  }
+  for (; row0 < rows; row0 += gemv::kMaxRows) {
     const int n = static_cast<int>(rows - row0 < gemv::kMaxRows ? rows - row0 : gemv::kMaxRows);
     const uint16_t* tr = static_cast<const uint16_t*>(t) + static_cast<size_t>(row0) * lowrank;
     const uint16_t* rr = static_cast<const uint16_t*>(rn) + static_cast<size_t>(row0) * W;
@@ -991,11 +1025,11 @@ void qwen_gr_down_inject_fp8(const void* rn, const uint8_t* down_p, const float*
                              int lowrank, const void* w_inject, float* gates, int hc, int hidden,
                              int64_t rows, cudaStream_t stream) {
   if (rows <= 0) return;
-  if (!rn || !down_p || !down_s || !t || !w_inject || !gates)
+  if (!rn || !down_p || !down_s || !t || (w_inject == nullptr) != (gates == nullptr))
     throw std::invalid_argument("qwen gr down_inject fp8: null pointer");
   const int W = hc * hidden;
-  if (rows > 8 || hc < 1 || hc > 8 || W % 16 != 0 || lowrank <= 0 || !gemv::aligned16(rn) ||
-      !gemv::aligned16(down_p) || !gemv::aligned16(w_inject) || !gemv::smem_fits(1, W))
+  if (rows > 65535LL * gemv::kMaxRows || hc < 1 || hc > 8 || W % 16 != 0 || lowrank <= 0 || !gemv::aligned16(rn) ||
+      !gemv::aligned16(down_p) || (w_inject && !gemv::aligned16(w_inject)) || !gemv::smem_fits(1, W))
     throw std::invalid_argument("qwen gr down_inject fp8: shape outside the contract");
   down_inject_rows<true>(rn, down_p, down_s, t, lowrank, w_inject, gates, hc, hidden, rows, stream);
 }
@@ -1033,7 +1067,7 @@ void qwen_gr_act_up_mix_fp8(const void* t, int lowrank, int hc, const uint8_t* u
                             const void* rn, void* x, int hidden, int64_t rows, cudaStream_t stream) {
   if (rows <= 0) return;
   if (!t || !up_p || !up_s || !rn || !x) throw std::invalid_argument("qwen gr act_up_mix fp8: null pointer");
-  if (rows > 8 || (hc != 2 && hc != 4 && hc != 8) || !qwen_gr_fused_mix_accepts(hc, hidden, lowrank) ||
+  if (rows > 65535LL * gemv::kMaxRows || (hc != 2 && hc != 4 && hc != 8) || !qwen_gr_fused_mix_accepts(hc, hidden, lowrank) ||
       !gemv::aligned16(t) || !gemv::aligned16(up_p) || lowrank % 16 != 0)
     throw std::invalid_argument("qwen gr act_up_mix fp8: shape outside the fused contract");
   act_up_mix_rows<true>(t, lowrank, hc, up_p, up_s, rn, x, hidden, rows, stream);

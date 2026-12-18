@@ -26,6 +26,7 @@
     "admission": "full",
     "admission_window": 256,
     "admission_gather_ms": 10,
+    "prefill_early_admission": false,
     "prefill_idle_budget_tokens": 4096,
     "sampling_candidates": 128,
     "stats_interval_s": 10

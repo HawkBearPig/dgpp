@@ -554,7 +554,7 @@ void decode_path_case(int tokens, int H, int I, int scale_block, uint64_t seed) 
 // launch_scale_gemm_f32, the gate, the accumulate, the round): bitwise at
 // one, three and six rows.
 DGPP_TEST(qwen_moe_wide_fp8_decode_matches_the_host_chain) {
-  for (const int tokens : {9, 12, 16}) {
+  for (const int tokens : {9, 12, 16, 24, 25}) {
     SmallCase c = SmallCase::make(tokens, 1000 + tokens, 256, 160, 32);
     std::vector<DevBuf> payloads, scales;
     std::vector<QuantMatrix> shared(3);
@@ -592,6 +592,24 @@ DGPP_TEST(qwen_moe_wide_fp8_decode_matches_the_host_chain) {
       out.download(got.data(), got.size() * 2);
       require(got == expected, "wide FP8 decode differs from the matching host lowering");
     }
+    layer.set_preserve_fp8_decode_rows(true);
+    layer.enqueue_decode(c.dx.as<uint16_t>(), out.as<uint16_t>(), tokens, stream);
+    DGPP_CUDA_OK(cudaStreamSynchronize(stream));
+    std::vector<uint16_t> batched(static_cast<size_t>(tokens) * c.cfg.hidden);
+    out.download(batched.data(), batched.size() * 2);
+    std::vector<uint16_t> single(c.cfg.hidden);
+    for (int row = 0; row < tokens; ++row) {
+      const size_t offset = static_cast<size_t>(row) * c.cfg.hidden;
+      layer.enqueue_decode(c.dx.as<uint16_t>() + offset, out.as<uint16_t>(), 1, stream);
+      DGPP_CUDA_OK(cudaStreamSynchronize(stream));
+      out.download(single.data(), single.size() * 2);
+      require(std::equal(single.begin(), single.end(), batched.begin() + offset),
+              "wide FP8 decode must preserve each scalar row with the exact shared tail");
+    }
+    dgpp::moe_test::check_padding(tokens, c.cfg.hidden, out.as<uint16_t>(), stream,
+                                  [&](const int64_t* positions) {
+      layer.enqueue_decode(c.dx.as<uint16_t>(), out.as<uint16_t>(), tokens, stream, -1, nullptr, positions);
+    });
   }
 }
 
