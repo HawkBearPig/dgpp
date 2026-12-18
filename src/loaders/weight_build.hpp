@@ -282,6 +282,13 @@ inline size_t host_mem_available_bytes() {
   return 0;
 }
 
+// A verbatim tensor copy that a loader can batch with nearby file ranges.
+// Destinations must be filled before packing or uploading the layer.
+struct RawTensorCopy {
+  const TensorInfo* tensor;
+  void* dst;
+};
+
 // Everything one layer build needs, minus the family. `copy` false = the
 // counting pass: identical allocation sequence, no memcpys, no kernel
 // launches (source lookups stay inside if (copy) — the counting pass has
@@ -344,12 +351,12 @@ struct WeightBuilder {
     return *it->second;
   }
 
-  const TensorInfo& source(const std::string& name) const {
+  const TensorInfo& source(const std::string& name, bool prefetch = true) const {
     auto it = tensors.find(name);
     if (it == tensors.end() || !it->second)
       fail("tensor not in checkpoint: " + name);
     const TensorInfo& t = *it->second;
-    if (one_pass_sources && t.owner) t.owner->prefetch(t);
+    if (prefetch && one_pass_sources && t.owner) t.owner->prefetch(t);
     return t;
   }
   // The read is complete: every byte this rank wants from `t` sits in the
@@ -386,7 +393,8 @@ struct WeightBuilder {
   }
 
   // ---- verbatim loads (replicated at every world; world=1: everything) --
-  const void* load_raw(const std::string& name, bool packable = false) {
+  const void* load_raw(const std::string& name, bool packable = false,
+                       std::vector<RawTensorCopy>* deferred = nullptr) {
     const Expected& e = expected(name);
     if (sharded() && !verbatim_ok(e))
       fail("TP read-class drift — '" + name +
@@ -396,9 +404,13 @@ struct WeightBuilder {
                     ? grant_bf16(e.shape[0], e.shape[1], true)
                     : bump.alloc(e.nbytes());
     if (copy) {
-      const TensorInfo& t = source(name);
-      std::memcpy(bump.host(dst), t.data, e.nbytes());
-      consumed(t);
+      const TensorInfo& t = source(name, /*prefetch=*/!deferred);
+      if (deferred) {
+        deferred->push_back({&t, bump.host(dst)});
+      } else {
+        std::memcpy(bump.host(dst), t.data, e.nbytes());
+        consumed(t);
+      }
     }
     note_read(e, e.nbytes());
     return dst;
@@ -639,15 +651,16 @@ struct WeightBuilder {
 
   // Compressed residency: payload + scales, byte-for-byte (F32 scales; a
   // BF16 scale partner goes through load_quant_rows(name, 0, rows)).
-  QuantMatrix load_quant(const std::string& payload_name) {
+  QuantMatrix load_quant(const std::string& payload_name,
+                         std::vector<RawTensorCopy>* deferred = nullptr) {
     const Expected& e = expected(payload_name);
     const Expected& es = expected(payload_name + "_scale_inv");
     if (es.dtype != DType::F32) return load_quant_rows(payload_name, 0, e.shape[0]);
     QuantMatrix q;
     q.rows = e.shape[0];
     q.cols = e.shape[1];
-    q.payload = static_cast<const uint8_t*>(load_raw(payload_name));
-    q.scales = static_cast<const float*>(load_raw(payload_name + "_scale_inv"));
+    q.payload = static_cast<const uint8_t*>(load_raw(payload_name, false, deferred));
+    q.scales = static_cast<const float*>(load_raw(es.name, false, deferred));
     return q;
   }
 

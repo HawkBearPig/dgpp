@@ -1761,7 +1761,8 @@ MemoryPlan Qwen35Model::plan_memory(const Qwen35TextConfig& cfg, int max_tokens,
              2 * static_cast<size_t>(max_requests) * static_cast<size_t>(num_gdn) * rows_cap * row_elems * 2);
   }
   if (cfg.vision) {
-    plan.add("vision tower weights (bf16, replicated)", cfg.vision->weight_bytes());
+    plan.add("vision tower weights (bf16, replicated)", cfg.vision->weight_storage_bytes());
+    plan.add("vision weight staging (pinned host, startup only)", 0, cfg.vision->weight_staging_bytes());
     plan.add("vision workspace (patches, attention tiles, staged image rows)",
              cfg.vision->workspace_bytes());
   }
