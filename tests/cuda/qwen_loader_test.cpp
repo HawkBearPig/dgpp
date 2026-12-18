@@ -9,10 +9,12 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <numeric>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -24,6 +26,7 @@
 #include "common/test.hpp"
 #include "kernels/latent_format.hpp"
 #include "kernels/packq_head.hpp"
+#include "loaders/fp8_quant.hpp"
 #include "loaders/packq_quant.hpp"
 #include "models/qwen/binding.hpp"
 #include "models/qwen/config.hpp"
@@ -773,6 +776,102 @@ DGPP_TEST(qwen_loader_resident_mode_and_image_round_trip) {
   }
   QwenLayerStream::set_resident_image_dir(saved);
   fs::remove_all(cache);
+}
+
+DGPP_TEST(qwen_loader_fp8_head_cache_round_trip_and_rebuild) {
+  const Fixture fx = write_fixture();
+  dgpp::test::TempDir cache("qwen-fp8-head");
+  struct RestoreSettings {
+    std::string image_dir = QwenLayerStream::resident_image_dir();
+    bool dense_fp8 = QwenLayerStream::dense_weights_fp8();
+    std::optional<std::string> flag;
+    RestoreSettings() {
+      if (const char* value = std::getenv("DGPP_QWEN_FP8_HEAD_CACHE")) flag = value;
+    }
+    ~RestoreSettings() {
+      QwenLayerStream::set_resident_image_dir(image_dir);
+      QwenLayerStream::set_dense_weights_fp8(dense_fp8);
+      if (flag) ::setenv("DGPP_QWEN_FP8_HEAD_CACHE", flag->c_str(), 1);
+      else ::unsetenv("DGPP_QWEN_FP8_HEAD_CACHE");
+    }
+  } restore;
+  QwenLayerStream::set_resident_image_dir(cache.path().string());
+  QwenLayerStream::set_dense_weights_fp8(true);
+  ::setenv("DGPP_QWEN_FP8_HEAD_CACHE", "1", 1);
+
+  fs::path note;
+  uint64_t rebuilt_reads = 0;
+  std::vector<uint8_t> payload, scales;
+  for (int pass = 0; pass < 4; ++pass) {
+    QwenLayerStream stream(fx.cfg, fx.dir, 0, 1, dgpp::QwenResidency::Resident);
+    const auto& head = stream.load_globals().lm_head_fp8;
+    const auto codes = device_bytes(head.payload, static_cast<size_t>(head.rows) * head.cols);
+    const size_t scale_bytes = static_cast<size_t>(dgpp::fp8_quant::scale_rows(head.rows)) *
+                               dgpp::fp8_quant::scale_cols(head.cols) * sizeof(float);
+    const auto factors = device_bytes(head.scales, scale_bytes);
+    if (pass == 0) {
+      payload = codes;
+      scales = factors;
+      rebuilt_reads = stream.source_bytes_read();
+      for (const auto& entry : fs::directory_iterator(cache.path()))
+        if (entry.path().extension() == ".fp8-head-v1") note = entry.path();
+      require(!note.empty(), "first boot publishes the head note");
+      continue;
+    }
+    require(codes == payload && factors == scales, "head payload and scales remain bitwise identical");
+    if (pass == 2) {
+      require(stream.source_bytes_read() == rebuilt_reads, "corrupt head rebuilt from checkpoint");
+    } else {
+      require(stream.source_bytes_read() + codes.size() * sizeof(uint16_t) == rebuilt_reads,
+              "cache hit skips the BF16 head read");
+    }
+    if (pass == 1) {
+      std::fstream blob(note, std::ios::binary | std::ios::in | std::ios::out);
+      blob.seekg(-1, std::ios::end);
+      const int tail = blob.get();
+      require(tail != EOF, "read the final byte");
+      blob.seekp(-1, std::ios::end);
+      blob.put(static_cast<char>(tail ^ 1));
+      require(bool(blob), "corrupt the head note");
+    }
+  }
+}
+
+DGPP_TEST(qwen_loader_batched_fp8_experts_match_mapped_weights) {
+  dgpp::test::TempDir dir("qwen-fp8-expert-reads");
+  auto cfg = qwenfx::tiny_config();
+  cfg.moe_intermediate_size = 128;
+  cfg.experts_fp8_f32_scales = true;
+  qwenfx::write_fixture(cfg, dir.path().string());
+  struct RestoreSettings {
+    std::string cache = QwenLayerStream::resident_image_dir();
+    std::optional<std::string> flag;
+    RestoreSettings() {
+      if (const char* value = std::getenv("DGPP_QWEN_EXPERT_DIRECT_READ")) flag = value;
+      QwenLayerStream::set_resident_image_dir("");
+    }
+    ~RestoreSettings() {
+      QwenLayerStream::set_resident_image_dir(cache);
+      if (flag) ::setenv("DGPP_QWEN_EXPERT_DIRECT_READ", flag->c_str(), 1);
+      else ::unsetenv("DGPP_QWEN_EXPERT_DIRECT_READ");
+    }
+  } restore;
+  const auto load = [&](const char* flag) {
+    ::setenv("DGPP_QWEN_EXPERT_DIRECT_READ", flag, 1);
+    QwenLayerStream stream(cfg, dir.path().string(), 0, 1, dgpp::QwenResidency::Resident,
+                           dgpp::QwenHeadSharding::Full, /*resident_mtp=*/true);
+    stream.preload_if_requested(2);
+    std::vector<std::vector<uint8_t>> layers;
+    for (int layer = 0; layer < stream.max_layer(); ++layer) {
+      const auto [ptr, bytes] = stream.resident_layer_span(layer);
+      require(ptr != nullptr && bytes != 0, "layer is resident");
+      layers.push_back(device_bytes(ptr, bytes));
+    }
+    return std::pair{std::move(layers), stream.source_bytes_read()};
+  };
+  const auto mapped = load("0");
+  const auto batched = load("1");
+  require(mapped == batched, "batched expert reads match mapped layer bytes and source accounting");
 }
 
 DGPP_TEST(qwen_loader_rebuilds_rejected_resident_images) {

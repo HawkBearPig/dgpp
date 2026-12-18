@@ -77,6 +77,14 @@ class SafetensorsFile {
   }
   bool mapped() const { return map_ != nullptr && map_ != MAP_FAILED; }
 
+  // Reopen the mapped inode with direct I/O, even if the checkpoint path
+  // was a symlink or was replaced after mapping. The caller owns the fd.
+  int open_direct() const {
+    if (!mapped()) return -1;
+    const std::string fd_path = "/proc/self/fd/" + std::to_string(fd_);
+    return ::open(fd_path.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
+  }
+
   // Streaming hints for a one-pass reader (the resident loader): ask the
   // kernel to read the tensor's pages ahead as one sequential burst
   // (MADV_WILLNEED — a page-fault walk otherwise serves 4 KB faults with

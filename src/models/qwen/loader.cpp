@@ -17,8 +17,11 @@
 #include <cstdlib>
 #include <cmath>
 #include <cstring>
+#include <cerrno>
 #include <filesystem>
 #include <fstream>
+#include <functional>
+#include <memory>
 #include <numeric>
 #include <stdexcept>
 
@@ -36,6 +39,93 @@ namespace {
 bool ends_with(const std::string& s, const char* suffix) {
   const size_t n = std::strlen(suffix);
   return s.size() >= n && s.compare(s.size() - n, n, suffix) == 0;
+}
+
+bool direct_expert_reads_enabled() {
+  const char* flag = std::getenv("DGPP_QWEN_EXPERT_DIRECT_READ");
+  return flag && std::strcmp(flag, "1") == 0 && QwenLayerStream::resident_image_dir().empty();
+}
+
+// One reader per layer worker. The shard puts the FP8 weights and their
+// small F32 scale grids next to one another, but its offsets and the weight
+// bump's destinations need not be page-aligned. Read each run into one
+// aligned buffer and scatter only the requested bytes into the bump.
+void read_expert_weights(std::vector<RawTensorCopy>& copies) {
+  if (copies.empty()) return;
+  constexpr uint64_t align = 4096;
+  constexpr uint64_t capacity = 16u << 20;
+  constexpr uint64_t max_gap = 64u << 10;
+  const auto align_down = [](uint64_t offset) { return offset & ~(align - 1); };
+  const auto align_up = [](uint64_t offset) { return (offset + align - 1) & ~(align - 1); };
+  std::unique_ptr<void, decltype(&std::free)> buffer(std::aligned_alloc(align, capacity), std::free);
+  std::sort(copies.begin(), copies.end(), [](const RawTensorCopy& a, const RawTensorCopy& b) {
+    if (a.tensor->owner != b.tensor->owner)
+      return std::less<const SafetensorsFile*>{}(a.tensor->owner, b.tensor->owner);
+    return a.tensor->data_begin < b.tensor->data_begin;
+  });
+  const auto mapped_copy = [](const RawTensorCopy& copy) {
+    const TensorInfo& t = *copy.tensor;
+    if (t.owner) t.owner->prefetch(t);
+    std::memcpy(copy.dst, t.data, t.nbytes());
+    if (t.owner) t.owner->discard(t);
+  };
+  uint64_t direct_bytes = 0;
+  uint64_t mapped_bytes = 0;
+  size_t reads = 0;
+  for (auto first = copies.begin(); first != copies.end();) {
+    const auto* owner = first->tensor->owner;
+    const auto shard_end = std::find_if(first, copies.end(), [owner](const RawTensorCopy& copy) {
+      return copy.tensor->owner != owner;
+    });
+    const int fd = buffer && owner ? owner->open_direct() : -1;
+    if (fd < 0) {
+      for (; first != shard_end; ++first) {
+        mapped_copy(*first);
+        mapped_bytes += first->tensor->nbytes();
+      }
+      continue;
+    }
+    for (; first != shard_end;) {
+      const uint64_t start = align_down(first->tensor->data_begin);
+      uint64_t end = first->tensor->data_end;
+      auto next = first + 1;
+      while (next != shard_end && next->tensor->data_begin <= end + max_gap &&
+             align_up(std::max(end, next->tensor->data_end)) - start <= capacity) {
+        end = std::max(end, next->tensor->data_end);
+        ++next;
+      }
+      ssize_t got = -1;
+      const uint64_t bytes = align_up(end) - start;
+      if (bytes <= capacity) {
+        do {
+          got = ::pread(fd, buffer.get(), bytes, static_cast<off_t>(start));
+        } while (got < 0 && errno == EINTR);
+      }
+      if (got >= 0 && static_cast<uint64_t>(got) >= end - start) {
+        for (; first != next; ++first) {
+          const TensorInfo& t = *first->tensor;
+          std::memcpy(first->dst, static_cast<const uint8_t*>(buffer.get()) + (t.data_begin - start), t.nbytes());
+        }
+        direct_bytes += static_cast<uint64_t>(got);
+        ++reads;
+      } else {
+        for (; first != next; ++first) {
+          mapped_copy(*first);
+          mapped_bytes += first->tensor->nbytes();
+        }
+      }
+    }
+    ::close(fd);
+  }
+  if (reads) {
+    static const bool logged = [] {
+      DGPP_LOG_INFO("qwen loader: reading FP8 routed experts in aligned chunks up to 16 MiB");
+      return true;
+    }();
+    (void)logged;
+  }
+  DGPP_LOG_DEBUG("qwen loader: expert layer read: {} direct calls, {} direct bytes, {} mapped fallback bytes",
+                reads, direct_bytes, mapped_bytes);
 }
 
 // The replicated set (rank-invariant reads at world > 1): the gated
@@ -1007,12 +1097,23 @@ struct QwenLoaderFamily::Builder : WeightBuilder<QwenExpectedTensor> {
     if (ue8m0 && geo.scale_block != 128)
       fail("engine.prefill_fp8_experts requires the experts' 128x128 scale grid (this geometry re-blocks it at " +
            std::to_string(geo.scale_block) + ")");
+    // World one takes the whole 128x128-block matrices and their F32 scale
+    // grids verbatim. Other geometries and conversions keep their slice path.
+    const bool batched_reads = copy && one_pass_sources && geo.world == 1 &&
+                               cfg.experts_fp8_f32_scales && geo.scale_block == 128 &&
+                               !ue8m0 && direct_expert_reads_enabled();
+    std::vector<RawTensorCopy> copies;
+    if (batched_reads) copies.reserve(static_cast<size_t>(E) * 6);
     for (int e = 0; e < E; ++e) {
       const std::string ep = p + "experts." + std::to_string(e) + ".";
       if (ue8m0) {
         m.experts[static_cast<size_t>(e) * 3 + 0] = load_quant_rows_ue8m0(ep + "gate_proj.weight", r * I, I);
         m.experts[static_cast<size_t>(e) * 3 + 1] = load_quant_rows_ue8m0(ep + "up_proj.weight", r * I, I);
         m.experts[static_cast<size_t>(e) * 3 + 2] = load_quant_cols_ue8m0(ep + "down_proj.weight", r * I, I);
+      } else if (batched_reads) {
+        m.experts[static_cast<size_t>(e) * 3 + 0] = load_quant(ep + "gate_proj.weight", &copies);
+        m.experts[static_cast<size_t>(e) * 3 + 1] = load_quant(ep + "up_proj.weight", &copies);
+        m.experts[static_cast<size_t>(e) * 3 + 2] = load_quant(ep + "down_proj.weight", &copies);
       } else {
         m.experts[static_cast<size_t>(e) * 3 + 0] =
             load_quant_rows(ep + "gate_proj.weight", r * I, I, geo.scale_block);
@@ -1022,6 +1123,7 @@ struct QwenLoaderFamily::Builder : WeightBuilder<QwenExpectedTensor> {
             load_quant_cols(ep + "down_proj.weight", r * I, I, geo.scale_block);
       }
     }
+    read_expert_weights(copies);
   }
 
   // ---- NVFP4 slices in the modelopt layout (as models/glm4/loader.cpp) ------
@@ -1403,7 +1505,8 @@ void QwenLoaderFamily::after_restore(const QwenTextConfig& cfg, int layer,
 void QwenLoaderFamily::build_globals(const QwenTextConfig& cfg_, const QwenLocalGeometry& geo_,
                                      const LoaderTensorMap& tensors_, LayerBump& bump,
                                      QwenGlobalsResident& globals_, uint64_t& source_bytes_,
-                                     uint64_t& verbatim_bytes_, LoaderHeadSharding head_) {
+                                     uint64_t& verbatim_bytes_, LoaderHeadSharding head_,
+                                     const ResidentImage* image) {
   LayerBump* globals_bump_ = &bump;
   auto lookup = [&](const std::string& name) -> const TensorInfo& {
     auto it = tensors_.find(name);
@@ -1552,13 +1655,38 @@ void QwenLoaderFamily::build_globals(const QwenTextConfig& cfg_, const QwenLocal
       QuantMatrix q;
       q.rows = count;
       q.cols = H;
-      q.payload = static_cast<const uint8_t*>(globals_bump_->alloc(static_cast<size_t>(count) * H));
-      q.scales = static_cast<const float*>(globals_bump_->alloc(
-          static_cast<size_t>(fp8_quant::scale_rows(count)) * fp8_quant::scale_cols(H) * 4));
-      fp8_quant::encode_block128(static_cast<const uint16_t*>(t.data) + static_cast<size_t>(begin) * H,
-                                 static_cast<size_t>(H), count, H,
-                                 globals_bump_->host(const_cast<uint8_t*>(q.payload)),
-                                 globals_bump_->host(const_cast<float*>(q.scales)));
+      const size_t payload_bytes = static_cast<size_t>(count) * H;
+      const size_t scale_bytes = static_cast<size_t>(fp8_quant::scale_rows(count)) *
+                                 fp8_quant::scale_cols(H) * sizeof(float);
+      auto* payload = static_cast<uint8_t*>(bump.alloc(payload_bytes));
+      auto* scales = static_cast<float*>(bump.alloc(scale_bytes));
+      q.payload = payload;
+      q.scales = scales;
+      uint8_t* host_payload = bump.host(payload);
+      float* host_scales = bump.host(scales);
+      const char* flag = std::getenv("DGPP_QWEN_FP8_HEAD_CACHE");
+      const bool cache_head = image && geo_.world == 1 && flag && std::strcmp(flag, "1") == 0;
+      // Version the note independently of the layer image.
+      constexpr const char* note = "fp8-head-v1";
+      const size_t cached_bytes = align_up_256(payload_bytes) + align_up_256(scale_bytes);
+      if (cache_head && image->read_note(note, host_payload, cached_bytes, /*checked=*/true)) {
+        DGPP_LOG_INFO("qwen loader: restored FP8 output head from {}", image->path());
+      } else {
+        fp8_quant::encode_block128(static_cast<const uint16_t*>(t.data) + static_cast<size_t>(begin) * H,
+                                  static_cast<size_t>(H), count, H, host_payload, host_scales);
+        source_bytes_ += static_cast<size_t>(count) * row_bytes;
+        if (cache_head) {
+          std::memset(host_payload + payload_bytes, 0, align_up_256(payload_bytes) - payload_bytes);
+          std::memset(reinterpret_cast<uint8_t*>(host_scales) + scale_bytes, 0,
+                      align_up_256(scale_bytes) - scale_bytes);
+          try {
+            image->write_note(note, host_payload, cached_bytes, /*checked=*/true);
+            DGPP_LOG_INFO("qwen loader: cached FP8 output head beside {}", image->path());
+          } catch (const std::exception& e) {
+            DGPP_LOG_WARN("qwen loader: could not cache FP8 output head ({})", e.what());
+          }
+        }
+      }
       globals_.lm_head_fp8 = q;
     } else {
       uint16_t* dst = static_cast<uint16_t*>(globals_bump_->alloc(static_cast<size_t>(count) * row_bytes));
@@ -1567,8 +1695,8 @@ void QwenLoaderFamily::build_globals(const QwenTextConfig& cfg_, const QwenLocal
                   static_cast<size_t>(count) * row_bytes);
       if (head_ == LoaderHeadSharding::Full) verbatim_bytes_ += static_cast<size_t>(count) * row_bytes;
       globals_.lm_head = dst;
+      source_bytes_ += static_cast<size_t>(count) * row_bytes;
     }
-    source_bytes_ += static_cast<size_t>(count) * row_bytes;
     globals_.lm_vocab_begin = begin;
     globals_.lm_vocab_count = count;
   }

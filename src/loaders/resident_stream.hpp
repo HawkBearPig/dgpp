@@ -154,6 +154,7 @@ class ResidentLayerStream {
 
   int image_layers_restored() const { return image_restored_; }
   int image_layers_captured() const { return image_captured_; }
+  bool has_complete_resident_image() const { return image_ && image_->present() == image_->layers(); }
   std::pair<const void*, size_t> resident_layer_span(int layer) const;
   // A resident layer's bytes in grant order — the staging mirror's and the
   // image's layout, whatever the device placement (side grants included;
@@ -845,7 +846,15 @@ const typename F::GlobalsResident& ResidentLayerStream<F>::load_globals() {
   globals_bump_->reset();
   globals_bump_->stage = staging_;
   globals_ = GlobalsResident{};
-  F::build_globals(cfg_, geo_, tensors_, *globals_bump_, globals_, source_bytes_, verbatim_bytes_, head_);
+  if constexpr (requires {
+    F::build_globals(cfg_, geo_, tensors_, *globals_bump_, globals_, source_bytes_,
+                     verbatim_bytes_, head_, image_.get());
+  }) {
+    F::build_globals(cfg_, geo_, tensors_, *globals_bump_, globals_, source_bytes_,
+                     verbatim_bytes_, head_, image_.get());
+  } else {
+    F::build_globals(cfg_, geo_, tensors_, *globals_bump_, globals_, source_bytes_, verbatim_bytes_, head_);
+  }
   globals_.bytes = globals_bump_->cursor;
   const size_t expected_bytes = F::globals_bytes(cfg_, rank_, world_, head_);
   if (globals_.bytes != expected_bytes)

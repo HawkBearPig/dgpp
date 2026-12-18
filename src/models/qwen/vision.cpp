@@ -174,7 +174,8 @@ struct QwenVisionEncoder::Impl {
   QwenVisionConfig c;
   cudaStream_t stream;
   CublasLtGemm gemm;
-  std::map<std::string, std::unique_ptr<Buffer>> weights;
+  Buffer weight_storage;
+  std::map<std::string, const uint16_t*> weights;
   uint64_t hash = 14695981039346656037ull;
   // rgb, patchified input, residual/normalized/projected, head-major q/k/v
   // and attention output, the fp32 scores tile and bf16 probabilities, the
@@ -184,7 +185,7 @@ struct QwenVisionEncoder::Impl {
       pos_weight, rope, result, window, work;
   ImageInput resident_image;  // owned identity of the single-image output
 
-  Impl(const QwenVisionConfig& cfg, const std::string& checkpoint, cudaStream_t s)
+  Impl(const QwenVisionConfig& cfg, const std::string& checkpoint, cudaStream_t s, cudaStream_t upload_stream)
       : c(cfg), stream(s) {
     namespace fs = std::filesystem;
     const fs::path dir(checkpoint);
@@ -210,18 +211,49 @@ struct QwenVisionEncoder::Impl {
       if (!file) file = SafetensorsFile::open((dir / it->second).string());
       return file->at("model.visual." + name);
     };
+    // Pack checkpoint bytes into an aligned device arena. Upload full
+    // staging batches, waiting only before reusing their pinned buffer.
+    weight_storage.resize(c.weight_storage_bytes());
+    const size_t capacity = c.weight_staging_bytes();
+    void* pinned = nullptr;
+    DGPP_CUDA_OK(cudaMallocHost(&pinned, capacity));
+    std::unique_ptr<void, decltype(&cudaFreeHost)> staging(pinned, cudaFreeHost);
+    auto* const host = static_cast<uint8_t*>(staging.get());
+    auto* const device = static_cast<uint8_t*>(weight_storage.p);
+    size_t uploaded = 0, staged = 0;
+    const auto flush = [&] {
+      if (staged == 0) return;
+      DGPP_CUDA_OK(cudaMemcpyAsync(device + uploaded, host, staged, cudaMemcpyHostToDevice, upload_stream));
+      DGPP_CUDA_OK(cudaStreamSynchronize(upload_stream));
+      uploaded += staged;
+      staged = 0;
+    };
+    const auto append = [&](const uint8_t* data, size_t nbytes) {
+      for (size_t done = 0; done < nbytes;) {
+        const size_t bytes = std::min(nbytes - done, capacity - staged);
+        if (data) std::memcpy(host + staged, data + done, bytes);
+        else std::memset(host + staged, 0, bytes);
+        staged += bytes;
+        done += bytes;
+        if (staged == capacity) flush();
+      }
+    };
     const auto store = [&](const std::string& name, const void* data, size_t nbytes) {
-      auto buffer = std::make_unique<Buffer>();
-      buffer->resize(nbytes);
-      DGPP_CUDA_OK(
-          cudaMemcpyAsync(buffer->p, data, nbytes, cudaMemcpyHostToDevice, stream));
-      DGPP_CUDA_OK(cudaStreamSynchronize(stream));
+      const size_t used = uploaded + staged;
+      constexpr size_t align = QwenVisionConfig::kWeightAlignment;
+      const size_t offset = (used + align - 1) & ~(align - 1);
+      if (offset > weight_storage.bytes || nbytes > weight_storage.bytes - offset)
+        throw std::logic_error("Qwen vision: weight storage is too small");
       const auto* bytes = static_cast<const uint8_t*>(data);
+      append(nullptr, offset - used);
+      append(bytes, nbytes);
+      // Keep the digest in the existing logical tensor order, excluding
+      // arena padding, and hash the widened bytes for quantized weights.
       for (size_t i = 0; i < nbytes; ++i) {
         hash ^= bytes[i];
         hash *= 1099511628211ull;
       }
-      weights.emplace(name, std::move(buffer));
+      weights.emplace(name, reinterpret_cast<const uint16_t*>(device + offset));
     };
     const auto load = [&](const std::string& name, std::vector<int64_t> shape) {
       const auto& tensor = fetch(name);
@@ -273,6 +305,8 @@ struct QwenVisionEncoder::Impl {
         continue;
       throw std::runtime_error("Qwen vision: unexpected vision tensor model.visual." + kv.first);
     }
+    flush();
+    staging.reset();
     for (auto& [name, file] : files) {
       (void)name;
       file->close_mapping(true);
@@ -299,7 +333,7 @@ struct QwenVisionEncoder::Impl {
     work.resize(64ull << 20);
   }
 
-  const uint16_t* w(const std::string& name) const { return weights.at(name)->b(); }
+  const uint16_t* w(const std::string& name) const { return weights.at(name); }
   void linear(const uint16_t* in, uint16_t* out, int rows, int n, int inner,
               const std::string& name) {
     gemm.matmul_linear_bf16(in, w(name + ".weight"), w(name + ".bias"), out, rows, n, inner, work.p,
@@ -481,8 +515,8 @@ struct QwenVisionEncoder::Impl {
 };
 
 QwenVisionEncoder::QwenVisionEncoder(const QwenVisionConfig& c, const std::string& path,
-                                     cudaStream_t s)
-    : impl_(std::make_unique<Impl>(c, path, s)) {}
+                                     cudaStream_t s, cudaStream_t upload_stream)
+    : impl_(std::make_unique<Impl>(c, path, s, upload_stream ? upload_stream : s)) {}
 QwenVisionEncoder::~QwenVisionEncoder() = default;
 
 uint64_t QwenVisionEncoder::digest() const { return impl_->hash; }

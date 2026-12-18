@@ -44,6 +44,7 @@ struct QwenVisionConfig {
   static constexpr double kRopeTheta = 10000.0;
   // The 2304-row table is a 48x48 grid.
   static constexpr int kPositionGrid = 48;
+  static constexpr size_t kWeightAlignment = 256;
 
   int depth = 27, hidden = 1152, heads = 16, intermediate = 4304, output = 2560;
   int num_position_embeddings = 2304;
@@ -152,6 +153,16 @@ struct QwenVisionConfig {
                 static_cast<size_t>(depth) * (4 * h * h + 2 * h * i + 9 * h + i) +
                 // merger norm (2 x h), fc1 [m, m] + [m], fc2 [o, m] + [o]
                 2 * h + m * m + m + o * m + o);
+  }
+
+  size_t weight_storage_bytes() const {
+    // Three patch/position tensors, twelve per block, six for the merger.
+    const size_t tensors = 3 + static_cast<size_t>(depth) * 12 + 6;
+    return weight_bytes() + tensors * (kWeightAlignment - 1);
+  }
+
+  size_t weight_staging_bytes() const {
+    return std::min(weight_storage_bytes(), size_t{32} << 20);
   }
 
   size_t attention_score_bytes() const {

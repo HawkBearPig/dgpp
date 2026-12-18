@@ -291,7 +291,10 @@ std::unique_ptr<ResidentImage> ResidentImage::open_for(const std::string& dir, u
   auto image = std::make_unique<ResidentImage>(dir, key, layers);
   uint64_t noted = 0;
   if (image->read_note(kPayloadNoteName, &noted, sizeof noted)) {
-    if (noted == payload) return image;
+    if (noted == payload) {
+      image->payload_ = payload;
+      return image;
+    }
     // Another checkpoint's weights under this key: the image, its digest
     // (over the SOURCE) and this note all describe the old bytes.
     const std::filesystem::path stem(image->stem_);
@@ -305,6 +308,7 @@ std::unique_ptr<ResidentImage> ResidentImage::open_for(const std::string& dir, u
     if (replaced) *replaced = true;
   }
   image->write_note(kPayloadNoteName, &payload, sizeof payload);
+  image->payload_ = payload;
   return image;
 }
 
@@ -313,32 +317,39 @@ std::string ResidentImage::note_path(const std::string& name) const {
 }
 
 bool ResidentImage::read_note(const std::string& name, void* dst,
-                                 size_t bytes) const {
+                             size_t bytes, bool checked) const {
   const std::string path = note_path(name);
   const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
   if (fd < 0) return false;
   struct stat st{};
-  bool ok = fstat(fd, &st) == 0 && static_cast<uint64_t>(st.st_size) == bytes;
+  uint64_t header[2]{};  // checkpoint identity, payload checksum
+  const size_t offset = checked ? sizeof header : 0;
+  bool ok = fstat(fd, &st) == 0 && static_cast<uint64_t>(st.st_size) == offset + bytes;
   if (ok) {
     try {
-      pread_all(fd, dst, bytes, 0, path);
+      if (checked) {
+        pread_all(fd, header, sizeof header, 0, path);
+        ok = header[0] == payload_;
+      }
+      if (ok) pread_all(fd, dst, bytes, offset, path);
     } catch (const std::exception&) {
       ok = false;
     }
   }
   ::close(fd);
-  return ok;
+  return ok && (!checked || fold(dst, bytes) == header[1]);
 }
 
 void ResidentImage::write_note(const std::string& name, const void* src,
-                                  size_t bytes) const {
+                               size_t bytes, bool checked) const {
   const std::string path = note_path(name);
-  const std::string tmp = path + ".tmp";
-  const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC,
-                        0644);
-  if (fd < 0) fail("note open failed", tmp);
+  std::string tmp = path + ".tmp.XXXXXX";
+  const int fd = ::mkostemp(tmp.data(), O_CLOEXEC);
+  if (fd < 0) fail("note open failed", path);
   try {
-    pwrite_all(fd, src, bytes, 0, tmp);
+    const uint64_t header[] = {payload_, checked ? fold(src, bytes) : 0};
+    if (checked) pwrite_all(fd, header, sizeof header, 0, tmp);
+    pwrite_all(fd, src, bytes, checked ? sizeof header : 0, tmp);
     if (fdatasync(fd) != 0) fail("note fdatasync failed", tmp);
   } catch (...) {
     ::close(fd);
@@ -346,7 +357,12 @@ void ResidentImage::write_note(const std::string& name, const void* src,
     throw;
   }
   ::close(fd);
-  if (::rename(tmp.c_str(), path.c_str()) != 0) fail("note rename failed", path);
+  if (::rename(tmp.c_str(), path.c_str()) != 0) {
+    const int err = errno;
+    ::unlink(tmp.c_str());
+    errno = err;
+    fail("note rename failed", path);
+  }
 }
 
 }  // namespace dgpp

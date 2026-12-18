@@ -112,8 +112,10 @@ class ResidentImage {
   // otherwise cost a 3 GiB pass over the shards on every start. A note is
   // published atomically (temp file + rename); read_note returns false
   // when absent or of a different size, so callers fall back to computing.
-  bool read_note(const std::string& name, void* dst, size_t bytes) const;
-  void write_note(const std::string& name, const void* src, size_t bytes) const;
+  // Checked notes also bind the payload to the checkpoint identity supplied
+  // to open_for and verify its checksum before returning a hit.
+  bool read_note(const std::string& name, void* dst, size_t bytes, bool checked = false) const;
+  void write_note(const std::string& name, const void* src, size_t bytes, bool checked = false) const;
 
   // 64-bit word fold (xor-multiply, the bus's shape); a byte tail is folded
   // as a partial word. Streams at memory speed, unlike a byte-serial hash.
@@ -137,6 +139,7 @@ class ResidentImage {
   std::string stem_;    // path_ without ".img": the notes' prefix
   int fd_ = -1;         // buffered: header, table, blob tails
   int direct_fd_ = -1;  // O_DIRECT: blob bodies; -1 when unsupported
+  uint64_t payload_ = 0;  // checkpoint identity supplied to open_for
   std::vector<Entry> entries_;
   mutable std::mutex mutex_;  // the entry table + write offset allocation
 };
