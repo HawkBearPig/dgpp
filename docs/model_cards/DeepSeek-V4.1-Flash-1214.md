@@ -38,8 +38,8 @@ depth for the batch.
 Use the server and template from the same release on all four ranks.
 The v0.4.6 template used five draft tokens and a 14 GiB prefix cache.
 Existing deployments can retain those settings. The resident images
-and Engram files are unchanged. See the [four-node measurements](../experiments/flash-1214-decode.md)
-for the development workload and timing comparisons.
+and Engram files are unchanged. See the [four-node measurements](#four-node-performance)
+for the workload and timing comparisons.
 
 ## Prepare the checkpoint
 
@@ -119,6 +119,63 @@ also keep their token IDs. For a standalone `--checkpoint-dir` copy, keep
 the file to detect `tokenize_prompt` and runs the encoder in C++.
 
 ## Four-node performance
+
+All 20 decode medians improved on December 17 compared with December 16.
+Both campaigns ran the [same workload][timing] on four GB10 nodes with
+eight slots. The December 17 build used revision `21bfd49b998c` and
+server SHA-256
+`cc85f2509d54765ecd12c58ef49f325f3f4467a8f2ed4bef1b1cc4043625d331`.
+All ten launches used that binary on every rank, with zero process
+swap and matching operation streams.
+
+### December 17 decode throughput
+
+Each cell shows December 16 → December 17 in aggregate engine decode
+tokens/s. Each median covers three repetitions with a 256-token cap.
+The 225 requests matched by prompt hash and input length.
+
+| Prompt | 1 client | 2 clients | 4 clients | 8 clients |
+|---|---:|---:|---:|---:|
+| Prose | 68.1 → 73.7 | 93.3 → 107.1 | 127.9 → 143.7 | 160.9 → 193.4 |
+| Code | 104.2 → 116.4 | 133.8 → 157.7 | 170.7 → 191.7 | 203.5 → 289.7 |
+| JSON | 119.2 → 143.9 | 167.5 → 210.2 | 179.5 → 237.5 | 219.2 → 330.5 |
+| Math | 94.9 → 124.7 | 152.2 → 185.6 | 165.5 → 212.1 | 201.8 → 285.2 |
+| Chat | 66.1 → 76.5 | 99.1 → 111.6 | 135.8 → 152.6 | 170.4 → 215.1 |
+| Geometric mean | 88.08 → 103.32 | 125.81 → 149.04 | 154.52 → 184.16 | 189.89 → 257.69 |
+| Change | +17.29% | +18.47% | +19.18% | +35.70% |
+
+On one client the adaptive scheduler reached 76.5 tokens/s on chat.
+The fastest fixed depth for chat was two at 70.3 tokens/s. JSON favored
+six drafts at 147.1 tokens/s, compared with 143.9 for the scheduler.
+
+### December 17 cold prefill
+
+The same 12 uncached prompts ran on each build. The table gives median
+engine prefill seconds over three prompts per length. The separate
+long-context test took 78.5 seconds for the first 512K request.
+
+| Build | 512 | 2K | 8K | 32K |
+|---|---:|---:|---:|---:|
+| December 16 | 0.348 | 0.879 | 2.498 | 10.731 |
+| December 17 | 0.299 | 0.512 | 1.056 | 3.444 |
+
+### December 17 correctness
+
+Each build reproduced its answers across all three repetitions at each
+concurrency. Only 24 of 225 answers matched across the two builds in
+text, token count and finish reason. Changes to floating-point reductions
+can change the selected token. The source tree records individual kernel
+comparisons against FP64 in `docs/experiments/flash-1214-decode.md`. On the new build, plain and
+scheduled decoding agreed on all five single-client transcripts. The
+isolation check and all nine API checks passed.
+
+HumanEval rose from 157 to 160 of 164. GSM8K rose from 293 to 294 of
+300, with two new passes and one previously correct answer missed.
+Schema extraction stayed at 100 of 100. Five responses hit the token
+cap. Three completed at the longer retry limit and two passed. The
+scores above exclude retries.
+
+## December 16 comparison with December 15
 
 On 2026-12-16, we reran the [serving workload][timing]
 on four GB10 nodes. The six-slot build from December 15
