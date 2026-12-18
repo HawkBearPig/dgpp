@@ -1504,6 +1504,77 @@ DGPP_TEST(dsa_listed_attention_rows_do_not_depend_on_the_rows_beside_them) {
   }
 }
 
+// Vary only the leading dimension of the index list. The padded list
+// forces the general multi-tile implementation for the same quantized
+// keys. Compare every group before the finish, including empty splits.
+DGPP_TEST(dsa_grouped_listed_one_tile_matches_general) {
+  constexpr int rows = 23, heads = 16, width = 512, block = 128, pages = 4, seq = pages * block;
+  const auto q = random_bf16_bits(734, rows * heads * width, -2, 1);
+  const auto kv = random_bf16_bits(735, 2 * seq * width, -2, 1);
+  const int32_t table[2 * pages] = {3, 7, 0, 2, 1, 6, 4, 5};
+  int32_t reqs[rows], counts[rows];
+  for (int i = 0; i < rows; i++) reqs[i] = i % 2;
+  DevBuf dq(q.size() * 2), dt(sizeof(table)), dr(sizeof(reqs)), dn(sizeof(counts));
+  dq.upload(q.data(), q.size() * 2);
+  dt.upload(table, sizeof(table));
+  dr.upload(reqs, sizeof(reqs));
+  for (auto fmt : {LatentFormat::kFp8Block, LatentFormat::kFp4Block}) {
+    const int splits = fmt == LatentFormat::kFp8Block ? 8 : 32;
+    const int limit = 16 * splits;
+    const size_t bytes = latent_row_bytes(fmt, width);
+    std::vector<uint8_t> cache(bytes * 2 * seq);
+    for (int j = 0; j < 2 * seq; ++j)
+      latent_quantize_row_host(fmt, kv.data() + j * width, width, cache.data() + j * bytes,
+                               nullptr);
+    DevBuf dx(cache.size());
+    dx.upload(cache.data(), cache.size());
+    for (int i = 0; i < rows; i++)
+      counts[i] = i == 0 ? limit : i == 1 ? 1 : i == 2 ? 0 : i == 3 ? limit - 1 : (37 * i) % limit;
+    // Both sides of each packing threshold and an unpaired final split.
+    counts[4] = 4 * splits - 5;
+    counts[5] = 4 * splits + 1;
+    counts[6] = 8 * splits;
+    counts[7] = 8 * splits + 1;
+    counts[8] = 7;
+    dn.upload(counts, sizeof(counts));
+    const size_t n = rows * splits * heads, ng = n / kAttnSplitGroup;
+    DevBuf dm(n * 4), dl(n * 4), dc(n * width * 4);
+    DevBuf mg(ng * 4), lg(ng * 4), cg(ng * width * 4),
+        tickets(((rows + 1) / 2) * (splits / kAttnSplitGroup) * 4);
+    DGPP_CUDA_OK(cudaMemset(tickets.p, 0, ((rows + 1) / 2) * (splits / kAttnSplitGroup) * 4));
+    auto run = [&](int batch, int stride, int poison) {
+      std::vector<int32_t> indices(batch * stride, -1);
+      for (int i = 0; i < batch; ++i)
+        for (int t = 0; t < counts[i]; ++t) indices[i * stride + t] = (i * 53 + t * 17) % seq;
+      DevBuf di(indices.size() * 4);
+      di.upload(indices.data(), indices.size() * 4);
+      DGPP_CUDA_OK(cudaMemset(mg.p, poison, ng * 4));
+      DGPP_CUDA_OK(cudaMemset(lg.p, poison, ng * 4));
+      DGPP_CUDA_OK(cudaMemset(cg.p, poison, ng * width * 4));
+      if (!dsa_attn_listed(
+              dq.p, dx.p, static_cast<const int32_t*>(dr.p), static_cast<const int32_t*>(di.p),
+              stride, static_cast<const int32_t*>(dn.p), batch, splits, heads, width, block,
+              static_cast<const int32_t*>(dt.p), pages, 1.f / std::sqrt(float(width)),
+              static_cast<float*>(dm.p), static_cast<float*>(dl.p), static_cast<float*>(dc.p),
+              nullptr, fmt, nullptr, 0, pages * 2, kAttnSplitGroup,
+              static_cast<int32_t*>(tickets.p), static_cast<float*>(mg.p),
+              static_cast<float*>(lg.p), static_cast<float*>(cg.p)))
+        throw std::runtime_error("grouped listed attention launch rejected");
+      const size_t groups = batch * splits * heads / kAttnSplitGroup;
+      std::vector<float> out(groups * (2 + width));
+      mg.download(out.data(), groups * 4);
+      lg.download(out.data() + groups, groups * 4);
+      cg.download(out.data() + groups * 2, groups * width * 4);
+      return out;
+    };
+    for (int batch : {2, 3, rows}) {
+      const auto ref = run(batch, limit + 1, 0xfa);
+      const auto got = run(batch, limit, 0xab);
+      require_bitwise("one-tile grouped listed attention", ref.data(), got.data(), got.size() * 4);
+    }
+  }
+}
+
 // The listed kernel's split groups (2026-10-23, kAttnSplitGroup): eight
 // consecutive splits of a row merge in a thread-block cluster and publish
 // one partial, the finish's formula over the group. Against the per-split
@@ -4724,7 +4795,8 @@ DGPP_TEST(dsa_attention_quantized_cache_matches_dequantized_oracle) {
 DGPP_TEST(dsa_listed_attention_from_the_staged_copy_is_the_listed_attention) {
   struct Form { LatentFormat fmt; int kv; int rope; };
   for (const Form form : {Form{LatentFormat::kFp8, 512, 64}, Form{LatentFormat::kFp8, 512, 0}, Form{LatentFormat::kFp4, 256, 0},
-                          Form{LatentFormat::kFp8Block, 512, 64}, Form{LatentFormat::kFp4Block, 512, 0}}) {
+                          Form{LatentFormat::kFp8Block, 512, 64}, Form{LatentFormat::kFp8Block, 512, 0},
+                          Form{LatentFormat::kFp4Block, 512, 0}}) {
     constexpr int lh = 16, bt_tokens = 128, n_blocks = 40, max_rows = 21, max_selected = 2048, req = 1;
     const int kv = form.kv, sd = kv + form.rope;
     const int64_t total = int64_t(n_blocks) * bt_tokens;
@@ -4751,7 +4823,7 @@ DGPP_TEST(dsa_listed_attention_from_the_staged_copy_is_the_listed_attention) {
     bt[size_t(n_blocks) + kUnmapped] = -1;
     // The drifting lists, ascending: row 0's 2,048 tokens, each next row trading 23 of the row before's.
     const int row_counts[max_rows] = {2048, 2048, 700, 3, 2048, 0, 1300, 2048, 2048, 65, 2048,
-                                      2048, 2048, 1,  2048, 2048, 2048, 513, 2048, 2048, 2048};
+                                      127, 128, 1, 129, 255, 256, 513, 257, 511, 512};
     std::vector<int32_t> tokens(size_t(max_rows) * max_selected, -1), counts(row_counts, row_counts + max_rows),
         req_ids(max_rows, req);
     {
@@ -4802,7 +4874,8 @@ DGPP_TEST(dsa_listed_attention_from_the_staged_copy_is_the_listed_attention) {
     };
     long long first[6];
     dsa_attn_anomalies(first, /*clear=*/true, 0);
-    for (const int n_split : {4, 32}) {
+    // One split also crosses address rounds with a partially filled final tile.
+    for (const int n_split : {1, 4, 32}) {
       const size_t parts = size_t(max_rows) * n_split * lh;
       DevBuf dm(parts * 4), dl(parts * 4), dc(parts * kv * 4);
       struct Launch { int r0, rows, slots; };
@@ -4885,6 +4958,71 @@ DGPP_TEST(dsa_listed_attention_from_the_staged_copy_is_the_listed_attention) {
   if (dsa_attn_listed_staged(nullptr, nullptr, 0, nullptr, nullptr, 1, nullptr, 1, 4, 16, 512, 128, nullptr, 1, 1.f, nullptr,
                              nullptr, nullptr, 0, LatentFormat::kBf16, nullptr, 0, -1, reinterpret_cast<void*>(256), 128, 8))
     throw std::runtime_error("staged listed attention: a bf16 cache was not declined");
+}
+
+DGPP_TEST(dsa_compensated_prefill_matches_fp64) {
+  constexpr int heads = 16, kv = 512, keys = 512, rows = 6;
+  constexpr auto format = LatentFormat::kFp4Block;
+  constexpr float scale = 0.0441941738f;
+  const size_t stride = latent_row_bytes(format, kv);
+  const auto input = random_bf16_bits(897, keys * kv, -2, 1);
+  const auto q = random_bf16_bits(543, rows * heads * kv, -2, 1);
+  std::vector<uint8_t> cache(keys * stride);
+  std::vector<uint16_t> decoded(keys * kv);
+  std::vector<int32_t> req(rows), lists(rows * keys), counts{0, 1, 15, 127, 257, keys};
+  for (int t = 0; t < keys; ++t) {
+    float s = 0;
+    auto* row = cache.data() + t * stride;
+    latent_quantize_row_host(format, input.data() + t * kv, kv, row, &s);
+    latent_dequantize_row_host(format, row, s, kv, decoded.data() + t * kv);
+    for (int r = 0; r < rows; ++r) lists[r * keys + t] = t;
+  }
+  DevBuf dq(q.size() * 2), dcache(cache.size()), dri(rows * 4), dlist(lists.size() * 4), dcnt(rows * 4);
+  dq.upload(q.data(), q.size() * 2);
+  dcache.upload(cache.data(), cache.size());
+  dri.upload(req.data(), rows * 4);
+  dlist.upload(lists.data(), lists.size() * 4);
+  dcnt.upload(counts.data(), rows * 4);
+  DevBuf stage(dsa_attn_stage_bytes(keys, keys, kv));
+  DGPP_CUDA_OK(cudaMemset(stage.p, 0, keys / 8));
+  constexpr int parts = rows * heads;
+  DevBuf dm(parts * 4), dl(parts * 4), dc(parts * kv * 4);
+  const auto* zero = static_cast<const int32_t*>(dri.p);
+  if (!dsa_attn_listed_staged(dq.p, dcache.p, 0, zero, static_cast<const int32_t*>(dlist.p), keys,
+                              static_cast<const int32_t*>(dcnt.p), rows, 1, heads, kv, keys, zero, 1, scale,
+                              static_cast<float*>(dm.p), static_cast<float*>(dl.p), static_cast<float*>(dc.p),
+                              0, format, nullptr, 0, 1, stage.p, keys, keys, {}, true))
+    throw std::runtime_error("compensated attention refused the native prefill shape");
+  std::vector<float> l(parts), c(parts * kv);
+  dl.download(l.data(), l.size() * 4);
+  dc.download(c.data(), c.size() * 4);
+  double ss = 0, norm = 0;
+  for (int h = 0; h < parts; ++h) {
+    const int count = counts[h / heads];
+    std::vector<double> p(count);
+    for (int t = 0; t < count; ++t) {
+      double dot = 0;
+      for (int j = 0; j < kv; ++j)
+        dot += double(bf16_bits_to_float(q[h * kv + j])) * bf16_bits_to_float(decoded[t * kv + j]);
+      p[t] = dot * scale;
+    }
+    const double m = count ? *std::max_element(p.begin(), p.end()) : 0;
+    double sum = 0;
+    for (auto& v : p) sum += (v = std::exp(v - m));
+    for (int j = 0; j < kv; ++j) {
+      if (!count) {
+        if (l[h] != 0 || c[h * kv + j] != 0) throw std::runtime_error("nonempty masked attention row");
+        continue;
+      }
+      double ref = 0;
+      for (int t = 0; t < count; ++t) ref += p[t] * bf16_bits_to_float(decoded[t * kv + j]);
+      ref /= sum;
+      const double delta = double(c[h * kv + j]) / l[h] - ref;
+      ss += delta * delta;
+      norm += ref * ref;
+    }
+  }
+  if (!(std::sqrt(ss / norm) < 2e-5)) throw std::runtime_error("compensated attention exceeded FP64 error budget");
 }
 
 // Exercise every finite nonnegative e4m3 block-scale code and every e2m1

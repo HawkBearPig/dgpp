@@ -24,8 +24,10 @@
 // the batch's req_ids / pos / req_spans are device buffers re-uploaded
 // between replays); prefill is a control-path operation (one request per
 // call, pool-aligned chunks, host staging of positions).
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <unordered_map>
 #include <vector>
 
@@ -39,6 +41,17 @@
 #include "models/quant_matrix.hpp"
 
 namespace dgpp {
+
+struct BoundaryReducer;
+
+// The captured four-rank decode walk can divide replicated projections
+// by output column. Every rank keeps the full weights for other walks.
+struct Dsv41DecodeColumns {
+  static constexpr int kMaxRows = 16;
+  BoundaryReducer* reducer = nullptr;
+  int rank = 0;
+  void gather(uint16_t* buffer, int per_rank) const;
+};
 
 struct Csa2Config {
   // The dense fp8 projections' decode form: the streaming tensor-core GEMM
@@ -62,10 +75,28 @@ struct Csa2Config {
   int block_tokens = 128;
   float eps = 1e-20f;
   int tp = 1;
+  // The model uses the unsplit BF16 MMA for index head weights. Other
+  // GEMM implementations retain their own dispatch.
+  bool index_weight_mma = false;
   int local_heads() const { return num_heads / tp; }
   int local_groups() const { return o_groups / tp; }
   int heads_per_group() const { return num_heads / o_groups; }
   static void validate(const Csa2Config& c);
+};
+
+// During a sharded encoder walk, each owner has all four projection
+// shards for its own rows. The local matrices still point at the
+// resident weights. The sinks are contiguous in tensor-parallel order.
+struct Csa2PrefillHeads {
+  std::array<QuantMatrix, 4> query, output_a, output_b;
+  const float* sink = nullptr;
+};
+
+struct Csa2PrefillBlock {
+  const Csa2PrefillHeads& heads;
+  std::span<const int32_t> rows;  // sorted indices in the original walk
+  const int32_t* device_rows;
+  int first_query;  // this block's offset in the packed low-rank queries
 };
 
 struct Csa2LayerWeights {
@@ -113,9 +144,10 @@ class Csa2Layer {
   }
   Csa2Layer(const Csa2Layer&) = delete;
   Csa2Layer& operator=(const Csa2Layer&) = delete;
+  // The first projection_bytes of the scratch can be reused after attention.
   static size_t scratch_bytes(const Csa2Config& cfg, int max_tokens, int64_t max_cache_tokens,
                               int max_decode_rows = 16, int decode_n_split = 32,
-                              size_t dot_budget = 64ull << 20);
+                              size_t dot_budget = 64ull << 20, size_t* projection_bytes = nullptr);
 
   void rebind(const Csa2LayerWeights& w, int layer);
   // The decode walk's in-layer L2 prefetch window (kernels/l2_prefetch.hpp;
@@ -156,6 +188,16 @@ class Csa2Layer {
   // GEMM plans for `tokens` rows and the shared-memory opt-ins; outside capture.
   bool prepare(int tokens);
 
+  // Shared projections before the tensor-parallel prefill attention.
+  // The width in 16-bit words is a property of the layer and recipe.
+  // Zero keeps the ordinary hidden-row exchange. The destination can
+  // overlap the input, which is consumed before any packet is written.
+  size_t projection_words(bool publish, bool local_queries = false) const;
+  void project_prefill(const uint16_t* hidden, int tokens, uint16_t* packets, bool publish, cudaStream_t stream,
+                       int first_query = -1);
+  void project_owned_queries(const Csa2PrefillBlock& block, cudaStream_t stream);
+  void project_owned_outputs(const Csa2PrefillBlock& block, uint16_t* out, cudaStream_t stream);
+
   // One request's chunk [pos0, pos0 + tokens) (pos0 a multiple of the block
   // size when the layer publishes; the request's blocks must already cover
   // pos0 + tokens). `floor`: the earliest position the window attends (the
@@ -166,8 +208,10 @@ class Csa2Layer {
   // requests' chunks share one walk (the group prefill): the selection
   // state the following layers reuse (topk_, counts_, the candidate pool)
   // and its shape record live at that offset, so every span keeps its own.
+  // A nonzero packet_words supplies project_prefill records in hidden_in.
   void enqueue_prefill(const void* hidden_in, Csa2StatePool& pool, int req, int64_t pos0, int tokens,
-                       void* out, cudaStream_t stream, int64_t floor = 0, bool publish = true, int row_base = 0);
+                       void* out, cudaStream_t stream, int64_t floor = 0, bool publish = true, int row_base = 0,
+                       size_t packet_words = 0, const Csa2PrefillBlock* owned = nullptr);
   // A kv source's publish alone over the chunk's rows: the compressor and
   // the index keys into the pool (the bounded prefill publishes the
   // decoder's global KV for every prompt row, then runs the segment).
@@ -180,7 +224,7 @@ class Csa2Layer {
   // ratio-2 kv sources.
   void enqueue_decode(const void* hidden_in, Csa2StatePool& pool, const int32_t* req_ids, const int64_t* pos,
                       const int32_t* req_spans, int num_requests, int tokens, void* out, cudaStream_t stream,
-                      float* tail_snapshots = nullptr, bool prefetch = true);
+                      float* tail_snapshots = nullptr, bool prefetch = true, Dsv41DecodeColumns columns = {});
 
   // ---- the DSpark draft (plan D8) on a window-only draft layer ----------------
   // append_window_rows: the ring rows of `n` real tokens — x [n, hidden] the
@@ -197,7 +241,7 @@ class Csa2Layer {
   // again), the attention over the ring's real rows up to the block and
   // the block itself (bidirectional inside it), wo_a / wo_b into `out`.
   void enqueue_draft_block(const void* hidden_in, Csa2StatePool& pool, const int32_t* req_ids, const int64_t* pos,
-                           int rows, int block, void* out, cudaStream_t stream);
+                           int rows, int block, void* out, cudaStream_t stream, Dsv41DecodeColumns columns = {});
   static constexpr int kMaxDraftBlock = 8;
 
   const Csa2Config& config() const { return cfg_; }
@@ -270,12 +314,19 @@ class Csa2Layer {
 
   // The projections and the window row of `tokens` rows at `pos` (device).
   // rope_q false: the q rope is left to the decode tail kernel (enqueue_decode).
-  void project_q_kv(const void* hidden_in, int tokens, const int64_t* pos, cudaStream_t stream, bool rope_q = true);
+  void project_q_kv(const void* hidden_in, int tokens, const int64_t* pos, cudaStream_t stream, bool rope_q = true,
+                    Dsv41DecodeColumns columns = {});
   void project_kv(const void* hidden_in, int tokens, const int64_t* pos, cudaStream_t stream);
+  void native_q_kv_rows(const uint16_t* hidden, int tokens, cudaStream_t stream, int offset = 0);
+  void native_heads(int tokens, const int64_t* pos, bool rope_q, cudaStream_t stream);
+  template <bool Pack>
+  void transfer_projections(void* packets, int tokens, bool publish, cudaStream_t stream, bool local_queries = false);
+  void project_index_weights(const void* hidden_in, int tokens, cudaStream_t stream, int offset = 0);
   // The compressor's projections (bf16 matmul or the EXL3 launchers).
   void compress_project(const void* hidden_in, int tokens, float* kv, float* score, cudaStream_t stream);
   void compress_latent(const void* hidden_in, int tokens, cudaStream_t stream);
-  void indexer_query(const void* hidden_in, int tokens, const int64_t* pos, cudaStream_t stream);
+  void indexer_query(const void* hidden_in, int tokens, const int64_t* pos, cudaStream_t stream, int offset = 0,
+                     const int64_t* decode_entries = nullptr);
   // The index keys and the main rows of `n` entries (entries_ / ent_pos_
   // set; latent_ holds the normed, unrotated latents).
   void publish_entries(Csa2StatePool& pool, const int32_t* req_ids, int n, cudaStream_t stream);
@@ -287,12 +338,15 @@ class Csa2Layer {
   // window partials over `win_cache` (a ring or the prefill scratch; the
   // per-row slot lists `list` of stride `list_stride` with `counts`), the
   // main partials over the selection, the finish into o_.
-  void attend_rows(Csa2StatePool& pool, const int32_t* req_ids_win, const uint8_t* win_cache, int win_block_tokens,
+  // Returns the number of queries consumed. A fused prefill can cover
+  // the entire chunk even when the fallback needs multiple tiles.
+  int attend_rows(Csa2StatePool& pool, const int32_t* req_ids_win, const uint8_t* win_cache, int win_block_tokens,
                    const int32_t* win_table, const int32_t* req_ids_main, const int64_t* pos, int row0, int rows,
                    int n_split_main, cudaStream_t stream, const int32_t* list, int list_stride,
                    const int32_t* counts, bool split_window = false, int sel_base = 0, bool flash_window = false,
-                   int one_req = -1);
-  void project_out(int tokens, void* out, cudaStream_t stream);
+                   int one_req = -1, bool quantize = false, const float* all_sinks = nullptr,
+                   int query_base = 0, int owned_rows = 0);
+  void project_out(int tokens, void* out, cudaStream_t stream, bool quantized = false);
   void validate_pool(const Csa2StatePool& pool) const;
 
   // The decode windows (see set_prefetcher): opened where the chain is
@@ -327,6 +381,8 @@ class Csa2Layer {
   uint8_t* act_scales_ = nullptr;  // [T, that width / 32]
   uint8_t* qr_codes_ = nullptr;    // [T, q_lora]
   uint8_t* qr_scales_ = nullptr;   // [T, q_lora / 32]
+  bool native_dense_shape() const;
+  bool prepare_native_dense(int tokens);
   bool native_dense(int tokens);
   void quant_hidden(const uint16_t* h, int tokens, cudaStream_t stream);
   void project_kv_rows(const uint16_t* h, int tokens, const int64_t* pos, cudaStream_t stream,

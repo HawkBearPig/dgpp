@@ -1062,6 +1062,153 @@ void launch_bf12_multi_form(const MmaBf12Problem* problems, int count, size_t ac
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
+// Long BF16 compressor and index projections. Put all tiles on the grid
+// at once. A warp owns a square quarter of a 32- or 64-row tile. Preserve
+// the streaming kernel's permutation within each group of 64 columns so
+// that a short tail and a full prefill chunk round identically.
+template <int Size, typename OutT>
+__global__ void mma_gemv_bf16_tiles_kernel(const uint16_t* __restrict__ act, size_t act_stride,
+                                           const uint16_t* __restrict__ w, OutT* __restrict__ out,
+                                           size_t out_stride, int m, int k) {
+  dgpp_pdl_wait();
+  static_assert(Size == 32 || Size == 64);
+  constexpr int stages = Size == 32 ? 4 : 3;
+  constexpr int half_tile = Size / 2, ma = half_tile / 16, nb = half_tile / 8;
+  __shared__ uint4 ring[stages][Size * 2][8];
+  const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
+  const int q = lane / 4, t = lane % 4;
+  const int mr = (warp / 2) * half_tile, nr = (warp % 2) * half_tile;
+  const int m0 = blockIdx.y * Size, n0 = blockIdx.x * Size;
+  const int steps = k / 64;
+  auto issue = [&](int s) {
+#pragma unroll
+    for (int i = 0; i < Size * 2 / 16; ++i) {
+      const int row = i * 16 + tid / 8, unit = tid % 8;
+      const auto* p = row < Size ? act + min(m0 + row, m - 1) * act_stride
+                                 : w + (n0 + row - Size) * k;
+      // Alternating rows use opposite halves of each 32-byte lane run.
+      const unsigned dst = __cvta_generic_to_shared(&ring[s % stages][row][unit ^ (row & 1)]);
+      asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::
+                   "r"(dst), "l"(p + s * 64 + unit * 8) : "memory");
+    }
+  };
+  float sum[ma][nb][4]{};
+#pragma unroll
+  for (int s = 0; s < stages - 1; ++s) {
+    if (s < steps) issue(s);
+    asm volatile("cp.async.commit_group;" ::: "memory");
+  }
+#pragma unroll 1
+  for (int s = 0; s < steps; ++s) {
+    asm volatile("cp.async.wait_group %0;" :: "n"(stages - 2) : "memory");
+    __syncthreads();
+    if (s + stages - 1 < steps) issue(s + stages - 1);
+    asm volatile("cp.async.commit_group;" ::: "memory");
+#pragma unroll
+    for (int v = 0; v < 2; ++v) {
+      uint4 a[ma * 2], b[nb];
+      const int u = (t * 2 + v) ^ (q & 1);
+#pragma unroll
+      for (int i = 0; i < ma * 2; ++i) a[i] = ring[s % stages][mr + i * 8 + q][u];
+#pragma unroll
+      for (int j = 0; j < nb; ++j) b[j] = ring[s % stages][Size + nr + j * 8 + q][u];
+#pragma unroll
+      for (int i = 0; i < ma; ++i) {
+        const uint4 lo = a[i * 2], hi = a[i * 2 + 1];
+#pragma unroll
+        for (int j = 0; j < nb; ++j) {
+          mma_bf16(sum[i][j], lo.x, hi.x, lo.y, hi.y, b[j].x, b[j].y);
+          mma_bf16(sum[i][j], lo.z, hi.z, lo.w, hi.w, b[j].z, b[j].w);
+        }
+      }
+    }
+  }
+#pragma unroll
+  for (int i = 0; i < ma; ++i) {
+#pragma unroll
+    for (int j = 0; j < nb; ++j) {
+#pragma unroll
+      for (int h = 0; h < 4; ++h) {
+        const int row = m0 + mr + i * 16 + q + (h / 2) * 8;
+        const int col = n0 + nr + j * 8 + t * 2 + h % 2;
+        if (row < m) fp8_gemv::store_dot(out + row * out_stride + col, sum[i][j][h]);
+      }
+    }
+  }
+}
+
+bool flash_pair_shape(int n0, int n1, int k) {
+  return (k == 5120 && n0 == 1280 && n1 == 512) || (k == 4096 && n0 == 1024 && n1 == 1024);
+}
+
+// Flash TP4 paired projections at 17..64 rows. Each warp loads the
+// activations for two to four 16-row tiles into registers, sharing its eight
+// weight rows between them. The split boundaries, scale grouping and
+// order of MMA instructions are the same as in the single projection.
+template <int Tiles>
+__global__ void mma_gemv_direct_pair_kernel(
+    const uint16_t* a0, const uint8_t* w0, const float* s0, uint16_t* o0, int n0, size_t stride0,
+    const uint16_t* a1, const uint8_t* w1, const float* s1, uint16_t* o1, int n1, size_t stride1,
+    size_t act_stride, int m, int k, float* partials) {
+  dgpp_pdl_wait();
+  const bool second = blockIdx.x * 32 >= n0;
+  const int block = blockIdx.x - (second ? n0 / 32 : 0);
+  const int n = second ? n1 : n0;
+  const auto* x = second ? a1 : a0;
+  const auto* w = second ? w1 : w0;
+  const auto* scales = second ? s1 : s0;
+  auto* out = second ? o1 : o0;
+  const size_t stride = second ? stride1 : stride0;
+  const int lane = threadIdx.x % 32, q = lane / 4, t = lane % 4;
+  const int col = block * 32 + (threadIdx.x / 32) * 8;
+  const int units = k / kSplitUnitK;
+  const int span = (units + gridDim.y - 1) / gridDim.y * kSplitUnitK;
+  const int first = span * blockIdx.y, end = min(k, first + span);
+  float sum[Tiles][4]{};
+#pragma unroll 4
+  for (int base = first; base < end; base += 64) {
+    const int j = base + t * 16;
+    const uint4 codes = *reinterpret_cast<const uint4*>(w + (col + q) * k + j);
+    const float scale = scales[block * (k / 32) + j / 32];
+    uint4 a[Tiles][4];
+#pragma unroll
+    for (int tile = 0; tile < Tiles; ++tile) {
+#pragma unroll
+      for (int half = 0; half < 2; ++half) {
+        const int r = min(m - 1, tile * 16 + q + half * 8);
+        const auto* p = reinterpret_cast<const uint4*>(x + r * act_stride + j);
+        a[tile][half] = p[0];
+        a[tile][half + 2] = p[1];
+      }
+    }
+    uint32_t e[8];
+    chunk_to_bf16x8(codes, scale, e);
+#pragma unroll
+    for (int tile = 0; tile < Tiles; ++tile) {
+#pragma unroll
+      for (int h = 0; h < 2; ++h) {
+        const uint4 lo = a[tile][2 * h], hi = a[tile][2 * h + 1];
+        mma_bf16(sum[tile], lo.x, hi.x, lo.y, hi.y, e[4 * h], e[4 * h + 1]);
+        mma_bf16(sum[tile], lo.z, hi.z, lo.w, hi.w, e[4 * h + 2], e[4 * h + 3]);
+      }
+    }
+  }
+#pragma unroll
+  for (int tile = 0; tile < Tiles; ++tile) {
+#pragma unroll
+    for (int u = 0; u < 4; ++u) {
+      const int row = tile * 16 + q + 8 * (u / 2), c = col + 2 * t + u % 2;
+      if (row >= m) continue;
+      if (partials) {
+        const int offset = second ? n0 * m * gridDim.y : 0;
+        partials[offset + (blockIdx.y * m + row) * n + c] = sum[tile][u];
+      } else {
+        fp8_gemv::store_dot(out + row * stride + c, sum[tile][u]);
+      }
+    }
+  }
+}
+
 // The two-segment reduce: segment 0's partials [splits][m][n0] then
 // segment 1's [splits][m][n1], each summed in split order to its output.
 template <typename OutT>
@@ -1089,7 +1236,7 @@ template <int kTiles, bool kFp8, int kW, typename OutT, typename ScaleT>
 void launch_decode_form_pair(const uint16_t* a0, const void* w0, const ScaleT* s0, OutT* o0, int n0, size_t stride0,
                              const uint16_t* a1, const void* w1, const ScaleT* s1, OutT* o1, int n1, size_t stride1,
                              size_t act_stride, int rows, int k, int rs, int cs, cudaStream_t stream, void* ws,
-                             size_t ws_bytes) {
+                             size_t ws_bytes, int full_n0) {
   using L = WarpLoads<kTiles, kFp8, kW>;
   static bool opted_in = false;
   if (!opted_in) {
@@ -1100,7 +1247,7 @@ void launch_decode_form_pair(const uint16_t* a0, const void* w0, const ScaleT* s
   }
   const int per_block = kW * kRowsPerWarp;
   const int blocks0 = (n0 + per_block - 1) / per_block, blocks1 = (n1 + per_block - 1) / per_block;
-  const int splits = split_k_for(n0, k, ws, ws_bytes);
+  const int splits = split_k_for(full_n0, k, ws, ws_bytes);
   if (splits > 1) {
     float* part = static_cast<float*>(ws);
     mma_gemv_kernel<kTiles, kFp8, kW, OutT, ScaleT><<<dim3(blocks0 + blocks1, splits), kW * 32, L::kSmemBytes, stream>>>(
@@ -1139,16 +1286,16 @@ void launch_wide_split(const uint16_t* a, size_t act_stride, const void* w, cons
 template <int kTiles, bool kFp8, typename OutT, typename ScaleT>
 void launch_decode(const uint16_t* a, size_t act_stride, const void* w, const ScaleT* scales, OutT* o, int rows,
                    int n, int k, size_t out_stride, int rs, int cs, cudaStream_t stream, void* ws,
-                   size_t ws_bytes, const uint16_t* act2 = nullptr, float limit = 0.f) {
+                   size_t ws_bytes, const uint16_t* act2 = nullptr, float limit = 0.f, const int32_t* gate = nullptr) {
   const int width = decode_width(n);
   if (width == 8)
-    launch_decode_form<kTiles, kFp8, 8, OutT, ScaleT>(a, act_stride, w, scales, o, rows, n, k, out_stride, rs, cs, stream, ws, ws_bytes, act2, limit);
+    launch_decode_form<kTiles, kFp8, 8, OutT, ScaleT>(a, act_stride, w, scales, o, rows, n, k, out_stride, rs, cs, stream, ws, ws_bytes, act2, limit, gate);
   else if (width == 4)
-    launch_decode_form<kTiles, kFp8, 4, OutT, ScaleT>(a, act_stride, w, scales, o, rows, n, k, out_stride, rs, cs, stream, ws, ws_bytes, act2, limit);
+    launch_decode_form<kTiles, kFp8, 4, OutT, ScaleT>(a, act_stride, w, scales, o, rows, n, k, out_stride, rs, cs, stream, ws, ws_bytes, act2, limit, gate);
   else if (width == 2)
-    launch_decode_form<kTiles, kFp8, 2, OutT, ScaleT>(a, act_stride, w, scales, o, rows, n, k, out_stride, rs, cs, stream, ws, ws_bytes, act2, limit);
+    launch_decode_form<kTiles, kFp8, 2, OutT, ScaleT>(a, act_stride, w, scales, o, rows, n, k, out_stride, rs, cs, stream, ws, ws_bytes, act2, limit, gate);
   else
-    launch_decode_form<kTiles, kFp8, 1, OutT, ScaleT>(a, act_stride, w, scales, o, rows, n, k, out_stride, rs, cs, stream, ws, ws_bytes, act2, limit);
+    launch_decode_form<kTiles, kFp8, 1, OutT, ScaleT>(a, act_stride, w, scales, o, rows, n, k, out_stride, rs, cs, stream, ws, ws_bytes, act2, limit, gate);
 }
 
 // DGPP_MMA_TRACE=n: print the first n shape decisions (the dispatch
@@ -1177,6 +1324,21 @@ void launch(const uint16_t* act, size_t act_stride, const void* w, const ScaleT*
   if (out_stride == 0) out_stride = static_cast<size_t>(n);
   if (out_stride < static_cast<size_t>(n)) throw std::invalid_argument("mma_gemv: out stride");
   if (kFp8 && (scales == nullptr || cs < 4)) throw std::invalid_argument("mma_gemv: fp8 scales");
+  if constexpr (!kFp8) {
+    // No split workspace and no fused activation. Both column counts
+    // cover whole tiles. Only the last tile of input rows can be short.
+    if (!ws && !act2 && k == 5120 && (n == 32 || n == 512) && m >= 64 && m <= 65535 * 32) {
+      const auto* weights = static_cast<const uint16_t*>(w);
+      if (n == 32 || m < 256)
+        mma_gemv_bf16_tiles_kernel<32><<<dim3(n / 32, (m + 31) / 32), 128, 0, stream>>>(
+            act, act_stride, weights, out, out_stride, m, k);
+      else
+        mma_gemv_bf16_tiles_kernel<64><<<dim3(n / 64, (m + 63) / 64), 128, 0, stream>>>(
+            act, act_stride, weights, out, out_stride, m, k);
+      DGPP_CUDA_OK(cudaGetLastError());
+      return;
+    }
+  }
   // Groups of at most kMmaGemvMaxRowsPerLaunch rows; the form by the group's rows.
   for (int row0 = 0; row0 < m; row0 += kMmaGemvMaxRowsPerLaunch) {
     const int rows = std::min(kMmaGemvMaxRowsPerLaunch, m - row0);
@@ -1269,7 +1431,7 @@ void launch_mma_gemv_bf12_multi(const MmaBf12Problem* problems, int count, bool 
 
 bool mma_gemv_pair_ok(const void* w0, const void* w1, const uint16_t* a0, const uint16_t* a1, size_t act_stride, int m,
                       int n0, int n1, int k, void* ws, size_t ws_bytes) {
-  if (!ws || m < 1 || m > 32) return false;  // the one- and two-tile decode forms
+  if (!ws || m < 1 || m > 64 || (m > 32 && !flash_pair_shape(n0, n1, k))) return false;
   if (!mma_gemv_shape_ok(w0, a0, act_stride, m, k) || !mma_gemv_shape_ok(w1, a1, act_stride, m, k)) return false;
   const int per_block = decode_width(n0) * kRowsPerWarp;
   if (n0 % per_block != 0 || n1 % per_block != 0) return false;
@@ -1288,15 +1450,51 @@ bool mma_gemv_pair_ok(const void* w0, const void* w1, const uint16_t* a0, const 
 void launch_mma_gemv_fp8_bf16_pair(const uint16_t* a0, const uint8_t* w0, const float* s0, uint16_t* o0, int n0,
                                    size_t stride0, const uint16_t* a1, const uint8_t* w1, const float* s1, uint16_t* o1,
                                    int n1, size_t stride1, size_t act_stride, int m, int k, int rs, int cs,
-                                   cudaStream_t stream, void* ws, size_t ws_bytes) {
+                                   cudaStream_t stream, void* ws, size_t ws_bytes, bool quarter) {
+  if (quarter && (n0 != 320 || n1 != 128 || k != 5120 || m < 1 || m > 16 || rs != 5 || cs != 5))
+    throw std::invalid_argument("mma_gemv: unsupported quarter projection");
   if (stride0 == 0) stride0 = static_cast<size_t>(n0);
   if (stride1 == 0) stride1 = static_cast<size_t>(n1);
-  const int width = decode_width(n0);
+  if (flash_pair_shape(n0, n1, k) && rs == 5 && cs == 5 && m > 16 && m <= 64) {
+    const int splits = split_k_for(n0, k, ws, ws_bytes);
+    float* part = splits > 1 ? static_cast<float*>(ws) : nullptr;
+    const auto launch = [&]<int Tiles>() {
+      mma_gemv_direct_pair_kernel<Tiles><<<dim3((n0 + n1) / 32, splits), 128, 0, stream>>>(
+          a0, w0, s0, o0, n0, stride0, a1, w1, s1, o1, n1, stride1, act_stride, m, k, part);
+    };
+    if (m <= 32) launch.operator()<2>();
+    else if (m <= 48) launch.operator()<3>();
+    else launch.operator()<4>();
+    DGPP_CUDA_OK(cudaGetLastError());
+    if (part) {
+      const int total = m * (n0 + n1);
+      mma_gemv_split_reduce_pair_kernel<<<(total + 255) / 256, 256, 0, stream>>>(
+          part, splits, m, n0, o0, stride0, n1, o1, stride1);
+      DGPP_CUDA_OK(cudaGetLastError());
+    }
+    return;
+  }
+  // pair_ok checks the geometry before the scale layout is known.
+  // The general pair below has space for at most two activation tiles.
+  if (m > 32) {
+    launch_mma_gemv_fp8_bf16(a0, act_stride, w0, s0, o0, m, n0, k, stride0, rs, cs, stream, ws, ws_bytes);
+    launch_mma_gemv_fp8_bf16(a1, act_stride, w1, s1, o1, m, n1, k, stride1, rs, cs, stream, ws, ws_bytes);
+    return;
+  }
+  // Keep the four-warp tile on a quarter too. At 320 + 128 columns
+  // doubling the grid duplicates activation staging without helping a
+  // three-way K split fill the device.
+  const int full_n0 = quarter ? 4 * n0 : n0;
+  // The two output groups can share each staged activation across
+  // eight warps for one M tile. Keep the same K split and reduction.
+  const bool output_pair = n0 == 1024 && n1 == 1024 && k == 4096 && m <= 16;
+  const int width = !g_mma_decode_width && output_pair ? 8 : decode_width(full_n0);
   const int tiles = m <= 16 ? 1 : 2;
   auto go = [&](auto tc, auto wc) {
     constexpr int kT = decltype(tc)::value, kWw = decltype(wc)::value;
     launch_decode_form_pair<kT, true, kWw, uint16_t, float>(a0, w0, s0, o0, n0, stride0, a1, w1, s1, o1, n1, stride1,
-                                                            act_stride, m, k, rs, cs, stream, ws, ws_bytes);
+                                                            act_stride, m, k, rs, cs, stream, ws, ws_bytes,
+                                                            full_n0);
   };
   auto by_width = [&](auto tc) {
     if (width == 8) go(tc, std::integral_constant<int, 8>{});
@@ -1344,26 +1542,39 @@ void launch_mma_gemv_bf16_f32(const uint16_t* act, size_t act_stride, const uint
   launch<false, float, float>(act, act_stride, w, nullptr, out, m, n, k, out_stride, 7, 7, stream, ws, ws_bytes);
 }
 
-void launch_mma_gemv_bf16_f32_gated(const uint16_t* act, size_t act_stride, const uint16_t* w, float* out, int m,
-                                    int n, int k, size_t out_stride, const int32_t* gate, cudaStream_t stream) {
+namespace {
+template <bool Fp8, typename Out>
+void launch_gated(const uint16_t* act, size_t act_stride, const void* w, const float* scales, Out* out,
+                  int m, int n, int k, size_t out_stride, int rs, int cs, const int32_t* gate, cudaStream_t stream) {
   if (m < 1 || m > 16) throw std::invalid_argument("mma_gemv gated: m outside [1, 16]");
   if (n <= 0 || k <= 0 || (k % 64) != 0) throw std::invalid_argument("mma_gemv gated: k a multiple of 64");
   if (!mma_gemv_shape_ok(w, act, act_stride, m, k)) throw std::invalid_argument("mma_gemv gated: alignment");
   if (gate == nullptr) throw std::invalid_argument("mma_gemv gated: null gate");
   if (out_stride == 0) out_stride = static_cast<size_t>(n);
   if (out_stride < static_cast<size_t>(n)) throw std::invalid_argument("mma_gemv gated: out stride");
-  // The unsplit one-tile form at the decode width: the chain of the plain
-  // launch without a workspace.
-  const int width = decode_width(n);
-  if (width == 8)
-    launch_decode_form<1, false, 8, float, float>(act, act_stride, w, nullptr, out, m, n, k, out_stride, 7, 7, stream, nullptr, 0, nullptr, 0.f, gate);
-  else if (width == 4)
-    launch_decode_form<1, false, 4, float, float>(act, act_stride, w, nullptr, out, m, n, k, out_stride, 7, 7, stream, nullptr, 0, nullptr, 0.f, gate);
-  else if (width == 2)
-    launch_decode_form<1, false, 2, float, float>(act, act_stride, w, nullptr, out, m, n, k, out_stride, 7, 7, stream, nullptr, 0, nullptr, 0.f, gate);
-  else
-    launch_decode_form<1, false, 1, float, float>(act, act_stride, w, nullptr, out, m, n, k, out_stride, 7, 7, stream, nullptr, 0, nullptr, 0.f, gate);
+  if (Fp8 && (!scales || cs < 4)) throw std::invalid_argument("mma_gemv gated: fp8 scales");
+  // Only the unsplit kernel can return early. A separate split reduction
+  // would still overwrite the output with stale partial sums.
+  launch_decode<1, Fp8, Out, float>(act, act_stride, w, scales, out, m, n, k, out_stride, rs, cs, stream,
+                                   nullptr, 0, nullptr, 0.f, gate);
   DGPP_CUDA_OK(cudaGetLastError());
+}
+}  // namespace
+
+void launch_mma_gemv_bf16_f32_gated(const uint16_t* act, size_t act_stride, const uint16_t* w, float* out, int m,
+                                    int n, int k, size_t out_stride, const int32_t* gate, cudaStream_t stream) {
+  launch_gated<false>(act, act_stride, w, nullptr, out, m, n, k, out_stride, 7, 7, gate, stream);
+}
+
+void launch_mma_gemv_bf16_bf16_gated(const uint16_t* act, size_t act_stride, const uint16_t* w, uint16_t* out,
+                                      int m, int n, int k, size_t out_stride, const int32_t* gate, cudaStream_t stream) {
+  launch_gated<false>(act, act_stride, w, nullptr, out, m, n, k, out_stride, 7, 7, gate, stream);
+}
+
+void launch_mma_gemv_fp8_bf16_gated(const uint16_t* act, size_t act_stride, const uint8_t* w, const float* scales,
+                                    uint16_t* out, int m, int n, int k, size_t out_stride, int rs, int cs,
+                                    const int32_t* gate, cudaStream_t stream) {
+  launch_gated<true>(act, act_stride, w, scales, out, m, n, k, out_stride, rs, cs, gate, stream);
 }
 
 }  // namespace dgpp

@@ -121,6 +121,36 @@ DGPP_TEST(mma_gemv_oracle_rejects_nonfinite_outputs) {
   }
 }
 
+DGPP_TEST(mma_gemv_gated_projections_leave_skipped_rows_intact_and_match_unsplit) {
+  int32_t* gate = nullptr;
+  DGPP_CUDA_OK(cudaMalloc(&gate, sizeof(int32_t)));
+  for (bool fp8 : {true, false}) {
+    const Problem p = make(16, fp8 ? 4096 : 32, fp8 ? 1280 : 5120, 5, 5, 0x04a68e5c6a7f8e90ull);
+    Dev d(p);
+    for (int m : {1, 3, 8, 16}) {
+      const size_t count = size_t(m) * p.n;
+      if (fp8)
+        dgpp::launch_mma_gemv_fp8_bf16(d.act, p.k, d.w8, d.scales, d.outb, m, p.n, p.k, 0, p.rs, p.cs, nullptr);
+      else
+        dgpp::launch_mma_gemv_bf16_bf16(d.act, p.k, d.w16, d.outb, m, p.n, p.k, 0, nullptr);
+      const auto expected = fetch_b(d.outb, count);
+      DGPP_CUDA_OK(cudaMemset(d.outb, 0xa5, count * sizeof(uint16_t)));
+      for (int skip : {1, 0}) {
+        DGPP_CUDA_OK(cudaMemset(gate, skip, sizeof(int32_t)));
+        if (fp8)
+          dgpp::launch_mma_gemv_fp8_bf16_gated(d.act, p.k, d.w8, d.scales, d.outb, m, p.n, p.k, 0, p.rs, p.cs,
+                                              gate, nullptr);
+        else
+          dgpp::launch_mma_gemv_bf16_bf16_gated(d.act, p.k, d.w16, d.outb, m, p.n, p.k, 0, gate, nullptr);
+        const auto actual = fetch_b(d.outb, count);
+        if (skip) require(actual == std::vector<uint16_t>(count, 0xa5a5), "skipped GEMV wrote output");
+        else require(actual == expected, "enabled GEMV differs from unsplit projection");
+      }
+    }
+  }
+  DGPP_CUDA_OK(cudaFree(gate));
+}
+
 DGPP_TEST(mma_gemv_fp8_matches_oracle_and_is_m_invariant) {
   const Problem p = make(30, 1024, 512, 5, 5, 0x9E3779B97F4A7C15ull);
   Dev d(p);
@@ -269,6 +299,39 @@ DGPP_TEST(mma_gemv_bf16_matches_oracle_and_is_m_invariant) {
     }
   }
   std::printf("[ OK ] mma_gemv bf16: bitwise m-invariant\n");
+}
+
+DGPP_TEST(mma_gemv_flash_bf16_tiles_match_short_launches) {
+  constexpr int k = 5120, rows = 321;
+  for (int n : {32, 512}) {
+    // Leave padding at the end of each activation and output row.
+    const int stride = n + 8;
+    const Problem p = make(rows, stride, k + 8, 7, 7, 0x8573ull + n);
+    Dev d(p);
+    for (int first = 0; first < rows; first += 31) {
+      const int m = std::min(31, rows - first);
+      dgpp::launch_mma_gemv_bf16_f32(d.act + size_t(first) * p.k, p.k, d.w16, d.outf + size_t(first) * stride,
+                                      m, n, k, stride, nullptr);
+    }
+    const auto ref = fetch_f(d.outf, size_t(rows) * stride);
+    for (int m : {64, 127, 255, 256, rows}) {
+      DGPP_CUDA_OK(cudaMemset(d.outf, 0, size_t(rows) * stride * sizeof(float)));
+      DGPP_CUDA_OK(cudaMemset(d.outb, 0, size_t(rows) * stride * sizeof(uint16_t)));
+      dgpp::launch_mma_gemv_bf16_f32(d.act, p.k, d.w16, d.outf, m, n, k, stride, nullptr);
+      dgpp::launch_mma_gemv_bf16_bf16(d.act, p.k, d.w16, d.outb, m, n, k, stride, nullptr);
+      const auto out = fetch_f(d.outf, size_t(rows) * stride);
+      const auto bf = fetch_b(d.outb, size_t(rows) * stride);
+      for (int r = 0; r < rows; ++r) {
+        for (int col = 0; col < stride; ++col) {
+          const int i = r * stride + col;
+          const float expected = r < m && col < n ? ref[i] : 0.f;
+          if (out[i] != expected || bf[i] != dgpp::float_to_bf16_bits(expected))
+            throw std::runtime_error("tiled BF16 projection differs at row " + std::to_string(r) +
+                                     " column " + std::to_string(col));
+        }
+      }
+    }
+  }
 }
 
 // The dense tensor-core GEMM over bf16 weights (kernels/dense_mma_bf16w.hpp,
@@ -858,13 +921,13 @@ DGPP_TEST(mma_gemv_fp8_pair_is_bitwise_the_two_launches) {
   // The two-segment decode form against two single launches, bitwise, on
   // the DeepSeek-V4.1 projection pairs (wq_a with wkv: 1280 + 512 rows of
   // k = 5120; two wo_a groups: 1024 + 1024 of k = 4096, distinct
-  // activations) at 1, 4, 8 and 16 rows, the 32 x 32 scale grid.
+  // activations) at one through four tiles on the 32 x 32 scale grid.
   const size_t ws_bytes = 64u << 20;
   void* ws = nullptr;
   DGPP_CUDA_OK(cudaMalloc(&ws, ws_bytes));
   struct Pair { int n0, n1, k; bool same_act; };
   for (const Pair pr : {Pair{1280, 512, 5120, true}, Pair{1024, 1024, 4096, false}}) {
-    for (const int m : {1, 4, 8, 16}) {
+    for (const int m : {1, 4, 8, 16, 17, 23, 31, 32, 33, 43, 48, 49, 57, 64}) {
       const int n = pr.n0 + pr.n1, k = pr.k;
       std::vector<uint8_t> hw(size_t(n) * k);
       for (size_t i = 0; i < hw.size(); ++i) hw[i] = static_cast<uint8_t>(0x30 + ((i * 2654435761u) >> 13) % 0x20);
@@ -892,6 +955,24 @@ DGPP_TEST(mma_gemv_fp8_pair_is_bitwise_the_two_launches) {
       DGPP_CUDA_OK(cudaMemcpy(hs1.data(), o_single, hs1.size() * 2, cudaMemcpyDeviceToHost));
       DGPP_CUDA_OK(cudaMemcpy(hp.data(), o_pair, hp.size() * 2, cudaMemcpyDeviceToHost));
       require(hs1 == hp, "the pair launch is bitwise the two launches at m=" + std::to_string(m) + " n0=" + std::to_string(pr.n0));
+      if (pr.n0 == 1280 && pr.n1 == 512 && k == 5120 && m <= 16) {
+        for (int rank = 0; rank < 4; ++rank) {
+          const size_t q = rank * 320 * k, kv = rank * 128 * k;
+          uint16_t* dst = o_pair + rank * m * 448;
+          dgpp::launch_mma_gemv_fp8_bf16_pair(a0, dw + q, ds + q / 1024, dst, 320, 448,
+                                              a1, w1 + kv, s1 + kv / 1024, dst + 320, 128, 448,
+                                              k, m, k, 5, 5, nullptr, ws, ws_bytes, /*quarter=*/true);
+        }
+        DGPP_CUDA_OK(cudaMemcpy(hp.data(), o_pair, hp.size() * 2, cudaMemcpyDeviceToHost));
+        for (int rank = 0; rank < 4; ++rank) {
+          for (int t = 0; t < m; ++t) {
+            const auto local = hp.begin() + (rank * m + t) * 448;
+            const auto full = hs1.begin() + t * n;
+            require(std::equal(local, local + 320, full + rank * 320), "query quarter changed the K reduction");
+            require(std::equal(local + 320, local + 448, full + 1280 + rank * 128), "latent quarter changed the K reduction");
+          }
+        }
+      }
       cudaFree(dw); cudaFree(ds); cudaFree(da); cudaFree(o_single); cudaFree(o_pair);
     }
   }

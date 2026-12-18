@@ -618,9 +618,8 @@ class GlmDiagnosticModel : public PrefillReporting {
   //   session_graph_settle(req, accepted) — with the draft in the graph the
   //         block's row counter mirror advances by `accepted` too.
   void session_reserve_blocks(int req, int64_t tokens);
-  // `feed_rows` (2026-09-14): the shared session core's reduced-depth feed
-  // seam (engine/verify_schedule.hpp); this family has no confidence head,
-  // so only 0 (the feed is ids.size() rows) is accepted.
+  // A reduced-depth replay reads a prefix of a persistent feed of
+  // feed_rows tokens. Zero selects the ordinary ids.size() width.
   void session_graph_capture_step(int req, const std::vector<int64_t>& ids,
                                   bool device_positions,
                                   bool device_tokens = false, int feed_rows = 0);

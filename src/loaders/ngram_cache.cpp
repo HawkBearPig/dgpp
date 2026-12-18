@@ -27,6 +27,7 @@ namespace {
 
 namespace fs = std::filesystem;
 constexpr size_t kChunk = 8 << 20;
+uint64_t keep_bytes = 0;
 
 [[noreturn]] void fail(const std::string& path, int error = errno) {
   throw std::system_error(error, std::generic_category(), "n-gram cache: " + path);
@@ -87,7 +88,7 @@ void write_all(int fd, const void* data, size_t len, const std::string& path) {
 }
 
 // Verify the local copy without rereading the remote tensor payloads.
-bool valid(const std::string& path, const std::string& id, uint64_t bytes,
+bool valid(const std::string& path, const std::string& id, uint64_t bytes, uint64_t discard,
            std::vector<uint8_t>& buf) {
   if (!fs::exists(path)) return false;
   File file(path, O_RDONLY | O_NOFOLLOW);
@@ -104,7 +105,8 @@ bool valid(const std::string& path, const std::string& id, uint64_t bytes,
     const size_t n = std::min<uint64_t>(buf.size(), bytes - pos);
     if (!read_all(file.fd, buf.data(), n, pos, path)) return false;
     crc = crc32c(buf.data(), n, crc);
-    ::posix_fadvise(file.fd, pos, n, POSIX_FADV_DONTNEED);
+    if (pos < discard)
+      ::posix_fadvise(file.fd, pos, std::min<uint64_t>(n, discard - pos), POSIX_FADV_DONTNEED);
   }
   return crc == expected;
 }
@@ -121,7 +123,11 @@ std::string ngram_cache_dir() {
   return dir;
 }
 
-std::string cache_ngram_table(const std::string& dir, std::span<const NgramExtent> extents) {
+void set_ngram_cache_keep_bytes(uint64_t bytes) { keep_bytes = bytes; }
+uint64_t ngram_cache_keep_bytes() { return keep_bytes; }
+
+std::string cache_ngram_table(const std::string& dir, std::span<const NgramExtent> extents,
+                              uint64_t keep_tail_bytes) {
   if (dir.empty() || extents.empty()) throw std::invalid_argument("n-gram cache: empty path or table");
   const std::string id = identity(extents);
   uint64_t bytes = 0;
@@ -143,7 +149,10 @@ std::string cache_ngram_table(const std::string& dir, std::span<const NgramExten
   File lock(path + ".lock", O_RDWR | O_CREAT | O_NOFOLLOW);
   if (::flock(lock.fd, LOCK_EX)) fail(path + ".lock");
   std::vector<uint8_t> buf(std::min<uint64_t>(bytes, kChunk));
-  if (valid(path, id, bytes, buf)) {
+  // Only the eviction hint changes. Every byte is still checksummed,
+  // and a different page budget reuses exactly the same local file.
+  const uint64_t discard = bytes - std::min(bytes, keep_tail_bytes);
+  if (valid(path, id, bytes, discard, buf)) {
     DGPP_LOG_INFO("n-gram cache: verified {} ({} bytes)", path, bytes);
     return path;
   }
@@ -171,7 +180,8 @@ std::string cache_ngram_table(const std::string& dir, std::span<const NgramExten
     write_all(dest.fd, id.data(), id.size(), tmp);
     write_all(dest.fd, &crc, sizeof(crc), tmp);
     if (::fdatasync(dest.fd)) fail(tmp);
-    ::posix_fadvise(dest.fd, 0, 0, POSIX_FADV_DONTNEED);
+    // A zero length means through EOF, including the metadata.
+    if (discard) ::posix_fadvise(dest.fd, 0, keep_tail_bytes ? discard : 0, POSIX_FADV_DONTNEED);
     fs::rename(tmp, path);
   } catch (...) {
     ::unlink(tmp.c_str());

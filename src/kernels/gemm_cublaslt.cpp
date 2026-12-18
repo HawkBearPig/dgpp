@@ -18,6 +18,7 @@
 #include "common/log.hpp"
 #include "kernels/bf12_gemv.hpp"
 #include "kernels/bf16_gemv.hpp"
+#include "kernels/gemv_batch.hpp"
 #include "kernels/gemv_wide.hpp"
 #include "kernels/mma_gemv.hpp"
 
@@ -587,27 +588,34 @@ void CublasLtGemm::matmul(const void* act, const void* weight, void* out,
     const size_t out_elem = out_dtype == GemmOut::F32 ? sizeof(float)
                                                        : sizeof(uint16_t);
     auto* y = static_cast<uint8_t*>(out);
-    for (int row0 = 0; row0 < m;) {
-      const int rows = packed != nullptr ? std::min(kBf12MaxRows, m - row0)
-                                         : gemv_chunk_rows(weight, m - row0, k);
-    if (row0 == 0) {
-      static int trace_left = -1;  // the DGPP_MMA_TRACE budget, read once
-      if (trace_left < 0) {
-        const char* e = std::getenv("DGPP_MMA_TRACE");
-        trace_left = (e && *e && *e != '0') ? (std::atoi(e) > 0 ? std::atoi(e) : 64) : 0;
-      }
-      if (trace_left > 0) {
-        --trace_left;
-        int n_chunks = 0;
-        for (int r = 0; r < m;) {
-          r += packed != nullptr ? std::min(kBf12MaxRows, m - r) : gemv_chunk_rows(weight, m - r, k);
-          ++n_chunks;
-        }
-        std::fprintf(stderr, "gemm_chunk m=%d n=%d k=%d rows=%d chunks=%d packed=%d\n", m, n, k,
-                     rows, n_chunks, static_cast<int>(packed != nullptr));
-        std::fflush(stderr);
-      }
+    // A full tile reads the activations directly. Schedule the complete
+    // tiles in one grid and preserve the staged kernel for any tail.
+    int row0 = 0;
+    if ((kernel_only || released) && m >= 2 * gemv::kBatchRows && m <= kGemmDecodeLoweringRows &&
+        gemv::direct_rows(x, act_row_stride, k)) {
+      const int batches = m / gemv::kBatchRows;
+      gemv::launch_batches(x, w, packed ? &packed->m : nullptr, y, out_dtype == GemmOut::F32,
+                           batches, n, k, stream);
+      row0 = batches * gemv::kBatchRows;
     }
+    const auto chunk = [&](int remaining) {
+      return packed ? std::min(kBf12MaxRows, remaining) : gemv_chunk_rows(weight, remaining, k);
+    };
+    static int trace_left = -1;  // the DGPP_MMA_TRACE budget, read once
+    if (trace_left < 0) {
+      const char* e = std::getenv("DGPP_MMA_TRACE");
+      trace_left = (e && *e && *e != '0') ? (std::atoi(e) > 0 ? std::atoi(e) : 64) : 0;
+    }
+    if (trace_left > 0) {
+      --trace_left;
+      int n_chunks = row0 ? 1 : 0;
+      for (int r = row0; r < m; r += chunk(m - r)) ++n_chunks;
+      std::fprintf(stderr, "gemm_chunk m=%d n=%d k=%d rows=%d chunks=%d packed=%d\n", m, n, k,
+                   row0 ? row0 : chunk(m), n_chunks, static_cast<int>(packed != nullptr));
+      std::fflush(stderr);
+    }
+    while (row0 < m) {
+      const int rows = chunk(m - row0);
       const uint16_t* xr = x + static_cast<size_t>(row0) * act_row_stride;
       uint8_t* yr = y + static_cast<size_t>(row0) * n * out_elem;
       if (packed != nullptr)

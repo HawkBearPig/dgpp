@@ -710,6 +710,13 @@ DGPP_TEST(qwen_moe_decode_path_is_bitwise_the_host_path) {
   decode_path_case(5, 256, 320, 64, 703);
 }
 
+DGPP_TEST(qwen_moe_fixed_width_decode_matches_the_host_chain) {
+  decode_path_case(1, 2048, 512, 128, 761);
+  decode_path_case(4, 2048, 256, 128, 762);
+  decode_path_case(3, 2560, 320, 64, 763);
+  decode_path_case(8, 2560, 160, 32, 764);
+}
+
 DGPP_TEST(qwen_moe_wide_decode_matches_the_host_chain) {
   for (int rows : {9, 12, 16}) {
     decode_path_case(rows, 256, 160, 32, 800 + rows);

@@ -61,6 +61,15 @@ def write_records(d):
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         d = pathlib.Path(tmp)
+        template = d / "template.json"
+        listener = {"bind_host": "127.0.0.1", "port": 18081}
+        template.write_text("{}")
+        assert sc.deployment_from(template, "18081")["http"] == listener
+        template.write_text(json.dumps({"http": {"bind_host": "0.0.0.0", "port": 8000, "stream_flush": "wake"},
+                                        "engine": {"mtp": True}}))
+        deployed = sc.deployment_from(template, 18081)
+        assert deployed["http"] == {**listener, "stream_flush": "wake"}
+        assert sc.plain_deployment(deployed)["http"] == deployed["http"]
         write_records(d)
         s = sc.serving_cells(d)
         assert s["concurrencies"] == [1, 2, 4, 8]

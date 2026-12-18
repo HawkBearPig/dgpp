@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <stdexcept>
@@ -23,6 +24,15 @@
 #include "models/exl3_matrix.hpp"
 
 namespace ergofx {
+
+// All ranks share a CUDA context in the loopback tests. A first launch
+// on the expert-only rank can otherwise wait for a device sync while
+// another rank's collective waits for it (see bus_preload_kernels).
+inline void configure_loopback() {
+  ::setenv("CUDA_DEVICE_MAX_CONNECTIONS", "32", 0);
+  ::setenv("CUDA_MODULE_LOADING", "EAGER", 0);
+}
+
 
 namespace fs = std::filesystem;
 using dgpp::ErgoConfig;

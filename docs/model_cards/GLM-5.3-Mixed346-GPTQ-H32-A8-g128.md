@@ -44,6 +44,13 @@ scored tokens; the allocation frozen before the test), against the original BF16
 kernel benchmarks (expert blocks alone, not whole-model throughput) report a median 16 %
 decode time reduction against the Int4/Int8 expert execution; it makes no serving claim.
 
+## DGPP deployment
+
+The four-node example keeps eight slots and a 272K-token FP8 KV pool.
+MTP drafts three tokens for a single active request and one when
+requests share the server. An idle server processes prefill chunks
+of up to 2,048 tokens. See the [serving measurements](../benchmarks.md#serving-performance).
+
 ## DGPP serving notes (2026-10-10)
 
 **The format in the engine:** packed scale format 3 (`kPackedScaleBf16G128Mixed346`,
@@ -70,8 +77,8 @@ the same group dots; they differ by the FP32 accumulation order only.
 
 **Memory plan, world 4 (rank 0):** model weights resident 92.10 GiB per rank (the Int4/Int8
 checkpoint: 96.32, NF4I8: 93.68), 52.6 KiB per context token with the fp8 latent cache. The
-template `deploy/cluster_glm-5.3_mixed346_w4.example.json` carries a 272K-token fp8 K/V pool
-at eight slots, MTP depth 1 (plan 108.97 GiB, sized with 4 GiB of headroom). The first boot writes the
+October template used a 272K-token FP8 KV pool with eight slots and MTP depth 1
+(plan 108.97 GiB, sized with 4 GiB of headroom). The first boot writes the
 resident image (381 GiB read per node); a rank that finishes its image first waits for the
 others at the first collective, whose 60-second deadline the skew exceeded once on
 2026-10-10 — boot again, the images then restore in ~30 s.

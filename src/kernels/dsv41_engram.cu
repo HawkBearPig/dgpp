@@ -26,30 +26,32 @@ __device__ __forceinline__ int span_start_of(int t, const int32_t* __restrict__ 
 // max_ngram - 1 predecessors (the span's earlier rows, then the request's
 // context, then pad), the running XOR of the multiplied ids, one bucket
 // per n-gram size for this head.
+template <bool Prefixed = false>
 __global__ void hash_ids_rows_kernel(const int64_t* __restrict__ tokens, int rows,
                                      const int32_t* __restrict__ req_ids,
                                      const int32_t* __restrict__ spans, int num_requests,
                                      const int32_t* __restrict__ ctx, Dsv41EngramHash h,
-                                     int32_t* __restrict__ ids) {
+                                     int32_t* __restrict__ ids, int input_stride) {
   dgpp_pdl_wait();
   const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   const int64_t per_row = static_cast<int64_t>(h.layers) * h.heads;
   if (i >= static_cast<int64_t>(rows) * per_row) return;
-  const int t = static_cast<int>(i / per_row);
-  const int rem = static_cast<int>(i - static_cast<int64_t>(t) * per_row);
+  const int row = static_cast<int>(i / per_row);
+  const int rem = static_cast<int>(i - static_cast<int64_t>(row) * per_row);
+  const int t = row * input_stride + (Prefixed ? h.max_ngram - 1 : 0);
   const int l = rem / h.heads;
   const int hd = rem - l * h.heads;
-  const int s = span_start_of(t, spans, num_requests);
+  const int s = Prefixed ? 0 : span_start_of(t, spans, num_requests);
   const int p = t - s;
-  const int request = req_ids[t];
-  const int32_t* c = request >= 0 ? ctx + static_cast<int64_t>(request) * kDsv41EngramCtx : nullptr;
+  const int request = Prefixed ? 0 : req_ids[t];
+  const int32_t* c = !Prefixed && request >= 0 ? ctx + static_cast<int64_t>(request) * kDsv41EngramCtx : nullptr;
   int64_t y[kMaxNgram];
   for (int k = 0; k < h.max_ngram; ++k) {
     if (request < 0) {
       y[k] = h.pad_class;
     } else if (k == 0) {
       y[k] = h.token_map[tokens[t]];
-    } else if (p >= k) {
+    } else if (Prefixed || p >= k) {
       y[k] = h.token_map[tokens[t - k]];
     } else {
       y[k] = c[k - 1 - p];  // the context's (k - p)-th newest id (pad past the start)
@@ -67,12 +69,14 @@ __global__ void hash_ids_rows_kernel(const int64_t* __restrict__ tokens, int row
     const int64_t prime = h.primes[at];
     int64_t r = mixed % prime;
     if (r < 0) r += prime;  // torch.remainder: the divisor's sign
-    ids[(static_cast<int64_t>(t) * h.layers + l) * (ngrams * h.heads) + (n - 1) * h.heads + hd] =
+    ids[(static_cast<int64_t>(row) * h.layers + l) * (ngrams * h.heads) + (n - 1) * h.heads + hd] =
         static_cast<int32_t>(r + h.offsets[at]);
   }
 }
 
-// One thread per span: the running context through its rows.
+// A long unpadded prompt needs only a fixed lookback for each snapshot.
+// Decode keeps one thread per request, as does a span with padding.
+template <bool Parallel>
 __global__ void context_rows_kernel(const int64_t* __restrict__ tokens,
                                     const int32_t* __restrict__ req_ids,
                                     const int64_t* __restrict__ pos,
@@ -80,10 +84,35 @@ __global__ void context_rows_kernel(const int64_t* __restrict__ tokens,
                                     const int32_t* __restrict__ token_map, int keep,
                                     int32_t* __restrict__ ctx, int32_t* __restrict__ ctx_rows) {
   dgpp_pdl_wait();
-  const int q = blockIdx.x * blockDim.x + threadIdx.x;
+  const int q = Parallel ? blockIdx.x : blockIdx.x * blockDim.x + threadIdx.x;
   if (q >= num_requests) return;
   const int s = spans[2 * q], len = spans[2 * q + 1];
   if (len <= 0) return;
+  if constexpr (Parallel) {
+    const int req = req_ids[s];
+    const int tid = static_cast<int>(threadIdx.x);
+    int padded = 0;
+    for (int j = tid; j < len; j += blockDim.x) padded |= pos[s + j] < 0;
+    if (!__syncthreads_or(padded)) {
+      int32_t* state = req < 0 ? nullptr : ctx + static_cast<int64_t>(req) * kDsv41EngramCtx;
+      for (int j = tid; j < len; j += blockDim.x) {
+        int32_t* snapshot = ctx_rows + static_cast<int64_t>(s + j) * kDsv41EngramCtx;
+#pragma unroll
+        for (int k = 0; k < kDsv41EngramCtx; ++k) {
+          if (!state) snapshot[k] = 0;
+          else if (k >= keep) snapshot[k] = state[k];
+          else if (j < k) snapshot[k] = state[k - j - 1];
+          else snapshot[k] = token_map[tokens[s + j - k]];
+        }
+      }
+      // All readers of the incoming history must finish before we replace it.
+      __syncthreads();
+      if (state && tid < keep)
+        state[tid] = ctx_rows[static_cast<int64_t>(s + len - 1) * kDsv41EngramCtx + tid];
+      return;
+    }
+    if (tid != 0) return;
+  }
   if (req_ids[s] < 0) {
     for (int t = s; t < s + len; ++t)
       for (int k = 0; k < kDsv41EngramCtx; ++k)
@@ -169,14 +198,15 @@ __device__ __forceinline__ float block_sum(float v, float* scratch) {
 __global__ void gate_rows_kernel(uint16_t* __restrict__ x, const uint16_t* __restrict__ kv,
                                  const uint16_t* __restrict__ q_weight,
                                  const uint16_t* __restrict__ k_weight, int rows, int hc,
-                                 int hidden, float eps) {
+                                 int hidden, float eps, int row_stride, int plane_stride) {
   dgpp_pdl_wait();
   __shared__ float scratch[kGateThreads / 32];
   const int t = blockIdx.x / hc, i = blockIdx.x % hc;
   if (t >= rows) return;
   uint16_t* xi = x + (static_cast<size_t>(t) * hc + i) * hidden;
-  const uint16_t* key = kv + static_cast<size_t>(t) * (hc + 1) * hidden + static_cast<size_t>(i) * hidden;
-  const uint16_t* value = kv + static_cast<size_t>(t) * (hc + 1) * hidden + static_cast<size_t>(hc) * hidden;
+  const uint16_t* row = kv + static_cast<size_t>(t) * row_stride * hidden;
+  const uint16_t* key = row + static_cast<size_t>(i) * plane_stride * hidden;
+  const uint16_t* value = row + static_cast<size_t>(hc) * plane_stride * hidden;
   const uint16_t* qw = q_weight + static_cast<size_t>(i) * hidden;
   const uint16_t* kw = k_weight + static_cast<size_t>(i) * hidden;
   float ssx = 0.f, ssk = 0.f, dot = 0.f;
@@ -205,6 +235,19 @@ __global__ void gate_rows_kernel(uint16_t* __restrict__ x, const uint16_t* __res
 
 }  // namespace
 
+void dsv41_engram_hash_prefixed(const int64_t* tokens, int rows, const Dsv41EngramHash& h, int32_t* ids,
+                                cudaStream_t stream) {
+  if (rows <= 0) return;
+  if (!tokens || !ids || !h.token_map || !h.multipliers || !h.primes || !h.offsets ||
+      h.layers <= 0 || h.heads <= 0 || h.max_ngram < 2 || h.max_ngram > kMaxNgram ||
+      h.max_ngram - 1 > kDsv41EngramCtx)
+    throw std::invalid_argument("dsv41_engram_hash_prefixed: invalid input");
+  const int64_t total = static_cast<int64_t>(rows) * h.layers * h.heads;
+  const int blocks = static_cast<int>((total + 255) / 256);
+  hash_ids_rows_kernel<true><<<blocks, 256, 0, stream>>>(tokens, rows, nullptr, nullptr, 0, nullptr, h, ids, 1);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+
 void dsv41_engram_hash_ids_rows(const int64_t* tokens, int rows, const int32_t* req_ids,
                                 const int64_t* pos, const int32_t* req_spans, int num_requests,
                                 const int32_t* ctx, const Dsv41EngramHash& h, int32_t* ids,
@@ -220,7 +263,21 @@ void dsv41_engram_hash_ids_rows(const int64_t* tokens, int rows, const int32_t* 
   const int64_t total = static_cast<int64_t>(rows) * h.layers * h.heads;
   const int blocks = static_cast<int>((total + 255) / 256);
   hash_ids_rows_kernel<<<blocks, 256, 0, stream>>>(tokens, rows, req_ids, req_spans, num_requests,
-                                                   ctx, h, ids);
+                                                   ctx, h, ids, 1);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+
+void dsv41_engram_hash_pending(const int64_t* tokens, int groups, int block, const int32_t* req_ids,
+                              const int32_t* ctx, Dsv41EngramHash h, int32_t* ids, cudaStream_t stream) {
+  if (!tokens || !req_ids || !ctx || !ids || !h.token_map || !h.multipliers || !h.primes || !h.offsets ||
+      groups <= 0 || block <= 0 || groups > INT32_MAX / block || h.layers <= 0 || h.heads <= 0 ||
+      h.max_ngram < 2 || h.max_ngram > kMaxNgram || h.max_ngram - 1 > kDsv41EngramCtx)
+    throw std::invalid_argument("dsv41_engram_hash_pending: invalid buffers or shape");
+  // Each input is a span start. Its entire history comes from the
+  // committed context. Skip the noise rows and the later tables.
+  h.layers = 1;
+  const int blocks = static_cast<int>((static_cast<int64_t>(groups) * h.heads + 255) / 256);
+  hash_ids_rows_kernel<<<blocks, 256, 0, stream>>>(tokens, groups, req_ids, nullptr, 0, ctx, h, ids, block);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
@@ -233,9 +290,13 @@ void dsv41_engram_context_rows(const int64_t* tokens, int rows, const int32_t* r
     throw std::invalid_argument("dsv41_engram_context: null pointer");
   if (max_ngram < 2 || max_ngram - 1 > kDsv41EngramCtx)
     throw std::invalid_argument("dsv41_engram_context: max_ngram outside [2, 5]");
-  const int blocks = (num_requests + 63) / 64;
-  context_rows_kernel<<<blocks, 64, 0, stream>>>(tokens, req_ids, pos, req_spans, num_requests,
-                                                 token_map, max_ngram - 1, ctx, ctx_rows);
+  if (rows >= 128 && rows / num_requests >= 32) {
+    context_rows_kernel<true><<<num_requests, 256, 0, stream>>>(
+        tokens, req_ids, pos, req_spans, num_requests, token_map, max_ngram - 1, ctx, ctx_rows);
+  } else {
+    context_rows_kernel<false><<<(num_requests + 63) / 64, 64, 0, stream>>>(
+        tokens, req_ids, pos, req_spans, num_requests, token_map, max_ngram - 1, ctx, ctx_rows);
+  }
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
@@ -259,14 +320,15 @@ void dsv41_engram_gather_staged_bf16(const uint8_t* staged, int n, int rows_loca
 
 void dsv41_engram_gate_rows(uint16_t* x, const uint16_t* kv, const uint16_t* q_weight,
                             const uint16_t* k_weight, int rows, int hc, int hidden, float eps,
-                            cudaStream_t stream) {
+                            cudaStream_t stream, int plane_rows) {
   if (rows <= 0) return;
   if (!x || !kv || !q_weight || !k_weight) throw std::invalid_argument("dsv41_engram_gate: null pointer");
-  if (hc <= 0 || hidden <= 0) throw std::invalid_argument("dsv41_engram_gate: bad geometry");
+  if (hc <= 0 || hidden <= 0 || (plane_rows != 0 && plane_rows < rows))
+    throw std::invalid_argument("dsv41_engram_gate: bad geometry");
   if (static_cast<int64_t>(rows) * hc > 65535 * 64LL)
     throw std::invalid_argument("dsv41_engram_gate: too many rows");
   gate_rows_kernel<<<rows * hc, kGateThreads, 0, stream>>>(x, kv, q_weight, k_weight, rows, hc, hidden,
-                                                           eps);
+                                                           eps, plane_rows ? 1 : hc + 1, plane_rows ? plane_rows : 1);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 

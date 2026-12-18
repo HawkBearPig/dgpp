@@ -187,6 +187,9 @@ class SchedulerEngine {
   // identically on every rank — so this default only ever sees greedy specs,
   // and treats anything else as the contract violation it is.
   virtual bool supports_sampling() const { return false; }
+  // The output token limit includes the prefill pick. A speculative
+  // decoder may use it to avoid verifying drafts past the end.
+  virtual void configure_output_budget(int, int) {}
   virtual void configure_sampling(int req, const sample::Params& sampling,
                                   uint64_t seed) {
     (void)req;

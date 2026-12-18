@@ -681,6 +681,6 @@ DGPP_TEST(ergo_tp_activation_exchange_uneven_worlds_match_world_1) {
 }
 
 int main() {
-  ::setenv("CUDA_DEVICE_MAX_CONNECTIONS", "32", 0);
+  ergofx::configure_loopback();
   return dgpp::test::run_all();
 }

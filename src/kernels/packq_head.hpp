@@ -40,21 +40,23 @@ struct PackqHeadMode {
   int req0 = 0;
 };
 
-// Device scratch for the argmax pass: ab [max_rows][n] fp32 (the upper
-// bounds), lo [max_rows] int32 (the best lower bound, as an ordered int).
-constexpr int kPackqHeadChunkRows = 4;  // activation rows per launch chunk (the scratch's rows)
+// Keep greedy selection local to a four-row chunk even when the first
+// pass reads several chunks together. Only lower bounds span chunks.
+constexpr int kPackqHeadChunkRows = 4;
+constexpr int kPackqHeadBatchRows = 32;
 
 struct PackqHeadScratch {
-  float* ab = nullptr;
-  int32_t* lo = nullptr;
+  float* ab = nullptr;           // [kPackqHeadChunkRows][n] upper bounds
+  int32_t* lo = nullptr;         // [lo_rows] best lower bounds, ordered ints
   int32_t* cand = nullptr;        // [n] the candidate rows (compacted)
   int32_t* cand_count = nullptr;  // [1]
+  int lo_rows = kPackqHeadChunkRows;
 };
 
 // D[m, n] = Act[m, k] x W[n, k]^T, W a plane-layout int8 g128 matrix
 // (scale format kPackedScaleF16G128), fp32 out. Rows are chunked four at
-// a time; a chunk whose rows are all greedy runs the argmax form. Three
-// kernel launches per chunk (kernel nodes only: capture-safe).
+// a time. A chunk whose rows are all greedy runs the argmax form.
+// All launches are graph-capturable kernel nodes.
 // `out_ids` (device [n], optional) scatters row r's logit to column
 // out_ids[r] of an out_n-wide output row whose other columns are set to
 // -inf first (the draft vocabulary slice); null: column r of an n-wide row.

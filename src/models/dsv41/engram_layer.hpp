@@ -5,8 +5,8 @@
 // whose rows a HOST NODE gathers while the walk runs its first layer —
 // the Qwen n-gram layer's pattern (models/qwen/layers.hpp): stage() at
 // the walk's start runs the hash kernel for every Engram layer into
-// pinned ids and forks one host callback off the stream that gathers
-// both tables' rows into pinned staging; embed(i) at layer i's turn joins
+// pinned ids and gathers both tables' rows into pinned staging. Wide
+// decode graphs can stagger those reads. At layer i, embed(i) joins
 // and converts that layer's rows to bf16; project() runs this rank's
 // K-slice of wkv (the fold is the model's); gate() updates the streams.
 // Works eagerly and under capture alike (the fork / join are graph edges,
@@ -16,6 +16,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -39,12 +40,23 @@ struct Dsv41EngramLayerWeights {
   int table_index = -1;                 // the layer's ordinal among the Engram layers
 };
 
+// The predecessor ids are available when the prompt cursor has already
+// advanced by at least max_ngram - 1 rows within this prompt.
+struct Dsv41EngramChunk {
+  const int64_t* ids;
+  int rows;
+  int64_t pos0;
+  int req;
+  const int64_t* prefix;
+};
+
 class Dsv41EngramLayer {
  public:
   // `tables`: the rank's mappings (Dsv41LayerStream::load_engram_tables);
   // `sidecar`: the hash constants, uploaded once here.
+  // A supplied device span is used from projection through the last gate.
   Dsv41EngramLayer(const Dsv41TextConfig& cfg, const Dsv41EngramTables& tables, const Dsv41EngramSidecar& sidecar,
-                   int max_tokens, int max_requests);
+                   int max_tokens, int max_requests, std::span<uint16_t> kv_storage = {});
   ~Dsv41EngramLayer();
   // The wkv projection's decode form (Csa2Config::dense_mma): set by the model.
   void set_dense_mma(bool on) { dense_mma_ = on; }
@@ -57,19 +69,22 @@ class Dsv41EngramLayer {
   // `host_ids` / `pos0` / `req` (a scalar prefill chunk's host ids, first
   // position and slot) let stage() recognize the chunk a prestage() already
   // gathered and skip its own hash and gather.
+  // In a captured walk, defer_tail schedules just the first table.
+  // Call stage_tail before consuming the next table.
   void stage(const int64_t* tokens, int rows, const int32_t* req_ids, const int64_t* pos,
              const int32_t* req_spans, int num_requests, const int32_t* ctx, cudaStream_t stream,
-             const int64_t* host_ids = nullptr, int64_t pos0 = -1, int req = -1);
-  // The chunk-ahead staging (2026-10-18; Qwen's PLE form, engine.ngram_prestage):
-  // the NEXT chunk's rows hashed from its host ids (uploaded here) behind
-  // the `n_prefix` tokens that precede it (the current chunk's last
-  // max_ngram - 1, so every row's context is in the span), and gathered on
-  // the side stream while this chunk's layers run — the 32K prefill's
-  // profile had 110–160 ms of the gather exposed per 4,096-token chunk at
-  // the first Engram layer, 1.4 s of the walk. The next stage() with the
-  // matching (host_ids, rows, pos0, req, first and last token) takes the
-  // prestaged rows; anything else drops them. n_prefix must be
-  // max_ngram - 1 (a shorter current chunk stages nothing ahead).
+             const int64_t* host_ids = nullptr, int64_t pos0 = -1, int req = -1, bool defer_tail = false,
+             std::span<const Dsv41EngramChunk> group = {});
+  void stage_tail(cudaStream_t stream);
+  // Captured after commit. The first token of each draft block is
+  // already known for the next verify. Join the returned event before
+  // the graph ends, after the draft has had a chance to overlap the I/O.
+  cudaEvent_t prefetch_next(const int64_t* tokens, int groups, int block, const int32_t* req_ids,
+                            const int32_t* ctx, cudaStream_t stream);
+  // Hash each next chunk behind its own prefix of max_ngram - 1
+  // tokens. The side stream gathers all the resulting rows in one pass.
+  // A change in the batch or its token history drops the speculative work.
+  void prestage(std::span<const Dsv41EngramChunk> chunks, cudaStream_t stream);
   void prestage(const int64_t* host_ids, int rows, int64_t pos0, int req, const int64_t* prefix, int n_prefix,
                 cudaStream_t stream);
   static void set_prestage(bool on);
@@ -95,8 +110,14 @@ class Dsv41EngramLayer {
   // quantize-dequantized in place. Prefill rows under the activation recipe.
   void project(const Dsv41EngramLayerWeights& w, int rows, uint16_t* kv_dst, cudaStream_t stream,
                bool prefill_tile = false, int r0 = 0, bool act_qdq = false);
+  // Sharded FP8 prefill writes one [rows, hidden] plane per key and
+  // one for the value into kv_partial(). Submit the planes in order
+  // so they share the input prepared by the first projection.
+  void project_plane(const Dsv41EngramLayerWeights& w, int rows, int plane, cudaStream_t stream, bool act_qdq);
   // The stream update on the (folded) kv: x [rows, hc, hidden] in place.
-  void gate(const Dsv41EngramLayerWeights& w, uint16_t* x, const uint16_t* kv, int rows, cudaStream_t stream);
+  // Pass the full plane height when applying a subrange of project_plane.
+  void gate(const Dsv41EngramLayerWeights& w, uint16_t* x, const uint16_t* kv, int rows, cudaStream_t stream,
+            int plane_rows = 0);
   // A staging that failed on the host surfaces here (and at the next stage()).
   void check_staged() const;
 
@@ -107,8 +128,8 @@ class Dsv41EngramLayer {
   int rows_local() const { return tables_.rows_local(); }
   int width_local() const { return tables_.rows_local() * cfg_.engram_head_dim; }
   // The pinned bytes (the memory plan): the ids and the staged rows.
-  static size_t staging_bytes(const Dsv41TextConfig& cfg, int world, int max_tokens);
-  static size_t device_bytes(const Dsv41TextConfig& cfg, int world, int max_tokens);
+  static size_t staging_bytes(const Dsv41TextConfig& cfg, int world, int max_tokens, int max_requests = 1);
+  static size_t device_bytes(const Dsv41TextConfig& cfg, int world, int max_tokens, int max_requests = 1);
 
  private:
   bool dense_mma_ = true;
@@ -117,6 +138,7 @@ class Dsv41EngramLayer {
   size_t exl3_ws_bytes_ = 0;
   struct StageArgs;
   static void stage_callback(void* user);
+  void enqueue_gather(int first, int end, bool capture, cudaStream_t stream);
 
   Dsv41TextConfig cfg_;
   const Dsv41EngramTables& tables_;
@@ -124,6 +146,7 @@ class Dsv41EngramLayer {
   int layers_ = 0;
   int entries_ = 0;         // (max_ngram - 1) * heads: a layer's row of ids
   int staged_rows_ = 0;
+  bool tail_pending_ = false;
   int eager_slot_ = 0;
   std::vector<std::unique_ptr<StageArgs>> stage_args_;
   cudaStream_t side_ = nullptr;
@@ -146,27 +169,20 @@ class Dsv41EngramLayer {
   // The prestage channel (prestage()): the next chunk's tokens behind their
   // prefix, their ids and staged rows, the gather's join, the chunk's key.
   std::unique_ptr<StageArgs> pre_args_;
-  int64_t* h_pre_tokens_ = nullptr;  // pinned [max_tokens + 4]
-  int64_t* h_pre_pos_ = nullptr;     // pinned [max_tokens + 4]
-  int32_t* h_pre_meta_ = nullptr;    // pinned [2]: the one span
+  int max_pre_spans_ = 0;
+  int64_t* h_pre_tokens_ = nullptr;  // pinned [max_tokens + max_requests * (max_ngram - 1)]
   int64_t* d_pre_tokens_ = nullptr;
-  int64_t* d_pre_pos_ = nullptr;
-  int32_t* d_pre_req_ = nullptr;     // zeros: the private context slot
-  int32_t* d_pre_spans_ = nullptr;
-  int32_t* d_pre_ctx_ = nullptr;     // [4] pad_class: the prefix rows hash from nothing
-  int32_t* pre_ids_ = nullptr;       // pinned, device-mapped [max_tokens + 4, layers, entries]
+  int32_t* pre_ids_ = nullptr;       // pinned, device-mapped [max_tokens, layers, entries]
   uint8_t* pre_staged_ = nullptr;    // pinned [layers][max_tokens, rows_local, row_bytes]
   cudaEvent_t pre_fork_ = nullptr, pre_join_ = nullptr;
-  const int64_t* pre_host_ids_ = nullptr;
-  int pre_rows_ = 0;
-  int64_t pre_pos0_ = -1;
-  int pre_req_ = -1;
-  int64_t pre_first_ = 0, pre_last_ = 0;
+  std::vector<Dsv41EngramChunk> pre_key_;
+  bool matches_prestage(std::span<const Dsv41EngramChunk> chunks, int rows) const;
   bool pre_pending_ = false;  // a prestage published, not yet claimed
   bool use_pre_ = false;      // the pending stage reads the prestage channel
   uint64_t pre_publishes_ = 0, pre_claims_ = 0;
   uint16_t* e_ = nullptr;         // device [max_tokens, rows_local * head_dim]
   uint16_t* kv_ = nullptr;        // device [max_tokens, (hc + 1) * hidden]
+  bool owns_kv_ = false;
 };
 
 }  // namespace dgpp

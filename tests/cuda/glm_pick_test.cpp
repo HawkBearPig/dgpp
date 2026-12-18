@@ -99,7 +99,8 @@ struct LocalRun {
 };
 
 LocalRun run_local(const std::vector<float>& logits, int rows, int count,
-                   int vocab_begin, int rank, int world, uint64_t carry) {
+                   int vocab_begin, int rank, int world, uint64_t carry,
+                   bool report_margin = false) {
   const size_t table_elems = dgpp::device_pick_table_elems(rows, world);
   float* d_logits = device_alloc<float>(logits.size());
   uint16_t* d_table = device_alloc<uint16_t>(table_elems);
@@ -110,8 +111,12 @@ LocalRun run_local(const std::vector<float>& logits, int rows, int count,
   DGPP_CUDA_OK(cudaMemcpy(d_carry, &carry, 8, cudaMemcpyHostToDevice));
   // Poison the table: the kernel must zero every slot it does not write.
   DGPP_CUDA_OK(cudaMemset(d_table, 0xff, table_elems * 2));
-  dgpp::device_pick_local(d_logits, rows, count, vocab_begin, rank, world,
-                       d_carry, d_table, d_locals, nullptr);
+  if (report_margin)
+    dgpp::device_pick_local_batched(d_logits, rows, count, vocab_begin, rank, world,
+                                    d_carry, d_table, d_locals, nullptr, nullptr, rows, 1, true);
+  else
+    dgpp::device_pick_local(d_logits, rows, count, vocab_begin, rank, world,
+                            d_carry, d_table, d_locals, nullptr);
   DGPP_CUDA_OK(cudaDeviceSynchronize());
   LocalRun out;
   out.table.resize(table_elems);
@@ -246,6 +251,87 @@ DGPP_TEST(pick_local_top2_matches_host_local_max_and_runner_up) {
       require(d == (k == s.rank ? carry : 0), "digest group slot wrong");
     }
   }
+}
+
+DGPP_TEST(pick_draft_margin_combines_local_and_remote_runners_without_changing_the_pick) {
+  const auto check = [](float other, float local, float gap) {
+    const std::vector<std::vector<float>> logits{{-9.f, -8.f}, {3.f, local}, {other, -1.f}, {-4.f, -7.f}};
+    uint64_t carry[2]{};
+    for (int report = 0; report < 2; ++report) {
+      std::vector<uint16_t> folded(dgpp::device_pick_table_elems(1, 4));
+      for (int rank = 0; rank < 4; ++rank) {
+        auto r = run_local(logits[rank], 1, 2, 2 * rank, rank, 4, 77, report != 0);
+        for (size_t i = 0; i < folded.size(); ++i) folded[i] += r.table[i];
+      }
+      const auto v = run_verdict(folded, 1, 4, 0, {0}, &carry[report]);
+      require(v.next == 2 && v.winners[0] == 2, "draft gap changed the winning token or tie break");
+      require(v.draft_margin == (report ? gap : 0.f), "wrong gap to the global runner-up");
+    }
+    require(carry[0] == carry[1], "draft margin changed the verdict digest");
+  };
+  check(-1.f, 2.21f, .75f);
+  check(2.875f, 1.f, .125f);
+  check(-5.f, -2.f, 3.75f);
+  check(3.f, 0.f, 0.f);
+}
+
+DGPP_TEST(pick_draft_reports_the_runner_up_of_each_request) {
+  const std::vector<float> logits[] = {
+      {3.f, 2.25f, 1.f, 1.f, .125f, 1.f},
+      {0.f, 0.f, 4.5f, 3.5f, 5.f, 5.f},
+      {0.f, .25f, 4.375f, 0.f, 1.f, .125f},
+      {1.f, 2.f, 0.f, 0.f, 1.f, 2.f}};
+  uint64_t carry[2]{};
+  for (int report = 0; report < 2; ++report) {
+    std::vector<uint16_t> folded(dgpp::device_pick_table_elems(3, 4));
+    for (int rank = 0; rank < 4; ++rank) {
+      auto r = run_local(logits[rank], 3, 2, 2 * rank, rank, 4, 77, report != 0);
+      for (size_t i = 0; i < folded.size(); ++i) folded[i] += r.table[i];
+    }
+    const auto v = run_verdict_batch(folded, 3, 4, 0, {1, 2, 3}, {5, 8, 2}, 3, 1, &carry[report]);
+    require(v[0].next == 0 && v[1].next == 2 && v[2].next == 2, "batch winners");
+    require(v[0].draft_margin == (report ? .75f : 0.f) &&
+                v[1].draft_margin == (report ? .125f : 0.f) && v[2].draft_margin == 0.f, "batch runner-up");
+  }
+  require(carry[0] == carry[1], "batch gaps changed the digest");
+}
+
+DGPP_TEST(pick_publish_reads_each_request_and_invalidates_margins_without_draft_scores) {
+  constexpr int n = 7;
+  struct Publication {
+    float confidence[n], margins[n];
+    uint64_t seq;
+  };
+  Publication* host = nullptr;
+  DGPP_CUDA_OK(cudaHostAlloc(reinterpret_cast<void**>(&host), sizeof(Publication), cudaHostAllocMapped));
+  auto* seq = device_alloc<uint64_t>(1);
+  DGPP_CUDA_OK(cudaMemset(seq, 0, sizeof(uint64_t)));
+  auto* logits = device_alloc<float>(n);
+  float raw[n];
+  std::vector<PickVerdict> chain(n * dgpp::kPickMaxRequests);
+  for (int i = 0; i < n; ++i) {
+    chain[i * dgpp::kPickMaxRequests].draft_margin = .25f * (i + 1);
+    chain[i * dgpp::kPickMaxRequests + 2].draft_margin = .25f * (n - i);
+    raw[i] = static_cast<float>(i - 3);
+  }
+  auto* drafts = device_alloc<PickVerdict>(chain.size());
+  DGPP_CUDA_OK(cudaMemcpy(drafts, chain.data(), sizeof(PickVerdict) * chain.size(), cudaMemcpyHostToDevice));
+  DGPP_CUDA_OK(cudaMemcpy(logits, raw, sizeof(raw), cudaMemcpyHostToDevice));
+  for (uint64_t step = 1; step <= 3; ++step) {
+    dgpp::spec_publish_f32(logits, host->confidence, n, seq, &host->seq, nullptr, host->margins,
+                           step == 1 ? drafts : (step == 2 ? drafts + 2 : nullptr));
+    DGPP_CUDA_OK(cudaDeviceSynchronize());
+    require(host->seq == step, "publish sequence");
+    for (int i = 0; i < n; ++i) {
+      require(host->confidence[i] == raw[i], "batch or sampled confidence changed");
+      const float expected = step == 1 ? .25f * (i + 1) : (step == 2 ? .25f * (n - i) : -1.f);
+      require(host->margins[i] == expected, "wrong or stale margin");
+    }
+  }
+  cudaFree(drafts);
+  cudaFree(logits);
+  cudaFree(seq);
+  cudaFreeHost(host);
 }
 
 DGPP_TEST(pick_verdict_over_simulated_world_matches_merge_greedy_and_judge) {

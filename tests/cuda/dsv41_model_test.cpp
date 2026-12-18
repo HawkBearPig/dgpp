@@ -22,6 +22,7 @@
 #include "dsv41_fixture.hpp"
 #include "kda_test_helpers.hpp"
 #include "models/dsv41/model.hpp"
+#include "models/dsv41/prefill_shards.hpp"
 
 namespace {
 namespace fs = std::filesystem;
@@ -541,6 +542,173 @@ DGPP_TEST(dsv41_model_forward_prefill_decode_and_rollback_at_world_1) {
                 ver2_index, ver2.dsa_selections, history.size() + r, again_index, again.dsa_selections);
   }
   model.session_close(0);
+}
+
+DGPP_TEST(dsv41_prefill_cuts_follow_forward_capacity) {
+  using Model = dgpp::Dsv41Model;
+  static_assert(Model::prefill_chunk_tokens() == 4096);
+  static_assert(Model::prefill_chunk_tokens(6144) == 4096);
+  static_assert(Model::prefill_chunk_tokens(16384) == 16384);
+  static_assert(Model::prefill_chunk_tokens(17408) == 17408);
+  static_assert(Model::prefill_chunk_tokens(32768) == 17408);
+  static_assert(Model::prefill_chunk_tokens(33791) == 17408);
+  static_assert(Model::prefill_chunk_tokens(33792) == 33792);
+  const Fixture fx = make_fixture();
+  auto cfg = fx.cfg;
+  cfg.max_position_embeddings = 12288;
+  Model model(cfg, fx.dir, 8192, 12288, dgpp::Dsv41Residency::Streaming,
+              nullptr, 0, 1, 1, false, 8, true);
+  const int chunk = dgpp::prefill_chunk_for(model);
+  require(chunk == 8192, "prefix cache still uses the construction default");
+  const std::vector<int64_t> prompt(9216, 1);
+  auto cursor = model.session_prefill_begin(0, prompt, prompt.size(), chunk, {8711});
+  require(cursor.span_end() == chunk, "prefill cursor and prefix cache use different cuts");
+  require(cursor.next_end(256) == 256, "busy prefill budget exceeded");
+  require(cursor.cuts == std::vector<int64_t>{8192, 8704}, "lost an aligned structural boundary");
+  model.session_close(0);
+
+  // A snapshot at the last cut can share a walk with a short suffix.
+  // Predict it from the previous chunk, before its cursor has advanced.
+  model.set_prefill_bounded(true);
+  model.set_prefill_act_native(true);
+  Model::PrefillCursor reader;
+  reader.end = 8711;
+  reader.cuts = {8192, 8704};
+  Model::SnapshotRequest snapshot;
+  snapshot.position = 8704;
+  require(reader.predict_end(model, 8192, 1024) == 8704, "structural cut without a snapshot was crossed");
+  reader.snap = &snapshot;
+  // Only native FP8 prefill can combine the snapshot with this suffix.
+  // The EXL3 path must stage the suffix in a separate walk.
+  const int suffix = cfg.weights_exl3 ? 0 : 7;
+  require(reader.predict_end(model, 8192, 1024) == 8704 + suffix, "wrong suffix in next Engram gather");
+  require(reader.predict_end(model, 8192, 512) == 8704, "suffix exceeded next chunk budget");
+  require(reader.predict_end(model, 8064, 1024) == 8192, "ignored intermediate cut");
+  require(reader.next == 0 && reader.cut_index == 0 && !snapshot.taken, "prediction changed the cursor");
+  reader.next = 8192;
+  reader.cut_index = 1;
+  require(model.prefill_snapshot_suffix(reader, 512, 1024) == suffix, "predicted and actual suffix differ");
+  snapshot.taken = true;
+  require(reader.predict_end(model, 8192, 1024) == 8704, "prediction reused an already taken snapshot");
+}
+
+DGPP_TEST(dsv41_shards_cover_prompt_tails_once) {
+  struct Deal : dgpp::BoundaryReducer {
+    int rank = 0;
+    bool rotate = false;
+    void reduce(uint16_t*, int, int) override { throw std::logic_error("unexpected reduction"); }
+    bool gather_dealt(int, size_t) const override { return true; }
+    int gather_owner(int row, int n, size_t width, int world) const override {
+      return (static_cast<int>(row / (131072 / width)) + (rotate && n == 3200)) % world;
+    }
+    bool owns_unit(int row, int n, size_t width) const override {
+      return gather_owner(row, n, width, 4) == rank;
+    }
+  } deal;
+  constexpr int rows = 8192, split = 3968, hidden = 5120, window = 128;
+  // The middle prompt straddles the split. The final one is shorter than a window.
+  const int32_t lengths[] = {3910, 120, 4137, 25};
+  std::vector<int> streams(rows), windows(rows), destination(rows, -1);
+  for (int rank = 0; rank < 4; ++rank) {
+    deal.rank = rank;
+    dgpp::Dsv41PrefillShards p;
+    require(!p.plan(nullptr, rows, split, hidden, window, lengths, 4, rows), "missing bulk transport");
+    require(!p.plan(&deal, rows, 256, hidden, window, lengths, 4, rows), "undersized first block");
+    require(!p.plan(&deal, rows, split, hidden, window, lengths, 4, rows - 1), "undersized scratch");
+    // On a short final chunk, all eight windows still need packing.
+    const int32_t last[] = {256, 256, 256, 256, 256, 256, 256, 256};
+    require(!p.plan(&deal, 2048, 1024, hidden, window, last, 8, 2048), "window overflow");
+    require(p.plan(&deal, 2048, 1024, hidden, window, last, 8, rows), "unused scratch was lost");
+    require(p.records >= 8 * window && p.records * p.stride <= rows * hidden, "short chunk storage");
+    require(p.plan(&deal, 33792, 16896, hidden, window, nullptr, 0, 33792), "large chunk rejected");
+    require(p.first_transfers.size() == 3 && p.first_transfers.back().first == 12800 &&
+                p.first_transfers.back().count == 4096, "too many events or incomplete transfer");
+    deal.rotate = true;
+    require(p.plan(&deal, rows, split, hidden, window, lengths, 4, rows) && p.first_transfers.empty(),
+            "a split transfer changed a row's owner");
+    deal.rotate = false;
+    require(p.plan(&deal, rows, split, hidden, window, lengths, 4, rows), "valid bulk deal rejected");
+    require(p.first_transfers.size() == 2 && p.first_transfers[0].count == 3200 &&
+                p.first_transfers[1].first == 3200 && p.first_transfers[1].count == split - 3200,
+            "incorrect transfer boundary");
+    // The busiest rank owns 1075 rows in block B. Every rank has to
+    // reject 1060 slots, even when its own rows would fit.
+    require(!p.plan_queries(hidden, 1060) && !p.local_queries, "rank-dependent attention capacity");
+    require(p.plan_queries(hidden, rows / 4) && p.local_queries, "local query plan rejected");
+    require(std::is_sorted(p.queries.begin(), p.queries.end()), "queries lost prompt order");
+    require(p.second_query == std::lower_bound(p.queries.begin(), p.queries.end(), split) - p.queries.begin(),
+            "wrong offset for block B");
+    for (int i = 0; i < rows; ++i) {
+      const auto& b = p.blocks[i >= split];
+      require(std::binary_search(p.queries.begin(), p.queries.end(), i) ==
+                  deal.owns_unit(i - b.first, b.count, hidden),
+              "packed query and residual row have different owners");
+    }
+    require(p.records * p.stride <= rows * hidden, "packed window exceeds scratch");
+    for (const auto& b : p.blocks)
+      for (auto [start, count] : b.owned)
+        for (int r = start; r < start + count; ++r) {
+          require(deal.owns_unit(r - b.first, b.count, hidden), "incorrect residual owner");
+          ++streams.at(r);
+        }
+    std::vector<bool> used(p.records);
+    for (auto t : p.tails)
+      for (int i = 0; i < t.count; ++i) {
+        const int row = t.first + i, slot = t.packed + i;
+        require(!used.at(slot), "two live rows in one record");
+        used[slot] = true;
+        require(deal.owns_unit(slot, p.records, p.stride) == t.local, "incorrect tail owner");
+        if (!rank) destination.at(row) = slot;
+        require(destination.at(row) == slot, "inconsistent tail layout across ranks");
+        if (t.local) ++windows.at(row);
+      }
+  }
+  int end = 0;
+  for (int n : lengths) {
+    end += n;
+    for (int r = end - n; r < end; ++r) {
+      require(streams[r] == 1, "missing or duplicate residual row");
+      require(windows[r] == (r >= end - window), "missing, duplicate or extra window row");
+    }
+  }
+}
+
+DGPP_TEST(dsv41_layer_scratch_shares_only_transient_projections) {
+  const auto cfg = dsv41fx::tiny_config();
+  constexpr int decode = 64;
+  const auto attention = dgpp::Dsv41Model::csa2_config(cfg, 1);
+  for (const int tokens : {131, 4096}) {
+    size_t projections = 0;
+    const size_t scratch = dgpp::Csa2Layer::scratch_bytes(attention, tokens, 8192, decode, 32,
+                                                         64ull << 20, &projections);
+    const size_t row_elems = static_cast<size_t>(tokens) * cfg.hidden_size;
+    const size_t kv = cfg.engram_layer_ids.empty() ? 0 : row_elems * (cfg.hc_mult + 1) * 2;
+    const size_t down = row_elems * (cfg.num_experts_per_tok + 1) * 4;
+    const auto plan = dgpp::Dsv41Model::plan_memory(cfg, tokens, 8192, 0, 1,
+                                                   dgpp::Dsv41Residency::Resident, 1, true, decode);
+    size_t shared = 0;
+    for (const auto& item : plan.items)
+      if (item.name.starts_with("csa2 scratch")) shared = item.device;
+    require(projections > 0 && projections < scratch, "incorrect attention projection bound");
+    require(shared >= scratch + kv, "Engram KV overlaps attention");
+    require(shared - scratch + projections >= down, "expert outputs overwrite retained attention state");
+    require(shared < scratch + kv + down, "independent buffers charged for nonoverlapping phases");
+    require((shared - scratch) % 256 == 0, "misaligned attention scratch");
+  }
+}
+
+DGPP_TEST(dsv41_dspark_moe_scratch_follows_the_decode_bound) {
+  const auto cfg = dsv41fx::tiny_config();
+  auto scratch = [&](int prompt, int decode) {
+    const auto plan = dgpp::Dsv41Model::plan_memory(cfg, prompt, 8192, 0, 1,
+                                                   dgpp::Dsv41Residency::Resident, 1, true, decode);
+    for (const auto& item : plan.items)
+      if (item.name.starts_with("dspark moe scratch")) return item.device + item.pinned;
+    throw std::runtime_error("draft scratch missing from memory plan");
+  };
+  const auto small = scratch(128, 8);
+  require(small > 0 && small == scratch(4096, 8), "draft scratch grew with prompt length");
+  require(small < scratch(4096, 16), "draft scratch did not cover additional decode rows");
 }
 
 // The DSpark draft through the eager session API (plan D8): after a

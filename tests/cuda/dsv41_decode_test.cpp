@@ -892,6 +892,45 @@ int run_fixture(const std::string& dir) {
       cudaFree(arena);
       std::printf("[ OK ] bounded prefix snapshots: hot == cold bitwise at a cut and through two steps\n");
     }
+    // A draft-equipped, block-sized window wraps differently in live
+    // storage and in the original 160-slot serialized prefix. Resume
+    // with a different suffix after one physical walk.
+    if (!cfg.weights_exl3) {
+      auto wide = cfg;
+      wide.sliding_window = block;
+      Dsv41Model d(wide, dir, 512, 1024, Dsv41Residency::Resident, nullptr, 0, 1,
+                   /*max_requests=*/2, /*mtp=*/true, /*decode_rows=*/1 + cfg.dspark_block_size);
+      d.set_prefill_bounded(true);
+      d.set_prefill_act_native(true);
+      const int cut = 2 * block;
+      const std::vector<int64_t> bounds{cut};
+      uint8_t* arena = nullptr;
+      require(cudaMalloc(reinterpret_cast<void**>(&arena), d.session_snapshot_bytes()) == cudaSuccess,
+              "interior prefix: arena");
+      Dsv41Model::SessionSnapshotMeta meta;
+      Dsv41Model::SnapshotRequest snap{cut, arena, &meta};
+      auto cursor = d.session_prefill_begin(0, Cl, 512, 512, bounds, &snap);
+      require(d.session_prefill_advance(cursor), "interior prefix: suffix should fit the same walk");
+      require(snap.taken && meta.position == cut && meta.mtp_position == cut, "interior prefix: saved position");
+      require(d.session_position(0) == int64_t(Cl.size()), "interior prefix: live position");
+      d.session_close(0);
+      std::vector<int64_t> changed(Cl.begin(), Cl.begin() + cut);
+      changed.insert(changed.end(), B.begin(), B.end());
+      d.session_attach(1, arena, meta);
+      const auto hot = d.session_prefill_resume(1, B, bounds);
+      const auto hot_step = d.session_step(1, 7);
+      d.session_close(1);
+      d.session_release_snapshot(meta);
+      snap.taken = false;
+      const auto cold = d.session_prefill(0, changed, bounds, &snap);
+      require(bitwise(hot.logits, cold.logits), "interior prefix: resumed logits differ from a cold split walk");
+      require(bitwise(hot_step.logits, d.session_step(0, 7).logits), "interior prefix: changed continuation");
+      d.session_close(0);
+      d.session_release_snapshot(meta);
+      require(d.kv_blocks_in_use() == 0, "interior prefix: release every block");
+      cudaFree(arena);
+      std::printf("[ OK ] interior prefix and changed suffix match the cold walk through decode\n");
+    }
     // 8d. The DSpark speculator after a bounded prefill of the 300-token
     //     prompt (the draft rows are the segment's): the committed
     //     transcript is the plain bounded greedy one; the forced first

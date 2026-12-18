@@ -1,10 +1,11 @@
 // The Engram layer (models/dsv41/engram_layer.hpp) on the loader fixture:
 // the host-node staging from the mmap'ed tables (the hash of two request
-// spans with stored contexts, the rows of both Engram layers gathered in
-// one callback, converted to bf16) bitwise a host hash-and-lookup over
+// spans with stored contexts, both tables gathered together or staggered,
+// converted to bf16) bitwise a host hash-and-lookup over
 // the fixture's table bytes at world 1 and every rank of world 4; the
 // per-row context snapshots; the TP-4 wkv partials summing to the world-1
 // projection; the gate running on the streams.
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -132,6 +133,58 @@ DGPP_TEST(dsv41_engram_layer_stages_rows_from_the_mmap_bitwise_the_host_lookup) 
       dgpp::Dsv41EngramLayer layer(cfg, tables, fx.sidecar, 16, 2);
       DevBuf dtok = upload(tokens), dri = upload(req_ids), dpos = upload(pos), dsp = upload(spans), dctx = upload(ctx),
           dctx_rows(size_t(rows) * 16);
+      // Hash the pending tokens of two three-row draft blocks. The
+      // following verify uses a different shape and reuses the pinned ids.
+      auto draft = upload(std::vector<int64_t>{5, -1, -1, 9, -1, -1});
+      auto draft_ids = upload(std::vector<int32_t>{0, 0, 0, 1, 1, 1});
+      cudaStream_t stream;
+      cudaGraph_t graph;
+      cudaGraphExec_t exec;
+      DGPP_CUDA_OK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+      DGPP_CUDA_OK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+      cudaEvent_t done = layer.prefetch_next(
+          static_cast<const int64_t*>(draft.p), 2, 3, static_cast<const int32_t*>(draft_ids.p),
+          static_cast<const int32_t*>(dctx.p), stream);
+      DGPP_CUDA_OK(cudaStreamWaitEvent(stream, done, 0));
+      DGPP_CUDA_OK(cudaStreamEndCapture(stream, &graph));
+      DGPP_CUDA_OK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+      for (int replay = 0; replay < 2; ++replay) {
+        DGPP_CUDA_OK(cudaGraphLaunch(exec, stream));
+        DGPP_CUDA_OK(cudaStreamSynchronize(stream));
+        layer.check_staged();
+        for (int g = 0; g < 2; ++g)
+          for (int i = 0; i < entries; ++i)
+            require(layer.ids()[g * entries + i] == want_ids[g * 6][i], "pending token's first table hash");
+      }
+      DGPP_CUDA_OK(cudaGraphExecDestroy(exec));
+      DGPP_CUDA_OK(cudaGraphDestroy(graph));
+      // Capture the two gathers with the first consumer between them.
+      // Save both outputs before embed() reuses its conversion buffer.
+      const size_t area = size_t(rows) * layer.width_local();
+      DevBuf staged(size_t(L) * area * sizeof(uint16_t));
+      require(L == 2, "staggered gather fixture");
+      DGPP_CUDA_OK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+      layer.stage(static_cast<const int64_t*>(dtok.p), rows, static_cast<const int32_t*>(dri.p),
+                  static_cast<const int64_t*>(dpos.p), static_cast<const int32_t*>(dsp.p), 2,
+                  static_cast<const int32_t*>(dctx.p), stream, nullptr, -1, -1, true);
+      for (int li = 0; li < L; ++li) {
+        if (li == 1) layer.stage_tail(stream);
+        layer.embed(li, rows, stream);
+        DGPP_CUDA_OK(cudaMemcpyAsync(static_cast<uint16_t*>(staged.p) + size_t(li) * area, layer.embedded(),
+                                    area * sizeof(uint16_t), cudaMemcpyDeviceToDevice, stream));
+      }
+      DGPP_CUDA_OK(cudaStreamEndCapture(stream, &graph));
+      DGPP_CUDA_OK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+      std::vector<std::vector<uint16_t>> replays;
+      for (int replay = 0; replay < 2; ++replay) {
+        DGPP_CUDA_OK(cudaGraphLaunch(exec, stream));
+        DGPP_CUDA_OK(cudaStreamSynchronize(stream));
+        layer.check_staged();
+        replays.push_back(download<uint16_t>(staged.p, size_t(L) * area));
+      }
+      DGPP_CUDA_OK(cudaGraphExecDestroy(exec));
+      DGPP_CUDA_OK(cudaGraphDestroy(graph));
+      DGPP_CUDA_OK(cudaStreamDestroy(stream));
       layer.stage(static_cast<const int64_t*>(dtok.p), rows, static_cast<const int32_t*>(dri.p), static_cast<const int64_t*>(dpos.p),
                   static_cast<const int32_t*>(dsp.p), 2, static_cast<const int32_t*>(dctx.p), 0);
       layer.context_rows(static_cast<const int64_t*>(dtok.p), rows, static_cast<const int32_t*>(dri.p),
@@ -160,6 +213,9 @@ DGPP_TEST(dsv41_engram_layer_stages_rows_from_the_mmap_bitwise_the_host_lookup) 
         layer.embed(li, rows, 0);
         DGPP_CUDA_OK(cudaDeviceSynchronize());
         const auto e = download<uint16_t>(layer.embedded(), size_t(rows) * layer.width_local());
+        for (const auto& replay : replays)
+          require(std::equal(e.begin(), e.end(), replay.data() + size_t(li) * area),
+                  tag + "staggered gather layer " + std::to_string(li));
         const std::string p = dgpp::dsv41_layer_prefix(cfg, cfg.engram_layer_ids[size_t(li)]) + "engram.embed.";
         const std::vector<uint8_t> payload = fx.bytes(p + "weight"), scales = fx.bytes(p + "scale");
         for (int t = 0; t < rows; ++t)
@@ -206,6 +262,33 @@ DGPP_TEST(dsv41_engram_layer_stages_rows_from_the_mmap_bitwise_the_host_lookup) 
         changed += xg[i] != x[i];
       }
       require(changed > int(x.size() / 2), tag + "the gate updated the streams");
+      if (!w.wkv_x.tiles) {
+        // The scatter path projects the channels separately and a rank
+        // can own a range starting in the middle of every plane.
+        const size_t H = cfg.hidden_size, streams = cfg.hc_mult;
+        layer.project(w, rows, nullptr, 0, true, 0, true);
+        const auto full = download<uint16_t>(layer.kv_partial(), rows * N);
+        DevBuf expected = upload(x);
+        layer.gate(w, static_cast<uint16_t*>(expected.p), layer.kv_partial(), rows, 0);
+        layer.stage(static_cast<const int64_t*>(dtok.p), rows, static_cast<const int32_t*>(dri.p),
+                    static_cast<const int64_t*>(dpos.p), static_cast<const int32_t*>(dsp.p), 2,
+                    static_cast<const int32_t*>(dctx.p), 0);
+        layer.embed(0, rows, 0);
+        for (int i = 0; i <= cfg.hc_mult; ++i) layer.project_plane(w, rows, i, 0, true);
+        const auto planes = download<uint16_t>(layer.kv_partial(), rows * N);
+        for (int t = 0; t < rows; ++t)
+          for (size_t i = 0; i <= streams; ++i)
+            require(std::equal(full.data() + t * N + i * H, full.data() + t * N + (i + 1) * H,
+                               planes.data() + (i * rows + t) * H),
+                    tag + "Engram plane differs from full projection");
+        DevBuf actual = upload(x);
+        const int split = rows / 2;
+        auto* out = static_cast<uint16_t*>(actual.p);
+        layer.gate(w, out + split * streams * H, layer.kv_partial() + split * H, rows - split, 0, rows);
+        layer.gate(w, out, layer.kv_partial(), split, 0, rows);
+        require(download<uint16_t>(actual.p, x.size()) == download<uint16_t>(expected.p, x.size()),
+                tag + "Engram gate on plane subranges differs from full projection");
+      }
     }
   }
   // World 4's partials sum to world 1's projection (fp32 sums of bf16

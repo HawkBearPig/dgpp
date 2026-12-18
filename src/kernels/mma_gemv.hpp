@@ -108,6 +108,12 @@ void launch_mma_gemv_bf16_f32(const uint16_t* act, size_t act_stride, const uint
 // bitwise launch_mma_gemv_bf16_f32's without a workspace.
 void launch_mma_gemv_bf16_f32_gated(const uint16_t* act, size_t act_stride, const uint16_t* w, float* out, int m,
                                     int n, int k, size_t out_stride, const int32_t* gate, cudaStream_t stream);
+// Same gate and one-tile bound for unsplit projections with BF16 output.
+void launch_mma_gemv_bf16_bf16_gated(const uint16_t* act, size_t act_stride, const uint16_t* w, uint16_t* out,
+                                      int m, int n, int k, size_t out_stride, const int32_t* gate, cudaStream_t stream);
+void launch_mma_gemv_fp8_bf16_gated(const uint16_t* act, size_t act_stride, const uint8_t* w, const float* scales,
+                                    uint16_t* out, int m, int n, int k, size_t out_stride, int rs, int cs,
+                                    const int32_t* gate, cudaStream_t stream);
 // The shape the kernel takes (k a multiple of 16, aligned pointers, m in range).
 bool mma_gemv_shape_ok(const void* w, const void* act, size_t act_stride, int m, int k);
 // The bf16 form over a weight's 12-bit companion (bf12_gemv.hpp; 2026-10-20,
@@ -161,10 +167,13 @@ void launch_mma_gemv_bf12_multi(const MmaBf12Problem* problems, int count, bool 
 // split partials.
 bool mma_gemv_pair_ok(const void* w0, const void* w1, const uint16_t* a0, const uint16_t* a1, size_t act_stride, int m,
                       int n0, int n1, int k, void* ws, size_t ws_bytes);
+// For a quarter of the Flash input projection, pass the local weights,
+// widths and output strides after checking pair_ok on the full matrices.
+// Keep the full projection's K split so the rounding points are unchanged.
 void launch_mma_gemv_fp8_bf16_pair(const uint16_t* a0, const uint8_t* w0, const float* s0, uint16_t* o0, int n0,
                                    size_t stride0, const uint16_t* a1, const uint8_t* w1, const float* s1, uint16_t* o1,
                                    int n1, size_t stride1, size_t act_stride, int m, int k, int rs, int cs,
-                                   cudaStream_t stream, void* ws, size_t ws_bytes);
+                                   cudaStream_t stream, void* ws, size_t ws_bytes, bool quarter = false);
 
 // The decode forms' block width override (warps of 8 weight rows: 1, 2, 4,
 // 8; 0 restores the rule by n) — the timing sweep's knob, not a serving

@@ -363,6 +363,45 @@ DGPP_TEST(bf12_trained_shapes_are_bitwise_the_bf16_gemv) {
   }
 }
 
+DGPP_TEST(decode_tiles_are_bitwise_the_staged_gemv) {
+  // Include non-power-of-two tails, a partial last warp group, and a
+  // projection exceeding L2 in both representations.
+  for (auto [n, k] : std::vector<std::pair<int, int>>{{17, 1800}, {131, 2048}, {4101, 4096}}) {
+    const auto w = gaussian_bf16(static_cast<size_t>(n) * k, 0.02f, 0xB47 + n);
+    const auto h = dgpp::bf12_encode(w.data(), n, k);
+    require(h.ok, "decode tile companion encodes");
+    Packed pk;
+    upload(h, n, k, pk);
+    const auto x = gaussian_bf16(96 * (k + 8), 0.5f, 0xA47 + n);
+    uint16_t *dx = nullptr, *dw = nullptr, *poison = nullptr;
+    DGPP_CUDA_OK(cudaMalloc(&dx, x.size() * 2));
+    DGPP_CUDA_OK(cudaMalloc(&dw, w.size() * 2));
+    DGPP_CUDA_OK(cudaMalloc(&poison, w.size() * 2));
+    DGPP_CUDA_OK(cudaMemset(poison, 0xEE, w.size() * 2));
+    DGPP_CUDA_OK(cudaMemcpy(dx, x.data(), x.size() * 2, cudaMemcpyHostToDevice));
+    DGPP_CUDA_OK(cudaMemcpy(dw, w.data(), w.size() * 2, cudaMemcpyHostToDevice));
+    dgpp::CublasLtGemm staged, direct, released;
+    staged.set_decode_rows(96);
+    direct.set_kernel_only_rows(1, 96);
+    released.register_bf12(poison, pk.m);
+    released.bf12_release_raw(poison);
+    released.set_bf12_wide(true);
+    for (int m : {15, 16, 17, 23, 24, 32, 33, 96}) {
+      for (bool f32 : {false, true}) {
+        for (int stride : {k, k + 8}) {
+          const auto want = run(staged, dx, stride, dw, m, n, k, f32);
+          require(run(direct, dx, stride, dw, m, n, k, f32) == want, "batched BF16 projection");
+          // A released companion must never consult the original bytes.
+          require(run(released, dx, stride, poison, m, n, k, f32) == want, "batched BF12 projection");
+        }
+      }
+    }
+    cudaFree(poison);
+    cudaFree(dw);
+    cudaFree(dx);
+  }
+}
+
 DGPP_TEST(bf12_multi_launch_is_bitwise_the_bf16_multi_launch) {
   // The GDN's four input projections in one launch (k = hidden 2560: two
   // super-blocks and the pair tail): every output bitwise

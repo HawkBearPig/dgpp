@@ -37,17 +37,19 @@ inline bool moe_grouped_a8w4_supported(int k) { return k > 0 && k % 64 == 0; }
 // real tiles alone and max_rows is not read; a tile's n-tiles run together,
 // so its activation rows enter L2 once. The outputs are the same either way.
 inline constexpr int kMoeA8w4TileRows = 64;
+// tiled_weights selects the 16 by 64 resident layout produced by
+// launch_mxfp4_retile. Activation rows and the output stride do not change.
 void launch_moe_grouped_a8w4_bf16(const uint8_t* codes, size_t code_stride, const uint8_t* scales,
                                   size_t scale_stride, const int32_t* act_rows, const MoeSegment* segs, int n_segs,
                                   int max_rows, const MoeExpertView* views, int which, uint16_t* out,
                                   size_t out_stride, int n, int k, cudaStream_t stream,
                                   const MoeTile* tiles = nullptr, const int32_t* tile_count = nullptr,
-                                  int tile_cap = 0);
+                                  int tile_cap = 0, bool tiled_weights = false);
 void launch_moe_grouped_a8w4_f32(const uint8_t* codes, size_t code_stride, const uint8_t* scales,
                                  size_t scale_stride, const int32_t* act_rows, const MoeSegment* segs, int n_segs,
                                  int max_rows, const MoeExpertView* views, int which, float* out, size_t out_stride,
                                  int n, int k, cudaStream_t stream, const MoeTile* tiles = nullptr,
-                                 const int32_t* tile_count = nullptr, int tile_cap = 0);
+                                 const int32_t* tile_count = nullptr, int tile_cap = 0, bool tiled_weights = false);
 
 // The same product against FP8 weights, the release's fp8_gemm (its shared
 // expert): the views are E4M3 payloads [n, k] (16-byte aligned rows) with
@@ -81,5 +83,13 @@ inline constexpr int kDenseA8w8Group = 8;
 void launch_dense_a8w8_bf16(const uint8_t* codes, size_t code_stride, const uint8_t* scales, size_t scale_stride,
                             const uint8_t* w, const float* w_scales, uint16_t* out, size_t out_stride, int m, int n,
                             int k, cudaStream_t stream, int m_group = kDenseA8w8Group);
+
+// Tiled Flash TP4 experts. Combine the two 5120 -> 576 projections,
+// weighted SwiGLU and 32-element FP8 activation quantization. Each row
+// writes 576 codes and 18 scales with a padded scale stride of 20.
+void launch_flash_moe_swiglu(const uint8_t* codes, size_t code_stride, const uint8_t* scales, size_t scale_stride,
+                             const int32_t* rows, const MoeSegment* segs, const MoeExpertView* views,
+                             const MoeTile* tiles, const int32_t* tile_count, int tile_cap, uint8_t* act,
+                             uint8_t* act_scales, const float* weights, float limit, cudaStream_t stream);
 
 }  // namespace dgpp

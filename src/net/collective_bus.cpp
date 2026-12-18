@@ -426,10 +426,9 @@ struct CollectiveBus::Impl {
   // The write transport's aggregate of a generation's block records: every
   // block staged (post) / every block done (collect stamps and status).
   // `wait` takes what is outstanding.
-  void write_aggregate(BusAllReduceCtl* cell, uint32_t seq, uint32_t elems, bool* ready_all, bool* done_all,
+  void write_aggregate(BusAllReduceCtl* cell, uint32_t seq, uint32_t blocks, bool* ready_all, bool* done_all,
                        WriteWait* wait) {
     const BusWriteBlockRecord* recs = write_recs_of_cell(cell);
-    const uint32_t blocks = write_blocks(elems);
     for (uint32_t b = 0; b < blocks; ++b) {
       if (wait->ready_word == nullptr) {
         const uint32_t ready = acquire_u32(&recs[b].ready);
@@ -483,8 +482,12 @@ struct CollectiveBus::Impl {
   bool trailer_wait(uint32_t elems) const {
     return bus_write_trailer_wait(opt.write_trailer_wait, opt.world_size, static_cast<int>(lane_count()), elems);
   }
-  uint32_t write_blocks(uint32_t elems) const {
-    return flag_transport() || trailer_wait(elems) ? bus_flag_blocks(elems) : bus_write_blocks(bus_write_chunks(elems));
+  uint32_t write_blocks(uint32_t elems, const BusTokenPartition* partition) const {
+    // Partitioned nodes always launch the flag grid, even below the
+    // trailer threshold. Wait for exactly the blocks that were launched.
+    if (flag_transport() || (partition && partition->width) || trailer_wait(elems))
+      return bus_flag_blocks(elems);
+    return bus_write_blocks(bus_write_chunks(elems));
   }
   // Collective sequence number: the engine thread is the only writer; the
   // submitter reads it (relaxed) for staging-handout rotation. Atomic so
@@ -1913,7 +1916,10 @@ struct CollectiveBus::Impl {
     // A replicated part chains a flag after its payload. An owned part
     // carries the arrival generation in its last chunk trailer.
     const uint32_t run = (chunks + static_cast<uint32_t>(lanes) - 1) / static_cast<uint32_t>(lanes);
-    const uint32_t part_chunks = bus_flag_part_chunks(run);
+    // In the scatter each peer takes a different slice, in one write
+    // per rail. Both sides use the same chunk bounds for the trailer.
+    const bool striped = Partitioned && partition.stripe_owner;
+    const uint32_t part_chunks = striped ? run : bus_flag_part_chunks(run);
     const uint32_t parts = (run + part_chunks - 1) / part_chunks;
     // Peers from rank + 1 on, so the ranks' first parts go to different
     // receivers (1 to 2 % of a fold at 147 KiB and above).
@@ -1928,7 +1934,11 @@ struct CollectiveBus::Impl {
           if (part_begin >= run_end) continue;
           uint32_t part_end = std::min(run_end, part_begin + part_chunks);
           if (Partitioned && !compact) {
-            partition.clip(elems, opt.world_size, partition.gather ? opt.my_rank : peer_ranks[p], part_begin, part_end);
+            if (striped)
+              partition.owner_rail(elems, peer_ranks[p], l, part_begin, part_end);
+            else
+              partition.clip(elems, opt.world_size, partition.gather ? opt.my_rank : peer_ranks[p],
+                             part_begin, part_end);
             if (part_begin >= part_end) continue;
           }
           LaneState& lane = peers[p][static_cast<size_t>(l)];
@@ -1985,7 +1995,7 @@ struct CollectiveBus::Impl {
     WriteWait write_wait;
     if (write_transport()) {
       bool write_done = false;
-      write_aggregate(cell, seq, elems, &write_ready, &write_done, &write_wait);
+      write_aggregate(cell, seq, write_blocks(elems, partition), &write_ready, &write_done, &write_wait);
       if (write_done) done = seq;
     }
 
@@ -2092,7 +2102,7 @@ struct CollectiveBus::Impl {
       const uint8_t* src_row = stage_buf(0, static_cast<int>((gen - 1) % Impl::kStageRing));
       const uint32_t chunks = bus_write_chunks(elems);
       const int lanes = static_cast<int>(lane_count());
-      if (flag_transport()) {
+      if (flag_transport() || (partition && partition->width)) {
         const bool posted = partition && partition->width
             ? post_flag_parts<true>(seq, row, src_row, elems, chunks, lanes, *partition)
             : post_flag_parts<false>(seq, row, src_row, elems, chunks, lanes, {});
@@ -5282,12 +5292,32 @@ bool CollectiveBus::allreduce_record(cudaStream_t capture_stream,
                                      const void* device_src, void* device_dst,
                                      size_t bf16_elems, std::string* error,
                                      bool release_dependents, BusTokenPartition partition) {
-  if ((partition.gather || partition.width) &&
-      (!supports_token_partition() || !partition.width || partition.width % 8 || !bf16_elems ||
-       bf16_elems > UINT32_MAX || bf16_elems % partition.width)) {
-    *error = "token partition needs four ranks, two flag lanes and complete eight-BF16-aligned rows";
+  const bool compact = partition.gather && 4ull * partition.width == bf16_elems && supports_quarter_gather();
+  if (partition.stripe_owner || ((partition.gather || partition.width) &&
+      ((!compact && !supports_token_partition()) || !partition.width || partition.width % 8 || !bf16_elems ||
+       bf16_elems > UINT32_MAX || bf16_elems % partition.width))) {
+    *error = "token partition needs four ranks, a supported two-lane transport and complete eight-BF16-aligned rows";
     return false;
   }
+  if (options_.latency_transport == BusLatencyTransport::kWrite &&
+      bus_write_two_stage(options_.write_two_stage && options_.write_trailer_wait,
+                          options_.world_size, lane_count(), bf16_elems)) {
+    // Each owner folds its quarter in the original rank order. Gather
+    // only copies the resulting BF16 values. The following consumer
+    // can overlap the gather after every local input has been staged.
+    const auto quarter = static_cast<uint32_t>(bf16_elems / 4);
+    return record_reduction_node(capture_stream, device_src, device_dst, bf16_elems, error, false,
+                                 {quarter, false, true}) &&
+           record_reduction_node(capture_stream, device_dst, device_dst, bf16_elems, error,
+                                 release_dependents, {quarter, true});
+  }
+  return record_reduction_node(capture_stream, device_src, device_dst, bf16_elems, error,
+                               release_dependents, partition);
+}
+
+bool CollectiveBus::record_reduction_node(cudaStream_t capture_stream, const void* device_src,
+                                          void* device_dst, size_t bf16_elems, std::string* error,
+                                          bool release_dependents, BusTokenPartition partition) {
   if (impl_->world1) {
     Impl& w = *impl_;
     std::lock_guard<std::mutex> lock(w.w1_mu);
@@ -5348,7 +5378,7 @@ bool CollectiveBus::allreduce_record(cudaStream_t capture_stream,
       release_dependents && g_live_buses.load(std::memory_order_relaxed) == 1 ? 1 : 0;
 
   const cudaError_t launch =
-      impl.flag_transport()
+      (impl.flag_transport() || partition.width)
           ? launch_bus_allreduce_flag(
                 v, options_.my_rank, static_cast<const __nv_bfloat16*>(device_src),
                 static_cast<__nv_bfloat16*>(device_dst), static_cast<uint32_t>(bf16_elems),

@@ -57,6 +57,14 @@ void dsv41_engram_hash_ids_rows(const int64_t* tokens, int rows, const int32_t* 
                                 const int64_t* pos, const int32_t* req_spans, int num_requests,
                                 const int32_t* ctx, const Dsv41EngramHash& h, int32_t* ids,
                                 cudaStream_t stream);
+// Contiguous prompt rows preceded by max_ngram - 1 tokens of history.
+// tokens starts at that history. Only the following rows write ids.
+void dsv41_engram_hash_prefixed(const int64_t* tokens, int rows, const Dsv41EngramHash& h, int32_t* ids,
+                                cudaStream_t stream);
+// First table only. Hash the pending token at the start of each fixed
+// width draft block into contiguous ids[groups, (max_ngram - 1) * heads].
+void dsv41_engram_hash_pending(const int64_t* tokens, int groups, int block, const int32_t* req_ids,
+                              const int32_t* ctx, Dsv41EngramHash h, int32_t* ids, cudaStream_t stream);
 // ctx_rows[row * 4 + k] = the request's context AFTER that row (the
 // compressed ids of that token and the ones before it) — the per-row
 // snapshots a rollback copies back (row accepted-1); the span's last real
@@ -88,9 +96,10 @@ void dsv41_engram_gather_staged_bf16(const uint8_t* staged, int n, int rows_loca
 // x: bf16 [rows, hc, hidden] in place; kv: bf16 [rows, (hc + 1) * hidden]
 // = key (hc x hidden) | value (hidden), the wkv projection's (folded)
 // output; q_weight / k_weight: bf16 [hc, hidden]. One block per (token,
-// stream).
+// stream). For a positive plane_rows the projection is laid out as
+// [hc + 1, plane_rows, hidden]. kv may start at a row within the first plane.
 void dsv41_engram_gate_rows(uint16_t* x, const uint16_t* kv, const uint16_t* q_weight,
                             const uint16_t* k_weight, int rows, int hc, int hidden, float eps,
-                            cudaStream_t stream);
+                            cudaStream_t stream, int plane_rows = 0);
 
 }  // namespace dgpp

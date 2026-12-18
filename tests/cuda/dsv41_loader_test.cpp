@@ -434,6 +434,42 @@ DGPP_TEST(dsv41_loader_engram_tables_mmap_and_gather) {
   }
 }
 
+DGPP_TEST(dsv41_loader_engram_large_gather_across_disjoint_cached_ranges) {
+  // Deliberately straddle pages in both arrays. Logical rows [512,1024)
+  // are absent from this rank's local file.
+  constexpr int dim = 2048, stored = 1024, stride = 3, tokens = 1024;
+  constexpr size_t payload = 4093, scales = payload + stored * dim, rb = dim + dim / 32;
+  std::vector<uint8_t> bytes(scales + stored * (dim / 32));
+  for (size_t i = 0; i < bytes.size(); ++i) bytes[i] = uint8_t((i * 31 + i / 103) % 251);
+  const fs::path path = fs::current_path() / "dsv41_loader_engram_ranges.bin";
+  std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+  dgpp::Dsv41EngramTableMmap table(path.string(), payload, scales, 1536, dim, {{0, 512}, {1024, 1536}});
+  fs::remove(path);
+  const int32_t sel[] = {2, 0};
+  std::vector<int32_t> ids(tokens * stride, -1);
+  std::vector<uint8_t> staged(tokens * 2 * rb);
+  for (int t = 0; t < tokens; ++t) {
+    ids[t * stride + 2] = t % 512;
+    ids[t * stride] = 1535 - t % 512;
+  }
+  table.gather(ids.data(), stride, sel, 2, tokens, staged.data());
+  for (int i = 0; i < tokens * 2; ++i) {
+    const int row = i % 2 ? 1023 - (i / 2) % 512 : (i / 2) % 512;
+    const auto* dst = staged.data() + i * rb;
+    require(!std::memcmp(dst, bytes.data() + payload + row * dim, dim) &&
+                !std::memcmp(dst + dim, bytes.data() + scales + row * (dim / 32), dim / 32),
+            "batched prefetch preserves logical row mapping and order");
+  }
+  ids[0] = 512;
+  bool refused = false;
+  try {
+    table.gather(ids.data(), stride, sel, 2, tokens, staged.data());
+  } catch (const std::out_of_range&) {
+    refused = true;
+  }
+  require(refused, "a missing cached range is rejected before parallel reads");
+}
+
 DGPP_TEST(dsv41_loader_resident_mode_and_image_round_trip) {
   const Fixture fx = write_fixture();
   const fs::path cache = fs::current_path() / "dsv41_loader_image_cache";

@@ -3,29 +3,43 @@
 The [four-node template](../../deploy/cluster_deepseek-v4.1-flash-1214_mxfp4-fp8_w4.example.json)
 serves text and tool calls from
 [deepseek-ai/DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214).
-It uses the 1017 release's native MXFP4
-expert and FP8 projection kernels. Eight request slots share 1,048,576 KV
-tokens. The template keeps bounded prefill with native activations,
-512 index selections per query and a 14 GiB prefix cache on each rank.
+Eight request slots share 1,048,576 KV tokens. Each query selects up
+to 512 index entries. The template reserves 1 GiB per rank for prefix
+snapshots and uses bounded prefill with native activations.
+
+## Four-node prefill
+
+The template starts with a 1,024-token prefill budget and lets an
+idle server process up to 33,792 tokens in one pass. This leaves
+room for formatting and tokenization around a 32K prompt. An active
+decode batch uses the smaller busy budget. The HTTP server wakes
+when streamed output is ready (`http.stream_flush` set to `wake`).
+
+With `engine.prefill_replicate_attention` enabled, each rank holds all
+encoder head shards for prefill and computes the attention outputs
+for its own query rows. Decode continues to partition the heads
+across ranks. The extra weights and the larger prefill workspace
+leave less memory for prefix snapshots. The KV pool is unchanged.
+
+The template sets `engine.bulk_pace_gbps` to 30 per queue pair on
+the two-rail deployment. Omit this setting to derive the rate from
+the port speed and cluster topology.
 
 ## DSpark verification
 
-The checkpoint drafts five tokens per step. The template enables
-`engine.mtp_schedule_per_request` with `engine.mtp_schedule_min_depth` set
-to 0. Within a decode batch, one request can verify all five drafts
-while another verifies just its pending token. The scheduler uses the
-checkpoint's confidence predictions and the 1017 timing estimates to
-decide which draft rows to verify. Steps that also prefill prompts use
-one depth for the batch.
+The template enables `engine.mtp_schedule_per_request` and allows
+zero to seven draft tokens per step. One request can verify all
+seven drafts while another verifies just its pending token. The
+greedy scheduler uses the confidence prediction and the gap between
+the two highest draft scores. A single request can also shorten
+the next draft block. Steps that also prefill prompts use one
+depth for the batch.
 
-Use v0.4.6 or later on every rank for the eight-slot template. Older
-servers run out of collective graph IDs at eight slots with all six
-depth choices. Existing six-slot deployments can upgrade in place.
-To adopt the new capacity, set `engine.max_concurrency` to 8 after
-upgrading all four ranks. The resident images and Engram files are
-unchanged. On earlier releases use the template supplied with the
-server. The v0.4.3 template checks up to four drafts at one depth per
-batch.
+Use the server and template from the same release on all four ranks.
+The v0.4.6 template used five draft tokens and a 14 GiB prefix cache.
+Existing deployments can retain those settings. The resident images
+and Engram files are unchanged. See the [four-node measurements](#four-node-performance)
+for the workload and timing comparisons.
 
 ## Prepare the checkpoint
 
@@ -43,6 +57,12 @@ The first start copies about 47.2 GiB of rows and scales to each node.
 Later starts verify and reuse those files. Without this setting each
 rank maps both tables directly from the checkpoint, so a page fault on
 NFS can put network I/O on the request path.
+
+The template sets `engine.ngram_cache_keep_mib` to 4,096. After staging
+or verifying the first local table, each rank leaves its last 4 GiB
+available in the OS page cache for early lookups. The OS can reclaim
+those pages. Set the value to zero to request eviction at startup. Changing
+the budget reuses the same Engram files and resident images.
 
 Before the first start, generate `dgpp_engram_tables.json` beside the
 1214 weights. Both Engram tables are in the checkpoint. This small file
@@ -99,6 +119,63 @@ also keep their token IDs. For a standalone `--checkpoint-dir` copy, keep
 the file to detect `tokenize_prompt` and runs the encoder in C++.
 
 ## Four-node performance
+
+All 20 decode medians improved on December 17 compared with December 16.
+Both campaigns ran the [same workload][timing] on four GB10 nodes with
+eight slots. The December 17 build used revision `21bfd49b998c` and
+server SHA-256
+`cc85f2509d54765ecd12c58ef49f325f3f4467a8f2ed4bef1b1cc4043625d331`.
+All ten launches used that binary on every rank, with zero process
+swap and matching operation streams.
+
+### December 17 decode throughput
+
+Each cell shows December 16 → December 17 in aggregate engine decode
+tokens/s. Each median covers three repetitions with a 256-token cap.
+The 225 requests matched by prompt hash and input length.
+
+| Prompt | 1 client | 2 clients | 4 clients | 8 clients |
+|---|---:|---:|---:|---:|
+| Prose | 68.1 → 73.7 | 93.3 → 107.1 | 127.9 → 143.7 | 160.9 → 193.4 |
+| Code | 104.2 → 116.4 | 133.8 → 157.7 | 170.7 → 191.7 | 203.5 → 289.7 |
+| JSON | 119.2 → 143.9 | 167.5 → 210.2 | 179.5 → 237.5 | 219.2 → 330.5 |
+| Math | 94.9 → 124.7 | 152.2 → 185.6 | 165.5 → 212.1 | 201.8 → 285.2 |
+| Chat | 66.1 → 76.5 | 99.1 → 111.6 | 135.8 → 152.6 | 170.4 → 215.1 |
+| Geometric mean | 88.08 → 103.32 | 125.81 → 149.04 | 154.52 → 184.16 | 189.89 → 257.69 |
+| Change | +17.29% | +18.47% | +19.18% | +35.70% |
+
+On one client the adaptive scheduler reached 76.5 tokens/s on chat.
+The fastest fixed depth for chat was two at 70.3 tokens/s. JSON favored
+six drafts at 147.1 tokens/s, compared with 143.9 for the scheduler.
+
+### December 17 cold prefill
+
+The same 12 uncached prompts ran on each build. The table gives median
+engine prefill seconds over three prompts per length. The separate
+long-context test took 78.5 seconds for the first 512K request.
+
+| Build | 512 | 2K | 8K | 32K |
+|---|---:|---:|---:|---:|
+| December 16 | 0.348 | 0.879 | 2.498 | 10.731 |
+| December 17 | 0.299 | 0.512 | 1.056 | 3.444 |
+
+### December 17 correctness
+
+Each build reproduced its answers across all three repetitions at each
+concurrency. Only 24 of 225 answers matched across the two builds in
+text, token count and finish reason. Changes to floating-point reductions
+can change the selected token. The source tree records individual kernel
+comparisons against FP64 in `docs/experiments/flash-1214-decode.md`. On the new build, plain and
+scheduled decoding agreed on all five single-client transcripts. The
+isolation check and all nine API checks passed.
+
+HumanEval rose from 157 to 160 of 164. GSM8K rose from 293 to 294 of
+300, with two new passes and one previously correct answer missed.
+Schema extraction stayed at 100 of 100. Five responses hit the token
+cap. Three completed at the longer retry limit and two passed. The
+scores above exclude retries.
+
+## December 16 comparison with December 15
 
 On 2026-12-16, we reran the [serving workload][timing]
 on four GB10 nodes. The six-slot build from December 15

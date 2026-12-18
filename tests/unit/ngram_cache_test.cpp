@@ -1,4 +1,5 @@
 #include "loaders/ngram_cache.hpp"
+#include "loaders/ngram_gather.hpp"
 
 #include <filesystem>
 #include <fstream>
@@ -36,6 +37,25 @@ struct Table {
   std::string stage() const { return dgpp::cache_ngram_table(dir, extents); }
 };
 }  // namespace
+
+DGPP_TEST(ngram_cache_page_budget_preserves_identity_and_checks_retained_bytes) {
+  Table t;
+  const auto path = t.stage();
+  const auto original = t.root.path() / "original";
+  fs::create_hard_link(path, original);
+  for (auto keep : {1u, 10u, 4096u, 0u}) {
+    const auto reused = dgpp::cache_ngram_table(t.dir, t.extents, keep);
+    require(reused == path && fs::equivalent(reused, original), "page budget replaced a verified copy");
+  }
+  {
+    std::fstream file(path, std::ios::in | std::ios::out | std::ios::binary);
+    file.seekp(9);
+    file.put('x');
+  }
+  const auto repaired = dgpp::cache_ngram_table(t.dir, t.extents, 4096);
+  require(read_bytes(repaired, 10) == "23456bcd89", "corruption in the retained region went undetected");
+  require(fs::equivalent(repaired, t.stage()), "repaired image unavailable with the default budget");
+}
 
 DGPP_TEST(ngram_cache_packs_ranges_and_reuses_a_complete_file) {
   Table t;
@@ -97,4 +117,18 @@ DGPP_TEST(ngram_cache_refuses_incomplete_sources_and_bad_destinations) {
     refused = true;
   }
   require(refused, "unavailable local cache silently fell back to checkpoint");
+}
+
+DGPP_TEST(ngram_advice_covers_only_pages_touched_by_the_row) {
+  const size_t page = dgpp::ngram::page_bytes();
+  std::vector<uint8_t> bytes(5 * page);
+  const auto base = reinterpret_cast<uintptr_t>(bytes.data());
+  const auto aligned = (base + page - 1) / page * page;
+  for (size_t offset : {size_t{0}, page / 2, page - 10, page - 1}) {
+    for (size_t width : {size_t{10}, size_t{160}, page, 2 * page + 1}) {
+      const auto row = dgpp::ngram::page_range(bytes.data() + (aligned - base) + offset, width);
+      require(reinterpret_cast<uintptr_t>(row.iov_base) == aligned, "incorrect page start");
+      require(row.iov_len == offset + width, "prefetch beyond the requested row");
+    }
+  }
 }

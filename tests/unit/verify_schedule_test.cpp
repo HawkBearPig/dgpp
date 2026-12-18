@@ -25,6 +25,31 @@ void require(bool c, const char* w) {
 float logit(double p) { return static_cast<float>(std::log(p / (1.0 - p))); }
 }  // namespace
 
+DGPP_TEST(verify_schedule_single_chain_uses_prefix_survival_and_available_rows) {
+  const float hot[7]{8, 8, 8, 8, 8, 8, 8};
+  const float wide[7]{3, 3, 3, 3, 3, 3, 3};
+  const float tied[7]{};
+  const float mixed[7]{8, 8, -12, 8, 8, 8, 8};
+  require(dgpp::dspark_greedy_depth(hot, wide, 7) == 7, "strong chain");
+  require(dgpp::dspark_greedy_depth(hot, wide, 2) == 2, "stay within the available chain");
+  require(dgpp::dspark_greedy_depth(hot, wide, 0) == 0, "no proposals");
+  require(dgpp::dspark_greedy_depth(mixed, wide, 7) == 2, "late confidence depends on prefix survival");
+  require(dgpp::dspark_greedy_depth(tied, tied, 7) < dgpp::dspark_greedy_depth(tied, wide, 7),
+          "a larger gap should increase the useful depth");
+}
+
+DGPP_TEST(verify_schedule_uses_each_greedy_slots_own_margin) {
+  const float tied[] = {0.f, 0.f}, wide[] = {3.75f, 3.75f};
+  const float* confs[] = {tied, tied, tied};
+  const float* gaps[] = {tied, wide, nullptr};
+  const int avail[] = {2, 2, 2}, totals[] = {0, 1, 2, 3, 4, 5, 6};
+  int depths[3]{};
+  const int rows = dgpp::scheduled_verify_rows_batch(confs, 3, 2, avail, 1.f, .4f, nullptr,
+                                                      totals, 7, depths, nullptr, gaps);
+  require(rows == 3 && depths[0] == 0 && depths[1] == 2 && depths[2] == 1,
+          "the uncalibrated slot must retain its own raw confidence");
+}
+
 DGPP_TEST(verify_schedule_hot_stream_verifies_whole_block) {
   // Every position ~99% likely, lambda at the plain-decode reservation rate
   // (profiled curve: base ~20 ms, ~9 ms/row): the whole block clears.
@@ -402,6 +427,93 @@ DGPP_TEST(verify_schedule_rows_by_request_follow_each_request) {
           "the confident request holds its block and the spare row goes to the lower request on a tie");
   require(dgpp::scheduled_verify_depth_batch(conf, 3, 7, 9.0f, 0.045f) == 1,
           "the one-depth rule verifies one draft of each (mean 0.457) and no more");
+}
+
+DGPP_TEST(verify_schedule_progress_tracks_physical_slots_and_limits) {
+  dgpp::VerifyProgress progress[] = {{10}, {}, {10}};
+  int requests[] = {2, 0};
+  int available[] = {7, 7};
+  auto weights = [&] { return dgpp::verify_row_priorities(progress, requests, available); };
+  require(weights() == std::vector<double>({1., 1.}), "equal budgets start with equal priority");
+  progress[0].record(4);
+  progress[2].record(1);
+  auto values = weights();
+  require(values[0] > values[1] && available[0] == 7 && available[1] == 5,
+          "slow request gets priority and the fast request retains a final pick");
+  progress[0] = {1000000};
+  progress[2] = {1};
+  values = weights();
+  require(values[1] <= 10 * values[0] && std::abs(values[0] + values[1] - 2.) < 1e-10 && available[0] == 0,
+          "different limits bound the priority ratio and keep the mean at one");
+  available[0] = 7;
+  progress[0] = {};
+  require(weights().empty() && available[0] == 7, "unknown budget leaves the entire batch alone");
+}
+
+DGPP_TEST(verify_schedule_weighted_rows_match_exhaustive_prefix_search) {
+  // The graph grid can leave holes between attainable totals. Compare
+  // with every legal split of each total, including very short budgets.
+  uint64_t rng = 0x31bbd46a1120ULL;
+  const auto draw = [&](int n) { return static_cast<int>(next_random(&rng) % n); };
+  for (int iter = 0; iter < 2048; ++iter) {
+    constexpr int slots = 3;
+    const int block = 2 + draw(6);
+    auto totals = dgpp::verify_rows_totals(slots, block, slots + draw(slots * block + 1));
+    const float cost = static_cast<float>(draw(100)) / 100.f;
+    dgpp::VerifyProgress progress[5]{};
+    const int requests[slots] = {4, 0, 2};
+    int available[slots], depths[slots];
+    float scores[slots][7];
+    const float* conf[slots];
+    for (int s = 0; s < slots; ++s) {
+      auto& p = progress[requests[s]];
+      p.record(1 + draw(block));
+      p.remaining = 1 + draw(2 * block);
+      available[s] = draw(block + 1);
+      for (int i = 0; i < block; ++i) scores[s][i] = logit(0.01 * (1 + draw(99)));
+      conf[s] = scores[s];
+    }
+    auto weights = dgpp::verify_row_priorities(progress, requests, available);
+    const int rows = dgpp::scheduled_verify_rows_batch(conf, slots, block, available, 1.f, cost, nullptr,
+                                                       totals.data(), static_cast<int>(totals.size()), depths,
+                                                       weights.data());
+    const auto legal = [&](int n) { return std::binary_search(totals.begin(), totals.end(), n); };
+    require(legal(rows) && rows == depths[0] + depths[1] + depths[2], "missing graph for chosen depths");
+    double gain[slots][8]{};
+    double actual = 0.;
+    for (int s = 0; s < slots; ++s) {
+      require(depths[s] >= 0 && depths[s] <= available[s] && depths[s] < progress[requests[s]].remaining,
+              "too many drafts requested");
+      double survival = 1.;
+      for (int i = 0; i < available[s]; ++i) {
+        survival /= 1. + std::exp(-static_cast<double>(scores[s][i]));
+        gain[s][i + 1] = gain[s][i] + weights[s] * survival - cost;
+      }
+      actual += gain[s][depths[s]];
+    }
+    for (int a = 0; a <= available[0]; ++a)
+      for (int b = 0; b <= available[1]; ++b)
+        for (int c = 0; c <= available[2]; ++c)
+          if (legal(a + b + c))
+            require(actual + 1.e-10 >= gain[0][a] + gain[1][b] + gain[2][c], "better legal prefix split");
+  }
+}
+
+DGPP_TEST(verify_schedule_priority_applies_once_to_the_whole_prefix) {
+  const std::vector<float> logits(3, logit(0.5));
+  const float* conf[] = {logits.data(), logits.data()};
+  const int totals[] = {0, 1, 2, 3, 4, 5, 6};
+  const double priority[] = {0.5, 1.5};
+  int avail[] = {3, 3}, depths[2]{};
+  auto choose = [&] {
+    return dgpp::scheduled_verify_rows_batch(conf, 2, 3, avail, 1.f, 0.3f, nullptr, totals, 7, depths, priority);
+  };
+  require(choose() == 2 && depths[0] == 0 && depths[1] == 2,
+          "weighted survival should be 0.75, 0.375, 0.1875 for the second request");
+  avail[1] = 1;
+  require(choose() == 1 && depths[0] == 0 && depths[1] == 1, "a higher priority still respects the row limit");
+  avail[1] = 0;
+  require(choose() == 0, "a request finishing on its pending token needs no more drafts");
 }
 
 DGPP_TEST(verify_schedule_rows_by_request_respect_totals_and_drafts) {

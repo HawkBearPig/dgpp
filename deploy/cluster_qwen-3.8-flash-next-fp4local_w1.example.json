@@ -34,6 +34,7 @@
     "dense_weights": "fp8",
     "fp8_head": "mma",
     "prefill_attention": "fp8",
+    "prefill_idle_floor_tokens": 4096,
     "prefill_dense": "auto"
   },
   "nvme_cache": {

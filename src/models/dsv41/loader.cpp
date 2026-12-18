@@ -11,11 +11,11 @@
 #include <cstring>
 #include <filesystem>
 #include <stdexcept>
-#include <thread>
 
 #include "common/cuda_check.hpp"
 #include "common/log.hpp"
 #include "loaders/ngram_cache.hpp"
+#include "loaders/ngram_gather.hpp"
 #include "models/dsv41/engram_tables.hpp"
 
 namespace dgpp {
@@ -960,6 +960,19 @@ const uint8_t* Dsv41EngramTableMmap::scale_row(int64_t row) const {
   return base_ + scale_begin_ + local_row(row) * (head_dim_ / 32);
 }
 
+void Dsv41EngramTableMmap::prefetch(const int32_t* ids, int64_t ids_stride, const int32_t* sel,
+                                    int rows_local, int n) const {
+  ngram::prefetch(static_cast<int64_t>(n) * rows_local, false, [&](auto add) {
+    for (int t = 0; t < n; ++t) {
+      for (int j = 0; j < rows_local; ++j) {
+        const size_t row = local_row(ids[t * ids_stride + sel[j]]);
+        add(base_ + payload_begin_ + row * head_dim_, head_dim_);
+        add(base_ + scale_begin_ + row * (head_dim_ / 32), head_dim_ / 32);
+      }
+    }
+  });
+}
+
 void Dsv41EngramTableMmap::gather(const int32_t* ids, int64_t ids_stride, const int32_t* sel,
                                   int rows_local, int n, uint8_t* dst) const {
   if (n <= 0 || rows_local <= 0) return;
@@ -978,27 +991,8 @@ void Dsv41EngramTableMmap::gather(const int32_t* ids, int64_t ids_stride, const 
   // Every row's pages asked for up front (the faults in flight together),
   // then the copies: a decode step's few dozen rows in one thread, a
   // prefill chunk's thousands across a few.
-  for (int64_t pair = 0; pair < total; ++pair) {
-    const int64_t t = pair / rows_local, j = pair - t * rows_local;
-    const int32_t id = ids[t * ids_stride + sel[j]];
-    for (const uint8_t* p : {payload_row(id), scale_row(id)}) {
-      const uintptr_t page = reinterpret_cast<uintptr_t>(p) & ~uintptr_t{4095};
-      madvise(reinterpret_cast<void*>(page), 4096 + static_cast<size_t>(head_dim_), MADV_WILLNEED);
-    }
-  }
-  constexpr int64_t kPerThread = 256;
-  if (total <= kPerThread) {
-    copy_range(0, total);
-    return;
-  }
-  const int threads = static_cast<int>(std::min<int64_t>(16, (total + kPerThread - 1) / kPerThread));
-  const int64_t span = (total + threads - 1) / threads;
-  std::vector<std::thread> pool;
-  for (int w = 0; w < threads; ++w) {
-    const int64_t lo = w * span, hi = std::min(total, lo + span);
-    if (lo < hi) pool.emplace_back(copy_range, lo, hi);
-  }
-  for (auto& th : pool) th.join();
+  prefetch(ids, ids_stride, sel, rows_local, n);
+  ngram::copy_rows(total, copy_range);
 }
 
 // ---------------------------------------------------------------------------
@@ -1073,7 +1067,7 @@ const Dsv41EngramTables& Dsv41LayerStream::load_engram_tables(const Dsv41EngramS
         for (auto [begin, end] : intervals)
           extents.push_back({path, tensor->data_begin + begin * width, (end - begin) * width});
       }
-      path = cache_ngram_table(dir, extents);
+      path = cache_ngram_table(dir, extents, i == 0 ? ngram_cache_keep_bytes() : 0);
       codes = 0;
       scales = local_rows * engram_.head_dim;
     }

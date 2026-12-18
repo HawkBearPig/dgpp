@@ -480,22 +480,23 @@ DGPP_TEST(qwen_loader_mmap_ngram_table_reads_the_shards_rows) {
         require(std::memcmp(t.mmap->row(r), table.data() + static_cast<size_t>(r) * hd, hd) == 0, "row " + std::to_string(r));
       // A gather of the rank's heads: ids [n, heads] → dst [n, heads_local, hd].
       const int hb = s.geometry().hash_head_begin, hn = s.geometry().hash_heads;
-      const int n = 5;
-      std::vector<int32_t> ids(static_cast<size_t>(n) * ng.heads);
-      uint64_t x = 0x9E3779B97F4A7C15ull ^ static_cast<uint64_t>(rank * 7 + world);
-      for (int tkn = 0; tkn < n; ++tkn)
-        for (int h = 0; h < ng.heads; ++h) {
-          x ^= x << 13; x ^= x >> 7; x ^= x << 17;
-          ids[static_cast<size_t>(tkn) * ng.heads + h] = static_cast<int32_t>(ng.head_offset[h] + static_cast<int64_t>(x % static_cast<uint64_t>(ng.head_vocab[h])));
-        }
-      std::vector<uint8_t> dst(static_cast<size_t>(n) * hn * hd);
-      t.mmap->gather(ids.data(), n, ng.heads, hb, hn, dst.data());
-      for (int tkn = 0; tkn < n; ++tkn)
-        for (int hl = 0; hl < hn; ++hl) {
-          const int32_t id = ids[static_cast<size_t>(tkn) * ng.heads + hb + hl];
-          require(std::memcmp(dst.data() + (static_cast<size_t>(tkn) * hn + hl) * hd, table.data() + static_cast<size_t>(id) * hd, hd) == 0,
-                  "gathered row");
-        }
+      for (int n : {5, 513}) {
+        std::vector<int32_t> ids(static_cast<size_t>(n) * ng.heads);
+        uint64_t x = 0x9E3779B97F4A7C15ull ^ static_cast<uint64_t>(rank * 7 + world);
+        for (int tkn = 0; tkn < n; ++tkn)
+          for (int h = 0; h < ng.heads; ++h) {
+            x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+            ids[static_cast<size_t>(tkn) * ng.heads + h] = static_cast<int32_t>(ng.head_offset[h] + static_cast<int64_t>(x % static_cast<uint64_t>(ng.head_vocab[h])));
+          }
+        std::vector<uint8_t> dst(static_cast<size_t>(n) * hn * hd);
+        t.mmap->gather(ids.data(), n, ng.heads, hb, hn, dst.data());
+        for (int tkn = 0; tkn < n; ++tkn)
+          for (int hl = 0; hl < hn; ++hl) {
+            const int32_t id = ids[static_cast<size_t>(tkn) * ng.heads + hb + hl];
+            require(std::memcmp(dst.data() + (static_cast<size_t>(tkn) * hn + hl) * hd, table.data() + static_cast<size_t>(id) * hd, hd) == 0,
+                    "gathered row");
+          }
+      }
     }
   }
 }
@@ -1140,27 +1141,38 @@ DGPP_TEST(qwen_loader_qad_ngram_table_resident_and_mmap) {
           require(std::memcmp(t.mmap->scale_row(r), scales.data() + static_cast<size_t>(r) * sb, sb) == 0, "scale row " + std::to_string(r));
         }
         // A gather of this rank's heads with the scale staging alongside.
-        const int n = 5, hb = s.geometry().hash_head_begin, hn = s.geometry().hash_heads;
-        std::vector<int32_t> ids(static_cast<size_t>(n) * ng.heads);
-        for (int tkn = 0; tkn < n; ++tkn)
-          for (int h = 0; h < ng.heads; ++h)
-            ids[static_cast<size_t>(tkn) * ng.heads + h] = static_cast<int32_t>(ng.head_offset[h] + (tkn * 7 + h) % ng.head_vocab[h]);
-        std::vector<uint8_t> dst(static_cast<size_t>(n) * hn * cb), dst_s(static_cast<size_t>(n) * hn * sb);
-        t.mmap->gather(ids.data(), n, ng.heads, hb, hn, dst.data(), dst_s.data());
-        for (int tkn = 0; tkn < n; ++tkn)
-          for (int hl = 0; hl < hn; ++hl) {
-            const size_t row = static_cast<size_t>(ids[static_cast<size_t>(tkn) * ng.heads + hb + hl]);
-            const size_t pair = static_cast<size_t>(tkn) * hn + hl;
-            require(std::memcmp(dst.data() + pair * cb, codes.data() + row * cb, cb) == 0, "gathered codes");
-            require(std::memcmp(dst_s.data() + pair * sb, scales.data() + row * sb, sb) == 0, "gathered scales");
+        const int hb = s.geometry().hash_head_begin, hn = s.geometry().hash_heads;
+        for (int n : {5, 513}) {
+          std::vector<int32_t> ids(static_cast<size_t>(n) * ng.heads);
+          for (int tkn = 0; tkn < n; ++tkn)
+            for (int h = 0; h < ng.heads; ++h)
+              ids[static_cast<size_t>(tkn) * ng.heads + h] = static_cast<int32_t>(ng.head_offset[h] + (tkn * 7 + h) % ng.head_vocab[h]);
+          std::vector<uint8_t> dst(static_cast<size_t>(n) * hn * cb), dst_s(static_cast<size_t>(n) * hn * sb);
+          t.mmap->gather(ids.data(), n, ng.heads, hb, hn, dst.data(), dst_s.data());
+          for (int tkn = 0; tkn < n; ++tkn)
+            for (int hl = 0; hl < hn; ++hl) {
+              const size_t row = static_cast<size_t>(ids[static_cast<size_t>(tkn) * ng.heads + hb + hl]);
+              const size_t pair = static_cast<size_t>(tkn) * hn + hl;
+              require(std::memcmp(dst.data() + pair * cb, codes.data() + row * cb, cb) == 0, "gathered codes");
+              require(std::memcmp(dst_s.data() + pair * sb, scales.data() + row * sb, sb) == 0, "gathered scales");
+            }
+          bool refused = false;
+          try {
+            t.mmap->gather(ids.data(), n, ng.heads, hb, hn, dst.data());
+          } catch (const std::invalid_argument&) {
+            refused = true;
           }
-        bool refused = false;
-        try {
-          t.mmap->gather(ids.data(), n, ng.heads, hb, hn, dst.data());
-        } catch (const std::invalid_argument&) {
-          refused = true;
+          require(refused, "a gather without the scale staging is refused");
+          // Even the last ID must be checked before any worker starts copying.
+          ids[static_cast<size_t>(n - 1) * ng.heads + hb + hn - 1] = -1;
+          refused = false;
+          try {
+            t.mmap->gather(ids.data(), n, ng.heads, hb, hn, dst.data(), dst_s.data());
+          } catch (const std::out_of_range&) {
+            refused = true;
+          }
+          require(refused, "invalid mapped ID rejected on the calling thread");
         }
-        require(refused, "a gather without the scale staging is refused");
       }
     }
   }

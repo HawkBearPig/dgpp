@@ -3,12 +3,15 @@
 
 #include <cstdint>
 #include <stdexcept>
+#include <type_traits>
 
 #include "common/cuda_check.hpp"
 #include "common/dtypes.hpp"
 
 namespace dgpp {
 namespace {
+
+bool aligned16(const void* p) { return (reinterpret_cast<uintptr_t>(p) & 15u) == 0; }
 
 constexpr int kThreads = 256;
 // n = 4 pinned by GlmMhcConfig::validate; static smem sized for exactly that.
@@ -468,12 +471,11 @@ __global__ void mhc_dots_kernel(const uint16_t* __restrict__ streams,
 // coefficient grid. This matters when the same prompt changes batches.
 constexpr int kV41Hidden = 5120;
 
-template <int R, int C>
+template <int R, int C, int H = kV41Hidden>
 __global__ __launch_bounds__(kThreads) void mhc_decode_grouped_kernel(
     const uint16_t* __restrict__ streams, const uint16_t* __restrict__ fn,
     float* __restrict__ logits, int tokens, float norm_eps, MhcFinishArgs fin) {
   dgpp_pdl_wait();
-  constexpr int H = kV41Hidden;
   constexpr int K = kN * H;
   constexpr int V = K / 8 / kThreads;
   static_assert(kCoeffs % C == 0 && K == V * kThreads * 8);
@@ -558,7 +560,7 @@ __global__ __launch_bounds__(kThreads) void mhc_decode_grouped_kernel(
   for (int t = 0; t < R && token0 + t < tokens; ++t) {
     if (last[t]) {
       __threadfence();
-      mhc_finish_block<32>(token0 + t, streams, logits, fin, H, fin.defer_comb != 0);
+      mhc_finish_block<H == 4096 ? 16 : 32>(token0 + t, streams, logits, fin, H, fin.defer_comb != 0);
       __syncthreads();  // the next token reuses the finish scratch
     }
   }
@@ -701,35 +703,80 @@ __global__ void mhc_finish_kernel(const uint16_t* __restrict__ streams,
   mhc_finish_block<kPerThread>(token, streams, logits_in, fin, hidden);
 }
 
-// The one-rounding stream update (2026-09-13, the single-pass form's
-// hc_post): streams_out[i] = bf16(post[i] * h + sum_j comb[j, i] *
-// streams_in[j]) with post / comb in fp32 — the reference's fp32 sum then
-// one cast. One thread per (token, d), every output stream.
-__global__ void mhc_stream_update_f32_kernel(const float* __restrict__ post,
-                                             const float* __restrict__ comb,
-                                             const uint16_t* __restrict__ sublayer,
-                                             const uint16_t* __restrict__ streams_in,
-                                             uint16_t* __restrict__ streams_out,
-                                             int tokens, int hidden) {
+// Each thread updates all four streams over consecutive columns. Keep
+// the coefficient precision and rounding points of each model. GLM
+// rounds both terms before the addition. The FP32 path rounds only
+// once, after the final multiply-add.
+__device__ __forceinline__ float mhc_value(float x) { return x; }
+__device__ __forceinline__ float mhc_value(uint16_t x) { return bf16_bits_to_float(x); }
+
+template <int Width, typename Coeff>
+__global__ void mhc_stream_update_kernel(const Coeff* __restrict__ post, const Coeff* __restrict__ comb,
+                                  const uint16_t* __restrict__ sublayer, const uint16_t* __restrict__ streams_in,
+                                  uint16_t* __restrict__ streams_out, int tokens, int stride) {
   dgpp_pdl_wait();
+  struct alignas(2 * Width) Vec { uint16_t x[Width]; };
   const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  const size_t total = static_cast<size_t>(tokens) * hidden;
-  if (idx >= total) return;
-  const int d = static_cast<int>(idx % hidden);
-  const size_t t = idx / hidden;
-  const float h = bf16_bits_to_float(sublayer[t * hidden + d]);
-  const uint16_t* res = streams_in + t * kN * hidden;
-  float rv[kN];
+  if (idx >= static_cast<size_t>(tokens) * stride) return;
+  const int d0 = static_cast<int>(idx % stride);
+  const size_t t = idx / stride;
+  const size_t offset = t * kN * stride + d0;
+  const Vec h = reinterpret_cast<const Vec*>(sublayer)[idx];
+  Vec residual[kN];
 #pragma unroll
-  for (int j = 0; j < kN; ++j) rv[j] = bf16_bits_to_float(res[j * hidden + d]);
+  for (int j = 0; j < kN; ++j) residual[j] = reinterpret_cast<const Vec*>(streams_in)[offset + j * stride];
 #pragma unroll
   for (int i = 0; i < kN; ++i) {
-    float mix = 0.f;
+    const float p = mhc_value(post[t * kN + i]);
+    float mix[Width]{};
 #pragma unroll
-    for (int j = 0; j < kN; ++j) mix = __fmaf_rn(comb[t * kN * kN + j * kN + i], rv[j], mix);
-    const float v = __fmaf_rn(post[t * kN + i], h, mix);
-    streams_out[t * kN * hidden + static_cast<size_t>(i) * hidden + d] = float_to_bf16_bits(v);
+    for (int j = 0; j < kN; ++j) {
+      const float c = mhc_value(comb[(t * kN + j) * kN + i]);
+#pragma unroll
+      for (int d = 0; d < Width; ++d)
+        mix[d] = __fmaf_rn(c, bf16_bits_to_float(residual[j].x[d]), mix[d]);
+    }
+    Vec result;
+#pragma unroll
+    for (int d = 0; d < Width; ++d) {
+      const float v = bf16_bits_to_float(h.x[d]);
+      if constexpr (std::is_same_v<Coeff, float>) {
+        result.x[d] = float_to_bf16_bits(__fmaf_rn(p, v, mix[d]));
+      } else {
+        const uint16_t lhs = float_to_bf16_bits(p * v);
+        const uint16_t rhs = float_to_bf16_bits(mix[d]);
+        result.x[d] = float_to_bf16_bits(bf16_bits_to_float(lhs) + bf16_bits_to_float(rhs));
+      }
+    }
+    reinterpret_cast<Vec*>(streams_out)[offset + i * stride] = result;
   }
+}
+
+template <typename Coeff>
+void launch_stream_update(const Coeff* post, const Coeff* comb, const uint16_t* sublayer,
+                          const uint16_t* streams_in, uint16_t* streams_out, const GlmMhcConfig& cfg,
+                          int tokens, cudaStream_t stream) {
+  GlmMhcConfig::validate_config(cfg);
+  if (tokens <= 0) return;
+  if (streams_in == streams_out)
+    throw std::invalid_argument("mhc_stream_update: in/out must not alias");
+  if (!post || !comb || !sublayer || !streams_in || !streams_out)
+    throw std::invalid_argument("mhc_stream_update: null pointer");
+  const auto launch = [&]<int Width>() {
+    constexpr int threads = kThreads / Width;
+    const int stride = cfg.hidden / Width;
+    const size_t total = static_cast<size_t>(tokens) * stride;
+    const int blocks = static_cast<int>((total + threads - 1) / threads);
+    mhc_stream_update_kernel<Width><<<blocks, threads, 0, stream>>>(
+        post, comb, sublayer, streams_in, streams_out, tokens, stride);
+    DGPP_CUDA_OK(cudaGetLastError());
+  };
+  // Pair columns in the cache-resident regime. Long walks saturate
+  // memory bandwidth and the scalar grid keeps more warps active.
+  if (tokens <= 128 && (cfg.hidden == 4096 || cfg.hidden == kV41Hidden) &&
+      aligned16(sublayer) && aligned16(streams_in) && aligned16(streams_out))
+    return launch.template operator()<2>();
+  launch.template operator()<1>();
 }
 
 // The weighted collapse with the sublayer's RMSNorm (the single-pass
@@ -813,41 +860,6 @@ __global__ void mhc_collapse_normed_kernel(const uint16_t* __restrict__ streams,
     }
     reinterpret_cast<uint4*>(normed + t * hidden)[v] =
         make_uint4(packed[0], packed[1], packed[2], packed[3]);
-  }
-}
-
-// One thread per (token, d) computing all kN output streams:
-// the per-element form read each residual value kN times. The per-element
-// arithmetic is unchanged (bitwise).
-__global__ void mhc_stream_update_kernel(const uint16_t* __restrict__ post,
-                                         const uint16_t* __restrict__ comb,
-                                         const uint16_t* __restrict__ sublayer,
-                                         const uint16_t* __restrict__ streams_in,
-                                         uint16_t* __restrict__ streams_out,
-                                         int tokens, int hidden) {
-  dgpp_pdl_wait();
-  const size_t idx =
-      static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  const size_t total = static_cast<size_t>(tokens) * hidden;
-  if (idx >= total) return;
-  const int d = static_cast<int>(idx % hidden);
-  const size_t t = idx / hidden;
-  const float h = bf16_bits_to_float(sublayer[t * hidden + d]);
-  const uint16_t* res = streams_in + t * kN * hidden;
-  float rv[kN];
-#pragma unroll
-  for (int j = 0; j < kN; ++j) rv[j] = bf16_bits_to_float(res[j * hidden + d]);
-#pragma unroll
-  for (int i = 0; i < kN; ++i) {
-    const float pi = bf16_bits_to_float(post[t * kN + i]);
-    const uint16_t t1 = float_to_bf16_bits(pi * h);
-    float mix = 0.f;
-#pragma unroll
-    for (int j = 0; j < kN; ++j)
-      mix = __fmaf_rn(bf16_bits_to_float(comb[t * kN * kN + j * kN + i]), rv[j], mix);
-    const uint16_t t2 = float_to_bf16_bits(mix);
-    streams_out[t * kN * hidden + static_cast<size_t>(i) * hidden + d] =
-        float_to_bf16_bits(bf16_bits_to_float(t1) + bf16_bits_to_float(t2));
   }
 }
 
@@ -1010,6 +1022,315 @@ __global__ __launch_bounds__(mhc_mma::kThreads, 2) void mhc_dots_mma_kernel(
   st(t0 + 8, c0 + 1, sum[3] * r_hi);
 }
 
+// At decode widths there are too few 16-row tiles to fill the device.
+// Divide the projection into contiguous 256-column slices. The four
+// warps in a CTA each multiply 16 rows by all 24 coefficients over 64
+// columns. Sum fresh k16 products in FP32, then combine the 80 slices
+// in FP64 and normalize once. All rows use the same reduction tree.
+constexpr int kMhcSplitWidth = 256;
+constexpr int kMhcSplits = kV41Hidden * kN / kMhcSplitWidth;
+constexpr int kMhcPartialStride = 32;  // 24 coefficients and the squared norm
+static_assert(kMhcSplits == 80 && kMhcSplits * kMhcPartialStride * sizeof(float) == kV41Hidden * sizeof(uint16_t));
+
+// UpdateRows == 0 projects existing streams. For up to one tile, update
+// the residual while the weights are in flight. The warp owns a slice
+// of just one output stream and both consumers see the same BF16 bits.
+template <int UpdateRows>
+__global__ __launch_bounds__(128) void mhc_decode_partials_kernel(
+    const uint16_t* __restrict__ streams, const uint16_t* __restrict__ fn, float* __restrict__ partial, int rows,
+    MhcDecodeUpdate update) {
+  dgpp_pdl_wait();
+  constexpr int K = kV41Hidden * kN, W = kMhcSplitWidth / 4;
+  constexpr int tile = 16, lines = tile + kCoeffs;
+  __shared__ __align__(16) uint16_t data[4][lines][W + 8];
+  __shared__ float sums[4][kCoeffs + 1][tile];
+  const int tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
+  const int first = blockIdx.y * tile, k0 = blockIdx.x * kMhcSplitWidth + warp * W;
+  constexpr int start = UpdateRows ? tile : 0;
+#pragma unroll
+  for (int i = 0; i < (lines - start) * W / 8 / 32; ++i) {
+    const int v = i * 32 + lane;
+    const int row = start + v / (W / 8), off = v % (W / 8) * 8;
+    const uint16_t* src = row < tile ? streams + min(first + row, rows - 1) * K : fn + (row - tile) * K;
+    const unsigned dst = __cvta_generic_to_shared(data[warp][row] + off);
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 16;" :: "r"(dst), "l"(src + k0 + off) : "memory");
+  }
+  mhc_mma::commit();
+  if constexpr (UpdateRows) {
+    static_assert(kV41Hidden % W == 0 && (UpdateRows == 8 || UpdateRows == tile));
+    const int stream = k0 / kV41Hidden, col = k0 % kV41Hidden;
+#pragma unroll
+    for (int i = 0; i < UpdateRows * W / 8 / 32; ++i) {
+      const int v = i * 32 + lane;
+      const int r = v / (W / 8), off = v % (W / 8) * 8;
+      uint4 out{};
+      if (r < rows) {
+        const uint4 h = *reinterpret_cast<const uint4*>(update.sublayer + r * kV41Hidden + col + off);
+        uint4 residual[kN];
+        float mix[kN];
+#pragma unroll
+        for (int j = 0; j < kN; ++j) {
+          residual[j] = *reinterpret_cast<const uint4*>(streams + r * K + j * kV41Hidden + col + off);
+          mix[j] = update.comb[(r * kN + j) * kN + stream];
+        }
+#pragma unroll
+        for (int g = 0; g < 8; ++g) {
+          float x = 0;
+#pragma unroll
+          for (int j = 0; j < kN; ++j)
+            x = __fmaf_rn(mix[j], bf16_bits_to_float(reinterpret_cast<const uint16_t*>(&residual[j])[g]), x);
+          const float y = bf16_bits_to_float(reinterpret_cast<const uint16_t*>(&h)[g]);
+          reinterpret_cast<uint16_t*>(&out)[g] = float_to_bf16_bits(__fmaf_rn(update.post[r * kN + stream], y, x));
+        }
+        *reinterpret_cast<uint4*>(update.streams_out + r * K + k0 + off) = out;
+      }
+      *reinterpret_cast<uint4*>(data[warp][r] + off) = out;
+    }
+  }
+  mhc_mma::wait<0>();
+  __syncwarp();
+  float ss[2][2]{}, dots[3][4]{};
+  const int q = lane / 4, t = lane % 4;
+#pragma unroll
+  for (int i = 0; i < W / 16; ++i) {
+    uint32_t a[4];
+    // The eight-row form repeats its upper half. Only live rows publish.
+    constexpr int input_rows = UpdateRows ? UpdateRows : tile;
+    mhc_mma::ldmatrix_x4(a, data[warp][lane % input_rows] + i * 16 + lane / 16 * 8);
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+      uint32_t b[2];
+      mhc_mma::ldmatrix_x2(b, data[warp][tile + 8 * j + lane % 8] + i * 16 + (lane / 8 % 2) * 8);
+      float c[4]{};
+      asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                   "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                   : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                   : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+#pragma unroll
+      for (int h = 0; h < 4; ++h) dots[j][h] += c[h];
+    }
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const float lo = __uint_as_float(a[j] << 16), hi = __uint_as_float(a[j] & 0xffff0000u);
+      ss[j % 2][j / 2] += __fmaf_rn(lo, lo, hi * hi);
+    }
+  }
+#pragma unroll
+  for (int h = 0; h < 2; ++h) {
+    float square = ss[h][0] + ss[h][1];
+    square += __shfl_xor_sync(0xffffffffu, square, 2);
+    square += __shfl_xor_sync(0xffffffffu, square, 1);
+    if (t == 0) sums[warp][kCoeffs][q + 8 * h] = square;
+  }
+#pragma unroll
+  for (int j = 0; j < 3; ++j)
+#pragma unroll
+    for (int h = 0; h < 4; ++h) sums[warp][j * 8 + t * 2 + h % 2][q + h / 2 * 8] = dots[j][h];
+  __syncthreads();
+#pragma unroll
+  for (int i = 0; i < tile / 4; ++i) {
+    const int r = warp + 4 * i;
+    if (lane <= kCoeffs && first + r < rows) {
+      const float lo = sums[0][lane][r] + sums[1][lane][r];
+      const float hi = sums[2][lane][r] + sums[3][lane][r];
+      partial[((first + r) * kMhcSplits + blockIdx.x) * kMhcPartialStride + lane] = lo + hi;
+    }
+  }
+}
+
+// One CTA finishes a row. Use the same single-pass collapse, norm and
+// deferred Sinkhorn as the grouped dot-product path.
+__global__ void mhc_decode_finish_kernel(const uint16_t* __restrict__ streams, const float* __restrict__ partial,
+                                         float* __restrict__ logits, MhcFinishArgs fin, float eps) {
+  dgpp_pdl_wait();
+  constexpr int warps = kThreads / 32;
+  static_assert(warps == 8 && kMhcSplits % warps == 0);
+  __shared__ double sums[warps][32];
+  const int lane = threadIdx.x % 32, warp = threadIdx.x / 32, r = blockIdx.x;
+  double acc = 0;
+  if (lane <= kCoeffs) {
+#pragma unroll
+    for (int i = 0; i < kMhcSplits; i += warps)
+      acc += partial[(r * kMhcSplits + i + warp) * kMhcPartialStride + lane];
+  }
+  sums[warp][lane] = acc;
+  __syncthreads();
+  if (warp == 0) {
+    const double lo = (sums[0][lane] + sums[1][lane]) + (sums[2][lane] + sums[3][lane]);
+    const double hi = (sums[4][lane] + sums[5][lane]) + (sums[6][lane] + sums[7][lane]);
+    const float total = static_cast<float>(lo + hi);
+    const float ss = __shfl_sync(0xffffffffu, total, kCoeffs);
+    if (lane < kCoeffs) logits[r * kCoeffs + lane] = total * rsqrtf(ss / float(kV41Hidden * kN) + eps);
+  }
+  __syncthreads();
+  mhc_finish_block<32>(r, streams, logits, fin, kV41Hidden, true);
+}
+
+// Flash native prefill. Updating the four residuals, projecting their
+// coefficients and collapsing the updated streams separately would read
+// each updated row two more times. A CTA instead owns 16 rows, with each
+// lane updating eight adjacent columns. It publishes the rounded values
+// in shared memory for the projection and in global memory for the next
+// residual update. Each warp projects one of the four streams.
+// After a separate update (for example an intervening Engram gate)
+// the same arithmetic reads the rounded streams in place.
+template <bool Update>
+__global__ void mhc_update_site_kernel(
+    const float* __restrict__ post, const float* __restrict__ comb,
+    const uint16_t* __restrict__ sublayer, const uint16_t* __restrict__ in,
+    uint16_t* __restrict__ out, int tokens, const float* __restrict__ pre,
+    uint16_t* __restrict__ collapsed, const uint16_t* __restrict__ fn,
+    float* __restrict__ logits, float norm_eps) {
+  dgpp_pdl_wait();
+  constexpr int H = kV41Hidden, vectors = H / 8, steps = H / 64, pad = 72;
+  __shared__ __align__(16) uint16_t a[kN][16][pad];
+  __shared__ __align__(16) uint16_t b[2][kN][kCoeffs][pad];
+  __shared__ float sums[kN][16][kCoeffs];
+  const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
+  const int row = tid / 8, chunk = tid % 8;
+  const int token = blockIdx.x * 16 + row;
+  const bool live = token < tokens;
+  const int t = live ? token : 0;
+
+  // Each stage holds 64 columns of all four streams' coefficient rows.
+  auto issue = [&](int step) {
+#pragma unroll
+    for (int j = 0; j < kN * kCoeffs / 16; ++j) {
+      const int z = j * 16 + row, s = z / kCoeffs, c = z % kCoeffs;
+      const auto* src = fn + (c * kN + s) * H + step * 64 + chunk * 8;
+      const unsigned dst = __cvta_generic_to_shared(b[step % 2][s][c] + chunk * 8);
+      asm volatile("cp.async.ca.shared.global [%0], [%1], 16;" :: "r"(dst), "l"(src) : "memory");
+    }
+    mhc_mma::commit();
+  };
+  float p[kN], mix[kN][kN], weight[kN];
+#pragma unroll
+  for (int j = 0; j < kN; ++j) {
+    p[j] = post[t * kN + j];
+    weight[j] = pre[t * kN + j];
+#pragma unroll
+    for (int i = 0; i < kN; ++i) mix[j][i] = comb[(t * kN + j) * kN + i];
+  }
+  float sum[3][4]{}, ssq[kN]{};
+  issue(0);
+#pragma unroll 1
+  for (int step = 0; step < steps; ++step) {
+    const int off = step * 8 + chunk;
+    float residual[kN][8], h[8];
+    if constexpr (Update) unpack8(reinterpret_cast<const uint4*>(sublayer)[t * vectors + off], h);
+#pragma unroll
+    for (int j = 0; j < kN; ++j)
+      unpack8(reinterpret_cast<const uint4*>(in)[(t * kN + j) * vectors + off], residual[j]);
+    if (step + 1 < steps) issue(step + 1);
+    else mhc_mma::commit();
+
+    float collapse[8]{};
+#pragma unroll
+    for (int i = 0; i < kN; ++i) {
+      uint32_t packed[4]{};
+#pragma unroll
+      for (int k = 0; k < 8; ++k) {
+        float f = residual[i][k];
+        if constexpr (Update) {
+          float v = 0.f;
+#pragma unroll
+          for (int j = 0; j < kN; ++j) v = __fmaf_rn(mix[j][i], residual[j][k], v);
+          const uint16_t bits = float_to_bf16_bits(__fmaf_rn(p[i], h[k], v));
+          packed[k / 2] |= static_cast<uint32_t>(bits) << ((k & 1) * 16);
+          f = bf16_bits_to_float(bits);
+        }
+        ssq[i] = __fmaf_rn(f, f, ssq[i]);
+        // Match the finish's contraction of p0*s0 + p1*s1. Its second
+        // product rounds first, then the first product joins it by FMA.
+        if (i == 0) collapse[k] = f;
+        else if (i == 1) collapse[k] = __fmaf_rn(weight[0], collapse[k], __fmul_rn(weight[1], f));
+        else collapse[k] = __fmaf_rn(weight[i], f, collapse[k]);
+      }
+      uint4 vec;
+      if constexpr (Update) {
+        vec = make_uint4(packed[0], packed[1], packed[2], packed[3]);
+        if (live) reinterpret_cast<uint4*>(out)[(t * kN + i) * vectors + off] = vec;
+      } else {
+        vec = reinterpret_cast<const uint4*>(in)[(t * kN + i) * vectors + off];
+      }
+      *reinterpret_cast<uint4*>(a[i][row] + chunk * 8) = vec;
+    }
+    uint32_t packed[4]{};
+#pragma unroll
+    for (int k = 0; k < 8; ++k)
+      packed[k / 2] |= static_cast<uint32_t>(float_to_bf16_bits(collapse[k])) << ((k & 1) * 16);
+    if (live)
+      reinterpret_cast<uint4*>(collapsed)[t * vectors + off] = make_uint4(packed[0], packed[1], packed[2], packed[3]);
+
+    // Keep the existing 64-product tensor-core partials. Accumulate each
+    // stream in FP32 and combine the four streams with a balanced tree.
+    mhc_mma::wait<1>();
+    __syncthreads();
+    float acc[3][4]{};
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      uint32_t av[4];
+      mhc_mma::ldmatrix_x4(av, a[warp][lane % 16] + k * 16 + lane / 16 * 8);
+#pragma unroll
+      for (int j = 0; j < 3; ++j) {
+        uint32_t bv[2];
+        mhc_mma::ldmatrix_x2(bv, b[step % 2][warp][j * 8 + lane % 8] + k * 16 + (lane / 8 % 2) * 8);
+        auto& c = acc[j];
+        asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                     "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                     : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                     : "r"(av[0]), "r"(av[1]), "r"(av[2]), "r"(av[3]), "r"(bv[0]), "r"(bv[1]));
+      }
+    }
+#pragma unroll
+    for (int j = 0; j < 3; ++j)
+#pragma unroll
+      for (int k = 0; k < 4; ++k) sum[j][k] += acc[j][k];
+    __syncthreads();
+  }
+  mhc_mma::wait<0>();
+#pragma unroll
+  for (int j = 0; j < 3; ++j)
+#pragma unroll
+    for (int k = 0; k < 4; ++k)
+      sums[warp][lane / 4 + (k / 2) * 8][j * 8 + (lane % 4) * 2 + k % 2] = sum[j][k];
+  float ss = (ssq[0] + ssq[1]) + (ssq[2] + ssq[3]);
+#pragma unroll
+  for (int k = 4; k; k >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, k);
+  __syncthreads();
+  if (!live) return;
+  const float inv = rsqrtf(ss / static_cast<float>(kN * H) + norm_eps);
+#pragma unroll
+  for (int j = 0; j < 3; ++j) {
+    const int c = chunk + 8 * j;
+    const float lo = sums[0][row][c] + sums[1][row][c];
+    const float hi = sums[2][row][c] + sums[3][row][c];
+    logits[t * kCoeffs + c] = (lo + hi) * inv;
+  }
+}
+
+// The logits are ready and the collapse is already stored. Only the
+// coefficient transforms, including Sinkhorn, remain for the next site.
+__global__ void mhc_coefficients_kernel(const float* __restrict__ logits, MhcFinishArgs fin) {
+  dgpp_pdl_wait();
+  __shared__ float seed[kN * kN];
+  const int t = blockIdx.x, lane = threadIdx.x;
+  const float* lg = logits + t * kCoeffs;
+  if (lane < kN) {
+    mhc_comb_seed_row(lg, fin.base, fin.scale, fin.hc_eps, lane, seed);
+  } else if (lane < 2 * kN) {
+    const int i = lane - kN;
+    fin.pre_out[t * kN + i] = sigmoidf_acc(lg[i] * fin.scale[0] + fin.base[i]) + fin.hc_eps;
+  } else if (lane < 3 * kN) {
+    const int i = lane - 2 * kN;
+    const float p = 2.f * sigmoidf_acc(lg[kN + i] * fin.scale[1] + fin.base[kN + i]);
+    fin.post_out[t * kN + i] = float_to_bf16_bits(p);
+    fin.post_f32[t * kN + i] = p;
+  }
+  __syncwarp();
+  mhc_sinkhorn_warp(seed, fin.hc_eps, fin.sinkhorn_iters, fin.comb_out, t, lane, fin.comb_f32);
+}
+
 bool g_mhc_prefill_gemm = true;
 
 template <int kPerThread>
@@ -1155,14 +1476,11 @@ bool launch_mhc_compute_normed(const uint16_t* streams, const GlmMhcWeights& w,
   if (tokens > 65535)
     throw std::invalid_argument("mhc_compute: grid dimension overflow");
   const int K = kN * cfg.hidden;
-  const auto a16 = [](const void* p) {
-    return (reinterpret_cast<uintptr_t>(p) & 15u) == 0;
-  };
-  const bool vec = (K % 8 == 0) && a16(streams) && a16(w.fn);
+  const bool vec = (K % 8 == 0) && aligned16(streams) && aligned16(w.fn);
   // The finish phase's 16-byte runs: rows of 8 and aligned buffers (every
   // cudaMalloc'd row at hidden % 8 == 0 qualifies).
-  if (cfg.hidden % 8 != 0 || !a16(streams) || (collapsed != nullptr && !a16(collapsed)) ||
-      (ln != nullptr && (!a16(ln) || !a16(normed))))
+  if (cfg.hidden % 8 != 0 || !aligned16(streams) || (collapsed != nullptr && !aligned16(collapsed)) ||
+      (ln != nullptr && (!aligned16(ln) || !aligned16(normed))))
     throw std::invalid_argument(
         "mhc_compute: hidden must be a multiple of 8 with 16-byte-aligned "
         "streams/collapsed/ln/normed");
@@ -1180,6 +1498,37 @@ bool launch_mhc_compute_normed(const uint16_t* streams, const GlmMhcWeights& w,
     fin.one_round_norm = single_pass->one_round_norm ? 1 : 0;
     if (defer_comb && fin.comb_f32 != nullptr)
       throw std::invalid_argument("mhc_compute: a deferred comb takes its fp32 export from launch_mhc_comb");
+  }
+  const bool split = decode_rows && fused && vec && defer_comb && cfg.hidden == kV41Hidden && fin.one_round_norm &&
+                     g_mhc_tiled_enabled && single_pass && single_pass->decode_partials != nullptr;
+  const auto* update = single_pass ? single_pass->decode_update : nullptr;
+  if (update) {
+    if (!decode_rows || !update->post || !update->comb || !update->sublayer || !update->streams_out ||
+        streams == update->streams_out || !aligned16(update->sublayer) || !aligned16(update->streams_out))
+      throw std::invalid_argument("mhc_compute: invalid decode update");
+    if (!split || tokens > 16) {
+      launch_mhc_stream_update_f32(update->post, update->comb, update->sublayer, streams, update->streams_out,
+                                   cfg, tokens, stream);
+      streams = update->streams_out;
+      update = nullptr;
+    }
+  }
+  if (split) {
+    float* partial = single_pass->decode_partials;
+    if (!update) {
+      mhc_decode_partials_kernel<0><<<dim3(kMhcSplits, (tokens + 15) / 16), 128, 0, stream>>>(
+          streams, w.fn, partial, tokens, MhcDecodeUpdate{});
+    } else {
+      if (tokens <= 8)
+        mhc_decode_partials_kernel<8><<<kMhcSplits, 128, 0, stream>>>(streams, w.fn, partial, tokens, *update);
+      else
+        mhc_decode_partials_kernel<16><<<kMhcSplits, 128, 0, stream>>>(streams, w.fn, partial, tokens, *update);
+      streams = update->streams_out;
+    }
+    DGPP_CUDA_OK(cudaGetLastError());
+    mhc_decode_finish_kernel<<<tokens, kThreads, 0, stream>>>(streams, partial, logits_scratch, fin, cfg.norm_eps);
+    DGPP_CUDA_OK(cudaGetLastError());
+    return true;
   }
   if (decode_rows && fused && vec && cfg.hidden == kV41Hidden && fin.one_round_norm &&
       g_mhc_tiled_enabled && tokens >= 3 && tokens <= 64) {
@@ -1203,6 +1552,20 @@ bool launch_mhc_compute_normed(const uint16_t* streams, const GlmMhcWeights& w,
   // keeps its deferred comb; fewer decode rows stay on the fused form.
   const bool decode_tiled = decode_rows && tokens >= kMhcDecodeTileMinTokens;
   const bool tiled = vec && (!decode_rows || decode_tiled) && tokens >= g_mhc_tile_min_tokens && g_mhc_tiled_enabled;
+  // GLM-5.3-Flash uses a 4096-wide, two-round norm. Share the
+  // coefficient grid only below the prefill threshold, retaining its
+  // usual finish width and the caller's choice of deferred comb.
+  if (!tiled && g_mhc_tiled_enabled && fused && vec && cfg.hidden == 4096 &&
+      !single_pass && tokens >= 3 && tokens < kMhcDecodeTileMinTokens) {
+    if (tokens <= 4)
+      mhc_decode_grouped_kernel<1, 2, 4096><<<dim3(kCoeffs / 2, tokens), kThreads, 0, stream>>>(
+          streams, w.fn, logits_scratch, tokens, cfg.norm_eps, fin);
+    else
+      mhc_decode_grouped_kernel<1, 4, 4096><<<dim3(kCoeffs / 4, tokens), kThreads, 0, stream>>>(
+          streams, w.fn, logits_scratch, tokens, cfg.norm_eps, fin);
+    DGPP_CUDA_OK(cudaGetLastError());
+    return fin.defer_comb != 0;
+  }
   if (tiled && !decode_rows) fin.defer_comb = 0;
   if (vec)
     launch_dots_by_width<true>(streams, w, cfg, logits_scratch, fin, fused,
@@ -1242,21 +1605,40 @@ void launch_mhc_comb(const float* logits_scratch, const GlmMhcWeights& w,
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
+bool launch_mhc_prefill_update_site(const uint16_t* streams, const uint16_t* sublayer, uint16_t* updated,
+                                     const GlmMhcWeights& w, const GlmMhcConfig& cfg,
+                                     uint16_t* collapsed, uint16_t* post, uint16_t* comb, float* logits,
+                                     const MhcSinglePass& sp, int tokens, cudaStream_t stream) {
+  if (!g_mhc_tiled_enabled || !g_mhc_prefill_gemm || cfg.hidden != kV41Hidden || cfg.hc_mult != kN)
+    return false;
+  if (tokens <= 0) return true;
+  if (!streams || (sublayer == nullptr) != (updated == nullptr) || streams == updated || !w.fn || !w.base || !w.scale ||
+      !collapsed || !post || !comb || !logits || !sp.pre_in || !sp.pre_out || !sp.post_f32 || !sp.comb_f32)
+    throw std::invalid_argument("mhc_prefill_update_site: missing buffer or aliased residuals");
+  const auto aligned = [](const void* p) { return (reinterpret_cast<uintptr_t>(p) & 15u) == 0; };
+  if (!aligned(streams) || !aligned(sublayer) || !aligned(updated) || !aligned(collapsed) || !aligned(w.fn))
+    return false;
+  if (tokens > 65535) throw std::invalid_argument("mhc_prefill_update_site: too many rows");
+  const auto project = [&]<bool Update>() {
+    mhc_update_site_kernel<Update><<<(tokens + 15) / 16, 128, 0, stream>>>(
+        sp.post_f32, sp.comb_f32, sublayer, streams, updated, tokens, sp.pre_in, collapsed, w.fn, logits, cfg.norm_eps);
+  };
+  if (updated) project.template operator()<true>();
+  else project.template operator()<false>();
+  DGPP_CUDA_OK(cudaGetLastError());
+  MhcFinishArgs fin{w.base, w.scale, collapsed, post, comb, nullptr, nullptr, nullptr,
+                    cfg.hc_eps, cfg.sinkhorn_iters, cfg.norm_eps, 0,
+                    sp.pre_in, sp.pre_out, sp.post_f32, sp.comb_f32};
+  mhc_coefficients_kernel<<<tokens, 32, 0, stream>>>(logits, fin);
+  DGPP_CUDA_OK(cudaGetLastError());
+  return true;
+}
+
 void launch_mhc_stream_update_f32(const float* post, const float* comb,
                                   const uint16_t* sublayer_out, const uint16_t* streams_in,
                                   uint16_t* streams_out, const GlmMhcConfig& cfg, int tokens,
                                   cudaStream_t stream) {
-  GlmMhcConfig::validate_config(cfg);
-  if (tokens <= 0) return;
-  if (streams_in == streams_out)
-    throw std::invalid_argument("mhc_stream_update_f32: in/out must not alias");
-  if (!post || !comb || !sublayer_out || !streams_in || !streams_out)
-    throw std::invalid_argument("mhc_stream_update_f32: null pointer");
-  const size_t total = static_cast<size_t>(tokens) * cfg.hidden;
-  const int blocks = static_cast<int>((total + kThreads - 1) / kThreads);
-  mhc_stream_update_f32_kernel<<<blocks, kThreads, 0, stream>>>(
-      post, comb, sublayer_out, streams_in, streams_out, tokens, cfg.hidden);
-  DGPP_CUDA_OK(cudaGetLastError());
+  launch_stream_update(post, comb, sublayer_out, streams_in, streams_out, cfg, tokens, stream);
 }
 
 void launch_mhc_collapse_normed(const uint16_t* streams, const float* pre,
@@ -1270,9 +1652,8 @@ void launch_mhc_collapse_normed(const uint16_t* streams, const float* pre,
     throw std::invalid_argument("mhc_collapse_normed: ln and normed go together");
   if (collapsed == nullptr && normed == nullptr)
     throw std::invalid_argument("mhc_collapse_normed: collapsed or normed must be requested");
-  const auto a16 = [](const void* p) { return (reinterpret_cast<uintptr_t>(p) & 15u) == 0; };
-  if (cfg.hidden % 8 != 0 || !a16(streams) || (collapsed != nullptr && !a16(collapsed)) ||
-      (ln != nullptr && (!a16(ln) || !a16(normed))))
+  if (cfg.hidden % 8 != 0 || !aligned16(streams) || (collapsed != nullptr && !aligned16(collapsed)) ||
+      (ln != nullptr && (!aligned16(ln) || !aligned16(normed))))
     throw std::invalid_argument(
         "mhc_collapse_normed: hidden must be a multiple of 8 with 16-byte-aligned buffers");
   const int per_thread = (cfg.hidden + kThreads - 1) / kThreads;
@@ -1304,17 +1685,7 @@ void launch_mhc_stream_update(const uint16_t* post, const uint16_t* comb,
                               const uint16_t* streams_in,
                               uint16_t* streams_out, const GlmMhcConfig& cfg,
                               int tokens, cudaStream_t stream) {
-  GlmMhcConfig::validate_config(cfg);
-  if (tokens <= 0) return;
-  if (streams_in == streams_out)
-    throw std::invalid_argument("mhc_stream_update: in/out must not alias");
-  if (!post || !comb || !sublayer_out || !streams_in || !streams_out)
-    throw std::invalid_argument("mhc_stream_update: null pointer");
-  const size_t total = static_cast<size_t>(tokens) * cfg.hidden;
-  const int blocks = static_cast<int>((total + kThreads - 1) / kThreads);
-  mhc_stream_update_kernel<<<blocks, kThreads, 0, stream>>>(
-      post, comb, sublayer_out, streams_in, streams_out, tokens, cfg.hidden);
-  DGPP_CUDA_OK(cudaGetLastError());
+  launch_stream_update(post, comb, sublayer_out, streams_in, streams_out, cfg, tokens, stream);
 }
 
 void launch_mhc_final_mean(const uint16_t* streams, uint16_t* out,

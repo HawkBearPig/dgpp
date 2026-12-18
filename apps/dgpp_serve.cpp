@@ -277,7 +277,7 @@ struct ServeGraphEngine {
                                          bool adapt, int max_options, int max_live) = 0;
   // engine.mtp_schedule_per_request, behind configure_verify_schedule; throws
   // for a family whose pass keeps equal rows a request.
-  virtual void configure_schedule_per_request(bool on, bool reuse_graphs) = 0;
+  virtual void configure_schedule_per_request(bool on, bool reuse_graphs, bool adapt_scalar) = 0;
   // engine.mtp_schedule_best_option: the recorded depth of the largest
   // expected gain in place of the next deeper one.
   virtual void set_schedule_best_option(bool on) = 0;
@@ -312,8 +312,8 @@ struct ServeGraphEngineOf final : ServeGraphEngine {
                                  bool adapt, int max_options, int max_live) override {
     eng.configure_verify_schedule(on, row_ms, lambda, min_depth, base_ms, adapt, max_options, max_live);
   }
-  void configure_schedule_per_request(bool on, bool reuse_graphs) override {
-    eng.configure_schedule_per_request(on, reuse_graphs);
+  void configure_schedule_per_request(bool on, bool reuse_graphs, bool adapt_scalar) override {
+    eng.configure_schedule_per_request(on, reuse_graphs, adapt_scalar);
   }
   void set_schedule_best_option(bool on) override { eng.set_schedule_best_option(on); }
   void set_proposal_drafts(bool on) override { eng.set_proposal_drafts(on); }
@@ -447,7 +447,7 @@ struct ServeFamily {
   // acceptance collapses with no diagnostic, so the combination is refused at
   // startup instead. Opt-in: the capture is what earns the flag.
   virtual bool block_draft_graph_ok() const { return false; }
-  virtual void check_mtp_depth(int depth) const {
+  virtual void configure_mtp_depth(int depth) {
     if (depth > 5)
       throw std::invalid_argument("engine.mtp_depth: this family supports at most 5 drafts");
   }
@@ -875,6 +875,15 @@ struct Dsv41Family final : ServeFamily {
   const char* kv_format_name() const override { return "fp4_block main + fp8_block window"; }
   int decode_rows_cap() const override { return dgpp::Dsv41Model::decode_rows_cap(); }
   int default_mtp_depth() const override { return cfg.dspark_block_size; }
+  void configure_mtp_depth(int depth) override {
+    // DSpark uses a noise token for each additional position. A wider
+    // block changes the proposal only. Verification still uses the
+    // target logits for every position, including the last one.
+    if (depth <= cfg.dspark_block_size) return;
+    if (cfg.dspark_block_size != 5 || depth >= dgpp::kSpecRows)
+      throw std::invalid_argument("engine.mtp_depth: unsupported DeepSeek V4.1 draft width");
+    cfg.dspark_block_size = depth;
+  }
   int draft_block_rows() const override { return cfg.dspark_block_size; }
   // Measured 2026-10-19 (four nodes, temperature 1, C1, 256 tokens x 3 per
   // class): the block's argmax under the token rule 2.87 / 1.77 / 4.25
@@ -1421,7 +1430,7 @@ struct Inkling2Family final : ServeFamily {
   bool block_draft_graph_ok() const override { return true; }
   // engine.mtp runs the bundled draft model: a block of the checkpoint's
   // width every step, of which engine.mtp_schedule may verify fewer rows.
-  void check_mtp_depth(int depth) const override {
+  void configure_mtp_depth(int depth) override {
     if (!cfg.draft.present)
       throw std::invalid_argument("engine.mtp: this Inkling 2 checkpoint bundles no draft model (mtp_config)");
     if (depth != cfg.draft.drafts())
@@ -1502,7 +1511,7 @@ struct MinimaxFamily final : ServeFamily {
   size_t lat_slot_bytes(int decode_rows) const override {
     return static_cast<size_t>(decode_rows) * static_cast<size_t>(cfg.hidden_size) * 2;
   }
-  void check_mtp_depth(int depth) const override {
+  void configure_mtp_depth(int depth) override {
     if (!cfg.dspark)
       throw std::invalid_argument("engine.mtp: MiniMax requires its bundled dspark/config.json");
     if (depth != cfg.dspark->drafts())
@@ -2368,11 +2377,13 @@ int main(int argc, char** argv) {
   bool expert_tile_list = true;
   bool expert_gemm_pair = false;
   bool ngram_prestage = true;               // engine.ngram_prestage (Qwen)
+  int ngram_cache_keep_mib = 0;
   std::string prefill = "bounded";  // the DeepSeek-V4.1 prefill: bounded | exact
   int dory_loops = 0;                   // engine.dory_loops (Dory1.0-4B; 0 = the checkpoint's)
   std::string dory_kv_cache = "per_loop";  // engine.dory_kv_cache: per_loop | last_loop
   std::string prefill_dense = "auto";  // FP8 grid prefill projections: auto | tile | streaming
   bool prefill_fold_overlap = true;    // the DeepSeek-V4.1 prefill's boundary folds under the other row block's compute
+  bool prefill_replicate_attention = false;  // Keep all encoder head shards for TP4 prefill
   bool decode_pdl = true;              // the decode graph's kernel edges programmatic (engine/graph_pdl.hpp)
   std::string prefill_window = "flash";  // the DeepSeek-V4.1 prefill's window attention: flash | scalar
   std::string decode_window = "flash";   // the DeepSeek-V4.1 decode's window attention: flash | scalar
@@ -2552,11 +2563,13 @@ int main(int argc, char** argv) {
     expert_tile_list = e.expert_tile_list;
     expert_gemm_pair = e.expert_gemm_pair;
     ngram_prestage = e.ngram_prestage;
+    ngram_cache_keep_mib = e.ngram_cache_keep_mib;
     prefill = e.prefill;
     dory_loops = e.dory_loops;
     dory_kv_cache = e.dory_kv_cache;
     prefill_dense = e.prefill_dense;
     prefill_fold_overlap = e.prefill_fold_overlap;
+    prefill_replicate_attention = e.prefill_replicate_attention;
     decode_pdl = e.decode_pdl;
     prefill_window = e.prefill_window;
     decode_window = e.decode_window;
@@ -3107,11 +3120,13 @@ int main(int argc, char** argv) {
     ws.expert_tile_list = expert_tile_list;
     ws.expert_gemm_pair = expert_gemm_pair;
     ws.ngram_prestage = ngram_prestage;
+    ws.ngram_cache_keep_mib = ngram_cache_keep_mib;
     ws.prefill = prefill;
     ws.dory_loops = dory_loops;
     ws.dory_kv_cache = dory_kv_cache;
     ws.prefill_dense = prefill_dense;
     ws.prefill_fold_overlap = prefill_fold_overlap;
+    ws.prefill_replicate_attention = prefill_replicate_attention;
     ws.decode_pdl = decode_pdl;
     ws.prefill_window = prefill_window;
     ws.decode_window = decode_window;
@@ -3298,11 +3313,13 @@ int main(int argc, char** argv) {
         expert_tile_list = ws.expert_tile_list;
         expert_gemm_pair = ws.expert_gemm_pair;
         ngram_prestage = ws.ngram_prestage;
+        ngram_cache_keep_mib = ws.ngram_cache_keep_mib;
         prefill = ws.prefill;
         dory_loops = ws.dory_loops;
         dory_kv_cache = ws.dory_kv_cache;
         prefill_dense = ws.prefill_dense;
         prefill_fold_overlap = ws.prefill_fold_overlap;
+        prefill_replicate_attention = ws.prefill_replicate_attention;
         decode_pdl = ws.decode_pdl;
         prefill_window = ws.prefill_window;
         decode_window = ws.decode_window;
@@ -3516,6 +3533,7 @@ int main(int argc, char** argv) {
   dgpp::Dsv41Model::set_default_prefill_dense_tile(prefill_dense != "streaming");
   dgpp::QwenModel::set_default_prefill_dense_tile(prefill_dense == "tile");
   dgpp::Dsv41Model::set_default_prefill_fold_overlap(prefill_fold_overlap);
+  dgpp::Dsv41Model::set_default_prefill_replicate_attention(prefill_replicate_attention);
   dgpp::Dsv41Model::set_default_prefill_window_flash(prefill_window == "flash");
   dgpp::Dsv41Model::set_default_decode_window_flash(decode_window == "flash");
   dgpp::QwenLayerStream::set_dense_weights_fp8(dense_weights == "fp8");
@@ -3611,6 +3629,7 @@ int main(int argc, char** argv) {
   if (prefill_fp8_per_tensor)
     DGPP_LOG_INFO("serve: engine.prefill_fp8_per_tensor on — prefill GEMMs on per-tensor e4m3 (not transcript-preserving)");
   dgpp::QwenLayerStream::set_ngram_prestage(ngram_prestage);
+  dgpp::set_ngram_cache_keep_bytes(static_cast<uint64_t>(ngram_cache_keep_mib) << 20);
   dgpp::Dsv41EngramLayer::set_prestage(ngram_prestage);  // the DeepSeek-V4.1 Engram tables' chunk-ahead staging
   if (expert_gemm != "wide" || expert_gemm_prefetch != 3 || !expert_tile_list || expert_gemm_pair || !ngram_prestage)
     DGPP_LOG_INFO("expert GEMM settings: form={} prefetch={} tile_list={} pair={} ngram_prestage={}", expert_gemm,
@@ -3962,7 +3981,7 @@ int main(int argc, char** argv) {
       return 1;
     }
     const std::string family_name = std::string(family->name());
-    if (mtp) family->check_mtp_depth(mtp_depth);
+    if (mtp) family->configure_mtp_depth(mtp_depth);
     // The Dory family's two keys (docs/dory_plan.md D1, D2) and its two
     // refusals (plan D4): no draft layer, so speculation is refused by name,
     // and the loop keys belong to no other family.
@@ -4633,9 +4652,19 @@ int main(int argc, char** argv) {
         if (bulk_inflight >= 0) bus_options.bulk_inflight_per_lane = bulk_inflight;
         bus_options.profiling = bus_profiling;
         bus_options.latency_transport = bus_transport;
-        bus_options.write_trailer_wait = collective_transport == "write" &&
-                                         std::string_view(family->name()) == "deepseek_v41";
-        bus_options.pair_bulk_segments = collective_transport == "flag" && std::string_view(family->name()) == "ergo";
+        // On four ranks with two rails, wait on the trailer of a wide
+        // verification batch before reading the payload. The bus keeps
+        // the ordinary grid for small messages and other topologies.
+        bus_options.write_trailer_wait = bus_transport == dgpp::net::BusLatencyTransport::kWrite;
+        // The 40-layer Flash walk fits two nodes per boundary in the
+        // regular graph budget. The bus selects by message size and rails.
+        if (const auto* flash = dynamic_cast<const Dsv41Family*>(family.get()))
+          bus_options.write_two_stage = bus_options.write_trailer_wait && world == 4 &&
+                                        flash->cfg.hidden_size == 5120 && flash->cfg.num_hidden_layers == 40;
+        bus_options.pair_bulk_segments =
+            (collective_transport == "flag" && std::string_view(family->name()) == "ergo") ||
+            (prefill_replicate_attention && std::string_view(family->name()) == "deepseek_v41" &&
+             (collective_transport == "flag" || bus_options.write_two_stage));
         bus_options.token_owned_graphs = route_graph_nodes > 0 || (exchange_graph_nodes > 0 && partitioned_bus);
         bus = std::make_unique<dgpp::net::CollectiveBus>(bus_options);
         std::string err;
@@ -4852,7 +4881,9 @@ int main(int argc, char** argv) {
                                                     mtp_schedule_min_depth,
                                                     static_cast<float>(mtp_schedule_base_ms), mtp_schedule_adapt,
                                                     mtp_schedule_options, mtp_schedule_max_live);
-            if (mtp_schedule_per_request) graph_engine->configure_schedule_per_request(true, reuse_graphs);
+            if (mtp_schedule_per_request)
+              graph_engine->configure_schedule_per_request(true, reuse_graphs,
+                                                           world == 4 && !mtp_schedule_best_option);
             graph_engine->set_schedule_best_option(mtp_schedule_best_option);
             if (mtp_schedule_best_option)
               DGPP_LOG_INFO("rank {}: between the recorded verify depths a step takes the one of the largest expected "

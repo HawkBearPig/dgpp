@@ -7,12 +7,14 @@
 #include <cstring>
 #include <stdexcept>
 #include <thread>
+#include <type_traits>
 
 #include "common/cuda_check.hpp"
 #include "common/dtypes.hpp"
 #include "kernels/bf12_gemv.cuh"
 #include "kernels/bf16_gemv.cuh"
 #include "kernels/bf16_gemv.hpp"
+#include "kernels/gemv_batch.hpp"
 #include "kernels/gemv_common.cuh"
 
 namespace dgpp {
@@ -21,6 +23,34 @@ namespace {
 using bf12_gemv::consume_step;
 using bf12_gemv::Tail;
 using bf12_gemv::tail_of;
+
+template <bool Packed, typename Out>
+__global__ void batch_kernel(const uint16_t* __restrict__ act, const uint16_t* __restrict__ weight,
+                             Bf12Matrix matrix, size_t row_bytes, Out* __restrict__ out,
+                             int n, int k, bool reuse_weights) {
+  dgpp_pdl_wait();
+  const int row = (reuse_weights ? blockIdx.y : blockIdx.x) * gemv::kWarps + threadIdx.x / 32;
+  if (row >= n) return;
+  const int lane = threadIdx.x % 32;
+  constexpr int rows = gemv::kBatchRows;
+  const size_t start = (reuse_weights ? blockIdx.x : blockIdx.y) * rows;
+  const auto* x = act + start * k;
+  float acc[rows];
+  if constexpr (Packed)
+    bf12_gemv::row_dots<rows, 2>(matrix.packed, matrix.rows, matrix.esc, matrix.raw,
+                                  row, k, row_bytes, x, lane, acc);
+  else
+    bf16_gemv::row_dots<rows>(weight + static_cast<size_t>(row) * k, x, k, lane, acc);
+  if (lane != 0) return;
+#pragma unroll
+  for (int r = 0; r < rows; ++r) {
+    const size_t i = (start + r) * n + row;
+    if constexpr (std::is_same_v<Out, float>)
+      out[i] = acc[r];
+    else
+      out[i] = float_to_bf16_bits(acc[r]);
+  }
+}
 
 // The narrow form: whole activation rows staged, the packed row's chain
 // (bf12_gemv.cuh) per warp.
@@ -632,6 +662,27 @@ void launch_bf12_expand(const Bf12Matrix& w, int row0, int rows, uint16_t* out,
   else
     bf12_expand_kernel<2><<<grid, gemv::kThreads, 0, stream>>>(w.packed, w.rows, w.esc, w.raw, out,
                                                                  row0, rows, w.k, rb);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+
+void gemv::launch_batches(const uint16_t* act, const uint16_t* weight, const Bf12Matrix* packed,
+                          void* out, bool out_f32, int batches, int n, int k, cudaStream_t stream) {
+  const size_t row_bytes = packed ? bf12_row_bytes(k) : k * sizeof(uint16_t);
+  // When a projection exceeds L2, feed adjacent blocks the same
+  // weight rows across batches. Otherwise keep the activation tile hot.
+  const int blocks = (n + kWarps - 1) / kWarps;
+  const bool reuse_weights = row_bytes * n >= (24u << 20) && blocks <= 65535;
+  const dim3 grid = reuse_weights ? dim3(batches, blocks) : dim3(blocks, batches);
+  const auto launch = [&](auto* dst) {
+    if (packed)
+      batch_kernel<true><<<grid, kThreads, 0, stream>>>(
+          act, nullptr, *packed, row_bytes, dst, n, k, reuse_weights);
+    else
+      batch_kernel<false><<<grid, kThreads, 0, stream>>>(
+          act, weight, Bf12Matrix{}, row_bytes, dst, n, k, reuse_weights);
+  };
+  if (out_f32) launch(static_cast<float*>(out));
+  else launch(static_cast<uint16_t*>(out));
   DGPP_CUDA_OK(cudaGetLastError());
 }
 

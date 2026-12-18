@@ -24,6 +24,7 @@
 #include "kernels/pdl.cuh"
 #include "common/dtypes.hpp"
 #include "kernels/dsa.hpp"
+#include "kernels/csa2_finish.cuh"
 #include "kernels/latent_format.hpp"
 #include "kernels/topk_select.cuh"
 
@@ -2609,6 +2610,271 @@ __device__ __forceinline__ void attn_anomaly_record(int64_t tok, int32_t blk,
   }
 }
 
+// Grouped listed attention. A split covers at most one 16-key MMA tile.
+// Keep its probabilities and gather indices instead of the 16 x 512
+// floating-point output. The second kernel owns columns across all eight
+// splits and folds them in registers in the original order.
+// With 16 heads the normal C workspace reserves 32 KiB per split.
+// Reuse its first 704 bytes per split, densely packed. This also avoids
+// the cross-block ticket, the global fences and the L2 discard loop.
+struct alignas(16) ListedSplit {
+  uint4 p[32];
+  int phys[16];
+  float m[16], l[16];
+};
+static_assert(kAttnSplitGroup == 8 && sizeof(ListedSplit) <= 16 * 512 * sizeof(float));
+
+// Each warp scores one quarter of the latent dimension. The fragment
+// coordinates, quarter sum, masking, and softmax reduction order match
+// attn_flash_kernel, including the separate FP32 sum and BF16 P.
+template <LatentFormat F>
+__global__ void listed_group_scores_kernel(const uint16_t* __restrict__ q,
+                                           const uint8_t* __restrict__ cache,
+                                           const int32_t* __restrict__ reqs,
+                                           const int32_t* __restrict__ indices, int stride,
+                                           const int32_t* __restrict__ counts, int splits,
+                                           int block_tokens, const int32_t* __restrict__ tables,
+                                           int pitch, int blocks, float scale,
+                                           ListedSplit* __restrict__ tiles) {
+  dgpp_pdl_wait();
+  constexpr int bytes = latent_row_bytes(F, 512);
+  const int row = blockIdx.y, split = blockIdx.x;
+  auto& tile = tiles[row * splits + split];
+  const int count = counts[row];
+  const int span = (count + splits - 1) / splits;
+  // A 16-key MMA can score two eight-key splits or four four-key
+  // splits with the same Q loads. Only combine live neighbors within
+  // a group. Keep one block per split for small grids to fill the SMs.
+  int pack = 1;
+  if (gridDim.y >= 8) {
+    if (span <= 4 && (split | 3) * span < count)
+      pack = 4;
+    else if (span <= 8 && (split | 1) * span < count)
+      pack = 2;
+  }
+  if (split & (pack - 1)) return;
+  const int left = split * span, n = min(count - left, span);
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid % 32, r = lane / 4, c = 2 * (lane % 4);
+  if (n <= 0) {
+    if (tid < 16) {
+      tile.phys[tid] = -1;
+      tile.m[tid] = -INFINITY;
+      tile.l[tid] = 0;
+    }
+    if (tid < 32) tile.p[tid] = make_uint4(0, 0, 0, 0);
+    return;
+  }
+  __shared__ int phys[16];
+  __shared__ __align__(16) uint16_t keys[16][520];
+  __shared__ float4 sums[4][2][32];
+  if (tid < 16) {
+    const int sub = tid * pack / 16;
+    const int col = pack == 4 ? tid % 4 : pack == 2 ? tid % 8 : tid;
+    const int begin = left + sub * span;
+    int physical = -1;
+    if (col < span && begin + col < count) {
+      int tok = indices[row * stride + begin + col];
+      int b = tok >= 0 ? tok / block_tokens : -1;
+      int blk = b >= 0 && b < pitch ? tables[int64_t(reqs[row]) * pitch + b] : -1;
+      if (blk >= 0 && blk < blocks)
+        physical = blk * block_tokens + tok % block_tokens;
+      else
+        attn_anomaly_record(tok, blk, row, split + sub, begin + col, min(count - begin, span));
+    }
+    phys[tid] = physical;
+    auto& part = tiles[row * splits + split + sub];
+    part.phys[col] = physical;
+    if (pack > 1) part.phys[8 + col] = -1;
+    if (pack == 4) {
+      part.phys[4 + col] = -1;
+      part.phys[12 + col] = -1;
+    }
+  }
+  __syncthreads();
+
+#pragma unroll
+  for (int i = 0; i < 8; i++) {
+    const int t = i * 2 + tid / 64, e = tid % 64 * 8;
+    const int off = phys[t];
+    uint4 v =
+        off < 0 ? make_uint4(0, 0, 0, 0) : LatentTile<F>::load8(cache, nullptr, off, bytes, 512, e);
+    *reinterpret_cast<uint4*>(&keys[t][e]) = v;
+  }
+  // The lane owns the head pair r, r+8, two adjacent K values
+  // and the pair eight columns farther along the fragment.
+  q += (row * 16 + r) * 512 + warp * 128 + c;
+  __syncthreads();
+  float dot[2][4]{};
+#pragma unroll
+  for (int k = 0; k < 128; k += 16) {
+    uint32_t a0 = *reinterpret_cast<const uint32_t*>(q + k);
+    uint32_t a1 = *reinterpret_cast<const uint32_t*>(q + k + 4096);
+    uint32_t a2 = *reinterpret_cast<const uint32_t*>(q + k + 8);
+    uint32_t a3 = *reinterpret_cast<const uint32_t*>(q + k + 4104);
+#pragma unroll
+    for (int j = 0; j < 2; j++) {
+      const uint16_t* v = keys[j * 8 + r] + warp * 128 + k + c;
+      mma_bf16_16816(dot[j], a0, a1, a2, a3, *reinterpret_cast<const uint32_t*>(v),
+                     *reinterpret_cast<const uint32_t*>(v + 8));
+    }
+  }
+#pragma unroll
+  for (int j = 0; j < 2; j++)
+    sums[warp][j][lane] = make_float4(dot[j][0], dot[j][1], dot[j][2], dot[j][3]);
+  __syncthreads();
+  // Each participating warp now normalizes its own split. Move the
+  // selected key pairs back to columns starting at zero before reducing.
+  if (warp >= pack) return;
+  auto& result = tiles[row * splits + split + warp];
+  const int valid = min(count - left - warp * span, span);
+  const int from = pack == 4 ? (lane & ~2) + 2 * (warp & 1) : lane;
+  float mx[2] = {-INFINITY, -INFINITY};
+#pragma unroll
+  for (int j = 0; j < 2; j++) {
+    const int fragment = pack == 4 ? warp / 2 : pack == 2 ? warp : j;
+    float4 s = sums[0][fragment][from];
+#pragma unroll
+    for (int qtr = 1; qtr < 4; qtr++) {
+      float4 u = sums[qtr][fragment][from];
+      s.x += u.x;
+      s.y += u.y;
+      s.z += u.z;
+      s.w += u.w;
+    }
+    float v[4] = {s.x, s.y, s.z, s.w};
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+      float x = j * 8 + c + (i & 1) < valid ? v[i] * scale : -INFINITY;
+      dot[j][i] = x;
+      mx[i / 2] = fmaxf(mx[i / 2], x);
+    }
+  }
+  uint32_t pa[4];
+#pragma unroll
+  for (int h = 0; h < 2; h++) {
+    float m = mx[h];
+    m = fmaxf(m, __shfl_xor_sync(~0u, m, 1));
+    m = fmaxf(m, __shfl_xor_sync(~0u, m, 2));
+    float l = 0.f;
+#pragma unroll
+    for (int j = 0; j < 2; j++) {
+      float v[2];
+#pragma unroll
+      for (int i = 0; i < 2; i++) {
+        float a = dot[j][2 * h + i];
+        v[i] = a == -INFINITY ? 0.f : expf(a - m);
+        l += v[i];
+      }
+      pa[j * 2 + h] = pack_bf16x2(float_to_bf16_bits(v[0]), float_to_bf16_bits(v[1]));
+    }
+    l += __shfl_xor_sync(~0u, l, 1);
+    l += __shfl_xor_sync(~0u, l, 2);
+    if (c == 0) {
+      result.m[r + h * 8] = m;
+      result.l[r + h * 8] = l;
+    }
+  }
+  result.p[lane] = make_uint4(pa[0], pa[1], pa[2], pa[3]);
+}
+
+// One warp owns 32 output columns across all eight splits. Only the
+// 8 x 16 coefficients are shared between warps. Loading V again trades a
+// second compressed read for the former FP32 partial stores and loads.
+template <LatentFormat F, int kWarps>
+__global__ void listed_group_values_kernel(const uint8_t* __restrict__ cache,
+                                           const ListedSplit* __restrict__ tiles,
+                                           float* __restrict__ group_max,
+                                           float* __restrict__ group_sum,
+                                           float* __restrict__ group_out) {
+  dgpp_pdl_wait();
+  constexpr int bytes = latent_row_bytes(F, 512);
+  __shared__ __align__(16) uint16_t keys[kWarps][16][40];
+  __shared__ float coeff[8][16];
+  const int group = blockIdx.y;
+  const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32, r = lane / 4, c = 2 * (lane % 4);
+  const int col = (blockIdx.x * kWarps + warp) * 32;
+  tiles += group * 8;
+  if (tid < 16) {
+    float m = -INFINITY;
+#pragma unroll
+    for (int i = 0; i < 8; i++) m = fmaxf(m, tiles[i].m[tid]);
+    float s = 0.f;
+#pragma unroll
+    for (int i = 0; i < 8; i++) {
+      float x = tiles[i].m[tid];
+      float w = x == -INFINITY ? 0.f : expf(x - m);
+      coeff[i][tid] = w;
+      s += w * tiles[i].l[tid];
+    }
+    if (blockIdx.x == 0) {
+      group_max[group * 16 + tid] = m;
+      group_sum[group * 16 + tid] = s;
+    }
+  }
+  __syncthreads();
+  float out[4][4]{};
+#pragma unroll 2
+  for (int i = 0; i < 8; i++) {
+    const auto& t = tiles[i];
+    uint4 p = t.p[lane];
+    uint4 data[2];
+#pragma unroll
+    for (int j = 0; j < 2; j++) {
+      const int off = t.phys[j * 8 + r];
+      data[j] = off < 0 ? make_uint4(0, 0, 0, 0)
+                        : LatentTile<F>::load8(cache, nullptr, off, bytes, 512, col + lane % 4 * 8);
+    }
+    __syncwarp();  // finish the previous iteration's shared reads
+    *reinterpret_cast<uint4*>(&keys[warp][r][lane % 4 * 8]) = data[0];
+    *reinterpret_cast<uint4*>(&keys[warp][8 + r][lane % 4 * 8]) = data[1];
+    __syncwarp();
+    // Transpose four 8x8 tiles at a time. A neighboring pair of
+    // registers supplies the top and bottom halves of one MMA B operand.
+    uint32_t b[2][4];
+#pragma unroll
+    for (int j = 0; j < 2; j++) {
+      unsigned a = __cvta_generic_to_shared(&keys[warp][lane % 16][j * 16 + lane / 16 * 8]);
+      asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
+                   : "=r"(b[j][0]), "=r"(b[j][1]), "=r"(b[j][2]), "=r"(b[j][3])
+                   : "r"(a)
+                   : "memory");
+    }
+#pragma unroll
+    for (int j = 0; j < 4; j++) {
+      // Each split starts a fresh dot before the FP32 weighted fold.
+      // Applying the coefficient to P first would change the BF16 round.
+      float tmp[4]{};
+      mma_bf16_16816(tmp, p.x, p.y, p.z, p.w, b[j / 2][j % 2 * 2], b[j / 2][j % 2 * 2 + 1]);
+#pragma unroll
+      for (int x = 0; x < 4; x++) out[j][x] += coeff[i][r + x / 2 * 8] * tmp[x];
+    }
+  }
+#pragma unroll
+  for (int h = 0; h < 2; h++) {
+    float* dst = group_out + group * 8192 + (r + h * 8) * 512 + col + c;
+#pragma unroll
+    for (int j = 0; j < 4; j++)
+      *reinterpret_cast<float2*>(dst + 8 * j) = make_float2(out[j][2 * h], out[j][2 * h + 1]);
+  }
+}
+template <LatentFormat F>
+void launch_listed_grouped(const void* q, const void* cache, const int32_t* reqs,
+                           const int32_t* list, int stride, const int32_t* counts, int rows,
+                           int splits, int block_tokens, const int32_t* tables, int pitch,
+                           int blocks, float scale, float* c, float* group_max, float* group_sum,
+                           float* group_out, cudaStream_t stream) {
+  constexpr int kWarps = 4;
+  auto* tmp = reinterpret_cast<ListedSplit*>(c);
+  listed_group_scores_kernel<F><<<dim3(splits, rows), 128, 0, stream>>>(
+      (const uint16_t*)q, (const uint8_t*)cache, reqs, list, stride, counts, splits, block_tokens,
+      tables, pitch, blocks, scale, tmp);
+  DGPP_CUDA_OK(cudaGetLastError());
+  listed_group_values_kernel<F, kWarps>
+      <<<dim3(16 / kWarps, rows * (splits / 8)), kWarps * 32, 0, stream>>>(
+          (const uint8_t*)cache, tmp, group_max, group_sum, group_out);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+
 // Two blocks per SM where two of the geometry's shared tiles fit (the 256
 // widths); one at 512, where the 83 KB tile already allows one — the
 // register budget then holds the prefetched tile beside the accumulators.
@@ -2653,8 +2919,23 @@ constexpr int attn_flash_min_blocks() {
 // for bit the unstaged one. A tile whose distinct rows exceed the copy
 // (stage_state says so) reads the cache as before.
 constexpr int kStageDistinct = 0, kStageOk = 1;  // stage_state's words
-template <int KV, int SD, bool kListed, LatentFormat F, int kGroup = 1, bool kStaged = false>
-__global__ __launch_bounds__(dense::kThreads, (attn_flash_min_blocks<KV, SD, kListed>())) void attn_flash_kernel(
+
+// The two 16-key slabs of the Flash prefill tile can instead hold the
+// current and next keys of one query. Four warps then share one address
+// list and each warp has enough registers for its Q and output fragments.
+template <int KV, int SD, LatentFormat F, bool kStaged>
+constexpr bool kPipelineListed = kStaged && KV == 512 && SD == 512 &&
+                                 (F == LatentFormat::kFp8Block || F == LatentFormat::kFp4Block);
+
+// One warp's two groups of eight heads, 128 columns apiece. Each
+// lane owns two columns of each of 16 MMA fragments for two heads.
+struct PrefillFragment {
+  float maximum[2], sum[2], values[16][4];
+};
+
+template <int KV, int SD, bool kListed, LatentFormat F, int kGroup, bool kStaged,
+          bool kCompensate, bool kDirect>
+__device__ __forceinline__ void attn_flash_walk(
     const uint16_t* __restrict__ q_tilde, const uint8_t* __restrict__ latent,
     const float* __restrict__ latent_scale,
     const int32_t* __restrict__ req_ids, const int64_t* __restrict__ pos,
@@ -2665,16 +2946,23 @@ __global__ __launch_bounds__(dense::kThreads, (attn_flash_min_blocks<KV, SD, kLi
     float* __restrict__ l_ws, float* __restrict__ c_ws, int32_t* __restrict__ tickets,
     float* __restrict__ mg_ws, float* __restrict__ lg_ws, float* __restrict__ cg_ws, int pair_splits,
     const uint8_t* __restrict__ stage_rows, const int32_t* __restrict__ stage_slot_of,
-    const int32_t* __restrict__ stage_state, int stage_tokens) {
-  dgpp_pdl_wait();
+    const int32_t* __restrict__ stage_state, int stage_tokens, PrefillFragment* result) {
   static_assert(!kStaged || (kListed && kGroup == 1), "the staged form is the listed kernel's, a partial per split");
   constexpr int NTOK = kListed ? 16 : dense::kTile;  // tokens per tile (per slab when listed)
   constexpr size_t kStageRowBytes = latent_cache_row_bytes(LatentFormat::kBf16, KV, SD - KV);
   // Uniform across the grid: the staging kernels ran before this one.
   const bool staged = kStaged && stage_state[kStageOk] != 0;
   using G = dense::Geo<KV, SD, NTOK>;
-  constexpr int SQ = G::SQ, CW = G::CW, NT = G::NT, KW = G::KW, KS = G::KS, XF = G::XF;
-  constexpr int M = dense::kM;
+  constexpr bool kPipe = kPipelineListed<KV, SD, F, kStaged>;
+  static_assert(!kCompensate || kPipe);
+  constexpr int SQ = kPipe ? SD : G::SQ, CW = G::CW, NT = G::NT, KW = G::KW, KS = G::KS, XF = G::XF;
+  // Permute 16-byte vectors within each 128-byte line. Both ldmatrix
+  // orientations then visit distinct banks without padding staged rows.
+  const auto tile_col = [](int row, int col) {
+    if constexpr (kPipe) return col ^ ((row & 7) * 8);
+    return col;
+  };
+  constexpr int M = kPipe ? 16 : dense::kM;
   constexpr size_t kRowBytes = latent_cache_row_bytes(F, KV, SD - KV);
   constexpr int JT = NTOK / 8;    // n8 tiles of tokens in S
   constexpr int KK = NTOK / 16;   // k16 steps of tokens in P.L
@@ -2686,7 +2974,8 @@ __global__ __launch_bounds__(dense::kThreads, (attn_flash_min_blocks<KV, SD, kLi
   const int slab = warp / 4, quarter = warp % 4;
   const int r = lane / 4, cc = (lane % 4) * 2;
   const int total_m = rows * local_heads;
-  // The block's layout. A block is two slabs of sixteen M-rows, and a slab
+  // The pipelined form has one slab of sixteen M-rows per block.
+  // Otherwise a block holds two slabs of sixteen M-rows, and a slab
   // walks one split of its rows' selection. Rows paired (the grid's x a
   // pair of slabs, its y a split): the slabs are consecutive sixteens of
   // M-rows on the same split. Splits paired (listed form, pair_splits, the
@@ -2697,11 +2986,11 @@ __global__ __launch_bounds__(dense::kThreads, (attn_flash_min_blocks<KV, SD, kLi
   // launch ran as two rounds of blocks; paired by split they are 48). A
   // slab's arithmetic is its own rows and its own split's tokens either
   // way, so a row's partials are bit for bit the same in both layouts.
-  const bool pair = kListed && kGroup == 1 && pair_splits != 0;
+  const bool pair = !kPipe && kListed && kGroup == 1 && pair_splits != 0;
   const int m0 = pair ? blockIdx.x * 16 : blockIdx.x * M;
   const int slab_m0 = pair ? m0 : m0 + slab * 16;  // this slab's first M-row
   const int s = pair ? blockIdx.y * 2 + slab : blockIdx.y;  // this slab's split
-  uint16_t* sL = kListed ? sLall + slab * NTOK * SQ : sLall;
+  uint16_t* const first = kListed ? sLall + slab * NTOK * SQ : sLall;
 
   // The lane's two M-rows (slab rows r and r+8): validity and positions.
   const int m_lo = slab_m0 + r;
@@ -2743,7 +3032,7 @@ __global__ __launch_bounds__(dense::kThreads, (attn_flash_min_blocks<KV, SD, kLi
   // The block's tile count: the longer slab's (listed) or the shared range's.
   int n_tiles = (t_end - t_begin + NTOK - 1) / NTOK;
   if (n_tiles < 0) n_tiles = 0;
-  if constexpr (kListed) {
+  if constexpr (kListed && !kPipe) {
     // Both slabs must run the same number of barrier rounds.
     __shared__ int s_tiles[2];
     if (threadIdx.x % 128 == 0) s_tiles[slab] = n_tiles;
@@ -2783,7 +3072,8 @@ __global__ __launch_bounds__(dense::kThreads, (attn_flash_min_blocks<KV, SD, kLi
   // halves whose loads issue together; the second block on the SM covers
   // the latency. The rows decoded and their placement are unchanged:
   // bitwise the previous walk.
-  constexpr int kAddrRound = 512;
+  // One address per thread covers the usual eight 16-key tiles.
+  constexpr int kAddrRound = kPipe ? 128 : 512;
   constexpr int kTilesPerRound = kAddrRound / NTOK;
   constexpr int GTHREADS = kListed ? 128 : dense::kThreads;  // the gather's threads (per slab when listed)
   constexpr int TPT = NTOK * (SD / 8) / GTHREADS;              // uint4 per thread per tile
@@ -2793,7 +3083,7 @@ __global__ __launch_bounds__(dense::kThreads, (attn_flash_min_blocks<KV, SD, kLi
   // two rows and 2,048 selected tokens.)
   constexpr int HALF = (TPT + 3) / 4;
   static_assert(NTOK * (SD / 8) % GTHREADS == 0, "the gather's uint4s divide its threads");
-  __shared__ int32_t s_phys[2][kListed ? kAddrRound : 1];
+  __shared__ int32_t s_phys[kPipe ? 1 : 2][kListed ? kAddrRound : 1];
   const int gtid = threadIdx.x % GTHREADS;
   const auto resolve_round = [&](int t_round0) {
     if constexpr (kListed) {
@@ -2871,7 +3161,7 @@ __global__ __launch_bounds__(dense::kThreads, (attn_flash_min_blocks<KV, SD, kLi
         if (h + k >= TPT) break;
         const int idx = gtid + (h + k) * GTHREADS;
         const int tt = idx / (SD / 8), c8 = idx % (SD / 8);
-        *reinterpret_cast<uint4*>(sL + tt * SQ + c8 * 8) = val[k];
+        *reinterpret_cast<uint4*>(first + tt * SQ + tile_col(tt, c8 * 8)) = val[k];
       }
     }
   };
@@ -2917,23 +3207,54 @@ __global__ __launch_bounds__(dense::kThreads, (attn_flash_min_blocks<KV, SD, kLi
     }
     fetch_tile(tile, from_stage);
   };
+  // The staged rows are aligned BF16. Each thread moves eight vectors
+  // directly into the alternate slab. Short tails and unmapped rows use
+  // cp.async zero fill, with the source address kept inside the copy.
+  const auto copy_staged = [&](int tile) {
+    if constexpr (kPipe) {
+      uint16_t* dst = first + (tile % 2) * NTOK * SQ;
+      const int col = (gtid % (SD / 8)) * 8;
+#pragma unroll
+      for (int i = 0; i < TPT; ++i) {
+        const int tt = (gtid + i * GTHREADS) / (SD / 8);
+        const int slot = s_phys[0][(tile % kTilesPerRound) * NTOK + tt];
+        const uint8_t* src = stage_rows + int64_t(max(0, slot)) * kStageRowBytes + col * 2;
+        const unsigned addr = __cvta_generic_to_shared(dst + tt * SQ + tile_col(tt, col));
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;"
+                     : : "r"(addr), "l"(src), "r"(slot >= 0 ? 16 : 0) : "memory");
+      }
+      asm volatile("cp.async.commit_group;" : : : "memory");
+    }
+  };
   resolve_round(t_begin);
 
   for (int tile = 0; tile < n_tiles; ++tile) {
     const int t0 = t_begin + tile * NTOK;
     const int n = max(0, min(NTOK, t_end - t0));  // this slab's live tokens
     (void)t0;  // the dense mask reads it
-    if (tile > 0 && tile % kTilesPerRound == 0) resolve_round(t0);  // the round's addresses, ahead of its first fetch
-    __syncthreads();  // the previous tile's readers are done; the round's addresses landed
-    if constexpr (kStaged) {
-      if (staged)
-        gather_tile(tile, std::true_type{});
-      else
-        gather_tile(tile, std::false_type{});
+    const uint16_t* sL = first;
+    if (tile > 0 && tile % kTilesPerRound == 0) resolve_round(t0);
+    if (kPipe && staged) {
+      if (tile % kTilesPerRound == 0) {
+        __syncthreads();  // the address round is ready
+        copy_staged(tile);
+      }
+      asm volatile("cp.async.wait_group 0;" : : : "memory");
+      __syncthreads();  // the current slab is ready and the other can be reused
+      sL += (tile % 2) * NTOK * SQ;
+      if (tile + 1 < n_tiles && (tile + 1) % kTilesPerRound != 0) copy_staged(tile + 1);
     } else {
-      gather_tile(tile, std::false_type{});
+      __syncthreads();
+      if constexpr (kStaged && !kPipe) {
+        if (staged)
+          gather_tile(tile, std::true_type{});
+        else
+          gather_tile(tile, std::false_type{});
+      } else {
+        gather_tile(tile, std::false_type{});
+      }
+      __syncthreads();
     }
-    __syncthreads();
 
     // S partial over this warp's k-quarter: 16 rows x NTOK tokens.
     float sp[JT][4];
@@ -2943,35 +3264,50 @@ __global__ __launch_bounds__(dense::kThreads, (attn_flash_min_blocks<KV, SD, kLi
     for (int ks = 0; ks < KS; ++ks) {
       const int k0 = quarter * KW + ks * 16;
       const uint32_t a0 = qa[ks][0], a1 = qa[ks][1], a2 = qa[ks][2], a3 = qa[ks][3];
+      if constexpr (kPipe) {
+        // Two n8 operands. Each group of eight lanes supplies the
+        // address of one 8x8 quadrant of the 16-token key matrix.
+        const int token = lane / 16 * 8 + lane % 8;
+        const unsigned addr = __cvta_generic_to_shared(sL + token * SQ + tile_col(token, k0 + (lane / 8 % 2) * 8));
+        uint32_t b[4];
+        asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                     : "=r"(b[0]), "=r"(b[1]), "=r"(b[2]), "=r"(b[3]) : "r"(addr) : "memory");
+        mma_bf16_16816(sp[0], a0, a1, a2, a3, b[0], b[1]);
+        mma_bf16_16816(sp[1], a0, a1, a2, a3, b[2], b[3]);
+      } else {
 #pragma unroll
-      for (int j = 0; j < JT; ++j) {
-        const int tn = j * 8 + r;  // token within the tile (the n index)
-        const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&sL[tn * SQ + k0 + cc]);
-        const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&sL[tn * SQ + k0 + cc + 8]);
-        mma_bf16_16816(sp[j], a0, a1, a2, a3, b0, b1);
+        for (int j = 0; j < JT; ++j) {
+          const int tn = j * 8 + r;  // token within the tile (the n index)
+          const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&sL[tn * SQ + k0 + cc]);
+          const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&sL[tn * SQ + k0 + cc + 8]);
+          mma_bf16_16816(sp[j], a0, a1, a2, a3, b0, b1);
+        }
       }
     }
     // Exchange: every warp of the slab sums the four quarters in the same
     // order, so the slab's warps hold bitwise-identical S.
-    float* mine = sX + warp * XF + lane * (JT * 4);
+    constexpr int lane_stride = kPipe ? 4 : JT * 4, tile_stride = kPipe ? 32 * 4 : 4;
+    float* mine = sX + warp * XF + lane * lane_stride;
 #pragma unroll
     for (int j = 0; j < JT; ++j) {
-      mine[j * 4 + 0] = sp[j][0];
-      mine[j * 4 + 1] = sp[j][1];
-      mine[j * 4 + 2] = sp[j][2];
-      mine[j * 4 + 3] = sp[j][3];
+      if constexpr (kPipe) {
+        *reinterpret_cast<float4*>(mine + j * tile_stride) = make_float4(sp[j][0], sp[j][1], sp[j][2], sp[j][3]);
+      } else {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) mine[j * tile_stride + i] = sp[j][i];
+      }
     }
     __syncthreads();
     float sc[JT][4];
 #pragma unroll
     for (int j = 0; j < JT; ++j) {
+      const float* q0 = sX + slab * 4 * XF + lane * lane_stride + j * tile_stride;
 #pragma unroll
       for (int i = 0; i < 4; ++i) {
-        const float* q0 = sX + (slab * 4 + 0) * XF + lane * (JT * 4) + j * 4 + i;
-        float v = q0[0];
-        v += q0[1 * XF];
-        v += q0[2 * XF];
-        v += q0[3 * XF];
+        float v = q0[i];
+        v += q0[XF + i];
+        v += q0[2 * XF + i];
+        v += q0[3 * XF + i];
         sc[j][i] = v;
       }
     }
@@ -3003,7 +3339,11 @@ __global__ __launch_bounds__(dense::kThreads, (attn_flash_min_blocks<KV, SD, kLi
     const float rs_lo = mn_lo == -INFINITY ? 1.f : expf(m_lo_run - mn_lo);
     const float rs_hi = mn_hi == -INFINITY ? 1.f : expf(m_hi_run - mn_hi);
     // Probabilities: fp32 for l, bf16 for the c accumulation (the pin).
-    uint32_t pa[KK][4];
+    // An empty row has a maximum of -infinity. A finite shift keeps
+    // exp(-infinity) exactly zero without testing each masked score.
+    const float shift_lo = mn_lo == -INFINITY ? 0.f : mn_lo;
+    const float shift_hi = mn_hi == -INFINITY ? 0.f : mn_hi;
+    uint32_t pa[KK][4], residual[4];
     float la_lo = 0.f, la_hi = 0.f;
 #pragma unroll
     for (int j = 0; j < JT; ++j) {
@@ -3011,17 +3351,26 @@ __global__ __launch_bounds__(dense::kThreads, (attn_flash_min_blocks<KV, SD, kLi
 #pragma unroll
       for (int i = 0; i < 4; ++i) {
         const bool hi = i >= 2;
-        const float mn = hi ? mn_hi : mn_lo;
-        pv[i] = (sc[j][i] == -INFINITY) ? 0.f : expf(sc[j][i] - mn);
+        const float mn = hi ? shift_hi : shift_lo;
+        pv[i] = expf(sc[j][i] - mn);
         if (hi) la_hi += pv[i]; else la_lo += pv[i];
       }
-      const uint32_t lo01 = uint32_t(float_to_bf16_bits(pv[0])) |
-                            (uint32_t(float_to_bf16_bits(pv[1])) << 16);
-      const uint32_t hi01 = uint32_t(float_to_bf16_bits(pv[2])) |
-                            (uint32_t(float_to_bf16_bits(pv[3])) << 16);
-      // k16 step kk = j / 2 holds n8 tiles 2kk (regs 0,1) and 2kk+1 (2,3).
+      uint32_t lo01, hi01;
+      asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(lo01) : "f"(pv[1]), "f"(pv[0]));
+      asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(hi01) : "f"(pv[3]), "f"(pv[2]));
       pa[j / 2][(j % 2) * 2 + 0] = lo01;
       pa[j / 2][(j % 2) * 2 + 1] = hi01;
+      if constexpr (kCompensate) {
+        // Keep the low part alongside P until both products have
+        // consumed the same value fragment. No second cache read.
+        static_assert(KK == 1 && JT == 2);
+        const float r0 = pv[0] - __uint_as_float(lo01 << 16);
+        const float r1 = pv[1] - __uint_as_float(lo01 & 0xffff0000u);
+        const float r2 = pv[2] - __uint_as_float(hi01 << 16);
+        const float r3 = pv[3] - __uint_as_float(hi01 & 0xffff0000u);
+        asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(residual[2 * j]) : "f"(r1), "f"(r0));
+        asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(residual[2 * j + 1]) : "f"(r3), "f"(r2));
+      }
     }
     la_lo += __shfl_xor_sync(~0u, la_lo, 1);
     la_lo += __shfl_xor_sync(~0u, la_lo, 2);
@@ -3041,15 +3390,45 @@ __global__ __launch_bounds__(dense::kThreads, (attn_flash_min_blocks<KV, SD, kLi
     }
 #pragma unroll
     for (int kk = 0; kk < KK; ++kk) {
-      const int tb = kk * 16 + cc;  // the fragment's first token (k index)
+      if constexpr (kPipe) {
 #pragma unroll
-      for (int j = 0; j < NT; ++j) {
-        const int d = quarter * CW + j * 8 + r;  // output column (n index)
-        const uint32_t b0 = uint32_t(sL[tb * SQ + d]) | (uint32_t(sL[(tb + 1) * SQ + d]) << 16);
-        const uint32_t b1 = uint32_t(sL[(tb + 8) * SQ + d]) | (uint32_t(sL[(tb + 9) * SQ + d]) << 16);
-        mma_bf16_16816(acc[j], pa[kk][0], pa[kk][1], pa[kk][2], pa[kk][3], b0, b1);
+        for (int j = 0; j < NT; j += 2) {
+          const int col = quarter * CW + j * 8 + lane / 16 * 8;
+          const unsigned addr = __cvta_generic_to_shared(sL + (lane % 16) * SQ + tile_col(lane % 16, col));
+          uint32_t b[4];
+          asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
+                       : "=r"(b[0]), "=r"(b[1]), "=r"(b[2]), "=r"(b[3]) : "r"(addr) : "memory");
+          mma_bf16_16816(acc[j], pa[kk][0], pa[kk][1], pa[kk][2], pa[kk][3], b[0], b[1]);
+          mma_bf16_16816(acc[j + 1], pa[kk][0], pa[kk][1], pa[kk][2], pa[kk][3], b[2], b[3]);
+          if constexpr (kCompensate) {
+            mma_bf16_16816(acc[j], residual[0], residual[1], residual[2], residual[3], b[0], b[1]);
+            mma_bf16_16816(acc[j + 1], residual[0], residual[1], residual[2], residual[3], b[2], b[3]);
+          }
+        }
+      } else {
+        const int tb = kk * 16 + cc;  // the fragment's first token (k index)
+#pragma unroll
+        for (int j = 0; j < NT; ++j) {
+          const int d = quarter * CW + j * 8 + r;  // output column (n index)
+          const uint32_t b0 = uint32_t(sL[tb * SQ + d]) | (uint32_t(sL[(tb + 1) * SQ + d]) << 16);
+          const uint32_t b1 = uint32_t(sL[(tb + 8) * SQ + d]) | (uint32_t(sL[(tb + 9) * SQ + d]) << 16);
+          mma_bf16_16816(acc[j], pa[kk][0], pa[kk][1], pa[kk][2], pa[kk][3], b0, b1);
+        }
       }
     }
+  }
+
+  if constexpr (kDirect) {
+    static_assert(kPipe && kGroup == 1 && NT == 16);
+    result->maximum[0] = m_lo_run;
+    result->maximum[1] = m_hi_run;
+    result->sum[0] = l_lo;
+    result->sum[1] = l_hi;
+#pragma unroll
+    for (int j = 0; j < NT; ++j)
+#pragma unroll
+      for (int i = 0; i < 4; ++i) result->values[j][i] = acc[j][i];
+    return;
   }
 
   // Publish the split partials in the combine kernel's layout.
@@ -3188,6 +3567,29 @@ __global__ __launch_bounds__(dense::kThreads, (attn_flash_min_blocks<KV, SD, kLi
       asm volatile("discard.global.L2 [%0], 128;" ::"l"(row + line * 32) : "memory");
     }
   }
+}
+
+template <int KV, int SD, bool kListed, LatentFormat F, int kGroup = 1, bool kStaged = false,
+          bool kCompensate = false>
+__global__ __launch_bounds__((kPipelineListed<KV, SD, F, kStaged> ? 128 : dense::kThreads),
+                             (attn_flash_min_blocks<KV, SD, kListed>()))
+void attn_flash_kernel(
+    const uint16_t* __restrict__ q_tilde, const uint8_t* __restrict__ latent,
+    const float* __restrict__ latent_scale,
+    const int32_t* __restrict__ req_ids, const int64_t* __restrict__ pos,
+    const int32_t* __restrict__ topk, int topk_stride,
+    const int32_t* __restrict__ counts, int rows, int n_split, int local_heads,
+    int block_tokens, const int32_t* __restrict__ block_tables,
+    int blocks_per_request, int blocks_total, float scale, float* __restrict__ m_ws,
+    float* __restrict__ l_ws, float* __restrict__ c_ws, int32_t* __restrict__ tickets,
+    float* __restrict__ mg_ws, float* __restrict__ lg_ws, float* __restrict__ cg_ws, int pair_splits,
+    const uint8_t* __restrict__ stage_rows, const int32_t* __restrict__ stage_slot_of,
+    const int32_t* __restrict__ stage_state, int stage_tokens) {
+  dgpp_pdl_wait();
+  attn_flash_walk<KV, SD, kListed, F, kGroup, kStaged, kCompensate, false>(
+      q_tilde, latent, latent_scale, req_ids, pos, topk, topk_stride, counts, rows, n_split, local_heads,
+      block_tokens, block_tables, blocks_per_request, blocks_total, scale, m_ws, l_ws, c_ws, tickets, mg_ws,
+      lg_ws, cg_ws, pair_splits, stage_rows, stage_slot_of, stage_state, stage_tokens, nullptr);
 }
 
 // ---- the staged copy of a launch's distinct rows (dsa_attn_listed_staged) ----
@@ -3844,6 +4246,9 @@ void dsa_prepare_kernel_smem() {
     opt_in(std::integral_constant<LatentFormat, LatentFormat::kFp4>{});
     opt_in(std::integral_constant<LatentFormat, LatentFormat::kFp8Block>{});
     opt_in(std::integral_constant<LatentFormat, LatentFormat::kFp4Block>{});
+    DGPP_CUDA_OK(cudaFuncSetAttribute(
+        attn_flash_kernel<512, 512, true, LatentFormat::kFp4Block, 1, true, true>,
+        cudaFuncAttributeMaxDynamicSharedMemorySize, int(dense::Geo<512, 512, 16>::smem_bytes)));
   }
 }
 
@@ -4583,6 +4988,7 @@ struct AttnStage {
   const int32_t* slot_of = nullptr;  // [tokens]: a listed token's row in the copy
   const int32_t* state = nullptr;    // [kStageDistinct], [kStageOk]
   int tokens = 0;                    // the tokens slot_of covers
+  bool compensate_probs = false;
 };
 
 template <int KV, int SD, bool kListed, LatentFormat F, int kGroup, bool kStaged>
@@ -4597,12 +5003,23 @@ void launch_attn_flash_variant(dim3 grid, const void* q_tilde,
                                int32_t* tickets, float* mg_ws, float* lg_ws, float* cg_ws,
                                cudaStream_t stream, int pair_splits, const AttnStage& stage) {
   constexpr size_t kSmem = dense::Geo<KV, SD, kListed ? 16 : dense::kTile>::smem_bytes;
-  attn_flash_kernel<KV, SD, kListed, F, kGroup, kStaged><<<grid, dense::kThreads, kSmem, stream>>>(
-      static_cast<const uint16_t*>(q_tilde),
-      static_cast<const uint8_t*>(latent_cache), latent_scale, req_ids, pos, topk,
-      topk_stride, counts, rows, n_split, local_heads, block_tokens, block_tables,
-      blocks_per_request, blocks_total, scale, m_ws, l_ws, c_ws, tickets, mg_ws, lg_ws, cg_ws, pair_splits,
-      stage.rows, stage.slot_of, stage.state, stage.tokens);
+  constexpr bool kPipe = kPipelineListed<KV, SD, F, kStaged>;
+  if constexpr (kPipe) {
+    grid = dim3(rows * (local_heads / 16), n_split);
+    pair_splits = 0;
+  }
+  constexpr int threads = kPipe ? 128 : dense::kThreads;
+  const auto launch = [&](auto compensate) {
+    attn_flash_kernel<KV, SD, kListed, F, kGroup, kStaged, decltype(compensate)::value>
+        <<<grid, threads, kSmem, stream>>>(
+            static_cast<const uint16_t*>(q_tilde), static_cast<const uint8_t*>(latent_cache), latent_scale,
+            req_ids, pos, topk, topk_stride, counts, rows, n_split, local_heads, block_tokens, block_tables,
+            blocks_per_request, blocks_total, scale, m_ws, l_ws, c_ws, tickets, mg_ws, lg_ws, cg_ws, pair_splits,
+            stage.rows, stage.slot_of, stage.state, stage.tokens);
+  };
+  if constexpr (kPipe && F == LatentFormat::kFp4Block)
+    if (stage.compensate_probs) return launch(std::true_type{});
+  launch(std::false_type{});
 }
 
 template <int KV, int SD, bool kListed, int kGroup, bool kStaged>
@@ -4688,6 +5105,28 @@ bool launch_attn_flash(const void* q_tilde, const void* latent_cache,
     DGPP_CUDA_OK(cudaErrorInvalidValue);
   if (latent_format_has_row_scale(format) && latent_scale == nullptr)
     throw std::invalid_argument("dsa attention: a quantized cache needs its scales");
+  if constexpr (kListed) {
+    // The TP4 Flash window and compressed list fit one 16-key tile per
+    // split. Keep the regular kernel for longer lists (including the
+    // draft window), single rows and non-grouped or staged attention.
+    // A single request often verifies just two or three rows. Even those
+    // launches have enough splits to benefit from compact partials.
+    if (group == kAttnSplitGroup && local_heads == 16 && kv_lora == 512 && rope == 0 && rows >= 2 &&
+        rows <= 128 && n_split <= 32 && topk_stride > 0 && topk_stride <= 16 * n_split &&
+        (reinterpret_cast<uintptr_t>(c_ws) & 15u) == 0 &&
+        (format == LatentFormat::kFp8Block || format == LatentFormat::kFp4Block)) {
+      auto launch = [&]<LatentFormat F>() {
+        launch_listed_grouped<F>(q_tilde, latent_cache, req_ids, topk, topk_stride, counts, rows,
+                                 n_split, block_tokens, block_tables, blocks_per_request,
+                                 blocks_total, scale, c_ws, mg_ws, lg_ws, cg_ws, stream);
+      };
+      if (format == LatentFormat::kFp8Block)
+        launch.template operator()<LatentFormat::kFp8Block>();
+      else
+        launch.template operator()<LatentFormat::kFp4Block>();
+      return true;
+    }
+  }
   dsa_prepare_kernel_smem();
   const int total_m = rows * local_heads;
   // The splits pair (see the kernel's layout note) when the slabs are an odd
@@ -4808,6 +5247,150 @@ size_t dsa_attn_stage_bytes(int64_t tokens, int slots, int score_width) {
   return stage_layout(tokens, slots, score_width).total;
 }
 
+namespace {
+AttnStage stage_attention(const void* latent_cache, int32_t req, const int32_t* topk, int topk_stride,
+                          const int32_t* counts, int kv_lora, int block_tokens, const int32_t* block_tables,
+                          int blocks_per_request, cudaStream_t stream, LatentFormat format,
+                          const float* latent_scale, int rope, int blocks_total, void* stage_ws,
+                          int64_t stage_tokens, int stage_slots, DsaStageChunk chunk, bool compensate_probs) {
+  const StageLayout L = stage_layout(stage_tokens, stage_slots, kv_lora + rope);
+  auto* base = static_cast<uint8_t*>(stage_ws);
+  auto* bitmap = reinterpret_cast<uint32_t*>(base);
+  auto* slot_of = reinterpret_cast<int32_t*>(base + L.off_slot_of);
+  auto* slot_token = reinterpret_cast<int32_t*>(base + L.off_slot_token);
+  auto* state = reinterpret_cast<int32_t*>(base + L.off_state);
+  uint8_t* stage_rows = base + L.off_rows;
+  // A token past the request's table row has no cache row: it is not
+  // staged, and the attention's resolve zero-fills and records it as the
+  // unstaged gather does.
+  const int tokens = static_cast<int>(std::min<int64_t>(stage_tokens, int64_t(blocks_per_request) * block_tokens));
+  if (chunk.offset == 0) {
+    const int words = (tokens + 31) / 32;
+    attn_stage_mark_kernel<<<unsigned(chunk.rows), 256, 0, stream>>>(topk, topk_stride, counts, bitmap, tokens);
+    DGPP_CUDA_OK(cudaGetLastError());
+    attn_stage_scan_kernel<<<1, kStageScanThreads, 0, stream>>>(bitmap, words, slot_of, slot_token, state, stage_slots);
+    DGPP_CUDA_OK(cudaGetLastError());
+    const int32_t* bt = block_tables + int64_t(req) * blocks_per_request;
+    // The rows' grid: two blocks an SM's worth, each walking its rounds of
+    // the distinct rows (their count is the device's to know).
+    const unsigned row_grid =
+        unsigned(std::min<int64_t>(96, (int64_t(stage_slots) + kStageRowsPerRound - 1) / kStageRowsPerRound));
+    if (rope == 64)
+      launch_stage_rows<512, 576>(format, row_grid, latent_cache, latent_scale, bt, block_tokens, blocks_per_request,
+                                  blocks_total, slot_token, state, stage_rows, stream);
+    else if (kv_lora == 512)
+      launch_stage_rows<512, 512>(format, row_grid, latent_cache, latent_scale, bt, block_tokens, blocks_per_request,
+                                  blocks_total, slot_token, state, stage_rows, stream);
+    else
+      launch_stage_rows<256, 256>(format, row_grid, latent_cache, latent_scale, bt, block_tokens, blocks_per_request,
+                                  blocks_total, slot_token, state, stage_rows, stream);
+  }
+  return {stage_rows, slot_of, state, tokens, compensate_probs};
+}
+
+template <bool Main>
+__global__ __launch_bounds__(128, 2) void attn_prefill_fp8_kernel(
+    const uint16_t* q, DsaPrefillSource main, DsaPrefillSource window, AttnStage m, AttnStage w,
+    int rows, int heads, float scale, const float* sink, const int64_t* positions,
+    const float* inv_freq, uint8_t* out, uint8_t* scales) {
+  dgpp_pdl_wait();
+  constexpr int D = 512;
+  const int first = blockIdx.x * 16, row = first / heads, head = first % heads;
+  const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+  const int r = lane / 4, pair = (lane % 4) * 2;
+
+  // Each invocation keeps the unnormalized partial in the same MMA
+  // registers that the split path would have published to global memory.
+  const auto walk = [&]<LatentFormat F, bool Compensate>(DsaPrefillSource src, AttnStage stage,
+                                                         PrefillFragment& result) {
+    attn_flash_walk<D, D, true, F, 1, true, Compensate, true>(
+        q, src.cache, nullptr, src.requests, nullptr, src.list, src.stride, src.counts, rows, 1, heads,
+        src.block_tokens, src.table, src.blocks, src.blocks, scale, nullptr, nullptr, nullptr, nullptr,
+        nullptr, nullptr, nullptr, 0, stage.rows, stage.slot_of, stage.state, stage.tokens, &result);
+    __syncthreads();
+  };
+  PrefillFragment a{}, b;
+  if constexpr (Main) walk.template operator()<LatentFormat::kFp4Block, true>(main, m, a);
+  walk.template operator()<LatentFormat::kFp8Block, false>(window, w, b);
+
+  // Reuse the two 16-key slabs for the merged heads. An XOR of the
+  // four row groups spreads the warp's float2 stores across banks.
+  extern __shared__ __align__(16) uint8_t dsmem[];
+  float* merged = reinterpret_cast<float*>(dsmem);
+#pragma unroll
+  for (int hi = 0; hi < 2; ++hi) {
+    const int h = r + hi * 8;
+    const float ma = Main ? a.maximum[hi] : -INFINITY, mb = b.maximum[hi];
+    const float peak = fmaxf(ma, mb);
+    const float wa = ma == -INFINITY ? 0.f : expf(ma - peak);
+    const float wb = mb == -INFINITY ? 0.f : expf(mb - peak);
+    // Keep the same two rounding points and source order as the finish
+    // for split partials, regardless of which multiply NVCC contracts.
+    float den = __fmaf_rn(wb, b.sum[hi], __fmul_rn(wa, a.sum[hi]));
+    if (peak != -INFINITY) den += expf(sink[head + h] - peak);
+#pragma unroll
+    for (int j = 0; j < 16; ++j) {
+      float values[2];
+#pragma unroll
+      for (int k = 0; k < 2; ++k) {
+        const int e = hi * 2 + k;
+        const float num = __fmaf_rn(wb, b.values[j][e], __fmul_rn(wa, a.values[j][e]));
+        values[k] = peak == -INFINITY ? 0.f : num / den;
+      }
+      const int col = warp * 128 + j * 8 + pair;
+      *reinterpret_cast<float2*>(merged + h * D + (col ^ ((h & 3) * 8))) = make_float2(values[0], values[1]);
+    }
+  }
+  __syncthreads();
+
+  // Consecutive groups of eight lanes now own a full 32-value scale
+  // block. Round before and after inverse RoPE as in the scalar path.
+  const int64_t p = positions[row];
+#pragma unroll 4
+  for (int i = 0; i < 16; ++i) {
+    const int h = warp * 4 + i / 4, col = (i % 4) * 128 + lane * 4;
+    const int64_t offset = int64_t(first + h) * D + col;
+    const float* v = merged + h * D + (col ^ ((h & 3) * 8));
+    uint16_t bits[4];
+#pragma unroll
+    for (int e = 0; e < 4; ++e) bits[e] = float_to_bf16_bits(v[e]);
+    if (p < 0) {
+      reinterpret_cast<uint32_t*>(out)[offset / 4] = 0;
+      if (col % 32 == 0) scales[offset / 32] = latent_fp8_block_scale_byte(0.f);
+    } else {
+      csa2_inverse_head(bits, col, p, inv_freq);
+      csa2_store_fp8(bits, col, out, scales, offset);
+    }
+  }
+}
+
+}  // namespace
+
+void dsa_attn_prefill_fp8(const uint16_t* queries, const DsaPrefillSource* main, const DsaPrefillSource& window,
+                          int rows, int heads, float scale, DsaStageChunk chunk, const float* sink,
+                          const int64_t* positions, const float* inv_freq, uint8_t* out, uint8_t* scales,
+                          cudaStream_t stream) {
+  if (rows <= 0) return;
+  if (heads <= 0 || heads % 16 != 0 || chunk.offset < 0 || chunk.rows < rows || chunk.offset > chunk.rows - rows)
+    throw std::invalid_argument("dsa prefill: invalid query geometry");
+  const auto stage = [&](const DsaPrefillSource& x, LatentFormat format) {
+    return stage_attention(x.cache, x.request, x.list, x.stride, x.counts, 512, x.block_tokens, x.table,
+                           x.blocks, stream, format, nullptr, 0, x.blocks, x.workspace, x.tokens, x.slots,
+                           chunk, format == LatentFormat::kFp4Block);
+  };
+  const AttnStage w = stage(window, LatentFormat::kFp8Block);
+  const AttnStage m = main ? stage(*main, LatentFormat::kFp4Block) : AttnStage{};
+  const auto run = [&]<bool Main>() {
+    constexpr int shared = 2 * 16 * 512 * sizeof(uint16_t) + 4 * dense::Geo<512, 512, 16>::XF * sizeof(float);
+    attn_prefill_fp8_kernel<Main><<<rows * (heads / 16), 128, shared, stream>>>(
+        queries, main ? *main : DsaPrefillSource{}, window, m, w, rows, heads, scale, sink, positions, inv_freq,
+        out, scales);
+    DGPP_CUDA_OK(cudaGetLastError());
+  };
+  if (main) run.operator()<true>();
+  else run.operator()<false>();
+}
+
 bool dsa_attn_listed_staged(const void* q_tilde, const void* latent_cache, int32_t req,
                             const int32_t* req_ids, const int32_t* topk, int topk_stride,
                             const int32_t* counts, int rows, int n_split, int local_heads,
@@ -4815,8 +5398,11 @@ bool dsa_attn_listed_staged(const void* q_tilde, const void* latent_cache, int32
                             int blocks_per_request, float scale, float* m_ws, float* l_ws,
                             float* c_ws, cudaStream_t stream, LatentFormat format,
                             const float* latent_scale, int rope, int blocks_total, void* stage_ws,
-                            int64_t stage_tokens, int stage_slots) {
+                            int64_t stage_tokens, int stage_slots, DsaStageChunk chunk, bool compensate_probs) {
   if (rows <= 0) return true;
+  if (chunk.rows == 0) chunk.rows = rows;
+  if (chunk.offset < 0 || chunk.rows < rows || chunk.offset > chunk.rows - rows)
+    throw std::invalid_argument("dsa attention: tile outside the staged chunk");
   // The listed kernel's geometries over a quantized cache (a bf16 cache is
   // its own decoded copy); anything else is the caller's unstaged launch.
   if (stage_ws == nullptr || format == LatentFormat::kBf16) return false;
@@ -4829,37 +5415,9 @@ bool dsa_attn_listed_staged(const void* q_tilde, const void* latent_cache, int32
   if (latent_format_has_row_scale(format) && latent_scale == nullptr)
     throw std::invalid_argument("dsa attention: a quantized cache needs its scales");
   if (blocks_total < 0) blocks_total = blocks_per_request;
-  const StageLayout L = stage_layout(stage_tokens, stage_slots, kv_lora + rope);
-  auto* base = static_cast<uint8_t*>(stage_ws);
-  auto* bitmap = reinterpret_cast<uint32_t*>(base);
-  auto* slot_of = reinterpret_cast<int32_t*>(base + L.off_slot_of);
-  auto* slot_token = reinterpret_cast<int32_t*>(base + L.off_slot_token);
-  auto* state = reinterpret_cast<int32_t*>(base + L.off_state);
-  uint8_t* stage_rows = base + L.off_rows;
-  // A token past the request's table row has no cache row: it is not
-  // staged, and the attention's resolve zero-fills and records it as the
-  // unstaged gather does.
-  const int tokens = static_cast<int>(std::min<int64_t>(stage_tokens, int64_t(blocks_per_request) * block_tokens));
-  const int words = (tokens + 31) / 32;
-  attn_stage_mark_kernel<<<unsigned(rows), 256, 0, stream>>>(topk, topk_stride, counts, bitmap, tokens);
-  DGPP_CUDA_OK(cudaGetLastError());
-  attn_stage_scan_kernel<<<1, kStageScanThreads, 0, stream>>>(bitmap, words, slot_of, slot_token, state, stage_slots);
-  DGPP_CUDA_OK(cudaGetLastError());
-  const int32_t* bt = block_tables + int64_t(req) * blocks_per_request;
-  // The rows' grid: two blocks an SM's worth, each walking its rounds of
-  // the distinct rows (their count is the device's to know).
-  const unsigned row_grid =
-      unsigned(std::min<int64_t>(96, (int64_t(stage_slots) + kStageRowsPerRound - 1) / kStageRowsPerRound));
-  if (rope == 64)
-    launch_stage_rows<512, 576>(format, row_grid, latent_cache, latent_scale, bt, block_tokens, blocks_per_request,
-                                blocks_total, slot_token, state, stage_rows, stream);
-  else if (kv_lora == 512)
-    launch_stage_rows<512, 512>(format, row_grid, latent_cache, latent_scale, bt, block_tokens, blocks_per_request,
-                                blocks_total, slot_token, state, stage_rows, stream);
-  else
-    launch_stage_rows<256, 256>(format, row_grid, latent_cache, latent_scale, bt, block_tokens, blocks_per_request,
-                                blocks_total, slot_token, state, stage_rows, stream);
-  const AttnStage stage{stage_rows, slot_of, state, tokens};
+  const AttnStage stage = stage_attention(latent_cache, req, topk, topk_stride, counts, kv_lora, block_tokens,
+                                          block_tables, blocks_per_request, stream, format, latent_scale, rope,
+                                          blocks_total, stage_ws, stage_tokens, stage_slots, chunk, compensate_probs);
   return launch_attn_flash<true>(q_tilde, latent_cache, req_ids, nullptr, topk, topk_stride, counts, rows, n_split,
                                  local_heads, kv_lora, block_tokens, block_tables, blocks_per_request, scale, m_ws,
                                  l_ws, c_ws, stream, format, latent_scale, rope, blocks_total, 1, nullptr, nullptr,
