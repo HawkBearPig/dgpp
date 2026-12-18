@@ -618,6 +618,47 @@ time fell from 288.10 to 286.28 µs, a 0.63% difference. These synthetic
 workloads isolate the effect of ordering. They give no estimate of a
 gain from rescheduling dependent decode operations.
 
+## Campaign comparison
+
+The [four-node v2 deployment](../../deploy/cluster_ergo_exl3-3.08bpw-v2_w4.example.json)
+served the same 225 requests on December 15, 17 and 18. All three runs
+returned identical text, output lengths and finish reasons for each
+request. The December 18 run used the integrated build and disabled
+[proactive compaction](../configuration.md#linux-memory-compaction) on all
+four hosts. The comparison includes both changes.
+
+Each rate is the geometric mean of five class medians in engine decode
+tokens/s. Each median uses three repetitions. Changes use the unrounded
+rates. Positive values mean faster decode.
+
+| Clients | Dec 15 | Dec 17 | Dec 18 | Change from Dec 15 | Change from Dec 17 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| C1 | 45.45 | 44.93 | 45.39 | −0.13% | +1.02% |
+| C2 | 59.65 | 59.64 | 60.72 | +1.79% | +1.80% |
+| C4 | 78.45 | 79.23 | 79.58 | +1.44% | +0.44% |
+| C8 | 75.90 | 75.33 | 77.31 | +1.86% | +2.63% |
+
+At C1, chat measured 31.80, 30.90 and 31.73 tokens/s respectively.
+That puts December 18 **2.69% above December 17** and **0.21% below
+December 15**. The first chat reply after the math burst took 138,
+143 and 133 passes respectively.
+
+The change from December 17 to December 18 varied by prompt class.
+
+| Clients | Prose | Code | JSON | Math | Chat |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| C1 | +0.16% | +1.00% | +1.08% | +0.17% | +2.69% |
+| C2 | +0.83% | +2.47% | +2.55% | +2.36% | +0.81% |
+| C4 | −0.19% | +0.19% | +0.91% | +0.28% | +0.99% |
+| C8 | +2.67% | +1.79% | +3.19% | +4.03% | +1.48% |
+
+C4 prose fell from 66.58 to 66.46 tokens/s. Both runs took 132,
+139 and 140 steps across the three repetitions. Two repetitions were
+faster and the middle repetition was slower. These small differences
+describe the measured runs. Three samples per cell cannot establish
+whether they persist across launches. See the [benchmark tables](../benchmarks.md)
+for cold prefill, context scaling and the separate decode modes.
+
 ## Provenance
 
 All runs used target snapshot `4e6532c07de6` and draft snapshot
@@ -629,6 +670,7 @@ relative to the indicated base, excluding this write-up.
 | --- | --- | --- |
 | Earlier archive | `27cf659b2d6f` plus `ec1caecd2d5f` | `1d77400e5c898fe0d9fc9395286885daa1a93e8b949552b795771c095494464e` |
 | Later archive | `21bfd49b998c` | `cc85f2509d54765ecd12c58ef49f325f3f4467a8f2ed4bef1b1cc4043625d331` |
+| December 18 campaign | `bf6d5b72cca5` | `eea4062f4bab53cf93d17523a79ab286a046ba9955e7e2381de212e5bb01ad76` |
 | Proposal trace | `c767db8af199` plus instrumentation `b74bc9145a8c` | `f45592075e88a58f8ed6c747871d3efa92e9877ebafe63c26b2d3c0e4b915de5` |
 | Scheduler | `c767db8af199` plus patch `a11fd5954f2c` | `aae00f0f9e0bda39038016aaf3f2cab849541367a9ae8a3896e34292ebc0f079` |
 | Scheduler and residual kernels | `c767db8af199` plus patch `0e31f713115d` | `a98c7000ebb655c36e2c6577ca1702e21c55cb2b2fa561167b20f91f14d1f6a7` |
