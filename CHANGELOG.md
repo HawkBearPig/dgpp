@@ -3,6 +3,31 @@
 The history by milestone. `PLAN.md` has the milestones' exit gates;
 project procedures and design guidance live in `docs/`.
 
+## v0.4.7 — 2026-12-18
+
+- **DeepSeek-V4.1-Flash-1214 on four Sparks.** In the December 17
+  campaign, the geometric mean of five class medians at eight clients
+  rose from 189.89 in v0.4.6 to 257.69 engine decode tokens/s.
+  Single-client chat rose from 66.1 to 76.5 tokens/s. Cold 32K prefill
+  fell from 10.731 to 3.444 seconds. See the
+  [four-node results](docs/model_cards/DeepSeek-V4.1-Flash-1214.md#four-node-performance).
+- The native 1017 and 1214 templates share eight slots, a 1 GiB prefix
+  cache and per-request DSpark verification up to seven drafts. The
+  1017 EXL3 template keeps 16 slots and up to five drafts. Upgrade all
+  ranks before adopting the new templates. Existing resident images
+  and local Engram files keep their paths and formats.
+- Shared kernels reuse expert weights and batch projections. GLM-5.3
+  Mixed346 and GLM-5.3 Flash adjust draft depth to the number of live
+  requests. Qwen3.8 Flash-Next FP8 uses three drafts. The one-node
+  Qwen4 FP8 template explicitly leaves expert re-encoding off.
+- MXFP4 scale packing and two CSA2 prefill kernels now wait for their
+  inputs when launched with programmatic dependencies.
+- The [campaign](docs/benchmarks.md) covered 23 configurations. On
+  1214, HumanEval scored 160/164, GSM8K 294/300 and extraction 100/100.
+  Floating-point changes can alter greedy output. All five single-client
+  transcripts matched plain decoding on the new build, while 24 of 225
+  serving responses matched v0.4.6.
+
 ## v0.4.6 — 2026-12-16
 
 - **DeepSeek-V4.1-Flash-1214 serves eight active requests on four Sparks.**
