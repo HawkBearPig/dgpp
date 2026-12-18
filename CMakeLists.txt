@@ -393,6 +393,7 @@ target_link_libraries(dgpp_models_dory_layers
 dgpp_set_common(dgpp_models_dory_layers)
 
 add_library(dgpp_models_nemochonk STATIC
+  src/models/nemochonk/vision.cu
   src/models/nemochonk/loader.cpp
   src/models/nemochonk/forward.cpp)
 target_include_directories(dgpp_models_nemochonk PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -1257,7 +1258,7 @@ add_test(NAME tokenizer_patterns_test
 
 # Mistral-common v15 prompt fixtures on the real Tekken vocabulary.
 add_executable(nemochonk_test tests/host/nemochonk_test.cpp)
-target_link_libraries(nemochonk_test PRIVATE dgpp_models_nemochonk dgpp_text Threads::Threads)
+target_link_libraries(nemochonk_test PRIVATE dgpp_models_nemochonk dgpp_serve dgpp_text Threads::Threads)
 dgpp_set_common(nemochonk_test)
 add_test(NAME nemochonk_test COMMAND nemochonk_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/nemochonk_prompt_goldens.jsonl)
 set_tests_properties(nemochonk_test PROPERTIES SKIP_RETURN_CODE 2)

@@ -53,4 +53,7 @@ void gdp(const Batch&, const Gdp&, B* out, cudaStream_t);
 void append(const Batch&, SparseCache, Index, bool select, cudaStream_t);
 void causal_list(const Batch&, int32_t* selected, int32_t* counts, cudaStream_t);
 void cast_rows(const float* x, B* out, int count, cudaStream_t);
+// Join the four rank-major projection slices. With logits, each slice holds
+// the FP32 gate and BF16 latent projections. Otherwise it holds the BF16 output.
+void join_columns(const B* wire, int rows, B* output, float* logits, cudaStream_t);
 }  // namespace dgpp::nemo

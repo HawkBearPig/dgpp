@@ -14,6 +14,7 @@
 #include "kernels/moe_mxfp4.hpp"
 #include "kernels/nemochonk.hpp"
 #include "kernels/qsa.hpp"
+#include "models/nemochonk/vision.hpp"
 
 namespace {
 using namespace dgpp;
@@ -35,6 +36,42 @@ void check(bool ok, const char* message) {
 void sync() { DGPP_CUDA_OK(cudaDeviceSynchronize()); }
 float f(B x) { return bf16_bits_to_float(x); }
 B bf(float x) { return float_to_bf16_bits(x); }
+
+void test_pixtral_merge() {
+  constexpr int h = 2, w = 3, channels = 2048;
+  Buffer<B> in(h * w * 4 * channels), out(h * w * 4 * channels);
+  for (int i = 0; i < h * w * 4 * channels; ++i) in[i] = i;
+  pixtral_merge(in, out, 2 * w, h * w, nullptr);
+  sync();
+  for (int y = 0; y < 2 * h; ++y)
+    for (int x = 0; x < 2 * w; ++x)
+      for (int c = 0; c < channels; ++c) {
+        const int token = (y / 2) * w + x / 2;
+        check(out[4 * (token * channels + c) + 2 * (y % 2) + x % 2] == in[(y * 2 * w + x) * channels + c],
+              "Pixtral patch order differs from channel-major unfold");
+      }
+}
+
+void test_columns() {
+  constexpr int rows = 7;
+  Buffer<B> wire(rows * hidden), out(rows * hidden), down(rows * latent);
+  Buffer<float> gate(rows * experts);
+  for (int i = 0; i < rows * hidden; ++i) wire[i] = i;
+  join_columns(wire, rows, out, nullptr, nullptr);
+  join_columns(wire, rows, down, gate, nullptr);
+  sync();
+  constexpr int g = experts / ranks, l = latent / ranks, up = hidden / ranks;
+  for (int r = 0; r < ranks; ++r) {
+    const auto* src = wire.ptr + r * rows * (2 * g + l);
+    for (int t = 0; t < rows; ++t) {
+      check(!std::memcmp(src + t * 2 * g, gate.ptr + t * experts + r * g, g * sizeof(float)), "gate columns");
+      check(!std::memcmp(src + rows * 2 * g + t * l, down.ptr + t * latent + r * l, l * sizeof(B)),
+            "latent columns");
+      check(!std::memcmp(wire.ptr + (r * rows + t) * up, out.ptr + t * hidden + r * up, up * sizeof(B)),
+            "output columns");
+    }
+  }
+}
 
 void test_route() {
   Buffer<float> logits(experts), bias(experts), weights(routes);
@@ -201,6 +238,8 @@ void test_attention() {
 int main() try {
   int devices = 0;
   if (cudaGetDeviceCount(&devices) != cudaSuccess || !devices) return 2;
+  test_pixtral_merge();
+  test_columns();
   test_route();
   test_wide();
   test_gdp();

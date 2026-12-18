@@ -30,14 +30,6 @@ queries, FFN intermediate channels and output vocabulary over four ranks.
 Keep single-head K/V and the indexer on each rank. Use the session engine
 for row staging, prefix ownership, positions and graph capture.
 
-## Bring-up record
-
-2026-12-18. Inspected params.json, tekken.json, the consolidated index and
-shard headers. Target the native four-rank text path first. Validate the
-recurrence, routing, tokenizer and packed matrices independently, then check
-a real prompt and profile the deployed kernels. Keep diagnostic timings
-separate from serving campaign results.
-
 ## Implementation
 
 Each rank owns ten recurrent heads, eight sparse query heads, one quarter
@@ -46,8 +38,40 @@ vocabulary. All ranks see the same router inputs. The load-balancing bias
 affects the selected expert IDs. The ten weights use the unbiased sigmoid
 scores, normalized and multiplied by 3.16. The shared branch and unnormalized
 routed latent travel in adjacent regions of one reduction. This gives
-one reduction per sublayer. Long prefills can submit the mixer reduction
-while the independent shortcut expert kernels execute.
+one reduction per sublayer. Each rank combines its local ten routes into
+a 1,536-wide partial sum before communicating. Keeping the shared output
+beside it saves a second reduction on each of the 36 target MoEs and each
+draft pass.
+
+## Collectives and compute
+
+The four-rank template uses the write transport over two rails. Like
+DeepSeek-V4.1-Flash-1214 it can wait on the message trailer and switch
+wide reductions to reduce-scatter followed by a gather. The bulk path
+pairs segments across rails as in the DeepSeek and Ergo deployments.
+The stream-ordered reducer can start a prefill transfer as soon as the
+mixer records its event. The independent shortcut experts run while that
+transfer is in flight.
+
+Captured decode forks a second CUDA stream at the mixer output. With
+up to 16 rows each rank computes one quarter of the router and latent
+input projections, then the four ranks gather both in one message. The
+FP32 logits travel as pairs of 16-bit words. A second gather assembles
+the latent output projection. Both use the bus's existing partition
+exchange. Wider passes use local projections and overlap the full
+routed branch with the mixer reduction. Graph events join the streams
+before the shared branch reuses scratch.
+
+The expert kernels use a 16 by 64 weight layout and 32-row tiles for
+the 1,536 and 1,792 inner dimensions. The GDP path groups the query,
+key, value and output-gate projections and precomputes the convolution
+and update coefficients before the recurrence. The lossless packed GEMV
+handles the 1,792-column shared output and 2,816-column draft fusion by
+reusing the first two partial steps' registers for the last 256 columns.
+The `mma_gemv_test` checks both widths against the original BF16 weights
+with FP32 and BF16 outputs.
+
+## Attention, state and images
 
 The paged pool holds K, V, the two scales of each and one 128-wide index
 key with its scale. Prefill through 2,048 tokens uses every causal key.
@@ -59,9 +83,19 @@ history and FP32 matrices. An MTP proposal consumes the previous normalized
 hidden and the next input embedding. A prefill of this single draft layer
 ends after its K/V and index append.
 
+Pixtral receives normalized BF16 patches on every rank. All 30 layers use
+two-dimensional rotary attention over one image, with a 256-query tile to
+bound the score workspace. The merger puts each channel's four neighboring
+patches together before the learned projection. The adapter supplies rows
+to the target embedding and the shifted draft embedding. Pixel data and
+geometry are part of the prefix key.
+
+## Validation
+
 The prompt fixtures use mistral-common 2.0.0rc1 with the revision above.
 Run the `nemochonk_test` and `nemochonk_kernel_test` CTest cases for
 prompt IDs, routing, the first GDP update, chunked versus stepped state,
-FP8 cache scaling and bitwise equivalence of the two expert matrix layouts.
+FP8 cache scaling, patch ordering, projection gathers and bitwise
+equivalence of the two expert matrix layouts.
 The [deployment notes](model_cards/NemoChonk-Flash-422B-A24B-Preview.md)
 cover launch and request defaults.

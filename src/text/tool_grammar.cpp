@@ -1097,8 +1097,8 @@ void GrammarState::mask(TokenMask* out) const {
     case State::kName: {
       std::vector<int64_t> ids = match_ids(match_, -1);
       if (match_.complete()) {
-        if (keys_possible_for(match_.emitted)) ids.push_back(m.arg_key_open.id);
-        if (call_closable_for(match_.emitted)) ids.push_back(m.tool_call_close.id);
+        if (m.mistral_calls || keys_possible_for(match_.emitted)) ids.push_back(m.arg_key_open.id);
+        if (!m.mistral_calls && call_closable_for(match_.emitted)) ids.push_back(m.tool_call_close.id);
       }
       list_mask(out, ids);
       return;
@@ -1660,6 +1660,7 @@ void GrammarState::advance(int64_t id) {
           dead_ = true;
           return;
         }
+      if (m.mistral_calls && value_json_.done()) after_call();
       return;
     case State::kName:
       if (id == m.arg_key_open.id || id == m.tool_call_close.id) {
@@ -1668,7 +1669,14 @@ void GrammarState::advance(int64_t id) {
         used_keys_.clear();
         for (size_t i = 0; i < spec_.tools.size(); ++i)
           if (spec_.tools[i].name == match_.emitted) tool_ = static_cast<int>(i);
-        if (id == m.arg_key_open.id)
+        if (m.mistral_calls) {
+          if (!current_tool()) {
+            dead_ = true;
+            return;
+          }
+          call_schema_ = compile_json_call_schema({current_tool()}, "", "Mistral arguments");
+          enter(State::kJCall);
+        } else if (id == m.arg_key_open.id)
           enter(State::kKey);
         else
           after_call();

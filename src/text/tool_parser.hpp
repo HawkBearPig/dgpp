@@ -86,7 +86,7 @@ struct ChatMarker {
 // Amazon Ergo writes each call as one JSON object between two control
 // tokens, "<ctrl3>{"name":NAME,"arguments":{...}}<ctrl4>": the markers are
 // single special ids and the body is parsed as JSON when the block closes.
-enum class ToolFormat { kNone, kGlmMarkers, kQwenXml, kDsml, kMiniMax, kInkling, kJsonCall };
+enum class ToolFormat { kNone, kGlmMarkers, kQwenXml, kDsml, kMiniMax, kInkling, kJsonCall, kMistral };
 
 // The DSML dialect (kDsml): the two DeepSeek encoders share the ｜DSML｜ tag
 // token and the block's grammar but not its spelling, so the tokenizer
@@ -136,6 +136,9 @@ struct ChatMarkers {
   // with "name" and "arguments" (kJsonCall). The family's frontend states
   // it: the two markers alone would read as the XML format.
   bool json_calls = false;
+  // Mistral v15 writes [TOOL_CALLS]NAME[ARGS]{...}, with the
+  // arguments object's closing brace ending each call.
+  bool mistral_calls = false;
   // The token that closes a turn, where the family's format has one of its
   // own and states it (Ergo's <ctrl100>). The constrained-decoding grammar
   // asks for it after a turn's last call. Without it the grammar takes the
@@ -216,6 +219,7 @@ struct ChatMarkers {
   }
   bool reasoning_available() const { return think_close.available() || inkling_blocks(); }
   ToolFormat tool_format() const {
+    if (mistral_calls && tool_call_open.available() && arg_key_open.available()) return ToolFormat::kMistral;
     if (json_calls && tool_call_open.available() && tool_call_close.available()) return ToolFormat::kJsonCall;
     if (inkling_blocks()) return ToolFormat::kInkling;
     if (minimax_namespace.available() && tool_call_open.available() && tool_call_close.available())

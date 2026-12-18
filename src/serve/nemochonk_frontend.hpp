@@ -1,6 +1,8 @@
 #pragma once
 
 #include "serve/generation_service.hpp"
+#include "serve/image_inputs.hpp"
+#include "text/chat_template.hpp"
 #include "text/tokenizer.hpp"
 
 namespace dgpp::serve {
@@ -12,12 +14,18 @@ class NemoChonkFrontend final : public ModelFrontend {
   explicit NemoChonkFrontend(const text::Tokenizer* tok) : tok_(tok) {
     if (tok_->max_id() != 262143 || tok_->decode(1, false) != "<s>" || tok_->decode(2, false) != "</s>" ||
         tok_->decode(3, false) != "[INST]" || tok_->decode(4, false) != "[/INST]" ||
+        tok_->decode(5, false) != "[AVAILABLE_TOOLS]" || tok_->decode(6, false) != "[/AVAILABLE_TOOLS]" ||
+        tok_->decode(7, false) != "[TOOL_RESULTS]" || tok_->decode(8, false) != "[/TOOL_RESULTS]" ||
+        tok_->decode(9, false) != "[TOOL_CALLS]" || tok_->decode(32, false) != "[ARGS]" ||
+        tok_->decode(10, false) != "[IMG]" || tok_->decode(12, false) != "[IMG_BREAK]" ||
+        tok_->decode(13, false) != "[IMG_END]" ||
         tok_->decode(17, false) != "[SYSTEM_PROMPT]" || tok_->decode(18, false) != "[/SYSTEM_PROMPT]" ||
         tok_->decode(34, false) != "[THINK]" || tok_->decode(35, false) != "[/THINK]" ||
         tok_->decode(36, false) != "[MODEL_SETTINGS]" || tok_->decode(37, false) != "[/MODEL_SETTINGS]")
       throw std::invalid_argument("NemoChonk: expected v15 Tekken controls");
   }
   std::vector<int64_t> encode_text(std::string_view text) const override { return tok_->encode_content(text); }
+  bool supports_images() const override { return true; }
   std::string decode_ids(const std::vector<int64_t>& ids) const override { return tok_->decode(ids); }
   bool template_reads(std::string_view name) const override { return name == "reasoning_effort"; }
   ReasoningSettings reasoning_settings(std::string_view level) const override {
@@ -46,25 +54,92 @@ class NemoChonkFrontend final : public ModelFrontend {
       ids.push_back(18);
       ++i;
     }
+    if (const auto* tools = globals.find("tools"); tools && tools->is_array() && !tools->items().empty()) {
+      ids.push_back(5);
+      literal(text::Value::from_minijson(*tools).to_json(false));
+      ids.push_back(6);
+    }
     ids.push_back(36);
     literal("{\"reasoning_effort\": \"" + *level.effort + "\"}");
     ids.push_back(37);
-    bool user = true;
+    bool need_user = true, results = false;
+    size_t image_bytes = 0;
     for (; i < messages.size(); ++i) {
       const auto& m = messages[i];
-      if (m.at("role").as_string() != (user ? "user" : "assistant") ||
-          !m.at("content").is_string() || m.find("tool_calls"))
-        throw std::invalid_argument("NemoChonk expects alternating user and assistant text messages");
-      if (user) ids.push_back(3);
-      literal(m.at("content").as_string());
-      ids.push_back(user ? 4 : 2);
-      user = !user;
+      const auto role = m.at("role").as_string();
+      const auto* content = m.find("content");
+      if (role == "tool" && results && content && content->is_string()) {
+        ids.push_back(7);
+        literal(content->as_string());
+        ids.push_back(8);
+        need_user = false;
+      } else if (role == "user" && need_user && !results && content) {
+        ids.push_back(3);
+        if (content->is_string()) {
+          literal(content->as_string());
+        } else if (content->is_array()) {
+          for (size_t j = 0; j < content->items().size(); ++j) {
+            const auto& part = content->items()[j];
+            const auto type = part.at("type").as_string();
+            if (type == "text") {
+              literal(part.at("text").as_string());
+              continue;
+            }
+            if (type != "image_url") throw std::invalid_argument("NemoChonk expects text or image_url parts");
+            const auto where = "messages[" + std::to_string(i) + "].content[" + std::to_string(j) + "].image_url";
+            ImagePreprocess pp;
+            pp.pixtral = true;
+            pp.min_tokens = 1;
+            pp.max_tokens = kPixtralTokens;
+            auto image = prepare_image(part.at("image_url"), where, pp);
+            if (image.rgb.size() > kMaxRequestImageBytes - image_bytes)
+              throw ImageInputError("decoded images exceed the request byte limit", where);
+            image_bytes += image.rgb.size();
+            image.offset = ids.size();
+            for (int y = 0; y < image.height / image.grid; ++y) {
+              ids.insert(ids.end(), image.width / image.grid, 10);
+              ids.push_back(12);
+            }
+            ids.back() = 13;
+            out.images.push_back(std::move(image));
+          }
+        } else {
+          throw std::invalid_argument("NemoChonk expects text or an array of content parts");
+        }
+        ids.push_back(4);
+        need_user = false;
+      } else if (role == "assistant" && !need_user) {
+        if (content && content->is_string()) literal(content->as_string());
+        const auto* calls = m.find("tool_calls");
+        results = calls && calls->is_array() && !calls->items().empty();
+        if (results) {
+          for (const auto& call : calls->items()) {
+            const auto& fn = call.at("function");
+            ids.push_back(9);
+            literal(fn.at("name").as_string());
+            ids.push_back(32);
+            const auto& args = fn.at("arguments");
+            const auto parsed = args.is_string() ? minijson::parse(args.as_string()) : minijson::ParseResult{};
+            const auto& value = args.is_string() ? parsed.root : args;
+            if (!value.is_object()) throw std::invalid_argument("NemoChonk tool arguments require an object");
+            literal(text::Value::from_minijson(value).to_json(false));
+          }
+        }
+        ids.push_back(2);
+        need_user = true;
+      } else {
+        throw std::invalid_argument("NemoChonk expects alternating instructions, replies and tool results");
+      }
     }
-    if (user) throw std::invalid_argument("NemoChonk needs a final user message");
+    if (need_user) throw std::invalid_argument("NemoChonk needs a final user message or tool result");
+    validate_image_inputs(out.images, ids.size());
     return out;
   }
   static text::ChatMarkers controls() {
     text::ChatMarkers markers;
+    markers.tool_call_open = {9, "[TOOL_CALLS]"};
+    markers.arg_key_open = {32, "[ARGS]"};
+    markers.mistral_calls = true;
     markers.think_open = {34, "[THINK]"};
     markers.think_close = {35, "[/THINK]"};
     markers.model_opens_thinking = true;

@@ -1453,11 +1453,13 @@ bool GenerationService::parse_chat(const dgpp::minijson::Value& body, PreparedRe
           // JSON call body and the JSON call format's.
           const bool inkling = markers_.tool_format() == dgpp::text::ToolFormat::kInkling;
           const bool json_call = markers_.tool_format() == dgpp::text::ToolFormat::kJsonCall;
+          const bool mistral = markers_.tool_format() == dgpp::text::ToolFormat::kMistral;
           g.tools.push_back(
               dgpp::text::grammar_tool_from_function(def, &warnings, &notes,
-                markers_.tool_format() == dgpp::text::ToolFormat::kMiniMax || inkling || json_call));
+                markers_.tool_format() == dgpp::text::ToolFormat::kMiniMax || inkling || json_call || mistral));
           // Refuse a schema the call grammar cannot compile at the request
           // boundary, before a worker or a peer rank configures it.
+          if (mistral) (void)dgpp::text::compile_json_call_schema({&g.tools.back()}, "", "parameters");
           if (json_call) (void)dgpp::text::compile_json_call_schema({&g.tools.back()}, "arguments", "parameters");
           if (inkling) {
             GrammarSpec one;

@@ -5,9 +5,11 @@ project procedures and design guidance live in `docs/`.
 
 ## Unreleased
 
-- Add four-rank [NemoChonk Flash Preview text inference](docs/model_cards/NemoChonk-Flash-422B-A24B-Preview.md)
+- Add four-rank [NemoChonk Flash Preview inference](docs/model_cards/NemoChonk-Flash-422B-A24B-Preview.md)
   with the native Mistral checkpoint and tokenizer, GDP recurrence,
-  sparse attention, shortcut MoE and the bundled MTP layer.
+  sparse attention, shortcut MoE, the bundled MTP layer, tool calling
+  and Pixtral image input. Use paired bulk transfers and overlap the
+  mixer reduction with shortcut computation on four ranks.
 
 ## v0.4.8 — 2026-12-18
 

@@ -1,9 +1,10 @@
 # Image inputs
 
-GLM-5.3-Flash, Qwen3.8-Flash-Next, Qwen3.8-27B, MiniMax-M3.1-Flash and Inkling 2 Mini accept images through
+GLM-5.3-Flash, Qwen3.8-Flash-Next, Qwen3.8-27B, MiniMax-M3.1-Flash,
+Inkling 2 Mini and NemoChonk Flash Preview accept images through
 `POST /v1/chat/completions`. The engine loads the checkpoint's BF16 vision
 encoder and projects image features into the language model's prompt. It
-supports the FP8 and hybrid NVFP4/FP8 checkpoints, streaming, multiple choices
+supports streaming, multiple choices
 and speculative drafting (MTP or the DFlash2 block drafter). Other model frontends reject image inputs until they have their own
 encoder integration.
 
@@ -50,9 +51,9 @@ print(json.load(urlopen(request))["choices"][0]["message"])
 | Source | `data:image/png;base64,...`, `data:image/jpeg;base64,...` or `data:image/webp;base64,...`; remote URLs, local paths and file IDs are rejected |
 | Size | Up to 20 MiB of decoded PNG/JPEG/WebP file bytes, 32 megapixels and 16,384 pixels per source dimension |
 | History | Image tokens use the ordinary context budget; no separate image-count or aggregate visual-token cap |
-| Decoded data | Up to 256 MiB of resized RGB pixels per request, independently of compressed upload size |
-| Detail | `auto` and `high` allow up to 1,024 visual tokens per image (576 for MiniMax); `low` allows 256. Inkling 2 Mini keeps an image's own size at every setting, up to 1,024 tokens |
-| Preprocessing | RGB conversion and an aspect-preserving antialiased bicubic resize onto the family's visual-token grid, then the checkpoint's own normalization — see [per-family preprocessing](#per-family-preprocessing) |
+| Decoded data | Up to 256 MiB of resized pixels or normalized Pixtral patches per request, independently of compressed upload size |
+| Detail | `auto` and `high` allow up to 1,024 visual tokens per image (576 for MiniMax and 3,025 for Pixtral); `low` allows 256. Inkling 2 Mini keeps an image's own size at every setting, up to 1,024 tokens |
+| Preprocessing | RGB conversion and the checkpoint's resize and normalization rules — see [per-family preprocessing](#per-family-preprocessing) |
 | Usage | Each merged patch block contributes one prompt token; image delimiters also count. Normal context and admission limits still apply |
 | Prefix cache | Identical image content, geometry and token positions can reuse prompt and generated-continuation snapshots; `cached_tokens` reports reuse |
 | Scheduling | Graph prefill can yield between bounded chunks for both image and text requests; active decodes run after each chunk |
@@ -101,6 +102,14 @@ so the frontend leaves image parts to the template and expands each
 placeholder to its image's tokens. A row enters in place of the placeholder's
 normed embedding, and the draft model reads the states that follow like any
 other token's.
+
+NemoChonk Flash Preview uses a 28-pixel grid with up to 55 cells on
+each axis. The processor scales the longest side to at most 1,540 pixels
+(448 for low detail), rounds each side up to the grid and uses area
+resampling. The server sends CLIP-normalized BF16 patches to each rank.
+The 30-block Pixtral encoder uses 14-pixel patches, full attention and
+two-dimensional RoPE. The merger combines 2 × 2 patches per `[IMG]`.
+Each row ends in `[IMG_BREAK]` except the last, which ends in `[IMG_END]`.
 
 MiniMax also accepts user content parts of the form
 `{"type":"video_url","video_url":{"url":"data:video/mp4;base64,...","fps":1}}`.

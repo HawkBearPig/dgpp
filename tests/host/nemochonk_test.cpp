@@ -1,4 +1,5 @@
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <stdexcept>
@@ -7,10 +8,48 @@
 #include "loaders/hf_cache.hpp"
 #include "models/nemochonk/loader.hpp"
 #include "serve/nemochonk_frontend.hpp"
+#include "text/tool_grammar.hpp"
 
 namespace {
 void check(bool ok, const char* message) {
   if (!ok) throw std::runtime_error(message);
+}
+
+void check_tools(const dgpp::text::Tokenizer& tok) {
+  using namespace dgpp::text;
+  const auto markers = dgpp::serve::NemoChonkFrontend::controls();
+  const auto vocab = GrammarVocab::from_tokenizer(tok, {2}, 262144, DsmlDialect::kV41, true, &markers);
+  const auto function = dgpp::minijson::parse(
+      R"({"name":"weather","strict":true,"parameters":{"type":"object","required":["city"],)"
+      R"("properties":{"city":{"type":"string"}},"additionalProperties":false}})");
+  GrammarSpec spec;
+  spec.mode = GrammarSpec::Mode::kRequired;
+  spec.tools.push_back(grammar_tool_from_function(function.root, nullptr, nullptr, true));
+  GrammarState grammar(&vocab, spec, false);
+  ToolCallParser::Options options;
+  options.start_in_reasoning = false;
+  ToolCallParser parser(markers, [&](const auto& ids) { return tok.decode(ids); }, {}, options);
+  std::vector<ToolCallParser::Event> events;
+  const auto feed = [&](int64_t id) {
+    check(grammar.active() && grammar.allows(id), "grammar refused a Mistral tool call");
+    grammar.advance(id);
+    parser.feed(id, &events);
+  };
+  check(!grammar.allows(2), "required call allowed early EOS");
+  for (int i = 0; i < 2; ++i) {
+    feed(9);
+    for (int64_t id : tok.encode_content("weather")) feed(id);
+    feed(32);
+    check(!grammar.allows(tok.encode_content("{}").front()), "strict grammar allowed a missing key");
+    for (int64_t id : tok.encode_content(R"({"city":"a}b"})")) feed(id);
+    check(grammar.allows(2), "completed call did not allow EOS");
+  }
+  parser.finish(&events);
+  check(events.size() == 2, "wrong number of parallel calls");
+  for (const auto& e : events) {
+    check(e.kind == ToolCallParser::Event::Kind::kToolCall && e.call.name == "weather", "wrong function");
+    check(dgpp::minijson::parse(e.call.arguments).root.at("city").as_string() == "a}b", "truncated arguments");
+  }
 }
 }  // namespace
 
@@ -41,13 +80,26 @@ int main(int argc, char** argv) try {
   while (std::getline(file, line)) {
     const auto doc = dgpp::minijson::parse(line);
     const auto& ref = doc.root.at("tokens").items();
-    const auto got = frontend.prepare_chat(doc.root).tokens;
+    const auto input = frontend.prepare_chat(doc.root);
+    const auto& got = input.tokens;
+    if (doc.root.at("messages").items().front().at("content").is_array()) {
+      check(input.images.size() == 1, "missing image");
+      const auto& im = input.images.front();
+      check(im.pixtral && im.tokens == 4 && im.width == 56 && im.height == 56 && got.at(im.offset) == 10,
+            "wrong Pixtral grid");
+      uint16_t red, green;
+      std::memcpy(&red, im.rgb.data(), 2);
+      std::memcpy(&green, im.rgb.data() + 14 * 14 * 2, 2);
+      check(red == dgpp::float_to_bf16_bits((1.f - .48145466f) / .26862954f) &&
+            green == dgpp::float_to_bf16_bits(-.4578275f / .26130258f), "wrong Pixtral pixel normalization");
+    }
     check(ref.size() == got.size(), "wrong prompt length");
     for (size_t i = 0; i < ref.size(); ++i) check(ref[i].as_int() == got[i], "wrong prompt ID");
     check(tok.decode(got, false) == doc.root.at("rendered").as_string(), "wrong prompt decode");
     ++count;
   }
-  check(count >= 6, "empty or incomplete Tekken fixture");
+  check(count >= 12, "empty or incomplete Tekken fixture");
+  check_tools(tok);
   return 0;
 } catch (const std::exception& e) {
   std::fprintf(stderr, "%s\n", e.what());

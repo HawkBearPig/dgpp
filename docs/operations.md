@@ -9,7 +9,7 @@ settings, defaults and their effects.
 
 The [NemoChonk Flash template](model_cards/NemoChonk-Flash-422B-A24B-Preview.md)
 uses Mistral's consolidated shards and Tekken tokenizer. Allow room for
-a local resident image of about 63 GiB per rank during initial staging.
+a local resident image of about 66 GiB per rank during initial staging.
 
 For LoRA adapter loading or access to logits and activations, see
 [runtime adapters and research inference](runtime-adapters.md). Adapter serving

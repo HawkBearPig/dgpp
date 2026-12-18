@@ -1,10 +1,11 @@
 # NemoChonk Flash Preview on four GB10 nodes
 
 The [four-rank template](../../deploy/cluster_nemochonk-flash-422b-a24b-preview_mxfp4-bf16_w4.example.json)
-serves the text model from [Mistral's consolidated checkpoint](https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview).
+serves text and images from [Mistral's consolidated checkpoint](https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview).
 It reads the 13 shards, `tekken.json` and `params.json` directly. Use a
-local NVMe resident cache on each node. The target and draft caches are
-independent so a plain launch can reuse the target.
+local NVMe resident cache on each node. The target, Pixtral encoder
+and draft have independent caches so a plain launch can reuse the target
+and encoder.
 
 ```sh
 cfg=deploy/cluster_nemochonk-flash-422b-a24b-preview_mxfp4-bf16_w4.example.json
@@ -14,7 +15,8 @@ scripts/dgpp-cluster up --config "$cfg"
 
 The checkpoint takes 240.5 GiB across the cluster. Replication and
 partitioning give each rank 61.06 GiB of target weights and 1.56 GiB for
-the optional draft. The 1,048,576-token pool is shared by eight slots.
+the optional draft, plus 3.16 GiB for Pixtral. Allow 66 GiB per rank on
+local disk. The 1,048,576-token pool is shared by eight slots.
 Each cached token occupies 528 bytes of K/V and 132 bytes of index data
 per sparse layer, with 12 target layers and one additional draft layer.
 The 40 recurrent layers also keep fixed-size state per active slot and
@@ -33,16 +35,28 @@ for each half of each key and value. BF16 attention products use the
 expanded values, with FP32 softmax and accumulation. The output projection
 produces FP32 logits. No additional quantization is required.
 
+The template keeps the original BF16 matrices for prefill and enables
+`bf12+bf16` for decode. This is a second, lossless representation. Each
+row stores its sign and mantissa bits, an exponent window, and any
+outliers needed to recover the original BF16 bits. The routed experts
+stay in MXFP4. The draft uses the same FP8 cache as the target, following
+the reference server's global cache setting.
+
 ## Requests
 
 Use an optional system message followed by alternating user and assistant
-text messages, ending with a user message. Set `reasoning_effort` to
+messages. End with a user message or tool result. Set `reasoning_effort` to
 `low`, `high` or `max`. The default follows the model card (`high`).
 The reference server README uses `low`, so set it explicitly for comparisons.
 The sampling defaults are temperature 1, top-p 1 and min-p 0.005. Set
-temperature to zero for greedy validation. This port currently handles
-text. The checkpoint also includes a Pixtral encoder and supports Mistral
-tool calls upstream.
+temperature to zero for greedy validation.
+
+Use `/v1/chat/completions` for function tools, including named, required
+and automatic tool choice, parallel calls and structured arguments. Keep
+tool results in call order. A user message can interleave text with inline
+PNG, JPEG or WebP images. Follow the [image API](../vision.md) for the
+data URI format. Pixtral supports up to 3,025 visual tokens per image
+plus one delimiter per row.
 
 For how the projections, residuals and reductions fit together, see the
 [implementation notes](../nemochonk_plan.md).

@@ -2,6 +2,7 @@
 
 #include <memory>
 
+#include "common/image_input.hpp"
 #include "engine/memory_plan.hpp"
 #include "engine/paged_blocks.hpp"
 #include "engine/session_model.hpp"
@@ -24,6 +25,25 @@ class Pool : public PagedBlockTable {
 
 class Model : public SessionModel<Model> {
  public:
+  using Base = SessionModel<Model>;
+  struct PrefillCursor : Base::PrefillCursor {
+    const std::vector<ImageInput>* images = nullptr;
+  };
+  bool supports_images() const { return true; }
+  ImageTokens image_tokens() const { return {-1, 10, 13}; }
+  Outputs session_prefill_images(int req, const std::vector<int64_t>& ids, const std::vector<ImageInput>& images,
+                                 const std::vector<int64_t>& boundaries = {}, SnapshotRequest* snap = nullptr);
+  Outputs session_prefill_resume_images(int req, const std::vector<int64_t>& ids, const std::vector<ImageInput>& images,
+                                        const std::vector<int64_t>& boundaries, SnapshotRequest* snap);
+  PrefillCursor session_prefill_begin(int req, const std::vector<int64_t>& ids, int64_t reserve,
+                                      int64_t chunk, const std::vector<int64_t>& boundaries = {},
+                                      SnapshotRequest* snap = nullptr, int64_t attach = 0,
+                                      const std::vector<ImageInput>* images = nullptr);
+  bool session_prefill_advance(PrefillCursor& cursor, int64_t chunk = 0);
+  void validate_mixed_prefill_cursor(const PrefillCursor& cursor) const {
+    if (cursor.images && !cursor.images->empty())
+      throw std::invalid_argument("NemoChonk: images require a single prefill walk");
+  }
   static constexpr bool kPrefillChunkGrid = false;
   static constexpr bool kDraftChain = true;
   static constexpr bool kBatchedDraftChain = true;
@@ -58,6 +78,7 @@ class Model : public SessionModel<Model> {
  private:
   struct Impl;
   std::unique_ptr<Impl> impl_;
+  void apply_images(B* dst, int64_t start, int n);
   Pool pool_;
 };
 }  // namespace dgpp::nemo

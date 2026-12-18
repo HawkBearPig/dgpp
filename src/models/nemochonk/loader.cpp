@@ -64,6 +64,16 @@ void validate(const std::string& checkpoint, int world) {
       index.at("topk").as_int() != topk || index.at("n_heads").as_int() != 8 ||
       index.at("head_dim").as_int() != 128 || !index.at("fp8_indexer").as_bool())
     throw std::invalid_argument("NemoChonk: unsupported MTP layout");
+  const auto& v = p.at("vision_encoder");
+  if (v.at("image_token_id").as_int() != 10 || v.at("image_break_token_id").as_int() != 12 ||
+      v.at("image_end_token_id").as_int() != 13 || v.at("num_hidden_layers").as_int() != 30 ||
+      v.at("hidden_size").as_int() != 2048 || v.at("intermediate_size").as_int() != 6144 ||
+      v.at("num_attention_heads").as_int() != 16 || v.at("patch_size").as_int() != 14 ||
+      v.at("max_image_size").as_int() != 1540 || v.at("spatial_merge_size").as_int() != 2 ||
+      v.at("num_channels").as_int() != 3 || v.at("rope_theta").as_double() != 10000 ||
+      v.at("mm_projector_id").as_string() != "patch_merge" || v.at("adapter_bias").as_bool() ||
+      !v.at("projector_gelu_tanh_approximate").as_bool() || !v.at("add_pre_mm_projector_layer_norm").as_bool())
+    throw std::invalid_argument("NemoChonk: unsupported Pixtral layout");
 }
 
 size_t Binding::bytes() const {
@@ -80,6 +90,25 @@ void Layout::add(std::string name, int rows, int cols, Split placement, DType dt
 Layout layout(int layer) {
   Layout l;
   using enum Split;
+  if (layer == vision_global) {
+    l.add("vision_encoder.patch_conv.weight", 2048, 3 * 14 * 14);
+    l.add("vision_encoder.ln_pre.weight", 2048);
+    l.add("pre_mm_projector_norm.weight", 2048);
+    l.add("patch_merger.merging_layer.weight", 2048, 8192);
+    l.add("vision_language_adapter.w_in.weight", hidden, 2048);
+    l.add("vision_language_adapter.w_out.weight", hidden, hidden);
+    return l;
+  }
+  if (layer >= vision_first && layer < vision_global) {
+    l.add("attention_norm.weight", 2048);
+    for (const auto* key : {"wq", "wk", "wv", "wo"})
+      l.add(std::string("attention.") + key + ".weight", 2048, 2048);
+    l.add("ffn_norm.weight", 2048);
+    l.add("feed_forward.w1.weight", 6144, 2048);
+    l.add("feed_forward.w2.weight", 2048, 6144);
+    l.add("feed_forward.w3.weight", 6144, 2048);
+    return l;
+  }
   if (layer == layers) {
     l.add("tok_embeddings.weight", vocab, hidden);
     l.add("output.weight", vocab, hidden, Rows);
@@ -168,6 +197,10 @@ size_t resident_bytes() {
   return total;
 }
 
+size_t vision_bytes() {
+  return 30 * layout(vision_first).bytes + layout(vision_global).bytes;
+}
+
 size_t staging_bytes() {
   size_t largest = 0;
   for (int i = 0; i <= layers; ++i) largest = std::max(largest, layout(i).bytes);
@@ -175,7 +208,7 @@ size_t staging_bytes() {
 }
 
 void load(const std::string& checkpoint, int rank, const std::string& cache, const Upload& upload,
-          bool mtp) {
+          bool mtp, bool vision) {
   validate(checkpoint, ranks);
   if (rank < 0 || rank >= ranks) throw std::invalid_argument("NemoChonk: invalid rank");
   std::vector<std::unique_ptr<SafetensorsFile>> files;
@@ -202,16 +235,24 @@ void load(const std::string& checkpoint, int rank, const std::string& cache, con
       std::aligned_alloc(4096, (staging_bytes() + 4095) & ~size_t(4095)), &std::free);
   if (!staging) throw std::bad_alloc();
   auto* base = static_cast<uint8_t*>(staging.get());
-  for (int i = 0; i <= layers + int(mtp); ++i) {
+  for (int i = 0; i <= (vision ? vision_global : layers + int(mtp)); ++i) {
+    if (i == draft && !mtp) continue;
     // A distinct image keeps the target reusable when switching MTP.
     if (i == draft && !cache.empty()) {
       bool replaced = false;
       image = ResidentImage::open_for(cache, key ^ 0x4d54500000000001ull, 1, payload, &replaced);
     }
-    const int entry = i == draft ? 0 : i;
+    if (i == vision_first && !cache.empty()) {
+      bool replaced = false;
+      image = ResidentImage::open_for(cache, key ^ 0x5649540000000001ull, 31, payload, &replaced);
+    }
+    const int entry = i >= vision_first ? i - vision_first : i == draft ? 0 : i;
     const auto l = layout(i);
-    const std::string prefix = i == draft ? "mtp_layers.0." : i == layers ? "" :
-                               "layers." + std::to_string(i - (pattern[i] == 'E')) + ".";
+    std::string prefix;
+    if (i < layers) prefix = "layers." + std::to_string(i - (pattern[i] == 'E')) + ".";
+    else if (i == draft) prefix = "mtp_layers.0.";
+    else if (i < vision_global && i >= vision_first)
+      prefix = "vision_encoder.transformer.layers." + std::to_string(entry) + ".";
     if (!image || !image->try_read_layer(entry, base, l.bytes)) {
       std::memset(base, 0, l.bytes);
       for (const auto& b : l.tensors) {
@@ -219,9 +260,12 @@ void load(const std::string& checkpoint, int rank, const std::string& cache, con
         auto it = tensors.find(name);
         if (it == tensors.end()) throw std::runtime_error("NemoChonk: missing " + name);
         const auto& t = *it->second;
-        if (t.dtype != b.dtype || t.shape.size() != (b.cols ? 2u : 1u) ||
-            t.shape[0] != b.rows || (b.cols && t.shape[1] != b.cols) ||
-            t.nbytes() != t.numel() * dtype_size(b.dtype))
+        const bool patch = name == "vision_encoder.patch_conv.weight";
+        const bool shape_ok = patch ? t.shape.size() == 4 && t.shape[0] == 2048 && t.shape[1] == 3 &&
+                                      t.shape[2] == 14 && t.shape[3] == 14
+                                    : t.shape.size() == (b.cols ? 2u : 1u) && t.shape[0] == b.rows &&
+                                      (!b.cols || t.shape[1] == b.cols);
+        if (t.dtype != b.dtype || !shape_ok || t.nbytes() != t.numel() * dtype_size(b.dtype))
           throw std::runtime_error("NemoChonk: bad shape or dtype for " + name);
         const auto* src = static_cast<const uint8_t*>(t.data);
         auto* dst = base + b.offset;
@@ -237,7 +281,7 @@ void load(const std::string& checkpoint, int rank, const std::string& cache, con
       if (image) image->write_layer(entry, base, l.bytes);
     }
     upload(i, l, base);
-    if (i % 10 == 0) DGPP_LOG_INFO("NemoChonk rank {}: loaded layer {}/{}", rank, i, layers);
+    if (i < layers && i % 10 == 0) DGPP_LOG_INFO("NemoChonk rank {}: loaded layer {}/{}", rank, i, layers);
   }
 }
 }  // namespace dgpp::nemo

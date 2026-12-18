@@ -1264,6 +1264,43 @@ void ToolCallParser::feed(int64_t id, std::vector<Event>* out) {
   raw_indices_.push_back(current_token_);
   const bool open = is_marker(id, markers_.tool_call_open);
   const bool close = is_marker(id, markers_.tool_call_close);
+  if (markers_.mistral_calls) {
+    if (open) {
+      raw_.pop_back();
+      raw_indices_.pop_back();
+      abort_block(out);
+      enter_tool_call(id);
+    } else if (is_marker(id, markers_.arg_key_open)) {
+      name_ = seeded_name_ + decode_(name_ids_);
+      if (sub_ != Sub::kName || name_.empty()) abort_block(out);
+      else sub_ = Sub::kValue;
+    } else if (sub_ == Sub::kName) {
+      name_ids_.push_back(id);
+    } else {
+      value_ids_.push_back(id);
+      // A brace may close a nested object or appear inside a string.
+      // Complete only a strictly parsed JSON object.
+      if (decode_({id}).find('}') == std::string::npos) return;
+      const std::string args = decode_(value_ids_);
+      try {
+        if (!minijson::parse(args).root.is_object()) return;
+      } catch (const std::exception&) {
+        return;
+      }
+      Event ev;
+      ev.kind = Event::Kind::kToolCall;
+      ev.call.name = name_;
+      ev.call.arguments = normalized_json(args);
+      ev.call.model_arguments = args;
+      out->push_back(std::move(ev));
+      ++calls_;
+      state_ = State::kContent;
+      run_ = Run{};
+      raw_.clear();
+      raw_indices_.clear();
+    }
+    return;
+  }
   if (markers_.tool_format() == ToolFormat::kJsonCall) {
     // The block's ids buffer until its closing token, and the text between
     // the two is one JSON object. A nested opener starts the block over.

@@ -3,11 +3,13 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <string>
 #include <vector>
 
 #include "common/base64.hpp"
+#include "common/dtypes.hpp"
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_ONLY_PNG
 #define STBI_ONLY_JPEG
@@ -93,12 +95,52 @@ int round_to_even(double ratio) {
   return (whole % 2) ? whole + 1 : whole;
 }
 }  // namespace
+// mistral-common's area filter runs on floating point pixels. Store its
+// normalized result in the patch convolution's [patch, channel, y, x]
+// order, rounded to BF16 only once, at the vision encoder boundary.
+static ImageInput pixtral_image(const uint8_t* rgb, int w, int h, int max_tokens) {
+  const int side = std::min(kPixtralSide, 28 * static_cast<int>(std::sqrt(max_tokens)));
+  const double scale = std::min(1., double(side) / std::max(w, h));
+  const auto size = [&](int n) { return (std::max(1, int(std::nearbyint(n * scale))) + 27) / 28 * 28; };
+  ImageInput out;
+  out.pixtral = true;
+  out.width = size(w);
+  out.height = size(h);
+  out.tokens = (out.width / 28) * (out.height / 28);
+  out.rgb.resize(size_t(out.width) * out.height * 6);
+  constexpr float mean[] = {0.48145466f, 0.4578275f, 0.40821073f};
+  constexpr float stddev[] = {0.26862954f, 0.26130258f, 0.27577711f};
+  const double sx = double(w) / out.width, sy = double(h) / out.height;
+  for (int y = 0; y < out.height; ++y) {
+    const double y0 = y * sy, y1 = std::min(double(h), (y + 1) * sy);
+    for (int x = 0; x < out.width; ++x) {
+      const double x0 = x * sx, x1 = std::min(double(w), (x + 1) * sx);
+      float pixel[3]{};
+      for (int j = int(y0); j < y1; ++j) {
+        const float wy = (std::min(double(j + 1), y1) - std::max(double(j), y0)) / sy;
+        for (int i = int(x0); i < x1; ++i) {
+          const float wx = (std::min(double(i + 1), x1) - std::max(double(i), x0)) / sx;
+          for (int c = 0; c < 3; ++c) pixel[c] += wx * wy * rgb[(j * w + i) * 3 + c];
+        }
+      }
+      const int patch = (y / 14) * (out.width / 14) + x / 14;
+      for (int c = 0; c < 3; ++c) {
+        const int at = ((patch * 3 + c) * 14 + y % 14) * 14 + x % 14;
+        const auto v = float_to_bf16_bits((pixel[c] / 255.f - mean[c]) / stddev[c]);
+        std::memcpy(out.rgb.data() + 2 * at, &v, sizeof(v));
+      }
+    }
+  }
+  return out;
+}
+
 ImageInput resize_image(const uint8_t* rgb, int width, int height, const ImagePreprocess& pp) {
   const int g = pp.grid;
   if (!rgb || width < 1 || height < 1 || width > 16384 || height > 16384 ||
       !image_grid_supported(g) || pp.min_tokens < 1 || pp.min_tokens > pp.max_tokens ||
-      pp.max_tokens > kMaxImageTokens)
+      pp.max_tokens > (pp.pixtral ? kPixtralTokens : kMaxImageTokens))
     throw std::invalid_argument("image dimensions or token budget exceed supported limits");
+  if (pp.pixtral) return pixtral_image(rgb, width, height, pp.max_tokens);
   ImageInput out;
   out.grid = g;
   if (pp.native_size) {
@@ -304,14 +346,22 @@ ImageInput prepare_image(const minijson::Value& value, const std::string& param,
       throw std::invalid_argument("invalid image or image exceeds 32 megapixels");
     // A PNG may carry transparency (an alpha channel, or a tRNS chunk the
     // header probe does not report): decode it with alpha and composite.
-    const bool with_alpha = png && spec.checkerboard_alpha;
+    const bool with_alpha = png && (spec.checkerboard_alpha || spec.pixtral);
     std::unique_ptr<stbi_uc, decltype(&stbi_image_free)> pixels(
         stbi_load_from_memory(bytes, static_cast<int>(data.size()), &w, &h, &channels, with_alpha ? 4 : 3),
         stbi_image_free);
     if (!pixels) throw std::invalid_argument("cannot decode image");
     if (with_alpha) {
       std::vector<uint8_t> rgb(static_cast<size_t>(w) * h * 3);
-      composite_on_checkerboard(pixels.get(), w, h, rgb.data());
+      if (spec.pixtral) {
+        for (int i = 0; i < w * h; ++i) {
+          const int a = pixels.get()[4 * i + 3];
+          for (int c = 0; c < 3; ++c)
+            rgb[3 * i + c] = (a * pixels.get()[4 * i + c] + 255 * (255 - a) + 127) / 255;
+        }
+      } else {
+        composite_on_checkerboard(pixels.get(), w, h, rgb.data());
+      }
       pixels.reset();
       return resize_image(rgb.data(), w, h, spec);
     }

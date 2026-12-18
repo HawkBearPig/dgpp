@@ -4627,7 +4627,9 @@ int main(int argc, char** argv) {
       // tokenizer is searched for: the family's prompt builder states them.
       const bool ergo = std::string(family->name()) == "ergo";
       const bool nemo = std::string(family->name()) == "nemochonk_flash";
-      const dgpp::text::ChatMarkers declared = nemo ? dgpp::serve::NemoChonkFrontend::controls() : ergo ? dgpp::text::ErgoPrompt::markers(tok) : dgpp::text::ChatMarkers{};
+      const dgpp::text::ChatMarkers declared =
+          nemo ? dgpp::serve::NemoChonkFrontend::controls()
+               : ergo ? dgpp::text::ErgoPrompt::markers(tok) : dgpp::text::ChatMarkers{};
       dgpp::text::GrammarVocab v = dgpp::text::GrammarVocab::from_tokenizer(
           tok, generation_eos, static_cast<int>(family->vocab_size()),
           std::string(family->name()) == "deepseek_v4" ? dgpp::text::DsmlDialect::kV4
@@ -4725,16 +4727,18 @@ int main(int argc, char** argv) {
         // verification batch before reading the payload. The bus keeps
         // the ordinary grid for small messages and other topologies.
         bus_options.write_trailer_wait = bus_transport == dgpp::net::BusLatencyTransport::kWrite;
-        // The 40-layer Flash walk fits two nodes per boundary in the
+        // Both Flash walks fit two nodes per wide boundary in the
         // regular graph budget. The bus selects by message size and rails.
+        const bool nemo = dynamic_cast<const NemoChonkFamily*>(family.get()) != nullptr;
+        if (nemo) bus_options.write_two_stage = bus_options.write_trailer_wait && world == 4;
         if (const auto* flash = dynamic_cast<const Dsv41Family*>(family.get()))
           bus_options.write_two_stage = bus_options.write_trailer_wait && world == 4 &&
                                         flash->cfg.hidden_size == 5120 && flash->cfg.num_hidden_layers == 40;
-        bus_options.pair_bulk_segments =
+        bus_options.pair_bulk_segments = (nemo && (partitioned_bus || bus_options.write_two_stage)) ||
             (collective_transport == "flag" && std::string_view(family->name()) == "ergo") ||
             (prefill_replicate_attention && std::string_view(family->name()) == "deepseek_v41" &&
              (collective_transport == "flag" || bus_options.write_two_stage));
-        bus_options.token_owned_graphs = route_graph_nodes > 0 || (exchange_graph_nodes > 0 && partitioned_bus);
+        bus_options.token_owned_graphs = route_graph_nodes > 0 || ((nemo || exchange_graph_nodes > 0) && partitioned_bus);
         bus = std::make_unique<dgpp::net::CollectiveBus>(bus_options);
         std::string err;
         if (!bus->start(&err))
@@ -4746,11 +4750,9 @@ int main(int argc, char** argv) {
         // record, so every rank here runs the same shape. A short world was
         // refused there, with the reason in the log.
 
-        // The eager walk's boundary reducer: DeepSeek-V4.1-Flash folds on
-        // its own stream (plan D9, the stream-ordered reducer; 2026-09-14),
-        // DGPP_DSV41_EAGER_FOLD=1 restores the host-driven one for an A/B;
-        // the other families keep the host-driven reducer.
-        const bool stream_folds = (std::string(family->name()) == "deepseek_v41" &&
+        // NemoChonk and DeepSeek-V4.1-Flash use stream-ordered reductions.
+        // DGPP_DSV41_EAGER_FOLD=1 selects host-driven folds for DeepSeek.
+        const bool stream_folds = nemo || (std::string(family->name()) == "deepseek_v41" &&
                                    std::getenv("DGPP_DSV41_EAGER_FOLD") == nullptr) ||
                                   std::string(family->name()) == "deepseek_v4";
         std::unique_ptr<dgpp::BoundaryReducer> reducer_owner;

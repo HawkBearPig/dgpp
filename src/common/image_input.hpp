@@ -31,6 +31,9 @@ struct ImageInput {
   // padding value, whatever the canvas bytes hold. 0 x 0: the whole canvas
   // is content (every other family).
   int valid_width = 0, valid_height = 0;
+  // Pixtral carries normalized BF16 patches, preserving fractional
+  // pixels from area resampling. Each row ends with a text delimiter.
+  bool pixtral = false;
   int content_width() const { return valid_width > 0 ? valid_width : width; }
   int content_height() const { return valid_height > 0 ? valid_height : height; }
   bool is_video() const { return frames != 1; }
@@ -39,6 +42,8 @@ struct ImageInput {
   int64_t span_offset(int span) const { return is_video() ? frame_offsets.at(span) : offset; }
 };
 inline constexpr int kMaxImageTokens = 1024;
+inline constexpr int kPixtralSide = 1540;
+inline constexpr int kPixtralTokens = (kPixtralSide / 28) * (kPixtralSide / 28);
 inline constexpr int kGlmImageGrid = 28;
 inline constexpr int kQwenImageGrid = 32;
 inline constexpr int kInklingImageGrid = 40;
@@ -69,12 +74,15 @@ inline void validate_image_pixels(const ImageInput& im, bool allow_video = false
     throw std::invalid_argument("unsupported video frame geometry");
   const int64_t g = im.grid;
   const int spans = im.spans();
-  if (im.tokens < 1 || im.tokens > kMaxImageTokens * spans || im.width < 1 || im.height < 1 ||
+  if (im.pixtral && (im.grid != 28 || im.frames != 1 || im.valid_width || im.valid_height ||
+                     im.width > kPixtralSide || im.height > kPixtralSide))
+    throw std::invalid_argument("invalid Pixtral canvas");
+  const int limit = im.pixtral ? kPixtralTokens : kMaxImageTokens;
+  if (im.tokens < 1 || im.tokens > limit * spans || im.width < 1 || im.height < 1 ||
       im.width % g != 0 || im.height % g != 0 ||
-      static_cast<uint64_t>(im.width) * im.height > pixels_for(g) ||
       static_cast<uint64_t>(im.width / g) * (im.height / g) * spans !=
           static_cast<uint64_t>(im.tokens) ||
-      im.rgb.size() != static_cast<uint64_t>(im.width) * im.height * 3 * im.frames)
+      im.rgb.size() != static_cast<uint64_t>(im.width) * im.height * (im.pixtral ? 6 : 3) * im.frames)
     throw std::invalid_argument("invalid image RGB dimensions or token geometry");
   // A valid region names both sides, lies inside the canvas and reaches into
   // the last grid row and column (a canvas is never padded by a whole token).
@@ -99,10 +107,11 @@ inline void validate_image_inputs(const std::vector<ImageInput>& images, size_t 
       throw std::invalid_argument("invalid video token spans");
     for (int span = 0; span < im.spans(); ++span) {
       const int64_t at = im.span_offset(span);
+      const int length = im.span_tokens() + (im.pixtral ? im.height / im.grid : 0);
       if (at < end || at < 0 || static_cast<uint64_t>(at) > prompt_tokens ||
-          static_cast<size_t>(im.span_tokens()) > prompt_tokens - static_cast<size_t>(at))
+          static_cast<size_t>(length) > prompt_tokens - static_cast<size_t>(at))
         throw std::invalid_argument("invalid image token span");
-      end = at + im.span_tokens();
+      end = at + length;
     }
     if (im.rgb.size() > kMaxRequestImageBytes - bytes)
       throw std::invalid_argument("decoded image data exceeds the 256 MiB request byte limit");
