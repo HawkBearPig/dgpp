@@ -145,7 +145,7 @@ bool launch_mma_gemv_bf12_bf16(const uint16_t* act, size_t act_stride, const Bf1
 // blocks [B_i, B_{i+1}) running product i. Every output is bitwise the BF16
 // tensor-core launch's without a workspace (and so launch_mma_gemv_bf12_*'s).
 // out is dense [m][n] (bf16 or f32 by out_f32). k: whole 1,024 super-blocks,
-// then no tail, one full 256-column step or two (2304, 3072, 4608, 1536).
+// then zero to three complete 256-column steps (e.g. 1792, 2304, 3072, 4608).
 // _accepts is the contract; _pays is where the form is faster than the BF16
 // launch: 8 MB of packed bytes a launch (a launch of a few blocks is not: a
 // lone block needs about 2.2 us a window for its decode).

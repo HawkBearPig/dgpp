@@ -828,8 +828,9 @@ bool launch_bf12(const uint16_t* act, size_t act_stride, const Bf12Matrix& w, Ou
 // launch ([64 x 4608] 41 us against 18, [1024 x 2304] alone 34 against 27).
 // mma_gemv_bf12_multi_pays is the rule: 8 MB of packed bytes a launch.
 //
-// k: whole super-blocks, then no tail, one full step (2304) or two (4608,
-// 1536). TRIED and not taken (bench fd_dense.cu, all bitwise): the units of
+// k: whole super-blocks, then up to three steps. The third step (1792,
+// 2816) has its own specialization so shorter tails retain their code.
+// TRIED and not taken (bench fd_dense.cu, all bitwise): the units of
 // the next super-block requested two windows early into registers (level: a
 // register load holds its warp, so nothing overlaps); L2 hints a super-block
 // ahead (5 to 10 % slower); whole-line loads with the odd units taken from
@@ -856,7 +857,7 @@ constexpr int kStride = kWinK + 8;    // the staged row stride (Win's)
 template <int kTiles> constexpr size_t smem_bytes() { return static_cast<size_t>(2) * kTiles * 16 * kStride * 2; }
 }  // namespace bf12_multi
 
-template <int kTiles, typename OutT>
+template <int kTiles, typename OutT, bool ThreeSteps>
 __global__ __launch_bounds__(bf12_multi::kW * 32, 2) void mma_gemv_bf12_multi_kernel(const Bf12MultiDev p,
                                                                                     size_t act_stride, int m, int k) {
   dgpp_pdl_wait();
@@ -929,9 +930,9 @@ __global__ __launch_bounds__(bf12_multi::kW * 32, 2) void mma_gemv_bf12_multi_ke
       uE[i] = in ? *reinterpret_cast<const uint4*>(sbp + 1024 + u * 16) : zero;
     }
   };
-  auto load_tail = [&]() {
+  auto load_tail = [&](bool pair) {
     const uint8_t* up = rowp + static_cast<size_t>(tail.nsb) * kBf12SuperBytes;
-    if (tail.pair != 0) {
+    if (pair) {
 #pragma unroll
       for (int i = 0; i < 8; ++i)
         uA[i] = in ? *reinterpret_cast<const uint4*>(up + ((i / 2) * 8 + 2 * t + (i & 1)) * 16) : zero;
@@ -939,6 +940,7 @@ __global__ __launch_bounds__(bf12_multi::kW * 32, 2) void mma_gemv_bf12_multi_ke
       for (int gg = 0; gg < 4; ++gg)
         uE[gg] = in ? *reinterpret_cast<const uint4*>(up + 512 + (4 * gg + t) * 16) : zero;
     } else {
+      if constexpr (ThreeSteps) up += bf12_gemv::kTailPairBytes;
 #pragma unroll
       for (int gg = 0; gg < 4; ++gg) {
         uA[gg] = in ? *reinterpret_cast<const uint4*>(up + (4 * gg + t) * 16) : zero;
@@ -972,8 +974,13 @@ __global__ __launch_bounds__(bf12_multi::kW * 32, 2) void mma_gemv_bf12_multi_ke
     stage(base + kWinK, sA[buf ^ 1]);  // in flight while this window is multiplied
     if (base < tail_k) {
       if (step == 0) load_sb(base / kBf12Super);
+    } else if constexpr (ThreeSteps) {
+      // The pair occupies steps 0 and 1. Reuse its registers for the
+      // trailing single step after the second window has consumed it.
+      if (step == 0) load_tail(true);
+      if (step == 2) load_tail(false);
     } else if (base == tail_k) {
-      load_tail();
+      load_tail(tail.pair != 0);
     }
     const uint16_t* sAc = sA[buf];
 #pragma unroll
@@ -995,7 +1002,7 @@ __global__ __launch_bounds__(bf12_multi::kW * 32, 2) void mma_gemv_bf12_multi_ke
             lo = (step & 1) ? sm.z : sm.x;
             hi = (step & 1) ? sm.w : sm.y;
             ew = bf12_gemv::word_of(uE[2 * g + v], step);
-          } else if (tail.pair != 0) {
+          } else if (ThreeSteps ? step < 2 : tail.pair != 0) {
             const uint4 sm = uA[2 * g + v];
             lo = step ? sm.z : sm.x;
             hi = step ? sm.w : sm.y;
@@ -1058,7 +1065,10 @@ void launch_bf12_multi_form(const MmaBf12Problem* problems, int count, size_t ac
     blocks += (problems[i].w.n + kW * kRowsPerWarp - 1) / (kW * kRowsPerWarp);
   }
   p.block0[count] = blocks;
-  mma_gemv_bf12_multi_kernel<kTiles, OutT><<<blocks, kW * 32, smem_bytes<kTiles>(), stream>>>(p, act_stride, m, k);
+  if (k % kBf12Super == 768)
+    mma_gemv_bf12_multi_kernel<kTiles, OutT, true><<<blocks, kW * 32, smem_bytes<kTiles>(), stream>>>(p, act_stride, m, k);
+  else
+    mma_gemv_bf12_multi_kernel<kTiles, OutT, false><<<blocks, kW * 32, smem_bytes<kTiles>(), stream>>>(p, act_stride, m, k);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
@@ -1408,7 +1418,7 @@ bool launch_mma_gemv_bf12_bf16(const uint16_t* act, size_t act_stride, const Bf1
 bool mma_gemv_bf12_multi_accepts(const Bf12Matrix& w, const void* act, size_t act_stride, int m) {
   const int tail = w.k % kBf12Super;
   return w.packed != nullptr && w.rows != nullptr && w.esc != nullptr && w.raw != nullptr && w.n >= 1 &&
-         w.k >= kBf12Super && (tail == 0 || tail == 256 || tail == 512) && m >= 1 && m <= kMmaGemvMaxRows &&
+         w.k >= kBf12Super && tail % 256 == 0 && m >= 1 && m <= kMmaGemvMaxRows &&
          mma_gemv_shape_ok(w.packed, act, act_stride, m, w.k);
 }
 bool mma_gemv_bf12_multi_pays(size_t packed_bytes) { return packed_bytes >= (static_cast<size_t>(8) << 20); }

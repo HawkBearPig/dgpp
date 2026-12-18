@@ -795,8 +795,9 @@ DGPP_TEST(mma_gemv_bf12_multi_is_bitwise_the_bf16_form) {
   DGPP_CUDA_OK(cudaMalloc(&ws, ws_bytes));
   struct Shape { int k; int n[3]; };
   // The second matrix of each k has raw rows. 2304: the three together are past the form's pay bound and
-  // none is alone. 3072: the first is past it alone.
-  for (const Shape sh : {Shape{2304, {1032, 1032, 520}}, Shape{3072, {2056, 520, 264}}}) {
+  // none is alone. The other widths pay for the first product alone.
+  for (const Shape sh : {Shape{2304, {1032, 1032, 520}}, Shape{3072, {2056, 520, 264}},
+                         Shape{1792, {5632, 520, 264}}, Shape{2816, {5632, 520, 264}}}) {
     const int k = sh.k;
     Matrix mx[3];
     for (int i = 0; i < 3; ++i) {
@@ -888,12 +889,12 @@ DGPP_TEST(mma_gemv_bf12_multi_is_bitwise_the_bf16_form) {
                   "bf12 multi: the interface's outputs with the form on differ from those with it off" + at);
       }
     }
-    // The pay rule the interface applies: the group of three is past the bound at both widths.
+    // All four groups meet the dispatch threshold.
     size_t group_bytes = 0;
     for (const Matrix& x : mx) group_bytes += dgpp::bf12_packed_bytes(x.n, k);
     require(dgpp::mma_gemv_bf12_multi_pays(group_bytes), "bf12 multi: the group's launch pays");
-    require(dgpp::mma_gemv_bf12_multi_pays(dgpp::bf12_packed_bytes(mx[0].n, k)) == (k == 3072),
-            "bf12 multi: the first matrix pays alone at 3072 and not at 2304");
+    require(dgpp::mma_gemv_bf12_multi_pays(dgpp::bf12_packed_bytes(mx[0].n, k)) == (k != 2304),
+            "bf12 multi: first matrix dispatch threshold");
     require(!dgpp::mma_gemv_bf12_multi_accepts(mx[0].m, mx[0].act, k, 33), "bf12 multi: declines 33 rows");
     for (Matrix& x : mx) {
       cudaFree(x.w); cudaFree(x.act); cudaFree(x.packed); cudaFree(x.rows); cudaFree(x.esc); cudaFree(x.raw);
@@ -901,7 +902,7 @@ DGPP_TEST(mma_gemv_bf12_multi_is_bitwise_the_bf16_form) {
     }
   }
   {
-    // A companion whose tail ends in a partial step, and one of two full steps and one (768), are declined.
+    // Only tails of complete 256-column steps can enter the form.
     dgpp::Bf12Matrix pm;
     pm.n = 64;
     pm.packed = reinterpret_cast<const uint8_t*>(16); pm.rows = reinterpret_cast<const uint32_t*>(16);
@@ -910,7 +911,7 @@ DGPP_TEST(mma_gemv_bf12_multi_is_bitwise_the_bf16_form) {
     pm.k = 1344;
     require(!dgpp::mma_gemv_bf12_multi_accepts(pm, act, 1344, 16), "bf12 multi: declines a partial step");
     pm.k = 1792;
-    require(!dgpp::mma_gemv_bf12_multi_accepts(pm, act, 1792, 16), "bf12 multi: declines a tail of three steps");
+    require(dgpp::mma_gemv_bf12_multi_accepts(pm, act, 1792, 16), "bf12 multi: takes a tail of three steps");
     pm.k = 4608;
     require(dgpp::mma_gemv_bf12_multi_accepts(pm, act, 4608, 16), "bf12 multi: takes a tail of two steps");
   }
