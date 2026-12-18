@@ -7,6 +7,7 @@
 #include <memory>
 #include <random>
 #include <stdexcept>
+#include <vector>
 
 #include "common/cuda_check.hpp"
 #include "kernels/dsa.hpp"
@@ -14,6 +15,7 @@
 #include "kernels/moe_mxfp4.hpp"
 #include "kernels/nemochonk.hpp"
 #include "kernels/qsa.hpp"
+#include "models/nemochonk/attention.hpp"
 #include "models/nemochonk/vision.hpp"
 
 namespace {
@@ -207,6 +209,29 @@ void test_experts() {
   check(!std::memcmp(fc2.ptr, fc2.ptr + n * latent, n * latent * sizeof(float)), "MXFP4 down projection");
 }
 
+void test_attention_groups() {
+  // A speculative prefix, two short prompts whose sum exceeds 128, two
+  // long prompts and a short tail. Each must keep its solo arithmetic.
+  const int32_t lengths[] = {4, 67, 65, 128, 240, 17};
+  const RowRun grouped{.T = 521, .span_lens = lengths, .num_spans = 6, .decode_spans = 1};
+  std::vector<int> modes;
+  int launches = 0;
+  attention_groups(grouped, [&](int first, int rows, bool warp) {
+    check(first == int(modes.size()), "noncontiguous attention groups");
+    modes.insert(modes.end(), rows, warp);
+    ++launches;
+  });
+  check(launches == 3 && modes.size() == 521, "attention groups failed to coalesce");
+  int offset = 0;
+  for (int n : lengths) {
+    attention_groups(RowRun{.T = n, .decode = offset == 0}, [&](int first, int rows, bool warp) {
+      check(first == 0 && rows == n && warp == (n >= 128), "solo attention path");
+      for (int j = 0; j < rows; ++j) check(modes[offset + j] == warp, "batch changed attention path");
+    });
+    offset += n;
+  }
+}
+
 void test_attention() {
   constexpr int n = 2, splits = 2, width = sparse_heads * 256;
   Buffer<int32_t> ids(n), table(1), selected(n * topk), counts(n);
@@ -244,6 +269,7 @@ int main() try {
   test_wide();
   test_gdp();
   test_experts();
+  test_attention_groups();
   test_attention();
   return 0;
 } catch (const std::exception& e) {

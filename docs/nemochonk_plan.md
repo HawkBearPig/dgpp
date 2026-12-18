@@ -77,8 +77,12 @@ The paged pool holds K, V, the two scales of each and one 128-wide index
 key with its scale. Prefill through 2,048 tokens uses every causal key.
 Rows beyond that threshold use the sparse selector. The eight index heads
 are padded to the 32-head selector's input with zeros. Decode uses split
-attention. A long prefill uses a warp per query to share the K/V reads
-among its eight local heads. Recurrence snapshots contain the convolution
+attention. A prefill span of at least 128 rows uses a warp per query to
+share K/V reads among its eight local heads. Select this path for each
+request before coalescing neighbors so the batch's total length cannot
+change the softmax reduction order for a short prompt.
+
+Recurrence snapshots contain the convolution
 history and FP32 matrices. An MTP proposal consumes the previous normalized
 hidden and the next input embedding. A prefill of this single draft layer
 ends after its K/V and index append.

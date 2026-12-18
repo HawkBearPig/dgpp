@@ -15,6 +15,7 @@
 #include "kernels/moe_mxfp4.hpp"
 #include "kernels/mxfp8_gemm.hpp"
 #include "kernels/qsa.hpp"
+#include "models/nemochonk/attention.hpp"
 #include "models/nemochonk/vision.hpp"
 
 namespace dgpp::nemo {
@@ -125,7 +126,7 @@ struct Work {
     selected = take<int32_t>(n * topk);
     counts = take<int32_t>(n);
     counter = take<int32_t>(2);
-    selector = take<uint8_t>(dsa_select_workspace_bytes(16, tokens));
+    selector = take<uint8_t>(dsa_select_workspace_bytes(96, tokens));
     gemm = take<uint8_t>(gemm_bytes);
     down = take<B>(n * latent);
     fc1 = take<B>(n * routes * inner);
@@ -383,7 +384,7 @@ void routed(const Weights& layer, const Work& w, const Batch& b, B* out, cudaStr
 
 template <class Matmul>
 void sparse(const Weights& r, const Work& w, const Batch& b, const SparseCache& p, const Matmul& matmul,
-            bool select, bool fill_only, cudaStream_t s) {
+            bool select, bool fill_only, const RowRun& run, cudaStream_t s) {
   const int n = b.rows;
   if (!fill_only) matmul(w.x, r["attention.wq.weight"], w.q, sparse_heads * 256);
   matmul(w.x, r["attention.wk.weight"], w.k, 256);
@@ -408,18 +409,24 @@ void sparse(const Weights& r, const Work& w, const Batch& b, const SparseCache& 
   } else {
     causal_list(b, w.selected, w.counts, s);
   }
-  // The warp owns all eight heads, keeping Q and the online softmax in
-  // registers. At low occupancy the sixteen-way split fills more SMs.
-  if (b.rows >= 128 && !b.save) {
-    qsa_attn_prefill_warp(w.q, sparse_heads * 256, reinterpret_cast<B*>(p.k), reinterpret_cast<B*>(p.v),
-                          b.ids, w.selected, topk, w.counts, b.rows, sparse_heads, 1, block,
-                          p.table, p.blocks, 1.f / 16.f, w.context_out, s, p.ks, p.vs, true);
-  } else {
-    qsa_attn_partial_gather(w.q, sparse_heads * 256, reinterpret_cast<B*>(p.k), reinterpret_cast<B*>(p.v),
-                            b.ids, w.selected, topk, w.counts, b.rows, splits, sparse_heads, 1, 256, block,
-                            p.table, p.blocks, 1.f / 16.f, w.m, w.l, w.c, s, 0, 8, 1, p.ks, p.vs, true);
-    dsa_attn_combine(w.m, w.l, w.c, b.rows, splits, sparse_heads, 256, w.context_out, s);
-  }
+  attention_groups(run, [&](int first, int rows, bool warp) {
+    constexpr int width = sparse_heads * 256;
+    const auto* q = w.q + first * width;
+    const auto* k = reinterpret_cast<const B*>(p.k);
+    const auto* v = reinterpret_cast<const B*>(p.v);
+    const auto* selected = w.selected + first * topk;
+    const auto* counts = w.counts + first;
+    auto* output = w.context_out + first * width;
+    if (warp) {
+      qsa_attn_prefill_warp(q, width, k, v, b.ids + first, selected, topk, counts, rows,
+                            sparse_heads, 1, block, p.table, p.blocks, 1.f / 16.f, output, s, p.ks, p.vs, true);
+    } else {
+      qsa_attn_partial_gather(q, width, k, v, b.ids + first, selected, topk, counts, rows, splits,
+                              sparse_heads, 1, 256, block, p.table, p.blocks, 1.f / 16.f, w.m, w.l, w.c,
+                              s, 0, 8, 1, p.ks, p.vs, true);
+      dsa_attn_combine(w.m, w.l, w.c, rows, splits, sparse_heads, 256, output, s);
+    }
+  });
   cast_rows(w.context_out, w.attn, b.rows * sparse_heads * 256, s);
 }
 
@@ -575,7 +582,7 @@ Model::Outputs Model::run_rows(const RowRun& run) {
         gdp(batch, g, w.attn, s);
         ++rec;
       } else {
-        sparse(r, w, batch, pool_.view(idx++), matmul, select, false, s);
+        sparse(r, w, batch, pool_.view(idx++), matmul, select, false, run, s);
       }
       update = stage(hidden);
       matmul(w.attn, r["attention.wo.weight"], update, hidden, kind == 'M' ? heads * 64 : sparse_heads * 256);
@@ -678,7 +685,8 @@ void Model::mtp_run_rows(int req, const int64_t* tokens, int64_t first_pos, int 
   normalize(w.residual, r["attention_norm.weight"], nullptr, w.x, n, hidden, s);
   // A prefill has the target's hidden at every position. Only the draft
   // layer's K/V and index survive, so stop immediately after the append.
-  sparse(r, w, b, pool_.view(sparse_layers), matmul, decode || first_pos + n > nemo::topk, !head_rows, s);
+  sparse(r, w, b, pool_.view(sparse_layers), matmul, decode || first_pos + n > nemo::topk,
+         !head_rows, RowRun{.T = n, .decode = decode}, s);
   if (!head_rows) return;
   B* attention = stage(hidden);
   matmul(w.attn, r["attention.wo.weight"], attention, hidden, sparse_heads * 256);
