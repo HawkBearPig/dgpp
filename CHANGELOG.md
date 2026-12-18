@@ -3,6 +3,24 @@
 The history by milestone. `PLAN.md` has the milestones' exit gates;
 project procedures and design guidance live in `docs/`.
 
+## v0.4.8 — 2026-12-18
+
+- Four-rank Ergo restores the single-request draft rate after a burst
+  and keeps useful draft prefixes eligible when two requests are live.
+  Its decode kernels reduce residual and rotation work and write expert
+  activations directly into the exchange buffer.
+- On four GB10s with Ergo EXL3 3.08 bpw v2, 19 of 20 default decode
+  medians rose compared with December 17. C1 chat rose from 30.90 to
+  31.73 tokens/s (+2.69%). C4 prose fell from 66.58 to 66.46 (−0.19%).
+  All 270 timed replies matched their previous runs. See the
+  [campaign comparison](docs/experiments/ergo-decode-profile.md#campaign-comparison)
+  and [performance tables](docs/benchmarks.md).
+- The campaign also used `vm.compaction_proactiveness=0` on every host
+  to reduce pauses from background page movement. DGPP records the
+  setting in benchmark snapshots. Administrators of dedicated inference
+  hosts can [install or roll back the optional policy](docs/configuration.md#linux-memory-compaction).
+  It affects all workloads on the host. DGPP leaves it unchanged on upgrade.
+
 ## v0.4.7 — 2026-12-18
 
 - **DeepSeek-V4.1-Flash-1214 on four Sparks.** In the December 17
