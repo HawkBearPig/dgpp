@@ -50,6 +50,7 @@ __global__ void retile_kernel(const MoeExpertView* views) {
 // The fourth code always fetches the original E8M0 byte. Neither the
 // prefill reader nor the resident image needs the compact representation.
 __global__ void pack_scales_kernel(const MoeExpertView* views, uint8_t* packed) {
+  dgpp_pdl_wait();
   const int matrix = blockIdx.y;
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   const auto* scales = views[matrix].fp4_scales;

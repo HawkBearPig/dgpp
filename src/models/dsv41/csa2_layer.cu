@@ -476,6 +476,7 @@ template <bool Pack>
 __global__ void transfer_projections_kernel(uint8_t* packets, int bytes, ProjectionLayout layout,
                                               uint8_t* codes, uint8_t* scales, uint16_t* kv, uint16_t* iw,
                                               float* comp_kv, float* comp_score, uint16_t* latent) {
+  dgpp_pdl_wait();
   const size_t r = blockIdx.x;
   const int t = threadIdx.x;
   uint8_t* record = packets + r * bytes;
@@ -560,6 +561,7 @@ namespace {
 // Reproduce the same fold locally and scatter only the owner's rows.
 __global__ void fold_owned_outputs(const int32_t* indices, const uint16_t* partial, size_t stride,
                                    int hidden, uint16_t* out) {
+  dgpp_pdl_wait();
   const int r = blockIdx.x;
   const int dst = indices[r];
   for (int col = threadIdx.x * 8; col < hidden; col += blockDim.x * 8) {
