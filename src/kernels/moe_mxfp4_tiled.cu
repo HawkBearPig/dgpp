@@ -21,11 +21,11 @@ __device__ constexpr int source_pair(int pair) {
   return pair / 16 + (pair % 16) * (K / 64);
 }
 
-template <int K, bool Restore>
+template <int K, bool Restore, int Projection = -1>
 __global__ void retile_kernel(const MoeExpertView* views) {
   dgpp_pdl_wait();
   constexpr int pairs = 16 * (K / 64);
-  const int which = K == kInter ? 2 : blockIdx.z;
+  const int which = Projection >= 0 ? Projection : K == kInter ? 2 : int(blockIdx.z);
   const auto& view = views[blockIdx.y * 3 + which];
   auto* codes =
       reinterpret_cast<uint4*>(const_cast<uint8_t*>(view.payload)) + blockIdx.x * pairs * 2;
@@ -377,6 +377,15 @@ void launch_mxfp4_retile(const MoeExpertView* views, int experts, bool restore,
     convert.template operator()<true>();
   else
     convert.template operator()<false>();
+}
+
+void launch_mxfp4_retile_latent(const MoeExpertView* views, int experts, cudaStream_t stream) {
+  if (!views || experts <= 0 || experts > 512)
+    throw std::invalid_argument("MXFP4: invalid latent expert table");
+  retile_kernel<1536, false, 0><<<dim3(1792 / 16, experts), 256, 0, stream>>>(views);
+  DGPP_CUDA_OK(cudaGetLastError());
+  retile_kernel<1792, false, 1><<<dim3(1536 / 16, experts), 256, 0, stream>>>(views);
+  DGPP_CUDA_OK(cudaGetLastError());
 }
 
 void launch_mxfp4_pack_scales(const MoeExpertView* views, int experts, uint8_t* packed, cudaStream_t stream) {

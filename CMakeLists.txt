@@ -172,6 +172,7 @@ add_library(dgpp_kernels STATIC
   src/kernels/fp8_dequant.cu
   src/kernels/fp8_gemm.cu
   src/kernels/mxfp8_gemm.cu
+  src/kernels/nemochonk.cu
   src/kernels/act_quant.cu
   src/kernels/fp8w_gemm.cu
   src/kernels/fp4w_gemm.cu
@@ -390,6 +391,13 @@ target_include_directories(dgpp_models_dory_layers PUBLIC ${CMAKE_CURRENT_SOURCE
 target_link_libraries(dgpp_models_dory_layers
   PUBLIC dgpp_models_dory dgpp_models_dory_loader dgpp_kernels CUDA::cudart)
 dgpp_set_common(dgpp_models_dory_layers)
+
+add_library(dgpp_models_nemochonk STATIC
+  src/models/nemochonk/loader.cpp
+  src/models/nemochonk/forward.cpp)
+target_include_directories(dgpp_models_nemochonk PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(dgpp_models_nemochonk PUBLIC dgpp_loaders dgpp_kernels CUDA::cudart)
+dgpp_set_common(dgpp_models_nemochonk)
 # Flint (2026-10-22, docs/flint_plan.md): the host-side config, binding
 # table and attention oracle.
 add_library(dgpp_models_flint STATIC
@@ -1061,7 +1069,7 @@ if(DGPP_ENABLE_IBV)
   add_executable(dgpp_serve_app apps/dgpp_serve.cpp)
   target_link_libraries(dgpp_serve_app PRIVATE dgpp_models_glm_loader dgpp_models_qwen_layers dgpp_models_glm4_layers dgpp_models_glm_dsa_layers
                                              dgpp_models_dsv41_layers dgpp_models_dsv4_layers dgpp_models_mimo_layers
-                                             dgpp_models_dory_layers
+                                             dgpp_models_dory_layers dgpp_models_nemochonk
                                              dgpp_models_flint_layers dgpp_models_ergo_layers dgpp_models_minimax_layers
                                              dgpp_models_inkling2_layers
                                              dgpp_loaders dgpp_bus
@@ -1246,6 +1254,19 @@ target_link_libraries(tokenizer_patterns_test PRIVATE dgpp_text)
 dgpp_set_common(tokenizer_patterns_test)
 add_test(NAME tokenizer_patterns_test
   COMMAND tokenizer_patterns_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/data)
+
+# Mistral-common v15 prompt fixtures on the real Tekken vocabulary.
+add_executable(nemochonk_test tests/host/nemochonk_test.cpp)
+target_link_libraries(nemochonk_test PRIVATE dgpp_models_nemochonk dgpp_text Threads::Threads)
+dgpp_set_common(nemochonk_test)
+add_test(NAME nemochonk_test COMMAND nemochonk_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/nemochonk_prompt_goldens.jsonl)
+set_tests_properties(nemochonk_test PROPERTIES SKIP_RETURN_CODE 2)
+
+add_executable(nemochonk_kernel_test tests/cuda/nemochonk_test.cpp)
+target_link_libraries(nemochonk_kernel_test PRIVATE dgpp_models_nemochonk)
+dgpp_set_common(nemochonk_kernel_test)
+add_test(NAME nemochonk_kernel_test COMMAND nemochonk_kernel_test)
+set_tests_properties(nemochonk_kernel_test PROPERTIES SKIP_RETURN_CODE 2 LABELS "cuda")
 
 # Amazon Ergo's tokenizer and chat format on the real pack (host). Skips
 # with rc 2 when the pack is not in the cache.

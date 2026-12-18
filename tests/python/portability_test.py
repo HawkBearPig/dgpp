@@ -422,6 +422,20 @@ class PortabilityTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "length"):
             cluster_doctor.checkpoint_size(snapshot)
 
+    def test_consolidated_tekken_checkpoint(self):
+        snapshot = self.checkpoint()
+        (snapshot / "config.json").rename(snapshot / "params.json")
+        (snapshot / "tokenizer.json").rename(snapshot / "tekken.json")
+        (snapshot / "chat_template.jinja").unlink()
+        index = snapshot / "consolidated.safetensors.index.json"
+        shard = snapshot / "consolidated-00001-of-00002.safetensors"
+        (snapshot / "model.safetensors").rename(shard)
+        index.write_text(json.dumps({"weight_map": {"weight": shard.name}}))
+        self.assertEqual(cluster_doctor.checkpoint_size(snapshot), shard.stat().st_size)
+        index.write_text(json.dumps({"weight_map": {"weight": shard.name, "b": "missing.safetensors"}}))
+        with self.assertRaises(FileNotFoundError):
+            cluster_doctor.checkpoint_size(snapshot)
+
     def test_text_assets_under_tokenizer_compat(self):
         # A release that keeps its tokenizer.json and template under
         # tokenizer-compat/ (Qwen4) is a complete checkpoint. The server
@@ -583,6 +597,7 @@ class PortabilityTest(unittest.TestCase):
             "nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-NVFP4": "dory1.0-4b_nvfp4",
             "HawkBearPig/flint-FP8-NVFP4": "flint_fp8-nvfp4",
             "MiniMaxAI/MiniMax-M3.1-Flash": "minimax-m3.1-flash_nvfp4-mxfp8",
+            "mistralai/NemoChonk-Flash-422B-A24B-Preview": "nemochonk-flash-422b-a24b-preview_mxfp4-bf16",
             "thinkingmachines/Inkling-2-Mini": "inkling-2-mini_nvfp4-mxfp8",
             "HawkBearPig/Ergo-EXL3-3.25bpw": "ergo_exl3-3.25bpw",
             "HawkBearPig/Ergo-EXL3-3.08bpw": "ergo_exl3-3.08bpw",

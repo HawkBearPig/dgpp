@@ -37,6 +37,9 @@ inline bool moe_grouped_a8w4_supported(int k) { return k > 0 && k % 64 == 0; }
 // real tiles alone and max_rows is not read; a tile's n-tiles run together,
 // so its activation rows enter L2 once. The outputs are the same either way.
 inline constexpr int kMoeA8w4TileRows = 64;
+// The 1536 -> 1792 -> 1536 latent pair uses 32-row tiles when tiled.
+// The tile list and its capacity must use this height for both projections.
+inline constexpr int kMoeA8w4LatentRows = 32;
 // tiled_weights selects the 16 by 64 resident layout produced by
 // launch_mxfp4_retile. Activation rows and the output stride do not change.
 void launch_moe_grouped_a8w4_bf16(const uint8_t* codes, size_t code_stride, const uint8_t* scales,

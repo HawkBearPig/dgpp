@@ -1,0 +1,213 @@
+// Arithmetic and state ownership for the Flash Preview. No checkpoint needed.
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <memory>
+#include <random>
+#include <stdexcept>
+
+#include "common/cuda_check.hpp"
+#include "kernels/dsa.hpp"
+#include "kernels/moe_a8w4.hpp"
+#include "kernels/moe_mxfp4.hpp"
+#include "kernels/nemochonk.hpp"
+#include "kernels/qsa.hpp"
+
+namespace {
+using namespace dgpp;
+using namespace dgpp::nemo;
+template <class T>
+struct Buffer {
+  T* ptr;
+  explicit Buffer(size_t count) {
+    DGPP_CUDA_OK(cudaMallocManaged(&ptr, sizeof(T) * count));
+    std::uninitialized_value_construct_n(ptr, count);
+  }
+  ~Buffer() { cudaFree(ptr); }
+  operator T*() const { return ptr; }
+};
+
+void check(bool ok, const char* message) {
+  if (!ok) throw std::runtime_error(message);
+}
+void sync() { DGPP_CUDA_OK(cudaDeviceSynchronize()); }
+float f(B x) { return bf16_bits_to_float(x); }
+B bf(float x) { return float_to_bf16_bits(x); }
+
+void test_route() {
+  Buffer<float> logits(experts), bias(experts), weights(routes);
+  Buffer<int32_t> ids(routes);
+  logits[0] = -2;
+  bias[0] = 8;
+  for (int i = 1; i < routes; ++i) logits[i] = 2.f / i;
+  route(logits, bias, ids, weights, 1, nullptr);
+  sync();
+  float sum = 0;
+  for (int i = 0; i < routes; ++i) sum += 1.f / (1.f + std::exp(-logits[i]));
+  for (int i = 0; i < routes; ++i) {
+    check(ids[i] == i, "biased top-10 membership");
+    check(std::abs(weights[i] - 3.16f / (sum * (1.f + std::exp(-logits[i])))) < 1.e-6f,
+          "unbiased route weights");
+  }
+}
+
+void test_wide() {
+  Buffer<B> x(3 * hidden), y(hidden), z(hidden), delta(hidden), other(hidden), weight(hidden), read(3), write(3), keep(3);
+  std::fill_n(weight.ptr, hidden, bf(1));
+  std::fill_n(delta.ptr, hidden, bf(1));
+  std::fill_n(other.ptr, hidden, bf(.25f));
+  for (int i = 0; i < 3 * hidden; ++i) x[i] = bf(i % 2 ? 1.f : -1.f);
+  for (int i = 0; i < 3; ++i) read[i] = bf(1.f * i);
+  wide_read(x, read, weight, y, 1, nullptr);
+  wide_write(x, delta, other, write, keep, 1, nullptr);
+  wide_read(x, read, weight, z, 1, nullptr);
+  sync();
+  check(y[0] == bf(-1.f) && y[1] == bf(1.f) && f(z[0]) > 0, "pre-attention shortcut and post-attention read");
+  for (int i = 0; i < 3 * hidden; ++i)
+    check(x[i] == bf(1.25f + (i % 2 ? .95f : -.95f)), "stream retention and write");
+}
+
+void test_gdp() {
+  constexpr int n = 67, q = heads * 128, k = 3 * q, v = heads * 192;
+  Buffer<int32_t> ids(n), spans(4);
+  Buffer<int64_t> pos(n);
+  Buffer<State> state(2), serial(2), saved(2);
+  Buffer<B> qs(n * q), ks(n * k), vs(n * v), gate(n * heads * 64), decay(n * heads), beta(n * heads * 3);
+  Buffer<B> filter(k * 4), a(heads), bias(heads), norm(heads * 64), out(n * heads * 64), step(n * heads * 64);
+  Buffer<float> qk(n * (q + k));
+  Buffer<float4> factors(n * heads);
+  Buffer<B> tmp(n * v);
+  std::mt19937 rng(17);
+  auto fill = [&](B* p, int count) {
+    for (int i = 0; i < count; ++i) p[i] = bf(std::uniform_real_distribution<float>(-.7f, .7f)(rng));
+  };
+  fill(qs, n * q);
+  fill(ks, n * k);
+  fill(vs, n * v);
+  fill(gate, n * heads * 64);
+  fill(decay, n * heads);
+  fill(beta, n * heads * 3);
+  fill(filter, k * 4);
+  std::fill_n(norm.ptr, heads * 64, bf(1));
+  for (int i = 0; i < n; ++i) {
+    ids[i] = i < n - 2 ? 1 : 0;
+    pos[i] = i < n - 2 ? i : i - n + 2;
+  }
+  spans[1] = spans[2] = n - 2;
+  spans[3] = 2;
+  Gdp g{qs, ks, vs, gate, decay, beta, filter, filter, filter, a, bias, norm, qk,
+        state.ptr->layer, saved.ptr->layer, tmp, factors};
+  gdp({ids, pos, spans, 2, n, 0}, g, out, nullptr);
+  sync();
+  // An independent first-row oracle for all three Householder updates
+  // of head zero. State starts at zero, so the first decay cancels.
+  const auto conv = [&](B value, int c) {
+    const float z = f(value) * f(filter[c * 4 + 3]);
+    return f(bf(z / (1.f + std::exp(-z))));
+  };
+  for (int d = 0; d < 64; ++d) {
+    float ref[128]{};
+    for (int j = 0; j < 3; ++j) {
+      float key[128], length = 1.e-6f, dot = 0.f;
+      for (int c = 0; c < 128; ++c) {
+        key[c] = conv(ks[j * 128 + c], j * 128 + c);
+        length += key[c] * key[c];
+      }
+      for (int c = 0; c < 128; ++c) dot += ref[c] * (key[c] /= std::sqrt(length));
+      const float dd = (conv(vs[j * 64 + d], j * 64 + d) - dot) / (1 + std::exp(-f(beta[j])));
+      for (int c = 0; c < 128; ++c) ref[c] += key[c] * dd;
+    }
+    // Compare to the saved single-row state below.
+    std::copy_n(ref, 128, serial[0].layer[1].matrix[0][d]);
+  }
+  spans[1] = 1;
+  for (int i = 0; i < n; ++i) {
+    Gdp one{qs.ptr + i * q, ks.ptr + i * k, vs.ptr + i * v, gate.ptr + i * heads * 64, decay.ptr + i * heads,
+            beta.ptr + i * heads * 3, filter, filter, filter, a, bias, norm, qk, serial.ptr->layer,
+            saved.ptr->layer, tmp, factors};
+    gdp({ids.ptr + i, pos.ptr + i, spans, 1, 1, i == 0}, one, step.ptr + i * heads * 64, nullptr);
+  }
+  sync();
+  for (int d = 0; d < 64; ++d)
+    for (int c = 0; c < 128; ++c)
+      check(std::abs(saved[0].layer[0].matrix[0][d][c] - serial[0].layer[1].matrix[0][d][c]) < 1.e-5f,
+            "Householder update");
+  check(!std::memcmp(step.ptr, out.ptr, n * heads * 64 * sizeof(B)), "GDP chunk output differs from stepping");
+  for (int i : {0, 1})
+    check(!std::memcmp(state[i].layer, serial[i].layer, sizeof(GdpState)), "GDP history or state drift");
+}
+
+void test_experts() {
+  // Include an incompletely filled second tile and check different
+  // per-block scales. Neither matrix is square.
+  constexpr int n = 37, bytes = inner * latent / 2;
+  Buffer<uint8_t> payload(2 * bytes), scales(bytes / 8), act(n * inner), as(n * inner / 32);
+  std::mt19937 rng(64);
+  for (int i = 0; i < bytes * 2; ++i) payload[i] = rng();
+  for (int i = 0; i < bytes / 8; ++i) scales[i] = 119 + rng() % 6;
+  for (int i = 0; i < n * inner; ++i) act[i] = rng() % 96;
+  for (int i = 0; i < n * inner / 32; ++i) as[i] = 120 + rng() % 6;
+  Buffer<MoeExpertView> views(3);
+  for (int i : {0, 1}) {
+    views[i].payload = payload.ptr + i * bytes;
+    views[i].fp4_scales = scales.ptr + i * bytes / 16;
+  }
+  Buffer<MoeSegment> seg(1);
+  seg[0] = {0, n, 0};
+  Buffer<B> fc1(2 * n * inner);
+  Buffer<float> fc2(2 * n * latent);
+  for (int i : {0, 1}) {
+    if (i) launch_mxfp4_retile_latent(views, 1, nullptr);
+    launch_moe_grouped_a8w4_bf16(act, latent, as, latent / 32, nullptr, seg, 1, n, views, 0,
+                                 fc1.ptr + i * n * inner, inner, inner, latent, nullptr, nullptr, nullptr, 0, i);
+    launch_moe_grouped_a8w4_f32(act, inner, as, inner / 32, nullptr, seg, 1, n, views, 1,
+                                fc2.ptr + i * n * latent, latent, latent, inner, nullptr, nullptr, nullptr, 0, i);
+  }
+  sync();
+  check(!std::memcmp(fc1.ptr, fc1.ptr + n * inner, n * inner * sizeof(B)), "MXFP4 up projection");
+  check(!std::memcmp(fc2.ptr, fc2.ptr + n * latent, n * latent * sizeof(float)), "MXFP4 down projection");
+}
+
+void test_attention() {
+  constexpr int n = 2, splits = 2, width = sparse_heads * 256;
+  Buffer<int32_t> ids(n), table(1), selected(n * topk), counts(n);
+  Buffer<int64_t> pos(n);
+  pos[1] = 1;
+  Batch b{ids, pos, nullptr, 0, n, 0};
+  Buffer<B> q(n * width), k(n * 256), v(n * 256), index(n * 128);
+  for (int i = 0; i < n * 256; ++i) v[i] = bf((i % 256 < 128 ? .125f : 16.f) * (i < 256 ? 1 : 2));
+  Buffer<uint8_t> kc(256 * block), vc(256 * block), ic(128 * block);
+  Buffer<float> ks(2 * block), vs(2 * block), is(block), m(n * splits * sparse_heads), l(n * splits * sparse_heads);
+  Buffer<float> c(n * splits * width), output(n * width);
+  append(b, {kc, vc, ic, ks, vs, is, table, 1}, {k, v, index, nullptr, nullptr, nullptr, nullptr}, false, nullptr);
+  causal_list(b, selected, counts, nullptr);
+  qsa_attn_partial_gather(q, width, reinterpret_cast<B*>(kc.ptr), reinterpret_cast<B*>(vc.ptr),
+                          ids, selected, topk, counts, n, splits, sparse_heads, 1, 256, block, table, 1, 1.f / 16.f,
+                          m, l, c, nullptr, 0, 8, 1, ks, vs, true);
+  dsa_attn_combine(m, l, c, n, splits, sparse_heads, 256, output, nullptr);
+  Buffer<float> warp_out(n * width);
+  qsa_attn_prefill_warp(q, width, reinterpret_cast<B*>(kc.ptr), reinterpret_cast<B*>(vc.ptr), ids,
+                        selected, topk, counts, n, sparse_heads, 1, block, table, 1, 1.f / 16.f, warp_out,
+                        nullptr, ks, vs, true);
+  sync();
+  check(!std::memcmp(warp_out.ptr, output.ptr, n * width * sizeof(float)), "warp FP8 scale indexing");
+  for (int i = 0; i < n * width; ++i)
+    check(output[i] == (i % 256 < 128 ? .125f : 16.f) * (i < width ? 1.f : 1.5f), "FP8 per-128 attention scales");
+}
+}  // namespace
+
+int main() try {
+  int devices = 0;
+  if (cudaGetDeviceCount(&devices) != cudaSuccess || !devices) return 2;
+  test_route();
+  test_wide();
+  test_gdp();
+  test_experts();
+  test_attention();
+  return 0;
+} catch (const std::exception& e) {
+  std::fprintf(stderr, "%s\n", e.what());
+  return 1;
+}

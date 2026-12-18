@@ -200,7 +200,7 @@ __launch_bounds__(a8w4::kThreads, (W8 || K == 5120 ? 1 : 2)) void moe_grouped_a8
   using namespace a8w4;
   using Layout = Ring<K, W8, BM, SwiGLU>;
   using Scale = typename Layout::Scale;
-  static_assert(BM == kMoeA8w4TileRows || (W8 && BM == 128));
+  static_assert(BM == kMoeA8w4TileRows || (W8 && BM == 128) || (Tiled && BM == 32));
   // For SwiGLU the 128 columns are 64 gate and 64 up. Each warp
   // keeps both 32-column halves of one scale block in registers.
   static_assert(!SwiGLU || (Tiled && !W8 && K == 5120 && BM == 64));
@@ -256,7 +256,8 @@ __launch_bounds__(a8w4::kThreads, (W8 || K == 5120 ? 1 : 2)) void moe_grouped_a8
   // for 128. B codes: weight row tid / 2, the two 16-code groups of
   // half tid % 2 (8 packed bytes each, into their cells). A scales: threads
   // below BM, their row's two bytes. B scales: threads below BN likewise.
-  constexpr int kRowThreads = kThreads / BM;
+  // A 32-row expert tile only needs the first 128 threads to stage A.
+  constexpr int kRowThreads = BM == 32 ? 4 : kThreads / BM;
   const int a_row = tid / kRowThreads, a_chunk = (tid % kRowThreads) * (4 / kRowThreads);
   const bool a_ok = a_row < m_rows;
   int a_src_row = 0;
@@ -285,7 +286,7 @@ __launch_bounds__(a8w4::kThreads, (W8 || K == 5120 ? 1 : 2)) void moe_grouped_a8
   // Absent rows arrive as zeros (src-size 0): zero codes and scale bytes.
   auto issue = [&](int s, int slot) {
     uint8_t* base = slot_ptr(slot);
-    {
+    if (a_row < BM) {
       const uint8_t* src = a_src + static_cast<size_t>(s) * BK;
       // The row's 128-byte line (two stages), tagged evict_last as it
       // enters L2: the segment's other n-tile blocks re-read it while the
@@ -309,7 +310,7 @@ __launch_bounds__(a8w4::kThreads, (W8 || K == 5120 ? 1 : 2)) void moe_grouped_a8
     } else if constexpr (Tiled) {
       // A 16-row strip consists of consecutive 512-byte stages. Each
       // warp reads one such stage. The shared layout is unchanged.
-      static_assert(K == 5120 || K == 576);
+      static_assert(K == 5120 || K == 576 || K == 1536 || K == 1792);
       const int strip = n0 + (b_row % cols) / 16 * 16;
       const int off = strip * (K / 2) + (s * 16 + b_row % 16) * 32 + b_half * 16;
       const uint8_t* src = v.payload + (b_ok ? off : 0);
@@ -591,12 +592,17 @@ void launch_tiled(const uint8_t* codes, size_t code_stride, const uint8_t* scale
                   cudaStream_t stream, const MoeTile* tiles, const int32_t* tile_count, int tile_cap) {
   if ((reinterpret_cast<uintptr_t>(scales) & 3) != 0 || scale_stride % 4)
     throw std::invalid_argument("moe a8w4: tiled activation scales must be word aligned");
-  auto launch = [&]<int K>() {
-    launch_a8w4<OutT, false, K, kMoeA8w4TileRows, true>(codes, code_stride, scales, scale_stride, act_rows,
+  auto launch = [&]<int K, int Rows = kMoeA8w4TileRows>() {
+    launch_a8w4<OutT, false, K, Rows, true>(codes, code_stride, scales, scale_stride, act_rows,
         segs, n_segs, max_rows, views, which, out, out_stride, n, k, stream, tiles, tile_count, tile_cap);
   };
   if (k == 5120 && n == 576) return launch.template operator()<5120>();
   if (k == 576 && n == 5120) return launch.template operator()<576>();
+  if constexpr (std::is_same_v<OutT, uint16_t>) {
+    if (k == 1536 && n == 1792) return launch.template operator()<1536, kMoeA8w4LatentRows>();
+  } else {
+    if (k == 1792 && n == 1536) return launch.template operator()<1792, kMoeA8w4LatentRows>();
+  }
   throw std::invalid_argument("moe a8w4: unsupported tiled shape");
 }
 

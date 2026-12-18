@@ -104,6 +104,8 @@
 #include "models/glm4/config.hpp"
 #include "models/glm4/forward.hpp"
 #include "models/glm_dsa/config.hpp"
+#include "models/nemochonk/forward.hpp"
+#include "serve/nemochonk_frontend.hpp"
 #include "models/ergo/config.hpp"
 #include "models/ergo/forward.hpp"
 #include "models/glm_dsa/model.hpp"
@@ -1110,6 +1112,57 @@ struct MimoFamily final : ServeFamily {
   }
 };
 
+struct NemoChonkFamily final : ServeFamily {
+  using Model = dgpp::nemo::Model;
+  std::unique_ptr<Model> model;
+  std::string ckpt;
+  std::vector<int64_t> eos{2};
+
+  NemoChonkFamily(const std::string& checkpoint, int world) : ckpt(checkpoint) {
+    dgpp::nemo::validate(ckpt, world);
+  }
+  const char* name() const override { return "nemochonk_flash"; }
+  int default_mtp_depth() const override { return 3; }
+  int64_t vocab_size() const override { return dgpp::nemo::vocab; }
+  const std::vector<int64_t>& eos_token_ids() const override { return eos; }
+  int64_t block_tokens() const override { return dgpp::nemo::block; }
+  int prefill_chunk_tokens() const override { return Model::prefill_chunk_tokens(); }
+  std::string pool_check(int64_t) const override { return ""; }
+  const char* kv_format_name() const override { return "fp8"; }
+  int64_t position_limit() const override { return dgpp::nemo::context; }
+  bool model_opens_thinking() const override { return true; }
+  int decode_rows_cap() const override { return 32; }
+  size_t lat_slot_bytes(int rows) const override { return size_t(rows) * (dgpp::nemo::hidden + dgpp::nemo::latent) * 2; }
+  dgpp::MemoryPlan plan(int rows, int64_t context, int, int, bool, int slots, bool mtp, int decode) const override {
+    return Model::plan_memory(rows, context, slots, decode, mtp);
+  }
+  size_t snapshot_bytes(int, bool mtp) const override {
+    return sizeof(dgpp::nemo::State) + (mtp ? dgpp::nemo::hidden * 2 : 0);
+  }
+  size_t cache_block_bytes(int, bool mtp) const override { return Model::block_bytes(mtp); }
+  void build_model(dgpp::BoundaryReducer* reducer, int rank, int, bool, int rows, int64_t pool,
+                   int slots, bool mtp, int decode) override {
+    model = std::make_unique<Model>(ckpt, rank, reducer, rows, pool, slots, decode, mtp);
+  }
+  void destroy_model() override { model.reset(); }
+  size_t model_snapshot_bytes() const override { return model ? model->session_snapshot_bytes() : 0; }
+  std::unique_ptr<ServeGraphEngine> make_graph_engine(
+      dgpp::net::CollectiveBus* bus, int rank, int world, uint16_t* pick_scratch,
+      int batch_min_live, uint16_t* prefix_scratch, uint16_t* gather_scratch, int candidates,
+      const dgpp::text::GrammarVocab* grammar, int prefix_slots, int mtp_depth,
+      bool compact_batches, int lookup_tail) override {
+    return std::make_unique<ServeGraphEngineOf<Model>>(
+        model.get(), bus, rank, world, pick_scratch, vocab_size(), 60000, batch_min_live,
+        prefix_scratch, gather_scratch, candidates, grammar, prefix_slots, mtp_depth, compact_batches, lookup_tail);
+  }
+  std::unique_ptr<dgpp::sched::SchedulerEngine> make_eager_engine(
+      int slots, dgpp::DecodePick pick, dgpp::DecodeSample sample, const dgpp::text::GrammarVocab* grammar,
+      int prefix_slots) override {
+    return std::make_unique<dgpp::EagerEngineAdapter<Model>>(
+        model.get(), slots, std::move(pick), std::move(sample), grammar, prefix_slots);
+  }
+};
+
 struct DoryFamily final : ServeFamily {
   dgpp::DoryConfig cfg;
   std::string ckpt;
@@ -1693,7 +1746,7 @@ std::unique_ptr<ServeFamily> make_family(const std::string& ckpt, int world,
                                          int candidate_block_size, const std::string& activations,
                                          const dgpp::Inkling2LoopOptions& loop) {
   const dgpp::ModelArchitecture arch =
-      dgpp::detect_architecture_file((fs::path(ckpt) / "config.json").string());
+      dgpp::detect_architecture_file(ckpt);
   if (activations != "bf16" && activations != "native")
     throw std::invalid_argument("engine.activations must be bf16 or native");
   // Loop guidance is a looped family's: no other family runs its layers more
@@ -1712,6 +1765,11 @@ std::unique_ptr<ServeFamily> make_family(const std::string& ckpt, int world,
         "(deepseek_v41) indexer's budget; this checkpoint's family has no configurable selection budget");
   if (arch == dgpp::ModelArchitecture::DeepseekV4) return std::make_unique<Dsv4Family>(ckpt);
   if (arch == dgpp::ModelArchitecture::MimoV2) return std::make_unique<MimoFamily>(ckpt, kv_format);
+  if (arch == dgpp::ModelArchitecture::NemoChonkFlash) {
+    if (activations != "native" || kv_format != dgpp::LatentFormat::kFp8)
+      throw std::invalid_argument("NemoChonk requires engine.activations=native and engine.kv_dtype=fp8");
+    return std::make_unique<NemoChonkFamily>(ckpt, world);
+  }
   if (arch == dgpp::ModelArchitecture::Dory) return std::make_unique<DoryFamily>(ckpt, world);
   if (arch == dgpp::ModelArchitecture::Flint) return std::make_unique<FlintFamily>(ckpt, kv_format);
   if (arch == dgpp::ModelArchitecture::Ergo) return std::make_unique<ErgoFamily>(ckpt, kv_format);
@@ -1866,7 +1924,10 @@ int serve_openai(dgpp::sched::SchedulerEngine* engine, int64_t vocab_size,
   std::optional<dgpp::text::ChatTemplate> tpl;
   std::unique_ptr<dgpp::serve::ModelFrontend> frontend;
   uint64_t template_hash = 0;
-  if (family_name == "deepseek_v41") {
+  if (family_name == "nemochonk_flash") {
+    frontend = std::make_unique<dgpp::serve::NemoChonkFrontend>(&tok);
+    template_hash = 0x74656b6b656e000full;
+  } else if (family_name == "deepseek_v41") {
     const auto encoding = dgpp::text::Dsv41Prompt::encoding_for_checkpoint(ckpt, k.checkpoint_id);
     frontend = std::make_unique<dgpp::serve::Dsv41Frontend>(&tok, encoding);
     template_hash = dgpp::text::Dsv41Prompt::source_hash(encoding);
@@ -3018,8 +3079,10 @@ int main(int argc, char** argv) {
   // rank 0, from the checkpoint's architecture alone.
   if (mtp && !mtp_depth_explicit && !ckpt.empty()) {
     const dgpp::ModelArchitecture arch =
-        dgpp::detect_architecture_file((fs::path(ckpt) / "config.json").string());
-    if (arch == dgpp::ModelArchitecture::MinimaxM3) {
+        dgpp::detect_architecture_file(ckpt);
+    if (arch == dgpp::ModelArchitecture::NemoChonkFlash) {
+      mtp_depth = 3;
+    } else if (arch == dgpp::ModelArchitecture::MinimaxM3) {
       const auto draft =
           dgpp::minimax_dspark_config_file((fs::path(ckpt) / "dspark" / "config.json").string());
       mtp_depth = draft.drafts();
@@ -3043,7 +3106,7 @@ int main(int argc, char** argv) {
       if (runtime_adapter_path.empty())
         throw std::runtime_error(
             "engine.runtime_adapters requires engine.runtime_adapter_path for serving");
-      if (dgpp::detect_architecture_file((fs::path(ckpt) / "config.json").string()) !=
+      if (dgpp::detect_architecture_file(ckpt) !=
           dgpp::ModelArchitecture::GlmMoeDsa)
         throw std::runtime_error("engine.runtime_adapters currently requires GLM DSA");
       const auto manifest_path = fs::path(runtime_adapter_path) / "dgpp_adapter.json";
@@ -3221,7 +3284,7 @@ int main(int argc, char** argv) {
   if (world > 1 && !ckpt.empty()) {
     bool is_dory = false;
     try {
-      is_dory = dgpp::detect_architecture_file((fs::path(ckpt) / "config.json").string()) ==
+      is_dory = dgpp::detect_architecture_file(ckpt) ==
                 dgpp::ModelArchitecture::Dory;
     } catch (const std::exception&) {
     }
@@ -4104,7 +4167,7 @@ int main(int argc, char** argv) {
     }
     if (std::string(family->name()) != "glm5" && std::string(family->name()) != "glm_moe_dsa" &&
         std::string(family->name()) != "mimo_v2" && std::string(family->name()) != "flint" &&
-        std::string(family->name()) != "ergo" &&
+        std::string(family->name()) != "ergo" && family_name != "nemochonk_flash" &&
         std::string(family->name()) != "qwen3_5" && !qwen4_family(family->name()) && kv_dtype != "bf16")
       DGPP_LOG_WARN("serve: --kv-dtype {} applies to the GLM-5.3 latent caches, the MiMo-V2, Flint and Ergo K/V caches "
                     "and the Qwen3.5 / Qwen3.8-Flash-Next K/V pools only; the {} caches stay bf16",
@@ -4164,6 +4227,11 @@ int main(int argc, char** argv) {
     sampling_defaults.min_p = generation_defaults.effective_min_p();
     sampling_defaults.repetition_penalty =
         generation_defaults.effective_repetition_penalty();
+    if (family_name == "nemochonk_flash" && !generation_defaults.file_found) {
+      sampling_defaults.temperature = 1.f;
+      sampling_defaults.top_p = 1.f;
+      sampling_defaults.min_p = 0.005f;
+    }
     if (temperature) sampling_defaults.temperature = *temperature;
     if (top_p) sampling_defaults.top_p = *top_p;
     if (top_k) sampling_defaults.top_k = *top_k;
@@ -4558,12 +4626,13 @@ int main(int argc, char** argv) {
       // Ergo's markers are control tokens its format names, not markers a
       // tokenizer is searched for: the family's prompt builder states them.
       const bool ergo = std::string(family->name()) == "ergo";
-      const dgpp::text::ChatMarkers declared = ergo ? dgpp::text::ErgoPrompt::markers(tok) : dgpp::text::ChatMarkers{};
+      const bool nemo = std::string(family->name()) == "nemochonk_flash";
+      const dgpp::text::ChatMarkers declared = nemo ? dgpp::serve::NemoChonkFrontend::controls() : ergo ? dgpp::text::ErgoPrompt::markers(tok) : dgpp::text::ChatMarkers{};
       dgpp::text::GrammarVocab v = dgpp::text::GrammarVocab::from_tokenizer(
           tok, generation_eos, static_cast<int>(family->vocab_size()),
           std::string(family->name()) == "deepseek_v4" ? dgpp::text::DsmlDialect::kV4
                                                        : dgpp::text::DsmlDialect::kV41,
-          family->model_opens_thinking(), ergo ? &declared : nullptr);
+          family->model_opens_thinking(), (ergo || nemo) ? &declared : nullptr);
       DGPP_LOG_INFO(
           "serve: grammar vocabulary built ({} ids, tool markers {}, "
           "call-turn EOS {})",

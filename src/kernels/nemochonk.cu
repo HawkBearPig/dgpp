@@ -1,0 +1,348 @@
+#include "kernels/nemochonk.hpp"
+
+#include <cuda_bf16.h>
+#include <math_constants.h>
+#include <cuda_fp8.h>
+
+#include "common/cuda_check.hpp"
+
+namespace dgpp::nemo {
+namespace {
+__device__ __forceinline__ float f(B x) { return __uint_as_float(unsigned(x) << 16); }
+__device__ __forceinline__ B bf(float x) { return __bfloat16_as_ushort(__float2bfloat16_rn(x)); }
+__device__ __forceinline__ float sigmoid(float x) { return 1.f / (1.f + expf(-x)); }
+
+template <bool Max = false>
+__device__ __forceinline__ float reduce_warp(float x) {
+#pragma unroll
+  for (int i = 16; i; i >>= 1) {
+    const float y = __shfl_xor_sync(0xffffffff, x, i);
+    x = Max ? fmaxf(x, y) : x + y;
+  }
+  return x;
+}
+
+template <bool Max = false>
+__device__ __forceinline__ float reduce_block(float x) {
+  __shared__ float buf[32];
+  const int lane = threadIdx.x % 32;
+  x = reduce_warp<Max>(x);
+  if (!lane) buf[threadIdx.x / 32] = x;
+  __syncthreads();
+  x = lane < int(blockDim.x / 32) ? buf[lane] : (Max ? -CUDART_INF_F : 0.f);
+  __syncthreads();
+  return reduce_warp<Max>(x);
+}
+
+template <int Width, bool Wide, bool Center>
+__global__ void norm_kernel(const B* x, const B* read, const B* weight, const B* bias, B* out) {
+  constexpr int threads = Width == 128 ? 128 : 256;
+  constexpr int n = Width / threads;
+  x += blockIdx.x * Width;
+  out += blockIdx.x * Width;
+  float v[n], sum = 0.f;
+#pragma unroll
+  for (int j = 0; j < n; ++j) {
+    const int d = threadIdx.x + j * threads;
+    if constexpr (Wide) {
+      float mixed = 0;
+#pragma unroll
+      for (int s = 0; s < 3; ++s)
+        mixed = fmaf(f(bf(sigmoid(f(read[s])))), f(x[s * gridDim.x * Width + d]), mixed);
+      v[j] = f(bf(mixed));
+    } else {
+      v[j] = f(x[d]);
+    }
+    if constexpr (Center) sum += v[j];
+  }
+  const float mean = Center ? reduce_block(sum) / Width : 0.f;
+  float squares = 0.f;
+#pragma unroll
+  for (int j = 0; j < n; ++j) {
+    v[j] -= mean;
+    squares = fmaf(v[j], v[j], squares);
+  }
+  const float scale = rsqrtf(reduce_block(squares) / Width + (Center ? 1.e-6f : 1.e-5f));
+#pragma unroll
+  for (int j = 0; j < n; ++j) {
+    const int d = threadIdx.x + j * threads;
+    out[d] = bf(v[j] * scale * f(weight[d]) + (Center ? f(bias[d]) : 0.f));
+  }
+}
+
+__global__ void write_kernel(B* residual, const B* update, const B* extra, const B* write, const B* retention) {
+  const int d = blockIdx.x * 256 + threadIdx.x;
+  const int i = blockIdx.y * hidden + d;
+  const float u = f(update[i]) + (extra ? f(extra[i]) : 0.f);
+#pragma unroll
+  for (int s = 0; s < 3; ++s) {
+    B& x = residual[(s * gridDim.y + blockIdx.y) * hidden + d];
+    const float keep = fmaf(-0.1f, sigmoid(-f(retention[s])), 1.f);
+    x = bf(fmaf(u, 2.f * sigmoid(f(write[s])), f(x) * keep));
+  }
+}
+
+__global__ void relu_kernel(B* x, int count) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= count) return;
+  const float y = 16.f * tanhf(fmaxf(f(x[i]), 0.f) / 16.f);
+  x[i] = bf(y * y);
+}
+
+// Bias affects membership only. Route weights use the original logits.
+__global__ void route_kernel(const float* logits, const float* bias, int32_t* ids, float* weights) {
+  __shared__ int winners[16];
+  __shared__ float scores[routes];
+  const int tid = threadIdx.x, lane = tid & 31;
+  logits += blockIdx.x * experts;
+  float key = logits[tid] + bias[tid];
+  for (int r = 0; r < routes; ++r) {
+    const float best = reduce_block<true>(key);
+    const unsigned tied = __ballot_sync(0xffffffff, key == best);
+    if (!lane) winners[tid / 32] = tied ? tid + __ffs(tied) - 1 : experts;
+    __syncthreads();
+    int winner = lane < 16 ? winners[lane] : experts;
+    winner = __reduce_min_sync(0xffffffff, winner);
+    if (tid == winner) {
+      ids[blockIdx.x * routes + r] = tid;
+      scores[r] = sigmoid(logits[tid]);
+      key = -CUDART_INF_F;
+    }
+    __syncthreads();
+  }
+  if (tid < routes) {
+    float total = 0;
+    for (int r = 0; r < routes; ++r) total += scores[r];
+    weights[blockIdx.x * routes + tid] = scores[tid] / total * 3.16f;
+  }
+}
+
+__global__ void combine_kernel(const float* x, const float* weights, const int32_t* order,
+                               const int64_t* pos, B* out) {
+  const int col = blockIdx.x * 256 + threadIdx.x, t = blockIdx.y;
+  float sum = 0;
+  if (pos[t] >= 0) {
+#pragma unroll
+    for (int r = 0; r < routes; ++r) {
+      const int slot = t * routes + r;
+      sum = fmaf(x[order[slot] * latent + col], weights[slot], sum);
+    }
+  }
+  out[t * latent + col] = bf(sum);
+}
+
+// Each span owns its convolution history. K and V store the three
+// Householder vectors consecutively within each head.
+constexpr int tile_tokens = 8;
+template <bool Tiled>
+__global__ void conv_kernel(Batch b, Gdp g) {
+  const int first = b.spans[2 * blockIdx.y], count = b.spans[2 * blockIdx.y + 1];
+  if (!count || b.pos[first] < 0) return;
+  const int begin = Tiled ? int(blockIdx.z) * tile_tokens : 0;
+  if (begin >= count) return;
+  const int channel = blockIdx.x * 128 + threadIdx.x;
+  constexpr int q = heads * 128, k = heads * 384, v = heads * 192;
+  const int dim = channel < q ? q : channel < q + k ? k : v;
+  const int offset = channel < q ? channel : channel < q + k ? channel - q : channel - q - k;
+  const B* filter = (channel < q ? g.cq : channel < q + k ? g.ck : g.cv) + offset * 4;
+  B* x = (channel < q ? g.q : channel < q + k ? g.k : g.v) + offset;
+  auto& h = g.state[b.ids[first] * recurrent_layers].history;
+  const int start = first + begin;
+  B a = begin ? x[(start - 3) * dim] : h[0][channel];
+  B c = begin ? x[(start - 2) * dim] : h[1][channel];
+  B d = begin ? x[(start - 1) * dim] : h[2][channel];
+  const int end = Tiled ? min(first + count, start + tile_tokens) : first + count;
+  for (int t = start; t < end; ++t) {
+    if (b.pos[t] < 0) break;
+    B value = x[t * dim];
+    const float z = f(a) * f(filter[0]) + f(c) * f(filter[1]) + f(d) * f(filter[2]) + f(value) * f(filter[3]);
+    a = c;
+    c = d;
+    d = value;
+    const B y = bf(z * sigmoid(z));
+    if (channel < q + k) {
+      const float inv = rsqrtf(reduce_block(f(y) * f(y)) + 1.e-6f);
+      g.qk[t * (q + k) + channel] = f(y) * inv;
+    } else {
+      g.filtered_v[t * dim + offset] = y;
+    }
+    if (t < b.save) {
+      auto& history = g.saved[t * recurrent_layers].history;
+      history[0][channel] = a;
+      history[1][channel] = c;
+      history[2][channel] = d;
+    }
+  }
+  if (end != first + count) return;
+  // In a tiled span, the first tile still reads the incoming history.
+  // Defer committing the last three raw rows until every tile is done.
+  if constexpr (Tiled) return;
+  h[0][channel] = a;
+  h[1][channel] = c;
+  h[2][channel] = d;
+}
+
+__global__ void commit_history_kernel(Batch b, Gdp g) {
+  const int first = b.spans[2 * blockIdx.y], count = b.spans[2 * blockIdx.y + 1];
+  if (!count || b.pos[first] < 0) return;
+  const int channel = blockIdx.x * 128 + threadIdx.x;
+  constexpr int q = heads * 128, k = heads * 384, v = heads * 192;
+  const int dim = channel < q ? q : channel < q + k ? k : v;
+  const int offset = channel < q ? channel : channel < q + k ? channel - q : channel - q - k;
+  const B* x = (channel < q ? g.q : channel < q + k ? g.k : g.v) + offset;
+  auto& h = g.state[b.ids[first] * recurrent_layers].history;
+#pragma unroll
+  for (int j = 0; j < 3; ++j) {
+    const int i = count + j;
+    h[j][channel] = i < 3 ? h[i][channel] : x[(first + i - 3) * dim];
+  }
+}
+
+// All 64 value lanes share the decay and the three update strengths.
+__global__ void coefficient_kernel(Gdp g, int count) {
+  const int i = blockIdx.x * 128 + threadIdx.x;
+  if (i >= count) return;
+  const int h = i % heads;
+  const float z = f(g.decay[i]) + f(g.bias[h]);
+  const float decay = expf(fmaxf(-20.f, -expf(f(g.a_log[h])) * (z > 20.f ? z : log1pf(expf(z)))));
+  g.coefficients[i] = make_float4(decay, sigmoid(f(g.beta[i * 3])), sigmoid(f(g.beta[i * 3 + 1])),
+                                  sigmoid(f(g.beta[i * 3 + 2])));
+}
+
+// One warp owns a column of the state. Decay once, apply three rank-one
+// corrections in order, then query the updated matrix.
+__global__ void recur_kernel(Batch b, Gdp g, B* out) {
+  const int first = b.spans[2 * blockIdx.y], count = b.spans[2 * blockIdx.y + 1];
+  if (!count || b.pos[first] < 0) return;
+  const int h = blockIdx.x / 8, v = (blockIdx.x % 8) * 8 + threadIdx.x / 32;
+  const int lane = threadIdx.x % 32;
+  auto* state = g.state[b.ids[first] * recurrent_layers].matrix[h][v];
+  float4 s = reinterpret_cast<float4*>(state)[lane];
+  for (int t = first; t < first + count; ++t) {
+    if (b.pos[t] < 0) break;
+    const int th = t * heads + h;
+    const auto coeff = g.coefficients[th];
+    const float decay = coeff.x;
+    const float beta[] = {coeff.y, coeff.z, coeff.w};
+    s.x *= decay;
+    s.y *= decay;
+    s.z *= decay;
+    s.w *= decay;
+    const float* q = g.qk + t * heads * 512;
+#pragma unroll
+    for (int i = 0; i < 3; ++i) {
+      const float4 k = reinterpret_cast<const float4*>(q + (heads + h * 3 + i) * 128)[lane];
+      const float dot = reduce_warp(s.x * k.x + s.y * k.y + s.z * k.z + s.w * k.w);
+      const float delta = (f(g.filtered_v[(th * 3 + i) * 64 + v]) - dot) * beta[i];
+      s.x += delta * k.x;
+      s.y += delta * k.y;
+      s.z += delta * k.z;
+      s.w += delta * k.w;
+    }
+    const float4 u = reinterpret_cast<const float4*>(q + h * 128)[lane];
+    const float value = reduce_warp(s.x * u.x + s.y * u.y + s.z * u.z + s.w * u.w);
+    if (!lane) out[th * 64 + v] = bf(value * 0.08838834764831845f);
+    if (t < b.save) reinterpret_cast<float4*>(g.saved[t * recurrent_layers].matrix[h][v])[lane] = s;
+  }
+  reinterpret_cast<float4*>(state)[lane] = s;
+}
+
+__global__ void gate_kernel(Gdp g, B* out) {
+  const int d = threadIdx.x, i = blockIdx.x * 64 + d;
+  const float z = f(g.gate[i]);
+  const float x = f(out[i]) * (z * sigmoid(z));
+  const float inv = rsqrtf(reduce_block(x * x) / 64.f + 1.e-5f);
+  out[i] = bf(x * inv * f(g.norm[i % (heads * 64)]));
+}
+}  // namespace
+
+void gdp(const Batch& b, const Gdp& g, B* out, cudaStream_t s) {
+  dim3 grid(heads * 704 / 128, b.count);
+  if (b.rows >= 64 && !b.save) {
+    const dim3 tiles(grid.x, grid.y, (b.rows + tile_tokens - 1) / tile_tokens);
+    conv_kernel<true><<<tiles, 128, 0, s>>>(b, g);
+    commit_history_kernel<<<grid, 128, 0, s>>>(b, g);
+  } else {
+    conv_kernel<false><<<grid, 128, 0, s>>>(b, g);
+  }
+  coefficient_kernel<<<(b.rows * heads + 127) / 128, 128, 0, s>>>(g, b.rows * heads);
+  recur_kernel<<<dim3(heads * 8, b.count), 256, 0, s>>>(b, g, out);
+  gate_kernel<<<b.rows * heads, 64, 0, s>>>(g, out);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+void wide_read(const B* x, const B* r, const B* w, B* out, int rows, cudaStream_t s) {
+  norm_kernel<hidden, true, false><<<rows, 256, 0, s>>>(x, r, w, nullptr, out);
+}
+void wide_write(B* x, const B* u, const B* extra, const B* w, const B* keep, int rows, cudaStream_t s) {
+  write_kernel<<<dim3(hidden / 256, rows), 256, 0, s>>>(x, u, extra, w, keep);
+}
+void normalize(const B* x, const B* w, const B* bias, B* out, int rows, int width, cudaStream_t s) {
+  if (width == latent && !bias) norm_kernel<latent, false, false><<<rows, 256, 0, s>>>(x, nullptr, w, nullptr, out);
+  else if (width == hidden && !bias) norm_kernel<hidden, false, false><<<rows, 256, 0, s>>>(x, nullptr, w, nullptr, out);
+  else if (width == hidden && bias) norm_kernel<hidden, false, true><<<rows, 256, 0, s>>>(x, nullptr, w, bias, out);
+  else if (width == 128 && bias) norm_kernel<128, false, true><<<rows, 128, 0, s>>>(x, nullptr, w, bias, out);
+  else throw std::invalid_argument("unsupported NemoChonk norm");
+}
+void activate(B* x, int count, cudaStream_t s) {
+  relu_kernel<<<(count + 255) / 256, 256, 0, s>>>(x, count);
+}
+void route(const float* logits, const float* bias, int32_t* ids, float* weights, int rows, cudaStream_t s) {
+  route_kernel<<<rows, experts, 0, s>>>(logits, bias, ids, weights);
+}
+void combine(const float* x, const float* weights, const int32_t* order, const int64_t* pos,
+             B* out, int rows, cudaStream_t s) {
+  combine_kernel<<<dim3(latent / 256, rows), 256, 0, s>>>(x, weights, order, pos, out);
+}
+
+namespace {
+// The reference uses one upward-rounded power-of-two scale per 128
+// values, separately for the index, K and V. Pad the eight index heads
+// with zeros so the shared 32-head tensor core selector can consume them.
+__global__ void cache_kernel(Batch b, SparseCache c, Index x, bool select) {
+  const int t = blockIdx.y, part = blockIdx.x, d = threadIdx.x;
+  const int pos = int(b.pos[t]);
+  if (pos < 0) return;
+  const int phys = c.table[b.ids[t] * c.blocks + pos / block] * block + pos % block;
+  const bool query = part >= 5;
+  if (query && !select) return;
+  const int head = part - 5;
+  const int scale_index = phys * 2 + part % 2;
+  const B* src = part < 2 ? x.k + 256 * t + part * 128 :
+                 part < 4 ? x.v + 256 * t + (part - 2) * 128 :
+                 part == 4 ? x.idx_k + t * 128 : x.idx_q + (t * 8 + head) * 128;
+  uint8_t* dst = part < 2 ? c.k + size_t(scale_index) * 128 :
+                 part < 4 ? c.v + size_t(scale_index) * 128 :
+                 part == 4 ? c.index + size_t(phys) * 128 : x.q8 + (t * 32 + head) * 128;
+  const float value = f(src[d]);
+  const float maximum = fmaxf(part >= 4 ? 1.e-10f : 0.f, reduce_block<true>(fabsf(value)));
+  const float scale = __uint_as_float((__float_as_uint(maximum / 448.f) + 0x7fffffu) & 0x7f800000u);
+  dst[d] = __nv_cvt_float_to_fp8(scale ? value / scale : 0.f, __NV_SATFINITE, __NV_E4M3);
+  if (d == 0) {
+    if (part < 2) c.ks[scale_index] = scale;
+    else if (part < 4) c.vs[scale_index] = scale;
+    else if (part == 4) c.scales[phys] = scale;
+    else x.folded[t * 32 + head] = f(x.weights[t * 8 + head]) * scale * (1.f / 32.f);
+  }
+}
+__global__ void causal_kernel(const int64_t* pos, int32_t* selected, int32_t* counts) {
+  const int t = blockIdx.x, n = int(pos[t]) + 1;
+  if (!threadIdx.x) counts[t] = n;
+  for (int i = threadIdx.x; i < n; i += blockDim.x) selected[t * topk + i] = i;
+}
+__global__ void cast_kernel(const float* x, B* out, int count) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < count) out[i] = bf(x[i]);
+}
+}  // namespace
+
+void append(const Batch& b, SparseCache c, Index x, bool select, cudaStream_t s) {
+  cache_kernel<<<dim3(select ? 13 : 5, b.rows), 128, 0, s>>>(b, c, x, select);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+void causal_list(const Batch& b, int32_t* selected, int32_t* counts, cudaStream_t s) {
+  causal_kernel<<<b.rows, 256, 0, s>>>(b.pos, selected, counts);
+}
+void cast_rows(const float* x, B* out, int count, cudaStream_t s) {
+  cast_kernel<<<(count + 255) / 256, 256, 0, s>>>(x, out, count);
+}
+}  // namespace dgpp::nemo

@@ -3,6 +3,12 @@
 The history by milestone. `PLAN.md` has the milestones' exit gates;
 project procedures and design guidance live in `docs/`.
 
+## Unreleased
+
+- Add four-rank [NemoChonk Flash Preview text inference](docs/model_cards/NemoChonk-Flash-422B-A24B-Preview.md)
+  with the native Mistral checkpoint and tokenizer, GDP recurrence,
+  sparse attention, shortcut MoE and the bundled MTP layer.
+
 ## v0.4.8 — 2026-12-18
 
 - Four-rank Ergo restores the single-request draft rate after a burst

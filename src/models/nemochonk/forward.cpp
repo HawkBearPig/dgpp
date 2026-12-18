@@ -1,0 +1,549 @@
+#include "models/nemochonk/forward.hpp"
+
+#include <array>
+#include <chrono>
+#include <utility>
+
+#include "common/cuda_check.hpp"
+#include "common/resident_image_dir.hpp"
+#include "kernels/add_rmsnorm.hpp"
+#include "kernels/bf12_companions.hpp"
+#include "kernels/dsa.hpp"
+#include "kernels/glm_norm.hpp"
+#include "kernels/kernels.hpp"
+#include "kernels/moe_a8w4.hpp"
+#include "kernels/moe_mxfp4.hpp"
+#include "kernels/mxfp8_gemm.hpp"
+#include "kernels/qsa.hpp"
+
+namespace dgpp::nemo {
+namespace {
+constexpr int splits = 16;
+constexpr size_t gemm_bytes = 64u << 20;
+constexpr int view_count = experts * 3;
+struct Free {
+  void operator()(void* p) const { cudaFree(p); }
+};
+using Storage = std::unique_ptr<uint8_t, Free>;
+Storage allocate_bytes(size_t bytes) {
+  uint8_t* p;
+  DGPP_CUDA_OK(cudaMalloc(&p, bytes));
+  return Storage(p);
+}
+
+// These matrices feed GEMM, including the sharded LM head. A lossless
+// companion reconstructs the very same BF16 weights on the decode path.
+template <class Fn>
+void dense_matrices(const Layout& l, const Fn& fn) {
+  for (const auto& b : l.tensors) {
+    if (b.dtype != DType::BF16 || b.cols < 64 || b.name == "tok_embeddings.weight") continue;
+    const int n = b.rows / (b.placement == Split::Rows ? ranks : 1);
+    const int k = b.cols / (b.placement == Split::Columns ? ranks : 1);
+    if (n >= 128) fn(b.name, n, k);
+  }
+}
+
+struct Weights {
+  Storage data, views;
+  std::unordered_map<std::string, const B*> by_name;
+  const B* operator[](const std::string& name) const { return by_name.at(name); }
+  void upload(int layer, const Layout& layout, const void* src) {
+    data = allocate_bytes(layout.bytes);
+    DGPP_CUDA_OK(cudaMemcpy(data.get(), src, layout.bytes, cudaMemcpyHostToDevice));
+    for (const auto& b : layout.tensors)
+      if (!b.name.starts_with("experts.") || b.name.starts_with("experts.0."))
+        by_name.emplace(b.name, reinterpret_cast<const B*>(data.get() + b.offset));
+    if (layer != draft && pattern[layer] != 'E') return;
+    std::vector<MoeExpertView> table(view_count);
+    for (int w = 0; w < 2; ++w) {
+      const auto key = "experts.0.w" + std::to_string(w + 1) + ".weight";
+      const auto* codes = reinterpret_cast<const uint8_t*>(by_name.at(key));
+      const auto* scales = reinterpret_cast<const uint8_t*>(by_name.at(key + "_scale"));
+      for (int e = 0; e < experts; ++e) {
+        auto& v = table[e * 3 + w];
+        v.payload = codes + size_t(e) * inner * latent / 2;
+        v.fp4_scales = scales + size_t(e) * inner * latent / 32;
+      }
+    }
+    views = allocate_bytes(view_count * sizeof(MoeExpertView));
+    DGPP_CUDA_OK(cudaMemcpy(views.get(), table.data(), view_count * sizeof(MoeExpertView), cudaMemcpyHostToDevice));
+    launch_mxfp4_retile_latent(reinterpret_cast<const MoeExpertView*>(views.get()), experts, nullptr);
+  }
+};
+
+// Counting and allocation pass over the same list. Only the state and
+// cache survive a walk. Projection output scratch is reused across layers.
+struct Work {
+  size_t bytes = 0;
+  uint8_t* base;
+  template <class T>
+  T* take(size_t n) {
+    T* p = base ? reinterpret_cast<T*>(base + bytes) : nullptr;
+    bytes = (bytes + sizeof(T) * n + 255) & ~size_t(255);
+    return p;
+  }
+  State *state, *saved;
+  B *residual, *x, *y, *extra, *shortcut, *a, *q, *k, *v, *gate, *decay, *beta, *attn;
+  float *qk, *m, *l, *c, *context_out, *folded;
+  uint8_t* q8;
+  B *idx_q, *idx_k, *idx_w;
+  int32_t *selected, *counts, *counter;
+  void *selector, *gemm;
+  B *down, *fc1;
+  float *fc2, *logits, *weights;
+  uint8_t *codes, *scales;
+  int32_t *ids, *order, *gather, *tile_count;
+  MoeSegment* segments;
+  MoeTile* tiles;
+  Work(uint8_t* data, size_t n, int64_t tokens, int slots, int decode) : base(data) {
+    state = take<State>(slots);
+    saved = take<State>(std::max({kDecodeRows, slots, decode}));
+    residual = take<B>(n * 3 * hidden);
+    x = take<B>(n * hidden);
+    y = take<B>(n * (hidden + latent));
+    extra = take<B>(n * hidden);
+    shortcut = take<B>(n * hidden);
+    a = take<B>(n * hidden);
+    q = take<B>(n * 2048);
+    k = take<B>(n * heads * 384);
+    v = take<B>(n * heads * 192);
+    gate = take<B>(n * heads * 64);
+    decay = take<B>(n * heads);
+    beta = take<B>(n * heads * 3);
+    attn = take<B>(n * 2048);
+    qk = take<float>(n * heads * 512);
+    m = take<float>(n * splits * sparse_heads);
+    l = take<float>(n * splits * sparse_heads);
+    c = take<float>(n * splits * sparse_heads * 256);
+    context_out = take<float>(n * 2048);
+    q8 = take<uint8_t>(n * 32 * 128);
+    folded = take<float>(n * 32);
+    idx_q = take<B>(n * 1024);
+    idx_k = take<B>(n * 128);
+    idx_w = take<B>(n * 8);
+    selected = take<int32_t>(n * topk);
+    counts = take<int32_t>(n);
+    counter = take<int32_t>(2);
+    selector = take<uint8_t>(dsa_select_workspace_bytes(16, tokens));
+    gemm = take<uint8_t>(gemm_bytes);
+    down = take<B>(n * latent);
+    fc1 = take<B>(n * routes * inner);
+    fc2 = take<float>(n * routes * latent);
+    logits = take<float>(n * experts);
+    weights = take<float>(n * routes);
+    codes = take<uint8_t>(n * routes * inner);
+    scales = take<uint8_t>(n * routes * inner / 32);
+    ids = take<int32_t>(n * routes);
+    order = take<int32_t>(n * routes);
+    gather = take<int32_t>(n * (routes + 1));
+    tile_count = take<int32_t>(1);
+    segments = take<MoeSegment>(experts + 1);
+    tiles = take<MoeTile>(moe_tile_list_capacity(experts, int(n * routes), kMoeA8w4LatentRows));
+  }
+};
+}  // namespace
+
+void Pool::allocate(int slots, int64_t tokens, bool mtp) {
+  planes_ = sparse_layers + mtp;
+  init(slots, block, tokens / block);
+  DGPP_CUDA_OK(cudaMalloc(&data_, size_t(tokens) * planes_ * cache_bytes));
+}
+
+SparseCache Pool::view(int layer) const {
+  const size_t n = token_slots();
+  auto* k = data_ + n * cache_bytes * layer;
+  auto* v = k + n * 256;
+  auto* ks = reinterpret_cast<float*>(v + n * 256);
+  auto* vs = ks + n * 2;
+  auto* index = k + n * kv_bytes;
+  return {k, v, index, ks, vs, reinterpret_cast<float*>(index + n * 128), device_tables(), int(total_blocks())};
+}
+
+std::vector<CachePlane> Pool::planes() const {
+  std::vector<CachePlane> list;
+  for (int i = 0; i < planes_; ++i) {
+    const auto p = view(i);
+    for (auto* data : {p.k, p.v}) list.push_back({data, block * 256});
+    for (auto* scale : {p.ks, p.vs}) list.push_back({reinterpret_cast<uint8_t*>(scale), block * 8});
+    list.push_back({p.index, block * 128});
+    list.push_back({reinterpret_cast<uint8_t*>(p.scales), block * 4});
+  }
+  return list;
+}
+
+void Pool::copy_block_contents(int32_t src, int32_t dst, cudaStream_t stream) {
+  for (const auto& p : planes())
+    DGPP_CUDA_OK(cudaMemcpyAsync(p.base + dst * p.block_bytes, p.base + src * p.block_bytes,
+                                 p.block_bytes, cudaMemcpyDeviceToDevice, stream));
+}
+
+struct Model::Impl {
+  std::array<Weights, draft + 1> weights;
+  CublasLtGemm gemm;
+  Bf12Companions packed;
+  cudaEvent_t mixer_ready = nullptr;
+  ~Impl() { cudaEventDestroy(mixer_ready); }
+  Storage scratch;
+  Work w;
+  Impl(int rows, int64_t tokens, int slots, int decode)
+      : scratch(allocate_bytes(Work(nullptr, rows, tokens, slots, decode).bytes)),
+        w(scratch.get(), rows, tokens, slots, decode) {
+    DGPP_CUDA_OK(cudaMemset(scratch.get(), 0, w.bytes));
+    gemm.set_decode_rows(std::max({kDecodeRows, slots, decode}));
+    gemm.set_decode_mma(true, 1, 32);
+    gemm.set_pinned_rows(rows);
+    gemm.set_bf12_mma_multi(Bf12Companions::enabled());
+    DGPP_CUDA_OK(cudaEventCreateWithFlags(&mixer_ready, cudaEventDisableTiming));
+  }
+};
+
+MemoryPlan Model::plan_memory(int rows, int64_t tokens, int slots, int decode, bool mtp) {
+  if (tokens < rows || tokens % block || rows <= 0 || slots <= 0)
+    throw std::invalid_argument("NemoChonk: invalid workspace or pool size");
+  MemoryPlan p;
+  p.context_tokens = std::min<int64_t>(context, tokens);
+  p.add("BF16 trunk and packed MXFP4 experts", resident_bytes() + 36 * view_count * sizeof(MoeExpertView));
+  if (mtp) p.add("MTP", layout(draft).bytes + view_count * sizeof(MoeExpertView));
+  if (Bf12Companions::packed_only())
+    throw std::invalid_argument("NemoChonk supports bf16_weights checkpoint or bf12+bf16");
+  if (Bf12Companions::enabled()) {
+    size_t bytes = 0;
+    for (int i = 0; i <= layers + mtp; ++i)
+      dense_matrices(layout(i), [&](const auto&, int n, int k) { bytes += Bf12Companions::planned_bytes(n, k); });
+    p.add("lossless BF16 decode copies", bytes, size_t(vocab / ranks) * hidden * 4);
+  }
+  p.add("checkpoint staging", 0, staging_bytes());
+  p.add("FP8 K/V and index", size_t(tokens) * (sparse_layers + mtp) * cache_bytes + Pool::table_bytes(slots, tokens / block));
+  p.add("GDP states, rollback and scratch", Work(nullptr, rows, tokens, slots, decode).bytes);
+  size_t dev, pin;
+  session_core_plan_bytes(rows, slots, hidden, vocab / ranks, mtp, mtp ? hidden : 0, &dev, &pin, decode, true);
+  p.add("session core", dev, pin);
+  return p;
+}
+
+Model::Model(const std::string& checkpoint, int rank, BoundaryReducer* reducer, int rows,
+             int64_t tokens, int slots, int decode, bool mtp) {
+  (void)plan_memory(rows, tokens, slots, decode, mtp);
+  SessionParams sp;
+  sp.max_tokens = rows;
+  sp.max_cache_tokens = tokens;
+  sp.max_requests = slots;
+  sp.decode_rows = decode;
+  sp.logits_rows = compact_logits_rows(true, decode, slots);
+  sp.rank = rank;
+  sp.world = ranks;
+  sp.boundary = reducer;
+  sp.vocab_size = vocab;
+  sp.hidden = hidden;
+  sp.lm_vocab_count = vocab / ranks;
+  sp.lm_vocab_begin = rank * sp.lm_vocab_count;
+  sp.max_position_embeddings = context;
+  sp.block_tokens = block;
+  sp.mtp = mtp;
+  sp.draft_width = mtp ? hidden : 0;
+  sp.eos = 2;
+  init_session(sp);
+  reducer->bind_stream(stream_);
+  impl_ = std::make_unique<Impl>(rows, tokens, slots, decode);
+  pool_.allocate(slots, tokens, mtp);
+  double pack_seconds = 0;
+  load(checkpoint, rank, resident_image_dir(), [&](int layer, const Layout& l, const void* data) {
+    auto& r = impl_->weights[layer];
+    r.upload(layer, l, data);
+    if (Bf12Companions::enabled()) {
+      const auto start = std::chrono::steady_clock::now();
+      dense_matrices(l, [&](const auto& name, int n, int k) {
+        impl_->packed.pack(r[name], n, k, impl_->gemm, stream_);
+      });
+      pack_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    }
+  }, mtp);
+  if (Bf12Companions::enabled()) {
+    impl_->packed.finish(impl_->gemm, 1);
+    impl_->packed.log_summary(rank, pack_seconds);
+  }
+  DGPP_CUDA_OK(cudaDeviceSynchronize());
+}
+Model::~Model() = default;
+void Model::graph_prepare() { dsa_prepare_kernel_smem(); }
+void Model::reset_slot_state(int req) {
+  pool_.release_request_blocks(req, stream_);
+  DGPP_CUDA_OK(cudaMemsetAsync(impl_->w.state + req, 0, sizeof(State), stream_));
+}
+
+SpecSegments Model::spec_segments(int req, int row) const {
+  SpecSegments result;
+  result.seg[result.count++] = {impl_->w.state + req, impl_->w.saved + row, sizeof(State), sizeof(State), sizeof(State)};
+  return result;
+}
+
+void Model::write_state_snapshot(int req, uint8_t* dst, int row) {
+  const auto& w = impl_->w;
+  DGPP_CUDA_OK(cudaMemcpyAsync(dst, row < 0 ? w.state + req : w.saved + row, sizeof(State),
+                               cudaMemcpyDeviceToDevice, stream_));
+}
+void Model::read_state_snapshot(int req, const uint8_t* src) {
+  DGPP_CUDA_OK(cudaMemcpyAsync(impl_->w.state + req, src, sizeof(State), cudaMemcpyDeviceToDevice, stream_));
+}
+
+namespace {
+void routed(const Weights& layer, const Work& w, const Batch& b, B* out, cudaStream_t s) {
+  const auto* views = reinterpret_cast<const MoeExpertView*>(layer.views.get());
+  const int n = b.rows * routes;
+  route(w.logits, reinterpret_cast<const float*>(layer["router_biases"]), w.ids, w.weights, b.rows, s);
+  launch_moe_segment(w.ids, b.rows, routes, experts, w.gather, w.order, w.segments, s, b.pos);
+  const int cap = std::min(n, moe_tile_list_capacity(experts, n, kMoeA8w4LatentRows));
+  launch_moe_tile_list(w.segments, experts, kMoeA8w4LatentRows, w.tiles, w.tile_count, s);
+  launch_mxfp8_quantize_rows(w.down, latent, b.rows, latent, w.codes, w.scales, s);
+  launch_moe_grouped_a8w4_bf16(w.codes, latent, w.scales, latent / 32, w.gather, w.segments, experts, b.rows,
+                               views, 0, w.fc1, inner, inner, latent, s, w.tiles, w.tile_count, cap, true);
+  activate(w.fc1, n * inner, s);
+  launch_mxfp8_quantize_rows(w.fc1, inner, n, inner, w.codes, w.scales, s);
+  launch_moe_grouped_a8w4_f32(w.codes, inner, w.scales, inner / 32, nullptr, w.segments, experts, b.rows,
+                              views, 1, w.fc2, latent, latent, inner, s, w.tiles, w.tile_count, cap, true);
+  combine(w.fc2, w.weights, w.order, b.pos, out, b.rows, s);
+}
+
+template <class Matmul>
+void sparse(const Weights& r, const Work& w, const Batch& b, const SparseCache& p, const Matmul& matmul,
+            bool select, bool fill_only, cudaStream_t s) {
+  const int n = b.rows;
+  if (!fill_only) matmul(w.x, r["attention.wq.weight"], w.q, sparse_heads * 256);
+  matmul(w.x, r["attention.wk.weight"], w.k, 256);
+  matmul(w.x, r["attention.wv.weight"], w.v, 256);
+  matmul(w.x, r["attention.indexer.wk.weight"], w.idx_k, 128);
+  normalize(w.idx_k, r["attention.indexer.k_norm.weight"], r["attention.indexer.k_norm.bias"], w.idx_k, n, 128, s);
+  if (select && !fill_only) {
+    normalize(w.x, r["attention.indexer.q_input_norm.weight"], r["attention.indexer.q_input_norm.bias"],
+              w.a, n, hidden, s);
+    matmul(w.a, r["attention.indexer.wq_b.weight"], w.idx_q, 1024);
+    matmul(w.x, r["attention.indexer.weights_proj.weight"], w.idx_w, 8);
+  }
+  append(b, p, {w.k, w.v, w.idx_k, w.idx_q, w.idx_w, w.q8, w.folded}, select && !fill_only, s);
+  if (fill_only) return;
+  if (select) {
+    for (int t = 0; t < b.rows; t += 96) {
+      dsa_select_decode(w.q8 + t * 32 * 128, w.folded + t * 32, b.ids + t, b.pos + t,
+                        std::min(b.rows - t, 96), p.table, p.blocks, p.index, p.scales,
+                        block, 32, 128, topk, 1, topk, w.selected + t * topk, w.counts + t,
+                        w.selector, int64_t(p.blocks) * block, w.counter, 0, s, true);
+    }
+  } else {
+    causal_list(b, w.selected, w.counts, s);
+  }
+  // The warp owns all eight heads, keeping Q and the online softmax in
+  // registers. At low occupancy the sixteen-way split fills more SMs.
+  if (b.rows >= 128 && !b.save) {
+    qsa_attn_prefill_warp(w.q, sparse_heads * 256, reinterpret_cast<B*>(p.k), reinterpret_cast<B*>(p.v),
+                          b.ids, w.selected, topk, w.counts, b.rows, sparse_heads, 1, block,
+                          p.table, p.blocks, 1.f / 16.f, w.context_out, s, p.ks, p.vs, true);
+  } else {
+    qsa_attn_partial_gather(w.q, sparse_heads * 256, reinterpret_cast<B*>(p.k), reinterpret_cast<B*>(p.v),
+                            b.ids, w.selected, topk, w.counts, b.rows, splits, sparse_heads, 1, 256, block,
+                            p.table, p.blocks, 1.f / 16.f, w.m, w.l, w.c, s, 0, 8, 1, p.ks, p.vs, true);
+    dsa_attn_combine(w.m, w.l, w.c, b.rows, splits, sparse_heads, 256, w.context_out, s);
+  }
+  cast_rows(w.context_out, w.attn, b.rows * sparse_heads * 256, s);
+}
+
+template <class Matmul>
+void experts_partial(const Weights& r, const Work& w, const Batch& batch, const B* x, B* partial,
+                     const Matmul& matmul, cudaStream_t s) {
+  matmul(x, r["gate.weight"], w.logits, experts);
+  matmul(x, r["routed_expert_down_proj.weight"], w.down, latent);
+  routed(r, w, batch, partial, s);
+}
+
+template <class Matmul, class Stage, class Fold>
+B* ffn(const Weights& r, const Work& w, const Batch& batch, const B* routed_input, const Matmul& matmul,
+       const Stage& stage, const Fold& fold, cudaStream_t s, const B* prepared = nullptr) {
+  // Both projections are independent TP partials. Carry them in one
+  // message and normalize the latent only after the global sum. This
+  // removes a synchronization at every MoE, including draft layers.
+  const int message = hidden + (routed_input ? latent : 0);
+  B* update = stage(message);
+  B* partial = update + batch.rows * hidden;
+  if (prepared) {
+    if (prepared != partial)
+      DGPP_CUDA_OK(cudaMemcpyAsync(partial, prepared, size_t(batch.rows) * latent * 2, cudaMemcpyDeviceToDevice, s));
+  } else if (routed_input) {
+    experts_partial(r, w, batch, routed_input, partial, matmul, s);
+  }
+  const std::string prefix = routed_input ? "shared_experts." : "ffn.ffn.";
+  const int width = routed_input ? inner : 22528 / ranks;
+  matmul(w.x, r[prefix + "w1.weight"], w.a, width);
+  activate(w.a, batch.rows * width, s);
+  matmul(w.a, r[prefix + "w2.weight"], update, hidden, width);
+  fold(update, message);
+  if (routed_input) {
+    normalize(partial, r["routed_expert_norm.weight"], nullptr, w.down, batch.rows, latent, s);
+    matmul(w.down, r["routed_expert_up_proj.weight"], w.extra, hidden, latent);
+  }
+  return update;
+}
+}  // namespace
+
+Model::Outputs Model::run_rows(const RowRun& run) {
+  const auto input = begin_run(run);
+  const int n = run.T;
+  const Batch batch{input.req_ids, input.pos, input.spans, input.num_requests, n,
+                    run.decode ? (run.snapshots ? n : 0) : run.decode_rows()};
+  const auto& w = impl_->w;
+  const auto& globals = impl_->weights[layers];
+  auto& gemm = impl_->gemm;
+  auto s = stream_;
+  bool select = run.decode;
+  if (!run.num_spans) select |= run.pos0 + n > nemo::topk;
+  for (int i = 0; i < run.num_spans; ++i) select |= run.span_pos0[i] + run.span_lens[i] > nemo::topk;
+  const auto matmul = [&](const B* x, const B* weight, auto* out, int cols, int width = hidden) {
+    using Dst = std::remove_pointer_t<decltype(out)>;
+    constexpr auto type = std::is_same_v<Dst, float> ? GemmOut::F32 : GemmOut::BF16;
+    run.for_each_kernel_group([&](int a, int b) { return a > max_decode_rows_ && b > max_decode_rows_; },
+      [&](int start, int rows, bool, int) {
+        gemm.matmul(x + start * width, weight, out + start * cols, rows, cols, width,
+                    DType::BF16, type, width, w.gemm, gemm_bytes, s);
+      });
+  };
+  const auto stage = [&](int width) {
+    auto* buffer = boundary_->stage(n, width);
+    if (!buffer && run.capture) throw std::runtime_error("NemoChonk: graph fold exceeds staging capacity");
+    return buffer ? buffer : w.y;
+  };
+  const auto fold = [&](B* buffer, int width) {
+    if (!run.capture && !boundary_->stream_ordered()) DGPP_CUDA_OK(cudaStreamSynchronize(s));
+    boundary_->reduce(buffer, n, width);
+  };
+
+  embed_gather_bf16(globals["tok_embeddings.weight"], input.tokens, w.residual, n, hidden, s);
+  const size_t row_bytes = size_t(n) * hidden * 2;
+  for (int i = 1; i < 3; ++i)
+    DGPP_CUDA_OK(cudaMemcpyAsync(w.residual + i * n * hidden, w.residual, row_bytes, cudaMemcpyDeviceToDevice, s));
+
+  Outputs out;
+  int rec = 0, idx = 0;
+  B* prepared = nullptr;
+  for (int i = 0; i < layers; ++i) {
+    const auto& r = impl_->weights[i];
+    const char kind = pattern[i];
+    const bool mixer = kind == 'M' || kind == '*';
+    const std::string branch = mixer ? "attention" : "ffn";
+    wide_read(w.residual, r[branch + "_connection.reader.read_logit"], r[branch + "_norm.weight"], w.x, n, s);
+    if (pattern[i + 1] == 'E') {
+      const auto& moe = impl_->weights[i + 1];
+      wide_read(w.residual, moe["shortcut_moe_reader.read_logit"], moe["shortcut_moe_pre_norm.weight"],
+                w.shortcut, n, s);
+    }
+    B* update = nullptr;
+    B* extra = nullptr;
+    if (mixer) {
+      if (kind == 'M') {
+        matmul(w.x, r["attention.wq.weight"], w.q, heads * 128);
+        matmul(w.x, r["attention.wk.weight"], w.k, heads * 384);
+        matmul(w.x, r["attention.wv.weight"], w.v, heads * 192);
+        matmul(w.x, r["attention.wo_gate.weight"], w.gate, heads * 64);
+        matmul(w.x, r["attention.w_decay.weight"], w.decay, heads);
+        matmul(w.x, r["attention.w_beta.weight"], w.beta, heads * 3);
+        Gdp g{w.q, w.k, w.v, w.gate, w.decay, w.beta, r["attention.q_conv1d.weight"],
+              r["attention.k_conv1d.weight"], r["attention.v_conv1d.weight"], r["attention.decay.A_log"],
+              r["attention.decay.dt_bias"], r["attention.o_norm.weight"], w.qk,
+              &w.state->layer[rec], &w.saved->layer[rec], w.extra, reinterpret_cast<float4*>(w.c)};
+        gdp(batch, g, w.attn, s);
+        ++rec;
+      } else {
+        sparse(r, w, batch, pool_.view(idx++), matmul, select, false, s);
+      }
+      update = stage(hidden);
+      matmul(w.attn, r["attention.wo.weight"], update, hidden, kind == 'M' ? heads * 64 : sparse_heads * 256);
+      // The shortcut is independent of this mixer. On long prefills
+      // keep the GPU working on its experts during the bulk all-reduce.
+      if (!run.capture && n >= 128 && pattern[i + 1] == 'E') {
+        DGPP_CUDA_OK(cudaEventRecord(impl_->mixer_ready, s));
+        prepared = w.y + n * hidden;
+        experts_partial(impl_->weights[i + 1], w, batch, w.shortcut, prepared, matmul, s);
+        if (boundary_->begin_async_after(update, n, hidden, impl_->mixer_ready)) boundary_->end_async();
+        else fold(update, hidden);
+      } else {
+        fold(update, hidden);
+      }
+    } else {
+      update = ffn(r, w, batch, kind == 'E' ? w.shortcut : nullptr, matmul, stage, fold, s, prepared);
+      prepared = nullptr;
+      if (kind == 'E') extra = w.extra;
+    }
+    wide_write(w.residual, update, extra, r[branch + "_connection.writer.write_logit"],
+               r[branch + "_connection.writer.discount.retention_logit"], n, s);
+    if (run.capture_layers) {
+      auto& snapshot = out.layer_states.emplace_back(size_t(n) * hidden * 3);
+      DGPP_CUDA_OK(cudaMemcpyAsync(snapshot.data(), w.residual, 3 * row_bytes, cudaMemcpyDeviceToHost, s));
+    }
+  }
+  wide_read(w.residual, globals["wide_residual_readout.read_logit"], globals["norm.weight"], h_, n, s);
+  store_run_draft_hidden(run, input, h_);
+  const bool packed = project_head_rows(run, [&](int from, int to, int count) {
+    gemm.matmul(h_ + from * hidden, globals["output.weight"], logits_ + size_t(to) * lm_vocab_count_,
+                count, lm_vocab_count_, hidden, DType::BF16, GemmOut::F32, hidden, w.gemm, gemm_bytes, s);
+  });
+  if (!run.capture) boundary_->settle();
+  return finish_run(run, std::move(out), packed);
+}
+
+const B* Model::draft_hidden_rows() const { return impl_->w.residual; }
+
+void Model::mtp_run_rows(int req, const int64_t* tokens, int64_t first_pos, int n, bool decode,
+                         bool capture, int head_rows, int, int hidden_row) {
+  if (!mtp_ || n <= 0 || n > max_tokens_ || head_rows < 0 || head_rows > n || head_rows > logits_capacity_rows_)
+    throw std::invalid_argument("NemoChonk: invalid MTP walk");
+  const auto& w = impl_->w;
+  const auto& r = impl_->weights[draft];
+  const auto& globals = impl_->weights[layers];
+  const auto s = stream_;
+  if (!decode) stage_prefill_meta(req, first_pos, n);
+  const Batch b{decode ? d_req_ids_ : d_prefill_req_, decode ? d_step_pos_ : d_prefill_pos_, nullptr, 0, n, 0};
+  const auto matmul = [&](const B* x, const B* weight, auto* out, int cols, int width = hidden) {
+    constexpr auto type = std::is_same_v<decltype(out), float*> ? GemmOut::F32 : GemmOut::BF16;
+    impl_->gemm.matmul(x, weight, out, n, cols, width, DType::BF16, type, width, w.gemm, gemm_bytes, s);
+  };
+  const auto stage = [&](int width) {
+    auto* buffer = boundary_->stage(n, width);
+    if (!buffer && capture) throw std::runtime_error("NemoChonk: draft fold exceeds staging capacity");
+    return buffer ? buffer : w.y;
+  };
+  const auto fold = [&](B* buffer, int width) {
+    if (!capture && !boundary_->stream_ordered()) DGPP_CUDA_OK(cudaStreamSynchronize(s));
+    boundary_->reduce(buffer, n, width);
+  };
+
+  // The row-parallel fusion consumes [norm(embedding), norm(previous hidden)].
+  // At TP4 each rank needs just one half of either input.
+  if (rank_ < 2) {
+    embed_gather_bf16(globals["tok_embeddings.weight"], tokens, w.x, n, hidden, s);
+    add_rmsnorm_bf16_one(w.x, nullptr, r["mtp_norm_e.weight"], w.a, n, hidden, 1e-5f, s);
+  } else {
+    if (decode) gather_draft_hidden(b.ids, b.pos, w.x, n);
+    const auto* source = decode ? w.x : prefill_hidden_span(h_, hidden, hidden_row, n);
+    normalize(source, r["mtp_norm_h.weight"], nullptr, w.a, n, hidden, s);
+  }
+  B* fused = stage(hidden);
+  impl_->gemm.matmul(w.a + (rank_ % 2) * hidden / 2, r["mtp_linear.weight"], fused, n, hidden, hidden / 2,
+                     DType::BF16, GemmOut::BF16, hidden, w.gemm, gemm_bytes, s);
+  fold(fused, hidden);
+  DGPP_CUDA_OK(cudaMemcpyAsync(w.residual, fused, size_t(n) * hidden * 2, cudaMemcpyDeviceToDevice, s));
+  normalize(w.residual, r["attention_norm.weight"], nullptr, w.x, n, hidden, s);
+  // A prefill has the target's hidden at every position. Only the draft
+  // layer's K/V and index survive, so stop immediately after the append.
+  sparse(r, w, b, pool_.view(sparse_layers), matmul, decode || first_pos + n > nemo::topk, !head_rows, s);
+  if (!head_rows) return;
+  B* attention = stage(hidden);
+  matmul(w.attn, r["attention.wo.weight"], attention, hidden, sparse_heads * 256);
+  fold(attention, hidden);
+  add_rmsnorm_bf16_one(w.residual, attention, r["ffn_norm.weight"], w.x, n, hidden, 1e-5f, s);
+  B* shared = ffn(r, w, b, w.x, matmul, stage, fold, s);
+  glm_residual_add_bf16(w.extra, shared, int64_t(n) * hidden, s);
+  add_rmsnorm_bf16_one(w.residual, w.extra, r["mtp_norm.weight"], w.residual, n, hidden, 1e-5f, s);
+  impl_->gemm.matmul(w.residual + (n - head_rows) * hidden, globals["output.weight"], logits_,
+                     head_rows, lm_vocab_count_, hidden, DType::BF16, GemmOut::F32, hidden, w.gemm, gemm_bytes, s);
+  if (decode && (!capture || decode_tail_mirrors_) && head_rows <= max_decode_rows_)
+    DGPP_CUDA_OK(cudaMemcpyAsync(h_tail_logits_, logits_, size_t(head_rows) * lm_vocab_count_ * sizeof(float),
+                                 cudaMemcpyDeviceToHost, s));
+}
+}  // namespace dgpp::nemo

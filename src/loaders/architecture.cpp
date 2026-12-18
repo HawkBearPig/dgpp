@@ -11,6 +11,12 @@ namespace dgpp {
 ModelArchitecture detect_architecture(const minijson::Value& root) {
   if (!root.is_object())
     throw std::runtime_error("config.json: root is not an object");
+  // The consolidated Mistral release has no Transformers class name.
+  if (!root.find("architectures") && !root.find("model_type") && root.find("gdp") &&
+      root.find("hybrid_layer_pattern") && root.find("dsa") && root.find("moe") &&
+      root.find("dim") && root.at("dim").as_int() == 5632 &&
+      root.find("n_layers") && root.at("n_layers").as_int() == 92)
+    return ModelArchitecture::NemoChonkFlash;
   std::string arch;
   if (const minijson::Value* a = root.find("architectures")) {
     if (!a->is_array() || a->items().empty() || !a->items()[0].is_string())
@@ -81,8 +87,10 @@ ModelArchitecture detect_architecture(const minijson::Value& root) {
 
 ModelArchitecture detect_architecture_file(const std::string& path) {
   namespace fs = std::filesystem;
-  const fs::path p = fs::is_directory(path) ? fs::path(path) / "config.json"
-                                            : fs::path(path);
+  fs::path p(path);
+  if (fs::is_directory(p))
+    p /= !fs::is_regular_file(p / "config.json") && fs::is_regular_file(p / "params.json")
+             ? "params.json" : "config.json";
   FILE* f = std::fopen(p.c_str(), "rb");
   if (!f)
     throw std::runtime_error("cannot open config " + p.string() + ": " +
