@@ -763,6 +763,8 @@ DGPP_TEST(cluster_config_theResolvedFileParsesAndTheDigestIsStable) {
               ex.engine.kv_capacity == 786432 && ex.engine.queue_limit == 8 &&
               ex.engine.kv_dtype == "bf16" && ex.engine.bf16_weights == "bf12+bf16" &&
               ex.engine.decode_graph && ex.engine.mtp && ex.release.empty() &&
+              ex.engine.mtp_depth == 2 && ex.engine.mtp_schedule &&
+              ex.engine.mtp_schedule_max_live == 2 && ex.engine.mtp_schedule_options == 1 &&
               ex.ssh_user == "ops",
           "the resolved deployment has the model settings and example site values");
   require(dgpp::serve::config_digest("a") == dgpp::serve::config_digest("a") &&
