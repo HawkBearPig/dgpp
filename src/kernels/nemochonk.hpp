@@ -21,7 +21,10 @@ struct State {
   GdpState layer[recurrent_layers];
 };
 struct Gdp {
-  B *q, *k, *v, *gate, *beta_decay;  // per row, 3 * heads beta then heads decay
+  // Prefill has separate gate, beta and decay matrices with decay
+  // immediately following beta. A null beta_decay means the three
+  // are concatenated across the columns of each gate row in decode.
+  B *q, *k, *v, *gate, *beta_decay;
   const B *cq, *ck, *cv, *a_log, *bias, *norm;
   float* qk;
   GdpState *state, *saved;

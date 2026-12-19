@@ -240,6 +240,13 @@ void test_gdp() {
   fill(vs, n * v);
   fill(gate, n * heads * 64);
   fill(beta_decay, n * heads * 4);
+  Buffer<B> packed(n * heads * 68);
+  for (int i = 0; i < n; ++i) {
+    auto* row = packed.ptr + i * heads * 68;
+    std::copy_n(gate.ptr + i * heads * 64, heads * 64, row);
+    std::copy_n(beta_decay.ptr + i * heads * 3, heads * 3, row + heads * 64);
+    std::copy_n(beta_decay.ptr + n * heads * 3 + i * heads, heads, row + heads * 67);
+  }
   fill(filter, k * 4);
   std::fill_n(norm.ptr, heads * 64, bf(1));
   for (int i = 0; i < n; ++i) {
@@ -275,8 +282,8 @@ void test_gdp() {
   }
   spans[1] = 1;
   for (int i = 0; i < n; ++i) {
-    Gdp one{qs.ptr + i * q, ks.ptr + i * k, vs.ptr + i * v, gate.ptr + i * heads * 64,
-            beta_decay.ptr + i * heads * 4, filter, filter, filter, a, bias, norm, qk, serial.ptr->layer,
+    Gdp one{qs.ptr + i * q, ks.ptr + i * k, vs.ptr + i * v, packed.ptr + i * heads * 68,
+            nullptr, filter, filter, filter, a, bias, norm, qk, serial.ptr->layer,
             saved.ptr->layer, tmp, factors};
     gdp({ids.ptr + i, pos.ptr + i, spans, 1, 1, i == 0}, one, step.ptr + i * heads * 64, nullptr);
   }

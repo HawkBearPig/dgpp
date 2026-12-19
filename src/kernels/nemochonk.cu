@@ -310,8 +310,9 @@ __global__ void coefficient_kernel(Gdp g, int count) {
   const int i = blockIdx.x * 128 + threadIdx.x;
   if (i >= count) return;
   const int h = i % heads;
-  const B* row = g.beta_decay + (i / heads) * 4 * heads;
-  const float z = f(row[3 * heads + h]) + f(g.bias[h]);
+  const B* row = g.beta_decay ? g.beta_decay + (i / heads) * 3 * heads
+                              : g.gate + (i / heads) * 68 * heads + heads * 64;
+  const float z = f(g.beta_decay ? g.beta_decay[3 * count + i] : row[3 * heads + h]) + f(g.bias[h]);
   const float decay = expf(fmaxf(-20.f, -expf(f(g.a_log[h])) * (z > 20.f ? z : log1pf(expf(z)))));
   g.coefficients[i] = make_float4(decay, sigmoid(f(row[h * 3])), sigmoid(f(row[h * 3 + 1])),
                                   sigmoid(f(row[h * 3 + 2])));
@@ -389,7 +390,8 @@ __global__ void recur_kernel(Batch b, Gdp g, B* out) {
 __global__ void gate_kernel(Gdp g, B* out) {
   dgpp_pdl_wait();
   const int d = threadIdx.x, i = blockIdx.x * 64 + d;
-  const float z = f(g.gate[i]);
+  const int offset = g.beta_decay ? 0 : (blockIdx.x / heads) * 4 * heads;
+  const float z = f(g.gate[i + offset]);
   const float x = f(out[i]) * (z * sigmoid(z));
   const float inv = rsqrtf(reduce_block(x * x) / 64.f + 1.e-5f);
   out[i] = bf(x * inv * f(g.norm[i % (heads * 64)]));

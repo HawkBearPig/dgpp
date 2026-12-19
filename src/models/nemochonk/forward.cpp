@@ -46,7 +46,9 @@ void dense_matrices(const Layout& l, const Fn& fn) {
     if (b.dtype != DType::BF16 || b.cols < 64 || b.name == "tok_embeddings.weight") continue;
     const int n = b.rows / (b.placement == Split::Rows ? ranks : 1);
     const int k = b.cols / (b.placement == Split::Columns ? ranks : 1);
-    if (n >= 128) fn(b.name, n, k);
+    // Decode folds the two adjacent GDP coefficient matrices into
+    // the gate. The same extent sizes the plan and the packed copy.
+    if (n >= 128) fn(b.name, b.name == "attention.wo_gate.weight" ? heads * 68 : n, k);
   }
 }
 
@@ -61,7 +63,8 @@ struct Weights {
       if (!b.name.starts_with("experts.") || b.name.starts_with("experts.0."))
         by_name.emplace(b.name, reinterpret_cast<const B*>(data.get() + b.offset));
     if (layer < layers && pattern[layer] == 'M' &&
-        by_name.at("attention.w_decay.weight") != by_name.at("attention.w_beta.weight") + 3 * heads * hidden)
+        (by_name.at("attention.w_beta.weight") != by_name.at("attention.wo_gate.weight") + heads * 64 * hidden ||
+         by_name.at("attention.w_decay.weight") != by_name.at("attention.w_beta.weight") + 3 * heads * hidden))
       throw std::logic_error("NemoChonk: noncontiguous GDP coefficient matrices");
     if (layer > draft || (layer != draft && pattern[layer] != 'E')) return;
     std::vector<MoeExpertView> table(view_count);
@@ -94,7 +97,7 @@ struct Work {
   }
   State *state, *saved;
   int64_t* draft_pos;
-  B *residual, *x, *y, *extra, *shortcut, *a, *q, *k, *v, *gate, *beta_decay, *attn;
+  B *residual, *x, *y, *extra, *shortcut, *a, *q, *k, *v, *gate, *attn;
   float *qk, *m, *l, *c, *context_out, *folded;
   uint8_t* q8;
   B *idx_q, *idx_k, *idx_w;
@@ -119,8 +122,7 @@ struct Work {
     q = take<B>(n * 2048);
     k = take<B>(n * heads * 384);
     v = take<B>(n * heads * 192);
-    gate = take<B>(n * heads * 64);
-    beta_decay = take<B>(n * heads * 4);
+    gate = take<B>(n * heads * 68);
     attn = take<B>(n * 2048);
     qk = take<float>(n * heads * 512);
     m = take<float>(n * splits * sparse_heads);
@@ -704,19 +706,21 @@ Model::Outputs Model::run_rows(const RowRun& run) {
       if (kind == 'M') {
         // One launch over the four independent products when their
         // lossless companions fit the grouped tensor-core path.
+        B* coefficients = run.decode ? nullptr : w.gate + n * heads * 64;
         const GemmProduct projections[] = {
             {w.x, r["attention.wq.weight"], w.q, heads * 128},
             {w.x, r["attention.wk.weight"], w.k, heads * 384},
             {w.x, r["attention.wv.weight"], w.v, heads * 192},
-            {w.x, r["attention.wo_gate.weight"], w.gate, heads * 64}};
+            {w.x, r["attention.wo_gate.weight"], w.gate, heads * (run.decode ? 68 : 64)}};
         if (run.decode) {
           gemm.matmul_group(projections, 4, n, hidden, GemmOut::BF16, hidden, w.gemm, gemm_bytes, s);
         } else {
           for (const auto& p : projections) matmul(p.act, p.weight, static_cast<B*>(p.out), p.n);
+          // Preserve the prefill GEMM shapes and their reduction order.
+          matmul(w.x, r["attention.w_decay.weight"], coefficients + n * heads * 3, heads);
+          matmul(w.x, r["attention.w_beta.weight"], coefficients, heads * 3);
         }
-        // Both rank-local matrices follow each other in the resident image.
-        matmul(w.x, r["attention.w_beta.weight"], w.beta_decay, heads * 4);
-        Gdp g{w.q, w.k, w.v, w.gate, w.beta_decay, r["attention.q_conv1d.weight"],
+        Gdp g{w.q, w.k, w.v, w.gate, coefficients, r["attention.q_conv1d.weight"],
               r["attention.k_conv1d.weight"], r["attention.v_conv1d.weight"], r["attention.decay.A_log"],
               r["attention.decay.dt_bias"], r["attention.o_norm.weight"], w.qk,
               &w.state->layer[rec], &w.saved->layer[rec], w.extra, reinterpret_cast<float4*>(w.c)};
