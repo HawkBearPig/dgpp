@@ -52,6 +52,12 @@ The stream-ordered reducer can start a prefill transfer as soon as the
 mixer records its event. The independent shortcut experts run while that
 transfer is in flight.
 
+Bulk pacing spaces stripe submissions per queue pair. Three peers and
+two lanes give each receiver six incoming queue pairs. Credits return
+at the end of the paired segments, so each queue pair needs room for
+16 stripes (two segments of 32 slots divided among four ranks). The
+bus raises smaller requested windows to 16 and logs both values.
+
 For prefill batches of at least 512 rows the latent and shared sums
 can travel separately. An event after the routed branch releases the
 latent buffer to the bus while the shared expert computes both products.

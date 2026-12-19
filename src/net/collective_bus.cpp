@@ -1257,19 +1257,7 @@ struct CollectiveBus::Impl {
     const size_t n_peers = peer_ranks.size();
     const size_t rotate =
         n_peers == 0 ? 0 : peer_index((opt.my_rank + 1) % opt.world_size);
-    // A send slot's credit returns when the receiver has consumed its
-    // stripe, at the end of the stripe's segment. A queue pair therefore
-    // holds its whole share of a segment in flight. A window under
-    // that share could never complete one
-    // (measured: 32 slots at window 4 stopped at 24 of 48 arrivals).
-    const size_t segment_share =
-        (bulk_segments_per_launch() * static_cast<size_t>(opt.bulk_slots) + static_cast<size_t>(opt.world_size) - 1) /
-        static_cast<size_t>(std::max(opt.world_size, 1));
-    const size_t inflight_cap =
-        opt.bulk_inflight_per_lane > 0
-            ? std::min(std::max(static_cast<size_t>(opt.bulk_inflight_per_lane), segment_share),
-                       static_cast<size_t>(opt.bulk_slots))
-            : static_cast<size_t>(opt.bulk_slots);
+    const size_t inflight_cap = static_cast<size_t>(opt.bulk_inflight_per_lane);
     // A stripe's wire time at the pace, and how long after a tick opens a
     // lane may still post in it (a lane whose stripe or credit lands a
     // moment after the others still leaves with them).
@@ -3878,6 +3866,15 @@ bool CollectiveBus::start(std::string* error) {
     return false;
   }
 
+  // Credits return at the end of a segment. A queue pair has to hold
+  // its whole share until then, including both segments on paired launches.
+  // Resolve the window once so the posting loop and startup log agree.
+  const int stripes = static_cast<int>(impl.bulk_segments_per_launch()) * opt.bulk_slots;
+  const int segment_share = (stripes + opt.world_size - 1) / opt.world_size;
+  impl.opt.bulk_inflight_per_lane = opt.bulk_inflight_per_lane > 0
+      ? std::clamp(opt.bulk_inflight_per_lane, segment_share, opt.bulk_slots)
+      : opt.bulk_slots;
+
   // One device per distinct lane name so both lanes of a pair share nothing
   // they don't have to (the two active f0s are distinct PCI functions).
   for (const std::string& name : opt.lane_devices) {
@@ -4207,10 +4204,10 @@ bool CollectiveBus::start(std::string* error) {
   impl.engine = std::thread([&impl] { impl.engine_loop(); });
   DGPP_LOG_INFO(
       "bus: rank {} up — {} peer(s) x {} lane(s), lat {}x{}B, bulk {}x{}B, "
-      "bulk pace {:.1f} Gb/s per QP, window {} per lane",
+      "bulk pace {:.1f} Gb/s per QP, window {} per lane (requested {})",
       opt.my_rank, impl.peer_ranks.size(), opt.lane_devices.size(),
       opt.lat_slots, opt.lat_slot_bytes, opt.bulk_slots, opt.bulk_slot_bytes,
-      impl.opt.bulk_pace_gbps, opt.bulk_inflight_per_lane);
+      impl.opt.bulk_pace_gbps, impl.opt.bulk_inflight_per_lane, opt.bulk_inflight_per_lane);
   return true;
 }
 
