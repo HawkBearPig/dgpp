@@ -15,7 +15,7 @@ import time
 
 import serve_campaign
 import serve_load
-from bench_stream import check_code
+from bench_stream import check_class_output
 import spark_serving as serving
 import timed_load
 
@@ -61,7 +61,7 @@ def probe(boot, labels):
                 for prompt in prompts(label, rotation):
                     replies.append({})
                     clients.append(pool.submit(serve_load.stream_one, boot.host, boot.port, boot.cfg["model"],
-                                               prompt, LIMIT, False, replies[-1], code=label == "code"))
+                                               prompt, LIMIT, False, replies[-1], prompt_class=label))
                     counts.append(wait_count(boot, len(clients), clients))
                 for client in clients:
                     client.result()
@@ -83,11 +83,10 @@ def read_phases(phases, labels):
         expected = prompts(k, i)
         if len(req) != len(expected) or any(r.get("error") or r["status"] != 200 for r in req):
             raise ValueError("queued workload or request failed")
-        if k == "code":
-            for j, reply in enumerate(req):
-                if reply.get("endpoint") == "/v1/completions":
-                    expected[j] = serve_load.code_prompt(expected[j])
-                check_code(reply)
+        for j, reply in enumerate(req):
+            if reply.get("endpoint") == "/v1/completions":
+                expected[j] = serve_load.completion_prompt(k, expected[j])
+            check_class_output(k, reply)
         if [r["prompt_sha256"] for r in req] != [hashlib.sha256(v.encode()).hexdigest() for v in expected]:
             raise ValueError("queued workload or request failed")
         counts = p["counts"]

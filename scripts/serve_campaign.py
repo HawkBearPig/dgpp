@@ -57,7 +57,7 @@ import shlex
 import statistics
 import subprocess
 import sys
-from bench_stream import check_code
+from bench_stream import check_class_output
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 CLASSES = ("prose", "code", "json", "math", "chat")
@@ -337,16 +337,20 @@ def span(d):
 def serving_cells(d):
     """Per class and concurrency: the engine's decode-only rate and the wall rate (medians of the repetitions)."""
     phases = json.loads((d / "decode.json").read_text())["phases"]
+    objects = []
     for phase in phases:
-        if phase["class"] == "code":
-            for request in phase["requests"]:
-                check_code(request)
+        if len(phase["requests"]) != phase["concurrency"]:
+            raise ValueError("missing requests in serving phase")
+        for request in phase["requests"]:
+            count = check_class_output(phase["class"], request)
+            if count is not None:
+                objects.append(count)
     cs = sorted({p["concurrency"] for p in phases})
     decode = {n: {c: statistics.median(p["engine"]["tokens_per_s"] for p in phases if p["class"] == c and p["concurrency"] == n)
                   for c in CLASSES} for n in cs}
     wall = {n: {c: statistics.median(p["metrics"]["wall_tokens_per_s"] for p in phases if p["class"] == c and p["concurrency"] == n)
                 for c in CLASSES} for n in cs}
-    return dict(concurrencies=cs, decode=decode, wall=wall)
+    return dict(concurrencies=cs, decode=decode, wall=wall, json_objects=objects)
 
 
 def prefill_cells(d):
@@ -442,6 +446,9 @@ def summarize(d):
         print("  decode tok/s (engine, decode steps only), range across classes: " + "  ".join(f"C{n} {span(s['decode'][n])}" for n in s["concurrencies"]))
         print("  wall tok/s (prefill and queueing included):                       " + "  ".join(f"C{n} {span(s['wall'][n])}" for n in s["concurrencies"]))
         print("  C1 decode by class: " + ", ".join(f"{c} {s['decode'][1][c]:.1f}" for c in CLASSES))
+        counts = s["json_objects"]
+        print(f"  JSON: {sum(counts)} complete objects in {len(counts)} visible replies "
+              f"({min(counts)}–{max(counts)} per reply)")
     if (d / "prefill.json").exists():
         p = prefill_cells(d)
         print("  cold prefill s: " + " / ".join(f"{p['prefill'][n]:.3f}" for n in sorted(p["prefill"])) + f"  (targets {sorted(p['prefill'])}, cached tokens {p['cached']}, actual {p['actual']})")

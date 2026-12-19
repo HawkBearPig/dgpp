@@ -41,7 +41,7 @@ def read_completion(response, clock=time.perf_counter, on_update=None):
                 # Keep the full transcript for comparisons, and the answer
                 # separately so hidden reasoning cannot pass a workload check.
                 answer = delta.get("content") or choice.get("text") or ""
-                content = (delta.get("reasoning_content") or "") + answer
+                content = (delta.get("reasoning_content") or delta.get("reasoning") or "") + answer
                 if content:
                     stamps.append(now)
                     text.append(content)
@@ -62,15 +62,60 @@ def read_completion(response, clock=time.perf_counter, on_update=None):
             "update_gaps_ms": [(b - a) * 1000 for a, b in zip(stamps, stamps[1:])]}
 
 
-def check_code(request):
-    """Require visible Python in a code cell without executing generated output."""
-    # A fixed token budget often truncates the last statement. Check for a
-    # function or class in the generated portion, excluding any prompt header.
+def json_object_count(visible, truncated):
+    """Count complete objects in an array, allowing the token cap to cut the last one."""
+    text = visible.strip()
+    if text.startswith("```json\n"):
+        text = text.removeprefix("```json\n").removesuffix("```").strip()
+    if not text.startswith("["):
+        raise RuntimeError("json benchmark expected a visible array")
+    tail = text[1:].lstrip()
+    decoder = json.JSONDecoder()
+    count = 0
+    while tail.startswith("{"):
+        try:
+            item, end = decoder.raw_decode(tail)
+        except json.JSONDecodeError as exc:
+            # The last token can end partway through a literal or number.
+            suffix = tail[exc.pos:]
+            incomplete = (not suffix or exc.msg.startswith("Unterminated string")
+                          or any(literal.startswith(suffix) for literal in ("true", "false", "null"))
+                          or re.fullmatch(r"-|\.|[eE][+-]?", suffix))
+            if truncated and count and incomplete:
+                return count
+            raise RuntimeError("json benchmark expected complete JSON objects") from exc
+        if not item:
+            raise RuntimeError("json benchmark produced an empty object")
+        count += 1
+        tail = tail[end:].lstrip()
+        if tail == "]" or (truncated and not tail):
+            return count
+        if not tail.startswith(","):
+            break
+        tail = tail[1:].lstrip()
+        if truncated and not tail:
+            return count
+    raise RuntimeError("json benchmark expected an array of complete objects")
+
+
+def check_class_output(label, request, max_tokens=256):
+    """Validate outside the timing interval. Return the object count for JSON."""
     visible = request.get("content", request["text"])
     details = request.get("usage", {}).get("completion_tokens_details", {})
-    if details.get("reasoning_tokens") or visible != request["text"]:
-        raise RuntimeError("code benchmark includes reasoning tokens")
-    if not re.search(r"(?m)^[ \t]*(?:(?:async )?def +\w+ *\(|class +\w+ *[:(])", visible):
+    if (details.get("reasoning_tokens") or visible != request["text"]
+            or re.search(r"(?i)\[/?think\]|</?think>", visible)):
+        raise RuntimeError(f"{label} benchmark includes reasoning tokens")
+    if not visible.strip():
+        raise RuntimeError(f"{label} benchmark produced no visible answer")
+    if request.get("endpoint") == "/v1/completions" and re.search(
+            r"(?im)^### (?:instruction|question|response)\s*$", visible):
+        raise RuntimeError(f"{label} benchmark continued into another turn")
+    # Short diagnostic runs can end during the imports or the first object.
+    if max_tokens < 256:
+        return
+    if label == "json":
+        return json_object_count(visible, request.get("finish") == "length")
+    if label == "code" and not re.search(r"(?m)^[ \t]*(?:(?:async )?def +\w+ *\(|class +\w+ *[:(])", visible):
         raise RuntimeError("code benchmark produced no visible Python function or class")
 
 

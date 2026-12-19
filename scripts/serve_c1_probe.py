@@ -13,19 +13,19 @@ import json
 import math
 from pathlib import Path
 
-from bench_stream import check_code
+from bench_stream import check_class_output
 from serve_load import CLASSES, stream_one
 from serve_prefill_probe import get, idle_metrics
 
 
-def measure(host, port, model, prompt, max_tokens, *, code=False):
+def measure(host, port, model, prompt, max_tokens, *, prompt_class=None):
     before = idle_metrics(host, port, timeout=5)
     response = {}
-    stream_one(host, port, model, prompt, max_tokens, False, response, code=code)
+    stream_one(host, port, model, prompt, max_tokens, False, response, prompt_class=prompt_class)
     if response.get("error"):
         raise RuntimeError(response["error"])
-    if code and max_tokens >= 256:
-        check_code(response)
+    if prompt_class:
+        check_class_output(prompt_class, response, max_tokens)
     after = idle_metrics(host, port, timeout=5,
                          completed_after=before["prompts_prefilled"])
     counters = ("step_ms", "prefill_ms", "decode_steps", "decode_rows",
@@ -65,7 +65,7 @@ def main():
               "requested_thinking": False, "samples": []}
     for name in ("prose", "code", "json", "math", "chat"):
         for trial in range(args.repeat):
-            sample = measure(args.host, args.port, model, CLASSES[name][0], args.max_tokens, code=name == "code")
+            sample = measure(args.host, args.port, model, CLASSES[name][0], args.max_tokens, prompt_class=name)
             sample.update({"class": name, "trial": trial})
             report["samples"].append(sample)
             Path(args.json_out).write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
