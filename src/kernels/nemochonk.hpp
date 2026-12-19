@@ -56,6 +56,9 @@ void wide_read(const B* residual, const B* read, const B* weight, B* out, int ro
 void wide_write(B* residual, const B* update, const B* extra, const B* write, const B* retention,
                 int rows, cudaStream_t, bool rank_major = false);
 void normalize(const B* x, const B* weight, const B* bias, B* out, int rows, int width, cudaStream_t);
+// Set the GEMV gate when every live query sees the whole causal prefix.
+void normalize_index(const B* x, const B* w, const B* bias, B* out, int rows,
+                     const int64_t* pos, int32_t* skip, cudaStream_t);
 void activate(B* x, int count, cudaStream_t);
 void route(const float* logits, const float* bias, int32_t* ids, float* weights, int rows, cudaStream_t);
 // Both products come from the same four rank-major slices. Consume the

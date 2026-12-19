@@ -1596,7 +1596,7 @@ namespace {
 template <bool Fp8, typename Out>
 void launch_gated(const uint16_t* act, size_t act_stride, const void* w, const float* scales, Out* out,
                   int m, int n, int k, size_t out_stride, int rs, int cs, const int32_t* gate, cudaStream_t stream) {
-  if (m < 1 || m > 16) throw std::invalid_argument("mma_gemv gated: m outside [1, 16]");
+  if (m < 1 || m > 32) throw std::invalid_argument("mma_gemv gated: m outside [1, 32]");
   if (n <= 0 || k <= 0 || (k % 64) != 0) throw std::invalid_argument("mma_gemv gated: k a multiple of 64");
   if (!mma_gemv_shape_ok(w, act, act_stride, m, k)) throw std::invalid_argument("mma_gemv gated: alignment");
   if (gate == nullptr) throw std::invalid_argument("mma_gemv gated: null gate");
@@ -1605,8 +1605,12 @@ void launch_gated(const uint16_t* act, size_t act_stride, const void* w, const f
   if (Fp8 && (!scales || cs < 4)) throw std::invalid_argument("mma_gemv gated: fp8 scales");
   // Only the unsplit kernel can return early. A separate split reduction
   // would still overwrite the output with stale partial sums.
-  launch_decode<1, Fp8, Out, float>(act, act_stride, w, scales, out, m, n, k, out_stride, rs, cs, stream,
-                                   nullptr, 0, nullptr, 0.f, gate);
+  if (m <= 16)
+    launch_decode<1, Fp8, Out, float>(act, act_stride, w, scales, out, m, n, k, out_stride, rs, cs, stream,
+                                      nullptr, 0, nullptr, 0.f, gate);
+  else
+    launch_decode<2, Fp8, Out, float>(act, act_stride, w, scales, out, m, n, k, out_stride, rs, cs, stream,
+                                      nullptr, 0, nullptr, 0.f, gate);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 }  // namespace

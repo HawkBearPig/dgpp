@@ -125,9 +125,9 @@ DGPP_TEST(mma_gemv_gated_projections_leave_skipped_rows_intact_and_match_unsplit
   int32_t* gate = nullptr;
   DGPP_CUDA_OK(cudaMalloc(&gate, sizeof(int32_t)));
   for (bool fp8 : {true, false}) {
-    const Problem p = make(16, fp8 ? 4096 : 32, fp8 ? 1280 : 5120, 5, 5, 0x04a68e5c6a7f8e90ull);
+    const Problem p = make(32, fp8 ? 4096 : 32, fp8 ? 1280 : 5120, 5, 5, 0x04a68e5c6a7f8e90ull);
     Dev d(p);
-    for (int m : {1, 3, 8, 16}) {
+    for (int m : {1, 3, 8, 16, 17, 32}) {
       const size_t count = size_t(m) * p.n;
       if (fp8)
         dgpp::launch_mma_gemv_fp8_bf16(d.act, p.k, d.w8, d.scales, d.outb, m, p.n, p.k, 0, p.rs, p.cs, nullptr);

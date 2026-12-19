@@ -105,7 +105,7 @@ void launch_mma_gemv_bf16_f32(const uint16_t* act, size_t act_stride, const uint
 void launch_mma_gemv_bf16_mixed_pair(const uint16_t* x, const uint16_t* w0, float* out0, int n0,
                                       const uint16_t* w1, uint16_t* out1, int n1, int m, int k,
                                       cudaStream_t stream);
-// The same launch for m <= 16 rows behind a gate: when *gate is nonzero at
+// The same launch for m <= 32 rows behind a gate: when *gate is nonzero at
 // execution every block returns at once and `out` keeps what it held. A
 // recorded pass uses it for a step whose result an earlier step of the same
 // pass has made unreadable (the Inkling 2 draft's recurrent head once its
@@ -113,7 +113,7 @@ void launch_mma_gemv_bf16_mixed_pair(const uint16_t* x, const uint16_t* w0, floa
 // bitwise launch_mma_gemv_bf16_f32's without a workspace.
 void launch_mma_gemv_bf16_f32_gated(const uint16_t* act, size_t act_stride, const uint16_t* w, float* out, int m,
                                     int n, int k, size_t out_stride, const int32_t* gate, cudaStream_t stream);
-// Same gate and one-tile bound for unsplit projections with BF16 output.
+// Same gate and two-tile bound for unsplit projections with BF16 output.
 void launch_mma_gemv_bf16_bf16_gated(const uint16_t* act, size_t act_stride, const uint16_t* w, uint16_t* out,
                                       int m, int n, int k, size_t out_stride, const int32_t* gate, cudaStream_t stream);
 void launch_mma_gemv_fp8_bf16_gated(const uint16_t* act, size_t act_stride, const uint8_t* w, const float* scales,

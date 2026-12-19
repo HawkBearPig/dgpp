@@ -38,8 +38,16 @@ __device__ __forceinline__ float reduce_block(float x) {
 
 template <int Width, bool Wide, bool Center>
 __global__ void norm_kernel(const B* x, const B* read, const B* weight, const B* bias, B* out,
-                            const B* read2 = nullptr, const B* weight2 = nullptr, B* out2 = nullptr) {
+                            const B* read2 = nullptr, const B* weight2 = nullptr, B* out2 = nullptr,
+                            const int64_t* pos = nullptr, int32_t* skip = nullptr) {
   dgpp_pdl_wait();
+  if constexpr (Center && Width == hidden) {
+    if (pos) {
+      const bool short_context = !__syncthreads_or(threadIdx.x < gridDim.x && pos[threadIdx.x] >= topk);
+      if (blockIdx.x == 0 && threadIdx.x == 0) *skip = short_context;
+      if (short_context) return;
+    }
+  }
   if constexpr (Wide) {
     if (blockIdx.y) {
       read = read2;
@@ -437,6 +445,12 @@ void normalize(const B* x, const B* w, const B* bias, B* out, int rows, int widt
   else if (width == 128 && bias) norm_kernel<128, false, true><<<rows, 128, 0, s>>>(x, nullptr, w, bias, out);
   else throw std::invalid_argument("unsupported NemoChonk norm");
 }
+void normalize_index(const B* x, const B* w, const B* bias, B* out, int rows,
+                     const int64_t* pos, int32_t* skip, cudaStream_t s) {
+  if (rows < 1 || rows > 32) throw std::invalid_argument("index decode rows outside [1, 32]");
+  norm_kernel<hidden, false, true><<<rows, 256, 0, s>>>(x, nullptr, w, bias, out, nullptr, nullptr, nullptr, pos, skip);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
 void activate(B* x, int count, cudaStream_t s) {
   relu_kernel<<<(count + 255) / 256, 256, 0, s>>>(x, count);
 }
@@ -457,8 +471,7 @@ void combine(const float* x, const float* weights, const int32_t* order, const i
 
 namespace {
 // The reference uses one upward-rounded power-of-two scale per 128
-// values, separately for the index, K and V. Pad the eight index heads
-// with zeros so the shared 32-head tensor core selector can consume them.
+// values, separately for the index, K and V.
 __global__ void cache_kernel(Batch b, SparseCache c, Index x, bool select) {
   dgpp_pdl_wait();
   const int t = blockIdx.y, part = blockIdx.x, d = threadIdx.x;
@@ -466,7 +479,7 @@ __global__ void cache_kernel(Batch b, SparseCache c, Index x, bool select) {
   if (pos < 0) return;
   const int phys = c.table[b.ids[t] * c.blocks + pos / block] * block + pos % block;
   const bool query = part >= 5;
-  if (query && !select) return;
+  if (query && (!select || pos < topk)) return;
   // Append every valid K/V and index key, but only form the last valid
   // query in each padded draft group. Other walks have stride one.
   if (query && x.query_stride > 1 && (t + 1) % x.query_stride && b.pos[t + 1] >= 0) return;
@@ -478,7 +491,7 @@ __global__ void cache_kernel(Batch b, SparseCache c, Index x, bool select) {
                  part == 4 ? x.idx_k + t * 128 : x.idx_q + (row * 8 + head) * 128;
   uint8_t* dst = part < 2 ? c.k + size_t(scale_index) * 128 :
                  part < 4 ? c.v + size_t(scale_index) * 128 :
-                 part == 4 ? c.index + size_t(phys) * 128 : x.q8 + (row * 32 + head) * 128;
+                 part == 4 ? c.index + size_t(phys) * 128 : x.q8 + (row * 8 + head) * 128;
   const float value = f(src[d]);
   const float maximum = fmaxf(part >= 4 ? 1.e-10f : 0.f, reduce_block<true>(fabsf(value)));
   const float scale = __uint_as_float((__float_as_uint(maximum / 448.f) + 0x7fffffu) & 0x7f800000u);
@@ -487,7 +500,7 @@ __global__ void cache_kernel(Batch b, SparseCache c, Index x, bool select) {
     if (part < 2) c.ks[scale_index] = scale;
     else if (part < 4) c.vs[scale_index] = scale;
     else if (part == 4) c.scales[phys] = scale;
-    else x.folded[row * 32 + head] = f(x.weights[row * 8 + head]) * scale * (1.f / 32.f);
+    else x.folded[row * 8 + head] = f(x.weights[row * 8 + head]) * scale * (1.f / 32.f);
   }
 }
 __global__ void causal_kernel(const int64_t* pos, int32_t* selected, int32_t* counts) {

@@ -1223,7 +1223,116 @@ constexpr size_t select_tail_bytes(bool wide, int select_k) {
   return p1 > p2 ? p1 : p2;
 }
 
-template <bool kRelu, bool kWide = false>
+// Eight index heads occupy the N dimension of one m16n8k32 MMA.
+// A warp scores 16 keys, retaining the query and weights through the scan.
+// The reduction pairs heads 4 apart, then 2 and 1, just as the 32-head
+// path would after summing its zero-padded upper heads.
+constexpr int kIndexWarpBytes = 16 * kE4Stride;
+constexpr int kIndexGroup = 4;
+__global__ void score_eight_kernel(const uint8_t* q, const float* weights, const int32_t* ids, const int64_t* pos,
+                                   int rows, const int32_t* tables, int pages, const uint8_t* index, const float* scales,
+                                   int block, int topk, uint64_t* keys, int64_t stride, int32_t* histograms) {
+  dgpp_pdl_wait();
+  const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+  const int group = lane / 4, pair = lane % 4;
+  // Four consecutive queries of the same request divide up its stripes.
+  // Share each load of the index, even across a partially padded prefix.
+  const int row0 = blockIdx.y;
+  const int id = ids[row0];
+  int begin = row0, end = row0 + 1;
+  while (begin % kIndexGroup && ids[begin - 1] == id) --begin;
+  while (end % kIndexGroup && end < rows && ids[end] == id) ++end;
+  const int n = end - begin;
+  int visible = 0;
+  int lengths[kIndexGroup]{};
+#pragma unroll
+  for (int j = 0; j < kIndexGroup; ++j) {
+    if (j < n && pos[begin + j] >= topk) lengths[j] = int(pos[begin + j]) + 1;
+    visible = max(visible, lengths[j]);
+  }
+  const int start = ((row0 - begin) * gridDim.x + blockIdx.x) * 128;
+  if (start >= visible) return;
+  const int32_t* table = tables + int64_t(id) * pages;
+  __shared__ __align__(16) uint8_t tiles[8 * kIndexWarpBytes];
+  __shared__ int32_t hist[kIndexGroup][kSelectHistBins];
+  auto* tile = tiles + warp * kIndexWarpBytes;
+  uint32_t query[kIndexGroup][4][2];
+  float w0[kIndexGroup], w1[kIndexGroup];
+#pragma unroll
+  for (int j = 0; j < kIndexGroup; ++j) {
+    if (start >= lengths[j]) continue;
+    for (int i = threadIdx.x; i < kSelectHistBins; i += blockDim.x) hist[j][i] = 0;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      const auto* src = reinterpret_cast<const uint32_t*>(q + (begin + j) * 1024 + group * 128 + k * 32);
+      query[j][k][0] = src[pair];
+      query[j][k][1] = src[pair + 4];
+    }
+    w0[j] = weights[(begin + j) * 8 + pair * 2];
+    w1[j] = weights[(begin + j) * 8 + pair * 2 + 1];
+  }
+  __syncthreads();
+  // The page length is a multiple of sixteen. A tile stays on one page.
+  for (int base = start + warp * 16; base < visible; base += gridDim.x * n * 128) {
+    const int first = table[base / block] * block + base % block;
+    const int row = lane / 8, col = lane % 8 * 16;
+#pragma unroll
+    for (int i = 0; i < 16; i += 4)
+      *reinterpret_cast<uint4*>(tile + (row + i) * kE4Stride + col) =
+          *reinterpret_cast<const uint4*>(index + int64_t(first + row + i) * 128 + col);
+    __syncwarp();
+    uint32_t fragments[4][4];
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      const unsigned addr = static_cast<unsigned>(__cvta_generic_to_shared(
+          tile + lane % 16 * kE4Stride + k * 32 + (lane / 16) * 16));
+      auto& key = fragments[k];
+      asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                   : "=r"(key[0]), "=r"(key[1]), "=r"(key[2]), "=r"(key[3]) : "r"(addr));
+    }
+#pragma unroll
+    for (int j = 0; j < kIndexGroup; ++j) {
+      if (base >= lengths[j]) continue;
+      float acc[4]{};
+#pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        const auto& key = fragments[k];
+        asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+                     "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                     : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
+                     : "r"(key[0]), "r"(key[1]), "r"(key[2]), "r"(key[3]),
+                       "r"(query[j][k][0]), "r"(query[j][k][1]));
+      }
+#pragma unroll
+      for (int h = 0; h < 2; ++h) {
+        const int r = group + h * 8;
+        const float scale = scales[first + r];
+        float even = __fmul_rn(__fmul_rn(w0[j], scale), fmaxf(acc[2 * h], 0.f));
+        float odd = __fmul_rn(__fmul_rn(w1[j], scale), fmaxf(acc[2 * h + 1], 0.f));
+#pragma unroll
+        for (int off = 2; off; off >>= 1) {
+          even = __fadd_rn(even, __shfl_xor_sync(0xffffffff, even, off));
+          odd = __fadd_rn(odd, __shfl_xor_sync(0xffffffff, odd, off));
+        }
+        if (pair == 0 && base + r < lengths[j]) {
+          const float sum = __fadd_rn(__fadd_rn(even, odd), 0.f);
+          const uint64_t key = (uint64_t(~sortable_f32_dev(sum)) << kIdxBits) | uint64_t(base + r);
+          keys[(begin + j) * stride + base + r] = key;
+          atomicAdd(&hist[j][select_digit(key, kSelectTopShift, kSelectRadixBits)], 1);
+        }
+      }
+    }
+    __syncwarp();
+  }
+  __syncthreads();
+  for (int j = 0; j < n; ++j) {
+    if (start >= lengths[j]) continue;
+    for (int i = threadIdx.x; i < kSelectHistBins; i += blockDim.x)
+      if (hist[j][i]) atomicAdd(&histograms[(begin + j) * kSelectHistBins + i], hist[j][i]);
+  }
+}
+
+template <bool kRelu, bool kWide = false, bool kEight = false>
 __global__ void select_decode_kernel(
     const uint8_t* q_fp8, const float* w_folded, const int32_t* req_ids,
     const int64_t* pos, int rows, const int32_t* block_tables,
@@ -1247,7 +1356,8 @@ __global__ void select_decode_kernel(
   uint32_t* krow_s = reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(q16) +
                                                  size_t(kShare) * (kWide ? select_mma_q_bytes(heads) : kE4QBytes));
   float* w = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(krow_s) + (kWide ? kMmaSelKeyBytes : kE4KeyBytes));
-  int32_t* hist = reinterpret_cast<int32_t*>(w + int64_t(rows) * heads);
+  int32_t* hist = kEight ? reinterpret_cast<int32_t*>(smem_u64)
+                         : reinterpret_cast<int32_t*>(w + int64_t(rows) * heads);
   uint32_t* cand_hi = reinterpret_cast<uint32_t*>(hist + kSelectHistBins);
   uint32_t* cand_lo = cand_hi + kSelectStopCandidates;
   int32_t* scratch = reinterpret_cast<int32_t*>(cand_lo + kSelectStopCandidates);
@@ -1255,9 +1365,10 @@ __global__ void select_decode_kernel(
   __shared__ int s_warp_sel[8];  // the block's warps (256 threads)
 
   const unsigned long long t_entry = select_now();
-  for (int64_t i = threadIdx.x; i < int64_t(rows) * heads; i += blockDim.x)
-    w[i] = w_folded[i];
-  __syncthreads();
+  if constexpr (!kEight) {
+    for (int64_t i = threadIdx.x; i < int64_t(rows) * heads; i += blockDim.x) w[i] = w_folded[i];
+    __syncthreads();
+  }
 
   // Phase 1: score the stripe, publish keys and the first radix digit's
   // histogram. Short contexts (visible <= select_k pools) select EVERY
@@ -1275,7 +1386,7 @@ __global__ void select_decode_kernel(
   // its row's and its entry's alone, so the keys do not depend on the
   // grouping (dsa_select_decode_row_does_not_depend_on_the_rows_beside_it).
   const int total_blocks = int(gridDim.x) * int(gridDim.y);
-  {
+  if constexpr (!kEight) {
     const int r = int(blockIdx.y);
     const int32_t req = req_ids[r];
     int first = r, last = r;
@@ -1548,20 +1659,25 @@ __global__ void select_decode_kernel(
   // published (counter == grid); the others exit, so the waiters can never
   // starve a block that has not run yet. counter_ws[1] counts the rows
   // done; the last resets both counters for the next replay.
-  __threadfence();
-  if (threadIdx.x == 0) {
-    const int ticket = atomicAdd(counter_ws, 1);
-    s_bin = ticket - (total_blocks - rows);  // my row, or negative
-  }
-  __syncthreads();
-  const int my_row = s_bin;
-  if (my_row < 0) return;
-  if (threadIdx.x == 0) {
-    while (*reinterpret_cast<volatile int32_t*>(counter_ws) < int32_t(total_blocks)) {
+  // Eight heads arrive with completed scores from a separate launch.
+  // Each query can select without waiting for another block.
+  int my_row = blockIdx.y;
+  if constexpr (!kEight) {
+    __threadfence();
+    if (threadIdx.x == 0) {
+      const int ticket = atomicAdd(counter_ws, 1);
+      s_bin = ticket - (total_blocks - rows);  // my row, or negative
     }
+    __syncthreads();
+    my_row = s_bin;
+    if (my_row < 0) return;
+    if (threadIdx.x == 0) {
+      while (*reinterpret_cast<volatile int32_t*>(counter_ws) < int32_t(total_blocks)) {
+      }
+    }
+    __syncthreads();
+    __threadfence();
   }
-  __syncthreads();
-  __threadfence();
   unsigned long long t_sel = 0, t_exp = 0;
   if (threadIdx.x == 0 && my_row == 0) {
     g_select_phase[0] = t_entry;
@@ -1761,6 +1877,7 @@ __global__ void select_decode_kernel(
       g_select_phase[5] = select_now();
     }
     __threadfence();
+    if constexpr (kEight) return;
     const int done = atomicAdd(counter_ws + 1, 1);
     if (done == rows - 1) {  // the last row finished: reset for the replay
       counter_ws[1] = 0;
@@ -4662,7 +4779,9 @@ void dsa_select_decode(const void* q_fp8, const float* w_folded,
                        int64_t ws_max_pools, int32_t* counter_ws,
                        int grid_blocks, cudaStream_t stream, bool relu) {
   if (rows <= 0) return;
-  if (heads != 32 && heads != 64) DGPP_CUDA_OK(cudaErrorInvalidValue);
+  if (heads != 32 && heads != 64 && !(heads == 8 && relu && dim == 128 && kpool == 1 &&
+                                      pools_per_block > 0 && pools_per_block % 16 == 0))
+    DGPP_CUDA_OK(cudaErrorInvalidValue);
   // The radix path has no tile; the expansion bounds select_k.
   if (select_k <= 0 || select_k > kSelectMaxK) DGPP_CUDA_OK(cudaErrorInvalidValue);
   if (rows > kSelectLayoutRows) DGPP_CUDA_OK(cudaErrorInvalidValue);
@@ -4677,6 +4796,21 @@ void dsa_select_decode(const void* q_fp8, const float* w_folded,
   uint32_t* bitmap_ws = reinterpret_cast<uint32_t*>(
       reinterpret_cast<char*>(hist_ws) + select_hist_bytes(kSelectLayoutRows));
   const int64_t bitmap_stride = select_bitmap_words(ws_max_pools);
+  if (heads == 8) {
+    const int stripes = std::max(1, 96 / rows);
+    select_counter_reset_kernel<<<rows * 4, 256, 0, stream>>>(counter_ws, hist_ws, rows * kSelectHistBins);
+    score_eight_kernel<<<dim3(stripes, rows), 256, 0, stream>>>(
+        static_cast<const uint8_t*>(q_fp8), w_folded, req_ids, pos, rows, block_tables, blocks_per_request,
+        static_cast<const uint8_t*>(index_k), index_scale, pools_per_block, select_k, keys_ws, ws_max_pools, hist_ws);
+    const size_t smem = select_tail_bytes(false, select_k);
+    select_decode_kernel<true, false, true><<<dim3(1, rows), 256, smem, stream>>>(
+        static_cast<const uint8_t*>(q_fp8), w_folded, req_ids, pos, rows,
+        block_tables, blocks_per_request, static_cast<const uint8_t*>(index_k), index_scale,
+        pools_per_block, heads, select_k, kpool, max_selected, topk_out, out_counts,
+        keys_ws, ws_max_pools, hist_ws, bitmap_ws, bitmap_stride, counter_ws);
+    DGPP_CUDA_OK(cudaGetLastError());
+    return;
+  }
   // Row groups of at most kSelectMaxRows (2026-09-13, the decode batch's
   // cap lifted to 16). A row's keys are its own whatever rows share its
   // launch (the rows of one request share the index's bytes, not their

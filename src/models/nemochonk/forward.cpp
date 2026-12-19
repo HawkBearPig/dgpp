@@ -130,8 +130,8 @@ struct Work {
     l = take<float>(n * splits * sparse_heads);
     c = take<float>(n * splits * sparse_heads * 256);
     context_out = take<float>(n * 2048);
-    q8 = take<uint8_t>(n * 32 * 128);
-    folded = take<float>(n * 32);
+    q8 = take<uint8_t>(n * 8 * 128);
+    folded = take<float>(n * 8);
     idx_q = take<B>(n * 1024);
     idx_k = take<B>(n * 128);
     idx_w = take<B>(n * 8);
@@ -478,13 +478,7 @@ void sparse(const Weights& r, const Work& w, Batch b, const SparseCache& p, IGem
     // of each prefix feeds either query, the index weights or the residual.
     gather_draft_inputs(b, w.shortcut, w.x, w.ids, w.draft_pos, w.residual, w.extra, draft_groups, s);
     gemm.matmul_group(projections + 1, 3, n, hidden, GemmOut::BF16, hidden, w.gemm, gemm_bytes, s);
-    normalize(w.extra, r["attention.indexer.q_input_norm.weight"], r["attention.indexer.q_input_norm.bias"],
-              w.a, draft_groups, hidden, s);
-    const GemmProduct queries[] = {
-        {w.extra, projections[0].weight, w.q, sparse_heads * 256},
-        {w.a, r["attention.indexer.wq_b.weight"], w.idx_q, 1024}};
-    gemm.matmul_group(queries, 2, draft_groups, hidden, GemmOut::BF16, hidden, w.gemm, gemm_bytes, s);
-    gemm.matmul(w.extra, r["attention.indexer.weights_proj.weight"], w.idx_w, draft_groups, 8, hidden,
+    gemm.matmul(w.extra, projections[0].weight, w.q, draft_groups, sparse_heads * 256, hidden,
                 DType::BF16, GemmOut::BF16, hidden, w.gemm, gemm_bytes, s);
   } else if (run.decode && !fill_only) {
     gemm.matmul_group(projections, 4, n, hidden, GemmOut::BF16, hidden, w.gemm, gemm_bytes, s);
@@ -495,7 +489,19 @@ void sparse(const Weights& r, const Work& w, Batch b, const SparseCache& p, IGem
     }
   }
   normalize(w.idx_k, r["attention.indexer.k_norm.weight"], r["attention.indexer.k_norm.bias"], w.idx_k, n, 128, s);
-  if (select && !fill_only && !draft_groups) {
+  const int queries = draft_groups ? draft_groups : n;
+  if (draft_groups > 32) throw std::logic_error("NemoChonk draft exceeds the compact query limit");
+  if (select && !fill_only && run.decode && queries <= 32) {
+    // The positions change on every replay. The index norm publishes a
+    // gate in selector scratch, consumed before the selector resets it.
+    const auto* x = draft_groups ? w.extra : w.x;
+    normalize_index(x, r["attention.indexer.q_input_norm.weight"], r["attention.indexer.q_input_norm.bias"],
+                    w.a, queries, draft_groups ? w.draft_pos : b.pos, w.counter, s);
+    launch_mma_gemv_bf16_bf16_gated(w.a, hidden, r["attention.indexer.wq_b.weight"], w.idx_q, queries,
+                                     1024, hidden, 1024, w.counter, s);
+    launch_mma_gemv_bf16_bf16_gated(x, hidden, r["attention.indexer.weights_proj.weight"], w.idx_w, queries,
+                                     8, hidden, 8, w.counter, s);
+  } else if (select && !fill_only) {
     normalize(w.x, r["attention.indexer.q_input_norm.weight"], r["attention.indexer.q_input_norm.bias"],
               w.a, n, hidden, s);
     matmul(w.a, r["attention.indexer.wq_b.weight"], w.idx_q, 1024);
@@ -510,9 +516,9 @@ void sparse(const Weights& r, const Work& w, Batch b, const SparseCache& p, IGem
   }
   if (select) {
     for (int t = 0; t < b.rows; t += 96) {
-      dsa_select_decode(w.q8 + t * 32 * 128, w.folded + t * 32, b.ids + t, b.pos + t,
+      dsa_select_decode(w.q8 + t * 8 * 128, w.folded + t * 8, b.ids + t, b.pos + t,
                         std::min(b.rows - t, 96), p.table, p.blocks, p.index, p.scales,
-                        block, 32, 128, topk, 1, topk, w.selected + t * topk, w.counts + t,
+                        block, 8, 128, topk, 1, topk, w.selected + t * topk, w.counts + t,
                         w.selector, int64_t(p.blocks) * block, w.counter, 0, s, true);
     }
   } else {

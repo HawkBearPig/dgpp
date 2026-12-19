@@ -387,6 +387,71 @@ void test_experts() {
   }
 }
 
+void test_index_gate() {
+  constexpr int rows = 32;
+  Buffer<int64_t> pos(rows);
+  Buffer<int32_t> gate(1);
+  Buffer<B> src(rows * hidden), dst(rows * hidden), ref(rows * hidden), weight(hidden), bias(hidden);
+  for (int i = 0; i < rows * hidden; ++i) src[i] = bf(float(i % 53));
+  for (int i = 0; i < hidden; ++i) weight[i] = bf(1.f);
+  pos[0] = -1;
+  for (int last : {topk - 1, topk, 0}) {
+    pos[rows - 1] = last;
+    gate[0] = -1;
+    DGPP_CUDA_OK(cudaMemset(dst, 0xa5, rows * hidden * sizeof(B)));
+    normalize_index(src, weight, bias, dst, rows, pos, gate, nullptr);
+    normalize(src, weight, bias, ref, rows, hidden, nullptr);
+    sync();
+    check(gate[0] == int(last < topk), "index gate across mixed slots");
+    for (int i = 0; i < rows * hidden; ++i)
+      check(dst[i] == (last < topk ? 0xa5a5 : ref[i]), "conditional index normalization");
+  }
+}
+
+void test_index_selection() {
+  constexpr int rows = 96, pages = 145, tokens = pages * block;
+  Buffer<int32_t> ids(rows), table(pages * 2), counts(rows), selected(rows * topk), counter(2);
+  Buffer<int64_t> pos(rows);
+  Buffer<uint8_t> index(tokens * 128), q(rows * 1024), padded(rows * 4096);
+  Buffer<float> scales(tokens), w(rows * 8), padded_w(rows * 32);
+  Buffer<uint8_t> scratch(dsa_select_workspace_bytes(rows, tokens));
+  std::mt19937 rng(412);
+  auto code = [&] { return uint8_t((rng() & 128) | (rng() % 113)); };
+  for (int i = 0; i < 2 * pages; ++i) table[i] = (i * 17 + i / pages) % pages;
+  for (int i = 0; i < tokens; ++i) scales[i] = std::ldexp(1.f, int(rng() % 9) - 8);
+  for (int i = 0; i < tokens * 128; ++i) index[i] = code();
+  for (int r = 0; r < rows; ++r) {
+    ids[r] = (r / 3) % 2;
+    pos[r] = r % 9 == 3 ? -1 : r % 9 == 4 ? topk - 1 : r % 9 == 5 ? topk : tokens - 1 - 11 * r;
+    for (int i = 0; i < 1024; ++i) padded[r * 4096 + i] = q[r * 1024 + i] = code();
+    for (int i = 0; i < 8; ++i)
+      padded_w[r * 32 + i] = w[r * 8 + i] = r % 7 == 1 ? 0.f : float(int(rng() % 100) - 50) / 81;
+  }
+  for (int n : {1, 7, 15, 16, 32, 96, 4}) {
+    auto run = [&](int h) {
+      dsa_select_decode(h == 8 ? q.ptr : padded.ptr, h == 8 ? w.ptr : padded_w.ptr, ids, pos, n,
+                        table, pages, index, scales, block, h, 128, topk, 1, topk, selected, counts,
+                        scratch, tokens, counter, 0, nullptr, true);
+      sync();
+    };
+    run(32);
+    std::vector<int> expected(selected.ptr, selected.ptr + n * topk);
+    std::vector<uint8_t> keys(scratch.ptr, scratch.ptr + n * tokens * sizeof(uint64_t));
+    DGPP_CUDA_OK(cudaMemset(scratch, 0xa5, dsa_select_workspace_bytes(rows, tokens)));
+    run(8);
+    for (int r = 0; r < n; ++r) {
+      check(counts[r] == std::min(int(pos[r] + 1), topk), "eight-head count");
+      if (pos[r] >= topk) {
+        const size_t start = r * tokens * sizeof(uint64_t);
+        check(!std::memcmp(scratch.ptr + start, keys.data() + start, (pos[r] + 1) * sizeof(uint64_t)),
+              "eight-head composite scores");
+      }
+      check(!std::memcmp(selected.ptr + r * topk, expected.data() + r * topk, counts[r] * sizeof(int)),
+            "eight-head selection");
+    }
+  }
+}
+
 void test_draft_selection() {
   constexpr int requests = 5, stride = 4, width = vocab / ranks;
   constexpr int accepted[requests] = {4, 1, 0, 3, 2};
@@ -400,7 +465,7 @@ void test_draft_selection() {
     for (int r = 0; r < stride; ++r) {
       const int row = q * stride + r;
       ids[row] = requests - 1 - q;
-      pos[row] = r < accepted[q] ? 42 + row : -1;
+      pos[row] = r < accepted[q] ? topk + 42 + row : -1;
       for (int d = 0; d < hidden; ++d) states[row * hidden + d] = B(row * hidden + d);
       for (int d = 0; d < cols; ++d) normalized[row * cols + d] = B(row * cols + d);
     }
@@ -411,8 +476,9 @@ void test_draft_selection() {
   scatter_draft_outputs(pos, compact, logits, hidden_out, out, requests, stride, nullptr);
   // Compare the compact index queries with the full append. Every
   // accepted key must still be written even when its query is skipped.
-  Buffer<int32_t> table(requests);
-  for (int q = 0; q < requests; ++q) table[q] = q;
+  constexpr int pages = topk / block + 1;
+  Buffer<int32_t> table(requests * pages);
+  for (int q = 0; q < requests; ++q) table[q * pages + pages - 1] = q;
   Buffer<B> k(rows * 256), idx(rows * 128), query(rows * 1024), weights(rows * 8);
   for (int i = 0; i < rows * 256; ++i) k[i] = bf(float(i + 1));
   for (int i = 0; i < rows * 1024; ++i) query[i] = bf(float(i % 173 - 86));
@@ -420,9 +486,9 @@ void test_draft_selection() {
   constexpr int slots = requests * block;
   Buffer<uint8_t> kc(slots * 256), vc(slots * 256), index(slots * 128);
   Buffer<float> ks(slots * 2), vs(slots * 2), scales(slots);
-  Buffer<uint8_t> full(rows * 4096), packed(requests * 4096);
-  Buffer<float> fw(rows * 32), pw(requests * 32);
-  SparseCache cache{kc, vc, index, ks, vs, scales, table, 1};
+  Buffer<uint8_t> full(rows * 1024), packed(requests * 1024);
+  Buffer<float> fw(rows * 8), pw(requests * 8);
+  SparseCache cache{kc, vc, index, ks, vs, scales, table, pages};
   Buffer<B> last_query(requests * 1024), last_weights(requests * 8);
   for (int q = 0; q < requests; ++q) {
     const int last = q * stride + std::max(0, accepted[q] - 1);
@@ -438,8 +504,8 @@ void test_draft_selection() {
   for (int q = 0; q < requests; ++q) {
     const int last = q * stride + std::max(0, accepted[q] - 1);
     check(chosen[q] == pos[last] && chosen_ids[q] == ids[last], "wrong draft position");
-    check(!std::memcmp(packed.ptr + q * 4096, full.ptr + last * 4096, 4096), "draft index query");
-    check(!std::memcmp(pw.ptr + q * 32, fw.ptr + last * 32, 32 * sizeof(float)), "draft index weights");
+    check(!std::memcmp(packed.ptr + q * 1024, full.ptr + last * 1024, 1024), "draft index query");
+    check(!std::memcmp(pw.ptr + q * 8, fw.ptr + last * 8, 8 * sizeof(float)), "draft index weights");
     check(!std::memcmp(context.ptr + q * cols, normalized.ptr + last * cols, cols * sizeof(B)), "draft normalized input");
     check(!std::memcmp(hidden_out.ptr + last * hidden, states.ptr + last * hidden, hidden * sizeof(B)), "draft hidden");
     for (int d = 0; d < width; ++d)
@@ -523,6 +589,8 @@ int main() try {
   test_transition();
   test_gdp();
   test_experts();
+  test_index_gate();
+  test_index_selection();
   test_draft_selection();
   test_projection_groups();
   test_attention_groups();

@@ -263,7 +263,9 @@ void dsa_prepare_kernel_smem();
 //     256-byte aligned; ws_max_pools is the pool capacity it was sized for
 //     (every row's visible count must fit);
 //   counter_ws: int32 [2] (the scoring ticket and the rows-done count).
-// rows <= 16 (the decode batch's cap), launched in groups of at most eight
+// The eight-head path requires ReLU, dim 128, kpool 1 and complete pages
+// of a multiple of 16 keys. It accepts up to 96 rows per launch.
+// For 32 and 64 heads, up to 96 rows launch in groups of at most eight
 // (the fused kernel's shared-memory bound; a group is the same work at any
 // grouping); grid_blocks <= 0 picks the default (at least a group's rows
 // either way: the last `rows` to finish scoring each select one row). `relu` clamps each head's fp8 dot at zero before
