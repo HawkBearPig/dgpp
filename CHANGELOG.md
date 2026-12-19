@@ -3,13 +3,22 @@
 The history by milestone. `PLAN.md` has the milestones' exit gates;
 project procedures and design guidance live in `docs/`.
 
-## Unreleased
+## v0.4.9 — 2026-12-19
 
 - Add four-rank [NemoChonk Flash Preview inference](docs/model_cards/NemoChonk-Flash-422B-A24B-Preview.md)
   with the native Mistral checkpoint and tokenizer, GDP recurrence,
   sparse attention, shortcut MoE, the bundled MTP layer, tool calling
   and Pixtral image input. Use paired bulk transfers and overlap the
-  mixer reduction with shortcut computation on four ranks.
+  mixer reduction with shortcut computation on four ranks. Distribute
+  sparse index selection during long prefills. Adapt verification depth
+  up to three proposals and use a 2-bit screen for the draft vocabulary.
+- The [four-node campaign](docs/model_cards/NemoChonk-Flash-422B-A24B-Preview.md#four-node-performance)
+  measured 58.42 Python decode tokens/s at one client and 218.07 at eight.
+  Cold 32K prefill fell from 19.248 to 13.690 seconds compared with the
+  earlier NemoChonk build.
+- Code benchmarks use Python completion when the chat template cannot
+  disable reasoning. The client and report reader check that the generated
+  output contains a visible function or class and no reasoning tokens.
 
 ## v0.4.8 — 2026-12-18
 

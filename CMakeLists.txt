@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(dgpp VERSION 0.4.8 LANGUAGES CXX)
+project(dgpp VERSION 0.4.9 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -1115,7 +1115,8 @@ if(DGPP_ENABLE_IBV)
   install(FILES deploy/README.md DESTINATION deploy)
   install(FILES docs/release-install.md DESTINATION . RENAME README.md)
   install(FILES docs/model_cards/Ergo-EXL3-3.08bpw-v2.md
-    docs/model_cards/DeepSeek-V4.1-Flash-1214.md DESTINATION docs/model_cards)
+    docs/model_cards/DeepSeek-V4.1-Flash-1214.md
+    docs/model_cards/NemoChonk-Flash-422B-A24B-Preview.md DESTINATION docs/model_cards)
   install(FILES requirements-download.txt LICENSE DESTINATION .)
   install(FILES docs/dependencies.md docs/networking.md docs/vision.md DESTINATION docs)
   install(FILES docs/nvme-cache.md docs/configuration.md docs/prefix-cache.md DESTINATION docs)
