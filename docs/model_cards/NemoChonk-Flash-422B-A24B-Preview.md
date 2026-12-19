@@ -23,7 +23,7 @@ The 40 recurrent layers also keep fixed-size state per active slot and
 verification row. Budget separately for prefix snapshots, workspaces,
 graph storage and staging. Check the memory plan on the intended nodes.
 
-The four-rank template sets `engine.bulk_pace_gbps` to 32 per queue pair
+The four-rank template sets `engine.bulk_pace_gbps` to 28 Gb/s per queue pair
 for prefill on the two-rail GB10 cluster. On a different fabric, omit
 the override to derive the rate from the port speed and topology.
 The initial prefill budget is 1,024 tokens. With no active decode the
