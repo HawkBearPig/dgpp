@@ -406,16 +406,19 @@ struct VerifyGraphIds {
 // depth. The families are those of an engine whose slots' whole blocks fit
 // its decode rows: 2, 3, 4, 6, 8 and 12 slots under the batch's width, and
 // that width. `options`: the scheduled depth options, the full block among
-// them (1: no schedule).
+// them (1: no schedule). A compact family can also map a single active
+// request in any physical slot to its one-request graph.
 // `shared_rows` (optional): how many of them are the per-request variants,
 // a family's graph for one total of verify rows shared out by request. They
 // hold less than the others (the memory plan sizes the two kinds apart).
 inline int scheduled_graph_variants(int slots, int depth, int max_rows, int options, bool per_request,
-                                    int* shared_rows = nullptr, bool reuse_graphs = false) {
+                                    int* shared_rows = nullptr, bool reuse_graphs = false,
+                                    bool singleton = false) {
   const int rows_per_request = 1 + depth;
   const int batch_slots = std::min(slots, max_rows / std::max(1, rows_per_request));
   std::vector<int> families;
   if (batch_slots >= 2) {
+    if (singleton) families.push_back(1);
     for (const int k : {2, 3, 4, 6, 8, 12})
       if (k < batch_slots) families.push_back(k);
     families.push_back(batch_slots);
@@ -437,10 +440,11 @@ inline int scheduled_graph_variants(int slots, int depth, int max_rows, int opti
 // ran beside a prefill group): one or two per batch family at every depth
 // option. They hold far less than a whole pass, so the memory plan sizes
 // them apart.
-inline int scheduled_mixed_graph_variants(int slots, int depth, int max_rows, int options, bool reuse_graphs = false) {
+inline int scheduled_mixed_graph_variants(int slots, int depth, int max_rows, int options, bool reuse_graphs = false,
+                                          bool singleton = false) {
   const int rows_per_request = 1 + depth;
   const int batch_slots = std::min(slots, max_rows / std::max(1, rows_per_request));
-  int families = batch_slots >= 2 ? 1 : 0;
+  int families = batch_slots >= 2 ? 1 + int(singleton) : 0;
   for (const int k : {2, 3, 4, 6, 8, 12})
     if (batch_slots >= 2 && k < batch_slots) ++families;
   return (reuse_graphs ? 1 : 2) * families * std::max(1, options);

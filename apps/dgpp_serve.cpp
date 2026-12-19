@@ -1130,6 +1130,10 @@ struct NemoChonkFamily final : ServeFamily {
   std::string pool_check(int64_t) const override { return ""; }
   const char* kv_format_name() const override { return "fp8"; }
   int64_t position_limit() const override { return dgpp::nemo::context; }
+  // Warm capture on GB10 averages about 16 MiB per walk and under
+  // 2 MiB for a mixed step's pick and draft tail.
+  size_t graph_variant_bytes(bool) const override { return size_t{18} << 20; }
+  size_t graph_mixed_variant_bytes(bool) const override { return size_t{2} << 20; }
   bool model_opens_thinking() const override { return true; }
   int decode_rows_cap() const override { return 32; }
   size_t lat_slot_bytes(int rows) const override { return size_t(rows) * (dgpp::nemo::hidden + dgpp::nemo::latent) * 2; }
@@ -4465,8 +4469,8 @@ int main(int argc, char** argv) {
     // scheduled depth options (configure_verify_schedule).
     // A per-request schedule waits for confidence near the
     // previous replay's end. Share one graph per shape across both events.
-    const bool reuse_graphs = (ergo_family || dynamic_cast<const Dsv41Family*>(family.get()) ||
-                               dynamic_cast<const NemoChonkFamily*>(family.get())) &&
+    const bool nemo_family = dynamic_cast<const NemoChonkFamily*>(family.get()) != nullptr;
+    const bool reuse_graphs = (ergo_family || dynamic_cast<const Dsv41Family*>(family.get()) || nemo_family) &&
                               mtp_schedule && mtp_schedule_per_request;
     size_t graph_bytes = 0;
     if (decode_graph && family->graph_variant_bytes(!dflash_dir.empty()) > 0) {
@@ -4482,11 +4486,13 @@ int main(int argc, char** argv) {
         options = std::max(1, mtp_schedule_options > 0 ? std::min({span, fit, mtp_schedule_options})
                                                         : std::min(span, fit));
       }
+      const bool singleton = nemo_family && compact_batches && (!mtp_schedule || mtp_schedule_per_request);
       int shared_rows = 0;
       const int variants = dgpp::scheduled_graph_variants(max_concurrency, depth, decode_rows, options,
                                                           mtp_schedule && mtp_schedule_per_request, &shared_rows,
-                                                          reuse_graphs);
-      const int mixed = dgpp::scheduled_mixed_graph_variants(max_concurrency, depth, decode_rows, options, reuse_graphs);
+                                                          reuse_graphs, singleton);
+      const int mixed = dgpp::scheduled_mixed_graph_variants(max_concurrency, depth, decode_rows, options,
+                                                           reuse_graphs, singleton);
       graph_bytes = static_cast<size_t>(variants - shared_rows) * family->graph_variant_bytes(!dflash_dir.empty()) +
                     static_cast<size_t>(shared_rows) * family->graph_shared_rows_variant_bytes(!dflash_dir.empty()) +
                     static_cast<size_t>(mixed) * family->graph_mixed_variant_bytes(!dflash_dir.empty());
