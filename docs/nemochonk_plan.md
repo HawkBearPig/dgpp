@@ -37,11 +37,10 @@ of each expert's intermediate width and one quarter of the output
 vocabulary. All ranks see the same router inputs. The load-balancing bias
 affects the selected expert IDs. The ten weights use the unbiased sigmoid
 scores, normalized and multiplied by 3.16. The shared branch and unnormalized
-routed latent travel in adjacent regions of one reduction. This gives
-one reduction per sublayer. Each rank combines its local ten routes into
-a 1,536-wide partial sum before communicating. Keeping the shared output
-beside it saves a second reduction on each of the 36 target MoEs and each
-draft pass.
+routed latent occupy adjacent regions of one buffer. Each rank combines
+its local ten routes into a 1,536-wide partial sum before communicating.
+Decode carries both regions in one reduction at each of the 36 target
+MoEs and each draft pass.
 
 ## Collectives and compute
 
@@ -53,11 +52,28 @@ The stream-ordered reducer can start a prefill transfer as soon as the
 mixer records its event. The independent shortcut experts run while that
 transfer is in flight.
 
+For prefill batches of at least 512 rows the latent and shared sums
+can travel separately. An event after the routed branch releases the
+latent buffer to the bus while the shared expert computes both products.
+A second event releases the shared output while the GPU normalizes
+and projects the reduced latent. Each transfer finishes before its
+consumer reads the result. If the reducer declines the first event,
+the original combined reduction handles both buffers.
+
+The four-rank template allows prefill chunks of 4,096 tokens when idle.
+The first budget is 1,024. The family accepts multiples of 1,024 through
+4,096 for `engine.prefill_chunk_tokens`. The choice sizes scratch before
+model allocation. The cuBLASLt plan still uses the original 2,048-row
+reference shape so even short prompts keep the same reduction order.
+The causal selector still switches at 2,048 tokens.
+
 In captured decode, the mixer and shortcut read the incoming residual
 in the same kernel launch. Each uses its own weights. A second CUDA
-stream starts at the mixer output. For up to 29 rows, each rank computes
-one quarter of the router and latent input projections. The four ranks
-gather both in one message. The FP32 logits travel as pairs of 16-bit
+stream starts at the mixer output. Through 32 rows each rank computes
+one quarter of the router and latent input projections. The two products
+share a tensor-core launch. Each block writes either FP32 logits or BF16
+latent values directly into its part of the message. The four ranks
+gather both in one operation. The FP32 logits travel as pairs of 16-bit
 words. One block per token selects the ten experts directly from these
 quarters while a second block quantizes the BF16 latent to MXFP8.
 The shared expert runs on the second stream during the gather and
@@ -68,10 +84,11 @@ second gather's output quarters in rank order. The draft uses the same
 overlap after computing its projections from the post-attention residual
 and adds the shared output as it reads the quarters.
 
-At 30 rows the 5,632-wide projection crosses the bus's two-stage
-reduction threshold. Wider passes use local projections and overlap
-the full routed branch with the mixer reduction. Graph events join
-the streams before the shared branch reuses scratch.
+At 30 rows the 5,632-wide output crosses the bus's two-stage
+threshold. Each rank computes the full output locally in these graphs.
+The 2,560-wide input message still fits the single-stage path, so the
+shared expert can overlap the gather and routed computation at 30 and
+32 rows too.
 
 The L2 prefetcher can read the routed output projection during the
 combined reduction, the next query weights during the output gather
@@ -95,8 +112,12 @@ activation to BF16 at the same points as the separate kernels. Each
 32-value group retains its original codes and scale. The first product's
 input fits in the second product's output buffer until the latter starts.
 
-The GDP path groups the query, key, value and output-gate projections.
-It precomputes the convolution and update coefficients before the
+The GDP decode path groups the query, key, value and output-gate
+projections. The gate matrix and both coefficient matrices are
+contiguous on each rank. The fourth product returns 640 gate values,
+30 beta values and 10 decays per row. Prefill retains the original
+three separate products to preserve the GEMM reduction order.
+The GDP path precomputes the convolution and update coefficients before the
 recurrence. For batches of at least 64 rows without rollback snapshots,
 each warp loads inputs two tokens ahead within its span. The state still
 receives the three corrections in order. For 128 rows or more, a block
@@ -116,7 +137,7 @@ A greedy pass can check zero through three proposals after the pending
 token. The scheduler estimates prefix survival from the product of the
 draft probabilities. An extra verification row is worthwhile when its
 expected token gain exceeds what the engine could generate in the same
-time. The template models a step as 46.5 ms plus 2.2 ms per target row.
+time. The template starts with 46.5 ms plus 2.2 ms per target row.
 Each rank updates its rate from the same committed token count and
 modeled time, so the ranks agree on the graph without exchanging timings.
 In a batch, the scheduler accounts for each request's remaining budget
@@ -128,7 +149,9 @@ After a request finishes, a smaller graph can serve the remaining slots.
 Positions, recurrent state, proposals, RNG counters and confidence stay
 with the physical slot. A rollback restores the snapshot at the accepted
 row in the packed pass. Every accepted row updates the draft K/V and
-index keys. Only the last valid row of each request runs index selection,
+index keys. The first draft step gathers the residual and normalized
+input of the last valid row of each request before forming attention
+queries, index queries and index weights. Only those rows run selection,
 sparse attention, the output projection, experts and vocabulary scoring.
 The picker reads the resulting logits at the original row position.
 
@@ -188,6 +211,42 @@ bound the score workspace. The merger puts each channel's four neighboring
 patches together before the learned projection. The adapter supplies rows
 to the target embedding and the shifted draft embedding. Pixel data and
 geometry are part of the prefix key.
+
+## Profiling decode graphs
+
+Collect a single rank's CUDA trace with Nsight Systems using
+`--trace=cuda --cuda-graph-trace=node`. Set `DGPP_NEMO_ROUTE_COUNTS=1`
+for the diagnostic run. At shutdown rank zero logs total calls and
+distinct expert counts per slot count and row count. Draft passes use
+slot count zero. Through 32 rows the route table has exactly one tile
+per active expert. Negative padding contributes no tiles. Normal serving
+uses the uninstrumented kernel.
+
+Export the trace to SQLite with `nsys export --type sqlite`. Supply the
+matching rank log and sustained bandwidth of a read sweep on the same
+device in decimal GB/s.
+
+```sh
+python3 scripts/nemochonk_profile.py "$TRACE_SQLITE" \
+  --rank-log "$RANK_ZERO_LOG" --read-gbs "$MEASURED_GBS"
+```
+
+The report groups launches by physical slots, rows, draft widths and
+projection gathers. The GPU span is the interval from the first kernel
+start to the last kernel end. The bus intervals separate overlap with
+compute, overlap with prefetch alone and time on its own. Individual
+kernel sums may overlap across streams.
+
+For the TP4 deployment, `read_ms` divides the modeled matrix payload
+by the supplied bandwidth. Each active expert reads two local matrices
+of 1,536 by 1,792 elements with one scale byte per 32 packed 4-bit
+weights. The model uses the mean distinct expert count in each shape
+and includes the lossless decode matrices, raw BF16 slices and draft
+screen. Omitting the log leaves expert bytes and the read estimate
+unset. Cache hits, repeated loads, BF12 outliers, rescore candidates,
+activation and state traffic can all change actual memory traffic.
+Use `read_fraction` to compare the estimated read time with the mean
+graph span. Hardware counters are needed to measure DRAM utilization.
 
 ## Validation
 
