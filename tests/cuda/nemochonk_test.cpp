@@ -216,7 +216,7 @@ void test_gdp() {
   Buffer<int32_t> ids(n), spans(4);
   Buffer<int64_t> pos(n);
   Buffer<State> state(2), serial(2), saved(2);
-  Buffer<B> qs(n * q), ks(n * k), vs(n * v), gate(n * heads * 64), decay(n * heads), beta(n * heads * 3);
+  Buffer<B> qs(n * q), ks(n * k), vs(n * v), gate(n * heads * 64), beta_decay(n * heads * 4);
   Buffer<B> filter(k * 4), a(heads), bias(heads), norm(heads * 64), out(n * heads * 64), step(n * heads * 64);
   Buffer<float> qk(n * (q + k));
   Buffer<float4> factors(n * heads);
@@ -229,8 +229,7 @@ void test_gdp() {
   fill(ks, n * k);
   fill(vs, n * v);
   fill(gate, n * heads * 64);
-  fill(decay, n * heads);
-  fill(beta, n * heads * 3);
+  fill(beta_decay, n * heads * 4);
   fill(filter, k * 4);
   std::fill_n(norm.ptr, heads * 64, bf(1));
   for (int i = 0; i < n; ++i) {
@@ -239,7 +238,7 @@ void test_gdp() {
   }
   spans[1] = spans[2] = n - 2;
   spans[3] = 2;
-  Gdp g{qs, ks, vs, gate, decay, beta, filter, filter, filter, a, bias, norm, qk,
+  Gdp g{qs, ks, vs, gate, beta_decay, filter, filter, filter, a, bias, norm, qk,
         state.ptr->layer, saved.ptr->layer, tmp, factors};
   gdp({ids, pos, spans, 2, n, 0}, g, out, nullptr);
   sync();
@@ -258,7 +257,7 @@ void test_gdp() {
         length += key[c] * key[c];
       }
       for (int c = 0; c < 128; ++c) dot += ref[c] * (key[c] /= std::sqrt(length));
-      const float dd = (conv(vs[j * 64 + d], j * 64 + d) - dot) / (1 + std::exp(-f(beta[j])));
+      const float dd = (conv(vs[j * 64 + d], j * 64 + d) - dot) / (1 + std::exp(-f(beta_decay[j])));
       for (int c = 0; c < 128; ++c) ref[c] += key[c] * dd;
     }
     // Compare to the saved single-row state below.
@@ -266,8 +265,8 @@ void test_gdp() {
   }
   spans[1] = 1;
   for (int i = 0; i < n; ++i) {
-    Gdp one{qs.ptr + i * q, ks.ptr + i * k, vs.ptr + i * v, gate.ptr + i * heads * 64, decay.ptr + i * heads,
-            beta.ptr + i * heads * 3, filter, filter, filter, a, bias, norm, qk, serial.ptr->layer,
+    Gdp one{qs.ptr + i * q, ks.ptr + i * k, vs.ptr + i * v, gate.ptr + i * heads * 64,
+            beta_decay.ptr + i * heads * 4, filter, filter, filter, a, bias, norm, qk, serial.ptr->layer,
             saved.ptr->layer, tmp, factors};
     gdp({ids.ptr + i, pos.ptr + i, spans, 1, 1, i == 0}, one, step.ptr + i * heads * 64, nullptr);
   }

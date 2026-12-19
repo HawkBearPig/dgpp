@@ -58,6 +58,9 @@ struct Weights {
     for (const auto& b : layout.tensors)
       if (!b.name.starts_with("experts.") || b.name.starts_with("experts.0."))
         by_name.emplace(b.name, reinterpret_cast<const B*>(data.get() + b.offset));
+    if (layer < layers && pattern[layer] == 'M' &&
+        by_name.at("attention.w_decay.weight") != by_name.at("attention.w_beta.weight") + 3 * heads * hidden)
+      throw std::logic_error("NemoChonk: noncontiguous GDP coefficient matrices");
     if (layer > draft || (layer != draft && pattern[layer] != 'E')) return;
     std::vector<MoeExpertView> table(view_count);
     for (int w = 0; w < 2; ++w) {
@@ -89,7 +92,7 @@ struct Work {
   }
   State *state, *saved;
   int64_t* draft_pos;
-  B *residual, *x, *y, *extra, *shortcut, *a, *q, *k, *v, *gate, *decay, *beta, *attn;
+  B *residual, *x, *y, *extra, *shortcut, *a, *q, *k, *v, *gate, *beta_decay, *attn;
   float *qk, *m, *l, *c, *context_out, *folded;
   uint8_t* q8;
   B *idx_q, *idx_k, *idx_w;
@@ -115,8 +118,7 @@ struct Work {
     k = take<B>(n * heads * 384);
     v = take<B>(n * heads * 192);
     gate = take<B>(n * heads * 64);
-    decay = take<B>(n * heads);
-    beta = take<B>(n * heads * 3);
+    beta_decay = take<B>(n * heads * 4);
     attn = take<B>(n * 2048);
     qk = take<float>(n * heads * 512);
     m = take<float>(n * splits * sparse_heads);
@@ -678,9 +680,9 @@ Model::Outputs Model::run_rows(const RowRun& run) {
         } else {
           for (const auto& p : projections) matmul(p.act, p.weight, static_cast<B*>(p.out), p.n);
         }
-        matmul(w.x, r["attention.w_decay.weight"], w.decay, heads);
-        matmul(w.x, r["attention.w_beta.weight"], w.beta, heads * 3);
-        Gdp g{w.q, w.k, w.v, w.gate, w.decay, w.beta, r["attention.q_conv1d.weight"],
+        // Both rank-local matrices follow each other in the resident image.
+        matmul(w.x, r["attention.w_beta.weight"], w.beta_decay, heads * 4);
+        Gdp g{w.q, w.k, w.v, w.gate, w.beta_decay, r["attention.q_conv1d.weight"],
               r["attention.k_conv1d.weight"], r["attention.v_conv1d.weight"], r["attention.decay.A_log"],
               r["attention.decay.dt_bias"], r["attention.o_norm.weight"], w.qk,
               &w.state->layer[rec], &w.saved->layer[rec], w.extra, reinterpret_cast<float4*>(w.c)};

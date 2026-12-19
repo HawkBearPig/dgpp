@@ -302,10 +302,11 @@ __global__ void coefficient_kernel(Gdp g, int count) {
   const int i = blockIdx.x * 128 + threadIdx.x;
   if (i >= count) return;
   const int h = i % heads;
-  const float z = f(g.decay[i]) + f(g.bias[h]);
+  const B* row = g.beta_decay + (i / heads) * 4 * heads;
+  const float z = f(row[3 * heads + h]) + f(g.bias[h]);
   const float decay = expf(fmaxf(-20.f, -expf(f(g.a_log[h])) * (z > 20.f ? z : log1pf(expf(z)))));
-  g.coefficients[i] = make_float4(decay, sigmoid(f(g.beta[i * 3])), sigmoid(f(g.beta[i * 3 + 1])),
-                                  sigmoid(f(g.beta[i * 3 + 2])));
+  g.coefficients[i] = make_float4(decay, sigmoid(f(row[h * 3])), sigmoid(f(row[h * 3 + 1])),
+                                  sigmoid(f(row[h * 3 + 2])));
 }
 
 struct RecurInput {

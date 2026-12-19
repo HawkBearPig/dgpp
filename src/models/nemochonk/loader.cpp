@@ -147,6 +147,7 @@ Layout layout(int layer) {
       l.add("attention." + s + "_conv1d.weight", n, 4, Rows);
     }
     l.add("attention.wo_gate.weight", 2560, hidden, Rows);
+    // The GDP coefficient projection reads these two row slices as one matrix.
     l.add("attention.w_beta.weight", 120, hidden, Rows);
     l.add("attention.w_decay.weight", 40, hidden, Rows);
     l.add("attention.decay.A_log", 40, 0, Rows);

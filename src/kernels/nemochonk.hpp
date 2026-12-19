@@ -21,7 +21,7 @@ struct State {
   GdpState layer[recurrent_layers];
 };
 struct Gdp {
-  B *q, *k, *v, *gate, *decay, *beta;
+  B *q, *k, *v, *gate, *beta_decay;  // per row, 3 * heads beta then heads decay
   const B *cq, *ck, *cv, *a_log, *bias, *norm;
   float* qk;
   GdpState *state, *saved;
