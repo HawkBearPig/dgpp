@@ -12,7 +12,8 @@ The measurements behind the scheduler change are in
 [PR #112](https://github.com/HawkBearPig/dgpp/pull/112). When defaults
 change again, keep each row's recorded configuration with its numbers.
 
-The [short prefill table](#cold-prefill-at-512-tokens) covers 24 configurations.
+The [short prefill table](#cold-prefill-at-512-tokens) covers 27 configurations.
+Muse Glimmer uses the 2026-12-19 results at `0277e24d1a9a`.
 NemoChonk Flash Preview uses the December 19 results at `53b103d77cf0`.
 Ergo v2 uses the December 18 performance results at `bf6d5b72cca5`.
 The other 22 deployments use the December 17–18 results at `21bfd49b998c`.
@@ -21,6 +22,7 @@ comparisons and quality results.
 
 | Measurement set | Date (UTC) | Source revision | Scope |
 |---|---|---|---|
+| Muse Glimmer 1.5 30B NVFP4 | 2026-12-19 | `0277e24d1a9a` (binary `2e11fda6bb5d36c9`) | One, two and four nodes. Each campaign measured serving, cold prefill, context scaling and greedy transcripts. [Results by class](model_cards/Muse-Glimmer-1.5-30B-NVFP4.md#measured-performance) |
 | NemoChonk Flash Preview MXFP4/BF16 | 2026-12-19 | `53b103d77cf0` (binary `83645623bc6734c1`) | Four nodes, one launch (16:41–16:50 UTC). Five classes at C1/C2/C4/C8 and twelve cold prefill probes. [Visible output by class](model_cards/NemoChonk-Flash-422B-A24B-Preview.md#four-node-performance) |
 | Ergo EXL3 3.08 bpw v2 performance | 2026-12-18 | `bf6d5b72cca5` (binary `eea4062f4bab53cf`) | Four nodes, one campaign (20:33–21:39 UTC). Adaptive DSpark at C1/C2/C4/C8, cold prefill, context through 512K and three C1 controls. Quality, API and transcript checks retain the December 15 results. |
 | Shared decode kernels and scheduling | 2026-12-17 to 2026-12-18 | `21bfd49b998c` (binary `cc85f2509d54765e`) | 23 shipped templates, 89 launches. Full DeepSeek 1214 campaign and performance measurements for the other 22 configurations. |
@@ -70,6 +72,21 @@ Rates are tokens per second. Ranges span the medians of five prompt classes, wit
 Client concurrency counts submitted requests. Slots limit how many can
 run at once. For example, at C8 on a four-slot deployment, four requests
 can decode while four wait. Only the wall rate includes queueing.
+
+The Muse Glimmer campaigns used release-preset build
+`0277e24d1a9a1f77668a57ce3e485313faafd464` with server SHA-256
+`2e11fda6bb5d36c95fc93992ef96c08c161385df05bb6a3ed7f61f6a1cc82699`.
+All ranks ran that binary with zero swap at both checks. Operation
+streams matched at shutdown for each deployment and its plain control.
+All 36 cold prefill prompts and the first prompt in every context
+bucket reported zero cached tokens. The fabric was otherwise idle.
+Production was already stopped and remained stopped.
+
+The five classes used text completions. All 675 replies contained
+visible output and zero reasoning tokens. The campaigns omitted the
+quality suite and generic API checks.
+The [model card](model_cards/Muse-Glimmer-1.5-30B-NVFP4.md#measured-performance)
+gives the class medians, measured timings and transcript checks.
 
 The December 19 NemoChonk run used release-preset build
 `53b103d77cf0741c50f0375825a022eb4e5fadb6` with server SHA-256
@@ -208,6 +225,9 @@ and [numerical checks](experiments/flash-1214-decode.md).
 
 | Model / weights | Nodes | Options | C1 decode tok/s | C2 decode tok/s | C4 decode tok/s | C8 decode tok/s | Cold prefill s: ~2K / ~8K / ~32K |
 | --- | --- | --- | --- | --- | --- | --- | --- |
+| Muse Glimmer 1.5 30B NVFP4 | 1 | native activations, DFlash2 fixed 7, 512K BF16 KV, 8 slots | 21.4–62.0 | 46.7–119.4 | 80.5–185.8 | 131.4–296.8 | 0.948 / 4.993 / 19.933 |
+| Muse Glimmer 1.5 30B NVFP4 | 2 | native activations, DFlash2 fixed 7, 512K BF16 KV, 8 slots | 40.5–109.7 | 73.2–184.1 | 130.8–267.5 | 203.4–503.9 | 0.712 / 3.427 / 14.333 |
+| Muse Glimmer 1.5 30B NVFP4 | 4 | native activations, DFlash2 adaptive 1–7, 512K BF16 KV, 8 slots | 71.9–185.9 | 122.8–346.5 | 195.9–358.4 | 316.3–648.3 | 0.583 / 2.642 / 10.491 |
 | NemoChonk Flash Preview MXFP4/BF16 | 4 | native activations, 1M FP8 KV, 8 slots, adaptive MTP ≤3 | 40.8–73.3 | 74.1–121.1 | 119.4–174.6 | 182.7–259.3 | 0.952 / 3.531 / 13.677 |
 | MiniMax-M3.1-Flash NVFP4/MXFP8 | 4 | native activations, DSpark adaptive 1/3/5/7, 2M NVFP4 KV, 8 slots | 30.0–51.4 | 46.2–68.6 | 62.6–85.7 | 94.6–108.0 | 1.991 / 7.052 / 28.247 |
 | GLM-5.3-Flash NVFP4/FP8 | 2 | 160K FP8 KV, 4 slots | 35.6–45.5 | 49.8–60.2 | 68.0–75.0 | 65.9–70.2 | 2.019 / 7.463 / 30.661 |
@@ -277,6 +297,9 @@ Each time is the median of three uncached prompts. Pass the tag to
 
 | Model / weights | Nodes | Options | Probe tag | Cold prefill s, ~512 |
 | --- | ---: | --- | --- | ---: |
+| Muse Glimmer 1.5 30B NVFP4 | 1 | native activations, DFlash2 fixed 7, 512K BF16 KV, 8 slots | `cluster_muse-glimmer-1.5-30b_nvfp4_w1-2026-12-19T20:57:18` | 0.223 |
+| Muse Glimmer 1.5 30B NVFP4 | 2 | native activations, DFlash2 fixed 7, 512K BF16 KV, 8 slots | `cluster_muse-glimmer-1.5-30b_nvfp4_w2-2026-12-19T20:12:06` | 0.177 |
+| Muse Glimmer 1.5 30B NVFP4 | 4 | native activations, DFlash2 adaptive 1–7, 512K BF16 KV, 8 slots | `cluster_muse-glimmer-1.5-30b_nvfp4_w4-2026-12-19T19:43:05` | 0.156 |
 | NemoChonk Flash Preview MXFP4/BF16 | 4 | native activations, 1M FP8 KV, 8 slots, adaptive MTP ≤3 | `cluster_nemochonk-flash-422b-a24b-preview_mxfp4-bf16_w4-2026-12-18T23:58:54` | 0.357 |
 | MiniMax-M3.1-Flash NVFP4/MXFP8 | 4 | native activations, DSpark adaptive 1/3/5/7, 2M NVFP4 KV, 8 slots | `perf-dec-mm` | 0.616 |
 | GLM-5.3-Flash NVFP4/FP8 | 2 | 160K FP8 KV, 4 slots | `perf-dec-gf2` | 0.741 |
@@ -310,6 +333,9 @@ The wall rate divides completed output tokens by the request group’s elapsed t
 
 | Model / weights | Nodes | Options | C1 wall tok/s | C2 wall tok/s | C4 wall tok/s | C8 wall tok/s |
 | --- | --- | --- | --- | --- | --- | --- |
+| Muse Glimmer 1.5 30B NVFP4 | 1 | native activations, DFlash2 fixed 7, 512K BF16 KV, 8 slots | 21.2–60.2 | 46.2–115.5 | 79.1–179.4 | 128.4–281.9 |
+| Muse Glimmer 1.5 30B NVFP4 | 2 | native activations, DFlash2 fixed 7, 512K BF16 KV, 8 slots | 39.7–103.9 | 71.7–174.8 | 128.4–253.5 | 197.8–471.1 |
+| Muse Glimmer 1.5 30B NVFP4 | 4 | native activations, DFlash2 adaptive 1–7, 512K BF16 KV, 8 slots | 69.5–169.1 | 117.9–310.4 | 191.1–340.8 | 305.3–603.9 |
 | NemoChonk Flash Preview MXFP4/BF16 | 4 | native activations, 1M FP8 KV, 8 slots, adaptive MTP ≤3 | 39.8–70.0 | 72.0–115.3 | 114.9–164.2 | 174.4–241.2 |
 | MiniMax-M3.1-Flash NVFP4/MXFP8 | 4 | native activations, DSpark adaptive 1/3/5/7, 2M NVFP4 KV, 8 slots | 28.6–47.1 | 44.1–63.8 | 59.9–80.4 | 87.8–101.0 |
 | GLM-5.3-Flash NVFP4/FP8 | 2 | 160K FP8 KV, 4 slots | 34.3–43.3 | 48.1–57.3 | 65.8–72.1 | 64.9–69.2 |
@@ -426,6 +452,9 @@ revision to reproduce a historical row.
 
 | Model / weights | Nodes | Options | Slots | KV pool tokens | KV format | Prefix cache GiB | Prefill tokens/tick (busy / idle) | Recorded decode mode | Template at measurement |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Muse Glimmer 1.5 30B NVFP4 | 1 | native activations, DFlash2 fixed 7, 512K BF16 KV, 8 slots | 8 | 524,288 | bf16 | 2 | adaptive (default) | DFlash2 fixed 7, 2-bit draft screen | [JSON](../deploy/cluster_muse-glimmer-1.5-30b_nvfp4_w1.example.json) |
+| Muse Glimmer 1.5 30B NVFP4 | 2 | native activations, DFlash2 fixed 7, 512K BF16 KV, 8 slots | 8 | 524,288 | bf16 | 2 | adaptive (default) | DFlash2 fixed 7, 2-bit draft screen | [JSON](../deploy/cluster_muse-glimmer-1.5-30b_nvfp4_w2.example.json) |
+| Muse Glimmer 1.5 30B NVFP4 | 4 | native activations, DFlash2 adaptive 1–7, 512K BF16 KV, 8 slots | 8 | 524,288 | bf16 | 2 | adaptive (default) | DFlash2 adaptive 1–7, 2-bit draft screen | [JSON](../deploy/cluster_muse-glimmer-1.5-30b_nvfp4_w4.example.json) |
 | NemoChonk Flash Preview MXFP4/BF16 | 4 | native activations, 1M FP8 KV, 8 slots, adaptive MTP ≤3 | 8 | 1,048,576 | fp8 | 2 | adaptive / idle 4,096 | MTP ≤3, 2-bit draft screen | [JSON](../deploy/cluster_nemochonk-flash-422b-a24b-preview_mxfp4-bf16_w4.example.json) |
 | MiniMax-M3.1-Flash NVFP4/MXFP8 | 4 | native activations, DSpark adaptive 1/3/5/7, 2M NVFP4 KV, 8 slots | 8 | 2,097,152 | nvfp4 | 2 | adaptive / idle cap 2048 | DSpark adaptive 1/3/5/7 | [JSON](../deploy/cluster_minimax-m3.1-flash_nvfp4-mxfp8_w4.example.json) |
 | GLM-5.3-Flash NVFP4/FP8 | 2 | 160K FP8 KV, 4 slots | 4 | 163,840 | fp8 | 4.5 | adaptive / idle floor 2,048 | MTP2 for 1–2 live, else MTP1 | [JSON](../deploy/cluster_glm-5.3-flash_nvfp4-fp8_w2.example.json) |
@@ -509,8 +538,8 @@ revision to reproduce a historical row.
 | Output budget | 256 tokens per request | 256 tokens per request |
 | Repetitions | Three per class and concurrency | One cold request, then two identical requests |
 | Sampling | Greedy, temperature zero | Greedy, temperature zero |
-| Thinking | The serving sweep requests visible answers. NemoChonk uses text completion. Earlier GLM-5.3 and Inkling 2 rows include default reasoning. | Server default |
-| Cold-prefill thinking | Disabled where supported. GLM, MiniMax, Inkling 2 and NemoChonk probes use the recorded server default | Server default |
+| Thinking | The serving sweep requests visible answers. NemoChonk and Muse Glimmer use text completion. Earlier GLM-5.3 and Inkling 2 rows include default reasoning. | Server default |
+| Cold-prefill thinking | Disabled where supported. GLM, MiniMax, Inkling 2, Muse Glimmer and NemoChonk probes use the recorded server default | Server default |
 | Prefix cache | Enabled; repetitions reuse prompts | Enabled; first request must report zero cached tokens |
 | Concurrency | C1/C2/C4/C8, plus C16 on 16-slot templates; mode comparisons use C1 | C1 |
 | Summary | Range across five class medians | Median across three requests; cold prefill is the first request |
@@ -581,12 +610,16 @@ Decode and prefill are independent attributes and are reported separately: decod
 
 Each cell is the median engine decode rate in tokens/s for three greedy
 runs. [NemoChonk](model_cards/NemoChonk-Flash-422B-A24B-Preview.md#decode)
-measures visible answers for every class. Older rows can include reasoning.
+and [Muse Glimmer](model_cards/Muse-Glimmer-1.5-30B-NVFP4.md#measured-performance)
+measure visible answers for every class. Older rows can include reasoning.
 
 <!-- BEGIN classes -->
 
 | Model / weights | Nodes | Options | Prose | Code | JSON | Math | Chat |
 | --- | --- | --- | --- | --- | --- | --- | --- |
+| Muse Glimmer 1.5 30B NVFP4 | 1 | native activations, DFlash2 fixed 7, 512K BF16 KV, 8 slots | 21.4 | 60.6 | 62.0 | 38.9 | 23.1 |
+| Muse Glimmer 1.5 30B NVFP4 | 2 | native activations, DFlash2 fixed 7, 512K BF16 KV, 8 slots | 40.5 | 94.5 | 109.7 | 81.6 | 40.5 |
+| Muse Glimmer 1.5 30B NVFP4 | 4 | native activations, DFlash2 adaptive 1–7, 512K BF16 KV, 8 slots | 71.9 | 147.9 | 185.9 | 148.0 | 72.1 |
 | NemoChonk Flash Preview MXFP4/BF16 | 4 | native activations, 1M FP8 KV, 8 slots, adaptive MTP ≤3 | 55.8 | 58.4 | 73.3 | 58.6 | 40.8 |
 | MiniMax-M3.1-Flash NVFP4/MXFP8 | 4 | native activations, DSpark adaptive 1/3/5/7, 2M NVFP4 KV, 8 slots | 34.3 | 38.6 | 43.0 | 51.4 | 30.0 |
 | GLM-5.3-Flash NVFP4/FP8 | 2 | 160K FP8 KV, 4 slots | 38.6 | 45.5 | 44.3 | 42.9 | 35.6 |
@@ -938,6 +971,9 @@ DeepSeek-V4's strict HumanEval scores count responses with unclosed code fences 
 
 | Model / weights | Nodes | Options | Rank checks passed | Plain/default greedy match | Solo/batched greedy text |
 |---|---|---|---|---|---|
+| Muse Glimmer 1.5 30B NVFP4 | 1 | native activations, DFlash2 fixed 7, 512K BF16 KV, 8 slots | — | 5/5 classes | identical |
+| Muse Glimmer 1.5 30B NVFP4 | 2 | native activations, DFlash2 fixed 7, 512K BF16 KV, 8 slots | — | 5/5 classes | identical |
+| Muse Glimmer 1.5 30B NVFP4 | 4 | native activations, DFlash2 adaptive 1–7, 512K BF16 KV, 8 slots | — | 5/5 classes | identical |
 | MiniMax-M3.1-Flash NVFP4/MXFP8 | 4 | native activations, DSpark adaptive 1/3/5/7, 2M NVFP4 KV, 8 slots | 9/9 | 5/5 classes | identical |
 | GLM-5.3-Flash NVFP4/FP8 | 2 | 160K FP8 KV, 4 slots | 9/9 | 5/5 classes | identical |
 | GLM-5.3-Flash NVFP4/FP8 | 2 | 256K FP8 KV, 2 slots | 3/3 | 5/5 classes | identical |
@@ -1012,6 +1048,7 @@ One row per model/quantization and deployment configuration. **Context length (l
 
 | Checkpoint family | Declared context limit | Extension used in this matrix |
 |---|---|---|
+| Muse Glimmer 1.5 30B | 1,048,576 tokens | None. The examples share 524,288 positions. |
 | GLM-5.3 and GLM-5.3-Flash | 1,048,576 tokens | None |
 | Ergo EXL3 3.08 bpw v1 and v2 | 1,048,576 tokens | None |
 | DeepSeek-V4 and DeepSeek-V4.1 Flash | 1,048,576 tokens | Checkpoint's YaRN settings |
@@ -1048,10 +1085,18 @@ The original matrix refresh fixed the three bottlenecks below. The completion ca
 | Full GLM-5.3 int4/int8, four nodes, 256K FP4 KV | Replaces the unmeasured FP8 case; planned allocation is 4.32 GiB lower. Eight slots, 1.5 GiB prefix-cache budget and 4 GiB reserve are unchanged. All serving, decode-mode and context measurements completed with zero serving-process swap |
 | Full GLM-5.3 int4/int8, four nodes, 512K | Memory plan rejected: 125.53 GiB with FP8 KV or 116.89 GiB with FP4 KV, plus 4 GiB headroom, against 116.7 GiB available. The measured rows retain smaller pools. |
 
+On Muse Glimmer, a 512K request reserves nearly the entire KV pool.
+The scheduler bypassed the prefix cache for all three repetitions on
+each deployment. The 512K prefill cell uses the first request, as at
+the other lengths. Decode rates exclude prefill throughout.
+
 <!-- BEGIN context -->
 
 | Model / weights | Nodes | Options | Context length (limit) | Cold prefill (s), 32K | Decode ms/pass (0) | Engine tok/s (0) | Decode ms/pass (32K) | Engine tok/s (32K) | Decode ms/pass (64K) | Engine tok/s (64K) | Decode ms/pass (128K) | Engine tok/s (128K) | Decode ms/pass (256K) | Engine tok/s (256K) | Decode ms/pass (512K) | Engine tok/s (512K) |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Muse Glimmer 1.5 30B NVFP4 | 1 | native activations, DFlash2 fixed 7, 512K BF16 KV, 8 slots | 524,288 | 19.271 | 89.74 | 48.2 | 103.34 | 43.3 | 116.55 | 35.9 | 139.22 | 31.7 | 187.08 | 22.7 | 276.09 | 15.4 |
+| Muse Glimmer 1.5 30B NVFP4 | 2 | native activations, DFlash2 fixed 7, 512K BF16 KV, 8 slots | 524,288 | 13.759 | 52.68 | 103.0 | 59.80 | 76.4 | 66.90 | 63.6 | 80.97 | 50.0 | 108.38 | 38.6 | 161.58 | 25.1 |
+| Muse Glimmer 1.5 30B NVFP4 | 4 | native activations, DFlash2 adaptive 1–7, 512K BF16 KV, 8 slots | 524,288 | 10.156 | 30.25 | 172.1 | 35.31 | 133.7 | 39.64 | 108.8 | 48.88 | 74.7 | 66.76 | 63.7 | 99.05 | 42.9 |
 | MiniMax-M3.1-Flash NVFP4/MXFP8 | 4 | native activations, DSpark adaptive 1/3/5/7, 2M NVFP4 KV, 8 slots | 1,048,576 | 27.461 | 89.17 | 84.1 | 100.91 | 57.4 | 101.65 | 52.1 | 115.10 | 47.1 | 137.17 | 40.4 | 173.27 | 32.0 |
 | GLM-5.3-Flash NVFP4/FP8 | 2 | 160K FP8 KV, 4 slots | 163,840 | 29.145 | 60.45 | 41.8 | 62.69 | 39.1 | 62.85 | 37.6 | 63.22 | 38.8 | Limit | Limit | Limit | Limit |
 | GLM-5.3-Flash NVFP4/FP8 | 2 | 256K FP8 KV, 2 slots | 262,144 | 33.915 | 55.09 | 34.0 | 57.24 | 34.3 | 58.80 | 33.4 | 59.63 | 32.6 | 62.62 | 31.3 | Limit | Limit |
@@ -1114,6 +1159,9 @@ Engine prefill seconds at each context bucket, one uncached sample per cell:
 
 | Model / weights | Nodes | Options | 0 | 32K | 64K | 128K | 256K | 512K |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Muse Glimmer 1.5 30B NVFP4 | 1 | native activations, DFlash2 fixed 7, 512K BF16 KV, 8 slots | 0.130 | 19.271 | 41.411 | 99.515 | 287.246 | 941.396 |
+| Muse Glimmer 1.5 30B NVFP4 | 2 | native activations, DFlash2 fixed 7, 512K BF16 KV, 8 slots | 0.104 | 13.759 | 30.204 | 70.187 | 180.897 | 543.754 |
+| Muse Glimmer 1.5 30B NVFP4 | 4 | native activations, DFlash2 adaptive 1–7, 512K BF16 KV, 8 slots | 0.088 | 10.156 | 21.830 | 49.565 | 123.963 | 330.134 |
 | MiniMax-M3.1-Flash NVFP4/MXFP8 | 4 | native activations, DSpark adaptive 1/3/5/7, 2M NVFP4 KV, 8 slots | 0.405 | 27.461 | 56.879 | 124.481 | 283.052 | 813.238 |
 | GLM-5.3-Flash NVFP4/FP8 | 2 | 160K FP8 KV, 4 slots | 0.253 | 29.145 | 62.934 | 143.432 | Limit | Limit |
 | GLM-5.3-Flash NVFP4/FP8 | 2 | 256K FP8 KV, 2 slots | 0.389 | 33.915 | 72.716 | 162.731 | 395.664 | Limit |
@@ -1230,6 +1278,19 @@ The whole row set for one template, in one command (records under the ignored `b
 python3 scripts/serve_campaign.py run --config deploy/cluster_qwen3.8-27b_fp8_w1.example.json \
   --out benchmarks/results/$(date -u +%Y%m%d)-qwen27b-fp8-w1
 python3 scripts/serve_campaign.py rows benchmarks/results/<dir> --label "Qwen3.8-27B FP8" --nodes 1 --options "..."
+```
+
+To reproduce a Muse Glimmer row set, take the matching tag from the
+[short prefill table](#cold-prefill-at-512-tokens). This example uses
+four nodes. Substitute the one- or two-node template and its tag for
+the other deployments. Run one campaign at a time.
+
+```bash
+python3 scripts/serve_campaign.py run \
+  --config deploy/cluster_muse-glimmer-1.5-30b_nvfp4_w4.example.json \
+  --phases serving,prefill,context,transcripts,plain \
+  --probe-tag cluster_muse-glimmer-1.5-30b_nvfp4_w4-2026-12-19T19:43:05 \
+  --out benchmarks/results/glimmer-four
 ```
 
 To reproduce the December 19 NemoChonk serving and prefill rows, use

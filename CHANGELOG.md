@@ -11,6 +11,10 @@ project procedures and design guidance live in `docs/`.
 - Stream long activation rows through the two-bit draft screen, pair
   dense NVFP4 gate and up projections, and split large four-rank
   reductions into two stages.
+- The [Glimmer campaigns](docs/model_cards/Muse-Glimmer-1.5-30B-NVFP4.md#measured-performance)
+  measured 94.5 code decode tokens/s with one client and 421.9 with eight
+  on two nodes. Four nodes reached 147.9 and 552.7 respectively.
+  Cold 32K prefill took 14.333 seconds on two nodes and 10.491 on four.
 
 ## v0.4.9 — 2026-12-19
 

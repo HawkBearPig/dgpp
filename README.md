@@ -76,6 +76,9 @@ prompt classes, and C is the number of concurrent client requests.
 | Qwen3.8-27B FP8 | 4 | 58-137 | 219-406 | 1.25 / 4.39 / 17.6 |
 | DeepSeek-V4.1-Flash-1017 MXFP4/FP8 | 4 | 54-89 | 84-139 | 1.01 / 2.64 / 10.0 |
 | DeepSeek-V4.1-Flash-1017 EXL3 3.5 bpw | 4 | 70-134 | 165-248 | 1.19 / 3.45 / 13.3 |
+| [Muse Glimmer 1.5 30B NVFP4](docs/model_cards/Muse-Glimmer-1.5-30B-NVFP4.md#measured-performance) | 1 | 21.4-62.0 | 131.4-296.8 | 0.948 / 4.993 / 19.933 |
+| [Muse Glimmer 1.5 30B NVFP4](docs/model_cards/Muse-Glimmer-1.5-30B-NVFP4.md#measured-performance) | 2 | 40.5-109.7 | 203.4-503.9 | 0.712 / 3.427 / 14.333 |
+| [Muse Glimmer 1.5 30B NVFP4](docs/model_cards/Muse-Glimmer-1.5-30B-NVFP4.md#measured-performance) | 4 | 71.9-185.9 | 316.3-648.3 | 0.583 / 2.642 / 10.491 |
 | [NemoChonk Flash Preview MXFP4/BF16](docs/model_cards/NemoChonk-Flash-422B-A24B-Preview.md#four-node-performance) | 4 | 40.8-73.3 | 182.7-259.3 | 0.952 / 3.531 / 13.677 |
 | MiniMax-M3.1-Flash NVFP4/MXFP8 | 4 | 28.8-48.2 | 85.7-99.7 | 2.176 / 7.816 / 33.341 |
 | Inkling 2 Mini NVFP4/MXFP8 | 1 | 56-89 | 188-259 | 0.71 / 2.36 / 10.5 |
@@ -83,10 +86,11 @@ prompt classes, and C is the number of concurrent client requests.
 | Inkling 2 Mini NVFP4/MXFP8 | 4 | 138-255 | 458-620 | 0.57 / 2.03 / 8.51 |
 | Ergo EXL3 3.08 bpw | 4 | 32-53 | 60-88 | 3.06 / 11.3 / 45.6 |
 
-The NemoChonk decode sweep uses text completion for all five classes.
-All 225 responses contained visible output and zero reasoning tokens.
-The [model card](docs/model_cards/NemoChonk-Flash-422B-A24B-Preview.md#decode)
-reports each class separately.
+The [Muse Glimmer](docs/model_cards/Muse-Glimmer-1.5-30B-NVFP4.md#measured-performance)
+and [NemoChonk](docs/model_cards/NemoChonk-Flash-422B-A24B-Preview.md#decode)
+decode sweeps use text completion for all five classes. Each deployment
+returned 225 visible responses with zero reasoning tokens. Both model
+cards report each class separately.
 
 Rows with every cell filled were measured on the shipped templates at the
 current scheduler defaults. Rows with an empty C8 cell were measured
