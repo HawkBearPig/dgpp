@@ -38,7 +38,9 @@
 // Confidence is replicated across ranks and lambda is a scalar the caller keeps
 // identical on every rank, so all ranks derive the same k.
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstdint>
 #include <optional>
 #include <span>
 #include <vector>
@@ -51,6 +53,27 @@ namespace dgpp {
 inline float verify_reservation_lambda(float base_ms, float row_ms) {
   const float t = base_ms + row_ms;
   return t > 0.f ? 1.f / t : 0.f;
+}
+
+// A drawn token's own log probability cannot decide whether to test
+// that token. Conditioning the ratio test on a favorable draw changes
+// its proposal distribution. Use only completed passes of this request.
+// Position i counts whole prefixes surviving through i, among passes
+// that tested i. Smooth each fraction with one success and one failure.
+// Different sample sizes can give increasing fractions, so clamp them
+// before converting to the conditional logits used by both schedulers.
+template <size_t N>
+inline std::array<float, N> sampled_history_logits(const std::array<uint64_t, N>& attempts,
+                                                   const std::array<uint64_t, N>& accepts) {
+  std::array<float, N> logits{};
+  double previous = 1.;
+  for (size_t i = 0; i < N; ++i) {
+    const double survival = std::min(previous, (accepts[i] + 1.) / (attempts[i] + 2.));
+    const double conditional = std::clamp(survival / previous, 1e-7, 1. - 1e-7);
+    logits[i] = static_cast<float>(std::log(conditional / (1. - conditional)));
+    previous = survival;
+  }
+  return logits;
 }
 
 // conf_logit: [block] the block's per-position confidence logits (replicated

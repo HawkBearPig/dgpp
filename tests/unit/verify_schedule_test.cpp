@@ -8,6 +8,7 @@
 // prefix. Larger lambda (time more valuable) => shallower; a larger fixed base
 // lowers the reservation lambda => deeper (amortization).
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -24,6 +25,23 @@ void require(bool c, const char* w) {
 }
 float logit(double p) { return static_cast<float>(std::log(p / (1.0 - p))); }
 }  // namespace
+
+DGPP_TEST(verify_schedule_drawn_uses_only_previously_tested_prefixes) {
+  // Laplace smoothing gives prefix survival .8, .5, .2. The scheduler
+  // consumes conditional probabilities, so the last two must divide
+  // out the prefix already tested.
+  const auto a = dgpp::sampled_history_logits<3>({98, 78, 48}, {79, 39, 9});
+  require(std::abs(a[0] - logit(.8)) < 1e-6 && std::abs(a[1] - logit(.5 / .8)) < 1e-6 &&
+          std::abs(a[2] - logit(.2 / .5)) < 1e-6, "conditional acceptance from completed passes");
+  require(dgpp::scheduled_verify_depth(a.data(), 3, 1.f, .3f) == 2, "drawn depth uses prefix survival");
+  // A third proposal checked only on easy passes may have a higher
+  // observed fraction. It cannot increase the chance of a full prefix.
+  const auto b = dgpp::sampled_history_logits<3>({98, 78, 8}, {79, 7, 7});
+  require(std::isfinite(b[2]) && dgpp::scheduled_verify_depth(b.data(), 3, 1.f, .11f) == 1,
+          "selected deep rows cannot lift weak prefixes");
+  const auto fresh = dgpp::sampled_history_logits<3>({}, {});
+  for (float v : fresh) require(std::isfinite(v), "unobserved probabilities are finite");
+}
 
 DGPP_TEST(verify_schedule_three_drafts_pack_uneven_requests_and_restore_the_full_block) {
   for (int k : {2, 3, 4, 6, 8}) {

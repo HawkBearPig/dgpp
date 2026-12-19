@@ -1046,8 +1046,9 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
   // head scored the block's argmax, so the scale stands in for the draw's
   // own acceptance (Ergo's DSpark at a draft temperature of 0.5: 0.68 of
   // first draws accepted where the head says 0.70, 2026-12-09). The ratio
-  // test is per row like the P(draft) one, so the rows left unverified
-  // change the pace and never the distribution. Before the first capture.
+  // test needs the decision to be independent of the draw. A chain
+  // without a confidence head uses past acceptances instead of the
+  // current sample's probability. Configure before the first capture.
   void set_sampled_schedule_drawn(bool on) {
     drain();
     for (const std::array<cudaGraphExec_t, 2>& e : scalar_execs_)
@@ -1247,8 +1248,9 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
                                      sched_base_ms_)
                        : std::string(),
           sampled_slots_scheduled()
-              ? std::format("greedy slots, and sampled slots at {:.2f} of the head's acceptance{}", sched_sampled_scale_,
-                            proposal_drafts_enabled() ? ", their drafts drawn" : "")
+              ? std::format("greedy slots, and sampled slots at {:.2f} of {}", sched_sampled_scale_,
+                            draft_full_path_ && proposal_drafts_enabled() ? "prior prefix acceptance"
+                                                                          : "the head's acceptance")
               : std::string("greedy slots only"),
           draft_full_path_ ? "the draft head's own probabilities"
                            : "the model's confidence head");
@@ -2705,7 +2707,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
   }
   void arm_draft_sampling(DevicePicker::Inputs& in, int req,
                           int draft_index) const {
-    if (!sampling_ || d_proposals_ == nullptr || !proposal_drafts_enabled())
+    if (!sampling_ || d_proposals_ == nullptr || (!proposal_drafts_enabled() && !draft_full_path_))
       return;
     in.specs = (draft_full_path_ ? d_draft_specs_ : d_specs_) + req;
     in.counts = nullptr;
@@ -2718,7 +2720,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
   }
   void arm_draft_sampling_batch(DevicePicker::Inputs& in, int draft_index) const {
     if (compact_batches()) in.request_map = batch_request_map();
-    if (!sampling_ || d_proposals_ == nullptr || !proposal_drafts_enabled())
+    if (!sampling_ || d_proposals_ == nullptr || (!proposal_drafts_enabled() && !draft_full_path_))
       return;
     in.specs = draft_full_path_ ? d_draft_specs_ : d_specs_;
     in.counts = nullptr;
@@ -3178,7 +3180,18 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
   // or sampled: no confidence stands for its drafts). Waits for the last
   // replay's publication (the pinned sequence).
   const float* wait_confidence(int req) {
-    if (conf_stale_[static_cast<size_t>(req)] || (sampled_slot(req) && !sampled_slots_scheduled())) return nullptr;
+    if (conf_stale_[static_cast<size_t>(req)]) return nullptr;
+    if (sampled_slot(req)) {
+      if (!sampled_slots_scheduled()) return nullptr;
+      if (draft_full_path_ && proposal_drafts_enabled()) {
+        // The counters are updated after a verdict, before the next
+        // proposal is examined. Keep one buffer per physical slot so
+        // packed decisions can read them all without waiting on the GPU.
+        if (!slot_mtp_attempts_[req][0]) return nullptr;
+        sampled_history_[req] = sampled_history_logits(slot_mtp_attempts_[req], slot_mtp_accepts_[req]);
+        return sampled_history_[req].data();
+      }
+    }
     if (!cpu_wait::wait_until_at_least(h_conf_seq_ + req, conf_seq_[static_cast<size_t>(req)],
                                        std::chrono::milliseconds(pick_timeout_ms_)))
       throw std::runtime_error(
@@ -4565,7 +4578,11 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
       // scheduled verify depth reads the draft head's probabilities (the
       // full path decides the same argmax under the raw normalizer).
       SampleSpec draft = spec;
-      if (draft_full_path_) draft.logprobs = std::max(0, spec.logprobs);
+      // An explicitly greedy drafter still needs a fresh logprob at
+      // every position. Its picks remain raw argmaxes even when the
+      // target request samples with temperature or penalties.
+      if (draft_full_path_ && !proposal_drafts_enabled()) draft = SampleSpec{};
+      if (draft_full_path_) draft.logprobs = std::max(0, draft.logprobs);
       DGPP_CUDA_OK(cudaMemcpyAsync(d_draft_specs_ + req, &draft,
                                    sizeof(SampleSpec), cudaMemcpyHostToDevice,
                                    model_->stream()));
@@ -4687,6 +4704,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
   // Per-position draft acceptance: engine-wide and per slot.
   std::array<uint64_t, 8> mtp_attempts_{}, mtp_accepts_{};
   std::vector<std::array<uint64_t, 8>> slot_mtp_attempts_, slot_mtp_accepts_;
+  std::array<std::array<float, 8>, kPickMaxRequests> sampled_history_{};
   // Context-lookup drafting (engine.lookup_draft): per-slot token history
   // (the prefill prompt + every decided token, whose last entry is the new
   // pending). Sized on set_lookup_drafts; empty unless on.
