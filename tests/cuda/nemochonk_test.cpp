@@ -112,6 +112,8 @@ void test_route_tiles() {
     const int cap = moe_tile_list_capacity(experts, count, width);
     Buffer<MoeTile> tiles(cap), ref_tiles(cap);
     Buffer<int32_t> used(1), ref_used(1);
+    Buffer<RouteCounts> totals(1);
+    uint64_t expected = 0;
     for (int t = 0; t < n; ++t) {
       pos[t] = t % 4 == 1 ? -1 : t;
       // Two shared choices and eight distinct rotating experts, including
@@ -127,6 +129,14 @@ void test_route_tiles() {
       sync();
       check(used[0] == ref_used[0] && !std::memcmp(tiles, ref_tiles, used[0] * sizeof(MoeTile)), "expert tiles");
       check(!std::memcmp(segs, ref_segs, (experts + 1) * sizeof(MoeSegment)), "expert segments");
+      if (n <= width) {
+        Buffer<float> outputs(count * latent), weights(count);
+        Buffer<B> sum(n * latent);
+        combine(outputs, weights, order, pos, sum, n, nullptr, totals, used);
+        sync();
+        expected += ref_used[0];
+        check(totals[0].calls == uint64_t(pass + 1) && totals[0].experts == expected, "distinct expert counts");
+      }
       check(!std::memcmp(order, ref_order, count * sizeof(int32_t)), "expert inverse map");
       check(!std::memcmp(rows, ref_rows, (count + n) * sizeof(int32_t)), "expert row map");
     }

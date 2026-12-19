@@ -59,8 +59,11 @@ void route(const float* logits, const float* bias, int32_t* ids, float* weights,
 // gate logits directly and quantize the latent input alongside routing.
 void route_columns(const B* wire, const float* bias, int32_t* ids, float* weights, uint8_t* codes,
                    uint8_t* scales, int rows, cudaStream_t);
+struct RouteCounts {
+  uint64_t calls, experts;
+};
 void combine(const float* x, const float* weights, const int32_t* order, const int64_t* pos, B* out,
-             int rows, cudaStream_t);
+             int rows, cudaStream_t, RouteCounts* counts = nullptr, const int32_t* tiles = nullptr);
 void gdp(const Batch&, const Gdp&, B* out, cudaStream_t);
 void append(const Batch&, SparseCache, Index, bool select, cudaStream_t);
 void causal_list(const Batch&, int32_t* selected, int32_t* counts, cudaStream_t);

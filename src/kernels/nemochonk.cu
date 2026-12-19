@@ -212,10 +212,18 @@ __global__ void route_kernel(const float* logits, const float* bias, int32_t* id
   }
 }
 
+template <bool Count>
 __global__ void combine_kernel(const float* x, const float* weights, const int32_t* order,
-                               const int64_t* pos, B* out) {
+                               const int64_t* pos, B* out, RouteCounts* counts, const int32_t* tiles) {
   dgpp_pdl_wait();
   const int col = blockIdx.x * 256 + threadIdx.x, t = blockIdx.y;
+  if constexpr (Count) {
+    // One writer. Each MoE joins its consumer before the next layer.
+    if (!col && !t) {
+      ++counts->calls;
+      counts->experts += *tiles;
+    }
+  }
   float sum = 0;
   if (pos[t] >= 0) {
 #pragma unroll
@@ -439,8 +447,10 @@ void route_columns(const B* wire, const float* bias, int32_t* ids, float* weight
                                                       codes, scales);
 }
 void combine(const float* x, const float* weights, const int32_t* order, const int64_t* pos,
-             B* out, int rows, cudaStream_t s) {
-  combine_kernel<<<dim3(latent / 256, rows), 256, 0, s>>>(x, weights, order, pos, out);
+             B* out, int rows, cudaStream_t s, RouteCounts* counts, const int32_t* tiles) {
+  const dim3 grid(latent / 256, rows);
+  if (counts && tiles) combine_kernel<true><<<grid, 256, 0, s>>>(x, weights, order, pos, out, counts, tiles);
+  else combine_kernel<false><<<grid, 256, 0, s>>>(x, weights, order, pos, out, nullptr, nullptr);
 }
 
 namespace {

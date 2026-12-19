@@ -2,9 +2,11 @@
 
 #include <array>
 #include <chrono>
+#include <cstdlib>
 #include <utility>
 
 #include "common/cuda_check.hpp"
+#include "common/log.hpp"
 #include "common/resident_image_dir.hpp"
 #include "kernels/add_rmsnorm.hpp"
 #include "kernels/bf12_companions.hpp"
@@ -194,6 +196,17 @@ struct Model::Impl {
   DraftHead draft_head;
   WeightPrefetcher reads;
 
+  // Profiling only. The routed product has one tile per distinct expert
+  // through 32 rows. Draft walks have zero spans, target walks have one
+  // per verification slot. The device accumulates across graph replays.
+  static constexpr int shapes = 33;
+  using Counts = std::array<RouteCounts, shapes * shapes>;
+  Storage counters;
+  RouteCounts* counts(const Batch& batch, bool capture) const {
+    if (!capture || !counters || batch.count >= shapes || batch.rows >= shapes) return nullptr;
+    return reinterpret_cast<RouteCounts*>(counters.get()) + batch.count * shapes + batch.rows;
+  }
+
   // Stage the beginning of a known projection while the graph waits
   // for a collective or computes the mixer. A companion can have its
   // own allocation. A quarter projection can be a slice of the original.
@@ -225,6 +238,15 @@ struct Model::Impl {
     DGPP_CUDA_OK(cudaStreamWaitEvent(s, experts_ready));
   }
   ~Impl() {
+    if (counters) {
+      Counts host;
+      if (cudaMemcpy(host.data(), counters.get(), sizeof(host), cudaMemcpyDeviceToHost) == cudaSuccess) {
+        for (int i = 0; i < shapes * shapes; ++i)
+          if (host[i].calls)
+            DGPP_LOG_INFO("NemoChonk routes slots={} rows={} calls={} experts={}", i / shapes, i % shapes,
+                          host[i].calls, host[i].experts);
+      }
+    }
     cudaStreamDestroy(experts_stream);
     cudaEventDestroy(experts_ready);
     cudaEventDestroy(mixer_ready);
@@ -297,6 +319,10 @@ Model::Model(const std::string& checkpoint, int rank, BoundaryReducer* reducer, 
   init_session(sp);
   reducer->bind_stream(stream_);
   impl_ = std::make_unique<Impl>(rows, tokens, slots, decode);
+  if (const char* trace = std::getenv("DGPP_NEMO_ROUTE_COUNTS"); !rank && trace && *trace == '1') {
+    impl_->counters = allocate_bytes(sizeof(Impl::Counts));
+    DGPP_CUDA_OK(cudaMemset(impl_->counters.get(), 0, sizeof(Impl::Counts)));
+  }
   pool_.allocate(slots, tokens, mtp);
   double pack_seconds = 0;
   load(checkpoint, rank, resident_image_dir(), [&](int layer, const Layout& l, const void* data) {
@@ -408,7 +434,7 @@ void Model::read_state_snapshot(int req, const uint8_t* src) {
 
 namespace {
 void routed(const Weights& layer, const Work& w, const Batch& b, B* out, cudaStream_t s,
-            const B* columns = nullptr) {
+            const B* columns = nullptr, RouteCounts* counts = nullptr) {
   const auto* views = reinterpret_cast<const MoeExpertView*>(layer.views.get());
   const int n = b.rows * routes;
   // Keep the per-token input separate from the per-route output.
@@ -428,7 +454,7 @@ void routed(const Weights& layer, const Work& w, const Batch& b, B* out, cudaStr
                               w.codes, w.scales, s);
   launch_moe_grouped_a8w4_f32(w.codes, inner, w.scales, inner / 32, nullptr, w.segments, experts, b.rows,
                               views, 1, w.fc2, latent, latent, inner, s, w.tiles, w.tile_count, cap, true);
-  combine(w.fc2, w.weights, w.order, b.pos, out, b.rows, s);
+  combine(w.fc2, w.weights, w.order, b.pos, out, b.rows, s, counts, w.tile_count);
 }
 
 template <class Matmul>
@@ -510,10 +536,10 @@ void sparse(const Weights& r, const Work& w, Batch b, const SparseCache& p, IGem
 
 template <class Matmul>
 void experts_partial(const Weights& r, const Work& w, const Batch& batch, const B* x, B* partial,
-                     const Matmul& matmul, cudaStream_t s) {
+                     const Matmul& matmul, cudaStream_t s, RouteCounts* counts = nullptr) {
   matmul(x, r["gate.weight"], w.logits, experts);
   matmul(x, r["routed_expert_down_proj.weight"], w.down, latent);
-  routed(r, w, batch, partial, s);
+  routed(r, w, batch, partial, s, nullptr, counts);
 }
 
 // For a short graph the replicated MoE projections cost more to read
@@ -561,12 +587,12 @@ B* ffn(const Weights& r, auto& model, const Batch& batch, const B* routed_input,
     if (!prepared) columns.project(r, w, routed_input, matmul);
     model.fork(s);
     columns.gather(w, true);
-    routed(r, w, batch, partial, s, w.a);
+    routed(r, w, batch, partial, s, w.a, model.counts(batch, columns.graph));
   } else if (prepared) {
     if (prepared != partial)
       copy_rows_bf16(partial, prepared, batch.rows, latent, s);
   } else if (routed_input) {
-    experts_partial(r, w, batch, routed_input, partial, matmul, s);
+    experts_partial(r, w, batch, routed_input, partial, matmul, s, model.counts(batch, columns.graph));
   }
   // Run the shared expert beside the gather and routed branch. The
   // gather owns w.a, so borrow the completed mixer's key buffer. Only
@@ -715,7 +741,7 @@ Model::Outputs Model::run_rows(const RowRun& run) {
         };
         const auto& next = impl_->weights[i + 1];
         if (columns.bus) columns.project(next, w, w.shortcut, project);
-        else experts_partial(next, w, batch, w.shortcut, prepared, project, other);
+        else experts_partial(next, w, batch, w.shortcut, prepared, project, other, impl_->counts(batch, true));
         impl_->join(s);
       } else if (n >= 128 && pattern[i + 1] == 'E') {
         // In prefill the host starts a bulk transfer at the event while
