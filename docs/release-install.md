@@ -46,6 +46,13 @@ is Ubuntu 24.04; older distributions may not provide compatible glibc/libstdc++.
    test -f "$CONFIG" || cp "${CONFIG%.json}.example.json" "$CONFIG"
    ```
 
+   For Muse Glimmer 1.5 NVFP4 on two Sparks, set
+   `CONFIG=deploy/cluster_muse-glimmer-1.5-30b_nvfp4_w2.json`
+   before copying. Use `w1` or `w4` for one or four Sparks.
+   The downloader prepares both the target and its assistant. See
+   `docs/model_cards/Muse-Glimmer-1.5-30B-NVFP4.md` in the package for
+   the chat, tool and media settings.
+
    For NemoChonk Flash Preview on four Sparks, set
    `CONFIG=deploy/cluster_nemochonk-flash-422b-a24b-preview_mxfp4-bf16_w4.json`
    before copying. See `docs/model_cards/NemoChonk-Flash-422B-A24B-Preview.md`
@@ -133,6 +140,10 @@ Run the downloader on rank 0.
 ```bash
 .venv/bin/python scripts/download_model.py --config "$CONFIG"
 ```
+
+When `engine.dflash_model` names a Hub repository, the command also
+prepares the draft checkpoint from its own main revision. A local
+draft directory must already be available on each node.
 
 If rank 0 already has the checkpoint, use `--sync-only` instead. Use
 `--verify-only` to check active snapshots on all nodes without downloads or

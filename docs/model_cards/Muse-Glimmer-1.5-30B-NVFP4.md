@@ -5,10 +5,14 @@ and its [NVFP4 assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30
 on every rank. Select the [one-node](../../deploy/cluster_muse-glimmer-1.5-30b_nvfp4_w1.example.json),
 [two-node](../../deploy/cluster_muse-glimmer-1.5-30b_nvfp4_w2.example.json)
 or [four-node](../../deploy/cluster_muse-glimmer-1.5-30b_nvfp4_w4.example.json)
-template. The first launch writes a local image of the text layers.
+template. From rank 0, prepare the [downloader](https://github.com/HawkBearPig/dgpp/blob/master/docs/release-install.md#4-prepare-the-checkpoint)
+and run it with that template. It prepares both checkpoints. Use
+`--verify-only` if both are already present on every node. The first
+launch writes a local image of the text layers.
 
 ```sh
 cfg=deploy/cluster_muse-glimmer-1.5-30b_nvfp4_w4.example.json
+.venv/bin/python scripts/download_model.py --config "$cfg"
 scripts/dgpp-cluster doctor --config "$cfg"
 scripts/dgpp-cluster up --config "$cfg"
 ```

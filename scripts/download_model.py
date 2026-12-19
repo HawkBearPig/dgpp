@@ -14,7 +14,7 @@ import subprocess
 import sys
 
 from cache_sync import activate, peer_cache, sync_snapshot
-from cluster_doctor import cache_root, cached_snapshot, checkpoint_size, require_head, shard_bytes
+from cluster_doctor import cache_root, cached_snapshot, checkpoint_size, require_head, snapshot_size
 from site_env import HF_CACHE_MODES, cache_environment, config_argument, hf_cache_mode, resolve_config, settings
 
 
@@ -78,10 +78,13 @@ def main(argv=None):
     if cfg:
         require_head(cfg["nodes"][0])
     model = cfg["model"] if cfg else args.model
-    # The Qwen n-gram table from another repository (engine.ngram_table_model,
-    # the AutoRound hybrid): prepared after the model, verified
-    # by shard headers alone (it is not a checkpoint of its own).
-    table_model = (cfg.get("engine", {}) or {}).get("ngram_table_model") if cfg else args.ngram_table_model
+    engine = (cfg or {}).get("engine") or {}
+    table_model = engine.get("ngram_table_model") if cfg else args.ngram_table_model
+    draft_model = engine.get("dflash_model")
+    # The server also accepts a local directory. Only Hub IDs are distributed.
+    if draft_model and (Path(draft_model).is_dir() or len(draft_model.split("/")) != 2 or
+                        any(part in ("", ".", "..", "~") for part in draft_model.split("/"))):
+        draft_model = None
     env = {**os.environ, **(cfg["node_env"][0] if cfg else cache_environment(values))}
     root = args.cache_dir.expanduser() if args.cache_dir else cache_root(env)
     peers = list(enumerate(cfg["nodes"]))[1:] if cfg and not args.local_only else []
@@ -92,7 +95,7 @@ def main(argv=None):
                 parser.error(f"{tool} is required for peer cache preparation")
         if cache_mode == "shared":
             print("Shared Hub cache selected. Verifying peers in place without rsync.", flush=True)
-    # Only rank 0 contacts the Hub, including for an optional n-gram table.
+    # Only rank 0 contacts the Hub, including for any companion repositories.
     offline = args.sync_only or args.verify_only
     token = read_token(args.token_file) if args.token_file and not offline else None
     snapshot = (cached_snapshot(model, root) if offline
@@ -110,21 +113,24 @@ def main(argv=None):
             print(f"Verified rank {rank} ({host}): revision {snapshot.name}", flush=True)
         else:
             sync_snapshot(snapshot, target, cfg["node_env"][rank])
-    if table_model:
-        table = (cached_snapshot(table_model, root) if offline
-                 else download(table_model, "main", root, token=token))
-        tsize = shard_bytes(table)
-        if cached_snapshot(table_model, root).resolve() != table.resolve():
-            raise ValueError("another revision of the table repository is active; activate it before syncing")
-        print(f"Verified on rank 0: n-gram table {table_model}, revision {table.name}, {tsize / 2**30:.1f} GiB of shards", flush=True)
+    # A separate draft has a config and weights, but shares the target's
+    # tokenizer. An external Qwen n-gram table needs only its shards.
+    for repo, label, kind in ((draft_model, "draft", {"draft": True}),
+                              (table_model, "n-gram table", {"shards_only": True})):
+        if not repo:
+            continue
+        companion = cached_snapshot(repo, root) if offline else download(repo, "main", root, token=token)
+        size = snapshot_size(companion, **kind)
+        if cached_snapshot(repo, root).resolve() != companion.resolve():
+            raise ValueError(f"another revision of the {label} repository is active; activate it before syncing")
+        print(f"Verified on rank 0: {label} {repo}, revision {companion.name}, {size / 2**30:.1f} GiB of shards", flush=True)
         for rank, host in peers:
             target = f"{cfg['ssh_user']}@{host}"
             if verify_peers:
-                peer_cache(target, table_model, cfg["node_env"][rank], verify=True, revision=table.name,
-                           shards_only=True)
-                print(f"Verified rank {rank} ({host}): table revision {table.name}", flush=True)
+                peer_cache(target, repo, cfg["node_env"][rank], verify=True, revision=companion.name, **kind)
+                print(f"Verified rank {rank} ({host}): {label} revision {companion.name}", flush=True)
             else:
-                sync_snapshot(table, target, cfg["node_env"][rank], shards_only=True)
+                sync_snapshot(companion, target, cfg["node_env"][rank], **kind)
     print("Snapshot validation checks metadata and shard lengths.")
     if peers and not verify_peers:
         print("Transfers use rsync content checksums.")

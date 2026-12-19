@@ -293,6 +293,42 @@ class SetupToolsTest(unittest.TestCase):
         self.assertFalse(copied.samefile(self.snapshot / "model.safetensors"))
         self.assertFalse(list(self.root.rglob("*.ngram")))
 
+    @unittest.skipUnless(shutil.which("rsync"), "rsync integration requires rsync")
+    def test_draft_snapshot_shares_target_tokenizer_and_checks_its_own_config(self):
+        env = self.local_transport()
+        self.env_file.write_text('DGPP_NODES="127.0.0.1 fake-peer"\nDGPP_SSH_USER="tester"\nHF_HUB_CACHE="~/hub"\n')
+        self.config.write_text(json.dumps({"model": "org/model", "world_size": 2,
+                                           "engine": {"dflash_model": "org/assistant"}}))
+        draft = self.cache / "models--org--assistant/snapshots/draft-revision"
+        draft.mkdir(parents=True)
+        (draft / "config.json").write_text("{}")
+        shutil.copyfile(self.snapshot / "model.safetensors", draft / "model.safetensors")
+        with patch.dict(os.environ, env, clear=True), \
+                patch.object(download_model, "download", side_effect=[self.snapshot, draft]) as hub:
+            args = ["--config", str(self.config)]
+            download_model.main([*args, "--revision", "revision"])
+            self.assertEqual(hub.call_args_list[1].args, ("org/assistant", "main", self.cache))
+            download_model.main([*args, "--verify-only"])
+            peer = cluster_doctor.cached_snapshot("org/assistant", self.root / "peer/hub")
+            self.assertEqual(peer.name, draft.name)
+            self.assertFalse((peer / "tokenizer.json").exists())
+            (peer / "config.json").unlink()
+            with self.assertRaisesRegex(RuntimeError, "config.json"):
+                download_model.main([*args, "--verify-only"])
+            download_model.main([*args, "--sync-only"])
+            self.assertEqual((peer / "config.json").read_text(), "{}")
+            (draft / "config.json").write_text("[]")
+            with self.assertRaisesRegex(ValueError, "draft config.json"):
+                download_model.main([*args, "--local-only", "--verify-only"])
+            self.assertEqual(hub.call_count, 2)
+
+    def test_explicit_draft_path_stays_local(self):
+        self.config.write_text(json.dumps({"model": "org/model", "world_size": 1,
+                                           "engine": {"dflash_model": str(self.root / "draft")}}))
+        with patch.object(download_model, "download", return_value=self.snapshot) as hub:
+            self.invoke()
+        hub.assert_called_once_with("org/model", "main", self.cache, token=None)
+
     def test_shared_hub_download_sync_and_verify_without_rsync(self):
         env = self.local_transport()
         env["HF_TOKEN"] = "exported-secret"
