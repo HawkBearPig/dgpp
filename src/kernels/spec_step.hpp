@@ -93,10 +93,19 @@ void spec_publish_seq(uint64_t* device_seq, uint64_t* pinned_out,
 // logits that describe the drafts its next replay will verify. If given,
 // pinned_margins receives the same step's greedy margins, or -1 for a
 // replay without them. Drafts start at picker slot 1 for this request.
+// With a mapped slot, destinations are the bases of the slot tables.
+// The source remains in graph order. A negative slot publishes nothing.
 void spec_publish_f32(const float* src, float* pinned_dst, int count,
                      uint64_t* device_seq, uint64_t* pinned_seq,
                      cudaStream_t stream, float* pinned_margins = nullptr,
-                     const PickVerdict* drafts = nullptr);
+                     const PickVerdict* drafts = nullptr, const int32_t* mapped_slot = nullptr,
+                     int slot_stride = 0);
+
+// Gather a packed verify directly from the mapped physical slots. Each
+// span owns up to feed_rows rows, including one for a padding group.
+void spec_packed_inputs(const int64_t* feeds, int feed_rows, const int64_t* session_pos, int64_t max_context,
+                        const int32_t* map, const int32_t* spans, int requests, int32_t* ids, int64_t* tokens,
+                        int64_t* pos, cudaStream_t stream);
 
 // The reduced-depth fixed batch's token feed (2026-09-14, the scheduled
 // verify depth): every slot keeps its persistent feed at `feed_rows` rows

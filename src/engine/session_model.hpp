@@ -2017,14 +2017,14 @@ template <class D>
 void SessionModel<D>::session_graph_capture_commit_batch_rows(const PickVerdict* verdicts) {
   // Snapshot offsets vary at every replay. Keep the spans intact through
   // the last commit, even for a request whose first row is all it keeps.
-  for (int q = 0; q < graph_batch_requests_; ++q)
-    spec_commit(verdicts + q, graph_rows_per_request_, derived().spec_segments(q, 0), d_session_pos_ + q,
-                stream_, nullptr, q, d_req_spans_);
+  GraphBatchMapping<SessionModel<D>>::commit(*this, verdicts, graph_batch_requests_, graph_rows_per_request_,
+                                              d_req_spans_);
   if (mtp_) {
     // The native draft gathers the accepted hidden rows by request and
     // position. Its chain picks use a fixed stride, with padding after
     // each slot's accepted prefix, independent of the packed verify.
-    spec_batch_rows(nullptr, graph_batch_requests_, graph_rows_per_request_, d_req_ids_, d_req_spans_, stream_);
+    spec_batch_rows(graph_batch_map_source_ ? d_batch_map_ : nullptr, graph_batch_requests_,
+                    graph_rows_per_request_, d_req_ids_, d_req_spans_, stream_);
   }
 }
 

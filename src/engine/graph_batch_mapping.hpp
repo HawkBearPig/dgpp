@@ -77,6 +77,14 @@ struct GraphBatchMapping {
   // read a prefix of its feed), and the tokens and positions follow them.
   static void inputs_rows(Core& core, int requests, int rows, int feed_rows) {
     auto* feeds = core.d_tokens_ + core.max_decode_rows();
+    if (core.graph_batch_map_source_) {
+      spec_upload_i32(core.graph_batch_map_source_, core.d_batch_map_, requests, core.stream_);
+      spec_upload_i32(core.h_req_spans_, core.d_req_spans_, 2 * requests, core.stream_);
+      core.step_tokens_ = core.d_tokens_;
+      spec_packed_inputs(feeds, feed_rows, core.d_session_pos_, core.max_context_, core.d_batch_map_,
+                         core.d_req_spans_, requests, core.d_req_ids_, core.step_tokens_, core.d_step_pos_, core.stream_);
+      return;
+    }
     spec_upload_i32(core.h_req_ids_, core.d_req_ids_, rows, core.stream_);
     spec_upload_i32(core.h_req_spans_, core.d_req_spans_, 2 * requests, core.stream_);
     spec_gather_feed_spans(feeds, rows, feed_rows, core.d_req_ids_, core.d_req_spans_, core.d_tokens_,
@@ -86,12 +94,13 @@ struct GraphBatchMapping {
                              core.d_step_pos_, core.stream_);
   }
 
-  static void commit(Core& core, const PickVerdict* verdicts, int requests, int rows) {
+  static void commit(Core& core, const PickVerdict* verdicts, int requests, int rows,
+                     const int32_t* spans = nullptr) {
     for (int q = 0; q < requests; ++q) {
-      const int row0 = q * rows;
+      const int row0 = spans ? 0 : q * rows;
       if (!core.graph_batch_map_source_) {
         spec_commit(verdicts + q, rows, core.derived().spec_segments(q, row0),
-                        core.d_session_pos_ + q, core.stream_);
+                        core.d_session_pos_ + q, core.stream_, nullptr, q, spans);
         continue;
       }
       if (core.max_requests_ < 2)
@@ -117,7 +126,7 @@ struct GraphBatchMapping {
         }
       }
 #endif
-      spec_commit(verdicts + q, rows, segments, core.d_session_pos_, core.stream_, core.d_batch_map_, q);
+      spec_commit(verdicts + q, rows, segments, core.d_session_pos_, core.stream_, core.d_batch_map_, q, spans);
     }
   }
 };

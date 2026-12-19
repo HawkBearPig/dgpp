@@ -961,8 +961,8 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
   // replay.
   // A scheduled step normally waits for the previous draft's confidence
   // near the end of its graph. Reuse one executable per shape when that
-  // overlap is worth less than the memory of a second copy. Scheduled steps
-  // exclude compact batches, whose maps depend on alternating copies.
+  // overlap is worth less than the memory of a second copy. A mapped
+  // replay reads its pinned map once at the start, before its verdict.
   void configure_schedule_per_request(bool on, bool reuse_graphs = false, bool adapt_scalar = false) {
     drain();
     for (const std::array<cudaGraphExec_t, 2>& e : scalar_execs_)
@@ -2207,11 +2207,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
       throw std::logic_error("graph engine: a depth-capped batch family selected past its rows");
     // The warm-up recorded this graph. A depth it did not foresee is recorded here.
     if (!prefill_reqs.empty()) ensure_mixed_batch_graph(family, di, rows);
-    if (compact_batches()) {
-      auto* map = fam.request_maps[static_cast<size_t>(fam.parity)];
-      for (int q = 0; q < fam.requests; ++q)
-        map[q] = q < static_cast<int>(reqs.size()) ? reqs[static_cast<size_t>(q)] : -1;
-    }
+    stage_batch_map(family, reqs);
     model_->session_graph_use_batch_contract(rows, fam.requests);
     model_->session_graph_stage_batch();
     if (!prefill_reqs.empty()) {
@@ -2225,7 +2221,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
           feeds.push_back(std::find(reqs.begin(), reqs.end(), req) != reqs.end() ? feed_of(req) : std::vector<int64_t>{});
           if (!feeds.back().empty()) feeds.back().resize(static_cast<size_t>(rows));
         }
-        set_batch_map_source(compact_batches() ? fam.request_maps[fam.parity] : nullptr);
+        set_batch_map_source(compact_batches() ? fam.request_maps[graph_copies_ == 1 ? 0 : fam.parity] : nullptr);
         // The eager head may inspect the compact request map (the packed
         // argmax head). Publish it before the shared walk, too.
         model_->session_graph_capture_batch_inputs(rows, fam.requests, rows != rows_per_request_ ? rows_per_request_ : 0);
@@ -2297,12 +2293,16 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
     const int total = k + fam.rows_totals[static_cast<size_t>(ti)];
     ensure_rows_batch_graph(family, ti);
     ++fam.rows_hist[static_cast<size_t>(ti)];
-    // The input depths already account for a slot's previous scalar
-    // width. Every live slot leaves this packed replay with a full block.
-    if (h_margins_ || adapt_chain())
-      for (int req : reqs) drafts_avail_[static_cast<size_t>(req)] = depth_;
+    // The input depths already account for the proposals left by the
+    // previous graph. The captured chain sets the new limit for all slots.
+    if (h_margins_ || adapt_chain()) {
+      const int width = packed_draft_width(k, total);
+      for (int req : reqs) drafts_avail_[static_cast<size_t>(req)] = width;
+    }
     std::vector<int> rows_of(static_cast<size_t>(k), 1), row0_of(static_cast<size_t>(k), 0);
-    for (size_t i = 0; i < reqs.size(); ++i) rows_of[static_cast<size_t>(reqs[i])] = 1 + depths[i];
+    stage_batch_map(family, reqs);
+    for (size_t i = 0; i < reqs.size(); ++i)
+      rows_of[compact_batches() ? i : static_cast<size_t>(reqs[i])] = 1 + depths[i];
     for (int q = 1; q < k; ++q)
       row0_of[static_cast<size_t>(q)] = row0_of[static_cast<size_t>(q) - 1] + rows_of[static_cast<size_t>(q) - 1];
     publish_draft_floor(reqs.data(), static_cast<int>(reqs.size()));
@@ -2336,9 +2336,10 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
     if (sampling_)
       for (int q = 0; q < k; ++q) {
         uint32_t* h = h_masks_ + static_cast<size_t>(row0_of[static_cast<size_t>(q)]) * mask_stride_;
-        const bool live = std::find(reqs.begin(), reqs.end(), q) != reqs.end();
-        if (live && grammar_[static_cast<size_t>(q)])
-          stage_mask_rows(q, rows_of[static_cast<size_t>(q)], h);
+        const int req = compact_batches() ? (q < static_cast<int>(reqs.size()) ? reqs[q] : -1) : q;
+        const bool live = compact_batches() ? req >= 0 : std::find(reqs.begin(), reqs.end(), q) != reqs.end();
+        if (live && grammar_[static_cast<size_t>(req)])
+          stage_mask_rows(req, rows_of[static_cast<size_t>(q)], h);
         else
           for (int t = 0; t < rows_of[static_cast<size_t>(q)]; ++t) h[static_cast<size_t>(t) * mask_stride_] = 0u;
       }
@@ -2349,9 +2350,9 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
     std::vector<std::vector<int32_t>> batches;
     batches.reserve(reqs.size());
     int committed = 0;
-    for (const int req : reqs) {
-      batches.push_back(collect_verdict(req, req, /*batched=*/true, rows_of[static_cast<size_t>(req)],
-                                        row0_of[static_cast<size_t>(req)]));
+    for (size_t i = 0; i < reqs.size(); ++i) {
+      const int req = reqs[i], q = compact_batches() ? static_cast<int>(i) : req;
+      batches.push_back(collect_verdict(req, q, /*batched=*/true, rows_of[q], row0_of[q]));
       committed += static_cast<int>(batches.back().size());
     }
     note_step_for_lambda(committed, total);
@@ -2474,6 +2475,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
     in.fed = model_->device_tokens();
     in.positions = model_->device_positions();
     if constexpr (requires { model_->device_request_spans(); }) in.spans = model_->device_request_spans();
+    if (compact_batches()) in.request_map = batch_request_map();
     if (sampling_) {
       // The sampling verdict, as verify_pick_inputs: the request tables are
       // by request, the masks by pass row.
@@ -2497,8 +2499,10 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
       const int k = fam.requests;
       const int total = k + fam.rows_totals[static_cast<size_t>(ti)];
       const int index = batch_index(family);
+      record_drafts_ = packed_draft_width(k, total);
       for (int parity = 0; parity < graph_copies_; ++parity)
         execs[static_cast<size_t>(parity)] = capture_variant(rows_variant(family, ti, parity), [&] {
+          set_batch_map_source(compact_batches() ? fam.request_maps[parity] : nullptr);
           model_->session_graph_capture_batch_rows(total, k, rows_per_request_);
           record_stage_gate(index, 0, total);
           picker_->record(model_->stream(), rows_pick_inputs(k, total));
@@ -2507,6 +2511,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
           model_->session_graph_capture_commit_batch_rows(picker_->device_verdict(0));
           record_batch_drafts(k, rows_per_request_);
         });
+      record_drafts_ = 0;
       DGPP_LOG_INFO("rank {}: serving row-batched graph IDs {} captured for {} slots and {} verify rows "
                     "shared by request",
                     rank_, graph_ids(rows_variant(family, ti, 0)), k, total - k);
@@ -2906,9 +2911,17 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
     if constexpr (requires { model_->session_graph_batch_map_source(map); })
       model_->session_graph_batch_map_source(map);
   }
+  void stage_batch_map(int family, const std::vector<int>& reqs) {
+    if (!compact_batches()) return;
+    auto& fam = families_[family];
+    auto* map = fam.request_maps[graph_copies_ == 1 ? 0 : fam.parity];
+    for (int q = 0; q < fam.requests; ++q)
+      map[q] = q < static_cast<int>(reqs.size()) ? reqs[q] : -1;
+  }
   bool compact_batches() const {
     if constexpr (requires { Model::kCompactBatches; }) {
-      return Model::kCompactBatches && compact_batches_ && slots_ > 1 && !schedule_ && !block_;
+      return Model::kCompactBatches && compact_batches_ && slots_ > 1 && !block_ &&
+             (!schedule_ || (sched_rows_ && ragged_chain()));
     }
     return false;
   }
@@ -3090,7 +3103,8 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
   // replay's tail (a kernel node; the decode graph is kernels-only).
   // `request`: the picker request index the replay decided slot `req` at
   // (0 for a scalar replay, the slot for a batch).
-  void record_confidence_publish(int req, int request, int margin_rows = 0) {
+  void record_confidence_publish(int req, int request, int margin_rows = 0,
+                                 const int32_t* mapped_slot = nullptr) {
     if (!schedule_ || live_only_schedule()) return;
     const float* src = nullptr;
     int count = margin_rows ? margin_rows : conf_rows_;
@@ -3111,10 +3125,13 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
                                      request, count, dst, model_->stream());
       src = dst;
     }
-    const size_t offset = static_cast<size_t>(req) * conf_rows_;
-    spec_publish_f32(src, h_conf_ + offset, count, d_conf_seq_ + req,
-                     h_conf_seq_ + req, model_->stream(), h_margins_ ? h_margins_ + offset : nullptr,
-                     margin_rows ? picker_->device_verdict(1) + request : nullptr);
+    // The picker produces rows in graph order. Publish to the physical
+    // slot so the next graph can change both order and batch size.
+    const int dst = mapped_slot ? 0 : req;
+    const size_t offset = static_cast<size_t>(dst) * conf_rows_;
+    spec_publish_f32(src, h_conf_ + offset, count, d_conf_seq_ + dst, h_conf_seq_ + dst, model_->stream(),
+                     h_margins_ ? h_margins_ + offset : nullptr,
+                     margin_rows ? picker_->device_verdict(1) + request : nullptr, mapped_slot, conf_rows_);
   }
   // The eager draft's confidence (a slot's open, or a host re-draft): no
   // replay of the slot is in flight, so the mirror is simply copied.
@@ -3202,6 +3219,11 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
     return verify_depth_option_drafts(depth_options_, first_sched_option(), di, depth_);
   }
   bool adapt_chain() const { return ragged_chain() && sched_rows_ && sched_adapt_; }
+  int packed_draft_width(int requests, int total) const {
+    if constexpr (ragged_chain())
+      if (adapt_chain()) return Model::next_chain_depth(depth_, (total - requests) / requests);
+    return depth_;
+  }
   int scalar_draft_width(int di) const {
     if constexpr (ragged_chain())
       if (adapt_chain()) return Model::next_chain_depth(depth_, depth_options_[static_cast<size_t>(di)]);
@@ -3405,7 +3427,8 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
     // Scheduling: every slot of the batch publishes its block confidence
     // (the next replay of any of them, scalar or batched, is scheduled).
     const int margin_rows = draft_b.report_margin ? (record_drafts_ > 0 ? record_drafts_ : depth_) : 0;
-    for (int q = 0; q < k; ++q) record_confidence_publish(q, /*request=*/q, margin_rows);
+    for (int q = 0; q < k; ++q)
+      record_confidence_publish(q, /*request=*/q, margin_rows, compact_batches() ? batch_request_map() + q : nullptr);
   }
 
   // The reduced-depth variant `di` of batch family `family`.
@@ -3464,12 +3487,14 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
     std::array<cudaGraphExec_t, 2>& execs = fam.sched_execs.at(static_cast<size_t>(di));
     if (execs[0] != nullptr) return;
     const int rows = 1 + depth_options_.at(static_cast<size_t>(di));
-    if (fam.max_rows > 0) set_batch_map_source(nullptr);  // no full-block capture ran before this one
     record_drafts_ = draft_width(di);
     for (int parity = 0; parity < graph_copies_; ++parity)
       execs[static_cast<size_t>(parity)] = capture_variant(
           sched_batch_variant(family, di, parity),
-          [&] { record_batch_mtp(family, rows); });
+          [&] {
+            set_batch_map_source(compact_batches() ? fam.request_maps[parity] : nullptr);
+            record_batch_mtp(family, rows);
+          });
     record_drafts_ = 0;
     model_->session_graph_use_batch_contract(fam.max_rows > 0 ? rows : rows_per_request_, fam.requests);
     DGPP_LOG_INFO(
@@ -3591,10 +3616,11 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
       // Every MTP replay publishes the block confidence of the slots it
       // drafts for; the next scalar step of such a slot waits for it.
       if (r.batched) {
-        const int k = families_[static_cast<size_t>(r.family)].requests;
+        const int k = compact_batches() ? static_cast<int>(r.reqs.size()) : families_[r.family].requests;
         for (int q = 0; q < k; ++q) {
-          ++conf_seq_[static_cast<size_t>(q)];
-          conf_stale_[static_cast<size_t>(q)] = false;
+          const int req = compact_batches() ? r.reqs[q] : q;
+          ++conf_seq_[req];
+          conf_stale_[req] = false;
         }
       } else {
         ++conf_seq_[static_cast<size_t>(r.req)];
@@ -3698,7 +3724,9 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
         // device feed (a batch zeroes those rows, a scalar replay leaves the
         // older step's), and the next step does not verify them.
         int width = depth_;
-        if (schedule_ && r.depth_option >= 0)
+        if (r.rows_option >= 0)
+          width = packed_draft_width(families_[r.family].requests, r.rows_total);
+        else if (schedule_ && r.depth_option >= 0)
           width = r.batched ? draft_width(r.depth_option) : scalar_draft_width(r.depth_option);
         if (r.batched)
           for (int c = width; c < depth_; ++c) drafts[static_cast<size_t>(c)] = 0;

@@ -344,8 +344,17 @@ __global__ void publish_f32_kernel(const float* __restrict__ src,
                                    uint64_t* __restrict__ device_seq,
                                    uint64_t* __restrict__ pinned_seq,
                                    float* __restrict__ pinned_margins,
-                                   const PickVerdict* __restrict__ drafts) {
+                                   const PickVerdict* __restrict__ drafts,
+                                   const int32_t* mapped_slot, int slot_stride) {
   dgpp_pdl_wait();
+  if (mapped_slot) {
+    const int slot = *mapped_slot;
+    if (slot < 0) return;
+    pinned_dst += slot * slot_stride;
+    if (pinned_margins) pinned_margins += slot * slot_stride;
+    device_seq += slot;
+    pinned_seq += slot;
+  }
   for (int i = static_cast<int>(threadIdx.x); i < count; i += static_cast<int>(blockDim.x)) {
     const float v = src[i];
     asm volatile("st.relaxed.sys.global.f32 [%0], %1;" ::"l"(pinned_dst + i), "f"(v) : "memory");
@@ -374,6 +383,21 @@ __global__ void gather_feed_kernel(const int64_t* __restrict__ feeds, int reques
     const int req = request_map ? request_map[q] : q;
     out[i] = req >= 0 ? feeds[req * feed_rows + t] : 0;
   }
+}
+
+// In a compact pass the spans are in graph order but the feeds and
+// positions are indexed by physical slot. Expand both in a single pass.
+__global__ void packed_inputs_kernel(const int64_t* feeds, int feed_rows, const int64_t* session_pos,
+                                     int64_t max_context, const int32_t* map, const int32_t* spans,
+                                     int32_t* ids, int64_t* tokens, int64_t* pos) {
+  dgpp_pdl_wait();
+  const int q = blockIdx.x, req = map[q], t = threadIdx.x;
+  if (t >= spans[2 * q + 1]) return;
+  const int row = spans[2 * q] + t;
+  const int64_t base = req >= 0 ? session_pos[req] : 0;
+  ids[row] = req;
+  tokens[row] = req >= 0 ? feeds[req * feed_rows + t] : 0;
+  pos[row] = base > 0 && base + t < max_context ? base + t : -1;
 }
 
 // The ragged batch's rows: row i is row i - first of request ids[i], where
@@ -436,12 +460,24 @@ void spec_publish_seq(uint64_t* device_seq, uint64_t* pinned_out,
 
 void spec_publish_f32(const float* src, float* pinned_dst, int count,
                      uint64_t* device_seq, uint64_t* pinned_seq,
-                     cudaStream_t stream, float* pinned_margins, const PickVerdict* drafts) {
+                     cudaStream_t stream, float* pinned_margins, const PickVerdict* drafts,
+                     const int32_t* mapped_slot, int slot_stride) {
   if (src == nullptr || pinned_dst == nullptr || device_seq == nullptr ||
-      pinned_seq == nullptr || count < 1 || count > 32)
+      pinned_seq == nullptr || count < 1 || count > 32 || (mapped_slot && slot_stride < count))
     throw std::invalid_argument("spec_publish_f32: null argument/count");
   publish_f32_kernel<<<1, 32, 0, stream>>>(src, pinned_dst, count, device_seq,
-                                           pinned_seq, pinned_margins, drafts);
+                                           pinned_seq, pinned_margins, drafts, mapped_slot, slot_stride);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+
+void spec_packed_inputs(const int64_t* feeds, int feed_rows, const int64_t* session_pos, int64_t max_context,
+                        const int32_t* map, const int32_t* spans, int requests, int32_t* ids, int64_t* tokens,
+                        int64_t* pos, cudaStream_t stream) {
+  if (!feeds || !session_pos || !map || !spans || !ids || !tokens || !pos ||
+      feed_rows < 1 || feed_rows > 32 || requests < 1 || requests > kPickMaxRequests)
+    throw std::invalid_argument("spec_packed_inputs: invalid tables or shape");
+  packed_inputs_kernel<<<requests, 32, 0, stream>>>(feeds, feed_rows, session_pos, max_context,
+                                                  map, spans, ids, tokens, pos);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 

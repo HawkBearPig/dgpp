@@ -972,9 +972,14 @@ SampleWorldRun run_sample_world(const std::vector<float>& full, int requests, in
                                 const std::vector<uint32_t>& masks = {},
                                 const std::vector<dgpp::DraftProposal>& proposals = {},
                                 const std::vector<int32_t>& request_map = {},
-                                int block_verify = 0) {
+                                int block_verify = 0, const std::vector<int32_t>& spans = {}) {
   const int vocab = world * count;
-  const int rows = requests * rows_per_request;
+  const int rows = spans.empty() ? requests * rows_per_request : spans[2 * requests - 2] + spans.back();
+  int32_t* d_spans = nullptr;
+  if (!spans.empty()) {
+    d_spans = device_alloc<int32_t>(spans.size());
+    DGPP_CUDA_OK(cudaMemcpy(d_spans, spans.data(), spans.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+  }
   const int mask_stride = dgpp::device_sample_mask_words(vocab);
   if (!masks.empty())
     require(masks.size() == static_cast<size_t>(rows) * mask_stride,
@@ -985,8 +990,8 @@ SampleWorldRun run_sample_world(const std::vector<float>& full, int requests, in
   // positions are laid out.
   std::vector<int64_t> row_positions(static_cast<size_t>(rows));
   for (int q = 0; q < requests; ++q)
-    for (int t = 0; t < rows_per_request; ++t)
-      row_positions[static_cast<size_t>(q * rows_per_request + t)] =
+    for (int t = 0; t < (spans.empty() ? rows_per_request : spans[2 * q + 1]); ++t)
+      row_positions[(spans.empty() ? q * rows_per_request : spans[2 * q]) + t] =
           positions[static_cast<size_t>(q)] < 0 ? -1 : positions[static_cast<size_t>(q)] + t;
   SampleWorldRun out;
   out.folded.assign(table_elems, 0);
@@ -1036,7 +1041,7 @@ SampleWorldRun run_sample_world(const std::vector<float>& full, int requests, in
                               d_specs, rows_per_request, d_fed, d_pos,
                               /*position_stride=*/rows_per_request, d_counts, /*bias=*/nullptr,
                               d_masks, d_masks ? mask_stride : 0, d_carry, d_table, d_locals,
-                              d_scratch, nullptr, nullptr, 0, d_map);
+                              d_scratch, nullptr, nullptr, 0, d_map, d_spans);
     DGPP_CUDA_OK(cudaDeviceSynchronize());
     if (d_masks) cudaFree(d_masks);
     if (d_map) cudaFree(d_map);
@@ -1122,7 +1127,7 @@ SampleWorldRun run_sample_world(const std::vector<float>& full, int requests, in
                                 /*position_stride=*/rows_per_request, d_counts, d_masks,
                                 d_masks ? mask_stride : 0, d_verdicts,
                                 /*device_verdicts=*/nullptr, d_out, d_carry, nullptr, d_props,
-                                nullptr, nullptr, 0, d_map, block_verify);
+                                nullptr, nullptr, 0, d_map, block_verify, d_spans);
     DGPP_CUDA_OK(cudaDeviceSynchronize());
     if (d_masks) cudaFree(d_masks);
     if (d_map) cudaFree(d_map);
@@ -1157,6 +1162,7 @@ SampleWorldRun run_sample_world(const std::vector<float>& full, int requests, in
     cudaFree(d_verdicts);
     cudaFree(d_out);
   }
+  if (d_spans) cudaFree(d_spans);
   return out;
 }
 
@@ -3036,6 +3042,40 @@ DGPP_TEST(sample_pick_compact_mapping_preserves_physical_sampling_state) {
   }
 }
 
+DGPP_TEST(sample_pick_packed_verify_maps_slots_but_keeps_rows_in_graph_order) {
+  constexpr int world = 2, count = 96, vocab = world * count;
+  const std::vector<int32_t> spans{0, 1, 1, 3, 4, 1}, map{7, 2, -1};
+  std::vector<float> logits(5 * vocab);
+  Rng rng(468);
+  for (auto& x : logits) x = static_cast<float>(rng.next() % 100) * .1f;
+  std::vector<dgpp::SampleSpec> specs(3), physical(8);
+  std::vector<int32_t> counts(3 * vocab), mapped_counts(8 * vocab);
+  for (int q = 0; q < 2; ++q) {
+    specs[q].temperature = .6f + .2f * q;
+    specs[q].seed = 91 + q;
+    specs[q].counter = 15 + q;
+    specs[q].presence_penalty = .3f;
+    physical[map[q]] = specs[q];
+    counts[q * vocab + 19] = mapped_counts[map[q] * vocab + 19] = 4;
+  }
+  const std::vector<int64_t> fed{19, 12, 12, 13, 0};
+  const auto a = run_sample_world(logits, 3, world, count, specs, counts, fed, {10, 30, -1}, 32,
+                                  42, 4, {}, {}, {}, 0, spans);
+  const auto b = run_sample_world(logits, 3, world, count, physical, mapped_counts, fed, {10, 30, 99}, 32,
+                                  42, 4, {}, {}, map, 0, spans);
+  for (int rank = 0; rank < world; ++rank) {
+    require(a.carry_out[rank] == b.carry_out[rank], "packed verify digest changed");
+    for (int q = 0; q < 2; ++q) {
+      require(a.verdicts[rank][q].accepted == b.verdicts[rank][q].accepted &&
+              a.verdicts[rank][q].next == b.verdicts[rank][q].next &&
+              a.specs_after[rank][q].counter == b.specs_after[rank][map[q]].counter, "packed sample or RNG changed");
+      require(std::equal(a.counts_after[rank].begin() + q * vocab, a.counts_after[rank].begin() + (q + 1) * vocab,
+                         b.counts_after[rank].begin() + map[q] * vocab), "packed token counts changed");
+    }
+    require(b.verdicts[rank][2].accepted == 0, "padding consumed a proposal");
+  }
+}
+
 DGPP_TEST(compact_mapping_commit_draft_chain_and_ple_padding) {
   // Deliberately give the padded group an accepted verdict. Only the map
   // sentinel can protect physical state; no bus or timeout masks a bad access.
@@ -3059,6 +3099,31 @@ DGPP_TEST(compact_mapping_commit_draft_chain_and_ple_padding) {
     return result;
   };
   const auto* map = allocate(std::vector<int32_t>{2, -1, 0});
+  const auto* packed_spans = allocate(std::vector<int32_t>{0, 2, 2, 1, 3, 1});
+  const auto* feeds = allocate(std::vector<int64_t>{10, 11, 20, 21, 30, 31});
+  const auto* starts = allocate(std::vector<int64_t>{14, 22, 49});
+  auto* packed_ids = allocate(std::vector<int32_t>(4, -2));
+  auto* packed_tokens = allocate(std::vector<int64_t>(4, -2));
+  auto* packed_pos = allocate(std::vector<int64_t>(4, -2));
+  dgpp::spec_packed_inputs(feeds, per, starts, 50, map, packed_spans, groups, packed_ids,
+                           packed_tokens, packed_pos, nullptr);
+  require(read(packed_ids, 4) == std::vector<int32_t>({2, 2, -1, 0}), "packed physical slots");
+  require(read(packed_tokens, 4) == std::vector<int64_t>({30, 31, 0, 10}), "packed feeds");
+  require(read(packed_pos, 4) == std::vector<int64_t>({49, -1, -1, 14}), "context and padding sentinels");
+  auto* scores = allocate(std::vector<float>{1, 2, 3, 4, 5, 6});
+  auto* seq = allocate(std::vector<uint64_t>(3, 0));
+  struct Scores { float values[9]; uint64_t seq[3]; };
+  Scores* published = nullptr;
+  DGPP_CUDA_OK(cudaHostAlloc(reinterpret_cast<void**>(&published), sizeof(Scores), cudaHostAllocMapped));
+  *published = {};
+  for (int q = 0; q < groups; ++q)
+    dgpp::spec_publish_f32(scores + 2 * q, published->values, 2, seq, published->seq, nullptr,
+                           nullptr, nullptr, map + q, 3);
+  DGPP_CUDA_OK(cudaDeviceSynchronize());
+  require(published->seq[2] == 1 && published->seq[0] == 1 && published->seq[1] == 0, "published slot counters");
+  require(published->values[0] == 5 && published->values[1] == 6 && published->values[3] == 0 &&
+          published->values[6] == 1 && published->values[7] == 2, "mapped confidence rows");
+  cudaFreeHost(published);
   auto* position = allocate(std::vector<int64_t>{10, 20, 30});
   auto* block = allocate(std::vector<int64_t>{10, 20, 30});
   auto* live = allocate(std::vector<uint8_t>(groups * 16, 0xaa));
@@ -3080,6 +3145,19 @@ DGPP_TEST(compact_mapping_commit_draft_chain_and_ple_padding) {
   const auto committed = read(live, groups * 16);
   for (int i = 0; i < groups * 16; ++i)
     require(committed[i] == (i / 16 == 1 ? 0xaa : 0x11), "commit preserves unmapped state");
+
+  // The last span keeps one of its two rows and restores the snapshot
+  // at packed row 2 into physical slot 0. Slot 2 keeps its entire span.
+  const auto* reordered = allocate(std::vector<int32_t>{0, 1, 1, 1, 2, 2});
+  std::vector<uint8_t> rows(4 * 16, 0x77);
+  std::fill_n(rows.begin() + 32, 16, 0x22);
+  segments.seg[0].snapshots = allocate(rows);
+  for (int q = 0; q < groups; ++q)
+    dgpp::spec_commit(verify + q, per, segments, position, nullptr, map, q, reordered);
+  require(read(position, groups) == std::vector<int64_t>({12, 20, 32}), "packed commit positions");
+  const auto restored = read(live, groups * 16);
+  for (int i = 0; i < groups * 16; ++i)
+    require(restored[i] == (i < 16 ? 0x22 : committed[i]), "packed snapshot row or physical slot");
 
   auto* pos = allocate(std::vector<int64_t>(groups * per, 0));
   auto* tokens = allocate(std::vector<int64_t>(groups * per, 0));
