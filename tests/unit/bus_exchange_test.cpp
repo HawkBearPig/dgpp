@@ -103,10 +103,14 @@ DGPP_TEST(bus_derived_bulk_pace_follows_the_layout_without_a_switch) {
   // Without one, a chain of four has three peers behind an end node's port: a lane paces as one of two.
   if (bus_derived_bulk_pace_gbps(200.0, 4, 1, 3) != bus_derived_bulk_pace_gbps(200.0, 4, 2, 0))
     throw std::runtime_error("a chain of four must pace a lane as one of two");
-  // A ring of four or five has two peers behind each port: half of one function's share each.
-  if (bus_derived_bulk_pace_gbps(200.0, 4, 1, 2) != 200.0 / 4 * 0.85 ||
-      bus_derived_bulk_pace_gbps(200.0, 5, 1, 2) != 200.0 / 4 * 0.85)
-    throw std::runtime_error("a ring of four or five must pace two queue pairs a function");
+  // A closed ring of four or five puts three QPs per direction on a cable
+  // (one adjacent pair plus two forwarded 2-hop pairs): 28.3 Gb/s at 200 Gb/s.
+  if (bus_derived_bulk_pace_gbps(200.0, 4, 1, 2) != 200.0 / 6 * 0.85 ||
+      bus_derived_bulk_pace_gbps(200.0, 5, 1, 2) != 200.0 / 6 * 0.85)
+    throw std::runtime_error("a ring of four or five must pace for the three-QP cable cut");
+  // A closed ring of six carries up to six QPs per direction on a cable (14.2 Gb/s at 200 Gb/s).
+  if (bus_derived_bulk_pace_gbps(200.0, 6, 1, 3) != 200.0 / 12 * 0.85)
+    throw std::runtime_error("a ring of six must pace for the six-QP cable cut");
   // A chain of five carries a 6-QP bisection cut through the center card (14.2 Gb/s at 200 Gb/s).
   if (bus_derived_bulk_pace_gbps(200.0, 5, 1, 4) != 200.0 / 12 * 0.85)
     throw std::runtime_error("a chain of five must pace for the six-QP center bisection cut");

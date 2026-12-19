@@ -180,16 +180,24 @@ candidates to you.
 The bus paces bulk traffic for this layout on its own. Behind a switch it
 divides the port rate over the queue pairs that send into a port. Here a
 node sends from both of its ports at once and one PCIe function carries a
-port's RDMA traffic, so the queue pairs of a node's busiest port divide one
+port's RDMA traffic, so the queue pairs sharing the busiest cable divide one
 function's share of the port rate. An end node of a chain of four has all
 three peers behind one port, which gives 28.3 Gb/s a queue pair, the share
-with two lanes behind a switch. On a ring of four no port has more than two
-peers, which gives 42.5 Gb/s. Every rank sees the layout in the rendezvous
+with two lanes behind a switch. On a closed ring of four or five every node
+has at most two peers per port, but forwarded two-hop pairs share the same
+cable with the adjacent pair (three QPs per direction on the bottleneck cable
+of a four-ring and on every cable of a five-ring), which likewise gives
+28.3 Gb/s. On an open chain of five, the center card forwards the 6-QP
+bisection cut, giving 14.2 Gb/s. Every rank sees the layout in the rendezvous
 table, so all of them pace the same way without a setting of their own.
 `engine.bulk_pace_gbps` overrides the derived rate as it does behind a
 switch.
 
-A chain and a ring of four are the layouts that have run. Three Sparks
+Chains of four and five and closed rings of four and five are the layouts
+that have run. Closing a five-Spark chain into a five-ring adds one cable,
+gives every rank symmetric two-hop forwarding (one bidirectional hairpin pair
+per card), doubles the derived pace from 14.2 to 28.3 Gb/s, and keeps RoCE
+retransmits near zero even with 4096-token prefill chunks. Three Sparks
 cabled in a triangle have a cable for every pair and need the setting but no
 forwarding. Nobody has run that yet.
 
