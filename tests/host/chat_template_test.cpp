@@ -580,7 +580,7 @@ DGPP_TEST(glm_chat_template_differential_goldens) {
   const BadCase bad[] = {
       {"{% do x = 1 %}", "do", false},
       {"{% include 'x' %}", "include", false},
-      {"{{ x | join(',') }}", "join", false},
+      {"{{ x | reverse }}", "reverse", false},
       {"{{ x is number }}", "number", false},
       {"{% if x %}{% endfor %}", "endfor", false},
       {"{% set a, b = 1, 2 %}", "tuple", false},

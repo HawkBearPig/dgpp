@@ -884,6 +884,14 @@ Tokenizer Tokenizer::load(const std::string& path, size_t word_cache_entries) {
             if (!pt || pt->as_string() != "ByteLevel") offsets_only = false;
           }
       }
+      // Muse's chat template emits its own BOS. This encoder, like
+      // HF encode(add_special_tokens=false), must never prepend a second.
+      if (ty && ty->as_string() == "TemplateProcessing" && t.pattern_ == Pattern::Minimax) {
+        const auto& seq = pp->at("single").items();
+        const auto& bos = pp->at("special_tokens").at("<|begin_of_text|>").at("ids").items();
+        offsets_only = seq.size() == 2 && seq[0].at("SpecialToken").at("id").as_string() == "<|begin_of_text|>" &&
+                       seq[1].at("Sequence").at("id").as_string() == "A" && bos.size() == 1 && bos[0].as_int() == 200000;
+      }
       if (!offsets_only)
         reject("post_processor is neither null, ByteLevel nor a Sequence of "
                "ByteLevel (offsets-only) — special-token injection is not "

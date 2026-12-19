@@ -8,6 +8,26 @@ import re
 import time
 
 
+GLIMMER_MODEL = "meta-models/Muse-Glimmer-1.5-30B-NVFP4"
+
+
+def probe_messages(model, prompt):
+    """Put the nonce before the first cacheable turn in a cold benchmark."""
+    # Glimmer inserts a cacheable 147-token system turn before user text.
+    # Move only the probe's reference sentence into that turn. Preserve the
+    # full request text and normal prefix caching on repeated documents.
+    if model == GLIMMER_MODEL:
+        for start, split in (("Reference ", ". Summarize the following"),
+                             ("Context measurement ", ".\n"),
+                             ("Context ", ". Write numbers")):
+            if prompt.startswith(start):
+                reference, separator, rest = prompt.partition(split)
+                if separator:
+                    return [{"role": "system", "content": reference + "."},
+                            {"role": "user", "content": separator[2:] + rest}]
+    return [{"role": "user", "content": prompt}]
+
+
 def read_completion(response, clock=time.perf_counter, on_update=None):
     if response.status != 200:
         raise RuntimeError(f"HTTP {response.status}: {response.read(1024)!r}")
@@ -108,7 +128,8 @@ def check_class_output(label, request, max_tokens=256):
     if not visible.strip():
         raise RuntimeError(f"{label} benchmark produced no visible answer")
     if request.get("endpoint") == "/v1/completions" and re.search(
-            r"(?im)^### (?:instruction|question|response)\s*$", visible):
+            r"(?im)^### (?:instruction|question|response(?: \(at least 500 words\))?)\s*$"
+            r"|<\|(?:start|message|eom|eot)\|>", visible):
         raise RuntimeError(f"{label} benchmark continued into another turn")
     # Short diagnostic runs can end during the imports or the first object.
     if max_tokens < 256:

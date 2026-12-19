@@ -40,7 +40,7 @@ it. Rank 0 serves metrics on its HTTP endpoint. See the
   `qwen-3.8-flash-next`, `qwen3.8-27b`, `qwen4-35b-a3b`, `deepseek-v4-flash`,
   `deepseek-v4.1-flash`, `deepseek-v4.1-flash-1017`, `deepseek-v4.1-flash-1214`,
   `mimo-v2.6-flash`, `dory1.0-4b`, `flint`, `minimax-m3.1-flash`,
-  `inkling-2-mini` and `ergo`.
+  `inkling-2-mini`, `muse-glimmer-1.5-30b` and `ergo`.
 - The quant names the checkpoint representation: `fp8`, `nvfp4`,
   `nvfp4-fp8` for the custom GLM-5.3-Flash hybrid, `int4-int8` for the full
   GLM-5.3's pack-quantized release (int4 group-64 routed experts, int8
@@ -154,6 +154,9 @@ them.
 | [cluster_glm-5.3_nf4i8_w4.example.json](cluster_glm-5.3_nf4i8_w4.example.json) | the full GLM-5.3 in the NF4I8 GPTQ H32 g128 checkpoint (`HawkBearPig/GLM-5.3-NF4I8-GPTQ-H32-g128`: sixteen-level codebook routed experts, int8 attention and shared expert) on four nodes: MTP depth 1, eight request slots, 272K fp8 context, the embedding vocab-sharded, the BF16 decode weights in their 12-bit form (93.7 GiB of weights per rank) | T=1: `--no-mtp`; depth 2 at two slots: `--mtp-depth 2 --max-concurrency 2` |
 | [cluster_glm-5.3_mixed346_w4.example.json](cluster_glm-5.3_mixed346_w4.example.json) | Four-node GLM-5.3 [Mixed346](../docs/model_cards/GLM-5.3-Mixed346-GPTQ-H32-A8-g128.md) with eight slots, 272K FP8 cache and a 2,048-token idle prefill floor. MTP verifies three drafts for one live request and one above that. | Use `--no-mtp` for plain decode or `--mtp-depth 2 --no-mtp-schedule --max-concurrency 2` for fixed depth two and two slots. |
 | [cluster_mimo-v2.6-flash_mxfp4-fp8_w4.example.json](cluster_mimo-v2.6-flash_mxfp4-fp8_w4.example.json) | MiMo-V2.6-Flash as shipped on four nodes: MTP depth 1 (the first of the release's three draft layers), the BF16 o_proj / head / eh_proj resident in their 12-bit form alone (`"bf12"`), 128K context (every layer's K/V paged, the sliding-window layers read theirs through the window), four request slots; text prompts only (the vision and audio encoders are not served) | T=1: `--no-mtp`; depth 2: `--mtp-depth 2` |
+| [cluster_muse-glimmer-1.5-30b_nvfp4_w1.example.json](cluster_muse-glimmer-1.5-30b_nvfp4_w1.example.json) | Muse Glimmer 1.5 30B NVFP4 on 1 node with the NVFP4 assistant | DFlash2, 2-bit draft screen |
+| [cluster_muse-glimmer-1.5-30b_nvfp4_w2.example.json](cluster_muse-glimmer-1.5-30b_nvfp4_w2.example.json) | Muse Glimmer 1.5 30B NVFP4 on 2 nodes with the NVFP4 assistant | DFlash2, 2-bit draft screen |
+| [cluster_muse-glimmer-1.5-30b_nvfp4_w4.example.json](cluster_muse-glimmer-1.5-30b_nvfp4_w4.example.json) | Muse Glimmer 1.5 30B NVFP4 on 4 nodes with the NVFP4 assistant | DFlash2, 2-bit draft screen |
 | [cluster_flint_fp8-nvfp4_w1.example.json](cluster_flint_fp8-nvfp4_w1.example.json) | Flint (`HawkBearPig/flint-FP8-NVFP4`) as shipped on one Spark: the routed experts in the export's per-projection FP8 / NVFP4 formats, every BF16 matrix the GEMM interface serves resident in its 12-bit form (`"bf12"`), a 524288-token BF16 K/V pool (eight request slots at the model's 262144 context), no draft head (`"mtp": false` — the family has none) | the fp8 K/V row form: `--kv-dtype fp8` |
 | [cluster_flint_fp8-nvfp4_w2.example.json](cluster_flint_fp8-nvfp4_w2.example.json) | the same on two nodes: the heads, experts and MLP slices halved per rank | ditto |
 | [cluster_flint_fp8-nvfp4_w4.example.json](cluster_flint_fp8-nvfp4_w4.example.json) | the same on four nodes | ditto |

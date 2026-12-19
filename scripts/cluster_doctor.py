@@ -88,6 +88,15 @@ def checkpoint_text_asset(snapshot, name):
     return top
 
 
+def snapshot_size(snapshot, *, shards_only=False, draft=False):
+    """Validate a language model, a draft sharing its tokenizer, or an external table."""
+    if draft:
+        if not isinstance(json.loads((Path(snapshot) / "config.json").read_text()), dict):
+            raise ValueError("draft config.json must contain a JSON object")
+        return shard_bytes(snapshot)
+    return shard_bytes(snapshot) if shards_only else checkpoint_size(snapshot)
+
+
 def checkpoint_size(snapshot):
     """Validate required metadata and safetensors lengths without reading weights."""
     snapshot = Path(snapshot)
@@ -497,8 +506,8 @@ if __name__ == "__main__":
             snapshot = cached_snapshot(spec["model"], root)
             if spec.get("revision") and snapshot.name != spec["revision"]:
                 parser.exit(2, "active peer revision differs from the head\n")
-            validate = shard_bytes if spec.get("shards_only") else checkpoint_size
-            result.update(snapshot=str(snapshot), size=validate(snapshot))
+            result.update(snapshot=str(snapshot), size=snapshot_size(
+                snapshot, shards_only=spec.get("shards_only"), draft=spec.get("draft")))
             if spec.get("table_model"):
                 table = cached_snapshot(spec["table_model"], root)
                 result.update(table_snapshot=str(table), table_size=shard_bytes(table))

@@ -3,6 +3,8 @@
 // (mma kind::mxf4nvf4, OMMA.SF.16864). See moe_w4a4.cu.
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <stdexcept>
 
 #include <cuda.h>
 #include <cuda_runtime.h>
@@ -46,6 +48,27 @@ void launch_moe_grouped_w4a4_f32(const uint8_t* codes, const uint8_t* scales, co
                                  const MoeExpertView* views, int which, float* out, size_t out_stride, int n, int k,
                                  cudaStream_t stream);
 
+// Native dense weights, tiled as [n/64, k/128, 64, bytes]. Both decode
+// and prefill read this same allocation. A whole step is contiguous even
+// for scales (eight bytes per row in a row-major checkpoint).
+template <int Bytes>
+inline void pack_dense_nvfp4_plane(uint8_t* dst, const uint8_t* src, size_t stride, int n, int k) {
+  static_assert(Bytes == 64 || Bytes == 8);
+  if (n <= 0 || n % 64 || k <= 0 || k % 128 || stride < size_t(k / 128) * Bytes)
+    throw std::invalid_argument("dense nvfp4 pack: unsupported dimensions");
+  for (int r = 0; r < n; r += 64)
+    for (int s = 0; s < k / 128; ++s)
+      for (int j = 0; j < 64; ++j, dst += Bytes)
+        std::memcpy(dst, src + (r + j) * stride + s * Bytes, Bytes);
+}
+CUtensorMap nvfp4_packed_weight_map(const uint8_t* codes, int64_t rows, int64_t k);
+
+// Small dense products with packed weight views (m <= 64, n % 64 == k % 128 == 0). With an up
+// buffer, read views[1] as well and write both products in one launch.
+void launch_dense_w4a4_decode(const uint8_t* codes, const uint8_t* scales, const float* gs,
+                              const MoeExpertView* views, uint16_t* out, uint16_t* up,
+                              int m, int n, int k, cudaStream_t stream);
+
 // The dense W4A4 form staged by TMA (2026-10-16): 128 x 256 x 128 (fp4 k) a
 // stage — the codes by two SWIZZLE_64B boxes (64-byte rows), the per-row
 // 8-byte scale words by one 8-byte cp.async a thread — three stages, eight
@@ -59,10 +82,11 @@ bool dense_w4a4_tma_supported(int k);
 CUtensorMap nvfp4_code_tma_map(const uint8_t* codes, int64_t rows, int64_t k, int box_rows);
 // out[m, :n] = act(row) . W^T over the maps; a_scales [rows, a_scale_stride]
 // e4m3 (the quantizer's), a_gs [rows] the per-row globals, w_scales [n, k/16]
-// e4m3, w_global the matrix's F32 global (device).
+// e4m3, w_global the matrix's F32 global (device). For packed_weights use
+// nvfp4_packed_weight_map and tiled scales instead of row-major weights.
 void launch_dense_w4a4_tma_bf16(const CUtensorMap& amap, const CUtensorMap& wmap, const uint8_t* a_scales,
                                 size_t a_scale_stride, const float* a_gs, const uint8_t* w_scales,
                                 const float* w_global, uint16_t* out, size_t out_stride, int m, int n, int k,
-                                cudaStream_t stream);
+                                cudaStream_t stream, bool packed_weights = false);
 
 }  // namespace dgpp

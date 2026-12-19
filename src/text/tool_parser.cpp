@@ -28,6 +28,14 @@ ChatMarkers ChatMarkers::from_tokenizer(const Tokenizer& tok) {
       }
     return out;
   };
+  if (lookup("<|start|>").id == 200022 && lookup("<|message|>").id == 200023 &&
+      lookup("<|eom|>").id == 200007 && lookup("<|eot|>").id == 200008) {
+    m.glimmer_start = lookup("<|start|>");
+    m.glimmer_message = lookup("<|message|>");
+    m.glimmer_eom = lookup("<|eom|>");
+    m.turn_end = lookup("<|eot|>");
+    m.role_markers.push_back(m.glimmer_start);
+  }
   m.think_open = lookup("<think>");
   m.think_close = lookup("</think>");
   // MiniMax carries both canonical and model-specific reasoning tokens.
@@ -1095,7 +1103,7 @@ bool ToolCallParser::json_call_complete(const std::string& text, std::vector<Eve
   return true;
 }
 
-void ToolCallParser::inkling_flush_header(std::vector<Event>* out) {
+void ToolCallParser::flush_raw_content(std::vector<Event>* out) {
   // A header that no content marker followed: what the model wrote there
   // is shown rather than lost.
   if (raw_.empty()) return;
@@ -1118,9 +1126,9 @@ void ToolCallParser::inkling_feed(int64_t id, std::vector<Event>* out) {
       out->push_back(std::move(ev));
     } else if (ink_block_ == InkBlock::kToolJson) {
       // A body that is not a call is the text the model wrote.
-      if (!inkling_complete_call(out)) inkling_flush_header(out);
+      if (!inkling_complete_call(out)) flush_raw_content(out);
     } else if (ink_block_ == InkBlock::kHeader) {
-      inkling_flush_header(out);
+      flush_raw_content(out);
     }
     raw_.clear();
     raw_indices_.clear();
@@ -1175,8 +1183,94 @@ void ToolCallParser::inkling_feed(int64_t id, std::vector<Event>* out) {
   }
 }
 
+// The prompt already wrote <|start|>assistant. Subsequent messages
+// repeat both pieces. A header is control data even if generation stops
+// part way through it.
+void ToolCallParser::glimmer_close(std::vector<Event>* out) {
+  if (!glimmer_header_ && state_ == State::kReasoning) {
+    Event ev;
+    ev.kind = Event::Kind::kReasoningClosed;
+    out->push_back(std::move(ev));
+  } else if (state_ == State::kToolCall && !glimmer_call()) {
+    flush_raw_content(out);
+  } else if (state_ == State::kToolCall) {
+    complete_block(out);
+  }
+  raw_.clear();
+  raw_indices_.clear();
+  glimmer_header_ = true;
+  state_ = State::kContent;
+}
+
+void ToolCallParser::glimmer_feed(int64_t id, std::vector<Event>* out) {
+  if (is_marker(id, markers_.glimmer_eom) || is_marker(id, markers_.glimmer_start) ||
+      is_marker(id, markers_.turn_end)) {
+    glimmer_close(out);
+    return;
+  }
+  if (glimmer_header_ && is_marker(id, markers_.glimmer_message)) {
+    auto header = decode_(raw_);
+    const auto at = header.find("to=");
+    name_ = at == std::string::npos ? "" : header.substr(at + 3);
+    name_.erase(name_.find_last_not_of(" \r\n\t") + 1);
+    state_ = name_ == "self" ? State::kReasoning
+             : name_.empty() || name_ == "user" || name_ == "commentary" ? State::kContent
+                                                                          : State::kToolCall;
+    glimmer_header_ = false;
+    raw_.clear();
+    raw_indices_.clear();
+    return;
+  }
+  if (glimmer_header_ || state_ == State::kToolCall) {
+    raw_.push_back(id);
+    raw_indices_.push_back(current_token_);
+    return;
+  }
+  run_append(id, state_ == State::kReasoning ? Event::Kind::kReasoning : Event::Kind::kContent, out);
+}
+
+// One ATEM invocation per message. Preserve parameter whitespace and
+// require agreement between the recipient and the body of the call.
+bool ToolCallParser::glimmer_call() {
+  const auto text = decode_(raw_);
+  std::string_view body(text);
+  auto consume = [&](std::string_view s) {
+    const auto i = body.find_first_not_of(" \t\r\n");
+    if (i == body.npos || !body.substr(i).starts_with(s)) return false;
+    body.remove_prefix(i + s.size());
+    return true;
+  };
+  auto attr = [&](std::string& value) {
+    const auto end = body.find("\">");
+    if (!end || end == body.npos) return false;
+    value = body.substr(0, end);
+    body.remove_prefix(end + 2);
+    return true;
+  };
+  std::string function;
+  if (!consume("<atem:function_calls>") || !consume("<atem:invoke name=\"") || !attr(function) ||
+      (function != name_ && name_ != "tool")) return false;
+  name_ = function;
+  args_.clear();
+  args_json_ = false;
+  while (consume("<atem:parameter name=\"")) {
+    std::string key;
+    if (!attr(key)) return false;
+    for (const auto& arg : args_)
+      if (arg.first == key) return false;
+    constexpr std::string_view close = "</atem:parameter>";
+    const auto end = body.find(close);
+    if (end == body.npos) return false;
+    args_.emplace_back(key, body.substr(0, end));
+    body.remove_prefix(end + close.size());
+  }
+  return consume("</atem:invoke>") && consume("</atem:function_calls>") &&
+         body.find_first_not_of(" \t\r\n") == body.npos;
+}
+
 void ToolCallParser::feed(int64_t id, std::vector<Event>* out) {
   current_token_ = next_token_++;
+  if (markers_.glimmer_message.available()) return glimmer_feed(id, out);
   if (inkling_) {
     inkling_feed(id, out);
     return;
@@ -1427,10 +1521,11 @@ void ToolCallParser::feed(int64_t id, std::vector<Event>* out) {
 }
 
 void ToolCallParser::finish(std::vector<Event>* out) {
+  if (markers_.glimmer_message.available()) return glimmer_close(out);
   if (inkling_) {
     // The generation ended inside a block: a cut call or header is the text
     // the model wrote.
-    if (ink_block_ == InkBlock::kToolJson || ink_block_ == InkBlock::kHeader) inkling_flush_header(out);
+    if (ink_block_ == InkBlock::kToolJson || ink_block_ == InkBlock::kHeader) flush_raw_content(out);
     ink_block_ = InkBlock::kNone;
     state_ = State::kContent;
     return;

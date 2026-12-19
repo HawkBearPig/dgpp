@@ -661,3 +661,18 @@ DGPP_TEST(image_content_region_is_validated) {
   rejects([&] { dgpp::validate_image_inputs({wrong}, 2); });
   require(dgpp::pixels_for(dgpp::kInklingImageGrid) == 1024ull * 40 * 40, "the Inkling pixel cap");
 }
+
+DGPP_TEST(image_glimmer_merged_patch_grid) {
+  dgpp::serve::ImagePreprocess pp{28, 1, dgpp::kMaxImageTokens, false, 256};
+  pp.glimmer = true;
+  const std::vector<uint8_t> flat(2048 * 1024 * 3, 71);
+  auto im = dgpp::serve::resize_image(flat.data(), 2048, 1024, pp);
+  require(im.width == 45 * 28 && im.height == 22 * 28 && im.tokens == 990, "2:1 merged grid");
+  require(std::all_of(im.rgb.begin(), im.rgb.end(), [](uint8_t v) { return v == 71; }),
+          "Lanczos must preserve uniform pixels");
+  pp.max_tokens = 256;
+  im = dgpp::serve::resize_image(flat.data(), 512, 512, pp);
+  require(im.width == 448 && im.height == 448 && im.tokens == 256, "low-detail grid");
+  im = dgpp::serve::resize_image(flat.data(), 1, 1, pp);
+  require(im.width == 28 && im.height == 28 && im.tokens == 1, "one spatial token");
+}

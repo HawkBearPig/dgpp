@@ -277,6 +277,30 @@ def serving_fixture(delayed, isolation_change=None, require_default_thinking=Fal
 
 
 class TimedLoadCliTest(unittest.TestCase):
+    def test_glimmer_fallback_prefills_a_visible_recipient(self):
+        with serving_fixture(False, require_default_thinking=True) as (port, state):
+            client = timed_load.serve_load
+            task = client.CLASSES["prose"][2]
+            result = {}
+            client.stream_one("127.0.0.1", port, client.GLIMMER_MODEL, task, 256, False,
+                              result, prompt_class="prose")
+            body, = state["requests"]
+            self.assertEqual(body["prompt"],
+                             f"<|begin_of_text|><|start|>user<|message|>{task}\n\n"
+                             "Write at least 500 words.<|eot|><|start|>assistant to=user<|message|>")
+            self.assertEqual(body["max_tokens"], 256)
+            self.assertNotIn("stop", body)
+            for label in ("prose", "math", "chat"):
+                self.assertEqual(body["prompt"], client.completion_prompt(label, task, client.GLIMMER_MODEL))
+            for label in ("json", "code"):
+                self.assertEqual(client.completion_prompt(label, task, client.GLIMMER_MODEL),
+                                 client.completion_prompt(label, task))
+            for header in ("### Instruction", "### Response (at least 500 words)",
+                           "<|start|>assistant to=self<|message|>"):
+                text = f"Answer.\n\n{header}\nAnother turn."
+                with self.assertRaisesRegex(RuntimeError, "another turn"):
+                    client.check_class_output("prose", dict(result, content=text, text=text))
+
     def test_c1_probe_uses_the_same_code_fallback(self):
         with serving_fixture(False, require_default_thinking=True) as (port, state):
             task = timed_load.serve_load.CLASSES["code"][0]

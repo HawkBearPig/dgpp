@@ -514,3 +514,10 @@ DGPP_TEST(chat_template_tojson_takes_json_dumps_arguments) {
   rejects("\n{{ v|tojson(default=none) }}", {{"v", v}}, "tojson: unsupported argument 'default'");
   rejects("\n{{ v|tojson(separators=',') }}", {{"v", v}}, "tojson: separators is not a pair of strings");
 }
+
+DGPP_TEST(chat_template_glimmer_recipient_list_and_boolean_identity) {
+  equal(render(R"({{ ['One', 'Two'] | join(', ') | lower }} {{ false is sameas false }} )"
+               R"({{ 0 is not sameas false }} {{ missing is sameas true }})"),
+        "one, two True True False");
+  rejects("\n{{ false is sameas 0 }}", {}, "sameas requires a boolean literal");
+}

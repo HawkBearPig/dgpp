@@ -21,13 +21,80 @@ VisionFrontend::VisionFrontend(const dgpp::text::Tokenizer* tok,
   single(spec_.start_text, spec_.ids.start, "the image start marker");
   single(spec_.pad_text, spec_.ids.pad, "the image pad token");
   single(spec_.end_text, spec_.ids.end, "the image end marker");
+  if (spec_.preprocess.glimmer) {
+    single("<|vid_start|>", 200082, "the video start marker");
+    single("<|vid_end|>", 200083, "the video end marker");
+    single("<|vid_frame_separator|>", 200087, "the frame separator");
+  }
   if (spec_.video_id >= 0) single(spec_.video_text, spec_.video_id, "the video pad token");
 }
 bool VisionFrontend::supports_video() const {
   return spec_.video_id >= 0 && native_video_available();
 }
 
+// Glimmer escapes every special token in user text. Its Jinja template
+// inserts one trusted marker per media part, which the processor expands
+// after tokenization. A video keeps its own delimiters and timestamps.
+ModelFrontend::ChatInput VisionFrontend::prepare_glimmer(const minijson::Value& globals) const {
+  const auto prompt = encode_text(render_chat(globals));
+  std::vector<VideoInput> media;
+  size_t budget = kMaxRequestImageBytes;
+  for (const auto& message : globals.at("messages").items()) {
+    const auto* content = message.find("content");
+    if (!content || !content->is_array()) continue;
+    for (const auto& part : content->items()) {
+      const auto* type = part.find("type");
+      if (!type || !type->is_string()) continue;
+      const std::string field(type->as_string());
+      if (field != "image_url" && field != "video_url") continue;
+      auto& input = media.emplace_back();
+      if (field == "image_url")
+        input.segments.push_back(prepare_image(part.at(field), field, spec_.preprocess));
+      else
+        input = prepare_video(part.at(field), field, budget, VideoProcessor::Glimmer);
+      for (const auto& im : input.segments) {
+        if (im.rgb.size() > budget) throw ImageInputError("decoded media exceed 256 MiB", field);
+        budget -= im.rgb.size();
+      }
+    }
+  }
+  ChatInput result;
+  size_t next = 0;
+  for (const auto token : prompt) {
+    const bool video = token == spec_.video_id;
+    if (!video && token != spec_.ids.pad) {
+      result.tokens.push_back(token);
+      continue;
+    }
+    if (next == media.size() || media[next].segments.empty() ||
+        video != media[next].segments.front().is_video())
+      throw ImageInputError("unexpected media marker in Glimmer prompt", "messages");
+    auto& input = media[next++];
+    result.tokens.push_back(video ? 200082 : spec_.ids.start);
+    for (size_t i = 0; i < input.segments.size(); ++i) {
+      auto& im = input.segments[i];
+      if (video) {
+        if (i) result.tokens.push_back(200087);
+        std::ostringstream timestamp;
+        timestamp.imbue(std::locale::classic());
+        timestamp << "Time: " << std::fixed << std::setprecision(1) << input.timestamps.at(i) << "s";
+        const auto ids = encode_text(timestamp.str());
+        result.tokens.insert(result.tokens.end(), ids.begin(), ids.end());
+      }
+      im.offset = static_cast<int64_t>(result.tokens.size());
+      if (video) im.frame_offsets.push_back(im.offset);
+      result.tokens.insert(result.tokens.end(), im.tokens, token);
+      result.images.push_back(std::move(im));
+    }
+    result.tokens.push_back(video ? 200083 : spec_.ids.end);
+  }
+  if (next != media.size()) throw ImageInputError("missing Glimmer media marker", "messages");
+  validate_image_inputs(result.images, result.tokens.size(), true);
+  return result;
+}
+
 ModelFrontend::ChatInput VisionFrontend::prepare_chat(const minijson::Value& globals) const {
+  if (spec_.preprocess.glimmer) return prepare_glimmer(globals);
   using V = minijson::Value;
   ChatInput out;
   std::vector<V> messages;

@@ -442,6 +442,12 @@ still uses `prefill_initial_tokens`.
 
 ## Execution and performance
 
+[Muse Glimmer NVFP4](model_cards/Muse-Glimmer-1.5-30B-NVFP4.md) uses
+`kv_dtype=bf16`, `activations=native`, `mtp=false` and its separate
+`dflash_model`. The checkpoint provides static input scales for the MLP
+and BF16 activation inputs for attention. The assistant uses
+`dflash_weights=checkpoint` and `draft_head=screen`.
+
 Use these settings after choosing capacity and latency limits. Many apply only
 to a particular model. Change one at a time and measure the result on your
 workload; [optimizing performance](optimizing_performance.md) explains how.

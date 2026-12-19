@@ -94,6 +94,7 @@
 #include "models/dsv41/model.hpp"
 #include "models/flint/config.hpp"
 #include "models/flint/forward.hpp"
+#include "models/glimmer/forward.hpp"
 #include "models/inkling2/config.hpp"
 #include "models/inkling2/draft.hpp"
 #include "models/inkling2/forward.hpp"
@@ -1232,6 +1233,75 @@ struct DoryFamily final : ServeFamily {
         model.get(), slots, std::move(pick), std::move(sample), grammar, prefix_slots);
   }
 };
+struct GlimmerFamily final : ServeFamily {
+  dgpp::GlimmerConfig cfg;
+  std::string ckpt;
+  std::unique_ptr<dgpp::GlimmerModel> model;
+  GlimmerFamily(const std::string& path, dgpp::LatentFormat fmt, bool native)
+      : cfg(dgpp::GlimmerConfig::load(path)), ckpt(path) {
+    if (fmt != dgpp::LatentFormat::kBf16) throw std::invalid_argument("Muse Glimmer requires engine.kv_dtype bf16");
+    cfg.native = native;
+  }
+  const char* name() const override { return "muse_glimmer"; }
+  ReasoningEfforts reasoning_efforts() const override { return {{"low", "medium", "high", "xhigh"}, {}}; }
+  int64_t vocab_size() const override { return cfg.vocab_size; }
+  const std::vector<int64_t>& eos_token_ids() const override { return cfg.eos_token_ids; }
+  int64_t position_limit() const override { return cfg.max_position_embeddings; }
+  int64_t block_tokens() const override { return dgpp::GlimmerModel::kv_block_tokens_static(); }
+  int prefill_chunk_tokens() const override { return dgpp::GlimmerModel::prefill_chunk_tokens(); }
+  std::string pool_check(int64_t) const override { return ""; }
+  const char* kv_format_name() const override { return "bf16"; }
+  int decode_rows_cap() const override { return dgpp::GlimmerModel::decode_rows_cap(); }
+  size_t lat_slot_bytes(int rows) const override { return static_cast<size_t>(rows) * cfg.hidden_size * 2; }
+  void set_draft_model(const std::string& dir, bool fp8) override {
+    if (fp8) throw std::invalid_argument("Muse Glimmer uses engine.dflash_weights checkpoint (NVFP4)");
+    cfg.set_draft(dir);
+  }
+  bool block_draft_graph_ok() const override { return true; }
+  static void check(bool mtp) {
+    if (mtp) throw std::invalid_argument("Muse Glimmer uses engine.dflash_model with engine.mtp false");
+  }
+  dgpp::MemoryPlan plan(int rows, int64_t context, int rank, int world, bool, int slots,
+                        bool mtp, int decode) const override {
+    check(mtp);
+    return dgpp::GlimmerModel::plan_memory(cfg, rows, context, rank, world, slots, decode, true);
+  }
+  size_t snapshot_bytes(int, bool mtp) const override {
+    check(mtp);
+    return dgpp::GlimmerModel::snapshot_stamp;
+  }
+  size_t cache_block_bytes(int world, bool mtp) const override {
+    check(mtp);
+    return dgpp::GlimmerModel::kv_block_bytes_static(cfg, world);
+  }
+  void build_model(dgpp::BoundaryReducer* reducer, int rank, int world, bool, int rows,
+                   int64_t capacity, int slots, bool mtp, int decode) override {
+    check(mtp);
+    dgpp::GlimmerStream::set_resident_image_dir(dgpp::resident_image_dir());
+    model = std::make_unique<dgpp::GlimmerModel>(cfg, ckpt, rows, capacity, reducer, rank, world, slots, decode, true);
+  }
+  void destroy_model() override { model.reset(); }
+  size_t model_snapshot_bytes() const override { return model ? model->session_snapshot_bytes() : 0; }
+  std::unique_ptr<ServeGraphEngine> make_graph_engine(dgpp::net::CollectiveBus* bus, int rank,
+                                                      int world_, uint16_t* pick_scratch,
+                                                      int batch_min_live, uint16_t* prefix_scratch,
+                                                      uint16_t* gather_scratch, int candidates,
+                                                      const dgpp::text::GrammarVocab* grammar,
+                                                      int prefix_slots, int mtp_depth,
+                                                      bool compact_batches, int lookup_tail = 0) override {
+    return std::make_unique<ServeGraphEngineOf<dgpp::GlimmerModel>>(
+        model.get(), bus, rank, world_, pick_scratch, cfg.vocab_size, /*pick_timeout_ms=*/60000,
+        batch_min_live, prefix_scratch, gather_scratch, candidates, grammar, prefix_slots,
+        mtp_depth, compact_batches, lookup_tail);
+  }
+  std::unique_ptr<dgpp::sched::SchedulerEngine> make_eager_engine(
+      int slots, dgpp::DecodePick pick, dgpp::DecodeSample sample, const dgpp::text::GrammarVocab* grammar,
+      int prefix_slots) override {
+    return std::make_unique<dgpp::EagerEngineAdapter<dgpp::GlimmerModel>>(
+        model.get(), slots, std::move(pick), std::move(sample), grammar, prefix_slots);
+  }
+};
+
 struct FlintFamily final : ServeFamily {
   dgpp::FlintTextConfig cfg;
   std::string ckpt;
@@ -1776,6 +1846,8 @@ std::unique_ptr<ServeFamily> make_family(const std::string& ckpt, int world,
     return std::make_unique<NemoChonkFamily>(ckpt, world);
   }
   if (arch == dgpp::ModelArchitecture::Dory) return std::make_unique<DoryFamily>(ckpt, world);
+  if (arch == dgpp::ModelArchitecture::MuseGlimmer)
+    return std::make_unique<GlimmerFamily>(ckpt, kv_format, activations == "native");
   if (arch == dgpp::ModelArchitecture::Flint) return std::make_unique<FlintFamily>(ckpt, kv_format);
   if (arch == dgpp::ModelArchitecture::Ergo) return std::make_unique<ErgoFamily>(ckpt, kv_format);
   if (arch == dgpp::ModelArchitecture::MinimaxM3)
@@ -1977,7 +2049,13 @@ int serve_openai(dgpp::sched::SchedulerEngine* engine, int64_t vocab_size,
         vision_frontend = std::make_unique<dgpp::serve::GlmVisionFrontend>(&tok, &*tpl, ids);
       else if (qwen4_family(family_name) || family_name == "qwen3_5")
         vision_frontend = std::make_unique<dgpp::serve::QwenVisionFrontend>(&tok, &*tpl, ids);
-      else if (family_name == "minimax_m3")
+      else if (family_name == "muse_glimmer") {
+        dgpp::serve::ImagePreprocess prep{28, 1, dgpp::kMaxImageTokens, false, 256};
+        prep.glimmer = true;
+        vision_frontend = std::make_unique<dgpp::serve::VisionFrontend>(
+            &tok, &*tpl, dgpp::serve::VisionSpec{ids, "<|image_start|>", "<|patch|>", "<|image_end|>",
+                                                 prep, 200091, "<|video|>"});
+      } else if (family_name == "minimax_m3")
         vision_frontend = std::make_unique<dgpp::serve::MinimaxVisionFrontend>(&tok, &*tpl, ids);
       else if (family_name == "inkling2_loop")
         vision_frontend = std::make_unique<dgpp::serve::InklingVisionFrontend>(&tok, &*tpl, ids);
@@ -4740,11 +4818,12 @@ int main(int argc, char** argv) {
         // the ordinary grid for small messages and other topologies.
         bus_options.write_trailer_wait = bus_transport == dgpp::net::BusLatencyTransport::kWrite;
         // The bus selects two-stage reductions by message size and rails.
-        if (nemo) bus_options.write_two_stage = bus_options.write_trailer_wait && world == 4;
+        const bool glimmer = dynamic_cast<const GlimmerFamily*>(family.get()) != nullptr;
+        if (nemo || glimmer) bus_options.write_two_stage = bus_options.write_trailer_wait && world == 4;
         if (const auto* flash = dynamic_cast<const Dsv41Family*>(family.get()))
           bus_options.write_two_stage = bus_options.write_trailer_wait && world == 4 &&
                                         flash->cfg.hidden_size == 5120 && flash->cfg.num_hidden_layers == 40;
-        bus_options.pair_bulk_segments = (nemo && (partitioned_bus || bus_options.write_two_stage)) ||
+        bus_options.pair_bulk_segments = ((nemo || glimmer) && (partitioned_bus || bus_options.write_two_stage)) ||
             (collective_transport == "flag" && std::string_view(family->name()) == "ergo") ||
             (prefill_replicate_attention && std::string_view(family->name()) == "deepseek_v41" &&
              (collective_transport == "flag" || bus_options.write_two_stage));

@@ -36,17 +36,25 @@ struct Filter {
   int first;
   std::vector<double> weights;
 };
-std::vector<Filter> filters(int src, int dst) {
+double lanczos3(double x) {
+  if (x == 0) return 1;
+  if (std::abs(x) >= 3) return 0;
+  const double a = x * 3.141592653589793;
+  return (std::sin(a) / a) * (std::sin(a / 3) / (a / 3));
+}
+std::vector<Filter> filters(int src, int dst, bool lanczos) {
+  const double radius = lanczos ? 3 : 2;
   std::vector<Filter> out;
   const double scale = static_cast<double>(src) / dst, support = std::max(1.0, scale);
   for (int i = 0; i < dst; ++i) {
     const double center = (i + 0.5) * scale;
-    const int first = std::max(0, static_cast<int>(std::floor(center - 2 * support + 0.5)));
-    const int last = std::min(src, static_cast<int>(std::floor(center + 2 * support + 0.5)));
+    const int first = std::max(0, static_cast<int>(std::floor(center - radius * support + 0.5)));
+    const int last = std::min(src, static_cast<int>(std::floor(center + radius * support + 0.5)));
     Filter f{first, {}};
     double sum = 0;
     for (int j = 0; j < last - first; ++j) {
-      const double w = cubic((j + 0.5 + first - center) / support);
+      const double distance = (j + 0.5 + first - center) / support;
+      const double w = lanczos ? lanczos3(distance) : cubic(distance);
       f.weights.push_back(w);
       sum += w;
     }
@@ -57,14 +65,14 @@ std::vector<Filter> filters(int src, int dst) {
 }
 // Fill a zeroed canvas of cw*ch pixels from the (sw*sh) source's content box,
 // the padded remainder staying black.
-void resample(const uint8_t* rgb, int sw, int sh, uint8_t* dst, int cw, int ch, int dw) {
+void resample(const uint8_t* rgb, int sw, int sh, uint8_t* dst, int cw, int ch, int dw, bool lanczos = false) {
   if (cw == sw && ch == sh) {
     for (int y = 0; y < ch; ++y)
       std::copy_n(rgb + static_cast<size_t>(y) * sw * 3, cw * 3,
                   dst + static_cast<size_t>(y) * dw * 3);
     return;
   }
-  const auto fx = filters(sw, cw), fy = filters(sh, ch);
+  const auto fx = filters(sw, cw, lanczos), fy = filters(sh, ch, lanczos);
   std::vector<float> tmp(static_cast<size_t>(sh) * cw * 3);
   for (int y = 0; y < sh; ++y)
     for (int x = 0; x < cw; ++x)
@@ -143,6 +151,29 @@ ImageInput resize_image(const uint8_t* rgb, int width, int height, const ImagePr
   if (pp.pixtral) return pixtral_image(rgb, width, height, pp.max_tokens);
   ImageInput out;
   out.grid = g;
+  if (pp.glimmer) {
+    // Select the nearest aspect ratio among floor/ceil pairs on the
+    // merged patch grid. Equal ratios prefer the larger valid canvas.
+    const double ratio = double(height) / width;
+    const double h = std::min(double(height) / g, std::sqrt(pp.max_tokens * ratio));
+    const double w = h / ratio;
+    double best = 1e30;
+    for (int rows : {std::max(1, int(h)), int(std::ceil(h))}) {
+      for (int cols : {std::max(1, int(w)), int(std::ceil(w))}) {
+        const int n = rows * cols;
+        const double err = std::abs(double(rows) / cols - ratio);
+        if (n > pp.max_tokens || err > best || (err == best && n <= out.tokens)) continue;
+        out.height = rows * g;
+        out.width = cols * g;
+        out.tokens = n;
+        best = err;
+      }
+    }
+    if (!out.tokens) throw std::invalid_argument("image aspect ratio exceeds the Glimmer grid budget");
+    out.rgb.resize(size_t(out.width) * out.height * 3);
+    resample(rgb, width, height, out.rgb.data(), out.width, out.height, out.width, true);
+    return out;
+  }
   if (pp.native_size) {
     // The content keeps its size. Past the token ceiling it is the largest
     // aspect-preserving size whose padded grid fits (the same search as the

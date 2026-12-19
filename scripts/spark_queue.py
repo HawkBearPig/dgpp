@@ -74,7 +74,7 @@ def probe(boot, labels):
             print(boot.d.name, label, rotation, engine["decode_steps"], "steps", flush=True)
 
 
-def read_phases(phases, labels):
+def read_phases(phases, labels, model=None):
     if [(p["label"], p["rotation"]) for p in phases] != [(k, i) for k in labels for i in ROTATIONS]:
         raise ValueError("missing or reordered queue phases")
     outputs, cells = [], {}
@@ -85,7 +85,7 @@ def read_phases(phases, labels):
             raise ValueError("queued workload or request failed")
         for j, reply in enumerate(req):
             if reply.get("endpoint") == "/v1/completions":
-                expected[j] = serve_load.completion_prompt(k, expected[j])
+                expected[j] = serve_load.completion_prompt(k, expected[j], model)
             check_class_output(k, reply)
         if [r["prompt_sha256"] for r in req] != [hashlib.sha256(v.encode()).hexdigest() for v in expected]:
             raise ValueError("queued workload or request failed")
@@ -140,7 +140,7 @@ def search(args):
         identity = serving.read_world(directory, cfg)
         if identities.setdefault(kind, identity) != identity:
             raise ValueError(f"{kind} executable or source changed")
-        runs.append(read_phases(serving.load(directory / "queue.json"), args.classes))
+        runs.append(read_phases(serving.load(directory / "queue.json"), args.classes, cfg["model"]))
     result = dict(binaries=identities, boots=BOOTS, comparison=compare(runs, args.classes))
     if args.run:
         serving.save(args.out / "audit.json", result)
