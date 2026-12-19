@@ -62,7 +62,10 @@ struct Ring {
   // fragments per warp. Three stages leave room for the double A tile.
   // In the fused gate/up projection three stages leave room for two
   // resident thread blocks. Their async copies also cover the A reads.
-  static constexpr int stages = BM == 128 || SwiGLU ? 3 : (W8 || K == 5120 ? 4 : 3);
+  // NemoChonk's 32-row tile fits six stages in 80,640 bytes. The
+  // extra copies in flight help even on the few tiles of a draft.
+  static constexpr int stages = BM == kMoeA8w4LatentRows ? 6 :
+                                BM == 128 || SwiGLU ? 3 : (W8 || K == 5120 ? 4 : 3);
   static constexpr size_t a_codes = size_t(BM) * kARow;
   using Scale = std::conditional_t<async_scales, uint32_t, uint16_t>;
   static constexpr size_t a_scales = size_t(BM) * sizeof(Scale);
