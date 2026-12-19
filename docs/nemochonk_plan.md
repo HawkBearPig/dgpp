@@ -58,6 +58,13 @@ at the end of the paired segments, so each queue pair needs room for
 16 stripes (two segments of 32 slots divided among four ranks). The
 bus raises smaller requested windows to 16 and logs both values.
 
+Each peer has 64 staging stripes. A paired launch uses at most 32,
+so the next segment can stage in the other half while the network
+drains the previous sends. Each lane tracks the last send for each half.
+A half becomes reusable when every lane has retired its own sends from
+it. The flight still drains all sends before returning. The receive
+credits and placement checks are unchanged.
+
 For prefill batches of at least 512 rows the latent and shared sums
 can travel separately. An event after the routed branch releases the
 latent buffer to the bus while the shared expert computes both products.
@@ -72,6 +79,11 @@ The first budget is 1,024. The family accepts multiples of 1,024 through
 model allocation. The cuBLASLt plan still uses the original 2,048-row
 reference shape so even short prompts keep the same reduction order.
 The causal selector still switches at 2,048 tokens.
+
+At 512 or more rows, the residual update and its one or two readers
+move pairs of adjacent BF16 columns. Each lane keeps separate even and
+odd FP32 sums of squares. The two sums meet after the other four warp
+reduction steps, preserving the reduction order of the scalar kernel.
 
 In captured decode, the mixer and shortcut read the incoming residual
 in the same kernel launch. Each uses its own weights. A second CUDA
@@ -163,9 +175,14 @@ The picker reads the resulting logits at the original row position.
 
 The three-token chain generates two proposals after a scalar pass checks
 fewer than two. A packed pass uses the same rule on the mean number
-checked per graph slot. A pass that checks two can produce three again.
-The fixed feed stride leaves room for all three. The next pass only
-reads the proposals that the last graph generated.
+checked per graph slot. With up to four requests, the third pass covers
+the whole group once the mean reaches two. At that threshold, larger
+groups run a third pass on half the slots rounded up, plus one slot per
+additional verification row, capped at the graph's request count. The
+scheduler orders requests by the depth just chosen. Ties favor slots
+whose previous proposal was shorter. The first two passes can therefore
+restore a slot's full depth. Both the picker and the graph feed use the
+same limit. The next pass only reads proposals the last graph generated.
 
 The schedule for sampled proposals uses completed passes of
 the same request. For each position, the engine counts how often the
@@ -174,6 +191,15 @@ It adds one success and one failure to smooth the estimate. It caps each
 fraction at the preceding prefix's survival probability, then divides
 by that probability to get a conditional estimate. These counts reset
 when the slot closes. They never depend on the pending proposal.
+
+With `engine.lookup_draft` enabled, an unconstrained sampled request can
+use a complete continuation from committed prompt and output tokens.
+The match must reach `lookup_nstrong`. Its selection is independent of
+the neural draws. The verifier and the host fallback treat each replaced
+proposal as a point mass, including when the lookup and neural token
+happen to coincide. Greedy requests may also use weaker matches on
+agreement. The sampled path avoids partial replacement because later
+neural draws depend on their original prefix.
 
 ## Draft vocabulary search
 
@@ -197,10 +223,19 @@ and prefill still use the entire output matrix.
 
 The paged pool holds K, V, the two scales of each and one 128-wide index
 key with its scale. Prefill through 2,048 tokens uses every causal key.
-Rows beyond that threshold use the sparse selector. The eight index heads
-are padded to the 32-head selector's input with zeros. Decode uses split
-attention. A prefill span of at least 128 rows uses a warp per query to
-share K/V reads among its eight local heads. Select this path for each
+Rows beyond that threshold use the sparse selector. In decode the
+normalization kernel gates the two BF16 index projections when all
+queries fit the dense prefix. Index keys are written at every position.
+The FP8 selector scores 16 keys against eight heads in each warp. Up to
+four consecutive queries from one request share each index tile. A
+second kernel selects from the score keys and radix histograms, with
+the original token position breaking ties. Refinement uses one block
+per query, with 1,024 threads through eight rows, 512 through 32 and
+256 for larger groups. Prefill scores up to 96 queries per launch.
+
+Decode uses split attention. A prefill span of at least 128 rows uses
+a warp per query to share K/V reads among its eight local heads. Select
+this path for each
 request before coalescing neighbors so the batch's total length cannot
 change the softmax reduction order for a short prompt. Keep projection
 groups of 32 rows or fewer separate as well. Their tensor-core dispatch
@@ -248,8 +283,11 @@ by the supplied bandwidth. Each active expert reads two local matrices
 of 1,536 by 1,792 elements with one scale byte per 32 packed 4-bit
 weights. The model uses the mean distinct expert count in each shape
 and includes the lossless decode matrices, raw BF16 slices and draft
-screen. Omitting the log leaves expert bytes and the read estimate
-unset. Cache hits, repeated loads, BF12 outliers, rescore candidates,
+screen. The estimate includes both BF16 index projections by default.
+Pass `--short-context` for traces where every target and draft query
+stays within the first 2,048 tokens. Mixed traces may overestimate
+projection traffic. Omitting the log leaves expert bytes and the read
+estimate unset. Cache hits, repeated loads, BF12 outliers, rescore candidates,
 activation and state traffic can all change actual memory traffic.
 Use `read_fraction` to compare the estimated read time with the mean
 graph span. Hardware counters are needed to measure DRAM utilization.

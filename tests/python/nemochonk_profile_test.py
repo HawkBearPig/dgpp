@@ -36,6 +36,15 @@ class ProfileTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             profile.route_means(["NemoChonk routes slots=1 rows=1 calls=1 experts=11"])
 
+    def test_short_index_and_compact_chain(self):
+        shape = profile.Shape(8, 24, (8, 8, 4), True, True)
+        means = {(8, 24): 95, (0, 8): 45, (0, 4): 21}
+        dense, routed = profile.weights(shape, means)
+        short, same = profile.weights(shape, means, short_context=True)
+        self.assertEqual(dense - short, 15 * 5632 * (1024 + 8) * 2)
+        self.assertEqual(routed, same)
+        self.assertEqual(routed, (36 * 95 + 2 * 45 + 21) * 2 * 1536 * 1792 * 17 / 32)
+
     def test_replay_boundary(self):
         with sqlite3.connect(":memory:") as db:
             db.executescript("""

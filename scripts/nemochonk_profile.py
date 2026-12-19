@@ -81,14 +81,16 @@ def route_means(lines):
     return {k: v["experts"] / v["calls"] for k, v in sums.items()}
 
 
-def weights(shape, means):
+def weights(shape, means, short_context=False):
     """Read demand on one rank with the deployed lossless decode companions."""
     h, latent, inner, vocab = 5632, 1536, 1792, 65536
     packed = 1.5
     # GDP Q/K/V and gate with coefficients, plus a BF16 K=640 output.
     gdp = h * ((128 + 384 + 192 + 68) * 10 * packed + 640 * 2)
-    # Sparse Q/K/V, index K/Q, output and BF16 index weights.
-    sparse = h * ((2048 + 256 + 256 + 128 + 1024 + 2048) * packed + 8 * 2)
+    # A short replay still writes the index keys. Any query beyond the
+    # dense prefix enables both raw BF16 index projections for the pass.
+    index = 0 if short_context else h * (1024 + 8) * 2
+    sparse = h * (2048 + 256 + 256 + 128 + 2048) * packed + index
     dense_ffn = 2 * h * h * packed
     shared = 2 * h * inner * packed
     quarter = (512 + 2 * latent) * h * 2 / 4
@@ -118,7 +120,7 @@ def graphs(db):
             yield shape, kernels
 
 
-def summarize(db, means, read_gbs):
+def summarize(db, means, read_gbs, short_context=False):
     groups = collections.defaultdict(list)
     for shape, kernels in graphs(db):
         times = intervals(kernels)
@@ -129,7 +131,7 @@ def summarize(db, means, read_gbs):
         groups[shape].append(times)
     for shape, samples in sorted(groups.items()):
         avg = {name: statistics.mean(s[name] for s in samples) for name in samples[0]}
-        dense, routed = weights(shape, means)
+        dense, routed = weights(shape, means, short_context)
         span = avg["span_ms"]
         ref = (dense + routed) / (read_gbs * 1e6) if routed is not None else None
         yield dict(**shape._asdict(), replays=len(samples), **avg,
@@ -143,6 +145,8 @@ def main():
     parser.add_argument("sqlite", type=Path)
     parser.add_argument("--rank-log", type=Path, help="same run, rank zero with DGPP_NEMO_ROUTE_COUNTS=1")
     parser.add_argument("--read-gbs", type=float, required=True, help="measured sustained GB/s on this rank")
+    parser.add_argument("--short-context", action="store_true",
+                        help="all target and draft queries in the capture stay within 2,048 tokens")
     args = parser.parse_args()
     if not math.isfinite(args.read_gbs) or args.read_gbs <= 0:
         parser.error("read bandwidth must be positive and finite")
@@ -153,10 +157,10 @@ def main():
         if not means:
             parser.error("rank log contains no route counts")
     with sqlite3.connect(args.sqlite.resolve().as_uri() + "?mode=ro", uri=True) as db:
-        rows = list(summarize(db, means, args.read_gbs))
+        rows = list(summarize(db, means, args.read_gbs, args.short_context))
     if not rows:
         parser.error("no complete NemoChonk decode graphs found, capture CUDA graphs at node granularity")
-    print(json.dumps(dict(read_gbs=args.read_gbs, graphs=rows), indent=2))
+    print(json.dumps(dict(read_gbs=args.read_gbs, short_context=args.short_context, graphs=rows), indent=2))
 
 
 if __name__ == "__main__":
