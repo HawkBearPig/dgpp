@@ -135,6 +135,18 @@ void qsa_select_from_keys(const uint64_t* keys_ws, int64_t ws_stride, const int6
                           int rows, int select_k, int kpool, int max_selected,
                           int32_t* topk_out, int32_t* out_counts, cudaStream_t stream);
 
+// Exact prefill scoring and selection with one uint32 score per visible pool.
+// The workspace needs rows * visible_pool_bound scores; the bound must cover
+// every row. Pool ids are implicit and restored when breaking ties.
+// When non-null, candidates needs rows * qsa_prefill_candidate_stride entries.
+int64_t qsa_prefill_candidate_stride(int64_t pools, int select_k);
+void qsa_prefill_index(const uint16_t* q, int64_t q_row_stride, const int32_t* req_ids,
+                       const int64_t* pos, int rows, const int32_t* block_tables,
+                       int blocks_per_request, const uint16_t* index_cache, int pools_per_block,
+                       int heads, int dim, int kpool, uint32_t* scores, int64_t visible_pool_bound,
+                       int select_k, int max_selected, int32_t* topk_out, int32_t* out_counts,
+                        cudaStream_t stream, bool pair_queries = false, uint64_t* candidates = nullptr);
+
 // Listed GQA attention partials: one block per (row, split, head group of
 // hpb heads sharing a kv head); q bf16 rows of local_heads x dim (row
 // stride q_row_stride, heads contiguous); caches as paged_kv_append writes
