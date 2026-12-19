@@ -23,6 +23,7 @@
 #include "moe_padding_fixture.hpp"
 #include "models/dsv4/model.hpp"
 #include "models/dsv41/model.hpp"
+#include "models/glimmer/forward.hpp"
 #include "models/glm/forward.hpp"
 #include "models/glm/route_audit.hpp"
 #include "models/glm4/forward.hpp"
@@ -507,6 +508,14 @@ DGPP_TEST(shared_prefill_mimo) {
     return std::make_unique<MimoModel>(cfg, dir, 256, 2048, MimoResidency::Resident,
                                       nullptr, 0, 1, 4, mtp, 16, LatentFormat::kBf16, compact);
   }, cfg.vocab_size);
+}
+DGPP_TEST(shared_prefill_glimmer) {
+  const std::string dir = "glimmer_fixture";
+  auto cfg = GlimmerConfig::load(dir);
+  cfg.native = true;
+  check<GlimmerModel>([&](bool, bool compact) {
+    return std::make_unique<GlimmerModel>(cfg, dir, 512, 4096, nullptr, 0, 1, 4, 32, compact);
+  }, cfg.vocab_size, 1, true, false, false);
 }
 DGPP_TEST(shared_prefill_minimax) {
   const std::string dir = "minimax_fixture";

@@ -20,7 +20,7 @@ import time
 from pathlib import Path
 
 from data_paths import data_dir, require_file
-from bench_stream import read_completion
+from bench_stream import probe_messages, read_completion
 
 
 def get(host, port, path, *, timeout=60):
@@ -66,7 +66,7 @@ UNSUPPORTED_THINKING_SWITCH = {"seen": False}
 
 
 def ask(host, port, model, prompt, no_think=False):
-    payload = {"model": model, "messages": [{"role": "user", "content": prompt}],
+    payload = {"model": model, "messages": probe_messages(model, prompt),
                "max_tokens": 1, "temperature": 0, "stream": True,
                "stream_options": {"include_usage": True}}
     if no_think and not UNSUPPORTED_THINKING_SWITCH["seen"]:

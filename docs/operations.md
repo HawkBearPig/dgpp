@@ -7,6 +7,12 @@ Other model templates use the same launcher with their own memory and
 engine settings. See the [configuration reference](configuration.md) for
 settings, defaults and their effects.
 
+The [Muse Glimmer templates](model_cards/Muse-Glimmer-1.5-30B-NVFP4.md)
+use the NVFP4 assistant checkpoint on every rank. Use BF16 KV and native
+activations. The two-bit screen selects proposals for target verification.
+Use `reasoning_effort` on chat requests. The template rejects
+`enable_thinking`.
+
 The [NemoChonk Flash template](model_cards/NemoChonk-Flash-422B-A24B-Preview.md)
 uses Mistral's consolidated shards and Tekken tokenizer. Allow room for
 a local resident image of about 66 GiB per rank during initial staging.

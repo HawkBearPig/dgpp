@@ -85,6 +85,14 @@ int main(int argc, char** argv) {
       const std::string uri =
           "data:video/" + std::string(extension) + ";base64," + dgpp::encode_base64(bytes);
       if (std::string_view(extension) == "mp4") mp4 = uri;
+      // Glimmer selects an even frame count with floor(linspace) and
+      // keeps one temporal pair per attention segment.
+      const auto glimmer = dgpp::serve::prepare_video(
+          source(uri, 1), "video_url", dgpp::kMaxRequestImageBytes, dgpp::serve::VideoProcessor::Glimmer);
+      require(glimmer.segments.size() == 2 && glimmer.timestamps == std::vector<double>{0, 3},
+              "Glimmer temporal groups and timestamps");
+      pixels(glimmer.segments[0], {0, 3});
+      pixels(glimmer.segments[1], {6, 9});
       auto video = dgpp::serve::prepare_minimax_video(source(uri, 1), "video_url");
       require(video.segments.size() == 1 && video.timestamps == std::vector<double>{0, 2, 4.5},
               "uniform whole-clip sampling and odd-frame timestamps");

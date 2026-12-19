@@ -477,7 +477,7 @@ constexpr size_t screen_mma_smem(int rows, int k) {
          static_cast<size_t>(rows) * 8;
 }
 
-template <int G8>
+template <int G8, bool Panel = false>
 __global__ void __launch_bounds__(kScreenMmaThreads) head_screen_screen_mma_kernel(
     const uint32_t* __restrict__ codes, const float* __restrict__ step, const int8_t* __restrict__ xq,
     const float* __restrict__ xmeta, int n, int k, int row0, int rows_in, int nb, float* __restrict__ bmax) {
@@ -486,7 +486,11 @@ __global__ void __launch_bounds__(kScreenMmaThreads) head_screen_screen_mma_kern
   constexpr int kAhead = 8;  // code words in flight a lane
   extern __shared__ __align__(16) uint8_t smm[];
   int8_t* sx8 = reinterpret_cast<int8_t*>(smm);
-  int* sacc = reinterpret_cast<int*>(smm + static_cast<size_t>(R) * k);
+  // Long hidden states cannot stage even eight rows in 48 KiB.
+  // Stream 256 columns at a time, padded by a four-word bank shift.
+  // Every group still accumulates the exact same integer dot product.
+  const int pitch = Panel ? kAhead * 32 + 16 : k;
+  int* sacc = reinterpret_cast<int*>(smm + static_cast<size_t>(R) * pitch);
   float* red = reinterpret_cast<float*>(sacc + R * kB);
   float* sxs = red + 4 * R;
   int* ssum = reinterpret_cast<int*>(sxs + R);
@@ -496,7 +500,9 @@ __global__ void __launch_bounds__(kScreenMmaThreads) head_screen_screen_mma_kern
     const uint32_t* src = reinterpret_cast<const uint32_t*>(xq + static_cast<size_t>(row0) * k);
     uint32_t* dst = reinterpret_cast<uint32_t*>(sx8);
     const int words = R * k / 4, live = rows_in * k / 4;
-    for (int i = t; i < words; i += kScreenMmaThreads) dst[i] = i < live ? src[i] : 0u;
+    if constexpr (!Panel) {
+      for (int i = t; i < words; i += kScreenMmaThreads) dst[i] = i < live ? src[i] : 0u;
+    }
     if (t < R) {
       sxs[t] = t < rows_in ? xmeta[(row0 + t) * 4 + 0] : 0.f;
       ssum[t] = t < rows_in ? static_cast<int>(xmeta[(row0 + t) * 4 + 1]) : 0;
@@ -511,6 +517,16 @@ __global__ void __launch_bounds__(kScreenMmaThreads) head_screen_screen_mma_kern
     // (lanes 0..15) or of chunk 2 m + 1.
     const uint32_t* mine = codes + static_cast<size_t>(b) * (k / 16) * kB + warp * 16 + (lane & 15) + (lane >> 4) * kB;
     for (int m = 0; m < steps; m += kAhead) {
+      if constexpr (Panel) {
+        __syncthreads();
+        for (int i = t; i < R * 16; i += kScreenMmaThreads) {
+          const int r = i / 16, offset = (i % 16) * 16;
+          const auto* src = xq + static_cast<size_t>(row0 + r) * k + m * 32 + offset;
+          auto* dst = reinterpret_cast<uint4*>(sx8 + r * pitch + offset);
+          *dst = r < rows_in ? *reinterpret_cast<const uint4*>(src) : make_uint4(0, 0, 0, 0);
+        }
+        __syncthreads();
+      }
       uint32_t w[kAhead];
 #pragma unroll
       for (int u = 0; u < kAhead; ++u) w[u] = m + u < steps ? __ldcs(mine + static_cast<size_t>(m + u) * 2 * kB) : 0u;
@@ -522,10 +538,10 @@ __global__ void __launch_bounds__(kScreenMmaThreads) head_screen_screen_mma_kern
         const uint32_t a1 = (__shfl_sync(0xFFFFFFFFu, w[u], gi + 8) >> sh) & 0x03030303u;
         const uint32_t a2 = (__shfl_sync(0xFFFFFFFFu, w[u], gi + 16) >> sh) & 0x03030303u;
         const uint32_t a3 = (__shfl_sync(0xFFFFFFFFu, w[u], gi + 24) >> sh) & 0x03030303u;
-        const int kk = 32 * (m + u) + 4 * tid;
+        const int kk = 32 * ((Panel ? 0 : m) + u) + 4 * tid;
 #pragma unroll
         for (int g = 0; g < G8; ++g) {
-          const int8_t* xr = sx8 + static_cast<size_t>(8 * g + gi) * k + kk;
+          const int8_t* xr = sx8 + static_cast<size_t>(8 * g + gi) * pitch + kk;
           const uint32_t b0 = *reinterpret_cast<const uint32_t*>(xr);
           const uint32_t b1 = *reinterpret_cast<const uint32_t*>(xr + 16);
           asm volatile(
@@ -1115,6 +1131,20 @@ void launch_head_screen(const HeadScreen& s, const HeadScreenScratch& sc, const 
     head_screen_bf16_kernel<<<dim3(s.nb, (rows + 7) / 8), 256, 0, stream>>>(
         s.codes, s.step, s.n, s.k, reinterpret_cast<const uint32_t*>(s.bf16_rotation), rows, sc.bmax);
     DGPP_CUDA_OK(cudaGetLastError());
+  } else if (sums == HeadScreenSums::Auto && s.k == 6656 && rows > 4) {
+    for (int row0 = 0; row0 < rows; row0 += 32) {
+      const int count = std::min(32, rows - row0);
+      auto run = [&]<int Groups>() {
+        constexpr size_t bytes = screen_mma_smem(8 * Groups, 256 + 16);
+        static_assert(bytes <= kScreenSmemMax);
+        head_screen_screen_mma_kernel<Groups, true><<<s.nb, kScreenMmaThreads, bytes, stream>>>(
+            s.codes, s.step, sc.xq, sc.xmeta, s.n, s.k, row0, count, s.nb, sc.bmax);
+        DGPP_CUDA_OK(cudaGetLastError());
+      };
+      if (count <= 8) run.template operator()<1>();
+      else if (count <= 16) run.template operator()<2>();
+      else run.template operator()<4>();
+    }
   } else if (mma_rows > 0) {
     for (int row0 = 0; row0 < rows; row0 += mma_rows)
       screen_mma_chunk(s, sc, row0, std::min(mma_rows, rows - row0), stream);

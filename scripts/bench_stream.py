@@ -8,6 +8,23 @@ import re
 import time
 
 
+def probe_messages(model, prompt):
+    """Put the nonce before the first cacheable turn in a cold benchmark."""
+    # Glimmer inserts a cacheable 147-token system turn before user text.
+    # Move only the probe's reference sentence into that turn. Preserve the
+    # full request text and normal prefix caching on repeated documents.
+    if model == "meta-models/Muse-Glimmer-1.5-30B-NVFP4":
+        for start, split in (("Reference ", ". Summarize the following"),
+                             ("Context measurement ", ".\n"),
+                             ("Context ", ". Write numbers")):
+            if prompt.startswith(start):
+                reference, separator, rest = prompt.partition(split)
+                if separator:
+                    return [{"role": "system", "content": reference + "."},
+                            {"role": "user", "content": separator[2:] + rest}]
+    return [{"role": "user", "content": prompt}]
+
+
 def read_completion(response, clock=time.perf_counter, on_update=None):
     if response.status != 200:
         raise RuntimeError(f"HTTP {response.status}: {response.read(1024)!r}")

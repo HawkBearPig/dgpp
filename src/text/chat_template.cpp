@@ -584,6 +584,13 @@ class ExprParser {
       e->inverted = inv;
       ++pos_;
       e->kids.push_back(std::move(a));
+      // Identity with either boolean singleton is the corresponding
+      // strict boolean test, including for undefined namespace members.
+      if (e->name == "sameas") {
+        if (accept_kw("false")) e->name = "false";
+        else if (accept_kw("true")) e->name = "true";
+        else fail(line_, "sameas requires a boolean literal");
+      }
       bool known = false;
       for (const char* k : kTests)
         if (e->name == k) known = true;
@@ -645,7 +652,7 @@ class ExprParser {
       ++pos_;
       if (accept_sym("(")) parse_call_args(&e->kwargs, &e->kids);
       e->kids.insert(e->kids.begin(), std::move(a));  // kids[0] = filtered value
-      if (e->name != "capitalize" && e->name != "tojson" &&
+      if (e->name != "capitalize" && e->name != "lower" && e->name != "join" && e->name != "tojson" &&
           e->name != "replace" && e->name != "length" && e->name != "trim" &&
           e->name != "default" && e->name != "string" && e->name != "safe" &&
           e->name != "items" && e->name != "float" && e->name != "dictsort" &&
@@ -1834,15 +1841,33 @@ struct Renderer {
       for (const auto& entry : order) out.push_back(*entry.item);
       return Value::list_value(std::move(out));
     }
-    if (name == "capitalize") {
+    if (name == "join") {
+      if (v.kind() != Value::Kind::List || args.size() > 1 ||
+          (!args.empty() && args[0].kind() != Value::Kind::String) || !e.kwargs.empty())
+        fail(ctx_.line, "join: expected a list and optional string separator");
+      std::string out;
+      bool first = true;
+      for (const auto& elem : v.as_list()) {
+        if (!first && !args.empty()) {
+          check_string(out.size(), args.front().as_string().size());
+          out += args.front().as_string();
+        }
+        first = false;
+        const auto text = elem.to_output_string();
+        check_string(out.size(), text.size());
+        out += text;
+      }
+      return Value::string_value(std::move(out));
+    }
+    if (name == "capitalize" || name == "lower") {
       if (v.kind() != Value::Kind::String)
-        fail(ctx_.line, "capitalize: not a string");
+        fail(ctx_.line, "case filter: not a string");
       // ASCII case mapping (the effort values are ASCII; other bytes
       // pass through untouched).
       std::string s = v.as_string();
       if (!s.empty()) {
-        if (s[0] >= 'a' && s[0] <= 'z') s[0] = static_cast<char>(s[0] - 32);
-        for (size_t k = 1; k < s.size(); ++k)
+        if (name == "capitalize" && s[0] >= 'a' && s[0] <= 'z') s[0] = static_cast<char>(s[0] - 32);
+        for (size_t k = name == "lower" ? 0 : 1; k < s.size(); ++k)
           if (s[k] >= 'A' && s[k] <= 'Z')
             s[k] = static_cast<char>(s[k] + 32);
       }

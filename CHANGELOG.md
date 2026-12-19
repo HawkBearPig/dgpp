@@ -3,6 +3,15 @@
 The history by milestone. `PLAN.md` has the milestones' exit gates;
 project procedures and design guidance live in `docs/`.
 
+## v0.4.10 — 2026-12-19
+
+- Add [Muse Glimmer 1.5 30B NVFP4](docs/model_cards/Muse-Glimmer-1.5-30B-NVFP4.md)
+  on one, two and four GB10 nodes. Serve the native chat template, tool
+  calls, images and video with the matching NVFP4 block assistant.
+- Stream long activation rows through the two-bit draft screen, pair
+  dense NVFP4 gate and up projections, and split large four-rank
+  reductions into two stages.
+
 ## v0.4.9 — 2026-12-19
 
 - Add four-rank [NemoChonk Flash Preview inference](docs/model_cards/NemoChonk-Flash-422B-A24B-Preview.md)

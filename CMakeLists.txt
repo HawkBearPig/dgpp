@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(dgpp VERSION 0.4.9 LANGUAGES CXX)
+project(dgpp VERSION 0.4.10 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -225,6 +225,7 @@ add_library(dgpp_kernels STATIC
   src/kernels/dsv4_attn.cu
   src/kernels/qwen_mtp.cu
   src/kernels/dflash2.cu
+  src/kernels/glimmer.cu
   src/kernels/paged_kv_append.cu
   src/kernels/qsa.cu
   src/kernels/qsa_warp.cu
@@ -534,6 +535,16 @@ target_include_directories(dgpp_models_inkling2_layers PUBLIC ${CMAKE_CURRENT_SO
 target_link_libraries(dgpp_models_inkling2_layers
   PUBLIC dgpp_models_inkling2 dgpp_models_inkling2_loader dgpp_models_dflash2 dgpp_models_kv_pool dgpp_models_moe dgpp_models_glm dgpp_kernels CUDA::cudart)
 dgpp_set_common(dgpp_models_inkling2_layers)
+
+add_library(dgpp_models_glimmer STATIC
+  src/models/glimmer/forward.cpp
+  src/models/glimmer/loader.cpp
+  src/models/glimmer/vision.cpp
+  src/models/glimmer/image_prefill.cpp)
+target_include_directories(dgpp_models_glimmer PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(dgpp_models_glimmer PUBLIC dgpp_models_dflash2 dgpp_models_kv_pool dgpp_models_moe
+  dgpp_models_glm dgpp_kernels dgpp_loaders dgpp_device_ranges CUDA::cudart)
+dgpp_set_common(dgpp_models_glimmer)
 
 # The full GLM-5.3 model on the session core (docs/glm53_plan.md G5).
 add_library(dgpp_models_glm_dsa_layers STATIC
@@ -1073,6 +1084,7 @@ if(DGPP_ENABLE_IBV)
                                              dgpp_models_dory_layers dgpp_models_nemochonk
                                              dgpp_models_flint_layers dgpp_models_ergo_layers dgpp_models_minimax_layers
                                              dgpp_models_inkling2_layers
+                                             dgpp_models_glimmer
                                              dgpp_loaders dgpp_bus
                                              dgpp_serve CUDA::cudart
                                              Threads::Threads)
@@ -2132,6 +2144,21 @@ foreach(ERGO_DENSE 6 5 66555)
   set_tests_properties(ergo_forward_smoke_d${ERGO_DENSE} ergo_forward_reference_d${ERGO_DENSE}
     PROPERTIES DEPENDS ergo_forward_fixture_d${ERGO_DENSE})
 endforeach()
+
+add_executable(glimmer_forward_test tests/cuda/glimmer_forward_test.cpp)
+target_link_libraries(glimmer_forward_test PRIVATE dgpp_models_glimmer)
+dgpp_set_common(glimmer_forward_test)
+set(GLIMMER_FIXTURE ${CMAKE_CURRENT_BINARY_DIR}/glimmer_fixture)
+add_test(NAME glimmer_forward_fixture COMMAND glimmer_forward_test --write-fixture ${GLIMMER_FIXTURE})
+set_tests_properties(glimmer_forward_fixture PROPERTIES FIXTURES_SETUP glimmer_fixture)
+foreach(mode smoke generate decode)
+  add_test(NAME glimmer_forward_${mode} COMMAND glimmer_forward_test --${mode} ${GLIMMER_FIXTURE})
+  set_tests_properties(glimmer_forward_${mode} PROPERTIES FIXTURES_REQUIRED glimmer_fixture LABELS "gpu" RUN_SERIAL TRUE)
+endforeach()
+set_tests_properties(glimmer_forward_generate PROPERTIES FIXTURES_SETUP glimmer_outputs)
+add_test(NAME glimmer_forward_reference
+  COMMAND ${DSV41_PYTHON} ${CMAKE_CURRENT_SOURCE_DIR}/tests/cuda/glimmer_reference.py ${GLIMMER_FIXTURE})
+set_tests_properties(glimmer_forward_reference PROPERTIES FIXTURES_REQUIRED glimmer_outputs)
 
 add_executable(flint_forward_test tests/cuda/flint_forward_test.cpp)
 target_include_directories(flint_forward_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/tests/cuda)
@@ -3627,7 +3654,7 @@ set_tests_properties(mimo_native_mtp_test PROPERTIES LABELS "gpu" RUN_SERIAL TRU
 
 # Shared request lifetime and mixed execution across model architectures.
 add_executable(shared_prefill_test tests/cuda/shared_prefill_test.cpp tests/cuda/glm_tp_fixture.cpp)
-target_link_libraries(shared_prefill_test PRIVATE dgpp_models_glm_loader dgpp_models_glm4_layers
+target_link_libraries(shared_prefill_test PRIVATE dgpp_models_glimmer dgpp_models_glm_loader dgpp_models_glm4_layers
   dgpp_models_glm_dsa_layers dgpp_models_mimo_layers dgpp_models_qwen_layers
   dgpp_models_dsv4_layers dgpp_models_dsv41_layers dgpp_text CUDA::cudart Threads::Threads)
 dgpp_set_common(shared_prefill_test)
@@ -3685,7 +3712,7 @@ add_test(NAME minimax_scoring_probe COMMAND ${Python3_EXECUTABLE}
   ${CMAKE_CURRENT_SOURCE_DIR}/tests/cuda/minimax_scoring_probe.py
   --app $<TARGET_FILE:minimax_forward_check> --checkpoint-dir ${CMAKE_BINARY_DIR}/minimax_fixture)
 set_tests_properties(minimax_scoring_probe PROPERTIES FIXTURES_REQUIRED minimax_fixture LABELS "cuda")
-set_tests_properties(shared_prefill_test PROPERTIES FIXTURES_REQUIRED minimax_fixture)
+set_tests_properties(shared_prefill_test PROPERTIES FIXTURES_REQUIRED "minimax_fixture;glimmer_fixture")
 add_test(NAME minimax_forward_smoke COMMAND minimax_test --checkpoint-dir ${CMAKE_BINARY_DIR}/minimax_fixture --dump ${CMAKE_BINARY_DIR}/minimax_oracle)
 set_tests_properties(minimax_forward_smoke PROPERTIES FIXTURES_REQUIRED minimax_fixture FIXTURES_SETUP minimax_output LABELS "cuda")
 add_test(NAME minimax_native_forward_smoke COMMAND minimax_test --checkpoint-dir ${CMAKE_BINARY_DIR}/minimax_fixture

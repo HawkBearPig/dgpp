@@ -132,6 +132,24 @@ class ScriptReportsTest(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     fabric_logprob.load_run(directory, prefill=True)
 
+    def test_glimmer_cold_reference_precedes_the_system_boundary(self):
+        system = []
+        for tag in ("n2048-r0", "n2048-r1"):
+            prompt = serve_prefill_probe.prompt_prefix(tag) + "Sample."
+            messages = serve_prefill_probe.probe_messages("meta-models/Muse-Glimmer-1.5-30B-NVFP4", prompt)
+            self.assertEqual([m["role"] for m in messages], ["system", "user"])
+            self.assertEqual(" ".join(m["content"] for m in messages), prompt)
+            system.append(messages[0]["content"])
+            self.assertEqual(serve_prefill_probe.probe_messages("other", prompt),
+                             [{"role": "user", "content": prompt}])
+        self.assertNotEqual(*system)
+        for prompt in (serve_context_matrix.make_prompt(None, 0, "tag", 17),
+                       "Context measurement Muse-1.5, bucket 32768.\nParcel 1"):
+            messages = serve_context_matrix.probe_messages("meta-models/Muse-Glimmer-1.5-30B-NVFP4", prompt)
+            self.assertEqual(messages[0]["role"], "system")
+            self.assertEqual(messages[1]["role"], "user")
+            self.assertEqual(" ".join(m["content"] for m in messages), prompt.replace("\n", " "))
+
     def test_prefill_probe_requires_cold_isolated_metric_deltas(self):
         before = {"prompts_prefilled": 2, "prompt_tokens_computed": 100, "prefill_ms": 80.0}
         after = {"prompts_prefilled": 3, "prompt_tokens_computed": 120, "prefill_ms": 90.0}

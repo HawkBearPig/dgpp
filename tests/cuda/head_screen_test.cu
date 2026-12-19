@@ -477,7 +477,8 @@ void test_screen_sums() {
   };
   const int cap = 8, max_rows = 64;
   int cases = 0;
-  for (const Shape sh : {Shape{4096, 2304, false}, Shape{2048, 2048, true}, Shape{1000, 256, false}}) {
+  for (const Shape sh : {Shape{4096, 2304, false}, Shape{2048, 2048, true}, Shape{1000, 256, false},
+                         Shape{1000, 6656, false}}) {
     const Head h = make_head(100 + static_cast<uint64_t>(sh.k), sh.n, sh.k);
     uint16_t* d_bf16 = upload(h.bf16);
     void* storage = nullptr;
@@ -498,17 +499,18 @@ void test_screen_sums() {
     DGPP_CUDA_OK(cudaMalloc(&sb, scratch_bytes));
     const dgpp::HeadScreenScratch ref = dgpp::head_screen_scratch_carve(sa, max_rows, sh.k, s.nb, cap);
     const dgpp::HeadScreenScratch got = dgpp::head_screen_scratch_carve(sb, max_rows, sh.k, s.nb, cap);
-    // Sixteen rows a launch needs no wider bound at these widths. Thirty-two do.
+    // The 6656-wide screen streams panels under either shared-memory bound.
     for (const bool wide : {false, true}) {
       if (wide && !dgpp::head_screen_opt_in_wide()) {
         std::printf("[ .. ] screen sums: the device refused the wider shared-memory bound, 32 rows a launch not run\n");
         continue;
       }
-      for (const int rows : {8, 16, 32, 64}) {
+      for (const int rows : {7, 8, 16, 32, 51, 64}) {
         uint16_t* d_act = upload(form_rows(h, rows, 500 + static_cast<uint64_t>(rows)));
         dgpp::launch_head_screen(s, ref, d_act, static_cast<size_t>(sh.k), rows, dgpp::kHeadScreenDelta, nullptr,
                                  dgpp::HeadScreenSums::Dp4a);
         for (const dgpp::HeadScreenSums sums : {wide ? dgpp::HeadScreenSums::Mma32 : dgpp::HeadScreenSums::Mma16, dgpp::HeadScreenSums::Auto}) {
+          if (sh.k == 6656 && sums != dgpp::HeadScreenSums::Auto) continue;
           DGPP_CUDA_OK(cudaMemset(got.bmax, 0x5A, static_cast<size_t>(rows) * s.nb * 4));
           DGPP_CUDA_OK(cudaMemset(got.cand, 0x5A, static_cast<size_t>(rows) * cap * 4));
           dgpp::launch_head_screen(s, got, d_act, static_cast<size_t>(sh.k), rows, dgpp::kHeadScreenDelta, nullptr, sums);

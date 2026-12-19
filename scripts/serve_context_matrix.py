@@ -10,6 +10,7 @@ import hashlib
 import json
 from pathlib import Path
 
+from bench_stream import probe_messages
 from cluster_doctor import cache_root, cached_snapshot, checkpoint_text_asset
 from qwen_yarn_release_check import Lane, filler, save_record
 from site_env import cache_environment
@@ -81,8 +82,9 @@ def main():
             save_record(args.json_out, report)
             continue
         prompt = make_prompt(tokenizer, target, args.tag, report["seed"])
+        messages = probe_messages(args.model, prompt)
         for repeat in range(3):
-            answer = lane.ask(prompt, 256, timeout=14400)
+            answer = lane.ask(prompt, 256, timeout=14400, messages=messages)
             after = reconciled_metrics(lane.host, lane.port, before, [answer])
             delta = {name: after[name] - before[name] for name in COUNTERS}
             usage = answer["usage"]

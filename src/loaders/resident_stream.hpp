@@ -14,7 +14,7 @@
 //     (with int lm_vocab_begin, lm_vocab_count);
 //   using PresentMap = std::unordered_map<std::string, <dtype, shape>>;
 //   static const char* who();                   // "qwen loader"
-//   static uint64_t loader_format();            // the resident layout's version
+//   static uint64_t loader_format();            // or loader_format(const Config&) for mode-dependent layouts
 //   static int max_layer(const Config&);        // main layers + the draft
 //   static int main_layers(const Config&);      // the draft layers follow
 //   static std::vector<Expected> layer_table(const Config&, int layer);
@@ -547,7 +547,10 @@ template <class F>
 uint64_t ResidentLayerStream<F>::resident_image_key() const {
   uint64_t h = 1469598103934665603ull;
   h = fnv_mix(h, ResidentImage::kFormatVersion);
-  h = fnv_mix(h, F::loader_format());
+  if constexpr (requires { F::loader_format(cfg_); })
+    h = fnv_mix(h, F::loader_format(cfg_));
+  else
+    h = fnv_mix(h, F::loader_format());
   h = fnv_mix(h, static_cast<uint64_t>(world_));
   h = fnv_mix(h, static_cast<uint64_t>(rank_));
   h = fnv_mix(h, static_cast<uint64_t>(head_));

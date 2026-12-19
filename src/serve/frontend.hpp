@@ -123,6 +123,8 @@ class TextFrontend : public ModelFrontend {
     for (const minijson::Member& m : globals.members()) {
       members.emplace_back(m.key, dgpp::text::Value::from_minijson(m.value));
     }
+    if (markers_.glimmer_message.available())
+      members.emplace_back("bos_token", dgpp::text::Value::string_value("<|begin_of_text|>"));
     members.emplace_back("add_generation_prompt",
                          dgpp::text::Value::boolean(true));
     return tpl_->render(dgpp::text::Value::map_value(std::move(members)));

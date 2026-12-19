@@ -35,6 +35,17 @@
 
 namespace dgpp {
 
+struct MoeSegment;
+struct MoeExpertView;
+
+// Native W4A16 assistant. Six contiguous device views per layer, followed
+// by one per target feature tap. Each segment describes a single dense run.
+struct DFlash2Nvfp4 {
+  enum { Qkv, Kv, Output, Gate, Up, Down, Count };
+  const MoeExpertView* views = nullptr;
+  const MoeSegment* segments = nullptr;
+};
+
 // Everything the drafter reads from the host model. Bound once at
 // DFlash2Drafter::init (the model outlives the drafter; the callbacks
 // may close over the model).
@@ -58,6 +69,7 @@ struct DFlash2Host {
   int max_decode_rows = 0;  // the family's row ceiling (max(kDecodeRows, decode_rows, max_requests))
   int max_context = 0;      // the session's cache bound (the staging gates)
   int64_t position_limit = 0;  // the target config's position ceiling (the config cross-check's domain)
+  DFlash2Nvfp4 nvfp4;
   bool weights_fp8 = false; // engine.dflash_weights fp8
   bool native_activations = false;  // MiniMax MXFP8 projections, including context K/V.
   const RopeScaling* rope = nullptr;  // the target's ramp (null: the draft's own theta)

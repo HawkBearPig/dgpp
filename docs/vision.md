@@ -1,9 +1,9 @@
 # Image inputs
 
 GLM-5.3-Flash, Qwen3.8-Flash-Next, Qwen3.8-27B, MiniMax-M3.1-Flash,
-Inkling 2 Mini and NemoChonk Flash Preview accept images through
-`POST /v1/chat/completions`. The engine loads the checkpoint's BF16 vision
-encoder and projects image features into the language model's prompt. It
+Inkling 2 Mini, Muse Glimmer 1.5 and NemoChonk Flash Preview accept images through
+`POST /v1/chat/completions`. The engine runs the vision encoder in BF16
+and projects image features into the language model's prompt. It
 supports streaming, multiple choices
 and speculative drafting (MTP or the DFlash2 block drafter). Other model frontends reject image inputs until they have their own
 encoder integration.
@@ -73,6 +73,22 @@ delimiters are per-family data (`serve/image_inputs.hpp`,
 | Delimiters | `image_start_token_id` 154830, `image_token_id` 154854, `image_end_token_id` 154831 | `vision_start_token_id`, `image_token_id`, `vision_end_token_id` (248053, 248056, 248054), rendered from the tokenizer's own vocabulary | same ids (248053, 248056, 248054) |
 | Tower | 24 blocks, RMSNorm, SwiGLU, windowed attention, deepstack injections | 27 blocks, LayerNorm ε 1e-6, GELU MLP, full attention, 2-D axial RoPE with θ 10000, a learned 48×48 position table resampled bilinearly, `deepstack_visual_indexes: []` | same 27-block tower, merger to 5120 (the dense model's width) |
 | Where the rows enter | the embedding and the deepstack layers | the embedding only (no deepstack) | the embedding only (no deepstack) |
+
+[Muse Glimmer 1.5](model_cards/Muse-Glimmer-1.5-30B-NVFP4.md) uses
+14-pixel patches and merges two neighboring patches along each axis.
+The processor chooses the closest aspect ratio on a 28-pixel grid and
+resizes with Lanczos. Each still supplies both frames of a temporal pair.
+The template emits one marker per media part. The frontend expands it
+after tokenization, preserving the template's escaping of ordinary text.
+Each rank expands the mixed MXFP8 and NVFP4 vision weights once and
+reserves 3.89 GiB for the BF16 encoder, projector and workspace.
+
+With native video enabled, Glimmer accepts the same inline MP4 and WebM
+format as MiniMax. It samples uniformly at two frames per second by
+default, up to 600 frames, subject to the decoded request byte limit.
+Each temporal pair contributes a timestamp and up to 256 visual tokens.
+The first frame of each pair sets the timestamp. The video keeps its own
+delimiters and a separator between pairs.
 
 MiniMax-M3.1-Flash uses a 28-pixel grid, nearest-grid resize, a minimum
 four-token pixel budget and a maximum 576-token budget (672² pixels), as
@@ -160,8 +176,8 @@ other HTTP work. PNG/JPEG/WebP decoding does not apply EXIF orientation or color
 profiles. WebP supports lossy and lossless still images; alpha is composited
 on white before resizing, and animated WebP is unsupported. PDF file inputs
 still extract text only; page rasterization is not part of this feature.
-Audio inputs are unsupported. Video inputs are supported by MiniMax as
-described above; other families reject them.
+Audio inputs are unsupported. MiniMax and Muse Glimmer accept video as
+described above.
 
 Images of the same dimensions have identical placeholder token IDs but
 different embeddings. Cache lookups compare processed RGB pixels, geometry
