@@ -1235,7 +1235,7 @@ constexpr int kIndexWarpBytes = 16 * kE4Stride;
 constexpr int kIndexGroup = 4;
 __global__ void score_eight_kernel(const uint8_t* q, const float* weights, const int32_t* ids, const int64_t* pos,
                                    int rows, const int32_t* tables, int pages, const uint8_t* index, const float* scales,
-                                   int block, int topk, uint64_t* keys, int64_t stride, int32_t* histograms) {
+                                   int block, int topk, uint32_t* scores, int64_t stride, int32_t* histograms) {
   dgpp_pdl_wait();
   const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
   const int group = lane / 4, pair = lane % 4;
@@ -1320,9 +1320,9 @@ __global__ void score_eight_kernel(const uint8_t* q, const float* weights, const
         }
         if (pair == 0 && base + r < lengths[j]) {
           const float sum = __fadd_rn(__fadd_rn(even, odd), 0.f);
-          const uint64_t key = (uint64_t(~sortable_f32_dev(sum)) << kIdxBits) | uint64_t(base + r);
-          keys[(begin + j) * stride + base + r] = key;
-          atomicAdd(&hist[j][select_digit(key, kSelectTopShift, kSelectRadixBits)], 1);
+          const uint32_t score = ~sortable_f32_dev(sum);
+          scores[(begin + j) * stride + base + r] = score;
+          atomicAdd(&hist[j][score >> (32 - kSelectRadixBits)], 1);
         }
       }
     }
@@ -1706,7 +1706,15 @@ __global__ __launch_bounds__(kEight ? 1024 : 256) void select_decode_kernel(
       n_sel = int(visible);
       __syncthreads();
     } else {
-      const uint64_t* krow = keys_ws + int64_t(r) * keys_stride;
+      // For eight heads the token ID is implicit in the offset. Restore
+      // the complete tie-break key in registers on every radix pass.
+      const auto load_key = [&](int64_t p) -> uint64_t {
+        const int64_t i = int64_t(r) * keys_stride + p;
+        if constexpr (kEight)
+          return (uint64_t(reinterpret_cast<const uint32_t*>(keys_ws)[i]) << kIdxBits) | uint64_t(p);
+        else
+          return keys_ws[i];
+      };
       int32_t* ghist = hist_ws + int64_t(r) * kSelectHistBins;
       // The first digit's histogram, built by every block; consumed and
       // reset for the next call.
@@ -1746,7 +1754,7 @@ __global__ __launch_bounds__(kEight ? 1024 : 256) void select_decode_kernel(
 #pragma unroll
           for (int u = 0; u < kSelectScan; ++u) {
             const int64_t p = p0 + int64_t(u) * blockDim.x;
-            key[u] = p < visible ? krow[p] : 0ull;
+            key[u] = p < visible ? load_key(p) : 0ull;
           }
 #pragma unroll
           for (int u = 0; u < kSelectScan; ++u) {
@@ -1757,7 +1765,7 @@ __global__ __launch_bounds__(kEight ? 1024 : 256) void select_decode_kernel(
         __syncthreads();
       }
       // Gather: the row's selection as a bitmap of its pools, in the
-      // workspace. A warp reads 32 consecutive keys an iteration (krow's
+      // workspace. A warp reads 32 consecutive keys an iteration (the
       // index is the pool id), so the keys below the boundary bin are one
       // ballot — one word, written by its warp alone; the bin's keys go to
       // the candidate array, whose `remaining` smallest add their bits.
@@ -1787,7 +1795,7 @@ __global__ __launch_bounds__(kEight ? 1024 : 256) void select_decode_kernel(
 #pragma unroll
           for (int u = 0; u < kSelectScan; ++u) {
             const int64_t p = base0 + int64_t(u) * blockDim.x + glane;
-            key[u] = p < visible ? krow[p] : 0ull;
+            key[u] = p < visible ? load_key(p) : 0ull;
           }
 #pragma unroll
           for (int u = 0; u < kSelectScan; ++u) {
@@ -4747,8 +4755,8 @@ constexpr int kSelectMaxRows = 8;      // rows per launch: the kernel's shared-m
 constexpr int kSelectLayoutRows = 96;  // rows the workspace is laid out for: the decode batch's cap (the engine's kDecodeRowsMax; 96 since 2026-10-23 for sixteen DSpark slots, 64 for twelve earlier that day, 32 from 2026-09-14 for six)
 constexpr int kSelectDefaultGrid = 48;  // a block an SM: the scoring's shared memory leaves room for one
 size_t select_align256(size_t b) { return (b + 255) / 256 * 256; }
-size_t select_keys_bytes(int rows, int64_t pools) {
-  return select_align256(size_t(rows) * size_t(pools) * 8);
+size_t select_keys_bytes(int rows, int64_t pools, int heads) {
+  return select_align256(size_t(rows) * size_t(pools) * (heads == 8 ? sizeof(uint32_t) : sizeof(uint64_t)));
 }
 size_t select_hist_bytes(int rows) {
   return select_align256(size_t(rows) * kSelectHistBins * 4);
@@ -4760,7 +4768,7 @@ size_t select_bitmap_bytes(int rows, int64_t pools) {
 }
 }  // namespace
 
-size_t dsa_select_workspace_bytes(int max_rows, int64_t max_pools) {
+size_t dsa_select_workspace_bytes(int max_rows, int64_t max_pools, int heads) {
   if (max_rows <= 0 || max_rows > kSelectLayoutRows || max_pools <= 0)
     throw std::invalid_argument("dsa_select_workspace_bytes: rows in [1, 96], pools > 0");
   // Laid out for kSelectLayoutRows rows regardless of max_rows:
@@ -4772,7 +4780,7 @@ size_t dsa_select_workspace_bytes(int max_rows, int64_t max_pools) {
   // partial best[] fill, stale shared-memory pool ids expanded into token
   // ids, and the listed attention reading an unmapped page.)
   (void)max_rows;
-  return select_keys_bytes(kSelectLayoutRows, max_pools) + select_hist_bytes(kSelectLayoutRows) +
+  return select_keys_bytes(kSelectLayoutRows, max_pools, heads) + select_hist_bytes(kSelectLayoutRows) +
          select_bitmap_bytes(kSelectLayoutRows, max_pools);
 }
 
@@ -4798,7 +4806,7 @@ void dsa_select_decode(const void* q_fp8, const float* w_folded,
   uint64_t* keys_ws = static_cast<uint64_t*>(select_ws);
   // The histograms at the workspace's fixed offset (dsa_select_workspace_bytes).
   int32_t* hist_ws = reinterpret_cast<int32_t*>(
-      static_cast<char*>(select_ws) + select_keys_bytes(kSelectLayoutRows, ws_max_pools));
+      static_cast<char*>(select_ws) + select_keys_bytes(kSelectLayoutRows, ws_max_pools, heads));
   // The rows' selection bitmaps behind the histograms, at the same fixed layout.
   uint32_t* bitmap_ws = reinterpret_cast<uint32_t*>(
       reinterpret_cast<char*>(hist_ws) + select_hist_bytes(kSelectLayoutRows));
@@ -4808,7 +4816,8 @@ void dsa_select_decode(const void* q_fp8, const float* w_folded,
     select_counter_reset_kernel<<<rows * 4, 256, 0, stream>>>(counter_ws, hist_ws, rows * kSelectHistBins);
     score_eight_kernel<<<dim3(stripes, rows), 256, 0, stream>>>(
         static_cast<const uint8_t*>(q_fp8), w_folded, req_ids, pos, rows, block_tables, blocks_per_request,
-        static_cast<const uint8_t*>(index_k), index_scale, pools_per_block, select_k, keys_ws, ws_max_pools, hist_ws);
+        static_cast<const uint8_t*>(index_k), index_scale, pools_per_block, select_k,
+        static_cast<uint32_t*>(select_ws), ws_max_pools, hist_ws);
     const size_t smem = select_tail_bytes(false, select_k);
     // Refinement scans the score keys with one block per query. Small
     // batches need more warps per block to keep those reads in flight.

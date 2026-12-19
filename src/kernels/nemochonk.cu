@@ -551,6 +551,22 @@ __global__ void causal_kernel(const int64_t* pos, int32_t* selected, int32_t* co
   if (!threadIdx.x) counts[t] = n;
   for (int i = threadIdx.x; i < n; i += blockDim.x) selected[t * topk + i] = i;
 }
+__global__ void pack_selected_kernel(const int32_t* selected, uint16_t* packed) {
+  dgpp_pdl_wait();
+  for (int j = threadIdx.x; j < topk; j += blockDim.x) {
+    const int i = blockIdx.x * topk + j;
+    packed[i] = static_cast<uint16_t>(selected[i]);
+  }
+}
+__global__ void finish_selected_kernel(const uint16_t* packed, int32_t* selected, int32_t* counts) {
+  dgpp_pdl_wait();
+  if (!threadIdx.x) counts[blockIdx.x] = topk;
+  if (!packed) return;
+  for (int j = threadIdx.x; j < topk; j += blockDim.x) {
+    const int i = blockIdx.x * topk + j;
+    selected[i] = packed[i];
+  }
+}
 __global__ void cast_kernel(const float* x, B* out, int count) {
   dgpp_pdl_wait();
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -564,6 +580,14 @@ void append(const Batch& b, SparseCache c, Index x, bool select, cudaStream_t s)
 }
 void causal_list(const Batch& b, int32_t* selected, int32_t* counts, cudaStream_t s) {
   causal_kernel<<<b.rows, 256, 0, s>>>(b.pos, selected, counts);
+}
+void pack_selected(const int32_t* selected, uint16_t* packed, int rows, cudaStream_t s) {
+  pack_selected_kernel<<<rows, 256, 0, s>>>(selected, packed);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+void finish_selected(const uint16_t* packed, int32_t* selected, int32_t* counts, int rows, cudaStream_t s) {
+  finish_selected_kernel<<<rows, 256, 0, s>>>(packed, selected, counts);
+  DGPP_CUDA_OK(cudaGetLastError());
 }
 void cast_rows(const float* x, B* out, int count, cudaStream_t s) {
   cast_kernel<<<(count + 255) / 256, 256, 0, s>>>(x, out, count);

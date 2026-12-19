@@ -138,7 +138,7 @@ struct Work {
     selected = take<int32_t>(n * topk);
     counts = take<int32_t>(n);
     counter = take<int32_t>(2);
-    selector = take<uint8_t>(dsa_select_workspace_bytes(96, tokens));
+    selector = take<uint8_t>(dsa_select_workspace_bytes(96, tokens, 8));
     gemm = take<uint8_t>(gemm_bytes);
     down = take<B>(n * latent);
     fc2 = take<float>(n * routes * latent);
@@ -464,7 +464,8 @@ void routed(const Weights& layer, const Work& w, const Batch& b, B* out, cudaStr
 
 template <class Matmul>
 void sparse(const Weights& r, const Work& w, Batch b, const SparseCache& p, IGemm& gemm, const Matmul& matmul,
-            bool select, bool fill_only, RowRun run, cudaStream_t s, int draft_groups = 0) {
+            bool select, bool fill_only, RowRun run, cudaStream_t s, int draft_groups = 0,
+            const IndexPlan& plan = {}) {
   const int n = b.rows;
   // The three narrow K/V and index projections share the query launch.
   // Keep the per-span dispatch for mixed prefill and skip Q on cache fills.
@@ -515,12 +516,35 @@ void sparse(const Weights& r, const Work& w, Batch b, const SparseCache& p, IGem
     run.T = draft_groups;
   }
   if (select) {
-    for (int t = 0; t < b.rows; t += 96) {
-      dsa_select_decode(w.q8 + t * 8 * 128, w.folded + t * 8, b.ids + t, b.pos + t,
-                        std::min(b.rows - t, 96), p.table, p.blocks, p.index, p.scales,
-                        block, 8, 128, topk, 1, topk, w.selected + t * topk, w.counts + t,
-                        w.selector, int64_t(p.blocks) * block, w.counter, 0, s, true);
+    const auto score = [&](int first, int rows) {
+      for (int t = first; t < first + rows; t += 96) {
+        dsa_select_decode(w.q8 + t * 8 * 128, w.folded + t * 8, b.ids + t, b.pos + t,
+                          std::min(first + rows - t, 96), p.table, p.blocks, p.index, p.scales,
+                          block, 8, 128, topk, 1, topk, w.selected + t * topk, w.counts + t,
+                          w.selector, int64_t(p.blocks) * block, w.counter, 0, s, true);
+      }
+    };
+    int next = 0;
+    for (const auto& shard : plan.shards) {
+      score(next, shard.first - next);
+      // The attention output is dead until cast_rows below. Borrow it
+      // for short IDs and exchange longer IDs directly in place.
+      static_assert(topk <= sparse_heads * 256);
+      const bool narrow = shard.words == topk;
+      for (const auto& span : shard.owned) {
+        score(span.first, span.rows);
+        if (narrow) pack_selected(w.selected + span.first * topk, w.attn + span.first * topk, span.rows, s);
+      }
+      auto* dest = w.selected + shard.first * topk;
+      auto* wire = narrow ? w.attn + shard.first * topk : reinterpret_cast<uint16_t*>(dest);
+      plan.boundary->settle();
+      DGPP_CUDA_OK(cudaStreamSynchronize(s));
+      if (!plan.bus->all_gather(wire, shard.rows, shard.words))
+        throw std::runtime_error("NemoChonk: bulk index gather unavailable after dealing rows");
+      finish_selected(narrow ? wire : nullptr, dest, w.counts + shard.first, shard.rows, s);
+      next = shard.first + shard.rows;
     }
+    score(next, b.rows - next);
   } else {
     causal_list(b, w.selected, w.counts, s);
   }
@@ -696,6 +720,7 @@ Model::Outputs Model::run_rows(const RowRun& run) {
   int rec = 0, idx = 0;
   B* prepared = nullptr;
   const Columns columns(boundary_, rank_, n, run.capture);
+  const IndexPlan index_plan(run, boundary_, rank_);
   // At prefill widths one block per token is enough to retain all
   // three streams through the next read. Decode needs the wider grid.
   const bool fuse = n >= 128;
@@ -748,7 +773,7 @@ Model::Outputs Model::run_rows(const RowRun& run) {
         gdp(batch, g, w.attn, s);
         ++rec;
       } else {
-        sparse(r, w, batch, pool_.view(idx++), gemm, matmul, select, false, run, s);
+        sparse(r, w, batch, pool_.view(idx++), gemm, matmul, select, false, run, s, 0, index_plan);
       }
       update = stage(hidden);
       matmul(w.attn, r["attention.wo.weight"], update, hidden, kind == 'M' ? heads * 64 : sparse_heads * 256);

@@ -408,13 +408,36 @@ void test_index_gate() {
   }
 }
 
+void test_index_exchange() {
+  constexpr int rows = 3;
+  Buffer<int32_t> ids(rows * topk), out(rows * topk), counts(rows);
+  Buffer<uint16_t> wire(rows * topk);
+  for (int i = 0; i < rows * topk; ++i) ids[i] = 65536 - rows * topk + i;
+  ids[0] = 0;
+  pack_selected(ids, wire, rows, nullptr);
+  finish_selected(wire, out, counts, rows, nullptr);
+  sync();
+  check(!std::memcmp(ids.ptr, out.ptr, rows * topk * sizeof(int32_t)), "unsigned index round trip");
+  for (int i = 0; i < rows; ++i) {
+    check(counts[i] == topk, "unsigned index count");
+    counts[i] = -1;
+  }
+  out[0] = 1048575;
+  finish_selected(nullptr, out, counts, rows, nullptr);
+  sync();
+  check(out[0] == 1048575, "wide index preservation");
+  for (int i = 0; i < rows; ++i) check(counts[i] == topk, "wide index count");
+}
+
 void test_index_selection(int rows, int pages) {
   const int tokens = pages * block;
   Buffer<int32_t> ids(rows), table(pages * 2), counts(rows), selected(rows * topk), counter(2);
   Buffer<int64_t> pos(rows);
   Buffer<uint8_t> index(tokens * 128), q(rows * 1024), padded(rows * 4096);
   Buffer<float> scales(tokens), w(rows * 8), padded_w(rows * 32);
-  Buffer<uint8_t> scratch(dsa_select_workspace_bytes(rows, tokens));
+  const size_t compact_bytes = dsa_select_workspace_bytes(rows, tokens, 8);
+  Buffer<uint8_t> scratch(dsa_select_workspace_bytes(rows, tokens)), compact(compact_bytes);
+  check(dsa_select_workspace_bytes(rows, tokens) - compact_bytes == 96ull * tokens * 4, "index scratch size");
   std::mt19937 rng(412);
   auto code = [&] { return uint8_t((rng() & 128) | (rng() % 113)); };
   for (int i = 0; i < 2 * pages; ++i) table[i] = (i * 17 + i / pages) % pages;
@@ -432,20 +455,20 @@ void test_index_selection(int rows, int pages) {
     auto run = [&](int h) {
       dsa_select_decode(h == 8 ? q.ptr : padded.ptr, h == 8 ? w.ptr : padded_w.ptr, ids, pos, n,
                         table, pages, index, scales, block, h, 128, topk, 1, topk, selected, counts,
-                        scratch, tokens, counter, 0, nullptr, true);
+                        h == 8 ? compact.ptr : scratch.ptr, tokens, counter, 0, nullptr, true);
       sync();
     };
     run(32);
     std::vector<int> expected(selected.ptr, selected.ptr + n * topk);
-    std::vector<uint8_t> keys(scratch.ptr, scratch.ptr + n * tokens * sizeof(uint64_t));
-    DGPP_CUDA_OK(cudaMemset(scratch, 0xa5, dsa_select_workspace_bytes(rows, tokens)));
+    DGPP_CUDA_OK(cudaMemset(compact, 0xa5, compact_bytes));
     run(8);
     for (int r = 0; r < n; ++r) {
       check(counts[r] == std::min(int(pos[r] + 1), topk), "eight-head count");
       if (pos[r] >= topk) {
-        const size_t start = r * tokens * sizeof(uint64_t);
-        check(!std::memcmp(scratch.ptr + start, keys.data() + start, (pos[r] + 1) * sizeof(uint64_t)),
-              "eight-head composite scores");
+        const auto* keys = reinterpret_cast<const uint64_t*>(scratch.ptr) + r * tokens;
+        const auto* scores = reinterpret_cast<const uint32_t*>(compact.ptr) + r * tokens;
+        for (int p = 0; p <= pos[r]; ++p)
+          check(keys[p] == ((uint64_t(scores[p]) << 21) | uint64_t(p)), "eight-head composite scores");
       }
       check(!std::memcmp(selected.ptr + r * topk, expected.data() + r * topk, counts[r] * sizeof(int)),
             "eight-head selection");
@@ -592,6 +615,7 @@ int main() try {
   test_gdp();
   test_experts();
   test_index_gate();
+  test_index_exchange();
   test_index_selection(96, 145);
   test_index_selection(9, 2048);
   test_draft_selection();

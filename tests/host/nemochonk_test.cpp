@@ -6,6 +6,7 @@
 
 #include "loaders/architecture.hpp"
 #include "loaders/hf_cache.hpp"
+#include "models/nemochonk/attention.hpp"
 #include "models/nemochonk/forward.hpp"
 #include "models/nemochonk/loader.hpp"
 #include "serve/nemochonk_frontend.hpp"
@@ -14,6 +15,53 @@
 namespace {
 void check(bool ok, const char* message) {
   if (!ok) throw std::runtime_error(message);
+}
+
+void check_index_plan() {
+  using namespace dgpp::nemo;
+  struct Stripes : dgpp::BoundaryReducer {
+    void reduce(uint16_t*, int, int) override {}
+    BoundaryReducer* prefill_shards() override { return this; }
+    bool gather_dealt(int rows, size_t) const override { return rows >= 600; }
+    int gather_owner(int t, int, size_t, int world) const override { return (t / 64 + 1) % world; }
+  } bus;
+  // A decoder, a short context, two long readers separated by a
+  // transport-ineligible one and a short tail, in the same walk.
+  const int32_t lens[] = {4, 768, 640, 512, 681, 17};
+  const int64_t pos[] = {12345, 0, 65536 - 640, 32768, 65537 - 681, 99000};
+  dgpp::RowRun run;
+  run.T = 2622;
+  run.span_lens = lens;
+  run.span_pos0 = pos;
+  run.num_spans = 6;
+  run.decode_spans = 1;
+  std::vector<int> visits(run.T);
+  for (int rank = 0; rank < ranks; ++rank) {
+    IndexPlan plan(run, &bus, rank);
+    check(plan.shards.size() == 2, "index span eligibility");
+    const auto& a = plan.shards[0];
+    const auto& b = plan.shards[1];
+    check(a.first == 772 && a.rows == 640 && a.words == topk, "unsigned index boundary");
+    check(b.first == 1924 && b.rows == 681 && b.words == 2 * topk, "wide index boundary");
+    for (const auto& shard : plan.shards)
+      for (const auto& range : shard.owned)
+        for (int i = range.first; i < range.first + range.rows; ++i) {
+          check(bus.gather_owner(i - shard.first, shard.rows, shard.words, ranks) == rank, "index stripe owner");
+          ++visits.at(i);
+        }
+  }
+  for (int i = 0; i < run.T; ++i)
+    check(visits[i] == ((i >= 772 && i < 1412) || (i >= 1924 && i < 2605)), "index query coverage");
+  run = {};
+  run.pos0 = 8192;
+  run.T = 1024;
+  check(IndexPlan(run, &bus, 0).shards.size() == 1, "scalar index plan");
+  check(IndexPlan(run, nullptr, 0).shards.empty(), "index without transport");
+  run.decode = true;
+  check(IndexPlan(run, &bus, 0).shards.empty(), "decode must stay local");
+  run.decode = false;
+  run.capture = true;
+  check(IndexPlan(run, &bus, 0).shards.empty(), "capture must stay local");
 }
 
 void check_tools(const dgpp::text::Tokenizer& tok) {
@@ -55,6 +103,7 @@ void check_tools(const dgpp::text::Tokenizer& tok) {
 }  // namespace
 
 int main(int argc, char** argv) try {
+  check_index_plan();
   using Flash = dgpp::nemo::Model;
   static_assert(Flash::last_chain_requests(3, 8, 23) == 8);  // only two passes
   static_assert(Flash::last_chain_requests(3, 8, 24) == 4);

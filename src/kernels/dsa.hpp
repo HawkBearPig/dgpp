@@ -259,7 +259,7 @@ void dsa_prepare_kernel_smem();
 //   block_tables: int32 [max_requests, blocks_per_request]; req_ids: [rows];
 //   pos: [rows]; topk_out: int32 [rows, max_selected] (-1 padded);
 //   out_counts: int32 [rows];
-//   select_ws: dsa_select_workspace_bytes(max_rows, ws_max_pools) bytes,
+//   select_ws: dsa_select_workspace_bytes(max_rows, ws_max_pools, heads) bytes,
 //     256-byte aligned; ws_max_pools is the pool capacity it was sized for
 //     (every row's visible count must fit);
 //   counter_ws: int32 [2] (the scoring ticket and the rows-done count).
@@ -271,7 +271,9 @@ void dsa_prepare_kernel_smem();
 // either way: the last `rows` to finish scoring each select one row). `relu` clamps each head's fp8 dot at zero before
 // its weight (the full GLM-5.3's indexer; GLM-5.3-Flash's sums the raw
 // dots) — the same clamp in the prefill select and the host oracle.
-size_t dsa_select_workspace_bytes(int max_rows, int64_t max_pools);
+// With eight heads the workspace stores exact 32-bit scores with implicit
+// pool IDs. Omitting heads reserves sufficient space for every variant.
+size_t dsa_select_workspace_bytes(int max_rows, int64_t max_pools, int heads = 0);
 // The last call's phase stamps (globaltimer ns, the last block's view):
 // [0] entry, [1] scoring done, [2] selection start, [3] selection total
 // over rows, [4] expansion total over rows, [5] exit. A diagnostic for

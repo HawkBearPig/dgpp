@@ -73,6 +73,10 @@ void combine(const float* x, const float* weights, const int32_t* order, const i
 void gdp(const Batch&, const Gdp&, B* out, cudaStream_t);
 void append(const Batch&, SparseCache, Index, bool select, cudaStream_t);
 void causal_list(const Batch&, int32_t* selected, int32_t* counts, cudaStream_t);
+// Full prefill lists only. A null packed source means the 32-bit IDs
+// arrived directly in selected, leaving just the row counts to set.
+void pack_selected(const int32_t* selected, uint16_t* packed, int rows, cudaStream_t);
+void finish_selected(const uint16_t* packed, int32_t* selected, int32_t* counts, int rows, cudaStream_t);
 void cast_rows(const float* x, B* out, int count, cudaStream_t);
 // Add the draft's shared expert to the four gathered output quarters.
 void add_columns(const B* wire, const B* shared, B* out, int rows, cudaStream_t);
