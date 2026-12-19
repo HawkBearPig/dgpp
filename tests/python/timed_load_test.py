@@ -131,6 +131,32 @@ class ReconciliationTest(unittest.TestCase):
         phase.assert_not_called()
         self.assertEqual(reports, [])
 
+    def test_phase_reports_draft_position_deltas_with_variable_depth(self):
+        def phase(*args):
+            args[-1].append({"concurrency": 4, "requests": self.requests})
+            return 42
+        prev = dict(depth=3, num_draft_tokens_per_pos_total=[40, 31, 27],
+                    num_accepted_tokens_per_pos_total=[36, 21, 15])
+        cur = dict(depth=3, num_draft_tokens_per_pos_total=[160, 91, 27],
+                   num_accepted_tokens_per_pos_total=[104, 52, 15])
+        self.reads(dict(self.before, spec_decode=prev), dict(self.done, spec_decode=cur))
+        reports = []
+        with patch.object(timed_load.serve_load, "phase", side_effect=phase), redirect_stdout(io.StringIO()) as log:
+            timed_load.TimedLoad().phase("host", 1, "model", 4, 320, False, 0, reports=reports)
+        self.assertEqual(reports[0]["engine"]["spec_decode"], {"attempts": [120, 60, 0], "accepts": [68, 31, 0]})
+        self.assertIn("p1 68/120 p2 31/60", log.getvalue())
+        self.assertNotIn("p3 0/0", log.getvalue())
+
+    def test_draft_counts_require_compatible_counters(self):
+        plain = {"spec_decode": {"depth": 0}}
+        self.assertIsNone(timed_load.draft_counts(plain, plain))
+        prev = dict(depth=1, num_draft_tokens_per_pos_total=[50], num_accepted_tokens_per_pos_total=[25])
+        for cur in (plain["spec_decode"], dict(prev, num_draft_tokens_per_pos_total=[]),
+                    dict(prev, num_accepted_tokens_per_pos_total=[24]),
+                    dict(prev, num_accepted_tokens_per_pos_total=[26])):
+            with self.subTest(cur=cur), self.assertRaises(RuntimeError):
+                timed_load.draft_counts({"spec_decode": prev}, {"spec_decode": cur})
+
     def test_unreconciled_phase_does_not_append_a_result(self):
         def phase(*args):
             args[-1].append({"concurrency": 4, "requests": self.requests})
