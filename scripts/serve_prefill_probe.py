@@ -20,7 +20,7 @@ import time
 from pathlib import Path
 
 from data_paths import data_dir, require_file
-from bench_stream import probe_messages, read_completion
+from bench_stream import GLIMMER_MODEL, probe_messages, read_completion
 
 
 def get(host, port, path, *, timeout=60):
@@ -49,6 +49,14 @@ def idle_metrics(host, port, timeout=0, completed_after=None):
         # scheduler snapshot. Wait for that snapshot only after our request;
         # measured_prefill still rejects work from any intervening request.
         time.sleep(0.01)
+
+
+def probe_nonce(model, tag, value):
+    # Glimmer can attach to any common prefix of at least one KV block
+    # inside a snapshot. A long deployment tag can span that first block.
+    if not tag:
+        return value
+    return f"{value}-{tag}" if model == GLIMMER_MODEL else f"{tag}-{value}"
 
 
 def prompt_prefix(nonce):
@@ -164,7 +172,7 @@ def main():
         words.extend(json.loads(line)["question"].split())
     rng = random.Random(args.seed)
     def nonce(value):
-        return f"{args.tag}-{value}" if args.tag else value
+        return probe_nonce(model, args.tag, value)
     calibration = calibrate_words(args.host, args.port, model, words, nonce("cal-0"), rng, args.no_think)
     tokens = calibration["calibration"]["usage"]["prompt_tokens"]
     per_word = calibration["tokens_per_word"]

@@ -538,7 +538,7 @@ nonempty object. The last object can be cut short by the token budget.
 These checks establish what was generated. They do not score correctness.
 Explicit `--think` runs are diagnostic.
 
-- Muse Glimmer puts the cold probe's reference sentence in the system turn. The model inserts a fixed system message before the user text, so varying only the user text would reuse 147 cached tokens. Every probe must report zero cached tokens and the full prompt length computed.
+- Muse Glimmer puts the cold probe's reference sentence in the system turn, with the sample or context bucket identifier ahead of the deployment tag. This avoids sharing a 64-token KV block inside the template's system message. Every cold probe must report zero cached tokens and the full prompt length computed.
 - Each concurrency phase uses distinct prompts. Different concurrency levels use different subsets of the same class corpus.
 - Engine rate is `1000 × (tokens_generated − prompts_prefilled) / step_ms`.
 - Decode latency is `step_ms / decode_steps`. Speculative decoding can commit several tokens per pass, so latency and token throughput describe different quantities.
