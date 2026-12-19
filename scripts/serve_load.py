@@ -191,6 +191,11 @@ def served_model(host, port):
     return ids[0]
 
 
+def code_prompt(task):
+    """The source prefix shared by the serving and ordered-admission probes."""
+    return f'"""{task}"""\n\nfrom __future__ import annotations\n\n'
+
+
 def stream_one(host, port, model, prompt, max_tokens, think, out, temperature=0, on_update=None, *,
                capture_request=False, code=False):
     try:
@@ -235,7 +240,7 @@ def _stream_one(host, port, model, prompt, max_tokens, think, out, temperature, 
                 # planning. Continue a source file instead. The header belongs
                 # to prefill and its bytes are included in the prompt hash.
                 endpoint = "/v1/completions"
-                prompt = f'"""{prompt}"""\n\nfrom __future__ import annotations\n\n'
+                prompt = code_prompt(prompt)
                 del body["messages"]
                 body["prompt"] = prompt
             else:

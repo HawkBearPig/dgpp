@@ -17,6 +17,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 import timed_load
+import serve_c1_probe
 
 
 def snapshot(prompts=10, tokens=100, **changes):
@@ -269,6 +270,13 @@ def serving_fixture(delayed, isolation_change=None, require_default_thinking=Fal
 
 
 class TimedLoadCliTest(unittest.TestCase):
+    def test_c1_probe_uses_the_same_code_fallback(self):
+        with serving_fixture(False, require_default_thinking=True) as (port, state):
+            task = timed_load.serve_load.CLASSES["code"][0]
+            sample = serve_c1_probe.measure("127.0.0.1", port, "fixture", task, 256, code=True)
+            self.assertEqual(state["requests"][0]["prompt"], timed_load.serve_load.code_prompt(task))
+            self.assertEqual(sample["decode_tokens"], 255)
+
     def test_code_fallback_prefills_the_task_and_measures_only_generated_source(self):
         with tempfile.TemporaryDirectory() as directory, serving_fixture(False, require_default_thinking=True) as (port, state):
             output = Path(directory) / "code.json"
