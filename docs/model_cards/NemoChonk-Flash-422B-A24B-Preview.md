@@ -23,6 +23,10 @@ The 40 recurrent layers also keep fixed-size state per active slot and
 verification row. Budget separately for prefix snapshots, workspaces,
 graph storage and staging. Check the memory plan on the intended nodes.
 
+The four-rank template sets `engine.bulk_pace_gbps` to 32 per queue pair
+for prefill on the two-rail GB10 cluster. On a different fabric, omit
+the override to derive the rate from the port speed and topology.
+
 ## Numerical behavior
 
 The [reference implementation](https://github.com/mistral/Mistral5-NemoChonk-Preview/tree/16916ca8d880553d3fa46e40715654c1b6d2f2c3)
@@ -63,9 +67,8 @@ the verifier corrects for the difference between the two distributions.
 This setting favors small batches. A full batch or a math-heavy workload
 can benefit from setting the multiplier to `1.0`.
 
-With `engine.mtp_verify` set to
-`block`, the verifier decides the accepted prefix jointly. Set it to
-`token` for sequential probability ratio tests.
+With `engine.mtp_verify` set to `block`, the verifier decides the accepted
+prefix jointly. Set it to `token` for sequential probability ratio tests.
 
 The template enables `engine.mtp_schedule_drawn`. The scheduler uses
 acceptance counts from the request's completed passes to choose how many
