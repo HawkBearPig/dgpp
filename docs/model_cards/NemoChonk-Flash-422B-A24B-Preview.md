@@ -60,3 +60,59 @@ plus one delimiter per row.
 
 For how the projections, residuals and reductions fit together, see the
 [implementation notes](../nemochonk_plan.md).
+
+## Four-node serving results
+
+One [serving campaign](../benchmarks.md#workload-and-timing) ran on four
+DGX Spark GB10 nodes with two RoCE rails from 2026-12-18 23:58 to
+2026-12-19 00:17 UTC. It used the template above as shipped, including
+three draft tokens per step and eight slots. To repeat the campaign with
+the same `cfg`, run
+
+```sh
+python3 scripts/serve_campaign.py run --config "$cfg" \
+  --phases serving,prefill,api,transcripts,plain \
+  --out benchmarks/results/nemochonk-four
+```
+
+| Build and weights | Revision or SHA-256 |
+|---|---|
+| dgpp source | `7b2c9ef133b70cc2c1bcaa7e7251655b0f3a3391` |
+| Release server binary | `01c30e4d998fdc6979aef95cd8ae44a66e22047d6c7baaa7cd9a869d67096b8d` |
+| Checkpoint | `5941d164b2d55751022d52304750b9878eafac29` |
+
+### Decode
+
+Each cell gives the median aggregate tokens per second over three greedy
+repetitions. Only engine decode steps count. The timer excludes queueing,
+prefill and the first token generated during prefill. All 225 requests
+reached the 256-token cap.
+
+| Concurrent requests | Prose | Code | JSON | Math | Chat |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 40.65 | 37.64 | 37.46 | 47.70 | 30.84 |
+| 2 | 66.30 | 63.02 | 59.36 | 79.74 | 57.93 |
+| 4 | 105.67 | 100.85 | 101.93 | 106.53 | 86.58 |
+| 8 | 156.59 | 142.93 | 145.85 | 160.77 | 129.58 |
+
+### Cold prefill
+
+Each median covers three distinct prompts submitted one at a time.
+All twelve probes reported zero cached tokens.
+
+| Target tokens | Actual prompt tokens | Median seconds |
+|---:|---:|---:|
+| 512 | 511–530 | 0.375 |
+| 2,048 | 2,062–2,085 | 1.210 |
+| 8,192 | 8,307–8,318 | 4.689 |
+| 32,768 | 33,309–33,441 | 19.605 |
+
+Both the default and plain launches ran the recorded binary with zero
+process swap on every rank. Rank operation streams matched within each
+launch. The fabric was otherwise idle. Production was already stopped
+and remained stopped. Rank 0 had 18.78 GiB of device memory free after
+graph capture on the default launch.
+
+All nine API checks passed. Greedy transcripts matched with and without
+the draft layer in all five classes. The isolation probe produced the
+same 256 tokens alone and alongside seven other requests.
