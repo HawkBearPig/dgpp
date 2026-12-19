@@ -53,23 +53,68 @@ The stream-ordered reducer can start a prefill transfer as soon as the
 mixer records its event. The independent shortcut experts run while that
 transfer is in flight.
 
-Captured decode forks a second CUDA stream at the mixer output. With
-up to 16 rows each rank computes one quarter of the router and latent
-input projections, then the four ranks gather both in one message. The
-FP32 logits travel as pairs of 16-bit words. A second gather assembles
-the latent output projection. Both use the bus's existing partition
-exchange. Wider passes use local projections and overlap the full
-routed branch with the mixer reduction. Graph events join the streams
-before the shared branch reuses scratch.
+In captured decode, the mixer and shortcut read the incoming residual
+in the same kernel launch. Each uses its own weights. A second CUDA
+stream starts at the mixer output. For up to 29 rows, each rank computes
+one quarter of the router and latent input projections. The four ranks
+gather both in one message. The FP32 logits travel as pairs of 16-bit
+words. A second gather assembles the latent output projection.
+
+At 30 rows the 5,632-wide projection crosses the bus's two-stage
+reduction threshold. Wider passes use local projections and overlap
+the full routed branch with the mixer reduction. Graph events join
+the streams before the shared branch reuses scratch.
 
 The expert kernels use a 16 by 64 weight layout and 32-row tiles for
-the 1,536 and 1,792 inner dimensions. The GDP path groups the query,
-key, value and output-gate projections and precomputes the convolution
-and update coefficients before the recurrence. The lossless packed GEMV
-handles the 1,792-column shared output and 2,816-column draft fusion by
-reusing the first two partial steps' registers for the last 256 columns.
+the 1,536 and 1,792 inner dimensions. For up to 32 tokens each expert
+needs at most one tile. A single CUDA block builds the per-expert token
+masks, scans them for the row offsets and emits the tile list. The
+soft-capped squared ReLU and MXFP8 conversion share a kernel. Rounding
+the activation to BF16 before finding each 32-value group's maximum
+preserves the original codes and scales.
+
+The GDP path groups the query, key, value and output-gate projections.
+It precomputes the convolution and update coefficients before the
+recurrence. The lossless packed GEMV handles the 1,792-column shared
+output and 2,816-column draft fusion by reusing the first two partial
+steps' registers for the last 256 columns.
 The `mma_gemv_test` checks both widths against the original BF16 weights
 with FP32 and BF16 outputs.
+
+## Adaptive verification
+
+A greedy pass can check zero through three proposals after the pending
+token. The scheduler estimates prefix survival from the product of the
+draft probabilities. An extra verification row is worthwhile when its
+expected token gain exceeds what the engine could generate in the same
+time. The template models a step as 55 ms plus 1.9 ms per target row.
+Each rank updates its rate from the same committed token count and
+modeled time, so the ranks agree on the graph without exchanging timings.
+In a batch, the scheduler accounts for each request's remaining budget
+and recent progress, then packs the chosen prefixes into an available
+graph size.
+
+The graph's row spans and the physical request slots are independent.
+After a request finishes, a smaller graph can serve the remaining slots.
+Positions, recurrent state, proposals, RNG counters and confidence stay
+with the physical slot. A rollback restores the snapshot at the accepted
+row in the packed pass. Every accepted row updates the draft cache. Only
+the last accepted row of each request needs the draft output projection,
+experts and vocabulary scores.
+
+The three-token chain generates two proposals after a scalar pass checks
+fewer than two. A packed pass uses the same rule on the mean number
+checked per graph slot. A pass that checks two can produce three again.
+The fixed feed stride leaves room for all three. The next pass only
+reads the proposals that the last graph generated.
+
+The optional schedule for sampled proposals uses completed passes of
+the same request. For each position, the engine counts how often the
+target accepted the whole prefix among passes that checked that position.
+It adds one success and one failure to smooth the estimate. It caps each
+fraction at the preceding prefix's survival probability, then divides
+by that probability to get a conditional estimate. These counts reset
+when the slot closes. They never depend on the pending proposal.
 
 ## Attention, state and images
 
@@ -80,7 +125,9 @@ are padded to the 32-head selector's input with zeros. Decode uses split
 attention. A prefill span of at least 128 rows uses a warp per query to
 share K/V reads among its eight local heads. Select this path for each
 request before coalescing neighbors so the batch's total length cannot
-change the softmax reduction order for a short prompt.
+change the softmax reduction order for a short prompt. Keep projection
+groups of 32 rows or fewer separate as well. Their tensor-core dispatch
+threshold stays fixed when the draft depth changes.
 
 Recurrence snapshots contain the convolution
 history and FP32 matrices. An MTP proposal consumes the previous normalized
@@ -99,7 +146,11 @@ geometry are part of the prefix key.
 The prompt fixtures use mistral-common 2.0.0rc1 with the revision above.
 Run the `nemochonk_test` and `nemochonk_kernel_test` CTest cases for
 prompt IDs, routing, the first GDP update, chunked versus stepped state,
-FP8 cache scaling, patch ordering, projection gathers and bitwise
-equivalence of the two expert matrix layouts.
+FP8 cache scaling, patch ordering, projection gathers and bytewise
+comparisons of the expert tile maps, activation codes, scales and two
+expert matrix layouts. The scheduler cases in `unit_tests` cover the
+graph budget and row selection. The `glm_pick_test` CUDA cases exercise
+the shared sampler, confidence publication and rollback with reordered
+slots, unequal spans and padding.
 The [deployment notes](model_cards/NemoChonk-Flash-422B-A24B-Preview.md)
 cover launch and request defaults.

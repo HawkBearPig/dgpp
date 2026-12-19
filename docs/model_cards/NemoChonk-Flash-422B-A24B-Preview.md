@@ -44,12 +44,27 @@ the reference server's global cache setting.
 
 ## Speculative decoding
 
-The template proposes three tokens in sequence. The first proposal uses
+The template proposes up to three tokens in sequence. The first uses
 the target's normalized hidden state and the next token's embedding.
 Each later proposal uses the preceding draft's normalized hidden state.
 The target checks the proposals in one pass. With greedy sampling the
 engine keeps the matching prefix and emits the target's correction or
 bonus token. A pass can deliver one to four tokens per request.
+
+For greedy decoding the scheduler chooses how many proposals to check
+for each request. It uses the draft probabilities, recent throughput and
+remaining token budgets. Weak prefixes can also shorten the next chain
+to two proposals. A stronger prefix can restore the third. The default
+sampling path verifies the available drawn proposals with the probability
+ratio test. It leaves `engine.mtp_schedule_drawn` off. To try scheduling
+sampled requests, set this option to `true`. A chain that draws tokens
+uses acceptance counts from the request's completed passes. Using the
+current draw's probability to decide whether to check it would bias the
+ratio test.
+
+To use a fixed depth, set `engine.mtp_schedule` and
+`engine.mtp_schedule_per_request` to `false` and choose the depth with
+`engine.mtp_depth`.
 
 The default `engine.draft_head` is `exact`. To try the optional vocabulary
 filter, set `engine.draft_head` to `screen` and `engine.draft_head_blocks`
@@ -81,22 +96,28 @@ For how the projections, residuals and reductions fit together, see the
 ## Four-node serving results
 
 One [serving campaign](../benchmarks.md#workload-and-timing) ran on four
-DGX Spark GB10 nodes with two RoCE rails from 2026-12-18 23:58 to
-2026-12-19 00:17 UTC. It used the template above as shipped, including
-three draft tokens per step and eight slots. To repeat the campaign with
-the same `cfg`, run
+DGX Spark GB10 nodes with two RoCE rails on 2026-12-19 from
+01:37 to 01:54 UTC. It used the template above as shipped, including
+adaptive MTP with up to three proposals, the exact draft head and
+eight slots. The probe tag reuses the original cold prompts on a fresh
+launch. To repeat the campaign with the same `cfg`, run
 
 ```sh
 python3 scripts/serve_campaign.py run --config "$cfg" \
   --phases serving,prefill,api,transcripts,plain \
+  --probe-tag cluster_nemochonk-flash-422b-a24b-preview_mxfp4-bf16_w4-2026-12-18T23:58:54 \
   --out benchmarks/results/nemochonk-four
 ```
 
 | Build and weights | Revision or SHA-256 |
 |---|---|
-| dgpp source | `7b2c9ef133b70cc2c1bcaa7e7251655b0f3a3391` |
-| Release server binary | `01c30e4d998fdc6979aef95cd8ae44a66e22047d6c7baaa7cd9a869d67096b8d` |
+| dgpp source | `acc5ff831b6df14b4a9c95a39d8f5c74e3f93f8d` |
+| Release server binary | `11595d6468f6595f5e72dd6b8cdd647ac82e3452bb579fb97f208c62ff99822b` |
 | Checkpoint | `5941d164b2d55751022d52304750b9878eafac29` |
+
+The opt-in sampling changes in `d6e64ca4` followed this campaign.
+The results below use the default settings. The timed decode probes
+all used temperature zero.
 
 ### Decode
 
@@ -117,10 +138,28 @@ request-step.
 
 | Concurrent requests | Prose | Code | JSON | Math | Chat |
 |---:|---:|---:|---:|---:|---:|
-| 1 | 40.65 | 37.64 | 37.46 | 47.70 | 30.84 |
-| 2 | 66.30 | 63.02 | 59.36 | 79.74 | 57.93 |
-| 4 | 105.67 | 100.85 | 101.93 | 106.53 | 86.58 |
-| 8 | 156.59 | 142.93 | 145.85 | 160.77 | 129.58 |
+| 1 | 41.93 | 39.20 | 38.97 | 48.71 | 32.50 |
+| 2 | 68.70 | 65.11 | 62.09 | 82.24 | 61.29 |
+| 4 | 111.47 | 106.49 | 107.96 | 109.60 | 94.59 |
+| 8 | 167.01 | 156.79 | 157.13 | 170.49 | 143.72 |
+
+### Verification cost
+
+Each row combines five classes and three repetitions. The proposal and
+token counts are averages per active request in a decode step. The
+target also processes one mandatory row per request. Mean step time
+covers the entire batch, including drafting and collectives.
+
+| Concurrent requests | Proposals checked per request-step | Tokens delivered per request-step | Mean ms per step |
+|---:|---:|---:|---:|
+| 1 | 2.78 | 2.43 | 61.35 |
+| 2 | 2.63 | 2.55 | 70.93 |
+| 4 | 2.32 | 2.41 | 84.64 |
+| 8 | 1.79 | 2.21 | 104.36 |
+
+With one request, the prose prompt delivered 2.55 tokens per step and
+the code prompt delivered 2.43. Prose took 100 steps at 60.8 ms each
+to produce 255 decode tokens. Code took 105 steps at 62.0 ms each.
 
 ### Cold prefill
 
@@ -129,16 +168,17 @@ All twelve probes reported zero cached tokens.
 
 | Target tokens | Actual prompt tokens | Median seconds |
 |---:|---:|---:|
-| 512 | 511–530 | 0.375 |
-| 2,048 | 2,062–2,085 | 1.210 |
-| 8,192 | 8,307–8,318 | 4.689 |
-| 32,768 | 33,309–33,441 | 19.605 |
+| 512 | 511–530 | 0.374 |
+| 2,048 | 2,062–2,085 | 1.187 |
+| 8,192 | 8,307–8,318 | 4.601 |
+| 32,768 | 33,309–33,441 | 19.248 |
 
 Both the default and plain launches ran the recorded binary with zero
 process swap on every rank. Rank operation streams matched within each
 launch. The fabric was otherwise idle. Production was already stopped
-and remained stopped. Rank 0 had 18.78 GiB of device memory free after
-graph capture on the default launch.
+and remained stopped. Rank 0 had 17.17 GiB of device memory free after
+graph capture on the default launch. All 128 variants were recorded
+before serving began.
 
 All nine API checks passed. Greedy transcripts matched with and without
 the draft layer in all five classes. The isolation probe produced the
