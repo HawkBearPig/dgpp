@@ -1127,6 +1127,7 @@ struct NemoChonkFamily final : ServeFamily {
   const std::vector<int64_t>& eos_token_ids() const override { return eos; }
   int64_t block_tokens() const override { return dgpp::nemo::block; }
   int prefill_chunk_tokens() const override { return Model::prefill_chunk_tokens(); }
+  void set_prefill_chunk_tokens(int tokens) override { Model::set_prefill_chunk_tokens(tokens); }
   std::string pool_check(int64_t) const override { return ""; }
   const char* kv_format_name() const override { return "fp8"; }
   int64_t position_limit() const override { return dgpp::nemo::context; }

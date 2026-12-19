@@ -55,7 +55,12 @@ class Model : public SessionModel<Model> {
   static constexpr int next_chain_depth(int depth, int verified) {
     return depth == 3 && verified < 2 ? 2 : depth;
   }
-  static constexpr int prefill_chunk_tokens() { return 2048; }
+  static int prefill_chunk_tokens() { return chunk_tokens_; }
+  static void set_prefill_chunk_tokens(int tokens) {
+    if (tokens < 1024 || tokens > 4096 || tokens % 1024)
+      throw std::invalid_argument("NemoChonk: prefill chunk must be a multiple of 1024 from 1024 to 4096");
+    chunk_tokens_ = tokens;
+  }
   static constexpr size_t block_bytes(bool mtp) { return size_t(block) * (sparse_layers + mtp) * cache_bytes; }
   static MemoryPlan plan_memory(int rows, int64_t tokens, int slots, int decode, bool mtp);
   Model(const std::string& checkpoint, int rank, BoundaryReducer* reducer, int rows,
@@ -84,6 +89,7 @@ class Model : public SessionModel<Model> {
                     bool capture, int head_rows, int batch_requests, int hidden_row = 0);
 
  private:
+  inline static int chunk_tokens_ = 2048;
   struct Impl;
   std::unique_ptr<Impl> impl_;
   void apply_images(B* dst, int64_t start, int n);
