@@ -530,7 +530,7 @@ struct Columns {
 template <class Matmul, class Stage, class Fold>
 B* ffn(const Weights& r, auto& model, const Batch& batch, const B* routed_input, const Matmul& matmul,
        const Stage& stage, const Fold& fold, cudaStream_t s, Columns columns, const B* prepared = nullptr,
-       const B* next_query = nullptr) {
+       int next_mixer = -1) {
   // Both projections are independent TP partials. Carry them in one
   // message and normalize the latent only after the global sum. This
   // removes a synchronization at every MoE, including draft layers.
@@ -576,7 +576,10 @@ B* ffn(const Weights& r, auto& model, const Batch& batch, const B* routed_input,
   normalize(partial, r["routed_expert_norm.weight"], nullptr, w.down, batch.rows, latent, s);
   matmul(w.down, up, columns.bus ? w.a + offset * batch.rows : w.extra, cols, latent);
   if (columns.bus) {
-    if (next_query) model.prefetch(s, next_query, batch.rows, heads * 128, hidden, true);
+    if (next_mixer >= 0) {
+      const int q_cols = pattern[next_mixer] == 'M' ? heads * 128 : sparse_heads * 256;
+      model.prefetch(s, model.weights[next_mixer]["attention.wq.weight"], batch.rows, q_cols, hidden, true);
+    }
     columns.gather(w, false, s);
   }
   return update;
@@ -696,9 +699,8 @@ Model::Outputs Model::run_rows(const RowRun& run) {
         fold(update, hidden);
       }
     } else {
-      const B* next = kind == 'E' && columns.bus ? impl_->weights[i + 1]["attention.wq.weight"] : nullptr;
       update = ffn(r, *impl_, batch, kind == 'E' ? w.shortcut : nullptr, matmul, stage, fold, s, columns,
-                   prepared, next);
+                   prepared, i + 1);
       prepared = nullptr;
       if (kind == 'E') extra = w.extra;
     }

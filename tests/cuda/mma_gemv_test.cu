@@ -865,6 +865,19 @@ DGPP_TEST(mma_gemv_bf12_multi_is_bitwise_the_bf16_form) {
           gemm.set_decode_rows(8);
           gemm.set_decode_mma(true, dgpp::kBf12MaxRows + 1, 0);
           gemm.set_bf12_mma_multi(on == 1);
+          for (const auto& x : mx) {
+            const size_t bytes = size_t(x.n) * k * 2;
+            const void* view = nullptr;
+            size_t size = 0;
+            gemm.resident_view(x.w, bytes, m, &view, &size);
+            const size_t packed = dgpp::bf12_packed_bytes(x.n, k);
+            const bool uses_packed = dgpp::mma_gemv_bf12_accepts(x.m, m) ||
+                                     (on && dgpp::mma_gemv_bf12_multi_pays(packed));
+            require(uses_packed ? view == x.packed && size == packed : view == x.w && size == bytes,
+                    "prefetch must match the single-product decode dispatch" + at);
+            gemm.resident_view(x.w, bytes / 4, m, &view, &size);
+            require(view == x.w && size == bytes / 4, "first quarter must prefetch the original slice" + at);
+          }
           dgpp::GemmProduct products[3];
           for (int i = 0; i < 3; ++i) {
             void* dst = on == 1 ? mx[i].got : mx[i].off;
