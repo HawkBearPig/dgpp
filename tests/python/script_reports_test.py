@@ -211,7 +211,18 @@ class ScriptReportsTest(unittest.TestCase):
         result = bench_stream.read_completion(Response(), lambda: next(ticks))
         self.assertEqual((result['first'], result['last'], result['tokens'], result['chunks']), (2, 4, 7, 2))
         self.assertEqual(result['text'], 'two tokensthinkanswer')
+        self.assertEqual(result['content'], 'two tokensanswer')
         self.assertEqual(result['update_gaps_ms'], [2000])
+
+    def test_code_requires_a_visible_definition_and_no_hidden_work(self):
+        source = "import time\n\nclass Clock:\n    def now(self):\n        return time."
+        bench_stream.check_code({"text": source, "content": source})
+        bench_stream.check_code({"text": "Here is the module.\n```python\nasync def run("})
+        for bad in ({"text": source, "content": ""},
+                    {"text": "I would use def parse() to start."},
+                    {"text": source, "usage": {"completion_tokens_details": {"reasoning_tokens": 20}}}):
+            with self.subTest(bad=bad), self.assertRaises(RuntimeError):
+                bench_stream.check_code(bad)
 
     def test_live_stream_rejects_missing_usage_and_truncation(self):
         class Response:

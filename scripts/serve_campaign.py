@@ -57,6 +57,7 @@ import shlex
 import statistics
 import subprocess
 import sys
+from bench_stream import check_code
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 CLASSES = ("prose", "code", "json", "math", "chat")
@@ -336,6 +337,10 @@ def span(d):
 def serving_cells(d):
     """Per class and concurrency: the engine's decode-only rate and the wall rate (medians of the repetitions)."""
     phases = json.loads((d / "decode.json").read_text())["phases"]
+    for phase in phases:
+        if phase["class"] == "code":
+            for request in phase["requests"]:
+                check_code(request)
     cs = sorted({p["concurrency"] for p in phases})
     decode = {n: {c: statistics.median(p["engine"]["tokens_per_s"] for p in phases if p["class"] == c and p["concurrency"] == n)
                   for c in CLASSES} for n in cs}

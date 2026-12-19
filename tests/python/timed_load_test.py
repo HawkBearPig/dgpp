@@ -2,6 +2,7 @@
 """Counter publication regressions, with a fake clock and a local SSE fixture."""
 from contextlib import ExitStack, contextmanager, redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import hashlib
 import io
 import json
 import os
@@ -246,8 +247,10 @@ def serving_fixture(delayed, isolation_change=None, require_default_thinking=Fal
                 m["prompt_tokens"] += 20
                 m["prompt_tokens_computed"] += 20
                 state["pending_reads"] = 2 if delayed else 0
+            output = ({"text": "def parse(stream):\n    return list(stream)"}
+                      if self.path == "/v1/completions" else {"delta": {"content": text}})
             events = [
-                {"choices": [{"delta": {"content": text}, "finish_reason": None}]},
+                {"choices": [{**output, "finish_reason": None}]},
                 {"choices": [{"delta": {}, "finish_reason": "length"}],
                  "usage": {"prompt_tokens": 20, "completion_tokens": tokens}},
             ]
@@ -266,6 +269,28 @@ def serving_fixture(delayed, isolation_change=None, require_default_thinking=Fal
 
 
 class TimedLoadCliTest(unittest.TestCase):
+    def test_code_fallback_prefills_the_task_and_measures_only_generated_source(self):
+        with tempfile.TemporaryDirectory() as directory, serving_fixture(False, require_default_thinking=True) as (port, state):
+            output = Path(directory) / "code.json"
+            result = subprocess.run([
+                sys.executable, str(ROOT / "scripts/timed_load.py"), "127.0.0.1", str(port),
+                "--warm", "0", "--concurrency", "1", "--classes", "code", "--max-tokens", "256",
+                "--json-out", str(output)], cwd=directory, text=True, capture_output=True, timeout=20)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            body, = state["requests"]
+            self.assertNotIn("messages", body)
+            self.assertNotIn("chat_template_kwargs", body)
+            task = timed_load.serve_load.CLASSES["code"][0]
+            self.assertEqual(body["prompt"], f'"""{task}"""\n\nfrom __future__ import annotations\n\n')
+            phase, = json.loads(output.read_text())["phases"]
+            request, = phase["requests"]
+            self.assertEqual(request["endpoint"], "/v1/completions")
+            self.assertTrue(request["thinking_switch_unsupported"])
+            self.assertFalse(request["thinking"])
+            self.assertEqual(request["prompt_sha256"], hashlib.sha256(body["prompt"].encode()).hexdigest())
+            self.assertEqual(request["content"], "def parse(stream):\n    return list(stream)")
+            self.assertEqual(phase["engine"]["decode_tokens"], 255)
+
     def test_mixed_sweep_without_warmup_or_isolation(self):
         for flags in ([], ["--isolation", "1"]):
             with tempfile.TemporaryDirectory() as directory:
