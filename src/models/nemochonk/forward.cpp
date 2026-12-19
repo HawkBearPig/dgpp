@@ -549,12 +549,12 @@ void experts_partial(const Weights& r, const Work& w, const Batch& batch, const 
 // than a gather of their output columns. Every dot product still sees
 // all its inputs. The two input products share one gather.
 struct Columns {
-  BoundaryReducer* bus;
+  BoundaryReducer *bus, *bulk;
   bool graph;
   int rank, rows;
   Columns(BoundaryReducer* reducer, int rank, int rows, bool graph)
       : bus(graph && rows <= 32 && reducer->can_gather_quarters() ? reducer : nullptr),
-        graph(graph), rank(rank), rows(rows) {}
+        bulk(!graph && rows >= 512 ? reducer : nullptr), graph(graph), rank(rank), rows(rows) {}
   // The paired input is narrower than the hidden update. At 30–32
   // rows only the latter would cross the two-stage collective cutoff.
   bool gather_output() const { return bus && rows * hidden < 32 * 5120; }
@@ -576,9 +576,8 @@ template <class Matmul, class Stage, class Fold>
 B* ffn(const Weights& r, auto& model, const Batch& batch, const B* routed_input, const Matmul& matmul,
        const Stage& stage, const Fold& fold, cudaStream_t s, Columns columns, const B* prepared = nullptr,
        int next_mixer = -1) {
-  // Both projections are independent TP partials. Carry them in one
-  // message and normalize the latent only after the global sum. This
-  // removes a synchronization at every MoE, including draft layers.
+  // Decode carries the two TP partials in one message. Bulk prefill
+  // can start the latent sum while the shared expert is still running.
   const auto& w = model.w;
   const int message = hidden + (routed_input ? latent : 0);
   B* update = stage(message);
@@ -597,6 +596,7 @@ B* ffn(const Weights& r, auto& model, const Batch& batch, const B* routed_input,
   } else if (routed_input) {
     experts_partial(r, w, batch, routed_input, partial, matmul, s, model.counts(batch, columns.graph));
   }
+  if (routed_input && columns.bulk) DGPP_CUDA_OK(cudaEventRecord(model.experts_ready, s));
   // Run the shared expert beside the gather and routed branch. The
   // gather owns w.a, so borrow the completed mixer's key buffer. Only
   // this branch uses the GEMM workspace. Its output ends at partial.
@@ -617,9 +617,20 @@ B* ffn(const Weights& r, auto& model, const Batch& batch, const B* routed_input,
   const int offset = columns.gather_output() ? columns.rank * cols : 0;
   const auto* up = r["routed_expert_up_proj.weight"] + offset * latent;
   if (columns.graph) model.prefetch(s, up, batch.rows, cols, latent, true);
-  fold(update, message);
+  // The event fences only the producer of the buffer being reduced.
+  // Submit each reduction with the other branch's GEMMs already queued.
+  // Only one transfer is outstanding, and the buffers are disjoint.
+  if (columns.bulk) DGPP_CUDA_OK(cudaEventRecord(model.mixer_ready, s));
+  const bool overlap = columns.bulk &&
+      columns.bulk->begin_async_after(partial, batch.rows, latent, model.experts_ready);
+  if (overlap) columns.bulk->end_async();
+  else fold(update, message);
   normalize(partial, r["routed_expert_norm.weight"], nullptr, w.down, batch.rows, latent, s);
   matmul(w.down, up, columns.gather_output() ? w.a + offset * batch.rows : w.extra, cols, latent);
+  if (overlap) {
+    if (columns.bulk->begin_async_after(update, batch.rows, hidden, model.mixer_ready)) columns.bulk->end_async();
+    else fold(update, hidden);
+  }
   if (columns.gather_output()) {
     if (next_mixer >= 0) {
       const int q_cols = pattern[next_mixer] == 'M' ? heads * 128 : sparse_heads * 256;
