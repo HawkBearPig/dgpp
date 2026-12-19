@@ -294,7 +294,9 @@ Model::Model(const std::string& checkpoint, int rank, BoundaryReducer* reducer, 
     impl_->packed.finish(impl_->gemm, 1);
     impl_->packed.log_summary(rank, pack_seconds);
   }
-  if (mtp) impl_->draft_head.init(impl_->head(), max_decode_rows_, rank, stream_);
+  // The FFN input is dead at the draft head. Borrow it to keep even the
+  // auxiliary vocabulary search in BF16 without another allocation.
+  if (mtp) impl_->draft_head.init(impl_->head(), max_decode_rows_, rank, stream_, false, impl_->w.x);
   DGPP_CUDA_OK(cudaDeviceSynchronize());
 }
 Model::~Model() = default;

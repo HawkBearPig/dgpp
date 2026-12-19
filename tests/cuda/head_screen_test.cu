@@ -381,6 +381,33 @@ void run_case(const Case& cs, uint64_t seed) {
       DGPP_CUDA_OK(cudaFree(const_cast<uint16_t*>(m.raw)));
       DGPP_CUDA_OK(cudaFree(d_out2));
     }
+    if (form == 1 && (k == 5632 || n % 128 || rows == 1 || rows > 16)) {
+      // Exercise partial vocabulary blocks, partial eight-row tiles and
+      // the real draft width. Compare with the independent host layout.
+      DGPP_CUDA_OK(cudaMalloc(&s.bf16_rotation, size_t(rows) * k * sizeof(uint16_t)));
+      dgpp::head_screen_build_bf16(s, d_bf16, rot_seed, nullptr);
+      dgpp::launch_head_screen(s, sc, d_act, k, rows, dgpp::kHeadScreenDelta, nullptr);
+      const auto maxima = download(sc.bmax, size_t(rows) * nb);
+      const auto candidates = download(sc.cand, size_t(rows) * cap);
+      for (int r = 0; r < rows; ++r) {
+        std::vector<float> x(k);
+        for (int j = 0; j < k; ++j) x[j] = dgpp::bf16_bits_to_float(act[r * k + j]);
+        rotate_host(x, sign);
+        for (auto& v : x) v = dgpp::bf16_bits_to_float(dgpp::float_to_bf16_bits(v));
+        for (int b = 0; b < nb; ++b) {
+          double best = -INFINITY;
+          for (int i = b * 128; i < std::min(n, b * 128 + 128); ++i) {
+            double dot = 0;
+            for (int j = 0; j < k; ++j) dot += (host_codes[i * k + j] - 1.5) * x[j];
+            best = std::max(best, dot * step[i]);
+          }
+          require(std::abs(maxima[r * nb + b] - best) < 1.e-4 * (1. + std::abs(best)), "BF16 screen maximum");
+        }
+        const auto start = maxima.begin() + r * nb;
+        require(candidates[r * cap] == std::max_element(start, start + nb) - start, "BF16 best block");
+      }
+      DGPP_CUDA_OK(cudaFree(s.bf16_rotation));
+    }
     DGPP_CUDA_OK(cudaFree(d_out));
     DGPP_CUDA_OK(cudaFree(scratch));
     DGPP_CUDA_OK(cudaFree(storage));
@@ -595,6 +622,7 @@ int main() {
     run_case({512, 6144, 9, 4, true}, 7);     // the full GLM-5.3 width: 8 rows would stage exactly 48 KB (4-row chunks)
     run_case({512, 7168, 9, 4, true}, 8);     // a wider head (4-row screen chunks)
     run_case({1024, 5632, 8, 4, true}, 9);    // NemoChonk, one draft row per live slot
+    run_case({259, 384, 9, 2, true}, 10);     // half a CTA in the final rotation, partial last block
     test_screen_sums();
     test_screen_topk();
     std::printf("[ OK ] head_screen_test\n");

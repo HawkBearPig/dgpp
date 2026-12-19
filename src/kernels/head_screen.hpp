@@ -3,7 +3,7 @@
 // argmax (or the top of the distribution) of the vocabulary head, not every
 // logit, yet it streams the whole head — on Qwen3.8-Flash-Next 636 MB per
 // draft token, 2.6 ms of a 4 ms draft step at one node, read once per draft
-// in the chain. The screen replaces that read with three kernel nodes:
+// in the chain. The screen replaces that read with four kernel nodes:
 //
 //   prep     the hidden row through a fixed random-sign block-128 Walsh-
 //            Hadamard rotation, then int8 per row (the rotation spreads the
@@ -20,6 +20,10 @@
 //            the production row chains (fp8_gemv / bf16_gemv / bf12_gemv
 //            row_dots), every other logit -inf. The pick kernels then run
 //            unchanged on the masked row.
+//
+// Models providing bf16_rotation at build time keep the rotated row
+// in BF16. Tensor cores score the same four-level index with FP32
+// accumulation. Selection and exact candidate scoring are shared.
 //
 // Exactness: the draft only proposes; the verify reads the full head, so a
 // greedy transcript is bit for bit the exact head's whatever the screen
@@ -68,6 +72,9 @@ struct HeadScreen {
   int8_t* sign = nullptr;     // [k] the rotation's signs (+-1)
   float* rms_row = nullptr;   // [n] build scratch (each row's rounding rms)
   int n = 0, k = 0, nb = 0;
+  // Set before build for BF16 activation MMA. Borrows [k/8][rows][8]
+  // scratch and packs the same 2-bit codes in [nb][k/64][128][4].
+  uint16_t* bf16_rotation = nullptr;
 };
 size_t head_screen_bytes(int n, int k);
 // Carves the struct's arrays from `storage` (head_screen_bytes of device memory the caller owns).
