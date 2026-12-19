@@ -258,6 +258,21 @@ void test_experts() {
   sync();
   check(!std::memcmp(fc1.ptr, fc1.ptr + n * inner, n * inner * sizeof(B)), "MXFP4 up projection");
   check(!std::memcmp(fc2.ptr, fc2.ptr + n * latent, n * latent * sizeof(float)), "MXFP4 down projection");
+  Buffer<MoeTile> tiles(2);
+  Buffer<int32_t> count(1), rows(n);
+  tiles[0] = {0, 0};
+  tiles[1] = {0, kMoeA8w4LatentRows};
+  count[0] = 2;
+  for (int i = 0; i < n; ++i) rows[i] = n - i - 1;
+  std::fill_n(act.ptr, latent, 0);  // a zero group in the partial tile
+  Buffer<uint8_t> codes(n * inner), ref(n * inner), exp(n * inner / 32), ref_exp(n * inner / 32);
+  launch_moe_grouped_a8w4_bf16(act, latent, as, latent / 32, rows, seg, 1, n, views, 0,
+                               fc1, inner, inner, latent, nullptr, tiles, count, 2, true);
+  launch_nemochonk_relu2_mxfp8_rows(fc1, n, inner, ref, ref_exp, nullptr);
+  launch_nemochonk_moe_relu2(act, as, rows, seg, views, tiles, count, 2, codes, exp, nullptr);
+  sync();
+  check(!std::memcmp(exp.ptr, ref_exp.ptr, n * inner / 32), "fused expert E8M0 scales");
+  check(!std::memcmp(codes.ptr, ref.ptr, n * inner), "fused expert E4M3 codes");
 }
 
 void test_draft_selection() {

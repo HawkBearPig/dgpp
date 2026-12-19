@@ -95,7 +95,7 @@ struct Work {
   B *idx_q, *idx_k, *idx_w;
   int32_t *selected, *counts, *counter;
   void *selector, *gemm;
-  B *down, *fc1;
+  B* down;
   float *fc2, *logits, *weights;
   uint8_t *codes, *scales;
   int32_t *ids, *order, *gather, *tile_count;
@@ -134,7 +134,6 @@ struct Work {
     selector = take<uint8_t>(dsa_select_workspace_bytes(96, tokens));
     gemm = take<uint8_t>(gemm_bytes);
     down = take<B>(n * latent);
-    fc1 = take<B>(n * routes * inner);
     fc2 = take<float>(n * routes * latent);
     logits = take<float>(n * experts);
     weights = take<float>(n * routes);
@@ -413,10 +412,15 @@ void routed(const Weights& layer, const Work& w, const Batch& b, B* out, cudaStr
   build_moe_route_tiles(w.ids, b.rows, routes, experts, b.pos, w.gather, w.order, w.segments,
                         kMoeA8w4LatentRows, w.tiles, w.tile_count, s);
   const int cap = std::min(n, moe_tile_list_capacity(experts, n, kMoeA8w4LatentRows));
-  launch_mxfp8_quantize_rows(w.down, latent, b.rows, latent, w.codes, w.scales, s);
-  launch_moe_grouped_a8w4_bf16(w.codes, latent, w.scales, latent / 32, w.gather, w.segments, experts, b.rows,
-                               views, 0, w.fc1, inner, inner, latent, s, w.tiles, w.tile_count, cap, true);
-  launch_nemochonk_relu2_mxfp8_rows(w.fc1, n, inner, w.codes, w.scales, s);
+  // Keep the per-token input separate from the per-route output.
+  // The second product consumes only the latter, so its FP32 destination
+  // can hold the first product's input codes and scales until then.
+  static_assert(routes * sizeof(float) * latent >= latent + latent / 32);
+  auto* input = reinterpret_cast<uint8_t*>(w.fc2);
+  auto* scales = input + b.rows * latent;
+  launch_mxfp8_quantize_rows(w.down, latent, b.rows, latent, input, scales, s);
+  launch_nemochonk_moe_relu2(input, scales, w.gather, w.segments, views, w.tiles, w.tile_count, cap,
+                              w.codes, w.scales, s);
   launch_moe_grouped_a8w4_f32(w.codes, inner, w.scales, inner / 32, nullptr, w.segments, experts, b.rows,
                               views, 1, w.fc2, latent, latent, inner, s, w.tiles, w.tile_count, cap, true);
   combine(w.fc2, w.weights, w.order, b.pos, out, b.rows, s);

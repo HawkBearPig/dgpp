@@ -30,11 +30,13 @@
 #include "kernels/moe_a8w4.hpp"
 #include "kernels/latent_format.hpp"
 #include "kernels/pdl.cuh"
+#include "kernels/mxfp8_scale.cuh"
 
 #include <stdexcept>
 #include <type_traits>
 
 #include <cuda_bf16.h>
+#include <cuda_fp8.h>
 
 #include "common/cuda_check.hpp"
 
@@ -185,7 +187,7 @@ __device__ __forceinline__ void store_pair(float* p, float a, float b) {
 //
 // The dense form (segs null): one segment of dense_rows rows from row 0
 // against the matrix dense_w with its scales dense_ws.
-template <typename OutT, bool W8, int K, int BM, bool Tiled, bool SwiGLU = false>
+template <typename OutT, bool W8, int K, int BM, bool Tiled, bool SwiGLU = false, bool Relu2 = false>
 __global__
 __launch_bounds__(a8w4::kThreads, (W8 || K == 5120 ? 1 : 2)) void moe_grouped_a8w4_kernel(
     const uint8_t* __restrict__ a_codes, size_t a_code_stride, const uint8_t* __restrict__ a_scales,
@@ -482,9 +484,10 @@ __launch_bounds__(a8w4::kThreads, (W8 || K == 5120 ? 1 : 2)) void moe_grouped_a8
   }
   cp_wait<0>();
 
-  if constexpr (SwiGLU) {
-    // Match the unfused BF16 projection boundaries, FP32 route weight
-    // and BF16 rounding before the absmax. Four lanes own 32 values.
+  if constexpr (SwiGLU || Relu2) {
+    // Four lanes own 32 values. Keep both BF16 rounding points from
+    // the unfused projection and activation before the group maximum.
+    static_assert(!Relu2 || (Tiled && !W8 && K == 1536 && BM == 32 && !SwiGLU));
     const int col = n0 + wn * 32;
 #pragma unroll
     for (int h = 0; h < 2; ++h) {
@@ -495,25 +498,43 @@ __launch_bounds__(a8w4::kThreads, (W8 || K == 5120 ? 1 : 2)) void moe_grouped_a8
 #pragma unroll
       for (int e = 0; e < 8; ++e) {
         const int idx = h * 2 + e % 2;
-        const float g = fminf(limit, bf16_bits_to_float(float_to_bf16_bits(acc[0][e / 2][idx])));
-        const float u = bf16_bits_to_float(float_to_bf16_bits(acc[0][4 + e / 2][idx]));
-        const float silu = __fmul_rn(g, 1.f / (1.f + expf(-g)));
-        const float weighted =
-            __fmul_rn(weights[row], __fmul_rn(silu, fminf(fmaxf(u, -limit), limit)));
-        values[e] = bf16_bits_to_float(float_to_bf16_bits(weighted));
+        const float v = bf16_bits_to_float(float_to_bf16_bits(acc[0][e / 2][idx]));
+        float result;
+        if constexpr (Relu2) {
+          const float y = 16.f * tanhf(fmaxf(v, 0.f) / 16.f);
+          result = y * y;
+        } else {
+          const float g = fminf(limit, v);
+          const float u = bf16_bits_to_float(float_to_bf16_bits(acc[0][4 + e / 2][idx]));
+          const float silu = __fmul_rn(g, 1.f / (1.f + expf(-g)));
+          result = __fmul_rn(weights[row], __fmul_rn(silu, fminf(fmaxf(u, -limit), limit)));
+        }
+        values[e] = bf16_bits_to_float(float_to_bf16_bits(result));
         amax = fmaxf(amax, fabsf(values[e]));
       }
       const unsigned mask = 0xfu << (4 * q);
       amax = fmaxf(amax, __shfl_xor_sync(mask, amax, 2, 4));
       amax = fmaxf(amax, __shfl_xor_sync(mask, amax, 1, 4));
-      const uint8_t sb = latent_fp8_block_scale_byte(amax);
-      if (t == 0) act_scales[row * 20 + col / 32] = sb;
-      const float scale = e8m0_byte_to_float(sb);
+      if constexpr (Relu2) {
+        const int exponent = mxfp8_exponent(amax);
+        if (!t) act_scales[row * (1792 / 32) + col / 32] = uint8_t(exponent + 127);
+        const float inv = __uint_as_float(unsigned(127 - exponent) << 23);
 #pragma unroll
-      for (int j = 0; j < 4; ++j) {
-        const uint8_t a = latent_fp8_block_encode(values[2 * j], scale);
-        const uint8_t b = latent_fp8_block_encode(values[2 * j + 1], scale);
-        *reinterpret_cast<uint16_t*>(act + row * 576 + col + j * 8 + t * 2) = a | uint16_t(b) << 8;
+        for (int j = 0; j < 4; ++j) {
+          const float2 pair = make_float2(values[2 * j] * inv, values[2 * j + 1] * inv);
+          *reinterpret_cast<uint16_t*>(act + row * 1792 + col + j * 8 + t * 2) =
+              __nv_cvt_float2_to_fp8x2(pair, __NV_SATFINITE, __NV_E4M3);
+        }
+      } else {
+        const uint8_t sb = latent_fp8_block_scale_byte(amax);
+        if (t == 0) act_scales[row * 20 + col / 32] = sb;
+        const float scale = e8m0_byte_to_float(sb);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          const uint8_t a = latent_fp8_block_encode(values[2 * j], scale);
+          const uint8_t b = latent_fp8_block_encode(values[2 * j + 1], scale);
+          *reinterpret_cast<uint16_t*>(act + row * 576 + col + j * 8 + t * 2) = a | uint16_t(b) << 8;
+        }
       }
     }
   } else {
@@ -672,6 +693,28 @@ void launch_dense_a8w8_bf16(const uint8_t* codes, size_t code_stride, const uint
                               nullptr, 0, out, out_stride, n, k, stream, nullptr, nullptr, 0,
                               m_group, w, w_scales);
 }
+void launch_nemochonk_moe_relu2(const uint8_t* codes, const uint8_t* scales, const int32_t* rows,
+                                const MoeSegment* segs, const MoeExpertView* views, const MoeTile* tiles,
+                                const int32_t* tile_count, int tile_cap, uint8_t* act, uint8_t* act_scales,
+                                cudaStream_t stream) {
+  if (!codes || !scales || !segs || !views || !tiles || !tile_count || tile_cap <= 0 || !act || !act_scales)
+    throw std::invalid_argument("invalid NemoChonk ReLU2 projection");
+  constexpr int bytes = a8w4::Ring<1536, false, kMoeA8w4LatentRows>::bytes;
+  constexpr int columns = 1792 / a8w4::BN;
+  static const bool opted = [] {
+    DGPP_CUDA_OK(cudaFuncSetAttribute(
+        moe_grouped_a8w4_kernel<uint16_t, false, 1536, kMoeA8w4LatentRows, true, false, true>,
+        cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
+    return true;
+  }();
+  (void)opted;
+  moe_grouped_a8w4_kernel<uint16_t, false, 1536, kMoeA8w4LatentRows, true, false, true>
+      <<<tile_cap * columns, a8w4::kThreads, bytes, stream>>>(
+          codes, 1536, scales, 1536 / 32, rows, segs, views, 0, nullptr, 0, 1792, 1536, 0,
+          0, tiles, tile_count, columns, nullptr, nullptr, 0, act, act_scales, nullptr, 0.f);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+
 void launch_flash_moe_swiglu(const uint8_t* codes, size_t code_stride, const uint8_t* scales,
                              size_t scale_stride, const int32_t* rows, const MoeSegment* segs,
                              const MoeExpertView* views, const MoeTile* tiles,

@@ -54,6 +54,13 @@ void launch_moe_grouped_a8w4_f32(const uint8_t* codes, size_t code_stride, const
                                  int n, int k, cudaStream_t stream, const MoeTile* tiles = nullptr,
                                  const int32_t* tile_count = nullptr, int tile_cap = 0, bool tiled_weights = false);
 
+// The 1536 -> 1792 tiled expert, BF16 soft-capped squared ReLU and
+// per-32 MXFP8 conversion. Input and output arrays must be disjoint.
+void launch_nemochonk_moe_relu2(const uint8_t* codes, const uint8_t* scales, const int32_t* rows,
+                                const MoeSegment* segs, const MoeExpertView* views, const MoeTile* tiles,
+                                const int32_t* tile_count, int tile_cap, uint8_t* act, uint8_t* act_scales,
+                                cudaStream_t stream);
+
 // The same product against FP8 weights, the release's fp8_gemm (its shared
 // expert): the views are E4M3 payloads [n, k] (16-byte aligned rows) with
 // F32 scales that are powers of two on a 32 x 32 grid (scale_shift_rows and

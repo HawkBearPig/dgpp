@@ -7,6 +7,7 @@
 #include "common/cuda_check.hpp"
 #include "kernels/mxfp8_gemm.hpp"
 #include "kernels/pdl.cuh"
+#include "kernels/mxfp8_scale.cuh"
 
 namespace dgpp {
 namespace {
@@ -68,11 +69,7 @@ __global__ void mxfp8_quantize_kernel(const uint16_t* x, size_t stride, int k, u
 #pragma unroll
   for (int offset = 4; offset; offset >>= 1)
     maximum = fmaxf(maximum, __shfl_xor_sync(active, maximum, offset, 8));
-  // Exactly ceil(log2(amax / 448)) from IEEE bits, without log2 rounding
-  // at the exponent boundary. Zero groups use scale byte zero and zero codes.
-  const int biased = static_cast<int>((__float_as_uint(maximum) >> 23) & 255);
-  const float threshold = __uint_as_float((static_cast<unsigned>(biased) << 23) | 0x600000u);
-  const int exponent = max(-127, biased - 135 + (maximum > threshold));
+  const int exponent = mxfp8_exponent(maximum);
   const float inverse = __uint_as_float(static_cast<unsigned>(127 - exponent) << 23);
   const uint16_t lo = __nv_cvt_float2_to_fp8x2(
       make_float2(values[0] * inverse, values[1] * inverse), __NV_SATFINITE, __NV_E4M3);
