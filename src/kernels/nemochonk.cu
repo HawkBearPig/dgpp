@@ -279,8 +279,28 @@ __global__ void coefficient_kernel(Gdp g, int count) {
                                   sigmoid(f(g.beta[i * 3 + 2])));
 }
 
+struct RecurInput {
+  float4 q, k[3], coeff;
+  B val[3];
+};
+
+__device__ __forceinline__ RecurInput load_input(const Gdp& g, int t, int h, int v, int lane) {
+  const int th = t * heads + h;
+  const auto* x = reinterpret_cast<const float4*>(g.qk + t * heads * 512) + lane;
+  RecurInput a;
+  a.q = __ldg(x + h * 32);
+  a.coeff = __ldg(g.coefficients + th);
+#pragma unroll
+  for (int i = 0; i < 3; ++i) {
+    a.k[i] = __ldg(x + (heads + h * 3 + i) * 32);
+    a.val[i] = __ldg(g.filtered_v + (th * 3 + i) * 64 + v);
+  }
+  return a;
+}
+
 // One warp owns a column of the state. Decay once, apply three rank-one
 // corrections in order, then query the updated matrix.
+template <bool Pipeline>
 __global__ void recur_kernel(Batch b, Gdp g, B* out) {
   dgpp_pdl_wait();
   const int first = b.spans[2 * blockIdx.y], count = b.spans[2 * blockIdx.y + 1];
@@ -289,28 +309,38 @@ __global__ void recur_kernel(Batch b, Gdp g, B* out) {
   const int lane = threadIdx.x % 32;
   auto* state = g.state[b.ids[first] * recurrent_layers].matrix[h][v];
   float4 s = reinterpret_cast<float4*>(state)[lane];
+  RecurInput next, next2;
+  if constexpr (Pipeline) {
+    next = load_input(g, first, h, v, lane);
+    next2 = count > 1 && b.pos[first + 1] >= 0 ? load_input(g, first + 1, h, v, lane) : next;
+  }
   for (int t = first; t < first + count; ++t) {
     if (b.pos[t] < 0) break;
     const int th = t * heads + h;
-    const auto coeff = g.coefficients[th];
+    const auto cur = Pipeline ? next : load_input(g, t, h, v, lane);
+    // Read two tokens ahead while the three dependent updates run.
+    if constexpr (Pipeline) {
+      next = next2;
+      if (t + 2 < first + count && b.pos[t + 2] >= 0) next2 = load_input(g, t + 2, h, v, lane);
+    }
+    const auto coeff = cur.coeff;
     const float decay = coeff.x;
     const float beta[] = {coeff.y, coeff.z, coeff.w};
     s.x *= decay;
     s.y *= decay;
     s.z *= decay;
     s.w *= decay;
-    const float* q = g.qk + t * heads * 512;
 #pragma unroll
     for (int i = 0; i < 3; ++i) {
-      const float4 k = reinterpret_cast<const float4*>(q + (heads + h * 3 + i) * 128)[lane];
+      const float4 k = cur.k[i];
       const float dot = reduce_warp(s.x * k.x + s.y * k.y + s.z * k.z + s.w * k.w);
-      const float delta = (f(g.filtered_v[(th * 3 + i) * 64 + v]) - dot) * beta[i];
+      const float delta = (f(cur.val[i]) - dot) * beta[i];
       s.x += delta * k.x;
       s.y += delta * k.y;
       s.z += delta * k.z;
       s.w += delta * k.w;
     }
-    const float4 u = reinterpret_cast<const float4*>(q + h * 128)[lane];
+    const float4 u = cur.q;
     const float value = reduce_warp(s.x * u.x + s.y * u.y + s.z * u.z + s.w * u.w);
     if (!lane) out[th * 64 + v] = bf(value * 0.08838834764831845f);
     if (t < b.save) reinterpret_cast<float4*>(g.saved[t * recurrent_layers].matrix[h][v])[lane] = s;
@@ -338,7 +368,8 @@ void gdp(const Batch& b, const Gdp& g, B* out, cudaStream_t s) {
     conv_kernel<false><<<grid, 128, 0, s>>>(b, g);
   }
   coefficient_kernel<<<(b.rows * heads + 127) / 128, 128, 0, s>>>(g, b.rows * heads);
-  recur_kernel<<<dim3(heads * 8, b.count), 256, 0, s>>>(b, g, out);
+  if (b.rows >= 64 && !b.save) recur_kernel<true><<<dim3(heads * 8, b.count), 256, 0, s>>>(b, g, out);
+  else recur_kernel<false><<<dim3(heads * 8, b.count), 256, 0, s>>>(b, g, out);
   gate_kernel<<<b.rows * heads, 64, 0, s>>>(g, out);
   DGPP_CUDA_OK(cudaGetLastError());
 }
