@@ -118,95 +118,95 @@ For how the projections, residuals and reductions fit together, see the
 
 ## Four-node performance
 
-On 2026-12-19, the shipped eight-slot template ran on four GB10 nodes
-with two RoCE rails. It used adaptive MTP up to three proposals, the
-2-bit draft vocabulary screen, native activations and 4,096-token idle
-prefill chunks. The earlier build used the exact draft head and 2,048-token
-idle chunks with the same weights and output limits. The scheduler,
-kernels and collective overlap also changed.
+On 2026-12-19 from 16:41 to 16:50 UTC, the shipped eight-slot template ran
+on four GB10 nodes with two RoCE rails. It used adaptive MTP up to three
+proposals, the 2-bit draft vocabulary screen, native activations and
+4,096-token idle prefill chunks.
 
 | Run | Source | Server SHA-256 |
 |---|---|---|
-| Earlier | [`acc5ff831b6d`](https://github.com/HawkBearPig/dgpp/commit/acc5ff831b6df14b4a9c95a39d8f5c74e3f93f8d) | `11595d6468f6595f5e72dd6b8cdd647ac82e3452bb579fb97f208c62ff99822b` |
-| Current | [`3a83eef83a0f`](https://github.com/HawkBearPig/dgpp/commit/3a83eef83a0f864a5964c8e30afaa26c7e334944) | `04ff61c6f67317c57171a9da5d5139c7f523eec3127cdc63432dbf43c89581ec` |
+| Earlier cold prefill | [`acc5ff831b6d`](https://github.com/HawkBearPig/dgpp/commit/acc5ff831b6df14b4a9c95a39d8f5c74e3f93f8d) | `11595d6468f6595f5e72dd6b8cdd647ac82e3452bb579fb97f208c62ff99822b` |
+| Visible decode and cold prefill | [`53b103d77cf0`](https://github.com/HawkBearPig/dgpp/commit/53b103d77cf0741c50f0375825a022eb4e5fadb6) | `83645623bc6734c17f1deceb2712c0f2c0732d9bb78affa69b0cb637dafb9b7a` |
 
 Both runs used [checkpoint revision `5941d164b2d5`](https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview/tree/5941d164b2d55751022d52304750b9878eafac29).
-The December 19 campaign ran from 07:57 to 08:06 UTC on an otherwise idle
-fabric. All four ranks ran the recorded binary with swap disabled. Process
+All four ranks ran the recorded binary with swap disabled. Process
 swap was zero at both checks and the operation streams matched at
-shutdown. Production was already stopped and remained stopped.
+shutdown. The fabric was otherwise idle. Production was already stopped
+and remained stopped.
 
 ### Decode
 
 Each cell is the median aggregate engine decode rate in tokens/s over
 three greedy repetitions. Timing excludes queueing, prefill and the
-first output token. All 225 requests reached the 256-token cap.
-All 180 replies outside the code class matched the earlier run in prompt
-hash, output text, token count and finish reason.
+first output token. All 225 requests generated 256 tokens with zero
+reasoning tokens. Each response contained visible output.
 
 | Clients | Prose | Code | JSON | Math | Chat |
 |---:|---:|---:|---:|---:|---:|
-| 1 | 52.99 | 58.42 | 49.05 | 61.32 | 40.92 |
-| 2 | 84.42 | 107.07 | 76.53 | 100.93 | 74.91 |
-| 4 | 133.63 | 156.26 | 128.65 | 130.45 | 112.36 |
-| 8 | 193.61 | 218.07 | 181.65 | 194.60 | 167.78 |
+| 1 | 55.84 | 58.43 | 73.27 | 58.64 | 40.76 |
+| 2 | 87.28 | 106.96 | 121.08 | 106.73 | 74.07 |
+| 4 | 124.43 | 156.22 | 174.62 | 141.91 | 119.37 |
+| 8 | 192.63 | 218.60 | 259.30 | 207.21 | 182.68 |
 
-**Code measures Python source completion.** The chat template has no
-switch to disable reasoning. For these 15 tasks, even `low` used all 256
-tokens on reasoning in a separate check. The benchmark sends the original
-task as a module docstring followed by `from __future__ import annotations`
-to `/v1/completions`. Only the generated continuation contributes to decode
-timing, starting after the first output token. All 45 replies contained
-a Python function or class and reported zero reasoning tokens. These are
-partial modules. The benchmark does not execute them.
+The chat template has no switch to disable reasoning, so this sweep
+uses `/v1/completions` for all five classes. The Python prompt starts a
+module with the task in a docstring. The JSON prompt opens a Markdown
+code fence and leaves the entire array to the model. Prose, math and
+chat request a single answer of at least 500 words. The headers belong
+to prefill. Each JSON response contained 5–11 complete objects, 348 in
+total. All complete objects had the requested field names. The token
+cap can truncate the last object or Python statement.
+The benchmark measures throughput and does not execute generated code.
 
-The other four classes describe the input prompts. They used the default
-`high` effort. In 177 of 180 requests, including every prose request,
-the entire budget went to reasoning.
-
-### Comparison with the earlier build
-
-All 16 comparable medians rose compared with `acc5ff83`. Each rate below is the
-geometric mean of the prose, JSON, math and chat medians. The previous
-code requests generated only reasoning, so the comparison excludes code
-from both runs.
-
-| Clients | Earlier decode tokens/s | Current decode tokens/s | Change |
-|---:|---:|---:|---:|
-| 1 | 40.10 | 50.53 | +26.0% |
-| 2 | 68.10 | 83.60 | +22.8% |
-| 4 | 105.69 | 125.99 | +19.2% |
-| 8 | 159.24 | 184.08 | +15.6% |
+The previous run at `3a83eef83a0f` measured reasoning on the prose, math
+and chat prompts. Only three JSON responses reached visible output and
+none completed a single object. Only Python used the same decode workload
+as this run. All 45 Python continuations matched that run exactly. The
+measured server has the same CPU and CUDA code as the v0.4.9 package.
 
 ### Verification cost
 
-Each row combines all five classes and three repetitions. Each active
-request in a step counts once in the first two averages. A final
-verification pass can cross the output cap. Mean step time includes
-drafting, verification and collectives for the whole batch.
+Each row combines the three single-client repetitions. Only delivered
+decode tokens count toward tokens per step. Each acceptance percentage
+uses only the proposals checked at that position.
+Step time includes drafting, verification and collectives.
 
-| Clients | Proposals checked per request-step | Tokens delivered per request-step | Mean ms per step |
+| Prompt class | Tokens per step | Mean ms per step | First accepted | Second accepted | Third accepted |
+|---|---:|---:|---:|---:|---:|
+| Prose | 2.68 | 48.12 | 78.9% | 55.8% | 35.5% |
+| Code | 2.87 | 49.04 | 76.4% | 66.7% | 53.1% |
+| JSON | 3.70 | 50.46 | 100.0% | 91.3% | 82.6% |
+| Math | 2.93 | 49.99 | 81.6% | 67.3% | 50.2% |
+| Chat | 2.01 | 49.26 | 63.0% | 28.1% | 12.1% |
+
+At one client, JSON took 50.46 ms per step and prose took 48.12 ms.
+Higher draft acceptance let the JSON request deliver 3.70 tokens per
+step compared with 2.68 for prose. The rates apply to these prompts
+and this concurrency.
+
+Across all five classes, each active request in a step counts once
+in the first two averages below. Step time covers the entire batch.
+
+| Clients | Proposals checked per request per step | Tokens delivered per request per step | Mean ms per step |
 |---:|---:|---:|---:|
-| 1 | 2.81 | 2.50 | 48.67 |
-| 2 | 2.67 | 2.68 | 58.24 |
-| 4 | 2.32 | 2.51 | 71.54 |
-| 8 | 1.77 | 2.28 | 90.83 |
-
-At one client, reasoning on prose prompts averaged 2.55 tokens per step in 48.1 ms.
-Python completion averaged 2.87 tokens per step in 49.1 ms.
+| 1 | 2.91 | 2.73 | 49.30 |
+| 2 | 2.82 | 2.97 | 59.56 |
+| 4 | 2.53 | 2.76 | 74.16 |
+| 8 | 2.12 | 2.67 | 96.16 |
 
 ### Cold prefill
 
 Each time is the median engine prefill duration for three distinct prompts
-sent one at a time. The twelve prompts matched the previous campaign by
-SHA-256 and all reported zero cached tokens.
+sent one at a time. All twelve prompts matched the earlier run by SHA-256
+and reported zero cached tokens. The earlier configuration used 2,048-token
+idle chunks and exact draft vocabulary scoring.
 
 | Target tokens | Actual prompt tokens | Earlier seconds | Current seconds | Change |
 |---:|---:|---:|---:|---:|
-| 512 | 511–530 | 0.374 | 0.359 | -4.0% |
-| 2,048 | 2,062–2,085 | 1.187 | 0.956 | -19.4% |
-| 8,192 | 8,307–8,318 | 4.601 | 3.532 | -23.2% |
-| 32,768 | 33,309–33,441 | 19.248 | 13.690 | -28.9% |
+| 512 | 511–530 | 0.374 | 0.357 | -4.5% |
+| 2,048 | 2,062–2,085 | 1.187 | 0.952 | -19.8% |
+| 8,192 | 8,307–8,318 | 4.601 | 3.531 | -23.2% |
+| 32,768 | 33,309–33,441 | 19.248 | 13.677 | -28.9% |
 
 ### Reproduction
 
@@ -220,7 +220,7 @@ CUDA_DEVICE_MAX_CONNECTIONS=32 python3 scripts/serve_campaign.py run \
   --out benchmarks/results/nemochonk-four
 ```
 
-The [benchmark method](https://github.com/HawkBearPig/dgpp/blob/v0.4.9/docs/benchmarks.md#workload-and-timing)
+The [benchmark method](https://github.com/HawkBearPig/dgpp/blob/master/docs/benchmarks.md#workload-and-timing)
 defines the timing scopes. The [earlier run](https://github.com/HawkBearPig/dgpp/blob/bd80f1f71852ccfc2f6796add96974a85b5d1dec/docs/model_cards/NemoChonk-Flash-422B-A24B-Preview.md)
 also passed all nine API checks, matched greedy default and plain responses
 in five classes and passed isolation. This refresh covered serving and

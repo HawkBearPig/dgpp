@@ -13,7 +13,7 @@ The measurements behind the scheduler change are in
 change again, keep each row's recorded configuration with its numbers.
 
 The [short prefill table](#cold-prefill-at-512-tokens) covers 24 configurations.
-NemoChonk Flash Preview uses the December 19 results at `3a83eef83a0f`.
+NemoChonk Flash Preview uses the December 19 results at `53b103d77cf0`.
 Ergo v2 uses the December 18 performance results at `bf6d5b72cca5`.
 The other 22 deployments use the December 17–18 results at `21bfd49b998c`.
 Earlier entries identify the sources for unchanged rows, historical
@@ -21,7 +21,7 @@ comparisons and quality results.
 
 | Measurement set | Date (UTC) | Source revision | Scope |
 |---|---|---|---|
-| NemoChonk Flash Preview MXFP4/BF16 | 2026-12-19 | `3a83eef83a0f` (binary `04ff61c6f67317c5`) | Four nodes, one launch (07:57–08:06 UTC). Five classes at C1/C2/C4/C8 and twelve cold prefill probes. [Class results and comparison](model_cards/NemoChonk-Flash-422B-A24B-Preview.md#four-node-performance) |
+| NemoChonk Flash Preview MXFP4/BF16 | 2026-12-19 | `53b103d77cf0` (binary `83645623bc6734c1`) | Four nodes, one launch (16:41–16:50 UTC). Five classes at C1/C2/C4/C8 and twelve cold prefill probes. [Visible output by class](model_cards/NemoChonk-Flash-422B-A24B-Preview.md#four-node-performance) |
 | Ergo EXL3 3.08 bpw v2 performance | 2026-12-18 | `bf6d5b72cca5` (binary `eea4062f4bab53cf`) | Four nodes, one campaign (20:33–21:39 UTC). Adaptive DSpark at C1/C2/C4/C8, cold prefill, context through 512K and three C1 controls. Quality, API and transcript checks retain the December 15 results. |
 | Shared decode kernels and scheduling | 2026-12-17 to 2026-12-18 | `21bfd49b998c` (binary `cc85f2509d54765e`) | 23 shipped templates, 89 launches. Full DeepSeek 1214 campaign and performance measurements for the other 22 configurations. |
 | DeepSeek-V4.1-Flash-1214 MXFP4/FP8 | 2026-12-16 | `719572f06d5c` (binary `63e0786e84634b24`) | Four-node template as shipped, one `serve_campaign.py run` (01:41–02:41 UTC). Per-request DSpark, plain comparison and fixed depths 1–5. All eight launches passed the binary, swap and operation-stream checks. |
@@ -72,15 +72,18 @@ run at once. For example, at C8 on a four-slot deployment, four requests
 can decode while four wait. Only the wall rate includes queueing.
 
 The December 19 NemoChonk run used release-preset build
-`3a83eef83a0f864a5964c8e30afaa26c7e334944` with server SHA-256
-`04ff61c6f67317c57171a9da5d5139c7f523eec3127cdc63432dbf43c89581ec`.
+`53b103d77cf0741c50f0375825a022eb4e5fadb6` with server SHA-256
+`83645623bc6734c17f1deceb2712c0f2c0732d9bb78affa69b0cb637dafb9b7a`.
 The four ranks ran that binary with zero swap before and after timing
 and matching operation streams at shutdown. All twelve cold probes
 reported zero cached tokens. The fabric was otherwise idle. Production
-was already stopped and remained stopped. All 45 code requests generated
-visible Python with zero reasoning tokens. The other classes used the
-default effort. In 177 of those 180 requests the entire 256-token budget
-went to reasoning.
+was already stopped and remained stopped.
+
+All 225 decode requests generated visible answers with zero reasoning
+tokens. The 45 JSON replies contained 348 complete objects. These rows
+replace the earlier NemoChonk run at `3a83eef83a0f`, in which only the
+Python workload excluded reasoning. The change in prompts prevents a
+direct speed comparison across the other four classes.
 
 The December 18 Ergo v2 run used release-preset build
 `bf6d5b72cca5f525cfde25ec25aefcc6724b6826` with server SHA-256
@@ -205,7 +208,7 @@ and [numerical checks](experiments/flash-1214-decode.md).
 
 | Model / weights | Nodes | Options | C1 decode tok/s | C2 decode tok/s | C4 decode tok/s | C8 decode tok/s | Cold prefill s: ~2K / ~8K / ~32K |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| NemoChonk Flash Preview MXFP4/BF16 | 4 | native activations, 1M FP8 KV, 8 slots, adaptive MTP ≤3 | 40.9–61.3 | 74.9–107.1 | 112.4–156.3 | 167.8–218.1 | 0.956 / 3.532 / 13.690 |
+| NemoChonk Flash Preview MXFP4/BF16 | 4 | native activations, 1M FP8 KV, 8 slots, adaptive MTP ≤3 | 40.8–73.3 | 74.1–121.1 | 119.4–174.6 | 182.7–259.3 | 0.952 / 3.531 / 13.677 |
 | MiniMax-M3.1-Flash NVFP4/MXFP8 | 4 | native activations, DSpark adaptive 1/3/5/7, 2M NVFP4 KV, 8 slots | 30.0–51.4 | 46.2–68.6 | 62.6–85.7 | 94.6–108.0 | 1.991 / 7.052 / 28.247 |
 | GLM-5.3-Flash NVFP4/FP8 | 2 | 160K FP8 KV, 4 slots | 35.6–45.5 | 49.8–60.2 | 68.0–75.0 | 65.9–70.2 | 2.019 / 7.463 / 30.661 |
 | GLM-5.3-Flash NVFP4/FP8 | 2 | 256K FP8 KV, 2 slots | 30.7–36.1 | — | — | — | 1.976 / 8.178 / 35.025 |
@@ -274,7 +277,7 @@ Each time is the median of three uncached prompts. Pass the tag to
 
 | Model / weights | Nodes | Options | Probe tag | Cold prefill s, ~512 |
 | --- | ---: | --- | --- | ---: |
-| NemoChonk Flash Preview MXFP4/BF16 | 4 | native activations, 1M FP8 KV, 8 slots, adaptive MTP ≤3 | `cluster_nemochonk-flash-422b-a24b-preview_mxfp4-bf16_w4-2026-12-18T23:58:54` | 0.359 |
+| NemoChonk Flash Preview MXFP4/BF16 | 4 | native activations, 1M FP8 KV, 8 slots, adaptive MTP ≤3 | `cluster_nemochonk-flash-422b-a24b-preview_mxfp4-bf16_w4-2026-12-18T23:58:54` | 0.357 |
 | MiniMax-M3.1-Flash NVFP4/MXFP8 | 4 | native activations, DSpark adaptive 1/3/5/7, 2M NVFP4 KV, 8 slots | `perf-dec-mm` | 0.616 |
 | GLM-5.3-Flash NVFP4/FP8 | 2 | 160K FP8 KV, 4 slots | `perf-dec-gf2` | 0.741 |
 | GLM-5.3-Flash NVFP4/FP8 | 4 | 768K BF16 KV, 4 slots | `perf-dec-gf4` | 0.430 |
@@ -307,7 +310,7 @@ The wall rate divides completed output tokens by the request group’s elapsed t
 
 | Model / weights | Nodes | Options | C1 wall tok/s | C2 wall tok/s | C4 wall tok/s | C8 wall tok/s |
 | --- | --- | --- | --- | --- | --- | --- |
-| NemoChonk Flash Preview MXFP4/BF16 | 4 | native activations, 1M FP8 KV, 8 slots, adaptive MTP ≤3 | 39.9–58.7 | 72.7–102.5 | 109.6–148.5 | 161.4–206.2 |
+| NemoChonk Flash Preview MXFP4/BF16 | 4 | native activations, 1M FP8 KV, 8 slots, adaptive MTP ≤3 | 39.8–70.0 | 72.0–115.3 | 114.9–164.2 | 174.4–241.2 |
 | MiniMax-M3.1-Flash NVFP4/MXFP8 | 4 | native activations, DSpark adaptive 1/3/5/7, 2M NVFP4 KV, 8 slots | 28.6–47.1 | 44.1–63.8 | 59.9–80.4 | 87.8–101.0 |
 | GLM-5.3-Flash NVFP4/FP8 | 2 | 160K FP8 KV, 4 slots | 34.3–43.3 | 48.1–57.3 | 65.8–72.1 | 64.9–69.2 |
 | GLM-5.3-Flash NVFP4/FP8 | 2 | 256K FP8 KV, 2 slots | 29.6–34.6 | 43.1–46.9 | 44.7–48.1 | 44.5–47.2 |
@@ -506,21 +509,28 @@ revision to reproduce a historical row.
 | Output budget | 256 tokens per request | 256 tokens per request |
 | Repetitions | Three per class and concurrency | One cold request, then two identical requests |
 | Sampling | Greedy, temperature zero | Greedy, temperature zero |
-| Thinking | Disabled where supported. Full GLM-5.3 uses its reasoning mode. Inkling 2 uses its default. NemoChonk uses Python completion for code and its default for other classes. | Server default |
+| Thinking | The serving sweep requests visible answers. NemoChonk uses text completion. Earlier GLM-5.3 and Inkling 2 rows include default reasoning. | Server default |
 | Cold-prefill thinking | Disabled where supported. GLM, MiniMax, Inkling 2 and NemoChonk probes use the recorded server default | Server default |
 | Prefix cache | Enabled; repetitions reuse prompts | Enabled; first request must report zero cached tokens |
 | Concurrency | C1/C2/C4/C8, plus C16 on 16-slot templates; mode comparisons use C1 | C1 |
 | Summary | Range across five class medians | Median across three requests; cold prefill is the first request |
 
-Starting with the December 19 NemoChonk measurements, code cells require
-visible Python. When the chat endpoint rejects `enable_thinking=false`,
-the client sends the same task to `/v1/completions` as a module docstring
-followed by `from __future__ import annotations`. This header counts as
-prefill. The client hashes the full prompt and records the endpoint.
-Both measurement and row generation reject code replies containing
-reasoning or missing a visible Python function or class definition.
-The 256-token sample can end mid-statement. Code throughput measures
-generation speed. See the quality tests for correctness.
+The class sweep requests `enable_thinking=false` on the chat endpoint.
+If the server rejects that switch, the client sends the same task to
+`/v1/completions`. Python uses the task as a module docstring followed
+by `from __future__ import annotations`. Other classes use instruction
+and response headings. For JSON the prompt ends with a Markdown JSON
+fence. The model generates the opening bracket and all array data.
+Prose, math and chat request at least 500 words to keep generation on
+one task until the 256-token cap. Only prefill processes the headers.
+Each request records its endpoint and the hash of the actual prompt.
+
+The client and row reader reject missing visible output, hidden reasoning
+and extra turn headers in completions. Python must contain a function or
+class definition. JSON must start an array with at least one complete
+nonempty object. The last object can be cut short by the token budget.
+These checks establish what was generated. They do not score correctness.
+Explicit `--think` runs are diagnostic.
 
 - Each concurrency phase uses distinct prompts. Different concurrency levels use different subsets of the same class corpus.
 - Engine rate is `1000 × (tokens_generated − prompts_prefilled) / step_ms`.
@@ -563,15 +573,14 @@ Decode and prefill are independent attributes and are reported separately: decod
 ## Single-request decode by class
 
 Each cell is the median engine decode rate in tokens/s for three greedy
-runs. The [NemoChonk code cell](model_cards/NemoChonk-Flash-422B-A24B-Preview.md#decode)
-measures Python completion. Older rows use chat prompts and can include
-reasoning on the task.
+runs. [NemoChonk](model_cards/NemoChonk-Flash-422B-A24B-Preview.md#decode)
+measures visible answers for every class. Older rows can include reasoning.
 
 <!-- BEGIN classes -->
 
 | Model / weights | Nodes | Options | Prose | Code | JSON | Math | Chat |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| NemoChonk Flash Preview MXFP4/BF16 | 4 | native activations, 1M FP8 KV, 8 slots, adaptive MTP ≤3 | 53.0 | 58.4 | 49.0 | 61.3 | 40.9 |
+| NemoChonk Flash Preview MXFP4/BF16 | 4 | native activations, 1M FP8 KV, 8 slots, adaptive MTP ≤3 | 55.8 | 58.4 | 73.3 | 58.6 | 40.8 |
 | MiniMax-M3.1-Flash NVFP4/MXFP8 | 4 | native activations, DSpark adaptive 1/3/5/7, 2M NVFP4 KV, 8 slots | 34.3 | 38.6 | 43.0 | 51.4 | 30.0 |
 | GLM-5.3-Flash NVFP4/FP8 | 2 | 160K FP8 KV, 4 slots | 38.6 | 45.5 | 44.3 | 42.9 | 35.6 |
 | GLM-5.3-Flash NVFP4/FP8 | 2 | 256K FP8 KV, 2 slots | 34.2 | 36.0 | 36.1 | 34.8 | 30.7 |

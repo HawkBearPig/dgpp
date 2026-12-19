@@ -248,8 +248,15 @@ def serving_fixture(delayed, isolation_change=None, require_default_thinking=Fal
                 m["prompt_tokens"] += 20
                 m["prompt_tokens_computed"] += 20
                 state["pending_reads"] = 2 if delayed else 0
-            output = ({"text": "def parse(stream):\n    return list(stream)"}
-                      if self.path == "/v1/completions" else {"delta": {"content": text}})
+            if self.path == "/v1/completions":
+                prompt = request["prompt"]
+                if prompt.endswith("```json\n"):
+                    text = '[{"country": "Italy"}, {"country": "Spain"}, {"country": "G'
+                elif prompt.startswith('"""'):
+                    text = "def parse(stream):\n    return list(stream)"
+                output = {"text": text}
+            else:
+                output = {"delta": {"content": text}}
             events = [
                 {"choices": [{**output, "finish_reason": None}]},
                 {"choices": [{"delta": {}, "finish_reason": "length"}],
@@ -273,8 +280,8 @@ class TimedLoadCliTest(unittest.TestCase):
     def test_c1_probe_uses_the_same_code_fallback(self):
         with serving_fixture(False, require_default_thinking=True) as (port, state):
             task = timed_load.serve_load.CLASSES["code"][0]
-            sample = serve_c1_probe.measure("127.0.0.1", port, "fixture", task, 256, code=True)
-            self.assertEqual(state["requests"][0]["prompt"], timed_load.serve_load.code_prompt(task))
+            sample = serve_c1_probe.measure("127.0.0.1", port, "fixture", task, 256, prompt_class="code")
+            self.assertEqual(state["requests"][0]["prompt"], timed_load.serve_load.completion_prompt("code", task))
             self.assertEqual(sample["decode_tokens"], 255)
 
     def test_code_fallback_prefills_the_task_and_measures_only_generated_source(self):
@@ -298,6 +305,27 @@ class TimedLoadCliTest(unittest.TestCase):
             self.assertEqual(request["prompt_sha256"], hashlib.sha256(body["prompt"].encode()).hexdigest())
             self.assertEqual(request["content"], "def parse(stream):\n    return list(stream)")
             self.assertEqual(phase["engine"]["decode_tokens"], 255)
+
+    def test_every_class_falls_back_to_visible_completion_and_hashes_the_wire_prompt(self):
+        with tempfile.TemporaryDirectory() as directory, serving_fixture(False, require_default_thinking=True) as (port, state):
+            output = Path(directory) / "classes.json"
+            result = subprocess.run([
+                sys.executable, str(ROOT / "scripts/timed_load.py"), "127.0.0.1", str(port),
+                "--warm", "0", "--classes", "all", "--concurrency", "1", "--max-tokens", "256",
+                "--json-out", str(output)], cwd=directory, text=True, capture_output=True, timeout=20)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            report = json.loads(output.read_text())
+            self.assertFalse(report["thinking"])
+            self.assertEqual(len(state["requests"]), 5)
+            for body, phase in zip(state["requests"], report["phases"], strict=True):
+                request, = phase["requests"]
+                self.assertEqual(request["endpoint"], "/v1/completions")
+                self.assertIn(timed_load.serve_load.CLASSES[phase["class"]][0], body["prompt"])
+                self.assertEqual(request["prompt_sha256"], hashlib.sha256(body["prompt"].encode()).hexdigest())
+                self.assertEqual(phase["engine"]["decode_tokens"], 255)
+                if phase["class"] == "json":
+                    self.assertTrue(body["prompt"].endswith("```json\n"))
+                    self.assertTrue(request["content"].startswith('[{"country"'))
 
     def test_mixed_sweep_without_warmup_or_isolation(self):
         for flags in ([], ["--isolation", "1"]):

@@ -25,7 +25,7 @@ class QueuedTest(unittest.TestCase):
     def test_code_hash_covers_the_complete_module_prompt(self):
         phases = []
         for rotation in q.ROTATIONS:
-            requests = [dict(prompt_sha256=q.hashlib.sha256(q.serve_load.code_prompt(task).encode()).hexdigest(),
+            requests = [dict(prompt_sha256=q.hashlib.sha256(q.serve_load.completion_prompt("code", task).encode()).hexdigest(),
                              endpoint="/v1/completions", status=200, tokens=256,
                              text="def parse(stream): pass", finish="length")
                         for task in q.prompts("code", rotation)]

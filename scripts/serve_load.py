@@ -8,8 +8,8 @@ client update pace, plus request-wall throughput and the explicitly named
 legacy output-span rate. SSE updates can carry several tokens.
 
 Use --classes to run separate sweeps for prose, code, JSON, math and chat.
-For code on a server without a thinking switch, the default sweep
-completes a Python module with the original task as its docstring.
+On a server without a thinking switch, default class sweeps use text
+completion for visible answers. --think retains the server's chat mode.
 Use --temperature to measure sampled requests.
 
     serve_load.py HOST PORT [--concurrency 1,2,4] [--max-tokens 320] [--think]
@@ -28,7 +28,7 @@ import threading
 import time
 import statistics
 from datetime import datetime
-from bench_stream import check_code, read_completion, phase_metrics
+from bench_stream import check_class_output, read_completion, phase_metrics
 
 PROMPTS = [
     "Write a detailed technical essay of at least 800 words on how a paged key-value cache works in a "
@@ -191,22 +191,27 @@ def served_model(host, port):
     return ids[0]
 
 
-def code_prompt(task):
-    """The source prefix shared by the serving and ordered-admission probes."""
-    return f'"""{task}"""\n\nfrom __future__ import annotations\n\n'
+def completion_prompt(prompt_class, task):
+    """Keep the task in prefill. The model must generate the entire answer."""
+    if prompt_class == "code":
+        return f'"""{task}"""\n\nfrom __future__ import annotations\n\n'
+    # Leave even the opening bracket to the model for the JSON workload.
+    # Ask for a long response so short answers don't run into a new task.
+    header = "### Response\n```json\n" if prompt_class == "json" else "### Response (at least 500 words)\n"
+    return f"### Instruction\n{task}\n\n{header}"
 
 
 def stream_one(host, port, model, prompt, max_tokens, think, out, temperature=0, on_update=None, *,
-               capture_request=False, code=False):
+               capture_request=False, prompt_class=None):
     try:
         _stream_one(host, port, model, prompt, max_tokens, think, out, temperature, on_update,
-                    capture_request=capture_request, code=code)
+                    capture_request=capture_request, prompt_class=prompt_class)
     except Exception as error:
         out["error"] = str(error)
 
 
 def _stream_one(host, port, model, prompt, max_tokens, think, out, temperature, on_update=None, *,
-                capture_request=False, code=False):
+                capture_request=False, prompt_class=None):
     endpoint = "/v1/chat/completions"
     body = {
         "model": model,
@@ -235,12 +240,11 @@ def _stream_one(host, port, model, prompt, max_tokens, think, out, temperature, 
             out["thinking_switch_unsupported"] = True
             conn.close()
             body.pop("chat_template_kwargs", None)
-            if code:
-                # An always-on reasoning model can spend the entire budget
-                # planning. Continue a source file instead. The header belongs
-                # to prefill and its bytes are included in the prompt hash.
+            if prompt_class in CLASSES:
+                # In a timed class the whole budget must go to visible output.
+                # Keep unclassified chat probes on the original endpoint.
                 endpoint = "/v1/completions"
-                prompt = code_prompt(prompt)
+                prompt = completion_prompt(prompt_class, prompt)
                 del body["messages"]
                 body["prompt"] = prompt
             else:
@@ -263,6 +267,7 @@ def _stream_one(host, port, model, prompt, max_tokens, think, out, temperature, 
 
 def phase(host, port, model, c, max_tokens, think, prompt_base, prompts=None, temperature=0, label="", reports=None):
     prompts = prompts or PROMPTS
+    prompt_class = label.strip() or "mixed"
     if c < 1 or c > len(prompts):
         raise ValueError(f"concurrency must be between 1 and {len(prompts)} distinct prompts")
     outs = [dict() for _ in range(c)]
@@ -273,7 +278,7 @@ def phase(host, port, model, c, max_tokens, think, prompt_base, prompts=None, te
         prompt = prompts[(prompt_base + i) % len(prompts)]
         th = threading.Thread(target=stream_one,
                               args=(host, port, model, prompt, max_tokens, think, outs[i], temperature),
-                              kwargs={"code": label.strip() == "code"})
+                              kwargs={"prompt_class": prompt_class})
         th.start()
         threads.append(th)
     for th in threads:
@@ -283,10 +288,8 @@ def phase(host, port, model, c, max_tokens, think, prompt_base, prompts=None, te
     print(f"== {label}concurrency {c}: {wall_start} .. {wall_end}  wall {t_end - t_start:.1f} s")
     metrics = phase_metrics(outs, t_start, t_end)
     for i, o in enumerate(outs):
-        # Short diagnostic runs can end during the imports. The campaign
-        # gives every request 256 tokens, enough to start a definition.
-        if label.strip() == "code" and not think and max_tokens >= 256:
-            check_code(o)
+        if prompt_class in CLASSES and not think:
+            check_class_output(prompt_class, o, max_tokens)
         n = o["tokens"]
         pace = ((o["last"] - o["first"]) / (o["chunks"] - 1) * 1e3) if o["chunks"] > 1 else float("nan")
         ttft = (o["first"] - o["t0"]) * 1e3 if o["first"] else float("nan")
@@ -298,7 +301,7 @@ def phase(host, port, model, c, max_tokens, think, prompt_base, prompts=None, te
     print(f"   legacy output-span aggregate: {legacy if legacy is not None else 'unavailable'} tok/s "
           "(initial TTFT excluded; later admissions included)")
     if reports is not None:
-        reports.append({"class": label.strip() or "mixed", "concurrency": c,
+        reports.append({"class": prompt_class, "concurrency": c,
                         "started_at": wall_start, "metrics": metrics, "requests": outs})
     return metrics["wall_tokens_per_s"]
 
