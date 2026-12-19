@@ -1518,6 +1518,9 @@ set_tests_properties(chat_template_generator_test PROPERTIES SKIP_RETURN_CODE 2)
 add_test(NAME route_trace_test
   COMMAND ${Python3_EXECUTABLE}
           ${CMAKE_CURRENT_SOURCE_DIR}/tests/python/route_trace_test.py)
+add_test(NAME nemochonk_profile_test
+  COMMAND ${Python3_EXECUTABLE}
+          ${CMAKE_CURRENT_SOURCE_DIR}/tests/python/nemochonk_profile_test.py)
 add_test(NAME sampling_profile_test
   COMMAND ${Python3_EXECUTABLE}
           ${CMAKE_CURRENT_SOURCE_DIR}/tests/python/sampling_profile_test.py)
