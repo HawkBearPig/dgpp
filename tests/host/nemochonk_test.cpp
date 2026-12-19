@@ -105,6 +105,9 @@ void check_tools(const dgpp::text::Tokenizer& tok) {
 int main(int argc, char** argv) try {
   check_index_plan();
   using Flash = dgpp::nemo::Model;
+  static_assert(Flash::graph_node_bound(32, 3) == 240);
+  static_assert(Flash::graph_node_bound(24, 7) == 243);
+  static_assert(Flash::graph_node_bound(32, 7) == 264);
   static_assert(Flash::last_chain_requests(3, 8, 23) == 8);  // only two passes
   static_assert(Flash::last_chain_requests(3, 8, 24) == 4);
   static_assert(Flash::last_chain_requests(3, 8, 27) == 7);

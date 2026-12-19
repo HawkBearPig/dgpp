@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <memory>
 #include <stdexcept>
 
@@ -50,6 +51,16 @@ class Model : public SessionModel<Model> {
   static constexpr bool kBatchedDraftChain = true;
   static constexpr bool kRaggedVerify = true;
   static constexpr bool kSampledLookup = true;
+  // At most two nodes per target fold and one input gather per MoE.
+  // When the hidden fold costs one node the MoE also gathers the output.
+  // The target pick costs one. Each draft has three folds, two gathers
+  // and a pick. Only the first fusion sees the full verification width.
+  static constexpr int graph_node_bound(int rows, int depth) {
+    constexpr int moe = std::count(pattern, pattern + layers, 'E');
+    const bool wide = rows * hidden >= 32 * 5120;
+    const int target = wide ? 2 * layers + moe : layers + 3 * moe;
+    return target + 1 + 6 * depth + (wide && depth > 0);
+  }
   static constexpr bool balance_verify(int depth) { return depth == 3; }
   static constexpr bool guard_verify_bursts(int world, int depth) { return world == 4 && depth == 3; }
   // A weak prefix makes another long chain less useful. Keep one extra

@@ -4424,7 +4424,13 @@ int main(int argc, char** argv) {
                 graph_batch_min_live > 1 && max_concurrency > 1 && decode_rows >= 3 && partitioned_bus
             ? ergo_family->cfg.num_moe_layers()
             : 0;
-    const int extra_graph_nodes = adapter_graph_nodes + route_graph_nodes + exchange_graph_nodes;
+    const bool nemo = dynamic_cast<const NemoChonkFamily*>(family.get()) != nullptr;
+    const int nemo_graph_nodes =
+        nemo && decode_graph && collective_transport == "write"
+            ? std::max(0, dgpp::nemo::Model::graph_node_bound(decode_rows, graph_rows_per_request - 1) -
+                              dgpp::net::kBusMaxGraphGens)
+            : 0;
+    const int extra_graph_nodes = adapter_graph_nodes + route_graph_nodes + exchange_graph_nodes + nemo_graph_nodes;
     const auto bus_profiling = profiling == "detailed" ? dgpp::net::BusProfiling::kDetailed
                                : profiling == "timing" ? dgpp::net::BusProfiling::kTiming
                                                        : dgpp::net::BusProfiling::kOff;
@@ -4470,8 +4476,7 @@ int main(int argc, char** argv) {
     // scheduled depth options (configure_verify_schedule).
     // A per-request schedule waits for confidence near the
     // previous replay's end. Share one graph per shape across both events.
-    const bool nemo_family = dynamic_cast<const NemoChonkFamily*>(family.get()) != nullptr;
-    const bool reuse_graphs = (ergo_family || dynamic_cast<const Dsv41Family*>(family.get()) || nemo_family) &&
+    const bool reuse_graphs = (ergo_family || dynamic_cast<const Dsv41Family*>(family.get()) || nemo) &&
                               mtp_schedule && mtp_schedule_per_request;
     size_t graph_bytes = 0;
     if (decode_graph && family->graph_variant_bytes(!dflash_dir.empty()) > 0) {
@@ -4487,7 +4492,7 @@ int main(int argc, char** argv) {
         options = std::max(1, mtp_schedule_options > 0 ? std::min({span, fit, mtp_schedule_options})
                                                         : std::min(span, fit));
       }
-      const bool singleton = nemo_family && compact_batches && (!mtp_schedule || mtp_schedule_per_request);
+      const bool singleton = nemo && compact_batches && (!mtp_schedule || mtp_schedule_per_request);
       int shared_rows = 0;
       const int variants = dgpp::scheduled_graph_variants(max_concurrency, depth, decode_rows, options,
                                                           mtp_schedule && mtp_schedule_per_request, &shared_rows,
@@ -4634,7 +4639,6 @@ int main(int argc, char** argv) {
       // Ergo's markers are control tokens its format names, not markers a
       // tokenizer is searched for: the family's prompt builder states them.
       const bool ergo = std::string(family->name()) == "ergo";
-      const bool nemo = std::string(family->name()) == "nemochonk_flash";
       const dgpp::text::ChatMarkers declared =
           nemo ? dgpp::serve::NemoChonkFrontend::controls()
                : ergo ? dgpp::text::ErgoPrompt::markers(tok) : dgpp::text::ChatMarkers{};
@@ -4735,9 +4739,7 @@ int main(int argc, char** argv) {
         // verification batch before reading the payload. The bus keeps
         // the ordinary grid for small messages and other topologies.
         bus_options.write_trailer_wait = bus_transport == dgpp::net::BusLatencyTransport::kWrite;
-        // Both Flash walks fit two nodes per wide boundary in the
-        // regular graph budget. The bus selects by message size and rails.
-        const bool nemo = dynamic_cast<const NemoChonkFamily*>(family.get()) != nullptr;
+        // The bus selects two-stage reductions by message size and rails.
         if (nemo) bus_options.write_two_stage = bus_options.write_trailer_wait && world == 4;
         if (const auto* flash = dynamic_cast<const Dsv41Family*>(family.get()))
           bus_options.write_two_stage = bus_options.write_trailer_wait && world == 4 &&
