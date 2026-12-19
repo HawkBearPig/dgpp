@@ -41,7 +41,6 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
-#include <functional>
 #include <optional>
 #include <span>
 #include <vector>
@@ -158,9 +157,9 @@ inline int dspark_greedy_depth(const float* confidence, const float* margins, in
 // sequence of doubles, so every rank holds the same lambda. The caller
 // floors it at the configured lambda (a plain step's reservation rate at
 // the least).
-inline double verify_lambda_update(double lambda, int committed, double rows, float base_ms,
+inline double verify_lambda_update(double lambda, int committed, int rows, float base_ms,
                                    float row_ms, double alpha) {
-  const double t = static_cast<double>(base_ms) + rows * row_ms;
+  const double t = static_cast<double>(base_ms) + static_cast<double>(rows) * row_ms;
   if (!(t > 0.0) || committed < 0) return lambda;
   const double sample = static_cast<double>(committed) / t;
   return lambda + alpha * (sample - lambda);
@@ -314,21 +313,17 @@ inline std::vector<double> verify_row_priorities(std::span<const VerifyProgress>
 // its rows of highest survival while they exceed lambda * row. Survival
 // falls along a request, so those rows are a prefix of each request's block.
 // The engine holds a graph for some totals of verify rows (`totals`,
-// ascending from 0). If the cost changes with graph shape, a large
-// jump can make an intermediate total unprofitable even when a wider
-// graph pays for itself. Score every feasible total in one prefix scan.
+// ascending from 0): between the two totals around the wanted count the rule
+// takes the one of higher gain, and the rows it adds or drops are the ones
+// nearest the threshold.
 // conf_logit[s]: request s's block of logits. avail[s]: the drafts request s
 // holds. accept_scale: as the scalar rule's (null: 1). Writes depths[s] and
 // returns their sum, one of `totals`. An optional priority weights
 // the value of each prefix once, leaving the probabilities unchanged.
-// cost maps the number of optional rows to total work in units of
-// row_ms. The default retains a uniform price per row.
-template <class Cost = std::identity>
 inline int scheduled_verify_rows_batch(const float* const* conf_logit, int slots, int block, const int* avail,
                                        float row_ms, float lambda_tok_per_ms, const double* accept_scale,
                                        const int* totals, int total_count, int* depths,
-                                       const double* priority = nullptr, const float* const* margins = nullptr,
-                                       Cost cost = {}) {
+                                       const double* priority = nullptr, const float* const* margins = nullptr) {
   for (int s = 0; s < slots; ++s) depths[s] = 0;
   if (block <= 0 || slots <= 0 || total_count <= 0) return 0;
   const double threshold = static_cast<double>(lambda_tok_per_ms) * row_ms;
@@ -369,17 +364,21 @@ inline int scheduled_verify_rows_batch(const float* const* conf_logit, int slots
     ++next[static_cast<size_t>(best)];
   }
   const int have = static_cast<int>(owner.size());
-  int total = 0, seen = 0;
-  double best_gain = 0., value = 0.;
-  const double base = cost(0);
-  for (int i = 0; i < total_count && totals[i] <= have; ++i) {
-    const int rows = totals[i];
-    while (seen < rows) value += worth[static_cast<size_t>(seen++)];
-    const double gain = value - threshold * (cost(rows) - base);
-    if (gain > best_gain) {
-      best_gain = gain;
-      total = rows;
-    }
+  int wanted = 0;
+  while (wanted < have && worth[static_cast<size_t>(wanted)] > threshold) ++wanted;
+  int lo = 0, hi = -1;
+  for (int t = 0; t < total_count; ++t) {
+    if (totals[t] <= wanted) lo = totals[t];
+    else if (hi < 0 && totals[t] <= have) hi = totals[t];
+  }
+  int total = lo;
+  if (hi >= 0) {
+    // What the rows between the wanted count and the next total lose
+    // against what the rows between the total below and the wanted count gain.
+    double lose = 0.0, gain = 0.0;
+    for (int j = wanted; j < hi; ++j) lose += threshold - worth[static_cast<size_t>(j)];
+    for (int j = lo; j < wanted; ++j) gain += worth[static_cast<size_t>(j)] - threshold;
+    if (gain > lose) total = hi;
   }
   for (int j = 0; j < total; ++j) ++depths[owner[static_cast<size_t>(j)]];
   return total;

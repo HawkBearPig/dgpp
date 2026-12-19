@@ -43,24 +43,6 @@ DGPP_TEST(verify_schedule_drawn_uses_only_previously_tested_prefixes) {
   for (float v : fresh) require(std::isfinite(v), "unobserved probabilities are finite");
 }
 
-DGPP_TEST(verify_schedule_graph_cost_prices_all_reachable_totals) {
-  const float a[]{logit(.9), logit(.9), logit(.9)};
-  const float* conf[]{a, a};
-  int avail[]{3, 3}, depths[2]{};
-  const int totals[]{0, 2, 4, 6};
-  // At four drafts the extra stage costs more than the two rows
-  // recover. At six the same stage is paid for across four rows.
-  const auto cost = [](int n) { return 2. + n + (n >= 4 ? 2.5 : 0.); };
-  auto choose = [&] {
-    return dgpp::scheduled_verify_rows_batch(conf, 2, 3, avail, 1.f, .45f, nullptr, totals, 4,
-                                             depths, nullptr, nullptr, cost);
-  };
-  require(choose() == 6 && depths[0] == 3 && depths[1] == 3, "profitable graph after a cost jump");
-  avail[1] = 2;
-  require(choose() == 2 && depths[0] == 1 && depths[1] == 1, "unavailable rows cannot pay the fixed cost");
-  require(dgpp::verify_lambda_update(0., 3, cost(4), 1.f, 2.f, 1.) == 3. / 18., "fractional graph price");
-}
-
 DGPP_TEST(verify_schedule_three_drafts_pack_uneven_requests_and_restore_the_full_block) {
   for (int k : {2, 3, 4, 6, 8}) {
     const auto totals = dgpp::verify_rows_totals(k, 3, 32);
