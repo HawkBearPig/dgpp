@@ -974,7 +974,11 @@ SampleWorldRun run_sample_world(const std::vector<float>& full, int requests, in
                                 const std::vector<int32_t>& request_map = {},
                                 int block_verify = 0, const std::vector<int32_t>& spans = {}) {
   const int vocab = world * count;
-  const int rows = spans.empty() ? requests * rows_per_request : spans[2 * requests - 2] + spans.back();
+  int rows = requests * rows_per_request;
+  if (!spans.empty()) {
+    require(requests > 0 && spans.size() == static_cast<size_t>(2 * requests), "sample world spans");
+    rows = spans.at(spans.size() - 2) + spans.at(spans.size() - 1);
+  }
   int32_t* d_spans = nullptr;
   if (!spans.empty()) {
     d_spans = device_alloc<int32_t>(spans.size());

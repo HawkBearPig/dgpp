@@ -13,6 +13,8 @@
 #include "kernels/dsa.hpp"
 #include "kernels/moe_a8w4.hpp"
 #include "kernels/moe_mxfp4.hpp"
+#include "kernels/moe_route_tables.hpp"
+#include "kernels/mxfp8_gemm.hpp"
 #include "kernels/nemochonk.hpp"
 #include "kernels/qsa.hpp"
 #include "models/nemochonk/attention.hpp"
@@ -73,6 +75,52 @@ void test_columns() {
             "output columns");
     }
   }
+}
+
+void test_route_tiles() {
+  for (int n : {1, 4, 19, 32, 33, 65}) {
+    const int count = n * routes;
+    Buffer<int64_t> pos(n);
+    Buffer<int32_t> ids(count), order(count), ref_order(count), rows(count + n), ref_rows(count + n);
+    Buffer<MoeSegment> segs(experts + 1), ref_segs(experts + 1);
+    constexpr int width = kMoeA8w4LatentRows;
+    const int cap = moe_tile_list_capacity(experts, count, width);
+    Buffer<MoeTile> tiles(cap), ref_tiles(cap);
+    Buffer<int32_t> used(1), ref_used(1);
+    for (int t = 0; t < n; ++t) {
+      pos[t] = t % 4 == 1 ? -1 : t;
+      // Two shared choices and eight distinct rotating experts, including
+      // the last expert. The large cases exercise the multi-tile fallback.
+      for (int j = 0; j < routes; ++j)
+        ids[t * routes + j] = j < 2 ? j : experts - 1 - (t * 19 + j - 2) % (experts - 2);
+    }
+    for (int pass = 0; pass < 2; ++pass) {
+      if (pass) std::fill_n(pos.ptr, n, -1);
+      launch_moe_segment(ids, n, routes, experts, ref_rows, ref_order, ref_segs, nullptr, pos);
+      launch_moe_tile_list(ref_segs, experts, width, ref_tiles, ref_used, nullptr);
+      build_moe_route_tiles(ids, n, routes, experts, pos, rows, order, segs, width, tiles, used, nullptr);
+      sync();
+      check(used[0] == ref_used[0] && !std::memcmp(tiles, ref_tiles, used[0] * sizeof(MoeTile)), "expert tiles");
+      check(!std::memcmp(segs, ref_segs, (experts + 1) * sizeof(MoeSegment)), "expert segments");
+      check(!std::memcmp(order, ref_order, count * sizeof(int32_t)), "expert inverse map");
+      check(!std::memcmp(rows, ref_rows, (count + n) * sizeof(int32_t)), "expert row map");
+    }
+  }
+}
+
+void test_relu2_mxfp8() {
+  constexpr int n = 41, size = n * inner;
+  Buffer<B> x(size);
+  Buffer<uint8_t> codes(size), ref_codes(size), scales(size / 32), ref_scales(size / 32);
+  std::mt19937 rng(941);
+  std::normal_distribution<float> value(0.f, 11.f);
+  for (int i = 0; i < size; ++i) x[i] = bf(i < 32 ? -2.f : value(rng));
+  launch_nemochonk_relu2_mxfp8_rows(x, n, inner, codes, scales, nullptr);
+  activate(x, size, nullptr);
+  launch_mxfp8_quantize_rows(x, inner, n, inner, ref_codes, ref_scales, nullptr);
+  sync();
+  check(!std::memcmp(scales, ref_scales, size / 32), "activation scales");
+  check(!std::memcmp(codes, ref_codes, size), "activation codes");
 }
 
 void test_route() {
@@ -311,6 +359,8 @@ int main() try {
   test_pixtral_merge();
   test_columns();
   test_route();
+  test_route_tiles();
+  test_relu2_mxfp8();
   test_wide();
   test_gdp();
   test_experts();

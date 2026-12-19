@@ -14,6 +14,7 @@
 #include "kernels/kernels.hpp"
 #include "kernels/moe_a8w4.hpp"
 #include "kernels/moe_mxfp4.hpp"
+#include "kernels/moe_route_tables.hpp"
 #include "kernels/mxfp8_gemm.hpp"
 #include "kernels/qsa.hpp"
 #include "models/nemochonk/attention.hpp"
@@ -380,14 +381,13 @@ void routed(const Weights& layer, const Work& w, const Batch& b, B* out, cudaStr
   const auto* views = reinterpret_cast<const MoeExpertView*>(layer.views.get());
   const int n = b.rows * routes;
   route(w.logits, reinterpret_cast<const float*>(layer["router_biases"]), w.ids, w.weights, b.rows, s);
-  launch_moe_segment(w.ids, b.rows, routes, experts, w.gather, w.order, w.segments, s, b.pos);
+  build_moe_route_tiles(w.ids, b.rows, routes, experts, b.pos, w.gather, w.order, w.segments,
+                        kMoeA8w4LatentRows, w.tiles, w.tile_count, s);
   const int cap = std::min(n, moe_tile_list_capacity(experts, n, kMoeA8w4LatentRows));
-  launch_moe_tile_list(w.segments, experts, kMoeA8w4LatentRows, w.tiles, w.tile_count, s);
   launch_mxfp8_quantize_rows(w.down, latent, b.rows, latent, w.codes, w.scales, s);
   launch_moe_grouped_a8w4_bf16(w.codes, latent, w.scales, latent / 32, w.gather, w.segments, experts, b.rows,
                                views, 0, w.fc1, inner, inner, latent, s, w.tiles, w.tile_count, cap, true);
-  activate(w.fc1, n * inner, s);
-  launch_mxfp8_quantize_rows(w.fc1, inner, n, inner, w.codes, w.scales, s);
+  launch_nemochonk_relu2_mxfp8_rows(w.fc1, n, inner, w.codes, w.scales, s);
   launch_moe_grouped_a8w4_f32(w.codes, inner, w.scales, inner / 32, nullptr, w.segments, experts, b.rows,
                               views, 1, w.fc2, latent, latent, inner, s, w.tiles, w.tile_count, cap, true);
   combine(w.fc2, w.weights, w.order, b.pos, out, b.rows, s);
