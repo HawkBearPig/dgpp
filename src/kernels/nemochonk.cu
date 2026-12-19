@@ -5,6 +5,7 @@
 #include <cuda_fp8.h>
 
 #include "common/cuda_check.hpp"
+#include "kernels/mxfp8_scale.cuh"
 #include "kernels/pdl.cuh"
 
 namespace dgpp::nemo {
@@ -133,11 +134,19 @@ __global__ void transition_kernel(B* __restrict__ x, const B* __restrict__ updat
   }
 }
 
+// A gather carries one contiguous [rows, hidden / ranks] array per rank.
+__device__ __forceinline__ int column_index(int d) {
+  constexpr int quarter = hidden / ranks;
+  return (d / quarter * gridDim.y + blockIdx.y) * quarter + d % quarter;
+}
+
+template <bool RankMajor>
 __global__ void write_kernel(B* residual, const B* update, const B* extra, const B* write, const B* retention) {
   dgpp_pdl_wait();
   const int d = blockIdx.x * 256 + threadIdx.x;
   const int i = blockIdx.y * hidden + d;
-  const float u = f(update[i]) + (extra ? f(extra[i]) : 0.f);
+  const int j = RankMajor ? column_index(d) : i;
+  const float u = f(update[i]) + (extra ? f(extra[j]) : 0.f);
 #pragma unroll
   for (int s = 0; s < 3; ++s) {
     B& x = residual[(s * gridDim.y + blockIdx.y) * hidden + d];
@@ -155,13 +164,33 @@ __global__ void relu_kernel(B* x, int count) {
 }
 
 // Bias affects membership only. Route weights use the original logits.
-__global__ void route_kernel(const float* logits, const float* bias, int32_t* ids, float* weights) {
+template <bool RankMajor>
+__global__ void route_kernel(const float* logits, const float* bias, int32_t* ids, float* weights,
+                             uint8_t* codes, uint8_t* scales) {
   dgpp_pdl_wait();
   __shared__ int winners[16];
   __shared__ float scores[routes];
   const int tid = threadIdx.x, lane = tid & 31;
-  logits += blockIdx.x * experts;
-  float key = logits[tid] + bias[tid];
+  constexpr int gate = experts / ranks, down = latent / ranks;
+  const int row = blockIdx.x, rows = gridDim.x;
+  const int stride = rows * (gate * 2 + down);
+  if constexpr (RankMajor) {
+    if (blockIdx.y) {
+      // A second block handles the BF16 portion while the first runs top-k.
+      static_assert(latent / 4 <= experts && down % 32 == 0);
+      const int d = tid * 4;
+      if (d >= latent) return;
+      const B* x = reinterpret_cast<const B*>(logits) + (d / down) * stride + rows * gate * 2 + row * down;
+      const auto bits = *reinterpret_cast<const uint2*>(x + d % down);
+      const float values[] = {f(B(bits.x)), f(B(bits.x >> 16)), f(B(bits.y)), f(B(bits.y >> 16))};
+      const int offset = row * latent + d;
+      store_mxfp8_group4(values, codes + offset, scales + offset / 32);
+      return;
+    }
+  }
+  const int i = RankMajor ? (tid / gate) * (stride / 2) + row * gate + tid % gate : row * experts + tid;
+  const float logit = logits[i];
+  float key = logit + bias[tid];
   for (int r = 0; r < routes; ++r) {
     const float best = reduce_block<true>(key);
     const unsigned tied = __ballot_sync(0xffffffff, key == best);
@@ -171,7 +200,7 @@ __global__ void route_kernel(const float* logits, const float* bias, int32_t* id
     winner = __reduce_min_sync(0xffffffff, winner);
     if (tid == winner) {
       ids[blockIdx.x * routes + r] = tid;
-      scores[r] = sigmoid(logits[tid]);
+      scores[r] = sigmoid(logit);
       key = -CUDART_INF_F;
     }
     __syncthreads();
@@ -384,8 +413,11 @@ void wide_read(const B* x, const B* r, const B* w, B* out, int rows, cudaStream_
   norm_kernel<hidden, true, false><<<dim3(rows, out2 ? 2 : 1), 256, 0, s>>>(
       x, r, w, nullptr, out, read2, weight2, out2);
 }
-void wide_write(B* x, const B* u, const B* extra, const B* w, const B* keep, int rows, cudaStream_t s) {
-  write_kernel<<<dim3(hidden / 256, rows), 256, 0, s>>>(x, u, extra, w, keep);
+void wide_write(B* x, const B* u, const B* extra, const B* w, const B* keep, int rows, cudaStream_t s,
+                bool rank_major) {
+  const dim3 grid(hidden / 256, rows);
+  if (rank_major) write_kernel<true><<<grid, 256, 0, s>>>(x, u, extra, w, keep);
+  else write_kernel<false><<<grid, 256, 0, s>>>(x, u, extra, w, keep);
 }
 void normalize(const B* x, const B* w, const B* bias, B* out, int rows, int width, cudaStream_t s) {
   if (width == latent && !bias) norm_kernel<latent, false, false><<<rows, 256, 0, s>>>(x, nullptr, w, nullptr, out);
@@ -398,7 +430,12 @@ void activate(B* x, int count, cudaStream_t s) {
   relu_kernel<<<(count + 255) / 256, 256, 0, s>>>(x, count);
 }
 void route(const float* logits, const float* bias, int32_t* ids, float* weights, int rows, cudaStream_t s) {
-  route_kernel<<<rows, experts, 0, s>>>(logits, bias, ids, weights);
+  route_kernel<false><<<rows, experts, 0, s>>>(logits, bias, ids, weights, nullptr, nullptr);
+}
+void route_columns(const B* wire, const float* bias, int32_t* ids, float* weights, uint8_t* codes,
+                   uint8_t* scales, int rows, cudaStream_t s) {
+  route_kernel<true><<<dim3(rows, 2), experts, 0, s>>>(reinterpret_cast<const float*>(wire), bias, ids, weights,
+                                                      codes, scales);
 }
 void combine(const float* x, const float* weights, const int32_t* order, const int64_t* pos,
              B* out, int rows, cudaStream_t s) {
@@ -464,31 +501,14 @@ void cast_rows(const float* x, B* out, int count, cudaStream_t s) {
   cast_kernel<<<(count + 255) / 256, 256, 0, s>>>(x, out, count);
 }
 
-// The wire contains one contiguous quarter per rank. A quarter holds
-// either the expert output, or two row-major products (FP32 logits, BF16
-// latent). Rearrange 16-byte vectors without converting any values.
-template <int Width>
-__device__ __forceinline__ void place(uint4 value, uint4* dst, int col, int owner) {
-  constexpr int vectors = Width / (8 * ranks);
-  dst[(col / vectors * ranks + owner) * vectors + col % vectors] = value;
-}
-__global__ void join_kernel(const uint4* wire, int rows, uint4* output, uint4* logits) {
+__global__ void add_columns_kernel(const B* wire, const B* shared, B* out) {
   dgpp_pdl_wait();
-  constexpr int gate = 2 * experts / (ranks * 8);
-  const int rank = blockIdx.y;
-  const int cols = logits ? gate + latent / (ranks * 8) : hidden / (ranks * 8);
-  const int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= rows * cols) return;
-  const auto v = wire[rank * rows * cols + i];
-  if (!logits) place<hidden>(v, output, i, rank);
-  else if (i < rows * gate) place<2 * experts>(v, logits, i, rank);
-  else place<latent>(v, output, i - rows * gate, rank);
+  const int d = blockIdx.x * 256 + threadIdx.x;
+  const int i = blockIdx.y * hidden + d;
+  out[i] = bf(f(wire[column_index(d)]) + f(shared[i]));
 }
-void join_columns(const B* wire, int rows, B* output, float* logits, cudaStream_t stream) {
-  const int vectors = rows * (logits ? latent + 2 * experts : hidden) / (ranks * 8);
-  join_kernel<<<dim3((vectors + 127) / 128, ranks), 128, 0, stream>>>(
-      reinterpret_cast<const uint4*>(wire), rows, reinterpret_cast<uint4*>(output),
-      reinterpret_cast<uint4*>(logits));
+void add_columns(const B* wire, const B* shared, B* out, int rows, cudaStream_t stream) {
+  add_columns_kernel<<<dim3(hidden / 256, rows), 256, 0, stream>>>(wire, shared, out);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 

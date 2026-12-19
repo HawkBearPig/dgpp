@@ -405,20 +405,23 @@ void Model::read_state_snapshot(int req, const uint8_t* src) {
 }
 
 namespace {
-void routed(const Weights& layer, const Work& w, const Batch& b, B* out, cudaStream_t s) {
+void routed(const Weights& layer, const Work& w, const Batch& b, B* out, cudaStream_t s,
+            const B* columns = nullptr) {
   const auto* views = reinterpret_cast<const MoeExpertView*>(layer.views.get());
   const int n = b.rows * routes;
-  route(w.logits, reinterpret_cast<const float*>(layer["router_biases"]), w.ids, w.weights, b.rows, s);
-  build_moe_route_tiles(w.ids, b.rows, routes, experts, b.pos, w.gather, w.order, w.segments,
-                        kMoeA8w4LatentRows, w.tiles, w.tile_count, s);
-  const int cap = std::min(n, moe_tile_list_capacity(experts, n, kMoeA8w4LatentRows));
   // Keep the per-token input separate from the per-route output.
   // The second product consumes only the latter, so its FP32 destination
   // can hold the first product's input codes and scales until then.
   static_assert(routes * sizeof(float) * latent >= latent + latent / 32);
   auto* input = reinterpret_cast<uint8_t*>(w.fc2);
   auto* scales = input + b.rows * latent;
-  launch_mxfp8_quantize_rows(w.down, latent, b.rows, latent, input, scales, s);
+  const auto* bias = reinterpret_cast<const float*>(layer["router_biases"]);
+  if (columns) route_columns(columns, bias, w.ids, w.weights, input, scales, b.rows, s);
+  else route(w.logits, bias, w.ids, w.weights, b.rows, s);
+  build_moe_route_tiles(w.ids, b.rows, routes, experts, b.pos, w.gather, w.order, w.segments,
+                        kMoeA8w4LatentRows, w.tiles, w.tile_count, s);
+  const int cap = std::min(n, moe_tile_list_capacity(experts, n, kMoeA8w4LatentRows));
+  if (!columns) launch_mxfp8_quantize_rows(w.down, latent, b.rows, latent, input, scales, s);
   launch_nemochonk_moe_relu2(input, scales, w.gather, w.segments, views, w.tiles, w.tile_count, cap,
                               w.codes, w.scales, s);
   launch_moe_grouped_a8w4_f32(w.codes, inner, w.scales, inner / 32, nullptr, w.segments, experts, b.rows,
@@ -523,11 +526,10 @@ struct Columns {
     op(x, r["gate.weight"] + rank * g * hidden, reinterpret_cast<float*>(slot), g);
     op(x, r["routed_expert_down_proj.weight"] + rank * l * hidden, slot + rows * 2 * g, l);
   }
-  void gather(const Work& w, bool input, cudaStream_t stream) const {
+  void gather(const Work& w, bool input) const {
     const int width = input ? 2 * experts + latent : hidden;
     if (!bus->token_partition(w.a, ranks, rows * width / ranks, true))
       throw std::logic_error("NemoChonk: projection gather exceeds latency slot");
-    join_columns(w.a, rows, input ? w.down : w.extra, input ? w.logits : nullptr, stream);
   }
 };
 
@@ -548,8 +550,8 @@ B* ffn(const Weights& r, auto& model, const Batch& batch, const B* routed_input,
     // fold. The draft consumes its post-attention state directly.
     if (!prepared) columns.project(r, w, routed_input, matmul);
     model.fork(s);
-    columns.gather(w, true, s);
-    routed(r, w, batch, partial, s);
+    columns.gather(w, true);
+    routed(r, w, batch, partial, s, w.a);
   } else if (prepared) {
     if (prepared != partial)
       copy_rows_bf16(partial, prepared, batch.rows, latent, s);
@@ -584,7 +586,8 @@ B* ffn(const Weights& r, auto& model, const Batch& batch, const B* routed_input,
       const int q_cols = pattern[next_mixer] == 'M' ? heads * 128 : sparse_heads * 256;
       model.prefetch(s, model.weights[next_mixer]["attention.wq.weight"], batch.rows, q_cols, hidden, true);
     }
-    columns.gather(w, false, s);
+    // Leave the quarters in rank order for the residual update.
+    columns.gather(w, false);
   }
   return update;
 }
@@ -719,7 +722,7 @@ Model::Outputs Model::run_rows(const RowRun& run) {
       update = ffn(r, *impl_, batch, kind == 'E' ? w.shortcut : nullptr, matmul, stage, fold, s, columns,
                    prepared, i + 1);
       prepared = nullptr;
-      if (kind == 'E') extra = w.extra;
+      if (kind == 'E') extra = columns.bus ? w.a : w.extra;
     }
     const auto* write = r[branch + "_connection.writer.write_logit"];
     const auto* keep = r[branch + "_connection.writer.discount.retention_logit"];
@@ -727,7 +730,7 @@ Model::Outputs Model::run_rows(const RowRun& run) {
       const auto [a, b] = readers(i + 1);
       wide_transition(w.residual, update, extra, write, keep, n, s, a, b);
     } else {
-      wide_write(w.residual, update, extra, write, keep, n, s);
+      wide_write(w.residual, update, extra, write, keep, n, s, extra && columns.bus);
       read(i + 1);
     }
     if (run.capture_layers) {
@@ -817,8 +820,10 @@ void Model::mtp_run_rows(int req, const int64_t* tokens, int64_t first_pos, int 
   matmul(w.attn, r["attention.wo.weight"], attention, hidden, sparse_heads * 256);
   fold(attention, hidden);
   add_rmsnorm_bf16_one(residual, attention, r["ffn_norm.weight"], w.x, n, hidden, 1e-5f, s);
-  B* shared = ffn(r, *impl_, b, w.x, matmul, stage, fold, s, Columns(boundary_, rank_, n, capture));
-  glm_residual_add_bf16(w.extra, shared, int64_t(n) * hidden, s);
+  const Columns columns(boundary_, rank_, n, capture);
+  B* shared = ffn(r, *impl_, b, w.x, matmul, stage, fold, s, columns);
+  if (columns.bus) add_columns(w.a, shared, w.extra, n, s);
+  else glm_residual_add_bf16(w.extra, shared, int64_t(n) * hidden, s);
   add_rmsnorm_bf16_one(residual, w.extra, r["mtp_norm.weight"], normalized, n, hidden, 1e-5f, s);
   const B* source = normalized + (n - head_rows) * hidden;
   if (!decode || !impl_->draft_head.enabled() ||

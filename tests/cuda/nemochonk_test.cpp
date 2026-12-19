@@ -57,24 +57,49 @@ void test_pixtral_merge() {
 }
 
 void test_columns() {
-  constexpr int rows = 7;
-  Buffer<B> wire(rows * hidden), out(rows * hidden), down(rows * latent);
-  Buffer<float> gate(rows * experts);
-  for (int i = 0; i < rows * hidden; ++i) wire[i] = i;
-  join_columns(wire, rows, out, nullptr, nullptr);
-  join_columns(wire, rows, down, gate, nullptr);
-  sync();
+  constexpr int rows = 7, n = rows * hidden, m = rows * latent, picks = rows * routes;
   constexpr int g = experts / ranks, l = latent / ranks, up = hidden / ranks;
+  std::mt19937 rng(123);
+  const auto draw = [&] { return std::uniform_real_distribution<float>(-5.f, 5.f)(rng); };
+  Buffer<B> wire(n), down(m);
+  Buffer<float> gate(rows * experts), bias(experts), weight(picks), ref_weight(picks);
+  Buffer<int32_t> ids(picks), ref_ids(picks);
+  Buffer<uint8_t> codes(m), ref_codes(m), scales(m / 32), ref_scales(m / 32);
+  for (int i = 0; i < rows * experts; ++i) gate[i] = draw();
+  for (int i = 0; i < experts; ++i) bias[i] = draw();
+  for (int i = 0; i < m; ++i) down[i] = i < 32 ? 0 : bf(draw());
   for (int r = 0; r < ranks; ++r) {
-    const auto* src = wire.ptr + r * rows * (2 * g + l);
+    B* slice = wire.ptr + r * rows * (2 * g + l);
     for (int t = 0; t < rows; ++t) {
-      check(!std::memcmp(src + t * 2 * g, gate.ptr + t * experts + r * g, g * sizeof(float)), "gate columns");
-      check(!std::memcmp(src + rows * 2 * g + t * l, down.ptr + t * latent + r * l, l * sizeof(B)),
-            "latent columns");
-      check(!std::memcmp(wire.ptr + (r * rows + t) * up, out.ptr + t * hidden + r * up, up * sizeof(B)),
-            "output columns");
+      std::memcpy(slice + t * 2 * g, gate.ptr + t * experts + r * g, g * sizeof(float));
+      std::copy_n(down.ptr + t * latent + r * l, l, slice + rows * 2 * g + t * l);
     }
   }
+  route(gate, bias, ref_ids, ref_weight, rows, nullptr);
+  launch_mxfp8_quantize_rows(down, latent, rows, latent, ref_codes, ref_scales, nullptr);
+  route_columns(wire, bias, ids, weight, codes, scales, rows, nullptr);
+  sync();
+  check(!std::memcmp(ref_ids.ptr, ids.ptr, picks * sizeof(int32_t)), "gathered router ids");
+  check(!std::memcmp(ref_weight.ptr, weight.ptr, picks * sizeof(float)), "gathered router weights");
+  check(!std::memcmp(ref_codes.ptr, codes.ptr, m), "gathered latent codes");
+  check(!std::memcmp(ref_scales.ptr, scales.ptr, m / 32), "gathered latent scales");
+
+  Buffer<B> extra(n), shared(n), out(n), x(3 * n), ref(3 * n), params(6);
+  for (int i = 0; i < n; ++i) {
+    extra[i] = bf(draw());
+    shared[i] = bf(draw());
+  }
+  for (int i = 0; i < 6; ++i) params[i] = bf(draw());
+  for (int i = 0; i < 3 * n; ++i) x[i] = ref[i] = bf(draw());
+  for (int r = 0; r < ranks; ++r)
+    for (int t = 0; t < rows; ++t)
+      std::copy_n(extra.ptr + t * hidden + r * up, up, wire.ptr + (r * rows + t) * up);
+  wide_write(ref, shared, extra, params, params + 3, rows, nullptr);
+  wide_write(x, shared, wire, params, params + 3, rows, nullptr, true);
+  add_columns(wire, shared, out, rows, nullptr);
+  sync();
+  check(!std::memcmp(ref.ptr, x.ptr, 3 * n * sizeof(B)), "gathered expert residual");
+  for (int i = 0; i < n; ++i) check(out[i] == bf(f(extra[i]) + f(shared[i])), "gathered draft residual");
 }
 
 void test_route_tiles() {

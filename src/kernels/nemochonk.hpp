@@ -51,19 +51,22 @@ void wide_transition(B* residual, const B* update, const B* extra, const B* writ
 void wide_read(const B* residual, const B* read, const B* weight, B* out, int rows, cudaStream_t,
                const B* read2 = nullptr, const B* weight2 = nullptr, B* out2 = nullptr);
 void wide_write(B* residual, const B* update, const B* extra, const B* write, const B* retention,
-                int rows, cudaStream_t);
+                int rows, cudaStream_t, bool rank_major = false);
 void normalize(const B* x, const B* weight, const B* bias, B* out, int rows, int width, cudaStream_t);
 void activate(B* x, int count, cudaStream_t);
 void route(const float* logits, const float* bias, int32_t* ids, float* weights, int rows, cudaStream_t);
+// Both products come from the same four rank-major slices. Consume the
+// gate logits directly and quantize the latent input alongside routing.
+void route_columns(const B* wire, const float* bias, int32_t* ids, float* weights, uint8_t* codes,
+                   uint8_t* scales, int rows, cudaStream_t);
 void combine(const float* x, const float* weights, const int32_t* order, const int64_t* pos, B* out,
              int rows, cudaStream_t);
 void gdp(const Batch&, const Gdp&, B* out, cudaStream_t);
 void append(const Batch&, SparseCache, Index, bool select, cudaStream_t);
 void causal_list(const Batch&, int32_t* selected, int32_t* counts, cudaStream_t);
 void cast_rows(const float* x, B* out, int count, cudaStream_t);
-// Join the four rank-major projection slices. With logits, each slice holds
-// the FP32 gate and BF16 latent projections. Otherwise it holds the BF16 output.
-void join_columns(const B* wire, int rows, B* output, float* logits, cudaStream_t);
+// Add the draft's shared expert to the four gathered output quarters.
+void add_columns(const B* wire, const B* shared, B* out, int rows, cudaStream_t);
 // One draft prediction per request. The positions are a valid prefix and
 // negative padding. The picker expects its logits in the last valid row.
 void gather_draft_inputs(const Batch&, const B* residual, const B* query, int32_t* ids, int64_t* last,

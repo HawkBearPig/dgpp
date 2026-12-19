@@ -63,23 +63,8 @@ __global__ void mxfp8_quantize_kernel(const uint16_t* x, size_t stride, int k, u
           __fmul_rn(__fmul_rn(g, sigmoid), __fadd_rn(u, 1.f))));
     }
   }
-  float maximum =
-      fmaxf(fmaxf(fabsf(values[0]), fabsf(values[1])), fmaxf(fabsf(values[2]), fabsf(values[3])));
-  const unsigned active = __activemask();
-#pragma unroll
-  for (int offset = 4; offset; offset >>= 1)
-    maximum = fmaxf(maximum, __shfl_xor_sync(active, maximum, offset, 8));
-  const int exponent = mxfp8_exponent(maximum);
-  const float inverse = __uint_as_float(static_cast<unsigned>(127 - exponent) << 23);
-  const uint16_t lo = __nv_cvt_float2_to_fp8x2(
-      make_float2(values[0] * inverse, values[1] * inverse), __NV_SATFINITE, __NV_E4M3);
-  const uint16_t hi = __nv_cvt_float2_to_fp8x2(
-      make_float2(values[2] * inverse, values[3] * inverse), __NV_SATFINITE, __NV_E4M3);
-  *reinterpret_cast<uint32_t*>(codes + static_cast<size_t>(row) * k + column) =
-      static_cast<uint32_t>(lo) | (static_cast<uint32_t>(hi) << 16);
-  if ((threadIdx.x & 7) == 0)
-    scales[static_cast<size_t>(row) * (k / 32) + column / 32] =
-        static_cast<uint8_t>(exponent + 127);
+  const size_t offset = static_cast<size_t>(row) * k + column;
+  store_mxfp8_group4(values, codes + offset, scales + offset / 32);
 }
 
 __device__ __forceinline__ void copy16(void* dst, const void* src, bool valid) {
