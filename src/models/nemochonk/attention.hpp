@@ -4,6 +4,14 @@
 
 namespace dgpp::nemo {
 
+// Match the tensor-core projection dispatch even when fewer decode
+// rows are allocated. Otherwise two short prompts can cross into a
+// cuBLASLt reduction just because the draft depth changed.
+inline constexpr int projection_rows = 32;
+inline bool merge_projection_spans(int a, int b) {
+  return a > projection_rows && b > projection_rows;
+}
+
 // The split and warp kernels round softmax partials at different points.
 // Choose once per request span before coalescing adjacent compatible spans.
 // Otherwise two short prompts can cross the threshold only when paired.

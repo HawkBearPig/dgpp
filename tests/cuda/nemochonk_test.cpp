@@ -235,6 +235,16 @@ void test_draft_selection() {
   }
 }
 
+void test_projection_groups() {
+  const int32_t lengths[]{3, 33, 35, 32, 33, 32, 33};
+  const RowRun grouped{.T = 201, .span_lens = lengths, .num_spans = 7, .decode_spans = 1};
+  std::vector<int> groups;
+  grouped.for_each_kernel_group(merge_projection_spans, [&](int, int rows, bool, int) {
+    groups.push_back(rows);
+  });
+  check(groups == std::vector<int>({3, 68, 32, 33, 32, 33}), "short prompts changed projection path");
+}
+
 void test_attention_groups() {
   // A speculative prefix, two short prompts whose sum exceeds 128, two
   // long prompts and a short tail. Each must keep its solo arithmetic.
@@ -296,6 +306,7 @@ int main() try {
   test_gdp();
   test_experts();
   test_draft_selection();
+  test_projection_groups();
   test_attention_groups();
   test_attention();
   return 0;

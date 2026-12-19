@@ -205,7 +205,7 @@ struct Model::Impl {
         w(scratch.get(), rows, tokens, slots, decode) {
     DGPP_CUDA_OK(cudaMemset(scratch.get(), 0, w.bytes));
     gemm.set_decode_rows(std::max({kDecodeRows, slots, decode}));
-    gemm.set_decode_mma(true, 1, 32);
+    gemm.set_decode_mma(true, 1, projection_rows);
     gemm.set_pinned_rows(rows);
     gemm.set_bf12_mma_multi(Bf12Companions::enabled());
     DGPP_CUDA_OK(cudaEventCreateWithFlags(&mixer_ready, cudaEventDisableTiming));
@@ -537,7 +537,7 @@ Model::Outputs Model::run_rows(const RowRun& run) {
   const auto matmul_on = [&](cudaStream_t stream, const B* x, const B* weight, auto* out, int cols, int width) {
     using Dst = std::remove_pointer_t<decltype(out)>;
     constexpr auto type = std::is_same_v<Dst, float> ? GemmOut::F32 : GemmOut::BF16;
-    run.for_each_kernel_group([&](int a, int b) { return a > max_decode_rows_ && b > max_decode_rows_; },
+    run.for_each_kernel_group(merge_projection_spans,
       [&](int start, int rows, bool, int) {
         gemm.matmul(x + start * width, weight, out + start * cols, rows, cols, width,
                     DType::BF16, type, width, w.gemm, gemm_bytes, stream);
