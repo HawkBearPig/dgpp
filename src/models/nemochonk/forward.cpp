@@ -86,6 +86,7 @@ struct Work {
     return p;
   }
   State *state, *saved;
+  int64_t* draft_pos;
   B *residual, *x, *y, *extra, *shortcut, *a, *q, *k, *v, *gate, *decay, *beta, *attn;
   float *qk, *m, *l, *c, *context_out, *folded;
   uint8_t* q8;
@@ -100,6 +101,7 @@ struct Work {
   MoeTile* tiles;
   Work(uint8_t* data, size_t n, int64_t tokens, int slots, int decode) : base(data) {
     state = take<State>(slots);
+    draft_pos = take<int64_t>(slots);
     saved = take<State>(std::max({kDecodeRows, slots, decode}));
     residual = take<B>(n * 3 * hidden);
     x = take<B>(n * hidden);
@@ -465,7 +467,9 @@ struct Columns {
   BoundaryReducer* bus;
   int rank, rows;
   Columns(BoundaryReducer* reducer, int rank, int rows, bool graph)
-      : bus(graph && rows <= 16 && reducer->can_gather_quarters() ? reducer : nullptr),
+      // Keep the full-width gather below the two-stage threshold. The
+      // largest verification also needs its graph budget for wide folds.
+      : bus(graph && rows * hidden < 32 * 5120 && reducer->can_gather_quarters() ? reducer : nullptr),
         rank(rank), rows(rows) {}
   template <class Matmul>
   void project(const Weights& r, const Work& w, const B* x, const Matmul& op) const {
@@ -571,12 +575,12 @@ Model::Outputs Model::run_rows(const RowRun& run) {
     const char kind = pattern[i];
     const bool mixer = kind == 'M' || kind == '*';
     const std::string branch = mixer ? "attention" : "ffn";
-    wide_read(w.residual, r[branch + "_connection.reader.read_logit"], r[branch + "_norm.weight"], w.x, n, s);
-    if (pattern[i + 1] == 'E') {
-      const auto& moe = impl_->weights[i + 1];
-      wide_read(w.residual, moe["shortcut_moe_reader.read_logit"], moe["shortcut_moe_pre_norm.weight"],
-                w.shortcut, n, s);
-    }
+    // Both readers see the same pre-mixer residual. Place their independent
+    // reductions in one grid so a short verification occupies twice as many SMs.
+    const auto* moe = pattern[i + 1] == 'E' ? &impl_->weights[i + 1] : nullptr;
+    wide_read(w.residual, r[branch + "_connection.reader.read_logit"], r[branch + "_norm.weight"], w.x, n, s,
+              moe ? (*moe)["shortcut_moe_reader.read_logit"] : nullptr,
+              moe ? (*moe)["shortcut_moe_pre_norm.weight"] : nullptr, moe ? w.shortcut : nullptr);
     B* update = nullptr;
     B* extra = nullptr;
     if (mixer) {
@@ -671,7 +675,7 @@ void Model::mtp_run_rows(int req, const int64_t* tokens, int64_t first_pos, int 
   const auto& globals = impl_->weights[layers];
   const auto s = stream_;
   if (!decode) stage_prefill_meta(req, first_pos, n);
-  const Batch b{decode ? d_req_ids_ : d_prefill_req_, decode ? d_step_pos_ : d_prefill_pos_, nullptr, 0, n, 0};
+  Batch b{decode ? d_req_ids_ : d_prefill_req_, decode ? d_step_pos_ : d_prefill_pos_, nullptr, 0, n, 0};
   const auto matmul = [&](const B* x, const B* weight, auto* out, int cols, int width = hidden) {
     constexpr auto type = std::is_same_v<decltype(out), float*> ? GemmOut::F32 : GemmOut::BF16;
     impl_->gemm.matmul(x, weight, out, n, cols, width, DType::BF16, type, width, w.gemm, gemm_bytes, s);
@@ -710,30 +714,41 @@ void Model::mtp_run_rows(int req, const int64_t* tokens, int64_t first_pos, int 
   sparse(r, w, b, pool_.view(sparse_layers), impl_->gemm, matmul, decode || first_pos + n > nemo::topk,
          !head_rows, RowRun{.T = n, .decode = decode}, s);
   if (!head_rows) return;
+  // All accepted rows have updated the cache. Only the last one per
+  // request now needs the output projection, experts and vocabulary.
+  // The chain and the picker still index the original accepted row.
+  const int groups = std::max(1, batch_requests);
+  const bool compact = capture && decode && !decode_tail_mirrors_ && head_rows == n && groups < n && n % groups == 0;
+  const int stride = compact ? n / groups : 1;
+  B* residual = w.shortcut;
+  B* normalized = w.residual;
+  const B* context = w.attn;
+  float* logits = logits_;
+  if (compact) {
+    gather_draft_inputs(b.pos, residual, context, w.draft_pos, w.residual, w.q, groups, stride, s);
+    residual = w.residual;
+    normalized = w.shortcut;
+    context = w.q;
+    // Split attention has finished. Its FP32 scratch for at least two
+    // rows per request fits one compact vocabulary slice per request.
+    static_assert(2 * splits * sparse_heads * 256 >= vocab / ranks);
+    logits = w.c;
+    n = head_rows = groups;
+    b = {nullptr, w.draft_pos, nullptr, 0, groups, 0};
+  }
   B* attention = stage(hidden);
-  matmul(w.attn, r["attention.wo.weight"], attention, hidden, sparse_heads * 256);
+  matmul(context, r["attention.wo.weight"], attention, hidden, sparse_heads * 256);
   fold(attention, hidden);
-  add_rmsnorm_bf16_one(w.shortcut, attention, r["ffn_norm.weight"], w.x, n, hidden, 1e-5f, s);
+  add_rmsnorm_bf16_one(residual, attention, r["ffn_norm.weight"], w.x, n, hidden, 1e-5f, s);
   B* shared = ffn(r, w, b, w.x, matmul, stage, fold, s, Columns(boundary_, rank_, n, capture));
   glm_residual_add_bf16(w.extra, shared, int64_t(n) * hidden, s);
-  add_rmsnorm_bf16_one(w.shortcut, w.extra, r["mtp_norm.weight"], w.residual, n, hidden, 1e-5f, s);
-  const B* source = w.residual + (n - head_rows) * hidden;
-  bool screened = false;
-  if (decode && impl_->draft_head.enabled()) {
-    // All accepted rows update the draft cache. Only the last accepted
-    // row of each request supplies logits to the graph's proposal picker.
-    // Preserve the full hidden array for spec_chain_rows_batched.
-    const int groups = std::max(1, batch_requests);
-    const bool compact = capture && !decode_tail_mirrors_ && head_rows == n && groups < n && n % groups == 0;
-    const int stride = compact ? n / groups : 1;
-    if (compact) gather_draft_inputs(b.pos, w.residual, w.x, groups, stride, s);
-    screened = impl_->draft_head.logits(impl_->head(), compact ? w.x : source, hidden,
-                                        compact ? groups : head_rows, logits_, stride * lm_vocab_count_, s);
-    if (compact && screened) scatter_draft_logits(b.pos, logits_, groups, stride, s);
-  }
-  if (!screened)
-    impl_->gemm.matmul(source, globals["output.weight"], logits_, head_rows, lm_vocab_count_, hidden,
+  add_rmsnorm_bf16_one(residual, w.extra, r["mtp_norm.weight"], normalized, n, hidden, 1e-5f, s);
+  const B* source = normalized + (n - head_rows) * hidden;
+  if (!decode || !impl_->draft_head.enabled() ||
+      !impl_->draft_head.logits(impl_->head(), source, hidden, head_rows, logits, lm_vocab_count_, s))
+    impl_->gemm.matmul(source, globals["output.weight"], logits, head_rows, lm_vocab_count_, hidden,
                        DType::BF16, GemmOut::F32, hidden, w.gemm, gemm_bytes, s);
+  if (compact) scatter_draft_outputs(d_step_pos_, normalized, logits, w.residual, logits_, groups, stride, s);
   if (decode && (!capture || decode_tail_mirrors_) && head_rows <= max_decode_rows_)
     DGPP_CUDA_OK(cudaMemcpyAsync(h_tail_logits_, logits_, size_t(head_rows) * lm_vocab_count_ * sizeof(float),
                                  cudaMemcpyDeviceToHost, s));

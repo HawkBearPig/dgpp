@@ -99,10 +99,13 @@ void test_wide() {
   std::fill_n(other.ptr, hidden, bf(.25f));
   for (int i = 0; i < 3 * hidden; ++i) x[i] = bf(i % 2 ? 1.f : -1.f);
   for (int i = 0; i < 3; ++i) read[i] = bf(1.f * i);
-  wide_read(x, read, weight, y, 1, nullptr);
+  Buffer<B> shortcut(hidden), single(hidden);
+  wide_read(x, read, weight, y, 1, nullptr, keep, other, shortcut);
+  wide_read(x, keep, other, single, 1, nullptr);
   wide_write(x, delta, other, write, keep, 1, nullptr);
   wide_read(x, read, weight, z, 1, nullptr);
   sync();
+  check(!std::memcmp(shortcut.ptr, single.ptr, hidden * sizeof(B)), "paired shortcut read");
   check(y[0] == bf(-1.f) && y[1] == bf(1.f) && f(z[0]) > 0, "pre-attention shortcut and post-attention read");
   for (int i = 0; i < 3 * hidden; ++i)
     check(x[i] == bf(1.25f + (i % 2 ? .95f : -.95f)), "stream retention and write");
@@ -212,26 +215,32 @@ void test_experts() {
 void test_draft_selection() {
   constexpr int requests = 5, stride = 4, width = vocab / ranks;
   constexpr int accepted[requests] = {4, 1, 0, 3, 2};
-  Buffer<int64_t> pos(requests * stride);
-  Buffer<B> states(requests * stride * hidden), compact(requests * hidden);
-  Buffer<float> logits(requests * stride * width);
+  constexpr int cols = sparse_heads * 256, rows = requests * stride;
+  Buffer<int64_t> pos(rows), chosen(requests);
+  Buffer<B> states(rows * hidden), attn(rows * cols), compact(requests * hidden), context(requests * cols);
+  Buffer<B> hidden_out(rows * hidden);
+  Buffer<float> logits(requests * width), out(rows * width);
   for (int q = 0; q < requests; ++q) {
     for (int r = 0; r < stride; ++r) {
       const int row = q * stride + r;
-      pos[row] = r < accepted[q] ? r : -1;
+      pos[row] = r < accepted[q] ? 42 + row : -1;
       for (int d = 0; d < hidden; ++d) states[row * hidden + d] = B(row * hidden + d);
+      for (int d = 0; d < cols; ++d) attn[row * cols + d] = B(row * cols + d);
     }
-    // The screen writes its result into the first row of each group.
-    for (int d = 0; d < width; ++d) logits[q * stride * width + d] = float(q * width + d + 1);
+    for (int d = 0; d < width; ++d) logits[q * width + d] = float(q * width + d + 1);
   }
-  gather_draft_inputs(pos, states, compact, requests, stride, nullptr);
-  scatter_draft_logits(pos, logits, requests, stride, nullptr);
+  gather_draft_inputs(pos, states, attn, chosen, compact, context, requests, stride, nullptr);
+  scatter_draft_outputs(pos, compact, logits, hidden_out, out, requests, stride, nullptr);
   sync();
   for (int q = 0; q < requests; ++q) {
     const int last = q * stride + std::max(0, accepted[q] - 1);
-    check(!std::memcmp(compact.ptr + q * hidden, states.ptr + last * hidden, hidden * sizeof(B)), "draft hidden");
+    check(chosen[q] == pos[last], "wrong draft position");
+    check(!std::memcmp(context.ptr + q * cols, attn.ptr + last * cols, cols * sizeof(B)), "draft attention");
+    check(!std::memcmp(hidden_out.ptr + last * hidden, states.ptr + last * hidden, hidden * sizeof(B)), "draft hidden");
     for (int d = 0; d < width; ++d)
-      check(logits[last * width + d] == float(q * width + d + 1), "draft picker source");
+      check(out[last * width + d] == float(q * width + d + 1), "draft picker source");
+    for (int r = q * stride; r < (q + 1) * stride; ++r)
+      if (r != last) check(!out[r * width] && !hidden_out[r * hidden + 1], "overwrote a different draft row");
   }
 }
 

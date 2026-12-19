@@ -41,7 +41,8 @@ struct Index {
   float* folded;
 };
 
-void wide_read(const B* residual, const B* read, const B* weight, B* out, int rows, cudaStream_t);
+void wide_read(const B* residual, const B* read, const B* weight, B* out, int rows, cudaStream_t,
+               const B* read2 = nullptr, const B* weight2 = nullptr, B* out2 = nullptr);
 void wide_write(B* residual, const B* update, const B* extra, const B* write, const B* retention,
                 int rows, cudaStream_t);
 void normalize(const B* x, const B* weight, const B* bias, B* out, int rows, int width, cudaStream_t);
@@ -58,6 +59,8 @@ void cast_rows(const float* x, B* out, int count, cudaStream_t);
 void join_columns(const B* wire, int rows, B* output, float* logits, cudaStream_t);
 // One draft prediction per request. The positions are a valid prefix and
 // negative padding. The picker expects its logits in the last valid row.
-void gather_draft_inputs(const int64_t* pos, const B* src, B* dst, int requests, int stride, cudaStream_t);
-void scatter_draft_logits(const int64_t* pos, float* logits, int requests, int stride, cudaStream_t);
+void gather_draft_inputs(const int64_t* pos, const B* residual, const B* attn, int64_t* last,
+                         B* x, B* y, int requests, int stride, cudaStream_t);
+void scatter_draft_outputs(const int64_t* pos, const B* x, const float* logits, B* states, float* out,
+                           int requests, int stride, cudaStream_t);
 }  // namespace dgpp::nemo

@@ -36,8 +36,16 @@ __device__ __forceinline__ float reduce_block(float x) {
 }
 
 template <int Width, bool Wide, bool Center>
-__global__ void norm_kernel(const B* x, const B* read, const B* weight, const B* bias, B* out) {
+__global__ void norm_kernel(const B* x, const B* read, const B* weight, const B* bias, B* out,
+                            const B* read2 = nullptr, const B* weight2 = nullptr, B* out2 = nullptr) {
   dgpp_pdl_wait();
+  if constexpr (Wide) {
+    if (blockIdx.y) {
+      read = read2;
+      weight = weight2;
+      out = out2;
+    }
+  }
   constexpr int threads = Width == 128 ? 128 : 256;
   constexpr int n = Width / threads;
   x += blockIdx.x * Width;
@@ -286,8 +294,10 @@ void gdp(const Batch& b, const Gdp& g, B* out, cudaStream_t s) {
   gate_kernel<<<b.rows * heads, 64, 0, s>>>(g, out);
   DGPP_CUDA_OK(cudaGetLastError());
 }
-void wide_read(const B* x, const B* r, const B* w, B* out, int rows, cudaStream_t s) {
-  norm_kernel<hidden, true, false><<<rows, 256, 0, s>>>(x, r, w, nullptr, out);
+void wide_read(const B* x, const B* r, const B* w, B* out, int rows, cudaStream_t s,
+               const B* read2, const B* weight2, B* out2) {
+  norm_kernel<hidden, true, false><<<dim3(rows, out2 ? 2 : 1), 256, 0, s>>>(
+      x, r, w, nullptr, out, read2, weight2, out2);
 }
 void wide_write(B* x, const B* u, const B* extra, const B* w, const B* keep, int rows, cudaStream_t s) {
   write_kernel<<<dim3(hidden / 256, rows), 256, 0, s>>>(x, u, extra, w, keep);
@@ -402,33 +412,40 @@ __device__ __forceinline__ int draft_row(const int64_t* pos, int base, int strid
   while (last > base && pos[last] < 0) --last;
   return last;
 }
-__global__ void gather_draft_inputs_kernel(const int64_t* pos, const uint4* src, uint4* dst, int stride) {
+__global__ void gather_draft_inputs_kernel(const int64_t* pos, const uint4* residual, const uint4* attn,
+                                            int64_t* last, uint4* x, uint4* y, int stride) {
   dgpp_pdl_wait();
-  constexpr int width = hidden / 8;
-  const int row = draft_row(pos, blockIdx.x * stride, stride);
-  for (int i = threadIdx.x; i < width; i += blockDim.x)
-    dst[blockIdx.x * width + i] = src[row * width + i];
+  constexpr int width = hidden / 8, cols = sparse_heads * 256 / 8;
+  const int q = blockIdx.x, row = draft_row(pos, q * stride, stride);
+  if (!threadIdx.x) last[q] = pos[row];
+  for (int i = threadIdx.x; i < width; i += blockDim.x) x[q * width + i] = residual[row * width + i];
+  for (int i = threadIdx.x; i < cols; i += blockDim.x) y[q * cols + i] = attn[row * cols + i];
 }
-__global__ void scatter_draft_logits_kernel(const int64_t* pos, float4* logits, int stride) {
+__global__ void scatter_draft_outputs_kernel(const int64_t* pos, const uint4* x, const float4* logits,
+                                              uint4* states, float4* out, int stride) {
   dgpp_pdl_wait();
-  constexpr int width = vocab / ranks / 4;
-  const int base = blockIdx.y * stride;
-  const int row = draft_row(pos, base, stride);
+  constexpr int cols = hidden / 8, width = vocab / ranks / 4;
+  const int q = blockIdx.y, row = draft_row(pos, q * stride, stride);
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (row != base && i < width) logits[row * width + i] = logits[base * width + i];
+  if (i < cols) states[row * cols + i] = x[q * cols + i];
+  if (i < width) out[row * width + i] = logits[q * width + i];
 }
 }  // namespace
 
-void gather_draft_inputs(const int64_t* pos, const B* src, B* dst, int requests, int stride, cudaStream_t s) {
-  gather_draft_inputs_kernel<<<requests, 256, 0, s>>>(pos, reinterpret_cast<const uint4*>(src),
-                                                     reinterpret_cast<uint4*>(dst), stride);
+void gather_draft_inputs(const int64_t* pos, const B* residual, const B* attn, int64_t* last,
+                         B* x, B* y, int requests, int stride, cudaStream_t s) {
+  gather_draft_inputs_kernel<<<requests, 256, 0, s>>>(
+      pos, reinterpret_cast<const uint4*>(residual), reinterpret_cast<const uint4*>(attn), last,
+      reinterpret_cast<uint4*>(x), reinterpret_cast<uint4*>(y), stride);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
-void scatter_draft_logits(const int64_t* pos, float* logits, int requests, int stride, cudaStream_t s) {
+void scatter_draft_outputs(const int64_t* pos, const B* x, const float* logits, B* states, float* out,
+                           int requests, int stride, cudaStream_t s) {
   constexpr int width = vocab / ranks / 4;
-  scatter_draft_logits_kernel<<<dim3((width + 255) / 256, requests), 256, 0, s>>>(
-      pos, reinterpret_cast<float4*>(logits), stride);
+  scatter_draft_outputs_kernel<<<dim3((width + 255) / 256, requests), 256, 0, s>>>(
+      pos, reinterpret_cast<const uint4*>(x), reinterpret_cast<const float4*>(logits),
+      reinterpret_cast<uint4*>(states), reinterpret_cast<float4*>(out), stride);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 }  // namespace dgpp::nemo
