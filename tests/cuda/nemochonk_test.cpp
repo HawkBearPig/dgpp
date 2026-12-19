@@ -11,6 +11,7 @@
 
 #include "common/cuda_check.hpp"
 #include "kernels/dsa.hpp"
+#include "kernels/mma_gemv.hpp"
 #include "kernels/moe_a8w4.hpp"
 #include "kernels/moe_mxfp4.hpp"
 #include "kernels/moe_route_tables.hpp"
@@ -54,6 +55,29 @@ void test_pixtral_merge() {
         check(out[4 * (token * channels + c) + 2 * (y % 2) + x % 2] == in[(y * 2 * w + x) * channels + c],
               "Pixtral patch order differs from channel-major unfold");
       }
+}
+
+void test_router_pair() {
+  constexpr int g = experts / ranks, l = latent / ranks, max_rows = 32;
+  Buffer<B> gate(g * hidden), down(l * hidden), x(max_rows * hidden), wire(max_rows * (2 * g + l));
+  Buffer<float> logits(max_rows * g);
+  Buffer<B> projected(max_rows * l);
+  std::mt19937 rng(129);
+  auto fill = [&](B* p, int count) {
+    for (int i = 0; i < count; ++i) p[i] = bf(std::uniform_real_distribution<float>(-.5f, .5f)(rng));
+  };
+  fill(gate, g * hidden);
+  fill(down, l * hidden);
+  fill(x, max_rows * hidden);
+  for (int n : {1, 4, 16, 17, 30, 32}) {
+    launch_mma_gemv_bf16_f32(x, hidden, gate, logits, n, g, hidden, g, nullptr);
+    launch_mma_gemv_bf16_bf16(x, hidden, down, projected, n, l, hidden, l, nullptr);
+    auto* offset = wire.ptr + n * 2 * g;
+    launch_mma_gemv_bf16_mixed_pair(x, gate, reinterpret_cast<float*>(wire.ptr), g, down, offset, l, n, hidden, nullptr);
+    sync();
+    check(!std::memcmp(logits.ptr, wire.ptr, n * g * sizeof(float)), "joint router logits");
+    check(!std::memcmp(projected.ptr, offset, n * l * sizeof(B)), "joint latent input");
+  }
 }
 
 void test_columns() {
@@ -259,6 +283,17 @@ void test_gdp() {
         state.ptr->layer, saved.ptr->layer, tmp, factors};
   gdp({ids, pos, spans, 2, n, 0}, g, out, nullptr);
   sync();
+  // Include multiple tokens in a packed call to check all three strides.
+  Buffer<State> grouped(2);
+  Gdp joined = g;
+  joined.gate = packed;
+  joined.beta_decay = nullptr;
+  joined.state = grouped.ptr->layer;
+  gdp({ids, pos, spans, 2, n, 0}, joined, step, nullptr);
+  sync();
+  check(!std::memcmp(step.ptr, out.ptr, n * heads * 64 * sizeof(B)), "GDP joint coefficient layout");
+  for (int i : {0, 1})
+    check(!std::memcmp(state[i].layer, grouped[i].layer, sizeof(GdpState)), "GDP joint state");
   // An independent first-row oracle for all three Householder updates
   // of head zero. State starts at zero, so the first decay cancels.
   const auto conv = [&](B value, int c) {
@@ -479,6 +514,7 @@ int main() try {
   int devices = 0;
   if (cudaGetDeviceCount(&devices) != cudaSuccess || !devices) return 2;
   test_pixtral_merge();
+  test_router_pair();
   test_columns();
   test_route();
   test_route_tiles();

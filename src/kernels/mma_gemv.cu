@@ -7,6 +7,7 @@
 #include <cuda_fp8.h>
 #include <cuda_fp16.h>
 #include <stdexcept>
+#include <type_traits>
 
 #include "common/cuda_check.hpp"
 #include "common/dtypes.hpp"
@@ -287,7 +288,8 @@ __device__ __forceinline__ float scale_at(const uint8_t* __restrict__ row, int i
   return b ? __uint_as_float(b << 23) : __uint_as_float(0x00400000u);
 }
 
-template <int kTiles, bool kFp8, int kW, typename OutT, typename ScaleT, bool kBf12 = false>
+template <int kTiles, bool kFp8, int kW, typename OutT, typename ScaleT, bool kBf12 = false,
+          bool kMixed = false>
 __global__ __launch_bounds__(kW * 32, 2) void mma_gemv_kernel(const uint16_t* __restrict__ act_in,
                                                             size_t act_stride,
                                                             const void* __restrict__ wv_in,
@@ -299,7 +301,8 @@ __global__ __launch_bounds__(kW * 32, 2) void mma_gemv_kernel(const uint16_t* __
                                                             const uint16_t* __restrict__ act_seg2,
                                                             const void* __restrict__ wv2,
                                                             const ScaleT* __restrict__ scales2,
-                                                            OutT* __restrict__ out2, int n2, size_t out_stride2,
+                                                            std::conditional_t<kMixed, uint16_t, OutT>* __restrict__ out2,
+                                                            int n2, size_t out_stride2,
                                                             int blocks0,
                                                             const uint32_t* __restrict__ b12_rows,
                                                             const uint32_t* __restrict__ b12_esc,
@@ -319,7 +322,6 @@ __global__ __launch_bounds__(kW * 32, 2) void mma_gemv_kernel(const uint16_t* __
   const uint16_t* __restrict__ act = seg2 ? act_seg2 : act_in;
   const void* __restrict__ wv = seg2 ? wv2 : wv_in;
   const ScaleT* __restrict__ scales = seg2 ? scales2 : scales_in;
-  OutT* __restrict__ out = seg2 ? out2 : out_in;
   const int n = seg2 ? n2 : n_in;
   const size_t out_stride = seg2 ? out_stride2 : out_stride_in;
   float* __restrict__ part = (part_in != nullptr && seg2) ? part_in + static_cast<size_t>(gridDim.y) * m * n_in : part_in;
@@ -615,17 +617,27 @@ __global__ __launch_bounds__(kW * 32, 2) void mma_gemv_kernel(const uint16_t* __
     }
     return;
   }
+  // The router pair has a different output type per segment. Select
+  // the epilogue once per block and retain the unsplit dot products.
+  const auto store = [&](auto* out) {
 #pragma unroll
-  for (int tt = 0; tt < kTiles; ++tt) {
-    const int mrow = tt * 16 + r;
-    if (mrow < m) {
-      if (col0 < n) fp8_gemv::store_dot(out + static_cast<size_t>(mrow) * out_stride + col0, c[tt][0]);
-      if (col0 + 1 < n) fp8_gemv::store_dot(out + static_cast<size_t>(mrow) * out_stride + col0 + 1, c[tt][1]);
+    for (int tt = 0; tt < kTiles; ++tt) {
+      const int mrow = tt * 16 + r;
+      if (mrow < m) {
+        if (col0 < n) fp8_gemv::store_dot(out + static_cast<size_t>(mrow) * out_stride + col0, c[tt][0]);
+        if (col0 + 1 < n) fp8_gemv::store_dot(out + static_cast<size_t>(mrow) * out_stride + col0 + 1, c[tt][1]);
+      }
+      if (mrow + 8 < m) {
+        if (col0 < n) fp8_gemv::store_dot(out + static_cast<size_t>(mrow + 8) * out_stride + col0, c[tt][2]);
+        if (col0 + 1 < n) fp8_gemv::store_dot(out + static_cast<size_t>(mrow + 8) * out_stride + col0 + 1, c[tt][3]);
+      }
     }
-    if (mrow + 8 < m) {
-      if (col0 < n) fp8_gemv::store_dot(out + static_cast<size_t>(mrow + 8) * out_stride + col0, c[tt][2]);
-      if (col0 + 1 < n) fp8_gemv::store_dot(out + static_cast<size_t>(mrow + 8) * out_stride + col0 + 1, c[tt][3]);
-    }
+  };
+  if constexpr (kMixed) {
+    if (seg2) store(out2);
+    else store(out_in);
+  } else {
+    store(seg2 ? out2 : out_in);
   }
 }
 
@@ -1437,6 +1449,34 @@ void launch_mma_gemv_bf12_multi(const MmaBf12Problem* problems, int count, bool 
     if (m <= 16) launch_bf12_multi_form<1, uint16_t>(problems, count, act_stride, m, k, stream);
     else launch_bf12_multi_form<2, uint16_t>(problems, count, act_stride, m, k, stream);
   }
+}
+
+void launch_mma_gemv_bf16_mixed_pair(const uint16_t* x, const uint16_t* w0, float* out0, int n0,
+                                      const uint16_t* w1, uint16_t* out1, int n1, int m, int k,
+                                      cudaStream_t stream) {
+  if (!x || !w0 || !w1 || !out0 || !out1 || n0 <= 0 || n1 <= 0 || m < 1 || m > kMmaGemvMaxRows ||
+      !mma_gemv_shape_ok(w0, x, k, m, k) || !mma_gemv_shape_ok(w1, x, k, m, k))
+    throw std::invalid_argument("mma_gemv: invalid mixed BF16 pair");
+  // Both output slices are narrow. Two warps keep enough blocks live
+  // while sharing the activation staging and one launch across the pair.
+  constexpr int warps = 2, cols = warps * kRowsPerWarp;
+  const int first = (n0 + cols - 1) / cols;
+  const int blocks = first + (n1 + cols - 1) / cols;
+  auto launch = [&]<int tiles>() {
+    constexpr size_t bytes = WarpLoads<tiles, false, warps>::kSmemBytes;
+    static const bool opted = [] {
+      DGPP_CUDA_OK(cudaFuncSetAttribute(mma_gemv_kernel<tiles, false, warps, float, float, false, true>,
+                                       cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(bytes)));
+      return true;
+    }();
+    (void)opted;
+    mma_gemv_kernel<tiles, false, warps, float, float, false, true><<<blocks, warps * 32, bytes, stream>>>(
+        x, k, w0, nullptr, out0, m, n0, k, n0, 0, 0, nullptr, nullptr, 0.f,
+        x, w1, nullptr, out1, n1, n1, first, nullptr, nullptr, nullptr, nullptr);
+  };
+  if (m <= 16) launch.operator()<1>();
+  else launch.operator()<2>();
+  DGPP_CUDA_OK(cudaGetLastError());
 }
 
 bool mma_gemv_pair_ok(const void* w0, const void* w1, const uint16_t* a0, const uint16_t* a1, size_t act_stride, int m,

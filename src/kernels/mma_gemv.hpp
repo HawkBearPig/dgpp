@@ -100,6 +100,11 @@ void launch_mma_gemv_bf16_bf16(const uint16_t* act, size_t act_stride, const uin
 void launch_mma_gemv_bf16_f32(const uint16_t* act, size_t act_stride, const uint16_t* w,
                               float* out, int m, int n, int k, size_t out_stride,
                               cudaStream_t stream, void* ws = nullptr, size_t ws_bytes = 0);
+// Two contiguous BF16 matrices with one input, separate FP32 and BF16
+// outputs, and the single-launch accumulation order. Up to 32 input rows.
+void launch_mma_gemv_bf16_mixed_pair(const uint16_t* x, const uint16_t* w0, float* out0, int n0,
+                                      const uint16_t* w1, uint16_t* out1, int n1, int m, int k,
+                                      cudaStream_t stream);
 // The same launch for m <= 16 rows behind a gate: when *gate is nonzero at
 // execution every block returns at once and `out` keeps what it held. A
 // recorded pass uses it for a step whose result an earlier step of the same

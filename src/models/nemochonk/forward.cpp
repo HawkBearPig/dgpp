@@ -15,6 +15,7 @@
 #include "kernels/glm_norm.hpp"
 #include "kernels/kernels.hpp"
 #include "kernels/l2_prefetch.hpp"
+#include "kernels/mma_gemv.hpp"
 #include "kernels/moe_a8w4.hpp"
 #include "kernels/moe_mxfp4.hpp"
 #include "kernels/moe_route_tables.hpp"
@@ -557,12 +558,12 @@ struct Columns {
   // The paired input is narrower than the hidden update. At 30–32
   // rows only the latter would cross the two-stage collective cutoff.
   bool gather_output() const { return bus && rows * hidden < 32 * 5120; }
-  template <class Matmul>
-  void project(const Weights& r, const Work& w, const B* x, const Matmul& op) const {
+  void project(const Weights& r, const Work& w, const B* x, cudaStream_t s) const {
     constexpr int g = experts / ranks, l = latent / ranks;
     auto* slot = w.a + rank * rows * (2 * g + l);
-    op(x, r["gate.weight"] + rank * g * hidden, reinterpret_cast<float*>(slot), g);
-    op(x, r["routed_expert_down_proj.weight"] + rank * l * hidden, slot + rows * 2 * g, l);
+    launch_mma_gemv_bf16_mixed_pair(x, r["gate.weight"] + rank * g * hidden, reinterpret_cast<float*>(slot), g,
+                                   r["routed_expert_down_proj.weight"] + rank * l * hidden, slot + rows * 2 * g,
+                                   l, rows, hidden, s);
   }
   void gather(const Work& w, bool input) const {
     const int width = input ? 2 * experts + latent : hidden;
@@ -586,7 +587,7 @@ B* ffn(const Weights& r, auto& model, const Batch& batch, const B* routed_input,
   if (split) {
     // In the trunk the mixer already projected the shortcut during its
     // fold. The draft consumes its post-attention state directly.
-    if (!prepared) columns.project(r, w, routed_input, matmul);
+    if (!prepared) columns.project(r, w, routed_input, s);
     model.fork(s);
     columns.gather(w, true);
     routed(r, w, batch, partial, s, w.a, model.counts(batch, columns.graph));
@@ -744,7 +745,7 @@ Model::Outputs Model::run_rows(const RowRun& run) {
           matmul_on(other, x, weight, dst, cols, hidden);
         };
         const auto& next = impl_->weights[i + 1];
-        if (columns.bus) columns.project(next, w, w.shortcut, project);
+        if (columns.bus) columns.project(next, w, w.shortcut, other);
         else experts_partial(next, w, batch, w.shortcut, prepared, project, other, impl_->counts(batch, true));
         impl_->join(s);
       } else if (n >= 128 && pattern[i + 1] == 'E') {
