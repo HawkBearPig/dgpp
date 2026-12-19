@@ -76,15 +76,17 @@ prompt classes, and C is the number of concurrent client requests.
 | Qwen3.8-27B FP8 | 4 | 58-137 | 219-406 | 1.25 / 4.39 / 17.6 |
 | DeepSeek-V4.1-Flash-1017 MXFP4/FP8 | 4 | 54-89 | 84-139 | 1.01 / 2.64 / 10.0 |
 | DeepSeek-V4.1-Flash-1017 EXL3 3.5 bpw | 4 | 70-134 | 165-248 | 1.19 / 3.45 / 13.3 |
-| [NemoChonk Flash Preview MXFP4/BF16](docs/model_cards/NemoChonk-Flash-422B-A24B-Preview.md#four-node-performance) | 4 | 40.9-61.3 | 167.8-218.1 | 0.956 / 3.532 / 13.690 |
+| [NemoChonk Flash Preview MXFP4/BF16](docs/model_cards/NemoChonk-Flash-422B-A24B-Preview.md#four-node-performance) | 4 | 40.8-73.3 | 182.7-259.3 | 0.952 / 3.531 / 13.677 |
 | MiniMax-M3.1-Flash NVFP4/MXFP8 | 4 | 28.8-48.2 | 85.7-99.7 | 2.176 / 7.816 / 33.341 |
 | Inkling 2 Mini NVFP4/MXFP8 | 1 | 56-89 | 188-259 | 0.71 / 2.36 / 10.5 |
 | Inkling 2 Mini NVFP4/MXFP8 | 2 | 96-154 | 304-420 | 0.60 / 2.09 / 8.86 |
 | Inkling 2 Mini NVFP4/MXFP8 | 4 | 138-255 | 458-620 | 0.57 / 2.03 / 8.51 |
 | Ergo EXL3 3.08 bpw | 4 | 32-53 | 60-88 | 3.06 / 11.3 / 45.6 |
 
-NemoChonk uses Python source completion for code and the default reasoning
-effort for the other four prompt classes.
+The NemoChonk decode sweep uses text completion for all five classes.
+All 225 responses contained visible output and zero reasoning tokens.
+The [model card](docs/model_cards/NemoChonk-Flash-422B-A24B-Preview.md#decode)
+reports each class separately.
 
 Rows with every cell filled were measured on the shipped templates at the
 current scheduler defaults. Rows with an empty C8 cell were measured
