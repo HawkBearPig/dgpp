@@ -123,6 +123,8 @@ def main():
         assert sc.drafts({"dflash_model": "z"}) and sc.drafts({"mtp": True}) and not sc.drafts({"mtp": False})
         plain = sc.plain_deployment({"engine": {"mtp": False, "dflash_model": "z", "mtp_schedule": True,
                                                "dflash_attention_mix": True,
+                                               "draft_head": "screen", "draft_head_blocks": 16,
+                                               "mtp_draft": "sampled", "mtp_verify": "block",
                                                "mtp_schedule_options": 3, "mtp_schedule_per_request": True,
                                                "mtp_schedule_best_option": True, "kv_capacity": 4}})["engine"]
         assert plain == {"mtp": False, "kv_capacity": 4}, plain
