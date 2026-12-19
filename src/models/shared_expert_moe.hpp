@@ -63,6 +63,7 @@ class SharedExpertMoeLayer {
   // from this row count (scale_gemm.hpp; 0: the GEMV chunks to 128 rows).
   void set_mma_from_rows(int rows) { mma_from_rows_ = rows; }
   void set_prefill_dense_tile(bool enabled) { prefill_dense_tile_ = enabled; }
+  void set_preserve_fp8_decode_rows(bool enabled) { preserve_fp8_decode_rows_ = enabled; }
   SharedExpertMoeLayer(const SharedExpertMoeLayer&) = delete;
   SharedExpertMoeLayer& operator=(const SharedExpertMoeLayer&) = delete;
 
@@ -117,6 +118,7 @@ class SharedExpertMoeLayer {
   void shared_tail(const uint16_t* hidden, uint16_t* out, int tokens, cudaStream_t stream, bool prefill = false, const int64_t* positions = nullptr);
 
   bool prefill_dense_tile_ = false;
+  bool preserve_fp8_decode_rows_ = false;
   SharedExpertMoeWeights w_;
   MoeConfig cfg_;
   IGemm& gemm_;

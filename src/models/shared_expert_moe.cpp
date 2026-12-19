@@ -187,16 +187,17 @@ void SharedExpertMoeLayer::enqueue_decode(const uint16_t* hidden, uint16_t* out,
       qwen_moe_shared_gate_up_decode(hidden, static_cast<size_t>(Hs), w_.shared_gate_proj, w_.shared_up_proj,
                                      w_.shared_gate, d_sact_, d_sw_, tokens, Hs, Ss, shared_side_);
   }
-  // The fused tails (tokens <= 8) fold the routed accumulation into the
-  // shared down's epilogue (kernels/qwen_moe: bitwise the accumulate + tail
-  // chain, one launch fewer per layer, 2026-09-29); the wide path and the
-  // side-stream path take the accumulate kernel's output.
-  const bool fold = tokens <= 8 && shared_side_ == nullptr;
+  // The fused tail folds the routed accumulation into the shared down's
+  // epilogue. Keep that arithmetic for every FP8 decode width when the
+  // caller requires row parity: the wide MMA tail reassociates the dots.
+  constexpr int fused_rows = 8;
+  const bool preserve_rows = preserve_fp8_decode_rows_ && w_.shared_fp8;
+  const bool fold = (tokens <= fused_rows || preserve_rows) && shared_side_ == nullptr;
   routed_.enqueue_decode_f32(hidden, d_acc_, tokens, trace, stream, table_slot, /*accumulate=*/!fold, positions);
   // Preserve the small-row fused tail, including C1 MTP. Wider batches
   // use the dense interface (Lt for BF16, streaming MMA for FP8) so the
   // shared weights are not re-read by another four-row GEMV per chunk.
-  if (tokens > 8) {
+  if (tokens > fused_rows && !fold) {
     shared_tail(hidden, out, tokens, stream, false, positions);
     return;
   }
