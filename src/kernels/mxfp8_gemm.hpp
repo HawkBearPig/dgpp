@@ -11,6 +11,11 @@ namespace dgpp {
 void launch_mxfp8_quantize_rows(const uint16_t* x, size_t x_stride, int rows, int k, uint8_t* codes,
                                 uint8_t* scales, cudaStream_t);
 
+// NemoChonk routed experts: soft-capped squared ReLU with a BF16
+// boundary, followed by the same dynamic MXFP8 conversion.
+void launch_nemochonk_relu2_mxfp8_rows(const uint16_t* x, int rows, int k, uint8_t* codes,
+                                       uint8_t* scales, cudaStream_t stream);
+
 // Pinned SGLang dense/shared SwiGLU-OAI producer, including its sigmoid
 // evaluation and BF16 boundary. Gate and up have the same BF16 row stride.
 void launch_minimax_swiglu_mxfp8_rows(const uint16_t* gate, const uint16_t* up, size_t stride,

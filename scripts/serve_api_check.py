@@ -46,8 +46,13 @@ if args.tokenizer:
     special = {t["id"] for t in tokenizer.get("added_tokens", []) if t.get("special")}
     # These ASCII byte-level BPE entries decode literally. Low ids can be
     # invisible control tokens (Dory reserves 0..999), so inspect the vocab.
+    if args.tokenizer.name == "tekken.json":
+        offset = tokenizer["config"]["default_num_special_tokens"]
+        vocab = {e["token_str"]: offset + e["rank"] for e in tokenizer["vocab"][:256]}
+    else:
+        vocab = tokenizer["model"]["vocab"]
     for text in ("!", "~", "^"):
-        token = tokenizer["model"]["vocab"].get(text)
+        token = vocab.get(text)
         if token is not None and token not in special:
             FORCE_IDS, FORCE_TEXT = [token], text
             break

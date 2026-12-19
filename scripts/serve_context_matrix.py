@@ -34,7 +34,9 @@ def make_prompt(tokenizer, target, tag, seed):
     while low < high:
         mid = (low + high + 1) // 2
         prompt = prefix + "".join(lines[:mid]) + suffix
-        if len(tokenizer.encode(prompt, add_special_tokens=False).ids) <= budget:
+        tokens = (tokenizer.encode_ordinary(prompt) if hasattr(tokenizer, "encode_ordinary")
+                  else tokenizer.encode(prompt, add_special_tokens=False).ids)
+        if len(tokens) <= budget:
             low = mid
         else:
             high = mid - 1
@@ -54,7 +56,15 @@ def main():
     from tokenizers import Tokenizer
     snapshot = cached_snapshot(args.model, cache_root(cache_environment()))
     tokenizer_path = checkpoint_text_asset(snapshot, "tokenizer.json")
-    tokenizer = Tokenizer.from_file(str(tokenizer_path))
+    if tokenizer_path.name == "tekken.json":
+        import base64
+        import tiktoken
+        data = json.loads(tokenizer_path.read_text())
+        tokenizer = tiktoken.Encoding(
+            "tekken", pat_str=data["config"]["pattern"], special_tokens={},
+            mergeable_ranks={base64.b64decode(t["token_bytes"]): t["rank"] for t in data["vocab"]})
+    else:
+        tokenizer = Tokenizer.from_file(str(tokenizer_path))
     lane = Lane(f"http://{args.host}:{args.port}")
     limit = lane.reported_limit()
     if not isinstance(limit, int) or limit <= 0:

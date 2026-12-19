@@ -2,6 +2,7 @@
 """Counter publication regressions, with a fake clock and a local SSE fixture."""
 from contextlib import ExitStack, contextmanager, redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import hashlib
 import io
 import json
 import os
@@ -16,6 +17,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 import timed_load
+import serve_c1_probe
 
 
 def snapshot(prompts=10, tokens=100, **changes):
@@ -131,6 +133,32 @@ class ReconciliationTest(unittest.TestCase):
         phase.assert_not_called()
         self.assertEqual(reports, [])
 
+    def test_phase_reports_draft_position_deltas_with_variable_depth(self):
+        def phase(*args):
+            args[-1].append({"concurrency": 4, "requests": self.requests})
+            return 42
+        prev = dict(depth=3, num_draft_tokens_per_pos_total=[40, 31, 27],
+                    num_accepted_tokens_per_pos_total=[36, 21, 15])
+        cur = dict(depth=3, num_draft_tokens_per_pos_total=[160, 91, 27],
+                   num_accepted_tokens_per_pos_total=[104, 52, 15])
+        self.reads(dict(self.before, spec_decode=prev), dict(self.done, spec_decode=cur))
+        reports = []
+        with patch.object(timed_load.serve_load, "phase", side_effect=phase), redirect_stdout(io.StringIO()) as log:
+            timed_load.TimedLoad().phase("host", 1, "model", 4, 320, False, 0, reports=reports)
+        self.assertEqual(reports[0]["engine"]["spec_decode"], {"attempts": [120, 60, 0], "accepts": [68, 31, 0]})
+        self.assertIn("p1 68/120 p2 31/60", log.getvalue())
+        self.assertNotIn("p3 0/0", log.getvalue())
+
+    def test_draft_counts_require_compatible_counters(self):
+        plain = {"spec_decode": {"depth": 0}}
+        self.assertIsNone(timed_load.draft_counts(plain, plain))
+        prev = dict(depth=1, num_draft_tokens_per_pos_total=[50], num_accepted_tokens_per_pos_total=[25])
+        for cur in (plain["spec_decode"], dict(prev, num_draft_tokens_per_pos_total=[]),
+                    dict(prev, num_accepted_tokens_per_pos_total=[24]),
+                    dict(prev, num_accepted_tokens_per_pos_total=[26])):
+            with self.subTest(cur=cur), self.assertRaises(RuntimeError):
+                timed_load.draft_counts({"spec_decode": prev}, {"spec_decode": cur})
+
     def test_unreconciled_phase_does_not_append_a_result(self):
         def phase(*args):
             args[-1].append({"concurrency": 4, "requests": self.requests})
@@ -220,8 +248,10 @@ def serving_fixture(delayed, isolation_change=None, require_default_thinking=Fal
                 m["prompt_tokens"] += 20
                 m["prompt_tokens_computed"] += 20
                 state["pending_reads"] = 2 if delayed else 0
+            output = ({"text": "def parse(stream):\n    return list(stream)"}
+                      if self.path == "/v1/completions" else {"delta": {"content": text}})
             events = [
-                {"choices": [{"delta": {"content": text}, "finish_reason": None}]},
+                {"choices": [{**output, "finish_reason": None}]},
                 {"choices": [{"delta": {}, "finish_reason": "length"}],
                  "usage": {"prompt_tokens": 20, "completion_tokens": tokens}},
             ]
@@ -240,6 +270,35 @@ def serving_fixture(delayed, isolation_change=None, require_default_thinking=Fal
 
 
 class TimedLoadCliTest(unittest.TestCase):
+    def test_c1_probe_uses_the_same_code_fallback(self):
+        with serving_fixture(False, require_default_thinking=True) as (port, state):
+            task = timed_load.serve_load.CLASSES["code"][0]
+            sample = serve_c1_probe.measure("127.0.0.1", port, "fixture", task, 256, code=True)
+            self.assertEqual(state["requests"][0]["prompt"], timed_load.serve_load.code_prompt(task))
+            self.assertEqual(sample["decode_tokens"], 255)
+
+    def test_code_fallback_prefills_the_task_and_measures_only_generated_source(self):
+        with tempfile.TemporaryDirectory() as directory, serving_fixture(False, require_default_thinking=True) as (port, state):
+            output = Path(directory) / "code.json"
+            result = subprocess.run([
+                sys.executable, str(ROOT / "scripts/timed_load.py"), "127.0.0.1", str(port),
+                "--warm", "0", "--concurrency", "1", "--classes", "code", "--max-tokens", "256",
+                "--json-out", str(output)], cwd=directory, text=True, capture_output=True, timeout=20)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            body, = state["requests"]
+            self.assertNotIn("messages", body)
+            self.assertNotIn("chat_template_kwargs", body)
+            task = timed_load.serve_load.CLASSES["code"][0]
+            self.assertEqual(body["prompt"], f'"""{task}"""\n\nfrom __future__ import annotations\n\n')
+            phase, = json.loads(output.read_text())["phases"]
+            request, = phase["requests"]
+            self.assertEqual(request["endpoint"], "/v1/completions")
+            self.assertTrue(request["thinking_switch_unsupported"])
+            self.assertFalse(request["thinking"])
+            self.assertEqual(request["prompt_sha256"], hashlib.sha256(body["prompt"].encode()).hexdigest())
+            self.assertEqual(request["content"], "def parse(stream):\n    return list(stream)")
+            self.assertEqual(phase["engine"]["decode_tokens"], 255)
+
     def test_mixed_sweep_without_warmup_or_isolation(self):
         for flags in ([], ["--isolation", "1"]):
             with tempfile.TemporaryDirectory() as directory:

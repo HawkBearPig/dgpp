@@ -198,7 +198,9 @@ std::string encode_journal_tick(const GenerationService::PassEvents& events) {
           out += ',';
           // A padded canvas names its content region. An image without one
           // keeps the entry it always had.
-          if (im.valid_width > 0) {
+          if (im.pixtral) {
+            out += "\"pixtral-bf16\",";
+          } else if (im.valid_width > 0) {
             out += '[';
             append_json_int(&out, im.valid_width);
             out += ',';
@@ -1378,7 +1380,9 @@ JournalRecord decode_journal_line(std::string_view line) {
           im.height = static_cast<int>(a[3].as_int());
           // A five-field entry predates the per-family pixel grid.
           im.grid = a.size() >= 6 ? static_cast<int>(a[4].as_int()) : 28;
-          if (a.size() == 7) {
+          if (a.size() == 7 && a[5].is_string() && a[5].as_string() == "pixtral-bf16") {
+            im.pixtral = true;
+          } else if (a.size() == 7) {
             if (!a[5].is_array() || a[5].items().size() != 2)
               throw std::runtime_error("journal: invalid image content region");
             for (const auto& side : a[5].items())

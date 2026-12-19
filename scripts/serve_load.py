@@ -8,6 +8,8 @@ client update pace, plus request-wall throughput and the explicitly named
 legacy output-span rate. SSE updates can carry several tokens.
 
 Use --classes to run separate sweeps for prose, code, JSON, math and chat.
+For code on a server without a thinking switch, the default sweep
+completes a Python module with the original task as its docstring.
 Use --temperature to measure sampled requests.
 
     serve_load.py HOST PORT [--concurrency 1,2,4] [--max-tokens 320] [--think]
@@ -26,7 +28,7 @@ import threading
 import time
 import statistics
 from datetime import datetime
-from bench_stream import read_completion, phase_metrics
+from bench_stream import check_code, read_completion, phase_metrics
 
 PROMPTS = [
     "Write a detailed technical essay of at least 800 words on how a paged key-value cache works in a "
@@ -166,7 +168,8 @@ def check_corpus():
     import re as _re
     sh = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fabric_mtp_classes.sh")
     try:
-        text = open(sh).read()
+        with open(sh) as source:
+            text = source.read()
     except OSError:
         return  # run from outside the tree: nothing to check against
     fab = dict(_re.findall(r'^P\[(\w+)\]="(.*)"$', text, _re.M))
@@ -188,17 +191,23 @@ def served_model(host, port):
     return ids[0]
 
 
+def code_prompt(task):
+    """The source prefix shared by the serving and ordered-admission probes."""
+    return f'"""{task}"""\n\nfrom __future__ import annotations\n\n'
+
+
 def stream_one(host, port, model, prompt, max_tokens, think, out, temperature=0, on_update=None, *,
-               capture_request=False):
+               capture_request=False, code=False):
     try:
         _stream_one(host, port, model, prompt, max_tokens, think, out, temperature, on_update,
-                    capture_request=capture_request)
+                    capture_request=capture_request, code=code)
     except Exception as error:
         out["error"] = str(error)
 
 
 def _stream_one(host, port, model, prompt, max_tokens, think, out, temperature, on_update=None, *,
-                capture_request=False):
+                capture_request=False, code=False):
+    endpoint = "/v1/chat/completions"
     body = {
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
@@ -214,7 +223,7 @@ def _stream_one(host, port, model, prompt, max_tokens, think, out, temperature, 
     conn = http.client.HTTPConnection(host, port, timeout=900)
     t0 = time.perf_counter()
     try:
-        conn.request("POST", "/v1/chat/completions", body=json.dumps(body),
+        conn.request("POST", endpoint, body=json.dumps(body),
                      headers={"Content-Type": "application/json"})
         resp = conn.getresponse()
         if resp.status == 400 and not think:
@@ -223,13 +232,22 @@ def _stream_one(host, port, model, prompt, max_tokens, think, out, temperature, 
             error = resp.read(2048)
             if b"enable_thinking" not in error:
                 raise RuntimeError(f"HTTP 400: {error!r}")
-            out["thinking"] = "server_default"
             out["thinking_switch_unsupported"] = True
             conn.close()
             body.pop("chat_template_kwargs", None)
+            if code:
+                # An always-on reasoning model can spend the entire budget
+                # planning. Continue a source file instead. The header belongs
+                # to prefill and its bytes are included in the prompt hash.
+                endpoint = "/v1/completions"
+                prompt = code_prompt(prompt)
+                del body["messages"]
+                body["prompt"] = prompt
+            else:
+                out["thinking"] = "server_default"
             conn = http.client.HTTPConnection(host, port, timeout=900)
             t0 = time.perf_counter()
-            conn.request("POST", "/v1/chat/completions", body=json.dumps(body),
+            conn.request("POST", endpoint, body=json.dumps(body),
                          headers={"Content-Type": "application/json"})
             resp = conn.getresponse()
         if capture_request:
@@ -238,6 +256,7 @@ def _stream_one(host, port, model, prompt, max_tokens, think, out, temperature, 
     finally:
         conn.close()
     out["t0"] = t0
+    out["endpoint"] = endpoint
     out["end"] = time.perf_counter()
     out["prompt_sha256"] = hashlib.sha256(prompt.encode()).hexdigest()
 
@@ -253,7 +272,8 @@ def phase(host, port, model, c, max_tokens, think, prompt_base, prompts=None, te
     for i in range(c):
         prompt = prompts[(prompt_base + i) % len(prompts)]
         th = threading.Thread(target=stream_one,
-                              args=(host, port, model, prompt, max_tokens, think, outs[i], temperature))
+                              args=(host, port, model, prompt, max_tokens, think, outs[i], temperature),
+                              kwargs={"code": label.strip() == "code"})
         th.start()
         threads.append(th)
     for th in threads:
@@ -263,6 +283,10 @@ def phase(host, port, model, c, max_tokens, think, prompt_base, prompts=None, te
     print(f"== {label}concurrency {c}: {wall_start} .. {wall_end}  wall {t_end - t_start:.1f} s")
     metrics = phase_metrics(outs, t_start, t_end)
     for i, o in enumerate(outs):
+        # Short diagnostic runs can end during the imports. The campaign
+        # gives every request 256 tokens, enough to start a definition.
+        if label.strip() == "code" and not think and max_tokens >= 256:
+            check_code(o)
         n = o["tokens"]
         pace = ((o["last"] - o["first"]) / (o["chunks"] - 1) * 1e3) if o["chunks"] > 1 else float("nan")
         ttft = (o["first"] - o["t0"]) * 1e3 if o["first"] else float("nan")

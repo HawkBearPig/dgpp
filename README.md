@@ -76,11 +76,15 @@ prompt classes, and C is the number of concurrent client requests.
 | Qwen3.8-27B FP8 | 4 | 58-137 | 219-406 | 1.25 / 4.39 / 17.6 |
 | DeepSeek-V4.1-Flash-1017 MXFP4/FP8 | 4 | 54-89 | 84-139 | 1.01 / 2.64 / 10.0 |
 | DeepSeek-V4.1-Flash-1017 EXL3 3.5 bpw | 4 | 70-134 | 165-248 | 1.19 / 3.45 / 13.3 |
+| [NemoChonk Flash Preview MXFP4/BF16](docs/model_cards/NemoChonk-Flash-422B-A24B-Preview.md#four-node-performance) | 4 | 40.9-61.3 | 167.8-218.1 | 0.956 / 3.532 / 13.690 |
 | MiniMax-M3.1-Flash NVFP4/MXFP8 | 4 | 28.8-48.2 | 85.7-99.7 | 2.176 / 7.816 / 33.341 |
 | Inkling 2 Mini NVFP4/MXFP8 | 1 | 56-89 | 188-259 | 0.71 / 2.36 / 10.5 |
 | Inkling 2 Mini NVFP4/MXFP8 | 2 | 96-154 | 304-420 | 0.60 / 2.09 / 8.86 |
 | Inkling 2 Mini NVFP4/MXFP8 | 4 | 138-255 | 458-620 | 0.57 / 2.03 / 8.51 |
 | Ergo EXL3 3.08 bpw | 4 | 32-53 | 60-88 | 3.06 / 11.3 / 45.6 |
+
+NemoChonk uses Python source completion for code and the default reasoning
+effort for the other four prompt classes.
 
 Rows with every cell filled were measured on the shipped templates at the
 current scheduler defaults. Rows with an empty C8 cell were measured
@@ -165,6 +169,7 @@ mechanism and depth the template ships with.
 | [MiniMax M3.1 Flash](docs/model_cards/MiniMax-M3.1-Flash.md) | [MiniMaxAI/MiniMax-M3.1-Flash](https://huggingface.co/MiniMaxAI/MiniMax-M3.1-Flash) | NVFP4 experts, MXFP8 dense | [4](deploy/cluster_minimax-m3.1-flash_nvfp4-mxfp8_w4.example.json) | 1M | DSpark adaptive 1/3/5/7 | yes |
 | [MiMo-V2.6-Flash](docs/model_cards/MiMo-V2.6-Flash.md) | [XiaomiMiMo/MiMo-V2.6-Flash-RL](https://huggingface.co/XiaomiMiMo/MiMo-V2.6-Flash-RL) | MXFP4 experts, FP8 dense | [2](deploy/cluster_mimo-v2.6-flash_mxfp4-fp8_w2.example.json), [4](deploy/cluster_mimo-v2.6-flash_mxfp4-fp8_w4.example.json) | 256K on two, 128K on four | MTP 1 | |
 | [Flint](docs/model_cards/Flint-FP8-NVFP4.md) | [HawkBearPig/flint-FP8-NVFP4](https://huggingface.co/HawkBearPig/flint-FP8-NVFP4) | FP8 and NVFP4 experts, BF16 rest | [1](deploy/cluster_flint_fp8-nvfp4_w1.example.json), [2](deploy/cluster_flint_fp8-nvfp4_w2.example.json), [4](deploy/cluster_flint_fp8-nvfp4_w4.example.json) | 256K | none | |
+| [NemoChonk Flash Preview](docs/model_cards/NemoChonk-Flash-422B-A24B-Preview.md) | [mistralai/NemoChonk-Flash-422B-A24B-Preview](https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview) | MXFP4 experts, MXFP8 expert inputs, BF16 trunk | [4](deploy/cluster_nemochonk-flash-422b-a24b-preview_mxfp4-bf16_w4.example.json) | 1M shared | Adaptive MTP ≤3 | yes |
 | [Inkling 2 Mini](docs/model_cards/Inkling-2-Mini.md) | [thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) | NVFP4 and MXFP8 experts, BF16 rest | [1](deploy/cluster_inkling-2-mini_nvfp4-mxfp8_w1.example.json), [2](deploy/cluster_inkling-2-mini_nvfp4-mxfp8_w2.example.json), [4](deploy/cluster_inkling-2-mini_nvfp4-mxfp8_w4.example.json) | 384K on one, 768K on two, 1M on four | DSpark adaptive 0-7 | yes |
 | [Ergo](docs/ergo_plan.md) | [HawkBearPig/Ergo-EXL3-3.08bpw](https://huggingface.co/HawkBearPig/Ergo-EXL3-3.08bpw), [HawkBearPig/Ergo-EXL3-3.25bpw](https://huggingface.co/HawkBearPig/Ergo-EXL3-3.25bpw), [Jerrith2/Ergo-EXL3-3.79bpw](https://huggingface.co/Jerrith2/Ergo-EXL3-3.79bpw) | EXL3, 2 to 6 bits a weight | [4](deploy/cluster_ergo_exl3-3.08bpw_w4.example.json) at 3.08 bpw, [4](deploy/cluster_ergo_exl3-3.25bpw_w4.example.json) at 3.25 bpw, [6](deploy/cluster_ergo_exl3-3.79bpw_w6.example.json) at 3.79 bpw | 491K at 3.08 bpw, 159K at 3.25 bpw, 1,048K at 3.79 bpw | DSpark adaptive 0-7 | |
 | [Ergo EXL3 v2](docs/model_cards/Ergo-EXL3-3.08bpw-v2.md) | [HawkBearPig/Ergo-EXL3-3.08bpw-v2](https://huggingface.co/HawkBearPig/Ergo-EXL3-3.08bpw-v2) | EXL3, 2 to 4 bits per routed expert projection, BF16 head | [4](deploy/cluster_ergo_exl3-3.08bpw-v2_w4.example.json) | 576K | DSpark adaptive 0-7 | |

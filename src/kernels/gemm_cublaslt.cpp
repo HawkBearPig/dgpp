@@ -487,7 +487,17 @@ void CublasLtGemm::resident_view(const void* weight, size_t bytes, int m, const 
   // released weight (its own bytes are gone; an Lt call expands these) —
   // or, under the tensor-core form, the decode widths its bf12 form takes.
   if (impl_->decode_mma) {
-    if (it->second.released || m < 1 || m > kMmaGemvMaxRows || !mma_gemv_bf12_accepts(p, m)) return;
+    if (it->second.released || m < 1 || m > kMmaGemvMaxRows ||
+        bytes != static_cast<size_t>(p.n) * p.k * sizeof(uint16_t))
+      return;
+    // The unsplit multi form also serves individual matrices with a
+    // 256-column tail. Prefetch its packed allocation, just as matmul
+    // does for aligned decode inputs. Partial row slices stay BF16.
+    const bool multi = impl_->bf12_mma_multi && !impl_->mma_split_k && m >= impl_->decode_mma_min_rows &&
+                       (!impl_->decode_mma_max_rows || m <= impl_->decode_mma_max_rows) &&
+                       mma_gemv_bf12_multi_pays(bf12_packed_bytes(p.n, p.k)) &&
+                       mma_gemv_bf12_multi_accepts(p, weight, p.k, m);
+    if (!multi && !mma_gemv_bf12_accepts(p, m)) return;
   } else if (!it->second.released &&
              (m < 1 || m > impl_->gemv_rows(&it->second) ||
               !bf16_gemv_accepts(weight, 1, p.k) || !bf12_gemv_accepts(p, 1))) {

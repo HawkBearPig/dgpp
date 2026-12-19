@@ -22,6 +22,22 @@ def sample(c1=100, c4=200, seconds=1):
 
 
 class QueuedTest(unittest.TestCase):
+    def test_code_hash_covers_the_complete_module_prompt(self):
+        phases = []
+        for rotation in q.ROTATIONS:
+            requests = [dict(prompt_sha256=q.hashlib.sha256(q.serve_load.code_prompt(task).encode()).hexdigest(),
+                             endpoint="/v1/completions", status=200, tokens=256,
+                             text="def parse(stream): pass", finish="length")
+                        for task in q.prompts("code", rotation)]
+            phases.append(dict(label="code", rotation=rotation, requests=requests,
+                               counts=[[min(i, 4), max(0, i - 4)] for i in range(1, 9)],
+                               engine=dict(prompts_prefilled=8, tokens_generated=2048, step_ms=8000,
+                                           decode_steps=100, decode_rows=350)))
+        q.read_phases(phases, ["code"])
+        phases[0]["requests"][0]["prompt_sha256"] = q.hashlib.sha256(q.prompts("code", 0)[0].encode()).hexdigest()
+        with self.assertRaisesRegex(ValueError, "queued workload"):
+            q.read_phases(phases, ["code"])
+
     def test_balanced_orders_and_matched_class_results(self):
         leading = [prompt for n in q.ROTATIONS for prompt in q.prompts("math", n)[:4]]
         self.assertEqual(len(set(leading)), 8)

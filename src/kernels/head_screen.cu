@@ -1,6 +1,8 @@
 #include "kernels/head_screen.hpp"
 #include "kernels/pdl.cuh"
 
+#include <cuda_bf16.h>
+
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
@@ -43,13 +45,14 @@ __device__ __forceinline__ int dp4a_s32_u32(uint32_t a_s8x4, uint32_t b_u8x4, in
 }
 
 // In-place block-128 Walsh-Hadamard over the smem row x[k] (k % 128 == 0,
-// k == per * nthreads, nthreads % 128 == 0), scaled 1 / sqrt(128): the
+// nthreads % 128 == 0), scaled 1 / sqrt(128): the
 // element e = tid + i * nthreads pairs with e ^ s, held by thread tid ^ s,
 // so every element is written by its owner only. The same stage order and
 // the same (e & s) rule on the host reproduce the fp32 values bit for bit.
 template <int kPer>
 __device__ __forceinline__ void wht128_smem(float* x, int k, int tid, int nthreads) {
-  const int per = k / nthreads;
+  // A final half CTA still holds a complete 128-element butterfly.
+  const int per = (k + nthreads - 1 - tid) / nthreads;
   float p[kPer];
   for (int s = 1; s < kB; s <<= 1) {
 #pragma unroll
@@ -174,7 +177,7 @@ struct PackqSrc {  // int8 g128 in the plane layout: (code - 128) x the f16 grou
 template <class Src>
 __global__ void __launch_bounds__(kBuildThreads) head_screen_build_kernel(
     Src src, const int8_t* __restrict__ sign, int n, int k,
-    uint32_t* __restrict__ codes, float* __restrict__ step_out, float* __restrict__ rms_row) {
+    uint32_t* __restrict__ codes, float* __restrict__ step_out, float* __restrict__ rms_row, bool bf16) {
   dgpp_pdl_wait();
   extern __shared__ __align__(16) float xs[];
   uint8_t* cs8 = reinterpret_cast<uint8_t*>(xs + k);
@@ -212,6 +215,21 @@ __global__ void __launch_bounds__(kBuildThreads) head_screen_build_kernel(
     rms_row[row] = sqrtf(rr / static_cast<float>(k));
   }
   const int kc = k / 16, b = row / kB, c = row % kB;
+  if (bf16) {
+    // In each 64-column tile give a lane its two pairs (k, k+1 and
+    // k+8, k+9) for four consecutive m16n8k16 instructions.
+    for (int g = t; g < kc; g += kBuildThreads) {
+      const int tile = g / 4, lane = g % 4;
+      uint32_t word = 0;
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const uint8_t* q = cs8 + tile * 64 + j * 16 + lane * 2;
+        word |= uint32_t(q[0] | q[1] << 2 | q[8] << 4 | q[9] << 6) << (8 * j);
+      }
+      codes[((size_t(b) * (k / 64) + tile) * kB + c) * 4 + lane] = word;
+    }
+    return;
+  }
   for (int g = t; g < kc; g += kBuildThreads) {
     uint32_t w = 0u;
 #pragma unroll
@@ -239,7 +257,8 @@ __global__ void __launch_bounds__(kPrepThreads) head_screen_prep_kernel(const ui
                                                                         size_t act_stride,
                                                                         const int8_t* __restrict__ sign, int k,
                                                                         int8_t* __restrict__ xq,
-                                                                        float* __restrict__ xmeta) {
+                                                                        float* __restrict__ xmeta,
+                                                                        uint16_t* __restrict__ rotated) {
   dgpp_pdl_wait();
   extern __shared__ __align__(16) float xs[];
   float* red = xs + k;
@@ -254,6 +273,13 @@ __global__ void __launch_bounds__(kPrepThreads) head_screen_prep_kernel(const ui
     const float v = xs[e];
     amax = fmaxf(amax, fabsf(v));
     ss += v * v;
+  }
+  if (rotated) {
+    ss = block_sum(ss, red, t, kPrepThreads);
+    for (int e = t; e < k; e += kPrepThreads)
+      rotated[(e / 8 * gridDim.x + row) * 8 + e % 8] = __bfloat16_as_ushort(__float2bfloat16_rn(xs[e]));
+    if (!t) xmeta[row * 4 + 2] = sqrtf(ss);
+    return;
   }
   amax = block_max(amax, red, t, kPrepThreads);
   ss = block_sum(ss, red, t, kPrepThreads);
@@ -272,6 +298,62 @@ __global__ void __launch_bounds__(kPrepThreads) head_screen_prep_kernel(const ui
     xmeta[row * 4 + 1] = static_cast<float>(sum);
     xmeta[row * 4 + 2] = sqrtf(ss);
     xmeta[row * 4 + 3] = 0.f;
+  }
+}
+
+// Four 2-bit entries per byte. Each nibble selects two BF16 values from
+// {-3, -1, 1, 3}. Apply half the row step once after the FP32 dot product.
+__device__ __forceinline__ uint32_t screen_bf16_pair(uint32_t x) {
+  const unsigned sel = 0x1010u | ((x & 3u) * 0x22u) | ((x & 12u) * 0x880u);
+  return __byte_perm(0xbf80c040u, 0x40403f80u, sel);
+}
+
+// Eight warps cover a 128-token block. Each warp streams the index once
+// for up to eight draft rows, with one 32-bit load per lane and 8x64 tile.
+__global__ void __launch_bounds__(256) head_screen_bf16_kernel(
+    const uint32_t* __restrict__ codes, const float* __restrict__ step, int n, int k,
+    const uint32_t* __restrict__ rotated, int rows, float* __restrict__ bmax) {
+  dgpp_pdl_wait();
+  __shared__ float maxima[8][8];
+  const int t = threadIdx.x, warp = t / 32, group = (t % 32) / 4, lane = t % 4;
+  const int first = blockIdx.y * 8;
+  const int row = min(first + group, rows - 1);
+  const int token = warp * 16 + group;
+  float a = 0, b = 0, c = 0, d = 0;
+  for (int tile = 0; tile < k / 64; ++tile) {
+    const auto* p = codes + ((blockIdx.x * (k / 64) + tile) * kB + token) * 4 + lane;
+    const unsigned lo = p[0], hi = p[8 * 4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const auto* x = rotated + ((tile * 8 + 2 * j) * rows + row) * 4 + lane;
+      const unsigned u = lo >> (8 * j), v = hi >> (8 * j);
+      asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+          "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+          : "+f"(a), "+f"(b), "+f"(c), "+f"(d)
+          : "r"(screen_bf16_pair(u)), "r"(screen_bf16_pair(v)),
+            "r"(screen_bf16_pair(u >> 4)), "r"(screen_bf16_pair(v >> 4)), "r"(x[0]), "r"(x[rows * 4]));
+    }
+  }
+  const int col = blockIdx.x * kB + token;
+  const float s0 = col < n ? 0.5f * step[col] : 0.f;
+  const float s1 = col + 8 < n ? 0.5f * step[col + 8] : 0.f;
+  float x = fmaxf(col < n ? a * s0 : -INFINITY, col + 8 < n ? c * s1 : -INFINITY);
+  float y = fmaxf(col < n ? b * s0 : -INFINITY, col + 8 < n ? d * s1 : -INFINITY);
+#pragma unroll
+  for (int offset = 4; offset < 32; offset *= 2) {
+    x = fmaxf(x, __shfl_xor_sync(0xffffffff, x, offset));
+    y = fmaxf(y, __shfl_xor_sync(0xffffffff, y, offset));
+  }
+  if (!group) {
+    maxima[warp][2 * lane] = x;
+    maxima[warp][2 * lane + 1] = y;
+  }
+  __syncthreads();
+  if (t < 8 && first + t < rows) {
+    float best = maxima[0][t];
+#pragma unroll
+    for (int i = 1; i < 8; ++i) best = fmaxf(best, maxima[i][t]);
+    bmax[(first + t) * gridDim.x + blockIdx.x] = best;
   }
 }
 
@@ -814,8 +896,8 @@ void build(const HeadScreen& s, Src src, uint64_t seed, cudaStream_t stream) {
   DGPP_CUDA_OK(cudaMemcpyAsync(s.sign, signs.data(), signs.size(), cudaMemcpyHostToDevice, stream));
   DGPP_CUDA_OK(cudaStreamSynchronize(stream));  // the host vector goes out of scope
   const size_t smem = static_cast<size_t>(s.k) * 4 + static_cast<size_t>(s.k) + 64;
-  head_screen_build_kernel<Src><<<s.n, kBuildThreads, smem, stream>>>(src, s.sign, s.n, s.k, s.codes, s.step,
-                                                                      s.rms_row);
+  head_screen_build_kernel<Src><<<s.n, kBuildThreads, smem, stream>>>(
+      src, s.sign, s.n, s.k, s.codes, s.step, s.rms_row, s.bf16_rotation != nullptr);
   DGPP_CUDA_OK(cudaGetLastError());
   head_screen_rms_blk_kernel<<<s.nb, kB, 0, stream>>>(s.rms_row, s.n, s.rms_blk);
   DGPP_CUDA_OK(cudaGetLastError());
@@ -1011,8 +1093,8 @@ void launch_head_screen(const HeadScreen& s, const HeadScreenScratch& sc, const 
                         int rows, float delta, cudaStream_t stream, HeadScreenSums sums) {
   if (rows <= 0 || rows > sc.rows) throw std::invalid_argument("launch_head_screen: rows");
   if (!(delta >= 0.f)) throw std::invalid_argument("launch_head_screen: delta");
-  head_screen_prep_kernel<<<rows, kPrepThreads, static_cast<size_t>(s.k) * 4 + 64, stream>>>(act, act_stride, s.sign,
-                                                                                            s.k, sc.xq, sc.xmeta);
+  head_screen_prep_kernel<<<rows, kPrepThreads, static_cast<size_t>(s.k) * 4 + 64, stream>>>(
+      act, act_stride, s.sign, s.k, sc.xq, sc.xmeta, s.bf16_rotation);
   DGPP_CUDA_OK(cudaGetLastError());
   // More than eight rows take the tensor-core sums when a launch of that
   // form holds sixteen rows or more at this width: the dp4a sums are
@@ -1029,7 +1111,11 @@ void launch_head_screen(const HeadScreen& s, const HeadScreenScratch& sc, const 
       throw std::invalid_argument("launch_head_screen: the tensor-core sums do not hold " + std::to_string(want) +
                                   " rows a launch at this width under the shared-memory bound in force");
   }
-  if (mma_rows > 0) {
+  if (s.bf16_rotation) {
+    head_screen_bf16_kernel<<<dim3(s.nb, (rows + 7) / 8), 256, 0, stream>>>(
+        s.codes, s.step, s.n, s.k, reinterpret_cast<const uint32_t*>(s.bf16_rotation), rows, sc.bmax);
+    DGPP_CUDA_OK(cudaGetLastError());
+  } else if (mma_rows > 0) {
     for (int row0 = 0; row0 < rows; row0 += mma_rows)
       screen_mma_chunk(s, sc, row0, std::min(mma_rows, rows - row0), stream);
   } else {

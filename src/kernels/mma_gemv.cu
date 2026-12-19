@@ -7,6 +7,7 @@
 #include <cuda_fp8.h>
 #include <cuda_fp16.h>
 #include <stdexcept>
+#include <type_traits>
 
 #include "common/cuda_check.hpp"
 #include "common/dtypes.hpp"
@@ -287,7 +288,8 @@ __device__ __forceinline__ float scale_at(const uint8_t* __restrict__ row, int i
   return b ? __uint_as_float(b << 23) : __uint_as_float(0x00400000u);
 }
 
-template <int kTiles, bool kFp8, int kW, typename OutT, typename ScaleT, bool kBf12 = false>
+template <int kTiles, bool kFp8, int kW, typename OutT, typename ScaleT, bool kBf12 = false,
+          bool kMixed = false>
 __global__ __launch_bounds__(kW * 32, 2) void mma_gemv_kernel(const uint16_t* __restrict__ act_in,
                                                             size_t act_stride,
                                                             const void* __restrict__ wv_in,
@@ -299,7 +301,8 @@ __global__ __launch_bounds__(kW * 32, 2) void mma_gemv_kernel(const uint16_t* __
                                                             const uint16_t* __restrict__ act_seg2,
                                                             const void* __restrict__ wv2,
                                                             const ScaleT* __restrict__ scales2,
-                                                            OutT* __restrict__ out2, int n2, size_t out_stride2,
+                                                            std::conditional_t<kMixed, uint16_t, OutT>* __restrict__ out2,
+                                                            int n2, size_t out_stride2,
                                                             int blocks0,
                                                             const uint32_t* __restrict__ b12_rows,
                                                             const uint32_t* __restrict__ b12_esc,
@@ -319,7 +322,6 @@ __global__ __launch_bounds__(kW * 32, 2) void mma_gemv_kernel(const uint16_t* __
   const uint16_t* __restrict__ act = seg2 ? act_seg2 : act_in;
   const void* __restrict__ wv = seg2 ? wv2 : wv_in;
   const ScaleT* __restrict__ scales = seg2 ? scales2 : scales_in;
-  OutT* __restrict__ out = seg2 ? out2 : out_in;
   const int n = seg2 ? n2 : n_in;
   const size_t out_stride = seg2 ? out_stride2 : out_stride_in;
   float* __restrict__ part = (part_in != nullptr && seg2) ? part_in + static_cast<size_t>(gridDim.y) * m * n_in : part_in;
@@ -615,17 +617,27 @@ __global__ __launch_bounds__(kW * 32, 2) void mma_gemv_kernel(const uint16_t* __
     }
     return;
   }
+  // The router pair has a different output type per segment. Select
+  // the epilogue once per block and retain the unsplit dot products.
+  const auto store = [&](auto* out) {
 #pragma unroll
-  for (int tt = 0; tt < kTiles; ++tt) {
-    const int mrow = tt * 16 + r;
-    if (mrow < m) {
-      if (col0 < n) fp8_gemv::store_dot(out + static_cast<size_t>(mrow) * out_stride + col0, c[tt][0]);
-      if (col0 + 1 < n) fp8_gemv::store_dot(out + static_cast<size_t>(mrow) * out_stride + col0 + 1, c[tt][1]);
+    for (int tt = 0; tt < kTiles; ++tt) {
+      const int mrow = tt * 16 + r;
+      if (mrow < m) {
+        if (col0 < n) fp8_gemv::store_dot(out + static_cast<size_t>(mrow) * out_stride + col0, c[tt][0]);
+        if (col0 + 1 < n) fp8_gemv::store_dot(out + static_cast<size_t>(mrow) * out_stride + col0 + 1, c[tt][1]);
+      }
+      if (mrow + 8 < m) {
+        if (col0 < n) fp8_gemv::store_dot(out + static_cast<size_t>(mrow + 8) * out_stride + col0, c[tt][2]);
+        if (col0 + 1 < n) fp8_gemv::store_dot(out + static_cast<size_t>(mrow + 8) * out_stride + col0 + 1, c[tt][3]);
+      }
     }
-    if (mrow + 8 < m) {
-      if (col0 < n) fp8_gemv::store_dot(out + static_cast<size_t>(mrow + 8) * out_stride + col0, c[tt][2]);
-      if (col0 + 1 < n) fp8_gemv::store_dot(out + static_cast<size_t>(mrow + 8) * out_stride + col0 + 1, c[tt][3]);
-    }
+  };
+  if constexpr (kMixed) {
+    if (seg2) store(out2);
+    else store(out_in);
+  } else {
+    store(seg2 ? out2 : out_in);
   }
 }
 
@@ -828,8 +840,9 @@ bool launch_bf12(const uint16_t* act, size_t act_stride, const Bf12Matrix& w, Ou
 // launch ([64 x 4608] 41 us against 18, [1024 x 2304] alone 34 against 27).
 // mma_gemv_bf12_multi_pays is the rule: 8 MB of packed bytes a launch.
 //
-// k: whole super-blocks, then no tail, one full step (2304) or two (4608,
-// 1536). TRIED and not taken (bench fd_dense.cu, all bitwise): the units of
+// k: whole super-blocks, then up to three steps. The third step (1792,
+// 2816) has its own specialization so shorter tails retain their code.
+// TRIED and not taken (bench fd_dense.cu, all bitwise): the units of
 // the next super-block requested two windows early into registers (level: a
 // register load holds its warp, so nothing overlaps); L2 hints a super-block
 // ahead (5 to 10 % slower); whole-line loads with the odd units taken from
@@ -856,7 +869,7 @@ constexpr int kStride = kWinK + 8;    // the staged row stride (Win's)
 template <int kTiles> constexpr size_t smem_bytes() { return static_cast<size_t>(2) * kTiles * 16 * kStride * 2; }
 }  // namespace bf12_multi
 
-template <int kTiles, typename OutT>
+template <int kTiles, typename OutT, bool ThreeSteps>
 __global__ __launch_bounds__(bf12_multi::kW * 32, 2) void mma_gemv_bf12_multi_kernel(const Bf12MultiDev p,
                                                                                     size_t act_stride, int m, int k) {
   dgpp_pdl_wait();
@@ -929,9 +942,9 @@ __global__ __launch_bounds__(bf12_multi::kW * 32, 2) void mma_gemv_bf12_multi_ke
       uE[i] = in ? *reinterpret_cast<const uint4*>(sbp + 1024 + u * 16) : zero;
     }
   };
-  auto load_tail = [&]() {
+  auto load_tail = [&](bool pair) {
     const uint8_t* up = rowp + static_cast<size_t>(tail.nsb) * kBf12SuperBytes;
-    if (tail.pair != 0) {
+    if (pair) {
 #pragma unroll
       for (int i = 0; i < 8; ++i)
         uA[i] = in ? *reinterpret_cast<const uint4*>(up + ((i / 2) * 8 + 2 * t + (i & 1)) * 16) : zero;
@@ -939,6 +952,7 @@ __global__ __launch_bounds__(bf12_multi::kW * 32, 2) void mma_gemv_bf12_multi_ke
       for (int gg = 0; gg < 4; ++gg)
         uE[gg] = in ? *reinterpret_cast<const uint4*>(up + 512 + (4 * gg + t) * 16) : zero;
     } else {
+      if constexpr (ThreeSteps) up += bf12_gemv::kTailPairBytes;
 #pragma unroll
       for (int gg = 0; gg < 4; ++gg) {
         uA[gg] = in ? *reinterpret_cast<const uint4*>(up + (4 * gg + t) * 16) : zero;
@@ -972,8 +986,13 @@ __global__ __launch_bounds__(bf12_multi::kW * 32, 2) void mma_gemv_bf12_multi_ke
     stage(base + kWinK, sA[buf ^ 1]);  // in flight while this window is multiplied
     if (base < tail_k) {
       if (step == 0) load_sb(base / kBf12Super);
+    } else if constexpr (ThreeSteps) {
+      // The pair occupies steps 0 and 1. Reuse its registers for the
+      // trailing single step after the second window has consumed it.
+      if (step == 0) load_tail(true);
+      if (step == 2) load_tail(false);
     } else if (base == tail_k) {
-      load_tail();
+      load_tail(tail.pair != 0);
     }
     const uint16_t* sAc = sA[buf];
 #pragma unroll
@@ -995,7 +1014,7 @@ __global__ __launch_bounds__(bf12_multi::kW * 32, 2) void mma_gemv_bf12_multi_ke
             lo = (step & 1) ? sm.z : sm.x;
             hi = (step & 1) ? sm.w : sm.y;
             ew = bf12_gemv::word_of(uE[2 * g + v], step);
-          } else if (tail.pair != 0) {
+          } else if (ThreeSteps ? step < 2 : tail.pair != 0) {
             const uint4 sm = uA[2 * g + v];
             lo = step ? sm.z : sm.x;
             hi = step ? sm.w : sm.y;
@@ -1058,7 +1077,10 @@ void launch_bf12_multi_form(const MmaBf12Problem* problems, int count, size_t ac
     blocks += (problems[i].w.n + kW * kRowsPerWarp - 1) / (kW * kRowsPerWarp);
   }
   p.block0[count] = blocks;
-  mma_gemv_bf12_multi_kernel<kTiles, OutT><<<blocks, kW * 32, smem_bytes<kTiles>(), stream>>>(p, act_stride, m, k);
+  if (k % kBf12Super == 768)
+    mma_gemv_bf12_multi_kernel<kTiles, OutT, true><<<blocks, kW * 32, smem_bytes<kTiles>(), stream>>>(p, act_stride, m, k);
+  else
+    mma_gemv_bf12_multi_kernel<kTiles, OutT, false><<<blocks, kW * 32, smem_bytes<kTiles>(), stream>>>(p, act_stride, m, k);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
@@ -1408,7 +1430,7 @@ bool launch_mma_gemv_bf12_bf16(const uint16_t* act, size_t act_stride, const Bf1
 bool mma_gemv_bf12_multi_accepts(const Bf12Matrix& w, const void* act, size_t act_stride, int m) {
   const int tail = w.k % kBf12Super;
   return w.packed != nullptr && w.rows != nullptr && w.esc != nullptr && w.raw != nullptr && w.n >= 1 &&
-         w.k >= kBf12Super && (tail == 0 || tail == 256 || tail == 512) && m >= 1 && m <= kMmaGemvMaxRows &&
+         w.k >= kBf12Super && tail % 256 == 0 && m >= 1 && m <= kMmaGemvMaxRows &&
          mma_gemv_shape_ok(w.packed, act, act_stride, m, w.k);
 }
 bool mma_gemv_bf12_multi_pays(size_t packed_bytes) { return packed_bytes >= (static_cast<size_t>(8) << 20); }
@@ -1427,6 +1449,34 @@ void launch_mma_gemv_bf12_multi(const MmaBf12Problem* problems, int count, bool 
     if (m <= 16) launch_bf12_multi_form<1, uint16_t>(problems, count, act_stride, m, k, stream);
     else launch_bf12_multi_form<2, uint16_t>(problems, count, act_stride, m, k, stream);
   }
+}
+
+void launch_mma_gemv_bf16_mixed_pair(const uint16_t* x, const uint16_t* w0, float* out0, int n0,
+                                      const uint16_t* w1, uint16_t* out1, int n1, int m, int k,
+                                      cudaStream_t stream) {
+  if (!x || !w0 || !w1 || !out0 || !out1 || n0 <= 0 || n1 <= 0 || m < 1 || m > kMmaGemvMaxRows ||
+      !mma_gemv_shape_ok(w0, x, k, m, k) || !mma_gemv_shape_ok(w1, x, k, m, k))
+    throw std::invalid_argument("mma_gemv: invalid mixed BF16 pair");
+  // Both output slices are narrow. Two warps keep enough blocks live
+  // while sharing the activation staging and one launch across the pair.
+  constexpr int warps = 2, cols = warps * kRowsPerWarp;
+  const int first = (n0 + cols - 1) / cols;
+  const int blocks = first + (n1 + cols - 1) / cols;
+  auto launch = [&]<int tiles>() {
+    constexpr size_t bytes = WarpLoads<tiles, false, warps>::kSmemBytes;
+    static const bool opted = [] {
+      DGPP_CUDA_OK(cudaFuncSetAttribute(mma_gemv_kernel<tiles, false, warps, float, float, false, true>,
+                                       cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(bytes)));
+      return true;
+    }();
+    (void)opted;
+    mma_gemv_kernel<tiles, false, warps, float, float, false, true><<<blocks, warps * 32, bytes, stream>>>(
+        x, k, w0, nullptr, out0, m, n0, k, n0, 0, 0, nullptr, nullptr, 0.f,
+        x, w1, nullptr, out1, n1, n1, first, nullptr, nullptr, nullptr, nullptr);
+  };
+  if (m <= 16) launch.operator()<1>();
+  else launch.operator()<2>();
+  DGPP_CUDA_OK(cudaGetLastError());
 }
 
 bool mma_gemv_pair_ok(const void* w0, const void* w1, const uint16_t* a0, const uint16_t* a1, size_t act_stride, int m,
@@ -1546,7 +1596,7 @@ namespace {
 template <bool Fp8, typename Out>
 void launch_gated(const uint16_t* act, size_t act_stride, const void* w, const float* scales, Out* out,
                   int m, int n, int k, size_t out_stride, int rs, int cs, const int32_t* gate, cudaStream_t stream) {
-  if (m < 1 || m > 16) throw std::invalid_argument("mma_gemv gated: m outside [1, 16]");
+  if (m < 1 || m > 32) throw std::invalid_argument("mma_gemv gated: m outside [1, 32]");
   if (n <= 0 || k <= 0 || (k % 64) != 0) throw std::invalid_argument("mma_gemv gated: k a multiple of 64");
   if (!mma_gemv_shape_ok(w, act, act_stride, m, k)) throw std::invalid_argument("mma_gemv gated: alignment");
   if (gate == nullptr) throw std::invalid_argument("mma_gemv gated: null gate");
@@ -1555,8 +1605,12 @@ void launch_gated(const uint16_t* act, size_t act_stride, const void* w, const f
   if (Fp8 && (!scales || cs < 4)) throw std::invalid_argument("mma_gemv gated: fp8 scales");
   // Only the unsplit kernel can return early. A separate split reduction
   // would still overwrite the output with stale partial sums.
-  launch_decode<1, Fp8, Out, float>(act, act_stride, w, scales, out, m, n, k, out_stride, rs, cs, stream,
-                                   nullptr, 0, nullptr, 0.f, gate);
+  if (m <= 16)
+    launch_decode<1, Fp8, Out, float>(act, act_stride, w, scales, out, m, n, k, out_stride, rs, cs, stream,
+                                      nullptr, 0, nullptr, 0.f, gate);
+  else
+    launch_decode<2, Fp8, Out, float>(act, act_stride, w, scales, out, m, n, k, out_stride, rs, cs, stream,
+                                      nullptr, 0, nullptr, 0.f, gate);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 }  // namespace

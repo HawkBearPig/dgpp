@@ -37,6 +37,7 @@ struct ImagePreprocess {
   int low_detail_tokens = 256;
   bool native_size = false;
   bool checkerboard_alpha = false;
+  bool pixtral = false;
 };
 
 // Inkling 2's processor (transformers' Inkling2ImageProcessor).

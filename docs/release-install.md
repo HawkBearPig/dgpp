@@ -46,6 +46,11 @@ is Ubuntu 24.04; older distributions may not provide compatible glibc/libstdc++.
    test -f "$CONFIG" || cp "${CONFIG%.json}.example.json" "$CONFIG"
    ```
 
+   For NemoChonk Flash Preview on four Sparks, set
+   `CONFIG=deploy/cluster_nemochonk-flash-422b-a24b-preview_mxfp4-bf16_w4.json`
+   before copying. See `docs/model_cards/NemoChonk-Flash-422B-A24B-Preview.md`
+   in the extracted package for memory requirements and sampling defaults.
+
    For two Sparks, set `CONFIG=deploy/cluster_qwen-3.8-flash-next_fp8_w2.json`
    before copying; for one, use
    `CONFIG=deploy/cluster_qwen-3.8-flash-next_nvfp4_w1.json`.

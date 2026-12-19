@@ -528,7 +528,7 @@ __global__ void attn_partial_kernel(const uint16_t* __restrict__ q, int64_t q_ro
                                     const int32_t* __restrict__ block_tables,
                                     int blocks_per_request, float scale, float* __restrict__ m_ws,
                                     float* __restrict__ l_ws, float* __restrict__ c_ws,
-                                    int async_gather) {
+                                    int async_gather, bool split_scales) {
   dgpp_pdl_wait();
   constexpr int kGroups = 32;
   constexpr int kDslice = D / kGroups;  // 8 at D=256
@@ -744,7 +744,8 @@ __global__ void attn_partial_kernel(const uint16_t* __restrict__ q, int64_t q_ro
         const int c = (rem - tt * kFp8ChunksPerRow) * 16;
         const int64_t phys = phys_rows[tt];
         const uint8_t* src = (which == 0 ? k8 : v8) + phys * width + kvh * D + c;
-        const float sc = (which == 0 ? k_scale : v_scale)[phys * kv_heads + kvh];
+        const int64_t head = phys * kv_heads + kvh;
+        const float sc = (which == 0 ? k_scale : v_scale)[split_scales ? head * 2 + c / (D / 2) : head];
         uint16_t* dst = (which == 0 ? kt : vt) + tt * kRowStride + c;
         const uint4 v4 = *reinterpret_cast<const uint4*>(src);
         const uint8_t* b = reinterpret_cast<const uint8_t*>(&v4);
@@ -1002,7 +1003,7 @@ void qsa_attn_partial_gather(const uint16_t* q, int64_t q_row_stride, const uint
                              const int32_t* block_tables, int blocks_per_request, float scale,
                              float* m_ws, float* l_ws, float* c_ws, cudaStream_t stream,
                              int async_gather, int heads_per_block, int heads_per_warp,
-                             const float* k_scale, const float* v_scale) {
+                             const float* k_scale, const float* v_scale, bool split_scales) {
   if (rows <= 0) return;
   if (!q || !k_cache || !v_cache || !req_ids || !topk || !counts || !block_tables || !m_ws ||
       !l_ws || !c_ws)
@@ -1045,7 +1046,7 @@ void qsa_attn_partial_gather(const uint16_t* q, int64_t q_row_stride, const uint
     attn_partial_kernel<D, H><<<grid, threads, smem, stream>>>(
         q, q_row_stride, k_cache, v_cache, k_scale, v_scale, req_ids, topk, topk_stride, counts,
         n_split, local_heads, kv_heads, block_tokens, block_tables, blocks_per_request, scale, m_ws,
-        l_ws, c_ws, async_gather);
+        l_ws, c_ws, async_gather, split_scales);
   };
   const auto by_hpw = [&](auto dim_tag) {
     switch (hpw) {

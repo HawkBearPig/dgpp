@@ -18,7 +18,9 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 import serve_campaign as sc  # noqa: E402
 
 
-def phase(cls, c, engine_rate, wall_rate, text="x"):
+def phase(cls, c, engine_rate, wall_rate, text=None):
+    if text is None:
+        text = "def run(): pass" if cls == "code" else "x"
     return {"class": cls, "concurrency": c, "engine": {"tokens_per_s": engine_rate},
             "metrics": {"wall_tokens_per_s": wall_rate}, "requests": [{"text": text, "tokens": 256}] * c}
 
@@ -110,6 +112,18 @@ def main():
         assert s["decode"][1]["prose"] == 10 and s["decode"][8]["chat"] == 84, s["decode"]
         assert s["wall"][4]["json"] == 38, s["wall"]
         assert sc.span(s["decode"][2]) == "20.0–24.0"
+        # A historical transcript can include source fragments in reasoning.
+        original = (d / "decode.json").read_text()
+        data = json.loads(original)
+        code = next(p for p in data["phases"] if p["class"] == "code")
+        code["requests"][0]["usage"] = {"completion_tokens_details": {"reasoning_tokens": 256}}
+        (d / "decode.json").write_text(json.dumps(data))
+        try:
+            sc.serving_cells(d)
+            raise AssertionError("published a reasoning-only code cell")
+        except RuntimeError as e:
+            assert "reasoning tokens" in str(e)
+        (d / "decode.json").write_text(original)
         p = sc.prefill_cells(d)
         assert p["prefill"][2048] == 2.048 and p["cached"] == 0, p
         c = sc.context_cells(d)
@@ -123,6 +137,8 @@ def main():
         assert sc.drafts({"dflash_model": "z"}) and sc.drafts({"mtp": True}) and not sc.drafts({"mtp": False})
         plain = sc.plain_deployment({"engine": {"mtp": False, "dflash_model": "z", "mtp_schedule": True,
                                                "dflash_attention_mix": True,
+                                               "draft_head": "screen", "draft_head_blocks": 16,
+                                               "mtp_draft": "sampled", "mtp_verify": "block",
                                                "mtp_schedule_options": 3, "mtp_schedule_per_request": True,
                                                "mtp_schedule_best_option": True, "kv_capacity": 4}})["engine"]
         assert plain == {"mtp": False, "kv_capacity": 4}, plain

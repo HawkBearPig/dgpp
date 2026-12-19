@@ -70,7 +70,8 @@ def checkpoint_text_asset(snapshot, name):
     """Return where a checkpoint keeps the text asset `name`.
 
     The top-level file wins. A release that ships its tokenizer.json and Jinja
-    template under tokenizer-compat/ (Qwen4) is read from there. With neither,
+    template under tokenizer-compat/ (Qwen4) is read from there. Tekken
+    checkpoints have a native tekken.json in the root. Otherwise,
     the top-level path comes back, so the caller's error names it. The server
     resolves the same two places in the same order
     (src/serve/checkpoint_asset.hpp).
@@ -80,21 +81,27 @@ def checkpoint_text_asset(snapshot, name):
     if top.exists():
         return top
     compat = snapshot / "tokenizer-compat" / name
-    return compat if compat.exists() else top
+    if compat.exists():
+        return compat
+    if name == "tokenizer.json" and (snapshot / "tekken.json").is_file():
+        return snapshot / "tekken.json"
+    return top
 
 
 def checkpoint_size(snapshot):
     """Validate required metadata and safetensors lengths without reading weights."""
     snapshot = Path(snapshot)
-    for name, path in (("config.json", snapshot / "config.json"),
-                       ("tokenizer.json", checkpoint_text_asset(snapshot, "tokenizer.json"))):
+    tokenizer = checkpoint_text_asset(snapshot, "tokenizer.json")
+    tekken = tokenizer.name == "tekken.json"
+    config = "params.json" if tekken else "config.json"
+    for name, path in ((config, snapshot / config), (tokenizer.name, tokenizer)):
         if not isinstance(json.loads(path.read_text()), dict):
             raise ValueError(f"{name} must contain a JSON object")
     # The prompt format: a Jinja template, or a DeepSeek release's own encoder
     # (V4.1's `encoding/encoding.py`, V4's `encoding/encoding_dsv4.py`; those
     # checkpoints ship no template).
     encoders = ("encoding.py", "encoding_dsv4.py")
-    if not checkpoint_text_asset(snapshot, "chat_template.jinja").is_file() and not any(
+    if not tekken and not checkpoint_text_asset(snapshot, "chat_template.jinja").is_file() and not any(
         (snapshot / "encoding" / name).is_file() for name in encoders
     ):
         raise ValueError("missing chat_template.jinja (top level or tokenizer-compat/, or encoding/encoding.py, "
@@ -108,6 +115,8 @@ def shard_bytes(snapshot):
     return their indexed bytes."""
     snapshot = Path(snapshot)
     index = snapshot / "model.safetensors.index.json"
+    if not index.exists() and (snapshot / "consolidated.safetensors.index.json").is_file():
+        index = snapshot / "consolidated.safetensors.index.json"
     if index.is_file():
         metadata = json.loads(index.read_text())
         weight_map = metadata.get("weight_map", {}) if isinstance(metadata, dict) else None

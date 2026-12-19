@@ -384,7 +384,9 @@ struct ClusterConfig {
     // (mtp_draft greedy); 0: sampled requests verify the whole block.
     double mtp_schedule_sampled_scale = 0.93;
     // A sampled request whose drafts are draws (mtp_draft sampled) follows
-    // the schedule too, at the scale above. Off, it verifies the whole block.
+    // the schedule too, at the scale above. Without a confidence head
+    // the estimate comes from the request's completed passes. Off, it
+    // verifies the available block.
     bool mtp_schedule_drawn = false;
     // A sampled request's drafts: "sampled" (draws from the draft's own
     // distribution, the ratio verify), "greedy" (the draft's argmax, accepted

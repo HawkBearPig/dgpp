@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(dgpp VERSION 0.4.8 LANGUAGES CXX)
+project(dgpp VERSION 0.4.9 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -172,6 +172,7 @@ add_library(dgpp_kernels STATIC
   src/kernels/fp8_dequant.cu
   src/kernels/fp8_gemm.cu
   src/kernels/mxfp8_gemm.cu
+  src/kernels/nemochonk.cu
   src/kernels/act_quant.cu
   src/kernels/fp8w_gemm.cu
   src/kernels/fp4w_gemm.cu
@@ -390,6 +391,14 @@ target_include_directories(dgpp_models_dory_layers PUBLIC ${CMAKE_CURRENT_SOURCE
 target_link_libraries(dgpp_models_dory_layers
   PUBLIC dgpp_models_dory dgpp_models_dory_loader dgpp_kernels CUDA::cudart)
 dgpp_set_common(dgpp_models_dory_layers)
+
+add_library(dgpp_models_nemochonk STATIC
+  src/models/nemochonk/vision.cu
+  src/models/nemochonk/loader.cpp
+  src/models/nemochonk/forward.cpp)
+target_include_directories(dgpp_models_nemochonk PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(dgpp_models_nemochonk PUBLIC dgpp_loaders dgpp_kernels CUDA::cudart)
+dgpp_set_common(dgpp_models_nemochonk)
 # Flint (2026-10-22, docs/flint_plan.md): the host-side config, binding
 # table and attention oracle.
 add_library(dgpp_models_flint STATIC
@@ -1061,7 +1070,7 @@ if(DGPP_ENABLE_IBV)
   add_executable(dgpp_serve_app apps/dgpp_serve.cpp)
   target_link_libraries(dgpp_serve_app PRIVATE dgpp_models_glm_loader dgpp_models_qwen_layers dgpp_models_glm4_layers dgpp_models_glm_dsa_layers
                                              dgpp_models_dsv41_layers dgpp_models_dsv4_layers dgpp_models_mimo_layers
-                                             dgpp_models_dory_layers
+                                             dgpp_models_dory_layers dgpp_models_nemochonk
                                              dgpp_models_flint_layers dgpp_models_ergo_layers dgpp_models_minimax_layers
                                              dgpp_models_inkling2_layers
                                              dgpp_loaders dgpp_bus
@@ -1106,7 +1115,8 @@ if(DGPP_ENABLE_IBV)
   install(FILES deploy/README.md DESTINATION deploy)
   install(FILES docs/release-install.md DESTINATION . RENAME README.md)
   install(FILES docs/model_cards/Ergo-EXL3-3.08bpw-v2.md
-    docs/model_cards/DeepSeek-V4.1-Flash-1214.md DESTINATION docs/model_cards)
+    docs/model_cards/DeepSeek-V4.1-Flash-1214.md
+    docs/model_cards/NemoChonk-Flash-422B-A24B-Preview.md DESTINATION docs/model_cards)
   install(FILES requirements-download.txt LICENSE DESTINATION .)
   install(FILES docs/dependencies.md docs/networking.md docs/vision.md DESTINATION docs)
   install(FILES docs/nvme-cache.md docs/configuration.md docs/prefix-cache.md DESTINATION docs)
@@ -1246,6 +1256,19 @@ target_link_libraries(tokenizer_patterns_test PRIVATE dgpp_text)
 dgpp_set_common(tokenizer_patterns_test)
 add_test(NAME tokenizer_patterns_test
   COMMAND tokenizer_patterns_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/data)
+
+# Mistral-common v15 prompt fixtures on the real Tekken vocabulary.
+add_executable(nemochonk_test tests/host/nemochonk_test.cpp)
+target_link_libraries(nemochonk_test PRIVATE dgpp_models_nemochonk dgpp_serve dgpp_text Threads::Threads)
+dgpp_set_common(nemochonk_test)
+add_test(NAME nemochonk_test COMMAND nemochonk_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/nemochonk_prompt_goldens.jsonl)
+set_tests_properties(nemochonk_test PROPERTIES SKIP_RETURN_CODE 2)
+
+add_executable(nemochonk_kernel_test tests/cuda/nemochonk_test.cpp)
+target_link_libraries(nemochonk_kernel_test PRIVATE dgpp_models_nemochonk)
+dgpp_set_common(nemochonk_kernel_test)
+add_test(NAME nemochonk_kernel_test COMMAND nemochonk_kernel_test)
+set_tests_properties(nemochonk_kernel_test PROPERTIES SKIP_RETURN_CODE 2 LABELS "cuda")
 
 # Amazon Ergo's tokenizer and chat format on the real pack (host). Skips
 # with rc 2 when the pack is not in the cache.
@@ -1496,6 +1519,9 @@ set_tests_properties(chat_template_generator_test PROPERTIES SKIP_RETURN_CODE 2)
 add_test(NAME route_trace_test
   COMMAND ${Python3_EXECUTABLE}
           ${CMAKE_CURRENT_SOURCE_DIR}/tests/python/route_trace_test.py)
+add_test(NAME nemochonk_profile_test
+  COMMAND ${Python3_EXECUTABLE}
+          ${CMAKE_CURRENT_SOURCE_DIR}/tests/python/nemochonk_profile_test.py)
 add_test(NAME sampling_profile_test
   COMMAND ${Python3_EXECUTABLE}
           ${CMAKE_CURRENT_SOURCE_DIR}/tests/python/sampling_profile_test.py)
@@ -3451,7 +3477,7 @@ endforeach()
 set_tests_properties(kernel_sweep_test tokenizer_patterns_test word_cache_test bpe_test unit unit_tests http_server_test nvme_cache_test cache_storage_test serve_test serve_test_wake fabric_serve_test fabric_serve_test_wake scheduler_test shutdown_watchdog_test engine_watchdog_test
   qwen_yarn_fixture_test qwen_w4a4_plan_default qwen_w4a4_plan_mode_0 qwen_w4a4_plan_mode_1
   qwen_w4a4_plan_mode_empty qwen_w4a4_plan_mode_invalid PROPERTIES LABELS "host")
-set_tests_properties(heretic_launcher_host heretic_worker_host heretic_inspect_test checkpoint_audit_test chat_template_generator_test route_trace_test sampling_profile_test spec_ab_probe_test
+set_tests_properties(heretic_launcher_host heretic_worker_host heretic_inspect_test checkpoint_audit_test chat_template_generator_test route_trace_test nemochonk_profile_test sampling_profile_test spec_ab_probe_test
   site_env_test script_reports_test timed_load_test spark_tune_test spark_serving_test serve_admission_bench_test serve_cancel_prefix_check_test qwen_yarn_release_check_test qwen_head_compare_test shared_names_check_test portability_test spark_cross_test setup_tools_test bootstrap_test launcher_test cluster_process_swap_test PROPERTIES LABELS "host;python")
 if(TARGET dgpp_bus)
   set_tests_properties(heretic_distributed_host PROPERTIES LABELS "host;python" TIMEOUT 60)

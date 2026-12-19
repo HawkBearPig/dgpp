@@ -5,6 +5,7 @@
 
 namespace dgpp {
 struct MoeSegment;
+struct MoeTile;
 
 // row_slot[slot_row[s]] = s for every routed slot s: the gathered row's
 // flat (token, slot) index.
@@ -28,4 +29,10 @@ void build_moe_route_tables(const int32_t* ids, int tokens, int top_k, int n_exp
                             int32_t* rows, int32_t* slot_row, int32_t* row_slot, MoeSegment* segs, MoeSegment* compact,
                             int capacity, cudaStream_t stream);
 
+
+// As above, with a tile list for the routed segments only. When each
+// expert fits in one tile, the segment scan also gives the tile offsets.
+void build_moe_route_tiles(const int32_t* ids, int tokens, int top_k, int n_experts, const int64_t* positions,
+                           int32_t* rows, int32_t* slot_row, MoeSegment* segs, int tile_rows,
+                           MoeTile* tiles, int32_t* tile_count, cudaStream_t stream);
 }  // namespace dgpp
