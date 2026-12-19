@@ -310,7 +310,7 @@ void test_experts() {
   sync();
   check(!std::memcmp(fc1.ptr, fc1.ptr + n * inner, n * inner * sizeof(B)), "MXFP4 up projection");
   check(!std::memcmp(fc2.ptr, fc2.ptr + n * latent, n * latent * sizeof(float)), "MXFP4 down projection");
-  Buffer<MoeTile> tiles(2);
+  Buffer<MoeTile> tiles(321);
   Buffer<int32_t> count(1), rows(n);
   tiles[0] = {0, 0};
   tiles[1] = {0, kMoeA8w4LatentRows};
@@ -321,10 +321,19 @@ void test_experts() {
   launch_moe_grouped_a8w4_bf16(act, latent, as, latent / 32, rows, seg, 1, n, views, 0,
                                fc1, inner, inner, latent, nullptr, tiles, count, 2, true);
   launch_nemochonk_relu2_mxfp8_rows(fc1, n, inner, ref, ref_exp, nullptr);
-  launch_nemochonk_moe_relu2(act, as, rows, seg, views, tiles, count, 2, codes, exp, nullptr);
-  sync();
-  check(!std::memcmp(exp.ptr, ref_exp.ptr, n * inner / 32), "fused expert E8M0 scales");
-  check(!std::memcmp(codes.ptr, ref.ptr, n * inner), "fused expert E4M3 codes");
+  // The host sees a bound on the number of tiles. Vary that bound
+  // across the pipeline cutoff while keeping the same two live tiles.
+  for (int cap : {320, 321}) {
+    launch_nemochonk_moe_relu2(act, as, rows, seg, views, tiles, count, cap, codes, exp, nullptr);
+    launch_moe_grouped_a8w4_f32(codes, inner, exp, inner / 32, nullptr, seg, 1, n, views, 1,
+                                fc2, latent, latent, inner, nullptr, tiles, count, cap, true);
+    launch_moe_grouped_a8w4_f32(ref, inner, ref_exp, inner / 32, nullptr, seg, 1, n, views, 1,
+                                fc2.ptr + n * latent, latent, latent, inner, nullptr, nullptr, nullptr, 0, true);
+    sync();
+    check(!std::memcmp(exp.ptr, ref_exp.ptr, n * inner / 32), "fused expert E8M0 scales");
+    check(!std::memcmp(codes.ptr, ref.ptr, n * inner), "fused expert E4M3 codes");
+    check(!std::memcmp(fc2.ptr, fc2.ptr + n * latent, n * latent * sizeof(float)), "expert pipeline depth");
+  }
 }
 
 void test_draft_selection() {

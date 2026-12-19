@@ -58,12 +58,15 @@ in the same kernel launch. Each uses its own weights. A second CUDA
 stream starts at the mixer output. For up to 29 rows, each rank computes
 one quarter of the router and latent input projections. The four ranks
 gather both in one message. The FP32 logits travel as pairs of 16-bit
-words. During this gather and the routed computation the shared expert
-runs on the second stream. It reuses the finished mixer's key buffer for
-its intermediate values. The two streams write disjoint regions of the
-same message and join before reducing it. A second gather assembles the
-latent output projection. The draft uses the same overlap after computing
-its projections from the post-attention residual.
+words. One block per token selects the ten experts directly from these
+quarters while a second block quantizes the BF16 latent to MXFP8.
+The shared expert runs on the second stream during the gather and
+routed computation. It reuses the finished mixer's key buffer for its
+intermediate values. The two streams write disjoint regions of the same
+message and join before reducing it. The residual update reads the
+second gather's output quarters in rank order. The draft uses the same
+overlap after computing its projections from the post-attention residual
+and adds the shared output as it reads the quarters.
 
 At 30 rows the 5,632-wide projection crosses the bus's two-stage
 reduction threshold. Wider passes use local projections and overlap
@@ -73,20 +76,35 @@ the streams before the shared branch reuses scratch.
 The L2 prefetcher can read the routed output projection during the
 combined reduction, the next query weights during the output gather
 and the GDP output weights during the recurrence. It looks up the
-representation the next GEMM will actually read. The collective windows
-grow with the number of rows and respect the configured byte limit.
+representation the next GEMM will actually read. This includes packed
+matrices with a partial final tile. A rank that computes only a slice
+of a matrix prefetches that BF16 slice. The collective windows grow
+with the number of rows and respect the configured byte limit.
 
 The expert kernels use a 16 by 64 weight layout and 32-row tiles for
 the 1,536 and 1,792 inner dimensions. For up to 32 tokens each expert
 needs at most one tile. A single CUDA block builds the per-expert token
-masks, scans them for the row offsets and emits the tile list. The
-soft-capped squared ReLU and MXFP8 conversion share a kernel. Rounding
-the activation to BF16 before finding each 32-value group's maximum
-preserves the original codes and scales.
+masks, scans them for the row offsets and emits the tile list. Both
+products use six stages of asynchronous copies for at most 320 tile
+slots (32 tokens times ten routes). Larger grids use three stages so
+two blocks can run on one SM.
+
+The first grouped product applies the soft-capped squared ReLU and encodes
+its output as MXFP8 in the epilogue. It rounds the projection and
+activation to BF16 at the same points as the separate kernels. Each
+32-value group retains its original codes and scale. The first product's
+input fits in the second product's output buffer until the latter starts.
 
 The GDP path groups the query, key, value and output-gate projections.
 It precomputes the convolution and update coefficients before the
-recurrence. The lossless packed GEMV handles the 1,792-column shared
+recurrence. For batches of at least 64 rows without rollback snapshots,
+each warp loads inputs two tokens ahead within its span. The state still
+receives the three corrections in order. For 128 rows or more, a block
+keeps one token's three updated BF16 residual streams in registers
+through the next layer's normalized reads. Smaller batches use separate
+grids to spread each token's writes across more SMs.
+
+The lossless packed GEMV handles the 1,792-column shared
 output and 2,816-column draft fusion by reusing the first two partial
 steps' registers for the last 256 columns.
 The `mma_gemv_test` checks both widths against the original BF16 weights
