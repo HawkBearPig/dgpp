@@ -262,7 +262,9 @@ struct Model::Impl {
     DGPP_CUDA_OK(cudaMemset(scratch.get(), 0, w.bytes));
     gemm.set_decode_rows(std::max({kDecodeRows, slots, decode}));
     gemm.set_decode_mma(true, 1, projection_rows);
-    gemm.set_pinned_rows(rows);
+    // The cuBLASLt heuristic can change reduction order with M. Keep
+    // the original prefill plan even when scratch allows larger chunks.
+    gemm.set_pinned_rows(2048);
     gemm.set_bf12_mma_multi(Bf12Companions::enabled());
     DGPP_CUDA_OK(cudaEventCreateWithFlags(&mixer_ready, cudaEventDisableTiming));
     DGPP_CUDA_OK(cudaEventCreateWithFlags(&experts_ready, cudaEventDisableTiming));
