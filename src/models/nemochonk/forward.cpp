@@ -12,6 +12,7 @@
 #include "kernels/dsa.hpp"
 #include "kernels/glm_norm.hpp"
 #include "kernels/kernels.hpp"
+#include "kernels/l2_prefetch.hpp"
 #include "kernels/moe_a8w4.hpp"
 #include "kernels/moe_mxfp4.hpp"
 #include "kernels/moe_route_tables.hpp"
@@ -190,6 +191,24 @@ struct Model::Impl {
   CublasLtGemm gemm;
   Bf12Companions packed;
   DraftHead draft_head;
+  WeightPrefetcher reads;
+
+  // Stage the beginning of a known projection while the graph waits
+  // for a collective or computes the mixer. A companion can have its
+  // own allocation. A quarter projection can be a slice of the original.
+  void prefetch(cudaStream_t s, const B* weight, int rows, int cols, int width, bool boundary) {
+    if (!reads.enabled()) return;
+    const void* ptr;
+    size_t bytes;
+    const size_t size = size_t(cols) * width * sizeof(B);
+    gemm.resident_view(weight, size, rows, &ptr, &bytes);
+    // Short collectives have time for only a few MiB at the light rate.
+    const size_t limit = size_t(3 + rows / 4) << 20;
+    const size_t configured = l2_prefetch_settings().boundary_window_bytes;
+    const size_t budget = boundary ? std::min(limit, configured ? configured : reads.default_window_bytes()) : 0;
+    reads.open_window(s, budget, boundary ? reads.boundary_rate() : reads.layer_rate());
+    reads.add_view(weight, ptr, std::min(size, bytes));
+  }
   HeadMatrix head() const {
     const B* weight = weights[layers]["output.weight"];
     return {.bf16 = weight, .bf12 = gemm.bf12_lookup(weight), .n = vocab / ranks, .k = hidden};
@@ -486,12 +505,13 @@ void experts_partial(const Weights& r, const Work& w, const Batch& batch, const 
 // all its inputs. The two input products share one gather.
 struct Columns {
   BoundaryReducer* bus;
+  bool graph;
   int rank, rows;
   Columns(BoundaryReducer* reducer, int rank, int rows, bool graph)
       // Keep the full-width gather below the two-stage threshold. The
       // largest verification also needs its graph budget for wide folds.
       : bus(graph && rows * hidden < 32 * 5120 && reducer->can_gather_quarters() ? reducer : nullptr),
-        rank(rank), rows(rows) {}
+        graph(graph), rank(rank), rows(rows) {}
   template <class Matmul>
   void project(const Weights& r, const Work& w, const B* x, const Matmul& op) const {
     constexpr int g = experts / ranks, l = latent / ranks;
@@ -508,8 +528,9 @@ struct Columns {
 };
 
 template <class Matmul, class Stage, class Fold>
-B* ffn(const Weights& r, const auto& model, const Batch& batch, const B* routed_input, const Matmul& matmul,
-       const Stage& stage, const Fold& fold, cudaStream_t s, Columns columns, const B* prepared = nullptr) {
+B* ffn(const Weights& r, auto& model, const Batch& batch, const B* routed_input, const Matmul& matmul,
+       const Stage& stage, const Fold& fold, cudaStream_t s, Columns columns, const B* prepared = nullptr,
+       const B* next_query = nullptr) {
   // Both projections are independent TP partials. Carry them in one
   // message and normalize the latent only after the global sum. This
   // removes a synchronization at every MoE, including draft layers.
@@ -543,17 +564,20 @@ B* ffn(const Weights& r, const auto& model, const Batch& batch, const B* routed_
   activate(mid, batch.rows * width, stream);
   matmul(mid, r[prefix + "w2.weight"], update, hidden, width, stream);
   if (split) model.join(s);
+  if (!routed_input) {
+    fold(update, message);
+    return update;
+  }
+  const int cols = columns.bus ? hidden / ranks : hidden;
+  const int offset = columns.bus ? columns.rank * cols : 0;
+  const auto* up = r["routed_expert_up_proj.weight"] + offset * latent;
+  if (columns.graph) model.prefetch(s, up, batch.rows, cols, latent, true);
   fold(update, message);
-  if (routed_input) {
-    normalize(partial, r["routed_expert_norm.weight"], nullptr, w.down, batch.rows, latent, s);
-    const auto* up = r["routed_expert_up_proj.weight"];
-    if (columns.bus) {
-      constexpr int width = hidden / ranks;
-      matmul(w.down, up + columns.rank * width * latent, w.a + columns.rank * batch.rows * width, width, latent);
-      columns.gather(w, false, s);
-    } else {
-      matmul(w.down, up, w.extra, hidden, latent);
-    }
+  normalize(partial, r["routed_expert_norm.weight"], nullptr, w.down, batch.rows, latent, s);
+  matmul(w.down, up, columns.bus ? w.a + offset * batch.rows : w.extra, cols, latent);
+  if (columns.bus) {
+    if (next_query) model.prefetch(s, next_query, batch.rows, heads * 128, hidden, true);
+    columns.gather(w, false, s);
   }
   return update;
 }
@@ -637,6 +661,7 @@ Model::Outputs Model::run_rows(const RowRun& run) {
               r["attention.k_conv1d.weight"], r["attention.v_conv1d.weight"], r["attention.decay.A_log"],
               r["attention.decay.dt_bias"], r["attention.o_norm.weight"], w.qk,
               &w.state->layer[rec], &w.saved->layer[rec], w.extra, reinterpret_cast<float4*>(w.c)};
+        if (run.capture) impl_->prefetch(s, r["attention.wo.weight"], n, hidden, heads * 64, false);
         gdp(batch, g, w.attn, s);
         ++rec;
       } else {
@@ -671,7 +696,9 @@ Model::Outputs Model::run_rows(const RowRun& run) {
         fold(update, hidden);
       }
     } else {
-      update = ffn(r, *impl_, batch, kind == 'E' ? w.shortcut : nullptr, matmul, stage, fold, s, columns, prepared);
+      const B* next = kind == 'E' && columns.bus ? impl_->weights[i + 1]["attention.wq.weight"] : nullptr;
+      update = ffn(r, *impl_, batch, kind == 'E' ? w.shortcut : nullptr, matmul, stage, fold, s, columns,
+                   prepared, next);
       prepared = nullptr;
       if (kind == 'E') extra = w.extra;
     }
@@ -688,7 +715,8 @@ Model::Outputs Model::run_rows(const RowRun& run) {
     gemm.matmul(h_ + from * hidden, globals["output.weight"], logits_ + size_t(to) * lm_vocab_count_,
                 count, lm_vocab_count_, hidden, DType::BF16, GemmOut::F32, hidden, w.gemm, gemm_bytes, s);
   });
-  if (!run.capture) boundary_->settle();
+  if (run.capture) impl_->reads.join(s);
+  else boundary_->settle();
   return finish_run(run, std::move(out), packed);
 }
 
@@ -772,6 +800,7 @@ void Model::mtp_run_rows(int req, const int64_t* tokens, int64_t first_pos, int 
       !impl_->draft_head.logits(impl_->head(), source, hidden, head_rows, logits, lm_vocab_count_, s))
     impl_->gemm.matmul(source, globals["output.weight"], logits, head_rows, lm_vocab_count_, hidden,
                        DType::BF16, GemmOut::F32, hidden, w.gemm, gemm_bytes, s);
+  if (capture) impl_->reads.join(s);
   if (compact) scatter_draft_outputs(d_step_pos_, normalized, logits, w.residual, logits_, groups, stride, s);
   if (decode && (!capture || decode_tail_mirrors_) && head_rows <= max_decode_rows_)
     DGPP_CUDA_OK(cudaMemcpyAsync(h_tail_logits_, logits_, size_t(head_rows) * lm_vocab_count_ * sizeof(float),
