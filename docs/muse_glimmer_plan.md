@@ -105,6 +105,17 @@ residual normalization. Loading the residual and post-normalization
 weights before the first reduction brought this to 4.1 µs. The summation
 order and the intermediate BF16 roundings stay the same.
 
+The final matched profiles at 32 screen blocks and seven proposals
+gave these median pass times. The controls used the same prompts as
+the initial profiles. Normalization time at eight rows fell from
+2.39 to 0.39 ms per four-rank pass.
+
+| Ranks | Eight rows | 64 rows |
+|---:|---:|---:|
+| 1 | 88.97 ms | 114.51 ms |
+| 2 | 52.74 ms | 78.31 ms |
+| 4 | 31.08 ms | 59.90 ms |
+
 ## Template choices
 
 These short checks used the five timed classes at 128 tokens each.

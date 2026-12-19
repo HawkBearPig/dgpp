@@ -28,7 +28,7 @@ import threading
 import time
 import statistics
 from datetime import datetime
-from bench_stream import check_class_output, read_completion, phase_metrics
+from bench_stream import GLIMMER_MODEL, check_class_output, read_completion, phase_metrics
 
 PROMPTS = [
     "Write a detailed technical essay of at least 800 words on how a paged key-value cache works in a "
@@ -191,10 +191,15 @@ def served_model(host, port):
     return ids[0]
 
 
-def completion_prompt(prompt_class, task):
+def completion_prompt(prompt_class, task, model=None):
     """Keep the task in prefill. The model must generate the entire answer."""
     if prompt_class == "code":
         return f'"""{task}"""\n\nfrom __future__ import annotations\n\n'
+    if model == GLIMMER_MODEL and prompt_class in ("prose", "math", "chat"):
+        # Complete a visible answer in the checkpoint's own turn format.
+        # A generic Markdown heading can lead Glimmer to repeat the task.
+        return (f"<|begin_of_text|><|start|>user<|message|>{task}\n\n"
+                "Write at least 500 words.<|eot|><|start|>assistant to=user<|message|>")
     # Leave even the opening bracket to the model for the JSON workload.
     # Ask for a long response so short answers don't run into a new task.
     header = "### Response\n```json\n" if prompt_class == "json" else "### Response (at least 500 words)\n"
@@ -244,7 +249,7 @@ def _stream_one(host, port, model, prompt, max_tokens, think, out, temperature, 
                 # In a timed class the whole budget must go to visible output.
                 # Keep unclassified chat probes on the original endpoint.
                 endpoint = "/v1/completions"
-                prompt = completion_prompt(prompt_class, prompt)
+                prompt = completion_prompt(prompt_class, prompt, model)
                 del body["messages"]
                 body["prompt"] = prompt
             else:

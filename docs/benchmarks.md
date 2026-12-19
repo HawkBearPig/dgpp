@@ -525,6 +525,12 @@ Prose, math and chat request at least 500 words to keep generation on
 one task until the 256-token cap. Only prefill processes the headers.
 Each request records its endpoint and the hash of the actual prompt.
 
+Muse Glimmer uses its own user and `assistant to=user` headers for
+prose, math and chat. With generic Markdown headings the model sometimes
+repeated the task in a new turn. The user message carries the same task
+and length instruction. No answer text is prefilled. Python and JSON
+retain the shared completion prompts.
+
 The client and row reader reject missing visible output, hidden reasoning
 and extra turn headers in completions. Python must contain a function or
 class definition. JSON must start an array with at least one complete
