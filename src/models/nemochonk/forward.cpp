@@ -196,6 +196,14 @@ struct Model::Impl {
   }
   cudaEvent_t mixer_ready = nullptr, experts_ready = nullptr;
   cudaStream_t experts_stream = nullptr;
+  void fork(cudaStream_t s) const {
+    DGPP_CUDA_OK(cudaEventRecord(mixer_ready, s));
+    DGPP_CUDA_OK(cudaStreamWaitEvent(experts_stream, mixer_ready));
+  }
+  void join(cudaStream_t s) const {
+    DGPP_CUDA_OK(cudaEventRecord(experts_ready, experts_stream));
+    DGPP_CUDA_OK(cudaStreamWaitEvent(s, experts_ready));
+  }
   ~Impl() {
     cudaStreamDestroy(experts_stream);
     cudaEventDestroy(experts_ready);
@@ -498,29 +506,41 @@ struct Columns {
 };
 
 template <class Matmul, class Stage, class Fold>
-B* ffn(const Weights& r, const Work& w, const Batch& batch, const B* routed_input, const Matmul& matmul,
+B* ffn(const Weights& r, const auto& model, const Batch& batch, const B* routed_input, const Matmul& matmul,
        const Stage& stage, const Fold& fold, cudaStream_t s, Columns columns, const B* prepared = nullptr) {
   // Both projections are independent TP partials. Carry them in one
   // message and normalize the latent only after the global sum. This
   // removes a synchronization at every MoE, including draft layers.
+  const auto& w = model.w;
   const int message = hidden + (routed_input ? latent : 0);
   B* update = stage(message);
   B* partial = update + batch.rows * hidden;
-  if (prepared) {
-    if (prepared != partial)
-      copy_rows_bf16(partial, prepared, batch.rows, latent, s);
-  } else if (routed_input && columns.bus) {
-    columns.project(r, w, routed_input, matmul);
+  const bool split = routed_input && columns.bus;
+  if (split) {
+    // In the trunk the mixer already projected the shortcut during its
+    // fold. The draft consumes its post-attention state directly.
+    if (!prepared) columns.project(r, w, routed_input, matmul);
+    model.fork(s);
     columns.gather(w, true, s);
     routed(r, w, batch, partial, s);
+  } else if (prepared) {
+    if (prepared != partial)
+      copy_rows_bf16(partial, prepared, batch.rows, latent, s);
   } else if (routed_input) {
     experts_partial(r, w, batch, routed_input, partial, matmul, s);
   }
+  // Run the shared expert beside the gather and routed branch. The
+  // gather owns w.a, so borrow the completed mixer's key buffer. Only
+  // this branch uses the GEMM workspace. Its output ends at partial.
+  static_assert(heads * 384 >= inner);
+  const auto stream = split ? model.experts_stream : s;
+  B* mid = split ? w.k : w.a;
   const std::string prefix = routed_input ? "shared_experts." : "ffn.ffn.";
   const int width = routed_input ? inner : 22528 / ranks;
-  matmul(w.x, r[prefix + "w1.weight"], w.a, width);
-  activate(w.a, batch.rows * width, s);
-  matmul(w.a, r[prefix + "w2.weight"], update, hidden, width);
+  matmul(w.x, r[prefix + "w1.weight"], mid, width, hidden, stream);
+  activate(mid, batch.rows * width, stream);
+  matmul(mid, r[prefix + "w2.weight"], update, hidden, width, stream);
+  if (split) model.join(s);
   fold(update, message);
   if (routed_input) {
     normalize(partial, r["routed_expert_norm.weight"], nullptr, w.down, batch.rows, latent, s);
@@ -558,8 +578,9 @@ Model::Outputs Model::run_rows(const RowRun& run) {
                     DType::BF16, type, width, w.gemm, gemm_bytes, stream);
       });
   };
-  const auto matmul = [&](const B* x, const B* weight, auto* out, int cols, int width = hidden) {
-    matmul_on(s, x, weight, out, cols, width);
+  const auto matmul = [&](const B* x, const B* weight, auto* out, int cols, int width = hidden,
+                          cudaStream_t stream = nullptr) {
+    matmul_on(stream ? stream : s, x, weight, out, cols, width);
   };
   const auto stage = [&](int width) {
     auto* buffer = boundary_->stage(n, width);
@@ -626,8 +647,7 @@ Model::Outputs Model::run_rows(const RowRun& run) {
       // together. They touch disjoint slices of the next FFN's message.
       if (run.capture && pattern[i + 1] == 'E') {
         const auto other = impl_->experts_stream;
-        DGPP_CUDA_OK(cudaEventRecord(impl_->mixer_ready, s));
-        DGPP_CUDA_OK(cudaStreamWaitEvent(other, impl_->mixer_ready));
+        impl_->fork(s);
         fold(update, hidden);
         prepared = stage(hidden + latent) + n * hidden;
         const auto project = [&](const B* x, const B* weight, auto* dst, int cols) {
@@ -636,12 +656,7 @@ Model::Outputs Model::run_rows(const RowRun& run) {
         const auto& next = impl_->weights[i + 1];
         if (columns.bus) columns.project(next, w, w.shortcut, project);
         else experts_partial(next, w, batch, w.shortcut, prepared, project, other);
-        DGPP_CUDA_OK(cudaEventRecord(impl_->experts_ready, other));
-        DGPP_CUDA_OK(cudaStreamWaitEvent(s, impl_->experts_ready));
-        if (columns.bus) {
-          columns.gather(w, true, s);
-          routed(next, w, batch, prepared, s);
-        }
+        impl_->join(s);
       } else if (n >= 128 && pattern[i + 1] == 'E') {
         // In prefill the host starts a bulk transfer at the event while
         // the GPU continues with the experts on its original stream.
@@ -654,7 +669,7 @@ Model::Outputs Model::run_rows(const RowRun& run) {
         fold(update, hidden);
       }
     } else {
-      update = ffn(r, w, batch, kind == 'E' ? w.shortcut : nullptr, matmul, stage, fold, s, columns, prepared);
+      update = ffn(r, *impl_, batch, kind == 'E' ? w.shortcut : nullptr, matmul, stage, fold, s, columns, prepared);
       prepared = nullptr;
       if (kind == 'E') extra = w.extra;
     }
@@ -687,9 +702,11 @@ void Model::mtp_run_rows(int req, const int64_t* tokens, int64_t first_pos, int 
   const auto s = stream_;
   if (!decode) stage_prefill_meta(req, first_pos, n);
   Batch b{decode ? d_req_ids_ : d_prefill_req_, decode ? d_step_pos_ : d_prefill_pos_, nullptr, 0, n, 0};
-  const auto matmul = [&](const B* x, const B* weight, auto* out, int cols, int width = hidden) {
+  const auto matmul = [&](const B* x, const B* weight, auto* out, int cols, int width = hidden,
+                          cudaStream_t stream = nullptr) {
     constexpr auto type = std::is_same_v<decltype(out), float*> ? GemmOut::F32 : GemmOut::BF16;
-    impl_->gemm.matmul(x, weight, out, n, cols, width, DType::BF16, type, width, w.gemm, gemm_bytes, s);
+    impl_->gemm.matmul(x, weight, out, n, cols, width, DType::BF16, type, width, w.gemm, gemm_bytes,
+                       stream ? stream : s);
   };
   const auto stage = [&](int width) {
     auto* buffer = boundary_->stage(n, width);
@@ -745,7 +762,7 @@ void Model::mtp_run_rows(int req, const int64_t* tokens, int64_t first_pos, int 
   matmul(w.attn, r["attention.wo.weight"], attention, hidden, sparse_heads * 256);
   fold(attention, hidden);
   add_rmsnorm_bf16_one(residual, attention, r["ffn_norm.weight"], w.x, n, hidden, 1e-5f, s);
-  B* shared = ffn(r, w, b, w.x, matmul, stage, fold, s, Columns(boundary_, rank_, n, capture));
+  B* shared = ffn(r, *impl_, b, w.x, matmul, stage, fold, s, Columns(boundary_, rank_, n, capture));
   glm_residual_add_bf16(w.extra, shared, int64_t(n) * hidden, s);
   add_rmsnorm_bf16_one(residual, w.extra, r["mtp_norm.weight"], normalized, n, hidden, 1e-5f, s);
   const B* source = normalized + (n - head_rows) * hidden;
