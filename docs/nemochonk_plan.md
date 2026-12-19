@@ -201,6 +201,43 @@ happen to coincide. Greedy requests may also use weaker matches on
 agreement. The sampled path avoids partial replacement because later
 neural draws depend on their original prefix.
 
+### Longer copy requests
+
+For workloads dominated by verbatim reproduction and sparse edits, the
+existing `engine.lookup_tail` can extend verification to seven proposals.
+Use these overrides in the four-rank template's `engine` section for a
+dedicated run.
+
+```json
+{
+  "max_concurrency": 4,
+  "mtp_depth": 3,
+  "mtp_schedule": false,
+  "mtp_schedule_drawn": false,
+  "mtp_schedule_adapt": false,
+  "mtp_schedule_per_request": false,
+  "lookup_draft": true,
+  "lookup_tail": 4
+}
+```
+
+Four full blocks occupy all 32 target rows. This fixed path generates
+the longer neural chain on replay even when history replaces its
+proposals. To isolate the effect of history, repeat with `lookup_draft`
+false and the same tail. Edits that repeatedly change the next token
+can break many matches. Fresh code and reasoning still pay for the
+extra rows. Keep the deployed eight-slot schedule for general traffic.
+
+A full 32-row graph uses two-stage reductions for wide boundaries.
+Allow up to 220 target collective nodes, a target pick, six nodes per
+draft and one extra node for the first wide draft fusion. The default
+depth of three fits the regular allocation of 256. The seven-proposal
+case needs room for 264. Size the write transport's node storage and
+memory plan together before capture.
+
+The [tree verification design note](nemochonk_tree_verification.md)
+covers the cost and correctness checks for branching beyond one chain.
+
 ## Draft vocabulary search
 
 With `engine.draft_head` set to `screen`, each rank builds an auxiliary
@@ -232,6 +269,37 @@ second kernel selects from the score keys and radix histograms, with
 the original token position breaking ties. Refinement uses one block
 per query, with 1,024 threads through eight rows, 512 through 32 and
 256 for larger groups. Prefill scores up to 96 queries per launch.
+
+The eight-head selector stores the inverted sortable FP32 score in
+32 bits. The pool position is already the column index. Each refinement
+pass restores that position as the low bits of the comparison key in
+registers. At 96 rows and 1,048,576 positions this saves 384 MiB per
+rank. The 32- and 64-head paths retain their full comparison keys.
+
+### Distributed index selection
+
+K/V, index keys, index queries and index weights are replicated.
+Only the sparse attention query heads are partitioned. During target
+prefill, assign each eligible query to the rank that owns its stripe
+in the bulk all-gather. Compute ownership once per walk and reuse it
+at all twelve sparse layers. The owner scores the full visible prefix
+and selects 2,048 logical positions in the same order as the local
+selector. Each rank maps those positions through its own page table
+before computing attention.
+
+Use this exchange for prefill spans of at least 512 rows starting at
+position 8,192 or later when the transport supports the deal. By then
+every list is full. The ranks reconstruct counts locally. When the
+last position is at most 65,535, borrow the attention output buffer
+for unsigned 16-bit IDs. A span crossing that limit exchanges the
+original 32-bit IDs in place. Both transfers copy bits without a
+floating-point reduction. Settle outstanding folds and finish the
+local selector and packing kernels before the transfer. Decode,
+graph capture, short spans and transports without a bulk gather
+keep local selection. Mixed walks apply the choice separately to
+each prefill span and keep the decoder prefix local.
+
+### Attention and state
 
 Decode uses split attention. A prefill span of at least 128 rows uses
 a warp per query to share K/V reads among its eight local heads. Select
@@ -299,8 +367,11 @@ Run the `nemochonk_test` and `nemochonk_kernel_test` CTest cases for
 prompt IDs, routing, the first GDP update, chunked versus stepped state,
 FP8 cache scaling, patch ordering, projection gathers and bytewise
 comparisons of the expert tile maps, activation codes, scales and two
-expert matrix layouts. The draft tests check cache writes and index
-queries with partial and empty prefixes. `head_screen_test` checks
+expert matrix layouts. The selector tests compare full score keys and selected
+IDs against a zero-padded 32-head reference, including ties and negative
+padding. They also check mixed-span ownership, the unsigned 16-bit
+boundary and full-width IDs. The draft tests check cache writes and
+index queries with partial and empty prefixes. `head_screen_test` checks
 the BF16 screen against an independent host rotation and dot products,
 including partial vocabulary blocks and batches. The scheduler cases
 in `unit_tests` cover the graph budget and row selection. The CUDA
