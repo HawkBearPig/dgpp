@@ -265,24 +265,48 @@ void test_draft_selection() {
   constexpr int accepted[requests] = {4, 1, 0, 3, 2};
   constexpr int cols = sparse_heads * 256, rows = requests * stride;
   Buffer<int64_t> pos(rows), chosen(requests);
+  Buffer<int32_t> ids(rows), chosen_ids(requests);
   Buffer<B> states(rows * hidden), attn(rows * cols), compact(requests * hidden), context(requests * cols);
   Buffer<B> hidden_out(rows * hidden);
   Buffer<float> logits(requests * width), out(rows * width);
   for (int q = 0; q < requests; ++q) {
     for (int r = 0; r < stride; ++r) {
       const int row = q * stride + r;
+      ids[row] = requests - 1 - q;
       pos[row] = r < accepted[q] ? 42 + row : -1;
       for (int d = 0; d < hidden; ++d) states[row * hidden + d] = B(row * hidden + d);
       for (int d = 0; d < cols; ++d) attn[row * cols + d] = B(row * cols + d);
     }
     for (int d = 0; d < width; ++d) logits[q * width + d] = float(q * width + d + 1);
   }
-  gather_draft_inputs(pos, states, attn, chosen, compact, context, requests, stride, nullptr);
+  const Batch b{ids, pos, nullptr, 0, rows, 0};
+  gather_draft_inputs(b, states, attn, chosen_ids, chosen, compact, context, requests, nullptr);
   scatter_draft_outputs(pos, compact, logits, hidden_out, out, requests, stride, nullptr);
+  // Compare the compact index queries with the full append. Every
+  // accepted key must still be written even when its query is skipped.
+  Buffer<int32_t> table(requests);
+  for (int q = 0; q < requests; ++q) table[q] = q;
+  Buffer<B> k(rows * 256), idx(rows * 128), query(rows * 1024), weights(rows * 8);
+  for (int i = 0; i < rows * 256; ++i) k[i] = bf(float(i + 1));
+  for (int i = 0; i < rows * 1024; ++i) query[i] = bf(float(i % 173 - 86));
+  for (int i = 0; i < rows * 8; ++i) weights[i] = bf(float(i + 1));
+  constexpr int slots = requests * block;
+  Buffer<uint8_t> kc(slots * 256), vc(slots * 256), index(slots * 128);
+  Buffer<float> ks(slots * 2), vs(slots * 2), scales(slots);
+  Buffer<uint8_t> full(rows * 4096), packed(requests * 4096);
+  Buffer<float> fw(rows * 32), pw(requests * 32);
+  SparseCache cache{kc, vc, index, ks, vs, scales, table, 1};
+  append(b, cache, {k, k, idx, query, weights, packed, pw, stride}, true, nullptr);
+  sync();
+  for (int row = 0; row < rows; ++row)
+    check((ks[2 * (ids[row] * block + 42 + row)] > 0) == (pos[row] >= 0), "draft cache prefix");
+  append(b, cache, {k, k, idx, query, weights, full, fw}, true, nullptr);
   sync();
   for (int q = 0; q < requests; ++q) {
     const int last = q * stride + std::max(0, accepted[q] - 1);
-    check(chosen[q] == pos[last], "wrong draft position");
+    check(chosen[q] == pos[last] && chosen_ids[q] == ids[last], "wrong draft position");
+    check(!std::memcmp(packed.ptr + q * 4096, full.ptr + last * 4096, 4096), "draft index query");
+    check(!std::memcmp(pw.ptr + q * 32, fw.ptr + last * 32, 32 * sizeof(float)), "draft index weights");
     check(!std::memcmp(context.ptr + q * cols, attn.ptr + last * cols, cols * sizeof(B)), "draft attention");
     check(!std::memcmp(hidden_out.ptr + last * hidden, states.ptr + last * hidden, hidden * sizeof(B)), "draft hidden");
     for (int d = 0; d < width; ++d)

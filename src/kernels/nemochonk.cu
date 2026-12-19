@@ -332,6 +332,10 @@ __global__ void cache_kernel(Batch b, SparseCache c, Index x, bool select) {
   const int phys = c.table[b.ids[t] * c.blocks + pos / block] * block + pos % block;
   const bool query = part >= 5;
   if (query && !select) return;
+  // Append every valid K/V and index key, but only form the last valid
+  // query in each padded draft group. Other walks have stride one.
+  if (query && x.query_stride > 1 && (t + 1) % x.query_stride && b.pos[t + 1] >= 0) return;
+  const int row = query && x.query_stride > 1 ? t / x.query_stride : t;
   const int head = part - 5;
   const int scale_index = phys * 2 + part % 2;
   const B* src = part < 2 ? x.k + 256 * t + part * 128 :
@@ -339,7 +343,7 @@ __global__ void cache_kernel(Batch b, SparseCache c, Index x, bool select) {
                  part == 4 ? x.idx_k + t * 128 : x.idx_q + (t * 8 + head) * 128;
   uint8_t* dst = part < 2 ? c.k + size_t(scale_index) * 128 :
                  part < 4 ? c.v + size_t(scale_index) * 128 :
-                 part == 4 ? c.index + size_t(phys) * 128 : x.q8 + (t * 32 + head) * 128;
+                 part == 4 ? c.index + size_t(phys) * 128 : x.q8 + (row * 32 + head) * 128;
   const float value = f(src[d]);
   const float maximum = fmaxf(part >= 4 ? 1.e-10f : 0.f, reduce_block<true>(fabsf(value)));
   const float scale = __uint_as_float((__float_as_uint(maximum / 448.f) + 0x7fffffu) & 0x7f800000u);
@@ -348,7 +352,7 @@ __global__ void cache_kernel(Batch b, SparseCache c, Index x, bool select) {
     if (part < 2) c.ks[scale_index] = scale;
     else if (part < 4) c.vs[scale_index] = scale;
     else if (part == 4) c.scales[phys] = scale;
-    else x.folded[t * 32 + head] = f(x.weights[t * 8 + head]) * scale * (1.f / 32.f);
+    else x.folded[row * 32 + head] = f(x.weights[t * 8 + head]) * scale * (1.f / 32.f);
   }
 }
 __global__ void causal_kernel(const int64_t* pos, int32_t* selected, int32_t* counts) {
@@ -412,14 +416,17 @@ __device__ __forceinline__ int draft_row(const int64_t* pos, int base, int strid
   while (last > base && pos[last] < 0) --last;
   return last;
 }
-__global__ void gather_draft_inputs_kernel(const int64_t* pos, const uint4* residual, const uint4* attn,
-                                            int64_t* last, uint4* x, uint4* y, int stride) {
+__global__ void gather_draft_inputs_kernel(Batch b, const uint4* residual, const uint4* query,
+                                           int32_t* ids, int64_t* last, uint4* x, uint4* y, int stride) {
   dgpp_pdl_wait();
   constexpr int width = hidden / 8, cols = sparse_heads * 256 / 8;
-  const int q = blockIdx.x, row = draft_row(pos, q * stride, stride);
-  if (!threadIdx.x) last[q] = pos[row];
+  const int q = blockIdx.x, row = draft_row(b.pos, q * stride, stride);
+  if (!threadIdx.x) {
+    last[q] = b.pos[row];
+    ids[q] = b.ids[row];
+  }
   for (int i = threadIdx.x; i < width; i += blockDim.x) x[q * width + i] = residual[row * width + i];
-  for (int i = threadIdx.x; i < cols; i += blockDim.x) y[q * cols + i] = attn[row * cols + i];
+  for (int i = threadIdx.x; i < cols; i += blockDim.x) y[q * cols + i] = query[row * cols + i];
 }
 __global__ void scatter_draft_outputs_kernel(const int64_t* pos, const uint4* x, const float4* logits,
                                               uint4* states, float4* out, int stride) {
@@ -432,11 +439,11 @@ __global__ void scatter_draft_outputs_kernel(const int64_t* pos, const uint4* x,
 }
 }  // namespace
 
-void gather_draft_inputs(const int64_t* pos, const B* residual, const B* attn, int64_t* last,
-                         B* x, B* y, int requests, int stride, cudaStream_t s) {
+void gather_draft_inputs(const Batch& b, const B* residual, const B* query, int32_t* ids, int64_t* last,
+                         B* x, B* y, int requests, cudaStream_t s) {
   gather_draft_inputs_kernel<<<requests, 256, 0, s>>>(
-      pos, reinterpret_cast<const uint4*>(residual), reinterpret_cast<const uint4*>(attn), last,
-      reinterpret_cast<uint4*>(x), reinterpret_cast<uint4*>(y), stride);
+      b, reinterpret_cast<const uint4*>(residual), reinterpret_cast<const uint4*>(query), ids, last,
+      reinterpret_cast<uint4*>(x), reinterpret_cast<uint4*>(y), b.rows / requests);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 

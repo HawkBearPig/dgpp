@@ -394,8 +394,8 @@ void routed(const Weights& layer, const Work& w, const Batch& b, B* out, cudaStr
 }
 
 template <class Matmul>
-void sparse(const Weights& r, const Work& w, const Batch& b, const SparseCache& p, IGemm& gemm, const Matmul& matmul,
-            bool select, bool fill_only, const RowRun& run, cudaStream_t s) {
+void sparse(const Weights& r, const Work& w, Batch b, const SparseCache& p, IGemm& gemm, const Matmul& matmul,
+            bool select, bool fill_only, RowRun run, cudaStream_t s, int draft_groups = 0) {
   const int n = b.rows;
   // The three narrow K/V and index projections share the query launch.
   // Keep the per-span dispatch for mixed prefill and skip Q on cache fills.
@@ -419,8 +419,19 @@ void sparse(const Weights& r, const Work& w, const Batch& b, const SparseCache& 
     matmul(w.a, r["attention.indexer.wq_b.weight"], w.idx_q, 1024);
     matmul(w.x, r["attention.indexer.weights_proj.weight"], w.idx_w, 8);
   }
-  append(b, p, {w.k, w.v, w.idx_k, w.idx_q, w.idx_w, w.q8, w.folded}, select && !fill_only, s);
+  const int stride = draft_groups ? n / draft_groups : 1;
+  append(b, p, {w.k, w.v, w.idx_k, w.idx_q, w.idx_w, w.q8, w.folded, stride}, select && !fill_only, s);
   if (fill_only) return;
+  const B* queries = w.q;
+  if (draft_groups) {
+    // All accepted keys are visible. Only the last query in each prefix
+    // needs a selector walk and attention. Reuse the projection input and
+    // route IDs until the FFN overwrites them.
+    gather_draft_inputs(b, w.shortcut, w.q, w.ids, w.draft_pos, w.residual, w.x, draft_groups, s);
+    b = {w.ids, w.draft_pos, nullptr, 0, draft_groups, 0};
+    run.T = draft_groups;
+    queries = w.x;
+  }
   if (select) {
     for (int t = 0; t < b.rows; t += 96) {
       dsa_select_decode(w.q8 + t * 32 * 128, w.folded + t * 32, b.ids + t, b.pos + t,
@@ -433,7 +444,7 @@ void sparse(const Weights& r, const Work& w, const Batch& b, const SparseCache& 
   }
   attention_groups(run, [&](int first, int rows, bool warp) {
     constexpr int width = sparse_heads * 256;
-    const auto* q = w.q + first * width;
+    const auto* q = queries + first * width;
     const auto* k = reinterpret_cast<const B*>(p.k);
     const auto* v = reinterpret_cast<const B*>(p.v);
     const auto* selected = w.selected + first * topk;
@@ -711,24 +722,18 @@ void Model::mtp_run_rows(int req, const int64_t* tokens, int64_t first_pos, int 
   normalize(w.shortcut, r["attention_norm.weight"], nullptr, w.x, n, hidden, s);
   // A prefill has the target's hidden at every position. Only the draft
   // layer's K/V and index survive, so stop immediately after the append.
-  sparse(r, w, b, pool_.view(sparse_layers), impl_->gemm, matmul, decode || first_pos + n > nemo::topk,
-         !head_rows, RowRun{.T = n, .decode = decode}, s);
-  if (!head_rows) return;
-  // All accepted rows have updated the cache. Only the last one per
-  // request now needs the output projection, experts and vocabulary.
-  // The chain and the picker still index the original accepted row.
   const int groups = std::max(1, batch_requests);
   const bool compact = capture && decode && !decode_tail_mirrors_ && head_rows == n && groups < n && n % groups == 0;
+  sparse(r, w, b, pool_.view(sparse_layers), impl_->gemm, matmul, decode || first_pos + n > nemo::topk,
+         !head_rows, RowRun{.T = n, .decode = decode}, s, compact ? groups : 0);
+  if (!head_rows) return;
   const int stride = compact ? n / groups : 1;
   B* residual = w.shortcut;
   B* normalized = w.residual;
-  const B* context = w.attn;
   float* logits = logits_;
   if (compact) {
-    gather_draft_inputs(b.pos, residual, context, w.draft_pos, w.residual, w.q, groups, stride, s);
     residual = w.residual;
     normalized = w.shortcut;
-    context = w.q;
     // Split attention has finished. Its FP32 scratch for at least two
     // rows per request fits one compact vocabulary slice per request.
     static_assert(2 * splits * sparse_heads * 256 >= vocab / ranks);
@@ -737,7 +742,7 @@ void Model::mtp_run_rows(int req, const int64_t* tokens, int64_t first_pos, int 
     b = {nullptr, w.draft_pos, nullptr, 0, groups, 0};
   }
   B* attention = stage(hidden);
-  matmul(context, r["attention.wo.weight"], attention, hidden, sparse_heads * 256);
+  matmul(w.attn, r["attention.wo.weight"], attention, hidden, sparse_heads * 256);
   fold(attention, hidden);
   add_rmsnorm_bf16_one(residual, attention, r["ffn_norm.weight"], w.x, n, hidden, 1e-5f, s);
   B* shared = ffn(r, w, b, w.x, matmul, stage, fold, s, Columns(boundary_, rank_, n, capture));

@@ -39,6 +39,7 @@ struct Index {
   const B *k, *v, *idx_k, *idx_q, *weights;
   uint8_t* q8;
   float* folded;
+  int query_stride = 1;  // one index query per accepted prefix
 };
 
 void wide_read(const B* residual, const B* read, const B* weight, B* out, int rows, cudaStream_t,
@@ -59,8 +60,8 @@ void cast_rows(const float* x, B* out, int count, cudaStream_t);
 void join_columns(const B* wire, int rows, B* output, float* logits, cudaStream_t);
 // One draft prediction per request. The positions are a valid prefix and
 // negative padding. The picker expects its logits in the last valid row.
-void gather_draft_inputs(const int64_t* pos, const B* residual, const B* attn, int64_t* last,
-                         B* x, B* y, int requests, int stride, cudaStream_t);
+void gather_draft_inputs(const Batch&, const B* residual, const B* query, int32_t* ids, int64_t* last,
+                         B* x, B* y, int requests, cudaStream_t);
 void scatter_draft_outputs(const int64_t* pos, const B* x, const float* logits, B* states, float* out,
                            int requests, int stride, cudaStream_t);
 }  // namespace dgpp::nemo
