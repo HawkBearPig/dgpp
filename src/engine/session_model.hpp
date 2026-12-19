@@ -442,9 +442,10 @@ class SessionModel : public PrefillReporting {
   // batched draft run's rows, landed in each slot's window; the family's
   // chain hooks bracket them per slot.
   void session_graph_capture_draft_chain_batch(const PickVerdict* verify_verdicts, const PickVerdict* draft_verdicts,
-                                               int index, bool first, bool last);
+                                               int index, bool first, bool last, int active = 0);
   void session_graph_capture_next_tokens_batch(const PickVerdict* draft_verdicts);
-  void session_graph_capture_next_tokens_batch(const std::vector<const PickVerdict*>& draft_verdicts);
+  void session_graph_capture_next_tokens_batch(const std::vector<const PickVerdict*>& draft_verdicts,
+                                                int last_requests = 0);
   int64_t session_draft_position(int req) const {
     check_req(req, "session_draft_position");
     return mtp_ ? mtp_pos_[static_cast<size_t>(req)] : 0;
@@ -2260,7 +2261,7 @@ void SessionModel<D>::session_graph_capture_draft_batch(const PickVerdict* verif
 template <class D>
 void SessionModel<D>::session_graph_capture_draft_chain_batch(const PickVerdict* verify_verdicts,
                                                               const PickVerdict* draft_verdicts, int index, bool first,
-                                                              bool last) {
+                                                              bool last, int active) {
   if (!D::kDraftChain)
     throw std::logic_error("session_graph_capture_draft_chain_batch (depth >= 2): not wired for this family");
   if (!mtp_) refuse_mtp("session_graph_capture_draft_chain_batch");
@@ -2271,7 +2272,9 @@ void SessionModel<D>::session_graph_capture_draft_chain_batch(const PickVerdict*
     throw std::invalid_argument("session_graph_capture_draft_chain_batch: null verdicts");
   if (index < 0 || index >= kSpecRows - 1)
     throw std::invalid_argument("session_graph_capture_draft_chain_batch: chain index");
-  const int k = graph_batch_requests_;
+  const int k = active == 0 ? graph_batch_requests_ : active;
+  if (k < 1 || k > graph_batch_requests_ || (k != graph_batch_requests_ && (!last || !graph_batch_map_source_)))
+    throw std::invalid_argument("draft chain: only the last mapped pass may narrow");
   if (first)
     for (int q = 0; q < (graph_batch_map_source_ ? max_requests_ : k); ++q)
       derived().snapshot_chain_state(q);
@@ -2302,8 +2305,9 @@ void SessionModel<D>::session_graph_capture_next_tokens_batch(const PickVerdict*
 }
 
 template <class D>
-void SessionModel<D>::session_graph_capture_next_tokens_batch(const std::vector<const PickVerdict*>& draft_verdicts) {
-  GraphBatchMapping<SessionModel<D>>::next_tokens_batch(*this, draft_verdicts);
+void SessionModel<D>::session_graph_capture_next_tokens_batch(const std::vector<const PickVerdict*>& draft_verdicts,
+                                                               int last_requests) {
+  GraphBatchMapping<SessionModel<D>>::next_tokens_batch(*this, draft_verdicts, last_requests);
 }
 
 template <class D>

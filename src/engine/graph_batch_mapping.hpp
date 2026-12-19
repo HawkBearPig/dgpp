@@ -36,14 +36,16 @@ struct GraphBatchMapping {
     spec_next_tokens(core.d_next_ + req, feed_drafts(verdicts, rows), core.step_tokens_, core.stream_);
   }
 
-  static void next_tokens_batch(Core& core, Verdicts verdicts) {
+  static void next_tokens_batch(Core& core, Verdicts verdicts, int last_requests = 0) {
     const int rows = core.graph_feed_rows_ > 0 ? core.graph_feed_rows_ : core.graph_rows_per_request_;
     if (!core.graph_device_tokens_ || !core.graph_has_draft_ || core.graph_batch_requests_ <= 0 || rows < 2)
       throw std::logic_error("session_graph_capture_next_tokens_batch: requires the fixed draft graph");
     auto* feeds = (core.graph_feed_rows_ > 0 || core.graph_batch_map_source_)
                       ? core.d_tokens_ + core.max_decode_rows()
                       : core.step_tokens_;
-    spec_next_tokens_batched(core.d_next_, feed_drafts(verdicts, rows), core.graph_batch_requests_, rows, feeds,
+    auto drafts = feed_drafts(verdicts, rows);
+    drafts.last_requests = last_requests;
+    spec_next_tokens_batched(core.d_next_, drafts, core.graph_batch_requests_, rows, feeds,
                              core.stream_, core.graph_batch_map_source_ ? core.d_batch_map_ : nullptr);
   }
 

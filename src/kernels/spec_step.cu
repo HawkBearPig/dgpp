@@ -253,7 +253,8 @@ __global__ void spec_next_tokens_batched_kernel(const int64_t* __restrict__ next
   for (int r = threadIdx.x; r < rows_per_request; r += blockDim.x) {
     int64_t token = 0;
     if (active && r == 0) token = next[req];
-    if (active && r >= 1 && r - 1 < drafts.count) {
+    if (active && r >= 1 && r <= drafts.count &&
+        (r < drafts.count || !drafts.last_requests || q < drafts.last_requests)) {
       const int32_t id = drafts.v[r - 1][q].next;
       token = id >= 0 ? id : 0;  // any valid id; a bad draft never stands
     }
@@ -719,7 +720,8 @@ void spec_next_tokens_batched(const int64_t* next, const SpecDrafts& drafts, int
                                   const int32_t* request_map) {
   if (next == nullptr || tokens == nullptr)
     throw std::invalid_argument("spec_next_tokens_batched: null argument");
-  if (drafts.count < 1 || drafts.count > kSpecMaxDrafts)
+  if (drafts.count < 1 || drafts.count > kSpecMaxDrafts || drafts.last_requests < 0 ||
+      drafts.last_requests > requests || (drafts.count == 1 && drafts.last_requests && drafts.last_requests < requests))
     throw std::invalid_argument("spec_next_tokens_batched: draft count");
   for (int c = 0; c < drafts.count; ++c)
     if (drafts.v[c] == nullptr)

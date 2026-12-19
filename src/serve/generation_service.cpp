@@ -2901,8 +2901,7 @@ void GenerationService::route_metrics_prometheus(HttpResponseWriter& w) {
       "# TYPE spec_decode_num_lookup_agree_fused_total counter\n"
       "spec_decode_num_lookup_agree_fused_total " +
       std::to_string(m.mtp.lookup_agree_fused) +
-      "\n# HELP spec_decode_num_lookup_sampled_fused_total Sampled lookup fusion is disabled; this "
-      "counter stays zero.\n"
+      "\n# HELP spec_decode_num_lookup_sampled_fused_total Sampled steps with a complete history proposal.\n"
       "# TYPE spec_decode_num_lookup_sampled_fused_total counter\n"
       "spec_decode_num_lookup_sampled_fused_total " +
       std::to_string(m.mtp.lookup_sampled_fused) + "\n");
@@ -3048,7 +3047,7 @@ void GenerationService::route_metrics_prometheus(HttpResponseWriter& w) {
   out.counter("dgpp_spec_decode_num_lookup_agree_fused_total",
               "Fused steps taken below nstrong, on device-pick agreement.", m.mtp.lookup_agree_fused);
   out.counter("dgpp_spec_decode_num_lookup_sampled_fused_total",
-              "Sampled lookup fusion is disabled; this counter stays zero.",
+              "Sampled steps with a complete history proposal.",
               m.mtp.lookup_sampled_fused);
   for (int p = 0; p < m.mtp.depth && p < 8; ++p)
     out.counter("dgpp_spec_decode_num_draft_tokens_per_pos_total", "Draft tokens verified at each draft position.",

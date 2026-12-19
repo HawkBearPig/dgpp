@@ -128,6 +128,16 @@ DGPP_TEST(lookup_fuse_weak_needs_agreement) {
   require(disagree.drafts == other, "disagreeing weak match keeps MTP");
 }
 
+DGPP_TEST(sampled_lookup_requires_an_independent_complete_block) {
+  dgpp::LookupHistory history;
+  history.reset({1, 2, 3, 4, 7, 8, 9, 1, 2, 3}, 4);
+  require(history.sampled_block(3, 4).drafts == std::vector<int32_t>({7, 8, 9}),
+          "strong history continuation");
+  require(history.sampled_block(3, 5).drafts.empty(), "weak continuation cannot use neural agreement");
+  history.reset({1, 2, 3, 4, 1, 2, 3}, 4);
+  require(history.sampled_block(5, 4).drafts.empty(), "partial continuation cannot reuse the neural tail");
+}
+
 DGPP_TEST(lookup_trigger_needs_two_saturated_steps) {
   dgpp::LookupTrigger t;
   require(!t.update(3, 3), "one saturated step is not a copy");

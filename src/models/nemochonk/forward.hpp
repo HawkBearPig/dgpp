@@ -49,12 +49,20 @@ class Model : public SessionModel<Model> {
   static constexpr bool kDraftChain = true;
   static constexpr bool kBatchedDraftChain = true;
   static constexpr bool kRaggedVerify = true;
+  static constexpr bool kSampledLookup = true;
   static constexpr bool balance_verify(int depth) { return depth == 3; }
   static constexpr bool guard_verify_bursts(int world, int depth) { return world == 4 && depth == 3; }
   // A weak prefix makes another long chain less useful. Keep one extra
   // proposal so a stronger prefix can return to full depth on the next pass.
   static constexpr int next_chain_depth(int depth, int verified) {
     return depth == 3 && verified < 2 ? 2 : depth;
+  }
+  // The graph shape fixes the number of requests and verify rows.
+  // Give a mixed pass one third proposal for each row beyond two per
+  // request, plus half a batch of headroom to recover from weak steps.
+  static constexpr int last_chain_requests(int depth, int requests, int total) {
+    if (depth != 3 || total < 3 * requests) return requests;
+    return std::min(requests, total - 3 * requests + (requests + 1) / 2);
   }
   static int prefill_chunk_tokens() { return chunk_tokens_; }
   static void set_prefill_chunk_tokens(int tokens) {

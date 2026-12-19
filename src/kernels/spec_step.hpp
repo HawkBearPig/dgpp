@@ -248,6 +248,7 @@ constexpr int kSpecMaxDrafts = 7;  // kSpecRows - 1 (engine/decode_outputs.hpp)
 struct SpecDrafts {
   const PickVerdict* v[kSpecMaxDrafts] = {};
   int count = 0;
+  int last_requests = 0;  // final pick covers this many leading requests (0 means all)
 };
 void spec_next_tokens(const int64_t* next, const SpecDrafts& drafts,
                           int64_t* tokens, cudaStream_t stream);

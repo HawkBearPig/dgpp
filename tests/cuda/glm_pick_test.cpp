@@ -801,6 +801,23 @@ DGPP_TEST(spec_batch_positions_draft_rows_and_token_feeds_are_slot_local) {
                      std::begin(want_next_tokens)),
           "batched next token feed differs");
 
+  // Only the leading graph request got a second pick. Both the inactive
+  // middle row and the other live request have stale values in that slot.
+  int64_t* d_feed = device_alloc<int64_t>(requests * 3);
+  const int32_t map[requests] = {2, 1, 0};
+  DGPP_CUDA_OK(cudaMemcpy(d_req, map, sizeof(map), cudaMemcpyHostToDevice));
+  dgpp::SpecDrafts picks;
+  picks.count = 2;
+  picks.v[0] = picks.v[1] = d_draft;
+  picks.last_requests = 1;
+  dgpp::spec_next_tokens_batched(d_next, picks, requests, 3, d_feed, nullptr, d_req);
+  int64_t feed[requests * 3];
+  DGPP_CUDA_OK(cudaMemcpy(feed, d_feed, sizeof(feed), cudaMemcpyDeviceToHost));
+  const int64_t expected[] = {31, 47, 0, 0, 0, 0, 41, 37, 37};
+  require(std::equal(std::begin(feed), std::end(feed), std::begin(expected)),
+          "final draft pick must stop at the compact request limit");
+  cudaFree(d_feed);
+
   cudaFree(d_session);
   cudaFree(d_req);
   cudaFree(d_pos);
