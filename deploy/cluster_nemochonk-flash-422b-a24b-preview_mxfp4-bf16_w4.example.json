@@ -21,6 +21,7 @@
     "draft_head": "screen",
     "draft_head_blocks": 16,
     "mtp_draft": "sampled",
+    "mtp_draft_temperature": 0.85,
     "mtp_verify": "block",
     "mtp_schedule": true,
     "mtp_schedule_drawn": true,

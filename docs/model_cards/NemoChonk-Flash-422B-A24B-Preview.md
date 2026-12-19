@@ -56,9 +56,14 @@ for each request. It uses the draft probabilities, recent throughput and
 remaining token budgets. Weak prefixes can also shorten the next chain
 to two proposals. A stronger prefix can restore the third.
 
-At nonzero temperature, `engine.mtp_draft` is `sampled`. The draft draws
-from its own distribution and the verifier corrects for the difference
-between draft and target probabilities. With `engine.mtp_verify` set to
+For sampled requests, the template sets `engine.mtp_draft` to `sampled`
+and `engine.mtp_draft_temperature` to `0.85`. The draft draws at 85% of
+the request temperature. The target uses the requested temperature and
+the verifier corrects for the difference between the two distributions.
+This setting favors small batches. A full batch or a math-heavy workload
+can benefit from setting the multiplier to `1.0`.
+
+With `engine.mtp_verify` set to
 `block`, the verifier decides the accepted prefix jointly. Set it to
 `token` for sequential probability ratio tests.
 
