@@ -56,4 +56,8 @@ void cast_rows(const float* x, B* out, int count, cudaStream_t);
 // Join the four rank-major projection slices. With logits, each slice holds
 // the FP32 gate and BF16 latent projections. Otherwise it holds the BF16 output.
 void join_columns(const B* wire, int rows, B* output, float* logits, cudaStream_t);
+// One draft prediction per request. The positions are a valid prefix and
+// negative padding. The picker expects its logits in the last valid row.
+void gather_draft_inputs(const int64_t* pos, const B* src, B* dst, int requests, int stride, cudaStream_t);
+void scatter_draft_logits(const int64_t* pos, float* logits, int requests, int stride, cudaStream_t);
 }  // namespace dgpp::nemo

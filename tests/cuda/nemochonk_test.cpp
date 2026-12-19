@@ -209,6 +209,32 @@ void test_experts() {
   check(!std::memcmp(fc2.ptr, fc2.ptr + n * latent, n * latent * sizeof(float)), "MXFP4 down projection");
 }
 
+void test_draft_selection() {
+  constexpr int requests = 5, stride = 4, width = vocab / ranks;
+  constexpr int accepted[requests] = {4, 1, 0, 3, 2};
+  Buffer<int64_t> pos(requests * stride);
+  Buffer<B> states(requests * stride * hidden), compact(requests * hidden);
+  Buffer<float> logits(requests * stride * width);
+  for (int q = 0; q < requests; ++q) {
+    for (int r = 0; r < stride; ++r) {
+      const int row = q * stride + r;
+      pos[row] = r < accepted[q] ? r : -1;
+      for (int d = 0; d < hidden; ++d) states[row * hidden + d] = B(row * hidden + d);
+    }
+    // The screen writes its result into the first row of each group.
+    for (int d = 0; d < width; ++d) logits[q * stride * width + d] = float(q * width + d + 1);
+  }
+  gather_draft_inputs(pos, states, compact, requests, stride, nullptr);
+  scatter_draft_logits(pos, logits, requests, stride, nullptr);
+  sync();
+  for (int q = 0; q < requests; ++q) {
+    const int last = q * stride + std::max(0, accepted[q] - 1);
+    check(!std::memcmp(compact.ptr + q * hidden, states.ptr + last * hidden, hidden * sizeof(B)), "draft hidden");
+    for (int d = 0; d < width; ++d)
+      check(logits[last * width + d] == float(q * width + d + 1), "draft picker source");
+  }
+}
+
 void test_attention_groups() {
   // A speculative prefix, two short prompts whose sum exceeds 128, two
   // long prompts and a short tail. Each must keep its solo arithmetic.
@@ -269,6 +295,7 @@ int main() try {
   test_wide();
   test_gdp();
   test_experts();
+  test_draft_selection();
   test_attention_groups();
   test_attention();
   return 0;

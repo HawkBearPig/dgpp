@@ -42,6 +42,23 @@ outliers needed to recover the original BF16 bits. The routed experts
 stay in MXFP4. The draft uses the same FP8 cache as the target, following
 the reference server's global cache setting.
 
+## Speculative decoding
+
+The template proposes three tokens in sequence. The first proposal uses
+the target's normalized hidden state and the next token's embedding.
+Each later proposal uses the preceding draft's normalized hidden state.
+The target checks the proposals in one pass. With greedy sampling the
+engine keeps the matching prefix and emits the target's correction or
+bonus token. A pass can deliver one to four tokens per request.
+
+The default `engine.draft_head` is `exact`. To try the optional vocabulary
+filter, set `engine.draft_head` to `screen` and `engine.draft_head_blocks`
+to 16. A separate 2-bit copy of the vocabulary matrix and an INT8 copy
+of the rotated draft hidden state select candidate blocks of 128 tokens per rank.
+The draft scores those candidates using the original BF16 values. This
+can change proposals and acceptance. Target verification always scores
+the full vocabulary. The attention, cache and expert formats stay the same.
+
 ## Requests
 
 Use an optional system message followed by alternating user and assistant
@@ -87,6 +104,16 @@ Each cell gives the median aggregate tokens per second over three greedy
 repetitions. Only engine decode steps count. The timer excludes queueing,
 prefill and the first token generated during prefill. All 225 requests
 reached the 256-token cap.
+
+The classes describe the input prompts. In this run every prose and code
+request spent its entire budget in reasoning. Neither class reached the
+visible answer. To interpret a new run, check
+`usage.completion_tokens_details.reasoning_tokens` alongside the output
+count. The per-phase `engine.spec_decode` arrays in `timed_load.py`
+give attempts and accepts by position. Each accepted third draft implies
+two earlier matches. A final verification pass may cross the output cap,
+so use `decode_tokens / decode_rows` for tokens delivered per active
+request-step.
 
 | Concurrent requests | Prose | Code | JSON | Math | Chat |
 |---:|---:|---:|---:|---:|---:|

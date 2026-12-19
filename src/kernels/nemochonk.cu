@@ -392,4 +392,43 @@ void join_columns(const B* wire, int rows, B* output, float* logits, cudaStream_
       reinterpret_cast<uint4*>(logits));
   DGPP_CUDA_OK(cudaGetLastError());
 }
+
+namespace {
+// The initial proposal follows the accepted prefix of the verify pass.
+// spec_draft_rows stages -1 beyond it. For an inactive request the picker
+// addresses the first row and ignores its prediction.
+__device__ __forceinline__ int draft_row(const int64_t* pos, int base, int stride) {
+  int last = base + stride - 1;
+  while (last > base && pos[last] < 0) --last;
+  return last;
+}
+__global__ void gather_draft_inputs_kernel(const int64_t* pos, const uint4* src, uint4* dst, int stride) {
+  dgpp_pdl_wait();
+  constexpr int width = hidden / 8;
+  const int row = draft_row(pos, blockIdx.x * stride, stride);
+  for (int i = threadIdx.x; i < width; i += blockDim.x)
+    dst[blockIdx.x * width + i] = src[row * width + i];
+}
+__global__ void scatter_draft_logits_kernel(const int64_t* pos, float4* logits, int stride) {
+  dgpp_pdl_wait();
+  constexpr int width = vocab / ranks / 4;
+  const int base = blockIdx.y * stride;
+  const int row = draft_row(pos, base, stride);
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (row != base && i < width) logits[row * width + i] = logits[base * width + i];
+}
+}  // namespace
+
+void gather_draft_inputs(const int64_t* pos, const B* src, B* dst, int requests, int stride, cudaStream_t s) {
+  gather_draft_inputs_kernel<<<requests, 256, 0, s>>>(pos, reinterpret_cast<const uint4*>(src),
+                                                     reinterpret_cast<uint4*>(dst), stride);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+
+void scatter_draft_logits(const int64_t* pos, float* logits, int requests, int stride, cudaStream_t s) {
+  constexpr int width = vocab / ranks / 4;
+  scatter_draft_logits_kernel<<<dim3((width + 255) / 256, requests), 256, 0, s>>>(
+      pos, reinterpret_cast<float4*>(logits), stride);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
 }  // namespace dgpp::nemo

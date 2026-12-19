@@ -8,6 +8,7 @@
 #include "common/resident_image_dir.hpp"
 #include "kernels/add_rmsnorm.hpp"
 #include "kernels/bf12_companions.hpp"
+#include "kernels/draft_head.hpp"
 #include "kernels/dsa.hpp"
 #include "kernels/glm_norm.hpp"
 #include "kernels/kernels.hpp"
@@ -185,6 +186,11 @@ struct Model::Impl {
   const std::vector<ImageInput>* images = nullptr;
   CublasLtGemm gemm;
   Bf12Companions packed;
+  DraftHead draft_head;
+  HeadMatrix head() const {
+    const B* weight = weights[layers]["output.weight"];
+    return {.bf16 = weight, .bf12 = gemm.bf12_lookup(weight), .n = vocab / ranks, .k = hidden};
+  }
   cudaEvent_t mixer_ready = nullptr, experts_ready = nullptr;
   cudaStream_t experts_stream = nullptr;
   ~Impl() {
@@ -215,6 +221,8 @@ MemoryPlan Model::plan_memory(int rows, int64_t tokens, int slots, int decode, b
   p.context_tokens = std::min<int64_t>(context, tokens);
   p.add("BF16 trunk and packed MXFP4 experts", resident_bytes() + 36 * view_count * sizeof(MoeExpertView));
   if (mtp) p.add("MTP", layout(draft).bytes + view_count * sizeof(MoeExpertView));
+  if (mtp && draft_head_settings().blocks)
+    p.add("MTP draft head screen", DraftHead::plan_bytes(vocab / ranks, hidden, std::max({kDecodeRows, slots, decode})));
   p.add("Pixtral encoder and adapter", vision_bytes());
   p.add("Pixtral tiled attention and projection buffers", Vision::scratch_bytes());
   if (Bf12Companions::packed_only())
@@ -275,6 +283,7 @@ Model::Model(const std::string& checkpoint, int rank, BoundaryReducer* reducer, 
     impl_->packed.finish(impl_->gemm, 1);
     impl_->packed.log_summary(rank, pack_seconds);
   }
+  if (mtp) impl_->draft_head.init(impl_->head(), max_decode_rows_, rank, stream_);
   DGPP_CUDA_OK(cudaDeviceSynchronize());
 }
 Model::~Model() = default;
@@ -383,13 +392,24 @@ void routed(const Weights& layer, const Work& w, const Batch& b, B* out, cudaStr
 }
 
 template <class Matmul>
-void sparse(const Weights& r, const Work& w, const Batch& b, const SparseCache& p, const Matmul& matmul,
+void sparse(const Weights& r, const Work& w, const Batch& b, const SparseCache& p, IGemm& gemm, const Matmul& matmul,
             bool select, bool fill_only, const RowRun& run, cudaStream_t s) {
   const int n = b.rows;
-  if (!fill_only) matmul(w.x, r["attention.wq.weight"], w.q, sparse_heads * 256);
-  matmul(w.x, r["attention.wk.weight"], w.k, 256);
-  matmul(w.x, r["attention.wv.weight"], w.v, 256);
-  matmul(w.x, r["attention.indexer.wk.weight"], w.idx_k, 128);
+  // The three narrow K/V and index projections share the query launch.
+  // Keep the per-span dispatch for mixed prefill and skip Q on cache fills.
+  const GemmProduct projections[] = {
+      {w.x, r["attention.wq.weight"], w.q, sparse_heads * 256},
+      {w.x, r["attention.wk.weight"], w.k, 256},
+      {w.x, r["attention.wv.weight"], w.v, 256},
+      {w.x, r["attention.indexer.wk.weight"], w.idx_k, 128}};
+  if (run.decode && !fill_only) {
+    gemm.matmul_group(projections, 4, n, hidden, GemmOut::BF16, hidden, w.gemm, gemm_bytes, s);
+  } else {
+    for (int i = fill_only ? 1 : 0; i < 4; ++i) {
+      const auto& proj = projections[i];
+      matmul(proj.act, proj.weight, static_cast<B*>(proj.out), proj.n);
+    }
+  }
   normalize(w.idx_k, r["attention.indexer.k_norm.weight"], r["attention.indexer.k_norm.bias"], w.idx_k, n, 128, s);
   if (select && !fill_only) {
     normalize(w.x, r["attention.indexer.q_input_norm.weight"], r["attention.indexer.q_input_norm.bias"],
@@ -582,7 +602,7 @@ Model::Outputs Model::run_rows(const RowRun& run) {
         gdp(batch, g, w.attn, s);
         ++rec;
       } else {
-        sparse(r, w, batch, pool_.view(idx++), matmul, select, false, run, s);
+        sparse(r, w, batch, pool_.view(idx++), gemm, matmul, select, false, run, s);
       }
       update = stage(hidden);
       matmul(w.attn, r["attention.wo.weight"], update, hidden, kind == 'M' ? heads * 64 : sparse_heads * 256);
@@ -643,7 +663,7 @@ Model::Outputs Model::run_rows(const RowRun& run) {
 const B* Model::draft_hidden_rows() const { return impl_->w.residual; }
 
 void Model::mtp_run_rows(int req, const int64_t* tokens, int64_t first_pos, int n, bool decode,
-                         bool capture, int head_rows, int, int hidden_row) {
+                         bool capture, int head_rows, int batch_requests, int hidden_row) {
   if (!mtp_ || n <= 0 || n > max_tokens_ || head_rows < 0 || head_rows > n || head_rows > logits_capacity_rows_)
     throw std::invalid_argument("NemoChonk: invalid MTP walk");
   const auto& w = impl_->w;
@@ -681,22 +701,39 @@ void Model::mtp_run_rows(int req, const int64_t* tokens, int64_t first_pos, int 
   impl_->gemm.matmul(w.a + (rank_ % 2) * hidden / 2, r["mtp_linear.weight"], fused, n, hidden, hidden / 2,
                      DType::BF16, GemmOut::BF16, hidden, w.gemm, gemm_bytes, s);
   fold(fused, hidden);
-  copy_rows_bf16(w.residual, fused, n, hidden, s);
-  normalize(w.residual, r["attention_norm.weight"], nullptr, w.x, n, hidden, s);
+  // The draft is single-stream. Keep its residual separate from the
+  // normalized result that the next autoregressive proposal will read.
+  copy_rows_bf16(w.shortcut, fused, n, hidden, s);
+  normalize(w.shortcut, r["attention_norm.weight"], nullptr, w.x, n, hidden, s);
   // A prefill has the target's hidden at every position. Only the draft
   // layer's K/V and index survive, so stop immediately after the append.
-  sparse(r, w, b, pool_.view(sparse_layers), matmul, decode || first_pos + n > nemo::topk,
+  sparse(r, w, b, pool_.view(sparse_layers), impl_->gemm, matmul, decode || first_pos + n > nemo::topk,
          !head_rows, RowRun{.T = n, .decode = decode}, s);
   if (!head_rows) return;
   B* attention = stage(hidden);
   matmul(w.attn, r["attention.wo.weight"], attention, hidden, sparse_heads * 256);
   fold(attention, hidden);
-  add_rmsnorm_bf16_one(w.residual, attention, r["ffn_norm.weight"], w.x, n, hidden, 1e-5f, s);
+  add_rmsnorm_bf16_one(w.shortcut, attention, r["ffn_norm.weight"], w.x, n, hidden, 1e-5f, s);
   B* shared = ffn(r, w, b, w.x, matmul, stage, fold, s, Columns(boundary_, rank_, n, capture));
   glm_residual_add_bf16(w.extra, shared, int64_t(n) * hidden, s);
-  add_rmsnorm_bf16_one(w.residual, w.extra, r["mtp_norm.weight"], w.residual, n, hidden, 1e-5f, s);
-  impl_->gemm.matmul(w.residual + (n - head_rows) * hidden, globals["output.weight"], logits_,
-                     head_rows, lm_vocab_count_, hidden, DType::BF16, GemmOut::F32, hidden, w.gemm, gemm_bytes, s);
+  add_rmsnorm_bf16_one(w.shortcut, w.extra, r["mtp_norm.weight"], w.residual, n, hidden, 1e-5f, s);
+  const B* source = w.residual + (n - head_rows) * hidden;
+  bool screened = false;
+  if (decode && impl_->draft_head.enabled()) {
+    // All accepted rows update the draft cache. Only the last accepted
+    // row of each request supplies logits to the graph's proposal picker.
+    // Preserve the full hidden array for spec_chain_rows_batched.
+    const int groups = std::max(1, batch_requests);
+    const bool compact = capture && !decode_tail_mirrors_ && head_rows == n && groups < n && n % groups == 0;
+    const int stride = compact ? n / groups : 1;
+    if (compact) gather_draft_inputs(b.pos, w.residual, w.x, groups, stride, s);
+    screened = impl_->draft_head.logits(impl_->head(), compact ? w.x : source, hidden,
+                                        compact ? groups : head_rows, logits_, stride * lm_vocab_count_, s);
+    if (compact && screened) scatter_draft_logits(b.pos, logits_, groups, stride, s);
+  }
+  if (!screened)
+    impl_->gemm.matmul(source, globals["output.weight"], logits_, head_rows, lm_vocab_count_, hidden,
+                       DType::BF16, GemmOut::F32, hidden, w.gemm, gemm_bytes, s);
   if (decode && (!capture || decode_tail_mirrors_) && head_rows <= max_decode_rows_)
     DGPP_CUDA_OK(cudaMemcpyAsync(h_tail_logits_, logits_, size_t(head_rows) * lm_vocab_count_ * sizeof(float),
                                  cudaMemcpyDeviceToHost, s));

@@ -594,6 +594,7 @@ int main() {
     run_case({1024, 5120, 4, 8, true}, 6);    // the Qwen3.8-27B width
     run_case({512, 6144, 9, 4, true}, 7);     // the full GLM-5.3 width: 8 rows would stage exactly 48 KB (4-row chunks)
     run_case({512, 7168, 9, 4, true}, 8);     // a wider head (4-row screen chunks)
+    run_case({1024, 5632, 8, 4, true}, 9);    // NemoChonk, one draft row per live slot
     test_screen_sums();
     test_screen_topk();
     std::printf("[ OK ] head_screen_test\n");
