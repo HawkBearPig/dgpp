@@ -408,8 +408,8 @@ void test_index_gate() {
   }
 }
 
-void test_index_selection() {
-  constexpr int rows = 96, pages = 145, tokens = pages * block;
+void test_index_selection(int rows, int pages) {
+  const int tokens = pages * block;
   Buffer<int32_t> ids(rows), table(pages * 2), counts(rows), selected(rows * topk), counter(2);
   Buffer<int64_t> pos(rows);
   Buffer<uint8_t> index(tokens * 128), q(rows * 1024), padded(rows * 4096);
@@ -427,7 +427,8 @@ void test_index_selection() {
     for (int i = 0; i < 8; ++i)
       padded_w[r * 32 + i] = w[r * 8 + i] = r % 7 == 1 ? 0.f : float(int(rng() % 100) - 50) / 81;
   }
-  for (int n : {1, 7, 15, 16, 32, 96, 4}) {
+  for (int n : {1, 7, 8, 9, 15, 16, 32, 33, 96, 4}) {
+    if (n > rows) continue;
     auto run = [&](int h) {
       dsa_select_decode(h == 8 ? q.ptr : padded.ptr, h == 8 ? w.ptr : padded_w.ptr, ids, pos, n,
                         table, pages, index, scales, block, h, 128, topk, 1, topk, selected, counts,
@@ -591,7 +592,8 @@ int main() try {
   test_gdp();
   test_experts();
   test_index_gate();
-  test_index_selection();
+  test_index_selection(96, 145);
+  test_index_selection(9, 2048);
   test_draft_selection();
   test_projection_groups();
   test_attention_groups();

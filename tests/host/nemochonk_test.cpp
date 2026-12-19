@@ -60,6 +60,7 @@ int main(int argc, char** argv) try {
   static_assert(Flash::last_chain_requests(3, 8, 24) == 4);
   static_assert(Flash::last_chain_requests(3, 8, 27) == 7);
   static_assert(Flash::last_chain_requests(3, 8, 32) == 8);
+  static_assert(Flash::last_chain_requests(3, 4, 12) == 4);
   static_assert(Flash::last_chain_requests(3, 1, 3) == 1);
   const int chunk = Flash::prefill_chunk_tokens();
   for (int size : {1024, 2048, 3072, 4096}) {

@@ -61,7 +61,9 @@ class Model : public SessionModel<Model> {
   // Give a mixed pass one third proposal for each row beyond two per
   // request, plus half a batch of headroom to recover from weak steps.
   static constexpr int last_chain_requests(int depth, int requests, int total) {
-    if (depth != 3 || total < 3 * requests) return requests;
+    // At four or fewer requests the measured savings do not cover
+    // the lost proposals. Keep those graphs at their original width.
+    if (depth != 3 || requests <= 4 || total < 3 * requests) return requests;
     return std::min(requests, total - 3 * requests + (requests + 1) / 2);
   }
   static int prefill_chunk_tokens() { return chunk_tokens_; }

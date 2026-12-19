@@ -1087,9 +1087,10 @@ __device__ __forceinline__ int select_digit(uint64_t key, int shift, int bits) {
 // The bin of the block-shared histogram (kSelectHistBins, smem) holding
 // the `remaining`-th smallest key, and the count below it: a chunk sum per
 // thread, a block scan, one thread walks its chunk. Uniform on return.
+template <bool LargeBlock = false>
 __device__ inline void select_find_bin(const int32_t* hist, int remaining,
                                        int* s_bin, int* s_below) {
-  __shared__ int warp_tot[8];
+  __shared__ int warp_tot[LargeBlock ? 32 : 8];
   const int per = kSelectHistBins / int(blockDim.x);
   const int t0 = int(threadIdx.x) * per;
   int sum = 0;
@@ -1104,7 +1105,10 @@ __device__ inline void select_find_bin(const int32_t* hist, int remaining,
   if (threadIdx.x == 0) *s_bin = -1;
   __syncthreads();
   int wbase = 0;
-  for (int wi = 0; wi < warp; ++wi) wbase += warp_tot[wi];
+  if constexpr (LargeBlock)
+    wbase = __reduce_add_sync(0xffffffffu, lane < warp ? warp_tot[lane] : 0);
+  else
+    for (int wi = 0; wi < warp; ++wi) wbase += warp_tot[wi];
   const int excl = wbase + incl - sum;
   if (excl < remaining && remaining <= excl + sum) {
     int cum = excl;
@@ -1333,7 +1337,7 @@ __global__ void score_eight_kernel(const uint8_t* q, const float* weights, const
 }
 
 template <bool kRelu, bool kWide = false, bool kEight = false>
-__global__ void select_decode_kernel(
+__global__ __launch_bounds__(kEight ? 1024 : 256) void select_decode_kernel(
     const uint8_t* q_fp8, const float* w_folded, const int32_t* req_ids,
     const int64_t* pos, int rows, const int32_t* block_tables,
     int blocks_per_request, const uint8_t* index_k, const float* index_scale,
@@ -1362,7 +1366,7 @@ __global__ void select_decode_kernel(
   uint32_t* cand_lo = cand_hi + kSelectStopCandidates;
   int32_t* scratch = reinterpret_cast<int32_t*>(cand_lo + kSelectStopCandidates);
   __shared__ int s_bin, s_below, s_n_take, s_n_cand, s_n_sel;
-  __shared__ int s_warp_sel[8];  // the block's warps (256 threads)
+  __shared__ int s_warp_sel[kEight ? 32 : 8];
 
   const unsigned long long t_entry = select_now();
   if constexpr (!kEight) {
@@ -1719,7 +1723,7 @@ __global__ void select_decode_kernel(
       int shift = kSelectTopShift, bits = kSelectRadixBits;
       int lower = 0, remaining = select_k, cnt = 0;
       for (;;) {
-        select_find_bin(hist, remaining, &s_bin, &s_below);
+        select_find_bin<kEight>(hist, remaining, &s_bin, &s_below);
         const int bin = s_bin < 0 ? kSelectHistBins - 1 : s_bin;
         const int below = s_bin < 0 ? 0 : s_below;
         cnt = hist[bin];
@@ -1843,7 +1847,10 @@ __global__ void select_decode_kernel(
         if (glane == 31) s_warp_sel[gwarp] = incl;
         __syncthreads();
         int at = incl - mine;
-        for (int wp = 0; wp < gwarp; ++wp) at += s_warp_sel[wp];
+        if constexpr (kEight)
+          at += __reduce_add_sync(0xffffffffu, glane < gwarp ? s_warp_sel[glane] : 0);
+        else
+          for (int wp = 0; wp < gwarp; ++wp) at += s_warp_sel[wp];
         if (threadIdx.x == blockDim.x - 1) s_n_sel = at + mine;
         for (int wd = w0; wd < w1; ++wd) {
           uint32_t m = sel[wd];
@@ -4803,7 +4810,10 @@ void dsa_select_decode(const void* q_fp8, const float* w_folded,
         static_cast<const uint8_t*>(q_fp8), w_folded, req_ids, pos, rows, block_tables, blocks_per_request,
         static_cast<const uint8_t*>(index_k), index_scale, pools_per_block, select_k, keys_ws, ws_max_pools, hist_ws);
     const size_t smem = select_tail_bytes(false, select_k);
-    select_decode_kernel<true, false, true><<<dim3(1, rows), 256, smem, stream>>>(
+    // Refinement scans the score keys with one block per query. Small
+    // batches need more warps per block to keep those reads in flight.
+    const int threads = rows <= 8 ? 1024 : rows <= 32 ? 512 : 256;
+    select_decode_kernel<true, false, true><<<dim3(1, rows), threads, smem, stream>>>(
         static_cast<const uint8_t*>(q_fp8), w_folded, req_ids, pos, rows,
         block_tables, blocks_per_request, static_cast<const uint8_t*>(index_k), index_scale,
         pools_per_block, heads, select_k, kpool, max_selected, topk_out, out_counts,
