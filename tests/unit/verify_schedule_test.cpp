@@ -25,6 +25,26 @@ void require(bool c, const char* w) {
 float logit(double p) { return static_cast<float>(std::log(p / (1.0 - p))); }
 }  // namespace
 
+DGPP_TEST(verify_schedule_three_drafts_pack_uneven_requests_and_restore_the_full_block) {
+  for (int k : {2, 3, 4, 6, 8}) {
+    const auto totals = dgpp::verify_rows_totals(k, 3, 32);
+    require(totals.front() == 0 && totals.back() == 3 * k, "fresh requests need three rows each");
+    require(std::is_sorted(totals.begin(), totals.end()), "ascending graph sizes");
+  }
+  const auto totals = dgpp::verify_rows_totals(4, 3, 16);
+  const float high[]{8.f, 8.f, 8.f}, low[]{-8.f, 8.f, 8.f}, mixed[]{8.f, -8.f, 8.f};
+  const float* confidence[]{high, low, mixed, high};
+  int avail[]{3, 3, 3, 2}, depths[4]{};
+  auto pack = [&] {
+    return dgpp::scheduled_verify_rows_batch(confidence, 4, 3, avail, 2.f, .1f, nullptr,
+                                             totals.data(), static_cast<int>(totals.size()), depths);
+  };
+  require(pack() == 6 && depths[0] == 3 && depths[1] == 0 && depths[2] == 1 && depths[3] == 2,
+          "a narrower previous scalar chain limits only its own request");
+  avail[3] = 3;
+  require(pack() == 7 && depths[3] == 3, "a fresh full chain restores the third row");
+}
+
 DGPP_TEST(verify_schedule_single_chain_uses_prefix_survival_and_available_rows) {
   const float hot[7]{8, 8, 8, 8, 8, 8, 8};
   const float wide[7]{3, 3, 3, 3, 3, 3, 3};

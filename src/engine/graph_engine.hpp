@@ -982,8 +982,9 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
       f.rows_hist.clear();
     }
     if (!on) return;
-    if (!schedule_ || (!block_ && !Model::kVerifyConfidence) || sched_min_depth_ != 0 || sched_narrow_)
-      throw std::invalid_argument("engine.mtp_schedule_per_request needs engine.mtp_schedule with a block or DSpark drafter and "
+    if (!schedule_ || (!block_ && !Model::kVerifyConfidence && !ragged_chain()) ||
+        sched_min_depth_ != 0 || sched_narrow_)
+      throw std::invalid_argument("engine.mtp_schedule_per_request needs engine.mtp_schedule with a supported drafter and "
                                   "engine.mtp_schedule_min_depth 0");
     if (!ragged_verify())
       throw std::invalid_argument("engine.mtp_schedule_per_request: this family keeps equal rows a request in a pass");
@@ -1013,7 +1014,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
       if (Model::balance_verify(depth_)) verify_progress_.resize(slots_);
     // Keep margins separate so sampled requests, eager drafts and
     // scheduling hooks still see the original confidence.
-    if (adapt_scalar && !verify_progress_.empty() && conf_rows_ == depth_ && !block_ &&
+    if (adapt_scalar && Model::kVerifyConfidence && !verify_progress_.empty() && conf_rows_ == depth_ && !block_ &&
         sched_adapt_ && !proposal_drafts_enabled()) {
       const size_t entries = static_cast<size_t>(slots_) * conf_rows_;
       DGPP_CUDA_OK(cudaHostAlloc(reinterpret_cast<void**>(&h_margins_), sizeof(float) * entries,
@@ -1090,7 +1091,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
         throw std::invalid_argument(
             "graph engine: the scheduled verify depth needs row_ms > 0 and "
             "lambda > 0");
-      const bool allow_zero = block_ || (ragged_verify() && Model::kVerifyConfidence && max_live == 0);
+      const bool allow_zero = block_ || (ragged_verify() && (Model::kVerifyConfidence || ragged_chain()) && max_live == 0);
       if (min_depth < (allow_zero ? 0 : 1) || min_depth > depth_)
         throw std::invalid_argument(
             allow_zero ? "graph engine: the scheduled verify depth's min_depth must be in [0, depth]"
@@ -2191,7 +2192,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
       // request it is the only one-depth step an uncapped family takes.
       if (di < full_depth_option() && !(sched_rows_ && !prefill_reqs.empty())) ensure_sched_batch_graph(family, di);
       ++fam.sched_hist[static_cast<size_t>(di)];
-      if (sched_narrow_ || h_margins_)
+      if (sched_narrow_ || h_margins_ || adapt_chain())
         for (const int req : reqs) drafts_avail_[static_cast<size_t>(req)] = draft_width(di);
       publish_draft_floor(reqs.data(), static_cast<int>(reqs.size()));
     }
@@ -2298,7 +2299,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
     ++fam.rows_hist[static_cast<size_t>(ti)];
     // The input depths already account for a slot's previous scalar
     // width. Every live slot leaves this packed replay with a full block.
-    if (h_margins_)
+    if (h_margins_ || adapt_chain())
       for (int req : reqs) drafts_avail_[static_cast<size_t>(req)] = depth_;
     std::vector<int> rows_of(static_cast<size_t>(k), 1), row0_of(static_cast<size_t>(k), 0);
     for (size_t i = 0; i < reqs.size(); ++i) rows_of[static_cast<size_t>(reqs[i])] = 1 + depths[i];
@@ -2450,6 +2451,13 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
   static constexpr bool ragged_verify() {
     if constexpr (requires { Model::kRaggedVerify; }) return Model::kRaggedVerify;
     else return false;
+  }
+
+  // This chain uses the sampler's per-position probabilities. A packed
+  // verify commits the state at each span's accepted row and then stages
+  // the draft cache update at the persistent feed stride.
+  static constexpr bool ragged_chain() {
+    return ragged_verify() && Model::kBatchedDraftChain && requires { Model::next_chain_depth(1, 1); };
   }
 
   int rows_variant(int family, int ti, int parity) const {
@@ -3085,6 +3093,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
   void record_confidence_publish(int req, int request, int margin_rows = 0) {
     if (!schedule_ || live_only_schedule()) return;
     const float* src = nullptr;
+    int count = margin_rows ? margin_rows : conf_rows_;
     if (block_) {
       // The block drafter: the selector's confidence the walk wrote at the
       // slot's row (the batched walk writes slot q's at request q).
@@ -3096,13 +3105,14 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
     } else {
       // The draft picks' outcomes (slots 1 .. depth) -> the logits.
       float* dst = d_draft_conf_ + static_cast<size_t>(req) * conf_rows_;
+      if (record_drafts_ > 0) count = record_drafts_;
       device_sample_draft_confidence(picker_->outcomes_table(),
                                      DevicePicker::outcomes_slot_stride(),
-                                     request, depth_, dst, model_->stream());
+                                     request, count, dst, model_->stream());
       src = dst;
     }
     const size_t offset = static_cast<size_t>(req) * conf_rows_;
-    spec_publish_f32(src, h_conf_ + offset, margin_rows ? margin_rows : conf_rows_, d_conf_seq_ + req,
+    spec_publish_f32(src, h_conf_ + offset, count, d_conf_seq_ + req,
                      h_conf_seq_ + req, model_->stream(), h_margins_ ? h_margins_ + offset : nullptr,
                      margin_rows ? picker_->device_verdict(1) + request : nullptr);
   }
@@ -3191,7 +3201,10 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
   int draft_width(int di) const {
     return verify_depth_option_drafts(depth_options_, first_sched_option(), di, depth_);
   }
+  bool adapt_chain() const { return ragged_chain() && sched_rows_ && sched_adapt_; }
   int scalar_draft_width(int di) const {
+    if constexpr (ragged_chain())
+      if (adapt_chain()) return Model::next_chain_depth(depth_, depth_options_[static_cast<size_t>(di)]);
     if constexpr (requires { model_->scalar_draft_width(1); })
       if (h_margins_ && di < full_depth_option())
         return model_->scalar_draft_width(1 + depth_options_[static_cast<size_t>(di)]);
@@ -4316,7 +4329,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
       rows = 1 + depth_options_[static_cast<size_t>(di)];
       if (di < full_depth_option()) ensure_sched_graph(req, di);
       ++sched_hist_[static_cast<size_t>(di)];
-      if (sched_narrow_ || h_margins_) drafts_avail_[static_cast<size_t>(req)] = scalar_draft_width(di);
+      if (sched_narrow_ || h_margins_ || adapt_chain()) drafts_avail_[static_cast<size_t>(req)] = scalar_draft_width(di);
       publish_draft_floor(&req, 1);
     }
     // The pinned row metadata (the MTP feed itself is device-resident; a

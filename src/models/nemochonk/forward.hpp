@@ -47,6 +47,14 @@ class Model : public SessionModel<Model> {
   static constexpr bool kPrefillChunkGrid = false;
   static constexpr bool kDraftChain = true;
   static constexpr bool kBatchedDraftChain = true;
+  static constexpr bool kRaggedVerify = true;
+  static constexpr bool balance_verify(int depth) { return depth == 3; }
+  static constexpr bool guard_verify_bursts(int world, int depth) { return world == 4 && depth == 3; }
+  // A weak prefix makes another long chain less useful. Keep one extra
+  // proposal so a stronger prefix can return to full depth on the next pass.
+  static constexpr int next_chain_depth(int depth, int verified) {
+    return depth == 3 && verified < 2 ? 2 : depth;
+  }
   static constexpr int prefill_chunk_tokens() { return 2048; }
   static constexpr size_t block_bytes(bool mtp) { return size_t(block) * (sparse_layers + mtp) * cache_bytes; }
   static MemoryPlan plan_memory(int rows, int64_t tokens, int slots, int decode, bool mtp);

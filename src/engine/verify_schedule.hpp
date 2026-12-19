@@ -368,9 +368,14 @@ inline int scheduled_verify_rows_batch(const float* const* conf_logit, int slots
 // their respective schedules so fresh requests can verify whole blocks.
 inline std::vector<int> verify_rows_totals(int requests, int depth, int max_rows) {
   static constexpr int kTotals[] = {0, 1, 2, 3, 4, 6, 7, 8, 10, 14, 21, 28, 35, 42, 49, 56};
+  // Include every full three-draft batch (2, 3, 4, 6, 8 requests).
+  // Small totals also cover a batch whose last few requests are draining.
+  static constexpr int kThree[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 14, 16, 18, 20, 22, 24};
   static constexpr int kFive[] = {0, 1, 2, 3, 4, 5, 6, 8, 10, 15, 20, 25, 30, 35, 40};
   const int most = std::min(requests * depth, max_rows - requests);
-  const std::span<const int> totals = depth == 5 ? std::span<const int>(kFive) : std::span<const int>(kTotals);
+  std::span<const int> totals = kTotals;
+  if (depth == 5) totals = kFive;
+  if (depth == 3 && requests <= 8) totals = kThree;
   return {totals.begin(), std::upper_bound(totals.begin(), totals.end(), most)};
 }
 
