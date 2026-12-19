@@ -54,25 +54,36 @@ bonus token. A pass can deliver one to four tokens per request.
 For greedy decoding the scheduler chooses how many proposals to check
 for each request. It uses the draft probabilities, recent throughput and
 remaining token budgets. Weak prefixes can also shorten the next chain
-to two proposals. A stronger prefix can restore the third. The default
-sampling path verifies the available drawn proposals with the probability
-ratio test. It leaves `engine.mtp_schedule_drawn` off. To try scheduling
-sampled requests, set this option to `true`. A chain that draws tokens
-uses acceptance counts from the request's completed passes. Using the
-current draw's probability to decide whether to check it would bias the
-ratio test.
+to two proposals. A stronger prefix can restore the third.
+
+At nonzero temperature, `engine.mtp_draft` is `sampled`. The draft draws
+from its own distribution and the verifier corrects for the difference
+between draft and target probabilities. With `engine.mtp_verify` set to
+`block`, the verifier decides the accepted prefix jointly. Set it to
+`token` for sequential probability ratio tests.
+
+The template enables `engine.mtp_schedule_drawn`. The scheduler uses
+acceptance counts from the request's completed passes to choose how many
+sampled proposals to verify. Using the current draw's probability to
+decide whether to check it would bias the result. Set the option to
+`false` to verify the whole available chain for sampled requests.
 
 To use a fixed depth, set `engine.mtp_schedule` and
 `engine.mtp_schedule_per_request` to `false` and choose the depth with
 `engine.mtp_depth`.
 
-The default `engine.draft_head` is `exact`. To try the optional vocabulary
-filter, set `engine.draft_head` to `screen` and `engine.draft_head_blocks`
-to 16. A separate 2-bit copy of the vocabulary matrix and an INT8 copy
-of the rotated draft hidden state select candidate blocks of 128 tokens per rank.
-The draft scores those candidates using the original BF16 values. This
-can change proposals and acceptance. Target verification always scores
-the full vocabulary. The attention, cache and expert formats stay the same.
+The template sets `engine.draft_head` to `screen`. Each rank builds a
+2-bit search index of its output weights at load time, adding about
+0.09 GiB per rank. The search uses BF16 activations and FP32 accumulation.
+With `engine.draft_head_blocks` set to 16, the draft rescores at most
+2,048 of the rank's 65,536 tokens with the original BF16 weights. Set
+`engine.draft_head` to `exact` for full draft scoring.
+
+The shortlist can change proposals and acceptance. Target verification
+always scores the full vocabulary. Greedy decoding keeps the target's
+choices. Sampling uses the probabilities of the actual proposals, so
+a different shortlist can change a fixed seed's transcript while
+preserving the target distribution.
 
 ## Requests
 
@@ -93,14 +104,16 @@ plus one delimiter per row.
 For how the projections, residuals and reductions fit together, see the
 [implementation notes](../nemochonk_plan.md).
 
-## Four-node serving results
+## Four-node serving results at `acc5ff83`
 
 One [serving campaign](../benchmarks.md#workload-and-timing) ran on four
 DGX Spark GB10 nodes with two RoCE rails on 2026-12-19 from
-01:37 to 01:54 UTC. It used the template above as shipped, including
-adaptive MTP with up to three proposals, the exact draft head and
-eight slots. The probe tag reuses the original cold prompts on a fresh
-launch. To repeat the campaign with the same `cfg`, run
+01:37 to 01:54 UTC. These historical numbers use the template and
+binary from the revision below. That template used eight slots,
+adaptive MTP with up to three proposals and the exact draft head.
+The campaign predates the BF16 vocabulary screen and additional
+collective overlap. To reproduce it, use that revision's template and
+release build. The probe tag reuses the original cold prompts.
 
 ```sh
 python3 scripts/serve_campaign.py run --config "$cfg" \
@@ -115,9 +128,7 @@ python3 scripts/serve_campaign.py run --config "$cfg" \
 | Release server binary | `11595d6468f6595f5e72dd6b8cdd647ac82e3452bb579fb97f208c62ff99822b` |
 | Checkpoint | `5941d164b2d55751022d52304750b9878eafac29` |
 
-The opt-in sampling changes in `d6e64ca4` followed this campaign.
-The results below use the default settings. The timed decode probes
-all used temperature zero.
+The timed decode probes all used temperature zero.
 
 ### Decode
 

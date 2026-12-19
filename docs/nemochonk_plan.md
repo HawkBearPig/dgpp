@@ -58,12 +58,23 @@ in the same kernel launch. Each uses its own weights. A second CUDA
 stream starts at the mixer output. For up to 29 rows, each rank computes
 one quarter of the router and latent input projections. The four ranks
 gather both in one message. The FP32 logits travel as pairs of 16-bit
-words. A second gather assembles the latent output projection.
+words. During this gather and the routed computation the shared expert
+runs on the second stream. It reuses the finished mixer's key buffer for
+its intermediate values. The two streams write disjoint regions of the
+same message and join before reducing it. A second gather assembles the
+latent output projection. The draft uses the same overlap after computing
+its projections from the post-attention residual.
 
 At 30 rows the 5,632-wide projection crosses the bus's two-stage
 reduction threshold. Wider passes use local projections and overlap
 the full routed branch with the mixer reduction. Graph events join
 the streams before the shared branch reuses scratch.
+
+The L2 prefetcher can read the routed output projection during the
+combined reduction, the next query weights during the output gather
+and the GDP output weights during the recurrence. It looks up the
+representation the next GEMM will actually read. The collective windows
+grow with the number of rows and respect the configured byte limit.
 
 The expert kernels use a 16 by 64 weight layout and 32-row tiles for
 the 1,536 and 1,792 inner dimensions. For up to 32 tokens each expert
@@ -87,7 +98,7 @@ A greedy pass can check zero through three proposals after the pending
 token. The scheduler estimates prefix survival from the product of the
 draft probabilities. An extra verification row is worthwhile when its
 expected token gain exceeds what the engine could generate in the same
-time. The template models a step as 55 ms plus 1.9 ms per target row.
+time. The template models a step as 46.5 ms plus 2.2 ms per target row.
 Each rank updates its rate from the same committed token count and
 modeled time, so the ranks agree on the graph without exchanging timings.
 In a batch, the scheduler accounts for each request's remaining budget
@@ -98,9 +109,10 @@ The graph's row spans and the physical request slots are independent.
 After a request finishes, a smaller graph can serve the remaining slots.
 Positions, recurrent state, proposals, RNG counters and confidence stay
 with the physical slot. A rollback restores the snapshot at the accepted
-row in the packed pass. Every accepted row updates the draft cache. Only
-the last accepted row of each request needs the draft output projection,
-experts and vocabulary scores.
+row in the packed pass. Every accepted row updates the draft K/V and
+index keys. Only the last valid row of each request runs index selection,
+sparse attention, the output projection, experts and vocabulary scoring.
+The picker reads the resulting logits at the original row position.
 
 The three-token chain generates two proposals after a scalar pass checks
 fewer than two. A packed pass uses the same rule on the mean number
@@ -108,13 +120,31 @@ checked per graph slot. A pass that checks two can produce three again.
 The fixed feed stride leaves room for all three. The next pass only
 reads the proposals that the last graph generated.
 
-The optional schedule for sampled proposals uses completed passes of
+The schedule for sampled proposals uses completed passes of
 the same request. For each position, the engine counts how often the
 target accepted the whole prefix among passes that checked that position.
 It adds one success and one failure to smooth the estimate. It caps each
 fraction at the preceding prefix's survival probability, then divides
 by that probability to get a conditional estimate. These counts reset
 when the slot closes. They never depend on the pending proposal.
+
+## Draft vocabulary search
+
+With `engine.draft_head` set to `screen`, each rank builds an auxiliary
+2-bit index of its 65,536 vocabulary rows. A fixed sign pattern and a
+128-element Walsh-Hadamard transform rotate each weight row at load
+time. At runtime the same rotation uses FP32 arithmetic and stores the
+result in BF16 in the draft FFN's input buffer. Eight warps each score
+16 vocabulary entries against up to eight requests. Each lane reads
+the codes for four consecutive tensor-core instructions in one word.
+The dot products accumulate in FP32 before applying the per-token scale.
+
+The maximum in each block of 128 vocabulary entries determines which
+blocks reach the exact rescore, subject to the error margin and the
+configured cap. The draft uses the original BF16 weights for those
+blocks and assigns the other entries negative infinity. The sampler
+retains the distribution it actually drew from. Target verification
+and prefill still use the entire output matrix.
 
 ## Attention, state and images
 
@@ -148,9 +178,13 @@ Run the `nemochonk_test` and `nemochonk_kernel_test` CTest cases for
 prompt IDs, routing, the first GDP update, chunked versus stepped state,
 FP8 cache scaling, patch ordering, projection gathers and bytewise
 comparisons of the expert tile maps, activation codes, scales and two
-expert matrix layouts. The scheduler cases in `unit_tests` cover the
-graph budget and row selection. The `glm_pick_test` CUDA cases exercise
-the shared sampler, confidence publication and rollback with reordered
-slots, unequal spans and padding.
+expert matrix layouts. The draft tests check cache writes and index
+queries with partial and empty prefixes. `head_screen_test` checks
+the BF16 screen against an independent host rotation and dot products,
+including partial vocabulary blocks and batches. The scheduler cases
+in `unit_tests` cover the graph budget and row selection. The CUDA
+cases in `glm_pick_test` exercise the shared sampler, block verification,
+confidence publication and rollback with reordered slots, unequal spans
+and padding.
 The [deployment notes](model_cards/NemoChonk-Flash-422B-A24B-Preview.md)
 cover launch and request defaults.
