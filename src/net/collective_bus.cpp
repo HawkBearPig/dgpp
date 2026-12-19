@@ -237,6 +237,10 @@ struct CollectiveBus::Impl {
     // this lane (BusOptions::bulk_pace_gbps).
     // The pace tick this lane last posted a bulk stripe in (bulk_tick_id).
     uint64_t bulk_tick_posted = 0;
+    // An RC queue retires its own sends in order. Other lanes can pass
+    // this one, so only a lane-local watermark releases a staging bank.
+    uint64_t bulk_posts = 0, bulk_retired = 0;
+    uint64_t bulk_bank_end[2]{};
     bool failed = false;
     Clock::time_point last_progress;
     BusLaneStats stats{};
@@ -585,15 +589,12 @@ struct CollectiveBus::Impl {
   void* stage_held_ptr = nullptr;
   int stage_held_gen = -1;
 
-  // Bulk segment machine, engine thread only. The arena-reuse fence is
-  // the pair of monotonic counters below: a segment's staging may only
-  // overwrite an arena row after every posted payload WR has its doorbell
-  // CQE reaped (bulk_pool SENDs are closed under coll_mode, so all bulk
-  // doorbell CEs in the air belong to this machine — the global equality
-  // is exact).
+  // Engine thread only. Paired segments alternate staging banks within
+  // one flight. All sends drain at each flight boundary.
   struct BulkFlight {
     int phase = -1;  // -1 idle, 0 = reduce-scatter, 1 = allgather
     uint32_t segment = 0;
+    unsigned bank = 0;
     bool launched = false;
     std::vector<uint32_t> posted;  // per peer, this segment's stripes
     BusBulkSegPlan plan{};          // the launched segment's plan
@@ -957,7 +958,10 @@ struct CollectiveBus::Impl {
     // post_pair — harness traffic included — must balance the doorbell CEs
     // counted in poll_cqs, or a later collective's arena gate wedges on
     // the mismatch.
-    if (pool == BusPool::kBulk) ++bulk_pairs_posted;
+    if (pool == BusPool::kBulk) {
+      ++lane.bulk_posts;
+      ++bulk_pairs_posted;
+    }
     ss.gen = seq;
     ss.in_flight = true;
     ss.owner = req;
@@ -1113,8 +1117,7 @@ struct CollectiveBus::Impl {
   // recycling but are off the critical path.
   // The prefill-class machine (§6.3): reduce-scatter over every segment,
   // then allgather. One kernel launch and one posting wave per (phase,
-  // segment), everything bounded by the pool depths; the arena-reuse fence
-  // is the global TX retirement (bulk_pairs_posted == seen). Engine
+  // segment), everything bounded by the pool depths. Engine
   // thread only, sibling of the latency flight path.
   bool bulk_collective_pass(BusRequest& req) {
     bool worked = false;
@@ -1133,11 +1136,21 @@ struct CollectiveBus::Impl {
       req.stripe_hashes.assign(peer_ranks.size(), 0);
       bulk.phase = req.bulk_ag_only ? 1 : 0;
       bulk.segment = 0;
+      bulk.bank = 0;
       bulk.launched = false;
       worked = true;
     }
 
+    // A paired launch sends at most 32 of the 64 stripes in a peer
+    // row. Stage the next wave in its other half while the NIC drains
+    // the last sends. The receive ring, ACK and hash gates are unchanged.
+    const size_t bank_offset = bulk.bank * (bulk_arena_row_bytes() / 2);
     if (!bulk.launched) {
+      if (opt.pair_bulk_segments) {
+        for (const auto& peer : peers)
+          for (const auto& lane : peer)
+            if (lane.bulk_retired < lane.bulk_bank_end[bulk.bank]) return worked;
+      }
       if (ar_deadline_cycles == 0) {
         ar_deadline_cycles =
             bus_consumer_deadline_cycles(opt.consumer_deadline_s);
@@ -1217,7 +1230,7 @@ struct CollectiveBus::Impl {
       view.lanes_per_peer = static_cast<int>(lane_count());
       for (size_t p = 0; p < peer_ranks.size(); ++p)
         view.send_payload[p] = reinterpret_cast<const uint16_t*>(
-            bulk_arena_row(p));
+            bulk_arena_row(p) + bank_offset);
       view.send_peers = static_cast<int>(peer_ranks.size());
 
       const cudaError_t launch = launch_bus_bulk_collective(
@@ -1315,7 +1328,7 @@ struct CollectiveBus::Impl {
         // send path stays ungated (its consumers are the flag kernels,
         // which never hash-gate).
         if (!rc.post_send_pair(BusPool::kBulk, slot, seq, len, &error,
-                               bulk_arena_row(p) +
+                               bulk_arena_row(p) + bank_offset +
                                    static_cast<size_t>(k) *
                                        req.bulk_stripe_bytes,
                                lane.stage_lkey, req.ctl_seq,
@@ -1336,6 +1349,7 @@ struct CollectiveBus::Impl {
         ++lane.stats.posts;
         lane.stats.bytes_sent += len;
         ++req.outstanding;
+        lane.bulk_bank_end[bulk.bank] = ++lane.bulk_posts;
         ++bulk_pairs_posted;
         ++bulk.posted[p];
         worked = true;
@@ -1352,9 +1366,8 @@ struct CollectiveBus::Impl {
     //     stripes with staged < posted forever (measured: tx 31/31 with
     //     5 of 16 AG stripes never posted — the receiver waits for
     //     doorbells that no longer exist);
-    //   * every posted stripe's doorbell CQE (the arena-reuse fence) —
-    //     the next segment's kernel stages into the same rows, and the
-    //     kernel must not overwrite bytes the NIC has not read yet.
+    //   * TX retirement at the flight boundary and for single-bank
+    //     launches. Paired launches check the next bank on entry.
     const uint64_t done = acquire_u64(&ar_ctl->done_seq);
     if (done == req.ctl_seq) {
       for (size_t p = 0; p < peer_ranks.size(); ++p) {
@@ -1362,7 +1375,8 @@ struct CollectiveBus::Impl {
                                                : bulk.plan.my_count;
         if (bulk.posted[p] < n_out) return worked;  // posting not drained
       }
-      if (bulk_doorbell_ce_seen != bulk_pairs_posted) return worked;
+      const bool last = bulk.segment + 1 == req.bulk_seg_count && (bulk.phase == 1 || req.bulk_rs_only);
+      if ((last || !opt.pair_bulk_segments) && bulk_doorbell_ce_seen != bulk_pairs_posted) return worked;
       const bool ok = acquire_u32(&ar_ctl->status) == 0;
       {
         std::lock_guard<std::mutex> lock(stats_mu);
@@ -1375,6 +1389,7 @@ struct CollectiveBus::Impl {
                       "poison");
         return true;
       }
+      if (opt.pair_bulk_segments) bulk.bank ^= 1;
       ++bulk.segment;
       if (bulk.segment >= req.bulk_seg_count) {
         if (bulk.phase == 0 && !req.bulk_rs_only) {
@@ -2905,8 +2920,10 @@ struct CollectiveBus::Impl {
             // each post_pair's doorbell WR is the signaled half, so its
             // CQE retires exactly one message.
             if (bus_wr_kind(wcs[i].wr_id) == BusWr::kDoorbell &&
-                pool == BusPool::kBulk)
+                pool == BusPool::kBulk) {
+              ++lane.bulk_retired;
               ++bulk_doorbell_ce_seen;
+            }
           }
           if (n > 0) {
             lane.last_progress = Clock::now();
