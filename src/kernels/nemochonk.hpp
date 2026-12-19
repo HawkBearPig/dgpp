@@ -39,7 +39,7 @@ struct Index {
   const B *k, *v, *idx_k, *idx_q, *weights;
   uint8_t* q8;
   float* folded;
-  int query_stride = 1;  // one index query per accepted prefix
+  int query_stride = 1;  // idx_q and weights have one row per prefix, keys keep all rows
 };
 
 struct WideRead {
@@ -69,7 +69,7 @@ void cast_rows(const float* x, B* out, int count, cudaStream_t);
 void add_columns(const B* wire, const B* shared, B* out, int rows, cudaStream_t);
 // One draft prediction per request. The positions are a valid prefix and
 // negative padding. The picker expects its logits in the last valid row.
-void gather_draft_inputs(const Batch&, const B* residual, const B* query, int32_t* ids, int64_t* last,
+void gather_draft_inputs(const Batch&, const B* residual, const B* normalized, int32_t* ids, int64_t* last,
                          B* x, B* y, int requests, cudaStream_t);
 void scatter_draft_outputs(const int64_t* pos, const B* x, const float* logits, B* states, float* out,
                            int requests, int stride, cudaStream_t);

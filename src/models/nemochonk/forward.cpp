@@ -442,7 +442,20 @@ void sparse(const Weights& r, const Work& w, Batch b, const SparseCache& p, IGem
       {w.x, r["attention.wk.weight"], w.k, 256},
       {w.x, r["attention.wv.weight"], w.v, 256},
       {w.x, r["attention.indexer.wk.weight"], w.idx_k, 128}};
-  if (run.decode && !fill_only) {
+  if (draft_groups) {
+    // Cache all valid keys and values. Only the last accepted hidden state
+    // of each prefix feeds either query, the index weights or the residual.
+    gather_draft_inputs(b, w.shortcut, w.x, w.ids, w.draft_pos, w.residual, w.extra, draft_groups, s);
+    gemm.matmul_group(projections + 1, 3, n, hidden, GemmOut::BF16, hidden, w.gemm, gemm_bytes, s);
+    normalize(w.extra, r["attention.indexer.q_input_norm.weight"], r["attention.indexer.q_input_norm.bias"],
+              w.a, draft_groups, hidden, s);
+    const GemmProduct queries[] = {
+        {w.extra, projections[0].weight, w.q, sparse_heads * 256},
+        {w.a, r["attention.indexer.wq_b.weight"], w.idx_q, 1024}};
+    gemm.matmul_group(queries, 2, draft_groups, hidden, GemmOut::BF16, hidden, w.gemm, gemm_bytes, s);
+    gemm.matmul(w.extra, r["attention.indexer.weights_proj.weight"], w.idx_w, draft_groups, 8, hidden,
+                DType::BF16, GemmOut::BF16, hidden, w.gemm, gemm_bytes, s);
+  } else if (run.decode && !fill_only) {
     gemm.matmul_group(projections, 4, n, hidden, GemmOut::BF16, hidden, w.gemm, gemm_bytes, s);
   } else {
     for (int i = fill_only ? 1 : 0; i < 4; ++i) {
@@ -451,7 +464,7 @@ void sparse(const Weights& r, const Work& w, Batch b, const SparseCache& p, IGem
     }
   }
   normalize(w.idx_k, r["attention.indexer.k_norm.weight"], r["attention.indexer.k_norm.bias"], w.idx_k, n, 128, s);
-  if (select && !fill_only) {
+  if (select && !fill_only && !draft_groups) {
     normalize(w.x, r["attention.indexer.q_input_norm.weight"], r["attention.indexer.q_input_norm.bias"],
               w.a, n, hidden, s);
     matmul(w.a, r["attention.indexer.wq_b.weight"], w.idx_q, 1024);
@@ -460,15 +473,9 @@ void sparse(const Weights& r, const Work& w, Batch b, const SparseCache& p, IGem
   const int stride = draft_groups ? n / draft_groups : 1;
   append(b, p, {w.k, w.v, w.idx_k, w.idx_q, w.idx_w, w.q8, w.folded, stride}, select && !fill_only, s);
   if (fill_only) return;
-  const B* queries = w.q;
   if (draft_groups) {
-    // All accepted keys are visible. Only the last query in each prefix
-    // needs a selector walk and attention. Reuse the projection input and
-    // route IDs until the FFN overwrites them.
-    gather_draft_inputs(b, w.shortcut, w.q, w.ids, w.draft_pos, w.residual, w.x, draft_groups, s);
     b = {w.ids, w.draft_pos, nullptr, 0, draft_groups, 0};
     run.T = draft_groups;
-    queries = w.x;
   }
   if (select) {
     for (int t = 0; t < b.rows; t += 96) {
@@ -482,7 +489,7 @@ void sparse(const Weights& r, const Work& w, Batch b, const SparseCache& p, IGem
   }
   attention_groups(run, [&](int first, int rows, bool warp) {
     constexpr int width = sparse_heads * 256;
-    const auto* q = queries + first * width;
+    const auto* q = w.q + first * width;
     const auto* k = reinterpret_cast<const B*>(p.k);
     const auto* v = reinterpret_cast<const B*>(p.v);
     const auto* selected = w.selected + first * topk;
