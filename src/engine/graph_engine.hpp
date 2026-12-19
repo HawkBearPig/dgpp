@@ -2357,7 +2357,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
       batches.push_back(collect_verdict(req, q, /*batched=*/true, rows_of[q], row0_of[q]));
       committed += static_cast<int>(batches.back().size());
     }
-    note_step_for_lambda(committed, total);
+    note_step_for_lambda(committed, verify_cost_rows(k, total));
     return batches;
   }
 
@@ -2404,11 +2404,12 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
       priority = verify_row_priorities(verify_progress_, reqs, avail, guard_verify_bursts() ? depth_ : 0,
                                        static_cast<double>(lambda_now()) * sched_row_ms_);
     depths->assign(reqs.size(), 0);
+    const auto cost = [&](int drafts) { return verify_cost_rows(fam.requests, fam.requests + drafts); };
     int total = scheduled_verify_rows_batch(confs.data(), n, depth_, avail.data(), sched_row_ms_, lambda_now(),
                                             scales.data(), fam.rows_totals.data(),
                                             static_cast<int>(fam.rows_totals.size()), depths->data(),
                                             priority.empty() ? nullptr : priority.data(),
-                                            h_margins_ ? margins.data() : nullptr);
+                                            h_margins_ ? margins.data() : nullptr, cost);
     if (depth_hook_) {
       total = 0;
       for (int i = 0; i < n; ++i) {
@@ -3232,6 +3233,13 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
     return verify_depth_option_drafts(depth_options_, first_sched_option(), di, depth_);
   }
   bool adapt_chain() const { return ragged_chain() && sched_rows_ && sched_adapt_; }
+  // Use the same replicated cost for choosing a graph and for updating
+  // the rate estimator after its verdict. Never use rank-local timings.
+  double verify_cost_rows(int requests, int total) const {
+    if constexpr (requires { Model::verify_cost_rows(requests, total); })
+      if (adapt_chain() && depth_ == 3) return Model::verify_cost_rows(requests, total);
+    return total;
+  }
   int packed_draft_width(int requests, int total) const {
     if constexpr (ragged_chain())
       if (adapt_chain()) return Model::next_chain_depth(depth_, (total - requests) / requests);
@@ -3296,9 +3304,9 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
   }
   // After an MTP step (scalar or batched, any depth): fold its committed
   // tokens over its modeled time into the adaptive lambda. `rows` is the
-  // step's verify rows over all its slots. Replicated inputs, one fixed
+  // modeled row cost over all its slots. Replicated inputs, one fixed
   // arithmetic: every rank derives the same value.
-  void note_step_for_lambda(int committed, int rows) {
+  void note_step_for_lambda(int committed, double rows) {
     if (!sched_adapt_) return;
     sched_lambda_live_ = verify_lambda_update(sched_lambda_live_, committed, rows, sched_base_ms_,
                                               sched_row_ms_, kSchedLambdaAlpha);

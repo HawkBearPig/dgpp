@@ -1,6 +1,7 @@
 #pragma once
 
 #include <memory>
+#include <stdexcept>
 
 #include "common/image_input.hpp"
 #include "engine/memory_plan.hpp"
@@ -54,6 +55,15 @@ class Model : public SessionModel<Model> {
   // proposal so a stronger prefix can return to full depth on the next pass.
   static constexpr int next_chain_depth(int depth, int verified) {
     return depth == 3 && verified < 2 ? 2 : depth;
+  }
+  // Normalized to the configured cost per row. Larger batches reuse
+  // more expert weights. Above sixteen rows the tensor-core kernels
+  // process another M tile. A third draft and the full output projection
+  // each add a fixed cost at the corresponding graph boundary.
+  static constexpr double verify_cost_rows(int slots, int rows) {
+    if (slots <= 4) return rows;
+    const double verify = rows <= 16 ? rows : 17. + (rows - 16) * 0.7;
+    return verify + (rows >= 3 * slots) + (rows * hidden >= 32 * 5120);
   }
   static int prefill_chunk_tokens() { return chunk_tokens_; }
   static void set_prefill_chunk_tokens(int tokens) {

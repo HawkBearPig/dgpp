@@ -6,6 +6,7 @@
 
 #include "loaders/architecture.hpp"
 #include "loaders/hf_cache.hpp"
+#include "models/nemochonk/forward.hpp"
 #include "models/nemochonk/loader.hpp"
 #include "serve/nemochonk_frontend.hpp"
 #include "text/tool_grammar.hpp"
@@ -54,6 +55,21 @@ void check_tools(const dgpp::text::Tokenizer& tok) {
 }  // namespace
 
 int main(int argc, char** argv) try {
+  using Flash = dgpp::nemo::Model;
+  const int chunk = Flash::prefill_chunk_tokens();
+  for (int size : {1024, 2048, 3072, 4096}) {
+    Flash::set_prefill_chunk_tokens(size);
+    check(Flash::prefill_chunk_tokens() == size, "prefill planning width");
+  }
+  for (int size : {0, 512, 1152, 5120}) {
+    try {
+      Flash::set_prefill_chunk_tokens(size);
+      throw std::runtime_error("invalid prefill width accepted");
+    } catch (const std::invalid_argument&) {
+      check(Flash::prefill_chunk_tokens() == 4096, "invalid width changed planning");
+    }
+  }
+  Flash::set_prefill_chunk_tokens(chunk);
   namespace nemo = dgpp::nemo;
   std::string error;
   const auto path = dgpp::hf::model_dir("mistralai/NemoChonk-Flash-422B-A24B-Preview", &error);
