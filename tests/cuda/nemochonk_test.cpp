@@ -218,8 +218,8 @@ void test_wide() {
     check(x[i] == bf(1.25f + (i % 2 ? .95f : -.95f)), "stream retention and write");
 }
 
-void test_transition() {
-  constexpr int rows = 7, n = hidden * rows;
+void test_transition(int rows) {
+  const int n = hidden * rows;
   Buffer<B> x(3 * n), ref(3 * n), delta(n), extra(n), params(12), w(2 * hidden), y(2 * n), out(2 * n);
   std::mt19937 rng(33);
   const auto fill = [&](B* dst, int len) {
@@ -586,7 +586,8 @@ int main() try {
   test_route_tiles();
   test_relu2_mxfp8();
   test_wide();
-  test_transition();
+  test_transition(7);
+  test_transition(513);
   test_gdp();
   test_experts();
   test_index_gate();

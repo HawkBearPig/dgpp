@@ -96,8 +96,8 @@ __global__ void norm_kernel(const B* x, const B* read, const B* weight, const B*
 
 // Keep the updated BF16 residual in registers through the next read.
 // One block owns all three streams of a token, including both readers
-// at a mixer. Use the original thread-to-column mapping for the RMS sum.
-template <int Readers>
+// at a mixer. At prefill sizes each lane handles two adjacent columns.
+template <int Readers, int Pack>
 __global__ void transition_kernel(B* __restrict__ x, const B* __restrict__ update, const B* __restrict__ extra,
                                    const B* write, const B* retention, WideRead a, WideRead b) {
   dgpp_pdl_wait();
@@ -110,34 +110,71 @@ __global__ void transition_kernel(B* __restrict__ x, const B* __restrict__ updat
     mix[0][s] = f(bf(sigmoid(f(a.read[s]))));
     if constexpr (Readers == 2) mix[1][s] = f(bf(sigmoid(f(b.read[s]))));
   }
-  float v[Readers][count], norm[Readers]{};
-  const int base = blockIdx.x * hidden + threadIdx.x;
+  struct alignas(Pack * sizeof(B)) Vec {
+    B value[Pack];
+  };
+  float v[Readers][count][Pack], norm[Readers][Pack]{};
+  const int base = blockIdx.x * hidden + Pack * threadIdx.x;
 #pragma unroll
   for (int j = 0; j < count; ++j) {
     const int i = base + j * threads;
-    const float u = f(update[i]) + (extra ? f(extra[i]) : 0.f);
-    float sum[Readers]{};
+    const auto u = *reinterpret_cast<const Vec*>(update + i);
+    const auto e = extra ? *reinterpret_cast<const Vec*>(extra + i) : Vec{};
+    float sum[Readers][Pack]{};
 #pragma unroll
     for (int s = 0; s < 3; ++s) {
-      B& elem = x[s * gridDim.x * hidden + i];
-      elem = bf(fmaf(u, add[s], f(elem) * keep[s]));
+      auto* addr = reinterpret_cast<Vec*>(x + s * gridDim.x * hidden + i);
+      Vec elem = *addr;
 #pragma unroll
-      for (int r = 0; r < Readers; ++r) sum[r] = fmaf(mix[r][s], f(elem), sum[r]);
+      for (int t = 0; t < Pack; ++t) {
+        const float delta = f(u.value[t]) + f(e.value[t]);
+        elem.value[t] = bf(fmaf(delta, add[s], f(elem.value[t]) * keep[s]));
+#pragma unroll
+        for (int r = 0; r < Readers; ++r)
+          sum[r][t] = fmaf(mix[r][s], f(elem.value[t]), sum[r][t]);
+      }
+      *addr = elem;
     }
 #pragma unroll
-    for (int r = 0; r < Readers; ++r) {
-      v[r][j] = f(bf(sum[r]));
-      norm[r] = fmaf(v[r][j], v[r][j], norm[r]);
-    }
+    for (int r = 0; r < Readers; ++r)
+#pragma unroll
+      for (int t = 0; t < Pack; ++t) {
+        const float q = f(bf(sum[r][t]));
+        v[r][j][t] = q;
+        norm[r][t] = fmaf(q, q, norm[r][t]);
+      }
   }
 #pragma unroll
   for (int r = 0; r < Readers; ++r) {
     const auto dst = r ? b : a;
-    const float scale = rsqrtf(reduce_block(norm[r]) / hidden + 1.e-5f);
+    float squares;
+    if constexpr (Pack == 1) {
+      squares = reduce_block(norm[r][0]);
+    } else {
+      // Reproduce the 256-thread RMS tree. The two elements in a lane
+      // meet only at its last XOR (distance 1 in the scalar layout).
+      __shared__ float warp_sums[8];
+#pragma unroll
+      for (int i = 8; i; i >>= 1)
+#pragma unroll
+        for (int t = 0; t < Pack; ++t)
+          norm[r][t] += __shfl_xor_sync(0xffffffff, norm[r][t], i);
+      if (threadIdx.x % 16 == 0) warp_sums[threadIdx.x / 16] = norm[r][0] + norm[r][1];
+      __syncthreads();
+      const int lane = threadIdx.x % 32;
+      const float partial = lane < 8 ? warp_sums[lane] : 0.f;
+      __syncthreads();
+      squares = reduce_warp(partial);
+    }
+    const float scale = rsqrtf(squares / hidden + 1.e-5f);
 #pragma unroll
     for (int j = 0; j < count; ++j) {
-      const int d = threadIdx.x + j * threads;
-      dst.out[blockIdx.x * hidden + d] = bf(v[r][j] * scale * f(dst.weight[d]) + 0.f);
+      const int d = Pack * threadIdx.x + j * threads;
+      const auto weight = *reinterpret_cast<const Vec*>(dst.weight + d);
+      Vec out;
+#pragma unroll
+      for (int t = 0; t < Pack; ++t) out.value[t] = bf(v[r][j][t] * scale * f(weight.value[t]) + 0.f);
+      *reinterpret_cast<Vec*>(dst.out + blockIdx.x * hidden + d) = out;
     }
   }
 }
@@ -423,8 +460,13 @@ void gdp(const Batch& b, const Gdp& g, B* out, cudaStream_t s) {
 }
 void wide_transition(B* residual, const B* update, const B* extra, const B* write, const B* retention,
                      int rows, cudaStream_t s, WideRead a, WideRead b) {
-  if (b.out) transition_kernel<2><<<rows, 256, 0, s>>>(residual, update, extra, write, retention, a, b);
-  else transition_kernel<1><<<rows, 256, 0, s>>>(residual, update, extra, write, retention, a, b);
+  if (rows >= 512) {
+    if (b.out) transition_kernel<2, 2><<<rows, 128, 0, s>>>(residual, update, extra, write, retention, a, b);
+    else transition_kernel<1, 2><<<rows, 128, 0, s>>>(residual, update, extra, write, retention, a, b);
+  } else {
+    if (b.out) transition_kernel<2, 1><<<rows, 256, 0, s>>>(residual, update, extra, write, retention, a, b);
+    else transition_kernel<1, 1><<<rows, 256, 0, s>>>(residual, update, extra, write, retention, a, b);
+  }
   DGPP_CUDA_OK(cudaGetLastError());
 }
 void wide_read(const B* x, const B* r, const B* w, B* out, int rows, cudaStream_t s,
