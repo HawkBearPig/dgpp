@@ -85,6 +85,54 @@ __global__ void norm_kernel(const B* x, const B* read, const B* weight, const B*
   }
 }
 
+// Keep the updated BF16 residual in registers through the next read.
+// One block owns all three streams of a token, including both readers
+// at a mixer. Use the original thread-to-column mapping for the RMS sum.
+template <int Readers>
+__global__ void transition_kernel(B* __restrict__ x, const B* __restrict__ update, const B* __restrict__ extra,
+                                   const B* write, const B* retention, WideRead a, WideRead b) {
+  dgpp_pdl_wait();
+  constexpr int threads = 256, count = hidden / threads;
+  float keep[3], add[3], mix[Readers][3];
+#pragma unroll
+  for (int s = 0; s < 3; ++s) {
+    keep[s] = fmaf(-0.1f, sigmoid(-f(retention[s])), 1.f);
+    add[s] = 2.f * sigmoid(f(write[s]));
+    mix[0][s] = f(bf(sigmoid(f(a.read[s]))));
+    if constexpr (Readers == 2) mix[1][s] = f(bf(sigmoid(f(b.read[s]))));
+  }
+  float v[Readers][count], norm[Readers]{};
+  const int base = blockIdx.x * hidden + threadIdx.x;
+#pragma unroll
+  for (int j = 0; j < count; ++j) {
+    const int i = base + j * threads;
+    const float u = f(update[i]) + (extra ? f(extra[i]) : 0.f);
+    float sum[Readers]{};
+#pragma unroll
+    for (int s = 0; s < 3; ++s) {
+      B& elem = x[s * gridDim.x * hidden + i];
+      elem = bf(fmaf(u, add[s], f(elem) * keep[s]));
+#pragma unroll
+      for (int r = 0; r < Readers; ++r) sum[r] = fmaf(mix[r][s], f(elem), sum[r]);
+    }
+#pragma unroll
+    for (int r = 0; r < Readers; ++r) {
+      v[r][j] = f(bf(sum[r]));
+      norm[r] = fmaf(v[r][j], v[r][j], norm[r]);
+    }
+  }
+#pragma unroll
+  for (int r = 0; r < Readers; ++r) {
+    const auto dst = r ? b : a;
+    const float scale = rsqrtf(reduce_block(norm[r]) / hidden + 1.e-5f);
+#pragma unroll
+    for (int j = 0; j < count; ++j) {
+      const int d = threadIdx.x + j * threads;
+      dst.out[blockIdx.x * hidden + d] = bf(v[r][j] * scale * f(dst.weight[d]) + 0.f);
+    }
+  }
+}
+
 __global__ void write_kernel(B* residual, const B* update, const B* extra, const B* write, const B* retention) {
   dgpp_pdl_wait();
   const int d = blockIdx.x * 256 + threadIdx.x;
@@ -292,6 +340,12 @@ void gdp(const Batch& b, const Gdp& g, B* out, cudaStream_t s) {
   coefficient_kernel<<<(b.rows * heads + 127) / 128, 128, 0, s>>>(g, b.rows * heads);
   recur_kernel<<<dim3(heads * 8, b.count), 256, 0, s>>>(b, g, out);
   gate_kernel<<<b.rows * heads, 64, 0, s>>>(g, out);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+void wide_transition(B* residual, const B* update, const B* extra, const B* write, const B* retention,
+                     int rows, cudaStream_t s, WideRead a, WideRead b) {
+  if (b.out) transition_kernel<2><<<rows, 256, 0, s>>>(residual, update, extra, write, retention, a, b);
+  else transition_kernel<1><<<rows, 256, 0, s>>>(residual, update, extra, write, retention, a, b);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 void wide_read(const B* x, const B* r, const B* w, B* out, int rows, cudaStream_t s,

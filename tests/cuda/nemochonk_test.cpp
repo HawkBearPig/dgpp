@@ -159,6 +159,33 @@ void test_wide() {
     check(x[i] == bf(1.25f + (i % 2 ? .95f : -.95f)), "stream retention and write");
 }
 
+void test_transition() {
+  constexpr int rows = 7, n = hidden * rows;
+  Buffer<B> x(3 * n), ref(3 * n), delta(n), extra(n), params(12), w(2 * hidden), y(2 * n), out(2 * n);
+  std::mt19937 rng(33);
+  const auto fill = [&](B* dst, int len) {
+    for (int i = 0; i < len; ++i) dst[i] = bf(std::uniform_real_distribution<float>(-3.f, 3.f)(rng));
+  };
+  fill(delta, n);
+  fill(extra, n);
+  fill(params, 12);
+  fill(w, 2 * hidden);
+  for (int count : {1, 2}) {
+    for (bool add : {false, true}) {
+      fill(x, 3 * n);
+      std::copy_n(x.ptr, 3 * n, ref.ptr);
+      const B* other = add ? extra.ptr : nullptr;
+      const WideRead a{params + 6, w, out}, b{params + 9, w + hidden, count == 2 ? out + n : nullptr};
+      wide_write(ref, delta, other, params, params + 3, rows, nullptr);
+      wide_read(ref, a.read, a.weight, y, rows, nullptr, b.read, b.weight, count == 2 ? y + n : nullptr);
+      wide_transition(x, delta, other, params, params + 3, rows, nullptr, a, b);
+      sync();
+      check(!std::memcmp(x.ptr, ref.ptr, 3 * n * sizeof(B)), "fused residual update");
+      check(!std::memcmp(out.ptr, y.ptr, count * n * sizeof(B)), "fused residual readers");
+    }
+  }
+}
+
 void test_gdp() {
   constexpr int n = 67, q = heads * 128, k = 3 * q, v = heads * 192;
   Buffer<int32_t> ids(n), spans(4);
@@ -401,6 +428,7 @@ int main() try {
   test_route_tiles();
   test_relu2_mxfp8();
   test_wide();
+  test_transition();
   test_gdp();
   test_experts();
   test_draft_selection();

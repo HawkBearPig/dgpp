@@ -42,6 +42,12 @@ struct Index {
   int query_stride = 1;  // one index query per accepted prefix
 };
 
+struct WideRead {
+  const B *read, *weight;
+  B* out;
+};
+void wide_transition(B* residual, const B* update, const B* extra, const B* write, const B* retention,
+                     int rows, cudaStream_t s, WideRead a, WideRead b);
 void wide_read(const B* residual, const B* read, const B* weight, B* out, int rows, cudaStream_t,
                const B* read2 = nullptr, const B* weight2 = nullptr, B* out2 = nullptr);
 void wide_write(B* residual, const B* update, const B* extra, const B* write, const B* retention,

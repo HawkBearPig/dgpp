@@ -635,17 +635,30 @@ Model::Outputs Model::run_rows(const RowRun& run) {
   int rec = 0, idx = 0;
   B* prepared = nullptr;
   const Columns columns(boundary_, rank_, n, run.capture);
+  // At prefill widths one block per token is enough to retain all
+  // three streams through the next read. Decode needs the wider grid.
+  const bool fuse = n >= 128;
+  const auto readers = [&](int i) -> std::pair<WideRead, WideRead> {
+    if (i == layers) return {{globals["wide_residual_readout.read_logit"], globals["norm.weight"], h_}, {}};
+    const auto& r = impl_->weights[i];
+    const std::string branch = pattern[i] == 'M' || pattern[i] == '*' ? "attention" : "ffn";
+    WideRead shortcut{};
+    if (pattern[i + 1] == 'E') {
+      const auto& moe = impl_->weights[i + 1];
+      shortcut = {moe["shortcut_moe_reader.read_logit"], moe["shortcut_moe_pre_norm.weight"], w.shortcut};
+    }
+    return {{r[branch + "_connection.reader.read_logit"], r[branch + "_norm.weight"], w.x}, shortcut};
+  };
+  const auto read = [&](int i) {
+    const auto [a, b] = readers(i);
+    wide_read(w.residual, a.read, a.weight, a.out, n, s, b.read, b.weight, b.out);
+  };
+  read(0);
   for (int i = 0; i < layers; ++i) {
     const auto& r = impl_->weights[i];
     const char kind = pattern[i];
     const bool mixer = kind == 'M' || kind == '*';
     const std::string branch = mixer ? "attention" : "ffn";
-    // Both readers see the same pre-mixer residual. Place their independent
-    // reductions in one grid so a short verification occupies twice as many SMs.
-    const auto* moe = pattern[i + 1] == 'E' ? &impl_->weights[i + 1] : nullptr;
-    wide_read(w.residual, r[branch + "_connection.reader.read_logit"], r[branch + "_norm.weight"], w.x, n, s,
-              moe ? (*moe)["shortcut_moe_reader.read_logit"] : nullptr,
-              moe ? (*moe)["shortcut_moe_pre_norm.weight"] : nullptr, moe ? w.shortcut : nullptr);
     B* update = nullptr;
     B* extra = nullptr;
     if (mixer) {
@@ -708,14 +721,20 @@ Model::Outputs Model::run_rows(const RowRun& run) {
       prepared = nullptr;
       if (kind == 'E') extra = w.extra;
     }
-    wide_write(w.residual, update, extra, r[branch + "_connection.writer.write_logit"],
-               r[branch + "_connection.writer.discount.retention_logit"], n, s);
+    const auto* write = r[branch + "_connection.writer.write_logit"];
+    const auto* keep = r[branch + "_connection.writer.discount.retention_logit"];
+    if (fuse) {
+      const auto [a, b] = readers(i + 1);
+      wide_transition(w.residual, update, extra, write, keep, n, s, a, b);
+    } else {
+      wide_write(w.residual, update, extra, write, keep, n, s);
+      read(i + 1);
+    }
     if (run.capture_layers) {
       auto& snapshot = out.layer_states.emplace_back(size_t(n) * hidden * 3);
       DGPP_CUDA_OK(cudaMemcpyAsync(snapshot.data(), w.residual, 3 * row_bytes, cudaMemcpyDeviceToHost, s));
     }
   }
-  wide_read(w.residual, globals["wide_residual_readout.read_logit"], globals["norm.weight"], h_, n, s);
   store_run_draft_hidden(run, input, h_);
   const bool packed = project_head_rows(run, [&](int from, int to, int count) {
     gemm.matmul(h_ + from * hidden, globals["output.weight"], logits_ + size_t(to) * lm_vocab_count_,
