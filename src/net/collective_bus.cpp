@@ -4068,10 +4068,9 @@ bool CollectiveBus::start(std::string* error) {
         *error = "bus bring-up failed on at least one lane (see log)";
         return false;
       }
-  // A world without a switch paces for one PCIe function and the most
-  // peers a device carries. Every rank reads both off the same table, the
-  // ranks with no peer device of their own included, and the engine thread
-  // that paces has not started yet.
+  // Every rank sees the same peer counts, including ranks with no peer
+  // device of their own. Account for forwarded traffic on the busiest
+  // cable before the engine thread starts pacing bulk sends.
   if (impl.split_world && impl.pace_port_gbps > 0) {
     impl.opt.bulk_pace_gbps = bus_derived_bulk_pace_gbps(impl.pace_port_gbps, opt.world_size,
                                                          opt.lane_devices.size(), impl.split_peers);
