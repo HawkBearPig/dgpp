@@ -7,6 +7,7 @@
 #include <utility>
 
 #include "loaders/minijson.hpp"
+#include "text/glimmer_tool_grammar.hpp"
 #include "text/inkling_tool_grammar.hpp"
 #include "text/json_call_schema.hpp"
 #include "text/minimax_tool_grammar.hpp"
@@ -314,6 +315,12 @@ GrammarState::GrammarState(const GrammarVocab* vocab, GrammarSpec spec,
     inkling_ = std::make_shared<InklingToolGrammar>(vocab_, spec_);
     return;
   }
+  if (vocab_ != nullptr && vocab_->markers().tool_format() == ToolFormat::kGlimmer) {
+    if (vocab_->eos_ids().empty())
+      throw std::invalid_argument("GrammarState: an active grammar needs a vocabulary with an EOS id");
+    glimmer_ = std::make_shared<GlimmerToolGrammar>(vocab_, spec_);
+    return;
+  }
   think_openable_ = model_may_open_thinking && !prompt_opens_thinking && vocab_ != nullptr &&
                     vocab_->markers().think_open.available() && vocab_->markers().think_close.available();
   if (spec_.has_json()) {
@@ -406,6 +413,7 @@ const GrammarArg* GrammarState::current_arg() const {
 const char* GrammarState::state_name() const {
   if (!active()) return dead_ ? "dead" : "inactive";
   if (inkling_) return inkling_->state_name();
+  if (glimmer_) return glimmer_->state_name();
   if (minimax_ && state_ == State::kTop) return minimax_->state_name();
   switch (state_) {
     case State::kThink: return "think";
@@ -985,6 +993,10 @@ void GrammarState::mask(TokenMask* out) const {
     inkling_->mask(out);
     return;
   }
+  if (glimmer_) {
+    glimmer_->mask(out);
+    return;
+  }
   if (compact_xml_text_state()) {
     compact_xml_mask(out);
     return;
@@ -1309,6 +1321,7 @@ bool GrammarState::keys_possible_for(const std::string& name) const {
 bool GrammarState::allows(int64_t id) const {
   if (!active()) return true;
   if (inkling_) return inkling_->allows(id);
+  if (glimmer_) return glimmer_->allows(id);
   if (compact_xml_text_state()) {
     TokenMask m;
     mask(&m);
@@ -1378,6 +1391,13 @@ void GrammarState::advance(int64_t id) {
     inkling_->advance(id);
     calls_ = inkling_->calls();
     if (inkling_->done()) state_ = State::kDone;
+    return;
+  }
+  if (glimmer_) {
+    if (glimmer_.use_count() != 1) glimmer_ = std::make_shared<GlimmerToolGrammar>(*glimmer_);
+    glimmer_->advance(id);
+    calls_ = glimmer_->calls();
+    if (glimmer_->done()) state_ = State::kDone;
     return;
   }
   if (compact_xml_text_state()) {

@@ -301,6 +301,7 @@ add_library(dgpp_text STATIC
   src/text/tool_grammar.cpp
   src/text/minimax_tool_grammar.cpp
   src/text/inkling_tool_grammar.cpp
+  src/text/glimmer_tool_grammar.cpp
   src/text/json_call_schema.cpp
   src/text/call_text.cpp
   src/text/string_constraint.cpp
@@ -1180,6 +1181,7 @@ add_executable(unit_tests
   tests/unit/ergo_text_test.cpp
   tests/unit/minimax_tool_test.cpp
   tests/unit/inkling_tool_test.cpp
+  tests/unit/glimmer_tool_test.cpp
   tests/unit/json_call_grammar_test.cpp
   tests/unit/call_text_test.cpp
   tests/unit/tool_grammar_test.cpp

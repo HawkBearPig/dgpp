@@ -2,6 +2,7 @@
 #include "serve/api_name.hpp"
 #include "serve/image_inputs.hpp"
 #include "text/dsv41_prompt.hpp"
+#include "text/glimmer_tool_grammar.hpp"
 #include "text/inkling_tool_grammar.hpp"
 #include "text/json_call_schema.hpp"
 #include "text/minimax_tool_grammar.hpp"
@@ -1469,6 +1470,12 @@ bool GenerationService::parse_chat(const dgpp::minijson::Value& body, PreparedRe
             // request boundary, before a worker or a peer rank configures it.
             dgpp::text::InklingToolGrammar validate(nullptr, one);
           }
+          if (markers_.tool_format() == dgpp::text::ToolFormat::kGlimmer) {
+            GrammarSpec one;
+            one.mode = GrammarSpec::Mode::kAuto;
+            one.tools.push_back(g.tools.back());
+            dgpp::text::GlimmerToolGrammar validate(nullptr, one);
+          }
           if (markers_.tool_format() == dgpp::text::ToolFormat::kMiniMax) {
             GrammarSpec one;
             one.tools.push_back(g.tools.back());
@@ -2029,6 +2036,10 @@ bool GenerationService::parse_chat(const dgpp::minijson::Value& body, PreparedRe
   if (effort.has_value())
     globals.push_back(
         Member{"reasoning_effort", Value::make_owned_string(*effort)});
+  if (markers_.tool_format() == dgpp::text::ToolFormat::kGlimmer && plan->grammar.has_json() &&
+      !plan->grammar.json_schema.empty()) {
+    if (const Value* rf = body.find("response_format")) globals.push_back(Member{"response_format", *rf});
+  }
   for (Member& m : extra) globals.push_back(std::move(m));
   plan->globals = Value::make_object(std::move(globals));
   plan->tools_requested = have_tools;

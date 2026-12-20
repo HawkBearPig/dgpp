@@ -32,9 +32,10 @@ Use `/v1/chat/completions` with the model ID
 `reasoning_effort` values `low`, `medium`, `high` and `xhigh` (default).
 It has no thinking-off switch. The service routes private messages to
 `reasoning_content`, visible commentary and replies to `content`, and
-ATEM invocations to `tool_calls`. Automatic tool choice is available.
-Forced calls and schema-constrained generation are unavailable.
-The raw completion endpoint accepts unformatted prompts.
+ATEM invocations to `tool_calls`. Automatic, `none`, `required`, named
+`tool_choice`, `parallel_tool_calls`, custom tool grammars, and
+`response_format` (`json_object` and `json_schema`) are enforced through
+constrained decoding. The raw completion endpoint accepts unformatted prompts.
 
 Send images as inline PNG, JPEG or WebP data URIs in `image_url` parts.
 The server limits an image to 1,024 merged visual tokens (256 at low

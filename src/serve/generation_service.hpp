@@ -462,8 +462,7 @@ class GenerationService : public HttpHandler,
   // The same mask guarantees a JSON answer (response_format json_object and
   // json_schema).
   bool constraints_available() const {
-    return tool_calls_available() && markers_.tool_format() != dgpp::text::ToolFormat::kGlimmer &&
-           engine_->supports_constraints();
+    return tool_calls_available() && engine_->supports_constraints();
   }
 
  private:
