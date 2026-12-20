@@ -3,6 +3,20 @@
 The history by milestone. `PLAN.md` has the milestones' exit gates;
 project procedures and design guidance live in `docs/`.
 
+## v0.4.11 — 2026-12-20
+
+- Add [Avifenesh DeepSeek-V4.1-Flash-1214 EXL3 2.8 bpw](docs/model_cards/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw.md)
+  on two and four DGX Sparks. Load the mixed-width experts directly.
+  The deployment downloader also prepares the two Engram shards from
+  DeepSeek's 1214 release.
+- On two nodes, vary the number of DSpark proposals per greedy request
+  and overlap direct reads of local Engram pages with scale lookups.
+  Keep every selected expert and verify drafts with the full target head.
+- The [campaigns](docs/model_cards/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw.md#measured-performance)
+  measured 90.7 code decode tokens/s on two nodes and 136.2 on four
+  with one client. Cold 32K prefill took 11.746 and 9.623 seconds
+  respectively.
+
 ## v0.4.10 — 2026-12-19
 
 - Add [Muse Glimmer 1.5 30B NVFP4](docs/model_cards/Muse-Glimmer-1.5-30B-NVFP4.md)

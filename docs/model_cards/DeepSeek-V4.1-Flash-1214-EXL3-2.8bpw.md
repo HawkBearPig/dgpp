@@ -74,6 +74,55 @@ scales and projections for Engram layers 1 and 14. The engine maps the
 tables and keeps the projections resident. See the [port plan](../deepseek_v41_avifenesh_plan.md)
 for tensor layouts and validation details.
 
+## Measured performance
+
+The December 20 campaigns used the templates above at source `a83eed38a513`.
+The [benchmark tables](../benchmarks.md#serving-performance) record the
+server hash, wall rates and long-context measurements.
+
+The table shows aggregate decode tokens per second, counting engine
+decode steps only. Each cell is the median of three runs with a 256-token
+output cap. Code uses the shared Python completion format. Prose, JSON,
+math and chat use the chat endpoint with thinking disabled. C counts
+clients. At C8 on two nodes, four requests can decode at once and four
+wait for a slot.
+
+| Nodes | Class | C1 | C2 | C4 | C8 | C16 |
+|---:|---|---:|---:|---:|---:|---:|
+| 2 | Prose | 54.1 | 72.9 | 96.6 | 95.5 | — |
+| 2 | Code | 90.7 | 119.4 | 159.4 | 155.3 | — |
+| 2 | JSON | 98.6 | 150.5 | 168.0 | 171.9 | — |
+| 2 | Math | 85.5 | 132.5 | 145.8 | 145.2 | — |
+| 2 | Chat | 57.7 | 78.6 | 107.9 | 108.4 | — |
+| 4 | Prose | 84.2 | 121.5 | 167.0 | 224.7 | 279.7 |
+| 4 | Code | 136.2 | 190.7 | 275.5 | 319.0 | 421.4 |
+| 4 | JSON | 163.3 | 230.5 | 256.8 | 351.4 | 410.2 |
+| 4 | Math | 144.7 | 213.9 | 227.0 | 294.1 | 398.9 |
+| 4 | Chat | 84.1 | 124.0 | 180.6 | 233.1 | 299.6 |
+
+Cold engine prefill in seconds, median of three uncached prompts at
+each approximate target length.
+
+| Nodes | 512 | 2K | 8K | 32K |
+|---:|---:|---:|---:|---:|
+| 2 | 0.482 | 1.075 | 3.352 | 11.746 |
+| 4 | 0.361 | 0.745 | 2.549 | 9.623 |
+
+Each template also ran the [quality evaluation](../benchmarks.md#quality-and-correctness)
+with temperature zero and low reasoning effort. The scores count passes
+within the standard output cap. The longer retries are reported separately
+in the benchmark tables.
+
+| Nodes | HumanEval | GSM8K | Schema extraction |
+|---:|---:|---:|---:|
+| 2 | 157/164 | 291/300 | 100/100 |
+| 4 | 158/164 | 293/300 | 100/100 |
+
+All nine API checks passed on each deployment. The greedy replies
+matched plain decoding on three repetitions of each of the five
+classes. The isolation probe returned the same reply alone and with
+the other slots occupied.
+
 ## Validation on DGX Spark
 
 On 2026-12-20 the initial two- and four-node templates served the revisions
