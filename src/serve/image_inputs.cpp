@@ -42,7 +42,7 @@ double lanczos3(double x) {
   const double a = x * 3.141592653589793;
   return (std::sin(a) / a) * (std::sin(a / 3) / (a / 3));
 }
-std::vector<Filter> filters(int src, int dst, bool lanczos) {
+std::vector<Filter> filters(int src, int dst, bool lanczos, bool pillow) {
   const double radius = lanczos ? 3 : 2;
   std::vector<Filter> out;
   const double scale = static_cast<double>(src) / dst, support = std::max(1.0, scale);
@@ -58,21 +58,30 @@ std::vector<Filter> filters(int src, int dst, bool lanczos) {
       f.weights.push_back(w);
       sum += w;
     }
-    for (auto& w : f.weights) w /= sum;
+    for (auto& w : f.weights) {
+      w /= sum;
+      // Pillow's 8-bit RGB path rounds each coefficient to 22 fractional
+      // bits before convolution. A double represents these products exactly.
+      if (pillow) w = std::round(w * (1 << 22)) / (1 << 22);
+    }
     out.push_back(std::move(f));
   }
   return out;
 }
-// Fill a zeroed canvas of cw*ch pixels from the (sw*sh) source's content box,
-// the padded remainder staying black.
-void resample(const uint8_t* rgb, int sw, int sh, uint8_t* dst, int cw, int ch, int dw, bool lanczos = false) {
+// Write the cw*ch content rectangle, leaving the caller's padding untouched.
+void resample(const uint8_t* rgb, int sw, int sh, uint8_t* dst, int cw, int ch, int dw,
+              bool lanczos = false, bool pillow = false) {
   if (cw == sw && ch == sh) {
     for (int y = 0; y < ch; ++y)
       std::copy_n(rgb + static_cast<size_t>(y) * sw * 3, cw * 3,
                   dst + static_cast<size_t>(y) * dw * 3);
     return;
   }
-  const auto fx = filters(sw, cw, lanczos), fy = filters(sh, ch, lanczos);
+  const auto fx = filters(sw, cw, lanczos, pillow), fy = filters(sh, ch, lanczos, pillow);
+  // Pillow's RGB filter stores integer pixels after each axis.
+  const auto pixel = [pillow](double value) {
+    return std::clamp(pillow ? std::floor(value + 0.5) : std::nearbyint(value), 0.0, 255.0);
+  };
   std::vector<float> tmp(static_cast<size_t>(sh) * cw * 3);
   for (int y = 0; y < sh; ++y)
     for (int x = 0; x < cw; ++x)
@@ -80,7 +89,7 @@ void resample(const uint8_t* rgb, int sw, int sh, uint8_t* dst, int cw, int ch, 
         double sum = 0;
         for (size_t j = 0; j < fx[x].weights.size(); ++j)
           sum += fx[x].weights[j] * rgb[(static_cast<size_t>(y) * sw + fx[x].first + j) * 3 + c];
-        tmp[(static_cast<size_t>(y) * cw + x) * 3 + c] = static_cast<float>(sum);
+        tmp[(static_cast<size_t>(y) * cw + x) * 3 + c] = static_cast<float>(pillow ? pixel(sum) : sum);
       }
   for (int y = 0; y < ch; ++y)
     for (int x = 0; x < cw; ++x)
@@ -89,7 +98,7 @@ void resample(const uint8_t* rgb, int sw, int sh, uint8_t* dst, int cw, int ch, 
         for (size_t j = 0; j < fy[y].weights.size(); ++j)
           sum += fy[y].weights[j] * tmp[((fy[y].first + j) * cw + x) * 3 + c];
         dst[(static_cast<size_t>(y) * dw + x) * 3 + c] =
-            static_cast<uint8_t>(std::clamp(std::nearbyint(sum), 0.0, 255.0));
+            static_cast<uint8_t>(pixel(sum));
       }
 }
 // Python's round() on the integer/factor ratio: exact ties go to the even
@@ -142,12 +151,59 @@ static ImageInput pixtral_image(const uint8_t* rgb, int w, int h, int max_tokens
   return out;
 }
 
+// Flash-1214 inference/image_processor.py. Fit the patch canvas to the
+// span budget (one learned newline per merged row, two outer delimiters),
+// then center the aspect-preserving resize on gray as in ImageOps.pad.
+static ImageInput dsv41_image(const uint8_t* rgb, int sw, int sh, int limit) {
+  constexpr int p = kDsv41Patch, cell = kDsv41ImageGrid;
+  if (limit < 4) throw std::invalid_argument("DeepSeek image budget too small");
+  int w = sw, h = sh;
+  if (w * h < kDsv41MinPixels) {
+    const double factor = std::sqrt(double(kDsv41MinPixels) / (w * h));
+    w = int(w * factor);
+    h = int(h * factor);
+  }
+  ImageInput im;
+  im.grid = cell;
+  im.width = (w + p - 1) / p * p;
+  im.height = (h + p - 1) / p * p;
+  if (dsv41_image_tokens(im.width, im.height) > limit) {
+    const double aspect = double(h) / w;
+    const double cols = std::sqrt((limit - 2) / aspect + 0.25) - 0.5;
+    const double rows = cols * aspect;
+    if (cols < 1) {
+      im.width = cell;
+      im.height = (limit - 2) / 2 * cell;
+    } else if (rows < 1) {
+      im.width = (limit - 3) * cell;
+      im.height = cell;
+    } else {
+      const double scale = std::min(std::floor(cols) * cell / w, std::floor(rows) * cell / h);
+      im.width = int(w * scale / p) * p;
+      im.height = int(h * scale / p) * p;
+    }
+  }
+  im.tokens = static_cast<int>(dsv41_image_tokens(im.width, im.height));
+  if (im.width < 1 || im.height < 1 || im.tokens > limit)
+    throw std::invalid_argument("DeepSeek image does not fit token budget");
+  int cw = im.width, ch = im.height;
+  const double ratio = double(sw) / sh;
+  if (ratio > double(cw) / ch) ch = std::max(1, round_to_even(double(sh) / sw * cw));
+  else if (ratio < double(cw) / ch) cw = std::max(1, round_to_even(ch * ratio));
+  const int left = round_to_even((im.width - cw) * 0.5);
+  const int top = round_to_even((im.height - ch) * 0.5);
+  im.rgb.resize(size_t(im.width) * im.height * 3, 127);
+  resample(rgb, sw, sh, im.rgb.data() + (top * im.width + left) * 3, cw, ch, im.width, false, true);
+  return im;
+}
+
 ImageInput resize_image(const uint8_t* rgb, int width, int height, const ImagePreprocess& pp) {
   const int g = pp.grid;
   if (!rgb || width < 1 || height < 1 || width > 16384 || height > 16384 ||
       !image_grid_supported(g) || pp.min_tokens < 1 || pp.min_tokens > pp.max_tokens ||
       pp.max_tokens > (pp.pixtral ? kPixtralTokens : kMaxImageTokens))
     throw std::invalid_argument("image dimensions or token budget exceed supported limits");
+  if (g == kDsv41ImageGrid) return dsv41_image(rgb, width, height, pp.max_tokens);
   if (pp.pixtral) return pixtral_image(rgb, width, height, pp.max_tokens);
   ImageInput out;
   out.grid = g;
@@ -296,7 +352,7 @@ void composite_on_checkerboard(const uint8_t* rgba, int width, int height, uint8
 // or on the checkerboard for a family whose processor does.
 namespace {
 void decode_webp_rgb(const std::string& data, std::vector<uint8_t>* rgb, int* width, int* height,
-                     bool checkerboard) {
+                     bool checkerboard, bool drop_alpha) {
   simplewebp* image = nullptr;
   if (simplewebp_load_from_memory(const_cast<char*>(data.data()), data.size(), nullptr, &image) !=
           SIMPLEWEBP_NO_ERROR ||
@@ -328,7 +384,7 @@ void decode_webp_rgb(const std::string& data, std::vector<uint8_t>* rgb, int* wi
     for (int c = 0; c < 3; ++c) {
       const uint32_t v = rgba[i * 4 + c];
       (*rgb)[i * 3 + c] =
-          static_cast<uint8_t>(a == 255 ? v : (v * a + 255 * (255 - a) + 127) / 255);
+          static_cast<uint8_t>(drop_alpha || a == 255 ? v : (v * a + 255 * (255 - a) + 127) / 255);
     }
   }
   *width = static_cast<int>(w);
@@ -368,7 +424,7 @@ ImageInput prepare_image(const minijson::Value& value, const std::string& param,
     int w = 0, h = 0, channels = 0;
     if (webp) {
       std::vector<uint8_t> rgb;
-      decode_webp_rgb(data, &rgb, &w, &h, spec.checkerboard_alpha);
+      decode_webp_rgb(data, &rgb, &w, &h, spec.checkerboard_alpha, spec.grid == kDsv41ImageGrid);
       return resize_image(rgb.data(), w, h, spec);
     }
     const auto* bytes = reinterpret_cast<const stbi_uc*>(data.data());

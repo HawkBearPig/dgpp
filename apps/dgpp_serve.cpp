@@ -846,8 +846,8 @@ struct Dsv41Family final : ServeFamily {
   std::string ckpt;
   std::vector<int64_t> eos;
   std::unique_ptr<dgpp::Dsv41Model> model;
-  Dsv41Family(const std::string& checkpoint, int index_topk, int candidate_topk_blocks, int candidate_block_size)
-      : cfg(dgpp::Dsv41TextConfig::from_json_file((fs::path(checkpoint) / "config.json").string())),
+  Dsv41Family(const std::string& checkpoint, std::string_view model_id, int index_topk, int candidate_topk_blocks, int candidate_block_size)
+      : cfg(dgpp::Dsv41TextConfig::from_json_file((fs::path(checkpoint) / "config.json").string(), model_id)),
         ckpt(checkpoint), eos{cfg.eos_token_id} {
     // The deployment's index budget (engine.index_topk / candidate_topk_blocks /
     // candidate_block_size, 2026-10-18) replaces the checkpoint's before the
@@ -1814,7 +1814,7 @@ struct Qwen35Family final : ServeFamily {
   }
 };
 
-std::unique_ptr<ServeFamily> make_family(const std::string& ckpt, int world,
+std::unique_ptr<ServeFamily> make_family(const std::string& ckpt, std::string_view model_id, int world,
                                          dgpp::LatentFormat kv_format,
                                          const std::optional<dgpp::RopeScaling>& rope_scaling,
                                          bool fp8_head_mma, int index_topk, int candidate_topk_blocks,
@@ -1831,7 +1831,7 @@ std::unique_ptr<ServeFamily> make_family(const std::string& ckpt, int world,
         "engine.loop_guidance* are the looped family's (inkling2_loop); this checkpoint's family runs every layer "
         "once");
   if (arch == dgpp::ModelArchitecture::DeepseekV41)
-    return std::make_unique<Dsv41Family>(ckpt, index_topk, candidate_topk_blocks, candidate_block_size);
+    return std::make_unique<Dsv41Family>(ckpt, model_id, index_topk, candidate_topk_blocks, candidate_block_size);
   // The index budget is the DeepSeek-V4.1 indexer's: no other family has a
   // configurable selection, so a key that names one is a misconfiguration.
   if (index_topk > 0 || candidate_topk_blocks > 0 || candidate_block_size > 0)
@@ -2006,7 +2006,8 @@ int serve_openai(dgpp::sched::SchedulerEngine* engine, int64_t vocab_size,
     template_hash = 0x74656b6b656e000full;
   } else if (family_name == "deepseek_v41") {
     const auto encoding = dgpp::text::Dsv41Prompt::encoding_for_checkpoint(ckpt, k.checkpoint_id);
-    frontend = std::make_unique<dgpp::serve::Dsv41Frontend>(&tok, encoding);
+    frontend = std::make_unique<dgpp::serve::Dsv41Frontend>(
+        &tok, encoding, engine->supports_images() ? engine->image_token_ids().pad : -1);
     template_hash = dgpp::text::Dsv41Prompt::source_hash(encoding);
     DGPP_LOG_INFO("serve: tokenizer {:#x}, the DeepSeek-V4.1 prompt renderer {:#x}", tok.revision_hash(),
                   template_hash);
@@ -4029,7 +4030,7 @@ int main(int argc, char** argv) {
     loop_options.guidance = loop_guidance;
     loop_options.strength = loop_guidance_strength;
     std::unique_ptr<ServeFamily> family =
-        make_family(ckpt, world, kv_format, rope_scaling, fp8_head == "mma", index_topk, candidate_topk_blocks,
+        make_family(ckpt, model_id, world, kv_format, rope_scaling, fp8_head == "mma", index_topk, candidate_topk_blocks,
                     candidate_block_size, activations, loop_options);
     if (window_prefix_histories && (!windowed_kv || nvme_cache || !prefix_cache_gib))
       throw std::invalid_argument("engine.window_prefix_histories requires windowed_kv and an in-memory prefix cache");

@@ -174,7 +174,7 @@ DGPP_TEST(dsv41_binding_matches_the_landed_checkpoint) {
                         ", shape " + std::to_string(rep.shape_mismatch) + ", unexpected " + std::to_string(rep.unexpected) + errs);
   require(rep.expected == kTotalTensors && rep.matched == kTotalTensors, "every tensor bound");
   require(rep.fp4_matrices == (40 * 384 + 3 * 128) * 3, "fp4 matrices");
-  require(rep.engram_tables == 2 && rep.skipped == 266, "tables / vision");
+  require(rep.engram_tables == 2 && rep.skipped == (cfg.vision.enabled ? 0u : 266u), "tables / vision");
 }
 
 DGPP_TEST(dsv41_binding_avifenesh_matches_the_1214_header_census) {

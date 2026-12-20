@@ -157,7 +157,13 @@ struct Dsv41LayerResident {
   size_t bytes = 0;
 };
 
+struct Dsv41VisionWeights {
+  std::unordered_map<std::string, const uint16_t*> tower;
+  std::vector<const float*> router_bias;
+};
+
 struct Dsv41GlobalsResident {
+  Dsv41VisionWeights vision;
   const uint16_t* embed = nullptr;       // bf16 [embed_vocab_count, hidden]
   int embed_vocab_begin = 0;
   int embed_vocab_count = 0;
@@ -270,12 +276,13 @@ struct Dsv41LoaderFamily {
   // 2 since 2026-10-23: the experts' intermediate slices alternate by parity
   // (exl3_expert_block_split), so an image of the one-rule layout is stale.
   static uint64_t loader_format() { return 2; }
+  static const char* digest_note_name(const Config& c) { return c.vision.enabled ? "vision.digest" : "digest"; }
   static int max_layer(const Config& c) { return c.max_layer(); }
   static int main_layers(const Config& c) { return c.num_hidden_layers; }
   static std::vector<Expected> layer_table(const Config& c, int layer) {
     return dsv41_expected_layer_tensors(c, layer);
   }
-  static std::vector<Expected> global_table(const Config& c) { return dsv41_expected_global_tensors(c); }
+  static std::vector<Expected> global_table(const Config& c);
   static void validate_binding(const Config& c, const PresentMap& present);
   static void check_sources(const Config&, const LoaderTensorMap&) {}
   static bool digest_included(const Expected& e);

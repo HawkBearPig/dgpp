@@ -38,6 +38,9 @@ struct Dsv41EngramHash {
   int max_ngram = 0;      // engram_max_ngram_size (4: 2-, 3- and 4-grams)
   int heads = 0;          // engram_n_heads
   int vocab = 0;
+  // Visual rows block this and all older lookbacks. The context stores
+  // the same boundary as -1 so it survives chunking and snapshot restore.
+  const uint8_t* image_mask = nullptr;
 };
 constexpr int kDsv41EngramCtx = 4;  // int32 context words per request (max_ngram - 1 used)
 
@@ -75,7 +78,7 @@ void dsv41_engram_hash_pending(const int64_t* tokens, int groups, int block, con
 void dsv41_engram_context_rows(const int64_t* tokens, int rows, const int32_t* req_ids,
                                const int64_t* pos, const int32_t* req_spans, int num_requests,
                                const int32_t* token_map, int max_ngram, int32_t* ctx,
-                               int32_t* ctx_rows, cudaStream_t stream);
+                               int32_t* ctx_rows, cudaStream_t stream, const uint8_t* image_mask = nullptr);
 
 // The staged rows' conversion: `staged` [n, rows_local, head_dim +
 // head_dim / 32] — for every (token, local row) the e4m3 payload then its
@@ -100,6 +103,6 @@ void dsv41_engram_gather_staged_bf16(const uint8_t* staged, int n, int rows_loca
 // [hc + 1, plane_rows, hidden]. kv may start at a row within the first plane.
 void dsv41_engram_gate_rows(uint16_t* x, const uint16_t* kv, const uint16_t* q_weight,
                             const uint16_t* k_weight, int rows, int hc, int hidden, float eps,
-                            cudaStream_t stream, int plane_rows = 0);
+                            cudaStream_t stream, int plane_rows = 0, const uint8_t* image_mask = nullptr);
 
 }  // namespace dgpp

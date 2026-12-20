@@ -74,7 +74,7 @@ class Dsv41EngramLayer {
   void stage(const int64_t* tokens, int rows, const int32_t* req_ids, const int64_t* pos,
              const int32_t* req_spans, int num_requests, const int32_t* ctx, cudaStream_t stream,
              const int64_t* host_ids = nullptr, int64_t pos0 = -1, int req = -1, bool defer_tail = false,
-             std::span<const Dsv41EngramChunk> group = {});
+             std::span<const Dsv41EngramChunk> group = {}, const uint8_t* image_mask = nullptr);
   void stage_tail(cudaStream_t stream);
   // Captured after commit. The first token of each draft block is
   // already known for the next verify. Join the returned event before
@@ -117,7 +117,7 @@ class Dsv41EngramLayer {
   // The stream update on the (folded) kv: x [rows, hc, hidden] in place.
   // Pass the full plane height when applying a subrange of project_plane.
   void gate(const Dsv41EngramLayerWeights& w, uint16_t* x, const uint16_t* kv, int rows, cudaStream_t stream,
-            int plane_rows = 0);
+            int plane_rows = 0, int first = 0);
   // A staging that failed on the host surfaces here (and at the next stage()).
   void check_staged() const;
 
@@ -146,6 +146,7 @@ class Dsv41EngramLayer {
   int layers_ = 0;
   int entries_ = 0;         // (max_ngram - 1) * heads: a layer's row of ids
   int staged_rows_ = 0;
+  const uint8_t* image_mask_ = nullptr;
   bool tail_pending_ = false;
   int eager_slot_ = 0;
   std::vector<std::unique_ptr<StageArgs>> stage_args_;

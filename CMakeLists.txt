@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(dgpp VERSION 0.4.11 LANGUAGES CXX)
+project(dgpp VERSION 0.4.12 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -221,6 +221,7 @@ add_library(dgpp_kernels STATIC
   src/kernels/qwen_ple.cu
   src/kernels/dsv41_engram.cu
   src/kernels/dsv41_dspark.cu
+  src/kernels/dsv41_vision.cu
   src/kernels/csa2.cu
   src/kernels/dsv4_attn.cu
   src/kernels/qwen_mtp.cu
@@ -608,6 +609,8 @@ dgpp_set_common(dgpp_models_csa2)
 add_library(dgpp_models_dsv41_layers STATIC
   src/models/dsv41/engram_layer.cpp
   src/models/dsv41/prefill_heads.cpp
+  src/models/dsv41/vision.cpp
+  src/models/dsv41/image_prefill.cpp
   src/models/dsv41/model.cpp)
 target_include_directories(dgpp_models_dsv41_layers PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(dgpp_models_dsv41_layers PUBLIC dgpp_models_dsv41_loader dgpp_models_csa2 dgpp_models_moe dgpp_models_glm dgpp_kernels CUDA::cudart)
@@ -1116,7 +1119,8 @@ if(DGPP_ENABLE_IBV)
     install(FILES "${_real}" DESTINATION lib
             RENAME lib${_lib}.so.${CUDAToolkit_VERSION_MAJOR})
   endforeach()
-  install(PROGRAMS scripts/dgpp-cluster scripts/serve_api_check.py scripts/vision_api_check.py DESTINATION scripts)
+  install(PROGRAMS scripts/dgpp-cluster scripts/serve_api_check.py scripts/vision_api_check.py
+                   scripts/vision_prefix_cache_check.py DESTINATION scripts)
   install(PROGRAMS tools/dsv41_engram_tables.py DESTINATION tools)
   install(FILES scripts/site_env.py scripts/cluster_process.py scripts/cluster_doctor.py
     scripts/serve_client.py scripts/download_model.py scripts/cache_sync.py
@@ -1317,7 +1321,7 @@ set_tests_properties(dsv4_tokenizer_test PROPERTIES SKIP_RETURN_CODE 2)
 # checkpoint's encoding.py is the golden source).
 add_executable(dsv41_prompt_test tests/host/dsv41_prompt_test.cpp)
 target_include_directories(dsv41_prompt_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-target_link_libraries(dsv41_prompt_test PRIVATE dgpp_text dgpp_models_glm Threads::Threads)
+target_link_libraries(dsv41_prompt_test PRIVATE dgpp_serve dgpp_text dgpp_models_glm Threads::Threads)
 dgpp_set_common(dsv41_prompt_test)
 add_test(NAME dsv41_prompt_test
   COMMAND dsv41_prompt_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/dsv41_prompt_goldens.jsonl)
@@ -1405,6 +1409,7 @@ set_tests_properties(inkling2_chat_template_test PROPERTIES SKIP_RETURN_CODE 2)
 # journal (fabric_serve.cpp over the host-only dgpp_net TCP primitives).
 add_library(dgpp_serve STATIC
   src/serve/image_inputs.cpp
+  src/serve/dsv41_frontend.cpp
   src/serve/video_inputs.cpp
   src/serve/vision_frontend.cpp
   src/serve/glm_vision_frontend.cpp
@@ -2783,6 +2788,11 @@ add_test(NAME dsv41_loader_test COMMAND dsv41_loader_test)
 add_executable(dsv41_load_check apps/dsv41_load_check.cpp)
 target_link_libraries(dsv41_load_check PRIVATE dgpp_models_dsv41_loader dgpp_loaders CUDA::cudart Threads::Threads)
 dgpp_set_common(dsv41_load_check)
+# The complete image span on the real checkpoint for the torch cross-check.
+add_executable(dsv41_vision_check apps/dsv41_vision_check.cpp)
+target_link_libraries(dsv41_vision_check PRIVATE dgpp_models_dsv41_layers CUDA::cudart)
+dgpp_set_common(dsv41_vision_check)
+
 # The per-layer dump on the real checkpoint for the torch cross-check.
 add_executable(dsv41_forward_check apps/dsv41_forward_check.cpp)
 target_link_libraries(dsv41_forward_check PRIVATE dgpp_models_dsv41_layers dgpp_bus dgpp_loaders dgpp_sched dgpp_text CUDA::cudart Threads::Threads)

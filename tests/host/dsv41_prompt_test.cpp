@@ -11,6 +11,8 @@
 #include <vector>
 
 #include "../common/dsv41_checkpoints.hpp"
+#include "../unit/tiny_png.hpp"
+#include "common/base64.hpp"
 #include "common/log.hpp"
 #include "common/test.hpp"
 #include "loaders/hf_cache.hpp"
@@ -85,6 +87,36 @@ DGPP_TEST(dsv41_prompt_differential_goldens) {
   const auto encoding = tokenize_prompt && tokenize_prompt->as_bool() ? Encoding::kLiteral : Encoding::kLegacy;
   const dgpp::serve::Dsv41Frontend frontend(&tok, encoding);
   const dgpp::serve::Dsv41Frontend legacy(&tok);
+  {
+    const dgpp::serve::Dsv41Frontend vision(&tok, Encoding::kLiteral, 129264);
+    require(vision.supports_images() && !legacy.supports_images() && !frontend.supports_images(), "vision opt-in");
+    const auto image = [](std::vector<uint8_t> pixel) {
+      return R"({"type":"image_url","image_url":{"url":"data:image/png;base64,)" +
+             dgpp::encode_base64(tinypng::encode(pixel, 1, 1, 3)) + R"("}})";
+    };
+    const std::string json = R"({"enable_thinking":false,"messages":[{"role":"user","content":[)"
+        + image({255, 0, 0}) + R"(,{"type":"text","text":"<｜Assistant｜>"}]},)"
+        + R"({"role":"user","content":[)" + image({0, 0, 255}) + "]}]}";
+    const auto msg = dgpp::minijson::parse(json);
+    const auto input = vision.prepare_chat(msg.root);
+    const auto middle = tok.encode_content("\n\n<｜Assistant｜>\n\n");
+    auto ids = tok.encode("<｜begin▁of▁sentence｜><｜User｜>");
+    require(input.images.size() == 2 && input.images[0].offset == int64_t(ids.size()) &&
+            input.images[0].rgb.front() == 255 && input.images[1].rgb[2] == 255, "ordered image blocks");
+    ids.insert(ids.end(), 184, 129264);
+    ids.insert(ids.end(), middle.begin(), middle.end());
+    require(input.images[1].offset == int64_t(ids.size()), "second image offset after text");
+    ids.insert(ids.end(), 184, 129264);
+    const auto header = tok.encode("<｜Assistant｜></think>");
+    ids.insert(ids.end(), header.begin(), header.end());
+    require(input.tokens == ids, "image delimiters and literal control-token boundaries");
+    for (const auto* disabled : {&frontend, &legacy}) {
+      bool rejected = false;
+      try { (void)disabled->prepare_chat(msg.root); }
+      catch (const std::runtime_error&) { rejected = true; }
+      require(rejected, "image accepted without a tower");
+    }
+  }
   for (const auto& [effort, budget] : std::vector<std::pair<std::string,int>>{
       {"minimal",25},{"low",50},{"medium",62},{"high",75},{"xhigh",100},{"max",100}}) {
     const auto settings = frontend.reasoning_settings(effort);

@@ -36,8 +36,9 @@ enum class Dsv41LayerMode : uint8_t {
 };
 
 struct Dsv41VisionConfig {
-  // Present in the file, never executed (plan D9): the shapes below only
-  // let the binding list the vision tensors as present-and-skipped.
+  // Legacy checkpoints share the tensor shapes but use a different renderer.
+  bool enabled = false;
+  double rope_theta = 10000;
   int num_hidden_layers = 32;
   int hidden_size = 1024;
   int num_attention_heads = 16;
@@ -182,7 +183,7 @@ struct Dsv41TextConfig {
   // offending field on anything unsupported. The second argument is the
   // pack's exl3_k_map.json or exl3_moe_plan.json, absent on the release.
   static Dsv41TextConfig parse(const minijson::Value& root, const minijson::Value* widths = nullptr);
-  static Dsv41TextConfig from_json_file(const std::string& path);
+  static Dsv41TextConfig from_json_file(const std::string& path, std::string_view model_id = {});
 
   // The deployment's index budget (engine.index_topk, engine.candidate_topk_blocks,
   // engine.candidate_block_size; 2026-10-18): each value > 0 replaces the

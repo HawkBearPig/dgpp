@@ -4,6 +4,7 @@
 // is bitwise the forward's; decode steps and a verify batch with a
 // rollback match a re-forward over the same tokens within the decode
 // budget (the GEMV chain against the tile kernels).
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <cstdint>
@@ -21,6 +22,7 @@
 #include "common/test.hpp"
 #include "dsv41_fixture.hpp"
 #include "kda_test_helpers.hpp"
+#include "kernels/dsv41_vision.hpp"
 #include "models/dsv41/model.hpp"
 #include "models/dsv41/prefill_shards.hpp"
 
@@ -84,6 +86,118 @@ bool selection_flipped(const dgpp::Dsv41Model::Outputs& a, int row_a, const dgpp
   return flipped;
 }
 }  // namespace
+
+DGPP_TEST(dsv41_vision_attention_matches_cuda_sdpa) {
+  // Golden FNV-1a of the BF16 bytes on GB10, PyTorch 2.15 CUDA FlashAttention.
+  // Use the tower's 16 heads. Fewer heads can select split-KV attention.
+  // q,k,v = input.reshape(3, 16, n, 64).unbind(0)
+  // F.scaled_dot_product_attention(q,k,v).transpose(0,1).contiguous()
+  // Exercise full and partial 128-key tiles, including a one-key tail.
+  constexpr int heads = 16;
+  for (auto [n, expected] : {std::pair{127, 0x208fb9a7a35f8b9eull}, {128, 0x852dfd063750dbfbull},
+                             {129, 0x5a1f3711379a8fa6ull}, {257, 0xdf6224275f5dee45ull}}) {
+    const int count = heads * n * 64;
+    std::vector<uint16_t> input(3 * count);
+    for (int64_t i = 0; i < 3 * count; ++i) {
+      const int value = (i * i * 31 + i * 17 + 43) % 257 - 128;
+      input[i] = dgpp::float_to_bf16_bits(value / 64.f);
+    }
+    dgpp::kda_test::DevBuf data(input.size() * 2), out(count * 2);
+    data.upload(input.data(), data.bytes);
+    auto* q = data.as<uint16_t>();
+    dgpp::dsv41_vision_attention(q, q + count, q + 2 * count, out.as<uint16_t>(), n, heads, nullptr);
+    std::vector<uint8_t> bytes(out.bytes);
+    out.download(bytes.data(), bytes.size());
+    uint64_t hash = 14695981039346656037ull;
+    for (uint8_t byte : bytes) hash = (hash ^ byte) * 1099511628211ull;
+    require(hash == expected, "vision SDPA mismatch at " + std::to_string(n) + " patches");
+  }
+}
+
+DGPP_TEST(dsv41_image_prefill_spans_a_chunk_and_resets_for_text) {
+  const auto cfg = dsv41fx::tiny_vision_config();
+  if (cfg.full_exl3()) return;  // The full EXL3 fixture models the earlier release.
+  const auto dir = (fs::current_path() / "dsv41_image_fixture").string();
+  dsv41fx::write_fixture(cfg, dir);
+  (void)dsv41fx::fixture_sidecar(cfg, dir);
+  dgpp::Dsv41Model m(cfg, dir, 256, 512, dgpp::Dsv41Residency::Streaming, nullptr, 0, 1, 2, true, 8);
+  std::vector<dgpp::ImageInput> images(1);
+  auto& im = images.front();
+  im.grid = dgpp::kDsv41ImageGrid;
+  im.width = 11 * dgpp::kDsv41Patch;
+  im.height = 7 * dgpp::kDsv41Patch;
+  im.tokens = dgpp::dsv41_image_tokens(im.width, im.height);
+  im.offset = 114;
+  im.rgb.resize(3 * im.width * im.height, 255);
+  auto ids = tokens_of(0x141, 134, 490);
+  std::fill_n(ids.begin() + im.offset, im.tokens, cfg.image_token_id);
+  const auto text = tokens_of(0x142, 23, 490);
+  const auto baseline = m.session_prefill(0, text).logits;
+  m.session_close(0);
+  auto other = images;
+  std::fill(other[0].rgb.begin(), other[0].rgb.end(), 0);
+  void* arena = nullptr;
+  DGPP_CUDA_OK(cudaMalloc(&arena, m.session_snapshot_bytes()));
+  for (bool bounded : {false, true}) {
+    m.set_prefill_bounded(bounded);
+    const auto reference = m.session_prefill_images(0, ids, images, {128}).logits;
+    m.session_close(0);
+    const auto changed = m.session_prefill_images(0, ids, other, {128}).logits;
+    require(changed != reference, "changed pixels had no effect on logits");
+    m.session_close(0);
+    // Force eviction of the one-image output buffer between quanta.
+    auto cursor = m.session_prefill_begin(0, ids, ids.size(), 128, {}, nullptr, 0, &images);
+    auto second = m.session_prefill_begin(1, ids, ids.size(), 128, {}, nullptr, 0, &other);
+    std::vector<dgpp::Dsv41Model::PrefillCursor*> cursors{&cursor, &second};
+    require(m.session_prefill_advance_group(cursors, {128, 128}) == std::vector<bool>{false, false} &&
+            cursor.next == 128 && second.next == 128,
+            "expected the first quantum to end inside the image");
+    require(m.session_prefill_advance_group(cursors, {128, 128}) == std::vector<bool>{true, true} &&
+            !cursor.images && !second.images,
+            "image cursor should release its pixels on completion");
+    require(cursor.output.logits == reference && second.output.logits == changed,
+            "interleaved images disagree with the same cuts in isolation");
+    m.session_close(0);
+    m.session_close(1);
+
+    // A snapshot closes the bounded decoder span at the cut. Compare
+    // against the continuation that ran immediately after the snapshot.
+    dgpp::Dsv41Model::SessionSnapshotMeta meta;
+    dgpp::Dsv41Model::SnapshotRequest snap{128, arena, &meta};
+    const auto cold = m.session_prefill_images(0, ids, images, {128}, &snap).logits;
+    require(snap.taken && meta.position == 128, "missing snapshot inside an image");
+    m.session_close(0);
+    m.session_attach(1, arena, meta);
+    auto warm = m.session_prefill_resume_images(1, {ids.begin() + 128, ids.end()}, images, {}, nullptr);
+    require(warm.logits == cold, "attaching inside an image lost the image suffix");
+    m.session_close(1);
+    m.session_release_snapshot(meta);
+
+    // Identical image IDs and eleven identical grids followed by a
+    // different last image. The first eleven can share encoder output.
+    auto history = tokens_of(0x143, 220, 490);
+    std::vector<dgpp::ImageInput> repeated(12, im);
+    for (size_t i = 0; i < repeated.size(); ++i) {
+      repeated[i].offset = 1 + i * (im.tokens + 1);
+      std::fill_n(history.begin() + repeated[i].offset, im.tokens, cfg.image_token_id);
+    }
+    const auto same = m.session_prefill_images(0, history, repeated, {128}).logits;
+    m.session_close(0);
+    repeated.back().rgb = other.front().rgb;
+    const auto different = m.session_prefill_images(0, history, repeated, {128}).logits;
+    require(different != same, "repeated images hid the final image's pixels");
+    m.session_close(0);
+  }
+  DGPP_CUDA_OK(cudaFree(arena));
+  m.set_prefill_bounded(false);
+  require(m.session_prefill(0, text).logits == baseline, "visual state leaked into a later text request");
+  m.session_close(0);
+  ids[128] = 42;
+  try {
+    m.session_prefill_images(0, ids, images);
+    throw std::runtime_error("accepted an image span containing a text id");
+  } catch (const std::invalid_argument&) {}
+}
 
 // The group prefill (session_prefill_group): three cold prompts as the
 // spans of one walk against each prefilled alone — the last rows' logits

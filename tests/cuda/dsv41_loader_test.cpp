@@ -312,6 +312,46 @@ DGPP_TEST(dsv41_loader_slices_every_class_byte_exact_at_worlds_1_2_4) {
   }
 }
 
+DGPP_TEST(dsv41_loader_adds_vision_to_existing_resident_layers) {
+  dgpp::test::TempDir root("dsv41-vision");
+  const auto dir = (root.path() / "checkpoint").string();
+  auto cfg = dsv41fx::tiny_vision_config();
+  dsv41fx::write_fixture(cfg, dir);
+  const auto saved = Dsv41LayerStream::resident_image_dir();
+  Dsv41LayerStream::set_resident_image_dir((root.path() / "cache").string());
+  const auto head = dgpp::Dsv41HeadSharding::VocabSharded;
+  dgpp::Dsv41ReplicatedDigest text;
+  cfg.vision.enabled = false;
+  {
+    Dsv41LayerStream s(cfg, dir, 1, 2, dgpp::Dsv41Residency::Resident, head);
+    (void)s.load_layer(0);
+    text = s.hash_replicated();
+    require(s.load_globals().vision.tower.empty(), "legacy loader allocated vision weights");
+  }
+  cfg.vision.enabled = true;
+  {
+    Dsv41LayerStream s(cfg, dir, 1, 2, dgpp::Dsv41Residency::Resident, head);
+    (void)s.load_layer(0);
+    require(s.image_layers_restored() == 1, "vision invalidated the language layer image");
+    const auto& g = s.load_globals();
+    require(g.bytes == Dsv41LayerStream::globals_bytes(cfg, 1, 2, head), "vision globals formula");
+    const auto tower = dgpp::dsv41_expected_vision_tensors(cfg);
+    const auto& bias = g.vision.router_bias;
+    require(bias.size() == size_t(cfg.num_hidden_layers), "missing per-layer visual bias");
+    for (const auto& e : tower)
+      require(device_bytes(g.vision.tower.at(e.name), e.nbytes()) == dsv41fx::fixture_bytes(e), e.name);
+    for (int layer = 0; layer < cfg.num_hidden_layers; ++layer) {
+      const auto name = dgpp::dsv41_layer_prefix(cfg, layer) + "ffn.gate.bias_vl";
+      for (const auto& e : dgpp::dsv41_expected_layer_tensors(cfg, layer))
+        if (e.name == name) require(device_bytes(bias[layer], e.nbytes()) == dsv41fx::fixture_bytes(e), name);
+    }
+    const auto full = s.hash_replicated();
+    require(full.layer == text.layer && full.tensors == text.tensors + tower.size() + bias.size() &&
+            full.globals != text.globals, "a cached text digest hid the replicated visual weights");
+  }
+  Dsv41LayerStream::set_resident_image_dir(saved);
+}
+
 DGPP_TEST(dsv41_loader_globals_slices) {
   const Fixture fx = write_fixture();
   const size_t H2 = static_cast<size_t>(fx.cfg.hidden_size) * 2;

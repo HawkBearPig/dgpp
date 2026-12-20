@@ -931,10 +931,14 @@ ReplicatedDigest ResidentLayerStream<F>::hash_replicated() const {
   if (sources_released_)
     throw std::runtime_error(std::string(F::who()) + ": hash_replicated after the checkpoint sources were released");
   const size_t layers = static_cast<size_t>(max_layer());
+  // A family may change the replicated globals without changing the
+  // cached language layers. Keep those digests distinct on the same image.
+  const char* name = kDigestNoteName;
+  if constexpr (requires { F::digest_note_name(cfg_); }) name = F::digest_note_name(cfg_);
   if (image_) {
     std::vector<uint64_t> words(5 + layers);
     ReplicatedDigest d;
-    if (image_->read_note(kDigestNoteName, words.data(), words.size() * sizeof(uint64_t)) &&
+    if (image_->read_note(name, words.data(), words.size() * sizeof(uint64_t)) &&
         deserialize_digest(words, layers, d))
       return d;
   }
@@ -942,7 +946,7 @@ ReplicatedDigest ResidentLayerStream<F>::hash_replicated() const {
   if (image_) {
     try {
       const std::vector<uint64_t> words = serialize_digest(d);
-      image_->write_note(kDigestNoteName, words.data(), words.size() * sizeof(uint64_t));
+      image_->write_note(name, words.data(), words.size() * sizeof(uint64_t));
     } catch (const std::exception& e) {
       DGPP_LOG_WARN("{}: rank {} could not publish the digest note ({})", F::who(), rank_, e.what());
     }

@@ -47,8 +47,10 @@ Cache the same revision on each node. The
 [verified snapshot](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/tree/1589ebaad349c28fa53ee02584ff0b48c1728522)
 contains 48 shards (about 475 GiB). All 96,085 tensor names, shapes and
 dtypes match the V4.1 loader. The config and tokenizer match 1017 byte
-for byte. The index moves 256 vision tensors to other shards. DGPP skips
-the vision tower and serves text only.
+for byte. The index moves 256 vision tensors to other shards. DGPP loads
+the BF16 vision tower and aligner from the 1214 snapshot automatically.
+The [image input guide](../vision.md#deepseek-v41-flash-1214) covers the
+request format, per-image token budget and memory use.
 
 With a shared Hugging Face cache, set
 `DGPP_NGRAM_CACHE_DIR="~/.cache/dgpp/ngram"` in `.env` to place the

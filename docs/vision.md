@@ -1,11 +1,11 @@
 # Image inputs
 
-GLM-5.3-Flash, Qwen3.8-Flash-Next, Qwen3.8-27B, MiniMax-M3.1-Flash,
+DeepSeek-V4.1-Flash-1214, GLM-5.3-Flash, Qwen3.8-Flash-Next, Qwen3.8-27B, MiniMax-M3.1-Flash,
 Inkling 2 Mini, Muse Glimmer 1.5 and NemoChonk Flash Preview accept images through
 `POST /v1/chat/completions`. The engine runs the vision encoder in BF16
 and projects image features into the language model's prompt. It
 supports streaming, multiple choices
-and speculative drafting (MTP or the DFlash2 block drafter). Other model frontends reject image inputs until they have their own
+and speculative drafting (DSpark, MTP or the DFlash2 block drafter). Other model frontends reject image inputs until they have their own
 encoder integration.
 
 Check `GET /v1/models`: a capable model reports
@@ -173,8 +173,9 @@ per-image ceiling bounds the native encoder's workspace; it is lower than
 the upstream processor's 8,000-token default. Images are decoded and resized
 on the HTTP head before admission, so preparation of a large image can delay
 other HTTP work. PNG/JPEG/WebP decoding does not apply EXIF orientation or color
-profiles. WebP supports lossy and lossless still images; alpha is composited
-on white before resizing, and animated WebP is unsupported. PDF file inputs
+profiles. WebP supports lossy and lossless still images. DeepSeek drops
+alpha when converting to RGB. Other processors composite WebP on white or
+on their own background. Animated WebP is unsupported. PDF file inputs
 still extract text only; page rasterization is not part of this feature.
 Audio inputs are unsupported. MiniMax and Muse Glimmer accept video as
 described above.
@@ -191,7 +192,7 @@ The prefix index shares immutable pixels and retains at most 256 MiB of unique
 pixel identities. When this budget is full, new cache insertions are skipped;
 requests still execute. Metrics expose `image_bytes` and `skipped_image_bytes`.
 
-The encoder reuses one image-output buffer and a 2,049-row staging window.
+The GLM and Qwen encoders reuse one image-output buffer and a 2,049-row staging window.
 Qwen splits wider model chunks into windows, copying each window before
 staging the next. Each resumable cursor borrows its request's image vector;
 the model exposes that borrow only during a prefill call and invalidates the
@@ -201,9 +202,69 @@ is encoded in full, then only the required rows are staged. The single-image
 output can serve successive chunks without re-encoding. Historical images
 already represented by an attached prefix need no encoder work.
 
+### DeepSeek-V4.1-Flash-1214
+
+The [four-Spark MXFP4/FP8 deployment](model_cards/DeepSeek-V4.1-Flash-1214.md)
+and [two- and four-Spark EXL3 deployments](model_cards/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw.md)
+load the BF16 tower from the selected checkpoint. Use the existing
+deployment templates and the user-message format above. For a local copy
+without a model ID, retain `encoding/encoding.py` so DGPP can distinguish
+1214 from earlier releases with the same tokenizer and model configuration.
+
+The processor targets at least 544 × 544 pixels before applying the token
+limit. It fits the image to a 14-pixel patch grid using bicubic resizing
+and centered gray padding, then normalizes RGB to [−1, 1]. Each of the 32
+transformer blocks attends to the full image with two-dimensional rotary
+positions. To match CUDA FlashAttention, DGPP processes 128 keys at a
+time, starting with the last tile. It accumulates the running maximum,
+denominator and weighted sum in FP32. Tensor cores multiply unnormalized
+BF16 weights by the values. DGPP normalizes once after the last tile.
+The aligner groups 3 × 3 patches, padding partial groups with zeros after
+the final normalization. Its first projection preserves the layout of
+DeepSeek's transposed `F.unfold` output.
+
+For a processed canvas of width W and height H, the prompt uses
+`2 + ceil(H / 42) × (ceil(W / 42) + 1)` tokens. This includes a learned
+start, one newline after every row and a learned end. A 546 × 546 canvas
+uses 184 tokens. The 1,024-token limit (256 for low detail) includes all
+these positions. The renderer fills the entire span with token ID 129264.
+The model replaces it with the corresponding vectors in all four residual
+streams, selects experts with the visual router bias and resets Engram's
+text history at the image.
+
+Each rank reserves about 0.90 GiB for the weights and 0.20 GiB for the
+workspace, including tiled attention and the most recent image's output.
+Image requests can yield between chunks and resume from a cached prefix
+inside an image. DGPP runs each image reader in a separate prefill pass.
+
+To check the encoder against a trusted DeepSeek snapshot, build
+`dsv41_vision_check` and compare the output using CUDA PyTorch and safetensors.
+Set `BASE` to the snapshot containing DeepSeek's `inference/vision.py`.
+For EXL3, use the pack directory as the first argument to the binary and
+append `"$BASE"` as its Engram source. The Python command always uses the
+original snapshot.
+
+```sh
+cmake --build build-release --target dsv41_vision_check
+rows=$(mktemp)
+build-release/dsv41_vision_check "$BASE" 546 546 "$rows"
+python3 tools/dsv41_vision_reference.py "$BASE" 546 546 "$rows"
+build-release/dsv41_vision_check "$BASE" 546 546 "$rows" --solid-colors
+python3 tools/dsv41_vision_reference.py "$BASE" 546 546 "$rows" --solid-colors
+rm "$rows"
+```
+
+The first check uses a patterned canvas. The second runs the solid red,
+green and blue canvases from the history test. Both require bitwise equality
+of every BF16 projection and delimiter. The reference used for validation
+was DeepSeek's [1214 vision code](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/blob/1589ebaad349c28fa53ee02584ff0b48c1728522/inference/vision.py)
+on GB10 with PyTorch 2.15.0+cu132, CUDA FlashAttention and the default
+BF16 matrix multiplication settings. Different attention backends and
+cuBLAS plans can round differently.
+
 ## Deployment and validation
 
-Each rank loads approximately 1.05 GiB of replicated vision weights and
+For GLM-5.3-Flash, each rank loads approximately 1.05 GiB of replicated vision weights and
 reserves 0.33 GiB of workspace. The startup memory plan includes both, even
 for text-only traffic. Workspace is allocated before collective execution
 starts; image requests do not allocate CUDA buffers while another rank may
@@ -271,6 +332,8 @@ On an idle test deployment, run:
 python3 scripts/vision_api_check.py --help
 python3 scripts/vision_api_check.py --url http://127.0.0.1:18080
 python3 scripts/vision_prefix_cache_check.py --url http://127.0.0.1:18080
+# Flash-1214 uses 652 tokens per 1,024 × 1,024 history image.
+python3 scripts/vision_prefix_cache_check.py --url http://127.0.0.1:18080 --history-images 20
 # MiniMax needs more images to cross the same 12,288-token history gate:
 python3 scripts/vision_prefix_cache_check.py --url http://127.0.0.1:18080 --history-images 24
 python3 scripts/prefill_fairness_check.py --url http://127.0.0.1:18080
@@ -299,6 +362,14 @@ with serving stopped.
 cold image prefills, interleaved cursors with and without MTP, cancellation,
 slot reuse, and MTP catch-up at an attached prefix. It needs a GPU but no
 downloaded checkpoint.
+
+`dsv41_model_test` checks the 16-head attention kernel against CUDA PyTorch
+at 127, 128, 129 and 257 patches. It and `dsv41_model_test_avifenesh` check
+exact and bounded prefill on synthetic native and EXL3 weights. Two readers alternate at the
+same position inside different images. The tests also restore a prefix
+snapshot at that position and check the resulting logits against a cold
+continuation. `dsv41_engram_test` checks visual expert selection, gating
+and the text history on both sides of a chunk boundary.
 
 The 27B model has corresponding `qwen35_image_prefill_test` and
 `qwen35_mixed_image_prefill_test` gates for the FP8 and mixed NVFP4 formats.
@@ -362,3 +433,64 @@ to BF16. The PR follow-up validation
 records bitwise agreement for four deterministic canvases, including the
 1,024-token ceiling, plus memory and race sanitizer checks. These encoder
 checks do not cover the language-model mRoPE limitation described above.
+
+### DeepSeek-V4.1-Flash-1214 image history
+
+Both checkpoint formats produced bitwise identical BF16 embeddings to the
+[reference encoder](#deepseek-v41-flash-1214) for ten patterned grids,
+three solid colors and the carrots and corn photos in DeepSeek's
+`inference/examples/images` directory. For the photos, both processors
+started from the same decoded RGB pixels. The comparison covered every
+projected row, newline and outer delimiter, including a 6,090 × 294
+canvas at the 1,024-token limit.
+
+The two- and four-Spark EXL3 deployments and the
+four-Spark MXFP4/FP8 deployment passed `vision_api_check.py`. The image
+checks also covered JPEG and WebP digit recognition, changed pixels,
+a new image after a cache hit and a return to text-only requests.
+
+A twelve-turn prompt with eleven red images followed by a blue image can
+still elicit “Red”. The image history check expects “Blue” and reports a
+failure in this case. It disables the prefix cache. The UUID is part of
+the system message, so use the UUID printed on failure to replay the
+same prompt.
+
+```sh
+python3 scripts/vision_prefix_cache_check.py --replay-mixed 092a63a65755458e9fa73871d58a29a3
+```
+
+With this UUID, DeepSeek's `inference/generate.py` answered “Red” at low
+reasoning effort. This independent run used the original checkpoint, all
+40 language layers and greedy generation. It used PyTorch equivalents of
+the TileLang kernels and disabled reduced-precision BF16 reductions, following
+[`dsv41_torch_reference.py`](../tools/dsv41_torch_reference.py). All
+2,354 prompt tokens, image positions and pixels matched DGPP.
+
+With reasoning disabled the prompt has 2,329 tokens. The first answer
+token can differ across language models even with identical image
+embeddings. For the comparison below, the reference language layers
+received the same default CUDA vision output checked above.
+
+| Implementation | Low reasoning | Reasoning disabled | Probability of “Blue” with reasoning disabled |
+| --- | --- | --- | ---: |
+| DeepSeek reference with PyTorch kernels | Red | Blue | 97.2% |
+| MXFP4/FP8, four Sparks, bounded prefill | Red | Blue | 91.0% |
+| MXFP4/FP8, four Sparks, exact prefill | Red | Blue | 95.9% |
+| EXL3, two Sparks, bounded prefill | Red | Red | 6.7% |
+| EXL3, four Sparks, bounded prefill | Red | Red | 23.3% |
+
+The reference language model uses the original weights. These answers
+alone cannot establish how much of the difference comes from quantization.
+To check EXL3 rounding separately, we used the blue image's 184 BF16 rows
+as test inputs to three real Avifenesh matrices (layer 0 `wkv` and `wq_a`,
+and layer 2 expert 0 `w1`). DGPP scales and rotates the inputs in FP32,
+converts them to FP16 for the tensor cores, then accumulates, rotates
+and scales the result in FP32. The relative L2 error against the
+[NumPy calculation](../tools/dsv41_reference_dump.py) with the same input
+conversion and double-precision products was at most 1.1 × 10⁻⁶. For all
+three matrices the BF16 output matched rounding the FP32 output once.
+
+In a separate long-prefix check, bounded prefill on four Sparks with
+MXFP4/FP8 returned “Red” with cache reuse and “red” with caching disabled.
+Both identify the color correctly, but the check requires an exact string
+match. A run with exact prefill passed the 20-image history check.

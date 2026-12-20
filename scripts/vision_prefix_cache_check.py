@@ -16,12 +16,15 @@ def main():
     parser.add_argument('--url', default='http://127.0.0.1:18080')
     parser.add_argument('--history-images', type=int, default=12,
                         help='Large-image history count; use 24 for MiniMax\'s 576-token image budget')
+    parser.add_argument('--replay-mixed', type=uuid.UUID, metavar='UUID',
+                        help='Run only the uncached twelve-image case with the reported system-message UUID')
     args = parser.parse_args()
     if args.history_images < 9:
         parser.error('--history-images must exceed the former eight-image limit')
     with urllib.request.urlopen(args.url + '/v1/models', timeout=10) as response:
         model = json.load(response)['data'][0]['id']
-    marker = 'Cache regression ' + uuid.uuid4().hex
+    marker_id = (args.replay_mixed or uuid.uuid4()).hex
+    marker = 'Cache regression ' + marker_id
 
     def image(color, width=112, height=112):
         return {'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,' +
@@ -45,7 +48,7 @@ def main():
         else:
             reply = json.loads(raw)
             content, usage = reply['choices'][0]['message']['content'], reply['usage']
-        assert expected in content.lower(), (label, expected, content)
+        assert expected in content.lower(), (label, expected, content, marker_id)
         result = {'case': label, 'answer': content, 'usage': usage, 'wall_s': time.monotonic() - started}
         print(json.dumps(result), flush=True)
         return result
@@ -54,6 +57,25 @@ def main():
         return result['usage']['prompt_tokens_details']['cached_tokens']
 
     red, blue, green = (255, 0, 0), (0, 0, 255), (0, 255, 0)
+
+    def mixed_history():
+        # Keep the system message identical on replay. Even its random
+        # identifier can affect which color the model picks.
+        mixed = [{'role': 'system', 'content': marker + ' mixed history'}]
+        for i in range(12):
+            parts = [image(red if i < 11 else blue)]
+            if i == 11:
+                parts.append({'type': 'text', 'text': 'What color is the image in this message? '
+                               'Answer only the color name.'})
+            mixed.append({'role': 'user', 'content': parts})
+            if i < 11:
+                mixed.append({'role': 'assistant', 'content': 'Image received.'})
+        request('twelve-mixed-small-images', mixed, 'blue', cache=False)
+
+    if args.replay_mixed:
+        mixed_history()
+        return
+
     question = {'type': 'text', 'text': 'Name the dominant color of the last image. Answer only its color name.'}
     messages = [{'role': 'system', 'content': marker},
                 {'role': 'user', 'content': [image(red), {'type': 'text', 'text': 'Context. ' * 3000}, question]}]
@@ -105,19 +127,7 @@ def main():
     assert cached(many_warm) > 0.95 * many_warm['usage']['prompt_tokens'], many_warm
     request('image-history-cache-disabled', history, 'blue', cache=False)
 
-    # Mixed small-image history checks ordering/content separately. The model
-    # misidentifies the final color in 12 full-size mixed-image turns under
-    # both streaming and an eager all-images reference; see the validation record.
-    mixed = [{'role': 'system', 'content': marker + ' mixed history'}]
-    for i in range(12):
-        parts = [image(red if i < 11 else blue)]
-        if i == 11:
-            parts.append({'type': 'text', 'text': 'What color is the image in this message? '
-                           'Answer only the color name.'})
-        mixed.append({'role': 'user', 'content': parts})
-        if i < 11:
-            mixed.append({'role': 'assistant', 'content': 'Image received.'})
-    request('twelve-mixed-small-images', mixed, 'blue', cache=False)
+    mixed_history()
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         jobs = [pool.submit(request, 'concurrent-red', messages, 'red'),

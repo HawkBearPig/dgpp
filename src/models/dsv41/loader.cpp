@@ -577,7 +577,7 @@ struct Dsv41LoaderFamily::Builder : WeightBuilder<Dsv41ExpectedTensor> {
 
   void build_moe(const std::string& p, bool draft, int layer) {
     Dsv41MoeResident& m = out.moe;
-    // gate.bias_vl (image tokens) is present and never loaded (plan D9).
+    // Image routing biases live with the replicated tower in globals.
     const int64_t I = geo.local_inter, S = geo.local_shared_inter;
     const int64_t I0 = geo.inter_begin, S0 = geo.shared_inter_begin;
     m.local_inter = I;
@@ -796,9 +796,24 @@ void Dsv41LoaderFamily::validate_binding(const Dsv41TextConfig& cfg, const Prese
   throw std::runtime_error(msg);
 }
 
-// The digest covers what a rank actually reads verbatim: the replicated
-// set minus the Engram tables (mapped, never read whole) and the vision
-// tensors (never read).
+// Load the tower and its backbone routing biases together, outside the
+// language layer images. DSpark only consumes text and target states.
+static std::vector<Dsv41ExpectedTensor> vision_globals(const Dsv41TextConfig& cfg) {
+  if (!cfg.vision.enabled) return {};
+  auto weights = dsv41_expected_vision_tensors(cfg);
+  for (int i = 0; i < cfg.num_hidden_layers; ++i)
+    weights.push_back({dsv41_layer_prefix(cfg, i) + "ffn.gate.bias_vl", DType::F32,
+                       {cfg.n_routed_experts}, Dsv41WeightClass::Router, i});
+  return weights;
+}
+
+std::vector<Dsv41ExpectedTensor> Dsv41LoaderFamily::global_table(const Config& cfg) {
+  auto globals = dsv41_expected_global_tensors(cfg);
+  for (auto& t : vision_globals(cfg)) globals.push_back(std::move(t));
+  return globals;
+}
+
+// Biases are covered by the global digest when used.
 bool Dsv41LoaderFamily::digest_included(const Dsv41ExpectedTensor& e) {
   if (e.cls == Dsv41WeightClass::EngramTable || e.cls == Dsv41WeightClass::Vision) return false;
   if (contains(e.name, "gate.bias_vl")) return false;
@@ -812,6 +827,7 @@ size_t Dsv41LoaderFamily::globals_bytes(const Dsv41TextConfig& cfg, int rank, in
   size_t b = 0;
   b += align_up_256(static_cast<size_t>(geo.embed_vocab_count) * H * 2);
   b += align_up_256(H * 2);
+  for (const auto& t : vision_globals(cfg)) b += align_up_256(t.nbytes());
   if (cfg.weights_exl3) {
     Exl3Matrix m;
     m.rows = geo.lm_vocab_count;
@@ -858,6 +874,17 @@ void Dsv41LoaderFamily::build_globals(const Dsv41TextConfig& cfg, const Dsv41Loc
     source_bytes += t.nbytes();
     verbatim_bytes += t.nbytes();
     out.final_norm = dst;
+  }
+  for (const auto& e : vision_globals(cfg)) {
+    const auto& t = lookup(e.name);
+    auto* dst = bump.alloc(t.nbytes());
+    std::memcpy(bump.host(dst), t.data, t.nbytes());
+    if (e.cls == Dsv41WeightClass::Router)
+      out.vision.router_bias.push_back(static_cast<const float*>(dst));
+    else
+      out.vision.tower.emplace(e.name, static_cast<const uint16_t*>(dst));
+    source_bytes += t.nbytes();
+    verbatim_bytes += t.nbytes();
   }
   const int begin = geo.lm_vocab_begin, count = geo.lm_vocab_count;
   if (cfg.weights_exl3) {

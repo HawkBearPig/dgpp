@@ -3,6 +3,16 @@
 The history by milestone. `PLAN.md` has the milestones' exit gates;
 project procedures and design guidance live in `docs/`.
 
+## v0.4.12 — 2026-12-20
+
+- Add [image inputs for DeepSeek-V4.1-Flash-1214](docs/vision.md#deepseek-v41-flash-1214)
+  on four DGX Sparks with MXFP4/FP8 and on two or four with Avifenesh
+  EXL3 2.8 bpw. The existing templates load the BF16 vision tower from
+  the checkpoint. Image prompts support streaming, DSpark and prefix reuse.
+- Verify projected image rows and delimiters against DeepSeek's CUDA
+  encoder. Add a [replay for image history](docs/vision.md#deepseek-v41-flash-1214-image-history)
+  where DeepSeek and DGPP can both name an earlier image's color.
+
 ## v0.4.11 — 2026-12-20
 
 - Add [Avifenesh DeepSeek-V4.1-Flash-1214 EXL3 2.8 bpw](docs/model_cards/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw.md)
