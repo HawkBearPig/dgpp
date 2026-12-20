@@ -1547,16 +1547,14 @@ void scenario_peer_devices() {
     want[i] = dgpp::net::bf16_from_f32_rne(acc);
   }
 
-  // The peer each rank reaches through the second device (-1: none), and the
-  // derived pace as a share of the one-lane pace behind a switch. Three peers
-  // behind one device pace a lane as one of two. Two behind the busiest
-  // device divide one function's share between them: three quarters.
+  // The peer each rank reaches through the second device (-1 means none).
+  // Both layouts divide one function's share among three queue pairs.
+  // In the ring, two forwarded pairs share a cable with its adjacent pair.
   struct Layout {
     const char* name;
     int partner[4];
-    double share;
   };
-  const Layout layouts[] = {{"chain", {2, -1, 0, -1}, 0.5}, {"ring", {3, 2, 1, 0}, 0.75}};
+  const Layout layouts[] = {{"chain", {2, -1, 0, -1}}, {"ring", {3, 2, 1, 0}}};
   for (const Layout& layout : layouts) {
     auto buses = start_world(world, port, /*one_lane=*/true, /*rank0_pass_delay_us=*/0, 8192,
                              /*rank0_flight_park_decoy=*/false, [&devices, &layout](int rank, BusOptions& o) {
@@ -1572,11 +1570,11 @@ void scenario_peer_devices() {
     const double split_pace = buses[0]->bulk_pace_gbps();
     for (auto& bus : buses)
       CHECK(bus->bulk_pace_gbps() == split_pace, "every rank of a world must agree on its bulk pace");
-    CHECK(std::abs(split_pace - plain_pace * layout.share) <= 1e-9 * plain_pace ||
+    CHECK(std::abs(split_pace - plain_pace * 0.5) <= 1e-9 * plain_pace ||
               (plain_pace == 28.0 && split_pace == 28.0),
-          std::string("a world without a switch cabled as a ") + layout.name + " must pace at " +
-              std::to_string(layout.share) + " of the one-lane pace: " + std::to_string(split_pace) + " against " +
-              std::to_string(plain_pace) + " behind a switch");
+          std::string("a world without a switch cabled as a ") + layout.name +
+              " must pace at half the one-lane rate, got " + std::to_string(split_pace) +
+              " against " + std::to_string(plain_pace) + " behind a switch");
 
     std::vector<std::thread> workers;
     std::vector<int> rank_failures(static_cast<size_t>(world), 0);

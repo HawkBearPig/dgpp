@@ -1,7 +1,10 @@
 #include "common/test.hpp"
 #include "net/bus_types.hpp"
 
+#include <algorithm>
+#include <cmath>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace {
@@ -117,4 +120,36 @@ DGPP_TEST(bus_derived_bulk_pace_follows_the_layout_without_a_switch) {
   // A device with one peer keeps the pace of two, as a triangle did before.
   if (bus_derived_bulk_pace_gbps(200.0, 3, 1, 1) != 200.0 / 4 * 0.85)
     throw std::runtime_error("a device with one peer must pace as one of two");
+}
+
+DGPP_TEST(bus_ring_pace_covers_every_shortest_path_routing) {
+  for (const int world : {4, 5, 6}) {
+    // Each opposite pair on an even ring can choose either path. Both
+    // directions of the pair must traverse the same cables.
+    const int ties = world % 2 == 0 ? world / 2 : 0;
+    double peak_gbps = 0;
+    for (int mask = 0; mask < (1 << ties); ++mask) {
+      std::vector<int> cable_qps(world);
+      const auto ring = table(world, [&](int rank, int peer) {
+        const int hops = (peer - rank + world) % world;
+        bool clockwise = 2 * hops < world;
+        if (2 * hops == world) {
+          const bool lower_clockwise = (mask & (1 << std::min(rank, peer))) != 0;
+          clockwise = (rank < peer) == lower_clockwise;
+        }
+        // Count one direction. The reverse sends have identical loads.
+        if (clockwise)
+          for (int i = 0; i < hops; ++i) ++cable_qps[(rank + i) % world];
+        return 2 * rank + (clockwise ? 1 : 0);
+      });
+      if (!dgpp::net::bus_world_is_split(ring.data(), ring.size()))
+        throw std::runtime_error("a ring must be detected as a split world");
+      const size_t peers = dgpp::net::bus_busiest_device_peers(ring.data(), ring.size());
+      const double pace = dgpp::net::bus_derived_bulk_pace_gbps(200.0, world, 1, peers);
+      for (const int qps : cable_qps) peak_gbps = std::max(peak_gbps, qps * pace);
+    }
+    // The worst routing should fill 85% of one 100 Gb/s function.
+    if (std::abs(peak_gbps - 85.0) > 1e-9)
+      throw std::runtime_error("pace missed the busiest cable on a ring of " + std::to_string(world));
+  }
 }
