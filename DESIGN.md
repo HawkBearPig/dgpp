@@ -501,10 +501,14 @@ reach every peer through one device, so a single-lane world can name the
 device for a peer (`DGPP_ROCE_PEER_DEVICES`), and that peer's queue pairs
 are created there instead of on the lane's device. Every rank recognises
 such a world in the rendezvous table, where a rank's endpoints carry more
-than one GID, and paces its bulk queue pairs for one PCIe function and the
-busiest cut: 28.3 Gb/s on a chain of four Sparks, 14.2 on a chain of five
-(where the center card forwards the six-QP bisection cut), and 42.5 on a
-ring of four or five.
+than one GID. On a 200 Gb/s link, the bus divides 85% of one PCIe function's
+100 Gb/s share among the bulk queue pairs. A chain of four Sparks divides
+that budget among three peers on an end port. On a ring of four or five,
+the busiest cable carries the adjacent pair and two forwarded pairs per
+direction. Both layouts give 28.3 Gb/s per queue pair. The middle cable of
+a five-node chain and the busiest possible cable of a six-node ring carry
+six pairs per direction, giving 14.2 Gb/s. Ring pacing assumes symmetric
+shortest paths, including either route for each pair of opposite nodes.
 
 Receive protocol for slot `S`:
 

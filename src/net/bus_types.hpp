@@ -193,14 +193,14 @@ inline size_t bus_busiest_device_peers(const BusRankExchange* table, size_t worl
 // one PCIe function, which carries one of the port's kBusMaxLanes shares.
 // On a chain of four (`split_peers == 3`) an end port carries three peers
 // (28.3 Gb/s on a 200 Gb/s link, matching two lanes behind a switch). On an
-// open chain of five or more (`split_peers >= world - 1`), the center card
-// hairpin-forwards the chain's bisection cut `floor(W/2) * ceil(W/2)` (six
-// QPs per direction on five Sparks, 14.2 Gb/s). On a closed ring
-// (`2 <= split_peers < world - 1`), a cable carries both the adjacent pair
-// and forwarded multi-hop pairs traversing it, up to `k * (k + 1) / 2` QPs
-// per direction for `k = split_peers`: three on a closed ring of four or
-// five (28.3 Gb/s), and six on a ring of six (14.2 Gb/s). A device with a
-// single peer paces as one of two, the highest rate that has run.
+// open chain of five or more (`split_peers >= world - 1`), the busiest cable
+// carries the bisection cut `floor(W/2) * ceil(W/2)` (six QPs per direction
+// on five Sparks, 14.2 Gb/s). On a closed ring with symmetric shortest
+// paths, at most d pairs at distance d cross a cable in each direction.
+// Summing up to k = split_peers gives k * (k + 1) / 2, allowing either
+// route for each opposite pair. That is three on rings of four or five
+// (28.3 Gb/s) and six on a ring of six (14.2 Gb/s). A device with a single
+// peer paces as one of two.
 inline double bus_derived_bulk_pace_gbps(double port_gbps, int world, size_t lanes, size_t split_peers) {
   size_t split_cut = split_peers > 2 ? split_peers : 2;
   if (world >= 4 && split_peers >= 2 && split_peers < static_cast<size_t>(world - 1)) {
