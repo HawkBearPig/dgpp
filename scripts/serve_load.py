@@ -30,6 +30,8 @@ import statistics
 from datetime import datetime
 from bench_stream import GLIMMER_MODEL, check_class_output, read_completion, phase_metrics
 
+AVIFENESH_1214_MODEL = "Avifenesh/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw"
+
 PROMPTS = [
     "Write a detailed technical essay of at least 800 words on how a paged key-value cache works in a "
     "transformer inference engine, covering block tables, eviction, prefix sharing and the trade-offs "
@@ -226,7 +228,15 @@ def _stream_one(host, port, model, prompt, max_tokens, think, out, temperature, 
         "stream": True,
         "stream_options": {"include_usage": True},
     }
-    if not think:
+    # The four-rank Avifenesh chat reply can spend the entire code
+    # budget on a module docstring, examples and imports. Use the shared
+    # Python completion format for the whole class at both world sizes.
+    if not think and prompt_class == "code" and model == AVIFENESH_1214_MODEL:
+        endpoint = "/v1/completions"
+        prompt = completion_prompt(prompt_class, prompt, model)
+        del body["messages"]
+        body["prompt"] = prompt
+    elif not think:
         body["chat_template_kwargs"] = {"enable_thinking": False}
     out["thinking"] = "server_default" if think else False
     out["thinking_switch_unsupported"] = False
@@ -236,7 +246,7 @@ def _stream_one(host, port, model, prompt, max_tokens, think, out, temperature, 
         conn.request("POST", endpoint, body=json.dumps(body),
                      headers={"Content-Type": "application/json"})
         resp = conn.getresponse()
-        if resp.status == 400 and not think:
+        if resp.status == 400 and "chat_template_kwargs" in body:
             # A missing switch may mean adaptive or always-on reasoning.
             # Retry only this named rejection and report the effective mode.
             error = resp.read(2048)

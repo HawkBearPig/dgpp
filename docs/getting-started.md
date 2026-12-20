@@ -436,6 +436,9 @@ of `--config "$CONFIG"`. This uses the configured Hub directory and skips SSH.
 DeepSeek-V4.1-Flash-1214 also needs an
 [Engram file generated from its tokenizer](model_cards/DeepSeek-V4.1-Flash-1214.md#prepare-the-checkpoint).
 Prepare it once in the active snapshot before serving.
+For [Avifenesh EXL3 2.8 bpw](model_cards/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw.md#prepare-the-checkpoint),
+the deployment downloader also fetches the two Engram shards from the
+1214 base release. Generate the file in that base snapshot.
 
 For a gated or private model, use a read token from an account with access
 to the repository. For example, if rank 0 has a local `.hf_token` file

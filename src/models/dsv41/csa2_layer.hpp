@@ -78,6 +78,8 @@ struct Csa2Config {
   // The model uses the unsplit BF16 MMA for index head weights. Other
   // GEMM implementations retain their own dispatch.
   bool index_weight_mma = false;
+  // Keep the attention result in BF16 for the rank-blocked EXL3 pack.
+  bool compensated_prefill = false;
   int local_heads() const { return num_heads / tp; }
   int local_groups() const { return o_groups / tp; }
   int heads_per_group() const { return num_heads / o_groups; }
@@ -102,9 +104,9 @@ struct Csa2PrefillBlock {
 struct Csa2LayerWeights {
   QuantMatrix wq_a, wkv, wq_b, wo_a, wo_b;  // fp8, 32 x 32 grids
   // The EXL3 pack's projections (docs/deepseek_v41_flash_exl3_plan.md §3):
-  // set instead of the fp8 / bf16 members (wo_a one matrix per local
-  // group; the compressors and the indexer's wq_b / wk EXL3 too). Every
-  // site then runs the EXL3 launchers (kernels/exl3_gemv.hpp).
+  // the rank-blocked 1214 pack leaves the indexer, compressor and
+  // draft wo_a in their release formats. An EXL3 wo_a has one
+  // matrix per local group.
   Exl3Matrix wq_a_x, wkv_x, wq_b_x, wo_b_x, idx_wq_b_x, idx_wk_x, comp_wkv_x, comp_wgate_x;
   std::vector<Exl3Matrix> wo_a_x;
   bool exl3() const { return wq_a_x.tiles != nullptr; }

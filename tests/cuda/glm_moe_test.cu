@@ -33,6 +33,7 @@
 #include "moe_padding_fixture.hpp"
 #include "kernels/fp4_gemv.hpp"
 #include "kernels/moe_launch.hpp"
+#include "kernels/moe_route_tables.hpp"
 #include "kernels/moe_mxfp4.hpp"
 #include "kernels/latent_format.hpp"
 #include "kernels/hadamard32.hpp"
@@ -622,11 +623,15 @@ SmallCase make_small_case(int E, int H, int I, int K, int tokens,
   // random trellis at the routed or shared width, suh near +-0.03 (the
   // pack's input scales carry the weight magnitude) and svh near +-1 —
   // weights of the fp8 case's size; the fp8 vectors above go unused.
+  // -1 exercises all seven gate/down pairs of the Avifenesh plan.
   if (exl3_bits_routed != 0) {
     c.cfg.exl3_experts = true;
+    constexpr int mixed[][2] = {{2, 2}, {2, 3}, {3, 3}, {3, 4}, {4, 4}, {4, 5}, {5, 5}};
     for (int m = 0; m < (E + 1) * 3; ++m) {
       const bool down = m % 3 == 2;
-      const int bits = m < E * 3 ? exl3_bits_routed : exl3_bits_shared;
+      const int bits = m >= E * 3 ? exl3_bits_shared
+                       : exl3_bits_routed == -1 ? mixed[(m / 3) % 7][down]
+                                                : exl3_bits_routed;
       c.host_w.exl3.push_back(dgpp::exl3_random_matrix(rng, down ? H : I, down ? I : H, bits, 0.03f, 1.0f));
     }
   }
@@ -968,6 +973,36 @@ void require_within_fold_budget(
 }
 
 // ---- the grouped prefill path --------------------------------
+
+DGPP_TEST(moe_tiled_segments_preserve_skewed_expert_ranges) {
+  // More than one CTA-sized scan, a hot expert on each side of the
+  // boundary, empty experts, nonidentity view IDs and a partial last tile.
+  constexpr int experts = 384, width = 64;
+  dgpp::MoeSegment *input = nullptr, *output = nullptr;
+  DGPP_CUDA_OK(cudaMallocManaged(&input, experts * sizeof(*input)));
+  int row = 0;
+  for (int i = 0; i < experts; ++i) {
+    const int n = i == 255 ? 4096 : i == 256 ? 4033 : i % 7 == 0 ? 65 : i % 3;
+    input[i] = {row, n, experts - i - 1};
+    row += n;
+  }
+  const int capacity = dgpp::moe_tile_list_capacity(experts, row, width);
+  DGPP_CUDA_OK(cudaMallocManaged(&output, capacity * sizeof(*output)));
+  DGPP_CUDA_OK(cudaMemset(output, 0x7f, capacity * sizeof(*output)));
+  dgpp::tile_moe_segments(input, experts, width, output, capacity, nullptr);
+  DGPP_CUDA_OK(cudaDeviceSynchronize());
+  int j = 0;
+  for (int i = 0; i < experts; ++i) {
+    for (int r = 0; r < input[i].rows; r += width, ++j) {
+      require(j < capacity && output[j].expert == input[i].expert && output[j].row0 == input[i].row0 + r &&
+                  output[j].rows == std::min(width, input[i].rows - r),
+              "compact tiles must cover each original expert range in order");
+    }
+  }
+  for (; j < capacity; ++j) require(output[j].rows == 0, "unused tiles retained stale routes");
+  DGPP_CUDA_OK(cudaFree(output));
+  DGPP_CUDA_OK(cudaFree(input));
+}
 
 DGPP_TEST(moe_grouped_gemv_is_bitwise_the_chunked_scale_gemm_per_segment) {
   // GIVEN segments of every shape the prefill produces — one row, a partial
@@ -3595,14 +3630,16 @@ DGPP_TEST(moe_sliced_ranks_fold_matches_unsliced_oracle_packq) {
 // ---- the EXL3 experts (2026-10-22, docs/deepseek_v41_flash_exl3_plan.md §3.3) --
 // The pack's shapes in miniature: hidden 512, an intermediate of 256 or
 // 640 (five blocks: the uneven world-4 slice), routed experts at 3 / 4 / 6
-// bits with a 6-bit shared expert, and the uniform 8-bit pair. The host
+// bits with a 6-bit shared expert, mixed 2–5 bits with a 5-bit shared
+// expert, and the uniform 8-bit pair. The host
 // chain within the expert budget of the double oracle (the full
 // reconstruct); the decode slot path bitwise the host chain (the same
 // core per row); the sliced ranks' fold within the partials' budget.
 DGPP_TEST(moe_exl3_expert_path_matches_oracle) {
   struct Case { int E, H, I, K, M, rb, sb; };
   const Case cases[] = {{8, 512, 256, 2, 1, 4, 6}, {8, 512, 256, 2, 5, 3, 6}, {8, 512, 256, 2, 12, 6, 6},
-                        {8, 512, 640, 2, 3, 4, 6}, {4, 256, 128, 2, 7, 8, 8}};
+                        {8, 512, 640, 2, 3, 4, 6}, {4, 256, 128, 2, 7, 8, 8},
+                        {8, 256, 256, 6, 12, -1, 5}, {8, 256, 256, 6, 4, 3, 5}};
   for (const Case& cs : cases) {
     SmallCase c = make_small_case(cs.E, cs.H, cs.I, cs.K, cs.M, 0xE713 + cs.M + cs.rb, false, false, 0, 16, 0, 0,
                                   nullptr, -1, cs.rb, cs.sb);
@@ -3615,6 +3652,29 @@ DGPP_TEST(moe_exl3_expert_path_matches_oracle) {
   }
 }
 
+DGPP_TEST(moe_exl3_mixed_rejects_bad_projection_widths) {
+  SmallCase c = make_small_case(8, 256, 256, 6, 1, 0xE7B1, false, false, 0, 16, 0, 0, nullptr, -1, -1, 5);
+  c.alloc();
+  MoeLayer layer(c.dev_w, c.cfg, 1, /*decode_slots=*/1);
+  auto reject = [&](int matrix, int bits) {
+    auto& w = c.expert_mats_exl3[matrix];
+    const int saved = w.bits;
+    w.bits = bits;
+    bool rejected = false;
+    try {
+      layer.enqueue_decode(c.d_hidden, c.d_out, 1, nullptr, nullptr);
+    } catch (const std::runtime_error& error) {
+      rejected = std::string(error.what()).find("inconsistent EXL3 routed") != std::string::npos;
+    }
+    w.bits = saved;
+    require(rejected, "mixed EXL3 widths must be checked before launching");
+  };
+  reject(1, 3);  // the first expert's gate is 2-bit
+  reject(2, 1);
+  reject(5, 6);
+  c.free_all();
+}
+
 // The decode slot path's expert-run form (2026-10-23): with few experts
 // and many rows, the expert-sorted order has long equal-expert runs (the
 // shared expert's is every row), so the cases past 16 rows run the 64-row
@@ -3625,7 +3685,8 @@ DGPP_TEST(moe_exl3_decode_slot_path_is_bitwise_host_path) {
   struct Case { int E, H, I, K, M, rb, sb; };
   const Case cases[] = {{8, 512, 256, 2, 1, 4, 6},  {8, 512, 256, 2, 3, 3, 6},  {8, 512, 640, 4, 2, 6, 6},
                         {8, 512, 256, 2, 17, 4, 6}, {8, 512, 640, 4, 40, 3, 6}, {4, 256, 128, 2, 64, 8, 8},
-                        {8, 512, 256, 2, 64, 6, 6}, {4, 256, 128, 2, 80, 4, 6},  {8, 512, 256, 2, 96, 3, 6}};
+                        {8, 512, 256, 2, 64, 6, 6}, {4, 256, 128, 2, 80, 4, 6},  {8, 512, 256, 2, 96, 3, 6},
+                        {8, 512, 256, 6, 1, -1, 5}, {8, 512, 256, 6, 96, -1, 5}, {8, 512, 256, 6, 32, 3, 5}};
   for (const Case& cs : cases) {
     SmallCase c = make_small_case(cs.E, cs.H, cs.I, cs.K, cs.M, 0xE7D0 + cs.M + cs.rb, false, false, 0, 16, 0, 0,
                                   nullptr, -1, cs.rb, cs.sb);
@@ -3671,7 +3732,8 @@ DGPP_TEST(moe_exl3_sliced_ranks_fold_matches_unsliced_oracle) {
   struct Case { int E, H, I, K, M, world, rb, sb; };
   const Case cases[] = {{8, 512, 640, 2, 3, 4, 4, 6},   // 2/1/1/1 blocks: the uneven split
                         {8, 512, 640, 2, 2, 2, 3, 6},   // 3/2 blocks
-                        {8, 512, 256, 2, 4, 2, 6, 6}};  // even
+                        {8, 512, 256, 2, 4, 2, 6, 6},   // even
+                        {8, 256, 768, 6, 5, 2, -1, 5}, {8, 256, 768, 6, 5, 4, -1, 5}};
   for (const Case& cs : cases) {
     SmallCase c = make_small_case(cs.E, cs.H, cs.I, cs.K, cs.M, 0xE75C + cs.world + cs.rb, false, false, 0, 16, 0, 0,
                                   nullptr, -1, cs.rb, cs.sb);

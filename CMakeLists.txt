@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(dgpp VERSION 0.4.10 LANGUAGES CXX)
+project(dgpp VERSION 0.4.11 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -1128,9 +1128,11 @@ if(DGPP_ENABLE_IBV)
   install(FILES docs/release-install.md DESTINATION . RENAME README.md)
   install(FILES docs/model_cards/Ergo-EXL3-3.08bpw-v2.md
     docs/model_cards/DeepSeek-V4.1-Flash-1214.md
+    docs/model_cards/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw.md
     docs/model_cards/Muse-Glimmer-1.5-30B-NVFP4.md
     docs/model_cards/NemoChonk-Flash-422B-A24B-Preview.md DESTINATION docs/model_cards)
-  install(FILES docs/muse_glimmer_plan.md docs/benchmarks.md DESTINATION docs)
+  install(FILES docs/muse_glimmer_plan.md docs/deepseek_v41_avifenesh_plan.md
+    docs/benchmarks.md DESTINATION docs)
   install(FILES requirements-download.txt LICENSE DESTINATION .)
   install(FILES docs/dependencies.md docs/networking.md docs/vision.md DESTINATION docs)
   install(FILES docs/nvme-cache.md docs/configuration.md docs/prefix-cache.md DESTINATION docs)
@@ -1677,28 +1679,17 @@ target_link_libraries(csa2_layer_test PRIVATE dgpp_models_csa2 dgpp_kernels CUDA
 dgpp_set_common(csa2_layer_test)
 add_test(NAME csa2_layer_test COMMAND csa2_layer_test)
 
-# The dsv41 suites run twice: on the fp8 / MXFP4 release fixture and, as
-# the `_exl3` variants, on the EXL3 pack fixture (DGPP_DSV41_FIXTURE=exl3,
-# tests/cuda/dsv41_fixture.hpp) from their own working directory.
-set(DSV41_EXL3_WORKDIR ${CMAKE_CURRENT_BINARY_DIR}/dsv41_exl3)
-file(MAKE_DIRECTORY ${DSV41_EXL3_WORKDIR})
-set(DSV41_EXL3_ENV ${CMAKE_COMMAND} -E env DGPP_DSV41_FIXTURE=exl3)
-
 add_executable(dsv41_engram_layer_test tests/cuda/dsv41_engram_layer_test.cpp)
 target_include_directories(dsv41_engram_layer_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/tests/cuda)
 target_link_libraries(dsv41_engram_layer_test PRIVATE dgpp_models_dsv41_layers CUDA::cudart Threads::Threads)
 dgpp_set_common(dsv41_engram_layer_test)
 add_test(NAME dsv41_engram_layer_test COMMAND dsv41_engram_layer_test)
-add_test(NAME dsv41_engram_layer_test_exl3 COMMAND ${DSV41_EXL3_ENV} $<TARGET_FILE:dsv41_engram_layer_test>
-         WORKING_DIRECTORY ${DSV41_EXL3_WORKDIR})
 
 add_executable(dsv41_model_test tests/cuda/dsv41_model_test.cpp)
 target_include_directories(dsv41_model_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/tests/cuda)
 target_link_libraries(dsv41_model_test PRIVATE dgpp_models_dsv41_layers dgpp_bus dgpp_loaders dgpp_sched dgpp_text CUDA::cudart Threads::Threads)
 dgpp_set_common(dsv41_model_test)
 add_test(NAME dsv41_model_test COMMAND dsv41_model_test)
-add_test(NAME dsv41_model_test_exl3 COMMAND ${DSV41_EXL3_ENV} $<TARGET_FILE:dsv41_model_test>
-         WORKING_DIRECTORY ${DSV41_EXL3_WORKDIR})
 
 # The forward against the python reference dump (numpy: the repo's .venv
 # when present, else the system python).
@@ -1770,7 +1761,6 @@ function(dsv41_forward_chain S FIXTURE_ENV)
   set_tests_properties(dsv41_forward_test_bounded${S} PROPERTIES DEPENDS dsv41_forward_generate_teacher_bounded${S})
 endfunction()
 dsv41_forward_chain("" "")
-dsv41_forward_chain("_exl3" "DGPP_DSV41_FIXTURE=exl3")
 set(DSV41_FORWARD_FIXTURE ${CMAKE_CURRENT_BINARY_DIR}/dsv41_forward_fixture)
 
 # The DeepSeek-V4.1 session surface: decode vs the re-forward, interleaved
@@ -1781,9 +1771,6 @@ target_link_libraries(dsv41_decode_test PRIVATE dgpp_models_dsv41_layers dgpp_bu
 dgpp_set_common(dsv41_decode_test)
 add_test(NAME dsv41_decode_test COMMAND dsv41_decode_test --fixture ${DSV41_FORWARD_FIXTURE})
 set_tests_properties(dsv41_decode_test PROPERTIES DEPENDS dsv41_forward_fixture)
-add_test(NAME dsv41_decode_test_exl3 COMMAND ${DSV41_EXL3_ENV} $<TARGET_FILE:dsv41_decode_test>
-         --fixture ${DSV41_FORWARD_FIXTURE}_exl3 WORKING_DIRECTORY ${DSV41_EXL3_WORKDIR})
-set_tests_properties(dsv41_decode_test_exl3 PROPERTIES DEPENDS dsv41_forward_fixture_exl3)
 
 add_executable(dsv41_engram_test tests/cuda/dsv41_engram_test.cu)
 target_include_directories(dsv41_engram_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/tests/cuda)
@@ -2807,8 +2794,6 @@ target_include_directories(dsv41_tp_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src
 target_link_libraries(dsv41_tp_test PRIVATE dgpp_models_dsv41_layers dgpp_bus dgpp_loaders CUDA::cudart Threads::Threads)
 dgpp_set_common(dsv41_tp_test)
 add_test(NAME dsv41_tp_test COMMAND dsv41_tp_test)
-add_test(NAME dsv41_tp_test_exl3 COMMAND ${DSV41_EXL3_ENV} $<TARGET_FILE:dsv41_tp_test> WORKING_DIRECTORY ${DSV41_EXL3_WORKDIR})
-set_tests_properties(dsv41_tp_test_exl3 PROPERTIES RUN_SERIAL TRUE)  # the same loopback ports as dsv41_tp_test
 
 # The DeepSeek-V4.1 decode engines: the graph engine's scalar and row-batched
 # replays (the Engram host node inside the walk) against the eager engine
@@ -2818,11 +2803,25 @@ target_include_directories(dsv41_engine_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
 target_link_libraries(dsv41_engine_test PRIVATE dgpp_models_dsv41_layers dgpp_bus dgpp_loaders dgpp_sched dgpp_text CUDA::cudart Threads::Threads)
 dgpp_set_common(dsv41_engine_test)
 add_test(NAME dsv41_engine_test COMMAND dsv41_engine_test)
-add_test(NAME dsv41_engine_test_exl3 COMMAND ${DSV41_EXL3_ENV} $<TARGET_FILE:dsv41_engine_test> WORKING_DIRECTORY ${DSV41_EXL3_WORKDIR})
-set_tests_properties(dsv41_engine_test_exl3 PROPERTIES RUN_SERIAL TRUE)  # the same loopback ports as dsv41_engine_test
 add_test(NAME dsv41_engine_test_draft_screen
   COMMAND ${CMAKE_COMMAND} -E env DGPP_TEST_DRAFT_SCREEN=2 $<TARGET_FILE:dsv41_engine_test>)
 set_tests_properties(dsv41_engine_test_draft_screen PROPERTIES RUN_SERIAL TRUE LABELS "gpu" SKIP_RETURN_CODE 2)
+
+# Run the same release suites on both EXL3 layouts, isolating each
+# fixture directory. The TP and engine tests reuse loopback ports.
+foreach(pack IN ITEMS exl3 avifenesh)
+  set(workdir ${CMAKE_CURRENT_BINARY_DIR}/dsv41_${pack})
+  file(MAKE_DIRECTORY ${workdir})
+  set(pack_env ${CMAKE_COMMAND} -E env DGPP_DSV41_FIXTURE=${pack})
+  dsv41_forward_chain("_${pack}" "DGPP_DSV41_FIXTURE=${pack}")
+  foreach(suite IN ITEMS dsv41_engram_layer_test dsv41_model_test dsv41_tp_test dsv41_engine_test)
+    add_test(NAME ${suite}_${pack} COMMAND ${pack_env} $<TARGET_FILE:${suite}> WORKING_DIRECTORY ${workdir})
+  endforeach()
+  set_tests_properties(dsv41_tp_test_${pack} dsv41_engine_test_${pack} PROPERTIES RUN_SERIAL TRUE)
+  add_test(NAME dsv41_decode_test_${pack} COMMAND ${pack_env} $<TARGET_FILE:dsv41_decode_test>
+           --fixture ${DSV41_FORWARD_FIXTURE}_${pack} WORKING_DIRECTORY ${workdir})
+  set_tests_properties(dsv41_decode_test_${pack} PROPERTIES DEPENDS dsv41_forward_fixture_${pack})
+endforeach()
 
 # The DeepSeek-V4-Flash loader on its synthetic fixture (worlds 1/2/4
 # byte-exact, the globals, the image round trip).

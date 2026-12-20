@@ -9,6 +9,7 @@
 //                    [--world W] [--rank R] [--streaming] [--mtp]
 //                    [--layers N] [--from L] [--image-dir DIR|off]
 //                    [--engram] [--sidecar]
+//                    [--engram-source ORG/NAME | --engram-source-dir DIR]
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -37,7 +38,7 @@ const char* mode_name(dgpp::Dsv41LayerMode m) {
 }  // namespace
 
 int main(int argc, char** argv) {
-  std::string model_id, ckpt, image_dir;
+  std::string model_id, ckpt, engram_model, engram_dir, image_dir;
   int world = 1, rank = 0, layers = -1, from = 0;
   bool streaming = false, mtp = false, engram = false, sidecar = false;
   auto next = [&](int& i) -> std::string {
@@ -49,6 +50,8 @@ int main(int argc, char** argv) {
       const std::string a = argv[i];
       if (a == "--model") model_id = next(i);
       else if (a == "--checkpoint-dir") ckpt = next(i);
+      else if (a == "--engram-source") engram_model = next(i);
+      else if (a == "--engram-source-dir") engram_dir = next(i);
       else if (a == "--world") world = std::stoi(next(i));
       else if (a == "--rank") rank = std::stoi(next(i));
       else if (a == "--streaming") streaming = true;
@@ -70,6 +73,13 @@ int main(int argc, char** argv) {
     if (dgpp::detect_architecture_file(cfg_path) != dgpp::ModelArchitecture::DeepseekV41)
       throw std::runtime_error("not a DeepseekV41 checkpoint: " + ckpt);
     const dgpp::Dsv41TextConfig cfg = dgpp::Dsv41TextConfig::from_json_file(cfg_path);
+    if (!engram_model.empty()) {
+      if (!engram_dir.empty()) throw std::runtime_error("--engram-source and --engram-source-dir are mutually exclusive");
+      std::string err;
+      engram_dir = dgpp::hf::table_dir(engram_model, &err);
+      if (engram_dir.empty()) throw std::runtime_error("cannot resolve " + engram_model + ": " + err);
+    }
+    dgpp::Dsv41LayerStream::set_engram_source_dir(engram_dir);
     if (!image_dir.empty()) dgpp::Dsv41LayerStream::set_resident_image_dir(image_dir == "off" ? "" : image_dir);
     const dgpp::Dsv41Residency residency = streaming ? dgpp::Dsv41Residency::Streaming : dgpp::Dsv41Residency::Resident;
     const dgpp::Dsv41HeadSharding head = world > 1 ? dgpp::Dsv41HeadSharding::VocabSharded : dgpp::Dsv41HeadSharding::Full;
@@ -83,7 +93,7 @@ int main(int argc, char** argv) {
                   cfg.num_hidden_layers, cfg.num_nextn_predict_layers, cfg.n_routed_experts, cfg.moe_intermediate_size,
                   cfg.shared_expert_inter(), cfg.engram_layer_ids.size());
     if (sidecar) {
-      const dgpp::Dsv41EngramSidecar sc = dgpp::dsv41_load_engram_sidecar_for(ckpt, cfg);
+      const dgpp::Dsv41EngramSidecar sc = dgpp::dsv41_load_engram_sidecar_for(ckpt, cfg, engram_dir);
       DGPP_LOG_INFO("dsv41_load_check: Engram sidecar ok — {} layers, {} classes, pad class {}, {} primes, tokenizer {}",
                     sc.layers(), sc.compressed_vocab_size, sc.pad_class, sc.primes.size(), sc.tokenizer_sha256.substr(0, 12));
     }

@@ -51,6 +51,8 @@
 
 namespace dgpp {
 
+class EngramPageReader;
+
 struct Dsv41EngramSidecar;
 
 using Dsv41Residency = LoaderResidency;
@@ -77,11 +79,12 @@ struct Dsv41AttnResident {
   const uint16_t* comp_wkv = nullptr;   // bf16 [head_dim, hidden]
   const uint16_t* comp_wgate = nullptr; // bf16 [head_dim, hidden]
   const uint16_t* comp_norm = nullptr;  // bf16 [head_dim]
-  // The EXL3 pack's projections (docs/deepseek_v41_flash_exl3_plan.md §3.1;
-  // the fp8 / bf16 members above stay unset): the same slices as the fp8
+  // The EXL3 projections (docs/deepseek_v41_flash_exl3_plan.md §3.1):
+  // the same slices as the fp8
   // ones — wq_b's rows per head block, wo_a one matrix per LOCAL group
   // (the group's heads x head_dim -> o_lora), wo_b's packed input columns
-  // of those groups; the compressors and the indexer's wq_b / wk EXL3 too.
+  // of those groups. The 1214 pack leaves the indexer, compressor and
+  // draft wo_a in their original precision.
   Exl3Matrix wq_a_x, wkv_x, wq_b_x, wo_b_x;
   std::vector<Exl3Matrix> wo_a_x;  // [local_groups]
   Exl3Matrix idx_wq_b_x, idx_wk_x, comp_wkv_x, comp_wgate_x;
@@ -178,7 +181,8 @@ class Dsv41EngramTableMmap {
   // n-gram size. An empty list maps the original unpartitioned table.
   using Interval = std::pair<int64_t, int64_t>;
   Dsv41EngramTableMmap(const std::string& path, uint64_t payload_begin, uint64_t scale_begin,
-                       int64_t rows, int head_dim, std::vector<Interval> intervals = {});
+                       int64_t rows, int head_dim, std::vector<Interval> intervals = {},
+                       bool direct_prefill = false);
   ~Dsv41EngramTableMmap();
   Dsv41EngramTableMmap(const Dsv41EngramTableMmap&) = delete;
   Dsv41EngramTableMmap& operator=(const Dsv41EngramTableMmap&) = delete;
@@ -187,8 +191,8 @@ class Dsv41EngramTableMmap {
   // Queue the same page reads as gather(), without copying or waiting for them.
   void prefetch(const int32_t* ids, int64_t ids_stride, const int32_t* sel, int rows_local, int n) const;
   // dst[(t * rows_local + j) * row_bytes ..] = the payload then the scales
-  // of row ids[t * ids_stride + sel[j]], for t < n, j < rows_local. Faults
-  // the pages in parallel (a thread per 256 rows past the first 256).
+  // of row ids[t * ids_stride + sel[j]], for t < n, j < rows_local.
+  // Large local prefills can read pages directly into staging buffers.
   void gather(const int32_t* ids, int64_t ids_stride, const int32_t* sel, int rows_local, int n,
               uint8_t* dst) const;
   int64_t rows() const { return rows_; }
@@ -199,6 +203,7 @@ class Dsv41EngramTableMmap {
  private:
   size_t local_row(int64_t row) const;
   std::vector<Interval> intervals_;
+  std::unique_ptr<EngramPageReader> reader_;
   int fd_ = -1;
   uint8_t* base_ = nullptr;
   size_t len_ = 0;
@@ -279,13 +284,13 @@ struct Dsv41LoaderFamily {
                             LayerBump& bump, GlobalsResident& out, uint64_t& source_bytes,
                             uint64_t& verbatim_bytes, LoaderHeadSharding head);
   static size_t globals_bytes(const Config& c, int rank, int world, LoaderHeadSharding head);
-  // The Engram tables from another snapshot (the EXL3 pack ships none; the
-  // base checkpoint's shards 47 / 48 hold them): the stream admits the
-  // table tensors from this directory when the checkpoint's own shards do
-  // not carry them (loaders/resident_stream.hpp's extra shard directory).
+  // Engram tables and, on the 1214 pack, the Engram projections from the
+  // base checkpoint's shards 47 / 48.
   // Empty: the checkpoint's own. Set before the stream opens.
   static std::string extra_shard_dir();
-  static bool admit_extra_tensor(const std::string& name);
+  static bool admit_extra_tensor(const Config& cfg, const std::string& name) {
+    return dsv41_external_engram(cfg, name);
+  }
   static size_t extra_resident_bytes(const Config&, int, int) { return 0; }
   static size_t min_staging_bytes() { return 0; }
   static void after_restore(const Config&, int, const LoaderTensorMap&, LayerResident&) {}

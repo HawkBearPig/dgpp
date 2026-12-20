@@ -88,24 +88,40 @@ def checkpoint_text_asset(snapshot, name):
     return top
 
 
-def snapshot_size(snapshot, *, shards_only=False, draft=False):
+# DeepSeek V4.1 keeps each Engram layer in a separate base-model shard.
+# Avifenesh's index names these tensors even though the files live in
+# engine.engram_source. Only these exact tensor/file pairs can be external.
+ENGRAM_WEIGHTS = {
+    f"layers.{layer}.engram.{suffix}": f"model-{shard:05}-of-00048.safetensors"
+    for layer, shard in ((1, 47), (14, 48))
+    for suffix in ("embed.weight", "embed.scale", "q_weight", "k_weight", "wkv.weight", "wkv.scale")
+}
+ENGRAM_FILES = {"config.json", "tokenizer.json", "encoding/encoding.py", *ENGRAM_WEIGHTS.values()}
+ENGRAM_SIDECAR = "dgpp_engram_tables.json"
+
+
+def snapshot_size(snapshot, *, shards_only=False, draft=False, engram=None):
     """Validate a language model, a draft sharing its tokenizer, or an external table."""
+    if engram == "source":
+        return shard_bytes(snapshot, engram_source=True)
     if draft:
         if not isinstance(json.loads((Path(snapshot) / "config.json").read_text()), dict):
             raise ValueError("draft config.json must contain a JSON object")
         return shard_bytes(snapshot)
-    return shard_bytes(snapshot) if shards_only else checkpoint_size(snapshot)
+    return shard_bytes(snapshot) if shards_only else checkpoint_size(snapshot, external_engram=engram == "pack")
 
 
-def checkpoint_size(snapshot):
+def checkpoint_size(snapshot, *, external_engram=False):
     """Validate required metadata and safetensors lengths without reading weights."""
     snapshot = Path(snapshot)
     tokenizer = checkpoint_text_asset(snapshot, "tokenizer.json")
     tekken = tokenizer.name == "tekken.json"
-    config = "params.json" if tekken else "config.json"
-    for name, path in ((config, snapshot / config), (tokenizer.name, tokenizer)):
-        if not isinstance(json.loads(path.read_text()), dict):
-            raise ValueError(f"{name} must contain a JSON object")
+    config_name = "params.json" if tekken else "config.json"
+    config = json.loads((snapshot / config_name).read_text())
+    if not isinstance(config, dict):
+        raise ValueError(f"{config_name} must contain a JSON object")
+    if not isinstance(json.loads(tokenizer.read_text()), dict):
+        raise ValueError(f"{tokenizer.name} must contain a JSON object")
     # The prompt format: a Jinja template, or a DeepSeek release's own encoder
     # (V4.1's `encoding/encoding.py`, V4's `encoding/encoding_dsv4.py`; those
     # checkpoints ship no template).
@@ -115,10 +131,17 @@ def checkpoint_size(snapshot):
     ):
         raise ValueError("missing chat_template.jinja (top level or tokenizer-compat/, or encoding/encoding.py, "
                          f"encoding/encoding_dsv4.py) in {snapshot}")
+    quant = config.get("quantization_config")
+    if (config.get("model_type") == "deepseek_v41" and isinstance(quant, dict)
+            and quant.get("quant_method") == "deepseek_v41_exl3"):
+        if not (snapshot / "exl3_moe_plan.json").is_file():
+            raise ValueError(f"missing exl3_moe_plan.json in {snapshot}")
+        if external_engram:
+            return shard_bytes(snapshot, external_engram=True)
     return shard_bytes(snapshot)
 
 
-def shard_bytes(snapshot):
+def shard_bytes(snapshot, *, engram_source=False, external_engram=False):
     """Validate the safetensors shards' headers and lengths (the index's, or
     every shard in the directory — the Qwen n-gram table repository) and
     return their indexed bytes."""
@@ -126,12 +149,25 @@ def shard_bytes(snapshot):
     index = snapshot / "model.safetensors.index.json"
     if not index.exists() and (snapshot / "consolidated.safetensors.index.json").is_file():
         index = snapshot / "consolidated.safetensors.index.json"
-    if index.is_file():
+    weight_map = None
+    if engram_source:
+        # A partial base snapshot is sufficient even if a full index is present.
+        weight_map = ENGRAM_WEIGHTS
+        names = sorted(set(weight_map.values()))
+    elif index.is_file():
         metadata = json.loads(index.read_text())
         weight_map = metadata.get("weight_map", {}) if isinstance(metadata, dict) else None
         if not isinstance(weight_map, dict) or not weight_map or any(not isinstance(v, str) for v in weight_map.values()):
             raise ValueError("checkpoint index has no weight_map")
+        if external_engram:
+            if any(weight_map.get(key) != name for key, name in ENGRAM_WEIGHTS.items()):
+                raise ValueError("checkpoint index does not identify the expected external Engram tensors")
+            weight_map = {key: name for key, name in weight_map.items() if key not in ENGRAM_WEIGHTS}
+            if not weight_map:
+                raise ValueError("checkpoint index has no model tensors")
         names = sorted(set(weight_map.values()))
+    elif external_engram:
+        raise ValueError("an external Engram pack requires a checkpoint index")
     elif (snapshot / "model.safetensors").is_file():
         names = ["model.safetensors"]
     else:
@@ -167,7 +203,7 @@ def shard_bytes(snapshot):
             ends.append(end)
         if not ends or max(ends) + 8 + header_size != size:
             raise ValueError(f"incomplete or inconsistent shard length: {name}")
-        if index.is_file():
+        if weight_map is not None:
             absent = [tensor for tensor, shard in weight_map.items() if shard == name and tensor not in header]
             if absent:
                 raise ValueError(f"index references missing tensor in {name}: {absent[0]}")
@@ -353,12 +389,23 @@ def probe(spec):
     if not spec.get("preparing"):
         try:
             snapshot = cached_snapshot(spec["model"], cache_root(env))
-            size = checkpoint_size(snapshot)
+            size = checkpoint_size(snapshot, external_engram=bool(spec.get("engram_source")))
             record("checkpoint", "ok", f"{snapshot}: {size / 2**30:.1f} GiB; all indexed shards have consistent lengths (not a content hash check)")
         except (OSError, ValueError, KeyError, TypeError) as error:
             record("checkpoint", "fail", f"checkpoint missing, incomplete or ambiguous: {error}; "
                    "on rank 0 run .venv/bin/python scripts/download_model.py --config FILE "
                    "with this deployment's filename; add --sync-only if rank 0 already has the complete checkpoint")
+        if spec.get("engram_source"):
+            try:
+                source = cached_snapshot(spec["engram_source"], cache_root(env))
+                tsize = snapshot_size(source, engram="source")
+                if not (source / ENGRAM_SIDECAR).is_file() and not (
+                        cached_snapshot(spec["model"], cache_root(env)) / ENGRAM_SIDECAR).is_file():
+                    raise ValueError(f"generate {ENGRAM_SIDECAR} with tools/dsv41_engram_tables.py "
+                                     f"--model {spec['engram_source']}")
+                record("Engram source", "ok", f"{source}: {tsize / 2**30:.1f} GiB of shards")
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                record("Engram source", "fail", f"Engram source is missing, incomplete or ambiguous: {error}")
         # The Qwen n-gram table from another snapshot (engine.ngram_table_model):
         # its shards' headers and lengths, nothing else is required of it.
         if spec.get("table_model"):
@@ -457,6 +504,7 @@ def check_cluster(cfg, binary, log_dir, stage_dir, user, peer_binary=None, *, lo
             probe_env["DGPP_NO_SWAP"] = os.environ["DGPP_NO_SWAP"]
         spec = {"rank": rank, "nodes": cfg["nodes"], "model": cfg["model"],
                 "table_model": (cfg.get("engine", {}) or {}).get("ngram_table_model"),
+                "engram_source": (cfg.get("engine", {}) or {}).get("engram_source"),
                 "ports": cfg["ports"], "http_bind": cfg["http"]["bind_host"],
                 "env": probe_env, "binary": binary if rank == 0 else peer_binary,
                 "preparing": preparing, "shared_cache": shared_cache,
@@ -507,7 +555,7 @@ if __name__ == "__main__":
             if spec.get("revision") and snapshot.name != spec["revision"]:
                 parser.exit(2, "active peer revision differs from the head\n")
             result.update(snapshot=str(snapshot), size=snapshot_size(
-                snapshot, shards_only=spec.get("shards_only"), draft=spec.get("draft")))
+                snapshot, shards_only=spec.get("shards_only"), draft=spec.get("draft"), engram=spec.get("engram")))
             if spec.get("table_model"):
                 table = cached_snapshot(spec["table_model"], root)
                 result.update(table_snapshot=str(table), table_size=shard_bytes(table))

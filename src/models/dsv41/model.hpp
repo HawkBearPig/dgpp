@@ -356,7 +356,7 @@ class Dsv41Model : public SessionModel<Dsv41Model> {
     return std::max(kRingSlots, cfg.sliding_window + 32);
   }
   static int live_slots(const Dsv41TextConfig& cfg) {
-    return !cfg.weights_exl3 && cfg.sliding_window == kBlockTokens
+    return !cfg.full_exl3() && cfg.sliding_window == kBlockTokens
                ? 2 * kBlockTokens : snapshot_slots(cfg);
   }
   void save_rings(int req, uint8_t*& dst, int64_t position, bool prefix);

@@ -2759,7 +2759,7 @@ static_assert(kAttnSplitGroup == 8 && sizeof(ListedSplit) <= 16 * 512 * sizeof(f
 // Each warp scores one quarter of the latent dimension. The fragment
 // coordinates, quarter sum, masking, and softmax reduction order match
 // attn_flash_kernel, including the separate FP32 sum and BF16 P.
-template <LatentFormat F>
+template <LatentFormat F, int Slabs>
 __global__ void listed_group_scores_kernel(const uint16_t* __restrict__ q,
                                            const uint8_t* __restrict__ cache,
                                            const int32_t* __restrict__ reqs,
@@ -2770,8 +2770,14 @@ __global__ void listed_group_scores_kernel(const uint16_t* __restrict__ q,
                                            ListedSplit* __restrict__ tiles) {
   dgpp_pdl_wait();
   constexpr int bytes = latent_row_bytes(F, 512);
-  const int row = blockIdx.y, split = blockIdx.x;
-  auto& tile = tiles[row * splits + split];
+  const int slab = blockIdx.y, split = blockIdx.x;
+  const int row = slab / Slabs;
+  // The value kernel publishes one 16-head slab per group of eight
+  // splits in [row, group, head] order. A packed score never straddles
+  // a group boundary, so its neighbors are contiguous within a slab.
+  const int group = (row * (splits / 8) + split / 8) * Slabs + slab % Slabs;
+  const int first = group * 8 + split % 8;
+  auto& tile = tiles[first];
   const int count = counts[row];
   const int span = (count + splits - 1) / splits;
   // A 16-key MMA can score two eight-key splits or four four-key
@@ -2814,7 +2820,7 @@ __global__ void listed_group_scores_kernel(const uint16_t* __restrict__ q,
         attn_anomaly_record(tok, blk, row, split + sub, begin + col, min(count - begin, span));
     }
     phys[tid] = physical;
-    auto& part = tiles[row * splits + split + sub];
+    auto& part = tiles[first + sub];
     part.phys[col] = physical;
     if (pack > 1) part.phys[8 + col] = -1;
     if (pack == 4) {
@@ -2834,7 +2840,7 @@ __global__ void listed_group_scores_kernel(const uint16_t* __restrict__ q,
   }
   // The lane owns the head pair r, r+8, two adjacent K values
   // and the pair eight columns farther along the fragment.
-  q += (row * 16 + r) * 512 + warp * 128 + c;
+  q += (slab * 16 + r) * 512 + warp * 128 + c;
   __syncthreads();
   float dot[2][4]{};
 #pragma unroll
@@ -2857,7 +2863,7 @@ __global__ void listed_group_scores_kernel(const uint16_t* __restrict__ q,
   // Each participating warp now normalizes its own split. Move the
   // selected key pairs back to columns starting at zero before reducing.
   if (warp >= pack) return;
-  auto& result = tiles[row * splits + split + warp];
+  auto& result = tiles[first + warp];
   const int valid = min(count - left - warp * span, span);
   const int from = pack == 4 ? (lane & ~2) + 2 * (warp & 1) : lane;
   float mx[2] = {-INFINITY, -INFINITY};
@@ -2989,7 +2995,7 @@ __global__ void listed_group_values_kernel(const uint8_t* __restrict__ cache,
       *reinterpret_cast<float2*>(dst + 8 * j) = make_float2(out[j][2 * h], out[j][2 * h + 1]);
   }
 }
-template <LatentFormat F>
+template <LatentFormat F, int Slabs>
 void launch_listed_grouped(const void* q, const void* cache, const int32_t* reqs,
                            const int32_t* list, int stride, const int32_t* counts, int rows,
                            int splits, int block_tokens, const int32_t* tables, int pitch,
@@ -2997,12 +3003,12 @@ void launch_listed_grouped(const void* q, const void* cache, const int32_t* reqs
                            float* group_out, cudaStream_t stream) {
   constexpr int kWarps = 4;
   auto* tmp = reinterpret_cast<ListedSplit*>(c);
-  listed_group_scores_kernel<F><<<dim3(splits, rows), 128, 0, stream>>>(
+  listed_group_scores_kernel<F, Slabs><<<dim3(splits, rows * Slabs), 128, 0, stream>>>(
       (const uint16_t*)q, (const uint8_t*)cache, reqs, list, stride, counts, splits, block_tokens,
       tables, pitch, blocks, scale, tmp);
   DGPP_CUDA_OK(cudaGetLastError());
   listed_group_values_kernel<F, kWarps>
-      <<<dim3(16 / kWarps, rows * (splits / 8)), kWarps * 32, 0, stream>>>(
+      <<<dim3(16 / kWarps, rows * Slabs * (splits / 8)), kWarps * 32, 0, stream>>>(
           (const uint8_t*)cache, tmp, group_max, group_sum, group_out);
   DGPP_CUDA_OK(cudaGetLastError());
 }
@@ -5259,19 +5265,20 @@ bool launch_attn_flash(const void* q_tilde, const void* latent_cache,
   if (latent_format_has_row_scale(format) && latent_scale == nullptr)
     throw std::invalid_argument("dsa attention: a quantized cache needs its scales");
   if constexpr (kListed) {
-    // The TP4 Flash window and compressed list fit one 16-key tile per
+    // The TP2 and TP4 Flash window and compressed list fit one 16-key tile per
     // split. Keep the regular kernel for longer lists (including the
     // draft window), single rows and non-grouped or staged attention.
     // A single request often verifies just two or three rows. Even those
     // launches have enough splits to benefit from compact partials.
-    if (group == kAttnSplitGroup && local_heads == 16 && kv_lora == 512 && rope == 0 && rows >= 2 &&
+    if (group == kAttnSplitGroup && (local_heads == 16 || local_heads == 32) && kv_lora == 512 &&
+        rope == 0 && rows >= 2 &&
         rows <= 128 && n_split <= 32 && topk_stride > 0 && topk_stride <= 16 * n_split &&
         (reinterpret_cast<uintptr_t>(c_ws) & 15u) == 0 &&
         (format == LatentFormat::kFp8Block || format == LatentFormat::kFp4Block)) {
       auto launch = [&]<LatentFormat F>() {
-        launch_listed_grouped<F>(q_tilde, latent_cache, req_ids, topk, topk_stride, counts, rows,
-                                 n_split, block_tokens, block_tables, blocks_per_request,
-                                 blocks_total, scale, c_ws, mg_ws, lg_ws, cg_ws, stream);
+        auto issue = local_heads == 32 ? launch_listed_grouped<F, 2> : launch_listed_grouped<F, 1>;
+        issue(q_tilde, latent_cache, req_ids, topk, topk_stride, counts, rows, n_split, block_tokens,
+              block_tables, blocks_per_request, blocks_total, scale, c_ws, mg_ws, lg_ws, cg_ws, stream);
       };
       if (format == LatentFormat::kFp8Block)
         launch.template operator()<LatentFormat::kFp8Block>();
@@ -5441,11 +5448,11 @@ AttnStage stage_attention(const void* latent_cache, int32_t req, const int32_t* 
   return {stage_rows, slot_of, state, tokens, compensate_probs};
 }
 
-template <bool Main>
-__global__ __launch_bounds__(128, 2) void attn_prefill_fp8_kernel(
+template <bool Main, class Output>
+__global__ __launch_bounds__(128, 2) void attn_prefill_kernel(
     const uint16_t* q, DsaPrefillSource main, DsaPrefillSource window, AttnStage m, AttnStage w,
     int rows, int heads, float scale, const float* sink, const int64_t* positions,
-    const float* inv_freq, uint8_t* out, uint8_t* scales) {
+    const float* inv_freq, Output* out, uint8_t* scales) {
   dgpp_pdl_wait();
   constexpr int D = 512;
   const int first = blockIdx.x * 16, row = first / heads, head = first % heads;
@@ -5507,21 +5514,23 @@ __global__ __launch_bounds__(128, 2) void attn_prefill_fp8_kernel(
     uint16_t bits[4];
 #pragma unroll
     for (int e = 0; e < 4; ++e) bits[e] = float_to_bf16_bits(v[e]);
-    if (p < 0) {
+    if (p >= 0) csa2_inverse_head(bits, col, p, inv_freq);
+    if constexpr (sizeof(Output) == 2) {
+      *reinterpret_cast<ushort4*>(out + offset) = p < 0 ? make_ushort4(0, 0, 0, 0)
+                                                        : make_ushort4(bits[0], bits[1], bits[2], bits[3]);
+    } else if (p < 0) {
       reinterpret_cast<uint32_t*>(out)[offset / 4] = 0;
       if (col % 32 == 0) scales[offset / 32] = latent_fp8_block_scale_byte(0.f);
     } else {
-      csa2_inverse_head(bits, col, p, inv_freq);
       csa2_store_fp8(bits, col, out, scales, offset);
     }
   }
 }
 
-}  // namespace
-
-void dsa_attn_prefill_fp8(const uint16_t* queries, const DsaPrefillSource* main, const DsaPrefillSource& window,
+template <class Output>
+void launch_attn_prefill(const uint16_t* queries, const DsaPrefillSource* main, const DsaPrefillSource& window,
                           int rows, int heads, float scale, DsaStageChunk chunk, const float* sink,
-                          const int64_t* positions, const float* inv_freq, uint8_t* out, uint8_t* scales,
+                          const int64_t* positions, const float* inv_freq, Output* out, uint8_t* scales,
                           cudaStream_t stream) {
   if (rows <= 0) return;
   if (heads <= 0 || heads % 16 != 0 || chunk.offset < 0 || chunk.rows < rows || chunk.offset > chunk.rows - rows)
@@ -5535,13 +5544,28 @@ void dsa_attn_prefill_fp8(const uint16_t* queries, const DsaPrefillSource* main,
   const AttnStage m = main ? stage(*main, LatentFormat::kFp4Block) : AttnStage{};
   const auto run = [&]<bool Main>() {
     constexpr int shared = 2 * 16 * 512 * sizeof(uint16_t) + 4 * dense::Geo<512, 512, 16>::XF * sizeof(float);
-    attn_prefill_fp8_kernel<Main><<<rows * (heads / 16), 128, shared, stream>>>(
+    attn_prefill_kernel<Main, Output><<<rows * (heads / 16), 128, shared, stream>>>(
         queries, main ? *main : DsaPrefillSource{}, window, m, w, rows, heads, scale, sink, positions, inv_freq,
         out, scales);
     DGPP_CUDA_OK(cudaGetLastError());
   };
-  if (main) run.operator()<true>();
-  else run.operator()<false>();
+  if (main) run.template operator()<true>();
+  else run.template operator()<false>();
+}
+
+}  // namespace
+
+void dsa_attn_prefill_fp8(const uint16_t* queries, const DsaPrefillSource* main, const DsaPrefillSource& window,
+                          int rows, int heads, float scale, DsaStageChunk chunk, const float* sink,
+                          const int64_t* positions, const float* inv_freq, uint8_t* out, uint8_t* scales,
+                          cudaStream_t stream) {
+  launch_attn_prefill(queries, main, window, rows, heads, scale, chunk, sink, positions, inv_freq, out, scales, stream);
+}
+
+void dsa_attn_prefill_bf16(const uint16_t* queries, const DsaPrefillSource* main, const DsaPrefillSource& window,
+                           int rows, int heads, float scale, DsaStageChunk chunk, const float* sink,
+                           const int64_t* positions, const float* inv_freq, uint16_t* out, cudaStream_t stream) {
+  launch_attn_prefill(queries, main, window, rows, heads, scale, chunk, sink, positions, inv_freq, out, nullptr, stream);
 }
 
 bool dsa_attn_listed_staged(const void* q_tilde, const void* latent_cache, int32_t req,

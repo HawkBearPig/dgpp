@@ -308,6 +308,30 @@ class TimedLoadCliTest(unittest.TestCase):
             self.assertEqual(state["requests"][0]["prompt"], timed_load.serve_load.completion_prompt("code", task))
             self.assertEqual(sample["decode_tokens"], 255)
 
+    def test_avifenesh_code_class_uses_python_completion_at_the_standard_cap(self):
+        client = timed_load.serve_load
+        with serving_fixture(False) as (port, state):
+            for label, think in (("code", False), ("prose", False), ("code", True)):
+                task = client.CLASSES[label][0]
+                result = {}
+                client.stream_one("127.0.0.1", port, client.AVIFENESH_1214_MODEL, task, 256,
+                                  think, result, prompt_class=label)
+                self.assertNotIn("error", result)
+                self.assertFalse(result["thinking_switch_unsupported"])
+                body = state["requests"][-1]
+                self.assertEqual(body["max_tokens"], 256)
+                if label == "code" and not think:
+                    self.assertEqual(result["endpoint"], "/v1/completions")
+                    self.assertNotIn("messages", body)
+                    self.assertNotIn("chat_template_kwargs", body)
+                    self.assertEqual(body["prompt"], client.completion_prompt("code", task))
+                    self.assertEqual(result["prompt_sha256"], hashlib.sha256(body["prompt"].encode()).hexdigest())
+                    client.check_class_output(label, result)
+                else:
+                    self.assertEqual(result["endpoint"], "/v1/chat/completions")
+                    self.assertEqual(body["messages"][0]["content"], task)
+            self.assertEqual(len(state["requests"]), 3)
+
     def test_code_fallback_prefills_the_task_and_measures_only_generated_source(self):
         with tempfile.TemporaryDirectory() as directory, serving_fixture(False, require_default_thinking=True) as (port, state):
             output = Path(directory) / "code.json"

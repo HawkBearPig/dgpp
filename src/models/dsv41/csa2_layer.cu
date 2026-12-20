@@ -156,6 +156,11 @@ Csa2Layer::Layout Csa2Layer::layout(const Csa2Config& cfg, int max_tokens, int64
         {kCsa2IndexDim, kCsa2Latent}};
     size_t bytes = 0;
     for (const auto& nk : sites) bytes = std::max(bytes, exl3_gemm_ws_bytes_for(nk.first, nk.second));
+    // Reuse the split workspace for up to 2,048 rotated prompt rows.
+    // The narrowest TP2 projection needs that many to fill the GPU.
+    if (cfg.hidden == 5120 && lh == 32 && max_tokens >= 512)
+      bytes = std::max(bytes, exl3_gemm_ws_bytes(cfg.hidden, cfg.hidden, 1) +
+                               size_t(std::min(max_tokens, 2048)) * cfg.hidden * sizeof(uint16_t));
     L.exl3_ws_bytes = bytes;
     L.exl3_ws = alloc(bytes);
   }
@@ -270,9 +275,10 @@ void Csa2Layer::rebind(const Csa2LayerWeights& w, int layer) {
     throw std::invalid_argument("csa2 layer: the weights' format (EXL3 / fp8) disagrees with the layer's config");
   if (w.q_norm == nullptr || w.kv_norm == nullptr || w.attn_sink == nullptr || w.inv_freq == nullptr)
     throw std::invalid_argument("csa2 layer: a null norm, sink or rotary table");
+  const bool index_exl3 = w.idx_wq_b_x.tiles != nullptr;
   if (exl3) {
     if (w.wkv_x.tiles == nullptr || w.wq_b_x.tiles == nullptr || w.wo_b_x.tiles == nullptr ||
-        w.wo_a_x.size() != size_t(cfg_.local_groups()))
+        (!w.wo_a_x.empty() && w.wo_a_x.size() != size_t(cfg_.local_groups())))
       throw std::invalid_argument("csa2 layer: a null EXL3 projection (or the wo_a groups are not the rank's)");
     for (const Exl3Matrix& g : w.wo_a_x)
       if (g.tiles == nullptr || g.rows != cfg_.o_lora || g.cols != int64_t(cfg_.heads_per_group()) * kCsa2Latent)
@@ -282,38 +288,42 @@ void Csa2Layer::rebind(const Csa2LayerWeights& w, int layer) {
         w.wq_b_x.cols != cfg_.q_lora || w.wo_b_x.rows != cfg_.hidden ||
         w.wo_b_x.cols != int64_t(cfg_.local_groups()) * cfg_.o_lora)
       throw std::invalid_argument("csa2 layer: EXL3 projection geometry disagrees with the config");
-    if (w.kv_source && (w.comp_wkv_x.tiles == nullptr || w.comp_wkv_x.rows != kCsa2Latent ||
+    if (index_exl3 && w.kv_source && (w.comp_wkv_x.tiles == nullptr || w.comp_wkv_x.rows != kCsa2Latent ||
                         w.comp_wkv_x.cols != cfg_.hidden || w.idx_wk_x.tiles == nullptr ||
                         w.idx_wk_x.rows != kCsa2IndexDim || w.idx_wk_x.cols != kCsa2Latent ||
                         (w.ratio == 2 && (w.comp_wgate_x.tiles == nullptr || w.comp_wgate_x.rows != kCsa2Latent ||
                                           w.comp_wgate_x.cols != cfg_.hidden))))
       throw std::invalid_argument("csa2 layer: a kv source needs its EXL3 compressor and index-key matrices");
-    if (w.index_source && (w.idx_wq_b_x.tiles == nullptr || w.idx_wq_b_x.rows != int64_t(cfg_.index_heads) * kCsa2IndexDim ||
-                           w.idx_wq_b_x.cols != cfg_.q_lora))
+    if (index_exl3 && (w.idx_wq_b_x.rows != int64_t(cfg_.index_heads) * kCsa2IndexDim ||
+                       w.idx_wq_b_x.cols != cfg_.q_lora))
       throw std::invalid_argument("csa2 layer: an index source needs its EXL3 indexer query matrix");
   } else if (w.wq_a.payload == nullptr || w.wkv.payload == nullptr || w.wq_b.payload == nullptr ||
-             w.wo_a.payload == nullptr || w.wo_b.payload == nullptr) {
+             w.wo_b.payload == nullptr || !w.wo_a_x.empty() || index_exl3) {
     throw std::invalid_argument("csa2 layer: a null projection");
   }
+  if (w.wo_a_x.empty() && (w.wo_a.payload == nullptr || w.wo_a.rows != int64_t(cfg_.local_groups()) * cfg_.o_lora ||
+                           w.wo_a.cols != int64_t(cfg_.heads_per_group()) * kCsa2Latent))
+    throw std::invalid_argument("csa2 layer: missing or incorrectly shaped fp8 wo_a projection");
+  if (w.kv_source && (index_exl3 != bool(w.idx_wk_x.tiles) || index_exl3 != bool(w.comp_wkv_x.tiles)))
+    throw std::invalid_argument("csa2 layer: mixed compressor and indexer formats");
   if (w.ratio != 0 && w.ratio != 1 && w.ratio != 2) throw std::invalid_argument("csa2 layer: ratio must be 0, 1 or 2");
   if (w.ratio > 0 && w.cache_ord < 0) throw std::invalid_argument("csa2 layer: a compressing layer needs its cache");
   if (w.ratio == 0 && (w.kv_source || w.index_source || w.candidate_source || w.uses_candidates))
     throw std::invalid_argument("csa2 layer: a window-only layer owns no compressor, indexer or candidates");
-  if (w.kv_source && ((!exl3 && (w.comp_wkv == nullptr || w.idx_wk == nullptr)) || w.comp_norm == nullptr ||
-                      w.idx_k_norm == nullptr || (w.ratio == 2 && ((!exl3 && w.comp_wgate == nullptr) || w.tail_ord < 0))))
+  if (w.kv_source && ((!index_exl3 && (w.comp_wkv == nullptr || w.idx_wk == nullptr)) || w.comp_norm == nullptr ||
+                      w.idx_k_norm == nullptr || (w.ratio == 2 && ((!index_exl3 && w.comp_wgate == nullptr) || w.tail_ord < 0))))
     throw std::invalid_argument("csa2 layer: a kv source needs its compressor and index-key weights");
-  if (w.index_source && ((!exl3 && w.idx_wq_b.payload == nullptr) || w.idx_wp == nullptr))
+  if (w.index_source && ((!index_exl3 && w.idx_wq_b.payload == nullptr) || w.idx_wp == nullptr))
     throw std::invalid_argument("csa2 layer: an index source needs its indexer weights");
   if ((w.candidate_source || w.uses_candidates) && !w.index_source)
     throw std::invalid_argument("csa2 layer: the candidate stages belong to index sources");
   if (w.candidate_source && w.uses_candidates) throw std::invalid_argument("csa2 layer: a candidate source uses no pool");
   if (!exl3 && (w.wq_a.rows != cfg_.q_lora || w.wq_a.cols != cfg_.hidden || w.wkv.rows != kCsa2Latent ||
                 w.wkv.cols != cfg_.hidden || w.wq_b.rows != int64_t(cfg_.local_heads()) * kCsa2Latent ||
-                w.wq_b.cols != cfg_.q_lora || w.wo_a.rows != int64_t(cfg_.local_groups()) * cfg_.o_lora ||
-                w.wo_a.cols != int64_t(cfg_.heads_per_group()) * kCsa2Latent || w.wo_b.rows != cfg_.hidden ||
+                w.wq_b.cols != cfg_.q_lora || w.wo_b.rows != cfg_.hidden ||
                 w.wo_b.cols != int64_t(cfg_.local_groups()) * cfg_.o_lora))
     throw std::invalid_argument("csa2 layer: projection geometry disagrees with the config");
-  if (!exl3 && w.index_source &&
+  if (!index_exl3 && w.index_source &&
       (w.idx_wq_b.rows != int64_t(cfg_.index_heads) * kCsa2IndexDim || w.idx_wq_b.cols != cfg_.q_lora))
     throw std::invalid_argument("csa2 layer: indexer geometry disagrees with the config");
   w_ = w;
@@ -740,7 +750,7 @@ void Csa2Layer::indexer_query(const void* hidden_in, int tokens, const int64_t* 
   const int heads = cfg_.index_heads;
   const size_t stride = act_fp8_block_scale_stride(cfg_.q_lora);
   const int32_t* weight_gate = nullptr;
-  if (decode_entries && tokens <= 16 && !w_.exl3() && !prefill_tile_ && cfg_.dense_mma &&
+  if (decode_entries && tokens <= 16 && !w_.idx_wq_b_x.tiles && !prefill_tile_ && cfg_.dense_mma &&
       mma_gemv_shape_ok(w_.idx_wq_b.payload, qr_, cfg_.q_lora, tokens, cfg_.q_lora)) {
     // Both selectors emit IDs directly when all visible entries fit.
     // Also bound the candidate producer by its own complete-block budget.
@@ -763,7 +773,7 @@ void Csa2Layer::indexer_query(const void* hidden_in, int tokens, const int64_t* 
     launch_dense_a8w8_bf16(qr_codes_ + size_t(offset) * cfg_.q_lora, cfg_.q_lora, qr_scales_ + offset * stride, stride,
                            w_.idx_wq_b.payload, w_.idx_wq_b.scales, idx_q_, size_t(heads) * kCsa2IndexDim, tokens,
                            heads * kCsa2IndexDim, cfg_.q_lora, stream);
-  else if (w_.exl3())
+  else if (w_.idx_wq_b_x.tiles)
     launch_exl3_gemm_bf16(qr_, size_t(cfg_.q_lora), w_.idx_wq_b_x, idx_q_, tokens, heads * kCsa2IndexDim, cfg_.q_lora, 0,
                           stream, exl3_ws_, exl3_ws_bytes_);
   else
@@ -784,7 +794,7 @@ void Csa2Layer::indexer_query(const void* hidden_in, int tokens, const int64_t* 
 // the latent rows (bf16, ratio 1) of `tokens` hidden rows — the bf16
 // matmul of the release weights or the EXL3 launchers.
 void Csa2Layer::compress_project(const void* hidden_in, int tokens, float* kv, float* score, cudaStream_t stream) {
-  if (w_.exl3()) {
+  if (w_.comp_wkv_x.tiles) {
     const uint16_t* h = static_cast<const uint16_t*>(hidden_in);
     launch_exl3_gemm_f32(h, size_t(cfg_.hidden), w_.comp_wkv_x, kv, tokens, kCsa2Latent, cfg_.hidden, 0, stream, exl3_ws_,
                          exl3_ws_bytes_);
@@ -799,7 +809,7 @@ void Csa2Layer::compress_project(const void* hidden_in, int tokens, float* kv, f
 }
 
 void Csa2Layer::compress_latent(const void* hidden_in, int tokens, cudaStream_t stream) {
-  if (w_.exl3()) {
+  if (w_.comp_wkv_x.tiles) {
     launch_exl3_gemm_bf16(static_cast<const uint16_t*>(hidden_in), size_t(cfg_.hidden), w_.comp_wkv_x, latent_, tokens,
                           kCsa2Latent, cfg_.hidden, 0, stream, exl3_ws_, exl3_ws_bytes_);
     return;
@@ -814,7 +824,7 @@ void Csa2Layer::publish_entries(Csa2StatePool& pool, const int32_t* req_ids, int
   const int epb = pool.entries_per_block(ord);
   // The index keys from the unrotated latents: wk -> RMSNorm -> the tail
   // rotated at the entry's position -> the planar form.
-  if (w_.exl3())
+  if (w_.idx_wk_x.tiles)
     launch_exl3_gemm_bf16(latent_, size_t(kCsa2Latent), w_.idx_wk_x, ik_, n, kCsa2IndexDim, kCsa2Latent, 0, stream,
                           exl3_ws_, exl3_ws_bytes_);
   else
@@ -919,7 +929,7 @@ int Csa2Layer::attend_rows(Csa2StatePool& pool, const int32_t* req_ids_win, cons
       DGPP_CUDA_OK(cudaMemsetAsync(win_ws, 0, size_t((win_block_tokens + 31) / 32) * 4, wstream));
   }
   // (The prefill scratch is request 0's one block, whatever the request.)
-  if (row0 == 0 && share && quantize && n_split_main == 1) {
+  if (row0 == 0 && share && (quantize || cfg_.compensated_prefill) && n_split_main == 1) {
     const DsaPrefillSource window{win_cache, 0, req_ids_win, list + size_t(row0) * list_stride, list_stride,
                                    counts + row0, win_block_tokens, win_table, 1, win_ws,
                                    win_block_tokens, win_block_tokens};
@@ -931,6 +941,11 @@ int Csa2Layer::attend_rows(Csa2StatePool& pool, const int32_t* req_ids_win, cons
               int(pool.total_blocks()), stage_ws_, stage_tokens_, stage_slots_};
     }
     const size_t offset = size_t(query_base + row0) * lh * kCsa2Latent;
+    if (!quantize) {
+      dsa_attn_prefill_bf16(q, w_.ratio > 0 ? &main : nullptr, window, chunk_rows, lh, attn_scale_, chunk,
+                            w_.attn_sink, pos, w_.inv_freq, o_ + offset, stream);
+      return chunk_rows;
+    }
     dsa_attn_prefill_fp8(q, w_.ratio > 0 ? &main : nullptr, window, chunk_rows, lh, attn_scale_, chunk,
                          all_sinks ? all_sinks : w_.attn_sink, pos, w_.inv_freq, act_codes_ + offset,
                          act_scales_ + offset / 32, stream);
@@ -1018,14 +1033,20 @@ void Csa2Layer::project_out(int tokens, void* out, cudaStream_t stream, bool qua
   // Two groups take one decode launch (the pair form, 2026-10-20: the same
   // k, each group's chain its own launch's); otherwise one launch per group.
   const size_t act_stride = size_t(lh) * kCsa2Latent;
-  if (w_.exl3()) {
-    // One EXL3 launch per group (its matrix is its own pack tensor), then wo_b.
+  auto exl3_output = [&] {
+    launch_exl3_gemm_bf16(oa_, size_t(lg) * cfg_.o_lora, w_.wo_b_x, static_cast<uint16_t*>(out), tokens, cfg_.hidden,
+                          lg * cfg_.o_lora, 0, stream, exl3_ws_, exl3_ws_bytes_);
+  };
+  if (!w_.wo_a_x.empty()) {
+    if (lg == 4 && K == 4096 && cfg_.o_lora == 1024 &&
+        launch_exl3_four_groups_bf16(o_, act_stride, w_.wo_a_x.data(), oa_, tokens, size_t(lg) * cfg_.o_lora,
+                                     stream, exl3_ws_, exl3_ws_bytes_))
+      return exl3_output();
+    // Otherwise one EXL3 launch per group, then wo_b.
     for (int g = 0; g < lg; ++g)
       launch_exl3_gemm_bf16(o_ + size_t(g) * K, act_stride, w_.wo_a_x[size_t(g)], oa_ + size_t(g) * cfg_.o_lora, tokens,
                             cfg_.o_lora, K, size_t(lg) * cfg_.o_lora, stream, exl3_ws_, exl3_ws_bytes_);
-    launch_exl3_gemm_bf16(oa_, size_t(lg) * cfg_.o_lora, w_.wo_b_x, static_cast<uint16_t*>(out), tokens, cfg_.hidden,
-                          lg * cfg_.o_lora, 0, stream, exl3_ws_, exl3_ws_bytes_);
-    return;
+    return exl3_output();
   }
   if (native_dense(tokens)) {
     // The recipe on the block-scaled tensor cores: the attention output's
@@ -1067,6 +1088,8 @@ void Csa2Layer::project_out(int tokens, void* out, cudaStream_t stream, bool qua
                                   stream, size_t(lg) * cfg_.o_lora, 5, 5, cfg_.dense_mma, gemm_ws_, gemm_ws_bytes_, prefill_tile_);
     }
   }
+  // The 1214 draft retains the release wo_a with an EXL3 wo_b.
+  if (w_.wo_b_x.tiles) return exl3_output();
   if (act_qdq_)
     launch_act_qdq_fp8_block(oa_, size_t(lg) * cfg_.o_lora, oa_, size_t(lg) * cfg_.o_lora, tokens, lg * cfg_.o_lora,
                              stream);
@@ -1100,6 +1123,7 @@ void Csa2Layer::open_output_window(cudaStream_t stream) {
   if (!windows()) return;
   prefetch_->open_window(stream, kWindowBudget, prefetch_->layer_rate());
   if (w_.exl3()) {
+    if (w_.wo_a_x.empty()) window_fp8(w_.wo_a);
     for (const Exl3Matrix& g : w_.wo_a_x) window_exl3(g);
     window_exl3(w_.wo_b_x);
     return;
@@ -1449,9 +1473,18 @@ void Csa2Layer::enqueue_prefill(const void* hidden_in, Csa2StatePool& pool, int 
   // The unsplit path can process all staged rows in one launch.
   // When staging needs more space, keep the materialized partials
   // for only 96 groups of sixteen heads at a time.
-  const bool single = staged_prefill_ && stage_ws_ && prefill_act_qdq_ && cfg_.local_heads() == 16 &&
-                      cfg_.index_topk == 512 && cfg_.hidden == 5120;
-  const int tile = single ? 96 / (owned ? cfg_.tp : 1) : kPrefillAttnRows;
+  // A single pass with the BF16 probability residual keeps the four
+  // main-cache partials off the memory bus. The EXL3 output projection
+  // consumes the original BF16 heads, including the inverse RoPE.
+  const bool single = staged_prefill_ && stage_ws_ && cfg_.index_topk == 512 && cfg_.hidden == 5120 &&
+                      ((prefill_act_qdq_ && cfg_.local_heads() == 16) ||
+                       (cfg_.compensated_prefill && cfg_.local_heads() == 32 && prefill_window_flash_));
+  // At 32 local heads the four main partials and the window cost
+  // 320 KiB per row. Keep 24 rows (7.5 MiB) in L2 until the finish.
+  // Only the row tile changes. The split count and order stay fixed.
+  const bool small_tile = cfg_.exl3 && cfg_.local_heads() == 32 && tokens > kPrefillAttnRows &&
+                          staged_prefill_ && stage_ws_ && prefill_window_flash_;
+  const int tile = single ? 96 / (owned ? cfg_.tp : 1) : (small_tile ? 24 : kPrefillAttnRows);
   // With no split merge, the finish can produce wo_a's input directly,
   // keeping the intermediate BF16 rounding in registers.
   const bool quantize = single && native_dense(tokens);

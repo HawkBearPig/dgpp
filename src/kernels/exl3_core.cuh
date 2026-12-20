@@ -80,9 +80,10 @@ struct Core {
   // was measured 2026-10-23 and cost 30-60 % of every kernel's time — the
   // rotating warp also computes, so its rotation sits on the block's
   // critical path at every window; the plan's §7 record).
+  template <bool kFold = false>
   __device__ static void run(uint8_t* smem, const uint16_t* __restrict__ xh, size_t xh_stride, int rows,
                              const uint8_t* __restrict__ tiles_block, size_t n_tile_bytes, int win0, int win1,
-                             float (&c)[kMT][2][4]) {
+                             float (&c)[kMT][2][4], int wper = 0) {
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     const uint8_t* wtiles = tiles_block + static_cast<size_t>(warp) * n_tile_bytes;
 #pragma unroll
@@ -121,6 +122,8 @@ struct Core {
     };
 #pragma unroll
     for (int s = 0; s < kStages - 1; ++s) issue(win0 + s);
+    float sum[kMT][2][4]{};
+    int left = wper;
     for (int win = win0; win < win1; ++win) {
       issue(win + kStages - 1);
       cp_async_wait<kStages - 1>();
@@ -141,7 +144,32 @@ struct Core {
           exl3::mma_f16(c[mt][1], a[0], a[1], a[2], a[3], b[2], b[3]);
         }
       }
+      // A wide prefill grid has enough output tiles to fill the GPU.
+      // Every block owns all K windows for its rows, including the
+      // separate FP32 accumulator and ordered sum of each decode split.
+      if constexpr (kFold) {
+        if (--left == 0 || win + 1 == win1) {
+#pragma unroll
+          for (int mt = 0; mt < kMT; ++mt)
+#pragma unroll
+            for (int j = 0; j < 2; ++j)
+#pragma unroll
+              for (int i = 0; i < 4; ++i) {
+                sum[mt][j][i] += c[mt][j][i];
+                c[mt][j][i] = 0.f;
+              }
+          left = wper;
+        }
+      }
       __syncthreads();  // the stage is free for the window issued next iteration
+    }
+    if constexpr (kFold) {
+#pragma unroll
+      for (int mt = 0; mt < kMT; ++mt)
+#pragma unroll
+        for (int j = 0; j < 2; ++j)
+#pragma unroll
+          for (int i = 0; i < 4; ++i) c[mt][j][i] = sum[mt][j][i];
     }
     // (win0 == win1: nothing in flight; the empty groups cost nothing.)
   }

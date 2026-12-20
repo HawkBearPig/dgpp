@@ -13,6 +13,7 @@
 #include "common/log.hpp"
 #include "kernels/act_quant.hpp"
 #include "kernels/moe_launch.hpp"
+#include "kernels/moe_route_tables.hpp"
 #include "kernels/moe_mxfp4.hpp"
 #include "kernels/mma_gemv.hpp"
 #include "kernels/exl3_gemv.hpp"
@@ -52,10 +53,18 @@ MoeExpertView routed_view_decode(const MoeWeights& w, size_t i) {
 // The routed inter slice: expert 0's gate rows in whichever table holds it
 // — under EXL3 the widest expert's (the slices alternate by parity:
 // exl3_expert_block_split), the buffers' width.
-int routed_inter_of(const MoeWeights& w, int E) {
+int routed_inter_of(const MoeWeights& w, int E, int* exl3_bits = nullptr) {
   if (w.exl3()) {
     int64_t widest = 0;
-    for (int e = 0; e < E; ++e) widest = std::max(widest, w.experts_exl3[static_cast<size_t>(e) * 3].rows);
+    // The same binding serves both projections. Keep the fixed-width
+    // kernel only if every gate/up and down uses that width.
+    int bits = w.experts_exl3[0].bits;
+    for (int e = 0; e < E; ++e) {
+      const auto* m = w.experts_exl3 + static_cast<size_t>(e) * 3;
+      widest = std::max(widest, m[0].rows);
+      if (exl3_bits && (m[0].bits != bits || m[2].bits != bits)) bits = 0;
+    }
+    if (exl3_bits) *exl3_bits = bits;
     return static_cast<int>(widest);
   }
   if (w.packq()) return static_cast<int>(w.experts_packed[0].rows);
@@ -87,6 +96,15 @@ void MoeLayer::set_prefill_options(bool bf16_partials, bool fold_scales, bool ti
 bool MoeLayer::prefill_bf16_partials() { return g_prefill_bf16_partials; }
 bool MoeLayer::prefill_fold_scales() { return g_prefill_fold_scales; }
 
+// The EXL3 rotations and products take the same compact list. Keep the
+// original segments intact (including the shared segment and row map).
+static size_t segment_storage(const MoeConfig& cfg, size_t routed_rows) {
+  const size_t tiles = cfg.exl3_experts
+                           ? moe_tile_list_capacity(cfg.n_experts, static_cast<int>(routed_rows), kExl3MoeGroupRows)
+                           : 0;
+  return (cfg.n_experts + 1 + tiles) * sizeof(MoeSegment);
+}
+
 size_t MoeLayer::scratch_bytes(const MoeConfig& cfg, int max_tokens,
                                   int decode_slots, int graph_table_slots,
                                   size_t* pinned_bytes) {
@@ -103,7 +121,7 @@ size_t MoeLayer::scratch_bytes(const MoeConfig& cfg, int max_tokens,
   dev += M * E * 4 * 2;              // d_biased_, d_scores_
   dev += rows_total * 4;             // d_rows_
   dev += tk_max * 4 * 2;             // d_row_w_, d_slot_row_
-  dev += segs_max * sizeof(MoeSegment);
+  dev += segment_storage(cfg, tk_max);
   dev += segs_max * 3 * sizeof(MoeExpertView);
   dev += static_cast<size_t>(moe_tile_list_capacity(static_cast<int>(segs_max), static_cast<int>(tk_max),
                                                     kPackqGemmWideRows)) * sizeof(MoeTile) + 4;
@@ -213,7 +231,7 @@ MoeLayer::MoeLayer(const MoeWeights& weights, const MoeConfig& cfg, int max_toke
   DGPP_CUDA_OK(cudaMalloc(&d_rows_, rows_total * 4));
   DGPP_CUDA_OK(cudaMalloc(&d_row_w_, tk_max * 4));
   DGPP_CUDA_OK(cudaMalloc(&d_slot_row_, tk_max * 4));
-  DGPP_CUDA_OK(cudaMalloc(&d_segs_, segs_max * sizeof(MoeSegment)));
+  DGPP_CUDA_OK(cudaMalloc(&d_segs_, segment_storage(cfg_, tk_max)));
   DGPP_CUDA_OK(cudaMalloc(&d_views_prefill_, segs_max * 3 * sizeof(MoeExpertView)));
   tiles_cap_ = moe_tile_list_capacity(static_cast<int>(segs_max), static_cast<int>(tk_max), kPackqGemmWideRows);
   DGPP_CUDA_OK(cudaMalloc(&d_tiles_, static_cast<size_t>(tiles_cap_) * sizeof(MoeTile)));
@@ -516,15 +534,18 @@ void MoeLayer::check_expert_geometry() const {
       throw std::runtime_error("MoeLayer: EXL3 experts bound beside another routed table");
     // Each expert's slice is its own (the TP slices alternate by parity,
     // exl3_expert_block_split): gate rows == up rows == down cols, whole
-    // 128-blocks within cfg.inter (the widest); one width across the table.
+    // 128-blocks within cfg.inter (the widest). The 5-bit shared form
+    // permits mixed routed widths, with a separate width for down.
     const Exl3Matrix& g0 = w_.experts_exl3[0];
+    const bool mixed = has_shared() && w_.shared_exl3[0].bits == 5;
+    const auto valid_bits = [&](int bits) { return mixed ? bits >= 2 && bits <= 5 : bits == g0.bits; };
     if (H % kExl3Block != 0) throw std::runtime_error("MoeLayer: the EXL3 hidden size must be a multiple of 128");
     for (int e = 0; e < E; ++e) {
       const Exl3Matrix* m = w_.experts_exl3 + static_cast<size_t>(e) * 3;
       if (m[0].rows <= 0 || m[0].rows % kExl3Block != 0 || m[0].rows > cfg_.inter || m[0].cols != H ||
           m[1].cols != H || m[1].rows != m[0].rows || m[2].rows != H || m[2].cols != m[0].rows || !m[0].tiles ||
           !m[1].tiles || !m[2].tiles || !m[0].suh || !m[1].suh || !m[2].suh || !m[0].svh || !m[1].svh ||
-          !m[2].svh || m[0].bits != g0.bits || m[1].bits != g0.bits || m[2].bits != g0.bits)
+          !m[2].svh || m[0].bits != m[1].bits || !valid_bits(m[0].bits) || !valid_bits(m[2].bits))
         throw std::runtime_error("MoeLayer: inconsistent EXL3 routed expert matrices (expert " +
                                  std::to_string(e) + ")");
     }
@@ -1039,11 +1060,27 @@ void MoeLayer::prefill_chain(const uint16_t* hidden, int tokens, cudaStream_t st
   const MoeExpertKernel kernel = mma ? MoeExpertKernel::kMma : MoeExpertKernel::kGemv;
   // With the tile list the grid no longer needs the longest segment (and
   // the host no longer syncs for it): any bound serves as max_rows.
+  // A hot expert can receive almost every token. Sizing all the other
+  // experts' grids by that length launches millions of empty CTAs. Split
+  // only the routed segments, keeping each row's existing gather offset.
+  const auto* segments = d_segs_;
+  int count = E;
+  int max_rows = 0;
   const int tile_cap = tile_list_for(kernel, E, static_cast<int>(tk), stream);
+  if (w_.exl3() && g_expert_tile_list) {
+    const int cap = std::min(static_cast<int>(tk), moe_tile_list_capacity(E, static_cast<int>(tk), kExl3MoeGroupRows));
+    if (cap > 0 && cap <= 65535) {
+      auto* pieces = d_segs_ + E + 1;
+      tile_moe_segments(d_segs_, E, kExl3MoeGroupRows, pieces, cap, stream);
+      segments = pieces;
+      count = cap;
+      max_rows = std::min(tokens, kExl3MoeGroupRows);
+    }
+  }
+  if (!max_rows)
+    max_rows = tile_cap ? std::max(tokens, 1) : routed_seg_max_rows(d_segs_, E, std::max(tokens, 1), stream);
   chain_route_offset_ = route_offset;
-  grouped_expert_chain(kernel, hidden, d_segs_, E,
-                       tile_cap ? std::max(tokens, 1)
-                                : routed_seg_max_rows(d_segs_, E, std::max(tokens, 1), stream),
+  grouped_expert_chain(kernel, hidden, segments, count, max_rows,
                        d_segs_ + E, tokens, rows_total, stream, tile_cap ? d_tiles_ : nullptr,
                        d_tile_count_, tile_cap, /*device_routes=*/true, packed);
   chain_route_offset_ = 0;
@@ -1276,14 +1313,15 @@ void MoeLayer::grouped_expert_chain(MoeExpertKernel kernel,
   const bool packq = w_.packq();
   const bool exl3 = w_.exl3();
   const bool shared_fp4 = w_.shared_nvfp4();
-  const int I_r = routed_inter_of(w_, cfg_.n_experts);
+  int exl3_bits = 0;
+  const int I_r = routed_inter_of(w_, cfg_.n_experts, &exl3_bits);
   // shared_seg == nullptr: the chain has no shared expert (n_shared_experts 0).
   const int I_s = shared_seg ? static_cast<int>(shared_fp4 ? w_.shared_fp4[0].rows
                                                 : packq   ? w_.shared_packed[0].rows
                                                 : exl3    ? w_.shared_exl3[0].rows
                                                           : w_.shared[0].rows)
                              : 0;
-  const int routed_bits = packq ? w_.experts_packed[0].bits : exl3 ? w_.experts_exl3[0].bits : 0;
+  const int routed_bits = packq ? w_.experts_packed[0].bits : exl3_bits;
   const int shared_bits = (packq && shared_seg) ? w_.shared_packed[0].bits
                           : (exl3 && shared_seg) ? w_.shared_exl3[0].bits
                                                  : 0;
@@ -1460,7 +1498,7 @@ void MoeLayer::grouped_expert_chain(MoeExpertKernel kernel,
   // The GEMV core reads a gathered copy of the rows; the tensor-core kernel
   // reads the hidden rows through the row map directly (2026-09-05: the
   // gather was 1.26 ms per layer at 2048 tokens).
-  if (!mma || exl3) {
+  if (!mma && !exl3) {
     launch_moe_gather_rows(hidden, d_rows_, gather, static_cast<int>(rows_total),
                            H, stream);
     if (a8 && rows_total > static_cast<size_t>(tokens))
@@ -1483,16 +1521,14 @@ void MoeLayer::grouped_expert_chain(MoeExpertKernel kernel,
   // kernel's 3.84, 7.89 vs 9.58) — launch_moe_grouped_mma_fp4_{bf16,f32}.
   // `routed` selects the segment class; an NVFP4 shared expert (GLM-4.7,
   // view-table entry E) takes the fp4 kernels like the routed segments.
-  // The EXL3 chain (kernels/exl3_gemv.hpp): the gathered rows rotated by
-  // each segment's expert's gate / up suh into the layer's copies, the
-  // grouped GEMM per segment at the launch's width; the SwiGLU rows
-  // likewise by the down suh before the down projection.
+  // Gather in the EXL3 input rotation. Every routed row and every shared
+  // row has its original token in d_rows_, even after splitting segments.
   if (exl3) {
-    launch_exl3_moe_rotate_segments(gather, static_cast<size_t>(H), segs, n_segs, max_rows, d_views_prefill_, 0, H,
-                                    d_xh_g_, d_xh_u_, static_cast<size_t>(H), stream);
+    launch_exl3_moe_rotate_segments(hidden, static_cast<size_t>(H), segs, n_segs, max_rows, d_views_prefill_, 0, H,
+                                    d_xh_g_, d_xh_u_, static_cast<size_t>(H), stream, d_rows_);
     if (shared_seg)
-      launch_exl3_moe_rotate_segments(gather, static_cast<size_t>(H), shared_seg, 1, tokens, d_views_prefill_, 0, H,
-                                      d_xh_g_, d_xh_u_, static_cast<size_t>(H), stream);
+      launch_exl3_moe_rotate_segments(hidden, static_cast<size_t>(H), shared_seg, 1, tokens, d_views_prefill_, 0, H,
+                                      d_xh_g_, d_xh_u_, static_cast<size_t>(H), stream, d_rows_);
   }
   const uint8_t* codes = packed ? packed->codes : d_a8_hidden_codes_;
   const uint8_t* scales = packed ? packed->scales : d_a8_hidden_scales_;
@@ -1739,7 +1775,7 @@ void MoeLayer::grouped_expert_chain(MoeExpertKernel kernel,
   if (d_debug_gather_) {
     // Hunt instrument: per-stage checksums of the chain's buffers.
     // Materialize stages bypassed by the optimized chain before reading them.
-    if (mma)
+    if (mma || exl3)
       launch_moe_gather_rows(hidden, d_rows_, gather, static_cast<int>(rows_total), H, stream);
     if (fused_swiglu)
       launch_moe_swiglu_clamp(d_gate_, d_up_, d_act_, static_cast<int64_t>(rows_total) * I_max,
@@ -1981,7 +2017,8 @@ void MoeLayer::enqueue_decode_impl(const uint16_t* hidden, uint16_t* out_bf16,
   const bool fp4 = w_.nvfp4();
   const bool mixed = w_.mixed();
   const bool packq = w_.packq();
-  const int I_r = routed_inter_of(w_, cfg_.n_experts);  // routed inter slice
+  int exl3_bits = 0;
+  const int I_r = routed_inter_of(w_, cfg_.n_experts, &exl3_bits);  // routed inter slice
   // The shared inter slice; 0 = no shared slot (the routed chain alone).
   // An NVFP4 shared expert (GLM-4.7) is view-table entry E, read through
   // the fp4 core; the FP8 one rides the launch arguments.
@@ -2071,8 +2108,8 @@ void MoeLayer::enqueue_decode_impl(const uint16_t* hidden, uint16_t* out_bf16,
     // widths. The rotation copies are the layer's (d_xh_*), sized for the
     // decode slots. (Rotating inside the slot kernels' stages instead was
     // measured 2026-10-23: 30-50 % slower kernels; the plan's §7.)
-    const int rb = w_.experts_exl3[0].bits;
-    const int sb = slot_shared ? w_.shared_exl3[0].bits : rb;
+    const int rb = exl3_bits;
+    const int sb = has_shared() ? w_.shared_exl3[0].bits : rb;
     const int I_x = std::max(I_r, I_s);
     launch_exl3_moe_rotate_slots(hidden, static_cast<size_t>(H), d_ids_, order, table, slots, K, H, E * 3, I_s, 0,
                                  d_xh_g_, d_xh_u_, static_cast<size_t>(H), stream);

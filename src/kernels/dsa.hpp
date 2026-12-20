@@ -494,6 +494,12 @@ void dsa_attn_prefill_fp8(const uint16_t* queries, const DsaPrefillSource* main,
                           const int64_t* positions, const float* inv_freq, uint8_t* out, uint8_t* scales,
                           cudaStream_t stream);
 
+// Same compensated attention and inverse RoPE, keeping the BF16 heads
+// for EXL3's per-group input rotations. No activation requantization.
+void dsa_attn_prefill_bf16(const uint16_t* queries, const DsaPrefillSource* main, const DsaPrefillSource& window,
+                           int rows, int heads, float scale, DsaStageChunk chunk, const float* sink,
+                           const int64_t* positions, const float* inv_freq, uint16_t* out, cudaStream_t stream);
+
 // For 512-wide FP4 block keys, compensate_probs includes the BF16
 // probability's rounding residual in the value dot. This permits one
 // longer accumulation in place of several independent split partials.

@@ -20,10 +20,10 @@ def peer_environment():
     return {key: value for key, value in os.environ.items() if key not in private}
 
 
-def activate(snapshot, *, shards_only=False, draft=False):
+def activate(snapshot, *, shards_only=False, draft=False, engram=None):
     """Atomically update refs/main only after validating the checkpoint."""
     snapshot = Path(snapshot)
-    cluster_doctor.snapshot_size(snapshot, shards_only=shards_only, draft=draft)
+    cluster_doctor.snapshot_size(snapshot, shards_only=shards_only, draft=draft, engram=engram)
     reference = snapshot.parent.parent / "refs/main"
     reference.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(mode="w", dir=reference.parent, delete=False) as output:
@@ -35,13 +35,16 @@ def activate(snapshot, *, shards_only=False, draft=False):
         temporary.unlink(missing_ok=True)
 
 
-def snapshot_files(snapshot):
+def snapshot_files(snapshot, *, engram=None):
     """List snapshot files and referenced blobs, never other models or HF tokens."""
     snapshot = Path(snapshot).resolve()
     repository = snapshot.parent.parent
     blobs = repository / "blobs"
     files = set()
     for path in snapshot.rglob("*"):
+        if (engram == "source" and path.relative_to(snapshot).as_posix()
+                not in cluster_doctor.ENGRAM_FILES | {cluster_doctor.ENGRAM_SIDECAR}):
+            continue
         if path.is_symlink():
             link = Path(os.readlink(path))
             # Keep the repository blob's name: it may itself link to the shared
@@ -69,17 +72,17 @@ def ssh(target, command, **kwargs):
     return result.stdout.strip()
 
 
-def peer_cache(target, model, env, *, verify=False, revision=None, shards_only=False, draft=False):
+def peer_cache(target, model, env, *, verify=False, revision=None, shards_only=False, draft=False, engram=None):
     spec = {"env": env, "model": model, "verify": verify, "revision": revision,
-            "shards_only": shards_only, "draft": draft}
+            "shards_only": shards_only, "draft": draft, "engram": engram}
     command = "python3 - cache --spec " + shlex.quote(json.dumps(spec))
     return json.loads(ssh(target, command, input=Path(cluster_doctor.__file__).read_text()))
 
 
-def sync_snapshot(snapshot, target, env, *, shards_only=False, draft=False):
+def sync_snapshot(snapshot, target, env, *, shards_only=False, draft=False, engram=None):
     snapshot = Path(snapshot).resolve()
     model = snapshot.parent.parent.name.removeprefix("models--").replace("--", "/", 1)
-    manifest = snapshot_files(snapshot)
+    manifest = snapshot_files(snapshot, engram=engram)
     print(f"Syncing {snapshot.name} to {target} (checking existing content may take a while)...", flush=True)
     destination = peer_cache(target, model, env)["repository"]
     if not Path(destination).is_absolute() or any(c in destination for c in "\0\r\n"):
@@ -104,7 +107,8 @@ def sync_snapshot(snapshot, target, env, *, shards_only=False, draft=False):
                        input=manifest, text=True, check=True, env=peer_environment())
         remote_snapshot = str(Path(destination) / "snapshots" / snapshot.name)
         ssh(target, f"python3 -B {temporary}/cache_sync.py --activate " + shlex.quote(remote_snapshot)
-            + (" --draft" if draft else " --shards-only" if shards_only else ""))
+            + (" --draft" if draft else " --shards-only" if shards_only else
+               " --engram " + shlex.quote(engram) if engram else ""))
         print(f"Synced and verified {target}: {remote_snapshot}", flush=True)
     finally:
         try:
@@ -119,8 +123,9 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--shards-only", action="store_true")
     mode.add_argument("--draft", action="store_true")
+    mode.add_argument("--engram", choices=("pack", "source"))
     args = parser.parse_args()
     try:
-        activate(args.activate, shards_only=args.shards_only, draft=args.draft)
+        activate(args.activate, shards_only=args.shards_only, draft=args.draft, engram=args.engram)
     except (OSError, ValueError) as error:
         parser.exit(2, f"cache activation: {error}\n")

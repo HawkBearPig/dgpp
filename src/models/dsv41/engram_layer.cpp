@@ -76,7 +76,9 @@ void Dsv41EngramLayer::set_prestage(bool on) { g_engram_prestage = on; }
 bool Dsv41EngramLayer::prestage_enabled() { return g_engram_prestage; }
 size_t Dsv41EngramLayer::device_bytes(const Dsv41TextConfig& cfg, int world, int max_tokens, int max_requests) {
   const size_t rows_local = static_cast<size_t>(cfg.engram_max_ngram_size - 1) * (cfg.engram_n_heads / world);
-  return static_cast<size_t>(max_tokens) * rows_local * cfg.engram_head_dim * 2 +
+  const size_t workspace = cfg.full_exl3() ? exl3_gemm_ws_bytes_for((cfg.hc_mult + 1) * cfg.hidden_size,
+                                                                   int(rows_local) * cfg.engram_head_dim) : 0;
+  return workspace + static_cast<size_t>(max_tokens) * rows_local * cfg.engram_head_dim * 2 +
          static_cast<size_t>(max_tokens) * (cfg.hc_mult + 1) * cfg.hidden_size * 2 +
          static_cast<size_t>(cfg.vocab_size) * 4 + 4096 +
          (size_t(max_tokens) + size_t(max_requests) * (cfg.engram_max_ngram_size - 1)) * sizeof(int64_t);
@@ -128,7 +130,7 @@ Dsv41EngramLayer::Dsv41EngramLayer(const Dsv41TextConfig& cfg, const Dsv41Engram
   staged_layer_bytes_ = static_cast<size_t>(max_tokens) * tables.rows_local() * tables.tables[0]->row_bytes();
   DGPP_CUDA_OK(cudaHostAlloc(reinterpret_cast<void**>(&staged_), L * staged_layer_bytes_, cudaHostAllocMapped));
   DGPP_CUDA_OK(cudaMalloc(reinterpret_cast<void**>(&e_), static_cast<size_t>(max_tokens) * width_local() * 2));
-  if (cfg.weights_exl3) {
+  if (cfg.full_exl3()) {
     exl3_ws_bytes_ = exl3_gemm_ws_bytes_for((cfg.hc_mult + 1) * cfg.hidden_size, width_local());
     DGPP_CUDA_OK(cudaMalloc(&exl3_ws_, exl3_ws_bytes_));
     DGPP_CUDA_OK(cudaMemset(exl3_ws_, 0, exl3_ws_bytes_));  // the GEMV's arrival counters start at zero

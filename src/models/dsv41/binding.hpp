@@ -59,6 +59,8 @@ enum class Dsv41TensorRole : uint8_t {
   // The EXL3 quadruple (docs/deepseek_v41_flash_exl3_plan.md §1.1): one
   // matrix X with input width K and output width N is X.trellis I16
   // [K/16, N/16, 16 * bits], X.suh F16 [K], X.svh F16 [N], X.mul1 I32 [].
+  // The 1214 pack splits routed gate and up by output half before
+  // tiling, giving [2, K/16, N/32, 16 * bits].
   Exl3Trellis,
   Exl3Suh,
   Exl3Svh,
@@ -85,6 +87,10 @@ struct Dsv41ExpectedTensor {
 
 // The checkpoint name prefix of a layer: "layers.L." or "mtp.S.".
 std::string dsv41_layer_prefix(const Dsv41TextConfig& cfg, int layer);
+
+// The base snapshot supplies the tables alone for 1017, and all six
+// Engram tensors per layer for the rank-blocked 1214 pack.
+bool dsv41_external_engram(const Dsv41TextConfig& cfg, const std::string& name);
 
 std::vector<Dsv41ExpectedTensor> dsv41_expected_text_tensors(const Dsv41TextConfig& cfg);
 std::vector<Dsv41ExpectedTensor> dsv41_expected_layer_tensors(const Dsv41TextConfig& cfg, int layer);

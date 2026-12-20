@@ -16,6 +16,7 @@
 #include "common/log.hpp"
 #include "loaders/ngram_cache.hpp"
 #include "loaders/ngram_gather.hpp"
+#include "models/dsv41/engram_reader.hpp"
 #include "models/dsv41/engram_tables.hpp"
 
 namespace dgpp {
@@ -311,7 +312,7 @@ struct Dsv41LoaderFamily::Builder : WeightBuilder<Dsv41ExpectedTensor> {
     const Dsv41ExpectedTensor* suh;
     const Dsv41ExpectedTensor* svh;
     const Dsv41ExpectedTensor* marker;
-    int64_t K, N;
+    int64_t K, N, nt_per_block;
     int bits;
   };
   Exl3Source exl3_source(const std::string& base) {
@@ -322,11 +323,14 @@ struct Dsv41LoaderFamily::Builder : WeightBuilder<Dsv41ExpectedTensor> {
     f.marker = &expected(base + ".mul1");
     if (f.trellis->role != Dsv41TensorRole::Exl3Trellis || f.suh->role != Dsv41TensorRole::Exl3Suh ||
         f.svh->role != Dsv41TensorRole::Exl3Svh || f.marker->role != Dsv41TensorRole::Exl3Marker ||
-        f.trellis->shape.size() != 3)
+        (f.trellis->shape.size() != 3 && f.trellis->shape.size() != 4))
       fail("'" + base + "' is not an EXL3 quadruple");
-    f.K = f.trellis->shape[0] * kExl3Tile;
-    f.N = f.trellis->shape[1] * kExl3Tile;
-    f.bits = static_cast<int>(f.trellis->shape[2] / kExl3Tile);
+    const auto& shape = f.trellis->shape;
+    const int64_t blocks = shape.size() == 4 ? shape.front() : 1;
+    f.nt_per_block = shape[shape.size() - 2];
+    f.K = shape[shape.size() - 3] * kExl3Tile;
+    f.N = blocks * f.nt_per_block * kExl3Tile;
+    f.bits = static_cast<int>(shape.back() / kExl3Tile);
     exl3_check_geometry(f.N, f.K, f.bits, who.c_str());
     if (f.suh->shape != std::vector<int64_t>{f.K} || f.svh->shape != std::vector<int64_t>{f.N})
       fail("EXL3 suh / svh geometry mismatch on " + base);
@@ -369,7 +373,7 @@ struct Dsv41LoaderFamily::Builder : WeightBuilder<Dsv41ExpectedTensor> {
     }
     Exl3Matrix m = alloc_exl3(rows, cols, f.bits);
     const size_t tb = exl3_tile_bytes(f.bits);
-    const int64_t kt_full = f.K / kExl3Tile, nt_full = f.N / kExl3Tile, ktn = cols / kExl3Tile;
+    const int64_t kt_full = f.K / kExl3Tile, ktn = cols / kExl3Tile;
     if (copy) {
       const TensorInfo& tt = source(f.trellis->name);
       const TensorInfo& ts = source(f.suh->name);
@@ -379,11 +383,14 @@ struct Dsv41LoaderFamily::Builder : WeightBuilder<Dsv41ExpectedTensor> {
       const uint8_t* src = static_cast<const uint8_t*>(tt.data);
       for (int64_t nt = row0 / kExl3Tile; nt < (row0 + rows) / kExl3Tile; ++nt) {
         uint8_t* dst_row = ht + static_cast<size_t>(nt - row0 / kExl3Tile) * static_cast<size_t>(ktn) * tb;
+        // [block, kt, nt within block, words]. A TP slice can cross
+        // the boundary between the two stored output halves (TP4).
+        const int64_t block = nt / f.nt_per_block;
+        const auto* src_col = src + size_t(block * kt_full * f.nt_per_block + nt % f.nt_per_block) * tb;
         int64_t at = 0;
         for (const auto& [start, count] : ranges) {
           for (int64_t kt = start / kExl3Tile; kt < (start + count) / kExl3Tile; ++kt, ++at)
-            std::memcpy(dst_row + static_cast<size_t>(at) * tb,
-                        src + (static_cast<size_t>(kt) * static_cast<size_t>(nt_full) + static_cast<size_t>(nt)) * tb, tb);
+            std::memcpy(dst_row + size_t(at) * tb, src_col + size_t(kt * f.nt_per_block) * tb, tb);
         }
       }
       uint16_t* hs = bump.host(const_cast<uint16_t*>(m.suh));
@@ -399,7 +406,6 @@ struct Dsv41LoaderFamily::Builder : WeightBuilder<Dsv41ExpectedTensor> {
       consumed(ts);
       consumed(tv);
     }
-    (void)kt_full;
     note_read(*f.trellis, static_cast<size_t>(rows / kExl3Tile) * static_cast<size_t>(ktn) * tb);
     note_read(*f.suh, static_cast<size_t>(cols) * 2);
     note_read(*f.svh, static_cast<size_t>(rows) * 2);
@@ -514,11 +520,27 @@ struct Dsv41LoaderFamily::Builder : WeightBuilder<Dsv41ExpectedTensor> {
       a.wkv_x = load_exl3(p + "wkv");
       a.wq_b_x = load_exl3_rows(p + "wq_b", static_cast<int64_t>(geo.head_begin) * hd,
                                 static_cast<int64_t>(geo.local_heads) * hd);
+    } else {
+      a.wq_a = load_fp8(p + "wq_a");
+      a.wkv = load_fp8(p + "wkv");
+      a.wq_b = load_fp8_rows(p + "wq_b", static_cast<int64_t>(geo.head_begin) * hd,
+                             static_cast<int64_t>(geo.local_heads) * hd);
+    }
+    if (cfg.exl3_bits_wo_a(layer)) {
       a.wo_a_x.clear();
       for (int g = 0; g < geo.local_groups; ++g)
         a.wo_a_x.push_back(load_exl3(p + "wo_a.slice." + std::to_string(geo.group_begin + g)));
+    } else {
+      a.wo_a = load_fp8_rows(p + "wo_a", static_cast<int64_t>(geo.group_begin) * ol,
+                             static_cast<int64_t>(geo.local_groups) * ol);
+    }
+    if (cfg.weights_exl3)
       a.wo_b_x = load_exl3_cols(p + "wo_b", static_cast<int64_t>(geo.group_begin) * ol,
                                 static_cast<int64_t>(geo.local_groups) * ol);
+    else
+      a.wo_b = load_fp8_cols(p + "wo_b", static_cast<int64_t>(geo.group_begin) * ol,
+                             static_cast<int64_t>(geo.local_groups) * ol);
+    if (cfg.full_exl3()) {
       if (cfg.is_index_source(layer)) {
         const std::string ip = p + "indexer.";
         a.idx_wq_b_x = load_exl3(ip + "wq_b");
@@ -536,14 +558,6 @@ struct Dsv41LoaderFamily::Builder : WeightBuilder<Dsv41ExpectedTensor> {
       }
       return;
     }
-    a.wq_a = load_fp8(p + "wq_a");
-    a.wkv = load_fp8(p + "wkv");
-    a.wq_b = load_fp8_rows(p + "wq_b", static_cast<int64_t>(geo.head_begin) * hd,
-                           static_cast<int64_t>(geo.local_heads) * hd);
-    a.wo_a = load_fp8_rows(p + "wo_a", static_cast<int64_t>(geo.group_begin) * ol,
-                           static_cast<int64_t>(geo.local_groups) * ol);
-    a.wo_b = load_fp8_cols(p + "wo_b", static_cast<int64_t>(geo.group_begin) * ol,
-                           static_cast<int64_t>(geo.local_groups) * ol);
     if (cfg.is_index_source(layer)) {
       const std::string ip = p + "indexer.";
       a.idx_wq_b = load_fp8(ip + "wq_b");
@@ -570,16 +584,20 @@ struct Dsv41LoaderFamily::Builder : WeightBuilder<Dsv41ExpectedTensor> {
     m.local_shared_inter = S;
     const int E = draft ? cfg.dspark_n_routed_experts : cfg.n_routed_experts;
     m.n_experts = E;
+    if (cfg.full_exl3()) {
+      m.router = load_f16_as_bf16_checked(p + "gate.weight");
+      m.router_bias = load_f16_as_f32(p + "gate.bias");
+    } else {
+      m.router = load_bf16(p + "gate.weight");
+      m.router_bias = load_f32(p + "gate.bias");
+    }
     if (cfg.weights_exl3) {
-      // The pack's F16 router (bf16-exact, checked) and F16 bias (widened);
-      // every expert's gate / up rows and down columns of this rank's
+      // Every expert's gate / up rows and down columns of this rank's
       // 128-block slice of that expert (exl3_expert_block_split: the
       // remainder blocks alternate between the halves of the world by the
       // expert's parity), the shared expert's by the layer's parity. The
       // resident widths (local_inter) are the widest slice; a matrix's
       // own rows / cols carry its slice.
-      m.router = load_f16_as_bf16_checked(p + "gate.weight");
-      m.router_bias = load_f16_as_f32(p + "gate.bias");
       m.experts_x.resize(static_cast<size_t>(E) * 3);
       for (int e = 0; e < E; ++e) {
         const std::string ep = p + "experts." + std::to_string(e) + ".";
@@ -600,8 +618,6 @@ struct Dsv41LoaderFamily::Builder : WeightBuilder<Dsv41ExpectedTensor> {
       (void)S0;
       return;
     }
-    m.router = load_bf16(p + "gate.weight");
-    m.router_bias = load_f32(p + "gate.bias");
     m.experts.resize(static_cast<size_t>(E) * 3);
     for (int e = 0; e < E; ++e) {
       const std::string ep = p + "experts." + std::to_string(e) + ".";
@@ -637,7 +653,7 @@ struct Dsv41LoaderFamily::Builder : WeightBuilder<Dsv41ExpectedTensor> {
     for (int n = 0; n < cfg.engram_max_ngram_size - 1; ++n)
       ranges.emplace_back((static_cast<int64_t>(n) * cfg.engram_n_heads + geo.engram_head_begin) * hd,
                           static_cast<int64_t>(geo.engram_heads_local) * hd);
-    if (cfg.weights_exl3) {
+    if (cfg.full_exl3()) {
       g.wkv_x = load_exl3_col_ranges(p + "wkv", ranges);
       g.q_weight = load_f32_as_bf16_checked(p + "q_weight");
       g.k_weight = load_f32_as_bf16_checked(p + "k_weight");
@@ -663,7 +679,7 @@ struct Dsv41LoaderFamily::Builder : WeightBuilder<Dsv41ExpectedTensor> {
     if (stage == cfg.num_nextn_predict_layers - 1) {
       d.norm = load_bf16(p + "norm.weight");
       d.markov_embed = load_bf16(p + "markov_head.embed.weight");
-      if (cfg.weights_exl3) {
+      if (cfg.full_exl3()) {
         d.markov_head = load_f16_as_bf16_checked(p + "markov_head.head.weight");
         d.confidence = load_f16_as_f32(p + "confidence_head.proj.weight");
       } else {
@@ -809,10 +825,6 @@ size_t Dsv41LoaderFamily::globals_bytes(const Dsv41TextConfig& cfg, int rank, in
 }
 
 std::string Dsv41LoaderFamily::extra_shard_dir() { return engram_source_dir_storage(); }
-bool Dsv41LoaderFamily::admit_extra_tensor(const std::string& name) {
-  // The Engram tables alone (layers.L.engram.embed.weight / .scale).
-  return name.rfind("layers.", 0) == 0 && name.find(".engram.embed.") != std::string::npos;
-}
 
 void Dsv41LoaderFamily::build_globals(const Dsv41TextConfig& cfg, const Dsv41LocalGeometry& geo,
                                       const LoaderTensorMap& tensors, LayerBump& bump,
@@ -899,7 +911,7 @@ template class ResidentLayerStream<Dsv41LoaderFamily>;
 
 Dsv41EngramTableMmap::Dsv41EngramTableMmap(const std::string& path, uint64_t payload_begin,
                                            uint64_t scale_begin, int64_t rows, int head_dim,
-                                           std::vector<Interval> intervals)
+                                           std::vector<Interval> intervals, bool direct_prefill)
     : intervals_(std::move(intervals)), payload_begin_(payload_begin), scale_begin_(scale_begin),
       rows_(rows), head_dim_(head_dim) {
   if (rows <= 0 || head_dim <= 0 || head_dim % 32 != 0)
@@ -934,6 +946,9 @@ Dsv41EngramTableMmap::Dsv41EngramTableMmap(const std::string& path, uint64_t pay
   base_ = static_cast<uint8_t*>(map);
   // Rows are read one at a time from anywhere in ~95 GB: no readahead.
   madvise(base_, len_, MADV_RANDOM);
+  if (direct_prefill && !intervals_.empty() && head_dim_ == 256 && payload_begin_ == 0 &&
+      scale_begin_ == mapped_rows * 256)
+    reader_ = EngramPageReader::open(path, st);
 }
 
 Dsv41EngramTableMmap::~Dsv41EngramTableMmap() {
@@ -977,6 +992,12 @@ void Dsv41EngramTableMmap::gather(const int32_t* ids, int64_t ids_stride, const 
                                   int rows_local, int n, uint8_t* dst) const {
   if (n <= 0 || rows_local <= 0) return;
   const int64_t total = static_cast<int64_t>(n) * rows_local;
+  if (reader_ && n >= 512) {
+    const auto row_at = [&](int64_t pair) {
+      return local_row(ids[(pair / rows_local) * ids_stride + sel[pair % rows_local]]);
+    };
+    if (reader_->gather(base_, scale_begin_, total, row_at, dst)) return;
+  }
   const size_t rb = static_cast<size_t>(row_bytes());
   const size_t sb = static_cast<size_t>(head_dim_ / 32);
   auto copy_range = [&](int64_t lo, int64_t hi) {
@@ -1072,7 +1093,8 @@ const Dsv41EngramTables& Dsv41LayerStream::load_engram_tables(const Dsv41EngramS
       scales = local_rows * engram_.head_dim;
     }
     engram_.tables.push_back(std::make_unique<Dsv41EngramTableMmap>(
-        path, codes, scales, tw.shape[0], cfg_.engram_head_dim, std::move(intervals)));
+        path, codes, scales, tw.shape[0], cfg_.engram_head_dim, std::move(intervals),
+        cfg_.rank_blocked_exl3() && geo_.world == 2));
   }
   engram_loaded_ = true;
   DGPP_LOG_INFO("dsv41 loader: rank {} Engram tables mmap'ed from {} ({} tables, {:.2f} GiB mapped, "
