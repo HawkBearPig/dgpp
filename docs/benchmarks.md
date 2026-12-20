@@ -554,6 +554,14 @@ Prose, math and chat request at least 500 words to keep generation on
 one task until the 256-token cap. Only prefill processes the headers.
 Each request records its endpoint and the hash of the actual prompt.
 
+For Avifenesh 1214, the code class uses the same Python completion
+format on both two and four nodes. In chat mode the four-node reply
+to the SSE parser task reached the cap just after `@dataclass` and
+`class`, before the class name. The completion format preserves the
+task, 256-token limit and check for a visible definition. The other
+four classes still use chat with thinking off. HumanEval uses its
+own unchanged chat prompts.
+
 Muse Glimmer uses its own user and `assistant to=user` headers for
 prose, math and chat. With generic Markdown headings the model sometimes
 repeated the task in a new turn. The user message carries the same task
