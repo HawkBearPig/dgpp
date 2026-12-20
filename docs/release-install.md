@@ -166,6 +166,11 @@ separate caches or verifies the shared snapshot.
 python3 scripts/download_model.py --config "$CONFIG" --sync-only
 ```
 
+All three Flash-1214 templates load the vision tower automatically.
+After the service is ready, run `python3 scripts/vision_api_check.py`
+on rank 0 to check image input. The package includes `docs/vision.md`
+with the [request format and multi-image validation results](https://github.com/HawkBearPig/dgpp/blob/master/docs/vision.md#deepseek-v41-flash-1214).
+
 ### 5. Install and start
 
 For a **single node**, use the extracted binary:

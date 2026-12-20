@@ -496,6 +496,9 @@ void MoeLayer::route(const uint16_t* hidden, int tokens, cudaStream_t stream, in
   launch_moe_router(hidden, w_.router_gate, w_.router_bias, d_ids_, d_weights_, d_scores_, d_biased_, cfg_,
                     tokens, stream, counters, /*allow_tiled=*/true,
                     /*native_prefill=*/!counters && act_qdq_ && act_native_mma_);
+  if (image_mask_)
+    launch_moe_image_routes(image_mask_ + token_row, image_bias_, d_scores_, d_biased_, d_ids_, d_weights_, cfg_,
+                            tokens, stream);
   if (hash_tid2eid_ != nullptr)
     launch_moe_hash_routes(hash_tokens_ + token_row, hash_tid2eid_, d_scores_, d_ids_, d_weights_, cfg_, hash_vocab_, tokens,
                            stream);
@@ -947,6 +950,9 @@ void MoeLayer::route_prefill_rows(const uint16_t* hidden, int r0, int rows, cuda
   launch_moe_router(hidden + R * cfg_.hidden, w_.router_gate, w_.router_bias, d_ids_ + R * K, d_weights_ + R * K,
                     d_scores_ + R * E, d_biased_ + R * E, cfg_, rows, stream, nullptr,
                     /*allow_tiled=*/true, /*native_prefill=*/act_qdq_ && act_native_mma_);
+  if (image_mask_)
+    launch_moe_image_routes(image_mask_ + R, image_bias_, d_scores_ + R * E, d_biased_ + R * E,
+                            d_ids_ + R * K, d_weights_ + R * K, cfg_, rows, stream);
   if (hash_tid2eid_ != nullptr)
     launch_moe_hash_routes(hash_tokens_ + R, hash_tid2eid_, d_scores_ + R * E, d_ids_ + R * K, d_weights_ + R * K, cfg_,
                            hash_vocab_, rows, stream);

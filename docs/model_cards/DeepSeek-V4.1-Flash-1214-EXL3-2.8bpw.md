@@ -1,8 +1,10 @@
 # DeepSeek-V4.1-Flash-1214 EXL3 2.8 bpw on DGPP
 
 DGPP loads [Avifenesh's published checkpoint](https://huggingface.co/Avifenesh/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw/tree/982bd4a31a1f1bab6176c9b9981d126b7b95acb8)
-directly. It serves text and tool calls with the [1214 prompt format](DeepSeek-V4.1-Flash-1214.md)
-and skips the vision tower. Both deployments share a 1,048,576-token KV pool
+directly. Both deployments serve text, [images](../vision.md#deepseek-v41-flash-1214)
+and tool calls with the [1214 prompt format](DeepSeek-V4.1-Flash-1214.md).
+The pack supplies the BF16 vision tower and aligner. Each deployment
+shares a 1,048,576-token KV pool
 across requests. The two-Spark schedule allows up to seven DSpark
 proposals per request and the four-Spark schedule allows up to five.
 On two Sparks a single greedy request can vary both how many tokens

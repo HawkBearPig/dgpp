@@ -1,5 +1,8 @@
 #include "models/dsv41/config.hpp"
 
+#include "common/image_input.hpp"
+#include "loaders/dsv41_revision.hpp"
+
 #include <algorithm>
 #include <cerrno>
 #include <cmath>
@@ -337,6 +340,7 @@ void parse_vision(const minijson::Value& root, Dsv41TextConfig& c) {
   c.vision.num_attention_heads = require_int(*vc, "num_attention_heads");
   c.vision.intermediate_size = require_int(*vc, "intermediate_size");
   c.vision.patch_size = require_int(*vc, "patch_size");
+  c.vision.rope_theta = optional_double(*vc, "rope_theta", 10000);
   c.vision.downsample_ratio = require_int(*vc, "downsample_ratio");
   if (c.vision.num_hidden_layers <= 0 || c.vision.hidden_size <= 0 || c.vision.intermediate_size <= 0 ||
       c.vision.patch_size <= 0 || c.vision.downsample_ratio <= 0)
@@ -583,11 +587,12 @@ Dsv41TextConfig Dsv41TextConfig::parse(const minijson::Value& root, const minijs
   return c;
 }
 
-Dsv41TextConfig Dsv41TextConfig::from_json_file(const std::string& path) {
+Dsv41TextConfig Dsv41TextConfig::from_json_file(const std::string& path, std::string_view model_id) {
   const std::string json = read_file(path);
   const auto parsed = minijson::parse(json);
   const minijson::Value* qc = parsed.root.find("quantization_config");
   const std::string method = qc ? optional_string(*qc, "quant_method", "") : "";
+  Dsv41TextConfig cfg;
   if (method == "exl3" || method == "deepseek_v41_exl3") {
     const char* filename = method == "exl3" ? "exl3_k_map.json" : "exl3_moe_plan.json";
     const std::filesystem::path km = std::filesystem::path(path).parent_path() / filename;
@@ -597,9 +602,24 @@ Dsv41TextConfig Dsv41TextConfig::from_json_file(const std::string& path) {
     // (a temporary here left every k-map string dangling on the real pack).
     const std::string kjson = read_file(km.string());
     const auto kparsed = minijson::parse_document(kjson);
-    return parse(parsed.root, &kparsed.root);
+    cfg = parse(parsed.root, &kparsed.root);
+  } else {
+    cfg = parse(parsed.root);
   }
-  return parse(parsed.root);
+  if (cfg.vision_present && dsv41_is_1214(std::filesystem::path(path).parent_path(), model_id)) {
+    auto& v = cfg.vision;
+    const auto& vc = parsed.root.at("vision_config");
+    if (v.patch_size != kDsv41Patch || v.downsample_ratio != 3 || v.num_attention_heads != 16 ||
+        v.hidden_size != 1024 || v.num_hidden_layers != 32 || v.intermediate_size != 2816 ||
+        v.rope_theta != 10000 || optional_int(vc, "max_image_tokens", kMaxImageTokens) != kMaxImageTokens ||
+        optional_int(vc, "min_pixels", kDsv41MinPixels) != kDsv41MinPixels)
+      reject("vision_config", "unsupported Flash-1214 tower or processor geometry");
+    require_absent(vc, "max_wh_ratio", "unsupported DeepSeek image aspect ratio clamp");
+    if (cfg.image_token_id < 0 || cfg.image_token_id >= cfg.vocab_size)
+      reject("image_token_id", "outside the vocabulary");
+    v.enabled = true;
+  }
+  return cfg;
 }
 
 void Dsv41TextConfig::check_index_budget(std::string_view where) const {

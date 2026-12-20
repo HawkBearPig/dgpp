@@ -67,13 +67,13 @@ int run(int argc, char** argv) {
     std::printf("engram source: %s -> %s\n", engram_model.c_str(), engram_dir.c_str());
   }
 
-  const dgpp::Dsv41TextConfig cfg = dgpp::Dsv41TextConfig::from_json_file(config_path);
+  const dgpp::Dsv41TextConfig cfg = dgpp::Dsv41TextConfig::from_json_file(config_path, model_id);
   std::printf("config: %d layers + %d draft stages, %d kv sources, %d index sources, candidate source %d, "
               "engram layers %zu, experts %d top-%d (draft %d top-%d), vocab %d, vision %s\n",
               cfg.num_hidden_layers, cfg.num_nextn_predict_layers, cfg.num_kv_sources(), cfg.num_index_sources(),
               cfg.candidate_source_layer_id, cfg.engram_layer_ids.size(), cfg.n_routed_experts,
               cfg.num_experts_per_tok, cfg.dspark_n_routed_experts, cfg.dspark_num_experts_per_tok, cfg.vocab_size,
-              cfg.vision_present ? "present (skipped)" : "absent");
+              cfg.vision.enabled ? "enabled" : cfg.vision_present ? "present (skipped)" : "absent");
 
   namespace fs = std::filesystem;
   std::vector<fs::path> shards;

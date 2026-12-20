@@ -218,6 +218,30 @@ DGPP_TEST(dsv41_prompt_encoding_follows_the_checkpoint) {
   throw std::runtime_error("a literal image placeholder in the text-only prompt was accepted");
 }
 
+DGPP_TEST(dsv41_vision_follows_the_1214_encoder_and_checks_geometry) {
+  const dgpp::test::TempDir dir("dgpp_dsv41_vision");
+  const auto path = (dir.path() / "config.json").string();
+  std::ofstream(path) << config_json();
+  const auto read = [&](std::string_view model) { return dgpp::Dsv41TextConfig::from_json_file(path, model); };
+  require(!read("deepseek-ai/DeepSeek-V4.1-Flash-1017").vision.enabled, "legacy checkpoint");
+  const auto model = "deepseek-ai/DeepSeek-V4.1-Flash-1214";
+  require(read(model).vision.enabled, "native 1214 tower");
+  std::ofstream(path) << dsv41_test::avifenesh_config(config_json());
+  std::ofstream(dir.path() / "exl3_moe_plan.json") << dsv41_test::avifenesh_plan();
+  const auto pack = read("Avifenesh/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw");
+  require(pack.vision.enabled && pack.rank_blocked_exl3(), "EXL3 1214 tower");
+  for (auto field : {"patch_size", "downsample_ratio", "max_image_tokens", "image_token_id"}) {
+    auto json = config_json();
+    const auto start = json.find(':', json.find(field));
+    json.replace(start + 1, json.find(',', start) - start - 1, "-1");
+    std::ofstream(path) << json;
+    bool rejected = false;
+    try { (void)read(model); }
+    catch (const std::runtime_error&) { rejected = true; }
+    require(rejected, "invalid image geometry accepted");
+  }
+}
+
 DGPP_TEST(dsv41_config_reads_the_landed_checkpoint) {
   namespace fs = std::filesystem;
   std::string err;

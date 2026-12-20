@@ -8,8 +8,7 @@
 // Naming is checkpoint truth (deepseek-ai/DeepSeek-V4.1-Flash, no `model.`
 // prefix): backbone layers under `layers.L.`, the DSpark draft stages under
 // `mtp.S.`, the globals `embed.weight`, `norm.weight`, `head.weight`, the
-// vision tower under `vision.` / `aligner.` / `image_*` (present in the file,
-// never loaded — plan D9).
+// vision tower under `vision.` / `aligner.` / `image_*` (replicated on 1214).
 //
 // Format contract (plan §0.1, D2): an fp8 matrix X [N, K] is the pair
 // X.weight F8_E4M3 [N, K] + X.scale F8_E8M0 [ceil(N/32), ceil(K/32)]; an
@@ -44,7 +43,7 @@ enum class Dsv41WeightClass : int {
   Engram,         // engram.wkv, q_weight, k_weight
   EngramTable,    // engram.embed (the mmap'ed table)
   Draft,          // main_proj, main_norm, markov_head, confidence_head (the draft's own extras)
-  Vision,         // vision.*, aligner.*, image_* — present-and-skipped
+  Vision,         // vision.*, aligner.*, image_*
 };
 
 enum class Dsv41TensorRole : uint8_t {
@@ -95,7 +94,7 @@ bool dsv41_external_engram(const Dsv41TextConfig& cfg, const std::string& name);
 std::vector<Dsv41ExpectedTensor> dsv41_expected_text_tensors(const Dsv41TextConfig& cfg);
 std::vector<Dsv41ExpectedTensor> dsv41_expected_layer_tensors(const Dsv41TextConfig& cfg, int layer);
 std::vector<Dsv41ExpectedTensor> dsv41_expected_global_tensors(const Dsv41TextConfig& cfg);
-// The vision tower's tensors (present-and-skipped); empty without a vision_config.
+// The vision tower's tensors; empty without a vision_config.
 std::vector<Dsv41ExpectedTensor> dsv41_expected_vision_tensors(const Dsv41TextConfig& cfg);
 
 struct Dsv41TensorDesc {
@@ -114,7 +113,7 @@ struct Dsv41BindReport {
   size_t fp8_matrices = 0;      // dense projections
   size_t exl3_matrices = 0;     // EXL3 trellis matrices (the pack: every projection, expert and the head)
   size_t engram_tables = 0;
-  size_t skipped = 0;           // vision tensors present
+  size_t skipped = 0;           // legacy vision tensors
   std::vector<std::string> errors;
   // Tensors of backbone layers beyond the config's stack (a truncated
   // diagnostic forward over the first layers): counted, not errors.

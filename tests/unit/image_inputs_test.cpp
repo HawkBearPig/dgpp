@@ -676,3 +676,42 @@ DGPP_TEST(image_glimmer_merged_patch_grid) {
   im = dgpp::serve::resize_image(flat.data(), 1, 1, pp);
   require(im.width == 28 && im.height == 28 && im.tokens == 1, "one spatial token");
 }
+
+DGPP_TEST(dsv41_processor_uses_partial_cells_and_counts_delimiters) {
+  dgpp::serve::ImagePreprocess pp;
+  pp.grid = dgpp::kDsv41ImageGrid;
+  // Reference inference/image_processor.py plan_image_grid, including
+  // both single-axis fallbacks and an asymmetric, padded patch grid.
+  struct Case { int w, h, width, height, rows, cols; };
+  for (auto [w, h, width, height, rows, cols] :
+       std::array<Case, 6>{{{1, 1, 546, 546, 13, 13}, {38, 77, 392, 784, 19, 10},
+                            {600, 333, 742, 406, 10, 18}, {1920, 1080, 1708, 966, 23, 41},
+                            {16000, 1, 42882, 42, 1, 1021}, {1, 16000, 42, 21462, 511, 1}}}) {
+    std::vector<uint8_t> rgb(w * h * 3, 91);
+    auto im = dgpp::serve::resize_image(rgb.data(), w, h, pp);
+    require(im.width == width && im.height == height && im.tokens == 2 + rows * (cols + 1),
+            "DeepSeek grid or span differs from the reference");
+    // ImageOps.pad rounds the one-pixel strip's left inset from 20.5 to 20.
+    require(im.rgb[3 * ((height / 2) * width + (width - 1) / 2)] == 91, "missing image center");
+    if (h == 16000) require(im.rgb[3 * ((height / 2) * width + width / 2)] == 127, "off-center strip");
+    if (w == 38) require(im.rgb.front() == 127, "gray pad around centered image");
+    im.offset = 3;
+    dgpp::validate_image_inputs({im}, 3 + im.tokens);
+    rejects([&] { dgpp::validate_image_inputs({im}, 2 + im.tokens); });
+    im.tokens = rows * cols;
+    rejects([&] { dgpp::validate_image_pixels(im); });
+  }
+}
+
+DGPP_TEST(dsv41_processor_matches_pillow_bicubic_rounding) {
+  dgpp::serve::ImagePreprocess pp;
+  pp.grid = dgpp::kDsv41ImageGrid;
+  std::vector<uint8_t> pixels(38 * 77 * 3);
+  for (size_t i = 0; i < pixels.size(); ++i) pixels[i] = (i * 73 + 11) % 251;
+  auto im = dgpp::serve::resize_image(pixels.data(), 38, 77, pp);
+  // ImageOps.pad(..., (392, 784), color=(127,127,127)).getpixel((80, 180)).
+  // Without Pillow's coefficient rounding the first channel is 208.
+  const size_t at = 3 * (180 * im.width + 80);
+  require(im.rgb.at(at) == 209 && im.rgb.at(at + 1) == 39 && im.rgb.at(at + 2) == 96,
+          "DeepSeek padded RGB differs from Pillow");
+}

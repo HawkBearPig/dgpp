@@ -1170,6 +1170,33 @@ void launch_moe_router(const uint16_t* hidden, const uint16_t* gate,
 }
 
 namespace {
+__global__ void image_routes(const uint8_t* mask, const float* bias, const float* scores, float* biased,
+                             int32_t* ids, float* weights, int experts, int top_k, float scale, int norm) {
+  dgpp_pdl_wait();
+  const int t = blockIdx.x;
+  if (!mask[t]) return;
+  extern __shared__ float data[];
+  for (int e = threadIdx.x; e < experts; e += 32) {
+    const int i = t * experts + e;
+    data[e] = scores[i];
+    data[experts + e] = biased[i] = scores[i] + bias[e];
+  }
+  router_select_warp<kRouterSqrtSoftplus>(scores, biased, ids, weights, t, experts, top_k, scale, norm,
+                                          data, data + experts, threadIdx.x, true);
+}
+}  // namespace
+
+void launch_moe_image_routes(const uint8_t* mask, const float* bias, const float* scores, float* biased,
+                             int32_t* ids, float* weights, const MoeConfig& cfg, int rows, cudaStream_t stream) {
+  if (rows <= 0) return;
+  if (!mask || !bias || !scores || !biased || !ids || !weights || cfg.router_mode == MoeRouterMode::SoftmaxTopk)
+    throw std::invalid_argument("invalid image router inputs");
+  image_routes<<<rows, 32, 2 * cfg.n_experts * sizeof(float), stream>>>(
+      mask, bias, scores, biased, ids, weights, cfg.n_experts, cfg.top_k, cfg.routed_scaling_factor, cfg.norm_topk_prob);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+
+namespace {
 // Hash routing (DeepSeek-V4-Flash's first layers, 2026-10-01; the reference
 // `Gate` with `hash`): a token's experts are tid2eid[token] (top_k ids,
 // ascending) instead of the top-k of its scores; the weights are the

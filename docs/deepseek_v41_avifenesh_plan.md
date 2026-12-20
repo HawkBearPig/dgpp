@@ -7,8 +7,9 @@ for the reference forward, token map and Engram shards. The
 [rank-block loader](https://github.com/avifenesh/drinkme/blob/81b99921c5c4a6fc129dd4104ff96f83fa7b2c50/recipes/deepseek-1214-spark/patches/01-rank-block.patch)
 describes the changed tile order. The checkpoint includes the 1214 encoder with
 `tokenize_prompt`. Reuse DGPP's [1214 prompt and generation contract](model_cards/DeepSeek-V4.1-Flash-1214.md),
-including literal special tokens in user input. Skip the vision tensors as in
-the original text deployment.
+including literal special tokens in user input. The original text deployment
+skipped the vision tensors. Both templates now load the
+[1214 vision tower](vision.md#deepseek-v41-flash-1214) from this pack.
 
 ## Weight contract
 

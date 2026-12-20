@@ -79,7 +79,7 @@ int main(int argc, char** argv) {
     const std::string cfg_path = (std::filesystem::path(ckpt) / "config.json").string();
     if (dgpp::detect_architecture_file(cfg_path) != dgpp::ModelArchitecture::DeepseekV41)
       throw std::runtime_error("not a DeepseekV41 checkpoint: " + ckpt);
-    const dgpp::Dsv41TextConfig cfg = dgpp::Dsv41TextConfig::from_json_file(cfg_path);
+    const dgpp::Dsv41TextConfig cfg = dgpp::Dsv41TextConfig::from_json_file(cfg_path, model_id);
     if (!engram_model.empty()) {
       if (!engram_dir.empty()) throw std::runtime_error("--engram-source and --engram-source-dir are mutually exclusive");
       std::string err;

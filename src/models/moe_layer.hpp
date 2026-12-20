@@ -243,6 +243,13 @@ class MoeLayer {
   // rank.
   static size_t act_recipe_bytes(const MoeConfig& cfg, int max_tokens);
 
+  // Set on each layer of a multimodal walk. The mask is indexed in
+  // original row order even when only the local stripe is packed.
+  void set_image_routing(const uint8_t* mask, const float* bias) {
+    image_mask_ = mask;
+    image_bias_ = bias;
+  }
+
   // Hash routing for the NEXT enqueues (DeepSeek-V4-Flash's first layers):
   // a token's experts come from `tid2eid` (int32 [vocab, top_k], rows
   // ascending) at `tokens` (device int64, one per hidden row) instead of
@@ -329,6 +336,8 @@ class MoeLayer {
                      const FlashMoeRow* packed = nullptr);
   bool shared_aside_takes(bool with_shared, int tokens) const;
   bool shared_lane_takes(bool with_shared, int tokens) const;
+  const uint8_t* image_mask_ = nullptr;
+  const float* image_bias_ = nullptr;
   const int32_t* hash_tid2eid_ = nullptr;
   const int64_t* hash_tokens_ = nullptr;
   int hash_vocab_ = 0;

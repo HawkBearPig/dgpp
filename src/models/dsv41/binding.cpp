@@ -267,31 +267,32 @@ std::vector<Dsv41ExpectedTensor> dsv41_expected_vision_tensors(const Dsv41TextCo
   if (!cfg.vision_present) return out;
   const Dsv41VisionConfig& v = cfg.vision;
   const int64_t D = v.hidden_size, I = v.intermediate_size, H = cfg.hidden_size;
-  auto skip = [&](const std::string& name, std::vector<int64_t> shape) {
-    add(out, name, DType::BF16, std::move(shape), Dsv41WeightClass::Vision, -1, -1, Dsv41TensorRole::Skipped);
+  auto weight = [&](const std::string& name, std::vector<int64_t> shape) {
+    add(out, name, DType::BF16, std::move(shape), Dsv41WeightClass::Vision, -1, -1,
+        v.enabled ? Dsv41TensorRole::Plain : Dsv41TensorRole::Skipped);
   };
-  skip("vision.patch_embed.proj.weight", {D, 3LL * v.patch_size * v.patch_size});
-  skip("vision.patch_embed.proj.bias", {D});
-  skip("vision.norm.weight", {D});
+  weight("vision.patch_embed.proj.weight", {D, 3LL * v.patch_size * v.patch_size});
+  weight("vision.patch_embed.proj.bias", {D});
+  weight("vision.norm.weight", {D});
   for (int l = 0; l < v.num_hidden_layers; ++l) {
     const std::string p = "vision.blocks." + std::to_string(l) + ".";
-    skip(p + "norm1.weight", {D});
-    skip(p + "norm2.weight", {D});
-    skip(p + "attn.wqkv.weight", {3 * D, D});
-    skip(p + "attn.wqkv.bias", {3 * D});
-    skip(p + "attn.wo.weight", {D, D});
-    skip(p + "attn.wo.bias", {D});
-    skip(p + "mlp.w1.weight", {2 * I, D});  // fused gate/up
-    skip(p + "mlp.w2.weight", {D, I});
+    weight(p + "norm1.weight", {D});
+    weight(p + "norm2.weight", {D});
+    weight(p + "attn.wqkv.weight", {3 * D, D});
+    weight(p + "attn.wqkv.bias", {3 * D});
+    weight(p + "attn.wo.weight", {D, D});
+    weight(p + "attn.wo.bias", {D});
+    weight(p + "mlp.w1.weight", {2 * I, D});  // fused gate/up
+    weight(p + "mlp.w2.weight", {D, I});
   }
   const int64_t unshuffled = D * v.downsample_ratio * v.downsample_ratio;
-  skip("aligner.w1.weight", {H, unshuffled});
-  skip("aligner.w1.bias", {H});
-  skip("aligner.w2.weight", {H, H});
-  skip("aligner.w2.bias", {H});
-  skip("image_start", {H});
-  skip("image_end", {H});
-  skip("image_newline", {H});
+  weight("aligner.w1.weight", {H, unshuffled});
+  weight("aligner.w1.bias", {H});
+  weight("aligner.w2.weight", {H, H});
+  weight("aligner.w2.bias", {H});
+  weight("image_start", {H});
+  weight("image_end", {H});
+  weight("image_newline", {H});
   return out;
 }
 

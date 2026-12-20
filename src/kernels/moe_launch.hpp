@@ -29,6 +29,11 @@ void launch_moe_router(const uint16_t* hidden, const uint16_t* gate,
                        int* counters = nullptr,
                        bool allow_tiled = true, bool native_prefill = false);
 
+// Re-select only visual rows from the original scores with the VL bias.
+// The bias affects membership, never the expert mixture weights.
+void launch_moe_image_routes(const uint8_t* mask, const float* bias, const float* scores, float* biased,
+                             int32_t* ids, float* weights, const MoeConfig& cfg, int rows, cudaStream_t stream);
+
 // Hash routing (DeepSeek-V4-Flash's first layers, 2026-10-01): after
 // launch_moe_router has left every expert's score in `scores` (run it with
 // a zero bias), the routes are REPLACED — ids [tokens, top_k] =

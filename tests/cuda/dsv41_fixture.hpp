@@ -99,6 +99,17 @@ inline Dsv41TextConfig tiny_config() {
   return Dsv41TextConfig::parse(t.root);
 }
 
+inline Dsv41TextConfig tiny_vision_config() {
+  auto cfg = tiny_config();
+  cfg.vision_present = cfg.vision.enabled = true;
+  cfg.image_token_id = 501;
+  cfg.vision.num_hidden_layers = 2;
+  cfg.vision.num_attention_heads = 2;
+  cfg.vision.hidden_size = 128;
+  cfg.vision.intermediate_size = 256;
+  return cfg;
+}
+
 // The tiny EXL3 pack (docs/deepseek_v41_flash_exl3_plan.md §5): the same
 // stack with every matrix axis a 128-multiple (o_lora 128, q_lora 128,
 // hidden 256, head_dim 512, index dim 128) and an intermediate of 640 —

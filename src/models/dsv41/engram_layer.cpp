@@ -227,7 +227,8 @@ void Dsv41EngramLayer::check_staged() const {
 void Dsv41EngramLayer::stage(const int64_t* tokens, int rows, const int32_t* req_ids, const int64_t* pos,
                              const int32_t* req_spans, int num_requests, const int32_t* ctx, cudaStream_t stream,
                              const int64_t* host_ids, int64_t pos0, int req, bool defer_tail,
-                             std::span<const Dsv41EngramChunk> group) {
+                             std::span<const Dsv41EngramChunk> group, const uint8_t* image_mask) {
+  image_mask_ = image_mask;
   if (rows <= 0) return;
   if (rows > max_tokens_) throw std::invalid_argument("Dsv41EngramLayer: rows exceed max_tokens");
   if (tail_pending_) throw std::logic_error("Dsv41EngramLayer: missing stage_tail()");
@@ -245,7 +246,7 @@ void Dsv41EngramLayer::stage(const int64_t* tokens, int rows, const int32_t* req
     pre_pending_ = false;
     const Dsv41EngramChunk one{host_ids, rows, pos0, req, nullptr};
     if (host_ids && group.empty()) group = {&one, 1};
-    if (matches_prestage(group, rows)) {
+    if (!image_mask && matches_prestage(group, rows)) {
       use_pre_ = true;
       staged_rows_ = rows;
       ++pre_claims_;
@@ -254,7 +255,9 @@ void Dsv41EngramLayer::stage(const int64_t* tokens, int rows, const int32_t* req
   }
   int32_t* d_ids = nullptr;
   DGPP_CUDA_OK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&d_ids), h_ids_, 0));
-  dsv41_engram_hash_ids_rows(tokens, rows, req_ids, pos, req_spans, num_requests, ctx, hash_, d_ids, stream);
+  auto hash = hash_;
+  hash.image_mask = image_mask;
+  dsv41_engram_hash_ids_rows(tokens, rows, req_ids, pos, req_spans, num_requests, ctx, hash, d_ids, stream);
   staged_rows_ = rows;
   tail_pending_ = defer_tail;
   enqueue_gather(0, defer_tail ? 1 : layers_, capture, stream);
@@ -374,7 +377,7 @@ void Dsv41EngramLayer::context_rows(const int64_t* tokens, int rows, const int32
                                     const int32_t* req_spans, int num_requests, int32_t* ctx, int32_t* ctx_rows,
                                     cudaStream_t stream) {
   dsv41_engram_context_rows(tokens, rows, req_ids, pos, req_spans, num_requests, d_token_map_, cfg_.engram_max_ngram_size,
-                            ctx, ctx_rows, stream);
+                            ctx, ctx_rows, stream, image_mask_);
 }
 
 void Dsv41EngramLayer::embed(int table_index, int rows, cudaStream_t stream) {
@@ -437,11 +440,11 @@ void Dsv41EngramLayer::project_plane(const Dsv41EngramLayerWeights& w, int rows,
 }
 
 void Dsv41EngramLayer::gate(const Dsv41EngramLayerWeights& w, uint16_t* x, const uint16_t* kv, int rows,
-                            cudaStream_t stream, int plane_rows) {
+                            cudaStream_t stream, int plane_rows, int first) {
   if (rows <= 0) return;
   if (w.q_weight == nullptr || w.k_weight == nullptr) throw std::invalid_argument("Dsv41EngramLayer: null gate weights");
   dsv41_engram_gate_rows(x, kv, w.q_weight, w.k_weight, rows, cfg_.hc_mult, cfg_.hidden_size, cfg_.rms_norm_eps, stream,
-                         plane_rows);
+                         plane_rows, image_mask_ ? image_mask_ + first : nullptr);
 }
 
 }  // namespace dgpp
