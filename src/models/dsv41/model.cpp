@@ -1,8 +1,10 @@
 #include "models/dsv41/model.hpp"
+#include "models/dsv41/prefill_shards.hpp"
 #include "models/staged_prefill_record.hpp"
 
 #include "kernels/dsv41_dspark.hpp"
 #include "kernels/exl3_gemv.hpp"
+#include "kernels/moe_mxfp4.hpp"
 #include "kernels/scale_gemm.hpp"
 
 #include <algorithm>
@@ -12,6 +14,7 @@
 #include <numeric>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 #include "common/cuda_check.hpp"
 #include "common/log.hpp"
@@ -37,11 +40,12 @@ Csa2Config Dsv41Model::csa2_config(const Dsv41TextConfig& cfg, int tp_world) {
   c.candidate_block = cfg.candidate_block_size > 0 ? cfg.candidate_block_size : 8;
   c.candidate_blocks = cfg.candidate_topk_blocks > 0 ? cfg.candidate_topk_blocks : 2048;
   c.window = cfg.sliding_window;
-  c.ring_slots = std::max(kRingSlots, cfg.sliding_window + 32);
+  c.ring_slots = live_slots(cfg);
   c.block_tokens = kBlockTokens;
   c.eps = cfg.rms_norm_eps;
   c.tp = tp_world;
   c.exl3 = cfg.weights_exl3;
+  c.compensated_prefill = cfg.rank_blocked_exl3() && tp_world == 2;
   Csa2Config::validate(c);
   return c;
 }
@@ -58,7 +62,7 @@ Csa2PoolShape Dsv41Model::pool_shape(const Dsv41TextConfig& cfg, int max_request
   s.max_requests = max_requests;
   s.token_slots = cache_tokens;
   s.block_tokens = kBlockTokens;
-  s.ring_slots = std::max(kRingSlots, cfg.sliding_window + 32);
+  s.ring_slots = live_slots(cfg);
   return s;
 }
 
@@ -78,6 +82,41 @@ size_t Dsv41Model::kv_block_bytes_static(const Dsv41TextConfig& cfg) {
 
 int Dsv41Model::cache_ordinal(int layer) const { return cache_ord_[static_cast<size_t>(layer)]; }
 int Dsv41Model::tail_ordinal(int layer) const { return tail_ord_[static_cast<size_t>(layer)]; }
+
+namespace {
+// The Engram fold of the second block can overlap the first block's
+// attention. Keep their buffers disjoint. Both have finished by the time
+// the expert chain starts gathering rows or writing down projections.
+// Neither the next layer nor the other block uses these bytes again until
+// both accumulations have written their results to y_ on the same stream.
+struct LayerStorage {
+  size_t kv, down, attention, offset;
+
+  LayerStorage(const Dsv41TextConfig& cfg, const Csa2Config& c, int tokens,
+               int64_t cache_tokens, int decode_rows, int splits, size_t dot_budget) {
+    const size_t elements = static_cast<size_t>(tokens) * cfg.hidden_size;
+    kv = cfg.engram_layer_ids.empty() ? 0 : elements * (cfg.hc_mult + 1) * sizeof(uint16_t);
+    down = elements * (cfg.num_experts_per_tok + 1) * sizeof(float);
+    size_t projections;
+    attention = Csa2Layer::scratch_bytes(c, tokens, cache_tokens, decode_rows, splits, dot_budget, &projections);
+    // Only the leading projection buffers are transient. In particular,
+    // selections survive the FFN and can be read by the next layer.
+    const size_t head = std::max(kv, down - std::min(down, projections));
+    offset = (head + 255) / 256 * 256;
+  }
+  size_t bytes() const { return offset + attention; }
+  // Only use space recovered by sharing the transient projection buffers.
+  // Short-chunk deployments keep reading scales directly from the weights.
+  size_t scale_bytes(const Dsv41TextConfig& cfg, int world, Dsv41Residency residency, bool native) const {
+    if (!native || world != 4 || residency != Dsv41Residency::Resident || cfg.weights_exl3 ||
+        cfg.hidden_size != 5120 || cfg.moe_intermediate_size != 4 * 576 ||
+        cfg.n_routed_experts != kFlashExpertCount || cfg.num_experts_per_tok != kFlashExpertRoutes)
+      return 0;
+    const size_t cache = cfg.num_hidden_layers * kFlashScaleBytesPerLayer;
+    return cache + offset <= kv + down ? cache : 0;
+  }
+};
+}  // namespace
 
 // ---------------------------------------------------------------------------
 // Construction.
@@ -117,6 +156,10 @@ Dsv41Model::Dsv41Model(const Dsv41TextConfig& cfg, const std::string& checkpoint
   log_memory_ledger("dsv41: loader opened");
   const int H = cfg_.hidden_size;
   globals_ = loader_.load_globals();
+  if (cfg_.vision.enabled) {
+    vision_ = std::make_unique<Dsv41VisionEncoder>(cfg_, globals_.vision, stream_);
+    image_mask_ = dev_alloc<uint8_t>(max_tokens);
+  }
   embed_sharded_ = globals_.embed_vocab_count < cfg_.vocab_size;
   if (embed_sharded_ && boundary == nullptr)
     throw std::invalid_argument("Dsv41Model: a vocab-sharded embedding needs the boundary reducer (world > 1)");
@@ -124,7 +167,7 @@ Dsv41Model::Dsv41Model(const Dsv41TextConfig& cfg, const std::string& checkpoint
   const bool has_engram = !cfg_.engram_layer_ids.empty();
   if (has_engram) {
     sidecar_ = dsv41_load_engram_sidecar_for(checkpoint_dir, cfg_, Dsv41LayerStream::engram_source_dir());
-    (void)loader_.load_engram_tables();
+    (void)loader_.load_engram_tables(&sidecar_);
   }
   if (residency == Dsv41Residency::Resident) {
     // Eager load, parallel when DGPP_PRELOAD_THREADS asks (unset keeps the
@@ -197,6 +240,7 @@ Dsv41Model::Dsv41Model(const Dsv41TextConfig& cfg, const std::string& checkpoint
   if (boundary_) boundary_->bind_stream(stream_);  // the stream-ordered reducer's stream (plan D9)
   csa2_cfg_.dense_mma = dense_mma_;
   gemm_.set_decode_mma(dense_mma_);
+  csa2_cfg_.index_weight_mma = dense_mma_;  // unsplit, no companion for idx_wp
   // The mHC dots take the tiled form at every prefill row count: a row's
   // collapse coefficients are then one chain whatever rows share the
   // launch, and a prompt prefilled in a group (session_prefill_group) is
@@ -224,8 +268,18 @@ Dsv41Model::Dsv41Model(const Dsv41TextConfig& cfg, const std::string& checkpoint
   // The pool and the CSA2 scratch.
   const int64_t slots = max_cache_tokens_;
   pool_.init(pool_shape(cfg_, max_requests_, slots));
-  csa2_scratch_bytes_ = Csa2Layer::scratch_bytes(csa2_cfg_, max_tokens_, slots, max_decode_rows_, kDecodeSplit, kDotBudget);
-  csa2_scratch_ = dev_alloc<char>(csa2_scratch_bytes_);
+  const LayerStorage storage(cfg_, csa2_cfg_, max_tokens_, slots, max_decode_rows_, kDecodeSplit, kDotBudget);
+  const size_t scale_bytes = storage.scale_bytes(cfg_, tp_world, residency, prefill_act_native_);
+  const size_t head_bytes = s_default_prefill_replicate_attention && prefill_bounded_ && prefill_act_native_ &&
+                                    !cfg_.weights_exl3 && residency == Dsv41Residency::Resident
+                                ? Dsv41PrefillHeads::bytes(csa2_cfg_, cfg_.decoder_first_layer(), max_tokens_)
+                                : 0;
+  auto* workspace = dev_alloc<char>(storage.bytes() + scale_bytes + head_bytes);
+  expert_scale_cache_ = {reinterpret_cast<uint8_t*>(workspace + storage.bytes()), scale_bytes};
+  prefill_head_storage_ = {reinterpret_cast<uint8_t*>(workspace + storage.bytes() + scale_bytes), head_bytes};
+  down_storage_ = {reinterpret_cast<float*>(workspace), storage.down / sizeof(float)};
+  csa2_scratch_bytes_ = storage.attention;
+  csa2_scratch_ = workspace + storage.offset;
   log_memory_ledger("dsv41: pool and scratch");
   // The rotary tables: the window's (theta, no YaRN) and the compressed
   // layers' (compress theta with YaRN).
@@ -245,7 +299,7 @@ Dsv41Model::Dsv41Model(const Dsv41TextConfig& cfg, const std::string& checkpoint
   const size_t rows = static_cast<size_t>(std::max(max_decode_rows_, max_tokens_));
   streams_a_ = dev_alloc<uint16_t>(M * 4 * H);
   streams_b_ = dev_alloc<uint16_t>(M * 4 * H);
-  x_ = dev_alloc<uint16_t>(M * H);
+  x_ = dev_alloc<uint16_t>((mtp ? rows : M) * H);
   y_ = dev_alloc<uint16_t>(M * H);
   collapsed_ = dev_alloc<uint16_t>(M * H);
   post_bf16_ = dev_alloc<uint16_t>(M * 4);
@@ -270,9 +324,9 @@ Dsv41Model::Dsv41Model(const Dsv41TextConfig& cfg, const std::string& checkpoint
     DGPP_CUDA_OK(cudaMemcpy(one_hot_, oh.data(), oh.size() * 4, cudaMemcpyHostToDevice));
   }
   if (has_engram) {
-    engram_ = std::make_unique<Dsv41EngramLayer>(cfg_, loader_.load_engram_tables(), sidecar_, max_tokens_, max_requests_);
+    std::span<uint16_t> kv(reinterpret_cast<uint16_t*>(workspace), storage.kv / sizeof(uint16_t));
+    engram_ = std::make_unique<Dsv41EngramLayer>(cfg_, loader_.load_engram_tables(), sidecar_, max_tokens_, max_requests_, kv);
     engram_->set_dense_mma(dense_mma_);
-    engram_kv_ = dev_alloc<uint16_t>(M * 5 * H);
     d_ctx_ = dev_alloc<int32_t>(R * 4);
     spec_ctx_ = dev_alloc<int32_t>(rows * 4);
     std::vector<int32_t> pad(R * 4, sidecar_.pad_class);
@@ -300,7 +354,6 @@ Dsv41Model::Dsv41Model(const Dsv41TextConfig& cfg, const std::string& checkpoint
     const size_t block = static_cast<size_t>(cfg_.dspark_block_size);
     main_hidden_ = dev_alloc<uint16_t>(M * W);
     main_gather_ = dev_alloc<uint16_t>(D * W);
-    main_x_ = dev_alloc<uint16_t>(std::max(M, D) * H);
     blk_pos_ = dev_alloc<int64_t>(D);
     blk_tok_ = dev_alloc<int64_t>(D);
     blk_req_ = dev_alloc<int32_t>(D);
@@ -371,11 +424,13 @@ Dsv41Model::~Dsv41Model() {
   for (cudaEvent_t e : ov_ev_)
     if (e) cudaEventDestroy(e);
   csa2_.reset();
+  vision_.reset();
+  cudaFree(image_mask_);
   moe_.reset();
   engram_.reset();
   cudaFree(gemm_ws_);
   cudaFree(exl3_ws_);
-  cudaFree(csa2_scratch_);
+  cudaFree(down_storage_.data());
   cudaFree(inv_freq_window_);
   cudaFree(inv_freq_compressed_);
   cudaFree(streams_a_);
@@ -404,7 +459,6 @@ Dsv41Model::~Dsv41Model() {
     cudaStreamSynchronize(attn_side_);
     cudaStreamDestroy(attn_side_);
   }
-  cudaFree(engram_kv_);
   cudaFree(d_ctx_);
   cudaFree(spec_ctx_);
   cudaFree(spec_tails_);
@@ -414,7 +468,6 @@ Dsv41Model::~Dsv41Model() {
   cudaFree(seg_pre_);
   cudaFree(main_hidden_);
   cudaFree(main_gather_);
-  cudaFree(main_x_);
   cudaFree(blk_pos_);
   cudaFree(blk_tok_);
   cudaFree(blk_req_);
@@ -453,7 +506,7 @@ Dsv41Model::MemoryPlan Dsv41Model::plan_memory(const Dsv41TextConfig& cfg, int m
   const size_t R = static_cast<size_t>(max_requests);
   const size_t H = static_cast<size_t>(cfg.hidden_size);
   const size_t V = static_cast<size_t>(Dsv41LayerStream::lm_vocab_count(cfg, tp_rank, tp_world, head));
-  if (Bf12Companions::enabled()) {
+  if (!cfg.weights_exl3 && Bf12Companions::enabled()) {
     plan.add("bf16 decode packing (the lm head's 12-bit companion)",
              Bf12Companions::planned_bytes(static_cast<int64_t>(V), static_cast<int64_t>(H)));
     if (Bf12Companions::packed_only())
@@ -472,13 +525,28 @@ Dsv41Model::MemoryPlan Dsv41Model::plan_memory(const Dsv41TextConfig& cfg, int m
              largest + Dsv41LayerStream::globals_bytes(cfg, tp_rank, tp_world, head));
   }
   const size_t after_weights = plan.total_bytes();
+  if (cfg.vision.enabled)
+    plan.add("vision workspace (patches, tiled attention, aligner and image mask)",
+             Dsv41VisionEncoder::workspace_bytes(cfg) + M);
   plan.add("gemm workspace (at least)", size_t{64} << 20);
+  if (cfg.weights_exl3) {
+    const int targets = mtp ? static_cast<int>(cfg.dspark_target_layer_ids.size()) : 1;
+    plan.add("EXL3 vocabulary head and draft projection workspace",
+             std::max(exl3_gemm_ws_bytes_for(static_cast<int>(V), cfg.hidden_size),
+                      exl3_gemm_ws_bytes_for(cfg.hidden_size, targets * cfg.hidden_size)));
+  }
   const Csa2Config c2 = csa2_config(cfg, tp_world);
   const Csa2PoolShape shape = pool_shape(cfg, max_requests, cache_tokens);
   plan.add("csa2 cache pool (fp4_block main KV + index keys on the kv sources, the window rings, the compressor tails)",
            Csa2StatePool::cache_bytes(shape));
-  plan.add("csa2 scratch (projections, selection, attention, the prefill dot tiles)",
-           Csa2Layer::scratch_bytes(c2, max_tokens, cache_tokens, rows, kDecodeSplit, kDotBudget));
+  const LayerStorage storage(cfg, c2, max_tokens, cache_tokens, rows, kDecodeSplit, kDotBudget);
+  plan.add("csa2 scratch, Engram KV and expert down projections (shared)", storage.bytes());
+  if (const size_t bytes = storage.scale_bytes(cfg, tp_world, residency, s_default_prefill_act_native))
+    plan.add("routed expert decode scale cache", bytes);
+  if (s_default_prefill_replicate_attention && s_default_prefill_bounded && s_default_prefill_act_native &&
+      !cfg.weights_exl3 && residency == Dsv41Residency::Resident)
+    if (const size_t bytes = Dsv41PrefillHeads::bytes(c2, cfg.decoder_first_layer(), max_tokens))
+      plan.add("replicated encoder attention projections", bytes);
   {
     size_t core_dev = 0, core_pin = 0;
     const size_t targets = cfg.dspark_target_layer_ids.size();
@@ -490,10 +558,11 @@ Dsv41Model::MemoryPlan Dsv41Model::plan_memory(const Dsv41TextConfig& cfg, int m
                  M * 24 * 4;
     if (mtp) {
       const size_t D = static_cast<size_t>(rows);
-      act += M * targets * H * 2 + D * targets * H * 2 + std::max(M, D) * H * 2 + D * (8 + 8 + 4 + 4) + 4 + D * V * 4 +
+      if (D > M) act += (D - M) * H * 2;  // x_ also holds the draft projection
+      act += M * targets * H * 2 + D * targets * H * 2 + D * (8 + 8 + 4 + 4) + 4 + D * V * 4 +
              R * static_cast<size_t>(cfg.dspark_block_size) * 4 + M * 12;
     }
-    if (!cfg.engram_layer_ids.empty()) act += M * 5 * H * 2 + R * 16 + std::max(M, static_cast<size_t>(rows)) * 16;
+    if (!cfg.engram_layer_ids.empty()) act += R * 16 + std::max(M, static_cast<size_t>(rows)) * 16;
     act += static_cast<size_t>(shape.tail_ordinals) * static_cast<size_t>(rows) * 2 * kCsa2Latent * 4;
     // The bounded prefill's tail streams and the tail/segment coefficients.
     act += (R + 1) * static_cast<size_t>(cfg.sliding_window) * 4 * H * 2 +
@@ -506,7 +575,7 @@ Dsv41Model::MemoryPlan Dsv41Model::plan_memory(const Dsv41TextConfig& cfg, int m
     const int slots = residency == Dsv41Residency::Resident ? cfg.num_hidden_layers : 0;
     size_t moe_pinned = 0;
     const size_t moe_dev = MoeLayer::scratch_bytes(moe_cfg, max_tokens, rows, slots, &moe_pinned);
-    plan.add("moe scratch (routed slots, shared expert, graph tables)", moe_dev, moe_pinned);
+    plan.add("moe scratch (routed slots, shared expert, graph tables)", moe_dev - storage.down, moe_pinned);
     if (s_default_prefill_act_native)
       // engine.prefill_activations native: the attention's codes of its
       // projections' inputs (or the dequantized copy of the prompt rows
@@ -519,15 +588,16 @@ Dsv41Model::MemoryPlan Dsv41Model::plan_memory(const Dsv41TextConfig& cfg, int m
       const MoeConfig draft_cfg = cfg.moe_config(static_cast<int>(geo.local_inter), true);
       const int draft_slots = residency == Dsv41Residency::Resident ? cfg.num_nextn_predict_layers : 0;
       size_t draft_pinned = 0;
-      const size_t draft_dev = MoeLayer::scratch_bytes(draft_cfg, max_tokens, rows, draft_slots, &draft_pinned);
+      const size_t draft_dev = MoeLayer::scratch_bytes(draft_cfg, rows, rows, draft_slots, &draft_pinned);
       plan.add("dspark moe scratch (the draft stages' routed chain)", draft_dev, draft_pinned);
-      plan.add("draft head screen (2-bit rotated head copy, scratch)", DraftHead::plan_bytes(static_cast<int>(V), cfg.hidden_size, rows));
+      if (!cfg.weights_exl3)
+        plan.add("draft head screen (2-bit rotated head copy, scratch)", DraftHead::plan_bytes(static_cast<int>(V), cfg.hidden_size, rows));
     }
   }
   if (!cfg.engram_layer_ids.empty())
-    plan.add("engram (the mmap'ed tables' staging, the hash ids, the embedded rows, the kv partial)",
-             Dsv41EngramLayer::device_bytes(cfg, tp_world, max_tokens),
-             Dsv41EngramLayer::staging_bytes(cfg, tp_world, max_tokens));
+    plan.add("engram (the mmap'ed tables' staging, the hash ids, the embedded rows)",
+             Dsv41EngramLayer::device_bytes(cfg, tp_world, max_tokens, max_requests) - storage.kv,
+             Dsv41EngramLayer::staging_bytes(cfg, tp_world, max_tokens, max_requests));
   if (staging > 0) {
     const size_t later = plan.total_bytes() - after_weights;
     plan.add("loader staging beyond the caches that replace it (pinned host, transient)", 0,
@@ -537,7 +607,7 @@ Dsv41Model::MemoryPlan Dsv41Model::plan_memory(const Dsv41TextConfig& cfg, int m
 }
 
 size_t Dsv41Model::session_snapshot_bytes(const Dsv41TextConfig& cfg, int, bool mtp) {
-  const size_t ring = static_cast<size_t>(std::max(kRingSlots, cfg.sliding_window + 32)) *
+  const size_t ring = static_cast<size_t>(snapshot_slots(cfg)) *
                       latent_row_bytes(Csa2StatePool::kRingFormat, kCsa2Latent);
   size_t tails = 0;
   for (const int l : cfg.kv_source_layer_ids)
@@ -636,7 +706,9 @@ void Dsv41Model::build_layer_objects(const Dsv41LayerResident& r) {
   if (cfg_.is_draft(r.layer)) {
     if (!draft_moe_) {
       const int slots = loader_.residency() == Dsv41Residency::Resident ? cfg_.num_nextn_predict_layers : 0;
-      draft_moe_ = std::make_unique<MoeLayer>(moe_view(r.moe), draft_moe_cfg_, max_tokens_, max_decode_rows_, slots);
+      // DSpark always enters the decode path, including the first draft
+      // after prefill. It never routes an entire prompt through its MoE.
+      draft_moe_ = std::make_unique<MoeLayer>(moe_view(r.moe), draft_moe_cfg_, max_decode_rows_, max_decode_rows_, slots);
     } else {
       draft_moe_->rebind(moe_view(r.moe));
     }
@@ -644,11 +716,13 @@ void Dsv41Model::build_layer_objects(const Dsv41LayerResident& r) {
   }
   if (!moe_) {
     const int slots = loader_.residency() == Dsv41Residency::Resident ? cfg_.num_hidden_layers : 0;
-    moe_ = std::make_unique<MoeLayer>(moe_view(r.moe), moe_cfg_, max_tokens_, max_decode_rows_, slots);
+    moe_ = std::make_unique<MoeLayer>(moe_view(r.moe), moe_cfg_, max_tokens_, max_decode_rows_, slots, down_storage_);
     moe_->set_act_qdq_fp8_block(prefill_act_native_);
   } else {
     moe_->rebind(moe_view(r.moe));
   }
+  moe_->set_image_routing(active_images_ ? image_mask_ : nullptr,
+                          active_images_ ? globals_.vision.router_bias.at(r.layer) : nullptr);
 }
 
 int Dsv41Model::target_ordinal(int layer) const {
@@ -676,46 +750,117 @@ void Dsv41Model::reset_slot_state(int req) {
 SpecSegments Dsv41Model::spec_segments(int req, int snapshot_row0) const {
   SpecSegments segs;
   const auto add = [&](void* dst, const void* snapshots, size_t row_stride, size_t bytes) {
-    if (segs.count >= kSpecMaxSegments) throw std::logic_error("spec_segments: too many state families");
+    if (segs.count >= kSpecMaxSegments)
+      throw std::logic_error("spec_segments: too many state families");
     segs.seg[segs.count++] = SpecSegment{dst, snapshots, row_stride, bytes};
   };
   const size_t tail_bytes = 2 * kCsa2Latent * sizeof(float);
   for (int t = 0; t < tails_; ++t)
-    add(pool_.tails(t) + static_cast<size_t>(req) * 2 * kCsa2Latent, spec_tails(t, snapshot_row0), tail_bytes, tail_bytes);
+    add(pool_.tails(t) + static_cast<size_t>(req) * 2 * kCsa2Latent, spec_tails(t, snapshot_row0),
+        tail_bytes, tail_bytes);
   if (engram_) add(ctx(req), spec_ctx_ + static_cast<size_t>(snapshot_row0) * 4, 16, 16);
   return segs;
+}
+
+namespace {
+// The same logical interval can wrap at different points in the live
+// and serialized rings. Copy only the prefix window when a later row
+// shares the walk, including for the draft layers.
+void copy_window(uint8_t* dst, int dst_slots, const uint8_t* src, int src_slots, int64_t position,
+                 int window, cudaStream_t stream) {
+  const size_t bytes = latent_row_bytes(Csa2StatePool::kRingFormat, kCsa2Latent);
+  for (int64_t p = std::max<int64_t>(0, position - window); p < position;) {
+    const int i = p % dst_slots, j = p % src_slots;
+    const auto count = std::min<int64_t>(position - p, std::min(dst_slots - i, src_slots - j));
+    DGPP_CUDA_OK(cudaMemcpyAsync(dst + i * bytes, src + j * bytes, count * bytes,
+                                 cudaMemcpyDeviceToDevice, stream));
+    p += count;
+  }
+}
+}  // namespace
+
+void Dsv41Model::save_rings(int req, uint8_t*& d, int64_t position, bool prefix) {
+  const auto& shape = pool_.shape();
+  const size_t rb = pool_.ring_bytes_per_request();
+  const int slots = snapshot_slots(cfg_);
+  const size_t stride = slots * latent_row_bytes(Csa2StatePool::kRingFormat, kCsa2Latent);
+  const bool compact = prefix || slots != shape.ring_slots;
+  if (compact) DGPP_CUDA_OK(cudaMemsetAsync(d, 0, stride * shape.layers, stream_));
+  for (int l = 0; l < shape.layers; ++l) {
+    const auto* ring = pool_.ring(l) + static_cast<size_t>(req) * rb;
+    if (compact)
+      copy_window(d, slots, ring, shape.ring_slots, position, cfg_.sliding_window, stream_);
+    else
+      DGPP_CUDA_OK(cudaMemcpyAsync(d, ring, rb, cudaMemcpyDeviceToDevice, stream_));
+    d += stride;
+  }
 }
 
 void Dsv41Model::write_state_snapshot(int req, uint8_t* d, int spec_row) {
   const bool live = spec_row < 0;
   const size_t row = live ? 0 : static_cast<size_t>(spec_row);
-  const size_t rb = pool_.ring_bytes_per_request();
-  // The rings as they stand: positional, so any spec row's view is the ring
-  // itself (a later row overwrote only slots no query of that position reads).
-  for (int l = 0; l < pool_.shape().layers; ++l) {
-    DGPP_CUDA_OK(cudaMemcpyAsync(d, pool_.ring(l) + static_cast<size_t>(req) * rb, rb, cudaMemcpyDeviceToDevice, stream_));
-    d += rb;
-  }
+  save_rings(req, d, session_pos_[req] - (live ? 0 : rows_after_for_snapshot_), false);
   const size_t tail_bytes = 2 * kCsa2Latent * sizeof(float);
   for (int t = 0; t < tails_; ++t) {
-    DGPP_CUDA_OK(cudaMemcpyAsync(d, live ? pool_.tails(t) + static_cast<size_t>(req) * 2 * kCsa2Latent : spec_tails(t, static_cast<int>(row)),
+    DGPP_CUDA_OK(cudaMemcpyAsync(d,
+                                 live ? pool_.tails(t) + static_cast<size_t>(req) * 2 * kCsa2Latent
+                                      : spec_tails(t, static_cast<int>(row)),
                                  tail_bytes, cudaMemcpyDeviceToDevice, stream_));
     d += tail_bytes;
   }
-  if (engram_) DGPP_CUDA_OK(cudaMemcpyAsync(d, live ? ctx(req) : spec_ctx_ + row * 4, 16, cudaMemcpyDeviceToDevice, stream_));
-  else DGPP_CUDA_OK(cudaMemsetAsync(d, 0, 16, stream_));
+  if (engram_)
+    DGPP_CUDA_OK(cudaMemcpyAsync(d, live ? ctx(req) : spec_ctx_ + row * 4, 16,
+                                 cudaMemcpyDeviceToDevice, stream_));
+  else
+    DGPP_CUDA_OK(cudaMemsetAsync(d, 0, 16, stream_));
 }
 
-void Dsv41Model::read_state_snapshot(int req, const uint8_t* s) {
+void Dsv41Model::write_prefill_snapshot(int req, const SnapshotRequest& snap, int suffix,
+                                        int last_prefix_row) {
+  if (!snap.dst || !snap.meta || snap.position % kBlockTokens != 0 || suffix < 1 ||
+      snap.position + suffix != session_pos_[req] || last_prefix_row < 0 ||
+      last_prefix_row >= max_tokens_)
+    throw std::logic_error("invalid prefill snapshot boundary");
+  auto* d = static_cast<uint8_t*>(snap.dst);
+  save_rings(req, d, snap.position, true);
+  // A block ends on a complete compressor pair. The next even position
+  // starts a fresh pair. No pending row or later context belongs here.
+  const size_t tail_bytes = tails_ * 2 * kCsa2Latent * sizeof(float);
+  DGPP_CUDA_OK(cudaMemsetAsync(d, 0, tail_bytes + 16, stream_));
+  d += tail_bytes;
+  if (engram_)
+    DGPP_CUDA_OK(cudaMemcpyAsync(d, spec_ctx_ + size_t(last_prefix_row) * 4, 16,
+                                 cudaMemcpyDeviceToDevice, stream_));
+  if (mtp_) {
+    // The ordinary draft history is circular and a long suffix can
+    // already have displaced this row. Take it from the retained segment.
+    const auto seg = segment_of(req);
+    const size_t width = size_t(targets_) * cfg_.hidden_size;
+    if (seg.rows <= suffix || seg.pos0 + seg.rows != session_pos_[req])
+      throw std::logic_error("prefill snapshot outside retained segment");
+    const size_t row = seg.row0 + seg.rows - suffix - 1;
+    DGPP_CUDA_OK(cudaMemcpyAsync(d + 16, main_hidden_ + row * width, width * 2,
+                                 cudaMemcpyDeviceToDevice, stream_));
+  }
+}
+
+void Dsv41Model::read_state_snapshot(int req, const uint8_t* s, int64_t position) {
+  const auto& shape = pool_.shape();
   const size_t rb = pool_.ring_bytes_per_request();
-  for (int l = 0; l < pool_.shape().layers; ++l) {
-    DGPP_CUDA_OK(cudaMemcpyAsync(pool_.ring(l) + static_cast<size_t>(req) * rb, s, rb, cudaMemcpyDeviceToDevice, stream_));
-    s += rb;
+  const int slots = snapshot_slots(cfg_);
+  const size_t stride = slots * latent_row_bytes(Csa2StatePool::kRingFormat, kCsa2Latent);
+  for (int l = 0; l < shape.layers; ++l) {
+    auto* ring = pool_.ring(l) + static_cast<size_t>(req) * rb;
+    if (slots == shape.ring_slots)
+      DGPP_CUDA_OK(cudaMemcpyAsync(ring, s, rb, cudaMemcpyDeviceToDevice, stream_));
+    else
+      copy_window(ring, shape.ring_slots, s, slots, position, cfg_.sliding_window, stream_);
+    s += stride;
   }
   const size_t tail_bytes = 2 * kCsa2Latent * sizeof(float);
   for (int t = 0; t < tails_; ++t) {
-    DGPP_CUDA_OK(cudaMemcpyAsync(pool_.tails(t) + static_cast<size_t>(req) * 2 * kCsa2Latent, s, tail_bytes,
-                                 cudaMemcpyDeviceToDevice, stream_));
+    DGPP_CUDA_OK(cudaMemcpyAsync(pool_.tails(t) + static_cast<size_t>(req) * 2 * kCsa2Latent, s,
+                                 tail_bytes, cudaMemcpyDeviceToDevice, stream_));
     s += tail_bytes;
   }
   if (engram_) DGPP_CUDA_OK(cudaMemcpyAsync(ctx(req), s, 16, cudaMemcpyDeviceToDevice, stream_));
@@ -724,13 +869,26 @@ void Dsv41Model::read_state_snapshot(int req, const uint8_t* s) {
 void Dsv41Model::graph_prepare() {
   if (loader_.residency() != Dsv41Residency::Resident)
     throw std::logic_error("session_graph_prepare: the decode graph needs a resident stack");
+  // Do the exchange once, on the quiet bus before capture. The layer
+  // scratch is idle and large enough for all four temporary wire images.
+  const int encoder = cfg_.decoder_first_layer();
+  auto* bulk = boundary_ && !prefill_head_storage_.empty() ? boundary_->prefill_shards() : nullptr;
+  const bool replicate = bulk && !prefill_heads_.indices() &&
+                         prefill_heads_.init(*bulk, loader_.rank(), encoder, prefill_head_storage_);
   for (int layer = 0; layer < (mtp_ ? cfg_.max_layer() : cfg_.num_hidden_layers); ++layer) {
     const Dsv41LayerResident& r = loader_.load_layer(layer);
     build_layer_objects(r);
+    if (replicate && layer < encoder) prefill_heads_.gather(layer, csa2_view(r, layer), down_storage_, stream_);
     for (int rows = 1; rows <= max_decode_rows_; ++rows)
       if (!csa2_->prepare(rows)) throw std::runtime_error("session_graph_prepare: CSA2 GEMM plans unavailable");
     if (cfg_.is_draft(layer)) draft_moe_->prepare_graph_table(cfg_.draft_stage(layer), stream_);
     else moe_->prepare_graph_table(layer, stream_);
+  }
+  // The disk image is complete before graph preparation. Only the
+  // private device allocations change, once, on the model stream.
+  if (prefill_act_native_ && loader_.world() == 4) {
+    if (moe_) moe_->set_tiled_mxfp4(true, stream_, expert_scale_cache_);
+    if (draft_moe_) draft_moe_->set_tiled_mxfp4(true, stream_);
   }
 }
 
@@ -786,13 +944,27 @@ void Dsv41Model::mtp_run_rows(int req, const int64_t* tokens, int64_t first_pos,
                decode_row ? 0 : segment_of(req).row0);
 }
 
+int Dsv41Model::scalar_draft_width(int verify_rows) const {
+  if (cfg_.dspark_block_size != 7) return cfg_.dspark_block_size;
+  // Include the pending token and leave one more position for growth.
+  // Consecutive successful steps can widen the window back to the full block.
+  return std::min(verify_rows + 1, cfg_.dspark_block_size);
+}
+
 void Dsv41Model::draft_first(int req, const int64_t* tokens, const int64_t* d_pos, const int32_t* d_req, int T,
                              bool decode_row, bool capture, int head_rows, int batch_requests, int source_row) {
   const int H = cfg_.hidden_size;
   const int W = targets_ * H;
-  const int block = cfg_.dspark_block_size;
+  const int width = std::exchange(next_draft_width_, 0);
+  if (width && (!decode_row || !capture || batch_requests != 0 || width < 1 || width > cfg_.dspark_block_size))
+    throw std::logic_error("DSpark: invalid scalar capture width");
+  const int block = width ? width : cfg_.dspark_block_size;
   const int stages = cfg_.num_nextn_predict_layers;
   const float eps = cfg_.rms_norm_eps;
+  // The target walk has finished with x_. Append the normalized
+  // projection to every draft window on stream_ before the first
+  // draft layer can overwrite x_ with its own normalized input.
+  uint16_t* const main_x = x_;
   // ---- the accepted rows' main hidden -> main_x --------------------------------
   // Decode rows gather from the slots' windows by position (a padding row,
   // pos -1, gathers zeros and appends nothing); prefill rows read the
@@ -809,13 +981,25 @@ void Dsv41Model::draft_first(int req, const int64_t* tokens, const int64_t* d_po
     const Dsv41DraftResident& d0 = draft_stage(0);
     if ((!d0.main_proj.payload && !d0.main_proj_x.tiles) || !d0.main_norm)
       throw std::runtime_error("mtp_run_rows: the DSpark main projection is unbound");
-    if (d0.main_proj_x.tiles)
-      launch_exl3_gemm_bf16(src, static_cast<size_t>(W), d0.main_proj_x, main_x_, T, H, W, 0, stream_, exl3_ws_,
-                            exl3_ws_bytes_);
-    else
-      launch_scale_gemm_grid_bf16(src, static_cast<size_t>(W), d0.main_proj.payload, d0.main_proj.scales, main_x_, T, H, W,
-                                  stream_, 0, 5, 5, dense_mma_, nullptr, 0, /*prefill_tile=*/!decode_row && prefill_dense_tile_);
-    csa2_rmsnorm_bf16(main_x_, H, d0.main_norm, main_x_, H, T, H, eps, stream_);
+    const auto columns = capture && decode_row ? decode_columns(T) : Dsv41DecodeColumns{};
+    if (columns.reducer && !d0.main_proj_x.tiles) {
+      // The first draft layer consumes the normalized projection of all
+      // target taps. Reuse its idle output buffer for four contiguous runs.
+      const int width = H / 4;
+      const size_t offset = static_cast<size_t>(columns.rank) * width * W;
+      launch_scale_gemm_grid_bf16(src, W, d0.main_proj.payload + offset, d0.main_proj.scales + offset / 1024,
+                                  y_ + columns.rank * T * width, T, width, W, stream_, 0, 5, 5, dense_mma_, nullptr, 0);
+      columns.gather(y_, T * width);
+      csa2_norm_draft_columns(y_, d0.main_norm, main_x, T, eps, stream_);
+    } else {
+      if (d0.main_proj_x.tiles)
+        launch_exl3_gemm_bf16(src, static_cast<size_t>(W), d0.main_proj_x, main_x, T, H, W, 0, stream_, exl3_ws_,
+                              exl3_ws_bytes_);
+      else
+        launch_scale_gemm_grid_bf16(src, static_cast<size_t>(W), d0.main_proj.payload, d0.main_proj.scales, main_x, T, H, W,
+                                    stream_, 0, 5, 5, dense_mma_, nullptr, 0, /*prefill_tile=*/!decode_row && prefill_dense_tile_);
+      csa2_rmsnorm_bf16(main_x, H, d0.main_norm, main_x, H, T, H, eps, stream_);
+    }
   }
   // ---- the draft rings: each stage's window latent of the real rows ------------
   // A prefill chunk appends its last min(T, ring) rows (one ring slot per
@@ -824,7 +1008,7 @@ void Dsv41Model::draft_first(int req, const int64_t* tokens, const int64_t* d_po
   for (int s = 0; s < stages; ++s) {
     const Dsv41LayerResident& r = loader_.load_layer(cfg_.num_hidden_layers + s);
     build_layer_objects(r);
-    csa2_->append_window_rows(main_x_ + static_cast<size_t>(T - n) * H, pool_, d_req + (T - n), d_pos + (T - n), n,
+    csa2_->append_window_rows(main_x + static_cast<size_t>(T - n) * H, pool_, d_req + (T - n), d_pos + (T - n), n,
                               stream_);
   }
   if (head_rows == 0) return;  // the prefill fills the rings; no block
@@ -835,6 +1019,12 @@ void Dsv41Model::draft_first(int req, const int64_t* tokens, const int64_t* d_po
   if (rows > max_decode_rows_) throw std::invalid_argument("mtp_run_rows: the draft blocks exceed the decode batch");
   dsv41_dspark_block_rows(d_pos, tokens, d_req, groups, rpg, block, cfg_.dspark_noise_token_id, blk_pos_, blk_tok_,
                           blk_req_, blk_spans_, stream_);
+  // Start the next step's first Engram reads while the draft runs.
+  // The normal gather still resolves every row against the live batch,
+  // including when a request retires or a slot changes hands.
+  cudaEvent_t requested = nullptr;
+  if (capture && decode_row && rows <= max_tokens_ && prefetch_pending())
+    requested = engram_->prefetch_next(blk_tok_, groups, block, blk_req_, d_ctx_, stream_);
   cur_ = streams_a_;
   nxt_ = streams_b_;
   pre_cur_ = one_hot_;
@@ -862,6 +1052,7 @@ void Dsv41Model::draft_first(int req, const int64_t* tokens, const int64_t* d_po
     if (!csa2_->prepare(rows)) throw std::runtime_error("mtp_run_rows: CSA2 GEMM plans unavailable");
     enqueue_layer(r, cfg_.num_hidden_layers + s, rows, wr);
   }
+  if (requested) DGPP_CUDA_OK(cudaStreamWaitEvent(stream_, requested, 0));
   debug_capture_ = false;
   // ---- the head over the block: hc_pre with the last stage's pre, the draft's
   // norm, the shared lm head -> base_logits_ [rows, vocab slice] --------------
@@ -874,13 +1065,7 @@ void Dsv41Model::draft_first(int req, const int64_t* tokens, const int64_t* d_po
                                          static_cast<size_t>(lm_vocab_count_), stream_)))
     head_logits(h_, rows, base_logits_, stream_);
   // ---- block row 0, biased by the Markov head of `next`, into the head rows ----
-  const int rows_out = head_rows / groups;
-  dsv41_dspark_markov_bias(base_logits_, static_cast<int64_t>(block) * lm_vocab_count_, 0, dl.markov_embed, dl.markov_head,
-                           cfg_.dspark_markov_rank, lm_vocab_begin_, lm_vocab_count_, blk_tok_, block, groups, logits_,
-                           static_cast<int64_t>(rows_out) * lm_vocab_count_, rows_out, stream_);
-  dsv41_dspark_confidence(collapsed_, static_cast<int64_t>(block) * H, 0, H, dl.markov_embed, cfg_.dspark_markov_rank,
-                          blk_tok_, block, dl.confidence, groups, conf_ + static_cast<size_t>(batch_requests > 0 ? 0 : req) * block,
-                          block, stream_);
+  draft_head_row(dl, req, batch_requests, blk_tok_, block, 0, head_rows / groups);
   draft_row_ = 1;
   prefetch_.join(stream_);
   if (decode_row && (!capture || decode_tail_mirrors_) && head_rows <= max_decode_rows_)
@@ -888,20 +1073,34 @@ void Dsv41Model::draft_first(int req, const int64_t* tokens, const int64_t* d_po
                                  cudaMemcpyDeviceToHost, stream_));
 }
 
-void Dsv41Model::draft_chain_row(int req, const int64_t* tokens, bool capture, int head_rows, int batch_requests) {
+void Dsv41Model::draft_head_row(const Dsv41DraftResident& dl, int req, int batch_requests, const int64_t* tokens,
+                               int block, int row, int rows_out) {
   const int H = cfg_.hidden_size;
+  const int groups = batch_requests > 0 ? batch_requests : 1;
+  const int token_stride = row == 0 ? block : 1;
+  const int capacity = cfg_.dspark_block_size;
+  float* const conf = conf_ + static_cast<size_t>(batch_requests > 0 ? 0 : req) * capacity + row;
+  // The mHC update has joined at the end of the draft walk. Its side stream
+  // can evaluate confidence while the main stream biases the vocabulary.
+  // Both read the current token, which the next pick may overwrite.
+  DGPP_CUDA_OK(cudaEventRecord(mhc_fork_, stream_));
+  DGPP_CUDA_OK(cudaStreamWaitEvent(mhc_side_, mhc_fork_, 0));
+  dsv41_dspark_confidence(collapsed_, static_cast<int64_t>(block) * H, row, H, dl.markov_embed, cfg_.dspark_markov_rank,
+                          tokens, token_stride, dl.confidence, groups, conf, capacity, mhc_side_);
+  DGPP_CUDA_OK(cudaEventRecord(mhc_join_, mhc_side_));
+  dsv41_dspark_markov_bias(base_logits_, static_cast<int64_t>(block) * lm_vocab_count_, row, dl.markov_embed, dl.markov_head,
+                           cfg_.dspark_markov_rank, lm_vocab_begin_, lm_vocab_count_, tokens, token_stride, groups, logits_,
+                           static_cast<int64_t>(rows_out) * lm_vocab_count_, rows_out, stream_);
+  DGPP_CUDA_OK(cudaStreamWaitEvent(stream_, mhc_join_, 0));
+}
+
+void Dsv41Model::draft_chain_row(int req, const int64_t* tokens, bool capture, int head_rows, int batch_requests) {
   const int block = cfg_.dspark_block_size;
   const int groups = batch_requests > 0 ? batch_requests : 1;
   if (draft_row_ >= block) throw std::logic_error("mtp_run_rows: more chain rows than the block holds");
   if (head_rows != groups) throw std::invalid_argument("mtp_run_rows: a chain call heads one row per request");
   const Dsv41DraftResident& dl = draft_stage(cfg_.num_nextn_predict_layers - 1);
-  const int row = draft_row_++;
-  dsv41_dspark_markov_bias(base_logits_, static_cast<int64_t>(block) * lm_vocab_count_, row, dl.markov_embed, dl.markov_head,
-                           cfg_.dspark_markov_rank, lm_vocab_begin_, lm_vocab_count_, tokens, 1, groups, logits_,
-                           lm_vocab_count_, 1, stream_);
-  dsv41_dspark_confidence(collapsed_, static_cast<int64_t>(block) * H, row, H, dl.markov_embed, cfg_.dspark_markov_rank,
-                          tokens, 1, dl.confidence, groups, conf_ + static_cast<size_t>(batch_requests > 0 ? 0 : req) * block + row,
-                          block, stream_);
+  draft_head_row(dl, req, batch_requests, tokens, block, draft_row_++, 1);
   if (!capture || decode_tail_mirrors_)
     DGPP_CUDA_OK(cudaMemcpyAsync(h_tail_logits_, logits_, static_cast<size_t>(head_rows) * lm_vocab_count_ * sizeof(float),
                                  cudaMemcpyDeviceToHost, stream_));
@@ -936,6 +1135,16 @@ void Dsv41Model::prefetch_mhc(const uint16_t* fn, const uint16_t* norm, int rows
   prefetch_bf16(norm, H * 2, rows);
 }
 
+Dsv41DecodeColumns Dsv41Model::decode_columns(int rows) const {
+  // Only the short Flash decode graphs have been budgeted for an extra
+  // gather at each input projection. Eager and bulk reducers stay local.
+  if (rows > Dsv41DecodeColumns::kMaxRows || world_ != 4 || cfg_.hidden_size != 5120 ||
+      cfg_.q_lora_rank != 1280 || cfg_.num_hidden_layers != 40 ||
+      !dense_mma_ || cfg_.weights_exl3 || !boundary_ || !boundary_->can_gather_quarters())
+    return {};
+  return {boundary_, loader_.rank()};
+}
+
 // A layer's attention side in consumption order — its mHC coefficients,
 // the norm, wq_a, the q norm, wkv and wq_b — clamped to the open window.
 // The compressor and indexer projections behind wq_b are past the budget.
@@ -948,9 +1157,17 @@ void Dsv41Model::prefetch_attention_weights(const Dsv41LayerResident& r, int row
     prefetch_exl3(r.attn.wq_b_x);
     return;
   }
-  prefetch_fp8(r.attn.wq_a);
+  const auto columns = decode_columns(rows);
+  const auto input = [&](const QuantMatrix& m) {
+    if (!columns.reducer || !m.payload) return prefetch_fp8(m);
+    const size_t bytes = static_cast<size_t>(m.rows) * m.cols / 4;
+    const size_t offset = columns.rank * bytes;
+    prefetch_.add(m.payload + offset, bytes);
+    if (m.scales) prefetch_.add(m.scales + offset / 1024, m.scale_bytes() / 4);
+  };
+  input(r.attn.wq_a);
   prefetch_bf16(r.attn.q_norm, static_cast<size_t>(cfg_.q_lora_rank) * 2, rows);
-  prefetch_fp8(r.attn.wkv);
+  input(r.attn.wkv);
   // wq_b, not wo_a, takes the window's last 10 MB (measured 2026-10-20 with
   // the per-layer instrument): with wo_a here instead, wq_b read cold at 144
   // GB/s (+33 us a layer) and wo_a's lines did not survive the q/kv
@@ -1046,40 +1263,29 @@ void Dsv41Model::gather_embedding(const int64_t* tokens, int T, bool capture) {
 // sublayer's one-rounding norm into x_.
 void Dsv41Model::mhc_site(const uint16_t* streams, const GlmMhcWeights& w, const uint16_t* ln, int T, bool decode,
                           int decode_prefix) {
-  const size_t H = static_cast<size_t>(cfg_.hidden_size);
-  const int dec = decode ? T : decode_prefix;
-  const auto compute = [&](int first, int count, bool decoder) {
-    if (!count) return;
-    const size_t r = static_cast<size_t>(first);
-    MhcSinglePass sp;
-    sp.pre_in = pre_cur_ + r * 4;
-    sp.pre_out = pre_nxt_ + r * 4;
-    sp.post_f32 = post_f32_ + r * 4;
-    sp.comb_f32 = comb_f32_ + r * 16;
-    // Decoder rows take the fused site whatever their company (a mixed
-    // decoder keeps its isolated decode's arithmetic); reader rows the
-    // prefill recipe, their norm per block (csa2_rmsnorm is per row).
-    if (decoder && decode_mhc_fused_) {
-      mhc_site_fused(streams, w, ln, r, count, sp);
-      return;
-    }
-    (void)launch_mhc_compute_normed(streams + r * 4 * H, w, mhc_cfg_, collapsed_ + r * H,
-                                    post_bf16_ + r * 4, comb_bf16_ + r * 16,
-                                    mhc_logits_ + r * mhc_cfg_.coeff_rows(), nullptr, nullptr,
-                                    cfg_.rms_norm_eps, count, stream_, nullptr, false, &sp, false);
-    csa2_rmsnorm_bf16(collapsed_ + r * H, cfg_.hidden_size, ln, x_ + r * H, cfg_.hidden_size, count,
-                      cfg_.hidden_size, cfg_.rms_norm_eps, stream_);
-  };
-  compute(0, dec, true);
-  compute(dec, T - dec, false);
-  pre_cur_ = pre_nxt_;
-  pre_nxt_ = pre_cur_ == pre_a_ ? pre_b_ : pre_a_;
+  mhc_site_rows(streams, w, ln, 0, T, decode ? T : decode_prefix);
+  swap_pre();
 }
 
 void Dsv41Model::stream_update(const uint16_t* sublayer_out, int T) {
   join_comb();
   launch_mhc_stream_update_f32(post_f32_, comb_f32_, sublayer_out, cur_, nxt_, mhc_cfg_, T, stream_);
   std::swap(cur_, nxt_);
+}
+
+void Dsv41Model::update_decode_site(const uint16_t* sublayer, const GlmMhcWeights& w, const uint16_t* ln, int T) {
+  if (!decode_mhc_fused_ || cfg_.hidden_size != 5120 || T > 16) {
+    stream_update(sublayer, T);
+    mhc_site(cur_, w, ln, T, true);
+    return;
+  }
+  join_comb();
+  const MhcDecodeUpdate update{post_f32_, comb_f32_, sublayer, nxt_};
+  MhcSinglePass sp{pre_cur_, pre_nxt_, post_f32_};
+  sp.decode_update = &update;
+  mhc_site_fused(cur_, w, ln, 0, T, sp);
+  std::swap(cur_, nxt_);
+  swap_pre();
 }
 
 // The fused decode site (model.hpp). DeepSeek-V4's decode form, 2026-10-19:
@@ -1091,6 +1297,9 @@ void Dsv41Model::mhc_site_fused(const uint16_t* streams, const GlmMhcWeights& w,
   const size_t H = static_cast<size_t>(cfg_.hidden_size);
   sp.comb_f32 = nullptr;  // the deferred comb exports it
   sp.one_round_norm = true;
+  // The fused decode finish writes x_ directly. Its unused collapse
+  // buffer can hold the projection partials, including on mixed batches.
+  if (H == 5120) sp.decode_partials = reinterpret_cast<float*>(collapsed_ + r * H);
   float* logits = mhc_logits_ + r * mhc_cfg_.coeff_rows();
   const bool deferred = launch_mhc_compute_normed(streams + r * 4 * H, w, mhc_cfg_, nullptr, post_bf16_ + r * 4,
                                                   comb_bf16_ + r * 16, logits, ln, x_ + r * H, cfg_.rms_norm_eps,
@@ -1136,10 +1345,15 @@ void Dsv41Model::mhc_site_rows(const uint16_t* streams, const GlmMhcWeights& w, 
       mhc_site_fused(streams, w, ln, r, count, sp);
       return;
     }
-    (void)launch_mhc_compute_normed(streams + r * 4 * H, w, mhc_cfg_, collapsed_ + r * H,
-                                    post_bf16_ + r * 4, comb_bf16_ + r * 16,
-                                    mhc_logits_ + r * mhc_cfg_.coeff_rows(), nullptr, nullptr,
-                                    cfg_.rms_norm_eps, count, stream_, nullptr, false, &sp, false);
+    const bool projected = !decoder && prefill_act_native_ &&
+        launch_mhc_prefill_update_site(streams + r * 4 * H, nullptr, nullptr, w, mhc_cfg_, collapsed_ + r * H,
+                                       post_bf16_ + r * 4, comb_bf16_ + r * 16,
+                                       mhc_logits_ + r * mhc_cfg_.coeff_rows(), sp, count, stream_);
+    if (!projected)
+      (void)launch_mhc_compute_normed(streams + r * 4 * H, w, mhc_cfg_, collapsed_ + r * H,
+                                      post_bf16_ + r * 4, comb_bf16_ + r * 16,
+                                      mhc_logits_ + r * mhc_cfg_.coeff_rows(), nullptr, nullptr,
+                                      cfg_.rms_norm_eps, count, stream_, nullptr, false, &sp, false);
     csa2_rmsnorm_bf16(collapsed_ + r * H, cfg_.hidden_size, ln, x_ + r * H, cfg_.hidden_size, count,
                       cfg_.hidden_size, cfg_.rms_norm_eps, stream_);
   };
@@ -1151,6 +1365,31 @@ void Dsv41Model::mhc_site_rows(const uint16_t* streams, const GlmMhcWeights& w, 
 void Dsv41Model::swap_pre() {
   pre_cur_ = pre_nxt_;
   pre_nxt_ = pre_cur_ == pre_a_ ? pre_b_ : pre_a_;
+}
+
+// The reduced output and the next site's weights are both available
+// here. Decoder rows at the start of a mixed batch keep the same arithmetic
+// as isolated decode. The caller swaps streams and pre after both blocks.
+void Dsv41Model::update_site_rows(const uint16_t* sublayer_out, const GlmMhcWeights& w, const uint16_t* ln,
+                                   int first, int rows, int decode_prefix) {
+  const int H = cfg_.hidden_size;
+  const int dec = std::clamp(decode_prefix - first, 0, rows);
+  const int count = rows - dec;
+  const size_t r = static_cast<size_t>(first + dec);
+  if (prefill_act_native_ && count > 0) {
+    join_comb();
+    MhcSinglePass sp{pre_cur_ + r * 4, pre_nxt_ + r * 4, post_f32_ + r * 4, comb_f32_ + r * 16};
+    if (launch_mhc_prefill_update_site(cur_ + r * 4 * H, sublayer_out + r * H, nxt_ + r * 4 * H,
+                                       w, mhc_cfg_, collapsed_ + r * H, post_bf16_ + r * 4, comb_bf16_ + r * 16,
+                                       mhc_logits_ + r * mhc_cfg_.coeff_rows(), sp, count, stream_)) {
+      csa2_rmsnorm_bf16(collapsed_ + r * H, H, ln, x_ + r * H, H, count, H, cfg_.rms_norm_eps, stream_);
+      rows = dec;
+    }
+  }
+  if (rows > 0) {
+    update_rows(sublayer_out, first, rows);
+    mhc_site_rows(nxt_, w, ln, first, rows, decode_prefix);
+  }
 }
 
 void Dsv41Model::update_rows(const uint16_t* sublayer_out, int r0, int rows) {
@@ -1183,10 +1422,11 @@ bool Dsv41Model::begin_fold_after(uint16_t* buf, int r0, int n, cudaEvent_t read
   return false;
 }
 
-// Block B's deferred MoE fold begins — behind whatever the caller enqueued
-// since its accumulation (the next layer's block-A site and attention).
+// A consumer needs the updated streams before the next attention site.
+// Update A first so that B's deferred fold can overlap that work.
 void Dsv41Model::begin_pending_fold() {
   if (!ffn_b_pending_ || ffn_b_begun_) return;
+  update_rows(y_, 0, overlap_ta_);
   ffn_b_begun_ = begin_fold_after(y_, overlap_ta_, overlap_rows_ - overlap_ta_, ov_ev_[3]);
   if (!ffn_b_begun_) {  // folded in place: landed now
     update_rows(y_, overlap_ta_, overlap_rows_ - overlap_ta_);
@@ -1199,10 +1439,11 @@ void Dsv41Model::begin_pending_fold() {
 // staged ahead (run_rows named them), behind the conversion that read the
 // channel — a chunk is never gathered over rows another still reads.
 void Dsv41Model::prestage_after_embed(int table_index) {
-  if (!engram_ || prestage_due_.ids == nullptr || table_index + 1 != static_cast<int>(cfg_.engram_layer_ids.size())) return;
+  if (!engram_ || table_index + 1 != static_cast<int>(cfg_.engram_layer_ids.size())) return;
   const PrestageDue d = prestage_due_;
   prestage_due_ = {};
-  engram_->prestage(d.ids, d.rows, d.pos0, d.req, d.prefix, d.n_prefix, stream_);
+  if (!d.group.empty()) engram_->prestage(d.group, stream_);
+  else if (d.ids) engram_->prestage(d.ids, d.rows, d.pos0, d.req, d.prefix, d.n_prefix, stream_);
 }
 
 // Block B's outstanding MoE fold lands: its stream update, the swap.
@@ -1240,6 +1481,262 @@ int Dsv41Model::overlap_boundary(int T, const WalkRows& rows) const {
   return best;
 }
 
+void Dsv41Model::enqueue_attention_rows(const WalkRows& rows, int r0, int n, int decode_prefix, int tail,
+                                        size_t packet_words, const Csa2PrefillBlock* owned) {
+  const int H = cfg_.hidden_size;
+  const auto* input = x_ + static_cast<size_t>(r0) * H;
+  const size_t stride = packet_words ? packet_words : H;
+  if (rows.num_spans == 0) {
+    if (!csa2_->prepare(n)) throw std::runtime_error("run_rows: CSA2 GEMM plans unavailable");
+    csa2_->enqueue_prefill(input, pool_, rows.req, rows.pos0 + r0, n, y_ + static_cast<size_t>(r0) * H,
+                           stream_, rows.window_floor, rows.publish, r0, packet_words, owned);
+    return;
+  }
+  int span0 = 0;
+  if (rows.decode_spans) {
+    // The decode prefix, whole, at block A's start (overlap_boundary keeps it there).
+    if (r0 == 0) {
+      if (!csa2_->prepare(decode_prefix)) throw std::runtime_error("mixed CSA2 plans unavailable");
+      csa2_->enqueue_decode(x_, pool_, rows.req_ids, rows.pos, rows.spans, rows.decode_spans, decode_prefix, y_,
+                            stream_, (rows.snapshots && tail >= 0) ? spec_tails(tail, 0) : nullptr);
+    }
+    span0 = decode_prefix;
+  }
+  for (int s = rows.decode_spans; s < rows.num_spans; ++s) {
+    const int len = rows.span_lens[s];
+    const int lo = std::max(span0, r0), hi = std::min(span0 + len, r0 + n);
+    if (hi > lo) {
+      if (!csa2_->prepare(hi - lo)) throw std::runtime_error("run_rows: CSA2 GEMM plans unavailable");
+      const int64_t floor = rows.span_floor ? rows.span_floor[s] : rows.window_floor;
+      csa2_->enqueue_prefill(input + static_cast<size_t>(lo - r0) * stride, pool_, rows.span_reqs[s],
+                             rows.span_pos0[s] + (lo - span0), hi - lo, y_ + static_cast<size_t>(lo) * H, stream_,
+                             floor, rows.publish, lo, packet_words, owned);
+    }
+    span0 += len;
+  }
+}
+
+void Dsv41Model::enqueue_layer_sharded(const Dsv41LayerResident& r, int layer, int T, const WalkRows& rows,
+                                       const Dsv41PrefillShards& plan, bool flush) {
+  build_layer_objects(r);
+  const int H = cfg_.hidden_size;
+  for (cudaEvent_t& e : ov_ev_)
+    if (e == nullptr) DGPP_CUDA_OK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
+
+  // Submit the second block's work before waiting for the first. The
+  // synchronous bulk reducer has no stream of its own and only touches
+  // the block whose production event we have waited for.
+  const auto record = [&](int event) { DGPP_CUDA_OK(cudaEventRecord(ov_ev_[event], stream_)); };
+  const auto wait = [&](int event) {
+    boundary_->settle();
+    DGPP_CUDA_OK(cudaEventSynchronize(ov_ev_[event]));
+  };
+  const auto scatter = [&](int block) {
+    const auto& b = plan.blocks[block];
+    wait(2 + block);
+    if (!plan.bulk->reduce_scatter(y_ + static_cast<size_t>(b.first) * H, b.count, H))
+      throw std::logic_error("prefill: planned reduce-scatter unavailable");
+  };
+  const auto gather = [&](int block, uint16_t* input, size_t width) {
+    const int n = plan.blocks[block].count;
+    wait(block);
+    const bool ok = width ? plan.bulk->all_gather_packed(input, n, H, width) : plan.bulk->all_gather(input, n, H);
+    if (!ok) throw std::logic_error("prefill: planned all-gather unavailable");
+  };
+  const auto site = [&](int block, const GlmMhcWeights& w, const uint16_t* ln, bool update) {
+    for (auto [first, count] : plan.blocks[block].owned) {
+      if (update)
+        update_site_rows(y_, w, ln, first, count, 0);
+      else
+        mhc_site_rows(cur_, w, ln, first, count, 0);
+    }
+  };
+
+  // The gate consumes the previous streams, so its predecessor already
+  // applied the pending FFN update. The projection is tensor parallel.
+  if (r.engram.present) {
+    engram_->embed(r.engram.table_index, T, stream_);
+    prestage_after_embed(r.engram.table_index);
+    const auto ew = engram_view(r.engram);
+    auto* kv = engram_->kv_partial();
+    // The stripe owner depends on the row width. Projecting one
+    // H-wide plane at a time gives every key and the value the same
+    // owner as its residual row. Start the next projection before
+    // waiting for the current one, then reuse its event two planes later.
+    const bool planar = prefill_dense_tile_ && !ew.wkv_x.tiles && H % 32 == 0 && engram_->width_local() % 32 == 0;
+    if (planar) {
+      const auto scatter_plane = [&](int plane) {
+        wait(plane % 2);
+        auto* base = kv + static_cast<size_t>(plane) * T * H;
+        for (const auto& b : plan.blocks)
+          if (!plan.bulk->reduce_scatter(base + static_cast<size_t>(b.first) * H, b.count, H))
+            throw std::logic_error("prefill: planned Engram reduce-scatter unavailable");
+      };
+      for (int i = 0; i <= cfg_.hc_mult; ++i) {
+        engram_->project_plane(ew, T, i, stream_, prefill_act_native_);
+        record(i % 2);
+        if (i) scatter_plane(i - 1);
+      }
+      scatter_plane(cfg_.hc_mult);
+    } else {
+      engram_->project(ew, T, kv, stream_, prefill_dense_tile_, 0, prefill_act_native_);
+      fold(kv, T, (cfg_.hc_mult + 1) * H, false);
+    }
+    for (const auto& b : plan.blocks) {
+      for (auto [first, count] : b.owned) {
+        const size_t off = static_cast<size_t>(first) * H;
+        const auto* sub = kv + (planar ? off : (cfg_.hc_mult + 1) * off);
+        engram_->gate(ew, cur_ + 4 * off, sub, count, stream_, planar ? T : 0, first);
+      }
+    }
+  }
+
+  GlmMhcWeights aw;
+  aw.fn = r.mhc.attn_fn;
+  aw.base = r.mhc.attn_base;
+  aw.scale = r.mhc.attn_scale;
+  const bool pending = layer > 0 && !r.engram.present;
+  // Each block keeps its original base. The owner visits ranges in
+  // increasing order, so a shorter record can only overwrite rows
+  // whose normalized hidden states have already been consumed.
+  const bool local = plan.local_queries;
+  const size_t words = csa2_->projection_words(rows.publish, local);
+  const size_t width = words < static_cast<size_t>(H) ? words : 0;
+  if (local && !width) throw std::logic_error("prefill: unavailable key projection format");
+  int query = 0;
+  for (int i = 0; i < 2; ++i) {
+    // The previous MoE's second block can reduce while this block's
+    // predecessor computes its residual and attention projections.
+    if (i == 1 && pending) scatter(1);
+    site(i, aw, r.attn_norm, pending);
+    if (width) {
+      const auto& b = plan.blocks[i];
+      auto* base = x_ + static_cast<size_t>(b.first) * H;
+      for (auto [first, count] : b.owned) {
+        if (!csa2_->prepare(count)) throw std::runtime_error("prefill: CSA2 projection plans unavailable");
+        csa2_->project_prefill(x_ + static_cast<size_t>(first) * H, count, base + (first - b.first) * width,
+                               rows.publish, stream_, local ? query : -1);
+        query += count;
+      }
+    }
+    record(i);
+  }
+  swap_pre();
+  if (pending) std::swap(cur_, nxt_);
+  for (int i = 0; i < 2; ++i) {
+    const auto& b = plan.blocks[i];
+    gather(i, x_ + static_cast<size_t>(b.first) * H, width);
+    if (local) {
+      const int begin = i ? plan.second_query : 0;
+      const int end = i ? query : plan.second_query;
+      const Csa2PrefillBlock block{prefill_heads_.at(layer), std::span(plan.queries).subspan(begin, end - begin),
+                                   prefill_heads_.indices() + begin, begin};
+      csa2_->project_owned_queries(block, stream_);
+      enqueue_attention_rows(rows, b.first, b.count, 0, -1, width, &block);
+      csa2_->project_owned_outputs(block, y_, stream_);
+    } else {
+      enqueue_attention_rows(rows, b.first, b.count, 0, -1, width);
+      record(2 + i);
+    }
+  }
+
+  GlmMhcWeights fw;
+  fw.fn = r.mhc.ffn_fn;
+  fw.base = r.mhc.ffn_base;
+  fw.scale = r.mhc.ffn_scale;
+  // The first packed block occupies less space than its consumed
+  // attention output. The second follows it on the same stream, so it
+  // can reuse the rest of y_ once both blocks have finished reading it.
+  static_assert(sizeof(FlashMoeRow) <= FlashMoeRow::hidden * sizeof(uint16_t));
+  auto* packed = moe_->can_pack_prefill() ? reinterpret_cast<FlashMoeRow*>(y_) : nullptr;
+  for (int i = 0; i < 2; ++i) {
+    if (!local) scatter(i);
+    site(i, fw, r.ffn_norm, true);
+    if (packed) {
+      for (auto [first, count] : plan.blocks[i].owned)
+        moe_->pack_prefill_rows(x_, packed, first, count, stream_);
+    }
+    record(i);
+  }
+  swap_pre();
+  std::swap(cur_, nxt_);
+  for (int i = 0; i < 2; ++i) {
+    const auto& b = plan.blocks[i];
+    if (packed) {
+      constexpr size_t expert_words = sizeof(FlashMoeRow) / sizeof(uint16_t);
+      gather(i, y_ + b.first * expert_words, expert_words);
+    } else {
+      gather(i, x_ + static_cast<size_t>(b.first) * H, 0);
+      moe_->route_prefill_rows(x_, b.first, b.count, stream_);
+    }
+  }
+  // Run the experts just once for both blocks to preserve weight reuse.
+  if (packed)
+    moe_->enqueue_packed_prefill(packed, T, stream_);
+  else
+    moe_->enqueue_prefill_phased(x_, T, stream_, 0, y_, rows.pos);
+  // Both input gathers have consumed events 0 and 1. Reuse them
+  // alongside event 2 to send the first block as its rows become ready.
+  const Dsv41PrefillShards::Range whole{0, plan.blocks[0].count};
+  std::span<const Dsv41PrefillShards::Range> transfers{&whole, 1};
+  if (local && packed && !plan.first_transfers.empty()) transfers = plan.first_transfers;
+  int event = 0;
+  for (auto [first, count] : transfers) {
+    moe_->accumulate_prefill_rows(y_, T, first, count, stream_, 0);
+    record(event++);
+  }
+  const auto& last = plan.blocks[1];
+  moe_->accumulate_prefill_rows(y_, T, last.first, last.count, stream_, 0);
+  record(3);
+  event = 0;
+  for (auto [first, count] : transfers) {
+    wait(event++);
+    if (!plan.bulk->reduce_scatter(y_ + static_cast<size_t>(first) * H, count, H))
+      throw std::logic_error("prefill: planned expert reduce-scatter unavailable");
+  }
+  const auto& gates = cfg_.engram_layer_ids;
+  if (flush || std::find(gates.begin(), gates.end(), layer + 1) != gates.end()) {
+    scatter(1);
+    for (const auto& b : plan.blocks)
+      for (auto [first, count] : b.owned) update_rows(y_, first, count);
+    std::swap(cur_, nxt_);
+  }
+}
+
+void Dsv41Model::gather_decoder_inputs(const Dsv41PrefillShards& plan, const GlmMhcWeights& aw, const uint16_t* ln) {
+  const size_t H = cfg_.hidden_size;
+  // The published KV needs every normalized row. The decoder itself
+  // only uses the retained windows, including their original FP32
+  // coefficients. Exchange those bytes without a numeric reduction.
+  for (const auto& b : plan.blocks)
+    for (auto [first, count] : b.owned) mhc_site_rows(cur_, aw, ln, first, count, 0);
+  DGPP_CUDA_OK(cudaStreamSynchronize(stream_));
+  for (const auto& b : plan.blocks) {
+    if (!plan.bulk->all_gather(x_ + static_cast<size_t>(b.first) * H, b.count, H))
+      throw std::logic_error("prefill: cannot gather encoder rows");
+  }
+  const size_t pitch = plan.stride * sizeof(uint16_t);
+  DGPP_CUDA_OK(cudaMemsetAsync(y_, 0, plan.records * pitch, stream_));
+  const auto copy = [&](bool unpack) {
+    for (const auto& t : plan.tails) {
+      if (!unpack && !t.local) continue;
+      auto* buf = y_ + t.packed * plan.stride;
+      const auto move = [&](void* packed, void* rows, size_t width) {
+        DGPP_CUDA_OK(cudaMemcpy2DAsync(unpack ? rows : packed, unpack ? width : pitch,
+                                      unpack ? packed : rows, unpack ? pitch : width,
+                                      width, t.count, cudaMemcpyDeviceToDevice, stream_));
+      };
+      move(buf, cur_ + t.first * 4 * H, 4 * H * sizeof(uint16_t));
+      move(buf + 4 * H, pre_cur_ + t.first * 4, 4 * sizeof(float));
+    }
+  };
+  copy(false);
+  DGPP_CUDA_OK(cudaStreamSynchronize(stream_));
+  if (!plan.bulk->all_gather(y_, plan.records, plan.stride))
+    throw std::logic_error("prefill: cannot gather decoder windows");
+  copy(true);
+}
+
 void Dsv41Model::enqueue_layer_overlap(const Dsv41LayerResident& r, int layer, int T, int TA, const WalkRows& rows,
                                        bool flush) {
   const int H = cfg_.hidden_size;
@@ -1259,15 +1756,13 @@ void Dsv41Model::enqueue_layer_overlap(const Dsv41LayerResident& r, int layer, i
   };
   // Engram, by row block (2026-10-19): the projection per block, block
   // A's fold under B's projection, block B's fold under A's gate and
-  // attention; A's gate reads A's streams (in nxt_ while the previous
-  // layer's block-B fold is pending), B's gate after that fold lands and
-  // before B's attention site — the two folds of (hc + 1) x hidden per
-  // row were the walk's longest synchronous ones (31 ms each at 4,096
-  // rows). The rows are the same rows: bitwise the one-block form.
+  // attention. Finish both residual updates from the previous layer
+  // before either gate reads the streams.
   bool engram_split = false, engram_fold_b = false;
   Dsv41EngramLayerWeights ew;
-  uint16_t* engram_kv = engram_kv_;
+  uint16_t* engram_kv = nullptr;
   if (r.engram.present) {
+    engram_kv = engram_->kv_partial();
     engram_->embed(r.engram.table_index, T, stream_);
     prestage_after_embed(r.engram.table_index);
     ew = engram_view(r.engram);
@@ -1301,10 +1796,12 @@ void Dsv41Model::enqueue_layer_overlap(const Dsv41LayerResident& r, int layer, i
   aw.fn = r.mhc.attn_fn;
   aw.base = r.mhc.attn_base;
   aw.scale = r.mhc.attn_scale;
-  // Block A's streams are updated (in nxt_) while block B's wait for the
-  // previous layer's MoE fold; on an Engram layer B's wait for their gate.
+  // A's MoE output has already been reduced. Both updates were deferred
+  // so each can project the next attention site as it writes the streams.
+  // Engram gates and DSpark taps above require the streams first, so
+  // they have already flushed the pending pair.
   if (ffn_b_pending_)
-    mhc_site_rows(nxt_, aw, r.attn_norm, 0, TA, decode_prefix);
+    update_site_rows(y_, aw, r.attn_norm, 0, TA, decode_prefix);
   else if (engram_split)
     mhc_site_rows(cur_, aw, r.attn_norm, 0, TA, decode_prefix);
   else
@@ -1317,52 +1814,22 @@ void Dsv41Model::enqueue_layer_overlap(const Dsv41LayerResident& r, int layer, i
   // the block boundary cuts runs in two calls, the second from a row of
   // its request's block grid — as at any chunk cut; its selection state
   // lives at its own row base, as a span's does).
-  const auto attention = [&](int r0, int n) {
-    if (rows.num_spans == 0) {
-      if (!csa2_->prepare(n)) throw std::runtime_error("run_rows: CSA2 GEMM plans unavailable");
-      csa2_->enqueue_prefill(x_ + static_cast<size_t>(r0) * H, pool_, rows.req, rows.pos0 + r0, n,
-                             attn_out + static_cast<size_t>(r0) * H, stream_, rows.window_floor, rows.publish, r0);
-      return;
-    }
-    int span0 = 0;
-    if (rows.decode_spans) {
-      // The decode prefix, whole, at block A's start (overlap_boundary keeps it there).
-      if (r0 == 0) {
-        if (!csa2_->prepare(decode_prefix)) throw std::runtime_error("mixed CSA2 plans unavailable");
-        csa2_->enqueue_decode(x_, pool_, rows.req_ids, rows.pos, rows.spans, rows.decode_spans, decode_prefix, attn_out,
-                              stream_, (rows.snapshots && tail >= 0) ? spec_tails(tail, 0) : nullptr);
-      }
-      span0 = decode_prefix;
-    }
-    for (int s = rows.decode_spans; s < rows.num_spans; ++s) {
-      const int len = rows.span_lens[s];
-      const int lo = std::max(span0, r0), hi = std::min(span0 + len, r0 + n);
-      if (hi > lo) {
-        if (!csa2_->prepare(hi - lo)) throw std::runtime_error("run_rows: CSA2 GEMM plans unavailable");
-        const int64_t floor = rows.span_floor ? rows.span_floor[s] : rows.window_floor;
-        csa2_->enqueue_prefill(x_ + static_cast<size_t>(lo) * H, pool_, rows.span_reqs[s],
-                               rows.span_pos0[s] + (lo - span0), hi - lo, attn_out + static_cast<size_t>(lo) * H, stream_,
-                               floor, rows.publish, lo);
-      }
-      span0 += len;
-    }
-  };
-  attention(0, TA);
+  enqueue_attention_rows(rows, 0, TA, decode_prefix, tail);
   DGPP_CUDA_OK(cudaEventRecord(ov_ev_[0], stream_));  // A's attention
-  const bool site_b_later = ffn_b_pending_ || engram_split;
   if (ffn_b_pending_) {
-    // The previous layer's block-B fold, begun behind A's site and attention
-    // and landed while they run.
-    flush_overlap();
+    end_fold(begin_fold_after(y_, TA, TB, ov_ev_[3]));
+    update_site_rows(y_, aw, r.attn_norm, TA, TB, decode_prefix);
+    std::swap(cur_, nxt_);
+    ffn_b_pending_ = false;
   }
   if (engram_split) {
     if (engram_fold_b) boundary_->end_async();
     engram_->gate(ew, cur_ + static_cast<size_t>(TA) * 4 * H, engram_kv + static_cast<size_t>(TA) * (cfg_.hc_mult + 1) * H,
-                  TB, stream_);
+                  TB, stream_, 0, TA);
+    mhc_site_rows(cur_, aw, r.attn_norm, TA, TB, decode_prefix);
   }
-  if (site_b_later) mhc_site_rows(cur_, aw, r.attn_norm, TA, TB, decode_prefix);
   swap_pre();  // the attention site's coefficients stand for every row
-  attention(TA, TB);
+  enqueue_attention_rows(rows, TA, TB, decode_prefix, tail);
   DGPP_CUDA_OK(cudaEventRecord(ov_ev_[1], stream_));  // B's attention
   const bool fold_a = begin_fold_after(attn_out, 0, TA, ov_ev_[0]);  // under B's attention
   end_fold(fold_a);
@@ -1371,14 +1838,12 @@ void Dsv41Model::enqueue_layer_overlap(const Dsv41LayerResident& r, int layer, i
   fw.fn = r.mhc.ffn_fn;
   fw.base = r.mhc.ffn_base;
   fw.scale = r.mhc.ffn_scale;
-  update_rows(attn_out, 0, TA);
-  mhc_site_rows(nxt_, fw, r.ffn_norm, 0, TA, decode_prefix);
+  update_site_rows(attn_out, fw, r.ffn_norm, 0, TA, decode_prefix);
   moe_->route_prefill_rows(x_, 0, TA, stream_);
   const bool fold_b = begin_fold_after(attn_out, TA, TB, ov_ev_[1]);  // under A's site and router
   end_fold(fold_b);
-  update_rows(attn_out, TA, TB);
+  update_site_rows(attn_out, fw, r.ffn_norm, TA, TB, decode_prefix);
   std::swap(cur_, nxt_);
-  mhc_site_rows(cur_, fw, r.ffn_norm, TA, TB, decode_prefix);
   moe_->route_prefill_rows(x_, TA, TB, stream_);
   swap_pre();
   // The expert chain over every row (its cost is the weights it decodes);
@@ -1391,10 +1856,8 @@ void Dsv41Model::enqueue_layer_overlap(const Dsv41LayerResident& r, int layer, i
   DGPP_CUDA_OK(cudaEventRecord(ov_ev_[3], stream_));  // B's accumulation
   const bool ffn_a = begin_fold_after(ffn_out, 0, TA, ov_ev_[2]);  // under B's accumulation
   end_fold(ffn_a);
-  // Block A's update; block B's fold pending — begun behind the next
-  // layer's block-A site and attention, or landed here: the walk's last
-  // layer of this shape.
-  update_rows(ffn_out, 0, TA);
+  // Keep the reduced A rows and B's pending fold until the next site
+  // or a consumer of the streams. Both blocks still read from cur_.
   ffn_b_pending_ = true;
   ffn_b_begun_ = false;
   overlap_rows_ = T;
@@ -1402,19 +1865,27 @@ void Dsv41Model::enqueue_layer_overlap(const Dsv41LayerResident& r, int layer, i
   if (flush) flush_overlap();
 }
 
-void Dsv41Model::enqueue_layer(const Dsv41LayerResident& r, int layer, int T, const WalkRows& rows) {
+void Dsv41Model::enqueue_layer(const Dsv41LayerResident& r, int layer, int T, const WalkRows& rows,
+                              const uint16_t** pending_ffn) {
   const int H = cfg_.hidden_size;
   const int decode_prefix = rows.decode_spans
       ? std::accumulate(rows.span_lens, rows.span_lens + rows.decode_spans, 0) : 0;
   build_layer_objects(r);
   const bool pf = prefetching(rows.decode);
+  const int tap = mtp_ ? target_ordinal(layer) : -1;
+  // Engram and draft taps consume the updated residual before attention.
+  const uint16_t* previous = pending_ffn ? *pending_ffn : nullptr;
+  if (previous && (r.engram.present || tap >= 0)) {
+    stream_update(previous, T);
+    previous = nullptr;
+  }
   // Engram: the hashed rows (staged at the walk's start) gate the streams
   // before this layer's coefficients read them.
   if (r.engram.present) {
     engram_->embed(r.engram.table_index, T, stream_);
     prestage_after_embed(r.engram.table_index);
     const Dsv41EngramLayerWeights ew = engram_view(r.engram);
-    uint16_t* kv = stage(engram_kv_, T, 5 * H, rows.capture);
+    uint16_t* kv = stage(engram_->kv_partial(), T, 5 * H, rows.capture);
     engram_->project(ew, T, kv, stream_, /*prefill_tile=*/!rows.decode && prefill_dense_tile_, 0,
                      !rows.decode && prefill_act_native_);
     if (pf) {  // this layer's attention side under the Engram fold
@@ -1426,19 +1897,19 @@ void Dsv41Model::enqueue_layer(const Dsv41LayerResident& r, int layer, int T, co
   }
   // DSpark: the target layers' attention INPUT, its stream mean, per row
   // into [h_t1 | h_t2 | h_t3] (the reference reads it before the layer).
-  if (mtp_) {
-    const int ord = target_ordinal(layer);
-    if (ord >= 0)
-      dsv41_stream_mean_bf16(cur_, 4, H, T, main_hidden_ + static_cast<size_t>(ord) * H,
-                             static_cast<int64_t>(targets_) * H, stream_);
-  }
+  if (tap >= 0)
+    dsv41_stream_mean_bf16(cur_, 4, H, T, main_hidden_ + static_cast<size_t>(tap) * H,
+                           static_cast<int64_t>(targets_) * H, stream_);
   const bool draft = cfg_.is_draft(layer);
   // ---- the attention site ----------------------------------------------------
   GlmMhcWeights aw;
   aw.fn = r.mhc.attn_fn;
   aw.base = r.mhc.attn_base;
   aw.scale = r.mhc.attn_scale;
-  mhc_site(cur_, aw, r.attn_norm, T, rows.decode, decode_prefix);
+  if (previous)
+    update_decode_site(previous, aw, r.attn_norm, T);
+  else
+    mhc_site(cur_, aw, r.attn_norm, T, rows.decode, decode_prefix);
   const auto grab = [&](const uint16_t* p, size_t n) {
     std::vector<uint16_t> v(n);
     DGPP_CUDA_OK(cudaStreamSynchronize(stream_));
@@ -1450,11 +1921,12 @@ void Dsv41Model::enqueue_layer(const Dsv41LayerResident& r, int layer, int T, co
   uint16_t* attn_out = stage(y_, T, H, rows.capture);
   if (!csa2_->prepare(T)) throw std::runtime_error("run_rows: CSA2 GEMM plans unavailable");
   const int tail = tail_ordinal(layer);
+  const auto columns = rows.capture && rows.decode ? decode_columns(T) : Dsv41DecodeColumns{};
   if (draft) {
-    csa2_->enqueue_draft_block(x_, pool_, rows.req_ids, rows.pos, T, cfg_.dspark_block_size, attn_out, stream_);
+    csa2_->enqueue_draft_block(x_, pool_, rows.req_ids, rows.pos, T, T / rows.num_requests, attn_out, stream_, columns);
   } else if (rows.decode) {
     csa2_->enqueue_decode(x_, pool_, rows.req_ids, rows.pos, rows.spans, rows.num_requests, T, attn_out, stream_,
-                          (rows.snapshots && tail >= 0) ? spec_tails(tail, 0) : nullptr, pf);
+                          (rows.snapshots && tail >= 0) ? spec_tails(tail, 0) : nullptr, pf, columns);
   } else if (rows.num_spans > 0) {
     int row0 = 0;
     if (rows.decode_spans) {
@@ -1478,14 +1950,19 @@ void Dsv41Model::enqueue_layer(const Dsv41LayerResident& r, int layer, int T, co
   if (pf) prefetch_ffn_side(r, T);
   fold(attn_out, T, H, rows.capture);  // block boundary 1: wo_b's partial
   if (debug_capture_) cap.attn_out = grab(attn_out, static_cast<size_t>(T) * H);
-  stream_update(attn_out, T);
-  if (debug_capture_) cap.streams_after_attn = grab(cur_, static_cast<size_t>(T) * 4 * H);
   // ---- the MoE site ------------------------------------------------------------
   GlmMhcWeights fw;
   fw.fn = r.mhc.ffn_fn;
   fw.base = r.mhc.ffn_base;
   fw.scale = r.mhc.ffn_scale;
-  mhc_site(cur_, fw, r.ffn_norm, T, rows.decode, decode_prefix);
+  if (rows.decode) {
+    update_decode_site(attn_out, fw, r.ffn_norm, T);
+  } else {
+    update_site_rows(attn_out, fw, r.ffn_norm, 0, T, decode_prefix);
+    std::swap(cur_, nxt_);
+    swap_pre();
+  }
+  if (debug_capture_) cap.streams_after_attn = grab(cur_, static_cast<size_t>(T) * 4 * H);
   if (debug_capture_) cap.x_ffn = grab(x_, static_cast<size_t>(T) * H);
   uint16_t* ffn_out = stage(y_, T, H, rows.capture);
   if (draft)
@@ -1505,8 +1982,24 @@ void Dsv41Model::enqueue_layer(const Dsv41LayerResident& r, int layer, int T, co
   }
   fold(ffn_out, T, H, rows.capture);  // block boundary 2: the sliced experts
   if (debug_capture_) cap.ffn_out = grab(ffn_out, static_cast<size_t>(T) * H);
-  stream_update(ffn_out, T);
+  if (pending_ffn)
+    *pending_ffn = ffn_out;
+  else
+    stream_update(ffn_out, T);
   if (debug_capture_) debug_sites_.push_back(std::move(cap));
+}
+
+int Dsv41Model::prefill_snapshot_suffix(const Base::PrefillCursor& cursor, int64_t begin, int64_t rows,
+                                        int64_t budget) const {
+  const bool can_combine = cfg_.weights_exl3 ? cfg_.rank_blocked_exl3() : prefill_act_native_;
+  if (active_images_ || !prefill_bounded_ || !can_combine || cursor.cuts.empty() || cursor.cuts.back() != begin + rows)
+    return 0;
+  const int64_t cut = cursor.cuts.back(), tail = cursor.end - cut;
+  if (tail <= 0 || tail >= kBlockTokens || cut % kBlockTokens ||
+      rows < cfg_.sliding_window || rows + tail > budget || rows + tail > max_tokens_ ||
+      cfg_.sliding_window + tail > csa2_cfg_.ring_slots || !cursor.closes_span(cut))
+    return 0;
+  return static_cast<int>(tail);
 }
 
 bool Dsv41Model::prefill_batch_fits(const RowRun& run) const {
@@ -1514,14 +2007,41 @@ bool Dsv41Model::prefill_batch_fits(const RowRun& run) const {
   int rows = run.decode_rows();
   for (int sp = run.decode_spans; sp < run.num_spans; ++sp) {
     if (run.span_last_chunk && !run.span_last_chunk[sp]) continue;
-    const int carried = !run.span_first_chunk || run.span_first_chunk[sp] ? 0
-        : prefill_tails_.at(static_cast<size_t>(run.span_reqs[sp])).rows;
-    rows += std::min(cfg_.sliding_window, carried + run.span_lens[sp]);
+    const int carried = !run.span_first_chunk || run.span_first_chunk[sp]
+                            ? 0
+                            : prefill_tails_.at(static_cast<size_t>(run.span_reqs[sp])).rows;
+    const int suffix = run.span_suffix ? run.span_suffix[sp] : 0;
+    rows += std::min(cfg_.sliding_window + suffix, carried + run.span_lens[sp]);
   }
   return rows <= max_tokens_;
 }
 
-Dsv41Model::Outputs Dsv41Model::run_rows(const RowRun& run) {
+Dsv41Model::Outputs Dsv41Model::run_prefill_group(const RowRun& run, const std::vector<PrefillCursor*>& cursors,
+                                                   const std::vector<int64_t>& budgets) {
+  if (!engram_ || !Dsv41EngramLayer::prestage_enabled()) return run_rows(run);
+  const int history = cfg_.engram_max_ngram_size - 1;
+  std::vector<Dsv41EngramChunk> current, next;
+  for (size_t i = 0; i < cursors.size(); ++i) {
+    const auto& c = *cursors[i];
+    const auto chunk = [&](int64_t begin, int rows) {
+      const auto* ids = c.ids + (begin - c.start);
+      return Dsv41EngramChunk{ids, rows, begin, c.req, begin - c.start >= history ? ids - history : nullptr};
+    };
+    current.push_back(chunk(c.next, run.span_lens[i]));
+    const int64_t begin = c.next + run.span_lens[i];
+    if (begin >= c.end) continue;
+    // Predict one more tick at today's budgets. A different budget,
+    // a new reader or a changed cut falls back to the regular gather.
+    const int64_t budget = budgets[i] ? budgets[i] : c.budget_tokens;
+    const int64_t end = c.predict_end(*this, begin, budget);
+    next.push_back(chunk(begin, static_cast<int>(end - begin)));
+  }
+  if (next.size() < 2) next.clear();
+  return run_rows(run, current, next);
+}
+
+Dsv41Model::Outputs Dsv41Model::run_rows(const RowRun& run, std::span<const Dsv41EngramChunk> current,
+                                         std::span<const Dsv41EngramChunk> next) {
   const int T = run.T, req = run.req;
   if (run.capture && loader_.residency() != Dsv41Residency::Resident)
     throw std::logic_error("run_rows: a capture needs a resident stack");
@@ -1539,28 +2059,49 @@ Dsv41Model::Outputs Dsv41Model::run_rows(const RowRun& run) {
   // the decode graph is kernels-only by contract).
   pre_cur_ = one_hot_;
   pre_nxt_ = pre_a_;
-  // The Engram staging forked before the first layer (both tables' rows
-  // gathered by the host while layer 0 runs); the contexts advance now.
+  // Hash all the rows against the incoming context. Wide verify passes
+  // can leave the disk idle for over 100 ms before the next draft. Move
+  // the second gather closer to its consumer to shorten the idle gap.
+  const bool stagger = run.capture && run.decode && stagger_engram(T);
+  if (active_images_) {
+    if (run.decode || run.capture || run.num_spans)
+      throw std::logic_error("DeepSeek image rows reached a non-scalar prefill walk");
+    stage_image_mask(run.pos0, T);
+  }
   if (engram_) {
     // A scalar prefill chunk names itself (its host ids, first position and
     // slot) so the stage can take the rows a prestage gathered ahead.
     // (one request's rows: the plain chunk, or the scheduler's one-span walk
     // without decoders — prefill_batch names both by the prompt's pointer).
-    const bool scalar_chunk = !run.decode && !run.capture && run.decode_spans == 0 && run.num_spans <= 1 &&
+    // Text-only prestage has no image mask or boundary history.
+    const bool scalar_chunk = !active_images_ && !run.decode && !run.capture && run.decode_spans == 0 && run.num_spans <= 1 &&
                               run.ids != nullptr;
     engram_->stage(in.tokens, T, in.req_ids, in.pos, in.spans, in.num_requests, d_ctx_, stream_,
-                   scalar_chunk ? run.ids : nullptr, run.pos0, req);
+                   scalar_chunk ? run.ids : nullptr, run.pos0, req, stagger, current,
+                   active_images_ ? image_mask_ : nullptr);
     engram_->context_rows(in.tokens, T, in.req_ids, in.pos, in.spans, in.num_requests, d_ctx_, spec_ctx_, stream_);
     // The next chunk's rows, gathered while this one runs (engine.ngram_prestage):
     // issued by the last Engram layer once its embed consumed the rows a
     // prestage may have staged for THIS chunk (the channel holds one chunk).
     const int n_prefix = cfg_.engram_max_ngram_size - 1;
     prestage_due_ = {};
+    prestage_due_.group = next;
     if (scalar_chunk && run.next_ids != nullptr && run.next_T > 0 && T >= n_prefix)
       prestage_due_ = {run.next_ids, run.next_T, run.next_pos0, req, run.ids + T - n_prefix, n_prefix};
   }
   gather_embedding(in.tokens, T, run.capture);
-  if (prefetching(run.decode)) prefetch_attention_side(0, T);
+  if (active_images_) apply_image_embeddings(run.pos0, T);
+  if (prefetching(run.decode)) {
+    // Choose the Light grid once for the target and its draft replay.
+    // Wider projection tiles leave less bandwidth for the side stream.
+    // The attention projections reach that point before the collectives.
+    if (world_ == 4 && cfg_.hidden_size == 5120 && prefill_act_native_ && !cfg_.weights_exl3) {
+      using Rate = PrefetchRate;
+      const auto boundary = T <= 8 ? Rate::Light24 : T <= 32 ? Rate::Light : Rate::Light8;
+      prefetch_.set_light_rates(boundary, T >= 20 ? Rate::Light8 : boundary);
+    }
+    prefetch_attention_side(0, T);
+  }
   Outputs out;
   const bool traces = !run.decode && route_traces_;
   const size_t K = static_cast<size_t>(cfg_.num_experts_per_tok);
@@ -1683,9 +2224,33 @@ Dsv41Model::Outputs Dsv41Model::run_rows(const RowRun& run) {
   const bool overlap_walk = fold_overlap_ && !run.decode && !run.capture && !capture_layers &&
                             debug_teacher_ == nullptr && !traces &&
                             (boundary_ != nullptr || fold_overlap_without_reducer_);
+  // A draft tap reads all four streams. Stay replicated if the
+  // encoder has such a tap, or if this is a mixed or diagnostic walk.
+  Dsv41PrefillShards shards;
+  const auto& taps = cfg_.dspark_target_layer_ids;
+  const int max_suffix =
+      run.span_suffix ? *std::max_element(run.span_suffix, run.span_suffix + run.num_spans) : 0;
+  const bool sharded =
+      overlap_walk && boundary_ && bounded && dec0 > 0 && last_layer > dec0 &&
+      prefill_act_native_ && !run.decode_spans && world_ == 4 && H == 5120 &&
+      T >= std::max(2048, fold_overlap_min_rows_) &&
+      (!mtp_ || std::none_of(taps.begin(), taps.end(), [dec0](int t) { return t < dec0; })) &&
+      shards.plan(boundary_->prefill_shards(), T, overlap_boundary(T, rows), H, win + max_suffix,
+                  rows.span_lens, rows.num_spans, max_tokens_);
+  if (sharded && prefill_dense_tile_ && prefill_heads_.indices() && shards.plan_queries(H, max_tokens_ / world_) &&
+      !shards.queries.empty())
+    DGPP_CUDA_OK(cudaMemcpyAsync(prefill_heads_.indices(), shards.queries.data(),
+                                 shards.queries.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
+  // A decode fold's output is live until the next stage() reuses the
+  // boundary buffer. Consume it in the next projection, or before any
+  // earlier stream reader. Diagnostic walks need complete layer states.
+  const bool carry = run.decode && decode_mhc_fused_ && H == 5120 && T <= 16 &&
+                     !capture_layers && !debug_teacher_ && !debug_capture_ && !traces;
+  const uint16_t* pending_ffn = nullptr;
   for (int layer = 0; layer < last_layer; ++layer) {
     const Dsv41LayerResident& r = loader_.load_layer(layer);
     if (debug_teacher_ && layer > 0) teach(layer - 1);
+    if (stagger && layer == cfg_.engram_layer_ids[1] - 2) engram_->stage_tail(stream_);
     if (bounded && layer == dec0) {
       flush_overlap();  // the prologue reads every row's streams
       // The decoder's global KV: this layer's attention-site input over the
@@ -1700,7 +2265,10 @@ Dsv41Model::Outputs Dsv41Model::run_rows(const RowRun& run) {
         aw.fn = r.mhc.attn_fn;
         aw.base = r.mhc.attn_base;
         aw.scale = r.mhc.attn_scale;
-        mhc_site(cur_, aw, r.attn_norm, T, rows.decode, run.decode_rows());
+        if (sharded)
+          gather_decoder_inputs(shards, aw, r.attn_norm);
+        else
+          mhc_site(cur_, aw, r.attn_norm, T, rows.decode, run.decode_rows());
         pre_cur_ = pc;
         pre_nxt_ = pn;
       }
@@ -1730,7 +2298,11 @@ Dsv41Model::Outputs Dsv41Model::run_rows(const RowRun& run) {
           }
           if (!csa2_->prepare(len)) throw std::runtime_error("bounded publish plans unavailable");
           csa2_->publish_prefill(x_ + static_cast<size_t>(original) * H, pool_, request, run.span_pos0[sp], len, stream_);
-          const int take = std::min(len, win), keep = std::min(carry.rows, win - take);
+          // Replay the full window preceding the cut and its causal
+          // continuation. This retains the same floor as two walks.
+          const int suffix = run.span_suffix ? run.span_suffix[sp] : 0;
+          const int take = std::min(len, win + suffix);
+          const int keep = std::min(carry.rows, std::max(0, win - take));
           const int previous = carry.rows - keep;
           const bool last = !run.span_last_chunk || run.span_last_chunk[sp];
           if (!last) {
@@ -1821,6 +2393,9 @@ Dsv41Model::Outputs Dsv41Model::run_rows(const RowRun& run) {
       // at the original prompt-row offset after the head has consumed it.
       row_off = std::max(0, T - R);
       rows.pos0 = run.pos0 + T - R;
+      // The bounded decoder can include visual rows retained from an
+      // earlier chunk. Its row zero is the start of the replay window.
+      if (active_images_) stage_image_mask(rows.pos0, R);
       rows.window_floor = rows.pos0 > tail.start ? rows.pos0 : 0;
       rows.publish = false;
       tail.rows = 0;
@@ -1839,12 +2414,14 @@ Dsv41Model::Outputs Dsv41Model::run_rows(const RowRun& run) {
       out.route_weights.emplace_back();
     }
     const int overlap_ta = (overlap_walk && walk_rows >= fold_overlap_min_rows_) ? overlap_boundary(walk_rows, rows) : 0;
-    if (overlap_ta > 0) {
+    if (sharded && layer < dec0) {
+      enqueue_layer_sharded(r, layer, T, rows, shards, layer + 1 == dec0);
+    } else if (overlap_ta > 0) {
       enqueue_layer_overlap(r, layer, walk_rows, overlap_ta, rows,
                             /*flush=*/layer + 1 == last_layer || (bounded && layer + 1 == dec0));
     } else {
       flush_overlap();
-      enqueue_layer(r, layer, walk_rows, rows);
+      enqueue_layer(r, layer, walk_rows, rows, carry ? &pending_ffn : nullptr);
     }
     trace_rows.push_back(walk_rows);
     if (capture_layers) {
@@ -1883,6 +2460,7 @@ Dsv41Model::Outputs Dsv41Model::run_rows(const RowRun& run) {
       }
     }
   }
+  if (pending_ffn) stream_update(pending_ffn, T);
   flush_overlap();  // the head reads every row's streams
   const bool packed_logits = packed_prefill_logits(run) || (bounded && group);
   std::vector<int> output_hidden_rows;

@@ -20,7 +20,7 @@ import time
 from pathlib import Path
 
 from data_paths import data_dir, require_file
-from bench_stream import read_completion
+from bench_stream import GLIMMER_MODELS, probe_messages, read_completion
 
 
 def get(host, port, path, *, timeout=60):
@@ -51,6 +51,14 @@ def idle_metrics(host, port, timeout=0, completed_after=None):
         time.sleep(0.01)
 
 
+def probe_nonce(model, tag, value):
+    # Glimmer can attach to any common prefix of at least one KV block
+    # inside a snapshot. A long deployment tag can span that first block.
+    if not tag:
+        return value
+    return f"{value}-{tag}" if model in GLIMMER_MODELS else f"{tag}-{value}"
+
+
 def prompt_prefix(nonce):
     return f"Reference {nonce}. Summarize the following in one sentence.\n\n"
 
@@ -66,7 +74,7 @@ UNSUPPORTED_THINKING_SWITCH = {"seen": False}
 
 
 def ask(host, port, model, prompt, no_think=False):
-    payload = {"model": model, "messages": [{"role": "user", "content": prompt}],
+    payload = {"model": model, "messages": probe_messages(model, prompt),
                "max_tokens": 1, "temperature": 0, "stream": True,
                "stream_options": {"include_usage": True}}
     if no_think and not UNSUPPORTED_THINKING_SWITCH["seen"]:
@@ -164,7 +172,7 @@ def main():
         words.extend(json.loads(line)["question"].split())
     rng = random.Random(args.seed)
     def nonce(value):
-        return f"{args.tag}-{value}" if args.tag else value
+        return probe_nonce(model, args.tag, value)
     calibration = calibrate_words(args.host, args.port, model, words, nonce("cal-0"), rng, args.no_think)
     tokens = calibration["calibration"]["usage"]["prompt_tokens"]
     per_word = calibration["tokens_per_word"]

@@ -32,7 +32,8 @@ namespace dgpp::text {
 
 struct GrammarTool;
 
-// The schema's JSON text. `tools` must not be empty.
+// The schema's JSON text. An empty args_key gives the arguments
+// object alone for a single, already selected tool (Mistral v15).
 std::string json_call_schema(const std::vector<const GrammarTool*>& tools, std::string_view args_key);
 
 // The schema compiled. A property's narrowing keywords are tolerated, as a

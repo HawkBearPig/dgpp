@@ -393,6 +393,40 @@ class SiteEnvTest(unittest.TestCase):
                     self.assertEqual((assignments["DGPP_LOG_LEVEL"], assignments["DGPP_MLOCK"]),
                                      expected[1])
 
+    def test_ngram_cache_is_an_optional_rank_local_path(self):
+        key = "DGPP_NGRAM_CACHE_DIR"
+        self.assertNotIn(key, site_env.rank_environment(0, self.values()))
+        self.env_file.write_text(self.env_file.read_text() + f'{key}="~/.cache/dgpp/ngram"\n')
+        self.assertEqual(site_env.rank_environment(0, self.values())[key], "~/.cache/dgpp/ngram")
+        with self.assertRaisesRegex(ValueError, key):
+            site_env.node_environments(self.values(DGPP_NGRAM_CACHE_DIR="relative"))
+        head = {"HF_HUB_CACHE": "/hub/head", "DGPP_RESIDENT_CACHE_DIR": "/images/head", key: "/fast/local"}
+        peer = {"HF_HUB_CACHE": "/hub/peer", "DGPP_RESIDENT_CACHE_DIR": "/images/peer", key: "~/node cache"}
+        values = {**self.environ, **head, "DGPP_NODE_OVERRIDES": json.dumps({"peer1": peer})}
+        module = runpy.run_path(str(ROOT / "scripts/dgpp-cluster"))
+        args = argparse.Namespace(config=str(self.config), log_dir=str(self.root / "logs"), knobs="")
+        with patch.dict(os.environ, values, clear=True):
+            cluster = module["Cluster"](args)
+            resolved = site_env.server_config(cluster.cfg)
+            self.assertEqual(resolved["paths"]["resident_cache"], "/cache/model")
+            self.assertEqual(resolved["node_env"], [{k: v for k, v in node.items() if k != key}
+                                                    for node in (head, peer)])
+            Path(cluster.log_dir).mkdir(parents=True, exist_ok=True)
+            with patch.object(module["cluster_process"], "launch") as launch:
+                launch.return_value.pid = 12345
+                cluster.boot_head()
+                for name, path in head.items():
+                    self.assertEqual(launch.call_args.args[4][name], path)
+            with patch.object(module["subprocess"], "run") as remote:
+                remote.return_value.returncode = 0
+                cluster.spawn_peer(1, "peer1")
+                command = remote.call_args.args[0][-1]
+                self.assertIn(f'{key}="$HOME"/\'node cache\'', command)
+                self.assertIn("HF_HUB_CACHE=/hub/peer", command)
+                self.assertIn("DGPP_RESIDENT_CACHE_DIR=/images/peer", command)
+                for path in head.values():
+                    self.assertNotIn(path, command)
+
     def test_resident_cache_verification_opt_out_reaches_every_rank(self):
         self.env_file.write_text(self.env_file.read_text() + 'DGPP_RESIDENT_CACHE_VERIFY=0\n')
         module = runpy.run_path(str(ROOT / "scripts/dgpp-cluster"))

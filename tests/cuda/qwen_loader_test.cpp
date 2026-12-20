@@ -28,6 +28,7 @@
 #include "models/qwen/binding.hpp"
 #include "models/qwen/config.hpp"
 #include "models/qwen/loader.hpp"
+#include "ngram_cache_fixture.hpp"
 #include "qwen_fixture.hpp"
 #include "resident_image_fixture.hpp"
 
@@ -479,22 +480,23 @@ DGPP_TEST(qwen_loader_mmap_ngram_table_reads_the_shards_rows) {
         require(std::memcmp(t.mmap->row(r), table.data() + static_cast<size_t>(r) * hd, hd) == 0, "row " + std::to_string(r));
       // A gather of the rank's heads: ids [n, heads] → dst [n, heads_local, hd].
       const int hb = s.geometry().hash_head_begin, hn = s.geometry().hash_heads;
-      const int n = 5;
-      std::vector<int32_t> ids(static_cast<size_t>(n) * ng.heads);
-      uint64_t x = 0x9E3779B97F4A7C15ull ^ static_cast<uint64_t>(rank * 7 + world);
-      for (int tkn = 0; tkn < n; ++tkn)
-        for (int h = 0; h < ng.heads; ++h) {
-          x ^= x << 13; x ^= x >> 7; x ^= x << 17;
-          ids[static_cast<size_t>(tkn) * ng.heads + h] = static_cast<int32_t>(ng.head_offset[h] + static_cast<int64_t>(x % static_cast<uint64_t>(ng.head_vocab[h])));
-        }
-      std::vector<uint8_t> dst(static_cast<size_t>(n) * hn * hd);
-      t.mmap->gather(ids.data(), n, ng.heads, hb, hn, dst.data());
-      for (int tkn = 0; tkn < n; ++tkn)
-        for (int hl = 0; hl < hn; ++hl) {
-          const int32_t id = ids[static_cast<size_t>(tkn) * ng.heads + hb + hl];
-          require(std::memcmp(dst.data() + (static_cast<size_t>(tkn) * hn + hl) * hd, table.data() + static_cast<size_t>(id) * hd, hd) == 0,
-                  "gathered row");
-        }
+      for (int n : {5, 513}) {
+        std::vector<int32_t> ids(static_cast<size_t>(n) * ng.heads);
+        uint64_t x = 0x9E3779B97F4A7C15ull ^ static_cast<uint64_t>(rank * 7 + world);
+        for (int tkn = 0; tkn < n; ++tkn)
+          for (int h = 0; h < ng.heads; ++h) {
+            x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+            ids[static_cast<size_t>(tkn) * ng.heads + h] = static_cast<int32_t>(ng.head_offset[h] + static_cast<int64_t>(x % static_cast<uint64_t>(ng.head_vocab[h])));
+          }
+        std::vector<uint8_t> dst(static_cast<size_t>(n) * hn * hd);
+        t.mmap->gather(ids.data(), n, ng.heads, hb, hn, dst.data());
+        for (int tkn = 0; tkn < n; ++tkn)
+          for (int hl = 0; hl < hn; ++hl) {
+            const int32_t id = ids[static_cast<size_t>(tkn) * ng.heads + hb + hl];
+            require(std::memcmp(dst.data() + (static_cast<size_t>(tkn) * hn + hl) * hd, table.data() + static_cast<size_t>(id) * hd, hd) == 0,
+                    "gathered row");
+          }
+      }
     }
   }
 }
@@ -748,8 +750,13 @@ DGPP_TEST(qwen_loader_resident_mode_and_image_round_trip) {
     require(refused, "the digest is a boot check");
   }
   {
+    // Switching to a local table file must not change the resident
+    // image location or key used on the previous boot.
+    dgpp::test::NgramCacheFixture ngram;
     QwenLayerStream s(fx.cfg, fx.dir, 1, 2, dgpp::QwenResidency::Resident,
                       dgpp::QwenHeadSharding::VocabSharded, /*resident_mtp=*/true);
+    (void)s.load_ngram_table();
+    require(!fs::is_empty(ngram.dir.path()), "the local n-gram cache was not used");
     const uint64_t before = s.source_bytes_read();
     for (int l = 0; l < layers; ++l) {
       const auto& r = s.load_layer(l);
@@ -758,7 +765,7 @@ DGPP_TEST(qwen_loader_resident_mode_and_image_round_trip) {
               "restored layer bitwise the built one");
       check_layer(fx, s, r);
     }
-    require(s.image_layers_restored() == layers && s.source_bytes_read() == before,
+    require(s.image_layers_restored() == layers && !s.image_layers_captured() && s.source_bytes_read() == before,
             "every layer restored from the image, no source reads");
     // The digest note round trip.
     const dgpp::QwenReplicatedDigest d = s.hash_replicated();
@@ -832,7 +839,11 @@ DGPP_TEST(qwen_loader_refuses_tampered_hash_buffers) {
   require(refused, "a tampered multiplier is refused by name");
 }
 
-int main() { return dgpp::test::run_all(); }
+int main() {
+  // Only the cache-specific tests should write local table files.
+  ::unsetenv("DGPP_NGRAM_CACHE_DIR");
+  return dgpp::test::run_all();
+}
 
 // ---- the QAD export's twin (issue #113) --------------------------------------------
 namespace {
@@ -1031,6 +1042,59 @@ static void check_qad_loader(bool csf) {
 DGPP_TEST(qwen_loader_loads_the_qad_export_byte_exact_at_worlds_1_2_4) { check_qad_loader(false); }
 DGPP_TEST(qwen_loader_loads_nested_csf_export_byte_exact_at_worlds_1_2_4) { check_qad_loader(true); }
 
+DGPP_TEST(qwen_loader_ngram_cache_preserves_codes_scales_and_global_ids) {
+  dgpp::test::NgramCacheFixture cache;
+  for (const bool fp4 : {false, true}) {
+    const Fixture fx = fp4 ? write_qad_fixture() : write_fixture();
+    const auto& cfg = fx.cfg;
+    const int hd = cfg.ngram_geometry().head_dim;
+    const size_t cb = fp4 ? hd / 2 : hd, sb = fp4 ? hd / 16 : 0;
+    const auto prefix = dgpp::qwen_layer_prefix(cfg, cfg.ple_layer()) + "ple.ple_embedding.ngram_embedding.";
+    std::vector<uint8_t> codes, scales;
+    for (int s = 0; s < cfg.split_ngram_parts; ++s) {
+      const auto shard = prefix + "shard_" + std::to_string(s);
+      const auto c = fx.bytes(shard + ".weight");
+      codes.insert(codes.end(), c.begin(), c.end());
+      if (fp4) {
+        const auto sc = fx.bytes(shard + ".weight_scale");
+        scales.insert(scales.end(), sc.begin(), sc.end());
+      }
+    }
+    for (int rank = 0; rank < 2; ++rank) {
+      for (const bool mapped : {true, false}) {
+        QwenLayerStream::set_ngram_table_mmap(mapped);
+        struct Reset { ~Reset() { QwenLayerStream::set_ngram_table_mmap(false); } } reset;
+        QwenLayerStream stream(cfg, fx.dir, rank, 2, dgpp::QwenResidency::Streaming,
+                               dgpp::QwenHeadSharding::VocabSharded);
+        const auto& table = stream.load_ngram_table();
+        const auto first = table.row_begin, count = table.rows;
+        if (!mapped) {
+          expect_device_equals(fp4 ? table.rows_fp4 : table.rows_e4m3,
+                               host_rows(codes, cb, first, count), "cached resident codes");
+          if (fp4)
+            expect_device_equals(table.rows_fp4_scales, host_rows(scales, sb, first, count),
+                                 "cached resident scales");
+          continue;
+        }
+        require(table.mmap && table.mmap->mapped_bytes() < codes.size(), "only local rows mapped");
+        for (int64_t row = first; row < first + count; ++row) {
+          require(!std::memcmp(table.mmap->row(row), codes.data() + row * cb, cb), "cached codes");
+          if (fp4)
+            require(!std::memcmp(table.mmap->scale_row(row), scales.data() + row * sb, sb),
+                    "cached block scales");
+        }
+        bool refused = false;
+        try {
+          (void)table.mmap->row(rank ? first - 1 : first + count);
+        } catch (const std::out_of_range&) {
+          refused = true;
+        }
+        require(refused, "a different rank's row must not alias a cached row");
+      }
+    }
+  }
+}
+
 DGPP_TEST(qwen_loader_qad_ngram_table_resident_and_mmap) {
   const Fixture fx = write_qad_fixture();
   const QwenTextConfig& cfg = fx.cfg;
@@ -1077,27 +1141,38 @@ DGPP_TEST(qwen_loader_qad_ngram_table_resident_and_mmap) {
           require(std::memcmp(t.mmap->scale_row(r), scales.data() + static_cast<size_t>(r) * sb, sb) == 0, "scale row " + std::to_string(r));
         }
         // A gather of this rank's heads with the scale staging alongside.
-        const int n = 5, hb = s.geometry().hash_head_begin, hn = s.geometry().hash_heads;
-        std::vector<int32_t> ids(static_cast<size_t>(n) * ng.heads);
-        for (int tkn = 0; tkn < n; ++tkn)
-          for (int h = 0; h < ng.heads; ++h)
-            ids[static_cast<size_t>(tkn) * ng.heads + h] = static_cast<int32_t>(ng.head_offset[h] + (tkn * 7 + h) % ng.head_vocab[h]);
-        std::vector<uint8_t> dst(static_cast<size_t>(n) * hn * cb), dst_s(static_cast<size_t>(n) * hn * sb);
-        t.mmap->gather(ids.data(), n, ng.heads, hb, hn, dst.data(), dst_s.data());
-        for (int tkn = 0; tkn < n; ++tkn)
-          for (int hl = 0; hl < hn; ++hl) {
-            const size_t row = static_cast<size_t>(ids[static_cast<size_t>(tkn) * ng.heads + hb + hl]);
-            const size_t pair = static_cast<size_t>(tkn) * hn + hl;
-            require(std::memcmp(dst.data() + pair * cb, codes.data() + row * cb, cb) == 0, "gathered codes");
-            require(std::memcmp(dst_s.data() + pair * sb, scales.data() + row * sb, sb) == 0, "gathered scales");
+        const int hb = s.geometry().hash_head_begin, hn = s.geometry().hash_heads;
+        for (int n : {5, 513}) {
+          std::vector<int32_t> ids(static_cast<size_t>(n) * ng.heads);
+          for (int tkn = 0; tkn < n; ++tkn)
+            for (int h = 0; h < ng.heads; ++h)
+              ids[static_cast<size_t>(tkn) * ng.heads + h] = static_cast<int32_t>(ng.head_offset[h] + (tkn * 7 + h) % ng.head_vocab[h]);
+          std::vector<uint8_t> dst(static_cast<size_t>(n) * hn * cb), dst_s(static_cast<size_t>(n) * hn * sb);
+          t.mmap->gather(ids.data(), n, ng.heads, hb, hn, dst.data(), dst_s.data());
+          for (int tkn = 0; tkn < n; ++tkn)
+            for (int hl = 0; hl < hn; ++hl) {
+              const size_t row = static_cast<size_t>(ids[static_cast<size_t>(tkn) * ng.heads + hb + hl]);
+              const size_t pair = static_cast<size_t>(tkn) * hn + hl;
+              require(std::memcmp(dst.data() + pair * cb, codes.data() + row * cb, cb) == 0, "gathered codes");
+              require(std::memcmp(dst_s.data() + pair * sb, scales.data() + row * sb, sb) == 0, "gathered scales");
+            }
+          bool refused = false;
+          try {
+            t.mmap->gather(ids.data(), n, ng.heads, hb, hn, dst.data());
+          } catch (const std::invalid_argument&) {
+            refused = true;
           }
-        bool refused = false;
-        try {
-          t.mmap->gather(ids.data(), n, ng.heads, hb, hn, dst.data());
-        } catch (const std::invalid_argument&) {
-          refused = true;
+          require(refused, "a gather without the scale staging is refused");
+          // Even the last ID must be checked before any worker starts copying.
+          ids[static_cast<size_t>(n - 1) * ng.heads + hb + hn - 1] = -1;
+          refused = false;
+          try {
+            t.mmap->gather(ids.data(), n, ng.heads, hb, hn, dst.data(), dst_s.data());
+          } catch (const std::out_of_range&) {
+            refused = true;
+          }
+          require(refused, "invalid mapped ID rejected on the calling thread");
         }
-        require(refused, "a gather without the scale staging is refused");
       }
     }
   }

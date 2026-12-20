@@ -16,7 +16,8 @@ SITE_KEYS = (
     "DGPP_HTTP_PORT", "DGPP_FABRIC_PORT", "DGPP_JOURNAL_PORT",
     "DGPP_LOG_DIR", "DGPP_STAGE_DIR", "DGPP_RELEASE_DIR",
     "DGPP_HTTP_BIND", "DGPP_ROCE_DEVICES", "DGPP_ROCE_GID_INDICES",
-    "HF_HOME", "HF_HUB_CACHE", "DGPP_RESIDENT_CACHE_DIR", "DGPP_RESIDENT_CACHE_VERIFY", "DGPP_NODE_OVERRIDES",
+    "HF_HOME", "HF_HUB_CACHE", "DGPP_HF_CACHE_MODE",
+    "DGPP_RESIDENT_CACHE_DIR", "DGPP_RESIDENT_CACHE_VERIFY", "DGPP_NGRAM_CACHE_DIR", "DGPP_NODE_OVERRIDES",
     "DGPP_BUILD_DIR", "DGPP_DATA_DIR",
     "DGPP_LOG_LEVEL", "DGPP_MLOCK", "DGPP_NO_SWAP",
     # The engine's L2 weight-prefetch knobs (src/kernels/l2_prefetch.hpp); site
@@ -29,7 +30,7 @@ SITE_KEYS = (
     "DGPP_BUS_TIMELINE", "DGPP_BUS_TIMELINE_DUMP", "DGPP_DSV41_DENSE_GEMV", "DGPP_DENSE_GEMV_ROWS", "DGPP_DSV41_EAGER_FOLD",
 )
 NODE_KEYS = ("DGPP_ROCE_DEVICES", "DGPP_ROCE_GID_INDICES", "DGPP_ROCE_PEER_DEVICES", "HF_HUB_CACHE", "DGPP_RESIDENT_CACHE_DIR",
-    "DGPP_RESIDENT_CACHE_VERIFY",
+    "DGPP_RESIDENT_CACHE_VERIFY", "DGPP_NGRAM_CACHE_DIR",
     "DGPP_LOG_LEVEL", "DGPP_MLOCK", "DGPP_NO_SWAP",
     # The engine's L2 weight-prefetch knobs (src/kernels/l2_prefetch.hpp): an A/B runs
     # with the same setting on every rank.
@@ -41,6 +42,15 @@ DEFAULTS = {
     "DGPP_STAGE_DIR": "/tmp/bus4", "DGPP_RELEASE_DIR": "~/dgpp/releases",
     "DGPP_HTTP_BIND": "0.0.0.0",
 }
+HF_CACHE_MODES = ("separate", "shared")
+
+
+def hf_cache_mode(values):
+    """Only the coordinator needs to know how the Hub cache is distributed."""
+    mode = values.get("DGPP_HF_CACHE_MODE", "separate")
+    if mode not in HF_CACHE_MODES:
+        raise ValueError("DGPP_HF_CACHE_MODE must be separate or shared")
+    return mode
 
 
 def config_argument(value):
@@ -307,7 +317,7 @@ def node_environments(values, nodes=None):
             if len(devices) != 1:
                 raise ValueError(f"DGPP_ROCE_PEER_DEVICES for {host} needs exactly one device in DGPP_ROCE_DEVICES")
             env["DGPP_ROCE_PEER_DEVICES"] = " ".join(peers)
-        for key in ("HF_HUB_CACHE", "DGPP_RESIDENT_CACHE_DIR"):
+        for key in ("HF_HUB_CACHE", "DGPP_RESIDENT_CACHE_DIR", "DGPP_NGRAM_CACHE_DIR"):
             if env.get(key) and not env[key].startswith(("/", "~/")):
                 raise ValueError(f"{key} for {host} must be an absolute or ~/ path")
         result.append(env)
@@ -343,7 +353,7 @@ def server_config(cfg):
     """Keep launcher-only policy out of the engine's strict JSON schema."""
     return {**cfg, "node_env": [
         {key: value for key, value in env.items()
-         if key not in ("DGPP_NO_SWAP", "DGPP_RESIDENT_CACHE_VERIFY")}
+         if key not in ("DGPP_NO_SWAP", "DGPP_RESIDENT_CACHE_VERIFY", "DGPP_NGRAM_CACHE_DIR")}
         for env in cfg["node_env"]]}
 
 

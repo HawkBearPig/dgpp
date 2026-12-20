@@ -514,6 +514,10 @@ class LauncherScanTest(unittest.TestCase):
         self.assertEqual(elapsed, 3600)
         self.assertEqual(out.count("rank 0 is building its weight image (12 of 64 layers present)"), 1)
         self.assertIn("TIMEOUT waiting for rank 0 serving (3600s)", out)
+        for action in ("staging 42 bytes to /local", "verified /local"):
+            line = "INFO  n-gram cache: " + action
+            self.assertEqual(wait(line, build_timeout_s=3600)[0], 3600)
+            self.assertEqual(wait(line)[0], 600)
         # Without the allowance the wait is the one that was asked for.
         self.assertEqual(wait(building)[0], 600)
         # The loaders write the line this reads.

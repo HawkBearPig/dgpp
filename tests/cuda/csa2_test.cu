@@ -27,6 +27,7 @@
 #include "common/dtypes.hpp"
 #include "common/test.hpp"
 #include "kda_test_helpers.hpp"
+#include "kernels/act_quant.hpp"
 #include "kernels/csa2.hpp"
 #include "kernels/dsa.hpp"
 #include "kernels/latent_format.hpp"
@@ -459,6 +460,24 @@ DGPP_TEST(csa2_window_slots_and_ring_scratch_round_trip) {
     require(c2[size_t(i)] == int(p - first + 1), "prefill count");
     for (int k = 0; k < c2[size_t(i)]; ++k) require(l2[size_t(i) * window + k] == int32_t(first + k - pos0 + window - 1), "prefill scratch row");
   }
+  // Non-contiguous queries retain the original positions and window
+  // indices, including the last row of the span.
+  constexpr int base = 512;
+  const std::vector<int32_t> selected{base, base + 2, base + 29, base + T - 1};
+  auto dsel = upload(selected);
+  DevBuf compact_pos(selected.size() * sizeof(int64_t));
+  dgpp::csa2_window_slots_prefill(pos0, selected.size(), window, static_cast<int32_t*>(dl2.p),
+                                  static_cast<int32_t*>(dc2.p), 0, 0, static_cast<int32_t*>(dsel.p), base,
+                                  static_cast<int64_t*>(compact_pos.p));
+  const auto ci = download<int32_t>(dl2, selected.size() * window);
+  const auto cc = download<int32_t>(dc2, selected.size());
+  const auto cp = download<int64_t>(compact_pos, selected.size());
+  for (size_t i = 0; i < selected.size(); ++i) {
+    const int j = selected[i] - base;
+    require(cp[i] == pos0 + j && cc[i] == c2[j] &&
+                std::equal(ci.begin() + i * window, ci.begin() + (i + 1) * window, l2.begin() + j * window),
+            "non-contiguous window query differs from the full span");
+  }
   // The scratch prologue and the writeback: a ring holding distinct rows
   // for positions [0, 100), the scratch's first 127 rows are positions
   // -27..99 (zero rows below 0), the chunk's 40 rows written back land at
@@ -675,11 +694,51 @@ void long_decode_selection_replays(const int select_k) {
 DGPP_TEST(csa2_long_decode_selection_replays) { long_decode_selection_replays(512); }
 DGPP_TEST(csa2_long_decode_selection_replays_at_2048) { long_decode_selection_replays(2048); }
 
+DGPP_TEST(csa2_prefill_selection_ties_and_partial_blocks) {
+  constexpr int k = 512, block = 8, capacity = 1024, stride = 17024;
+  const std::vector<int64_t> pos{-1, 0, k - 2, k - 1, k, 1023, 4097, 16386, stride - 1};
+  const int rows = int(pos.size());
+  std::vector<float> logits(size_t(rows) * stride, 1.f);
+  std::vector<int32_t> blocks(size_t(rows) * capacity, -1), sizes(rows);
+  for (int r = 0; r < rows; ++r) {
+    const int complete = int((pos[r] + 1) / block);
+    sizes[r] = std::min(complete, capacity);
+    // The candidate pool drops the oldest blocks at long contexts.
+    for (int i = 0; i < sizes[r]; ++i) blocks[r * capacity + i] = complete - sizes[r] + i;
+    if (r == rows - 1) {
+      for (int i = 0; i < stride; ++i) logits[r * stride + i] = float((i * 17) % 13) - 5.f;
+    } else if (pos[r] >= k) {
+      logits[r * stride + pos[r]] = 2.f;
+    }
+  }
+  DevBuf ds = upload(logits), dp = upload(pos), db = upload(blocks), dc = upload(sizes);
+  DevBuf top(rows * k * sizeof(int32_t)), count(rows * sizeof(int32_t));
+  for (bool restricted : {false, true}) {
+    dgpp::csa2_select_rows_prefill(ds.as<float>(), stride, dp.as<int64_t>(), rows, k,
+                                   restricted ? db.as<int32_t>() : nullptr, capacity,
+                                   restricted ? dc.as<int32_t>() : nullptr, restricted ? block : 0,
+                                   top.as<int32_t>(), count.as<int32_t>(), nullptr);
+    const auto ids = download<int32_t>(top, size_t(rows) * k);
+    const auto n = download<int32_t>(count, rows);
+    for (int r = 0; r < rows; ++r) {
+      const int first = restricted ? int((pos[r] + 1) / block - sizes[r]) * block : 0;
+      std::vector<int> expected;
+      for (int i = first; i <= pos[r]; ++i) expected.push_back(i);
+      std::stable_sort(expected.begin(), expected.end(), [&](int a, int b) {
+        return logits[r * stride + a] > logits[r * stride + b];
+      });
+      if (expected.size() > k) expected.resize(k);
+      std::sort(expected.begin(), expected.end());
+      require(n[r] == int(expected.size()), "radix prefill count");
+      expected.resize(k, -1);
+      require(std::equal(expected.begin(), expected.end(), ids.begin() + r * k), "radix prefill entry order");
+    }
+  }
+}
+
 DGPP_TEST(csa2_selections_at_the_widened_budget) {
-  // engine.index_topk 2048 (2026-10-18): the restricted and plain decode
-  // selects (the radix path, no tile) and the prefill rows select (the
-  // 4096-key tile) at the select networks' bound, against the host oracles
-  // over a pool wider than the budget.
+  // The restricted and plain selectors at the largest supported budget
+  // against the host oracles over a pool wider than the budget.
   const int select_k = 2048, block_size = 8, topk_blocks = 256;
   SelectFixture fx(5000, 8, {-1, 0, 2046, 2047, 2048, 2049, 4095, 4999}, 0x2048);
   const int rows = fx.rows;
@@ -918,6 +977,135 @@ DGPP_TEST(csa2_selections_match_the_oracles) {
   }
 }
 
+DGPP_TEST(csa2_unsplit_prefill_matches_staged_sources_and_finish) {
+  // Include a partial key tile, a partial address round, an empty live
+  // row and padding. A small staging budget exercises the cache fallback.
+  constexpr int D = 512, keys = 512, rows = 37;
+  const float scale = 1.f / std::sqrt(float(D));
+  std::vector<int64_t> pos(rows), indices(keys);
+  std::vector<int32_t> list(rows * keys), counts(rows), win_counts(rows);
+  for (int k = 0; k < keys; ++k) indices[k] = k;
+  for (int r = 0; r < rows; ++r) {
+    pos[r] = r == 7 ? -1 : 32800 + r;
+    counts[r] = r % 3 == 0 ? 0 : r % 3 == 1 ? keys : 141;
+    win_counts[r] = r == 0 ? 0 : r % 2 ? 128 : 15;
+    for (int k = 0; k < keys; ++k) list[r * keys + k] = (r * 11 + k * 17) % keys;
+  }
+  auto meta = upload(std::vector<int32_t>(keys, 0)), idx = upload(indices), dp = upload(pos);
+  auto dl = upload(list), dc = upload(counts), dwc = upload(win_counts);
+  auto kv = upload(random_bf16_bits(40, keys * D, -6, 0));
+  auto ints = [](const DevBuf& b) { return static_cast<const int32_t*>(b.p); };
+  auto floats = [](const DevBuf& b) { return static_cast<const float*>(b.p); };
+  auto bytes = [](const DevBuf& b) { return static_cast<uint8_t*>(b.p); };
+  constexpr auto fp4 = LatentFormat::kFp4Block, fp8 = LatentFormat::kFp8Block;
+  DevBuf mc(keys * dgpp::latent_row_bytes(fp4, D)), wc(keys * dgpp::latent_row_bytes(fp8, D));
+  for (auto f : {fp4, fp8})
+    dgpp::dsa_latent_append(kv.p, ints(meta), static_cast<const int64_t*>(idx.p), keys, ints(meta), 1, keys,
+                            f == fp4 ? mc.p : wc.p, D, 0, f);
+  std::vector<float> freq(32);
+  dgpp::csa2_rope_inv_freq_host(64, 160000., 65536, 16., 32., 1., freq.data());
+  auto df = upload(freq), ds = upload(std::vector<float>(64, -0.25f));
+  for (int heads : {16, 32, 64}) {
+    const size_t n = rows * heads, width = n * D;
+    auto q = upload(random_bf16_bits(41 + heads, width, -5, 0));
+    DevBuf mm(n * 4), ml(n * 4), mv(width * 4), wm(n * 4), wl(n * 4), wv(width * 4);
+    DevBuf ref(width), ref_scales(width / 32), out(width), scales(width / 32);
+    const auto* positions = static_cast<const int64_t*>(dp.p);
+    for (int slots : {keys, 17}) {
+      DevBuf ms(dgpp::dsa_attn_stage_bytes(keys, slots, D)), ws(ms.bytes);
+      DGPP_CUDA_OK(cudaMemset(ms.p, 0, ms.bytes));
+      DGPP_CUDA_OK(cudaMemset(ws.p, 0, ws.bytes));
+      const dgpp::DsaPrefillSource main{bytes(mc), 0, ints(meta), ints(dl), keys, ints(dc), keys, ints(meta),
+                                        1, ms.p, keys, slots};
+      const dgpp::DsaPrefillSource window{bytes(wc), 0, ints(meta), ints(dl), keys, ints(dwc), keys, ints(meta),
+                                          1, ws.p, keys, slots};
+      auto partial = [&](const dgpp::DsaPrefillSource& src, LatentFormat f, DevBuf& m, DevBuf& l, DevBuf& v) {
+        require(dgpp::dsa_attn_listed_staged(q.p, src.cache, 0, src.requests, src.list, keys, src.counts, rows, 1,
+                                             heads, D, keys, src.table, 1, scale, static_cast<float*>(m.p),
+                                             static_cast<float*>(l.p), static_cast<float*>(v.p), 0,
+                                             f, nullptr, 0, 1, src.workspace, keys, slots, {}, f == fp4),
+                "listed prefill source");
+      };
+      partial(main, fp4, mm, ml, mv);
+      partial(window, fp8, wm, wl, wv);
+      for (bool both : {false, true}) {
+        dgpp::csa2_attn_finish_fp8(both ? floats(mm) : nullptr, both ? floats(ml) : nullptr,
+                                   both ? floats(mv) : nullptr, floats(wm), floats(wl), floats(wv), floats(ds),
+                                   rows, heads, positions, floats(df), bytes(ref), bytes(ref_scales), 0);
+        dgpp::dsa_attn_prefill_fp8(static_cast<const uint16_t*>(q.p), both ? &main : nullptr, window, rows,
+                                    heads, scale, {rows, 0}, floats(ds), positions, floats(df), bytes(out),
+                                    bytes(scales), 0);
+        DevBuf expected(width * 2), bf16(width * 2);
+        dgpp::csa2_attn_finish(both ? floats(mm) : nullptr, both ? floats(ml) : nullptr, both ? floats(mv) : nullptr,
+                               both ? 1 : 0, floats(wm), floats(wl), floats(wv), 1, floats(ds), rows, heads,
+                               positions, floats(df), expected.p, 0);
+        dgpp::dsa_attn_prefill_bf16(static_cast<const uint16_t*>(q.p), both ? &main : nullptr, window, rows,
+                                     heads, scale, {rows, 0}, floats(ds), positions, floats(df),
+                                     static_cast<uint16_t*>(bf16.p), 0);
+        require(download<uint16_t>(bf16, width) == download<uint16_t>(expected, width), "unsplit BF16 attention");
+        require(download<uint8_t>(ref, width) == download<uint8_t>(out, width), "unsplit attention codes");
+        require(download<uint8_t>(ref_scales, width / 32) == download<uint8_t>(scales, width / 32),
+                "unsplit attention scales");
+      }
+    }
+  }
+}
+
+DGPP_TEST(csa2_attn_finish_short_matches_single_row_finish_bitwise) {
+  constexpr int rows = 37, heads = 3;
+  std::vector<int64_t> pos(rows);
+  for (int r = 0; r < rows; ++r) pos[r] = r % 13 == 0 ? -1 : 32768 + r;
+  std::vector<float> freq(32);
+  dgpp::csa2_rope_inv_freq_host(64, 160000.0, 65536, 16.0, 32.0, 1.0, freq.data());
+  auto dp = upload(pos), df = upload(freq), ds = upload(std::vector<float>{-1.2f, 0.3f, 1.f});
+  for (int main : {0, 1, 4}) {
+    const int count = (main + 1) * rows * heads, window = main * rows * heads;
+    std::vector<float> m(count), l(count), c(size_t(count) * 512);
+    for (int i = 0; i < count; ++i) {
+      const bool empty = i % 7 == 0 || (i < window ? i / (heads * main) : (i - window) / heads) == 5;
+      m[i] = empty ? -INFINITY : float(i % 17 - 8) * 0.47f;
+      l[i] = empty ? 0.f : float(i % 23 + 1) * 0.3f;
+      for (int d = 0; d < 512; ++d)
+        c[size_t(i) * 512 + d] = empty ? NAN : float((i * 379 + d * 101) % 249 - 115) * 0.013f;
+    }
+    auto dm = upload(m), dl = upload(l), dc = upload(c);
+    DevBuf batch(size_t(rows) * heads * 512 * 2), scalar(batch.bytes);
+    auto finish = [&](int r, int n, DevBuf& dst) {
+      const auto* mm = static_cast<const float*>(dm.p);
+      const auto* ll = static_cast<const float*>(dl.p);
+      const auto* cc = static_cast<const float*>(dc.p);
+      const int a = r * heads * main, b = window + r * heads;
+      dgpp::csa2_attn_finish(main ? mm + a : nullptr, main ? ll + a : nullptr, main ? cc + 512 * a : nullptr,
+                             main, mm + b, ll + b, cc + 512 * b, 1, static_cast<const float*>(ds.p), n, heads,
+                             static_cast<const int64_t*>(dp.p) + r, static_cast<const float*>(df.p),
+                             static_cast<uint16_t*>(dst.p) + r * heads * 512, 0);
+    };
+    finish(0, rows, batch);
+    for (int r = 0; r < rows; ++r) finish(r, 1, scalar);
+    sync();
+    require(download<uint16_t>(batch, rows * heads * 512) == download<uint16_t>(scalar, rows * heads * 512),
+            "short attention finish differs with " + std::to_string(main) + " main splits");
+    if (main <= 1) {
+      const int width = heads * 512;
+      DevBuf codes(rows * width), scales(rows * width / 32), ref_codes(codes.bytes), ref_scales(scales.bytes);
+      const auto* mm = static_cast<const float*>(dm.p);
+      const auto* ll = static_cast<const float*>(dl.p);
+      const auto* cc = static_cast<const float*>(dc.p);
+      dgpp::csa2_attn_finish_fp8(main ? mm : nullptr, main ? ll : nullptr, main ? cc : nullptr,
+                                 mm + window, ll + window, cc + 512 * window, static_cast<const float*>(ds.p),
+                                 rows, heads, static_cast<const int64_t*>(dp.p), static_cast<const float*>(df.p),
+                                 static_cast<uint8_t*>(codes.p), static_cast<uint8_t*>(scales.p), 0);
+      dgpp::launch_act_quant_fp8_block(static_cast<const uint16_t*>(batch.p), width,
+                                       static_cast<uint8_t*>(ref_codes.p), width, static_cast<uint8_t*>(ref_scales.p),
+                                       width / 32, rows, width, 0);
+      sync();
+      require(download<uint8_t>(codes, codes.bytes) == download<uint8_t>(ref_codes, codes.bytes) &&
+                  download<uint8_t>(scales, scales.bytes) == download<uint8_t>(ref_scales, scales.bytes),
+              "fused attention finish differs from BF16 then FP8");
+    }
+  }
+}
+
 DGPP_TEST(csa2_attn_finish_merges_sources_with_the_sink_and_unrotates) {
   const int rows = 3, lh = 2, n_main = 3, n_win = 1;
   std::vector<float> mm(size_t(rows) * n_main * lh), lm(mm.size()), cm(size_t(rows) * n_main * lh * 512);
@@ -1142,12 +1330,12 @@ std::vector<T> fused_dl(const DevBuf& d, size_t n) {
 }
 }  // namespace
 
-DGPP_TEST(csa2_norms_rope_is_bitwise_the_three_kernels) {
+static void check_norms_rope_columns(std::vector<int64_t> pos) {
   // The fused norms + kv rope launch against rmsnorm x2 and rope_apply on the same rows (2026-10-20).
-  const int rows = 5, q_dim = 1280, kv_dim = dgpp::kCsa2Latent, rope_dim = dgpp::kCsa2Rope, half = rope_dim / 2, off = kv_dim - rope_dim;
+  const int rows = static_cast<int>(pos.size()), q_dim = 1280, kv_dim = dgpp::kCsa2Latent;
+  const int rope_dim = dgpp::kCsa2Rope, half = rope_dim / 2, off = kv_dim - rope_dim;
   auto q = random_bf16_bits(0x51, int64_t(rows) * q_dim, -3, 3), kv = random_bf16_bits(0x52, int64_t(rows) * kv_dim, -3, 3);
   auto qw = random_bf16_bits(0x53, q_dim, -1, 1), kw = random_bf16_bits(0x54, kv_dim, -1, 1);
-  std::vector<int64_t> pos = {0, 7, 1000, -1, 65535};
   std::vector<float> inv_h(static_cast<size_t>(half), 0.0f);
   for (int i = 0; i < half; ++i) inv_h[size_t(i)] = 1.0f / std::pow(10000.0f, float(2 * i) / float(2 * half));
   DevBuf dqa = upload(q), dqb = upload(q), dka = upload(kv), dkb = upload(kv), dqw = upload(qw), dkw = upload(kw);
@@ -1165,6 +1353,49 @@ DGPP_TEST(csa2_norms_rope_is_bitwise_the_three_kernels) {
   const auto ka = fused_dl<uint16_t>(dka, kv.size()), kb = fused_dl<uint16_t>(dkb, kv.size());
   require(qa == qb, "the fused q norm is bitwise rmsnorm");
   require(ka == kb, "the fused kv norm + rope is bitwise rmsnorm + rope_apply");
+
+  std::vector<uint16_t> columns(q.size() + kv.size());
+  for (int rank = 0; rank < 4; ++rank) {
+    for (int t = 0; t < rows; ++t) {
+      auto dst = columns.begin() + (rank * rows + t) * 448;
+      std::copy_n(q.begin() + t * q_dim + rank * 320, 320, dst);
+      std::copy_n(kv.begin() + t * kv_dim + rank * 128, 128, dst + 320);
+    }
+  }
+  DevBuf gathered = upload(columns);
+  DGPP_CUDA_OK(cudaMemset(dqb.p, 0xff, q.size() * 2));
+  DGPP_CUDA_OK(cudaMemset(dkb.p, 0xff, kv.size() * 2));
+  dgpp::csa2_norms_rope(dqb.p, q_dim, dqw.p, q_dim, dkb.p, kv_dim, dkw.p, kv_dim, eps, off, rope_dim,
+                        static_cast<const int64_t*>(dpos.p), static_cast<const float*>(dinv.p), rows, nullptr,
+                        static_cast<const uint16_t*>(gathered.p));
+  sync();
+  require(qa == fused_dl<uint16_t>(dqb, q.size()), "gathered query RMSNorm changed bits");
+  require(ka == fused_dl<uint16_t>(dkb, kv.size()), "gathered latent RMSNorm and rotation changed bits");
+}
+
+DGPP_TEST(csa2_norms_rope_is_bitwise_the_three_kernels) {
+  check_norms_rope_columns({0, 7, 1000, -1, 65535});
+  check_norms_rope_columns({0, 1, 2, 3, 101, 102, 103, 104, 32765, 32766, 32767, 32768, 65534, 65535, -1, -1});
+}
+
+DGPP_TEST(csa2_gathered_draft_columns_match_contiguous_rmsnorm) {
+  constexpr int dim = 5120;
+  auto weights = random_bf16_bits(51, dim, -1, 1);
+  DevBuf w = upload(weights);
+  for (int rows : {1, 3, 8, 16}) {
+    auto x = random_bf16_bits(52, rows * dim, -3, 3);
+    std::vector<uint16_t> columns(x.size());
+    for (int rank = 0; rank < 4; ++rank)
+      for (int t = 0; t < rows; ++t)
+        std::copy_n(x.begin() + t * dim + rank * 1280, 1280, columns.begin() + (rank * rows + t) * 1280);
+    DevBuf contiguous = upload(x), gathered = upload(columns), out(x.size() * 2);
+    dgpp::csa2_rmsnorm_bf16(contiguous.p, dim, w.p, contiguous.p, dim, rows, dim, 1e-6f, nullptr);
+    dgpp::csa2_norm_draft_columns(static_cast<const uint16_t*>(gathered.p), static_cast<const uint16_t*>(w.p),
+                                  static_cast<uint16_t*>(out.p), rows, 1e-6f, nullptr);
+    sync();
+    require(fused_dl<uint16_t>(contiguous, x.size()) == fused_dl<uint16_t>(out, x.size()),
+            "gathered draft RMSNorm changed bits");
+  }
 }
 
 DGPP_TEST(dsa_decode_tail_is_bitwise_the_five_kernels) {

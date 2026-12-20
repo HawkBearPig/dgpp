@@ -14,6 +14,7 @@ Restart the deployment after changing either file.
 | I want to… | Start here |
 |---|---|
 | Choose nodes, network addresses or disk locations | [Site settings](#site-settings) |
+| Reduce intermittent decode stalls on dedicated Sparks | [Linux memory compaction](#linux-memory-compaction) |
 | Change the API address, model name or streaming behavior | [Deployment and endpoint](#deployment-and-endpoint) |
 | Accept larger file uploads or keep them across restarts | [File inputs](#file-inputs) |
 | Load a LoRA adapter or expose logits and activations to research tools | [Runtime adapters and research inference](#runtime-adapters-and-research-inference) |
@@ -102,9 +103,11 @@ of the parallel network paths used between nodes.
 | `DGPP_RELEASE_DIR` | Persistent directory on each node for installed server versions, stored as `dgpp-VERSION`. The SSH login must be able to write here. | `~/dgpp/releases` |
 | `DGPP_BUILD_DIR` | Build directory used by scripts. Relative paths start at the repository root. Leave unset to keep serving and testing builds separate. | `build-release` for serving and packaging; `build-ci` for tests, or `build-<preset>` when the test script uses `DGPP_PRESET` |
 | `DGPP_DATA_DIR` | Directory for evaluation data. Relative paths start at the repository root. | `data` |
-| `HF_HUB_CACHE` | Directory containing downloaded Hugging Face checkpoints. Choose a disk with room for the full checkpoint on each node. Overrides `HF_HOME/hub`. | `HF_HOME/hub`, otherwise `~/.cache/huggingface/hub` |
+| `HF_HUB_CACHE` | Directory containing downloaded Hugging Face checkpoints. Nodes can share one Hub directory over NFS. Overrides `HF_HOME/hub`. | `HF_HOME/hub`, otherwise `~/.cache/huggingface/hub` |
+| `DGPP_HF_CACHE_MODE` | How the downloader prepares peer caches. Choose `shared` to verify each peer's view of one Hub directory over SSH, or `separate` to copy the snapshot to each peer with rsync. The downloader's `--cache-mode` overrides this setting for one run. | `separate` |
 | `HF_HOME` | Base Hugging Face cache directory. DGPP uses its `hub` subdirectory when `HF_HUB_CACHE` is unset. | `~/.cache/huggingface` |
-| `DGPP_RESIDENT_CACHE_DIR` | Disk cache of prepared, per-rank weight images that make later starts faster. It uses additional disk space alongside the downloaded checkpoint. Overrides deployment `paths.resident_cache`. | `~/.cache/dgpp/resident` |
+| `DGPP_RESIDENT_CACHE_DIR` | Disk cache of prepared, per-rank weight images that make later starts faster. Keep this on local storage when sharing the Hub cache. Overrides deployment `paths.resident_cache`. | The deployment's path, then `$XDG_CACHE_HOME/dgpp/resident` or `~/.cache/dgpp/resident` |
+| `DGPP_NGRAM_CACHE_DIR` | Directory on each node's local NVMe for that rank's [Engram and n-gram tables](#local-n-gram-tables). Independent of the resident weight images. | Empty or unset uses the checkpoint directly |
 
 Stage and release directories must be absolute or begin with `~/`, without
 spaces or shell syntax. `~/` expands on each node. Log and stage subdirectories
@@ -113,6 +116,104 @@ prints the effective locations. An explicit `--log-dir` is used as-is.
 
 Experimental and diagnostic environment switches are described in
 [operations](operations.md). Normal model tuning belongs in the deployment JSON.
+
+### Local n-gram tables
+
+To keep embedding lookups local while sharing a Hugging Face cache over NFS,
+add this line to the launcher's `.env` on rank 0.
+
+```dotenv
+DGPP_NGRAM_CACHE_DIR="~/.cache/dgpp/ngram"
+```
+
+On upgrade, keep your existing Hub and resident image paths. Neither
+`DGPP_HF_CACHE_MODE` nor `DGPP_NGRAM_CACHE_DIR` moves resident images or
+changes their keys. If the checkpoint already lives on NVMe, you can leave
+`DGPP_NGRAM_CACHE_DIR` unset and continue to read the original shards.
+Changing the table cache directory requests a separate copy. The loader
+only checks the selected directory.
+
+Choose an absolute path or a `~/` path on local NVMe. Each node expands
+`~/` using its own home directory. Use `DGPP_NODE_OVERRIDES` for different
+mount points. For a direct `dgpp-serve` invocation, export the variable on
+each node. NFS and SMB destinations are refused. If staging fails, the
+loader stops with an error.
+
+On the first start, each rank copies only its own embedding rows and block
+scales. Allow about 94.4 GiB per node for DeepSeek-V4.1-Flash-1214 on two
+nodes, 47.2 GiB on four nodes or 19.1 GiB for Qwen4-35B-A3B-FP8 on one node, in addition to the
+resident weight images. DeepSeek-V4.1 maps the local Engram tables.
+Qwen3.8-Flash-Next and Qwen4 map the local file with `engine.ngram_table`
+set to `mmap`, or load it into device memory with `resident`. Models
+without these embeddings skip the cache. Alternate table checkpoints
+selected by `engine.engram_source` or `engine.ngram_table_model` work
+the same way.
+
+For a mapped local file, `engine.ngram_cache_keep_mib` lets the operating
+system keep pages it just read at startup. The budget applies per node to
+the end of the first table, which includes the block scales when present.
+The first lookup has little time to overlap computation. Later DeepSeek
+tables can load rows while the intervening layers run. The pages remain
+reclaimable. Reduce the budget on memory-constrained nodes. The default
+of zero retains the previous eviction hints.
+
+Keep the checkpoint and any Engram JSON sidecar available. At startup the
+loader checks the source file versions and byte ranges, then verifies the
+local payload checksum. It rebuilds incomplete or corrupt entries and
+publishes each new file atomically. A new revision or rank layout can
+create new files. There is no automatic eviction. To reclaim space, stop
+deployments using the directory and remove obsolete `.ngram` files.
+
+## Linux memory compaction
+
+For dedicated inference hosts, we recommend setting
+`vm.compaction_proactiveness = 0` on **rank 0 and every peer**. On a
+Spark the CPU and GPU share memory bandwidth. When Linux moves pages in
+the background, one slow rank can make the whole cluster wait during
+decode, even with zero swap.
+
+This [Linux policy](https://docs.kernel.org/admin-guide/sysctl/vm.html#compaction-proactiveness)
+affects every process and every model on the host. Zero disables proactive
+scans. Linux can still compact memory to satisfy allocations. On shared
+machines, check with the administrator first because other applications
+may need large contiguous blocks. DGPP leaves this setting to the host
+administrator. Neither `.env` nor deployment JSON controls it.
+
+### Install and verify
+
+Run these steps once per host, including any node you add later. Record
+the current value for rollback and check for an existing site policy.
+
+```bash
+sysctl vm.compaction_proactiveness
+```
+
+From the checkout or extracted release, install the
+[example file](../deploy/99-dgpp-inference.example.conf). If a peer has
+only the server binary, copy the example there first and use its local
+path in the `install` command. Preserve any existing local overrides.
+
+```bash
+sudo install -o root -g root -m 0644 deploy/99-dgpp-inference.example.conf \
+    /etc/sysctl.d/99-dgpp-inference.conf
+sudo sysctl -p /etc/sysctl.d/99-dgpp-inference.conf
+sysctl -n vm.compaction_proactiveness
+```
+
+The last command should print `0` immediately and again after the next
+reboot. No DGPP restart is needed. If the value changes at boot, check
+the [sysctl.d loading order](https://www.freedesktop.org/software/systemd/man/latest/sysctl.d.html)
+for a later file setting the same key.
+
+### Roll back
+
+Remove the file you installed and restore the value recorded on **that
+host**. This example assumes the previous value was `20`.
+
+```bash
+sudo rm /etc/sysctl.d/99-dgpp-inference.conf
+sudo sysctl -w vm.compaction_proactiveness=20
+```
 
 ## Deployment and endpoint
 
@@ -132,7 +233,7 @@ lists the supported model and node combinations.
 | `http.stream_flush` | How quickly ready output reaches a streaming client. `pass` checks during the regular 25 ms poll; `wake` also wakes the HTTP loop as soon as output is ready. `wake` can reduce delivery delay at the cost of more CPU work and socket sends. `--stream-flush` overrides it. | `pass` |
 | `http.sse_ping_interval` | Seconds of stream silence before a keep-alive comment is sent, including during queueing and prefill. This helps keep idle streams open through clients and proxies; it does not extend engine deadlines. Accepts 1–2147483647, or `-1` to disable. The server flag `--sse-ping-interval` overrides the file; a request's `sse_ping_interval` overrides the server setting. | 30 seconds |
 | `tokenizer.word_cache_entries` | Number of short text pieces whose token IDs rank 0 caches across requests, from 0 to 10000. Repeated text may tokenize faster; mostly unique text pays extra cache overhead. `0` disables the cache. It uses bounded host memory and preserves token IDs. | 0 |
-| `paths.resident_cache` | Deployment-specific directory for prepared weight images, which speed later starts and consume extra disk space. Prefer the site setting unless this deployment needs a separate cache. | `~/.cache/dgpp/resident`; `DGPP_RESIDENT_CACHE_DIR` takes precedence |
+| `paths.resident_cache` | Deployment-specific directory for prepared weight images, which speed later starts and consume extra disk space. `DGPP_RESIDENT_CACHE_DIR` takes precedence. | `$XDG_CACHE_HOME/dgpp/resident` or `~/.cache/dgpp/resident` |
 | `ports.metrics` | Metrics port on each peer's own node address, from 1 to 65535; `0` disables it. Lets monitoring collect each peer's step, prefill and memory-pool measurements. Rank 0 includes its own measurements at `/metrics/prometheus`. Must differ from fabric and journal ports. This is the only `ports` key allowed in a deployment template. See [per-rank metrics](openai-compatibility.md#per-rank-families). | 0 (off) |
 | `engine.model_alias` | Model name advertised by `/v1/models`, responses and health status. Clients must send this exact name in their `model` field or receive HTTP 404 `model_not_found`. The loaded checkpoint is still selected by `model`. | Empty: use the `model` repository ID |
 | `engine.reasoning_in_content` | Include reasoning in response `content`, separated by the model's `</think>` marker, rather than in `reasoning_content`. Enable for clients that need the combined format. Reasoning itself remains enabled. | false |
@@ -341,6 +442,20 @@ still uses `prefill_initial_tokens`.
 
 ## Execution and performance
 
+[Muse Glimmer NVFP4](model_cards/Muse-Glimmer-1.5-30B-NVFP4.md) uses
+`kv_dtype=bf16`, `activations=native`, `mtp=false` and its separate
+`dflash_model`. The checkpoint provides static input scales for the MLP
+and BF16 activation inputs for attention. The assistant uses
+`dflash_weights=checkpoint` and `draft_head=screen`.
+
+The [NVFP4A16 Hybrid](model_cards/Muse-Glimmer-1.5-30B-NVFP4.md#nvfp4a16-hybrid)
+templates use the same assistant and set `activations=bf16` and
+`bf16_weights=bf12`. The hybrid always uses BF16 activation inputs.
+The loader packs the embedding and head losslessly, then releases their
+BF16 buffers. Set `bf16_weights=checkpoint` to keep them uncompressed.
+The 4,096-token idle floor amortizes weight expansion for long prompts
+and can increase the time a new arrival waits for the current chunk.
+
 Use these settings after choosing capacity and latency limits. Many apply only
 to a particular model. Change one at a time and measure the result on your
 workload; [optimizing performance](optimizing_performance.md) explains how.
@@ -387,13 +502,14 @@ during generation. They do not select a different checkpoint unless stated.
 
 | Key | What it controls and what to expect | Default |
 |---|---|---|
-| `engine.bf16_weights` | Storage for supported BF16 weights. `checkpoint` keeps the original form. `bf12` uses a lossless 12-bit form, reducing weight reads and usually memory use, but prefill must unpack it. `bf12+bf16` keeps both forms for faster decode without unpacking during prefill, using extra memory. Values and decode results are preserved. Qwen retains both forms even with `bf12`; already-FP8 weights are unaffected. DeepSeek-V4.1 and DeepSeek-V4 pack their lm heads (the tensor-core decode form reads the 12-bit companion; the bf16 bytes stay resident for prefill). Inkling 2 with its draft model needs `bf12+bf16` to read each attention matrix once in a verify pass of more than eight rows: with `bf12` alone such a pass reads it once per eight rows. See the model notes in [operations](operations.md). | `checkpoint` |
+| `engine.bf16_weights` | Storage for supported BF16 weights. `checkpoint` keeps the original form. `bf12` uses a lossless 12-bit form, reducing weight reads and usually memory use, but prefill must unpack it. `bf12+bf16` keeps both forms for faster decode without unpacking during prefill, using extra memory. Values and decode results are preserved. The [Ergo EXL3 v2 template](model_cards/Ergo-EXL3-3.08bpw-v2.md) sets `bf12` for the exact output head. Both ordinary decode and DSpark verification read the packed weights. Qwen retains both forms even with `bf12`; already-FP8 weights are unaffected. DeepSeek-V4.1 and DeepSeek-V4 pack their lm heads (the tensor-core decode form reads the 12-bit companion; the bf16 bytes stay resident for prefill). Inkling 2 with its draft model needs `bf12+bf16` to read each attention matrix once in a verify pass of more than eight rows: with `bf12` alone such a pass reads it once per eight rows. See the model notes in [operations](operations.md). | `checkpoint` |
 | `engine.dense_weights` | Qwen's dense-projection storage. `checkpoint` keeps the shipped formats. `fp8` converts supported BF16 projections to FP8 at load time, saving memory and weight reads but introducing quantization error that can change answers. On Qwen3.8-27B this includes the BF16 vocabulary head; its templates enable it. Expert quantization is unchanged. Other families ignore this setting. | `checkpoint` |
 | `engine.attention_weights` | Full GLM-5.3 only: `checkpoint` keeps shipped attention projections; `int4` converts selected projections to 4-bit weights at load time. This saves memory and generation bandwidth but is lossy and can change answer quality. Other families ignore it. Validate quality before using it. | `checkpoint` |
 | `engine.embed_sharding` | Full GLM-5.3 and DeepSeek embedding-table placement. `replicated` keeps the full table on every rank. `vocab` divides vocabulary rows among ranks, saving memory but adding communication for token lookups. Other families ignore it. | `replicated` |
-| `engine.ngram_table` | Qwen3.8-Flash-Next's n-gram table, which supplies embeddings for token sequences. `resident` keeps it in device-accessible memory. `mmap` reads needed rows from local storage through the host page cache, saving resident memory but adding storage access that can slow requests. DeepSeek's Engram table uses its own mapped sidecar. | `resident` |
+| `engine.ngram_table` | Placement of Qwen3.8-Flash-Next and Qwen4 n-gram embeddings. `resident` keeps them in device-accessible memory. `mmap` reads rows through the host page cache, saving resident memory at the cost of storage access. DeepSeek-V4.1 always maps its Engram tables. See [local n-gram tables](#local-n-gram-tables) to put the backing files on NVMe. | `resident` |
 | `engine.ngram_table_model` | Hugging Face `ORG/NAME` repository supplying the n-gram table when the main Qwen checkpoint omits it, as with the AutoRound hybrid. Only table tensors come from this repository. It must be available in the model cache. | Empty: use the main checkpoint's table |
-| `engine.engram_source` | Hugging Face `ORG/NAME` repository supplying DeepSeek-V4.1's Engram tables when the checkpoint omits them, as the EXL3 re-pack does: the base release (`deepseek-ai/DeepSeek-V4.1-Flash-1017`). Only the table tensors come from this repository, and its Engram sidecar serves when the checkpoint has none. It must be available in the model cache. Refused for other families. | Empty: use the checkpoint's own tables |
+| `engine.engram_source` | Hugging Face `ORG/NAME` of the matching DeepSeek-V4.1 base release. The 1017 EXL3 pack reads the embedding tables from `deepseek-ai/DeepSeek-V4.1-Flash-1017`. [Avifenesh 2.8 bpw](model_cards/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw.md) reads those tables and the Engram projections from `deepseek-ai/DeepSeek-V4.1-Flash-1214`. The downloader fetches shards 47 and 48 with the metadata needed to generate the Engram sidecar. The server uses the source's sidecar if the pack has none. Refused for other families. | Empty uses the checkpoint's own tables |
+| `engine.ngram_cache_keep_mib` | MiB of the first [local mapped table](#local-n-gram-tables) to leave in the OS page cache after staging or verification. Requires `DGPP_NGRAM_CACHE_DIR` to have an effect. Qwen tables in device memory are unaffected. | 0 |
 | `engine.ngram_prestage` | With Qwen's `ngram_table: "mmap"`, and with DeepSeek-V4.1's Engram tables (always mmap'ed), fetch the next prefill chunk's table rows while the current chunk runs: the next chunk's rows are hashed from its host ids behind the current chunk's last tokens and gathered on a side stream; the next chunk takes them when its identity matches. Overlapping the work reduces waiting without changing values (a 32K DeepSeek-V4.1 prefill had 110–160 ms of the gather exposed per 4,096-token chunk). `false` uses sequential staging. | true |
 | `engine.fp8_head` | Qwen FP8 vocabulary-head computation: `gemv` processes rows in chunks; `mma` uses a streaming tensor-core computation. `mma` can improve performance and uses the same head reduction across row counts, but does not remove numerical differences earlier in the model. Requires `dense_weights: "fp8"`; NVFP4 templates select `mma`. | `gemv` |
 | `engine.mtp_expert_format` | Qwen MTP draft-expert checkpoint layout. Use `fp8` for the NVIDIA release's separate FP8 experts, or `bf16_fused` for the RadixArk release's combined BF16 tensors, which are converted to FP8 at load time. The Qwen3.5 MoE release uses `bf16` for separate BF16 draft experts, converted to block FP8 at load time. This changes draft proposals; the target still verifies them. Match the checkpoint layout so the loader can read it. Other families ignore it. | `fp8` |
@@ -411,6 +527,7 @@ Keep the template's choices unless you have measured both speed and quality.
 | `engine.dory_kv_cache` | Dory1.0-4B: the recurrent K/V policy. `per_loop` gives every loop of the recurrent block its own paged K/V planes — the exact path. `last_loop` shares one plane per layer and keeps only the last loop's rows: the pool at half the planes, and the earlier loops' history gone (lossy; one cold prefill is unaffected, decode and prefix reuse of a mid-loop state are not). Other families refuse it at startup. | `per_loop` |
 | `engine.prefill_dense` | `auto` selects the family policy: the weight tile for DeepSeek-V4.1, the existing streaming/large-row BF16 bridge for Qwen MXFP8. Explicit `tile` and `streaming` select either form. The DeepSeek-V4.1 prefill walk's dense projections (the attention's q/kv/o projections, the indexer's, the Engram projection, the draft's main projection): `tile` runs them on the fp8-weight tile GEMM, `streaming` on the decode rows' streaming form, which re-reads each weight once per 128 rows and ran a prompt's 4096-row chunks at a quarter of the tile kernel's rate. Both place the same bf16(e4m3 × scale) weights and accumulate in fp32 in different orders: equal within rounding, not bitwise, so a prefill row's value depends on the form, never on the chunk cut. Measured on DeepSeek-V4.1-Flash-1017 on four nodes (2026-10-18): cold prefill 0.480 / 1.415 / 4.045 / 15.328 s at 512 / 2K / 8K / 32K tokens against 0.514 / 1.572 / 4.715 / 17.916 streaming (−14 % at 8K and 32K); decode untouched. Qwen3.8 MXFP8 attention and shared-expert prefill can also select the tile path (resident E8M0 or F32 scales); `streaming` retains their existing streaming/large-row BF16 bridge path. Decode dispatch is unchanged. Other weight forms ignore the key. | `auto` |
 | `engine.prefill_fold_overlap` | The DeepSeek-V4.1 prefill walk's boundary folds overlapped with compute: a walk of 512 rows or more on a multi-rank world runs each layer as two row blocks (the boundary a row of the request's block grid nearest the middle), so every all-reduce of one block lands under the other block's attention, mHC site, router or expert accumulation, and block B's MoE fold under the next layer's block A. Bitwise the one-block walk (the attention takes the second block as it takes any chunk; the MoE's phased form runs the same kernels per row). Under the bounded prefill the encoder layers overlap; the decoder's replay segments are shorter than a block pair. Measured on DeepSeek-V4.1-Flash-1017 on four nodes (2026-10-18): see the model card. Other families keep their own overlap (GLM, DeepSeek-V4). The Qwen prefill walk has none and ignores the key. | `true` |
+| `engine.prefill_replicate_attention` | On four nodes, DeepSeek-V4.1 Flash can keep all encoder attention head shards on each rank. With bounded native prefill, tiled dense projections, fold overlap and 512 index selections, each rank computes all heads for its own query rows. This reduces communication and repeats fewer projections across prompts. Allow extra device memory per rank for the replicated weights. The decode head partition and the on-disk weight caches stay unchanged. | `false` |
 | `engine.decode_pdl` | The decode graph's kernel-to-kernel edges as programmatic dependencies: a kernel's blocks are scheduled as its predecessor's blocks exit and wait, before their first read, for the predecessor's completion, so each launch's ramp overlaps the previous drain. Only kernels that carry the wait take the edge (the registry in `engine/graph_pdl.hpp`); others keep plain edges. A collective that carries a runtime adapter's values releases the kernel behind it once its own data is staged, and that kernel reads its factor beside the network round trip. Arithmetic unchanged. `false` leaves every edge plain. | `true` |
 | `engine.prefill_window` | The DeepSeek-V4.1 prefill walk's window attention (the sliding window over the ring and the chunk's own rows): `flash` runs it on the flash listed attention kernel the main source uses, which reads a tile's keys once into shared memory per slab; `scalar` runs the partial kernel the decode window runs, which reads them once per thread. The two sum each row's window scores in different fp32 orders: equal within rounding, not bitwise (the model test gates the forms against each other; the decode audit walks the scalar form). The scalar kernel held 12 % of a 32K prefill. Other families ignore the key. | `flash` |
 | `engine.decode_window` | The DeepSeek-V4.1 decode step's window attention (the 128-key sliding window over the ring): `flash` runs it on the flash listed attention kernel, split eight ways like the scalar form (one 16-token tile per block), on a side stream beside the main source's kernel (the two read disjoint caches and write disjoint partials; the finish joins them); `scalar` runs the scalar partial kernel split eight ways in line, the form until 2026-10-19. The two differ in the window's fp32 summation order, the rounding class the decode audit certifies. The DSpark draft block's rows take the same form (before 2026-10-20 they kept the scalar kernel: 131–170 µs a draft layer). | `flash` |
@@ -421,7 +538,7 @@ Keep the template's choices unless you have measured both speed and quality.
 | `engine.prefill_bf16_partials` | Qwen3.8 AutoRound hybrid and DeepSeek-V4.1 with `prefill_activations` at `native`: store intermediate expert outputs in BF16 instead of FP32 during prefill. This halves their memory traffic and can speed prefill, with extra rounding that can change answers. For DeepSeek-V4.1 it is the form the release's reference code has, where every expert projection returns BF16 rows, applied to each rank's share of an expert. With `prefill_fp8_experts` on the Qwen4 family, the routed experts' down projection also writes BF16 rows. The AutoRound template and the DeepSeek-V4.1-Flash-1017 template enable it. | false |
 | `engine.prefill_fold_scales` | Qwen3.8 AutoRound hybrid: apply expert quantization scales to BF16 weights before multiplication. This changes rounding and can change answers. It is a performance experiment; recorded measurements found no speed gain and templates leave it off. | false |
 | `engine.prefill_fp8_gemm` | Qwen with `dense_weights: "fp8"`: use FP8 tensor cores for eligible block-FP8 dense prefill projections instead of expanding their weights to BF16 first. Smaller projections and unsupported scale grids retain their existing computation paths. Quantizes activations and can change answers. Independent of KV-cache and attention precision. The AutoRound template enables it. | false |
-| `engine.prefill_fp8_experts` | Qwen4 family: re-encode the routed experts at load so that every 128 x 128 block has a power-of-two scale, and run the prefill's routed multiplies on the block-scaled FP8 tensor cores against activations rounded to FP8 with a power-of-two scale per 32 values. The server no longer expands those weights to BF16 for prefill. The re-encode rounds every routed expert weight again, by up to about 6 % of its value, and decode reads the re-encoded weights too, so the setting changes the model's answers in prefill and in decode. Measured on Qwen4-35B-A3B on one Spark, see the [model card](model_cards/Qwen4-35B-A3B-FP8.md#the-expert-re-encode). The templates leave it off. It does nothing for a release whose routed experts are not block-FP8, and the resident image and the config digest both follow it. | false |
+| `engine.prefill_fp8_experts` | Qwen4 family: re-encode the routed experts at load so that every 128 x 128 block has a power-of-two scale, and run the prefill's routed multiplies on the block-scaled FP8 tensor cores against activations rounded to FP8 with a power-of-two scale per 32 values. The server no longer expands those weights to BF16 for prefill. The re-encode rounds every routed expert weight again, by up to about 6 % of its value, and decode reads the re-encoded weights too, so the setting changes the model's answers in prefill and in decode. Measured on Qwen4-35B-A3B on one Spark, see the [model card](model_cards/Qwen4-35B-A3B-FP8.md#the-expert-re-encode). The templates leave it off, and the one-Spark Qwen4-35B-A3B template lists it at `false` beside `prefill_bf16_partials`. It does nothing for a release whose routed experts are not block-FP8, and the resident image and the config digest both follow it. | false |
 | `engine.prefill_fp8_per_tensor` | Qwen3.8-27B: make extra FP8 weight copies with one scale per matrix and use them for prefill. Can speed matrix multiplication but requires substantial additional memory, about 23 GiB at the 27B shape. The added quantization can change answers, including greedy completions. | false |
 | `engine.prefill_activations` | Prefill activation precision for Qwen3.8-27B and DeepSeek-V4.1. `bf16` keeps intermediate inputs in BF16 and expands quantized weights for multiplication. `native` applies the checkpoint's own activation recipe to prompt rows. For Qwen3.8-27B that is its FP8 or mixed NVFP4/FP8 recipe, which allows faster tensor-core work without repeated weight expansion. For DeepSeek-V4.1 the input of every FP8 and MXFP4 multiply is rounded to FP8 with a power-of-two scale per 32 values, as the release's reference code does, and an expert's output takes its route weight before the down projection. `native` can change answers through rounding. The 27B templates and the DeepSeek-V4.1-Flash-1017 template enable it. Decode keeps BF16 activations. An EXL3 pack and every other family accept only `bf16`. | `bf16` |
 | `engine.activations` | MiniMax and Inkling 2 target activation precision for both prefill and decode. `native` uses dynamic MXFP8 dense projections and dynamic NVFP4 routed experts on MiniMax, and on Inkling 2 the checkpoint's expert input recipe: NVFP4 inputs with the four-over-six block scale choice on the NVFP4 layers and MXFP8 inputs on the MXFP8 layers. `bf16` keeps the comparison path. Independent of `kv_dtype`: MiniMax `nvfp4`/`fp4` cache storage also selects Q8KV4 attention, while `bf16` retains BF16 attention. Other families accept only `bf16`. MiniMax DSpark follows this setting for its MXFP8 context K/V and transformer projections; its auxiliary matrices and draft attention/cache retain BF16 precision. | `bf16` |
@@ -535,10 +652,10 @@ settings; use your deployment's measured values.
 | `engine.mtp_schedule_row_ms` | Estimated milliseconds for one verification row; must be greater than 0. Higher row cost makes extra drafts less attractive. Set from measurements of the deployment: a sweep of fixed depths gives the row cost as the slope of the pass time and the base as its intercept (DeepSeek-V4.1-Flash-1017 on four nodes, 2026-10-18: 5.17 ms per row on a 31.1 ms base; the template carries 5.2 / 31.1). | 8.0 ms |
 | `engine.mtp_schedule_base_ms` | Estimated fixed milliseconds per pass, including draft work; must be nonnegative. Higher fixed cost makes accepting several tokens in one pass more valuable. Used with row cost to estimate throughput. | 28.0 ms |
 | `engine.mtp_schedule_lambda` | Value assigned to decode time, in tokens/ms. Higher values demand more expected benefit before checking another draft. `0` derives an initial value as `1 / (base_ms + row_ms)`; a positive value supplies the floor for adaptation. | 0 (derived) |
-| `engine.mtp_schedule_min_depth` | Fewest drafts verified per scheduled step, from 0 to 7 and strictly below the loaded draft width. Higher values force more checking even when confidence is low. `0` lets a step verify the pending token alone when its first draft is not worth a row, and is for block drafters (DFlash2, DSpark, Inkling 2's draft model): a chained MTP draft needs at least 1. | 1 |
+| `engine.mtp_schedule_min_depth` | Fewest drafts verified per scheduled step, up to the loaded draft width. Higher values force more checking even when confidence is low. With `0`, DFlash2, DSpark on Ergo, MiniMax or DeepSeek V4.1, and Inkling 2's draft model can verify the pending token alone and still draft a new block. Other chained MTP drafters and schedules with `engine.mtp_schedule_max_live` need at least 1. | 1 |
 | `engine.mtp_schedule_options` | At most this many scheduled verify depths, from 0 to 6: the engine spreads them evenly between `engine.mtp_schedule_min_depth` and the draft width, always keeping the full block (three on a 4-draft block are 1, 3 and 4). `0` takes every depth the graph-variant budget holds. Fewer options round a policy depth up to the next one, never down: the DeepSeek EXL3 template pins three because its confidence under-reads the third row on code, where the depth-2 option cost 8 % of the tokens a step (2026-10-23). `1` keeps the full block alone, which with `engine.mtp_schedule_max_live` verifies the whole block for a request running alone and the minimum depth when requests share a pass. | `0` |
 | `engine.mtp_schedule_max_live` | Past this many live requests (decoding or prefilling), a step verifies and drafts only `engine.mtp_schedule_min_depth` tokens: the pass a fixed depth of that minimum would run. A reduced depth otherwise still drafts the whole block, and with several requests sharing a pass the deeper verify can cost more than it returns. `1` schedules the depth for a request running alone and leaves concurrent steps at the minimum. A request's first step back under the limit verifies the drafts the minimum step left it and drafts the whole block, and the scheduled depth resumes on the step after. Chained drafters only (not a block drafter). `0` applies the schedule at any concurrency. | 0 |
-| `engine.mtp_schedule_per_request` | `true`: a batched pass verifies each request's own depth. The batch takes the draft rows of highest predicted survival across its requests, so a request whose draft is confident verifies its whole block beside one that verifies nothing. Without it a batch verifies one depth for all its requests, the depth at which their mean survival stops paying, and one request with no schedulable confidence holds every request at the whole block. For a block draft scheduled from `engine.mtp_schedule_min_depth` 0, in a family whose pass can hold a different number of rows for each request (Ergo, MiniMax). A sampled request follows the schedule when it drafts the argmax (`engine.mtp_draft`), and otherwise verifies its whole block beside the others' own depths. A step that also prefills keeps the one-depth pass. The engine captures a graph for each supported total of verify rows at startup. Each Ergo shape uses one executable across both replay events. Other families keep two copies. For the four-slot Ergo templates, 52 verify graphs and 12 tails for steps that also prefill take about 1.46 GiB per rank. Default `false`. |
+| `engine.mtp_schedule_per_request` | Choose each request's verification depth independently on DeepSeek V4.1, Ergo and MiniMax. Requires `engine.mtp_schedule=true` and `engine.mtp_schedule_min_depth=0`. The batch verifies the draft rows most likely to be accepted, up to a total captured at startup. A fresh request or one without a confidence estimate verifies its full block. A step that also prefills keeps one depth for the batch. DeepSeek V4.1 and Ergo share one executable per shape across both replay events. MiniMax keeps two copies. The four-slot Ergo templates use 52 verify graphs and 12 tails for steps that also prefill, about 1.46 GiB per rank. | false |
 | `engine.mtp_schedule_best_option` | `true`: when the depth the schedule wants lies between two recorded depths, a step takes the one of the larger expected gain, the drafts' predicted survival weighed against the time of their verify rows. Without it a step takes the next deeper recorded depth and verifies rows the schedule had judged not worth their time. It changes how many drafts a pass verifies and never the output. | `false` |
 | `engine.mtp_schedule_adapt` | Update the value of decode time from committed tokens and modeled pass cost. This helps depth follow the workload and concurrency. `false` uses the fixed configured or derived value. | true |
 | `engine.mtp_schedule_sampled_scale` | Scale predicted acceptance for the sampled requests that follow the schedule, from 0 to 1: those using greedy drafts, and those using drawn drafts under `engine.mtp_schedule_drawn`. Smaller positive values are more conservative and tend to verify fewer drafts. `0` disables depth scheduling for sampled requests and verifies the full block. | 0.93 |
@@ -604,7 +721,7 @@ every proposed token. See [context lookup](mtp.md#context-lookup).
 
 | Key | What it controls and what to expect | Default |
 |---|---|---|
-| `engine.lookup_draft` | With native MTP, replace greedy proposals when the thresholds below pass. Sampled MTP keeps its normal proposals. With a block drafter, a request decoding alone can use an earlier match of at least `lookup_nstrong` tokens when the entire continuation lies outside the draft's window. The block path ignores `lookup_nmin` and `lookup_agree`. A sampled block request accepts each lookup proposal with the main model's probability for that token. | false |
+| `engine.lookup_draft` | With native MTP, replace greedy proposals when the thresholds below pass. NemoChonk sampled MTP can replace the whole proposal with a match of at least `lookup_nstrong` tokens. It never uses agreement to select a sampled proposal. Other sampled MTP models keep their normal proposals. With a block drafter, a request decoding alone can use an earlier match of at least `lookup_nstrong` tokens when the entire continuation lies outside the draft's window. The block path ignores `lookup_nmin` and `lookup_agree`. A sampled block request accepts each lookup proposal with the main model's probability for that token. | false |
 | `engine.lookup_nmin` | Minimum suffix-match length to consider, from 1 to 64 tokens. Higher values skip short, possibly accidental matches but miss some useful repeats. | 6 tokens |
 | `engine.lookup_nstrong` | Match length accepted without agreement from MTP, from 1 to 64 and at least `lookup_nmin`. Higher values demand stronger evidence before replacing drafts outright. | 8 tokens |
 | `engine.lookup_agree` | Number of leading proposals that a shorter match must share with MTP, from 0 to 16. Higher values require stronger agreement. `0` disables the shorter-match path. | 2 tokens |
@@ -665,7 +782,7 @@ show a problem.
 |---|---|---|
 | `engine.bulk_pace_gbps` | Sender pacing rate per RDMA queue pair for bulk and prefill traffic, in gigabits/s. Lower rates can reduce network contention but slow transfers. Negative derives a rate from link speed and from whether the nodes sit behind a switch; `0` disables pacing. This is not an API throughput limit. | -1 (automatic) |
 | `engine.bulk_inflight` | Maximum bulk-transfer stripes in flight per lane. `-1` uses a segment's share per queue pair: the bulk slots divided by the world size, 8 on four ranks. The bus raises a smaller value to that share, because a stripe's credit returns when its segment ends. Larger values measured the same speed on four ranks. Normally leave automatic. | -1 (automatic) |
-| `engine.rendezvous_timeout_ms` | How long ranks may take to join the transport setup. Increase for slow starts or delayed peers. Does not extend HTTP request timeouts. | 120000 ms |
+| `engine.rendezvous_timeout_ms` | How long ranks may take to join the transport setup. Also controls the separate wait for peer models to load, which allows at least an hour when rank 0 uses the [local n-gram cache](#local-n-gram-tables). Does not extend HTTP request timeouts. | 120000 ms |
 | `engine.stats_interval_s` | Seconds between periodic throughput and server-state log lines. Shorter intervals give finer visibility and produce more logs. `0` disables these periodic lines. | 10 seconds |
 | `engine.no_eos` | Ignore the model's end-of-sequence token, which normally finishes an answer. Intended for measurements that need to run to the token budget. Leave false for normal serving so answers can finish naturally. | false |
 
@@ -759,7 +876,9 @@ The native binary accepts these keys in `node_env`: `DGPP_ROCE_DEVICES`,
 launcher writes each peer's rank in place of its node name), `HF_HUB_CACHE`, `DGPP_RESIDENT_CACHE_DIR`,
 `DGPP_LOG_LEVEL`, `DGPP_MLOCK`, `DGPP_BUS_TIMELINE`, `DGPP_BUS_TIMELINE_DUMP` (a directory: every rank appends its collectives' stamps to `bus_gens_rank<r>.tsv` there, the cross-rank alignment's input), `DGPP_DSV41_DENSE_GEMV`,
 `DGPP_DENSE_GEMV_ROWS` and `DGPP_DSV41_EAGER_FOLD`. `DGPP_NO_SWAP` is used
-only by the launcher and is not written into the resolved file.
+only by the launcher and is not written into the resolved file. The launcher
+passes `DGPP_NGRAM_CACHE_DIR` and `DGPP_RESIDENT_CACHE_VERIFY` through each
+rank's environment, outside the resolved JSON.
 
 ### Applying a changed configuration
 

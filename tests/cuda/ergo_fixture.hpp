@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <stdexcept>
@@ -23,6 +24,15 @@
 #include "models/exl3_matrix.hpp"
 
 namespace ergofx {
+
+// All ranks share a CUDA context in the loopback tests. A first launch
+// on the expert-only rank can otherwise wait for a device sync while
+// another rank's collective waits for it (see bus_preload_kernels).
+inline void configure_loopback() {
+  ::setenv("CUDA_DEVICE_MAX_CONNECTIONS", "32", 0);
+  ::setenv("CUDA_MODULE_LOADING", "EAGER", 0);
+}
+
 
 namespace fs = std::filesystem;
 using dgpp::ErgoConfig;
@@ -71,6 +81,26 @@ inline std::vector<uint8_t> tensor_bytes(const ErgoExpectedTensor& e) {
   std::vector<uint8_t> out(e.nbytes());
   Rng rng(seed_for(e.name));
   const size_t n = e.numel();
+  // An ergoq-2 table with one-bit exponent codes. Scatter low outliers
+  // through the head so the lossless resident form needs escapes too.
+  if (e.name.starts_with("embedding.") || e.name.starts_with("head.")) {
+    if (e.name.ends_with(".raw")) {
+      for (auto& b : out) b = static_cast<uint8_t>(rng.next());
+    } else if (e.name.ends_with(".length")) {
+      out[121] = out[95] = 1;
+    } else if (e.name.ends_with(".code")) {
+      const uint64_t one = 1;
+      std::memcpy(out.data() + 95 * sizeof(one), &one, sizeof(one));
+    } else if (e.name.ends_with(".offset")) {
+      for (uint32_t i = 0; i < n; ++i) {
+        const uint32_t offset = i * 32;
+        std::memcpy(out.data() + i * sizeof(offset), &offset, sizeof(offset));
+      }
+    } else if (e.name == "head.stream") {
+      for (size_t i = 0; i < n; i += 193) out[i] = 1;
+    }
+    return out;
+  }
   if (e.role == ErgoTensorRole::Exl3Trellis) {
     for (auto& b : out) b = static_cast<uint8_t>(rng.next());
     return out;
@@ -175,8 +205,12 @@ inline void write_fixture(const ErgoConfig& cfg, const std::string& dir, const s
     std::fwrite(config_json.data(), 1, config_json.size(), f);
     std::fclose(f);
   }
-  write_safetensors(root / "top.safetensors", dgpp::ergo_expected_global_tensors(cfg));
-  size_t tensors = dgpp::ergo_expected_global_tensors(cfg).size();
+  auto top = dgpp::ergo_expected_global_tensors(cfg);
+  for (auto& e : top)
+    if (e.role == ErgoTensorRole::ExponentStream)
+      e.shape[0] = static_cast<int64_t>(cfg.vocab_size) * cfg.hidden_size / 8;
+  write_safetensors(root / "top.safetensors", top);
+  size_t tensors = top.size();
   for (int l = 0; l < cfg.num_hidden_layers; ++l) {
     char name[64];
     std::snprintf(name, sizeof name, "layer-%03d.safetensors", l);

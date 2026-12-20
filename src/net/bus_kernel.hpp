@@ -326,13 +326,27 @@ struct alignas(64) BusWriteBlockRecord {
 };
 static_assert(sizeof(BusWriteBlockRecord) == 64, "one cache line per write or flag block");
 
+// At 32 KiB and up, avoid repeatedly reading full chunks while a peer
+// is still producing its row. Both block accounting and launch must use
+// this selection. The ordinary small-row grid has lower entry cost.
+constexpr bool bus_write_trailer_wait(bool enabled, int world, int lanes, uint32_t elems) {
+  return enabled && world == 4 && lanes == 2 && elems >= 16384;
+}
+
+// Switched TP4. A second generation pays for itself from 320 KiB
+// (32 Flash rows). Each of the four owners needs whole BF16 vectors.
+constexpr bool bus_write_two_stage(bool enabled, int world, int lanes, size_t elems) {
+  return enabled && world == 4 && lanes == 2 && elems >= 32 * 5120 && elems <= 96 * 5120 &&
+         elems % 32 == 0;
+}
+
 cudaError_t launch_bus_allreduce_write(const BusAllReduceGraphView& v,
                                        int my_rank, const __nv_bfloat16* src,
                                        __nv_bfloat16* dst, uint32_t elems,
                                        BusAllReduceCtl* cell,
                                        BusWriteBlockRecord* recs,
                                        uint64_t deadline_cycles,
-                                       cudaStream_t stream);
+                                       cudaStream_t stream, bool trailer_wait = false);
 
 // ---- the flag transport (2026-12-03) ----------------------------------------
 //

@@ -57,6 +57,7 @@ import shlex
 import statistics
 import subprocess
 import sys
+from bench_stream import check_class_output
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 CLASSES = ("prose", "code", "json", "math", "chat")
@@ -103,11 +104,13 @@ def scoped_env(no_swap_scope):
 
 def deployment_from(template, port):
     cfg = json.loads(pathlib.Path(template).read_text())
-    cfg["http"] = {"bind_host": "127.0.0.1", "port": int(port)}
+    # Relocate the listener while preserving the template's stream delivery policy.
+    cfg.setdefault("http", {}).update(bind_host="127.0.0.1", port=int(port))
     return cfg
 
 
-DRAFT_KEYS = ("dflash_model", "dflash_attention_mix", "draft_head", "dflash_weights", "mtp_schedule", "mtp_schedule_row_ms", "mtp_schedule_base_ms",
+DRAFT_KEYS = ("dflash_model", "dflash_attention_mix", "draft_head", "draft_head_blocks", "dflash_weights",
+              "mtp_schedule", "mtp_schedule_row_ms", "mtp_schedule_base_ms",
               "mtp_schedule_lambda", "mtp_schedule_min_depth", "mtp_schedule_options", "mtp_schedule_max_live", "mtp_schedule_adapt", "mtp_schedule_sampled_scale", "mtp_schedule_drawn",
               "mtp_schedule_per_request", "mtp_schedule_best_option", "mtp_draft",
               "mtp_draft_temperature", "mtp_verify", "mtp_depth", "lookup_draft", "lookup_tail", "dflash_batch_rows", "dflash_depth")
@@ -129,10 +132,30 @@ def plain_deployment(cfg):
     return plain
 
 
-PROBE = ("import hashlib,json,pathlib,sys;st=json.loads(pathlib.Path(sys.argv[1]).read_text());p=pathlib.Path('/proc')/str(st['pid']);"
-         "s=dict(l.split(':',1) for l in (p/'status').read_text().splitlines() if ':' in l);"
-         "print(json.dumps(dict(pid=st['pid'],sha=hashlib.sha256((p/'exe').read_bytes()).hexdigest(),"
-         "swap_kib=int(s['VmSwap'].split()[0]),rss_kib=int(s['VmRSS'].split()[0]))))")
+# Sent to peers that may have only the serving binary. Read host counters
+# at the existing boundaries so collection adds no work to a decode step.
+PROBE = """
+import hashlib, json, pathlib, sys
+pid = json.loads(pathlib.Path(sys.argv[1]).read_text())['pid']
+proc = pathlib.Path('/proc')
+p = proc / str(pid)
+s = dict(line.split(':', 1) for line in (p / 'status').read_text().splitlines() if ':' in line)
+snapshot = dict(pid=pid, sha=hashlib.sha256((p / 'exe').read_bytes()).hexdigest(),
+                swap_kib=int(s['VmSwap'].split()[0]), rss_kib=int(s['VmRSS'].split()[0]))
+vm = {}
+try:
+    vm['compaction_proactiveness'] = int((proc / 'sys/vm/compaction_proactiveness').read_text())
+except (OSError, ValueError):
+    pass
+try:
+    for line in (proc / 'vmstat').read_text().splitlines():
+        key, value = line.split()
+        if key in ('compact_daemon_migrate_scanned', 'compact_stall', 'pgmigrate_success'):
+            vm[key] = int(value)
+except (OSError, ValueError):
+    pass
+print(json.dumps(dict(snapshot, host_vm=vm)))
+"""
 
 
 class Boot:
@@ -314,12 +337,20 @@ def span(d):
 def serving_cells(d):
     """Per class and concurrency: the engine's decode-only rate and the wall rate (medians of the repetitions)."""
     phases = json.loads((d / "decode.json").read_text())["phases"]
+    objects = []
+    for phase in phases:
+        if len(phase["requests"]) != phase["concurrency"]:
+            raise ValueError("missing requests in serving phase")
+        for request in phase["requests"]:
+            count = check_class_output(phase["class"], request)
+            if count is not None:
+                objects.append(count)
     cs = sorted({p["concurrency"] for p in phases})
     decode = {n: {c: statistics.median(p["engine"]["tokens_per_s"] for p in phases if p["class"] == c and p["concurrency"] == n)
                   for c in CLASSES} for n in cs}
     wall = {n: {c: statistics.median(p["metrics"]["wall_tokens_per_s"] for p in phases if p["class"] == c and p["concurrency"] == n)
                 for c in CLASSES} for n in cs}
-    return dict(concurrencies=cs, decode=decode, wall=wall)
+    return dict(concurrencies=cs, decode=decode, wall=wall, json_objects=objects)
 
 
 def prefill_cells(d):
@@ -415,6 +446,9 @@ def summarize(d):
         print("  decode tok/s (engine, decode steps only), range across classes: " + "  ".join(f"C{n} {span(s['decode'][n])}" for n in s["concurrencies"]))
         print("  wall tok/s (prefill and queueing included):                       " + "  ".join(f"C{n} {span(s['wall'][n])}" for n in s["concurrencies"]))
         print("  C1 decode by class: " + ", ".join(f"{c} {s['decode'][1][c]:.1f}" for c in CLASSES))
+        counts = s["json_objects"]
+        print(f"  JSON: {sum(counts)} complete objects in {len(counts)} visible replies "
+              f"({min(counts)}–{max(counts)} per reply)")
     if (d / "prefill.json").exists():
         p = prefill_cells(d)
         print("  cold prefill s: " + " / ".join(f"{p['prefill'][n]:.3f}" for n in sorted(p["prefill"])) + f"  (targets {sorted(p['prefill'])}, cached tokens {p['cached']}, actual {p['actual']})")

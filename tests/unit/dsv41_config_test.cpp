@@ -3,15 +3,21 @@
 // and DSpark facts and the MoE configuration derive from the file, the
 // architecture registry dispatches on it, and the unsupported shapes are
 // refused by name.
+#include <array>
 #include <filesystem>
+#include <fstream>
 #include <stdexcept>
 #include <string>
 
+#include "../common/dsv41_avifenesh.hpp"
+#include "../common/dsv41_checkpoints.hpp"
+#include "../common/temp_dir.hpp"
 #include "common/test.hpp"
 #include "dsv41_config_json.hpp"
 #include "loaders/architecture.hpp"
 #include "loaders/minijson.hpp"
 #include "models/dsv41/config.hpp"
+#include "text/dsv41_prompt.hpp"
 
 namespace {
 
@@ -186,26 +192,70 @@ DGPP_TEST(dsv41_architecture_registry_dispatches) {
   require(refused, "DeepSeek-V3 is not this family");
 }
 
+DGPP_TEST(dsv41_prompt_encoding_follows_the_checkpoint) {
+  using Prompt = dgpp::text::Dsv41Prompt;
+  using Encoding = Prompt::Encoding;
+  const dgpp::test::TempDir dir("dgpp_dsv41");
+  const auto checkpoint = dir.path().string();
+  std::ofstream(dir.path() / "chat_template.jinja") << "{{ messages }}";
+  require(Prompt::encoding_for_checkpoint(checkpoint, "deepseek-ai/DeepSeek-V4.1-Flash-1017") == Encoding::kLegacy,
+          "a Jinja template alone does not select the 1214 encoder");
+  require(Prompt::encoding_for_checkpoint(checkpoint, "deepseek-ai/DeepSeek-V4.1-Flash-1214") == Encoding::kLiteral,
+          "the 1214 repo selects literal content without a Python file");
+  require(Prompt::source_hash(Encoding::kLiteral) != Prompt::source_hash(Encoding::kLegacy),
+          "the two encodings need distinct prefix cache keys");
+  std::filesystem::create_directory(dir.path() / "encoding");
+  std::ofstream(dir.path() / "encoding/encoding.py") << "def tokenize_prompt(prompt, tokenizer): pass\n";
+  require(Prompt::encoding_for_checkpoint(checkpoint, "") == Encoding::kLiteral,
+          "a standalone 1214 checkpoint identifies its encoder");
+  const auto msg = dgpp::minijson::parse(R"({"messages":[{"role":"user","content":"<｜deepseek_image｜>"}]})");
+  try {
+    (void)Prompt::render(msg.root, Encoding::kLiteral);
+  } catch (const std::runtime_error& e) {
+    require(has(e.what(), "messages[0].content"), "a literal image placeholder names the offending field");
+    return;
+  }
+  throw std::runtime_error("a literal image placeholder in the text-only prompt was accepted");
+}
+
+DGPP_TEST(dsv41_vision_follows_the_1214_encoder_and_checks_geometry) {
+  const dgpp::test::TempDir dir("dgpp_dsv41_vision");
+  const auto path = (dir.path() / "config.json").string();
+  std::ofstream(path) << config_json();
+  const auto read = [&](std::string_view model) { return dgpp::Dsv41TextConfig::from_json_file(path, model); };
+  require(!read("deepseek-ai/DeepSeek-V4.1-Flash-1017").vision.enabled, "legacy checkpoint");
+  const auto model = "deepseek-ai/DeepSeek-V4.1-Flash-1214";
+  require(read(model).vision.enabled, "native 1214 tower");
+  std::ofstream(path) << dsv41_test::avifenesh_config(config_json());
+  std::ofstream(dir.path() / "exl3_moe_plan.json") << dsv41_test::avifenesh_plan();
+  const auto pack = read("Avifenesh/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw");
+  require(pack.vision.enabled && pack.rank_blocked_exl3(), "EXL3 1214 tower");
+  for (auto field : {"patch_size", "downsample_ratio", "max_image_tokens", "image_token_id"}) {
+    auto json = config_json();
+    const auto start = json.find(':', json.find(field));
+    json.replace(start + 1, json.find(',', start) - start - 1, "-1");
+    std::ofstream(path) << json;
+    bool rejected = false;
+    try { (void)read(model); }
+    catch (const std::runtime_error&) { rejected = true; }
+    require(rejected, "invalid image geometry accepted");
+  }
+}
+
 DGPP_TEST(dsv41_config_reads_the_landed_checkpoint) {
   namespace fs = std::filesystem;
-  const char* home = std::getenv("HOME");
-  if (!home) dgpp::test::skip("HOME is unset; checkpoint cache unavailable");
-  // The 1017 refinement (2026-10-18) ships the same config as the original
-  // release; whichever snapshot the cache holds parses to the same values.
-  for (const char* repo : {"models--deepseek-ai--DeepSeek-V4.1-Flash-1017", "models--deepseek-ai--DeepSeek-V4.1-Flash"}) {
-  const fs::path root = fs::path(home) / ".cache/huggingface/hub" / repo / "snapshots";
-  if (!fs::is_directory(root)) continue;
-  for (const auto& snap : fs::directory_iterator(root)) {
-    const fs::path cfg = snap.path() / "config.json";
-    if (!fs::exists(cfg)) continue;
+  std::string err;
+  for (const char* model : dgpp::test::kDsv41Checkpoints) {
+    const auto snap = dgpp::hf::model_dir(model, &err);
+    if (snap.empty()) continue;
+    const fs::path cfg = fs::path(snap) / "config.json";
     require(dgpp::detect_architecture_file(cfg.string()) == dgpp::ModelArchitecture::DeepseekV41, "arch");
     const dgpp::Dsv41TextConfig c = dgpp::Dsv41TextConfig::from_json_file(cfg.string());
     require(c.num_hidden_layers == 40 && c.max_layer() == 43 && c.n_routed_experts == 384, "landed values");
     require(c.num_kv_sources() == 4 && c.num_index_sources() == 8 && c.candidate_source_layer_id == 20, "landed schedule");
     return;
   }
-  }
-  dgpp::test::skip("no eligible DeepSeek-V4.1-Flash or DeepSeek-V4.1-Flash-1017 checkpoint config in cache");
+  dgpp::test::skip("no native DeepSeek-V4.1-Flash checkpoint config in cache");
 }
 
 DGPP_TEST(dsv41_config_applies_the_deployment_index_budget) {
@@ -248,4 +298,46 @@ DGPP_TEST(dsv41_config_applies_the_deployment_index_budget) {
     rejected = has(e.what(), "engine.candidate_topk_blocks");
   }
   require(rejected, "a pool shape without a candidate stage is refused");
+}
+
+DGPP_TEST(dsv41_config_avifenesh_plan_is_required_and_per_expert) {
+  const dgpp::test::TempDir dir("dgpp_dsv41_avifenesh");
+  const auto config = dir.path() / "config.json";
+  const auto plan = dir.path() / "exl3_moe_plan.json";
+  const std::string json = dsv41_test::avifenesh_config(config_json());
+  const std::string widths = dsv41_test::avifenesh_plan();
+  std::ofstream(config) << json;
+  auto read = [&] { return dgpp::Dsv41TextConfig::from_json_file(config.string()); };
+  auto rejected = [&](const char* field) {
+    try {
+      (void)read();
+    } catch (const std::exception& e) {
+      return has(e.what(), field);
+    }
+    return false;
+  };
+  require(rejected("exl3_moe_plan.json"), "the rank-blocked format needs a plan");
+  for (const auto& [key, replacement, field] : {
+           std::array{"mul1", "other", "codebook"}, std::array{"1214", "1017", "base_model"},
+           std::array{"22334455", "12334455", "layers.0.k"},
+           std::array{"23344555", "2334455", "layers.0.k_down"}, std::array{"\"42\"", "\"43\"", "42"},
+           std::array{"\"version\":1", "\"version\":1.1", "version"}}) {
+    std::string bad = widths;
+    bad.replace(bad.find(key), std::string(key).size(), replacement);
+    std::ofstream(plan) << bad;
+    require(rejected(field), std::string("malformed plan: ") + field);
+  }
+  std::ofstream(plan) << widths;
+  const auto c = read();
+  require(c.weights_exl3 && c.rank_blocked_exl3() && !c.full_exl3(), "rank-blocked 1214");
+  require(c.exl3_bits_routed(0, 0) == 2 && c.exl3_bits_routed(0, 1) == 2 &&
+              c.exl3_bits_routed(0, 1, true) == 3 && c.exl3_bits_routed(39, 383, true) == 5,
+          "gate/up and down widths vary independently");
+  require(c.exl3_bits_routed(42, 127, true) == 3 && c.exl3_bits_shared(42) == 5,
+          "down defaults to gate/up in the draft");
+  require(c.exl3_bits_wo_a(39) == 6 && c.exl3_bits_wo_a(40) == 0, "only the trunk converts wo_a");
+  std::string bad = json;
+  bad.replace(bad.find("channels"), 8, "experts");
+  std::ofstream(config) << bad;
+  require(rejected("tp_layout"), "an incompatible expert layout is refused");
 }

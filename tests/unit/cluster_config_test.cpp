@@ -454,6 +454,12 @@ DGPP_TEST(cluster_config_parses_fills_defaults_and_derives_the_world) {
   require(!refusal(R"({"model":"m","nodes":["h"],"engine":{"ngram_table_model":"nope"}})").empty(),
           "ngram_table_model must be ORG/NAME");
   require(fp8.engine.engram_source.empty(), "engram_source empty by default");
+  require(fp8.engine.ngram_cache_keep_mib == 0, "retaining local table pages must be opt-in");
+  const auto cached = dgpp::serve::parse_cluster_config(
+      R"({"model":"m","nodes":["h"],"engine":{"ngram_cache_keep_mib":4096}})", "t");
+  require(cached.engine.ngram_cache_keep_mib == 4096, "local table page budget");
+  require(!refusal(R"({"model":"m","nodes":["h"],"engine":{"ngram_cache_keep_mib":-1}})").empty(),
+          "negative local table page budget accepted");
   const dgpp::serve::ClusterConfig engram = dgpp::serve::parse_cluster_config(
       R"({"model":"m","nodes":["h"],"engine":{"engram_source":"deepseek-ai/DeepSeek-V4.1-Flash-1017"}})", "t");
   require(engram.engine.engram_source == "deepseek-ai/DeepSeek-V4.1-Flash-1017", "engram_source parses");
@@ -757,6 +763,8 @@ DGPP_TEST(cluster_config_theResolvedFileParsesAndTheDigestIsStable) {
               ex.engine.kv_capacity == 786432 && ex.engine.queue_limit == 8 &&
               ex.engine.kv_dtype == "bf16" && ex.engine.bf16_weights == "bf12+bf16" &&
               ex.engine.decode_graph && ex.engine.mtp && ex.release.empty() &&
+              ex.engine.mtp_depth == 2 && ex.engine.mtp_schedule &&
+              ex.engine.mtp_schedule_max_live == 2 && ex.engine.mtp_schedule_options == 1 &&
               ex.ssh_user == "ops",
           "the resolved deployment has the model settings and example site values");
   require(dgpp::serve::config_digest("a") == dgpp::serve::config_digest("a") &&

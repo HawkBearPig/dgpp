@@ -1102,9 +1102,31 @@ DGPP_TEST(qwen_engines_loopback_world_2_wide_mtp_slot_reuse_and_continuation) {
           require(got == expected, "yielding/cached MTP prefill changes the monolithic transcript");
           graph.close(1);
         }
+        graph.prefix_release(0);
+
+        // A one-token completion can still leave a usable prefix. The
+        // cached prompt's draft position is one row behind, just as at
+        // an intermediate prefill cut. Resume and compare every pick.
+        const std::vector<int64_t> prefix(long_prompt.begin(), long_prompt.begin() + 16);
+        graph.configure_output_budget(1, 1);
+        (void)graph.prefill(1, prefix);
+        graph.reserve(1, 17);
+        require(model.session_draft_position(1) == 15, "prefix completion ran an extra draft");
+        graph.prefix_snapshot(1, 0, 16);
+        graph.close(1);
+        graph.configure_output_budget(1, kSteps + 1);
+        std::vector<int32_t> resumed{graph.prefill_cached(1, long_prompt, &plan)};
+        graph.reserve(1, 128);
+        while (resumed.size() <= kSteps) {
+          const auto tokens = graph.step_batch({0, 1, slots - 1});
+          resumed.insert(resumed.end(), tokens[1].begin(), tokens[1].end());
+        }
+        resumed.resize(kSteps + 1);
+        graph.close(1);
         graph.close(0);
         graph.close(slots - 1);
         graph.prefix_release(0);
+        require(resumed == expected, "attached prefix after a final prefill pick changed the transcript");
       }
       {
         // Exercise the scheduler over real per-slot cursors and MTP graphs:

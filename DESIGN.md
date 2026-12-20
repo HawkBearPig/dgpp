@@ -1,11 +1,21 @@
 # DGPP Engine Design
 
 This document describes the implemented serving architecture. The
-shared runtime supports the GLM, Qwen, DeepSeek, MiMo, MiniMax, Flint, Inkling 2 and Dory architectures listed
+shared runtime supports the GLM, Qwen, DeepSeek, MiMo, MiniMax, Flint, Inkling 2, Muse Glimmer, NemoChonk Flash and Dory architectures listed
 in the [supported-model guide](README.md), with resident loading, tensor
 parallelism, decode graphs, sampling, prefix caching and speculative decoding.
 World size and memory requirements depend on the model
 and configuration.
+
+[Muse Glimmer](docs/muse_glimmer_plan.md) shards the dense MLP and the
+query heads. At TP4 each pair of ranks replicates one KV head. The
+residual branches reduce before their centered post-norm. The assistant
+reads the resulting layer outputs and shares the target's paged block
+table. Its candidate screen has no role in target scoring.
+The [NVFP4A16 Hybrid](docs/muse_glimmer_plan.md#nvfp4a16-hybrid)
+retains separate multipliers within the combined attention projection.
+It uses BF16 activations and shares the losslessly packed embedding and
+vocabulary-sharded output head with the assistant.
 
 The attention, weight-placement and state examples below describe
 GLM-5.3-Flash unless another family is named. Qwen's GDN/QSA/GR/PLE
@@ -260,6 +270,14 @@ reached readiness in 15–25 s with a warm image, versus about 4.5 minutes
 from checkpoint shards. `DGPP_RESIDENT_CACHE`,
 `DGPP_RESIDENT_CACHE_DIR` and `DGPP_RESIDENT_CACHE_VERIFY` control the
 cache; see [operations](docs/operations.md).
+
+The optional [local n-gram cache](docs/configuration.md#local-n-gram-tables)
+stores each rank's embedding rows and block scales separately from the
+layer images. Loaders translate global hash IDs into offsets in these
+files. A writer locks one entry, copies the selected checkpoint ranges,
+then synchronizes and renames the file. A reader checks the source identity
+and the local CRC32C before reuse. DeepSeek and Qwen can map the files
+directly. Qwen can also upload the rows to device memory.
 
 Before allocation, the serving application checks a memory plan covering
 weights, caches, activations, scratch and engine buffers. The loader also
@@ -2744,6 +2762,14 @@ frontend handles the checkpoint's template, reasoning markers and tool
 format. Unsupported input modalities and request fields are rejected
 with errors naming the parameter. Supported schema constraints and
 tool-choice rules are enforced through token masks as described in §10.
+
+DeepSeek-V4.1-Flash-1214's frontend emits the control tokens for turns,
+reasoning and tool calls directly. It tokenizes the text between them with
+added-token matching disabled, so a quoted marker stays literal. Assistant
+history can also contain the checkpoint's eight grounding markers. The
+[1214 encoder](docs/model_cards/DeepSeek-V4.1-Flash-1214.md#chat-encoding)
+has a distinct prefix cache key. Earlier V4.1 releases tokenize the entire
+rendered prompt.
 
 Before rendering, assistant `thinking` content parts are folded into owned
 `reasoning_content` storage unless an explicit string already supplies it.

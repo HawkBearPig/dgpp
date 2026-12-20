@@ -309,7 +309,7 @@ constexpr uint32_t kBusWriteRing = 8;           // rows per (peer, lane) slab
 constexpr uint32_t kBusWriteChunkBytes = 512;   // one warp: 32 lanes x 16 bytes
 constexpr uint32_t kBusWriteChunkElems = 248;   // 31 data lanes x 8 bf16
 constexpr uint32_t kBusWriteDataLanes = 31;     // lane 31 carries the trailer
-inline uint32_t bus_write_chunks(size_t bf16_elems) {
+DGPP_BUS_HD inline uint32_t bus_write_chunks(size_t bf16_elems) {
   return static_cast<uint32_t>((bf16_elems + kBusWriteChunkElems - 1) / kBusWriteChunkElems);
 }
 // The chunked row for a payload of `payload_bytes` (a latency slot): every
@@ -323,6 +323,10 @@ inline size_t bus_write_row_bytes(size_t payload_bytes) {
 struct BusTokenPartition {
   uint32_t width = 0;  // BF16 elements per token, zero for a replicated fold
   bool gather = false;
+  // Used by the first half of a two-stage write reduction. Split the
+  // destination's own interval across both rails, including edge chunks
+  // in both adjacent destinations when a boundary cuts through a chunk.
+  bool stripe_owner = false;
   // An activation exchange has one equally sized run per rank. In this
   // case each sender numbers its chunks from zero in its own receive
   // ring at the peer. Both lanes can then carry that sender's data.
@@ -346,6 +350,19 @@ struct BusTokenPartition {
     const uint32_t hi = 1 + (last - 1) / kBusWriteChunkElems;
     if (lo > begin) begin = lo;
     if (hi < end) end = hi;
+  }
+  DGPP_BUS_HD uint32_t owner_midpoint(uint32_t elems, int rank, uint32_t& lo, uint32_t& hi) const {
+    lo = 0;
+    hi = bus_write_chunks(elems);
+    clip(elems, 4, rank, lo, hi);
+    return lo + (hi - lo + 1) / 2;
+  }
+  DGPP_BUS_HD void owner_rail(uint32_t elems, int rank, int rail, uint32_t& lo, uint32_t& hi) const {
+    const uint32_t mid = owner_midpoint(elems, rank, lo, hi);
+    if (rail == 0)
+      hi = mid;
+    else
+      lo = mid;
   }
 };
 // Lane striping (2026-10-19): with two lanes (the Spark's two PCIe

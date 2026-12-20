@@ -113,7 +113,7 @@ class SessionModel : public PrefillReporting {
   // A batched pass may hold a different number of rows for each request
   // (session_graph_capture_batch_rows) only in a family that says so: its
   // walk takes every row's request and position from the device tables and
-  // its commit has no rollback segment.
+  // its rollback state, if any, has a snapshot for each packed row.
   static constexpr bool kRaggedVerify = false;
   struct Outputs : DecodeOutputs {
     std::vector<std::vector<uint16_t>> layer_states;  // per layer, when captured
@@ -399,9 +399,9 @@ class SessionModel : public PrefillReporting {
   // The ragged batch: `rows` rows in all, each request's own count staged
   // before every replay (session_graph_stage_batch_rows) and read as a
   // prefix of its `feed_rows`-row feed. Its verdict takes the device spans.
-  // For a family with no rollback segments: a commit then only advances
-  // the request's position.
+  // A commit uses those same spans to locate any rollback snapshots.
   void session_graph_capture_batch_rows(int rows, int requests, int feed_rows);
+  void session_graph_capture_commit_batch_rows(const PickVerdict* verdicts);
   void session_graph_use_batch_rows_contract(int rows, int requests, int feed_rows);
   void session_graph_stage_batch_rows(const int* rows_of, int requests);
   const int32_t* device_request_spans() const { return d_req_spans_; }
@@ -442,9 +442,10 @@ class SessionModel : public PrefillReporting {
   // batched draft run's rows, landed in each slot's window; the family's
   // chain hooks bracket them per slot.
   void session_graph_capture_draft_chain_batch(const PickVerdict* verify_verdicts, const PickVerdict* draft_verdicts,
-                                               int index, bool first, bool last);
+                                               int index, bool first, bool last, int active = 0);
   void session_graph_capture_next_tokens_batch(const PickVerdict* draft_verdicts);
-  void session_graph_capture_next_tokens_batch(const std::vector<const PickVerdict*>& draft_verdicts);
+  void session_graph_capture_next_tokens_batch(const std::vector<const PickVerdict*>& draft_verdicts,
+                                                int last_requests = 0);
   int64_t session_draft_position(int req) const {
     check_req(req, "session_draft_position");
     return mtp_ ? mtp_pos_[static_cast<size_t>(req)] : 0;
@@ -707,7 +708,7 @@ void SessionModel<D>::init_session(const SessionParams& p) {
   eos_ = p.eos;
   max_context_ = std::min<int64_t>(max_cache_tokens_, p.max_position_embeddings);
   {
-    const int chunk = D::prefill_chunk_tokens();
+    const int chunk = prefill_chunk_for(derived());
     chunk_tokens_ = max_tokens_ >= chunk ? chunk : (max_tokens_ / snapshot_align_) * snapshot_align_;
   }
   const size_t R = static_cast<size_t>(max_requests_);
@@ -1038,9 +1039,7 @@ void SessionModel<D>::prefill_chunk(PrefillCursor& cursor, int64_t budget) {
   cursor.span_start = run.last_chunk;
   if (c1 < end) {
     // The chunk after this one on the same grid and cuts.
-    int64_t c2 = cursor.cut_index < cursor.cuts.size() ? cursor.cuts[cursor.cut_index] : end;
-    if (budget > 0) c2 = cursor.relative_budget ? c1 + std::min(c2 - c1, budget)
-                                              : std::min(c2, (c1 / budget + 1) * budget);
+    const int64_t c2 = cursor.predict_end(derived(), c1, budget);
     if (c2 > c1 && c2 - c1 <= max_tokens_) {
       run.next_ids = ids + (c1 - start);
       run.next_T = static_cast<int>(c2 - c1);
@@ -1163,6 +1162,11 @@ bool SessionModel<D>::session_prefill_advance(PrefillCursor& cursor, int64_t chu
   const int64_t budget = chunk_tokens == 0 ? cursor.budget_tokens : chunk_tokens;
   if (budget < snapshot_align_ || budget > max_tokens_ || budget % snapshot_align_ != 0)
     throw std::invalid_argument("session_prefill_advance: chunk budget must fit max_tokens and snapshot alignment");
+  if constexpr (requires { derived().prefill_snapshot_suffix(cursor, 0, 0); }) {
+    const auto n = cursor.next_end(budget) - cursor.next;
+    if (derived().prefill_snapshot_suffix(cursor, n, budget))
+      return session_prefill_advance_group(std::vector<PrefillCursor*>{&cursor}, {budget}).front();
+  }
   if (cursor.suspended) {
     push_position(cursor.req);
     if (mtp_) push_mtp_position(cursor.req);
@@ -1679,7 +1683,10 @@ void SessionModel<D>::session_attach(int req, const void* src, const SessionSnap
   if (src == nullptr) throw std::invalid_argument("session_attach: null buffer");
   open_slot(req);
   const uint8_t* d = static_cast<const uint8_t*>(src);
-  derived().read_state_snapshot(req, d);
+  if constexpr (requires { derived().read_state_snapshot(req, d, meta.position); })
+    derived().read_state_snapshot(req, d, meta.position);
+  else
+    derived().read_state_snapshot(req, d);
   d += derived().snapshot_state_bytes();
   if (mtp_) {
     derived().read_draft_snapshot(req, d);
@@ -1953,14 +1960,17 @@ void SessionModel<D>::session_graph_stage_batch() {
 template <class D>
 void SessionModel<D>::session_graph_use_batch_rows_contract(int rows, int requests, int feed_rows) {
   if (requests < 1 || requests > max_requests_ || feed_rows < 1 || feed_rows > kSpecRows || rows < requests ||
-      rows > requests * feed_rows || rows > max_decode_rows_ || rows > max_tokens_)
+      rows > requests * feed_rows || rows > max_decode_rows_ || rows > max_tokens_ ||
+      (mtp_ && (requests * feed_rows > max_decode_rows_ || requests * feed_rows > max_tokens_)))
     throw std::invalid_argument("session_graph_use_batch_rows_contract: invalid ragged batch shape");
   graph_device_positions_ = true;
   graph_device_tokens_ = true;
   graph_has_draft_ = mtp_;
   graph_batch_requests_ = requests;
   graph_rows_per_request_ = feed_rows;  // the most rows a request holds
-  graph_feed_rows_ = 0;
+  // The packed verify reads a gathered copy. A chained draft must write
+  // its next tokens back to the persistent full-width feeds.
+  graph_feed_rows_ = mtp_ ? feed_rows : 0;
   decode_rows_ = rows;
   if (mtp_) draft_rows_ = decode_rows_;
 }
@@ -1986,11 +1996,8 @@ void SessionModel<D>::session_graph_capture_batch_rows(int rows, int requests, i
   session_graph_use_batch_rows_contract(rows, requests, feed_rows);
   if (std::none_of(session_pos_.begin(), session_pos_.end(), [](int64_t p) { return p > 0; }))
     throw std::logic_error("session_graph_capture_batch_rows: capture needs one open request");
-  {
-    const auto segments = derived().spec_segments(0, 0);
-    if (segments.count != 0 || segments.replay_dst != nullptr)
-      throw std::logic_error("session_graph_capture_batch_rows: a family with rollback segments keeps equal rows a request");
-  }
+  if (!D::kRaggedVerify || derived().spec_segments(0, 0).replay_dst != nullptr)
+    throw std::logic_error("session_graph_capture_batch_rows: unsupported rollback layout");
   graph_has_draft_ = false;
   GraphBatchMapping<SessionModel<D>>::inputs_rows(*this, requests, rows, feed_rows);
   const std::vector<int64_t> shape(static_cast<size_t>(rows), 0);
@@ -2005,6 +2012,21 @@ void SessionModel<D>::session_graph_capture_batch_rows(int rows, int requests, i
   run.batch_requests = requests;
   run.snapshots = true;
   (void)derived().run_rows(run);
+}
+
+template <class D>
+void SessionModel<D>::session_graph_capture_commit_batch_rows(const PickVerdict* verdicts) {
+  // Snapshot offsets vary at every replay. Keep the spans intact through
+  // the last commit, even for a request whose first row is all it keeps.
+  GraphBatchMapping<SessionModel<D>>::commit(*this, verdicts, graph_batch_requests_, graph_rows_per_request_,
+                                              d_req_spans_);
+  if (mtp_) {
+    // The native draft gathers the accepted hidden rows by request and
+    // position. Its chain picks use a fixed stride, with padding after
+    // each slot's accepted prefix, independent of the packed verify.
+    spec_batch_rows(graph_batch_map_source_ ? d_batch_map_ : nullptr, graph_batch_requests_,
+                    graph_rows_per_request_, d_req_ids_, d_req_spans_, stream_);
+  }
 }
 
 template <class D>
@@ -2144,32 +2166,7 @@ void SessionModel<D>::session_graph_capture_draft(int req, const PickVerdict* ve
 template <class D>
 void SessionModel<D>::session_graph_capture_next_tokens(int req,
                                                         const std::vector<const PickVerdict*>& draft_verdicts) {
-  check_req(req, "session_graph_capture_next_tokens");
-  // One draft into a two-row feed is the fixed depth-1 form. One draft into a
-  // wider feed (the scheduled verify depth's narrow variant) writes the
-  // feed's prefix below.
-  if (draft_verdicts.size() == 1 && (graph_feed_rows_ > 0 ? graph_feed_rows_ : decode_rows_) == 2) {
-    session_graph_capture_next_tokens(req, draft_verdicts[0]);
-    return;
-  }
-  if (!graph_device_tokens_ || !graph_has_draft_)
-    throw std::logic_error("session_graph_capture_next_tokens: needs a device-token capture with the draft in the graph");
-  if (draft_verdicts.empty() || draft_verdicts.size() > static_cast<size_t>(kSpecMaxDrafts))
-    throw std::invalid_argument("session_graph_capture_next_tokens: draft count");
-  // The feed carries every draft of the block whatever the verify's rows.
-  // A replay that drafts fewer (the narrow variant) writes [next, draft_1 ..
-  // draft_m]; the rows past them keep an older step's tokens, which the
-  // engine does not verify (its count of the drafts available).
-  const int feed_rows = graph_feed_rows_ > 0 ? graph_feed_rows_ : decode_rows_;
-  if (feed_rows < 1 + static_cast<int>(draft_verdicts.size()))
-    throw std::logic_error("session_graph_capture_next_tokens: the token feed is [next, draft_1 .. draft_n] (T >= 1 + n)");
-  SpecDrafts d;
-  for (size_t i = 0; i < draft_verdicts.size(); ++i) {
-    if (draft_verdicts[i] == nullptr) throw std::invalid_argument("session_graph_capture_next_tokens: null verdict");
-    d.v[i] = draft_verdicts[i];
-  }
-  d.count = static_cast<int>(draft_verdicts.size());
-  spec_next_tokens(d_next_ + req, d, step_tokens_, stream_);
+  GraphBatchMapping<SessionModel<D>>::next_tokens(*this, req, draft_verdicts);
 }
 
 template <class D>
@@ -2244,7 +2241,8 @@ void SessionModel<D>::session_graph_capture_draft_chain(int req, const PickVerdi
 template <class D>
 void SessionModel<D>::session_graph_capture_draft_batch(const PickVerdict* verify_verdicts) {
   if (!mtp_) refuse_mtp("session_graph_capture_draft_batch");
-  if (graph_batch_requests_ <= 0 || graph_rows_per_request_ < 2 || !graph_device_positions_ || !graph_device_tokens_)
+  if (graph_batch_requests_ <= 0 || std::max(graph_rows_per_request_, graph_feed_rows_) < 2 ||
+      !graph_device_positions_ || !graph_device_tokens_)
     throw std::logic_error(
         "session_graph_capture_draft_batch: requires a device-driven fixed batch of 1 + depth rows per request");
   if (verify_verdicts == nullptr) throw std::invalid_argument("session_graph_capture_draft_batch: null verdicts");
@@ -2253,28 +2251,30 @@ void SessionModel<D>::session_graph_capture_draft_batch(const PickVerdict* verif
   spec_draft_rows_batched(verify_verdicts, graph_batch_requests_, graph_rows_per_request_,
                               d_mtp_pos_, d_step_pos_, step_tokens_, d_next_, stream_,
                               graph_batch_map_source_ ? d_batch_map_ : nullptr);
-  draft_rows_ = decode_rows_;
+  draft_rows_ = graph_batch_requests_ * graph_rows_per_request_;
   if constexpr (requires { derived().mtp_select_block(0); }) derived().mtp_select_block(0);
-  derived().mtp_run_rows(/*req=*/0, step_tokens_, 0, decode_rows_, /*decode_row=*/true, /*capture=*/true,
-                         /*head_rows=*/decode_rows_, graph_batch_requests_);
+  derived().mtp_run_rows(/*req=*/0, step_tokens_, 0, draft_rows_, /*decode_row=*/true, /*capture=*/true,
+                         /*head_rows=*/draft_rows_, graph_batch_requests_);
   graph_has_draft_ = true;
 }
 
 template <class D>
 void SessionModel<D>::session_graph_capture_draft_chain_batch(const PickVerdict* verify_verdicts,
                                                               const PickVerdict* draft_verdicts, int index, bool first,
-                                                              bool last) {
+                                                              bool last, int active) {
   if (!D::kDraftChain)
     throw std::logic_error("session_graph_capture_draft_chain_batch (depth >= 2): not wired for this family");
   if (!mtp_) refuse_mtp("session_graph_capture_draft_chain_batch");
-  if (graph_batch_requests_ <= 0 || graph_rows_per_request_ < 2 || !graph_device_positions_ || !graph_device_tokens_ ||
-      !graph_has_draft_)
+  if (graph_batch_requests_ <= 0 || std::max(graph_rows_per_request_, graph_feed_rows_) < 2 ||
+      !graph_device_positions_ || !graph_device_tokens_ || !graph_has_draft_)
     throw std::logic_error("session_graph_capture_draft_chain_batch: needs the fixed batch with the draft in the graph");
   if (verify_verdicts == nullptr || draft_verdicts == nullptr)
     throw std::invalid_argument("session_graph_capture_draft_chain_batch: null verdicts");
   if (index < 0 || index >= kSpecRows - 1)
     throw std::invalid_argument("session_graph_capture_draft_chain_batch: chain index");
-  const int k = graph_batch_requests_;
+  const int k = active == 0 ? graph_batch_requests_ : active;
+  if (k < 1 || k > graph_batch_requests_ || (k != graph_batch_requests_ && (!last || !graph_batch_map_source_)))
+    throw std::invalid_argument("draft chain: only the last mapped pass may narrow");
   if (first)
     for (int q = 0; q < (graph_batch_map_source_ ? max_requests_ : k); ++q)
       derived().snapshot_chain_state(q);
@@ -2296,44 +2296,18 @@ void SessionModel<D>::session_graph_capture_draft_chain_batch(const PickVerdict*
 
 template <class D>
 void SessionModel<D>::session_graph_capture_next_tokens(int req, const PickVerdict* draft_verdict) {
-  check_req(req, "session_graph_capture_next_tokens");
-  if (!graph_device_tokens_ || !graph_has_draft_)
-    throw std::logic_error("session_graph_capture_next_tokens: needs a device-token capture with the draft in the graph");
-  if ((graph_feed_rows_ > 0 ? graph_feed_rows_ : decode_rows_) != 2)
-    throw std::logic_error("session_graph_capture_next_tokens: the token feed is [next, draft] (T = 2)");
-  if (draft_verdict == nullptr) throw std::invalid_argument("session_graph_capture_next_tokens: null verdict");
-  spec_next_tokens(d_next_ + req, draft_verdict, step_tokens_, stream_);
+  GraphBatchMapping<SessionModel<D>>::next_tokens(*this, req, {&draft_verdict, 1});
 }
 
 template <class D>
 void SessionModel<D>::session_graph_capture_next_tokens_batch(const PickVerdict* draft_verdicts) {
-  session_graph_capture_next_tokens_batch(std::vector<const PickVerdict*>{draft_verdicts});
+  GraphBatchMapping<SessionModel<D>>::next_tokens_batch(*this, {&draft_verdicts, 1});
 }
 
 template <class D>
-void SessionModel<D>::session_graph_capture_next_tokens_batch(const std::vector<const PickVerdict*>& draft_verdicts) {
-  if (!graph_device_tokens_ || !graph_has_draft_ || graph_batch_requests_ <= 0 || graph_rows_per_request_ < 2)
-    throw std::logic_error("session_graph_capture_next_tokens_batch: requires the fixed draft graph");
-  if (draft_verdicts.empty() || draft_verdicts.size() > static_cast<size_t>(kSpecMaxDrafts))
-    throw std::invalid_argument("session_graph_capture_next_tokens_batch: draft count");
-  // The feeds carry every draft of the block whatever the verify's rows
-  // (the reduced-depth batch verified a prefix off the compacted copy).
-  const int feed_rows = graph_feed_rows_ > 0 ? graph_feed_rows_ : graph_rows_per_request_;
-  if (feed_rows < 1 + static_cast<int>(draft_verdicts.size()))  // fewer drafts: the narrow variant writes a prefix
-    throw std::logic_error(
-        "session_graph_capture_next_tokens_batch: the token feed is [next, draft_1 .. draft_n] per request (T >= 1 + n)");
-  SpecDrafts d;
-  for (size_t i = 0; i < draft_verdicts.size(); ++i) {
-    if (draft_verdicts[i] == nullptr)
-      throw std::invalid_argument("session_graph_capture_next_tokens_batch: null verdicts");
-    d.v[i] = draft_verdicts[i];
-  }
-  d.count = static_cast<int>(draft_verdicts.size());
-  int64_t* feeds = (graph_feed_rows_ > 0 || graph_batch_map_source_)
-                       ? d_tokens_ + static_cast<size_t>(max_decode_rows_)
-                       : step_tokens_;
-  spec_next_tokens_batched(d_next_, d, graph_batch_requests_, feed_rows, feeds, stream_,
-                               graph_batch_map_source_ ? d_batch_map_ : nullptr);
+void SessionModel<D>::session_graph_capture_next_tokens_batch(const std::vector<const PickVerdict*>& draft_verdicts,
+                                                               int last_requests) {
+  GraphBatchMapping<SessionModel<D>>::next_tokens_batch(*this, draft_verdicts, last_requests);
 }
 
 template <class D>

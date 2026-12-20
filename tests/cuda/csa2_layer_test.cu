@@ -462,10 +462,13 @@ struct Scenario {
   std::vector<std::vector<float>> hidden;  // per request, per position: [hidden] rows (all positions ever generated)
 
   explicit Scenario(int tp, const std::string& tag_, int64_t cache_tokens = 512,
-                    size_t dot_budget = 64ull << 20) : max_cache(cache_tokens), tag(tag_) {
+                    size_t dot_budget = 64ull << 20, int chunk_rows = 64, bool index_mma = false)
+      : max_tokens(chunk_rows), max_cache(cache_tokens), tag(tag_) {
     cfg.hidden = 256; cfg.q_lora = 64; cfg.o_lora = 32; cfg.num_heads = 16; cfg.o_groups = 4;
     cfg.index_topk = 16; cfg.candidate_block = 8; cfg.candidate_blocks = 4; cfg.window = 32; cfg.ring_slots = 48;
     cfg.block_tokens = 32; cfg.tp = tp;
+    cfg.index_weight_mma = index_mma;
+    if (index_mma) gemm.set_decode_mma(true);
     const int lh = cfg.local_heads(), lg = cfg.local_groups(), hpg = cfg.heads_per_group();
     // Six layers: window; ratio-2 kv+index source (ord 0, tail 0); ratio-2
     // reuse; ratio-1 kv+index+candidate source (ord 1); ratio-1 reindex
@@ -703,6 +706,20 @@ DGPP_TEST(csa2_layer_matches_the_oracle_over_prefill_decode_and_rollback) {
   }
 }
 
+DGPP_TEST(csa2_decode_rechecks_index_budget_for_every_row) {
+  Scenario s(4, "index-budget", 512, 64ull << 20, 64, true);
+  // The ratio-1 candidate source and its reindex layer keep the first
+  // 16 entries. The regular ratio-2 selector has twice that runway.
+  s.decode({{0, 0, 16}});
+  s.decode({{1, 0, 1}, {0, 16, 1}});
+  s.decode({{0, 17, 15}});
+  // Only the last row crosses the regular selector's limit. All keys
+  // from the previous short steps must still be available for scoring.
+  s.decode({{1, 1, 3}, {0, 32, 2}});
+  s.decode({{1, 4, 1}});
+  require(s.layer->index_violations() == 0, "invalid keys after short-context selection");
+}
+
 DGPP_TEST(csa2_prefill_reuses_score_workspace_at_shorter_contexts) {
   for (const int tp : {1, 4}) {
     for (const int64_t capacity : {512, 4096}) {
@@ -761,6 +778,91 @@ DGPP_TEST(csa2_prefill_staged_tiles_are_the_unstaged_output) {
         require(s.record[i] == want[i], s.tag + ": prefill call " + std::to_string(i) +
                                             " differs between the staged and the unstaged form");
     }
+  }
+}
+
+DGPP_TEST(csa2_prefill_shares_each_source_across_tiles_and_refreshes_it_for_the_next_chunk) {
+  std::vector<std::vector<uint16_t>> expected;
+  for (bool staged : {false, true}) {
+    Scenario s(1, staged ? "chunk-staged" : "chunk-direct", 512, 64ull << 20, 288);
+    s.layer->set_staged_prefill(staged);
+    unsigned long long stats[4];
+    dgpp::dsa_attn_stage_stats(stats, true, 0);
+    // Each chunk ends with a short tile. The second window includes a
+    // prefix from the first chunk and the selected lists change.
+    // Compare the same device queries and keys. Rounding a projected
+    // query by one BF16 ulp can change the discrete FP4 selection before
+    // either attention path runs. The tests above check the whole chain
+    // against the host. Here we also check every attention output bit
+    // before the output projection can hide differences.
+    int64_t pos = 0;
+    for (int rows : {288, 160}) {
+      require(s.pool.ensure_request_blocks(0, pos + rows, 0), "chunk blocks");
+      DevBuf dh = upload(s.hidden_bits(0, pos, rows)), dout(size_t(rows) * s.cfg.hidden * 2);
+      for (size_t l = 0; l < s.layers.size(); ++l) {
+        s.layer->rebind(s.layers[l].w, int(l));
+        s.layer->enqueue_prefill(dh.p, s.pool, 0, pos, rows, dout.p, 0);
+        DGPP_CUDA_OK(cudaDeviceSynchronize());
+        s.record.push_back(download<uint16_t>(s.layer->debug_attn_out(), size_t(rows) * s.cfg.local_heads() * 512));
+        s.record.push_back(download<uint16_t>(dout.p, size_t(rows) * s.cfg.hidden));
+      }
+      pos += rows;
+    }
+    require(s.layer->index_violations() == 0, s.tag + ": index-key exactness violations");
+    dgpp::dsa_attn_stage_stats(stats, false, 0);
+    if (staged) {
+      // Six layers read a window, five also read the main cache.
+      require(stats[0] == 2 * (6 + 5) && stats[1] == 0, "one staged copy per source and chunk");
+      require(s.record == expected, "chunk staging changed the prefill output");
+    } else {
+      require(stats[0] == 0, "staging disabled");
+      expected = std::move(s.record);
+    }
+  }
+}
+
+DGPP_TEST(csa2_prefill_can_exchange_shared_projections_before_assigning_positions) {
+  constexpr int rows = 64;
+  std::vector<std::vector<uint16_t>> reference;
+  for (bool exchange : {false, true}) {
+    Scenario s(1, "shared projections");
+    require(s.layer->projection_words(true) == 0, "disabled activation recipe");
+    s.layer->set_prefill_act_qdq(true);
+    require(s.layer->prepare(rows / 2), "half projection plans");
+    for (int pos : {0, rows}) {
+      require(s.pool.ensure_request_blocks(0, pos + rows, 0), "projection blocks");
+      DevBuf dh = upload(s.hidden_bits(0, pos, rows)), dout(size_t(rows) * s.cfg.hidden * 2);
+      for (size_t l = 0; l < s.layers.size(); ++l) {
+        const auto& w = s.layers[l].w;
+        s.layer->rebind(w, int(l));
+        const size_t words = s.layer->projection_words(true);
+        const size_t base = (s.cfg.q_lora + 64) / 2 + 512 + (w.index_source ? 32 : 0);
+        require(s.layer->projection_words(false) == base, "replay needs no compressor");
+        const size_t comp = w.kv_source ? (w.ratio == 2 ? 2048 : 512) : 0;
+        require(words == base + comp, "projection record width");
+        DevBuf packets(size_t(rows) * words * 2);
+        if (exchange) {
+          // Consume the two halves out of order. Each projection uses
+          // the same temporary space and has no request or position.
+          for (int start : {rows / 2, 0}) {
+            auto* dst = static_cast<uint16_t*>(packets.p) + start * words;
+            auto* src = static_cast<uint16_t*>(dh.p) + start * s.cfg.hidden;
+            s.layer->project_prefill(src, rows / 2, dst, true, 0);
+          }
+        }
+        s.layer->enqueue_prefill(exchange ? packets.p : dh.p, s.pool, 0, pos, rows, dout.p, 0, 0, true, 0,
+                                 exchange ? words : 0);
+        DGPP_CUDA_OK(cudaDeviceSynchronize());
+        const size_t q = size_t(rows) * s.cfg.local_heads() * 512;
+        s.record.push_back(download<uint16_t>(s.layer->debug_q(), q));
+        s.record.push_back(download<uint16_t>(s.layer->debug_kv(), size_t(rows) * 512));
+        s.record.push_back(download<uint16_t>(s.layer->debug_attn_out(), q));
+        s.record.push_back(download<uint16_t>(dout.p, size_t(rows) * s.cfg.hidden));
+      }
+    }
+    require(s.layer->index_violations() == 0, "projection index-key exactness");
+    if (exchange) require(s.record == reference, "exchanged projections changed prefill");
+    else reference = std::move(s.record);
   }
 }
 

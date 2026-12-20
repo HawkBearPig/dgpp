@@ -63,7 +63,10 @@ class DraftHead {
   // 12-bit companions: a head whose bf16 bytes are not device-resident
   // builds from the companion, so the first call (companion not packed yet)
   // declines quietly when `quiet` and the second one builds.
-  bool init(const HeadMatrix& head, int max_rows, int rank, cudaStream_t stream, bool quiet = false);
+  // Provide max_rows * head.k elements of non-aliasing scratch to use
+  // BF16 activations for the screen. The buffer must live through replay.
+  bool init(const HeadMatrix& head, int max_rows, int rank, cudaStream_t stream, bool quiet = false,
+            uint16_t* bf16_rotation = nullptr);
   bool enabled() const { return blocks_ > 0; }
   int blocks() const { return blocks_; }
   size_t bytes() const { return bytes_; }

@@ -74,12 +74,82 @@ class BootstrapTest(unittest.TestCase):
             self.assertFalse(self.site.exists())
             self.assertFalse(self.config.exists())
 
+    def test_shared_cache_mode_persists_without_adding_server_keys(self):
+        args = [*self.args, "--configure-only"]
+        setup.main([*args, "--cache-mode", "shared", "--cache-dir", "/mnt/models/hub",
+                    "--ngram-cache-dir", "~/local/ngram"])
+        setup.main(args)
+        values = site_env.settings()
+        self.assertEqual(site_env.hf_cache_mode(values), "shared")
+        env = site_env.resolve_config(self.config, values)["node_env"][0]
+        self.assertEqual(env["HF_HUB_CACHE"], "/mnt/models/hub")
+        self.assertEqual(env["DGPP_NGRAM_CACHE_DIR"], "~/local/ngram")
+        self.assertNotIn("DGPP_HF_CACHE_MODE", env)
+
+    def test_upgrade_keeps_existing_site_paths_and_server_config(self):
+        # A site set up before either cache option existed. The head uses
+        # HF_HOME, the peer has its own Hub and resident image locations.
+        self.site.write_text(
+            f'DGPP_CLUSTER_CONFIG="{self.config}"\nDGPP_NODES="head peer"\n'
+            'HF_HOME="~/models"\nDGPP_RESIDENT_CACHE_DIR="/local/resident"\n'
+            'DGPP_NODE_OVERRIDES=\'{"peer":{"HF_HUB_CACHE":"/data/hub",'
+            '"DGPP_RESIDENT_CACHE_DIR":"~/images"}}\'\n')
+        self.config.write_text(json.dumps({"model": "org/model", "world_size": 2,
+                                           "engine": {"ngram_table": "mmap"}}))
+        before = self.site.read_bytes(), self.config.read_bytes()
+        setup.main(["--non-interactive", "--configure-only", "--env-file", str(self.site)])
+        self.assertEqual((self.site.read_bytes(), self.config.read_bytes()), before)
+        values = site_env.settings()
+        self.assertEqual(site_env.hf_cache_mode(values), "separate")
+        original = site_env.resolve_config(self.config, values)
+        self.assertEqual(original["node_env"], [
+            {"HF_HUB_CACHE": "~/models/hub", "DGPP_RESIDENT_CACHE_DIR": "/local/resident"},
+            {"HF_HUB_CACHE": "/data/hub", "DGPP_RESIDENT_CACHE_DIR": "~/images"},
+        ])
+        # Distribution and local table storage are independent. Neither
+        # can introduce new keys into an installed server's strict JSON.
+        shared = site_env.resolve_config(self.config, {**values, "DGPP_HF_CACHE_MODE": "shared"})
+        self.assertEqual(shared, original)
+        local = {**values, "DGPP_NGRAM_CACHE_DIR": "~/tables"}
+        self.assertEqual(site_env.hf_cache_mode(local), "separate")
+        self.assertEqual(site_env.server_config(site_env.resolve_config(self.config, local)), original)
+
     def test_exported_conflict_is_reported_before_writes(self):
         with patch.dict(os.environ, {"DGPP_NODES": "head"}):
             with self.assertRaisesRegex(ValueError, "unset"):
                 setup.main([*self.args, "--configure-only", "--nodes", "127.0.0.1"])
         self.assertFalse(self.site.exists())
         self.assertFalse(self.config.exists())
+
+    def test_interactive_upgrade_leaves_implicit_cache_locations_unpinned(self):
+        self.site.write_text(f'DGPP_CLUSTER_CONFIG="{self.config}"\nDGPP_NODES="127.0.0.1"\n'
+                             'HF_HOME="/models"\nDGPP_NGRAM_CACHE_DIR="/local/existing-tables"\n')
+        for deployment in ("", "/prior/weights"):
+            with self.subTest(deployment=deployment), patch.dict(os.environ, {"XDG_CACHE_HOME": "/prior"}), \
+                    patch.object(sys.stdin, "isatty", return_value=True), \
+                    patch.object(setup, "ask", side_effect=lambda label, default="": default):
+                self.config.write_text(json.dumps({"model": "org/model", "world_size": 1,
+                                                   "paths": {"resident_cache": deployment}}))
+                setup.main(["--configure-only", "--env-file", str(self.site)])
+                settings = site_env.read_env(self.site)
+                self.assertNotIn("DGPP_RESIDENT_CACHE_DIR", settings)
+                self.assertNotIn("HF_HUB_CACHE", settings)
+                env = site_env.resolve_config(self.config, site_env.DEFAULTS | settings)["node_env"][0]
+                self.assertEqual(env["HF_HUB_CACHE"], "/models/hub")
+                self.assertEqual(env["DGPP_NGRAM_CACHE_DIR"], "/local/existing-tables")
+                self.assertEqual(cluster_doctor.resident_root({**os.environ, **env}, deployment),
+                                 deployment or "/prior/dgpp/resident")
+
+    def test_probe_uses_rank_resident_directory_before_deployment_and_xdg(self):
+        env = {"XDG_CACHE_HOME": "/xdg", "DGPP_NGRAM_CACHE_DIR": "/tables",
+               "HF_HUB_CACHE": "/hub", "DGPP_RESIDENT_CACHE_DIR": "/prior"}
+        self.assertEqual(cluster_doctor.resident_root(env, "/deployment"), "/prior")
+        self.assertIsNone(cluster_doctor.resident_root({**env, "DGPP_RESIDENT_CACHE": "off"}, "/deployment"))
+        del env["DGPP_RESIDENT_CACHE_DIR"]
+        self.assertEqual(cluster_doctor.resident_root(env, "/deployment"), "/deployment")
+        self.assertEqual(cluster_doctor.resident_root(env, ""), "/xdg/dgpp/resident")
+        del env["XDG_CACHE_HOME"]
+        self.assertEqual(cluster_doctor.resident_root(env, None), str(Path.home() / ".cache/dgpp/resident"))
 
     def test_exported_input_is_saved_even_when_file_does_not_exist(self):
         with patch.dict(os.environ, {"DGPP_NODES": "127.0.0.1"}):
@@ -231,6 +301,47 @@ class BootstrapTest(unittest.TestCase):
         self.assertEqual(commands[1][1:4], ["-m", "pip", "install"])
         self.assertTrue(str(commands[2][1]).endswith("download_model.py"))
 
+    def test_engram_setup_generates_on_head_before_sync_and_reuses_sidecar(self):
+        cfg = {"model": "org/model", "node_env": [{}], "engine": {"engram_source": "org/base"}}
+        with patch.object(cluster_doctor, "cached_snapshot", return_value=self.root), \
+                patch.object(cluster_doctor, "checkpoint_size", return_value=42) as pack, \
+                patch.object(cluster_doctor, "snapshot_size", return_value=43) as source, \
+                patch.object(setup, "run") as run:
+            self.assertEqual(setup.model_action("auto", cfg), "download")
+            pack.assert_called_once_with(self.root, external_engram=True)
+            source.assert_called_once_with(self.root, engram="source")
+            setup.prepare_model("download", self.config, engram_source="org/base")
+            commands = [call.args[0] for call in run.call_args_list]
+            self.assertIn("numpy", commands[1])
+            self.assertIn("--local-only", commands[2])
+            self.assertTrue(str(commands[3][1]).endswith("dsv41_engram_tables.py"))
+            self.assertNotIn("--check", commands[3])
+            self.assertIn("--sync-only", commands[4])
+            (self.root / cluster_doctor.ENGRAM_SIDECAR).write_text("{}")
+            self.assertEqual(setup.model_action("auto", cfg), "sync")
+            run.reset_mock()
+            setup.prepare_model("download", self.config, engram_source="org/base")
+            self.assertIn("--check", run.call_args_list[3].args[0])
+            run.reset_mock()
+            setup.prepare_model("verify", self.config, engram_source="org/base")
+            self.assertEqual(run.call_count, 1)
+            self.assertIn("--verify-only", run.call_args.args[0])
+
+    def test_token_file_is_only_forwarded_to_download_and_never_saved(self):
+        self.fake_prerequisites()
+        token_file = self.root / ".hf_token"
+        token_file.write_text("private-token")
+        with patch.object(setup, "run") as run:
+            setup.main([*self.args, "--token-file", str(token_file), "--model-action", "download"])
+            setup.main([*self.args, "--token-file", str(token_file), "--model-action", "sync"])
+        commands = [c.args[0] for c in run.call_args_list if "--token-file" in c.args[0]]
+        self.assertEqual(len(commands), 1)
+        self.assertTrue(str(commands[0][1]).endswith("download_model.py"))
+        self.assertEqual(commands[0][-2:], ["--token-file", token_file])
+        for text in (self.site.read_text(), self.config.read_text(), self.output.getvalue(), str(run.call_args_list)):
+            self.assertNotIn("private-token", text)
+        self.assertNotIn(str(token_file), self.site.read_text())
+
     def test_ssh_failure_has_recovery_and_does_not_disable_host_verification(self):
         cfg = {"nodes": ["head", "peer"], "ssh_user": "ops"}
         with patch.object(setup.subprocess, "run", return_value=Mock(returncode=255, stderr="Host key verification failed")) as run:
@@ -375,6 +486,11 @@ class BootstrapTest(unittest.TestCase):
         check = cache_check()
         self.assertEqual(check["status"], "fail")
         self.assertIn("not writable", check["detail"])
+        spec.update(shared_cache=True, nodes=["127.0.0.1", "127.0.0.2"],
+                    ports={"http": 0, "fabric": 0, "journal": 0})
+        self.assertEqual(cache_check()["status"], "fail")
+        spec["rank"] = 1
+        self.assertEqual(cache_check()["status"], "ok")
 
     def test_dependency_checks_detect_old_cmake_and_cuda_and_missing_headers(self):
         def probe(command, **kwargs):

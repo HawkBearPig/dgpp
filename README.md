@@ -76,11 +76,21 @@ prompt classes, and C is the number of concurrent client requests.
 | Qwen3.8-27B FP8 | 4 | 58-137 | 219-406 | 1.25 / 4.39 / 17.6 |
 | DeepSeek-V4.1-Flash-1017 MXFP4/FP8 | 4 | 54-89 | 84-139 | 1.01 / 2.64 / 10.0 |
 | DeepSeek-V4.1-Flash-1017 EXL3 3.5 bpw | 4 | 70-134 | 165-248 | 1.19 / 3.45 / 13.3 |
+| [Muse Glimmer 1.5 30B NVFP4](docs/model_cards/Muse-Glimmer-1.5-30B-NVFP4.md#measured-performance) | 1 | 21.4-62.0 | 131.4-296.8 | 0.948 / 4.993 / 19.933 |
+| [Muse Glimmer 1.5 30B NVFP4](docs/model_cards/Muse-Glimmer-1.5-30B-NVFP4.md#measured-performance) | 2 | 40.5-109.7 | 203.4-503.9 | 0.712 / 3.427 / 14.333 |
+| [Muse Glimmer 1.5 30B NVFP4](docs/model_cards/Muse-Glimmer-1.5-30B-NVFP4.md#measured-performance) | 4 | 71.9-185.9 | 316.3-648.3 | 0.583 / 2.642 / 10.491 |
+| [NemoChonk Flash Preview MXFP4/BF16](docs/model_cards/NemoChonk-Flash-422B-A24B-Preview.md#four-node-performance) | 4 | 40.8-73.3 | 182.7-259.3 | 0.952 / 3.531 / 13.677 |
 | MiniMax-M3.1-Flash NVFP4/MXFP8 | 4 | 28.8-48.2 | 85.7-99.7 | 2.176 / 7.816 / 33.341 |
 | Inkling 2 Mini NVFP4/MXFP8 | 1 | 56-89 | 188-259 | 0.71 / 2.36 / 10.5 |
 | Inkling 2 Mini NVFP4/MXFP8 | 2 | 96-154 | 304-420 | 0.60 / 2.09 / 8.86 |
 | Inkling 2 Mini NVFP4/MXFP8 | 4 | 138-255 | 458-620 | 0.57 / 2.03 / 8.51 |
 | Ergo EXL3 3.08 bpw | 4 | 32-53 | 60-88 | 3.06 / 11.3 / 45.6 |
+
+The [Muse Glimmer](docs/model_cards/Muse-Glimmer-1.5-30B-NVFP4.md#measured-performance)
+and [NemoChonk](docs/model_cards/NemoChonk-Flash-422B-A24B-Preview.md#decode)
+decode sweeps use text completion for all five classes. Each deployment
+returned 225 visible responses with zero reasoning tokens. Both model
+cards report each class separately.
 
 Rows with every cell filled were measured on the shipped templates at the
 current scheduler defaults. Rows with an empty C8 cell were measured
@@ -140,13 +150,13 @@ mechanism and depth the template ships with.
 
 | Model | Checkpoint | Weights | Nodes | Context | Draft | Images |
 |---|---|---|---|---|---|---|
-| [GLM-5.3-Flash](docs/model_cards/GLM-5.3-Flash-NVFP4-FP8.md) | [HawkBearPig/GLM-5.3-Flash-NVFP4-FP8](https://huggingface.co/HawkBearPig/GLM-5.3-Flash-NVFP4-FP8) | NVFP4 experts, FP8 rest | [2](deploy/cluster_glm-5.3-flash_nvfp4-fp8_w2.example.json), [4](deploy/cluster_glm-5.3-flash_nvfp4-fp8_w4.example.json) | 160K on two, 768K on four | MTP 1 | yes |
+| [GLM-5.3-Flash](docs/model_cards/GLM-5.3-Flash-NVFP4-FP8.md) | [HawkBearPig/GLM-5.3-Flash-NVFP4-FP8](https://huggingface.co/HawkBearPig/GLM-5.3-Flash-NVFP4-FP8) | NVFP4 experts, FP8 rest | [2](deploy/cluster_glm-5.3-flash_nvfp4-fp8_w2.example.json), [4](deploy/cluster_glm-5.3-flash_nvfp4-fp8_w4.example.json) | 160K on two, 768K on four | MTP 2 up to two live requests, then 1 | yes |
 | GLM-5.3-Flash | [unsloth/GLM-5.3-Flash-FP8](https://huggingface.co/unsloth/GLM-5.3-Flash-FP8) | FP8 | 4, see below | 384K | MTP 1 | yes |
 | [GLM-5.3](docs/model_cards/GLM-5.3-Int4-Int8Mix-RTN-g64.md) | [HawkBearPig/GLM-5.3-Int4-Int8Mix-RTN-g64](https://huggingface.co/HawkBearPig/GLM-5.3-Int4-Int8Mix-RTN-g64) | int4 experts, int8 attention | [4](deploy/cluster_glm-5.3_int4-int8_w4.example.json) | 120K | MTP 1 | |
 | [GLM-5.3](docs/model_cards/GLM-5.3-NF4I8-GPTQ-H32-g128.md) | [HawkBearPig/GLM-5.3-NF4I8-GPTQ-H32-g128](https://huggingface.co/HawkBearPig/GLM-5.3-NF4I8-GPTQ-H32-g128) | NF4 codebook experts, int8 attention | [4](deploy/cluster_glm-5.3_nf4i8_w4.example.json) | 272K | MTP 1 | |
-| [GLM-5.3](docs/model_cards/GLM-5.3-Mixed346-GPTQ-H32-A8-g128.md) | [HawkBearPig/GLM-5.3-Mixed346-GPTQ-H32-A8-g128](https://huggingface.co/HawkBearPig/GLM-5.3-Mixed346-GPTQ-H32-A8-g128) | 3/4/6-bit codebook experts, int8 activations | [4](deploy/cluster_glm-5.3_mixed346_w4.example.json) | 272K | MTP 1 | |
+| [GLM-5.3](docs/model_cards/GLM-5.3-Mixed346-GPTQ-H32-A8-g128.md) | [HawkBearPig/GLM-5.3-Mixed346-GPTQ-H32-A8-g128](https://huggingface.co/HawkBearPig/GLM-5.3-Mixed346-GPTQ-H32-A8-g128) | 3/4/6-bit codebook experts, int8 activations | [4](deploy/cluster_glm-5.3_mixed346_w4.example.json) | 272K | MTP 3 for one live request, then 1 | |
 | [GLM-4.7](docs/glm47_plan.md) | [nvidia/GLM-4.7-NVFP4](https://huggingface.co/nvidia/GLM-4.7-NVFP4) | NVFP4 | [4](deploy/cluster_glm-4.7_nvfp4_w4.example.json) | 198K | MTP 1 | |
-| [Qwen3.8-Flash-Next](docs/qwen38_flash_next_plan.md) | [Qwen/Qwen3.8-Flash-Next-FP8](https://huggingface.co/Qwen/Qwen3.8-Flash-Next-FP8) | FP8 | [2](deploy/cluster_qwen-3.8-flash-next_fp8_w2.example.json), [4](deploy/cluster_qwen-3.8-flash-next_fp8_w4.example.json) | 256K | MTP 1 | yes |
+| [Qwen3.8-Flash-Next](docs/qwen38_flash_next_plan.md) | [Qwen/Qwen3.8-Flash-Next-FP8](https://huggingface.co/Qwen/Qwen3.8-Flash-Next-FP8) | FP8 | [2](deploy/cluster_qwen-3.8-flash-next_fp8_w2.example.json), [4](deploy/cluster_qwen-3.8-flash-next_fp8_w4.example.json) | 256K | MTP 3 | yes |
 | [Qwen3.8-Flash-Next](docs/qwen38_single_spark.md) | [nvidia/Qwen3.8-Flash-Next-NVFP4](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-NVFP4) | NVFP4 | [1](deploy/cluster_qwen-3.8-flash-next_nvfp4_w1.example.json), [2](deploy/cluster_qwen-3.8-flash-next_nvfp4_w2.example.json) | 256K, [512K](deploy/cluster_qwen-3.8-flash-next_nvfp4_w2_yarn512k.example.json) on two | MTP 1 | yes |
 | [Qwen3.8-Flash-Next](docs/fp4local_plan.md) | [nvidia/Qwen3.8-Flash-Next-FP4-Local](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-FP4-Local) | NVFP4 experts, MXFP8 attention | [1](deploy/cluster_qwen-3.8-flash-next-fp4local_w1.example.json) | 1M | MTP 3 | yes |
 | Qwen3.8-Flash-Next | [RadixArk/Qwen3.8-Flash-Next-NVFP4](https://huggingface.co/RadixArk/Qwen3.8-Flash-Next-NVFP4) | NVFP4 | [1](deploy/cluster_qwen-3.8-flash-next_nvfp4-radixark_w1.example.json), [2](deploy/cluster_qwen-3.8-flash-next_nvfp4-radixark_w2.example.json) | 256K, [512K](deploy/cluster_qwen-3.8-flash-next_nvfp4-radixark_w1_yarn512k.example.json) on one | MTP 2 on one, 4 on two | yes |
@@ -158,12 +168,17 @@ mechanism and depth the template ships with.
 | [Qwen3.8-27B](docs/model_cards/Qwen3.8-27B-NVFP4.md) | [unsloth/Qwen3.8-27B-NVFP4](https://huggingface.co/unsloth/Qwen3.8-27B-NVFP4) | NVFP4 MLPs, FP8 attention | [1](deploy/cluster_qwen3.8-27b_nvfp4_w1.example.json), [2](deploy/cluster_qwen3.8-27b_nvfp4_w2.example.json), [4](deploy/cluster_qwen3.8-27b_nvfp4_w4.example.json) | 256K, [512K](deploy/cluster_qwen3.8-27b_nvfp4_w1_yarn512k.example.json) and [768K](deploy/cluster_qwen3.8-27b_nvfp4_w1_yarn768k.example.json) on one | DFlash2 | yes |
 | [Qwen3.5-122B-A10B](docs/model_cards/Qwen3.5-122B-A10B-NVFP4.md) | [nvidia/Qwen3.5-122B-A10B-NVFP4](https://huggingface.co/nvidia/Qwen3.5-122B-A10B-NVFP4) | NVFP4 experts, BF16 rest | [1](deploy/cluster_qwen3.5-122b-a10b_nvfp4_w1.example.json), [2](deploy/cluster_qwen3.5-122b-a10b_nvfp4_w2.example.json), [4](deploy/cluster_qwen3.5-122b-a10b_nvfp4_w4.example.json) | 256K | MTP 2 | |
 | [DeepSeek-V4.1-Flash](docs/model_cards/DeepSeek-V4.1-Flash.md) | [deepseek-ai/DeepSeek-V4.1-Flash](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash) | MXFP4 experts, FP8 dense | [4](deploy/cluster_deepseek-v4.1-flash_mxfp4-fp8_w4.example.json) | 1M | DSpark 4 | |
-| [DeepSeek-V4.1-Flash-1017](docs/model_cards/DeepSeek-V4.1-Flash-1017.md) | [deepseek-ai/DeepSeek-V4.1-Flash-1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017) | MXFP4 experts, FP8 dense | [4](deploy/cluster_deepseek-v4.1-flash-1017_mxfp4-fp8_w4.example.json) | 1M | DSpark 4 | |
-| [DeepSeek-V4.1-Flash-1017](docs/model_cards/DeepSeek-V4.1-Flash-1017-EXL3-3.5bpw.md) | [LibertAIDAI/DeepSeek-V4.1-Flash-1017-EXL3-3.5bpw](https://huggingface.co/LibertAIDAI/DeepSeek-V4.1-Flash-1017-EXL3-3.5bpw) | EXL3 3.5 bpw | [4](deploy/cluster_deepseek-v4.1-flash-1017_exl3-3.5bpw_w4.example.json) | 1M | DSpark 5 | |
+| [DeepSeek-V4.1-Flash-1017](docs/model_cards/DeepSeek-V4.1-Flash-1017.md) | [deepseek-ai/DeepSeek-V4.1-Flash-1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017) | MXFP4 experts, FP8 dense | [4](deploy/cluster_deepseek-v4.1-flash-1017_mxfp4-fp8_w4.example.json) | 1M | DSpark 0 to 7 | |
+| [DeepSeek-V4.1-Flash-1214](docs/model_cards/DeepSeek-V4.1-Flash-1214.md) | [deepseek-ai/DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) | MXFP4 experts, FP8 dense | [4](deploy/cluster_deepseek-v4.1-flash-1214_mxfp4-fp8_w4.example.json) | 1M | DSpark 0 to 7 | yes |
+| [DeepSeek-V4.1-Flash-1214](docs/model_cards/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw.md) | [Avifenesh/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw](https://huggingface.co/Avifenesh/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw) | EXL3 2.8 bpw | [2](deploy/cluster_deepseek-v4.1-flash-1214_exl3-2.8bpw_w2.example.json), [4](deploy/cluster_deepseek-v4.1-flash-1214_exl3-2.8bpw_w4.example.json) | 1M | DSpark 0 to 7 on two nodes, 0 to 5 on four | yes |
+| [DeepSeek-V4.1-Flash-1017](docs/model_cards/DeepSeek-V4.1-Flash-1017-EXL3-3.5bpw.md) | [LibertAIDAI/DeepSeek-V4.1-Flash-1017-EXL3-3.5bpw](https://huggingface.co/LibertAIDAI/DeepSeek-V4.1-Flash-1017-EXL3-3.5bpw) | EXL3 3.5 bpw | [4](deploy/cluster_deepseek-v4.1-flash-1017_exl3-3.5bpw_w4.example.json) | 1M | DSpark 0 to 5 | |
 | [DeepSeek-V4-Flash](docs/model_cards/DeepSeek-V4-Flash.md) | [deepseek-ai/DeepSeek-V4-Flash-0731](https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash-0731) | MXFP4 experts, FP8 dense | [2](deploy/cluster_deepseek-v4-flash_mxfp4-fp8_w2.example.json), [4](deploy/cluster_deepseek-v4-flash_mxfp4-fp8_w4.example.json) | 1M | DSpark 5 | |
 | [MiniMax M3.1 Flash](docs/model_cards/MiniMax-M3.1-Flash.md) | [MiniMaxAI/MiniMax-M3.1-Flash](https://huggingface.co/MiniMaxAI/MiniMax-M3.1-Flash) | NVFP4 experts, MXFP8 dense | [4](deploy/cluster_minimax-m3.1-flash_nvfp4-mxfp8_w4.example.json) | 1M | DSpark adaptive 1/3/5/7 | yes |
 | [MiMo-V2.6-Flash](docs/model_cards/MiMo-V2.6-Flash.md) | [XiaomiMiMo/MiMo-V2.6-Flash-RL](https://huggingface.co/XiaomiMiMo/MiMo-V2.6-Flash-RL) | MXFP4 experts, FP8 dense | [2](deploy/cluster_mimo-v2.6-flash_mxfp4-fp8_w2.example.json), [4](deploy/cluster_mimo-v2.6-flash_mxfp4-fp8_w4.example.json) | 256K on two, 128K on four | MTP 1 | |
 | [Flint](docs/model_cards/Flint-FP8-NVFP4.md) | [HawkBearPig/flint-FP8-NVFP4](https://huggingface.co/HawkBearPig/flint-FP8-NVFP4) | FP8 and NVFP4 experts, BF16 rest | [1](deploy/cluster_flint_fp8-nvfp4_w1.example.json), [2](deploy/cluster_flint_fp8-nvfp4_w2.example.json), [4](deploy/cluster_flint_fp8-nvfp4_w4.example.json) | 256K | none | |
+| [Muse Glimmer 1.5 30B](docs/model_cards/Muse-Glimmer-1.5-30B-NVFP4.md) | [meta-models/Muse-Glimmer-1.5-30B-NVFP4](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4) | NVFP4 text, MXFP8/NVFP4 vision | [1](deploy/cluster_muse-glimmer-1.5-30b_nvfp4_w1.example.json), [2](deploy/cluster_muse-glimmer-1.5-30b_nvfp4_w2.example.json), [4](deploy/cluster_muse-glimmer-1.5-30b_nvfp4_w4.example.json) | 512K shared | NVFP4 DFlash2, two-bit screen | yes |
+| [Muse Glimmer 1.5 30B Hybrid](docs/model_cards/Muse-Glimmer-1.5-30B-NVFP4.md#nvfp4a16-hybrid) | [HawkBearPig/Muse-Glimmer-1.5-30B-NVFP4A16-Hybrid](https://huggingface.co/HawkBearPig/Muse-Glimmer-1.5-30B-NVFP4A16-Hybrid) | W4A16 text, lossless BF12 embedding and head, MXFP8/NVFP4 vision | [1](deploy/cluster_muse-glimmer-1.5-30b_nvfp4a16-hybrid_w1.example.json), [2](deploy/cluster_muse-glimmer-1.5-30b_nvfp4a16-hybrid_w2.example.json), [4](deploy/cluster_muse-glimmer-1.5-30b_nvfp4a16-hybrid_w4.example.json) | 512K shared | NVFP4 DFlash2, two-bit screen | yes |
+| [NemoChonk Flash Preview](docs/model_cards/NemoChonk-Flash-422B-A24B-Preview.md) | [mistralai/NemoChonk-Flash-422B-A24B-Preview](https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview) | MXFP4 experts, MXFP8 expert inputs, BF16 trunk | [4](deploy/cluster_nemochonk-flash-422b-a24b-preview_mxfp4-bf16_w4.example.json) | 1M shared | Adaptive MTP ≤3 | yes |
 | [Inkling 2 Mini](docs/model_cards/Inkling-2-Mini.md) | [thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) | NVFP4 and MXFP8 experts, BF16 rest | [1](deploy/cluster_inkling-2-mini_nvfp4-mxfp8_w1.example.json), [2](deploy/cluster_inkling-2-mini_nvfp4-mxfp8_w2.example.json), [4](deploy/cluster_inkling-2-mini_nvfp4-mxfp8_w4.example.json) | 384K on one, 768K on two, 1M on four | DSpark adaptive 0-7 | yes |
 | [Ergo](docs/ergo_plan.md) | [HawkBearPig/Ergo-EXL3-3.08bpw](https://huggingface.co/HawkBearPig/Ergo-EXL3-3.08bpw), [HawkBearPig/Ergo-EXL3-3.25bpw](https://huggingface.co/HawkBearPig/Ergo-EXL3-3.25bpw), [Jerrith2/Ergo-EXL3-3.79bpw](https://huggingface.co/Jerrith2/Ergo-EXL3-3.79bpw) | EXL3, 2 to 6 bits a weight | [4](deploy/cluster_ergo_exl3-3.08bpw_w4.example.json) at 3.08 bpw, [4](deploy/cluster_ergo_exl3-3.25bpw_w4.example.json) at 3.25 bpw, [6](deploy/cluster_ergo_exl3-3.79bpw_w6.example.json) at 3.79 bpw | 491K at 3.08 bpw, 159K at 3.25 bpw, 1,048K at 3.79 bpw | DSpark adaptive 0-7 | |
 | [Ergo EXL3 v2](docs/model_cards/Ergo-EXL3-3.08bpw-v2.md) | [HawkBearPig/Ergo-EXL3-3.08bpw-v2](https://huggingface.co/HawkBearPig/Ergo-EXL3-3.08bpw-v2) | EXL3, 2 to 4 bits per routed expert projection, BF16 head | [4](deploy/cluster_ergo_exl3-3.08bpw-v2_w4.example.json) | 576K | DSpark adaptive 0-7 | |
@@ -181,7 +196,10 @@ draft depths, cache formats and slot counts on any template.
 
 To serve the FP8 GLM-5.3-Flash release, copy the four-node hybrid
 template, set `model` to `unsloth/GLM-5.3-Flash-FP8` and lower
-`engine.kv_capacity` to 393216. The FP8 experts take 31 GiB more per rank,
+`engine.kv_capacity` to 393216. For the single-draft FP8 configuration
+in the table, set `engine.mtp_depth` to 1 and remove `engine.mtp_schedule`,
+`engine.mtp_schedule_max_live` and `engine.mtp_schedule_options`.
+The FP8 experts take 31 GiB more per rank,
 and the startup memory plan refuses the hybrid's larger context. The
 hybrid itself joins the NVFP4 routed experts of
 [dabsLabs](https://huggingface.co/dabsLabs/GLM-5.3-Flash-NVFP4) to the
@@ -200,10 +218,13 @@ Each node is a DGX Spark on DGX OS or another Ubuntu 24.04 aarch64
 install, with the NVIDIA driver, rdma-core and Python 3.10 or newer.
 Rank 0 also builds, which needs CUDA 13, CMake 3.25 or newer and a C++20
 compiler. Multi-node deployments need RoCE between the Sparks and
-passwordless SSH from rank 0 to every peer. Each node holds the full
-checkpoint in its Hugging Face cache on local NVMe, from tens of
-gigabytes for the 27B models to several hundred for the largest. To
-build on an x86 workstation instead, use the Docker
+passwordless SSH from rank 0 to every peer. Each node needs access to the
+full checkpoint, from tens of gigabytes for the 27B models to several
+hundred for the largest. Use a separate Hugging Face cache per node or
+share one over NFS. Keep per-rank resident images on local NVMe. With
+shared weights, set [`DGPP_NGRAM_CACHE_DIR`](docs/configuration.md#local-n-gram-tables)
+in `.env` to keep DeepSeek Engram and Qwen n-gram lookups local as well.
+To build on an x86 workstation, use the Docker
 [cross-build](docs/cross-compiling.md).
 
 ### Choose a first deployment
@@ -233,9 +254,17 @@ cd dgpp
 The wizard offers the templates by node count, saves the site settings,
 checks SSH and dependencies on every node, walks through RoCE lane
 selection, builds the release server, downloads the checkpoint once on
-rank 0 and syncs the peers, then runs the serving preflight. Reruns
-reuse the build and complete caches. Add `--start` to boot the world
+rank 0 and syncs the peers, then runs the serving preflight. For a shared
+Hub cache, pass `--cache-mode shared` to verify each peer's view in place.
+For a gated model, pass `--token-file FILE` with the path to a private
+Hugging Face token file on rank 0.
+Reruns reuse the build and complete caches. Add `--start` to boot the world
 once every check passes, and wait for `READY` before sending requests.
+
+**Dedicated inference nodes.** We recommend setting
+`vm.compaction_proactiveness=0` on every Spark to reduce intermittent
+decode stalls. This is a one-time Linux setting that the wizard leaves
+unchanged. See [setup and rollback](docs/configuration.md#linux-memory-compaction).
 
 The API listens on `0.0.0.0:18080` by default and has no authentication
 or TLS. Bind to `127.0.0.1` and put a reverse proxy in front for

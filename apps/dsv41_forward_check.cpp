@@ -9,6 +9,7 @@
 //   dsv41_forward_check --model ORG/NAME | --checkpoint-dir DIR --out FILE
 //                       (--ids 1,2,3 | --text FILE [--no-bos] | --tokens N [--seed S])
 //                       [--layers N] [--bounded] [--act-native]
+//                       [--engram-source ORG/NAME | --engram-source-dir DIR]
 //
 // --act-native: the release's activation recipe on the walk's rows
 // (engine.prefill_activations native), the engine's side of the torch
@@ -42,7 +43,7 @@
 #include "text/tokenizer.hpp"
 
 int main(int argc, char** argv) {
-  std::string model_id, ckpt, out, ids_text, text_path;
+  std::string model_id, ckpt, engram_model, engram_dir, out, ids_text, text_path;
   int tokens = 0, layers = 0;
   uint64_t seed = 7;
   bool bos = true, bounded = false, act_native = false;
@@ -55,6 +56,8 @@ int main(int argc, char** argv) {
       const std::string a = argv[i];
       if (a == "--model") model_id = next(i);
       else if (a == "--checkpoint-dir") ckpt = next(i);
+      else if (a == "--engram-source") engram_model = next(i);
+      else if (a == "--engram-source-dir") engram_dir = next(i);
       else if (a == "--out") out = next(i);
       else if (a == "--ids") ids_text = next(i);
       else if (a == "--text") text_path = next(i);
@@ -76,7 +79,15 @@ int main(int argc, char** argv) {
     const std::string cfg_path = (std::filesystem::path(ckpt) / "config.json").string();
     if (dgpp::detect_architecture_file(cfg_path) != dgpp::ModelArchitecture::DeepseekV41)
       throw std::runtime_error("not a DeepseekV41 checkpoint: " + ckpt);
-    const dgpp::Dsv41TextConfig cfg = dgpp::Dsv41TextConfig::from_json_file(cfg_path);
+    const dgpp::Dsv41TextConfig cfg = dgpp::Dsv41TextConfig::from_json_file(cfg_path, model_id);
+    if (!engram_model.empty()) {
+      if (!engram_dir.empty()) throw std::runtime_error("--engram-source and --engram-source-dir are mutually exclusive");
+      std::string err;
+      engram_dir = dgpp::hf::table_dir(engram_model, &err);
+      if (engram_dir.empty()) throw std::runtime_error("cannot resolve " + engram_model + ": " + err);
+    }
+    dgpp::Dsv41LayerStream::set_engram_source_dir(engram_dir);
+    if (act_native && cfg.weights_exl3) throw std::runtime_error("--act-native requires the release FP8 weights");
     // The prompt: explicit ids, a text through the checkpoint's tokenizer
     // (BOS first unless --no-bos), or random ids.
     std::vector<int64_t> ids;

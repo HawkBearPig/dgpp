@@ -361,6 +361,36 @@ void check_world(int world, uint16_t port, const std::string& dir, const ErgoCon
 
 }  // namespace
 
+DGPP_TEST(ergo_exact_head_preserves_all_logits) {
+  const auto dir = (fs::current_path() / "ergo_tp_fixture_exact").string();
+  std::string json = ergofx::tiny_config_json();
+  const std::string experts = "[2,3,4,2,3,4,2,3,4,2,3,4,2,3,4,2]";
+  const auto widths = "[null," + experts + "," + experts + "," + experts + "," + experts + "]";
+  json.replace(json.find("\"layout\""), std::string::npos,
+               R"("layout":"ergoq-2","top_layout":"exact_exponents_v1","embedding":"fp32_exact",)"
+               R"("head_format":"bf16_exact","head_bits":16,"widths":{"dense":6,"head":16,"expert_up":)" +
+                   widths + ",\"expert_down\":" + widths + "}}}");
+  const ErgoConfig cfg = ErgoConfig::parse(dgpp::minijson::parse(json).root);
+  ergofx::write_fixture(cfg, dir, json);
+  const auto ids = make_tokens(cfg, 65);  // two full packed launches and a tail
+  using Mode = dgpp::Bf16Residency;
+  struct Reset {
+    Mode saved = dgpp::bf16_residency();
+    ~Reset() { dgpp::set_bf16_residency(saved); }
+  } reset;
+  std::vector<float> reference;
+  for (auto mode : {Mode::Checkpoint, Mode::Bf12, Mode::Bf12AndBf16}) {
+    dgpp::set_bf16_residency(mode);
+    ErgoModel model(cfg, dir, 128, 256, ErgoResidency::Resident);
+    require(model.has_packed_head() == (mode != Mode::Checkpoint), "exact head residency");
+    const auto out = model.forward(ids);
+    require(out.logits.size() == ids.size() * cfg.vocab_size, "all requested logits");
+    if (reference.empty()) reference = out.logits;
+    require(std::memcmp(out.logits.data(), reference.data(), reference.size() * sizeof(float)) == 0,
+            "the packed head must preserve every FP32 logit");
+  }
+}
+
 DGPP_TEST(ergo_tp_loopback_worlds_2_and_4_match_world_1) {
   const std::string dir = (fs::current_path() / "ergo_tp_fixture").string();
   const ErgoConfig cfg = ergofx::tiny_config();
@@ -651,6 +681,6 @@ DGPP_TEST(ergo_tp_activation_exchange_uneven_worlds_match_world_1) {
 }
 
 int main() {
-  ::setenv("CUDA_DEVICE_MAX_CONNECTIONS", "32", 0);
+  ergofx::configure_loopback();
   return dgpp::test::run_all();
 }

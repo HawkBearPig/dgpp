@@ -7,6 +7,7 @@
 #include <utility>
 
 #include "loaders/minijson.hpp"
+#include "text/glimmer_tool_grammar.hpp"
 #include "text/inkling_tool_grammar.hpp"
 #include "text/json_call_schema.hpp"
 #include "text/minimax_tool_grammar.hpp"
@@ -314,6 +315,12 @@ GrammarState::GrammarState(const GrammarVocab* vocab, GrammarSpec spec,
     inkling_ = std::make_shared<InklingToolGrammar>(vocab_, spec_);
     return;
   }
+  if (vocab_ != nullptr && vocab_->markers().tool_format() == ToolFormat::kGlimmer) {
+    if (vocab_->eos_ids().empty())
+      throw std::invalid_argument("GrammarState: an active grammar needs a vocabulary with an EOS id");
+    glimmer_ = std::make_shared<GlimmerToolGrammar>(vocab_, spec_);
+    return;
+  }
   think_openable_ = model_may_open_thinking && !prompt_opens_thinking && vocab_ != nullptr &&
                     vocab_->markers().think_open.available() && vocab_->markers().think_close.available();
   if (spec_.has_json()) {
@@ -406,6 +413,7 @@ const GrammarArg* GrammarState::current_arg() const {
 const char* GrammarState::state_name() const {
   if (!active()) return dead_ ? "dead" : "inactive";
   if (inkling_) return inkling_->state_name();
+  if (glimmer_) return glimmer_->state_name();
   if (minimax_ && state_ == State::kTop) return minimax_->state_name();
   switch (state_) {
     case State::kThink: return "think";
@@ -985,6 +993,10 @@ void GrammarState::mask(TokenMask* out) const {
     inkling_->mask(out);
     return;
   }
+  if (glimmer_) {
+    glimmer_->mask(out);
+    return;
+  }
   if (compact_xml_text_state()) {
     compact_xml_mask(out);
     return;
@@ -1097,8 +1109,8 @@ void GrammarState::mask(TokenMask* out) const {
     case State::kName: {
       std::vector<int64_t> ids = match_ids(match_, -1);
       if (match_.complete()) {
-        if (keys_possible_for(match_.emitted)) ids.push_back(m.arg_key_open.id);
-        if (call_closable_for(match_.emitted)) ids.push_back(m.tool_call_close.id);
+        if (m.mistral_calls || keys_possible_for(match_.emitted)) ids.push_back(m.arg_key_open.id);
+        if (!m.mistral_calls && call_closable_for(match_.emitted)) ids.push_back(m.tool_call_close.id);
       }
       list_mask(out, ids);
       return;
@@ -1309,6 +1321,7 @@ bool GrammarState::keys_possible_for(const std::string& name) const {
 bool GrammarState::allows(int64_t id) const {
   if (!active()) return true;
   if (inkling_) return inkling_->allows(id);
+  if (glimmer_) return glimmer_->allows(id);
   if (compact_xml_text_state()) {
     TokenMask m;
     mask(&m);
@@ -1378,6 +1391,13 @@ void GrammarState::advance(int64_t id) {
     inkling_->advance(id);
     calls_ = inkling_->calls();
     if (inkling_->done()) state_ = State::kDone;
+    return;
+  }
+  if (glimmer_) {
+    if (glimmer_.use_count() != 1) glimmer_ = std::make_shared<GlimmerToolGrammar>(*glimmer_);
+    glimmer_->advance(id);
+    calls_ = glimmer_->calls();
+    if (glimmer_->done()) state_ = State::kDone;
     return;
   }
   if (compact_xml_text_state()) {
@@ -1660,6 +1680,7 @@ void GrammarState::advance(int64_t id) {
           dead_ = true;
           return;
         }
+      if (m.mistral_calls && value_json_.done()) after_call();
       return;
     case State::kName:
       if (id == m.arg_key_open.id || id == m.tool_call_close.id) {
@@ -1668,7 +1689,14 @@ void GrammarState::advance(int64_t id) {
         used_keys_.clear();
         for (size_t i = 0; i < spec_.tools.size(); ++i)
           if (spec_.tools[i].name == match_.emitted) tool_ = static_cast<int>(i);
-        if (id == m.arg_key_open.id)
+        if (m.mistral_calls) {
+          if (!current_tool()) {
+            dead_ = true;
+            return;
+          }
+          call_schema_ = compile_json_call_schema({current_tool()}, "", "Mistral arguments");
+          enter(State::kJCall);
+        } else if (id == m.arg_key_open.id)
           enter(State::kKey);
         else
           after_call();

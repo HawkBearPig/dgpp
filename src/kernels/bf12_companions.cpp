@@ -54,10 +54,23 @@ Bf12Companions::~Bf12Companions() {
 
 bool Bf12Companions::pack(const uint16_t* weight, int64_t n, int64_t k, CublasLtGemm& gemm,
                           cudaStream_t stream) {
+  const auto m = pack_matrix(weight, n, k, stream);
+  if (!m.packed) return false;
+  gemm.register_bf12(weight, m);
+  return true;
+}
+
+Bf12Matrix Bf12Companions::pack_single(const uint16_t* weight, int64_t n, int64_t k, cudaStream_t stream) {
+  const auto m = pack_matrix(weight, n, k, stream);
+  std::vector<uint16_t>().swap(host_);
+  return m;
+}
+
+Bf12Matrix Bf12Companions::pack_matrix(const uint16_t* weight, int64_t n, int64_t k, cudaStream_t stream) {
   if (weight == nullptr || n <= 0 || k <= 0 || n > INT32_MAX ||
       !bf12_shape_ok(static_cast<int>(n), static_cast<int>(k))) {
     ++kept_;
-    return false;
+    return {};
   }
   const size_t elems = static_cast<size_t>(n) * static_cast<size_t>(k);
   host_.resize(elems);
@@ -66,7 +79,7 @@ bool Bf12Companions::pack(const uint16_t* weight, int64_t n, int64_t k, CublasLt
   const Bf12Host h = bf12_encode(host_.data(), static_cast<int>(n), static_cast<int>(k));
   if (!h.ok) {
     ++kept_;
-    return false;
+    return {};
   }
   // One allocation per matrix: [packed | rows | esc | raw rows], 16-byte joints.
   const size_t pb = h.packed.size();
@@ -89,14 +102,13 @@ bool Bf12Companions::pack(const uint16_t* weight, int64_t n, int64_t k, CublasLt
   m.raw = reinterpret_cast<const uint16_t*>(dev + pb + bb + eb);
   m.n = static_cast<int>(n);
   m.k = static_cast<int>(k);
-  gemm.register_bf12(weight, m);
   ++matrices_;
   raw_bytes_ += elems * 2;
   packed_bytes_ += pb + bb + eb + rb;
   escapes_ += h.escapes;
   raw_rows_ += static_cast<size_t>(h.raw_rows);
   if (h.max_row_escapes > widest_) widest_ = h.max_row_escapes;
-  return true;
+  return m;
 }
 
 void Bf12Companions::log_summary(int rank, double seconds) const {

@@ -38,7 +38,11 @@
 // Confidence is replicated across ranks and lambda is a scalar the caller keeps
 // identical on every rank, so all ranks derive the same k.
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstdint>
+#include <optional>
+#include <span>
 #include <vector>
 
 namespace dgpp {
@@ -49,6 +53,27 @@ namespace dgpp {
 inline float verify_reservation_lambda(float base_ms, float row_ms) {
   const float t = base_ms + row_ms;
   return t > 0.f ? 1.f / t : 0.f;
+}
+
+// A drawn token's own log probability cannot decide whether to test
+// that token. Conditioning the ratio test on a favorable draw changes
+// its proposal distribution. Use only completed passes of this request.
+// Position i counts whole prefixes surviving through i, among passes
+// that tested i. Smooth each fraction with one success and one failure.
+// Different sample sizes can give increasing fractions, so clamp them
+// before converting to the conditional logits used by both schedulers.
+template <size_t N>
+inline std::array<float, N> sampled_history_logits(const std::array<uint64_t, N>& attempts,
+                                                   const std::array<uint64_t, N>& accepts) {
+  std::array<float, N> logits{};
+  double previous = 1.;
+  for (size_t i = 0; i < N; ++i) {
+    const double survival = std::min(previous, (accepts[i] + 1.) / (attempts[i] + 2.));
+    const double conditional = std::clamp(survival / previous, 1e-7, 1. - 1e-7);
+    logits[i] = static_cast<float>(std::log(conditional / (1. - conditional)));
+    previous = survival;
+  }
+  return logits;
 }
 
 // conf_logit: [block] the block's per-position confidence logits (replicated
@@ -80,6 +105,33 @@ inline int scheduled_verify_depth(const float* conf_logit, int block, float row_
       break;  // S monotone non-increasing: no later row can qualify
   }
   return k;
+}
+
+// Fit the conditional log-odds on teacher-forced passes. The learned
+// confidence and the gap between the top two draft logits both help.
+inline float dspark_greedy_logit(float confidence, float margin) {
+  return .75f * confidence + .55f * margin - .93f;
+}
+
+// For one greedy DSpark chain, maximize expected tokens per unit
+// time for this step. A one-row walk
+// costs about eight incremental rows (23.5 ms / 2.95 ms on four GB10s).
+// This keeps a previous request's acceptance rate out of the decision.
+inline int dspark_greedy_depth(const float* confidence, const float* margins, int available) {
+  constexpr double base_rows = 23.5 / 2.95;
+  double survival = 1., expected = 1., best = 1. / base_rows;
+  int count = 0;
+  for (int i = 0; i < available; ++i) {
+    const float logit = dspark_greedy_logit(confidence[i], margins[i]);
+    survival /= 1. + std::exp(-static_cast<double>(logit));
+    expected += survival;
+    const double rate = expected / (base_rows + i + 1);
+    if (rate > best) {
+      count = i + 1;
+      best = rate;
+    }
+  }
+  return count;
 }
 
 // The batched replay's one depth for `slots` live slots (conf[s]: slot s's
@@ -179,6 +231,81 @@ inline int scheduled_verify_depth_batch(const float* const* conf_logit, int slot
   return k;
 }
 
+// Progress in emitted tokens, including the pending pick. The scheduler
+// supplies an upper bound when it admits the request. Keep the history
+// per physical slot so changing the batch layout cannot move it.
+struct VerifyProgress {
+  int remaining = 0;
+  double tokens = 0, rounds = 0;
+
+  void record(int count) {
+    remaining = std::max(0, remaining - count);
+    tokens = 0.94 * tokens + count;
+    rounds = 0.94 * rounds + 1.;
+  }
+
+  // Estimate the work left using two prior rounds at two tokens each.
+  // Weight the slower slots a little more to shorten the period when
+  // only the last few requests in a burst are still decoding.
+  double weight() const {
+    const double cost = 1. + (tokens + 4.) / (rounds + 2.);
+    return remaining / (cost * std::sqrt(cost));
+  }
+};
+
+// A burst's aggregate rate can price even good drafts out of the next
+// single request. Keep the estimator from before the first batched step.
+// A batch draining to one live slot is still the same workload. Resume
+// the saved rate only when a fresh request starts decoding alone.
+struct VerifyBurstRate {
+  std::optional<double> before;
+
+  void batch(double rate) {
+    if (!before) before = rate;
+  }
+
+  void scalar(const VerifyProgress& request, double& rate) {
+    if (before && request.rounds == 0.) {
+      rate = *before;
+      before.reset();
+    }
+  }
+};
+
+// Only allocate optional rows by progress when every request is known.
+// Every request still gets its mandatory row. Clamp relative weights
+// before normalizing again so one very long limit cannot dominate.
+inline std::vector<double> verify_row_priorities(std::span<const VerifyProgress> progress,
+                                                 std::span<const int> requests, std::span<int> available,
+                                                 int block = 0, double threshold = 0.) {
+  std::vector<double> weights;
+  weights.reserve(requests.size());
+  double sum = 0.;
+  for (int req : requests) {
+    const auto& p = progress[req];
+    if (p.remaining <= 0) return {};
+    weights.push_back(p.weight());
+    sum += weights.back();
+  }
+  double total = 0.;
+  for (size_t i = 0; i < requests.size(); ++i) {
+    weights[i] = std::clamp(weights[i] * requests.size() / sum, 0.25, 2.5);
+    total += weights[i];
+    // The pass also commits a token after its matching prefix.
+    available[i] = std::min(available[i], progress[requests[i]].remaining - 1);
+  }
+  for (double& w : weights) w *= requests.size() / total;
+  // With two requests, a weight at or below the row price rules out
+  // even a certain match. If that request can still use a full block,
+  // rank both prefixes by confidence alone. Keep the budget caps above
+  // and keep balancing when the shorter request is already finishing.
+  if (block > 0 && weights.size() == 2) {
+    for (size_t i = 0; i < weights.size(); ++i)
+      if (available[i] == block && weights[i] <= threshold) return {};
+  }
+  return weights;
+}
+
 // The batch's rows by request (a ragged batch: every request verifies its
 // own depth in the one pass). A candidate row (request s, draft i) is worth
 // its prefix survival S_i(s) and costs one row, so the Dinkelbach gain of a
@@ -191,10 +318,12 @@ inline int scheduled_verify_depth_batch(const float* const* conf_logit, int slot
 // nearest the threshold.
 // conf_logit[s]: request s's block of logits. avail[s]: the drafts request s
 // holds. accept_scale: as the scalar rule's (null: 1). Writes depths[s] and
-// returns their sum, one of `totals`.
+// returns their sum, one of `totals`. An optional priority weights
+// the value of each prefix once, leaving the probabilities unchanged.
 inline int scheduled_verify_rows_batch(const float* const* conf_logit, int slots, int block, const int* avail,
                                        float row_ms, float lambda_tok_per_ms, const double* accept_scale,
-                                       const int* totals, int total_count, int* depths) {
+                                       const int* totals, int total_count, int* depths,
+                                       const double* priority = nullptr, const float* const* margins = nullptr) {
   for (int s = 0; s < slots; ++s) depths[s] = 0;
   if (block <= 0 || slots <= 0 || total_count <= 0) return 0;
   const double threshold = static_cast<double>(lambda_tok_per_ms) * row_ms;
@@ -204,9 +333,11 @@ inline int scheduled_verify_rows_batch(const float* const* conf_logit, int slots
     width[static_cast<size_t>(s)] = std::min(block, std::max(0, avail[s]));
     double running = 1.0;
     for (int i = 0; i < width[static_cast<size_t>(s)]; ++i) {
+      const float logit = margins && margins[s] ? dspark_greedy_logit(conf_logit[s][i], margins[s][i])
+                                               : conf_logit[s][i];
       running *= (accept_scale != nullptr ? accept_scale[s] : 1.0) /
-                 (1.0 + std::exp(-static_cast<double>(conf_logit[s][i])));
-      survival[static_cast<size_t>(s) * block + i] = running;
+                 (1.0 + std::exp(-static_cast<double>(logit)));
+      survival[static_cast<size_t>(s) * block + i] = running * (priority ? priority[s] : 1.);
     }
   }
   // The rows in the order the batch would take them: the highest survival
@@ -256,16 +387,35 @@ inline int scheduled_verify_rows_batch(const float* const* conf_logit, int slots
 // The totals of verify rows a family of `requests` slots holds a graph for
 // under the per-request depths: every count up to four rows, then wider
 // steps to its slots' whole blocks or the decode rows left beside its pending
-// tokens, the multiples of a seven-draft block among them (a request with no
-// schedulable confidence verifies its whole block). Ascending from 0.
+// tokens. Include multiples of the five- and seven-draft DSpark blocks in
+// their respective schedules so fresh requests can verify whole blocks.
 inline std::vector<int> verify_rows_totals(int requests, int depth, int max_rows) {
   static constexpr int kTotals[] = {0, 1, 2, 3, 4, 6, 7, 8, 10, 14, 21, 28, 35, 42, 49, 56};
+  // Include every full three-draft batch (2, 3, 4, 6, 8 requests).
+  // Small totals also cover a batch whose last few requests are draining.
+  static constexpr int kThree[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 14, 16, 18, 20, 22, 24};
+  static constexpr int kFive[] = {0, 1, 2, 3, 4, 5, 6, 8, 10, 15, 20, 25, 30, 35, 40};
   const int most = std::min(requests * depth, max_rows - requests);
-  std::vector<int> totals;
-  for (const int t : kTotals)
-    if (t <= most) totals.push_back(t);
-  return totals;
+  std::span<const int> totals = kTotals;
+  if (depth == 5) totals = kFive;
+  if (depth == 3 && requests <= 8) totals = kThree;
+  return {totals.begin(), std::upper_bound(totals.begin(), totals.end(), most)};
 }
+
+// Bus IDs index executables, independent of which of the two end events
+// a replay records. Reserve the same ranges at planning and capture.
+struct VerifyGraphIds {
+  int slots, families, depths, copies;
+
+  int full(int index, int copy) const { return copies * index + copy; }
+  int reduced(int index, int option, int copy) const {
+    return copies * (slots + families + index * (depths - 1) + option) + copy;
+  }
+  int mixed(int family, int option, int copy) const {
+    return copies * ((slots + families + family) * depths + option) + copy;
+  }
+  int packed_begin() const { return copies * (slots + 2 * families) * depths; }
+};
 
 // The graph variants a scheduled block drafter's engine records at warm-up,
 // for the memory plan: one executable per parity, or a single shared
@@ -279,16 +429,19 @@ inline std::vector<int> verify_rows_totals(int requests, int depth, int max_rows
 // depth. The families are those of an engine whose slots' whole blocks fit
 // its decode rows: 2, 3, 4, 6, 8 and 12 slots under the batch's width, and
 // that width. `options`: the scheduled depth options, the full block among
-// them (1: no schedule).
+// them (1: no schedule). A compact family can also map a single active
+// request in any physical slot to its one-request graph.
 // `shared_rows` (optional): how many of them are the per-request variants,
 // a family's graph for one total of verify rows shared out by request. They
 // hold less than the others (the memory plan sizes the two kinds apart).
 inline int scheduled_graph_variants(int slots, int depth, int max_rows, int options, bool per_request,
-                                    int* shared_rows = nullptr, bool reuse_graphs = false) {
+                                    int* shared_rows = nullptr, bool reuse_graphs = false,
+                                    bool singleton = false) {
   const int rows_per_request = 1 + depth;
   const int batch_slots = std::min(slots, max_rows / std::max(1, rows_per_request));
   std::vector<int> families;
   if (batch_slots >= 2) {
+    if (singleton) families.push_back(1);
     for (const int k : {2, 3, 4, 6, 8, 12})
       if (k < batch_slots) families.push_back(k);
     families.push_back(batch_slots);
@@ -310,10 +463,11 @@ inline int scheduled_graph_variants(int slots, int depth, int max_rows, int opti
 // ran beside a prefill group): one or two per batch family at every depth
 // option. They hold far less than a whole pass, so the memory plan sizes
 // them apart.
-inline int scheduled_mixed_graph_variants(int slots, int depth, int max_rows, int options, bool reuse_graphs = false) {
+inline int scheduled_mixed_graph_variants(int slots, int depth, int max_rows, int options, bool reuse_graphs = false,
+                                          bool singleton = false) {
   const int rows_per_request = 1 + depth;
   const int batch_slots = std::min(slots, max_rows / std::max(1, rows_per_request));
-  int families = batch_slots >= 2 ? 1 : 0;
+  int families = batch_slots >= 2 ? 1 + int(singleton) : 0;
   for (const int k : {2, 3, 4, 6, 8, 12})
     if (batch_slots >= 2 && k < batch_slots) ++families;
   return (reuse_graphs ? 1 : 2) * families * std::max(1, options);

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <span>
 #include <stdexcept>
 
 #include "kernels/spec_step.hpp"
@@ -11,6 +12,43 @@ namespace dgpp {
 // Both session facades use the same feed gather, row map and rollback commit.
 template <class Core>
 struct GraphBatchMapping {
+  using Verdicts = std::span<const PickVerdict* const>;
+
+  // A narrow replay writes the prefix [next, draft_1 .. draft_n] of
+  // the persistent feed. The engine tracks how many drafts are valid
+  // and verifies only that prefix when filling the feed again.
+  static SpecDrafts feed_drafts(Verdicts verdicts, int feed_rows) {
+    if (verdicts.empty() || verdicts.size() > kSpecMaxDrafts)
+      throw std::invalid_argument("graph token feed: invalid draft count");
+    SpecDrafts drafts;
+    drafts.count = static_cast<int>(verdicts.size());
+    if (feed_rows < 1 + drafts.count)
+      throw std::logic_error("graph token feed: insufficient space for next token and drafts");
+    for (int i = 0; i < drafts.count; ++i) drafts.v[i] = verdicts[i];
+    return drafts;
+  }
+
+  static void next_tokens(Core& core, int req, Verdicts verdicts) {
+    core.check_req(req, "session_graph_capture_next_tokens");
+    if (!core.graph_device_tokens_ || !core.graph_has_draft_)
+      throw std::logic_error("session_graph_capture_next_tokens: needs a device-token capture with the draft");
+    const int rows = core.graph_feed_rows_ > 0 ? core.graph_feed_rows_ : core.decode_rows_;
+    spec_next_tokens(core.d_next_ + req, feed_drafts(verdicts, rows), core.step_tokens_, core.stream_);
+  }
+
+  static void next_tokens_batch(Core& core, Verdicts verdicts, int last_requests = 0) {
+    const int rows = core.graph_feed_rows_ > 0 ? core.graph_feed_rows_ : core.graph_rows_per_request_;
+    if (!core.graph_device_tokens_ || !core.graph_has_draft_ || core.graph_batch_requests_ <= 0 || rows < 2)
+      throw std::logic_error("session_graph_capture_next_tokens_batch: requires the fixed draft graph");
+    auto* feeds = (core.graph_feed_rows_ > 0 || core.graph_batch_map_source_)
+                      ? core.d_tokens_ + core.max_decode_rows()
+                      : core.step_tokens_;
+    auto drafts = feed_drafts(verdicts, rows);
+    drafts.last_requests = last_requests;
+    spec_next_tokens_batched(core.d_next_, drafts, core.graph_batch_requests_, rows, feeds,
+                             core.stream_, core.graph_batch_map_source_ ? core.d_batch_map_ : nullptr);
+  }
+
   static void inputs(Core& core, int requests, int rows, int feed_rows) {
     auto* feeds = core.d_tokens_ + core.max_decode_rows();
     core.step_tokens_ = feeds;
@@ -41,6 +79,14 @@ struct GraphBatchMapping {
   // read a prefix of its feed), and the tokens and positions follow them.
   static void inputs_rows(Core& core, int requests, int rows, int feed_rows) {
     auto* feeds = core.d_tokens_ + core.max_decode_rows();
+    if (core.graph_batch_map_source_) {
+      spec_upload_i32(core.graph_batch_map_source_, core.d_batch_map_, requests, core.stream_);
+      spec_upload_i32(core.h_req_spans_, core.d_req_spans_, 2 * requests, core.stream_);
+      core.step_tokens_ = core.d_tokens_;
+      spec_packed_inputs(feeds, feed_rows, core.d_session_pos_, core.max_context_, core.d_batch_map_,
+                         core.d_req_spans_, requests, core.d_req_ids_, core.step_tokens_, core.d_step_pos_, core.stream_);
+      return;
+    }
     spec_upload_i32(core.h_req_ids_, core.d_req_ids_, rows, core.stream_);
     spec_upload_i32(core.h_req_spans_, core.d_req_spans_, 2 * requests, core.stream_);
     spec_gather_feed_spans(feeds, rows, feed_rows, core.d_req_ids_, core.d_req_spans_, core.d_tokens_,
@@ -50,12 +96,13 @@ struct GraphBatchMapping {
                              core.d_step_pos_, core.stream_);
   }
 
-  static void commit(Core& core, const PickVerdict* verdicts, int requests, int rows) {
+  static void commit(Core& core, const PickVerdict* verdicts, int requests, int rows,
+                     const int32_t* spans = nullptr) {
     for (int q = 0; q < requests; ++q) {
-      const int row0 = q * rows;
+      const int row0 = spans ? 0 : q * rows;
       if (!core.graph_batch_map_source_) {
         spec_commit(verdicts + q, rows, core.derived().spec_segments(q, row0),
-                        core.d_session_pos_ + q, core.stream_);
+                        core.d_session_pos_ + q, core.stream_, nullptr, q, spans);
         continue;
       }
       if (core.max_requests_ < 2)
@@ -81,7 +128,7 @@ struct GraphBatchMapping {
         }
       }
 #endif
-      spec_commit(verdicts + q, rows, segments, core.d_session_pos_, core.stream_, core.d_batch_map_, q);
+      spec_commit(verdicts + q, rows, segments, core.d_session_pos_, core.stream_, core.d_batch_map_, q, spans);
     }
   }
 };

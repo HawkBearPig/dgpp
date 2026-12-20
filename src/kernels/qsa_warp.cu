@@ -74,7 +74,8 @@ __global__ __launch_bounds__(32) void qsa_attn_prefill_warp_kernel(
     const uint16_t* __restrict__ v_cache, const float* __restrict__ k_scale,
     const float* __restrict__ v_scale, const int32_t* __restrict__ req_ids, const int32_t* __restrict__ topk,
     int topk_stride, const int32_t* __restrict__ counts, int local_heads, int kv_heads, int block_tokens,
-    const int32_t* __restrict__ block_tables, int blocks_per_request, float scale, float* __restrict__ out) {
+    const int32_t* __restrict__ block_tables, int blocks_per_request, float scale, float* __restrict__ out,
+    bool split_scales) {
   dgpp_pdl_wait();
   extern __shared__ __align__(16) uint16_t sm[];
   const int64_t r = blockIdx.x;
@@ -131,8 +132,10 @@ __global__ __launch_bounds__(32) void qsa_attn_prefill_warp_kernel(
         const int64_t p = __shfl_sync(0xffffffffu, my_phys, i);
         const int64_t off = __shfl_sync(0xffffffffu, my_off, i) + lane * 8;
         const bool valid = base + i < cnt;
-        const float ks = k_scale[p * kv_heads + kvh];
-        const float vs = v_scale[p * kv_heads + kvh];
+        const int64_t head = p * kv_heads + kvh;
+        const int64_t si = split_scales ? head * 2 + lane / 16 : head;
+        const float ks = k_scale[si];
+        const float vs = v_scale[si];
         uint16_t* kdst = kt + i * kRow + lane * 8;
         uint16_t* vdst = vt + i * kRow + lane * 8;
         if (valid) {
@@ -275,7 +278,7 @@ void qsa_attn_prefill_warp(const uint16_t* q, int64_t q_row_stride, const uint16
                            const uint16_t* v_cache, const int32_t* req_ids, const int32_t* topk, int topk_stride,
                            const int32_t* counts, int rows, int local_heads, int kv_heads, int block_tokens,
                            const int32_t* block_tables, int blocks_per_request, float scale, float* out,
-                           cudaStream_t stream, const float* k_scale, const float* v_scale) {
+                           cudaStream_t stream, const float* k_scale, const float* v_scale, bool split_scales) {
   if (rows <= 0) return;
   if (!qsa_warp_supported(kD, local_heads, kv_heads))
     throw std::invalid_argument("qsa_attn_prefill_warp: dim 256, <= 16 query heads per KV head");
@@ -293,7 +296,7 @@ void qsa_attn_prefill_warp(const uint16_t* q, int64_t q_row_stride, const uint16
                                                               v_scale, req_ids, topk,
                                                               topk_stride, counts, local_heads, kv_heads,
                                                               block_tokens, block_tables, blocks_per_request,
-                                                              scale, out);
+                                                              scale, out, split_scales);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 

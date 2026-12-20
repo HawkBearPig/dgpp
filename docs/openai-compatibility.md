@@ -80,7 +80,7 @@ to instructions, tool schemas or history can shorten the matching prefix.
 | --- | --- |
 | `POST /v1/chat/completions` | One-shot JSON or SSE with stable completion ID, model, timestamp, indexed choices, finish reason and usage. |
 | Messages | Developer, system, user, assistant and tool roles; text strings, text parts and user file/image/video parts when supported; assistant function/custom-tool history and refusal text. Roles are rendered through the checkpoint's template. Standard tool results require `tool_call_id`; text parts are joined in order. |
-| Limits | `max_completion_tokens` or legacy `max_tokens`, including generated reasoning tokens; send one. Positive integers up to the implementation's 32-bit bound, further limited by KV capacity. `n` accepts 1–128, subject to admission capacity. `/v1/models` reports the resulting number: `context.request_limit_tokens` (the lesser of the model's positional ceiling and the K/V pool), with `position_ceiling_tokens`, `kv_pool_tokens` and `limited_by` beside it, and `rope_scaling` while an `engine.rope_scaling` ramp is in force. |
+| Limits | Send either `max_completion_tokens` or legacy `max_tokens` as a positive 32-bit integer. The budget includes reasoning tokens. An omitted or null limit uses the deployment default capped by the space left after rendering the prompt. `n` accepts 1–128, subject to admission capacity. |
 | Sampling | Temperature, top-p, presence/frequency penalties, signed 64-bit seed, logit bias, and logprobs when supported by the engine. `top_p: 0` selects the highest-probability candidate. Nullable standard options treat null as omitted. |
 | Stops | One to four nonempty stop strings, removed from visible content. Usage still counts the generated tokens that completed the match. |
 | Function tools | Up to 128 unique functions; auto, none, required, named function and `allowed_tools` subset selection. Required/named/subset selection, strict schemas and disabling parallel calls require constrained decoding. Without constraints, auto is prompt-driven and none omits tools from the prompt. |
@@ -91,7 +91,21 @@ to instructions, tool schemas or history can shorten the matching prefix.
 | Image and video inputs | Compatible frontends accept `image_url` parts containing PNG/JPEG/WebP data URIs. MiniMax M3.1 Flash also accepts inline MP4/WebM `video_url` parts when built with FFmpeg. `/v1/models` reports `input_modalities`. See [image and video inputs](vision.md) for families, budgets and caching behavior. |
 | Unsupported features | Stored-completion CRUD and `store: true`; remote media URLs, audio inputs and audio outputs; video on frontends without that modality; web search; predicted output; moderation configuration; explicit cache breakpoints/TTL/retention controls; verbosity; deprecated function-call API. Known unsupported API features return an error naming the field. |
 
-DGPP also accepts existing extensions: `top_k`, `min_p`,
+Both `/v1/models` and `/v1/models/{id}` report the effective window as
+`context_length`, `max_model_len` and `context.request_limit_tokens` when
+known. The smallest configured bound wins. The nested `context` object
+retains `position_ceiling_tokens`, `kv_pool_tokens` and `limited_by`.
+The model object also reports `rope_scaling` when enabled.
+
+Chat and legacy Completions reject an explicit output budget that cannot
+fit with HTTP 400 and `context_length_exceeded`. The message includes
+the effective limit and rendered input count. When the input fits, it
+also gives the requested output count so clients can retry with a smaller
+cap. When the prompt alone fills the window, shorten the history.
+Other active requests can delay admission without changing the budget.
+Responses continues to treat `max_output_tokens` as a ceiling.
+
+DGPP also accepts existing extensions including `top_k`, `min_p`,
 `repetition_penalty`, `loop_guidance_strength`, `prefix_cache`,
 `chat_template_kwargs`, object-valued
 historical tool arguments, flat function definitions, and template-specific
@@ -242,6 +256,12 @@ DeepSeek also retains `namespace` on the tool or function so its rendered
 names and descriptions agree with constrained decoding. Set
 `DGPP_TOOLS_RAW=1` in the server environment before startup if a client
 needs additional tool metadata rendered verbatim.
+
+On [DeepSeek-V4.1-Flash-1214](model_cards/DeepSeek-V4.1-Flash-1214.md#chat-encoding),
+chat messages, tool schemas and tool results can quote control markers
+such as `<think>`, `<｜User｜>` and `｜DSML｜` as ordinary text. The server
+preserves the control tokens it inserts around these fields. Raw
+`/v1/completions` prompts still use the full tokenizer.
 
 ## Custom tools
 
@@ -625,7 +645,12 @@ token buckets from 1 to 1M.
   most once. Shed counts also include preparation refusals, which have not
   reached admission and are excluded from `requests_total`.
   `rejects_bad` counts service-generated 4xx responses, excluding
-  transport-level parsing/size errors. Pending admissions/cancellations,
+  transport-level parsing/size errors. `service.rejects_by_reason` splits
+  this total into `unknown_route`, `model`, `context_length_exceeded` and
+  `invalid_request` (all remaining cases). Prometheus exposes the same
+  split as `dgpp_request_rejections_total{reason="…"}`. A discovery probe
+  for an unsupported server endpoint counts under `unknown_route`.
+  Pending admissions/cancellations,
   scheduler counters and TTFT observations count individual choices.
 
 KV capacity remains a shared token pool; concurrency does not divide it into

@@ -29,6 +29,7 @@
 #include <cstring>
 #include <initializer_list>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -42,6 +43,7 @@
 #include "kernels/moe_launch.hpp"
 #include "kernels/latent_format.hpp"
 #include "kernels/moe_a8w4.hpp"
+#include "kernels/moe_mxfp4.hpp"
 #include "kernels/scale_gemm.hpp"
 
 using namespace dgpp;
@@ -237,6 +239,26 @@ int run(int tokens, int experts, int topk, int n, int k, bool check_all, bool sp
   const auto o16 = host(out16, static_cast<size_t>(rows) * out_stride);
   const auto o8t = host(out8t, static_cast<size_t>(rows) * out_stride);
   const auto o8bt = host(out8bt, static_cast<size_t>(rows) * out_stride);
+
+  // The specialized tiles copy scale pairs in aligned words. Give the
+  // busiest expert a byte-offset scale table in both K geometries.
+  if (hot && ((n == 576 && k == 5120) || (n == 5120 && k == 576))) {
+    auto shifted = c.w.front().scales;
+    shifted.insert(shifted.begin(), 0);
+    auto* bytes = dev(shifted);
+    auto views = host(d.views, static_cast<size_t>(experts) * 3);
+    views.front().fp4_scales = bytes + 1;
+    auto* alternate = dev(views);
+    DGPP_CUDA_OK(cudaMemset(out8bt, 0, o8bt.size() * sizeof(uint16_t)));
+    launch_moe_grouped_a8w4_bf16(codes, k, scales, ss, act_rows, segs, ns, 0, alternate, 0, out8bt,
+                                 out_stride, n, k, nullptr, tiles, tile_count, tile_cap);
+    if (host(out8bt, o8bt.size()) != o8b) {
+      std::printf("[FAIL] %s byte-offset scales changed the tiled result\n", label);
+      ++fails;
+    }
+    DGPP_CUDA_OK(cudaFree(alternate));
+    DGPP_CUDA_OK(cudaFree(bytes));
+  }
 
   // 1. the quantizer against the host helpers; its BF16 rows against the qdq launch.
   {
@@ -509,6 +531,23 @@ int run_w8(int tokens, int n, int k, bool check_all, bool speed, const char* lab
   const auto o16 = grouped_ref ? host(out16, static_cast<size_t>(tokens) * os) : o8;
   const auto od = host(outd, static_cast<size_t>(tokens) * os);
   const auto ot = tile_ref ? host(outt, static_cast<size_t>(tokens) * os) : od;
+  if (check_all) {
+    // A caller can supply tightly packed scale rows, with the first
+    // activation scale at any byte and the first weight scale at any
+    // float. Include the last stage of a K with an odd number of pairs.
+    auto* packed = dev_alloc<uint8_t>(static_cast<size_t>(tokens) * sc + 1);
+    auto* offset = dev_alloc<float>(ws_h.size() + 1);
+    DGPP_CUDA_OK(cudaMemcpy2D(packed + 1, sc, scales, ss, sc, tokens, cudaMemcpyDeviceToDevice));
+    DGPP_CUDA_OK(cudaMemcpy(offset + 1, ws, ws_h.size() * sizeof(float), cudaMemcpyDeviceToDevice));
+    DGPP_CUDA_OK(cudaMemset(outd, 0, od.size() * sizeof(uint16_t)));
+    launch_dense_a8w8_bf16(codes, k, packed + 1, sc, w, offset + 1, outd, os, tokens, n, k, nullptr);
+    if (host(outd, od.size()) != od) {
+      std::printf("[FAIL] %s: scale alignment changed the dense product\n", label);
+      ++fails;
+    }
+    cudaFree(packed);
+    cudaFree(offset);
+  }
   {
     // The dense launcher: the grouped launch's BF16 rows, bit for bit; and
     // the tile GEMM over the rounded rows, the same sums in another order
@@ -609,6 +648,257 @@ int run_w8(int tokens, int n, int k, bool check_all, bool speed, const char* lab
   return fails;
 }
 
+int check_flash_shared() {
+  constexpr int H = 5120, I = 576, size = H * I, scales = size / (32 * 32);
+  constexpr float limit = 4.f;
+  std::mt19937 rng(9845);
+  std::vector<uint8_t> codes(3 * size);
+  std::vector<float> sf(3 * scales);
+  std::vector<uint16_t> x(kFlashExpertRows * H);
+  for (auto& c : codes) c = (rng() % 127) | ((rng() & 1) << 7);
+  for (auto& s : sf) s = std::ldexp(1.f, -7 - int(rng() % 9));
+  for (auto& v : x) v = float_to_bf16_bits(float(int(rng() % 1025) - 512) / 257.f);
+  auto* w = dev(codes);
+  auto* s = dev(sf);
+  auto* input = dev(x);
+  int failed = 0;
+  for (int routes : {kFlashExpertRoutes, kFlashDraftRoutes}) {
+    const int stride = routes + 1;
+    for (int rows : {1, 2, 3, 4, 5, 7, 8, 9, 12, 26, 33, 56, 64, kFlashExpertRows}) {
+      const int na = rows * stride * I, no = rows * stride * H;
+      auto* act = dev_alloc<uint16_t>(na);
+      auto* out = dev_alloc<float>(no);
+      auto* a = act + routes * I;
+      auto* z = out + routes * H;
+      const int run = moe_shared_run_rows(rows, H);
+      launch_moe_shared_run_gate_up_swiglu(input, H, w, s, w + size, s + scales, a, stride * I, rows,
+                                           I, H, limit, run, 48, nullptr, 5, 5);
+      launch_moe_shared_run_down(a, stride * I, w + 2 * size, s + 2 * scales, z, stride * H, rows, H, I,
+                                 run, 48, nullptr, 5, 5);
+      const auto ref_act = host(act, na);
+      const auto ref_out = host(out, no);
+      DGPP_CUDA_OK(cudaMemset(act, 0xA5, na * sizeof(uint16_t)));
+      DGPP_CUDA_OK(cudaMemset(out, 0xA5, no * sizeof(float)));
+      launch_flash_shared(input, w, s, w + size, s + scales, w + 2 * size, s + 2 * scales, a, z,
+                          rows, routes, limit, nullptr);
+      if (ref_act != host(act, na) || std::memcmp(ref_out.data(), host(out, no).data(), no * sizeof(float))) {
+        std::printf("[FAIL] shared FP8 mismatch at %d rows, %d routes\n", rows, routes);
+        ++failed;
+      }
+      cudaFree(act);
+      cudaFree(out);
+    }
+  }
+  cudaFree(w);
+  cudaFree(s);
+  cudaFree(input);
+  return failed;
+}
+
+int check_flash_moe_rows() {
+  constexpr int rows = 37, H = FlashMoeRow::hidden, K = FlashMoeRow::routed;
+  std::vector<uint16_t> x(rows * H);
+  std::vector<int32_t> ids(rows * K);
+  std::vector<float> weights(rows * K);
+  std::mt19937 rng(3929);
+  for (int i = 0; i < rows * H; ++i) {
+    const float v = i < 32 ? 0.f : std::ldexp(float(int(rng() % 513) - 256), (i / 32) % 24 - 17);
+    x[i] = float_to_bf16_bits(v);
+  }
+  for (int i = 0; i < rows * K; ++i) {
+    ids[i] = static_cast<int32_t>(rng() % 384);
+    weights[i] = i == 0 ? -0.f : static_cast<float>(rng()) / 4294967296.f;
+  }
+  auto* dx = dev(x);
+  auto* di = dev(ids);
+  auto* dw = dev(weights);
+  auto* packed = dev_alloc<FlashMoeRow>(rows);
+  auto* codes = dev_alloc<uint8_t>(rows * H);
+  auto* scales = dev_alloc<uint8_t>(rows * H / 32);
+  auto* expanded = dev_alloc<uint16_t>(rows * H);
+  launch_act_quant_fp8_block(dx, H, codes, H, scales, H / 32, rows, H, 0, expanded, H);
+  // Write two disjoint ranges in reverse order, including a partial last warp.
+  constexpr int cut = 19;
+  launch_pack_flash_moe_rows(dx + cut * H, di + cut * K, dw + cut * K, packed + cut, rows - cut, 0);
+  launch_pack_flash_moe_rows(dx, di, dw, packed, cut, 0);
+  DGPP_CUDA_OK(cudaMemset(di, 0xff, ids.size() * sizeof(int32_t)));
+  DGPP_CUDA_OK(cudaMemset(dw, 0xff, weights.size() * sizeof(float)));
+  launch_unpack_flash_routes(packed, di, dw, rows, 0);
+  launch_expand_flash_moe_rows(packed, dx, rows, 0);
+  const auto stored = host(packed, rows);
+  const auto want_codes = host(codes, rows * H);
+  const auto want_scales = host(scales, rows * H / 32);
+  const auto got_weights = host(dw, rows * K);
+  bool ok = host(di, rows * K) == ids && host(dx, rows * H) == host(expanded, rows * H) &&
+            std::memcmp(weights.data(), got_weights.data(), weights.size() * sizeof(float)) == 0;
+  for (int i = 0; i < rows; ++i) {
+    ok &= std::memcmp(stored[i].codes, want_codes.data() + i * H, H) == 0;
+    ok &= std::memcmp(stored[i].scales, want_scales.data() + i * (H / 32), H / 32) == 0;
+    for (auto word : stored[i].padding) ok &= word == 0;
+  }
+  cudaFree(dx);
+  cudaFree(di);
+  cudaFree(dw);
+  cudaFree(packed);
+  cudaFree(codes);
+  cudaFree(scales);
+  cudaFree(expanded);
+  std::printf("[%s] packed Flash expert inputs and expanded rows match the native path\n", ok ? " OK " : "FAIL");
+  return ok ? 0 : 1;
+}
+
+// Exercise both consumers of the resident strip layout on the very same
+// allocation. A single nonzero input makes the gate and up dots exact.
+// Holes and shared slots retain their poison. Compare changed down dots
+// to FP64, since the activation feeds a different addition tree there.
+int check_flash_expert_layout(int routes_per_token) {
+  const int slots = routes_per_token + 1;
+  constexpr int H = 5120, I = 576, E = 11, T = kFlashExpertRows;
+  constexpr int matrix = H * I / 2, count = matrix * 3 * E;
+  std::vector<uint8_t> payload(count), scales(count / 16);
+  std::mt19937 rng(186);
+  for (auto& v : payload) v = rng();
+  for (auto& v : scales) v = 117 + rng() % 5;
+  std::vector<uint16_t> x(T * H);
+  std::vector<int32_t> ids(T * routes_per_token);
+  std::vector<int64_t> positions(T);
+  for (int t = 0; t < T; ++t) {
+    positions[t] = t % 13 == 1 ? -1 : t;
+    x[t * H + (t * 307 + 31) % H] = bf16(t % 2 ? -1.f : 1.f);
+    for (int j = 0; j < routes_per_token; ++j)
+      ids[t * routes_per_token + j] = j == 0 ? 0 : 1 + (t + j) % (E - 1);
+  }
+  auto* w = dev(payload);
+  auto* s = dev(scales);
+  std::vector<MoeExpertView> table(3 * E);
+  for (int i = 0; i < 3 * E; ++i) {
+    table[i].payload = w + i * matrix;
+    table[i].fp4_scales = s + i * (matrix / 16);
+  }
+  auto* views = dev(table);
+  auto* hidden = dev(x);
+  auto* routes = dev(ids);
+  auto* pos = dev(positions);
+  auto* act = dev_alloc<uint16_t>(T * slots * I);
+  auto* out = dev_alloc<float>(T * slots * H);
+  auto* scratch = dev_alloc<uint8_t>(kFlashExpertPlanBytes);
+  auto* pairs = dev_alloc<int32_t>(T * slots);
+  auto* order = dev_alloc<int32_t>(T * slots);
+  auto* counter = dev(std::vector<int>(2));
+  std::vector<uint8_t> codes(T * H), exponents(T * H / 32);
+  for (auto& v : codes) v = 0x28 + rng() % 32;
+  for (auto& v : exponents) v = 121 + rng() % 5;
+  auto* ac = dev(codes);
+  auto* as = dev(exponents);
+  auto* segs = dev(std::vector<MoeSegment>{{0, 65, 0}, {65, T - 65, E - 1}});
+  auto* tiles = dev_alloc<MoeTile>(4);
+  auto* size = dev_alloc<int32_t>(1);
+  launch_moe_tile_list(segs, 2, 64, tiles, size, nullptr);
+  auto project = [&](int which, bool tiled) {
+    int n = which == 2 ? H : I, k = which == 2 ? I : H;
+    launch_moe_grouped_a8w4_bf16(ac, k, as, (k / 32 + 3) & ~3, nullptr, segs, 2, 65, views, which,
+                                 reinterpret_cast<uint16_t*>(out), n, n, k, nullptr, tiles, size, 4,
+                                 tiled);
+    auto rounded = host(reinterpret_cast<uint16_t*>(out), T * n);
+    launch_moe_grouped_a8w4_f32(ac, k, as, (k / 32 + 3) & ~3, nullptr, segs, 2, 65, views, which,
+                                out, n, n, k, nullptr, tiles, size, 4, tiled);
+    return std::make_pair(std::move(rounded), host(out, T * n));
+  };
+  int failures = 0;
+  auto run = [&](int tokens, bool tiled, const uint8_t* packed = nullptr) {
+    DGPP_CUDA_OK(cudaMemset(act, 0xA5, T * slots * I * sizeof(uint16_t)));
+    DGPP_CUDA_OK(cudaMemset(out, 0xA5, T * slots * H * sizeof(float)));
+    if (tiled) {
+      launch_mxfp4_tiled(hidden, routes, pos, views, act, out, scratch, tokens, routes_per_token,
+                         10.f, nullptr, packed);
+    } else {
+      launch_moe_pair_order(routes, order, pairs, tokens, routes_per_token, E, pos, nullptr);
+      const auto pairs_kernel = select_moe_fp4_pairs(tokens, routes_per_token, H, I, kMxfp4Group);
+      if (!pairs_kernel) throw std::logic_error("missing Flash expert kernel");
+      pairs_kernel(hidden, routes, pairs, views, act, out, counter, tokens, 10.f, nullptr);
+    }
+    return std::make_pair(host(act, T * slots * I), host(out, T * slots * H));
+  };
+  const auto single = run(1, false), short_batch = run(8, false), full = run(T, false);
+  const auto gate = project(0, false), up = project(1, false), down = project(2, false);
+  launch_mxfp4_retile(views, E, false, nullptr);
+  failures += gate != project(0, true);
+  failures += up != project(1, true);
+  failures += down != project(2, true);
+  if (routes_per_token == kFlashExpertRoutes) {
+    // A partially occupied second tile and a different expert. Check
+    // both the rounded activation codes and their individual scales.
+    auto* g = dev(gate.first);
+    auto* u = dev(up.first);
+    std::vector<float> weight(T);
+    for (int i = 0; i < T; ++i) weight[i] = float(i % 29) / 37.f;
+    auto* weights = dev(weight);
+    const int stride = static_cast<int>(act_fp8_block_scale_stride(I));
+    auto* y = dev_alloc<uint8_t>(T * I);
+    auto* ys = dev_alloc<uint8_t>(T * stride);
+    DGPP_CUDA_OK(cudaMemset(ys, 0, T * stride));
+    launch_swiglu_weight_act_quant_fp8_block(g, u, I, y, I, ys, stride, T, I, 10.f, weights,
+                                             nullptr);
+    const auto expected = host(y, T * I), expected_scales = host(ys, T * stride);
+    DGPP_CUDA_OK(cudaMemset(y, 0xa5, T * I));
+    DGPP_CUDA_OK(cudaMemset(ys, 0, T * stride));
+    launch_flash_moe_swiglu(ac, H, as, H / 32, nullptr, segs, views, tiles, size, 4, y, ys, weights,
+                            10.f, nullptr);
+    failures += host(y, T * I) != expected;
+    failures += host(ys, T * stride) != expected_scales;
+    for (void* p : std::initializer_list<void*>{g, u, weights, y, ys}) DGPP_CUDA_OK(cudaFree(p));
+  }
+  auto* packed = dev_alloc<uint8_t>(3 * E * kFlashScaleBytesPerMatrix);
+  launch_mxfp4_pack_scales(views, E, packed, nullptr);
+  auto check_decode = [&](const auto& paired, int tokens) {
+    const auto grouped = run(tokens, true);
+    const auto cached = run(tokens, true, packed);
+    if (grouped.first != cached.first ||
+        std::memcmp(grouped.second.data(), cached.second.data(), grouped.second.size() * sizeof(float)))
+      return 1;
+    if (grouped.first != paired.first) return 1;
+    double old_error = 0, new_error = 0, norm = 0;
+    for (int slot = 0; slot < T * slots; ++slot) {
+      const int t = slot / slots;
+      const bool live = t < tokens && positions[t] >= 0 && slot % slots < routes_per_token;
+      for (int j = 0; j < H; ++j) {
+        const int index = slot * H + j;
+        const double before = paired.second[index], after = grouped.second[index];
+        if (before == after) continue;
+        if (!live || !std::isfinite(after)) return 1;
+        const int expert = ids[t * routes_per_token + slot % slots];
+        const int start = (3 * expert + 2) * H * I + j * I;
+        double exact = 0;
+        for (int k = 0; k < I; ++k) {
+          const int offset = start + k;
+          const uint8_t code = payload[offset / 2] >> (4 * (offset % 2));
+          exact += e2m1(code) * e8m0(scales[offset / 32]) *
+                   bf16_bits_to_float(paired.first[slot * I + k]);
+        }
+        old_error += (before - exact) * (before - exact);
+        new_error += (after - exact) * (after - exact);
+        norm += exact * exact;
+      }
+    }
+    std::printf("MXFP4 down K=%d T=%d relative L2 on changed dots, paired %.3g grouped %.3g\n",
+                routes_per_token, tokens, norm ? std::sqrt(old_error / norm) : 0.,
+                norm ? std::sqrt(new_error / norm) : 0.);
+    return int(new_error > old_error || new_error > norm * 1e-12);
+  };
+  failures += check_decode(single, 1);
+  failures += check_decode(short_batch, 8);
+  failures += check_decode(full, T);
+  DGPP_CUDA_OK(cudaFree(packed));
+  launch_mxfp4_retile(views, E, true, nullptr);
+  failures += host(w, payload.size()) != payload;
+  failures += host(s, scales.size()) != scales;
+  for (void* p : std::initializer_list<void*>{w, s, views, hidden, routes, pos, act, out, scratch,
+                                              pairs, order, counter, ac, as, segs, tiles, size})
+    DGPP_CUDA_OK(cudaFree(p));
+  std::printf("Flash expert layout: %d failures\n", failures);
+  return failures;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -626,7 +916,9 @@ int main(int argc, char** argv) {
     else if (a == "--topk" && i + 1 < argc) topk = std::atoi(argv[++i]);
     else if (a == "--no-speed") speed = false;
   }
-  int fails = 0;
+  int fails = check_flash_moe_rows() + check_flash_shared();
+  fails += check_flash_expert_layout(kFlashExpertRoutes);
+  fails += check_flash_expert_layout(kFlashDraftRoutes);
   // A ragged shape, every output checked: segments of 1 to a few hundred
   // rows, a last n-tile of 72 columns, five stages.
   fails += run(301, 7, 3, 200, 320, true, false, "ragged");
@@ -643,6 +935,9 @@ int main(int argc, char** argv) {
   // The FP8-weight form: a ragged shape with every output checked, then
   // the shared expert's shapes at four ranks.
   fails += run_w8(150, 192, 320, true, false, "fp8 ragged");
+  // Include partial tiles on both axes of the 128-row dense launch and
+  // an odd number of scale pairs. Compare all BF16 bits to the grouped path.
+  fails += run_w8(1539, 1056, 1088, false, false, "fp8 dense ragged", false);
   fails += run_w8(tokens, 576, 5120, false, speed, "fp8 gate/up");
   fails += run_w8(tokens, 5120, 576, false, speed, "fp8 down");
   // The attention's dense projections at four ranks: wq_a, wkv, wq_b, a wo_a group, wo_b.

@@ -22,9 +22,8 @@
 //   GR:  every site replicated (measured, D3).
 //   PLE: key/value projections K-sliced to this rank's 16/W hash heads'
 //        columns (packed); norms, conv, buffers and scale replicated. The
-//        n-gram table is not a layer: load_ngram_table() puts this rank's
-//        contiguous row range (its heads) into its own device allocation,
-//        straight from the shards through the staging mirror.
+//        n-gram table has its own mapping or device allocation. Each
+//        rank's hash heads occupy one contiguous row range.
 //   Globals: embed replicated (a row gather), lm_head vocab-sharded, the
 //        final mixer and the draft head's own tensors replicated.
 #include <cstdint>
@@ -198,39 +197,34 @@ struct QwenGlobalsResident {
   size_t bytes = 0;
 };
 
-// This rank's slice of the n-gram table: rows [row_begin, row_begin+rows)
-// of the padded table, e4m3, one device allocation of its own.
-// The n-gram table kept on the NVMe (2026-09-10, `engine.ngram_table =
-// "mmap"`): the checkpoint shard(s) holding the table's split_ngram_parts
-// row shards mapped read-only with random-access advice, never copied to
-// the device. The host gathers the rows a step needs (16 per token, 160 B
-// each) into pinned staging that the staged gather kernel converts; the
-// page cache keeps what fits beside the model, the NVMe serves the rest
-// (~90 us a page at queue depth 1, ~110 K IOPS deep, measured).
+// engine.ngram_table = "mmap" maps the checkpoint shards or a single
+// packed copy of this rank's rows. The host gathers the rows for each
+// step into pinned staging. Lookups use global hash IDs in both cases.
 class QwenNgramTableMmap {
  public:
   struct Part {
-    std::string path;      // the shard file
+    std::string path;      // the shard or local cache file
     uint64_t data_begin;   // the part's first byte in that file
     int64_t rows;          // rows in this part
   };
-  // `parts` in shard order (part s holds rows [s * capacity, +rows)), each
+  // `parts` in shard order (part s starts at row_begin + s * capacity), each
   // row `row_bytes` wide (the FP8 table: head_dim e4m3 codes). The NVFP4
   // table (config ngram_table_nvfp4) maps a second tensor per shard —
   // `scale_parts`, the row's e4m3 block scales, `scale_row_bytes` wide
   // (head_dim / 16) — beside its codes (head_dim / 2 bytes a row).
   QwenNgramTableMmap(std::vector<Part> parts, int64_t capacity, int row_bytes,
-                     std::vector<Part> scale_parts = {}, int scale_row_bytes = 0);
+                     std::vector<Part> scale_parts = {}, int scale_row_bytes = 0,
+                     int64_t row_begin = 0);
   ~QwenNgramTableMmap();
   QwenNgramTableMmap(const QwenNgramTableMmap&) = delete;
   QwenNgramTableMmap& operator=(const QwenNgramTableMmap&) = delete;
-  // The mapped bytes of global row `row` (its codes), and its scale row
+  // The mapped bytes of this rank's global row `row` (its codes), and its scale row
   // (the NVFP4 table only; null otherwise).
   const uint8_t* row(int64_t row) const;
   const uint8_t* scale_row(int64_t row) const;
   // dst[(t * heads_local + hl) * row_bytes ..] = the row of ids[t * heads +
   // head_begin + hl], for t < n: the staging the device converts. Faults
-  // the pages in parallel (a thread per 64 rows past the first 64). An
+  // the pages in parallel on larger gathers. An
   // NVFP4 table copies the scale rows to dst_scales alongside
   // (scale_row_bytes each; required then, ignored otherwise).
   void gather(const int32_t* ids, int n, int heads, int head_begin, int heads_local,
@@ -257,6 +251,7 @@ class QwenNgramTableMmap {
   const uint8_t* plane_row(const Plane& plane, int64_t row) const;
   Plane codes_, scales_;
   std::vector<Mapping> maps_;
+  int64_t row_begin_ = 0;  // global first row in a rank-local cache file
   int64_t capacity_ = 0;
   int row_bytes_ = 0;
   int scale_row_bytes_ = 0;
@@ -329,7 +324,7 @@ struct QwenLoaderFamily {
                             LayerResident& out);
   // The extra shard directory and its admission filter (loaders/resident_stream.hpp).
   static std::string extra_shard_dir();
-  static bool admit_extra_tensor(const std::string& name);
+  static bool admit_extra_tensor(const Config&, const std::string& name);
 };
 
 extern template class ResidentLayerStream<QwenLoaderFamily>;

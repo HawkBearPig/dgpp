@@ -374,6 +374,8 @@ void test_settings_handshake() {
   sent.memory_headroom_gib = 0.5;
   sent.prefill_dense = "streaming";
   sent.prefill_fold_overlap = false;
+  sent.prefill_replicate_attention = true;
+  sent.ngram_cache_keep_mib = 4096;
   sent.decode_pdl = false;
   sent.prefill_window = "scalar";
   sent.decode_window = "scalar";
@@ -426,6 +428,8 @@ void test_settings_handshake() {
             "the sampled requests' schedule scale travels with the settings");
     require(got.prefill_dense == "streaming", "the prefill dense form travels with the settings");
     require(!got.prefill_fold_overlap, "the prefill fold overlap flag travels with the settings");
+    require(got.prefill_replicate_attention, "the replicated prefill attention flag travels with the settings");
+    require(got.ngram_cache_keep_mib == 4096, "the local table page budget travels with the settings");
     require(!got.decode_pdl, "the decode pdl flag travels with the settings");
     require(got.prefill_window == "scalar", "the prefill window kernel travels with the settings");
     require(got.decode_window == "scalar", "the decode window kernel travels with the settings");
@@ -2498,6 +2502,28 @@ DGPP_TEST(journal_sampling_specs_roundtrip_under_fuzz) {
     }
     require(refused, "fuzz: a strength outside [0, 2] is refused at decode");
   }
+}
+
+DGPP_TEST(journal_pixtral_preserves_bf16_patches_and_row_delimiters) {
+  dgpp::serve::GenerationService::PassEvents events;
+  auto& r = events.submits.emplace_back();
+  r.id = "pixtral";
+  r.prompt = {3, 10, 12, 10, 13, 4};
+  r.images.push_back({1, 2, 28, 56, std::vector<uint8_t>(28 * 56 * 6, 0xab)});
+  r.images[0].pixtral = true;
+  const auto line = dgpp::serve::encode_journal_tick(events);
+  const auto peer = dgpp::serve::decode_journal_line(line);
+  const auto& im = peer.submits.at(0).images.at(0);
+  require(im.pixtral && im.offset == 1 && im.tokens == 2 && im.rgb == r.images[0].rgb,
+          "Pixtral normalized patches changed on the peer");
+  r.prompt.resize(4);
+  bool threw = false;
+  try {
+    dgpp::serve::decode_journal_line(dgpp::serve::encode_journal_tick(events));
+  } catch (const std::exception&) {
+    threw = true;
+  }
+  require(threw, "Pixtral span must include each row delimiter");
 }
 
 DGPP_TEST(journal_images_roundtrip_and_validation) {

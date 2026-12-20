@@ -356,8 +356,9 @@ int main(int argc, char** argv) {
   }
   // The dense form on TMA boxes: bitwise the grouped kernel over one segment,
   // the output cleared to a sentinel first (a skipped row cannot pass).
-  for (const int m : {31, 129, 300, 1152}) {
-    const int n = 512, k = 1280;
+  // Cover both whole 256-column tiles and the last partial panel at TP4.
+  for (const int n : {512, 320}) for (const int m : {1, 8, 16, 31, 33, 64, 129, 300, 1152}) {
+    const int k = 1280;
     std::mt19937 rng(23);
     std::normal_distribution<float> nd(0.f, 1.f);
     std::vector<uint16_t> x(size_t(m) * k);
@@ -395,6 +396,27 @@ int main(int argc, char** argv) {
     for (size_t i = 0; i < h1.size(); ++i) diff += h1[i] != h2[i];
     std::printf("dense tma vs grouped (m %d n %d k %d): %zu of %zu values differ\n", m, n, k, diff, h1.size());
     if (diff != 0) ++fails;
+    std::vector<uint8_t> pc(wc.size()), ps(ws.size());
+    pack_dense_nvfp4_plane<64>(pc.data(), wc.data(), k / 2, n, k);
+    pack_dense_nvfp4_plane<8>(ps.data(), ws.data(), k / 16, n, k);
+    DGPP_CUDA_OK(cudaMemcpy(dwc, pc.data(), pc.size(), cudaMemcpyHostToDevice));
+    DGPP_CUDA_OK(cudaMemcpy(dws, ps.data(), ps.size(), cudaMemcpyHostToDevice));
+    const auto packed = nvfp4_packed_weight_map(dwc, n, k);
+    DGPP_CUDA_OK(cudaMemset(o2, 0xFF, size_t(m) * n * 2));
+    launch_dense_w4a4_tma_bf16(am, packed, scales, ss, gs, dws, dg, o2, n, m, n, k, nullptr, true);
+    if (host(o2, h1.size()) != h1) {
+      std::printf("packed dense TMA differs from grouped at m=%d\n", m);
+      ++fails;
+    }
+    if (m <= 64) {
+      DGPP_CUDA_OK(cudaMemset(o1, 0xFF, size_t(m) * n * 2));
+      DGPP_CUDA_OK(cudaMemset(o2, 0x00, size_t(m) * n * 2));
+      launch_dense_w4a4_decode(codes, scales, gs, views, o1, o2, m, n, k, nullptr);
+      if (host(o1, h1.size()) != h1 || host(o2, h1.size()) != h1) {
+        std::printf("paired dense decode differs from grouped at m=%d\n", m);
+        ++fails;
+      }
+    }
     cudaFree(dx); cudaFree(dwc); cudaFree(dws); cudaFree(dg); cudaFree(codes); cudaFree(scales); cudaFree(gs);
     cudaFree(o1); cudaFree(o2); cudaFree(seg); cudaFree(views);
   }

@@ -11,10 +11,13 @@
 #include <cstring>
 #include <filesystem>
 #include <stdexcept>
-#include <thread>
 
 #include "common/cuda_check.hpp"
 #include "common/log.hpp"
+#include "loaders/ngram_cache.hpp"
+#include "loaders/ngram_gather.hpp"
+#include "models/dsv41/engram_reader.hpp"
+#include "models/dsv41/engram_tables.hpp"
 
 namespace dgpp {
 namespace {
@@ -309,7 +312,7 @@ struct Dsv41LoaderFamily::Builder : WeightBuilder<Dsv41ExpectedTensor> {
     const Dsv41ExpectedTensor* suh;
     const Dsv41ExpectedTensor* svh;
     const Dsv41ExpectedTensor* marker;
-    int64_t K, N;
+    int64_t K, N, nt_per_block;
     int bits;
   };
   Exl3Source exl3_source(const std::string& base) {
@@ -320,11 +323,14 @@ struct Dsv41LoaderFamily::Builder : WeightBuilder<Dsv41ExpectedTensor> {
     f.marker = &expected(base + ".mul1");
     if (f.trellis->role != Dsv41TensorRole::Exl3Trellis || f.suh->role != Dsv41TensorRole::Exl3Suh ||
         f.svh->role != Dsv41TensorRole::Exl3Svh || f.marker->role != Dsv41TensorRole::Exl3Marker ||
-        f.trellis->shape.size() != 3)
+        (f.trellis->shape.size() != 3 && f.trellis->shape.size() != 4))
       fail("'" + base + "' is not an EXL3 quadruple");
-    f.K = f.trellis->shape[0] * kExl3Tile;
-    f.N = f.trellis->shape[1] * kExl3Tile;
-    f.bits = static_cast<int>(f.trellis->shape[2] / kExl3Tile);
+    const auto& shape = f.trellis->shape;
+    const int64_t blocks = shape.size() == 4 ? shape.front() : 1;
+    f.nt_per_block = shape[shape.size() - 2];
+    f.K = shape[shape.size() - 3] * kExl3Tile;
+    f.N = blocks * f.nt_per_block * kExl3Tile;
+    f.bits = static_cast<int>(shape.back() / kExl3Tile);
     exl3_check_geometry(f.N, f.K, f.bits, who.c_str());
     if (f.suh->shape != std::vector<int64_t>{f.K} || f.svh->shape != std::vector<int64_t>{f.N})
       fail("EXL3 suh / svh geometry mismatch on " + base);
@@ -367,7 +373,7 @@ struct Dsv41LoaderFamily::Builder : WeightBuilder<Dsv41ExpectedTensor> {
     }
     Exl3Matrix m = alloc_exl3(rows, cols, f.bits);
     const size_t tb = exl3_tile_bytes(f.bits);
-    const int64_t kt_full = f.K / kExl3Tile, nt_full = f.N / kExl3Tile, ktn = cols / kExl3Tile;
+    const int64_t kt_full = f.K / kExl3Tile, ktn = cols / kExl3Tile;
     if (copy) {
       const TensorInfo& tt = source(f.trellis->name);
       const TensorInfo& ts = source(f.suh->name);
@@ -377,11 +383,14 @@ struct Dsv41LoaderFamily::Builder : WeightBuilder<Dsv41ExpectedTensor> {
       const uint8_t* src = static_cast<const uint8_t*>(tt.data);
       for (int64_t nt = row0 / kExl3Tile; nt < (row0 + rows) / kExl3Tile; ++nt) {
         uint8_t* dst_row = ht + static_cast<size_t>(nt - row0 / kExl3Tile) * static_cast<size_t>(ktn) * tb;
+        // [block, kt, nt within block, words]. A TP slice can cross
+        // the boundary between the two stored output halves (TP4).
+        const int64_t block = nt / f.nt_per_block;
+        const auto* src_col = src + size_t(block * kt_full * f.nt_per_block + nt % f.nt_per_block) * tb;
         int64_t at = 0;
         for (const auto& [start, count] : ranges) {
           for (int64_t kt = start / kExl3Tile; kt < (start + count) / kExl3Tile; ++kt, ++at)
-            std::memcpy(dst_row + static_cast<size_t>(at) * tb,
-                        src + (static_cast<size_t>(kt) * static_cast<size_t>(nt_full) + static_cast<size_t>(nt)) * tb, tb);
+            std::memcpy(dst_row + size_t(at) * tb, src_col + size_t(kt * f.nt_per_block) * tb, tb);
         }
       }
       uint16_t* hs = bump.host(const_cast<uint16_t*>(m.suh));
@@ -397,7 +406,6 @@ struct Dsv41LoaderFamily::Builder : WeightBuilder<Dsv41ExpectedTensor> {
       consumed(ts);
       consumed(tv);
     }
-    (void)kt_full;
     note_read(*f.trellis, static_cast<size_t>(rows / kExl3Tile) * static_cast<size_t>(ktn) * tb);
     note_read(*f.suh, static_cast<size_t>(cols) * 2);
     note_read(*f.svh, static_cast<size_t>(rows) * 2);
@@ -512,11 +520,27 @@ struct Dsv41LoaderFamily::Builder : WeightBuilder<Dsv41ExpectedTensor> {
       a.wkv_x = load_exl3(p + "wkv");
       a.wq_b_x = load_exl3_rows(p + "wq_b", static_cast<int64_t>(geo.head_begin) * hd,
                                 static_cast<int64_t>(geo.local_heads) * hd);
+    } else {
+      a.wq_a = load_fp8(p + "wq_a");
+      a.wkv = load_fp8(p + "wkv");
+      a.wq_b = load_fp8_rows(p + "wq_b", static_cast<int64_t>(geo.head_begin) * hd,
+                             static_cast<int64_t>(geo.local_heads) * hd);
+    }
+    if (cfg.exl3_bits_wo_a(layer)) {
       a.wo_a_x.clear();
       for (int g = 0; g < geo.local_groups; ++g)
         a.wo_a_x.push_back(load_exl3(p + "wo_a.slice." + std::to_string(geo.group_begin + g)));
+    } else {
+      a.wo_a = load_fp8_rows(p + "wo_a", static_cast<int64_t>(geo.group_begin) * ol,
+                             static_cast<int64_t>(geo.local_groups) * ol);
+    }
+    if (cfg.weights_exl3)
       a.wo_b_x = load_exl3_cols(p + "wo_b", static_cast<int64_t>(geo.group_begin) * ol,
                                 static_cast<int64_t>(geo.local_groups) * ol);
+    else
+      a.wo_b = load_fp8_cols(p + "wo_b", static_cast<int64_t>(geo.group_begin) * ol,
+                             static_cast<int64_t>(geo.local_groups) * ol);
+    if (cfg.full_exl3()) {
       if (cfg.is_index_source(layer)) {
         const std::string ip = p + "indexer.";
         a.idx_wq_b_x = load_exl3(ip + "wq_b");
@@ -534,14 +558,6 @@ struct Dsv41LoaderFamily::Builder : WeightBuilder<Dsv41ExpectedTensor> {
       }
       return;
     }
-    a.wq_a = load_fp8(p + "wq_a");
-    a.wkv = load_fp8(p + "wkv");
-    a.wq_b = load_fp8_rows(p + "wq_b", static_cast<int64_t>(geo.head_begin) * hd,
-                           static_cast<int64_t>(geo.local_heads) * hd);
-    a.wo_a = load_fp8_rows(p + "wo_a", static_cast<int64_t>(geo.group_begin) * ol,
-                           static_cast<int64_t>(geo.local_groups) * ol);
-    a.wo_b = load_fp8_cols(p + "wo_b", static_cast<int64_t>(geo.group_begin) * ol,
-                           static_cast<int64_t>(geo.local_groups) * ol);
     if (cfg.is_index_source(layer)) {
       const std::string ip = p + "indexer.";
       a.idx_wq_b = load_fp8(ip + "wq_b");
@@ -561,23 +577,27 @@ struct Dsv41LoaderFamily::Builder : WeightBuilder<Dsv41ExpectedTensor> {
 
   void build_moe(const std::string& p, bool draft, int layer) {
     Dsv41MoeResident& m = out.moe;
-    // gate.bias_vl (image tokens) is present and never loaded (plan D9).
+    // Image routing biases live with the replicated tower in globals.
     const int64_t I = geo.local_inter, S = geo.local_shared_inter;
     const int64_t I0 = geo.inter_begin, S0 = geo.shared_inter_begin;
     m.local_inter = I;
     m.local_shared_inter = S;
     const int E = draft ? cfg.dspark_n_routed_experts : cfg.n_routed_experts;
     m.n_experts = E;
+    if (cfg.full_exl3()) {
+      m.router = load_f16_as_bf16_checked(p + "gate.weight");
+      m.router_bias = load_f16_as_f32(p + "gate.bias");
+    } else {
+      m.router = load_bf16(p + "gate.weight");
+      m.router_bias = load_f32(p + "gate.bias");
+    }
     if (cfg.weights_exl3) {
-      // The pack's F16 router (bf16-exact, checked) and F16 bias (widened);
-      // every expert's gate / up rows and down columns of this rank's
+      // Every expert's gate / up rows and down columns of this rank's
       // 128-block slice of that expert (exl3_expert_block_split: the
       // remainder blocks alternate between the halves of the world by the
       // expert's parity), the shared expert's by the layer's parity. The
       // resident widths (local_inter) are the widest slice; a matrix's
       // own rows / cols carry its slice.
-      m.router = load_f16_as_bf16_checked(p + "gate.weight");
-      m.router_bias = load_f16_as_f32(p + "gate.bias");
       m.experts_x.resize(static_cast<size_t>(E) * 3);
       for (int e = 0; e < E; ++e) {
         const std::string ep = p + "experts." + std::to_string(e) + ".";
@@ -598,8 +618,6 @@ struct Dsv41LoaderFamily::Builder : WeightBuilder<Dsv41ExpectedTensor> {
       (void)S0;
       return;
     }
-    m.router = load_bf16(p + "gate.weight");
-    m.router_bias = load_f32(p + "gate.bias");
     m.experts.resize(static_cast<size_t>(E) * 3);
     for (int e = 0; e < E; ++e) {
       const std::string ep = p + "experts." + std::to_string(e) + ".";
@@ -635,7 +653,7 @@ struct Dsv41LoaderFamily::Builder : WeightBuilder<Dsv41ExpectedTensor> {
     for (int n = 0; n < cfg.engram_max_ngram_size - 1; ++n)
       ranges.emplace_back((static_cast<int64_t>(n) * cfg.engram_n_heads + geo.engram_head_begin) * hd,
                           static_cast<int64_t>(geo.engram_heads_local) * hd);
-    if (cfg.weights_exl3) {
+    if (cfg.full_exl3()) {
       g.wkv_x = load_exl3_col_ranges(p + "wkv", ranges);
       g.q_weight = load_f32_as_bf16_checked(p + "q_weight");
       g.k_weight = load_f32_as_bf16_checked(p + "k_weight");
@@ -661,7 +679,7 @@ struct Dsv41LoaderFamily::Builder : WeightBuilder<Dsv41ExpectedTensor> {
     if (stage == cfg.num_nextn_predict_layers - 1) {
       d.norm = load_bf16(p + "norm.weight");
       d.markov_embed = load_bf16(p + "markov_head.embed.weight");
-      if (cfg.weights_exl3) {
+      if (cfg.full_exl3()) {
         d.markov_head = load_f16_as_bf16_checked(p + "markov_head.head.weight");
         d.confidence = load_f16_as_f32(p + "confidence_head.proj.weight");
       } else {
@@ -778,9 +796,24 @@ void Dsv41LoaderFamily::validate_binding(const Dsv41TextConfig& cfg, const Prese
   throw std::runtime_error(msg);
 }
 
-// The digest covers what a rank actually reads verbatim: the replicated
-// set minus the Engram tables (mapped, never read whole) and the vision
-// tensors (never read).
+// Load the tower and its backbone routing biases together, outside the
+// language layer images. DSpark only consumes text and target states.
+static std::vector<Dsv41ExpectedTensor> vision_globals(const Dsv41TextConfig& cfg) {
+  if (!cfg.vision.enabled) return {};
+  auto weights = dsv41_expected_vision_tensors(cfg);
+  for (int i = 0; i < cfg.num_hidden_layers; ++i)
+    weights.push_back({dsv41_layer_prefix(cfg, i) + "ffn.gate.bias_vl", DType::F32,
+                       {cfg.n_routed_experts}, Dsv41WeightClass::Router, i});
+  return weights;
+}
+
+std::vector<Dsv41ExpectedTensor> Dsv41LoaderFamily::global_table(const Config& cfg) {
+  auto globals = dsv41_expected_global_tensors(cfg);
+  for (auto& t : vision_globals(cfg)) globals.push_back(std::move(t));
+  return globals;
+}
+
+// Biases are covered by the global digest when used.
 bool Dsv41LoaderFamily::digest_included(const Dsv41ExpectedTensor& e) {
   if (e.cls == Dsv41WeightClass::EngramTable || e.cls == Dsv41WeightClass::Vision) return false;
   if (contains(e.name, "gate.bias_vl")) return false;
@@ -794,6 +827,7 @@ size_t Dsv41LoaderFamily::globals_bytes(const Dsv41TextConfig& cfg, int rank, in
   size_t b = 0;
   b += align_up_256(static_cast<size_t>(geo.embed_vocab_count) * H * 2);
   b += align_up_256(H * 2);
+  for (const auto& t : vision_globals(cfg)) b += align_up_256(t.nbytes());
   if (cfg.weights_exl3) {
     Exl3Matrix m;
     m.rows = geo.lm_vocab_count;
@@ -807,10 +841,6 @@ size_t Dsv41LoaderFamily::globals_bytes(const Dsv41TextConfig& cfg, int rank, in
 }
 
 std::string Dsv41LoaderFamily::extra_shard_dir() { return engram_source_dir_storage(); }
-bool Dsv41LoaderFamily::admit_extra_tensor(const std::string& name) {
-  // The Engram tables alone (layers.L.engram.embed.weight / .scale).
-  return name.rfind("layers.", 0) == 0 && name.find(".engram.embed.") != std::string::npos;
-}
 
 void Dsv41LoaderFamily::build_globals(const Dsv41TextConfig& cfg, const Dsv41LocalGeometry& geo,
                                       const LoaderTensorMap& tensors, LayerBump& bump,
@@ -844,6 +874,17 @@ void Dsv41LoaderFamily::build_globals(const Dsv41TextConfig& cfg, const Dsv41Loc
     source_bytes += t.nbytes();
     verbatim_bytes += t.nbytes();
     out.final_norm = dst;
+  }
+  for (const auto& e : vision_globals(cfg)) {
+    const auto& t = lookup(e.name);
+    auto* dst = bump.alloc(t.nbytes());
+    std::memcpy(bump.host(dst), t.data, t.nbytes());
+    if (e.cls == Dsv41WeightClass::Router)
+      out.vision.router_bias.push_back(static_cast<const float*>(dst));
+    else
+      out.vision.tower.emplace(e.name, static_cast<const uint16_t*>(dst));
+    source_bytes += t.nbytes();
+    verbatim_bytes += t.nbytes();
   }
   const int begin = geo.lm_vocab_begin, count = geo.lm_vocab_count;
   if (cfg.weights_exl3) {
@@ -896,10 +937,20 @@ template class ResidentLayerStream<Dsv41LoaderFamily>;
 // ---- the Engram table mapping --------------------------------------------------
 
 Dsv41EngramTableMmap::Dsv41EngramTableMmap(const std::string& path, uint64_t payload_begin,
-                                           uint64_t scale_begin, int64_t rows, int head_dim)
-    : payload_begin_(payload_begin), scale_begin_(scale_begin), rows_(rows), head_dim_(head_dim) {
+                                           uint64_t scale_begin, int64_t rows, int head_dim,
+                                           std::vector<Interval> intervals, bool direct_prefill)
+    : intervals_(std::move(intervals)), payload_begin_(payload_begin), scale_begin_(scale_begin),
+      rows_(rows), head_dim_(head_dim) {
   if (rows <= 0 || head_dim <= 0 || head_dim % 32 != 0)
     throw std::invalid_argument("Dsv41EngramTableMmap: bad geometry");
+  uint64_t mapped_rows = intervals_.empty() ? rows : 0;
+  int64_t previous = 0;
+  for (auto [begin, end] : intervals_) {
+    if (begin < previous || end <= begin || end > rows)
+      throw std::invalid_argument("Dsv41EngramTableMmap: invalid cached row range");
+    mapped_rows += end - begin;
+    previous = end;
+  }
   fd_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
   if (fd_ < 0) throw std::runtime_error("Dsv41EngramTableMmap: cannot open " + path);
   struct stat st {};
@@ -908,8 +959,8 @@ Dsv41EngramTableMmap::Dsv41EngramTableMmap(const std::string& path, uint64_t pay
     throw std::runtime_error("Dsv41EngramTableMmap: fstat " + path);
   }
   len_ = static_cast<size_t>(st.st_size);
-  const uint64_t pend = payload_begin + static_cast<uint64_t>(rows) * head_dim;
-  const uint64_t send = scale_begin + static_cast<uint64_t>(rows) * (head_dim / 32);
+  const uint64_t pend = payload_begin + mapped_rows * head_dim;
+  const uint64_t send = scale_begin + mapped_rows * (head_dim / 32);
   if (pend > len_ || send > len_) {
     ::close(fd_);
     throw std::runtime_error("Dsv41EngramTableMmap: the table runs past the end of " + path);
@@ -922,6 +973,9 @@ Dsv41EngramTableMmap::Dsv41EngramTableMmap(const std::string& path, uint64_t pay
   base_ = static_cast<uint8_t*>(map);
   // Rows are read one at a time from anywhere in ~95 GB: no readahead.
   madvise(base_, len_, MADV_RANDOM);
+  if (direct_prefill && !intervals_.empty() && head_dim_ == 256 && payload_begin_ == 0 &&
+      scale_begin_ == mapped_rows * 256)
+    reader_ = EngramPageReader::open(path, st);
 }
 
 Dsv41EngramTableMmap::~Dsv41EngramTableMmap() {
@@ -929,22 +983,48 @@ Dsv41EngramTableMmap::~Dsv41EngramTableMmap() {
   if (fd_ >= 0) ::close(fd_);
 }
 
+size_t Dsv41EngramTableMmap::local_row(int64_t row) const {
+  if (intervals_.empty() && row >= 0 && row < rows_) return static_cast<size_t>(row);
+  size_t offset = 0;
+  for (auto [begin, end] : intervals_) {
+    if (row < begin) break;
+    if (row < end) return offset + static_cast<size_t>(row - begin);
+    offset += end - begin;
+  }
+  throw std::out_of_range("Dsv41EngramTableMmap: row " + std::to_string(row) + " outside the mapped rows");
+}
+
 const uint8_t* Dsv41EngramTableMmap::payload_row(int64_t row) const {
-  if (row < 0 || row >= rows_)
-    throw std::out_of_range("Dsv41EngramTableMmap: row " + std::to_string(row) + " outside the table");
-  return base_ + payload_begin_ + static_cast<size_t>(row) * head_dim_;
+  return base_ + payload_begin_ + local_row(row) * head_dim_;
 }
 
 const uint8_t* Dsv41EngramTableMmap::scale_row(int64_t row) const {
-  if (row < 0 || row >= rows_)
-    throw std::out_of_range("Dsv41EngramTableMmap: row " + std::to_string(row) + " outside the table");
-  return base_ + scale_begin_ + static_cast<size_t>(row) * (head_dim_ / 32);
+  return base_ + scale_begin_ + local_row(row) * (head_dim_ / 32);
+}
+
+void Dsv41EngramTableMmap::prefetch(const int32_t* ids, int64_t ids_stride, const int32_t* sel,
+                                    int rows_local, int n) const {
+  ngram::prefetch(static_cast<int64_t>(n) * rows_local, false, [&](auto add) {
+    for (int t = 0; t < n; ++t) {
+      for (int j = 0; j < rows_local; ++j) {
+        const size_t row = local_row(ids[t * ids_stride + sel[j]]);
+        add(base_ + payload_begin_ + row * head_dim_, head_dim_);
+        add(base_ + scale_begin_ + row * (head_dim_ / 32), head_dim_ / 32);
+      }
+    }
+  });
 }
 
 void Dsv41EngramTableMmap::gather(const int32_t* ids, int64_t ids_stride, const int32_t* sel,
                                   int rows_local, int n, uint8_t* dst) const {
   if (n <= 0 || rows_local <= 0) return;
   const int64_t total = static_cast<int64_t>(n) * rows_local;
+  if (reader_ && n >= 512) {
+    const auto row_at = [&](int64_t pair) {
+      return local_row(ids[(pair / rows_local) * ids_stride + sel[pair % rows_local]]);
+    };
+    if (reader_->gather(base_, scale_begin_, total, row_at, dst)) return;
+  }
   const size_t rb = static_cast<size_t>(row_bytes());
   const size_t sb = static_cast<size_t>(head_dim_ / 32);
   auto copy_range = [&](int64_t lo, int64_t hi) {
@@ -959,27 +1039,8 @@ void Dsv41EngramTableMmap::gather(const int32_t* ids, int64_t ids_stride, const 
   // Every row's pages asked for up front (the faults in flight together),
   // then the copies: a decode step's few dozen rows in one thread, a
   // prefill chunk's thousands across a few.
-  for (int64_t pair = 0; pair < total; ++pair) {
-    const int64_t t = pair / rows_local, j = pair - t * rows_local;
-    const int32_t id = ids[t * ids_stride + sel[j]];
-    for (const uint8_t* p : {payload_row(id), scale_row(id)}) {
-      const uintptr_t page = reinterpret_cast<uintptr_t>(p) & ~uintptr_t{4095};
-      madvise(reinterpret_cast<void*>(page), 4096 + static_cast<size_t>(head_dim_), MADV_WILLNEED);
-    }
-  }
-  constexpr int64_t kPerThread = 256;
-  if (total <= kPerThread) {
-    copy_range(0, total);
-    return;
-  }
-  const int threads = static_cast<int>(std::min<int64_t>(16, (total + kPerThread - 1) / kPerThread));
-  const int64_t span = (total + threads - 1) / threads;
-  std::vector<std::thread> pool;
-  for (int w = 0; w < threads; ++w) {
-    const int64_t lo = w * span, hi = std::min(total, lo + span);
-    if (lo < hi) pool.emplace_back(copy_range, lo, hi);
-  }
-  for (auto& th : pool) th.join();
+  prefetch(ids, ids_stride, sel, rows_local, n);
+  ngram::copy_rows(total, copy_range);
 }
 
 // ---------------------------------------------------------------------------
@@ -1000,10 +1061,16 @@ const std::string& Dsv41LayerStream::resident_image_dir() { return resident_imag
 void Dsv41LayerStream::set_engram_source_dir(const std::string& dir) { engram_source_dir_storage() = dir; }
 const std::string& Dsv41LayerStream::engram_source_dir() { return engram_source_dir_storage(); }
 
-const Dsv41EngramTables& Dsv41LayerStream::load_engram_tables() {
+const Dsv41EngramTables& Dsv41LayerStream::load_engram_tables(const Dsv41EngramSidecar* sidecar) {
   if (engram_loaded_ || cfg_.engram_layer_ids.empty()) return engram_;
   if (sources_released_)
     throw std::runtime_error("dsv41 loader: load_engram_tables after the checkpoint sources were released");
+  const auto dir = ngram_cache_dir();
+  Dsv41EngramSidecar loaded;
+  if (!dir.empty() && !sidecar) {
+    loaded = dsv41_load_engram_sidecar_for(checkpoint_dir_, cfg_, engram_source_dir());
+    sidecar = &loaded;
+  }
   engram_.head_dim = cfg_.engram_head_dim;
   engram_.heads = cfg_.engram_n_heads;
   engram_.heads_local = geo_.engram_heads_local;
@@ -1027,13 +1094,40 @@ const Dsv41EngramTables& Dsv41LayerStream::load_engram_tables() {
       throw std::runtime_error("dsv41 loader: an Engram table's payload and scales must share a shard");
     if (tw.shape.size() != 2 || tw.shape[1] != cfg_.engram_head_dim || tw.shape[0] != cfg_.engram_num_embeddings[i])
       throw std::runtime_error("dsv41 loader: Engram table geometry mismatch on " + tw.name);
-    engram_.tables.push_back(std::make_unique<Dsv41EngramTableMmap>(tw.owner->path(), tw.data_begin, ts.data_begin,
-                                                                    tw.shape[0], cfg_.engram_head_dim));
+    auto path = tw.owner->path();
+    uint64_t codes = tw.data_begin, scales = ts.data_begin;
+    std::vector<Dsv41EngramTableMmap::Interval> intervals;
+    if (!dir.empty()) {
+      // Hash IDs stay global. Within an n-gram size the rank's heads
+      // occupy consecutive buckets, whose widths are the sidecar primes.
+      const int first = engram_.head_begin, last = first + engram_.heads_local - 1;
+      const int layer = static_cast<int>(i);
+      uint64_t local_rows = 0;
+      for (int g = 0; g < engram_.ngrams; ++g) {
+        const auto begin = sidecar->offset(layer, g, first);
+        const auto end = sidecar->offset(layer, g, last) + sidecar->prime(layer, g, last);
+        intervals.emplace_back(begin, end);
+        local_rows += end - begin;
+      }
+      std::vector<NgramExtent> extents;
+      for (const auto* tensor : {&tw, &ts}) {
+        const uint64_t width = tensor == &tw ? engram_.head_dim : engram_.head_dim / 32;
+        for (auto [begin, end] : intervals)
+          extents.push_back({path, tensor->data_begin + begin * width, (end - begin) * width});
+      }
+      path = cache_ngram_table(dir, extents, i == 0 ? ngram_cache_keep_bytes() : 0);
+      codes = 0;
+      scales = local_rows * engram_.head_dim;
+    }
+    engram_.tables.push_back(std::make_unique<Dsv41EngramTableMmap>(
+        path, codes, scales, tw.shape[0], cfg_.engram_head_dim, std::move(intervals),
+        cfg_.rank_blocked_exl3() && geo_.world == 2));
   }
   engram_loaded_ = true;
-  DGPP_LOG_INFO("dsv41 loader: rank {} Engram tables mmap'ed from the checkpoint ({} tables, {:.2f} GiB mapped, "
+  DGPP_LOG_INFO("dsv41 loader: rank {} Engram tables mmap'ed from {} ({} tables, {:.2f} GiB mapped, "
                 "{} rows per token: {} heads x {} n-gram sizes)",
-                rank_, engram_.tables.size(), engram_.mapped_bytes() / (1024.0 * 1024.0 * 1024.0),
+                rank_, dir.empty() ? "the checkpoint" : dir, engram_.tables.size(),
+                engram_.mapped_bytes() / (1024.0 * 1024.0 * 1024.0),
                 engram_.rows_local(), engram_.heads_local, engram_.ngrams);
   return engram_;
 }

@@ -165,6 +165,12 @@ def _tile_positions():
 
 def exl3_inner(trellis):
     """The trellis [K/16, N/16, 16 * bits] int16 -> w_inner [K, N] (the codebook values)."""
+    if trellis.ndim == 4:
+        # The 1214 routed gate and up matrices store two independent
+        # trellises, each spanning half the output channels.
+        if trellis.shape[0] != 2:
+            raise ValueError(f"unsupported EXL3 rank block count {trellis.shape[0]}")
+        return np.concatenate([exl3_inner(block) for block in trellis], axis=1)
     kt, nt, words16 = trellis.shape
     bits = words16 // 16
     length = 256 * bits

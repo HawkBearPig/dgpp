@@ -134,6 +134,14 @@ class LookupHistory {
     return lookup_propose(tokens_.data(), size(), depth, nmin, cap, nstrong, last_end, links);
   }
 
+  // Selection uses committed history alone. A partial replacement would
+  // leave later draws conditioned on the wrong proposal prefix.
+  LookupDraft sampled_block(int depth, int nstrong) const {
+    auto match = propose(depth, nstrong, nstrong);
+    if (!match.covers(depth)) return {};
+    return match;
+  }
+
  private:
   static constexpr size_t kShort = 256;
   static constexpr size_t kBuckets = 16384;

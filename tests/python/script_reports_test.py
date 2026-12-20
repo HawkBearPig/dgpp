@@ -132,6 +132,41 @@ class ScriptReportsTest(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     fabric_logprob.load_run(directory, prefill=True)
 
+    def test_glimmer_cold_reference_precedes_the_system_boundary(self):
+        for model in serve_prefill_probe.GLIMMER_MODELS:
+            system = []
+            for tag in ("n2048-r0", "n2048-r1"):
+                prompt = serve_prefill_probe.prompt_prefix(tag) + "Sample."
+                messages = serve_prefill_probe.probe_messages(model, prompt)
+                self.assertEqual([m["role"] for m in messages], ["system", "user"])
+                self.assertEqual(" ".join(m["content"] for m in messages), prompt)
+                system.append(messages[0]["content"])
+                self.assertEqual(serve_prefill_probe.probe_messages("other", prompt),
+                                 [{"role": "user", "content": prompt}])
+            self.assertNotEqual(*system)
+            for prompt in (serve_context_matrix.make_prompt(None, 0, "tag", 17),
+                           "Context measurement Muse-1.5, bucket 32768.\nParcel 1"):
+                messages = serve_context_matrix.probe_messages(model, prompt)
+                self.assertEqual(messages[0]["role"], "system")
+                self.assertEqual(messages[1]["role"], "user")
+                self.assertEqual(" ".join(m["content"] for m in messages), prompt.replace("\n", " "))
+
+    def test_glimmer_long_tags_follow_the_changing_part_of_cold_prompts(self):
+        for model in serve_prefill_probe.GLIMMER_MODELS:
+            tag = "long-deployment-name-" * 20
+            client = serve_prefill_probe
+            for value in ("n2048-r0-1", "n2048-r1-2"):
+                prompt = client.prompt_prefix(client.probe_nonce(model, tag, value))
+                first = client.probe_messages(model, prompt)[0]
+                self.assertTrue(first["content"].startswith(f"Reference {value}-"))
+                self.assertEqual(client.probe_nonce("other", tag, value), f"{tag}-{value}")
+            tokenizer = Mock(spec=["encode"])
+            tokenizer.encode.return_value.ids = [1]
+            for target in (32768, 65536):
+                prompt = serve_context_matrix.make_prompt(tokenizer, target, tag, 17, model)
+                first = client.probe_messages(model, prompt)[0]
+                self.assertTrue(first["content"].startswith(f"Context measurement bucket {target},"))
+
     def test_prefill_probe_requires_cold_isolated_metric_deltas(self):
         before = {"prompts_prefilled": 2, "prompt_tokens_computed": 100, "prefill_ms": 80.0}
         after = {"prompts_prefilled": 3, "prompt_tokens_computed": 120, "prefill_ms": 90.0}
@@ -211,7 +246,42 @@ class ScriptReportsTest(unittest.TestCase):
         result = bench_stream.read_completion(Response(), lambda: next(ticks))
         self.assertEqual((result['first'], result['last'], result['tokens'], result['chunks']), (2, 4, 7, 2))
         self.assertEqual(result['text'], 'two tokensthinkanswer')
+        self.assertEqual(result['content'], 'two tokensanswer')
         self.assertEqual(result['update_gaps_ms'], [2000])
+
+    def test_code_requires_a_visible_definition_and_no_hidden_work(self):
+        source = "import time\n\nclass Clock:\n    def now(self):\n        return time."
+        bench_stream.check_class_output("code", {"text": source, "content": source})
+        bench_stream.check_class_output("code", {"text": "Here is the module.\n```python\nasync def run("})
+        for bad in ({"text": source, "content": ""},
+                    {"text": "I would use def parse() to start."},
+                    {"text": source, "usage": {"completion_tokens_details": {"reasoning_tokens": 20}}}):
+            with self.subTest(bad=bad), self.assertRaises(RuntimeError):
+                bench_stream.check_class_output("code", bad)
+
+    def test_all_classes_require_an_answer_without_reasoning(self):
+        for label in serve_load.CLASSES:
+            for response in ({"text": " "}, {"text": "hidden", "content": ""},
+                             {"text": "hiddenanswer", "content": "answer"},
+                             {"text": "output", "usage": {"completion_tokens_details": {"reasoning_tokens": 1}}},
+                             {"text": "[THINK]plan[/THINK] answer"},
+                             {"text": "answer\n### Instruction\nnext", "endpoint": "/v1/completions"}):
+                with self.subTest(label=label, response=response), self.assertRaises(RuntimeError):
+                    bench_stream.check_class_output(label, response)
+
+    def test_json_requires_complete_objects_even_at_the_token_cap(self):
+        objects = '[{"x":[1,2]}, {"y":"} in a string"}'
+        self.assertEqual(bench_stream.json_object_count(objects + ']', False), 2)
+        self.assertEqual(bench_stream.json_object_count('```json\n' + objects + ']\n```', False), 2)
+        for ending in ('', ',', ', {', ', {"key":', ', {"key":"unfinished', ', {"x":tr', ', {"x":9.'):
+            with self.subTest(ending=ending):
+                self.assertEqual(bench_stream.json_object_count(objects + ending, True), 2)
+                with self.assertRaises(RuntimeError):
+                    bench_stream.json_object_count(objects + ending, False)
+        for bad in ('no JSON', '{}', '[]', '[{}]', '[{"first":', '[1,2]', '[{"a":1}] then prose',
+                    '[{"a":1}, invalid', '[{"a":1}, {broken', '[{"a":1},]'):
+            with self.subTest(bad=bad), self.assertRaises(RuntimeError):
+                bench_stream.check_class_output("json", {"text": bad, "finish": "length"})
 
     def test_live_stream_rejects_missing_usage_and_truncation(self):
         class Response:

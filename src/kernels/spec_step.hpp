@@ -55,11 +55,13 @@ struct SpecSegments {
 // The step's commit, behind the verdict: when verdict->accepted < rows,
 // copies every segment's snapshot row (accepted - 1) over its live state;
 // always advances *session_pos by verdict->accepted. `rows` is the
-// verify's row count (the graph's T); the kernel never trusts
-// verdict->rows for the copy bound.
+// verify's row count (the graph's T). With spans, use the request's
+// [first row, count] from spans[2 * batch_index] and the snapshot base
+// for the whole batch. The verdict never supplies the copy bound.
 void spec_commit(const PickVerdict* verdict, int rows, const SpecSegments& segments,
                      int64_t* session_pos, cudaStream_t stream,
-                     const int32_t* request_map = nullptr, int batch_index = 0);
+                     const int32_t* request_map = nullptr, int batch_index = 0,
+                     const int32_t* spans = nullptr);
 
 // The pipelined replay's stage handshake: the graph of a
 // slot is launched BEFORE the host has decided what its pick needs (the
@@ -88,10 +90,22 @@ void spec_publish_seq(uint64_t* device_seq, uint64_t* pinned_out,
 // to PINNED memory with system-scope stores, fences, then bumps the
 // slot's device counter and stores it to `pinned_seq` with a system-scope
 // release — the host, polling the counter with an acquire load, reads the
-// logits that describe the drafts its next replay will verify.
+// logits that describe the drafts its next replay will verify. If given,
+// pinned_margins receives the same step's greedy margins, or -1 for a
+// replay without them. Drafts start at picker slot 1 for this request.
+// With a mapped slot, destinations are the bases of the slot tables.
+// The source remains in graph order. A negative slot publishes nothing.
 void spec_publish_f32(const float* src, float* pinned_dst, int count,
                      uint64_t* device_seq, uint64_t* pinned_seq,
-                     cudaStream_t stream);
+                     cudaStream_t stream, float* pinned_margins = nullptr,
+                     const PickVerdict* drafts = nullptr, const int32_t* mapped_slot = nullptr,
+                     int slot_stride = 0);
+
+// Gather a packed verify directly from the mapped physical slots. Each
+// span owns up to feed_rows rows, including one for a padding group.
+void spec_packed_inputs(const int64_t* feeds, int feed_rows, const int64_t* session_pos, int64_t max_context,
+                        const int32_t* map, const int32_t* spans, int requests, int32_t* ids, int64_t* tokens,
+                        int64_t* pos, cudaStream_t stream);
 
 // The reduced-depth fixed batch's token feed (2026-09-14, the scheduled
 // verify depth): every slot keeps its persistent feed at `feed_rows` rows
@@ -234,6 +248,7 @@ constexpr int kSpecMaxDrafts = 7;  // kSpecRows - 1 (engine/decode_outputs.hpp)
 struct SpecDrafts {
   const PickVerdict* v[kSpecMaxDrafts] = {};
   int count = 0;
+  int last_requests = 0;  // final pick covers this many leading requests (0 means all)
 };
 void spec_next_tokens(const int64_t* next, const SpecDrafts& drafts,
                           int64_t* tokens, cudaStream_t stream);
@@ -249,7 +264,7 @@ inline void spec_next_tokens(const int64_t* next,
 // End-of-replay token feeds for the fixed batch. The plain T=1 graph takes
 // each verify verdict's next token. The MTP graph takes the parked verify
 // next plus one draft verdict per request and draft position (drafts.v[c]
-// is a [requests] array; rows_per_request == 1 + drafts.count). Inactive
+// is a [requests] array, rows_per_request >= 1 + drafts.count). Inactive
 // groups are zeroed so a later padded replay always embeds a valid token
 // id.
 void spec_verify_next_tokens_batched(const PickVerdict* verify_verdicts, int requests,
@@ -273,7 +288,8 @@ inline void spec_next_tokens_batched(const int64_t* next,
 }  // namespace dgpp
 
 namespace dgpp {
-// Expand compact batch groups to physical request IDs; -1 is padding.
+// Expand batch groups to physical request IDs. A null map gives the
+// identity order, and a mapped ID of -1 is padding.
 void spec_batch_rows(const int32_t* map, int requests, int rows_per_request, int32_t* ids,
                     int32_t* spans, cudaStream_t stream);
 }  // namespace dgpp

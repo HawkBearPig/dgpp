@@ -15,6 +15,7 @@
 #   scripts/dgpp-cluster, scripts/site_env.py, scripts/serve_api_check.py
 #   .env.example                   shared site settings (never credentials)
 #   deploy/*.example.json          all model deployment templates
+#   deploy/*.example.conf          nginx and dedicated inference host examples
 #   README.md, docs/               packaged setup and network/dependency guides
 #   MANIFEST                       version, git sha, CUDA, host, date
 #   MANIFEST.sha256                sha256 of every other file (sha256sum -c)

@@ -14,7 +14,7 @@
 //     (with int lm_vocab_begin, lm_vocab_count);
 //   using PresentMap = std::unordered_map<std::string, <dtype, shape>>;
 //   static const char* who();                   // "qwen loader"
-//   static uint64_t loader_format();            // the resident layout's version
+//   static uint64_t loader_format();            // or loader_format(const Config&) for mode-dependent layouts
 //   static int max_layer(const Config&);        // main layers + the draft
 //   static int main_layers(const Config&);      // the draft layers follow
 //   static std::vector<Expected> layer_table(const Config&, int layer);
@@ -92,14 +92,15 @@ inline int preload_worker_count(int requested, int layers) {
 
 namespace detail {
 // A family may declare `static std::string extra_shard_dir()` and
-// `static bool admit_extra_tensor(const std::string&)` (the Qwen n-gram
+// `static bool admit_extra_tensor(const Config&, const std::string&)` (the Qwen n-gram
 // table from another snapshot); the stream scans that directory only when
 // both exist.
 template <class F, class = void>
 struct has_extra_shard_dir : std::false_type {};
 template <class F>
 struct has_extra_shard_dir<F, std::void_t<decltype(F::extra_shard_dir()),
-                                          decltype(F::admit_extra_tensor(std::string{}))>>
+                                          decltype(F::admit_extra_tensor(std::declval<const typename F::Config&>(),
+                                                                          std::string{}))>>
     : std::true_type {};
 }  // namespace detail
 
@@ -316,6 +317,8 @@ ResidentLayerStream<F>::ResidentLayerStream(const Config& cfg, const std::string
       layer_bump_(std::make_unique<LayerBump>()),
       globals_bump_(std::make_unique<LayerBump>()) {
   namespace fs = std::filesystem;
+  std::string extra;
+  if constexpr (detail::has_extra_shard_dir<F>::value) extra = F::extra_shard_dir();
   std::vector<fs::path> shard_paths;
   const fs::path index_path = fs::path(checkpoint_dir) / "model.safetensors.index.json";
   if (fs::exists(index_path)) {
@@ -334,9 +337,19 @@ ResidentLayerStream<F>::ResidentLayerStream(const Config& cfg, const std::string
       named.emplace(m.value.as_string());
     for (const auto& name : named) {
       const fs::path p = fs::path(checkpoint_dir) / name;
-      if (!fs::exists(p))
+      if (!fs::exists(p)) {
+        // A repack may retain the original filenames for tensors supplied
+        // by a companion snapshot. Only defer a whole shard if every one
+        // of its entries is eligible. Binding still requires every tensor.
+        if constexpr (detail::has_extra_shard_dir<F>::value) {
+          const auto& entries = index.root.at("weight_map").members();
+          if (!extra.empty() && std::all_of(entries.begin(), entries.end(), [&](const auto& m) {
+                return m.value.as_string() != name || F::admit_extra_tensor(cfg_, m.key);
+              })) continue;
+        }
         throw std::runtime_error(std::string(F::who()) + ": shard '" + name +
                                  "' named by the index is missing from " + checkpoint_dir);
+      }
       shard_paths.push_back(p);
     }
   } else {
@@ -363,7 +376,6 @@ ResidentLayerStream<F>::ResidentLayerStream(const Config& cfg, const std::string
   // checkpoint's own shards did not carry them. Everything else in those
   // shards is ignored — never a duplicate, never unexpected.
   if constexpr (detail::has_extra_shard_dir<F>::value) {
-    const std::string extra = F::extra_shard_dir();
     if (!extra.empty()) {
       if (!fs::is_directory(extra))
         throw std::runtime_error(std::string(F::who()) + ": the extra shard directory is not a directory: " + extra);
@@ -376,7 +388,7 @@ ResidentLayerStream<F>::ResidentLayerStream(const Config& cfg, const std::string
         auto f = SafetensorsFile::open(path.string());
         bool used = false;
         f->for_each([&](const TensorInfo& t) {
-          if (!F::admit_extra_tensor(t.name) || tensors_.count(t.name)) return;
+          if (!F::admit_extra_tensor(cfg_, t.name) || tensors_.count(t.name)) return;
           tensors_.emplace(t.name, &t);
           present.emplace(t.name, typename F::PresentMap::mapped_type{t.dtype, t.shape});
           used = true;
@@ -547,7 +559,10 @@ template <class F>
 uint64_t ResidentLayerStream<F>::resident_image_key() const {
   uint64_t h = 1469598103934665603ull;
   h = fnv_mix(h, ResidentImage::kFormatVersion);
-  h = fnv_mix(h, F::loader_format());
+  if constexpr (requires { F::loader_format(cfg_); })
+    h = fnv_mix(h, F::loader_format(cfg_));
+  else
+    h = fnv_mix(h, F::loader_format());
   h = fnv_mix(h, static_cast<uint64_t>(world_));
   h = fnv_mix(h, static_cast<uint64_t>(rank_));
   h = fnv_mix(h, static_cast<uint64_t>(head_));
@@ -916,10 +931,14 @@ ReplicatedDigest ResidentLayerStream<F>::hash_replicated() const {
   if (sources_released_)
     throw std::runtime_error(std::string(F::who()) + ": hash_replicated after the checkpoint sources were released");
   const size_t layers = static_cast<size_t>(max_layer());
+  // A family may change the replicated globals without changing the
+  // cached language layers. Keep those digests distinct on the same image.
+  const char* name = kDigestNoteName;
+  if constexpr (requires { F::digest_note_name(cfg_); }) name = F::digest_note_name(cfg_);
   if (image_) {
     std::vector<uint64_t> words(5 + layers);
     ReplicatedDigest d;
-    if (image_->read_note(kDigestNoteName, words.data(), words.size() * sizeof(uint64_t)) &&
+    if (image_->read_note(name, words.data(), words.size() * sizeof(uint64_t)) &&
         deserialize_digest(words, layers, d))
       return d;
   }
@@ -927,7 +946,7 @@ ReplicatedDigest ResidentLayerStream<F>::hash_replicated() const {
   if (image_) {
     try {
       const std::vector<uint64_t> words = serialize_digest(d);
-      image_->write_note(kDigestNoteName, words.data(), words.size() * sizeof(uint64_t));
+      image_->write_note(name, words.data(), words.size() * sizeof(uint64_t));
     } catch (const std::exception& e) {
       DGPP_LOG_WARN("{}: rank {} could not publish the digest note ({})", F::who(), rank_, e.what());
     }

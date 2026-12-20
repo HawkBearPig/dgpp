@@ -49,6 +49,7 @@
 #include "engine/decode_outputs.hpp"
 #include "engine/memory_plan.hpp"
 #include "engine/session_model.hpp"
+#include "kernels/bf12_companions.hpp"
 #include "kernels/spec_step.hpp"
 #include "kernels/l2_prefetch.hpp"
 #include "kernels/latent_format.hpp"
@@ -137,6 +138,7 @@ class ErgoModel : public SessionModel<ErgoModel> {
   using Base::session_snapshot_bytes;
 
   const ErgoConfig& config() const { return cfg_; }
+  bool has_packed_head() const { return packed_head_.packed != nullptr; }
   const KvPool& kv_pool() const { return pool_; }
   LatentFormat kv_format() const { return pool_.shape().format; }
   int64_t kv_blocks_in_use() const { return pool_.blocks_in_use(); }
@@ -181,6 +183,10 @@ class ErgoModel : public SessionModel<ErgoModel> {
   // Every row's request and position come from the device tables, and a
   // commit only advances the request's position (no rollback segment).
   static constexpr bool kRaggedVerify = true;
+  // Spend optional verification rows on the slower requests of a burst.
+  static constexpr bool balance_verify(int depth) { return depth > 1; }
+  // Four-rank DSpark uses a single-request cost curve across batch sizes.
+  static constexpr bool guard_verify_bursts(int world, int depth) { return world == 4 && depth == 7; }
   // A snapshot may stand behind the live position: the state at a
   // position is the pool's rows before it (the full layers' and the draft
   // planes') and the window - 1 ring positions before it, none of which a
@@ -309,6 +315,8 @@ class ErgoModel : public SessionModel<ErgoModel> {
   ErgoConfig cfg_;
   ErgoLayerStream loader_;
   ErgoGlobalsResident globals_;
+  Bf12Companions head_storage_;
+  Bf12Matrix packed_head_;
   ErgoGemmWorkspace gw_;
   int tp_world_ = 1;
   bool ep_only_ = false;

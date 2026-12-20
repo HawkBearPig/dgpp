@@ -18,10 +18,12 @@
 // Read them after the model stream completes; see MoeTraceStaging and
 // models/glm/trace.hpp.
 #include <cstdint>
+#include <span>
 #include <vector>
 
 #include <cuda_runtime.h>
 
+#include "kernels/act_quant.hpp"
 #include "kernels/moe_launch.hpp"
 #include "models/moe.hpp"
 
@@ -67,9 +69,11 @@ class MoeLayer {
   // stale); the shared DEVICE destination stays safe because the
   // replay's memcpy nodes and kernels serialize on the stream. 0 keeps
   // the single shared pinned buffer (the eager path).
+  // Optional device storage for grouped down projections and their gather
+  // workspace. It must remain available through the last accumulation.
   MoeLayer(const MoeWeights& weights, const MoeConfig& cfg,
-              int max_tokens, int decode_slots = 0,
-              int graph_table_slots = 0);
+           int max_tokens, int decode_slots = 0, int graph_table_slots = 0,
+           std::span<float> down_storage = {});
   ~MoeLayer();
   MoeLayer(const MoeLayer&) = delete;
   MoeLayer& operator=(const MoeLayer&) = delete;
@@ -103,6 +107,12 @@ class MoeLayer {
   void route_prefill_rows(const uint16_t* hidden, int r0, int rows, cudaStream_t stream);
   void enqueue_prefill_phased(const uint16_t* hidden, int tokens, cudaStream_t stream,
                              int decode_prefix = 0, uint16_t* out = nullptr, const int64_t* positions = nullptr);
+
+  // Owner-computed routes and FP8 inputs. The packed rows remain live
+  // until both the routed and shared expert projections have read them.
+  bool can_pack_prefill() const;
+  void pack_prefill_rows(const uint16_t* hidden, FlashMoeRow* packed, int first, int rows, cudaStream_t stream);
+  void enqueue_packed_prefill(const FlashMoeRow* packed, int tokens, cudaStream_t stream);
   void accumulate_prefill_rows(uint16_t* out, int tokens, int r0, int rows, cudaStream_t stream,
                                int decode_prefix = 0);
   void enqueue(const uint16_t* hidden, uint16_t* out, int tokens,
@@ -195,6 +205,13 @@ class MoeLayer {
   // refuses an unprepared slot.
   void prepare_graph_table(int table_slot, cudaStream_t stream);
 
+  // Only for a model owning its entire resident stack. Call after the
+  // last table upload and before graph capture. The model rebinds this
+  // layer only to tables from the same stack for its remaining lifetime.
+  // The caller owns the optional per-layer scale cache through the last
+  // graph replay. The eager table always reads the original scale bytes.
+  void set_tiled_mxfp4(bool enable, cudaStream_t stream, std::span<uint8_t> scale_cache = {});
+
   // Host copies of the most recent enqueue's routing decision. last_biased()
   // holds every expert's biased score for the same enqueue
   // ([tokens, n_experts], fp32) — the near-tie certification inputs.
@@ -225,6 +242,13 @@ class MoeLayer {
   // SwiGLU rows and its tile list. cfg.inter is the routed width on this
   // rank.
   static size_t act_recipe_bytes(const MoeConfig& cfg, int max_tokens);
+
+  // Set on each layer of a multimodal walk. The mask is indexed in
+  // original row order even when only the local stripe is packed.
+  void set_image_routing(const uint8_t* mask, const float* bias) {
+    image_mask_ = mask;
+    image_bias_ = bias;
+  }
 
   // Hash routing for the NEXT enqueues (DeepSeek-V4-Flash's first layers):
   // a token's experts come from `tid2eid` (int32 [vocab, top_k], rows
@@ -293,7 +317,7 @@ class MoeLayer {
                             size_t rows_total, cudaStream_t stream,
                             const MoeTile* tiles = nullptr,
                             const int32_t* tile_count = nullptr, int tile_cap = 0,
-                            bool device_routes = false);
+                            bool device_routes = false, const FlashMoeRow* packed = nullptr);
   // Whether the routed chain's tensor-core launches take the tile list: the
   // wide packed int4 kernel (engine.expert_tile_list = false keeps the max_rows grid).
   bool packq_tile_list() const;
@@ -308,9 +332,12 @@ class MoeLayer {
   // The router, then (hash routing) the routes replaced from the table.
   void route(const uint16_t* hidden, int tokens, cudaStream_t stream, int* counters = nullptr,
              int token_row = 0);
-  void prefill_chain(const uint16_t* hidden, int tokens, cudaStream_t stream, int route_row = 0);
+  void prefill_chain(const uint16_t* hidden, int tokens, cudaStream_t stream, int route_row = 0,
+                     const FlashMoeRow* packed = nullptr);
   bool shared_aside_takes(bool with_shared, int tokens) const;
   bool shared_lane_takes(bool with_shared, int tokens) const;
+  const uint8_t* image_mask_ = nullptr;
+  const float* image_bias_ = nullptr;
   const int32_t* hash_tid2eid_ = nullptr;
   const int64_t* hash_tokens_ = nullptr;
   int hash_vocab_ = 0;
@@ -327,11 +354,12 @@ class MoeLayer {
   float* d_scores_ = nullptr;  // [max_tokens, n_experts] sigmoid scores (router scratch)
   int32_t* d_rows_ = nullptr;
   float* d_row_w_ = nullptr;
-  uint16_t* d_gather_ = nullptr;
+  uint16_t* d_debug_gather_ = nullptr;  // preserves the input for chain checksums
   uint16_t* d_gate_ = nullptr;
   uint16_t* d_up_ = nullptr;
   uint16_t* d_act_ = nullptr;
-  float* d_down_ = nullptr;  // [max_tokens, hidden] fp32 segment output
+  float* d_down_ = nullptr;  // [max_tokens * (top_k + 1), hidden], also the BF16 gather workspace
+  bool owns_down_ = false;
   // W4A4 prefill (DGPP_MOE_W4A4=1, 2026-09-23): the NVFP4 activation
   // buffers, grown on first use (eager prefill only, never under capture).
   uint8_t* d_q_codes_ = nullptr;
@@ -358,6 +386,8 @@ class MoeLayer {
   // and the routed SwiGLU rows' E4M3 codes and scale bytes. Off: the
   // BF16-activation kernels on the dequantized rows (the tests' twin).
   bool act_native_mma_ = true;
+  bool tiled_mxfp4_ = false;
+  const uint8_t* tiled_scales_ = nullptr;
   uint8_t* d_a8_hidden_codes_ = nullptr;   // [max_tokens, hidden]
   uint8_t* d_a8_hidden_scales_ = nullptr;  // [max_tokens, hidden / 32, padded to four]
   uint8_t* d_a8_act_codes_ = nullptr;      // [max_tokens * (top_k + 1), a8_act_stride_]: routed rows, then shared
@@ -391,7 +421,6 @@ class MoeLayer {
   int a8_tiles_cap_ = 0;
   void ensure_a8w4(int routed_inter);
   const float* accum_weights() const { return act_qdq_ ? d_unit_w_ : d_weights_; }
-  float* d_acc_ = nullptr;   // [max_tokens, hidden] the fp32 chain
 
   // decode-slot scratch (cudaMalloc; sized to decode_slots*(top_k+1) rows —
   // the slot layout the kernels index: routed K + shared, per token)

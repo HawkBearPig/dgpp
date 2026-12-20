@@ -5,7 +5,8 @@ It includes the server and CUDA runtime libraries, but not model weights.
 Run the following commands from the extracted package root on rank 0.
 Use a head with working DNS and outbound access for package/Python/model
 downloads, or prepare them offline first. A reachable RoCE address does not
-imply internet access. Peers receive checkpoints from rank 0 over SSH.
+imply internet access. Peers can read a shared checkpoint or receive a copy
+from rank 0 over SSH.
 
 ## Getting started
 
@@ -45,6 +46,18 @@ is Ubuntu 24.04; older distributions may not provide compatible glibc/libstdc++.
    test -f "$CONFIG" || cp "${CONFIG%.json}.example.json" "$CONFIG"
    ```
 
+   For Muse Glimmer 1.5 NVFP4 on two Sparks, set
+   `CONFIG=deploy/cluster_muse-glimmer-1.5-30b_nvfp4_w2.json`
+   before copying. Use `w1` or `w4` for one or four Sparks.
+   The downloader prepares both the target and its assistant. See
+   `docs/model_cards/Muse-Glimmer-1.5-30B-NVFP4.md` in the package for
+   the chat, tool and media settings.
+
+   For NemoChonk Flash Preview on four Sparks, set
+   `CONFIG=deploy/cluster_nemochonk-flash-422b-a24b-preview_mxfp4-bf16_w4.json`
+   before copying. See `docs/model_cards/NemoChonk-Flash-422B-A24B-Preview.md`
+   in the extracted package for memory requirements and sampling defaults.
+
    For two Sparks, set `CONFIG=deploy/cluster_qwen-3.8-flash-next_fp8_w2.json`
    before copying; for one, use
    `CONFIG=deploy/cluster_qwen-3.8-flash-next_nvfp4_w1.json`.
@@ -81,27 +94,56 @@ is Ubuntu 24.04; older distributions may not provide compatible glibc/libstdc++.
 Do not source `.env`; scripts parse it as data. Leave cache paths unset
 to use the standard `~/.cache/huggingface/hub` on each node.
 
-### 4. Download once and sync
+**Dedicated inference hosts.** We recommend disabling proactive memory
+compaction to reduce decode stalls. Check `sysctl -n vm.compaction_proactiveness`
+on every host, including rank 0. The recommended value is `0`. The package
+includes `deploy/99-dgpp-inference.example.conf` and installation, verification
+and rollback steps under **Linux memory compaction** in `docs/configuration.md`.
+Installing a DGPP release leaves the host policy unchanged.
+
+### 4. Prepare the checkpoint
 
 Check free disk space on every node first (`df -h` on each cache filesystem).
-The default GLM-5.3-Flash weights occupy about 181.7 GiB; allow roughly 250 GiB
-per node for that checkpoint, one four-rank resident image and transfer headroom.
+The default GLM-5.3-Flash weights occupy about 181.7 GiB. With separate caches,
+allow roughly 250 GiB per node for the checkpoint, one four-rank resident image
+and transfer headroom.
 Other models and extra cache variants need their own budget. Doctor reports
 free space but does not predict the combined future disk footprint.
 
-On rank 0:
+Only rank 0 downloads from Hugging Face. By default, peers receive the selected
+snapshot and blobs using rsync/SSH and need room for the full checkpoint.
+To share weights over NFS, set `HF_HUB_CACHE` to the mounted Hub directory
+and `DGPP_HF_CACHE_MODE=shared` in `.env` before downloading. Shared mode
+verifies the snapshot on each peer over SSH without copying files. Keep
+`DGPP_RESIDENT_CACHE_DIR` and Hugging Face credentials local to each node.
+
+Existing installations with separate Hub caches need no configuration
+changes on upgrade. Even if every node uses the same path, the downloader
+continues to sync independent copies unless you select shared mode.
+Embedding storage is a separate choice. Leave `DGPP_NGRAM_CACHE_DIR` unset
+to keep using the checkpoint directly, or set it to a local NVMe directory
+to [stage DeepSeek Engram and Qwen n-gram rows](configuration.md#local-n-gram-tables).
+
+Prepare the downloader on rank 0 once.
 
 ```bash
 python3 -m venv .venv
-. .venv/bin/activate
-python -m pip install -r requirements-download.txt
-python scripts/download_model.py --config "$CONFIG"
+.venv/bin/python -m pip install -r requirements-download.txt
 ```
 
-Use `hf auth login` first if authentication is required. Only rank 0 downloads
-from Hugging Face; it syncs the selected snapshot and blobs to peers
-sequentially using rsync/SSH. Credentials and other cached revisions are not
-copied. Peers need space for the full checkpoint plus their resident cache.
+For a gated model, use an account with access. Append `--token-file FILE`
+to the download command to use a private file containing the token on
+rank 0. Otherwise the Hub client uses its usual authentication settings,
+including an exported `HF_TOKEN` or a saved `.venv/bin/hf auth login`.
+Run the downloader on rank 0.
+
+```bash
+.venv/bin/python scripts/download_model.py --config "$CONFIG"
+```
+
+When `engine.dflash_model` names a Hub repository, the command also
+prepares the draft checkpoint from its own main revision. A local
+draft directory must already be available on each node.
 
 If rank 0 already has the checkpoint, use `--sync-only` instead. Use
 `--verify-only` to check active snapshots on all nodes without downloads or
@@ -109,6 +151,25 @@ writes. Add `--local-only` to download or verify without contacting peers.
 Sync-only and verify-only do not require Hugging Face packages or internet
 access. For a disconnected head with an empty cache, see the source project's
 [offline preparation guide](https://github.com/HawkBearPig/dgpp/blob/master/docs/getting-started.md#offline-preparation).
+
+For **DeepSeek-V4.1-Flash-1214**, including the
+[Avifenesh EXL3 2.8 bpw](https://github.com/HawkBearPig/dgpp/blob/master/docs/model_cards/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw.md)
+deployment, prepare the Engram metadata once per base snapshot on rank 0.
+The tool writes `dgpp_engram_tables.json` beside the
+weights. If the file already exists, add `--check` to the tool command to
+verify it without writing. The last command distributes the file to
+separate caches or verifies the shared snapshot.
+
+```bash
+.venv/bin/python -m pip install 'tokenizers>=0.22,<0.24' numpy
+.venv/bin/python tools/dsv41_engram_tables.py --model deepseek-ai/DeepSeek-V4.1-Flash-1214
+python3 scripts/download_model.py --config "$CONFIG" --sync-only
+```
+
+All three Flash-1214 templates load the vision tower automatically.
+After the service is ready, run `python3 scripts/vision_api_check.py`
+on rank 0 to check image input. The package includes `docs/vision.md`
+with the [request format and multi-image validation results](https://github.com/HawkBearPig/dgpp/blob/master/docs/vision.md#deepseek-v41-flash-1214).
 
 ### 5. Install and start
 

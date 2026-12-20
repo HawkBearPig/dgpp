@@ -337,7 +337,7 @@ QwenModel::QwenModel(const QwenTextConfig& cfg, const std::string& checkpoint_di
   if (cfg_.vision) vision_ = std::make_unique<QwenVisionEncoder>(*cfg_.vision, checkpoint_dir, stream_);
   if (globals_.lm_head_packed.layout == kPackedLayoutPlanes8 || globals_.draft_head_packed.packed != nullptr) {
     head_ab_ = dev_alloc<float>(static_cast<size_t>(kPackqHeadChunkRows) * static_cast<size_t>(lm_vocab_count_));
-    head_lo_ = dev_alloc<int32_t>(kPackqHeadChunkRows);
+    head_lo_ = dev_alloc<int32_t>(kPackqHeadBatchRows);
     head_cand_ = dev_alloc<int32_t>(static_cast<size_t>(lm_vocab_count_));
     head_cand_count_ = dev_alloc<int32_t>(1);
   }
@@ -435,10 +435,10 @@ QwenModel::MemoryPlan QwenModel::plan_memory(const QwenTextConfig& cfg, int max_
   const int pool_layers = num_qsa + (mtp ? 1 : 0);
   const bool has_ple = !cfg.ple_layer_ids.empty();
 
-  // The weights: every layer resident (the n-gram table always is), or
-  // one streamed layer beside the globals and the table.
+  // Every layer resident or one streamed layer beside the globals.
+  // The n-gram table has independent placement in both cases.
   if (residency == QwenResidency::Resident) {
-    plan.add(QwenLayerStream::ngram_table_mmap() ? "model weights (resident; the n-gram table mmap'ed from the checkpoint)"
+    plan.add(QwenLayerStream::ngram_table_mmap() ? "model weights (resident; the n-gram table mmap'ed)"
                                                  : "model weights (resident, n-gram table included)",
              QwenLayerStream::resident_bytes(cfg, tp_rank, tp_world, head, mtp));
     plan.add("loader staging (pinned host, freed when the last layer is resident)", 0,
@@ -467,7 +467,7 @@ QwenModel::MemoryPlan QwenModel::plan_memory(const QwenTextConfig& cfg, int max_
     // The table stays on the NVMe behind the page cache (nothing
     // reserved); the walk's ids and staged rows are pinned.
     const int hash_heads = (cfg.ngram_size - 1) * cfg.heads_per_ngram / std::max(tp_world, 1);
-    plan.add("n-gram table staging (pinned; the table mmap'ed from the checkpoint)", 0,
+    plan.add("n-gram table staging (pinned; the table mmap'ed)", 0,
              QwenPleLayer::staging_bytes(cfg, hash_heads, max_tokens));
   }
 
@@ -748,7 +748,7 @@ void QwenModel::lm_head_logits(const uint16_t* hidden, int rows, cudaStream_t st
         mode.greedy = head_dump_site_ == 1 ? head_greedy_draft_ : head_greedy_verify_;
         mode.row_slots = head_row_req_;
       }
-      PackqHeadScratch scratch{head_ab_, head_lo_, head_cand_, head_cand_count_};
+      PackqHeadScratch scratch{head_ab_, head_lo_, head_cand_, head_cand_count_, kPackqHeadBatchRows};
       const bool slice = head_dump_site_ == 1 && globals_.draft_head_packed.packed != nullptr;
       if (slice)
         launch_packq_head_f32(act, static_cast<size_t>(H), globals_.draft_head_packed, out, m,

@@ -11,7 +11,10 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 
+#include "../common/dsv41_avifenesh.hpp"
+#include "../common/dsv41_checkpoints.hpp"
 #include "common/test.hpp"
 #include "dsv41_config_json.hpp"
 #include "loaders/minijson.hpp"
@@ -42,8 +45,12 @@ bool snapshot_complete(const std::filesystem::path& snap) {
   const auto parsed = dgpp::minijson::parse(text);
   const dgpp::minijson::Value* wm = parsed.root.find("weight_map");
   if (!wm || !wm->is_object()) return false;
-  for (const auto& m : wm->members())
-    if (!m.value.is_string() || !fs::exists(snap / std::string(m.value.as_string()))) return false;
+  std::unordered_set<std::string_view> shards;
+  for (const auto& m : wm->members()) {
+    if (!m.value.is_string()) return false;
+    const auto file = m.value.as_string();
+    if (shards.insert(file).second && !fs::exists(snap / file)) return false;
+  }
   return true;
 }
 
@@ -53,15 +60,10 @@ std::filesystem::path landed_snapshot() {
     const fs::path p(dir);
     return snapshot_complete(p) ? p : fs::path{};
   }
-  const char* home = std::getenv("HOME");
-  if (!home) return {};
-  // The 1017 refinement (2026-10-18) binds identically to the original
-  // release (the same tensors in the same shards); either snapshot serves.
-  for (const char* repo : {"models--deepseek-ai--DeepSeek-V4.1-Flash-1017", "models--deepseek-ai--DeepSeek-V4.1-Flash"}) {
-    const fs::path root = fs::path(home) / ".cache/huggingface/hub" / repo / "snapshots";
-    if (!fs::is_directory(root)) continue;
-    for (const auto& snap : fs::directory_iterator(root))
-      if (snapshot_complete(snap.path())) return snap.path();
+  std::string err;
+  for (const char* model : dgpp::test::kDsv41Checkpoints) {
+    const auto snap = dgpp::hf::model_dir(model, &err);
+    if (!snap.empty() && snapshot_complete(snap)) return snap;
   }
   return {};
 }
@@ -156,7 +158,7 @@ DGPP_TEST(dsv41_tp_geometry_accepts_the_deployment_worlds) {
 DGPP_TEST(dsv41_binding_matches_the_landed_checkpoint) {
   const auto snap = landed_snapshot();
   if (snap.empty())
-    dgpp::test::skip("required checkpoint snapshot unavailable: deepseek-ai/DeepSeek-V4.1-Flash");
+    dgpp::test::skip("no complete native DeepSeek-V4.1-Flash snapshot in cache");
   namespace fs = std::filesystem;
   const dgpp::Dsv41TextConfig cfg = dgpp::Dsv41TextConfig::from_json_file((snap / "config.json").string());
   std::unordered_map<std::string, dgpp::Dsv41TensorDesc> present;
@@ -172,5 +174,47 @@ DGPP_TEST(dsv41_binding_matches_the_landed_checkpoint) {
                         ", shape " + std::to_string(rep.shape_mismatch) + ", unexpected " + std::to_string(rep.unexpected) + errs);
   require(rep.expected == kTotalTensors && rep.matched == kTotalTensors, "every tensor bound");
   require(rep.fp4_matrices == (40 * 384 + 3 * 128) * 3, "fp4 matrices");
-  require(rep.engram_tables == 2 && rep.skipped == 266, "tables / vision");
+  require(rep.engram_tables == 2 && rep.skipped == (cfg.vision.enabled ? 0u : 266u), "tables / vision");
+}
+
+DGPP_TEST(dsv41_binding_avifenesh_matches_the_1214_header_census) {
+  const auto json = dsv41_test::avifenesh_config(dsv41_test::config_json());
+  const auto widths = dsv41_test::avifenesh_plan();
+  const auto config = dgpp::minijson::parse(json);
+  const auto plan = dgpp::minijson::parse(widths);
+  const auto cfg = dgpp::Dsv41TextConfig::parse(config.root, &plan.root);
+  for (const int world : {1, 2, 4})
+    for (int rank = 0; rank < world; ++rank) dgpp::dsv41_tp_validate_geometry(cfg, rank, world);
+  const auto expected = dgpp::dsv41_expected_text_tensors(cfg);
+  require(expected.size() == 192356, "192344 local plus 12 external");
+  size_t exl3 = 0, blocked = 0, fp8 = 0, external = 0;
+  std::unordered_map<std::string, const dgpp::Dsv41ExpectedTensor*> names;
+  for (const auto& t : expected) {
+    require(names.emplace(t.name, &t).second, "tensor names are unique");
+    if (t.role == dgpp::Dsv41TensorRole::Exl3Trellis) {
+      ++exl3;
+      if (t.shape.size() == 4) ++blocked;
+    }
+    if (t.role == dgpp::Dsv41TensorRole::Fp8Payload) ++fp8;
+    if (dgpp::dsv41_external_engram(cfg, t.name)) ++external;
+  }
+  require(exl3 == 47855 && blocked == 2 * (384 * 40 + 128 * 3) && fp8 == 13 && external == 12,
+          "the rank blocks cover exactly the routed gate and up projections");
+  require(!dgpp::dsv41_external_engram(cfg, "layers.0.engram.q_weight") &&
+              !dgpp::dsv41_external_engram(cfg, "layers.1.engram.other") &&
+              !dgpp::dsv41_external_engram(release_config(), "layers.1.engram.q_weight"),
+          "the companion admission rule is format- and layer-specific");
+  auto shape = [&](const char* name, const std::vector<int64_t>& dims) {
+    require(names.at(name)->shape == dims, name);
+  };
+  shape("layers.0.ffn.experts.1.w1.trellis", {2, 320, 72, 32});
+  shape("layers.0.ffn.experts.1.w2.trellis", {144, 320, 48});
+  shape("layers.0.attn.wo_a.slice.7.trellis", {256, 64, 96});
+  shape("mtp.2.ffn.experts.127.w3.trellis", {2, 320, 72, 48});
+  shape("mtp.0.attn.wo_a.scale", {256, 128});
+  shape("layers.1.engram.wkv.scale", {800, 192});
+  require(names.at("layers.2.attn.compressor.wkv.weight")->dtype == dgpp::DType::BF16 &&
+              names.at("mtp.2.confidence_head.proj.weight")->dtype == dgpp::DType::BF16 &&
+              names.at("layers.0.ffn.gate.bias")->dtype == dgpp::DType::F32,
+          "preserve the release's ancillary weights");
 }

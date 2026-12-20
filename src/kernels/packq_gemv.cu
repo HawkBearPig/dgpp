@@ -6,10 +6,43 @@
 #include <type_traits>
 
 #include "common/cuda_check.hpp"
+#include "kernels/gemv_batch.hpp"
 #include "kernels/packq_gemv.cuh"
 
 namespace dgpp {
 namespace {
+
+// Consecutive CTAs consume the same four int8 weight rows. Reading
+// contiguous activations directly avoids a 96 KiB staging buffer for
+// eight 6144-wide rows. The core still owns the chunk and lane order.
+constexpr int kBatchWarps = 4;
+template <int K, int Rows>
+__global__ void packq_batch_kernel(const uint16_t* __restrict__ act,
+                                   const uint8_t* __restrict__ w,
+                                   const uint16_t* __restrict__ scales,
+                                   uint16_t* __restrict__ out, int n) {
+  dgpp_pdl_wait();
+  static_assert(packq_gemv::Geom<8, K>::rows_per_warp == 1);
+  const size_t start = blockIdx.x * Rows;
+  packq_gemv::block_rows<8, K, Rows>(w, scales, act + start * K, blockIdx.y * kBatchWarps,
+                                      n, out + start * n, n);
+}
+
+template <int K>
+int launch_int8_batches(const uint16_t* act, const PackedMatrix& w, uint16_t* out, int m,
+                        int n, cudaStream_t stream) {
+  // A four-row tile can cover an extra half batch without rereading
+  // the entire matrix in a separate tail launch.
+  const auto launch = [&]<int Rows>() {
+    const dim3 grid(m / Rows, (n + kBatchWarps - 1) / kBatchWarps);
+    packq_batch_kernel<K, Rows><<<grid, kBatchWarps * 32, 0, stream>>>(
+        act, reinterpret_cast<const uint8_t*>(w.packed), w.scales, out, n);
+    DGPP_CUDA_OK(cudaGetLastError());
+    return m / Rows * Rows;
+  };
+  if (m % gemv::kBatchRows >= 4) return launch.template operator()<4>();
+  return launch.template operator()<gemv::kBatchRows>();
+}
 
 // One block = kWarps warps x rows_per_warp(Bits, K) rows. The activation
 // rows are staged bf16 in dynamic shared memory.
@@ -68,7 +101,18 @@ void launch(const uint16_t* act, size_t act_stride, const PackedMatrix& w,
     throw std::invalid_argument(
         "packq_gemv: K must be a multiple of the scale group in the format's compiled set, "
         "the code width 4 or 8, and the payload 16-byte aligned");
-  for (int row0 = 0; row0 < m;) {
+  int row0 = 0;
+  if constexpr (std::is_same_v<OutT, uint16_t>) {
+    if (w.bits == 8 && w.scale_fmt == kPackedScaleBf16G64 && m >= gemv::kBatchRows &&
+        n <= 65535 * kBatchWarps && gemv::direct_rows(act, act_stride, k)) {
+      switch (k) {
+        case 2048: row0 = launch_int8_batches<2048>(act, w, out, m, n, stream); break;
+        case 4096: row0 = launch_int8_batches<4096>(act, w, out, m, n, stream); break;
+        case 6144: row0 = launch_int8_batches<6144>(act, w, out, m, n, stream); break;
+      }
+    }
+  }
+  while (row0 < m) {
     int rows = std::min(packq_gemv::kMaxRows, m - row0);
     while (!gemv::smem_fits(rows, k)) --rows;
     const uint16_t* a = act + static_cast<size_t>(row0) * act_stride;

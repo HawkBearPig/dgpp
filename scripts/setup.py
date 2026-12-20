@@ -181,6 +181,7 @@ def choose_config(args, values, interactive):
 
 def configure(args, values, interactive):
     source, target, deployment = choose_config(args, values, interactive)
+    existing_site = target.exists() or bool(values.get("DGPP_NODES"))
     updates = {}
     print(f"Deployment: {deployment['model']} on {deployment['world_size']} node(s)\nConfig: {target}")
     world = deployment["world_size"]
@@ -198,6 +199,11 @@ def configure(args, values, interactive):
         nodes = "127.0.0.1"
     if nodes is not None:
         change(values, updates, "DGPP_NODES", " ".join(nodes.split()))
+    if args.cache_mode is not None:
+        change(values, updates, "DGPP_HF_CACHE_MODE", args.cache_mode)
+    if args.ngram_cache_dir is not None:
+        change(values, updates, "DGPP_NGRAM_CACHE_DIR", args.ngram_cache_dir)
+    cache_mode = site_env.hf_cache_mode(values)
     fields = [("HF_HUB_CACHE", args.cache_dir, "Checkpoint cache on each node (~/ expands per node)",
                values.get("HF_HUB_CACHE") or (values.get("HF_HOME") or "~/.cache/huggingface").rstrip("/") + "/hub"),
               ("DGPP_RESIDENT_CACHE_DIR", args.resident_cache_dir, "Resident image cache on each node",
@@ -214,7 +220,17 @@ def configure(args, values, interactive):
         fields.append(("DGPP_HTTP_PORT", args.http_port, "HTTP port on rank 0", values["DGPP_HTTP_PORT"]))
     for key, option, label, default in fields:
         if option is not None or interactive:
-            value = str(option) if option is not None else ask(label, default)
+            # On a rerun, accepting an implicit cache path must not pin it
+            # in .env. That would override deployment-specific images,
+            # XDG_CACHE_HOME or the user's HF_HOME on the next launch.
+            preserve = key in ("HF_HUB_CACHE", "DGPP_RESIDENT_CACHE_DIR") and not values.get(key) and (
+                existing_site or (key == "DGPP_RESIDENT_CACHE_DIR" and os.environ.get("XDG_CACHE_HOME")))
+            if option is None and preserve:
+                value = ask(label + " (leave blank to keep each node's current path)")
+                if not value:
+                    continue
+            else:
+                value = str(option) if option is not None else ask(label, default)
             change(values, updates, key, value)
     if args.http_port is not None and "port" in deployment.get("http", {}) and args.http_port != deployment["http"]["port"]:
         raise ValueError("this deployment sets http.port; edit it there instead of using --http-port")
@@ -226,8 +242,11 @@ def configure(args, values, interactive):
     if len(cfg["nodes"]) > 1 and any(node in ("localhost", "127.0.0.1", "::1") for node in cfg["nodes"]):
         raise ValueError("multi-node deployments need network addresses, not loopback addresses")
     print(f"HTTP: {cfg['http']['bind_host']}:{cfg['http']['port']} (the service has no authentication or TLS)")
-    print("Each node needs the full checkpoint plus resident-cache and transfer space.")
-    if world == 4 and "GLM-5.3-Flash-NVFP4-FP8" in cfg["model"]:
+    if cache_mode == "shared":
+        print("Shared Hub cache. Peers verify the checkpoint in place. Keep resident images on local storage.")
+    else:
+        print("Each node needs the full checkpoint plus resident-cache and transfer space.")
+    if cache_mode == "separate" and world == 4 and "GLM-5.3-Flash-NVFP4-FP8" in cfg["model"]:
         print("For the Flash hybrid, plan roughly 250 GiB per node; other models need their own storage budget.")
     print("Existing per-node cache and RoCE overrides are retained; free space is reported below.")
     return source, target, cfg, updates
@@ -400,8 +419,16 @@ def model_action(requested, cfg):
         return requested
     try:
         root = cluster_doctor.cache_root({**os.environ, **cfg["node_env"][0]})
-        cluster_doctor.checkpoint_size(cluster_doctor.cached_snapshot(cfg["model"], root))
-        table_model = (cfg.get("engine", {}) or {}).get("ngram_table_model")
+        engine = cfg.get("engine") or {}
+        snapshot = cluster_doctor.cached_snapshot(cfg["model"], root)
+        source = engine.get("engram_source")
+        cluster_doctor.checkpoint_size(snapshot, external_engram=bool(source))
+        if source:
+            base = cluster_doctor.cached_snapshot(source, root)
+            cluster_doctor.snapshot_size(base, engram="source")
+            if not any((p / cluster_doctor.ENGRAM_SIDECAR).is_file() for p in (snapshot, base)):
+                return "download"
+        table_model = engine.get("ngram_table_model")
         if table_model:
             cluster_doctor.shard_bytes(cluster_doctor.cached_snapshot(table_model, root))
         return "sync"
@@ -409,7 +436,7 @@ def model_action(requested, cfg):
         return "download"
 
 
-def prepare_model(action, config):
+def prepare_model(action, config, token_file=None, *, engram_source=None):
     python = sys.executable
     if action == "download":
         venv = ROOT / ".venv"
@@ -418,12 +445,24 @@ def prepare_model(action, config):
                 raise ValueError(".venv exists but is not a virtual environment; move it aside or repair it before rerunning")
             run([python, "-m", "venv", venv])
         python = str(venv / "bin/python")
-        run([python, "-m", "pip", "install", "-r", ROOT / "requirements-download.txt"])
-        print("Gated/private models need rank-0 HF authentication: .venv/bin/hf auth login (or export HF_TOKEN).", flush=True)
+        extra = ["numpy", "tokenizers>=0.22,<0.24"] if engram_source else []
+        run([python, "-m", "pip", "install", "-r", ROOT / "requirements-download.txt", *extra])
+        print("For gated or private models, use --token-file FILE, export HF_TOKEN or run .venv/bin/hf auth login on rank 0.", flush=True)
     command = [python, ROOT / "scripts/download_model.py", "--config", config]
     if action in ("sync", "verify"):
         command.append("--sync-only" if action == "sync" else "--verify-only")
-    run(command)
+    elif token_file is not None:
+        command.extend(["--token-file", absolute(token_file)])
+    if action == "download" and engram_source:
+        # Generate the sidecar on the head before the one transfer to peers.
+        run([*command, "--local-only"])
+        root = cluster_doctor.cache_root(site_env.cache_environment())
+        base = cluster_doctor.cached_snapshot(engram_source, root)
+        check = ["--check"] if (base / cluster_doctor.ENGRAM_SIDECAR).is_file() else []
+        run([python, ROOT / "tools/dsv41_engram_tables.py", "--model-dir", base, *check])
+        run([python, ROOT / "scripts/download_model.py", "--config", config, "--sync-only"])
+    else:
+        run(command)
 
 
 def parser():
@@ -435,7 +474,10 @@ def parser():
     result.add_argument("--nodes", help="quoted SSH/control addresses, rank 0 first; management IPs, fabric IPs or a mixture")
     result.add_argument("--ssh-user", help="peer login")
     result.add_argument("--cache-dir", help="HF cache on each node, absolute or ~/ path; existing per-node overrides win")
+    result.add_argument("--cache-mode", choices=site_env.HF_CACHE_MODES,
+                        help="save shared for one Hub cache across all nodes or separate for per-node copies")
     result.add_argument("--resident-cache-dir", help="resident image cache on each node; existing per-node overrides win")
+    result.add_argument("--ngram-cache-dir", help="local NVMe directory on each node for Engram and n-gram tables")
     result.add_argument("--http-port", type=int, help="HTTP port unless the deployment sets http.port")
     result.add_argument("--http-bind", help="HTTP IPv4 bind address (default: 0.0.0.0, all interfaces); deployment http.bind_host takes precedence")
     result.add_argument("--non-interactive", action="store_true", help="use flags/existing settings; never prompt")
@@ -445,6 +487,8 @@ def parser():
     result.add_argument("--install-system-deps", action="store_true", help="install Ubuntu/Debian packages on all nodes using sudo; excludes driver/CUDA")
     result.add_argument("--model-action", choices=("auto", "download", "sync", "verify"), default="auto",
                         help="auto reuses a complete head cache, otherwise downloads; sync/verify never contact the Hub")
+    result.add_argument("--token-file", metavar="FILE",
+                        help="pass a local Hugging Face token file to the downloader on rank 0 for this run")
     result.add_argument("--skip-build", action="store_true", help="reuse the existing server; final preflight still checks it")
     result.add_argument("--jobs", type=int, default=4, help="parallel build jobs (default: 4)")
     result.add_argument("--cmake-arg", action="append", default=[], help="extra configure argument, e.g. --cmake-arg=-DFETCHCONTENT_SOURCE_DIR_PCRE2=/path")
@@ -496,7 +540,8 @@ def main(argv=None):
             raise ValueError("choose download, sync or verify")
     def prerequisites():
         failures = build_checks(action == "download", skip_build=args.skip_build)
-        failures += cluster_doctor.check_cluster(cfg, None, paths["log_dir"], paths["stage_dir"], cfg["ssh_user"], preparing=True)
+        failures += cluster_doctor.check_cluster(cfg, None, paths["log_dir"], paths["stage_dir"], cfg["ssh_user"],
+                                                 preparing=True, shared_cache=site_env.hf_cache_mode(values) == "shared")
         return failures
     # Lane choices come before preflight: automatic selection may include more
     # than two devices, or devices on an unintended fabric.
@@ -517,7 +562,7 @@ def main(argv=None):
     if not args.skip_build:
         run(["cmake", "--preset", "release", "-B", build_dir, "-DDGPP_ENABLE_IBV=ON", *args.cmake_arg])
         run(["cmake", "--build", build_dir, "--target", "dgpp_serve_app", "-j", args.jobs])
-    prepare_model(action, config)
+    prepare_model(action, config, args.token_file, engram_source=(cfg.get("engine") or {}).get("engram_source"))
     launcher = [sys.executable, ROOT / "scripts/dgpp-cluster"]
     run([*launcher, "doctor", "--config", config])
     print("\nSetup complete: build, checkpoint and serving preflight passed.")

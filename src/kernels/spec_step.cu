@@ -47,7 +47,7 @@ constexpr size_t kUnit = 16;  // one uint4 per thread per iteration
 // advance so it happens exactly once whether or not anything copies.
 __global__ void spec_commit_kernel(const PickVerdict* __restrict__ verdict, int rows,
                                    SpecSegments segments, int64_t* __restrict__ session_pos,
-                                   const int32_t* request_map, int batch_index) {
+                                   const int32_t* request_map, int batch_index, const int32_t* spans) {
   dgpp_pdl_wait();
   const int req = request_map ? request_map[batch_index] : 0;
   if (req < 0) return;
@@ -70,14 +70,15 @@ __global__ void spec_commit_kernel(const PickVerdict* __restrict__ verdict, int 
       dst[i] = src[i];
     return;
   }
-  if (accepted >= rows) return;  // every row stood: nothing to retract
+  if (accepted >= (spans ? spans[2 * batch_index + 1] : rows)) return;
   if (blockIdx.y >= static_cast<unsigned>(segments.count)) return;  // position-only configuration
 
   const SpecSegment& s = segments.seg[blockIdx.y];
   const size_t units = s.bytes / kUnit;
+  const int row0 = spans ? spans[2 * batch_index] : 0;
   const uint4* src = reinterpret_cast<const uint4*>(
       static_cast<const char*>(s.snapshots) +
-      static_cast<size_t>(accepted - 1) * s.row_stride_bytes);
+      static_cast<size_t>(row0 + accepted - 1) * s.row_stride_bytes);
   uint4* dst = reinterpret_cast<uint4*>(static_cast<char*>(s.dst) + req * s.request_stride_bytes);
   for (size_t i = static_cast<size_t>(blockIdx.x) * kCopyThreads + threadIdx.x;
        i < units; i += static_cast<size_t>(gridDim.x) * kCopyThreads)
@@ -252,7 +253,8 @@ __global__ void spec_next_tokens_batched_kernel(const int64_t* __restrict__ next
   for (int r = threadIdx.x; r < rows_per_request; r += blockDim.x) {
     int64_t token = 0;
     if (active && r == 0) token = next[req];
-    if (active && r >= 1 && r - 1 < drafts.count) {
+    if (active && r >= 1 && r <= drafts.count &&
+        (r < drafts.count || !drafts.last_requests || q < drafts.last_requests)) {
       const int32_t id = drafts.v[r - 1][q].next;
       token = id >= 0 ? id : 0;  // any valid id; a bad draft never stands
     }
@@ -341,11 +343,26 @@ __global__ void publish_seq_kernel(uint64_t* __restrict__ device_seq,
 __global__ void publish_f32_kernel(const float* __restrict__ src,
                                    float* __restrict__ pinned_dst, int count,
                                    uint64_t* __restrict__ device_seq,
-                                   uint64_t* __restrict__ pinned_seq) {
+                                   uint64_t* __restrict__ pinned_seq,
+                                   float* __restrict__ pinned_margins,
+                                   const PickVerdict* __restrict__ drafts,
+                                   const int32_t* mapped_slot, int slot_stride) {
   dgpp_pdl_wait();
+  if (mapped_slot) {
+    const int slot = *mapped_slot;
+    if (slot < 0) return;
+    pinned_dst += slot * slot_stride;
+    if (pinned_margins) pinned_margins += slot * slot_stride;
+    device_seq += slot;
+    pinned_seq += slot;
+  }
   for (int i = static_cast<int>(threadIdx.x); i < count; i += static_cast<int>(blockDim.x)) {
     const float v = src[i];
     asm volatile("st.relaxed.sys.global.f32 [%0], %1;" ::"l"(pinned_dst + i), "f"(v) : "memory");
+    if (pinned_margins) {
+      const float gap = drafts ? drafts[i * kPickMaxRequests].draft_margin : -1.f;
+      asm volatile("st.relaxed.sys.global.f32 [%0], %1;" ::"l"(pinned_margins + i), "f"(gap) : "memory");
+    }
   }
   __threadfence_system();
   __syncthreads();
@@ -367,6 +384,21 @@ __global__ void gather_feed_kernel(const int64_t* __restrict__ feeds, int reques
     const int req = request_map ? request_map[q] : q;
     out[i] = req >= 0 ? feeds[req * feed_rows + t] : 0;
   }
+}
+
+// In a compact pass the spans are in graph order but the feeds and
+// positions are indexed by physical slot. Expand both in a single pass.
+__global__ void packed_inputs_kernel(const int64_t* feeds, int feed_rows, const int64_t* session_pos,
+                                     int64_t max_context, const int32_t* map, const int32_t* spans,
+                                     int32_t* ids, int64_t* tokens, int64_t* pos) {
+  dgpp_pdl_wait();
+  const int q = blockIdx.x, req = map[q], t = threadIdx.x;
+  if (t >= spans[2 * q + 1]) return;
+  const int row = spans[2 * q] + t;
+  const int64_t base = req >= 0 ? session_pos[req] : 0;
+  ids[row] = req;
+  tokens[row] = req >= 0 ? feeds[req * feed_rows + t] : 0;
+  pos[row] = base > 0 && base + t < max_context ? base + t : -1;
 }
 
 // The ragged batch's rows: row i is row i - first of request ids[i], where
@@ -429,12 +461,24 @@ void spec_publish_seq(uint64_t* device_seq, uint64_t* pinned_out,
 
 void spec_publish_f32(const float* src, float* pinned_dst, int count,
                      uint64_t* device_seq, uint64_t* pinned_seq,
-                     cudaStream_t stream) {
+                     cudaStream_t stream, float* pinned_margins, const PickVerdict* drafts,
+                     const int32_t* mapped_slot, int slot_stride) {
   if (src == nullptr || pinned_dst == nullptr || device_seq == nullptr ||
-      pinned_seq == nullptr || count < 1 || count > 32)
+      pinned_seq == nullptr || count < 1 || count > 32 || (mapped_slot && slot_stride < count))
     throw std::invalid_argument("spec_publish_f32: null argument/count");
   publish_f32_kernel<<<1, 32, 0, stream>>>(src, pinned_dst, count, device_seq,
-                                           pinned_seq);
+                                           pinned_seq, pinned_margins, drafts, mapped_slot, slot_stride);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+
+void spec_packed_inputs(const int64_t* feeds, int feed_rows, const int64_t* session_pos, int64_t max_context,
+                        const int32_t* map, const int32_t* spans, int requests, int32_t* ids, int64_t* tokens,
+                        int64_t* pos, cudaStream_t stream) {
+  if (!feeds || !session_pos || !map || !spans || !ids || !tokens || !pos ||
+      feed_rows < 1 || feed_rows > 32 || requests < 1 || requests > kPickMaxRequests)
+    throw std::invalid_argument("spec_packed_inputs: invalid tables or shape");
+  packed_inputs_kernel<<<requests, 32, 0, stream>>>(feeds, feed_rows, session_pos, max_context,
+                                                  map, spans, ids, tokens, pos);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
@@ -479,7 +523,7 @@ void spec_upload_words(const uint32_t* pinned_src, uint32_t* dst, size_t count,
 
 void spec_commit(const PickVerdict* verdict, int rows, const SpecSegments& segments,
                      int64_t* session_pos, cudaStream_t stream, const int32_t* request_map,
-                     int batch_index) {
+                     int batch_index, const int32_t* spans) {
   if (verdict == nullptr || session_pos == nullptr)
     throw std::invalid_argument("spec_commit: null verdict/position");
   if (rows < 1 || rows > kPickMaxRows)
@@ -512,7 +556,7 @@ void spec_commit(const PickVerdict* verdict, int rows, const SpecSegments& segme
   const dim3 grid(std::max(1u, chunks),
                   static_cast<unsigned>(std::max(1, segments.count + (replay ? 1 : 0))));
   spec_commit_kernel<<<grid, kCopyThreads, 0, stream>>>(verdict, rows, segments, session_pos,
-                                                        request_map, batch_index);
+                                                        request_map, batch_index, spans);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
@@ -676,7 +720,8 @@ void spec_next_tokens_batched(const int64_t* next, const SpecDrafts& drafts, int
                                   const int32_t* request_map) {
   if (next == nullptr || tokens == nullptr)
     throw std::invalid_argument("spec_next_tokens_batched: null argument");
-  if (drafts.count < 1 || drafts.count > kSpecMaxDrafts)
+  if (drafts.count < 1 || drafts.count > kSpecMaxDrafts || drafts.last_requests < 0 ||
+      drafts.last_requests > requests || (drafts.count == 1 && drafts.last_requests && drafts.last_requests < requests))
     throw std::invalid_argument("spec_next_tokens_batched: draft count");
   for (int c = 0; c < drafts.count; ++c)
     if (drafts.v[c] == nullptr)
@@ -707,7 +752,7 @@ void spec_chain_rows_batched(const PickVerdict* verify_verdicts,
       step_pos == nullptr || tokens == nullptr || req_ids == nullptr ||
       req_spans == nullptr)
     throw std::invalid_argument("spec_chain_rows_batched: null argument");
-  if (requests < 1 || requests > kPickMaxRequests || rows_per_request < 2 ||
+  if (requests < 1 || requests > kPickMaxRequests || rows_per_request < 1 ||
       requests * rows_per_request > kPickMaxRows)
     throw std::invalid_argument("spec_chain_rows_batched: request shape");
   if (hidden < 8 || hidden % 8 != 0 || !aligned16(block_x) || !aligned16(window))
@@ -729,7 +774,7 @@ __global__ void batch_rows_kernel(const int32_t* map, int requests, int rows, in
                                   int32_t* spans) {
   dgpp_pdl_wait();
   const int i = threadIdx.x;
-  if (i < requests * rows) ids[i] = map[i / rows];
+  if (i < requests * rows) ids[i] = map ? map[i / rows] : i / rows;
   if (i < requests) {
     spans[2 * i] = i * rows;
     spans[2 * i + 1] = rows;
@@ -737,7 +782,7 @@ __global__ void batch_rows_kernel(const int32_t* map, int requests, int rows, in
 }
 void spec_batch_rows(const int32_t* map, int requests, int rows, int32_t* ids, int32_t* spans,
                     cudaStream_t stream) {
-  if (!map || !ids || !spans || requests < 1 || requests > kPickMaxRequests || rows < 1 ||
+  if (!ids || !spans || requests < 1 || requests > kPickMaxRequests || rows < 1 ||
       requests * rows > kPickMaxRows)
     throw std::invalid_argument("spec_batch_rows: invalid map/shape");
   batch_rows_kernel<<<1, kPickMaxRows, 0, stream>>>(map, requests, rows, ids, spans);

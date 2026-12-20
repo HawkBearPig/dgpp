@@ -30,6 +30,7 @@ class VisionFrontend : public TextFrontend {
   const VisionSpec& spec() const { return spec_; }
 
  private:
+  ChatInput prepare_glimmer(const minijson::Value& globals) const;
   VisionSpec spec_;
 };
 

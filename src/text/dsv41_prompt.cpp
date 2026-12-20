@@ -5,7 +5,9 @@
 #include <utility>
 #include <vector>
 
+#include "loaders/dsv41_revision.hpp"
 #include "text/chat_template.hpp"
+#include "text/tokenizer.hpp"
 
 namespace dgpp::text {
 namespace {
@@ -13,6 +15,62 @@ namespace {
 using dgpp::minijson::Member;
 
 [[noreturn]] void refuse(const std::string& what) { throw std::runtime_error("dsv41 prompt: " + what); }
+
+// Emit the same prompt as text for inspection or as Flash-1214 tokens.
+// Keep adjacent literal fragments together until a control token: BPE
+// merges can cross the boundary between a template literal and a field.
+struct Prompt {
+  const Tokenizer* tokenizer = nullptr;
+  std::string text;
+  std::vector<int64_t> ids;
+  Dsv41Prompt::ImageHandler image;
+
+  void flush() {
+    if (text.empty()) return;
+    const auto part = tokenizer->encode_content(text);
+    ids.insert(ids.end(), part.begin(), part.end());
+    text.clear();
+  }
+
+  void control(std::string_view marker) {
+    if (!tokenizer) {
+      text += marker;
+      return;
+    }
+    flush();
+    const auto token = tokenizer->encode(marker);
+    if (token.size() != 1) refuse("missing control token " + std::string(marker));
+    ids.push_back(token.front());
+  }
+
+  // Only these eight markers in prior assistant content, reasoning and
+  // argument keys/values survive as control tokens in the reference.
+  void assistant(std::string_view value) {
+    static constexpr std::string_view grounding[] = {
+        "<｜polygon｜>", "<｜/polygon｜>", "<｜point｜>", "<｜/point｜>",
+        "<｜box｜>", "<｜/box｜>", "<｜ref｜>", "<｜/ref｜>"};
+    size_t begin = 0;
+    if (tokenizer) {
+      for (size_t pos = value.find("<｜"); pos != std::string_view::npos; pos = value.find("<｜", pos + 1)) {
+        for (const auto marker : grounding) {
+          if (!value.substr(pos).starts_with(marker)) continue;
+          text += value.substr(begin, pos - begin);
+          control(marker);
+          begin = pos + marker.size();
+          break;
+        }
+      }
+    }
+    text += value.substr(begin);
+  }
+
+  void dsml(std::string_view tag, bool closing = false) {
+    text += closing ? "</" : "<";
+    control(Dsv41Prompt::kDsml);
+    text += " ";
+    text += tag;
+  }
+};
 
 struct Param {
   std::string key;
@@ -26,7 +84,14 @@ struct ToolCall {
   std::vector<Param> params;
 };
 
+struct ImagePart {
+  size_t offset;
+  const minijson::Value* url;
+  std::string field;
+};
+
 struct Block {
+  std::vector<ImagePart> images;
   bool tool_result = false;
   std::string text;         // a text block, or the tool result's content
   std::string tool_use_id;  // tool_result
@@ -46,34 +111,34 @@ struct Msg {
 std::string json_of(const minijson::Value& v) { return Value::from_minijson(v).to_json(/*ensure_ascii=*/false); }
 
 // The text of a content field: a string, or the "\n\n"-joined text parts
-// of an array (the reference's process_image_messages; an image part is
-// refused — the API serves text).
-std::string content_text(const minijson::Value* content, const std::string& where) {
+// of an array. Keep image positions separate from user-supplied text.
+std::string content_text(const minijson::Value* content, const std::string& where, bool mark_unsupported,
+                         std::vector<ImagePart>* images) {
   if (content == nullptr || content->is_null()) return "";
   if (content->is_string()) return std::string(content->as_string());
   if (!content->is_array()) refuse(where + ".content must be a string or an array of content parts");
   std::string out;
   bool first = true;
-  for (const minijson::Value& part : content->items()) {
+  for (size_t i = 0; i < content->items().size(); ++i) {
+    const auto& part = content->items()[i];
     if (!part.is_object()) refuse(where + ".content parts must be objects");
     const minijson::Value* type = part.find("type");
     const std::string t = type && type->is_string() ? std::string(type->as_string()) : "";
-    if (t == "image" || t == "image_url") refuse(where + ": image content is not served (text only)");
-    if (t != "text") continue;
+    if (t == "image_url" && images) {
+      if (!first) out += "\n\n";
+      first = false;
+      images->push_back({out.size(), &part.at("image_url"), where + ".content[" + std::to_string(i) + "].image_url"});
+      continue;
+    }
+    if (t == "image" || t == "image_url") refuse(where + ": unsupported image content");
+    if (t != "text" && !mark_unsupported) continue;
     const minijson::Value* text = part.find("text");
     if (!first) out += "\n\n";
     first = false;
-    if (text && text->is_string()) out += std::string(text->as_string());
+    if (t != "text") out += "[Unsupported " + (t.empty() ? "None" : t) + "]";
+    else if (text && text->is_string()) out += text->as_string();
   }
   return out;
-}
-
-// A tool result's content: a string, or a list of parts reduced to its
-// text parts "\n\n"-joined (the reference's process_image_messages runs
-// before the merge, so a tool message's list content becomes that text;
-// an image part is refused — the API serves text).
-std::string tool_result_text(const minijson::Value* content, const std::string& where) {
-  return content_text(content, where);
 }
 
 // "ns::name" with an explicit namespace that must agree (the reference's
@@ -166,38 +231,37 @@ std::string render_tool_schema(const minijson::Value& tool) {
   return Value::map_value(std::move(members)).to_json(false);
 }
 
-std::string render_tools(const minijson::Value& tools) {
-  std::string schemas;
+void render_tools(Prompt& out, const minijson::Value& tools) {
+  out.text += "## Tools\n\n";
+  out.text += "You have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"";
+  out.dsml("calls>\" block like the following:\n\n");
+  out.dsml("calls>\n");
+  out.dsml("invoke name=\"$TOOL_NAME\">\n");
+  out.dsml("parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE");
+  out.dsml("parameter>\n...\n", true);
+  out.dsml("invoke>\n", true);
+  out.dsml("invoke name=\"$TOOL_NAME2\">\n...\n");
+  out.dsml("invoke>\n", true);
+  out.dsml("calls>\n\n", true);
+  out.text += "String parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, "
+              "arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\n";
+  out.text += "If thinking_mode is enabled (triggered by ";
+  out.control(Dsv41Prompt::kThinkOpen);
+  out.text += "), you MUST output your complete reasoning inside ";
+  out.control(Dsv41Prompt::kThinkOpen);
+  out.text += "...";
+  out.control(Dsv41Prompt::kThinkClose);
+  out.text += " BEFORE any tool calls or final response.\n\nOtherwise, output directly after ";
+  out.control(Dsv41Prompt::kThinkClose);
+  out.text += " with tool calls or final response.\n\n### Available Tool Schemas\n\n";
   bool first = true;
   for (const minijson::Value& t : tools.items()) {
     if (!t.is_object()) refuse("tools[] must be objects");
-    if (!first) schemas += "\n";
+    if (!first) out.text += "\n";
     first = false;
-    schemas += render_tool_schema(t);
+    out.text += render_tool_schema(t);
   }
-  const std::string D = Dsv41Prompt::kDsml;
-  std::string out;
-  out += "## Tools\n\n";
-  out += "You have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<" + D +
-         " calls>\" block like the following:\n\n";
-  out += "<" + D + " calls>\n";
-  out += "<" + D + " invoke name=\"$TOOL_NAME\">\n";
-  out += "<" + D + " parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</" + D + " parameter>\n";
-  out += "...\n";
-  out += "</" + D + " invoke>\n";
-  out += "<" + D + " invoke name=\"$TOOL_NAME2\">\n";
-  out += "...\n";
-  out += "</" + D + " invoke>\n";
-  out += "</" + D + " calls>\n\n";
-  out += "String parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, "
-         "arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\n";
-  out += "If thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside "
-         "<think>...</think> BEFORE any tool calls or final response.\n\n";
-  out += "Otherwise, output directly after </think> with tool calls or final response.\n\n";
-  out += "### Available Tool Schemas\n\n";
-  out += schemas;
-  out += "\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n";
-  return out;
+  out.text += "\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n";
 }
 
 // An assistant tool call off the OpenAI form: the qualified name and the
@@ -265,15 +329,20 @@ ToolCall parse_tool_call(const minijson::Value& tc, const std::string& where) {
   return call;
 }
 
-std::string render_call(const ToolCall& c) {
-  const std::string D = Dsv41Prompt::kDsml;
-  std::string lines;
+void render_call(Prompt& out, const ToolCall& c) {
+  out.dsml("invoke name=\"");
+  out.text += c.name + "\">\n";
   for (size_t i = 0; i < c.params.size(); ++i) {
-    if (i) lines += "\n";
-    lines += "<" + D + " parameter name=\"" + c.params[i].key + "\" string=\"" + (c.params[i].is_string ? "true" : "false") +
-             "\">" + c.params[i].value + "</" + D + " parameter>";
+    const Param& p = c.params[i];
+    if (i) out.text += "\n";
+    out.dsml("parameter name=\"");
+    out.assistant(p.key);
+    out.text += p.is_string ? "\" string=\"true\">" : "\" string=\"false\">";
+    out.assistant(p.value);
+    out.dsml("parameter>", true);
   }
-  return "<" + D + " invoke name=\"" + c.name + "\">\n" + lines + "\n</" + D + " invoke>";
+  out.text += "\n";
+  out.dsml("invoke>", true);
 }
 
 int find_last_user_index(const std::vector<Msg>& msgs) {
@@ -309,9 +378,18 @@ bool Dsv41Prompt::reads(std::string_view name) {
          name == "reasoning_effort";
 }
 
-uint64_t Dsv41Prompt::source_hash() { return 0x64737634312d3031ull; }  // "dsv41-01": the renderer's first revision
+Dsv41Prompt::Encoding Dsv41Prompt::encoding_for_checkpoint(const std::string& checkpoint, std::string_view model_id) {
+  return dsv41_is_1214(checkpoint, model_id) ? Encoding::kLiteral : Encoding::kLegacy;
+}
 
-std::string Dsv41Prompt::render(const minijson::Value& globals) {
+uint64_t Dsv41Prompt::source_hash(Encoding encoding) {
+  return encoding == Encoding::kLiteral ? 0x64737634312d3033ull : 0x64737634312d3031ull;  // "dsv41-03" / "dsv41-01"
+}
+
+namespace {
+
+void build_prompt(Prompt& out, const minijson::Value& globals, Dsv41Prompt::Encoding encoding) {
+  const bool literal = encoding == Dsv41Prompt::Encoding::kLiteral;
   if (!globals.is_object()) refuse("globals must be an object");
   const minijson::Value* messages = globals.find("messages");
   if (!messages || !messages->is_array() || messages->items().empty()) refuse("messages is required and must be a non-empty array");
@@ -334,32 +412,33 @@ std::string Dsv41Prompt::render(const minijson::Value& globals) {
     if (!role || !role->is_string()) refuse(where + ".role must be a string");
     Msg msg;
     msg.role = std::string(role->as_string());
-    const minijson::Value* content = m.find("content");
-    if (msg.role == "system") {
-      msg.content = content_text(content, where);
-    } else if (msg.role == "user") {
-      msg.content = content_text(content, where);
-      Block b;
-      b.text = msg.content;
+    // Flash-1214 merges user and tool blocks before processing their
+    // content, retaining a placeholder for unsupported part types.
+    const bool blocks = msg.role == "user" || msg.role == "tool";
+    Block b;
+    const bool allow_images = literal && msg.role == "user" && (!out.tokenizer || out.image);
+    msg.content = content_text(m.find("content"), where, literal && blocks, allow_images ? &b.images : nullptr);
+    constexpr std::string_view image = Dsv41Prompt::kImage;
+    if (literal && msg.content.find(image) != std::string::npos)
+      refuse(where + ".content contains an image placeholder");
+    if (blocks) {
+      b.text = std::move(msg.content);
+      b.tool_result = msg.role == "tool";
+      if (const auto* id = m.find("tool_call_id"); b.tool_result && id && id->is_string())
+        b.tool_use_id = std::string(id->as_string());
       msg.blocks.push_back(std::move(b));
       msg.has_blocks = true;
     } else if (msg.role == "assistant") {
-      msg.content = content_text(content, where);
       if (const minijson::Value* rc = m.find("reasoning_content"); rc && rc->is_string()) {
         msg.has_reasoning = true;
         msg.reasoning = std::string(rc->as_string());
+        if (literal && msg.reasoning.find(image) != std::string::npos)
+          refuse(where + ".reasoning_content contains an image placeholder");
       }
       if (const minijson::Value* calls = m.find("tool_calls"); calls && calls->is_array())
         for (size_t k = 0; k < calls->items().size(); ++k)
           msg.calls.push_back(parse_tool_call(calls->items()[k], where + ".tool_calls[" + std::to_string(k) + "]"));
-    } else if (msg.role == "tool") {
-      Block b;
-      b.tool_result = true;
-      b.text = tool_result_text(content, where);
-      if (const minijson::Value* id = m.find("tool_call_id"); id && id->is_string()) b.tool_use_id = std::string(id->as_string());
-      msg.blocks.push_back(std::move(b));
-      msg.has_blocks = true;
-    } else {
+    } else if (msg.role != "system") {
       refuse(where + ": unknown role '" + msg.role + "' (system, user, assistant, tool)");
     }
     raw.push_back(std::move(msg));
@@ -451,43 +530,56 @@ std::string Dsv41Prompt::render(const minijson::Value& globals) {
 
   // ---- render ---------------------------------------------------------------------
   const int last_user = find_last_user_index(msgs);
-  const std::string D = kDsml;
-  std::string prompt = kBos;
+  out.control(Dsv41Prompt::kBos);
   for (size_t index = 0; index < msgs.size(); ++index) {
     const Msg& m = msgs[index];
-    std::string effort;
+    if (m.role == "system" || (index == 0 && thinking)) out.control(Dsv41Prompt::kSystem);
     if (index == 0 && thinking)
-      effort = "Reasoning Effort: " + std::to_string(budget) +
-               " (range 1-100, the higher the value, the more thorough the reasoning)\n\n";
-    std::string out;
-    if (index == 0 && (!effort.empty() || m.role == "system")) out += kSystem;
-    out += effort;
+      out.text += "Reasoning Effort: " + std::to_string(budget) +
+                  " (range 1-100, the higher the value, the more thorough the reasoning)\n\n";
     if (m.role == "system") {
-      if (index > 0) out += kSystem;
-      out += m.content;
-      if (m.tools) out += "\n\n" + render_tools(*m.tools);
+      out.text += m.content;
+      if (m.tools) {
+        out.text += "\n\n";
+        render_tools(out, *m.tools);
+      }
     } else if (m.role == "user") {
-      out += kUser;
+      out.control(Dsv41Prompt::kUser);
       bool first = true;
       for (const Block& b : m.blocks) {
-        if (!first) out += "\n\n";
+        if (!first) out.text += "\n\n";
         first = false;
-        out += b.tool_result ? "<tool_result>" + b.text + "</tool_result>" : b.text;
+        if (b.tool_result) out.text += "<tool_result>";
+        size_t begin = 0;
+        for (const auto& part : b.images) {
+          out.text.append(b.text, begin, part.offset - begin);
+          begin = part.offset;
+          out.control(Dsv41Prompt::kImage);
+          if (out.tokenizer) {
+            const int count = out.image(*part.url, part.field, out.ids.size() - 1);
+            if (count <= 0) refuse("empty image span");
+            out.ids.insert(out.ids.end(), count - 1, out.ids.back());
+          }
+        }
+        out.text.append(b.text, begin);
+        if (b.tool_result) out.text += "</tool_result>";
       }
     } else if (m.role == "assistant") {
-      std::string tc;
-      if (!m.calls.empty()) {
-        std::string calls;
-        for (size_t i = 0; i < m.calls.size(); ++i) {
-          if (i) calls += "\n";
-          calls += render_call(m.calls[i]);
-        }
-        tc = "\n\n<" + D + " calls>\n" + calls + "\n</" + D + " calls>";
+      if (thinking && (!effective_drop || static_cast<int>(index) > last_user)) {
+        out.assistant(m.reasoning);
+        out.control(Dsv41Prompt::kThinkClose);
       }
-      std::string thinking_part;
-      if (thinking && (!effective_drop || static_cast<int>(index) > last_user))
-        thinking_part = m.reasoning + kThinkClose;
-      out += thinking_part + m.content + tc + kEos;
+      out.assistant(m.content);
+      if (!m.calls.empty()) {
+        out.text += "\n\n";
+        out.dsml("calls>\n");
+        for (const auto& call : m.calls) {
+          render_call(out, call);
+          out.text += "\n";
+        }
+        out.dsml("calls>", true);
+      }
+      out.control(Dsv41Prompt::kEos);
     } else {
       refuse("unknown role after preprocessing: " + m.role);
     }
@@ -496,14 +588,30 @@ std::string Dsv41Prompt::render(const minijson::Value& globals) {
     const bool followed_by_other =
         index + 1 < msgs.size() && msgs[index + 1].role != "assistant";
     if (!followed_by_other && (m.role == "user" || (m.role == "system" && index > 0))) {
-      out += kAssistant;
-      if (!effective_drop && thinking) out += kThinkOpen;
-      else if (effective_drop && thinking && static_cast<int>(index) >= last_user) out += kThinkOpen;
-      else out += kThinkClose;
+      out.control(Dsv41Prompt::kAssistant);
+      const bool open = thinking && (!effective_drop || static_cast<int>(index) >= last_user);
+      out.control(open ? Dsv41Prompt::kThinkOpen : Dsv41Prompt::kThinkClose);
     }
-    prompt += out;
   }
-  return prompt;
+}
+
+}  // namespace
+
+std::string Dsv41Prompt::render(const minijson::Value& globals, Encoding encoding) {
+  Prompt out;
+  build_prompt(out, globals, encoding);
+  return std::move(out.text);
+}
+
+std::vector<int64_t> Dsv41Prompt::encode(const Tokenizer& tok, const minijson::Value& globals, Encoding encoding,
+                                        const ImageHandler& image) {
+  if (encoding == Encoding::kLegacy) return tok.encode(render(globals));
+  Prompt out;
+  out.tokenizer = &tok;
+  out.image = image;
+  build_prompt(out, globals, encoding);
+  out.flush();
+  return std::move(out.ids);
 }
 
 std::string Dsv41Prompt::qualified_tool_name(const minijson::Value& tool) { return qualified_tool_name_of(tool); }
