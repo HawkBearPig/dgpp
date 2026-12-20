@@ -10,7 +10,7 @@ import hashlib
 import json
 from pathlib import Path
 
-from bench_stream import GLIMMER_MODEL, probe_messages
+from bench_stream import GLIMMER_MODELS, probe_messages
 from cluster_doctor import cache_root, cached_snapshot, checkpoint_text_asset
 from qwen_yarn_release_check import Lane, filler, save_record
 from site_env import cache_environment
@@ -25,7 +25,7 @@ def make_prompt(tokenizer, target, tag, seed, model=None):
         identity = hashlib.sha256(f'{tag}:{seed}'.encode()).hexdigest()[:12]
         return f'Context {identity}. Write numbers 1 through 200, one per line.'
     # Distinguish buckets before a long shared tag can fill a KV block.
-    identity = f"bucket {target}, {tag}" if model == GLIMMER_MODEL else f"{tag}, bucket {target}"
+    identity = f"bucket {target}, {tag}" if model in GLIMMER_MODELS else f"{tag}, bucket {target}"
     prefix = f"Context measurement {identity}.\n"
     suffix = ("\nWrite a numbered list describing the first 200 parcels and their cities. "
               "Continue until you have listed all 200.")

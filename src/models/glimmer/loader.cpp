@@ -38,12 +38,12 @@ std::string layer_prefix(int i) {
 }
 
 void add_matrix(std::vector<GlimmerTensor>& t, const std::string& base, int n, int k,
-                bool mlp = false) {
+                bool mlp = false, bool w4a16 = false) {
   t.push_back({base + ".weight", DType::U8, {n, k / 2}});
   t.push_back({base + ".weight_scale", DType::F8_E4M3, {n, k / 16}});
   t.push_back({base + ".weight_scale_2", DType::F32,
                mlp ? std::vector<int64_t>{} : std::vector<int64_t>{1}});
-  if (mlp) t.push_back({base + ".input_scale", DType::F32, {}});
+  if (mlp && !w4a16) t.push_back({base + ".input_scale", DType::F32, {}});
 }
 
 float scalar(const LoaderTensorMap& tensors, const std::string& name) {
@@ -74,6 +74,27 @@ GlimmerConfig GlimmerConfig::load(const std::string& dir) {
   c.num_attention_heads = dim(t, "num_attention_heads", 128);
   c.num_key_value_heads = dim(t, "num_key_value_heads", 128);
   c.vocab_size = dim(t, "vocab_size");
+  // The mixed-precision layer map distinguishes the weight-only export
+  // from running the official NVFP4 checkpoint with BF16 activations.
+  if (const auto* map = quant.find("quantized_layers")) {
+    const bool embed = map->find(prefix + "embed_tokens") != nullptr;
+    require(map->is_object() && embed == (map->find("lm_head") != nullptr),
+            "embedding and head must use the same precision");
+    c.w4a16 = !embed;
+    if (c.w4a16) {
+      for (int l = 0; l < c.num_hidden_layers; ++l) {
+        for (const char* proj : {"self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj",
+                                 "self_attn.gate_proj", "self_attn.o_proj", "mlp.gate_proj",
+                                 "mlp.up_proj", "mlp.down_proj"}) {
+          const auto key = layer_prefix(l) + proj;
+          const auto* entry = map->find(key);
+          require(entry && entry->at("quant_algo").as_string() == "W4A16_NVFP4" &&
+                      dim(*entry, "group_size") == 16,
+                  "expected W4A16_NVFP4 group 16 for " + key);
+        }
+      }
+    }
+  }
   c.sliding_window = dim(t, "sliding_window");
   c.max_position_embeddings = dim(t, "max_position_embeddings");
   c.eps = positive(t, "rms_norm_eps");
@@ -176,16 +197,21 @@ std::vector<GlimmerTensor> GlimmerLoaderFamily::layer_table(const Config& c, int
   add_matrix(t, a + "v_proj", K, H);
   add_matrix(t, a + "gate_proj", Q, H);
   add_matrix(t, a + "o_proj", H, Q);
-  add_matrix(t, p + "mlp.gate_proj", c.intermediate_size, H, true);
-  add_matrix(t, p + "mlp.up_proj", c.intermediate_size, H, true);
-  add_matrix(t, p + "mlp.down_proj", H, c.intermediate_size, true);
+  add_matrix(t, p + "mlp.gate_proj", c.intermediate_size, H, true, c.w4a16);
+  add_matrix(t, p + "mlp.up_proj", c.intermediate_size, H, true, c.w4a16);
+  add_matrix(t, p + "mlp.down_proj", H, c.intermediate_size, true, c.w4a16);
   return t;
 }
 
 std::vector<GlimmerTensor> GlimmerLoaderFamily::global_table(const Config& c) {
   std::vector<Expected> t{{prefix + "norm.weight", DType::BF16, {c.hidden_size}}};
-  add_matrix(t, prefix + "embed_tokens", c.vocab_size, c.hidden_size);
-  add_matrix(t, "lm_head", c.vocab_size, c.hidden_size);
+  if (c.w4a16) {
+    t.push_back({prefix + "embed_tokens.weight", DType::BF16, {c.vocab_size, c.hidden_size}});
+    t.push_back({"lm_head.weight", DType::BF16, {c.vocab_size, c.hidden_size}});
+  } else {
+    add_matrix(t, prefix + "embed_tokens", c.vocab_size, c.hidden_size);
+    add_matrix(t, "lm_head", c.vocab_size, c.hidden_size);
+  }
   return t;
 }
 
@@ -210,27 +236,29 @@ void GlimmerLoaderFamily::check_sources(const Config& c, const LoaderTensorMap& 
   for (int l = 0; l < c.num_hidden_layers; ++l) {
     const auto p = layer_prefix(l);
     const auto a = p + "self_attn.";
-    const float q = scalar(t, a + "q_proj.weight_scale_2");
-    for (const char* m : {"k_proj", "v_proj", "gate_proj"})
-      require(scalar(t, a + m + ".weight_scale_2") == q, "QKVG scales differ at " + p);
-    require(scalar(t, p + "mlp.gate_proj.input_scale") == scalar(t, p + "mlp.up_proj.input_scale"),
-            "gate and up activation scales differ at " + p);
+    if (!c.w4a16) {
+      const float q = scalar(t, a + "q_proj.weight_scale_2");
+      for (const char* m : {"k_proj", "v_proj", "gate_proj"})
+        require(scalar(t, a + m + ".weight_scale_2") == q, "QKVG scales differ at " + p);
+      require(scalar(t, p + "mlp.gate_proj.input_scale") == scalar(t, p + "mlp.up_proj.input_scale"),
+              "gate and up activation scales differ at " + p);
+    }
     for (const auto& e : layer_table(c, l))
       if (e.dtype == DType::F32) scalar(t, e.name);
   }
 }
 
 bool GlimmerLoaderFamily::digest_included(const Expected& e) {
-  return e.dtype == DType::BF16 || e.dtype == DType::F32 ||
+  return (e.dtype == DType::BF16 && e.name != "lm_head.weight") || e.dtype == DType::F32 ||
          e.name.starts_with(prefix + "embed_tokens.");
 }
 
 // The same row/column slice operates on codes and scale bytes. Q, K, V
-// and the output gate share a validated divisor and one destination.
+// and the output gate share one destination, with per-panel scales on W4A16.
 struct GlimmerLoaderFamily::Builder : WeightBuilder<Expected> {
   const Geometry& geo;
   GlimmerLayer& layer;
-  bool native;
+  bool native, w4a16;
   Builder(const Config& c, const Geometry& g, const std::vector<Expected>& table_,
           const std::unordered_map<std::string, const Expected*>& by_name_, LayerBump& b,
           GlimmerLayer& out, const LoaderTensorMap& tensors_, std::vector<DequantJob>& jobs_,
@@ -239,7 +267,7 @@ struct GlimmerLoaderFamily::Builder : WeightBuilder<Expected> {
                       who_name()),
         geo(g),
         layer(out),
-        native(c.native) {}
+        native(c.native), w4a16(c.w4a16) {}
   static const char* who_name() { return GlimmerLoaderFamily::who(); }
   bool replicated(const Expected& e) const override { return digest_included(e); }
 
@@ -247,10 +275,12 @@ struct GlimmerLoaderFamily::Builder : WeightBuilder<Expected> {
     std::string name;
     int row, rows, col = 0;
   };
-  Fp4Matrix matrix(int k, std::initializer_list<Slice> slices, bool pack = false) {
+  template <bool WeightOnly = false>
+  auto matrix(int k, std::initializer_list<Slice> slices, bool pack = false) {
     int n = 0;
     for (const auto& s : slices) n += s.rows;
-    auto* scale = static_cast<float*>(bump.alloc(sizeof(float)));
+    const int factors = WeightOnly ? n / 64 : 1;
+    auto* scale = static_cast<float*>(bump.alloc(factors * sizeof(float)));
     auto plane = [&](const char* suffix, int divisor) {
       const size_t width = static_cast<size_t>(k / divisor);
       auto* dst = static_cast<uint8_t*>(bump.alloc(width * n));
@@ -264,7 +294,7 @@ struct GlimmerLoaderFamily::Builder : WeightBuilder<Expected> {
           const auto& t = source(e.name);
           const auto* src = static_cast<const uint8_t*>(t.data) + stride * s.row + s.col / divisor;
           auto* p = bump.host(dst) + at;
-          if (pack) {
+          if (WeightOnly || pack) {
             if (divisor == 2)
               pack_dense_nvfp4_plane<64>(p, src, stride, s.rows, k);
             else
@@ -280,10 +310,23 @@ struct GlimmerLoaderFamily::Builder : WeightBuilder<Expected> {
       }
       return dst;
     };
-    const auto& eg = expected(slices.begin()->name + ".weight_scale_2");
-    if (copy) *bump.host(scale) = 1.f / scalar(tensors, eg.name);
-    note_read(eg, sizeof(float));
-    return {plane(".weight", 2), plane(".weight_scale", 16), scale, n, k};
+    if constexpr (WeightOnly) {
+      int panel = 0;
+      for (const auto& s : slices) {
+        require(s.rows % 64 == 0 && k % 128 == 0, "invalid W4A16 panel dimensions");
+        const auto& eg = expected(s.name + ".weight_scale_2");
+        if (copy)
+          std::fill_n(bump.host(scale) + panel, s.rows / 64, scalar(tensors, eg.name));
+        note_read(eg, sizeof(float));
+        panel += s.rows / 64;
+      }
+      return GlimmerW4A16{plane(".weight", 2), plane(".weight_scale", 16), scale, n, k};
+    } else {
+      const auto& eg = expected(slices.begin()->name + ".weight_scale_2");
+      if (copy) *bump.host(scale) = 1.f / scalar(tensors, eg.name);
+      note_read(eg, sizeof(float));
+      return Fp4Matrix{plane(".weight", 2), plane(".weight_scale", 16), scale, n, k};
+    }
   }
 
   void build_layer(int l) {
@@ -296,14 +339,21 @@ struct GlimmerLoaderFamily::Builder : WeightBuilder<Expected> {
     const int h = static_cast<int>(expected(p + "input_layernorm.weight").numel());
     const int q = geo.heads * 128, k = geo.kv_heads * 128, i = geo.inter;
     const auto a = p + "self_attn.";
-    layer.qkvg = matrix(h, {{a + "q_proj", rank * q, q},
-                            {a + "k_proj", geo.kv_begin * 128, k},
-                            {a + "v_proj", geo.kv_begin * 128, k},
-                            {a + "gate_proj", rank * q, q}});
-    layer.o = matrix(q, {{a + "o_proj", 0, h, rank * q}});
-    layer.gate = matrix(h, {{p + "mlp.gate_proj", rank * i, i}}, native);
-    layer.up = matrix(h, {{p + "mlp.up_proj", rank * i, i}}, native);
-    layer.down = matrix(i, {{p + "mlp.down_proj", 0, h, rank * i}}, native);
+    auto bind = [&]<bool WeightOnly>(auto& dst) {
+      dst.qkvg = matrix<WeightOnly>(h, {{a + "q_proj", rank * q, q},
+                                        {a + "k_proj", geo.kv_begin * 128, k},
+                                        {a + "v_proj", geo.kv_begin * 128, k},
+                                        {a + "gate_proj", rank * q, q}});
+      dst.o = matrix<WeightOnly>(q, {{a + "o_proj", 0, h, rank * q}});
+      dst.gate = matrix<WeightOnly>(h, {{p + "mlp.gate_proj", rank * i, i}}, native);
+      dst.up = matrix<WeightOnly>(h, {{p + "mlp.up_proj", rank * i, i}}, native);
+      dst.down = matrix<WeightOnly>(i, {{p + "mlp.down_proj", 0, h, rank * i}}, native);
+    };
+    if (w4a16) {
+      bind.template operator()<true>(layer.w4);
+      return;
+    }
+    bind.template operator()<false>(layer);
     layer.input_scale = load_f32(p + "mlp.gate_proj.input_scale");
     layer.down_scale = load_f32(p + "mlp.down_proj.input_scale");
   }
@@ -321,8 +371,13 @@ void GlimmerLoaderFamily::build_globals(const Config& c, const Geometry& geo,
   std::vector<PackJob> packs;
   Builder b(c, geo, table, names, bump, unused, tensors, jobs, packs, !bump.counting);
   out.norm = b.load_bf16(prefix + "norm.weight");
-  out.embed = b.matrix(c.hidden_size, {{prefix + "embed_tokens", 0, c.vocab_size}});
-  out.head = b.matrix(c.hidden_size, {{"lm_head", geo.lm_vocab_begin, geo.lm_vocab_count}});
+  if (c.w4a16) {
+    out.bf16_embed = b.load_bf16(prefix + "embed_tokens.weight", true);
+    out.bf16_head = b.load_bf16_rows("lm_head.weight", geo.lm_vocab_begin, geo.lm_vocab_count, true);
+  } else {
+    out.embed = b.matrix(c.hidden_size, {{prefix + "embed_tokens", 0, c.vocab_size}});
+    out.head = b.matrix(c.hidden_size, {{"lm_head", geo.lm_vocab_begin, geo.lm_vocab_count}});
+  }
   bytes += b.source_bytes;
   verbatim += b.verbatim_bytes;
 }
@@ -337,6 +392,18 @@ size_t GlimmerLoaderFamily::globals_bytes(const Config& c, int rank, int world,
   build_globals(c, Geometry::from_config(c, rank, world, head), {}, b, globals, bytes, verbatim,
                 head);
   return b.cursor;
+}
+
+bool GlimmerConfig::bf12_vocabulary() const {
+  return w4a16 && hidden_size >= kBf12Super && hidden_size % 256 == 0 &&
+         bf12_shape_ok(vocab_size, hidden_size);
+}
+
+size_t GlimmerLoaderFamily::globals_side_bytes(const Config& c, int rank, int world,
+                                               LoaderHeadSharding head) {
+  if (!c.bf12_vocabulary()) return 0;
+  const auto g = Geometry::from_config(c, rank, world, head);
+  return (static_cast<size_t>(c.vocab_size) + g.lm_vocab_count) * c.hidden_size * sizeof(uint16_t);
 }
 
 template class ResidentLayerStream<GlimmerLoaderFamily>;

@@ -8,7 +8,10 @@ import re
 import time
 
 
-GLIMMER_MODEL = "meta-models/Muse-Glimmer-1.5-30B-NVFP4"
+GLIMMER_MODELS = (
+    "meta-models/Muse-Glimmer-1.5-30B-NVFP4",
+    "HawkBearPig/Muse-Glimmer-1.5-30B-NVFP4A16-Hybrid",
+)
 
 
 def probe_messages(model, prompt):
@@ -16,7 +19,7 @@ def probe_messages(model, prompt):
     # Glimmer inserts a cacheable 147-token system turn before user text.
     # Move only the probe's reference sentence into that turn. Preserve the
     # full request text and normal prefix caching on repeated documents.
-    if model == GLIMMER_MODEL:
+    if model in GLIMMER_MODELS:
         for start, split in (("Reference ", ". Summarize the following"),
                              ("Context measurement ", ".\n"),
                              ("Context ", ". Write numbers")):

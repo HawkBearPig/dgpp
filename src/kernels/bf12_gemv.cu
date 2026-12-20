@@ -415,13 +415,13 @@ template <int kSB>
 __global__ void bf12_expand_kernel(const uint8_t* __restrict__ w, const uint32_t* __restrict__ rows,
                                    const uint32_t* __restrict__ esc,
                                    const uint16_t* __restrict__ raw, uint16_t* __restrict__ out,
-                                   int row0, int nrows, int k, size_t row_bytes) {
+                                   int row0, int nrows, int k, size_t row_bytes, const int64_t* ids) {
   dgpp_pdl_wait();
   const int warp = threadIdx.x / 32;
   const int lane = threadIdx.x % 32;
   const int local = blockIdx.x * gemv::kWarps + warp;
   if (local >= nrows) return;
-  const int row = row0 + local;
+  const int row = ids ? static_cast<int>(ids[local]) : row0 + local;
   const Tail tl = tail_of(k);
   const int nsb = tl.nsb;
   const uint8_t* wr = w + static_cast<size_t>(row) * row_bytes;
@@ -658,10 +658,20 @@ void launch_bf12_expand(const Bf12Matrix& w, int row0, int rows, uint16_t* out,
   const size_t rb = bf12_row_bytes(w.k);
   if (four_in_flight(w.k))
     bf12_expand_kernel<4><<<grid, gemv::kThreads, 0, stream>>>(w.packed, w.rows, w.esc, w.raw, out,
-                                                                 row0, rows, w.k, rb);
+                                                                 row0, rows, w.k, rb, nullptr);
   else
     bf12_expand_kernel<2><<<grid, gemv::kThreads, 0, stream>>>(w.packed, w.rows, w.esc, w.raw, out,
-                                                                 row0, rows, w.k, rb);
+                                                                 row0, rows, w.k, rb, nullptr);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+
+void launch_bf12_gather(const Bf12Matrix& w, const int64_t* ids, int rows, uint16_t* out,
+                        cudaStream_t stream) {
+  if (!bf12_gemv_accepts(w, 1) || !ids || !out || !gemv::aligned16(out) || rows <= 0)
+    throw std::invalid_argument("bf12_gather: invalid matrix or rows");
+  const dim3 grid((rows + gemv::kWarps - 1) / gemv::kWarps);
+  bf12_expand_kernel<2><<<grid, gemv::kThreads, 0, stream>>>(
+      w.packed, w.rows, w.esc, w.raw, out, 0, rows, w.k, bf12_row_bytes(w.k), ids);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 

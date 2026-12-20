@@ -12,6 +12,10 @@ query heads. At TP4 each pair of ranks replicates one KV head. The
 residual branches reduce before their centered post-norm. The assistant
 reads the resulting layer outputs and shares the target's paged block
 table. Its candidate screen has no role in target scoring.
+The [NVFP4A16 Hybrid](docs/muse_glimmer_plan.md#nvfp4a16-hybrid)
+retains separate multipliers within the combined attention projection.
+It uses BF16 activations and shares the losslessly packed embedding and
+vocabulary-sharded output head with the assistant.
 
 The attention, weight-placement and state examples below describe
 GLM-5.3-Flash unless another family is named. Qwen's GDN/QSA/GR/PLE

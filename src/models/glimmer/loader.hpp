@@ -1,5 +1,6 @@
 #pragma once
 
+#include "kernels/glimmer.hpp"
 #include "loaders/resident_stream.hpp"
 #include "models/dflash2/dflash2.hpp"
 
@@ -17,8 +18,10 @@ struct GlimmerConfig {
   std::string draft_dir;
   DFlash2Config draft;
   bool native = false, vision = false;
+  bool w4a16 = false;  // BF16 embedding/head, weight-only attention and MLP
   static GlimmerConfig load(const std::string& dir);
   void set_draft(const std::string& dir);
+  bool bf12_vocabulary() const;
   bool local(int l) const { return l % 4 != 3; }
 };
 
@@ -44,12 +47,16 @@ struct GlimmerLayer {
   size_t bytes = 0;
   const uint16_t *pre_attn = nullptr, *post_attn = nullptr, *pre_ffn = nullptr, *post_ffn = nullptr;
   Fp4Matrix qkvg, o, gate, up, down;
+  struct {
+    GlimmerW4A16 qkvg, o, gate, up, down;
+  } w4;
   const float *input_scale = nullptr, *down_scale = nullptr;
 };
 
 struct GlimmerGlobals {
   size_t bytes = 0;
   Fp4Matrix embed, head;
+  const uint16_t *bf16_embed = nullptr, *bf16_head = nullptr;
   const uint16_t* norm = nullptr;
 };
 
@@ -66,7 +73,7 @@ struct GlimmerLoaderFamily {
   using PresentMap = std::unordered_map<std::string, Descriptor>;
   struct Builder;
   static const char* who() { return "Glimmer loader"; }
-  static uint64_t loader_format(const Config& c) { return c.native ? 2 : 1; }
+  static uint64_t loader_format(const Config& c) { return c.w4a16 ? 3 : (c.native ? 2 : 1); }
   static int max_layer(const Config& c) { return c.num_hidden_layers; }
   static int main_layers(const Config& c) { return c.num_hidden_layers; }
   static std::vector<Expected> layer_table(const Config&, int);
@@ -78,7 +85,7 @@ struct GlimmerLoaderFamily {
   static void build_globals(const Config&, const Geometry&, const LoaderTensorMap&, LayerBump&,
                             GlobalsResident&, uint64_t&, uint64_t&, LoaderHeadSharding);
   static size_t globals_bytes(const Config&, int, int, LoaderHeadSharding);
-  static size_t globals_side_bytes(const Config&, int, int, LoaderHeadSharding) { return 0; }
+  static size_t globals_side_bytes(const Config&, int, int, LoaderHeadSharding);
   static size_t extra_resident_bytes(const Config&, int, int) { return 0; }
   static size_t min_staging_bytes() { return 0; }
   static size_t draft_bytes(const Config&, const Geometry&);

@@ -8,8 +8,10 @@ engine settings. See the [configuration reference](configuration.md) for
 settings, defaults and their effects.
 
 The [Muse Glimmer templates](model_cards/Muse-Glimmer-1.5-30B-NVFP4.md)
-use the NVFP4 assistant checkpoint on every rank. Use BF16 KV and native
-activations. The two-bit screen selects proposals for target verification.
+use BF16 KV and the NVFP4 assistant checkpoint on every rank. Use native
+activations for Meta NVFP4. The [NVFP4A16 Hybrid](model_cards/Muse-Glimmer-1.5-30B-NVFP4.md#nvfp4a16-hybrid)
+templates select BF16 activations and lossless BF12 vocabulary storage.
+The two-bit screen selects proposals for target verification.
 Use `reasoning_effort` on chat requests. The template rejects
 `enable_thinking`.
 

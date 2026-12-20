@@ -2,6 +2,7 @@
 
 #include "engine/memory_plan.hpp"
 #include "engine/session_model.hpp"
+#include "kernels/bf12_companions.hpp"
 #include "kernels/draft_head.hpp"
 #include "kernels/moe_launch.hpp"
 #include "kernels/moe_w4a4.hpp"
@@ -134,7 +135,7 @@ class GlimmerModel : public SessionModel<GlimmerModel> {
  private:
   static constexpr int splits = 16;
   struct Workspace {
-    uint16_t *resid, *x, *y, *qkvg, *q, *attention, *gate, *up, *draft_head;
+    uint16_t *resid, *x, *y, *qkvg, *q, *attention, *gate, *up, *draft_head, *expanded;
     float *freq, *m, *l, *partials, *gs;
     uint8_t *codes, *scales;
     MoeExpertView* views;
@@ -156,6 +157,8 @@ class GlimmerModel : public SessionModel<GlimmerModel> {
   KvPool pool_;
   LayerBump arena_;
   Workspace ws_{};
+  Bf12Companions packed_;
+  Bf12Matrix packed_embed_, packed_head_;
   DraftHead screen_;
   CublasLtGemm gemm_;
   DFlash2Drafter df_;
@@ -167,6 +170,9 @@ class GlimmerModel : public SessionModel<GlimmerModel> {
   void apply_image_embeddings(uint16_t*, const RowRun&);
 
   DFlash2CaptureCtx df_capture_ctx() const;
+  void init_vocabulary();
+  void embed(const int64_t* ids, uint16_t* out, int rows);
+  void linear(GlimmerW4A16 w, const uint16_t* in, uint16_t* out, int rows);
   void init_drafter();
   uint16_t* stage(int rows, bool capture);
   void fold(uint16_t* buffer, int rows, bool capture);

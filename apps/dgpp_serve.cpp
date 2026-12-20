@@ -1240,7 +1240,7 @@ struct GlimmerFamily final : ServeFamily {
   GlimmerFamily(const std::string& path, dgpp::LatentFormat fmt, bool native)
       : cfg(dgpp::GlimmerConfig::load(path)), ckpt(path) {
     if (fmt != dgpp::LatentFormat::kBf16) throw std::invalid_argument("Muse Glimmer requires engine.kv_dtype bf16");
-    cfg.native = native;
+    cfg.native = native && !cfg.w4a16;
   }
   const char* name() const override { return "muse_glimmer"; }
   ReasoningEfforts reasoning_efforts() const override { return {{"low", "medium", "high", "xhigh"}, {}}; }

@@ -28,7 +28,7 @@ import threading
 import time
 import statistics
 from datetime import datetime
-from bench_stream import GLIMMER_MODEL, check_class_output, read_completion, phase_metrics
+from bench_stream import GLIMMER_MODELS, check_class_output, read_completion, phase_metrics
 
 AVIFENESH_1214_MODEL = "Avifenesh/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw"
 
@@ -197,7 +197,7 @@ def completion_prompt(prompt_class, task, model=None):
     """Keep the task in prefill. The model must generate the entire answer."""
     if prompt_class == "code":
         return f'"""{task}"""\n\nfrom __future__ import annotations\n\n'
-    if model == GLIMMER_MODEL and prompt_class in ("prose", "math", "chat"):
+    if model in GLIMMER_MODELS and prompt_class in ("prose", "math", "chat"):
         # Complete a visible answer in the checkpoint's own turn format.
         # A generic Markdown heading can lead Glimmer to repeat the task.
         return (f"<|begin_of_text|><|start|>user<|message|>{task}\n\n"

@@ -133,38 +133,39 @@ class ScriptReportsTest(unittest.TestCase):
                     fabric_logprob.load_run(directory, prefill=True)
 
     def test_glimmer_cold_reference_precedes_the_system_boundary(self):
-        system = []
-        for tag in ("n2048-r0", "n2048-r1"):
-            prompt = serve_prefill_probe.prompt_prefix(tag) + "Sample."
-            messages = serve_prefill_probe.probe_messages("meta-models/Muse-Glimmer-1.5-30B-NVFP4", prompt)
-            self.assertEqual([m["role"] for m in messages], ["system", "user"])
-            self.assertEqual(" ".join(m["content"] for m in messages), prompt)
-            system.append(messages[0]["content"])
-            self.assertEqual(serve_prefill_probe.probe_messages("other", prompt),
-                             [{"role": "user", "content": prompt}])
-        self.assertNotEqual(*system)
-        for prompt in (serve_context_matrix.make_prompt(None, 0, "tag", 17),
-                       "Context measurement Muse-1.5, bucket 32768.\nParcel 1"):
-            messages = serve_context_matrix.probe_messages("meta-models/Muse-Glimmer-1.5-30B-NVFP4", prompt)
-            self.assertEqual(messages[0]["role"], "system")
-            self.assertEqual(messages[1]["role"], "user")
-            self.assertEqual(" ".join(m["content"] for m in messages), prompt.replace("\n", " "))
+        for model in serve_prefill_probe.GLIMMER_MODELS:
+            system = []
+            for tag in ("n2048-r0", "n2048-r1"):
+                prompt = serve_prefill_probe.prompt_prefix(tag) + "Sample."
+                messages = serve_prefill_probe.probe_messages(model, prompt)
+                self.assertEqual([m["role"] for m in messages], ["system", "user"])
+                self.assertEqual(" ".join(m["content"] for m in messages), prompt)
+                system.append(messages[0]["content"])
+                self.assertEqual(serve_prefill_probe.probe_messages("other", prompt),
+                                 [{"role": "user", "content": prompt}])
+            self.assertNotEqual(*system)
+            for prompt in (serve_context_matrix.make_prompt(None, 0, "tag", 17),
+                           "Context measurement Muse-1.5, bucket 32768.\nParcel 1"):
+                messages = serve_context_matrix.probe_messages(model, prompt)
+                self.assertEqual(messages[0]["role"], "system")
+                self.assertEqual(messages[1]["role"], "user")
+                self.assertEqual(" ".join(m["content"] for m in messages), prompt.replace("\n", " "))
 
     def test_glimmer_long_tags_follow_the_changing_part_of_cold_prompts(self):
-        model = serve_prefill_probe.GLIMMER_MODEL
-        tag = "long-deployment-name-" * 20
-        client = serve_prefill_probe
-        for value in ("n2048-r0-1", "n2048-r1-2"):
-            prompt = client.prompt_prefix(client.probe_nonce(model, tag, value))
-            first = client.probe_messages(model, prompt)[0]
-            self.assertTrue(first["content"].startswith(f"Reference {value}-"))
-            self.assertEqual(client.probe_nonce("other", tag, value), f"{tag}-{value}")
-        tokenizer = Mock(spec=["encode"])
-        tokenizer.encode.return_value.ids = [1]
-        for target in (32768, 65536):
-            prompt = serve_context_matrix.make_prompt(tokenizer, target, tag, 17, model)
-            first = client.probe_messages(model, prompt)[0]
-            self.assertTrue(first["content"].startswith(f"Context measurement bucket {target},"))
+        for model in serve_prefill_probe.GLIMMER_MODELS:
+            tag = "long-deployment-name-" * 20
+            client = serve_prefill_probe
+            for value in ("n2048-r0-1", "n2048-r1-2"):
+                prompt = client.prompt_prefix(client.probe_nonce(model, tag, value))
+                first = client.probe_messages(model, prompt)[0]
+                self.assertTrue(first["content"].startswith(f"Reference {value}-"))
+                self.assertEqual(client.probe_nonce("other", tag, value), f"{tag}-{value}")
+            tokenizer = Mock(spec=["encode"])
+            tokenizer.encode.return_value.ids = [1]
+            for target in (32768, 65536):
+                prompt = serve_context_matrix.make_prompt(tokenizer, target, tag, 17, model)
+                first = client.probe_messages(model, prompt)[0]
+                self.assertTrue(first["content"].startswith(f"Context measurement bucket {target},"))
 
     def test_prefill_probe_requires_cold_isolated_metric_deltas(self):
         before = {"prompts_prefilled": 2, "prompt_tokens_computed": 100, "prefill_ms": 80.0}

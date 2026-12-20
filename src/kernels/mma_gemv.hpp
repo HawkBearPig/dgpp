@@ -164,6 +164,11 @@ bool mma_gemv_bf12_multi_accepts(const Bf12Matrix& w, const void* act, size_t ac
 bool mma_gemv_bf12_multi_pays(size_t packed_bytes);
 void launch_mma_gemv_bf12_multi(const MmaBf12Problem* problems, int count, bool out_f32, size_t act_stride, int m,
                                 int k, cudaStream_t stream);
+// Vocabulary head with contiguous BF16 activations and F32 output. A
+// verification batch of up to 64 rows streams the packed head once.
+// Larger batches are chunked into independent row groups.
+void launch_mma_gemv_bf12_head(const uint16_t* act, const Bf12Matrix& w, float* out, int rows,
+                               cudaStream_t stream);
 // Two fp8 projections in one decode launch (2026-10-20): the same k, the
 // first segment's width and split for both (pair_ok checks the second
 // would take the same split alone and that each n fills whole blocks), each
