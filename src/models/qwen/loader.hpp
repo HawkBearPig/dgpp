@@ -324,7 +324,7 @@ struct QwenLoaderFamily {
                             LayerResident& out);
   // The extra shard directory and its admission filter (loaders/resident_stream.hpp).
   static std::string extra_shard_dir();
-  static bool admit_extra_tensor(const std::string& name);
+  static bool admit_extra_tensor(const Config&, const std::string& name);
 };
 
 extern template class ResidentLayerStream<QwenLoaderFamily>;

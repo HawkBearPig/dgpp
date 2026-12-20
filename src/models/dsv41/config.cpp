@@ -120,7 +120,76 @@ bool strictly_increasing(const std::vector<int>& v) {
 
 // --- the quantization contract --------------------------------------------
 
-void parse_quantization(const minijson::Value& root, Dsv41TextConfig& c) {
+// The channel-sharded EXL3 export keeps the release quantization metadata
+// for FP8 sites. Its dense map is inclusive (first and last trunk layer).
+// wkv follows wq_a, shared w3 follows w1, and draft wo_a stays FP8.
+void parse_moe_plan(const minijson::Value& qc, const minijson::Value* plan, Dsv41TextConfig& c) {
+  const auto& moe = require(qc, "exl3_moe");
+  if (optional_string(moe, "plan_file", "") != "exl3_moe_plan.json")
+    reject("exl3_moe.plan_file", "expected exl3_moe_plan.json");
+  if (optional_string(moe, "tp_layout", "") != "channels")
+    reject("exl3_moe.tp_layout", "expected channels");
+  if (optional_string(moe, "head", "") != "exl3") reject("exl3_moe.head", "expected exl3");
+  const auto& dense = require(moe, "dense");
+  if (require_int_list(dense, "layers") != std::vector<int>{0, c.num_hidden_layers - 1})
+    reject("exl3_moe.dense.layers", "must span the trunk");
+  const auto& trunk = require(dense, "k");
+  const auto& draft = require(dense, "drafter");
+  auto check_int = [](const minijson::Value& obj, const char* key, int expected) {
+    const auto& item = require(obj, key);
+    if (item.kind() != minijson::Value::Kind::Int || item.as_int() != expected)
+      reject(std::string("exl3_moe.") + key, std::format("expected {}", expected));
+  };
+  check_int(moe, "head_k", 6);
+  check_int(trunk, "attn.wo_a", 6);
+  check_int(draft, "main_proj", 6);
+  for (const auto* group : {&trunk, &draft})
+    for (const char* name : {"attn.wq_a", "attn.wq_b", "attn.wo_b", "ffn.shared_experts.w1", "ffn.shared_experts.w2"})
+      check_int(*group, name, 5);
+  require_absent(draft, "attn.wo_a", "the rank-blocked drafter uses FP8 wo_a");
+  if (!plan || !plan->is_object()) reject("exl3_moe_plan.json", "a rank-blocked EXL3 pack requires its expert plan");
+  if (optional_string(*plan, "format", "") != "exl3_moe_plan")
+    reject("exl3_moe_plan.format", "expected exl3_moe_plan");
+  if (optional_string(*plan, "base_model", "") != "deepseek-ai/DeepSeek-V4.1-Flash-1214")
+    reject("exl3_moe_plan.base_model", "the rank-blocked pack requires deepseek-ai/DeepSeek-V4.1-Flash-1214");
+  if (optional_string(*plan, "codebook", "") != "mul1") reject("exl3_moe_plan.codebook", "expected mul1");
+  check_int(*plan, "version", 1);
+  check_int(*plan, "hidden_size", c.hidden_size);
+  check_int(*plan, "moe_intermediate_size", c.moe_intermediate_size);
+  check_int(*plan, "num_layers", c.num_hidden_layers);
+  check_int(*plan, "num_experts", c.n_routed_experts);
+  if (c.moe_intermediate_size % 256)
+    reject("text_config.moe_intermediate_size", "both rank blocks must contain whole 128-channel rotations");
+  auto layers = [&](const minijson::Value& obj, int begin, int end, int count) {
+    const auto& table = require(obj, "layers");
+    if (!table.is_object() || table.members().size() != static_cast<size_t>(end - begin))
+      reject("exl3_moe_plan.layers", std::format("expected layers {} through {}", begin, end - 1));
+    for (int l = begin; l < end; ++l) {
+      const auto& row = require(table, std::to_string(l));
+      auto bits = [&](const char* key) {
+        const auto digits = require(row, key).as_string();
+        if (digits.size() != static_cast<size_t>(count) || digits.find_first_not_of("2345") != std::string_view::npos)
+          reject(std::format("exl3_moe_plan.layers.{}.{}", l, key), std::format("expected {} widths in 2..5", count));
+        return std::string(digits);
+      };
+      c.exl3.experts.push_back({bits("k"), row.find("k_down") ? bits("k_down") : std::string{}});
+    }
+  };
+  layers(*plan, 0, c.num_hidden_layers, c.n_routed_experts);
+  if (c.num_nextn_predict_layers) {
+    const auto& drafter = require(*plan, "drafter");
+    check_int(drafter, "num_experts", c.dspark_n_routed_experts);
+    layers(drafter, c.num_hidden_layers, c.max_layer(), c.dspark_n_routed_experts);
+  }
+  c.weights_exl3 = true;
+  c.exl3.attn = 5;
+  c.exl3.wo_a = 6;
+  c.exl3.shared.assign(c.max_layer(), 5);
+  c.exl3.head = 6;
+  c.exl3.mtp = 6;
+}
+
+void parse_quantization(const minijson::Value& root, const minijson::Value* widths, Dsv41TextConfig& c) {
   const minijson::Value* qc = root.find("quantization_config");
   if (!qc || qc->is_null())
     reject("quantization_config",
@@ -140,7 +209,9 @@ void parse_quantization(const minijson::Value& root, Dsv41TextConfig& c) {
     c.fp4_block_size = 32;
     return;
   }
-  if (method != "fp8")
+  if (method == "deepseek_v41_exl3")
+    parse_moe_plan(*qc, widths, c);
+  else if (method != "fp8")
     reject("quantization_config.quant_method", "the release's fp8 method and the EXL3 pack are implemented, got '" + method + "'");
   if (const std::string a = optional_string(*qc, "activation_scheme", "dynamic"); a != "dynamic")
     reject("quantization_config.activation_scheme", "only dynamic is implemented, got '" + a + "'");
@@ -172,7 +243,7 @@ void parse_quantization(const minijson::Value& root, Dsv41TextConfig& c) {
 // the Engram wkv widths per Engram layer, and one width each for the
 // attention stack, the indexer wk, the head and everything under mtp.
 void parse_exl3_k_map(const minijson::Value* km, Dsv41TextConfig& c) {
-  if (!c.weights_exl3) return;
+  if (!c.full_exl3()) return;
   if (km == nullptr || !km->is_object())
     reject("exl3_k_map.json",
            "an EXL3 pack needs its exl3_k_map.json beside config.json (the per-layer widths the binding "
@@ -234,6 +305,9 @@ void parse_exl3_k_map(const minijson::Value* km, Dsv41TextConfig& c) {
   for (const auto& [name, b] : {std::pair{"attn_default", c.exl3.attn}, std::pair{"indexer_wk_bits", c.exl3.indexer_wk},
                                 std::pair{"head_bits", c.exl3.head}, std::pair{"mtp_bits", c.exl3.mtp}})
     if (!bits_ok(b)) reject(std::string("exl3_k_map.") + name, "the width must be an integer 1..8");
+}
+
+void check_exl3_geometry(const Dsv41TextConfig& c) {
   // The rotation block: every matrix axis a multiple of 128 (the plan's §2.3).
   auto block = [&](const char* what, int64_t v) {
     if (v % 128 != 0) reject(what, std::format("{} must be a multiple of 128 under the EXL3 format (the rotation block)", v));
@@ -271,7 +345,7 @@ void parse_vision(const minijson::Value& root, Dsv41TextConfig& c) {
 
 }  // namespace
 
-Dsv41TextConfig Dsv41TextConfig::parse(const minijson::Value& root, const minijson::Value* exl3_k_map) {
+Dsv41TextConfig Dsv41TextConfig::parse(const minijson::Value& root, const minijson::Value* widths) {
   if (!root.is_object()) reject("", "root is not an object");
   Dsv41TextConfig c;
   const std::string model_type = optional_string(root, "model_type", "deepseek_v41");
@@ -502,8 +576,9 @@ Dsv41TextConfig Dsv41TextConfig::parse(const minijson::Value& root, const minijs
       reject("text_config.dspark_num_experts_per_tok", "must be in [1, min(dspark_n_routed_experts, 16)]");
   }
 
-  parse_quantization(root, c);
-  parse_exl3_k_map(exl3_k_map, c);
+  parse_quantization(root, widths, c);
+  parse_exl3_k_map(widths, c);
+  if (c.weights_exl3) check_exl3_geometry(c);
   parse_vision(root, c);
   return c;
 }
@@ -511,17 +586,17 @@ Dsv41TextConfig Dsv41TextConfig::parse(const minijson::Value& root, const minijs
 Dsv41TextConfig Dsv41TextConfig::from_json_file(const std::string& path) {
   const std::string json = read_file(path);
   const auto parsed = minijson::parse(json);
-  // An EXL3 pack's k-map sits beside config.json.
   const minijson::Value* qc = parsed.root.find("quantization_config");
-  if (qc && qc->is_object() && optional_string(*qc, "quant_method", "") == "exl3") {
-    const std::filesystem::path km = std::filesystem::path(path).parent_path() / "exl3_k_map.json";
+  const std::string method = qc ? optional_string(*qc, "quant_method", "") : "";
+  if (method == "exl3" || method == "deepseek_v41_exl3") {
+    const char* filename = method == "exl3" ? "exl3_k_map.json" : "exl3_moe_plan.json";
+    const std::filesystem::path km = std::filesystem::path(path).parent_path() / filename;
     if (!std::filesystem::exists(km))
-      reject("exl3_k_map.json", "an EXL3 pack needs its exl3_k_map.json beside config.json (missing from " +
-                                    km.parent_path().string() + ")");
+      reject(filename, "missing EXL3 width map beside config.json in " + km.parent_path().string());
     // The parsed values view the JSON text: keep it alive through parse()
     // (a temporary here left every k-map string dangling on the real pack).
     const std::string kjson = read_file(km.string());
-    const auto kparsed = minijson::parse(kjson);
+    const auto kparsed = minijson::parse_document(kjson);
     return parse(parsed.root, &kparsed.root);
   }
   return parse(parsed.root);

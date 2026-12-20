@@ -14,7 +14,7 @@ import subprocess
 import sys
 
 from cache_sync import activate, peer_cache, sync_snapshot
-from cluster_doctor import cache_root, cached_snapshot, checkpoint_size, require_head, snapshot_size
+from cluster_doctor import ENGRAM_FILES, cache_root, cached_snapshot, require_head, snapshot_size
 from site_env import HF_CACHE_MODES, cache_environment, config_argument, hf_cache_mode, resolve_config, settings
 
 
@@ -29,7 +29,7 @@ def read_token(path):
     return token
 
 
-def download(model, revision, root, *, token=None):
+def download(model, revision, root, *, token=None, allow_patterns=None):
     try:
         from huggingface_hub import snapshot_download
         from huggingface_hub.errors import HfHubHTTPError
@@ -37,8 +37,9 @@ def download(model, revision, root, *, token=None):
         raise ValueError("use .venv/bin/python scripts/download_model.py with requirements-download.txt installed") from error
     try:
         # None preserves the Hub client's HF_TOKEN and saved-login behaviour.
+        options = {"allow_patterns": allow_patterns} if allow_patterns else {}
         return Path(snapshot_download(repo_id=model, revision=revision, cache_dir=str(root),
-                                      max_workers=4, token=token))
+                                      max_workers=4, token=token, **options))
     except HfHubHTTPError as error:
         status = getattr(error.response, "status_code", None)
         if status in (401, 403):
@@ -62,6 +63,7 @@ def main(argv=None):
     parser.add_argument("--activate", action="store_true", help="explicitly select a non-main downloaded revision")
     parser.add_argument("--local-only", action="store_true", help="skip peers for this invocation")
     parser.add_argument("--ngram-table-model", help="local-only: the repository holding the Qwen n-gram table's shards")
+    parser.add_argument("--engram-source", help="local-only: the DeepSeek-V4.1 release supplying Engram shards")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--sync-only", action="store_true", help="use the active snapshot without Hub access, verifying shared or syncing separate caches")
     mode.add_argument("--verify-only", action="store_true", help="check active snapshots locally and over SSH, without downloads or writes")
@@ -80,6 +82,8 @@ def main(argv=None):
     model = cfg["model"] if cfg else args.model
     engine = (cfg or {}).get("engine") or {}
     table_model = engine.get("ngram_table_model") if cfg else args.ngram_table_model
+    engram_source = engine.get("engram_source") if cfg else args.engram_source
+    pack = {"engram": "pack"} if engram_source else {}
     draft_model = engine.get("dflash_model")
     # The server also accepts a local directory. Only Hub IDs are distributed.
     if draft_model and (Path(draft_model).is_dir() or len(draft_model.split("/")) != 2 or
@@ -100,26 +104,37 @@ def main(argv=None):
     token = read_token(args.token_file) if args.token_file and not offline else None
     snapshot = (cached_snapshot(model, root) if offline
                 else download(model, args.revision, root, token=token))
-    size = checkpoint_size(snapshot)
+    size = snapshot_size(snapshot, **pack)
     if args.activate:
-        activate(snapshot)
+        activate(snapshot, **pack)
     if cached_snapshot(model, root).resolve() != snapshot.resolve():
         raise ValueError("another revision is active; use --activate to select the downloaded revision before syncing")
     print(f"Verified on rank 0: {model}, revision {snapshot.name}, {size / 2**30:.1f} GiB of indexed weights", flush=True)
     for rank, host in peers:
         target = f"{cfg['ssh_user']}@{host}"
         if verify_peers:
-            peer_cache(target, model, cfg["node_env"][rank], verify=True, revision=snapshot.name)
+            peer_cache(target, model, cfg["node_env"][rank], verify=True, revision=snapshot.name, **pack)
             print(f"Verified rank {rank} ({host}): revision {snapshot.name}", flush=True)
         else:
-            sync_snapshot(snapshot, target, cfg["node_env"][rank])
+            sync_snapshot(snapshot, target, cfg["node_env"][rank], **pack)
     # A separate draft has a config and weights, but shares the target's
     # tokenizer. An external Qwen n-gram table needs only its shards.
     for repo, label, kind in ((draft_model, "draft", {"draft": True}),
-                              (table_model, "n-gram table", {"shards_only": True})):
+                              (table_model, "n-gram table", {"shards_only": True}),
+                              (engram_source, "Engram source", {"engram": "source"})):
         if not repo:
             continue
-        companion = cached_snapshot(repo, root) if offline else download(repo, "main", root, token=token)
+        if offline:
+            companion = cached_snapshot(repo, root)
+        elif kind.get("engram"):
+            # Keep the active base revision, including its generated sidecar.
+            # Fetch only the two Engram shards and metadata used by this pack.
+            revision = "main"
+            if (root / ("models--" + repo.replace("/", "--")) / "refs/main").is_file():
+                revision = cached_snapshot(repo, root).name
+            companion = download(repo, revision, root, token=token, allow_patterns=sorted(ENGRAM_FILES))
+        else:
+            companion = download(repo, "main", root, token=token)
         size = snapshot_size(companion, **kind)
         if cached_snapshot(repo, root).resolve() != companion.resolve():
             raise ValueError(f"another revision of the {label} repository is active; activate it before syncing")

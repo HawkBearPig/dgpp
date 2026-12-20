@@ -920,8 +920,8 @@ struct Dsv41Family final : ServeFamily {
     dgpp::Dsv41LayerStream::set_resident_image_dir(dgpp::resident_image_dir());
     if (cfg.weights_exl3 && dgpp::Dsv41LayerStream::engram_source_dir().empty())
       throw std::invalid_argument(
-          "the EXL3 pack ships no Engram tables: set engine.engram_source to the base release "
-          "(deepseek-ai/DeepSeek-V4.1-Flash-1017) whose shards hold them (docs/deepseek_v41_flash_exl3_plan.md §1.3)");
+          std::string("EXL3 requires the matching base release's Engram shards. Set engine.engram_source to "
+                      "deepseek-ai/DeepSeek-V4.1-Flash-") + (cfg.rank_blocked_exl3() ? "1214" : "1017"));
     if (cfg.weights_exl3 && dgpp::Dsv41Model::default_prefill_act_native())
       throw std::invalid_argument(
           "engine.prefill_activations native is the DeepSeek release's recipe (fp8 activations in front of its fp8 and "
@@ -4287,6 +4287,17 @@ int main(int argc, char** argv) {
                      family->name());
       return 1;
     }
+    // 1017 and 1214 have identical configs, tokenizer files and Engram
+    // tensor shapes. The repository ID or upstream encoder distinguishes
+    // the 1214 snapshot before the loader can mix their learned weights.
+    const auto* flash = dynamic_cast<const Dsv41Family*>(family.get());
+    const bool rank_blocked_flash = flash && flash->cfg.rank_blocked_exl3();
+    if (rank_blocked_flash &&
+        dgpp::text::Dsv41Prompt::encoding_for_checkpoint(dgpp::Dsv41LayerStream::engram_source_dir(), engram_source) !=
+            dgpp::text::Dsv41Prompt::Encoding::kLiteral) {
+      DGPP_LOG_ERROR("the rank-blocked EXL3 pack requires engine.engram_source deepseek-ai/DeepSeek-V4.1-Flash-1214");
+      return 1;
+    }
     if (std::string(family->name()) != "deepseek_v41" && prefill != "bounded")
       DGPP_LOG_WARN("serve: --prefill {} applies to the DeepSeek-V4.1 family only; the {} family prefills every layer",
                     prefill, family->name());
@@ -4554,7 +4565,7 @@ int main(int argc, char** argv) {
     // scheduled depth options (configure_verify_schedule).
     // A per-request schedule waits for confidence near the
     // previous replay's end. Share one graph per shape across both events.
-    const bool reuse_graphs = (ergo_family || dynamic_cast<const Dsv41Family*>(family.get()) || nemo) &&
+    const bool reuse_graphs = (ergo_family || flash || nemo) &&
                               mtp_schedule && mtp_schedule_per_request;
     size_t graph_bytes = 0;
     if (decode_graph && family->graph_variant_bytes(!dflash_dir.empty()) > 0) {
@@ -4820,7 +4831,7 @@ int main(int argc, char** argv) {
         // The bus selects two-stage reductions by message size and rails.
         const bool glimmer = dynamic_cast<const GlimmerFamily*>(family.get()) != nullptr;
         if (nemo || glimmer) bus_options.write_two_stage = bus_options.write_trailer_wait && world == 4;
-        if (const auto* flash = dynamic_cast<const Dsv41Family*>(family.get()))
+        if (flash)
           bus_options.write_two_stage = bus_options.write_trailer_wait && world == 4 &&
                                         flash->cfg.hidden_size == 5120 && flash->cfg.num_hidden_layers == 40;
         bus_options.pair_bulk_segments = ((nemo || glimmer) && (partitioned_bus || bus_options.write_two_stage)) ||
@@ -5041,9 +5052,13 @@ int main(int argc, char** argv) {
                                                     mtp_schedule_min_depth,
                                                     static_cast<float>(mtp_schedule_base_ms), mtp_schedule_adapt,
                                                     mtp_schedule_options, mtp_schedule_max_live);
-            if (mtp_schedule_per_request)
-              graph_engine->configure_schedule_per_request(true, reuse_graphs,
-                                                           world == 4 && !mtp_schedule_best_option);
+            if (mtp_schedule_per_request) {
+              // For the TP2 rank-blocked pack, also narrow the next DSpark
+              // proposal block on short scalar passes. The graph engine
+              // checks the confidence head and available depth.
+              const bool adapt = world == 4 || (world == 2 && rank_blocked_flash);
+              graph_engine->configure_schedule_per_request(true, reuse_graphs, adapt && !mtp_schedule_best_option);
+            }
             graph_engine->set_schedule_best_option(mtp_schedule_best_option);
             if (mtp_schedule_best_option)
               DGPP_LOG_INFO("rank {}: between the recorded verify depths a step takes the one of the largest expected "

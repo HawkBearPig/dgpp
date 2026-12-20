@@ -152,8 +152,10 @@ Sync-only and verify-only do not require Hugging Face packages or internet
 access. For a disconnected head with an empty cache, see the source project's
 [offline preparation guide](https://github.com/HawkBearPig/dgpp/blob/master/docs/getting-started.md#offline-preparation).
 
-For **DeepSeek-V4.1-Flash-1214**, prepare the Engram metadata once per
-snapshot on rank 0. The tool writes `dgpp_engram_tables.json` beside the
+For **DeepSeek-V4.1-Flash-1214**, including the
+[Avifenesh EXL3 2.8 bpw](https://github.com/HawkBearPig/dgpp/blob/master/docs/model_cards/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw.md)
+deployment, prepare the Engram metadata once per base snapshot on rank 0.
+The tool writes `dgpp_engram_tables.json` beside the
 weights. If the file already exists, add `--check` to the tool command to
 verify it without writing. The last command distributes the file to
 separate caches or verifies the shared snapshot.

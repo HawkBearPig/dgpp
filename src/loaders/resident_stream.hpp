@@ -92,14 +92,15 @@ inline int preload_worker_count(int requested, int layers) {
 
 namespace detail {
 // A family may declare `static std::string extra_shard_dir()` and
-// `static bool admit_extra_tensor(const std::string&)` (the Qwen n-gram
+// `static bool admit_extra_tensor(const Config&, const std::string&)` (the Qwen n-gram
 // table from another snapshot); the stream scans that directory only when
 // both exist.
 template <class F, class = void>
 struct has_extra_shard_dir : std::false_type {};
 template <class F>
 struct has_extra_shard_dir<F, std::void_t<decltype(F::extra_shard_dir()),
-                                          decltype(F::admit_extra_tensor(std::string{}))>>
+                                          decltype(F::admit_extra_tensor(std::declval<const typename F::Config&>(),
+                                                                          std::string{}))>>
     : std::true_type {};
 }  // namespace detail
 
@@ -316,6 +317,8 @@ ResidentLayerStream<F>::ResidentLayerStream(const Config& cfg, const std::string
       layer_bump_(std::make_unique<LayerBump>()),
       globals_bump_(std::make_unique<LayerBump>()) {
   namespace fs = std::filesystem;
+  std::string extra;
+  if constexpr (detail::has_extra_shard_dir<F>::value) extra = F::extra_shard_dir();
   std::vector<fs::path> shard_paths;
   const fs::path index_path = fs::path(checkpoint_dir) / "model.safetensors.index.json";
   if (fs::exists(index_path)) {
@@ -334,9 +337,19 @@ ResidentLayerStream<F>::ResidentLayerStream(const Config& cfg, const std::string
       named.emplace(m.value.as_string());
     for (const auto& name : named) {
       const fs::path p = fs::path(checkpoint_dir) / name;
-      if (!fs::exists(p))
+      if (!fs::exists(p)) {
+        // A repack may retain the original filenames for tensors supplied
+        // by a companion snapshot. Only defer a whole shard if every one
+        // of its entries is eligible. Binding still requires every tensor.
+        if constexpr (detail::has_extra_shard_dir<F>::value) {
+          const auto& entries = index.root.at("weight_map").members();
+          if (!extra.empty() && std::all_of(entries.begin(), entries.end(), [&](const auto& m) {
+                return m.value.as_string() != name || F::admit_extra_tensor(cfg_, m.key);
+              })) continue;
+        }
         throw std::runtime_error(std::string(F::who()) + ": shard '" + name +
                                  "' named by the index is missing from " + checkpoint_dir);
+      }
       shard_paths.push_back(p);
     }
   } else {
@@ -363,7 +376,6 @@ ResidentLayerStream<F>::ResidentLayerStream(const Config& cfg, const std::string
   // checkpoint's own shards did not carry them. Everything else in those
   // shards is ignored — never a duplicate, never unexpected.
   if constexpr (detail::has_extra_shard_dir<F>::value) {
-    const std::string extra = F::extra_shard_dir();
     if (!extra.empty()) {
       if (!fs::is_directory(extra))
         throw std::runtime_error(std::string(F::who()) + ": the extra shard directory is not a directory: " + extra);
@@ -376,7 +388,7 @@ ResidentLayerStream<F>::ResidentLayerStream(const Config& cfg, const std::string
         auto f = SafetensorsFile::open(path.string());
         bool used = false;
         f->for_each([&](const TensorInfo& t) {
-          if (!F::admit_extra_tensor(t.name) || tensors_.count(t.name)) return;
+          if (!F::admit_extra_tensor(cfg_, t.name) || tensors_.count(t.name)) return;
           tensors_.emplace(t.name, &t);
           present.emplace(t.name, typename F::PresentMap::mapped_type{t.dtype, t.shape});
           used = true;

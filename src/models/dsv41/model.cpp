@@ -45,6 +45,7 @@ Csa2Config Dsv41Model::csa2_config(const Dsv41TextConfig& cfg, int tp_world) {
   c.eps = cfg.rms_norm_eps;
   c.tp = tp_world;
   c.exl3 = cfg.weights_exl3;
+  c.compensated_prefill = cfg.rank_blocked_exl3() && tp_world == 2;
   Csa2Config::validate(c);
   return c;
 }
@@ -499,7 +500,7 @@ Dsv41Model::MemoryPlan Dsv41Model::plan_memory(const Dsv41TextConfig& cfg, int m
   const size_t R = static_cast<size_t>(max_requests);
   const size_t H = static_cast<size_t>(cfg.hidden_size);
   const size_t V = static_cast<size_t>(Dsv41LayerStream::lm_vocab_count(cfg, tp_rank, tp_world, head));
-  if (Bf12Companions::enabled()) {
+  if (!cfg.weights_exl3 && Bf12Companions::enabled()) {
     plan.add("bf16 decode packing (the lm head's 12-bit companion)",
              Bf12Companions::planned_bytes(static_cast<int64_t>(V), static_cast<int64_t>(H)));
     if (Bf12Companions::packed_only())
@@ -519,6 +520,12 @@ Dsv41Model::MemoryPlan Dsv41Model::plan_memory(const Dsv41TextConfig& cfg, int m
   }
   const size_t after_weights = plan.total_bytes();
   plan.add("gemm workspace (at least)", size_t{64} << 20);
+  if (cfg.weights_exl3) {
+    const int targets = mtp ? static_cast<int>(cfg.dspark_target_layer_ids.size()) : 1;
+    plan.add("EXL3 vocabulary head and draft projection workspace",
+             std::max(exl3_gemm_ws_bytes_for(static_cast<int>(V), cfg.hidden_size),
+                      exl3_gemm_ws_bytes_for(cfg.hidden_size, targets * cfg.hidden_size)));
+  }
   const Csa2Config c2 = csa2_config(cfg, tp_world);
   const Csa2PoolShape shape = pool_shape(cfg, max_requests, cache_tokens);
   plan.add("csa2 cache pool (fp4_block main KV + index keys on the kv sources, the window rings, the compressor tails)",
@@ -574,7 +581,8 @@ Dsv41Model::MemoryPlan Dsv41Model::plan_memory(const Dsv41TextConfig& cfg, int m
       size_t draft_pinned = 0;
       const size_t draft_dev = MoeLayer::scratch_bytes(draft_cfg, rows, rows, draft_slots, &draft_pinned);
       plan.add("dspark moe scratch (the draft stages' routed chain)", draft_dev, draft_pinned);
-      plan.add("draft head screen (2-bit rotated head copy, scratch)", DraftHead::plan_bytes(static_cast<int>(V), cfg.hidden_size, rows));
+      if (!cfg.weights_exl3)
+        plan.add("draft head screen (2-bit rotated head copy, scratch)", DraftHead::plan_bytes(static_cast<int>(V), cfg.hidden_size, rows));
     }
   }
   if (!cfg.engram_layer_ids.empty())
@@ -1972,8 +1980,8 @@ void Dsv41Model::enqueue_layer(const Dsv41LayerResident& r, int layer, int T, co
 
 int Dsv41Model::prefill_snapshot_suffix(const PrefillCursor& cursor, int64_t begin, int64_t rows,
                                         int64_t budget) const {
-  if (!prefill_bounded_ || !prefill_act_native_ || cfg_.weights_exl3 ||
-      cursor.cuts.empty() || cursor.cuts.back() != begin + rows)
+  const bool can_combine = cfg_.weights_exl3 ? cfg_.rank_blocked_exl3() : prefill_act_native_;
+  if (!prefill_bounded_ || !can_combine || cursor.cuts.empty() || cursor.cuts.back() != begin + rows)
     return 0;
   const int64_t cut = cursor.cuts.back(), tail = cursor.end - cut;
   if (tail <= 0 || tail >= kBlockTokens || cut % kBlockTokens ||

@@ -1,4 +1,5 @@
 #include "kernels/moe_launch.hpp"
+#include "kernels/moe_route_tables.hpp"
 #include "kernels/moe_activation.cuh"
 #include "kernels/moe_pairs.cuh"
 #include "kernels/pdl.cuh"
@@ -1865,9 +1866,10 @@ __global__ void compact_segments_kernel(const MoeSegment* input, MoeSegment* out
 
 // The compact tile list (moe_launch.hpp): one block scans the
 // segments' tile counts and writes every segment's tiles at its offset.
+template <class Tile>
 __global__ void moe_tile_list_kernel(const MoeSegment* __restrict__ segs, int n_segs,
-                                     int tile_rows, MoeTile* __restrict__ tiles,
-                                     int32_t* __restrict__ count) {
+                                     int tile_rows, Tile* __restrict__ tiles,
+                                     int32_t* __restrict__ count, int capacity) {
   dgpp_pdl_wait();
   __shared__ int s_warp[kSegmentThreads / 32];
   int running = 0;
@@ -1877,10 +1879,21 @@ __global__ void moe_tile_list_kernel(const MoeSegment* __restrict__ segs, int n_
     const int mine = (rows + tile_rows - 1) / tile_rows;
     int total = 0;
     const int excl = block_exclusive_scan_int(mine, s_warp, &total);
-    for (int j = 0; j < mine; ++j) tiles[running + excl + j] = MoeTile{e, j * tile_rows};
+    for (int j = 0; j < mine; ++j) {
+      const int offset = j * tile_rows;
+      if constexpr (std::is_same_v<Tile, MoeSegment>) {
+        tiles[running + excl + j] = {segs[e].row0 + offset, min(rows - offset, tile_rows), segs[e].expert};
+      } else {
+        tiles[running + excl + j] = {e, offset};
+      }
+    }
     running += total;
   }
-  if (threadIdx.x == 0) *count = running;
+  if constexpr (std::is_same_v<Tile, MoeSegment>) {
+    for (int i = running + threadIdx.x; i < capacity; i += kSegmentThreads) tiles[i] = {};
+  } else if (threadIdx.x == 0) {
+    *count = running;
+  }
 }
 }  // namespace
 
@@ -1889,7 +1902,15 @@ void launch_moe_tile_list(const MoeSegment* segs, int n_segs, int tile_rows,
   if (!segs || !tiles || !count) throw std::invalid_argument("moe tile list: null pointer");
   if (n_segs < 1 || n_segs > 65535 || tile_rows < 1)
     throw std::invalid_argument("moe tile list: n_segs or tile_rows out of range");
-  moe_tile_list_kernel<<<1, kSegmentThreads, 0, stream>>>(segs, n_segs, tile_rows, tiles, count);
+  moe_tile_list_kernel<<<1, kSegmentThreads, 0, stream>>>(segs, n_segs, tile_rows, tiles, count, 0);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+
+void tile_moe_segments(const MoeSegment* input, int n_segs, int tile_rows, MoeSegment* output,
+                       int capacity, cudaStream_t stream) {
+  if (!input || !output || n_segs < 1 || n_segs > 65535 || tile_rows < 1 || capacity < 1)
+    throw std::invalid_argument("moe tiled segments: invalid table or dimensions");
+  moe_tile_list_kernel<<<1, kSegmentThreads, 0, stream>>>(input, n_segs, tile_rows, output, nullptr, capacity);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 

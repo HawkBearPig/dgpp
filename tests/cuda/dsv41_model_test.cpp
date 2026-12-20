@@ -578,9 +578,8 @@ DGPP_TEST(dsv41_prefill_cuts_follow_forward_capacity) {
   snapshot.position = 8704;
   require(reader.predict_end(model, 8192, 1024) == 8704, "structural cut without a snapshot was crossed");
   reader.snap = &snapshot;
-  // Only native FP8 prefill can combine the snapshot with this suffix.
-  // The EXL3 path must stage the suffix in a separate walk.
-  const int suffix = cfg.weights_exl3 ? 0 : 7;
+  // The original full EXL3 pack uses a shorter live ring.
+  const int suffix = cfg.full_exl3() ? 0 : 7;
   require(reader.predict_end(model, 8192, 1024) == 8704 + suffix, "wrong suffix in next Engram gather");
   require(reader.predict_end(model, 8192, 512) == 8704, "suffix exceeded next chunk budget");
   require(reader.predict_end(model, 8064, 1024) == 8192, "ignored intermediate cut");

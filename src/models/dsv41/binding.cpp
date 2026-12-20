@@ -44,10 +44,13 @@ void add_fp4(TensorList& out, const std::string& base, int64_t rows, int64_t col
 
 // One EXL3 matrix with input width K and output width N at `bits`.
 void add_exl3(TensorList& out, const std::string& base, int64_t K, int64_t N, int bits, Dsv41WeightClass cls,
-              int layer, int expert = -1) {
+              int layer, int expert = -1, bool rank_blocked = false) {
   if (K % 128 != 0 || N % 128 != 0 || bits < 1 || bits > 8)
     throw std::invalid_argument("dsv41 binding: EXL3 K and N must be multiples of 128 at a width 1..8 on " + base);
-  add(out, base + ".trellis", DType::I16, {K / 16, N / 16, 16LL * bits}, cls, layer, expert, Dsv41TensorRole::Exl3Trellis);
+  // The two stored output blocks share one global pair of scale vectors.
+  std::vector<int64_t> shape = rank_blocked ? std::vector<int64_t>{2, K / 16, N / 32, 16LL * bits}
+                                            : std::vector<int64_t>{K / 16, N / 16, 16LL * bits};
+  add(out, base + ".trellis", DType::I16, std::move(shape), cls, layer, expert, Dsv41TensorRole::Exl3Trellis);
   add(out, base + ".suh", DType::F16, {K}, cls, layer, expert, Dsv41TensorRole::Exl3Suh);
   add(out, base + ".svh", DType::F16, {N}, cls, layer, expert, Dsv41TensorRole::Exl3Svh);
   add(out, base + ".mul1", DType::I32, {}, cls, layer, expert, Dsv41TensorRole::Exl3Marker);
@@ -63,16 +66,27 @@ void expect_attention(TensorList& out, const std::string& p, const Dsv41TextConf
   add_bf16(out, p + "kv_norm.weight", {hd}, Dsv41WeightClass::LayerNorm, layer);
   add_f32(out, p + "attn_sink", {heads}, c, layer);
   if (cfg.weights_exl3) {
-    // The pack (docs/deepseek_v41_flash_exl3_plan.md §1.1): every projection
-    // an EXL3 matrix; wo_a as one matrix per output group (slice.g: the
-    // group's heads to its o_lora rows); the compressors and the indexer's
-    // wq_b and wk EXL3 too; weights_proj stored F16.
     const int ab = cfg.exl3_bits_attention(layer);
+    const int wo_a_bits = cfg.exl3_bits_wo_a(layer);
     add_exl3(out, p + "wq_a", H, ql, ab, c, layer);
     add_exl3(out, p + "wq_b", ql, heads * hd, ab, c, layer);
     add_exl3(out, p + "wkv", H, hd, ab, c, layer);
-    for (int g = 0; g < og; ++g) add_exl3(out, p + "wo_a.slice." + std::to_string(g), heads * hd / og, ol, ab, c, layer);
+    if (wo_a_bits) {
+      for (int g = 0; g < og; ++g)
+        add_exl3(out, p + "wo_a.slice." + std::to_string(g), heads * hd / og, ol, wo_a_bits, c, layer);
+    } else {
+      add_fp8(out, p + "wo_a", og * ol, heads * hd / og, c, layer, b);
+    }
     add_exl3(out, p + "wo_b", og * ol, H, ab, c, layer);
+  } else {
+    add_fp8(out, p + "wq_a", ql, H, c, layer, b);
+    add_fp8(out, p + "wq_b", heads * hd, ql, c, layer, b);
+    add_fp8(out, p + "wkv", hd, H, c, layer, b);
+    add_fp8(out, p + "wo_a", og * ol, heads * hd / og, c, layer, b);
+    add_fp8(out, p + "wo_b", H, og * ol, c, layer, b);
+  }
+  if (cfg.full_exl3()) {
+    const int ab = cfg.exl3_bits_attention(layer);
     if (cfg.is_index_source(layer)) {
       const std::string ip = p + "indexer.";
       const int64_t ih = cfg.index_n_heads, id = cfg.index_head_dim;
@@ -91,14 +105,6 @@ void expect_attention(TensorList& out, const std::string& p, const Dsv41TextConf
     }
     return;
   }
-  add_fp8(out, p + "wq_a", ql, H, c, layer, b);
-  add_fp8(out, p + "wq_b", heads * hd, ql, c, layer, b);
-  add_fp8(out, p + "wkv", hd, H, c, layer, b);
-  // wo_a is block-diagonal over the output groups: group g maps its
-  // heads' (heads/og x hd) outputs to ol rows — stored as one
-  // [og * ol, heads * hd / og] matrix.
-  add_fp8(out, p + "wo_a", og * ol, heads * hd / og, c, layer, b);
-  add_fp8(out, p + "wo_b", H, og * ol, c, layer, b);
   if (cfg.is_index_source(layer)) {
     const std::string ip = p + "indexer.";
     const int64_t ih = cfg.index_n_heads, id = cfg.index_head_dim;
@@ -123,18 +129,17 @@ void expect_moe(TensorList& out, const std::string& p, const Dsv41TextConfig& cf
   const int64_t S = cfg.shared_expert_inter();
   const bool draft = cfg.is_draft(layer);
   const int64_t E = draft ? cfg.dspark_n_routed_experts : cfg.n_routed_experts;
+  add(out, p + "gate.weight", cfg.full_exl3() ? DType::F16 : DType::BF16, {E, H}, Dsv41WeightClass::Router, layer);
+  add(out, p + "gate.bias", cfg.full_exl3() ? DType::F16 : DType::F32, {E}, Dsv41WeightClass::Router, layer);
+  if (cfg.vision_present) add_f32(out, p + "gate.bias_vl", {E}, Dsv41WeightClass::Router, layer);
   if (cfg.weights_exl3) {
-    // The pack stores the routers F16 (the bias too); the experts are EXL3
-    // at the layer's routed / shared widths (a draft stage: mtp).
-    add(out, p + "gate.weight", DType::F16, {E, H}, Dsv41WeightClass::Router, layer);
-    add(out, p + "gate.bias", DType::F16, {E}, Dsv41WeightClass::Router, layer);
-    if (cfg.vision_present) add_f32(out, p + "gate.bias_vl", {E}, Dsv41WeightClass::Router, layer);
-    const int rb = cfg.exl3_bits_routed(layer), sb = cfg.exl3_bits_shared(layer);
+    const int sb = cfg.exl3_bits_shared(layer);
     for (int e = 0; e < E; ++e) {
       const std::string ep = p + "experts." + std::to_string(e) + ".";
-      add_exl3(out, ep + "w1", H, I, rb, Dsv41WeightClass::RoutedExpert, layer, e);
-      add_exl3(out, ep + "w2", I, H, rb, Dsv41WeightClass::RoutedExpert, layer, e);
-      add_exl3(out, ep + "w3", H, I, rb, Dsv41WeightClass::RoutedExpert, layer, e);
+      const int gu = cfg.exl3_bits_routed(layer, e), down = cfg.exl3_bits_routed(layer, e, true);
+      add_exl3(out, ep + "w1", H, I, gu, Dsv41WeightClass::RoutedExpert, layer, e, cfg.rank_blocked_exl3());
+      add_exl3(out, ep + "w2", I, H, down, Dsv41WeightClass::RoutedExpert, layer, e);
+      add_exl3(out, ep + "w3", H, I, gu, Dsv41WeightClass::RoutedExpert, layer, e, cfg.rank_blocked_exl3());
     }
     const std::string sp = p + "shared_experts.";
     add_exl3(out, sp + "w1", H, S, sb, Dsv41WeightClass::SharedExpert, layer);
@@ -142,9 +147,6 @@ void expect_moe(TensorList& out, const std::string& p, const Dsv41TextConfig& cf
     add_exl3(out, sp + "w3", H, S, sb, Dsv41WeightClass::SharedExpert, layer);
     return;
   }
-  add_bf16(out, p + "gate.weight", {E, H}, Dsv41WeightClass::Router, layer);
-  add_f32(out, p + "gate.bias", {E}, Dsv41WeightClass::Router, layer);
-  if (cfg.vision_present) add_f32(out, p + "gate.bias_vl", {E}, Dsv41WeightClass::Router, layer);
   for (int e = 0; e < E; ++e) {
     const std::string ep = p + "experts." + std::to_string(e) + ".";
     add_fp4(out, ep + "w1", I, H, Dsv41WeightClass::RoutedExpert, layer, cfg.fp4_block_size, e);
@@ -177,7 +179,7 @@ void expect_engram(TensorList& out, const std::string& p, const Dsv41TextConfig&
       Dsv41TensorRole::TablePayload);
   add(out, ep + "embed.scale", DType::F8_E8M0, {rows, hd / cfg.fp4_block_size}, Dsv41WeightClass::EngramTable,
       layer, -1, Dsv41TensorRole::TableScale);
-  if (cfg.weights_exl3) {
+  if (cfg.full_exl3()) {
     add_exl3(out, ep + "wkv", cfg.engram_width(), static_cast<int64_t>(cfg.hidden_size) * (cfg.hc_mult + 1),
              cfg.exl3_bits_engram(layer), Dsv41WeightClass::Engram, layer);
     add_f32(out, ep + "q_weight", {cfg.hc_mult, cfg.hidden_size}, Dsv41WeightClass::Engram, layer);
@@ -207,8 +209,8 @@ void expect_draft_extras(TensorList& out, const std::string& p, const Dsv41TextC
     add_bf16(out, p + "norm.weight", {H}, Dsv41WeightClass::LayerNorm, layer);
     add_bf16(out, p + "markov_head.embed.weight", {V, R}, c, layer);
     // The pack stores the Markov head and the confidence head F16.
-    add(out, p + "markov_head.head.weight", cfg.weights_exl3 ? DType::F16 : DType::BF16, {V, R}, c, layer);
-    add(out, p + "confidence_head.proj.weight", cfg.weights_exl3 ? DType::F16 : DType::BF16, {1, H + R}, c, layer);
+    add(out, p + "markov_head.head.weight", cfg.full_exl3() ? DType::F16 : DType::BF16, {V, R}, c, layer);
+    add(out, p + "confidence_head.proj.weight", cfg.full_exl3() ? DType::F16 : DType::BF16, {1, H + R}, c, layer);
   }
 }
 
@@ -217,6 +219,19 @@ void expect_draft_extras(TensorList& out, const std::string& p, const Dsv41TextC
 std::string dsv41_layer_prefix(const Dsv41TextConfig& cfg, int layer) {
   if (cfg.is_draft(layer)) return "mtp." + std::to_string(cfg.draft_stage(layer)) + ".";
   return "layers." + std::to_string(layer) + ".";
+}
+
+bool dsv41_external_engram(const Dsv41TextConfig& cfg, const std::string& name) {
+  if (name.find(".engram.") == std::string::npos) return false;
+  for (int layer : cfg.engram_layer_ids) {
+    const auto prefix = dsv41_layer_prefix(cfg, layer) + "engram.";
+    if (!name.starts_with(prefix)) continue;
+    const auto suffix = std::string_view(name).substr(prefix.size());
+    if (suffix == "embed.weight" || suffix == "embed.scale") return true;
+    return cfg.rank_blocked_exl3() &&
+           (suffix == "q_weight" || suffix == "k_weight" || suffix == "wkv.weight" || suffix == "wkv.scale");
+  }
+  return false;
 }
 
 std::vector<Dsv41ExpectedTensor> dsv41_expected_layer_tensors(const Dsv41TextConfig& cfg, int layer) {

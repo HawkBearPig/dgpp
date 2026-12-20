@@ -9,8 +9,7 @@
 //                                       --checkpoint-dir <dir>) [--max-errors N]
 //                    [--engram-source ORG/NAME | --engram-source-dir <dir>]
 // The Engram source is the base release whose shards hold the Engram
-// tables an EXL3 re-pack ships without (engine.engram_source): only the
-// table tensors are taken from it, as the loader admits them.
+// tensors an EXL3 re-pack ships without (engine.engram_source).
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -95,8 +94,6 @@ int run(int argc, char** argv) {
   }
   std::printf("checkpoint: %zu shards, %zu tensors in headers\n", shards.size(), total_tensors);
   if (!engram_dir.empty()) {
-    // The Engram tables from the source checkpoint: the table tensors alone
-    // (name ".engram.embed."), the loader's admission rule.
     std::vector<fs::path> source_shards;
     for (const auto& entry : fs::directory_iterator(engram_dir))
       if (entry.path().extension() == ".safetensors") source_shards.push_back(entry.path());
@@ -105,13 +102,13 @@ int run(int argc, char** argv) {
     for (const auto& shard : source_shards) {
       auto f = dgpp::SafetensorsFile::open(shard.string());
       f->for_each([&](const dgpp::TensorInfo& t) {
-        if (t.name.find(".engram.embed.") == std::string::npos) return;
+        if (!dgpp::dsv41_external_engram(cfg, t.name)) return;
         auto [it, inserted] = present.emplace(t.name, dgpp::Dsv41TensorDesc{t.dtype, t.shape});
-        if (!inserted) throw std::runtime_error(std::format("Engram table '{}' is in both checkpoints", t.name));
+        if (!inserted) throw std::runtime_error(std::format("Engram tensor '{}' is in both checkpoints", t.name));
         ++admitted;
       });
     }
-    std::printf("engram source: %zu shards, %zu table tensors admitted\n", source_shards.size(), admitted);
+    std::printf("engram source: %zu shards, %zu Engram tensors admitted\n", source_shards.size(), admitted);
   }
 
   const dgpp::Dsv41BindReport rep = dgpp::dsv41_validate_text_binding(cfg, present, max_errors);

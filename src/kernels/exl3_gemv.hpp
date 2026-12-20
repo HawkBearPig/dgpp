@@ -15,7 +15,7 @@
 // costs the same weight stream as m = 1. The epilogue rotates the block's
 // 128 outputs per row and scales them by svh. Narrow matrices split the k
 // range across grid.y (fp32 pre-rotation partials in the caller's
-// workspace, one reduce launch that sums in split order and rotates); the
+// workspace, the last block sums in split order and rotates). The
 // split count is a function of (n, k) alone, so a row's chain — its mma
 // accumulation over k in window order, then the split sum — is the same
 // whatever rows ride in the launch, 1..128 (the row-count invariance the
@@ -23,7 +23,9 @@
 // 128 rows (kMT 2, 4, 8 — the 128-row tile since 2026-10-23: a dense
 // prefill site read its weights once per 64 rows, 0.74 s of an 8K
 // prefill), and above 128 rows the launch runs 128-row groups, each with
-// that same chain.
+// that same chain. Large 5- and 6-bit BF16 launches can also distribute
+// the row groups across the grid. Each block then accumulates its own
+// splits in registers with the same boundaries and sum order.
 //
 // The rotated rows are produced once by a small kernel ahead of the GEMV
 // (xh [m, k] fp16 in the workspace: the GEMV's output blocks then stage A
@@ -63,6 +65,11 @@ namespace dgpp {
 // The decode batch bound the split decision is sized for (the workspace
 // check uses it, so the split never depends on the rows in the launch).
 constexpr int kExl3GemvSplitRows = 128;
+
+// Four independent 6-bit [1024,4096] projections over consecutive
+// column groups. Returns false without launching outside the fast path.
+bool launch_exl3_four_groups_bf16(const uint16_t* act, size_t act_stride, const Exl3Matrix* w, uint16_t* out,
+                                  int rows, size_t out_stride, cudaStream_t stream, void* ws, size_t ws_bytes);
 
 void launch_exl3_gemm_bf16(const uint16_t* act, size_t act_stride, const Exl3Matrix& w, uint16_t* out, int m, int n,
                            int k, size_t out_stride, cudaStream_t stream, void* ws = nullptr, size_t ws_bytes = 0);
@@ -121,7 +128,7 @@ void launch_exl3_moe_rotate_slots(const uint16_t* x, size_t x_stride, const int3
 // duplication. n_max: the widest gate width among the views (routed or
 // shared); a run's blocks past its own width return. routed_bits /
 // shared_bits: the compiled (routed, shared) pairs 3/6, 4/6, 6/6, 3/3,
-// 4/4, 8/8, 4/8.
+// 4/4, 8/8, 4/8, 2..5/5, 0/5. Zero selects the width of each routed view.
 void launch_exl3_moe_slot_gate_up_swiglu(const uint16_t* xh_g, const uint16_t* xh_u, size_t xh_stride,
                                          const int32_t* ids, const int32_t* order, const int32_t* runs,
                                          const MoeExpertView* views, int n_max, int k, int routed_bits,
@@ -162,7 +169,7 @@ void launch_exl3_moe_rotate_segments(const uint16_t* act, size_t act_stride, con
                                      uint16_t* xh1, size_t xh_stride, cudaStream_t stream,
                                      const int32_t* src_rows = nullptr, const MoeGatheredRows& gathered = {},
                                      int top_k = 0);
-// bits == 0 selects each expert view's own width (2, 3 or 4).
+// bits == 0 selects each expert view's own width (2 through 5).
 void launch_exl3_moe_grouped_bf16(const uint16_t* xh, size_t xh_stride, const MoeSegment* segs, int n_segs,
                                   int max_rows, const MoeExpertView* views, int which, int bits, uint16_t* out,
                                   size_t out_stride, int n, int k, cudaStream_t stream,

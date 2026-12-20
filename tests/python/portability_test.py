@@ -584,6 +584,7 @@ class PortabilityTest(unittest.TestCase):
             "deepseek-ai/DeepSeek-V4.1-Flash": "deepseek-v4.1-flash_mxfp4-fp8",
             "deepseek-ai/DeepSeek-V4.1-Flash-1017": "deepseek-v4.1-flash-1017_mxfp4-fp8",
             "deepseek-ai/DeepSeek-V4.1-Flash-1214": "deepseek-v4.1-flash-1214_mxfp4-fp8",
+            "Avifenesh/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw": "deepseek-v4.1-flash-1214_exl3-2.8bpw",
             "LibertAIDAI/DeepSeek-V4.1-Flash-1017-EXL3-3.5bpw": "deepseek-v4.1-flash-1017_exl3-3.5bpw",
             "XiaomiMiMo/MiMo-V2.6-Flash-RL": "mimo-v2.6-flash_mxfp4-fp8",
             "deepseek-ai/DeepSeek-V4-Flash-0731": "deepseek-v4-flash_mxfp4-fp8",

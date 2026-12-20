@@ -140,8 +140,8 @@ each node. NFS and SMB destinations are refused. If staging fails, the
 loader stops with an error.
 
 On the first start, each rank copies only its own embedding rows and block
-scales. Allow about 47.2 GiB per node for DeepSeek-V4.1-Flash-1214 on four
-nodes or 19.1 GiB for Qwen4-35B-A3B-FP8 on one node, in addition to the
+scales. Allow about 94.4 GiB per node for DeepSeek-V4.1-Flash-1214 on two
+nodes, 47.2 GiB on four nodes or 19.1 GiB for Qwen4-35B-A3B-FP8 on one node, in addition to the
 resident weight images. DeepSeek-V4.1 maps the local Engram tables.
 Qwen3.8-Flash-Next and Qwen4 map the local file with `engine.ngram_table`
 set to `mmap`, or load it into device memory with `resident`. Models
@@ -500,7 +500,7 @@ during generation. They do not select a different checkpoint unless stated.
 | `engine.embed_sharding` | Full GLM-5.3 and DeepSeek embedding-table placement. `replicated` keeps the full table on every rank. `vocab` divides vocabulary rows among ranks, saving memory but adding communication for token lookups. Other families ignore it. | `replicated` |
 | `engine.ngram_table` | Placement of Qwen3.8-Flash-Next and Qwen4 n-gram embeddings. `resident` keeps them in device-accessible memory. `mmap` reads rows through the host page cache, saving resident memory at the cost of storage access. DeepSeek-V4.1 always maps its Engram tables. See [local n-gram tables](#local-n-gram-tables) to put the backing files on NVMe. | `resident` |
 | `engine.ngram_table_model` | Hugging Face `ORG/NAME` repository supplying the n-gram table when the main Qwen checkpoint omits it, as with the AutoRound hybrid. Only table tensors come from this repository. It must be available in the model cache. | Empty: use the main checkpoint's table |
-| `engine.engram_source` | Hugging Face `ORG/NAME` repository supplying DeepSeek-V4.1's Engram tables when the checkpoint omits them, as the EXL3 re-pack does: the base release (`deepseek-ai/DeepSeek-V4.1-Flash-1017`). Only the table tensors come from this repository, and its Engram sidecar serves when the checkpoint has none. It must be available in the model cache. Refused for other families. | Empty: use the checkpoint's own tables |
+| `engine.engram_source` | Hugging Face `ORG/NAME` of the matching DeepSeek-V4.1 base release. The 1017 EXL3 pack reads the embedding tables from `deepseek-ai/DeepSeek-V4.1-Flash-1017`. [Avifenesh 2.8 bpw](model_cards/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw.md) reads those tables and the Engram projections from `deepseek-ai/DeepSeek-V4.1-Flash-1214`. The downloader fetches shards 47 and 48 with the metadata needed to generate the Engram sidecar. The server uses the source's sidecar if the pack has none. Refused for other families. | Empty uses the checkpoint's own tables |
 | `engine.ngram_cache_keep_mib` | MiB of the first [local mapped table](#local-n-gram-tables) to leave in the OS page cache after staging or verification. Requires `DGPP_NGRAM_CACHE_DIR` to have an effect. Qwen tables in device memory are unaffected. | 0 |
 | `engine.ngram_prestage` | With Qwen's `ngram_table: "mmap"`, and with DeepSeek-V4.1's Engram tables (always mmap'ed), fetch the next prefill chunk's table rows while the current chunk runs: the next chunk's rows are hashed from its host ids behind the current chunk's last tokens and gathered on a side stream; the next chunk takes them when its identity matches. Overlapping the work reduces waiting without changing values (a 32K DeepSeek-V4.1 prefill had 110–160 ms of the gather exposed per 4,096-token chunk). `false` uses sequential staging. | true |
 | `engine.fp8_head` | Qwen FP8 vocabulary-head computation: `gemv` processes rows in chunks; `mma` uses a streaming tensor-core computation. `mma` can improve performance and uses the same head reduction across row counts, but does not remove numerical differences earlier in the model. Requires `dense_weights: "fp8"`; NVFP4 templates select `mma`. | `gemv` |

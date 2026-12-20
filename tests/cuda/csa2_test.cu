@@ -1005,7 +1005,7 @@ DGPP_TEST(csa2_unsplit_prefill_matches_staged_sources_and_finish) {
   std::vector<float> freq(32);
   dgpp::csa2_rope_inv_freq_host(64, 160000., 65536, 16., 32., 1., freq.data());
   auto df = upload(freq), ds = upload(std::vector<float>(64, -0.25f));
-  for (int heads : {16, 64}) {
+  for (int heads : {16, 32, 64}) {
     const size_t n = rows * heads, width = n * D;
     auto q = upload(random_bf16_bits(41 + heads, width, -5, 0));
     DevBuf mm(n * 4), ml(n * 4), mv(width * 4), wm(n * 4), wl(n * 4), wv(width * 4);
@@ -1035,6 +1035,14 @@ DGPP_TEST(csa2_unsplit_prefill_matches_staged_sources_and_finish) {
         dgpp::dsa_attn_prefill_fp8(static_cast<const uint16_t*>(q.p), both ? &main : nullptr, window, rows,
                                     heads, scale, {rows, 0}, floats(ds), positions, floats(df), bytes(out),
                                     bytes(scales), 0);
+        DevBuf expected(width * 2), bf16(width * 2);
+        dgpp::csa2_attn_finish(both ? floats(mm) : nullptr, both ? floats(ml) : nullptr, both ? floats(mv) : nullptr,
+                               both ? 1 : 0, floats(wm), floats(wl), floats(wv), 1, floats(ds), rows, heads,
+                               positions, floats(df), expected.p, 0);
+        dgpp::dsa_attn_prefill_bf16(static_cast<const uint16_t*>(q.p), both ? &main : nullptr, window, rows,
+                                     heads, scale, {rows, 0}, floats(ds), positions, floats(df),
+                                     static_cast<uint16_t*>(bf16.p), 0);
+        require(download<uint16_t>(bf16, width) == download<uint16_t>(expected, width), "unsplit BF16 attention");
         require(download<uint8_t>(ref, width) == download<uint8_t>(out, width), "unsplit attention codes");
         require(download<uint8_t>(ref_scales, width / 32) == download<uint8_t>(scales, width / 32),
                 "unsplit attention scales");
