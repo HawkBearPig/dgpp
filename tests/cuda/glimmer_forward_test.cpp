@@ -95,6 +95,7 @@ void fixture(const std::string& dir) {
 void exercise(const std::string& dir, bool native, const std::string& mode) {
   auto c = GlimmerConfig::load(dir);
   c.native = native;
+  require(c.w4a16 == dir.ends_with("_hybrid"), "weight format detection");
   GlimmerModel model(c, dir, 512, 2048, nullptr, 0, 1, 2, 16);
   std::vector<int64_t> ids{13, 254, 8, 155, 31, 9, 44, 112, 17};
   auto all = model.forward(ids, true);
@@ -157,8 +158,10 @@ int main(int argc, char** argv) {
     const std::string mode = argv[1];
     if (mode == "--write-fixture")
       fixture(argv[2]);
-    else
+    else {
       for (bool native : {false, true}) exercise(argv[2], native, mode);
+      exercise(std::string(argv[2]) + "_hybrid", false, mode);
+    }
     return 0;
   } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';

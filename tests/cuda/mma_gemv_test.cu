@@ -705,7 +705,7 @@ DGPP_TEST(mma_gemv_bf12_form_is_bitwise_the_bf16_form) {
   std::uniform_int_distribution<int> ex(-4, 4);
   std::uniform_int_distribution<int> outlier(0, 199);
   std::uniform_real_distribution<float> mag(0.5f, 1.f);
-  for (auto [n, k] : std::vector<std::pair<int, int>>{{1032, 1024}, {4104, 5120}, {2056, 2304}, {1032, 2560}, {520, 1792}}) {
+  for (auto [n, k] : std::vector<std::pair<int, int>>{{1032, 1024}, {4104, 5120}, {2056, 2304}, {1032, 2560}, {520, 1792}, {528, 6656}}) {
     std::vector<uint16_t> w(size_t(n) * k);
     // Nine exponents inside the row's fifteen-code window, one element in
     // two hundred far outside it: escapes on most rows, under the row budget.
@@ -725,16 +725,16 @@ DGPP_TEST(mma_gemv_bf12_form_is_bitwise_the_bf16_form) {
     DGPP_CUDA_OK(cudaMalloc(&de, std::max<size_t>(h.esc.size(), 1) * 4)); DGPP_CUDA_OK(cudaMemcpy(de, h.esc.data(), h.esc.size() * 4, cudaMemcpyHostToDevice));
     DGPP_CUDA_OK(cudaMalloc(&draw, std::max<size_t>(h.raw.size(), 8) * 2)); DGPP_CUDA_OK(cudaMemcpy(draw, h.raw.data(), h.raw.size() * 2, cudaMemcpyHostToDevice));
     dgpp::Bf12Matrix pm; pm.packed = dp; pm.rows = dr; pm.esc = de; pm.raw = draw; pm.n = n; pm.k = k;
-    std::vector<uint16_t> act(size_t(32) * k);
+    std::vector<uint16_t> act(size_t(79) * k);
     for (auto& x : act) x = dgpp::float_to_bf16_bits(uf(rng));
     uint16_t* da; DGPP_CUDA_OK(cudaMalloc(&da, act.size() * 2)); DGPP_CUDA_OK(cudaMemcpy(da, act.data(), act.size() * 2, cudaMemcpyHostToDevice));
     float* o1; float* o2; uint16_t* b1; uint16_t* b2;
-    DGPP_CUDA_OK(cudaMalloc(&o1, size_t(32) * n * 4)); DGPP_CUDA_OK(cudaMalloc(&o2, size_t(32) * n * 4));
+    DGPP_CUDA_OK(cudaMalloc(&o1, size_t(79) * n * 4)); DGPP_CUDA_OK(cudaMalloc(&o2, size_t(79) * n * 4));
     DGPP_CUDA_OK(cudaMalloc(&b1, size_t(32) * n * 2)); DGPP_CUDA_OK(cudaMalloc(&b2, size_t(32) * n * 2));
     for (int m : {1, 3, 8, 16, 17, 32}) {
       require(dgpp::mma_gemv_bf12_accepts(pm, m) == (k % 1024 == 0),
               "bf12 form: the interface's rule takes whole super-blocks at the decode widths, and only those");
-      DGPP_CUDA_OK(cudaMemset(o2, 0xFF, size_t(32) * n * 4)); DGPP_CUDA_OK(cudaMemset(b2, 0xFF, size_t(32) * n * 2));
+      DGPP_CUDA_OK(cudaMemset(o2, 0xFF, size_t(79) * n * 4)); DGPP_CUDA_OK(cudaMemset(b2, 0xFF, size_t(32) * n * 2));
       dgpp::launch_mma_gemv_bf16_f32(da, k, dw, o1, m, n, k, n, nullptr);
       require(dgpp::launch_mma_gemv_bf12_f32(da, k, pm, o2, m, n, k, n, nullptr), "bf12 form: the f32 launch applies");
       dgpp::launch_mma_gemv_bf16_bf16(da, k, dw, b1, m, n, k, n, nullptr);
@@ -749,6 +749,13 @@ DGPP_TEST(mma_gemv_bf12_form_is_bitwise_the_bf16_form) {
     }
     require(!dgpp::mma_gemv_bf12_accepts(pm, 33), "bf12 form: declines the widths above the decode forms");
     require(!dgpp::launch_mma_gemv_bf12_f32(da, k, pm, o2, 33, n, k, n, nullptr), "bf12 form: 33 rows not launched");
+    for (int m : {1, 16, 17, 32, 33, 48, 63, 64, 65, 79}) {
+      dgpp::launch_mma_gemv_bf16_f32(da, k, dw, o1, m, n, k, n, nullptr);
+      dgpp::launch_mma_gemv_bf12_head(da, pm, o2, m, nullptr);
+      const auto a = fetch_f(o1, size_t(m) * n), b = fetch_f(o2, size_t(m) * n);
+      require(std::memcmp(a.data(), b.data(), a.size() * 4) == 0,
+              "bf12 vocabulary head differs at m=" + std::to_string(m) + " k=" + std::to_string(k));
+    }
     cudaFree(dw); cudaFree(dp); cudaFree(dr); cudaFree(de); cudaFree(draw); cudaFree(da);
     cudaFree(o1); cudaFree(o2); cudaFree(b1); cudaFree(b2);
   }

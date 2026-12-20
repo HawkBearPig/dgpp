@@ -195,6 +195,18 @@ void released_gate(const std::vector<uint16_t>& w, int n, int k, size_t slot_byt
               std::string(label) + ": rows [" + std::to_string(r0) + ", +" + std::to_string(rows) +
                   ") expand to their bf16 bits");
     }
+    // Embedding gathers must preserve order, duplicate IDs and tail bits.
+    std::vector<int64_t> ids{n - 1, 0, n / 2, n - 1};
+    int64_t* device_ids = nullptr;
+    DGPP_CUDA_OK(cudaMalloc(&device_ids, ids.size() * sizeof(int64_t)));
+    DGPP_CUDA_OK(cudaMemcpy(device_ids, ids.data(), ids.size() * sizeof(int64_t), cudaMemcpyHostToDevice));
+    dgpp::launch_bf12_gather(pk.m, device_ids, static_cast<int>(ids.size()), ex, nullptr);
+    std::vector<uint16_t> gathered(ids.size() * k);
+    DGPP_CUDA_OK(cudaMemcpy(gathered.data(), ex, gathered.size() * 2, cudaMemcpyDeviceToHost));
+    for (size_t i = 0; i < ids.size(); ++i)
+      require(std::memcmp(gathered.data() + i * k, w.data() + ids[i] * k, k * 2) == 0,
+              std::string(label) + ": gathered row differs");
+    cudaFree(device_ids);
     cudaFree(ex);
   }
 
@@ -338,6 +350,12 @@ DGPP_TEST(bf12_released_weights_answer_bitwise_from_the_companion) {
     for (int c = 0; c < k; c += 911) w[static_cast<size_t>(5) * k + c] = 0x0000;
     released_gate(w, n, k, static_cast<size_t>(128) * k * 2, 1, "raw rows + escapes, blocks");
   }
+}
+
+DGPP_TEST(bf12_glimmer_embedding) {
+  const int n = 129, k = 6656;
+  auto w = gaussian_bf16(static_cast<size_t>(n) * k, 0.02f, 0x121);
+  released_gate(w, n, k, static_cast<size_t>(n) * k * 2, 1, "Glimmer BF12 tail");
 }
 
 DGPP_TEST(bf12_trained_shapes_are_bitwise_the_bf16_gemv) {

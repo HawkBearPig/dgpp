@@ -50,6 +50,38 @@ the logits by 0.19611613513818404 before the tanh cap of 20.
   changes only with evidence. Run the shipped templates in isolation using
   the [benchmark method](benchmarks.md#workload-and-timing) before publishing.
 
+## NVFP4A16 Hybrid
+
+[Hybrid revision 4be64d3](https://huggingface.co/HawkBearPig/Muse-Glimmer-1.5-30B-NVFP4A16-Hybrid/tree/4be64d3e701a2545d53274615b2fc1fdbcbc0c24)
+uses the same topology and vision stack. The ModelOpt map declares
+eight group-16 W4A16 projections per layer and leaves the embedding and
+head in BF16. The hybrid loader keeps the two NVFP4 planes in 64 × 128
+panels. Each group of 64 output rows retains its source FP32 multiplier,
+including across Q, K, V and attention gate boundaries. The MLP consumes
+BF16 activations throughout. This format has its own resident image ID.
+
+Each weight is the E2M1 value times its E4M3 block scale times that
+multiplier, rounded once to BF16. The fused kernel reconstructs pairs in
+registers and accumulates with BF16 tensor cores in ascending K order.
+Through 768 input rows it schedules neighboring 64-row tiles against the
+same weights for L2 reuse. Larger prefills expand one matrix at a time
+into a reusable BF16 buffer for cuBLASLt. Different GEMM reduction orders
+can change low bits across that boundary.
+
+BF12 stores a sign and mantissa byte plus a four-bit exponent code per
+weight. Exceptions retain the original bits. DGPP builds the two-bit
+proposal screen before releasing the BF16 head. Embedding lookup expands
+only requested rows. Candidate rescoring and target verification read the
+packed head directly, including the last 512 columns. Up to 64 verification
+rows share one pass over the head. Norm vectors stay in BF16, as do the
+vision and assistant tensors that use their own specialized operators.
+
+The independent fixture applies different projection scales while
+preserving the exact represented matrix. The projection test also uses
+non-power-of-two multipliers and checks partial tiles. The BF12 tests
+include repeated token IDs, exponent escapes, uncompressed exception
+rows and the 6,656-column Glimmer head.
+
 ## Profiling the serving graph
 
 On an otherwise idle GB10 world, prefix the head command with

@@ -4,6 +4,8 @@
 
 #include "kernels/add_rmsnorm.hpp"
 #include "kernels/glimmer.hpp"
+#include "kernels/kernels.hpp"
+#include "kernels/mma_gemv.hpp"
 #include "kernels/moe_w4a4.hpp"
 #include "kernels/sink_attn.hpp"
 
@@ -56,7 +58,7 @@ size_t GlimmerModel::Workspace::layout(LayerBump& b, const GlimmerConfig& c,
   m = fp(parts);
   l = fp(parts);
   partials = fp(parts * 128);
-  if (c.native) {
+  if (c.native && !c.w4a16) {
     const size_t max_k = std::max(H, I);
     codes = static_cast<uint8_t*>(b.alloc(rows * max_k / 2));
     scales = static_cast<uint8_t*>(b.alloc(rows * nvfp4_act_scale_stride(static_cast<int>(max_k))));
@@ -65,9 +67,11 @@ size_t GlimmerModel::Workspace::layout(LayerBump& b, const GlimmerConfig& c,
   views = static_cast<MoeExpertView*>(
       b.alloc((matrices * c.num_hidden_layers + 1) * sizeof(MoeExpertView)));
   segments = static_cast<MoeSegment*>(b.alloc(rows * sizeof(MoeSegment)));
-  if (!c.draft_dir.empty()) {
-    gemm = b.alloc(gemm_bytes);
-    if (draft_head_settings().blocks > 0) draft_head = bf(H * g.lm_vocab_count);
+  if (c.w4a16 || !c.draft_dir.empty()) gemm = b.alloc(gemm_bytes);
+  if (c.w4a16) {
+    expanded = bf(H * std::max(I, 2 * (Q + K)));
+  } else if (!c.draft_dir.empty() && draft_head_settings().blocks > 0) {
+    draft_head = bf(H * g.lm_vocab_count);
   }
   return b.cursor;
 }
@@ -89,7 +93,15 @@ MemoryPlan GlimmerModel::plan_memory(const GlimmerConfig& c, int rows, int64_t c
   MemoryPlan plan;
   plan.context_tokens = std::min<int64_t>(capacity, c.max_position_embeddings);
   if (c.vision) plan.add("Glimmer vision (replicated BF16 and workspace)", GlimmerVision::bytes());
-  plan.add("Glimmer NVFP4 weights", GlimmerStream::resident_bytes(c, rank, world, sharding));
+  size_t weights = GlimmerStream::resident_bytes(c, rank, world, sharding);
+  if (c.bf12_vocabulary() && Bf12Companions::enabled()) {
+    if (Bf12Companions::packed_only())
+      weights -= GlimmerLoaderFamily::globals_side_bytes(c, rank, world, sharding);
+    plan.add("lossless BF12 embedding and head",
+             Bf12Companions::planned_bytes(c.vocab_size, c.hidden_size) +
+                 Bf12Companions::planned_bytes(g.lm_vocab_count, c.hidden_size));
+  }
+  plan.add("Glimmer NVFP4 weights", weights);
   plan.add("loader staging", 0, GlimmerStream::staging_plan_bytes(c, rank, world, sharding, false));
   plan.add("paged BF16 K/V", KvPool::cache_bytes(shape(c, g, slots, capacity)));
   size_t device = 0, host = 0;
@@ -138,13 +150,16 @@ GlimmerModel::GlimmerModel(const GlimmerConfig& c, const std::string& dir, int r
   sp.eos = static_cast<int32_t>(c.eos_token_ids.front());
   init_session(sp);
   globals_ = loader_.load_globals();
+  if (cfg_.w4a16) init_vocabulary();
   loader_.preload_if_requested(loader_preload_threads());
   std::vector<MoeExpertView> views;
   for (int i = 0; i < c.num_hidden_layers; ++i) {
     const auto& w = layers_.emplace_back(loader_.load_layer(i));
-    for (const auto& m : {w.qkvg, w.o, w.gate, w.up, w.down}) views.push_back(MoeExpertView::of(m));
+    if (!c.w4a16)
+      for (const auto& m : {w.qkvg, w.o, w.gate, w.up, w.down})
+        views.push_back(MoeExpertView::of(m));
   }
-  views.push_back(MoeExpertView::of(globals_.head));
+  if (!c.w4a16) views.push_back(MoeExpertView::of(globals_.head));
   request_images_.resize(slots, nullptr);
   if (c.vision) vision_ = std::make_unique<GlimmerVision>(loader_.sources(), stream_);
   loader_.release_sources();
@@ -162,9 +177,10 @@ GlimmerModel::GlimmerModel(const GlimmerConfig& c, const std::string& dir, int r
   DGPP_CUDA_OK(cudaMemcpy(ws_.freq, freq, sizeof(freq), cudaMemcpyHostToDevice));
   DGPP_CUDA_OK(
       cudaMemcpy(ws_.segments, segments.data(), rows * sizeof(MoeSegment), cudaMemcpyHostToDevice));
-  DGPP_CUDA_OK(cudaMemcpy(ws_.views, views.data(), views.size() * sizeof(MoeExpertView),
-                          cudaMemcpyHostToDevice));
-  if (c.native) {
+  if (!views.empty())
+    DGPP_CUDA_OK(cudaMemcpy(ws_.views, views.data(), views.size() * sizeof(MoeExpertView),
+                            cudaMemcpyHostToDevice));
+  if (c.native && !c.w4a16) {
     input_map_ = nvfp4_code_tma_map(ws_.codes, rows, c.hidden_size, 128);
     intermediate_map_ = nvfp4_code_tma_map(ws_.codes, rows, g.inter, 128);
     const auto map = [](const Fp4Matrix& w) {
@@ -174,6 +190,45 @@ GlimmerModel::GlimmerModel(const GlimmerConfig& c, const std::string& dir, int r
   }
   if (!c.draft_dir.empty()) init_drafter();
   DGPP_CUDA_OK(cudaStreamSynchronize(stream_));
+}
+
+void GlimmerModel::init_vocabulary() {
+  // Build the screen while the original device head is live. The screen
+  // builder needs complete BF12 super-blocks, but candidate rescoring
+  // and the tensor-core head both support Glimmer's 512-column tail.
+  const int h = cfg_.hidden_size;
+  if (!cfg_.draft_dir.empty() && draft_head_settings().blocks > 0) {
+    HeadMatrix head;
+    head.bf16 = globals_.bf16_head;
+    head.n = lm_vocab_count_;
+    head.k = h;
+    screen_.init(head, max_decode_rows_, loader_.geometry().rank, stream_);
+  }
+  if (!Bf12Companions::enabled() || !cfg_.bf12_vocabulary()) return;
+  size_t released = 0;
+  auto pack = [&](const uint16_t*& src, int rows) {
+    auto w = packed_.pack_single(src, rows, h, stream_);
+    if (w.packed) {
+      if (const auto bytes = loader_.release_packed(-1, src)) {
+        released += bytes;
+        src = nullptr;
+      }
+    }
+    return w;
+  };
+  packed_embed_ = pack(globals_.bf16_embed, cfg_.vocab_size);
+  packed_head_ = pack(globals_.bf16_head, lm_vocab_count_);
+  DGPP_LOG_INFO("Glimmer rank {} BF12: {} vocabulary matrices, {} packed bytes, {} BF16 bytes released",
+                loader_.geometry().rank, packed_.matrices(), packed_.packed_bytes(), released);
+}
+
+void GlimmerModel::embed(const int64_t* ids, uint16_t* out, int rows) {
+  if (packed_embed_.packed)
+    launch_bf12_gather(packed_embed_, ids, rows, out, stream_);
+  else if (globals_.bf16_embed)
+    embed_gather_bf16(globals_.bf16_embed, ids, out, rows, cfg_.hidden_size, stream_);
+  else
+    glimmer_embed(globals_.embed, ids, out, rows, stream_);
 }
 
 void GlimmerModel::init_drafter() {
@@ -207,7 +262,7 @@ void GlimmerModel::init_drafter() {
   };
   host.session_position = [this](int req) { return session_position(req); };
   host.embed_rows = [this](const int64_t* ids, uint16_t* out, int rows, bool) {
-    glimmer_embed(globals_.embed, ids, out, rows, stream_);
+    embed(ids, out, rows);
   };
   host.gemm = &gemm_;
   host.gemm_ws = ws_.gemm;
@@ -215,10 +270,11 @@ void GlimmerModel::init_drafter() {
   host.gemm_rows = [this](int, bool decode) { gemm_.set_decode_mma(decode); };
   host.boundary = [this] { return boundary_; };
   HeadMatrix hm;
-  hm.bf16 = ws_.draft_head;
+  hm.bf16 = cfg_.w4a16 ? globals_.bf16_head : ws_.draft_head;
+  if (packed_head_.packed) hm.bf12 = &packed_head_;
   hm.n = lm_vocab_count_;
   hm.k = cfg_.hidden_size;
-  if (hm.bf16) {
+  if (!cfg_.w4a16 && hm.bf16) {
     glimmer_expand(globals_.head, ws_.draft_head, stream_);
     screen_.init(hm, max_decode_rows_, g.rank, stream_);
   }
@@ -258,6 +314,18 @@ void GlimmerModel::fold(uint16_t* buffer, int rows, bool capture) {
   boundary_->reduce(buffer, rows, cfg_.hidden_size);
 }
 
+void GlimmerModel::linear(GlimmerW4A16 w, const uint16_t* in, uint16_t* out, int rows) {
+  // On GB10 the fused path wins through short prefills. Beyond this
+  // point the higher throughput of a full BF16 GEMM pays for expansion.
+  if (rows <= 768) {
+    glimmer_w4a16_linear(w, in, out, rows, stream_);
+    return;
+  }
+  glimmer_w4a16_expand(w, ws_.expanded, stream_);
+  gemm_.matmul_linear_bf16(in, ws_.expanded, nullptr, out, rows, w.n, w.k, ws_.gemm,
+                           gemm_bytes, stream_);
+}
+
 void GlimmerModel::attention(int layer, const RowInputs& in, int offset, int rows, bool decode,
                              uint16_t* out) {
   const auto& g = loader_.geometry();
@@ -270,8 +338,11 @@ void GlimmerModel::attention(int layer, const RowInputs& in, int offset, int row
   const auto* pos = in.pos + offset;
   const auto* req = in.req_ids + offset;
   const float scale = 1.f / std::sqrt(128.f);
-  launch_dense_mma_fp4_prod_bf16(ws_.x + offset * H, H, seg, views, 0, ws_.qkvg, rows, S, H,
-                                 stream_);
+  if (cfg_.w4a16)
+    linear(layers_[layer].w4.qkvg, ws_.x + offset * H, ws_.qkvg, rows);
+  else
+    launch_dense_mma_fp4_prod_bf16(ws_.x + offset * H, H, seg, views, 0, ws_.qkvg, rows, S, H,
+                                   stream_);
   glimmer_qkv({ws_.qkvg, ws_.q, cache.k_cache, cache.v_cache, local ? ws_.freq : nullptr, req,
                cache.block_tables, pos, g.heads, g.kv_heads, cache.blocks_per_request,
                cache.block_tokens, cfg_.eps, cfg_.q_scale},
@@ -302,8 +373,11 @@ void GlimmerModel::attention(int layer, const RowInputs& in, int offset, int row
     sink_attn_prefill(128, a, stream_);
   }
   glimmer_gate(ws_.attention, ws_.qkvg + Q + 2 * K, rows, Q, S, stream_);
-  launch_dense_mma_fp4_prod_bf16(ws_.attention, Q, seg, views, 1, out + offset * H, rows, H, Q,
-                                 stream_);
+  if (cfg_.w4a16)
+    linear(layers_[layer].w4.o, ws_.attention, out + offset * H, rows);
+  else
+    launch_dense_mma_fp4_prod_bf16(ws_.attention, Q, seg, views, 1, out + offset * H, rows, H, Q,
+                                   stream_);
 }
 
 void GlimmerModel::mlp(int layer, int rows, uint16_t* out) {
@@ -311,7 +385,7 @@ void GlimmerModel::mlp(int layer, int rows, uint16_t* out) {
   const int H = cfg_.hidden_size, I = loader_.geometry().inter;
   const auto* seg = ws_.segments + rows - 1;
   const auto* v = ws_.views + matrices * layer + 2;
-  if (cfg_.native) {
+  if (cfg_.native && !cfg_.w4a16) {
     const auto& maps = mlp_maps_[layer];
     const auto product = [&](int which, uint16_t* dst, const Fp4Matrix& weight,
                              const CUtensorMap& map) {
@@ -338,14 +412,30 @@ void GlimmerModel::mlp(int layer, int rows, uint16_t* out) {
     else
       product(2, out, w.down, maps.down);
   } else {
-    launch_dense_mma_fp4_gate_up_bf16(ws_.x, H, seg, v, ws_.gate, ws_.up, rows, I, H, stream_);
+    if (cfg_.w4a16) {
+      linear(w.w4.gate, ws_.x, ws_.gate, rows);
+      linear(w.w4.up, ws_.x, ws_.up, rows);
+    } else {
+      launch_dense_mma_fp4_gate_up_bf16(ws_.x, H, seg, v, ws_.gate, ws_.up, rows, I, H, stream_);
+    }
     launch_moe_swiglu_clamp(ws_.gate, ws_.up, ws_.gate, static_cast<int64_t>(rows) * I, INFINITY,
                             stream_);
-    launch_dense_mma_fp4_prod_bf16(ws_.gate, I, seg, v, 2, out, rows, H, I, stream_);
+    if (cfg_.w4a16)
+      linear(w.w4.down, ws_.gate, out, rows);
+    else
+      launch_dense_mma_fp4_prod_bf16(ws_.gate, I, seg, v, 2, out, rows, H, I, stream_);
   }
 }
 
 void GlimmerModel::head(const uint16_t* hidden, float* out, int rows) {
+  if (cfg_.w4a16) {
+    const int k = cfg_.hidden_size, n = lm_vocab_count_;
+    if (packed_head_.packed)
+      launch_mma_gemv_bf12_head(hidden, packed_head_, out, rows, stream_);
+    else
+      launch_mma_gemv_bf16_f32(hidden, k, globals_.bf16_head, out, rows, n, k, n, stream_);
+    return;
+  }
   const auto* view = ws_.views + matrices * cfg_.num_hidden_layers;
   launch_moe_grouped_mma_fp4_f32(hidden, cfg_.hidden_size, ws_.segments + rows - 1, 1, rows, 0,
                                  view, 0, out, lm_vocab_count_, lm_vocab_count_, cfg_.hidden_size,
@@ -356,7 +446,7 @@ GlimmerModel::Outputs GlimmerModel::run_rows(const RowRun& run) {
   const int T = run.T, H = cfg_.hidden_size;
   const auto in = begin_run(run);
   Outputs out;
-  glimmer_embed(globals_.embed, in.tokens, ws_.resid, T, stream_);
+  embed(in.tokens, ws_.resid, T);
   if (vision_ && !run.decode) apply_image_embeddings(ws_.resid, run);
   auto finish = [&](const uint16_t* branch, const uint16_t* post, const uint16_t* next) {
     glimmer_norm(ws_.resid, branch, post, next, ws_.x, T, H, cfg_.eps, cfg_.post_eps, stream_);

@@ -42,6 +42,7 @@ it. Rank 0 serves metrics on its HTTP endpoint. See the
   `mimo-v2.6-flash`, `dory1.0-4b`, `flint`, `minimax-m3.1-flash`,
   `inkling-2-mini`, `muse-glimmer-1.5-30b` and `ergo`.
 - The quant names the checkpoint representation: `fp8`, `nvfp4`,
+  `nvfp4a16-hybrid` for Glimmer with a BF16 vocabulary and W4A16 text layers,
   `nvfp4-fp8` for the custom GLM-5.3-Flash hybrid, `int4-int8` for the full
   GLM-5.3's pack-quantized release (int4 group-64 routed experts, int8
   attention and shared experts), `nf4i8` for its NF4I8 GPTQ H32 g128 re-encoding
@@ -159,6 +160,9 @@ them.
 | [cluster_muse-glimmer-1.5-30b_nvfp4_w1.example.json](cluster_muse-glimmer-1.5-30b_nvfp4_w1.example.json) | Muse Glimmer 1.5 30B NVFP4 on 1 node with the NVFP4 assistant | DFlash2, 2-bit draft screen |
 | [cluster_muse-glimmer-1.5-30b_nvfp4_w2.example.json](cluster_muse-glimmer-1.5-30b_nvfp4_w2.example.json) | Muse Glimmer 1.5 30B NVFP4 on 2 nodes with the NVFP4 assistant | DFlash2, 2-bit draft screen |
 | [cluster_muse-glimmer-1.5-30b_nvfp4_w4.example.json](cluster_muse-glimmer-1.5-30b_nvfp4_w4.example.json) | Muse Glimmer 1.5 30B NVFP4 on 4 nodes with the NVFP4 assistant | DFlash2, 2-bit draft screen |
+| [cluster_muse-glimmer-1.5-30b_nvfp4a16-hybrid_w1.example.json](cluster_muse-glimmer-1.5-30b_nvfp4a16-hybrid_w1.example.json) | Muse Glimmer 1.5 30B NVFP4A16 Hybrid on 1 node with lossless BF12 embedding and head | DFlash2, 2-bit draft screen |
+| [cluster_muse-glimmer-1.5-30b_nvfp4a16-hybrid_w2.example.json](cluster_muse-glimmer-1.5-30b_nvfp4a16-hybrid_w2.example.json) | Muse Glimmer 1.5 30B NVFP4A16 Hybrid on 2 nodes with lossless BF12 embedding and head | DFlash2, 2-bit draft screen |
+| [cluster_muse-glimmer-1.5-30b_nvfp4a16-hybrid_w4.example.json](cluster_muse-glimmer-1.5-30b_nvfp4a16-hybrid_w4.example.json) | Muse Glimmer 1.5 30B NVFP4A16 Hybrid on 4 nodes with lossless BF12 embedding and head | DFlash2, 2-bit draft screen |
 | [cluster_flint_fp8-nvfp4_w1.example.json](cluster_flint_fp8-nvfp4_w1.example.json) | Flint (`HawkBearPig/flint-FP8-NVFP4`) as shipped on one Spark: the routed experts in the export's per-projection FP8 / NVFP4 formats, every BF16 matrix the GEMM interface serves resident in its 12-bit form (`"bf12"`), a 524288-token BF16 K/V pool (eight request slots at the model's 262144 context), no draft head (`"mtp": false` — the family has none) | the fp8 K/V row form: `--kv-dtype fp8` |
 | [cluster_flint_fp8-nvfp4_w2.example.json](cluster_flint_fp8-nvfp4_w2.example.json) | the same on two nodes: the heads, experts and MLP slices halved per rank | ditto |
 | [cluster_flint_fp8-nvfp4_w4.example.json](cluster_flint_fp8-nvfp4_w4.example.json) | the same on four nodes | ditto |

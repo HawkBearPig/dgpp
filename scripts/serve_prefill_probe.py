@@ -20,7 +20,7 @@ import time
 from pathlib import Path
 
 from data_paths import data_dir, require_file
-from bench_stream import GLIMMER_MODEL, probe_messages, read_completion
+from bench_stream import GLIMMER_MODELS, probe_messages, read_completion
 
 
 def get(host, port, path, *, timeout=60):
@@ -56,7 +56,7 @@ def probe_nonce(model, tag, value):
     # inside a snapshot. A long deployment tag can span that first block.
     if not tag:
         return value
-    return f"{value}-{tag}" if model == GLIMMER_MODEL else f"{tag}-{value}"
+    return f"{value}-{tag}" if model in GLIMMER_MODELS else f"{tag}-{value}"
 
 
 def prompt_prefix(nonce):

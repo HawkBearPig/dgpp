@@ -448,6 +448,14 @@ still uses `prefill_initial_tokens`.
 and BF16 activation inputs for attention. The assistant uses
 `dflash_weights=checkpoint` and `draft_head=screen`.
 
+The [NVFP4A16 Hybrid](model_cards/Muse-Glimmer-1.5-30B-NVFP4.md#nvfp4a16-hybrid)
+templates use the same assistant and set `activations=bf16` and
+`bf16_weights=bf12`. The hybrid always uses BF16 activation inputs.
+The loader packs the embedding and head losslessly, then releases their
+BF16 buffers. Set `bf16_weights=checkpoint` to keep them uncompressed.
+The 4,096-token idle floor amortizes weight expansion for long prompts
+and can increase the time a new arrival waits for the current chunk.
+
 Use these settings after choosing capacity and latency limits. Many apply only
 to a particular model. Change one at a time and measure the result on your
 workload; [optimizing performance](optimizing_performance.md) explains how.

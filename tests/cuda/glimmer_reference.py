@@ -49,19 +49,68 @@ def norm(x, eps, weight=1):
     return bf(x / np.sqrt((x * x).mean(-1, keepdims=True) + eps) * weight)
 
 
+def weight(w, key):
+    byte = w[key + ".weight"]
+    if byte.dtype == np.float32:
+        return byte
+    code = np.stack((byte & 15, byte >> 4), -1).reshape(len(byte), -1)
+    scale = e4(w[key + ".weight_scale"]).repeat(16, axis=1)
+    return (FP4[code % 8] * np.where(code < 8, 1, -1) * scale * w[key + ".weight_scale_2"]).astype(np.float32)
+
+
+def make_hybrid(root):
+    # Keep the toy checkpoint's exact weights while making the four QKVG
+    # multipliers distinct. One exponent step in E4M3 compensates for a
+    # factor of two in the projection scale. This isolates loader and
+    # kernel errors from unrelated changes to the activation distribution.
+    dst = Path(str(root) + "_hybrid")
+    dst.mkdir(exist_ok=True)
+    config = json.loads((root / "config.json").read_text())
+    layers = config["quantization_config"]["quantized_layers"] = {}
+    weights = load(root / "model.safetensors")
+    tensors = {}
+    for name, value in weights.items():
+        if name.endswith(".input_scale"):
+            continue
+        key, suffix = name.rsplit(".", 1)
+        if key in ("lm_head", "model.language_model.embed_tokens"):
+            if suffix == "weight":
+                tensors[name] = weight(weights, key)
+        elif key + ".weight_scale_2" in weights:
+            layers[key] = dict(quant_algo="W4A16_NVFP4", group_size=16)
+            shift = {"k_proj": 1, "v_proj": 2, "gate_proj": -1}.get(key.split(".")[-1], 0)
+            if suffix == "weight_scale_2":
+                value = np.ldexp(value, shift)
+            elif suffix == "weight_scale":
+                value = (value.astype(np.int16) - 8 * shift).astype(np.uint8)
+            tensors[name] = value
+        else:
+            tensors[name] = value
+    header, data = {}, bytearray()
+    for name, value in tensors.items():
+        if value.dtype == np.float32 and not name.endswith(".weight_scale_2"):
+            value = (bf(value).view(np.uint32) >> 16).astype("<u2")
+            dtype = "BF16"
+        elif name.endswith(".weight_scale_2"):
+            dtype = "F32"
+        else:
+            dtype = "F8_E4M3" if name.endswith(".weight_scale") else "U8"
+        begin = len(data)
+        data.extend(value.tobytes())
+        header[name] = dict(dtype=dtype, shape=list(value.shape), data_offsets=[begin, len(data)])
+    h = json.dumps(header).encode()
+    (dst / "model.safetensors").write_bytes(len(h).to_bytes(8, "little") + h + data)
+    (dst / "config.json").write_text(json.dumps(config))
+    (dst / "generation_config.json").write_bytes((root / "generation_config.json").read_bytes())
+
+
 def reference(root, native):
     w = load(root / "model.safetensors")
     ids = [13, 254, 8, 155, 31, 9, 44, 112, 17]
     length = len(ids)
 
-    def weight(key):
-        byte = w[key + ".weight"]
-        code = np.stack((byte & 15, byte >> 4), -1).reshape(len(byte), -1)
-        scale = e4(w[key + ".weight_scale"]).repeat(16, axis=1)
-        return (FP4[code % 8] * np.where(code < 8, 1, -1) * scale * w[key + ".weight_scale_2"]).astype(np.float32)
-
     def linear(x, key):
-        matrix = weight(key)
+        matrix = weight(w, key)
         if native and ".mlp." in key:
             g = w[key + ".input_scale"]
             group = x.reshape(length, -1, 16)
@@ -81,7 +130,7 @@ def reference(root, native):
 
     path = root / ("native.bin" if native else "bf16.bin")
     f = path.open("rb")
-    state = norm(bf(weight("model.language_model.embed_tokens")[ids]), 1e-5)
+    state = norm(bf(weight(w, "model.language_model.embed_tokens")[ids]), 1e-5)
 
     def check(label, got, expected):
         error = np.linalg.norm(got - expected) / np.linalg.norm(expected)
@@ -120,12 +169,16 @@ def reference(root, native):
         actual = read_bf(np.fromfile(f, "<u2", count=state.size)).reshape(state.shape)
         check(f"layer {layer}", actual, state)
     hidden = norm(state, 1e-5, w["model.language_model.norm.weight"])
-    logits = 20 * np.tanh((hidden @ weight("lm_head").T) * .19611613513818404 / 20)
+    logits = 20 * np.tanh((hidden @ weight(w, "lm_head").T) * .19611613513818404 / 20)
     check("logits", np.fromfile(f, "<f4").reshape(logits.shape), logits)
     f.close()
 
 
 if __name__ == "__main__":
     directory = Path(sys.argv[1])
+    if "--make-hybrid" in sys.argv:
+        make_hybrid(directory)
+        sys.exit(0)
     for use_native in (False, True):
         reference(directory, use_native)
+    reference(Path(str(directory) + "_hybrid"), False)

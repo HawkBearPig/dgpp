@@ -6,6 +6,17 @@
 
 namespace dgpp {
 
+// W4A16 stores both planes in 64-output by 128-input panels. Each
+// panel carries the *multiplier* from its own source projection.
+struct GlimmerW4A16 {
+  const uint8_t *codes = nullptr, *scales = nullptr;
+  const float* multipliers = nullptr;
+  int n = 0, k = 0;
+};
+void glimmer_w4a16_linear(GlimmerW4A16 w, const uint16_t* x, uint16_t* out, int rows,
+                          cudaStream_t stream);
+void glimmer_w4a16_expand(GlimmerW4A16 w, uint16_t* out, cudaStream_t stream);
+
 // Expand raw rows for the assistant's embedding and head. The target
 // gathers only selected embeddings and reads the packed head directly.
 void glimmer_expand(const Fp4Matrix& w, uint16_t* out, cudaStream_t stream);

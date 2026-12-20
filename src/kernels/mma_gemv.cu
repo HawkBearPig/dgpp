@@ -863,17 +863,20 @@ struct Bf12MultiDev {
   int count;
 };
 namespace bf12_multi {
-constexpr int kW = 4;                 // warps a block
+// Two 64x264 BF16 buffers leave room for one block per SM at four tiles.
+// Give that block eight warps. Narrow forms keep two four-warp blocks.
+template <int kTiles> constexpr int warps = kTiles == 4 ? 8 : 4;
 constexpr int kWinK = 256;            // an activation window: one packed step
 constexpr int kStride = kWinK + 8;    // the staged row stride (Win's)
 template <int kTiles> constexpr size_t smem_bytes() { return static_cast<size_t>(2) * kTiles * 16 * kStride * 2; }
 }  // namespace bf12_multi
 
 template <int kTiles, typename OutT, bool ThreeSteps>
-__global__ __launch_bounds__(bf12_multi::kW * 32, 2) void mma_gemv_bf12_multi_kernel(const Bf12MultiDev p,
+__global__ __launch_bounds__(bf12_multi::warps<kTiles> * 32, kTiles == 4 ? 1 : 2) void mma_gemv_bf12_multi_kernel(const Bf12MultiDev p,
                                                                                     size_t act_stride, int m, int k) {
   dgpp_pdl_wait();
   using namespace bf12_multi;
+  constexpr int kW = warps<kTiles>;
   int pi = 0;
 #pragma unroll
   for (int i = 1; i < kMmaBf12MaxProblems; ++i)
@@ -1062,6 +1065,7 @@ template <int kTiles, typename OutT>
 void launch_bf12_multi_form(const MmaBf12Problem* problems, int count, size_t act_stride, int m, int k,
                             cudaStream_t stream) {
   using namespace bf12_multi;
+  constexpr int kW = warps<kTiles>;
   Bf12MultiDev p{};
   p.count = count;
   int blocks = 0;
@@ -1077,10 +1081,23 @@ void launch_bf12_multi_form(const MmaBf12Problem* problems, int count, size_t ac
     blocks += (problems[i].w.n + kW * kRowsPerWarp - 1) / (kW * kRowsPerWarp);
   }
   p.block0[count] = blocks;
+  auto launch = [&]<bool ThreeSteps>() {
+    constexpr size_t bytes = smem_bytes<kTiles>();
+    if constexpr (bytes > 48 * 1024) {
+      static thread_local bool opted_in = false;
+      if (!opted_in) {
+        DGPP_CUDA_OK(cudaFuncSetAttribute(mma_gemv_bf12_multi_kernel<kTiles, OutT, ThreeSteps>,
+                                          cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
+        opted_in = true;
+      }
+    }
+    mma_gemv_bf12_multi_kernel<kTiles, OutT, ThreeSteps>
+        <<<blocks, kW * 32, bytes, stream>>>(p, act_stride, m, k);
+  };
   if (k % kBf12Super == 768)
-    mma_gemv_bf12_multi_kernel<kTiles, OutT, true><<<blocks, kW * 32, smem_bytes<kTiles>(), stream>>>(p, act_stride, m, k);
+    launch.template operator()<true>();
   else
-    mma_gemv_bf12_multi_kernel<kTiles, OutT, false><<<blocks, kW * 32, smem_bytes<kTiles>(), stream>>>(p, act_stride, m, k);
+    launch.template operator()<false>();
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
@@ -1448,6 +1465,22 @@ void launch_mma_gemv_bf12_multi(const MmaBf12Problem* problems, int count, bool 
   } else {
     if (m <= 16) launch_bf12_multi_form<1, uint16_t>(problems, count, act_stride, m, k, stream);
     else launch_bf12_multi_form<2, uint16_t>(problems, count, act_stride, m, k, stream);
+  }
+}
+
+void launch_mma_gemv_bf12_head(const uint16_t* act, const Bf12Matrix& w, float* out, int rows,
+                                cudaStream_t stream) {
+  if (!act || !out || rows <= 0 || !mma_gemv_bf12_multi_accepts(w, act, w.k, 1))
+    throw std::invalid_argument("mma_gemv bf12 head: invalid matrix or rows");
+  for (int i = 0; i < rows; i += 64) {
+    const int m = std::min(rows - i, 64);
+    MmaBf12Problem p{act + size_t(i) * w.k, w, out + size_t(i) * w.n};
+    if (m <= 16)
+      launch_bf12_multi_form<1, float>(&p, 1, w.k, m, w.k, stream);
+    else if (m <= 32)
+      launch_bf12_multi_form<2, float>(&p, 1, w.k, m, w.k, stream);
+    else
+      launch_bf12_multi_form<4, float>(&p, 1, w.k, m, w.k, stream);
   }
 }
 

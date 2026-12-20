@@ -1,5 +1,10 @@
 # Muse Glimmer 1.5 30B NVFP4
 
+For the weight-only checkpoint with Meta's BF16 vocabulary matrices,
+see [NVFP4A16 Hybrid](#nvfp4a16-hybrid).
+
+## Meta NVFP4
+
 Cache both the [ModelOpt target](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4)
 and its [NVFP4 assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant)
 on every rank. Select the [one-node](../../deploy/cluster_muse-glimmer-1.5-30b_nvfp4_w1.example.json),
@@ -25,10 +30,45 @@ on the MLP. Attention and the vocabulary head use BF16 inputs. With four
 ranks, adjacent ranks share a KV head and compute different query heads.
 See the [checkpoint and execution notes](../muse_glimmer_plan.md).
 
+## NVFP4A16 Hybrid
+
+The [hybrid target](https://huggingface.co/HawkBearPig/Muse-Glimmer-1.5-30B-NVFP4A16-Hybrid)
+pairs [Xylolabs' NVFP4 projections](https://huggingface.co/Xylolabs/Muse-Glimmer-1.5-30B-NVFP4)
+with the untied embedding and output head from
+[Meta's BF16 release](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B).
+Use the [one-node](../../deploy/cluster_muse-glimmer-1.5-30b_nvfp4a16-hybrid_w1.example.json),
+[two-node](../../deploy/cluster_muse-glimmer-1.5-30b_nvfp4a16-hybrid_w2.example.json)
+or [four-node](../../deploy/cluster_muse-glimmer-1.5-30b_nvfp4a16-hybrid_w4.example.json)
+template. The download command prepares the hybrid and Meta's NVFP4
+assistant. Serving needs only these two snapshots.
+
+```sh
+cfg=deploy/cluster_muse-glimmer-1.5-30b_nvfp4a16-hybrid_w4.example.json
+.venv/bin/python scripts/download_model.py --config "$cfg"
+scripts/dgpp-cluster doctor --config "$cfg"
+scripts/dgpp-cluster up --config "$cfg"
+```
+
+Set the request's `model` to
+`HawkBearPig/Muse-Glimmer-1.5-30B-NVFP4A16-Hybrid`. The templates retain
+eight slots and the shared 524,288-token BF16 KV pool. The idle prefill
+floor is 4,096 tokens. All text projections
+take BF16 activations. The loader reads the precision map from the
+checkpoint, preserving each projection's scale.
+
+The templates use `engine.bf16_weights: "bf12"`. DGPP losslessly packs
+the embedding and output head during startup. Both target and assistant
+read those packed weights. Together they use 4.04 GB on one node, down
+from 5.38 GB. The embedding is replicated and the head is split by
+vocabulary row across nodes. To keep the original BF16 representation,
+use `engine.bf16_weights: "checkpoint"`. The
+[execution notes](../muse_glimmer_plan.md#nvfp4a16-hybrid) describe the
+kernel and memory choices.
+
 ## Requests
 
-Use `/v1/chat/completions` with the model ID
-`meta-models/Muse-Glimmer-1.5-30B-NVFP4`. The native template accepts
+Use `/v1/chat/completions` with the model ID from the selected template.
+The native chat template accepts
 `reasoning_effort` values `low`, `medium`, `high` and `xhigh` (default).
 It has no thinking-off switch. The service routes private messages to
 `reasoning_content`, visible commentary and replies to `content`, and
@@ -51,7 +91,8 @@ The [Muse reference](https://github.com/meta-models/muse-inference)
 uses a block assistant. DGPP projects five target states into the
 assistant's context, shares the raw target embedding, and selects draft
 candidates with a two-bit copy of the head. The target verifies proposed
-tokens with its original NVFP4 head. The assistant advertises a 16-row
+tokens with its full output head, NVFP4 for Meta's target and losslessly
+encoded BF16 for the hybrid. The assistant advertises a 16-row
 block. The engine runs an anchor and seven masks within its eight-row
 rollback capacity. The screen rescores up to eight blocks of 128
 candidates per rank. One and two nodes verify the full proposal block.
@@ -61,7 +102,7 @@ To compare with plain decoding, use
 
 ## Measured performance
 
-Each [campaign](../benchmarks.md#workload-and-timing) ran the corresponding
+The figures below cover Meta’s NVFP4 target. Each [campaign](../benchmarks.md#workload-and-timing) ran the corresponding
 shipped template on the GB10 cluster on 2026-12-19 UTC. All three used
 [source `0277e24d1a9a`](https://github.com/HawkBearPig/dgpp/commit/0277e24d1a9a1f77668a57ce3e485313faafd464) and server SHA-256
 `2e11fda6bb5d36c95fc93992ef96c08c161385df05bb6a3ed7f61f6a1cc82699`. The [execution notes](../muse_glimmer_plan.md) identify

@@ -3,6 +3,16 @@
 The history by milestone. `PLAN.md` has the milestones' exit gates;
 project procedures and design guidance live in `docs/`.
 
+## v0.4.13 — 2026-12-20
+
+- Serve [Muse Glimmer 1.5 30B NVFP4A16 Hybrid](docs/model_cards/Muse-Glimmer-1.5-30B-NVFP4.md#nvfp4a16-hybrid)
+  on one, two or four GB10 nodes with the NVFP4 assistant. Preserve the
+  per-projection scales and BF16 activations. Load the embedding and
+  output head in lossless BF12 and share a single read of the head
+  across up to 64 verification rows.
+- Enforce Glimmer tool selection, parallel and named tool calls, custom
+  tool grammars and JSON response formats during generation.
+
 ## v0.4.12 — 2026-12-20
 
 - Add [image inputs for DeepSeek-V4.1-Flash-1214](docs/vision.md#deepseek-v41-flash-1214)

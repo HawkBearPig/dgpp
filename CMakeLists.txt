@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(dgpp VERSION 0.4.12 LANGUAGES CXX)
+project(dgpp VERSION 0.4.13 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -227,6 +227,7 @@ add_library(dgpp_kernels STATIC
   src/kernels/qwen_mtp.cu
   src/kernels/dflash2.cu
   src/kernels/glimmer.cu
+  src/kernels/glimmer_w4a16.cu
   src/kernels/paged_kv_append.cu
   src/kernels/qsa.cu
   src/kernels/qsa_warp.cu
@@ -2141,15 +2142,24 @@ foreach(ERGO_DENSE 6 5 66555)
     PROPERTIES DEPENDS ergo_forward_fixture_d${ERGO_DENSE})
 endforeach()
 
+add_executable(glimmer_w4a16_test tests/cuda/glimmer_w4a16_test.cpp)
+target_link_libraries(glimmer_w4a16_test PRIVATE dgpp_kernels CUDA::cudart)
+dgpp_set_common(glimmer_w4a16_test)
+add_test(NAME glimmer_w4a16_test COMMAND glimmer_w4a16_test)
+set_tests_properties(glimmer_w4a16_test PROPERTIES LABELS "gpu" RUN_SERIAL TRUE)
+
 add_executable(glimmer_forward_test tests/cuda/glimmer_forward_test.cpp)
 target_link_libraries(glimmer_forward_test PRIVATE dgpp_models_glimmer)
 dgpp_set_common(glimmer_forward_test)
 set(GLIMMER_FIXTURE ${CMAKE_CURRENT_BINARY_DIR}/glimmer_fixture)
 add_test(NAME glimmer_forward_fixture COMMAND glimmer_forward_test --write-fixture ${GLIMMER_FIXTURE})
 set_tests_properties(glimmer_forward_fixture PROPERTIES FIXTURES_SETUP glimmer_fixture)
+add_test(NAME glimmer_hybrid_fixture
+  COMMAND ${DSV41_PYTHON} ${CMAKE_CURRENT_SOURCE_DIR}/tests/cuda/glimmer_reference.py ${GLIMMER_FIXTURE} --make-hybrid)
+set_tests_properties(glimmer_hybrid_fixture PROPERTIES FIXTURES_REQUIRED glimmer_fixture FIXTURES_SETUP glimmer_hybrid)
 foreach(mode smoke generate decode)
   add_test(NAME glimmer_forward_${mode} COMMAND glimmer_forward_test --${mode} ${GLIMMER_FIXTURE})
-  set_tests_properties(glimmer_forward_${mode} PROPERTIES FIXTURES_REQUIRED glimmer_fixture LABELS "gpu" RUN_SERIAL TRUE)
+  set_tests_properties(glimmer_forward_${mode} PROPERTIES FIXTURES_REQUIRED glimmer_hybrid LABELS "gpu" RUN_SERIAL TRUE)
 endforeach()
 set_tests_properties(glimmer_forward_generate PROPERTIES FIXTURES_SETUP glimmer_outputs)
 add_test(NAME glimmer_forward_reference
