@@ -9,7 +9,8 @@ legacy output-span rate. SSE updates can carry several tokens.
 
 Use --classes to run separate sweeps for prose, code, JSON, math and chat.
 On a server without a thinking switch, default class sweeps use text
-completion for visible answers. --think retains the server's chat mode.
+completion for visible answers. Qwen4 and Avifenesh 1214 also use Python
+completion for the code class. --think retains the server's chat mode.
 Use --temperature to measure sampled requests.
 
     serve_load.py HOST PORT [--concurrency 1,2,4] [--max-tokens 320] [--think]
@@ -30,7 +31,10 @@ import statistics
 from datetime import datetime
 from bench_stream import GLIMMER_MODELS, check_class_output, read_completion, phase_metrics
 
-AVIFENESH_1214_MODEL = "Avifenesh/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw"
+PYTHON_COMPLETION_MODELS = (
+    "Avifenesh/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw",
+    "Qwen4-35B-A3B",
+)
 
 PROMPTS = [
     "Write a detailed technical essay of at least 800 words on how a paged key-value cache works in a "
@@ -228,10 +232,9 @@ def _stream_one(host, port, model, prompt, max_tokens, think, out, temperature, 
         "stream": True,
         "stream_options": {"include_usage": True},
     }
-    # The four-rank Avifenesh chat reply can spend the entire code
-    # budget on a module docstring, examples and imports. Use the shared
-    # Python completion format for the whole class at both world sizes.
-    if not think and prompt_class == "code" and model == AVIFENESH_1214_MODEL:
+    # These models can spend the entire chat budget on documentation
+    # and imports. Use the same Python prompt across all world sizes.
+    if not think and prompt_class == "code" and model in PYTHON_COMPLETION_MODELS:
         endpoint = "/v1/completions"
         prompt = completion_prompt(prompt_class, prompt, model)
         del body["messages"]

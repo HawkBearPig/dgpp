@@ -583,6 +583,14 @@ task, 256-token limit and check for a visible definition. The other
 four classes still use chat with thinking off. HumanEval uses its
 own unchanged chat prompts.
 
+Both Qwen4-35B-A3B templates use that Python completion format for the
+code class too. On one and two nodes, the safetensors header reader
+chat response spent all 256 tokens on documentation and examples. All
+15 code tasks produced a visible definition in completion mode on each
+template. The other four classes, HumanEval and cold prefill probes
+keep their original prompts. Compare code rates only across runs that
+use the same prompt format.
+
 Muse Glimmer uses its own user and `assistant to=user` headers for
 prose, math and chat. With generic Markdown headings the model sometimes
 repeated the task in a new turn. The user message carries the same task
