@@ -622,7 +622,9 @@ __global__ __launch_bounds__(kSelectThreads) void select_from_keys_kernel(
   const int64_t key_count = Partitioned
       ? (visible / kPartitionPools) * select_k + min(visible % kPartitionPools, int64_t{select_k})
       : visible;
-  if (key_count > kSelectTile)
+  // Even a long row can shrink to one tile after partitioning. The bitonic
+  // merge spans 2 * select_k entries and needs a power-of-two length.
+  if (key_count > kSelectTile || (select_k & (select_k - 1)) != 0)
     qsa_select_radix(fn, key_count, select_k, best_hi, best_lo, tile_hi, tile_lo);
   else
     select_topk_stream(fn, 0, key_count, best_hi, best_lo, tile_hi, tile_lo, select_k);
@@ -1058,10 +1060,10 @@ void qsa_index_decode_update(const uint16_t* raw_k, int64_t k_stride, const uint
 
 template <typename Key, bool Paired = false>
 static void launch_index_score(const uint16_t* q, int64_t q_row_stride, const int32_t* req_ids,
-                     const int64_t* pos, int rows, const int32_t* block_tables,
-                     int blocks_per_request, const uint16_t* index_cache, int pools_per_block,
-                     int heads, int dim, int kpool, Key* keys_ws, int64_t ws_stride,
-                     cudaStream_t stream, int64_t visible_pool_bound, int select_k) {
+                               const int64_t* pos, int rows, const int32_t* block_tables,
+                               int blocks_per_request, const uint16_t* index_cache, int pools_per_block,
+                               int heads, int dim, int kpool, Key* keys_ws, int64_t ws_stride,
+                               cudaStream_t stream, int64_t visible_pool_bound, int select_k) {
   if (rows <= 0) return;
   if (!q || !req_ids || !pos || !block_tables || !index_cache || !keys_ws)
     throw std::invalid_argument("qsa_index_score: null pointer");
@@ -1110,8 +1112,8 @@ static void launch_index_score(const uint16_t* q, int64_t q_row_stride, const in
 
 template <typename Key, bool Partitioned = false>
 static void launch_select_from_keys(const Key* keys_ws, int64_t ws_stride, const int64_t* pos, int rows,
-                           int select_k, int kpool, int max_selected, int32_t* topk_out,
-                           int32_t* out_counts, cudaStream_t stream) {
+                                    int select_k, int kpool, int max_selected, int32_t* topk_out,
+                                    int32_t* out_counts, cudaStream_t stream) {
   if (rows <= 0) return;
   if (!keys_ws || !pos || !topk_out || !out_counts)
     throw std::invalid_argument("qsa_select_from_keys: null pointer");
@@ -1148,12 +1150,21 @@ void qsa_prefill_index(const uint16_t* q, int64_t q_row_stride, const int32_t* r
                        int blocks_per_request, const uint16_t* index_cache, int pools_per_block,
                        int heads, int dim, int kpool, uint32_t* scores, int64_t visible_pool_bound,
                        int select_k, int max_selected, int32_t* topk_out, int32_t* out_counts,
-                        cudaStream_t stream, bool pair_queries, uint64_t* candidates) {
+                       cudaStream_t stream, bool pair_queries, uint64_t* candidates) {
+  if (rows <= 0) return;
+  // This bound is also the score stride. Decode's -1 sentinel requires
+  // a separate workspace stride and cannot be used here.
+  if (visible_pool_bound < 0)
+    throw std::invalid_argument("qsa_prefill_index: visible pool bound must be non-negative");
+  if (kpool <= 0 || pools_per_block <= 0)
+    throw std::invalid_argument("qsa_prefill_index: kpool and pools_per_block must be positive");
+  if (select_k <= 0)
+    throw std::invalid_argument("qsa_prefill_index: select_k must be positive");
   const bool aligned = q_row_stride % 8 == 0 && reinterpret_cast<uintptr_t>(q) % 16 == 0;
   const auto score = pair_queries && aligned ? launch_index_score<uint32_t, true> : launch_index_score<uint32_t>;
   score(q, q_row_stride, req_ids, pos, rows, block_tables, blocks_per_request, index_cache,
         pools_per_block, heads, dim, kpool, scores, visible_pool_bound, stream, visible_pool_bound, select_k);
-  if (candidates && rows > 0 && select_k > 0 && visible_pool_bound > kPartitionPools) {
+  if (candidates && visible_pool_bound > kPartitionPools) {
     const int64_t stride = qsa_prefill_candidate_stride(visible_pool_bound, select_k);
     const dim3 grid(static_cast<unsigned>(rows), static_cast<unsigned>(stride / select_k));
     const size_t smem = (2 * static_cast<size_t>(select_k) + kQsaHistBins + kQsaBoundaryKeys) * sizeof(uint32_t);

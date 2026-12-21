@@ -938,6 +938,9 @@ DGPP_TEST(qsa_index_large_paged_pools_match_every_host_key_and_token) {
     const auto got_counts = down<int32_t>(counts, rows);
     DevBuf compact_keys(size_t(rows) * pools * sizeof(uint32_t));
     DevBuf candidates(size_t(rows) * dgpp::qsa_prefill_candidate_stride(pools, select_k) * sizeof(uint64_t));
+    // A missing write must not inherit the reference selection.
+    DGPP_CUDA_OK(cudaMemsetAsync(selected.p, 0xa5, selected.bytes, stream));
+    DGPP_CUDA_OK(cudaMemsetAsync(counts.p, 0xa5, counts.bytes, stream));
     dgpp::qsa_prefill_index(ptr<uint16_t>(dq), heads * dim, ptr<int32_t>(dr), ptr<int64_t>(dp),
                             rows, ptr<int32_t>(dt), blocks, ptr<uint16_t>(dc), ppb, heads, dim,
                             kpool, mptr<uint32_t>(compact_keys), pools, select_k, width, mptr<int32_t>(selected),
@@ -992,6 +995,51 @@ DGPP_TEST(qsa_index_large_paged_pools_match_every_host_key_and_token) {
         "[ .. ] %d pools, 64-token permuted paging: every key/token and graph replay exact\n",
         pools);
   }
+}
+
+DGPP_TEST(qsa_prefill_partition_merge_non_power_of_two_budget) {
+  // Four partitions contribute 384 candidates each. All scores tie, so
+  // the first 384 pools must win, in order, with no incomplete tail.
+  constexpr int k = 384, pools = 65536, ppb = 16, kpool = 4, width = k * kpool + kpool - 1;
+  std::vector<int32_t> table(pools / ppb);
+  std::iota(table.begin(), table.end(), 0);
+  DevBuf dt = up(table), dr = up(std::vector<int32_t>{0});
+  DevBuf dp = up(std::vector<int64_t>{pools * kpool - 1});
+  DevBuf dq = up(std::vector<uint16_t>(4 * 128, 0)), dc(pools * 128 * sizeof(uint16_t));
+  DevBuf scores(pools * sizeof(uint32_t));
+  DevBuf candidates(dgpp::qsa_prefill_candidate_stride(pools, k) * sizeof(uint64_t));
+  DevBuf selected(width * sizeof(int32_t)), counts(sizeof(int32_t));
+  cudaStream_t stream = test_stream();
+  DGPP_CUDA_OK(cudaMemsetAsync(dc.p, 0, dc.bytes, stream));
+  dgpp::qsa_prefill_index(ptr<uint16_t>(dq), 4 * 128, ptr<int32_t>(dr), ptr<int64_t>(dp), 1,
+                          ptr<int32_t>(dt), pools / ppb, ptr<uint16_t>(dc), ppb, 4, 128, kpool,
+                          mptr<uint32_t>(scores), pools, k, width, mptr<int32_t>(selected),
+                          mptr<int32_t>(counts), stream, true, mptr<uint64_t>(candidates));
+  DGPP_CUDA_OK(cudaStreamSynchronize(stream));
+  const int count = down<int32_t>(counts, 1)[0];
+  require(count == k * kpool, "expected 1536 selected tokens, got " + std::to_string(count));
+  std::vector<int32_t> want(width, -1);
+  std::iota(want.begin(), want.begin() + k * kpool, 0);
+  require(down<int32_t>(selected, width) == want, "tie-break or padding changed during merge");
+}
+
+DGPP_TEST(qsa_prefill_rejects_invalid_geometry_before_scoring) {
+  // The prefill bound doubles as a stride, so even decode's -1 sentinel
+  // must be rejected before a kernel can use it for row addressing.
+  const auto check = [](int bound, int ppb, int kpool, int k, const char* field) {
+    try {
+      dgpp::qsa_prefill_index(nullptr, 512, nullptr, nullptr, 1, nullptr, 1, nullptr, ppb,
+                              4, 128, kpool, nullptr, bound, k, 2051, nullptr, nullptr, nullptr);
+    } catch (const std::invalid_argument& e) {
+      require(std::string(e.what()).find(field) != std::string::npos, e.what());
+      return;
+    }
+    throw std::runtime_error(std::string("accepted invalid ") + field);
+  };
+  check(-1, 16, 4, 512, "visible pool bound");
+  check(4096, 0, 4, 512, "pools_per_block");
+  check(4096, 16, 0, 512, "kpool");
+  check(4096, 16, 4, 0, "select_k");
 }
 
 DGPP_TEST(qsa_select_long_ties_boundaries_and_graph_shape_changes) {

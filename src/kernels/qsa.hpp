@@ -127,7 +127,7 @@ void qsa_index_score(const uint16_t* q, int64_t q_row_stride, const int32_t* req
                      cudaStream_t stream, int64_t visible_pool_bound = -1, int select_k = 0);
 
 // One block per row: the select_k smallest keys of keys_ws[r, 0..visible)
-// (exact radix selection above 2048 pools, streaming top-k otherwise), with
+// (radix selection above 2048 pools or for a non-power-of-two select_k), with
 // pools expanded in ascending order and the row's incomplete tail appended; topk_out int32
 // [rows, max_selected] (-1 padded), out_counts [rows]. select_k <= 1024.
 // Rows with visible <= select_k emit all tokens directly without reading keys.
@@ -136,8 +136,8 @@ void qsa_select_from_keys(const uint64_t* keys_ws, int64_t ws_stride, const int6
                           int32_t* topk_out, int32_t* out_counts, cudaStream_t stream);
 
 // Exact prefill scoring and selection with one uint32 score per visible pool.
-// The workspace needs rows * visible_pool_bound scores; the bound must cover
-// every row. Pool ids are implicit and restored when breaking ties.
+// The workspace needs rows * visible_pool_bound scores. This non-negative
+// bound must cover every row. Pool ids are implicit and restored for ties.
 // When non-null, candidates needs rows * qsa_prefill_candidate_stride entries.
 int64_t qsa_prefill_candidate_stride(int64_t pools, int select_k);
 void qsa_prefill_index(const uint16_t* q, int64_t q_row_stride, const int32_t* req_ids,
@@ -145,7 +145,7 @@ void qsa_prefill_index(const uint16_t* q, int64_t q_row_stride, const int32_t* r
                        int blocks_per_request, const uint16_t* index_cache, int pools_per_block,
                        int heads, int dim, int kpool, uint32_t* scores, int64_t visible_pool_bound,
                        int select_k, int max_selected, int32_t* topk_out, int32_t* out_counts,
-                        cudaStream_t stream, bool pair_queries = false, uint64_t* candidates = nullptr);
+                       cudaStream_t stream, bool pair_queries = false, uint64_t* candidates = nullptr);
 
 // Listed GQA attention partials: one block per (row, split, head group of
 // hpb heads sharing a kv head); q bf16 rows of local_heads x dim (row
