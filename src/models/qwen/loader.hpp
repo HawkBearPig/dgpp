@@ -172,6 +172,7 @@ struct QwenLayerResident {
   QwenQsaResident qsa;  // QSA layers (the draft layer too)
   QwenMoeResident moe;
   QwenPleResident ple;  // the PLE layer only
+  uint64_t expert_direct_bytes = 0;  // accepted aligned reads, excluding mapped fallbacks
   size_t bytes = 0;
 };
 

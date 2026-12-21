@@ -282,13 +282,6 @@ inline size_t host_mem_available_bytes() {
   return 0;
 }
 
-// A verbatim tensor copy that a loader can batch with nearby file ranges.
-// Destinations must be filled before packing or uploading the layer.
-struct RawTensorCopy {
-  const TensorInfo* tensor;
-  void* dst;
-};
-
 // Everything one layer build needs, minus the family. `copy` false = the
 // counting pass: identical allocation sequence, no memcpys, no kernel
 // launches (source lookups stay inside if (copy) — the counting pass has

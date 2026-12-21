@@ -6,6 +6,7 @@
 // byte formulas equal actual usage and the source-byte plan equals the
 // bytes read; the globals and the n-gram table slice; resident cache hits
 // and the image round trip; and a tampered hash buffer is refused.
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -14,10 +15,12 @@
 #include <filesystem>
 #include <fstream>
 #include <numeric>
-#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+#include <fcntl.h>
+#include <unistd.h>
 
 #include <cuda_runtime.h>
 
@@ -854,38 +857,42 @@ DGPP_TEST(qwen_loader_fp8_head_cache_round_trip_and_rebuild) {
 
 DGPP_TEST(qwen_loader_batched_fp8_experts_match_mapped_weights) {
   dgpp::test::TempDir dir("qwen-fp8-expert-reads");
-  auto cfg = qwenfx::tiny_config();
-  cfg.moe_intermediate_size = 128;
-  cfg.experts_fp8_f32_scales = true;
-  qwenfx::write_fixture(cfg, dir.path().string());
-  struct RestoreSettings {
-    std::string cache = QwenLayerStream::resident_image_dir();
-    std::optional<std::string> flag;
-    RestoreSettings() {
-      if (const char* value = std::getenv("DGPP_QWEN_EXPERT_DIRECT_READ")) flag = value;
-      QwenLayerStream::set_resident_image_dir("");
-    }
-    ~RestoreSettings() {
-      QwenLayerStream::set_resident_image_dir(cache);
-      if (flag) ::setenv("DGPP_QWEN_EXPERT_DIRECT_READ", flag->c_str(), 1);
-      else ::unsetenv("DGPP_QWEN_EXPERT_DIRECT_READ");
-    }
+  const auto cfg = qwenfx::tiny_qwen4_moe_config();
+  qwenfx::write_fixture_for(cfg, dir.path().string());
+
+  // Probe the fixture independently. A broken loader or a lost eligibility
+  // condition on a capable filesystem must fail this test, never skip it.
+  alignas(4096) char page[4096];
+  const int fd = ::open((dir.path() / "model.safetensors").c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
+  const ssize_t n = fd < 0 ? -1 : ::pread(fd, page, sizeof page, 0);
+  const int error = errno;
+  if (fd >= 0) ::close(fd);
+  if (n < 0 && (error == EINVAL || error == EOPNOTSUPP || error == ENOSYS))
+    dgpp::test::skip("fixture filesystem does not support aligned direct reads");
+  require(n == sizeof page, "could not probe direct I/O on the fixture");
+
+  struct RestoreCache {
+    std::string previous = QwenLayerStream::resident_image_dir();
+    ~RestoreCache() { QwenLayerStream::set_resident_image_dir(previous); }
   } restore;
-  const auto load = [&](const char* flag) {
-    ::setenv("DGPP_QWEN_EXPERT_DIRECT_READ", flag, 1);
+  QwenLayerStream::set_resident_image_dir("");
+  const auto load = [&](bool direct) {
+    dgpp::test::ScopedEnv flag("DGPP_QWEN_EXPERT_DIRECT_READ", direct ? "1" : "0");
     QwenLayerStream stream(cfg, dir.path().string(), 0, 1, dgpp::QwenResidency::Resident,
                            dgpp::QwenHeadSharding::Full, /*resident_mtp=*/true);
     stream.preload_if_requested(2);
     std::vector<std::vector<uint8_t>> layers;
     for (int layer = 0; layer < stream.max_layer(); ++layer) {
+      const auto& loaded = stream.load_layer(layer);
+      require((loaded.expert_direct_bytes > 0) == direct, "wrong expert read path for layer " + std::to_string(layer));
       const auto [ptr, bytes] = stream.resident_layer_span(layer);
       require(ptr != nullptr && bytes != 0, "layer is resident");
       layers.push_back(device_bytes(ptr, bytes));
     }
     return std::pair{std::move(layers), stream.source_bytes_read()};
   };
-  const auto mapped = load("0");
-  const auto batched = load("1");
+  const auto mapped = load(false);
+  const auto batched = load(true);
   require(mapped == batched, "batched expert reads match mapped layer bytes and source accounting");
 }
 

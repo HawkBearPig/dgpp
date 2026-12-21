@@ -1199,6 +1199,7 @@ add_executable(unit_tests
   tests/unit/qwen_config_test.cpp
   tests/unit/qwen_csf_test.cpp
   tests/unit/qwen_image_stage_test.cpp
+  tests/unit/qwen_expert_reader_test.cpp
   tests/unit/qwen_vision_dequant_test.cpp
   tests/unit/qwen_binding_test.cpp
   tests/unit/qwen35_config_test.cpp

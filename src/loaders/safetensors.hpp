@@ -47,6 +47,13 @@ struct TensorInfo {
   }
 };
 
+// A verbatim tensor copy that a loader can batch with nearby file ranges.
+// Destinations must be filled before packing or uploading the layer.
+struct RawTensorCopy {
+  const TensorInfo* tensor;
+  void* dst;
+};
+
 class SafetensorsFile {
  public:
   ~SafetensorsFile() { close_mapping(/*drop_page_cache=*/false); }
