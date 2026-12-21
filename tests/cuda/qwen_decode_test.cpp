@@ -221,7 +221,9 @@ int run_prefill_head(const std::string& dir) {
                 "prefill head comparison received different hidden states");
         model.session_close(0);
       }
-      for (const int length : {1, 8, 17, 129, 257}) {
+      // 64 + 65 and 128 + 129 cross the GEMV and streaming MMA limits
+      // when the head uses the combined row count.
+      for (const int length : {1, 8, 17, 64, 128, 129, 257}) {
         const auto a = smoke_tokens(cfg, length, 0xAB00 + length);
         const auto b = smoke_tokens(cfg, length + 1, 0xCD00 + length);
         const auto full = model.session_prefill_group({0, 1}, {&a, &b});
@@ -245,6 +247,97 @@ int run_prefill_head(const std::string& dir) {
     }
   }
   std::printf("[ OK ] BF16/FP8 compact and full prefill heads match through 4096 rows, groups and decode\n");
+  return 0;
+}
+
+// The one-Spark Qwen4 recipe. Compare every logit, since a difference in
+// the first walk can take several subsequent greedy steps to change a token.
+int run_batch_parity(const std::string& dir) {
+  const auto cfg = QwenTextConfig::from_json_file((fs::path(dir) / "config.json").string());
+  dgpp::QwenLayerStream::set_dense_weights_fp8(true);
+  dgpp::QwenLayerStream::set_prefill_fp8_gemm(true);
+  QwenModel::set_default_prefill_dense_tile(true);
+  QwenModel::set_native_attention(true, false);
+  QwenModel model(cfg, dir, 512, 4096, QwenResidency::Resident, nullptr, 0, 1,
+                  8, true, 24, true, true, dgpp::LatentFormat::kFp8);
+  const auto check = [](const QwenModel::Outputs& got, const QwenModel::Outputs& solo,
+                        const std::string& what) {
+    require(got.final_hidden_bits == solo.final_hidden_bits, what + " changed hidden state");
+    require(!solo.logits.empty() && bitwise(got.logits, solo.logits), what + " changed logits");
+  };
+  const auto close = [&](int count) {
+    for (int slot = 0; slot < count; ++slot) model.session_close(slot);
+    require(model.kv_blocks_in_use() == 0, "batch parity leaked KV blocks");
+  };
+  const auto start_decoder = [&](int slot) {
+    (void)model.session_prefill(slot, smoke_tokens(cfg, 16 + slot, 113 + slot));
+    model.session_reserve_blocks(slot, 64);
+  };
+  const auto a = smoke_tokens(cfg, 160, 742);
+  const auto b = smoke_tokens(cfg, 160, 814);
+  const auto s = smoke_tokens(cfg, 17, 741);
+  const std::vector<const std::vector<int64_t>*> prompts{&a, &b, &s};
+  std::vector<QwenModel::Outputs> reference;
+  for (int slot = 0; slot < 3; ++slot) {
+    reference.push_back(model.session_prefill(slot, *prompts[slot]));
+    model.session_close(slot);
+  }
+  const std::vector<int64_t> feed{125, 43, 44};
+  start_decoder(1);
+  const auto solo = model.session_verify_batch({1}, {feed}).front();
+  model.session_rollback(1, 2, 3);
+  const auto next = model.session_step(1, 51);
+  model.session_close(1);
+
+  // Swap the readers without changing their slots or the decoder prefix.
+  for (bool long_first : {true, false}) {
+    start_decoder(1);
+    auto reader = model.session_prefill_begin(0, a, 256, 256);
+    auto short_reader = model.session_prefill_begin(2, s, 64, 64);
+    reader.final_output_only = short_reader.final_output_only = true;
+    std::vector<QwenModel::PrefillCursor*> readers{&reader, &short_reader};
+    std::vector<int64_t> budgets{192, 64};
+    if (!long_first) {
+      std::swap(readers[0], readers[1]);
+      std::swap(budgets[0], budgets[1]);
+    }
+    const auto decoded = model.session_prefill_verify_group(readers, budgets, {1}, {feed});
+    require(reader.next == reader.end && short_reader.next == short_reader.end, "incomplete mixed readers");
+    check(decoded.at(0), solo, long_first ? "decode beside 160+17" : "decode beside 17+160");
+    check(reader.output, reference[0], "long mixed reader");
+    check(short_reader.output, reference[2], "short mixed reader");
+    model.session_rollback(1, 2, 3);
+    check(model.session_step(1, 51), next, "decode after mixed rollback");
+    close(3);
+  }
+
+  // Cold simultaneous arrivals can still share a walk with early admission off.
+  std::vector<int> order{0, 1, 2};
+  do {
+    const auto group = model.session_prefill_group(
+        order, {prompts[order[0]], prompts[order[1]], prompts[order[2]]});
+    for (int i = 0; i < 3; ++i)
+      check(group.at(i), reference[order[i]], "cold slot " + std::to_string(order[i]));
+    close(3);
+  } while (std::next_permutation(order.begin(), order.end()));
+
+  // Three verify rows per slot at MTP depth two, including partial groups.
+  std::vector<int> slots;
+  std::vector<std::vector<int64_t>> feeds;
+  std::vector<QwenModel::Outputs> verified;
+  for (int count = 1; count <= 8; ++count) {
+    slots.push_back(count - 1);
+    feeds.push_back(smoke_tokens(cfg, 3, 900 + count));
+    start_decoder(slots.back());
+    verified.push_back(model.session_verify_batch({slots.back()}, {feeds.back()}).front());
+    model.session_close(slots.back());
+    for (int slot : slots) start_decoder(slot);
+    const auto batch = model.session_verify_batch(slots, feeds);
+    for (int slot : slots)
+      check(batch.at(slot), verified[slot], "verify slot " + std::to_string(slot) + " at C" + std::to_string(count));
+    close(count);
+  }
+  std::printf("[ OK ] Qwen4 FP8 cold, mixed and C1-C8 verify rows match solo\n");
   return 0;
 }
 
@@ -1911,7 +2004,7 @@ int main(int argc, char** argv) {
     dgpp::QwenModel::set_default_prefill_dense_tile(true);
 
   std::string fixture, checkpoint, ids_text;
-  bool fp8_head = false, prefill_head = false, dense_fp8 = false, rows_invariance = false;
+  bool fp8_head = false, prefill_head = false, dense_fp8 = false, rows_invariance = false, batch_parity = false;
   int steps = 4;
   int layers_extra = -1;
   for (int i = 1; i < argc; ++i) {
@@ -1925,6 +2018,8 @@ int main(int argc, char** argv) {
       prefill_head = true;
     else if (a == "--rows-invariance")
       rows_invariance = true;
+    else if (a == "--batch-parity")
+      batch_parity = true;
     else if (a == "--dense-fp8")  // the whole run under engine.dense_weights = fp8
       dense_fp8 = true;
     else if (a == "--checkpoint-dir" && i + 1 < argc) checkpoint = argv[++i];
@@ -1934,6 +2029,7 @@ int main(int argc, char** argv) {
   }
   try {
     if (dense_fp8) dgpp::QwenLayerStream::set_dense_weights_fp8(true);
+    if (!fixture.empty() && batch_parity) return run_batch_parity(fixture);
     if (!fixture.empty() && rows_invariance) return run_rows_invariance(fixture);
     if (!fixture.empty()) return prefill_head ? run_prefill_head(fixture) : run_fixture(fixture, fp8_head);
     if (!checkpoint.empty()) {
@@ -1947,7 +2043,8 @@ int main(int argc, char** argv) {
     }
     std::fprintf(
         stderr,
-        "usage: --fixture DIR [--fp8-head | --prefill-head] | --checkpoint-dir DIR --ids 1,2,... [--steps N]\n");
+        "usage: --fixture DIR [--fp8-head | --prefill-head | --batch-parity | --rows-invariance] | "
+        "--checkpoint-dir DIR --ids 1,2,... [--steps N]\n");
     return 2;
   } catch (const std::exception& e) {
     std::fprintf(stderr, "[FAIL] %s\n", e.what());

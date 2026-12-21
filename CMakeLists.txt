@@ -844,6 +844,9 @@ target_link_libraries(qwen_decode_test PRIVATE dgpp_models_qwen_layers dgpp_mode
 dgpp_set_common(qwen_decode_test)
 add_test(NAME qwen_decode_test COMMAND qwen_decode_test --fixture ${QWEN_FORWARD_FIXTURE})
 set_tests_properties(qwen_decode_test PROPERTIES DEPENDS qwen_forward_fixture)
+add_test(NAME qwen_qwen4moe_prefill_head COMMAND qwen_decode_test --fixture ${QWEN_QWEN4MOE_FIXTURE} --prefill-head)
+add_test(NAME qwen_qwen4moe_batch_parity COMMAND qwen_decode_test --fixture ${QWEN_QWEN4MOE_FIXTURE} --batch-parity)
+set_tests_properties(qwen_qwen4moe_prefill_head qwen_qwen4moe_batch_parity PROPERTIES DEPENDS qwen_qwen4moe_fixture)
 add_test(NAME qwen_fp4local_decode_test COMMAND qwen_decode_test --fixture ${QWEN_FP4LOCAL_FIXTURE})
 add_test(NAME qwen_fp4local_decode_rows_invariance COMMAND qwen_decode_test --fixture ${QWEN_FP4LOCAL_FIXTURE} --rows-invariance)
 set_tests_properties(qwen_fp4local_decode_test qwen_fp4local_decode_rows_invariance
