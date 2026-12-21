@@ -449,7 +449,6 @@ class QwenModel : public SessionModel<QwenModel> {
   QwenGlobalsResident globals_;
   QwenNgramTableResident table_;
   bool has_ple_ = false;
-  bool preserve_fp8_rows_ = false;
   int n_moe_layers_ = 0;
 
   // Layer objects (built at first use, rebound per layer).

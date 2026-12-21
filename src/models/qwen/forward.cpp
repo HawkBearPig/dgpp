@@ -85,6 +85,9 @@ QwenModel::QwenModel(const QwenTextConfig& cfg, const std::string& checkpoint_di
               tp_world > 1 ? QwenHeadSharding::VocabSharded : QwenHeadSharding::Full,
               mtp && residency == QwenResidency::Resident) {
   if (max_tokens <= 0) throw std::invalid_argument("QwenModel: max_tokens must be positive");
+  // Only qwen4_moe_text with block FP8 experts ships F32 scales.
+  if (cfg_.fp8_batch_parity && (tp_world != 1 || !cfg_.experts_fp8_f32_scales || !QwenLayerStream::dense_weights_fp8()))
+    throw std::invalid_argument("QwenModel: batch parity requires single-rank Qwen4 FP8 with FP8 dense weights");
   if (mtp && cfg_.mtp_layer() < 0)
     throw std::invalid_argument("QwenModel: the config has no draft layer (mtp)");
   DFlash2Config dfcfg;  // v2, parsed here for the pool's draft-plane geometry
@@ -170,10 +173,6 @@ QwenModel::QwenModel(const QwenTextConfig& cfg, const std::string& checkpoint_di
   // a different chain.
   gw_.mma_from_rows = 1;
   has_ple_ = !cfg_.ple_layer_ids.empty();
-  // Only qwen4_moe_text with block FP8 experts ships F32 scales. Keep
-  // Flash-Next, BF16 dense weights and sharded deployments on their usual
-  // projection paths until their width and throughput checks cover this.
-  preserve_fp8_rows_ = tp_world == 1 && cfg_.experts_fp8_f32_scales && QwenLayerStream::dense_weights_fp8();
   if (has_ple_) table_ = loader_.load_ngram_table();
   for (int l = 0; l < cfg_.num_hidden_layers; ++l)
     (cfg_.layers[static_cast<size_t>(l)] == QwenLayerKind::Gdn ? num_gdn_ : num_qsa_) += 1;
@@ -269,7 +268,7 @@ QwenModel::QwenModel(const QwenTextConfig& cfg, const std::string& checkpoint_di
   }
   // The mixer (the final read) is a global.
   mixer_ = std::make_unique<QwenGrSite>(globals_.mixer, gw_, cfg_.hc_count, H, cfg_.hc_lowrank,
-                                        max_tokens_, cfg_.rms_norm_eps, preserve_fp8_rows_);
+                                        max_tokens_, cfg_.rms_norm_eps, cfg_.fp8_batch_parity);
   for (int req = 0; req < max_requests_; ++req) push_context(req, eos_, eos_);
   if (mtp_) {
     if (!globals_.mtp_fc_embedding || !globals_.mtp_fc_hidden || !globals_.mtp_pre_fc_norm_embedding ||
@@ -285,7 +284,7 @@ QwenModel::QwenModel(const QwenTextConfig& cfg, const std::string& checkpoint_di
     mtp_en_ = dev_alloc<uint16_t>(M * H);
     mtp_ein_ = dev_alloc<uint16_t>(M * H);
     mtp_mixer_ = std::make_unique<QwenGrSite>(globals_.mtp_mixer, gw_, cfg_.hc_count, H, cfg_.hc_lowrank,
-                                               max_tokens_, cfg_.rms_norm_eps, preserve_fp8_rows_);
+                                               max_tokens_, cfg_.rms_norm_eps, cfg_.fp8_batch_parity);
   }
   if (dflash2_) {
     // The DFlash2 drafter (models/dflash2/drafter.hpp, the shared
@@ -916,9 +915,9 @@ void QwenModel::build_layer_objects(const QwenLayerResident& r) {
   const int H = cfg_.hidden_size;
   if (!attn_gr_) {
     attn_gr_ = std::make_unique<QwenGrSite>(r.attn_gr, gw_, cfg_.hc_count, H, cfg_.hc_lowrank, max_tokens_,
-                                           cfg_.rms_norm_eps, preserve_fp8_rows_);
+                                           cfg_.rms_norm_eps, cfg_.fp8_batch_parity);
     mlp_gr_ = std::make_unique<QwenGrSite>(r.mlp_gr, gw_, cfg_.hc_count, H, cfg_.hc_lowrank, max_tokens_,
-                                          cfg_.rms_norm_eps, preserve_fp8_rows_);
+                                          cfg_.rms_norm_eps, cfg_.fp8_batch_parity);
   } else {
     attn_gr_->rebind(r.attn_gr);
     mlp_gr_->rebind(r.mlp_gr);
@@ -949,7 +948,7 @@ void QwenModel::build_layer_objects(const QwenLayerResident& r) {
                                           table_slots);
     moe_->set_mma_from_rows(gw_.mma_from_rows);
     moe_->set_prefill_dense_tile(prefill_dense_tile_enabled_);
-    moe_->set_preserve_fp8_decode_rows(preserve_fp8_rows_);
+    moe_->set_preserve_fp8_decode_rows(cfg_.fp8_batch_parity);
   } else {
     moe_->rebind(moe_view(r.moe));
   }
@@ -1236,7 +1235,7 @@ QwenModel::Outputs QwenModel::run_rows(const RowRun& run) {
     // A long reader can change the projection of an adjacent reader or
     // absorb the decoder prefix into prefill. Keep the prefix together
     // and give each Qwen4 FP8 reader its standalone width in any order.
-    if (preserve_fp8_rows_) {
+    if (cfg_.fp8_batch_parity) {
       run.for_each_kernel_group([](int, int) { return false; }, visit);
       return;
     }
@@ -1537,7 +1536,7 @@ QwenModel::Outputs QwenModel::run_rows(const RowRun& run) {
         configure_gemm_rows(T, run.decode);
       }
     });
-  } else if (preserve_fp8_rows_ && run.num_spans) {
+  } else if (cfg_.fp8_batch_parity && run.num_spans) {
     // The full diagnostic head must cross the same GEMV/MMA thresholds
     // as the compact head. Its output rows retain their original offsets.
     for_each_kernel_group([&](int row0, int rows, bool, int) {

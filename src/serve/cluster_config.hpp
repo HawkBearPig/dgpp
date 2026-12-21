@@ -114,6 +114,7 @@ struct ClusterConfig {
     // encoded to block FP8 at load — the same recipe as the FP8 releases;
     // docs/qwen38_single_spark.md).
     std::string dense_weights = "checkpoint";
+    bool qwen4_fp8_batch_parity = false;
     std::string fp8_head = "gemv";  // Qwen head: gemv | mma (opt-in)
     // The MTP draft head's read (2026-10-13; kernels/head_screen.hpp):
     // "exact" streams the whole head per draft token; "screen" finds the

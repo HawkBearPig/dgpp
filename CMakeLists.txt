@@ -846,7 +846,10 @@ add_test(NAME qwen_decode_test COMMAND qwen_decode_test --fixture ${QWEN_FORWARD
 set_tests_properties(qwen_decode_test PROPERTIES DEPENDS qwen_forward_fixture)
 add_test(NAME qwen_qwen4moe_prefill_head COMMAND qwen_decode_test --fixture ${QWEN_QWEN4MOE_FIXTURE} --prefill-head)
 add_test(NAME qwen_qwen4moe_batch_parity COMMAND qwen_decode_test --fixture ${QWEN_QWEN4MOE_FIXTURE} --batch-parity)
-set_tests_properties(qwen_qwen4moe_prefill_head qwen_qwen4moe_batch_parity PROPERTIES DEPENDS qwen_qwen4moe_fixture)
+add_test(NAME qwen_qwen4moe_prefill_head_parity
+  COMMAND qwen_decode_test --fixture ${QWEN_QWEN4MOE_FIXTURE} --prefill-head --batch-parity)
+set_tests_properties(qwen_qwen4moe_prefill_head qwen_qwen4moe_batch_parity qwen_qwen4moe_prefill_head_parity
+  PROPERTIES DEPENDS qwen_qwen4moe_fixture)
 add_test(NAME qwen_fp4local_decode_test COMMAND qwen_decode_test --fixture ${QWEN_FP4LOCAL_FIXTURE})
 add_test(NAME qwen_fp4local_decode_rows_invariance COMMAND qwen_decode_test --fixture ${QWEN_FP4LOCAL_FIXTURE} --rows-invariance)
 set_tests_properties(qwen_fp4local_decode_test qwen_fp4local_decode_rows_invariance

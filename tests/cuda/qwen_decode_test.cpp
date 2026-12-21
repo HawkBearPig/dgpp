@@ -179,15 +179,16 @@ int audit(QwenModel& ref, const std::vector<int64_t>& prompt, const Transcript& 
 // FP8/packed heads retain the full product arithmetic. BF16 heads may
 // reassociate, but hidden states and every subsequent fixed-token decode
 // must remain exact; the isolated BF16 head is also checked against FP64.
-int run_prefill_head(const std::string& dir) {
-  const QwenTextConfig cfg = QwenTextConfig::from_json_file((fs::path(dir) / "config.json").string());
+int run_prefill_head(const std::string& dir, bool batch_parity) {
+  auto cfg = QwenTextConfig::from_json_file((fs::path(dir) / "config.json").string());
+  cfg.fp8_batch_parity = batch_parity;
   const bool old_fp8 = dgpp::QwenLayerStream::dense_weights_fp8();
   struct RestoreDenseWeights {
     bool fp8;
     ~RestoreDenseWeights() { dgpp::QwenLayerStream::set_dense_weights_fp8(fp8); }
   } restore{old_fp8};
   for (const bool fp8 : {false, true}) {
-    if (cfg.dense_fp8_shipped && !fp8) continue;  // the hybrid ships fp8: no bf16 dense form
+    if (!fp8 && (cfg.dense_fp8_shipped || batch_parity)) continue;
     dgpp::QwenLayerStream::set_dense_weights_fp8(fp8);
     for (const bool mma : {false, true}) {
       if (!fp8 && mma) continue;
@@ -253,7 +254,9 @@ int run_prefill_head(const std::string& dir) {
 // The one-Spark Qwen4 recipe. Compare every logit, since a difference in
 // the first walk can take several subsequent greedy steps to change a token.
 int run_batch_parity(const std::string& dir) {
-  const auto cfg = QwenTextConfig::from_json_file((fs::path(dir) / "config.json").string());
+  auto cfg = QwenTextConfig::from_json_file((fs::path(dir) / "config.json").string());
+  require(!cfg.fp8_batch_parity, "FP8 batch parity must require an explicit opt-in");
+  cfg.fp8_batch_parity = true;
   dgpp::QwenLayerStream::set_dense_weights_fp8(true);
   dgpp::QwenLayerStream::set_prefill_fp8_gemm(true);
   QwenModel::set_default_prefill_dense_tile(true);
@@ -2029,9 +2032,10 @@ int main(int argc, char** argv) {
   }
   try {
     if (dense_fp8) dgpp::QwenLayerStream::set_dense_weights_fp8(true);
+    if (!fixture.empty() && prefill_head) return run_prefill_head(fixture, batch_parity);
     if (!fixture.empty() && batch_parity) return run_batch_parity(fixture);
     if (!fixture.empty() && rows_invariance) return run_rows_invariance(fixture);
-    if (!fixture.empty()) return prefill_head ? run_prefill_head(fixture) : run_fixture(fixture, fp8_head);
+    if (!fixture.empty()) return run_fixture(fixture, fp8_head);
     if (!checkpoint.empty()) {
       std::vector<int64_t> ids;
       std::stringstream ss(ids_text);
@@ -2043,7 +2047,7 @@ int main(int argc, char** argv) {
     }
     std::fprintf(
         stderr,
-        "usage: --fixture DIR [--fp8-head | --prefill-head | --batch-parity | --rows-invariance] | "
+        "usage: --fixture DIR [--fp8-head | --prefill-head [--batch-parity] | --batch-parity | --rows-invariance] | "
         "--checkpoint-dir DIR --ids 1,2,... [--steps N]\n");
     return 2;
   } catch (const std::exception& e) {

@@ -858,6 +858,20 @@ void test_journal_codec() {
           dgpp::serve::decode_journal_line(dgpp::serve::encode_journal_settings(head));
       require(decoded.world_settings.fp8_head == mode, "codec: head mode round-trips");
     }
+    {
+      auto base = ws;
+      base.prefill_early_admission = false;
+      const auto legacy = dgpp::serve::encode_journal_settings(base);
+      require(legacy.find("q4parity") == std::string::npos &&
+                  !dgpp::serve::decode_journal_line(legacy).world_settings.qwen4_fp8_batch_parity,
+              "codec: existing records keep batch parity off");
+      auto parity = base;
+      parity.qwen4_fp8_batch_parity = true;
+      const auto decoded = dgpp::serve::decode_journal_line(dgpp::serve::encode_journal_settings(parity));
+      require(decoded.world_settings == parity, "codec: batch parity round-trips");
+      require(canonical_world_config(parity, 0) != canonical_world_config(base, 0),
+              "batch parity must have its own cache identity");
+    }
     for (const std::string mode : {"exact", "screen"}) {
       auto dh = ws;
       dh.draft_head = mode;
