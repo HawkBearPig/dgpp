@@ -166,8 +166,10 @@ says so and stays BF16). See the
 Qwen QSA uses the tensor-core warp kernel for prefills of at least 128 rows
 with supported head groups. To use the previous partial kernels for all
 prefills, launch with `DGPP_QSA_WARP=0`. The cluster launcher forwards this
-setting to every rank; restart the deployment to change it. Decode and
-shorter prefills retain their existing kernels in both modes.
+setting to every rank. Restart the deployment to change it. The flag
+controls the attention partials only. The sparse indexer chooses its
+scoring and selection kernels automatically. Decode and shorter prefills
+retain their existing kernels in both modes.
 
 ## Configure and start
 

@@ -376,6 +376,10 @@ positional ceiling. Prefill scoring launches follow the visible history, and
 rows that select every pool bypass scoring and sorting. This shared Qwen path
 has NVFP4 coverage with BF16 and FP8 dense projections; a bounded decode-grid
 experiment was rejected after regressions on wider batches.
+Long prefills now reuse key loads across query pairs and merge partition
+candidates in the existing workspace. The [Qwen4 measurements](docs/model_cards/Qwen4-35B-A3B-FP8.md#measurements)
+cover one and two Sparks through 512K tokens.
+
 Group admission is bitwise the prefills alone (2026-09-28:
 cuts only where a snapshot can stand, the prefill head over the mirrored rows).
 Grouped Qwen continuation and

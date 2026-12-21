@@ -36,14 +36,25 @@ Qwen's QSA indexer preserves its FP32 scoring order and deterministic
 score/pool tie rule. Rows whose visible pools fit the selection budget emit
 all visible tokens directly, including the incomplete tail, without scoring
 or sorting keys. Compression and ring updates still run so later rows can
-select from the full history. Other rows use exact radix selection above
-2048 pools and streaming top-k below it, expanding sorted pool ids with the
-existing workspace and captured graph shape.
+select from the full history. The streaming top-k merge uses a bitonic
+network of width `2 * select_k`, so it requires a power-of-two budget.
+Selection uses radix for other budgets or more than 2,048 keys. This rule
+also applies when a long row's partition candidates fit in one tile.
 
 Prefill scoring launches only enough pool stripes to cover the chunk's final
 position, including cached history, and omits the launch when the whole chunk
-fits the selection budget. Decode and verify keep the full workspace grid;
-each row decides whether to score from its device position on every replay.
+fits the selection budget. At 128 rows or more, prefill stores a 32-bit
+score per pool and reconstructs the full key from the score and pool index.
+For chunks of at least 1,024 rows, adjacent queries from the same request
+share loads over their common history starting at 8,192 visible pools.
+Starting at 65,536 pools, those chunks also use partitioned selection
+when the remaining workspace fits the candidates. Each 16,384-pool
+partition contributes up to `select_k` keys to the final merge.
+Every discarded key already has at least `select_k` better keys in its
+partition, so the merge preserves the global top-k.
+
+Decode and verify keep the full workspace grid. Each row decides whether
+to score from its device position on every replay.
 This shared BF16 QSA path applies to FP8, NVFP4 and AutoRound int4 experts,
 including FP8 dense projections. The
 launch and selection validation
