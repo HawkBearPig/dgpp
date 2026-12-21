@@ -1153,3 +1153,53 @@ DGPP_TEST(tool_parser_schemasReadBothToolForms) {
 }
 
 }  // namespace
+
+DGPP_TEST(tool_parser_glimmer_recipients_and_typed_atem) {
+  ChatMarkers m;
+  m.glimmer_start = {1021, "<|start|>"};
+  m.glimmer_message = {1022, "<|message|>"};
+  m.glimmer_eom = {1023, "<|eom|>"};
+  m.turn_end = {1024, "<|eot|>"};
+  ToolCallParser parser(m, fake_decode, weather_schemas(), {});
+  std::vector<Event> events;
+  auto send = [&](const std::string& text, int64_t end) {
+    for (unsigned char c : text) parser.feed(c, &events);
+    parser.feed(end, &events);
+  };
+  send(" to=self", 1022);
+  send("private", 1023);
+  send("", 1021);
+  send("assistant to=commentary", 1022);
+  send("checking", 1023);
+  send("", 1021);
+  send("assistant to=get_weather", 1022);
+  send("<atem:function_calls>\n<atem:invoke name=\"get_weather\">\n"
+       "<atem:parameter name=\"city\">Seattle</atem:parameter>\n"
+       "<atem:parameter name=\"days\">3</atem:parameter>\n"
+       "</atem:invoke>\n</atem:function_calls>", 1024);
+  send("", 1021);
+  send("assistant to=user", 1022);
+  send("done", 1024);
+  parser.finish(&events);
+  std::string answer, thought;
+  int closed = 0;
+  for (const auto& e : events) {
+    if (e.kind == Kind::kReasoning) thought += e.text;
+    if (e.kind == Kind::kReasoningClosed) ++closed;
+    if (e.kind == Kind::kContent) answer += e.text;
+    if (e.kind == Kind::kToolCall)
+      require(e.call.name == "get_weather" && e.call.arguments == R"({"city": "Seattle", "days": 3})",
+              "Glimmer typed ATEM call");
+  }
+  require(thought == "private" && closed == 1 && answer == "checkingdone" && parser.calls() == 1,
+          "Glimmer recipient boundaries");
+  for (const auto& invalid : {"<atem:function_calls><atem:invoke name=\"other\"></atem:invoke></atem:function_calls>",
+                              "<atem:function_calls><atem:invoke name=\"get_weather\"><atem:parameter name=\"x\">"
+                              "1</atem:parameter><atem:parameter name=\"x\">2</atem:parameter>"
+                              "</atem:invoke></atem:function_calls>"}) {
+    send(" to=get_weather", 1022);
+    send(invalid, 1024);
+    require(parser.calls() == 1 && events.back().kind == Kind::kContent && events.back().text == invalid,
+            "Glimmer malformed call");
+  }
+}

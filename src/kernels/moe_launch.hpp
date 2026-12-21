@@ -20,12 +20,19 @@ namespace dgpp {
 // scores the selection reads back), biased receives the full biased score
 // row — the hand-off between the two phases AND the exported selection
 // inputs (near-tie certification needs every expert's true biased score).
+// Native Flash prefill can use independent BF16 tensor-core partials
+// with an FP64 final reduction. Decode keeps the warp router's arithmetic.
 void launch_moe_router(const uint16_t* hidden, const uint16_t* gate,
                        const float* bias, int32_t* ids, float* weights,
                        float* scores, float* biased, const MoeConfig& cfg,
                        int tokens, cudaStream_t stream,
                        int* counters = nullptr,
-                       bool allow_tiled = true);
+                       bool allow_tiled = true, bool native_prefill = false);
+
+// Re-select only visual rows from the original scores with the VL bias.
+// The bias affects membership, never the expert mixture weights.
+void launch_moe_image_routes(const uint8_t* mask, const float* bias, const float* scores, float* biased,
+                             int32_t* ids, float* weights, const MoeConfig& cfg, int rows, cudaStream_t stream);
 
 // Hash routing (DeepSeek-V4-Flash's first layers, 2026-10-01): after
 // launch_moe_router has left every expert's score in `scores` (run it with
@@ -297,6 +304,27 @@ void launch_moe_slot_order(const int32_t* ids, int32_t* order, int slots,
                            int top_k, int n_experts, cudaStream_t stream,
                            bool shared_early = false, int32_t* runs = nullptr, const int64_t* positions = nullptr,
                            int expert_begin = 0, int expert_end = -1, bool include_shared = true);
+
+// Stable pairs within each expert run. The low half is the first slot,
+// the high half the second plus one (zero for a singleton). Negative
+// positions are skipped. order holds (routed + 1) * tokens entries.
+// pairs needs a count plus one entry per routed slot, or one per slot
+// including shared when shared_first puts the shared run at the front.
+void launch_moe_pair_order(const int32_t* ids, int32_t* order, int32_t* pairs, int tokens,
+                           int routed, int experts, const int64_t* positions, cudaStream_t stream,
+                           bool shared_first = false);
+
+// Contiguous [token, h] inputs, [slot, inter] SwiGLU and [slot, h]
+// down outputs. The two-int tile counter is zero on entry and return.
+using MoePairKernel = void (*)(const uint16_t* hidden, const int32_t* ids, const int32_t* pairs,
+                               const MoeExpertView* views, uint16_t* act, float* out, int* tile_counter,
+                               int tokens, float limit, cudaStream_t stream);
+
+// Select the load policy for this batch. Null keeps the ordinary slot
+// path, including its ordering, for every unrecognized geometry.
+MoePairKernel select_moe_fp4_pairs(int tokens, int routed, int hidden, int inter, int group);
+MoePairKernel select_moe_int4_pairs(int tokens, int routed, int hidden, int inter, int bits, int scale_fmt);
+
 void launch_moe_slot_gate_up_swiglu(
     const uint16_t* x, size_t x_stride, const int32_t* ids,
     const int32_t* order, const MoeExpertView* views, int n_routed,
@@ -593,17 +621,27 @@ void launch_moe_slot_down_packq(const uint16_t* act, size_t act_stride,
 // multiple of 128 in both cores' compiled sets (128, 256, 512, 1024,
 // 2048, 6144). The grouped launchers take the ROUTED segments only; the
 // shared segment keeps the packed int8 grouped launcher.
+// In paired mode order points to launch_moe_pair_order's compact
+// descriptors with the shared expert first. Both projections use
+// contiguous rows and the same descriptors across quantization.
+struct Mixed346Pairs {
+  static constexpr int hidden = 6144, inter = 512, routed = 8;
+  static constexpr bool supports(int h, int i, int shared, int k) {
+    return h == hidden && i == inter && shared == inter && k == routed;
+  }
+};
+
 void launch_moe_slot_gate_up_swiglu_m346(const uint16_t* x, size_t x_stride, const int8_t* x_codes,
                                          size_t x_code_stride, const float* x_scales, size_t x_scale_stride,
                                          const int32_t* ids, const int32_t* order, const MoeExpertView* views,
                                          int n_routed, int k_routed, int n_shared, uint16_t* act, int act_stride,
                                          int slots, int top_k, float limit, cudaStream_t stream,
-                                         int shared_view_base);
+                                         int shared_view_base, bool paired = false);
 void launch_moe_slot_down_m346(const uint16_t* act, size_t act_stride, const int8_t* act_codes,
                                size_t act_code_stride, const float* act_scales, size_t act_scale_stride,
                                const int32_t* ids, const int32_t* order, const MoeExpertView* views, int n_routed,
                                int k_routed, int n_shared, float* out, int out_stride, int slots, int top_k,
-                               cudaStream_t stream, int shared_view_base);
+                               cudaStream_t stream, int shared_view_base, bool paired = false);
 void launch_moe_grouped_gemv_m346_bf16(const uint16_t* act, size_t act_stride, const int8_t* act_codes,
                                        size_t act_code_stride, const float* act_scales, size_t act_scale_stride,
                                        const MoeSegment* segs, int n_segs, int max_rows, int rows_per_block,

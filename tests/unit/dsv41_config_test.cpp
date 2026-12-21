@@ -3,11 +3,13 @@
 // and DSpark facts and the MoE configuration derive from the file, the
 // architecture registry dispatches on it, and the unsupported shapes are
 // refused by name.
+#include <array>
 #include <filesystem>
 #include <fstream>
 #include <stdexcept>
 #include <string>
 
+#include "../common/dsv41_avifenesh.hpp"
 #include "../common/dsv41_checkpoints.hpp"
 #include "../common/temp_dir.hpp"
 #include "common/test.hpp"
@@ -216,6 +218,30 @@ DGPP_TEST(dsv41_prompt_encoding_follows_the_checkpoint) {
   throw std::runtime_error("a literal image placeholder in the text-only prompt was accepted");
 }
 
+DGPP_TEST(dsv41_vision_follows_the_1214_encoder_and_checks_geometry) {
+  const dgpp::test::TempDir dir("dgpp_dsv41_vision");
+  const auto path = (dir.path() / "config.json").string();
+  std::ofstream(path) << config_json();
+  const auto read = [&](std::string_view model) { return dgpp::Dsv41TextConfig::from_json_file(path, model); };
+  require(!read("deepseek-ai/DeepSeek-V4.1-Flash-1017").vision.enabled, "legacy checkpoint");
+  const auto model = "deepseek-ai/DeepSeek-V4.1-Flash-1214";
+  require(read(model).vision.enabled, "native 1214 tower");
+  std::ofstream(path) << dsv41_test::avifenesh_config(config_json());
+  std::ofstream(dir.path() / "exl3_moe_plan.json") << dsv41_test::avifenesh_plan();
+  const auto pack = read("Avifenesh/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw");
+  require(pack.vision.enabled && pack.rank_blocked_exl3(), "EXL3 1214 tower");
+  for (auto field : {"patch_size", "downsample_ratio", "max_image_tokens", "image_token_id"}) {
+    auto json = config_json();
+    const auto start = json.find(':', json.find(field));
+    json.replace(start + 1, json.find(',', start) - start - 1, "-1");
+    std::ofstream(path) << json;
+    bool rejected = false;
+    try { (void)read(model); }
+    catch (const std::runtime_error&) { rejected = true; }
+    require(rejected, "invalid image geometry accepted");
+  }
+}
+
 DGPP_TEST(dsv41_config_reads_the_landed_checkpoint) {
   namespace fs = std::filesystem;
   std::string err;
@@ -272,4 +298,46 @@ DGPP_TEST(dsv41_config_applies_the_deployment_index_budget) {
     rejected = has(e.what(), "engine.candidate_topk_blocks");
   }
   require(rejected, "a pool shape without a candidate stage is refused");
+}
+
+DGPP_TEST(dsv41_config_avifenesh_plan_is_required_and_per_expert) {
+  const dgpp::test::TempDir dir("dgpp_dsv41_avifenesh");
+  const auto config = dir.path() / "config.json";
+  const auto plan = dir.path() / "exl3_moe_plan.json";
+  const std::string json = dsv41_test::avifenesh_config(config_json());
+  const std::string widths = dsv41_test::avifenesh_plan();
+  std::ofstream(config) << json;
+  auto read = [&] { return dgpp::Dsv41TextConfig::from_json_file(config.string()); };
+  auto rejected = [&](const char* field) {
+    try {
+      (void)read();
+    } catch (const std::exception& e) {
+      return has(e.what(), field);
+    }
+    return false;
+  };
+  require(rejected("exl3_moe_plan.json"), "the rank-blocked format needs a plan");
+  for (const auto& [key, replacement, field] : {
+           std::array{"mul1", "other", "codebook"}, std::array{"1214", "1017", "base_model"},
+           std::array{"22334455", "12334455", "layers.0.k"},
+           std::array{"23344555", "2334455", "layers.0.k_down"}, std::array{"\"42\"", "\"43\"", "42"},
+           std::array{"\"version\":1", "\"version\":1.1", "version"}}) {
+    std::string bad = widths;
+    bad.replace(bad.find(key), std::string(key).size(), replacement);
+    std::ofstream(plan) << bad;
+    require(rejected(field), std::string("malformed plan: ") + field);
+  }
+  std::ofstream(plan) << widths;
+  const auto c = read();
+  require(c.weights_exl3 && c.rank_blocked_exl3() && !c.full_exl3(), "rank-blocked 1214");
+  require(c.exl3_bits_routed(0, 0) == 2 && c.exl3_bits_routed(0, 1) == 2 &&
+              c.exl3_bits_routed(0, 1, true) == 3 && c.exl3_bits_routed(39, 383, true) == 5,
+          "gate/up and down widths vary independently");
+  require(c.exl3_bits_routed(42, 127, true) == 3 && c.exl3_bits_shared(42) == 5,
+          "down defaults to gate/up in the draft");
+  require(c.exl3_bits_wo_a(39) == 6 && c.exl3_bits_wo_a(40) == 0, "only the trunk converts wo_a");
+  std::string bad = json;
+  bad.replace(bad.find("channels"), 8, "experts");
+  std::ofstream(config) << bad;
+  require(rejected("tp_layout"), "an incompatible expert layout is refused");
 }

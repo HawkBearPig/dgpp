@@ -204,17 +204,19 @@ struct Decoder {
 }  // namespace
 #endif
 
-VideoInput prepare_minimax_video(const minijson::Value& value, const std::string& param,
-                                 size_t byte_budget) {
+VideoInput prepare_video(const minijson::Value& value, const std::string& param,
+                                 size_t byte_budget, VideoProcessor processor) {
 #ifndef DGPP_ENABLE_VIDEO
   (void)value;
   (void)byte_budget;
+  (void)processor;
   throw ImageInputError("video support requires a build with DGPP_ENABLE_VIDEO", param);
 #else
   const auto* url = value.find("url");
   if (!value.is_object() || !url || !url->is_string())
     throw ImageInputError("video_url must contain a string url", param + ".url");
-  double fps = 1;
+  const bool glimmer = processor == VideoProcessor::Glimmer;
+  double fps = glimmer ? 2 : 1;
   if (const auto* rate = value.find("fps")) {
     if (!rate->is_number() || !std::isfinite(rate->as_double()) || rate->as_double() <= 0 ||
         rate->as_double() > 30)
@@ -239,17 +241,25 @@ VideoInput prepare_minimax_video(const minijson::Value& value, const std::string
       input.decode([&](int, double time) { times.push_back(time); });
     }
     const double duration = times.back() + 1 / source_fps;
-    const int count =
-        std::min(int(times.size()), int(std::clamp(std::nearbyint(duration * fps), 4.0, 768.0)));
+    const int total = static_cast<int>(times.size());
+    int count = std::min(total, int(std::clamp(std::nearbyint(duration * fps), 4.0, 768.0)));
+    if (glimmer) {
+      // Bound the rate by the source *before* rounding down to pairs.
+      // A one-frame clip is padded to one temporal patch below.
+      const int selected = int(std::min({total * fps / source_fps, double(total), 600.0}));
+      count = std::min(total, std::max(2, selected / 2 * 2));
+    }
     std::vector<int> indices;
-    for (int i = 0; i < count; ++i)
-      indices.push_back(
-          count == 1 ? 0 : int(std::nearbyint(double(i) * (times.size() - 1) / (count - 1))));
+    for (int i = 0; i < count; ++i) {
+      const double index = count == 1 ? 0 : double(i) * (total - 1) / (count - 1);
+      indices.push_back(glimmer ? int(index) : int(std::nearbyint(index)));
+    }
     // The processor's total pixel budget applies to raw selected frames.
     // Reserve an extra frame before sizing an odd final temporal pair.
     const int padded = (count + 1) / 2 * 2;
-    const int max_tokens = std::min(768, 57600 / padded);
-    const ImagePreprocess preprocess{28, 4, max_tokens, false, max_tokens};
+    const int max_tokens = glimmer ? 256 : std::min(768, 57600 / padded);
+    ImagePreprocess preprocess{28, glimmer ? 1 : 4, max_tokens, false, max_tokens};
+    preprocess.glimmer = glimmer;
     Decoder input(bytes);
     std::vector<ImageInput> frames;
     size_t next = 0;
@@ -266,9 +276,10 @@ VideoInput prepare_minimax_video(const minijson::Value& value, const std::string
       throw std::invalid_argument("video frame count changed during decode");
     if (count % 2) frames.push_back(frames.back());
     VideoInput out;
-    for (int at = 0; at < padded; at += 8) {
+    const int group = glimmer ? 2 : 8;
+    for (int at = 0; at < padded; at += group) {
       ImageInput segment = std::move(frames[at]);
-      segment.frames = std::min(8, padded - at);
+      segment.frames = std::min(group, padded - at);
       segment.tokens *= segment.frames / 2;
       for (int i = 1; i < segment.frames; ++i)
         segment.rgb.insert(segment.rgb.end(), frames[at + i].rgb.begin(), frames[at + i].rgb.end());

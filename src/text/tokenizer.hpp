@@ -146,6 +146,7 @@ class Tokenizer {
   // keys (Member.key) are tree-owned std::strings, so the vocab/merge keys
   // (string_views) remain valid only while the tree lives — the first
   // probe run crashed on exactly this (a find() walking a dead bucket).
+  std::vector<std::string> tekken_bytes_;  // owns the raw byte strings used by vocab_
   std::string json_buf_;
   minijson::ParseResult doc_;
   std::unordered_map<std::string_view, int64_t> vocab_;
@@ -162,7 +163,7 @@ class Tokenizer {
   uint64_t revision_hash_ = 0;
   int64_t max_id_ = -1;
   // The pinned shape this file matched at load.
-  enum class Pattern { Glm, Qwen, Dsv41, Qwen2, Flint, Nemotron, Minimax };
+  enum class Pattern { Glm, Qwen, Dsv41, Qwen2, Flint, Nemotron, Minimax, Tekken };
   Pattern pattern_ = Pattern::Glm;
   bool nfc_ = false;           // normalizer NFC (Qwen)
   bool ignore_merges_ = true;  // model.ignore_merges

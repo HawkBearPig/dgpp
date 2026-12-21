@@ -338,7 +338,7 @@ QwenModel::QwenModel(const QwenTextConfig& cfg, const std::string& checkpoint_di
   if (cfg_.vision) vision_ = std::make_unique<QwenVisionEncoder>(*cfg_.vision, checkpoint_dir, stream_);
   if (globals_.lm_head_packed.layout == kPackedLayoutPlanes8 || globals_.draft_head_packed.packed != nullptr) {
     head_ab_ = dev_alloc<float>(static_cast<size_t>(kPackqHeadChunkRows) * static_cast<size_t>(lm_vocab_count_));
-    head_lo_ = dev_alloc<int32_t>(kPackqHeadChunkRows);
+    head_lo_ = dev_alloc<int32_t>(kPackqHeadBatchRows);
     head_cand_ = dev_alloc<int32_t>(static_cast<size_t>(lm_vocab_count_));
     head_cand_count_ = dev_alloc<int32_t>(1);
   }
@@ -749,7 +749,7 @@ void QwenModel::lm_head_logits(const uint16_t* hidden, int rows, cudaStream_t st
         mode.greedy = head_dump_site_ == 1 ? head_greedy_draft_ : head_greedy_verify_;
         mode.row_slots = head_row_req_;
       }
-      PackqHeadScratch scratch{head_ab_, head_lo_, head_cand_, head_cand_count_};
+      PackqHeadScratch scratch{head_ab_, head_lo_, head_cand_, head_cand_count_, kPackqHeadBatchRows};
       const bool slice = head_dump_site_ == 1 && globals_.draft_head_packed.packed != nullptr;
       if (slice)
         launch_packq_head_f32(act, static_cast<size_t>(H), globals_.draft_head_packed, out, m,

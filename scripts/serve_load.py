@@ -8,6 +8,9 @@ client update pace, plus request-wall throughput and the explicitly named
 legacy output-span rate. SSE updates can carry several tokens.
 
 Use --classes to run separate sweeps for prose, code, JSON, math and chat.
+On a server without a thinking switch, default class sweeps use text
+completion for visible answers. Qwen4 and Avifenesh 1214 also use Python
+completion for the code class. --think retains the server's chat mode.
 Use --temperature to measure sampled requests.
 
     serve_load.py HOST PORT [--concurrency 1,2,4] [--max-tokens 320] [--think]
@@ -26,7 +29,12 @@ import threading
 import time
 import statistics
 from datetime import datetime
-from bench_stream import read_completion, phase_metrics
+from bench_stream import GLIMMER_MODELS, check_class_output, read_completion, phase_metrics
+
+PYTHON_COMPLETION_MODELS = (
+    "Avifenesh/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw",
+    "Qwen4-35B-A3B",
+)
 
 PROMPTS = [
     "Write a detailed technical essay of at least 800 words on how a paged key-value cache works in a "
@@ -166,7 +174,8 @@ def check_corpus():
     import re as _re
     sh = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fabric_mtp_classes.sh")
     try:
-        text = open(sh).read()
+        with open(sh) as source:
+            text = source.read()
     except OSError:
         return  # run from outside the tree: nothing to check against
     fab = dict(_re.findall(r'^P\[(\w+)\]="(.*)"$', text, _re.M))
@@ -188,17 +197,33 @@ def served_model(host, port):
     return ids[0]
 
 
+def completion_prompt(prompt_class, task, model=None):
+    """Keep the task in prefill. The model must generate the entire answer."""
+    if prompt_class == "code":
+        return f'"""{task}"""\n\nfrom __future__ import annotations\n\n'
+    if model in GLIMMER_MODELS and prompt_class in ("prose", "math", "chat"):
+        # Complete a visible answer in the checkpoint's own turn format.
+        # A generic Markdown heading can lead Glimmer to repeat the task.
+        return (f"<|begin_of_text|><|start|>user<|message|>{task}\n\n"
+                "Write at least 500 words.<|eot|><|start|>assistant to=user<|message|>")
+    # Leave even the opening bracket to the model for the JSON workload.
+    # Ask for a long response so short answers don't run into a new task.
+    header = "### Response\n```json\n" if prompt_class == "json" else "### Response (at least 500 words)\n"
+    return f"### Instruction\n{task}\n\n{header}"
+
+
 def stream_one(host, port, model, prompt, max_tokens, think, out, temperature=0, on_update=None, *,
-               capture_request=False):
+               capture_request=False, prompt_class=None):
     try:
         _stream_one(host, port, model, prompt, max_tokens, think, out, temperature, on_update,
-                    capture_request=capture_request)
+                    capture_request=capture_request, prompt_class=prompt_class)
     except Exception as error:
         out["error"] = str(error)
 
 
 def _stream_one(host, port, model, prompt, max_tokens, think, out, temperature, on_update=None, *,
-                capture_request=False):
+                capture_request=False, prompt_class=None):
+    endpoint = "/v1/chat/completions"
     body = {
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
@@ -207,29 +232,44 @@ def _stream_one(host, port, model, prompt, max_tokens, think, out, temperature, 
         "stream": True,
         "stream_options": {"include_usage": True},
     }
-    if not think:
+    # These models can spend the entire chat budget on documentation
+    # and imports. Use the same Python prompt across all world sizes.
+    if not think and prompt_class == "code" and model in PYTHON_COMPLETION_MODELS:
+        endpoint = "/v1/completions"
+        prompt = completion_prompt(prompt_class, prompt, model)
+        del body["messages"]
+        body["prompt"] = prompt
+    elif not think:
         body["chat_template_kwargs"] = {"enable_thinking": False}
     out["thinking"] = "server_default" if think else False
     out["thinking_switch_unsupported"] = False
     conn = http.client.HTTPConnection(host, port, timeout=900)
     t0 = time.perf_counter()
     try:
-        conn.request("POST", "/v1/chat/completions", body=json.dumps(body),
+        conn.request("POST", endpoint, body=json.dumps(body),
                      headers={"Content-Type": "application/json"})
         resp = conn.getresponse()
-        if resp.status == 400 and not think:
+        if resp.status == 400 and "chat_template_kwargs" in body:
             # A missing switch may mean adaptive or always-on reasoning.
             # Retry only this named rejection and report the effective mode.
             error = resp.read(2048)
             if b"enable_thinking" not in error:
                 raise RuntimeError(f"HTTP 400: {error!r}")
-            out["thinking"] = "server_default"
             out["thinking_switch_unsupported"] = True
             conn.close()
             body.pop("chat_template_kwargs", None)
+            if prompt_class in CLASSES:
+                # In a timed class the whole budget must go to visible output.
+                # Keep unclassified chat probes on the original endpoint.
+                endpoint = "/v1/completions"
+                prompt = completion_prompt(prompt_class, prompt, model)
+                del body["messages"]
+                body["prompt"] = prompt
+            else:
+                out["thinking"] = "server_default"
             conn = http.client.HTTPConnection(host, port, timeout=900)
             t0 = time.perf_counter()
-            conn.request("POST", "/v1/chat/completions", body=json.dumps(body),
+            conn.request("POST", endpoint, body=json.dumps(body),
                          headers={"Content-Type": "application/json"})
             resp = conn.getresponse()
         if capture_request:
@@ -238,12 +278,14 @@ def _stream_one(host, port, model, prompt, max_tokens, think, out, temperature, 
     finally:
         conn.close()
     out["t0"] = t0
+    out["endpoint"] = endpoint
     out["end"] = time.perf_counter()
     out["prompt_sha256"] = hashlib.sha256(prompt.encode()).hexdigest()
 
 
 def phase(host, port, model, c, max_tokens, think, prompt_base, prompts=None, temperature=0, label="", reports=None):
     prompts = prompts or PROMPTS
+    prompt_class = label.strip() or "mixed"
     if c < 1 or c > len(prompts):
         raise ValueError(f"concurrency must be between 1 and {len(prompts)} distinct prompts")
     outs = [dict() for _ in range(c)]
@@ -253,7 +295,8 @@ def phase(host, port, model, c, max_tokens, think, prompt_base, prompts=None, te
     for i in range(c):
         prompt = prompts[(prompt_base + i) % len(prompts)]
         th = threading.Thread(target=stream_one,
-                              args=(host, port, model, prompt, max_tokens, think, outs[i], temperature))
+                              args=(host, port, model, prompt, max_tokens, think, outs[i], temperature),
+                              kwargs={"prompt_class": prompt_class})
         th.start()
         threads.append(th)
     for th in threads:
@@ -263,6 +306,8 @@ def phase(host, port, model, c, max_tokens, think, prompt_base, prompts=None, te
     print(f"== {label}concurrency {c}: {wall_start} .. {wall_end}  wall {t_end - t_start:.1f} s")
     metrics = phase_metrics(outs, t_start, t_end)
     for i, o in enumerate(outs):
+        if prompt_class in CLASSES and not think:
+            check_class_output(prompt_class, o, max_tokens)
         n = o["tokens"]
         pace = ((o["last"] - o["first"]) / (o["chunks"] - 1) * 1e3) if o["chunks"] > 1 else float("nan")
         ttft = (o["first"] - o["t0"]) * 1e3 if o["first"] else float("nan")
@@ -274,7 +319,7 @@ def phase(host, port, model, c, max_tokens, think, prompt_base, prompts=None, te
     print(f"   legacy output-span aggregate: {legacy if legacy is not None else 'unavailable'} tok/s "
           "(initial TTFT excluded; later admissions included)")
     if reports is not None:
-        reports.append({"class": label.strip() or "mixed", "concurrency": c,
+        reports.append({"class": prompt_class, "concurrency": c,
                         "started_at": wall_start, "metrics": metrics, "requests": outs})
     return metrics["wall_tokens_per_s"]
 

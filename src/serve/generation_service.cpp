@@ -2,6 +2,7 @@
 #include "serve/api_name.hpp"
 #include "serve/image_inputs.hpp"
 #include "text/dsv41_prompt.hpp"
+#include "text/glimmer_tool_grammar.hpp"
 #include "text/inkling_tool_grammar.hpp"
 #include "text/json_call_schema.hpp"
 #include "text/minimax_tool_grammar.hpp"
@@ -1453,11 +1454,13 @@ bool GenerationService::parse_chat(const dgpp::minijson::Value& body, PreparedRe
           // JSON call body and the JSON call format's.
           const bool inkling = markers_.tool_format() == dgpp::text::ToolFormat::kInkling;
           const bool json_call = markers_.tool_format() == dgpp::text::ToolFormat::kJsonCall;
+          const bool mistral = markers_.tool_format() == dgpp::text::ToolFormat::kMistral;
           g.tools.push_back(
               dgpp::text::grammar_tool_from_function(def, &warnings, &notes,
-                markers_.tool_format() == dgpp::text::ToolFormat::kMiniMax || inkling || json_call));
+                markers_.tool_format() == dgpp::text::ToolFormat::kMiniMax || inkling || json_call || mistral));
           // Refuse a schema the call grammar cannot compile at the request
           // boundary, before a worker or a peer rank configures it.
+          if (mistral) (void)dgpp::text::compile_json_call_schema({&g.tools.back()}, "", "parameters");
           if (json_call) (void)dgpp::text::compile_json_call_schema({&g.tools.back()}, "arguments", "parameters");
           if (inkling) {
             GrammarSpec one;
@@ -1466,6 +1469,12 @@ bool GenerationService::parse_chat(const dgpp::minijson::Value& body, PreparedRe
             // Refuse a schema the call grammar cannot compile at the
             // request boundary, before a worker or a peer rank configures it.
             dgpp::text::InklingToolGrammar validate(nullptr, one);
+          }
+          if (markers_.tool_format() == dgpp::text::ToolFormat::kGlimmer) {
+            GrammarSpec one;
+            one.mode = GrammarSpec::Mode::kAuto;
+            one.tools.push_back(g.tools.back());
+            dgpp::text::GlimmerToolGrammar validate(nullptr, one);
           }
           if (markers_.tool_format() == dgpp::text::ToolFormat::kMiniMax) {
             GrammarSpec one;
@@ -2027,6 +2036,10 @@ bool GenerationService::parse_chat(const dgpp::minijson::Value& body, PreparedRe
   if (effort.has_value())
     globals.push_back(
         Member{"reasoning_effort", Value::make_owned_string(*effort)});
+  if (markers_.tool_format() == dgpp::text::ToolFormat::kGlimmer && plan->grammar.has_json() &&
+      !plan->grammar.json_schema.empty()) {
+    if (const Value* rf = body.find("response_format")) globals.push_back(Member{"response_format", *rf});
+  }
   for (Member& m : extra) globals.push_back(std::move(m));
   plan->globals = Value::make_object(std::move(globals));
   plan->tools_requested = have_tools;
@@ -2899,8 +2912,7 @@ void GenerationService::route_metrics_prometheus(HttpResponseWriter& w) {
       "# TYPE spec_decode_num_lookup_agree_fused_total counter\n"
       "spec_decode_num_lookup_agree_fused_total " +
       std::to_string(m.mtp.lookup_agree_fused) +
-      "\n# HELP spec_decode_num_lookup_sampled_fused_total Sampled lookup fusion is disabled; this "
-      "counter stays zero.\n"
+      "\n# HELP spec_decode_num_lookup_sampled_fused_total Sampled steps with a complete history proposal.\n"
       "# TYPE spec_decode_num_lookup_sampled_fused_total counter\n"
       "spec_decode_num_lookup_sampled_fused_total " +
       std::to_string(m.mtp.lookup_sampled_fused) + "\n");
@@ -3046,7 +3058,7 @@ void GenerationService::route_metrics_prometheus(HttpResponseWriter& w) {
   out.counter("dgpp_spec_decode_num_lookup_agree_fused_total",
               "Fused steps taken below nstrong, on device-pick agreement.", m.mtp.lookup_agree_fused);
   out.counter("dgpp_spec_decode_num_lookup_sampled_fused_total",
-              "Sampled lookup fusion is disabled; this counter stays zero.",
+              "Sampled steps with a complete history proposal.",
               m.mtp.lookup_sampled_fused);
   for (int p = 0; p < m.mtp.depth && p < 8; ++p)
     out.counter("dgpp_spec_decode_num_draft_tokens_per_pos_total", "Draft tokens verified at each draft position.",

@@ -419,8 +419,16 @@ def model_action(requested, cfg):
         return requested
     try:
         root = cluster_doctor.cache_root({**os.environ, **cfg["node_env"][0]})
-        cluster_doctor.checkpoint_size(cluster_doctor.cached_snapshot(cfg["model"], root))
-        table_model = (cfg.get("engine", {}) or {}).get("ngram_table_model")
+        engine = cfg.get("engine") or {}
+        snapshot = cluster_doctor.cached_snapshot(cfg["model"], root)
+        source = engine.get("engram_source")
+        cluster_doctor.checkpoint_size(snapshot, external_engram=bool(source))
+        if source:
+            base = cluster_doctor.cached_snapshot(source, root)
+            cluster_doctor.snapshot_size(base, engram="source")
+            if not any((p / cluster_doctor.ENGRAM_SIDECAR).is_file() for p in (snapshot, base)):
+                return "download"
+        table_model = engine.get("ngram_table_model")
         if table_model:
             cluster_doctor.shard_bytes(cluster_doctor.cached_snapshot(table_model, root))
         return "sync"
@@ -428,7 +436,7 @@ def model_action(requested, cfg):
         return "download"
 
 
-def prepare_model(action, config, token_file=None):
+def prepare_model(action, config, token_file=None, *, engram_source=None):
     python = sys.executable
     if action == "download":
         venv = ROOT / ".venv"
@@ -437,14 +445,24 @@ def prepare_model(action, config, token_file=None):
                 raise ValueError(".venv exists but is not a virtual environment; move it aside or repair it before rerunning")
             run([python, "-m", "venv", venv])
         python = str(venv / "bin/python")
-        run([python, "-m", "pip", "install", "-r", ROOT / "requirements-download.txt"])
+        extra = ["numpy", "tokenizers>=0.22,<0.24"] if engram_source else []
+        run([python, "-m", "pip", "install", "-r", ROOT / "requirements-download.txt", *extra])
         print("For gated or private models, use --token-file FILE, export HF_TOKEN or run .venv/bin/hf auth login on rank 0.", flush=True)
     command = [python, ROOT / "scripts/download_model.py", "--config", config]
     if action in ("sync", "verify"):
         command.append("--sync-only" if action == "sync" else "--verify-only")
     elif token_file is not None:
         command.extend(["--token-file", absolute(token_file)])
-    run(command)
+    if action == "download" and engram_source:
+        # Generate the sidecar on the head before the one transfer to peers.
+        run([*command, "--local-only"])
+        root = cluster_doctor.cache_root(site_env.cache_environment())
+        base = cluster_doctor.cached_snapshot(engram_source, root)
+        check = ["--check"] if (base / cluster_doctor.ENGRAM_SIDECAR).is_file() else []
+        run([python, ROOT / "tools/dsv41_engram_tables.py", "--model-dir", base, *check])
+        run([python, ROOT / "scripts/download_model.py", "--config", config, "--sync-only"])
+    else:
+        run(command)
 
 
 def parser():
@@ -544,7 +562,7 @@ def main(argv=None):
     if not args.skip_build:
         run(["cmake", "--preset", "release", "-B", build_dir, "-DDGPP_ENABLE_IBV=ON", *args.cmake_arg])
         run(["cmake", "--build", build_dir, "--target", "dgpp_serve_app", "-j", args.jobs])
-    prepare_model(action, config, args.token_file)
+    prepare_model(action, config, args.token_file, engram_source=(cfg.get("engine") or {}).get("engram_source"))
     launcher = [sys.executable, ROOT / "scripts/dgpp-cluster"]
     run([*launcher, "doctor", "--config", config])
     print("\nSetup complete: build, checkpoint and serving preflight passed.")

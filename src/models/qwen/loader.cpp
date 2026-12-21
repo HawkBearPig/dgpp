@@ -6,12 +6,9 @@
 #include "kernels/latent_format.hpp"
 
 #include <sys/mman.h>
-#include <sys/uio.h>
-#include <sys/syscall.h>
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <unistd.h>
-#include <thread>
 #include <unordered_map>
 #include <algorithm>
 #include <chrono>
@@ -31,6 +28,7 @@
 #include "common/log.hpp"
 #include "loaders/gptq_repack.hpp"
 #include "loaders/ngram_cache.hpp"
+#include "loaders/ngram_gather.hpp"
 
 namespace dgpp {
 namespace {
@@ -1619,7 +1617,7 @@ bool QwenLayerStream::ngram_table_mmap() { return g_ngram_table_mmap; }
 void QwenLayerStream::set_ngram_table_dir(const std::string& dir) { ngram_table_dir_storage() = dir; }
 const std::string& QwenLayerStream::ngram_table_dir() { return ngram_table_dir_storage(); }
 std::string QwenLoaderFamily::extra_shard_dir() { return ngram_table_dir_storage(); }
-bool QwenLoaderFamily::admit_extra_tensor(const std::string& name) {
+bool QwenLoaderFamily::admit_extra_tensor(const Config&, const std::string& name) {
   return name.find("ple.ple_embedding.ngram_embedding.") != std::string::npos;
 }
 
@@ -1770,80 +1768,26 @@ void QwenNgramTableMmap::gather(const int32_t* ids, int n, int heads, int head_b
     return v && *v && std::string(v) != "0";
   }();
   const auto t0 = timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-  // The advice for every row's page in ONE syscall (process_madvise on our
-  // own pidfd; 2026-09-29: the per-row madvise loop was 249 us of a 440 us
-  // decode gather — 64 syscalls at ~4 us). The kernel issues the reads
-  // asynchronously; the copies below then fault only on what is not yet
-  // resident. Falls back to the per-row loop if the batched call is refused.
-  static const int pidfd = static_cast<int>(syscall(SYS_pidfd_open, getpid(), 0));
-  static std::atomic<bool> batched_ok{pidfd >= 0};
-  bool advised = false;
-  // A prefill chunk's tens of thousands of rows batch the same way (2026-09-29:
-  // the per-row loop below was the 56 ms stage wait of every 4096-token chunk
-  // in the 32K profile — 4 us a syscall).
-  if (batched_ok.load(std::memory_order_relaxed)) {
-    const int planes = sb ? 2 : 1;
-    std::vector<iovec> iov(static_cast<size_t>(total) * planes);
+  ngram::prefetch(total, true, [&](auto add) {
     for (int64_t pair = 0; pair < total; ++pair) {
       const int64_t t = pair / heads_local, hl = pair - t * heads_local;
       const int32_t id = ids[t * heads + head_begin + hl];
-      const uint8_t* p = row(id);
-      const uintptr_t page = reinterpret_cast<uintptr_t>(p) & ~uintptr_t{4095};
-      iov[static_cast<size_t>(pair) * planes].iov_base = reinterpret_cast<void*>(page);
-      iov[static_cast<size_t>(pair) * planes].iov_len = 4096 + rb;
-      if (sb) {
-        const uintptr_t spage = reinterpret_cast<uintptr_t>(scale_row(id)) & ~uintptr_t{4095};
-        iov[static_cast<size_t>(pair) * planes + 1].iov_base = reinterpret_cast<void*>(spage);
-        iov[static_cast<size_t>(pair) * planes + 1].iov_len = 4096 + sb;
-      }
+      add(row(id), rb);
+      if (sb) add(scale_row(id), sb);
     }
-    // One call covers up to IOV_MAX (1024) ranges.
-    advised = true;
-    for (size_t off = 0; off < iov.size(); off += 1024) {
-      const size_t n = std::min<size_t>(1024, iov.size() - off);
-      const long r = syscall(SYS_process_madvise, pidfd, iov.data() + off, n, MADV_WILLNEED, 0);
-      if (r < 0) { advised = false; batched_ok.store(false, std::memory_order_relaxed); break; }
-    }
-  }
-  if (!advised) {
-    for (int64_t pair = 0; pair < total; ++pair) {
-      const int64_t t = pair / heads_local, hl = pair - t * heads_local;
-      const int32_t id = ids[t * heads + head_begin + hl];
-      const uint8_t* p = row(id);
-      const uintptr_t page = reinterpret_cast<uintptr_t>(p) & ~uintptr_t{4095};
-      madvise(reinterpret_cast<void*>(page), 4096 + rb, MADV_WILLNEED);
-      if (sb) {
-        const uintptr_t spage = reinterpret_cast<uintptr_t>(scale_row(id)) & ~uintptr_t{4095};
-        madvise(reinterpret_cast<void*>(spage), 4096 + sb, MADV_WILLNEED);
-      }
-    }
-  }
+  });
   const auto t1 = timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-  constexpr int64_t kPerThread = 256;
-  if (total <= kPerThread) {
-    copy_range(0, total);
-    if (timing) {
-      // The two phases of a decode gather, every 200th call: the advice
-      // loop (one madvise per row) and the copies (the faults land here).
-      static std::atomic<long long> calls{0}, adv_us{0}, copy_us{0};
-      const auto t2 = std::chrono::steady_clock::now();
-      const long long n = calls.fetch_add(1) + 1;
-      adv_us.fetch_add(std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count());
-      copy_us.fetch_add(std::chrono::duration_cast<std::chrono::microseconds>(t2 - t1).count());
-      if (n % 200 == 0)
-        DGPP_LOG_INFO("qwen ple: gather phases x{} — advise {} us, copy {} us (means)", n, adv_us.load() / n,
-                      copy_us.load() / n);
-    }
-    return;
+  ngram::copy_rows(total, copy_range);
+  if (timing && total <= ngram::kSerialRows) {
+    static std::atomic<long long> calls{0}, adv_us{0}, copy_us{0};
+    const auto t2 = std::chrono::steady_clock::now();
+    const long long n = calls.fetch_add(1) + 1;
+    adv_us.fetch_add(std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count());
+    copy_us.fetch_add(std::chrono::duration_cast<std::chrono::microseconds>(t2 - t1).count());
+    if (n % 200 == 0)
+      DGPP_LOG_INFO("qwen ple: gather phases x{} — advise {} us, copy {} us (means)", n, adv_us.load() / n,
+                    copy_us.load() / n);
   }
-  const int threads = static_cast<int>(std::min<int64_t>(16, (total + kPerThread - 1) / kPerThread));
-  const int64_t span = (total + threads - 1) / threads;
-  std::vector<std::thread> pool;
-  for (int w = 0; w < threads; ++w) {
-    const int64_t lo = w * span, hi = std::min(total, lo + span);
-    if (lo < hi) pool.emplace_back(copy_range, lo, hi);
-  }
-  for (auto& th : pool) th.join();
 }
 
 const QwenNgramTableResident& QwenLayerStream::load_ngram_table() {
@@ -1899,7 +1843,7 @@ const QwenNgramTableResident& QwenLayerStream::load_ngram_table() {
     });
     if (total != bytes) throw std::runtime_error("qwen loader: incomplete n-gram table");
     extents.insert(extents.end(), scales.begin(), scales.end());
-    cached = cache_ngram_table(dir, extents);
+    cached = cache_ngram_table(dir, extents, g_ngram_table_mmap ? ngram_cache_keep_bytes() : 0);
   }
   if (g_ngram_table_mmap) {
     std::vector<QwenNgramTableMmap::Part> parts, scale_parts;

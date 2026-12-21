@@ -141,7 +141,7 @@ float row_scale(int r) { return r % 5 == 2 ? 3.0e4f : r % 5 == 3 ? 2.0e-7f : 1.0
 void test_norm() {
   Rng rng(0xE460);
   for (const int hidden : {8192, 2048, 1000}) {
-    const int rows = hidden == 8192 ? dgpp::kErgoWideMinRows + 1 : 7;
+    const int rows = hidden == 8192 ? dgpp::kErgoFusedNormMinRows + 1 : 7;
     std::vector<float> h(static_cast<size_t>(rows) * hidden);
     for (int r = 0; r < rows; ++r)
       for (int c = 0; c < hidden; ++c)
@@ -173,8 +173,8 @@ void test_norm() {
 
 void test_merge() {
   Rng rng(0xE461);
-  for (const int hidden : {8192, 2048}) {
-    const int rows = hidden == 8192 ? dgpp::kErgoWideMinRows : 6;
+  for (const auto& [hidden, rows] : {std::pair{8192, 1}, {8192, 3}, {8192, 16}, {8192, 25},
+                                     {8192, dgpp::kErgoFusedNormMinRows}, {2048, 6}}) {
     const size_t stride = static_cast<size_t>(hidden) + 24;
     std::vector<uint16_t> b(static_cast<size_t>(rows) * stride, 0x7FC0);  // the padding is never read
     for (int r = 0; r < rows; ++r)
@@ -748,6 +748,68 @@ struct DevMatrix {
   }
 };
 
+void test_activation_exchange_tp4() {
+  constexpr int E = 32, K = 8, H = 8192, In = 512;
+  Rng rng(0xE46D);
+  DevMatrix routed(rng, 1024, In, 3), shared(rng, 2048, In, 5);
+  std::vector<uint16_t> scales((E + 1) * H);
+  for (auto& x : scales) x = dgpp::float_to_fp16_bits(static_cast<float>(rng.unit()));
+  Dev<uint16_t> suh(scales);
+  std::vector<dgpp::MoeExpertView> views((E + 1) * 3);
+  for (int e = 0; e <= E; ++e) {
+    views[3 * e + 1] = dgpp::MoeExpertView::of((e == E ? shared : routed).view());
+    auto& v = views[3 * e + 2];
+    v.exl3_suh = suh.p + e * H;
+    v.exl3_cols = e == E ? H : H / 2;
+  }
+  Dev<dgpp::MoeExpertView> dviews(views);
+  for (int tokens : {1, 3, 10, 16, 17, 25, 32, 33, 64}) {
+    const int slots = tokens * (K + 1);
+    std::vector<int32_t> ids(tokens * K);
+    std::vector<int64_t> positions(tokens);
+    for (int t = 0; t < tokens; ++t) {
+      positions[t] = t % 5 == 1 ? -1 : t;
+      for (int j = 0; j < K; ++j) ids[t * K + j] = (t * 3 + j) % E;
+    }
+    Dev<int32_t> dids(ids), order(slots), runs(slots + dgpp::moe_run_groups_max(slots));
+    Dev<int64_t> pos(positions);
+    dgpp::launch_moe_slot_order(dids.p, order.p, slots, K, E, 0, true, runs.p, pos.p);
+    std::vector<uint16_t> inputs(slots * In);
+    for (auto& x : inputs) x = dgpp::float_to_fp16_bits(static_cast<float>(rng.unit()));
+    Dev<uint16_t> xh(inputs), act(slots * 2048);
+    const std::vector<uint16_t> init(4 * tokens * dgpp::kErgoActWidth, 0x5A5A);
+    Dev<uint16_t> packed(init), direct(init);
+    auto up = [&](uint16_t* dst, bool pack) {
+      dgpp::launch_exl3_moe_slot_up_relu2(xh.p, In, dids.p, order.p, tokens == 1 ? nullptr : runs.p, dviews.p,
+                                         2048, In, 0, 5, dst, 2048, slots, K, 3 * E, 2048, 0, tokens == 1 ? 4 : 8,
+                                         pack);
+    };
+    constexpr int rank = 2;
+    up(act.p, false);
+    dgpp::ergo_act_pack(act.p, 2048, order.p, slots, K, 1024, 2048, 1024, 8192, dgpp::kErgoActWidth,
+                        packed.p, nullptr, tokens, tokens, rank, 0);
+    up(direct.p + rank * tokens * dgpp::kErgoActWidth, true);
+    require_same(direct.get(), packed.get(), "TP4 up projection and pack at " + std::to_string(tokens) + " rows");
+
+    Dev<uint16_t> wire(random_bf16(rng, 4 * tokens * dgpp::kErgoActWidth, 1.0f));
+    dgpp::MoeGatheredRows g;
+    g.base = wire.p;
+    g.tokens = tokens;
+    g.unit_elems = dgpp::kErgoActWidth;
+    g.routed_piece = g.routed_stride = 1024;
+    g.shared_piece = 2048;
+    g.shared_off = 8192;
+    g.routed_heavy_from = g.shared_heavy_from = 4;
+    // Also check the untouched tails of routed slots and all padding.
+    const std::vector<uint16_t> sentinel(slots * H, 0x5A5A);
+    Dev<uint16_t> ref(sentinel), got(sentinel);
+    dgpp::launch_exl3_moe_rotate_slots(nullptr, 0, dids.p, order.p, dviews.p, slots, K, H, E * 3, H, 2,
+                                      ref.p, nullptr, H, 0, g);
+    dgpp::ergo_rotate_down_tp4(wire.p, dids.p, order.p, dviews.p, E * 3, tokens, got.p, 0);
+    require_same(got.get(), ref.get(), "TP4 down rotation at " + std::to_string(tokens) + " rows");
+  }
+}
+
 struct MoeCase {
   int up_bits, down_bits, shared_bits;
 };
@@ -1007,6 +1069,7 @@ int main() {
                         {"a rank's columns placed and widened", test_place_cols},
                         {"shared-first singleton route order", test_single_route_order},
                         {"MoE combine", test_combine},
+                        {"TP4 activation exchange with shared-first runs and padding", test_activation_exchange_tp4},
                         {"embedding gather, terms and merge", test_embedding},
                         {"window snapshot and restore", test_window},
                         {"EXL3 MoE rows: up, down, row invariance, grouped == slot", test_moe_rows}};

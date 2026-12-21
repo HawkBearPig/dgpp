@@ -25,6 +25,7 @@
 
 #include "common/cuda_check.hpp"
 #include "common/log.hpp"
+#include "engine/graph_batch_mapping.hpp"
 #include "kernels/device_copy.hpp"
 #include "kernels/glm_norm.hpp"
 #include "kernels/spec_step.hpp"
@@ -513,83 +514,22 @@ void GlmDiagnosticModel::session_draft_rollback(int req, int rows) {
 
 void GlmDiagnosticModel::session_graph_capture_next_tokens(
     int req, const PickVerdict* draft_verdict) {
-  if (req < 0 || req >= max_requests_)
-    throw std::out_of_range("session_graph_capture_next_tokens: request slot " +
-                            std::to_string(req));
-  if (!graph_device_tokens_ || !graph_has_draft_)
-    throw std::logic_error(
-        "session_graph_capture_next_tokens: needs a device-token capture "
-        "with the draft in the graph");
-  if ((graph_feed_rows_ > 0 ? graph_feed_rows_ : decode_rows_) != 2)
-    throw std::logic_error(
-        "session_graph_capture_next_tokens: the token feed is [next, draft] "
-        "(T = 2)");
-  if (draft_verdict == nullptr)
-    throw std::invalid_argument("session_graph_capture_next_tokens: null verdict");
-  spec_next_tokens(d_next_ + req, draft_verdict, step_tokens_, stream_);
+  GraphBatchMapping<GlmDiagnosticModel>::next_tokens(*this, req, {&draft_verdict, 1});
 }
 
 void GlmDiagnosticModel::session_graph_capture_next_tokens(
     int req, const std::vector<const PickVerdict*>& draft_verdicts) {
-  if (req < 0 || req >= max_requests_)
-    throw std::out_of_range("session_graph_capture_next_tokens: request slot " +
-                            std::to_string(req));
-  if (!graph_device_tokens_ || !graph_has_draft_)
-    throw std::logic_error(
-        "session_graph_capture_next_tokens: needs a device-token capture "
-        "with the draft in the graph");
-  // The feed carries every draft of the block whatever the verify's rows.
-  const int feed_rows = graph_feed_rows_ > 0 ? graph_feed_rows_ : decode_rows_;
-  if (draft_verdicts.empty() ||
-      draft_verdicts.size() != static_cast<size_t>(feed_rows - 1) ||
-      draft_verdicts.size() > static_cast<size_t>(kSpecMaxDrafts))
-    throw std::logic_error(
-        "session_graph_capture_next_tokens: the token feed is [next, one "
-        "draft per row after it] (T = 1 + drafts)");
-  SpecDrafts d;
-  d.count = static_cast<int>(draft_verdicts.size());
-  for (int c = 0; c < d.count; ++c) {
-    if (draft_verdicts[static_cast<size_t>(c)] == nullptr)
-      throw std::invalid_argument("session_graph_capture_next_tokens: null verdict");
-    d.v[c] = draft_verdicts[static_cast<size_t>(c)];
-  }
-  spec_next_tokens(d_next_ + req, d, step_tokens_, stream_);
+  GraphBatchMapping<GlmDiagnosticModel>::next_tokens(*this, req, draft_verdicts);
 }
 
 void GlmDiagnosticModel::session_graph_capture_next_tokens_batch(
     const PickVerdict* draft_verdicts) {
-  session_graph_capture_next_tokens_batch(std::vector<const PickVerdict*>{draft_verdicts});
+  GraphBatchMapping<GlmDiagnosticModel>::next_tokens_batch(*this, {&draft_verdicts, 1});
 }
 
 void GlmDiagnosticModel::session_graph_capture_next_tokens_batch(
     const std::vector<const PickVerdict*>& draft_verdicts) {
-  if (!graph_device_tokens_ || !graph_has_draft_ ||
-      graph_batch_requests_ <= 0 || graph_rows_per_request_ < 2)
-    throw std::logic_error(
-        "session_graph_capture_next_tokens_batch: requires the fixed draft "
-        "graph");
-  // The feeds carry every draft of the block whatever the verify's rows
-  // (a reduced-depth batch verified a prefix off the compacted copy and
-  // the block's full width was drafted).
-  const int feed_rows = graph_feed_rows_ > 0 ? graph_feed_rows_ : graph_rows_per_request_;
-  if (draft_verdicts.empty() || draft_verdicts.size() > static_cast<size_t>(kSpecMaxDrafts) ||
-      feed_rows != 1 + static_cast<int>(draft_verdicts.size()))
-    throw std::logic_error(
-        "session_graph_capture_next_tokens_batch: the token feed is [next, "
-        "draft_1 .. draft_n] per request (T = 1 + n)");
-  SpecDrafts drafts;
-  drafts.count = static_cast<int>(draft_verdicts.size());
-  for (int c = 0; c < drafts.count; ++c) {
-    if (draft_verdicts[static_cast<size_t>(c)] == nullptr)
-      throw std::invalid_argument(
-          "session_graph_capture_next_tokens_batch: null verdicts");
-    drafts.v[c] = draft_verdicts[static_cast<size_t>(c)];
-  }
-  int64_t* feeds = (graph_feed_rows_ > 0 || graph_batch_map_source_)
-                       ? d_tokens_ + static_cast<size_t>(max_decode_rows_)
-                       : step_tokens_;
-  spec_next_tokens_batched(d_next_, drafts, graph_batch_requests_, feed_rows, feeds, stream_,
-                               graph_batch_map_source_ ? d_batch_map_ : nullptr);
+  GraphBatchMapping<GlmDiagnosticModel>::next_tokens_batch(*this, draft_verdicts);
 }
 
 void GlmDiagnosticModel::session_graph_capture_draft_chain_batch(

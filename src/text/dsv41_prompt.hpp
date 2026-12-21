@@ -1,6 +1,6 @@
 #pragma once
 // The DeepSeek-V4.1 prompt renderer (docs/deepseek_v41_flash_plan.md G6):
-// `encoding/encoding.py` (its `encode_messages`, text-only) is the reference,
+// `encoding/encoding.py` (`encode_messages`) is the reference,
 // including on Flash-1214, which also ships a Jinja example. The prompt format
 // (encoding/README.md):
 //   <｜begin▁of▁sentence｜>[<｜System｜>[effort prefix]{system}]
@@ -27,6 +27,7 @@
 // the snapshot's own encoder over the same globals) byte-exact, and the
 // tokenizer ids of every render.
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -52,7 +53,11 @@ class Dsv41Prompt {
   // Flash-1214's tokenize_prompt preserves control-token boundaries that
   // are lost in render()'s display string. Earlier releases tokenize the
   // entire rendered string, including added-token spellings in messages.
-  static std::vector<int64_t> encode(const Tokenizer& tok, const minijson::Value& globals, Encoding encoding);
+  // Called in rendered order, with the absolute position of the marker.
+  // Returns the complete span length, including start, newlines and end.
+  using ImageHandler = std::function<int(const minijson::Value&, const std::string&, int64_t)>;
+  static std::vector<int64_t> encode(const Tokenizer& tok, const minijson::Value& globals, Encoding encoding,
+                                     const ImageHandler& image = {});
   // One OpenAI tool entry's name as the schema lists it and the model
   // writes it in a DSML invoke: "namespace::name" when a namespace is
   // present (the entry's or the function's; a "ns::name" in the name
@@ -65,6 +70,7 @@ class Dsv41Prompt {
   // Jinja template's source hash): bumped whenever the render changes.
   static uint64_t source_hash(Encoding encoding = Encoding::kLegacy);
 
+  static constexpr const char* kImage = "<｜deepseek_image｜>";
   static constexpr const char* kBos = "<｜begin▁of▁sentence｜>";
   static constexpr const char* kEos = "<｜end▁of▁sentence｜>";
   static constexpr const char* kUser = "<｜User｜>";

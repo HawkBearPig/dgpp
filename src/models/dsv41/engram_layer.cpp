@@ -19,13 +19,15 @@ struct Dsv41EngramLayer::StageArgs {
   // (2026-10-20): ready[l] takes the staging's count after table l, the
   // consumer kernel of that layer spins on it (spec_stage_wait) instead of
   // the whole staging's join — the first Engram layer no longer waits for
-  // the second's rows, and the decode graph keeps its one host node.
+  // the second's rows. Each callback publishes only its own range.
   uint64_t* ready = nullptr;  // pinned [layers], null: the prestage's (joined by event)
   uint64_t* count = nullptr;  // host [layers]: stagings published per table
   const int32_t* ids = nullptr;
   uint8_t* dst = nullptr;
   size_t layer_bytes = 0;
   int n = 0, entries = 0;
+  int first = 0, end = 0;
+  bool prefetch = false;
   std::atomic<int> error{0};
   std::string what;
 };
@@ -33,8 +35,13 @@ struct Dsv41EngramLayer::StageArgs {
 void Dsv41EngramLayer::stage_callback(void* user) {
   StageArgs* a = static_cast<StageArgs*>(user);
   try {
+    if (a->prefetch) {
+      a->tables->tables.front()->prefetch(a->ids, a->entries, a->tables->sel.data(),
+                                           a->tables->rows_local(), a->n);
+      return;
+    }
     const int L = static_cast<int>(a->tables->tables.size());
-    for (int l = 0; l < L; ++l) {
+    for (int l = a->first; l < a->end; ++l) {
       a->tables->tables[static_cast<size_t>(l)]->gather(a->ids + static_cast<size_t>(l) * a->entries,
                                                         static_cast<int64_t>(L) * a->entries, a->tables->sel.data(),
                                                         a->tables->rows_local(), a->n,
@@ -51,15 +58,15 @@ void Dsv41EngramLayer::stage_callback(void* user) {
   }
 }
 
-size_t Dsv41EngramLayer::staging_bytes(const Dsv41TextConfig& cfg, int world, int max_tokens) {
+size_t Dsv41EngramLayer::staging_bytes(const Dsv41TextConfig& cfg, int world, int max_tokens, int max_requests) {
   const size_t L = cfg.engram_layer_ids.size();
   const size_t entries = static_cast<size_t>(cfg.engram_max_ngram_size - 1) * cfg.engram_n_heads;
   const size_t rows_local = static_cast<size_t>(cfg.engram_max_ngram_size - 1) * (cfg.engram_n_heads / world);
   const size_t row_bytes = static_cast<size_t>(cfg.engram_head_dim) + cfg.engram_head_dim / 32;
-  // Both channels: the walk's own and the chunk-ahead prestage's (its ids
-  // hold the prefix rows too).
-  return static_cast<size_t>(max_tokens) * L * entries * 4 + L * static_cast<size_t>(max_tokens) * rows_local * row_bytes +
-         static_cast<size_t>(max_tokens + 4) * L * entries * 4 + L * static_cast<size_t>(max_tokens) * rows_local * row_bytes;
+  // Both channels store only the requested rows. The speculative
+  // input also carries an independent prefix per request.
+  const size_t input = size_t(max_tokens) + size_t(max_requests) * (cfg.engram_max_ngram_size - 1);
+  return 2 * size_t(max_tokens) * L * (entries * 4 + rows_local * row_bytes) + input * sizeof(int64_t);
 }
 
 namespace {
@@ -67,15 +74,19 @@ bool g_engram_prestage = true;
 }
 void Dsv41EngramLayer::set_prestage(bool on) { g_engram_prestage = on; }
 bool Dsv41EngramLayer::prestage_enabled() { return g_engram_prestage; }
-size_t Dsv41EngramLayer::device_bytes(const Dsv41TextConfig& cfg, int world, int max_tokens) {
+size_t Dsv41EngramLayer::device_bytes(const Dsv41TextConfig& cfg, int world, int max_tokens, int max_requests) {
   const size_t rows_local = static_cast<size_t>(cfg.engram_max_ngram_size - 1) * (cfg.engram_n_heads / world);
-  return static_cast<size_t>(max_tokens) * rows_local * cfg.engram_head_dim * 2 +
+  const size_t workspace = cfg.full_exl3() ? exl3_gemm_ws_bytes_for((cfg.hc_mult + 1) * cfg.hidden_size,
+                                                                   int(rows_local) * cfg.engram_head_dim) : 0;
+  return workspace + static_cast<size_t>(max_tokens) * rows_local * cfg.engram_head_dim * 2 +
          static_cast<size_t>(max_tokens) * (cfg.hc_mult + 1) * cfg.hidden_size * 2 +
-         static_cast<size_t>(cfg.vocab_size) * 4 + 4096;
+         static_cast<size_t>(cfg.vocab_size) * 4 + 4096 +
+         (size_t(max_tokens) + size_t(max_requests) * (cfg.engram_max_ngram_size - 1)) * sizeof(int64_t);
 }
 
 Dsv41EngramLayer::Dsv41EngramLayer(const Dsv41TextConfig& cfg, const Dsv41EngramTables& tables,
-                                   const Dsv41EngramSidecar& sidecar, int max_tokens, int max_requests)
+                                   const Dsv41EngramSidecar& sidecar, int max_tokens, int max_requests,
+                                   std::span<uint16_t> kv_storage)
     : cfg_(cfg), tables_(tables), max_tokens_(max_tokens) {
   layers_ = static_cast<int>(cfg.engram_layer_ids.size());
   if (layers_ <= 0 || static_cast<int>(tables.tables.size()) != layers_)
@@ -91,6 +102,10 @@ Dsv41EngramLayer::Dsv41EngramLayer(const Dsv41TextConfig& cfg, const Dsv41Engram
       sidecar.multipliers.size() != L * cfg.engram_max_ngram_size ||
       sidecar.primes.size() != L * entries_ || sidecar.offsets.size() != L * entries_)
     throw std::invalid_argument("Dsv41EngramLayer: the sidecar's shape disagrees with the config");
+  const size_t elements = static_cast<size_t>(max_tokens) * (cfg.hc_mult + 1) * cfg.hidden_size;
+  if (!kv_storage.empty() &&
+      (kv_storage.size() < elements || reinterpret_cast<uintptr_t>(kv_storage.data()) % 16))
+    throw std::invalid_argument("Dsv41EngramLayer: invalid KV storage");
   DGPP_CUDA_OK(cudaMalloc(reinterpret_cast<void**>(&d_token_map_), sidecar.token_map.size() * 4));
   DGPP_CUDA_OK(cudaMalloc(reinterpret_cast<void**>(&d_mult_), sidecar.multipliers.size() * 8));
   DGPP_CUDA_OK(cudaMalloc(reinterpret_cast<void**>(&d_primes_), sidecar.primes.size() * 8));
@@ -115,13 +130,17 @@ Dsv41EngramLayer::Dsv41EngramLayer(const Dsv41TextConfig& cfg, const Dsv41Engram
   staged_layer_bytes_ = static_cast<size_t>(max_tokens) * tables.rows_local() * tables.tables[0]->row_bytes();
   DGPP_CUDA_OK(cudaHostAlloc(reinterpret_cast<void**>(&staged_), L * staged_layer_bytes_, cudaHostAllocMapped));
   DGPP_CUDA_OK(cudaMalloc(reinterpret_cast<void**>(&e_), static_cast<size_t>(max_tokens) * width_local() * 2));
-  if (cfg.weights_exl3) {
+  if (cfg.full_exl3()) {
     exl3_ws_bytes_ = exl3_gemm_ws_bytes_for((cfg.hc_mult + 1) * cfg.hidden_size, width_local());
     DGPP_CUDA_OK(cudaMalloc(&exl3_ws_, exl3_ws_bytes_));
     DGPP_CUDA_OK(cudaMemset(exl3_ws_, 0, exl3_ws_bytes_));  // the GEMV's arrival counters start at zero
   }
-  DGPP_CUDA_OK(cudaMalloc(reinterpret_cast<void**>(&kv_),
-                          static_cast<size_t>(max_tokens) * (cfg.hc_mult + 1) * cfg.hidden_size * 2));
+  if (kv_storage.empty()) {
+    DGPP_CUDA_OK(cudaMalloc(&kv_, elements * sizeof(uint16_t)));
+    owns_kv_ = true;
+  } else {
+    kv_ = kv_storage.data();
+  }
   DGPP_CUDA_OK(cudaStreamCreateWithFlags(&side_, cudaStreamNonBlocking));
   DGPP_CUDA_OK(cudaEventCreateWithFlags(&fork_, cudaEventDisableTiming));
   DGPP_CUDA_OK(cudaEventCreateWithFlags(&join_, cudaEventDisableTiming));
@@ -139,21 +158,11 @@ Dsv41EngramLayer::Dsv41EngramLayer(const Dsv41TextConfig& cfg, const Dsv41Engram
   stage_args_.push_back(std::make_unique<StageArgs>());
   stage_args_.push_back(std::make_unique<StageArgs>());
   // The prestage channel.
-  const size_t pre_rows = static_cast<size_t>(max_tokens) + 4;
+  max_pre_spans_ = max_requests;
+  const size_t pre_rows = static_cast<size_t>(max_tokens) + size_t(max_requests) * (cfg_.engram_max_ngram_size - 1);
   DGPP_CUDA_OK(cudaHostAlloc(reinterpret_cast<void**>(&h_pre_tokens_), pre_rows * 8, cudaHostAllocDefault));
-  DGPP_CUDA_OK(cudaHostAlloc(reinterpret_cast<void**>(&h_pre_pos_), pre_rows * 8, cudaHostAllocDefault));
-  DGPP_CUDA_OK(cudaHostAlloc(reinterpret_cast<void**>(&h_pre_meta_), 2 * 4, cudaHostAllocDefault));
   DGPP_CUDA_OK(cudaMalloc(reinterpret_cast<void**>(&d_pre_tokens_), pre_rows * 8));
-  DGPP_CUDA_OK(cudaMalloc(reinterpret_cast<void**>(&d_pre_pos_), pre_rows * 8));
-  DGPP_CUDA_OK(cudaMalloc(reinterpret_cast<void**>(&d_pre_req_), pre_rows * 4));
-  DGPP_CUDA_OK(cudaMemset(d_pre_req_, 0, pre_rows * 4));
-  DGPP_CUDA_OK(cudaMalloc(reinterpret_cast<void**>(&d_pre_spans_), 2 * 4));
-  DGPP_CUDA_OK(cudaMalloc(reinterpret_cast<void**>(&d_pre_ctx_), 4 * 4));
-  {
-    const int32_t pad[4] = {sidecar.pad_class, sidecar.pad_class, sidecar.pad_class, sidecar.pad_class};
-    DGPP_CUDA_OK(cudaMemcpy(d_pre_ctx_, pad, 4 * 4, cudaMemcpyHostToDevice));
-  }
-  DGPP_CUDA_OK(cudaHostAlloc(reinterpret_cast<void**>(&pre_ids_), pre_rows * L * entries_ * 4, cudaHostAllocMapped));
+  DGPP_CUDA_OK(cudaHostAlloc(reinterpret_cast<void**>(&pre_ids_), size_t(max_tokens) * L * entries_ * 4, cudaHostAllocMapped));
   DGPP_CUDA_OK(cudaHostAlloc(reinterpret_cast<void**>(&pre_staged_), L * staged_layer_bytes_, cudaHostAllocMapped));
   DGPP_CUDA_OK(cudaEventCreateWithFlags(&pre_fork_, cudaEventDisableTiming));
   DGPP_CUDA_OK(cudaEventCreateWithFlags(&pre_join_, cudaEventDisableTiming));
@@ -174,21 +183,37 @@ Dsv41EngramLayer::~Dsv41EngramLayer() {
   cudaFreeHost(h_ids_);
   cudaFreeHost(staged_);
   cudaFreeHost(h_pre_tokens_);
-  cudaFreeHost(h_pre_pos_);
-  cudaFreeHost(h_pre_meta_);
   cudaFreeHost(pre_ids_);
   cudaFreeHost(pre_staged_);
   cudaFree(d_pre_tokens_);
-  cudaFree(d_pre_pos_);
-  cudaFree(d_pre_req_);
-  cudaFree(d_pre_spans_);
-  cudaFree(d_pre_ctx_);
   cudaFree(e_);
-  cudaFree(kv_);
+  if (owns_kv_) cudaFree(kv_);
   cudaFree(d_token_map_);
   cudaFree(d_mult_);
   cudaFree(d_primes_);
   cudaFree(d_offsets_);
+}
+
+cudaEvent_t Dsv41EngramLayer::prefetch_next(const int64_t* tokens, int groups, int block, const int32_t* req_ids,
+                                            const int32_t* ctx, cudaStream_t stream) {
+  if (groups <= 0 || block <= 0 || groups > max_tokens_ / block)
+    throw std::invalid_argument("Dsv41EngramLayer: invalid draft shape");
+  // The verify walk has joined the gather for its last table. Reuse
+  // its pinned ids and side stream. Only the first table is urgent.
+  int32_t* d_ids = nullptr;
+  DGPP_CUDA_OK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&d_ids), h_ids_, 0));
+  dsv41_engram_hash_pending(tokens, groups, block, req_ids, ctx, hash_, d_ids, stream);
+  auto* a = stage_args_.emplace_back(std::make_unique<StageArgs>()).get();
+  a->tables = &tables_;
+  a->ids = h_ids_;
+  a->n = groups;
+  a->entries = entries_;
+  a->prefetch = true;
+  DGPP_CUDA_OK(cudaEventRecord(fork_, stream));
+  DGPP_CUDA_OK(cudaStreamWaitEvent(side_, fork_, 0));
+  DGPP_CUDA_OK(cudaLaunchHostFunc(side_, &Dsv41EngramLayer::stage_callback, a));
+  DGPP_CUDA_OK(cudaEventRecord(join_, side_));
+  return join_;
 }
 
 void Dsv41EngramLayer::check_staged() const {
@@ -201,22 +226,27 @@ void Dsv41EngramLayer::check_staged() const {
 
 void Dsv41EngramLayer::stage(const int64_t* tokens, int rows, const int32_t* req_ids, const int64_t* pos,
                              const int32_t* req_spans, int num_requests, const int32_t* ctx, cudaStream_t stream,
-                             const int64_t* host_ids, int64_t pos0, int req) {
+                             const int64_t* host_ids, int64_t pos0, int req, bool defer_tail,
+                             std::span<const Dsv41EngramChunk> group, const uint8_t* image_mask) {
+  image_mask_ = image_mask;
   if (rows <= 0) return;
   if (rows > max_tokens_) throw std::invalid_argument("Dsv41EngramLayer: rows exceed max_tokens");
+  if (tail_pending_) throw std::logic_error("Dsv41EngramLayer: missing stage_tail()");
+  cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+  DGPP_CUDA_OK(cudaStreamIsCapturing(stream, &cs));
+  const bool capture = cs != cudaStreamCaptureStatusNone;
+  if (defer_tail && (!capture || layers_ < 2 || host_ids))
+    throw std::invalid_argument("Dsv41EngramLayer: deferred gather requires a multi-table decode graph");
   // A new staging may follow a consumed or an abandoned one: the side
   // stream serializes the host gathers, so the pinned buffers are free
   // once the previous callback has run, which the fork below waits for.
   check_staged();
   use_pre_ = false;
   if (pre_pending_) {
-    // The chunk a prestage gathered: its rows are on the prestage channel.
-    // The key: the same slot, rows and first position, the same host ids
-    // pointer AND the same first and last token (a prompt vector's address
-    // can be reused by a later request).
     pre_pending_ = false;
-    if (host_ids != nullptr && host_ids == pre_host_ids_ && rows == pre_rows_ && pos0 == pre_pos0_ && req == pre_req_ &&
-        host_ids[0] == pre_first_ && host_ids[rows - 1] == pre_last_) {
+    const Dsv41EngramChunk one{host_ids, rows, pos0, req, nullptr};
+    if (host_ids && group.empty()) group = {&one, 1};
+    if (!image_mask && matches_prestage(group, rows)) {
       use_pre_ = true;
       staged_rows_ = rows;
       ++pre_claims_;
@@ -225,11 +255,25 @@ void Dsv41EngramLayer::stage(const int64_t* tokens, int rows, const int32_t* req
   }
   int32_t* d_ids = nullptr;
   DGPP_CUDA_OK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&d_ids), h_ids_, 0));
-  dsv41_engram_hash_ids_rows(tokens, rows, req_ids, pos, req_spans, num_requests, ctx, hash_, d_ids, stream);
-  cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
-  DGPP_CUDA_OK(cudaStreamIsCapturing(stream, &cs));
+  auto hash = hash_;
+  hash.image_mask = image_mask;
+  dsv41_engram_hash_ids_rows(tokens, rows, req_ids, pos, req_spans, num_requests, ctx, hash, d_ids, stream);
+  staged_rows_ = rows;
+  tail_pending_ = defer_tail;
+  enqueue_gather(0, defer_tail ? 1 : layers_, capture, stream);
+}
+
+void Dsv41EngramLayer::stage_tail(cudaStream_t stream) {
+  if (!tail_pending_) throw std::logic_error("Dsv41EngramLayer: no deferred gather");
+  // Both callbacks read the same pinned hash results. The side stream
+  // orders them, and the last embed joins the second callback.
+  enqueue_gather(1, layers_, true, stream);
+  tail_pending_ = false;
+}
+
+void Dsv41EngramLayer::enqueue_gather(int first, int end, bool capture, cudaStream_t stream) {
   StageArgs* a = nullptr;
-  if (cs != cudaStreamCaptureStatusNone) {
+  if (capture) {
     stage_args_.push_back(std::make_unique<StageArgs>());
     a = stage_args_.back().get();
   } else {
@@ -240,7 +284,9 @@ void Dsv41EngramLayer::stage(const int64_t* tokens, int rows, const int32_t* req
   a->ids = h_ids_;
   a->dst = staged_;
   a->layer_bytes = staged_layer_bytes_;
-  a->n = rows;
+  a->n = staged_rows_;
+  a->first = first;
+  a->end = end;
   a->entries = entries_;
   a->ready = h_ready_;
   a->count = ready_count_.data();
@@ -248,13 +294,42 @@ void Dsv41EngramLayer::stage(const int64_t* tokens, int rows, const int32_t* req
   DGPP_CUDA_OK(cudaStreamWaitEvent(side_, fork_, 0));
   DGPP_CUDA_OK(cudaLaunchHostFunc(side_, &Dsv41EngramLayer::stage_callback, a));
   DGPP_CUDA_OK(cudaEventRecord(join_, side_));
-  staged_rows_ = rows;
 }
 
 void Dsv41EngramLayer::prestage(const int64_t* host_ids, int rows, int64_t pos0, int req, const int64_t* prefix,
                                 int n_prefix, cudaStream_t stream) {
-  if (!prestage_enabled() || host_ids == nullptr || rows <= 0 || rows > max_tokens_ || req < 0) return;
-  if (n_prefix != cfg_.engram_max_ngram_size - 1 || prefix == nullptr) return;  // every row's context must be in the span
+  if (n_prefix != cfg_.engram_max_ngram_size - 1) return;
+  const Dsv41EngramChunk chunk{host_ids, rows, pos0, req, prefix};
+  prestage({&chunk, 1}, stream);
+}
+
+bool Dsv41EngramLayer::matches_prestage(std::span<const Dsv41EngramChunk> chunks, int rows) const {
+  if (chunks.empty() || chunks.size() != pre_key_.size()) return false;
+  const int prefix = cfg_.engram_max_ngram_size - 1;
+  const auto* stored = h_pre_tokens_;
+  for (size_t i = 0; i < chunks.size(); ++i) {
+    const auto& now = chunks[i];
+    const auto& key = pre_key_[i];
+    if (now.req != key.req || now.pos0 != key.pos0 || now.rows != key.rows || now.ids != key.ids ||
+        (chunks.size() > 1 && !now.prefix))
+      return false;
+    if (now.prefix && std::memcmp(now.prefix, stored, prefix * sizeof(int64_t))) return false;
+    stored += prefix;
+    if (std::memcmp(now.ids, stored, now.rows * sizeof(int64_t))) return false;
+    stored += now.rows;
+    rows -= now.rows;
+  }
+  return rows == 0;
+}
+
+void Dsv41EngramLayer::prestage(std::span<const Dsv41EngramChunk> chunks, cudaStream_t stream) {
+  if (!prestage_enabled() || chunks.empty() || chunks.size() > size_t(max_pre_spans_)) return;
+  const int n_prefix = cfg_.engram_max_ngram_size - 1;
+  int rows = 0;
+  for (const auto& c : chunks) {
+    if (!c.ids || !c.prefix || c.req < 0 || c.rows <= 0 || c.rows > max_tokens_ - rows) return;
+    rows += c.rows;
+  }
   cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
   DGPP_CUDA_OK(cudaStreamIsCapturing(stream, &cs));
   if (cs != cudaStreamCaptureStatusNone) return;  // the decode graphs stage on the main channel only
@@ -264,25 +339,27 @@ void Dsv41EngramLayer::prestage(const int64_t* host_ids, int rows, int64_t pos0,
   // reads) wait for it before reusing the channel's buffers.
   pre_pending_ = false;
   DGPP_CUDA_OK(cudaStreamWaitEvent(stream, pre_join_, 0));
-  const int n = n_prefix + rows;
-  std::memcpy(h_pre_tokens_, prefix, static_cast<size_t>(n_prefix) * sizeof(int64_t));
-  std::memcpy(h_pre_tokens_ + n_prefix, host_ids, static_cast<size_t>(rows) * sizeof(int64_t));
-  for (int i = 0; i < n; ++i) h_pre_pos_[i] = pos0 - n_prefix + i;
-  h_pre_meta_[0] = 0;
-  h_pre_meta_[1] = n;
-  DGPP_CUDA_OK(cudaMemcpyAsync(d_pre_tokens_, h_pre_tokens_, static_cast<size_t>(n) * 8, cudaMemcpyHostToDevice, stream));
-  DGPP_CUDA_OK(cudaMemcpyAsync(d_pre_pos_, h_pre_pos_, static_cast<size_t>(n) * 8, cudaMemcpyHostToDevice, stream));
-  DGPP_CUDA_OK(cudaMemcpyAsync(d_pre_spans_, h_pre_meta_, 2 * 4, cudaMemcpyHostToDevice, stream));
+  size_t offset = 0;
+  for (const auto& c : chunks) {
+    std::memcpy(h_pre_tokens_ + offset, c.prefix, n_prefix * sizeof(int64_t));
+    offset += n_prefix;
+    std::memcpy(h_pre_tokens_ + offset, c.ids, c.rows * sizeof(int64_t));
+    offset += c.rows;
+  }
+  DGPP_CUDA_OK(cudaMemcpyAsync(d_pre_tokens_, h_pre_tokens_, offset * sizeof(int64_t), cudaMemcpyHostToDevice, stream));
   int32_t* d_ids = nullptr;
   DGPP_CUDA_OK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&d_ids), pre_ids_, 0));
-  // One span of n rows on the private slot 0 whose context is pad_class:
-  // the prefix rows hash from nothing (unused), the chunk's rows from the
-  // prefix and each other — the ids the walk's own stage() would produce.
-  dsv41_engram_hash_ids_rows(d_pre_tokens_, n, d_pre_req_, d_pre_pos_, d_pre_spans_, 1, d_pre_ctx_, hash_, d_ids, stream);
+  offset = 0;
+  for (const auto& c : chunks) {
+    dsv41_engram_hash_prefixed(d_pre_tokens_ + offset, c.rows, hash_, d_ids, stream);
+    offset += n_prefix + c.rows;
+    d_ids += size_t(c.rows) * layers_ * entries_;
+  }
   StageArgs* a = pre_args_.get();
+  a->end = layers_;
   a->ready = nullptr;  // the prestage's channel joins by event
   a->tables = &tables_;
-  a->ids = pre_ids_ + static_cast<size_t>(n_prefix) * static_cast<size_t>(layers_) * entries_;
+  a->ids = pre_ids_;
   a->dst = pre_staged_;
   a->layer_bytes = staged_layer_bytes_;
   a->n = rows;
@@ -291,12 +368,7 @@ void Dsv41EngramLayer::prestage(const int64_t* host_ids, int rows, int64_t pos0,
   DGPP_CUDA_OK(cudaStreamWaitEvent(side_, pre_fork_, 0));
   DGPP_CUDA_OK(cudaLaunchHostFunc(side_, &Dsv41EngramLayer::stage_callback, a));
   DGPP_CUDA_OK(cudaEventRecord(pre_join_, side_));
-  pre_host_ids_ = host_ids;
-  pre_rows_ = rows;
-  pre_pos0_ = pos0;
-  pre_req_ = req;
-  pre_first_ = host_ids[0];
-  pre_last_ = host_ids[rows - 1];
+  pre_key_.assign(chunks.begin(), chunks.end());
   pre_pending_ = true;
   ++pre_publishes_;
 }
@@ -305,13 +377,14 @@ void Dsv41EngramLayer::context_rows(const int64_t* tokens, int rows, const int32
                                     const int32_t* req_spans, int num_requests, int32_t* ctx, int32_t* ctx_rows,
                                     cudaStream_t stream) {
   dsv41_engram_context_rows(tokens, rows, req_ids, pos, req_spans, num_requests, d_token_map_, cfg_.engram_max_ngram_size,
-                            ctx, ctx_rows, stream);
+                            ctx, ctx_rows, stream, image_mask_);
 }
 
 void Dsv41EngramLayer::embed(int table_index, int rows, cudaStream_t stream) {
   if (rows <= 0) return;
   if (table_index < 0 || table_index >= layers_) throw std::invalid_argument("Dsv41EngramLayer: table index");
   if (staged_rows_ != rows) throw std::logic_error("Dsv41EngramLayer: embed() without a matching stage()");
+  if (tail_pending_ && table_index > 0) throw std::logic_error("Dsv41EngramLayer: embed() before stage_tail()");
   if (use_pre_) {
     DGPP_CUDA_OK(cudaStreamWaitEvent(stream, pre_join_, 0));
   } else if (table_index + 1 < layers_) {
@@ -353,11 +426,25 @@ void Dsv41EngramLayer::project(const Dsv41EngramLayerWeights& w, int rows, uint1
                               rows, N, K, stream, 0, 5, 5, dense_mma_, nullptr, 0, prefill_tile);
 }
 
+void Dsv41EngramLayer::project_plane(const Dsv41EngramLayerWeights& w, int rows, int plane, cudaStream_t stream,
+                                     bool act_qdq) {
+  const int H = cfg_.hidden_size, K = width_local();
+  if (rows <= 0 || rows > max_tokens_ || plane < 0 || plane > cfg_.hc_mult || H % 32 || K % 32 ||
+      !w.wkv.payload || !w.wkv.scales || w.wkv.rows != (cfg_.hc_mult + 1) * H || w.wkv.cols != K)
+    throw std::invalid_argument("Dsv41EngramLayer: invalid wkv plane");
+  if (act_qdq && !plane) launch_act_qdq_fp8_block(e_, K, e_, K, rows, K, stream);
+  // The weights are row major with one scale per 32 x 32 block.
+  const size_t first = static_cast<size_t>(plane) * H;
+  launch_scale_gemm_grid_bf16(e_, K, w.wkv.payload + first * K, w.wkv.scales + (first / 32) * (K / 32),
+                              kv_ + first * rows, rows, H, K, stream, 0, 5, 5, dense_mma_, nullptr, 0, true);
+}
+
 void Dsv41EngramLayer::gate(const Dsv41EngramLayerWeights& w, uint16_t* x, const uint16_t* kv, int rows,
-                            cudaStream_t stream) {
+                            cudaStream_t stream, int plane_rows, int first) {
   if (rows <= 0) return;
   if (w.q_weight == nullptr || w.k_weight == nullptr) throw std::invalid_argument("Dsv41EngramLayer: null gate weights");
-  dsv41_engram_gate_rows(x, kv, w.q_weight, w.k_weight, rows, cfg_.hc_mult, cfg_.hidden_size, cfg_.rms_norm_eps, stream);
+  dsv41_engram_gate_rows(x, kv, w.q_weight, w.k_weight, rows, cfg_.hc_mult, cfg_.hidden_size, cfg_.rms_norm_eps, stream,
+                         plane_rows, image_mask_ ? image_mask_ + first : nullptr);
 }
 
 }  // namespace dgpp

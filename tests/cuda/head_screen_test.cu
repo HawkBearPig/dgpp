@@ -381,6 +381,33 @@ void run_case(const Case& cs, uint64_t seed) {
       DGPP_CUDA_OK(cudaFree(const_cast<uint16_t*>(m.raw)));
       DGPP_CUDA_OK(cudaFree(d_out2));
     }
+    if (form == 1 && (k == 5632 || n % 128 || rows == 1 || rows > 16)) {
+      // Exercise partial vocabulary blocks, partial eight-row tiles and
+      // the real draft width. Compare with the independent host layout.
+      DGPP_CUDA_OK(cudaMalloc(&s.bf16_rotation, size_t(rows) * k * sizeof(uint16_t)));
+      dgpp::head_screen_build_bf16(s, d_bf16, rot_seed, nullptr);
+      dgpp::launch_head_screen(s, sc, d_act, k, rows, dgpp::kHeadScreenDelta, nullptr);
+      const auto maxima = download(sc.bmax, size_t(rows) * nb);
+      const auto candidates = download(sc.cand, size_t(rows) * cap);
+      for (int r = 0; r < rows; ++r) {
+        std::vector<float> x(k);
+        for (int j = 0; j < k; ++j) x[j] = dgpp::bf16_bits_to_float(act[r * k + j]);
+        rotate_host(x, sign);
+        for (auto& v : x) v = dgpp::bf16_bits_to_float(dgpp::float_to_bf16_bits(v));
+        for (int b = 0; b < nb; ++b) {
+          double best = -INFINITY;
+          for (int i = b * 128; i < std::min(n, b * 128 + 128); ++i) {
+            double dot = 0;
+            for (int j = 0; j < k; ++j) dot += (host_codes[i * k + j] - 1.5) * x[j];
+            best = std::max(best, dot * step[i]);
+          }
+          require(std::abs(maxima[r * nb + b] - best) < 1.e-4 * (1. + std::abs(best)), "BF16 screen maximum");
+        }
+        const auto start = maxima.begin() + r * nb;
+        require(candidates[r * cap] == std::max_element(start, start + nb) - start, "BF16 best block");
+      }
+      DGPP_CUDA_OK(cudaFree(s.bf16_rotation));
+    }
     DGPP_CUDA_OK(cudaFree(d_out));
     DGPP_CUDA_OK(cudaFree(scratch));
     DGPP_CUDA_OK(cudaFree(storage));
@@ -450,7 +477,8 @@ void test_screen_sums() {
   };
   const int cap = 8, max_rows = 64;
   int cases = 0;
-  for (const Shape sh : {Shape{4096, 2304, false}, Shape{2048, 2048, true}, Shape{1000, 256, false}}) {
+  for (const Shape sh : {Shape{4096, 2304, false}, Shape{2048, 2048, true}, Shape{1000, 256, false},
+                         Shape{1000, 6656, false}}) {
     const Head h = make_head(100 + static_cast<uint64_t>(sh.k), sh.n, sh.k);
     uint16_t* d_bf16 = upload(h.bf16);
     void* storage = nullptr;
@@ -471,17 +499,18 @@ void test_screen_sums() {
     DGPP_CUDA_OK(cudaMalloc(&sb, scratch_bytes));
     const dgpp::HeadScreenScratch ref = dgpp::head_screen_scratch_carve(sa, max_rows, sh.k, s.nb, cap);
     const dgpp::HeadScreenScratch got = dgpp::head_screen_scratch_carve(sb, max_rows, sh.k, s.nb, cap);
-    // Sixteen rows a launch needs no wider bound at these widths. Thirty-two do.
+    // The 6656-wide screen streams panels under either shared-memory bound.
     for (const bool wide : {false, true}) {
       if (wide && !dgpp::head_screen_opt_in_wide()) {
         std::printf("[ .. ] screen sums: the device refused the wider shared-memory bound, 32 rows a launch not run\n");
         continue;
       }
-      for (const int rows : {8, 16, 32, 64}) {
+      for (const int rows : {7, 8, 16, 32, 51, 64}) {
         uint16_t* d_act = upload(form_rows(h, rows, 500 + static_cast<uint64_t>(rows)));
         dgpp::launch_head_screen(s, ref, d_act, static_cast<size_t>(sh.k), rows, dgpp::kHeadScreenDelta, nullptr,
                                  dgpp::HeadScreenSums::Dp4a);
         for (const dgpp::HeadScreenSums sums : {wide ? dgpp::HeadScreenSums::Mma32 : dgpp::HeadScreenSums::Mma16, dgpp::HeadScreenSums::Auto}) {
+          if (sh.k == 6656 && sums != dgpp::HeadScreenSums::Auto) continue;
           DGPP_CUDA_OK(cudaMemset(got.bmax, 0x5A, static_cast<size_t>(rows) * s.nb * 4));
           DGPP_CUDA_OK(cudaMemset(got.cand, 0x5A, static_cast<size_t>(rows) * cap * 4));
           dgpp::launch_head_screen(s, got, d_act, static_cast<size_t>(sh.k), rows, dgpp::kHeadScreenDelta, nullptr, sums);
@@ -594,6 +623,8 @@ int main() {
     run_case({1024, 5120, 4, 8, true}, 6);    // the Qwen3.8-27B width
     run_case({512, 6144, 9, 4, true}, 7);     // the full GLM-5.3 width: 8 rows would stage exactly 48 KB (4-row chunks)
     run_case({512, 7168, 9, 4, true}, 8);     // a wider head (4-row screen chunks)
+    run_case({1024, 5632, 8, 4, true}, 9);    // NemoChonk, one draft row per live slot
+    run_case({259, 384, 9, 2, true}, 10);     // half a CTA in the final rotation, partial last block
     test_screen_sums();
     test_screen_topk();
     std::printf("[ OK ] head_screen_test\n");

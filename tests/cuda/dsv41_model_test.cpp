@@ -4,6 +4,7 @@
 // is bitwise the forward's; decode steps and a verify batch with a
 // rollback match a re-forward over the same tokens within the decode
 // budget (the GEMV chain against the tile kernels).
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <cstdint>
@@ -21,7 +22,9 @@
 #include "common/test.hpp"
 #include "dsv41_fixture.hpp"
 #include "kda_test_helpers.hpp"
+#include "kernels/dsv41_vision.hpp"
 #include "models/dsv41/model.hpp"
+#include "models/dsv41/prefill_shards.hpp"
 
 namespace {
 namespace fs = std::filesystem;
@@ -83,6 +86,118 @@ bool selection_flipped(const dgpp::Dsv41Model::Outputs& a, int row_a, const dgpp
   return flipped;
 }
 }  // namespace
+
+DGPP_TEST(dsv41_vision_attention_matches_cuda_sdpa) {
+  // Golden FNV-1a of the BF16 bytes on GB10, PyTorch 2.15 CUDA FlashAttention.
+  // Use the tower's 16 heads. Fewer heads can select split-KV attention.
+  // q,k,v = input.reshape(3, 16, n, 64).unbind(0)
+  // F.scaled_dot_product_attention(q,k,v).transpose(0,1).contiguous()
+  // Exercise full and partial 128-key tiles, including a one-key tail.
+  constexpr int heads = 16;
+  for (auto [n, expected] : {std::pair{127, 0x208fb9a7a35f8b9eull}, {128, 0x852dfd063750dbfbull},
+                             {129, 0x5a1f3711379a8fa6ull}, {257, 0xdf6224275f5dee45ull}}) {
+    const int count = heads * n * 64;
+    std::vector<uint16_t> input(3 * count);
+    for (int64_t i = 0; i < 3 * count; ++i) {
+      const int value = (i * i * 31 + i * 17 + 43) % 257 - 128;
+      input[i] = dgpp::float_to_bf16_bits(value / 64.f);
+    }
+    dgpp::kda_test::DevBuf data(input.size() * 2), out(count * 2);
+    data.upload(input.data(), data.bytes);
+    auto* q = data.as<uint16_t>();
+    dgpp::dsv41_vision_attention(q, q + count, q + 2 * count, out.as<uint16_t>(), n, heads, nullptr);
+    std::vector<uint8_t> bytes(out.bytes);
+    out.download(bytes.data(), bytes.size());
+    uint64_t hash = 14695981039346656037ull;
+    for (uint8_t byte : bytes) hash = (hash ^ byte) * 1099511628211ull;
+    require(hash == expected, "vision SDPA mismatch at " + std::to_string(n) + " patches");
+  }
+}
+
+DGPP_TEST(dsv41_image_prefill_spans_a_chunk_and_resets_for_text) {
+  const auto cfg = dsv41fx::tiny_vision_config();
+  if (cfg.full_exl3()) return;  // The full EXL3 fixture models the earlier release.
+  const auto dir = (fs::current_path() / "dsv41_image_fixture").string();
+  dsv41fx::write_fixture(cfg, dir);
+  (void)dsv41fx::fixture_sidecar(cfg, dir);
+  dgpp::Dsv41Model m(cfg, dir, 256, 512, dgpp::Dsv41Residency::Streaming, nullptr, 0, 1, 2, true, 8);
+  std::vector<dgpp::ImageInput> images(1);
+  auto& im = images.front();
+  im.grid = dgpp::kDsv41ImageGrid;
+  im.width = 11 * dgpp::kDsv41Patch;
+  im.height = 7 * dgpp::kDsv41Patch;
+  im.tokens = dgpp::dsv41_image_tokens(im.width, im.height);
+  im.offset = 114;
+  im.rgb.resize(3 * im.width * im.height, 255);
+  auto ids = tokens_of(0x141, 134, 490);
+  std::fill_n(ids.begin() + im.offset, im.tokens, cfg.image_token_id);
+  const auto text = tokens_of(0x142, 23, 490);
+  const auto baseline = m.session_prefill(0, text).logits;
+  m.session_close(0);
+  auto other = images;
+  std::fill(other[0].rgb.begin(), other[0].rgb.end(), 0);
+  void* arena = nullptr;
+  DGPP_CUDA_OK(cudaMalloc(&arena, m.session_snapshot_bytes()));
+  for (bool bounded : {false, true}) {
+    m.set_prefill_bounded(bounded);
+    const auto reference = m.session_prefill_images(0, ids, images, {128}).logits;
+    m.session_close(0);
+    const auto changed = m.session_prefill_images(0, ids, other, {128}).logits;
+    require(changed != reference, "changed pixels had no effect on logits");
+    m.session_close(0);
+    // Force eviction of the one-image output buffer between quanta.
+    auto cursor = m.session_prefill_begin(0, ids, ids.size(), 128, {}, nullptr, 0, &images);
+    auto second = m.session_prefill_begin(1, ids, ids.size(), 128, {}, nullptr, 0, &other);
+    std::vector<dgpp::Dsv41Model::PrefillCursor*> cursors{&cursor, &second};
+    require(m.session_prefill_advance_group(cursors, {128, 128}) == std::vector<bool>{false, false} &&
+            cursor.next == 128 && second.next == 128,
+            "expected the first quantum to end inside the image");
+    require(m.session_prefill_advance_group(cursors, {128, 128}) == std::vector<bool>{true, true} &&
+            !cursor.images && !second.images,
+            "image cursor should release its pixels on completion");
+    require(cursor.output.logits == reference && second.output.logits == changed,
+            "interleaved images disagree with the same cuts in isolation");
+    m.session_close(0);
+    m.session_close(1);
+
+    // A snapshot closes the bounded decoder span at the cut. Compare
+    // against the continuation that ran immediately after the snapshot.
+    dgpp::Dsv41Model::SessionSnapshotMeta meta;
+    dgpp::Dsv41Model::SnapshotRequest snap{128, arena, &meta};
+    const auto cold = m.session_prefill_images(0, ids, images, {128}, &snap).logits;
+    require(snap.taken && meta.position == 128, "missing snapshot inside an image");
+    m.session_close(0);
+    m.session_attach(1, arena, meta);
+    auto warm = m.session_prefill_resume_images(1, {ids.begin() + 128, ids.end()}, images, {}, nullptr);
+    require(warm.logits == cold, "attaching inside an image lost the image suffix");
+    m.session_close(1);
+    m.session_release_snapshot(meta);
+
+    // Identical image IDs and eleven identical grids followed by a
+    // different last image. The first eleven can share encoder output.
+    auto history = tokens_of(0x143, 220, 490);
+    std::vector<dgpp::ImageInput> repeated(12, im);
+    for (size_t i = 0; i < repeated.size(); ++i) {
+      repeated[i].offset = 1 + i * (im.tokens + 1);
+      std::fill_n(history.begin() + repeated[i].offset, im.tokens, cfg.image_token_id);
+    }
+    const auto same = m.session_prefill_images(0, history, repeated, {128}).logits;
+    m.session_close(0);
+    repeated.back().rgb = other.front().rgb;
+    const auto different = m.session_prefill_images(0, history, repeated, {128}).logits;
+    require(different != same, "repeated images hid the final image's pixels");
+    m.session_close(0);
+  }
+  DGPP_CUDA_OK(cudaFree(arena));
+  m.set_prefill_bounded(false);
+  require(m.session_prefill(0, text).logits == baseline, "visual state leaked into a later text request");
+  m.session_close(0);
+  ids[128] = 42;
+  try {
+    m.session_prefill_images(0, ids, images);
+    throw std::runtime_error("accepted an image span containing a text id");
+  } catch (const std::invalid_argument&) {}
+}
 
 // The group prefill (session_prefill_group): three cold prompts as the
 // spans of one walk against each prefilled alone — the last rows' logits
@@ -541,6 +656,172 @@ DGPP_TEST(dsv41_model_forward_prefill_decode_and_rollback_at_world_1) {
                 ver2_index, ver2.dsa_selections, history.size() + r, again_index, again.dsa_selections);
   }
   model.session_close(0);
+}
+
+DGPP_TEST(dsv41_prefill_cuts_follow_forward_capacity) {
+  using Model = dgpp::Dsv41Model;
+  static_assert(Model::prefill_chunk_tokens() == 4096);
+  static_assert(Model::prefill_chunk_tokens(6144) == 4096);
+  static_assert(Model::prefill_chunk_tokens(16384) == 16384);
+  static_assert(Model::prefill_chunk_tokens(17408) == 17408);
+  static_assert(Model::prefill_chunk_tokens(32768) == 17408);
+  static_assert(Model::prefill_chunk_tokens(33791) == 17408);
+  static_assert(Model::prefill_chunk_tokens(33792) == 33792);
+  const Fixture fx = make_fixture();
+  auto cfg = fx.cfg;
+  cfg.max_position_embeddings = 12288;
+  Model model(cfg, fx.dir, 8192, 12288, dgpp::Dsv41Residency::Streaming,
+              nullptr, 0, 1, 1, false, 8, true);
+  const int chunk = dgpp::prefill_chunk_for(model);
+  require(chunk == 8192, "prefix cache still uses the construction default");
+  const std::vector<int64_t> prompt(9216, 1);
+  auto cursor = model.session_prefill_begin(0, prompt, prompt.size(), chunk, {8711});
+  require(cursor.span_end() == chunk, "prefill cursor and prefix cache use different cuts");
+  require(cursor.next_end(256) == 256, "busy prefill budget exceeded");
+  require(cursor.cuts == std::vector<int64_t>{8192, 8704}, "lost an aligned structural boundary");
+  model.session_close(0);
+
+  // A snapshot at the last cut can share a walk with a short suffix.
+  // Predict it from the previous chunk, before its cursor has advanced.
+  model.set_prefill_bounded(true);
+  model.set_prefill_act_native(true);
+  Model::PrefillCursor reader;
+  reader.end = 8711;
+  reader.cuts = {8192, 8704};
+  Model::SnapshotRequest snapshot;
+  snapshot.position = 8704;
+  require(reader.predict_end(model, 8192, 1024) == 8704, "structural cut without a snapshot was crossed");
+  reader.snap = &snapshot;
+  // The original full EXL3 pack uses a shorter live ring.
+  const int suffix = cfg.full_exl3() ? 0 : 7;
+  require(reader.predict_end(model, 8192, 1024) == 8704 + suffix, "wrong suffix in next Engram gather");
+  require(reader.predict_end(model, 8192, 512) == 8704, "suffix exceeded next chunk budget");
+  require(reader.predict_end(model, 8064, 1024) == 8192, "ignored intermediate cut");
+  require(reader.next == 0 && reader.cut_index == 0 && !snapshot.taken, "prediction changed the cursor");
+  reader.next = 8192;
+  reader.cut_index = 1;
+  require(model.prefill_snapshot_suffix(reader, 512, 1024) == suffix, "predicted and actual suffix differ");
+  snapshot.taken = true;
+  require(reader.predict_end(model, 8192, 1024) == 8704, "prediction reused an already taken snapshot");
+}
+
+DGPP_TEST(dsv41_shards_cover_prompt_tails_once) {
+  struct Deal : dgpp::BoundaryReducer {
+    int rank = 0;
+    bool rotate = false;
+    void reduce(uint16_t*, int, int) override { throw std::logic_error("unexpected reduction"); }
+    bool gather_dealt(int, size_t) const override { return true; }
+    int gather_owner(int row, int n, size_t width, int world) const override {
+      return (static_cast<int>(row / (131072 / width)) + (rotate && n == 3200)) % world;
+    }
+    bool owns_unit(int row, int n, size_t width) const override {
+      return gather_owner(row, n, width, 4) == rank;
+    }
+  } deal;
+  constexpr int rows = 8192, split = 3968, hidden = 5120, window = 128;
+  // The middle prompt straddles the split. The final one is shorter than a window.
+  const int32_t lengths[] = {3910, 120, 4137, 25};
+  std::vector<int> streams(rows), windows(rows), destination(rows, -1);
+  for (int rank = 0; rank < 4; ++rank) {
+    deal.rank = rank;
+    dgpp::Dsv41PrefillShards p;
+    require(!p.plan(nullptr, rows, split, hidden, window, lengths, 4, rows), "missing bulk transport");
+    require(!p.plan(&deal, rows, 256, hidden, window, lengths, 4, rows), "undersized first block");
+    require(!p.plan(&deal, rows, split, hidden, window, lengths, 4, rows - 1), "undersized scratch");
+    // On a short final chunk, all eight windows still need packing.
+    const int32_t last[] = {256, 256, 256, 256, 256, 256, 256, 256};
+    require(!p.plan(&deal, 2048, 1024, hidden, window, last, 8, 2048), "window overflow");
+    require(p.plan(&deal, 2048, 1024, hidden, window, last, 8, rows), "unused scratch was lost");
+    require(p.records >= 8 * window && p.records * p.stride <= rows * hidden, "short chunk storage");
+    require(p.plan(&deal, 33792, 16896, hidden, window, nullptr, 0, 33792), "large chunk rejected");
+    require(p.first_transfers.size() == 3 && p.first_transfers.back().first == 12800 &&
+                p.first_transfers.back().count == 4096, "too many events or incomplete transfer");
+    deal.rotate = true;
+    require(p.plan(&deal, rows, split, hidden, window, lengths, 4, rows) && p.first_transfers.empty(),
+            "a split transfer changed a row's owner");
+    deal.rotate = false;
+    require(p.plan(&deal, rows, split, hidden, window, lengths, 4, rows), "valid bulk deal rejected");
+    require(p.first_transfers.size() == 2 && p.first_transfers[0].count == 3200 &&
+                p.first_transfers[1].first == 3200 && p.first_transfers[1].count == split - 3200,
+            "incorrect transfer boundary");
+    // The busiest rank owns 1075 rows in block B. Every rank has to
+    // reject 1060 slots, even when its own rows would fit.
+    require(!p.plan_queries(hidden, 1060) && !p.local_queries, "rank-dependent attention capacity");
+    require(p.plan_queries(hidden, rows / 4) && p.local_queries, "local query plan rejected");
+    require(std::is_sorted(p.queries.begin(), p.queries.end()), "queries lost prompt order");
+    require(p.second_query == std::lower_bound(p.queries.begin(), p.queries.end(), split) - p.queries.begin(),
+            "wrong offset for block B");
+    for (int i = 0; i < rows; ++i) {
+      const auto& b = p.blocks[i >= split];
+      require(std::binary_search(p.queries.begin(), p.queries.end(), i) ==
+                  deal.owns_unit(i - b.first, b.count, hidden),
+              "packed query and residual row have different owners");
+    }
+    require(p.records * p.stride <= rows * hidden, "packed window exceeds scratch");
+    for (const auto& b : p.blocks)
+      for (auto [start, count] : b.owned)
+        for (int r = start; r < start + count; ++r) {
+          require(deal.owns_unit(r - b.first, b.count, hidden), "incorrect residual owner");
+          ++streams.at(r);
+        }
+    std::vector<bool> used(p.records);
+    for (auto t : p.tails)
+      for (int i = 0; i < t.count; ++i) {
+        const int row = t.first + i, slot = t.packed + i;
+        require(!used.at(slot), "two live rows in one record");
+        used[slot] = true;
+        require(deal.owns_unit(slot, p.records, p.stride) == t.local, "incorrect tail owner");
+        if (!rank) destination.at(row) = slot;
+        require(destination.at(row) == slot, "inconsistent tail layout across ranks");
+        if (t.local) ++windows.at(row);
+      }
+  }
+  int end = 0;
+  for (int n : lengths) {
+    end += n;
+    for (int r = end - n; r < end; ++r) {
+      require(streams[r] == 1, "missing or duplicate residual row");
+      require(windows[r] == (r >= end - window), "missing, duplicate or extra window row");
+    }
+  }
+}
+
+DGPP_TEST(dsv41_layer_scratch_shares_only_transient_projections) {
+  const auto cfg = dsv41fx::tiny_config();
+  constexpr int decode = 64;
+  const auto attention = dgpp::Dsv41Model::csa2_config(cfg, 1);
+  for (const int tokens : {131, 4096}) {
+    size_t projections = 0;
+    const size_t scratch = dgpp::Csa2Layer::scratch_bytes(attention, tokens, 8192, decode, 32,
+                                                         64ull << 20, &projections);
+    const size_t row_elems = static_cast<size_t>(tokens) * cfg.hidden_size;
+    const size_t kv = cfg.engram_layer_ids.empty() ? 0 : row_elems * (cfg.hc_mult + 1) * 2;
+    const size_t down = row_elems * (cfg.num_experts_per_tok + 1) * 4;
+    const auto plan = dgpp::Dsv41Model::plan_memory(cfg, tokens, 8192, 0, 1,
+                                                   dgpp::Dsv41Residency::Resident, 1, true, decode);
+    size_t shared = 0;
+    for (const auto& item : plan.items)
+      if (item.name.starts_with("csa2 scratch")) shared = item.device;
+    require(projections > 0 && projections < scratch, "incorrect attention projection bound");
+    require(shared >= scratch + kv, "Engram KV overlaps attention");
+    require(shared - scratch + projections >= down, "expert outputs overwrite retained attention state");
+    require(shared < scratch + kv + down, "independent buffers charged for nonoverlapping phases");
+    require((shared - scratch) % 256 == 0, "misaligned attention scratch");
+  }
+}
+
+DGPP_TEST(dsv41_dspark_moe_scratch_follows_the_decode_bound) {
+  const auto cfg = dsv41fx::tiny_config();
+  auto scratch = [&](int prompt, int decode) {
+    const auto plan = dgpp::Dsv41Model::plan_memory(cfg, prompt, 8192, 0, 1,
+                                                   dgpp::Dsv41Residency::Resident, 1, true, decode);
+    for (const auto& item : plan.items)
+      if (item.name.starts_with("dspark moe scratch")) return item.device + item.pinned;
+    throw std::runtime_error("draft scratch missing from memory plan");
+  };
+  const auto small = scratch(128, 8);
+  require(small > 0 && small == scratch(4096, 8), "draft scratch grew with prompt length");
+  require(small < scratch(4096, 16), "draft scratch did not cover additional decode rows");
 }
 
 // The DSpark draft through the eager session API (plan D8): after a

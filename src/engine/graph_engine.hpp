@@ -35,6 +35,7 @@
 #include "engine/mixed_prefill.hpp"
 #include "engine/nvme_tier.hpp"
 #include "engine/prefix_arena.hpp"
+#include "engine/prefill_cursor.hpp"
 #include "engine/prefill_task.hpp"
 #include "engine/speculative.hpp"
 #include "engine/step_timing.hpp"
@@ -532,6 +533,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
     hop_position_.assign(static_cast<size_t>(slots_), 0);
     hop_results_.resize(static_cast<size_t>(slots_));
     live_.assign(static_cast<size_t>(slots_), false);
+    prefill_only_.assign(static_cast<size_t>(slots_), false);
     reserved_.assign(static_cast<size_t>(slots_), false);
     scalar_execs_.assign(static_cast<size_t>(slots_), {{nullptr, nullptr}});
     scalar_parity_.assign(static_cast<size_t>(slots_), 0);
@@ -716,6 +718,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
     if (h_masks_) cudaFreeHost(h_masks_);
     if (d_verify_logits_) cudaFree(d_verify_logits_);
     if (h_conf_) cudaFreeHost(h_conf_);
+    if (h_margins_) cudaFreeHost(h_margins_);
     if (h_conf_seq_) cudaFreeHost(h_conf_seq_);
     if (d_conf_seq_) cudaFree(d_conf_seq_);
     if (d_draft_specs_) cudaFree(d_draft_specs_);
@@ -816,8 +819,8 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
   // match (match_len >= nstrong) is taken on its own; a weak one only
   // when its first `agree` tokens equal the device's own picks (see
   // maybe_fuse_lookup). Same verify rows — throughput only, never the
-  // output on greedy slots. Sampled slots retain their MTP proposals:
-  // choosing a lookup based on agreement changes the proposal distribution.
+  // output on greedy slots. Sampled lookup is model opt-in and uses
+  // complete strong matches chosen independently of the neural draws.
   // A firing step reseeds the
   // slot's persistent feed (stream-ordered, no drain); silent steps cost
   // one index lookup. May be set any time before serving (drains first).
@@ -958,14 +961,20 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
   // replay.
   // A scheduled step normally waits for the previous draft's confidence
   // near the end of its graph. Reuse one executable per shape when that
-  // overlap is worth less than the memory of a second copy. Scheduled steps
-  // exclude compact batches, whose maps depend on alternating copies.
-  void configure_schedule_per_request(bool on, bool reuse_graphs = false) {
+  // overlap is worth less than the memory of a second copy. A mapped
+  // replay reads its pinned map once at the start, before its verdict.
+  void configure_schedule_per_request(bool on, bool reuse_graphs = false, bool adapt_scalar = false) {
     drain();
     for (const std::array<cudaGraphExec_t, 2>& e : scalar_execs_)
       if (e[0] != nullptr)
         throw std::logic_error("graph engine: configure_schedule_per_request after a capture");
     sched_rows_ = false;
+    verify_progress_.clear();
+    verify_burst_ = {};
+    if (h_margins_) {
+      DGPP_CUDA_OK(cudaFreeHost(h_margins_));
+      h_margins_ = nullptr;
+    }
     graph_copies_ = 2;
     for (BatchFamily& f : families_) {
       f.rows_totals.clear();
@@ -973,8 +982,9 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
       f.rows_hist.clear();
     }
     if (!on) return;
-    if (!schedule_ || (!block_ && !Model::kVerifyConfidence) || sched_min_depth_ != 0 || sched_narrow_)
-      throw std::invalid_argument("engine.mtp_schedule_per_request needs engine.mtp_schedule with a block or DSpark drafter and "
+    if (!schedule_ || (!block_ && !Model::kVerifyConfidence && !ragged_chain()) ||
+        sched_min_depth_ != 0 || sched_narrow_)
+      throw std::invalid_argument("engine.mtp_schedule_per_request needs engine.mtp_schedule with a supported drafter and "
                                   "engine.mtp_schedule_min_depth 0");
     if (!ragged_verify())
       throw std::invalid_argument("engine.mtp_schedule_per_request: this family keeps equal rows a request in a pass");
@@ -1000,6 +1010,18 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
           variant, net::kBusMaxGraphVariants));
     sched_certain_.assign(static_cast<size_t>(std::max(1, depth_)), 30.0f);  // a logit of 30: survival 1
     sched_rows_ = true;
+    if constexpr (requires { Model::balance_verify(depth_); })
+      if (Model::balance_verify(depth_)) verify_progress_.resize(slots_);
+    // Keep margins separate so sampled requests, eager drafts and
+    // scheduling hooks still see the original confidence.
+    if (adapt_scalar && Model::kVerifyConfidence && !verify_progress_.empty() && conf_rows_ == depth_ && !block_ &&
+        sched_adapt_ && !proposal_drafts_enabled()) {
+      const size_t entries = static_cast<size_t>(slots_) * conf_rows_;
+      DGPP_CUDA_OK(cudaHostAlloc(reinterpret_cast<void**>(&h_margins_), sizeof(float) * entries,
+                                 cudaHostAllocMapped));
+      std::fill_n(h_margins_, entries, -1.f);
+      DGPP_LOG_INFO("rank {}: adaptive DSpark verification with draft margins", rank_);
+    }
     graph_copies_ = copies;
     DGPP_LOG_INFO("rank {}: scheduled verify depth by request in a batch ({}; {} bus IDs, {} graph copies per shape)",
                   rank_, shape, variant, graph_copies_);
@@ -1024,8 +1046,9 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
   // head scored the block's argmax, so the scale stands in for the draw's
   // own acceptance (Ergo's DSpark at a draft temperature of 0.5: 0.68 of
   // first draws accepted where the head says 0.70, 2026-12-09). The ratio
-  // test is per row like the P(draft) one, so the rows left unverified
-  // change the pace and never the distribution. Before the first capture.
+  // test needs the decision to be independent of the draw. A chain
+  // without a confidence head uses past acceptances instead of the
+  // current sample's probability. Configure before the first capture.
   void set_sampled_schedule_drawn(bool on) {
     drain();
     for (const std::array<cudaGraphExec_t, 2>& e : scalar_execs_)
@@ -1043,6 +1066,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
             "graph engine: configure_verify_schedule after a capture");
     sched_narrow_ = false;
     sched_refill_ = false;
+    draft_full_path_ = false;
     sched_max_live_ = 0;
     record_drafts_ = 0;
     if (!on) {
@@ -1068,7 +1092,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
         throw std::invalid_argument(
             "graph engine: the scheduled verify depth needs row_ms > 0 and "
             "lambda > 0");
-      const bool allow_zero = block_ || (ragged_verify() && Model::kVerifyConfidence && max_live == 0);
+      const bool allow_zero = block_ || (ragged_verify() && (Model::kVerifyConfidence || ragged_chain()) && max_live == 0);
       if (min_depth < (allow_zero ? 0 : 1) || min_depth > depth_)
         throw std::invalid_argument(
             allow_zero ? "graph engine: the scheduled verify depth's min_depth must be in [0, depth]"
@@ -1100,6 +1124,8 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
       // under-reads the third row there; the three-option set rounds a
       // policy depth of 2 up to 3).
       const int options = std::max(1, max_options > 0 ? std::min({span, fit, max_options}) : std::min(span, fit));
+      VerifyDepthOptions set = verify_depth_option_set(depth_, min_depth, options, max_live > 0);
+      sched_refill_ = set.refill();
       if (block_) {
         if constexpr (requires { model_->dflash2_confidence(); }) {
           if (model_->dflash2_confidence() == nullptr)
@@ -1109,10 +1135,12 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
         // confidence (the model's [slot][drafts] table, read by
         // record_confidence_publish); no draft-head path.
         conf_rows_ = depth_;
-        draft_full_path_ = false;
       } else if constexpr (Model::kVerifyConfidence) {
         conf_rows_ = model_->confidence_rows();
-        draft_full_path_ = false;
+      } else if (live_only_schedule()) {
+        // A single policy depth leaves only the live limit and the
+        // available drafts to decide. Keep the ordinary draft picker.
+        conf_rows_ = depth_;
       } else {
         // No confidence head: the draft head's own probability of its
         // pick, off the sampler's full path (needs the device sampler).
@@ -1151,9 +1179,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
       // stands only beside that single option, so the set stays within the
       // two options and the narrow one that `fit` was checked to hold
       // (verify_schedule.hpp).
-      VerifyDepthOptions set = verify_depth_option_set(depth_, min_depth, options, max_live > 0);
       depth_options_ = std::move(set.depths);
-      sched_refill_ = set.refill();
       if (max_live > 0) {
         sched_narrow_ = true;
         sched_max_live_ = max_live;
@@ -1168,10 +1194,11 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
       sched_lambda_ = lambda_tok_per_ms;
       sched_min_depth_ = min_depth;
       sched_base_ms_ = base_ms;
-      sched_adapt_ = adapt;
+      sched_adapt_ = adapt && !live_only_schedule();
       sched_lambda_live_ = lambda_tok_per_ms;
+      verify_burst_ = {};
       sched_lambda_steps_ = 0;
-      if (h_conf_ == nullptr) {
+      if (!live_only_schedule() && h_conf_ == nullptr) {
         DGPP_CUDA_OK(cudaHostAlloc(reinterpret_cast<void**>(&h_conf_),
                                    sizeof(float) * static_cast<size_t>(slots_) * conf_rows_,
                                    cudaHostAllocMapped));
@@ -1195,6 +1222,11 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
         f.sched_hist.assign(depth_options_.size(), 0);
       }
       sched_full_forced_ = 0;
+      if (live_only_schedule()) {
+        DGPP_LOG_INFO("rank {}: verify and draft {} above {} live requests, otherwise refill and resume depth {}",
+                      rank_, sched_min_depth_, sched_max_live_, depth_);
+        return;
+      }
       std::string opts;
       for (size_t i = static_cast<size_t>(first_policy_option()); i < depth_options_.size(); ++i)
         opts += (opts.empty() ? "" : ",") + std::to_string(depth_options_[i]);
@@ -1216,8 +1248,9 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
                                      sched_base_ms_)
                        : std::string(),
           sampled_slots_scheduled()
-              ? std::format("greedy slots, and sampled slots at {:.2f} of the head's acceptance{}", sched_sampled_scale_,
-                            proposal_drafts_enabled() ? ", their drafts drawn" : "")
+              ? std::format("greedy slots, and sampled slots at {:.2f} of {}", sched_sampled_scale_,
+                            draft_full_path_ && proposal_drafts_enabled() ? "prior prefix acceptance"
+                                                                          : "the head's acceptance")
               : std::string("greedy slots only"),
           draft_full_path_ ? "the draft head's own probabilities"
                            : "the model's confidence head");
@@ -1241,6 +1274,11 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
   }
 
   bool supports_sampling() const override { return sampling_; }
+  void configure_output_budget(int req, int tokens) override {
+    check_req(req);
+    prefill_only_[req] = tokens == 1;
+    if (!verify_progress_.empty()) verify_progress_[req] = {tokens > 0 ? tokens - 1 : 0};
+  }
   bool supports_logprobs() const override { return sampling_; }
   bool supports_loop_guidance() const override {
     if constexpr (requires { model_->loop_guidance(); }) return model_->loop_guidance();
@@ -1399,6 +1437,10 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
             ensure_sched_graph(req, static_cast<int>(di));
         if (req == 0)
           for (size_t f = 0; f < families_.size(); ++f) {
+            // The singleton is added before the schedule is configured.
+            // family_for() cannot select it once the schedule disables
+            // compact mappings. Skip its fixed, ragged and mixed graphs.
+            if (families_[f].requests == 1 && !compact_batches()) continue;
             const int cap = families_[f].max_rows;  // > 0: no full-block variant, the options that fit
             if (cap > 0 && !family_usable(f)) continue;
             if (cap == 0) ensure_batch_graph(static_cast<int>(f));
@@ -1438,9 +1480,11 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
       close(req);
     }
     std::string batches;
-    for (const BatchFamily& f : families_)
+    for (const BatchFamily& f : families_) {
+      if (f.requests == 1 && !compact_batches()) continue;
       batches += (batches.empty() ? " and the row batches for " : ", ") +
                  std::to_string(f.requests) + " slots";
+    }
     if (schedule_)
       batches += std::format(" and {} reduced-depth variant{} per slot",
                              depth_options_.size() - 1,
@@ -1748,7 +1792,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
     info.step_tokens_max = rows_per_request_;
     info.align = model_->session_snapshot_align();
     info.block_tokens = model_->kv_block_tokens();
-    info.chunk_tokens = Model::prefill_chunk_tokens();
+    info.chunk_tokens = prefill_chunk_for(*model_);
     info.prefill_lookahead = spec_enabled();
     if constexpr (requires { model_->prefill_bounded(); })
       info.body_snapshots = !model_->prefill_bounded();
@@ -1964,98 +2008,92 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
     if (!lookup_hist_.empty()) lookup_hist_[static_cast<size_t>(req)].clear();
     if (!fed_frozen_.empty()) fed_frozen_[static_cast<size_t>(req)] = 0;
     live_[static_cast<size_t>(req)] = false;
+    prefill_only_[req] = false;
     reserved_[static_cast<size_t>(req)] = false;
   }
-  // The slot-side work after the model's prefill of `req` (its last-row
-  // outputs in `out`): the pick or the sampled draw, the sampled context
-  // and its device count table, the draft block's first proposal; the
-  // slot goes live. The caller reseeds the live feeds after.
+  // A one-token completion retires on its prefill pick. Keep the
+  // prompt available for a prefix snapshot, including its normal one-row
+  // draft lag. No replay will consume a proposal or a device count table.
   int32_t open_slot_finish(int req, const std::vector<int64_t>& prompt, const typename Model::Outputs& out) {
-    std::unique_ptr<text::GrammarState>& grammar = grammar_[static_cast<size_t>(req)];
+    auto& grammar = grammar_[req];
     const bool sampled = full_path_slot(req);
     int32_t first = -1;
-    {
-      {
-        if (sampled) {
-          std::vector<int32_t> context(prompt.begin(), prompt.end());
-          const text::TokenMask* mask = nullptr;
-          if (grammar && grammar->active()) {
-            text::TokenMask& m0 =
-                masks_[static_cast<size_t>(req) * rows_per_request_];
-            grammar->mask(&m0);
-            if (m0.constrained()) mask = &m0;
-          }
-          const sample::Result r =
-              prefill_sample_(out, params_[static_cast<size_t>(req)],
-                              rng_[static_cast<size_t>(req)], context, mask,
-                              bias_row(req));
-          first = r.token;
-          if (report_[static_cast<size_t>(req)])
-            pending_logprobs_[static_cast<size_t>(req)].push_back(r);
-        } else {
-          first = prefill_pick_(out);
+    if (sampled) {
+      auto& context = context_[req];
+      context.assign(prompt.begin(), prompt.end());
+      const text::TokenMask* mask = nullptr;
+      if (grammar && grammar->active()) {
+        auto& m0 = masks_[static_cast<size_t>(req) * rows_per_request_];
+        grammar->mask(&m0);
+        if (m0.constrained()) mask = &m0;
+      }
+      const auto r = prefill_sample_(out, params_[req], rng_[req], context, mask, bias_row(req));
+      first = r.token;
+      if (report_[req]) pending_logprobs_[req].push_back(r);
+    } else {
+      first = prefill_pick_(out);
+    }
+    if (grammar) grammar->advance(first);
+    pending_[req] = first;
+    if (!prefill_only_[req]) prepare_decode(req, prompt, first, sampled);
+    reserved_[req] = false;
+    live_[req] = true;
+    return first;
+  }
+
+  void prepare_decode(int req, const std::vector<int64_t>& prompt, int32_t first, bool sampled) {
+    if (sampled) {
+      // The host fallback sees the first token now. The device counts
+      // it when the first replay consumes it, after the prompt.
+      context_[req].push_back(first);
+      const int n = static_cast<int>(prompt.size());
+      if (n > model_->max_context())
+        throw std::invalid_argument("graph engine: prompt exceeds the context bound");
+      std::copy(prompt.begin(), prompt.end(), h_prompt_ids_);
+      DGPP_CUDA_OK(cudaMemcpyAsync(d_prompt_ids_, h_prompt_ids_, sizeof(int64_t) * n,
+                                   cudaMemcpyHostToDevice, model_->stream()));
+      device_sample_count_tokens(d_counts_ + static_cast<size_t>(req) * vocab_,
+                                 d_prompt_ids_, n, static_cast<int>(vocab_), model_->stream());
+      DGPP_CUDA_OK(cudaStreamSynchronize(model_->stream()));
+      push_counter(req);
+    }
+    // Prefix hits supply the whole prompt. Keep its first generated
+    // token too, so that the next verdict extends a contiguous history.
+    if (lookup_on_) lookup_hist_[static_cast<size_t>(req)].reset(prompt, first);
+    if (block_) {
+      // The first block off the prefill's pick, eagerly (the drafter's
+      // planes hold the prompt's features); argmax drafts, so the slot's
+      // proposals (a previous occupant's) say "none".
+      block_draft_eagerly(req, first);
+      invalidate_proposal(req);
+      refresh_confidence_eagerly(req);
+    } else if (spec_enabled()) {
+      // session_prefill filled the draft cache through the prompt. Advance
+      // its one-row lag over the first generated token and pick the initial
+      // proposal directly from device logits (decode mirrors may already be
+      // disabled after this graph's first capture).
+      (void)model_->session_draft(req, {first});
+      auto& drafts = drafts_[static_cast<size_t>(req)];
+      const auto lu = mtp_lookup(req);
+      // A complete strong match needs no tentative MTP chain. The
+      // committed draft state above still advances. A scheduled pass
+      // needs the neural confidence, so keep its ordinary draft.
+      if (!schedule_ && lu.covers(depth_)) {
+        drafts = lu.drafts;
+        if (sampled_slot(req)) {
+          invalidate_proposal(req);
+          ++lookup_sampled_fused_steps_;
         }
-        if (grammar) grammar->advance(first);
-      }
-      if (sampled) {
-        // The prompt is the request's context on the device (the first
-        // token is the next step's fed token and counts itself there), and
-        // the prefill's draw moved the counter. The host mirror of the
-        // context serves the MTP fallbacks' penalties.
-        std::vector<int32_t>& context = context_[static_cast<size_t>(req)];
-        context.assign(prompt.begin(), prompt.end());
-        context.push_back(first);
-        const int n = static_cast<int>(prompt.size());
-        if (n > model_->max_context())
-          throw std::invalid_argument("graph engine: prompt exceeds the context bound");
-        std::copy(prompt.begin(), prompt.end(), h_prompt_ids_);
-        DGPP_CUDA_OK(cudaMemcpyAsync(d_prompt_ids_, h_prompt_ids_,
-                                     sizeof(int64_t) * n,
-                                     cudaMemcpyHostToDevice, model_->stream()));
-        device_sample_count_tokens(d_counts_ + static_cast<size_t>(req) * vocab_,
-                                d_prompt_ids_, n, static_cast<int>(vocab_),
-                                model_->stream());
-        DGPP_CUDA_OK(cudaStreamSynchronize(model_->stream()));
-        push_counter(req);
-      }
-      pending_[static_cast<size_t>(req)] = first;
-      // Prefix hits supply the whole prompt. Keep its first generated
-      // token too, so that the next verdict extends a contiguous history.
-      if (lookup_on_) lookup_hist_[static_cast<size_t>(req)].reset(prompt, first);
-      if (block_) {
-        // The first block off the prefill's pick, eagerly (the drafter's
-        // planes hold the prompt's features); argmax drafts, so the slot's
-        // proposals (a previous occupant's) say "none".
-        block_draft_eagerly(req, first);
-        invalidate_proposal(req);
+        ++lookup_fused_steps_;
+      } else {
+        drafts.assign(static_cast<size_t>(depth_), -1);
+        DevicePicker::Inputs first_draft = scalar_pick_inputs(1);
+        arm_draft_sampling(first_draft, req, /*draft_index=*/0);
+        drafts[0] = picker_->run(model_->stream(), first_draft).next;
+        chain_drafts_eagerly(req);
         refresh_confidence_eagerly(req);
-      } else if (spec_enabled()) {
-        // session_prefill filled the draft cache through the prompt. Advance
-        // its one-row lag over the first generated token and pick the initial
-        // proposal directly from device logits (decode mirrors may already be
-        // disabled after this graph's first capture).
-        (void)model_->session_draft(req, {first});
-        auto& drafts = drafts_[static_cast<size_t>(req)];
-        const auto lu = mtp_lookup(req);
-        // A complete strong match needs no tentative MTP chain. The
-        // committed draft state above still advances. A scheduled pass
-        // needs the neural confidence, so keep its ordinary draft.
-        if (!schedule_ && lu.covers(depth_)) {
-          drafts = lu.drafts;
-          ++lookup_fused_steps_;
-        } else {
-          drafts.assign(static_cast<size_t>(depth_), -1);
-          DevicePicker::Inputs first_draft = scalar_pick_inputs(1);
-          arm_draft_sampling(first_draft, req, /*draft_index=*/0);
-          drafts[0] = picker_->run(model_->stream(), first_draft).next;
-          chain_drafts_eagerly(req);
-          refresh_confidence_eagerly(req);
-          maybe_fuse_lookup(req, lu);
-        }
+        maybe_fuse_lookup(req, lu);
       }
-      reserved_[static_cast<size_t>(req)] = false;
-      live_[static_cast<size_t>(req)] = true;
-      return first;
     }
   }
 
@@ -2137,6 +2175,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
     const bool capped = fam.max_rows > 0;
     if (!capped) ensure_batch_graph(family);
     ++family_steps_[static_cast<size_t>(family)];
+    if (guard_verify_bursts()) verify_burst_.batch(sched_lambda_live_);
     // Each request's own depth, when the family and the step allow it.
     if (sched_rows_ && schedule_ && spec_enabled() && !capped && prefill_reqs.empty() && !fam.rows_totals.empty()) {
       std::vector<int> depths;
@@ -2159,7 +2198,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
       // request it is the only one-depth step an uncapped family takes.
       if (di < full_depth_option() && !(sched_rows_ && !prefill_reqs.empty())) ensure_sched_batch_graph(family, di);
       ++fam.sched_hist[static_cast<size_t>(di)];
-      if (sched_narrow_)
+      if (sched_narrow_ || h_margins_ || adapt_chain())
         for (const int req : reqs) drafts_avail_[static_cast<size_t>(req)] = draft_width(di);
       publish_draft_floor(reqs.data(), static_cast<int>(reqs.size()));
     }
@@ -2174,11 +2213,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
       throw std::logic_error("graph engine: a depth-capped batch family selected past its rows");
     // The warm-up recorded this graph. A depth it did not foresee is recorded here.
     if (!prefill_reqs.empty()) ensure_mixed_batch_graph(family, di, rows);
-    if (compact_batches()) {
-      auto* map = fam.request_maps[static_cast<size_t>(fam.parity)];
-      for (int q = 0; q < fam.requests; ++q)
-        map[q] = q < static_cast<int>(reqs.size()) ? reqs[static_cast<size_t>(q)] : -1;
-    }
+    stage_batch_map(family, reqs);
     model_->session_graph_use_batch_contract(rows, fam.requests);
     model_->session_graph_stage_batch();
     if (!prefill_reqs.empty()) {
@@ -2192,7 +2227,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
           feeds.push_back(std::find(reqs.begin(), reqs.end(), req) != reqs.end() ? feed_of(req) : std::vector<int64_t>{});
           if (!feeds.back().empty()) feeds.back().resize(static_cast<size_t>(rows));
         }
-        set_batch_map_source(compact_batches() ? fam.request_maps[fam.parity] : nullptr);
+        set_batch_map_source(compact_batches() ? fam.request_maps[graph_copies_ == 1 ? 0 : fam.parity] : nullptr);
         // The eager head may inspect the compact request map (the packed
         // argmax head). Publish it before the shared walk, too.
         model_->session_graph_capture_batch_inputs(rows, fam.requests, rows != rows_per_request_ ? rows_per_request_ : 0);
@@ -2258,14 +2293,49 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
   // the pass is the family's graph for that total. The host stages the rows'
   // request table before the launch.
   std::vector<std::vector<int32_t>> step_family_rows(const std::vector<int>& reqs, int family, int ti,
-                                                    const std::vector<int>& depths) {
+                                                     const std::vector<int>& depths) {
+    const auto& fam = families_[family];
+    const int k = fam.requests;
+    const int total = k + fam.rows_totals[ti];
+    const int tail = last_chain_requests(k, total);
+    if (tail >= static_cast<int>(reqs.size()))
+      return replay_family_rows(reqs, family, ti, depths);
+
+    // Place the strongest prefixes first. Prioritize a slot that was
+    // limited by the preceding graph on ties so it can regain full depth.
+    std::vector<int> order(reqs.size());
+    for (int i = 0; i < static_cast<int>(reqs.size()); ++i) order[i] = i;
+    std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
+      if (depths[a] != depths[b]) return depths[a] > depths[b];
+      return drafts_available(reqs[a]) < drafts_available(reqs[b]);
+    });
+    std::vector<int> packed, widths;
+    for (int i : order) {
+      packed.push_back(reqs[i]);
+      widths.push_back(depths[i]);
+    }
+    auto result = replay_family_rows(packed, family, ti, widths);
+    std::vector<std::vector<int32_t>> batches(reqs.size());
+    for (size_t q = 0; q < order.size(); ++q) batches[order[q]] = std::move(result[q]);
+    return batches;
+  }
+
+  std::vector<std::vector<int32_t>> replay_family_rows(const std::vector<int>& reqs, int family, int ti,
+                                                       const std::vector<int>& depths) {
     BatchFamily& fam = families_[static_cast<size_t>(family)];
     const int k = fam.requests;
     const int total = k + fam.rows_totals[static_cast<size_t>(ti)];
     ensure_rows_batch_graph(family, ti);
     ++fam.rows_hist[static_cast<size_t>(ti)];
+    // The input depths already account for the proposals left by the
+    // previous graph. Publish the next limit by physical slot.
+    if (h_margins_ || adapt_chain())
+      for (int q = 0; q < static_cast<int>(reqs.size()); ++q)
+        drafts_avail_[reqs[q]] = packed_draft_width(k, total, q);
     std::vector<int> rows_of(static_cast<size_t>(k), 1), row0_of(static_cast<size_t>(k), 0);
-    for (size_t i = 0; i < reqs.size(); ++i) rows_of[static_cast<size_t>(reqs[i])] = 1 + depths[i];
+    stage_batch_map(family, reqs);
+    for (size_t i = 0; i < reqs.size(); ++i)
+      rows_of[compact_batches() ? i : static_cast<size_t>(reqs[i])] = 1 + depths[i];
     for (int q = 1; q < k; ++q)
       row0_of[static_cast<size_t>(q)] = row0_of[static_cast<size_t>(q) - 1] + rows_of[static_cast<size_t>(q) - 1];
     publish_draft_floor(reqs.data(), static_cast<int>(reqs.size()));
@@ -2299,9 +2369,10 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
     if (sampling_)
       for (int q = 0; q < k; ++q) {
         uint32_t* h = h_masks_ + static_cast<size_t>(row0_of[static_cast<size_t>(q)]) * mask_stride_;
-        const bool live = std::find(reqs.begin(), reqs.end(), q) != reqs.end();
-        if (live && grammar_[static_cast<size_t>(q)])
-          stage_mask_rows(q, rows_of[static_cast<size_t>(q)], h);
+        const int req = compact_batches() ? (q < static_cast<int>(reqs.size()) ? reqs[q] : -1) : q;
+        const bool live = compact_batches() ? req >= 0 : std::find(reqs.begin(), reqs.end(), q) != reqs.end();
+        if (live && grammar_[static_cast<size_t>(req)])
+          stage_mask_rows(req, rows_of[static_cast<size_t>(q)], h);
         else
           for (int t = 0; t < rows_of[static_cast<size_t>(q)]; ++t) h[static_cast<size_t>(t) * mask_stride_] = 0u;
       }
@@ -2312,9 +2383,9 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
     std::vector<std::vector<int32_t>> batches;
     batches.reserve(reqs.size());
     int committed = 0;
-    for (const int req : reqs) {
-      batches.push_back(collect_verdict(req, req, /*batched=*/true, rows_of[static_cast<size_t>(req)],
-                                        row0_of[static_cast<size_t>(req)]));
+    for (size_t i = 0; i < reqs.size(); ++i) {
+      const int req = reqs[i], q = compact_batches() ? static_cast<int>(i) : req;
+      batches.push_back(collect_verdict(req, q, /*batched=*/true, rows_of[q], row0_of[q]));
       committed += static_cast<int>(batches.back().size());
     }
     note_step_for_lambda(committed, total);
@@ -2329,6 +2400,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
   int choose_batch_rows(const std::vector<int>& reqs, int family, std::vector<int>* depths) {
     const auto& fam = families_[static_cast<size_t>(family)];
     std::vector<const float*> confs;
+    std::array<const float*, kPickMaxRequests> margins{};
     std::vector<int> avail;
     std::vector<double> scales;
     confs.reserve(reqs.size());
@@ -2348,16 +2420,26 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
         whole[i] = 1;
         any_whole = true;
       }
+      if (h_margins_ && !whole[i] && !sampled_slot(req) && !depth_hook_) {
+        const float* gaps = h_margins_ + static_cast<size_t>(req) * conf_rows_;
+        if (gaps[0] >= 0.f) margins[i] = gaps;
+      }
       confs.push_back(conf);
       avail.push_back(drafts_available(req));
       scales.push_back(!whole[i] && sampled_slot(req) ? static_cast<double>(sched_sampled_scale_) : 1.0);
     }
     if (any_whole) ++sched_full_forced_;
     const int n = static_cast<int>(reqs.size());
+    std::vector<double> priority;
+    if (!verify_progress_.empty() && !any_whole)
+      priority = verify_row_priorities(verify_progress_, reqs, avail, guard_verify_bursts() ? depth_ : 0,
+                                       static_cast<double>(lambda_now()) * sched_row_ms_);
     depths->assign(reqs.size(), 0);
     int total = scheduled_verify_rows_batch(confs.data(), n, depth_, avail.data(), sched_row_ms_, lambda_now(),
                                             scales.data(), fam.rows_totals.data(),
-                                            static_cast<int>(fam.rows_totals.size()), depths->data());
+                                            static_cast<int>(fam.rows_totals.size()), depths->data(),
+                                            priority.empty() ? nullptr : priority.data(),
+                                            h_margins_ ? margins.data() : nullptr);
     if (depth_hook_) {
       total = 0;
       for (int i = 0; i < n; ++i) {
@@ -2405,6 +2487,13 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
     else return false;
   }
 
+  // This chain uses the sampler's per-position probabilities. A packed
+  // verify commits the state at each span's accepted row and then stages
+  // the draft cache update at the persistent feed stride.
+  static constexpr bool ragged_chain() {
+    return ragged_verify() && Model::kBatchedDraftChain && requires { Model::next_chain_depth(1, 1); };
+  }
+
   int rows_variant(int family, int ti, int parity) const {
     return families_[static_cast<size_t>(family)].rows_variant0 + graph_copies_ * ti + parity;
   }
@@ -2419,6 +2508,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
     in.fed = model_->device_tokens();
     in.positions = model_->device_positions();
     if constexpr (requires { model_->device_request_spans(); }) in.spans = model_->device_request_spans();
+    if (compact_batches()) in.request_map = batch_request_map();
     if (sampling_) {
       // The sampling verdict, as verify_pick_inputs: the request tables are
       // by request, the masks by pass row.
@@ -2442,16 +2532,19 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
       const int k = fam.requests;
       const int total = k + fam.rows_totals[static_cast<size_t>(ti)];
       const int index = batch_index(family);
+      record_drafts_ = packed_draft_width(k, total);
       for (int parity = 0; parity < graph_copies_; ++parity)
         execs[static_cast<size_t>(parity)] = capture_variant(rows_variant(family, ti, parity), [&] {
+          set_batch_map_source(compact_batches() ? fam.request_maps[parity] : nullptr);
           model_->session_graph_capture_batch_rows(total, k, rows_per_request_);
           record_stage_gate(index, 0, total);
           picker_->record(model_->stream(), rows_pick_inputs(k, total));
           spec_publish_seq(d_verdict_seq_ + index, h_verdict_seq_ + index, model_->stream());
           snapshot_verify_rows(/*req=*/0, total, /*first_row=*/0);
           model_->session_graph_capture_commit_batch_rows(picker_->device_verdict(0));
-          record_batch_drafts(k, rows_per_request_);
+          record_batch_drafts(k, rows_per_request_, last_chain_requests(k, total));
         });
+      record_drafts_ = 0;
       DGPP_LOG_INFO("rank {}: serving row-batched graph IDs {} captured for {} slots and {} verify rows "
                     "shared by request",
                     rank_, graph_ids(rows_variant(family, ti, 0)), k, total - k);
@@ -2476,6 +2569,8 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
     slot_fallbacks_[static_cast<size_t>(req)] = 0;
     slot_mtp_attempts_[static_cast<size_t>(req)] = {};
     slot_mtp_accepts_[static_cast<size_t>(req)] = {};
+    prefill_only_[req] = false;
+    if (!verify_progress_.empty()) verify_progress_[req] = {};
     // The model reports its own slot diagnostics on close (GLM: the listed
     // attention's guarded gather and the select's short fills).
     model_->session_close(req);
@@ -2643,7 +2738,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
   }
   void arm_draft_sampling(DevicePicker::Inputs& in, int req,
                           int draft_index) const {
-    if (!sampling_ || d_proposals_ == nullptr || !proposal_drafts_enabled())
+    if (!sampling_ || d_proposals_ == nullptr || (!proposal_drafts_enabled() && !draft_full_path_))
       return;
     in.specs = (draft_full_path_ ? d_draft_specs_ : d_specs_) + req;
     in.counts = nullptr;
@@ -2656,7 +2751,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
   }
   void arm_draft_sampling_batch(DevicePicker::Inputs& in, int draft_index) const {
     if (compact_batches()) in.request_map = batch_request_map();
-    if (!sampling_ || d_proposals_ == nullptr || !proposal_drafts_enabled())
+    if (!sampling_ || d_proposals_ == nullptr || (!proposal_drafts_enabled() && !draft_full_path_))
       return;
     in.specs = draft_full_path_ ? d_draft_specs_ : d_specs_;
     in.counts = nullptr;
@@ -2700,6 +2795,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
     std::vector<bool> seen(static_cast<size_t>(slots_), false);
     for (const int req : reqs) {
       check_live(req, "step");
+      if (prefill_only_[req]) throw std::logic_error("graph engine: step after the final prefill pick");
       if (!reserved_[static_cast<size_t>(req)])
         throw std::logic_error(
             "graph engine: step before lifetime reservation on slot " +
@@ -2720,7 +2816,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
   // and drafts (after eager work wrote over the device token rows).
   void reseed_live_feeds() {
     for (int req = 0; req < slots_; ++req) {
-      if (!live_[static_cast<size_t>(req)]) continue;
+      if (!live_[static_cast<size_t>(req)] || prefill_only_[req]) continue;
       model_->session_graph_seed_feed(req, feed_of(req));
     }
   }
@@ -2848,9 +2944,17 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
     if constexpr (requires { model_->session_graph_batch_map_source(map); })
       model_->session_graph_batch_map_source(map);
   }
+  void stage_batch_map(int family, const std::vector<int>& reqs) {
+    if (!compact_batches()) return;
+    auto& fam = families_[family];
+    auto* map = fam.request_maps[graph_copies_ == 1 ? 0 : fam.parity];
+    for (int q = 0; q < fam.requests; ++q)
+      map[q] = q < static_cast<int>(reqs.size()) ? reqs[q] : -1;
+  }
   bool compact_batches() const {
     if constexpr (requires { Model::kCompactBatches; }) {
-      return Model::kCompactBatches && compact_batches_ && slots_ > 1 && !schedule_ && !block_;
+      return Model::kCompactBatches && compact_batches_ && slots_ > 1 && !block_ &&
+             (!schedule_ || (sched_rows_ && ragged_chain()));
     }
     return false;
   }
@@ -2980,25 +3084,29 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
       record_confidence_publish(req, /*request=*/0);  // the walk's confidence for the next step's depth
       return;
     }
+    const int width = record_drafts_ > 0 ? record_drafts_ : depth_;
+    if constexpr (requires { model_->set_next_draft_width(width); })
+      if (h_margins_) model_->set_next_draft_width(width);
     model_->session_graph_capture_draft(req, picker_->device_verdict(0));
     DevicePicker::Inputs draft = scalar_pick_inputs(/*slot=*/1);
+    draft.report_margin = h_margins_ && !proposal_drafts_enabled();
     draft.row_select = picker_->device_verdict(0);
     draft.source_row_stride = rows;
     arm_draft_sampling(draft, req, /*draft_index=*/0);
     picker_->record(model_->stream(), draft);
     std::vector<const PickVerdict*> drafts{picker_->device_verdict(1)};
-    const int width = record_drafts_ > 0 ? record_drafts_ : depth_;  // the narrow variant drafts what it verifies
     for (int c = 1; c < width; ++c) {
       model_->session_graph_capture_draft_chain(
           req, picker_->device_verdict(0), picker_->device_verdict(c),
           /*index=*/c - 1, /*first=*/c == 1, /*last=*/c == width - 1);
       DevicePicker::Inputs chain = scalar_pick_inputs(1 + c);
+      chain.report_margin = draft.report_margin;
       arm_draft_sampling(chain, req, /*draft_index=*/c);
       picker_->record(model_->stream(), chain);
       drafts.push_back(picker_->device_verdict(1 + c));
     }
     model_->session_graph_capture_next_tokens(req, drafts);
-    record_confidence_publish(req, /*request=*/0);
+    record_confidence_publish(req, /*request=*/0, draft.report_margin ? width : 0);
   }
 
   // The reduced-depth scalar variant `di` of slot `req` (the scheduled
@@ -3009,7 +3117,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
         sched_execs_.at(static_cast<size_t>(req)).at(static_cast<size_t>(di));
     if (execs[0] != nullptr) return;
     const int rows = 1 + depth_options_.at(static_cast<size_t>(di));
-    record_drafts_ = draft_width(di);
+    record_drafts_ = scalar_draft_width(di);
     for (int parity = 0; parity < graph_copies_; ++parity)
       execs[static_cast<size_t>(parity)] = capture_variant(
           sched_variant(req, di, parity), [&] { record_scalar_mtp(req, rows); });
@@ -3028,9 +3136,11 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
   // replay's tail (a kernel node; the decode graph is kernels-only).
   // `request`: the picker request index the replay decided slot `req` at
   // (0 for a scalar replay, the slot for a batch).
-  void record_confidence_publish(int req, int request) {
-    if (!schedule_) return;
+  void record_confidence_publish(int req, int request, int margin_rows = 0,
+                                 const int32_t* mapped_slot = nullptr, int draft_count = 0) {
+    if (!schedule_ || live_only_schedule()) return;
     const float* src = nullptr;
+    int count = margin_rows ? margin_rows : conf_rows_;
     if (block_) {
       // The block drafter: the selector's confidence the walk wrote at the
       // slot's row (the batched walk writes slot q's at request q).
@@ -3042,19 +3152,27 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
     } else {
       // The draft picks' outcomes (slots 1 .. depth) -> the logits.
       float* dst = d_draft_conf_ + static_cast<size_t>(req) * conf_rows_;
+      if (draft_count > 0) count = draft_count;
+      else if (record_drafts_ > 0) count = record_drafts_;
       device_sample_draft_confidence(picker_->outcomes_table(),
                                      DevicePicker::outcomes_slot_stride(),
-                                     request, depth_, dst, model_->stream());
+                                     request, count, dst, model_->stream());
       src = dst;
     }
-    spec_publish_f32(src, h_conf_ + static_cast<size_t>(req) * conf_rows_, conf_rows_,
-                    d_conf_seq_ + req, h_conf_seq_ + req, model_->stream());
+    // The picker produces rows in graph order. Publish to the physical
+    // slot so the next graph can change both order and batch size.
+    const int dst = mapped_slot ? 0 : req;
+    const size_t offset = static_cast<size_t>(dst) * conf_rows_;
+    spec_publish_f32(src, h_conf_ + offset, count, d_conf_seq_ + dst, h_conf_seq_ + dst, model_->stream(),
+                     h_margins_ ? h_margins_ + offset : nullptr,
+                     margin_rows ? picker_->device_verdict(1) + request : nullptr, mapped_slot, conf_rows_);
   }
   // The eager draft's confidence (a slot's open, or a host re-draft): no
   // replay of the slot is in flight, so the mirror is simply copied.
   void refresh_confidence_eagerly(int req) {
     if (!schedule_) return;
-    if (sched_narrow_) drafts_avail_[static_cast<size_t>(req)] = depth_;  // an eager re-draft writes the block
+    if (h_margins_) std::fill_n(h_margins_ + static_cast<size_t>(req) * conf_rows_, conf_rows_, -1.f);
+    drafts_avail_[static_cast<size_t>(req)] = depth_;  // an eager re-draft writes the block
     if (block_) {
       // The eager block draft wrote the slot's confidence: copy it.
       if constexpr (requires { model_->dflash2_confidence(); }) {
@@ -3094,7 +3212,18 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
   // or sampled: no confidence stands for its drafts). Waits for the last
   // replay's publication (the pinned sequence).
   const float* wait_confidence(int req) {
-    if (conf_stale_[static_cast<size_t>(req)] || (sampled_slot(req) && !sampled_slots_scheduled())) return nullptr;
+    if (conf_stale_[static_cast<size_t>(req)]) return nullptr;
+    if (sampled_slot(req)) {
+      if (!sampled_slots_scheduled()) return nullptr;
+      if (draft_full_path_ && proposal_drafts_enabled()) {
+        // The counters are updated after a verdict, before the next
+        // proposal is examined. Keep one buffer per physical slot so
+        // packed decisions can read them all without waiting on the GPU.
+        if (!slot_mtp_attempts_[req][0]) return nullptr;
+        sampled_history_[req] = sampled_history_logits(slot_mtp_attempts_[req], slot_mtp_accepts_[req]);
+        return sampled_history_[req].data();
+      }
+    }
     if (!cpu_wait::wait_until_at_least(h_conf_seq_ + req, conf_seq_[static_cast<size_t>(req)],
                                        std::chrono::milliseconds(pick_timeout_ms_)))
       throw std::runtime_error(
@@ -3134,12 +3263,43 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
   int draft_width(int di) const {
     return verify_depth_option_drafts(depth_options_, first_sched_option(), di, depth_);
   }
+  bool adapt_chain() const { return ragged_chain() && sched_rows_ && sched_adapt_; }
+  int last_chain_requests(int requests, int total) const {
+    if constexpr (requires { Model::last_chain_requests(depth_, requests, total); })
+      if (compact_batches() && adapt_chain()) return Model::last_chain_requests(depth_, requests, total);
+    return requests;
+  }
+  int packed_draft_width(int requests, int total, int q = 0) const {
+    if constexpr (ragged_chain())
+      if (adapt_chain())
+        return Model::next_chain_depth(depth_, (total - requests) / requests) -
+               (q >= last_chain_requests(requests, total));
+    return depth_;
+  }
+  int scalar_draft_width(int di) const {
+    if constexpr (ragged_chain())
+      if (adapt_chain()) return Model::next_chain_depth(depth_, depth_options_[static_cast<size_t>(di)]);
+    if constexpr (requires { model_->scalar_draft_width(1); })
+      if (h_margins_ && di < full_depth_option())
+        return model_->scalar_draft_width(1 + depth_options_[static_cast<size_t>(di)]);
+    return draft_width(di);
+  }
   bool live_gated() const { return sched_narrow_ && step_live_ > sched_max_live_; }
+  // Only the single-option chained schedule has a refill variant.
+  // It verifies the deepest available drafts at or below the limit.
+  bool live_only_schedule() const { return sched_refill_ && !Model::kVerifyConfidence; }
+  int live_depth_option(int available) {
+    if (live_gated()) {
+      ++sched_live_forced_;
+      return 0;
+    }
+    return depth_option_for(available, available);
+  }
   // The drafts the slot's last replay left for this step: the block, or
   // the narrow option's width (what lies past it in the feed and in the
   // published confidence is an older step's).
   int drafts_available(int req) const {
-    return sched_narrow_ ? drafts_avail_[static_cast<size_t>(req)] : depth_;
+    return drafts_avail_[static_cast<size_t>(req)];
   }
 
   // A block drafter that can stop drafting early (Inkling 2's recurrent
@@ -3161,6 +3321,12 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
     }
   }
 
+  bool guard_verify_bursts() const {
+    if constexpr (requires { Model::guard_verify_bursts(world_, depth_); })
+      return Model::guard_verify_bursts(world_, depth_) && sched_adapt_ && !verify_progress_.empty();
+    return false;
+  }
+
   // The lambda in force: the configured constant, or the adaptive EWMA
   // floored at it.
   float lambda_now() const {
@@ -3179,6 +3345,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
   }
 
   int choose_depth_option(int req) {
+    if (live_only_schedule()) return live_depth_option(drafts_available(req));
     const float* conf = wait_confidence(req);  // also orders the step after the slot's last replay
     if (live_gated()) {
       ++sched_live_forced_;
@@ -3188,6 +3355,10 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
     if (conf == nullptr) {
       ++sched_full_forced_;
       return depth_option_for(avail, avail);
+    }
+    if (h_margins_ && !sampled_slot(req) && !depth_hook_ && !sched_best_option_) {
+      const float* margins = h_margins_ + static_cast<size_t>(req) * conf_rows_;
+      if (margins[0] >= 0.f) return depth_option_for(dspark_greedy_depth(conf, margins, avail), avail);
     }
     const double scale = sampled_slot(req) ? static_cast<double>(sched_sampled_scale_) : 1.0;
     if (sched_best_option_ && !depth_hook_) {
@@ -3204,6 +3375,11 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
   // the live slots): the whole block when any slot must verify it; a test
   // hook forces per slot, the batch taking the deepest.
   int choose_batch_depth_option(const std::vector<int>& reqs) {
+    if (live_only_schedule()) {
+      int available = depth_;
+      for (const int req : reqs) available = std::min(available, drafts_available(req));
+      return live_depth_option(available);
+    }
     std::vector<const float*> confs;
     std::vector<double> scales;
     confs.reserve(reqs.size());
@@ -3265,7 +3441,8 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
     record_batch_drafts(k, rows);
   }
 
-  void record_batch_drafts(int k, int rows) {
+  void record_batch_drafts(int k, int rows, int tail = 0) {
+    if (!tail) tail = k;
     if (block_) {
       // The block proposal for every slot: one stacked block forward off
       // the verdicts writes the slots' feeds and mirrors.
@@ -3277,6 +3454,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
     model_->session_graph_capture_draft_batch(picker_->device_verdict(0));
     DevicePicker::Inputs draft_b =
         draft_pick_inputs(picker_->device_verdict(0), k, rows);
+    draft_b.report_margin = h_margins_ && !proposal_drafts_enabled();
     arm_draft_sampling_batch(draft_b, /*draft_index=*/0);
     picker_->record(model_->stream(), draft_b);
     if constexpr (Model::kBatchedDraftChain) {
@@ -3285,22 +3463,36 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
       std::vector<const PickVerdict*> drafts{picker_->device_verdict(1)};
       const int width = record_drafts_ > 0 ? record_drafts_ : depth_;  // the narrow variant drafts what it verifies
       for (int c = 1; c < width; ++c) {
-        model_->session_graph_capture_draft_chain_batch(
-            picker_->device_verdict(0), picker_->device_verdict(c),
-            /*index=*/c - 1, /*first=*/c == 1, /*last=*/c == width - 1);
-        DevicePicker::Inputs chain_b = chain_pick_inputs(k, 1 + c);
+        const bool last = c == width - 1;
+        const int active = last ? tail : k;
+        const auto* verify = picker_->device_verdict(0);
+        const auto* prev = picker_->device_verdict(c);
+        if constexpr (requires { Model::last_chain_requests(depth_, k, rows); })
+          model_->session_graph_capture_draft_chain_batch(verify, prev, c - 1, c == 1, last, active);
+        else
+          model_->session_graph_capture_draft_chain_batch(verify, prev, c - 1, c == 1, last);
+        DevicePicker::Inputs chain_b = chain_pick_inputs(active, 1 + c);
+        chain_b.report_margin = draft_b.report_margin;
         arm_draft_sampling_batch(chain_b, /*draft_index=*/c);
         picker_->record(model_->stream(), chain_b);
         drafts.push_back(picker_->device_verdict(1 + c));
       }
-      model_->session_graph_capture_next_tokens_batch(drafts);
+      if constexpr (requires { Model::last_chain_requests(depth_, k, rows); })
+        model_->session_graph_capture_next_tokens_batch(drafts, tail);
+      else
+        model_->session_graph_capture_next_tokens_batch(drafts);
     } else {
       model_->session_graph_capture_next_tokens_batch(
           picker_->device_verdict(1));
     }
     // Scheduling: every slot of the batch publishes its block confidence
     // (the next replay of any of them, scalar or batched, is scheduled).
-    for (int q = 0; q < k; ++q) record_confidence_publish(q, /*request=*/q);
+    const int margin_rows = draft_b.report_margin ? (record_drafts_ > 0 ? record_drafts_ : depth_) : 0;
+    for (int q = 0; q < k; ++q) {
+      const int width = record_drafts_ - (q >= tail);
+      record_confidence_publish(q, q, margin_rows ? margin_rows - (q >= tail) : 0,
+                                compact_batches() ? batch_request_map() + q : nullptr, width);
+    }
   }
 
   // The reduced-depth variant `di` of batch family `family`.
@@ -3359,12 +3551,14 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
     std::array<cudaGraphExec_t, 2>& execs = fam.sched_execs.at(static_cast<size_t>(di));
     if (execs[0] != nullptr) return;
     const int rows = 1 + depth_options_.at(static_cast<size_t>(di));
-    if (fam.max_rows > 0) set_batch_map_source(nullptr);  // no full-block capture ran before this one
     record_drafts_ = draft_width(di);
     for (int parity = 0; parity < graph_copies_; ++parity)
       execs[static_cast<size_t>(parity)] = capture_variant(
           sched_batch_variant(family, di, parity),
-          [&] { record_batch_mtp(family, rows); });
+          [&] {
+            set_batch_map_source(compact_batches() ? fam.request_maps[parity] : nullptr);
+            record_batch_mtp(family, rows);
+          });
     record_drafts_ = 0;
     model_->session_graph_use_batch_contract(fam.max_rows > 0 ? rows : rows_per_request_, fam.requests);
     DGPP_LOG_INFO(
@@ -3482,14 +3676,15 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
     if (!inflight_.empty() && inflight_.front().variant == r.variant) settle_front();
     r.verdict_seq = ++verdict_seq_[static_cast<size_t>(
         r.batched ? batch_index(r.family) : r.req)];
-    if (schedule_ && spec_enabled()) {
+    if (schedule_ && !live_only_schedule() && spec_enabled()) {
       // Every MTP replay publishes the block confidence of the slots it
       // drafts for; the next scalar step of such a slot waits for it.
       if (r.batched) {
-        const int k = families_[static_cast<size_t>(r.family)].requests;
+        const int k = compact_batches() ? static_cast<int>(r.reqs.size()) : families_[r.family].requests;
         for (int q = 0; q < k; ++q) {
-          ++conf_seq_[static_cast<size_t>(q)];
-          conf_stale_[static_cast<size_t>(q)] = false;
+          const int req = compact_batches() ? r.reqs[q] : q;
+          ++conf_seq_[req];
+          conf_stale_[req] = false;
         }
       } else {
         ++conf_seq_[static_cast<size_t>(r.req)];
@@ -3592,7 +3787,11 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
         // A narrow replay drafted its width: the mirror past it follows the
         // device feed (a batch zeroes those rows, a scalar replay leaves the
         // older step's), and the next step does not verify them.
-        const int width = schedule_ && r.depth_option >= 0 ? draft_width(r.depth_option) : depth_;
+        int width = depth_;
+        if (r.rows_option >= 0)
+          width = packed_draft_width(families_[r.family].requests, r.rows_total, static_cast<int>(q));
+        else if (schedule_ && r.depth_option >= 0)
+          width = r.batched ? draft_width(r.depth_option) : scalar_draft_width(r.depth_option);
         if (r.batched)
           for (int c = width; c < depth_; ++c) drafts[static_cast<size_t>(c)] = 0;
         for (int c = 0; c < width; ++c) {
@@ -3694,13 +3893,20 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
     DGPP_CUDA_OK(cudaStreamSynchronize(model_->stream()));
   }
 
-  // Only unconstrained greedy MTP may fuse on agreement. The history
-  // already ends at the pending token, both at open and after a verdict.
+  // The history ends at the pending token, both at open and after a
+  // verdict. A sampled proposal must be selected before looking at the
+  // draft draws. Only greedy MTP may use agreement or splice a suffix.
   LookupDraft mtp_lookup(int req) const {
-    if (!lookup_on_ || block_ || !model_->mtp_enabled() || sampled_slot(req)) return {};
+    if (!lookup_on_ || block_ || !model_->mtp_enabled()) return {};
     if (grammar_[static_cast<size_t>(req)] && grammar_[static_cast<size_t>(req)]->active()) return {};
     if (depth_ < 1 || pending_[static_cast<size_t>(req)] < 0) return {};
-    return lookup_hist_[static_cast<size_t>(req)].propose(depth_, lookup_nmin_, lookup_nstrong_);
+    const auto& history = lookup_hist_[static_cast<size_t>(req)];
+    if (sampled_slot(req)) {
+      if constexpr (requires { Model::kSampledLookup; })
+        if (Model::kSampledLookup) return history.sampled_block(depth_, lookup_nstrong_);
+      return {};
+    }
+    return history.propose(depth_, lookup_nmin_, lookup_nstrong_);
   }
 
   // The device-pick base is fresh here: settle_older runs before every
@@ -3715,15 +3921,25 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
   void maybe_fuse_lookup(int req, const LookupDraft& lu) {
     if (lu.drafts.empty()) return;
     std::vector<int32_t>& drafts = drafts_[static_cast<size_t>(req)];
-    const std::vector<int32_t> fused =
-        lookup_fuse(drafts, lu, lookup_nstrong_, lookup_agree_).drafts;
-    if (fused == drafts) return;  // declined: neither strong nor agreeing
+    const bool sampled = sampled_slot(req);
+    const auto fused = sampled ? lu.drafts : lookup_fuse(drafts, lu, lookup_nstrong_, lookup_agree_).drafts;
+    if (!sampled && fused == drafts) return;
     DGPP_LOG_DEBUG("rank {}: lookup slot {} fires (match {} at {}, {} drafts{})", rank_, req, lu.match_len,
                    lu.match_end, lu.drafts.size(), lu.strong ? "" : " on agree");
     drafts = fused;
     fed_drafts_[static_cast<size_t>(req)] = drafts;
     fed_frozen_[static_cast<size_t>(req)] = 1;
     model_->session_graph_seed_feed(req, feed_of(req));
+    // Discard the replay's picks even if a prefill drains the graph and
+    // reseeds this feed before verification.
+    if (!inflight_.empty()) inflight_.back().redrafted.push_back(req);
+    if (sampled) {
+      // Even an identical neural draw has a different proposal law.
+      // Clear both mirrors after the graph tail. The device verifier and
+      // its host fallback now see a point mass on every replacement row.
+      invalidate_proposal(req);
+      ++lookup_sampled_fused_steps_;
+    }
     ++lookup_fused_steps_;
     if (!lu.strong) ++lookup_agree_fused_steps_;
   }
@@ -3962,11 +4178,13 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
       }
     }
     pending_[static_cast<size_t>(req)] = next;
+    if (!verify_progress_.empty())
+      verify_progress_[req].record(static_cast<int>(decided.size()));
     if (lookup_on_) {
       // The mirror follows the decided transcript, whose last entry is the
       // new pending (verify.next reads the same row) — fused against it in
       // place, no extra append. Every slot's mirror stays complete so the
-      // gate cannot desync ranks; only greedy MTP slots fuse (see helper).
+      // gate cannot desynchronize ranks.
       // A block drafter's slot is fed at its next pass (maybe_feed_lookup_block).
       auto& lh = lookup_hist_[static_cast<size_t>(req)];
       for (int32_t t : decided) lh.append(t);
@@ -4207,6 +4425,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
 
   std::vector<int32_t> step_scalar(int req) {
     ensure_scalar_graph(req);
+    if (step_live_ == 1 && guard_verify_bursts()) verify_burst_.scalar(verify_progress_[req], sched_lambda_live_);
     // The scheduled verify depth: the option (and its rows) this replay
     // verifies at; the full block when scheduling is off.
     int di = -1;
@@ -4219,7 +4438,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
       rows = 1 + depth_options_[static_cast<size_t>(di)];
       if (di < full_depth_option()) ensure_sched_graph(req, di);
       ++sched_hist_[static_cast<size_t>(di)];
-      if (sched_narrow_) drafts_avail_[static_cast<size_t>(req)] = draft_width(di);
+      if (sched_narrow_ || h_margins_ || adapt_chain()) drafts_avail_[static_cast<size_t>(req)] = scalar_draft_width(di);
       publish_draft_floor(&req, 1);
     }
     // The pinned row metadata (the MTP feed itself is device-resident; a
@@ -4427,7 +4646,11 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
       // scheduled verify depth reads the draft head's probabilities (the
       // full path decides the same argmax under the raw normalizer).
       SampleSpec draft = spec;
-      if (draft_full_path_) draft.logprobs = std::max(0, spec.logprobs);
+      // An explicitly greedy drafter still needs a fresh logprob at
+      // every position. Its picks remain raw argmaxes even when the
+      // target request samples with temperature or penalties.
+      if (draft_full_path_ && !proposal_drafts_enabled()) draft = SampleSpec{};
+      if (draft_full_path_) draft.logprobs = std::max(0, draft.logprobs);
       DGPP_CUDA_OK(cudaMemcpyAsync(d_draft_specs_ + req, &draft,
                                    sizeof(SampleSpec), cudaMemcpyHostToDevice,
                                    model_->stream()));
@@ -4549,6 +4772,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
   // Per-position draft acceptance: engine-wide and per slot.
   std::array<uint64_t, 8> mtp_attempts_{}, mtp_accepts_{};
   std::vector<std::array<uint64_t, 8>> slot_mtp_attempts_, slot_mtp_accepts_;
+  std::array<std::array<float, 8>, kPickMaxRequests> sampled_history_{};
   // Context-lookup drafting (engine.lookup_draft): per-slot token history
   // (the prefill prompt + every decided token, whose last entry is the new
   // pending). Sized on set_lookup_drafts; empty unless on.
@@ -4562,8 +4786,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
   // fed, their draft rows and how many of those the target accepted.
   int64_t lookup_block_reach_ = -1;
   uint64_t lookup_block_fed_ = 0, lookup_block_rows_ = 0, lookup_block_accepted_ = 0;
-  uint64_t lookup_sampled_fused_steps_ =
-      0;  // reserved for sampled lookup support; currently always zero
+  uint64_t lookup_sampled_fused_steps_ = 0;
   // A fused slot's fed_drafts_ holds its seeded rows until the next
   // snapshot point, which consumes (clears) the flag instead of copying
   // the mirror's one-step-stale picks over them.
@@ -4679,6 +4902,8 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
   bool sched_narrow_ = false;
   int graph_copies_ = 2;  // executables per shape, independent of event parity
   bool sched_rows_ = false;  // engine.mtp_schedule_per_request: a batch verifies each request's own depth
+  std::vector<VerifyProgress> verify_progress_;
+  VerifyBurstRate verify_burst_;
   uint64_t graph_captures_ = 0;       // capture_variant calls
   uint64_t late_graph_captures_ = 0;  // those after warm_captures returned
   uint64_t reduced_batch_replays_ = 0;  // launches of a family's graph of one reduced depth
@@ -4695,6 +4920,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
   int record_drafts_ = 0;            // the chain width of the capture in progress (0: the block)
   int conf_rows_ = 0;               // confidence entries per slot (the block)
   float* h_conf_ = nullptr;         // pinned, mapped [slots][conf_rows_]: the published logits
+  float* h_margins_ = nullptr;      // same shape, optional greedy draft margins
   uint64_t* h_conf_seq_ = nullptr;  // pinned, mapped [slots]: the publication counter
   uint64_t* d_conf_seq_ = nullptr;  // device [slots]
   std::vector<uint64_t> conf_seq_;  // per slot: the publications the host expects
@@ -4715,6 +4941,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
   uint8_t* d_head_greedy_ = nullptr;     // device [2][slots]: the verify's and the draft's argmax-only flags
   float* d_draft_conf_ = nullptr;        // device [slots][conf_rows_]: the gathered logits
   std::vector<bool> live_;
+  std::vector<bool> prefill_only_;  // the prefill pick exhausts this admission's output budget
   std::vector<bool> reserved_;
   PrefixArena<Model> arena_;  // the prefix cache's snapshot slots (M7)
   std::unique_ptr<NvmeTier<Model>> tier_;  // the NVMe cold tier (issue #26); after the arena

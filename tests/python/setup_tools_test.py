@@ -293,6 +293,110 @@ class SetupToolsTest(unittest.TestCase):
         self.assertFalse(copied.samefile(self.snapshot / "model.safetensors"))
         self.assertFalse(list(self.root.rglob("*.ngram")))
 
+    @unittest.skipUnless(shutil.which("rsync"), "rsync integration requires rsync")
+    def test_draft_snapshot_shares_target_tokenizer_and_checks_its_own_config(self):
+        env = self.local_transport()
+        self.env_file.write_text('DGPP_NODES="127.0.0.1 fake-peer"\nDGPP_SSH_USER="tester"\nHF_HUB_CACHE="~/hub"\n')
+        self.config.write_text(json.dumps({"model": "org/model", "world_size": 2,
+                                           "engine": {"dflash_model": "org/assistant"}}))
+        draft = self.cache / "models--org--assistant/snapshots/draft-revision"
+        draft.mkdir(parents=True)
+        (draft / "config.json").write_text("{}")
+        shutil.copyfile(self.snapshot / "model.safetensors", draft / "model.safetensors")
+        with patch.dict(os.environ, env, clear=True), \
+                patch.object(download_model, "download", side_effect=[self.snapshot, draft]) as hub:
+            args = ["--config", str(self.config)]
+            download_model.main([*args, "--revision", "revision"])
+            self.assertEqual(hub.call_args_list[1].args, ("org/assistant", "main", self.cache))
+            download_model.main([*args, "--verify-only"])
+            peer = cluster_doctor.cached_snapshot("org/assistant", self.root / "peer/hub")
+            self.assertEqual(peer.name, draft.name)
+            self.assertFalse((peer / "tokenizer.json").exists())
+            (peer / "config.json").unlink()
+            with self.assertRaisesRegex(RuntimeError, "config.json"):
+                download_model.main([*args, "--verify-only"])
+            download_model.main([*args, "--sync-only"])
+            self.assertEqual((peer / "config.json").read_text(), "{}")
+            (draft / "config.json").write_text("[]")
+            with self.assertRaisesRegex(ValueError, "draft config.json"):
+                download_model.main([*args, "--local-only", "--verify-only"])
+            self.assertEqual(hub.call_count, 2)
+
+    def test_explicit_draft_path_stays_local(self):
+        self.config.write_text(json.dumps({"model": "org/model", "world_size": 1,
+                                           "engine": {"dflash_model": str(self.root / "draft")}}))
+        with patch.object(download_model, "download", return_value=self.snapshot) as hub:
+            self.invoke()
+        hub.assert_called_once_with("org/model", "main", self.cache, token=None)
+
+    def make_engram_snapshots(self):
+        self.config.write_text(json.dumps({"model": "org/model", "world_size": 1,
+                                           "engine": {"engram_source": "org/base"}}))
+        (self.snapshot / "config.json").write_text(json.dumps({
+            "model_type": "deepseek_v41", "quantization_config": {"quant_method": "deepseek_v41_exl3"}}))
+        (self.snapshot / "exl3_moe_plan.json").write_text("{}")
+        mapping = {"weight": "model.safetensors", **cluster_doctor.ENGRAM_WEIGHTS}
+        (self.snapshot / "model.safetensors.index.json").write_text(json.dumps({"weight_map": mapping}))
+        base = self.cache / "models--org--base/snapshots/base-revision"
+        base.mkdir(parents=True)
+        for name in ("config.json", "tokenizer.json", "dgpp_engram_tables.json"):
+            (base / name).write_text("{}")
+        (base / "encoding").mkdir()
+        (base / "encoding/encoding.py").write_text("")
+        for name in set(cluster_doctor.ENGRAM_WEIGHTS.values()):
+            keys = [key for key, shard in mapping.items() if shard == name]
+            header = json.dumps({key: {"dtype": "F32", "shape": [1], "data_offsets": [4*i, 4*i+4]}
+                                 for i, key in enumerate(keys)}).encode()
+            (base / name).write_bytes(struct.pack("<Q", len(header)) + header + bytes(len(keys) * 4))
+        # An unrelated base-model shard should never be required or copied.
+        (base / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {"other": "unused.safetensors"}}))
+        return base
+
+    def test_engram_external_references_are_limited_to_the_pack_and_known_tensors(self):
+        base = self.make_engram_snapshots()
+        hub = Mock(side_effect=[str(self.snapshot), str(base)])
+        with fake_hub(hub):
+            self.invoke()
+        calls = hub.call_args_list
+        self.assertEqual(len(calls), 2)
+        self.assertNotIn("allow_patterns", calls[0].kwargs)
+        self.assertEqual(calls[1].kwargs["repo_id"], "org/base")
+        self.assertEqual(set(calls[1].kwargs["allow_patterns"]), cluster_doctor.ENGRAM_FILES)
+        self.invoke("--verify-only")
+        with self.assertRaises(FileNotFoundError):
+            cluster_doctor.checkpoint_size(self.snapshot)
+        index = self.snapshot / "model.safetensors.index.json"
+        data = json.loads(index.read_text())
+        data["weight_map"]["other"] = "model-00047-of-00048.safetensors"
+        index.write_text(json.dumps(data))
+        with self.assertRaises(FileNotFoundError):
+            self.invoke("--verify-only")
+        del data["weight_map"]["other"]
+        data["weight_map"]["layers.1.engram.q_weight"] = "other.safetensors"
+        index.write_text(json.dumps(data))
+        with self.assertRaisesRegex(ValueError, "external Engram tensors"):
+            self.invoke("--verify-only")
+
+    @unittest.skipUnless(shutil.which("rsync"), "rsync integration requires rsync")
+    def test_engram_sync_only_copies_and_validates_the_two_required_base_shards(self):
+        base = self.make_engram_snapshots()
+        (base / "unused.safetensors").write_bytes(b"unrelated base weights")
+        with patch.dict(os.environ, self.local_transport(), clear=True):
+            for snapshot, kind, model in ((self.snapshot, "pack", "org/model"), (base, "source", "org/base")):
+                cache_sync.sync_snapshot(snapshot, "tester@fake-peer", {}, engram=kind)
+                checked = cache_sync.peer_cache("tester@fake-peer", model, {}, verify=True,
+                                                revision=snapshot.name, engram=kind)
+        peer = Path(checked["snapshot"])
+        self.assertEqual({str(p.relative_to(peer)) for p in peer.rglob("*") if p.is_file()},
+                         cluster_doctor.ENGRAM_FILES | {"dgpp_engram_tables.json"})
+        path = base / "model-00048-of-00048.safetensors"
+        path.write_bytes(path.read_bytes().replace(b"engram.wkv.scale", b"engram.bad.scale"))
+        with self.assertRaisesRegex(ValueError, "missing tensor"):
+            self.invoke("--verify-only")
+        path.unlink()
+        with self.assertRaises(FileNotFoundError):
+            self.invoke("--verify-only")
+
     def test_shared_hub_download_sync_and_verify_without_rsync(self):
         env = self.local_transport()
         env["HF_TOKEN"] = "exported-secret"

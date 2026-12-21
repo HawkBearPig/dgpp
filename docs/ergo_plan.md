@@ -7,6 +7,12 @@ Transformers 5.25.0 implementation (`models/ergo/modeling_ergo.py`), which
 states the released arithmetic: which values are fp32, which are bf16 and
 where each rounding sits.
 
+The [four-rank decode profile](experiments/ergo-decode-profile.md) covers
+verification after a burst, GPU time by stage, collective waits, residual
+kernels and expert input rotations for the 3.08 bpw v2 pack. It also
+traces bursts of slow decode steps to proactive memory compaction on
+the late rank and tests the [recommended host policy](configuration.md#linux-memory-compaction).
+
 ## 0. Summary
 
 Ergo (`ErgoForCausalLM`, `model_type ergo`) is a mixture-of-experts decoder
@@ -340,6 +346,12 @@ expert stream it once. The down launch writes one row per route.
 With activation exchange on four ranks, a one-row step caps the up and
 down projections' asynchronous copy pipelines at four stages. Larger
 batches keep their configured stage caps.
+For contiguous rank runs on four ranks, the up projection writes the
+eight 1,024-column pieces and the 2,048-column shared piece directly into
+each token's unit. The down rotation uses the shared-first order to assign
+eight blocks to each 8,192-column shared row and four to each 4,096-column
+routed row. Each block reads 1,024 gathered columns. Mapped gathers and
+other geometries keep the separate pack and general slot rotation.
 
 **Experts at prefill.** A longer batch takes the grouped form: the routes
 sorted by expert on the device and one grouped launch per projection, so
@@ -863,10 +875,10 @@ Open levers, largest first:
 * The exchange's collectives at a few rows (section 7.3). Three gathers a
   layer cost a one-row pass 21 us a layer more than the fold. A collective
   with a smaller fixed cost would help every family's decode step.
-* The exchange's small kernels. The slot form packs its activation rows
-  into the units and places the gathered columns with kernels of their own,
-  about 3 us a layer together. The up projections could write the units and
-  the branch merge could read them.
+* The exchange's small kernels on other layouts. The four equal 2,048-column
+  output shards now feed the branch merge directly. The up projection
+  writes contiguous four-rank units directly. Mapped layouts still need
+  a separate activation pack.
 * A pass that skips the draft block when no row of the batch is worth
   verifying, a value of time floored at the plain rate for the live count,
   and acceptance feedback for text the confidence head misjudges. The tap

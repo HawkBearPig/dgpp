@@ -73,6 +73,7 @@ namespace dgpp::text {
 class Tokenizer;
 class MiniMaxToolGrammar;
 class InklingToolGrammar;
+class GlimmerToolGrammar;
 }  // namespace dgpp::text
 
 namespace dgpp::text {
@@ -411,6 +412,9 @@ class GrammarState {
   // Inkling 2's typed blocks: the whole grammar, every mode (text/
   // inkling_tool_grammar.hpp). Shared by copies as minimax_ is.
   std::shared_ptr<InklingToolGrammar> inkling_;
+  // Muse Glimmer's recipient-routed messages and ATEM calls (text/
+  // glimmer_tool_grammar.hpp). Shared by copies as inkling_ is.
+  std::shared_ptr<GlimmerToolGrammar> glimmer_;
   // The compiled schemas of every kJson argument, [tool][arg] (null
   // where the argument is not kJson).
   std::vector<std::vector<std::shared_ptr<const JsonSchema>>> arg_schemas_;

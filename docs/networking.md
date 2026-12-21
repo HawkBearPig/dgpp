@@ -180,16 +180,25 @@ candidates to you.
 The bus paces bulk traffic for this layout on its own. Behind a switch it
 divides the port rate over the queue pairs that send into a port. Here a
 node sends from both of its ports at once and one PCIe function carries a
-port's RDMA traffic, so the queue pairs of a node's busiest port divide one
+port's RDMA traffic, so the queue pairs sharing the busiest cable divide one
 function's share of the port rate. An end node of a chain of four has all
 three peers behind one port, which gives 28.3 Gb/s a queue pair, the share
-with two lanes behind a switch. On a ring of four no port has more than two
-peers, which gives 42.5 Gb/s. Every rank sees the layout in the rendezvous
-table, so all of them pace the same way without a setting of their own.
+with two lanes behind a switch. On a ring of four or five, use the shortest
+route in both directions for each pair. Each port then serves at most two
+peers, but a cable can carry two forwarded pairs alongside its adjacent
+pair. That gives three queue pairs per direction on the busiest cable of a
+four-node ring and on every cable of a five-node ring, again 28.3 Gb/s per
+queue pair. On a chain of five the busiest cable carries six pairs per
+direction, giving 14.2 Gb/s. Every rank sees the same peer counts in the
+rendezvous table, so all of them pace the same way without a setting of their own.
 `engine.bulk_pace_gbps` overrides the derived rate as it does behind a
 switch.
 
-A chain and a ring of four are the layouts that have run. Three Sparks
+Chains and rings of four and five Sparks have run. To close a five-Spark
+chain into a ring, connect the two ends and update the routes and forwarding
+rules so that each card forwards between its two neighbours. The derived
+pace doubles from 14.2 to 28.3 Gb/s. The [five-node ring test](https://github.com/HawkBearPig/dgpp/issues/232)
+saw few RoCE retransmits even with 4096-token prefill chunks. Three Sparks
 cabled in a triangle have a cable for every pair and need the setting but no
 forwarding. Nobody has run that yet.
 

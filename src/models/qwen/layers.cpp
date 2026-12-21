@@ -1022,12 +1022,29 @@ void QwenQsaLayer::attend_rows(int tokens, const QwenQsaRows& rows, QwenQsaCache
   }
   // Score only rows that need a selection, then expand pools and attend.
   // Prefill positions are fixed here; decode graph positions can grow on replay.
-  qsa_index_score(index_query, static_cast<int64_t>(idx_heads_) * Di, d_req, d_pos, T, cache.block_tables,
-                  cache.blocks_per_request, cache.index_cache, pools_per_block, idx_heads_, Di,
-                  kpool_, keys_ws_, max_pools_, stream, rows.decode ? -1 : (rows.pos0 + T) / kpool_,
-                  select_k_);
-  qsa_select_from_keys(keys_ws_, max_pools_, d_pos, T, select_k_, kpool_, max_selected_, topk_,
-                       counts_, stream);
+  const int64_t visible_pools = rows.decode ? -1 : (rows.pos0 + T) / kpool_;
+  if (!rows.decode && T >= 128 && visible_pools > select_k_) {
+    const bool pair_queries = T >= 1024 && visible_pools >= 8192;
+    // The compact scores occupy half the original per-row key budget. At
+    // long prefixes the exact partition finalists fit in the remaining space.
+    uint64_t* candidates = nullptr;
+    if (T >= 1024 && visible_pools >= 65536) {
+      const size_t score_words = (static_cast<size_t>(T) * visible_pools + 1) / 2;
+      const size_t candidate_words = static_cast<size_t>(T) * qsa_prefill_candidate_stride(visible_pools, select_k_);
+      if (score_words + candidate_words <= static_cast<size_t>(max_tokens_) * max_pools_)
+        candidates = keys_ws_ + score_words;
+    }
+    qsa_prefill_index(index_query, static_cast<int64_t>(idx_heads_) * Di, d_req, d_pos, T, cache.block_tables,
+                      cache.blocks_per_request, cache.index_cache, pools_per_block, idx_heads_, Di,
+                      kpool_, reinterpret_cast<uint32_t*>(keys_ws_), visible_pools, select_k_,
+                      max_selected_, topk_, counts_, stream, pair_queries, candidates);
+  } else {
+    qsa_index_score(index_query, static_cast<int64_t>(idx_heads_) * Di, d_req, d_pos, T, cache.block_tables,
+                    cache.blocks_per_request, cache.index_cache, pools_per_block, idx_heads_, Di,
+                    kpool_, keys_ws_, max_pools_, stream, visible_pools, select_k_);
+    qsa_select_from_keys(keys_ws_, max_pools_, d_pos, T, select_k_, kpool_, max_selected_, topk_,
+                         counts_, stream);
+  }
   // Small grids do not amortize the wider head group. Keep decode/verify and
   // short prefills on their existing kernel; both paths use identical arithmetic.
   // Long prefill walks take the one-warp tensor-core kernel

@@ -33,10 +33,12 @@
 
 namespace dgpp {
 
+struct MoeExpertView;
+
 constexpr int kErgoHeadDim = 128;
-// Register-resident normalization pays off with enough rows to fill the
-// device. Keep the lower-register kernels for small batches and decode.
-constexpr int kErgoWideMinRows = 128;
+// At width 8192 keep the row in registers. For small batches, launching
+// the next norm separately is faster than a second reduction in the merge.
+constexpr int kErgoFusedNormMinRows = 128;
 
 void ergo_norm_bf16(const float* h, const float* weight, uint16_t* x, int rows, int hidden, float eps,
                     cudaStream_t stream);
@@ -146,6 +148,14 @@ void ergo_sparse_pack(const uint16_t* wire, const int32_t* units, uint16_t* pack
                       int packet_count, uint16_t* scratch, int stride, int rows, int rank, cudaStream_t stream);
 void ergo_sparse_unpack(const uint16_t* packets, const int32_t* packet_units, uint16_t* wire, const int32_t* units,
                         int stride, int rows, int rank, cudaStream_t stream);
+
+// Rotate the gathered down inputs for TP4's contiguous rank runs. Each
+// token has eight 4096-wide routed slots and one 8192-wide shared slot.
+// The first tokens positions of order hold the shared slots, including
+// padding (-1). Output rows have stride 8192 and follow order.
+void ergo_rotate_down_tp4(const uint16_t* wire, const int32_t* ids, const int32_t* order,
+                          const MoeExpertView* views, int shared_view_base, int tokens,
+                          uint16_t* xh, cudaStream_t stream);
 
 // The slot form's activation rows, by position of `order` (null: the slot
 // index) as the up kernel writes them, into rank `rank`'s units of wire.

@@ -276,29 +276,6 @@ __device__ __forceinline__ void consume_chunk_mx(const uint4& wchunk, uint32_t s
   }
 }
 
-// One 16-byte chunk (codes [e0, e0+32) of a row, scales s01 = {s(e0), s(e0+16)}
-// times 2^14) into kRows accumulators. Element order within the chunk is
-// the storage order: byte j of word q holds elements e0+8q+2j (low nibble)
-// and e0+8q+2j+1.
-// The 32 activation elements a chunk multiplies, per staged row: four
-// uint4 out of shared memory — loaded once per chunk column and reused
-// across the warp's row steps (2026-09-08: hardware counters put the
-// fp4 core's stalls on the shared-memory pipe — two codes per weight byte
-// is twice the activation traffic per byte of the fp8 core's, and the
-// per-step re-read doubled it again).
-template <int kRows>
-__device__ __forceinline__ void load_window(const uint16_t* __restrict__ sx,
-                                            int k, int e0,
-                                            uint4 (&xv)[kRows][4]) {
-#pragma unroll
-  for (int r = 0; r < kRows; ++r) {
-    const uint4* xp = reinterpret_cast<const uint4*>(
-        sx + static_cast<size_t>(r) * k + e0);
-#pragma unroll
-    for (int q = 0; q < 4; ++q) xv[r][q] = xp[q];
-  }
-}
-
 // The decode of a byte (two codes): the hardware e2m1x2 -> f16x2
 // conversion (one F2FP on sm_121a; cuda_fp4.h's software form elsewhere),
 // then one f16x2 multiply by the group's scale. The product is exact in
@@ -307,6 +284,10 @@ __device__ __forceinline__ void load_window(const uint16_t* __restrict__ sx,
 // the same value the f32 decode produced: the FMA chain is bitwise the
 // one before it (2026-09-08; counters had the fp4 slot kernels' compute
 // phase, ~8 instructions a code, un-overlapped with their loads).
+// One 16-byte chunk (codes [e0, e0+32) of a row, scales s01 = {s(e0), s(e0+16)}
+// times 2^14) into kRows accumulators. Element order within the chunk is
+// the storage order: byte j of word q holds elements e0+8q+2j (low nibble)
+// and e0+8q+2j+1.
 template <int kRows>
 __device__ __forceinline__ void consume_chunk(const uint4& wchunk, __half2 s01,
                                               const uint4 (&xv)[kRows][4],
@@ -447,7 +428,7 @@ __device__ __forceinline__ void consume_pass(const PassLoads<NC>& L,
   for (int c = 0; c < NC; ++c) {
     const int e0 = ((C0 + c) * G::lanes_per_row + lig) * kCodesPerChunk;
     uint4 xv[kRows][4];
-    load_window<kRows>(sx, K, e0, xv);
+    gemv::load_window<kRows>(sx, K, e0, xv);
 #pragma unroll
     for (int st = 0; st < kSteps; ++st) {
       const int row = row_base + st * G::rows_per_step + group;
@@ -530,7 +511,7 @@ __device__ __forceinline__ void issue_pass_pair(
   }
 }
 
-template <int K, int kRows, int C0, int NC, int kGroupT = kGroup>
+template <int K, int kRows, int C0, int NC, int kGroupT = kGroup, bool Swizzled = false>
 __device__ __forceinline__ void consume_pass_pair(const PassLoads<NC>& L0, const PassLoads<NC>& L1,
                                                   const uint16_t* __restrict__ sx, int n0, int n,
                                                   float (&acc0)[kSteps][kRows],
@@ -545,7 +526,7 @@ __device__ __forceinline__ void consume_pass_pair(const PassLoads<NC>& L0, const
   for (int c = 0; c < NC; ++c) {
     const int e0 = ((C0 + c) * G::lanes_per_row + lig) * kCodesPerChunk;
     uint4 xv[kRows][4];
-    load_window<kRows>(sx, K, e0, xv);
+    gemv::load_window<kRows, Swizzled>(sx, K, e0, xv);
 #pragma unroll
     for (int st = 0; st < kSteps; ++st) {
       const int row = row_base + st * G::rows_per_step + group;

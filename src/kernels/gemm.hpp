@@ -118,6 +118,11 @@ constexpr int kGemmDecodeRowsDefault = 8;
 int dense_gemv_rows();
 constexpr int kGemmDecodeLoweringRows = 96;
 
+struct Bf16LinearOptions {
+  bool act_km = false;  // transposed activation stored as contiguous [K,M]
+  bool fp32_reductions = true;  // false permits cuBLASLt's default split-K schemes
+};
+
 // cuBLASLt-backed implementation with per-shape heuristic caching. Decode-
 // shaped bf16 calls (m <= the decode rows, k % 8 == 0, 16B-aligned weight)
 // bypass Lt for one or more launches of the in-house row-independent
@@ -147,13 +152,13 @@ class CublasLtGemm : public IGemm {
                            int64_t out_stride, void* workspace, size_t ws_bytes,
                            cudaStream_t stream, int plan_rows = 0, bool weight_kn = false);
 
-  // BF16 linear projection with FP32 split-K reductions and BF16 output.
+  // BF16 linear projection with FP32 split-K reductions by default and BF16 output.
   // Optional bias uses cuBLASLt's epilogue; its rounding can depend on the
   // selected plan and workspace cap. Always uses cuBLASLt,
   // including small row counts; ordinary text matmul keeps its own dispatch.
   void matmul_linear_bf16(const uint16_t* act, const uint16_t* weight, const uint16_t* bias,
                         uint16_t* out, int m, int n, int k, void* workspace, size_t ws_bytes,
-                        cudaStream_t stream);
+                        cudaStream_t stream, Bf16LinearOptions options = {});
 
   // E4M3 x E4M3 with per-call scalar scales (F32 device pointers) and BF16
   // output. Same D[M,N] = Act[M,K] x W[N,K]^T convention; `weight` holds

@@ -22,9 +22,11 @@ enum class ModelArchitecture : int {
                 // first)
   DeepseekV4,   // DeepseekV4ForCausalLM / deepseek_v4 (DeepSeek-V4-Flash-0731, 2026-10-01)
   Dory,         // DoryForCausalLM / dory (Dory1.0-4B, 2026-10-16, docs/dory_plan.md)
+  MuseGlimmer,  // MuseGlimmerForConditionalGeneration (ModelOpt NVFP4)
   Flint,  // FlintForCausalLM / flint (RecursiveSI/flint, the HawkBearPig mixed export, 2026-10-22)
   MinimaxM3,  // MiniMaxM3SparseForConditionalGeneration / minimax_m3_vl
   Inkling2Loop,  // Inkling2LoopForConditionalGeneration / inkling2_loop (Inkling 2 Mini, docs/inkling2_mini_plan.md)
+  NemoChonkFlash,  // Mistral consolidated params.json
   Ergo,  // ErgoForCausalLM / ergo (Amazon Ergo, the EXL3 trellis packs, docs/ergo_plan.md)
 };
 
@@ -40,11 +42,13 @@ constexpr const char* model_architecture_name(ModelArchitecture a) {
     case ModelArchitecture::Qwen3_5: return "qwen3_5";
     case ModelArchitecture::DeepseekV4: return "deepseek_v4";
     case ModelArchitecture::Dory: return "dory";
+    case ModelArchitecture::MuseGlimmer: return "muse_glimmer";
     case ModelArchitecture::Flint: return "flint";
     case ModelArchitecture::MinimaxM3:
       return "minimax_m3";
     case ModelArchitecture::Inkling2Loop:
       return "inkling2_loop";
+    case ModelArchitecture::NemoChonkFlash: return "nemochonk_flash";
     case ModelArchitecture::Ergo:
       return "ergo";
   }

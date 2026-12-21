@@ -1989,8 +1989,8 @@ void device_sample_local(float* logits, int rows, int vocab_count, int vocab_beg
                          const int32_t* request_map, const int32_t* spans) {
   check_common(rows, world, rank, candidates, rows_per_request,
                "glm_sample_local");
-  if (spans != nullptr && (row_select != nullptr || request_map != nullptr))
-    throw std::invalid_argument("glm_sample_local: a ragged batch takes no row selection or request map");
+  if (spans != nullptr && row_select != nullptr)
+    throw std::invalid_argument("glm_sample_local: a ragged verify takes no draft row selection");
   if (row_select != nullptr &&
       (rows_per_request != 1 || source_row_stride < 1))
     throw std::invalid_argument(
@@ -2060,8 +2060,8 @@ void device_sample_verdict(const uint16_t* table, int rows, int world, int rank,
                            const int32_t* request_map, int block_verify, const int32_t* spans) {
   check_common(rows, world, rank, candidates, rows_per_request,
                "glm_sample_verdict");
-  if (spans != nullptr && (proposals_out != nullptr || request_map != nullptr))
-    throw std::invalid_argument("glm_sample_verdict: a ragged batch is a verify of physical slots");
+  if (spans != nullptr && proposals_out != nullptr)
+    throw std::invalid_argument("glm_sample_verdict: a ragged verify does not write proposals");
   if (proposals_out != nullptr &&
       (rows_per_request != 1 || draft_index < 0 ||
        draft_index >= kSampleProposalSlots))

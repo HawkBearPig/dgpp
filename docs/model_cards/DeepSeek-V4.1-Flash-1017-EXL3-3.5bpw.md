@@ -81,20 +81,17 @@ balanced across the ranks on 2026-10-23), against ~116 GiB free per node.
 
 ## Serving
 
-Four DGX Spark nodes, tensor parallel, the 1017 template's shape
-([deploy/cluster_deepseek-v4.1-flash-1017_exl3-3.5bpw_w4.example.json](../../deploy/cluster_deepseek-v4.1-flash-1017_exl3-3.5bpw_w4.example.json)):
-sixteen request slots at DSpark depth 5 — the block's five drafts, the
-confidence-scheduled verify depth choosing among 1, 3 and 5 of them a
-step (depth 4 until the evening of 2026-10-23: the fifth draft pays on
-code, tables, JSON and counting, where the head's survivals stay high
-through the block) — (the family's decode batch is 96 rows since the evening of
-2026-10-23 — 64 and twelve slots that morning, 32 and six slots before:
-the aggregate past six streams is where the pack trailed most), the
-bounded prefill with a 4,096-token first chunk for a
-lone prompt (`engine.prefill_initial_tokens`), the full 1M-token context,
-the indexer budget at the checkpoint's 512, and `engine.engram_source:
-"deepseek-ai/DeepSeek-V4.1-Flash-1017"` — that repository must be in every
-node's model cache (its 48 shards; only shards 47 and 48 are read).
+The [four-node template](../../deploy/cluster_deepseek-v4.1-flash-1017_exl3-3.5bpw_w4.example.json)
+serves sixteen requests in a 96-row decode batch. DSpark can verify
+zero to five proposals per request. A pending token and five proposals
+per slot fill the batch exactly. When requests share the same verification
+depth, the recorded choices are zero, three and five.
+
+A lone prompt starts with a 4,096-token chunk. An idle server keeps that
+chunk size during bounded prefill. The 1M-token pool and the checkpoint's
+512-entry indexer budget are unchanged. The deployment reads Engram
+from shards 47 and 48 of `deepseek-ai/DeepSeek-V4.1-Flash-1017`. Every
+rank needs access to that checkpoint.
 
 The pack is lossy against the release (3.5 bits per weight on average
 against the release's MXFP4 experts and FP8 dense stack); on the
@@ -103,9 +100,9 @@ from the release — the campaign below reads HumanEval 159/164, GSM8K
 293/300 (294 in the morning's six-slot run), schema extraction 100/100
 against the release's 157 / 295 / 100.
 
-## Measured (2026-10-24, four nodes): the campaign of record
+## Measured (2026-10-24, four nodes): the October campaign
 
-The full row set of [benchmarks](../benchmarks.md) on source `b423d5db` plus the day's working tree, binary
+The October [benchmarks](../benchmarks.md) used source `b423d5db` plus the day's working tree, binary
 `9a179b15a6de02fa`, the sixteen-slot template with the five-draft DSpark block, in one `serve_campaign.py run`
 with the five DSpark mode boots (2026-10-24 00:06–00:54 UTC; every rank at zero swap before and after, zero cached
 tokens in the 12 cold probes, matching operation streams in 7/7 launches, the plain boot's transcripts identical

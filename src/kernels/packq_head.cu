@@ -274,6 +274,18 @@ __global__ void __launch_bounds__(packq_gemv::kThreads)
   extern __shared__ __align__(16) uint16_t sx[];
   float* sabs = reinterpret_cast<float*>(sx + static_cast<size_t>(kRows) * K);
   __shared__ float wmax[packq_gemv::kWarps][kRows];
+  // A contiguous output can hold its own upper bounds until the
+  // candidate pass. Adjacent blocks reuse the same weight rows for
+  // different activation chunks, each with its own greedy flags.
+  int n0 = blockIdx.x * G::rows_per_block;
+  if (!ab) {
+    const int first = blockIdx.x * kRows;
+    act += first * act_stride;
+    out += static_cast<size_t>(first) * n;
+    lo += first;
+    row0 += first;
+    n0 = blockIdx.y * G::rows_per_block;
+  }
   const bool greedy = rows_all_greedy(mode, row0, kRows);
   packq_gemv::stage_activations<kRows>(act, act_stride, K, sx);
   __syncthreads();
@@ -281,7 +293,6 @@ __global__ void __launch_bounds__(packq_gemv::kThreads)
     stage_abs<K, kRows>(sx, sabs);
     __syncthreads();
   }
-  const int n0 = blockIdx.x * G::rows_per_block;
   float acc[kSteps][kRows], babs[kSteps][kRows];
   if (!greedy) {
     warp_dots_planes<K, kRows, true>(w, scales, sx, sabs, n0, n, acc, babs);
@@ -296,6 +307,7 @@ __global__ void __launch_bounds__(packq_gemv::kThreads)
     return;
   }
   warp_dots_planes<K, kRows, false>(w, scales, sx, sabs, n0, n, acc, babs);
+  float* upper = ab ? ab : out;
   const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
   float lower[kRows];
 #pragma unroll
@@ -310,7 +322,7 @@ __global__ void __launch_bounds__(packq_gemv::kThreads)
         const float A = acc[st][a];
         float B = 1.5f * babs[st][a];
         B = __fmaf_rn(kBoundSlack, B + fabsf(A), B) + kBoundEps;
-        ab[static_cast<size_t>(a) * n + row] = A + B;
+        upper[static_cast<size_t>(a) * n + row] = A + B;
         lower[a] = fmaxf(lower[a], A - B);
       }
     }
@@ -407,10 +419,11 @@ __global__ void __launch_bounds__(256)
   dgpp_pdl_wait();
   if (!rows_all_greedy(mode, row0, kRows)) return;
   const int row = static_cast<int>(blockIdx.x) * 256 + threadIdx.x;
+  const float* upper = ab ? ab : out;
   bool c = false;
   if (row < n) {
 #pragma unroll
-    for (int a = 0; a < kRows; ++a) c = c || ab[static_cast<size_t>(a) * n + row] >= float_of_ordered(lo[a]);
+    for (int a = 0; a < kRows; ++a) c = c || upper[static_cast<size_t>(a) * n + row] >= float_of_ordered(lo[a]);
     if (!c)
 #pragma unroll
       for (int a = 0; a < kRows; ++a) out[om.at(a, row)] = -INFINITY;
@@ -458,7 +471,7 @@ __global__ void __launch_bounds__(packq_gemv::kThreads)
 template <int K, int kRows>
 void launch_chunk(const uint16_t* act, size_t act_stride, const uint8_t* w, const uint16_t* scales, float* out,
                   int n, const PackqHeadMode& mode, int row0, const PackqHeadScratch& scratch,
-                  cudaStream_t stream, OutMap om) {
+                  cudaStream_t stream, OutMap om, int chunks = 1) {
   using G = Geom<kBits, K, SF>;
   const dim3 grid((n + G::rows_per_block - 1) / G::rows_per_block);
   const size_t smem = packq_gemv::smem_bytes(kRows, K) + sizeof(float) * static_cast<size_t>(G::row_chunks) * kRows;
@@ -480,24 +493,32 @@ void launch_chunk(const uint16_t* act, size_t act_stride, const uint8_t* w, cons
     head_fill_kernel<<<static_cast<unsigned>(std::min<size_t>(1024, (elems + 255) / 256)), 256, 0, stream>>>(out, elems);
     DGPP_CUDA_OK(cudaGetLastError());
   }
-  head_prepare_kernel<<<1, 32, 0, stream>>>(scratch.lo, kRows, scratch.cand_count);
+  float* upper = chunks > 1 ? nullptr : scratch.ab;
+  const dim3 first_grid = chunks > 1 ? dim3(chunks, grid.x) : grid;
+  head_prepare_kernel<<<1, 32, 0, stream>>>(scratch.lo, chunks * kRows, scratch.cand_count);
   DGPP_CUDA_OK(cudaGetLastError());
-  head_pass1_kernel<K, kRows><<<grid, packq_gemv::kThreads, smem, stream>>>(act, act_stride, w, scales, n, mode, row0,
-                                                                           scratch.ab, scratch.lo, out, om);
+  head_pass1_kernel<K, kRows><<<first_grid, packq_gemv::kThreads, smem, stream>>>(
+      act, act_stride, w, scales, n, mode, row0, upper, scratch.lo, out, om);
   DGPP_CUDA_OK(cudaGetLastError());
   if constexpr (G::rows_per_warp == 1) {
-    head_candidates_kernel<kRows><<<static_cast<unsigned>((n + 255) / 256), 256, 0, stream>>>(
-        n, mode, row0, scratch.ab, scratch.lo, out, om, scratch.cand, scratch.cand_count);
-    DGPP_CUDA_OK(cudaGetLastError());
     static bool opted3 = false;
     if (smem > gemv::kMaxSmemBytes && !opted3) {
       DGPP_CUDA_OK(cudaFuncSetAttribute(head_exact_list_kernel<K, kRows>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                         static_cast<int>(smem)));
       opted3 = true;
     }
-    head_exact_list_kernel<K, kRows><<<512, packq_gemv::kThreads, smem, stream>>>(
-        act, act_stride, w, scales, n, mode, row0, scratch.cand, scratch.cand_count, out, om);
-    DGPP_CUDA_OK(cudaGetLastError());
+    // Reuse the list after each exact pass. Reset only the count, so
+    // subsequent chunks retain their lower bounds from the first pass.
+    for (int r = 0; r < chunks * kRows; r += kRows) {
+      if (r) head_prepare_kernel<<<1, 32, 0, stream>>>(scratch.lo, 0, scratch.cand_count);
+      auto* dst = out + static_cast<size_t>(r) * om.out_n;
+      head_candidates_kernel<kRows><<<static_cast<unsigned>((n + 255) / 256), 256, 0, stream>>>(
+          n, mode, row0 + r, upper, scratch.lo + r, dst, om, scratch.cand, scratch.cand_count);
+      DGPP_CUDA_OK(cudaGetLastError());
+      head_exact_list_kernel<K, kRows><<<512, packq_gemv::kThreads, smem, stream>>>(
+          act + r * act_stride, act_stride, w, scales, n, mode, row0 + r, scratch.cand, scratch.cand_count, dst, om);
+      DGPP_CUDA_OK(cudaGetLastError());
+    }
   } else {
     head_pass2_kernel<K, kRows><<<grid, packq_gemv::kThreads, smem, stream>>>(act, act_stride, w, scales, n, mode, row0,
                                                                              scratch.ab, scratch.lo, out, om);
@@ -538,7 +559,19 @@ void launch_packq_head_f32(const uint16_t* act, size_t act_stride, const PackedM
     throw std::invalid_argument("packq_head: K outside the packed core's contract or a misaligned payload");
   if (mode.greedy != nullptr && mode.row_slots == nullptr && mode.req0 < 0)
     throw std::invalid_argument("packq_head: a launch without a row table needs its slot");
-  for (int row0 = 0; row0 < m;) {
+  int row0 = 0;
+  constexpr int hidden = 2560;
+  using G = Geom<kBits, hidden, SF>;
+  static_assert(G::rows_per_warp == 1 && kPackqHeadBatchRows <= 32);
+  if (!out_ids && k == hidden && n <= 65535 * G::rows_per_block) {
+    const int chunks = std::min({m, scratch.lo_rows, kPackqHeadBatchRows}) / kPackqHeadChunkRows;
+    if (chunks >= 2) {
+      launch_chunk<hidden, kPackqHeadChunkRows>(act, act_stride, reinterpret_cast<const uint8_t*>(w.packed),
+                                               w.scales, out, n, mode, 0, scratch, stream, om, chunks);
+      row0 = chunks * kPackqHeadChunkRows;
+    }
+  }
+  while (row0 < m) {
     int rows = std::min(packq_gemv::kMaxRows, m - row0);
     while (!gemv::smem_fits(rows, k)) --rows;
     const uint16_t* a = act + static_cast<size_t>(row0) * act_stride;

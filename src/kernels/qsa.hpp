@@ -127,13 +127,25 @@ void qsa_index_score(const uint16_t* q, int64_t q_row_stride, const int32_t* req
                      cudaStream_t stream, int64_t visible_pool_bound = -1, int select_k = 0);
 
 // One block per row: the select_k smallest keys of keys_ws[r, 0..visible)
-// (exact radix selection above 2048 pools, streaming top-k otherwise), with
+// (radix selection above 2048 pools or for a non-power-of-two select_k), with
 // pools expanded in ascending order and the row's incomplete tail appended; topk_out int32
 // [rows, max_selected] (-1 padded), out_counts [rows]. select_k <= 1024.
 // Rows with visible <= select_k emit all tokens directly without reading keys.
 void qsa_select_from_keys(const uint64_t* keys_ws, int64_t ws_stride, const int64_t* pos,
                           int rows, int select_k, int kpool, int max_selected,
                           int32_t* topk_out, int32_t* out_counts, cudaStream_t stream);
+
+// Exact prefill scoring and selection with one uint32 score per visible pool.
+// The workspace needs rows * visible_pool_bound scores. This non-negative
+// bound must cover every row. Pool ids are implicit and restored for ties.
+// When non-null, candidates needs rows * qsa_prefill_candidate_stride entries.
+int64_t qsa_prefill_candidate_stride(int64_t pools, int select_k);
+void qsa_prefill_index(const uint16_t* q, int64_t q_row_stride, const int32_t* req_ids,
+                       const int64_t* pos, int rows, const int32_t* block_tables,
+                       int blocks_per_request, const uint16_t* index_cache, int pools_per_block,
+                       int heads, int dim, int kpool, uint32_t* scores, int64_t visible_pool_bound,
+                       int select_k, int max_selected, int32_t* topk_out, int32_t* out_counts,
+                       cudaStream_t stream, bool pair_queries = false, uint64_t* candidates = nullptr);
 
 // Listed GQA attention partials: one block per (row, split, head group of
 // hpb heads sharing a kv head); q bf16 rows of local_heads x dim (row
@@ -155,6 +167,8 @@ void qsa_attn_partial(const uint16_t* q, int64_t q_row_stride, const uint16_t* k
 // 0 = serial, -1 = the default; heads_per_block (a divisor of the heads per
 // kv head, 0 = the default rule) and heads_per_warp (1..3, 0 = 1). Every
 // form is bitwise every other; only the default geometry is served.
+// FP8 scales are per head by default. With split_scales each half
+// of the head has its own scale, adjacent in the scale plane.
 void qsa_attn_partial_gather(const uint16_t* q, int64_t q_row_stride, const uint16_t* k_cache,
                       const uint16_t* v_cache, const int32_t* req_ids, const int32_t* topk,
                       int topk_stride, const int32_t* counts, int rows, int n_split,
@@ -162,7 +176,8 @@ void qsa_attn_partial_gather(const uint16_t* q, int64_t q_row_stride, const uint
                       const int32_t* block_tables, int blocks_per_request, float scale,
                       float* m_ws, float* l_ws, float* c_ws, cudaStream_t stream,
                       int async_gather, int heads_per_block, int heads_per_warp,
-                      const float* k_scale = nullptr, const float* v_scale = nullptr);
+                      const float* k_scale = nullptr, const float* v_scale = nullptr,
+                             bool split_scales = false);
 
 // Prefill variant with wider KV sharing and cooperative warp softmax at dim=256;
 // other dimensions use qsa_attn_partial. Identical split/tile arithmetic and
@@ -186,7 +201,7 @@ void qsa_attn_prefill_warp(const uint16_t* q, int64_t q_row_stride, const uint16
                            const int32_t* counts, int rows, int local_heads, int kv_heads, int block_tokens,
                            const int32_t* block_tables, int blocks_per_request, float scale, float* out,
                            cudaStream_t stream, const float* k_scale = nullptr,
-                           const float* v_scale = nullptr);
+                           const float* v_scale = nullptr, bool split_scales = false);
 
 // out[r, h * dim + d] = bf16(bf16(c[r, h, d]) x bf16(sigmoid(gate))) with
 // the gate of head h at gate + r * gate_row_stride + h * gate_head_stride.

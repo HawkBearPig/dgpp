@@ -86,7 +86,7 @@ __global__ __launch_bounds__(kLocalThreads) void pick_local_kernel(
     int vocab_begin, int rank, int world,
     const uint64_t* __restrict__ carry_digest, uint16_t* __restrict__ table,
     PickLocal* __restrict__ locals,
-    const PickVerdict* __restrict__ row_select, int source_row_stride) {
+    const PickVerdict* __restrict__ row_select, int source_row_stride, bool report_margin) {
   dgpp_pdl_wait();
   const int row = blockIdx.x;
   const int selected = row_select ? max(row_select[row].accepted - 1, 0) : 0;
@@ -127,8 +127,14 @@ __global__ __launch_bounds__(kLocalThreads) void pick_local_kernel(
 
   uint16_t* slot = table + (static_cast<size_t>(row) * world + rank) *
                                kPickSlotsPerRank;
-  encode_digits(slot, static_cast<uint64_t>(__float_as_uint(best.a.v)),
-                kPickLogitDigits);
+  // Six base-64 digits have four spare bits above the exact FP32 score.
+  // Carry the local gap in quarter-logit units without another fold.
+  uint64_t score = __float_as_uint(best.a.v);
+  if (report_margin) {
+    const float gap = fminf(15.f, fmaxf(0.f, rintf(4.f * (best.a.v - best.b.v))));
+    score |= static_cast<uint64_t>(gap) << 32;
+  }
+  encode_digits(slot, score, kPickLogitDigits);
   encode_digits(slot + kPickLogitDigits, static_cast<uint64_t>(best.a.id),
                 kPickIdDigits);
   if (row == 0)
@@ -165,19 +171,33 @@ __global__ void pick_verdict_kernel(const uint16_t* __restrict__ table,
                                     uint64_t* __restrict__ carry_digest,
                                     const int32_t* __restrict__ spans) {
   dgpp_pdl_wait();
+  float margin[kPickMaxRequests];
+  const bool one_per_request = rows == requests && rows_per_request == 1 && spans == nullptr;
   int32_t winners[kPickMaxRows];
   for (int r = 0; r < rows; ++r) {
     Pair best{0.0f, kNoId};
+    float runner = -INFINITY;
     for (int k = 0; k < world; ++k) {
       const uint16_t* slot =
           table + (static_cast<size_t>(r) * world + k) * kPickSlotsPerRank;
       Pair c;
-      c.v = __uint_as_float(
-          static_cast<uint32_t>(decode_digits(slot, kPickLogitDigits)));
+      const uint64_t score = decode_digits(slot, kPickLogitDigits);
+      c.v = __uint_as_float(static_cast<uint32_t>(score));
       c.id = static_cast<int32_t>(
           decode_digits(slot + kPickLogitDigits, kPickIdDigits));
-      if (k == 0 || before(c, best)) best = c;
+      if (k == 0 || before(c, best)) {
+        // The runner-up is the larger of the winning shard's second
+        // logit and the best logit from every other shard.
+        if (one_per_request) {
+          const float local = c.v - .25f * static_cast<float>(score >> 32);
+          runner = k == 0 ? local : fmaxf(best.v, local);
+        }
+        best = c;
+      } else if (one_per_request) {
+        runner = fmaxf(runner, c.v);
+      }
     }
+    if (one_per_request) margin[r] = fmaxf(0.f, best.v - runner);
     winners[r] = best.id;
   }
   int accepted[kPickMaxRequests];
@@ -222,6 +242,7 @@ __global__ void pick_verdict_kernel(const uint16_t* __restrict__ table,
     v.next = active[q] ? winners[row0 + accepted[q] - 1] : -1;
     for (int r = 0; r < rows_per_request; ++r)
       v.winners[r] = active[q] && r < rows_q ? winners[row0 + r] : -1;
+    v.draft_margin = one_per_request ? margin[q] : 0.f;
     v.digest = digest;
     v.digest_mismatch = digest_mismatch;
     for (int k = 0; k < world; ++k) v.peer_digests[k] = peer_digests[k];
@@ -259,7 +280,7 @@ void device_pick_local(const float* logits, int rows, int vocab_count,
   static_assert(kPickMaxWorld * kPickSlotsPerRank + 1 <= kLocalThreads);
   pick_local_kernel<<<rows, kLocalThreads, 0, stream>>>(
       logits, rows, vocab_count, vocab_begin, rank, world, carry_digest, table,
-      locals, row_select, /*source_row_stride=*/rows);
+      locals, row_select, /*source_row_stride=*/rows, false);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
@@ -267,7 +288,7 @@ void device_pick_local_batched(
     const float* logits, int rows, int vocab_count, int vocab_begin, int rank,
     int world, const uint64_t* carry_digest, uint16_t* table,
     PickLocal* locals, cudaStream_t stream,
-    const PickVerdict* row_select, int requests, int source_row_stride) {
+    const PickVerdict* row_select, int requests, int source_row_stride, bool report_margin) {
   check_shape(rows, world, rank, "glm_pick_local_batched");
   if (requests < 1 || requests > kPickMaxRequests)
     throw std::invalid_argument("glm_pick_local_batched: requests");
@@ -282,7 +303,7 @@ void device_pick_local_batched(
         "glm_pick_local_batched: vocab slice outside the 18-bit id encoding");
   pick_local_kernel<<<rows, kLocalThreads, 0, stream>>>(
       logits, rows, vocab_count, vocab_begin, rank, world, carry_digest, table,
-      locals, row_select, source_row_stride);
+      locals, row_select, source_row_stride, report_margin && rows == requests);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 

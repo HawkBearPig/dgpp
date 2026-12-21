@@ -805,8 +805,7 @@ void ErgoModel::enqueue_moe_exchange(const ErgoLayerResident& r, int T, const Wa
   const int32_t* out_units = gather_layout(out_map_, cols, T, rows.capture);
   moe_->enqueue_combine_cols(r.moe_w, routes_, squares_, T, out_wire_, out_units, stream_, positions);
   gather(out_wire_, out_map_, cols, T, rows.capture);
-  if (T >= kErgoWideMinRows && world_ == 4 && cfg_.hidden_size == 8192 && cols == 2048 && xl.out_piece == 2048 &&
-      !xl.out_heavy_until) {
+  if (world_ == 4 && cfg_.hidden_size == 8192 && cols == 2048 && xl.out_piece == 2048 && !xl.out_heavy_until) {
     ergo_branch_merge_cols4(out_wire_, out_units, max_tokens_, r.post_ffn_norm, r.ffn_gate.branch,
                             r.ffn_gate.residual, resid_, T, cfg_.rms_norm_eps, stream_);
     return;

@@ -26,7 +26,15 @@ struct BoundaryReducer {
 
   // One recorded reduce-scatter of contiguous token rows, or their dissemination after the owner combines them.
   virtual bool can_partition_tokens(int /*extra_graph_nodes*/) const { return false; }
+  // token_partition(buffer, 4, width, true) gathers four equal runs.
+  virtual bool can_gather_quarters() const { return false; }
   virtual bool token_partition(uint16_t*, int, int, bool) { return false; }
+
+  // A synchronous bulk reducer whose reduce-scatter and all-gather
+  // have the same owners. The caller settles outstanding folds and
+  // waits for the producing event before each exchange. Work queued
+  // after that event on unrelated rows can continue on the model stream.
+  virtual BoundaryReducer* prefill_shards() { return nullptr; }
 
   // An all-gather of `units` units of unit_elems bf16: on entry a rank holds
   // the units it owns, on return every rank holds all of them, bit for bit.
@@ -42,6 +50,12 @@ struct BoundaryReducer {
     return unit / (units / world);
   }
   virtual bool all_gather(uint16_t*, int /*units*/, size_t /*unit_elems*/) { return false; }
+
+  // Gather a shorter representation using the original row ownership.
+  // Both widths count 16-bit words. The payload is copied byte for byte.
+  virtual bool all_gather_packed(uint16_t*, int /*units*/, size_t /*unit_elems*/, size_t /*packed_elems*/) {
+    return false;
+  }
 
   // A rider: `elems` more bf16 elements folded by the SAME collective as the
   // staged partial, for a small payload that would otherwise be a collective
