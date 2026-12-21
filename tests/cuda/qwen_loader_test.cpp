@@ -6,9 +6,11 @@
 // byte formulas equal actual usage and the source-byte plan equals the
 // bytes read; the globals and the n-gram table slice; resident cache hits
 // and the image round trip; and a tampered hash buffer is refused.
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -16,6 +18,9 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+#include <fcntl.h>
+#include <unistd.h>
 
 #include <cuda_runtime.h>
 
@@ -28,6 +33,8 @@
 #include "models/qwen/binding.hpp"
 #include "models/qwen/config.hpp"
 #include "models/qwen/loader.hpp"
+#include "../common/scoped_env.hpp"
+#include "../common/temp_dir.hpp"
 #include "ngram_cache_fixture.hpp"
 #include "qwen_fixture.hpp"
 #include "resident_image_fixture.hpp"
@@ -773,6 +780,120 @@ DGPP_TEST(qwen_loader_resident_mode_and_image_round_trip) {
   }
   QwenLayerStream::set_resident_image_dir(saved);
   fs::remove_all(cache);
+}
+
+DGPP_TEST(qwen_loader_fp8_head_cache_round_trip_and_rebuild) {
+  dgpp::test::TempDir dir("qwen-fp8-head");
+  const auto checkpoint = dir.path() / "weights";
+  const auto cfg = qwenfx::tiny_qwen4_moe_config();
+  qwenfx::write_fixture_for(cfg, checkpoint.string());
+  imagefx::Cache<QwenLayerStream> cache(dir.path() / "cache");
+  struct RestoreDense {
+    bool dense_fp8 = QwenLayerStream::dense_weights_fp8();
+    ~RestoreDense() { QwenLayerStream::set_dense_weights_fp8(dense_fp8); }
+  } restore;
+  QwenLayerStream::set_dense_weights_fp8(true);
+
+  struct Head {
+    std::vector<uint8_t> codes, scales;
+    uint64_t reads;
+    bool operator==(const Head&) const = default;
+  };
+  const auto load = [&](bool enabled) {
+    dgpp::test::ScopedEnv flag("DGPP_QWEN_FP8_HEAD_CACHE", enabled ? "1" : "0");
+    QwenLayerStream stream(cfg, checkpoint.string(), 0, 1, dgpp::QwenResidency::Resident);
+    const auto& head = stream.load_globals().lm_head_fp8;
+    return Head{device_bytes(head.payload, static_cast<size_t>(head.rows) * head.cols),
+                device_bytes(head.scales, head.scale_bytes()), stream.source_bytes_read()};
+  };
+  const auto initial = load(true);
+  const auto check_hit = [&](const Head& expected) {
+    const auto hit = load(true);
+    require(hit.codes == expected.codes && hit.scales == expected.scales,
+            "cached head payload and scales remain bitwise identical");
+    require(hit.reads + hit.codes.size() * sizeof(uint16_t) == expected.reads,
+            "cache hit skips the BF16 head read");
+  };
+  check_hit(initial);
+  fs::path note;
+  for (const auto& entry : fs::directory_iterator(cache.dir))
+    if (entry.path().extension() == ".fp8-head-v2") note = entry.path();
+  require(!note.empty(), "first boot publishes the head note");
+  {
+    std::fstream blob(note, std::ios::binary | std::ios::in | std::ios::out);
+    blob.seekg(-1, std::ios::end);
+    const int tail = blob.get();
+    require(tail != EOF, "read the final byte");
+    blob.seekp(-1, std::ios::end);
+    blob.put(static_cast<char>(tail ^ 1));
+    require(bool(blob), "corrupt the head note");
+  }
+  require(load(true) == initial, "corrupt head rebuilt from checkpoint");
+  check_hit(initial);
+
+  // Change a row between the resident image's three samples, keeping
+  // even the file's mtime. A valid sidecar for the old head must miss.
+  const auto path = checkpoint / "model.safetensors";
+  const auto mtime = fs::last_write_time(path);
+  auto shard = dgpp::SafetensorsFile::open(path.string());
+  const auto sample = shard->payload_sample_fold();
+  const auto offset = shard->at("lm_head.weight").data_begin + 256 * cfg.hidden_size * sizeof(uint16_t);
+  shard.reset();
+  {
+    std::fstream file(path, std::ios::in | std::ios::out | std::ios::binary);
+    file.seekp(offset);
+    const std::vector<uint16_t> row(cfg.hidden_size, 0x4000);  // BF16 2
+    file.write(reinterpret_cast<const char*>(row.data()), row.size() * sizeof(uint16_t));
+    require(bool(file), "update the BF16 head");
+  }
+  fs::last_write_time(path, mtime);
+  require(dgpp::SafetensorsFile::open(path.string())->payload_sample_fold() == sample,
+          "head edit must escape the sampled identity");
+  const auto fresh = load(false);
+  require(fresh.codes != initial.codes, "edited head has a different FP8 encoding");
+  require(load(true) == fresh, "same-layout replacement must rebuild from the new head");
+  check_hit(fresh);
+}
+
+DGPP_TEST(qwen_loader_batched_fp8_experts_match_mapped_weights) {
+  dgpp::test::TempDir dir("qwen-fp8-expert-reads");
+  const auto cfg = qwenfx::tiny_qwen4_moe_config();
+  qwenfx::write_fixture_for(cfg, dir.path().string());
+
+  // Probe the fixture independently. A broken loader or a lost eligibility
+  // condition on a capable filesystem must fail this test, never skip it.
+  alignas(4096) char page[4096];
+  const int fd = ::open((dir.path() / "model.safetensors").c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
+  const ssize_t n = fd < 0 ? -1 : ::pread(fd, page, sizeof page, 0);
+  const int error = errno;
+  if (fd >= 0) ::close(fd);
+  if (n < 0 && (error == EINVAL || error == EOPNOTSUPP || error == ENOSYS))
+    dgpp::test::skip("fixture filesystem does not support aligned direct reads");
+  require(n == sizeof page, "could not probe direct I/O on the fixture");
+
+  struct RestoreCache {
+    std::string previous = QwenLayerStream::resident_image_dir();
+    ~RestoreCache() { QwenLayerStream::set_resident_image_dir(previous); }
+  } restore;
+  QwenLayerStream::set_resident_image_dir("");
+  const auto load = [&](bool direct) {
+    dgpp::test::ScopedEnv flag("DGPP_QWEN_EXPERT_DIRECT_READ", direct ? "1" : "0");
+    QwenLayerStream stream(cfg, dir.path().string(), 0, 1, dgpp::QwenResidency::Resident,
+                           dgpp::QwenHeadSharding::Full, /*resident_mtp=*/true);
+    stream.preload_if_requested(2);
+    std::vector<std::vector<uint8_t>> layers;
+    for (int layer = 0; layer < stream.max_layer(); ++layer) {
+      const auto& loaded = stream.load_layer(layer);
+      require((loaded.expert_direct_bytes > 0) == direct, "wrong expert read path for layer " + std::to_string(layer));
+      const auto [ptr, bytes] = stream.resident_layer_span(layer);
+      require(ptr != nullptr && bytes != 0, "layer is resident");
+      layers.push_back(device_bytes(ptr, bytes));
+    }
+    return std::pair{std::move(layers), stream.source_bytes_read()};
+  };
+  const auto mapped = load(false);
+  const auto batched = load(true);
+  require(mapped == batched, "batched expert reads match mapped layer bytes and source accounting");
 }
 
 DGPP_TEST(qwen_loader_rebuilds_rejected_resident_images) {

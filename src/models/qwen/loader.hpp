@@ -172,6 +172,7 @@ struct QwenLayerResident {
   QwenQsaResident qsa;  // QSA layers (the draft layer too)
   QwenMoeResident moe;
   QwenPleResident ple;  // the PLE layer only
+  uint64_t expert_direct_bytes = 0;  // accepted aligned reads, excluding mapped fallbacks
   size_t bytes = 0;
 };
 
@@ -316,7 +317,7 @@ struct QwenLoaderFamily {
   static bool discard_after_pack(const Expected& e);
   static void build_globals(const Config& c, const Geometry& geo, const LoaderTensorMap& tensors,
                             LayerBump& bump, GlobalsResident& out, uint64_t& source_bytes,
-                            uint64_t& verbatim_bytes, LoaderHeadSharding head);
+                            uint64_t& verbatim_bytes, LoaderHeadSharding head, const ResidentImage* image);
   static size_t globals_bytes(const Config& c, int rank, int world, LoaderHeadSharding head);
   static size_t extra_resident_bytes(const Config& c, int rank, int world);
   static size_t min_staging_bytes() { return size_t{256} << 20; }  // the table's chunked copy

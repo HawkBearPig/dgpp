@@ -30,7 +30,7 @@ struct TensorInfo;
 class QwenVisionEncoder {
  public:
   QwenVisionEncoder(const QwenVisionConfig& config, const std::string& checkpoint,
-                    cudaStream_t stream);
+                    cudaStream_t stream, cudaStream_t upload_stream = nullptr);
   ~QwenVisionEncoder();
   using Trace = std::function<void(const std::string&, const void*, size_t, DType)>;
   // One image's rows, in prompt order. Valid until the next encode().

@@ -47,6 +47,13 @@ struct TensorInfo {
   }
 };
 
+// A verbatim tensor copy that a loader can batch with nearby file ranges.
+// Destinations must be filled before packing or uploading the layer.
+struct RawTensorCopy {
+  const TensorInfo* tensor;
+  void* dst;
+};
+
 class SafetensorsFile {
  public:
   ~SafetensorsFile() { close_mapping(/*drop_page_cache=*/false); }
@@ -76,6 +83,18 @@ class SafetensorsFile {
     tensors_.clear();
   }
   bool mapped() const { return map_ != nullptr && map_ != MAP_FAILED; }
+
+  // Inspect the file that backs this mapping even if a symlink has moved
+  // or another checkpoint has since been installed at the same path.
+  bool mapped_stat(struct stat& st) const { return mapped() && ::fstat(fd_, &st) == 0; }
+
+  // Reopen the mapped inode with direct I/O, even if the checkpoint path
+  // was a symlink or was replaced after mapping. The caller owns the fd.
+  int open_direct() const {
+    if (!mapped()) return -1;
+    const std::string fd_path = "/proc/self/fd/" + std::to_string(fd_);
+    return ::open(fd_path.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
+  }
 
   // Streaming hints for a one-pass reader (the resident loader): ask the
   // kernel to read the tensor's pages ahead as one sequential burst

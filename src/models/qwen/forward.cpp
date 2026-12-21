@@ -12,8 +12,10 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <cmath>
 #include <fstream>
+#include <future>
 #include <numeric>
 #include <sstream>
 #include <stdexcept>
@@ -116,7 +118,29 @@ QwenModel::QwenModel(const QwenTextConfig& cfg, const std::string& checkpoint_di
   loader_.set_reader_stream(stream_);
   const int H = cfg_.hidden_size, W = cfg_.hc_count * H;
   globals_ = loader_.load_globals();
-  loader_.preload_if_requested(loader_preload_threads());
+  const int preload_threads = loader_preload_threads();
+  {
+    std::future<std::unique_ptr<QwenVisionEncoder>> vision_load;
+    const char* flag = std::getenv("DGPP_QWEN_VISION_OVERLAP");
+    if (flag && std::strcmp(flag, "1") == 0 && cfg_.vision && tp_world == 1 &&
+        preload_threads > 1 && loader_.has_preload_image()) {
+      int device = 0;
+      DGPP_CUDA_OK(cudaGetDevice(&device));
+      DGPP_LOG_INFO("qwen: loading vision alongside resident text layers");
+      // The future joins even if text preload throws. The encoder only
+      // uses this extra stream for its synchronous startup uploads.
+      vision_load = std::async(std::launch::async, [&, device] {
+        DGPP_CUDA_OK(cudaSetDevice(device));
+        cudaStream_t upload = nullptr;
+        DGPP_CUDA_OK(cudaStreamCreateWithFlags(&upload, cudaStreamNonBlocking));
+        const std::unique_ptr<std::remove_pointer_t<cudaStream_t>, decltype(&cudaStreamDestroy)>
+            owner(upload, cudaStreamDestroy);
+        return std::make_unique<QwenVisionEncoder>(*cfg_.vision, checkpoint_dir, stream_, upload);
+      });
+    }
+    loader_.preload_if_requested(preload_threads);
+    if (vision_load.valid()) vision_ = vision_load.get();
+  }
   // The generic session core (engine/session_model.hpp) over this family's
   // geometry: the pool's 64-token blocks, snapshots at pool boundaries,
   // the draft block's hyper-state window.
@@ -338,7 +362,8 @@ QwenModel::QwenModel(const QwenTextConfig& cfg, const std::string& checkpoint_di
   // The tower is replicated (it runs only on image prefills, never inside a
   // captured graph), so its weights are this rank's own copy and its digest
   // belongs to the boot identity like any other global.
-  if (cfg_.vision) vision_ = std::make_unique<QwenVisionEncoder>(*cfg_.vision, checkpoint_dir, stream_);
+  if (cfg_.vision && !vision_)
+    vision_ = std::make_unique<QwenVisionEncoder>(*cfg_.vision, checkpoint_dir, stream_);
   if (globals_.lm_head_packed.layout == kPackedLayoutPlanes8 || globals_.draft_head_packed.packed != nullptr) {
     head_ab_ = dev_alloc<float>(static_cast<size_t>(kPackqHeadChunkRows) * static_cast<size_t>(lm_vocab_count_));
     head_lo_ = dev_alloc<int32_t>(kPackqHeadBatchRows);
@@ -575,7 +600,10 @@ QwenModel::MemoryPlan QwenModel::plan_memory(const QwenTextConfig& cfg, int max_
     if (!cfg.dflash_attention_mix) plan.add("dflash2 tap staging", M * H * 2);
   }
   if (cfg.vision) {
-    plan.add("vision tower weights (bf16, replicated)", cfg.vision->weight_bytes());
+    const auto upload = cfg.vision->weight_upload();
+    plan.add("vision tower weights (bf16, replicated)", upload.device_bytes);
+    if (upload.staging_bytes)
+      plan.add("vision weight staging (pinned host, startup only)", 0, upload.staging_bytes);
     plan.add("vision workspace (patches, attention tiles, staged image rows)",
              cfg.vision->workspace_bytes());
   }

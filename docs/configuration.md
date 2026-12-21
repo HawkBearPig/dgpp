@@ -872,6 +872,38 @@ worker. With `engine.bf16_weights` set to `bf12`, GLM-DSA packs and releases
 one worker batch at a time. MiMo and GLM-4 keep their existing per-layer
 packing during graph preparation.
 
+The following four Qwen startup options are off by default. Set them in
+the server environment before launch. Each requires the value `1`.
+
+For single-rank Qwen4 FP8 startups without a resident image, set
+`DGPP_QWEN_EXPERT_DIRECT_READ=1` with `DGPP_RESIDENT_CACHE=off` to read routed
+expert weights and their F32 scales in aligned chunks of up to 16 MiB. Each
+preload worker can issue one read at a time. Unavailable direct reads fall
+back to the mapped checkpoint. A warm Linux page cache may
+be faster than reading those bytes from disk again.
+
+For single-rank Qwen4 with `engine.dense_weights=fp8` and a resident image,
+set `DGPP_QWEN_FP8_HEAD_CACHE=1` in the server environment to cache the
+converted FP8 output head and its scales in a checksum-verified sidecar.
+The first boot builds the sidecar. Reuse requires the same source path,
+device, inode, size, modification and change timestamps, and tensor range.
+Keep the checkpoint immutable while loading. When replacing weights in
+place, clear the [resident image and its notes](operations.md#the-resident-image-cache)
+because the layer cache samples each shard.
+
+Set `DGPP_QWEN_VISION_BATCH_UPLOAD=1` to pack vision weights into one
+aligned device allocation and upload them through a reusable pinned host
+buffer of up to 32 MiB per rank. This works with the shared Qwen vision
+encoder, including Qwen3.5 and multi-rank deployments. By default each
+tensor has its own allocation and upload.
+
+Set `DGPP_QWEN_VISION_OVERLAP=1` to load the vision
+tower alongside text-layer preload on single-rank Qwen4. This requires
+`DGPP_PRELOAD_THREADS` of at least two and a resident image containing
+every layer the server will preload. The built-in draft layer is required
+only when MTP is enabled. The server waits for both loaders before serving
+requests.
+
 The native binary accepts these keys in `node_env`: `DGPP_ROCE_DEVICES`,
 `DGPP_ROCE_GID_INDICES`, `DGPP_ROCE_PEER_DEVICES` (as `RANK=DEVICE[@GID]`: the
 launcher writes each peer's rank in place of its node name), `HF_HUB_CACHE`, `DGPP_RESIDENT_CACHE_DIR`,

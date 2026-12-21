@@ -1,4 +1,5 @@
 #include "models/qwen/loader.hpp"
+#include "models/qwen/expert_reader.hpp"
 #include "kernels/packq_head.hpp"
 
 #include "loaders/fp8_quant.hpp"
@@ -19,7 +20,9 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <numeric>
+#include <optional>
 #include <stdexcept>
 
 #include <initializer_list>
@@ -36,6 +39,31 @@ namespace {
 bool ends_with(const std::string& s, const char* suffix) {
   const size_t n = std::strlen(suffix);
   return s.size() >= n && s.compare(s.size() - n, n, suffix) == 0;
+}
+
+bool direct_expert_reads_enabled() {
+  const char* flag = std::getenv("DGPP_QWEN_EXPERT_DIRECT_READ");
+  return flag && std::strcmp(flag, "1") == 0 && QwenLayerStream::resident_image_dir().empty();
+}
+
+// The resident image samples a few windows in each shard. A fine-tune
+// confined to lm_head can miss every window. Bind the converted head to
+// its exact source extent and mapped file version, as for the n-gram cache.
+std::optional<uint64_t> head_revision(const TensorInfo& head) {
+  struct stat st{};
+  if (!head.owner || !head.owner->mapped_stat(st) || !S_ISREG(st.st_mode) ||
+      st.st_size < 0 || static_cast<uint64_t>(st.st_size) != head.owner->map_size())
+    return std::nullopt;
+  const auto& path = head.owner->path();
+  uint64_t h = fnv1a(path.data(), path.size(), 1469598103934665603ull);
+  h = fnv_mix(h, st.st_dev);
+  h = fnv_mix(h, st.st_ino);
+  h = fnv_mix(h, st.st_size);
+  h = fnv_mix(h, st.st_mtim.tv_sec);
+  h = fnv_mix(h, st.st_mtim.tv_nsec);
+  h = fnv_mix(h, st.st_ctim.tv_sec);
+  h = fnv_mix(h, st.st_ctim.tv_nsec);
+  return fnv_mix(fnv_mix(h, head.data_begin), head.data_end);
 }
 
 // The replicated set (rank-invariant reads at world > 1): the gated
@@ -1007,12 +1035,23 @@ struct QwenLoaderFamily::Builder : WeightBuilder<QwenExpectedTensor> {
     if (ue8m0 && geo.scale_block != 128)
       fail("engine.prefill_fp8_experts requires the experts' 128x128 scale grid (this geometry re-blocks it at " +
            std::to_string(geo.scale_block) + ")");
+    // World one takes the whole 128x128-block matrices and their F32 scale
+    // grids verbatim. Other geometries and conversions keep their slice path.
+    const bool batched_reads = copy && one_pass_sources && geo.world == 1 &&
+                               cfg.experts_fp8_f32_scales && geo.scale_block == 128 &&
+                               !ue8m0 && direct_expert_reads_enabled();
+    std::vector<RawTensorCopy> copies;
+    if (batched_reads) copies.reserve(static_cast<size_t>(E) * 6);
     for (int e = 0; e < E; ++e) {
       const std::string ep = p + "experts." + std::to_string(e) + ".";
       if (ue8m0) {
         m.experts[static_cast<size_t>(e) * 3 + 0] = load_quant_rows_ue8m0(ep + "gate_proj.weight", r * I, I);
         m.experts[static_cast<size_t>(e) * 3 + 1] = load_quant_rows_ue8m0(ep + "up_proj.weight", r * I, I);
         m.experts[static_cast<size_t>(e) * 3 + 2] = load_quant_cols_ue8m0(ep + "down_proj.weight", r * I, I);
+      } else if (batched_reads) {
+        m.experts[static_cast<size_t>(e) * 3 + 0] = load_quant(ep + "gate_proj.weight", &copies);
+        m.experts[static_cast<size_t>(e) * 3 + 1] = load_quant(ep + "up_proj.weight", &copies);
+        m.experts[static_cast<size_t>(e) * 3 + 2] = load_quant(ep + "down_proj.weight", &copies);
       } else {
         m.experts[static_cast<size_t>(e) * 3 + 0] =
             load_quant_rows(ep + "gate_proj.weight", r * I, I, geo.scale_block);
@@ -1021,6 +1060,20 @@ struct QwenLoaderFamily::Builder : WeightBuilder<QwenExpectedTensor> {
         m.experts[static_cast<size_t>(e) * 3 + 2] =
             load_quant_cols(ep + "down_proj.weight", r * I, I, geo.scale_block);
       }
+    }
+    if (batched_reads) {
+      const auto stats = qwen_detail::read_expert_weights(
+          copies, [](const SafetensorsFile& shard) { return shard.open_direct(); });
+      out.expert_direct_bytes = stats.direct_bytes;
+      if (stats.reads) {
+        static const bool logged = [] {
+          DGPP_LOG_INFO("qwen loader: reading FP8 routed experts in aligned chunks up to 16 MiB");
+          return true;
+        }();
+        (void)logged;
+      }
+      DGPP_LOG_DEBUG("qwen loader: expert layer read: {} direct calls, {} direct bytes, {} mapped fallback bytes",
+                    stats.reads, stats.direct_bytes, stats.mapped_bytes);
     }
   }
 
@@ -1403,7 +1456,8 @@ void QwenLoaderFamily::after_restore(const QwenTextConfig& cfg, int layer,
 void QwenLoaderFamily::build_globals(const QwenTextConfig& cfg_, const QwenLocalGeometry& geo_,
                                      const LoaderTensorMap& tensors_, LayerBump& bump,
                                      QwenGlobalsResident& globals_, uint64_t& source_bytes_,
-                                     uint64_t& verbatim_bytes_, LoaderHeadSharding head_) {
+                                     uint64_t& verbatim_bytes_, LoaderHeadSharding head_,
+                                     const ResidentImage* image) {
   LayerBump* globals_bump_ = &bump;
   auto lookup = [&](const std::string& name) -> const TensorInfo& {
     auto it = tensors_.find(name);
@@ -1552,13 +1606,39 @@ void QwenLoaderFamily::build_globals(const QwenTextConfig& cfg_, const QwenLocal
       QuantMatrix q;
       q.rows = count;
       q.cols = H;
-      q.payload = static_cast<const uint8_t*>(globals_bump_->alloc(static_cast<size_t>(count) * H));
-      q.scales = static_cast<const float*>(globals_bump_->alloc(
-          static_cast<size_t>(fp8_quant::scale_rows(count)) * fp8_quant::scale_cols(H) * 4));
-      fp8_quant::encode_block128(static_cast<const uint16_t*>(t.data) + static_cast<size_t>(begin) * H,
-                                 static_cast<size_t>(H), count, H,
-                                 globals_bump_->host(const_cast<uint8_t*>(q.payload)),
-                                 globals_bump_->host(const_cast<float*>(q.scales)));
+      const size_t payload_bytes = static_cast<size_t>(count) * H;
+      const size_t scale_bytes = static_cast<size_t>(fp8_quant::scale_rows(count)) *
+                                 fp8_quant::scale_cols(H) * sizeof(float);
+      auto* payload = static_cast<uint8_t*>(bump.alloc(payload_bytes));
+      auto* scales = static_cast<float*>(bump.alloc(scale_bytes));
+      q.payload = payload;
+      q.scales = scales;
+      uint8_t* host_payload = bump.host(payload);
+      float* host_scales = bump.host(scales);
+      const char* flag = std::getenv("DGPP_QWEN_FP8_HEAD_CACHE");
+      const bool cache_head = image && geo_.world == 1 && flag && std::strcmp(flag, "1") == 0;
+      const auto revision = cache_head ? head_revision(t) : std::nullopt;
+      constexpr const char* note = "fp8-head-v2";
+      const size_t cached_bytes = align_up_256(payload_bytes) + align_up_256(scale_bytes);
+      if (revision && image->read_note(note, host_payload, cached_bytes, revision) &&
+          head_revision(t) == revision) {
+        DGPP_LOG_INFO("qwen loader: restored FP8 output head from {}", image->path());
+      } else {
+        fp8_quant::encode_block128(static_cast<const uint16_t*>(t.data) + static_cast<size_t>(begin) * H,
+                                  static_cast<size_t>(H), count, H, host_payload, host_scales);
+        source_bytes_ += static_cast<size_t>(count) * row_bytes;
+        if (revision && head_revision(t) == revision) {
+          std::memset(host_payload + payload_bytes, 0, align_up_256(payload_bytes) - payload_bytes);
+          std::memset(reinterpret_cast<uint8_t*>(host_scales) + scale_bytes, 0,
+                      align_up_256(scale_bytes) - scale_bytes);
+          try {
+            image->write_note(note, host_payload, cached_bytes, revision);
+            DGPP_LOG_INFO("qwen loader: cached FP8 output head beside {}", image->path());
+          } catch (const std::exception& e) {
+            DGPP_LOG_WARN("qwen loader: could not cache FP8 output head ({})", e.what());
+          }
+        }
+      }
       globals_.lm_head_fp8 = q;
     } else {
       uint16_t* dst = static_cast<uint16_t*>(globals_bump_->alloc(static_cast<size_t>(count) * row_bytes));
@@ -1567,8 +1647,8 @@ void QwenLoaderFamily::build_globals(const QwenTextConfig& cfg_, const QwenLocal
                   static_cast<size_t>(count) * row_bytes);
       if (head_ == LoaderHeadSharding::Full) verbatim_bytes_ += static_cast<size_t>(count) * row_bytes;
       globals_.lm_head = dst;
+      source_bytes_ += static_cast<size_t>(count) * row_bytes;
     }
-    source_bytes_ += static_cast<size_t>(count) * row_bytes;
     globals_.lm_vocab_begin = begin;
     globals_.lm_vocab_count = count;
   }

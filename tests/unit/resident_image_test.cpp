@@ -181,6 +181,53 @@ DGPP_TEST(resident_image_read_failure_rebuilds_without_reopening) {
   require(output == fixture.payload, "replacement blob bytes match");
 }
 
+DGPP_TEST(resident_image_checked_notes_reject_stale_torn_and_corrupt_bytes) {
+  VerifyEnvironment environment;
+  ::setenv("DGPP_RESIDENT_CACHE_VERIFY", "0", 1);  // only opts out for layers
+  Fixture fixture;
+  auto image = dgpp::ResidentImage::open_for(fixture.dir.string(), kKey, 2, 17, nullptr);
+  auto path = fixture.path;
+  path.replace_extension("checked");
+  std::mt19937_64 rng(244);
+  for (const size_t bytes : {1, 7, 8, 9, 255, 256, 257, 4095, 4096, 4097}) {
+    const uint64_t revision = bytes == 1 ? 0 : rng();
+    std::vector<uint8_t> src(bytes), dst(bytes);
+    for (auto& b : src) b = static_cast<uint8_t>(rng());
+    image->write_note("checked", src.data(), bytes, revision);
+    const auto read = [&] { return image->read_note("checked", dst.data(), bytes, revision); };
+    require(read() && src == dst, "checked note round trip");
+    require(!image->read_note("checked", dst.data(), bytes, revision ^ 1), "wrong source version");
+    require(!image->read_note("checked", dst.data(), bytes), "unchecked reader rejects header");
+    const size_t size = fs::file_size(path);
+    std::fstream file(path, std::ios::in | std::ios::out | std::ios::binary);
+    for (size_t offset : {size_t{0}, size - bytes - 1, size - bytes + rng() % bytes, size - 1}) {
+      file.seekg(offset);
+      const int old = file.get();
+      require(old != EOF, "read checked note byte");
+      file.seekp(offset);
+      file.put(static_cast<char>(old ^ (1 << (rng() % 8)))).flush();
+      require(!read(), "changed header or payload must miss");
+      file.seekp(offset);
+      file.put(static_cast<char>(old)).flush();
+      require(read() && src == dst, "repaired checked note");
+    }
+    file.close();
+    fs::resize_file(path, size + 1);
+    require(!read(), "trailing bytes must miss");
+    fs::resize_file(path, rng() % size);
+    require(!read(), "truncated note must miss");
+  }
+  // Even when an orphan note survives rebuilding the image, its checkpoint
+  // identity must still match.
+  image->write_note("checked", fixture.payload.data(), fixture.payload.size(), 42);
+  image.reset();
+  fs::remove(fixture.path);
+  fs::remove(fs::path(fixture.path).replace_extension("payload"));
+  image = dgpp::ResidentImage::open_for(fixture.dir.string(), kKey, 2, 18, nullptr);
+  require(!image->read_note("checked", fixture.payload.data(), fixture.payload.size(), 42),
+          "different checkpoint with the same source revision");
+}
+
 DGPP_TEST(resident_image_concurrent_capture_and_reopen) {
   constexpr int layers = 32;
   Fixture fixture(layers);

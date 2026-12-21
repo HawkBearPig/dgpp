@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -44,6 +45,7 @@ struct QwenVisionConfig {
   static constexpr double kRopeTheta = 10000.0;
   // The 2304-row table is a 48x48 grid.
   static constexpr int kPositionGrid = 48;
+  static constexpr size_t kWeightAlignment = 256;
 
   int depth = 27, hidden = 1152, heads = 16, intermediate = 4304, output = 2560;
   int num_position_embeddings = 2304;
@@ -152,6 +154,22 @@ struct QwenVisionConfig {
                 static_cast<size_t>(depth) * (4 * h * h + 2 * h * i + 9 * h + i) +
                 // merger norm (2 x h), fc1 [m, m] + [m], fc2 [o, m] + [o]
                 2 * h + m * m + m + o * m + o);
+  }
+
+  struct WeightUpload {
+    size_t device_bytes;
+    size_t staging_bytes;
+  };
+
+  // Both the memory plan and the encoder consult this before allocating.
+  // Preserve the per-tensor device allocations unless explicitly enabled.
+  WeightUpload weight_upload() const {
+    const char* flag = std::getenv("DGPP_QWEN_VISION_BATCH_UPLOAD");
+    if (!flag || std::string_view(flag) != "1") return {weight_bytes(), 0};
+    // Three patch/position tensors, twelve per block, six for the merger.
+    const size_t tensors = 3 + static_cast<size_t>(depth) * 12 + 6;
+    const size_t arena = weight_bytes() + tensors * (kWeightAlignment - 1);
+    return {arena, std::min(arena, size_t{32} << 20)};
   }
 
   size_t attention_score_bytes() const {
