@@ -18,6 +18,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -28,6 +29,7 @@
 
 #include "common/cuda_check.hpp"
 #include "common/dtypes.hpp"
+#include "common/log.hpp"
 #include "kernels/gemm.hpp"
 #include "kernels/qwen_vision.hpp"
 #include "loaders/safetensors.hpp"
@@ -174,7 +176,7 @@ struct QwenVisionEncoder::Impl {
   QwenVisionConfig c;
   cudaStream_t stream;
   CublasLtGemm gemm;
-  Buffer weight_storage;
+  std::deque<Buffer> weight_storage;  // Per tensor by default, one arena for batched uploads.
   std::map<std::string, const uint16_t*> weights;
   uint64_t hash = 14695981039346656037ull;
   // rgb, patchified input, residual/normalized/projected, head-major q/k/v
@@ -211,15 +213,20 @@ struct QwenVisionEncoder::Impl {
       if (!file) file = SafetensorsFile::open((dir / it->second).string());
       return file->at("model.visual." + name);
     };
-    // Pack checkpoint bytes into an aligned device arena. Upload full
-    // staging batches, waiting only before reusing their pinned buffer.
-    weight_storage.resize(c.weight_storage_bytes());
-    const size_t capacity = c.weight_staging_bytes();
+    const auto allocate = [&](size_t bytes) {
+      auto& buffer = weight_storage.emplace_back();
+      buffer.resize(bytes);
+      return static_cast<uint8_t*>(buffer.p);
+    };
+    const auto [storage_bytes, capacity] = c.weight_upload();
+    auto* const device = capacity ? allocate(storage_bytes) : nullptr;
     void* pinned = nullptr;
-    DGPP_CUDA_OK(cudaMallocHost(&pinned, capacity));
+    if (capacity) {
+      DGPP_CUDA_OK(cudaMallocHost(&pinned, capacity));
+    }
     std::unique_ptr<void, decltype(&cudaFreeHost)> staging(pinned, cudaFreeHost);
     auto* const host = static_cast<uint8_t*>(staging.get());
-    auto* const device = static_cast<uint8_t*>(weight_storage.p);
+    if (capacity) DGPP_LOG_INFO("qwen vision: batching weight uploads with {} bytes of pinned staging", capacity);
     size_t uploaded = 0, staged = 0;
     const auto flush = [&] {
       if (staged == 0) return;
@@ -239,21 +246,29 @@ struct QwenVisionEncoder::Impl {
       }
     };
     const auto store = [&](const std::string& name, const void* data, size_t nbytes) {
-      const size_t used = uploaded + staged;
-      constexpr size_t align = QwenVisionConfig::kWeightAlignment;
-      const size_t offset = (used + align - 1) & ~(align - 1);
-      if (offset > weight_storage.bytes || nbytes > weight_storage.bytes - offset)
-        throw std::logic_error("Qwen vision: weight storage is too small");
       const auto* bytes = static_cast<const uint8_t*>(data);
-      append(nullptr, offset - used);
-      append(bytes, nbytes);
+      uint8_t* dst;
+      if (device) {
+        const size_t used = uploaded + staged;
+        constexpr size_t align = QwenVisionConfig::kWeightAlignment;
+        const size_t offset = (used + align - 1) & ~(align - 1);
+        if (offset > storage_bytes || nbytes > storage_bytes - offset)
+          throw std::logic_error("Qwen vision: weight storage is too small");
+        append(nullptr, offset - used);
+        append(bytes, nbytes);
+        dst = device + offset;
+      } else {
+        dst = allocate(nbytes);
+        DGPP_CUDA_OK(cudaMemcpyAsync(dst, data, nbytes, cudaMemcpyHostToDevice, upload_stream));
+        DGPP_CUDA_OK(cudaStreamSynchronize(upload_stream));
+      }
       // Keep the digest in the existing logical tensor order, excluding
       // arena padding, and hash the widened bytes for quantized weights.
       for (size_t i = 0; i < nbytes; ++i) {
         hash ^= bytes[i];
         hash *= 1099511628211ull;
       }
-      weights.emplace(name, reinterpret_cast<const uint16_t*>(device + offset));
+      weights.emplace(name, reinterpret_cast<const uint16_t*>(dst));
     };
     const auto load = [&](const std::string& name, std::vector<int64_t> shape) {
       const auto& tensor = fetch(name);

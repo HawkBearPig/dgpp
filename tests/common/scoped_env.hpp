@@ -12,7 +12,8 @@ class ScopedEnv {
  public:
   ScopedEnv(const char* name, const char* value) : name_(name) {
     if (const char* old = std::getenv(name)) previous_ = old;
-    if (::setenv(name, value, 1) != 0) throw std::runtime_error("cannot set " + name_);
+    if ((value ? ::setenv(name, value, 1) : ::unsetenv(name)) != 0)
+      throw std::runtime_error("cannot set " + name_);
   }
   ~ScopedEnv() {
     if (previous_) ::setenv(name_.c_str(), previous_->c_str(), 1);

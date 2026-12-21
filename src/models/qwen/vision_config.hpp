@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -155,14 +156,20 @@ struct QwenVisionConfig {
                 2 * h + m * m + m + o * m + o);
   }
 
-  size_t weight_storage_bytes() const {
+  struct WeightUpload {
+    size_t device_bytes;
+    size_t staging_bytes;
+  };
+
+  // Both the memory plan and the encoder consult this before allocating.
+  // Preserve the per-tensor device allocations unless explicitly enabled.
+  WeightUpload weight_upload() const {
+    const char* flag = std::getenv("DGPP_QWEN_VISION_BATCH_UPLOAD");
+    if (!flag || std::string_view(flag) != "1") return {weight_bytes(), 0};
     // Three patch/position tensors, twelve per block, six for the merger.
     const size_t tensors = 3 + static_cast<size_t>(depth) * 12 + 6;
-    return weight_bytes() + tensors * (kWeightAlignment - 1);
-  }
-
-  size_t weight_staging_bytes() const {
-    return std::min(weight_storage_bytes(), size_t{32} << 20);
+    const size_t arena = weight_bytes() + tensors * (kWeightAlignment - 1);
+    return {arena, std::min(arena, size_t{32} << 20)};
   }
 
   size_t attention_score_bytes() const {
