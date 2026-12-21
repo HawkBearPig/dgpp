@@ -938,6 +938,7 @@ DGPP_TEST(qsa_index_large_paged_pools_match_every_host_key_and_token) {
     const auto got_counts = down<int32_t>(counts, rows);
     DevBuf compact_keys(size_t(rows) * pools * sizeof(uint32_t));
     DevBuf candidates(size_t(rows) * dgpp::qsa_prefill_candidate_stride(pools, select_k) * sizeof(uint64_t));
+    DGPP_CUDA_OK(cudaMemsetAsync(compact_keys.p, 0xff, compact_keys.bytes, stream));
     // A missing write must not inherit the reference selection.
     DGPP_CUDA_OK(cudaMemsetAsync(selected.p, 0xa5, selected.bytes, stream));
     DGPP_CUDA_OK(cudaMemsetAsync(counts.p, 0xa5, counts.bytes, stream));
@@ -968,6 +969,10 @@ DGPP_TEST(qsa_index_large_paged_pools_match_every_host_key_and_token) {
       for (int p = visible; p < stride; ++p)
         require(got_keys[size_t(r) * stride + p] == UINT64_MAX,
                 "score overwrote an invisible pool");
+      const int scored = visible > select_k ? visible : 0;
+      for (int p = scored; p < pools; ++p)
+        require(got_scores[size_t(r) * pools + p] == UINT32_MAX,
+                "compact scorer wrote to a skipped pool");
       std::vector<int32_t> ids, tokens;
       dgpp::qwen_ref::qsa_select(scores, select_k, ids);
       if (pos[r] >= 0) dgpp::qwen_ref::qsa_expand(ids, pos[r], kpool, tokens);
@@ -991,9 +996,8 @@ DGPP_TEST(qsa_index_large_paged_pools_match_every_host_key_and_token) {
     }
     cudaGraphExecDestroy(exec);
     cudaGraphDestroy(graph);
-    std::printf(
-        "[ .. ] %d pools, 64-token permuted paging: every key/token and graph replay exact\n",
-        pools);
+    std::printf("[ .. ] %d pools, %d-token permuted paging: every key/token and graph replay exact\n",
+                pools, ppb * kpool);
   }
 }
 
@@ -1042,6 +1046,67 @@ DGPP_TEST(qsa_prefill_rejects_invalid_geometry_before_scoring) {
   check(4096, 16, 4, 0, "select_k");
 }
 
+DGPP_TEST(qsa_prefill_seeded_partition_edges_match_host) {
+  // One positive query component gives an independent ordering oracle.
+  // Repeated key values force ties across the partition boundary.
+  constexpr int rows = 5, dim = 128, guard = 8;
+  constexpr int budgets[] = {3, 127, 384, 511, 512, 1023, 1024};
+  constexpr int bounds[] = {2048, 2049, 16385, 65536, 65537, 66047, 66049};
+  cudaStream_t stream = test_stream();
+  for (int seed = 0; seed < 28; ++seed) {
+    std::mt19937 rng(24100 + seed);
+    const int k = budgets[seed % 7], pools = bounds[(seed + seed / 7) % 7];
+    const int ppb = seed % 2 ? 16 : 15, blocks = (pools + ppb - 1) / ppb;
+    const int kpool = 2 + rng() % 5, width = k * kpool + kpool - 1;
+    const int heads = 1 + rng() % 4, stride = heads * dim + (seed % 4 == 1 ? 1 : 0);
+    std::vector<int32_t> table(blocks);
+    std::iota(table.begin(), table.end(), 0);
+    std::shuffle(table.begin(), table.end(), rng);
+    std::vector<uint16_t> cache(size_t(blocks) * ppb * dim), q(rows * stride);
+    std::vector<float> scores(pools);
+    for (int p = 0; p < pools; ++p) {
+      scores[p] = float(rng() % 64);
+      cache[(table[p / ppb] * ppb + p % ppb) * dim] = float_to_bf16_bits(scores[p]);
+    }
+    std::vector<int64_t> pos{-1, k * kpool, (k + 1) * kpool - 1,
+                             int64_t(pools) * kpool - 2, int64_t(pools) * kpool - 1};
+    std::shuffle(pos.begin(), pos.end() - 1, rng);
+    for (int r = 0; r < rows; ++r) q[r * stride + (heads - 1) * dim] = float_to_bf16_bits(1.f);
+    DevBuf dc = up(cache), dq = up(q), dt = up(table), dp = up(pos);
+    DevBuf dr = up(std::vector<int32_t>(rows, 0));
+    // Pack the two regions as in QwenQsaLayer, including odd score counts.
+    const bool partition = seed % 4 >= 2;
+    const size_t words = (size_t(rows) * pools + 1) / 2;
+    const size_t extra = partition ? rows * dgpp::qsa_prefill_candidate_stride(pools, k) : 0;
+    DevBuf ws((words + extra + 2 * guard) * sizeof(uint64_t));
+    DevBuf selected(rows * width * sizeof(int32_t)), counts(rows * sizeof(int32_t));
+    DGPP_CUDA_OK(cudaMemsetAsync(ws.p, 0xff, ws.bytes, stream));
+    DGPP_CUDA_OK(cudaMemsetAsync(selected.p, 0xa5, selected.bytes, stream));
+    DGPP_CUDA_OK(cudaMemsetAsync(counts.p, 0xa5, counts.bytes, stream));
+    auto* base = mptr<uint64_t>(ws) + guard;
+    dgpp::qsa_prefill_index(ptr<uint16_t>(dq), stride, ptr<int32_t>(dr), ptr<int64_t>(dp), rows,
+                            ptr<int32_t>(dt), blocks, ptr<uint16_t>(dc), ppb, heads, dim, kpool,
+                            reinterpret_cast<uint32_t*>(base), pools, k, width, mptr<int32_t>(selected),
+                            mptr<int32_t>(counts), stream, seed % 4 != 0, partition ? base + words : nullptr);
+    DGPP_CUDA_OK(cudaStreamSynchronize(stream));
+    const auto got = down<int32_t>(selected, rows * width), lengths = down<int32_t>(counts, rows);
+    const auto scratch = down<uint64_t>(ws, ws.bytes / sizeof(uint64_t));
+    const std::string tag = " at seed " + std::to_string(seed);
+    for (int i = 0; i < guard; ++i)
+      require(scratch[i] == UINT64_MAX && scratch[scratch.size() - 1 - i] == UINT64_MAX,
+              "prefill workspace guard changed" + tag);
+    for (int r = 0; r < rows; ++r) {
+      const size_t visible = (pos[r] + 1) / kpool;
+      std::vector<int32_t> ids, tokens;
+      dgpp::qwen_ref::qsa_select(std::vector<float>(scores.begin(), scores.begin() + visible), k, ids);
+      if (pos[r] >= 0) dgpp::qwen_ref::qsa_expand(ids, pos[r], kpool, tokens);
+      require(lengths[r] == int(tokens.size()), "wrong prefill count" + tag);
+      tokens.resize(width, -1);
+      require(std::equal(tokens.begin(), tokens.end(), got.begin() + r * width), "wrong prefill ids" + tag);
+    }
+  }
+}
+
 DGPP_TEST(qsa_select_long_ties_boundaries_and_graph_shape_changes) {
   constexpr int rows = 8, stride = 131073, kpool = 4;
   cudaStream_t stream = test_stream();
@@ -1049,7 +1114,7 @@ DGPP_TEST(qsa_select_long_ties_boundaries_and_graph_shape_changes) {
   const std::vector<int> visible{0, 511, 512, 2048, 2049, 65322, 131071, stride};
   std::vector<int64_t> pos(rows);
   DevBuf dkeys(keys.size() * sizeof(uint64_t)), dpos(rows * sizeof(int64_t));
-  for (int select_k : {8, 512, 1024}) {
+  for (int select_k : {8, 384, 511, 512, 1024}) {
     const int width = select_k * kpool + kpool - 1;
     DevBuf selected(rows * width * sizeof(int32_t)), counts(rows * sizeof(int32_t));
     cudaGraph_t graph;
