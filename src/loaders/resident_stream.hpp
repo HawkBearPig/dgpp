@@ -145,7 +145,7 @@ class ResidentLayerStream {
   void load_layers_parallel(int first, int last_exclusive, int threads);
   void preload_if_requested(int threads) {
     if (residency_ == LoaderResidency::Resident && threads > 1)
-      load_layers_parallel(0, resident_mtp_ ? max_layer() : F::main_layers(cfg_), threads);
+      load_layers_parallel(0, preload_end(), threads);
   }
   const GlobalsResident& load_globals();
   void release_layer();
@@ -155,7 +155,14 @@ class ResidentLayerStream {
 
   int image_layers_restored() const { return image_restored_; }
   int image_layers_captured() const { return image_captured_; }
-  bool has_complete_resident_image() const { return image_ && image_->present() == image_->layers(); }
+  // An unused draft layer may be absent. Its presence must never mask
+  // a missing main layer when checking whether preload can restore.
+  bool has_preload_image() const {
+    if (!image_) return false;
+    for (int l = 0, end = preload_end(); l < end; ++l)
+      if (!image_->has_layer(l)) return false;
+    return true;
+  }
   std::pair<const void*, size_t> resident_layer_span(int layer) const;
   // A resident layer's bytes in grant order — the staging mirror's and the
   // image's layout, whatever the device placement (side grants included;
@@ -257,6 +264,7 @@ class ResidentLayerStream {
   void open_resident_image();
 
  private:
+  int preload_end() const { return resident_mtp_ ? max_layer() : F::main_layers(cfg_); }
   struct CountedBuild {
     size_t bytes = 0;
     uint64_t source_bytes = 0;

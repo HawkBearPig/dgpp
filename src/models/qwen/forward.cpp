@@ -123,7 +123,7 @@ QwenModel::QwenModel(const QwenTextConfig& cfg, const std::string& checkpoint_di
     std::future<std::unique_ptr<QwenVisionEncoder>> vision_load;
     const char* flag = std::getenv("DGPP_QWEN_VISION_OVERLAP");
     if (flag && std::strcmp(flag, "1") == 0 && cfg_.vision && tp_world == 1 &&
-        preload_threads > 1 && loader_.has_complete_resident_image()) {
+        preload_threads > 1 && loader_.has_preload_image()) {
       int device = 0;
       DGPP_CUDA_OK(cudaGetDevice(&device));
       DGPP_LOG_INFO("qwen: loading vision alongside resident text layers");

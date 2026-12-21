@@ -11,7 +11,10 @@
 #include "common/test.hpp"
 #include "engine/prefill_task.hpp"
 #include "models/qwen/forward.hpp"
+#include "../common/scoped_env.hpp"
+#include "../common/temp_dir.hpp"
 #include "qwen_fixture.hpp"
+#include "resident_image_fixture.hpp"
 
 namespace {
 using namespace dgpp;
@@ -78,6 +81,35 @@ std::vector<int64_t> prompt_for(const std::vector<ImageInput>& input) {
 }
 
 const std::vector<int64_t> cuts{4, 8, 12, 16};
+
+DGPP_TEST(qwen_image_prefill_overlap_matches_serial_startup) {
+  test::TempDir dir("qwen-vision-overlap");
+  imagefx::Cache<QwenLayerStream> cache(dir.path() / "cache");
+  test::ScopedEnv preload("DGPP_PRELOAD_THREADS", "2");
+  test::ScopedEnv overlap("DGPP_QWEN_VISION_OVERLAP", "1");
+  const auto input = images(11);
+  const auto prompt = prompt_for(input);
+  const auto boot = [&](bool mtp) {
+    QwenModel model(config, fixture, 64, 512, QwenResidency::Resident, nullptr, 0, 1, 2, mtp);
+    auto out = model.session_prefill_images(0, prompt, input, cuts, nullptr);
+    model.session_close(0);
+    return std::pair{model.vision_digest(), std::move(out.logits)};
+  };
+  const auto ready = [&](bool mtp) {
+    QwenLayerStream stream(config, fixture, 0, 1, QwenResidency::Resident, QwenHeadSharding::Full, mtp);
+    return stream.has_preload_image();
+  };
+  for (bool mtp : {false, true}) {
+    require(!ready(mtp), "missing layers must keep vision startup serial");
+    const auto serial = boot(mtp);
+    require(ready(mtp), "every requested layer is available for overlap");
+    const auto parallel = boot(mtp);
+    require(serial.first == parallel.first && same(serial.second, parallel.second),
+            "overlapped startup changed the vision digest or image logits");
+  }
+  cache.corrupt(0);  // All except the first main layer, including the draft.
+  require(!ready(false), "a cached draft cannot substitute for a missing main layer");
+}
 
 void ownership(bool mtp) {
   QwenModel m(config, fixture, 64, 512, QwenResidency::Resident, nullptr, 0, 1, 2, mtp);

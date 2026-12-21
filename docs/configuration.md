@@ -889,9 +889,11 @@ place, clear the [resident image and its notes](operations.md#the-resident-image
 because the layer cache samples each shard.
 
 Set `DGPP_QWEN_VISION_OVERLAP=1` in the server environment to load the vision
-tower alongside text-layer preload on single-rank Qwen4. This requires a
-complete resident image and `DGPP_PRELOAD_THREADS` of at least two. The server
-waits for both loaders before serving requests.
+tower alongside text-layer preload on single-rank Qwen4. This requires
+`DGPP_PRELOAD_THREADS` of at least two and a resident image containing
+every layer the server will preload. The built-in draft layer is required
+only when MTP is enabled. The server waits for both loaders before serving
+requests.
 
 The native binary accepts these keys in `node_env`: `DGPP_ROCE_DEVICES`,
 `DGPP_ROCE_GID_INDICES`, `DGPP_ROCE_PEER_DEVICES` (as `RANK=DEVICE[@GID]`: the

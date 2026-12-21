@@ -30,6 +30,8 @@
 #include "models/qwen/binding.hpp"
 #include "models/qwen/config.hpp"
 #include "models/qwen/loader.hpp"
+#include "../common/scoped_env.hpp"
+#include "../common/temp_dir.hpp"
 #include "ngram_cache_fixture.hpp"
 #include "qwen_fixture.hpp"
 #include "resident_image_fixture.hpp"
@@ -783,17 +785,9 @@ DGPP_TEST(qwen_loader_fp8_head_cache_round_trip_and_rebuild) {
   const auto cfg = qwenfx::tiny_qwen4_moe_config();
   qwenfx::write_fixture_for(cfg, checkpoint.string());
   imagefx::Cache<QwenLayerStream> cache(dir.path() / "cache");
-  struct RestoreSettings {
+  struct RestoreDense {
     bool dense_fp8 = QwenLayerStream::dense_weights_fp8();
-    std::optional<std::string> flag;
-    RestoreSettings() {
-      if (const char* value = std::getenv("DGPP_QWEN_FP8_HEAD_CACHE")) flag = value;
-    }
-    ~RestoreSettings() {
-      QwenLayerStream::set_dense_weights_fp8(dense_fp8);
-      if (flag) ::setenv("DGPP_QWEN_FP8_HEAD_CACHE", flag->c_str(), 1);
-      else ::unsetenv("DGPP_QWEN_FP8_HEAD_CACHE");
-    }
+    ~RestoreDense() { QwenLayerStream::set_dense_weights_fp8(dense_fp8); }
   } restore;
   QwenLayerStream::set_dense_weights_fp8(true);
 
@@ -803,7 +797,7 @@ DGPP_TEST(qwen_loader_fp8_head_cache_round_trip_and_rebuild) {
     bool operator==(const Head&) const = default;
   };
   const auto load = [&](bool enabled) {
-    ::setenv("DGPP_QWEN_FP8_HEAD_CACHE", enabled ? "1" : "0", 1);
+    dgpp::test::ScopedEnv flag("DGPP_QWEN_FP8_HEAD_CACHE", enabled ? "1" : "0");
     QwenLayerStream stream(cfg, checkpoint.string(), 0, 1, dgpp::QwenResidency::Resident);
     const auto& head = stream.load_globals().lm_head_fp8;
     return Head{device_bytes(head.payload, static_cast<size_t>(head.rows) * head.cols),
