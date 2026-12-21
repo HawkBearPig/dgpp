@@ -170,6 +170,10 @@ QwenModel::QwenModel(const QwenTextConfig& cfg, const std::string& checkpoint_di
   // a different chain.
   gw_.mma_from_rows = 1;
   has_ple_ = !cfg_.ple_layer_ids.empty();
+  // Only qwen4_moe_text with block FP8 experts ships F32 scales. Keep
+  // Flash-Next, BF16 dense weights and sharded deployments on their usual
+  // projection paths until their width and throughput checks cover this.
+  preserve_fp8_rows_ = tp_world == 1 && cfg_.experts_fp8_f32_scales && QwenLayerStream::dense_weights_fp8();
   if (has_ple_) table_ = loader_.load_ngram_table();
   for (int l = 0; l < cfg_.num_hidden_layers; ++l)
     (cfg_.layers[static_cast<size_t>(l)] == QwenLayerKind::Gdn ? num_gdn_ : num_qsa_) += 1;
@@ -265,7 +269,7 @@ QwenModel::QwenModel(const QwenTextConfig& cfg, const std::string& checkpoint_di
   }
   // The mixer (the final read) is a global.
   mixer_ = std::make_unique<QwenGrSite>(globals_.mixer, gw_, cfg_.hc_count, H, cfg_.hc_lowrank,
-                                        max_tokens_, cfg_.rms_norm_eps, has_ple_);
+                                        max_tokens_, cfg_.rms_norm_eps, preserve_fp8_rows_);
   for (int req = 0; req < max_requests_; ++req) push_context(req, eos_, eos_);
   if (mtp_) {
     if (!globals_.mtp_fc_embedding || !globals_.mtp_fc_hidden || !globals_.mtp_pre_fc_norm_embedding ||
@@ -281,7 +285,7 @@ QwenModel::QwenModel(const QwenTextConfig& cfg, const std::string& checkpoint_di
     mtp_en_ = dev_alloc<uint16_t>(M * H);
     mtp_ein_ = dev_alloc<uint16_t>(M * H);
     mtp_mixer_ = std::make_unique<QwenGrSite>(globals_.mtp_mixer, gw_, cfg_.hc_count, H, cfg_.hc_lowrank,
-                                               max_tokens_, cfg_.rms_norm_eps, has_ple_);
+                                               max_tokens_, cfg_.rms_norm_eps, preserve_fp8_rows_);
   }
   if (dflash2_) {
     // The DFlash2 drafter (models/dflash2/drafter.hpp, the shared
@@ -685,7 +689,7 @@ constexpr int kPackedHeadTileFromRows = 128;
 // hybrid checkpoint's packed int8 head.
 void QwenModel::lm_head_logits(const uint16_t* hidden, int rows, cudaStream_t stream, bool last_row_only,
                                int compact_row, int output_row) {
-  if ((compact_row < 0 && rows > logits_capacity_rows_) || output_row >= logits_capacity_rows_)
+  if (output_row < 0 || output_row > logits_capacity_rows_ - (compact_row < 0 ? rows : 1))
     throw std::invalid_argument("Qwen head: output exceeds logits capacity; use full diagnostic storage");
   const int H = cfg_.hidden_size;
   if (head_dump_ring_ != nullptr && rows >= 1 && rows <= max_decode_rows_) head_dump_record(hidden, rows, stream);
@@ -912,9 +916,9 @@ void QwenModel::build_layer_objects(const QwenLayerResident& r) {
   const int H = cfg_.hidden_size;
   if (!attn_gr_) {
     attn_gr_ = std::make_unique<QwenGrSite>(r.attn_gr, gw_, cfg_.hc_count, H, cfg_.hc_lowrank, max_tokens_,
-                                           cfg_.rms_norm_eps, has_ple_);
+                                           cfg_.rms_norm_eps, preserve_fp8_rows_);
     mlp_gr_ = std::make_unique<QwenGrSite>(r.mlp_gr, gw_, cfg_.hc_count, H, cfg_.hc_lowrank, max_tokens_,
-                                          cfg_.rms_norm_eps, has_ple_);
+                                          cfg_.rms_norm_eps, preserve_fp8_rows_);
   } else {
     attn_gr_->rebind(r.attn_gr);
     mlp_gr_->rebind(r.mlp_gr);
@@ -945,7 +949,7 @@ void QwenModel::build_layer_objects(const QwenLayerResident& r) {
                                           table_slots);
     moe_->set_mma_from_rows(gw_.mma_from_rows);
     moe_->set_prefill_dense_tile(prefill_dense_tile_enabled_);
-    moe_->set_preserve_fp8_decode_rows(has_ple_);
+    moe_->set_preserve_fp8_decode_rows(preserve_fp8_rows_);
   } else {
     moe_->rebind(moe_view(r.moe));
   }
@@ -1228,14 +1232,18 @@ QwenModel::Outputs QwenModel::run_rows(const RowRun& run) {
   // A site's combine rides the next site's norm launch on the decode rows
   // (QwenGrSite::defer_combine / mix); any other reader of R applies it first.
   QwenGrSite::PendingCombine pend;
-  // Short Qwen4 readers retain their standalone projection shapes, including
-  // cold readers. Other mixed batches keep the prefill recipe; splitting
-  // every decoder out repeats expert and weight work each tick.
-  // 128 is the dense FP8 GEMV/large-prefill boundary used by the layer helpers.
   const auto for_each_kernel_group = [&](auto&& visit) {
+    // A long reader can change the projection of an adjacent reader or
+    // absorb the decoder prefix into prefill. Keep the prefix together
+    // and give each Qwen4 FP8 reader its standalone width in any order.
+    if (preserve_fp8_rows_) {
+      run.for_each_kernel_group([](int, int) { return false; }, visit);
+      return;
+    }
+    // Other recipes isolate only resumed short outputs at the GEMV boundary.
     run.for_each_isolated_reader_group([&](int span) {
-      return run.span_lens[span] <= 128 &&
-             (has_ple_ || (run.span_pos0[span] > 0 && (!run.output_spans || run.output_spans[span])));
+      return run.span_pos0[span] > 0 && run.span_lens[span] <= 128 &&
+             (!run.output_spans || run.output_spans[span]);
     }, visit);
   };
   const auto mix_rows = [&](QwenGrSite& site, uint16_t* output) {
@@ -1528,6 +1536,12 @@ QwenModel::Outputs QwenModel::run_rows(const RowRun& run) {
         });
         configure_gemm_rows(T, run.decode);
       }
+    });
+  } else if (preserve_fp8_rows_ && run.num_spans) {
+    // The full diagnostic head must cross the same GEMV/MMA thresholds
+    // as the compact head. Its output rows retain their original offsets.
+    for_each_kernel_group([&](int row0, int rows, bool, int) {
+      lm_head_logits(h_ + static_cast<size_t>(row0) * H, rows, stream_, false, -1, row0);
     });
   } else if (!run.output_spans || run.output_spans[0]) {
     lm_head_logits(h_, T, stream_, last_row_only);
