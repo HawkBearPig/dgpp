@@ -309,19 +309,28 @@ class TimedLoadCliTest(unittest.TestCase):
             self.assertEqual(state["requests"][0]["prompt"], timed_load.serve_load.completion_prompt("code", task))
             self.assertEqual(sample["decode_tokens"], 255)
 
-    def test_avifenesh_code_class_uses_python_completion_at_the_standard_cap(self):
+    def test_code_class_uses_python_completion_at_the_standard_cap(self):
         client = timed_load.serve_load
+        avifenesh = "Avifenesh/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw"
+        cases = (
+            (avifenesh, "code", False, True),
+            (avifenesh, "prose", False, False),
+            (avifenesh, "code", True, False),
+            ("Qwen4-35B-A3B", "code", False, True),
+            ("Qwen4-35B-A3B", "prose", False, False),
+            ("Qwen4-35B-A3B", "code", True, False),
+            ("fixture", "code", False, False),
+        )
         with serving_fixture(False) as (port, state):
-            for label, think in (("code", False), ("prose", False), ("code", True)):
+            for model, label, think, completion in cases:
                 task = client.CLASSES[label][0]
                 result = {}
-                client.stream_one("127.0.0.1", port, client.AVIFENESH_1214_MODEL, task, 256,
-                                  think, result, prompt_class=label)
+                client.stream_one("127.0.0.1", port, model, task, 256, think, result, prompt_class=label)
                 self.assertNotIn("error", result)
                 self.assertFalse(result["thinking_switch_unsupported"])
                 body = state["requests"][-1]
                 self.assertEqual(body["max_tokens"], 256)
-                if label == "code" and not think:
+                if completion:
                     self.assertEqual(result["endpoint"], "/v1/completions")
                     self.assertNotIn("messages", body)
                     self.assertNotIn("chat_template_kwargs", body)
@@ -331,7 +340,7 @@ class TimedLoadCliTest(unittest.TestCase):
                 else:
                     self.assertEqual(result["endpoint"], "/v1/chat/completions")
                     self.assertEqual(body["messages"][0]["content"], task)
-            self.assertEqual(len(state["requests"]), 3)
+            self.assertEqual(len(state["requests"]), len(cases))
 
     def test_code_fallback_prefills_the_task_and_measures_only_generated_source(self):
         with tempfile.TemporaryDirectory() as directory, serving_fixture(False, require_default_thinking=True) as (port, state):
