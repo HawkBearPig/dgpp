@@ -77,6 +77,22 @@ the template takes depth 3. `--mtp-depth` changes it at start-up. The
 engine's adaptive verify depth (`engine.mtp_schedule`) gains nothing over
 these fixed depths on this model.
 
+### Repeatable greedy decoding on one Spark
+
+Set `"qwen4_fp8_batch_parity": true` in the one-Spark template's `engine`
+object or pass `--qwen4-fp8-batch-parity` to the server. Both templates
+leave the option off. It requires one rank and FP8 dense weights.
+
+This option keeps the solo reduction order for wide decode batches and
+processes each prefill request at its own width. It also disables early
+prefill admission unless you explicitly enable it. Early admission can
+change how a prompt splits into chunks. For the closest match to a solo
+request, leave `prefill_early_admission` unset.
+
+The trade-off is lower throughput at higher concurrency. The parity tests
+check for repeatable results on the same deployment. They do not measure
+accuracy against an independent reference.
+
 ## Requests
 
 **Reasoning.** The model thinks by default. Its template takes three effort

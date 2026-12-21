@@ -244,6 +244,7 @@ ClusterConfig parse_cluster_config(const std::string& json, const std::string& w
           if (e.dense_weights != "checkpoint" && e.dense_weights != "fp8")
             fail(what, "'" + ek + "' must be \"checkpoint\" or \"fp8\"");
         }
+        else if (p.key == "qwen4_fp8_batch_parity") e.qwen4_fp8_batch_parity = boolean(x, ek, what);
         else if (p.key == "fp8_head") {
           e.fp8_head = text(x, ek, what);
           if (e.fp8_head != "gemv" && e.fp8_head != "mma")

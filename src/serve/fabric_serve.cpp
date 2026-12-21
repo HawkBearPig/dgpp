@@ -560,6 +560,7 @@ std::string canonical_world_config(const WorldSettings& s, uint16_t journal_port
          (s.prefill_bf16_partials ? " pfb16=1" : "") + (s.prefill_fold_scales ? " pffold=1" : "") +
          (s.prefill_fp8_gemm ? " pffp8=1" : "") + (s.prefill_fp8_per_tensor ? " pfpt=1" : "") +
          (s.prefill_fp8_experts ? " pffp8x=1" : "") +
+         (s.qwen4_fp8_batch_parity ? " q4parity=1" : "") +
          // The output-row exchange changes the rounding of the down
          // projection, even with the same K/V geometry and model pack.
          (s.ergo_activation_gather ? " ergo_activation_gather=1" : "") +
@@ -624,6 +625,7 @@ std::string encode_journal_settings(const WorldSettings& s) {
   append_json_string(&out, s.dense_weights);
   out += ",\"fp8_head\":";
   append_json_string(&out, s.fp8_head);
+  if (s.qwen4_fp8_batch_parity) out += ",\"q4parity\":1";
   out += ",\"dh\":";
   append_json_string(&out, s.draft_head);
   out += std::format(",\"dhb\":{}", s.draft_head_blocks);
@@ -1024,6 +1026,7 @@ JournalRecord decode_journal_line(std::string_view line) {
     if (v.find("pfb16")) s.prefill_bf16_partials = flag("pfb16");
     if (v.find("pffold")) s.prefill_fold_scales = flag("pffold");
     if (v.find("pffp8")) s.prefill_fp8_gemm = flag("pffp8");
+    if (v.find("q4parity")) s.qwen4_fp8_batch_parity = flag("q4parity");
     if (v.find("pfpt")) s.prefill_fp8_per_tensor = flag("pfpt");  // 2026-10-03: the 27B recipe
     if (v.find("pffp8x")) s.prefill_fp8_experts = flag("pffp8x");  // 2026-12-08: the Qwen4 experts' lever
     if (const dgpp::minijson::Value* pa = v.find("pfact")) s.prefill_activations = std::string(pa->as_string());

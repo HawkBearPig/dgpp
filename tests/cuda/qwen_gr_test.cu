@@ -60,7 +60,7 @@ std::vector<uint16_t> download(const DevBuf& b, size_t n) {
 // (two chunks).
 DGPP_TEST(qwen_gr_fp8_fused_forms_are_bitwise_the_fp8_chain) {
   cudaStream_t st = test_stream();
-  for (const int rows : {1, 3, 6}) {
+  for (const int rows : {1, 3, 6, 13, 24}) {
     Site s = Site::make(20 + rows);
     s.rows = rows;
     s.r = random_bf16_normal(21 + rows, static_cast<int64_t>(rows) * s.width(), 1.0f);
@@ -99,28 +99,22 @@ DGPP_TEST(qwen_gr_fp8_fused_forms_are_bitwise_the_fp8_chain) {
     DGPP_CUDA_OK(cudaMemcpy(g_ref.data(), dg.p, gn * 4, cudaMemcpyDeviceToHost));
     // The fused forms.
     DevBuf drn2(s.r.size() * 2), dt2(tn * 2), dlog2(s.r.size() * 2), dg2(gn * 4), dt3(tn * 2), dg3(gn * 4);
-    dgpp::qwen_gr_norm_down_fp8(dr.p, static_cast<size_t>(W), dnorm.p, s.hc, s.hidden, 1e-6f, drn2.p, ddp.as<uint8_t>(),
-                                static_cast<const float*>(dds.p), dt2.p, s.rank, rows, st, dinj.p, static_cast<float*>(dg2.p));
-    DGPP_CUDA_OK(cudaStreamSynchronize(st));
-    const std::vector<uint16_t> t2 = download(dt2, tn);
-    dgpp::qwen_gr_act_up_fp8(dt2.p, s.rank, s.hc, dup.as<uint8_t>(), static_cast<const float*>(dus.p), dlog2.p, s.hidden, rows, st);
-    dgpp::qwen_gr_down_inject_fp8(drn.p, ddp.as<uint8_t>(), static_cast<const float*>(dds.p), dt3.p, s.rank, dinj.p,
-                                  static_cast<float*>(dg3.p), s.hc, s.hidden, rows, st);
-    DGPP_CUDA_OK(cudaStreamSynchronize(st));
-    const std::vector<uint16_t> rn2 = download(drn2, s.r.size());
-    const std::vector<uint16_t> logits2 = download(dlog2, s.r.size());
-    const std::vector<uint16_t> t3 = download(dt3, tn);
-    std::vector<float> g2(gn), g3(gn);
-    DGPP_CUDA_OK(cudaMemcpy(g2.data(), dg2.p, gn * 4, cudaMemcpyDeviceToHost));
-    DGPP_CUDA_OK(cudaMemcpy(g3.data(), dg3.p, gn * 4, cudaMemcpyDeviceToHost));
-    require_bitwise("fp8 norm_down: Rn", rn2.data(), rn.data(), rn2.size() * 2);
-    require_bitwise("fp8 norm_down: t", t2.data(), t_chain.data(), t2.size() * 2);
-    require_bitwise("fp8 norm_down: inject gates", g2.data(), g_ref.data(), gn * 4);
-    require_bitwise("fp8 act_up: logits", logits2.data(), logits.data(), logits2.size() * 2);
-    require_bitwise("fp8 down_inject: t", t3.data(), t_chain.data(), t3.size() * 2);
-    require_bitwise("fp8 down_inject: gates", g3.data(), g_ref.data(), gn * 4);
-    // The norm staged into the batched down + inject GEMV: Rn, t, gates bitwise the chain.
-    {
+    if (rows <= 8) {
+      dgpp::qwen_gr_norm_down_fp8(dr.p, static_cast<size_t>(W), dnorm.p, s.hc, s.hidden, 1e-6f, drn2.p, ddp.as<uint8_t>(),
+                                  static_cast<const float*>(dds.p), dt2.p, s.rank, rows, st, dinj.p, static_cast<float*>(dg2.p));
+      DGPP_CUDA_OK(cudaStreamSynchronize(st));
+      const std::vector<uint16_t> t2 = download(dt2, tn);
+      dgpp::qwen_gr_act_up_fp8(dt2.p, s.rank, s.hc, dup.as<uint8_t>(), static_cast<const float*>(dus.p), dlog2.p, s.hidden, rows, st);
+      DGPP_CUDA_OK(cudaStreamSynchronize(st));
+      const std::vector<uint16_t> rn2 = download(drn2, s.r.size());
+      const std::vector<uint16_t> logits2 = download(dlog2, s.r.size());
+      std::vector<float> g2(gn);
+      DGPP_CUDA_OK(cudaMemcpy(g2.data(), dg2.p, gn * 4, cudaMemcpyDeviceToHost));
+      require_bitwise("fp8 norm_down: Rn", rn2.data(), rn.data(), rn2.size() * 2);
+      require_bitwise("fp8 norm_down: t", t2.data(), t_chain.data(), t2.size() * 2);
+      require_bitwise("fp8 norm_down: inject gates", g2.data(), g_ref.data(), gn * 4);
+      require_bitwise("fp8 act_up: logits", logits2.data(), logits.data(), logits2.size() * 2);
+      // The norm staged into the batched down + inject GEMV: Rn, t, gates bitwise the chain.
       DevBuf drn4(s.r.size() * 2), dt4b(tn * 2), dg4(gn * 4);
       dgpp::qwen_gr_norm_down_inject_fp8(dr.p, static_cast<size_t>(W), dnorm.p, s.hc, s.hidden, 1e-6f, drn4.p,
                                          ddp.as<uint8_t>(), static_cast<const float*>(dds.p), dt4b.p, s.rank, dinj.p,
@@ -134,10 +128,20 @@ DGPP_TEST(qwen_gr_fp8_fused_forms_are_bitwise_the_fp8_chain) {
       require_bitwise("fp8 norm_down_inject: t", t4.data(), t_chain.data(), t4.size() * 2);
       require_bitwise("fp8 norm_down_inject: gates", g4.data(), g_ref.data(), gn * 4);
     }
+    dgpp::qwen_gr_down_inject_fp8(drn.p, ddp.as<uint8_t>(), static_cast<const float*>(dds.p), dt3.p, s.rank, dinj.p,
+                                 static_cast<float*>(dg3.p), s.hc, s.hidden, rows, st);
+    dgpp::qwen_gr_down_inject_fp8(drn.p, ddp.as<uint8_t>(), static_cast<const float*>(dds.p), dt2.p, s.rank, nullptr,
+                                 nullptr, s.hc, s.hidden, rows, st);
+    DGPP_CUDA_OK(cudaStreamSynchronize(st));
+    const std::vector<uint16_t> t3 = download(dt3, tn), without_inject = download(dt2, tn);
+    std::vector<float> g3(gn);
+    DGPP_CUDA_OK(cudaMemcpy(g3.data(), dg3.p, gn * 4, cudaMemcpyDeviceToHost));
+    require_bitwise("fp8 down_inject: t", t3.data(), t_chain.data(), t3.size() * 2);
+    require_bitwise("fp8 down_inject: gates", g3.data(), g_ref.data(), gn * 4);
+    require_bitwise("fp8 down only: t", without_inject.data(), t_chain.data(), tn * 2);
     // act_up_mix on the chain's t and Rn against mix_finish on the chain's logits.
     DevBuf dx(static_cast<size_t>(rows) * s.hidden * 2), dx2(static_cast<size_t>(rows) * s.hidden * 2);
     dgpp::qwen_gr_mix_finish_bf16(dlog.p, drn.p, dx.p, rows, s.hc, s.hidden, st);
-    // dt was activated in place above; dt2 is the chain's t (bitwise) untouched.
     dgpp::qwen_gr_act_up_mix_fp8(dt2.p, s.rank, s.hc, dup.as<uint8_t>(), static_cast<const float*>(dus.p), drn.p, dx2.p,
                                  s.hidden, rows, st);
     DGPP_CUDA_OK(cudaStreamSynchronize(st));

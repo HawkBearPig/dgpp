@@ -337,6 +337,12 @@ DGPP_TEST(cluster_config_parses_fills_defaults_and_derives_the_world) {
               c.engine.expert_gemm == "wide" && c.engine.expert_gemm_prefetch == 3 &&
               c.engine.expert_tile_list && !c.engine.expert_gemm_pair && c.engine.ngram_prestage,
           "the engine defaults");
+  require(!c.engine.qwen4_fp8_batch_parity, "Qwen4 FP8 batch parity defaults off");
+  for (const bool enabled : {false, true}) {
+    const auto config = dgpp::serve::parse_cluster_config(
+        engine_json(enabled ? R"({"qwen4_fp8_batch_parity":true})" : R"({"qwen4_fp8_batch_parity":false})"), "t");
+    require(config.engine.qwen4_fp8_batch_parity == enabled, "explicit Qwen4 FP8 batch parity");
+  }
   // The expert GEMM's form and companions (2026-09-30): keys, not environment switches.
   const auto xg = dgpp::serve::parse_cluster_config(
       R"({"model":"m","nodes":["h"],"engine":{"expert_gemm":"wide4r","expert_gemm_prefetch":0,"expert_tile_list":false,"expert_gemm_pair":true,"ngram_prestage":false}})",
@@ -705,6 +711,8 @@ DGPP_TEST(cluster_config_refusesUnknownKeysAndBadValuesByName) {
        "'engine.fp8_head' must be \"gemv\" or \"mma\""},
       {R"({"model":"m","nodes":["h"],"engine":{"fp8_head":true}})",
        "'engine.fp8_head' must be a string"},
+      {R"({"model":"m","nodes":["h"],"engine":{"qwen4_fp8_batch_parity":1}})",
+       "'engine.qwen4_fp8_batch_parity' must be true or false"},
       {R"({"model":"m","nodes":["h"],"engine":{"draft_head":"auto"}})",
        "'engine.draft_head' must be \"exact\" or \"screen\""},
       {R"({"model":"m","nodes":["h"],"engine":{"draft_head_blocks":0}})",
@@ -823,6 +831,23 @@ DGPP_TEST(cluster_config_the_yarn512k_template_is_a_deployment_the_engine_reads)
   require(c.engine.kv_capacity > rs.context_limit() + c.engine.default_max_tokens,
           "the pool clears the ceiling with room for an answer: a 524288-token "
           "request must be admissible in this template");
+}
+
+DGPP_TEST(cluster_config_qwen4_templates_keep_batch_parity_opt_in) {
+  for (int world : {1, 2}) {
+    const auto path = std::string(DGPP_SOURCE_DIR) + "/deploy/cluster_qwen4-35b-a3b_fp8_w" +
+                      std::to_string(world) + ".example.json";
+    std::ifstream in(path);
+    require(in.good(), "read Qwen4 template " + path);
+    const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    // The launcher resolves a multi-rank world to explicit nodes before parsing.
+    const auto resolved = std::regex_replace(text, std::regex(R"("world_size"\s*:\s*2\b)"),
+                                             R"("nodes":["rank0","rank1"])");
+    const auto config = dgpp::serve::parse_cluster_config(resolved, path);
+    require(config.world() == world && !config.engine.qwen4_fp8_batch_parity &&
+                !config.engine.prefill_early_admission.has_value(),
+            "Qwen4 templates use ordinary batching and automatic admission");
+  }
 }
 
 DGPP_TEST(cluster_config_the_fp4local_template_is_a_deployment_the_engine_reads) {

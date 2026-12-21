@@ -2351,6 +2351,7 @@ int main(int argc, char** argv) {
       "    checked against the node's free memory and refused with the plan\n"
       "    itemized when it does not fit\n"
       "  [--fp8-head gemv|mma (default gemv)]: opt in to Qwen FP8 head streaming MMA.\n"
+      "  [--[no-]qwen4-fp8-batch-parity]: favor repeatable single-rank Qwen4 FP8 batches (default off).\n"
       "  [--bf16-weights checkpoint|bf12|bf12+bf16 (default checkpoint)]: the resident\n"
       "    form of the bf16 weights the decode GEMV reads. bf12: a lossless 12-bit\n"
       "    form ALONE (bitwise the bf16 GEMV, 0.75 of the bytes per step and of the\n"
@@ -2499,6 +2500,7 @@ int main(int argc, char** argv) {
   std::string ngram_table_model;         // the table's shards from another cached snapshot (engine.ngram_table_model)
   std::string engram_source;             // the DeepSeek-V4.1 Engram tables' snapshot (engine.engram_source)
   std::string fp8_head = "gemv";
+  bool qwen4_fp8_batch_parity = false;
   std::string draft_head = "exact";         // the MTP draft head's read: exact | screen (engine.draft_head)
   int draft_head_blocks = 32;               // the screen's candidate cap (engine.draft_head_blocks)
   std::string dense_weights = "checkpoint";  // the Qwen dense stack: checkpoint | fp8
@@ -2687,6 +2689,7 @@ int main(int argc, char** argv) {
     engram_source = e.engram_source;
     dense_weights = e.dense_weights;
     fp8_head = e.fp8_head;
+    qwen4_fp8_batch_parity = e.qwen4_fp8_batch_parity;
     draft_head = e.draft_head;
     draft_head_blocks = e.draft_head_blocks;
     mtp_expert_format = e.mtp_expert_format;
@@ -2872,6 +2875,8 @@ int main(int argc, char** argv) {
     else if (a == "--dense-weights") dense_weights = next();
     else if (a == "--fp8-head")
       fp8_head = next();
+    else if (a == "--qwen4-fp8-batch-parity") qwen4_fp8_batch_parity = true;
+    else if (a == "--no-qwen4-fp8-batch-parity") qwen4_fp8_batch_parity = false;
     else if (a == "--draft-head") {
       draft_head = next();
       draft_head_cli = true;
@@ -3229,6 +3234,7 @@ int main(int argc, char** argv) {
     ws.ngram_table = ngram_table;
     ws.dense_weights = dense_weights;
     ws.fp8_head = fp8_head;
+    ws.qwen4_fp8_batch_parity = qwen4_fp8_batch_parity;
     ws.draft_head = draft_head;
     ws.draft_head_blocks = draft_head_blocks;
     ws.mtp_expert_format = mtp_expert_format;
@@ -3422,6 +3428,7 @@ int main(int argc, char** argv) {
         ngram_table = ws.ngram_table;
         dense_weights = ws.dense_weights;
         fp8_head = ws.fp8_head;
+        qwen4_fp8_batch_parity = ws.qwen4_fp8_batch_parity;
         draft_head = ws.draft_head;
         draft_head_blocks = ws.draft_head_blocks;
         mtp_expert_format = ws.mtp_expert_format;
@@ -3627,6 +3634,14 @@ int main(int argc, char** argv) {
   if (fp8_head == "mma" && dense_weights != "fp8") {
     DGPP_LOG_ERROR("engine.fp8_head mma requires engine.dense_weights fp8");
     return 1;
+  }
+  if (qwen4_fp8_batch_parity) {
+    if (world != 1 || dense_weights != "fp8") {
+      DGPP_LOG_ERROR("engine.qwen4_fp8_batch_parity requires world_size 1 and engine.dense_weights fp8");
+      return 1;
+    }
+    // Keep short prompts whole when they arrive during another prefill.
+    if (!prefill_early_admission_override.has_value()) prefill_early_admission_override = false;
   }
   if (draft_head != "exact" && draft_head != "screen") {
     DGPP_LOG_ERROR("engine.draft_head (--draft-head) must be exact or screen, got '{}'", draft_head);
@@ -4038,6 +4053,14 @@ int main(int argc, char** argv) {
       auto* ink = dynamic_cast<Inkling2Family*>(family.get());
       if (!ink) throw std::invalid_argument("engine.windowed_kv currently requires Inkling 2");
       ink->cfg.windowed_kv = true;
+    }
+    if (qwen4_fp8_batch_parity) {
+      auto* qwen = dynamic_cast<QwenFamily*>(family.get());
+      if (!qwen || !qwen->cfg.experts_fp8_f32_scales)
+        throw std::invalid_argument("engine.qwen4_fp8_batch_parity requires Qwen4-35B-A3B-FP8");
+      qwen->cfg.fp8_batch_parity = true;
+      DGPP_LOG_INFO("Qwen4 FP8 batch parity enabled (prefill_early_admission={})",
+                    *prefill_early_admission_override);
     }
     if (dflash_attention_mix) {
       auto* qwen = dynamic_cast<QwenFamily*>(family.get());
