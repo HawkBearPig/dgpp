@@ -28,6 +28,13 @@ struct Header {
 };
 static_assert(sizeof(Header) == 64, "resident image header is 64 bytes");
 
+struct NoteHeader {
+  uint64_t checkpoint;
+  uint64_t revision;
+  uint64_t checksum;
+};
+static_assert(sizeof(NoteHeader) == 24);
+
 [[noreturn]] void fail(const std::string& what, const std::string& path) {
   throw std::runtime_error("resident image " + path + ": " + what + " (" +
                            std::strerror(errno) + ")");
@@ -317,19 +324,20 @@ std::string ResidentImage::note_path(const std::string& name) const {
 }
 
 bool ResidentImage::read_note(const std::string& name, void* dst,
-                             size_t bytes, bool checked) const {
+                              size_t bytes, std::optional<uint64_t> revision) const {
   const std::string path = note_path(name);
   const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
   if (fd < 0) return false;
   struct stat st{};
-  uint64_t header[2]{};  // checkpoint identity, payload checksum
-  const size_t offset = checked ? sizeof header : 0;
-  bool ok = fstat(fd, &st) == 0 && static_cast<uint64_t>(st.st_size) == offset + bytes;
+  NoteHeader header{};
+  const size_t offset = revision ? sizeof header : 0;
+  bool ok = fstat(fd, &st) == 0 && st.st_size >= static_cast<off_t>(offset) &&
+            static_cast<uint64_t>(st.st_size) - offset == bytes;
   if (ok) {
     try {
-      if (checked) {
-        pread_all(fd, header, sizeof header, 0, path);
-        ok = header[0] == payload_;
+      if (revision) {
+        pread_all(fd, &header, sizeof header, 0, path);
+        ok = header.checkpoint == payload_ && header.revision == *revision;
       }
       if (ok) pread_all(fd, dst, bytes, offset, path);
     } catch (const std::exception&) {
@@ -337,19 +345,21 @@ bool ResidentImage::read_note(const std::string& name, void* dst,
     }
   }
   ::close(fd);
-  return ok && (!checked || fold(dst, bytes) == header[1]);
+  return ok && (!revision || fold(dst, bytes) == header.checksum);
 }
 
 void ResidentImage::write_note(const std::string& name, const void* src,
-                               size_t bytes, bool checked) const {
+                                size_t bytes, std::optional<uint64_t> revision) const {
   const std::string path = note_path(name);
   std::string tmp = path + ".tmp.XXXXXX";
   const int fd = ::mkostemp(tmp.data(), O_CLOEXEC);
   if (fd < 0) fail("note open failed", path);
   try {
-    const uint64_t header[] = {payload_, checked ? fold(src, bytes) : 0};
-    if (checked) pwrite_all(fd, header, sizeof header, 0, tmp);
-    pwrite_all(fd, src, bytes, checked ? sizeof header : 0, tmp);
+    if (revision) {
+      const NoteHeader header{payload_, *revision, fold(src, bytes)};
+      pwrite_all(fd, &header, sizeof header, 0, tmp);
+    }
+    pwrite_all(fd, src, bytes, revision ? sizeof(NoteHeader) : 0, tmp);
     if (fdatasync(fd) != 0) fail("note fdatasync failed", tmp);
   } catch (...) {
     ::close(fd);

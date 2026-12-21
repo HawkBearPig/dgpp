@@ -77,6 +77,10 @@ class SafetensorsFile {
   }
   bool mapped() const { return map_ != nullptr && map_ != MAP_FAILED; }
 
+  // Inspect the file that backs this mapping even if a symlink has moved
+  // or another checkpoint has since been installed at the same path.
+  bool mapped_stat(struct stat& st) const { return mapped() && ::fstat(fd_, &st) == 0; }
+
   // Reopen the mapped inode with direct I/O, even if the checkpoint path
   // was a symlink or was replaced after mapping. The caller owns the fd.
   int open_direct() const {

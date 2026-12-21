@@ -42,6 +42,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -112,10 +113,13 @@ class ResidentImage {
   // otherwise cost a 3 GiB pass over the shards on every start. A note is
   // published atomically (temp file + rename); read_note returns false
   // when absent or of a different size, so callers fall back to computing.
-  // Checked notes also bind the payload to the checkpoint identity supplied
-  // to open_for and verify its checksum before returning a hit.
-  bool read_note(const std::string& name, void* dst, size_t bytes, bool checked = false) const;
-  void write_note(const std::string& name, const void* src, size_t bytes, bool checked = false) const;
+  // Supplying a source revision opts into checked notes. A hit requires
+  // the checkpoint identity from open_for, that revision and a valid
+  // payload checksum. A rejected read may have overwritten dst.
+  bool read_note(const std::string& name, void* dst, size_t bytes,
+                 std::optional<uint64_t> revision = std::nullopt) const;
+  void write_note(const std::string& name, const void* src, size_t bytes,
+                  std::optional<uint64_t> revision = std::nullopt) const;
 
   // 64-bit word fold (xor-multiply, the bus's shape); a byte tail is folded
   // as a partial word. Streams at memory speed, unlike a byte-serial hash.

@@ -26,7 +26,6 @@
 #include "common/test.hpp"
 #include "kernels/latent_format.hpp"
 #include "kernels/packq_head.hpp"
-#include "loaders/fp8_quant.hpp"
 #include "loaders/packq_quant.hpp"
 #include "models/qwen/binding.hpp"
 #include "models/qwen/config.hpp"
@@ -779,62 +778,84 @@ DGPP_TEST(qwen_loader_resident_mode_and_image_round_trip) {
 }
 
 DGPP_TEST(qwen_loader_fp8_head_cache_round_trip_and_rebuild) {
-  const Fixture fx = write_fixture();
-  dgpp::test::TempDir cache("qwen-fp8-head");
+  dgpp::test::TempDir dir("qwen-fp8-head");
+  const auto checkpoint = dir.path() / "weights";
+  const auto cfg = qwenfx::tiny_qwen4_moe_config();
+  qwenfx::write_fixture_for(cfg, checkpoint.string());
+  imagefx::Cache<QwenLayerStream> cache(dir.path() / "cache");
   struct RestoreSettings {
-    std::string image_dir = QwenLayerStream::resident_image_dir();
     bool dense_fp8 = QwenLayerStream::dense_weights_fp8();
     std::optional<std::string> flag;
     RestoreSettings() {
       if (const char* value = std::getenv("DGPP_QWEN_FP8_HEAD_CACHE")) flag = value;
     }
     ~RestoreSettings() {
-      QwenLayerStream::set_resident_image_dir(image_dir);
       QwenLayerStream::set_dense_weights_fp8(dense_fp8);
       if (flag) ::setenv("DGPP_QWEN_FP8_HEAD_CACHE", flag->c_str(), 1);
       else ::unsetenv("DGPP_QWEN_FP8_HEAD_CACHE");
     }
   } restore;
-  QwenLayerStream::set_resident_image_dir(cache.path().string());
   QwenLayerStream::set_dense_weights_fp8(true);
-  ::setenv("DGPP_QWEN_FP8_HEAD_CACHE", "1", 1);
 
-  fs::path note;
-  uint64_t rebuilt_reads = 0;
-  std::vector<uint8_t> payload, scales;
-  for (int pass = 0; pass < 4; ++pass) {
-    QwenLayerStream stream(fx.cfg, fx.dir, 0, 1, dgpp::QwenResidency::Resident);
+  struct Head {
+    std::vector<uint8_t> codes, scales;
+    uint64_t reads;
+    bool operator==(const Head&) const = default;
+  };
+  const auto load = [&](bool enabled) {
+    ::setenv("DGPP_QWEN_FP8_HEAD_CACHE", enabled ? "1" : "0", 1);
+    QwenLayerStream stream(cfg, checkpoint.string(), 0, 1, dgpp::QwenResidency::Resident);
     const auto& head = stream.load_globals().lm_head_fp8;
-    const auto codes = device_bytes(head.payload, static_cast<size_t>(head.rows) * head.cols);
-    const size_t scale_bytes = static_cast<size_t>(dgpp::fp8_quant::scale_rows(head.rows)) *
-                               dgpp::fp8_quant::scale_cols(head.cols) * sizeof(float);
-    const auto factors = device_bytes(head.scales, scale_bytes);
-    if (pass == 0) {
-      payload = codes;
-      scales = factors;
-      rebuilt_reads = stream.source_bytes_read();
-      for (const auto& entry : fs::directory_iterator(cache.path()))
-        if (entry.path().extension() == ".fp8-head-v1") note = entry.path();
-      require(!note.empty(), "first boot publishes the head note");
-      continue;
-    }
-    require(codes == payload && factors == scales, "head payload and scales remain bitwise identical");
-    if (pass == 2) {
-      require(stream.source_bytes_read() == rebuilt_reads, "corrupt head rebuilt from checkpoint");
-    } else {
-      require(stream.source_bytes_read() + codes.size() * sizeof(uint16_t) == rebuilt_reads,
-              "cache hit skips the BF16 head read");
-    }
-    if (pass == 1) {
-      std::fstream blob(note, std::ios::binary | std::ios::in | std::ios::out);
-      blob.seekg(-1, std::ios::end);
-      const int tail = blob.get();
-      require(tail != EOF, "read the final byte");
-      blob.seekp(-1, std::ios::end);
-      blob.put(static_cast<char>(tail ^ 1));
-      require(bool(blob), "corrupt the head note");
-    }
+    return Head{device_bytes(head.payload, static_cast<size_t>(head.rows) * head.cols),
+                device_bytes(head.scales, head.scale_bytes()), stream.source_bytes_read()};
+  };
+  const auto initial = load(true);
+  const auto check_hit = [&](const Head& expected) {
+    const auto hit = load(true);
+    require(hit.codes == expected.codes && hit.scales == expected.scales,
+            "cached head payload and scales remain bitwise identical");
+    require(hit.reads + hit.codes.size() * sizeof(uint16_t) == expected.reads,
+            "cache hit skips the BF16 head read");
+  };
+  check_hit(initial);
+  fs::path note;
+  for (const auto& entry : fs::directory_iterator(cache.dir))
+    if (entry.path().extension() == ".fp8-head-v2") note = entry.path();
+  require(!note.empty(), "first boot publishes the head note");
+  {
+    std::fstream blob(note, std::ios::binary | std::ios::in | std::ios::out);
+    blob.seekg(-1, std::ios::end);
+    const int tail = blob.get();
+    require(tail != EOF, "read the final byte");
+    blob.seekp(-1, std::ios::end);
+    blob.put(static_cast<char>(tail ^ 1));
+    require(bool(blob), "corrupt the head note");
   }
+  require(load(true) == initial, "corrupt head rebuilt from checkpoint");
+  check_hit(initial);
+
+  // Change a row between the resident image's three samples, keeping
+  // even the file's mtime. A valid sidecar for the old head must miss.
+  const auto path = checkpoint / "model.safetensors";
+  const auto mtime = fs::last_write_time(path);
+  auto shard = dgpp::SafetensorsFile::open(path.string());
+  const auto sample = shard->payload_sample_fold();
+  const auto offset = shard->at("lm_head.weight").data_begin + 256 * cfg.hidden_size * sizeof(uint16_t);
+  shard.reset();
+  {
+    std::fstream file(path, std::ios::in | std::ios::out | std::ios::binary);
+    file.seekp(offset);
+    const std::vector<uint16_t> row(cfg.hidden_size, 0x4000);  // BF16 2
+    file.write(reinterpret_cast<const char*>(row.data()), row.size() * sizeof(uint16_t));
+    require(bool(file), "update the BF16 head");
+  }
+  fs::last_write_time(path, mtime);
+  require(dgpp::SafetensorsFile::open(path.string())->payload_sample_fold() == sample,
+          "head edit must escape the sampled identity");
+  const auto fresh = load(false);
+  require(fresh.codes != initial.codes, "edited head has a different FP8 encoding");
+  require(load(true) == fresh, "same-layout replacement must rebuild from the new head");
+  check_hit(fresh);
 }
 
 DGPP_TEST(qwen_loader_batched_fp8_experts_match_mapped_weights) {

@@ -1437,8 +1437,12 @@ DGPP_RESIDENT_CACHE_DIR=/path      put the images somewhere else
 DGPP_RESIDENT_CACHE_VERIFY=0       opt out of payload verification (enabled by default)
 ```
 
-Delete the file to force a rebuild; the loader's log line says how many
-layers were restored versus captured on each start.
+To force a full rebuild, stop the deployment and remove the matching
+`<key>.img` and its `<key>.*` notes on each rank, including the digest,
+payload fingerprint and any Qwen FP8 head sidecar. The loader logs the
+image path and the number of layers restored and captured. Use a separate
+cache directory or clear those files when updating weights in place.
+Edits between the sampled windows can leave the layer fingerprint unchanged.
 
 `scripts/fabric_run.sh --node-probe` samples each node's reclaim/swap/GPU
 counters at 1 Hz for the run; `scripts/fabric_xrank.py LOGDIR` reads the

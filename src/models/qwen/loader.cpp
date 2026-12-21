@@ -23,6 +23,7 @@
 #include <functional>
 #include <memory>
 #include <numeric>
+#include <optional>
 #include <stdexcept>
 
 #include <initializer_list>
@@ -44,6 +45,26 @@ bool ends_with(const std::string& s, const char* suffix) {
 bool direct_expert_reads_enabled() {
   const char* flag = std::getenv("DGPP_QWEN_EXPERT_DIRECT_READ");
   return flag && std::strcmp(flag, "1") == 0 && QwenLayerStream::resident_image_dir().empty();
+}
+
+// The resident image samples a few windows in each shard. A fine-tune
+// confined to lm_head can miss every window. Bind the converted head to
+// its exact source extent and mapped file version, as for the n-gram cache.
+std::optional<uint64_t> head_revision(const TensorInfo& head) {
+  struct stat st{};
+  if (!head.owner || !head.owner->mapped_stat(st) || !S_ISREG(st.st_mode) ||
+      st.st_size < 0 || static_cast<uint64_t>(st.st_size) != head.owner->map_size())
+    return std::nullopt;
+  const auto& path = head.owner->path();
+  uint64_t h = fnv1a(path.data(), path.size(), 1469598103934665603ull);
+  h = fnv_mix(h, st.st_dev);
+  h = fnv_mix(h, st.st_ino);
+  h = fnv_mix(h, st.st_size);
+  h = fnv_mix(h, st.st_mtim.tv_sec);
+  h = fnv_mix(h, st.st_mtim.tv_nsec);
+  h = fnv_mix(h, st.st_ctim.tv_sec);
+  h = fnv_mix(h, st.st_ctim.tv_nsec);
+  return fnv_mix(fnv_mix(h, head.data_begin), head.data_end);
 }
 
 // One reader per layer worker. The shard puts the FP8 weights and their
@@ -1666,21 +1687,22 @@ void QwenLoaderFamily::build_globals(const QwenTextConfig& cfg_, const QwenLocal
       float* host_scales = bump.host(scales);
       const char* flag = std::getenv("DGPP_QWEN_FP8_HEAD_CACHE");
       const bool cache_head = image && geo_.world == 1 && flag && std::strcmp(flag, "1") == 0;
-      // Version the note independently of the layer image.
-      constexpr const char* note = "fp8-head-v1";
+      const auto revision = cache_head ? head_revision(t) : std::nullopt;
+      constexpr const char* note = "fp8-head-v2";
       const size_t cached_bytes = align_up_256(payload_bytes) + align_up_256(scale_bytes);
-      if (cache_head && image->read_note(note, host_payload, cached_bytes, /*checked=*/true)) {
+      if (revision && image->read_note(note, host_payload, cached_bytes, revision) &&
+          head_revision(t) == revision) {
         DGPP_LOG_INFO("qwen loader: restored FP8 output head from {}", image->path());
       } else {
         fp8_quant::encode_block128(static_cast<const uint16_t*>(t.data) + static_cast<size_t>(begin) * H,
                                   static_cast<size_t>(H), count, H, host_payload, host_scales);
         source_bytes_ += static_cast<size_t>(count) * row_bytes;
-        if (cache_head) {
+        if (revision && head_revision(t) == revision) {
           std::memset(host_payload + payload_bytes, 0, align_up_256(payload_bytes) - payload_bytes);
           std::memset(reinterpret_cast<uint8_t*>(host_scales) + scale_bytes, 0,
                       align_up_256(scale_bytes) - scale_bytes);
           try {
-            image->write_note(note, host_payload, cached_bytes, /*checked=*/true);
+            image->write_note(note, host_payload, cached_bytes, revision);
             DGPP_LOG_INFO("qwen loader: cached FP8 output head beside {}", image->path());
           } catch (const std::exception& e) {
             DGPP_LOG_WARN("qwen loader: could not cache FP8 output head ({})", e.what());
