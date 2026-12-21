@@ -22,6 +22,7 @@
 #include <string>
 #include <tuple>
 #include <utility>
+#include <type_traits>
 #include <vector>
 
 #include <cuda_runtime.h>
@@ -32,6 +33,7 @@
 #include "moe_padding_fixture.hpp"
 #include "kernels/fp4_gemv.hpp"
 #include "kernels/moe_launch.hpp"
+#include "kernels/moe_route_tables.hpp"
 #include "kernels/moe_mxfp4.hpp"
 #include "kernels/latent_format.hpp"
 #include "kernels/hadamard32.hpp"
@@ -66,7 +68,7 @@ int bf16_ulps(uint16_t a, uint16_t b) {
 
 // ---- router parity at real geometry -------------------------------------
 
-void check_router(const MoeConfig& cfg, int tokens, uint64_t seed) {
+void check_router(const MoeConfig& cfg, int tokens, uint64_t seed, bool native_prefill = false) {
   Rng rng(seed);
   const int E = cfg.n_experts, H = cfg.hidden, K = cfg.top_k;
 
@@ -131,6 +133,33 @@ void check_router(const MoeConfig& cfg, int tokens, uint64_t seed) {
   MoeRouterRef ref;
   dgpp::glm_moe_ref_router(hidden.data(), gate.data(), bias.data(), cfg,
                            tokens, ref);
+
+  if (native_prefill) {
+    const auto residual = [&]() {
+      double sum = 0.;
+      for (size_t i = 0; i < ref.biased.size(); ++i) {
+        const double err = d_biased[i] - ref.biased[i];
+        sum += err * err;
+      }
+      return sum;
+    };
+    const double baseline = residual();
+    const auto prefill = [&](int rows) {
+      dgpp::launch_moe_router(d_hidden, d_gate, d_bias, d_ids, d_w, d_scores, d_biased, cfg, rows,
+                              nullptr, nullptr, /*allow_tiled=*/true, /*native_prefill=*/true);
+      DGPP_CUDA_OK(cudaDeviceSynchronize());
+    };
+    prefill(tokens);
+    require(residual() <= baseline, "native prefill router increased squared error against FP64");
+    const std::vector<float> full(d_biased, d_biased + tokens * E);
+    for (int rows : {1, 7, 16, 17, 64, tokens}) {
+      if (rows > tokens) continue;
+      std::fill_n(d_biased, tokens * E, -100.f);
+      prefill(rows);
+      require(std::equal(d_biased, d_biased + rows * E, full.begin()), "router changed with prefill width");
+      if (rows < tokens) require(d_biased[rows * E] == -100.f, "router stored beyond the live rows");
+    }
+  }
 
   std::vector<int32_t> got_ids(static_cast<size_t>(tokens) * K);
   std::vector<float> got_w(static_cast<size_t>(tokens) * K);
@@ -594,11 +623,15 @@ SmallCase make_small_case(int E, int H, int I, int K, int tokens,
   // random trellis at the routed or shared width, suh near +-0.03 (the
   // pack's input scales carry the weight magnitude) and svh near +-1 —
   // weights of the fp8 case's size; the fp8 vectors above go unused.
+  // -1 exercises all seven gate/down pairs of the Avifenesh plan.
   if (exl3_bits_routed != 0) {
     c.cfg.exl3_experts = true;
+    constexpr int mixed[][2] = {{2, 2}, {2, 3}, {3, 3}, {3, 4}, {4, 4}, {4, 5}, {5, 5}};
     for (int m = 0; m < (E + 1) * 3; ++m) {
       const bool down = m % 3 == 2;
-      const int bits = m < E * 3 ? exl3_bits_routed : exl3_bits_shared;
+      const int bits = m >= E * 3 ? exl3_bits_shared
+                       : exl3_bits_routed == -1 ? mixed[(m / 3) % 7][down]
+                                                : exl3_bits_routed;
       c.host_w.exl3.push_back(dgpp::exl3_random_matrix(rng, down ? H : I, down ? I : H, bits, 0.03f, 1.0f));
     }
   }
@@ -941,6 +974,36 @@ void require_within_fold_budget(
 
 // ---- the grouped prefill path --------------------------------
 
+DGPP_TEST(moe_tiled_segments_preserve_skewed_expert_ranges) {
+  // More than one CTA-sized scan, a hot expert on each side of the
+  // boundary, empty experts, nonidentity view IDs and a partial last tile.
+  constexpr int experts = 384, width = 64;
+  dgpp::MoeSegment *input = nullptr, *output = nullptr;
+  DGPP_CUDA_OK(cudaMallocManaged(&input, experts * sizeof(*input)));
+  int row = 0;
+  for (int i = 0; i < experts; ++i) {
+    const int n = i == 255 ? 4096 : i == 256 ? 4033 : i % 7 == 0 ? 65 : i % 3;
+    input[i] = {row, n, experts - i - 1};
+    row += n;
+  }
+  const int capacity = dgpp::moe_tile_list_capacity(experts, row, width);
+  DGPP_CUDA_OK(cudaMallocManaged(&output, capacity * sizeof(*output)));
+  DGPP_CUDA_OK(cudaMemset(output, 0x7f, capacity * sizeof(*output)));
+  dgpp::tile_moe_segments(input, experts, width, output, capacity, nullptr);
+  DGPP_CUDA_OK(cudaDeviceSynchronize());
+  int j = 0;
+  for (int i = 0; i < experts; ++i) {
+    for (int r = 0; r < input[i].rows; r += width, ++j) {
+      require(j < capacity && output[j].expert == input[i].expert && output[j].row0 == input[i].row0 + r &&
+                  output[j].rows == std::min(width, input[i].rows - r),
+              "compact tiles must cover each original expert range in order");
+    }
+  }
+  for (; j < capacity; ++j) require(output[j].rows == 0, "unused tiles retained stale routes");
+  DGPP_CUDA_OK(cudaFree(output));
+  DGPP_CUDA_OK(cudaFree(input));
+}
+
 DGPP_TEST(moe_grouped_gemv_is_bitwise_the_chunked_scale_gemm_per_segment) {
   // GIVEN segments of every shape the prefill produces — one row, a partial
   // group, several full groups plus a remainder (the multi-group loop, which
@@ -1183,6 +1246,79 @@ DGPP_TEST(moe_grouped_mma_small_case_shapes_bitwise_the_tile_gemm) {
   cudaFree(d_segs);
   cudaFree(d_views);
   c.free_all();
+}
+
+template <class Down>
+void check_ordered_fold(int H, int K, bool shared) {
+  const int tokens = 7, stride = H + 8, tk = tokens * K, shared_row = shared ? tk : -1;
+  Down* down = nullptr;
+  uint16_t* out = nullptr;
+  float* acc_out = nullptr;
+  int32_t *slots = nullptr, *ids = nullptr;
+  float* weights = nullptr;
+  int64_t* positions = nullptr;
+  DGPP_CUDA_OK(cudaMallocManaged(&down, (tk + tokens) * stride * sizeof(*down)));
+  DGPP_CUDA_OK(cudaMallocManaged(&out, tokens * H * sizeof(*out)));
+  DGPP_CUDA_OK(cudaMallocManaged(&acc_out, tokens * H * sizeof(*acc_out)));
+  DGPP_CUDA_OK(cudaMallocManaged(&slots, tk * sizeof(*slots)));
+  DGPP_CUDA_OK(cudaMallocManaged(&ids, tk * sizeof(*ids)));
+  DGPP_CUDA_OK(cudaMallocManaged(&weights, tk * sizeof(*weights)));
+  DGPP_CUDA_OK(cudaMallocManaged(&positions, tokens * sizeof(*positions)));
+  Rng rng(0x614);
+  for (int i = 0; i < (tk + tokens) * stride; ++i) {
+    const float v = 4.f * rng.unit();
+    if constexpr (std::is_same_v<Down, float>) down[i] = v;
+    else down[i] = float_to_bf16_bits(v);
+  }
+  for (int i = 0; i < tk; ++i) {
+    slots[i] = (i * 13) % tk;
+    ids[i] = rng.next() % 4;  // repeated ids exercise stable order
+    weights[i] = rng.unit();
+  }
+  for (int t = 0; t < tokens; ++t) positions[t] = t == 3 ? -1 : t;
+  if constexpr (std::is_same_v<Down, float>) {
+    dgpp::launch_moe_accum_ordered(out, down, stride, slots, ids, weights, shared_row, tokens, K, H, nullptr, positions);
+    dgpp::launch_moe_accum_ordered_f32(acc_out, down, stride, slots, ids, weights, shared_row, tokens, K, H, nullptr,
+                                      positions);
+  } else {
+    dgpp::launch_moe_accum_ordered_bf16down(out, down, stride, slots, ids, weights, tokens, K, H, nullptr,
+                                           shared_row, positions);
+    dgpp::launch_moe_accum_ordered_f32_bf16down(acc_out, down, stride, slots, ids, weights, tokens, K, H, nullptr,
+                                               shared_row, positions);
+  }
+  const auto value = [&](int index) {
+    if constexpr (std::is_same_v<Down, float>) return down[index];
+    else return bf16_bits_to_float(down[index]);
+  };
+  DGPP_CUDA_OK(cudaDeviceSynchronize());
+  for (int t = 0; t < tokens; ++t) {
+    std::vector<int> order(K);
+    for (int j = 0; j < K; ++j) order[j] = t * K + j;
+    std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return ids[a] < ids[b]; });
+    for (int h = 0; h < H; ++h) {
+      float acc = 0.f;
+      if (positions[t] >= 0) {
+        for (int s : order)
+          acc = std::fma(weights[s], value(slots[s] * stride + h), acc);
+        if (shared) acc = std::fma(1.f, value((tk + t) * stride + h), acc);
+      }
+      require(!std::memcmp(acc_out + t * H + h, &acc, sizeof(float)), "FP32 fold changed accumulation order");
+      require(out[t * H + h] == float_to_bf16_bits(acc), "BF16 expert accumulation differs from the ordered fold");
+    }
+  }
+  DGPP_CUDA_OK(cudaFree(acc_out));
+  for (void* p : {static_cast<void*>(down), static_cast<void*>(out), static_cast<void*>(slots),
+                  static_cast<void*>(ids), static_cast<void*>(weights), static_cast<void*>(positions)})
+    DGPP_CUDA_OK(cudaFree(p));
+}
+
+DGPP_TEST(moe_ordered_fold_preserves_order_padding_and_row_stride) {
+  check_ordered_fold<uint16_t>(5120, 6, true);
+  for (int h : {2048, 2560, 4096, 6144}) {
+    const int k = h == 2560 ? 10 : 8;
+    check_ordered_fold<uint16_t>(h, k, false);
+    check_ordered_fold<float>(h, k, h >= 4096);
+  }
 }
 
 DGPP_TEST(moe_accum_ordered_is_bitwise_the_fmaf_chain) {
@@ -1481,12 +1617,11 @@ DGPP_TEST(moe_router_tiled_dots_are_bitwise_the_warp_form) {
 }
 
 DGPP_TEST(moe_router_tiled_path_is_the_warp_path_at_decode_rows) {
-  // A decode batch of 16 to 64 rows takes the tiled dots with four experts a
-  // tile, a longer one sixteen. Both against the warp path in ids, weights,
-  // scores and biased scores, for the three router modes, on Inkling 2
-  // Mini's router and on one whose expert count fills no tile width.
+  // Sweep both sides of the grouped, tiled and scalar boundaries,
+  // including ragged token groups and expert counts with tile tails.
   struct Geo { int E, H, K; };
-  for (const Geo g : {Geo{128, 2304, 8}, Geo{130, 2560, 6}}) {
+  for (const Geo g : {Geo{128, 2304, 8}, Geo{130, 2560, 6}, Geo{384, 5120, 6}, Geo{256, 2048, 8},
+                      Geo{512, 2560, 10}, Geo{288, 4096, 8}, Geo{256, 6144, 8}, Geo{256, 8192, 8}}) {
     const int E = g.E, H = g.H, K = g.K, kMaxRows = 96;
     std::mt19937 rng(0x7A11ED + E);
     std::uniform_real_distribution<float> U(-1.f, 1.f);
@@ -1516,7 +1651,7 @@ DGPP_TEST(moe_router_tiled_path_is_the_warp_path_at_decode_rows) {
       cfg.routed_scaling_factor = mode == dgpp::MoeRouterMode::SoftmaxTopk ? 1.0f : 2.5f;
       cfg.norm_topk_prob = true;
       cfg.router_mode = mode;
-      for (const int rows : {16, 24, 32, 96}) {
+      for (const int rows : {2, 3, 4, 7, 8, 9, 15, 16, 17, 24, 25, 32, 33, 48, 49, 64, 65, 96}) {
         dgpp::launch_moe_router(d_hidden, d_gate, d_bias, d_ids_a, d_w_a, d_scores_a, d_biased_a,
                                 cfg, rows, nullptr, nullptr, /*allow_tiled=*/false);
         dgpp::launch_moe_router(d_hidden, d_gate, d_bias, d_ids_b, d_w_b, d_scores_b, d_biased_b,
@@ -1531,7 +1666,7 @@ DGPP_TEST(moe_router_tiled_path_is_the_warp_path_at_decode_rows) {
         require(std::memcmp(d_w_a, d_w_b, size_t(rows) * K * 4) == 0, ("tiled router weights: " + at).c_str());
       }
     }
-    std::printf("[ OK ] tiled router at decode rows: %d experts x %d, three modes, 16 to 96 rows\n", E, H);
+    std::printf("[ OK ] tiled router at decode rows: %d experts x %d, three modes, 2 to 96 rows\n", E, H);
     for (void* pp : {(void*)d_hidden, (void*)d_gate, (void*)d_bias, (void*)d_scores_a,
                      (void*)d_scores_b, (void*)d_biased_a, (void*)d_biased_b, (void*)d_w_a,
                      (void*)d_w_b, (void*)d_ids_a, (void*)d_ids_b})
@@ -1555,6 +1690,16 @@ DGPP_TEST(moe_router_matches_oracle_real_geometry) {
   sp.hidden = 5120;
   sp.routed_scaling_factor = 1.5f;
   for (int tokens : {1, 5, 70}) check_router(sp, tokens, 0x5A5A + tokens);
+}
+
+DGPP_TEST(flash_prefill_router_matches_fp64_and_is_independent_of_tile_tails) {
+  MoeConfig cfg;
+  cfg.router_mode = dgpp::MoeRouterMode::SqrtSoftplusBias;
+  cfg.n_experts = 384;
+  cfg.top_k = 6;
+  cfg.hidden = 5120;
+  cfg.routed_scaling_factor = 1.5f;
+  check_router(cfg, 70, 0x1214, true);
 }
 
 DGPP_TEST(moe_router_ties_break_to_lower_expert_id) {
@@ -1730,27 +1875,49 @@ DGPP_TEST(moe_accumulation_order_is_ascending_expert) {
   c.free_all();
 }
 
-// Flash TP4, with real projection sizes. Vary route multiplicity and
+// Production four-bit projections. Vary route multiplicity and
 // padding without clearing the order / run scratch between replays.
-DGPP_TEST(moe_mxfp4_pairs_match_slots) {
+template <int K, int H, int I, int Group>
+static void check_four_bit_pairs() {
   using dgpp::kda_test::DevBuf;
-  constexpr int H = 5120, I = 576, E = 12, K = 6, T = 13, slots = T * (K + 1);
-  constexpr int packed = H * I / 2, scales = H * I / 32;
+  constexpr bool int4 = Group == 128;
+  constexpr int fmt = dgpp::kPackedScaleF16G128;
+  constexpr int E = 12, T = 56, slots = T * (K + 1);
+  constexpr int packed = H * I / 2, scales = H * I / Group;
   std::mt19937 rng(260);
   std::vector<dgpp::MoeExpertView> views(3 * E);
-  DevBuf w(views.size() * packed), sc(views.size() * scales), table(views.size() * sizeof(views[0]));
+  DevBuf w(views.size() * packed), sc(views.size() * scales * (int4 ? 2 : 1)),
+      table(views.size() * sizeof(views[0]));
   std::vector<uint8_t> values(w.bytes);
   for (auto& v : values) v = static_cast<uint8_t>(rng());
   w.upload(values.data(), w.bytes);
-  values.resize(sc.bytes);
-  for (auto& v : values) v = static_cast<uint8_t>(118 + rng() % 5);
-  sc.upload(values.data(), sc.bytes);
+  if constexpr (int4) {
+    std::vector<uint16_t> half(sc.bytes / sizeof(uint16_t));
+    for (auto& v : half) v = dgpp::float_to_fp16_bits(.0001f * (1 + rng() % 100));
+    sc.upload(half.data(), sc.bytes);
+  } else {
+    values.resize(sc.bytes);
+    for (auto& v : values) v = static_cast<uint8_t>(Group == 32 ? 118 + rng() % 5 : 1 + rng() % 70);
+    sc.upload(values.data(), sc.bytes);
+  }
+  std::vector<float> globals(3 * E);
+  for (auto& g : globals) g = 6.f + (rng() % 1032) * .005f;
+  DevBuf global(globals.size() * sizeof(float));
+  global.upload(globals.data(), global.bytes);
   for (int j = 0; j < 3 * E; ++j) {
     views[j].payload = w.as<uint8_t>() + j * packed;
-    views[j].fp4_scales = sc.as<uint8_t>() + j * scales;
+    if constexpr (int4) {
+      views[j].bits = 4;
+      views[j].packed_scale_fmt = fmt;
+      views[j].packed_scales = sc.as<uint16_t>() + j * scales;
+    } else {
+      views[j].fp4_group = Group;
+      if (Group == 16) views[j].fp4_global = global.as<float>() + j;
+      views[j].fp4_scales = sc.as<uint8_t>() + j * scales;
+    }
   }
   table.upload(views.data(), table.bytes);
-  std::vector<uint16_t> x(T * H);
+  std::vector<uint16_t> x(T * H + 1);
   for (auto& v : x) v = float_to_bf16_bits((static_cast<int>(rng() % 2001) - 1000) * .001f);
   DevBuf hidden(x.size() * sizeof(uint16_t)), act(slots * I * sizeof(uint16_t)),
       out(slots * H * sizeof(float)), ctr(2 * sizeof(int));
@@ -1765,7 +1932,8 @@ DGPP_TEST(moe_mxfp4_pairs_match_slots) {
   auto* y = act.as<uint16_t>();
   auto* z = out.as<float>();
   std::vector<uint8_t> ref_act(act.bytes), ref_out(out.bytes), got_act(act.bytes), got_out(out.bytes);
-  for (int pass = 0; pass < 4; ++pass) {
+  for (int pass = 0; pass < 5; ++pass) {
+    const auto* input = hidden.as<uint16_t>() + (pass == 4 ? 1 : 0);
     std::vector<int32_t> routes(T * K);
     std::vector<int64_t> pos(T);
     for (int t = 0; t < T; ++t) {
@@ -1781,28 +1949,82 @@ DGPP_TEST(moe_mxfp4_pairs_match_slots) {
       DGPP_CUDA_OK(cudaMemset(z, 0xaa, out.bytes));
     };
     reset();
-    dgpp::launch_moe_slot_gate_up_swiglu_fp4(hidden.as<uint16_t>(), H, ids, order, experts, I, H, 0, 0,
-        nullptr, nullptr, nullptr, nullptr, y, I, slots, K, 1.5f, nullptr, -1, 32, 7, 7, false, T * K);
-    dgpp::launch_moe_slot_down_fp4(y, I, ids, order, experts, H, I, 0, 0, nullptr, nullptr,
-                                   z, H, slots, K, nullptr, -1, 32, 7, 7, ctr.as<int>(), T * K);
+    if constexpr (int4) {
+      dgpp::launch_moe_slot_gate_up_swiglu_packq(input, H, ids, order, experts, I, H, 4, 0, 0,
+                                                  y, I, slots, K, 1.5f, nullptr, -1, fmt);
+      dgpp::launch_moe_slot_down_packq(y, I, ids, order, experts, H, I, 4, 0, 0, z, H, slots, K, nullptr, -1, fmt);
+    } else {
+      dgpp::launch_moe_slot_gate_up_swiglu_fp4(input, H, ids, order, experts, I, H, 0, 0,
+          nullptr, nullptr, nullptr, nullptr, y, I, slots, K, 1.5f, nullptr, -1, Group, 7, 7, false, T * K);
+      dgpp::launch_moe_slot_down_fp4(y, I, ids, order, experts, H, I, 0, 0, nullptr, nullptr,
+                                     z, H, slots, K, nullptr, -1, Group, 7, 7, ctr.as<int>(), T * K);
+    }
     act.download(ref_act.data(), act.bytes);
     out.download(ref_out.data(), out.bytes);
     reset();
-    dgpp::launch_mxfp4_pair_order(ids, order, runs, T, E, dp.as<int64_t>(), nullptr);
-    dgpp::launch_mxfp4_pairs(hidden.as<uint16_t>(), ids, runs, experts, y, z, ctr.as<int>(), T, 1.5f, nullptr);
+    const auto project = [&](int rows) {
+      const auto kernel = int4 ? dgpp::select_moe_int4_pairs(rows, K, H, I, 4, fmt)
+                               : dgpp::select_moe_fp4_pairs(rows, K, H, I, Group);
+      require(kernel != nullptr, "missing four-bit pair kernel");
+      dgpp::launch_moe_pair_order(ids, order, runs, rows, K, E, dp.as<int64_t>(), nullptr);
+      kernel(input, ids, runs, experts, y, z, ctr.as<int>(), rows, 1.5f, nullptr);
+    };
+    project(T);
     int count, counters[2];
     dr.download(&count, sizeof(count));
     int expected = 0;
     for (int e = 0; e < E; ++e)
       expected += (static_cast<int>(std::count(routes.begin(), routes.end(), e)) + 1) / 2;
-    require(count == expected, "paired MXFP4 tile count");
+    require(count == expected, "paired four-bit tile count");
     ctr.download(counters, sizeof(counters));
-    require(counters[0] == 0 && counters[1] == 0, "paired MXFP4 down left its queue live");
+    require(counters[0] == 0 && counters[1] == 0, "paired four-bit down left its queue live");
     act.download(got_act.data(), act.bytes);
     out.download(got_out.data(), out.bytes);
-    require(got_act == ref_act, "paired MXFP4 SwiGLU changed a slot");
-    require(got_out == ref_out, "paired MXFP4 down changed a slot");
+    require(got_act == ref_act, "paired four-bit SwiGLU changed a slot");
+    require(got_out == ref_out, "paired four-bit down changed a slot");
+    // A request can alternate between narrow and wide verification
+    // graphs. Changing the neighbors (including the last slot of an
+    // odd run) must not change the live prefix or write past it.
+    if (pass <= 1) {
+      for (int rows : {2, 3, 4, 13, 20, 23, 32, 33, 43}) {
+        reset();
+        if (int4 && rows < 4) continue;
+        project(rows);
+        act.download(got_act.data(), act.bytes);
+        out.download(got_out.data(), out.bytes);
+        const size_t prefix = static_cast<size_t>(rows) * (K + 1);
+        const size_t a = prefix * I * sizeof(uint16_t), b = prefix * H * sizeof(float);
+        require(std::equal(got_act.begin(), got_act.begin() + a, ref_act.begin()), "gate depends on batch width");
+        require(std::equal(got_out.begin(), got_out.begin() + b, ref_out.begin()), "down depends on batch width");
+        require(std::all_of(got_act.begin() + a, got_act.end(), [](uint8_t x) { return x == 0x55; }),
+                "gate wrote past the batch");
+        require(std::all_of(got_out.begin() + b, got_out.end(), [](uint8_t x) { return x == 0xaa; }),
+                "down wrote past the batch");
+      }
+    }
   }
+}
+
+DGPP_TEST(moe_mxfp4_pairs_match_slots) {
+  check_four_bit_pairs<6, 5120, 576, 32>();
+}
+
+DGPP_TEST(moe_mxfp4_draft_pairs_match_slots) {
+  check_four_bit_pairs<3, 5120, 576, 32>();
+}
+
+DGPP_TEST(moe_nvfp4_pairs_match_slots) {
+  check_four_bit_pairs<8, 4096, 512, 16>();
+  check_four_bit_pairs<8, 4096, 1024, 16>();
+  check_four_bit_pairs<10, 2560, 640, 16>();
+}
+
+DGPP_TEST(moe_int4_pairs_match_slots) {
+  check_four_bit_pairs<10, 2560, 640, 128>();
+  using dgpp::select_moe_int4_pairs;
+  require(!select_moe_int4_pairs(3, 10, 2560, 640, 4, dgpp::kPackedScaleF16G128), "short int4 batch");
+  require(!select_moe_int4_pairs(4, 10, 2560, 640, 8, dgpp::kPackedScaleF16G128), "int8 fallback");
+  require(!select_moe_int4_pairs(4, 10, 2560, 640, 4, dgpp::kPackedScaleBf16G64), "G64 fallback");
 }
 
 // Fuzz the device dispatch table, including the persistent down kernel's
@@ -1810,8 +2032,9 @@ DGPP_TEST(moe_mxfp4_pairs_match_slots) {
 DGPP_TEST(moe_slot_order_padding_fuzz) {
   std::mt19937 rng(199);
   constexpr int E = 32;
-  for (int tokens : {1, 3, 5, 7, 17, 65, 96}) for (int K : {1, 6, 8}) {
+  for (int tokens : {1, 3, 5, 7, 17, 65, 96}) for (int K : {1, 3, 6, 8, 10}) {
     const int slots = tokens * (K + 1);
+    if (slots > 1024) continue;
     const int group_cap = dgpp::moe_run_groups_max(slots);
     std::vector<int32_t> ids(tokens * K), order(slots), runs(slots + group_cap);
     std::vector<int64_t> pos(tokens);
@@ -1854,6 +2077,30 @@ DGPP_TEST(moe_slot_order_padding_fuzz) {
       }
       groups.resize(group_cap, -1);
       require(std::equal(groups.begin(), groups.end(), runs.begin() + slots), "EXL3 long-run launch list");
+      if (K != 1) {
+        // Build the expected pairs in token order, independent of the
+        // GPU sort. Include a singleton shared expert at one live row.
+        const bool shared = (pass & 2) == 0;
+        std::vector<std::vector<int>> by_expert(E + 1);
+        for (int t = 0; t < tokens; ++t) {
+          if (pos[t] < 0) continue;
+          const int base = t * (K + 1);
+          if (shared) by_expert[0].push_back(base + K);
+          for (int j = 0; j < K; ++j) by_expert[1 + ids[t * K + j]].push_back(base + j);
+        }
+        std::vector<int32_t> expected(1);
+        for (const auto& run : by_expert)
+          for (size_t a = 0; a < run.size(); a += 2) {
+            const int second = a + 1 < run.size() ? run[a + 1] + 1 : 0;
+            expected.push_back(run[a] | (second << 16));
+          }
+        expected[0] = static_cast<int32_t>(expected.size() - 1);
+        dgpp::launch_moe_pair_order(di.as<int32_t>(), ord.as<int32_t>(), dr.as<int32_t>(), tokens, K, E,
+                                    dp.as<int64_t>(), nullptr, shared);
+        dr.download(runs.data(), dr.bytes);
+        require(expected.size() <= runs.size() && std::equal(expected.begin(), expected.end(), runs.begin()),
+                "paired dispatch lost, duplicated or reordered a slot");
+      }
       if (pass == 0) {
         // A launch without run lengths still interleaves shared slots
         // with the first routed ones. Pass zero has every token live.
@@ -3200,7 +3447,8 @@ DGPP_TEST(moe_mixed346_expert_path_matches_oracle) {
   // bitwise the host chain (one and several decode rows, the graph table,
   // the short prefill).
   for (auto [E, H, I, K, M] : std::vector<std::tuple<int, int, int, int, int>>{
-           {8, 256, 128, 2, 1}, {8, 256, 128, 2, 3}, {8, 512, 256, 3, 6}, {16, 1024, 512, 4, 5}}) {
+           {8, 256, 128, 2, 1}, {8, 256, 128, 2, 3}, {8, 512, 256, 3, 6}, {16, 1024, 512, 4, 5},
+           {8, 6144, 512, 8, 5}}) {
     std::vector<const char*> forms(static_cast<size_t>(E));
     for (int e = 0; e < E; ++e) forms[static_cast<size_t>(e)] = kM346Forms[e % 8];
     SmallCase c = make_small_case(E, H, I, K, M, 0x346A8 + E + 7 * M, false, false, 0, 16, 0, 0, forms.data());
@@ -3382,14 +3630,16 @@ DGPP_TEST(moe_sliced_ranks_fold_matches_unsliced_oracle_packq) {
 // ---- the EXL3 experts (2026-10-22, docs/deepseek_v41_flash_exl3_plan.md §3.3) --
 // The pack's shapes in miniature: hidden 512, an intermediate of 256 or
 // 640 (five blocks: the uneven world-4 slice), routed experts at 3 / 4 / 6
-// bits with a 6-bit shared expert, and the uniform 8-bit pair. The host
+// bits with a 6-bit shared expert, mixed 2–5 bits with a 5-bit shared
+// expert, and the uniform 8-bit pair. The host
 // chain within the expert budget of the double oracle (the full
 // reconstruct); the decode slot path bitwise the host chain (the same
 // core per row); the sliced ranks' fold within the partials' budget.
 DGPP_TEST(moe_exl3_expert_path_matches_oracle) {
   struct Case { int E, H, I, K, M, rb, sb; };
   const Case cases[] = {{8, 512, 256, 2, 1, 4, 6}, {8, 512, 256, 2, 5, 3, 6}, {8, 512, 256, 2, 12, 6, 6},
-                        {8, 512, 640, 2, 3, 4, 6}, {4, 256, 128, 2, 7, 8, 8}};
+                        {8, 512, 640, 2, 3, 4, 6}, {4, 256, 128, 2, 7, 8, 8},
+                        {8, 256, 256, 6, 12, -1, 5}, {8, 256, 256, 6, 4, 3, 5}};
   for (const Case& cs : cases) {
     SmallCase c = make_small_case(cs.E, cs.H, cs.I, cs.K, cs.M, 0xE713 + cs.M + cs.rb, false, false, 0, 16, 0, 0,
                                   nullptr, -1, cs.rb, cs.sb);
@@ -3402,6 +3652,29 @@ DGPP_TEST(moe_exl3_expert_path_matches_oracle) {
   }
 }
 
+DGPP_TEST(moe_exl3_mixed_rejects_bad_projection_widths) {
+  SmallCase c = make_small_case(8, 256, 256, 6, 1, 0xE7B1, false, false, 0, 16, 0, 0, nullptr, -1, -1, 5);
+  c.alloc();
+  MoeLayer layer(c.dev_w, c.cfg, 1, /*decode_slots=*/1);
+  auto reject = [&](int matrix, int bits) {
+    auto& w = c.expert_mats_exl3[matrix];
+    const int saved = w.bits;
+    w.bits = bits;
+    bool rejected = false;
+    try {
+      layer.enqueue_decode(c.d_hidden, c.d_out, 1, nullptr, nullptr);
+    } catch (const std::runtime_error& error) {
+      rejected = std::string(error.what()).find("inconsistent EXL3 routed") != std::string::npos;
+    }
+    w.bits = saved;
+    require(rejected, "mixed EXL3 widths must be checked before launching");
+  };
+  reject(1, 3);  // the first expert's gate is 2-bit
+  reject(2, 1);
+  reject(5, 6);
+  c.free_all();
+}
+
 // The decode slot path's expert-run form (2026-10-23): with few experts
 // and many rows, the expert-sorted order has long equal-expert runs (the
 // shared expert's is every row), so the cases past 16 rows run the 64-row
@@ -3412,7 +3685,8 @@ DGPP_TEST(moe_exl3_decode_slot_path_is_bitwise_host_path) {
   struct Case { int E, H, I, K, M, rb, sb; };
   const Case cases[] = {{8, 512, 256, 2, 1, 4, 6},  {8, 512, 256, 2, 3, 3, 6},  {8, 512, 640, 4, 2, 6, 6},
                         {8, 512, 256, 2, 17, 4, 6}, {8, 512, 640, 4, 40, 3, 6}, {4, 256, 128, 2, 64, 8, 8},
-                        {8, 512, 256, 2, 64, 6, 6}, {4, 256, 128, 2, 80, 4, 6},  {8, 512, 256, 2, 96, 3, 6}};
+                        {8, 512, 256, 2, 64, 6, 6}, {4, 256, 128, 2, 80, 4, 6},  {8, 512, 256, 2, 96, 3, 6},
+                        {8, 512, 256, 6, 1, -1, 5}, {8, 512, 256, 6, 96, -1, 5}, {8, 512, 256, 6, 32, 3, 5}};
   for (const Case& cs : cases) {
     SmallCase c = make_small_case(cs.E, cs.H, cs.I, cs.K, cs.M, 0xE7D0 + cs.M + cs.rb, false, false, 0, 16, 0, 0,
                                   nullptr, -1, cs.rb, cs.sb);
@@ -3458,7 +3732,8 @@ DGPP_TEST(moe_exl3_sliced_ranks_fold_matches_unsliced_oracle) {
   struct Case { int E, H, I, K, M, world, rb, sb; };
   const Case cases[] = {{8, 512, 640, 2, 3, 4, 4, 6},   // 2/1/1/1 blocks: the uneven split
                         {8, 512, 640, 2, 2, 2, 3, 6},   // 3/2 blocks
-                        {8, 512, 256, 2, 4, 2, 6, 6}};  // even
+                        {8, 512, 256, 2, 4, 2, 6, 6},   // even
+                        {8, 256, 768, 6, 5, 2, -1, 5}, {8, 256, 768, 6, 5, 4, -1, 5}};
   for (const Case& cs : cases) {
     SmallCase c = make_small_case(cs.E, cs.H, cs.I, cs.K, cs.M, 0xE75C + cs.world + cs.rb, false, false, 0, 16, 0, 0,
                                   nullptr, -1, cs.rb, cs.sb);

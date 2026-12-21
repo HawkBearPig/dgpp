@@ -38,8 +38,15 @@ constexpr int kWideBlocks = 48;
 constexpr int kWideUnroll = 4;
 constexpr int kLightUnroll = 2;
 constexpr int kLightBlocksDefault = 16;
-// DGPP_L2_PREFETCH_LIGHT_BLOCKS: the Light rate's grid (tuning knob).
-int light_blocks() { return kLightBlocksDefault; }
+int light_blocks(PrefetchRate rate) {
+  if (rate == PrefetchRate::Light8) return 8;
+  if (rate == PrefetchRate::Light24) return 24;
+  return kLightBlocksDefault;
+}
+
+bool is_light(PrefetchRate rate) {
+  return rate == PrefetchRate::Light || rate == PrefetchRate::Light8 || rate == PrefetchRate::Light24;
+}
 
 // A device word the kernel compares its fold against. Nothing sets it and
 // the fold is arbitrary, so the compare (almost) never matches — and when
@@ -113,6 +120,8 @@ __global__ __launch_bounds__(kThreads) void l2_touch_pages_kernel(const uint8_t*
 const char* rate_name(PrefetchRate r) {
   switch (r) {
     case PrefetchRate::Off: return "off";
+    case PrefetchRate::Light8:
+    case PrefetchRate::Light24:
     case PrefetchRate::Light: return "light";
     case PrefetchRate::Medium: return "medium";
     case PrefetchRate::Full: return "full";
@@ -229,7 +238,7 @@ void launch_l2_prefetch(const void* ptr, size_t bytes, PrefetchRate rate,
     else if (rate == PrefetchRate::Medium)
       launch_persisting<kWideUnroll>(p, vecs, kNarrowBlocks, stream);
     else
-      launch_persisting<kLightUnroll>(p, vecs, light_blocks(), stream);
+      launch_persisting<kLightUnroll>(p, vecs, light_blocks(rate), stream);
     return;
   }
   if (rate == PrefetchRate::Full) {
@@ -243,14 +252,14 @@ void launch_l2_prefetch(const void* ptr, size_t bytes, PrefetchRate rate,
   } else if (env_prefetch_form_touch()) {
     const size_t sb = env_touch_stride_bytes();
     const size_t touches = (end_clamped - begin + sb - 1) / sb;
-    l2_touch_pages_kernel<<<static_cast<unsigned>(std::min<size_t>(light_blocks(), (touches + kThreads - 1) / kThreads)),
+    l2_touch_pages_kernel<<<static_cast<unsigned>(std::min<size_t>(kLightBlocksDefault, (touches + kThreads - 1) / kThreads)),
                             kThreads, 0, stream>>>(reinterpret_cast<const uint8_t*>(begin), touches, sb);
   } else if (env_prefetch_form_lines()) {
     const size_t lines = (end_clamped - begin + 127) / 128;
-    l2_prefetch_lines_kernel<<<light_blocks(), kThreads, 0, stream>>>(
+    l2_prefetch_lines_kernel<<<kLightBlocksDefault, kThreads, 0, stream>>>(
         reinterpret_cast<const uint8_t*>(begin), lines);
   } else {
-    l2_prefetch_kernel<kLightUnroll><<<light_blocks(), kThreads, 0, stream>>>(p, vecs);
+    l2_prefetch_kernel<kLightUnroll><<<light_blocks(rate), kThreads, 0, stream>>>(p, vecs);
   }
   DGPP_CUDA_OK(cudaGetLastError());
 }
@@ -321,6 +330,13 @@ WeightPrefetcher::WeightPrefetcher() {
                 "layer rate {}",
                 window_bytes_ >> 20, rate_name(boundary_rate_),
                 rate_name(layer_rate_));
+}
+
+void WeightPrefetcher::set_light_rates(PrefetchRate boundary, PrefetchRate layer) {
+  if (!is_light(boundary) || !is_light(layer))
+    throw std::invalid_argument("l2 prefetch: expected Light grid sizes");
+  if (is_light(boundary_rate_)) boundary_rate_ = boundary;
+  if (is_light(layer_rate_)) layer_rate_ = layer;
 }
 
 WeightPrefetcher::~WeightPrefetcher() {

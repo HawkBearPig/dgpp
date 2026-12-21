@@ -78,6 +78,39 @@ __global__ void act_qdq_fp8_block_kernel(const uint16_t* __restrict__ x, size_t 
   }
 }
 
+__global__ void pack_flash_routes_kernel(const int32_t* ids, const float* weights, FlashMoeRow* packed, int rows) {
+  dgpp_pdl_wait();
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  const int r = i / 8, k = i % 8;
+  if (r >= rows) return;
+  if (k < FlashMoeRow::routed) {
+    const int src = r * FlashMoeRow::routed + k;
+    packed[r].ids[k] = ids[src];
+    packed[r].weights[k] = weights[src];
+  }
+  packed[r].padding[k] = 0;
+  if (k < 4) packed[r].padding[k + 8] = 0;
+}
+
+__global__ void unpack_flash_routes_kernel(const FlashMoeRow* packed, int32_t* ids, float* weights, int rows) {
+  dgpp_pdl_wait();
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  const int r = i / 8, k = i % 8;
+  if (r >= rows || k >= FlashMoeRow::routed) return;
+  const int dst = r * FlashMoeRow::routed + k;
+  ids[dst] = packed[r].ids[k];
+  weights[dst] = packed[r].weights[k];
+}
+
+__global__ void expand_flash_moe_rows_kernel(const FlashMoeRow* packed, uint16_t* x) {
+  dgpp_pdl_wait();
+  constexpr int H = FlashMoeRow::hidden;
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  const int r = i / H, col = i % H;
+  const float s = e8m0_byte_to_float(packed[r].scales[col / 32]);
+  x[i] = latent_fp8_block_decode_bf16(packed[r].codes[col], s);
+}
+
 __global__ void scatter_row_weights_kernel(const int32_t* __restrict__ slot_row, const float* __restrict__ weights, int n,
                                            float* __restrict__ row_weight) {
   dgpp_pdl_wait();
@@ -138,6 +171,30 @@ void launch_act_quant_fp8_block(const uint16_t* x, size_t x_stride, uint8_t* cod
                                                                  0.0f, codes, code_stride, scales, scale_stride);
     DGPP_CUDA_OK(cudaGetLastError());
   }
+}
+
+void launch_pack_flash_moe_rows(const uint16_t* x, const int32_t* ids, const float* weights,
+                                FlashMoeRow* packed, int rows, cudaStream_t stream) {
+  if (rows <= 0) return;
+  constexpr int H = FlashMoeRow::hidden;
+  launch_act_quant_fp8_block(x, H, packed->codes, sizeof(FlashMoeRow), packed->scales, sizeof(FlashMoeRow),
+                            rows, H, stream);
+  pack_flash_routes_kernel<<<(rows + 15) / 16, 128, 0, stream>>>(ids, weights, packed, rows);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+
+void launch_unpack_flash_routes(const FlashMoeRow* packed, int32_t* ids, float* weights,
+                               int rows, cudaStream_t stream) {
+  if (rows <= 0) return;
+  unpack_flash_routes_kernel<<<(rows + 15) / 16, 128, 0, stream>>>(packed, ids, weights, rows);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+
+void launch_expand_flash_moe_rows(const FlashMoeRow* packed, uint16_t* x, int rows, cudaStream_t stream) {
+  if (rows <= 0) return;
+  static_assert(FlashMoeRow::hidden % 256 == 0);
+  expand_flash_moe_rows_kernel<<<rows * (FlashMoeRow::hidden / 256), 256, 0, stream>>>(packed, x);
+  DGPP_CUDA_OK(cudaGetLastError());
 }
 
 void launch_swiglu_weight_act_qdq_fp8_block(const uint16_t* gate, const uint16_t* up, size_t stride, uint16_t* act,

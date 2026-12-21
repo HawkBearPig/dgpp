@@ -16,6 +16,7 @@
     "model_alias": "Qwen4-35B-A3B",
     "draft_head": "screen",
     "prefix_cache_gib": 6,
+    "prefill_idle_floor_tokens": 4096,
     "admission": "full",
     "admission_window": 256,
     "sampling_candidates": 128,

@@ -3,6 +3,113 @@
 The history by milestone. `PLAN.md` has the milestones' exit gates;
 project procedures and design guidance live in `docs/`.
 
+## v0.4.13 — 2026-12-20
+
+- Serve [Muse Glimmer 1.5 30B NVFP4A16 Hybrid](docs/model_cards/Muse-Glimmer-1.5-30B-NVFP4.md#nvfp4a16-hybrid)
+  on one, two or four GB10 nodes with the NVFP4 assistant. Preserve the
+  per-projection scales and BF16 activations. Load the embedding and
+  output head in lossless BF12 and share a single read of the head
+  across up to 64 verification rows.
+- Enforce Glimmer tool selection, parallel and named tool calls, custom
+  tool grammars and JSON response formats during generation.
+
+## v0.4.12 — 2026-12-20
+
+- Add [image inputs for DeepSeek-V4.1-Flash-1214](docs/vision.md#deepseek-v41-flash-1214)
+  on four DGX Sparks with MXFP4/FP8 and on two or four with Avifenesh
+  EXL3 2.8 bpw. The existing templates load the BF16 vision tower from
+  the checkpoint. Image prompts support streaming, DSpark and prefix reuse.
+- Verify projected image rows and delimiters against DeepSeek's CUDA
+  encoder. Add a [replay for image history](docs/vision.md#deepseek-v41-flash-1214-image-history)
+  where DeepSeek and DGPP can both name an earlier image's color.
+
+## v0.4.11 — 2026-12-20
+
+- Add [Avifenesh DeepSeek-V4.1-Flash-1214 EXL3 2.8 bpw](docs/model_cards/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw.md)
+  on two and four DGX Sparks. Load the mixed-width experts directly.
+  The deployment downloader also prepares the two Engram shards from
+  DeepSeek's 1214 release.
+- On two nodes, vary the number of DSpark proposals per greedy request
+  and overlap direct reads of local Engram pages with scale lookups.
+  Keep every selected expert and verify drafts with the full target head.
+- The [campaigns](docs/model_cards/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw.md#measured-performance)
+  measured 90.7 code decode tokens/s on two nodes and 136.2 on four
+  with one client. Cold 32K prefill took 11.746 and 9.623 seconds
+  respectively.
+
+## v0.4.10 — 2026-12-19
+
+- Add [Muse Glimmer 1.5 30B NVFP4](docs/model_cards/Muse-Glimmer-1.5-30B-NVFP4.md)
+  on one, two and four GB10 nodes. Serve the native chat template, tool
+  calls, images and video with the matching NVFP4 block assistant.
+- Stream long activation rows through the two-bit draft screen, pair
+  dense NVFP4 gate and up projections, and split large four-rank
+  reductions into two stages.
+- The [Glimmer campaigns](docs/model_cards/Muse-Glimmer-1.5-30B-NVFP4.md#measured-performance)
+  measured 94.5 code decode tokens/s with one client and 421.9 with eight
+  on two nodes. Four nodes reached 147.9 and 552.7 respectively.
+  Cold 32K prefill took 14.333 seconds on two nodes and 10.491 on four.
+
+## v0.4.9 — 2026-12-19
+
+- Add four-rank [NemoChonk Flash Preview inference](docs/model_cards/NemoChonk-Flash-422B-A24B-Preview.md)
+  with the native Mistral checkpoint and tokenizer, GDP recurrence,
+  sparse attention, shortcut MoE, the bundled MTP layer, tool calling
+  and Pixtral image input. Use paired bulk transfers and overlap the
+  mixer reduction with shortcut computation on four ranks. Distribute
+  sparse index selection during long prefills. Adapt verification depth
+  up to three proposals and use a 2-bit screen for the draft vocabulary.
+- The [four-node campaign](docs/model_cards/NemoChonk-Flash-422B-A24B-Preview.md#four-node-performance)
+  measured 58.42 Python decode tokens/s at one client and 218.07 at eight.
+  Cold 32K prefill fell from 19.248 to 13.690 seconds compared with the
+  earlier NemoChonk build.
+- Code benchmarks use Python completion when the chat template cannot
+  disable reasoning. The client and report reader check that the generated
+  output contains a visible function or class and no reasoning tokens.
+
+## v0.4.8 — 2026-12-18
+
+- Four-rank Ergo restores the single-request draft rate after a burst
+  and keeps useful draft prefixes eligible when two requests are live.
+  Its decode kernels reduce residual and rotation work and write expert
+  activations directly into the exchange buffer.
+- On four GB10s with Ergo EXL3 3.08 bpw v2, 19 of 20 default decode
+  medians rose compared with December 17. C1 chat rose from 30.90 to
+  31.73 tokens/s (+2.69%). C4 prose fell from 66.58 to 66.46 (−0.19%).
+  All 270 timed replies matched their previous runs. See the
+  [campaign comparison](docs/experiments/ergo-decode-profile.md#campaign-comparison)
+  and [performance tables](docs/benchmarks.md).
+- The campaign also used `vm.compaction_proactiveness=0` on every host
+  to reduce pauses from background page movement. DGPP records the
+  setting in benchmark snapshots. Administrators of dedicated inference
+  hosts can [install or roll back the optional policy](docs/configuration.md#linux-memory-compaction).
+  It affects all workloads on the host. DGPP leaves it unchanged on upgrade.
+
+## v0.4.7 — 2026-12-18
+
+- **DeepSeek-V4.1-Flash-1214 on four Sparks.** In the December 17
+  campaign, the geometric mean of five class medians at eight clients
+  rose from 189.89 in v0.4.6 to 257.69 engine decode tokens/s.
+  Single-client chat rose from 66.1 to 76.5 tokens/s. Cold 32K prefill
+  fell from 10.731 to 3.444 seconds. See the
+  [four-node results](docs/model_cards/DeepSeek-V4.1-Flash-1214.md#four-node-performance).
+- The native 1017 and 1214 templates share eight slots, a 1 GiB prefix
+  cache and per-request DSpark verification up to seven drafts. The
+  1017 EXL3 template keeps 16 slots and up to five drafts. Upgrade all
+  ranks before adopting the new templates. Existing resident images
+  and local Engram files keep their paths and formats.
+- Shared kernels reuse expert weights and batch projections. GLM-5.3
+  Mixed346 and GLM-5.3 Flash adjust draft depth to the number of live
+  requests. Qwen3.8 Flash-Next FP8 uses three drafts. The one-node
+  Qwen4 FP8 template explicitly leaves expert re-encoding off.
+- MXFP4 scale packing and two CSA2 prefill kernels now wait for their
+  inputs when launched with programmatic dependencies.
+- The [campaign](docs/benchmarks.md) covered 23 configurations. On
+  1214, HumanEval scored 160/164, GSM8K 294/300 and extraction 100/100.
+  Floating-point changes can alter greedy output. All five single-client
+  transcripts matched plain decoding on the new build, while 24 of 225
+  serving responses matched v0.4.6.
+
 ## v0.4.6 — 2026-12-16
 
 - **DeepSeek-V4.1-Flash-1214 serves eight active requests on four Sparks.**

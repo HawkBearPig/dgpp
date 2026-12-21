@@ -26,8 +26,10 @@ struct ExpertCore : Core<kBits == 0 ? 4 : kBits, kMT, kCap, kBudget> {
     if constexpr (kBits != 0) {
       return Form<kBits>::kSmemBytes;
     } else {
-      constexpr size_t a = Form<2>::kSmemBytes, b = Form<3>::kSmemBytes, d = Form<4>::kSmemBytes;
-      return a > b ? (a > d ? a : d) : (b > d ? b : d);
+      constexpr size_t a = Form<2>::kSmemBytes, b = Form<3>::kSmemBytes;
+      constexpr size_t c = Form<4>::kSmemBytes, d = Form<5>::kSmemBytes;
+      constexpr size_t ab = a > b ? a : b, cd = c > d ? c : d;
+      return ab > cd ? ab : cd;
     }
   }();
 
@@ -48,6 +50,7 @@ struct ExpertCore : Core<kBits == 0 ? 4 : kBits, kMT, kCap, kBudget> {
         case 2: return product<2>(smem, xh, stride, rows, v, n0, k, c);
         case 3: return product<3>(smem, xh, stride, rows, v, n0, k, c);
         case 4: return product<4>(smem, xh, stride, rows, v, n0, k, c);
+        case 5: return product<5>(smem, xh, stride, rows, v, n0, k, c);
         default: asm volatile("trap;");
       }
     }
@@ -68,15 +71,18 @@ __device__ __forceinline__ int view_base_of(const int32_t* __restrict__ ids, int
 // form). A launch serves one run class — kMT 1 the runs of up to 16 rows,
 // kMT 4 the longer ones (up to 64, the decode batch's bound) — and a block
 // of the other class returns.
-// The block's run: the 16-row tile (kMT 1) at position blockIdx.y, which
+// The block's run: the 16-row tile (kMT 1) at position blockIdx.y (with
+// position first moved to the front without changing the run buffers), which
 // computes when it leads a run of up to kMoeRunTileRows rows (every
 // position when `runs` is null); the 64-row tile (kMT 4) from the order
 // kernel's group list after the run lengths (moe_launch.hpp): entry
 // blockIdx.y = position | rows << 16, -1 past the last group.
 template <int kMT>
-__device__ __forceinline__ bool run_block_rows(const int32_t* __restrict__ runs, int slots, int* p, int* L) {
+__device__ __forceinline__ bool run_block_rows(const int32_t* __restrict__ runs, int slots, int* p, int* L,
+                                              int first = 0) {
   if constexpr (kMT == 1) {
-    *p = static_cast<int>(blockIdx.y);
+    const int y = static_cast<int>(blockIdx.y);
+    *p = y == 0 ? first : (y <= first ? y - 1 : y);
     if (*p >= slots) return false;
     *L = runs ? runs[*p] : 1;
     return *L > 0 && *L <= kMoeRunTileRows;

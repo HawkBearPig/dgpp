@@ -1283,9 +1283,9 @@ std::vector<size_t> bulk_case_sizes(bool one_lane) {
 // Replay the same graph with new bytes on every rotation. Poison every
 // non-owned row before gathering so a replicated fold or a wrong owner
 // cannot accidentally match the rank-order oracle.
-void partition_replay_cases(CollectiveBus& bus, int rank) {
-  if (!bus.supports_token_partition() || bus.supports_token_partition(1))
-    throw std::runtime_error("an explicit graph can partition but the model needs additional reserved nodes");
+void partition_replay_cases(CollectiveBus& bus, int rank, bool gather_only = false) {
+  if (!bus.supports_quarter_gather() || bus.supports_token_partition() == gather_only || bus.supports_token_partition(1))
+    throw std::runtime_error("unexpected partition capabilities for explicit graph");
   std::string invalid;
   for (const auto bad : {dgpp::net::BusTokenPartition{0, true}, {7, false}, {24, false}})
     if (bus.allreduce_record(nullptr, nullptr, nullptr, 64, &invalid, false, bad) ||
@@ -1297,6 +1297,15 @@ void partition_replay_cases(CollectiveBus& bus, int rank) {
       {4, 8}, {4, 40}, {4, 248}, {4, 256}, {4, 2048}, {4, 10240}, {4, 30720}, {4, 65536}};
   for (int i = 0; i < 32; ++i)
     shapes.emplace_back(1 + random() % 23, 8 * (1 + random() % 384));
+  if (gather_only) {
+    // The compact kernel uses the flag grid even when an ordinary write
+    // this small would report a different number of ready blocks.
+    shapes.clear();
+    for (unsigned rows : {1, 2, 3, 4, 5, 7, 8, 16}) {
+      shapes.emplace_back(4, 448 * rows);
+      shapes.emplace_back(4, 1280 * rows);
+    }
+  }
   cudaStream_t stream;
   DGPP_CUDA_OK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
   for (size_t variant = 0; variant < shapes.size(); ++variant) {
@@ -1311,12 +1320,13 @@ void partition_replay_cases(CollectiveBus& bus, int rank) {
     std::string error;
     if (!bus.graph_record_begin(&error, static_cast<int>(variant))) throw std::runtime_error(error);
     DGPP_CUDA_OK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
-    if (!bus.allreduce_record(stream, input, output, n, &error, false, {width, false}))
+    if (!gather_only && !bus.allreduce_record(stream, input, output, n, &error, false, {width, false}))
       throw std::runtime_error(error);
-    if (first) DGPP_CUDA_OK(cudaMemsetAsync(output, 0xff, first * 2, stream));
-    if (last < n) DGPP_CUDA_OK(cudaMemsetAsync(output + last, 0xff, (n - last) * 2, stream));
+    uint16_t* partial = gather_only ? input : output;
+    if (first) DGPP_CUDA_OK(cudaMemsetAsync(partial, 0xff, first * 2, stream));
+    if (last < n) DGPP_CUDA_OK(cudaMemsetAsync(partial + last, 0xff, (n - last) * 2, stream));
     uint16_t* gathered = rows == 4 && (variant % 2) ? input : output;
-    if (!bus.allreduce_record(stream, output, gathered, n, &error, false, {width, true}))
+    if (!bus.allreduce_record(stream, partial, gathered, n, &error, false, {width, true}))
       throw std::runtime_error(error);
     cudaGraph_t graph;
     cudaGraphExec_t exec;
@@ -1330,10 +1340,14 @@ void partition_replay_cases(CollectiveBus& bus, int rank) {
       for (int r = 0; r < 4; ++r) {
         std::vector<uint16_t> data;
         fill_rank_bf16(&data, n, seed + r);
-        for (size_t j = 0; j < n; ++j) sum[j] += dgpp::net::bf16_to_f32(data[j]);
+        if (gather_only)
+          std::copy_n(data.begin() + r * width, width, want.begin() + r * width);
+        else
+          for (size_t j = 0; j < n; ++j) sum[j] += dgpp::net::bf16_to_f32(data[j]);
         if (r == rank) local = std::move(data);
       }
-      for (size_t j = 0; j < n; ++j) want[j] = dgpp::net::bf16_from_f32_rne(sum[j]);
+      if (!gather_only)
+        for (size_t j = 0; j < n; ++j) want[j] = dgpp::net::bf16_from_f32_rne(sum[j]);
       DGPP_CUDA_OK(cudaMemcpyAsync(input, local.data(), n * 2, cudaMemcpyHostToDevice, stream));
       if (!bus.graph_replay_arm(&error, static_cast<int>(variant))) throw std::runtime_error(error);
       DGPP_CUDA_OK(cudaGraphLaunch(exec, stream));
@@ -1357,7 +1371,7 @@ void partition_replay_cases(CollectiveBus& bus, int rank) {
 // the real distributed bulk/latency/stream composition without placing every
 // rank's spinning kernels in the same instrumented CUDA context.
 int distributed_bulk_cases(int rank, int world, const std::string& peer,
-                           uint16_t port, bool one_lane, bool paired) {
+                           uint16_t port, bool one_lane, bool paired, bool write_gather) {
   auto options = base_options(rank, port);
   options.world_size = world;
   options.rendezvous_host = rank == 0 ? "" : peer;
@@ -1373,6 +1387,12 @@ int distributed_bulk_cases(int rank, int world, const std::string& peer,
     options.bulk_inflight_per_lane = 8;
     options.lat_slot_bytes = 524288;
   }
+  if (write_gather) {
+    if (one_lane || paired || world != 4) throw std::invalid_argument("--write-gather needs four ranks and two lanes");
+    options.latency_transport = BusLatencyTransport::kWrite;
+    options.write_trailer_wait = options.write_two_stage = true;
+    options.lat_slot_bytes = 524288;
+  }
   CollectiveBus bus(options);
   std::string error;
   if (!bus.start(&error)) {
@@ -1380,6 +1400,11 @@ int distributed_bulk_cases(int rank, int world, const std::string& peer,
     return 1;
   }
   int failures = 0;
+  if (write_gather) {
+    partition_replay_cases(bus, rank, /*gather_only=*/true);
+    bus.stop();
+    return 0;
+  }
   auto sizes = bulk_case_sizes(one_lane);
   if (paired) {
     if (bus.bulk_segment_bytes() != (32u << 20)) throw std::runtime_error("paired segment size");
@@ -1522,16 +1547,14 @@ void scenario_peer_devices() {
     want[i] = dgpp::net::bf16_from_f32_rne(acc);
   }
 
-  // The peer each rank reaches through the second device (-1: none), and the
-  // derived pace as a share of the one-lane pace behind a switch. Three peers
-  // behind one device pace a lane as one of two. Two behind the busiest
-  // device divide one function's share between them: three quarters.
+  // The peer each rank reaches through the second device (-1 means none).
+  // Both layouts divide one function's share among three queue pairs.
+  // In the ring, two forwarded pairs share a cable with its adjacent pair.
   struct Layout {
     const char* name;
     int partner[4];
-    double share;
   };
-  const Layout layouts[] = {{"chain", {2, -1, 0, -1}, 0.5}, {"ring", {3, 2, 1, 0}, 0.75}};
+  const Layout layouts[] = {{"chain", {2, -1, 0, -1}}, {"ring", {3, 2, 1, 0}}};
   for (const Layout& layout : layouts) {
     auto buses = start_world(world, port, /*one_lane=*/true, /*rank0_pass_delay_us=*/0, 8192,
                              /*rank0_flight_park_decoy=*/false, [&devices, &layout](int rank, BusOptions& o) {
@@ -1547,11 +1570,11 @@ void scenario_peer_devices() {
     const double split_pace = buses[0]->bulk_pace_gbps();
     for (auto& bus : buses)
       CHECK(bus->bulk_pace_gbps() == split_pace, "every rank of a world must agree on its bulk pace");
-    CHECK(std::abs(split_pace - plain_pace * layout.share) <= 1e-9 * plain_pace ||
+    CHECK(std::abs(split_pace - plain_pace * 0.5) <= 1e-9 * plain_pace ||
               (plain_pace == 28.0 && split_pace == 28.0),
-          std::string("a world without a switch cabled as a ") + layout.name + " must pace at " +
-              std::to_string(layout.share) + " of the one-lane pace: " + std::to_string(split_pace) + " against " +
-              std::to_string(plain_pace) + " behind a switch");
+          std::string("a world without a switch cabled as a ") + layout.name +
+              " must pace at half the one-lane rate, got " + std::to_string(split_pace) +
+              " against " + std::to_string(plain_pace) + " behind a switch");
 
     std::vector<std::thread> workers;
     std::vector<int> rank_failures(static_cast<size_t>(world), 0);
@@ -2163,6 +2186,26 @@ void scenario_block_records() {
   static_assert(!bus_write_trailer_wait(true, 4, 1, 16384));
   static_assert(!bus_write_trailer_wait(true, 5, 2, 16384));
   static_assert(bus_write_trailer_wait(true, 4, 2, 16384));
+  static_assert(!bus_write_two_stage(false, 4, 2, 32 * 5120));
+  static_assert(!bus_write_two_stage(true, 2, 2, 32 * 5120));
+  static_assert(!bus_write_two_stage(true, 4, 1, 32 * 5120));
+  static_assert(!bus_write_two_stage(true, 4, 2, 31 * 5120));
+  static_assert(!bus_write_two_stage(true, 4, 2, 32 * 5120 + 8));
+  static_assert(!bus_write_two_stage(true, 4, 2, 97 * 5120));
+  static_assert(bus_write_two_stage(true, 4, 2, 32 * 5120));
+  for (uint32_t rows = 32; rows <= 96; ++rows) {
+    const uint32_t size = rows * 5120;
+    const BusTokenPartition scatter{size / 4, false, true};
+    for (int rank = 0; rank < 4; ++rank) {
+      uint32_t a, b, c, d;
+      scatter.owner_rail(size, rank, 0, a, b);
+      scatter.owner_rail(size, rank, 1, c, d);
+      CHECK(a == rank * scatter.width / kBusWriteChunkElems, "first chunk of owner's range");
+      CHECK(d == bus_write_chunks((rank + 1) * scatter.width), "end of owner's range");
+      CHECK(a < b && b == c && c < d, "rails cover the owner exactly once");
+      CHECK(b - a >= d - c && b - a <= d - c + 1, "rails balance within one chunk");
+    }
+  }
   static_assert(bus_records_per_cell(BusLatencyTransport::kSend, BusProfiling::kOff) == 0);
   static_assert(bus_records_per_cell(BusLatencyTransport::kFlag, BusProfiling::kTiming) == kBusFlagMaxBlocks);
   static_assert(bus_records_per_cell(BusLatencyTransport::kFlag, BusProfiling::kOff) == kBusFlagMaxBlocks);
@@ -3261,11 +3304,12 @@ int main(int argc, char** argv) {
   if (argc > 1) {
     int rank = -1, world = 0, port = 29924;
     std::string peer;
-    bool one_lane = false, paired = false;
+    bool one_lane = false, paired = false, write_gather = false;
     try {
       for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--paired") { paired = true; continue; }
+        if (arg == "--write-gather") { write_gather = true; continue; }
         if (arg == "--one-lane") { one_lane = true; continue; }
         if (i + 1 >= argc) throw std::invalid_argument("missing value for " + arg);
         const std::string value = argv[++i];
@@ -3277,8 +3321,8 @@ int main(int argc, char** argv) {
       }
       if ((world != 2 && world != 4) || rank < 0 || rank >= world ||
           (rank != 0 && peer.empty()) || port < 1 || port > 65535)
-        throw std::invalid_argument("use --bulk-rank R --world 2|4 --peer HOST [--port N] [--one-lane | --paired]");
-      return distributed_bulk_cases(rank, world, peer, static_cast<uint16_t>(port), one_lane, paired);
+        throw std::invalid_argument("use --bulk-rank R --world 2|4 --peer HOST [--port N] [--one-lane | --paired | --write-gather]");
+      return distributed_bulk_cases(rank, world, peer, static_cast<uint16_t>(port), one_lane, paired, write_gather);
     } catch (const std::exception& e) {
       DGPP_LOG_ERROR("distributed bulk: {}", e.what());
       return 2;

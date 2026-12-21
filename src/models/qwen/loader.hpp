@@ -224,7 +224,7 @@ class QwenNgramTableMmap {
   const uint8_t* scale_row(int64_t row) const;
   // dst[(t * heads_local + hl) * row_bytes ..] = the row of ids[t * heads +
   // head_begin + hl], for t < n: the staging the device converts. Faults
-  // the pages in parallel (a thread per 64 rows past the first 64). An
+  // the pages in parallel on larger gathers. An
   // NVFP4 table copies the scale rows to dst_scales alongside
   // (scale_row_bytes each; required then, ignored otherwise).
   void gather(const int32_t* ids, int n, int heads, int head_begin, int heads_local,
@@ -324,7 +324,7 @@ struct QwenLoaderFamily {
                             LayerResident& out);
   // The extra shard directory and its admission filter (loaders/resident_stream.hpp).
   static std::string extra_shard_dir();
-  static bool admit_extra_tensor(const std::string& name);
+  static bool admit_extra_tensor(const Config&, const std::string& name);
 };
 
 extern template class ResidentLayerStream<QwenLoaderFamily>;

@@ -333,6 +333,13 @@ constexpr bool bus_write_trailer_wait(bool enabled, int world, int lanes, uint32
   return enabled && world == 4 && lanes == 2 && elems >= 16384;
 }
 
+// Switched TP4. A second generation pays for itself from 320 KiB
+// (32 Flash rows). Each of the four owners needs whole BF16 vectors.
+constexpr bool bus_write_two_stage(bool enabled, int world, int lanes, size_t elems) {
+  return enabled && world == 4 && lanes == 2 && elems >= 32 * 5120 && elems <= 96 * 5120 &&
+         elems % 32 == 0;
+}
+
 cudaError_t launch_bus_allreduce_write(const BusAllReduceGraphView& v,
                                        int my_rank, const __nv_bfloat16* src,
                                        __nv_bfloat16* dst, uint32_t elems,

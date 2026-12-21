@@ -5,7 +5,9 @@ Requires an otherwise idle server. Accept an idle snapshot only when its
 prompt/token deltas equal the completed requests' usage, with a five-second
 deadline. Polling is outside the client and engine timing intervals.
 Arguments and JSON fields are the same as serve_load, plus each phase's
-engine counters and decode tokens/s. Warmup and isolation are reconciled too.
+engine counters and decode tokens/s. On servers that report speculative
+decoding, keep attempts and accepts at each draft position for this phase.
+Warmup and isolation are reconciled too.
 
 Two rates come out of every phase, and the tables keep them apart:
   decode tok/s  (engine)  tokens generated / the engine's decode-step time —
@@ -69,6 +71,27 @@ def reconciled_metrics(host, port, before=None, requests=(), *, timeout=5):
         time.sleep(min(0.01, remaining))
 
 
+def draft_counts(before, after):
+    """Count verified and accepted drafts, including any clipped by the output cap."""
+    prev, cur = (m.get("spec_decode") for m in (before, after))
+    if prev is None and cur is None:
+        return None  # older servers
+    if prev is None or cur is None or prev["depth"] != cur["depth"]:
+        raise RuntimeError("speculative decoding depth changed during the phase")
+    depth = cur["depth"]
+    if not depth:
+        return None
+    counts = {}
+    for name, key in (("attempts", "num_draft_tokens_per_pos_total"),
+                      ("accepts", "num_accepted_tokens_per_pos_total")):
+        if len(prev[key]) != depth or len(cur[key]) != depth:
+            raise RuntimeError("incomplete speculative decoding counters")
+        counts[name] = [b - a for a, b in zip(prev[key], cur[key])]
+    if any(not 0 <= accepted <= attempted for accepted, attempted in zip(counts["accepts"], counts["attempts"])):
+        raise RuntimeError("inconsistent speculative decoding counters")
+    return counts
+
+
 class TimedLoad:
     def __init__(self):
         self.previous = None
@@ -92,10 +115,17 @@ class TimedLoad:
             raise RuntimeError("no measurable decode work")
         result["engine"] = {**delta, "decode_tokens": tokens,
                             "tokens_per_s": tokens * 1000 / delta["step_ms"]}
+        draft = draft_counts(before, after)
+        if draft is not None:
+            result["engine"]["spec_decode"] = draft
         if reports is not None:
             reports.append(result)
         self.decode_rates.append((label.strip() or "mixed", c, result["engine"]["tokens_per_s"]))
         print(f"   engine decode: {result['engine']['tokens_per_s']:.3f} tok/s (decode steps only; the wall rate above includes prefill)", flush=True)
+        if draft is not None:
+            pairs = zip(draft["accepts"], draft["attempts"])
+            print("   drafts accepted/verified by position " +
+                  " ".join(f"p{i} {n}/{d}" for i, (n, d) in enumerate(pairs, 1) if d), flush=True)
         return rate
 
 

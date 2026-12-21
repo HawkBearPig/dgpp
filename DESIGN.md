@@ -1,11 +1,21 @@
 # DGPP Engine Design
 
 This document describes the implemented serving architecture. The
-shared runtime supports the GLM, Qwen, DeepSeek, MiMo, MiniMax, Flint, Inkling 2 and Dory architectures listed
+shared runtime supports the GLM, Qwen, DeepSeek, MiMo, MiniMax, Flint, Inkling 2, Muse Glimmer, NemoChonk Flash and Dory architectures listed
 in the [supported-model guide](README.md), with resident loading, tensor
 parallelism, decode graphs, sampling, prefix caching and speculative decoding.
 World size and memory requirements depend on the model
 and configuration.
+
+[Muse Glimmer](docs/muse_glimmer_plan.md) shards the dense MLP and the
+query heads. At TP4 each pair of ranks replicates one KV head. The
+residual branches reduce before their centered post-norm. The assistant
+reads the resulting layer outputs and shares the target's paged block
+table. Its candidate screen has no role in target scoring.
+The [NVFP4A16 Hybrid](docs/muse_glimmer_plan.md#nvfp4a16-hybrid)
+retains separate multipliers within the combined attention projection.
+It uses BF16 activations and shares the losslessly packed embedding and
+vocabulary-sharded output head with the assistant.
 
 The attention, weight-placement and state examples below describe
 GLM-5.3-Flash unless another family is named. Qwen's GDN/QSA/GR/PLE
@@ -491,10 +501,14 @@ reach every peer through one device, so a single-lane world can name the
 device for a peer (`DGPP_ROCE_PEER_DEVICES`), and that peer's queue pairs
 are created there instead of on the lane's device. Every rank recognises
 such a world in the rendezvous table, where a rank's endpoints carry more
-than one GID, and paces its bulk queue pairs for one PCIe function and the
-busiest cut: 28.3 Gb/s on a chain of four Sparks, 14.2 on a chain of five
-(where the center card forwards the six-QP bisection cut), and 42.5 on a
-ring of four or five.
+than one GID. On a 200 Gb/s link, the bus divides 85% of one PCIe function's
+100 Gb/s share among the bulk queue pairs. A chain of four Sparks divides
+that budget among three peers on an end port. On a ring of four or five,
+the busiest cable carries the adjacent pair and two forwarded pairs per
+direction. Both layouts give 28.3 Gb/s per queue pair. The middle cable of
+a five-node chain and the busiest possible cable of a six-node ring carry
+six pairs per direction, giving 14.2 Gb/s. Ring pacing assumes symmetric
+shortest paths, including either route for each pair of opposite nodes.
 
 Receive protocol for slot `S`:
 

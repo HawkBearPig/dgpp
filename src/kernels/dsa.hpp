@@ -259,17 +259,21 @@ void dsa_prepare_kernel_smem();
 //   block_tables: int32 [max_requests, blocks_per_request]; req_ids: [rows];
 //   pos: [rows]; topk_out: int32 [rows, max_selected] (-1 padded);
 //   out_counts: int32 [rows];
-//   select_ws: dsa_select_workspace_bytes(max_rows, ws_max_pools) bytes,
+//   select_ws: dsa_select_workspace_bytes(max_rows, ws_max_pools, heads) bytes,
 //     256-byte aligned; ws_max_pools is the pool capacity it was sized for
 //     (every row's visible count must fit);
 //   counter_ws: int32 [2] (the scoring ticket and the rows-done count).
-// rows <= 16 (the decode batch's cap), launched in groups of at most eight
+// The eight-head path requires ReLU, dim 128, kpool 1 and complete pages
+// of a multiple of 16 keys. It accepts up to 96 rows per launch.
+// For 32 and 64 heads, up to 96 rows launch in groups of at most eight
 // (the fused kernel's shared-memory bound; a group is the same work at any
 // grouping); grid_blocks <= 0 picks the default (at least a group's rows
 // either way: the last `rows` to finish scoring each select one row). `relu` clamps each head's fp8 dot at zero before
 // its weight (the full GLM-5.3's indexer; GLM-5.3-Flash's sums the raw
 // dots) — the same clamp in the prefill select and the host oracle.
-size_t dsa_select_workspace_bytes(int max_rows, int64_t max_pools);
+// With eight heads the workspace stores exact 32-bit scores with implicit
+// pool IDs. Omitting heads reserves sufficient space for every variant.
+size_t dsa_select_workspace_bytes(int max_rows, int64_t max_pools, int heads = 0);
 // The last call's phase stamps (globaltimer ns, the last block's view):
 // [0] entry, [1] scoring done, [2] selection start, [3] selection total
 // over rows, [4] expansion total over rows, [5] exit. A diagnostic for
@@ -394,13 +398,13 @@ bool dsa_attn_dense(const void* q_tilde, const void* latent_cache,
 // own list. Requires local_heads a multiple of 16 (returns false otherwise,
 // as for kv_lora outside 512/256); combine with dsa_attn_combine.
 // `group` (2026-10-23): kAttnSplitGroup merges each kAttnSplitGroup
-// consecutive splits of a row — the last of the group's blocks to arrive
-// folds the per-split partials from L2 with the finish's formula into the
-// group's partial (mg_ws / lg_ws / cg_ws, n_split / kAttnSplitGroup per
-// row) and discards the dead per-split rows from L2 — so the finish reads
-// eight times fewer partials and the per-split ones never write back. The
-// grouping is fixed per request, so a row's output is the same whatever
-// rows share the launch. n_split must be a multiple of the group;
+// consecutive splits of a row into a partial (mg_ws / lg_ws / cg_ws,
+// n_split / kAttnSplitGroup per row). In the general kernel the last
+// arriving block folds the split outputs from L2. For one-tile splits
+// of the block-quantized TP4 Flash caches, a second kernel can form and
+// fold those outputs in registers from probabilities in c_ws. Both
+// paths use the same order for a row regardless of its batch neighbors.
+// n_split must be a multiple of the group;
 // `tickets` holds ceil(rows * local_heads / 32) * n_split / group ints,
 // zero at rest (each group's last block resets its own).
 constexpr int kAttnSplitGroup = 8;
@@ -428,7 +432,7 @@ bool dsa_attn_listed(const void* q_tilde, const void* latent_cache,
 // launch's distinct tokens and dequantize each one's row once into the
 // workspace, bf16 [slot][kv_lora + rope]; the attention kernel then gathers
 // from that copy. The copy holds the bits the format's own decode produces,
-// so the partials are bit for bit dsa_attn_listed's. The distinct count is
+// so the default partials are bit for bit dsa_attn_listed's. The distinct count is
 // the device's to know: a launch with more than `stage_slots` distinct
 // tokens reads the cache as dsa_attn_listed does (the kernel decides, same
 // bits). Returns false, launching nothing, where the staged form does not
@@ -457,6 +461,48 @@ constexpr int dsa_attn_stage_slots(int score_width, int64_t tokens) {
   const int64_t rows = static_cast<int64_t>(kAttnStageCopyBytes / (static_cast<size_t>(score_width) * 2));
   return static_cast<int>(rows < tokens ? rows : tokens);
 }
+// A chunk of one request can share its decoded keys across tiles. Its
+// first tile (offset 0) stages the lists of all chunk.rows queries. Later
+// tiles supply their own list and count pointers, keep that workspace
+// intact and read it on the same stream. The default stages just this tile.
+struct DsaStageChunk {
+  int rows = 0;
+  int offset = 0;
+};
+
+// One source of a staged, unsplit prefill. The two sources have
+// independent lists, address spaces and stage workspaces.
+struct DsaPrefillSource {
+  const uint8_t* cache;
+  int request;
+  const int32_t* requests;
+  const int32_t* list;
+  int stride;
+  const int32_t* counts;
+  int block_tokens;
+  const int32_t* table;
+  int blocks;
+  void* workspace;
+  int64_t tokens;
+  int slots;
+};
+
+// Sixteen heads share a CTA. The main source is optional. A window
+// uses FP8 rows and a main source uses FP4 rows with compensated P.
+void dsa_attn_prefill_fp8(const uint16_t* queries, const DsaPrefillSource* main, const DsaPrefillSource& window,
+                          int rows, int heads, float scale, DsaStageChunk chunk, const float* sink,
+                          const int64_t* positions, const float* inv_freq, uint8_t* out, uint8_t* scales,
+                          cudaStream_t stream);
+
+// Same compensated attention and inverse RoPE, keeping the BF16 heads
+// for EXL3's per-group input rotations. No activation requantization.
+void dsa_attn_prefill_bf16(const uint16_t* queries, const DsaPrefillSource* main, const DsaPrefillSource& window,
+                           int rows, int heads, float scale, DsaStageChunk chunk, const float* sink,
+                           const int64_t* positions, const float* inv_freq, uint16_t* out, cudaStream_t stream);
+
+// For 512-wide FP4 block keys, compensate_probs includes the BF16
+// probability's rounding residual in the value dot. This permits one
+// longer accumulation in place of several independent split partials.
 bool dsa_attn_listed_staged(const void* q_tilde, const void* latent_cache, int32_t req,
                             const int32_t* req_ids, const int32_t* topk, int topk_stride,
                             const int32_t* counts, int rows, int n_split, int local_heads,
@@ -464,8 +510,9 @@ bool dsa_attn_listed_staged(const void* q_tilde, const void* latent_cache, int32
                             int blocks_per_request, float scale, float* m_ws, float* l_ws,
                             float* c_ws, cudaStream_t stream, LatentFormat format,
                             const float* latent_scale, int rope, int blocks_total, void* stage_ws,
-                            int64_t stage_tokens, int stage_slots);
-// The staged launches so far: [0] launches, [1] those whose distinct tokens
+                            int64_t stage_tokens, int stage_slots, DsaStageChunk chunk = {},
+                            bool compensate_probs = false);
+// Counts per staged copy across its tiles. [0] copies, [1] those whose distinct tokens
 // exceeded the copy (read from the cache), [2] distinct tokens summed,
 // [3] the most in a launch. `clear` resets. Synchronizes `stream`.
 void dsa_attn_stage_stats(unsigned long long out[4], bool clear, cudaStream_t stream);

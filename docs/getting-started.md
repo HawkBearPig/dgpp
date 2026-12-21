@@ -8,6 +8,11 @@ For the abbreviated command sequence, see the README's [getting started](../READ
 
 For compilation on an x86 Linux workstation, see [cross-compiling for Spark](cross-compiling.md).
 
+**Before guided or manual setup**, we recommend configuring
+[Linux memory compaction](configuration.md#linux-memory-compaction) on
+dedicated inference nodes. Apply the policy on rank 0 and every peer.
+The setup wizard leaves host settings unchanged.
+
 ## Guided setup
 
 From a source checkout, run:
@@ -190,6 +195,10 @@ Keep libibverbs installed even for one node: the current server links it.
 Multi-node production uses it for RoCE communication. Turning
 `DGPP_ENABLE_IBV` off omits the server; it is not a single-node build option.
 `rsync` is required on both ends of checkpoint transfers.
+
+On a dedicated Spark, check `sysctl -n vm.compaction_proactiveness`.
+The recommended value is `0`. Follow the [installation steps](configuration.md#install-and-verify)
+to keep it across reboots.
 
 ## 2. Copy a deployment template
 
@@ -427,6 +436,9 @@ of `--config "$CONFIG"`. This uses the configured Hub directory and skips SSH.
 DeepSeek-V4.1-Flash-1214 also needs an
 [Engram file generated from its tokenizer](model_cards/DeepSeek-V4.1-Flash-1214.md#prepare-the-checkpoint).
 Prepare it once in the active snapshot before serving.
+For [Avifenesh EXL3 2.8 bpw](model_cards/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw.md#prepare-the-checkpoint),
+the deployment downloader also fetches the two Engram shards from the
+1214 base release. Generate the file in that base snapshot.
 
 For a gated or private model, use a read token from an account with access
 to the repository. For example, if rank 0 has a local `.hf_token` file

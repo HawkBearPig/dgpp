@@ -39,6 +39,15 @@ void launch_mhc_compute(const uint16_t* streams, const GlmMhcWeights& w,
                         uint16_t* post, uint16_t* comb, float* logits_scratch,
                         int tokens, cudaStream_t stream);
 
+// The preceding sublayer's residual update. streams_out must be distinct
+// from streams. Both streams and the sublayer use aligned BF16 rows.
+struct MhcDecodeUpdate {
+  const float* post;
+  const float* comb;
+  const uint16_t* sublayer;
+  uint16_t* streams_out;
+};
+
 // The same, plus the sublayer's two-rounding RMSNorm of the collapsed row
 // (glm_norm.hpp's semantics) in the finish kernel's tail:
 //   normed bf16 [tokens, D] out = rmsnorm(collapsed, ln, ln_eps)
@@ -72,6 +81,13 @@ struct MhcSinglePass {
   // tree order, a rounding-level difference in the scale) — in place of
   // GLM's two-rounding norm.
   bool one_round_norm = false;
+  // Optional decode workspace for the deferred, single-round 5120-wide
+  // projection. Holds 80 x 32 floats per row, the same space as a BF16
+  // collapsed row. Separate from every live input and output.
+  float* decode_partials = nullptr;
+  // Optional preceding stream update. The projection reads the rounded
+  // streams_out. The old post/comb may share storage with this site's exports.
+  const MhcDecodeUpdate* decode_update = nullptr;
 };
 
 bool launch_mhc_compute_normed(const uint16_t* streams, const GlmMhcWeights& w,
@@ -108,6 +124,17 @@ void launch_mhc_stream_update_f32(const float* post, const float* comb,
                                   const uint16_t* sublayer_out, const uint16_t* streams_in,
                                   uint16_t* streams_out, const GlmMhcConfig& cfg, int tokens,
                                   cudaStream_t stream);
+
+// Flash native prefill. Update streams with sp.post_f32 and sp.comb_f32,
+// collapse with sp.pre_in, then replace the coefficients for the next site.
+// Pass both sublayer and updated as nullptr to project streams already
+// updated, with identical projection and collapse arithmetic. The dots
+// combine per-stream sums. Returns false without enqueuing any work if
+// the tiled GEMM is disabled or the geometry or alignment is unsupported.
+bool launch_mhc_prefill_update_site(const uint16_t* streams, const uint16_t* sublayer, uint16_t* updated,
+                                     const GlmMhcWeights& w, const GlmMhcConfig& cfg,
+                                     uint16_t* collapsed, uint16_t* post, uint16_t* comb, float* logits,
+                                     const MhcSinglePass& sp, int tokens, cudaStream_t stream);
 
 // The weighted collapse with the sublayer's RMSNorm (the single-pass
 // form's head input: hc_pre(streams, pre) then the norm): collapsed

@@ -229,15 +229,10 @@ __host__ __device__ constexpr int rows_per_block_of(int k) {
 
 // The activation elements a chunk multiplies, per staged row: window_vecs
 // uint4 out of shared memory, loaded once per chunk column.
-template <int Bits, int kRows>
+template <int Bits, int kRows, bool Swizzled = false>
 __device__ __forceinline__ void load_window(const uint16_t* __restrict__ sx, int k, int e0,
                                             uint4 (&xv)[kRows][Fmt<Bits>::window_vecs]) {
-#pragma unroll
-  for (int r = 0; r < kRows; ++r) {
-    const uint4* xp = reinterpret_cast<const uint4*>(sx + static_cast<size_t>(r) * k + e0);
-#pragma unroll
-    for (int q = 0; q < Fmt<Bits>::window_vecs; ++q) xv[r][q] = xp[q];
-  }
+  gemv::load_window<kRows, Swizzled>(sx, k, e0, xv);
 }
 
 __device__ __forceinline__ __half2 as_half2(uint32_t bits) {
@@ -357,7 +352,7 @@ __device__ __forceinline__ void store_dot(float* out, float v) { *out = v; }
 // of the pass (the chunk and its scale) is issued before any is consumed;
 // the chunks are then consumed column by column, each row's chunks in k
 // order into its own accumulator. No warp-uniform early return.
-template <int Bits, int K, int kRows, int C0, int NC, int SF>
+template <int Bits, int K, int kRows, int C0, int NC, int SF, bool Swizzled>
 __device__ __forceinline__ void pass_row_dots(const uint8_t* __restrict__ w,
                                               const uint16_t* __restrict__ scales,
                                               const uint16_t* __restrict__ sx,
@@ -392,7 +387,7 @@ __device__ __forceinline__ void pass_row_dots(const uint8_t* __restrict__ w,
     const int ci = (C0 + c) * G::lanes_per_row + lig;
     const int e0 = ci * F::codes_per_chunk;
     uint4 xv[kRows][F::window_vecs];
-    load_window<Bits, kRows>(sx, K, e0, xv);
+    load_window<Bits, kRows, Swizzled>(sx, K, e0, xv);
 #pragma unroll
     for (int st = 0; st < kSteps; ++st) {
       const int row = row_base + st * G::rows_per_step + group;
@@ -403,7 +398,7 @@ __device__ __forceinline__ void pass_row_dots(const uint8_t* __restrict__ w,
   }
 }
 
-template <int Bits, int K, int kRows, int P, int SF>
+template <int Bits, int K, int kRows, int P, int SF, bool Swizzled>
 __device__ __forceinline__ void pass_chain(const uint8_t* __restrict__ w,
                                            const uint16_t* __restrict__ scales,
                                            const uint16_t* __restrict__ sx,
@@ -411,8 +406,8 @@ __device__ __forceinline__ void pass_chain(const uint8_t* __restrict__ w,
                                            float (&acc)[kSteps][kRows]) {
   using G = Geom<Bits, K, SF>;
   if constexpr (P < G::passes) {
-    pass_row_dots<Bits, K, kRows, P * kMaxChunksPerLane, G::pass_chunks(P), SF>(w, scales, sx, n0, n, acc);
-    pass_chain<Bits, K, kRows, P + 1, SF>(w, scales, sx, n0, n, acc);
+    pass_row_dots<Bits, K, kRows, P * kMaxChunksPerLane, G::pass_chunks(P), SF, Swizzled>(w, scales, sx, n0, n, acc);
+    pass_chain<Bits, K, kRows, P + 1, SF, Swizzled>(w, scales, sx, n0, n, acc);
   }
 }
 
@@ -422,7 +417,7 @@ __device__ __forceinline__ void pass_chain(const uint8_t* __restrict__ w,
 // of the group holds the reduced value. Each row's chunks are consumed in
 // k order into its own accumulator across the passes, so a row's result
 // is the same whatever kRows, the pass split or the launcher.
-template <int Bits, int K, int kRows, int SF = kScaleBf16G64>
+template <int Bits, int K, int kRows, int SF = kScaleBf16G64, bool Swizzled = false>
 __device__ __forceinline__ void warp_row_dots(const uint8_t* __restrict__ w,
                                               const uint16_t* __restrict__ scales,
                                               const uint16_t* __restrict__ sx,
@@ -433,7 +428,7 @@ __device__ __forceinline__ void warp_row_dots(const uint8_t* __restrict__ w,
   for (int st = 0; st < kSteps; ++st)
 #pragma unroll
     for (int a = 0; a < kRows; ++a) acc[st][a] = 0.f;
-  pass_chain<Bits, K, kRows, 0, SF>(w, scales, sx, n0, n, acc);
+  pass_chain<Bits, K, kRows, 0, SF, Swizzled>(w, scales, sx, n0, n, acc);
 #pragma unroll
   for (int st = 0; st < kSteps; ++st) group_reduce<kRows, G::lanes_per_row>(acc[st]);
 }

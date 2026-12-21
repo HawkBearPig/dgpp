@@ -9,6 +9,7 @@
 #include <utility>
 
 #include "common/log.hpp"
+#include "common/base64.hpp"
 #include "loaders/minijson.hpp"
 #include "text/bpe.hpp"
 #include "text/unicode_normalize.hpp"
@@ -199,13 +200,13 @@ class SplitScanner {
   // excludes it (the Qwen3.8 pattern); single_number: one \p{N} per
   // pretoken (Qwen3.8, Qwen2) instead of runs of up to three (GLM).
   SplitScanner(std::string_view text, std::vector<std::string_view>* out, bool marks,
-               bool single_number, bool nemotron = false, bool minimax = false)
+               bool single_number, bool nemotron = false, bool minimax = false, bool tekken = false)
       : text_(text),
         out_(out),
         marks_(marks),
         single_number_(single_number),
         nemotron_(nemotron),
-        minimax_(minimax) {
+        minimax_(minimax), tekken_(tekken) {
     // Decode codepoint boundaries once. Strict UTF-8: a chat prompt
     // arrives as valid UTF-8; anything else is a caller bug, not a
     // tokenization ambiguity.
@@ -377,6 +378,14 @@ class SplitScanner {
     if ((end = n_core_upper(i))) return suffix(end);
     if (!eos(i) && number(i)) {
       size_t j = i + 1;
+      if (tekken_) {
+        // Tekken groups a number in threes from the right. Scan the run once.
+        if (number_end_ <= i) {
+          number_end_ = j;
+          while (!eos(number_end_) && number(number_end_)) ++number_end_;
+        }
+        return i + 1 + (number_end_ - i - 1) % 3;
+      }
       if (minimax_)
         while (j < i + 3 && !eos(j) && number(j)) ++j;
       return j;
@@ -399,7 +408,7 @@ class SplitScanner {
 
   // Returns the codepoint index one PAST the match at i (never i).
   size_t match_at(size_t i) const {
-    if (nemotron_ || minimax_) return match_at_nemotron(i);
+    if (nemotron_ || minimax_ || tekken_) return match_at_nemotron(i);
     size_t end = 0;
     if (match_contraction(i, &end)) return end;
 
@@ -449,6 +458,8 @@ class SplitScanner {
   bool single_number_ = false;
   bool nemotron_ = false;  // the Nemotron/Dory CamelCase pattern (Pattern::Nemotron)
   bool minimax_ = false;
+  bool tekken_ = false;
+  mutable size_t number_end_ = 0;
   std::vector<uint32_t> cps_;
   std::vector<size_t> starts_;  // size = cps+1 (end sentinel)
 };
@@ -732,6 +743,40 @@ Tokenizer Tokenizer::load(const std::string& path, size_t word_cache_entries) {
   t.doc_ = minijson::parse(t.json_buf_);
   const minijson::Value& root = t.doc_.root;
 
+  // Tekken v15 stores merge ranks on raw byte strings, including
+  // incomplete UTF-8. Structural tokens are supplied by the renderer.
+  if (root.find("special_tokens") && root.find("vocab") && root.find("config")) {
+    const auto& cfg = root.at("config");
+    const auto& special = root.at("special_tokens").items();
+    const auto& vocab = root.at("vocab").items();
+    constexpr std::string_view pattern = R"rx([^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+)rx";
+    if (cfg.at("version").as_string() != "v15" || cfg.at("pattern").as_string() != pattern ||
+        cfg.at("default_num_special_tokens").as_int() != int64_t(special.size()) ||
+        cfg.at("default_vocab_size").as_int() != int64_t(special.size() + vocab.size()) || vocab.size() < 256)
+      reject("unsupported Tekken configuration");
+    t.pattern_ = Pattern::Tekken;
+    for (const auto& token : special) {
+      const auto id = token.at("rank").as_int(-1);
+      if (id != int64_t(t.added_tokens_.size())) reject("invalid Tekken special rank");
+      t.added_tokens_.push_back({id, std::string(token.at("token_str").as_string()), token.at("is_control").as_bool()});
+    }
+    t.tekken_bytes_.reserve(vocab.size());
+    t.vocab_.reserve(vocab.size());
+    for (const auto& token : vocab) {
+      const size_t rank = t.tekken_bytes_.size();
+      auto& bytes = t.tekken_bytes_.emplace_back(decode_base64(token.at("token_bytes").as_string(), 65536));
+      if (token.at("rank").as_int(-1) != int64_t(rank) ||
+          (rank < 256 && (bytes.size() != 1 || static_cast<unsigned char>(bytes[0]) != rank)) ||
+          !t.vocab_.emplace(bytes, int64_t(special.size() + rank)).second)
+        reject("invalid Tekken byte rank");
+    }
+    t.max_id_ = int64_t(vocab.size() + special.size()) - 1;
+    t.doc_ = minijson::parse("null");
+    std::string().swap(t.json_buf_);
+    malloc_trim(0);
+    return t;
+  }
+
   // A SentencePiece-style BPE (Amazon Ergo's): its own implementation.
   if (detail::SpmBpe::matches(root)) {
     t.spm_ = std::make_shared<const detail::SpmBpe>(root);
@@ -838,6 +883,14 @@ Tokenizer Tokenizer::load(const std::string& path, size_t word_cache_entries) {
             const minijson::Value* pt = proc.find("type");
             if (!pt || pt->as_string() != "ByteLevel") offsets_only = false;
           }
+      }
+      // Muse's chat template emits its own BOS. This encoder, like
+      // HF encode(add_special_tokens=false), must never prepend a second.
+      if (ty && ty->as_string() == "TemplateProcessing" && t.pattern_ == Pattern::Minimax) {
+        const auto& seq = pp->at("single").items();
+        const auto& bos = pp->at("special_tokens").at("<|begin_of_text|>").at("ids").items();
+        offsets_only = seq.size() == 2 && seq[0].at("SpecialToken").at("id").as_string() == "<|begin_of_text|>" &&
+                       seq[1].at("Sequence").at("id").as_string() == "A" && bos.size() == 1 && bos[0].as_int() == 200000;
       }
       if (!offsets_only)
         reject("post_processor is neither null, ByteLevel nor a Sequence of "
@@ -990,6 +1043,7 @@ std::vector<int64_t> Tokenizer::encode(std::string_view text) const {
     spm_->encode(text, /*match_special=*/true, &ids);
     return ids;
   }
+  if (pattern_ == Pattern::Tekken) return encode_content(text);
   size_t seg_start = 0;
   size_t i = 0;
   while (i < text.size()) {
@@ -1040,10 +1094,14 @@ void Tokenizer::encode_segment(std::string_view segment,
                          /*single_number=*/pattern_ == Pattern::Qwen ||
                              pattern_ == Pattern::Qwen2 || pattern_ == Pattern::Nemotron,
                          /*nemotron=*/pattern_ == Pattern::Nemotron,
-                         /*minimax=*/pattern_ == Pattern::Minimax);
+                         /*minimax=*/pattern_ == Pattern::Minimax, /*tekken=*/pattern_ == Pattern::Tekken);
     scanner.run();
   }
   for (const std::string_view p : pretokens) {
+    if (pattern_ == Pattern::Tekken) {
+      encode_word(p, out);
+      continue;
+    }
     // ByteLevel map: each BYTE -> its alphabet codepoint (UTF-8; every
     // mapped codepoint is < 0x200 so <= 3 bytes).
     std::string mapped;
@@ -1088,11 +1146,15 @@ void Tokenizer::merge_word(std::string_view mapped, std::vector<int64_t>* out) c
   symbols.reserve(mapped.size());
   for (size_t i = 0; i < mapped.size();) {
     const unsigned char b = static_cast<unsigned char>(mapped[i]);
-    const size_t len = b < 0x80 ? 1 : (b & 0xE0) == 0xC0 ? 2 : 3;
+    const size_t len = pattern_ == Pattern::Tekken || b < 0x80 ? 1 : (b & 0xE0) == 0xC0 ? 2 : 3;
     symbols.push_back(mapped.substr(i, len));
     i += len;
   }
   detail::bpe_merge(symbols, [&](std::string_view first, std::string_view second) {
+    if (pattern_ == Pattern::Tekken) {
+      const auto it = vocab_.find(std::string_view(first.data(), first.size() + second.size()));
+      return it == vocab_.end() ? UINT32_MAX : static_cast<uint32_t>(it->second);
+    }
     const auto it = merge_rank_.find(MergeKey{first, second});
     return it == merge_rank_.end() ? UINT32_MAX : it->second;
   });
@@ -1150,6 +1212,12 @@ std::string decode_verbatim(const Tokenizer& t, int64_t id) {
 
 std::string Tokenizer::decode(int64_t id, bool skip_special_tokens) const {
   if (spm_) return spm_->decode(id, skip_special_tokens);
+  if (pattern_ == Pattern::Tekken) {
+    if (id < 0 || id > max_id_) reject("token outside Tekken vocabulary");
+    if (size_t(id) >= added_tokens_.size()) return tekken_bytes_[size_t(id) - added_tokens_.size()];
+    const auto& token = added_tokens_[id];
+    return skip_special_tokens && token.special ? std::string{} : token.content;
+  }
   if (skip_special_tokens) {
     for (const AddedToken& a : added_tokens_)
       if (a.id == id && a.special) return {};

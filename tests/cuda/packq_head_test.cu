@@ -107,7 +107,8 @@ void run_case(int n, int k, int m, bool greedy, const std::vector<uint8_t>& flag
   dgpp::PackedMatrix pm = rows;
   pm.packed = d_planes.as<uint32_t>();
   pm.layout = dgpp::kPackedLayoutPlanes8;
-  DevBuf d_ab(static_cast<size_t>(4) * n * 4), d_lo(4 * 4), d_flags(std::max<size_t>(1, flags.size())),
+  DevBuf d_ab(static_cast<size_t>(dgpp::kPackqHeadChunkRows) * n * 4), d_lo(dgpp::kPackqHeadBatchRows * 4),
+      d_flags(std::max<size_t>(1, flags.size())),
       d_slots(std::max<size_t>(1, row_slots.size()) * 4), d_cand(static_cast<size_t>(n) * 4), d_cc(4);
   if (!flags.empty()) d_flags.upload(flags.data(), flags.size());
   if (!row_slots.empty()) d_slots.upload(row_slots.data(), row_slots.size() * 4);
@@ -124,6 +125,19 @@ void run_case(int n, int k, int m, bool greedy, const std::vector<uint8_t>& flag
   std::vector<float> ref(static_cast<size_t>(m) * n), out(ref.size());
   DGPP_CUDA_OK(cudaMemcpy(ref.data(), d_ref.p, ref.size() * 4, cudaMemcpyDeviceToHost));
   DGPP_CUDA_OK(cudaMemcpy(out.data(), d_out.p, out.size() * 4, cudaMemcpyDeviceToHost));
+  if (m >= 2 * dgpp::kPackqHeadChunkRows) {
+    // Compare the entire candidate mask and every sampled logit against
+    // one chunk per grid. Poison the shared list and output between calls.
+    scratch.lo_rows = dgpp::kPackqHeadBatchRows;
+    DGPP_CUDA_OK(cudaMemsetAsync(d_cc.p, 0xAB, d_cc.bytes, st));
+    DGPP_CUDA_OK(cudaMemsetAsync(d_out.p, 0xA5, d_out.bytes, st));
+    dgpp::launch_packq_head_f32(d_x.as<uint16_t>(), k, pm, d_out.as<float>(), m, n, k, mode, scratch, st);
+    DGPP_CUDA_OK(cudaStreamSynchronize(st));
+    std::vector<float> grouped(out.size());
+    DGPP_CUDA_OK(cudaMemcpy(grouped.data(), d_out.p, d_out.bytes, cudaMemcpyDeviceToHost));
+    if (std::memcmp(grouped.data(), out.data(), d_out.bytes))
+      throw std::runtime_error(std::string(label) + ": grouped projection changed logits");
+  }
   size_t written = 0, differ = 0;
   for (int a = 0; a < m; ++a) {
     const size_t off = static_cast<size_t>(a) * n;
@@ -164,7 +178,17 @@ void run_case(int n, int k, int m, bool greedy, const std::vector<uint8_t>& flag
 }  // namespace
 
 DGPP_TEST(packq_head_full_form_is_bitwise_the_row_layout) {
-  for (int m : {1, 3, 4, 6}) run_case(4096, 2560, m, false, {}, {}, "full");
+  for (int m : {1, 3, 4, 6, 8, 11, 16, 33}) run_case(4096, 2560, m, false, {}, {}, "full");
+}
+
+DGPP_TEST(packq_head_chunk_modes_remain_independent_in_one_grid) {
+  for (int m : {9, 12, 14, 16, 19, 32, 37}) {
+    std::vector<int32_t> slots(m, 0);
+    for (int i = 4; i < m; i += 12) slots[i] = 1;
+    for (int i = 11; i < m; i += 12) slots[i] = -1;
+    run_case(4101, 2560, m, true, {1, 0}, slots, "mixed chunks", true);
+    run_case(4101, 2560, m, true, {1}, {}, "greedy chunks", true);
+  }
 }
 
 DGPP_TEST(packq_head_argmax_form_keeps_the_argmax_and_its_logit) {

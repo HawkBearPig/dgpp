@@ -13,6 +13,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#include "../common/dsv41_avifenesh.hpp"
 #include "../common/dsv41_checkpoints.hpp"
 #include "common/test.hpp"
 #include "dsv41_config_json.hpp"
@@ -173,5 +174,47 @@ DGPP_TEST(dsv41_binding_matches_the_landed_checkpoint) {
                         ", shape " + std::to_string(rep.shape_mismatch) + ", unexpected " + std::to_string(rep.unexpected) + errs);
   require(rep.expected == kTotalTensors && rep.matched == kTotalTensors, "every tensor bound");
   require(rep.fp4_matrices == (40 * 384 + 3 * 128) * 3, "fp4 matrices");
-  require(rep.engram_tables == 2 && rep.skipped == 266, "tables / vision");
+  require(rep.engram_tables == 2 && rep.skipped == (cfg.vision.enabled ? 0u : 266u), "tables / vision");
+}
+
+DGPP_TEST(dsv41_binding_avifenesh_matches_the_1214_header_census) {
+  const auto json = dsv41_test::avifenesh_config(dsv41_test::config_json());
+  const auto widths = dsv41_test::avifenesh_plan();
+  const auto config = dgpp::minijson::parse(json);
+  const auto plan = dgpp::minijson::parse(widths);
+  const auto cfg = dgpp::Dsv41TextConfig::parse(config.root, &plan.root);
+  for (const int world : {1, 2, 4})
+    for (int rank = 0; rank < world; ++rank) dgpp::dsv41_tp_validate_geometry(cfg, rank, world);
+  const auto expected = dgpp::dsv41_expected_text_tensors(cfg);
+  require(expected.size() == 192356, "192344 local plus 12 external");
+  size_t exl3 = 0, blocked = 0, fp8 = 0, external = 0;
+  std::unordered_map<std::string, const dgpp::Dsv41ExpectedTensor*> names;
+  for (const auto& t : expected) {
+    require(names.emplace(t.name, &t).second, "tensor names are unique");
+    if (t.role == dgpp::Dsv41TensorRole::Exl3Trellis) {
+      ++exl3;
+      if (t.shape.size() == 4) ++blocked;
+    }
+    if (t.role == dgpp::Dsv41TensorRole::Fp8Payload) ++fp8;
+    if (dgpp::dsv41_external_engram(cfg, t.name)) ++external;
+  }
+  require(exl3 == 47855 && blocked == 2 * (384 * 40 + 128 * 3) && fp8 == 13 && external == 12,
+          "the rank blocks cover exactly the routed gate and up projections");
+  require(!dgpp::dsv41_external_engram(cfg, "layers.0.engram.q_weight") &&
+              !dgpp::dsv41_external_engram(cfg, "layers.1.engram.other") &&
+              !dgpp::dsv41_external_engram(release_config(), "layers.1.engram.q_weight"),
+          "the companion admission rule is format- and layer-specific");
+  auto shape = [&](const char* name, const std::vector<int64_t>& dims) {
+    require(names.at(name)->shape == dims, name);
+  };
+  shape("layers.0.ffn.experts.1.w1.trellis", {2, 320, 72, 32});
+  shape("layers.0.ffn.experts.1.w2.trellis", {144, 320, 48});
+  shape("layers.0.attn.wo_a.slice.7.trellis", {256, 64, 96});
+  shape("mtp.2.ffn.experts.127.w3.trellis", {2, 320, 72, 48});
+  shape("mtp.0.attn.wo_a.scale", {256, 128});
+  shape("layers.1.engram.wkv.scale", {800, 192});
+  require(names.at("layers.2.attn.compressor.wkv.weight")->dtype == dgpp::DType::BF16 &&
+              names.at("mtp.2.confidence_head.proj.weight")->dtype == dgpp::DType::BF16 &&
+              names.at("layers.0.ffn.gate.bias")->dtype == dgpp::DType::F32,
+          "preserve the release's ancillary weights");
 }

@@ -422,6 +422,20 @@ class PortabilityTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "length"):
             cluster_doctor.checkpoint_size(snapshot)
 
+    def test_consolidated_tekken_checkpoint(self):
+        snapshot = self.checkpoint()
+        (snapshot / "config.json").rename(snapshot / "params.json")
+        (snapshot / "tokenizer.json").rename(snapshot / "tekken.json")
+        (snapshot / "chat_template.jinja").unlink()
+        index = snapshot / "consolidated.safetensors.index.json"
+        shard = snapshot / "consolidated-00001-of-00002.safetensors"
+        (snapshot / "model.safetensors").rename(shard)
+        index.write_text(json.dumps({"weight_map": {"weight": shard.name}}))
+        self.assertEqual(cluster_doctor.checkpoint_size(snapshot), shard.stat().st_size)
+        index.write_text(json.dumps({"weight_map": {"weight": shard.name, "b": "missing.safetensors"}}))
+        with self.assertRaises(FileNotFoundError):
+            cluster_doctor.checkpoint_size(snapshot)
+
     def test_text_assets_under_tokenizer_compat(self):
         # A release that keeps its tokenizer.json and template under
         # tokenizer-compat/ (Qwen4) is a complete checkpoint. The server
@@ -570,6 +584,7 @@ class PortabilityTest(unittest.TestCase):
             "deepseek-ai/DeepSeek-V4.1-Flash": "deepseek-v4.1-flash_mxfp4-fp8",
             "deepseek-ai/DeepSeek-V4.1-Flash-1017": "deepseek-v4.1-flash-1017_mxfp4-fp8",
             "deepseek-ai/DeepSeek-V4.1-Flash-1214": "deepseek-v4.1-flash-1214_mxfp4-fp8",
+            "Avifenesh/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw": "deepseek-v4.1-flash-1214_exl3-2.8bpw",
             "LibertAIDAI/DeepSeek-V4.1-Flash-1017-EXL3-3.5bpw": "deepseek-v4.1-flash-1017_exl3-3.5bpw",
             "XiaomiMiMo/MiMo-V2.6-Flash-RL": "mimo-v2.6-flash_mxfp4-fp8",
             "deepseek-ai/DeepSeek-V4-Flash-0731": "deepseek-v4-flash_mxfp4-fp8",
@@ -583,6 +598,9 @@ class PortabilityTest(unittest.TestCase):
             "nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-NVFP4": "dory1.0-4b_nvfp4",
             "HawkBearPig/flint-FP8-NVFP4": "flint_fp8-nvfp4",
             "MiniMaxAI/MiniMax-M3.1-Flash": "minimax-m3.1-flash_nvfp4-mxfp8",
+            "mistralai/NemoChonk-Flash-422B-A24B-Preview": "nemochonk-flash-422b-a24b-preview_mxfp4-bf16",
+            "meta-models/Muse-Glimmer-1.5-30B-NVFP4": "muse-glimmer-1.5-30b_nvfp4",
+            "HawkBearPig/Muse-Glimmer-1.5-30B-NVFP4A16-Hybrid": "muse-glimmer-1.5-30b_nvfp4a16-hybrid",
             "thinkingmachines/Inkling-2-Mini": "inkling-2-mini_nvfp4-mxfp8",
             "HawkBearPig/Ergo-EXL3-3.25bpw": "ergo_exl3-3.25bpw",
             "HawkBearPig/Ergo-EXL3-3.08bpw": "ergo_exl3-3.08bpw",

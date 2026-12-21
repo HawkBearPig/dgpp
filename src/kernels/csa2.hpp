@@ -68,14 +68,18 @@ void csa2_rope_inv_freq_host(int rope_dim, double theta, int64_t original_seq_le
 // rotation removed). Rows with pos < 0 are left untouched.
 //   x: bf16 at x + r * row_stride + h * head_stride (elements): the FIRST
 //   element of the segment to rotate (the caller offsets to a tail).
+// Normalize [4, rows, 1280] rank-local draft columns into [rows, 5120].
+void csa2_norm_draft_columns(const uint16_t* input, const uint16_t* weight, uint16_t* output,
+                              int rows, float eps, cudaStream_t stream);
 // The two norms behind the paired q/kv projection and the kv rope in one
 // launch per row (2026-10-20): q [rows, q_dim] and kv [rows, kv_dim] normed
 // in place (rmsnorm_bf16's chain), then the kv row's rope_dim elements from
 // element rope_off rotated at pos (rope_apply's math, rope_dim / 2 pairs) —
-// bitwise the three.
+// bitwise the three. With gathered input, read [4, rows, 320 + 128]
+// projection columns in rank order and write the same q and kv outputs.
 void csa2_norms_rope(void* q, int64_t q_stride, const void* q_w, int q_dim, void* kv, int64_t kv_stride,
                      const void* kv_w, int kv_dim, float eps, int64_t rope_off, int rope_dim, const int64_t* pos,
-                     const float* inv_freq, int rows, cudaStream_t stream);
+                     const float* inv_freq, int rows, cudaStream_t stream, const uint16_t* gathered = nullptr);
 void csa2_rope_apply(void* x, int64_t row_stride, int64_t head_stride, int heads,
                      int rope_dim, const int64_t* pos, const float* inv_freq,
                      bool inverse, int64_t rows, cudaStream_t stream);
@@ -124,8 +128,11 @@ void csa2_window_slots_decode(const int64_t* pos, int rows, int window, int ring
 // positions [max(0, pos0 + i - window + 1), pos0 + i].
 // `floor`: the earliest position a row may attend (the bounded decoder's
 // replay start; 0 for the whole context).
+// With selected rows, preserve their original causal positions in the
+// full scratch, writing the compact query positions to positions.
 void csa2_window_slots_prefill(int64_t pos0, int T, int window, int32_t* list,
-                               int32_t* counts, cudaStream_t stream, int64_t floor = 0);
+                               int32_t* counts, cudaStream_t stream, int64_t floor = 0,
+                               const int32_t* selected = nullptr, int row_base = 0, int64_t* positions = nullptr);
 // The scratch's first window - 1 rows from the request's ring (positions
 // pos0 - window + 1 .. pos0 - 1; a negative position is a zero row).
 void csa2_window_scratch_prologue(const void* ring, int ring_slots, int64_t pos0,
@@ -281,5 +288,13 @@ void csa2_attn_finish(const float* m_main, const float* l_main, const float* c_m
                       int n_win, const float* sink, int rows, int local_heads,
                       const int64_t* pos, const float* inv_freq, void* out,
                       cudaStream_t stream);
+
+// A single window split, with either one main split or no main source.
+// Quantize the same rounded output directly into the wo_a input, with
+// 512 contiguous codes and 16 E8M0 scales per head.
+void csa2_attn_finish_fp8(const float* m_main, const float* l_main, const float* c_main,
+                          const float* m_win, const float* l_win, const float* c_win,
+                          const float* sink, int rows, int local_heads, const int64_t* pos,
+                          const float* inv_freq, uint8_t* codes, uint8_t* scales, cudaStream_t stream);
 
 }  // namespace dgpp

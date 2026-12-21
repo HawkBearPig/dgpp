@@ -29,6 +29,7 @@
 #include "engine/image_prefill.hpp"
 #include "engine/nvme_tier.hpp"
 #include "engine/prefix_arena.hpp"
+#include "engine/prefill_cursor.hpp"
 #include "engine/prefill_task.hpp"
 #include "engine/mixed_prefill.hpp"
 #include "sample/sampler.hpp"
@@ -343,7 +344,7 @@ class EagerEngineAdapter : public sched::SchedulerEngine {
     info.arena_slots = arena_.slots();
     info.align = model_->session_snapshot_align();
     info.block_tokens = model_->kv_block_tokens();
-    info.chunk_tokens = Model::prefill_chunk_tokens();
+    info.chunk_tokens = prefill_chunk_for(*model_);
     if constexpr (requires { model_->mtp_enabled(); })
       info.prefill_lookahead = model_->mtp_enabled();
     // The DFlash2 planes at position p are functions of token p too.

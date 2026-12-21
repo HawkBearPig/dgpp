@@ -72,6 +72,9 @@ struct PickVerdict {
                                    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
                                    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
                                    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+  // Single-row draft picks can report their winner's logit margin in
+  // the padding before the digest. The margin never selects a winner.
+  float draft_margin = 0.f;
   uint64_t digest = 0;
   uint32_t digest_mismatch = 0;
   uint64_t peer_digests[kPickMaxWorld] = {};
@@ -110,7 +113,8 @@ void device_pick_local_batched(
     const float* logits, int rows, int vocab_count, int vocab_begin, int rank,
     int world, const uint64_t* carry_digest, uint16_t* table,
     PickLocal* locals, cudaStream_t stream,
-    const PickVerdict* row_select, int requests, int source_row_stride);
+    const PickVerdict* row_select, int requests, int source_row_stride,
+    bool report_margin = false);
 
 // Kernel 2 (after the fold): decodes every rank's candidates and digests,
 // merges per row, judges against fed[rows] (the verify's tokens), writes

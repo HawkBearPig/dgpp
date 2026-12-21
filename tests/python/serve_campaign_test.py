@@ -3,6 +3,9 @@
 and wall rates per class and concurrency, the cold-prefill medians, the
 context cells, the quality summary, the API tally, the plain/default match
 and the isolation verdict, and the plain-knobs derivation."""
+import contextlib
+import hashlib
+import io
 import json
 import os
 import pathlib
@@ -15,7 +18,9 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 import serve_campaign as sc  # noqa: E402
 
 
-def phase(cls, c, engine_rate, wall_rate, text="x"):
+def phase(cls, c, engine_rate, wall_rate, text=None):
+    if text is None:
+        text = {"code": "def run(): pass", "json": '[{"a":1}]'}.get(cls, "x")
     return {"class": cls, "concurrency": c, "engine": {"tokens_per_s": engine_rate},
             "metrics": {"wall_tokens_per_s": wall_rate}, "requests": [{"text": text, "tokens": 256}] * c}
 
@@ -58,15 +63,69 @@ def write_records(d):
                                                               "prefix_cache_gib": 20, "dflash_model": "x", "mtp_schedule": True}}))
 
 
+def check_snapshot(d):
+    # Execute the same standalone script the launcher sends over SSH.
+    state = d / "rank0.process.json"
+    state.write_text(json.dumps({"pid": 42}))
+    proc = d / "proc"
+    rank = proc / "42"
+    rank.mkdir(parents=True)
+    (rank / "exe").write_bytes(b"server")
+    (rank / "status").write_text("VmSwap: 32 kB\nVmRSS: 1234 kB\n")
+    expected = dict(pid=42, sha=hashlib.sha256(b"server").hexdigest(), swap_kib=32, rss_kib=1234)
+
+    def probe():
+        out = io.StringIO()
+        path = pathlib.Path
+        with patch.object(sys, "argv", ["-c", str(state)]), contextlib.redirect_stdout(out), \
+                patch.object(pathlib, "Path", side_effect=lambda name: proc if name == "/proc" else path(name)):
+            exec(sc.PROBE, {})
+        return json.loads(out.getvalue())
+
+    # Host diagnostics are optional. A missing sysctl must not mask rank swap.
+    assert probe() == dict(expected, host_vm={})
+    (proc / "vmstat").write_text("pgfault 8\ncompact_daemon_migrate_scanned 12000\ncompact_stall 0\npgmigrate_success 12\n")
+    counters = dict(compact_daemon_migrate_scanned=12000, compact_stall=0, pgmigrate_success=12)
+    assert probe() == dict(expected, host_vm=counters)
+    policy = proc / "sys/vm/compaction_proactiveness"
+    policy.parent.mkdir(parents=True)
+    policy.write_text("0\n")
+    assert probe() == dict(expected, host_vm=dict(counters, compaction_proactiveness=0))
+
+
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         d = pathlib.Path(tmp)
+        check_snapshot(d)
+        template = d / "template.json"
+        listener = {"bind_host": "127.0.0.1", "port": 18081}
+        template.write_text("{}")
+        assert sc.deployment_from(template, "18081")["http"] == listener
+        template.write_text(json.dumps({"http": {"bind_host": "0.0.0.0", "port": 8000, "stream_flush": "wake"},
+                                        "engine": {"mtp": True}}))
+        deployed = sc.deployment_from(template, 18081)
+        assert deployed["http"] == {**listener, "stream_flush": "wake"}
+        assert sc.plain_deployment(deployed)["http"] == deployed["http"]
         write_records(d)
         s = sc.serving_cells(d)
         assert s["concurrencies"] == [1, 2, 4, 8]
+        assert s["json_objects"] == [1] * 45
         assert s["decode"][1]["prose"] == 10 and s["decode"][8]["chat"] == 84, s["decode"]
         assert s["wall"][4]["json"] == 38, s["wall"]
         assert sc.span(s["decode"][2]) == "20.0–24.0"
+        # A historical transcript can include source fragments in reasoning.
+        original = (d / "decode.json").read_text()
+        for cls in sc.CLASSES:
+            data = json.loads(original)
+            phase_record = next(p for p in data["phases"] if p["class"] == cls)
+            phase_record["requests"][0]["usage"] = {"completion_tokens_details": {"reasoning_tokens": 256}}
+            (d / "decode.json").write_text(json.dumps(data))
+            try:
+                sc.serving_cells(d)
+                raise AssertionError(f"published a reasoning-only {cls} cell")
+            except RuntimeError as e:
+                assert "reasoning tokens" in str(e)
+        (d / "decode.json").write_text(original)
         p = sc.prefill_cells(d)
         assert p["prefill"][2048] == 2.048 and p["cached"] == 0, p
         c = sc.context_cells(d)
@@ -80,6 +139,8 @@ def main():
         assert sc.drafts({"dflash_model": "z"}) and sc.drafts({"mtp": True}) and not sc.drafts({"mtp": False})
         plain = sc.plain_deployment({"engine": {"mtp": False, "dflash_model": "z", "mtp_schedule": True,
                                                "dflash_attention_mix": True,
+                                               "draft_head": "screen", "draft_head_blocks": 16,
+                                               "mtp_draft": "sampled", "mtp_verify": "block",
                                                "mtp_schedule_options": 3, "mtp_schedule_per_request": True,
                                                "mtp_schedule_best_option": True, "kv_capacity": 4}})["engine"]
         assert plain == {"mtp": False, "kv_capacity": 4}, plain
@@ -92,7 +153,6 @@ def main():
         v = sc.validity(d)
         assert v["source"] == "0123456789ab" and v["swaps"]["nodes-before.json"] == [0]
         # The row writer runs end to end and names every table it has records for.
-        import io, contextlib
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             sc.rows(d, "Model X", 1, "opts")

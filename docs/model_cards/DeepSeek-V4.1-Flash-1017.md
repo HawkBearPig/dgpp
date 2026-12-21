@@ -50,13 +50,18 @@ measurement below prices 2048 against it on the same binary.
 
 ## Serving
 
-Four DGX Spark nodes, tensor parallel, the V4.1-Flash template's shape: six
-request slots at DSpark depth 4 with the confidence-scheduled verify depth,
-the bounded prefill (the model's own SWA-replay recipe) with the release's
-activation recipe on prompt rows (`engine.prefill_activations: native`, with
-`engine.prefill_bf16_partials` for the release's BF16 expert rows), the
-full 1M-token context. The tokenizer, prompt renderer (`encoding/encoding.py`,
-no Jinja template) and DSML tool-call format are V4.1-Flash's.
+The [four-node template](../../deploy/cluster_deepseek-v4.1-flash-1017_mxfp4-fp8_w4.example.json)
+shares a 1,048,576-token KV pool across eight slots. DSpark schedules
+zero to seven draft tokens independently for each request. The tokenizer,
+prompt renderer (`encoding/encoding.py`) and DSML tool-call format are
+V4.1-Flash's.
+
+Bounded prefill uses native activations and BF16 expert partials. As in
+[the 1214 deployment](DeepSeek-V4.1-Flash-1214.md#four-node-prefill),
+each rank holds the prefill attention heads and can process up to 33,792
+tokens when idle. The example budgets 1 GiB for prefix snapshots to
+leave room for those weights and the prefill workspace. The earlier
+six-slot measurements below used 14 GiB for snapshots.
 
 ## The expert slot launches (2026-11-10)
 

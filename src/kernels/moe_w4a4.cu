@@ -439,6 +439,93 @@ __global__ __launch_bounds__(w4a4::kThreads, 2) void moe_grouped_w4a4_kernel(
 }
 
 
+// Aligned dense decode. A warp owns 16 columns and all live rows. Three
+// stages for a block of 64 columns fit in 34 KiB even at M=64. The grid's
+// second axis groups the independent gate and up projections, so a TP4
+// shard supplies 156 blocks even at a single token. Preserve the grouped
+// kernel's exact k64 accumulator chain and epilogue.
+template <int M>
+__global__ void __launch_bounds__(128, 2) dense_w4a4_decode_kernel(
+    const uint8_t* __restrict__ codes, const uint8_t* __restrict__ scales, const float* __restrict__ gs,
+    const MoeExpertView* __restrict__ views, uint16_t* out, uint16_t* up, int m, int n, int k) {
+  dgpp_pdl_wait();
+  constexpr int stages = 3, stride = 80, N = 64, groups = M / 16;
+  constexpr int slot = (M + N) * (stride + 8);
+  __shared__ __align__(16) uint8_t smem[stages * slot];
+  const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
+  const int q = lane / 4, t = lane % 4, row = lane % 8, half = lane / 8;
+  const int first = blockIdx.x * N;
+  const auto w = views[blockIdx.y];
+  const float inv = 1.f / *w.fp4_global;
+  const int code_stride = k / 2, scale_stride = k / 16, steps = k / 128;
+  auto issue = [&](int s) {
+    auto* dst = smem + (s % stages) * slot;
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+      const int col = tid / 4 + i * 32;
+      const int off = t * 16;
+      cp_async(dst + (M + col) * stride + off,
+               w.payload + first * code_stride + s * 4096 + col * 64 + off, 16, 16);
+    }
+#pragma unroll
+    for (int i = 0; i < M; i += 32) {
+      const int r = tid / 4 + i;
+      if (r < M) {
+        const int off = t * 16;
+        cp_async(dst + r * stride + off, codes + (r < m ? r : 0) * code_stride + s * 64 + off, 16, r < m ? 16 : 0);
+      }
+    }
+    auto* sd = dst + (M + N) * stride;
+    if (tid < N)
+      cp_async(sd + (M + tid) * 8, w.fp4_scales + first * scale_stride + s * 512 + tid * 8, 8, 8);
+    if (tid < M)
+      cp_async(sd + tid * 8, scales + (tid < m ? tid : 0) * scale_stride + s * 8, 8, tid < m ? 8 : 0);
+  };
+  float acc[groups][2][4] = {};
+#pragma unroll
+  for (int i = 0; i < stages - 1; ++i) {
+    if (i < steps) issue(i);
+    cp_commit();
+  }
+  for (int s = 0; s < steps; ++s) {
+    cp_wait<stages - 2>();
+    __syncthreads();
+    if (s + stages - 1 < steps) issue(s + stages - 1);
+    cp_commit();
+    const auto* base = smem + s % stages * slot;
+    const auto* sf = reinterpret_cast<const uint2*>(base + (M + N) * stride);
+    const uint2 b0 = sf[M + warp * 16 + q], b1 = sf[M + warp * 16 + q + 8];
+#pragma unroll
+    for (int kh = 0; kh < 2; ++kh) {
+      uint32_t b[4];
+      const int col = warp * 16 + (half / 2) * 8 + row;
+      ldmatrix_x4(b, base + (M + col) * stride + kh * 32 + (half % 2) * 16);
+#pragma unroll
+      for (int i = 0; i < groups; ++i) {
+        uint32_t a[4];
+        const uint2 sa = sf[i * 16 + q + (lane % 2) * 8];
+        ldmatrix_x4(a, base + (i * 16 + (half % 2) * 8 + row) * stride + kh * 32 + (half / 2) * 16);
+        mma_nvfp4(acc[i][0], a, b[0], b[1], kh ? sa.y : sa.x, kh ? b0.y : b0.x);
+        mma_nvfp4(acc[i][1], a, b[2], b[3], kh ? sa.y : sa.x, kh ? b1.y : b1.x);
+      }
+    }
+  }
+  cp_wait<0>();
+#pragma unroll
+  for (int i = 0; i < groups; ++i) {
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      const int r = i * 16 + q + 8 * h;
+      if (r >= m) continue;
+      const float scale = gs[r] * inv;
+      auto* dst = (blockIdx.y ? up : out) + r * n + first + warp * 16 + t * 2;
+#pragma unroll
+      for (int j = 0; j < 2; ++j)
+        store_pair(dst + j * 8, acc[i][j][2 * h] * scale, acc[i][j][2 * h + 1] * scale);
+    }
+  }
+}
+
 // ---- the dense form on TMA boxes -------------------------------------------------
 namespace dense_tma {
 constexpr int kBM = 128, kBN = 256, kBK = 128, kStages = 3, kThreads = 256;
@@ -473,6 +560,12 @@ __device__ __forceinline__ void ldsm_x4(uint32_t (&r)[4], unsigned a) {
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
 }
 
+__device__ __forceinline__ void tma_packed_weight(unsigned dst, const CUtensorMap* map, int step, int row, uint64_t* bar) {
+  asm volatile("cp.async.bulk.tensor.3d.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3, %4}], [%5];"
+               ::"r"(dst), "l"(map), "r"(0), "r"(step * 64), "r"(row / 64), "r"(smem_u32(bar)) : "memory");
+}
+
+template <bool Packed>
 __global__ __launch_bounds__(kThreads, 1) void dense_w4a4_tma_kernel(
     const __grid_constant__ CUtensorMap amap, const __grid_constant__ CUtensorMap wmap,
     const uint8_t* __restrict__ a_scales, size_t a_scale_stride, const float* __restrict__ a_gs,
@@ -501,16 +594,20 @@ __global__ __launch_bounds__(kThreads, 1) void dense_w4a4_tma_kernel(
   __syncthreads();
   const bool a_ok = tid < kBM && m0 + tid < m, w_ok = n0 + tid < n;
   const uint8_t* a_sc = a_scales + static_cast<size_t>(a_ok ? m0 + tid : 0) * a_scale_stride;
-  const uint8_t* w_sc = w_scales + static_cast<size_t>(w_ok ? n0 + tid : 0) * w_scale_stride;
+  const size_t wr = w_ok ? n0 + tid : 0;
+  const uint8_t* w_sc = w_scales + (Packed ? (wr / 64) * 64 * w_scale_stride + wr % 64 * 8 : wr * w_scale_stride);
   auto stage = [&](int step, int slot) {
     const unsigned base = s0 + slot * kStageBytes;
     if (tid == 0) {
       mbar_expect_tx(&full[slot], static_cast<unsigned>(kACodes + kBCodes));
       tma_box_2d(base, &amap, step * kRow, m0, &full[slot]);
-      tma_box_2d(base + kACodes, &wmap, step * kRow, n0, &full[slot]);
+      if constexpr (Packed)
+        tma_packed_weight(base + kACodes, &wmap, step, n0, &full[slot]);
+      else
+        tma_box_2d(base + kACodes, &wmap, step * kRow, n0, &full[slot]);
     }
     if (tid < kBM) cp_async8(base + kACodes + kBCodes + tid * 8, a_sc + step * 8, a_ok ? 8 : 0);
-    cp_async8(base + kACodes + kBCodes + kAScales + tid * 8, w_sc + step * 8, w_ok ? 8 : 0);
+    cp_async8(base + kACodes + kBCodes + kAScales + tid * 8, w_sc + step * (Packed ? 512 : 8), w_ok ? 8 : 0);
     cp_commit();
   };
   // Per-lane ldmatrix bases for slot 0 with the 64B swizzle folded in (the XOR
@@ -723,6 +820,21 @@ void launch_moe_grouped_w4a4_f32(const uint8_t* codes, const uint8_t* scales, co
                      stream);
 }
 
+void launch_dense_w4a4_decode(const uint8_t* codes, const uint8_t* scales, const float* gs,
+                              const MoeExpertView* views, uint16_t* out, uint16_t* up,
+                              int m, int n, int k, cudaStream_t stream) {
+  if (m <= 0 || m > 64 || n <= 0 || n % 64 || k <= 0 || k % 128)
+    throw std::invalid_argument("dense w4a4 decode: unsupported dimensions");
+  const dim3 grid(n / 64, up ? 2 : 1);
+  auto run = [&]<int M>() {
+    dense_w4a4_decode_kernel<M><<<grid, 128, 0, stream>>>(codes, scales, gs, views, out, up, m, n, k);
+  };
+  if (m <= 16) run.template operator()<16>();
+  else if (m <= 32) run.template operator()<32>();
+  else run.template operator()<64>();
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+
 bool dense_w4a4_tma_supported(int k) { return k > 0 && k % dense_tma::kBK == 0; }
 
 CUtensorMap nvfp4_code_tma_map(const uint8_t* codes, int64_t rows, int64_t k, int box_rows) {
@@ -742,22 +854,43 @@ CUtensorMap nvfp4_code_tma_map(const uint8_t* codes, int64_t rows, int64_t k, in
   return map;
 }
 
+CUtensorMap nvfp4_packed_weight_map(const uint8_t* codes, int64_t rows, int64_t k) {
+  if (!dense_w4a4_tma_supported(static_cast<int>(k)) || rows <= 0 || rows % 64 || reinterpret_cast<uintptr_t>(codes) % 16)
+    throw std::invalid_argument("nvfp4_packed_weight_map: invalid shape or alignment");
+  // Four adjacent 64-row panels, each containing all the steps of K.
+  CUtensorMap map{};
+  const cuuint64_t dims[] = {64, static_cast<cuuint64_t>(k / 2), static_cast<cuuint64_t>(rows / 64)};
+  const cuuint64_t strides[] = {64, 64 * dims[1]};
+  const cuuint32_t box[] = {64, 64, 4}, estr[] = {1, 1, 1};
+  const CUresult r = cuTensorMapEncodeTiled(&map, CU_TENSOR_MAP_DATA_TYPE_UINT8, 3, const_cast<uint8_t*>(codes), dims,
+                                            strides, box, estr, CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_64B,
+                                            CU_TENSOR_MAP_L2_PROMOTION_L2_128B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+  if (r != CUDA_SUCCESS)
+    throw std::runtime_error("nvfp4_packed_weight_map: cuTensorMapEncodeTiled failed (" + std::to_string(static_cast<int>(r)) + ")");
+  return map;
+}
+
 void launch_dense_w4a4_tma_bf16(const CUtensorMap& amap, const CUtensorMap& wmap, const uint8_t* a_scales,
                                 size_t a_scale_stride, const float* a_gs, const uint8_t* w_scales, const float* w_global,
-                                uint16_t* out, size_t out_stride, int m, int n, int k, cudaStream_t stream) {
+                                uint16_t* out, size_t out_stride, int m, int n, int k, cudaStream_t stream, bool packed_weights) {
   using namespace dense_tma;
   if (m <= 0 || n <= 0) return;
   if (!dense_w4a4_tma_supported(k)) throw std::invalid_argument("dense w4a4 tma: k must be a multiple of 128");
   if (out_stride % 2 != 0 || (reinterpret_cast<uintptr_t>(out) % 4) != 0)
     throw std::invalid_argument("dense w4a4 tma: out rows must be even-strided and pair-aligned");
-  static const bool opted = [] {
-    DGPP_CUDA_OK(cudaFuncSetAttribute(dense_w4a4_tma_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kSmem)));
-    return true;
-  }();
-  (void)opted;
-  const dim3 grid(static_cast<unsigned>(((m + kBM - 1) / kBM) * ((n + kBN - 1) / kBN)));
-  dense_w4a4_tma_kernel<<<grid, kThreads, kSmem, stream>>>(amap, wmap, a_scales, a_scale_stride, a_gs, w_scales, w_global, out,
-                                                           out_stride, m, n, k);
+  auto launch = [&]<bool Packed>() {
+    static const bool opted = [] {
+      DGPP_CUDA_OK(cudaFuncSetAttribute(dense_w4a4_tma_kernel<Packed>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                        static_cast<int>(kSmem)));
+      return true;
+    }();
+    (void)opted;
+    const dim3 grid(static_cast<unsigned>(((m + kBM - 1) / kBM) * ((n + kBN - 1) / kBN)));
+    dense_w4a4_tma_kernel<Packed><<<grid, kThreads, kSmem, stream>>>(
+        amap, wmap, a_scales, a_scale_stride, a_gs, w_scales, w_global, out, out_stride, m, n, k);
+  };
+  if (packed_weights) launch.template operator()<true>();
+  else launch.template operator()<false>();
   DGPP_CUDA_OK(cudaGetLastError());
 }
 

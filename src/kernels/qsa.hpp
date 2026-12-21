@@ -167,6 +167,8 @@ void qsa_attn_partial(const uint16_t* q, int64_t q_row_stride, const uint16_t* k
 // 0 = serial, -1 = the default; heads_per_block (a divisor of the heads per
 // kv head, 0 = the default rule) and heads_per_warp (1..3, 0 = 1). Every
 // form is bitwise every other; only the default geometry is served.
+// FP8 scales are per head by default. With split_scales each half
+// of the head has its own scale, adjacent in the scale plane.
 void qsa_attn_partial_gather(const uint16_t* q, int64_t q_row_stride, const uint16_t* k_cache,
                       const uint16_t* v_cache, const int32_t* req_ids, const int32_t* topk,
                       int topk_stride, const int32_t* counts, int rows, int n_split,
@@ -174,7 +176,8 @@ void qsa_attn_partial_gather(const uint16_t* q, int64_t q_row_stride, const uint
                       const int32_t* block_tables, int blocks_per_request, float scale,
                       float* m_ws, float* l_ws, float* c_ws, cudaStream_t stream,
                       int async_gather, int heads_per_block, int heads_per_warp,
-                      const float* k_scale = nullptr, const float* v_scale = nullptr);
+                      const float* k_scale = nullptr, const float* v_scale = nullptr,
+                             bool split_scales = false);
 
 // Prefill variant with wider KV sharing and cooperative warp softmax at dim=256;
 // other dimensions use qsa_attn_partial. Identical split/tile arithmetic and
@@ -198,7 +201,7 @@ void qsa_attn_prefill_warp(const uint16_t* q, int64_t q_row_stride, const uint16
                            const int32_t* counts, int rows, int local_heads, int kv_heads, int block_tokens,
                            const int32_t* block_tables, int blocks_per_request, float scale, float* out,
                            cudaStream_t stream, const float* k_scale = nullptr,
-                           const float* v_scale = nullptr);
+                           const float* v_scale = nullptr, bool split_scales = false);
 
 // out[r, h * dim + d] = bf16(bf16(c[r, h, d]) x bf16(sigmoid(gate))) with
 // the gate of head h at gate + r * gate_row_stride + h * gate_head_stride.

@@ -37,6 +37,9 @@ struct RowRun {
   // contract may set this field.
   const uint8_t* span_first_chunk = nullptr;
   const uint8_t* span_last_chunk = nullptr;
+  // A final prefill span can include a short suffix beyond a snapshot.
+  // Each entry counts rows after the cut. Unset for ordinary walks.
+  const int32_t* span_suffix = nullptr;
   int decode_spans = 0;
   int decode_rows() const {
     return decode_spans ? std::accumulate(span_lens, span_lens + decode_spans, 0) : 0;

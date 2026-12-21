@@ -237,6 +237,10 @@ struct CollectiveBus::Impl {
     // this lane (BusOptions::bulk_pace_gbps).
     // The pace tick this lane last posted a bulk stripe in (bulk_tick_id).
     uint64_t bulk_tick_posted = 0;
+    // An RC queue retires its own sends in order. Other lanes can pass
+    // this one, so only a lane-local watermark releases a staging bank.
+    uint64_t bulk_posts = 0, bulk_retired = 0;
+    uint64_t bulk_bank_end[2]{};
     bool failed = false;
     Clock::time_point last_progress;
     BusLaneStats stats{};
@@ -426,10 +430,9 @@ struct CollectiveBus::Impl {
   // The write transport's aggregate of a generation's block records: every
   // block staged (post) / every block done (collect stamps and status).
   // `wait` takes what is outstanding.
-  void write_aggregate(BusAllReduceCtl* cell, uint32_t seq, uint32_t elems, bool* ready_all, bool* done_all,
+  void write_aggregate(BusAllReduceCtl* cell, uint32_t seq, uint32_t blocks, bool* ready_all, bool* done_all,
                        WriteWait* wait) {
     const BusWriteBlockRecord* recs = write_recs_of_cell(cell);
-    const uint32_t blocks = write_blocks(elems);
     for (uint32_t b = 0; b < blocks; ++b) {
       if (wait->ready_word == nullptr) {
         const uint32_t ready = acquire_u32(&recs[b].ready);
@@ -483,8 +486,12 @@ struct CollectiveBus::Impl {
   bool trailer_wait(uint32_t elems) const {
     return bus_write_trailer_wait(opt.write_trailer_wait, opt.world_size, static_cast<int>(lane_count()), elems);
   }
-  uint32_t write_blocks(uint32_t elems) const {
-    return flag_transport() || trailer_wait(elems) ? bus_flag_blocks(elems) : bus_write_blocks(bus_write_chunks(elems));
+  uint32_t write_blocks(uint32_t elems, const BusTokenPartition* partition) const {
+    // Partitioned nodes always launch the flag grid, even below the
+    // trailer threshold. Wait for exactly the blocks that were launched.
+    if (flag_transport() || (partition && partition->width) || trailer_wait(elems))
+      return bus_flag_blocks(elems);
+    return bus_write_blocks(bus_write_chunks(elems));
   }
   // Collective sequence number: the engine thread is the only writer; the
   // submitter reads it (relaxed) for staging-handout rotation. Atomic so
@@ -582,15 +589,12 @@ struct CollectiveBus::Impl {
   void* stage_held_ptr = nullptr;
   int stage_held_gen = -1;
 
-  // Bulk segment machine, engine thread only. The arena-reuse fence is
-  // the pair of monotonic counters below: a segment's staging may only
-  // overwrite an arena row after every posted payload WR has its doorbell
-  // CQE reaped (bulk_pool SENDs are closed under coll_mode, so all bulk
-  // doorbell CEs in the air belong to this machine — the global equality
-  // is exact).
+  // Engine thread only. Paired segments alternate staging banks within
+  // one flight. All sends drain at each flight boundary.
   struct BulkFlight {
     int phase = -1;  // -1 idle, 0 = reduce-scatter, 1 = allgather
     uint32_t segment = 0;
+    unsigned bank = 0;
     bool launched = false;
     std::vector<uint32_t> posted;  // per peer, this segment's stripes
     BusBulkSegPlan plan{};          // the launched segment's plan
@@ -954,7 +958,10 @@ struct CollectiveBus::Impl {
     // post_pair — harness traffic included — must balance the doorbell CEs
     // counted in poll_cqs, or a later collective's arena gate wedges on
     // the mismatch.
-    if (pool == BusPool::kBulk) ++bulk_pairs_posted;
+    if (pool == BusPool::kBulk) {
+      ++lane.bulk_posts;
+      ++bulk_pairs_posted;
+    }
     ss.gen = seq;
     ss.in_flight = true;
     ss.owner = req;
@@ -1110,8 +1117,7 @@ struct CollectiveBus::Impl {
   // recycling but are off the critical path.
   // The prefill-class machine (§6.3): reduce-scatter over every segment,
   // then allgather. One kernel launch and one posting wave per (phase,
-  // segment), everything bounded by the pool depths; the arena-reuse fence
-  // is the global TX retirement (bulk_pairs_posted == seen). Engine
+  // segment), everything bounded by the pool depths. Engine
   // thread only, sibling of the latency flight path.
   bool bulk_collective_pass(BusRequest& req) {
     bool worked = false;
@@ -1130,11 +1136,21 @@ struct CollectiveBus::Impl {
       req.stripe_hashes.assign(peer_ranks.size(), 0);
       bulk.phase = req.bulk_ag_only ? 1 : 0;
       bulk.segment = 0;
+      bulk.bank = 0;
       bulk.launched = false;
       worked = true;
     }
 
+    // A paired launch sends at most 32 of the 64 stripes in a peer
+    // row. Stage the next wave in its other half while the NIC drains
+    // the last sends. The receive ring, ACK and hash gates are unchanged.
+    const size_t bank_offset = bulk.bank * (bulk_arena_row_bytes() / 2);
     if (!bulk.launched) {
+      if (opt.pair_bulk_segments) {
+        for (const auto& peer : peers)
+          for (const auto& lane : peer)
+            if (lane.bulk_retired < lane.bulk_bank_end[bulk.bank]) return worked;
+      }
       if (ar_deadline_cycles == 0) {
         ar_deadline_cycles =
             bus_consumer_deadline_cycles(opt.consumer_deadline_s);
@@ -1214,7 +1230,7 @@ struct CollectiveBus::Impl {
       view.lanes_per_peer = static_cast<int>(lane_count());
       for (size_t p = 0; p < peer_ranks.size(); ++p)
         view.send_payload[p] = reinterpret_cast<const uint16_t*>(
-            bulk_arena_row(p));
+            bulk_arena_row(p) + bank_offset);
       view.send_peers = static_cast<int>(peer_ranks.size());
 
       const cudaError_t launch = launch_bus_bulk_collective(
@@ -1254,19 +1270,7 @@ struct CollectiveBus::Impl {
     const size_t n_peers = peer_ranks.size();
     const size_t rotate =
         n_peers == 0 ? 0 : peer_index((opt.my_rank + 1) % opt.world_size);
-    // A send slot's credit returns when the receiver has consumed its
-    // stripe, at the end of the stripe's segment. A queue pair therefore
-    // holds its whole share of a segment in flight. A window under
-    // that share could never complete one
-    // (measured: 32 slots at window 4 stopped at 24 of 48 arrivals).
-    const size_t segment_share =
-        (bulk_segments_per_launch() * static_cast<size_t>(opt.bulk_slots) + static_cast<size_t>(opt.world_size) - 1) /
-        static_cast<size_t>(std::max(opt.world_size, 1));
-    const size_t inflight_cap =
-        opt.bulk_inflight_per_lane > 0
-            ? std::min(std::max(static_cast<size_t>(opt.bulk_inflight_per_lane), segment_share),
-                       static_cast<size_t>(opt.bulk_slots))
-            : static_cast<size_t>(opt.bulk_slots);
+    const size_t inflight_cap = static_cast<size_t>(opt.bulk_inflight_per_lane);
     // A stripe's wire time at the pace, and how long after a tick opens a
     // lane may still post in it (a lane whose stripe or credit lands a
     // moment after the others still leaves with them).
@@ -1324,7 +1328,7 @@ struct CollectiveBus::Impl {
         // send path stays ungated (its consumers are the flag kernels,
         // which never hash-gate).
         if (!rc.post_send_pair(BusPool::kBulk, slot, seq, len, &error,
-                               bulk_arena_row(p) +
+                               bulk_arena_row(p) + bank_offset +
                                    static_cast<size_t>(k) *
                                        req.bulk_stripe_bytes,
                                lane.stage_lkey, req.ctl_seq,
@@ -1345,6 +1349,7 @@ struct CollectiveBus::Impl {
         ++lane.stats.posts;
         lane.stats.bytes_sent += len;
         ++req.outstanding;
+        lane.bulk_bank_end[bulk.bank] = ++lane.bulk_posts;
         ++bulk_pairs_posted;
         ++bulk.posted[p];
         worked = true;
@@ -1361,9 +1366,8 @@ struct CollectiveBus::Impl {
     //     stripes with staged < posted forever (measured: tx 31/31 with
     //     5 of 16 AG stripes never posted — the receiver waits for
     //     doorbells that no longer exist);
-    //   * every posted stripe's doorbell CQE (the arena-reuse fence) —
-    //     the next segment's kernel stages into the same rows, and the
-    //     kernel must not overwrite bytes the NIC has not read yet.
+    //   * TX retirement at the flight boundary and for single-bank
+    //     launches. Paired launches check the next bank on entry.
     const uint64_t done = acquire_u64(&ar_ctl->done_seq);
     if (done == req.ctl_seq) {
       for (size_t p = 0; p < peer_ranks.size(); ++p) {
@@ -1371,7 +1375,8 @@ struct CollectiveBus::Impl {
                                                : bulk.plan.my_count;
         if (bulk.posted[p] < n_out) return worked;  // posting not drained
       }
-      if (bulk_doorbell_ce_seen != bulk_pairs_posted) return worked;
+      const bool last = bulk.segment + 1 == req.bulk_seg_count && (bulk.phase == 1 || req.bulk_rs_only);
+      if ((last || !opt.pair_bulk_segments) && bulk_doorbell_ce_seen != bulk_pairs_posted) return worked;
       const bool ok = acquire_u32(&ar_ctl->status) == 0;
       {
         std::lock_guard<std::mutex> lock(stats_mu);
@@ -1384,6 +1389,7 @@ struct CollectiveBus::Impl {
                       "poison");
         return true;
       }
+      if (opt.pair_bulk_segments) bulk.bank ^= 1;
       ++bulk.segment;
       if (bulk.segment >= req.bulk_seg_count) {
         if (bulk.phase == 0 && !req.bulk_rs_only) {
@@ -1913,7 +1919,10 @@ struct CollectiveBus::Impl {
     // A replicated part chains a flag after its payload. An owned part
     // carries the arrival generation in its last chunk trailer.
     const uint32_t run = (chunks + static_cast<uint32_t>(lanes) - 1) / static_cast<uint32_t>(lanes);
-    const uint32_t part_chunks = bus_flag_part_chunks(run);
+    // In the scatter each peer takes a different slice, in one write
+    // per rail. Both sides use the same chunk bounds for the trailer.
+    const bool striped = Partitioned && partition.stripe_owner;
+    const uint32_t part_chunks = striped ? run : bus_flag_part_chunks(run);
     const uint32_t parts = (run + part_chunks - 1) / part_chunks;
     // Peers from rank + 1 on, so the ranks' first parts go to different
     // receivers (1 to 2 % of a fold at 147 KiB and above).
@@ -1928,7 +1937,11 @@ struct CollectiveBus::Impl {
           if (part_begin >= run_end) continue;
           uint32_t part_end = std::min(run_end, part_begin + part_chunks);
           if (Partitioned && !compact) {
-            partition.clip(elems, opt.world_size, partition.gather ? opt.my_rank : peer_ranks[p], part_begin, part_end);
+            if (striped)
+              partition.owner_rail(elems, peer_ranks[p], l, part_begin, part_end);
+            else
+              partition.clip(elems, opt.world_size, partition.gather ? opt.my_rank : peer_ranks[p],
+                             part_begin, part_end);
             if (part_begin >= part_end) continue;
           }
           LaneState& lane = peers[p][static_cast<size_t>(l)];
@@ -1985,7 +1998,7 @@ struct CollectiveBus::Impl {
     WriteWait write_wait;
     if (write_transport()) {
       bool write_done = false;
-      write_aggregate(cell, seq, elems, &write_ready, &write_done, &write_wait);
+      write_aggregate(cell, seq, write_blocks(elems, partition), &write_ready, &write_done, &write_wait);
       if (write_done) done = seq;
     }
 
@@ -2092,7 +2105,7 @@ struct CollectiveBus::Impl {
       const uint8_t* src_row = stage_buf(0, static_cast<int>((gen - 1) % Impl::kStageRing));
       const uint32_t chunks = bus_write_chunks(elems);
       const int lanes = static_cast<int>(lane_count());
-      if (flag_transport()) {
+      if (flag_transport() || (partition && partition->width)) {
         const bool posted = partition && partition->width
             ? post_flag_parts<true>(seq, row, src_row, elems, chunks, lanes, *partition)
             : post_flag_parts<false>(seq, row, src_row, elems, chunks, lanes, {});
@@ -2907,8 +2920,10 @@ struct CollectiveBus::Impl {
             // each post_pair's doorbell WR is the signaled half, so its
             // CQE retires exactly one message.
             if (bus_wr_kind(wcs[i].wr_id) == BusWr::kDoorbell &&
-                pool == BusPool::kBulk)
+                pool == BusPool::kBulk) {
+              ++lane.bulk_retired;
               ++bulk_doorbell_ce_seen;
+            }
           }
           if (n > 0) {
             lane.last_progress = Clock::now();
@@ -3868,6 +3883,15 @@ bool CollectiveBus::start(std::string* error) {
     return false;
   }
 
+  // Credits return at the end of a segment. A queue pair has to hold
+  // its whole share until then, including both segments on paired launches.
+  // Resolve the window once so the posting loop and startup log agree.
+  const int stripes = static_cast<int>(impl.bulk_segments_per_launch()) * opt.bulk_slots;
+  const int segment_share = (stripes + opt.world_size - 1) / opt.world_size;
+  impl.opt.bulk_inflight_per_lane = opt.bulk_inflight_per_lane > 0
+      ? std::clamp(opt.bulk_inflight_per_lane, segment_share, opt.bulk_slots)
+      : opt.bulk_slots;
+
   // One device per distinct lane name so both lanes of a pair share nothing
   // they don't have to (the two active f0s are distinct PCI functions).
   for (const std::string& name : opt.lane_devices) {
@@ -4044,10 +4068,9 @@ bool CollectiveBus::start(std::string* error) {
         *error = "bus bring-up failed on at least one lane (see log)";
         return false;
       }
-  // A world without a switch paces for one PCIe function and the most
-  // peers a device carries. Every rank reads both off the same table, the
-  // ranks with no peer device of their own included, and the engine thread
-  // that paces has not started yet.
+  // Every rank sees the same peer counts, including ranks with no peer
+  // device of their own. Account for forwarded traffic on the busiest
+  // cable before the engine thread starts pacing bulk sends.
   if (impl.split_world && impl.pace_port_gbps > 0) {
     impl.opt.bulk_pace_gbps = bus_derived_bulk_pace_gbps(impl.pace_port_gbps, opt.world_size,
                                                          opt.lane_devices.size(), impl.split_peers);
@@ -4197,10 +4220,10 @@ bool CollectiveBus::start(std::string* error) {
   impl.engine = std::thread([&impl] { impl.engine_loop(); });
   DGPP_LOG_INFO(
       "bus: rank {} up — {} peer(s) x {} lane(s), lat {}x{}B, bulk {}x{}B, "
-      "bulk pace {:.1f} Gb/s per QP, window {} per lane",
+      "bulk pace {:.1f} Gb/s per QP, window {} per lane (requested {})",
       opt.my_rank, impl.peer_ranks.size(), opt.lane_devices.size(),
       opt.lat_slots, opt.lat_slot_bytes, opt.bulk_slots, opt.bulk_slot_bytes,
-      impl.opt.bulk_pace_gbps, opt.bulk_inflight_per_lane);
+      impl.opt.bulk_pace_gbps, impl.opt.bulk_inflight_per_lane, opt.bulk_inflight_per_lane);
   return true;
 }
 
@@ -5282,12 +5305,32 @@ bool CollectiveBus::allreduce_record(cudaStream_t capture_stream,
                                      const void* device_src, void* device_dst,
                                      size_t bf16_elems, std::string* error,
                                      bool release_dependents, BusTokenPartition partition) {
-  if ((partition.gather || partition.width) &&
-      (!supports_token_partition() || !partition.width || partition.width % 8 || !bf16_elems ||
-       bf16_elems > UINT32_MAX || bf16_elems % partition.width)) {
-    *error = "token partition needs four ranks, two flag lanes and complete eight-BF16-aligned rows";
+  const bool compact = partition.gather && 4ull * partition.width == bf16_elems && supports_quarter_gather();
+  if (partition.stripe_owner || ((partition.gather || partition.width) &&
+      ((!compact && !supports_token_partition()) || !partition.width || partition.width % 8 || !bf16_elems ||
+       bf16_elems > UINT32_MAX || bf16_elems % partition.width))) {
+    *error = "token partition needs four ranks, a supported two-lane transport and complete eight-BF16-aligned rows";
     return false;
   }
+  if (options_.latency_transport == BusLatencyTransport::kWrite &&
+      bus_write_two_stage(options_.write_two_stage && options_.write_trailer_wait,
+                          options_.world_size, lane_count(), bf16_elems)) {
+    // Each owner folds its quarter in the original rank order. Gather
+    // only copies the resulting BF16 values. The following consumer
+    // can overlap the gather after every local input has been staged.
+    const auto quarter = static_cast<uint32_t>(bf16_elems / 4);
+    return record_reduction_node(capture_stream, device_src, device_dst, bf16_elems, error, false,
+                                 {quarter, false, true}) &&
+           record_reduction_node(capture_stream, device_dst, device_dst, bf16_elems, error,
+                                 release_dependents, {quarter, true});
+  }
+  return record_reduction_node(capture_stream, device_src, device_dst, bf16_elems, error,
+                               release_dependents, partition);
+}
+
+bool CollectiveBus::record_reduction_node(cudaStream_t capture_stream, const void* device_src,
+                                          void* device_dst, size_t bf16_elems, std::string* error,
+                                          bool release_dependents, BusTokenPartition partition) {
   if (impl_->world1) {
     Impl& w = *impl_;
     std::lock_guard<std::mutex> lock(w.w1_mu);
@@ -5348,7 +5391,7 @@ bool CollectiveBus::allreduce_record(cudaStream_t capture_stream,
       release_dependents && g_live_buses.load(std::memory_order_relaxed) == 1 ? 1 : 0;
 
   const cudaError_t launch =
-      impl.flag_transport()
+      (impl.flag_transport() || partition.width)
           ? launch_bus_allreduce_flag(
                 v, options_.my_rank, static_cast<const __nv_bfloat16*>(device_src),
                 static_cast<__nv_bfloat16*>(device_dst), static_cast<uint32_t>(bf16_elems),

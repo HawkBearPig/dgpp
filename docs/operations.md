@@ -7,6 +7,18 @@ Other model templates use the same launcher with their own memory and
 engine settings. See the [configuration reference](configuration.md) for
 settings, defaults and their effects.
 
+The [Muse Glimmer templates](model_cards/Muse-Glimmer-1.5-30B-NVFP4.md)
+use BF16 KV and the NVFP4 assistant checkpoint on every rank. Use native
+activations for Meta NVFP4. The [NVFP4A16 Hybrid](model_cards/Muse-Glimmer-1.5-30B-NVFP4.md#nvfp4a16-hybrid)
+templates select BF16 activations and lossless BF12 vocabulary storage.
+The two-bit screen selects proposals for target verification.
+Use `reasoning_effort` on chat requests. The template rejects
+`enable_thinking`.
+
+The [NemoChonk Flash template](model_cards/NemoChonk-Flash-422B-A24B-Preview.md)
+uses Mistral's consolidated shards and Tekken tokenizer. Allow room for
+a local resident image of about 66 GiB per rank during initial staging.
+
 For LoRA adapter loading or access to logits and activations, see
 [runtime adapters and research inference](runtime-adapters.md). Adapter serving
 uses `engine.runtime_adapters=true` and `engine.runtime_adapter_path`; the
@@ -197,6 +209,7 @@ its node.
 | `cluster_deepseek-v4.1-flash_mxfp4-fp8_w4.example.json` | DeepSeek-V4.1-Flash as shipped, four nodes, six request slots, DSpark depth 4 with the scheduled verify depth, the bounded prefill, 128K context |
 | `cluster_deepseek-v4.1-flash-1017_mxfp4-fp8_w4.example.json` | DeepSeek-V4.1-Flash-1017 (the refined weights, the same architecture) as shipped, the V4.1-Flash shape; the indexer budget is a key (`engine.index_topk`, the checkpoint's 512 as shipped, 2048 priced in the card) |
 | [`cluster_deepseek-v4.1-flash-1214_mxfp4-fp8_w4.example.json`](../deploy/cluster_deepseek-v4.1-flash-1214_mxfp4-fp8_w4.example.json) | DeepSeek-V4.1-Flash-1214 on four nodes with six slots, a shared 1M-token pool and adaptive DSpark up to depth 4. [Prepare the checkpoint](model_cards/DeepSeek-V4.1-Flash-1214.md#prepare-the-checkpoint) before starting. |
+| Avifenesh EXL3 2.8 bpw on [two](../deploy/cluster_deepseek-v4.1-flash-1214_exl3-2.8bpw_w2.example.json) or [four](../deploy/cluster_deepseek-v4.1-flash-1214_exl3-2.8bpw_w4.example.json) nodes | DeepSeek-V4.1-Flash-1214 with a shared 1M-token pool. Two nodes serve four slots at DSpark depth 0–7. Four nodes serve sixteen slots at depth 0–5. [Prepare the 1214 Engram source](model_cards/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw.md#prepare-the-checkpoint) before starting. |
 | `cluster_mimo-v2.6-flash_mxfp4-fp8_w{4,2}.example.json` | MiMo-V2.6-Flash as shipped (MXFP4 experts, fp8 dense, the BF16 matrices in their 12-bit form), four nodes with a 128K BF16 K/V pool or two nodes with a 256K K/V pool in the fp8 row form (`kv_dtype`), four request slots, MTP depth 1 |
 | `cluster_flint_fp8-nvfp4_w{1,2,4}.example.json` | Flint as shipped (the routed experts in the export's per-projection FP8 / NVFP4 formats, every BF16 matrix the GEMM interface serves in its 12-bit form), one, two or four nodes, a 512K BF16 K/V pool, eight request slots, no draft head (`mtp` off) |
 | `cluster_inkling-2-mini_nvfp4-mxfp8_w{1,2,4}.example.json` | Inkling 2 Mini as shipped (NVFP4 and MXFP8 routed experts under the checkpoint's activation recipe, the BF16 decode matrices in their 12-bit form), one, two or four nodes, the same matrices kept in BF16 for verify passes of several requests (`"bf12+bf16"`), a BF16 K/V pool of 384K, 768K or 1.5M tokens with one plane per layer visit and per draft layer, eight request slots, the bundled draft model with a scheduled verify depth, image inputs |
@@ -642,6 +655,10 @@ needed for rollback.
 
 ## What a node needs
 
+- On dedicated inference nodes, we recommend
+  [disabling proactive memory compaction](configuration.md#linux-memory-compaction)
+  on every host. Check `sysctl -n vm.compaction_proactiveness` after
+  provisioning or rebooting a node. The expected value is `0`.
 - Access to the checkpoint in the Hugging Face cache (`--model ORG/NAME`
   resolves it per node). For NFS, point `HF_HUB_CACHE` at the mounted Hub
   directory and set `DGPP_HF_CACHE_MODE=shared` in `.env` before downloading.
@@ -762,6 +779,37 @@ The initial `MCL_CURRENT` pin covers only mappings present before model
 construction. Later host allocations can still be swapped during reclaim,
 even without a growing heap. The scope limit covers those allocations too.
 It does not replace the memory plan or its headroom requirement.
+
+**Decode stalls with zero rank swap.** On a Spark, the CPU and GPU share
+memory bandwidth. When Linux rearranges pages in the background, one
+rank's GPU work can slow down and the other ranks can spend the extra
+time waiting in collectives. The [four-rank Ergo trace](experiments/ergo-decode-profile.md)
+shows how to tell this apart from a slow link. Compare the following on
+each node before and after a steady decode interval, excluding startup.
+
+```bash
+sysctl vm.compaction_proactiveness
+grep -E '^(compact_daemon_migrate_scanned|compact_stall|pgmigrate_success) ' /proc/vmstat
+```
+
+The campaign runner records these values under `host_vm` in the existing
+before and after rank snapshots when the kernel exposes them. The
+snapshots include warmup and the other probes between the two readings.
+These counters cover the entire host. A rise in daemon scans is a reason
+to check timing. It does not prove that a scan delayed a particular step.
+If proactive compaction is enabled on a dedicated node, follow the
+[host setup and rollback instructions](configuration.md#linux-memory-compaction).
+The policy is independent of `DGPP_NO_SWAP`. Linux can still compact
+memory to satisfy allocations when proactive scans are disabled.
+
+Check for maintenance on **every** node if delays persist with the
+setting at zero. During one Ergo run, staggered package checks and DGX
+Dashboard update queries overlapped page migration and slow decode.
+Compare `journalctl --utc -u apt-news.service -u esm-cache.service -u packagekit.service`
+with the request window. On hosts running the dashboard, sample
+`systemctl show -p CPUUsageNSec dgx-dashboard-admin.service` at both
+ends of the window. Schedule latency-sensitive runs outside those checks.
+Their timing can differ across ranks and change after a reboot.
 
 **GLM-5.3-FP8 context memory.** With per-forward activations sized to the
 prefill chunk (2,048 rows) rather than the context, the memory that grows

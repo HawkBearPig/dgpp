@@ -5,6 +5,26 @@
 #include <cuda_runtime.h>
 
 namespace dgpp {
+
+// The Flash prefill FFN consumes E4M3 rows with one E8M0 scale
+// per 32 elements. Keep the route IDs and weights in their original
+// types and pad each record to a whole number of 64-byte bus units.
+struct alignas(64) FlashMoeRow {
+  static constexpr int hidden = 5120, routed = 6;
+  uint8_t codes[hidden];
+  uint8_t scales[hidden / 32];
+  int32_t ids[routed];
+  float weights[routed];
+  uint32_t padding[12];
+};
+static_assert(sizeof(FlashMoeRow) == 5376);
+
+void launch_pack_flash_moe_rows(const uint16_t* x, const int32_t* ids, const float* weights,
+                                FlashMoeRow* packed, int rows, cudaStream_t stream);
+void launch_unpack_flash_routes(const FlashMoeRow* packed, int32_t* ids, float* weights,
+                               int rows, cudaStream_t stream);
+void launch_expand_flash_moe_rows(const FlashMoeRow* packed, uint16_t* x, int rows, cudaStream_t stream);
+
 // The DeepSeek release's activation quantization (inference/kernel.py
 // act_quant with a power-of-two scale: FP8 e4m3, one e8m0 scale per 32
 // values along the row) as quantize-then-dequantize. Per row and per group

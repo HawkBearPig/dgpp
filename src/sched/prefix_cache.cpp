@@ -9,7 +9,7 @@ namespace dgpp::sched {
 
 namespace {
 bool same_image(const ImageInput& a, const ImageInput& b) {
-  return a.offset == b.offset && a.tokens == b.tokens && a.width == b.width &&
+  return a.pixtral == b.pixtral && a.offset == b.offset && a.tokens == b.tokens && a.width == b.width &&
          a.height == b.height && a.grid == b.grid && a.frames == b.frames &&
          a.valid_width == b.valid_width && a.valid_height == b.valid_height &&
          a.frame_offsets == b.frame_offsets && a.rgb == b.rgb;
@@ -49,6 +49,7 @@ PrefixCache::Images PrefixCache::image_keys(const std::vector<ImageInput>& image
     h = extend_hash(h, image.width);
     h = extend_hash(h, image.height);
     h = extend_hash(h, image.grid);
+    if (image.pixtral) h = extend_hash(h, -3);
     if (image.is_video()) {
       h = extend_hash(h, image.frames);
       for (int64_t at : image.frame_offsets) h = extend_hash(h, at);

@@ -1,12 +1,11 @@
 #include "text/dsv41_prompt.hpp"
 
 #include <algorithm>
-#include <filesystem>
-#include <fstream>
 #include <stdexcept>
 #include <utility>
 #include <vector>
 
+#include "loaders/dsv41_revision.hpp"
 #include "text/chat_template.hpp"
 #include "text/tokenizer.hpp"
 
@@ -24,6 +23,7 @@ struct Prompt {
   const Tokenizer* tokenizer = nullptr;
   std::string text;
   std::vector<int64_t> ids;
+  Dsv41Prompt::ImageHandler image;
 
   void flush() {
     if (text.empty()) return;
@@ -84,7 +84,14 @@ struct ToolCall {
   std::vector<Param> params;
 };
 
+struct ImagePart {
+  size_t offset;
+  const minijson::Value* url;
+  std::string field;
+};
+
 struct Block {
+  std::vector<ImagePart> images;
   bool tool_result = false;
   std::string text;         // a text block, or the tool result's content
   std::string tool_use_id;  // tool_result
@@ -104,19 +111,26 @@ struct Msg {
 std::string json_of(const minijson::Value& v) { return Value::from_minijson(v).to_json(/*ensure_ascii=*/false); }
 
 // The text of a content field: a string, or the "\n\n"-joined text parts
-// of an array (the reference's process_image_messages; an image part is
-// refused — the API serves text).
-std::string content_text(const minijson::Value* content, const std::string& where, bool mark_unsupported = false) {
+// of an array. Keep image positions separate from user-supplied text.
+std::string content_text(const minijson::Value* content, const std::string& where, bool mark_unsupported,
+                         std::vector<ImagePart>* images) {
   if (content == nullptr || content->is_null()) return "";
   if (content->is_string()) return std::string(content->as_string());
   if (!content->is_array()) refuse(where + ".content must be a string or an array of content parts");
   std::string out;
   bool first = true;
-  for (const minijson::Value& part : content->items()) {
+  for (size_t i = 0; i < content->items().size(); ++i) {
+    const auto& part = content->items()[i];
     if (!part.is_object()) refuse(where + ".content parts must be objects");
     const minijson::Value* type = part.find("type");
     const std::string t = type && type->is_string() ? std::string(type->as_string()) : "";
-    if (t == "image" || t == "image_url") refuse(where + ": image content is not served (text only)");
+    if (t == "image_url" && images) {
+      if (!first) out += "\n\n";
+      first = false;
+      images->push_back({out.size(), &part.at("image_url"), where + ".content[" + std::to_string(i) + "].image_url"});
+      continue;
+    }
+    if (t == "image" || t == "image_url") refuse(where + ": unsupported image content");
     if (t != "text" && !mark_unsupported) continue;
     const minijson::Value* text = part.find("text");
     if (!first) out += "\n\n";
@@ -365,18 +379,11 @@ bool Dsv41Prompt::reads(std::string_view name) {
 }
 
 Dsv41Prompt::Encoding Dsv41Prompt::encoding_for_checkpoint(const std::string& checkpoint, std::string_view model_id) {
-  if (model_id == "deepseek-ai/DeepSeek-V4.1-Flash-1214") return Encoding::kLiteral;
-  // A local copy may have no repository ID. The tokenizer and model
-  // config are identical across releases, and some 1017 packs ship Jinja
-  // too. Check for the reference encoder's new entry point without running it.
-  std::ifstream source(std::filesystem::path(checkpoint) / "encoding" / "encoding.py");
-  for (std::string line; std::getline(source, line);)
-    if (line.starts_with("def tokenize_prompt(")) return Encoding::kLiteral;
-  return Encoding::kLegacy;
+  return dsv41_is_1214(checkpoint, model_id) ? Encoding::kLiteral : Encoding::kLegacy;
 }
 
 uint64_t Dsv41Prompt::source_hash(Encoding encoding) {
-  return encoding == Encoding::kLiteral ? 0x64737634312d3032ull : 0x64737634312d3031ull;  // "dsv41-02" / "dsv41-01"
+  return encoding == Encoding::kLiteral ? 0x64737634312d3033ull : 0x64737634312d3031ull;  // "dsv41-03" / "dsv41-01"
 }
 
 namespace {
@@ -408,12 +415,13 @@ void build_prompt(Prompt& out, const minijson::Value& globals, Dsv41Prompt::Enco
     // Flash-1214 merges user and tool blocks before processing their
     // content, retaining a placeholder for unsupported part types.
     const bool blocks = msg.role == "user" || msg.role == "tool";
-    msg.content = content_text(m.find("content"), where, literal && blocks);
-    constexpr std::string_view image = "<｜deepseek_image｜>";
+    Block b;
+    const bool allow_images = literal && msg.role == "user" && (!out.tokenizer || out.image);
+    msg.content = content_text(m.find("content"), where, literal && blocks, allow_images ? &b.images : nullptr);
+    constexpr std::string_view image = Dsv41Prompt::kImage;
     if (literal && msg.content.find(image) != std::string::npos)
       refuse(where + ".content contains an image placeholder");
     if (blocks) {
-      Block b;
       b.text = std::move(msg.content);
       b.tool_result = msg.role == "tool";
       if (const auto* id = m.find("tool_call_id"); b.tool_result && id && id->is_string())
@@ -542,7 +550,18 @@ void build_prompt(Prompt& out, const minijson::Value& globals, Dsv41Prompt::Enco
         if (!first) out.text += "\n\n";
         first = false;
         if (b.tool_result) out.text += "<tool_result>";
-        out.text += b.text;
+        size_t begin = 0;
+        for (const auto& part : b.images) {
+          out.text.append(b.text, begin, part.offset - begin);
+          begin = part.offset;
+          out.control(Dsv41Prompt::kImage);
+          if (out.tokenizer) {
+            const int count = out.image(*part.url, part.field, out.ids.size() - 1);
+            if (count <= 0) refuse("empty image span");
+            out.ids.insert(out.ids.end(), count - 1, out.ids.back());
+          }
+        }
+        out.text.append(b.text, begin);
         if (b.tool_result) out.text += "</tool_result>";
       }
     } else if (m.role == "assistant") {
@@ -584,10 +603,12 @@ std::string Dsv41Prompt::render(const minijson::Value& globals, Encoding encodin
   return std::move(out.text);
 }
 
-std::vector<int64_t> Dsv41Prompt::encode(const Tokenizer& tok, const minijson::Value& globals, Encoding encoding) {
+std::vector<int64_t> Dsv41Prompt::encode(const Tokenizer& tok, const minijson::Value& globals, Encoding encoding,
+                                        const ImageHandler& image) {
   if (encoding == Encoding::kLegacy) return tok.encode(render(globals));
   Prompt out;
   out.tokenizer = &tok;
+  out.image = image;
   build_prompt(out, globals, encoding);
   out.flush();
   return std::move(out.ids);

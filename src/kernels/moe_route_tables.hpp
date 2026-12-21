@@ -5,6 +5,15 @@
 
 namespace dgpp {
 struct MoeSegment;
+struct MoeTile;
+
+// Split each nonempty segment into pieces of at most tile_rows, retaining
+// global row offsets and expert IDs. Zero any unused entries. The caller
+// supplies capacity >= sum(ceil(rows / tile_rows)) (moe_tile_list_capacity
+// is a safe bound). Kernels that take MoeSegment can share the resulting
+// table, including the input rotations before each grouped product.
+void tile_moe_segments(const MoeSegment* input, int n_segs, int tile_rows, MoeSegment* output,
+                       int capacity, cudaStream_t stream);
 
 // row_slot[slot_row[s]] = s for every routed slot s: the gathered row's
 // flat (token, slot) index.
@@ -28,4 +37,10 @@ void build_moe_route_tables(const int32_t* ids, int tokens, int top_k, int n_exp
                             int32_t* rows, int32_t* slot_row, int32_t* row_slot, MoeSegment* segs, MoeSegment* compact,
                             int capacity, cudaStream_t stream);
 
+
+// As above, with a tile list for the routed segments only. When each
+// expert fits in one tile, the segment scan also gives the tile offsets.
+void build_moe_route_tiles(const int32_t* ids, int tokens, int top_k, int n_experts, const int64_t* positions,
+                           int32_t* rows, int32_t* slot_row, MoeSegment* segs, int tile_rows,
+                           MoeTile* tiles, int32_t* tile_count, cudaStream_t stream);
 }  // namespace dgpp

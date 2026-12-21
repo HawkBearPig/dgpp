@@ -183,6 +183,10 @@ class ErgoModel : public SessionModel<ErgoModel> {
   // Every row's request and position come from the device tables, and a
   // commit only advances the request's position (no rollback segment).
   static constexpr bool kRaggedVerify = true;
+  // Spend optional verification rows on the slower requests of a burst.
+  static constexpr bool balance_verify(int depth) { return depth > 1; }
+  // Four-rank DSpark uses a single-request cost curve across batch sizes.
+  static constexpr bool guard_verify_bursts(int world, int depth) { return world == 4 && depth == 7; }
   // A snapshot may stand behind the live position: the state at a
   // position is the pool's rows before it (the full layers' and the draft
   // planes') and the window - 1 ring positions before it, none of which a

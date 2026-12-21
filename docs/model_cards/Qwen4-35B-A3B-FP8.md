@@ -121,7 +121,9 @@ does not tell the two apart: with the setting it scores 154 of 164 on
 HumanEval, 293 of 300 on GSM8K and 100 of 100 on schema extraction, against
 152, 294 and 100 without it.
 
-The templates leave the setting off.
+The templates leave the setting off. The one-Spark template lists
+`prefill_fp8_experts` and `prefill_bf16_partials` at `false`, so a deployment
+that wants the trade sets both to `true` in the file.
 
 ## The DFlash2 drafter
 

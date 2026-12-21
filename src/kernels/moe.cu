@@ -1,5 +1,7 @@
 #include "kernels/moe_launch.hpp"
-#include "kernels/moe_mxfp4.hpp"
+#include "kernels/moe_route_tables.hpp"
+#include "kernels/moe_activation.cuh"
+#include "kernels/moe_pairs.cuh"
 #include "kernels/pdl.cuh"
 
 #include <algorithm>
@@ -24,10 +26,6 @@ namespace {
 
 constexpr int kRouterSelectThreads = 32;
 constexpr int kElemThreads = 256;
-
-__device__ inline float sigmoidf_acc(float x) {
-  return 1.0f / (1.0f + expf(-x));
-}
 
 // The router dots (2026-09-02, reassociated). One WARP per (expert, token):
 // each lane accumulates a strided quarter-kilobyte of the 4096-long dot in
@@ -138,6 +136,22 @@ __global__ void moe_router_dots_kernel(const uint16_t* __restrict__ hidden,
                                /*staged=*/true);
 }
 
+template <int kMode>
+__device__ __forceinline__ void store_router_score(float dot, int token, int e, int n_experts,
+                                                  const float* bias, float* scores, float* biased) {
+  const size_t at = static_cast<size_t>(token) * n_experts + e;
+  if constexpr (kMode == kRouterSoftmax) {
+    const float l = bf16_bits_to_float(float_to_bf16_bits(dot));
+    scores[at] = l;
+    biased[at] = l;
+  } else {
+    const float s = kMode == kRouterSqrtSoftplus ? sqrt_softplus_acc(dot)
+                                                 : 1.0f / (1.0f + expf(-dot));
+    scores[at] = s;
+    biased[at] = s + bias[e];
+  }
+}
+
 // One warp's dot for (token, expert e): sigmoid(dot) and the biased copy
 // (the softmax mode: the bf16-rounded logit in both rows).
 template <int kMode>
@@ -183,17 +197,7 @@ __device__ __forceinline__ void router_dot(const uint16_t* __restrict__ hidden,
   for (int off = 16; off > 0; off >>= 1)
     dot += __shfl_xor_sync(0xFFFFFFFFu, dot, off);
   if (lane != 0) return;
-  const size_t at = static_cast<size_t>(token) * n_experts + e;
-  if constexpr (kMode == kRouterSoftmax) {
-    const float l = bf16_bits_to_float(float_to_bf16_bits(dot));
-    scores[at] = l;
-    biased[at] = l;
-  } else {
-    const float s = kMode == kRouterSqrtSoftplus ? sqrt_softplus_acc(dot)
-                                                 : 1.0f / (1.0f + expf(-dot));
-    scores[at] = s;
-    biased[at] = s + bias[e];
-  }
+  store_router_score<kMode>(dot, token, e, n_experts, bias, scores, biased);
 }
 
 // One warp per token: top-k over the biased scores (strict > keeps the
@@ -337,14 +341,7 @@ __global__ void moe_swiglu_clamp_kernel(const uint16_t* __restrict__ gate,
   const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x +
                     threadIdx.x;
   if (i >= n) return;
-  float g = bf16_bits_to_float(gate[i]);
-  float u = bf16_bits_to_float(up[i]);
-  if (g > limit) g = limit;  // gate: NO lower clamp (reference asymmetry)
-  u = fminf(fmaxf(u, -limit), limit);
-  const uint16_t t =
-      float_to_bf16_bits(g * sigmoidf_acc(g));  // rounding 1 (silu)
-  out[i] =
-      float_to_bf16_bits(bf16_bits_to_float(t) * u);  // rounding 2 (product)
+  out[i] = swiglu_clamp(bf16_bits_to_float(gate[i]), bf16_bits_to_float(up[i]), limit);
 }
 
 __global__ void moe_gather_rows_kernel(const uint16_t* __restrict__ src,
@@ -529,8 +526,8 @@ __global__ void moe_slot_order_kernel(const int32_t* __restrict__ ids,
     for (int o = 0; o < s; ++o) base += groups[o];
     if constexpr (Pairs) {
       // Compact pairs in expert order. The high half stores the second
-      // slot plus one, or zero for an odd run's last slot. The count
-      // fits in the shared slots' unused space, even with no repeats.
+      // slot plus one, or zero for an odd run's last slot. The first
+      // entry holds the count, even on an all-padding replay.
       for (int g = 0; g < groups[s]; ++g) {
         const int first = s + 2 * g;
         const int second = 2 * g + 1 < L ? order[first + 1] + 1 : 0;
@@ -578,6 +575,10 @@ constexpr int kDownRowsPerWarp = 4;
 constexpr int kDownNarrowGroups = 4;
 constexpr int kDownNarrowMaxK = 256;
 
+// Specialize the routed-only widths where one warp's chunk count and
+// the payload stride are both known. Shared slots can change width
+// within a launch and always use Width == 0.
+template <int Width>
 __global__ void moe_slot_down_narrow_kernel(
     const uint16_t* __restrict__ act, size_t act_stride,
     const int32_t* __restrict__ ids, const int32_t* __restrict__ order,
@@ -585,7 +586,8 @@ __global__ void moe_slot_down_narrow_kernel(
     float* __restrict__ out, int out_stride, int slots, int top_k) {
   dgpp_pdl_wait();
   extern __shared__ __align__(16) uint16_t sx[];
-  const int c = (k_routed + fp8_gemv::kChunkBytes - 1) / fp8_gemv::kChunkBytes;
+  const int k = Width ? Width : k_routed;
+  const int c = (k + fp8_gemv::kChunkBytes - 1) / fp8_gemv::kChunkBytes;
   const int rows_per_block = fp8_gemv::kWarps * kDownNarrowGroups * (32 / c);
   const int n0 = blockIdx.x * rows_per_block;
   if (static_cast<int>(blockIdx.y) >= slots) return;
@@ -596,13 +598,14 @@ __global__ void moe_slot_down_narrow_kernel(
                           /*n_shared=*/0, /*k_shared=*/0, nullptr, nullptr, 7, 7);
   if (n0 >= m.n) return;
   fp8_gemv::stage_activations<1>(act + static_cast<size_t>(slot) * act_stride,
-                                 act_stride, m.k, sx);
+                                 act_stride, k, sx);
   __syncthreads();
   fp8_gemv::block_rows_narrow<kDownNarrowGroups>(
-      m.payload, m.scales, sx, n0, m.n, m.k,
+      m.payload, m.scales, sx, n0, m.n, k,
       out + static_cast<size_t>(slot) * out_stride, m.rs, m.cs);
 }
 
+template <int Width>
 __global__ void moe_slot_down_kernel(
     const uint16_t* __restrict__ act, size_t act_stride,
     const int32_t* __restrict__ ids, const int32_t* __restrict__ order,
@@ -620,12 +623,13 @@ __global__ void moe_slot_down_kernel(
       resolve_slot_matrix(slot, top_k, ids, views, /*which=*/2, n_routed,
                           k_routed, n_shared, k_shared, sh_payload, sh_scales, sh_rs, sh_cs);
   if (n0 >= m.n) return;  // entirely outside (shared's shorter n)
+  const int k = Width ? Width : m.k;
   // The down projection consumes THIS SLOT's activation row.
   fp8_gemv::stage_activations<1>(act + static_cast<size_t>(slot) * act_stride,
-                                 act_stride, m.k, sx);
+                                 act_stride, k, sx);
   __syncthreads();
   fp8_gemv::block_rows_multi<1, kDownRowsPerWarp>(
-      m.payload, m.scales, sx, n0, m.n, m.k,
+      m.payload, m.scales, sx, n0, m.n, k,
       out + static_cast<size_t>(slot) * out_stride,
       static_cast<size_t>(out_stride), m.rs, m.cs);
 }
@@ -644,7 +648,7 @@ __global__ void moe_slot_down_kernel(
 // occupancy (T=1 29.9 → 30.5–30.9, MTP 40.4 → 41.4 ms per step).
 // kB: the chunks a lane issues before it consumes any (fp8_gemv::row_dots).
 // The launch gives rows of at most four chunks a lane the four-deep batch.
-template <bool kPair, int kB>
+template <bool kPair, int kB, int Width>
 __global__ void moe_slot_gate_up_swiglu_kernel(
     const uint16_t* __restrict__ x, size_t x_stride,
     const int32_t* __restrict__ ids, const int32_t* __restrict__ order,
@@ -668,8 +672,9 @@ __global__ void moe_slot_gate_up_swiglu_kernel(
       slot, top_k, ids, views, /*which=*/1, n_routed, k_routed, n_shared,
       k_shared, sh_up_payload, sh_up_scales, sh_rs, sh_cs);
   if (n0 >= gate.n) return;
+  const int k = Width ? Width : gate.k;
   const size_t token = static_cast<size_t>(slot / (top_k + 1));
-  fp8_gemv::stage_activations<1>(x + token * x_stride, x_stride, gate.k, sx);
+  fp8_gemv::stage_activations<1>(x + token * x_stride, x_stride, k, sx);
   __syncthreads();
 
   const int warp = threadIdx.x / 32;
@@ -677,31 +682,24 @@ __global__ void moe_slot_gate_up_swiglu_kernel(
   const int row = n0 + warp;
   if (row >= gate.n) return;
   // gate and up share one geometry (the layer checks the triple).
-  const int scale_cols = (gate.k + (1 << gate.cs) - 1) >> gate.cs;
+  const int scale_cols = (k + (1 << gate.cs) - 1) >> gate.cs;
   const size_t scale_row = static_cast<size_t>(row >> gate.rs) * scale_cols;
   float g_acc[1], u_acc[1];
   if constexpr (kPair) {
     // Both rows' batches in flight together, bitwise the two row_dots.
-    fp8_gemv::row_dots_pair<1, kB>(gate.payload + static_cast<size_t>(row) * gate.k,
+    fp8_gemv::row_dots_pair<1, kB>(gate.payload + static_cast<size_t>(row) * k,
                                    gate.scales + scale_row,
-                                   up.payload + static_cast<size_t>(row) * up.k,
-                                   up.scales + scale_row, sx, gate.k, lane, g_acc, u_acc,
+                                   up.payload + static_cast<size_t>(row) * k,
+                                   up.scales + scale_row, sx, k, lane, g_acc, u_acc,
                                    gate.cs);
   } else {
-    fp8_gemv::row_dots<1, kB>(gate.payload + static_cast<size_t>(row) * gate.k,
-                              gate.scales + scale_row, sx, gate.k, lane, g_acc, gate.cs);
-    fp8_gemv::row_dots<1, kB>(up.payload + static_cast<size_t>(row) * up.k,
-                              up.scales + scale_row, sx, up.k, lane, u_acc, up.cs);
+    fp8_gemv::row_dots<1, kB>(gate.payload + static_cast<size_t>(row) * k,
+                              gate.scales + scale_row, sx, k, lane, g_acc, gate.cs);
+    fp8_gemv::row_dots<1, kB>(up.payload + static_cast<size_t>(row) * k,
+                              up.scales + scale_row, sx, k, lane, u_acc, up.cs);
   }
   if (lane != 0) return;
-  // moe_swiglu_clamp_kernel, op for op, on the bf16-rounded dots.
-  float g = bf16_bits_to_float(float_to_bf16_bits(g_acc[0]));
-  float u = bf16_bits_to_float(float_to_bf16_bits(u_acc[0]));
-  if (g > limit) g = limit;  // gate: NO lower clamp (reference asymmetry)
-  u = fminf(fmaxf(u, -limit), limit);
-  const uint16_t t = float_to_bf16_bits(g * sigmoidf_acc(g));  // rounding 1
-  act[static_cast<size_t>(slot) * act_stride + row] =
-      float_to_bf16_bits(bf16_bits_to_float(t) * u);  // rounding 2
+  act[static_cast<size_t>(slot) * act_stride + row] = slot_swiglu(g_acc[0], u_acc[0], limit);
 }
 
 // The ordered decode accumulation — moe_accum_kernel's chain, op for op:
@@ -908,19 +906,8 @@ __global__ __launch_bounds__(kRouterTileThreads) void moe_router_dots_tiled_kern
 #pragma unroll
       for (int off = 16; off > 0; off >>= 1) d += __shfl_xor_sync(0xFFFFFFFFu, d, off);
       const int e = e0 + j;
-      if (lane == 0 && t < tokens && e < n_experts) {
-        const size_t at = static_cast<size_t>(t) * n_experts + e;
-        if constexpr (kMode == kRouterSoftmax) {
-          const float l = bf16_bits_to_float(float_to_bf16_bits(d));
-          scores[at] = l;
-          biased[at] = l;
-        } else {
-          const float sc = kMode == kRouterSqrtSoftplus ? sqrt_softplus_acc(d)
-                                                        : 1.0f / (1.0f + expf(-d));
-          scores[at] = sc;
-          biased[at] = sc + bias[e];
-        }
-      }
+      if (lane == 0 && t < tokens && e < n_experts)
+        store_router_score<kMode>(d, t, e, n_experts, bias, scores, biased);
     }
   }
 }
@@ -946,6 +933,127 @@ void launch_router_dots_tiled(const uint16_t* hidden, const uint16_t* gate, cons
 
 namespace {
 
+// Flash's native prefill, 16 input rows by 32 experts. A warp handles
+// every sixteenth 32-column slice. Each instruction forms a fresh partial
+// dot. Accumulating the pairs with round-to-nearest FP32 adds avoids a
+// long chain of tensor-core accumulator roundings. The last 16 terms
+// meet once in FP64. Every batch width uses the same reduction tree.
+__global__ void flash_prefill_router_dots_kernel(const uint16_t* __restrict__ hidden,
+                                                  const uint16_t* __restrict__ gate,
+                                                  const float* __restrict__ bias,
+                                                  float* __restrict__ scores,
+                                                  float* __restrict__ biased, int tokens) {
+  dgpp_pdl_wait();
+  constexpr int H = 5120, E = 384, kWarps = 16;
+  const int row0 = blockIdx.y * 16, expert0 = blockIdx.x * 32;
+  const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+  const int q = lane / 4, t = lane % 4;
+  const auto* x = reinterpret_cast<const uint4*>(hidden);
+  const auto* w = reinterpret_cast<const uint4*>(gate);
+  float sum[4][4]{};
+#pragma unroll 2
+  for (int k = warp; k < H / 32; k += kWarps) {
+    const int col = k * 4 + t;
+    // Pad a short last tile by reusing its last row. Only live rows store.
+    const uint4 a = x[min(tokens - 1, row0 + q) * (H / 8) + col];
+    const uint4 b = x[min(tokens - 1, row0 + q + 8) * (H / 8) + col];
+    uint4 weights[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) weights[j] = w[(expert0 + j * 8 + q) * (H / 8) + col];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const uint4 g = weights[j];
+      float dot[2][4];
+#pragma unroll
+      for (int half = 0; half < 2; ++half) {
+        asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};"
+            : "=f"(dot[half][0]), "=f"(dot[half][1]), "=f"(dot[half][2]), "=f"(dot[half][3])
+            : "r"(half ? a.z : a.x), "r"(half ? b.z : b.x), "r"(half ? a.w : a.y), "r"(half ? b.w : b.y),
+              "r"(half ? g.z : g.x), "r"(half ? g.w : g.y), "f"(0.f));
+      }
+#pragma unroll
+      for (int i = 0; i < 4; ++i) sum[j][i] += dot[0][i] + dot[1][i];
+    }
+  }
+  __shared__ float4 partial[kWarps][4 * 32];
+#pragma unroll
+  for (int j = 0; j < 4; ++j)
+    partial[warp][j * 32 + lane] = make_float4(sum[j][0], sum[j][1], sum[j][2], sum[j][3]);
+  __syncthreads();
+  if (warp >= 4) return;
+  double total[4]{};
+#pragma unroll
+  for (int j = 0; j < kWarps; ++j) {
+    const float4 v = partial[j][warp * 32 + lane];
+    total[0] += v.x;
+    total[1] += v.y;
+    total[2] += v.z;
+    total[3] += v.w;
+  }
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const int row = row0 + q + 8 * (i / 2), e = expert0 + warp * 8 + 2 * t + i % 2;
+    if (row < tokens) {
+      const float score = sqrt_softplus_acc(static_cast<float>(total[i]));
+      scores[row * E + e] = score;
+      biased[row * E + e] = score + bias[e];
+    }
+  }
+}
+
+// Adjacent warps apply the same gate rows to different token groups
+// while the weights are hot. Each lane still visits eight consecutive
+// BF16 values in order and uses the scalar router's shuffle tree.
+template <int kMode, int Rows, int Experts, int Warps>
+__global__ __launch_bounds__(32 * Warps) void grouped_router_dots_kernel(
+    const uint16_t* __restrict__ hidden, const uint16_t* __restrict__ gate, const float* __restrict__ bias,
+    float* __restrict__ scores, float* __restrict__ biased, int tokens, int hidden_dim, int n_experts) {
+  dgpp_pdl_wait();
+  const int H = kMode == kRouterSqrtSoftplus ? 5120 : hidden_dim;
+  const int E = kMode == kRouterSqrtSoftplus ? 384 : n_experts;
+  const int lane = threadIdx.x % 32;
+  const int warp = blockIdx.x * Warps + threadIdx.x / 32;
+  const int groups = (tokens + Rows - 1) / Rows;
+  const int e0 = warp / groups * Experts, r0 = (warp % groups) * Rows;
+  if (e0 >= E) return;
+  float dot[Rows][Experts]{};
+#pragma unroll (Experts == 2 ? 2 : 1)
+  for (int col = lane; col < H / 8; col += 32) {
+    uint4 a[Rows], b[Experts];
+#pragma unroll
+    for (int r = 0; r < Rows; ++r)
+      a[r] = reinterpret_cast<const uint4*>(hidden)[min(r0 + r, tokens - 1) * (H / 8) + col];
+#pragma unroll
+    for (int e = 0; e < Experts; ++e)
+      b[e] = reinterpret_cast<const uint4*>(gate)[(e0 + e) * (H / 8) + col];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      float w[Experts];
+#pragma unroll
+      for (int e = 0; e < Experts; ++e)
+        w[e] = bf16_bits_to_float(reinterpret_cast<const uint16_t*>(&b[e])[j]);
+#pragma unroll
+      for (int r = 0; r < Rows; ++r) {
+        const float x = bf16_bits_to_float(reinterpret_cast<const uint16_t*>(&a[r])[j]);
+#pragma unroll
+        for (int e = 0; e < Experts; ++e) dot[r][e] = __fmaf_rn(x, w[e], dot[r][e]);
+      }
+    }
+  }
+#pragma unroll
+  for (int r = 0; r < Rows; ++r) {
+#pragma unroll
+    for (int e = 0; e < Experts; ++e) {
+      float d = dot[r][e];
+#pragma unroll
+      for (int off = 16; off > 0; off >>= 1) d += __shfl_xor_sync(0xffffffffu, d, off);
+      if (lane == 0 && r0 + r < tokens)
+        store_router_score<kMode>(d, r0 + r, e0 + e, E, bias, scores, biased);
+    }
+  }
+}
+
 template <int kMode>
 void launch_router_mode(const uint16_t* hidden, const uint16_t* gate,
                         const float* bias, int32_t* ids, float* weights,
@@ -954,14 +1062,40 @@ void launch_router_mode(const uint16_t* hidden, const uint16_t* gate,
                         bool allow_tiled) {
   const int vector_loads =
       (cfg.hidden % 8 == 0 && aligned16(hidden) && aligned16(gate)) ? 1 : 0;
-  // The tiled dots from kRouterTileTokens rows whatever the caller's
-  // fusion (bitwise the warp form: moe_router_tiled_dots_are_bitwise_the_
-  // warp_form): decode batches of sixteen rows and more re-read the gate
-  // per (token, expert) warp otherwise — 76 us a layer at forty rows
-  // against the tile's ~15 (2026-10-23). The fused select's counters stay
-  // at rest when this branch runs.
-  if (allow_tiled && vector_loads && tokens >= kRouterTileTokens) {
-    if (tokens <= kRouterTileNarrowTokens)
+  // On short verification batches the grouped grid shares gate rows
+  // without the staging cost of the prefill tile. The scalar fused
+  // selector still wins for very few tokens. Both multi-row grids
+  // leave the fused selector's counters at rest.
+  const int h = cfg.hidden, e = cfg.n_experts;
+  bool grouped = false;
+  if constexpr (kMode == kRouterSqrtSoftplus)
+    grouped = h == 5120 && e == 384 && tokens > 16;
+  else if constexpr (kMode == kRouterSigmoid)
+    grouped = tokens >= 4 && ((h == 4096 && e == 288) || ((h == 6144 || h == 8192) && e == 256));
+  else
+    grouped = (h == 2560 && e == 512 && tokens >= 3) || (h == 2048 && e == 256 && tokens >= 8);
+  grouped = grouped && tokens <= kRouterTileNarrowTokens;
+  if (allow_tiled && vector_loads && (grouped || tokens >= kRouterTileTokens)) {
+    if (grouped) {
+      const auto launch = [&]<int Rows, int Experts>() {
+        constexpr int warps = 4;
+        const int count = ((tokens + Rows - 1) / Rows) * (e / Experts);
+        grouped_router_dots_kernel<kMode, Rows, Experts, warps>
+            <<<(count + warps - 1) / warps, 32 * warps, 0, stream>>>(
+                hidden, gate, bias, scores, biased, tokens, h, e);
+        DGPP_CUDA_OK(cudaGetLastError());
+      };
+      if constexpr (kMode == kRouterSqrtSoftplus) {
+        if (tokens <= 32) launch.template operator()<4, 2>();
+        else if (tokens <= 48) launch.template operator()<4, 4>();
+        else launch.template operator()<8, 4>();
+      } else {
+        if (tokens <= 8 && kMode == kRouterSigmoid) launch.template operator()<2, 1>();
+        else if (tokens <= 16) launch.template operator()<2, 2>();
+        else if (tokens <= 24 && e < 512) launch.template operator()<4, 2>();
+        else launch.template operator()<4, 4>();
+      }
+    } else if (tokens <= kRouterTileNarrowTokens)
       launch_router_dots_tiled<kMode, kRouterTileExpertsNarrow>(hidden, gate, bias, scores, biased, tokens, cfg.hidden,
                                                                 cfg.n_experts, stream);
     else
@@ -1004,7 +1138,7 @@ void launch_moe_router(const uint16_t* hidden, const uint16_t* gate,
                        const float* bias, int32_t* ids, float* weights,
                        float* scores, float* biased, const MoeConfig& cfg,
                        int tokens, cudaStream_t stream, int* counters,
-                       bool allow_tiled) {
+                       bool allow_tiled, bool native_prefill) {
   MoeConfig::validate_config(cfg);
   if (tokens <= 0) return;
   const bool softmax = cfg.router_mode == MoeRouterMode::SoftmaxTopk;
@@ -1012,6 +1146,18 @@ void launch_moe_router(const uint16_t* hidden, const uint16_t* gate,
                     /*bias_required=*/!softmax);
   if (cfg.n_experts > 65535 || tokens > 65535)
     throw std::invalid_argument("moe_router: grid dimension overflow");
+  if (native_prefill && allow_tiled && !counters && cfg.router_mode == MoeRouterMode::SqrtSoftplusBias &&
+      cfg.hidden == 5120 && cfg.n_experts == 384 && cfg.top_k == 6 && aligned16(hidden) && aligned16(gate)) {
+    flash_prefill_router_dots_kernel<<<dim3(12, (tokens + 15) / 16), 512, 0, stream>>>(
+        hidden, gate, bias, scores, biased, tokens);
+    DGPP_CUDA_OK(cudaGetLastError());
+    const size_t sel_smem = 2 * static_cast<size_t>(cfg.n_experts) * sizeof(float);
+    moe_router_select_kernel<kRouterSqrtSoftplus><<<tokens, kRouterSelectThreads, sel_smem, stream>>>(
+        scores, biased, ids, weights, tokens, cfg.n_experts, cfg.top_k,
+        cfg.routed_scaling_factor, cfg.norm_topk_prob ? 1 : 0);
+    DGPP_CUDA_OK(cudaGetLastError());
+    return;
+  }
   if (softmax)
     launch_router_mode<kRouterSoftmax>(hidden, gate, bias, ids, weights, scores, biased,
                                        cfg, tokens, stream, counters, allow_tiled);
@@ -1021,6 +1167,33 @@ void launch_moe_router(const uint16_t* hidden, const uint16_t* gate,
   else
     launch_router_mode<kRouterSigmoid>(hidden, gate, bias, ids, weights, scores, biased,
                                        cfg, tokens, stream, counters, allow_tiled);
+}
+
+namespace {
+__global__ void image_routes(const uint8_t* mask, const float* bias, const float* scores, float* biased,
+                             int32_t* ids, float* weights, int experts, int top_k, float scale, int norm) {
+  dgpp_pdl_wait();
+  const int t = blockIdx.x;
+  if (!mask[t]) return;
+  extern __shared__ float data[];
+  for (int e = threadIdx.x; e < experts; e += 32) {
+    const int i = t * experts + e;
+    data[e] = scores[i];
+    data[experts + e] = biased[i] = scores[i] + bias[e];
+  }
+  router_select_warp<kRouterSqrtSoftplus>(scores, biased, ids, weights, t, experts, top_k, scale, norm,
+                                          data, data + experts, threadIdx.x, true);
+}
+}  // namespace
+
+void launch_moe_image_routes(const uint8_t* mask, const float* bias, const float* scores, float* biased,
+                             int32_t* ids, float* weights, const MoeConfig& cfg, int rows, cudaStream_t stream) {
+  if (rows <= 0) return;
+  if (!mask || !bias || !scores || !biased || !ids || !weights || cfg.router_mode == MoeRouterMode::SoftmaxTopk)
+    throw std::invalid_argument("invalid image router inputs");
+  image_routes<<<rows, 32, 2 * cfg.n_experts * sizeof(float), stream>>>(
+      mask, bias, scores, biased, ids, weights, cfg.n_experts, cfg.top_k, cfg.routed_scaling_factor, cfg.norm_topk_prob);
+  DGPP_CUDA_OK(cudaGetLastError());
 }
 
 namespace {
@@ -1720,9 +1893,10 @@ __global__ void compact_segments_kernel(const MoeSegment* input, MoeSegment* out
 
 // The compact tile list (moe_launch.hpp): one block scans the
 // segments' tile counts and writes every segment's tiles at its offset.
+template <class Tile>
 __global__ void moe_tile_list_kernel(const MoeSegment* __restrict__ segs, int n_segs,
-                                     int tile_rows, MoeTile* __restrict__ tiles,
-                                     int32_t* __restrict__ count) {
+                                     int tile_rows, Tile* __restrict__ tiles,
+                                     int32_t* __restrict__ count, int capacity) {
   dgpp_pdl_wait();
   __shared__ int s_warp[kSegmentThreads / 32];
   int running = 0;
@@ -1732,10 +1906,21 @@ __global__ void moe_tile_list_kernel(const MoeSegment* __restrict__ segs, int n_
     const int mine = (rows + tile_rows - 1) / tile_rows;
     int total = 0;
     const int excl = block_exclusive_scan_int(mine, s_warp, &total);
-    for (int j = 0; j < mine; ++j) tiles[running + excl + j] = MoeTile{e, j * tile_rows};
+    for (int j = 0; j < mine; ++j) {
+      const int offset = j * tile_rows;
+      if constexpr (std::is_same_v<Tile, MoeSegment>) {
+        tiles[running + excl + j] = {segs[e].row0 + offset, min(rows - offset, tile_rows), segs[e].expert};
+      } else {
+        tiles[running + excl + j] = {e, offset};
+      }
+    }
     running += total;
   }
-  if (threadIdx.x == 0) *count = running;
+  if constexpr (std::is_same_v<Tile, MoeSegment>) {
+    for (int i = running + threadIdx.x; i < capacity; i += kSegmentThreads) tiles[i] = {};
+  } else if (threadIdx.x == 0) {
+    *count = running;
+  }
 }
 }  // namespace
 
@@ -1744,7 +1929,15 @@ void launch_moe_tile_list(const MoeSegment* segs, int n_segs, int tile_rows,
   if (!segs || !tiles || !count) throw std::invalid_argument("moe tile list: null pointer");
   if (n_segs < 1 || n_segs > 65535 || tile_rows < 1)
     throw std::invalid_argument("moe tile list: n_segs or tile_rows out of range");
-  moe_tile_list_kernel<<<1, kSegmentThreads, 0, stream>>>(segs, n_segs, tile_rows, tiles, count);
+  moe_tile_list_kernel<<<1, kSegmentThreads, 0, stream>>>(segs, n_segs, tile_rows, tiles, count, 0);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+
+void tile_moe_segments(const MoeSegment* input, int n_segs, int tile_rows, MoeSegment* output,
+                       int capacity, cudaStream_t stream) {
+  if (!input || !output || n_segs < 1 || n_segs > 65535 || tile_rows < 1 || capacity < 1)
+    throw std::invalid_argument("moe tiled segments: invalid table or dimensions");
+  moe_tile_list_kernel<<<1, kSegmentThreads, 0, stream>>>(input, n_segs, tile_rows, output, nullptr, capacity);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
@@ -1779,6 +1972,61 @@ void launch_moe_segment(const int32_t* ids, int tokens, int top_k,
 
 namespace {
 
+// Rank the slots once per tile and share their addresses and weights
+// across the columns. Equal expert IDs retain their input order. A
+// separate shared branch (Qwen) is added later by the caller.
+template <int K, class OutT, class DownT>
+__global__ void accum_ordered_vec_kernel(OutT* __restrict__ out, const DownT* __restrict__ down,
+                                          size_t stride, const int32_t* __restrict__ slot_row,
+                                          const int32_t* __restrict__ ids, const float* __restrict__ weights,
+                                          int shared_row0, int hidden, const int64_t* __restrict__ positions) {
+  dgpp_pdl_wait();
+  constexpr int width = 16 / sizeof(DownT);
+  struct alignas(16) Input { DownT value[width]; };
+  struct alignas(sizeof(OutT) * width < 16 ? 8 : 16) Output { OutT value[width]; };
+  const int token = blockIdx.y;
+  const int h = (blockIdx.x * blockDim.x + threadIdx.x) * width;
+  auto* dst = reinterpret_cast<Output*>(out + static_cast<size_t>(token) * hidden);
+  if (positions && positions[token] < 0) {
+    if (h < hidden) dst[h / width] = Output{};
+    return;
+  }
+  __shared__ int row[K];
+  __shared__ float w[K];
+  if (threadIdx.x < K) {
+    const int j = threadIdx.x, slot = token * K + j, key = ids[slot];
+    int rank = 0;
+#pragma unroll
+    for (int b = 0; b < K; ++b) {
+      const int other = ids[token * K + b];
+      rank += other < key || (other == key && b < j);
+    }
+    row[rank] = slot_row[slot];
+    w[rank] = weights[slot];
+  }
+  __syncthreads();
+  if (h >= hidden) return;
+  Input values[K + 1];
+#pragma unroll
+  for (int j = 0; j < K; ++j)
+    values[j] = *reinterpret_cast<const Input*>(down + static_cast<size_t>(row[j]) * stride + h);
+  if (shared_row0 >= 0)
+    values[K] = *reinterpret_cast<const Input*>(down + static_cast<size_t>(shared_row0 + token) * stride + h);
+  Output result;
+#pragma unroll
+  for (int i = 0; i < width; ++i) {
+    float acc = 0.f;
+#pragma unroll
+    for (int j = 0; j < K; ++j) acc = __fmaf_rn(w[j], down_value(values[j].value[i]), acc);
+    if (shared_row0 >= 0) acc = __fmaf_rn(1.f, down_value(values[K].value[i]), acc);
+    if constexpr (std::is_same_v<OutT, float>)
+      result.value[i] = acc;
+    else
+      result.value[i] = float_to_bf16_bits(acc);
+  }
+  dst[h / width] = result;
+}
+
 template <class OutT, class DownT = float>
 void launch_accum_ordered_t(OutT* out, const DownT* down, size_t down_stride,
                             const int32_t* slot_row, const int32_t* slot_ids,
@@ -1789,6 +2037,20 @@ void launch_accum_ordered_t(OutT* out, const DownT* down, size_t down_stride,
     throw std::invalid_argument("moe accum ordered: null pointer");
   if (top_k < 1 || top_k > kAccumMaxTopK)
     throw std::invalid_argument("moe accum ordered: top_k outside [1, 16]");
+  constexpr int width = 16 / sizeof(DownT);
+  if (tokens <= 65535 && down_stride % width == 0 && aligned16(out) && aligned16(down)) {
+    const auto launch = [&]<int K>() {
+      constexpr int threads = 128, tile = threads * width;
+      accum_ordered_vec_kernel<K><<<dim3((hidden + tile - 1) / tile, tokens), threads, 0, stream>>>(
+          out, down, down_stride, slot_row, slot_ids, slot_w, shared_row0, hidden, positions);
+      DGPP_CUDA_OK(cudaGetLastError());
+    };
+    if constexpr (std::is_same_v<OutT, uint16_t> && std::is_same_v<DownT, uint16_t>)
+      if (top_k == 6 && shared_row0 >= 0 && hidden == 5120) return launch.template operator()<6>();
+    if (top_k == 8 && (hidden == 2048 || hidden == 4096 || hidden == 6144))
+      return launch.template operator()<8>();
+    if (top_k == 10 && hidden == 2560) return launch.template operator()<10>();
+  }
   const int64_t n = static_cast<int64_t>(tokens) * hidden;
   const int64_t blocks = (n + kElemThreads - 1) / kElemThreads;
   moe_accum_ordered_kernel<OutT, DownT><<<static_cast<int>(blocks), kElemThreads, 0, stream>>>(
@@ -1884,13 +2146,15 @@ void check_slot_args(const void* x, const int32_t* ids,
 
 }  // namespace
 
-void launch_mxfp4_pair_order(const int32_t* ids, int32_t* order, int32_t* pairs, int tokens,
-                              int experts, const int64_t* positions, cudaStream_t stream) {
-  if (tokens <= 0 || tokens > 1024 / 7 || !ids || !order || !pairs)
-    throw std::invalid_argument("mxfp4_pair_order: invalid shape or missing buffer");
-  const int slots = tokens * 7;
+void launch_moe_pair_order(const int32_t* ids, int32_t* order, int32_t* pairs, int tokens,
+                           int routed, int experts, const int64_t* positions, cudaStream_t stream,
+                           bool shared_first) {
+  if ((routed != 3 && routed != 6 && routed != 8 && routed != 10) || tokens <= 0 || tokens > 1024 / (routed + 1) ||
+      !ids || !order || !pairs)
+    throw std::invalid_argument("moe_pair_order: invalid shape or missing buffer");
+  const int slots = tokens * (routed + 1);
   moe_slot_order_kernel<true><<<1, slots, 3 * slots * sizeof(int32_t), stream>>>(
-      ids, order, pairs, slots, 6, experts, 0, positions, 0, experts, 0);
+      ids, order, pairs, slots, routed, experts, shared_first, positions, 0, experts, shared_first);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
@@ -1933,20 +2197,27 @@ void launch_moe_slot_down(const uint16_t* act, size_t act_stride,
     const int rows_per_block = fp8_gemv::kWarps * kDownNarrowGroups * (32 / c);
     const dim3 grid((n_routed + rows_per_block - 1) / rows_per_block,
                     static_cast<unsigned>(slots));
-    moe_slot_down_narrow_kernel<<<grid, fp8_gemv::kThreads,
-                                  fp8_gemv::smem_bytes(1, k_routed), stream>>>(
-        act, act_stride, ids, order, views, n_routed, k_routed, out, out_stride, slots,
-        top_k);
+    const auto launch = [&]<int Width>() {
+      moe_slot_down_narrow_kernel<Width><<<grid, fp8_gemv::kThreads, fp8_gemv::smem_bytes(1, k_routed), stream>>>(
+          act, act_stride, ids, order, views, n_routed, k_routed, out, out_stride, slots, top_k);
+    };
+    if (k_routed == 160) launch.template operator()<160>();
+    else if (k_routed == 256) launch.template operator()<256>();
+    else launch.template operator()<0>();
     DGPP_CUDA_OK(cudaGetLastError());
     return;
   }
   const int rows_per_block = fp8_gemv::kWarps * kDownRowsPerWarp;
   const dim3 grid((max_n + rows_per_block - 1) / rows_per_block,
                   static_cast<unsigned>(slots));
-  moe_slot_down_kernel<<<grid, fp8_gemv::kThreads,
-                         fp8_gemv::smem_bytes(1, max_k), stream>>>(
-      act, act_stride, ids, order, views, n_routed, k_routed, n_shared,
-      k_shared, sh_payload, sh_scales, out, out_stride, slots, top_k, sh_rs, sh_cs);
+  const auto launch = [&]<int Width>() {
+    moe_slot_down_kernel<Width><<<grid, fp8_gemv::kThreads, fp8_gemv::smem_bytes(1, max_k), stream>>>(
+        act, act_stride, ids, order, views, n_routed, k_routed, n_shared, k_shared, sh_payload, sh_scales,
+        out, out_stride, slots, top_k, sh_rs, sh_cs);
+  };
+  if (!n_shared && k_routed == 320) launch.template operator()<320>();
+  else if (!n_shared && k_routed == 512) launch.template operator()<512>();
+  else launch.template operator()<0>();
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
@@ -1979,13 +2250,9 @@ void launch_moe_slot_gate_up_swiglu(
   // in the same round, without the registers of the slots only a longer row
   // fills. Bitwise the full batch.
   const bool short_rows = max_k <= fp8_gemv::kShortBatch * fp8_gemv::kWarpSpan;
-  // The paired form on routed-only tables of longer rows with more than one
-  // row of slots (the fabric A/B of 2026-09-09 on Qwen3.8-Flash-Next's
-  // 2,560-byte rows: at 96 registers it halves the slot kernel's occupancy —
-  // a 0.15–0.2 ms loss at one row, ~0.5 ms per token gained at two). Short
-  // rows stay unpaired: a row's whole batch is already in flight, and on
-  // Qwen4-35B-A3B's 2,048-byte rows the paired form ran 2 % slower at one
-  // request, 3 % at four and 5 % at eight (2026-12-10, one Spark).
+  // For Qwen's fixed widths a single four- or five-chunk round covers
+  // each projection. Separate rounds keep register pressure down. With
+  // dynamic widths keep the paired loads on longer, multi-token rows.
   // DGPP_MOE_PAIR=0|1 forces either form.
   static const int pair_knob = [] {
     const char* v = std::getenv("DGPP_MOE_PAIR");
@@ -1993,15 +2260,17 @@ void launch_moe_slot_gate_up_swiglu(
   }();
   const bool pair = n_shared == 0 && (pair_knob == 1 || (pair_knob < 0 && !short_rows && slots > top_k + 1));
   const size_t smem = fp8_gemv::smem_bytes(1, max_k);
-#define DGPP_SLOT_GATE_UP(PAIR, BATCH)                                                              \
-  moe_slot_gate_up_swiglu_kernel<PAIR, BATCH><<<grid, fp8_gemv::kThreads, smem, stream>>>(          \
-      x, x_stride, ids, order, views, n_routed, k_routed, n_shared, k_shared, sh_gate_payload,      \
-      sh_gate_scales, sh_up_payload, sh_up_scales, act, act_stride, slots, top_k, limit, sh_rs, sh_cs)
-  if (pair && short_rows) DGPP_SLOT_GATE_UP(true, fp8_gemv::kShortBatch);
-  else if (pair) DGPP_SLOT_GATE_UP(true, fp8_gemv::kBatch);
-  else if (short_rows) DGPP_SLOT_GATE_UP(false, fp8_gemv::kShortBatch);
-  else DGPP_SLOT_GATE_UP(false, fp8_gemv::kBatch);
-#undef DGPP_SLOT_GATE_UP
+  const auto launch = [&]<bool Pair, int Batch, int Width = 0>() {
+    moe_slot_gate_up_swiglu_kernel<Pair, Batch, Width><<<grid, fp8_gemv::kThreads, smem, stream>>>(
+        x, x_stride, ids, order, views, n_routed, k_routed, n_shared, k_shared, sh_gate_payload,
+        sh_gate_scales, sh_up_payload, sh_up_scales, act, act_stride, slots, top_k, limit, sh_rs, sh_cs);
+  };
+  if (!n_shared && pair_knob != 1 && k_routed == 2048) launch.template operator()<false, 4, 2048>();
+  else if (!n_shared && pair_knob != 1 && k_routed == 2560) launch.template operator()<false, 5, 2560>();
+  else if (pair && short_rows) launch.template operator()<true, fp8_gemv::kShortBatch>();
+  else if (pair) launch.template operator()<true, fp8_gemv::kBatch>();
+  else if (short_rows) launch.template operator()<false, fp8_gemv::kShortBatch>();
+  else launch.template operator()<false, fp8_gemv::kBatch>();
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
@@ -2091,13 +2360,7 @@ __global__ __launch_bounds__(shared_run::kThreads) void moe_shared_run_gate_up_s
 #pragma unroll
       for (int r = 0; r < R; ++r) {
         if (r >= cnt) break;
-        // moe_slot_gate_up_swiglu_kernel's epilogue, op for op.
-        float g = bf16_bits_to_float(float_to_bf16_bits(g_acc[r]));
-        float uu = bf16_bits_to_float(float_to_bf16_bits(u_acc[r]));
-        if (g > limit) g = limit;
-        uu = fminf(fmaxf(uu, -limit), limit);
-        const uint16_t tt = float_to_bf16_bits(g * sigmoidf_acc(g));
-        act[static_cast<size_t>(t0 + r) * act_step + row] = float_to_bf16_bits(bf16_bits_to_float(tt) * uu);
+        act[static_cast<size_t>(t0 + r) * act_step + row] = slot_swiglu(g_acc[r], u_acc[r], limit);
       }
     }
   }
@@ -2302,12 +2565,7 @@ __global__ void moe_slot_gate_up_swiglu_fp4_kernel(
       fp8_gemv::row_dots<1>(sh_up_payload + static_cast<size_t>(row) * k,
                             sh_up_scales + scale_row, sx, k, lane, u_acc, sh_cs);
       if (lane != 0) continue;
-      float g = bf16_bits_to_float(float_to_bf16_bits(g_acc[0]));
-      float u = bf16_bits_to_float(float_to_bf16_bits(u_acc[0]));
-      if (g > limit) g = limit;
-      u = fminf(fmaxf(u, -limit), limit);
-      const uint16_t tt = float_to_bf16_bits(g * sigmoidf_acc(g));
-      act_row[row] = float_to_bf16_bits(bf16_bits_to_float(tt) * u);
+      act_row[row] = slot_swiglu(g_acc[0], u_acc[0], limit);
     }
     return;
   }
@@ -2333,20 +2591,12 @@ __global__ void moe_slot_gate_up_swiglu_fp4_kernel(
     bool mine = false;
     const int row = fp4_gemv::owned_row<K>(n0, st, mine);
     if (!mine || row >= n) continue;
-    // The dots divided by their globals, rounded to bf16 where the fp8
-    // chain rounds its gate/up outputs, then the swiglu, op for op.
-    float g, u;
+    float g = acc_g[st][0], u = acc_u[st][0];
     if constexpr (kGroup == fp4_gemv::kGroup) {
-      g = bf16_bits_to_float(float_to_bf16_bits(__fdiv_rn(acc_g[st][0], gg)));
-      u = bf16_bits_to_float(float_to_bf16_bits(__fdiv_rn(acc_u[st][0], gu)));
-    } else {
-      g = bf16_bits_to_float(float_to_bf16_bits(acc_g[st][0]));
-      u = bf16_bits_to_float(float_to_bf16_bits(acc_u[st][0]));
+      g = __fdiv_rn(g, gg);
+      u = __fdiv_rn(u, gu);
     }
-    if (g > limit) g = limit;
-    u = fminf(fmaxf(u, -limit), limit);
-    const uint16_t tt = float_to_bf16_bits(g * sigmoidf_acc(g));
-    act_row[row] = float_to_bf16_bits(bf16_bits_to_float(tt) * u);
+    act_row[row] = slot_swiglu(g, u, limit);
   }
 }
 
@@ -2405,12 +2655,7 @@ __global__ void moe_slot_gate_up_swiglu_mixed_kernel(
       fp8_gemv::row_dots<1>(sh_up_payload + static_cast<size_t>(row) * k, sh_up_scales + scale_row, sx, k, lane,
                             u_acc, sh_cs);
       if (lane != 0) continue;
-      float g = bf16_bits_to_float(float_to_bf16_bits(g_acc[0]));
-      float u = bf16_bits_to_float(float_to_bf16_bits(u_acc[0]));
-      if (g > limit) g = limit;
-      u = fminf(fmaxf(u, -limit), limit);
-      const uint16_t tt = float_to_bf16_bits(g * sigmoidf_acc(g));
-      act_row[row] = float_to_bf16_bits(bf16_bits_to_float(tt) * u);
+      act_row[row] = slot_swiglu(g_acc[0], u_acc[0], limit);
     }
     return;
   }
@@ -2444,16 +2689,9 @@ __global__ void moe_slot_gate_up_swiglu_mixed_kernel(
     bool mine = false;
     const int row = fp4_gemv::owned_row<K>(n0, st, mine);
     if (!mine || row >= n) continue;
-    // Each dot rounded to bf16 where its uniform kernel rounds it (the fp4
-    // one divided by its global first), then the swiglu, op for op.
-    const float d4 = bf16_bits_to_float(float_to_bf16_bits(__fdiv_rn(acc[st][0], g4)));
-    const float d8 = bf16_bits_to_float(float_to_bf16_bits(s_dot8[row - n0]));
-    float g = kGateFp4 ? d4 : d8;
-    float u = kGateFp4 ? d8 : d4;
-    if (g > limit) g = limit;
-    u = fminf(fmaxf(u, -limit), limit);
-    const uint16_t tt = float_to_bf16_bits(g * sigmoidf_acc(g));
-    act_row[row] = float_to_bf16_bits(bf16_bits_to_float(tt) * u);
+    const float d4 = __fdiv_rn(acc[st][0], g4);
+    const float d8 = s_dot8[row - n0];
+    act_row[row] = slot_swiglu(kGateFp4 ? d4 : d8, kGateFp4 ? d8 : d4, limit);
   }
 }
 
@@ -2783,29 +3021,89 @@ namespace {
 
 constexpr int kPackqSharedBits = 8;
 
+// The int4 G128 projections reuse each weight chunk across the two
+// rows. Issue gate and up separately to limit the number of live
+// chunks. Their dot order is the single-slot core's in both cases.
+template <bool Gate, int Slots, int K, int N>
+__global__ void int4_pairs_kernel(const uint16_t* __restrict__ input, const int32_t* __restrict__ ids,
+                                  const int32_t* __restrict__ pairs, const MoeExpertView* __restrict__ views,
+                                  std::conditional_t<Gate, uint16_t, float>* __restrict__ output, float limit) {
+  dgpp_pdl_wait();
+  constexpr int fmt = packq_gemv::kScaleF16G128;
+  constexpr int steps = packq_gemv::kSteps;
+  const int p = blockIdx.y;
+  if (p >= pairs[0]) return;
+  const auto tile = moe_pair::tile_at<Slots>(pairs[p + 1], ids, views);
+  const int n0 = blockIdx.x * packq_gemv::Geom<4, K, fmt>::rows_per_block;
+  extern __shared__ __align__(16) uint16_t sx[];
+  auto run = [&]<int Rows>() {
+#pragma unroll
+    for (int r = 0; r < Rows; ++r) {
+      const int i = Gate ? tile.slots[r] / Slots : tile.slots[r];
+      gemv::stage_swizzled<K>(input + i * K, sx + r * K);
+    }
+    __syncthreads();
+    float acc[steps][Rows];
+    [[maybe_unused]] float up[steps][Rows];
+    auto dot = [&](const MoeExpertView& v, float (&a)[steps][Rows]) {
+      packq_gemv::warp_row_dots<4, K, Rows, fmt, true>(v.payload, v.packed_scales, sx, n0, N, a);
+    };
+    dot(tile.expert[Gate ? 0 : 2], acc);
+    if constexpr (Gate) dot(tile.expert[1], up);
+#pragma unroll
+    for (int st = 0; st < steps; ++st) {
+      bool mine = false;
+      const int row = packq_gemv::owned_row<4, K, fmt>(n0, st, mine);
+      if (!mine || row >= N) continue;
+#pragma unroll
+      for (int r = 0; r < Rows; ++r) {
+        auto& out = output[tile.slots[r] * N + row];
+        if constexpr (Gate) out = slot_swiglu(acc[st][r], up[st][r], limit);
+        else out = acc[st][r];
+      }
+    }
+  };
+  if (tile.slots[1] >= 0) run.template operator()<2>();
+  else run.template operator()<1>();
+}
+
+template <int Slots, int H, int I>
+void launch_int4_pairs(const uint16_t* hidden, const int32_t* ids, const int32_t* pairs,
+                       const MoeExpertView* views, uint16_t* act, float* out, int*, int tokens,
+                       float limit, cudaStream_t stream) {
+  auto project = [&]<bool Gate>(const uint16_t* input, auto* output) {
+    constexpr int K = Gate ? H : I, N = Gate ? I : H;
+    constexpr int rows = packq_gemv::Geom<4, K, packq_gemv::kScaleF16G128>::rows_per_block;
+    static_assert(gemv::smem_bytes(2, K) <= gemv::kMaxSmemBytes);
+    const dim3 grid((N + rows - 1) / rows, tokens * (Slots - 1));
+    int4_pairs_kernel<Gate, Slots, K, N><<<grid, gemv::kThreads, gemv::smem_bytes(2, K), stream>>>(
+        input, ids, pairs, views, output, limit);
+    DGPP_CUDA_OK(cudaGetLastError());
+  };
+  project.template operator()<true>(hidden, act);
+  project.template operator()<false>(act, out);
+}
+
 // A warp's rows of gate and up dots from the staged activation row, then
 // the swiglu op for op on the bf16-rounded dots (the fp8 kernel's math).
-template <int Bits, int K, int SF>
+template <int Bits, int K, int SF, int Rows = 1>
 __device__ __forceinline__ void packq_slot_gate_up_rows(const MoeExpertView& vg,
                                                         const MoeExpertView& vu,
                                                         const uint16_t* __restrict__ sx,
                                                         int n0, int n,
                                                         uint16_t* __restrict__ act_row,
-                                                        float limit) {
-  float acc_g[packq_gemv::kSteps][1], acc_u[packq_gemv::kSteps][1];
-  packq_gemv::warp_row_dots_pair<Bits, K, 1, SF>(
+                                                        float limit, size_t stride = 0) {
+  float acc_g[packq_gemv::kSteps][Rows], acc_u[packq_gemv::kSteps][Rows];
+  packq_gemv::warp_row_dots_pair<Bits, K, Rows, SF>(
       vg.payload, vg.packed_scales, vu.payload, vu.packed_scales, sx, n0, n, acc_g, acc_u);
 #pragma unroll
   for (int st = 0; st < packq_gemv::kSteps; ++st) {
     bool mine = false;
     const int row = packq_gemv::owned_row<Bits, K, SF>(n0, st, mine);
     if (!mine || row >= n) continue;
-    float g = bf16_bits_to_float(float_to_bf16_bits(acc_g[st][0]));
-    float u = bf16_bits_to_float(float_to_bf16_bits(acc_u[st][0]));
-    if (g > limit) g = limit;
-    u = fminf(fmaxf(u, -limit), limit);
-    const uint16_t tt = float_to_bf16_bits(g * sigmoidf_acc(g));
-    act_row[row] = float_to_bf16_bits(bf16_bits_to_float(tt) * u);
+#pragma unroll
+    for (int r = 0; r < Rows; ++r)
+      act_row[r * stride + row] = slot_swiglu(acc_g[st][r], acc_u[st][r], limit);
   }
 }
 
@@ -2962,150 +3260,92 @@ struct M346Rows {
   static constexpr int unit = packq_a8::Geom<4, K>::rows_per_block;
 };
 
-// The swiglu op on two bf16-rounded dots (the packed slot kernels' math).
-__device__ __forceinline__ uint16_t slot_swiglu(float g, float u, float limit) {
-  g = bf16_bits_to_float(float_to_bf16_bits(g));
-  u = bf16_bits_to_float(float_to_bf16_bits(u));
-  if (g > limit) g = limit;
-  u = fminf(fmaxf(u, -limit), limit);
-  const uint16_t tt = float_to_bf16_bits(g * sigmoidf_acc(g));
-  return float_to_bf16_bits(bf16_bits_to_float(tt) * u);
-}
-
-// A converted expert's gate / up rows for one slot: the slot's code row
-// staged, the pair of dots through the Mixed346 core, the swiglu.
-template <int Bits, int K>
-__device__ __forceinline__ void a8_slot_gate_up(const MoeExpertView& vg, const MoeExpertView& vu,
-                                                const int8_t* __restrict__ xq_row, const float* __restrict__ xs_row,
-                                                int n, uint16_t* __restrict__ act_row, float limit,
-                                                uint8_t* __restrict__ smem) {
-  using G = packq_a8::Geom<Bits, K>;
-  if (static_cast<int>(blockIdx.x) * G::rows_per_block >= n) return;
-  packq_a8::stage_activations<1, Bits == 6>(reinterpret_cast<const uint8_t*>(xq_row), K, xs_row, K / packq_a8::kGroup, K,
-                                            smem);
-  __syncthreads();
-  const packq_a8::Staged st = packq_a8::staged_of(smem, 1, K);
-  for (int n0 = blockIdx.x * G::rows_per_block; n0 < n; n0 += gridDim.x * G::rows_per_block) {
-    float acc_g[1], acc_u[1];
-    packq_a8::warp_row_dots_pair<Bits, K, 1>(vg.payload, vg.packed_scales, vu.payload, vu.packed_scales, st, n0, n,
-                                             acc_g, acc_u);
-    bool mine = false;
-    const int row = packq_a8::owned_row<Bits, K>(n0, mine);
-    if (mine && row < n) act_row[row] = slot_swiglu(acc_g[0], acc_u[0], limit);
-  }
-}
-
-// A converted expert's down rows for one slot.
-template <int Bits, int K>
-__device__ __forceinline__ void a8_slot_down(const MoeExpertView& v, const int8_t* __restrict__ aq_row,
-                                             const float* __restrict__ as_row, int n, float* __restrict__ out_row,
-                                             size_t out_stride, uint8_t* __restrict__ smem) {
-  using G = packq_a8::Geom<Bits, K>;
-  if (static_cast<int>(blockIdx.x) * G::rows_per_block >= n) return;
-  packq_a8::stage_activations<1, Bits == 6>(reinterpret_cast<const uint8_t*>(aq_row), K, as_row, K / packq_a8::kGroup, K,
-                                            smem);
-  __syncthreads();
-  const packq_a8::Staged st = packq_a8::staged_of(smem, 1, K);
-  for (int n0 = blockIdx.x * G::rows_per_block; n0 < n; n0 += gridDim.x * G::rows_per_block)
-    packq_a8::block_rows<Bits, K, 1>(v.payload, v.packed_scales, st, n0, n, out_row, out_stride);
-}
-
-// The baseline (int4 g64) or shared (int8 g64) rows of one slot through
-// the packed core from the plain bf16 row.
-template <int Bits, int K>
-__device__ __forceinline__ void packq_slot_gate_up_plain(const MoeExpertView& vg, const MoeExpertView& vu,
-                                                         const uint16_t* __restrict__ x_row, size_t x_stride, int n,
-                                                         uint16_t* __restrict__ act_row, float limit,
-                                                         uint8_t* __restrict__ smem) {
-  using G = packq_gemv::Geom<Bits, K, packq_gemv::kScaleBf16G64>;
-  if (static_cast<int>(blockIdx.x) * G::rows_per_block >= n) return;
-  uint16_t* sx = reinterpret_cast<uint16_t*>(smem);
-  packq_gemv::stage_activations<1>(x_row, x_stride, K, sx);
-  __syncthreads();
-  for (int n0 = blockIdx.x * G::rows_per_block; n0 < n; n0 += gridDim.x * G::rows_per_block)
-    packq_slot_gate_up_rows<Bits, K, packq_gemv::kScaleBf16G64>(vg, vu, sx, n0, n, act_row, limit);
-}
-template <int Bits, int K>
-__device__ __forceinline__ void packq_slot_down_plain(const MoeExpertView& v, const uint16_t* __restrict__ a_row,
-                                                      size_t a_stride, int n, float* __restrict__ out_row,
-                                                      size_t out_stride, uint8_t* __restrict__ smem) {
-  using G = packq_gemv::Geom<Bits, K, packq_gemv::kScaleBf16G64>;
-  if (static_cast<int>(blockIdx.x) * G::rows_per_block >= n) return;
-  uint16_t* sx = reinterpret_cast<uint16_t*>(smem);
-  packq_gemv::stage_activations<1>(a_row, a_stride, K, sx);
-  __syncthreads();
-  for (int n0 = blockIdx.x * G::rows_per_block; n0 < n; n0 += gridDim.x * G::rows_per_block)
-    packq_gemv::block_rows<Bits, K, 1, packq_gemv::kScaleBf16G64>(v.payload, v.packed_scales, sx, n0, n, out_row,
-                                                                 out_stride);
-}
-
-// Three blocks an SM at every width (80 registers a thread; the int4 slot
-// kernel's 82 give it two): the slot path at one staged row is one or two
-// passes of 16 to 96 bytes a lane, where occupancy is the latency cover.
-template <int K>
-__global__ __launch_bounds__(gemv::kThreads, 3) void moe_slot_gate_up_swiglu_m346_kernel(
-    const uint16_t* __restrict__ x, size_t x_stride, const int8_t* __restrict__ xq, size_t xq_stride,
-    const float* __restrict__ xs, size_t xs_stride, const int32_t* __restrict__ ids,
+// A pair reads a single weight tile. Stable order makes the two input
+// and output row distances positive even across holes and intervening
+// tokens. Gate and up index by token, down by the original slot.
+template <int K, bool Gate, bool Paired>
+__global__ __launch_bounds__(gemv::kThreads, (Gate || Paired) ? 3 : 1) void moe_slot_m346_kernel(
+    const uint16_t* __restrict__ x, size_t x_stride, const int8_t* __restrict__ codes, size_t code_stride,
+    const float* __restrict__ scales, size_t scale_stride, const int32_t* __restrict__ ids,
     const int32_t* __restrict__ order, const MoeExpertView* __restrict__ views, int n_routed, int n_shared,
-    uint16_t* __restrict__ act, int act_stride, int slots, int top_k, float limit, int shared_view_base) {
+    std::conditional_t<Gate, uint16_t, float>* __restrict__ out, int out_stride, int top_k, float limit,
+    int shared_view_base) {
   dgpp_pdl_wait();
   extern __shared__ __align__(16) uint8_t smem[];
-  if (static_cast<int>(blockIdx.y) >= slots) return;
-  const int slot = logical_slot(order);
-  if (slot < 0) return;
-  const int t = slot / (top_k + 1);
-  const int j = slot - t * (top_k + 1);
-  uint16_t* act_row = act + static_cast<size_t>(slot) * act_stride;
-  if (j == top_k) {
-    packq_slot_gate_up_plain<kPackqSharedBits, K>(views[shared_view_base + 0], views[shared_view_base + 1],
-                                                  x + static_cast<size_t>(t) * x_stride, x_stride, n_shared, act_row,
-                                                  limit, smem);
-    return;
+  constexpr int S = Mixed346Pairs::routed + 1;
+  const int width = Paired ? S : top_k + 1;
+  moe_pair::Tile tile;
+  if constexpr (Paired) {
+    const int p = blockIdx.y;
+    if (p >= order[0]) return;
+    tile = moe_pair::tile_at<S, true>(order[p + 1], ids, views, shared_view_base);
+    x_stride = code_stride = K;
+    scale_stride = K / packq_a8::kGroup;
+    out_stride = n_routed = n_shared = Gate ? Mixed346Pairs::inter : Mixed346Pairs::hidden;
+  } else {
+    const int slot = logical_slot(order);
+    if (slot < 0) return;
+    const bool shared = slot % width == top_k;
+    if (shared && !n_shared) return;
+    const int base = shared ? shared_view_base : 3 * ids[slot - slot / width];
+    tile = {{slot, -1}, views + base};
   }
-  const int base = ids[static_cast<size_t>(t) * top_k + j] * 3;
-  const MoeExpertView vg = views[base + 0], vu = views[base + 1];
-  if (vg.packed_scale_fmt != kPackedScaleBf16G128Mixed346) {
-    packq_slot_gate_up_plain<4, K>(vg, vu, x + static_cast<size_t>(t) * x_stride, x_stride, n_routed, act_row, limit,
-                                   smem);
-    return;
+  const int first = tile.slots[0];
+  const bool shared = first % width == width - 1;
+  const int n = shared ? n_shared : n_routed;
+  const auto& v = tile.expert[Gate ? 0 : 2];
+  auto* dst = out + static_cast<size_t>(first) * out_stride;
+  auto run = [&]<int Rows>() {
+    const int i = Gate ? first / width : first;
+    const int delta = Rows == 2 ? (Gate ? tile.slots[1] / width : tile.slots[1]) - i : 1;
+    const size_t stride = static_cast<size_t>(out_stride) * (Rows == 2 ? tile.slots[1] - first : 1);
+    auto project = [&]<int Bits, bool A8>() {
+      constexpr int fmt = packq_gemv::kScaleBf16G64;
+      using G = std::conditional_t<A8, packq_a8::Geom<Bits, K>, packq_gemv::Geom<Bits, K, fmt>>;
+      const int start = blockIdx.x * G::rows_per_block;
+      if (start >= n) return;
+      auto* sx = reinterpret_cast<uint16_t*>(smem);
+      if constexpr (A8)
+        packq_a8::stage_activations<Rows, Bits == 6>(
+            reinterpret_cast<const uint8_t*>(codes + i * code_stride), delta * code_stride,
+            scales + i * scale_stride, delta * scale_stride, K, smem);
+      else
+        packq_gemv::stage_activations<Rows>(x + i * x_stride, delta * x_stride, K, sx);
+      __syncthreads();
+      for (int n0 = start; n0 < n; n0 += gridDim.x * G::rows_per_block) {
+        if constexpr (A8) {
+          const auto st = packq_a8::staged_of(smem, Rows, K);
+          if constexpr (Gate) {
+            const auto& up = tile.expert[1];
+            float g[Rows], u[Rows];
+            packq_a8::warp_row_dots_pair<Bits, K, Rows>(v.payload, v.packed_scales, up.payload, up.packed_scales,
+                                                         st, n0, n, g, u);
+            bool mine = false;
+            const int row = packq_a8::owned_row<Bits, K>(n0, mine);
+            if (mine && row < n) {
+#pragma unroll
+              for (int r = 0; r < Rows; ++r) dst[r * stride + row] = slot_swiglu(g[r], u[r], limit);
+            }
+          } else {
+            packq_a8::block_rows<Bits, K, Rows>(v.payload, v.packed_scales, st, n0, n, dst, stride);
+          }
+        } else if constexpr (Gate) {
+          packq_slot_gate_up_rows<Bits, K, fmt, Rows>(v, tile.expert[1], sx, n0, n, dst, limit, stride);
+        } else {
+          packq_gemv::block_rows<Bits, K, Rows, fmt>(v.payload, v.packed_scales, sx, n0, n, dst, stride);
+        }
+      }
+    };
+    if (shared) project.template operator()<kPackqSharedBits, false>();
+    else if (v.packed_scale_fmt != kPackedScaleBf16G128Mixed346) project.template operator()<4, false>();
+    else if (v.bits == 4) project.template operator()<4, true>();
+    else if (v.bits == 3) project.template operator()<3, true>();
+    else project.template operator()<6, true>();
+  };
+  if constexpr (Paired) {
+    if (tile.slots[1] >= 0) return run.template operator()<2>();
   }
-  const int8_t* xq_row = xq + static_cast<size_t>(t) * xq_stride;
-  const float* xs_row = xs + static_cast<size_t>(t) * xs_stride;
-  if (vg.bits == 3) a8_slot_gate_up<3, K>(vg, vu, xq_row, xs_row, n_routed, act_row, limit, smem);
-  else if (vg.bits == 4) a8_slot_gate_up<4, K>(vg, vu, xq_row, xs_row, n_routed, act_row, limit, smem);
-  else a8_slot_gate_up<6, K>(vg, vu, xq_row, xs_row, n_routed, act_row, limit, smem);
-}
-
-template <int K>
-__global__ void moe_slot_down_m346_kernel(
-    const uint16_t* __restrict__ a, size_t a_stride, const int8_t* __restrict__ aq, size_t aq_stride,
-    const float* __restrict__ as, size_t as_stride, const int32_t* __restrict__ ids,
-    const int32_t* __restrict__ order, const MoeExpertView* __restrict__ views, int n_routed, int n_shared,
-    float* __restrict__ out, int out_stride, int slots, int top_k, int shared_view_base) {
-  dgpp_pdl_wait();
-  extern __shared__ __align__(16) uint8_t smem[];
-  if (static_cast<int>(blockIdx.y) >= slots) return;
-  const int slot = logical_slot(order);
-  if (slot < 0) return;
-  const int t = slot / (top_k + 1);
-  const int j = slot - t * (top_k + 1);
-  float* out_row = out + static_cast<size_t>(slot) * out_stride;
-  if (j == top_k) {
-    packq_slot_down_plain<kPackqSharedBits, K>(views[shared_view_base + 2], a + static_cast<size_t>(slot) * a_stride,
-                                               a_stride, n_shared, out_row, static_cast<size_t>(out_stride), smem);
-    return;
-  }
-  const MoeExpertView v = views[ids[static_cast<size_t>(t) * top_k + j] * 3 + 2];
-  if (v.packed_scale_fmt != kPackedScaleBf16G128Mixed346) {
-    packq_slot_down_plain<4, K>(v, a + static_cast<size_t>(slot) * a_stride, a_stride, n_routed, out_row,
-                                static_cast<size_t>(out_stride), smem);
-    return;
-  }
-  const int8_t* aq_row = aq + static_cast<size_t>(slot) * aq_stride;
-  const float* as_row = as + static_cast<size_t>(slot) * as_stride;
-  if (v.bits == 3) a8_slot_down<3, K>(v, aq_row, as_row, n_routed, out_row, static_cast<size_t>(out_stride), smem);
-  else if (v.bits == 4) a8_slot_down<4, K>(v, aq_row, as_row, n_routed, out_row, static_cast<size_t>(out_stride), smem);
-  else a8_slot_down<6, K>(v, aq_row, as_row, n_routed, out_row, static_cast<size_t>(out_stride), smem);
+  run.template operator()<1>();
 }
 
 // The host path's grouped kernel over the ROUTED segments of a Mixed346
@@ -3211,62 +3451,76 @@ void check_m346_args(const void* x, const void* xq, const void* xs, const int32_
     throw std::invalid_argument(std::string(who) + ": a packed table carries its shared expert in the view table");
 }
 
+template <bool Gate>
+void launch_m346_slots(const uint16_t* x, size_t x_stride, const int8_t* codes, size_t code_stride,
+                       const float* scales, size_t scale_stride, const int32_t* ids, const int32_t* order,
+                       const MoeExpertView* views, int n, int k, int n_shared,
+                       std::conditional_t<Gate, uint16_t, float>* out, int out_stride, int slots,
+                       int top_k, float limit, cudaStream_t stream, int shared_view_base, bool paired) {
+  constexpr auto who = Gate ? "launch_moe_slot_gate_up_swiglu_m346" : "launch_moe_slot_down_m346";
+  check_m346_args(x, codes, scales, ids, views, out, n, k, n_shared, shared_view_base, who);
+  if (slots <= 0) return;
+  if (code_stride % 16 != 0 || code_stride < static_cast<size_t>(k) ||
+      scale_stride < static_cast<size_t>(k / packq_a8::kGroup))
+    throw std::invalid_argument(std::string(who) + ": code / scale row strides");
+
+  auto launch = [&]<int K, bool Paired>() {
+    const int rows = std::max(n, n_shared);
+    const dim3 grid((rows + M346Rows<K>::unit - 1) / M346Rows<K>::unit, slots);
+    const auto bytes = m346_smem_bytes(Paired ? 2 : 1, K);
+    moe_slot_m346_kernel<K, Gate, Paired><<<grid, gemv::kThreads, bytes, stream>>>(
+        x, x_stride, codes, code_stride, scales, scale_stride, ids, order, views, n, n_shared, out, out_stride,
+        top_k, limit, shared_view_base);
+    DGPP_CUDA_OK(cudaGetLastError());
+  };
+  if (paired) {
+    constexpr int K = Gate ? Mixed346Pairs::hidden : Mixed346Pairs::inter;
+    constexpr int N = Gate ? Mixed346Pairs::inter : Mixed346Pairs::hidden;
+    if (!order || k != K || n != N || n_shared != N || top_k != Mixed346Pairs::routed ||
+        x_stride != K || code_stride != K || scale_stride != K / packq_a8::kGroup || out_stride != N ||
+        m346_smem_bytes(2, K) > gemv::kMaxSmemBytes)
+      throw std::invalid_argument(std::string(who) + ": invalid pair geometry or missing descriptors");
+    return launch.template operator()<K, true>();
+  }
+  packq_a8::dispatch_k(k, [&](auto kc) {
+    constexpr int K = decltype(kc)::value;
+    if constexpr (packq_a8::k_supported(K) && packq_gemv::k_supported<4>(K) &&
+                  packq_gemv::k_supported<kPackqSharedBits>(K))
+      launch.template operator()<K, false>();
+    else
+      throw std::invalid_argument(std::string(who) + ": k outside the cores' contract");
+  });
+}
+
 }  // namespace (the packed section)
 }  // namespace (the slot kernels)
+
+MoePairKernel select_moe_int4_pairs(int tokens, int routed, int hidden, int inter, int bits, int scale_fmt) {
+  if (bits == 4 && scale_fmt == kPackedScaleF16G128 && tokens >= 4 && routed == 10 &&
+      hidden == 2560 && inter == 640)
+    return &launch_int4_pairs<11, 2560, 640>;
+  return nullptr;
+}
 
 void launch_moe_slot_gate_up_swiglu_m346(const uint16_t* x, size_t x_stride, const int8_t* x_codes,
                                          size_t x_code_stride, const float* x_scales, size_t x_scale_stride,
                                          const int32_t* ids, const int32_t* order, const MoeExpertView* views,
                                          int n_routed, int k_routed, int n_shared, uint16_t* act, int act_stride,
                                          int slots, int top_k, float limit, cudaStream_t stream,
-                                         int shared_view_base) {
-  check_m346_args(x, x_codes, x_scales, ids, views, act, n_routed, k_routed, n_shared, shared_view_base,
-                  "launch_moe_slot_gate_up_swiglu_m346");
-  if (slots <= 0) return;
-  if (x_code_stride % 16 != 0 || x_code_stride < static_cast<size_t>(k_routed) ||
-      x_scale_stride < static_cast<size_t>(k_routed / packq_a8::kGroup))
-    throw std::invalid_argument("launch_moe_slot_gate_up_swiglu_m346: code / scale row strides");
-  packq_a8::dispatch_k(k_routed, [&](auto kc) {
-    constexpr int K = decltype(kc)::value;
-    if constexpr (packq_a8::k_supported(K) && packq_gemv::k_supported<4>(K) &&
-                  packq_gemv::k_supported<kPackqSharedBits>(K)) {
-      const int n_max = n_routed > n_shared ? n_routed : n_shared;
-      const dim3 grid((n_max + M346Rows<K>::unit - 1) / M346Rows<K>::unit, slots);
-      moe_slot_gate_up_swiglu_m346_kernel<K><<<grid, gemv::kThreads, m346_smem_bytes(1, K), stream>>>(
-          x, x_stride, x_codes, x_code_stride, x_scales, x_scale_stride, ids, order, views, n_routed, n_shared, act,
-          act_stride, slots, top_k, limit, shared_view_base);
-      DGPP_CUDA_OK(cudaGetLastError());
-    } else {
-      throw std::invalid_argument("launch_moe_slot_gate_up_swiglu_m346: k outside the cores' contract");
-    }
-  });
+                                         int shared_view_base, bool paired) {
+  launch_m346_slots<true>(x, x_stride, x_codes, x_code_stride, x_scales, x_scale_stride, ids, order, views,
+                          n_routed, k_routed, n_shared, act, act_stride, slots, top_k, limit, stream,
+                          shared_view_base, paired);
 }
 
 void launch_moe_slot_down_m346(const uint16_t* act, size_t act_stride, const int8_t* act_codes,
                                size_t act_code_stride, const float* act_scales, size_t act_scale_stride,
                                const int32_t* ids, const int32_t* order, const MoeExpertView* views, int n_routed,
                                int k_routed, int n_shared, float* out, int out_stride, int slots, int top_k,
-                               cudaStream_t stream, int shared_view_base) {
-  check_m346_args(act, act_codes, act_scales, ids, views, out, n_routed, k_routed, n_shared, shared_view_base,
-                  "launch_moe_slot_down_m346");
-  if (slots <= 0) return;
-  if (act_code_stride % 16 != 0 || act_code_stride < static_cast<size_t>(k_routed) ||
-      act_scale_stride < static_cast<size_t>(k_routed / packq_a8::kGroup))
-    throw std::invalid_argument("launch_moe_slot_down_m346: code / scale row strides");
-  packq_a8::dispatch_k(k_routed, [&](auto kc) {
-    constexpr int K = decltype(kc)::value;
-    if constexpr (packq_a8::k_supported(K) && packq_gemv::k_supported<4>(K) &&
-                  packq_gemv::k_supported<kPackqSharedBits>(K)) {
-      const int n_max = n_routed > n_shared ? n_routed : n_shared;
-      const dim3 grid((n_max + M346Rows<K>::unit - 1) / M346Rows<K>::unit, slots);
-      moe_slot_down_m346_kernel<K><<<grid, gemv::kThreads, m346_smem_bytes(1, K), stream>>>(
-          act, act_stride, act_codes, act_code_stride, act_scales, act_scale_stride, ids, order, views, n_routed,
-          n_shared, out, out_stride, slots, top_k, shared_view_base);
-      DGPP_CUDA_OK(cudaGetLastError());
-    } else {
-      throw std::invalid_argument("launch_moe_slot_down_m346: k outside the cores' contract");
-    }
-  });
+                               cudaStream_t stream, int shared_view_base, bool paired) {
+  launch_m346_slots<false>(act, act_stride, act_codes, act_code_stride, act_scales, act_scale_stride, ids, order,
+                           views, n_routed, k_routed, n_shared, out, out_stride, slots, top_k, 0.f, stream,
+                           shared_view_base, paired);
 }
 
 template <typename OutT>
