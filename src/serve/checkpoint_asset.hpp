@@ -17,6 +17,8 @@ inline std::filesystem::path checkpoint_text_asset(const std::string& ckpt, cons
   if (fs::exists(top)) return top;
   const fs::path compat = fs::path(ckpt) / "tokenizer-compat" / name;
   if (fs::exists(compat)) return compat;
+  if (std::string_view(name) == "tokenizer.json" && fs::exists(fs::path(ckpt) / "tekken.json"))
+    return fs::path(ckpt) / "tekken.json";
   return top;
 }
 

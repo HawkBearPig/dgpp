@@ -259,17 +259,21 @@ void dsa_prepare_kernel_smem();
 //   block_tables: int32 [max_requests, blocks_per_request]; req_ids: [rows];
 //   pos: [rows]; topk_out: int32 [rows, max_selected] (-1 padded);
 //   out_counts: int32 [rows];
-//   select_ws: dsa_select_workspace_bytes(max_rows, ws_max_pools) bytes,
+//   select_ws: dsa_select_workspace_bytes(max_rows, ws_max_pools, heads) bytes,
 //     256-byte aligned; ws_max_pools is the pool capacity it was sized for
 //     (every row's visible count must fit);
 //   counter_ws: int32 [2] (the scoring ticket and the rows-done count).
-// rows <= 16 (the decode batch's cap), launched in groups of at most eight
+// The eight-head path requires ReLU, dim 128, kpool 1 and complete pages
+// of a multiple of 16 keys. It accepts up to 96 rows per launch.
+// For 32 and 64 heads, up to 96 rows launch in groups of at most eight
 // (the fused kernel's shared-memory bound; a group is the same work at any
 // grouping); grid_blocks <= 0 picks the default (at least a group's rows
 // either way: the last `rows` to finish scoring each select one row). `relu` clamps each head's fp8 dot at zero before
 // its weight (the full GLM-5.3's indexer; GLM-5.3-Flash's sums the raw
 // dots) — the same clamp in the prefill select and the host oracle.
-size_t dsa_select_workspace_bytes(int max_rows, int64_t max_pools);
+// With eight heads the workspace stores exact 32-bit scores with implicit
+// pool IDs. Omitting heads reserves sufficient space for every variant.
+size_t dsa_select_workspace_bytes(int max_rows, int64_t max_pools, int heads = 0);
 // The last call's phase stamps (globaltimer ns, the last block's view):
 // [0] entry, [1] scoring done, [2] selection start, [3] selection total
 // over rows, [4] expansion total over rows, [5] exit. A diagnostic for
@@ -489,6 +493,12 @@ void dsa_attn_prefill_fp8(const uint16_t* queries, const DsaPrefillSource* main,
                           int rows, int heads, float scale, DsaStageChunk chunk, const float* sink,
                           const int64_t* positions, const float* inv_freq, uint8_t* out, uint8_t* scales,
                           cudaStream_t stream);
+
+// Same compensated attention and inverse RoPE, keeping the BF16 heads
+// for EXL3's per-group input rotations. No activation requantization.
+void dsa_attn_prefill_bf16(const uint16_t* queries, const DsaPrefillSource* main, const DsaPrefillSource& window,
+                           int rows, int heads, float scale, DsaStageChunk chunk, const float* sink,
+                           const int64_t* positions, const float* inv_freq, uint16_t* out, cudaStream_t stream);
 
 // For 512-wide FP4 block keys, compensate_probs includes the BF16
 // probability's rounding residual in the value dot. This permits one

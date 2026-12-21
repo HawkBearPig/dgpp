@@ -30,11 +30,13 @@
 #include "kernels/moe_a8w4.hpp"
 #include "kernels/latent_format.hpp"
 #include "kernels/pdl.cuh"
+#include "kernels/mxfp8_scale.cuh"
 
 #include <stdexcept>
 #include <type_traits>
 
 #include <cuda_bf16.h>
+#include <cuda_fp8.h>
 
 #include "common/cuda_check.hpp"
 
@@ -53,14 +55,15 @@ constexpr size_t kBCodes = size_t(BN) * kBRow;  // 10,240
 // routed Flash projections, move scales with the codes via cp.async.
 // A copy requires a full word in shared memory. Four stages hide more
 // latency on the long K loop. The short loop benefits from two CTAs/SM.
-template <int K, bool W8, int BM, bool SwiGLU = false>
+template <int K, bool W8, int BM, bool SwiGLU = false, bool Deep = false>
 struct Ring {
   static constexpr bool async_scales = W8 || K != 0;
   // A dense 128-row tile reuses each weight fragment across four M
   // fragments per warp. Three stages leave room for the double A tile.
   // In the fused gate/up projection three stages leave room for two
   // resident thread blocks. Their async copies also cover the A reads.
-  static constexpr int stages = BM == 128 || SwiGLU ? 3 : (W8 || K == 5120 ? 4 : 3);
+  static_assert(!Deep || (BM == kMoeA8w4LatentRows && (K == 1536 || K == 1792)));
+  static constexpr int stages = Deep ? 6 : (BM == 128 || SwiGLU ? 3 : (W8 || K == 5120 ? 4 : 3));
   static constexpr size_t a_codes = size_t(BM) * kARow;
   using Scale = std::conditional_t<async_scales, uint32_t, uint16_t>;
   static constexpr size_t a_scales = size_t(BM) * sizeof(Scale);
@@ -70,6 +73,10 @@ struct Ring {
   static constexpr size_t bytes = stages * slot;
   static_assert(slot % 16 == 0);
 };
+// With up to 32 tokens and ten routes each, six stages (80,640 bytes)
+// cover more weight latency. Larger grids benefit from a second resident
+// block per SM. Check the host's tile bound so the choice is graph-safe.
+constexpr int kDeepLatentTiles = 32 * 10;
 constexpr int kPrefetchStages = 4;  // a weight row's next 128-byte line: four stages of packed codes
 constexpr int kW8ScaleBlock = 32;   // the FP8 weights' scale grid along the rows
 static_assert(BN * 2 == kThreads, "two 8-byte weight copies per thread");
@@ -185,7 +192,8 @@ __device__ __forceinline__ void store_pair(float* p, float a, float b) {
 //
 // The dense form (segs null): one segment of dense_rows rows from row 0
 // against the matrix dense_w with its scales dense_ws.
-template <typename OutT, bool W8, int K, int BM, bool Tiled, bool SwiGLU = false>
+template <typename OutT, bool W8, int K, int BM, bool Tiled, bool SwiGLU = false, bool Relu2 = false,
+          bool Deep = false>
 __global__
 __launch_bounds__(a8w4::kThreads, (W8 || K == 5120 ? 1 : 2)) void moe_grouped_a8w4_kernel(
     const uint8_t* __restrict__ a_codes, size_t a_code_stride, const uint8_t* __restrict__ a_scales,
@@ -198,9 +206,9 @@ __launch_bounds__(a8w4::kThreads, (W8 || K == 5120 ? 1 : 2)) void moe_grouped_a8
     float limit) {
   dgpp_pdl_wait();
   using namespace a8w4;
-  using Layout = Ring<K, W8, BM, SwiGLU>;
+  using Layout = Ring<K, W8, BM, SwiGLU, Deep>;
   using Scale = typename Layout::Scale;
-  static_assert(BM == kMoeA8w4TileRows || (W8 && BM == 128));
+  static_assert(BM == kMoeA8w4TileRows || (W8 && BM == 128) || (Tiled && BM == 32));
   // For SwiGLU the 128 columns are 64 gate and 64 up. Each warp
   // keeps both 32-column halves of one scale block in registers.
   static_assert(!SwiGLU || (Tiled && !W8 && K == 5120 && BM == 64));
@@ -256,7 +264,8 @@ __launch_bounds__(a8w4::kThreads, (W8 || K == 5120 ? 1 : 2)) void moe_grouped_a8
   // for 128. B codes: weight row tid / 2, the two 16-code groups of
   // half tid % 2 (8 packed bytes each, into their cells). A scales: threads
   // below BM, their row's two bytes. B scales: threads below BN likewise.
-  constexpr int kRowThreads = kThreads / BM;
+  // A 32-row expert tile only needs the first 128 threads to stage A.
+  constexpr int kRowThreads = BM == 32 ? 4 : kThreads / BM;
   const int a_row = tid / kRowThreads, a_chunk = (tid % kRowThreads) * (4 / kRowThreads);
   const bool a_ok = a_row < m_rows;
   int a_src_row = 0;
@@ -285,7 +294,7 @@ __launch_bounds__(a8w4::kThreads, (W8 || K == 5120 ? 1 : 2)) void moe_grouped_a8
   // Absent rows arrive as zeros (src-size 0): zero codes and scale bytes.
   auto issue = [&](int s, int slot) {
     uint8_t* base = slot_ptr(slot);
-    {
+    if (a_row < BM) {
       const uint8_t* src = a_src + static_cast<size_t>(s) * BK;
       // The row's 128-byte line (two stages), tagged evict_last as it
       // enters L2: the segment's other n-tile blocks re-read it while the
@@ -309,7 +318,7 @@ __launch_bounds__(a8w4::kThreads, (W8 || K == 5120 ? 1 : 2)) void moe_grouped_a8
     } else if constexpr (Tiled) {
       // A 16-row strip consists of consecutive 512-byte stages. Each
       // warp reads one such stage. The shared layout is unchanged.
-      static_assert(K == 5120 || K == 576);
+      static_assert(K == 5120 || K == 576 || K == 1536 || K == 1792);
       const int strip = n0 + (b_row % cols) / 16 * 16;
       const int off = strip * (K / 2) + (s * 16 + b_row % 16) * 32 + b_half * 16;
       const uint8_t* src = v.payload + (b_ok ? off : 0);
@@ -481,9 +490,10 @@ __launch_bounds__(a8w4::kThreads, (W8 || K == 5120 ? 1 : 2)) void moe_grouped_a8
   }
   cp_wait<0>();
 
-  if constexpr (SwiGLU) {
-    // Match the unfused BF16 projection boundaries, FP32 route weight
-    // and BF16 rounding before the absmax. Four lanes own 32 values.
+  if constexpr (SwiGLU || Relu2) {
+    // Four lanes own 32 values. Keep both BF16 rounding points from
+    // the unfused projection and activation before the group maximum.
+    static_assert(!Relu2 || (Tiled && !W8 && K == 1536 && BM == 32 && !SwiGLU));
     const int col = n0 + wn * 32;
 #pragma unroll
     for (int h = 0; h < 2; ++h) {
@@ -494,25 +504,43 @@ __launch_bounds__(a8w4::kThreads, (W8 || K == 5120 ? 1 : 2)) void moe_grouped_a8
 #pragma unroll
       for (int e = 0; e < 8; ++e) {
         const int idx = h * 2 + e % 2;
-        const float g = fminf(limit, bf16_bits_to_float(float_to_bf16_bits(acc[0][e / 2][idx])));
-        const float u = bf16_bits_to_float(float_to_bf16_bits(acc[0][4 + e / 2][idx]));
-        const float silu = __fmul_rn(g, 1.f / (1.f + expf(-g)));
-        const float weighted =
-            __fmul_rn(weights[row], __fmul_rn(silu, fminf(fmaxf(u, -limit), limit)));
-        values[e] = bf16_bits_to_float(float_to_bf16_bits(weighted));
+        const float v = bf16_bits_to_float(float_to_bf16_bits(acc[0][e / 2][idx]));
+        float result;
+        if constexpr (Relu2) {
+          const float y = 16.f * tanhf(fmaxf(v, 0.f) / 16.f);
+          result = y * y;
+        } else {
+          const float g = fminf(limit, v);
+          const float u = bf16_bits_to_float(float_to_bf16_bits(acc[0][4 + e / 2][idx]));
+          const float silu = __fmul_rn(g, 1.f / (1.f + expf(-g)));
+          result = __fmul_rn(weights[row], __fmul_rn(silu, fminf(fmaxf(u, -limit), limit)));
+        }
+        values[e] = bf16_bits_to_float(float_to_bf16_bits(result));
         amax = fmaxf(amax, fabsf(values[e]));
       }
       const unsigned mask = 0xfu << (4 * q);
       amax = fmaxf(amax, __shfl_xor_sync(mask, amax, 2, 4));
       amax = fmaxf(amax, __shfl_xor_sync(mask, amax, 1, 4));
-      const uint8_t sb = latent_fp8_block_scale_byte(amax);
-      if (t == 0) act_scales[row * 20 + col / 32] = sb;
-      const float scale = e8m0_byte_to_float(sb);
+      if constexpr (Relu2) {
+        const int exponent = mxfp8_exponent(amax);
+        if (!t) act_scales[row * (1792 / 32) + col / 32] = uint8_t(exponent + 127);
+        const float inv = __uint_as_float(unsigned(127 - exponent) << 23);
 #pragma unroll
-      for (int j = 0; j < 4; ++j) {
-        const uint8_t a = latent_fp8_block_encode(values[2 * j], scale);
-        const uint8_t b = latent_fp8_block_encode(values[2 * j + 1], scale);
-        *reinterpret_cast<uint16_t*>(act + row * 576 + col + j * 8 + t * 2) = a | uint16_t(b) << 8;
+        for (int j = 0; j < 4; ++j) {
+          const float2 pair = make_float2(values[2 * j] * inv, values[2 * j + 1] * inv);
+          *reinterpret_cast<uint16_t*>(act + row * 1792 + col + j * 8 + t * 2) =
+              __nv_cvt_float2_to_fp8x2(pair, __NV_SATFINITE, __NV_E4M3);
+        }
+      } else {
+        const uint8_t sb = latent_fp8_block_scale_byte(amax);
+        if (t == 0) act_scales[row * 20 + col / 32] = sb;
+        const float scale = e8m0_byte_to_float(sb);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          const uint8_t a = latent_fp8_block_encode(values[2 * j], scale);
+          const uint8_t b = latent_fp8_block_encode(values[2 * j + 1], scale);
+          *reinterpret_cast<uint16_t*>(act + row * 576 + col + j * 8 + t * 2) = a | uint16_t(b) << 8;
+        }
       }
     }
   } else {
@@ -541,7 +569,8 @@ __launch_bounds__(a8w4::kThreads, (W8 || K == 5120 ? 1 : 2)) void moe_grouped_a8
 
 // m_group: the segment grid's raster (0: the weights outermost). dense_w set:
 // the dense form, max_rows its rows, with segs and views null.
-template <typename OutT, bool W8, int K = 0, int BM = kMoeA8w4TileRows, bool Tiled = false>
+template <typename OutT, bool W8, int K = 0, int BM = kMoeA8w4TileRows, bool Tiled = false,
+          bool Deep = false>
 void launch_a8w4(const uint8_t* codes, size_t code_stride, const uint8_t* scales, size_t scale_stride,
                  const int32_t* act_rows, const MoeSegment* segs, int n_segs, int max_rows,
                  const MoeExpertView* views, int which, OutT* out, size_t out_stride, int n, int k,
@@ -562,8 +591,9 @@ void launch_a8w4(const uint8_t* codes, size_t code_stride, const uint8_t* scales
     throw std::invalid_argument("moe a8w4: a tile list with its count and capacity, or max_rows");
   // The dynamic shared memory opt-in at this instantiation's first launch.
   static const bool opted = [] {
-    DGPP_CUDA_OK(cudaFuncSetAttribute(moe_grouped_a8w4_kernel<OutT, W8, K, BM, Tiled>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                      static_cast<int>(Ring<K, W8, BM>::bytes)));
+    DGPP_CUDA_OK(cudaFuncSetAttribute(
+        moe_grouped_a8w4_kernel<OutT, W8, K, BM, Tiled, false, false, Deep>,
+        cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(Ring<K, W8, BM, false, Deep>::bytes)));
     return true;
   }();
   (void)opted;
@@ -577,8 +607,8 @@ void launch_a8w4(const uint8_t* codes, size_t code_stride, const uint8_t* scales
   // Column pairs as one store when the rows allow it.
   const int pairs = (out_stride % 2 == 0 && reinterpret_cast<uintptr_t>(out) % (2 * sizeof(OutT)) == 0) ? 1 : 0;
   const dim3 grid(static_cast<unsigned>(grid_x), tiles != nullptr ? 1u : static_cast<unsigned>(n_segs), 1u);
-  moe_grouped_a8w4_kernel<OutT, W8, K, BM, Tiled>
-      <<<grid, kThreads, Ring<K, W8, BM>::bytes, stream>>>(
+  moe_grouped_a8w4_kernel<OutT, W8, K, BM, Tiled, false, false, Deep>
+      <<<grid, kThreads, Ring<K, W8, BM, false, Deep>::bytes, stream>>>(
           codes, code_stride, scales, scale_stride, act_rows, segs, views, which, out, out_stride,
           n, k, group, pairs, tiles, tile_count, static_cast<int>(n_tiles), dense_w, dense_ws,
           dense ? max_rows : 0, nullptr, nullptr, nullptr, 0.f);
@@ -591,12 +621,21 @@ void launch_tiled(const uint8_t* codes, size_t code_stride, const uint8_t* scale
                   cudaStream_t stream, const MoeTile* tiles, const int32_t* tile_count, int tile_cap) {
   if ((reinterpret_cast<uintptr_t>(scales) & 3) != 0 || scale_stride % 4)
     throw std::invalid_argument("moe a8w4: tiled activation scales must be word aligned");
-  auto launch = [&]<int K>() {
-    launch_a8w4<OutT, false, K, kMoeA8w4TileRows, true>(codes, code_stride, scales, scale_stride, act_rows,
+  auto launch = [&]<int K, int Rows = kMoeA8w4TileRows, bool Deep = false>() {
+    launch_a8w4<OutT, false, K, Rows, true, Deep>(codes, code_stride, scales, scale_stride, act_rows,
         segs, n_segs, max_rows, views, which, out, out_stride, n, k, stream, tiles, tile_count, tile_cap);
   };
   if (k == 5120 && n == 576) return launch.template operator()<5120>();
   if (k == 576 && n == 5120) return launch.template operator()<576>();
+  if constexpr (std::is_same_v<OutT, uint16_t>) {
+    if (k == 1536 && n == 1792) return launch.template operator()<1536, kMoeA8w4LatentRows>();
+  } else {
+    if (k == 1792 && n == 1536) {
+      if (tiles && tile_cap <= a8w4::kDeepLatentTiles)
+        return launch.template operator()<1792, kMoeA8w4LatentRows, true>();
+      return launch.template operator()<1792, kMoeA8w4LatentRows>();
+    }
+  }
   throw std::invalid_argument("moe a8w4: unsupported tiled shape");
 }
 
@@ -666,6 +705,32 @@ void launch_dense_a8w8_bf16(const uint8_t* codes, size_t code_stride, const uint
                               nullptr, 0, out, out_stride, n, k, stream, nullptr, nullptr, 0,
                               m_group, w, w_scales);
 }
+void launch_nemochonk_moe_relu2(const uint8_t* codes, const uint8_t* scales, const int32_t* rows,
+                                const MoeSegment* segs, const MoeExpertView* views, const MoeTile* tiles,
+                                const int32_t* tile_count, int tile_cap, uint8_t* act, uint8_t* act_scales,
+                                cudaStream_t stream) {
+  if (!codes || !scales || !segs || !views || !tiles || !tile_count || tile_cap <= 0 || !act || !act_scales)
+    throw std::invalid_argument("invalid NemoChonk ReLU2 projection");
+  const auto launch = [&]<bool Deep>() {
+    constexpr int bytes = a8w4::Ring<1536, false, kMoeA8w4LatentRows, false, Deep>::bytes;
+    constexpr int columns = 1792 / a8w4::BN;
+    static const bool opted = [] {
+      DGPP_CUDA_OK(cudaFuncSetAttribute(
+          moe_grouped_a8w4_kernel<uint16_t, false, 1536, kMoeA8w4LatentRows, true, false, true, Deep>,
+          cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
+      return true;
+    }();
+    (void)opted;
+    moe_grouped_a8w4_kernel<uint16_t, false, 1536, kMoeA8w4LatentRows, true, false, true, Deep>
+        <<<tile_cap * columns, a8w4::kThreads, bytes, stream>>>(
+            codes, 1536, scales, 1536 / 32, rows, segs, views, 0, nullptr, 0, 1792, 1536, 0,
+            0, tiles, tile_count, columns, nullptr, nullptr, 0, act, act_scales, nullptr, 0.f);
+  };
+  if (tile_cap <= a8w4::kDeepLatentTiles) launch.template operator()<true>();
+  else launch.template operator()<false>();
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+
 void launch_flash_moe_swiglu(const uint8_t* codes, size_t code_stride, const uint8_t* scales,
                              size_t scale_stride, const int32_t* rows, const MoeSegment* segs,
                              const MoeExpertView* views, const MoeTile* tiles,

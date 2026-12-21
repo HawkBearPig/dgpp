@@ -71,7 +71,7 @@ __device__ __forceinline__ float shared_gate_warp(const uint16_t* __restrict__ x
 // rs / cs (the fp8 form): the scale grid as log2 block sizes — 7 / 7 the
 // releases' 128 x 128 blocks and the at-load encode, 0 / 5 the QAD export's
 // MXFP8 (a scale per row per 32 columns); the core's indexing reads either.
-template <int kRows, bool kFp8>
+template <int kRows, bool kFp8, bool kGrouped = false>
 __global__ void shared_gate_up_swiglu_kernel(const uint16_t* __restrict__ x, size_t x_stride,
                                              const void* __restrict__ gate_w,
                                              const float* __restrict__ gate_s,
@@ -81,6 +81,12 @@ __global__ void shared_gate_up_swiglu_kernel(const uint16_t* __restrict__ x, siz
                                              uint16_t* __restrict__ act, float* __restrict__ sw,
                                              int tokens, int S, int H, int row_blocks, int rs, int cs) {
   dgpp_pdl_wait();
+  if constexpr (kGrouped) {
+    const size_t row0 = static_cast<size_t>(blockIdx.y) * kRows;
+    x += row0 * x_stride;
+    act += row0 * S;
+    sw += row0;
+  }
   extern __shared__ __align__(16) uint16_t sx[];
   const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
   if (static_cast<int>(blockIdx.x) == row_blocks) {
@@ -138,7 +144,7 @@ struct SharedAcc {
 // out[r][h] = bf16(fma(sw[r], dot, acc[r][h])).
 constexpr int kSharedAccMaxK = 16;  // routed slots per token the folded form stages
 
-template <int kRows, bool kFp8>
+template <int kRows, bool kFp8, bool kGrouped = false>
 __global__ void shared_down_accum_round_kernel(const uint16_t* __restrict__ act,
                                                size_t act_stride,
                                                const void* __restrict__ down_w,
@@ -147,6 +153,13 @@ __global__ void shared_down_accum_round_kernel(const uint16_t* __restrict__ act,
                                                SharedAcc src,
                                                uint16_t* __restrict__ out, int H, int S, int rs, int cs) {
   dgpp_pdl_wait();
+  if constexpr (kGrouped) {
+    const size_t row0 = static_cast<size_t>(blockIdx.y) * kRows;
+    act += row0 * act_stride;
+    sw += row0;
+    out += row0 * H;
+    src.row0 += static_cast<int>(row0);
+  }
   extern __shared__ __align__(16) uint16_t sx[];
   // The folded accumulation's inputs for this block's kWarps rows: the
   // slot contributions [kRows][K][kWarps] staged with the loads coalesced
@@ -446,7 +459,7 @@ void qwen_moe_shared_tail_decode_routed_fp8(const uint16_t* x, size_t x_stride, 
   check_fp8_grid(rs, cs, "qwen_moe_shared_tail_decode_routed_fp8");
   if (!x || !gate_p || !gate_s || !up_p || !up_s || !down_p || !down_s || !act || !sw || !out)
     throw std::invalid_argument("qwen_moe_shared_tail_decode_routed_fp8: null pointer");
-  if (tokens > 2 * gemv::kMaxRows)
+  if (tokens / gemv::kMaxRows > 65535)
     throw std::invalid_argument("qwen_moe_shared_tail_decode_routed_fp8: tokens beyond the decode rows");
   if (H <= 0 || H % 16 != 0 || S <= 0 || S % 16 != 0 || x_stride < static_cast<size_t>(H) ||
       !gemv::aligned16(x) || !gemv::aligned16(g) || !gemv::aligned16(gate_p) ||
@@ -458,7 +471,31 @@ void qwen_moe_shared_tail_decode_routed_fp8(const uint16_t* x, size_t x_stride, 
   a.contrib = contrib;
   a.weights = weights;
   a.top_k = top_k;
-  tail_rows<true>(x, x_stride, gate_p, gate_s, up_p, up_s, down_p, down_s, g, act, sw, a, out, tokens, H, S, stream, rs, cs);
+  if (tokens <= 2 * gemv::kMaxRows) {
+    tail_rows<true>(x, x_stride, gate_p, gate_s, up_p, up_s, down_p, down_s, g, act, sw, a, out, tokens, H, S, stream, rs, cs);
+    return;
+  }
+
+  // Independent four-row groups share launches, not accumulators. The tail
+  // uses the existing 1–3-row kernels so padding beyond the input is never read.
+  constexpr int rows = gemv::kMaxRows;
+  const int groups = tokens / rows;
+  const int row_blocks = (S + gemv::kWarps - 1) / gemv::kWarps;
+  const int down_blocks = (H + gemv::kWarps - 1) / gemv::kWarps;
+  shared_gate_up_swiglu_kernel<rows, true, true>
+      <<<dim3(row_blocks + 1, groups), gemv::kThreads, gemv::smem_bytes(rows, H), stream>>>(
+          x, x_stride, gate_p, gate_s, up_p, up_s, g, act, sw, rows, S, H, row_blocks, rs, cs);
+  DGPP_CUDA_OK(cudaGetLastError());
+  shared_down_accum_round_kernel<rows, true, true>
+      <<<dim3(down_blocks, groups), gemv::kThreads, gemv::smem_bytes(rows, S), stream>>>(
+          act, static_cast<size_t>(S), down_p, down_s, sw, a, out, H, S, rs, cs);
+  DGPP_CUDA_OK(cudaGetLastError());
+  const int first_tail = groups * rows;
+  if (first_tail < tokens)
+    tail_rows<true>(x + static_cast<size_t>(first_tail) * x_stride, x_stride, gate_p, gate_s, up_p,
+                    up_s, down_p, down_s, g, act + static_cast<size_t>(first_tail) * S, sw + first_tail,
+                    acc_rows(a, first_tail, H), out + static_cast<size_t>(first_tail) * H,
+                    tokens - first_tail, H, S, stream, rs, cs);
 }
 void qwen_moe_shared_down_decode_routed(const uint16_t* act, const uint16_t* down_w, const float* sw,
                                         const float* contrib, const float* weights, int top_k, uint16_t* out,

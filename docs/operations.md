@@ -7,6 +7,18 @@ Other model templates use the same launcher with their own memory and
 engine settings. See the [configuration reference](configuration.md) for
 settings, defaults and their effects.
 
+The [Muse Glimmer templates](model_cards/Muse-Glimmer-1.5-30B-NVFP4.md)
+use BF16 KV and the NVFP4 assistant checkpoint on every rank. Use native
+activations for Meta NVFP4. The [NVFP4A16 Hybrid](model_cards/Muse-Glimmer-1.5-30B-NVFP4.md#nvfp4a16-hybrid)
+templates select BF16 activations and lossless BF12 vocabulary storage.
+The two-bit screen selects proposals for target verification.
+Use `reasoning_effort` on chat requests. The template rejects
+`enable_thinking`.
+
+The [NemoChonk Flash template](model_cards/NemoChonk-Flash-422B-A24B-Preview.md)
+uses Mistral's consolidated shards and Tekken tokenizer. Allow room for
+a local resident image of about 66 GiB per rank during initial staging.
+
 For LoRA adapter loading or access to logits and activations, see
 [runtime adapters and research inference](runtime-adapters.md). Adapter serving
 uses `engine.runtime_adapters=true` and `engine.runtime_adapter_path`; the
@@ -154,8 +166,10 @@ says so and stays BF16). See the
 Qwen QSA uses the tensor-core warp kernel for prefills of at least 128 rows
 with supported head groups. To use the previous partial kernels for all
 prefills, launch with `DGPP_QSA_WARP=0`. The cluster launcher forwards this
-setting to every rank; restart the deployment to change it. Decode and
-shorter prefills retain their existing kernels in both modes.
+setting to every rank. Restart the deployment to change it. The flag
+controls the attention partials only. The sparse indexer chooses its
+scoring and selection kernels automatically. Decode and shorter prefills
+retain their existing kernels in both modes.
 
 ## Configure and start
 
@@ -197,6 +211,7 @@ its node.
 | `cluster_deepseek-v4.1-flash_mxfp4-fp8_w4.example.json` | DeepSeek-V4.1-Flash as shipped, four nodes, six request slots, DSpark depth 4 with the scheduled verify depth, the bounded prefill, 128K context |
 | `cluster_deepseek-v4.1-flash-1017_mxfp4-fp8_w4.example.json` | DeepSeek-V4.1-Flash-1017 (the refined weights, the same architecture) as shipped, the V4.1-Flash shape; the indexer budget is a key (`engine.index_topk`, the checkpoint's 512 as shipped, 2048 priced in the card) |
 | [`cluster_deepseek-v4.1-flash-1214_mxfp4-fp8_w4.example.json`](../deploy/cluster_deepseek-v4.1-flash-1214_mxfp4-fp8_w4.example.json) | DeepSeek-V4.1-Flash-1214 on four nodes with six slots, a shared 1M-token pool and adaptive DSpark up to depth 4. [Prepare the checkpoint](model_cards/DeepSeek-V4.1-Flash-1214.md#prepare-the-checkpoint) before starting. |
+| Avifenesh EXL3 2.8 bpw on [two](../deploy/cluster_deepseek-v4.1-flash-1214_exl3-2.8bpw_w2.example.json) or [four](../deploy/cluster_deepseek-v4.1-flash-1214_exl3-2.8bpw_w4.example.json) nodes | DeepSeek-V4.1-Flash-1214 with a shared 1M-token pool. Two nodes serve four slots at DSpark depth 0–7. Four nodes serve sixteen slots at depth 0–5. [Prepare the 1214 Engram source](model_cards/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw.md#prepare-the-checkpoint) before starting. |
 | `cluster_mimo-v2.6-flash_mxfp4-fp8_w{4,2}.example.json` | MiMo-V2.6-Flash as shipped (MXFP4 experts, fp8 dense, the BF16 matrices in their 12-bit form), four nodes with a 128K BF16 K/V pool or two nodes with a 256K K/V pool in the fp8 row form (`kv_dtype`), four request slots, MTP depth 1 |
 | `cluster_flint_fp8-nvfp4_w{1,2,4}.example.json` | Flint as shipped (the routed experts in the export's per-projection FP8 / NVFP4 formats, every BF16 matrix the GEMM interface serves in its 12-bit form), one, two or four nodes, a 512K BF16 K/V pool, eight request slots, no draft head (`mtp` off) |
 | `cluster_inkling-2-mini_nvfp4-mxfp8_w{1,2,4}.example.json` | Inkling 2 Mini as shipped (NVFP4 and MXFP8 routed experts under the checkpoint's activation recipe, the BF16 decode matrices in their 12-bit form), one, two or four nodes, the same matrices kept in BF16 for verify passes of several requests (`"bf12+bf16"`), a BF16 K/V pool of 384K, 768K or 1.5M tokens with one plane per layer visit and per draft layer, eight request slots, the bundled draft model with a scheduled verify depth, image inputs |

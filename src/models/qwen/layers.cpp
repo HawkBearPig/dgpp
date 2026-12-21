@@ -261,9 +261,9 @@ void qwen_mtp_hidden_projection(const QwenGemmWorkspace& g, const uint16_t* act,
 // ---- QwenGrSite -------------------------------------------------------------------
 
 QwenGrSite::QwenGrSite(const QwenGrResident& w, const QwenGemmWorkspace& gemm, int hc, int hidden,
-                       int lowrank, int max_tokens, float eps)
+                       int lowrank, int max_tokens, float eps, bool preserve_fp8_rows)
     : w_(w), g_(gemm), hc_(hc), hidden_(hidden), lowrank_(lowrank), max_tokens_(max_tokens),
-      eps_(eps) {
+      eps_(eps), preserve_fp8_rows_(preserve_fp8_rows) {
   if (!g_.gemm || !g_.ws) throw std::invalid_argument("QwenGrSite: GEMM workspace required");
   if (max_tokens_ <= 0) throw std::invalid_argument("QwenGrSite: max_tokens must be positive");
   const size_t M = static_cast<size_t>(max_tokens_), W = static_cast<size_t>(hc_) * hidden_;
@@ -358,13 +358,13 @@ QwenGrSite::PendingCombine QwenGrSite::defer_combine(uint16_t* r, const uint16_t
 }
 
 void QwenGrSite::mix(uint16_t* r, uint16_t* x, int tokens, cudaStream_t stream,
-                     const PendingCombine* pending) {
-  mix_rows(r, x, tokens, 0, stream, pending);
+                      const PendingCombine* pending, bool decode) {
+  mix_rows(r, x, tokens, 0, stream, pending, decode);
 }
 
 void QwenGrSite::mix_group(uint16_t* r, uint16_t* x, int tokens, int row0, cudaStream_t stream,
-                           const PendingCombine* pending) {
-  mix_rows(r, x, tokens, row0, stream, pending);
+                            const PendingCombine* pending, bool decode) {
+  mix_rows(r, x, tokens, row0, stream, pending, decode);
   if (!w_.inject || tokens <= 0) return;
   if (gate_forked_) {
     DGPP_CUDA_OK(cudaEventRecord(gate_join_, gate_side_));
@@ -378,7 +378,7 @@ void QwenGrSite::mix_group(uint16_t* r, uint16_t* x, int tokens, int row0, cudaS
 }
 
 void QwenGrSite::mix_rows(uint16_t* r, uint16_t* x, int tokens, int row0, cudaStream_t stream,
-                          const PendingCombine* pending) {
+                           const PendingCombine* pending, bool decode) {
   if (tokens <= 0) return;
   if (row0 < 0 || tokens > max_tokens_ - row0) throw std::invalid_argument("QwenGrSite: tokens exceed max_tokens");
   // Either form of the two projections (the checkpoint's BF16, or block FP8).
@@ -434,9 +434,13 @@ void QwenGrSite::mix_rows(uint16_t* r, uint16_t* x, int tokens, int row0, cudaSt
     else
       qwen_gr_act_up_bf16(t, lowrank_, hc_, w_.up, logits, hidden_, tokens, stream);
   } else {
-    const bool batched = tokens <= 8 && inject_fused() && fused_mix_ && !gate_side_only_;
+    const bool block_fp8 = dense_fp8 && w_.down_fp8.scale_block_rows == 128 && w_.down_fp8.scale_block_cols == 128;
+    const bool wide_exact = decode && preserve_fp8_rows_ && block_fp8 && mix_fused_ && !gate_side_only_ &&
+                            (!w_.inject || inject_fused());
+    const bool fused_rows = (tokens <= 8 || wide_exact) && fused_mix_;
+    const bool batched = fused_rows && inject_fused() && !gate_side_only_;
     const Bf12Matrix* pk = (batched && !dense_fp8) ? g_.gemm->bf12_lookup(w_.down) : nullptr;
-    if (norm_fold_ && batched && pk == nullptr) {
+    if (tokens <= 8 && norm_fold_ && batched && pk == nullptr) {
       // The batched decode rows' group norm staged into the down + inject
       // GEMV (2026-09-29; one block reduction for every (row, group):
       // bitwise the norm + down_inject chain); the previous site's combine
@@ -467,12 +471,17 @@ void QwenGrSite::mix_rows(uint16_t* r, uint16_t* x, int tokens, int row0, cudaSt
           qwen_gr_down_inject_bf16(rn, w_.down, t, lowrank_, w_.inject, gates, hc_, hidden_,
                                    tokens, stream);
         gates_ready_ = true;
+      } else if (preserve_fp8_rows_ && block_fp8 && !w_.inject && fused_rows) {
+        // The final mixer has no inject weights. Keep the scalar fused
+        // down projection's GEMV order instead of lowering to streaming MMA.
+        qwen_gr_down_inject_fp8(rn, w_.down_fp8.payload, w_.down_fp8.scales, t, lowrank_,
+                                nullptr, nullptr, hc_, hidden_, tokens, stream);
       } else {
         fork_gate_dots(stream, tokens, row0);
         gemm_dense(g_, rn, W, w_.down, w_.down_fp8, t, GemmOut::BF16, tokens, lowrank_, W, stream);
       }
     }
-    if (tokens <= 8 && fused_mix_) {
+    if (fused_rows) {
       // The batched decode rows' up GEMV with the gate activation folded
       // into its staging and the mix into its epilogue (kernels/qwen_gr
       // act_up_mix: bitwise gate_act + the GEMV + mix_finish) — two launches
@@ -1013,12 +1022,29 @@ void QwenQsaLayer::attend_rows(int tokens, const QwenQsaRows& rows, QwenQsaCache
   }
   // Score only rows that need a selection, then expand pools and attend.
   // Prefill positions are fixed here; decode graph positions can grow on replay.
-  qsa_index_score(index_query, static_cast<int64_t>(idx_heads_) * Di, d_req, d_pos, T, cache.block_tables,
-                  cache.blocks_per_request, cache.index_cache, pools_per_block, idx_heads_, Di,
-                  kpool_, keys_ws_, max_pools_, stream, rows.decode ? -1 : (rows.pos0 + T) / kpool_,
-                  select_k_);
-  qsa_select_from_keys(keys_ws_, max_pools_, d_pos, T, select_k_, kpool_, max_selected_, topk_,
-                       counts_, stream);
+  const int64_t visible_pools = rows.decode ? -1 : (rows.pos0 + T) / kpool_;
+  if (!rows.decode && T >= 128 && visible_pools > select_k_) {
+    const bool pair_queries = T >= 1024 && visible_pools >= 8192;
+    // The compact scores occupy half the original per-row key budget. At
+    // long prefixes the exact partition finalists fit in the remaining space.
+    uint64_t* candidates = nullptr;
+    if (T >= 1024 && visible_pools >= 65536) {
+      const size_t score_words = (static_cast<size_t>(T) * visible_pools + 1) / 2;
+      const size_t candidate_words = static_cast<size_t>(T) * qsa_prefill_candidate_stride(visible_pools, select_k_);
+      if (score_words + candidate_words <= static_cast<size_t>(max_tokens_) * max_pools_)
+        candidates = keys_ws_ + score_words;
+    }
+    qsa_prefill_index(index_query, static_cast<int64_t>(idx_heads_) * Di, d_req, d_pos, T, cache.block_tables,
+                      cache.blocks_per_request, cache.index_cache, pools_per_block, idx_heads_, Di,
+                      kpool_, reinterpret_cast<uint32_t*>(keys_ws_), visible_pools, select_k_,
+                      max_selected_, topk_, counts_, stream, pair_queries, candidates);
+  } else {
+    qsa_index_score(index_query, static_cast<int64_t>(idx_heads_) * Di, d_req, d_pos, T, cache.block_tables,
+                    cache.blocks_per_request, cache.index_cache, pools_per_block, idx_heads_, Di,
+                    kpool_, keys_ws_, max_pools_, stream, visible_pools, select_k_);
+    qsa_select_from_keys(keys_ws_, max_pools_, d_pos, T, select_k_, kpool_, max_selected_, topk_,
+                         counts_, stream);
+  }
   // Small grids do not amortize the wider head group. Keep decode/verify and
   // short prefills on their existing kernel; both paths use identical arithmetic.
   // Long prefill walks take the one-warp tensor-core kernel

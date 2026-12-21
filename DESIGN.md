@@ -1,11 +1,21 @@
 # DGPP Engine Design
 
 This document describes the implemented serving architecture. The
-shared runtime supports the GLM, Qwen, DeepSeek, MiMo, MiniMax, Flint, Inkling 2 and Dory architectures listed
+shared runtime supports the GLM, Qwen, DeepSeek, MiMo, MiniMax, Flint, Inkling 2, Muse Glimmer, NemoChonk Flash and Dory architectures listed
 in the [supported-model guide](README.md), with resident loading, tensor
 parallelism, decode graphs, sampling, prefix caching and speculative decoding.
 World size and memory requirements depend on the model
 and configuration.
+
+[Muse Glimmer](docs/muse_glimmer_plan.md) shards the dense MLP and the
+query heads. At TP4 each pair of ranks replicates one KV head. The
+residual branches reduce before their centered post-norm. The assistant
+reads the resulting layer outputs and shares the target's paged block
+table. Its candidate screen has no role in target scoring.
+The [NVFP4A16 Hybrid](docs/muse_glimmer_plan.md#nvfp4a16-hybrid)
+retains separate multipliers within the combined attention projection.
+It uses BF16 activations and shares the losslessly packed embedding and
+vocabulary-sharded output head with the assistant.
 
 The attention, weight-placement and state examples below describe
 GLM-5.3-Flash unless another family is named. Qwen's GDN/QSA/GR/PLE
@@ -26,14 +36,25 @@ Qwen's QSA indexer preserves its FP32 scoring order and deterministic
 score/pool tie rule. Rows whose visible pools fit the selection budget emit
 all visible tokens directly, including the incomplete tail, without scoring
 or sorting keys. Compression and ring updates still run so later rows can
-select from the full history. Other rows use exact radix selection above
-2048 pools and streaming top-k below it, expanding sorted pool ids with the
-existing workspace and captured graph shape.
+select from the full history. The streaming top-k merge uses a bitonic
+network of width `2 * select_k`, so it requires a power-of-two budget.
+Selection uses radix for other budgets or more than 2,048 keys. This rule
+also applies when a long row's partition candidates fit in one tile.
 
 Prefill scoring launches only enough pool stripes to cover the chunk's final
 position, including cached history, and omits the launch when the whole chunk
-fits the selection budget. Decode and verify keep the full workspace grid;
-each row decides whether to score from its device position on every replay.
+fits the selection budget. At 128 rows or more, prefill stores a 32-bit
+score per pool and reconstructs the full key from the score and pool index.
+For chunks of at least 1,024 rows, adjacent queries from the same request
+share loads over their common history starting at 8,192 visible pools.
+Starting at 65,536 pools, those chunks also use partitioned selection
+when the remaining workspace fits the candidates. Each 16,384-pool
+partition contributes up to `select_k` keys to the final merge.
+Every discarded key already has at least `select_k` better keys in its
+partition, so the merge preserves the global top-k.
+
+Decode and verify keep the full workspace grid. Each row decides whether
+to score from its device position on every replay.
 This shared BF16 QSA path applies to FP8, NVFP4 and AutoRound int4 experts,
 including FP8 dense projections. The
 launch and selection validation
@@ -491,10 +512,14 @@ reach every peer through one device, so a single-lane world can name the
 device for a peer (`DGPP_ROCE_PEER_DEVICES`), and that peer's queue pairs
 are created there instead of on the lane's device. Every rank recognises
 such a world in the rendezvous table, where a rank's endpoints carry more
-than one GID, and paces its bulk queue pairs for one PCIe function and the
-busiest cut: 28.3 Gb/s on a chain of four Sparks, 14.2 on a chain of five
-(where the center card forwards the six-QP bisection cut), and 42.5 on a
-ring of four or five.
+than one GID. On a 200 Gb/s link, the bus divides 85% of one PCIe function's
+100 Gb/s share among the bulk queue pairs. A chain of four Sparks divides
+that budget among three peers on an end port. On a ring of four or five,
+the busiest cable carries the adjacent pair and two forwarded pairs per
+direction. Both layouts give 28.3 Gb/s per queue pair. The middle cable of
+a five-node chain and the busiest possible cable of a six-node ring carry
+six pairs per direction, giving 14.2 Gb/s. Ring pacing assumes symmetric
+shortest paths, including either route for each pair of opposite nodes.
 
 Receive protocol for slot `S`:
 

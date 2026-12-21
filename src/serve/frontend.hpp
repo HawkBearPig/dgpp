@@ -123,6 +123,8 @@ class TextFrontend : public ModelFrontend {
     for (const minijson::Member& m : globals.members()) {
       members.emplace_back(m.key, dgpp::text::Value::from_minijson(m.value));
     }
+    if (markers_.glimmer_message.available())
+      members.emplace_back("bos_token", dgpp::text::Value::string_value("<|begin_of_text|>"));
     members.emplace_back("add_generation_prompt",
                          dgpp::text::Value::boolean(true));
     return tpl_->render(dgpp::text::Value::map_value(std::move(members)));
@@ -156,9 +158,13 @@ class TextFrontend : public ModelFrontend {
 class Dsv41Frontend : public ModelFrontend {
  public:
   using Encoding = dgpp::text::Dsv41Prompt::Encoding;
-  explicit Dsv41Frontend(const dgpp::text::Tokenizer* tok, Encoding encoding = Encoding::kLegacy)
-      : tok_(tok), encoding_(encoding) {
+  explicit Dsv41Frontend(const dgpp::text::Tokenizer* tok, Encoding encoding = Encoding::kLegacy,
+                         int64_t image_token = -1)
+      : tok_(tok), encoding_(encoding), images_(image_token >= 0) {
     if (tok_ == nullptr) throw std::invalid_argument("Dsv41Frontend: the tokenizer must be loaded");
+    if (images_ && (encoding != Encoding::kLiteral ||
+                    tok_->encode(text::Dsv41Prompt::kImage) != std::vector<int64_t>{image_token}))
+      throw std::invalid_argument("Dsv41Frontend: image marker does not match the 1214 tokenizer");
     markers_ = dgpp::text::ChatMarkers::from_tokenizer(*tok_);
   }
   std::vector<int64_t> encode_text(std::string_view text) const override { return tok_->encode(text); }
@@ -169,9 +175,8 @@ class Dsv41Frontend : public ModelFrontend {
   std::string render_chat(const minijson::Value& globals) const override {
     return dgpp::text::Dsv41Prompt::render(globals, encoding_);
   }
-  ChatInput prepare_chat(const minijson::Value& globals) const override {
-    return {dgpp::text::Dsv41Prompt::encode(*tok_, globals, encoding_), {}};
-  }
+  bool supports_images() const override { return images_; }
+  ChatInput prepare_chat(const minijson::Value& globals) const override;
   dgpp::text::ChatMarkers markers() const override { return markers_; }
   std::vector<int64_t> boundary_token_ids() const override {
     std::vector<int64_t> ids;
@@ -182,6 +187,7 @@ class Dsv41Frontend : public ModelFrontend {
  private:
   const dgpp::text::Tokenizer* tok_;
   Encoding encoding_;
+  bool images_;
   dgpp::text::ChatMarkers markers_;
 };
 

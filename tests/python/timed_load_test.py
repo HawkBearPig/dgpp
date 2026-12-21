@@ -2,6 +2,7 @@
 """Counter publication regressions, with a fake clock and a local SSE fixture."""
 from contextlib import ExitStack, contextmanager, redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import hashlib
 import io
 import json
 import os
@@ -16,6 +17,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 import timed_load
+import serve_c1_probe
 
 
 def snapshot(prompts=10, tokens=100, **changes):
@@ -131,6 +133,32 @@ class ReconciliationTest(unittest.TestCase):
         phase.assert_not_called()
         self.assertEqual(reports, [])
 
+    def test_phase_reports_draft_position_deltas_with_variable_depth(self):
+        def phase(*args):
+            args[-1].append({"concurrency": 4, "requests": self.requests})
+            return 42
+        prev = dict(depth=3, num_draft_tokens_per_pos_total=[40, 31, 27],
+                    num_accepted_tokens_per_pos_total=[36, 21, 15])
+        cur = dict(depth=3, num_draft_tokens_per_pos_total=[160, 91, 27],
+                   num_accepted_tokens_per_pos_total=[104, 52, 15])
+        self.reads(dict(self.before, spec_decode=prev), dict(self.done, spec_decode=cur))
+        reports = []
+        with patch.object(timed_load.serve_load, "phase", side_effect=phase), redirect_stdout(io.StringIO()) as log:
+            timed_load.TimedLoad().phase("host", 1, "model", 4, 320, False, 0, reports=reports)
+        self.assertEqual(reports[0]["engine"]["spec_decode"], {"attempts": [120, 60, 0], "accepts": [68, 31, 0]})
+        self.assertIn("p1 68/120 p2 31/60", log.getvalue())
+        self.assertNotIn("p3 0/0", log.getvalue())
+
+    def test_draft_counts_require_compatible_counters(self):
+        plain = {"spec_decode": {"depth": 0}}
+        self.assertIsNone(timed_load.draft_counts(plain, plain))
+        prev = dict(depth=1, num_draft_tokens_per_pos_total=[50], num_accepted_tokens_per_pos_total=[25])
+        for cur in (plain["spec_decode"], dict(prev, num_draft_tokens_per_pos_total=[]),
+                    dict(prev, num_accepted_tokens_per_pos_total=[24]),
+                    dict(prev, num_accepted_tokens_per_pos_total=[26])):
+            with self.subTest(cur=cur), self.assertRaises(RuntimeError):
+                timed_load.draft_counts({"spec_decode": prev}, {"spec_decode": cur})
+
     def test_unreconciled_phase_does_not_append_a_result(self):
         def phase(*args):
             args[-1].append({"concurrency": 4, "requests": self.requests})
@@ -220,8 +248,17 @@ def serving_fixture(delayed, isolation_change=None, require_default_thinking=Fal
                 m["prompt_tokens"] += 20
                 m["prompt_tokens_computed"] += 20
                 state["pending_reads"] = 2 if delayed else 0
+            if self.path == "/v1/completions":
+                prompt = request["prompt"]
+                if prompt.endswith("```json\n"):
+                    text = '[{"country": "Italy"}, {"country": "Spain"}, {"country": "G'
+                elif prompt.startswith('"""'):
+                    text = "def parse(stream):\n    return list(stream)"
+                output = {"text": text}
+            else:
+                output = {"delta": {"content": text}}
             events = [
-                {"choices": [{"delta": {"content": text}, "finish_reason": None}]},
+                {"choices": [{**output, "finish_reason": None}]},
                 {"choices": [{"delta": {}, "finish_reason": "length"}],
                  "usage": {"prompt_tokens": 20, "completion_tokens": tokens}},
             ]
@@ -240,6 +277,114 @@ def serving_fixture(delayed, isolation_change=None, require_default_thinking=Fal
 
 
 class TimedLoadCliTest(unittest.TestCase):
+    def test_glimmer_fallback_prefills_a_visible_recipient(self):
+        client = timed_load.serve_load
+        for model in client.GLIMMER_MODELS:
+            with serving_fixture(False, require_default_thinking=True) as (port, state):
+                task = client.CLASSES["prose"][2]
+                result = {}
+                client.stream_one("127.0.0.1", port, model, task, 256, False,
+                                  result, prompt_class="prose")
+                body, = state["requests"]
+                self.assertEqual(body["prompt"],
+                                 f"<|begin_of_text|><|start|>user<|message|>{task}\n\n"
+                                 "Write at least 500 words.<|eot|><|start|>assistant to=user<|message|>")
+                self.assertEqual(body["max_tokens"], 256)
+                self.assertNotIn("stop", body)
+                for label in ("prose", "math", "chat"):
+                    self.assertEqual(body["prompt"], client.completion_prompt(label, task, model))
+                for label in ("json", "code"):
+                    self.assertEqual(client.completion_prompt(label, task, model),
+                                     client.completion_prompt(label, task))
+                for header in ("### Instruction", "### Response (at least 500 words)",
+                               "<|start|>assistant to=self<|message|>"):
+                    text = f"Answer.\n\n{header}\nAnother turn."
+                    with self.assertRaisesRegex(RuntimeError, "another turn"):
+                        client.check_class_output("prose", dict(result, content=text, text=text))
+
+    def test_c1_probe_uses_the_same_code_fallback(self):
+        with serving_fixture(False, require_default_thinking=True) as (port, state):
+            task = timed_load.serve_load.CLASSES["code"][0]
+            sample = serve_c1_probe.measure("127.0.0.1", port, "fixture", task, 256, prompt_class="code")
+            self.assertEqual(state["requests"][0]["prompt"], timed_load.serve_load.completion_prompt("code", task))
+            self.assertEqual(sample["decode_tokens"], 255)
+
+    def test_code_class_uses_python_completion_at_the_standard_cap(self):
+        client = timed_load.serve_load
+        avifenesh = "Avifenesh/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw"
+        cases = (
+            (avifenesh, "code", False, True),
+            (avifenesh, "prose", False, False),
+            (avifenesh, "code", True, False),
+            ("Qwen4-35B-A3B", "code", False, True),
+            ("Qwen4-35B-A3B", "prose", False, False),
+            ("Qwen4-35B-A3B", "code", True, False),
+            ("fixture", "code", False, False),
+        )
+        with serving_fixture(False) as (port, state):
+            for model, label, think, completion in cases:
+                task = client.CLASSES[label][0]
+                result = {}
+                client.stream_one("127.0.0.1", port, model, task, 256, think, result, prompt_class=label)
+                self.assertNotIn("error", result)
+                self.assertFalse(result["thinking_switch_unsupported"])
+                body = state["requests"][-1]
+                self.assertEqual(body["max_tokens"], 256)
+                if completion:
+                    self.assertEqual(result["endpoint"], "/v1/completions")
+                    self.assertNotIn("messages", body)
+                    self.assertNotIn("chat_template_kwargs", body)
+                    self.assertEqual(body["prompt"], client.completion_prompt("code", task))
+                    self.assertEqual(result["prompt_sha256"], hashlib.sha256(body["prompt"].encode()).hexdigest())
+                    client.check_class_output(label, result)
+                else:
+                    self.assertEqual(result["endpoint"], "/v1/chat/completions")
+                    self.assertEqual(body["messages"][0]["content"], task)
+            self.assertEqual(len(state["requests"]), len(cases))
+
+    def test_code_fallback_prefills_the_task_and_measures_only_generated_source(self):
+        with tempfile.TemporaryDirectory() as directory, serving_fixture(False, require_default_thinking=True) as (port, state):
+            output = Path(directory) / "code.json"
+            result = subprocess.run([
+                sys.executable, str(ROOT / "scripts/timed_load.py"), "127.0.0.1", str(port),
+                "--warm", "0", "--concurrency", "1", "--classes", "code", "--max-tokens", "256",
+                "--json-out", str(output)], cwd=directory, text=True, capture_output=True, timeout=20)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            body, = state["requests"]
+            self.assertNotIn("messages", body)
+            self.assertNotIn("chat_template_kwargs", body)
+            task = timed_load.serve_load.CLASSES["code"][0]
+            self.assertEqual(body["prompt"], f'"""{task}"""\n\nfrom __future__ import annotations\n\n')
+            phase, = json.loads(output.read_text())["phases"]
+            request, = phase["requests"]
+            self.assertEqual(request["endpoint"], "/v1/completions")
+            self.assertTrue(request["thinking_switch_unsupported"])
+            self.assertFalse(request["thinking"])
+            self.assertEqual(request["prompt_sha256"], hashlib.sha256(body["prompt"].encode()).hexdigest())
+            self.assertEqual(request["content"], "def parse(stream):\n    return list(stream)")
+            self.assertEqual(phase["engine"]["decode_tokens"], 255)
+
+    def test_every_class_falls_back_to_visible_completion_and_hashes_the_wire_prompt(self):
+        with tempfile.TemporaryDirectory() as directory, serving_fixture(False, require_default_thinking=True) as (port, state):
+            output = Path(directory) / "classes.json"
+            result = subprocess.run([
+                sys.executable, str(ROOT / "scripts/timed_load.py"), "127.0.0.1", str(port),
+                "--warm", "0", "--classes", "all", "--concurrency", "1", "--max-tokens", "256",
+                "--json-out", str(output)], cwd=directory, text=True, capture_output=True, timeout=20)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            report = json.loads(output.read_text())
+            self.assertFalse(report["thinking"])
+            self.assertEqual(len(state["requests"]), 5)
+            for body, phase in zip(state["requests"], report["phases"], strict=True):
+                request, = phase["requests"]
+                self.assertEqual(request["endpoint"], "/v1/completions")
+                self.assertIn(timed_load.serve_load.CLASSES[phase["class"]][0], body["prompt"])
+                self.assertEqual(request["prompt_sha256"], hashlib.sha256(body["prompt"].encode()).hexdigest())
+                self.assertEqual(phase["engine"]["decode_tokens"], 255)
+                if phase["class"] == "json":
+                    self.assertTrue(body["prompt"].endswith("```json\n"))
+                    self.assertTrue(request["content"].startswith('[{"country"'))
+
     def test_mixed_sweep_without_warmup_or_isolation(self):
         for flags in ([], ["--isolation", "1"]):
             with tempfile.TemporaryDirectory() as directory:

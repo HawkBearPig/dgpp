@@ -1507,8 +1507,8 @@ DGPP_TEST(dsa_listed_attention_rows_do_not_depend_on_the_rows_beside_them) {
 // Vary only the leading dimension of the index list. The padded list
 // forces the general multi-tile implementation for the same quantized
 // keys. Compare every group before the finish, including empty splits.
-DGPP_TEST(dsa_grouped_listed_one_tile_matches_general) {
-  constexpr int rows = 23, heads = 16, width = 512, block = 128, pages = 4, seq = pages * block;
+static void check_grouped_listed_one_tile(int heads) {
+  constexpr int rows = 23, width = 512, block = 128, pages = 4, seq = pages * block;
   const auto q = random_bf16_bits(734, rows * heads * width, -2, 1);
   const auto kv = random_bf16_bits(735, 2 * seq * width, -2, 1);
   const int32_t table[2 * pages] = {3, 7, 0, 2, 1, 6, 4, 5};
@@ -1540,8 +1540,8 @@ DGPP_TEST(dsa_grouped_listed_one_tile_matches_general) {
     const size_t n = rows * splits * heads, ng = n / kAttnSplitGroup;
     DevBuf dm(n * 4), dl(n * 4), dc(n * width * 4);
     DevBuf mg(ng * 4), lg(ng * 4), cg(ng * width * 4),
-        tickets(((rows + 1) / 2) * (splits / kAttnSplitGroup) * 4);
-    DGPP_CUDA_OK(cudaMemset(tickets.p, 0, ((rows + 1) / 2) * (splits / kAttnSplitGroup) * 4));
+        tickets(((rows * heads + 31) / 32) * (splits / kAttnSplitGroup) * 4);
+    DGPP_CUDA_OK(cudaMemset(tickets.p, 0, ((rows * heads + 31) / 32) * (splits / kAttnSplitGroup) * 4));
     auto run = [&](int batch, int stride, int poison) {
       std::vector<int32_t> indices(batch * stride, -1);
       for (int i = 0; i < batch; ++i)
@@ -1567,12 +1567,16 @@ DGPP_TEST(dsa_grouped_listed_one_tile_matches_general) {
       cg.download(out.data() + groups * 2, groups * width * 4);
       return out;
     };
-    for (int batch : {2, 3, rows}) {
+    for (int batch : {2, 3, 4, 7, rows}) {
       const auto ref = run(batch, limit + 1, 0xfa);
       const auto got = run(batch, limit, 0xab);
       require_bitwise("one-tile grouped listed attention", ref.data(), got.data(), got.size() * 4);
     }
   }
+}
+
+DGPP_TEST(dsa_grouped_listed_one_tile_matches_general) {
+  for (int heads : {16, 32}) check_grouped_listed_one_tile(heads);
 }
 
 // The listed kernel's split groups (2026-10-23, kAttnSplitGroup): eight
@@ -4960,8 +4964,8 @@ DGPP_TEST(dsa_listed_attention_from_the_staged_copy_is_the_listed_attention) {
     throw std::runtime_error("staged listed attention: a bf16 cache was not declined");
 }
 
-DGPP_TEST(dsa_compensated_prefill_matches_fp64) {
-  constexpr int heads = 16, kv = 512, keys = 512, rows = 6;
+static void check_compensated_prefill(int heads) {
+  constexpr int kv = 512, keys = 512, rows = 6;
   constexpr auto format = LatentFormat::kFp4Block;
   constexpr float scale = 0.0441941738f;
   const size_t stride = latent_row_bytes(format, kv);
@@ -4985,7 +4989,7 @@ DGPP_TEST(dsa_compensated_prefill_matches_fp64) {
   dcnt.upload(counts.data(), rows * 4);
   DevBuf stage(dsa_attn_stage_bytes(keys, keys, kv));
   DGPP_CUDA_OK(cudaMemset(stage.p, 0, keys / 8));
-  constexpr int parts = rows * heads;
+  const int parts = rows * heads;
   DevBuf dm(parts * 4), dl(parts * 4), dc(parts * kv * 4);
   const auto* zero = static_cast<const int32_t*>(dri.p);
   if (!dsa_attn_listed_staged(dq.p, dcache.p, 0, zero, static_cast<const int32_t*>(dlist.p), keys,
@@ -5023,6 +5027,10 @@ DGPP_TEST(dsa_compensated_prefill_matches_fp64) {
     }
   }
   if (!(std::sqrt(ss / norm) < 2e-5)) throw std::runtime_error("compensated attention exceeded FP64 error budget");
+}
+
+DGPP_TEST(dsa_compensated_prefill_matches_fp64) {
+  for (int heads : {16, 32}) check_compensated_prefill(heads);
 }
 
 // Exercise every finite nonnegative e4m3 block-scale code and every e2m1

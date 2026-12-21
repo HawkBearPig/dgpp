@@ -134,6 +134,7 @@ struct WorldSettings {
   int64_t kv_capacity = 0;
   std::string kv_dtype = "bf16";  // the latent cache's format
   std::string ngram_table = "resident";  // the Qwen n-gram table's residency
+  bool qwen4_fp8_batch_parity = false;
   std::string fp8_head = "gemv";         // Qwen head: gemv | mma (opt-in)
   std::string draft_head = "exact";      // the MTP draft head's read: exact | screen (2026-10-13)
   int draft_head_blocks = 32;            // the screen's candidate cap in 128-row blocks

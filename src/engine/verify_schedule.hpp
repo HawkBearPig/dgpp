@@ -38,7 +38,9 @@
 // Confidence is replicated across ranks and lambda is a scalar the caller keeps
 // identical on every rank, so all ranks derive the same k.
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstdint>
 #include <optional>
 #include <span>
 #include <vector>
@@ -51,6 +53,27 @@ namespace dgpp {
 inline float verify_reservation_lambda(float base_ms, float row_ms) {
   const float t = base_ms + row_ms;
   return t > 0.f ? 1.f / t : 0.f;
+}
+
+// A drawn token's own log probability cannot decide whether to test
+// that token. Conditioning the ratio test on a favorable draw changes
+// its proposal distribution. Use only completed passes of this request.
+// Position i counts whole prefixes surviving through i, among passes
+// that tested i. Smooth each fraction with one success and one failure.
+// Different sample sizes can give increasing fractions, so clamp them
+// before converting to the conditional logits used by both schedulers.
+template <size_t N>
+inline std::array<float, N> sampled_history_logits(const std::array<uint64_t, N>& attempts,
+                                                   const std::array<uint64_t, N>& accepts) {
+  std::array<float, N> logits{};
+  double previous = 1.;
+  for (size_t i = 0; i < N; ++i) {
+    const double survival = std::min(previous, (accepts[i] + 1.) / (attempts[i] + 2.));
+    const double conditional = std::clamp(survival / previous, 1e-7, 1. - 1e-7);
+    logits[i] = static_cast<float>(std::log(conditional / (1. - conditional)));
+    previous = survival;
+  }
+  return logits;
 }
 
 // conf_logit: [block] the block's per-position confidence logits (replicated
@@ -368,9 +391,14 @@ inline int scheduled_verify_rows_batch(const float* const* conf_logit, int slots
 // their respective schedules so fresh requests can verify whole blocks.
 inline std::vector<int> verify_rows_totals(int requests, int depth, int max_rows) {
   static constexpr int kTotals[] = {0, 1, 2, 3, 4, 6, 7, 8, 10, 14, 21, 28, 35, 42, 49, 56};
+  // Include every full three-draft batch (2, 3, 4, 6, 8 requests).
+  // Small totals also cover a batch whose last few requests are draining.
+  static constexpr int kThree[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 14, 16, 18, 20, 22, 24};
   static constexpr int kFive[] = {0, 1, 2, 3, 4, 5, 6, 8, 10, 15, 20, 25, 30, 35, 40};
   const int most = std::min(requests * depth, max_rows - requests);
-  const std::span<const int> totals = depth == 5 ? std::span<const int>(kFive) : std::span<const int>(kTotals);
+  std::span<const int> totals = kTotals;
+  if (depth == 5) totals = kFive;
+  if (depth == 3 && requests <= 8) totals = kThree;
   return {totals.begin(), std::upper_bound(totals.begin(), totals.end(), most)};
 }
 
@@ -401,16 +429,19 @@ struct VerifyGraphIds {
 // depth. The families are those of an engine whose slots' whole blocks fit
 // its decode rows: 2, 3, 4, 6, 8 and 12 slots under the batch's width, and
 // that width. `options`: the scheduled depth options, the full block among
-// them (1: no schedule).
+// them (1: no schedule). A compact family can also map a single active
+// request in any physical slot to its one-request graph.
 // `shared_rows` (optional): how many of them are the per-request variants,
 // a family's graph for one total of verify rows shared out by request. They
 // hold less than the others (the memory plan sizes the two kinds apart).
 inline int scheduled_graph_variants(int slots, int depth, int max_rows, int options, bool per_request,
-                                    int* shared_rows = nullptr, bool reuse_graphs = false) {
+                                    int* shared_rows = nullptr, bool reuse_graphs = false,
+                                    bool singleton = false) {
   const int rows_per_request = 1 + depth;
   const int batch_slots = std::min(slots, max_rows / std::max(1, rows_per_request));
   std::vector<int> families;
   if (batch_slots >= 2) {
+    if (singleton) families.push_back(1);
     for (const int k : {2, 3, 4, 6, 8, 12})
       if (k < batch_slots) families.push_back(k);
     families.push_back(batch_slots);
@@ -432,10 +463,11 @@ inline int scheduled_graph_variants(int slots, int depth, int max_rows, int opti
 // ran beside a prefill group): one or two per batch family at every depth
 // option. They hold far less than a whole pass, so the memory plan sizes
 // them apart.
-inline int scheduled_mixed_graph_variants(int slots, int depth, int max_rows, int options, bool reuse_graphs = false) {
+inline int scheduled_mixed_graph_variants(int slots, int depth, int max_rows, int options, bool reuse_graphs = false,
+                                          bool singleton = false) {
   const int rows_per_request = 1 + depth;
   const int batch_slots = std::min(slots, max_rows / std::max(1, rows_per_request));
-  int families = batch_slots >= 2 ? 1 : 0;
+  int families = batch_slots >= 2 ? 1 + int(singleton) : 0;
   for (const int k : {2, 3, 4, 6, 8, 12})
     if (batch_slots >= 2 && k < batch_slots) ++families;
   return (reuse_graphs ? 1 : 2) * families * std::max(1, options);

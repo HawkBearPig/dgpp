@@ -7,6 +7,7 @@
 #include "common/cuda_check.hpp"
 #include "kernels/mxfp8_gemm.hpp"
 #include "kernels/pdl.cuh"
+#include "kernels/mxfp8_scale.cuh"
 
 namespace dgpp {
 namespace {
@@ -20,7 +21,9 @@ struct Tile {
   static constexpr int stride = bk + 16;
 };
 
-template <bool SwiGLU>
+enum class Activation { None, SwiGLU, SoftCappedRelu2 };
+
+template <Activation Act>
 __global__ void mxfp8_quantize_kernel(const uint16_t* x, size_t stride, int k, uint8_t* codes,
                                       uint8_t* scales, const uint16_t* up = nullptr,
                                       float alpha = 0.f, float limit = 0.f) {
@@ -33,7 +36,15 @@ __global__ void mxfp8_quantize_kernel(const uint16_t* x, size_t stride, int k, u
       *reinterpret_cast<const uint2*>(x + static_cast<size_t>(row) * stride + column);
   float values[4] = {__uint_as_float(bits.x << 16), __uint_as_float(bits.x & 0xffff0000u),
                      __uint_as_float(bits.y << 16), __uint_as_float(bits.y & 0xffff0000u)};
-  if constexpr (SwiGLU) {
+  if constexpr (Act == Activation::SoftCappedRelu2) {
+    // Preserve the BF16 value that the standalone activation stores
+    // before calculating the maximum of each 32-value group.
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const float y = 16.f * tanhf(fmaxf(values[i], 0.f) / 16.f);
+      values[i] = __bfloat162float(__float2bfloat16_rn(y * y));
+    }
+  } else if constexpr (Act == Activation::SwiGLU) {
     // Pinned SGLang fused producer: gate * sigmoid(alpha * gate), followed
     // by (up + 1), BF16 rounding, then MXFP8. Keep Triton's exp2/div.full
     // evaluation, rather than substituting g / (1 + expf(-alpha * g)).
@@ -52,27 +63,8 @@ __global__ void mxfp8_quantize_kernel(const uint16_t* x, size_t stride, int k, u
           __fmul_rn(__fmul_rn(g, sigmoid), __fadd_rn(u, 1.f))));
     }
   }
-  float maximum =
-      fmaxf(fmaxf(fabsf(values[0]), fabsf(values[1])), fmaxf(fabsf(values[2]), fabsf(values[3])));
-  const unsigned active = __activemask();
-#pragma unroll
-  for (int offset = 4; offset; offset >>= 1)
-    maximum = fmaxf(maximum, __shfl_xor_sync(active, maximum, offset, 8));
-  // Exactly ceil(log2(amax / 448)) from IEEE bits, without log2 rounding
-  // at the exponent boundary. Zero groups use scale byte zero and zero codes.
-  const int biased = static_cast<int>((__float_as_uint(maximum) >> 23) & 255);
-  const float threshold = __uint_as_float((static_cast<unsigned>(biased) << 23) | 0x600000u);
-  const int exponent = max(-127, biased - 135 + (maximum > threshold));
-  const float inverse = __uint_as_float(static_cast<unsigned>(127 - exponent) << 23);
-  const uint16_t lo = __nv_cvt_float2_to_fp8x2(
-      make_float2(values[0] * inverse, values[1] * inverse), __NV_SATFINITE, __NV_E4M3);
-  const uint16_t hi = __nv_cvt_float2_to_fp8x2(
-      make_float2(values[2] * inverse, values[3] * inverse), __NV_SATFINITE, __NV_E4M3);
-  *reinterpret_cast<uint32_t*>(codes + static_cast<size_t>(row) * k + column) =
-      static_cast<uint32_t>(lo) | (static_cast<uint32_t>(hi) << 16);
-  if ((threadIdx.x & 7) == 0)
-    scales[static_cast<size_t>(row) * (k / 32) + column / 32] =
-        static_cast<uint8_t>(exponent + 127);
+  const size_t offset = static_cast<size_t>(row) * k + column;
+  store_mxfp8_group4(values, codes + offset, scales + offset / 32);
 }
 
 __device__ __forceinline__ void copy16(void* dst, const void* src, bool valid) {
@@ -241,15 +233,26 @@ void dispatch(const uint8_t* a, const uint8_t* as, const uint8_t* w, const uint8
 }
 }  // namespace
 
-void launch_mxfp8_quantize_rows(const uint16_t* x, size_t stride, int rows, int k, uint8_t* codes,
-                                uint8_t* scales, cudaStream_t stream) {
+template <Activation Act>
+static void quantize_rows(const uint16_t* x, size_t stride, int rows, int k, uint8_t* codes,
+                          uint8_t* scales, cudaStream_t stream) {
   if (rows <= 0) return;
   if (k <= 0 || k % 32 || stride < static_cast<size_t>(k) || stride % 4)
     throw std::invalid_argument("MXFP8 quantize: requires 32-wide groups and aligned input rows");
   const dim3 grid(static_cast<unsigned>((k + 4 * kThreads - 1) / (4 * kThreads)),
                   static_cast<unsigned>(rows));
-  mxfp8_quantize_kernel<false><<<grid, kThreads, 0, stream>>>(x, stride, k, codes, scales);
+  mxfp8_quantize_kernel<Act><<<grid, kThreads, 0, stream>>>(x, stride, k, codes, scales);
   DGPP_CUDA_OK(cudaGetLastError());
+}
+
+void launch_mxfp8_quantize_rows(const uint16_t* x, size_t stride, int rows, int k, uint8_t* codes,
+                                uint8_t* scales, cudaStream_t stream) {
+  quantize_rows<Activation::None>(x, stride, rows, k, codes, scales, stream);
+}
+
+void launch_nemochonk_relu2_mxfp8_rows(const uint16_t* x, int rows, int k, uint8_t* codes,
+                                       uint8_t* scales, cudaStream_t stream) {
+  quantize_rows<Activation::SoftCappedRelu2>(x, k, rows, k, codes, scales, stream);
 }
 
 void launch_minimax_swiglu_mxfp8_rows(const uint16_t* gate, const uint16_t* up, size_t stride,
@@ -260,8 +263,8 @@ void launch_minimax_swiglu_mxfp8_rows(const uint16_t* gate, const uint16_t* up, 
     throw std::invalid_argument("MiniMax SwiGLU MXFP8: requires 32-wide groups and aligned input rows");
   const dim3 grid(static_cast<unsigned>((k + 4 * kThreads - 1) / (4 * kThreads)),
                   static_cast<unsigned>(rows));
-  mxfp8_quantize_kernel<true><<<grid, kThreads, 0, stream>>>(gate, stride, k, codes, scales, up,
-                                                          alpha, limit);
+  mxfp8_quantize_kernel<Activation::SwiGLU><<<grid, kThreads, 0, stream>>>(
+      gate, stride, k, codes, scales, up, alpha, limit);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 

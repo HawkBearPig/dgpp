@@ -147,4 +147,8 @@ void launch_bf12_gemv(const uint16_t* act, size_t act_row_stride, const Bf12Matr
 void launch_bf12_expand(const Bf12Matrix& w, int row0, int rows, uint16_t* out,
                         cudaStream_t stream);
 
+// As expand, but with one validated vocabulary ID per destination row.
+void launch_bf12_gather(const Bf12Matrix& w, const int64_t* ids, int rows, uint16_t* out,
+                        cudaStream_t stream);
+
 }  // namespace dgpp

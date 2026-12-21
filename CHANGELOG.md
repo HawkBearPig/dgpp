@@ -3,6 +3,70 @@
 The history by milestone. `PLAN.md` has the milestones' exit gates;
 project procedures and design guidance live in `docs/`.
 
+## v0.4.13 — 2026-12-20
+
+- Serve [Muse Glimmer 1.5 30B NVFP4A16 Hybrid](docs/model_cards/Muse-Glimmer-1.5-30B-NVFP4.md#nvfp4a16-hybrid)
+  on one, two or four GB10 nodes with the NVFP4 assistant. Preserve the
+  per-projection scales and BF16 activations. Load the embedding and
+  output head in lossless BF12 and share a single read of the head
+  across up to 64 verification rows.
+- Enforce Glimmer tool selection, parallel and named tool calls, custom
+  tool grammars and JSON response formats during generation.
+
+## v0.4.12 — 2026-12-20
+
+- Add [image inputs for DeepSeek-V4.1-Flash-1214](docs/vision.md#deepseek-v41-flash-1214)
+  on four DGX Sparks with MXFP4/FP8 and on two or four with Avifenesh
+  EXL3 2.8 bpw. The existing templates load the BF16 vision tower from
+  the checkpoint. Image prompts support streaming, DSpark and prefix reuse.
+- Verify projected image rows and delimiters against DeepSeek's CUDA
+  encoder. Add a [replay for image history](docs/vision.md#deepseek-v41-flash-1214-image-history)
+  where DeepSeek and DGPP can both name an earlier image's color.
+
+## v0.4.11 — 2026-12-20
+
+- Add [Avifenesh DeepSeek-V4.1-Flash-1214 EXL3 2.8 bpw](docs/model_cards/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw.md)
+  on two and four DGX Sparks. Load the mixed-width experts directly.
+  The deployment downloader also prepares the two Engram shards from
+  DeepSeek's 1214 release.
+- On two nodes, vary the number of DSpark proposals per greedy request
+  and overlap direct reads of local Engram pages with scale lookups.
+  Keep every selected expert and verify drafts with the full target head.
+- The [campaigns](docs/model_cards/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw.md#measured-performance)
+  measured 90.7 code decode tokens/s on two nodes and 136.2 on four
+  with one client. Cold 32K prefill took 11.746 and 9.623 seconds
+  respectively.
+
+## v0.4.10 — 2026-12-19
+
+- Add [Muse Glimmer 1.5 30B NVFP4](docs/model_cards/Muse-Glimmer-1.5-30B-NVFP4.md)
+  on one, two and four GB10 nodes. Serve the native chat template, tool
+  calls, images and video with the matching NVFP4 block assistant.
+- Stream long activation rows through the two-bit draft screen, pair
+  dense NVFP4 gate and up projections, and split large four-rank
+  reductions into two stages.
+- The [Glimmer campaigns](docs/model_cards/Muse-Glimmer-1.5-30B-NVFP4.md#measured-performance)
+  measured 94.5 code decode tokens/s with one client and 421.9 with eight
+  on two nodes. Four nodes reached 147.9 and 552.7 respectively.
+  Cold 32K prefill took 14.333 seconds on two nodes and 10.491 on four.
+
+## v0.4.9 — 2026-12-19
+
+- Add four-rank [NemoChonk Flash Preview inference](docs/model_cards/NemoChonk-Flash-422B-A24B-Preview.md)
+  with the native Mistral checkpoint and tokenizer, GDP recurrence,
+  sparse attention, shortcut MoE, the bundled MTP layer, tool calling
+  and Pixtral image input. Use paired bulk transfers and overlap the
+  mixer reduction with shortcut computation on four ranks. Distribute
+  sparse index selection during long prefills. Adapt verification depth
+  up to three proposals and use a 2-bit screen for the draft vocabulary.
+- The [four-node campaign](docs/model_cards/NemoChonk-Flash-422B-A24B-Preview.md#four-node-performance)
+  measured 58.42 Python decode tokens/s at one client and 218.07 at eight.
+  Cold 32K prefill fell from 19.248 to 13.690 seconds compared with the
+  earlier NemoChonk build.
+- Code benchmarks use Python completion when the chat template cannot
+  disable reasoning. The client and report reader check that the generated
+  output contains a visible function or class and no reasoning tokens.
+
 ## v0.4.8 — 2026-12-18
 
 - Four-rank Ergo restores the single-request draft rate after a burst

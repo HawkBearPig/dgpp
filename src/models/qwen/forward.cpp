@@ -87,6 +87,9 @@ QwenModel::QwenModel(const QwenTextConfig& cfg, const std::string& checkpoint_di
               tp_world > 1 ? QwenHeadSharding::VocabSharded : QwenHeadSharding::Full,
               mtp && residency == QwenResidency::Resident) {
   if (max_tokens <= 0) throw std::invalid_argument("QwenModel: max_tokens must be positive");
+  // Only qwen4_moe_text with block FP8 experts ships F32 scales.
+  if (cfg_.fp8_batch_parity && (tp_world != 1 || !cfg_.experts_fp8_f32_scales || !QwenLayerStream::dense_weights_fp8()))
+    throw std::invalid_argument("QwenModel: batch parity requires single-rank Qwen4 FP8 with FP8 dense weights");
   if (mtp && cfg_.mtp_layer() < 0)
     throw std::invalid_argument("QwenModel: the config has no draft layer (mtp)");
   DFlash2Config dfcfg;  // v2, parsed here for the pool's draft-plane geometry
@@ -288,7 +291,8 @@ QwenModel::QwenModel(const QwenTextConfig& cfg, const std::string& checkpoint_di
     prefetch_window_bytes_ = l2_prefetch_settings().boundary_window_bytes;
   }
   // The mixer (the final read) is a global.
-  mixer_ = std::make_unique<QwenGrSite>(globals_.mixer, gw_, cfg_.hc_count, H, cfg_.hc_lowrank, max_tokens_, cfg_.rms_norm_eps);
+  mixer_ = std::make_unique<QwenGrSite>(globals_.mixer, gw_, cfg_.hc_count, H, cfg_.hc_lowrank,
+                                        max_tokens_, cfg_.rms_norm_eps, cfg_.fp8_batch_parity);
   for (int req = 0; req < max_requests_; ++req) push_context(req, eos_, eos_);
   if (mtp_) {
     if (!globals_.mtp_fc_embedding || !globals_.mtp_fc_hidden || !globals_.mtp_pre_fc_norm_embedding ||
@@ -304,7 +308,7 @@ QwenModel::QwenModel(const QwenTextConfig& cfg, const std::string& checkpoint_di
     mtp_en_ = dev_alloc<uint16_t>(M * H);
     mtp_ein_ = dev_alloc<uint16_t>(M * H);
     mtp_mixer_ = std::make_unique<QwenGrSite>(globals_.mtp_mixer, gw_, cfg_.hc_count, H, cfg_.hc_lowrank,
-                                              max_tokens_, cfg_.rms_norm_eps);
+                                               max_tokens_, cfg_.rms_norm_eps, cfg_.fp8_batch_parity);
   }
   if (dflash2_) {
     // The DFlash2 drafter (models/dflash2/drafter.hpp, the shared
@@ -710,7 +714,7 @@ constexpr int kPackedHeadTileFromRows = 128;
 // hybrid checkpoint's packed int8 head.
 void QwenModel::lm_head_logits(const uint16_t* hidden, int rows, cudaStream_t stream, bool last_row_only,
                                int compact_row, int output_row) {
-  if ((compact_row < 0 && rows > logits_capacity_rows_) || output_row >= logits_capacity_rows_)
+  if (output_row < 0 || output_row > logits_capacity_rows_ - (compact_row < 0 ? rows : 1))
     throw std::invalid_argument("Qwen head: output exceeds logits capacity; use full diagnostic storage");
   const int H = cfg_.hidden_size;
   if (head_dump_ring_ != nullptr && rows >= 1 && rows <= max_decode_rows_) head_dump_record(hidden, rows, stream);
@@ -936,8 +940,10 @@ void QwenModel::push_context(int req, int32_t prev1, int32_t prev2) {
 void QwenModel::build_layer_objects(const QwenLayerResident& r) {
   const int H = cfg_.hidden_size;
   if (!attn_gr_) {
-    attn_gr_ = std::make_unique<QwenGrSite>(r.attn_gr, gw_, cfg_.hc_count, H, cfg_.hc_lowrank, max_tokens_, cfg_.rms_norm_eps);
-    mlp_gr_ = std::make_unique<QwenGrSite>(r.mlp_gr, gw_, cfg_.hc_count, H, cfg_.hc_lowrank, max_tokens_, cfg_.rms_norm_eps);
+    attn_gr_ = std::make_unique<QwenGrSite>(r.attn_gr, gw_, cfg_.hc_count, H, cfg_.hc_lowrank, max_tokens_,
+                                           cfg_.rms_norm_eps, cfg_.fp8_batch_parity);
+    mlp_gr_ = std::make_unique<QwenGrSite>(r.mlp_gr, gw_, cfg_.hc_count, H, cfg_.hc_lowrank, max_tokens_,
+                                          cfg_.rms_norm_eps, cfg_.fp8_batch_parity);
   } else {
     attn_gr_->rebind(r.attn_gr);
     mlp_gr_->rebind(r.mlp_gr);
@@ -968,6 +974,7 @@ void QwenModel::build_layer_objects(const QwenLayerResident& r) {
                                           table_slots);
     moe_->set_mma_from_rows(gw_.mma_from_rows);
     moe_->set_prefill_dense_tile(prefill_dense_tile_enabled_);
+    moe_->set_preserve_fp8_decode_rows(cfg_.fp8_batch_parity);
   } else {
     moe_->rebind(moe_view(r.moe));
   }
@@ -1250,11 +1257,15 @@ QwenModel::Outputs QwenModel::run_rows(const RowRun& run) {
   // A site's combine rides the next site's norm launch on the decode rows
   // (QwenGrSite::defer_combine / mix); any other reader of R applies it first.
   QwenGrSite::PendingCombine pend;
-  // Resumed short outputs retain the isolated continuation's projection
-  // shapes. Unfinished chunks and ordinary mixed batches keep their prefill
-  // recipe; splitting every decoder out repeats expert and weight work each tick.
-  // 128 is the dense FP8 GEMV/large-prefill boundary used by the layer helpers.
   const auto for_each_kernel_group = [&](auto&& visit) {
+    // A long reader can change the projection of an adjacent reader or
+    // absorb the decoder prefix into prefill. Keep the prefix together
+    // and give each Qwen4 FP8 reader its standalone width in any order.
+    if (cfg_.fp8_batch_parity) {
+      run.for_each_kernel_group([](int, int) { return false; }, visit);
+      return;
+    }
+    // Other recipes isolate only resumed short outputs at the GEMV boundary.
     run.for_each_isolated_reader_group([&](int span) {
       return run.span_pos0[span] > 0 && run.span_lens[span] <= 128 &&
              (!run.output_spans || run.output_spans[span]);
@@ -1262,7 +1273,7 @@ QwenModel::Outputs QwenModel::run_rows(const RowRun& run) {
   };
   const auto mix_rows = [&](QwenGrSite& site, uint16_t* output) {
     if (!run.num_spans) {
-      site.mix(r_, output, T, stream_, &pend);
+      site.mix(r_, output, T, stream_, &pend, run.decode);
       return;
     }
     for_each_kernel_group([&](int row0, int count, bool decode, int) {
@@ -1273,10 +1284,10 @@ QwenModel::Outputs QwenModel::run_rows(const RowRun& run) {
       }
       configure_gemm_rows(count, decode);
       if (count == T)
-        site.mix(r_, output, T, stream_, &pending);
+        site.mix(r_, output, T, stream_, &pending, decode);
       else
         site.mix_group(r_ + static_cast<size_t>(row0) * W,
-                       output + static_cast<size_t>(row0) * H, count, row0, stream_, &pending);
+                        output + static_cast<size_t>(row0) * H, count, row0, stream_, &pending, decode);
     });
     configure_gemm_rows(T, run.decode);
   };
@@ -1550,6 +1561,12 @@ QwenModel::Outputs QwenModel::run_rows(const RowRun& run) {
         });
         configure_gemm_rows(T, run.decode);
       }
+    });
+  } else if (cfg_.fp8_batch_parity && run.num_spans) {
+    // The full diagnostic head must cross the same GEMV/MMA thresholds
+    // as the compact head. Its output rows retain their original offsets.
+    for_each_kernel_group([&](int row0, int rows, bool, int) {
+      lm_head_logits(h_ + static_cast<size_t>(row0) * H, rows, stream_, false, -1, row0);
     });
   } else if (!run.output_spans || run.output_spans[0]) {
     lm_head_logits(h_, T, stream_, last_row_only);
@@ -1980,7 +1997,7 @@ void QwenModel::mtp_run_rows(int req, const int64_t* tokens, int64_t first_pos, 
     if (!capture) DGPP_CUDA_OK(cudaStreamSynchronize(stream_));
     boundary_->reduce(buf, T, width);
   };
-  attn_gr_->mix(mtp_r_, x_, T, stream_);
+  attn_gr_->mix(mtp_r_, x_, T, stream_, nullptr, decode_row);
   uint16_t* attn_out = stage(y_, H);
   {
     QwenQsaCache cache = pool_.view(num_qsa_);
@@ -1997,7 +2014,7 @@ void QwenModel::mtp_run_rows(int req, const int64_t* tokens, int64_t first_pos, 
   if (decode_row) prefetch_ffn_side(r);
   fold(attn_out, H);
   attn_gr_->combine(mtp_r_, attn_out, T, stream_);
-  mlp_gr_->mix(mtp_r_, x_, T, stream_);
+  mlp_gr_->mix(mtp_r_, x_, T, stream_, nullptr, decode_row);
   uint16_t* ffn_out = stage(y_, H);
   if (decode_row)
     moe_->enqueue_decode(x_, ffn_out, T, stream_, capture ? n_moe_layers_ : -1, nullptr, d_pos);
@@ -2015,7 +2032,7 @@ void QwenModel::mtp_run_rows(int req, const int64_t* tokens, int64_t first_pos, 
 
   // ---- head: the draft distribution over the last head_rows rows --------
   uint16_t* head_in = mtp_r_ + static_cast<size_t>(T - head_rows) * W;
-  mtp_mixer_->mix(head_in, h_, head_rows, stream_);
+  mtp_mixer_->mix(head_in, h_, head_rows, stream_, nullptr, decode_row);
   head_dump_site_ = 1;
   head_row_req_ = d_req + (T - head_rows);
   head_screen_site_ = decode_row && head_rows <= max_decode_rows_;

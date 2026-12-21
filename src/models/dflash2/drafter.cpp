@@ -27,6 +27,7 @@
 #include "kernels/mxfp8_gemm.hpp"
 #include "kernels/exl3_gemv.hpp"
 #include "kernels/mma_gemv.hpp"
+#include "kernels/moe_launch.hpp"
 #include "kernels/paged_kv_append.hpp"
 #include "kernels/qwen_norm.hpp"
 #include "kernels/rope_scaling.hpp"
@@ -373,9 +374,15 @@ int DFlash2Drafter::tap(int layer) const {
 void DFlash2Drafter::project_tap(int tap, const uint16_t* features, int rows, bool capture) {
   const int H = h_.hidden;
   if (!capture && observer_) observer_(cfg_.target_layer_ids.at(tap), "tap", features, rows, H, h_.stream);
-  const uint16_t* slice = w_.fc + static_cast<size_t>(tap) * H * H;
-  h_.gemm->matmul(features, slice, df_t32_, rows, H, H, DType::BF16, GemmOut::F32, static_cast<size_t>(H),
-                  h_.gemm_ws, h_.gemm_ws_bytes, h_.stream);
+  if (h_.nvfp4.views) {
+    const auto* view = h_.nvfp4.views + cfg_.num_hidden_layers * DFlash2Nvfp4::Count + tap;
+    launch_moe_grouped_mma_fp4_f32(features, H, h_.nvfp4.segments + (rows - 1), 1, rows, 0, view, 0,
+                                    df_t32_, H, H, H, h_.stream);
+  } else {
+    const uint16_t* slice = w_.fc + static_cast<size_t>(tap) * H * H;
+    h_.gemm->matmul(features, slice, df_t32_, rows, H, H, DType::BF16, GemmOut::F32, static_cast<size_t>(H),
+                    h_.gemm_ws, h_.gemm_ws_bytes, h_.stream);
+  }
   dflash2_acc_f32(df_acc_, df_t32_, static_cast<int64_t>(rows) * H, tap == 0 ? 0 : 1, h_.stream);
 }
 
@@ -520,7 +527,11 @@ void DFlash2Drafter::store_features(int T, const int32_t* d_req, const int64_t* 
         minimax_norm_rope(df_kv_, w.k_norm, df_kv_, d_pos + off, df_inv_freq_, rows, KVH,
                           cfg_.rotary_dim, cfg_.rms_norm_eps, h_.stream, 2 * KV, 2 * KV);
       } else {
-        if (w.exl3())
+        if (h_.nvfp4.views)
+          launch_dense_mma_fp4_prod_bf16(df_norm_, H, h_.nvfp4.segments + (rows - 1),
+                                         h_.nvfp4.views + l * DFlash2Nvfp4::Count + DFlash2Nvfp4::Kv, 0,
+                                         df_kv_, rows, 2 * KV, H, h_.stream);
+        else if (w.exl3())
           // An EXL3 pack: the context's keys and values through the k | v
           // rows the block's own product reads.
           launch_exl3_gemm_bf16(df_norm_, static_cast<size_t>(H), w.x_kv(df_qw_), df_kv_, rows, 2 * KV, H,
@@ -721,7 +732,11 @@ void DFlash2Drafter::block_layers(int slots, const int* reqs, bool capture) {
                     static_cast<size_t>(H), h_.gemm_ws, h_.gemm_ws_bytes, h_.stream);
     dflash2_grouped_conv_bf16(df_x_, df_delta_, w.attn_conv_base, df_xc_, R, QR, H, TAPS,
                               cfg_.conv_group_size, 2 * TAPS * G, h_.stream);
-    if (w.qkv_fp8 != nullptr)
+    const auto* packed = h_.nvfp4.views ? h_.nvfp4.views + l * DFlash2Nvfp4::Count : nullptr;
+    const auto* seg = packed ? h_.nvfp4.segments + (R - 1) : nullptr;
+    if (packed)
+      launch_dense_mma_fp4_prod_bf16(df_xc_, H, seg, packed, 0, df_qkv_, R, static_cast<int>(qkv_stride), H, h_.stream);
+    else if (w.qkv_fp8 != nullptr)
       launch_mma_gemv_fp8_bf16(df_xc_, static_cast<size_t>(H), w.qkv_fp8, w.qkv_scales, df_qkv_, R,
                                static_cast<int>(qkv_stride), H, qkv_stride, 7, 7, h_.stream, h_.gemm_ws,
                                h_.gemm_ws_bytes);
@@ -748,7 +763,9 @@ void DFlash2Drafter::block_layers(int slots, const int* reqs, bool capture) {
                                /*block_window=*/false, cfg_.block_causal);
     }
     uint16_t* ao = stage(df_o_, H);
-    if (w.o_fp8 != nullptr)
+    if (packed)
+      launch_dense_mma_fp4_prod_bf16(df_attn_, QW, seg, packed + DFlash2Nvfp4::Output, 0, ao, R, H, QW, h_.stream);
+    else if (w.o_fp8 != nullptr)
       launch_mma_gemv_fp8_bf16(df_attn_, static_cast<size_t>(QW), w.o_fp8, w.o_scales, ao, R, H, QW,
                                static_cast<size_t>(H), 7, 7, h_.stream, h_.gemm_ws, h_.gemm_ws_bytes);
     else
@@ -764,7 +781,10 @@ void DFlash2Drafter::block_layers(int slots, const int* reqs, bool capture) {
                     static_cast<size_t>(H), h_.gemm_ws, h_.gemm_ws_bytes, h_.stream);
     dflash2_grouped_conv_bf16(df_x_, df_delta_, w.mlp_conv_base, df_xc_, R, QR, H, TAPS,
                               cfg_.conv_group_size, 2 * TAPS * G, h_.stream);
-    if (w.gate_fp8 != nullptr) {
+    if (packed) {
+      launch_dense_mma_fp4_gate_up_bf16(df_xc_, H, seg, packed + DFlash2Nvfp4::Gate, df_gate_, df_up_,
+                                         R, I, H, h_.stream);
+    } else if (w.gate_fp8 != nullptr) {
       launch_mma_gemv_fp8_bf16(df_xc_, static_cast<size_t>(H), w.gate_fp8, w.gate_scales, df_gate_, R, I,
                                H, static_cast<size_t>(I), 7, 7, h_.stream, h_.gemm_ws, h_.gemm_ws_bytes);
       launch_mma_gemv_fp8_bf16(df_xc_, static_cast<size_t>(H), w.up_fp8, w.up_scales, df_up_, R, I, H,
@@ -777,7 +797,9 @@ void DFlash2Drafter::block_layers(int slots, const int* reqs, bool capture) {
     }
     swiglu_limit_bf16(df_gate_, df_up_, df_mlp_, static_cast<int64_t>(R) * I, INFINITY, h_.stream);
     uint16_t* mo = stage(df_o_, H);
-    if (w.down_fp8 != nullptr)
+    if (packed)
+      launch_dense_mma_fp4_prod_bf16(df_mlp_, I, seg, packed + DFlash2Nvfp4::Down, 0, mo, R, H, I, h_.stream);
+    else if (w.down_fp8 != nullptr)
       launch_mma_gemv_fp8_bf16(df_mlp_, static_cast<size_t>(I), w.down_fp8, w.down_scales, mo, R, H, I,
                                static_cast<size_t>(H), 7, 7, h_.stream, h_.gemm_ws, h_.gemm_ws_bytes);
     else

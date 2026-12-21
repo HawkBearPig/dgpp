@@ -37,6 +37,9 @@ inline bool moe_grouped_a8w4_supported(int k) { return k > 0 && k % 64 == 0; }
 // real tiles alone and max_rows is not read; a tile's n-tiles run together,
 // so its activation rows enter L2 once. The outputs are the same either way.
 inline constexpr int kMoeA8w4TileRows = 64;
+// The 1536 -> 1792 -> 1536 latent pair uses 32-row tiles when tiled.
+// The tile list and its capacity must use this height for both projections.
+inline constexpr int kMoeA8w4LatentRows = 32;
 // tiled_weights selects the 16 by 64 resident layout produced by
 // launch_mxfp4_retile. Activation rows and the output stride do not change.
 void launch_moe_grouped_a8w4_bf16(const uint8_t* codes, size_t code_stride, const uint8_t* scales,
@@ -50,6 +53,13 @@ void launch_moe_grouped_a8w4_f32(const uint8_t* codes, size_t code_stride, const
                                  int max_rows, const MoeExpertView* views, int which, float* out, size_t out_stride,
                                  int n, int k, cudaStream_t stream, const MoeTile* tiles = nullptr,
                                  const int32_t* tile_count = nullptr, int tile_cap = 0, bool tiled_weights = false);
+
+// The 1536 -> 1792 tiled expert, BF16 soft-capped squared ReLU and
+// per-32 MXFP8 conversion. Input and output arrays must be disjoint.
+void launch_nemochonk_moe_relu2(const uint8_t* codes, const uint8_t* scales, const int32_t* rows,
+                                const MoeSegment* segs, const MoeExpertView* views, const MoeTile* tiles,
+                                const int32_t* tile_count, int tile_cap, uint8_t* act, uint8_t* act_scales,
+                                cudaStream_t stream);
 
 // The same product against FP8 weights, the release's fp8_gemm (its shared
 // expert): the views are E4M3 payloads [n, k] (16-byte aligned rows) with

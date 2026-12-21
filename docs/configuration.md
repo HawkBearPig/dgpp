@@ -140,8 +140,8 @@ each node. NFS and SMB destinations are refused. If staging fails, the
 loader stops with an error.
 
 On the first start, each rank copies only its own embedding rows and block
-scales. Allow about 47.2 GiB per node for DeepSeek-V4.1-Flash-1214 on four
-nodes or 19.1 GiB for Qwen4-35B-A3B-FP8 on one node, in addition to the
+scales. Allow about 94.4 GiB per node for DeepSeek-V4.1-Flash-1214 on two
+nodes, 47.2 GiB on four nodes or 19.1 GiB for Qwen4-35B-A3B-FP8 on one node, in addition to the
 resident weight images. DeepSeek-V4.1 maps the local Engram tables.
 Qwen3.8-Flash-Next and Qwen4 map the local file with `engine.ngram_table`
 set to `mmap`, or load it into device memory with `resident`. Models
@@ -442,6 +442,20 @@ still uses `prefill_initial_tokens`.
 
 ## Execution and performance
 
+[Muse Glimmer NVFP4](model_cards/Muse-Glimmer-1.5-30B-NVFP4.md) uses
+`kv_dtype=bf16`, `activations=native`, `mtp=false` and its separate
+`dflash_model`. The checkpoint provides static input scales for the MLP
+and BF16 activation inputs for attention. The assistant uses
+`dflash_weights=checkpoint` and `draft_head=screen`.
+
+The [NVFP4A16 Hybrid](model_cards/Muse-Glimmer-1.5-30B-NVFP4.md#nvfp4a16-hybrid)
+templates use the same assistant and set `activations=bf16` and
+`bf16_weights=bf12`. The hybrid always uses BF16 activation inputs.
+The loader packs the embedding and head losslessly, then releases their
+BF16 buffers. Set `bf16_weights=checkpoint` to keep them uncompressed.
+The 4,096-token idle floor amortizes weight expansion for long prompts
+and can increase the time a new arrival waits for the current chunk.
+
 Use these settings after choosing capacity and latency limits. Many apply only
 to a particular model. Change one at a time and measure the result on your
 workload; [optimizing performance](optimizing_performance.md) explains how.
@@ -494,10 +508,11 @@ during generation. They do not select a different checkpoint unless stated.
 | `engine.embed_sharding` | Full GLM-5.3 and DeepSeek embedding-table placement. `replicated` keeps the full table on every rank. `vocab` divides vocabulary rows among ranks, saving memory but adding communication for token lookups. Other families ignore it. | `replicated` |
 | `engine.ngram_table` | Placement of Qwen3.8-Flash-Next and Qwen4 n-gram embeddings. `resident` keeps them in device-accessible memory. `mmap` reads rows through the host page cache, saving resident memory at the cost of storage access. DeepSeek-V4.1 always maps its Engram tables. See [local n-gram tables](#local-n-gram-tables) to put the backing files on NVMe. | `resident` |
 | `engine.ngram_table_model` | Hugging Face `ORG/NAME` repository supplying the n-gram table when the main Qwen checkpoint omits it, as with the AutoRound hybrid. Only table tensors come from this repository. It must be available in the model cache. | Empty: use the main checkpoint's table |
-| `engine.engram_source` | Hugging Face `ORG/NAME` repository supplying DeepSeek-V4.1's Engram tables when the checkpoint omits them, as the EXL3 re-pack does: the base release (`deepseek-ai/DeepSeek-V4.1-Flash-1017`). Only the table tensors come from this repository, and its Engram sidecar serves when the checkpoint has none. It must be available in the model cache. Refused for other families. | Empty: use the checkpoint's own tables |
+| `engine.engram_source` | Hugging Face `ORG/NAME` of the matching DeepSeek-V4.1 base release. The 1017 EXL3 pack reads the embedding tables from `deepseek-ai/DeepSeek-V4.1-Flash-1017`. [Avifenesh 2.8 bpw](model_cards/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw.md) reads those tables and the Engram projections from `deepseek-ai/DeepSeek-V4.1-Flash-1214`. The downloader fetches shards 47 and 48 with the metadata needed to generate the Engram sidecar. The server uses the source's sidecar if the pack has none. Refused for other families. | Empty uses the checkpoint's own tables |
 | `engine.ngram_cache_keep_mib` | MiB of the first [local mapped table](#local-n-gram-tables) to leave in the OS page cache after staging or verification. Requires `DGPP_NGRAM_CACHE_DIR` to have an effect. Qwen tables in device memory are unaffected. | 0 |
 | `engine.ngram_prestage` | With Qwen's `ngram_table: "mmap"`, and with DeepSeek-V4.1's Engram tables (always mmap'ed), fetch the next prefill chunk's table rows while the current chunk runs: the next chunk's rows are hashed from its host ids behind the current chunk's last tokens and gathered on a side stream; the next chunk takes them when its identity matches. Overlapping the work reduces waiting without changing values (a 32K DeepSeek-V4.1 prefill had 110–160 ms of the gather exposed per 4,096-token chunk). `false` uses sequential staging. | true |
 | `engine.fp8_head` | Qwen FP8 vocabulary-head computation: `gemv` processes rows in chunks; `mma` uses a streaming tensor-core computation. `mma` can improve performance and uses the same head reduction across row counts, but does not remove numerical differences earlier in the model. Requires `dense_weights: "fp8"`; NVFP4 templates select `mma`. | `gemv` |
+| `engine.qwen4_fp8_batch_parity` | On one Spark with Qwen4-35B-A3B-FP8 and FP8 dense weights, use the solo reduction order across decode widths and process each prefill request at its own width. This can lower throughput at higher concurrency. Early prefill admission defaults to off in this mode. An explicit `prefill_early_admission` takes precedence. Equivalent to `--qwen4-fp8-batch-parity`. | false |
 | `engine.mtp_expert_format` | Qwen MTP draft-expert checkpoint layout. Use `fp8` for the NVIDIA release's separate FP8 experts, or `bf16_fused` for the RadixArk release's combined BF16 tensors, which are converted to FP8 at load time. The Qwen3.5 MoE release uses `bf16` for separate BF16 draft experts, converted to block FP8 at load time. This changes draft proposals; the target still verifies them. Match the checkpoint layout so the loader can read it. Other families ignore it. | `fp8` |
 
 ### Prefill computation and precision
@@ -707,7 +722,7 @@ every proposed token. See [context lookup](mtp.md#context-lookup).
 
 | Key | What it controls and what to expect | Default |
 |---|---|---|
-| `engine.lookup_draft` | With native MTP, replace greedy proposals when the thresholds below pass. Sampled MTP keeps its normal proposals. With a block drafter, a request decoding alone can use an earlier match of at least `lookup_nstrong` tokens when the entire continuation lies outside the draft's window. The block path ignores `lookup_nmin` and `lookup_agree`. A sampled block request accepts each lookup proposal with the main model's probability for that token. | false |
+| `engine.lookup_draft` | With native MTP, replace greedy proposals when the thresholds below pass. NemoChonk sampled MTP can replace the whole proposal with a match of at least `lookup_nstrong` tokens. It never uses agreement to select a sampled proposal. Other sampled MTP models keep their normal proposals. With a block drafter, a request decoding alone can use an earlier match of at least `lookup_nstrong` tokens when the entire continuation lies outside the draft's window. The block path ignores `lookup_nmin` and `lookup_agree`. A sampled block request accepts each lookup proposal with the main model's probability for that token. | false |
 | `engine.lookup_nmin` | Minimum suffix-match length to consider, from 1 to 64 tokens. Higher values skip short, possibly accidental matches but miss some useful repeats. | 6 tokens |
 | `engine.lookup_nstrong` | Match length accepted without agreement from MTP, from 1 to 64 and at least `lookup_nmin`. Higher values demand stronger evidence before replacing drafts outright. | 8 tokens |
 | `engine.lookup_agree` | Number of leading proposals that a shorter match must share with MTP, from 0 to 16. Higher values require stronger agreement. `0` disables the shorter-match path. | 2 tokens |

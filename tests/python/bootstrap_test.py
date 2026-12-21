@@ -301,6 +301,32 @@ class BootstrapTest(unittest.TestCase):
         self.assertEqual(commands[1][1:4], ["-m", "pip", "install"])
         self.assertTrue(str(commands[2][1]).endswith("download_model.py"))
 
+    def test_engram_setup_generates_on_head_before_sync_and_reuses_sidecar(self):
+        cfg = {"model": "org/model", "node_env": [{}], "engine": {"engram_source": "org/base"}}
+        with patch.object(cluster_doctor, "cached_snapshot", return_value=self.root), \
+                patch.object(cluster_doctor, "checkpoint_size", return_value=42) as pack, \
+                patch.object(cluster_doctor, "snapshot_size", return_value=43) as source, \
+                patch.object(setup, "run") as run:
+            self.assertEqual(setup.model_action("auto", cfg), "download")
+            pack.assert_called_once_with(self.root, external_engram=True)
+            source.assert_called_once_with(self.root, engram="source")
+            setup.prepare_model("download", self.config, engram_source="org/base")
+            commands = [call.args[0] for call in run.call_args_list]
+            self.assertIn("numpy", commands[1])
+            self.assertIn("--local-only", commands[2])
+            self.assertTrue(str(commands[3][1]).endswith("dsv41_engram_tables.py"))
+            self.assertNotIn("--check", commands[3])
+            self.assertIn("--sync-only", commands[4])
+            (self.root / cluster_doctor.ENGRAM_SIDECAR).write_text("{}")
+            self.assertEqual(setup.model_action("auto", cfg), "sync")
+            run.reset_mock()
+            setup.prepare_model("download", self.config, engram_source="org/base")
+            self.assertIn("--check", run.call_args_list[3].args[0])
+            run.reset_mock()
+            setup.prepare_model("verify", self.config, engram_source="org/base")
+            self.assertEqual(run.call_count, 1)
+            self.assertIn("--verify-only", run.call_args.args[0])
+
     def test_token_file_is_only_forwarded_to_download_and_never_saved(self):
         self.fake_prerequisites()
         token_file = self.root / ".hf_token"

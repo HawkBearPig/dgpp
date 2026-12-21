@@ -13,11 +13,13 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
+#include "../common/dsv41_avifenesh.hpp"
 #include "common/dtypes.hpp"
 #include "glm_rng.hpp"
 #include "loaders/minijson.hpp"
@@ -84,13 +86,28 @@ inline const char* tiny_config_json() {
 }
 
 inline Dsv41TextConfig tiny_exl3_config();
+inline Dsv41TextConfig tiny_avifenesh_config();
 // The fixture every dsv41 test builds: the fp8 / MXFP4 release stack, or
 // the EXL3 pack (tiny_exl3_config) under DGPP_DSV41_FIXTURE=exl3 — the
 // ctest `_exl3` variants run the same suites on the pack.
 inline Dsv41TextConfig tiny_config() {
-  if (const char* f = std::getenv("DGPP_DSV41_FIXTURE"); f && std::string(f) == "exl3") return tiny_exl3_config();
+  if (const char* f = std::getenv("DGPP_DSV41_FIXTURE")) {
+    if (std::string(f) == "exl3") return tiny_exl3_config();
+    if (std::string(f) == "avifenesh") return tiny_avifenesh_config();
+  }
   const auto t = dgpp::minijson::parse(tiny_config_json());
   return Dsv41TextConfig::parse(t.root);
+}
+
+inline Dsv41TextConfig tiny_vision_config() {
+  auto cfg = tiny_config();
+  cfg.vision_present = cfg.vision.enabled = true;
+  cfg.image_token_id = 501;
+  cfg.vision.num_hidden_layers = 2;
+  cfg.vision.num_attention_heads = 2;
+  cfg.vision.hidden_size = 128;
+  cfg.vision.intermediate_size = 256;
+  return cfg;
 }
 
 // The tiny EXL3 pack (docs/deepseek_v41_flash_exl3_plan.md §5): the same
@@ -147,6 +164,17 @@ inline const char* tiny_exl3_kmap_json() {
 inline Dsv41TextConfig tiny_exl3_config() {
   const auto t = dgpp::minijson::parse(tiny_exl3_config_json());
   const auto k = dgpp::minijson::parse(tiny_exl3_kmap_json());
+  return Dsv41TextConfig::parse(t.root, &k.root);
+}
+
+inline std::string tiny_avifenesh_config_json() {
+  return dsv41_test::avifenesh_config(tiny_exl3_config_json(), true);
+}
+inline Dsv41TextConfig tiny_avifenesh_config() {
+  const auto json = tiny_avifenesh_config_json();
+  const auto widths = dsv41_test::avifenesh_plan(true);
+  const auto t = dgpp::minijson::parse(json);
+  const auto k = dgpp::minijson::parse(widths);
   return Dsv41TextConfig::parse(t.root, &k.root);
 }
 
@@ -255,7 +283,10 @@ inline void write_fixture(const Dsv41TextConfig& cfg, const std::string& dir, co
     std::fwrite(config_json, 1, std::strlen(config_json), f);
     std::fclose(f);
   }
-  if (cfg.weights_exl3) {
+  if (cfg.rank_blocked_exl3()) {
+    if (!(std::ofstream(root / "exl3_moe_plan.json") << dsv41_test::avifenesh_plan(true)))
+      throw std::runtime_error("cannot write exl3_moe_plan.json");
+  } else if (cfg.weights_exl3) {
     // The pack's k-map beside config.json (from_json_file reads it).
     const fs::path p = root / "exl3_k_map.json";
     std::FILE* f = std::fopen(p.c_str(), "wb");
@@ -299,6 +330,7 @@ inline void write_fixture(const Dsv41TextConfig& cfg, const std::string& dir, co
 }
 
 inline void write_fixture(const Dsv41TextConfig& cfg, const std::string& dir) {
+  if (cfg.rank_blocked_exl3()) return write_fixture(cfg, dir, tiny_avifenesh_config_json().c_str());
   write_fixture(cfg, dir, cfg.weights_exl3 ? tiny_exl3_config_json() : tiny_config_json());
 }
 
@@ -315,7 +347,8 @@ inline void write_fixture_split(const Dsv41TextConfig& cfg, const std::string& d
     size_t off = 0;
     bool first = true;
     for (const auto& e : table) {
-      if ((e.cls == Dsv41WeightClass::EngramTable) != tables) continue;
+      if ((e.cls == Dsv41WeightClass::EngramTable ||
+           (cfg.rank_blocked_exl3() && e.cls == Dsv41WeightClass::Engram)) != tables) continue;
       const auto b = fixture_bytes(e);
       std::string shape = "[";
       for (size_t i = 0; i < e.shape.size(); ++i) {
@@ -345,6 +378,18 @@ inline void write_fixture_split(const Dsv41TextConfig& cfg, const std::string& d
   fs::remove_all(troot);
   fs::create_directories(troot);
   write_shard(troot / "model-engram.safetensors", true);
+  if (cfg.rank_blocked_exl3()) {
+    // The original index still points to the external shard.
+    std::ofstream index(fs::path(dir) / "model.safetensors.index.json");
+    index << R"({"weight_map":{)";
+    for (const auto& e : table) {
+      if (&e != &table.front()) index << ',';
+      const bool external = e.cls == Dsv41WeightClass::EngramTable || e.cls == Dsv41WeightClass::Engram;
+      index << '"' << e.name << R"(":")" << (external ? "model-engram" : "model") << ".safetensors\"";
+    }
+    index << "}}";
+    if (!index) throw std::runtime_error("cannot write model.safetensors.index.json");
+  }
 }
 
 // The Engram sidecar (tools/dsv41_engram_tables.py's output) for the

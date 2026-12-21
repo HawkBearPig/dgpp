@@ -232,8 +232,8 @@ struct MoeWeights {
   bool routed_hadamard32() const { return routed_input_transform == 1 || routed_input_transform == 2; }
   bool routed_activation_int8() const { return routed_input_transform == 2; }
   // The EXL3 trellis format (2026-10-22, docs/deepseek_v41_flash_exl3_plan.md
-  // §3.3): routed triples [n_experts * 3] as Exl3Matrix (gate, up, down;
-  // one width per layer) and the shared expert as an EXL3 triple read as
+  // §3.3): routed triples [n_experts * 3] as Exl3Matrix (gate and up
+  // share a width, down may differ) and the shared expert as a triple read as
   // view-table entry n_experts (kernels/exl3_gemv.hpp). Exactly one of
   // experts / experts_fp4 / experts_packed / experts_exl3 is set; an EXL3
   // routed table needs an EXL3 shared expert, or none.

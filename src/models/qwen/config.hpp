@@ -45,6 +45,8 @@ struct QwenTextConfig {
   // Deployment choice for an external DFlash2 checkpoint. Some drafters
   // train on the following attention site's learned mix of the HC streams.
   bool dflash_attention_mix = false;
+  // Single-rank Qwen4 FP8 serving option, never inferred from the checkpoint.
+  bool fp8_batch_parity = false;
   std::string hidden_act = "silu";
   int max_position_embeddings = 262144;
   std::vector<QwenLayerKind> layers;  // size == num_hidden_layers

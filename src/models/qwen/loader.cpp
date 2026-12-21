@@ -1745,7 +1745,7 @@ bool QwenLayerStream::ngram_table_mmap() { return g_ngram_table_mmap; }
 void QwenLayerStream::set_ngram_table_dir(const std::string& dir) { ngram_table_dir_storage() = dir; }
 const std::string& QwenLayerStream::ngram_table_dir() { return ngram_table_dir_storage(); }
 std::string QwenLoaderFamily::extra_shard_dir() { return ngram_table_dir_storage(); }
-bool QwenLoaderFamily::admit_extra_tensor(const std::string& name) {
+bool QwenLoaderFamily::admit_extra_tensor(const Config&, const std::string& name) {
   return name.find("ple.ple_embedding.ngram_embedding.") != std::string::npos;
 }
 

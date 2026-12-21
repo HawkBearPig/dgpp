@@ -108,6 +108,74 @@ std::vector<double> oracle(const Exl3HostMatrix& h, const std::vector<double>& i
   return all;
 }
 
+// Compare a full wide prefill and a non-tile tail with the original
+// 128-row decode launches. Include output padding between head groups.
+void test_four_groups() {
+  Rng rng(0xd352);
+  constexpr int n = 1024, k = 4096, stride = 4 * n + 32, as = 4 * k + 8;
+  Device d[4];
+  Exl3Matrix w[4];
+  for (int g = 0; g < 4; ++g) {
+    const auto h = dgpp::exl3_random_matrix(rng, n, k, 6, 0.03f, 1.0f);
+    d[g].tiles = upload(h.tiles);
+    d[g].suh = upload(h.suh);
+    d[g].svh = upload(h.svh);
+    w[g] = view_of(h, d[g]);
+  }
+  Device a;
+  a.act = upload(make_act(rng, 16, 4 * k, as, 1.f));
+  a.ws_bytes = dgpp::exl3_gemm_ws_bytes_for(n, k);
+  DGPP_CUDA_OK(cudaMalloc(&a.ws, a.ws_bytes));
+  DGPP_CUDA_OK(cudaMemset(a.ws, 0, a.ws_bytes));
+  std::vector<uint16_t> ref(16 * stride), got(16 * stride);
+  a.out_bf16 = upload(ref);
+  for (int rows : {1, 3, 6, 8, 16}) {
+    const auto bytes = ref.size() * sizeof(uint16_t);
+    DGPP_CUDA_OK(cudaMemset(a.out_bf16, 0xa5, bytes));
+    for (int g = 0; g < 4; ++g)
+      dgpp::launch_exl3_gemm_bf16(a.act + g * k, as, w[g], a.out_bf16 + g * n, rows, n, k, stride,
+                                  nullptr, a.ws, a.ws_bytes);
+    DGPP_CUDA_OK(cudaMemcpy(ref.data(), a.out_bf16, bytes, cudaMemcpyDeviceToHost));
+    DGPP_CUDA_OK(cudaMemset(a.out_bf16, 0xa5, bytes));
+    if (!dgpp::launch_exl3_four_groups_bf16(a.act, as, w, a.out_bf16, rows, stride, nullptr, a.ws, a.ws_bytes))
+      throw std::runtime_error("four-group launch rejected");
+    DGPP_CUDA_OK(cudaMemcpy(got.data(), a.out_bf16, bytes, cudaMemcpyDeviceToHost));
+    if (got != ref) throw std::runtime_error("four-group output differs from individual launches");
+  }
+}
+
+void test_prefill() {
+  Rng rng(0xd351);
+  constexpr int m = 2048 + 37;
+  const Shape shapes[] = {{1024, 4096, 6, "wo_a"}, {1280, 5120, 5, "wq_a"}, {512, 5120, 5, "wkv"},
+                          {5120, 4096, 5, "wo_b"}, {16384, 1280, 5, "wq_b"}};
+  for (const Shape& s : shapes) {
+    const auto h = dgpp::exl3_random_matrix(rng, s.n, s.k, s.bits, 0.03f, 1.0f);
+    Device d;
+    d.tiles = upload(h.tiles);
+    d.suh = upload(h.suh);
+    d.svh = upload(h.svh);
+    const auto w = view_of(h, d);
+    const size_t a_stride = s.k + 8, stride = s.n + 32;
+    d.act = upload(make_act(rng, m, s.k, a_stride, 1.0f));
+    d.ws_bytes = dgpp::exl3_gemm_ws_bytes_for(s.n, s.k) + size_t(m) * s.k * 2;
+    DGPP_CUDA_OK(cudaMalloc(&d.ws, d.ws_bytes));
+    DGPP_CUDA_OK(cudaMemset(d.ws, 0, d.ws_bytes));
+    std::vector<uint16_t> ref(m * stride), got(m * stride);
+    d.out_bf16 = upload(ref);
+    auto evaluate = [&](int limit, std::vector<uint16_t>& values) {
+      DGPP_CUDA_OK(cudaMemset(d.out_bf16, 0xa5, values.size() * 2));
+      for (int r = 0; r < m; r += limit)
+        dgpp::launch_exl3_gemm_bf16(d.act + r * a_stride, a_stride, w, d.out_bf16 + r * stride,
+                                   std::min(m - r, limit), s.n, s.k, stride, nullptr, d.ws, d.ws_bytes);
+      DGPP_CUDA_OK(cudaMemcpy(values.data(), d.out_bf16, values.size() * 2, cudaMemcpyDeviceToHost));
+    };
+    evaluate(128, ref);
+    evaluate(m, got);
+    if (ref != got) throw std::runtime_error(std::string("prefill disagrees with split decode: ") + s.what);
+  }
+}
+
 void test_parity() {
   Rng rng(0x5eed);
   // One workspace for every shape, zeroed once (the contract): a layer's
@@ -248,7 +316,8 @@ int main() {
     const char* name;
     void (*fn)();
   };
-  const Case cases[] = {{"contract", test_contract}, {"parity + row invariance", test_parity}};
+  const Case cases[] = {{"contract", test_contract}, {"dense prefill", test_prefill},
+                        {"four groups", test_four_groups}, {"parity + row invariance", test_parity}};
   int failed = 0;
   for (const Case& c : cases) {
     try {

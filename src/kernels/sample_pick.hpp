@@ -293,6 +293,8 @@ void device_sample_verdict(const uint16_t* table, int rows, int world, int rank,
 // Request q's rows are [spans[2 q], spans[2 q] + spans[2 q + 1]), at most
 // rows_per_request of them, contiguous in request order, `rows` their sum.
 // positions is then indexed by row, as fed and the masks already are.
+// With request_map, spans stay in graph order while specs, counts and
+// proposal tables are indexed by physical slot.
 
 // counts[token] += delta (the host's correction of a request's context after
 // a fallback it decided: a provisionally rejected draft joins the table

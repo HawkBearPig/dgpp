@@ -77,6 +77,22 @@ the template takes depth 3. `--mtp-depth` changes it at start-up. The
 engine's adaptive verify depth (`engine.mtp_schedule`) gains nothing over
 these fixed depths on this model.
 
+### Repeatable greedy decoding on one Spark
+
+Set `"qwen4_fp8_batch_parity": true` in the one-Spark template's `engine`
+object or pass `--qwen4-fp8-batch-parity` to the server. Both templates
+leave the option off. It requires one rank and FP8 dense weights.
+
+This option keeps the solo reduction order for wide decode batches and
+processes each prefill request at its own width. It also disables early
+prefill admission unless you explicitly enable it. Early admission can
+change how a prompt splits into chunks. For the closest match to a solo
+request, leave `prefill_early_admission` unset.
+
+The trade-off is lower throughput at higher concurrency. The parity tests
+check for repeatable results on the same deployment. They do not measure
+accuracy against an independent reference.
+
 ## Requests
 
 **Reasoning.** The model thinks by default. Its template takes three effort
@@ -110,10 +126,10 @@ power-of-two scale that holds it, and the prefill's routed multiplies run on
 that instruction against activations rounded to FP8.
 
 The second rounding moves a weight by up to about 6 % of its value, and the
-decode step reads the re-encoded weights as well. On one Spark, with
-`engine.prefill_bf16_partials` beside it, the setting shortens a cold
+decode step reads the re-encoded weights as well. In the earlier one-Spark
+comparison with `engine.prefill_bf16_partials`, the setting shortened a cold
 prefill of 8K tokens from 2.71 s to 2.44 s and of 32K tokens from 10.7 s to
-9.82 s, and leaves decode speed where it was. It also changes what the model
+9.82 s, with similar decode speed. It also changes what the model
 writes. Greedy answers part from the default's within the first tokens, and
 in one of five probes the model with the setting wrote 15 in a list of
 primes where the default gives 17 a probability above 0.99. The quality set
@@ -133,13 +149,11 @@ and the engine verifies them in the next pass, so the answers are those of
 plain decoding. `--dflash-model incoai/Qwen4-35B-A3B-DFlash2 --mtp-schedule`
 runs it in place of the checkpoint's draft layer.
 
-On one Spark the drafter is faster than decoding without a draft and slower
-than the draft layer the template ships. A request alone decodes at 54.9 to
-93.3 tokens a second across the five prompt classes with the drafter under
-its schedule, at 75.5 to 108.4 with the draft layer and at 51 without a
-draft. The drafter matches the draft layer on math and trails it on the
-other four classes. The drafter's rows have not been compared with its
-reference implementation.
+In the earlier one-Spark comparison, a single request decoded at
+54.9–93.3 tokens/s across the five prompt classes with scheduled DFlash2,
+75.5–108.4 with the shipped draft layer and 51 without a draft. DFlash2
+matched the draft layer on math and trailed it on the other four classes.
+The drafter's rows have not been compared with its reference implementation.
 
 ## Validation
 
@@ -155,38 +169,46 @@ tested here.
   included. The release's reference chat encoder gives the same text on all of
   them, and 2,800 random conversations render and tokenize the same in the
   engine and in Jinja2.
-- The quality set scores 152 of 164 on HumanEval, 294 of 300 on GSM8K and
-  100 of 100 on schema extraction on one Spark, and 155, 292 and 100 on two.
+- With eight slots, one Spark scored 151/164 on HumanEval, 293/300 on
+  GSM8K and 100/100 on schema extraction. Two Sparks scored 155/164,
+  296/300 and 100/100 respectively.
 - On both templates the campaign's 15 greedy transcripts are the same with
   the draft layer and without it, and the API check passes.
-- A request of 1,048,068 prompt tokens, the whole context, prefills on one
-  Spark in 18 minutes and then decodes at 57 tokens a second. Its answer
-  lists the cities of the document's first 16 records, a million tokens
-  back, and all 16 are right. On two Sparks the longest request run has
-  523,764 tokens.
+- An earlier one-Spark retrieval test used 1,048,068 prompt tokens.
+  Prefill took 18 minutes and decode ran at 57 tokens/s. The answer
+  correctly listed the cities from all 16 records at the start of the
+  document. The December 21 campaigns reached 523,780 prompt tokens on
+  both templates.
 - On both templates every rank stays at zero swap and the ranks' operation
   streams are identical at shutdown.
 
 The full checkpoint has not been compared with the Python reference, which
 is pure Python. Two ranks sum some products in another order than one rank,
 so their greedy answers part at near ties, as they do between the exact BF16
-settings and the one-Spark template's FP8 projections. A request that
-decodes alone and the same request beside seven others part at a near tie
-too.
+settings and the one-Spark template's FP8 projections. In the isolation
+check, a request alone and the same request beside seven others produced
+different text at equal token counts. Both responses on each deployment
+matched the respective December 10 responses.
 
 ## Measurements
 
-Both templates were measured as shipped, and the
-[benchmark tables](../benchmarks.md) have every row with its method.
+Both templates ran as shipped on December 21 at `2b086d740187`. C is
+the number of concurrent requests. Decode rates count only engine decode
+steps and span five class medians. The [benchmark tables](../benchmarks.md)
+give the full method and the controls.
 
 | | One Spark | Two Sparks |
 |---|---|---|
-| Decode alone, tokens/s across five prompt classes | 75.5 to 108.4 | 94.9 to 171.3 |
-| Decode with eight requests together, tokens/s | 197.2 to 278.5 | 190.8 to 332.2 |
-| Decode alone without a draft, tokens/s | 51 | 66 |
-| Cold prefill of 2K, 8K and 32K tokens | 0.83, 2.71 and 10.7 s | 0.56, 2.00 and 8.09 s |
-| Cold prefill of 512K tokens | 360 s | 314 s |
-| Decode alone behind 512K tokens of context, tokens/s | 71.8 | 102.4 |
+| C1 decode, tokens/s | 76.4–109.9 | 95.2–170.6 |
+| C2 decode, tokens/s | 97.6–150.4 | 122.3–235.1 |
+| C4 decode, tokens/s | 155.6–215.9 | 205.4–324.8 |
+| C8 decode, tokens/s | 209.4–293.6 | 232.1–403.1 |
+| C1 plain decode, tokens/s | 51.0–51.1 | 65.5–65.8 |
+| Cold prefill at 2K / 8K / 32K, seconds | 0.726 / 2.680 / 10.643 | 0.519 / 1.990 / 8.018 |
+| Cold prefill at 256K, seconds | 108.212 | 86.990 |
+| Cold prefill at 512K, seconds | 259.275 | 225.406 |
+| C1 decode after 512K, tokens/s | 73.6 | 105.6 |
 
-On two Sparks eight requests decode about as fast as four, because a pass
-for eight requests at depth 3 verifies 32 rows.
+Compared with the December 17 measurements, cold prefill at 512K took
+26.2% less time on one Spark and 28.4% less on two. The prompt hashes,
+token counts and answers matched at every measured context length.

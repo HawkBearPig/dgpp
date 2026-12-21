@@ -20,6 +20,7 @@
 #include "common/dtypes.hpp"
 #include "common/test.hpp"
 #include "kernels/dsv41_engram.hpp"
+#include "kernels/moe_launch.hpp"
 
 namespace {
 
@@ -205,6 +206,77 @@ DGPP_TEST(dsv41_engram_hash_rows_match_the_reference_hash) {
   std::printf("[ OK ] engram hash: %d rows x %d layers x %d entries match the reference hash\n", rows, g.layers,
               g.rows_per_layer());
   cudaFree(tokens); cudaFree(req_ids); cudaFree(pos); cudaFree(spans); cudaFree(ctx); cudaFree(ids);
+}
+
+DGPP_TEST(dsv41_engram_image_resets_history_across_chunks) {
+  const Geo g = make_geo(0xD514);
+  DevHash dh(g);
+  const int width = g.layers * g.rows_per_layer();
+  auto* tokens = managed<int64_t>(4);
+  auto* requests = managed<int32_t>(4);
+  auto* positions = managed<int64_t>(4);
+  auto* spans = managed<int32_t>(2);
+  auto* mask = managed<uint8_t>(4);
+  auto* ctx = managed<int32_t>(dgpp::kDsv41EngramCtx);
+  auto* saved = managed<int32_t>(4 * dgpp::kDsv41EngramCtx);
+  auto* ids = managed<int32_t>(4 * width);
+  for (int t = 0; t < 4; ++t) {
+    tokens[t] = 10 + t;
+    requests[t] = 0;
+    positions[t] = t;
+    mask[t] = t == 1;
+  }
+  std::fill_n(ctx, dgpp::kDsv41EngramCtx, g.pad_class);
+  spans[0] = 0;
+  spans[1] = 3;
+  dh.h.image_mask = mask;
+  dgpp::dsv41_engram_hash_ids_rows(tokens, 3, requests, positions, spans, 1, ctx, dh.h, ids, nullptr);
+  dgpp::dsv41_engram_context_rows(tokens, 3, requests, positions, spans, 1, dh.token_map,
+                                  g.max_ngram, ctx, saved, nullptr, mask);
+  DGPP_CUDA_OK(cudaDeviceSynchronize());
+  const auto first = oracle_hash(g, {g.token_map[12], g.pad_class, g.pad_class, g.pad_class});
+  require(std::equal(first.begin(), first.end(), ids + 2 * width), "hash crossed an image inside a chunk");
+  require(ctx[0] == g.token_map[12] && ctx[1] == -1 && saved[dgpp::kDsv41EngramCtx] == -1,
+          "image missing from step or snapshot context");
+  dh.h.image_mask = nullptr;
+  spans[1] = 1;
+  dgpp::dsv41_engram_hash_ids_rows(tokens + 3, 1, requests, positions + 3, spans, 1, ctx, dh.h, ids, nullptr);
+  DGPP_CUDA_OK(cudaDeviceSynchronize());
+  const auto next = oracle_hash(g, {g.token_map[13], g.token_map[12], g.pad_class, g.pad_class});
+  require(std::equal(next.begin(), next.end(), ids), "hash crossed an image in the stored context");
+  cudaFree(tokens); cudaFree(requests); cudaFree(positions); cudaFree(spans);
+  cudaFree(ctx); cudaFree(saved); cudaFree(ids); cudaFree(mask);
+}
+
+DGPP_TEST(dsv41_image_expert_bias_only_changes_visual_selection) {
+  dgpp::MoeConfig cfg;
+  cfg.n_experts = 64;
+  cfg.top_k = 2;
+  cfg.routed_scaling_factor = 2;
+  cfg.router_mode = dgpp::MoeRouterMode::SqrtSoftplusBias;
+  auto* mask = managed<uint8_t>(2);
+  auto* ids = managed<int32_t>(4);
+  auto* weights = managed<float>(4);
+  auto* bias = managed<float>(64);
+  auto* scores = managed<float>(128);
+  auto* biased = managed<float>(128);
+  mask[0] = 0;
+  mask[1] = 1;
+  std::fill_n(bias, 64, 0.f);
+  std::fill_n(scores, 128, 4.f);
+  std::fill_n(biased, 128, 4.f);
+  std::fill_n(ids, 4, -1);
+  std::fill_n(weights, 4, -1.f);
+  bias[2] = 6.f;
+  bias[43] = 8.f;
+  scores[64 + 2] = 1.f;
+  scores[64 + 43] = 3.f;
+  dgpp::launch_moe_image_routes(mask, bias, scores, biased, ids, weights, cfg, 2, nullptr);
+  DGPP_CUDA_OK(cudaDeviceSynchronize());
+  require(ids[0] == -1 && weights[1] == -1.f && biased[2] == 4.f, "image bias changed a text route");
+  require(ids[2] == 2 && ids[3] == 43 && biased[64 + 43] == 11.f, "incorrect visual expert selection");
+  require(weights[2] == 0.5f && weights[3] == 1.5f, "image bias affected the expert mixture");
+  cudaFree(mask); cudaFree(ids); cudaFree(weights); cudaFree(bias); cudaFree(scores); cudaFree(biased);
 }
 
 DGPP_TEST(dsv41_engram_context_rows_advance_per_real_row) {
@@ -425,7 +497,17 @@ DGPP_TEST(dsv41_engram_gate_matches_double_oracle) {
   require(off_by_more == 0, "engram gate update within 2 bf16 ulps of the oracle everywhere (" +
                                 std::to_string(off_by_more) + " over)");
   std::printf("[ OK ] engram gate: %d rows x %d streams within budget (max %.2f ulps)\n", rows, hc, max_gate_err);
-  cudaFree(x); cudaFree(kv); cudaFree(qw); cudaFree(kw);
+  const std::vector<uint16_t> unmasked(x, x + x0.size());
+  auto* mask = managed<uint8_t>(rows);
+  for (int t = 0; t < rows; ++t) mask[t] = t % 2;
+  std::memcpy(x, x0.data(), x0.size() * 2);
+  dgpp::dsv41_engram_gate_rows(x, kv, qw, kw, rows, hc, hidden, eps, nullptr, 0, mask);
+  DGPP_CUDA_OK(cudaDeviceSynchronize());
+  for (int t = 0; t < rows; ++t) {
+    const auto* expected = (mask[t] ? x0 : unmasked).data() + t * hc * hidden;
+    require(std::equal(expected, expected + hc * hidden, x + t * hc * hidden), "Engram image gate mismatch");
+  }
+  cudaFree(mask); cudaFree(x); cudaFree(kv); cudaFree(qw); cudaFree(kw);
 }
 
 int main() {

@@ -94,6 +94,7 @@
 #include "models/dsv41/model.hpp"
 #include "models/flint/config.hpp"
 #include "models/flint/forward.hpp"
+#include "models/glimmer/forward.hpp"
 #include "models/inkling2/config.hpp"
 #include "models/inkling2/draft.hpp"
 #include "models/inkling2/forward.hpp"
@@ -104,6 +105,8 @@
 #include "models/glm4/config.hpp"
 #include "models/glm4/forward.hpp"
 #include "models/glm_dsa/config.hpp"
+#include "models/nemochonk/forward.hpp"
+#include "serve/nemochonk_frontend.hpp"
 #include "models/ergo/config.hpp"
 #include "models/ergo/forward.hpp"
 #include "models/glm_dsa/model.hpp"
@@ -843,8 +846,8 @@ struct Dsv41Family final : ServeFamily {
   std::string ckpt;
   std::vector<int64_t> eos;
   std::unique_ptr<dgpp::Dsv41Model> model;
-  Dsv41Family(const std::string& checkpoint, int index_topk, int candidate_topk_blocks, int candidate_block_size)
-      : cfg(dgpp::Dsv41TextConfig::from_json_file((fs::path(checkpoint) / "config.json").string())),
+  Dsv41Family(const std::string& checkpoint, std::string_view model_id, int index_topk, int candidate_topk_blocks, int candidate_block_size)
+      : cfg(dgpp::Dsv41TextConfig::from_json_file((fs::path(checkpoint) / "config.json").string(), model_id)),
         ckpt(checkpoint), eos{cfg.eos_token_id} {
     // The deployment's index budget (engine.index_topk / candidate_topk_blocks /
     // candidate_block_size, 2026-10-18) replaces the checkpoint's before the
@@ -917,8 +920,8 @@ struct Dsv41Family final : ServeFamily {
     dgpp::Dsv41LayerStream::set_resident_image_dir(dgpp::resident_image_dir());
     if (cfg.weights_exl3 && dgpp::Dsv41LayerStream::engram_source_dir().empty())
       throw std::invalid_argument(
-          "the EXL3 pack ships no Engram tables: set engine.engram_source to the base release "
-          "(deepseek-ai/DeepSeek-V4.1-Flash-1017) whose shards hold them (docs/deepseek_v41_flash_exl3_plan.md §1.3)");
+          std::string("EXL3 requires the matching base release's Engram shards. Set engine.engram_source to "
+                      "deepseek-ai/DeepSeek-V4.1-Flash-") + (cfg.rank_blocked_exl3() ? "1214" : "1017"));
     if (cfg.weights_exl3 && dgpp::Dsv41Model::default_prefill_act_native())
       throw std::invalid_argument(
           "engine.prefill_activations native is the DeepSeek release's recipe (fp8 activations in front of its fp8 and "
@@ -1110,6 +1113,62 @@ struct MimoFamily final : ServeFamily {
   }
 };
 
+struct NemoChonkFamily final : ServeFamily {
+  using Model = dgpp::nemo::Model;
+  std::unique_ptr<Model> model;
+  std::string ckpt;
+  std::vector<int64_t> eos{2};
+
+  NemoChonkFamily(const std::string& checkpoint, int world) : ckpt(checkpoint) {
+    dgpp::nemo::validate(ckpt, world);
+  }
+  const char* name() const override { return "nemochonk_flash"; }
+  int default_mtp_depth() const override { return 3; }
+  int64_t vocab_size() const override { return dgpp::nemo::vocab; }
+  const std::vector<int64_t>& eos_token_ids() const override { return eos; }
+  int64_t block_tokens() const override { return dgpp::nemo::block; }
+  int prefill_chunk_tokens() const override { return Model::prefill_chunk_tokens(); }
+  void set_prefill_chunk_tokens(int tokens) override { Model::set_prefill_chunk_tokens(tokens); }
+  std::string pool_check(int64_t) const override { return ""; }
+  const char* kv_format_name() const override { return "fp8"; }
+  int64_t position_limit() const override { return dgpp::nemo::context; }
+  // Warm capture on GB10 averages about 16 MiB per walk and under
+  // 2 MiB for a mixed step's pick and draft tail.
+  size_t graph_variant_bytes(bool) const override { return size_t{18} << 20; }
+  size_t graph_mixed_variant_bytes(bool) const override { return size_t{2} << 20; }
+  bool model_opens_thinking() const override { return true; }
+  int decode_rows_cap() const override { return 32; }
+  size_t lat_slot_bytes(int rows) const override { return size_t(rows) * (dgpp::nemo::hidden + dgpp::nemo::latent) * 2; }
+  dgpp::MemoryPlan plan(int rows, int64_t context, int, int, bool, int slots, bool mtp, int decode) const override {
+    return Model::plan_memory(rows, context, slots, decode, mtp);
+  }
+  size_t snapshot_bytes(int, bool mtp) const override {
+    return sizeof(dgpp::nemo::State) + (mtp ? dgpp::nemo::hidden * 2 : 0);
+  }
+  size_t cache_block_bytes(int, bool mtp) const override { return Model::block_bytes(mtp); }
+  void build_model(dgpp::BoundaryReducer* reducer, int rank, int, bool, int rows, int64_t pool,
+                   int slots, bool mtp, int decode) override {
+    model = std::make_unique<Model>(ckpt, rank, reducer, rows, pool, slots, decode, mtp);
+  }
+  void destroy_model() override { model.reset(); }
+  size_t model_snapshot_bytes() const override { return model ? model->session_snapshot_bytes() : 0; }
+  std::unique_ptr<ServeGraphEngine> make_graph_engine(
+      dgpp::net::CollectiveBus* bus, int rank, int world, uint16_t* pick_scratch,
+      int batch_min_live, uint16_t* prefix_scratch, uint16_t* gather_scratch, int candidates,
+      const dgpp::text::GrammarVocab* grammar, int prefix_slots, int mtp_depth,
+      bool compact_batches, int lookup_tail) override {
+    return std::make_unique<ServeGraphEngineOf<Model>>(
+        model.get(), bus, rank, world, pick_scratch, vocab_size(), 60000, batch_min_live,
+        prefix_scratch, gather_scratch, candidates, grammar, prefix_slots, mtp_depth, compact_batches, lookup_tail);
+  }
+  std::unique_ptr<dgpp::sched::SchedulerEngine> make_eager_engine(
+      int slots, dgpp::DecodePick pick, dgpp::DecodeSample sample, const dgpp::text::GrammarVocab* grammar,
+      int prefix_slots) override {
+    return std::make_unique<dgpp::EagerEngineAdapter<Model>>(
+        model.get(), slots, std::move(pick), std::move(sample), grammar, prefix_slots);
+  }
+};
+
 struct DoryFamily final : ServeFamily {
   dgpp::DoryConfig cfg;
   std::string ckpt;
@@ -1174,6 +1233,75 @@ struct DoryFamily final : ServeFamily {
         model.get(), slots, std::move(pick), std::move(sample), grammar, prefix_slots);
   }
 };
+struct GlimmerFamily final : ServeFamily {
+  dgpp::GlimmerConfig cfg;
+  std::string ckpt;
+  std::unique_ptr<dgpp::GlimmerModel> model;
+  GlimmerFamily(const std::string& path, dgpp::LatentFormat fmt, bool native)
+      : cfg(dgpp::GlimmerConfig::load(path)), ckpt(path) {
+    if (fmt != dgpp::LatentFormat::kBf16) throw std::invalid_argument("Muse Glimmer requires engine.kv_dtype bf16");
+    cfg.native = native && !cfg.w4a16;
+  }
+  const char* name() const override { return "muse_glimmer"; }
+  ReasoningEfforts reasoning_efforts() const override { return {{"low", "medium", "high", "xhigh"}, {}}; }
+  int64_t vocab_size() const override { return cfg.vocab_size; }
+  const std::vector<int64_t>& eos_token_ids() const override { return cfg.eos_token_ids; }
+  int64_t position_limit() const override { return cfg.max_position_embeddings; }
+  int64_t block_tokens() const override { return dgpp::GlimmerModel::kv_block_tokens_static(); }
+  int prefill_chunk_tokens() const override { return dgpp::GlimmerModel::prefill_chunk_tokens(); }
+  std::string pool_check(int64_t) const override { return ""; }
+  const char* kv_format_name() const override { return "bf16"; }
+  int decode_rows_cap() const override { return dgpp::GlimmerModel::decode_rows_cap(); }
+  size_t lat_slot_bytes(int rows) const override { return static_cast<size_t>(rows) * cfg.hidden_size * 2; }
+  void set_draft_model(const std::string& dir, bool fp8) override {
+    if (fp8) throw std::invalid_argument("Muse Glimmer uses engine.dflash_weights checkpoint (NVFP4)");
+    cfg.set_draft(dir);
+  }
+  bool block_draft_graph_ok() const override { return true; }
+  static void check(bool mtp) {
+    if (mtp) throw std::invalid_argument("Muse Glimmer uses engine.dflash_model with engine.mtp false");
+  }
+  dgpp::MemoryPlan plan(int rows, int64_t context, int rank, int world, bool, int slots,
+                        bool mtp, int decode) const override {
+    check(mtp);
+    return dgpp::GlimmerModel::plan_memory(cfg, rows, context, rank, world, slots, decode, true);
+  }
+  size_t snapshot_bytes(int, bool mtp) const override {
+    check(mtp);
+    return dgpp::GlimmerModel::snapshot_stamp;
+  }
+  size_t cache_block_bytes(int world, bool mtp) const override {
+    check(mtp);
+    return dgpp::GlimmerModel::kv_block_bytes_static(cfg, world);
+  }
+  void build_model(dgpp::BoundaryReducer* reducer, int rank, int world, bool, int rows,
+                   int64_t capacity, int slots, bool mtp, int decode) override {
+    check(mtp);
+    dgpp::GlimmerStream::set_resident_image_dir(dgpp::resident_image_dir());
+    model = std::make_unique<dgpp::GlimmerModel>(cfg, ckpt, rows, capacity, reducer, rank, world, slots, decode, true);
+  }
+  void destroy_model() override { model.reset(); }
+  size_t model_snapshot_bytes() const override { return model ? model->session_snapshot_bytes() : 0; }
+  std::unique_ptr<ServeGraphEngine> make_graph_engine(dgpp::net::CollectiveBus* bus, int rank,
+                                                      int world_, uint16_t* pick_scratch,
+                                                      int batch_min_live, uint16_t* prefix_scratch,
+                                                      uint16_t* gather_scratch, int candidates,
+                                                      const dgpp::text::GrammarVocab* grammar,
+                                                      int prefix_slots, int mtp_depth,
+                                                      bool compact_batches, int lookup_tail = 0) override {
+    return std::make_unique<ServeGraphEngineOf<dgpp::GlimmerModel>>(
+        model.get(), bus, rank, world_, pick_scratch, cfg.vocab_size, /*pick_timeout_ms=*/60000,
+        batch_min_live, prefix_scratch, gather_scratch, candidates, grammar, prefix_slots,
+        mtp_depth, compact_batches, lookup_tail);
+  }
+  std::unique_ptr<dgpp::sched::SchedulerEngine> make_eager_engine(
+      int slots, dgpp::DecodePick pick, dgpp::DecodeSample sample, const dgpp::text::GrammarVocab* grammar,
+      int prefix_slots) override {
+    return std::make_unique<dgpp::EagerEngineAdapter<dgpp::GlimmerModel>>(
+        model.get(), slots, std::move(pick), std::move(sample), grammar, prefix_slots);
+  }
+};
+
 struct FlintFamily final : ServeFamily {
   dgpp::FlintTextConfig cfg;
   std::string ckpt;
@@ -1686,14 +1814,14 @@ struct Qwen35Family final : ServeFamily {
   }
 };
 
-std::unique_ptr<ServeFamily> make_family(const std::string& ckpt, int world,
+std::unique_ptr<ServeFamily> make_family(const std::string& ckpt, std::string_view model_id, int world,
                                          dgpp::LatentFormat kv_format,
                                          const std::optional<dgpp::RopeScaling>& rope_scaling,
                                          bool fp8_head_mma, int index_topk, int candidate_topk_blocks,
                                          int candidate_block_size, const std::string& activations,
                                          const dgpp::Inkling2LoopOptions& loop) {
   const dgpp::ModelArchitecture arch =
-      dgpp::detect_architecture_file((fs::path(ckpt) / "config.json").string());
+      dgpp::detect_architecture_file(ckpt);
   if (activations != "bf16" && activations != "native")
     throw std::invalid_argument("engine.activations must be bf16 or native");
   // Loop guidance is a looped family's: no other family runs its layers more
@@ -1703,7 +1831,7 @@ std::unique_ptr<ServeFamily> make_family(const std::string& ckpt, int world,
         "engine.loop_guidance* are the looped family's (inkling2_loop); this checkpoint's family runs every layer "
         "once");
   if (arch == dgpp::ModelArchitecture::DeepseekV41)
-    return std::make_unique<Dsv41Family>(ckpt, index_topk, candidate_topk_blocks, candidate_block_size);
+    return std::make_unique<Dsv41Family>(ckpt, model_id, index_topk, candidate_topk_blocks, candidate_block_size);
   // The index budget is the DeepSeek-V4.1 indexer's: no other family has a
   // configurable selection, so a key that names one is a misconfiguration.
   if (index_topk > 0 || candidate_topk_blocks > 0 || candidate_block_size > 0)
@@ -1712,7 +1840,14 @@ std::unique_ptr<ServeFamily> make_family(const std::string& ckpt, int world,
         "(deepseek_v41) indexer's budget; this checkpoint's family has no configurable selection budget");
   if (arch == dgpp::ModelArchitecture::DeepseekV4) return std::make_unique<Dsv4Family>(ckpt);
   if (arch == dgpp::ModelArchitecture::MimoV2) return std::make_unique<MimoFamily>(ckpt, kv_format);
+  if (arch == dgpp::ModelArchitecture::NemoChonkFlash) {
+    if (activations != "native" || kv_format != dgpp::LatentFormat::kFp8)
+      throw std::invalid_argument("NemoChonk requires engine.activations=native and engine.kv_dtype=fp8");
+    return std::make_unique<NemoChonkFamily>(ckpt, world);
+  }
   if (arch == dgpp::ModelArchitecture::Dory) return std::make_unique<DoryFamily>(ckpt, world);
+  if (arch == dgpp::ModelArchitecture::MuseGlimmer)
+    return std::make_unique<GlimmerFamily>(ckpt, kv_format, activations == "native");
   if (arch == dgpp::ModelArchitecture::Flint) return std::make_unique<FlintFamily>(ckpt, kv_format);
   if (arch == dgpp::ModelArchitecture::Ergo) return std::make_unique<ErgoFamily>(ckpt, kv_format);
   if (arch == dgpp::ModelArchitecture::MinimaxM3)
@@ -1866,9 +2001,13 @@ int serve_openai(dgpp::sched::SchedulerEngine* engine, int64_t vocab_size,
   std::optional<dgpp::text::ChatTemplate> tpl;
   std::unique_ptr<dgpp::serve::ModelFrontend> frontend;
   uint64_t template_hash = 0;
-  if (family_name == "deepseek_v41") {
+  if (family_name == "nemochonk_flash") {
+    frontend = std::make_unique<dgpp::serve::NemoChonkFrontend>(&tok);
+    template_hash = 0x74656b6b656e000full;
+  } else if (family_name == "deepseek_v41") {
     const auto encoding = dgpp::text::Dsv41Prompt::encoding_for_checkpoint(ckpt, k.checkpoint_id);
-    frontend = std::make_unique<dgpp::serve::Dsv41Frontend>(&tok, encoding);
+    frontend = std::make_unique<dgpp::serve::Dsv41Frontend>(
+        &tok, encoding, engine->supports_images() ? engine->image_token_ids().pad : -1);
     template_hash = dgpp::text::Dsv41Prompt::source_hash(encoding);
     DGPP_LOG_INFO("serve: tokenizer {:#x}, the DeepSeek-V4.1 prompt renderer {:#x}", tok.revision_hash(),
                   template_hash);
@@ -1911,7 +2050,13 @@ int serve_openai(dgpp::sched::SchedulerEngine* engine, int64_t vocab_size,
         vision_frontend = std::make_unique<dgpp::serve::GlmVisionFrontend>(&tok, &*tpl, ids);
       else if (qwen4_family(family_name) || family_name == "qwen3_5")
         vision_frontend = std::make_unique<dgpp::serve::QwenVisionFrontend>(&tok, &*tpl, ids);
-      else if (family_name == "minimax_m3")
+      else if (family_name == "muse_glimmer") {
+        dgpp::serve::ImagePreprocess prep{28, 1, dgpp::kMaxImageTokens, false, 256};
+        prep.glimmer = true;
+        vision_frontend = std::make_unique<dgpp::serve::VisionFrontend>(
+            &tok, &*tpl, dgpp::serve::VisionSpec{ids, "<|image_start|>", "<|patch|>", "<|image_end|>",
+                                                 prep, 200091, "<|video|>"});
+      } else if (family_name == "minimax_m3")
         vision_frontend = std::make_unique<dgpp::serve::MinimaxVisionFrontend>(&tok, &*tpl, ids);
       else if (family_name == "inkling2_loop")
         vision_frontend = std::make_unique<dgpp::serve::InklingVisionFrontend>(&tok, &*tpl, ids);
@@ -2206,6 +2351,7 @@ int main(int argc, char** argv) {
       "    checked against the node's free memory and refused with the plan\n"
       "    itemized when it does not fit\n"
       "  [--fp8-head gemv|mma (default gemv)]: opt in to Qwen FP8 head streaming MMA.\n"
+      "  [--[no-]qwen4-fp8-batch-parity]: favor repeatable single-rank Qwen4 FP8 batches (default off).\n"
       "  [--bf16-weights checkpoint|bf12|bf12+bf16 (default checkpoint)]: the resident\n"
       "    form of the bf16 weights the decode GEMV reads. bf12: a lossless 12-bit\n"
       "    form ALONE (bitwise the bf16 GEMV, 0.75 of the bytes per step and of the\n"
@@ -2354,6 +2500,7 @@ int main(int argc, char** argv) {
   std::string ngram_table_model;         // the table's shards from another cached snapshot (engine.ngram_table_model)
   std::string engram_source;             // the DeepSeek-V4.1 Engram tables' snapshot (engine.engram_source)
   std::string fp8_head = "gemv";
+  bool qwen4_fp8_batch_parity = false;
   std::string draft_head = "exact";         // the MTP draft head's read: exact | screen (engine.draft_head)
   int draft_head_blocks = 32;               // the screen's candidate cap (engine.draft_head_blocks)
   std::string dense_weights = "checkpoint";  // the Qwen dense stack: checkpoint | fp8
@@ -2542,6 +2689,7 @@ int main(int argc, char** argv) {
     engram_source = e.engram_source;
     dense_weights = e.dense_weights;
     fp8_head = e.fp8_head;
+    qwen4_fp8_batch_parity = e.qwen4_fp8_batch_parity;
     draft_head = e.draft_head;
     draft_head_blocks = e.draft_head_blocks;
     mtp_expert_format = e.mtp_expert_format;
@@ -2727,6 +2875,8 @@ int main(int argc, char** argv) {
     else if (a == "--dense-weights") dense_weights = next();
     else if (a == "--fp8-head")
       fp8_head = next();
+    else if (a == "--qwen4-fp8-batch-parity") qwen4_fp8_batch_parity = true;
+    else if (a == "--no-qwen4-fp8-batch-parity") qwen4_fp8_batch_parity = false;
     else if (a == "--draft-head") {
       draft_head = next();
       draft_head_cli = true;
@@ -3018,8 +3168,10 @@ int main(int argc, char** argv) {
   // rank 0, from the checkpoint's architecture alone.
   if (mtp && !mtp_depth_explicit && !ckpt.empty()) {
     const dgpp::ModelArchitecture arch =
-        dgpp::detect_architecture_file((fs::path(ckpt) / "config.json").string());
-    if (arch == dgpp::ModelArchitecture::MinimaxM3) {
+        dgpp::detect_architecture_file(ckpt);
+    if (arch == dgpp::ModelArchitecture::NemoChonkFlash) {
+      mtp_depth = 3;
+    } else if (arch == dgpp::ModelArchitecture::MinimaxM3) {
       const auto draft =
           dgpp::minimax_dspark_config_file((fs::path(ckpt) / "dspark" / "config.json").string());
       mtp_depth = draft.drafts();
@@ -3043,7 +3195,7 @@ int main(int argc, char** argv) {
       if (runtime_adapter_path.empty())
         throw std::runtime_error(
             "engine.runtime_adapters requires engine.runtime_adapter_path for serving");
-      if (dgpp::detect_architecture_file((fs::path(ckpt) / "config.json").string()) !=
+      if (dgpp::detect_architecture_file(ckpt) !=
           dgpp::ModelArchitecture::GlmMoeDsa)
         throw std::runtime_error("engine.runtime_adapters currently requires GLM DSA");
       const auto manifest_path = fs::path(runtime_adapter_path) / "dgpp_adapter.json";
@@ -3082,6 +3234,7 @@ int main(int argc, char** argv) {
     ws.ngram_table = ngram_table;
     ws.dense_weights = dense_weights;
     ws.fp8_head = fp8_head;
+    ws.qwen4_fp8_batch_parity = qwen4_fp8_batch_parity;
     ws.draft_head = draft_head;
     ws.draft_head_blocks = draft_head_blocks;
     ws.mtp_expert_format = mtp_expert_format;
@@ -3221,7 +3374,7 @@ int main(int argc, char** argv) {
   if (world > 1 && !ckpt.empty()) {
     bool is_dory = false;
     try {
-      is_dory = dgpp::detect_architecture_file((fs::path(ckpt) / "config.json").string()) ==
+      is_dory = dgpp::detect_architecture_file(ckpt) ==
                 dgpp::ModelArchitecture::Dory;
     } catch (const std::exception&) {
     }
@@ -3275,6 +3428,7 @@ int main(int argc, char** argv) {
         ngram_table = ws.ngram_table;
         dense_weights = ws.dense_weights;
         fp8_head = ws.fp8_head;
+        qwen4_fp8_batch_parity = ws.qwen4_fp8_batch_parity;
         draft_head = ws.draft_head;
         draft_head_blocks = ws.draft_head_blocks;
         mtp_expert_format = ws.mtp_expert_format;
@@ -3480,6 +3634,14 @@ int main(int argc, char** argv) {
   if (fp8_head == "mma" && dense_weights != "fp8") {
     DGPP_LOG_ERROR("engine.fp8_head mma requires engine.dense_weights fp8");
     return 1;
+  }
+  if (qwen4_fp8_batch_parity) {
+    if (world != 1 || dense_weights != "fp8") {
+      DGPP_LOG_ERROR("engine.qwen4_fp8_batch_parity requires world_size 1 and engine.dense_weights fp8");
+      return 1;
+    }
+    // Keep short prompts whole when they arrive during another prefill.
+    if (!prefill_early_admission_override.has_value()) prefill_early_admission_override = false;
   }
   if (draft_head != "exact" && draft_head != "screen") {
     DGPP_LOG_ERROR("engine.draft_head (--draft-head) must be exact or screen, got '{}'", draft_head);
@@ -3883,7 +4045,7 @@ int main(int argc, char** argv) {
     loop_options.guidance = loop_guidance;
     loop_options.strength = loop_guidance_strength;
     std::unique_ptr<ServeFamily> family =
-        make_family(ckpt, world, kv_format, rope_scaling, fp8_head == "mma", index_topk, candidate_topk_blocks,
+        make_family(ckpt, model_id, world, kv_format, rope_scaling, fp8_head == "mma", index_topk, candidate_topk_blocks,
                     candidate_block_size, activations, loop_options);
     if (window_prefix_histories && (!windowed_kv || nvme_cache || !prefix_cache_gib))
       throw std::invalid_argument("engine.window_prefix_histories requires windowed_kv and an in-memory prefix cache");
@@ -3891,6 +4053,14 @@ int main(int argc, char** argv) {
       auto* ink = dynamic_cast<Inkling2Family*>(family.get());
       if (!ink) throw std::invalid_argument("engine.windowed_kv currently requires Inkling 2");
       ink->cfg.windowed_kv = true;
+    }
+    if (qwen4_fp8_batch_parity) {
+      auto* qwen = dynamic_cast<QwenFamily*>(family.get());
+      if (!qwen || !qwen->cfg.experts_fp8_f32_scales)
+        throw std::invalid_argument("engine.qwen4_fp8_batch_parity requires Qwen4-35B-A3B-FP8");
+      qwen->cfg.fp8_batch_parity = true;
+      DGPP_LOG_INFO("Qwen4 FP8 batch parity enabled (prefill_early_admission={})",
+                    *prefill_early_admission_override);
     }
     if (dflash_attention_mix) {
       auto* qwen = dynamic_cast<QwenFamily*>(family.get());
@@ -4104,7 +4274,7 @@ int main(int argc, char** argv) {
     }
     if (std::string(family->name()) != "glm5" && std::string(family->name()) != "glm_moe_dsa" &&
         std::string(family->name()) != "mimo_v2" && std::string(family->name()) != "flint" &&
-        std::string(family->name()) != "ergo" &&
+        std::string(family->name()) != "ergo" && family_name != "nemochonk_flash" &&
         std::string(family->name()) != "qwen3_5" && !qwen4_family(family->name()) && kv_dtype != "bf16")
       DGPP_LOG_WARN("serve: --kv-dtype {} applies to the GLM-5.3 latent caches, the MiMo-V2, Flint and Ergo K/V caches "
                     "and the Qwen3.5 / Qwen3.8-Flash-Next K/V pools only; the {} caches stay bf16",
@@ -4141,6 +4311,17 @@ int main(int argc, char** argv) {
                      family->name());
       return 1;
     }
+    // 1017 and 1214 have identical configs, tokenizer files and Engram
+    // tensor shapes. The repository ID or upstream encoder distinguishes
+    // the 1214 snapshot before the loader can mix their learned weights.
+    const auto* flash = dynamic_cast<const Dsv41Family*>(family.get());
+    const bool rank_blocked_flash = flash && flash->cfg.rank_blocked_exl3();
+    if (rank_blocked_flash &&
+        dgpp::text::Dsv41Prompt::encoding_for_checkpoint(dgpp::Dsv41LayerStream::engram_source_dir(), engram_source) !=
+            dgpp::text::Dsv41Prompt::Encoding::kLiteral) {
+      DGPP_LOG_ERROR("the rank-blocked EXL3 pack requires engine.engram_source deepseek-ai/DeepSeek-V4.1-Flash-1214");
+      return 1;
+    }
     if (std::string(family->name()) != "deepseek_v41" && prefill != "bounded")
       DGPP_LOG_WARN("serve: --prefill {} applies to the DeepSeek-V4.1 family only; the {} family prefills every layer",
                     prefill, family->name());
@@ -4164,6 +4345,11 @@ int main(int argc, char** argv) {
     sampling_defaults.min_p = generation_defaults.effective_min_p();
     sampling_defaults.repetition_penalty =
         generation_defaults.effective_repetition_penalty();
+    if (family_name == "nemochonk_flash" && !generation_defaults.file_found) {
+      sampling_defaults.temperature = 1.f;
+      sampling_defaults.top_p = 1.f;
+      sampling_defaults.min_p = 0.005f;
+    }
     if (temperature) sampling_defaults.temperature = *temperature;
     if (top_p) sampling_defaults.top_p = *top_p;
     if (top_k) sampling_defaults.top_k = *top_k;
@@ -4351,7 +4537,13 @@ int main(int argc, char** argv) {
                 graph_batch_min_live > 1 && max_concurrency > 1 && decode_rows >= 3 && partitioned_bus
             ? ergo_family->cfg.num_moe_layers()
             : 0;
-    const int extra_graph_nodes = adapter_graph_nodes + route_graph_nodes + exchange_graph_nodes;
+    const bool nemo = dynamic_cast<const NemoChonkFamily*>(family.get()) != nullptr;
+    const int nemo_graph_nodes =
+        nemo && decode_graph && collective_transport == "write"
+            ? std::max(0, dgpp::nemo::Model::graph_node_bound(decode_rows, graph_rows_per_request - 1) -
+                              dgpp::net::kBusMaxGraphGens)
+            : 0;
+    const int extra_graph_nodes = adapter_graph_nodes + route_graph_nodes + exchange_graph_nodes + nemo_graph_nodes;
     const auto bus_profiling = profiling == "detailed" ? dgpp::net::BusProfiling::kDetailed
                                : profiling == "timing" ? dgpp::net::BusProfiling::kTiming
                                                        : dgpp::net::BusProfiling::kOff;
@@ -4395,9 +4587,9 @@ int main(int argc, char** argv) {
     // The recorded decode graphs, for a family that says what one holds:
     // the variants a warm-up records, counted as the engine counts its
     // scheduled depth options (configure_verify_schedule).
-    // The per-request DSpark schedule waits for confidence near the
+    // A per-request schedule waits for confidence near the
     // previous replay's end. Share one graph per shape across both events.
-    const bool reuse_graphs = (ergo_family || dynamic_cast<const Dsv41Family*>(family.get())) &&
+    const bool reuse_graphs = (ergo_family || flash || nemo) &&
                               mtp_schedule && mtp_schedule_per_request;
     size_t graph_bytes = 0;
     if (decode_graph && family->graph_variant_bytes(!dflash_dir.empty()) > 0) {
@@ -4413,11 +4605,13 @@ int main(int argc, char** argv) {
         options = std::max(1, mtp_schedule_options > 0 ? std::min({span, fit, mtp_schedule_options})
                                                         : std::min(span, fit));
       }
+      const bool singleton = nemo && compact_batches && (!mtp_schedule || mtp_schedule_per_request);
       int shared_rows = 0;
       const int variants = dgpp::scheduled_graph_variants(max_concurrency, depth, decode_rows, options,
                                                           mtp_schedule && mtp_schedule_per_request, &shared_rows,
-                                                          reuse_graphs);
-      const int mixed = dgpp::scheduled_mixed_graph_variants(max_concurrency, depth, decode_rows, options, reuse_graphs);
+                                                          reuse_graphs, singleton);
+      const int mixed = dgpp::scheduled_mixed_graph_variants(max_concurrency, depth, decode_rows, options,
+                                                           reuse_graphs, singleton);
       graph_bytes = static_cast<size_t>(variants - shared_rows) * family->graph_variant_bytes(!dflash_dir.empty()) +
                     static_cast<size_t>(shared_rows) * family->graph_shared_rows_variant_bytes(!dflash_dir.empty()) +
                     static_cast<size_t>(mixed) * family->graph_mixed_variant_bytes(!dflash_dir.empty());
@@ -4558,12 +4752,14 @@ int main(int argc, char** argv) {
       // Ergo's markers are control tokens its format names, not markers a
       // tokenizer is searched for: the family's prompt builder states them.
       const bool ergo = std::string(family->name()) == "ergo";
-      const dgpp::text::ChatMarkers declared = ergo ? dgpp::text::ErgoPrompt::markers(tok) : dgpp::text::ChatMarkers{};
+      const dgpp::text::ChatMarkers declared =
+          nemo ? dgpp::serve::NemoChonkFrontend::controls()
+               : ergo ? dgpp::text::ErgoPrompt::markers(tok) : dgpp::text::ChatMarkers{};
       dgpp::text::GrammarVocab v = dgpp::text::GrammarVocab::from_tokenizer(
           tok, generation_eos, static_cast<int>(family->vocab_size()),
           std::string(family->name()) == "deepseek_v4" ? dgpp::text::DsmlDialect::kV4
                                                        : dgpp::text::DsmlDialect::kV41,
-          family->model_opens_thinking(), ergo ? &declared : nullptr);
+          family->model_opens_thinking(), (ergo || nemo) ? &declared : nullptr);
       DGPP_LOG_INFO(
           "serve: grammar vocabulary built ({} ids, tool markers {}, "
           "call-turn EOS {})",
@@ -4656,16 +4852,17 @@ int main(int argc, char** argv) {
         // verification batch before reading the payload. The bus keeps
         // the ordinary grid for small messages and other topologies.
         bus_options.write_trailer_wait = bus_transport == dgpp::net::BusLatencyTransport::kWrite;
-        // The 40-layer Flash walk fits two nodes per boundary in the
-        // regular graph budget. The bus selects by message size and rails.
-        if (const auto* flash = dynamic_cast<const Dsv41Family*>(family.get()))
+        // The bus selects two-stage reductions by message size and rails.
+        const bool glimmer = dynamic_cast<const GlimmerFamily*>(family.get()) != nullptr;
+        if (nemo || glimmer) bus_options.write_two_stage = bus_options.write_trailer_wait && world == 4;
+        if (flash)
           bus_options.write_two_stage = bus_options.write_trailer_wait && world == 4 &&
                                         flash->cfg.hidden_size == 5120 && flash->cfg.num_hidden_layers == 40;
-        bus_options.pair_bulk_segments =
+        bus_options.pair_bulk_segments = ((nemo || glimmer) && (partitioned_bus || bus_options.write_two_stage)) ||
             (collective_transport == "flag" && std::string_view(family->name()) == "ergo") ||
             (prefill_replicate_attention && std::string_view(family->name()) == "deepseek_v41" &&
              (collective_transport == "flag" || bus_options.write_two_stage));
-        bus_options.token_owned_graphs = route_graph_nodes > 0 || (exchange_graph_nodes > 0 && partitioned_bus);
+        bus_options.token_owned_graphs = route_graph_nodes > 0 || ((nemo || exchange_graph_nodes > 0) && partitioned_bus);
         bus = std::make_unique<dgpp::net::CollectiveBus>(bus_options);
         std::string err;
         if (!bus->start(&err))
@@ -4677,11 +4874,9 @@ int main(int argc, char** argv) {
         // record, so every rank here runs the same shape. A short world was
         // refused there, with the reason in the log.
 
-        // The eager walk's boundary reducer: DeepSeek-V4.1-Flash folds on
-        // its own stream (plan D9, the stream-ordered reducer; 2026-09-14),
-        // DGPP_DSV41_EAGER_FOLD=1 restores the host-driven one for an A/B;
-        // the other families keep the host-driven reducer.
-        const bool stream_folds = (std::string(family->name()) == "deepseek_v41" &&
+        // NemoChonk and DeepSeek-V4.1-Flash use stream-ordered reductions.
+        // DGPP_DSV41_EAGER_FOLD=1 selects host-driven folds for DeepSeek.
+        const bool stream_folds = nemo || (std::string(family->name()) == "deepseek_v41" &&
                                    std::getenv("DGPP_DSV41_EAGER_FOLD") == nullptr) ||
                                   std::string(family->name()) == "deepseek_v4";
         std::unique_ptr<dgpp::BoundaryReducer> reducer_owner;
@@ -4881,9 +5076,13 @@ int main(int argc, char** argv) {
                                                     mtp_schedule_min_depth,
                                                     static_cast<float>(mtp_schedule_base_ms), mtp_schedule_adapt,
                                                     mtp_schedule_options, mtp_schedule_max_live);
-            if (mtp_schedule_per_request)
-              graph_engine->configure_schedule_per_request(true, reuse_graphs,
-                                                           world == 4 && !mtp_schedule_best_option);
+            if (mtp_schedule_per_request) {
+              // For the TP2 rank-blocked pack, also narrow the next DSpark
+              // proposal block on short scalar passes. The graph engine
+              // checks the confidence head and available depth.
+              const bool adapt = world == 4 || (world == 2 && rank_blocked_flash);
+              graph_engine->configure_schedule_per_request(true, reuse_graphs, adapt && !mtp_schedule_best_option);
+            }
             graph_engine->set_schedule_best_option(mtp_schedule_best_option);
             if (mtp_schedule_best_option)
               DGPP_LOG_INFO("rank {}: between the recorded verify depths a step takes the one of the largest expected "

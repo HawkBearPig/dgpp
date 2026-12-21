@@ -46,16 +46,18 @@ __global__ void hash_ids_rows_kernel(const int64_t* __restrict__ tokens, int row
   const int request = Prefixed ? 0 : req_ids[t];
   const int32_t* c = !Prefixed && request >= 0 ? ctx + static_cast<int64_t>(request) * kDsv41EngramCtx : nullptr;
   int64_t y[kMaxNgram];
+  bool blocked = request < 0;
   for (int k = 0; k < h.max_ngram; ++k) {
-    if (request < 0) {
-      y[k] = h.pad_class;
-    } else if (k == 0) {
-      y[k] = h.token_map[tokens[t]];
-    } else if (Prefixed || p >= k) {
-      y[k] = h.token_map[tokens[t - k]];
-    } else {
-      y[k] = c[k - 1 - p];  // the context's (k - p)-th newest id (pad past the start)
+    int32_t id = -1;
+    if (!blocked) {
+      if (Prefixed || p >= k) {
+        if (!h.image_mask || !h.image_mask[t - k]) id = h.token_map[tokens[t - k]];
+      } else {
+        id = c[k - 1 - p];
+      }
     }
+    blocked = id < 0;
+    y[k] = blocked ? h.pad_class : id;
   }
   const int64_t* mult = h.multipliers + static_cast<int64_t>(l) * h.max_ngram;
   // int64 products under torch's wrapping multiply (the unsigned form
@@ -82,7 +84,8 @@ __global__ void context_rows_kernel(const int64_t* __restrict__ tokens,
                                     const int64_t* __restrict__ pos,
                                     const int32_t* __restrict__ spans, int num_requests,
                                     const int32_t* __restrict__ token_map, int keep,
-                                    int32_t* __restrict__ ctx, int32_t* __restrict__ ctx_rows) {
+                                    int32_t* __restrict__ ctx, int32_t* __restrict__ ctx_rows,
+                                    const uint8_t* image_mask) {
   dgpp_pdl_wait();
   const int q = Parallel ? blockIdx.x : blockIdx.x * blockDim.x + threadIdx.x;
   if (q >= num_requests) return;
@@ -102,7 +105,7 @@ __global__ void context_rows_kernel(const int64_t* __restrict__ tokens,
           if (!state) snapshot[k] = 0;
           else if (k >= keep) snapshot[k] = state[k];
           else if (j < k) snapshot[k] = state[k - j - 1];
-          else snapshot[k] = token_map[tokens[s + j - k]];
+          else snapshot[k] = image_mask && image_mask[s + j - k] ? -1 : token_map[tokens[s + j - k]];
         }
       }
       // All readers of the incoming history must finish before we replace it.
@@ -126,7 +129,7 @@ __global__ void context_rows_kernel(const int64_t* __restrict__ tokens,
   for (int t = s; t < s + len; ++t) {
     if (pos[t] >= 0) {
       for (int k = keep - 1; k > 0; --k) cur[k] = cur[k - 1];
-      cur[0] = token_map[tokens[t]];
+      cur[0] = image_mask && image_mask[t] ? -1 : token_map[tokens[t]];
       touched = true;
     }
     for (int k = 0; k < kDsv41EngramCtx; ++k)
@@ -198,11 +201,12 @@ __device__ __forceinline__ float block_sum(float v, float* scratch) {
 __global__ void gate_rows_kernel(uint16_t* __restrict__ x, const uint16_t* __restrict__ kv,
                                  const uint16_t* __restrict__ q_weight,
                                  const uint16_t* __restrict__ k_weight, int rows, int hc,
-                                 int hidden, float eps, int row_stride, int plane_stride) {
+                                 int hidden, float eps, int row_stride, int plane_stride,
+                                 const uint8_t* image_mask) {
   dgpp_pdl_wait();
   __shared__ float scratch[kGateThreads / 32];
   const int t = blockIdx.x / hc, i = blockIdx.x % hc;
-  if (t >= rows) return;
+  if (t >= rows || (image_mask && image_mask[t])) return;
   uint16_t* xi = x + (static_cast<size_t>(t) * hc + i) * hidden;
   const uint16_t* row = kv + static_cast<size_t>(t) * row_stride * hidden;
   const uint16_t* key = row + static_cast<size_t>(i) * plane_stride * hidden;
@@ -284,7 +288,7 @@ void dsv41_engram_hash_pending(const int64_t* tokens, int groups, int block, con
 void dsv41_engram_context_rows(const int64_t* tokens, int rows, const int32_t* req_ids,
                                const int64_t* pos, const int32_t* req_spans, int num_requests,
                                const int32_t* token_map, int max_ngram, int32_t* ctx,
-                               int32_t* ctx_rows, cudaStream_t stream) {
+                               int32_t* ctx_rows, cudaStream_t stream, const uint8_t* image_mask) {
   if (rows <= 0 || num_requests <= 0) return;
   if (!tokens || !req_ids || !pos || !req_spans || !token_map || !ctx || !ctx_rows)
     throw std::invalid_argument("dsv41_engram_context: null pointer");
@@ -292,10 +296,10 @@ void dsv41_engram_context_rows(const int64_t* tokens, int rows, const int32_t* r
     throw std::invalid_argument("dsv41_engram_context: max_ngram outside [2, 5]");
   if (rows >= 128 && rows / num_requests >= 32) {
     context_rows_kernel<true><<<num_requests, 256, 0, stream>>>(
-        tokens, req_ids, pos, req_spans, num_requests, token_map, max_ngram - 1, ctx, ctx_rows);
+        tokens, req_ids, pos, req_spans, num_requests, token_map, max_ngram - 1, ctx, ctx_rows, image_mask);
   } else {
     context_rows_kernel<false><<<(num_requests + 63) / 64, 64, 0, stream>>>(
-        tokens, req_ids, pos, req_spans, num_requests, token_map, max_ngram - 1, ctx, ctx_rows);
+        tokens, req_ids, pos, req_spans, num_requests, token_map, max_ngram - 1, ctx, ctx_rows, image_mask);
   }
   DGPP_CUDA_OK(cudaGetLastError());
 }
@@ -320,7 +324,7 @@ void dsv41_engram_gather_staged_bf16(const uint8_t* staged, int n, int rows_loca
 
 void dsv41_engram_gate_rows(uint16_t* x, const uint16_t* kv, const uint16_t* q_weight,
                             const uint16_t* k_weight, int rows, int hc, int hidden, float eps,
-                            cudaStream_t stream, int plane_rows) {
+                            cudaStream_t stream, int plane_rows, const uint8_t* image_mask) {
   if (rows <= 0) return;
   if (!x || !kv || !q_weight || !k_weight) throw std::invalid_argument("dsv41_engram_gate: null pointer");
   if (hc <= 0 || hidden <= 0 || (plane_rows != 0 && plane_rows < rows))
@@ -328,7 +332,7 @@ void dsv41_engram_gate_rows(uint16_t* x, const uint16_t* kv, const uint16_t* q_w
   if (static_cast<int64_t>(rows) * hc > 65535 * 64LL)
     throw std::invalid_argument("dsv41_engram_gate: too many rows");
   gate_rows_kernel<<<rows * hc, kGateThreads, 0, stream>>>(x, kv, q_weight, k_weight, rows, hc, hidden,
-                                                           eps, plane_rows ? 1 : hc + 1, plane_rows ? plane_rows : 1);
+                                                           eps, plane_rows ? 1 : hc + 1, plane_rows ? plane_rows : 1, image_mask);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 

@@ -187,9 +187,9 @@ class Lane:
         context = self.surface.get("context")
         return context.get("request_limit_tokens") if isinstance(context, dict) else None
 
-    def ask(self, prompt, max_tokens, timeout=None):
+    def ask(self, prompt, max_tokens, timeout=None, *, messages=None):
         body = json.dumps({"model": self.model,
-                           "messages": [{"role": "user", "content": prompt}],
+                           "messages": messages or [{"role": "user", "content": prompt}],
                            "max_tokens": max_tokens, "temperature": 0, "stream": True,
                            "stream_options": {"include_usage": True}})
         # A 512K prefill is minutes, not seconds; the budget scales with the

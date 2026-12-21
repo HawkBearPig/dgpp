@@ -106,8 +106,8 @@ struct BusOptions {
   // all three at once) — 28.3 Gb/s on the four-node 200 Gb/s fabric,
   // where 15/28/40 all ran clean and unpaced lost packets. A world without
   // a switch derives its pace from one PCIe function's share of the port
-  // and the most peers a device carries (bus_derived_bulk_pace_gbps):
-  // 28.3 Gb/s on a chain of four, 42.5 on a ring of four. 0 = unpaced;
+  // and the cable cut (bus_derived_bulk_pace_gbps): 28.3 Gb/s on a chain of
+  // four or a ring of four or five, 14.2 on a chain of five. 0 = unpaced;
   // positive = that rate. bulk_pace_gbps() reports the resolved value.
   double bulk_pace_gbps = -1.0;
 

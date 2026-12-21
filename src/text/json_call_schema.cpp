@@ -124,6 +124,11 @@ std::string json_call_schema(const std::vector<const GrammarTool*>& tools, std::
       if (!defs.empty()) defs += ',';
       defs += tool_defs.members;
     }
+    if (args_key.empty()) {
+      if (tools.size() != 1) throw std::invalid_argument("standalone arguments require one tool");
+      calls.push_back(args);
+      continue;
+    }
     calls.push_back(R"({"type":"object","properties":{"name":{"const":)" + quoted(tool.name) + "}," + quoted(args_key) +
                     ":" + args + R"(},"required":["name",)" + quoted(args_key) + R"(],"additionalProperties":false})");
   }

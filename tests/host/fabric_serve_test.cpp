@@ -858,6 +858,20 @@ void test_journal_codec() {
           dgpp::serve::decode_journal_line(dgpp::serve::encode_journal_settings(head));
       require(decoded.world_settings.fp8_head == mode, "codec: head mode round-trips");
     }
+    {
+      auto base = ws;
+      base.prefill_early_admission = false;
+      const auto legacy = dgpp::serve::encode_journal_settings(base);
+      require(legacy.find("q4parity") == std::string::npos &&
+                  !dgpp::serve::decode_journal_line(legacy).world_settings.qwen4_fp8_batch_parity,
+              "codec: existing records keep batch parity off");
+      auto parity = base;
+      parity.qwen4_fp8_batch_parity = true;
+      const auto decoded = dgpp::serve::decode_journal_line(dgpp::serve::encode_journal_settings(parity));
+      require(decoded.world_settings == parity, "codec: batch parity round-trips");
+      require(canonical_world_config(parity, 0) != canonical_world_config(base, 0),
+              "batch parity must have its own cache identity");
+    }
     for (const std::string mode : {"exact", "screen"}) {
       auto dh = ws;
       dh.draft_head = mode;
@@ -2502,6 +2516,28 @@ DGPP_TEST(journal_sampling_specs_roundtrip_under_fuzz) {
     }
     require(refused, "fuzz: a strength outside [0, 2] is refused at decode");
   }
+}
+
+DGPP_TEST(journal_pixtral_preserves_bf16_patches_and_row_delimiters) {
+  dgpp::serve::GenerationService::PassEvents events;
+  auto& r = events.submits.emplace_back();
+  r.id = "pixtral";
+  r.prompt = {3, 10, 12, 10, 13, 4};
+  r.images.push_back({1, 2, 28, 56, std::vector<uint8_t>(28 * 56 * 6, 0xab)});
+  r.images[0].pixtral = true;
+  const auto line = dgpp::serve::encode_journal_tick(events);
+  const auto peer = dgpp::serve::decode_journal_line(line);
+  const auto& im = peer.submits.at(0).images.at(0);
+  require(im.pixtral && im.offset == 1 && im.tokens == 2 && im.rgb == r.images[0].rgb,
+          "Pixtral normalized patches changed on the peer");
+  r.prompt.resize(4);
+  bool threw = false;
+  try {
+    dgpp::serve::decode_journal_line(dgpp::serve::encode_journal_tick(events));
+  } catch (const std::exception&) {
+    threw = true;
+  }
+  require(threw, "Pixtral span must include each row delimiter");
 }
 
 DGPP_TEST(journal_images_roundtrip_and_validation) {

@@ -11,6 +11,9 @@
 // Engram tables mmap'ed and gathered from the shard; resident cache hits
 // and the image round trip; a geometry the world does not divide and a
 // checkpoint that does not bind are refused by name.
+#include <fcntl.h>
+#include <unistd.h>
+
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -27,6 +30,7 @@
 #include "common/cuda_check.hpp"
 #include "common/dtypes.hpp"
 #include "common/test.hpp"
+#include "../common/temp_dir.hpp"
 #include "dsv41_fixture.hpp"
 #include "glm_rng.hpp"
 #include "loaders/safetensors.hpp"
@@ -173,6 +177,31 @@ std::vector<uint8_t> bf16_as_f32(const std::vector<uint8_t>& bf16) {
   return out;
 }
 
+void check_native_indexer(const Fixture& fx, const dgpp::Dsv41LayerResident& r, const std::string& ap,
+                          const std::string& tag) {
+  const auto& cfg = fx.cfg;
+  if (cfg.is_index_source(r.layer)) {
+    require(r.attn.index_source(), tag + "indexer present");
+    check_fp8_full(fx, r.attn.idx_wq_b, ap + "indexer.wq_b", tag + "indexer wq_b");
+    expect_device_equals(r.attn.idx_wp, fx.bytes(ap + "indexer.weights_proj.weight"), tag + "indexer weights_proj");
+  } else {
+    require(!r.attn.index_source() && r.attn.idx_wp == nullptr, tag + "no indexer");
+  }
+  if (cfg.is_kv_source(r.layer)) {
+    require(r.attn.kv_source(), tag + "kv source present");
+    expect_device_equals(r.attn.idx_wk, fx.bytes(ap + "indexer.wk.weight"), tag + "index keys wk");
+    expect_device_equals(r.attn.idx_k_norm, fx.bytes(ap + "indexer.k_norm.weight"), tag + "index keys norm");
+    expect_device_equals(r.attn.comp_wkv, fx.bytes(ap + "compressor.wkv.weight"), tag + "compressor wkv");
+    expect_device_equals(r.attn.comp_norm, fx.bytes(ap + "compressor.norm.weight"), tag + "compressor norm");
+    if (cfg.compress_ratio(r.layer) > 1)
+      expect_device_equals(r.attn.comp_wgate, fx.bytes(ap + "compressor.wgate.weight"), tag + "compressor wgate");
+    else
+      require(r.attn.comp_wgate == nullptr, tag + "no gate at ratio 1");
+  } else {
+    require(!r.attn.kv_source() && r.attn.idx_wk == nullptr && r.attn.comp_wgate == nullptr, tag + "no compressor");
+  }
+}
+
 void check_layer(const Fixture& fx, const Dsv41LayerStream& s, const dgpp::Dsv41LayerResident& r) {
   const Dsv41TextConfig& cfg = fx.cfg;
   const dgpp::Dsv41LocalGeometry& g = s.geometry();
@@ -204,26 +233,7 @@ void check_layer(const Fixture& fx, const Dsv41LayerStream& s, const dgpp::Dsv41
   check_fp8(fx, r.attn.wq_b, ap + "wq_b", g.head_begin * hd, g.local_heads * hd, {}, tag + "wq_b");
   check_fp8(fx, r.attn.wo_a, ap + "wo_a", g.group_begin * ol, g.local_groups * ol, {}, tag + "wo_a");
   check_fp8(fx, r.attn.wo_b, ap + "wo_b", 0, 0, {{g.group_begin * ol, g.local_groups * ol}}, tag + "wo_b");
-  if (cfg.is_index_source(r.layer)) {
-    require(r.attn.index_source(), tag + "indexer present");
-    check_fp8_full(fx, r.attn.idx_wq_b, ap + "indexer.wq_b", tag + "indexer wq_b");
-    expect_device_equals(r.attn.idx_wp, fx.bytes(ap + "indexer.weights_proj.weight"), tag + "indexer weights_proj");
-  } else {
-    require(!r.attn.index_source() && r.attn.idx_wp == nullptr, tag + "no indexer");
-  }
-  if (cfg.is_kv_source(r.layer)) {
-    require(r.attn.kv_source(), tag + "kv source present");
-    expect_device_equals(r.attn.idx_wk, fx.bytes(ap + "indexer.wk.weight"), tag + "index keys wk");
-    expect_device_equals(r.attn.idx_k_norm, fx.bytes(ap + "indexer.k_norm.weight"), tag + "index keys norm");
-    expect_device_equals(r.attn.comp_wkv, fx.bytes(ap + "compressor.wkv.weight"), tag + "compressor wkv");
-    expect_device_equals(r.attn.comp_norm, fx.bytes(ap + "compressor.norm.weight"), tag + "compressor norm");
-    if (cfg.compress_ratio(r.layer) > 1)
-      expect_device_equals(r.attn.comp_wgate, fx.bytes(ap + "compressor.wgate.weight"), tag + "compressor wgate");
-    else
-      require(r.attn.comp_wgate == nullptr, tag + "no gate at ratio 1");
-  } else {
-    require(!r.attn.kv_source() && r.attn.idx_wk == nullptr && r.attn.comp_wgate == nullptr, tag + "no compressor");
-  }
+  check_native_indexer(fx, r, ap, tag);
   // MoE.
   const std::string mp = p + "ffn.";
   expect_device_equals(r.moe.router, fx.bytes(mp + "gate.weight"), tag + "router");
@@ -300,6 +310,46 @@ DGPP_TEST(dsv41_loader_slices_every_class_byte_exact_at_worlds_1_2_4) {
       }
     }
   }
+}
+
+DGPP_TEST(dsv41_loader_adds_vision_to_existing_resident_layers) {
+  dgpp::test::TempDir root("dsv41-vision");
+  const auto dir = (root.path() / "checkpoint").string();
+  auto cfg = dsv41fx::tiny_vision_config();
+  dsv41fx::write_fixture(cfg, dir);
+  const auto saved = Dsv41LayerStream::resident_image_dir();
+  Dsv41LayerStream::set_resident_image_dir((root.path() / "cache").string());
+  const auto head = dgpp::Dsv41HeadSharding::VocabSharded;
+  dgpp::Dsv41ReplicatedDigest text;
+  cfg.vision.enabled = false;
+  {
+    Dsv41LayerStream s(cfg, dir, 1, 2, dgpp::Dsv41Residency::Resident, head);
+    (void)s.load_layer(0);
+    text = s.hash_replicated();
+    require(s.load_globals().vision.tower.empty(), "legacy loader allocated vision weights");
+  }
+  cfg.vision.enabled = true;
+  {
+    Dsv41LayerStream s(cfg, dir, 1, 2, dgpp::Dsv41Residency::Resident, head);
+    (void)s.load_layer(0);
+    require(s.image_layers_restored() == 1, "vision invalidated the language layer image");
+    const auto& g = s.load_globals();
+    require(g.bytes == Dsv41LayerStream::globals_bytes(cfg, 1, 2, head), "vision globals formula");
+    const auto tower = dgpp::dsv41_expected_vision_tensors(cfg);
+    const auto& bias = g.vision.router_bias;
+    require(bias.size() == size_t(cfg.num_hidden_layers), "missing per-layer visual bias");
+    for (const auto& e : tower)
+      require(device_bytes(g.vision.tower.at(e.name), e.nbytes()) == dsv41fx::fixture_bytes(e), e.name);
+    for (int layer = 0; layer < cfg.num_hidden_layers; ++layer) {
+      const auto name = dgpp::dsv41_layer_prefix(cfg, layer) + "ffn.gate.bias_vl";
+      for (const auto& e : dgpp::dsv41_expected_layer_tensors(cfg, layer))
+        if (e.name == name) require(device_bytes(bias[layer], e.nbytes()) == dsv41fx::fixture_bytes(e), name);
+    }
+    const auto full = s.hash_replicated();
+    require(full.layer == text.layer && full.tensors == text.tensors + tower.size() + bias.size() &&
+            full.globals != text.globals, "a cached text digest hid the replicated visual weights");
+  }
+  Dsv41LayerStream::set_resident_image_dir(saved);
 }
 
 DGPP_TEST(dsv41_loader_globals_slices) {
@@ -432,6 +482,50 @@ DGPP_TEST(dsv41_loader_engram_tables_mmap_and_gather) {
       require(t.mapped_bytes() > 0, "mapped bytes reported");
     }
   }
+}
+
+DGPP_TEST(dsv41_loader_direct_prefill_preserves_engram_bytes) {
+  // A page spans the two planes. The last scale row ends on a short
+  // page. Read more than a queue of pages, including repeated IDs.
+  constexpr int rows = 16387, gap = 511, cut = 8192, stride = 4;
+  constexpr int dim = 256, width = 264, tokens = 4097;
+  constexpr size_t scales = rows * dim;
+  dgpp::test::TempDir tmp("dgpp_engram_direct");
+  const auto path = tmp.path() / "table";
+  std::vector<uint8_t> bytes(rows * width);
+  for (size_t i = 0; i < bytes.size(); ++i) bytes[i] = uint8_t((i * 17 + i / 47 + i / 4096) % 251);
+  std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+
+  // Ask for a cold first pass on this fixture only. The reference gather
+  // then brings the scale pages into the page cache for the second pass.
+  const int fd = ::open(path.c_str(), O_RDWR | O_CLOEXEC);
+  require(fd >= 0, "open Engram fixture");
+  if (::fdatasync(fd) == 0) ::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+  ::close(fd);
+
+  const std::vector<dgpp::Dsv41EngramTableMmap::Interval> ranges{{0, cut}, {cut + gap, rows + gap}};
+  dgpp::Dsv41EngramTableMmap mapped(path.string(), 0, scales, rows + gap, dim, ranges);
+  dgpp::Dsv41EngramTableMmap direct(path.string(), 0, scales, rows + gap, dim, ranges, true);
+  const int32_t sel[]{3, 0, 2};
+  std::vector<int32_t> ids(tokens * stride, -1);
+  std::vector<uint8_t> expected(tokens * 3 * width), got(expected.size());
+  for (int run = 0; run < 2; ++run) {
+    for (int i = 0; i < tokens * 3; ++i) {
+      const int row = i % 7 ? (i * 193 + run * 521) % rows : rows - 1;
+      ids[(i / 3) * stride + sel[i % 3]] = row + (row >= cut ? gap : 0);
+    }
+    direct.gather(ids.data(), stride, sel, 3, tokens, got.data());
+    mapped.gather(ids.data(), stride, sel, 3, tokens, expected.data());
+    require(got == expected, "direct Engram gather must reproduce all codes and scales in token order");
+  }
+  ids[0] = cut;
+  bool refused = false;
+  try {
+    direct.gather(ids.data(), stride, sel, 3, tokens, got.data());
+  } catch (const std::out_of_range&) {
+    refused = true;
+  }
+  require(refused, "a missing global row must fail before direct submission");
 }
 
 DGPP_TEST(dsv41_loader_engram_large_gather_across_disjoint_cached_ranges) {
@@ -656,15 +750,25 @@ Fixture write_exl3_fixture(const char* name = "dsv41_loader_exl3_fixture") {
 void check_exl3(const Fixture& fx, const dgpp::Exl3Matrix& m, const std::string& base, int64_t row0, int64_t rows,
                 const Ranges& ranges_in, const std::string& tag) {
   const auto& et = fx.expected(base + ".trellis");
-  const int64_t K = et.shape[0] * 16, N = et.shape[1] * 16;
-  const int bits = static_cast<int>(et.shape[2] / 16);
+  const int64_t K = fx.expected(base + ".suh").shape[0], N = fx.expected(base + ".svh").shape[0];
+  const int bits = static_cast<int>(et.shape.back() / 16);
   Ranges ranges = ranges_in;
   if (ranges.empty()) ranges.emplace_back(0, K);
   int64_t cols = 0;
   for (const auto& [start, count] : ranges) cols += count;
   require(m.rows == rows && m.cols == cols && m.bits == bits, tag + " geometry");
-  const std::vector<uint8_t> trellis = fx.bytes(base + ".trellis");
+  auto trellis = fx.bytes(base + ".trellis");
   const size_t tb = dgpp::exl3_tile_bytes(bits);
+  if (et.shape.size() == 4) {
+    // Concatenate the output halves of each k tile into an ordinary
+    // trellis before the independent reference slices this rank's rows.
+    const auto packed = trellis;
+    const size_t half = packed.size() / 2, width = size_t(N / 32) * tb;
+    for (size_t i = 0; i < half; i += width) {
+      std::memcpy(trellis.data() + 2 * i, packed.data() + i, width);
+      std::memcpy(trellis.data() + 2 * i + width, packed.data() + half + i, width);
+    }
+  }
   std::vector<uint8_t> want_tiles(static_cast<size_t>(rows / 16) * static_cast<size_t>(cols / 16) * tb);
   {
     size_t at = 0;
@@ -703,36 +807,46 @@ void check_layer_exl3(const Fixture& fx, const Dsv41LayerStream& s, const dgpp::
   check_exl3_full(fx, r.attn.wq_a_x, ap + "wq_a", tag + "wq_a");
   check_exl3_full(fx, r.attn.wkv_x, ap + "wkv", tag + "wkv");
   check_exl3(fx, r.attn.wq_b_x, ap + "wq_b", g.head_begin * hd, g.local_heads * hd, {}, tag + "wq_b");
-  require(static_cast<int>(r.attn.wo_a_x.size()) == g.local_groups, tag + "wo_a one matrix per local group");
-  for (int gi = 0; gi < g.local_groups; ++gi)
-    check_exl3_full(fx, r.attn.wo_a_x[static_cast<size_t>(gi)], ap + "wo_a.slice." + std::to_string(g.group_begin + gi),
-                    tag + "wo_a group " + std::to_string(gi));
-  check_exl3(fx, r.attn.wo_b_x, ap + "wo_b", 0, cfg.hidden_size, {{g.group_begin * ol, g.local_groups * ol}}, tag + "wo_b");
-  if (cfg.is_index_source(r.layer)) {
-    require(r.attn.index_source(), tag + "indexer present");
-    check_exl3_full(fx, r.attn.idx_wq_b_x, ap + "indexer.wq_b", tag + "indexer wq_b");
-    expect_device_equals(r.attn.idx_wp, f16_as_bf16(fx.bytes(ap + "indexer.weights_proj.weight")), tag + "weights_proj as bf16");
+  if (cfg.rank_blocked_exl3() && draft) {
+    require(r.attn.wo_a_x.empty(), tag + "draft wo_a stays FP8");
+    check_fp8(fx, r.attn.wo_a, ap + "wo_a", g.group_begin * ol, g.local_groups * ol, {}, tag + "draft wo_a");
   } else {
-    require(!r.attn.index_source() && r.attn.idx_wp == nullptr, tag + "no indexer");
+    require(static_cast<int>(r.attn.wo_a_x.size()) == g.local_groups, tag + "wo_a one matrix per local group");
+    for (int gi = 0; gi < g.local_groups; ++gi)
+      check_exl3_full(fx, r.attn.wo_a_x[static_cast<size_t>(gi)], ap + "wo_a.slice." + std::to_string(g.group_begin + gi),
+                      tag + "wo_a group " + std::to_string(gi));
   }
-  if (cfg.is_kv_source(r.layer)) {
-    require(r.attn.kv_source(), tag + "kv source present");
-    check_exl3_full(fx, r.attn.idx_wk_x, ap + "indexer.wk", tag + "index keys wk");
-    require(r.attn.idx_wk_x.bits == cfg.exl3.indexer_wk, tag + "wk at the indexer width");
-    expect_device_equals(r.attn.idx_k_norm, fx.bytes(ap + "indexer.k_norm.weight"), tag + "index keys norm");
-    check_exl3_full(fx, r.attn.comp_wkv_x, ap + "compressor.wkv", tag + "compressor wkv");
-    expect_device_equals(r.attn.comp_norm, fx.bytes(ap + "compressor.norm.weight"), tag + "compressor norm");
-    if (cfg.compress_ratio(r.layer) > 1)
-      check_exl3_full(fx, r.attn.comp_wgate_x, ap + "compressor.wgate", tag + "compressor wgate");
-    else
-      require(r.attn.comp_wgate_x.tiles == nullptr, tag + "no gate at ratio 1");
+  check_exl3(fx, r.attn.wo_b_x, ap + "wo_b", 0, cfg.hidden_size, {{g.group_begin * ol, g.local_groups * ol}}, tag + "wo_b");
+  if (cfg.rank_blocked_exl3()) {
+    check_native_indexer(fx, r, ap, tag);
   } else {
-    require(!r.attn.kv_source() && r.attn.idx_wk_x.tiles == nullptr, tag + "no compressor");
+    if (cfg.is_index_source(r.layer)) {
+      require(r.attn.index_source(), tag + "indexer present");
+      check_exl3_full(fx, r.attn.idx_wq_b_x, ap + "indexer.wq_b", tag + "indexer wq_b");
+      expect_device_equals(r.attn.idx_wp, f16_as_bf16(fx.bytes(ap + "indexer.weights_proj.weight")), tag + "weights_proj as bf16");
+    } else {
+      require(!r.attn.index_source() && r.attn.idx_wp == nullptr, tag + "no indexer");
+    }
+    if (cfg.is_kv_source(r.layer)) {
+      require(r.attn.kv_source(), tag + "kv source present");
+      check_exl3_full(fx, r.attn.idx_wk_x, ap + "indexer.wk", tag + "index keys wk");
+      require(r.attn.idx_wk_x.bits == cfg.exl3.indexer_wk, tag + "wk at the indexer width");
+      expect_device_equals(r.attn.idx_k_norm, fx.bytes(ap + "indexer.k_norm.weight"), tag + "index keys norm");
+      check_exl3_full(fx, r.attn.comp_wkv_x, ap + "compressor.wkv", tag + "compressor wkv");
+      expect_device_equals(r.attn.comp_norm, fx.bytes(ap + "compressor.norm.weight"), tag + "compressor norm");
+      if (cfg.compress_ratio(r.layer) > 1)
+        check_exl3_full(fx, r.attn.comp_wgate_x, ap + "compressor.wgate", tag + "compressor wgate");
+      else
+        require(r.attn.comp_wgate_x.tiles == nullptr, tag + "no gate at ratio 1");
+    } else {
+      require(!r.attn.kv_source() && r.attn.idx_wk_x.tiles == nullptr, tag + "no compressor");
+    }
   }
   // MoE: the F16 router as bf16, the F16 bias as f32, the 128-block slices.
   const std::string mp = p + "ffn.";
-  expect_device_equals(r.moe.router, f16_as_bf16(fx.bytes(mp + "gate.weight")), tag + "router as bf16");
-  expect_device_equals(r.moe.router_bias, f16_as_f32(fx.bytes(mp + "gate.bias")), tag + "router bias as f32");
+  const auto router = fx.bytes(mp + "gate.weight"), bias = fx.bytes(mp + "gate.bias");
+  expect_device_equals(r.moe.router, cfg.full_exl3() ? f16_as_bf16(router) : router, tag + "router as bf16");
+  expect_device_equals(r.moe.router_bias, cfg.full_exl3() ? f16_as_f32(bias) : bias, tag + "router bias as f32");
   // The geometry: the even slice's begin, the widest slice's width; each
   // expert's own slice alternates by parity (exl3_expert_block_split), the
   // shared expert's by the layer's.
@@ -746,7 +860,7 @@ void check_layer_exl3(const Fixture& fx, const Dsv41LayerStream& s, const dgpp::
   require(r.moe.local_inter == Imax && r.moe.local_shared_inter == Smax, tag + "moe inter");
   const int E = draft ? cfg.dspark_n_routed_experts : cfg.n_routed_experts;
   require(r.moe.n_experts == E && static_cast<int>(r.moe.experts_x.size()) == E * 3, tag + "expert count");
-  const int rb = cfg.exl3_bits_routed(r.layer), sb = cfg.exl3_bits_shared(r.layer);
+  const int sb = cfg.exl3_bits_shared(r.layer);
   for (int e = 0; e < E; ++e) {
     const std::string ep = mp + "experts." + std::to_string(e) + ".";
     const dgpp::Exl3Matrix* t = r.moe.experts_x.data() + static_cast<size_t>(e) * 3;
@@ -755,7 +869,8 @@ void check_layer_exl3(const Fixture& fx, const Dsv41LayerStream& s, const dgpp::
     check_exl3(fx, t[0], ep + "w1", e0, en, {}, tag + "expert gate");
     check_exl3(fx, t[1], ep + "w3", e0, en, {}, tag + "expert up");
     check_exl3(fx, t[2], ep + "w2", 0, cfg.hidden_size, {{e0, en}}, tag + "expert down");
-    require(t[0].bits == rb && t[2].bits == rb, tag + "expert width");
+    require(t[0].bits == cfg.exl3_bits_routed(r.layer, e) && t[1].bits == t[0].bits &&
+                t[2].bits == cfg.exl3_bits_routed(r.layer, e, true), tag + "expert widths");
   }
   int64_t s0 = 0, sn = 0;
   dgpp::exl3_expert_block_split(cfg.shared_expert_inter(), world, rank, r.layer & 1, s0, sn);
@@ -772,10 +887,14 @@ void check_layer_exl3(const Fixture& fx, const Dsv41LayerStream& s, const dgpp::
     for (int n = 0; n < cfg.engram_max_ngram_size - 1; ++n)
       ranges.emplace_back((static_cast<int64_t>(n) * cfg.engram_n_heads + g.engram_head_begin) * ehd,
                           static_cast<int64_t>(g.engram_heads_local) * ehd);
-    check_exl3(fx, r.engram.wkv_x, p + "engram.wkv", 0, static_cast<int64_t>(cfg.hidden_size) * (cfg.hc_mult + 1), ranges,
-               tag + "engram wkv");
-    expect_device_equals(r.engram.q_weight, f32_as_bf16(fx.bytes(p + "engram.q_weight")), tag + "engram q as bf16");
-    expect_device_equals(r.engram.k_weight, f32_as_bf16(fx.bytes(p + "engram.k_weight")), tag + "engram k as bf16");
+    if (cfg.full_exl3())
+      check_exl3(fx, r.engram.wkv_x, p + "engram.wkv", 0, static_cast<int64_t>(cfg.hidden_size) * (cfg.hc_mult + 1), ranges,
+                 tag + "engram wkv");
+    else
+      check_fp8(fx, r.engram.wkv, p + "engram.wkv", 0, 0, ranges, tag + "engram wkv");
+    const auto q = fx.bytes(p + "engram.q_weight"), k = fx.bytes(p + "engram.k_weight");
+    expect_device_equals(r.engram.q_weight, cfg.full_exl3() ? f32_as_bf16(q) : q, tag + "engram q as bf16");
+    expect_device_equals(r.engram.k_weight, cfg.full_exl3() ? f32_as_bf16(k) : k, tag + "engram k as bf16");
   } else {
     require(!r.engram.present && r.engram.wkv_x.tiles == nullptr, tag + "no engram");
   }
@@ -789,8 +908,10 @@ void check_layer_exl3(const Fixture& fx, const Dsv41LayerStream& s, const dgpp::
       require(r.draft.main_proj_x.tiles == nullptr, tag + "no main_proj past stage 0");
     }
     if (stage == cfg.num_nextn_predict_layers - 1) {
-      expect_device_equals(r.draft.markov_head, f16_as_bf16(fx.bytes(p + "markov_head.head.weight")), tag + "markov head as bf16");
-      expect_device_equals(r.draft.confidence, f16_as_f32(fx.bytes(p + "confidence_head.proj.weight")), tag + "confidence as f32");
+      const auto markov = fx.bytes(p + "markov_head.head.weight"), confidence = fx.bytes(p + "confidence_head.proj.weight");
+      expect_device_equals(r.draft.markov_head, cfg.full_exl3() ? f16_as_bf16(markov) : markov, tag + "markov head as bf16");
+      expect_device_equals(r.draft.confidence, cfg.full_exl3() ? f16_as_f32(confidence) : bf16_as_f32(confidence),
+                           tag + "confidence as f32");
     }
   }
   require(r.bytes == Dsv41LayerStream::layer_bytes(cfg, r.layer, rank, world), tag + "layer bytes formula");
@@ -834,6 +955,65 @@ DGPP_TEST(dsv41_loader_exl3_slices_every_class_byte_exact_at_worlds_1_2_4) {
       }
     }
   }
+}
+
+DGPP_TEST(dsv41_loader_avifenesh_split_source_slices_and_resident_image) {
+  dgpp::test::TempDir tmp("dgpp_avifenesh");
+  Fixture fx;
+  fx.dir = (tmp.path() / "pack").string();
+  const auto source = (tmp.path() / "base").string();
+  dsv41fx::write_fixture_split(dsv41fx::tiny_avifenesh_config(), fx.dir, source);
+  fx.cfg = Dsv41TextConfig::from_json_file((fs::path(fx.dir) / "config.json").string());
+  (void)dsv41fx::fixture_sidecar(fx.cfg, source);
+  fx.table = dgpp::dsv41_expected_text_tensors(fx.cfg);
+  bool refused = false;
+  try {
+    Dsv41LayerStream missing(fx.cfg, fx.dir);
+  } catch (const std::exception& e) {
+    refused = std::string(e.what()).find("model-engram.safetensors") != std::string::npos;
+  }
+  require(refused, "without a companion the indexed Engram shard must be present");
+  struct RestoreSettings {
+    std::string source = Dsv41LayerStream::engram_source_dir(), cache = Dsv41LayerStream::resident_image_dir();
+    ~RestoreSettings() {
+      Dsv41LayerStream::set_engram_source_dir(source);
+      Dsv41LayerStream::set_resident_image_dir(cache);
+    }
+  } restore;
+  Dsv41LayerStream::set_engram_source_dir(source);
+  Dsv41LayerStream::set_resident_image_dir((tmp.path() / "cache").string());
+  for (int world : {1, 2, 4}) {
+    const auto head = world > 1 ? dgpp::Dsv41HeadSharding::VocabSharded : dgpp::Dsv41HeadSharding::Full;
+    for (int rank = 0; rank < world; ++rank) {
+      for (int pass = 0; pass < (world == 2 ? 2 : 1); ++pass) {
+        Dsv41LayerStream s(fx.cfg, fx.dir, rank, world, dgpp::Dsv41Residency::Resident, head, /*resident_mtp=*/true);
+        require(s.load_engram_tables().tables.size() == 2, "both Engram tables bind from the external snapshot");
+        for (int l = 0; l < fx.cfg.max_layer(); ++l) {
+          const auto before = s.source_bytes_read();
+          check_layer_exl3(fx, s, s.load_layer(l));
+          if (!pass)
+            require(s.source_bytes_read() - before == Dsv41LayerStream::planned_layer_source_bytes(fx.cfg, l, rank, world),
+                    "the source-byte plan includes every rank block exactly once");
+        }
+        require((pass ? s.image_layers_restored() : s.image_layers_captured()) == fx.cfg.max_layer(),
+                "resident layers and draft stages round-trip");
+      }
+    }
+  }
+  // Same header, changed sampled bytes in the companion. Its last
+  // tensor is layer 3's replicated k_weight, part of the resident image.
+  auto k = fx.bytes("layers.3.engram.k_weight");
+  k.back() ^= 1;
+  {
+    std::fstream out(fs::path(source) / "model-engram.safetensors", std::ios::binary | std::ios::in | std::ios::out);
+    out.seekp(-1, std::ios::end);
+    out.put(static_cast<char>(k.back()));
+    require(bool(out), "change companion without changing its header");
+  }
+  Dsv41LayerStream changed(fx.cfg, fx.dir, 0, 2, dgpp::Dsv41Residency::Resident,
+                            dgpp::Dsv41HeadSharding::VocabSharded, /*resident_mtp=*/true);
+  expect_device_equals(changed.load_layer(3).engram.k_weight, k, "changed companion k_weight");
+  require(changed.image_layers_restored() == 0, "a different companion invalidates the resident image");
 }
 
 DGPP_TEST(dsv41_loader_exl3_globals_head_rows_on_blocks) {

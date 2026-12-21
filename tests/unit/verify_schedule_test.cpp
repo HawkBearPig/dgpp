@@ -8,6 +8,7 @@
 // prefix. Larger lambda (time more valuable) => shallower; a larger fixed base
 // lowers the reservation lambda => deeper (amortization).
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -24,6 +25,43 @@ void require(bool c, const char* w) {
 }
 float logit(double p) { return static_cast<float>(std::log(p / (1.0 - p))); }
 }  // namespace
+
+DGPP_TEST(verify_schedule_drawn_uses_only_previously_tested_prefixes) {
+  // Laplace smoothing gives prefix survival .8, .5, .2. The scheduler
+  // consumes conditional probabilities, so the last two must divide
+  // out the prefix already tested.
+  const auto a = dgpp::sampled_history_logits<3>({98, 78, 48}, {79, 39, 9});
+  require(std::abs(a[0] - logit(.8)) < 1e-6 && std::abs(a[1] - logit(.5 / .8)) < 1e-6 &&
+          std::abs(a[2] - logit(.2 / .5)) < 1e-6, "conditional acceptance from completed passes");
+  require(dgpp::scheduled_verify_depth(a.data(), 3, 1.f, .3f) == 2, "drawn depth uses prefix survival");
+  // A third proposal checked only on easy passes may have a higher
+  // observed fraction. It cannot increase the chance of a full prefix.
+  const auto b = dgpp::sampled_history_logits<3>({98, 78, 8}, {79, 7, 7});
+  require(std::isfinite(b[2]) && dgpp::scheduled_verify_depth(b.data(), 3, 1.f, .11f) == 1,
+          "selected deep rows cannot lift weak prefixes");
+  const auto fresh = dgpp::sampled_history_logits<3>({}, {});
+  for (float v : fresh) require(std::isfinite(v), "unobserved probabilities are finite");
+}
+
+DGPP_TEST(verify_schedule_three_drafts_pack_uneven_requests_and_restore_the_full_block) {
+  for (int k : {2, 3, 4, 6, 8}) {
+    const auto totals = dgpp::verify_rows_totals(k, 3, 32);
+    require(totals.front() == 0 && totals.back() == 3 * k, "fresh requests need three rows each");
+    require(std::is_sorted(totals.begin(), totals.end()), "ascending graph sizes");
+  }
+  const auto totals = dgpp::verify_rows_totals(4, 3, 16);
+  const float high[]{8.f, 8.f, 8.f}, low[]{-8.f, 8.f, 8.f}, mixed[]{8.f, -8.f, 8.f};
+  const float* confidence[]{high, low, mixed, high};
+  int avail[]{3, 3, 3, 2}, depths[4]{};
+  auto pack = [&] {
+    return dgpp::scheduled_verify_rows_batch(confidence, 4, 3, avail, 2.f, .1f, nullptr,
+                                             totals.data(), static_cast<int>(totals.size()), depths);
+  };
+  require(pack() == 6 && depths[0] == 3 && depths[1] == 0 && depths[2] == 1 && depths[3] == 2,
+          "a narrower previous scalar chain limits only its own request");
+  avail[3] = 3;
+  require(pack() == 7 && depths[3] == 3, "a fresh full chain restores the third row");
+}
 
 DGPP_TEST(verify_schedule_single_chain_uses_prefix_survival_and_available_rows) {
   const float hot[7]{8, 8, 8, 8, 8, 8, 8};
@@ -257,6 +295,10 @@ DGPP_TEST(verify_schedule_graph_variants_by_request_leave_out_one_depth_batches)
           "sharing executable graphs preserves every slot, depth and row total");
   require(dgpp::scheduled_mixed_graph_variants(4, 7, 32, 4, true) == 12,
           "sharing mixed graphs keeps every family and depth");
+  require(dgpp::scheduled_graph_variants(8, 3, 32, 4, true, &shared, true, true) == 104 && shared == 66,
+          "compact three-draft batches include the singleton's full and packed graphs");
+  require(dgpp::scheduled_mixed_graph_variants(8, 3, 32, 4, true, true) == 24,
+          "compact mixed batches include the singleton at each depth");
   require(dgpp::verify_rows_totals(6, 5, 36) == std::vector<int>{0, 1, 2, 3, 4, 5, 6, 8, 10, 15, 20, 25, 30},
           "six slots can verify any number of fresh five-draft blocks");
 }

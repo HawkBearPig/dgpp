@@ -1087,9 +1087,10 @@ __device__ __forceinline__ int select_digit(uint64_t key, int shift, int bits) {
 // The bin of the block-shared histogram (kSelectHistBins, smem) holding
 // the `remaining`-th smallest key, and the count below it: a chunk sum per
 // thread, a block scan, one thread walks its chunk. Uniform on return.
+template <bool LargeBlock = false>
 __device__ inline void select_find_bin(const int32_t* hist, int remaining,
                                        int* s_bin, int* s_below) {
-  __shared__ int warp_tot[8];
+  __shared__ int warp_tot[LargeBlock ? 32 : 8];
   const int per = kSelectHistBins / int(blockDim.x);
   const int t0 = int(threadIdx.x) * per;
   int sum = 0;
@@ -1104,7 +1105,10 @@ __device__ inline void select_find_bin(const int32_t* hist, int remaining,
   if (threadIdx.x == 0) *s_bin = -1;
   __syncthreads();
   int wbase = 0;
-  for (int wi = 0; wi < warp; ++wi) wbase += warp_tot[wi];
+  if constexpr (LargeBlock)
+    wbase = __reduce_add_sync(0xffffffffu, lane < warp ? warp_tot[lane] : 0);
+  else
+    for (int wi = 0; wi < warp; ++wi) wbase += warp_tot[wi];
   const int excl = wbase + incl - sum;
   if (excl < remaining && remaining <= excl + sum) {
     int cum = excl;
@@ -1223,8 +1227,117 @@ constexpr size_t select_tail_bytes(bool wide, int select_k) {
   return p1 > p2 ? p1 : p2;
 }
 
-template <bool kRelu, bool kWide = false>
-__global__ void select_decode_kernel(
+// Eight index heads occupy the N dimension of one m16n8k32 MMA.
+// A warp scores 16 keys, retaining the query and weights through the scan.
+// The reduction pairs heads 4 apart, then 2 and 1, just as the 32-head
+// path would after summing its zero-padded upper heads.
+constexpr int kIndexWarpBytes = 16 * kE4Stride;
+constexpr int kIndexGroup = 4;
+__global__ void score_eight_kernel(const uint8_t* q, const float* weights, const int32_t* ids, const int64_t* pos,
+                                   int rows, const int32_t* tables, int pages, const uint8_t* index, const float* scales,
+                                   int block, int topk, uint32_t* scores, int64_t stride, int32_t* histograms) {
+  dgpp_pdl_wait();
+  const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+  const int group = lane / 4, pair = lane % 4;
+  // Four consecutive queries of the same request divide up its stripes.
+  // Share each load of the index, even across a partially padded prefix.
+  const int row0 = blockIdx.y;
+  const int id = ids[row0];
+  int begin = row0, end = row0 + 1;
+  while (begin % kIndexGroup && ids[begin - 1] == id) --begin;
+  while (end % kIndexGroup && end < rows && ids[end] == id) ++end;
+  const int n = end - begin;
+  int visible = 0;
+  int lengths[kIndexGroup]{};
+#pragma unroll
+  for (int j = 0; j < kIndexGroup; ++j) {
+    if (j < n && pos[begin + j] >= topk) lengths[j] = int(pos[begin + j]) + 1;
+    visible = max(visible, lengths[j]);
+  }
+  const int start = ((row0 - begin) * gridDim.x + blockIdx.x) * 128;
+  if (start >= visible) return;
+  const int32_t* table = tables + int64_t(id) * pages;
+  __shared__ __align__(16) uint8_t tiles[8 * kIndexWarpBytes];
+  __shared__ int32_t hist[kIndexGroup][kSelectHistBins];
+  auto* tile = tiles + warp * kIndexWarpBytes;
+  uint32_t query[kIndexGroup][4][2];
+  float w0[kIndexGroup], w1[kIndexGroup];
+#pragma unroll
+  for (int j = 0; j < kIndexGroup; ++j) {
+    if (start >= lengths[j]) continue;
+    for (int i = threadIdx.x; i < kSelectHistBins; i += blockDim.x) hist[j][i] = 0;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      const auto* src = reinterpret_cast<const uint32_t*>(q + (begin + j) * 1024 + group * 128 + k * 32);
+      query[j][k][0] = src[pair];
+      query[j][k][1] = src[pair + 4];
+    }
+    w0[j] = weights[(begin + j) * 8 + pair * 2];
+    w1[j] = weights[(begin + j) * 8 + pair * 2 + 1];
+  }
+  __syncthreads();
+  // The page length is a multiple of sixteen. A tile stays on one page.
+  for (int base = start + warp * 16; base < visible; base += gridDim.x * n * 128) {
+    const int first = table[base / block] * block + base % block;
+    const int row = lane / 8, col = lane % 8 * 16;
+#pragma unroll
+    for (int i = 0; i < 16; i += 4)
+      *reinterpret_cast<uint4*>(tile + (row + i) * kE4Stride + col) =
+          *reinterpret_cast<const uint4*>(index + int64_t(first + row + i) * 128 + col);
+    __syncwarp();
+    uint32_t fragments[4][4];
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      const unsigned addr = static_cast<unsigned>(__cvta_generic_to_shared(
+          tile + lane % 16 * kE4Stride + k * 32 + (lane / 16) * 16));
+      auto& key = fragments[k];
+      asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                   : "=r"(key[0]), "=r"(key[1]), "=r"(key[2]), "=r"(key[3]) : "r"(addr));
+    }
+#pragma unroll
+    for (int j = 0; j < kIndexGroup; ++j) {
+      if (base >= lengths[j]) continue;
+      float acc[4]{};
+#pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        const auto& key = fragments[k];
+        asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+                     "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                     : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
+                     : "r"(key[0]), "r"(key[1]), "r"(key[2]), "r"(key[3]),
+                       "r"(query[j][k][0]), "r"(query[j][k][1]));
+      }
+#pragma unroll
+      for (int h = 0; h < 2; ++h) {
+        const int r = group + h * 8;
+        const float scale = scales[first + r];
+        float even = __fmul_rn(__fmul_rn(w0[j], scale), fmaxf(acc[2 * h], 0.f));
+        float odd = __fmul_rn(__fmul_rn(w1[j], scale), fmaxf(acc[2 * h + 1], 0.f));
+#pragma unroll
+        for (int off = 2; off; off >>= 1) {
+          even = __fadd_rn(even, __shfl_xor_sync(0xffffffff, even, off));
+          odd = __fadd_rn(odd, __shfl_xor_sync(0xffffffff, odd, off));
+        }
+        if (pair == 0 && base + r < lengths[j]) {
+          const float sum = __fadd_rn(__fadd_rn(even, odd), 0.f);
+          const uint32_t score = ~sortable_f32_dev(sum);
+          scores[(begin + j) * stride + base + r] = score;
+          atomicAdd(&hist[j][score >> (32 - kSelectRadixBits)], 1);
+        }
+      }
+    }
+    __syncwarp();
+  }
+  __syncthreads();
+  for (int j = 0; j < n; ++j) {
+    if (start >= lengths[j]) continue;
+    for (int i = threadIdx.x; i < kSelectHistBins; i += blockDim.x)
+      if (hist[j][i]) atomicAdd(&histograms[(begin + j) * kSelectHistBins + i], hist[j][i]);
+  }
+}
+
+template <bool kRelu, bool kWide = false, bool kEight = false>
+__global__ __launch_bounds__(kEight ? 1024 : 256) void select_decode_kernel(
     const uint8_t* q_fp8, const float* w_folded, const int32_t* req_ids,
     const int64_t* pos, int rows, const int32_t* block_tables,
     int blocks_per_request, const uint8_t* index_k, const float* index_scale,
@@ -1247,17 +1360,19 @@ __global__ void select_decode_kernel(
   uint32_t* krow_s = reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(q16) +
                                                  size_t(kShare) * (kWide ? select_mma_q_bytes(heads) : kE4QBytes));
   float* w = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(krow_s) + (kWide ? kMmaSelKeyBytes : kE4KeyBytes));
-  int32_t* hist = reinterpret_cast<int32_t*>(w + int64_t(rows) * heads);
+  int32_t* hist = kEight ? reinterpret_cast<int32_t*>(smem_u64)
+                         : reinterpret_cast<int32_t*>(w + int64_t(rows) * heads);
   uint32_t* cand_hi = reinterpret_cast<uint32_t*>(hist + kSelectHistBins);
   uint32_t* cand_lo = cand_hi + kSelectStopCandidates;
   int32_t* scratch = reinterpret_cast<int32_t*>(cand_lo + kSelectStopCandidates);
   __shared__ int s_bin, s_below, s_n_take, s_n_cand, s_n_sel;
-  __shared__ int s_warp_sel[8];  // the block's warps (256 threads)
+  __shared__ int s_warp_sel[kEight ? 32 : 8];
 
   const unsigned long long t_entry = select_now();
-  for (int64_t i = threadIdx.x; i < int64_t(rows) * heads; i += blockDim.x)
-    w[i] = w_folded[i];
-  __syncthreads();
+  if constexpr (!kEight) {
+    for (int64_t i = threadIdx.x; i < int64_t(rows) * heads; i += blockDim.x) w[i] = w_folded[i];
+    __syncthreads();
+  }
 
   // Phase 1: score the stripe, publish keys and the first radix digit's
   // histogram. Short contexts (visible <= select_k pools) select EVERY
@@ -1275,7 +1390,7 @@ __global__ void select_decode_kernel(
   // its row's and its entry's alone, so the keys do not depend on the
   // grouping (dsa_select_decode_row_does_not_depend_on_the_rows_beside_it).
   const int total_blocks = int(gridDim.x) * int(gridDim.y);
-  {
+  if constexpr (!kEight) {
     const int r = int(blockIdx.y);
     const int32_t req = req_ids[r];
     int first = r, last = r;
@@ -1548,20 +1663,25 @@ __global__ void select_decode_kernel(
   // published (counter == grid); the others exit, so the waiters can never
   // starve a block that has not run yet. counter_ws[1] counts the rows
   // done; the last resets both counters for the next replay.
-  __threadfence();
-  if (threadIdx.x == 0) {
-    const int ticket = atomicAdd(counter_ws, 1);
-    s_bin = ticket - (total_blocks - rows);  // my row, or negative
-  }
-  __syncthreads();
-  const int my_row = s_bin;
-  if (my_row < 0) return;
-  if (threadIdx.x == 0) {
-    while (*reinterpret_cast<volatile int32_t*>(counter_ws) < int32_t(total_blocks)) {
+  // Eight heads arrive with completed scores from a separate launch.
+  // Each query can select without waiting for another block.
+  int my_row = blockIdx.y;
+  if constexpr (!kEight) {
+    __threadfence();
+    if (threadIdx.x == 0) {
+      const int ticket = atomicAdd(counter_ws, 1);
+      s_bin = ticket - (total_blocks - rows);  // my row, or negative
     }
+    __syncthreads();
+    my_row = s_bin;
+    if (my_row < 0) return;
+    if (threadIdx.x == 0) {
+      while (*reinterpret_cast<volatile int32_t*>(counter_ws) < int32_t(total_blocks)) {
+      }
+    }
+    __syncthreads();
+    __threadfence();
   }
-  __syncthreads();
-  __threadfence();
   unsigned long long t_sel = 0, t_exp = 0;
   if (threadIdx.x == 0 && my_row == 0) {
     g_select_phase[0] = t_entry;
@@ -1586,7 +1706,15 @@ __global__ void select_decode_kernel(
       n_sel = int(visible);
       __syncthreads();
     } else {
-      const uint64_t* krow = keys_ws + int64_t(r) * keys_stride;
+      // For eight heads the token ID is implicit in the offset. Restore
+      // the complete tie-break key in registers on every radix pass.
+      const auto load_key = [&](int64_t p) -> uint64_t {
+        const int64_t i = int64_t(r) * keys_stride + p;
+        if constexpr (kEight)
+          return (uint64_t(reinterpret_cast<const uint32_t*>(keys_ws)[i]) << kIdxBits) | uint64_t(p);
+        else
+          return keys_ws[i];
+      };
       int32_t* ghist = hist_ws + int64_t(r) * kSelectHistBins;
       // The first digit's histogram, built by every block; consumed and
       // reset for the next call.
@@ -1603,7 +1731,7 @@ __global__ void select_decode_kernel(
       int shift = kSelectTopShift, bits = kSelectRadixBits;
       int lower = 0, remaining = select_k, cnt = 0;
       for (;;) {
-        select_find_bin(hist, remaining, &s_bin, &s_below);
+        select_find_bin<kEight>(hist, remaining, &s_bin, &s_below);
         const int bin = s_bin < 0 ? kSelectHistBins - 1 : s_bin;
         const int below = s_bin < 0 ? 0 : s_below;
         cnt = hist[bin];
@@ -1626,7 +1754,7 @@ __global__ void select_decode_kernel(
 #pragma unroll
           for (int u = 0; u < kSelectScan; ++u) {
             const int64_t p = p0 + int64_t(u) * blockDim.x;
-            key[u] = p < visible ? krow[p] : 0ull;
+            key[u] = p < visible ? load_key(p) : 0ull;
           }
 #pragma unroll
           for (int u = 0; u < kSelectScan; ++u) {
@@ -1637,7 +1765,7 @@ __global__ void select_decode_kernel(
         __syncthreads();
       }
       // Gather: the row's selection as a bitmap of its pools, in the
-      // workspace. A warp reads 32 consecutive keys an iteration (krow's
+      // workspace. A warp reads 32 consecutive keys an iteration (the
       // index is the pool id), so the keys below the boundary bin are one
       // ballot — one word, written by its warp alone; the bin's keys go to
       // the candidate array, whose `remaining` smallest add their bits.
@@ -1667,7 +1795,7 @@ __global__ void select_decode_kernel(
 #pragma unroll
           for (int u = 0; u < kSelectScan; ++u) {
             const int64_t p = base0 + int64_t(u) * blockDim.x + glane;
-            key[u] = p < visible ? krow[p] : 0ull;
+            key[u] = p < visible ? load_key(p) : 0ull;
           }
 #pragma unroll
           for (int u = 0; u < kSelectScan; ++u) {
@@ -1727,7 +1855,10 @@ __global__ void select_decode_kernel(
         if (glane == 31) s_warp_sel[gwarp] = incl;
         __syncthreads();
         int at = incl - mine;
-        for (int wp = 0; wp < gwarp; ++wp) at += s_warp_sel[wp];
+        if constexpr (kEight)
+          at += __reduce_add_sync(0xffffffffu, glane < gwarp ? s_warp_sel[glane] : 0);
+        else
+          for (int wp = 0; wp < gwarp; ++wp) at += s_warp_sel[wp];
         if (threadIdx.x == blockDim.x - 1) s_n_sel = at + mine;
         for (int wd = w0; wd < w1; ++wd) {
           uint32_t m = sel[wd];
@@ -1761,6 +1892,7 @@ __global__ void select_decode_kernel(
       g_select_phase[5] = select_now();
     }
     __threadfence();
+    if constexpr (kEight) return;
     const int done = atomicAdd(counter_ws + 1, 1);
     if (done == rows - 1) {  // the last row finished: reset for the replay
       counter_ws[1] = 0;
@@ -2627,7 +2759,7 @@ static_assert(kAttnSplitGroup == 8 && sizeof(ListedSplit) <= 16 * 512 * sizeof(f
 // Each warp scores one quarter of the latent dimension. The fragment
 // coordinates, quarter sum, masking, and softmax reduction order match
 // attn_flash_kernel, including the separate FP32 sum and BF16 P.
-template <LatentFormat F>
+template <LatentFormat F, int Slabs>
 __global__ void listed_group_scores_kernel(const uint16_t* __restrict__ q,
                                            const uint8_t* __restrict__ cache,
                                            const int32_t* __restrict__ reqs,
@@ -2638,8 +2770,14 @@ __global__ void listed_group_scores_kernel(const uint16_t* __restrict__ q,
                                            ListedSplit* __restrict__ tiles) {
   dgpp_pdl_wait();
   constexpr int bytes = latent_row_bytes(F, 512);
-  const int row = blockIdx.y, split = blockIdx.x;
-  auto& tile = tiles[row * splits + split];
+  const int slab = blockIdx.y, split = blockIdx.x;
+  const int row = slab / Slabs;
+  // The value kernel publishes one 16-head slab per group of eight
+  // splits in [row, group, head] order. A packed score never straddles
+  // a group boundary, so its neighbors are contiguous within a slab.
+  const int group = (row * (splits / 8) + split / 8) * Slabs + slab % Slabs;
+  const int first = group * 8 + split % 8;
+  auto& tile = tiles[first];
   const int count = counts[row];
   const int span = (count + splits - 1) / splits;
   // A 16-key MMA can score two eight-key splits or four four-key
@@ -2682,7 +2820,7 @@ __global__ void listed_group_scores_kernel(const uint16_t* __restrict__ q,
         attn_anomaly_record(tok, blk, row, split + sub, begin + col, min(count - begin, span));
     }
     phys[tid] = physical;
-    auto& part = tiles[row * splits + split + sub];
+    auto& part = tiles[first + sub];
     part.phys[col] = physical;
     if (pack > 1) part.phys[8 + col] = -1;
     if (pack == 4) {
@@ -2702,7 +2840,7 @@ __global__ void listed_group_scores_kernel(const uint16_t* __restrict__ q,
   }
   // The lane owns the head pair r, r+8, two adjacent K values
   // and the pair eight columns farther along the fragment.
-  q += (row * 16 + r) * 512 + warp * 128 + c;
+  q += (slab * 16 + r) * 512 + warp * 128 + c;
   __syncthreads();
   float dot[2][4]{};
 #pragma unroll
@@ -2725,7 +2863,7 @@ __global__ void listed_group_scores_kernel(const uint16_t* __restrict__ q,
   // Each participating warp now normalizes its own split. Move the
   // selected key pairs back to columns starting at zero before reducing.
   if (warp >= pack) return;
-  auto& result = tiles[row * splits + split + warp];
+  auto& result = tiles[first + warp];
   const int valid = min(count - left - warp * span, span);
   const int from = pack == 4 ? (lane & ~2) + 2 * (warp & 1) : lane;
   float mx[2] = {-INFINITY, -INFINITY};
@@ -2857,7 +2995,7 @@ __global__ void listed_group_values_kernel(const uint8_t* __restrict__ cache,
       *reinterpret_cast<float2*>(dst + 8 * j) = make_float2(out[j][2 * h], out[j][2 * h + 1]);
   }
 }
-template <LatentFormat F>
+template <LatentFormat F, int Slabs>
 void launch_listed_grouped(const void* q, const void* cache, const int32_t* reqs,
                            const int32_t* list, int stride, const int32_t* counts, int rows,
                            int splits, int block_tokens, const int32_t* tables, int pitch,
@@ -2865,12 +3003,12 @@ void launch_listed_grouped(const void* q, const void* cache, const int32_t* reqs
                            float* group_out, cudaStream_t stream) {
   constexpr int kWarps = 4;
   auto* tmp = reinterpret_cast<ListedSplit*>(c);
-  listed_group_scores_kernel<F><<<dim3(splits, rows), 128, 0, stream>>>(
+  listed_group_scores_kernel<F, Slabs><<<dim3(splits, rows * Slabs), 128, 0, stream>>>(
       (const uint16_t*)q, (const uint8_t*)cache, reqs, list, stride, counts, splits, block_tokens,
       tables, pitch, blocks, scale, tmp);
   DGPP_CUDA_OK(cudaGetLastError());
   listed_group_values_kernel<F, kWarps>
-      <<<dim3(16 / kWarps, rows * (splits / 8)), kWarps * 32, 0, stream>>>(
+      <<<dim3(16 / kWarps, rows * Slabs * (splits / 8)), kWarps * 32, 0, stream>>>(
           (const uint8_t*)cache, tmp, group_max, group_sum, group_out);
   DGPP_CUDA_OK(cudaGetLastError());
 }
@@ -4623,8 +4761,8 @@ constexpr int kSelectMaxRows = 8;      // rows per launch: the kernel's shared-m
 constexpr int kSelectLayoutRows = 96;  // rows the workspace is laid out for: the decode batch's cap (the engine's kDecodeRowsMax; 96 since 2026-10-23 for sixteen DSpark slots, 64 for twelve earlier that day, 32 from 2026-09-14 for six)
 constexpr int kSelectDefaultGrid = 48;  // a block an SM: the scoring's shared memory leaves room for one
 size_t select_align256(size_t b) { return (b + 255) / 256 * 256; }
-size_t select_keys_bytes(int rows, int64_t pools) {
-  return select_align256(size_t(rows) * size_t(pools) * 8);
+size_t select_keys_bytes(int rows, int64_t pools, int heads) {
+  return select_align256(size_t(rows) * size_t(pools) * (heads == 8 ? sizeof(uint32_t) : sizeof(uint64_t)));
 }
 size_t select_hist_bytes(int rows) {
   return select_align256(size_t(rows) * kSelectHistBins * 4);
@@ -4636,7 +4774,7 @@ size_t select_bitmap_bytes(int rows, int64_t pools) {
 }
 }  // namespace
 
-size_t dsa_select_workspace_bytes(int max_rows, int64_t max_pools) {
+size_t dsa_select_workspace_bytes(int max_rows, int64_t max_pools, int heads) {
   if (max_rows <= 0 || max_rows > kSelectLayoutRows || max_pools <= 0)
     throw std::invalid_argument("dsa_select_workspace_bytes: rows in [1, 96], pools > 0");
   // Laid out for kSelectLayoutRows rows regardless of max_rows:
@@ -4648,7 +4786,7 @@ size_t dsa_select_workspace_bytes(int max_rows, int64_t max_pools) {
   // partial best[] fill, stale shared-memory pool ids expanded into token
   // ids, and the listed attention reading an unmapped page.)
   (void)max_rows;
-  return select_keys_bytes(kSelectLayoutRows, max_pools) + select_hist_bytes(kSelectLayoutRows) +
+  return select_keys_bytes(kSelectLayoutRows, max_pools, heads) + select_hist_bytes(kSelectLayoutRows) +
          select_bitmap_bytes(kSelectLayoutRows, max_pools);
 }
 
@@ -4662,7 +4800,9 @@ void dsa_select_decode(const void* q_fp8, const float* w_folded,
                        int64_t ws_max_pools, int32_t* counter_ws,
                        int grid_blocks, cudaStream_t stream, bool relu) {
   if (rows <= 0) return;
-  if (heads != 32 && heads != 64) DGPP_CUDA_OK(cudaErrorInvalidValue);
+  if (heads != 32 && heads != 64 && !(heads == 8 && relu && dim == 128 && kpool == 1 &&
+                                      pools_per_block > 0 && pools_per_block % 16 == 0))
+    DGPP_CUDA_OK(cudaErrorInvalidValue);
   // The radix path has no tile; the expansion bounds select_k.
   if (select_k <= 0 || select_k > kSelectMaxK) DGPP_CUDA_OK(cudaErrorInvalidValue);
   if (rows > kSelectLayoutRows) DGPP_CUDA_OK(cudaErrorInvalidValue);
@@ -4672,11 +4812,30 @@ void dsa_select_decode(const void* q_fp8, const float* w_folded,
   uint64_t* keys_ws = static_cast<uint64_t*>(select_ws);
   // The histograms at the workspace's fixed offset (dsa_select_workspace_bytes).
   int32_t* hist_ws = reinterpret_cast<int32_t*>(
-      static_cast<char*>(select_ws) + select_keys_bytes(kSelectLayoutRows, ws_max_pools));
+      static_cast<char*>(select_ws) + select_keys_bytes(kSelectLayoutRows, ws_max_pools, heads));
   // The rows' selection bitmaps behind the histograms, at the same fixed layout.
   uint32_t* bitmap_ws = reinterpret_cast<uint32_t*>(
       reinterpret_cast<char*>(hist_ws) + select_hist_bytes(kSelectLayoutRows));
   const int64_t bitmap_stride = select_bitmap_words(ws_max_pools);
+  if (heads == 8) {
+    const int stripes = std::max(1, 96 / rows);
+    select_counter_reset_kernel<<<rows * 4, 256, 0, stream>>>(counter_ws, hist_ws, rows * kSelectHistBins);
+    score_eight_kernel<<<dim3(stripes, rows), 256, 0, stream>>>(
+        static_cast<const uint8_t*>(q_fp8), w_folded, req_ids, pos, rows, block_tables, blocks_per_request,
+        static_cast<const uint8_t*>(index_k), index_scale, pools_per_block, select_k,
+        static_cast<uint32_t*>(select_ws), ws_max_pools, hist_ws);
+    const size_t smem = select_tail_bytes(false, select_k);
+    // Refinement scans the score keys with one block per query. Small
+    // batches need more warps per block to keep those reads in flight.
+    const int threads = rows <= 8 ? 1024 : rows <= 32 ? 512 : 256;
+    select_decode_kernel<true, false, true><<<dim3(1, rows), threads, smem, stream>>>(
+        static_cast<const uint8_t*>(q_fp8), w_folded, req_ids, pos, rows,
+        block_tables, blocks_per_request, static_cast<const uint8_t*>(index_k), index_scale,
+        pools_per_block, heads, select_k, kpool, max_selected, topk_out, out_counts,
+        keys_ws, ws_max_pools, hist_ws, bitmap_ws, bitmap_stride, counter_ws);
+    DGPP_CUDA_OK(cudaGetLastError());
+    return;
+  }
   // Row groups of at most kSelectMaxRows (2026-09-13, the decode batch's
   // cap lifted to 16). A row's keys are its own whatever rows share its
   // launch (the rows of one request share the index's bytes, not their
@@ -5106,19 +5265,20 @@ bool launch_attn_flash(const void* q_tilde, const void* latent_cache,
   if (latent_format_has_row_scale(format) && latent_scale == nullptr)
     throw std::invalid_argument("dsa attention: a quantized cache needs its scales");
   if constexpr (kListed) {
-    // The TP4 Flash window and compressed list fit one 16-key tile per
+    // The TP2 and TP4 Flash window and compressed list fit one 16-key tile per
     // split. Keep the regular kernel for longer lists (including the
     // draft window), single rows and non-grouped or staged attention.
     // A single request often verifies just two or three rows. Even those
     // launches have enough splits to benefit from compact partials.
-    if (group == kAttnSplitGroup && local_heads == 16 && kv_lora == 512 && rope == 0 && rows >= 2 &&
+    if (group == kAttnSplitGroup && (local_heads == 16 || local_heads == 32) && kv_lora == 512 &&
+        rope == 0 && rows >= 2 &&
         rows <= 128 && n_split <= 32 && topk_stride > 0 && topk_stride <= 16 * n_split &&
         (reinterpret_cast<uintptr_t>(c_ws) & 15u) == 0 &&
         (format == LatentFormat::kFp8Block || format == LatentFormat::kFp4Block)) {
       auto launch = [&]<LatentFormat F>() {
-        launch_listed_grouped<F>(q_tilde, latent_cache, req_ids, topk, topk_stride, counts, rows,
-                                 n_split, block_tokens, block_tables, blocks_per_request,
-                                 blocks_total, scale, c_ws, mg_ws, lg_ws, cg_ws, stream);
+        auto issue = local_heads == 32 ? launch_listed_grouped<F, 2> : launch_listed_grouped<F, 1>;
+        issue(q_tilde, latent_cache, req_ids, topk, topk_stride, counts, rows, n_split, block_tokens,
+              block_tables, blocks_per_request, blocks_total, scale, c_ws, mg_ws, lg_ws, cg_ws, stream);
       };
       if (format == LatentFormat::kFp8Block)
         launch.template operator()<LatentFormat::kFp8Block>();
@@ -5288,11 +5448,11 @@ AttnStage stage_attention(const void* latent_cache, int32_t req, const int32_t* 
   return {stage_rows, slot_of, state, tokens, compensate_probs};
 }
 
-template <bool Main>
-__global__ __launch_bounds__(128, 2) void attn_prefill_fp8_kernel(
+template <bool Main, class Output>
+__global__ __launch_bounds__(128, 2) void attn_prefill_kernel(
     const uint16_t* q, DsaPrefillSource main, DsaPrefillSource window, AttnStage m, AttnStage w,
     int rows, int heads, float scale, const float* sink, const int64_t* positions,
-    const float* inv_freq, uint8_t* out, uint8_t* scales) {
+    const float* inv_freq, Output* out, uint8_t* scales) {
   dgpp_pdl_wait();
   constexpr int D = 512;
   const int first = blockIdx.x * 16, row = first / heads, head = first % heads;
@@ -5354,21 +5514,23 @@ __global__ __launch_bounds__(128, 2) void attn_prefill_fp8_kernel(
     uint16_t bits[4];
 #pragma unroll
     for (int e = 0; e < 4; ++e) bits[e] = float_to_bf16_bits(v[e]);
-    if (p < 0) {
+    if (p >= 0) csa2_inverse_head(bits, col, p, inv_freq);
+    if constexpr (sizeof(Output) == 2) {
+      *reinterpret_cast<ushort4*>(out + offset) = p < 0 ? make_ushort4(0, 0, 0, 0)
+                                                        : make_ushort4(bits[0], bits[1], bits[2], bits[3]);
+    } else if (p < 0) {
       reinterpret_cast<uint32_t*>(out)[offset / 4] = 0;
       if (col % 32 == 0) scales[offset / 32] = latent_fp8_block_scale_byte(0.f);
     } else {
-      csa2_inverse_head(bits, col, p, inv_freq);
       csa2_store_fp8(bits, col, out, scales, offset);
     }
   }
 }
 
-}  // namespace
-
-void dsa_attn_prefill_fp8(const uint16_t* queries, const DsaPrefillSource* main, const DsaPrefillSource& window,
+template <class Output>
+void launch_attn_prefill(const uint16_t* queries, const DsaPrefillSource* main, const DsaPrefillSource& window,
                           int rows, int heads, float scale, DsaStageChunk chunk, const float* sink,
-                          const int64_t* positions, const float* inv_freq, uint8_t* out, uint8_t* scales,
+                          const int64_t* positions, const float* inv_freq, Output* out, uint8_t* scales,
                           cudaStream_t stream) {
   if (rows <= 0) return;
   if (heads <= 0 || heads % 16 != 0 || chunk.offset < 0 || chunk.rows < rows || chunk.offset > chunk.rows - rows)
@@ -5382,13 +5544,28 @@ void dsa_attn_prefill_fp8(const uint16_t* queries, const DsaPrefillSource* main,
   const AttnStage m = main ? stage(*main, LatentFormat::kFp4Block) : AttnStage{};
   const auto run = [&]<bool Main>() {
     constexpr int shared = 2 * 16 * 512 * sizeof(uint16_t) + 4 * dense::Geo<512, 512, 16>::XF * sizeof(float);
-    attn_prefill_fp8_kernel<Main><<<rows * (heads / 16), 128, shared, stream>>>(
+    attn_prefill_kernel<Main, Output><<<rows * (heads / 16), 128, shared, stream>>>(
         queries, main ? *main : DsaPrefillSource{}, window, m, w, rows, heads, scale, sink, positions, inv_freq,
         out, scales);
     DGPP_CUDA_OK(cudaGetLastError());
   };
-  if (main) run.operator()<true>();
-  else run.operator()<false>();
+  if (main) run.template operator()<true>();
+  else run.template operator()<false>();
+}
+
+}  // namespace
+
+void dsa_attn_prefill_fp8(const uint16_t* queries, const DsaPrefillSource* main, const DsaPrefillSource& window,
+                          int rows, int heads, float scale, DsaStageChunk chunk, const float* sink,
+                          const int64_t* positions, const float* inv_freq, uint8_t* out, uint8_t* scales,
+                          cudaStream_t stream) {
+  launch_attn_prefill(queries, main, window, rows, heads, scale, chunk, sink, positions, inv_freq, out, scales, stream);
+}
+
+void dsa_attn_prefill_bf16(const uint16_t* queries, const DsaPrefillSource* main, const DsaPrefillSource& window,
+                           int rows, int heads, float scale, DsaStageChunk chunk, const float* sink,
+                           const int64_t* positions, const float* inv_freq, uint16_t* out, cudaStream_t stream) {
+  launch_attn_prefill(queries, main, window, rows, heads, scale, chunk, sink, positions, inv_freq, out, nullptr, stream);
 }
 
 bool dsa_attn_listed_staged(const void* q_tilde, const void* latent_cache, int32_t req,

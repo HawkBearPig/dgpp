@@ -36,8 +36,9 @@ enum class Dsv41LayerMode : uint8_t {
 };
 
 struct Dsv41VisionConfig {
-  // Present in the file, never executed (plan D9): the shapes below only
-  // let the binding list the vision tensors as present-and-skipped.
+  // Legacy checkpoints share the tensor shapes but use a different renderer.
+  bool enabled = false;
+  double rope_theta = 10000;
   int num_hidden_layers = 32;
   int hidden_size = 1024;
   int num_attention_heads = 16;
@@ -144,25 +145,45 @@ struct Dsv41TextConfig {
     int attn = 6;             // wq_a, wq_b, wkv, wo_a slices, wo_b, the indexer wq_b, the compressors
     int indexer_wk = 8;
     int head = 6;
-    int mtp = 6;              // every matrix under mtp.S.
+    int mtp = 6;              // draft matrices (only main_proj for a rank-blocked pack)
+    // deepseek_v41_exl3 stores two output blocks in routed gate/up,
+    // a width per expert and a separate optional width string for down.
+    // The final entries describe the draft stages by absolute layer.
+    struct ExpertWidths {
+      std::string gate_up, down;
+    };
+    std::vector<ExpertWidths> experts;
+    int wo_a = 0;
   };
   Exl3Bits exl3;
-  // The width of a matrix class at layer l (a draft stage: mtp everywhere).
-  int exl3_bits_attention(int l) const { return is_draft(l) ? exl3.mtp : exl3.attn; }
+  bool rank_blocked_exl3() const { return !exl3.experts.empty(); }
+  // Only the all-EXL3 pack converts the indexer, compressor, Engram
+  // projection, routers and auxiliary heads from the base model's types.
+  bool full_exl3() const { return weights_exl3 && !rank_blocked_exl3(); }
+  int exl3_bits_attention(int l) const { return is_draft(l) && full_exl3() ? exl3.mtp : exl3.attn; }
+  int exl3_bits_wo_a(int l) const {
+    if (!weights_exl3) return 0;
+    if (!rank_blocked_exl3()) return exl3_bits_attention(l);
+    return is_draft(l) ? 0 : exl3.wo_a;  // 0 selects the release FP8 matrix
+  }
   int exl3_bits_indexer_wk(int l) const { return is_draft(l) ? exl3.mtp : exl3.indexer_wk; }
-  int exl3_bits_routed(int l) const { return is_draft(l) ? exl3.mtp : exl3.routed[static_cast<size_t>(l)]; }
-  int exl3_bits_shared(int l) const { return is_draft(l) ? exl3.mtp : exl3.shared[static_cast<size_t>(l)]; }
+  int exl3_bits_routed(int l, int expert = 0, bool down = false) const {
+    if (!rank_blocked_exl3()) return is_draft(l) ? exl3.mtp : exl3.routed[static_cast<size_t>(l)];
+    const auto& widths = exl3.experts.at(l);
+    return (down && !widths.down.empty() ? widths.down : widths.gate_up).at(expert) - '0';
+  }
+  int exl3_bits_shared(int l) const {
+    return is_draft(l) && full_exl3() ? exl3.mtp : exl3.shared[static_cast<size_t>(l)];
+  }
   int exl3_bits_engram(int l) const { return exl3.engram[static_cast<size_t>(engram_index(l))]; }
   bool vision_present = false;
   Dsv41VisionConfig vision;
 
   // Parses config.json's root object. Throws std::runtime_error naming the
-  // offending field on anything unsupported. `exl3_k_map`: the parsed
-  // exl3_k_map.json an EXL3 pack ships (required for one, ignored for the
-  // release format).
-  static Dsv41TextConfig parse(const minijson::Value& root, const minijson::Value* exl3_k_map = nullptr);
-  // The file form reads exl3_k_map.json beside an EXL3 pack's config.json.
-  static Dsv41TextConfig from_json_file(const std::string& path);
+  // offending field on anything unsupported. The second argument is the
+  // pack's exl3_k_map.json or exl3_moe_plan.json, absent on the release.
+  static Dsv41TextConfig parse(const minijson::Value& root, const minijson::Value* widths = nullptr);
+  static Dsv41TextConfig from_json_file(const std::string& path, std::string_view model_id = {});
 
   // The deployment's index budget (engine.index_topk, engine.candidate_topk_blocks,
   // engine.candidate_block_size; 2026-10-18): each value > 0 replaces the

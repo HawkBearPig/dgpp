@@ -45,6 +45,7 @@ Csa2Config Dsv41Model::csa2_config(const Dsv41TextConfig& cfg, int tp_world) {
   c.eps = cfg.rms_norm_eps;
   c.tp = tp_world;
   c.exl3 = cfg.weights_exl3;
+  c.compensated_prefill = cfg.rank_blocked_exl3() && tp_world == 2;
   Csa2Config::validate(c);
   return c;
 }
@@ -155,6 +156,10 @@ Dsv41Model::Dsv41Model(const Dsv41TextConfig& cfg, const std::string& checkpoint
   log_memory_ledger("dsv41: loader opened");
   const int H = cfg_.hidden_size;
   globals_ = loader_.load_globals();
+  if (cfg_.vision.enabled) {
+    vision_ = std::make_unique<Dsv41VisionEncoder>(cfg_, globals_.vision, stream_);
+    image_mask_ = dev_alloc<uint8_t>(max_tokens);
+  }
   embed_sharded_ = globals_.embed_vocab_count < cfg_.vocab_size;
   if (embed_sharded_ && boundary == nullptr)
     throw std::invalid_argument("Dsv41Model: a vocab-sharded embedding needs the boundary reducer (world > 1)");
@@ -419,6 +424,8 @@ Dsv41Model::~Dsv41Model() {
   for (cudaEvent_t e : ov_ev_)
     if (e) cudaEventDestroy(e);
   csa2_.reset();
+  vision_.reset();
+  cudaFree(image_mask_);
   moe_.reset();
   engram_.reset();
   cudaFree(gemm_ws_);
@@ -499,7 +506,7 @@ Dsv41Model::MemoryPlan Dsv41Model::plan_memory(const Dsv41TextConfig& cfg, int m
   const size_t R = static_cast<size_t>(max_requests);
   const size_t H = static_cast<size_t>(cfg.hidden_size);
   const size_t V = static_cast<size_t>(Dsv41LayerStream::lm_vocab_count(cfg, tp_rank, tp_world, head));
-  if (Bf12Companions::enabled()) {
+  if (!cfg.weights_exl3 && Bf12Companions::enabled()) {
     plan.add("bf16 decode packing (the lm head's 12-bit companion)",
              Bf12Companions::planned_bytes(static_cast<int64_t>(V), static_cast<int64_t>(H)));
     if (Bf12Companions::packed_only())
@@ -518,7 +525,16 @@ Dsv41Model::MemoryPlan Dsv41Model::plan_memory(const Dsv41TextConfig& cfg, int m
              largest + Dsv41LayerStream::globals_bytes(cfg, tp_rank, tp_world, head));
   }
   const size_t after_weights = plan.total_bytes();
+  if (cfg.vision.enabled)
+    plan.add("vision workspace (patches, tiled attention, aligner and image mask)",
+             Dsv41VisionEncoder::workspace_bytes(cfg) + M);
   plan.add("gemm workspace (at least)", size_t{64} << 20);
+  if (cfg.weights_exl3) {
+    const int targets = mtp ? static_cast<int>(cfg.dspark_target_layer_ids.size()) : 1;
+    plan.add("EXL3 vocabulary head and draft projection workspace",
+             std::max(exl3_gemm_ws_bytes_for(static_cast<int>(V), cfg.hidden_size),
+                      exl3_gemm_ws_bytes_for(cfg.hidden_size, targets * cfg.hidden_size)));
+  }
   const Csa2Config c2 = csa2_config(cfg, tp_world);
   const Csa2PoolShape shape = pool_shape(cfg, max_requests, cache_tokens);
   plan.add("csa2 cache pool (fp4_block main KV + index keys on the kv sources, the window rings, the compressor tails)",
@@ -574,7 +590,8 @@ Dsv41Model::MemoryPlan Dsv41Model::plan_memory(const Dsv41TextConfig& cfg, int m
       size_t draft_pinned = 0;
       const size_t draft_dev = MoeLayer::scratch_bytes(draft_cfg, rows, rows, draft_slots, &draft_pinned);
       plan.add("dspark moe scratch (the draft stages' routed chain)", draft_dev, draft_pinned);
-      plan.add("draft head screen (2-bit rotated head copy, scratch)", DraftHead::plan_bytes(static_cast<int>(V), cfg.hidden_size, rows));
+      if (!cfg.weights_exl3)
+        plan.add("draft head screen (2-bit rotated head copy, scratch)", DraftHead::plan_bytes(static_cast<int>(V), cfg.hidden_size, rows));
     }
   }
   if (!cfg.engram_layer_ids.empty())
@@ -704,6 +721,8 @@ void Dsv41Model::build_layer_objects(const Dsv41LayerResident& r) {
   } else {
     moe_->rebind(moe_view(r.moe));
   }
+  moe_->set_image_routing(active_images_ ? image_mask_ : nullptr,
+                          active_images_ ? globals_.vision.router_bias.at(r.layer) : nullptr);
 }
 
 int Dsv41Model::target_ordinal(int layer) const {
@@ -1567,7 +1586,7 @@ void Dsv41Model::enqueue_layer_sharded(const Dsv41LayerResident& r, int layer, i
       for (auto [first, count] : b.owned) {
         const size_t off = static_cast<size_t>(first) * H;
         const auto* sub = kv + (planar ? off : (cfg_.hc_mult + 1) * off);
-        engram_->gate(ew, cur_ + 4 * off, sub, count, stream_, planar ? T : 0);
+        engram_->gate(ew, cur_ + 4 * off, sub, count, stream_, planar ? T : 0, first);
       }
     }
   }
@@ -1806,7 +1825,7 @@ void Dsv41Model::enqueue_layer_overlap(const Dsv41LayerResident& r, int layer, i
   if (engram_split) {
     if (engram_fold_b) boundary_->end_async();
     engram_->gate(ew, cur_ + static_cast<size_t>(TA) * 4 * H, engram_kv + static_cast<size_t>(TA) * (cfg_.hc_mult + 1) * H,
-                  TB, stream_);
+                  TB, stream_, 0, TA);
     mhc_site_rows(cur_, aw, r.attn_norm, TA, TB, decode_prefix);
   }
   swap_pre();  // the attention site's coefficients stand for every row
@@ -1970,10 +1989,10 @@ void Dsv41Model::enqueue_layer(const Dsv41LayerResident& r, int layer, int T, co
   if (debug_capture_) debug_sites_.push_back(std::move(cap));
 }
 
-int Dsv41Model::prefill_snapshot_suffix(const PrefillCursor& cursor, int64_t begin, int64_t rows,
+int Dsv41Model::prefill_snapshot_suffix(const Base::PrefillCursor& cursor, int64_t begin, int64_t rows,
                                         int64_t budget) const {
-  if (!prefill_bounded_ || !prefill_act_native_ || cfg_.weights_exl3 ||
-      cursor.cuts.empty() || cursor.cuts.back() != begin + rows)
+  const bool can_combine = cfg_.weights_exl3 ? cfg_.rank_blocked_exl3() : prefill_act_native_;
+  if (active_images_ || !prefill_bounded_ || !can_combine || cursor.cuts.empty() || cursor.cuts.back() != begin + rows)
     return 0;
   const int64_t cut = cursor.cuts.back(), tail = cursor.end - cut;
   if (tail <= 0 || tail >= kBlockTokens || cut % kBlockTokens ||
@@ -2044,15 +2063,22 @@ Dsv41Model::Outputs Dsv41Model::run_rows(const RowRun& run, std::span<const Dsv4
   // can leave the disk idle for over 100 ms before the next draft. Move
   // the second gather closer to its consumer to shorten the idle gap.
   const bool stagger = run.capture && run.decode && stagger_engram(T);
+  if (active_images_) {
+    if (run.decode || run.capture || run.num_spans)
+      throw std::logic_error("DeepSeek image rows reached a non-scalar prefill walk");
+    stage_image_mask(run.pos0, T);
+  }
   if (engram_) {
     // A scalar prefill chunk names itself (its host ids, first position and
     // slot) so the stage can take the rows a prestage gathered ahead.
     // (one request's rows: the plain chunk, or the scheduler's one-span walk
     // without decoders — prefill_batch names both by the prompt's pointer).
-    const bool scalar_chunk = !run.decode && !run.capture && run.decode_spans == 0 && run.num_spans <= 1 &&
+    // Text-only prestage has no image mask or boundary history.
+    const bool scalar_chunk = !active_images_ && !run.decode && !run.capture && run.decode_spans == 0 && run.num_spans <= 1 &&
                               run.ids != nullptr;
     engram_->stage(in.tokens, T, in.req_ids, in.pos, in.spans, in.num_requests, d_ctx_, stream_,
-                   scalar_chunk ? run.ids : nullptr, run.pos0, req, stagger, current);
+                   scalar_chunk ? run.ids : nullptr, run.pos0, req, stagger, current,
+                   active_images_ ? image_mask_ : nullptr);
     engram_->context_rows(in.tokens, T, in.req_ids, in.pos, in.spans, in.num_requests, d_ctx_, spec_ctx_, stream_);
     // The next chunk's rows, gathered while this one runs (engine.ngram_prestage):
     // issued by the last Engram layer once its embed consumed the rows a
@@ -2064,6 +2090,7 @@ Dsv41Model::Outputs Dsv41Model::run_rows(const RowRun& run, std::span<const Dsv4
       prestage_due_ = {run.next_ids, run.next_T, run.next_pos0, req, run.ids + T - n_prefix, n_prefix};
   }
   gather_embedding(in.tokens, T, run.capture);
+  if (active_images_) apply_image_embeddings(run.pos0, T);
   if (prefetching(run.decode)) {
     // Choose the Light grid once for the target and its draft replay.
     // Wider projection tiles leave less bandwidth for the side stream.
@@ -2366,6 +2393,9 @@ Dsv41Model::Outputs Dsv41Model::run_rows(const RowRun& run, std::span<const Dsv4
       // at the original prompt-row offset after the head has consumed it.
       row_off = std::max(0, T - R);
       rows.pos0 = run.pos0 + T - R;
+      // The bounded decoder can include visual rows retained from an
+      // earlier chunk. Its row zero is the start of the replay window.
+      if (active_images_) stage_image_mask(rows.pos0, R);
       rows.window_floor = rows.pos0 > tail.start ? rows.pos0 : 0;
       rows.publish = false;
       tail.rows = 0;

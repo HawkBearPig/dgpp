@@ -37,6 +37,8 @@ struct ImagePreprocess {
   int low_detail_tokens = 256;
   bool native_size = false;
   bool checkerboard_alpha = false;
+  bool pixtral = false;
+  bool glimmer = false;  // aspect-ratio grid and Lanczos resampling
 };
 
 // Inkling 2's processor (transformers' Inkling2ImageProcessor).

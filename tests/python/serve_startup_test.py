@@ -298,6 +298,32 @@ class ServeStartupTest(unittest.TestCase):
         self.assertIn("engine.fp8_head mma requires engine.dense_weights fp8", result.stdout)
         self.assertNotIn("no CUDA device", result.stdout)
 
+    def test_qwen4_batch_parity_requires_one_rank_and_fp8_dense_weights(self):
+        for flags in ([], ["--world", "2", "--dense-weights", "fp8"]):
+            with self.subTest(flags=flags):
+                result = subprocess.run(
+                    [self.binary, "--checkpoint-dir", "/unused", "--memory-plan", "--qwen4-fp8-batch-parity", *flags],
+                    env={**os.environ, "CUDA_VISIBLE_DEVICES": ""}, text=True,
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=10)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn("engine.qwen4_fp8_batch_parity requires world_size 1 and engine.dense_weights fp8",
+                              result.stdout)
+                self.assertNotIn("no CUDA device", result.stdout)
+
+    def test_qwen4_batch_parity_admission_and_cli_overrides(self):
+        enable = "--qwen4-fp8-batch-parity"
+        for flags, parity, early in (([], False, -1), ([enable], True, 0),
+                                     ([enable, "--prefill-early-admission"], True, 1),
+                                     ([enable, "--no-qwen4-fp8-batch-parity"], False, -1)):
+            with self.subTest(flags=flags):
+                result = subprocess.run(
+                    [self.binary, "--checkpoint-dir", "/unused", "--memory-plan", "--dense-weights", "fp8", *flags],
+                    env={**os.environ, "CUDA_VISIBLE_DEVICES": "", "DGPP_LOG_LEVEL": "info"}, text=True,
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=10)
+                self.assertIn("no CUDA device visible", result.stdout)
+                self.assertIn(f"pfearly={early} ", result.stdout)
+                self.assertEqual("q4parity=1" in result.stdout, parity, result.stdout)
+
     def test_different_concurrency_still_warns(self):
         log = self.run_world([(4, 0), (1, 0)])[1]
         self.assertIn("rank 0's settings override this rank's own", log)

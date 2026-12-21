@@ -114,7 +114,7 @@ struct QwenPtAttnView {
 class QwenGrSite {
  public:
   QwenGrSite(const QwenGrResident& w, const QwenGemmWorkspace& gemm, int hc, int hidden,
-             int lowrank, int max_tokens, float eps);
+              int lowrank, int max_tokens, float eps, bool preserve_fp8_rows = false);
   ~QwenGrSite();
   QwenGrSite(const QwenGrSite&) = delete;
   QwenGrSite& operator=(const QwenGrSite&) = delete;
@@ -131,11 +131,11 @@ class QwenGrSite {
   // `pending`: the previous site's combine applied first — inside the norm
   // launch on the batched decode rows, as its own launch otherwise.
   void mix(uint16_t* r, uint16_t* x, int tokens, cudaStream_t stream,
-           const PendingCombine* pending = nullptr);
+           const PendingCombine* pending = nullptr, bool decode = false);
   // A kernel group keeps its scratch at the corresponding physical rows.
   // Its gates are completed before another group reuses the side-stream events.
   void mix_group(uint16_t* r, uint16_t* x, int tokens, int row0, cudaStream_t stream,
-                 const PendingCombine* pending = nullptr);
+                 const PendingCombine* pending = nullptr, bool decode = false);
   // R += s(Rn) (x) y, y [T, H]; requires the site's inject weights.
   void combine(uint16_t* r, const uint16_t* y, int tokens, cudaStream_t stream);
   // combine() deferred: when this site's gates were computed by its mix
@@ -153,6 +153,7 @@ class QwenGrSite {
   QwenGemmWorkspace g_;
   int hc_, hidden_, lowrank_, max_tokens_;
   float eps_;
+  bool preserve_fp8_rows_;
   // The inject dots' side stream: the gates read only Rn, so
   // the dots are issued here as soon as mix() has normalized the row and
   // joined in combine() — off the chain that runs the branch, the boundary
@@ -167,7 +168,7 @@ class QwenGrSite {
   bool gate_forked_ = false;
   bool gates_ready_ = false;  // the mix's down GEMV computed them in its own launch
   void mix_rows(uint16_t* r, uint16_t* x, int tokens, int row0, cudaStream_t stream,
-                const PendingCombine* pending);
+                 const PendingCombine* pending, bool decode);
   void fork_gate_dots(cudaStream_t main, int tokens, int row0 = 0);
   // The inject rows ride the fused mix's down GEMV: they run the same
   // 16-byte-chunked row chain, so the weight must be aligned like the

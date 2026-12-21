@@ -41,13 +41,14 @@ struct PlanKey {
   bool weight_kn = false;
   bool fp32_reductions = false;
   int out_ld = 0;  // the output's leading dimension (0: n) — a weight-row block of a wider matrix
+  bool act_km = false;
 
   bool operator<(const PlanKey& o) const {
     return std::tie(m, n, k, io, od, act_row_stride, batch, act_batch_stride, weight_batch_stride,
-                    out_batch_stride, bias, weight_kn, fp32_reductions, out_ld) <
+                    out_batch_stride, bias, weight_kn, fp32_reductions, out_ld, act_km) <
            std::tie(o.m, o.n, o.k, o.io, o.od, o.act_row_stride, o.batch, o.act_batch_stride,
                     o.weight_batch_stride, o.out_batch_stride, o.bias, o.weight_kn,
-                    o.fp32_reductions, o.out_ld);
+                    o.fp32_reductions, o.out_ld, o.act_km);
   }
 };
 }  // namespace
@@ -234,7 +235,7 @@ struct CublasLtGemm::Impl {
                  size_t ws_bytes, int batch = 1, int64_t act_batch_stride = 0,
                  int64_t weight_batch_stride = 0, int64_t out_batch_stride = 0,
                  const uint16_t* bias = nullptr, bool weight_kn = false,
-                 bool fp32_reductions = false, int out_ld = 0) {
+                 bool fp32_reductions = false, int out_ld = 0, bool act_km = false) {
     if (io != DType::BF16 && io != DType::F8_E4M3 && io != DType::F32)
       throw std::invalid_argument("CublasLtGemm: unsupported input dtype");
     if (io == DType::F32 && (od != GemmOut::F32 || bias))
@@ -252,7 +253,8 @@ struct CublasLtGemm::Impl {
                 bias != nullptr,
                 weight_kn,
                 fp32_reductions,
-                out_ld};
+                out_ld,
+                act_km};
     auto it = plans.find(key);
     if (it != plans.end()) return it->second;
 
@@ -271,7 +273,7 @@ struct CublasLtGemm::Impl {
     DGPP_CUBLAS_OK(
         cublasLtMatmulDescCreate(&p.desc, comp, CUDA_R_32F), "desc create");
     cublasOperation_t ta = weight_kn ? CUBLAS_OP_N : CUBLAS_OP_T;
-    cublasOperation_t tb = CUBLAS_OP_N;
+    cublasOperation_t tb = act_km ? CUBLAS_OP_T : CUBLAS_OP_N;
     DGPP_CUBLAS_OK(cublasLtMatmulDescSetAttribute(
                        p.desc, CUBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof(ta)),
                    "set transa");
@@ -303,7 +305,7 @@ struct CublasLtGemm::Impl {
     DGPP_CUBLAS_OK(cublasLtMatrixLayoutCreate(&p.la, ab_type, weight_kn ? n : k, weight_kn ? k : n,
                                               weight_kn ? n : k),
                    "layout a");
-    DGPP_CUBLAS_OK(cublasLtMatrixLayoutCreate(&p.lb, ab_type, k, m,
+    DGPP_CUBLAS_OK(cublasLtMatrixLayoutCreate(&p.lb, ab_type, act_km ? m : k, act_km ? k : m,
                                               act_row_stride),
                    "layout b");
     DGPP_CUBLAS_OK(cublasLtMatrixLayoutCreate(&p.ld, out_f32 ? CUDA_R_32F
@@ -487,7 +489,17 @@ void CublasLtGemm::resident_view(const void* weight, size_t bytes, int m, const 
   // released weight (its own bytes are gone; an Lt call expands these) —
   // or, under the tensor-core form, the decode widths its bf12 form takes.
   if (impl_->decode_mma) {
-    if (it->second.released || m < 1 || m > kMmaGemvMaxRows || !mma_gemv_bf12_accepts(p, m)) return;
+    if (it->second.released || m < 1 || m > kMmaGemvMaxRows ||
+        bytes != static_cast<size_t>(p.n) * p.k * sizeof(uint16_t))
+      return;
+    // The unsplit multi form also serves individual matrices with a
+    // 256-column tail. Prefetch its packed allocation, just as matmul
+    // does for aligned decode inputs. Partial row slices stay BF16.
+    const bool multi = impl_->bf12_mma_multi && !impl_->mma_split_k && m >= impl_->decode_mma_min_rows &&
+                       (!impl_->decode_mma_max_rows || m <= impl_->decode_mma_max_rows) &&
+                       mma_gemv_bf12_multi_pays(bf12_packed_bytes(p.n, p.k)) &&
+                       mma_gemv_bf12_multi_accepts(p, weight, p.k, m);
+    if (!multi && !mma_gemv_bf12_accepts(p, m)) return;
   } else if (!it->second.released &&
              (m < 1 || m > impl_->gemv_rows(&it->second) ||
               !bf16_gemv_accepts(weight, 1, p.k) || !bf12_gemv_accepts(p, 1))) {
@@ -791,10 +803,12 @@ void CublasLtGemm::matmul_batched_bf16(const uint16_t* act, const uint16_t* weig
 
 void CublasLtGemm::matmul_linear_bf16(const uint16_t* act, const uint16_t* weight,
                                       const uint16_t* bias, uint16_t* out, int m, int n, int k,
-                                      void* workspace, size_t ws_bytes, cudaStream_t stream) {
+                                      void* workspace, size_t ws_bytes, cudaStream_t stream,
+                                      Bf16LinearOptions options) {
   if (m <= 0 || n <= 0 || k <= 0) throw std::invalid_argument("BF16 linear: invalid shape");
-  auto& p = impl_->get_plan(m, n, k, DType::BF16, GemmOut::BF16, k, workspace, ws_bytes, 1, 0, 0, 0,
-                            bias, false, true);
+  auto& p = impl_->get_plan(m, n, k, DType::BF16, GemmOut::BF16, options.act_km ? m : k,
+                            workspace, ws_bytes, 1, 0, 0, 0, bias, false, options.fp32_reductions,
+                            0, options.act_km);
   if (bias)
     DGPP_CUBLAS_OK(cublasLtMatmulDescSetAttribute(p.desc, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bias,
                                                   sizeof(bias)),

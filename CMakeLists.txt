@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(dgpp VERSION 0.4.8 LANGUAGES CXX)
+project(dgpp VERSION 0.4.13 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -172,6 +172,7 @@ add_library(dgpp_kernels STATIC
   src/kernels/fp8_dequant.cu
   src/kernels/fp8_gemm.cu
   src/kernels/mxfp8_gemm.cu
+  src/kernels/nemochonk.cu
   src/kernels/act_quant.cu
   src/kernels/fp8w_gemm.cu
   src/kernels/fp4w_gemm.cu
@@ -220,10 +221,13 @@ add_library(dgpp_kernels STATIC
   src/kernels/qwen_ple.cu
   src/kernels/dsv41_engram.cu
   src/kernels/dsv41_dspark.cu
+  src/kernels/dsv41_vision.cu
   src/kernels/csa2.cu
   src/kernels/dsv4_attn.cu
   src/kernels/qwen_mtp.cu
   src/kernels/dflash2.cu
+  src/kernels/glimmer.cu
+  src/kernels/glimmer_w4a16.cu
   src/kernels/paged_kv_append.cu
   src/kernels/qsa.cu
   src/kernels/qsa_warp.cu
@@ -298,6 +302,7 @@ add_library(dgpp_text STATIC
   src/text/tool_grammar.cpp
   src/text/minimax_tool_grammar.cpp
   src/text/inkling_tool_grammar.cpp
+  src/text/glimmer_tool_grammar.cpp
   src/text/json_call_schema.cpp
   src/text/call_text.cpp
   src/text/string_constraint.cpp
@@ -390,6 +395,14 @@ target_include_directories(dgpp_models_dory_layers PUBLIC ${CMAKE_CURRENT_SOURCE
 target_link_libraries(dgpp_models_dory_layers
   PUBLIC dgpp_models_dory dgpp_models_dory_loader dgpp_kernels CUDA::cudart)
 dgpp_set_common(dgpp_models_dory_layers)
+
+add_library(dgpp_models_nemochonk STATIC
+  src/models/nemochonk/vision.cu
+  src/models/nemochonk/loader.cpp
+  src/models/nemochonk/forward.cpp)
+target_include_directories(dgpp_models_nemochonk PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(dgpp_models_nemochonk PUBLIC dgpp_loaders dgpp_kernels CUDA::cudart)
+dgpp_set_common(dgpp_models_nemochonk)
 # Flint (2026-10-22, docs/flint_plan.md): the host-side config, binding
 # table and attention oracle.
 add_library(dgpp_models_flint STATIC
@@ -526,6 +539,16 @@ target_link_libraries(dgpp_models_inkling2_layers
   PUBLIC dgpp_models_inkling2 dgpp_models_inkling2_loader dgpp_models_dflash2 dgpp_models_kv_pool dgpp_models_moe dgpp_models_glm dgpp_kernels CUDA::cudart)
 dgpp_set_common(dgpp_models_inkling2_layers)
 
+add_library(dgpp_models_glimmer STATIC
+  src/models/glimmer/forward.cpp
+  src/models/glimmer/loader.cpp
+  src/models/glimmer/vision.cpp
+  src/models/glimmer/image_prefill.cpp)
+target_include_directories(dgpp_models_glimmer PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(dgpp_models_glimmer PUBLIC dgpp_models_dflash2 dgpp_models_kv_pool dgpp_models_moe
+  dgpp_models_glm dgpp_kernels dgpp_loaders dgpp_device_ranges CUDA::cudart)
+dgpp_set_common(dgpp_models_glimmer)
+
 # The full GLM-5.3 model on the session core (docs/glm53_plan.md G5).
 add_library(dgpp_models_glm_dsa_layers STATIC
   src/models/glm_dsa/model.cpp
@@ -588,6 +611,8 @@ dgpp_set_common(dgpp_models_csa2)
 add_library(dgpp_models_dsv41_layers STATIC
   src/models/dsv41/engram_layer.cpp
   src/models/dsv41/prefill_heads.cpp
+  src/models/dsv41/vision.cpp
+  src/models/dsv41/image_prefill.cpp
   src/models/dsv41/model.cpp)
 target_include_directories(dgpp_models_dsv41_layers PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(dgpp_models_dsv41_layers PUBLIC dgpp_models_dsv41_loader dgpp_models_csa2 dgpp_models_moe dgpp_models_glm dgpp_kernels CUDA::cudart)
@@ -819,6 +844,12 @@ target_link_libraries(qwen_decode_test PRIVATE dgpp_models_qwen_layers dgpp_mode
 dgpp_set_common(qwen_decode_test)
 add_test(NAME qwen_decode_test COMMAND qwen_decode_test --fixture ${QWEN_FORWARD_FIXTURE})
 set_tests_properties(qwen_decode_test PROPERTIES DEPENDS qwen_forward_fixture)
+add_test(NAME qwen_qwen4moe_prefill_head COMMAND qwen_decode_test --fixture ${QWEN_QWEN4MOE_FIXTURE} --prefill-head)
+add_test(NAME qwen_qwen4moe_batch_parity COMMAND qwen_decode_test --fixture ${QWEN_QWEN4MOE_FIXTURE} --batch-parity)
+add_test(NAME qwen_qwen4moe_prefill_head_parity
+  COMMAND qwen_decode_test --fixture ${QWEN_QWEN4MOE_FIXTURE} --prefill-head --batch-parity)
+set_tests_properties(qwen_qwen4moe_prefill_head qwen_qwen4moe_batch_parity qwen_qwen4moe_prefill_head_parity
+  PROPERTIES DEPENDS qwen_qwen4moe_fixture)
 add_test(NAME qwen_fp4local_decode_test COMMAND qwen_decode_test --fixture ${QWEN_FP4LOCAL_FIXTURE})
 add_test(NAME qwen_fp4local_decode_rows_invariance COMMAND qwen_decode_test --fixture ${QWEN_FP4LOCAL_FIXTURE} --rows-invariance)
 set_tests_properties(qwen_fp4local_decode_test qwen_fp4local_decode_rows_invariance
@@ -1061,9 +1092,10 @@ if(DGPP_ENABLE_IBV)
   add_executable(dgpp_serve_app apps/dgpp_serve.cpp)
   target_link_libraries(dgpp_serve_app PRIVATE dgpp_models_glm_loader dgpp_models_qwen_layers dgpp_models_glm4_layers dgpp_models_glm_dsa_layers
                                              dgpp_models_dsv41_layers dgpp_models_dsv4_layers dgpp_models_mimo_layers
-                                             dgpp_models_dory_layers
+                                             dgpp_models_dory_layers dgpp_models_nemochonk
                                              dgpp_models_flint_layers dgpp_models_ergo_layers dgpp_models_minimax_layers
                                              dgpp_models_inkling2_layers
+                                             dgpp_models_glimmer
                                              dgpp_loaders dgpp_bus
                                              dgpp_serve CUDA::cudart
                                              Threads::Threads)
@@ -1095,7 +1127,8 @@ if(DGPP_ENABLE_IBV)
     install(FILES "${_real}" DESTINATION lib
             RENAME lib${_lib}.so.${CUDAToolkit_VERSION_MAJOR})
   endforeach()
-  install(PROGRAMS scripts/dgpp-cluster scripts/serve_api_check.py scripts/vision_api_check.py DESTINATION scripts)
+  install(PROGRAMS scripts/dgpp-cluster scripts/serve_api_check.py scripts/vision_api_check.py
+                   scripts/vision_prefix_cache_check.py DESTINATION scripts)
   install(PROGRAMS tools/dsv41_engram_tables.py DESTINATION tools)
   install(FILES scripts/site_env.py scripts/cluster_process.py scripts/cluster_doctor.py
     scripts/serve_client.py scripts/download_model.py scripts/cache_sync.py
@@ -1106,7 +1139,12 @@ if(DGPP_ENABLE_IBV)
   install(FILES deploy/README.md DESTINATION deploy)
   install(FILES docs/release-install.md DESTINATION . RENAME README.md)
   install(FILES docs/model_cards/Ergo-EXL3-3.08bpw-v2.md
-    docs/model_cards/DeepSeek-V4.1-Flash-1214.md DESTINATION docs/model_cards)
+    docs/model_cards/DeepSeek-V4.1-Flash-1214.md
+    docs/model_cards/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw.md
+    docs/model_cards/Muse-Glimmer-1.5-30B-NVFP4.md
+    docs/model_cards/NemoChonk-Flash-422B-A24B-Preview.md DESTINATION docs/model_cards)
+  install(FILES docs/muse_glimmer_plan.md docs/deepseek_v41_avifenesh_plan.md
+    docs/benchmarks.md DESTINATION docs)
   install(FILES requirements-download.txt LICENSE DESTINATION .)
   install(FILES docs/dependencies.md docs/networking.md docs/vision.md DESTINATION docs)
   install(FILES docs/nvme-cache.md docs/configuration.md docs/prefix-cache.md DESTINATION docs)
@@ -1150,6 +1188,7 @@ add_executable(unit_tests
   tests/unit/ergo_text_test.cpp
   tests/unit/minimax_tool_test.cpp
   tests/unit/inkling_tool_test.cpp
+  tests/unit/glimmer_tool_test.cpp
   tests/unit/json_call_grammar_test.cpp
   tests/unit/call_text_test.cpp
   tests/unit/tool_grammar_test.cpp
@@ -1247,6 +1286,19 @@ dgpp_set_common(tokenizer_patterns_test)
 add_test(NAME tokenizer_patterns_test
   COMMAND tokenizer_patterns_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/data)
 
+# Mistral-common v15 prompt fixtures on the real Tekken vocabulary.
+add_executable(nemochonk_test tests/host/nemochonk_test.cpp)
+target_link_libraries(nemochonk_test PRIVATE dgpp_models_nemochonk dgpp_serve dgpp_text Threads::Threads)
+dgpp_set_common(nemochonk_test)
+add_test(NAME nemochonk_test COMMAND nemochonk_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/nemochonk_prompt_goldens.jsonl)
+set_tests_properties(nemochonk_test PROPERTIES SKIP_RETURN_CODE 2)
+
+add_executable(nemochonk_kernel_test tests/cuda/nemochonk_test.cpp)
+target_link_libraries(nemochonk_kernel_test PRIVATE dgpp_models_nemochonk)
+dgpp_set_common(nemochonk_kernel_test)
+add_test(NAME nemochonk_kernel_test COMMAND nemochonk_kernel_test)
+set_tests_properties(nemochonk_kernel_test PROPERTIES SKIP_RETURN_CODE 2 LABELS "cuda")
+
 # Amazon Ergo's tokenizer and chat format on the real pack (host). Skips
 # with rc 2 when the pack is not in the cache.
 add_executable(ergo_tokenizer_test tests/host/ergo_tokenizer_test.cpp)
@@ -1278,7 +1330,7 @@ set_tests_properties(dsv4_tokenizer_test PROPERTIES SKIP_RETURN_CODE 2)
 # checkpoint's encoding.py is the golden source).
 add_executable(dsv41_prompt_test tests/host/dsv41_prompt_test.cpp)
 target_include_directories(dsv41_prompt_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-target_link_libraries(dsv41_prompt_test PRIVATE dgpp_text dgpp_models_glm Threads::Threads)
+target_link_libraries(dsv41_prompt_test PRIVATE dgpp_serve dgpp_text dgpp_models_glm Threads::Threads)
 dgpp_set_common(dsv41_prompt_test)
 add_test(NAME dsv41_prompt_test
   COMMAND dsv41_prompt_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/dsv41_prompt_goldens.jsonl)
@@ -1366,6 +1418,7 @@ set_tests_properties(inkling2_chat_template_test PROPERTIES SKIP_RETURN_CODE 2)
 # journal (fabric_serve.cpp over the host-only dgpp_net TCP primitives).
 add_library(dgpp_serve STATIC
   src/serve/image_inputs.cpp
+  src/serve/dsv41_frontend.cpp
   src/serve/video_inputs.cpp
   src/serve/vision_frontend.cpp
   src/serve/glm_vision_frontend.cpp
@@ -1496,6 +1549,9 @@ set_tests_properties(chat_template_generator_test PROPERTIES SKIP_RETURN_CODE 2)
 add_test(NAME route_trace_test
   COMMAND ${Python3_EXECUTABLE}
           ${CMAKE_CURRENT_SOURCE_DIR}/tests/python/route_trace_test.py)
+add_test(NAME nemochonk_profile_test
+  COMMAND ${Python3_EXECUTABLE}
+          ${CMAKE_CURRENT_SOURCE_DIR}/tests/python/nemochonk_profile_test.py)
 add_test(NAME sampling_profile_test
   COMMAND ${Python3_EXECUTABLE}
           ${CMAKE_CURRENT_SOURCE_DIR}/tests/python/sampling_profile_test.py)
@@ -1637,28 +1693,17 @@ target_link_libraries(csa2_layer_test PRIVATE dgpp_models_csa2 dgpp_kernels CUDA
 dgpp_set_common(csa2_layer_test)
 add_test(NAME csa2_layer_test COMMAND csa2_layer_test)
 
-# The dsv41 suites run twice: on the fp8 / MXFP4 release fixture and, as
-# the `_exl3` variants, on the EXL3 pack fixture (DGPP_DSV41_FIXTURE=exl3,
-# tests/cuda/dsv41_fixture.hpp) from their own working directory.
-set(DSV41_EXL3_WORKDIR ${CMAKE_CURRENT_BINARY_DIR}/dsv41_exl3)
-file(MAKE_DIRECTORY ${DSV41_EXL3_WORKDIR})
-set(DSV41_EXL3_ENV ${CMAKE_COMMAND} -E env DGPP_DSV41_FIXTURE=exl3)
-
 add_executable(dsv41_engram_layer_test tests/cuda/dsv41_engram_layer_test.cpp)
 target_include_directories(dsv41_engram_layer_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/tests/cuda)
 target_link_libraries(dsv41_engram_layer_test PRIVATE dgpp_models_dsv41_layers CUDA::cudart Threads::Threads)
 dgpp_set_common(dsv41_engram_layer_test)
 add_test(NAME dsv41_engram_layer_test COMMAND dsv41_engram_layer_test)
-add_test(NAME dsv41_engram_layer_test_exl3 COMMAND ${DSV41_EXL3_ENV} $<TARGET_FILE:dsv41_engram_layer_test>
-         WORKING_DIRECTORY ${DSV41_EXL3_WORKDIR})
 
 add_executable(dsv41_model_test tests/cuda/dsv41_model_test.cpp)
 target_include_directories(dsv41_model_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/tests/cuda)
 target_link_libraries(dsv41_model_test PRIVATE dgpp_models_dsv41_layers dgpp_bus dgpp_loaders dgpp_sched dgpp_text CUDA::cudart Threads::Threads)
 dgpp_set_common(dsv41_model_test)
 add_test(NAME dsv41_model_test COMMAND dsv41_model_test)
-add_test(NAME dsv41_model_test_exl3 COMMAND ${DSV41_EXL3_ENV} $<TARGET_FILE:dsv41_model_test>
-         WORKING_DIRECTORY ${DSV41_EXL3_WORKDIR})
 
 # The forward against the python reference dump (numpy: the repo's .venv
 # when present, else the system python).
@@ -1730,7 +1775,6 @@ function(dsv41_forward_chain S FIXTURE_ENV)
   set_tests_properties(dsv41_forward_test_bounded${S} PROPERTIES DEPENDS dsv41_forward_generate_teacher_bounded${S})
 endfunction()
 dsv41_forward_chain("" "")
-dsv41_forward_chain("_exl3" "DGPP_DSV41_FIXTURE=exl3")
 set(DSV41_FORWARD_FIXTURE ${CMAKE_CURRENT_BINARY_DIR}/dsv41_forward_fixture)
 
 # The DeepSeek-V4.1 session surface: decode vs the re-forward, interleaved
@@ -1741,9 +1785,6 @@ target_link_libraries(dsv41_decode_test PRIVATE dgpp_models_dsv41_layers dgpp_bu
 dgpp_set_common(dsv41_decode_test)
 add_test(NAME dsv41_decode_test COMMAND dsv41_decode_test --fixture ${DSV41_FORWARD_FIXTURE})
 set_tests_properties(dsv41_decode_test PROPERTIES DEPENDS dsv41_forward_fixture)
-add_test(NAME dsv41_decode_test_exl3 COMMAND ${DSV41_EXL3_ENV} $<TARGET_FILE:dsv41_decode_test>
-         --fixture ${DSV41_FORWARD_FIXTURE}_exl3 WORKING_DIRECTORY ${DSV41_EXL3_WORKDIR})
-set_tests_properties(dsv41_decode_test_exl3 PROPERTIES DEPENDS dsv41_forward_fixture_exl3)
 
 add_executable(dsv41_engram_test tests/cuda/dsv41_engram_test.cu)
 target_include_directories(dsv41_engram_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/tests/cuda)
@@ -2106,6 +2147,30 @@ foreach(ERGO_DENSE 6 5 66555)
   set_tests_properties(ergo_forward_smoke_d${ERGO_DENSE} ergo_forward_reference_d${ERGO_DENSE}
     PROPERTIES DEPENDS ergo_forward_fixture_d${ERGO_DENSE})
 endforeach()
+
+add_executable(glimmer_w4a16_test tests/cuda/glimmer_w4a16_test.cpp)
+target_link_libraries(glimmer_w4a16_test PRIVATE dgpp_kernels CUDA::cudart)
+dgpp_set_common(glimmer_w4a16_test)
+add_test(NAME glimmer_w4a16_test COMMAND glimmer_w4a16_test)
+set_tests_properties(glimmer_w4a16_test PROPERTIES LABELS "gpu" RUN_SERIAL TRUE)
+
+add_executable(glimmer_forward_test tests/cuda/glimmer_forward_test.cpp)
+target_link_libraries(glimmer_forward_test PRIVATE dgpp_models_glimmer)
+dgpp_set_common(glimmer_forward_test)
+set(GLIMMER_FIXTURE ${CMAKE_CURRENT_BINARY_DIR}/glimmer_fixture)
+add_test(NAME glimmer_forward_fixture COMMAND glimmer_forward_test --write-fixture ${GLIMMER_FIXTURE})
+set_tests_properties(glimmer_forward_fixture PROPERTIES FIXTURES_SETUP glimmer_fixture)
+add_test(NAME glimmer_hybrid_fixture
+  COMMAND ${DSV41_PYTHON} ${CMAKE_CURRENT_SOURCE_DIR}/tests/cuda/glimmer_reference.py ${GLIMMER_FIXTURE} --make-hybrid)
+set_tests_properties(glimmer_hybrid_fixture PROPERTIES FIXTURES_REQUIRED glimmer_fixture FIXTURES_SETUP glimmer_hybrid)
+foreach(mode smoke generate decode)
+  add_test(NAME glimmer_forward_${mode} COMMAND glimmer_forward_test --${mode} ${GLIMMER_FIXTURE})
+  set_tests_properties(glimmer_forward_${mode} PROPERTIES FIXTURES_REQUIRED glimmer_hybrid LABELS "gpu" RUN_SERIAL TRUE)
+endforeach()
+set_tests_properties(glimmer_forward_generate PROPERTIES FIXTURES_SETUP glimmer_outputs)
+add_test(NAME glimmer_forward_reference
+  COMMAND ${DSV41_PYTHON} ${CMAKE_CURRENT_SOURCE_DIR}/tests/cuda/glimmer_reference.py ${GLIMMER_FIXTURE})
+set_tests_properties(glimmer_forward_reference PROPERTIES FIXTURES_REQUIRED glimmer_outputs)
 
 add_executable(flint_forward_test tests/cuda/flint_forward_test.cpp)
 target_include_directories(flint_forward_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/tests/cuda)
@@ -2741,6 +2806,11 @@ add_test(NAME dsv41_loader_test COMMAND dsv41_loader_test)
 add_executable(dsv41_load_check apps/dsv41_load_check.cpp)
 target_link_libraries(dsv41_load_check PRIVATE dgpp_models_dsv41_loader dgpp_loaders CUDA::cudart Threads::Threads)
 dgpp_set_common(dsv41_load_check)
+# The complete image span on the real checkpoint for the torch cross-check.
+add_executable(dsv41_vision_check apps/dsv41_vision_check.cpp)
+target_link_libraries(dsv41_vision_check PRIVATE dgpp_models_dsv41_layers CUDA::cudart)
+dgpp_set_common(dsv41_vision_check)
+
 # The per-layer dump on the real checkpoint for the torch cross-check.
 add_executable(dsv41_forward_check apps/dsv41_forward_check.cpp)
 target_link_libraries(dsv41_forward_check PRIVATE dgpp_models_dsv41_layers dgpp_bus dgpp_loaders dgpp_sched dgpp_text CUDA::cudart Threads::Threads)
@@ -2752,8 +2822,6 @@ target_include_directories(dsv41_tp_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src
 target_link_libraries(dsv41_tp_test PRIVATE dgpp_models_dsv41_layers dgpp_bus dgpp_loaders CUDA::cudart Threads::Threads)
 dgpp_set_common(dsv41_tp_test)
 add_test(NAME dsv41_tp_test COMMAND dsv41_tp_test)
-add_test(NAME dsv41_tp_test_exl3 COMMAND ${DSV41_EXL3_ENV} $<TARGET_FILE:dsv41_tp_test> WORKING_DIRECTORY ${DSV41_EXL3_WORKDIR})
-set_tests_properties(dsv41_tp_test_exl3 PROPERTIES RUN_SERIAL TRUE)  # the same loopback ports as dsv41_tp_test
 
 # The DeepSeek-V4.1 decode engines: the graph engine's scalar and row-batched
 # replays (the Engram host node inside the walk) against the eager engine
@@ -2763,11 +2831,25 @@ target_include_directories(dsv41_engine_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
 target_link_libraries(dsv41_engine_test PRIVATE dgpp_models_dsv41_layers dgpp_bus dgpp_loaders dgpp_sched dgpp_text CUDA::cudart Threads::Threads)
 dgpp_set_common(dsv41_engine_test)
 add_test(NAME dsv41_engine_test COMMAND dsv41_engine_test)
-add_test(NAME dsv41_engine_test_exl3 COMMAND ${DSV41_EXL3_ENV} $<TARGET_FILE:dsv41_engine_test> WORKING_DIRECTORY ${DSV41_EXL3_WORKDIR})
-set_tests_properties(dsv41_engine_test_exl3 PROPERTIES RUN_SERIAL TRUE)  # the same loopback ports as dsv41_engine_test
 add_test(NAME dsv41_engine_test_draft_screen
   COMMAND ${CMAKE_COMMAND} -E env DGPP_TEST_DRAFT_SCREEN=2 $<TARGET_FILE:dsv41_engine_test>)
 set_tests_properties(dsv41_engine_test_draft_screen PROPERTIES RUN_SERIAL TRUE LABELS "gpu" SKIP_RETURN_CODE 2)
+
+# Run the same release suites on both EXL3 layouts, isolating each
+# fixture directory. The TP and engine tests reuse loopback ports.
+foreach(pack IN ITEMS exl3 avifenesh)
+  set(workdir ${CMAKE_CURRENT_BINARY_DIR}/dsv41_${pack})
+  file(MAKE_DIRECTORY ${workdir})
+  set(pack_env ${CMAKE_COMMAND} -E env DGPP_DSV41_FIXTURE=${pack})
+  dsv41_forward_chain("_${pack}" "DGPP_DSV41_FIXTURE=${pack}")
+  foreach(suite IN ITEMS dsv41_engram_layer_test dsv41_model_test dsv41_tp_test dsv41_engine_test)
+    add_test(NAME ${suite}_${pack} COMMAND ${pack_env} $<TARGET_FILE:${suite}> WORKING_DIRECTORY ${workdir})
+  endforeach()
+  set_tests_properties(dsv41_tp_test_${pack} dsv41_engine_test_${pack} PROPERTIES RUN_SERIAL TRUE)
+  add_test(NAME dsv41_decode_test_${pack} COMMAND ${pack_env} $<TARGET_FILE:dsv41_decode_test>
+           --fixture ${DSV41_FORWARD_FIXTURE}_${pack} WORKING_DIRECTORY ${workdir})
+  set_tests_properties(dsv41_decode_test_${pack} PROPERTIES DEPENDS dsv41_forward_fixture_${pack})
+endforeach()
 
 # The DeepSeek-V4-Flash loader on its synthetic fixture (worlds 1/2/4
 # byte-exact, the globals, the image round trip).
@@ -3451,7 +3533,7 @@ endforeach()
 set_tests_properties(kernel_sweep_test tokenizer_patterns_test word_cache_test bpe_test unit unit_tests http_server_test nvme_cache_test cache_storage_test serve_test serve_test_wake fabric_serve_test fabric_serve_test_wake scheduler_test shutdown_watchdog_test engine_watchdog_test
   qwen_yarn_fixture_test qwen_w4a4_plan_default qwen_w4a4_plan_mode_0 qwen_w4a4_plan_mode_1
   qwen_w4a4_plan_mode_empty qwen_w4a4_plan_mode_invalid PROPERTIES LABELS "host")
-set_tests_properties(heretic_launcher_host heretic_worker_host heretic_inspect_test checkpoint_audit_test chat_template_generator_test route_trace_test sampling_profile_test spec_ab_probe_test
+set_tests_properties(heretic_launcher_host heretic_worker_host heretic_inspect_test checkpoint_audit_test chat_template_generator_test route_trace_test nemochonk_profile_test sampling_profile_test spec_ab_probe_test
   site_env_test script_reports_test timed_load_test spark_tune_test spark_serving_test serve_admission_bench_test serve_cancel_prefix_check_test qwen_yarn_release_check_test qwen_head_compare_test shared_names_check_test portability_test spark_cross_test setup_tools_test bootstrap_test launcher_test cluster_process_swap_test PROPERTIES LABELS "host;python")
 if(TARGET dgpp_bus)
   set_tests_properties(heretic_distributed_host PROPERTIES LABELS "host;python" TIMEOUT 60)
@@ -3601,7 +3683,7 @@ set_tests_properties(mimo_native_mtp_test PROPERTIES LABELS "gpu" RUN_SERIAL TRU
 
 # Shared request lifetime and mixed execution across model architectures.
 add_executable(shared_prefill_test tests/cuda/shared_prefill_test.cpp tests/cuda/glm_tp_fixture.cpp)
-target_link_libraries(shared_prefill_test PRIVATE dgpp_models_glm_loader dgpp_models_glm4_layers
+target_link_libraries(shared_prefill_test PRIVATE dgpp_models_glimmer dgpp_models_glm_loader dgpp_models_glm4_layers
   dgpp_models_glm_dsa_layers dgpp_models_mimo_layers dgpp_models_qwen_layers
   dgpp_models_dsv4_layers dgpp_models_dsv41_layers dgpp_text CUDA::cudart Threads::Threads)
 dgpp_set_common(shared_prefill_test)
@@ -3659,7 +3741,7 @@ add_test(NAME minimax_scoring_probe COMMAND ${Python3_EXECUTABLE}
   ${CMAKE_CURRENT_SOURCE_DIR}/tests/cuda/minimax_scoring_probe.py
   --app $<TARGET_FILE:minimax_forward_check> --checkpoint-dir ${CMAKE_BINARY_DIR}/minimax_fixture)
 set_tests_properties(minimax_scoring_probe PROPERTIES FIXTURES_REQUIRED minimax_fixture LABELS "cuda")
-set_tests_properties(shared_prefill_test PROPERTIES FIXTURES_REQUIRED minimax_fixture)
+set_tests_properties(shared_prefill_test PROPERTIES FIXTURES_REQUIRED "minimax_fixture;glimmer_fixture")
 add_test(NAME minimax_forward_smoke COMMAND minimax_test --checkpoint-dir ${CMAKE_BINARY_DIR}/minimax_fixture --dump ${CMAKE_BINARY_DIR}/minimax_oracle)
 set_tests_properties(minimax_forward_smoke PROPERTIES FIXTURES_REQUIRED minimax_fixture FIXTURES_SETUP minimax_output LABELS "cuda")
 add_test(NAME minimax_native_forward_smoke COMMAND minimax_test --checkpoint-dir ${CMAKE_BINARY_DIR}/minimax_fixture

@@ -7,6 +7,14 @@ planes. The paged KV append test also compares both BF16 planes with a host
 reference over 64 seeded layouts, including strided inputs, shuffled block
 tables, padding rows and untouched cache slots.
 
+`qsa_test` compares compact prefill scores and selected tokens with the
+host reference. Its seeded cases vary the page width, query alignment,
+pool size and selection budget. They check ties across partitions, partial
+final partitions, skipped rows and guards around the packed workspace.
+Run `DGPP_TEST_FILTER=qsa_prefill_seeded build-ci/qsa_test` for these
+cases alone. The 384-pool regression covers four partitions that reduce
+to a single selection tile with a non-power-of-two budget.
+
 ### Routed experts and closed decode slots
 
 `glm_moe_test` fuzzes the device slot order and expert runs. Its arithmetic

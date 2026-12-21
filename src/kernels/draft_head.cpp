@@ -43,7 +43,8 @@ size_t DraftHead::plan_bytes(int n, int k, int max_rows) {
          head_screen_topk_ws_bytes(std::max(1, max_rows), blocks);
 }
 
-bool DraftHead::init(const HeadMatrix& head, int max_rows, int rank, cudaStream_t stream, bool quiet) {
+bool DraftHead::init(const HeadMatrix& head, int max_rows, int rank, cudaStream_t stream, bool quiet,
+                     uint16_t* bf16_rotation) {
   const int blocks = g_settings.blocks;
   if (blocks <= 0) return false;
   if (blocks_ > 0) return true;  // built already
@@ -86,6 +87,7 @@ bool DraftHead::init(const HeadMatrix& head, int max_rows, int rank, cudaStream_
   const size_t screen_bytes = head_screen_bytes(n, k);
   DGPP_CUDA_OK(cudaMalloc(&storage_, screen_bytes));
   screen_ = head_screen_carve(storage_, n, k);
+  screen_.bf16_rotation = bf16_rotation;
   // The scratch, then the candidate top-K's lists behind it.
   const size_t scratch_bytes = head_screen_scratch_bytes(max_rows, k, screen_.nb, blocks);
   topk_ws_bytes_ = head_screen_topk_ws_bytes(max_rows, blocks);

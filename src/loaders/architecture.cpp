@@ -11,6 +11,12 @@ namespace dgpp {
 ModelArchitecture detect_architecture(const minijson::Value& root) {
   if (!root.is_object())
     throw std::runtime_error("config.json: root is not an object");
+  // The consolidated Mistral release has no Transformers class name.
+  if (!root.find("architectures") && !root.find("model_type") && root.find("gdp") &&
+      root.find("hybrid_layer_pattern") && root.find("dsa") && root.find("moe") &&
+      root.find("dim") && root.at("dim").as_int() == 5632 &&
+      root.find("n_layers") && root.at("n_layers").as_int() == 92)
+    return ModelArchitecture::NemoChonkFlash;
   std::string arch;
   if (const minijson::Value* a = root.find("architectures")) {
     if (!a->is_array() || a->items().empty() || !a->items()[0].is_string())
@@ -59,6 +65,8 @@ ModelArchitecture detect_architecture(const minijson::Value& root) {
   // `dory` — a looped normalized GPT, single rank (no TP slices).
   if (arch.rfind("Dory", 0) == 0 || (arch.empty() && type == "dory"))
     return ModelArchitecture::Dory;
+  if (arch == "MuseGlimmerForConditionalGeneration" || (arch.empty() && type == "muse_glimmer"))
+    return ModelArchitecture::MuseGlimmer;
   // Flint (2026-10-22, docs/flint_plan.md): `FlintForCausalLM` / `flint`.
   if (arch.rfind("Flint", 0) == 0 || (arch.empty() && type == "flint"))
     return ModelArchitecture::Flint;
@@ -76,13 +84,15 @@ ModelArchitecture detect_architecture(const minijson::Value& root) {
   throw std::runtime_error(
       "config.json: unsupported architecture '" + arch + "' (model_type '" + type +
       "'); the engine implements Glm5*, Qwen4Exp*, Qwen4Moe*, Glm4Moe*, GlmMoeDsa*, DeepseekV41*, "
-      "DeepseekV4*, MiMoV2*, Qwen3_5*, Flint*, MiniMaxM3Sparse*, Inkling2Loop*, ErgoFor* and Dory*");
+      "DeepseekV4*, MiMoV2*, Qwen3_5*, MuseGlimmer*, Flint*, MiniMaxM3Sparse*, Inkling2Loop*, ErgoFor* and Dory*");
 }
 
 ModelArchitecture detect_architecture_file(const std::string& path) {
   namespace fs = std::filesystem;
-  const fs::path p = fs::is_directory(path) ? fs::path(path) / "config.json"
-                                            : fs::path(path);
+  fs::path p(path);
+  if (fs::is_directory(p))
+    p /= !fs::is_regular_file(p / "config.json") && fs::is_regular_file(p / "params.json")
+             ? "params.json" : "config.json";
   FILE* f = std::fopen(p.c_str(), "rb");
   if (!f)
     throw std::runtime_error("cannot open config " + p.string() + ": " +

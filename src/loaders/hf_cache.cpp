@@ -130,9 +130,9 @@ std::string model_dir_in_root(const std::string& cache_root,
   // The GLM loader needs config.json in the snapshot; a broken symlink or a
   // half-finished blob fails HERE, in the cache's vocabulary, instead of
   // deep inside safetensors parsing.
-  if (!fs::is_regular_file(snapshot / "config.json")) {
+  if (!fs::is_regular_file(snapshot / "config.json") && !fs::is_regular_file(snapshot / "params.json")) {
     *error = "snapshot " + snapshot.string() +
-             " has no readable config.json (incomplete download?)";
+             " has no readable config.json or params.json (incomplete download?)";
     return {};
   }
   return snapshot.string();

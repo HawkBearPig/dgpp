@@ -895,13 +895,13 @@ int run_fixture(const std::string& dir) {
     // A draft-equipped, block-sized window wraps differently in live
     // storage and in the original 160-slot serialized prefix. Resume
     // with a different suffix after one physical walk.
-    if (!cfg.weights_exl3) {
+    if (!cfg.full_exl3()) {
       auto wide = cfg;
       wide.sliding_window = block;
       Dsv41Model d(wide, dir, 512, 1024, Dsv41Residency::Resident, nullptr, 0, 1,
                    /*max_requests=*/2, /*mtp=*/true, /*decode_rows=*/1 + cfg.dspark_block_size);
       d.set_prefill_bounded(true);
-      d.set_prefill_act_native(true);
+      d.set_prefill_act_native(!cfg.weights_exl3);
       const int cut = 2 * block;
       const std::vector<int64_t> bounds{cut};
       uint8_t* arena = nullptr;

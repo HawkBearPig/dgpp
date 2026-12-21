@@ -100,7 +100,12 @@ void launch_mma_gemv_bf16_bf16(const uint16_t* act, size_t act_stride, const uin
 void launch_mma_gemv_bf16_f32(const uint16_t* act, size_t act_stride, const uint16_t* w,
                               float* out, int m, int n, int k, size_t out_stride,
                               cudaStream_t stream, void* ws = nullptr, size_t ws_bytes = 0);
-// The same launch for m <= 16 rows behind a gate: when *gate is nonzero at
+// Two contiguous BF16 matrices with one input, separate FP32 and BF16
+// outputs, and the single-launch accumulation order. Up to 32 input rows.
+void launch_mma_gemv_bf16_mixed_pair(const uint16_t* x, const uint16_t* w0, float* out0, int n0,
+                                      const uint16_t* w1, uint16_t* out1, int n1, int m, int k,
+                                      cudaStream_t stream);
+// The same launch for m <= 32 rows behind a gate: when *gate is nonzero at
 // execution every block returns at once and `out` keeps what it held. A
 // recorded pass uses it for a step whose result an earlier step of the same
 // pass has made unreadable (the Inkling 2 draft's recurrent head once its
@@ -108,7 +113,7 @@ void launch_mma_gemv_bf16_f32(const uint16_t* act, size_t act_stride, const uint
 // bitwise launch_mma_gemv_bf16_f32's without a workspace.
 void launch_mma_gemv_bf16_f32_gated(const uint16_t* act, size_t act_stride, const uint16_t* w, float* out, int m,
                                     int n, int k, size_t out_stride, const int32_t* gate, cudaStream_t stream);
-// Same gate and one-tile bound for unsplit projections with BF16 output.
+// Same gate and two-tile bound for unsplit projections with BF16 output.
 void launch_mma_gemv_bf16_bf16_gated(const uint16_t* act, size_t act_stride, const uint16_t* w, uint16_t* out,
                                       int m, int n, int k, size_t out_stride, const int32_t* gate, cudaStream_t stream);
 void launch_mma_gemv_fp8_bf16_gated(const uint16_t* act, size_t act_stride, const uint8_t* w, const float* scales,
@@ -145,7 +150,7 @@ bool launch_mma_gemv_bf12_bf16(const uint16_t* act, size_t act_stride, const Bf1
 // blocks [B_i, B_{i+1}) running product i. Every output is bitwise the BF16
 // tensor-core launch's without a workspace (and so launch_mma_gemv_bf12_*'s).
 // out is dense [m][n] (bf16 or f32 by out_f32). k: whole 1,024 super-blocks,
-// then no tail, one full 256-column step or two (2304, 3072, 4608, 1536).
+// then zero to three complete 256-column steps (e.g. 1792, 2304, 3072, 4608).
 // _accepts is the contract; _pays is where the form is faster than the BF16
 // launch: 8 MB of packed bytes a launch (a launch of a few blocks is not: a
 // lone block needs about 2.2 us a window for its decode).
@@ -159,6 +164,11 @@ bool mma_gemv_bf12_multi_accepts(const Bf12Matrix& w, const void* act, size_t ac
 bool mma_gemv_bf12_multi_pays(size_t packed_bytes);
 void launch_mma_gemv_bf12_multi(const MmaBf12Problem* problems, int count, bool out_f32, size_t act_stride, int m,
                                 int k, cudaStream_t stream);
+// Vocabulary head with contiguous BF16 activations and F32 output. A
+// verification batch of up to 64 rows streams the packed head once.
+// Larger batches are chunked into independent row groups.
+void launch_mma_gemv_bf12_head(const uint16_t* act, const Bf12Matrix& w, float* out, int rows,
+                               cudaStream_t stream);
 // Two fp8 projections in one decode launch (2026-10-20): the same k, the
 // first segment's width and split for both (pair_ok checks the second
 // would take the same split alone and that each n fills whole blocks), each

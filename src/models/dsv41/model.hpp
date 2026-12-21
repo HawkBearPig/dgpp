@@ -72,6 +72,7 @@
 #include "models/dsv41/engram_tables.hpp"
 #include "models/dsv41/loader.hpp"
 #include "models/dsv41/prefill_heads.hpp"
+#include "models/dsv41/vision.hpp"
 #include "models/glm/mhc.hpp"
 #include "models/moe_layer.hpp"
 
@@ -83,8 +84,8 @@ class Dsv41Model : public SessionModel<Dsv41Model> {
  public:
   using Base = SessionModel<Dsv41Model>;
   bool prefill_batch_fits(const RowRun& run) const;
-  int prefill_snapshot_suffix(const PrefillCursor& cursor, int64_t begin, int64_t rows, int64_t budget) const;
-  int prefill_snapshot_suffix(const PrefillCursor& cursor, int64_t rows, int64_t budget) const {
+  int prefill_snapshot_suffix(const Base::PrefillCursor& cursor, int64_t begin, int64_t rows, int64_t budget) const;
+  int prefill_snapshot_suffix(const Base::PrefillCursor& cursor, int64_t rows, int64_t budget) const {
     return prefill_snapshot_suffix(cursor, cursor.next, rows, budget);
   }
   int max_mixed_prefill_readers(int decode_rows) const {
@@ -95,6 +96,32 @@ class Dsv41Model : public SessionModel<Dsv41Model> {
   using SessionSnapshotMeta = Base::SessionSnapshotMeta;
   using SnapshotRequest = Base::SnapshotRequest;
   using RowRun = Base::RowRun;
+
+  bool supports_images() const { return vision_ != nullptr; }
+  ImageTokens image_tokens() const {
+    const int64_t id = supports_images() ? cfg_.image_token_id : -1;
+    return {id, id, id};
+  }
+  struct PrefillCursor : Base::PrefillCursor {
+    const std::vector<ImageInput>* images = nullptr;
+  };
+  Outputs session_prefill_images(int req, const std::vector<int64_t>& ids,
+                                 const std::vector<ImageInput>& images,
+                                 const std::vector<int64_t>& boundaries = {}, SnapshotRequest* snap = nullptr);
+  Outputs session_prefill_resume_images(int req, const std::vector<int64_t>& ids,
+                                        const std::vector<ImageInput>& images,
+                                        const std::vector<int64_t>& boundaries, SnapshotRequest* snap);
+  PrefillCursor session_prefill_begin(int req, const std::vector<int64_t>& prompt,
+                                      int64_t reserve, int64_t chunk,
+                                      const std::vector<int64_t>& boundaries = {},
+                                      SnapshotRequest* snap = nullptr, int64_t attach = 0,
+                                      const std::vector<ImageInput>* images = nullptr);
+  using Base::session_prefill_advance;
+  bool session_prefill_advance(PrefillCursor& cursor, int64_t chunk = 0);
+  using Base::validate_mixed_prefill_cursor;
+  void validate_mixed_prefill_cursor(const PrefillCursor& cursor) const {
+    if (cursor.images) throw std::invalid_argument("DeepSeek image spans require their own prefill walk");
+  }
 
   Dsv41Model(const Dsv41TextConfig& cfg, const std::string& checkpoint_dir, int max_tokens,
              int64_t max_cache_tokens, Dsv41Residency residency = Dsv41Residency::Streaming,
@@ -356,7 +383,7 @@ class Dsv41Model : public SessionModel<Dsv41Model> {
     return std::max(kRingSlots, cfg.sliding_window + 32);
   }
   static int live_slots(const Dsv41TextConfig& cfg) {
-    return !cfg.weights_exl3 && cfg.sliding_window == kBlockTokens
+    return !cfg.full_exl3() && cfg.sliding_window == kBlockTokens
                ? 2 * kBlockTokens : snapshot_slots(cfg);
   }
   void save_rings(int req, uint8_t*& dst, int64_t position, bool prefix);
@@ -513,6 +540,15 @@ class Dsv41Model : public SessionModel<Dsv41Model> {
   void* exl3_ws_ = nullptr;  // the EXL3 GEMV's own (head, DSpark main projection); zeroed at allocation
   size_t exl3_ws_bytes_ = 0;
   Dsv41GlobalsResident globals_;
+  std::unique_ptr<Dsv41VisionEncoder> vision_;
+  // Borrowed only while executing a single image reader. Yield, error
+  // and return all release the pointer before another slot can run.
+  const std::vector<ImageInput>* active_images_ = nullptr;
+  uint8_t* image_mask_ = nullptr;
+  void validate_images(const std::vector<int64_t>& ids, const std::vector<ImageInput>& images,
+                       int64_t start = 0) const;
+  void stage_image_mask(int64_t first, int rows);
+  void apply_image_embeddings(int64_t first, int rows);
   MoeConfig moe_cfg_;
   GlmMhcConfig mhc_cfg_;
   Csa2Config csa2_cfg_;
