@@ -535,12 +535,11 @@ __launch_bounds__(a8w4::kThreads, (W8 || K == 5120 ? 1 : 2)) void moe_grouped_a8
       } else {
         const uint8_t sb = latent_fp8_block_scale_byte(amax);
         if (t == 0) act_scales[row * 20 + col / 32] = sb;
-        const float scale = e8m0_byte_to_float(sb);
+        const float inverse = e8m0_byte_to_float(254 - sb);
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
-          const uint8_t a = latent_fp8_block_encode(values[2 * j], scale);
-          const uint8_t b = latent_fp8_block_encode(values[2 * j + 1], scale);
-          *reinterpret_cast<uint16_t*>(act + row * 576 + col + j * 8 + t * 2) = a | uint16_t(b) << 8;
+          *reinterpret_cast<uint16_t*>(act + row * 576 + col + j * 8 + t * 2) =
+              encode_e4m3_pair(values + 2 * j, inverse);
         }
       }
     }

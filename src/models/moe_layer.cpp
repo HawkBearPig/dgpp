@@ -12,6 +12,7 @@
 #include "common/dtypes.hpp"
 #include "common/log.hpp"
 #include "kernels/act_quant.hpp"
+#include "kernels/gemm.hpp"
 #include "kernels/moe_launch.hpp"
 #include "kernels/moe_route_tables.hpp"
 #include "kernels/moe_mxfp4.hpp"
@@ -1577,10 +1578,21 @@ void MoeLayer::grouped_expert_chain(MoeExpertKernel kernel,
     else if (a8r8 && routed_arg)
       launch_moe_grouped_a8w8_bf16(codes, code_stride, scales, scale_stride, d_rows_, sg, ns, mr, d_views_prefill_,
                                    which, out, I_max, n, H, stream, d_a8_tiles_, d_a8_tile_count_, a8_tile_cap);
-    else if (a8w8 && !routed_arg)
+    else if (a8w8 && !routed_arg) {
+      // Packed prefill has no padding rows. The shared segment follows
+      // the routed rows in token order, so its gate and up can consume
+      // the strided input directly. Their BF16 activation buffer is idle
+      // until both have completed on this stream.
+      const size_t first = rows_total - tokens;
+      if (packed && tokens >= 1024 && packed_prefill_gemm_ &&
+          packed_prefill_gemm_->try_mxfp8_bf16(codes, code_stride, scales, scale_stride,
+                                                w_.shared[which].payload, w_.shared[which].scales,
+                                                out + first * I_max, I_max, tokens, n, H,
+                                                d_act_, rows_total * I_max * sizeof(*d_act_), stream))
+        return;
       launch_moe_grouped_a8w8_bf16(codes, code_stride, scales, scale_stride, d_rows_, sg, ns, mr, d_views_prefill_,
                                    which, out, I_max, n, H, stream);
-    else if (mma && fp4_w)
+    } else if (mma && fp4_w)
       launch_moe_grouped_mma_fp4_bf16(hidden, H, sg, ns, mr, split, d_views_prefill_,
                                       which, out, I_max, n, H, stream, d_rows_, fp4_group);
     else if (mma)

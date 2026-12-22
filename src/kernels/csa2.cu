@@ -708,15 +708,16 @@ __global__ void csa_decode_scores_kernel(
 // Decode provides composite keys. Prefill has the scores already and
 // forms the same keys as each digit is inspected. Only the boundary
 // bucket needs ranking and only the winning IDs need sorting.
-template <bool Candidates, class Input>
+template <bool Candidates, bool Contiguous = false, bool Grouped = false, class Input>
 __global__ void csa_select_kernel(const Input* keys, int64_t keys_stride,
                                   const int64_t* pos_sel, const int32_t* cand,
                                   int cand_stride, const int32_t* cand_counts,
                                   int block_size, int select_k, int32_t* out,
-                                  int32_t* counts) {
+                                  int32_t* counts, const uint32_t* maxima = nullptr) {
   dgpp_pdl_wait();
   const int r = blockIdx.x;
   const int64_t p = pos_sel[r], visible = p + 1;
+  if constexpr (Contiguous) cand = nullptr;
   const int n_blocks = !Candidates && cand && p >= 0 ? cand_counts[r] : 0;
   const int64_t n =
       p < 0 ? 0
@@ -747,6 +748,10 @@ __global__ void csa_select_kernel(const Input* keys, int64_t keys_stride,
   const auto key_at = [&](int64_t i) -> uint64_t {
     if constexpr (std::is_same_v<Input, uint64_t>) {
       return row[i];
+    } else if constexpr (Contiguous) {
+      // Encoder queries consider every visible key. No pool lookup or
+      // per-entry visibility check is needed in any of the radix passes.
+      return make_key(row[i], i);
     } else {
       static_assert(!Candidates);
       // A complete, ascending list of every block gives the identity map.
@@ -756,7 +761,32 @@ __global__ void csa_select_kernel(const Input* keys, int64_t keys_stride,
       return e >= 0 && e <= p ? make_key(row[e], e) : kCsa2KeyMax;
     }
   };
-  csa_select_radix(key_at, n, select_k, best_hi, best_lo, boundary_hi, boundary_lo);
+  if constexpr (Grouped) {
+    static_assert(Contiguous && !Candidates);
+    // Every omitted group has at least select_k other groups with
+    // a better first key. Tied maxima favor the earlier group, just
+    // as tied logits favor the earlier entry. Keep the partial group
+    // in the same competition, ignoring its missing lanes.
+    if (n > 32 * select_k) {
+      const uint32_t* max_row = maxima + int64_t(r) * ((keys_stride + 31) / 32);
+      const auto coarse = [&](int64_t j) -> uint64_t {
+        return (uint64_t(~max_row[j]) << kIdxBits) | uint64_t(j);
+      };
+      csa_select_radix(coarse, (n + 31) / 32, select_k, best_hi, best_lo, boundary_hi, boundary_lo);
+      for (int i = threadIdx.x; i < select_k; i += blockDim.x)
+        scratch[i] = int32_t(best_lo[i] & kIdxMask) * 32;
+      __syncthreads();
+      const auto fine = [&](int64_t j) -> uint64_t {
+        const int i = scratch[j / 32] + int(j % 32);
+        return i < n ? make_key(row[i], i) : kCsa2KeyMax;
+      };
+      csa_select_radix(fine, 32 * select_k, select_k, best_hi, best_lo, boundary_hi, boundary_lo);
+    } else {
+      csa_select_radix(key_at, n, select_k, best_hi, best_lo, boundary_hi, boundary_lo);
+    }
+  } else {
+    csa_select_radix(key_at, n, select_k, best_hi, best_lo, boundary_hi, boundary_lo);
+  }
   const int64_t last = Candidates ? n - 1 : p;
   const int kept =
       expand_from_best(best_hi, best_lo, select_k, last, 1, select_k, dst, scratch, &count);
@@ -788,51 +818,59 @@ __global__ void logits_prefill_kernel(const float* dot, int64_t dot_stride, cons
   }
   logits[int64_t(r) * logits_stride + j] = total;
 }
-// The fused prefill scorer (csa2_score_prefill): one query row's 32 heads
-// against a tile of 128 entries per CTA. The e4m3 query heads and keys are
-// staged in shared memory (a 144-byte row stride keeps ldmatrix off the
-// bank conflicts), four k-steps of mma.m16n8k32 e4m3 -> fp32 give every
-// head's dot with every entry of the tile, and the heads fold in the
-// fragments: each lane holds four heads of two entries, the four products
-// (w_folded * k_scale) * relu(dot) sum pairwise, then the eight lane
-// groups sum by xor shuffles — the decode scorer's tree, not the retired
-// GEMM chain's sequential sum (the products are the same terms; the order
-// moves the sum by fp32 rounding, which the selection's near-tie
-// certification covers as it does between decode and prefill). No dot
-// tile leaves the registers: 23 KB of shared memory, four CTAs per SM.
-// Entries at or past the row's visible count are -inf; keys past it are
-// not read.
+// Each group of four warps scores a query's 32 heads against 128
+// entries. Adjacent queries share one key tile. With 144-byte row
+// strides the ldmatrix loads avoid bank conflicts. Keep the four
+// m16n8k32 FP8 products in registers, then fold heads in the decode
+// scorer's FP32 order. Ties can depend on this reduction order.
 constexpr int kScoreTile = 128;
-__global__ void __launch_bounds__(128, 4)
+constexpr int kScoreQueries = 2;
+__global__ void __launch_bounds__(kScoreQueries * 128, 3)
 score_prefill_kernel(const uint8_t* q_fp8, const uint8_t* k, const float* w_folded, const float* k_scale,
-                     const int64_t* pos_sel, int rows, int64_t n, float* logits, int64_t logits_stride) {
+                     const int64_t* pos_sel, int rows, int64_t n, float* logits, int64_t logits_stride,
+                     uint32_t* maxima) {
   dgpp_pdl_wait();
-  constexpr int S = 144, N = kScoreTile;
-  __shared__ __align__(16) uint8_t a[32 * S];
+  constexpr int S = 144, N = kScoreTile, Q = kScoreQueries;
+  __shared__ __align__(16) uint8_t a[Q][32 * S];
   __shared__ __align__(16) uint8_t b[N * S];
-  const int r = blockIdx.x % rows;
-  const int64_t p0 = int64_t(blockIdx.x / rows) * N;
+  const int groups = 1 + (rows - 1) / Q;
+  const int base = (blockIdx.x % groups) * Q;
+  const int q = threadIdx.x / 128, r = base + q;
+  const int64_t p0 = int64_t(blockIdx.x / groups) * N;
   if (p0 >= n) return;
-  const int64_t p = pos_sel[r];
-  const int64_t visible = p < 0 ? 0 : min(p + 1, n);
-  const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
-  if (p0 >= visible) {  // the tile holds no visible entry: -inf, no key reads
+  const int tid = threadIdx.x % 128, warp = tid / 32, lane = tid % 32;
+  // All query groups contribute to the key load. Clip that load at
+  // their furthest visible entry, then mask the scores per query.
+  int64_t last = -1;
+#pragma unroll
+  for (int i = 0; i < Q; ++i)
+    if (base + i < rows) last = max(last, pos_sel[base + i]);
+  const int64_t limit = last < 0 ? 0 : min(last + 1, n);
+  if (p0 >= limit) {
     const int64_t e = p0 + tid;
-    if (e < n) logits[int64_t(r) * logits_stride + e] = -INFINITY;
+    if (r < rows && e < n) logits[int64_t(r) * logits_stride + e] = -INFINITY;
     return;
   }
+  // Keep the copy loops at a fixed trip count even for a final, unpaired
+  // query. Its warps still load their share of the key tile.
+#pragma unroll
   for (int i = tid; i < 32 * 8; i += 128) {
     const int row = i / 8, col = (i % 8) * 16;
-    *reinterpret_cast<uint4*>(a + row * S + col) =
-        *reinterpret_cast<const uint4*>(q_fp8 + (int64_t(r) * 32 + row) * kCsa2IndexDim + col);
+    if (r < rows)
+      *reinterpret_cast<uint4*>(a[q] + row * S + col) =
+          *reinterpret_cast<const uint4*>(q_fp8 + (int64_t(r) * 32 + row) * kCsa2IndexDim + col);
   }
-  for (int i = tid; i < N * 8; i += 128) {
+#pragma unroll
+  for (int i = threadIdx.x; i < N * 8; i += Q * 128) {
     const int row = i / 8, col = (i % 8) * 16;
     const int64_t e = p0 + row;
     *reinterpret_cast<uint4*>(b + row * S + col) =
-        e < visible ? *reinterpret_cast<const uint4*>(k + e * kCsa2IndexDim + col) : make_uint4(0, 0, 0, 0);
+        e < limit ? *reinterpret_cast<const uint4*>(k + e * kCsa2IndexDim + col) : make_uint4(0, 0, 0, 0);
   }
   __syncthreads();
+  if (r >= rows) return;
+  const int64_t p = pos_sel[r];
+  const int64_t visible = p < 0 ? 0 : min(p + 1, n);
   float acc[2][4][4] = {};
 #pragma unroll
   for (int kk = 0; kk < kCsa2IndexDim; kk += 32) {
@@ -840,7 +878,7 @@ score_prefill_kernel(const uint8_t* q_fp8, const uint8_t* k, const float* w_fold
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
       const unsigned addr = static_cast<unsigned>(__cvta_generic_to_shared(
-          a + (i * 16 + lane % 16) * S + kk + (lane / 16) * 16));
+          a[q] + (i * 16 + lane % 16) * S + kk + (lane / 16) * 16));
       asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
                    : "=r"(af[i][0]), "=r"(af[i][1]), "=r"(af[i][2]), "=r"(af[i][3])
                    : "r"(addr));
@@ -871,8 +909,9 @@ score_prefill_kernel(const uint8_t* q_fp8, const uint8_t* k, const float* w_fold
   }
   // The fragments: head i * 16 + h * 8 + lane / 4 at entry warp * 32 + j * 8
   // + (lane % 4) * 2 + v holds acc[i][j][h * 2 + v]. Fold the lane's four
-  // heads, then the eight lane groups (xor 16, 8, 4); lanes 0..3 hold the
-  // row's logit for their two entries.
+  // heads, then the eight lane groups (xor 16, 8, 4). Each group has
+  // the same results. Take one entry per lane for a single warp store.
+  float result = -INFINITY;
   float weight[2][2];
 #pragma unroll
   for (int i = 0; i < 2; ++i)
@@ -893,8 +932,14 @@ score_prefill_kernel(const uint8_t* q_fp8, const uint8_t* k, const float* w_fold
       float sum = __fadd_rn(__fadd_rn(c[0][0], c[1][0]), __fadd_rn(c[0][1], c[1][1]));
 #pragma unroll
       for (int off = 16; off >= 4; off >>= 1) sum = __fadd_rn(sum, __shfl_xor_sync(0xffffffffu, sum, off));
-      if (lane < 4 && e < n) logits[int64_t(r) * logits_stride + e] = e < visible ? sum : -INFINITY;
+      if (lane / 4 == 2 * j + v) result = sum;
     }
+  const int64_t e = p0 + warp * 32 + (lane / 8) * 8 + (lane % 4) * 2 + ((lane / 4) & 1);
+  if (e < n) logits[int64_t(r) * logits_stride + e] = e < visible ? result : -INFINITY;
+  if (maxima) {
+    const uint32_t best = __reduce_max_sync(0xffffffffu, e < visible ? sortable_f32_dev(result) : 0u);
+    if (lane == 0 && e < visible) maxima[int64_t(r) * ((logits_stride + 31) / 32) + e / 32] = best;
+  }
 }
 struct RowBlockKeyFn {
   static constexpr bool kWarpCooperative = false;
@@ -1392,28 +1437,36 @@ void csa2_logits_prefill(const float* dot, int64_t dot_stride, const float* w_fo
 }
 void csa2_score_prefill(const void* q_fp8, const void* k, const float* w_folded, const float* k_scale,
                         const int64_t* pos_sel, int rows, int64_t n, int heads, float* logits,
-                        int64_t logits_stride, cudaStream_t stream) {
+                        int64_t logits_stride, cudaStream_t stream, uint32_t* maxima) {
   if (heads != 32) throw std::invalid_argument("csa2_score_prefill: 32 index heads");
   if (rows <= 0 || n < 0 || logits_stride < n) throw std::invalid_argument("csa2_score_prefill: shape");
   if (n == 0) return;
   const int64_t tiles = (n + kScoreTile - 1) / kScoreTile;
-  const int64_t blocks = tiles * rows;
+  const int64_t blocks = tiles * (1 + (rows - 1) / kScoreQueries);
   if (blocks > 0x7fffffffLL) throw std::invalid_argument("csa2_score_prefill: grid");
-  score_prefill_kernel<<<static_cast<unsigned>(blocks), 128, 0, stream>>>(
+  score_prefill_kernel<<<static_cast<unsigned>(blocks), 128 * kScoreQueries, 0, stream>>>(
       static_cast<const uint8_t*>(q_fp8), static_cast<const uint8_t*>(k), w_folded, k_scale, pos_sel, rows, n, logits,
-      logits_stride);
+      logits_stride, maxima);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
 void csa2_select_rows_prefill(const float* logits, int64_t logits_stride, const int64_t* pos_sel, int rows,
                               int select_k, const int32_t* cand, int cand_stride, const int32_t* cand_counts,
-                              int block_size, int32_t* topk_out, int32_t* counts, cudaStream_t stream) {
+                              int block_size, int32_t* topk_out, int32_t* counts, cudaStream_t stream,
+                              const uint32_t* maxima) {
   if (rows <= 0) return;
   check_select_common(32, select_k, "csa2_select_rows_prefill");
   if (cand != nullptr && (cand_counts == nullptr || cand_stride <= 0 || block_size <= 0))
     throw std::invalid_argument("csa2_select_rows_prefill: a candidate pool needs its counts, stride and block size");
-  csa_select_kernel<false><<<unsigned(rows), kCsa2Threads, csa_select_smem(select_k), stream>>>(
-      logits, logits_stride, pos_sel, cand, cand_stride, cand_counts, block_size, select_k, topk_out, counts);
+  if (cand)
+    csa_select_kernel<false><<<unsigned(rows), kCsa2Threads, csa_select_smem(select_k), stream>>>(
+        logits, logits_stride, pos_sel, cand, cand_stride, cand_counts, block_size, select_k, topk_out, counts);
+  else if (maxima)
+    csa_select_kernel<false, true, true><<<unsigned(rows), kCsa2Threads, csa_select_smem(select_k), stream>>>(
+        logits, logits_stride, pos_sel, nullptr, 0, nullptr, 0, select_k, topk_out, counts, maxima);
+  else
+    csa_select_kernel<false, true><<<unsigned(rows), kCsa2Threads, csa_select_smem(select_k), stream>>>(
+        logits, logits_stride, pos_sel, nullptr, 0, nullptr, 0, select_k, topk_out, counts);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 void csa2_select_candidates_prefill(const float* logits, int64_t logits_stride, const int64_t* pos_sel,

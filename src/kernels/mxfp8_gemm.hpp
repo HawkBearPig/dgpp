@@ -5,6 +5,12 @@
 #include <cuda_runtime.h>
 
 namespace dgpp {
+// Pack 32-value activation scales and 32x32 power-of-two weight
+// scales into cuBLASLt's VEC32_UE8M0 layout. K is a multiple of 128,
+// N of 64. Both scale grids are padded to whole 128-row tiles.
+void launch_mxfp8_lt_scales(const uint8_t* scales, size_t stride, const float* weight_scales,
+                            int m, int n, int k, uint8_t* a, uint8_t* w, cudaStream_t stream);
+
 // Dynamic MXFP8: BF16 [rows,k] -> E4M3 [rows,k], E8M0 [rows,k/32].
 // Each 32-value group's scale is ceil-rounded to a power of two, matching
 // the pinned SGLang MiniMax producer. x_stride is in BF16 elements.

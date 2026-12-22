@@ -84,6 +84,9 @@ Csa2Layer::Layout Csa2Layer::layout(const Csa2Config& cfg, int max_tokens, int64
   L.o = alloc(T * lh * kCsa2Latent * 2);
   L.oa = alloc(T * lg * cfg.o_lora * 2);
   L.idx_q = alloc(T * cfg.index_heads * kCsa2IndexDim * 2);
+  // Only the chosen indices cross the FFN. The expert down projection
+  // can reuse the prefill scores along with the projection buffers.
+  L.logits = alloc(size_t(tile_cap) * size_t(L.max_entries) * 4);
   L.q_fp8 = alloc(T * cfg.index_heads * kCsa2IndexDim);
   L.q_scale = alloc(T * cfg.index_heads * 4);
   L.w = alloc(T * cfg.index_heads * 2);
@@ -134,7 +137,6 @@ Csa2Layer::Layout Csa2Layer::layout(const Csa2Config& cfg, int max_tokens, int64
   L.tickets = alloc(2 * L.tickets_per_source * 4);
   L.gather_k = alloc(size_t(L.max_entries) * kCsa2IndexDim);
   L.gather_scale = alloc(size_t(L.max_entries) * 4);
-  L.logits = alloc(size_t(tile_cap) * size_t(L.max_entries) * 4);
   L.select_ws = alloc(dsa_select_workspace_bytes(max_decode_rows, L.max_entries));
   L.counter = alloc(16);
   L.violations = alloc(16);
@@ -171,8 +173,8 @@ Csa2Layer::Layout Csa2Layer::layout(const Csa2Config& cfg, int max_tokens, int64
 size_t Csa2Layer::scratch_bytes(const Csa2Config& cfg, int max_tokens, int64_t max_cache_tokens, int max_decode_rows,
                                 int decode_n_split, size_t dot_budget, size_t* projection_bytes) {
   const Layout l = layout(cfg, max_tokens, max_cache_tokens, max_decode_rows, decode_n_split, dot_budget);
-  // qr, kv, q, o, oa and idx_q are overwritten on every projection. The
-  // index query codes and scales are still readable in a layer trace.
+  // The projection buffers and the score tile are transient. Keep the
+  // index query codes and scales readable in a layer trace.
   if (projection_bytes) *projection_bytes = l.q_fp8;
   return l.total;
 }
@@ -425,6 +427,17 @@ bool Csa2Layer::prepare_native_dense(int tokens) {
   return true;
 }
 
+// Repacking the two scale grids pays off on the large projections.
+// Short prefills retain the kernel that consumes them in place.
+void Csa2Layer::dense_prefill(const uint8_t* act, size_t act_stride, const uint8_t* scales, size_t scale_stride,
+                              const uint8_t* weight, const float* weight_scales, uint16_t* out, size_t out_stride,
+                              int m, int n, int k, cudaStream_t stream) {
+  if (m >= 1024 && gemm_.try_mxfp8_bf16(act, act_stride, scales, scale_stride, weight, weight_scales,
+                                        out, out_stride, m, n, k, gemm_ws_, gemm_ws_bytes_, stream))
+    return;
+  launch_dense_a8w8_bf16(act, act_stride, scales, scale_stride, weight, weight_scales, out, out_stride, m, n, k, stream);
+}
+
 // The hidden rows as wq_a's and wkv's codes.
 void Csa2Layer::quant_hidden(const uint16_t* h, int tokens, cudaStream_t stream) {
   launch_act_quant_fp8_block(h, size_t(cfg_.hidden), act_codes_, size_t(cfg_.hidden), act_scales_,
@@ -443,9 +456,9 @@ void Csa2Layer::project_kv(const void* hidden_in, int tokens, const int64_t* pos
 void Csa2Layer::project_kv_rows(const uint16_t* h, int tokens, const int64_t* pos, cudaStream_t stream,
                                 bool from_codes) {
   if (from_codes)
-    launch_dense_a8w8_bf16(act_codes_, size_t(cfg_.hidden), act_scales_, act_fp8_block_scale_stride(cfg_.hidden),
-                           w_.wkv.payload, w_.wkv.scales, kv_, size_t(kCsa2Latent), tokens, kCsa2Latent, cfg_.hidden,
-                           stream);
+    dense_prefill(act_codes_, size_t(cfg_.hidden), act_scales_, act_fp8_block_scale_stride(cfg_.hidden),
+                  w_.wkv.payload, w_.wkv.scales, kv_, size_t(kCsa2Latent), tokens, kCsa2Latent, cfg_.hidden,
+                  stream);
   else if (w_.exl3())
     launch_exl3_gemm_bf16(h, size_t(cfg_.hidden), w_.wkv_x, kv_, tokens, kCsa2Latent, cfg_.hidden, 0, stream, exl3_ws_,
                           exl3_ws_bytes_);
@@ -561,8 +574,8 @@ void Csa2Layer::project_owned_queries(const Csa2PrefillBlock& block, cudaStream_
   const size_t stride = act_fp8_block_scale_stride(k);
   for (int rank = 0; rank < cfg_.tp; ++rank) {
     const auto& w = block.heads.query[rank];
-    launch_dense_a8w8_bf16(qr_codes_ + size_t(block.first_query) * k, k, qr_scales_ + block.first_query * stride,
-                           stride, w.payload, w.scales, q_ + rank * n, cfg_.tp * n, rows, n, k, stream);
+    dense_prefill(qr_codes_ + size_t(block.first_query) * k, k, qr_scales_ + block.first_query * stride,
+                  stride, w.payload, w.scales, q_ + rank * n, cfg_.tp * n, rows, n, k, stream);
   }
 }
 
@@ -604,9 +617,9 @@ void Csa2Layer::project_owned_outputs(const Csa2PrefillBlock& block, uint16_t* o
   for (int g = 0; g < cfg_.o_groups; ++g) {
     const auto& w = block.heads.output_a[g / groups];
     const size_t first = (g % groups) * n;
-    launch_dense_a8w8_bf16(act_codes_ + g * k, width, act_scales_ + g * (k / 32), width / 32,
-                           w.payload + first * k, w.scales + (first / 32) * (k / 32), oa_ + g * n,
-                           projected, rows, n, k, stream);
+    dense_prefill(act_codes_ + g * k, width, act_scales_ + g * (k / 32), width / 32,
+                  w.payload + first * k, w.scales + (first / 32) * (k / 32), oa_ + g * n,
+                  projected, rows, n, k, stream);
   }
   launch_act_quant_fp8_block(oa_, projected, act_codes_, projected, act_scales_, projected / 32,
                              rows, projected, stream);
@@ -614,8 +627,8 @@ void Csa2Layer::project_owned_outputs(const Csa2PrefillBlock& block, uint16_t* o
   const int local = groups * n;
   for (int rank = 0; rank < cfg_.tp; ++rank) {
     const auto& w = block.heads.output_b[rank];
-    launch_dense_a8w8_bf16(act_codes_ + rank * local, projected, act_scales_ + rank * (local / 32), projected / 32,
-                           w.payload, w.scales, o_ + rank * stride, h, rows, h, local, stream);
+    dense_prefill(act_codes_ + rank * local, projected, act_scales_ + rank * (local / 32), projected / 32,
+                  w.payload, w.scales, o_ + rank * stride, h, rows, h, local, stream);
   }
   fold_owned_outputs<<<rows, 128, 0, stream>>>(block.device_rows, o_, stride, h, out);
   DGPP_CUDA_OK(cudaGetLastError());
@@ -625,9 +638,9 @@ void Csa2Layer::project_owned_outputs(const Csa2PrefillBlock& block, uint16_t* o
 // Keep the normalized KV and the low-rank query in the native recipe.
 void Csa2Layer::native_q_kv_rows(const uint16_t* hidden, int tokens, cudaStream_t stream, int offset) {
   quant_hidden(hidden, tokens, stream);
-  launch_dense_a8w8_bf16(act_codes_, size_t(cfg_.hidden), act_scales_, act_fp8_block_scale_stride(cfg_.hidden),
-                         w_.wq_a.payload, w_.wq_a.scales, qr_, size_t(cfg_.q_lora), tokens, cfg_.q_lora, cfg_.hidden,
-                         stream);
+  dense_prefill(act_codes_, size_t(cfg_.hidden), act_scales_, act_fp8_block_scale_stride(cfg_.hidden),
+                w_.wq_a.payload, w_.wq_a.scales, qr_, size_t(cfg_.q_lora), tokens, cfg_.q_lora, cfg_.hidden,
+                stream);
   csa2_rmsnorm_bf16(qr_, cfg_.q_lora, w_.q_norm, qr_, cfg_.q_lora, tokens, cfg_.q_lora, cfg_.eps, stream);
   project_kv_rows(nullptr, tokens, nullptr, stream, /*from_codes=*/true);
   const size_t stride = act_fp8_block_scale_stride(cfg_.q_lora);
@@ -639,9 +652,9 @@ void Csa2Layer::native_heads(int tokens, const int64_t* pos, bool rope_q, cudaSt
   const int lh = cfg_.local_heads();
   csa2_rope_apply(kv_ + (kCsa2Latent - kCsa2Rope), kCsa2Latent, kCsa2Latent, 1, kCsa2Rope, pos, w_.inv_freq, false,
                   tokens, stream);
-  launch_dense_a8w8_bf16(qr_codes_, size_t(cfg_.q_lora), qr_scales_, act_fp8_block_scale_stride(cfg_.q_lora),
-                         w_.wq_b.payload, w_.wq_b.scales, q_, size_t(lh) * kCsa2Latent, tokens, lh * kCsa2Latent,
-                         cfg_.q_lora, stream);
+  dense_prefill(qr_codes_, size_t(cfg_.q_lora), qr_scales_, act_fp8_block_scale_stride(cfg_.q_lora),
+                w_.wq_b.payload, w_.wq_b.scales, q_, size_t(lh) * kCsa2Latent, tokens, lh * kCsa2Latent,
+                cfg_.q_lora, stream);
   if (rope_q)
     csa2_rope_apply(q_ + (kCsa2Latent - kCsa2Rope), int64_t(lh) * kCsa2Latent, kCsa2Latent, lh, kCsa2Rope, pos,
                     w_.inv_freq, false, tokens, stream);
@@ -770,9 +783,9 @@ void Csa2Layer::indexer_query(const void* hidden_in, int tokens, const int64_t* 
                                    idx_q_, tokens, width, cfg_.q_lora, width, 5, 5, skip, stream);
   } else if (native_dense(tokens))
     // The low-rank query's codes, written by this enqueue's project_q_kv.
-    launch_dense_a8w8_bf16(qr_codes_ + size_t(offset) * cfg_.q_lora, cfg_.q_lora, qr_scales_ + offset * stride, stride,
-                           w_.idx_wq_b.payload, w_.idx_wq_b.scales, idx_q_, size_t(heads) * kCsa2IndexDim, tokens,
-                           heads * kCsa2IndexDim, cfg_.q_lora, stream);
+    dense_prefill(qr_codes_ + size_t(offset) * cfg_.q_lora, cfg_.q_lora, qr_scales_ + offset * stride, stride,
+                  w_.idx_wq_b.payload, w_.idx_wq_b.scales, idx_q_, size_t(heads) * kCsa2IndexDim, tokens,
+                  heads * kCsa2IndexDim, cfg_.q_lora, stream);
   else if (w_.idx_wq_b_x.tiles)
     launch_exl3_gemm_bf16(qr_, size_t(cfg_.q_lora), w_.idx_wq_b_x, idx_q_, tokens, heads * kCsa2IndexDim, cfg_.q_lora, 0,
                           stream, exl3_ws_, exl3_ws_bytes_);
@@ -916,9 +929,20 @@ int Csa2Layer::attend_rows(Csa2StatePool& pool, const int32_t* req_ids_win, cons
   const int span_rows = win_block_tokens - cfg_.window + 1;
   const int chunk_rows = all_sinks ? owned_rows : span_rows;
   const size_t slot_bytes = size_t(lh) * kCsa2Latent * sizeof(float);
+  const int64_t entries = staged && w_.ratio > 0 ? (sel_at(sel_base).start + span_rows) / w_.ratio : 0;
+  void* main_ws = stage_ws_;
+  int main_slots = stage_slots_;
+  // The full-head path writes the attention result directly into FP8.
+  // Until project_owned_outputs starts, its BF16 output buffer is idle.
+  // A long prefix can therefore stage the whole selection once too.
+  if (all_sinks && quantize && n_split_main == 1 && entries > main_slots && entries <= stage_tokens_ &&
+      dsa_attn_stage_bytes(stage_tokens_, int(entries), kCsa2Latent) <=
+          size_t(max_tokens_) * cfg_.local_heads() * kCsa2Latent * sizeof(*o_)) {
+    main_ws = o_;
+    main_slots = int(entries);
+  }
   const bool share = staged && flash_try && group == 1 && chunk_rows > (all_sinks ? 96 / cfg_.tp : kPrefillAttnRows) &&
-                     partials > kPrefillAttnRows &&
-                     (w_.ratio <= 0 || (sel_at(sel_base).start + span_rows) / w_.ratio <= stage_slots_) &&
+                     partials > kPrefillAttnRows && entries <= main_slots &&
                      dsa_attn_stage_bytes(win_block_tokens, win_block_tokens, kCsa2Latent) <=
                          size_t(partials - kPrefillAttnRows) * slot_bytes;
   const DsaStageChunk chunk = share ? DsaStageChunk{chunk_rows, row0} : DsaStageChunk{};
@@ -936,9 +960,11 @@ int Csa2Layer::attend_rows(Csa2StatePool& pool, const int32_t* req_ids_win, cons
     DsaPrefillSource main{};
     if (w_.ratio > 0) {
       const int ord = w_.cache_ord;
+      if (main_ws != stage_ws_)
+        DGPP_CUDA_OK(cudaMemsetAsync(main_ws, 0, size_t((stage_tokens_ + 31) / 32) * 4, stream));
       main = {pool.main(ord), one_req, req_ids_main, topk_ + size_t(sel_base + row0) * cfg_.index_topk,
               cfg_.index_topk, counts_ + sel_base + row0, pool.entries_per_block(ord), pool.block_tables(),
-              int(pool.total_blocks()), stage_ws_, stage_tokens_, stage_slots_};
+              int(pool.total_blocks()), main_ws, stage_tokens_, main_slots};
     }
     const size_t offset = size_t(query_base + row0) * lh * kCsa2Latent;
     if (!quantize) {
@@ -1057,15 +1083,15 @@ void Csa2Layer::project_out(int tokens, void* out, cudaStream_t stream, bool qua
       launch_act_quant_fp8_block(o_, act_stride, act_codes_, act_stride, act_scales_, ss_o, tokens, lg * K, stream);
     for (int g = 0; g < lg; ++g) {
       const size_t row_off = size_t(g) * cfg_.o_lora;
-      launch_dense_a8w8_bf16(act_codes_ + size_t(g) * K, act_stride, act_scales_ + size_t(g) * (K / 32), ss_o,
-                             w_.wo_a.payload + row_off * K, w_.wo_a.scales + (row_off / 32) * (size_t(K) / 32),
-                             oa_ + row_off, oa_stride, tokens, cfg_.o_lora, K, stream);
+      dense_prefill(act_codes_ + size_t(g) * K, act_stride, act_scales_ + size_t(g) * (K / 32), ss_o,
+                    w_.wo_a.payload + row_off * K, w_.wo_a.scales + (row_off / 32) * (size_t(K) / 32),
+                    oa_ + row_off, oa_stride, tokens, cfg_.o_lora, K, stream);
     }
     launch_act_quant_fp8_block(oa_, oa_stride, act_codes_, oa_stride, act_scales_,
                                act_fp8_block_scale_stride(lg * cfg_.o_lora), tokens, lg * cfg_.o_lora, stream);
-    launch_dense_a8w8_bf16(act_codes_, oa_stride, act_scales_, act_fp8_block_scale_stride(lg * cfg_.o_lora),
-                           w_.wo_b.payload, w_.wo_b.scales, static_cast<uint16_t*>(out), size_t(cfg_.hidden), tokens,
-                           cfg_.hidden, lg * cfg_.o_lora, stream);
+    dense_prefill(act_codes_, oa_stride, act_scales_, act_fp8_block_scale_stride(lg * cfg_.o_lora),
+                  w_.wo_b.payload, w_.wo_b.scales, static_cast<uint16_t*>(out), size_t(cfg_.hidden), tokens,
+                  cfg_.hidden, lg * cfg_.o_lora, stream);
     return;
   }
   // The release quantizes the attention output in place before wo_a
@@ -1439,16 +1465,22 @@ void Csa2Layer::enqueue_prefill(const void* hidden_in, Csa2StatePool& pool, int 
       // tile reads the gathered keys once for as many queries as the
       // budget allows (the fused scorer, csa2_score_prefill: no per-head
       // dot buffer, the keys from L2 across the tile's rows).
-      const int tile_rows = padded_n > 0
-          ? int(std::min<size_t>(size_t(tokens),
-                                size_t(tile_cap_) * size_t(max_entries_) / size_t(padded_n)))
-          : tokens;
+      // For a long unrestricted search, reserve one extra word per
+      // warp's 32 scores within the same budget. A single row may
+      // already fill a small workspace, in which case scan it directly.
+      const bool restricted = w_.candidate_source || w_.uses_candidates;
+      const size_t capacity = size_t(tile_cap_) * size_t(max_entries_);
+      const size_t grouped_width = size_t(padded_n) + size_t(padded_n) / 32;
+      const bool grouped = !restricted && n_gather >= 65536 && grouped_width <= capacity;
+      const size_t width = grouped ? grouped_width : size_t(padded_n);
+      const int tile_rows = width ? int(std::min<size_t>(size_t(tokens), capacity / width)) : tokens;
       for (int row0 = 0; row0 < tokens; row0 += tile_rows) {
         const int rows = std::min(tile_rows, tokens - row0);
+        auto* maxima = grouped ? reinterpret_cast<uint32_t*>(logits_ + size_t(rows) * padded_n) : nullptr;
         if (padded_n > 0)
           csa2_score_prefill(q_fp8_ + size_t(row0) * cfg_.index_heads * kCsa2IndexDim, gather_k_,
                              w_folded_ + size_t(row0) * cfg_.index_heads, gather_scale_, pos_sel_ + row0, rows, n_gather,
-                             cfg_.index_heads, logits_, padded_n, stream);
+                             cfg_.index_heads, logits_, padded_n, stream, maxima);
         const int64_t stride = std::max<int64_t>(padded_n, 1);
         dbg_logits_rows_ = padded_n > 0 ? rows : 0;
         dbg_logits_stride_ = stride;
@@ -1457,11 +1489,10 @@ void Csa2Layer::enqueue_prefill(const void* hidden_in, Csa2StatePool& pool, int 
         if (w_.candidate_source)
           csa2_select_candidates_prefill(logits_, stride, pos_sel_ + row0, rows, cfg_.candidate_block, cfg_.candidate_blocks,
                                          cand_ + srow * cfg_.candidate_blocks, cand_counts_ + srow, stream);
-        const bool restricted = w_.candidate_source || w_.uses_candidates;
         csa2_select_rows_prefill(logits_, stride, pos_sel_ + row0, rows, cfg_.index_topk,
                                  restricted ? cand_ + srow * cfg_.candidate_blocks : nullptr, cfg_.candidate_blocks,
                                  restricted ? cand_counts_ + srow : nullptr, cfg_.candidate_block,
-                                 topk_ + srow * cfg_.index_topk, counts_ + srow, stream);
+                                 topk_ + srow * cfg_.index_topk, counts_ + srow, stream, maxima);
       }
       if (w_.candidate_source) cand_at(row_base) = shape;
       else if (w_.uses_candidates) require_shape(cand_at(row_base), shape, "the candidate pool");

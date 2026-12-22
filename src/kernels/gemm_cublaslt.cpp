@@ -21,6 +21,7 @@
 #include "kernels/gemv_batch.hpp"
 #include "kernels/gemv_wide.hpp"
 #include "kernels/mma_gemv.hpp"
+#include "kernels/mxfp8_gemm.hpp"
 
 namespace dgpp {
 
@@ -42,13 +43,14 @@ struct PlanKey {
   bool fp32_reductions = false;
   int out_ld = 0;  // the output's leading dimension (0: n) — a weight-row block of a wider matrix
   bool act_km = false;
+  bool mxfp8 = false;
 
   bool operator<(const PlanKey& o) const {
     return std::tie(m, n, k, io, od, act_row_stride, batch, act_batch_stride, weight_batch_stride,
-                    out_batch_stride, bias, weight_kn, fp32_reductions, out_ld, act_km) <
+                    out_batch_stride, bias, weight_kn, fp32_reductions, out_ld, act_km, mxfp8) <
            std::tie(o.m, o.n, o.k, o.io, o.od, o.act_row_stride, o.batch, o.act_batch_stride,
                     o.weight_batch_stride, o.out_batch_stride, o.bias, o.weight_kn,
-                    o.fp32_reductions, o.out_ld, o.act_km);
+                    o.fp32_reductions, o.out_ld, o.act_km, o.mxfp8);
   }
 };
 }  // namespace
@@ -72,6 +74,7 @@ struct CublasLtGemm::Impl {
     cublasLtMatrixLayout_t la{}, lb{}, ld{};
     cublasLtMatmulAlgo_t algo{};
     size_t ws_bytes = 0;
+    bool supported = true;
   };
   std::map<PlanKey, Plan> plans;
 
@@ -235,7 +238,7 @@ struct CublasLtGemm::Impl {
                  size_t ws_bytes, int batch = 1, int64_t act_batch_stride = 0,
                  int64_t weight_batch_stride = 0, int64_t out_batch_stride = 0,
                  const uint16_t* bias = nullptr, bool weight_kn = false,
-                 bool fp32_reductions = false, int out_ld = 0, bool act_km = false) {
+                 bool fp32_reductions = false, int out_ld = 0, bool act_km = false, bool mxfp8 = false) {
     if (io != DType::BF16 && io != DType::F8_E4M3 && io != DType::F32)
       throw std::invalid_argument("CublasLtGemm: unsupported input dtype");
     if (io == DType::F32 && (od != GemmOut::F32 || bias))
@@ -254,7 +257,8 @@ struct CublasLtGemm::Impl {
                 weight_kn,
                 fp32_reductions,
                 out_ld,
-                act_km};
+                act_km,
+                mxfp8};
     auto it = plans.find(key);
     if (it != plans.end()) return it->second;
 
@@ -281,6 +285,11 @@ struct CublasLtGemm::Impl {
                        p.desc, CUBLASLT_MATMUL_DESC_TRANSB, &tb, sizeof(tb)),
                    "set transb");
     if (fp8) {
+      if (mxfp8) {
+        const auto mode = CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0;
+        for (auto attr : {CUBLASLT_MATMUL_DESC_A_SCALE_MODE, CUBLASLT_MATMUL_DESC_B_SCALE_MODE})
+          DGPP_CUBLAS_OK(cublasLtMatmulDescSetAttribute(p.desc, attr, &mode, sizeof(mode)), "MXFP8 scaling");
+      }
       DGPP_CUBLAS_OK(
           cublasLtMatmulDescSetAttribute(p.desc,
                                          CUBLASLT_MATMUL_DESC_A_SCALE_POINTER,
@@ -347,12 +356,25 @@ struct CublasLtGemm::Impl {
     cublasStatus_t st =
         cublasLtMatmulAlgoGetHeuristic(lt, p.desc, p.la, p.lb, p.ld, p.ld, pref, 1, &heur, &nres);
     cublasLtMatmulPreferenceDestroy(pref);
+    if (mxfp8 && (st == CUBLAS_STATUS_NOT_SUPPORTED || (st == CUBLAS_STATUS_SUCCESS && nres == 0))) {
+      p.supported = false;
+      return plans.emplace(key, p).first->second;
+    }
     if (st != CUBLAS_STATUS_SUCCESS || nres == 0)
       throw std::runtime_error(std::format(
           "cublasLt no heuristic for m={} n={} k={} dtype={}", m, n, k,
           dtype_name(io)));
     p.algo = heur.algo;
     p.ws_bytes = heur.workspaceSize;
+    if (mxfp8) {
+      // Keep the native kernel's ordered K32 accumulation. Even a
+      // full-precision split changes some of the final BF16 bits.
+      uint32_t splits = 0;
+      size_t written = 0;
+      DGPP_CUBLAS_OK(cublasLtMatmulAlgoConfigGetAttribute(&p.algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM,
+                                                          &splits, sizeof(splits), &written), "MXFP8 split K");
+      p.supported = splits <= 1 && p.ws_bytes == 0;
+    }
 
     auto [ins, ok] = plans.emplace(key, p);
     return ins->second;
@@ -840,6 +862,38 @@ void CublasLtGemm::matmul_fp8_scaled(const uint8_t* act, const uint8_t* weight,
   DGPP_CUBLAS_OK(cublasLtMatmul(impl_->lt, p.desc, &alpha, weight, p.la, act, p.lb, &beta, out,
                                 p.ld, out, p.ld, &p.algo, workspace, ws_bytes, stream),
                  "FP8 scaled matmul");
+}
+
+bool CublasLtGemm::try_mxfp8_bf16(const uint8_t* act, size_t act_stride, const uint8_t* scales, size_t scale_stride,
+                                  const uint8_t* weight, const float* weight_scales, uint16_t* out, size_t out_stride,
+                                  int m, int n, int k, void* workspace, size_t ws_bytes, cudaStream_t stream) {
+  if (!workspace || !act || !scales || !weight || !weight_scales || !out ||
+      m <= 0 || n <= 0 || k <= 0 || n % 64 || k % 128 || act_stride < size_t(k) ||
+      out_stride < size_t(n) || out_stride > INT32_MAX || scale_stride < size_t(k / 32) ||
+      act_stride % 16 || out_stride % 8 || scale_stride % 4 ||
+      reinterpret_cast<uintptr_t>(scales) % 4 || reinterpret_cast<uintptr_t>(weight_scales) % 16 ||
+      (reinterpret_cast<uintptr_t>(workspace) | reinterpret_cast<uintptr_t>(act) |
+       reinterpret_cast<uintptr_t>(weight) | reinterpret_cast<uintptr_t>(out)) % 256)
+    return false;
+  const size_t a_bytes = ((size_t(m) + 127) / 128) * k * 4;
+  const size_t w_bytes = ((size_t(n) + 127) / 128) * k * 4;
+  if (ws_bytes < a_bytes + w_bytes) return false;
+  auto& p = impl_->get_plan(m, n, k, DType::F8_E4M3, GemmOut::BF16, act_stride, nullptr, 0,
+                            1, 0, 0, 0, nullptr, false, false, int(out_stride), false, /*mxfp8=*/true);
+  if (!p.supported) return false;
+  auto* a = static_cast<uint8_t*>(workspace);
+  auto* w = a + a_bytes;
+  launch_mxfp8_lt_scales(scales, scale_stride, weight_scales, m, n, k, a, w, stream);
+  DGPP_CUBLAS_OK(cublasLtMatmulDescSetAttribute(p.desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER,
+                                                &w, sizeof(w)), "MXFP8 weight scales");
+  DGPP_CUBLAS_OK(cublasLtMatmulDescSetAttribute(p.desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER,
+                                                &a, sizeof(a)), "MXFP8 activation scales");
+  const float alpha = 1.f, beta = 0.f;
+  const auto status = cublasLtMatmul(impl_->lt, p.desc, &alpha, weight, p.la, act, p.lb, &beta, out, p.ld,
+                                     out, p.ld, &p.algo, nullptr, 0, stream);
+  if (status == CUBLAS_STATUS_NOT_SUPPORTED) return false;
+  DGPP_CUBLAS_OK(status, "MXFP8 matmul");
+  return true;
 }
 
 bool CublasLtGemm::ensure_plan(int m, int n, int k, DType io_dtype, GemmOut out_dtype,

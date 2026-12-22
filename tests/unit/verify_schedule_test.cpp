@@ -545,6 +545,23 @@ DGPP_TEST(verify_schedule_progress_tracks_physical_slots_and_limits) {
   require(weights().empty() && available[0] == 7, "unknown budget leaves the entire batch alone");
 }
 
+DGPP_TEST(verify_schedule_rolling_admission_keeps_caps_without_burst_priorities) {
+  dgpp::VerifyProgress progress[] = {{10}, {}, {10}};
+  int requests[] = {2, 0};
+  int available[] = {7, 7};
+  auto weights = [&] { return dgpp::verify_row_priorities(progress, requests, available, 0, 0., true); };
+  progress[0].record(4);
+  progress[2].record(1);
+  auto together = weights();
+  require(together.size() == 2 && together[0] > together[1], "same burst keeps progress weighting");
+  progress[0].record(3);
+  progress[2] = {10};
+  require(weights().empty() && available[0] == 7 && available[1] == 2,
+          "a replacement slot does not displace the older request, whose output cap still applies");
+  require(dgpp::verify_row_priorities(progress, requests, available).size() == 2,
+          "the default policy still balances mixed arrivals");
+}
+
 DGPP_TEST(verify_schedule_weighted_rows_match_exhaustive_prefix_search) {
   // The graph grid can leave holes between attainable totals. Compare
   // with every legal split of each total, including very short budgets.

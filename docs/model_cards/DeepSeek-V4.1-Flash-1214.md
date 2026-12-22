@@ -31,9 +31,10 @@ The template enables `engine.mtp_schedule_per_request` and allows
 zero to seven draft tokens per step. One request can verify all
 seven drafts while another verifies just its pending token. The
 greedy scheduler uses the confidence prediction and the gap between
-the two highest draft scores. A single request can also shorten
-the next draft block. Steps that also prefill prompts use one
-depth for the batch.
+the two highest draft scores. A single request or a batch of four
+or more requests can shorten the next draft block. The batch shares
+one draft width but each request can verify a different number of
+tokens. Steps that also prefill prompts use one depth for the batch.
 
 Use the server and template from the same release on all four ranks.
 The v0.4.6 template used five draft tokens and a 14 GiB prefix cache.
@@ -121,6 +122,10 @@ also keep their token IDs. For a standalone `--checkpoint-dir` copy, keep
 the file to detect `tokenize_prompt` and runs the encoder in C++.
 
 ## Four-node performance
+
+The [December 22 comparison with Spark-DS41F](../experiments/flash-1214-spark-ds41f.md)
+replays the release's Sonar workloads alongside these five prompt classes.
+It reports engine decode, cold prefill and client timing separately.
 
 All 20 decode medians improved on December 17 compared with December 16.
 Both campaigns ran the [same workload][timing] on four GB10 nodes with

@@ -237,8 +237,10 @@ inline int scheduled_verify_depth_batch(const float* const* conf_logit, int slot
 struct VerifyProgress {
   int remaining = 0;
   double tokens = 0, rounds = 0;
+  int passes = 0;
 
   void record(int count) {
+    ++passes;
     remaining = std::max(0, remaining - count);
     tokens = 0.94 * tokens + count;
     rounds = 0.94 * rounds + 1.;
@@ -277,7 +279,7 @@ struct VerifyBurstRate {
 // before normalizing again so one very long limit cannot dominate.
 inline std::vector<double> verify_row_priorities(std::span<const VerifyProgress> progress,
                                                  std::span<const int> requests, std::span<int> available,
-                                                 int block = 0, double threshold = 0.) {
+                                                 int block = 0, double threshold = 0., bool burst_only = false) {
   std::vector<double> weights;
   weights.reserve(requests.size());
   double sum = 0.;
@@ -293,6 +295,13 @@ inline std::vector<double> verify_row_priorities(std::span<const VerifyProgress>
     total += weights[i];
     // The pass also commits a token after its matching prefix.
     available[i] = std::min(available[i], progress[requests[i]].remaining - 1);
+  }
+  // A newly admitted request has a larger budget left than an older
+  // neighbour, even at equal speed. In a rolling batch the slots refill
+  // independently. Keep the output caps above and allocate by confidence.
+  if (burst_only) {
+    for (int req : requests)
+      if (progress[req].passes != progress[requests.front()].passes) return {};
   }
   for (double& w : weights) w *= requests.size() / total;
   // With two requests, a weight at or below the row price rules out

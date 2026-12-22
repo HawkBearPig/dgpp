@@ -38,6 +38,13 @@ class IGemm {
                       size_t act_row_stride, void* workspace, size_t ws_bytes,
                       cudaStream_t stream) = 0;
 
+  // Optional prefill path for launch_dense_a8w8_bf16's 32x32 weight
+  // scales. An unsupported layout or algorithm leaves the output alone.
+  virtual bool try_mxfp8_bf16(const uint8_t*, size_t, const uint8_t*, size_t, const uint8_t*, const float*,
+                              uint16_t*, size_t, int, int, int, void*, size_t, cudaStream_t) {
+    return false;
+  }
+
   // Two to four BF16 products of the same rows, k and output type, each
   // exactly its own matmul(). An implementation may run them in one launch
   // when that leaves every output bitwise matmul()'s (CublasLtGemm: a decode
@@ -132,6 +139,10 @@ class CublasLtGemm : public IGemm {
  public:
   CublasLtGemm();   // creates handle, unit-scale device constants
   ~CublasLtGemm() override;
+
+  bool try_mxfp8_bf16(const uint8_t* act, size_t act_stride, const uint8_t* scales, size_t scale_stride,
+                      const uint8_t* weight, const float* weight_scales, uint16_t* out, size_t out_stride,
+                      int m, int n, int k, void* workspace, size_t ws_bytes, cudaStream_t stream) override;
 
   void matmul(const void* act, const void* weight, void* out, int m, int n,
               int k, DType io_dtype, GemmOut out_dtype,

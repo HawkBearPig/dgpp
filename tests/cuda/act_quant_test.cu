@@ -19,6 +19,7 @@
 #include "common/cuda_check.hpp"
 #include "common/dtypes.hpp"
 #include "kernels/act_quant.hpp"
+#include "kernels/latent_format.hpp"
 
 using namespace dgpp;
 namespace {
@@ -177,6 +178,30 @@ void swiglu(int rows, int k, size_t stride, bool weighted, uint64_t seed) {
     }
 }
 
+// Compare the paired conversion against the scalar block encoder on
+// every finite BF16 bit pattern. Test both similar and mixed exponents.
+void all_bf16_codes() {
+  constexpr int count = 65536;
+  std::vector<uint16_t> v(count);
+  for (int i = 0; i < count; ++i) v[i] = (i & 0x7f80) == 0x7f80 ? 0 : i;
+  Buffer<uint8_t> codes(count), scales(count / 32);
+  for (int pass = 0; pass < 2; ++pass) {
+    if (pass) std::shuffle(v.begin(), v.end(), std::mt19937(1214));
+    Buffer<uint16_t> x(v);
+    launch_act_quant_fp8_block(x.ptr, 128, codes.ptr, 128, scales.ptr, 4, count / 128, 128, nullptr);
+    const auto got = codes.read(), sb = scales.read();
+    for (int i = 0; i < count; i += 32) {
+      float peak = 0.f;
+      for (int j = i; j < i + 32; ++j) peak = std::max(peak, std::fabs(bf16_bits_to_float(v[j])));
+      const uint8_t byte = latent_fp8_block_scale_byte(peak);
+      require(sb[i / 32] == byte, "paired encoder scale");
+      for (int j = i; j < i + 32; ++j)
+        require(got[j] == latent_fp8_block_encode(bf16_bits_to_float(v[j]), e8m0_byte_to_float(byte)),
+                "paired encoder differs at BF16 bits " + std::to_string(v[j]));
+    }
+  }
+}
+
 void weights() {
   const int n = 1000;
   std::vector<int32_t> slot_row(n);
@@ -211,6 +236,7 @@ int main() {
     swiglu(301, 576, 576, false, 6);
     swiglu(301, 576, 576, true, 7);
     swiglu(5, 2304, 2308, true, 8);
+    all_bf16_codes();
     weights();
     std::printf("act_quant_test: ok\n");
     return 0;

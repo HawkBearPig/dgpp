@@ -694,6 +694,39 @@ void long_decode_selection_replays(const int select_k) {
 DGPP_TEST(csa2_long_decode_selection_replays) { long_decode_selection_replays(512); }
 DGPP_TEST(csa2_long_decode_selection_replays_at_2048) { long_decode_selection_replays(2048); }
 
+DGPP_TEST(csa2_grouped_prefill_matches_full_selection) {
+  constexpr int n = 65537, stride = n + 8, k = 512;
+  const std::vector<int64_t> pos{-1, n - 1, 0, k, 16383, 16384, 42172, n - 2, n - 1};
+  const int rows = int(pos.size());
+  std::vector<uint8_t> queries(rows * 32 * 128), keys(n * 128);
+  std::vector<float> weights(rows * 32), scales(n, 1.f);
+  for (size_t i = 0; i < queries.size(); ++i) queries[i] = 32 + i % 37;
+  for (size_t i = 0; i < keys.size(); ++i) keys[i] = 32 + i % 59;
+  for (int i = 0; i < rows * 32; ++i) weights[i] = i / 32 == 1 ? 0.f : float(i % 7 - 3);
+  // One all-tied row, one with a single winning key in the final group.
+  std::fill(weights.end() - 32, weights.end(), 1.f);
+  scales.back() = 1.e6f;
+  auto q = upload(queries), b = upload(keys), w = upload(weights), s = upload(scales), p = upload(pos);
+  DevBuf scores(size_t(rows) * stride * 4), maxima(size_t(rows) * ((stride + 31) / 32) * 4);
+  DevBuf top(rows * k * 4), counts(rows * 4);
+  DGPP_CUDA_OK(cudaMemset(maxima.p, 0xff, maxima.bytes));
+  dgpp::csa2_score_prefill(q.p, b.p, w.as<float>(), s.as<float>(), p.as<int64_t>(), rows, n, 32,
+                           scores.as<float>(), stride, nullptr, maxima.as<uint32_t>());
+  const auto select = [&](const uint32_t* groups) {
+    dgpp::csa2_select_rows_prefill(scores.as<float>(), stride, p.as<int64_t>(), rows, k, nullptr, 0,
+                                   nullptr, 0, top.as<int32_t>(), counts.as<int32_t>(), nullptr, groups);
+  };
+  select(nullptr);
+  const auto expected = download<int32_t>(top, rows * k);
+  const auto sizes = download<int32_t>(counts, rows);
+  require(expected.back() == n - 1, "the last partial group contains a winner");
+  for (int i = 0; i < k; ++i) require(expected[k + i] == i, "tied keys favor the earliest IDs");
+  DGPP_CUDA_OK(cudaMemset(top.p, 0xff, top.bytes));
+  select(maxima.as<uint32_t>());
+  require(download<int32_t>(top, rows * k) == expected, "grouped selection IDs");
+  require(download<int32_t>(counts, rows) == sizes, "grouped selection counts");
+}
+
 DGPP_TEST(csa2_prefill_selection_ties_and_partial_blocks) {
   constexpr int k = 512, block = 8, capacity = 1024, stride = 17024;
   const std::vector<int64_t> pos{-1, 0, k - 2, k - 1, k, 1023, 4097, 16386, stride - 1};
@@ -1252,7 +1285,9 @@ DGPP_TEST(csa2_window_attention_end_to_end_matches_sparse_attn) {
 // oracle's over the kernel's own logits (the selection kernels unchanged).
 DGPP_TEST(csa2_fused_prefill_scores_match_the_oracle) {
   for (const int n : {5000, 4096, 131}) {
-    const std::vector<int64_t> positions{-1, 0, 1, 127, 128, 129, int64_t(n) - 2, int64_t(n) - 1, int64_t(n) / 3, 2500 % n};
+    // Different visibility within a CTA, including an entirely masked row
+    // and a final query without a partner.
+    const std::vector<int64_t> positions{-1, n - 1, 1, 127, 128, 129, n - 2, 0, n / 3, 2500 % n, n - 1};
     SelectFixture fx(n, 128, positions, 0x5C02Eull + uint64_t(n));
     const int rows = fx.rows;
     const int64_t stride = (n + 255) / 256 * 256;

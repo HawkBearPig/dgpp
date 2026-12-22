@@ -387,6 +387,9 @@ class Csa2Layer {
   bool prepare_native_dense(int tokens);
   bool native_dense(int tokens);
   void quant_hidden(const uint16_t* h, int tokens, cudaStream_t stream);
+  void dense_prefill(const uint8_t* act, size_t act_stride, const uint8_t* scales, size_t scale_stride,
+                     const uint8_t* weight, const float* weight_scales, uint16_t* out, size_t out_stride,
+                     int m, int n, int k, cudaStream_t stream);
   void project_kv_rows(const uint16_t* h, int tokens, const int64_t* pos, cudaStream_t stream,
                        bool from_codes = false);
   bool prefill_window_flash_ = true;  // set_prefill_window_flash

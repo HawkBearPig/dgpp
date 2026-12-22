@@ -26,6 +26,7 @@
 #include "kernels/dsa.hpp"
 #include "kernels/csa2_finish.cuh"
 #include "kernels/latent_format.hpp"
+#include "kernels/mxfp8_scale.cuh"
 #include "kernels/topk_select.cuh"
 
 namespace dgpp {
@@ -848,17 +849,9 @@ __device__ __forceinline__ void latent_append_fp8block_row(const uint16_t* laten
   if (!active) return;
   const uint8_t sb = latent_fp8_block_scale_byte(amax);
   if ((threadIdx.x & 3) == 0) row[scale_off + static_cast<size_t>(e0 / kLatentFp8BlockGroup)] = sb;
-  const float s = e8m0_byte_to_float(sb);
-  uint2 packed;
-  packed.x = 0;
-  packed.y = 0;
-#pragma unroll
-  for (int j = 0; j < 4; ++j)
-    packed.x |= static_cast<uint32_t>(latent_fp8_block_encode(v[j], s)) << (8 * j);
-#pragma unroll
-  for (int j = 0; j < 4; ++j)
-    packed.y |= static_cast<uint32_t>(latent_fp8_block_encode(v[4 + j], s)) << (8 * j);
-  *reinterpret_cast<uint2*>(row + e0) = packed;
+  const float inverse = e8m0_byte_to_float(254 - sb);
+  *reinterpret_cast<uint2*>(row + e0) =
+      make_uint2(encode_e4m3_four(v, inverse), encode_e4m3_four(v + 4, inverse));
 }
 
 __global__ void latent_append_fp8block_kernel(const uint16_t* latent_rows,

@@ -2431,9 +2431,13 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
     if (any_whole) ++sched_full_forced_;
     const int n = static_cast<int>(reqs.size());
     std::vector<double> priority;
-    if (!verify_progress_.empty() && !any_whole)
+    if (!verify_progress_.empty() && !any_whole) {
+      bool burst_only = false;
+      if constexpr (requires { Model::balance_verify_bursts_only(world_); })
+        burst_only = Model::balance_verify_bursts_only(world_);
       priority = verify_row_priorities(verify_progress_, reqs, avail, guard_verify_bursts() ? depth_ : 0,
-                                       static_cast<double>(lambda_now()) * sched_row_ms_);
+                                       static_cast<double>(lambda_now()) * sched_row_ms_, burst_only);
+    }
     depths->assign(reqs.size(), 0);
     int total = scheduled_verify_rows_batch(confs.data(), n, depth_, avail.data(), sched_row_ms_, lambda_now(),
                                             scales.data(), fam.rows_totals.data(),
@@ -3274,6 +3278,8 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
       if (adapt_chain())
         return Model::next_chain_depth(depth_, (total - requests) / requests) -
                (q >= last_chain_requests(requests, total));
+    if constexpr (requires { model_->batch_draft_width(depth_, requests, total); })
+      if (h_margins_) return model_->batch_draft_width(depth_, requests, total);
     return depth_;
   }
   int scalar_draft_width(int di) const {
@@ -3451,6 +3457,8 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
       for (int q = 0; q < k; ++q) record_confidence_publish(q, q);  // slot q's walk wrote request q's row
       return;
     }
+    if constexpr (requires { model_->set_next_draft_width(record_drafts_); })
+      if (h_margins_ && record_drafts_ > 0 && record_drafts_ < depth_) model_->set_next_draft_width(record_drafts_);
     model_->session_graph_capture_draft_batch(picker_->device_verdict(0));
     DevicePicker::Inputs draft_b =
         draft_pick_inputs(picker_->device_verdict(0), k, rows);
