@@ -487,7 +487,7 @@ DGPP_TEST(dsv41_loader_engram_tables_mmap_and_gather) {
 DGPP_TEST(dsv41_loader_direct_prefill_preserves_engram_bytes) {
   // A page spans the two planes. The last scale row ends on a short
   // page. Read more than a queue of pages, including repeated IDs.
-  constexpr int rows = 16387, gap = 511, cut = 8192, stride = 4;
+  constexpr int rows = 16387, gap = 511, cut = 8192, stride = 48;
   constexpr int dim = 256, width = 264, tokens = 4097;
   constexpr size_t scales = rows * dim;
   dgpp::test::TempDir tmp("dgpp_engram_direct");
@@ -506,22 +506,28 @@ DGPP_TEST(dsv41_loader_direct_prefill_preserves_engram_bytes) {
   const std::vector<dgpp::Dsv41EngramTableMmap::Interval> ranges{{0, cut}, {cut + gap, rows + gap}};
   dgpp::Dsv41EngramTableMmap mapped(path.string(), 0, scales, rows + gap, dim, ranges);
   dgpp::Dsv41EngramTableMmap direct(path.string(), 0, scales, rows + gap, dim, ranges, true);
-  const int32_t sel[]{3, 0, 2};
+  // Six rank-local entries among the two tables' 24 IDs apiece.
+  const int32_t sel[]{3, 0, 10, 13, 19, 22};
   std::vector<int32_t> ids(tokens * stride, -1);
-  std::vector<uint8_t> expected(tokens * 3 * width), got(expected.size());
-  for (int run = 0; run < 2; ++run) {
-    for (int i = 0; i < tokens * 3; ++i) {
-      const int row = i % 7 ? (i * 193 + run * 521) % rows : rows - 1;
-      ids[(i / 3) * stride + sel[i % 3]] = row + (row >= cut ? gap : 0);
+  auto check = [&](int entries, int n) {
+    std::vector<uint8_t> expected(n * entries * width), got(expected.size());
+    for (int i = 0; i < n * entries; ++i) {
+      const int row = i % 7 ? (i * 193 + n * 521 + entries) % rows : rows - 1;
+      ids[(i / entries) * stride + sel[i % entries]] = row + (row >= cut ? gap : 0);
     }
-    direct.gather(ids.data(), stride, sel, 3, tokens, got.data());
-    mapped.gather(ids.data(), stride, sel, 3, tokens, expected.data());
+    direct.gather(ids.data(), stride, sel, entries, n, got.data());
+    mapped.gather(ids.data(), stride, sel, entries, n, expected.data());
     require(got == expected, "direct Engram gather must reproduce all codes and scales in token order");
-  }
+  };
+  check(3, tokens);
+  check(6, 511);
+  check(6, 512);
+  check(6, tokens);
   ids[0] = cut;
   bool refused = false;
   try {
-    direct.gather(ids.data(), stride, sel, 3, tokens, got.data());
+    std::vector<uint8_t> got(tokens * 6 * width);
+    direct.gather(ids.data(), stride, sel, 6, tokens, got.data());
   } catch (const std::out_of_range&) {
     refused = true;
   }

@@ -2431,9 +2431,13 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
     if (any_whole) ++sched_full_forced_;
     const int n = static_cast<int>(reqs.size());
     std::vector<double> priority;
-    if (!verify_progress_.empty() && !any_whole)
+    if (!verify_progress_.empty() && !any_whole) {
+      bool burst_only = false;
+      if constexpr (requires { Model::balance_verify_bursts_only(world_); })
+        burst_only = Model::balance_verify_bursts_only(world_);
       priority = verify_row_priorities(verify_progress_, reqs, avail, guard_verify_bursts() ? depth_ : 0,
-                                       static_cast<double>(lambda_now()) * sched_row_ms_);
+                                       static_cast<double>(lambda_now()) * sched_row_ms_, burst_only);
+    }
     depths->assign(reqs.size(), 0);
     int total = scheduled_verify_rows_batch(confs.data(), n, depth_, avail.data(), sched_row_ms_, lambda_now(),
                                             scales.data(), fam.rows_totals.data(),

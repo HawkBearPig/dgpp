@@ -1119,9 +1119,13 @@ const Dsv41EngramTables& Dsv41LayerStream::load_engram_tables(const Dsv41EngramS
       codes = 0;
       scales = local_rows * engram_.head_dim;
     }
+    // Large native TP4 walks also touch hundreds of thousands of file
+    // pages while the previous walk is on the GPU. Use the bounded reader
+    // for local tables. Small gathers and checkpoint shards stay mapped.
+    const bool direct_prefill = (cfg_.rank_blocked_exl3() && geo_.world == 2) ||
+                                (!cfg_.weights_exl3 && geo_.world == 4);
     engram_.tables.push_back(std::make_unique<Dsv41EngramTableMmap>(
-        path, codes, scales, tw.shape[0], cfg_.engram_head_dim, std::move(intervals),
-        cfg_.rank_blocked_exl3() && geo_.world == 2));
+        path, codes, scales, tw.shape[0], cfg_.engram_head_dim, std::move(intervals), direct_prefill));
   }
   engram_loaded_ = true;
   DGPP_LOG_INFO("dsv41 loader: rank {} Engram tables mmap'ed from {} ({} tables, {:.2f} GiB mapped, "
