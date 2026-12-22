@@ -452,7 +452,7 @@ uint64_t bus_write_chunk_hash(uint32_t gen, uint32_t chunk, const void* lanes496
 // until every consumed stripe has proved. The single-block kernel before
 // it moved every byte through 256 threads: a 2 MB fold cost 1.4 ms.
 // The staging tiles also compute each outbound stripe's fold — the hash
-// the door carries — and block 0 publishes the per-(peer, stripe) table
+// the door carries — and block 0 publishes the per-(row, stripe) table
 // (`staged_hashes`, pinned, after the staged counters) before releasing
 // the counters; the engine posts from it instead of hashing 256 KB per
 // stripe on the collective thread.
@@ -511,8 +511,9 @@ struct BusBulkScratch {
   uint32_t part_ready[kBusWriteRing][kBusFlagMaxParts];
 };
 
-// Per-segment launch plan; `send_payload[p]` in the view is peer p's
-// arena row (segment stripes, stripe k at row + k*bulk_slot_bytes).
+// Reduce-scatter stages each peer's stripes in send_payload[p].
+// Allgather stages the local stripes once in send_payload[0].
+// Stripe k starts at row + k*bulk_slot_bytes in both cases.
 struct BusBulkSegPlan {
   uint32_t total_elems = 0;      // whole collective (tails the last stripe)
   uint32_t stripe_elems = 0;     // bulk_slot_bytes / 2

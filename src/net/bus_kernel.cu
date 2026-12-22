@@ -2226,12 +2226,12 @@ __global__ __launch_bounds__(kConsumerThreads) void bus_bulk_collective_kernel(
 
   // ---- outbound staging into the arena rows (the whole grid) -------------
   // RS: every peer's sub-range, from my src. AG: my (reduced) sub-range,
-  // from dst, to every peer. Tiles round-robin over the blocks; each tile
-  // folds the words it copies (bus_fold64's word-indexed XOR) and the
+  // from dst, once in row zero for all peers. The blocks take tiles
+  // in turn. A tile folds the words it copies (bus_fold64) and the
   // block keeps a partial per stripe. After a grid barrier block 0
   // reduces the partials into the pinned hash table and then releases
-  // the per-peer staged counters, which gate the engine's posting of that
-  // row (stripe k lands at row + k*bulk_slot; the door carries the hash).
+  // staged counters. Each counter releases stripes of one row for
+  // posting. Allgather shares its counter and stripe hashes across peers.
   //
   // The stripes are staged and released in groups: stripes [0, 2) of every
   // peer, then [2, 4), [4, 8), [8, 16) and so on. The engine posts a group
@@ -2241,15 +2241,16 @@ __global__ __launch_bounds__(kConsumerThreads) void bus_bulk_collective_kernel(
   // at one barrier a doubling.
   {
     const uint16_t* from = phase == 0 ? src : dst;
+    const int staged_rows = phase == 0 ? peers : 1;
     uint32_t max_count = 0;
-    for (int p = 0; p < peers; ++p) {
+    for (int p = 0; p < staged_rows; ++p) {
       const uint32_t count = phase == 0 ? plan.out_count[p] : plan.my_count;
       if (count > max_count) max_count = count;
     }
     uint32_t t = 0;
     for (uint32_t k0 = 0, k1 = max_count < 2 ? max_count : 2; k0 < max_count;
          k0 = k1, k1 = k1 * 2 < max_count ? k1 * 2 : max_count) {
-      for (int p = 0; p < peers; ++p) {
+      for (int p = 0; p < staged_rows; ++p) {
         const uint32_t base = phase == 0 ? plan.out_base[p] : plan.my_base;
         const uint32_t count = phase == 0 ? plan.out_count[p] : plan.my_count;
         for (uint32_t k = k0; k < k1 && k < count; ++k) {
@@ -2286,7 +2287,7 @@ __global__ __launch_bounds__(kConsumerThreads) void bus_bulk_collective_kernel(
       __threadfence_system();
       grid.sync();
       if (B == 0) {
-        for (int i = threadIdx.x; i < peers * kBusMaxBulkSegStripes;
+        for (int i = threadIdx.x; i < staged_rows * kBusMaxBulkSegStripes;
              i += kConsumerThreads) {
           const int p = i / kBusMaxBulkSegStripes;
           const uint32_t k = static_cast<uint32_t>(i % kBusMaxBulkSegStripes);
@@ -2300,7 +2301,7 @@ __global__ __launch_bounds__(kConsumerThreads) void bus_bulk_collective_kernel(
         __syncthreads();
         if (threadIdx.x == 0) {
           __threadfence_system();
-          for (int p = 0; p < peers; ++p) {
+          for (int p = 0; p < staged_rows; ++p) {
             const uint32_t count = phase == 0 ? plan.out_count[p] : plan.my_count;
             SysRef(staged_counters[p])
                 .store(static_cast<uint64_t>(k1 < count ? k1 : count), cuda::memory_order_release);

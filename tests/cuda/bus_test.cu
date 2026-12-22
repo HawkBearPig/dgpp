@@ -1367,6 +1367,45 @@ void partition_replay_cases(CollectiveBus& bus, int rank, bool gather_only = fal
   DGPP_LOG_INFO("rank {}: {} token partition shapes matched on all nine replays", rank, shapes.size());
 }
 
+// Exercise the standalone gather with a caller-sized stripe. Change
+// every owner's bits on every pass, leave poison on the other ranks,
+// and wrap the receive rings and both staging banks. The last segment
+// can have fewer stripes than ranks.
+void distributed_gather_cases(CollectiveBus& bus, int rank) {
+  constexpr size_t stripe = 8192;
+  const size_t segment = bus.bulk_segment_bytes() / bus.slot_bytes(BusMessageClass::kBulk);
+  std::vector<uint16_t> want(2 * segment * stripe + 6), data(want.size());
+  uint16_t* dev = nullptr;
+  cudaStream_t stream;
+  DGPP_CUDA_OK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+  DGPP_CUDA_OK(cudaMalloc(&dev, data.size() * 2));
+  for (int pass = 0; pass < 8; ++pass) {
+    const size_t elems = (2 * segment - pass % 4) * stripe + 6;
+    const size_t stripes = (elems + stripe - 1) / stripe;
+    for (size_t s = 0; s < stripes; ++s) {
+      const int owner = bus.bulk_stripe_owner(s, stripes);
+      const size_t end = std::min(elems, (s + 1) * stripe);
+      for (size_t i = s * stripe; i < end; ++i) {
+        want[i] = static_cast<uint16_t>(i * 385u + s * 29 + owner * 5721 + pass * 47);
+        data[i] = owner == rank ? want[i] : static_cast<uint16_t>(~want[i]);
+      }
+    }
+    DGPP_CUDA_OK(cudaMemcpyAsync(dev, data.data(), elems * 2, cudaMemcpyHostToDevice, stream));
+    DGPP_CUDA_OK(cudaStreamSynchronize(stream));
+    std::string error;
+    const auto id = bus.all_gather_bulk(dev, elems, stripe, &error);
+    if (!id) throw std::runtime_error("standalone gather rejected: " + error);
+    const auto result = bus.wait_allreduce(id, 60000);
+    if (!result.ok) throw std::runtime_error("standalone gather failed: " + result.error);
+    DGPP_CUDA_OK(cudaMemcpyAsync(data.data(), dev, elems * 2, cudaMemcpyDeviceToHost, stream));
+    DGPP_CUDA_OK(cudaStreamSynchronize(stream));
+    if (!std::equal(data.begin(), data.begin() + elems, want.begin()))
+      throw std::runtime_error("standalone gather returned incorrect bytes on pass " + std::to_string(pass));
+  }
+  DGPP_CUDA_OK(cudaFree(dev));
+  DGPP_CUDA_OK(cudaStreamDestroy(stream));
+}
+
 // One process per GPU, as in serving. This also lets Compute Sanitizer check
 // the real distributed bulk/latency/stream composition without placing every
 // rank's spinning kernels in the same instrumented CUDA context.
@@ -1405,6 +1444,7 @@ int distributed_bulk_cases(int rank, int world, const std::string& peer,
     bus.stop();
     return 0;
   }
+  distributed_gather_cases(bus, rank);
   auto sizes = bulk_case_sizes(one_lane);
   if (paired) {
     if (bus.bulk_segment_bytes() != (32u << 20)) throw std::runtime_error("paired segment size");

@@ -97,6 +97,14 @@ void launch_dense_a8w8_bf16(const uint8_t* codes, size_t code_stride, const uint
                             const uint8_t* w, const float* w_scales, uint16_t* out, size_t out_stride, int m, int n,
                             int k, cudaStream_t stream, int m_group = kDenseA8w8Group);
 
+// Flash TP4 packed prefill. Project the shared activation (576 codes
+// and 20 scale bytes per row) and add it last to the six weighted BF16
+// down rows. slot_row indexes the full expert-ordered routed buffer.
+// All other activation and output pointers start at the requested row.
+void launch_flash_moe_finish(const uint8_t* codes, const uint8_t* scales, const uint8_t* w, const float* w_scales,
+                             const uint16_t* down, const int32_t* slot_row, uint16_t* out, int rows,
+                             cudaStream_t stream);
+
 // Tiled Flash TP4 experts. Combine the two 5120 -> 576 projections,
 // weighted SwiGLU and 32-element FP8 activation quantization. Each row
 // writes 576 codes and 18 scales with a padded scale stride of 20.

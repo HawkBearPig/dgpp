@@ -973,10 +973,15 @@ atomic XOR, block 0 proves each stripe between rounds and a stripe read
 before its placement was fully visible is re-folded next round (the fold
 and the copy are pure functions of their inputs); no ack and no done
 stamp until every consumed stripe has proved (`BusStats::bulk_gate_redos`
-counts the redos — zero in every measured run). The staging tiles also
-fold each outbound stripe, and block 0 publishes the per-(peer, stripe)
-hash table behind the staged counters, so the engine posts the door's
-hash without folding 256 KB on the collective thread per stripe.
+counts the redos — zero in every measured run).
+
+The staging tiles fold each outbound stripe. Block 0 publishes the hash
+before advancing the staging row's readiness counter. Reduce-scatter
+uses a separate row for each peer's shard. Allgather stages the local
+shard and its hashes once in row zero for all peers, including in the
+gather phase of bulk all-reduce. Each lane registers the whole arena
+and keeps its own send credits. A staging bank is reusable only after
+every lane has retired its sends from that bank.
 
 Senders are paced in software (`BusOptions::bulk_pace_gbps` per (peer,
 lane) QP — derived at bus start from the slowest lane's port rate as

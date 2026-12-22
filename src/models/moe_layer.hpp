@@ -374,6 +374,7 @@ class MoeLayer {
   // packed chains without a shared segment, and the activation recipe's
   // block-scaled chain, whose shared rows are bf16 too.
   bool down_bf16_ = false;
+  bool combine_shared_down_ = false;  // shared projection runs with each requested accumulation range
   void ensure_w4a4(size_t rows, int k);
   // The fp8 block activation recipe (set_act_qdq_fp8_block): the token rows'
   // quantize-dequantized copy, each grouped row's route weight (1 on the

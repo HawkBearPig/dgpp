@@ -504,6 +504,50 @@ int check_mxfp8_projections() {
   return failures;
 }
 
+// Use the original two launches as the bitwise reference. The shared
+// segment is contiguous, but each output needs six scattered routed rows.
+// Include repeated IDs, partial tiles and a later range processed first.
+int check_flash_finish() {
+  constexpr int rows = 137, h = 5120, k = 576, routes = 6, split = 66;
+  constexpr int tk = rows * routes;
+  std::mt19937 rng(5120576);
+  std::vector<uint8_t> x(rows * k), s(rows * 20), w(h * k);
+  std::vector<float> ws((h / 32) * (k / 32));
+  for (auto* v : {&x, &w})
+    for (auto& e : *v) e = (rng() % 127) | (rng() & 128);
+  for (auto& e : s) e = 112 + rng() % 13;
+  for (auto& e : ws) e = std::ldexp(1.f, int(rng() % 13) - 15);
+  std::vector<int32_t> ids(tk);
+  for (auto& id : ids) id = rng() % 19;
+  std::vector<uint16_t> down((tk + rows) * h);
+  for (auto& v : down) v = bf16(std::ldexp(int(rng() % 511) - 255.f, int(rng() % 35) - 18));
+  auto* codes = dev(x);
+  auto* scales = dev(s);
+  auto* weight = dev(w);
+  auto* weight_scale = dev(ws);
+  auto* id = dev(ids);
+  auto* coeff = dev(std::vector<float>(tk, 1.f));
+  auto* all = dev(down);
+  auto* row = dev_alloc<int32_t>(tk + rows);
+  auto* slot = dev_alloc<int32_t>(tk);
+  auto* seg = dev_alloc<MoeSegment>(20);
+  auto* expected = dev_alloc<uint16_t>(rows * h);
+  auto* result = dev_alloc<uint16_t>(rows * h);
+  launch_moe_segment(id, rows, routes, 19, row, slot, seg, nullptr);
+  launch_dense_a8w8_bf16(codes, k, scales, 20, weight, weight_scale, all + tk * h, h, rows, h, k, nullptr, 1);
+  launch_moe_accum_ordered_bf16down(expected, all, h, slot, id, coeff, rows, routes, h, nullptr, tk);
+  // Poison the shared rows to catch any dependence on a materialized projection.
+  DGPP_CUDA_OK(cudaMemset(all + tk * h, 0xff, rows * h * sizeof(uint16_t)));
+  for (int start : {split, 0})
+    launch_flash_moe_finish(codes + start * k, scales + start * 20, weight, weight_scale, all, slot + start * routes,
+                            result + start * h, start ? rows - split : split, nullptr);
+  const bool ok = host(result, rows * h) == host(expected, rows * h);
+  if (!ok) std::printf("[FAIL] fused Flash shared projection and ordered sum\n");
+  for (void* p : std::vector<void*>{codes, scales, weight, weight_scale, id, coeff, all, row, slot, seg, expected, result})
+    DGPP_CUDA_OK(cudaFree(p));
+  return ok ? 0 : 1;
+}
+
 // The FP8-weight form: one segment of `tokens` rows against an [n, k] E4M3
 // matrix with power-of-two F32 scales on the 32 x 32 grid.
 // grouped_ref: also against the BF16-activation grouped kernel (the shared
@@ -965,7 +1009,7 @@ int main(int argc, char** argv) {
     else if (a == "--topk" && i + 1 < argc) topk = std::atoi(argv[++i]);
     else if (a == "--no-speed") speed = false;
   }
-  int fails = check_flash_moe_rows() + check_flash_shared() + check_mxfp8_projections();
+  int fails = check_flash_moe_rows() + check_flash_shared() + check_mxfp8_projections() + check_flash_finish();
   fails += check_flash_expert_layout(kFlashExpertRoutes);
   fails += check_flash_expert_layout(kFlashDraftRoutes);
   // A ragged shape, every output checked: segments of 1 to a few hundred
