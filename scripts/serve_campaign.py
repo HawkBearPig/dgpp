@@ -12,7 +12,7 @@ ignored); the doc carries the cells.
   serve_campaign.py run --config deploy/cluster_<model>_<quant>_w<n>.example.json --out benchmarks/results/<label>
                         [--bin build-release/dgpp-serve] [--port 18081]
                         [--phases serving,prefill,context,quality,api,transcripts,plain]
-                        [--eval-tasks humaneval,gsm8k,extract] [--probe-tag TAG]
+                        [--eval-tasks humaneval,gsm8k,extract] [--probe-tag TAG] [--sonar-root PATH]
                         [--mode NAME="<knobs>" ...] [--no-swap-scope] [--dry-run]
   serve_campaign.py summarize DIR                     every cell, labelled
   serve_campaign.py rows DIR --label "Qwen3.8-27B FP8" --nodes 1 --options "DFlash2 drafter, ..."
@@ -40,6 +40,8 @@ definition of record):
                false): the same transcripts, for the plain/default match.
   --mode       a boot per extra decode mode (knobs appended to every rank): the
                C1 serving sweep, for the decode-mode table.
+  --sonar-root also replay Spark-DS41F's Flash 1214 greedy C1/C8 and cold
+               source prompts on this boot using a local Sonar checkout.
 Validity, recorded with the cells: the source revision and the binary's hash,
 the resolved deployment, every rank's VmSwap (must stay 0) and binary hash
 before and after, zero cached tokens in every cold probe, the ranks' operation
@@ -242,9 +244,15 @@ def run_campaign(a):
 
     boot = Boot(out, cfg, env, **kw)
     host = boot.host
+    if a.sonar_root:
+        from serve_sonar import check_checkout
+        status["sonar_revision"] = check_checkout(a.sonar_root)
     if a.dry_run:
         print("launcher:", " ".join(shlex.quote(str(c)) for c in boot.launcher("up", [])))
-        print(f"clients against {host}:{port}; phases {sorted(phases)}; plain boot {'yes' if drafts(engine) else 'not needed'}; modes {a.mode or []}")
+        plain = "plain" in phases and drafts(engine)
+        print(f"clients against {host}:{port}; phases {sorted(phases)}; plain boot {'yes' if plain else 'not needed'}; modes {a.mode or []}")
+        if a.sonar_root:
+            print(f"Sonar comparison using {status['sonar_revision']}")
         return 0
     try:
         boot.up()
@@ -278,6 +286,10 @@ def run_campaign(a):
             # The isolation check exits nonzero when the texts differ: a result, not a failure.
             run(["python3", "scripts/serve_load.py", host, port, "--concurrency", "1", "--repeat", "1", "--max-tokens", "256",
                  "--isolation", str(slots), "--json-out", out / "isolation.json"], out / "isolation.log", env, check=False)
+        if a.sonar_root:
+            py = ROOT / ".venv/bin/python"
+            run([str(py) if py.exists() else "python3", "-u", "scripts/serve_sonar.py", host, port, cfg["model"],
+                 str(a.sonar_root.resolve()), out / "sonar"], out / "sonar.log", env, timeout=6 * 3600)
         boot.status["ok"] = True
     except Exception as e:  # noqa: BLE001 — record, tear down, continue to the other boots
         boot.status["ok"] = False
@@ -464,6 +476,20 @@ def summarize(d):
             for k, x in e.items()))
     if (d / "api.log").exists():
         print("  api checks: %d/%d" % api_cells(d))
+    if st.get("sonar_revision") and st.get("ok"):
+        sonar = d / "sonar"
+        rates = {c: json.loads((sonar / f"c{c}.json").read_text()) for c in (1, 8)}
+        print("  Sonar engine decode tok/s  " +
+              "  ".join(f"C{c} {r['decode_tokens_per_s']:.2f}" for c, r in rates.items()))
+        cold = json.loads((sonar / "prefill.json").read_text())
+        for size in sorted({s["size"] for s in cold}):
+            group = [s for s in cold if s["size"] == size]
+            engine = statistics.median(s["prefill_ms"] for s in group) / 1000
+            ttft = statistics.median(s["ttft_ms"] for s in group) / 1000
+            print(f"  Sonar cold {size}  prefill {engine:.3f} s  TTFT {ttft:.3f} s  "
+                  f"tokens {[s['computed_tokens'] for s in group]}")
+        print("  Sonar service-level tok/s (prefill and queueing included)  " +
+              "  ".join(f"C{c} {r['service_tokens_per_s']:.2f}" for c, r in rates.items()))
     if (d / "transcripts_default.json").exists():
         t = transcript_cells(d)
         match = f"{t['matched']}/5 classes" if t["plain_measured"] else "not measured (no plain boot)"
@@ -548,6 +574,7 @@ def main():
     r.add_argument("--port", type=int, default=18081)
     r.add_argument("--label", default=None)
     r.add_argument("--probe-tag", help="reuse the same prefill and context prompts across fresh comparison boots")
+    r.add_argument("--sonar-root", type=pathlib.Path, help="also run the Flash 1214 comparison with this Sonar checkout")
     r.add_argument("--phases", default=",".join(PHASES))
     r.add_argument("--eval-tasks", default="humaneval,gsm8k,extract",
                    help="the quality phase's tasks; leave extract out for a server that refuses response_format")

@@ -16,6 +16,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "scripts"))
 import serve_campaign as sc  # noqa: E402
+import serve_sonar  # noqa: E402
 
 
 def phase(cls, c, engine_rate, wall_rate, text=None):
@@ -193,7 +194,7 @@ def main():
             (d / "deployment.json").write_text(json.dumps(cfg))
             args = SimpleNamespace(config=str(d / "deployment.json"), out=str(d / f"run-{slots}"),
                                    port=18081, phases="serving", no_swap_scope=True, label="fixture",
-                                   bin="fixture-binary", dry_run=False, mode=None, probe_tag=None)
+                                   bin="fixture-binary", dry_run=False, mode=None, probe_tag=None, sonar_root=None)
             with patch.object(sc, "Boot", FakeBoot), patch.object(sc, "run") as run, \
                     contextlib.redirect_stdout(io.StringIO()):
                 assert sc.run_campaign(args) == 0
@@ -210,6 +211,44 @@ def main():
             suffix = tag or f"{label}-{started[:19]}"
             commands = [call.args[0] for call in run.call_args_list]
             assert [cmd[cmd.index("--tag") + 1] for cmd in commands] == [f"campaign-{suffix}", f"ctx-{suffix}"]
+        args.out, args.sonar_root, args.phases = str(d / "paired-sonar"), d / "Sonar", "prefill"
+        with patch.object(sc, "Boot", FakeBoot), patch.object(sc, "run") as run, \
+                patch.object(serve_sonar, "check_checkout", return_value=serve_sonar.SONAR_REVISION), \
+                contextlib.redirect_stdout(io.StringIO()):
+            assert sc.run_campaign(args) == 0
+        assert run.call_count == 2
+        command = run.call_args.args[0]
+        assert command[2:] == ["scripts/serve_sonar.py", "127.0.0.1", "18081", cfg["model"],
+                               str(args.sonar_root.resolve()), pathlib.Path(args.out) / "sonar"]
+
+        # Include the first token only in the client result. Two requests
+        # straddle the clock boundaries and part of the window is prefill.
+        counters = dict.fromkeys(serve_sonar.METRICS, 0)
+        end = dict(counters, generation_tokens=202, prompts_prefilled=2, decode_step_seconds=2)
+        record = {"window": [10, 14], "scrapes": [counters, end], "records": [{10: 20, 14: 122}, {10: 0, 14: 100}]}
+        rates = serve_sonar.window_rates(record, lambda r, t: r[t])
+        assert rates["decode_tokens_per_s"] == 100 and rates["service_tokens_per_s"] == 50.5
+        sonar = pathlib.Path(args.out) / "sonar"
+        sonar.mkdir()
+        for c in (1, 8):
+            (sonar / f"c{c}.json").write_text(json.dumps(rates))
+        (sonar / "prefill.json").write_text(json.dumps([
+            dict(size=32768, prefill_ms=ms, ttft_ms=ms + 50, computed_tokens=32761) for ms in (4000, 3000, 3500)
+        ]))
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            sc.summarize(args.out)
+        lines = buf.getvalue()
+        assert "Sonar engine decode tok/s  C1 100.00  C8 100.00" in lines
+        assert "Sonar cold 32768  prefill 3.500 s  TTFT 3.550 s" in lines
+        assert "Sonar service-level tok/s (prefill and queueing included)  C1 50.50  C8 50.50" in lines
+        end["prompt_tokens_cached"] = 1
+        try:
+            serve_sonar.window_rates(record, lambda r, t: r[t])
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("accepted cached prompt tokens")
     print("serve_campaign_test: ok")
 
 
