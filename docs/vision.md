@@ -1,7 +1,8 @@
 # Image inputs
 
 DeepSeek-V4.1-Flash-1214, GLM-5.3-Flash, Qwen3.8-Flash-Next, Qwen3.8-27B, MiniMax-M3.1-Flash,
-Inkling 2 Mini, Muse Glimmer 1.5 and NemoChonk Flash Preview accept images through
+Inkling 2 Mini, Muse Glimmer 1.5, NemoChonk Flash Preview and NemoChonk Nano Preview
+accept images through
 `POST /v1/chat/completions`. The engine runs the vision encoder in BF16
 and projects image features into the language model's prompt. It
 supports streaming, multiple choices
@@ -119,7 +120,7 @@ placeholder to its image's tokens. A row enters in place of the placeholder's
 normed embedding, and the draft model reads the states that follow like any
 other token's.
 
-NemoChonk Flash Preview uses a 28-pixel grid with up to 55 cells on
+NemoChonk Flash and Nano Preview use a 28-pixel grid with up to 55 cells on
 each axis. The processor scales the longest side to at most 1,540 pixels
 (448 for low detail), rounds each side up to the grid and uses area
 resampling. The server sends CLIP-normalized BF16 patches to each rank.

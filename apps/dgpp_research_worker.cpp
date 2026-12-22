@@ -21,9 +21,9 @@
 #include "adapters/runtime.hpp"
 #include "common/cuda_check.hpp"
 #include "common/process_memory.hpp"
-#include "heretic_metadata.hpp"
-#include "heretic_world.hpp"
-#ifdef DGPP_HERETIC_FABRIC
+#include "research_metadata.hpp"
+#include "research_world.hpp"
+#ifdef DGPP_RESEARCH_FABRIC
 #include "adapters/bus_sum.hpp"
 #include "dgpp_version.hpp"
 #include "engine/graph_engine.hpp"
@@ -95,7 +95,7 @@ struct Reply {
   }
   void send_to(int fd, int64_t seq, const std::string& op, int64_t epoch,
                const std::string& candidate_id) {
-    auto header = "{\"schema\":\"dgpp.heretic.rpc\",\"version\":2,\"seq\":" + std::to_string(seq) +
+    auto header = "{\"schema\":\"dgpp.research.rpc\",\"version\":2,\"seq\":" + std::to_string(seq) +
                   ",\"op\":" + quoted(op) + ",\"epoch\":" + std::to_string(epoch) +
                   ",\"candidate_id\":" + quoted(candidate_id) +
                   ",\"state\":" + quoted(candidate_id.empty() ? "baseline" : "candidate") +
@@ -117,7 +117,7 @@ Reply assemble_prediction(const std::vector<std::string>& pieces, const dgpp::Gl
   std::vector<std::vector<uint16_t>> inputs(targets.size());
   std::vector<std::vector<float>> outputs(targets.size());
   for (int rank = 0; rank < world; ++rank) {
-    dgpp::heretic::TensorReader reader(pieces[rank]);
+    dgpp::research::TensorReader reader(pieces[rank]);
     const auto sharding =
         world == 1 ? dgpp::GlmDsaHeadSharding::Full : dgpp::GlmDsaHeadSharding::VocabSharded;
     const auto begin =
@@ -164,11 +164,11 @@ Reply assemble_prediction(const std::vector<std::string>& pieces, const dgpp::Gl
 }
 
 void validate_config(const std::string& path, const dgpp::serve::ClusterConfig& c) {
-  require(c.engine.heretic_research,
-          "Heretic research is disabled; set engine.heretic_research=true");
+  require(c.engine.research_tools,
+          "DGPP research is disabled. Set engine.research_tools=true");
   require(c.nodes.size() == 1 || c.nodes.size() == 2 || c.nodes.size() == 4,
           "research worker requires world size 1, 2 or 4");
-#ifndef DGPP_HERETIC_FABRIC
+#ifndef DGPP_RESEARCH_FABRIC
   require(c.nodes.size() == 1, "distributed research requires an IBV-enabled build");
 #endif
   require(c.engine.max_concurrency == 1 && !c.engine.mtp && !c.engine.decode_graph &&
@@ -184,7 +184,7 @@ void validate_config(const std::string& path, const dgpp::serve::ClusterConfig& 
   const std::string bytes{std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()};
   const auto parsed = dgpp::minijson::parse_document(bytes);
   fields(parsed.root.at("engine"),
-         {"heretic_research", "runtime_adapters", "max_concurrency", "mtp", "decode_graph",
+         {"research_tools", "runtime_adapters", "max_concurrency", "mtp", "decode_graph",
           "prefix_cache_gib", "kv_capacity", "kv_dtype", "bf16_weights", "attention_weights",
           "default_max_tokens"});
 }
@@ -199,7 +199,7 @@ int main(int argc, char** argv) {
       const std::string arg = argv[i];
       if (arg == "--help") {
         std::puts(
-            "dgpp-heretic-worker --config FILE [--rank N] [--control-fd FD] [--op-log FILE]\n"
+            "dgpp-research-worker --config FILE [--rank N] [--control-fd FD] [--op-log FILE]\n"
             "Rank 0 owns the inherited Unix socket; peers use the configured journal/fabric "
             "ports.");
         return 0;
@@ -235,19 +235,19 @@ int main(int argc, char** argv) {
              getsockname(fd, reinterpret_cast<sockaddr*>(&address), &address_len) == 0 &&
              address.ss_family == AF_UNIX),
         "--control-fd must be an inherited Unix stream socket");
-    const auto checkpoint = dgpp::heretic::checkpoint_path(cluster, rank);
+    const auto checkpoint = dgpp::research::checkpoint_path(cluster, rank);
     const auto cfg = dgpp::GlmDsaTextConfig::from_json_file(checkpoint + "/config.json");
-    const auto catalog = dgpp::heretic::catalog_json(cluster, checkpoint, cfg, 0);
+    const auto catalog = dgpp::research::catalog_json(cluster, checkpoint, cfg, 0);
     const int context = static_cast<int>(
         std::min<int64_t>(cluster.engine.kv_capacity, cfg.max_position_embeddings));
     const int max_prompt = std::min(context, kPromptLimit);
     require(max_prompt > 0, "context capacity must be positive");
     std::string identity_material =
-        dgpp::heretic::file_bytes(config_path) +
-        dgpp::heretic::file_bytes(checkpoint + "/config.json") +
-        dgpp::heretic::file_bytes(checkpoint + "/model.safetensors.index.json", true);
+        dgpp::research::file_bytes(config_path) +
+        dgpp::research::file_bytes(checkpoint + "/config.json") +
+        dgpp::research::file_bytes(checkpoint + "/model.safetensors.index.json", true);
     const auto raw_config =
-        dgpp::minijson::parse_document(dgpp::heretic::file_bytes(checkpoint + "/config.json"));
+        dgpp::minijson::parse_document(dgpp::research::file_bytes(checkpoint + "/config.json"));
     if (const auto* quant = raw_config.root.find("quantization_config");
         quant && quant->is_object()) {
       const auto* method = quant->find("quant_method");
@@ -260,7 +260,7 @@ int main(int argc, char** argv) {
             continue;
           const auto* name = quant->find(key);
           identity_material +=
-              dgpp::heretic::file_bytes(checkpoint + "/" + (name ? string(*name) : fallback));
+              dgpp::research::file_bytes(checkpoint + "/" + (name ? string(*name) : fallback));
         }
       }
     }
@@ -268,9 +268,9 @@ int main(int argc, char** argv) {
     if (revision.size() == 40 &&
         revision.find_first_not_of("0123456789abcdef") == std::string::npos)
       identity_material += revision;
-    identity_material += dgpp::heretic::binary_digest();
+    identity_material += dgpp::research::binary_digest();
     identity_material += dgpp::adapters::numerical_environment();
-#ifdef DGPP_HERETIC_FABRIC
+#ifdef DGPP_RESEARCH_FABRIC
     identity_material += DGPP_VERSION;
     identity_material += DGPP_GIT_SHA;
     std::unique_ptr<dgpp::net::CollectiveBus> bus;
@@ -282,7 +282,7 @@ int main(int argc, char** argv) {
       }
     } pick_scratch;
 #endif
-    dgpp::heretic::ResearchWorld ranks(rank, world, fd, cluster,
+    dgpp::research::ResearchWorld ranks(rank, world, fd, cluster,
                                        dgpp::serve::config_digest(identity_material), op_log);
     std::unique_ptr<dgpp::GlmDsaModel> model;
     std::optional<dgpp::adapters::CheckpointIdentity> base_identity;
@@ -324,11 +324,11 @@ int main(int argc, char** argv) {
             device_budget > kMemoryReserve && plan.device_bytes() <= device_budget - kMemoryReserve,
             "resident model exceeds available device memory with 8 GiB research reserve");
         DGPP_LOG_INFO(
-            "heretic rank {} memory plan {} bytes; host available {}; device free {}; integrated "
+            "research rank {} memory plan {} bytes; host available {}; device free {}; integrated "
             "{}",
             rank, plan.total_bytes(), available, free, integrated);
         dgpp::BoundaryReducer* boundary = nullptr;
-#ifdef DGPP_HERETIC_FABRIC
+#ifdef DGPP_RESEARCH_FABRIC
         if (world > 1) {
           const size_t slot_bytes =
               std::max<size_t>(262144, cfg.hidden_size * 2 * dgpp::kDecodeRows);
@@ -337,7 +337,7 @@ int main(int argc, char** argv) {
           std::string error;
           if (!bus->start(&error)) throw std::runtime_error("research fabric startup: " + error);
           reducer =
-              std::make_unique<dgpp::BusBoundaryReducer>(*bus, dgpp::heretic::kWorldDeadlineMs);
+              std::make_unique<dgpp::BusBoundaryReducer>(*bus, dgpp::research::kWorldDeadlineMs);
           boundary = reducer.get();
           DGPP_CUDA_OK(cudaHostAlloc(&pick_scratch.data,
                                      dgpp::kPickScratchElems(world) * sizeof(uint16_t),
@@ -349,7 +349,7 @@ int main(int argc, char** argv) {
             world, 1, false, 1, dgpp::LatentFormat::kBf16, true);
         if (base_identity) base_identity->check_unchanged(checkpoint);
         ranks.barrier();  // no rank enters its first collective until every model is loaded
-        dgpp::log_memory_ledger("heretic rank " + std::to_string(rank) + " ready");
+        dgpp::log_memory_ledger("research rank " + std::to_string(rank) + " ready");
       }
       return *model;
     };
@@ -398,7 +398,7 @@ int main(int argc, char** argv) {
         require(!staged || op == "stage_projection" || op == "activate_candidate" ||
                     op == "abort_candidate" || op == "reset" || op == "close",
                 "candidate staging must finish before another operation");
-        require(string(request.at("schema")) == "dgpp.heretic.rpc" &&
+        require(string(request.at("schema")) == "dgpp.research.rpc" &&
                     integer(request.at("version")) == 2 && integer(request.at("seq")) == sequence,
                 "protocol version/schema/sequence mismatch");
         Reply reply;
@@ -445,12 +445,12 @@ int main(int argc, char** argv) {
           require(available > kMemoryReserve && bytes < available - kMemoryReserve,
                   "runtime adapter exceeds available memory reserve");
           dgpp::adapters::SumFp32 sum;
-#ifdef DGPP_HERETIC_FABRIC
+#ifdef DGPP_RESEARCH_FABRIC
           if (bus)
             sum = dgpp::adapters::bus_sum(
                 *bus, rank, world,
                 std::max<size_t>(max_prompt * dgpp::adapters::kMaxAdapterRank, cfg.hidden_size),
-                dgpp::heretic::kWorldDeadlineMs);
+                dgpp::research::kWorldDeadlineMs);
 #endif
           auto adapter = std::make_unique<dgpp::adapters::Runtime>(
               *staged, rank, world, max_prompt, cfg.hidden_size, cfg.num_hidden_layers,
@@ -484,14 +484,14 @@ int main(int argc, char** argv) {
           require(rows <= (32 * 1024 * 1024) / (4 * t->input_features),
                   "projection slice exceeds 32 MiB budget");
           std::string wire;
-          dgpp::heretic::append_values(wire, load().research_projection_rows(
-                                                 id, begin, rows, cluster.engine.heretic_research));
+          dgpp::research::append_values(wire, load().research_projection_rows(
+                                                 id, begin, rows, cluster.engine.research_tools));
           const auto pieces = ranks.gather(wire);
           if (ranks.head()) {
             const size_t cols = t->input_features / world;
             std::vector<float> weights(rows * t->input_features);
             for (int peer = 0; peer < world; ++peer) {
-              dgpp::heretic::TensorReader reader(pieces[peer]);
+              dgpp::research::TensorReader reader(pieces[peer]);
               const auto local = reader.take<float>(rows * cols);
               reader.finish();
               for (int64_t r = 0; r < rows; ++r)
@@ -537,14 +537,14 @@ int main(int argc, char** argv) {
             std::vector<int64_t> greedy;
             for (size_t i = 0; i < expected.size(); ++i) {
               std::string wire;
-              dgpp::heretic::append_values(wire, out.logits);
+              dgpp::research::append_values(wire, out.logits);
               const auto pieces = ranks.gather(wire);
               if (ranks.head()) {
                 std::vector<float> logits;
                 for (int peer = 0; peer < world; ++peer) {
                   const auto sharding = world == 1 ? dgpp::GlmDsaHeadSharding::Full
                                                    : dgpp::GlmDsaHeadSharding::VocabSharded;
-                  dgpp::heretic::TensorReader tensor(pieces[peer]);
+                  dgpp::research::TensorReader tensor(pieces[peer]);
                   const auto shard = tensor.take<float>(
                       dgpp::GlmDsaLayerStream::lm_vocab_count(cfg, peer, world, sharding));
                   tensor.finish();
@@ -593,13 +593,13 @@ int main(int argc, char** argv) {
               for (float v : out.logits) require(std::isfinite(v), "non-finite generation logits");
               int64_t token = std::max_element(out.logits.begin(), out.logits.end()) -
                               out.logits.begin() + out.lm_vocab_begin;
-#ifdef DGPP_HERETIC_FABRIC
+#ifdef DGPP_RESEARCH_FABRIC
               if (world > 1)
                 token = dgpp::bus_greedy_pick(
                     *bus, rank, world,
                     dgpp::sample::local_max(out.logits.data(), out.lm_vocab_count,
                                             out.lm_vocab_begin),
-                    pick_scratch.data, dgpp::heretic::kWorldDeadlineMs);
+                    pick_scratch.data, dgpp::research::kWorldDeadlineMs);
 #endif
               ranks.token(token);
               generated.push_back(token);
@@ -611,7 +611,7 @@ int main(int argc, char** argv) {
             }
             m.session_close(0);
             std::string wire;
-            dgpp::heretic::append_values(wire, generated);
+            dgpp::research::append_values(wire, generated);
             for (const auto& peer : ranks.gather(wire))
               require(peer == wire, "generated tokens disagree across ranks");
             reply.tensor("token_ids", "int64", generated, {static_cast<int64_t>(generated.size())});
@@ -620,17 +620,17 @@ int main(int argc, char** argv) {
             std::string wire;
             auto& m = load();
             if (op == "capture") {
-              const auto out = m.research_forward(ids, cluster.engine.heretic_research);
-              dgpp::heretic::append_values(wire, out.prediction.logits);
-              dgpp::heretic::append_values(wire, out.residuals);
+              const auto out = m.research_forward(ids, cluster.engine.research_tools);
+              dgpp::research::append_values(wire, out.prediction.logits);
+              dgpp::research::append_values(wire, out.residuals);
               for (const auto& p : out.projections) {
-                dgpp::heretic::append_values(wire, p.input);
-                dgpp::heretic::append_values(wire, p.output);
+                dgpp::research::append_values(wire, p.input);
+                dgpp::research::append_values(wire, p.output);
               }
             } else {
               const auto out = m.session_prefill(0, ids);
               m.session_close(0);
-              dgpp::heretic::append_values(wire, out.logits);
+              dgpp::research::append_values(wire, out.logits);
             }
             const auto pieces = ranks.gather(wire);
             if (ranks.head())
@@ -644,12 +644,12 @@ int main(int argc, char** argv) {
     } catch (const std::exception& e) {
       // Never unwind through a CUDA destructor after a rank/collective failure:
       // the peer may be unable to complete the stream we would synchronize.
-      std::fprintf(stderr, "dgpp-heretic-worker rank %d: %s\n", rank, e.what());
+      std::fprintf(stderr, "dgpp-research-worker rank %d: %s\n", rank, e.what());
       std::fflush(stderr);
       std::_Exit(1);
     }
   } catch (const std::exception& e) {
-    std::fprintf(stderr, "dgpp-heretic-worker: %s\n", e.what());
+    std::fprintf(stderr, "dgpp-research-worker: %s\n", e.what());
     return 1;  // Fail closed: no subsequent request can observe partial model state.
   }
 }

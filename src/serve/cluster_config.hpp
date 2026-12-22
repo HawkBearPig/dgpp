@@ -49,9 +49,9 @@ struct ClusterConfig {
   // address; 0 = off. Rank-local: not part of the config digest.
   int metrics_port = 0;
   struct Engine {
-    // Opt in to the separate Heretic research tools. Ordinary serving does
+    // Opt in to the separate research tools. Ordinary serving does
     // not allocate capture/adapter buffers or change its execution path.
-    bool heretic_research = false;
+    bool research_tools = false;
     bool runtime_adapters = false;
     bool runtime_adapter_verify_weights = false;
     std::string runtime_adapter_path;

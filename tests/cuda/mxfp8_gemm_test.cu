@@ -247,12 +247,15 @@ void gemm(int rows, int n, int k, unsigned seed) {
   require(relative < 4e-6, "MXFP8 FP64 relative RMS");
   // Column tiling redistributes complete dot products; it must preserve
   // every accumulator bit, including tail columns and padded row strides.
-  for (int tile : {8, 16, 32, 64}) {
+  for (int tile : {8, 16, 32, 64, 128}) {
     launch_mxfp8_gemm_f32(da.ptr, das.ptr, dw.ptr, dws.ptr, out.ptr, rows, n, k, nullptr,
                           stride, tile);
     const auto tiled = out.read();
     require(std::memcmp(tiled.data(), actual.data(), actual.size() * sizeof(float)) == 0,
             "MXFP8 column tile changed an FP32 accumulator");
+    launch_mxfp8_gemm_bf16(da.ptr, das.ptr, dw.ptr, dws.ptr, rounded.ptr, rows, n, k, nullptr,
+                           stride, tile);
+    require(rounded.read() == bf16, "MXFP8 column tile changed a BF16 result");
   }
   // Exercise both tile geometries, repeated launches and arbitrary input
   // offsets. Every scalar uses the same k32 accumulation chain.
@@ -288,6 +291,7 @@ int main(int argc, char** argv) {
     gemm(17, 73, 128, 2);
     gemm(65, 65, 256, 3);
     gemm(33, 128, 6144, 4);
+    gemm(513, 257, 128, 5);
     return 0;
   } catch (const std::exception& e) {
     std::fprintf(stderr, "mxfp8_gemm_test: %s\n", e.what());

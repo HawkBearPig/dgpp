@@ -15,7 +15,7 @@ namespace dgpp::nemo {
 class Pool : public PagedBlockTable {
  public:
   ~Pool() { cudaFree(data_); }
-  void allocate(int slots, int64_t tokens, bool mtp);
+  void allocate(int slots, int64_t tokens, bool mtp, const Config& cfg = flash);
   SparseCache view(int layer) const;
   std::vector<CachePlane> planes() const;
   void copy_block_contents(int32_t src, int32_t dst, cudaStream_t stream);
@@ -83,16 +83,18 @@ class Model : public SessionModel<Model> {
       throw std::invalid_argument("NemoChonk: prefill chunk must be a multiple of 1024 from 1024 to 4096");
     chunk_tokens_ = tokens;
   }
-  static constexpr size_t block_bytes(bool mtp) { return size_t(block) * (sparse_layers + mtp) * cache_bytes; }
-  static MemoryPlan plan_memory(int rows, int64_t tokens, int slots, int decode, bool mtp);
+  static constexpr size_t block_bytes(bool mtp, const Config& cfg = flash) {
+    return size_t(block) * (cfg.sparse_layers + mtp) * cache_bytes;
+  }
+  static MemoryPlan plan_memory(int rows, int64_t tokens, int slots, int decode, bool mtp, const Config& cfg = flash);
   Model(const std::string& checkpoint, int rank, BoundaryReducer* reducer, int rows,
-        int64_t tokens, int slots, int decode, bool mtp);
+        int64_t tokens, int slots, int decode, bool mtp, const Config& cfg = flash);
   ~Model();
   int64_t prefill_group_span_limit() const { return max_tokens_; }
   Outputs run_rows(const RowRun& run);
   void reset_slot_state(int req);
   SpecSegments spec_segments(int req, int row = 0) const;
-  size_t snapshot_state_bytes() const { return sizeof(State); }
+  size_t snapshot_state_bytes() const { return cfg_.state_bytes(); }
   void write_state_snapshot(int req, uint8_t* dst, int row);
   void read_state_snapshot(int req, const uint8_t* src);
   bool has_pool() const { return true; }
@@ -112,6 +114,7 @@ class Model : public SessionModel<Model> {
 
  private:
   inline static int chunk_tokens_ = 2048;
+  const Config cfg_;
   struct Impl;
   std::unique_ptr<Impl> impl_;
   void apply_images(B* dst, int64_t start, int n);

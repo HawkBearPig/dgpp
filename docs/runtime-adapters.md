@@ -7,7 +7,7 @@ model execution. Current support covers GLM-5.3 DSA on one, two or four nodes.
 
 Both capabilities require explicit cluster configuration flags and default to
 disabled. `engine.runtime_adapters` enables low-rank execution;
-`engine.heretic_research` enables the inspection and research worker commands.
+`engine.research_tools` enables the inspection and research worker commands.
 Serving an exported adapter needs only the runtime flag and bundle path.
 Baseline research inference needs only the research flag. See the
 [configuration reference](configuration.md#runtime-adapters-and-research-inference)
@@ -172,15 +172,15 @@ activating, aborting and resetting candidate factors. Activation is atomic
 across ranks and clears session state. Replies identify the active candidate
 and epoch so callers can associate scores with the correct factors.
 
-Build targets `dgpp_heretic_inspect` and `dgpp_heretic_worker` produce the
-inspection and worker binaries. `scripts/dgpp-heretic-cluster` launches a
+Build targets `dgpp_research_inspect` and `dgpp_research_worker` produce the
+inspection and worker binaries. `scripts/dgpp-research-cluster` launches a
 separate worker world on one, two or four nodes. A client owns an inherited
 Unix socket and sends the bounded binary protocol. Raw logits and activation
 capture are available through this worker protocol; the serving HTTP API
 continues to provide its documented [logprobs](openai-compatibility.md).
 Tokenization and chat templates remain with the caller.
 
-Use a dedicated research config with `engine.heretic_research=true`,
+Use a dedicated research config with `engine.research_tools=true`,
 `max_concurrency=1`, graphs and MTP disabled, no prefix cache, BF16 KV and
 checkpoint weight formats. The worker rejects unrelated serving options and
 processes requests sequentially with fresh KV state. Prompts are bounded by
@@ -188,6 +188,6 @@ the smaller of 2048 tokens and context capacity; generated continuations must
 fit the remaining capacity and `default_max_tokens`. Reserve the nodes for
 the research world and stop it before starting serving there.
 
-The [worker protocol](heretic.md#protocol-version-2) documents framing, operations
-and ownership. The [Heretic integration guide](heretic.md) describes an
-external client that uses this interface for optimization and adapter export.
+The [research inference guide](research-inference.md) covers worker
+startup, [protocol framing and operations](research-inference.md#protocol-version-2),
+and the responsibilities of a client that fits or exports adapters.

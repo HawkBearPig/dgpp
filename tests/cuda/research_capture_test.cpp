@@ -22,7 +22,7 @@ void exact(const std::vector<T>& a, const std::vector<T>& b, const char* message
 
 int main(int argc, char** argv) {
   try {
-    require(argc == 3, "usage: heretic_capture_test FIXTURE_DIR int8|m346");
+    require(argc == 3, "usage: research_capture_test FIXTURE_DIR int8|m346");
     const bool m346 = std::string(argv[2]) == "m346";
     const auto cfg = glmdsafx::tiny_config(5, 1, false, false, 8, m346);
     glmdsafx::write_fixture(cfg, argv[1],
@@ -92,7 +92,7 @@ int main(int argc, char** argv) {
     require(oracle.good(), "write worker oracle");
     return 0;
   } catch (const std::exception& e) {
-    std::fprintf(stderr, "heretic_capture_test: %s\n", e.what());
+    std::fprintf(stderr, "research_capture_test: %s\n", e.what());
     return 1;
   }
 }

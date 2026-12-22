@@ -28,6 +28,7 @@ enum class ModelArchitecture : int {
   Inkling2Loop,  // Inkling2LoopForConditionalGeneration / inkling2_loop (Inkling 2 Mini, docs/inkling2_mini_plan.md)
   NemoChonkFlash,  // Mistral consolidated params.json
   Ergo,  // ErgoForCausalLM / ergo (Amazon Ergo, the EXL3 trellis packs, docs/ergo_plan.md)
+  NemoChonkNano,  // Mistral consolidated params.json
 };
 
 constexpr const char* model_architecture_name(ModelArchitecture a) {
@@ -49,6 +50,7 @@ constexpr const char* model_architecture_name(ModelArchitecture a) {
     case ModelArchitecture::Inkling2Loop:
       return "inkling2_loop";
     case ModelArchitecture::NemoChonkFlash: return "nemochonk_flash";
+    case ModelArchitecture::NemoChonkNano: return "nemochonk_nano";
     case ModelArchitecture::Ergo:
       return "ergo";
   }
@@ -58,7 +60,7 @@ constexpr const char* model_architecture_name(ModelArchitecture a) {
 // From a parsed config.json root; throws std::runtime_error naming the
 // unsupported value.
 ModelArchitecture detect_architecture(const minijson::Value& root);
-// Reads DIR/config.json (or the file itself when `path` names a file).
+// Reads DIR/config.json, Mistral's DIR/params.json, or a config file path.
 ModelArchitecture detect_architecture_file(const std::string& path);
 
 }  // namespace dgpp

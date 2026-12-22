@@ -12,7 +12,8 @@ The measurements behind the scheduler change are in
 [PR #112](https://github.com/HawkBearPig/dgpp/pull/112). When defaults
 change again, keep each row's recorded configuration with its numbers.
 
-The [short prefill table](#cold-prefill-at-512-tokens) covers 29 configurations.
+The [short prefill table](#cold-prefill-at-512-tokens) covers 32 configurations.
+All three NemoChonk Nano deployments use the December 21 source tree `65455e353703`.
 Both Qwen4-35B-A3B deployments use the 2026-12-21 results at `2b086d740187`.
 The two Avifenesh 1214 deployments use the 2026-12-20 results at `a83eed38a513`.
 Muse Glimmer uses the 2026-12-19 results at `0277e24d1a9a`.
@@ -24,6 +25,7 @@ comparisons and quality results.
 
 | Measurement set | Date (UTC) | Source revision | Scope |
 |---|---|---|---|
+| NemoChonk Nano Preview MXFP4/MXFP8 | 2026-12-21 to 2026-12-22 | `693b1783d986` + local tree `65455e353703` (binary `1b27b53ce4230886`) | One full campaign per template, first on two nodes, then four, then one. Each covered serving through C8, prefill, context through 512K, quality, API checks and greedy transcripts. |
 | Qwen4-35B-A3B FP8 | 2026-12-21 | `2b086d740187` (binary `dc12ad799c8d61db`) | One full campaign per shipped template on one and two nodes. Five launches each cover C1 through C8, cold prefill, context through 512K, quality, API, transcripts and the plain and fixed-depth controls. |
 | DeepSeek-V4.1-Flash-1214 EXL3 2.8 bpw | 2026-12-20 | `a83eed38a513` (binary `3898c699e0b5a9c0`) | Avifenesh on two and four nodes. Serving through C8 and C16 respectively, cold prefill, context through 512K, quality, API, isolation and plain controls. |
 | Muse Glimmer 1.5 30B NVFP4 | 2026-12-19 | `0277e24d1a9a` (binary `2e11fda6bb5d36c9`) | One, two and four nodes. Each campaign measured serving, cold prefill, context scaling and greedy transcripts. [Results by class](model_cards/Muse-Glimmer-1.5-30B-NVFP4.md#measured-performance) |
@@ -75,6 +77,20 @@ Rates are tokens per second. Ranges span the medians of five prompt classes, wit
 Client concurrency counts submitted requests. Slots limit how many can
 run at once. For example, at C8 on a four-slot deployment, four requests
 can decode while four wait. Only the wall rate includes queueing.
+
+The [Nano campaigns](model_cards/NemoChonk-Nano-95B-A7B-Preview.md#measurements)
+used the release build of source tree
+`65455e35370395fee18d70c73e7dee83bef2d14c` on base
+`693b1783d9866dfd31f5e553d354f077dacc41e4`. The locally staged tree
+is preserved in [commit `a6b9db91dbcd`](https://github.com/HawkBearPig/dgpp/commit/a6b9db91dbcd930d4f322fd802c11fc92d3b7bc1).
+Every rank served binary SHA-256
+`1b27b53ce423088614c58bb7f4958a924098fc27e7bc5541823f4c297dac41ef`.
+Each template ran in isolation with fixed three-token drafting, then
+booted without drafting for the plain transcript comparison. All ranks
+had zero swap before and after each boot and identical operation streams
+at shutdown. All 36 prefill probes and 18 cold context requests started
+with zero cached tokens. The fabric was otherwise idle throughout the
+23:02–00:19 UTC window. No deployment was running before or after it.
 
 The [Qwen4 campaigns](model_cards/Qwen4-35B-A3B-FP8.md#measurements) used
 checkpoint `96ea0a8503cae69ab63ba4710bce595e50d2998e`, release-preset source
@@ -260,6 +276,9 @@ and [numerical checks](experiments/flash-1214-decode.md).
 | Muse Glimmer 1.5 30B NVFP4 | 2 | native activations, DFlash2 fixed 7, 512K BF16 KV, 8 slots | 40.5–109.7 | 73.2–184.1 | 130.8–267.5 | 203.4–503.9 | 0.712 / 3.427 / 14.333 |
 | Muse Glimmer 1.5 30B NVFP4 | 4 | native activations, DFlash2 adaptive 1–7, 512K BF16 KV, 8 slots | 71.9–185.9 | 122.8–346.5 | 195.9–358.4 | 316.3–648.3 | 0.583 / 2.642 / 10.491 |
 | NemoChonk Flash Preview MXFP4/BF16 | 4 | native activations, 1M FP8 KV, 8 slots, adaptive MTP ≤3 | 40.8–73.3 | 74.1–121.1 | 119.4–174.6 | 182.7–259.3 | 0.952 / 3.531 / 13.677 |
+| NemoChonk Nano Preview MXFP4/MXFP8 | 1 | native activations, 1M FP8 KV, 8 slots, MTP 3 | 39.9–69.7 | 65.9–114.8 | 102.0–156.6 | 140.9–220.3 | 0.654 / 2.347 / 9.083 |
+| NemoChonk Nano Preview MXFP4/MXFP8 | 2 | native activations, 1M FP8 KV, 8 slots, MTP 3 | 65.4–114.1 | 109.7–197.4 | 167.2–262.6 | 257.2–394.5 | 0.460 / 1.687 / 6.530 |
+| NemoChonk Nano Preview MXFP4/MXFP8 | 4 | native activations, 1M FP8 KV, 8 slots, MTP 3 | 113.9–189.4 | 193.6–345.7 | 296.4–479.2 | 445.7–679.3 | 0.363 / 1.367 / 5.274 |
 | MiniMax-M3.1-Flash NVFP4/MXFP8 | 4 | native activations, DSpark adaptive 1/3/5/7, 2M NVFP4 KV, 8 slots | 30.0–51.4 | 46.2–68.6 | 62.6–85.7 | 94.6–108.0 | 1.991 / 7.052 / 28.247 |
 | GLM-5.3-Flash NVFP4/FP8 | 2 | 160K FP8 KV, 4 slots | 35.6–45.5 | 49.8–60.2 | 68.0–75.0 | 65.9–70.2 | 2.019 / 7.463 / 30.661 |
 | GLM-5.3-Flash NVFP4/FP8 | 2 | 256K FP8 KV, 2 slots | 30.7–36.1 | — | — | — | 1.976 / 8.178 / 35.025 |
@@ -335,6 +354,9 @@ Each time is the median of three uncached prompts. Pass the tag to
 | Muse Glimmer 1.5 30B NVFP4 | 2 | native activations, DFlash2 fixed 7, 512K BF16 KV, 8 slots | `cluster_muse-glimmer-1.5-30b_nvfp4_w2-2026-12-19T20:12:06` | 0.177 |
 | Muse Glimmer 1.5 30B NVFP4 | 4 | native activations, DFlash2 adaptive 1–7, 512K BF16 KV, 8 slots | `cluster_muse-glimmer-1.5-30b_nvfp4_w4-2026-12-19T19:43:05` | 0.156 |
 | NemoChonk Flash Preview MXFP4/BF16 | 4 | native activations, 1M FP8 KV, 8 slots, adaptive MTP ≤3 | `cluster_nemochonk-flash-422b-a24b-preview_mxfp4-bf16_w4-2026-12-18T23:58:54` | 0.357 |
+| NemoChonk Nano Preview MXFP4/MXFP8 | 1 | native activations, 1M FP8 KV, 8 slots, MTP 3 | `cluster_nemochonk-nano-95b-a7b-preview_mxfp4-mxfp8_w1-2026-12-21T23:41:43` | 0.275 |
+| NemoChonk Nano Preview MXFP4/MXFP8 | 2 | native activations, 1M FP8 KV, 8 slots, MTP 3 | `cluster_nemochonk-nano-95b-a7b-preview_mxfp4-mxfp8_w2-2026-12-21T23:02:32` | 0.175 |
+| NemoChonk Nano Preview MXFP4/MXFP8 | 4 | native activations, 1M FP8 KV, 8 slots, MTP 3 | `cluster_nemochonk-nano-95b-a7b-preview_mxfp4-mxfp8_w4-2026-12-21T23:26:03` | 0.125 |
 | MiniMax-M3.1-Flash NVFP4/MXFP8 | 4 | native activations, DSpark adaptive 1/3/5/7, 2M NVFP4 KV, 8 slots | `perf-dec-mm` | 0.616 |
 | GLM-5.3-Flash NVFP4/FP8 | 2 | 160K FP8 KV, 4 slots | `perf-dec-gf2` | 0.741 |
 | GLM-5.3-Flash NVFP4/FP8 | 4 | 768K BF16 KV, 4 slots | `perf-dec-gf4` | 0.430 |
@@ -373,6 +395,9 @@ The wall rate divides completed output tokens by the request group’s elapsed t
 | Muse Glimmer 1.5 30B NVFP4 | 2 | native activations, DFlash2 fixed 7, 512K BF16 KV, 8 slots | 39.7–103.9 | 71.7–174.8 | 128.4–253.5 | 197.8–471.1 |
 | Muse Glimmer 1.5 30B NVFP4 | 4 | native activations, DFlash2 adaptive 1–7, 512K BF16 KV, 8 slots | 69.5–169.1 | 117.9–310.4 | 191.1–340.8 | 305.3–603.9 |
 | NemoChonk Flash Preview MXFP4/BF16 | 4 | native activations, 1M FP8 KV, 8 slots, adaptive MTP ≤3 | 39.8–70.0 | 72.0–115.3 | 114.9–164.2 | 174.4–241.2 |
+| NemoChonk Nano Preview MXFP4/MXFP8 | 1 | native activations, 1M FP8 KV, 8 slots, MTP 3 | 39.1–67.1 | 64.5–110.8 | 99.6–150.2 | 138.1–211.0 |
+| NemoChonk Nano Preview MXFP4/MXFP8 | 2 | native activations, 1M FP8 KV, 8 slots, MTP 3 | 63.7–108.9 | 107.1–188.8 | 163.6–250.7 | 250.7–375.0 |
+| NemoChonk Nano Preview MXFP4/MXFP8 | 4 | native activations, 1M FP8 KV, 8 slots, MTP 3 | 109.7–177.8 | 187.2–326.6 | 287.2–449.3 | 430.7–634.8 |
 | MiniMax-M3.1-Flash NVFP4/MXFP8 | 4 | native activations, DSpark adaptive 1/3/5/7, 2M NVFP4 KV, 8 slots | 28.6–47.1 | 44.1–63.8 | 59.9–80.4 | 87.8–101.0 |
 | GLM-5.3-Flash NVFP4/FP8 | 2 | 160K FP8 KV, 4 slots | 34.3–43.3 | 48.1–57.3 | 65.8–72.1 | 64.9–69.2 |
 | GLM-5.3-Flash NVFP4/FP8 | 2 | 256K FP8 KV, 2 slots | 29.6–34.6 | 43.1–46.9 | 44.7–48.1 | 44.5–47.2 |
@@ -495,6 +520,9 @@ revision to reproduce a historical row.
 | Muse Glimmer 1.5 30B NVFP4 | 2 | native activations, DFlash2 fixed 7, 512K BF16 KV, 8 slots | 8 | 524,288 | bf16 | 2 | adaptive (default) | DFlash2 fixed 7, 2-bit draft screen | [JSON](../deploy/cluster_muse-glimmer-1.5-30b_nvfp4_w2.example.json) |
 | Muse Glimmer 1.5 30B NVFP4 | 4 | native activations, DFlash2 adaptive 1–7, 512K BF16 KV, 8 slots | 8 | 524,288 | bf16 | 2 | adaptive (default) | DFlash2 adaptive 1–7, 2-bit draft screen | [JSON](../deploy/cluster_muse-glimmer-1.5-30b_nvfp4_w4.example.json) |
 | NemoChonk Flash Preview MXFP4/BF16 | 4 | native activations, 1M FP8 KV, 8 slots, adaptive MTP ≤3 | 8 | 1,048,576 | fp8 | 2 | adaptive / idle 4,096 | MTP ≤3, 2-bit draft screen | [JSON](../deploy/cluster_nemochonk-flash-422b-a24b-preview_mxfp4-bf16_w4.example.json) |
+| NemoChonk Nano Preview MXFP4/MXFP8 | 1 | native activations, 1M FP8 KV, 8 slots, MTP 3 | 8 | 1,048,576 | fp8 | 2 | adaptive / idle 4,096 | MTP3, 2-bit draft screen | [JSON](../deploy/cluster_nemochonk-nano-95b-a7b-preview_mxfp4-mxfp8_w1.example.json) |
+| NemoChonk Nano Preview MXFP4/MXFP8 | 2 | native activations, 1M FP8 KV, 8 slots, MTP 3 | 8 | 1,048,576 | fp8 | 2 | adaptive / idle 4,096 | MTP3, 2-bit draft screen | [JSON](../deploy/cluster_nemochonk-nano-95b-a7b-preview_mxfp4-mxfp8_w2.example.json) |
+| NemoChonk Nano Preview MXFP4/MXFP8 | 4 | native activations, 1M FP8 KV, 8 slots, MTP 3 | 8 | 1,048,576 | fp8 | 2 | adaptive / idle 4,096 | MTP3, 2-bit draft screen | [JSON](../deploy/cluster_nemochonk-nano-95b-a7b-preview_mxfp4-mxfp8_w4.example.json) |
 | MiniMax-M3.1-Flash NVFP4/MXFP8 | 4 | native activations, DSpark adaptive 1/3/5/7, 2M NVFP4 KV, 8 slots | 8 | 2,097,152 | nvfp4 | 2 | adaptive / idle cap 2048 | DSpark adaptive 1/3/5/7 | [JSON](../deploy/cluster_minimax-m3.1-flash_nvfp4-mxfp8_w4.example.json) |
 | GLM-5.3-Flash NVFP4/FP8 | 2 | 160K FP8 KV, 4 slots | 4 | 163,840 | fp8 | 4.5 | adaptive / idle floor 2,048 | MTP2 for 1–2 live, else MTP1 | [JSON](../deploy/cluster_glm-5.3-flash_nvfp4-fp8_w2.example.json) |
 | GLM-5.3-Flash NVFP4/FP8 | 2 | 256K FP8 KV, 2 slots | 2 | 262,144 | fp8 | 2 | 256 / 2,048 | MTP1 | — |
@@ -595,6 +623,16 @@ Prose, math and chat request at least 500 words to keep generation on
 one task until the 256-token cap. Only prefill processes the headers.
 Each request records its endpoint and the hash of the actual prompt.
 
+NemoChonk Nano uses literal `[INST]` and `[/INST]` delimiters around
+the prose and math tasks and the 500-word instruction. An empty
+`[THINK][/THINK]` block precedes the visible answer. For chat, the
+client asks for a 500-word technical article on the same question
+and ends with a “Detailed explanation” heading. Generic headings
+sometimes led to a second turn. The Python docstring asks for a
+definition immediately after the imports because the arithmetic
+parser otherwise spent its budget on operator tables. JSON keeps
+the shared prompt. No answer text or Python definition is prefilled.
+
 For Avifenesh 1214, the code class uses the same Python completion
 format on both two and four nodes. In chat mode the four-node reply
 to the SSE parser task reached the cap just after `@dataclass` and
@@ -678,6 +716,9 @@ measure visible answers for every class. Older rows can include reasoning.
 | Muse Glimmer 1.5 30B NVFP4 | 2 | native activations, DFlash2 fixed 7, 512K BF16 KV, 8 slots | 40.5 | 94.5 | 109.7 | 81.6 | 40.5 |
 | Muse Glimmer 1.5 30B NVFP4 | 4 | native activations, DFlash2 adaptive 1–7, 512K BF16 KV, 8 slots | 71.9 | 147.9 | 185.9 | 148.0 | 72.1 |
 | NemoChonk Flash Preview MXFP4/BF16 | 4 | native activations, 1M FP8 KV, 8 slots, adaptive MTP ≤3 | 55.8 | 58.4 | 73.3 | 58.6 | 40.8 |
+| NemoChonk Nano Preview MXFP4/MXFP8 | 1 | native activations, 1M FP8 KV, 8 slots, MTP 3 | 41.2 | 56.0 | 69.7 | 60.1 | 39.9 |
+| NemoChonk Nano Preview MXFP4/MXFP8 | 2 | native activations, 1M FP8 KV, 8 slots, MTP 3 | 66.2 | 92.2 | 114.1 | 87.7 | 65.4 |
+| NemoChonk Nano Preview MXFP4/MXFP8 | 4 | native activations, 1M FP8 KV, 8 slots, MTP 3 | 114.2 | 163.7 | 189.4 | 150.1 | 113.9 |
 | MiniMax-M3.1-Flash NVFP4/MXFP8 | 4 | native activations, DSpark adaptive 1/3/5/7, 2M NVFP4 KV, 8 slots | 34.3 | 38.6 | 43.0 | 51.4 | 30.0 |
 | GLM-5.3-Flash NVFP4/FP8 | 2 | 160K FP8 KV, 4 slots | 38.6 | 45.5 | 44.3 | 42.9 | 35.6 |
 | GLM-5.3-Flash NVFP4/FP8 | 2 | 256K FP8 KV, 2 slots | 34.2 | 36.0 | 36.1 | 34.8 | 30.7 |
@@ -896,6 +937,12 @@ rate. See [the model’s notes](ergo_plan.md) for the schedule.
 
 ## Quality and correctness
 
+The December 21–22 NemoChonk Nano campaigns used eight concurrent requests
+and low reasoning effort for quality. Generated HumanEval programs ran
+in Python subprocesses with filesystem and system call restrictions.
+Each template passed all nine API checks, all five plain versus drafted
+transcript comparisons and the solo versus eight-client isolation check.
+
 The December 21 Qwen4 campaigns used eight slots and ran generated
 HumanEval programs in isolated containers. On each template, all 15
 greedy transcripts matched between plain and shipped decode. The C1
@@ -928,6 +975,9 @@ for native 1017.
 
 | Model / weights | Nodes | Options | HumanEval | GSM8K | Schema extraction | Responses at token cap | Completed at the 8,192 retry (passed) |
 |---|---|---|---|---|---|---|---|
+| NemoChonk Nano Preview MXFP4/MXFP8 | 1 | native activations, 1M FP8 KV, 8 slots, MTP 3 | 158/164 | 292/300 | 100/100 | 3 | 2 (1 pass) |
+| NemoChonk Nano Preview MXFP4/MXFP8 | 2 | native activations, 1M FP8 KV, 8 slots, MTP 3 | 158/164 | 293/300 | 100/100 | 5 | 4 (3 pass) |
+| NemoChonk Nano Preview MXFP4/MXFP8 | 4 | native activations, 1M FP8 KV, 8 slots, MTP 3 | 155/164 | 294/300 | 100/100 | 8 | 5 (4 pass) |
 | MiniMax-M3.1-Flash NVFP4/MXFP8 | 4 | native activations, DSpark adaptive 1/3/5/7, 2M NVFP4 KV, 8 slots | 151/164 | 294/300 | 99/100 | 6 | 3 (3 pass) |
 | GLM-5.3-Flash NVFP4/FP8 | 2 | 160K FP8 KV, 4 slots | 159/164 | 293/300 | 100/100 | 0 | 0 |
 | GLM-5.3-Flash NVFP4/FP8 | 2 | 256K FP8 KV, 2 slots | 158/164 | 292/300 | 100/100 | 0 | 0 |
@@ -1048,6 +1098,9 @@ DeepSeek-V4's strict HumanEval scores count responses with unclosed code fences 
 | Muse Glimmer 1.5 30B NVFP4 | 1 | native activations, DFlash2 fixed 7, 512K BF16 KV, 8 slots | — | 5/5 classes | identical |
 | Muse Glimmer 1.5 30B NVFP4 | 2 | native activations, DFlash2 fixed 7, 512K BF16 KV, 8 slots | — | 5/5 classes | identical |
 | Muse Glimmer 1.5 30B NVFP4 | 4 | native activations, DFlash2 adaptive 1–7, 512K BF16 KV, 8 slots | — | 5/5 classes | identical |
+| NemoChonk Nano Preview MXFP4/MXFP8 | 1 | native activations, 1M FP8 KV, 8 slots, MTP 3 | 9/9 | 5/5 classes | identical |
+| NemoChonk Nano Preview MXFP4/MXFP8 | 2 | native activations, 1M FP8 KV, 8 slots, MTP 3 | 9/9 | 5/5 classes | identical |
+| NemoChonk Nano Preview MXFP4/MXFP8 | 4 | native activations, 1M FP8 KV, 8 slots, MTP 3 | 9/9 | 5/5 classes | identical |
 | MiniMax-M3.1-Flash NVFP4/MXFP8 | 4 | native activations, DSpark adaptive 1/3/5/7, 2M NVFP4 KV, 8 slots | 9/9 | 5/5 classes | identical |
 | GLM-5.3-Flash NVFP4/FP8 | 2 | 160K FP8 KV, 4 slots | 9/9 | 5/5 classes | identical |
 | GLM-5.3-Flash NVFP4/FP8 | 2 | 256K FP8 KV, 2 slots | 3/3 | 5/5 classes | identical |
@@ -1124,6 +1177,7 @@ One row per model/quantization and deployment configuration. **Context length (l
 
 | Checkpoint family | Declared context limit | Extension used in this matrix |
 |---|---|---|
+| NemoChonk Nano 95B A7B Preview | 1,048,576 tokens | None |
 | Muse Glimmer 1.5 30B | 1,048,576 tokens | None. The examples share 524,288 positions. |
 | GLM-5.3 and GLM-5.3-Flash | 1,048,576 tokens | None |
 | Ergo EXL3 3.08 bpw v1 and v2 | 1,048,576 tokens | None |
@@ -1173,6 +1227,9 @@ the other lengths. Decode rates exclude prefill throughout.
 | Muse Glimmer 1.5 30B NVFP4 | 1 | native activations, DFlash2 fixed 7, 512K BF16 KV, 8 slots | 524,288 | 19.271 | 89.74 | 48.2 | 103.34 | 43.3 | 116.55 | 35.9 | 139.22 | 31.7 | 187.08 | 22.7 | 276.09 | 15.4 |
 | Muse Glimmer 1.5 30B NVFP4 | 2 | native activations, DFlash2 fixed 7, 512K BF16 KV, 8 slots | 524,288 | 13.759 | 52.68 | 103.0 | 59.80 | 76.4 | 66.90 | 63.6 | 80.97 | 50.0 | 108.38 | 38.6 | 161.58 | 25.1 |
 | Muse Glimmer 1.5 30B NVFP4 | 4 | native activations, DFlash2 adaptive 1–7, 512K BF16 KV, 8 slots | 524,288 | 10.156 | 30.25 | 172.1 | 35.31 | 133.7 | 39.64 | 108.8 | 48.88 | 74.7 | 66.76 | 63.7 | 99.05 | 42.9 |
+| NemoChonk Nano Preview MXFP4/MXFP8 | 1 | native activations, 1M FP8 KV, 8 slots, MTP 3 | 1,048,576 | 8.600 | 48.62 | 56.4 | 50.34 | 48.2 | 50.57 | 48.5 | 51.38 | 47.7 | 53.64 | 54.6 | 56.71 | 52.9 |
+| NemoChonk Nano Preview MXFP4/MXFP8 | 2 | native activations, 1M FP8 KV, 8 slots, MTP 3 | 1,048,576 | 6.236 | 29.06 | 88.6 | 30.44 | 83.8 | 30.76 | 80.5 | 31.51 | 86.1 | 34.60 | 87.7 | 36.67 | 81.8 |
+| NemoChonk Nano Preview MXFP4/MXFP8 | 4 | native activations, 1M FP8 KV, 8 slots, MTP 3 | 1,048,576 | 5.050 | 17.10 | 152.1 | 18.24 | 135.7 | 18.64 | 129.1 | 19.36 | 127.9 | 21.10 | 137.4 | 24.25 | 128.3 |
 | MiniMax-M3.1-Flash NVFP4/MXFP8 | 4 | native activations, DSpark adaptive 1/3/5/7, 2M NVFP4 KV, 8 slots | 1,048,576 | 27.461 | 89.17 | 84.1 | 100.91 | 57.4 | 101.65 | 52.1 | 115.10 | 47.1 | 137.17 | 40.4 | 173.27 | 32.0 |
 | GLM-5.3-Flash NVFP4/FP8 | 2 | 160K FP8 KV, 4 slots | 163,840 | 29.145 | 60.45 | 41.8 | 62.69 | 39.1 | 62.85 | 37.6 | 63.22 | 38.8 | Limit | Limit | Limit | Limit |
 | GLM-5.3-Flash NVFP4/FP8 | 2 | 256K FP8 KV, 2 slots | 262,144 | 33.915 | 55.09 | 34.0 | 57.24 | 34.3 | 58.80 | 33.4 | 59.63 | 32.6 | 62.62 | 31.3 | Limit | Limit |
@@ -1240,6 +1297,9 @@ Engine prefill seconds at each context bucket, one uncached sample per cell:
 | Muse Glimmer 1.5 30B NVFP4 | 1 | native activations, DFlash2 fixed 7, 512K BF16 KV, 8 slots | 0.130 | 19.271 | 41.411 | 99.515 | 287.246 | 941.396 |
 | Muse Glimmer 1.5 30B NVFP4 | 2 | native activations, DFlash2 fixed 7, 512K BF16 KV, 8 slots | 0.104 | 13.759 | 30.204 | 70.187 | 180.897 | 543.754 |
 | Muse Glimmer 1.5 30B NVFP4 | 4 | native activations, DFlash2 adaptive 1–7, 512K BF16 KV, 8 slots | 0.088 | 10.156 | 21.830 | 49.565 | 123.963 | 330.134 |
+| NemoChonk Nano Preview MXFP4/MXFP8 | 1 | native activations, 1M FP8 KV, 8 slots, MTP 3 | 0.122 | 8.600 | 17.807 | 39.034 | 90.682 | 224.099 |
+| NemoChonk Nano Preview MXFP4/MXFP8 | 2 | native activations, 1M FP8 KV, 8 slots, MTP 3 | 0.080 | 6.236 | 12.853 | 27.669 | 63.338 | 148.879 |
+| NemoChonk Nano Preview MXFP4/MXFP8 | 4 | native activations, 1M FP8 KV, 8 slots, MTP 3 | 0.055 | 5.050 | 10.345 | 21.881 | 48.085 | 108.205 |
 | MiniMax-M3.1-Flash NVFP4/MXFP8 | 4 | native activations, DSpark adaptive 1/3/5/7, 2M NVFP4 KV, 8 slots | 0.405 | 27.461 | 56.879 | 124.481 | 283.052 | 813.238 |
 | GLM-5.3-Flash NVFP4/FP8 | 2 | 160K FP8 KV, 4 slots | 0.253 | 29.145 | 62.934 | 143.432 | Limit | Limit |
 | GLM-5.3-Flash NVFP4/FP8 | 2 | 256K FP8 KV, 2 slots | 0.389 | 33.915 | 72.716 | 162.731 | 395.664 | Limit |

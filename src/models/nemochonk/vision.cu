@@ -64,6 +64,8 @@ void pixtral_merge(const uint16_t* in, uint16_t* out, int cols, int tokens, cuda
 }
 
 struct Vision::Impl {
+  explicit Impl(const Config& c) : cfg(c) {}
+  const Config cfg;
   std::unique_ptr<CublasLtGemm> gemm;
   std::vector<uint8_t> last;
   int cols = 0;
@@ -83,17 +85,17 @@ struct Vision::Impl {
     ff = take<uint16_t>(size_t(patches) * intermediate * 2);
     scores = take<float>(size_t(tile) * heads_v * patches);
     probs = take<uint16_t>(size_t(tile) * heads_v * patches);
-    output = take<uint16_t>(size_t(kPixtralTokens) * hidden);
+    output = take<uint16_t>(size_t(kPixtralTokens) * cfg.hidden);
   }
   ~Impl() { if (base) cudaFree(base); }
 };
 
-size_t Vision::scratch_bytes() {
-  Impl p;
+size_t Vision::scratch_bytes(const Config& cfg) {
+  Impl p(cfg);
   p.layout();
   return p.bytes;
 }
-Vision::Vision() : impl_(std::make_unique<Impl>()) {
+Vision::Vision(const Config& cfg) : impl_(std::make_unique<Impl>(cfg)) {
   impl_->gemm = std::make_unique<CublasLtGemm>();
   impl_->layout();
   DGPP_CUDA_OK(cudaMalloc(&impl_->base, impl_->bytes));
@@ -103,6 +105,7 @@ Vision::~Vision() = default;
 
 const uint16_t* Vision::encode(const ImageInput& image, const Lookup& weight, cudaStream_t stream) {
   auto& p = *impl_;
+  const int hidden = p.cfg.hidden, vision_global = p.cfg.vision_global, vision_first = p.cfg.vision_first;
   const int n = 4 * image.tokens;
   const int cols = image.width / 14;
   if (!image.pixtral || n <= 0 || n > patches || image.rgb.size() != size_t(n) * pixels * 2)

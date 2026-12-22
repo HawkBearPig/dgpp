@@ -18,6 +18,11 @@ Use `reasoning_effort` on chat requests. The template rejects
 The [NemoChonk Flash template](model_cards/NemoChonk-Flash-422B-A24B-Preview.md)
 uses Mistral's consolidated shards and Tekken tokenizer. Allow room for
 a local resident image of about 66 GiB per rank during initial staging.
+The [NemoChonk Nano templates](model_cards/NemoChonk-Nano-95B-A7B-Preview.md)
+use the same file format. Allow 58, 32 or 19 GiB per rank for resident
+images on one, two or four nodes, respectively. Each world size uses a
+separate cache entry. Keep `engine.activations` at `native` and
+`engine.kv_dtype` at `fp8` for both models.
 
 For LoRA adapter loading or access to logits and activations, see
 [runtime adapters and research inference](runtime-adapters.md). Adapter serving
@@ -32,7 +37,7 @@ memory formats with the adapter flag and path added. The guide lists other
 supported settings and compatibility bounds.
 
 Inspection and tensor capture use a separate worker with
-`engine.heretic_research=true`. Inspection reads metadata only; the worker
+`engine.research_tools=true`. Inspection reads metadata only; the worker
 loads the checkpoint on demand across one, two or four nodes. Its launcher
 owns separate process records and research ports. Reserve the participating
 nodes for the worker and stop it before starting a serving deployment there.

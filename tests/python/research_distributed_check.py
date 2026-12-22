@@ -10,7 +10,7 @@ import subprocess
 import sys
 import tempfile
 
-from heretic_worker_check import Client, config_data, check_weight_reads, check_runtime
+from research_worker_check import Client, config_data, check_weight_reads, check_runtime
 from glm_dsa_reference_dump import load_linear, read_safetensors_index
 
 
@@ -22,7 +22,7 @@ def free_port():
 
 @contextlib.contextmanager
 def world(binary, model, count, gpu, mismatch=False):
-    with tempfile.TemporaryDirectory(prefix="heretic-world-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="research-world-") as tmp:
         root = Path(tmp)
         config = config_data(model)
         config["engine"]["runtime_adapters"] = gpu
@@ -47,7 +47,7 @@ def world(binary, model, count, gpu, mismatch=False):
                 rank_binary = binary
                 rank_env = env
                 if mismatch == "environment" and rank == 1:
-                    rank_env = {**env, "DGPP_HERETIC_TEST_MISMATCH": "1"}
+                    rank_env = {**env, "DGPP_RESEARCH_TEST_MISMATCH": "1"}
                 if mismatch == "binary" and rank == 1:
                     rank_binary = str(root / "different-worker")
                     shutil.copy2(binary, rank_binary)

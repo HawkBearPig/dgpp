@@ -1,3 +1,5 @@
+#include <array>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -9,6 +11,7 @@
 #include "models/nemochonk/attention.hpp"
 #include "models/nemochonk/forward.hpp"
 #include "models/nemochonk/loader.hpp"
+#include "serve/checkpoint_asset.hpp"
 #include "serve/nemochonk_frontend.hpp"
 #include "text/tool_grammar.hpp"
 
@@ -17,7 +20,86 @@ void check(bool ok, const char* message) {
   if (!ok) throw std::runtime_error(message);
 }
 
-void check_index_plan() {
+void check_mxfp8() {
+  // Two rows with different scales in every block, including a tie at
+  // each end of the E4M3 mantissa range and saturating values of both signs.
+  constexpr int stride = 256, rows = 2;
+  constexpr float values[] = {0.f, -0.f, 0x1p-9f, -.5f, 1.0625f, 1.1875f, -512.f, 448.f};
+  constexpr uint8_t expected[] = {0x00, 0x80, 0x01, 0xb0, 0x38, 0x3a, 0xfe, 0x7e};
+  std::array<uint16_t, rows * stride> weights;
+  std::array<float, rows * stride / 32> scales;
+  for (int i = 0; i < rows * stride; ++i) {
+    scales[i / 32] = std::ldexp(1.f, i / 32 - 10);
+    weights[i] = dgpp::float_to_bf16_bits(scales[i / 32] * values[i % 8]);
+  }
+  std::array<uint8_t, rows * stride * 33 / 32> packed;
+  for (int world : {1, 2, 4}) {
+    const int cols = stride / world;
+    for (int rank = 0; rank < world; ++rank) {
+      const int start = rank * cols;
+      dgpp::nemo::pack_mxfp8(weights.data() + start, scales.data() + start / 32,
+                             stride, rows, cols, packed.data());
+      for (int i = 0; i < rows * cols; ++i) {
+        const int at = (i / cols) * stride + start + i % cols;
+        check(packed[i] == expected[at % 8], "MXFP8 projection rounding or scale direction");
+        check(packed[rows * cols + i / 32] == 117 + at / 32, "sharded projection scale");
+      }
+    }
+  }
+  for (const float invalid : {0.f, -1.f, 1.5f}) {
+    scales.back() = invalid;
+    try {
+      dgpp::nemo::pack_mxfp8(weights.data(), scales.data(), stride, rows, stride, packed.data());
+    } catch (const std::runtime_error& e) {
+      check(std::string(e.what()).find("qscale_weight") != std::string::npos, "MXFP8 scale error");
+      continue;
+    }
+    throw std::runtime_error("invalid MXFP8 scale accepted");
+  }
+}
+
+void check_nano_layout() {
+  using namespace dgpp::nemo;
+  const auto doc = dgpp::minijson::parse(
+      R"({"dim":3072,"n_layers":72,"gdp":{},"dsa":{},"moe":{},"hybrid_layer_pattern":"M"})");
+  const auto arch = dgpp::detect_architecture(doc.root);
+  check(arch == dgpp::ModelArchitecture::NemoChonkNano &&
+            std::string(dgpp::model_architecture_name(arch)) == "nemochonk_nano", "Nano detection");
+  // From the four consolidated shard headers, after conversion and 16-byte alignment.
+  struct Placement {
+    int world;
+    size_t target, draft;
+  };
+  for (const auto [world, target, draft] : {Placement{1, 56717421392ull, 1799335936},
+                                           Placement{2, 29356812112ull, 908013568},
+                                           Placement{4, 15676506960ull, 462352384}}) {
+    const auto cfg = Config::nano_config(world);
+    check(cfg.recurrent_layers == 32 && cfg.sparse_layers == 8 && cfg.moe_layers == 28, "Nano pattern");
+    check(cfg.heads * world == 24 && cfg.sparse_heads * world == 16 && cfg.index_heads == 4,
+          "Nano head placement");
+    check(cfg.state_bytes() * world == 32 * 24 * (128 * 64 * 4 + 704 * 3 * 2), "Nano state placement");
+    check(resident_bytes(cfg) == target && layout(cfg.draft, cfg).bytes == draft &&
+              vision_bytes(cfg) == 3339231232ull, "Nano weight placement");
+    size_t tensors = 0;
+    for (int i = 0; i <= cfg.vision_global; ++i) {
+      const auto l = layout(i, cfg);
+      tensors += l.tensors.size();
+      for (size_t j = 0; j < l.tensors.size(); ++j) {
+        const auto& b = l.tensors[j];
+        if (!b.mxfp8) continue;
+        const auto& scale = l.tensors.at(++j);
+        check(b.dtype == dgpp::DType::BF16 && scale.dtype == dgpp::DType::F32 && scale.mxfp8 &&
+                  scale.offset == b.offset + b.bytes() && scale.local_rows() == b.local_rows() &&
+                  scale.local_cols() * 32 == b.local_cols() && scale.placement == b.placement,
+              "misaligned MXFP8 projection pair");
+      }
+    }
+    check(tensors == 60861, "incomplete Nano binding table");
+  }
+  check_mxfp8();
+}
+
+void check_index_plan(int world) {
   using namespace dgpp::nemo;
   struct Stripes : dgpp::BoundaryReducer {
     void reduce(uint16_t*, int, int) override {}
@@ -36,8 +118,8 @@ void check_index_plan() {
   run.num_spans = 6;
   run.decode_spans = 1;
   std::vector<int> visits(run.T);
-  for (int rank = 0; rank < ranks; ++rank) {
-    IndexPlan plan(run, &bus, rank);
+  for (int rank = 0; rank < world; ++rank) {
+    IndexPlan plan(run, &bus, rank, world);
     check(plan.shards.size() == 2, "index span eligibility");
     const auto& a = plan.shards[0];
     const auto& b = plan.shards[1];
@@ -46,7 +128,7 @@ void check_index_plan() {
     for (const auto& shard : plan.shards)
       for (const auto& range : shard.owned)
         for (int i = range.first; i < range.first + range.rows; ++i) {
-          check(bus.gather_owner(i - shard.first, shard.rows, shard.words, ranks) == rank, "index stripe owner");
+          check(bus.gather_owner(i - shard.first, shard.rows, shard.words, world) == rank, "index stripe owner");
           ++visits.at(i);
         }
   }
@@ -55,13 +137,13 @@ void check_index_plan() {
   run = {};
   run.pos0 = 8192;
   run.T = 1024;
-  check(IndexPlan(run, &bus, 0).shards.size() == 1, "scalar index plan");
-  check(IndexPlan(run, nullptr, 0).shards.empty(), "index without transport");
+  check(IndexPlan(run, &bus, 0, world).shards.size() == 1, "scalar index plan");
+  check(IndexPlan(run, nullptr, 0, world).shards.empty(), "index without transport");
   run.decode = true;
-  check(IndexPlan(run, &bus, 0).shards.empty(), "decode must stay local");
+  check(IndexPlan(run, &bus, 0, world).shards.empty(), "decode must stay local");
   run.decode = false;
   run.capture = true;
-  check(IndexPlan(run, &bus, 0).shards.empty(), "capture must stay local");
+  check(IndexPlan(run, &bus, 0, world).shards.empty(), "capture must stay local");
 }
 
 void check_tools(const dgpp::text::Tokenizer& tok) {
@@ -103,7 +185,12 @@ void check_tools(const dgpp::text::Tokenizer& tok) {
 }  // namespace
 
 int main(int argc, char** argv) try {
-  check_index_plan();
+  if (argc == 2 && std::string_view(argv[1]) == "--layout") {
+    check_nano_layout();
+    return 0;
+  }
+  check_index_plan(2);
+  check_index_plan(4);
   using Flash = dgpp::nemo::Model;
   static_assert(Flash::graph_node_bound(32, 3) == 240);
   static_assert(Flash::graph_node_bound(24, 7) == 243);
@@ -130,23 +217,34 @@ int main(int argc, char** argv) try {
   Flash::set_prefill_chunk_tokens(chunk);
   namespace nemo = dgpp::nemo;
   std::string error;
-  const auto path = dgpp::hf::model_dir("mistralai/NemoChonk-Flash-422B-A24B-Preview", &error);
+  const bool nano = argc == 3 && std::string_view(argv[2]) == "--nano";
+  check(argc == 2 || nano, "expected prompt fixture and optional --nano");
+  const auto path = dgpp::hf::model_dir(nano ? "mistralai/NemoChonk-Nano-95B-A7B-Preview"
+                                            : "mistralai/NemoChonk-Flash-422B-A24B-Preview", &error);
   if (path.empty()) {
     std::fprintf(stderr, "NemoChonk: %s\n", error.c_str());
     return 2;
   }
-  check(argc == 2, "expected prompt fixture");
-  check(dgpp::detect_architecture_file(path) == dgpp::ModelArchitecture::NemoChonkFlash, "checkpoint detection");
-  nemo::validate(path, 4);
+  const auto arch = nano ? dgpp::ModelArchitecture::NemoChonkNano : dgpp::ModelArchitecture::NemoChonkFlash;
+  check(dgpp::detect_architecture_file(path) == arch, "checkpoint detection");
+  if (nano) {
+    for (int world : {1, 2, 4}) {
+      const auto cfg = nemo::validate(path, world);
+      check(cfg.nano && cfg.ranks == world && cfg.inner * world == 4096, "Nano placement");
+    }
+  } else {
+    check(!nemo::validate(path, 4).nano, "Flash placement");
+    check(nemo::resident_bytes() == 65560902032ull, "unexpected Flash placement");
+  }
   bool rejected = false;
   try {
-    nemo::validate(path, 2);
+    nemo::validate(path, nano ? 3 : 2);
   } catch (const std::invalid_argument&) {
     rejected = true;
   }
-  check(rejected, "two-way placement must fail");
-  check(nemo::resident_bytes() == 65560902032ull, "unexpected placement");
-  const auto tok = dgpp::text::Tokenizer::load(path + "/tekken.json", 256);
+  check(rejected, "unsupported placement accepted");
+  const auto tokenizer = dgpp::serve::checkpoint_text_asset(path, "tokenizer.json");
+  const auto tok = dgpp::text::Tokenizer::load(tokenizer.string(), 256);
   const dgpp::serve::NemoChonkFrontend frontend(&tok);
   std::ifstream file(argv[1]);
   std::string line;

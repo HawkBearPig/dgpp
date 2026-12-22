@@ -8,7 +8,7 @@ import subprocess
 import sys
 import tempfile
 
-from heretic_worker_check import Client, config_data
+from research_worker_check import Client, config_data
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -16,7 +16,7 @@ import cluster_process
 
 
 def check(binary, metadata):
-    with tempfile.TemporaryDirectory(prefix="heretic-launcher-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="research-launcher-") as tmp:
         root = Path(tmp)
         model = root / "model"
         model.mkdir()
@@ -32,26 +32,26 @@ def check(binary, metadata):
             if mode == "no_swap":
                 run_env["DGPP_NO_SWAP"] = "1"
             data = config_data(model)
-            data["engine"]["heretic_research"] = mode != "disabled"
+            data["engine"]["research_tools"] = mode != "disabled"
             config.write_text(json.dumps(data))
             parent, child = socket.socketpair()
             parent.settimeout(15)
             with tempfile.TemporaryFile() as logs:
-                proc = subprocess.Popen([sys.executable, str(ROOT / "scripts/dgpp-heretic-cluster"),
+                proc = subprocess.Popen([sys.executable, str(ROOT / "scripts/dgpp-research-cluster"),
                     "--config", str(config), "--control-fd", str(child.fileno()), "--worker-binary", binary],
                     pass_fds=(child.fileno(),), env=run_env, stdout=logs, stderr=logs)
                 child.close()
                 try:
                     if mode in ("disabled", "no_swap"):
                         assert proc.wait(timeout=10) != 0
-                        assert not list(log_dir.glob("heretic/*/r0.state.json"))
+                        assert not list(log_dir.glob("research/*/r0.state.json"))
                         logs.seek(0)
                         message = logs.read().decode()
                         assert ("disabled" if mode == "disabled" else "DGPP_NO_SWAP=0") in message, message
                         continue
                     client = Client(parent)
                     assert client.call("describe")[0]["catalog"]["world"] == 1
-                    states = list(log_dir.glob("heretic/*/r0.state.json"))
+                    states = list(log_dir.glob("research/*/r0.state.json"))
                     assert len(states) == 1 and cluster_process.running(states[0])
                     if mode == "close":
                         client.call("close")

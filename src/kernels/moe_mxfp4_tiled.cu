@@ -4,6 +4,7 @@
 #include "common/dtypes.hpp"
 #include "kernels/fp8_gemv.cuh"
 #include "kernels/moe_mxfp4.hpp"
+#include "kernels/moe_latent.cuh"
 #include "kernels/moe_activation.cuh"
 #include "kernels/pdl.cuh"
 
@@ -379,13 +380,16 @@ void launch_mxfp4_retile(const MoeExpertView* views, int experts, bool restore,
     convert.template operator()<false>();
 }
 
-void launch_mxfp4_retile_latent(const MoeExpertView* views, int experts, cudaStream_t stream) {
+void launch_mxfp4_retile_latent(const MoeExpertView* views, int experts, cudaStream_t stream,
+                                int latent, int inner) {
   if (!views || experts <= 0 || experts > 512)
     throw std::invalid_argument("MXFP4: invalid latent expert table");
-  retile_kernel<1536, false, 0><<<dim3(1792 / 16, experts), 256, 0, stream>>>(views);
-  DGPP_CUDA_OK(cudaGetLastError());
-  retile_kernel<1792, false, 1><<<dim3(1536 / 16, experts), 256, 0, stream>>>(views);
-  DGPP_CUDA_OK(cudaGetLastError());
+  dispatch_latent_expert(latent, inner, [&]<int Latent, int Inner>() {
+    retile_kernel<Latent, false, 0><<<dim3(Inner / 16, experts), 256, 0, stream>>>(views);
+    DGPP_CUDA_OK(cudaGetLastError());
+    retile_kernel<Inner, false, 1><<<dim3(Latent / 16, experts), 256, 0, stream>>>(views);
+    DGPP_CUDA_OK(cudaGetLastError());
+  });
 }
 
 void launch_mxfp4_pack_scales(const MoeExpertView* views, int experts, uint8_t* packed, cudaStream_t stream) {

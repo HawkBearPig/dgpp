@@ -277,6 +277,30 @@ def serving_fixture(delayed, isolation_change=None, require_default_thinking=Fal
 
 
 class TimedLoadCliTest(unittest.TestCase):
+    def test_nano_completion_starts_at_visible_answer(self):
+        model = "mistralai/NemoChonk-Nano-95B-A7B-Preview"
+        client = timed_load.serve_load
+        task = client.CLASSES["prose"][0]
+        with serving_fixture(False, require_default_thinking=True) as (port, state):
+            result = {}
+            client.stream_one("127.0.0.1", port, model, task, 256, False, result, prompt_class="prose")
+            body, = state["requests"]
+            self.assertEqual(body["prompt"],
+                             f"[INST]{task}\n\nWrite at least 500 words.[/INST][THINK][/THINK]")
+            self.assertEqual(body["max_tokens"], 256)
+            self.assertNotIn("stop", body)
+            text = "Answer.[INST]Another turn.[/INST]"
+            with self.assertRaisesRegex(RuntimeError, "another turn"):
+                client.check_class_output("prose", dict(result, content=text, text=text))
+            self.assertEqual(client.completion_prompt("math", task, model), body["prompt"])
+            self.assertEqual(client.completion_prompt("json", task, model), client.completion_prompt("json", task))
+            chat = client.completion_prompt("chat", task, model)
+            self.assertIn("at least 500 words", chat)
+            self.assertTrue(chat.endswith(f"{task}\n\n## Detailed explanation\n\n"))
+            code = client.completion_prompt("code", task, model)
+            self.assertIn(f"{task} Start with a function or class definition", code)
+            self.assertTrue(code.endswith("from __future__ import annotations\n\n"))
+
     def test_glimmer_fallback_prefills_a_visible_recipient(self):
         client = timed_load.serve_load
         for model in client.GLIMMER_MODELS:

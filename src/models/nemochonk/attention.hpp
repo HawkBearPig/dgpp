@@ -34,7 +34,7 @@ struct IndexPlan {
   std::vector<IndexShard> shards;
 
   IndexPlan() = default;
-  IndexPlan(const RowRun& run, BoundaryReducer* reducer, int rank) : boundary(reducer) {
+  IndexPlan(const RowRun& run, BoundaryReducer* reducer, int rank, int world = ranks) : boundary(reducer) {
     if (run.decode || run.capture || !boundary || run.T < 512) return;
     bus = boundary->prefill_shards();
     if (!bus) return;
@@ -51,7 +51,7 @@ struct IndexPlan {
       if (!bus->gather_dealt(rows, words)) continue;
       auto& shard = shards.emplace_back(IndexShard{start, rows, words, {}});
       for (int t = 0; t < rows; ++t) {
-        if (bus->gather_owner(t, rows, words, ranks) != rank) continue;
+        if (bus->gather_owner(t, rows, words, world) != rank) continue;
         auto& own = shard.owned;
         if (own.empty() || own.back().first + own.back().rows != start + t)
           own.push_back({start + t, 1});
@@ -62,28 +62,54 @@ struct IndexPlan {
   }
 };
 
+// During a warp prefill the split-attention output can hold one
+// contiguous request's visible BF16 cache and the temporary page map.
+constexpr size_t staged_prefill_floats(int visible, int rows) {
+  return size_t(visible) * 256 + 1 + rows;
+}
+
+inline int stage_visible_tokens(int64_t pos, int rows, size_t scratch_floats) {
+  // A sparse walk over a large BF16 prefix eventually costs more than
+  // decoding selected FP8 rows in the warp. Short tails also need enough
+  // queries to amortize converting the entire prefix.
+  const int limit = rows >= 4096 ? 131072 : 65536;
+  if (pos < 0 || pos > limit - rows) return 0;
+  const int visible = int(pos) + rows;
+  if (visible > 128 * rows || staged_prefill_floats(visible, rows) > scratch_floats) return 0;
+  return visible;
+}
+
 // The split and warp kernels round softmax partials at different points.
 // Choose once per request span before coalescing adjacent compatible spans.
-// Otherwise two short prompts can cross the threshold only when paired.
+// A staged prefix belongs to a single request and uses its own page table.
 template <class Visit>
-void attention_groups(const RowRun& run, Visit&& visit) {
+void attention_groups(const RowRun& run, size_t scratch_floats, Visit&& visit) {
   constexpr int warp_rows = 128;
   if (!run.num_spans) {
-    visit(0, run.T, !run.decode && run.T >= warp_rows);
+    const bool warp = !run.decode && run.T >= warp_rows;
+    visit(0, run.T, warp, warp ? stage_visible_tokens(run.pos0, run.T, scratch_floats) : 0);
     return;
   }
   int first = 0, rows = 0;
   bool warp = false;
   for (int i = 0; i < run.num_spans; ++i) {
-    const bool next = i >= run.decode_spans && run.span_lens[i] >= warp_rows;
-    if (rows && warp != next) {
-      visit(first, rows, warp);
+    const int count = run.span_lens[i];
+    const bool next = i >= run.decode_spans && count >= warp_rows;
+    const int visible = next && scratch_floats && !run.decode
+        ? stage_visible_tokens(run.span_pos0[i], count, scratch_floats) : 0;
+    if (rows && (visible || warp != next)) {
+      visit(first, rows, warp, 0);
       first += rows;
       rows = 0;
     }
-    rows += run.span_lens[i];
-    warp = next;
+    if (visible) {
+      visit(first, count, true, visible);
+      first += count;
+    } else {
+      rows += count;
+      warp = next;
+    }
   }
-  if (rows) visit(first, rows, warp);
+  if (rows) visit(first, rows, warp, 0);
 }
 }  // namespace dgpp::nemo

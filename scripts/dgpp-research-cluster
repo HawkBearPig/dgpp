@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Own an opt-in Heretic worker world; accepts the native owner's socket FD.
+"""Own an opt-in research worker world; accepts the native owner's socket FD.
 
 Uses the serving launcher's site resolver and process-identity helper, with a
 unique research namespace. Does not stop or modify any serving deployment.
@@ -32,8 +32,8 @@ def checked(argv, timeout=60):
 def run(args):
     # Gate before SSH, staging, binding ports, or starting any child.
     source = json.loads(Path(args.config).read_text())
-    if source.get("engine", {}).get("heretic_research") is not True:
-        raise ValueError("Heretic research is disabled; set engine.heretic_research=true")
+    if source.get("engine", {}).get("research_tools") is not True:
+        raise ValueError("DGPP research is disabled. Set engine.research_tools=true")
     cfg = resolve_config(args.config)
     if len(cfg["nodes"]) not in (1, 2, 4):
         raise ValueError("research requires 1, 2 or 4 nodes")
@@ -44,13 +44,13 @@ def run(args):
         raise ValueError(f"build the worker first: {binary}")
     token = uuid.uuid4().hex
     log_base = Path(settings()["DGPP_LOG_DIR"]).expanduser()
-    directory = log_base / "heretic" / token
+    directory = log_base / "research" / token
     directory.mkdir(parents=True)
-    stage = f"/tmp/dgpp-heretic-{token}"
+    stage = f"/tmp/dgpp-research-{token}"
     resolved = directory / "cluster.json"
     resolved.write_text(json.dumps(server_config(cfg), sort_keys=True, indent=2) + "\n")
     (directory / "deployment.path").write_text(str(Path(args.config).resolve()) + "\n")
-    print(f"Heretic research run: {directory}", file=sys.stderr, flush=True)
+    print(f"Research worker logs at {directory}", file=sys.stderr, flush=True)
     peers = list(enumerate(cfg["nodes"]))[1:]
     state = directory / "r0.state.json"
     head = None
@@ -137,14 +137,14 @@ def run(args):
             list(pool.map(cleanup_peer, staged))
         audits = [directory / f"r{rank}.ops" for rank in range(len(cfg["nodes"]))]
         if all(p.exists() and p.stat().st_size for p in audits) and len({p.read_bytes() for p in audits}) == 1:
-            print("Heretic operation streams agree across all ranks", file=sys.stderr)
+            print("Research worker operation streams agree across all ranks", file=sys.stderr)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", required=True)
     parser.add_argument("--control-fd", required=True, type=int)
-    parser.add_argument("--worker-binary", default=str(ROOT / "build-release/dgpp-heretic-worker"))
+    parser.add_argument("--worker-binary", default=str(ROOT / "build-release/dgpp-research-worker"))
     args = parser.parse_args()
     return run(args)
 
@@ -153,5 +153,5 @@ if __name__ == "__main__":
     try:
         raise SystemExit(main())
     except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
-        print(f"Heretic cluster: {error}", file=sys.stderr)
+        print(f"dgpp-research-cluster: {error}", file=sys.stderr)
         raise SystemExit(1)

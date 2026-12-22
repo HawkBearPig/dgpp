@@ -3,6 +3,27 @@
 The history by milestone. `PLAN.md` has the milestones' exit gates;
 project procedures and design guidance live in `docs/`.
 
+## v0.4.14 — 2026-12-22
+
+- Add [NemoChonk Nano 95B A7B Preview](docs/model_cards/NemoChonk-Nano-95B-A7B-Preview.md)
+  on one, two and four GB10 nodes. Read the four Mistral shards directly
+  and serve text, images and tools with the bundled three-token draft.
+- Reduce Nano prefill time by reusing expert weights, staging sparse
+  attention data and pairing recurrent updates and index queries.
+  [Cold 32K prefill](docs/model_cards/NemoChonk-Nano-95B-A7B-Preview.md#cold-prefill)
+  took 9.083, 6.530 and 5.274 seconds on one, two and four Sparks.
+- Rename the [research tools](docs/research-inference.md) and their
+  opt-in key. Update research configs to use `engine.research_tools`
+  and clients to use `dgpp-research-inspect`, `dgpp-research-worker` or
+  `scripts/dgpp-research-cluster`. The schema identifiers are now
+  `dgpp.research.targets` and `dgpp.research.rpc`. Existing adapter files
+  and the `engine.runtime_adapters` setting are unchanged.
+- Speed up Qwen4 sparse prefill and single-node startup. Add an opt-in
+  [FP8 batch parity mode](docs/model_cards/Qwen4-35B-A3B-FP8.md) for
+  consistent reduction order as the batch width changes.
+- Account for traffic forwarded across multiple links when pacing bulk
+  transfers on four- and five-node switchless rings.
+
 ## v0.4.13 — 2026-12-20
 
 - Serve [Muse Glimmer 1.5 30B NVFP4A16 Hybrid](docs/model_cards/Muse-Glimmer-1.5-30B-NVFP4.md#nvfp4a16-hybrid)

@@ -10,7 +10,7 @@ import tempfile
 
 def main():
     binary, fixture = sys.argv[1:]
-    with tempfile.TemporaryDirectory(prefix="dgpp-heretic-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="dgpp-research-") as tmp:
         model = Path(tmp) / 'model with "quotes"'
         model.mkdir()
         (model / "config.json").write_text(Path(fixture).read_text())
@@ -26,18 +26,18 @@ def main():
             )
 
         for flag in (None, False):
-            cluster["engine"] = {} if flag is None else {"heretic_research": flag}
+            cluster["engine"] = {} if flag is None else {"research_tools": flag}
             result = run()
             assert result.returncode != 0 and not result.stdout
-            assert "engine.heretic_research=true" in result.stderr, result.stderr
+            assert "engine.research_tools=true" in result.stderr, result.stderr
 
-        cluster["engine"] = {"heretic_research": True}
+        cluster["engine"] = {"research_tools": True}
         all_ranks = []
         for rank in range(4):
             result = run(str(rank))
             assert result.returncode == 0, result.stderr
             data = json.loads(result.stdout)
-            assert data["schema"] == "dgpp.heretic.targets" and data["version"] == 1
+            assert data["schema"] == "dgpp.research.targets" and data["version"] == 1
             assert data["capabilities"] == ["describe_targets"]
             assert data["checkpoint"] == str(model) and data["model"] == str(model)
             assert data["world"] == 4 and data["rank"] == rank
@@ -54,11 +54,11 @@ def main():
             assert result.returncode != 0 and "--rank" in result.stderr, result.stderr
 
         cluster["model"] = str(Path(tmp) / "missing-checkpoint")
-        cluster["engine"]["heretic_research"] = False
+        cluster["engine"]["research_tools"] = False
         result = run()
         assert "research is disabled" in result.stderr, "flag must be checked before checkpoint access"
 
-    print("Heretic discovery: opt-in, metadata-only loading, JSON, four rank slices, and errors passed")
+    print("Projection discovery: opt-in, metadata-only loading, JSON, four rank slices, and errors passed")
 
 
 if __name__ == "__main__":

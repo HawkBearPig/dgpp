@@ -7,6 +7,8 @@
 #include "common/cuda_check.hpp"
 #include "kernels/mxfp8_scale.cuh"
 #include "kernels/pdl.cuh"
+#include "kernels/qsa.hpp"
+#include "kernels/qsa_fp8_decode.cuh"
 
 namespace dgpp::nemo {
 namespace {
@@ -97,7 +99,7 @@ __global__ void norm_kernel(const B* x, const B* read, const B* weight, const B*
 // Keep the updated BF16 residual in registers through the next read.
 // One block owns all three streams of a token, including both readers
 // at a mixer. At prefill sizes each lane handles two adjacent columns.
-template <int Readers, int Pack>
+template <int Readers, int Pack, int hidden>
 __global__ void transition_kernel(B* __restrict__ x, const B* __restrict__ update, const B* __restrict__ extra,
                                    const B* write, const B* retention, WideRead a, WideRead b) {
   dgpp_pdl_wait();
@@ -180,17 +182,18 @@ __global__ void transition_kernel(B* __restrict__ x, const B* __restrict__ updat
 }
 
 // A gather carries one contiguous [rows, hidden / ranks] array per rank.
+template <int hidden>
 __device__ __forceinline__ int column_index(int d) {
   constexpr int quarter = hidden / ranks;
   return (d / quarter * gridDim.y + blockIdx.y) * quarter + d % quarter;
 }
 
-template <bool RankMajor>
+template <bool RankMajor, int hidden>
 __global__ void write_kernel(B* residual, const B* update, const B* extra, const B* write, const B* retention) {
   dgpp_pdl_wait();
   const int d = blockIdx.x * 256 + threadIdx.x;
   const int i = blockIdx.y * hidden + d;
-  const int j = RankMajor ? column_index(d) : i;
+  const int j = RankMajor ? column_index<hidden>(d) : i;
   const float u = f(update[i]) + (extra ? f(extra[j]) : 0.f);
 #pragma unroll
   for (int s = 0; s < 3; ++s) {
@@ -209,13 +212,14 @@ __global__ void relu_kernel(B* x, int count) {
 }
 
 // Bias affects membership only. Route weights use the original logits.
-template <bool RankMajor>
+template <bool RankMajor, bool ScoreBias>
 __global__ void route_kernel(const float* logits, const float* bias, int32_t* ids, float* weights,
                              uint8_t* codes, uint8_t* scales) {
   dgpp_pdl_wait();
   __shared__ int winners[16];
   __shared__ float scores[routes];
   const int tid = threadIdx.x, lane = tid & 31;
+  constexpr int latent = ScoreBias ? nano_latent : flash.latent;
   constexpr int gate = experts / ranks, down = latent / ranks;
   const int row = blockIdx.x, rows = gridDim.x;
   const int stride = rows * (gate * 2 + down);
@@ -235,7 +239,7 @@ __global__ void route_kernel(const float* logits, const float* bias, int32_t* id
   }
   const int i = RankMajor ? (tid / gate) * (stride / 2) + row * gate + tid % gate : row * experts + tid;
   const float logit = logits[i];
-  float key = logit + bias[tid];
+  float key = (ScoreBias ? sigmoid(logit) : logit) + bias[tid];
   for (int r = 0; r < routes; ++r) {
     const float best = reduce_block<true>(key);
     const unsigned tied = __ballot_sync(0xffffffff, key == best);
@@ -262,6 +266,7 @@ __global__ void combine_kernel(const float* x, const float* weights, const int32
                                const int64_t* pos, B* out, RouteCounts* counts, const int32_t* tiles) {
   dgpp_pdl_wait();
   const int col = blockIdx.x * 256 + threadIdx.x, t = blockIdx.y;
+  const int latent = gridDim.x * 256;
   if constexpr (Count) {
     // One writer. Each MoE joins its consumer before the next layer.
     if (!col && !t) {
@@ -283,7 +288,14 @@ __global__ void combine_kernel(const float* x, const float* weights, const int32
 // Each span owns its convolution history. K and V store the three
 // Householder vectors consecutively within each head.
 constexpr int tile_tokens = 8;
-template <bool Tiled>
+// The number of heads per rank identifies the four supported placements.
+template <int Heads>
+__device__ __forceinline__ auto& gdp_state(void* base, int slot) {
+  constexpr int layers_per_slot = Heads == flash.heads ? flash.recurrent_layers : Config::nano_config(1).recurrent_layers;
+  return static_cast<GdpStateOf<Heads>*>(base)[slot * layers_per_slot];
+}
+
+template <bool Tiled, int heads>
 __global__ void conv_kernel(Batch b, Gdp g) {
   dgpp_pdl_wait();
   const int first = b.spans[2 * blockIdx.y], count = b.spans[2 * blockIdx.y + 1];
@@ -296,7 +308,7 @@ __global__ void conv_kernel(Batch b, Gdp g) {
   const int offset = channel < q ? channel : channel < q + k ? channel - q : channel - q - k;
   const B* filter = (channel < q ? g.cq : channel < q + k ? g.ck : g.cv) + offset * 4;
   B* x = (channel < q ? g.q : channel < q + k ? g.k : g.v) + offset;
-  auto& h = g.state[b.ids[first] * recurrent_layers].history;
+  auto& h = gdp_state<heads>(g.state, b.ids[first]).history;
   const int start = first + begin;
   B a = begin ? x[(start - 3) * dim] : h[0][channel];
   B c = begin ? x[(start - 2) * dim] : h[1][channel];
@@ -317,7 +329,7 @@ __global__ void conv_kernel(Batch b, Gdp g) {
       g.filtered_v[t * dim + offset] = y;
     }
     if (t < b.save) {
-      auto& history = g.saved[t * recurrent_layers].history;
+      auto& history = gdp_state<heads>(g.saved, t).history;
       history[0][channel] = a;
       history[1][channel] = c;
       history[2][channel] = d;
@@ -332,6 +344,7 @@ __global__ void conv_kernel(Batch b, Gdp g) {
   h[2][channel] = d;
 }
 
+template <int heads>
 __global__ void commit_history_kernel(Batch b, Gdp g) {
   dgpp_pdl_wait();
   const int first = b.spans[2 * blockIdx.y], count = b.spans[2 * blockIdx.y + 1];
@@ -341,7 +354,7 @@ __global__ void commit_history_kernel(Batch b, Gdp g) {
   const int dim = channel < q ? q : channel < q + k ? k : v;
   const int offset = channel < q ? channel : channel < q + k ? channel - q : channel - q - k;
   const B* x = (channel < q ? g.q : channel < q + k ? g.k : g.v) + offset;
-  auto& h = g.state[b.ids[first] * recurrent_layers].history;
+  auto& h = gdp_state<heads>(g.state, b.ids[first]).history;
 #pragma unroll
   for (int j = 0; j < 3; ++j) {
     const int i = count + j;
@@ -350,6 +363,7 @@ __global__ void commit_history_kernel(Batch b, Gdp g) {
 }
 
 // All 64 value lanes share the decay and the three update strengths.
+template <int heads>
 __global__ void coefficient_kernel(Gdp g, int count) {
   dgpp_pdl_wait();
   const int i = blockIdx.x * 128 + threadIdx.x;
@@ -358,16 +372,19 @@ __global__ void coefficient_kernel(Gdp g, int count) {
   const B* row = g.beta_decay ? g.beta_decay + (i / heads) * 3 * heads
                               : g.gate + (i / heads) * 68 * heads + heads * 64;
   const float z = f(g.beta_decay ? g.beta_decay[3 * count + i] : row[3 * heads + h]) + f(g.bias[h]);
-  const float decay = expf(fmaxf(-20.f, -expf(f(g.a_log[h])) * (z > 20.f ? z : log1pf(expf(z)))));
+  const float log_decay = -expf(f(g.a_log[h])) * (z > 20.f ? z : log1pf(expf(z)));
+  const float decay = expf(heads == flash.heads ? fmaxf(-20.f, log_decay) : log_decay);
   g.coefficients[i] = make_float4(decay, sigmoid(f(row[h * 3])), sigmoid(f(row[h * 3 + 1])),
                                   sigmoid(f(row[h * 3 + 2])));
 }
 
 struct RecurInput {
   float4 q, k[3], coeff;
-  B val[3];
+  // Keep adjacent BF16 values packed through the two-token lookahead.
+  uint32_t val[3];
 };
 
+template <int heads, int Columns>
 __device__ __forceinline__ RecurInput load_input(const Gdp& g, int t, int h, int v, int lane) {
   const int th = t * heads + h;
   const auto* x = reinterpret_cast<const float4*>(g.qk + t * heads * 512) + lane;
@@ -377,61 +394,82 @@ __device__ __forceinline__ RecurInput load_input(const Gdp& g, int t, int h, int
 #pragma unroll
   for (int i = 0; i < 3; ++i) {
     a.k[i] = __ldg(x + (heads + h * 3 + i) * 32);
-    a.val[i] = __ldg(g.filtered_v + (th * 3 + i) * 64 + v);
+    const auto* src = g.filtered_v + (th * 3 + i) * 64 + v;
+    if constexpr (Columns == 2) a.val[i] = __ldg(reinterpret_cast<const uint32_t*>(src));
+    else a.val[i] = __ldg(src);
   }
   return a;
 }
 
-// One warp owns a column of the state. Decay once, apply three rank-one
-// corrections in order, then query the updated matrix.
-template <bool Pipeline>
+// Adjacent state columns share all four dot-product inputs. Keep each
+// column's warp reduction and the order of its three corrections intact.
+template <bool Pipeline, int heads, int Columns = 1>
 __global__ void recur_kernel(Batch b, Gdp g, B* out) {
   dgpp_pdl_wait();
   const int first = b.spans[2 * blockIdx.y], count = b.spans[2 * blockIdx.y + 1];
   if (!count || b.pos[first] < 0) return;
-  const int h = blockIdx.x / 8, v = (blockIdx.x % 8) * 8 + threadIdx.x / 32;
+  constexpr int blocks = 64 / (8 * Columns);
+  const int h = blockIdx.x / blocks, v = ((blockIdx.x % blocks) * 8 + threadIdx.x / 32) * Columns;
   const int lane = threadIdx.x % 32;
-  auto* state = g.state[b.ids[first] * recurrent_layers].matrix[h][v];
-  float4 s = reinterpret_cast<float4*>(state)[lane];
+  auto& state = gdp_state<heads>(g.state, b.ids[first]).matrix[h];
+  float4 column[Columns];
+#pragma unroll
+  for (int j = 0; j < Columns; ++j) column[j] = reinterpret_cast<float4*>(state[v + j])[lane];
   RecurInput next, next2;
   if constexpr (Pipeline) {
-    next = load_input(g, first, h, v, lane);
-    next2 = count > 1 && b.pos[first + 1] >= 0 ? load_input(g, first + 1, h, v, lane) : next;
+    next = load_input<heads, Columns>(g, first, h, v, lane);
+    next2 = count > 1 && b.pos[first + 1] >= 0 ? load_input<heads, Columns>(g, first + 1, h, v, lane) : next;
   }
   for (int t = first; t < first + count; ++t) {
     if (b.pos[t] < 0) break;
     const int th = t * heads + h;
-    const auto cur = Pipeline ? next : load_input(g, t, h, v, lane);
+    const auto cur = Pipeline ? next : load_input<heads, Columns>(g, t, h, v, lane);
     // Read two tokens ahead while the three dependent updates run.
     if constexpr (Pipeline) {
       next = next2;
-      if (t + 2 < first + count && b.pos[t + 2] >= 0) next2 = load_input(g, t + 2, h, v, lane);
+      if (t + 2 < first + count && b.pos[t + 2] >= 0) next2 = load_input<heads, Columns>(g, t + 2, h, v, lane);
     }
     const auto coeff = cur.coeff;
     const float decay = coeff.x;
     const float beta[] = {coeff.y, coeff.z, coeff.w};
-    s.x *= decay;
-    s.y *= decay;
-    s.z *= decay;
-    s.w *= decay;
+#pragma unroll
+    for (int j = 0; j < Columns; ++j) {
+      auto& s = column[j];
+      s.x *= decay;
+      s.y *= decay;
+      s.z *= decay;
+      s.w *= decay;
+    }
 #pragma unroll
     for (int i = 0; i < 3; ++i) {
       const float4 k = cur.k[i];
-      const float dot = reduce_warp(s.x * k.x + s.y * k.y + s.z * k.z + s.w * k.w);
-      const float delta = (f(cur.val[i]) - dot) * beta[i];
-      s.x += delta * k.x;
-      s.y += delta * k.y;
-      s.z += delta * k.z;
-      s.w += delta * k.w;
+#pragma unroll
+      for (int j = 0; j < Columns; ++j) {
+        auto& s = column[j];
+        const float dot = reduce_warp(s.x * k.x + s.y * k.y + s.z * k.z + s.w * k.w);
+        const float delta = (f(B(cur.val[i] >> (16 * j))) - dot) * beta[i];
+        s.x += delta * k.x;
+        s.y += delta * k.y;
+        s.z += delta * k.z;
+        s.w += delta * k.w;
+      }
     }
     const float4 u = cur.q;
-    const float value = reduce_warp(s.x * u.x + s.y * u.y + s.z * u.z + s.w * u.w);
-    if (!lane) out[th * 64 + v] = bf(value * 0.08838834764831845f);
-    if (t < b.save) reinterpret_cast<float4*>(g.saved[t * recurrent_layers].matrix[h][v])[lane] = s;
+#pragma unroll
+    for (int j = 0; j < Columns; ++j) {
+      const auto s = column[j];
+      const float value = reduce_warp(s.x * u.x + s.y * u.y + s.z * u.z + s.w * u.w);
+      if (!lane) out[th * 64 + v + j] = bf(value * 0.08838834764831845f);
+      if constexpr (!Pipeline) {
+        if (t < b.save) reinterpret_cast<float4*>(gdp_state<heads>(g.saved, t).matrix[h][v + j])[lane] = s;
+      }
+    }
   }
-  reinterpret_cast<float4*>(state)[lane] = s;
+#pragma unroll
+  for (int j = 0; j < Columns; ++j) reinterpret_cast<float4*>(state[v + j])[lane] = column[j];
 }
 
+template <int heads>
 __global__ void gate_kernel(Gdp g, B* out) {
   dgpp_pdl_wait();
   const int d = threadIdx.x, i = blockIdx.x * 64 + d;
@@ -443,47 +481,78 @@ __global__ void gate_kernel(Gdp g, B* out) {
 }
 }  // namespace
 
-void gdp(const Batch& b, const Gdp& g, B* out, cudaStream_t s) {
+template <int heads>
+void gdp_impl(const Batch& b, const Gdp& g, B* out, cudaStream_t s) {
   dim3 grid(heads * 704 / 128, b.count);
   if (b.rows >= 64 && !b.save) {
     const dim3 tiles(grid.x, grid.y, (b.rows + tile_tokens - 1) / tile_tokens);
-    conv_kernel<true><<<tiles, 128, 0, s>>>(b, g);
-    commit_history_kernel<<<grid, 128, 0, s>>>(b, g);
+    conv_kernel<true, heads><<<tiles, 128, 0, s>>>(b, g);
+    commit_history_kernel<heads><<<grid, 128, 0, s>>>(b, g);
   } else {
-    conv_kernel<false><<<grid, 128, 0, s>>>(b, g);
+    conv_kernel<false, heads><<<grid, 128, 0, s>>>(b, g);
   }
-  coefficient_kernel<<<(b.rows * heads + 127) / 128, 128, 0, s>>>(g, b.rows * heads);
-  if (b.rows >= 64 && !b.save) recur_kernel<true><<<dim3(heads * 8, b.count), 256, 0, s>>>(b, g, out);
-  else recur_kernel<false><<<dim3(heads * 8, b.count), 256, 0, s>>>(b, g, out);
-  gate_kernel<<<b.rows * heads, 64, 0, s>>>(g, out);
+  coefficient_kernel<heads><<<(b.rows * heads + 127) / 128, 128, 0, s>>>(g, b.rows * heads);
+  if (b.rows >= 64 && !b.save) {
+    // The 12- and 24-head prefills have enough blocks to halve the number of
+    // warps. Smaller partitions need the parallelism across columns.
+    constexpr int columns = heads >= Config::nano_config(2).heads ? 2 : 1;
+    recur_kernel<true, heads, columns><<<dim3(heads * 8 / columns, b.count), 256, 0, s>>>(b, g, out);
+  } else {
+    recur_kernel<false, heads><<<dim3(heads * 8, b.count), 256, 0, s>>>(b, g, out);
+  }
+  gate_kernel<heads><<<b.rows * heads, 64, 0, s>>>(g, out);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+void gdp(const Batch& b, const Gdp& g, B* out, cudaStream_t s, int local_heads) {
+  switch (local_heads) {
+    case flash.heads: return gdp_impl<flash.heads>(b, g, out, s);
+    case 24: return gdp_impl<24>(b, g, out, s);
+    case 12: return gdp_impl<12>(b, g, out, s);
+    case 6: return gdp_impl<6>(b, g, out, s);
+    default: throw std::invalid_argument("NemoChonk: unsupported GDP head count");
+  }
+}
+
+template <int hidden>
+void transition(B* residual, const B* update, const B* extra, const B* write, const B* retention,
+                     int rows, cudaStream_t s, WideRead a, WideRead b) {
+  if (rows >= 512) {
+    if (b.out) transition_kernel<2, 2, hidden><<<rows, 128, 0, s>>>(residual, update, extra, write, retention, a, b);
+    else transition_kernel<1, 2, hidden><<<rows, 128, 0, s>>>(residual, update, extra, write, retention, a, b);
+  } else {
+    if (b.out) transition_kernel<2, 1, hidden><<<rows, 256, 0, s>>>(residual, update, extra, write, retention, a, b);
+    else transition_kernel<1, 1, hidden><<<rows, 256, 0, s>>>(residual, update, extra, write, retention, a, b);
+  }
   DGPP_CUDA_OK(cudaGetLastError());
 }
 void wide_transition(B* residual, const B* update, const B* extra, const B* write, const B* retention,
-                     int rows, cudaStream_t s, WideRead a, WideRead b) {
-  if (rows >= 512) {
-    if (b.out) transition_kernel<2, 2><<<rows, 128, 0, s>>>(residual, update, extra, write, retention, a, b);
-    else transition_kernel<1, 2><<<rows, 128, 0, s>>>(residual, update, extra, write, retention, a, b);
-  } else {
-    if (b.out) transition_kernel<2, 1><<<rows, 256, 0, s>>>(residual, update, extra, write, retention, a, b);
-    else transition_kernel<1, 1><<<rows, 256, 0, s>>>(residual, update, extra, write, retention, a, b);
-  }
-  DGPP_CUDA_OK(cudaGetLastError());
+                     int rows, cudaStream_t s, WideRead a, WideRead b, int width) {
+  if (width == nano_hidden) transition<nano_hidden>(residual, update, extra, write, retention, rows, s, a, b);
+  else transition<hidden>(residual, update, extra, write, retention, rows, s, a, b);
 }
 void wide_read(const B* x, const B* r, const B* w, B* out, int rows, cudaStream_t s,
-               const B* read2, const B* weight2, B* out2) {
-  norm_kernel<hidden, true, false><<<dim3(rows, out2 ? 2 : 1), 256, 0, s>>>(
-      x, r, w, nullptr, out, read2, weight2, out2);
+               const B* read2, const B* weight2, B* out2, int width) {
+  const dim3 grid(rows, out2 ? 2 : 1);
+  if (width == nano_hidden)
+    norm_kernel<nano_hidden, true, false><<<grid, 256, 0, s>>>(x, r, w, nullptr, out, read2, weight2, out2);
+  else norm_kernel<hidden, true, false><<<grid, 256, 0, s>>>(x, r, w, nullptr, out, read2, weight2, out2);
 }
 void wide_write(B* x, const B* u, const B* extra, const B* w, const B* keep, int rows, cudaStream_t s,
-                bool rank_major) {
-  const dim3 grid(hidden / 256, rows);
-  if (rank_major) write_kernel<true><<<grid, 256, 0, s>>>(x, u, extra, w, keep);
-  else write_kernel<false><<<grid, 256, 0, s>>>(x, u, extra, w, keep);
+                bool rank_major, int width) {
+  const dim3 grid(width / 256, rows);
+  if (width == nano_hidden) {
+    if (rank_major) write_kernel<true, nano_hidden><<<grid, 256, 0, s>>>(x, u, extra, w, keep);
+    else write_kernel<false, nano_hidden><<<grid, 256, 0, s>>>(x, u, extra, w, keep);
+  } else if (rank_major) write_kernel<true, hidden><<<grid, 256, 0, s>>>(x, u, extra, w, keep);
+  else write_kernel<false, hidden><<<grid, 256, 0, s>>>(x, u, extra, w, keep);
 }
 void normalize(const B* x, const B* w, const B* bias, B* out, int rows, int width, cudaStream_t s) {
   if (width == latent && !bias) norm_kernel<latent, false, false><<<rows, 256, 0, s>>>(x, nullptr, w, nullptr, out);
   else if (width == hidden && !bias) norm_kernel<hidden, false, false><<<rows, 256, 0, s>>>(x, nullptr, w, nullptr, out);
   else if (width == hidden && bias) norm_kernel<hidden, false, true><<<rows, 256, 0, s>>>(x, nullptr, w, bias, out);
+  else if (width == nano_latent && !bias) norm_kernel<nano_latent, false, false><<<rows, 256, 0, s>>>(x, nullptr, w, nullptr, out);
+  else if (width == nano_hidden && !bias) norm_kernel<nano_hidden, false, false><<<rows, 256, 0, s>>>(x, nullptr, w, nullptr, out);
+  else if (width == nano_hidden && bias) norm_kernel<nano_hidden, false, true><<<rows, 256, 0, s>>>(x, nullptr, w, bias, out);
   else if (width == 128 && bias) norm_kernel<128, false, true><<<rows, 128, 0, s>>>(x, nullptr, w, bias, out);
   else throw std::invalid_argument("unsupported NemoChonk norm");
 }
@@ -496,17 +565,20 @@ void normalize_index(const B* x, const B* w, const B* bias, B* out, int rows,
 void activate(B* x, int count, cudaStream_t s) {
   relu_kernel<<<(count + 255) / 256, 256, 0, s>>>(x, count);
 }
-void route(const float* logits, const float* bias, int32_t* ids, float* weights, int rows, cudaStream_t s) {
-  route_kernel<false><<<rows, experts, 0, s>>>(logits, bias, ids, weights, nullptr, nullptr);
+void route(const float* logits, const float* bias, int32_t* ids, float* weights, int rows, cudaStream_t s,
+           bool score_bias) {
+  if (score_bias) route_kernel<false, true><<<rows, experts, 0, s>>>(logits, bias, ids, weights, nullptr, nullptr);
+  else route_kernel<false, false><<<rows, experts, 0, s>>>(logits, bias, ids, weights, nullptr, nullptr);
 }
 void route_columns(const B* wire, const float* bias, int32_t* ids, float* weights, uint8_t* codes,
-                   uint8_t* scales, int rows, cudaStream_t s) {
-  route_kernel<true><<<dim3(rows, 2), experts, 0, s>>>(reinterpret_cast<const float*>(wire), bias, ids, weights,
-                                                      codes, scales);
+                   uint8_t* scales, int rows, cudaStream_t s, bool nano) {
+  const auto* logits = reinterpret_cast<const float*>(wire);
+  if (nano) route_kernel<true, true><<<dim3(rows, 2), experts, 0, s>>>(logits, bias, ids, weights, codes, scales);
+  else route_kernel<true, false><<<dim3(rows, 2), experts, 0, s>>>(logits, bias, ids, weights, codes, scales);
 }
 void combine(const float* x, const float* weights, const int32_t* order, const int64_t* pos,
-             B* out, int rows, cudaStream_t s, RouteCounts* counts, const int32_t* tiles) {
-  const dim3 grid(latent / 256, rows);
+             B* out, int rows, cudaStream_t s, RouteCounts* counts, const int32_t* tiles, int width) {
+  const dim3 grid(width / 256, rows);
   if (counts && tiles) combine_kernel<true><<<grid, 256, 0, s>>>(x, weights, order, pos, out, counts, tiles);
   else combine_kernel<false><<<grid, 256, 0, s>>>(x, weights, order, pos, out, nullptr, nullptr);
 }
@@ -527,10 +599,17 @@ __global__ void cache_kernel(Batch b, SparseCache c, Index x, bool select) {
   if (query && x.query_stride > 1 && (t + 1) % x.query_stride && b.pos[t + 1] >= 0) return;
   const int row = query && x.query_stride > 1 ? t / x.query_stride : t;
   const int head = part - 5;
+  // The selector scores eight heads per row. Pad the four unused
+  // Nano heads with zeros before the shared FP8 tensor-core scoring.
+  if (head >= x.index_heads) {
+    x.q8[(row * 8 + head) * 128 + d] = 0;
+    if (!d) x.folded[row * 8 + head] = 0;
+    return;
+  }
   const int scale_index = phys * 2 + part % 2;
   const B* src = part < 2 ? x.k + 256 * t + part * 128 :
                  part < 4 ? x.v + 256 * t + (part - 2) * 128 :
-                 part == 4 ? x.idx_k + t * 128 : x.idx_q + (row * 8 + head) * 128;
+                 part == 4 ? x.idx_k + t * 128 : x.idx_q + (row * x.index_heads + head) * 128;
   uint8_t* dst = part < 2 ? c.k + size_t(scale_index) * 128 :
                  part < 4 ? c.v + size_t(scale_index) * 128 :
                  part == 4 ? c.index + size_t(phys) * 128 : x.q8 + (row * 8 + head) * 128;
@@ -542,7 +621,8 @@ __global__ void cache_kernel(Batch b, SparseCache c, Index x, bool select) {
     if (part < 2) c.ks[scale_index] = scale;
     else if (part < 4) c.vs[scale_index] = scale;
     else if (part == 4) c.scales[phys] = scale;
-    else x.folded[row * 8 + head] = f(x.weights[row * 8 + head]) * scale * (1.f / 32.f);
+    else x.folded[row * 8 + head] = f(x.weights[row * x.index_heads + head]) * scale *
+                                       (x.index_heads == 4 ? 0.04419417382415922f : 1.f / 32.f);
   }
 }
 __global__ void causal_kernel(const int64_t* pos, int32_t* selected, int32_t* counts) {
@@ -572,7 +652,46 @@ __global__ void cast_kernel(const float* x, B* out, int count) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i < count) out[i] = bf(x[i]);
 }
+
+// One block per visible token. Materialize one contiguous BF16 page
+// in logical token order, using the very same conversion as the warp.
+__global__ void stage_prefill_kernel(SparseCache p, const int32_t* requests, int rows,
+                                      B* k, B* v, int32_t* page) {
+  dgpp_pdl_wait();
+  const int t = blockIdx.x;
+  const int phys = p.table[requests[0] * p.blocks + t / block] * block + t % block;
+  const bool value = threadIdx.x >= 64;
+  const int d = threadIdx.x % 64 * 4;
+  const uint32_t packed = *reinterpret_cast<const uint32_t*>((value ? p.v : p.k) + phys * 256 + d);
+  const float scale = (value ? p.vs : p.ks)[phys * 2 + d / 128];
+  uint2 out;
+#pragma unroll
+  for (int i = 0; i < 2; ++i) {
+    const uint32_t lo = qsa_decode_fp8_bf16(uint8_t(packed >> (16 * i)), scale);
+    const uint32_t hi = qsa_decode_fp8_bf16(uint8_t(packed >> (16 * i + 8)), scale);
+    (i ? out.y : out.x) = lo | (hi << 16);
+  }
+  *reinterpret_cast<uint2*>((value ? v : k) + t * 256 + d) = out;
+  // One page in one temporary request. The first zero maps the page,
+  // and the remaining zeros name that request for every query.
+  if (!threadIdx.x) {
+    if (!t) page[0] = 0;
+    if (t < rows) page[t + 1] = 0;
+  }
+}
 }  // namespace
+
+void staged_prefill(const SparseCache& p, const int32_t* requests, int visible,
+                    const B* q, const int32_t* selected, const int32_t* counts,
+                    int rows, int local_heads, float* scratch, float* output, cudaStream_t stream) {
+  auto* k = reinterpret_cast<B*>(scratch);
+  auto* v = k + visible * 256;
+  auto* page = reinterpret_cast<int32_t*>(v + visible * 256);
+  stage_prefill_kernel<<<visible, 128, 0, stream>>>(p, requests, rows, k, v, page);
+  DGPP_CUDA_OK(cudaGetLastError());
+  qsa_attn_prefill_warp(q, local_heads * 256, k, v, page + 1, selected, topk, counts, rows,
+                        local_heads, 1, visible, page, 1, 1.f / 16.f, output, stream);
+}
 
 void append(const Batch& b, SparseCache c, Index x, bool select, cudaStream_t s) {
   cache_kernel<<<dim3(select ? 13 : 5, b.rows), 128, 0, s>>>(b, c, x, select);
@@ -593,18 +712,34 @@ void cast_rows(const float* x, B* out, int count, cudaStream_t s) {
   cast_kernel<<<(count + 255) / 256, 256, 0, s>>>(x, out, count);
 }
 
+template <int hidden>
 __global__ void add_columns_kernel(const B* wire, const B* shared, B* out) {
   dgpp_pdl_wait();
   const int d = blockIdx.x * 256 + threadIdx.x;
   const int i = blockIdx.y * hidden + d;
-  out[i] = bf(f(wire[column_index(d)]) + f(shared[i]));
+  out[i] = bf(f(wire[column_index<hidden>(d)]) + f(shared[i]));
 }
-void add_columns(const B* wire, const B* shared, B* out, int rows, cudaStream_t stream) {
-  add_columns_kernel<<<dim3(hidden / 256, rows), 256, 0, stream>>>(wire, shared, out);
+void add_columns(const B* wire, const B* shared, B* out, int rows, cudaStream_t stream, int width) {
+  if (width == nano_hidden)
+    add_columns_kernel<nano_hidden><<<dim3(width / 256, rows), 256, 0, stream>>>(wire, shared, out);
+  else add_columns_kernel<hidden><<<dim3(width / 256, rows), 256, 0, stream>>>(wire, shared, out);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
 namespace {
+// TP1 needs both halves of the input on every row. Emit MXFP8
+// directly so that the decode graph contains only kernel nodes.
+__global__ void quantize_draft_kernel(const B* embedding, const B* previous, uint8_t* codes, uint8_t* scales) {
+  dgpp_pdl_wait();
+  const int offset = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
+  const int row = blockIdx.y;
+  const auto* src = offset < nano_hidden ? embedding : previous;
+  const auto bits = *reinterpret_cast<const uint2*>(src + row * nano_hidden + offset % nano_hidden);
+  const float values[] = {f(B(bits.x)), f(B(bits.x >> 16)), f(B(bits.y)), f(B(bits.y >> 16))};
+  const int dst = row * 2 * nano_hidden + offset;
+  store_mxfp8_group4(values, codes + dst, scales + dst / 32);
+}
+
 // The initial proposal follows the accepted prefix of the verify pass.
 // spec_draft_rows stages -1 beyond it. For an inactive request the picker
 // addresses the first row and ignores its prediction.
@@ -614,9 +749,8 @@ __device__ __forceinline__ int draft_row(const int64_t* pos, int base, int strid
   return last;
 }
 __global__ void gather_draft_inputs_kernel(Batch b, const uint4* residual, const uint4* normalized,
-                                           int32_t* ids, int64_t* last, uint4* x, uint4* y, int stride) {
+                                           int32_t* ids, int64_t* last, uint4* x, uint4* y, int stride, int width) {
   dgpp_pdl_wait();
-  constexpr int width = hidden / 8;
   const int q = blockIdx.x, row = draft_row(b.pos, q * stride, stride);
   if (!threadIdx.x) {
     last[q] = b.pos[row];
@@ -626,9 +760,8 @@ __global__ void gather_draft_inputs_kernel(Batch b, const uint4* residual, const
   for (int i = threadIdx.x; i < width; i += blockDim.x) y[q * width + i] = normalized[row * width + i];
 }
 __global__ void scatter_draft_outputs_kernel(const int64_t* pos, const uint4* x, const float4* logits,
-                                              uint4* states, float4* out, int stride) {
+                                              uint4* states, float4* out, int stride, int cols, int width) {
   dgpp_pdl_wait();
-  constexpr int cols = hidden / 8, width = vocab / ranks / 4;
   const int q = blockIdx.y, row = draft_row(pos, q * stride, stride);
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i < cols) states[row * cols + i] = x[q * cols + i];
@@ -636,20 +769,27 @@ __global__ void scatter_draft_outputs_kernel(const int64_t* pos, const uint4* x,
 }
 }  // namespace
 
+void quantize_draft_inputs(const B* embedding, const B* previous, uint8_t* codes, uint8_t* scales,
+                           int rows, cudaStream_t s) {
+  static_assert(nano_hidden % (4 * 128) == 0);
+  quantize_draft_kernel<<<dim3(2 * nano_hidden / (4 * 128), rows), 128, 0, s>>>(embedding, previous, codes, scales);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+
 void gather_draft_inputs(const Batch& b, const B* residual, const B* normalized, int32_t* ids, int64_t* last,
-                         B* x, B* y, int requests, cudaStream_t s) {
+                         B* x, B* y, int requests, cudaStream_t s, int width) {
   gather_draft_inputs_kernel<<<requests, 256, 0, s>>>(
       b, reinterpret_cast<const uint4*>(residual), reinterpret_cast<const uint4*>(normalized), ids, last,
-      reinterpret_cast<uint4*>(x), reinterpret_cast<uint4*>(y), b.rows / requests);
+      reinterpret_cast<uint4*>(x), reinterpret_cast<uint4*>(y), b.rows / requests, width / 8);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
 void scatter_draft_outputs(const int64_t* pos, const B* x, const float* logits, B* states, float* out,
-                           int requests, int stride, cudaStream_t s) {
-  constexpr int width = vocab / ranks / 4;
+                           int requests, int stride, cudaStream_t s, int hidden_size, int world) {
+  const int width = vocab / world / 4;
   scatter_draft_outputs_kernel<<<dim3((width + 255) / 256, requests), 256, 0, s>>>(
       pos, reinterpret_cast<const uint4*>(x), reinterpret_cast<const float4*>(logits),
-      reinterpret_cast<uint4*>(states), reinterpret_cast<float4*>(out), stride);
+      reinterpret_cast<uint4*>(states), reinterpret_cast<float4*>(out), stride, hidden_size / 8, width);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 }  // namespace dgpp::nemo

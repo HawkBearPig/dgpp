@@ -14,9 +14,12 @@ ModelArchitecture detect_architecture(const minijson::Value& root) {
   // The consolidated Mistral release has no Transformers class name.
   if (!root.find("architectures") && !root.find("model_type") && root.find("gdp") &&
       root.find("hybrid_layer_pattern") && root.find("dsa") && root.find("moe") &&
-      root.find("dim") && root.at("dim").as_int() == 5632 &&
-      root.find("n_layers") && root.at("n_layers").as_int() == 92)
-    return ModelArchitecture::NemoChonkFlash;
+      root.find("dim") && root.find("n_layers")) {
+    const auto dim = root.at("dim").as_int();
+    const auto layers = root.at("n_layers").as_int();
+    if (dim == 5632 && layers == 92) return ModelArchitecture::NemoChonkFlash;
+    if (dim == 3072 && layers == 72) return ModelArchitecture::NemoChonkNano;
+  }
   std::string arch;
   if (const minijson::Value* a = root.find("architectures")) {
     if (!a->is_array() || a->items().empty() || !a->items()[0].is_string())
@@ -84,7 +87,8 @@ ModelArchitecture detect_architecture(const minijson::Value& root) {
   throw std::runtime_error(
       "config.json: unsupported architecture '" + arch + "' (model_type '" + type +
       "'); the engine implements Glm5*, Qwen4Exp*, Qwen4Moe*, Glm4Moe*, GlmMoeDsa*, DeepseekV41*, "
-      "DeepseekV4*, MiMoV2*, Qwen3_5*, MuseGlimmer*, Flint*, MiniMaxM3Sparse*, Inkling2Loop*, ErgoFor* and Dory*");
+      "DeepseekV4*, MiMoV2*, Qwen3_5*, MuseGlimmer*, Flint*, MiniMaxM3Sparse*, Inkling2Loop*, ErgoFor*, "
+      "Dory*, NemoChonk Flash and Nano");
 }
 
 ModelArchitecture detect_architecture_file(const std::string& path) {

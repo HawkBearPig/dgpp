@@ -53,6 +53,12 @@ is Ubuntu 24.04; older distributions may not provide compatible glibc/libstdc++.
    `docs/model_cards/Muse-Glimmer-1.5-30B-NVFP4.md` in the package for
    the chat, tool and media settings.
 
+   For NemoChonk Nano Preview on one Spark, set
+   `CONFIG=deploy/cluster_nemochonk-nano-95b-a7b-preview_mxfp4-mxfp8_w1.json`
+   before copying. Use `w2` or `w4` for two or four Sparks. The model card
+   in `docs/model_cards/NemoChonk-Nano-95B-A7B-Preview.md` covers disk
+   space and the bundled prediction layer.
+
    For NemoChonk Flash Preview on four Sparks, set
    `CONFIG=deploy/cluster_nemochonk-flash-422b-a24b-preview_mxfp4-bf16_w4.json`
    before copying. See `docs/model_cards/NemoChonk-Flash-422B-A24B-Preview.md`

@@ -1,7 +1,7 @@
 # DGPP Engine Design
 
 This document describes the implemented serving architecture. The
-shared runtime supports the GLM, Qwen, DeepSeek, MiMo, MiniMax, Flint, Inkling 2, Muse Glimmer, NemoChonk Flash and Dory architectures listed
+shared runtime supports the GLM, Qwen, DeepSeek, MiMo, MiniMax, Flint, Inkling 2, Muse Glimmer, NemoChonk Flash, NemoChonk Nano and Dory architectures listed
 in the [supported-model guide](README.md), with resident loading, tensor
 parallelism, decode graphs, sampling, prefix caching and speculative decoding.
 World size and memory requirements depend on the model
@@ -16,6 +16,14 @@ The [NVFP4A16 Hybrid](docs/muse_glimmer_plan.md#nvfp4a16-hybrid)
 retains separate multipliers within the combined attention projection.
 It uses BF16 activations and shares the losslessly packed embedding and
 vocabulary-sharded output head with the assistant.
+
+[NemoChonk Flash](docs/nemochonk_plan.md) and
+[Nano](docs/nemochonk_nano_plan.md) share the three-stream residual
+implementation, recurrent GDP state, sparse MQA cache and Tekken frontend.
+The checkpoint and world size determine each rank's state strides, tensor
+slices and projection formats. Nano selects experts by adding the routing
+bias after the sigmoid. Its draft reads a separately normalized shortcut
+from the residual before attention.
 
 The attention, weight-placement and state examples below describe
 GLM-5.3-Flash unless another family is named. Qwen's GDN/QSA/GR/PLE
@@ -2554,10 +2562,10 @@ the same machine from the journal and its tokenizer.
 
 Research inference uses a separate, opt-in tool path. The host-only GLM-5.3
 target catalog maps capture IDs to checkpoint modules, full weight
-shapes, and each rank's input-column interval. `dgpp-heretic-inspect` requires
-`engine.heretic_research=true` and advertises only target discovery. It does
+shapes, and each rank's input-column interval. `dgpp-research-inspect` requires
+`engine.research_tools=true` and advertises only target discovery. It does
 not attach to the serving process or initialize a model. The separately gated
-`dgpp-heretic-worker` owns a resident model partition and an inherited Unix socket
+`dgpp-research-worker` owns a resident model partition and an inherited Unix socket
 for bounded baseline logits, greedy generation, and last-token capture. Its
 research model walk is a distinct template instantiation; the ordinary walk
 does not compile capture branches or copies. Capture reads the shared expert's
@@ -2603,7 +2611,7 @@ checkpoint fingerprint; research workers retain that path. Metadata inspection
 cannot detect same-sized weight-content changes. Both modes check file sizes
 and modification times again before installation. See
 [runtime adapters and research inference](docs/runtime-adapters.md) for the
-contract and usage, and the [worker protocol](docs/heretic.md#protocol-version-2)
+contract and usage, and the [worker protocol](docs/research-inference.md#protocol-version-2)
 for framing and operations.
 
 The shared JSON parser validates number grammar before conversion, retaining exact

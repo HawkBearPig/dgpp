@@ -396,7 +396,7 @@ checks do not need model weights or GPU execution:
 
 ```bash
 cmake --preset ci
-cmake --build build-ci -j 4 --target unit_tests http_server_test serve_test fabric_serve_test scheduler_test roster_check dgpp_serve_app
+cmake --build build-ci -j 4 --target unit_tests http_server_test serve_test fabric_serve_test scheduler_test roster_check nemochonk_test dgpp_serve_app
 ctest --test-dir build-ci -L host -LE checkpoint --output-on-failure
 ctest --test-dir build-ci -L python --output-on-failure
 ```
@@ -558,6 +558,33 @@ gates (`glm4_decode_test`, `glm_dsa_decode_test`, `qwen_decode_test`, and
 class) compare a group's rows to the prefills alone under the row compare's
 l2 and near-tie rule and audit a decode off the group's cache against the
 re-forward (the Flash gate: against the solo decode, token by token).
+
+## NemoChonk Nano
+
+`nemochonk_layout_test` covers the weight census, projection scales and
+tensor partitions without a checkpoint. On CUDA, `nemochonk_kernel_test`
+loads a miniature consolidated FFN and compares its intermediate activations
+and outputs with a scalar reference for every rank at one, two and four
+nodes. It also exercises Flash's original geometry.
+
+With the Nano snapshot available, `nemochonk_nano_test` checks the
+architecture and Tekken prompt format. `nemochonk_nano_forward_test`
+loads the one-node weights and checks prediction, scalar and speculative
+steps, mixed prefill, cancellation, rollback and cross-slot snapshot reuse.
+For an independent check of every logit at the first four positions, set
+`snapshot` to the directory containing `params.json` and run the optional
+CPU reference with PyTorch and safetensors installed.
+
+```bash
+logits=$(mktemp)
+python3 scripts/site_env.py run-rank --rank 0 -- build-ci/nemochonk_nano_forward_test --dump-logits "$logits"
+.venv/bin/python tests/python/nemochonk_nano_oracle.py "$snapshot" --check "$logits"
+rm -f "$logits"
+```
+
+The reference reads the original shards. It allows the GPU to choose
+another token within 0.1 logits of the CPU maximum and requires cosine
+similarity above 0.999 for each full vocabulary row.
 
 ## Suite coverage
 

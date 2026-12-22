@@ -7,17 +7,17 @@ namespace dgpp {
 std::vector<GlmDsaModificationTarget> glm_dsa_modification_targets(const GlmDsaTextConfig& c,
                                                                    int rank, int world) {
   if (world < 1 || rank < 0 || rank >= world)
-    throw std::invalid_argument("Heretic targets: require world > 0 and 0 <= rank < world");
+    throw std::invalid_argument("GLM projection targets: require world > 0 and 0 <= rank < world");
   if (c.hidden_size <= 0 || c.num_hidden_layers <= 0 || c.num_attention_heads <= 0 ||
       c.v_head_dim <= 0 || c.intermediate_size <= 0 || c.moe_intermediate_size <= 0 ||
       c.n_shared_experts <= 0 || c.first_k_dense_replace < 0 ||
       c.first_k_dense_replace > c.num_hidden_layers)
-    throw std::invalid_argument("Heretic targets: invalid GLM projection geometry");
+    throw std::invalid_argument("GLM projection targets: invalid GLM projection geometry");
   const int64_t attn_input = int64_t{c.num_attention_heads} * c.v_head_dim;
   const int64_t shared_input = int64_t{c.n_shared_experts} * c.moe_intermediate_size;
   if (c.num_attention_heads % world || c.intermediate_size % world || shared_input % world)
     throw std::invalid_argument(
-        "Heretic targets: world must divide attention heads and MLP widths");
+        "GLM projection targets: world must divide attention heads and MLP widths");
 
   std::vector<GlmDsaModificationTarget> targets;
   targets.reserve(static_cast<size_t>(c.num_hidden_layers) * 2);

@@ -8,12 +8,12 @@
 
 namespace dgpp {
 
-// The main-stack projections Heretic discovers as individual linear modules.
+// The main-stack linear projections available for capture and adapters.
 // Fused routed experts, embeddings, head and draft layer are not targets.
 struct GlmDsaModificationTarget {
   std::string id;         // layer/component/module_index, also the capture key
   std::string module;     // canonical checkpoint module name, without .weight
-  std::string component;  // Heretic's logical component, not the checkpoint path
+  std::string component;  // logical projection type, shared across checkpoint paths
   int layer = 0;
   int module_index = 0;
   int64_t input_features = 0;

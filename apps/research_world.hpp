@@ -25,7 +25,7 @@
 #include "serve/fabric_serve.hpp"
 #include "serve/json_out.hpp"
 
-namespace dgpp::heretic {
+namespace dgpp::research {
 constexpr int kWorldDeadlineMs = 900000;
 constexpr size_t kWorldPayloadLimit = 64 * 1024 * 1024;
 
@@ -67,7 +67,7 @@ class ResearchWorld {
       if (rank == 0) {
         writer_ = std::make_unique<serve::JournalWriter>(cluster.journal_port);
         writer_->accept_peers(world, 120000);
-        writer_->broadcast("{\"research_settings\":1,\"heretic_research\":true,\"digest\":\"" +
+        writer_->broadcast("{\"research_settings\":1,\"research_tools\":true,\"digest\":\"" +
                            identity + "\"}");
         std::vector<std::pair<int, std::string>> notes;
         if (!writer_->wait_peers_ready(120000, [] { return false; }, &notes))
@@ -85,7 +85,7 @@ class ResearchWorld {
           throw std::runtime_error("research head closed before settings agreement");
         const auto parsed = minijson::parse_document(line);
         const auto& r = parsed.root;
-        if (r.at("research_settings").as_int() != 1 || !r.at("heretic_research").as_bool() ||
+        if (r.at("research_settings").as_int() != 1 || !r.at("research_tools").as_bool() ||
             !r.at("digest").is_string())
           throw std::runtime_error("research settings agreement mismatch");
         reader_->send_ready(identity);
@@ -107,7 +107,7 @@ class ResearchWorld {
           }
           if (dead) {
             std::fprintf(
-                stderr, "heretic rank %d: world/owner died during operation; terminating\n", rank_);
+                stderr, "research rank %d: world/owner died during operation; terminating\n", rank_);
             std::fflush(stderr);
             std::_Exit(1);  // Do not block in CUDA teardown after a failed collective.
           }
@@ -241,4 +241,4 @@ class TensorReader {
   const std::string& bytes_;
   size_t offset_ = 0;
 };
-}  // namespace dgpp::heretic
+}  // namespace dgpp::research

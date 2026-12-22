@@ -17,8 +17,8 @@ void pixtral_merge(const uint16_t* in, uint16_t* out, int cols, int tokens, cuda
 class Vision {
  public:
   using Lookup = std::function<const uint16_t*(int, const char*)>;
-  static size_t scratch_bytes();
-  Vision();
+  static size_t scratch_bytes(const Config& cfg = flash);
+  explicit Vision(const Config& cfg = flash);
   ~Vision();
   const uint16_t* encode(const ImageInput& image, const Lookup& weight, cudaStream_t stream);
 

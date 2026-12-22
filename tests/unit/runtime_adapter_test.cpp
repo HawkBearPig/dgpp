@@ -57,7 +57,7 @@ DGPP_TEST(runtime_adapter_fingerprint_and_bundle_roundtrip) {
           "SHA-256 standard vector");
   const dgpp::test::TempDir fixture("dgpp_runtime_adapter");
   const auto dir = fixture.path();
-  std::filesystem::copy_file(DGPP_SOURCE_DIR "/tests/fixtures/heretic_glm_dsa_config.json",
+  std::filesystem::copy_file(DGPP_SOURCE_DIR "/tests/fixtures/research_glm_dsa_config.json",
                              dir / "config.json");
   write(dir / "model.safetensors", "base weights");
   const auto base = fingerprint_checkpoint(dir.string());
@@ -160,7 +160,7 @@ DGPP_TEST(runtime_adapter_metadata_validation_and_explicit_full_verification) {
   const dgpp::test::TempDir fixture("dgpp_runtime_metadata_validation");
   const auto dir = fixture.path();
   const auto cfg = dgpp::GlmDsaTextConfig::from_json_file(
-      DGPP_SOURCE_DIR "/tests/fixtures/heretic_glm_dsa_config.json");
+      DGPP_SOURCE_DIR "/tests/fixtures/research_glm_dsa_config.json");
   write(dir / "config.json",
         std::string(R"({"quantization_config":{"quant_method":"dgpp_mixed346"}})") + "\n");
   write(dir / "baseline-quantization-config.json", "{}\n");

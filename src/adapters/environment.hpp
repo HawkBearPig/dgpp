@@ -31,7 +31,7 @@ inline std::string numerical_environment() {
                                        "DGPP_BUILD_DIR",
                                        "DGPP_DATA_DIR",
                                        "DGPP_ENV_FILE",
-                                       "DGPP_HERETIC_WORKER",
+                                       "DGPP_RESEARCH_WORKER",
                                        "DGPP_TEST_FILTER"};
   std::set<std::string> values;
   for (char** entry = environ; entry && *entry; ++entry) {
