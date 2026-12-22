@@ -3,6 +3,7 @@
 #include "common/dtypes.hpp"
 #include "kernels/csa2.hpp"
 #include "kernels/latent_format.hpp"
+#include "kernels/mxfp8_scale.cuh"
 
 namespace dgpp {
 
@@ -36,12 +37,7 @@ __device__ __forceinline__ void csa2_store_fp8(const uint16_t (&bits)[4], int co
   for (int d = 4; d; d >>= 1)
     amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, d, 8));
   const uint8_t exponent = latent_fp8_block_scale_byte(amax);
-  const float scale = e8m0_byte_to_float(exponent);
-  uint32_t packed = 0;
-#pragma unroll
-  for (int i = 0; i < 4; ++i)
-    packed |= uint32_t(latent_fp8_block_encode(values[i], scale)) << (8 * i);
-  static_cast<uint32_t*>(out)[offset / 4] = packed;
+  static_cast<uint32_t*>(out)[offset / 4] = encode_e4m3_four(values, e8m0_byte_to_float(254 - exponent));
   if (col % 32 == 0) scales[offset / 32] = exponent;
 }
 

@@ -708,12 +708,12 @@ __global__ void csa_decode_scores_kernel(
 // Decode provides composite keys. Prefill has the scores already and
 // forms the same keys as each digit is inspected. Only the boundary
 // bucket needs ranking and only the winning IDs need sorting.
-template <bool Candidates, bool Contiguous = false, class Input>
+template <bool Candidates, bool Contiguous = false, bool Grouped = false, class Input>
 __global__ void csa_select_kernel(const Input* keys, int64_t keys_stride,
                                   const int64_t* pos_sel, const int32_t* cand,
                                   int cand_stride, const int32_t* cand_counts,
                                   int block_size, int select_k, int32_t* out,
-                                  int32_t* counts) {
+                                  int32_t* counts, const uint32_t* maxima = nullptr) {
   dgpp_pdl_wait();
   const int r = blockIdx.x;
   const int64_t p = pos_sel[r], visible = p + 1;
@@ -761,7 +761,32 @@ __global__ void csa_select_kernel(const Input* keys, int64_t keys_stride,
       return e >= 0 && e <= p ? make_key(row[e], e) : kCsa2KeyMax;
     }
   };
-  csa_select_radix(key_at, n, select_k, best_hi, best_lo, boundary_hi, boundary_lo);
+  if constexpr (Grouped) {
+    static_assert(Contiguous && !Candidates);
+    // Every omitted group has at least select_k other groups with
+    // a better first key. Tied maxima favor the earlier group, just
+    // as tied logits favor the earlier entry. Keep the partial group
+    // in the same competition, ignoring its missing lanes.
+    if (n > 32 * select_k) {
+      const uint32_t* max_row = maxima + int64_t(r) * ((keys_stride + 31) / 32);
+      const auto coarse = [&](int64_t j) -> uint64_t {
+        return (uint64_t(~max_row[j]) << kIdxBits) | uint64_t(j);
+      };
+      csa_select_radix(coarse, (n + 31) / 32, select_k, best_hi, best_lo, boundary_hi, boundary_lo);
+      for (int i = threadIdx.x; i < select_k; i += blockDim.x)
+        scratch[i] = int32_t(best_lo[i] & kIdxMask) * 32;
+      __syncthreads();
+      const auto fine = [&](int64_t j) -> uint64_t {
+        const int i = scratch[j / 32] + int(j % 32);
+        return i < n ? make_key(row[i], i) : kCsa2KeyMax;
+      };
+      csa_select_radix(fine, 32 * select_k, select_k, best_hi, best_lo, boundary_hi, boundary_lo);
+    } else {
+      csa_select_radix(key_at, n, select_k, best_hi, best_lo, boundary_hi, boundary_lo);
+    }
+  } else {
+    csa_select_radix(key_at, n, select_k, best_hi, best_lo, boundary_hi, boundary_lo);
+  }
   const int64_t last = Candidates ? n - 1 : p;
   const int kept =
       expand_from_best(best_hi, best_lo, select_k, last, 1, select_k, dst, scratch, &count);
@@ -802,7 +827,8 @@ constexpr int kScoreTile = 128;
 constexpr int kScoreQueries = 2;
 __global__ void __launch_bounds__(kScoreQueries * 128, 3)
 score_prefill_kernel(const uint8_t* q_fp8, const uint8_t* k, const float* w_folded, const float* k_scale,
-                     const int64_t* pos_sel, int rows, int64_t n, float* logits, int64_t logits_stride) {
+                     const int64_t* pos_sel, int rows, int64_t n, float* logits, int64_t logits_stride,
+                     uint32_t* maxima) {
   dgpp_pdl_wait();
   constexpr int S = 144, N = kScoreTile, Q = kScoreQueries;
   __shared__ __align__(16) uint8_t a[Q][32 * S];
@@ -878,8 +904,9 @@ score_prefill_kernel(const uint8_t* q_fp8, const uint8_t* k, const float* w_fold
   }
   // The fragments: head i * 16 + h * 8 + lane / 4 at entry warp * 32 + j * 8
   // + (lane % 4) * 2 + v holds acc[i][j][h * 2 + v]. Fold the lane's four
-  // heads, then the eight lane groups (xor 16, 8, 4); lanes 0..3 hold the
-  // row's logit for their two entries.
+  // heads, then the eight lane groups (xor 16, 8, 4). Each group has
+  // the same results. Take one entry per lane for a single warp store.
+  float result = -INFINITY;
   float weight[2][2];
 #pragma unroll
   for (int i = 0; i < 2; ++i)
@@ -900,8 +927,14 @@ score_prefill_kernel(const uint8_t* q_fp8, const uint8_t* k, const float* w_fold
       float sum = __fadd_rn(__fadd_rn(c[0][0], c[1][0]), __fadd_rn(c[0][1], c[1][1]));
 #pragma unroll
       for (int off = 16; off >= 4; off >>= 1) sum = __fadd_rn(sum, __shfl_xor_sync(0xffffffffu, sum, off));
-      if (lane < 4 && e < n) logits[int64_t(r) * logits_stride + e] = e < visible ? sum : -INFINITY;
+      if (lane / 4 == 2 * j + v) result = sum;
     }
+  const int64_t e = p0 + warp * 32 + (lane / 8) * 8 + (lane % 4) * 2 + ((lane / 4) & 1);
+  if (e < n) logits[int64_t(r) * logits_stride + e] = e < visible ? result : -INFINITY;
+  if (maxima) {
+    const uint32_t best = __reduce_max_sync(0xffffffffu, e < visible ? sortable_f32_dev(result) : 0u);
+    if (lane == 0 && e < visible) maxima[int64_t(r) * ((logits_stride + 31) / 32) + e / 32] = best;
+  }
 }
 struct RowBlockKeyFn {
   static constexpr bool kWarpCooperative = false;
@@ -1399,7 +1432,7 @@ void csa2_logits_prefill(const float* dot, int64_t dot_stride, const float* w_fo
 }
 void csa2_score_prefill(const void* q_fp8, const void* k, const float* w_folded, const float* k_scale,
                         const int64_t* pos_sel, int rows, int64_t n, int heads, float* logits,
-                        int64_t logits_stride, cudaStream_t stream) {
+                        int64_t logits_stride, cudaStream_t stream, uint32_t* maxima) {
   if (heads != 32) throw std::invalid_argument("csa2_score_prefill: 32 index heads");
   if (rows <= 0 || n < 0 || logits_stride < n) throw std::invalid_argument("csa2_score_prefill: shape");
   if (n == 0) return;
@@ -1408,13 +1441,14 @@ void csa2_score_prefill(const void* q_fp8, const void* k, const float* w_folded,
   if (blocks > 0x7fffffffLL) throw std::invalid_argument("csa2_score_prefill: grid");
   score_prefill_kernel<<<static_cast<unsigned>(blocks), 128 * kScoreQueries, 0, stream>>>(
       static_cast<const uint8_t*>(q_fp8), static_cast<const uint8_t*>(k), w_folded, k_scale, pos_sel, rows, n, logits,
-      logits_stride);
+      logits_stride, maxima);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
 void csa2_select_rows_prefill(const float* logits, int64_t logits_stride, const int64_t* pos_sel, int rows,
                               int select_k, const int32_t* cand, int cand_stride, const int32_t* cand_counts,
-                              int block_size, int32_t* topk_out, int32_t* counts, cudaStream_t stream) {
+                              int block_size, int32_t* topk_out, int32_t* counts, cudaStream_t stream,
+                              const uint32_t* maxima) {
   if (rows <= 0) return;
   check_select_common(32, select_k, "csa2_select_rows_prefill");
   if (cand != nullptr && (cand_counts == nullptr || cand_stride <= 0 || block_size <= 0))
@@ -1422,6 +1456,9 @@ void csa2_select_rows_prefill(const float* logits, int64_t logits_stride, const 
   if (cand)
     csa_select_kernel<false><<<unsigned(rows), kCsa2Threads, csa_select_smem(select_k), stream>>>(
         logits, logits_stride, pos_sel, cand, cand_stride, cand_counts, block_size, select_k, topk_out, counts);
+  else if (maxima)
+    csa_select_kernel<false, true, true><<<unsigned(rows), kCsa2Threads, csa_select_smem(select_k), stream>>>(
+        logits, logits_stride, pos_sel, nullptr, 0, nullptr, 0, select_k, topk_out, counts, maxima);
   else
     csa_select_kernel<false, true><<<unsigned(rows), kCsa2Threads, csa_select_smem(select_k), stream>>>(
         logits, logits_stride, pos_sel, nullptr, 0, nullptr, 0, select_k, topk_out, counts);

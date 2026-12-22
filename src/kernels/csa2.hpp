@@ -245,7 +245,7 @@ void csa2_logits_prefill(const float* dot, int64_t dot_stride, const float* w_fo
                          int heads, float* logits, int64_t logits_stride,
                          cudaStream_t stream);
 // Prefill, fused (2026-10-18): the same per-row logits straight from the
-// fp8 queries and the gathered keys. One query's 32 heads against 128
+// fp8 queries and the gathered keys. Two queries' 32 heads against 128
 // entries per CTA on the fp8 tensor cores (fp32 accumulation), the per-head
 // dots folded in the fragments — the same terms as csa2_logits_prefill,
 // (w_folded[r, h] * k_scale[j]) * relu(dot), summed in the decode scorer's
@@ -258,10 +258,12 @@ void csa2_logits_prefill(const float* dot, int64_t dot_stride, const float* w_fo
 // near-tie certification covers. q_fp8: [rows * 32,
 // 128] e4m3; k: [n, 128] e4m3 contiguous (csa2_index_* gathered), k_scale
 // [n]; logits: fp32 [rows, logits_stride], -inf at or past the row's
-// visible count (pos_sel + 1). heads must be 32.
+// visible count (pos_sel + 1). heads must be 32. Optional maxima
+// [rows, ceil(logits_stride / 32)] holds one sortable maximum per
+// visible group of 32 entries for the unrestricted selector below.
 void csa2_score_prefill(const void* q_fp8, const void* k, const float* w_folded, const float* k_scale,
                         const int64_t* pos_sel, int rows, int64_t n, int heads, float* logits,
-                        int64_t logits_stride, cudaStream_t stream);
+                        int64_t logits_stride, cudaStream_t stream, uint32_t* maxima = nullptr);
 // Prefill selections over the logits rows: the plain / restricted top-k
 // (cand null: every visible entry; else the block ids as above) and the
 // candidate stage.
@@ -269,7 +271,7 @@ void csa2_select_rows_prefill(const float* logits, int64_t logits_stride,
                               const int64_t* pos_sel, int rows, int select_k,
                               const int32_t* cand, int cand_stride, const int32_t* cand_counts,
                               int block_size, int32_t* topk_out, int32_t* counts,
-                              cudaStream_t stream);
+                              cudaStream_t stream, const uint32_t* maxima = nullptr);
 void csa2_select_candidates_prefill(const float* logits, int64_t logits_stride,
                                     const int64_t* pos_sel, int rows, int block_size,
                                     int topk_blocks, int32_t* cand_out, int32_t* cand_counts,

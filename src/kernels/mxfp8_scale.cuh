@@ -4,6 +4,16 @@
 #include <cuda_fp8.h>
 
 namespace dgpp {
+// Block FP8 uses a power-of-two scale. Multiplication by its reciprocal
+// retains the scalar encoder's rounding, including at E4M3 midpoints.
+__device__ __forceinline__ uint16_t encode_e4m3_pair(const float* x, float inverse) {
+  return __nv_cvt_float2_to_fp8x2(make_float2(x[0] * inverse, x[1] * inverse), __NV_SATFINITE, __NV_E4M3);
+}
+
+__device__ __forceinline__ uint32_t encode_e4m3_four(const float* x, float inverse) {
+  return uint32_t(encode_e4m3_pair(x, inverse)) | (uint32_t(encode_e4m3_pair(x + 2, inverse)) << 16);
+}
+
 // ceil(log2(amax / 448)) without rounding at the exponent boundary.
 // An all-zero group gets scale byte zero and zero codes.
 __device__ __forceinline__ int mxfp8_exponent(float maximum) {
@@ -23,12 +33,7 @@ __device__ __forceinline__ void store_mxfp8_group4(const float* values, uint8_t*
     maximum = fmaxf(maximum, __shfl_xor_sync(active, maximum, offset, 8));
   const int exponent = mxfp8_exponent(maximum);
   const float inverse = __uint_as_float(static_cast<unsigned>(127 - exponent) << 23);
-  const uint16_t lo = __nv_cvt_float2_to_fp8x2(
-      make_float2(values[0] * inverse, values[1] * inverse), __NV_SATFINITE, __NV_E4M3);
-  const uint16_t hi = __nv_cvt_float2_to_fp8x2(
-      make_float2(values[2] * inverse, values[3] * inverse), __NV_SATFINITE, __NV_E4M3);
-  *reinterpret_cast<uint32_t*>(codes) =
-      static_cast<uint32_t>(lo) | (static_cast<uint32_t>(hi) << 16);
+  *reinterpret_cast<uint32_t*>(codes) = encode_e4m3_four(values, inverse);
   if ((threadIdx.x & 7) == 0) *scale = static_cast<uint8_t>(exponent + 127);
 }
 }  // namespace dgpp

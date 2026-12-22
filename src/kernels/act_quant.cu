@@ -6,6 +6,7 @@
 #include "common/dtypes.hpp"
 #include "kernels/act_quant.hpp"
 #include "kernels/latent_format.hpp"
+#include "kernels/mxfp8_scale.cuh"
 #include "kernels/pdl.cuh"
 
 namespace dgpp {
@@ -57,20 +58,16 @@ __global__ void act_qdq_fp8_block_kernel(const uint16_t* __restrict__ x, size_t 
 #pragma unroll
   for (int offset = 4; offset; offset >>= 1) amax = fmaxf(amax, __shfl_xor_sync(active, amax, offset, 8));
   const uint8_t scale_byte = latent_fp8_block_scale_byte(amax);
-  const float s = e8m0_byte_to_float(scale_byte);
-  uint8_t c[4];
-#pragma unroll
-  for (int i = 0; i < 4; ++i) c[i] = latent_fp8_block_encode(v[i], s);
+  const uint32_t packed = encode_e4m3_four(v, e8m0_byte_to_float(254 - scale_byte));
   if (codes != nullptr) {
-    *reinterpret_cast<uint32_t*>(codes + static_cast<size_t>(row) * code_stride + column) =
-        static_cast<uint32_t>(c[0]) | (static_cast<uint32_t>(c[1]) << 8) | (static_cast<uint32_t>(c[2]) << 16) |
-        (static_cast<uint32_t>(c[3]) << 24);
+    *reinterpret_cast<uint32_t*>(codes + static_cast<size_t>(row) * code_stride + column) = packed;
     if ((threadIdx.x & 7) == 0) scales[static_cast<size_t>(row) * scale_stride + column / 32] = scale_byte;
   }
   if (y != nullptr) {
+    const float s = e8m0_byte_to_float(scale_byte);
     uint16_t o[4];
 #pragma unroll
-    for (int i = 0; i < 4; ++i) o[i] = latent_fp8_block_decode_bf16(c[i], s);
+    for (int i = 0; i < 4; ++i) o[i] = latent_fp8_block_decode_bf16(uint8_t(packed >> (8 * i)), s);
     uint2 out;
     out.x = static_cast<uint32_t>(o[0]) | (static_cast<uint32_t>(o[1]) << 16);
     out.y = static_cast<uint32_t>(o[2]) | (static_cast<uint32_t>(o[3]) << 16);
