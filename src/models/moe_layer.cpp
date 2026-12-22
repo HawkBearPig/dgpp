@@ -1004,7 +1004,15 @@ void MoeLayer::accumulate_prefill_rows(uint16_t* out, int tokens, int r0, int ro
   const int shared_row0 = static_cast<int>(static_cast<size_t>(tokens - decode_prefix) * K) + r0 - decode_prefix;
   // The chain's rows: fp32, or bf16 with the shared rows behind the routed
   // ones (the activation recipe's block-scaled chain).
-  if (down_bf16_)
+  if (combine_shared_down_) {
+    // The shared segment is in token order. Routed indices still refer
+    // to the full chain, even if the caller sends the later range first.
+    const auto& w = w_.shared[2];
+    launch_flash_moe_finish(d_a8_act_codes_ + size_t(shared_row0) * a8_act_stride_,
+                            d_a8_act_scales_ + size_t(shared_row0) * act_fp8_block_scale_stride(576),
+                            w.payload, w.scales, reinterpret_cast<const uint16_t*>(d_down_),
+                            d_slot_row_ + R * K, out + R * H, rows, stream);
+  } else if (down_bf16_)
     launch_moe_accum_ordered_bf16down(out + R * H, reinterpret_cast<const uint16_t*>(d_down_), H, d_slot_row_ + R * K,
                                       d_ids_ + R * K, accum_weights() + R * K, rows, static_cast<int>(K),
                                       static_cast<int>(H), stream, shared_row0);
@@ -1789,7 +1797,10 @@ void MoeLayer::grouped_expert_chain(MoeExpertKernel kernel,
                                  stream, 0.f, moe_w4a4_static() && w_.act_scales_dev ? w_.act_scales_dev + 1 : nullptr);
   }
   gemm_f32(segs, n_segs, max_rows, 0, I_r, true);
-  if (shared_seg) gemm_f32(shared_seg, 1, tokens, shared_split, I_s, false);
+  // Only the packed chain defers all of its accumulation. Its route
+  // weights are already applied before quantizing the down inputs.
+  combine_shared_down_ = packed && direct_act && a8w4_bf16_down && tokens >= 1024;
+  if (shared_seg && !combine_shared_down_) gemm_f32(shared_seg, 1, tokens, shared_split, I_s, false);
   if (d_debug_gather_) {
     // Hunt instrument: per-stage checksums of the chain's buffers.
     // Materialize stages bypassed by the optimized chain before reading them.

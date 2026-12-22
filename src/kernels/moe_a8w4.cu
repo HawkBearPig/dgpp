@@ -175,6 +175,11 @@ __device__ __forceinline__ void store_pair(float* p, float a, float b) {
   *reinterpret_cast<float2*>(p) = make_float2(a, b);
 }
 
+struct FlashCombine {
+  const uint16_t* down;
+  const int32_t* slot_row;
+};
+
 // A block covers 64 x 128 outputs or 128 x 128 on large dense grids.
 // Its eight warps form a 2 x 4 array. Each warp multiplies two or four
 // m16 fragments by the same four n8 fragments. A cp.async ring carries
@@ -194,7 +199,7 @@ __device__ __forceinline__ void store_pair(float* p, float a, float b) {
 // The dense form (segs null): one segment of dense_rows rows from row 0
 // against the matrix dense_w with its scales dense_ws.
 template <typename OutT, bool W8, int K, int BM, bool Tiled, bool SwiGLU = false, bool Relu2 = false,
-          bool Deep = false>
+          bool Deep = false, bool Combine = false>
 __global__
 __launch_bounds__(a8w4::kThreads, (W8 || K == 5120 ? 1 : 2)) void moe_grouped_a8w4_kernel(
     const uint8_t* __restrict__ a_codes, size_t a_code_stride, const uint8_t* __restrict__ a_scales,
@@ -204,7 +209,7 @@ __launch_bounds__(a8w4::kThreads, (W8 || K == 5120 ? 1 : 2)) void moe_grouped_a8
     const MoeTile* __restrict__ tiles, const int32_t* __restrict__ tile_count, int n_tiles,
     const uint8_t* __restrict__ dense_w, const float* __restrict__ dense_ws, int dense_rows,
     uint8_t* __restrict__ act, uint8_t* __restrict__ act_scales, const float* __restrict__ weights,
-    float limit) {
+    float limit, FlashCombine combine = {}) {
   dgpp_pdl_wait();
   using namespace a8w4;
   using Layout = Ring<K, W8, BM, SwiGLU, Deep>;
@@ -407,6 +412,29 @@ __launch_bounds__(a8w4::kThreads, (W8 || K == 5120 ? 1 : 2)) void moe_grouped_a8
     }
   };
 
+  // Segments are in expert order and stable within an expert. Sorting
+  // the six row numbers therefore gives the same order as ranking IDs,
+  // even for ties. Share each permutation across all 128 columns.
+  __shared__ int ordered[BM][6];
+  if constexpr (Combine) {
+    static_assert(W8 && K == 576 && BM == 64 && !SwiGLU && !Relu2 && std::is_same_v<OutT, uint16_t>);
+    if (tid < m_rows) {
+      int idx[6];
+#pragma unroll
+      for (int i = 0; i < 6; ++i) {
+        int key = combine.slot_row[(m0 + tid) * 6 + i];
+#pragma unroll
+        for (int j = 0; j < i; ++j) {
+          const int prev = idx[j];
+          idx[j] = min(key, prev);
+          key = max(key, prev);
+        }
+        idx[i] = key;
+      }
+#pragma unroll
+      for (int i = 0; i < 6; ++i) ordered[tid][i] = idx[i];
+    }
+  }
   float acc[kFragments][fragments][4];
 #pragma unroll
   for (int i = 0; i < kFragments; ++i)
@@ -491,7 +519,44 @@ __launch_bounds__(a8w4::kThreads, (W8 || K == 5120 ? 1 : 2)) void moe_grouped_a8
   }
   cp_wait<0>();
 
-  if constexpr (SwiGLU || Relu2) {
+  if constexpr (Combine) {
+    // Retire the operand ring and use it to exchange the rounded
+    // shared projection for eight adjacent columns per thread.
+    __syncthreads();
+    constexpr int pitch = BN + 8;
+    static_assert(BM * pitch * sizeof(uint16_t) <= Layout::bytes);
+    auto* shared = reinterpret_cast<uint16_t*>(smem);
+#pragma unroll
+    for (int i = 0; i < kFragments; ++i) {
+#pragma unroll
+      for (int h = 0; h < 2; ++h) {
+        const int m = wm * WM + i * 16 + q + h * 8;
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+          store_pair(shared + m * pitch + wn * 32 + j * 8 + 2 * t, acc[i][j][2 * h], acc[i][j][2 * h + 1]);
+      }
+    }
+    __syncthreads();
+    struct alignas(16) Vec { uint16_t data[8]; };
+#pragma unroll
+    for (int i = 0; i < BM / 16; ++i) {
+      const int m = tid / 16 + i * 16, col = (tid % 16) * 8;
+      if (m >= m_rows) continue;
+      Vec routed[6];
+#pragma unroll
+      for (int j = 0; j < 6; ++j)
+        routed[j] = *reinterpret_cast<const Vec*>(combine.down + size_t(ordered[m][j]) * 5120 + n0 + col);
+      Vec result = *reinterpret_cast<const Vec*>(shared + m * pitch + col);
+#pragma unroll
+      for (int e = 0; e < 8; ++e) {
+        float sum = 0.f;
+#pragma unroll
+        for (int j = 0; j < 6; ++j) sum = __fadd_rn(sum, bf16_bits_to_float(routed[j].data[e]));
+        result.data[e] = float_to_bf16_bits(__fadd_rn(sum, bf16_bits_to_float(result.data[e])));
+      }
+      *reinterpret_cast<Vec*>(out + size_t(m0 + m) * 5120 + n0 + col) = result;
+    }
+  } else if constexpr (SwiGLU || Relu2) {
     // Four lanes own 32 values. Keep both BF16 rounding points from
     // the unfused projection and activation before the group maximum.
     static_assert(!Relu2 || (Tiled && !W8 && (BM == kMoeA8w4LatentRows || BM == 64) && !SwiGLU));
@@ -710,6 +775,29 @@ void launch_dense_a8w8_bf16(const uint8_t* codes, size_t code_stride, const uint
                               nullptr, 0, out, out_stride, n, k, stream, nullptr, nullptr, 0,
                               m_group, w, w_scales);
 }
+
+void launch_flash_moe_finish(const uint8_t* codes, const uint8_t* scales, const uint8_t* w, const float* w_scales,
+                             const uint16_t* down, const int32_t* slot_row, uint16_t* out, int rows,
+                             cudaStream_t stream) {
+  if (rows <= 0) return;
+  if (!codes || !scales || !w || !w_scales || !down || !slot_row || !out ||
+      (reinterpret_cast<uintptr_t>(codes) | reinterpret_cast<uintptr_t>(w) |
+       reinterpret_cast<uintptr_t>(down) | reinterpret_cast<uintptr_t>(out)) % 16)
+    throw std::invalid_argument("invalid Flash shared expert projection");
+  constexpr int bytes = a8w4::Ring<576, true, 64>::bytes;
+  constexpr auto kernel = moe_grouped_a8w4_kernel<uint16_t, true, 576, 64, false, false, false, false, true>;
+  static const bool opted = [] {
+    DGPP_CUDA_OK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
+    return true;
+  }();
+  (void)opted;
+  constexpr int tiles = 5120 / a8w4::BN;
+  kernel<<<((rows + 63) / 64) * tiles, a8w4::kThreads, bytes, stream>>>(
+      codes, 576, scales, 20, nullptr, nullptr, nullptr, 0, out, 5120, 5120, 576, 1, 1, nullptr, nullptr,
+      tiles, w, w_scales, rows, nullptr, nullptr, nullptr, 0.f, FlashCombine{down, slot_row});
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+
 void launch_nemochonk_moe_relu2(const uint8_t* codes, const uint8_t* scales, const int32_t* rows,
                                 const MoeSegment* segs, const MoeExpertView* views, const MoeTile* tiles,
                                 const int32_t* tile_count, int tile_cap, uint8_t* act, uint8_t* act_scales,
