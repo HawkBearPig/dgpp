@@ -63,7 +63,10 @@ curl -sS http://127.0.0.1:18080/v1/chat/completions \
 
 Use the site's configured host and port if they differ. A user message
 can interleave text and PNG, JPEG or WebP data URIs. The Tekken v15
-frontend supports parallel function calls. Supply results in call order.
+frontend supports parallel function calls. Return one result for each
+call in the order the calls appeared. To steer the next reply, send a
+user message directly after the last tool result. DGPP groups consecutive
+user messages into one instruction and separates their text with a blank line.
 
 ## Precision and drafting
 

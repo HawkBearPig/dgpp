@@ -62,30 +62,58 @@ class NemoChonkFrontend final : public ModelFrontend {
     ids.push_back(36);
     literal("{\"reasoning_effort\": \"" + *level.effort + "\"}");
     ids.push_back(37);
-    bool need_user = true, results = false;
+    bool can_reply = false;
+    size_t pending_results = 0;
     size_t image_bytes = 0;
+    std::string user_text;
+    const auto flush_text = [&] {
+      if (user_text.empty()) return;
+      literal(user_text);
+      user_text.clear();
+    };
+    const auto is_user = [&](size_t index) {
+      return index < messages.size() && messages[index].at("role").as_string() == "user";
+    };
     for (; i < messages.size(); ++i) {
       const auto& m = messages[i];
       const auto role = m.at("role").as_string();
       const auto* content = m.find("content");
-      if (role == "tool" && results && content && content->is_string()) {
+      if (pending_results) {
+        if (role != "tool" || !content || !content->is_string())
+          throw std::invalid_argument("NemoChonk expects a tool result at messages[" +
+                                      std::to_string(i) + "] before the next instruction or reply");
         ids.push_back(7);
         literal(content->as_string());
         ids.push_back(8);
-        need_user = false;
-      } else if (role == "user" && need_user && !results && content) {
-        ids.push_back(3);
-        if (content->is_string()) {
+        --pending_results;
+        can_reply = pending_results == 0;
+      } else if (role == "user" && content) {
+        // Steering after tool results starts a new instruction. Tekken v15 groups
+        // adjacent user messages and joins their text before tokenization.
+        if (i == 0 || !is_user(i - 1)) ids.push_back(3);
+        const bool more_users = is_user(i + 1);
+        bool needs_separator = !user_text.empty();
+        const auto append_text = [&](std::string_view value) {
+          if (value.empty()) return;
+          if (needs_separator) user_text += "\n\n";
+          user_text += value;
+          needs_separator = false;
+        };
+        if (content->is_string() && user_text.empty() && !more_users) {
           literal(content->as_string());
+        } else if (content->is_string()) {
+          append_text(content->as_string());
         } else if (content->is_array()) {
           for (size_t j = 0; j < content->items().size(); ++j) {
             const auto& part = content->items()[j];
             const auto type = part.at("type").as_string();
             if (type == "text") {
-              literal(part.at("text").as_string());
+              append_text(part.at("text").as_string());
               continue;
             }
             if (type != "image_url") throw std::invalid_argument("NemoChonk expects text or image_url parts");
+            flush_text();
+            needs_separator = false;
             const auto where = "messages[" + std::to_string(i) + "].content[" + std::to_string(j) + "].image_url";
             ImagePreprocess pp;
             pp.pixtral = true;
@@ -106,13 +134,15 @@ class NemoChonkFrontend final : public ModelFrontend {
         } else {
           throw std::invalid_argument("NemoChonk expects text or an array of content parts");
         }
+        if (more_users) continue;
+        flush_text();
         ids.push_back(4);
-        need_user = false;
-      } else if (role == "assistant" && !need_user) {
+        can_reply = true;
+      } else if (role == "assistant" && can_reply) {
         if (content && content->is_string()) literal(content->as_string());
         const auto* calls = m.find("tool_calls");
-        results = calls && calls->is_array() && !calls->items().empty();
-        if (results) {
+        if (calls && calls->is_array()) {
+          pending_results = calls->items().size();
           for (const auto& call : calls->items()) {
             const auto& fn = call.at("function");
             ids.push_back(9);
@@ -126,12 +156,15 @@ class NemoChonkFrontend final : public ModelFrontend {
           }
         }
         ids.push_back(2);
-        need_user = true;
+        can_reply = false;
       } else {
-        throw std::invalid_argument("NemoChonk expects alternating instructions, replies and tool results");
+        throw std::invalid_argument("NemoChonk received an unexpected role at messages[" +
+                                    std::to_string(i) + "]: " + std::string(role));
       }
     }
-    if (need_user) throw std::invalid_argument("NemoChonk needs a final user message or tool result");
+    if (pending_results) throw std::invalid_argument("NemoChonk needs one result per tool call");
+    if (!can_reply)
+      throw std::invalid_argument("NemoChonk needs a final user message or tool result");
     validate_image_inputs(out.images, ids.size());
     return out;
   }
