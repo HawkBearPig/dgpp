@@ -572,8 +572,8 @@ struct CollectiveBus::Impl {
     return reinterpret_cast<uint64_t*>(
         bulk_arena_row(peer_ranks.size()));
   }
-  // The staging kernel's per-(peer, stripe) folds — the hashes the doors
-  // carry — after the counters (kBusMaxPeersSized slots), [peer][stripe].
+  // The staging kernel's hashes follow the counters. Reduce-scatter
+  // uses one row per peer. Allgather uses row zero for every peer.
   uint64_t* bulk_staged_hashes() const {
     return bulk_staged_counters() + kBusMaxPeersSized;
   }
@@ -1281,10 +1281,14 @@ struct CollectiveBus::Impl {
     const auto pace_grace = pace_wire / 4;
     for (size_t pi = 0; pi < n_peers; ++pi) {
       const size_t p = (rotate + pi) % n_peers;
+      // The allgather sends the same shard to every peer. All lanes
+      // register the whole arena and the bank drains across every lane
+      // before reuse, so one staged copy and fold can serve every send.
+      const size_t row = bulk.phase == 0 ? p : 0;
       const uint32_t n_out =
           bulk.phase == 0 ? bulk.plan.out_count[p] : bulk.plan.my_count;
       while (bulk.posted[p] < n_out &&
-             acquire_u64(&staged[p]) > bulk.posted[p]) {
+             acquire_u64(&staged[row]) > bulk.posted[p]) {
         const uint32_t k = bulk.posted[p];
         LaneState& lane = peers[p][k % peers[p].size()];
         const uint32_t slot = lane.cursor[1];
@@ -1328,11 +1332,11 @@ struct CollectiveBus::Impl {
         // send path stays ungated (its consumers are the flag kernels,
         // which never hash-gate).
         if (!rc.post_send_pair(BusPool::kBulk, slot, seq, len, &error,
-                               bulk_arena_row(p) + bank_offset +
+                               bulk_arena_row(row) + bank_offset +
                                    static_cast<size_t>(k) *
                                        req.bulk_stripe_bytes,
                                lane.stage_lkey, req.ctl_seq,
-                               bulk_staged_hashes()[p * kBusMaxBulkSegStripes +
+                               bulk_staged_hashes()[row * kBusMaxBulkSegStripes +
                                                     k])) {
           fail_lane(lane, error);
           poison_collective(req);
