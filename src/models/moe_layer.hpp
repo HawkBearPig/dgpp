@@ -29,6 +29,8 @@
 
 namespace dgpp {
 
+class IGemm;
+
 // Caller-owned PINNED staging for enqueue_decode's async route copies:
 // the decode step's D2H copies land here mid-step (stream-ordered, no
 // sync) and the caller reads them after its next stream sync — the
@@ -194,6 +196,8 @@ class MoeLayer {
   // The recipe's routed multiplies on the block-scaled tensor cores (on by
   // default) or on the BF16-activation kernels over the dequantized rows.
   void set_act_native_mma(bool on) { act_native_mma_ = on; }
+  // Borrow the model's GEMM plans for the packed rows' shared expert.
+  void set_packed_prefill_gemm(IGemm& gemm) { packed_prefill_gemm_ = &gemm; }
   bool act_qdq_fp8_block() const { return act_qdq_; }
 
   // Fills graph slot `table_slot`'s device expert-view table from the
@@ -386,6 +390,7 @@ class MoeLayer {
   // and the routed SwiGLU rows' E4M3 codes and scale bytes. Off: the
   // BF16-activation kernels on the dequantized rows (the tests' twin).
   bool act_native_mma_ = true;
+  IGemm* packed_prefill_gemm_ = nullptr;
   bool tiled_mxfp4_ = false;
   const uint8_t* tiled_scales_ = nullptr;
   uint8_t* d_a8_hidden_codes_ = nullptr;   // [max_tokens, hidden]

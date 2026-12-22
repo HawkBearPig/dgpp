@@ -720,6 +720,7 @@ void Dsv41Model::build_layer_objects(const Dsv41LayerResident& r) {
     const int slots = loader_.residency() == Dsv41Residency::Resident ? cfg_.num_hidden_layers : 0;
     moe_ = std::make_unique<MoeLayer>(moe_view(r.moe), moe_cfg_, max_tokens_, max_decode_rows_, slots, down_storage_);
     moe_->set_act_qdq_fp8_block(prefill_act_native_);
+    moe_->set_packed_prefill_gemm(gemm_);
   } else {
     moe_->rebind(moe_view(r.moe));
   }

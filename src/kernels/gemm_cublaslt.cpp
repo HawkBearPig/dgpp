@@ -868,7 +868,7 @@ bool CublasLtGemm::try_mxfp8_bf16(const uint8_t* act, size_t act_stride, const u
                                   const uint8_t* weight, const float* weight_scales, uint16_t* out, size_t out_stride,
                                   int m, int n, int k, void* workspace, size_t ws_bytes, cudaStream_t stream) {
   if (!workspace || !act || !scales || !weight || !weight_scales || !out ||
-      m <= 0 || n <= 0 || k <= 0 || n % 128 || k % 128 || act_stride < size_t(k) ||
+      m <= 0 || n <= 0 || k <= 0 || n % 64 || k % 128 || act_stride < size_t(k) ||
       out_stride < size_t(n) || out_stride > INT32_MAX || scale_stride < size_t(k / 32) ||
       act_stride % 16 || out_stride % 8 || scale_stride % 4 ||
       reinterpret_cast<uintptr_t>(scales) % 4 || reinterpret_cast<uintptr_t>(weight_scales) % 16 ||
@@ -876,7 +876,8 @@ bool CublasLtGemm::try_mxfp8_bf16(const uint8_t* act, size_t act_stride, const u
        reinterpret_cast<uintptr_t>(weight) | reinterpret_cast<uintptr_t>(out)) % 256)
     return false;
   const size_t a_bytes = ((size_t(m) + 127) / 128) * k * 4;
-  if (ws_bytes < a_bytes + size_t(n) * (k / 32)) return false;
+  const size_t w_bytes = ((size_t(n) + 127) / 128) * k * 4;
+  if (ws_bytes < a_bytes + w_bytes) return false;
   auto& p = impl_->get_plan(m, n, k, DType::F8_E4M3, GemmOut::BF16, act_stride, nullptr, 0,
                             1, 0, 0, 0, nullptr, false, false, int(out_stride), false, /*mxfp8=*/true);
   if (!p.supported) return false;

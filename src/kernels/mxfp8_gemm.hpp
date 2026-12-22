@@ -6,8 +6,8 @@
 
 namespace dgpp {
 // Pack 32-value activation scales and 32x32 power-of-two weight
-// scales into cuBLASLt's VEC32_UE8M0 layout. K and N are multiples
-// of 128. The padded activation rows are zero-filled.
+// scales into cuBLASLt's VEC32_UE8M0 layout. K is a multiple of 128,
+// N of 64. Both scale grids are padded to whole 128-row tiles.
 void launch_mxfp8_lt_scales(const uint8_t* scales, size_t stride, const float* weight_scales,
                             int m, int n, int k, uint8_t* a, uint8_t* w, cudaStream_t stream);
 

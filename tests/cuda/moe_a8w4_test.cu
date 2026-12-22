@@ -40,6 +40,7 @@
 #include "common/cuda_check.hpp"
 #include "common/dtypes.hpp"
 #include "kernels/act_quant.hpp"
+#include "kernels/gemm.hpp"
 #include "kernels/moe_launch.hpp"
 #include "kernels/latent_format.hpp"
 #include "kernels/moe_a8w4.hpp"
@@ -453,6 +454,54 @@ int run(int tokens, int experts, int topk, int n, int k, bool check_all, bool sp
   cudaFree(tiles);
   cudaFree(tile_count);
   return fails;
+}
+
+// The owner projects slices of the same rows. Exercise both leading
+// dimensions, a partial scale tile and a cache hit with new scale buffers.
+int check_mxfp8_projections() {
+  CublasLtGemm gemm;
+  constexpr int m = 1057;
+  struct Shape { int n, k, sa, so; };
+  std::mt19937 rng(41214);
+  int failures = 0;
+  for (auto [n, k, sa, so] : {Shape{8192, 1280, 1280, 32768}, Shape{1024, 4096, 32768, 8192},
+                               Shape{5120, 2048, 8192, 5120}, Shape{1280, 5120, 5120, 1280},
+                               Shape{576, 5120, sizeof(FlashMoeRow), 576}}) {
+    // The shared gate and up read both inputs at the packed row stride.
+    const int ss = n == 576 ? sa : sa / 32;
+    std::vector<uint8_t> acts(m * sa), weights(n * k), scales(m * ss);
+    std::vector<float> wscales(n / 32 * (k / 32));
+    for (auto* v : {&acts, &weights})
+      for (auto& x : *v) x = (rng() % 127) | (rng() & 128);
+    for (auto& x : scales) x = 112 + rng() % 13;
+    for (auto& x : wscales) x = std::ldexp(1.f, int(rng() % 13) - 15);
+    auto* a = dev(acts);
+    auto* w = dev(weights);
+    auto* as = dev(scales);
+    auto* ws = dev(wscales);
+    const size_t count = size_t(m) * so;
+    auto* expected = dev_alloc<uint16_t>(count);
+    auto* out = dev_alloc<uint16_t>(count);
+    const size_t bytes = size_t((m + 127) / 128 + (n + 127) / 128) * 128 * (k / 32);
+    auto* scratch = dev_alloc<uint8_t>(bytes * 2);
+    DGPP_CUDA_OK(cudaMemset(expected, 0xcd, count * 2));
+    launch_dense_a8w8_bf16(a, sa, as, ss, w, ws, expected, so, m, n, k, nullptr);
+    const auto reference = host(expected, count);
+    auto run = [&](uint8_t* buf, size_t cap) {
+      return gemm.try_mxfp8_bf16(a, sa, as, ss, w, ws, out, so, m, n, k, buf, cap, nullptr);
+    };
+    if (run(scratch, bytes - 1)) ++failures;
+    for (auto* buf : {scratch, scratch + bytes}) {
+      DGPP_CUDA_OK(cudaMemset(scratch, 0xcd, 2 * bytes));
+      DGPP_CUDA_OK(cudaMemset(out, 0xcd, count * 2));
+      if (!run(buf, bytes) || host(out, count) != reference) {
+        std::printf("[FAIL] MXFP8 projection %d x %d x %d\n", m, n, k);
+        ++failures;
+      }
+    }
+    for (void* p : std::vector<void*>{a, w, as, ws, expected, out, scratch}) cudaFree(p);
+  }
+  return failures;
 }
 
 // The FP8-weight form: one segment of `tokens` rows against an [n, k] E4M3
@@ -916,7 +965,7 @@ int main(int argc, char** argv) {
     else if (a == "--topk" && i + 1 < argc) topk = std::atoi(argv[++i]);
     else if (a == "--no-speed") speed = false;
   }
-  int fails = check_flash_moe_rows() + check_flash_shared();
+  int fails = check_flash_moe_rows() + check_flash_shared() + check_mxfp8_projections();
   fails += check_flash_expert_layout(kFlashExpertRoutes);
   fails += check_flash_expert_layout(kFlashDraftRoutes);
   // A ragged shape, every output checked: segments of 1 to a few hundred

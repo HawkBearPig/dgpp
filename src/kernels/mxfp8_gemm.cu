@@ -16,7 +16,7 @@ constexpr int kThreads = 128, kStages = 3;
 // A block writes one 128 x 4 tile of scales. Each warp contributes
 // one of the four 32-row groups. Weight scales repeat down 32 rows.
 __global__ void pack_lt_scales(const uint8_t* scales, size_t stride, const float* weight_scales,
-                               int m, int a_tiles, uint32_t* a, uint32_t* w) {
+                               int m, int n, int a_tiles, uint32_t* a, uint32_t* w) {
   dgpp_pdl_wait();
   const int lane = threadIdx.x % 32, group = threadIdx.x / 32;
   const int tile = blockIdx.y, col = blockIdx.x * 4;
@@ -28,7 +28,9 @@ __global__ void pack_lt_scales(const uint8_t* scales, size_t stride, const float
         row < m ? *reinterpret_cast<const uint32_t*>(scales + row * stride + col) : 0u;
   } else {
     const int row = (tile - a_tiles) * 4 + group;
-    const float4 v = *reinterpret_cast<const float4*>(weight_scales + size_t(row) * gridDim.x * 4 + col);
+    const float4 v = row < n / 32
+                         ? *reinterpret_cast<const float4*>(weight_scales + size_t(row) * gridDim.x * 4 + col)
+                         : float4{};
     const auto exp = [](float x) { return (__float_as_uint(x) >> 23) & 255u; };
     w[(tile - a_tiles) * tile_stride + dst] = exp(v.x) | (exp(v.y) << 8) | (exp(v.z) << 16) | (exp(v.w) << 24);
   }
@@ -295,8 +297,8 @@ void launch_minimax_swiglu_mxfp8_rows(const uint16_t* gate, const uint16_t* up, 
 void launch_mxfp8_lt_scales(const uint8_t* scales, size_t stride, const float* weight_scales,
                             int m, int n, int k, uint8_t* a, uint8_t* w, cudaStream_t stream) {
   const int tiles = (m + 127) / 128;
-  pack_lt_scales<<<dim3(k / 128, tiles + n / 128), 128, 0, stream>>>(
-      scales, stride, weight_scales, m, tiles, reinterpret_cast<uint32_t*>(a), reinterpret_cast<uint32_t*>(w));
+  pack_lt_scales<<<dim3(k / 128, tiles + (n + 127) / 128), 128, 0, stream>>>(
+      scales, stride, weight_scales, m, n, tiles, reinterpret_cast<uint32_t*>(a), reinterpret_cast<uint32_t*>(w));
   DGPP_CUDA_OK(cudaGetLastError());
 }
 

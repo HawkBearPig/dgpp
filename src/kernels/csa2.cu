@@ -838,8 +838,6 @@ score_prefill_kernel(const uint8_t* q_fp8, const uint8_t* k, const float* w_fold
   const int q = threadIdx.x / 128, r = base + q;
   const int64_t p0 = int64_t(blockIdx.x / groups) * N;
   if (p0 >= n) return;
-  const int64_t p = r < rows ? pos_sel[r] : -1;
-  const int64_t visible = p < 0 ? 0 : min(p + 1, n);
   const int tid = threadIdx.x % 128, warp = tid / 32, lane = tid % 32;
   // All query groups contribute to the key load. Clip that load at
   // their furthest visible entry, then mask the scores per query.
@@ -853,11 +851,16 @@ score_prefill_kernel(const uint8_t* q_fp8, const uint8_t* k, const float* w_fold
     if (r < rows && e < n) logits[int64_t(r) * logits_stride + e] = -INFINITY;
     return;
   }
-  for (int i = tid; r < rows && i < 32 * 8; i += 128) {
+  // Keep the copy loops at a fixed trip count even for a final, unpaired
+  // query. Its warps still load their share of the key tile.
+#pragma unroll
+  for (int i = tid; i < 32 * 8; i += 128) {
     const int row = i / 8, col = (i % 8) * 16;
-    *reinterpret_cast<uint4*>(a[q] + row * S + col) =
-        *reinterpret_cast<const uint4*>(q_fp8 + (int64_t(r) * 32 + row) * kCsa2IndexDim + col);
+    if (r < rows)
+      *reinterpret_cast<uint4*>(a[q] + row * S + col) =
+          *reinterpret_cast<const uint4*>(q_fp8 + (int64_t(r) * 32 + row) * kCsa2IndexDim + col);
   }
+#pragma unroll
   for (int i = threadIdx.x; i < N * 8; i += Q * 128) {
     const int row = i / 8, col = (i % 8) * 16;
     const int64_t e = p0 + row;
@@ -866,6 +869,8 @@ score_prefill_kernel(const uint8_t* q_fp8, const uint8_t* k, const float* w_fold
   }
   __syncthreads();
   if (r >= rows) return;
+  const int64_t p = pos_sel[r];
+  const int64_t visible = p < 0 ? 0 : min(p + 1, n);
   float acc[2][4][4] = {};
 #pragma unroll
   for (int kk = 0; kk < kCsa2IndexDim; kk += 32) {
