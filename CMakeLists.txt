@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(dgpp VERSION 0.4.14 LANGUAGES CXX)
+project(dgpp VERSION 0.4.15 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -1146,6 +1146,7 @@ if(DGPP_ENABLE_IBV)
     docs/model_cards/NemoChonk-Nano-95B-A7B-Preview.md DESTINATION docs/model_cards)
   install(FILES docs/muse_glimmer_plan.md docs/deepseek_v41_avifenesh_plan.md
     docs/nemochonk_nano_plan.md docs/benchmarks.md DESTINATION docs)
+  install(FILES docs/experiments/flash-1214-spark-ds41f.md DESTINATION docs/experiments)
   install(FILES requirements-download.txt LICENSE DESTINATION .)
   install(FILES docs/dependencies.md docs/networking.md docs/vision.md DESTINATION docs)
   install(FILES docs/nvme-cache.md docs/configuration.md docs/prefix-cache.md DESTINATION docs)

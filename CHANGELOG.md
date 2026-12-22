@@ -3,6 +3,20 @@
 The history by milestone. `PLAN.md` has the milestones' exit gates;
 project procedures and design guidance live in `docs/`.
 
+## v0.4.15 — 2026-12-22
+
+- Speed up [DeepSeek-V4.1-Flash-1214](docs/model_cards/DeepSeek-V4.1-Flash-1214.md)
+  on four Sparks. Overlap direct Engram reads with computation and
+  adapt the DSpark draft width for batches of four or more requests.
+- Reduce cold prefill time on long prompts by sharing index keys between
+  queries, selecting groups of keys before the exact top 512 and reusing
+  attention scratch space. Use cuBLASLt for eligible block-scaled FP8
+  projections, including the shared expert's gate and up projections.
+- Add an optional Sonar replay to the benchmark runner. The
+  [Spark-DS41F comparison](docs/experiments/flash-1214-spark-ds41f.md)
+  separates engine decode, cold prefill and client timing, and records
+  where the reference still leads.
+
 ## v0.4.14 — 2026-12-22
 
 - Add [NemoChonk Nano 95B A7B Preview](docs/model_cards/NemoChonk-Nano-95B-A7B-Preview.md)
