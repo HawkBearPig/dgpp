@@ -1,15 +1,20 @@
-// Arithmetic and state ownership for the Flash Preview. No checkpoint needed.
+// Arithmetic and state ownership for Flash and Nano. No checkpoint needed.
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
+#include <sstream>
 #include <memory>
 #include <random>
 #include <stdexcept>
 #include <vector>
 
+#include "../common/temp_dir.hpp"
 #include "common/cuda_check.hpp"
+#include "loaders/safetensors.hpp"
+#include "models/nemochonk/linear.hpp"
 #include "kernels/dsa.hpp"
 #include "kernels/mma_gemv.hpp"
 #include "kernels/moe_a8w4.hpp"
@@ -42,6 +47,129 @@ void sync() { DGPP_CUDA_OK(cudaDeviceSynchronize()); }
 float f(B x) { return bf16_bits_to_float(x); }
 B bf(float x) { return float_to_bf16_bits(x); }
 
+// Write a miniature Nano dense sublayer in the consolidated format.
+// Each output selects a different column, so every TP slice can be
+// checked against a scalar forward on the original, unsplit matrices.
+void test_serialized_ffn() {
+  constexpr int width = 128, channels = 4 * width, rows = 17;
+  const auto fixture_layout = [](int world) {
+    auto cfg = Config::nano_config(world);
+    cfg.hidden = width;
+    return layout(1, cfg);
+  };
+  const auto scale = [](int block) { return std::ldexp(1.f, block % 3 - 9); };
+  const auto column = [](int row, int k) { return (row * 37 + 5) % k; };
+  const auto coefficient = [&](int row, int k) {
+    return bf((104.f + row % 127) * scale((row * k + column(row, k)) / 32));
+  };
+  std::ostringstream json;
+  json << "{";
+  std::vector<uint8_t> payload;
+  for (const auto& b : fixture_layout(1).tensors) {
+    const size_t offset = payload.size();
+    payload.resize(offset + size_t(b.rows) * std::max(b.cols, 1) * dtype_size(b.dtype));
+    if (offset) json << ',';
+    json << "\"layers.1." << b.name << "\":{\"dtype\":\"" << dtype_name(b.dtype)
+         << "\",\"shape\":[" << b.rows;
+    if (b.cols) json << ',' << b.cols;
+    json << "],\"data_offsets\":[" << offset << ',' << payload.size() << "]}";
+    if (!b.mxfp8) continue;
+    if (b.dtype == DType::F32) {
+      for (int j = 0; j < b.rows * b.cols; ++j) {
+        const float value = scale(j);
+        std::memcpy(payload.data() + offset + 4 * j, &value, sizeof(value));
+      }
+    } else {
+      for (int j = 0; j < b.rows; ++j) {
+        const auto value = coefficient(j, b.cols);
+        const int dst = j * b.cols + column(j, b.cols);
+        std::memcpy(payload.data() + offset + 2 * dst, &value, sizeof(value));
+      }
+    }
+  }
+  json << "}";
+  test::TempDir root("nemochonk-nano");
+  const auto path = root.path() / "consolidated-00001-of-00001.safetensors";
+  {
+    std::ofstream out(path, std::ios::binary);
+    const auto header = json.str();
+    const uint64_t size = header.size();
+    out.write(reinterpret_cast<const char*>(&size), sizeof(size));
+    out.write(header.data(), size);
+    out.write(reinterpret_cast<const char*>(payload.data()), payload.size());
+    check(out.good(), "write miniature Nano checkpoint");
+  }
+  const auto shard = SafetensorsFile::open(path.string());
+  TensorTable tensors;
+  shard->for_each([&](const TensorInfo& t) { tensors.emplace(t.name, &t); });
+
+  const auto rounded = [](float value, float step) {
+    return fp8_e4m3_bits_to_float(float_to_fp8_e4m3_bits(value / step)) * step;
+  };
+  const auto linear = [&](const B* src, int row, int k) {
+    const int c = column(row, k), group = c / 32;
+    float maximum = 0.f;
+    for (int i = 0; i < 32; ++i) maximum = std::max(maximum, std::abs(f(src[group * 32 + i])));
+    if (!maximum) return B(0);
+    const float a = rounded(f(src[c]), std::exp2(std::ceil(std::log2(maximum / 448.f))));
+    const float w = rounded(f(coefficient(row, k)), scale(row * (k / 32) + group));
+    return bf(a * w);
+  };
+  Buffer<B> x(rows * width), mid(rows * channels), out(rows * width);
+  Buffer<uint8_t> codes(rows * channels), scales(rows * channels / 32);
+  const MxWorkspace mx{codes, scales};
+  std::vector<B> reference(rows * channels);
+  for (int i = 0; i < rows * width; ++i) x[i] = bf((i % 109 - 54) / 32.f);
+  for (int t = 0; t < rows; ++t)
+    for (int j = 0; j < channels; ++j) {
+      const float y = f(linear(x.ptr + t * width, j, width));
+      const float positive = 16.f * std::tanh(std::max(y, 0.f) / 16.f);
+      reference[t * channels + j] = bf(positive * positive);
+    }
+  for (int world : {1, 2, 4}) {
+    const auto l = fixture_layout(world);
+    const int local = channels / world;
+    Buffer<uint8_t> image(l.bytes);
+    const auto projection = [&](const std::string& key) {
+      for (const auto& b : l.tensors)
+        if (b.name == key) return reinterpret_cast<const B*>(image.ptr + b.offset);
+      throw std::runtime_error("missing serialized projection");
+    };
+    for (int rank = 0; rank < world; ++rank) {
+      l.materialize(tensors, "layers.1.", rank, image);
+      for (int n : {1, rows}) {
+        mx.ffn(x, projection("ffn.ffn.w1.weight"), projection("ffn.ffn.w2.weight"), mid, out,
+               n, width, local, nullptr);
+        sync();
+        for (int t = 0; t < n; ++t) {
+          const auto* ref = reference.data() + t * channels;
+          // The fused activation leaves the BF16 up projection in mid.
+          // Check its rounded values and the exact packed input to down.
+          for (int g = 0; g < local; g += 32) {
+            const int base = rank * local + g, dst = t * local + g;
+            float maximum = 0.f;
+            for (int j = 0; j < 32; ++j) {
+              check(mid[dst + j] == linear(x.ptr + t * width, base + j, width), "Nano FFN up shard");
+              maximum = std::max(maximum, f(ref[base + j]));
+            }
+            const int exponent = maximum ? int(std::ceil(std::log2(maximum / 448.f))) : -127;
+            check(scales[dst / 32] == exponent + 127, "Nano FFN activation scale");
+            for (int j = 0; j < 32; ++j) {
+              const auto code = float_to_fp8_e4m3_bits(std::ldexp(f(ref[base + j]), -exponent));
+              check(codes[dst + j] == code, "Nano FFN activation code");
+            }
+          }
+          for (int j = 0; j < width; ++j) {
+            const bool owns = column(j, channels) / local == rank;
+            const auto expected = owns ? linear(ref, j, channels) : B(0);
+            check(out[t * width + j] == expected, "Nano FFN output shard");
+          }
+        }
+      }
+    }
+  }
+}
+
 void test_pixtral_merge() {
   constexpr int h = 2, w = 3, channels = 2048;
   Buffer<B> in(h * w * 4 * channels), out(h * w * 4 * channels);
@@ -57,8 +185,8 @@ void test_pixtral_merge() {
       }
 }
 
-void test_router_pair() {
-  constexpr int g = experts / ranks, l = latent / ranks, max_rows = 32;
+void test_router_pair(int hidden, int latent) {
+  const int g = experts / ranks, l = latent / ranks, max_rows = 32;
   Buffer<B> gate(g * hidden), down(l * hidden), x(max_rows * hidden), wire(max_rows * (2 * g + l));
   Buffer<float> logits(max_rows * g);
   Buffer<B> projected(max_rows * l);
@@ -80,9 +208,9 @@ void test_router_pair() {
   }
 }
 
-void test_columns() {
-  constexpr int rows = 7, n = rows * hidden, m = rows * latent, picks = rows * routes;
-  constexpr int g = experts / ranks, l = latent / ranks, up = hidden / ranks;
+void test_columns(int hidden, int latent) {
+  const int rows = 7, n = rows * hidden, m = rows * latent, picks = rows * routes;
+  const int g = experts / ranks, l = latent / ranks, up = hidden / ranks;
   std::mt19937 rng(123);
   const auto draw = [&] { return std::uniform_real_distribution<float>(-5.f, 5.f)(rng); };
   Buffer<B> wire(n), down(m);
@@ -99,9 +227,9 @@ void test_columns() {
       std::copy_n(down.ptr + t * latent + r * l, l, slice + rows * 2 * g + t * l);
     }
   }
-  route(gate, bias, ref_ids, ref_weight, rows, nullptr);
+  route(gate, bias, ref_ids, ref_weight, rows, nullptr, hidden == nano_hidden);
   launch_mxfp8_quantize_rows(down, latent, rows, latent, ref_codes, ref_scales, nullptr);
-  route_columns(wire, bias, ids, weight, codes, scales, rows, nullptr);
+  route_columns(wire, bias, ids, weight, codes, scales, rows, nullptr, hidden == nano_hidden);
   sync();
   check(!std::memcmp(ref_ids.ptr, ids.ptr, picks * sizeof(int32_t)), "gathered router ids");
   check(!std::memcmp(ref_weight.ptr, weight.ptr, picks * sizeof(float)), "gathered router weights");
@@ -118,9 +246,9 @@ void test_columns() {
   for (int r = 0; r < ranks; ++r)
     for (int t = 0; t < rows; ++t)
       std::copy_n(extra.ptr + t * hidden + r * up, up, wire.ptr + (r * rows + t) * up);
-  wide_write(ref, shared, extra, params, params + 3, rows, nullptr);
-  wide_write(x, shared, wire, params, params + 3, rows, nullptr, true);
-  add_columns(wire, shared, out, rows, nullptr);
+  wide_write(ref, shared, extra, params, params + 3, rows, nullptr, false, hidden);
+  wide_write(x, shared, wire, params, params + 3, rows, nullptr, true, hidden);
+  add_columns(wire, shared, out, rows, nullptr, hidden);
   sync();
   check(!std::memcmp(ref.ptr, x.ptr, 3 * n * sizeof(B)), "gathered expert residual");
   for (int i = 0; i < n; ++i) check(out[i] == bf(f(extra[i]) + f(shared[i])), "gathered draft residual");
@@ -186,9 +314,14 @@ void test_route() {
   Buffer<float> logits(experts), bias(experts), weights(routes);
   Buffer<int32_t> ids(routes);
   logits[0] = -2;
-  bias[0] = 8;
+  // With a unit bias, only the score-space router selects the
+  // negative-logit expert. The next slot has zero logit and bias.
+  bias[0] = 1;
   for (int i = 1; i < routes; ++i) logits[i] = 2.f / i;
   route(logits, bias, ids, weights, 1, nullptr);
+  sync();
+  check(ids[0] == 1 && ids[routes - 1] == routes, "logit-space membership");
+  route(logits, bias, ids, weights, 1, nullptr, true);
   sync();
   float sum = 0;
   for (int i = 0; i < routes; ++i) sum += 1.f / (1.f + std::exp(-logits[i]));
@@ -218,7 +351,7 @@ void test_wide() {
     check(x[i] == bf(1.25f + (i % 2 ? .95f : -.95f)), "stream retention and write");
 }
 
-void test_transition(int rows) {
+void test_transition(int rows, int hidden) {
   const int n = hidden * rows;
   Buffer<B> x(3 * n), ref(3 * n), delta(n), extra(n), params(12), w(2 * hidden), y(2 * n), out(2 * n);
   std::mt19937 rng(33);
@@ -235,9 +368,9 @@ void test_transition(int rows) {
       std::copy_n(x.ptr, 3 * n, ref.ptr);
       const B* other = add ? extra.ptr : nullptr;
       const WideRead a{params + 6, w, out}, b{params + 9, w + hidden, count == 2 ? out + n : nullptr};
-      wide_write(ref, delta, other, params, params + 3, rows, nullptr);
-      wide_read(ref, a.read, a.weight, y, rows, nullptr, b.read, b.weight, count == 2 ? y + n : nullptr);
-      wide_transition(x, delta, other, params, params + 3, rows, nullptr, a, b);
+      wide_write(ref, delta, other, params, params + 3, rows, nullptr, false, hidden);
+      wide_read(ref, a.read, a.weight, y, rows, nullptr, b.read, b.weight, count == 2 ? y + n : nullptr, hidden);
+      wide_transition(x, delta, other, params, params + 3, rows, nullptr, a, b, hidden);
       sync();
       check(!std::memcmp(x.ptr, ref.ptr, 3 * n * sizeof(B)), "fused residual update");
       check(!std::memcmp(out.ptr, y.ptr, count * n * sizeof(B)), "fused residual readers");
@@ -245,7 +378,14 @@ void test_transition(int rows) {
   }
 }
 
+template <int heads>
 void test_gdp() {
+  constexpr auto cfg = heads == flash.heads ? flash : Config::nano_config(24 / heads);
+  using GdpState = GdpStateOf<heads>;
+  struct State {
+    GdpState layer[cfg.recurrent_layers];
+  };
+  static_assert(cfg.gdp_bytes() == sizeof(GdpState) && cfg.state_bytes() == sizeof(State));
   constexpr int n = 67, q = heads * 128, k = 3 * q, v = heads * 192;
   Buffer<int32_t> ids(n), spans(4);
   Buffer<int64_t> pos(n);
@@ -264,6 +404,7 @@ void test_gdp() {
   fill(vs, n * v);
   fill(gate, n * heads * 64);
   fill(beta_decay, n * heads * 4);
+  bias[0] = bf(32);  // distinguish the Flash floor from unbounded Nano decay
   Buffer<B> packed(n * heads * 68);
   for (int i = 0; i < n; ++i) {
     auto* row = packed.ptr + i * heads * 68;
@@ -281,15 +422,18 @@ void test_gdp() {
   spans[3] = 2;
   Gdp g{qs, ks, vs, gate, beta_decay, filter, filter, filter, a, bias, norm, qk,
         state.ptr->layer, saved.ptr->layer, tmp, factors};
-  gdp({ids, pos, spans, 2, n, 0}, g, out, nullptr);
+  gdp({ids, pos, spans, 2, n, 0}, g, out, nullptr, heads);
   sync();
+  const float log_decay = -32.f - f(beta_decay[n * heads * 3]);
+  const float expected_decay = std::exp(cfg.nano ? log_decay : -20.f);
+  check(std::abs(factors[0].x / expected_decay - 1.f) < 1.e-5f, "GDP log decay lower bound");
   // Include multiple tokens in a packed call to check all three strides.
   Buffer<State> grouped(2);
   Gdp joined = g;
   joined.gate = packed;
   joined.beta_decay = nullptr;
   joined.state = grouped.ptr->layer;
-  gdp({ids, pos, spans, 2, n, 0}, joined, step, nullptr);
+  gdp({ids, pos, spans, 2, n, 0}, joined, step, nullptr, heads);
   sync();
   check(!std::memcmp(step.ptr, out.ptr, n * heads * 64 * sizeof(B)), "GDP joint coefficient layout");
   for (int i : {0, 1})
@@ -320,7 +464,7 @@ void test_gdp() {
     Gdp one{qs.ptr + i * q, ks.ptr + i * k, vs.ptr + i * v, packed.ptr + i * heads * 68,
             nullptr, filter, filter, filter, a, bias, norm, qk, serial.ptr->layer,
             saved.ptr->layer, tmp, factors};
-    gdp({ids.ptr + i, pos.ptr + i, spans, 1, 1, i == 0}, one, step.ptr + i * heads * 64, nullptr);
+    gdp({ids.ptr + i, pos.ptr + i, spans, 1, 1, i == 0}, one, step.ptr + i * heads * 64, nullptr, heads);
   }
   sync();
   for (int d = 0; d < 64; ++d)
@@ -332,10 +476,11 @@ void test_gdp() {
     check(!std::memcmp(state[i].layer, serial[i].layer, sizeof(GdpState)), "GDP history or state drift");
 }
 
-void test_experts() {
-  // Include an incompletely filled second tile and check different
+void test_experts(int latent, int inner) {
+  // Include an incompletely filled final tile and check different
   // per-block scales. Neither matrix is square.
-  constexpr int n = 37, bytes = inner * latent / 2;
+  constexpr int n = 75;
+  const int bytes = inner * latent / 2;
   Buffer<uint8_t> payload(2 * bytes), scales(bytes / 8), act(n * inner), as(n * inner / 32);
   std::mt19937 rng(64);
   for (int i = 0; i < bytes * 2; ++i) payload[i] = rng();
@@ -352,7 +497,7 @@ void test_experts() {
   Buffer<B> fc1(2 * n * inner);
   Buffer<float> fc2(2 * n * latent);
   for (int i : {0, 1}) {
-    if (i) launch_mxfp4_retile_latent(views, 1, nullptr);
+    if (i) launch_mxfp4_retile_latent(views, 1, nullptr, latent, inner);
     launch_moe_grouped_a8w4_bf16(act, latent, as, latent / 32, nullptr, seg, 1, n, views, 0,
                                  fc1.ptr + i * n * inner, inner, inner, latent, nullptr, nullptr, nullptr, 0, i);
     launch_moe_grouped_a8w4_f32(act, inner, as, inner / 32, nullptr, seg, 1, n, views, 1,
@@ -365,25 +510,31 @@ void test_experts() {
   Buffer<int32_t> count(1), rows(n);
   tiles[0] = {0, 0};
   tiles[1] = {0, kMoeA8w4LatentRows};
-  count[0] = 2;
+  tiles[2] = {0, 2 * kMoeA8w4LatentRows};
+  count[0] = 3;
   for (int i = 0; i < n; ++i) rows[i] = n - i - 1;
   std::fill_n(act.ptr, latent, 0);  // a zero group in the partial tile
   Buffer<uint8_t> codes(n * inner), ref(n * inner), exp(n * inner / 32), ref_exp(n * inner / 32);
   launch_moe_grouped_a8w4_bf16(act, latent, as, latent / 32, rows, seg, 1, n, views, 0,
-                               fc1, inner, inner, latent, nullptr, tiles, count, 2, true);
+                               fc1, inner, inner, latent, nullptr, tiles, count, 3, true);
   launch_nemochonk_relu2_mxfp8_rows(fc1, n, inner, ref, ref_exp, nullptr);
   // The host sees a bound on the number of tiles. Vary that bound
-  // across the pipeline cutoff while keeping the same two live tiles.
-  for (int cap : {320, 321}) {
-    launch_nemochonk_moe_relu2(act, as, rows, seg, views, tiles, count, cap, codes, exp, nullptr);
-    launch_moe_grouped_a8w4_f32(codes, inner, exp, inner / 32, nullptr, seg, 1, n, views, 1,
-                                fc2, latent, latent, inner, nullptr, tiles, count, cap, true);
-    launch_moe_grouped_a8w4_f32(ref, inner, ref_exp, inner / 32, nullptr, seg, 1, n, views, 1,
-                                fc2.ptr + n * latent, latent, latent, inner, nullptr, nullptr, nullptr, 0, true);
-    sync();
-    check(!std::memcmp(exp.ptr, ref_exp.ptr, n * inner / 32), "fused expert E8M0 scales");
-    check(!std::memcmp(codes.ptr, ref.ptr, n * inner), "fused expert E4M3 codes");
-    check(!std::memcmp(fc2.ptr, fc2.ptr + n * latent, n * latent * sizeof(float)), "expert pipeline depth");
+  // across the pipeline cutoff while keeping the same live rows.
+  sync();
+  for (int tile_rows : {32, 64}) {
+    count[0] = (n + tile_rows - 1) / tile_rows;
+    for (int i = 0; i < count[0]; ++i) tiles[i] = {0, i * tile_rows};
+    for (int cap : {320, 321}) {
+      launch_nemochonk_moe_relu2(act, as, rows, seg, views, tiles, count, cap, codes, exp, nullptr, latent, inner, tile_rows);
+      launch_moe_grouped_a8w4_f32(codes, inner, exp, inner / 32, nullptr, seg, 1, n, views, 1,
+                                  fc2, latent, latent, inner, nullptr, tiles, count, cap, true, tile_rows);
+      launch_moe_grouped_a8w4_f32(ref, inner, ref_exp, inner / 32, nullptr, seg, 1, n, views, 1,
+                                  fc2.ptr + n * latent, latent, latent, inner, nullptr, nullptr, nullptr, 0, true);
+      sync();
+      check(!std::memcmp(exp.ptr, ref_exp.ptr, n * inner / 32), "fused expert E8M0 scales");
+      check(!std::memcmp(codes.ptr, ref.ptr, n * inner), "fused expert E4M3 codes");
+      check(!std::memcmp(fc2.ptr, fc2.ptr + n * latent, n * latent * sizeof(float)), "expert pipeline depth");
+    }
   }
 }
 
@@ -429,7 +580,7 @@ void test_index_exchange() {
   for (int i = 0; i < rows; ++i) check(counts[i] == topk, "wide index count");
 }
 
-void test_index_selection(int rows, int pages) {
+void test_index_selection(int rows, int pages, bool four = false) {
   const int tokens = pages * block;
   Buffer<int32_t> ids(rows), table(pages * 2), counts(rows), selected(rows * topk), counter(2);
   Buffer<int64_t> pos(rows);
@@ -444,10 +595,11 @@ void test_index_selection(int rows, int pages) {
   for (int i = 0; i < tokens; ++i) scales[i] = std::ldexp(1.f, int(rng() % 9) - 8);
   for (int i = 0; i < tokens * 128; ++i) index[i] = code();
   for (int r = 0; r < rows; ++r) {
-    ids[r] = (r / 3) % 2;
+    // Eleven rows cross both a pairing boundary and a request boundary.
+    ids[r] = (r / (four ? 11 : 3)) % 2;
     pos[r] = r % 9 == 3 ? -1 : r % 9 == 4 ? topk - 1 : r % 9 == 5 ? topk : tokens - 1 - 11 * r;
-    for (int i = 0; i < 1024; ++i) padded[r * 4096 + i] = q[r * 1024 + i] = code();
-    for (int i = 0; i < 8; ++i)
+    for (int i = 0; i < (four ? 512 : 1024); ++i) padded[r * 4096 + i] = q[r * 1024 + i] = code();
+    for (int i = 0; i < (four ? 4 : 8); ++i)
       padded_w[r * 32 + i] = w[r * 8 + i] = r % 7 == 1 ? 0.f : float(int(rng() % 100) - 50) / 81;
   }
   for (int n : {1, 7, 8, 9, 15, 16, 32, 33, 96, 4}) {
@@ -455,7 +607,7 @@ void test_index_selection(int rows, int pages) {
     auto run = [&](int h) {
       dsa_select_decode(h == 8 ? q.ptr : padded.ptr, h == 8 ? w.ptr : padded_w.ptr, ids, pos, n,
                         table, pages, index, scales, block, h, 128, topk, 1, topk, selected, counts,
-                        h == 8 ? compact.ptr : scratch.ptr, tokens, counter, 0, nullptr, true);
+                        h == 8 ? compact.ptr : scratch.ptr, tokens, counter, 0, nullptr, true, four && h == 8);
       sync();
     };
     run(32);
@@ -476,10 +628,27 @@ void test_index_selection(int rows, int pages) {
   }
 }
 
-void test_draft_selection() {
-  constexpr int requests = 5, stride = 4, width = vocab / ranks;
+void test_draft_input() {
+  constexpr int rows = 17, width = 2 * nano_hidden, size = rows * width;
+  Buffer<B> left(size / 2), right(size / 2), combined(size);
+  Buffer<uint8_t> codes(size), ref_codes(size), scales(size / 32), ref_scales(size / 32);
+  for (int i = 0; i < size / 2; ++i) {
+    const int j = i / nano_hidden * width + i % nano_hidden;
+    combined[j] = left[i] = bf((i % 71 - 35) * .01f);
+    combined[j + nano_hidden] = right[i] = bf(i % 83 - 41);
+  }
+  launch_mxfp8_quantize_rows(combined, width, rows, width, ref_codes, ref_scales, nullptr);
+  quantize_draft_inputs(left, right, codes, scales, rows, nullptr);
+  sync();
+  check(!std::memcmp(codes, ref_codes, size), "MTP input concatenation");
+  check(!std::memcmp(scales, ref_scales, size / 32), "MTP input scale layout");
+}
+
+void test_draft_selection(const Config& cfg) {
+  constexpr int requests = 5, stride = 4;
+  const int hidden = cfg.hidden, width = vocab / cfg.ranks, heads = cfg.index_heads, query_dim = heads * 128;
   constexpr int accepted[requests] = {4, 1, 0, 3, 2};
-  constexpr int cols = hidden, rows = requests * stride;
+  const int cols = hidden, rows = requests * stride;
   Buffer<int64_t> pos(rows), chosen(requests);
   Buffer<int32_t> ids(rows), chosen_ids(requests);
   Buffer<B> states(rows * hidden), normalized(rows * cols), compact(requests * hidden), context(requests * cols);
@@ -496,40 +665,55 @@ void test_draft_selection() {
     for (int d = 0; d < width; ++d) logits[q * width + d] = float(q * width + d + 1);
   }
   const Batch b{ids, pos, nullptr, 0, rows, 0};
-  gather_draft_inputs(b, states, normalized, chosen_ids, chosen, compact, context, requests, nullptr);
-  scatter_draft_outputs(pos, compact, logits, hidden_out, out, requests, stride, nullptr);
+  gather_draft_inputs(b, states, normalized, chosen_ids, chosen, compact, context, requests, nullptr, hidden);
+  scatter_draft_outputs(pos, compact, logits, hidden_out, out, requests, stride, nullptr, hidden, cfg.ranks);
   // Compare the compact index queries with the full append. Every
   // accepted key must still be written even when its query is skipped.
   constexpr int pages = topk / block + 1;
   Buffer<int32_t> table(requests * pages);
   for (int q = 0; q < requests; ++q) table[q * pages + pages - 1] = q;
-  Buffer<B> k(rows * 256), idx(rows * 128), query(rows * 1024), weights(rows * 8);
+  Buffer<B> k(rows * 256), idx(rows * 128), query(rows * query_dim), weights(rows * heads);
   for (int i = 0; i < rows * 256; ++i) k[i] = bf(float(i + 1));
-  for (int i = 0; i < rows * 1024; ++i) query[i] = bf(float(i % 173 - 86));
-  for (int i = 0; i < rows * 8; ++i) weights[i] = bf(float(i + 1));
+  for (int i = 0; i < rows * query_dim; ++i) query[i] = bf(float(i % 173 - 86));
+  for (int i = 0; i < rows * heads; ++i) weights[i] = bf(float(i + 1));
   constexpr int slots = requests * block;
   Buffer<uint8_t> kc(slots * 256), vc(slots * 256), index(slots * 128);
   Buffer<float> ks(slots * 2), vs(slots * 2), scales(slots);
   Buffer<uint8_t> full(rows * 1024), packed(requests * 1024);
   Buffer<float> fw(rows * 8), pw(requests * 8);
   SparseCache cache{kc, vc, index, ks, vs, scales, table, pages};
-  Buffer<B> last_query(requests * 1024), last_weights(requests * 8);
+  Buffer<B> last_query(requests * query_dim), last_weights(requests * heads);
+  std::fill_n(packed.ptr, requests * 1024, 0xff);
+  std::fill_n(pw.ptr, requests * 8, 1.f);
+  std::fill_n(full.ptr, rows * 1024, 0xff);
+  std::fill_n(fw.ptr, rows * 8, 1.f);
   for (int q = 0; q < requests; ++q) {
     const int last = q * stride + std::max(0, accepted[q] - 1);
-    std::copy_n(query.ptr + last * 1024, 1024, last_query.ptr + q * 1024);
-    std::copy_n(weights.ptr + last * 8, 8, last_weights.ptr + q * 8);
+    std::copy_n(query.ptr + last * query_dim, query_dim, last_query.ptr + q * query_dim);
+    std::copy_n(weights.ptr + last * heads, heads, last_weights.ptr + q * heads);
   }
-  append(b, cache, {k, k, idx, last_query, last_weights, packed, pw, stride}, true, nullptr);
+  append(b, cache, {k, k, idx, last_query, last_weights, packed, pw, stride, heads}, true, nullptr);
   sync();
   for (int row = 0; row < rows; ++row)
     check((ks[2 * (ids[row] * block + 42 + row)] > 0) == (pos[row] >= 0), "draft cache prefix");
-  append(b, cache, {k, k, idx, query, weights, full, fw}, true, nullptr);
+  append(b, cache, {k, k, idx, query, weights, full, fw, 1, heads}, true, nullptr);
   sync();
   for (int q = 0; q < requests; ++q) {
     const int last = q * stride + std::max(0, accepted[q] - 1);
     check(chosen[q] == pos[last] && chosen_ids[q] == ids[last], "wrong draft position");
     check(!std::memcmp(packed.ptr + q * 1024, full.ptr + last * 1024, 1024), "draft index query");
     check(!std::memcmp(pw.ptr + q * 8, fw.ptr + last * 8, 8 * sizeof(float)), "draft index weights");
+    if (accepted[q]) {
+      // All input heads have amax in (56,112], hence scale 1/4.
+      for (int h = 0; h < heads; ++h) {
+        const float expected = f(weights[last * heads + h]) * .25f / std::sqrt(128.f * heads);
+        check(std::abs(pw[q * 8 + h] - expected) < 1.e-6f, "index query scaling");
+      }
+      for (int h = heads; h < 8; ++h) {
+        check(pw[q * 8 + h] == 0, "index weight padding");
+        for (int i = 0; i < 128; ++i) check(!packed[(q * 8 + h) * 128 + i], "index query padding");
+      }
+    }
     check(!std::memcmp(context.ptr + q * cols, normalized.ptr + last * cols, cols * sizeof(B)), "draft normalized input");
     check(!std::memcmp(hidden_out.ptr + last * hidden, states.ptr + last * hidden, hidden * sizeof(B)), "draft hidden");
     for (int d = 0; d < width; ++d)
@@ -556,7 +740,7 @@ void test_attention_groups() {
   const RowRun grouped{.T = 521, .span_lens = lengths, .num_spans = 6, .decode_spans = 1};
   std::vector<int> modes;
   int launches = 0;
-  attention_groups(grouped, [&](int first, int rows, bool warp) {
+  attention_groups(grouped, 0, [&](int first, int rows, bool warp, int) {
     check(first == int(modes.size()), "noncontiguous attention groups");
     modes.insert(modes.end(), rows, warp);
     ++launches;
@@ -564,7 +748,7 @@ void test_attention_groups() {
   check(launches == 3 && modes.size() == 521, "attention groups failed to coalesce");
   int offset = 0;
   for (int n : lengths) {
-    attention_groups(RowRun{.T = n, .decode = offset == 0}, [&](int first, int rows, bool warp) {
+    attention_groups(RowRun{.T = n, .decode = offset == 0}, 0, [&](int first, int rows, bool warp, int) {
       check(first == 0 && rows == n && warp == (n >= 128), "solo attention path");
       for (int j = 0; j < rows; ++j) check(modes[offset + j] == warp, "batch changed attention path");
     });
@@ -572,8 +756,71 @@ void test_attention_groups() {
   }
 }
 
-void test_attention() {
-  constexpr int n = 2, splits = 2, width = sparse_heads * 256;
+void test_stage_bounds() {
+  constexpr int rows = 512, visible = 65536;
+  constexpr size_t space = staged_prefill_floats(visible, rows);
+  check(stage_visible_tokens(visible - rows, rows, space) == visible, "64K prefill staging boundary");
+  check(!stage_visible_tokens(visible - rows, rows, space - 1), "insufficient split-attention storage");
+  check(!stage_visible_tokens(visible - rows + 1, rows, space + 256), "prefix outside staging budget");
+  check(!stage_visible_tokens(128 * 127 + 1, 128, space), "excess prefill conversion per query");
+  check(!stage_visible_tokens(-1, 128, space), "inactive prefill");
+  constexpr size_t full = staged_prefill_floats(131072, 4096);
+  check(stage_visible_tokens(131072 - 4096, 4096, full) == 131072, "128K prefill staging boundary");
+  check(!stage_visible_tokens(131073 - 4096, 4096, full + 256), "prefix exceeds 128K");
+  const int32_t lengths[] = {4, 128, 240, 17, 512};
+  const int64_t positions[] = {41, topk - 1, 0, 0, visible};
+  const RowRun run{.T = 901, .span_pos0 = positions, .span_lens = lengths, .num_spans = 5, .decode_spans = 1};
+  const int expected[] = {0, topk - 1 + 128, 240, 0, 0};
+  int i = 0, offset = 0;
+  attention_groups(run, space, [&](int first, int count, bool warp, int staged) {
+    check(i < 5 && first == offset && count == lengths[i], "staged attention span boundaries");
+    check(warp == (count >= 128) && staged == expected[i], "mixed prefill staged prefix");
+    offset += count;
+    ++i;
+  });
+  check(i == 5 && offset == run.T, "missing staged span");
+  attention_groups(RowRun{.T = rows, .decode = true}, space, [](int, int, bool warp, int staged) {
+    check(!warp && !staged, "decode must skip prefill staging");
+  });
+}
+
+void test_staged_attention(int local_heads) {
+  constexpr int rows = 129, visible = topk + rows, pages = (visible + block - 1) / block;
+  constexpr int tokens = pages * block;
+  const int width = local_heads * 256;
+  Buffer<int32_t> ids(rows), table(2 * pages), selected(rows * topk), counts(rows);
+  Buffer<uint8_t> k(tokens * 256), v(tokens * 256);
+  Buffer<float> ks(2 * tokens), vs(2 * tokens), output(rows * width), ref(rows * width);
+  Buffer<float> scratch(staged_prefill_floats(visible, rows));
+  Buffer<B> q(rows * width);
+  // A nonzero request slot, reversed physical pages, partial final
+  // page, short lists, an empty row and two scales per plane.
+  for (int i = 0; i < pages; ++i) table[pages + i] = pages - 1 - i;
+  for (int i = 0; i < 2 * tokens; ++i) {
+    ks[i] = i % 7 ? std::ldexp(1.f, i % 9 - 11) : 0.f;
+    vs[i] = std::ldexp(1.f, i % 5 - 8);
+  }
+  for (int i = 0; i < tokens * 256; ++i) {
+    k[i] = uint8_t((i % 127) | (i & 128));
+    v[i] = uint8_t((i % 123) | (i & 128));
+  }
+  for (int i = 0; i < rows * width; ++i) q[i] = bf((i % 137 - 68) / 64.f);
+  for (int row = 0; row < rows; ++row) {
+    ids[row] = 1;
+    counts[row] = row < 66 ? row : row == 66 ? topk - 1 : topk;
+    for (int j = 0; j < counts[row]; ++j) selected[row * topk + j] = j + row + 1;
+  }
+  const SparseCache cache{k, v, nullptr, ks, vs, nullptr, table, pages};
+  qsa_attn_prefill_warp(q, width, reinterpret_cast<B*>(k.ptr), reinterpret_cast<B*>(v.ptr), ids,
+                        selected, topk, counts, rows, local_heads, 1, block, table, pages,
+                        1.f / 16.f, ref, nullptr, ks, vs, true);
+  staged_prefill(cache, ids, visible, q, selected, counts, rows, local_heads, scratch, output, nullptr);
+  sync();
+  check(!std::memcmp(ref.ptr, output.ptr, rows * width * sizeof(float)), "staged attention differs from FP8");
+}
+
+void test_attention(int sparse_heads) {
+  const int n = 2, splits = 2, width = sparse_heads * 256;
   Buffer<int32_t> ids(n), table(1), selected(n * topk), counts(n);
   Buffer<int64_t> pos(n);
   pos[1] = 1;
@@ -587,7 +834,7 @@ void test_attention() {
   causal_list(b, selected, counts, nullptr);
   qsa_attn_partial_gather(q, width, reinterpret_cast<B*>(kc.ptr), reinterpret_cast<B*>(vc.ptr),
                           ids, selected, topk, counts, n, splits, sparse_heads, 1, 256, block, table, 1, 1.f / 16.f,
-                          m, l, c, nullptr, 0, 8, 1, ks, vs, true);
+                          m, l, c, nullptr, 0, std::min(8, sparse_heads), 1, ks, vs, true);
   dsa_attn_combine(m, l, c, n, splits, sparse_heads, 256, output, nullptr);
   Buffer<float> warp_out(n * width);
   qsa_attn_prefill_warp(q, width, reinterpret_cast<B*>(kc.ptr), reinterpret_cast<B*>(vc.ptr), ids,
@@ -603,25 +850,39 @@ void test_attention() {
 int main() try {
   int devices = 0;
   if (cudaGetDeviceCount(&devices) != cudaSuccess || !devices) return 2;
+  test_serialized_ffn();
   test_pixtral_merge();
-  test_router_pair();
-  test_columns();
+  for (const Config& cfg : {flash, Config::nano_config(4)}) {
+    test_router_pair(cfg.hidden, cfg.latent);
+    test_columns(cfg.hidden, cfg.latent);
+    test_transition(7, cfg.hidden);
+    test_transition(513, cfg.hidden);
+  }
   test_route();
   test_route_tiles();
   test_relu2_mxfp8();
   test_wide();
-  test_transition(7);
-  test_transition(513);
-  test_gdp();
-  test_experts();
+  test_gdp<10>();
+  test_gdp<24>();
+  test_gdp<12>();
+  test_gdp<6>();
+  test_experts(latent, inner);
+  for (int world : {1, 2, 4}) test_experts(768, 4096 / world);
   test_index_gate();
   test_index_exchange();
   test_index_selection(96, 145);
   test_index_selection(9, 2048);
-  test_draft_selection();
+  test_index_selection(96, 1025, true);
+  test_draft_input();
+  test_draft_selection(flash);
+  for (const int world : {1, 2, 4}) test_draft_selection(Config::nano_config(world));
   test_projection_groups();
   test_attention_groups();
-  test_attention();
+  test_stage_bounds();
+  for (int local : {4, 8, 16}) {
+    test_attention(local);
+    test_staged_attention(local);
+  }
   return 0;
 } catch (const std::exception& e) {
   std::fprintf(stderr, "%s\n", e.what());

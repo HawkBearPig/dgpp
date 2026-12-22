@@ -17,8 +17,9 @@ inline constexpr size_t kFlashExpertPlanBytes =
     (1 + 12 * kFlashExpertRows * kFlashExpertRoutes) * sizeof(int);
 void launch_mxfp4_retile(const MoeExpertView* views, int experts, bool restore, cudaStream_t stream);
 
-// Two projections per expert, 1536 -> 1792 -> 1536, at view offsets 0 and 1.
-void launch_mxfp4_retile_latent(const MoeExpertView* views, int experts, cudaStream_t stream);
+// Two projections per expert, latent -> inner -> latent, at view offsets 0 and 1.
+void launch_mxfp4_retile_latent(const MoeExpertView* views, int experts, cudaStream_t stream,
+                                int latent, int inner);
 
 // Each of the three tiled projections has one E8M0 byte per 32 values.
 // The optional decode cache packs four common exponents in a byte.

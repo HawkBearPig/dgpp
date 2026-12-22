@@ -199,8 +199,20 @@ def served_model(host, port):
 
 def completion_prompt(prompt_class, task, model=None):
     """Keep the task in prefill. The model must generate the entire answer."""
+    nano = model == "mistralai/NemoChonk-Nano-95B-A7B-Preview"
     if prompt_class == "code":
+        if nano:
+            # The parser task can spend the entire budget on operator tables.
+            task += " Start with a function or class definition immediately after the imports."
         return f'"""{task}"""\n\nfrom __future__ import annotations\n\n'
+    if nano and prompt_class == "chat":
+        # A question/answer pair can lead to a second question within the cap.
+        return ("Write a detailed technical article of at least 500 words. Use section headings and full "
+                f"paragraphs.\n\n{task}\n\n## Detailed explanation\n\n")
+    if nano and prompt_class in ("prose", "math"):
+        # Markdown headings invite another task or a grading rubric. Use
+        # Mistral's literal delimiters and start at the visible answer.
+        return f"[INST]{task}\n\nWrite at least 500 words.[/INST][THINK][/THINK]"
     if model in GLIMMER_MODELS and prompt_class in ("prose", "math", "chat"):
         # Complete a visible answer in the checkpoint's own turn format.
         # A generic Markdown heading can lead Glimmer to repeat the task.

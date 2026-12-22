@@ -18,6 +18,11 @@ Use `reasoning_effort` on chat requests. The template rejects
 The [NemoChonk Flash template](model_cards/NemoChonk-Flash-422B-A24B-Preview.md)
 uses Mistral's consolidated shards and Tekken tokenizer. Allow room for
 a local resident image of about 66 GiB per rank during initial staging.
+The [NemoChonk Nano templates](model_cards/NemoChonk-Nano-95B-A7B-Preview.md)
+use the same file format. Allow 58, 32 or 19 GiB per rank for resident
+images on one, two or four nodes, respectively. Each world size uses a
+separate cache entry. Keep `engine.activations` at `native` and
+`engine.kv_dtype` at `fp8` for both models.
 
 For LoRA adapter loading or access to logits and activations, see
 [runtime adapters and research inference](runtime-adapters.md). Adapter serving

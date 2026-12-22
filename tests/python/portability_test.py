@@ -599,6 +599,7 @@ class PortabilityTest(unittest.TestCase):
             "HawkBearPig/flint-FP8-NVFP4": "flint_fp8-nvfp4",
             "MiniMaxAI/MiniMax-M3.1-Flash": "minimax-m3.1-flash_nvfp4-mxfp8",
             "mistralai/NemoChonk-Flash-422B-A24B-Preview": "nemochonk-flash-422b-a24b-preview_mxfp4-bf16",
+            "mistralai/NemoChonk-Nano-95B-A7B-Preview": "nemochonk-nano-95b-a7b-preview_mxfp4-mxfp8",
             "meta-models/Muse-Glimmer-1.5-30B-NVFP4": "muse-glimmer-1.5-30b_nvfp4",
             "HawkBearPig/Muse-Glimmer-1.5-30B-NVFP4A16-Hybrid": "muse-glimmer-1.5-30b_nvfp4a16-hybrid",
             "thinkingmachines/Inkling-2-Mini": "inkling-2-mini_nvfp4-mxfp8",

@@ -40,7 +40,8 @@ it. Rank 0 serves metrics on its HTTP endpoint. See the
   `qwen-3.8-flash-next`, `qwen3.8-27b`, `qwen4-35b-a3b`, `deepseek-v4-flash`,
   `deepseek-v4.1-flash`, `deepseek-v4.1-flash-1017`, `deepseek-v4.1-flash-1214`,
   `mimo-v2.6-flash`, `dory1.0-4b`, `flint`, `minimax-m3.1-flash`,
-  `inkling-2-mini`, `muse-glimmer-1.5-30b` and `ergo`.
+  `inkling-2-mini`, `muse-glimmer-1.5-30b`, `nemochonk-flash-422b-a24b-preview`,
+  `nemochonk-nano-95b-a7b-preview` and `ergo`.
 - The quant names the checkpoint representation: `fp8`, `nvfp4`,
   `nvfp4a16-hybrid` for Glimmer with a BF16 vocabulary and W4A16 text layers,
   `nvfp4-fp8` for the custom GLM-5.3-Flash hybrid, `int4-int8` for the full
@@ -52,6 +53,9 @@ it. Rank 0 serves metrics on its HTTP endpoint. See the
   ships (MXFP4 experts, FP8 dense and attention, FP8 Engram tables mapped
   from the NVMe) and for MiMo-V2.6-Flash as it ships (MXFP4 experts, FP8
   fused attention projections and dense MLPs, BF16 o_proj / head),
+  `mxfp4-bf16` for NemoChonk Flash (MXFP4 experts and BF16 trunk),
+  `mxfp4-mxfp8` for NemoChonk Nano (MXFP4 experts with MXFP8 attention
+  and feed-forward projections),
   `fp8-nvfp4` for Flint's mixed export (FP8 or NVFP4 routed experts per
   projection as the export names them, every other tensor BF16),
   `nvfp4-mxfp8` for MiniMax M3.1 Flash (NVFP4 routed experts and MXFP8 dense
@@ -167,6 +171,9 @@ them.
 | [cluster_flint_fp8-nvfp4_w2.example.json](cluster_flint_fp8-nvfp4_w2.example.json) | the same on two nodes: the heads, experts and MLP slices halved per rank | ditto |
 | [cluster_flint_fp8-nvfp4_w4.example.json](cluster_flint_fp8-nvfp4_w4.example.json) | the same on four nodes | ditto |
 | [cluster_nemochonk-flash-422b-a24b-preview_mxfp4-bf16_w4.example.json](cluster_nemochonk-flash-422b-a24b-preview_mxfp4-bf16_w4.example.json) | NemoChonk Flash Preview with Pixtral and function tools on four Sparks, BF16 backbone, MXFP4 routed experts with MXFP8 activations, FP8 sparse attention cache, eight slots and a shared 1,048,576-token pool. | Disable the three MTP proposals with `--no-mtp`. |
+| [cluster_nemochonk-nano-95b-a7b-preview_mxfp4-mxfp8_w1.example.json](cluster_nemochonk-nano-95b-a7b-preview_mxfp4-mxfp8_w1.example.json) | NemoChonk Nano Preview on one Spark, 24 GDP heads and 4,096 expert channels per rank. Eight slots share 1,048,576 tokens. Includes Pixtral and function tools. | Disable three-token MTP with `--no-mtp`. |
+| [cluster_nemochonk-nano-95b-a7b-preview_mxfp4-mxfp8_w2.example.json](cluster_nemochonk-nano-95b-a7b-preview_mxfp4-mxfp8_w2.example.json) | NemoChonk Nano Preview on two Sparks, 12 GDP heads and 2,048 expert channels per rank. Eight slots share 1,048,576 tokens. Includes Pixtral and function tools. | Disable three-token MTP with `--no-mtp`. |
+| [cluster_nemochonk-nano-95b-a7b-preview_mxfp4-mxfp8_w4.example.json](cluster_nemochonk-nano-95b-a7b-preview_mxfp4-mxfp8_w4.example.json) | NemoChonk Nano Preview on four Sparks, 6 GDP heads and 1,024 expert channels per rank. Eight slots share 1,048,576 tokens. Includes Pixtral and function tools. | Disable three-token MTP with `--no-mtp`. |
 | [cluster_inkling-2-mini_nvfp4-mxfp8_w1.example.json](cluster_inkling-2-mini_nvfp4-mxfp8_w1.example.json) | Inkling 2 Mini (`thinkingmachines/Inkling-2-Mini`) as shipped on one Spark: the looped model's 48 layer visits a token, native expert activations, the BF16 decode matrices in the lossless 12-bit form with their BF16 bytes kept for passes of more than eight rows (`"bf12+bf16"`), a BF16 K/V cache of 204 KiB a token with one plane per visit and per draft layer, a 393,216-token pool, eight request slots, the bundled draft model's seven proposals with the verify depth scheduled from its measured row cost (3.9 ms a row on a 39 ms pass), image inputs | plain decode: `--no-mtp`; BF16 expert inputs: `"activations": "bf16"` |
 | [cluster_inkling-2-mini_nvfp4-mxfp8_w2.example.json](cluster_inkling-2-mini_nvfp4-mxfp8_w2.example.json) | the same on two nodes: the heads and every expert's intermediate width halved per rank, 102 KiB of K/V a token a rank, a 786,432-token pool, 2.2 ms a verify row on a 25.7 ms pass | ditto |
 | [cluster_inkling-2-mini_nvfp4-mxfp8_w4.example.json](cluster_inkling-2-mini_nvfp4-mxfp8_w4.example.json) | the same on four nodes: 51 KiB of K/V a token a rank, a 1,572,864-token pool that seats one stream at the model's 1,048,576-token limit beside others, 1.4 ms a verify row on an 18.2 ms pass | ditto |

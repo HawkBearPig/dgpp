@@ -1142,9 +1142,10 @@ if(DGPP_ENABLE_IBV)
     docs/model_cards/DeepSeek-V4.1-Flash-1214.md
     docs/model_cards/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw.md
     docs/model_cards/Muse-Glimmer-1.5-30B-NVFP4.md
-    docs/model_cards/NemoChonk-Flash-422B-A24B-Preview.md DESTINATION docs/model_cards)
+    docs/model_cards/NemoChonk-Flash-422B-A24B-Preview.md
+    docs/model_cards/NemoChonk-Nano-95B-A7B-Preview.md DESTINATION docs/model_cards)
   install(FILES docs/muse_glimmer_plan.md docs/deepseek_v41_avifenesh_plan.md
-    docs/benchmarks.md DESTINATION docs)
+    docs/nemochonk_nano_plan.md docs/benchmarks.md DESTINATION docs)
   install(FILES requirements-download.txt LICENSE DESTINATION .)
   install(FILES docs/dependencies.md docs/networking.md docs/vision.md DESTINATION docs)
   install(FILES docs/nvme-cache.md docs/configuration.md docs/prefix-cache.md DESTINATION docs)
@@ -1292,13 +1293,21 @@ add_executable(nemochonk_test tests/host/nemochonk_test.cpp)
 target_link_libraries(nemochonk_test PRIVATE dgpp_models_nemochonk dgpp_serve dgpp_text Threads::Threads)
 dgpp_set_common(nemochonk_test)
 add_test(NAME nemochonk_test COMMAND nemochonk_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/nemochonk_prompt_goldens.jsonl)
-set_tests_properties(nemochonk_test PROPERTIES SKIP_RETURN_CODE 2)
+add_test(NAME nemochonk_nano_test COMMAND nemochonk_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/nemochonk_prompt_goldens.jsonl --nano)
+set_tests_properties(nemochonk_test nemochonk_nano_test PROPERTIES SKIP_RETURN_CODE 2)
+add_test(NAME nemochonk_layout_test COMMAND nemochonk_test --layout)
 
 add_executable(nemochonk_kernel_test tests/cuda/nemochonk_test.cpp)
 target_link_libraries(nemochonk_kernel_test PRIVATE dgpp_models_nemochonk)
 dgpp_set_common(nemochonk_kernel_test)
 add_test(NAME nemochonk_kernel_test COMMAND nemochonk_kernel_test)
 set_tests_properties(nemochonk_kernel_test PROPERTIES SKIP_RETURN_CODE 2 LABELS "cuda")
+
+add_executable(nemochonk_nano_forward_test tests/cuda/nemochonk_nano_forward_test.cpp)
+target_link_libraries(nemochonk_nano_forward_test PRIVATE dgpp_models_nemochonk dgpp_serve)
+dgpp_set_common(nemochonk_nano_forward_test)
+add_test(NAME nemochonk_nano_forward_test COMMAND nemochonk_nano_forward_test)
+set_tests_properties(nemochonk_nano_forward_test PROPERTIES SKIP_RETURN_CODE 2 RUN_SERIAL TRUE)
 
 # Amazon Ergo's tokenizer and chat format on the real pack (host). Skips
 # with rc 2 when the pack is not in the cache.
@@ -3531,7 +3540,8 @@ get_property(DGPP_ALL_TESTS DIRECTORY PROPERTY TESTS)
 foreach(_test IN LISTS DGPP_ALL_TESTS)
   set_tests_properties(${_test} PROPERTIES LABELS "gpu")
 endforeach()
-set_tests_properties(kernel_sweep_test tokenizer_patterns_test word_cache_test bpe_test unit unit_tests http_server_test nvme_cache_test cache_storage_test serve_test serve_test_wake fabric_serve_test fabric_serve_test_wake scheduler_test shutdown_watchdog_test engine_watchdog_test
+set_tests_properties(nemochonk_nano_forward_test PROPERTIES LABELS "gpu;checkpoint")
+set_tests_properties(nemochonk_layout_test kernel_sweep_test tokenizer_patterns_test word_cache_test bpe_test unit unit_tests http_server_test nvme_cache_test cache_storage_test serve_test serve_test_wake fabric_serve_test fabric_serve_test_wake scheduler_test shutdown_watchdog_test engine_watchdog_test
   qwen_yarn_fixture_test qwen_w4a4_plan_default qwen_w4a4_plan_mode_0 qwen_w4a4_plan_mode_1
   qwen_w4a4_plan_mode_empty qwen_w4a4_plan_mode_invalid PROPERTIES LABELS "host")
 set_tests_properties(research_launcher_host research_worker_host research_inspect_test checkpoint_audit_test chat_template_generator_test route_trace_test nemochonk_profile_test sampling_profile_test spec_ab_probe_test
@@ -3549,7 +3559,7 @@ set_tests_properties(tokenizer_test qwen_tokenizer_test glm4_tokenizer_test dsv4
   dsv4_tokenizer_test dsv4_prompt_test glm_dsa_tokenizer_test mimo_tokenizer_test flint_tokenizer_test
   inkling2_tokenizer_test
   glm_dsa_chat_template_test mimo_chat_template_test flint_chat_template_test inkling2_chat_template_test
-  dory_grammar_repro
+  dory_grammar_repro nemochonk_test nemochonk_nano_test
   PROPERTIES LABELS "host;checkpoint")
 foreach(_test qwen_forward_fixture qwen_forward_generate glm4_forward_fixture
     glm4_forward_generate mimo_forward_fixture mimo_forward_generate mimo_forward_generate_teacher

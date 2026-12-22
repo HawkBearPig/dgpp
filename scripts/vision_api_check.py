@@ -32,14 +32,18 @@ def main():
     if not args.model:
         args.model = models[0]['id']
     assert any(m['id'] == args.model and 'image' in m.get('input_modalities', []) for m in models)
+    nano = args.model == 'mistralai/NemoChonk-Nano-95B-A7B-Preview'
 
     def run(colors, names, stream=False, n=1, width=112, height=112, prefix=''):
         content = [{'type': 'text', 'text': prefix + 'What is the dominant color of each image? '
                     'Answer only the color names, in image order.'}]
         content += [{'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,' +
                     base64.b64encode(png(color, width, height)).decode()}} for color in colors]
+        # With thousands of context tokens, Nano can spend more than 256
+        # tokens reasoning even at low effort. Check the visible answer.
         body = {'model': args.model, 'messages': [{'role': 'user', 'content': content}],
-                'temperature': 0, 'max_tokens': 256, 'reasoning_effort': 'low', 'stream': stream, 'n': n}
+                'temperature': 0, 'max_tokens': 1024 if nano and prefix else 256,
+                'reasoning_effort': 'low', 'stream': stream, 'n': n}
         if stream:
             body['stream_options'] = {'include_usage': True, 'include_obfuscation': False}
         request = urllib.request.Request(args.url + '/v1/chat/completions', data=json.dumps(body).encode(),
@@ -64,20 +68,31 @@ def main():
                 assert cursor >= 0, (names, text)
                 cursor += len(name)
         print(json.dumps({'expected': names, 'answers': texts, 'stream': stream, 'usage': usage}), flush=True)
+        return usage['prompt_tokens']
 
     red, blue, green = (255, 0, 0), (0, 0, 255), (0, 255, 0)
     run([red], ['red'])
     run([blue], ['blue'])
     run([red, blue], ['red', 'blue'])
-    run([green], ['green'], stream=True)
+    small = run([green], ['green'], stream=True)
     run([blue], ['blue'], n=2)
-    run([red], ['red'], width=1000, height=900)
-    # Put the image beyond a text-prefill chunk boundary, including MTP's
-    # shifted embedding input and the subsequent chunk's state.
-    run([green], ['green'], prefix='Context. ' * 1200)
-    # A 1024-token image beginning around row 1500 straddles the 2048-row
-    # GLM prefill boundary, rather than merely starting in a later chunk.
-    run([red], ['red'], width=1000, height=900, prefix='Context. ' * 750)
+    large = run([red], ['red'], width=1000, height=900)
+    # Exercise an image entirely after a prefill boundary, then an image
+    # straddling it. The Nano templates use 4096 rows. With Tekken each
+    # line below occupies six tokens. Repeating a single word thousands
+    # of times can induce loops.
+    def measurements(rows):
+        values = ''.join(f'{1000 + i},{1000 + (i * 137) % 9000}\n' for i in range(rows))
+        return f'Background data (ignore for the image question)\nid,value\n{values}\n'
+
+    after = measurements(720) if nano else 'Context. ' * 1200
+    across = measurements(565) if nano else 'Context. ' * 750
+    end = run([green], ['green'], prefix=after)
+    split = run([red], ['red'], width=1000, height=900, prefix=across)
+    if nano:
+        # Use actual token counts to ensure the intended boundaries.
+        assert end - small > 4096
+        assert split - large + small < 4096 < split - small
     with ThreadPoolExecutor(max_workers=2) as pool:
         jobs = [pool.submit(run, [red], ['red']), pool.submit(run, [blue], ['blue'])]
         for job in jobs:

@@ -265,6 +265,8 @@ void dsa_prepare_kernel_smem();
 //   counter_ws: int32 [2] (the scoring ticket and the rows-done count).
 // The eight-head path requires ReLU, dim 128, kpool 1 and complete pages
 // of a multiple of 16 keys. It accepts up to 96 rows per launch.
+// four_active_heads permits pairing queries when the upper four of
+// eight heads are zero-padded in both q_fp8 and w_folded.
 // For 32 and 64 heads, up to 96 rows launch in groups of at most eight
 // (the fused kernel's shared-memory bound; a group is the same work at any
 // grouping); grid_blocks <= 0 picks the default (at least a group's rows
@@ -300,7 +302,7 @@ void dsa_select_decode(const void* q_fp8, const float* w_folded,
                        int32_t* out_counts, void* select_ws,
                        int64_t ws_max_pools, int32_t* counter_ws,
                        int grid_blocks, cudaStream_t stream,
-                       bool relu = false);
+                       bool relu = false, bool four_active_heads = false);
 
 // Prefill select over the materialized dot buffer. Optional workspace:
 // dsa_select_prefill_workspace_bytes(rows, dot_stride, select_k) bytes,

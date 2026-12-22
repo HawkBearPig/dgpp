@@ -5,6 +5,9 @@ project procedures and design guidance live in `docs/`.
 
 ## Unreleased
 
+- Add [NemoChonk Nano 95B A7B Preview](docs/model_cards/NemoChonk-Nano-95B-A7B-Preview.md)
+  on one, two and four GB10 nodes. Read the four Mistral shards directly
+  and serve text, images and tools with the bundled three-token draft.
 - Rename the [research tools](docs/research-inference.md) and their
   opt-in key. Update research configs to use `engine.research_tools`
   and clients to use `dgpp-research-inspect`, `dgpp-research-worker` or

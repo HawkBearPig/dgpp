@@ -1115,14 +1115,14 @@ struct MimoFamily final : ServeFamily {
 
 struct NemoChonkFamily final : ServeFamily {
   using Model = dgpp::nemo::Model;
+  dgpp::nemo::Config cfg;
   std::unique_ptr<Model> model;
   std::string ckpt;
   std::vector<int64_t> eos{2};
 
-  NemoChonkFamily(const std::string& checkpoint, int world) : ckpt(checkpoint) {
-    dgpp::nemo::validate(ckpt, world);
-  }
-  const char* name() const override { return "nemochonk_flash"; }
+  NemoChonkFamily(const std::string& checkpoint, int world)
+      : cfg(dgpp::nemo::validate(checkpoint, world)), ckpt(checkpoint) {}
+  const char* name() const override { return cfg.nano ? "nemochonk_nano" : "nemochonk_flash"; }
   int default_mtp_depth() const override { return 3; }
   int64_t vocab_size() const override { return dgpp::nemo::vocab; }
   const std::vector<int64_t>& eos_token_ids() const override { return eos; }
@@ -1138,17 +1138,17 @@ struct NemoChonkFamily final : ServeFamily {
   size_t graph_mixed_variant_bytes(bool) const override { return size_t{2} << 20; }
   bool model_opens_thinking() const override { return true; }
   int decode_rows_cap() const override { return 32; }
-  size_t lat_slot_bytes(int rows) const override { return size_t(rows) * (dgpp::nemo::hidden + dgpp::nemo::latent) * 2; }
+  size_t lat_slot_bytes(int rows) const override { return size_t(rows) * (cfg.hidden + cfg.latent) * 2; }
   dgpp::MemoryPlan plan(int rows, int64_t context, int, int, bool, int slots, bool mtp, int decode) const override {
-    return Model::plan_memory(rows, context, slots, decode, mtp);
+    return Model::plan_memory(rows, context, slots, decode, mtp, cfg);
   }
   size_t snapshot_bytes(int, bool mtp) const override {
-    return sizeof(dgpp::nemo::State) + (mtp ? dgpp::nemo::hidden * 2 : 0);
+    return cfg.state_bytes() + (mtp ? cfg.hidden * 2 : 0);
   }
-  size_t cache_block_bytes(int, bool mtp) const override { return Model::block_bytes(mtp); }
+  size_t cache_block_bytes(int, bool mtp) const override { return Model::block_bytes(mtp, cfg); }
   void build_model(dgpp::BoundaryReducer* reducer, int rank, int, bool, int rows, int64_t pool,
                    int slots, bool mtp, int decode) override {
-    model = std::make_unique<Model>(ckpt, rank, reducer, rows, pool, slots, decode, mtp);
+    model = std::make_unique<Model>(ckpt, rank, reducer, rows, pool, slots, decode, mtp, cfg);
   }
   void destroy_model() override { model.reset(); }
   size_t model_snapshot_bytes() const override { return model ? model->session_snapshot_bytes() : 0; }
@@ -1840,7 +1840,7 @@ std::unique_ptr<ServeFamily> make_family(const std::string& ckpt, std::string_vi
         "(deepseek_v41) indexer's budget; this checkpoint's family has no configurable selection budget");
   if (arch == dgpp::ModelArchitecture::DeepseekV4) return std::make_unique<Dsv4Family>(ckpt);
   if (arch == dgpp::ModelArchitecture::MimoV2) return std::make_unique<MimoFamily>(ckpt, kv_format);
-  if (arch == dgpp::ModelArchitecture::NemoChonkFlash) {
+  if (arch == dgpp::ModelArchitecture::NemoChonkFlash || arch == dgpp::ModelArchitecture::NemoChonkNano) {
     if (activations != "native" || kv_format != dgpp::LatentFormat::kFp8)
       throw std::invalid_argument("NemoChonk requires engine.activations=native and engine.kv_dtype=fp8");
     return std::make_unique<NemoChonkFamily>(ckpt, world);
@@ -1982,6 +1982,7 @@ using dgpp::serve::checkpoint_text_asset;
 // for that stack applies to both; a family check that names one of them
 // alone would refuse the other's legitimate configuration.
 bool qwen4_family(std::string_view name) { return name == "qwen4_exp" || name == "qwen4_moe"; }
+bool nemochonk_family(std::string_view name) { return name == "nemochonk_flash" || name == "nemochonk_nano"; }
 
 int serve_openai(dgpp::sched::SchedulerEngine* engine, int64_t vocab_size,
                  const std::vector<int64_t>& eos_ids, const std::string& ckpt,
@@ -2001,7 +2002,7 @@ int serve_openai(dgpp::sched::SchedulerEngine* engine, int64_t vocab_size,
   std::optional<dgpp::text::ChatTemplate> tpl;
   std::unique_ptr<dgpp::serve::ModelFrontend> frontend;
   uint64_t template_hash = 0;
-  if (family_name == "nemochonk_flash") {
+  if (nemochonk_family(family_name)) {
     frontend = std::make_unique<dgpp::serve::NemoChonkFrontend>(&tok);
     template_hash = 0x74656b6b656e000full;
   } else if (family_name == "deepseek_v41") {
@@ -3169,7 +3170,7 @@ int main(int argc, char** argv) {
   if (mtp && !mtp_depth_explicit && !ckpt.empty()) {
     const dgpp::ModelArchitecture arch =
         dgpp::detect_architecture_file(ckpt);
-    if (arch == dgpp::ModelArchitecture::NemoChonkFlash) {
+    if (arch == dgpp::ModelArchitecture::NemoChonkFlash || arch == dgpp::ModelArchitecture::NemoChonkNano) {
       mtp_depth = 3;
     } else if (arch == dgpp::ModelArchitecture::MinimaxM3) {
       const auto draft =
@@ -4274,7 +4275,7 @@ int main(int argc, char** argv) {
     }
     if (std::string(family->name()) != "glm5" && std::string(family->name()) != "glm_moe_dsa" &&
         std::string(family->name()) != "mimo_v2" && std::string(family->name()) != "flint" &&
-        std::string(family->name()) != "ergo" && family_name != "nemochonk_flash" &&
+        std::string(family->name()) != "ergo" && !nemochonk_family(family_name) &&
         std::string(family->name()) != "qwen3_5" && !qwen4_family(family->name()) && kv_dtype != "bf16")
       DGPP_LOG_WARN("serve: --kv-dtype {} applies to the GLM-5.3 latent caches, the MiMo-V2, Flint and Ergo K/V caches "
                     "and the Qwen3.5 / Qwen3.8-Flash-Next K/V pools only; the {} caches stay bf16",
@@ -4345,7 +4346,7 @@ int main(int argc, char** argv) {
     sampling_defaults.min_p = generation_defaults.effective_min_p();
     sampling_defaults.repetition_penalty =
         generation_defaults.effective_repetition_penalty();
-    if (family_name == "nemochonk_flash" && !generation_defaults.file_found) {
+    if (nemochonk_family(family_name) && !generation_defaults.file_found) {
       sampling_defaults.temperature = 1.f;
       sampling_defaults.top_p = 1.f;
       sampling_defaults.min_p = 0.005f;

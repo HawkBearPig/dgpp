@@ -1232,14 +1232,18 @@ constexpr size_t select_tail_bytes(bool wide, int select_k) {
 // The reduction pairs heads 4 apart, then 2 and 1, just as the 32-head
 // path would after summing its zero-padded upper heads.
 constexpr int kIndexWarpBytes = 16 * kE4Stride;
-constexpr int kIndexGroup = 4;
+// If the upper four heads are zero, the two halves of the MMA can
+// score independent queries. Each query still uses its own four weights.
+template <bool Paired>
 __global__ void score_eight_kernel(const uint8_t* q, const float* weights, const int32_t* ids, const int64_t* pos,
                                    int rows, const int32_t* tables, int pages, const uint8_t* index, const float* scales,
                                    int block, int topk, uint32_t* scores, int64_t stride, int32_t* histograms) {
   dgpp_pdl_wait();
   const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
   const int group = lane / 4, pair = lane % 4;
-  // Four consecutive queries of the same request divide up its stripes.
+  constexpr int queries = Paired ? 2 : 1;
+  constexpr int groups = 4, kIndexGroup = groups * queries;
+  // Consecutive queries of the same request divide up its stripes.
   // Share each load of the index, even across a partially padded prefix.
   const int row0 = blockIdx.y;
   const int id = ids[row0];
@@ -1257,46 +1261,71 @@ __global__ void score_eight_kernel(const uint8_t* q, const float* weights, const
   const int start = ((row0 - begin) * gridDim.x + blockIdx.x) * 128;
   if (start >= visible) return;
   const int32_t* table = tables + int64_t(id) * pages;
-  __shared__ __align__(16) uint8_t tiles[8 * kIndexWarpBytes];
   __shared__ int32_t hist[kIndexGroup][kSelectHistBins];
-  auto* tile = tiles + warp * kIndexWarpBytes;
-  uint32_t query[kIndexGroup][4][2];
-  float w0[kIndexGroup], w1[kIndexGroup];
+  uint32_t query[groups][4][2];
+  float w0[groups], w1[groups];
 #pragma unroll
   for (int j = 0; j < kIndexGroup; ++j) {
     if (start >= lengths[j]) continue;
     for (int i = threadIdx.x; i < kSelectHistBins; i += blockDim.x) hist[j][i] = 0;
+  }
+  // The B fragment is distributed by lane / 4. Its output column
+  // pairs (and therefore their weights) are distributed by lane % 4.
+  constexpr int heads = 8 / queries;
+#pragma unroll
+  for (int j = 0; j < groups; ++j) {
+    const int first = j * queries;
+    if (start >= max(lengths[first], lengths[first + queries - 1])) continue;
+    const int qr = begin + min(first + group / heads, n - 1);
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
-      const auto* src = reinterpret_cast<const uint32_t*>(q + (begin + j) * 1024 + group * 128 + k * 32);
+      const auto* src = reinterpret_cast<const uint32_t*>(q + qr * 1024 + group % heads * 128 + k * 32);
       query[j][k][0] = src[pair];
       query[j][k][1] = src[pair + 4];
     }
-    w0[j] = weights[(begin + j) * 8 + pair * 2];
-    w1[j] = weights[(begin + j) * 8 + pair * 2 + 1];
+    const int wr = begin + min(first + pair * 2 / heads, n - 1);
+    w0[j] = weights[wr * 8 + pair * 2 % heads];
+    w1[j] = weights[wr * 8 + pair * 2 % heads + 1];
   }
   __syncthreads();
   // The page length is a multiple of sixteen. A tile stays on one page.
   for (int base = start + warp * 16; base < visible; base += gridDim.x * n * 128) {
     const int first = table[base / block] * block + base % block;
-    const int row = lane / 8, col = lane % 8 * 16;
-#pragma unroll
-    for (int i = 0; i < 16; i += 4)
-      *reinterpret_cast<uint4*>(tile + (row + i) * kE4Stride + col) =
-          *reinterpret_cast<const uint4*>(index + int64_t(first + row + i) * 128 + col);
-    __syncwarp();
     uint32_t fragments[4][4];
+    if constexpr (Paired) {
+      // Load the four 8 by 16 quadrants directly in ldmatrix order.
+      // This leaves shared memory for eight independent histograms.
+      const auto* src = reinterpret_cast<const uint32_t*>(index + int64_t(first + group) * 128) + pair;
 #pragma unroll
-    for (int k = 0; k < 4; ++k) {
-      const unsigned addr = static_cast<unsigned>(__cvta_generic_to_shared(
-          tile + lane % 16 * kE4Stride + k * 32 + (lane / 16) * 16));
-      auto& key = fragments[k];
-      asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
-                   : "=r"(key[0]), "=r"(key[1]), "=r"(key[2]), "=r"(key[3]) : "r"(addr));
+      for (int k = 0; k < 4; ++k) {
+        fragments[k][0] = src[k * 8];
+        fragments[k][1] = src[8 * 32 + k * 8];
+        fragments[k][2] = src[k * 8 + 4];
+        fragments[k][3] = src[8 * 32 + k * 8 + 4];
+      }
+    } else {
+      __shared__ __align__(16) uint8_t tiles[8 * kIndexWarpBytes];
+      auto* tile = tiles + warp * kIndexWarpBytes;
+      const int row = lane / 8, col = lane % 8 * 16;
+#pragma unroll
+      for (int i = 0; i < 16; i += 4)
+        *reinterpret_cast<uint4*>(tile + (row + i) * kE4Stride + col) =
+            *reinterpret_cast<const uint4*>(index + int64_t(first + row + i) * 128 + col);
+      __syncwarp();
+#pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        const unsigned addr = static_cast<unsigned>(__cvta_generic_to_shared(
+            tile + lane % 16 * kE4Stride + k * 32 + (lane / 16) * 16));
+        auto& key = fragments[k];
+        asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                     : "=r"(key[0]), "=r"(key[1]), "=r"(key[2]), "=r"(key[3]) : "r"(addr));
+      }
     }
 #pragma unroll
-    for (int j = 0; j < kIndexGroup; ++j) {
-      if (base >= lengths[j]) continue;
+    for (int j = 0; j < groups; ++j) {
+      const int row = j * queries;
+      if (base >= max(lengths[row], lengths[row + queries - 1])) continue;
+      const int target = row + pair * 2 / heads;
       float acc[4]{};
 #pragma unroll
       for (int k = 0; k < 4; ++k) {
@@ -1314,19 +1343,19 @@ __global__ void score_eight_kernel(const uint8_t* q, const float* weights, const
         float even = __fmul_rn(__fmul_rn(w0[j], scale), fmaxf(acc[2 * h], 0.f));
         float odd = __fmul_rn(__fmul_rn(w1[j], scale), fmaxf(acc[2 * h + 1], 0.f));
 #pragma unroll
-        for (int off = 2; off; off >>= 1) {
+        for (int off = heads / 4; off; off >>= 1) {
           even = __fadd_rn(even, __shfl_xor_sync(0xffffffff, even, off));
           odd = __fadd_rn(odd, __shfl_xor_sync(0xffffffff, odd, off));
         }
-        if (pair == 0 && base + r < lengths[j]) {
+        if (pair * 2 % heads == 0 && base + r < lengths[target]) {
           const float sum = __fadd_rn(__fadd_rn(even, odd), 0.f);
           const uint32_t score = ~sortable_f32_dev(sum);
-          scores[(begin + j) * stride + base + r] = score;
-          atomicAdd(&hist[j][score >> (32 - kSelectRadixBits)], 1);
+          scores[(begin + target) * stride + base + r] = score;
+          atomicAdd(&hist[target][score >> (32 - kSelectRadixBits)], 1);
         }
       }
     }
-    __syncwarp();
+    if constexpr (!Paired) __syncwarp();
   }
   __syncthreads();
   for (int j = 0; j < n; ++j) {
@@ -4798,8 +4827,9 @@ void dsa_select_decode(const void* q_fp8, const float* w_folded,
                        int kpool, int max_selected, int32_t* topk_out,
                        int32_t* out_counts, void* select_ws,
                        int64_t ws_max_pools, int32_t* counter_ws,
-                       int grid_blocks, cudaStream_t stream, bool relu) {
+                       int grid_blocks, cudaStream_t stream, bool relu, bool four_active_heads) {
   if (rows <= 0) return;
+  if (four_active_heads && heads != 8) DGPP_CUDA_OK(cudaErrorInvalidValue);
   if (heads != 32 && heads != 64 && !(heads == 8 && relu && dim == 128 && kpool == 1 &&
                                       pools_per_block > 0 && pools_per_block % 16 == 0))
     DGPP_CUDA_OK(cudaErrorInvalidValue);
@@ -4820,10 +4850,15 @@ void dsa_select_decode(const void* q_fp8, const float* w_folded,
   if (heads == 8) {
     const int stripes = std::max(1, 96 / rows);
     select_counter_reset_kernel<<<rows * 4, 256, 0, stream>>>(counter_ws, hist_ws, rows * kSelectHistBins);
-    score_eight_kernel<<<dim3(stripes, rows), 256, 0, stream>>>(
-        static_cast<const uint8_t*>(q_fp8), w_folded, req_ids, pos, rows, block_tables, blocks_per_request,
-        static_cast<const uint8_t*>(index_k), index_scale, pools_per_block, select_k,
-        static_cast<uint32_t*>(select_ws), ws_max_pools, hist_ws);
+    const auto score = [&]<bool Paired>() {
+      score_eight_kernel<Paired><<<dim3(stripes, rows), 256, 0, stream>>>(
+          static_cast<const uint8_t*>(q_fp8), w_folded, req_ids, pos, rows, block_tables, blocks_per_request,
+          static_cast<const uint8_t*>(index_k), index_scale, pools_per_block, select_k,
+          static_cast<uint32_t*>(select_ws), ws_max_pools, hist_ws);
+    };
+    // Small groups cannot always fill both halves of the instruction.
+    if (four_active_heads && rows >= 32) score.template operator()<true>();
+    else score.template operator()<false>();
     const size_t smem = select_tail_bytes(false, select_k);
     // Refinement scans the score keys with one block per query. Small
     // batches need more warps per block to keep those reads in flight.

@@ -1,7 +1,7 @@
 # DGPP Engine Design
 
 This document describes the implemented serving architecture. The
-shared runtime supports the GLM, Qwen, DeepSeek, MiMo, MiniMax, Flint, Inkling 2, Muse Glimmer, NemoChonk Flash and Dory architectures listed
+shared runtime supports the GLM, Qwen, DeepSeek, MiMo, MiniMax, Flint, Inkling 2, Muse Glimmer, NemoChonk Flash, NemoChonk Nano and Dory architectures listed
 in the [supported-model guide](README.md), with resident loading, tensor
 parallelism, decode graphs, sampling, prefix caching and speculative decoding.
 World size and memory requirements depend on the model
@@ -16,6 +16,14 @@ The [NVFP4A16 Hybrid](docs/muse_glimmer_plan.md#nvfp4a16-hybrid)
 retains separate multipliers within the combined attention projection.
 It uses BF16 activations and shares the losslessly packed embedding and
 vocabulary-sharded output head with the assistant.
+
+[NemoChonk Flash](docs/nemochonk_plan.md) and
+[Nano](docs/nemochonk_nano_plan.md) share the three-stream residual
+implementation, recurrent GDP state, sparse MQA cache and Tekken frontend.
+The checkpoint and world size determine each rank's state strides, tensor
+slices and projection formats. Nano selects experts by adding the routing
+bias after the sigmoid. Its draft reads a separately normalized shortcut
+from the residual before attention.
 
 The attention, weight-placement and state examples below describe
 GLM-5.3-Flash unless another family is named. Qwen's GDN/QSA/GR/PLE

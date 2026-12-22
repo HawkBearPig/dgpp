@@ -132,7 +132,7 @@ def check_class_output(label, request, max_tokens=256):
         raise RuntimeError(f"{label} benchmark produced no visible answer")
     if request.get("endpoint") == "/v1/completions" and re.search(
             r"(?im)^### (?:instruction|question|response(?: \(at least 500 words\))?)\s*$"
-            r"|<\|(?:start|message|eom|eot)\|>", visible):
+            r"|<\|(?:start|message|eom|eot)\|>|\[/?INST\]", visible):
         raise RuntimeError(f"{label} benchmark continued into another turn")
     # Short diagnostic runs can end during the imports or the first object.
     if max_tokens < 256:

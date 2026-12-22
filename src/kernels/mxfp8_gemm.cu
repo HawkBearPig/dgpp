@@ -213,8 +213,9 @@ void dispatch(const uint8_t* a, const uint8_t* as, const uint8_t* w, const uint8
   if (stride == 0) stride = static_cast<size_t>(n);
   if (stride < static_cast<size_t>(n))
     throw std::invalid_argument("MXFP8 GEMM: output stride is too small");
-  if (output_tile != 0 && output_tile != 8 && output_tile != 16 && output_tile != 32 && output_tile != 64)
-    throw std::invalid_argument("MXFP8 GEMM: output tile must be 0, 8, 16, 32 or 64");
+  if (output_tile != 0 && output_tile != 8 && output_tile != 16 && output_tile != 32 &&
+      output_tile != 64 && output_tile != 128)
+    throw std::invalid_argument("MXFP8 GEMM: output tile must be 0, 8, 16, 32, 64 or 128");
   // Rotating-weight measurements at MiniMax's projection shapes: narrow
   // column tiles spread short batches across more SMs, while longer K
   // stages amortize their pipeline waits. Short-K shared-down and the
@@ -226,6 +227,8 @@ void dispatch(const uint8_t* a, const uint8_t* as, const uint8_t* w, const uint8
     launch<Out, 16, 16>(a, as, w, ws, out, m, n, k, stream, stride);
   else if (output_tile == 32)
     launch<Out, 16, 32>(a, as, w, ws, out, m, n, k, stream, stride);
+  else if (output_tile == 128)
+    launch<Out, 64, 128>(a, as, w, ws, out, m, n, k, stream, stride);
   else if (m <= 16 || output_tile == 64)
     launch<Out, 16, 64>(a, as, w, ws, out, m, n, k, stream, stride);
   else
