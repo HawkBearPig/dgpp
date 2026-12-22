@@ -10,7 +10,7 @@ void require(bool condition, const char* message) {
 }
 }  // namespace
 
-DGPP_TEST(glm_dsa_modification_targets_match_heretic_main_stack) {
+DGPP_TEST(glm_dsa_modification_targets_cover_main_stack) {
   const dgpp::GlmDsaTextConfig config;
   const auto targets = dgpp::glm_dsa_modification_targets(config, 0, 1);
   require(targets.size() == 156, "78 attention and 78 dense/shared down projections");

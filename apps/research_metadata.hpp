@@ -1,5 +1,5 @@
 #pragma once
-// Cold-path metadata shared by the separate Heretic tools.
+// Cold-path metadata shared by the research tools.
 #include <filesystem>
 #include <stdexcept>
 #include <string>
@@ -9,7 +9,7 @@
 #include "serve/cluster_config.hpp"
 #include "serve/json_out.hpp"
 
-namespace dgpp::heretic {
+namespace dgpp::research {
 inline std::string checkpoint_path(const serve::ClusterConfig& cluster, int rank) {
   // Use the same per-node cache override as the cluster launcher, without
   // exporting or reading unrelated environment values.
@@ -34,7 +34,7 @@ inline std::string catalog_json(const serve::ClusterConfig& cluster, const std::
   const int world = static_cast<int>(cluster.nodes.size());
   const auto targets = dgpp::glm_dsa_modification_targets(cfg, rank, world);
   std::string out =
-      "{\"schema\":\"dgpp.heretic.targets\",\"version\":1,"
+      "{\"schema\":\"dgpp.research.targets\",\"version\":1,"
       "\"capabilities\":[\"describe_targets\"],\"model\":";
   dgpp::serve::append_json_string(&out, cluster.model);
   out += ",\"checkpoint\":";
@@ -62,4 +62,4 @@ inline std::string catalog_json(const serve::ClusterConfig& cluster, const std::
   out += "]}\n";
   return out;
 }
-}  // namespace dgpp::heretic
+}  // namespace dgpp::research

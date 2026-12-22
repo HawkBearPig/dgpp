@@ -1,11 +1,11 @@
-// Read-only Heretic target discovery. No model weights, GPU or fabric startup.
+// Read-only projection discovery. No model weights, GPU or fabric startup.
 #include <charconv>
 #include <cstdio>
 #include <filesystem>
 #include <stdexcept>
 #include <string>
 
-#include "heretic_metadata.hpp"
+#include "research_metadata.hpp"
 
 int main(int argc, char** argv) {
   try {
@@ -15,8 +15,8 @@ int main(int argc, char** argv) {
       const std::string arg = argv[i];
       if (arg == "--help") {
         std::puts(
-            "dgpp-heretic-inspect --config RESOLVED_CLUSTER_JSON [--rank N]\n"
-            "Requires engine.heretic_research=true. Reports metadata only; no inference.");
+            "dgpp-research-inspect --config RESOLVED_CLUSTER_JSON [--rank N]\n"
+            "Requires engine.research_tools=true. Reports metadata only; no inference.");
         return 0;
       }
       if ((arg != "--config" && arg != "--rank") || i + 1 >= argc)
@@ -32,18 +32,18 @@ int main(int argc, char** argv) {
     }
     if (config_path.empty()) throw std::invalid_argument("--config is required");
     const auto cluster = dgpp::serve::load_cluster_config(config_path);
-    if (!cluster.engine.heretic_research)
-      throw std::runtime_error("Heretic research is disabled; set engine.heretic_research=true");
+    if (!cluster.engine.research_tools)
+      throw std::runtime_error("DGPP research is disabled. Set engine.research_tools=true");
     const int world = static_cast<int>(cluster.nodes.size());
     if (rank < 0 || rank >= world) throw std::invalid_argument("--rank is outside this cluster");
-    const auto checkpoint = dgpp::heretic::checkpoint_path(cluster, rank);
+    const auto checkpoint = dgpp::research::checkpoint_path(cluster, rank);
     const auto cfg = dgpp::GlmDsaTextConfig::from_json_file(
         (std::filesystem::path(checkpoint) / "config.json").string());
-    const auto out = dgpp::heretic::catalog_json(cluster, checkpoint, cfg, rank);
+    const auto out = dgpp::research::catalog_json(cluster, checkpoint, cfg, rank);
     std::fputs(out.c_str(), stdout);
     return 0;
   } catch (const std::exception& e) {
-    std::fprintf(stderr, "dgpp-heretic-inspect: %s\n", e.what());
+    std::fprintf(stderr, "dgpp-research-inspect: %s\n", e.what());
     return 1;
   }
 }

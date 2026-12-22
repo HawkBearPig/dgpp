@@ -43,18 +43,18 @@ DGPP_TEST(cluster_config_rejects_malformed_number_syntax) {
   require(config.engine.repetition_penalty == 1.0f, "valid exponent remains accepted");
 }
 
-DGPP_TEST(cluster_config_heretic_research_requires_explicit_boolean_opt_in) {
-  require(!dgpp::serve::parse_cluster_config(engine_json("{}"), "t").engine.heretic_research,
+DGPP_TEST(cluster_config_research_tools_requires_explicit_boolean_opt_in) {
+  require(!dgpp::serve::parse_cluster_config(engine_json("{}"), "t").engine.research_tools,
           "research tools disabled by default");
-  require(dgpp::serve::parse_cluster_config(engine_json(R"({"heretic_research":true})"), "t")
-              .engine.heretic_research,
+  require(dgpp::serve::parse_cluster_config(engine_json(R"({"research_tools":true})"), "t")
+              .engine.research_tools,
           "explicit opt in");
-  require(!dgpp::serve::parse_cluster_config(engine_json(R"({"heretic_research":false})"), "t")
-               .engine.heretic_research,
+  require(!dgpp::serve::parse_cluster_config(engine_json(R"({"research_tools":false})"), "t")
+               .engine.research_tools,
           "explicit opt out");
   for (const char* bad : {"null", "1", "0", "\"true\"", "[]", "{}"})
-    require(refusal(engine_json("{\"heretic_research\":" + std::string(bad) + "}"))
-                    .find("engine.heretic_research") != std::string::npos,
+    require(refusal(engine_json("{\"research_tools\":" + std::string(bad) + "}"))
+                    .find("engine.research_tools") != std::string::npos,
             "strict flag type with actionable error");
 }
 

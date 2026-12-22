@@ -429,7 +429,7 @@ ClusterConfig parse_cluster_config(const std::string& json, const std::string& w
         else if (p.key == "admission_gather_ms") e.admission_gather_ms = static_cast<int>(integer(x, ek, what, 0, 1000));
         else if (p.key == "max_connections") e.max_connections = static_cast<int>(integer(x, ek, what, 1, 1 << 20));
         else if (p.key == "no_eos") e.no_eos = boolean(x, ek, what);
-        else if (p.key == "heretic_research") e.heretic_research = boolean(x, ek, what);
+        else if (p.key == "research_tools") e.research_tools = boolean(x, ek, what);
         else if (p.key == "runtime_adapters")
           e.runtime_adapters = boolean(x, ek, what);
         else if (p.key == "runtime_adapter_verify_weights")

@@ -1,21 +1,18 @@
-# Heretic integration
+# Research inference with DGPP
 
-Heretic owns scoring plugins, modifier algorithms, optimization studies, and
-exports. DGPP supplies execution for its supported checkpoint formats and applies the resulting runtime artifacts alongside the original weights.
+The GLM-5.3 research tools expose projection metadata, first-token
+logits, greedy generation and last-token activations. A client can
+read bounded ranges of projection weights, score continuations and
+test candidate adapters without changing the checkpoint. The client
+owns tokenization, fitting, evaluation and export.
 
-The integration provides a GLM-5.3 projection catalog and a persistent
-research worker for baseline logits, greedy generation, and last-token tensor
-capture on one, two, or four nodes. The four-node worker can load the full
-Mixed346 checkpoint. Protocol version 2 adds bounded projection weight reads,
-teacher-forced likelihoods, and atomic candidate installation/reset. An opt-in
-serving loader uses the same compact adapter files and execution code. The
-Heretic backend remains on a local development branch. Bounded fitting trials
-on the full checkpoint validate the integration; adapter quality still requires
-representative training prompts and held-out evaluation.
+The worker runs on one, two or four nodes. Four nodes can load the full
+Mixed346 checkpoint. The [serving loader](runtime-adapters.md) accepts
+the same compact adapter format.
 
 ## Configuration and performance isolation
 
-Set `engine.heretic_research` to `true` in a separate research cluster config
+Set `engine.research_tools` to `true` in a separate research cluster config
 to use the inspection command or worker. The default is `false`; existing deployment
 templates are unchanged. This flag currently authorizes only the separate
 research tools. It has no effect on `dgpp-serve` execution or its configuration
@@ -33,19 +30,19 @@ enqueue their kernels or collectives, or alter the existing cache policy.
 
 ## Inspect the target projections
 
-Build the tool with:
+Build the inspection tool from the repository root.
 
 ```sh
 cmake --preset release
-cmake --build build-release --target dgpp_heretic_inspect -j 4
+cmake --build build-release --target dgpp_research_inspect -j 4
 ```
 
 Use a resolved cluster JSON with explicit `nodes`, as produced by the cluster
 launcher. A local config may instead use `world_size: 1`. Set the research flag
-in that config and run this on a node that has the checkpoint:
+in that config. Run the following command on a node with the checkpoint.
 
 ```sh
-build-release/dgpp-heretic-inspect --config /path/to/cluster.resolved.json --rank 0
+build-release/dgpp-research-inspect --config /path/to/cluster.resolved.json --rank 0
 ```
 
 The command resolves the configured model using the local Hugging Face cache
@@ -55,9 +52,9 @@ Inspection reads configuration and quantization sidecars, without opening
 weight shards, initializing CUDA, or connecting to peers. The rank argument
 selects the partition description; it does not launch that rank.
 
-The JSON response identifies schema `dgpp.heretic.targets`, version 1, and
+The JSON response identifies schema `dgpp.research.targets`, version 1, and
 capability `describe_targets`. It includes the resolved checkpoint, rank,
-world size, layer count, and targets in Heretic capture order. Each target
+world size, layer count, and targets in capture order. Each target
 has a stable `layer/component/module_index` ID, canonical checkpoint module,
 full matrix dimensions, local input-column interval, and packed weight format.
 This capability does not advertise inference or adapter support.
@@ -65,12 +62,12 @@ This capability does not advertise inference or adapter support.
 For the full 78-layer Mixed346 checkpoint, the catalog contains 78 attention
 output projections, three dense MLP down projections, and 75 shared-expert down
 projections. Fused routed experts and the draft block are excluded. The shared
-expert uses Heretic's logical `mlp.down_proj` component, with its distinct
+expert uses the logical `mlp.down_proj` component, with its distinct
 checkpoint module path retained in the descriptor.
 
 ## Baseline worker
 
-Build `dgpp_heretic_worker` to produce `build-release/dgpp-heretic-worker`.
+Build `dgpp_research_worker` to produce `build-release/dgpp-research-worker`.
 Use a separate config for a supported checkpoint that fits the local device:
 
 ```json
@@ -78,7 +75,7 @@ Use a separate config for a supported checkpoint that fits the local device:
   "model": "/path/to/checkpoint/snapshot",
   "world_size": 1,
   "engine": {
-    "heretic_research": true,
+    "research_tools": true,
     "max_concurrency": 1,
     "prefix_cache_gib": 0,
     "kv_capacity": 2048,
@@ -101,22 +98,19 @@ needs only checkpoint metadata and works with CUDA hidden.
 The owner creates an AF_UNIX stream socket pair and launches:
 
 ```text
-dgpp-heretic-worker --config research.json --control-fd <inherited-socket-fd>
+dgpp-research-worker --config research.json --control-fd <inherited-socket-fd>
 ```
 
-The owner channel has no listening socket or HTTP endpoint and never connects
-to a serving process. The local Heretic branch provides `heretic.backends.dgpp_worker` as
-the Python owner, including deadlines, tensor validation, and child cleanup.
-Tokenization and chat templates remain with the caller. This interface
-selects DGPP in the main Heretic CLI with `--backend dgpp`,
-`--dgpp-cluster-config research.json`, and
-`--dgpp-worker-binary ../dgpp/scripts/dgpp-heretic-cluster`. Modification also
-requires `engine.runtime_adapters=true`. Set `engine.default_max_tokens` at
-least as high as Heretic's `--max-response-length`.
+The client passes one end of the socket pair to the worker and retains
+the other for requests and replies. The worker has no listening socket
+or HTTP endpoint. The client enforces deadlines, validates replies and
+reaps the child. Set `engine.default_max_tokens` high enough for the
+longest requested continuation. Candidate installation also requires
+`engine.runtime_adapters=true`.
 
 ### Launch a distributed world
 
-Use `scripts/dgpp-heretic-cluster` as the Python client's worker executable.
+Use `scripts/dgpp-research-cluster` as the Python client's worker executable.
 It accepts a deployment JSON with `world_size`, resolves the existing site
 settings, and stages the same worker and resolved config on every node. Rank 0
 runs locally: invoke it on the first node in `DGPP_NODES`. Peers need batch-mode
@@ -130,7 +124,7 @@ For the Mixed346 checkpoint, create a separate research JSON:
   "model": "HawkBearPig/GLM-5.3-Mixed346-GPTQ-H32-A8-g128",
   "world_size": 4,
   "engine": {
-    "heretic_research": true,
+    "research_tools": true,
     "max_concurrency": 1,
     "prefix_cache_gib": 0,
     "kv_capacity": 512,
@@ -139,21 +133,16 @@ For the Mixed346 checkpoint, create a separate research JSON:
 }
 ```
 
-From the local Heretic branch, use the pinned tokenizer to prepare IDs and run:
-
-```python
-from heretic.backends.dgpp_worker import ResearchWorker
-
-with ResearchWorker("research.json", "../dgpp/scripts/dgpp-heretic-cluster", timeout=600) as worker:
-    logits = worker.first_token_logits(prompt_ids)
-    captures = worker.capture(prompt_ids)
-    tokens = worker.generate(prompt_ids, max_new_tokens=16, stop_token_ids=eos_ids)
-```
+Launch `scripts/dgpp-research-cluster` with the same `--config` and
+`--control-fd` arguments as the local worker. The launcher defaults to
+`build-release/dgpp-research-worker`. Use `--worker-binary` to select
+a different executable. The [Python test client](../tests/python/research_worker_check.py)
+shows socket setup, request framing and tensor decoding.
 
 Reserve idle hardware. Set `DGPP_FABRIC_PORT` and `DGPP_JOURNAL_PORT` to unused
 ports for the research world. The launcher owns a unique staging directory and
 process records; close, cancellation and failures terminate only those processes.
-Rank logs and operation streams are retained under `DGPP_LOG_DIR/heretic/<run-id>`.
+Rank logs and operation streams are retained under `DGPP_LOG_DIR/research/<run-id>`.
 The inherited control descriptor currently requires a direct head launch
 (`DGPP_NO_SWAP=0` on rank 0); a requested swap-limited scope is rejected rather
 than silently bypassed. To prevent head swapping, launch the Python owner under
@@ -175,7 +164,7 @@ Each frame starts with two little-endian uint32 lengths: JSON header bytes
 and binary payload bytes. Headers are at most 64 KiB and response payloads
 at most 64 MiB. Candidate manifests and factors use bounded request payloads.
 Every request includes
-`schema: "dgpp.heretic.rpc"`, `version: 2`, a consecutive `seq` starting at 1,
+`schema: "dgpp.research.rpc"`, `version: 2`, a consecutive `seq` starting at 1,
 and `op`. Responses repeat those fields, identify `state` (`baseline` or `candidate`), `epoch`, and `candidate_id`, and
 list tensors with `name`, `dtype`, `shape`, `offset`, and `nbytes`. Tensor
 bytes are contiguous, row-major, little-endian BF16, FP32, or int64.
@@ -205,8 +194,8 @@ the returned IDs. The caller must supply its tokenizer's EOS/stop IDs; an empty
 stop list deliberately runs to the length bound. No sampling or logit
 processors are applied. Raw logits are not probabilities or log probabilities.
 
-Capture residual order matches Heretic's hidden-state convention: embedding,
-intermediate layer boundaries, final normalized hidden state. Target inputs
+Residuals start with the embedding and continue through intermediate layer
+boundaries to the final normalized hidden state. Target inputs
 are BF16 last-position vectors. Attention/dense outputs are their BF16 values
 widened to FP32. Shared-expert outputs retain the actual FP32 down-projection
 accumulator before combination with routed experts; they are not rounded to
@@ -219,8 +208,8 @@ partially failed worker available for another trial. Clean owner disconnect
 also exits and frees model resources. The owner must enforce request deadlines
 and reap/terminate its child on cancellation; stdout/stderr carry logs only.
 Activation acknowledgements follow all-rank barriers. A missing factor, a failed
-rank, or a stale epoch never yields a score. Heretic validates each reply's
-candidate identity and epoch. Persistent caches must additionally bind the
+rank, or a stale epoch never yields a score. Clients should validate the candidate
+identity and epoch of each reply. Persistent caches must additionally bind the
 checkpoint, tokenizer, runtime recipe, prompt tokens, and adapter identity.
 
 ## Runtime artifact and ordinary serving
@@ -231,8 +220,8 @@ For the serving configuration, supported execution settings, bundle validation
 and startup costs, see [runtime adapters and research inference](runtime-adapters.md).
 The same runtime applies factors during candidate evaluation and serving.
 
-Heretic records the worker binary SHA-256 and execution limits for study
-resume and reproduction. Reproducing fitted factors requires the same worker
+Record the worker binary SHA-256 and execution limits before resuming
+a study. Reproducing fitted factors requires the same worker
 build and Python fitting environment. Exported adapters use ordinary serving's
 request slots and context settings; the research worker's serial execution
 and prompt bound do not become serving limits.
@@ -245,8 +234,8 @@ uses a directory containing only a tiny model config, with CUDA hidden, to
 check the flag, JSON escaping, rank errors, and four partition descriptions.
 
 ```sh
-cmake --build build-release --target unit_tests dgpp_heretic_inspect -j 4
-ctest --test-dir build-release -R '^(unit_tests|heretic_inspect_test)$' --output-on-failure
+cmake --build build-release --target unit_tests dgpp_research_inspect -j 4
+ctest --test-dir build-release -R '^(unit_tests|research_inspect_test)$' --output-on-failure
 ```
 
 The worker host test covers capability discovery without CUDA, the cluster
@@ -285,7 +274,7 @@ operation streams. It tests execution and capture, not modification quality
 or throughput. The model memory plan with the research configuration is about
 93.6 GiB per rank; Python, captures, adapters and optimizer buffers are additional.
 
-A subsequent four-node runtime pilot completed two Heretic ARA/Optuna trials
+A subsequent four-node runtime pilot completed two adapter fitting trials
 with KL, keyword and response-length scoring. It fitted rank-three factors for
 eight attention/dense/shared projections in the first four layers and exported
 a 1.86 MB bundle. Disabling or resetting the candidate restored baseline logits
@@ -294,11 +283,9 @@ likelihood scoring also passed. Ordinary serving loaded that bundle beside the
 full checkpoint and matched both recorded 16-token completions, with zero
 cached tokens. Both worlds had zero process swap on all ranks and matching
 operation streams. This bounded pilot used four neutral prompts to check the
-workflow; it does not establish adapter quality or throughput. Independent
-native fixtures also exercise CLI study resume and byte-identical reproduction
-through the local Heretic backend.
+workflow; it does not establish adapter quality or throughput.
 
 ```sh
-cmake --build build-release --target dgpp_heretic_worker dgpp_heretic_inspect heretic_capture_test -j 4
-ctest --test-dir build-release -R '^heretic_' --output-on-failure -j 1
+cmake --build build-release --target dgpp_research_worker dgpp_research_inspect research_capture_test research_batch_test -j 4
+ctest --test-dir build-release -R '^research_' --output-on-failure -j 1
 ```

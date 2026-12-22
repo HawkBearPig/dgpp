@@ -2554,10 +2554,10 @@ the same machine from the journal and its tokenizer.
 
 Research inference uses a separate, opt-in tool path. The host-only GLM-5.3
 target catalog maps capture IDs to checkpoint modules, full weight
-shapes, and each rank's input-column interval. `dgpp-heretic-inspect` requires
-`engine.heretic_research=true` and advertises only target discovery. It does
+shapes, and each rank's input-column interval. `dgpp-research-inspect` requires
+`engine.research_tools=true` and advertises only target discovery. It does
 not attach to the serving process or initialize a model. The separately gated
-`dgpp-heretic-worker` owns a resident model partition and an inherited Unix socket
+`dgpp-research-worker` owns a resident model partition and an inherited Unix socket
 for bounded baseline logits, greedy generation, and last-token capture. Its
 research model walk is a distinct template instantiation; the ordinary walk
 does not compile capture branches or copies. Capture reads the shared expert's
@@ -2603,7 +2603,7 @@ checkpoint fingerprint; research workers retain that path. Metadata inspection
 cannot detect same-sized weight-content changes. Both modes check file sizes
 and modification times again before installation. See
 [runtime adapters and research inference](docs/runtime-adapters.md) for the
-contract and usage, and the [worker protocol](docs/heretic.md#protocol-version-2)
+contract and usage, and the [worker protocol](docs/research-inference.md#protocol-version-2)
 for framing and operations.
 
 The shared JSON parser validates number grammar before conversion, retaining exact

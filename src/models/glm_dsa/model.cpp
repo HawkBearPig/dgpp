@@ -361,7 +361,7 @@ size_t GlmDsaModel::bf12_plan_bytes(const GlmDsaTextConfig& cfg, int tp_rank, in
 std::vector<float> GlmDsaModel::research_projection_rows(const std::string& target_id,
                                                          int row_begin, int row_count,
                                                          bool enabled) {
-  if (!enabled) throw std::invalid_argument("weight reads require engine.heretic_research=true");
+  if (!enabled) throw std::invalid_argument("weight reads require engine.research_tools=true");
   const auto targets = glm_dsa_modification_targets(cfg_, tp_rank(), tp_world());
   const auto found = std::find_if(targets.begin(), targets.end(),
                                   [&](const auto& t) { return t.id == target_id; });
@@ -1150,7 +1150,7 @@ GlmDsaModel::Outputs GlmDsaModel::run_rows(const RowRun& run) {
 GlmDsaModel::ResearchOutputs GlmDsaModel::research_forward(const std::vector<int64_t>& ids,
                                                            bool enabled) {
   if (!enabled)
-    throw std::invalid_argument("research capture requires engine.heretic_research=true");
+    throw std::invalid_argument("research capture requires engine.research_tools=true");
   if (mtp_) throw std::invalid_argument("research capture requires MTP off");
   if (ids.empty() || ids.size() > static_cast<size_t>(max_tokens_) ||
       ids.size() > static_cast<size_t>(max_context_))

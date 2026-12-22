@@ -32,7 +32,7 @@ memory formats with the adapter flag and path added. The guide lists other
 supported settings and compatibility bounds.
 
 Inspection and tensor capture use a separate worker with
-`engine.heretic_research=true`. Inspection reads metadata only; the worker
+`engine.research_tools=true`. Inspection reads metadata only; the worker
 loads the checkpoint on demand across one, two or four nodes. Its launcher
 owns separate process records and research ports. Reserve the participating
 nodes for the worker and stop it before starting a serving deployment there.

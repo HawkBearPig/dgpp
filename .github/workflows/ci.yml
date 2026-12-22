@@ -35,7 +35,7 @@ jobs:
           set -eu
           for t in tests/python/*_test.py; do
             case "$(basename "$t")" in
-              qwen_head_check_test.py|heretic_inspect_test.py) continue ;;
+              qwen_head_check_test.py|research_inspect_test.py) continue ;;
             esac
             echo "== $t"
             python "$t"

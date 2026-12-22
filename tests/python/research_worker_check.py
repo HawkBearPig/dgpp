@@ -1,7 +1,7 @@
 """Native worker wire, bounds, lifecycle, and fixture projection oracle.
 
 Host mode needs only model config metadata and runs with CUDA hidden. GPU mode
-uses the tiny fixture from heretic_capture_test and pure-Python weight math.
+uses the tiny fixture from research_capture_test and pure-Python weight math.
 """
 import contextlib
 import hashlib
@@ -36,7 +36,7 @@ class Client:
 
     def request(self, op, **extra):
         self.seq += 1
-        return dict(schema="dgpp.heretic.rpc", version=2, seq=self.seq, op=op, **extra)
+        return dict(schema="dgpp.research.rpc", version=2, seq=self.seq, op=op, **extra)
 
     def call(self, op, payload=b"", **extra):
         request = self.request(op, **extra)
@@ -45,6 +45,7 @@ class Client:
         nh, np = struct.unpack("<II", read(self.sock, 8))
         assert 0 < nh <= 65536 and np <= 64 * 1024 * 1024
         header, payload = json.loads(read(self.sock, nh)), read(self.sock, np)
+        assert header["schema"] == request["schema"] and header["version"] == request["version"]
         assert header["seq"] == self.seq and header["op"] == op and header["state"] in ("baseline", "candidate")
         values, raw = {}, {}
         offset = 0
@@ -85,7 +86,7 @@ def worker(binary, config, gpu=False):
 
 def config_data(model):
     return {"model": str(model), "world_size": 1, "engine": {
-        "heretic_research": True, "max_concurrency": 1, "prefix_cache_gib": 0,
+        "research_tools": True, "max_concurrency": 1, "prefix_cache_gib": 0,
         "kv_capacity": 128, "default_max_tokens": 8}}
 
 
@@ -99,6 +100,7 @@ def host(binary, metadata):
         path.write_text(json.dumps(config))
         with worker(binary, path) as (client, process, _):
             d, values, _ = client.call("describe")
+            assert d["catalog"]["schema"] == "dgpp.research.targets" and d["catalog"]["version"] == 1
             assert d["catalog"]["world"] == 1 and len(d["catalog"]["targets"]) == 10
             assert "capture_last_token" in d["capabilities"] and not values
             client.call("close")
@@ -109,7 +111,7 @@ def host(binary, metadata):
             client.sock.close()
             assert process.wait(timeout=5) == 0
         cases = [
-            (lambda c: c["engine"].update(heretic_research=False), "research is disabled"),
+            (lambda c: c["engine"].update(research_tools=False), "research is disabled"),
             (lambda c: (c.pop("world_size"), c.update(nodes=["rank0", "rank1", "rank2"])), "world size 1, 2 or 4"),
             (lambda c: c["engine"].update(mtp=True), "mtp=false"),
             (lambda c: c["engine"].update(max_concurrency=2), "max_concurrency=1"),
@@ -138,6 +140,7 @@ def host(binary, metadata):
             ({"op": "install_adapter"}, "unsupported operation"),
             ({"op": "describe", "seq": 2}, "sequence mismatch"),
             ({"op": "describe", "version": 1}, "version/schema"),
+            ({"op": "describe", "schema": "invalid.rpc"}, "version/schema"),
             ({"op": "describe", "surprise": True}, "unknown or duplicate"),
             ({"op": "read_projection_rows", "target_id": "0/attn.o_proj/0", "row_begin": -1, "row_count": 1}, "outside target"),
             ({"op": "read_projection_rows", "target_id": "0/attn.o_proj/0", "row_begin": 0, "row_count": 0}, "outside target"),

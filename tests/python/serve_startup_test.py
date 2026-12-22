@@ -20,7 +20,7 @@ class ServeStartupTest(unittest.TestCase):
     def test_runtime_adapter_cli_rejects_unsupported_execution_options(self):
         with tempfile.TemporaryDirectory(prefix="dgpp-runtime-recipe-") as directory:
             root = Path(directory)
-            fixture = Path(__file__).parents[1] / "fixtures/heretic_glm_dsa_config.json"
+            fixture = Path(__file__).parents[1] / "fixtures/research_glm_dsa_config.json"
             (root / "config.json").write_bytes(fixture.read_bytes())
             (root / "dgpp_adapter.json").write_text("{}")
             cluster = root / "cluster.json"

@@ -17,7 +17,7 @@ adapter fields. The guide's compatibility table covers other execution settings.
 Relative bundle paths are resolved beside the deployment JSON and staged to
 every node.
 
-Logits and activation capture require `engine.heretic_research: true` in a
+Logits and activation capture require `engine.research_tools: true` in a
 separate research config for one, two or four nodes. The worker is serial and
 has its own allowed settings and token limits. Both feature flags default to
 `false` and are omitted from the standard serving templates.

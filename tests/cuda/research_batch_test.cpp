@@ -228,7 +228,7 @@ void check_sparse_isolation(const GlmDsaTextConfig& cfg, const std::string& dir)
 }  // namespace
 int main(int argc, char** argv) {
   try {
-    require(argc == 3, "usage: heretic_batch_test FIXTURE_DIR int8|m346");
+    require(argc == 3, "usage: research_batch_test FIXTURE_DIR int8|m346");
     const bool m346 = std::string(argv[2]) == "m346";
     // Like the bulk-prefill numerical fixture, select every expert and keep
     // attention dense for cross-shape comparisons. Sparse near-tie decisions
@@ -242,7 +242,7 @@ int main(int argc, char** argv) {
     check_sparse_isolation(glmdsafx::tiny_config(5, 1, false, false, 8, m346), argv[1]);
     return 0;
   } catch (const std::exception& e) {
-    std::fprintf(stderr, "heretic_batch_test: %s\n", e.what());
+    std::fprintf(stderr, "research_batch_test: %s\n", e.what());
     return 1;
   }
 }

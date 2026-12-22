@@ -3,6 +3,15 @@
 The history by milestone. `PLAN.md` has the milestones' exit gates;
 project procedures and design guidance live in `docs/`.
 
+## Unreleased
+
+- Rename the [research tools](docs/research-inference.md) and their
+  opt-in key. Update research configs to use `engine.research_tools`
+  and clients to use `dgpp-research-inspect`, `dgpp-research-worker` or
+  `scripts/dgpp-research-cluster`. The schema identifiers are now
+  `dgpp.research.targets` and `dgpp.research.rpc`. Existing adapter files
+  and the `engine.runtime_adapters` setting are unchanged.
+
 ## v0.4.13 — 2026-12-20
 
 - Serve [Muse Glimmer 1.5 30B NVFP4A16 Hybrid](docs/model_cards/Muse-Glimmer-1.5-30B-NVFP4.md#nvfp4a16-hybrid)
