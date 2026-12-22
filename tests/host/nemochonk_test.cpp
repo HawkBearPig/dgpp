@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdio>
@@ -146,6 +147,36 @@ void check_index_plan(int world) {
   check(IndexPlan(run, &bus, 0, world).shards.empty(), "capture must stay local");
 }
 
+void check_message_order(const dgpp::serve::NemoChonkFrontend& frontend) {
+  using dgpp::minijson::parse;
+  using dgpp::minijson::Value;
+  const auto user = parse(R"({"role":"user","content":"Stop."})").root;
+  const auto reply = parse(R"({"role":"assistant","content":"Done."})").root;
+  const auto calls = parse(R"({"role":"assistant","tool_calls":[
+    {"id":"a","function":{"name":"lint","arguments":{}}},
+    {"id":"b","function":{"name":"test","arguments":{}}}]})")
+                         .root;
+  const auto a = parse(R"({"role":"tool","tool_call_id":"a","content":"clean"})").root;
+  const auto b = parse(R"({"role":"tool","tool_call_id":"b","content":"passed"})").root;
+  const auto reject = [&](std::vector<Value> messages, std::string_view reason) {
+    const auto globals = Value::make_object({{"messages", Value::make_array(std::move(messages))}});
+    try {
+      frontend.prepare_chat(globals);
+    } catch (const std::invalid_argument& e) {
+      check(std::string_view(e.what()).find(reason) != std::string_view::npos, e.what());
+      return;
+    }
+    throw std::runtime_error("accepted invalid NemoChonk history");
+  };
+  reject({user, calls, user}, "messages[2]");
+  reject({user, calls, a, user}, "messages[3]");
+  reject({user, calls, a}, "one result per tool call");
+  reject({user, calls, a, b, a}, "messages[4]");
+  reject({user, calls, a, b, user, a}, "messages[5]");
+  reject({reply, user}, "messages[0]");
+  reject({user, reply}, "final user message or tool result");
+}
+
 void check_tools(const dgpp::text::Tokenizer& tok) {
   using namespace dgpp::text;
   const auto markers = dgpp::serve::NemoChonkFrontend::controls();
@@ -254,7 +285,7 @@ int main(int argc, char** argv) try {
     const auto& ref = doc.root.at("tokens").items();
     const auto input = frontend.prepare_chat(doc.root);
     const auto& got = input.tokens;
-    if (doc.root.at("messages").items().front().at("content").is_array()) {
+    if (std::any_of(ref.begin(), ref.end(), [](const auto& id) { return id.as_int() == 10; })) {
       check(input.images.size() == 1, "missing image");
       const auto& im = input.images.front();
       check(im.pixtral && im.tokens == 4 && im.width == 56 && im.height == 56 && got.at(im.offset) == 10,
@@ -270,7 +301,8 @@ int main(int argc, char** argv) try {
     check(tok.decode(got, false) == doc.root.at("rendered").as_string(), "wrong prompt decode");
     ++count;
   }
-  check(count >= 12, "empty or incomplete Tekken fixture");
+  check(count >= 16, "empty or incomplete Tekken fixture");
+  check_message_order(frontend);
   check_tools(tok);
   return 0;
 } catch (const std::exception& e) {

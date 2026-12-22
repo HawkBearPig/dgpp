@@ -99,19 +99,22 @@ preserving the target distribution.
 
 ## Requests
 
-Use an optional system message followed by alternating user and assistant
-messages. End with a user message or tool result. Set `reasoning_effort` to
-`low`, `high` or `max`. The default follows the model card (`high`).
+Start with an optional system message and a user message. End with a user
+message or tool result. To steer the next reply, send a user message
+directly after the last tool result. DGPP groups consecutive user messages
+into one instruction and separates their text with a blank line.
+
+Set `reasoning_effort` to `low`, `high` or `max`. The default is `high`.
 The reference server README uses `low`, so set it explicitly for comparisons.
 The sampling defaults are temperature 1, top-p 1 and min-p 0.005. Set
 temperature to zero for greedy validation.
 
 Use `/v1/chat/completions` for function tools, including named, required
-and automatic tool choice, parallel calls and structured arguments. Keep
-tool results in call order. A user message can interleave text with inline
-PNG, JPEG or WebP images. Follow the [image API](../vision.md) for the
-data URI format. Pixtral supports up to 3,025 visual tokens per image
-plus one delimiter per row.
+and automatic tool choice, parallel calls and structured arguments. Return
+one result for each call in the order the calls appeared. A user message
+can interleave text with inline PNG, JPEG or WebP images. Follow the
+[image API](../vision.md) for the data URI format. Pixtral supports up to
+3,025 visual tokens per image plus one delimiter per row.
 
 For how the projections, residuals and reductions fit together, see the
 [implementation notes](https://github.com/HawkBearPig/dgpp/blob/3a83eef83a0f864a5964c8e30afaa26c7e334944/docs/nemochonk_plan.md).
