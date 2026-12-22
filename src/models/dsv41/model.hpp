@@ -304,6 +304,7 @@ class Dsv41Model : public SessionModel<Dsv41Model> {
   // The width is a capture-time choice, independent of the number of
   // target rows already accepted by the time the draft runs.
   int scalar_draft_width(int verify_rows) const;
+  int batch_draft_width(int depth, int requests, int total) const;
   void set_next_draft_width(int width) { next_draft_width_ = width; }
   void snapshot_draft_state(int) {}
   void restore_draft_state(int) { draft_row_ = 0; }
@@ -376,7 +377,11 @@ class Dsv41Model : public SessionModel<Dsv41Model> {
   // Amortize prefill launches while bounding scratch growth on four GB10s.
   static constexpr int kPrefillChunkTokens = 4096;
   static constexpr int kDecodeSplit = 32;
-  static constexpr size_t kDotBudget = 64ull << 20;
+  // At 512K entries the 64 MiB tile feeds only 32 selection CTAs.
+  // Large native TP4 walks have room for a wider tile inside the FFN scratch.
+  static constexpr size_t score_budget(const Csa2Config& cfg, int tokens) {
+    return (cfg.tp == 4 && !cfg.exl3 && tokens >= 16384 ? 512ull : 64ull) << 20;
+  }
   static constexpr int kRingSlots = 160;
   // Preserve the serialized ring stride. Only the live pool needs room
   // for both a prefix window and the unaligned end of a prompt.
@@ -638,7 +643,8 @@ class Dsv41Model : public SessionModel<Dsv41Model> {
   struct PrefillTail { int rows = 0; int64_t end = 0, start = 0; };
   std::vector<PrefillTail> prefill_tails_;  // the prefill call's first row (the segment floors unless it starts there)
   int targets_ = 0;                 // dspark target layers (the draft width is targets_ * H)
-  int next_draft_width_ = 0;        // one scalar capture only, zero uses the full block
+  int next_draft_width_ = 0;        // the next capture only, zero uses the full block
+  int draft_block_stride_ = 0;      // rows per slot in the active block's hidden states and base logits
   int draft_row_ = 0;               // the next block row a chain call emits (0: no block stands)
   uint16_t* main_hidden_ = nullptr; // [M, targets * H] the target layers' stream means of the walk's rows
   uint16_t* main_gather_ = nullptr; // [rows, targets * H] the draft rows' gathered main hidden

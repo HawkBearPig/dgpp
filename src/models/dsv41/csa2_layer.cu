@@ -84,6 +84,9 @@ Csa2Layer::Layout Csa2Layer::layout(const Csa2Config& cfg, int max_tokens, int64
   L.o = alloc(T * lh * kCsa2Latent * 2);
   L.oa = alloc(T * lg * cfg.o_lora * 2);
   L.idx_q = alloc(T * cfg.index_heads * kCsa2IndexDim * 2);
+  // Only the chosen indices cross the FFN. The expert down projection
+  // can reuse the prefill scores along with the projection buffers.
+  L.logits = alloc(size_t(tile_cap) * size_t(L.max_entries) * 4);
   L.q_fp8 = alloc(T * cfg.index_heads * kCsa2IndexDim);
   L.q_scale = alloc(T * cfg.index_heads * 4);
   L.w = alloc(T * cfg.index_heads * 2);
@@ -134,7 +137,6 @@ Csa2Layer::Layout Csa2Layer::layout(const Csa2Config& cfg, int max_tokens, int64
   L.tickets = alloc(2 * L.tickets_per_source * 4);
   L.gather_k = alloc(size_t(L.max_entries) * kCsa2IndexDim);
   L.gather_scale = alloc(size_t(L.max_entries) * 4);
-  L.logits = alloc(size_t(tile_cap) * size_t(L.max_entries) * 4);
   L.select_ws = alloc(dsa_select_workspace_bytes(max_decode_rows, L.max_entries));
   L.counter = alloc(16);
   L.violations = alloc(16);
@@ -171,8 +173,8 @@ Csa2Layer::Layout Csa2Layer::layout(const Csa2Config& cfg, int max_tokens, int64
 size_t Csa2Layer::scratch_bytes(const Csa2Config& cfg, int max_tokens, int64_t max_cache_tokens, int max_decode_rows,
                                 int decode_n_split, size_t dot_budget, size_t* projection_bytes) {
   const Layout l = layout(cfg, max_tokens, max_cache_tokens, max_decode_rows, decode_n_split, dot_budget);
-  // qr, kv, q, o, oa and idx_q are overwritten on every projection. The
-  // index query codes and scales are still readable in a layer trace.
+  // The projection buffers and the score tile are transient. Keep the
+  // index query codes and scales readable in a layer trace.
   if (projection_bytes) *projection_bytes = l.q_fp8;
   return l.total;
 }

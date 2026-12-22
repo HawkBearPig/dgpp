@@ -3278,6 +3278,8 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
       if (adapt_chain())
         return Model::next_chain_depth(depth_, (total - requests) / requests) -
                (q >= last_chain_requests(requests, total));
+    if constexpr (requires { model_->batch_draft_width(depth_, requests, total); })
+      if (h_margins_) return model_->batch_draft_width(depth_, requests, total);
     return depth_;
   }
   int scalar_draft_width(int di) const {
@@ -3455,6 +3457,8 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
       for (int q = 0; q < k; ++q) record_confidence_publish(q, q);  // slot q's walk wrote request q's row
       return;
     }
+    if constexpr (requires { model_->set_next_draft_width(record_drafts_); })
+      if (h_margins_ && record_drafts_ > 0 && record_drafts_ < depth_) model_->set_next_draft_width(record_drafts_);
     model_->session_graph_capture_draft_batch(picker_->device_verdict(0));
     DevicePicker::Inputs draft_b =
         draft_pick_inputs(picker_->device_verdict(0), k, rows);

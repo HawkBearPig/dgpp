@@ -720,6 +720,19 @@ DGPP_TEST(csa2_decode_rechecks_index_budget_for_every_row) {
   require(s.layer->index_violations() == 0, "invalid keys after short-context selection");
 }
 
+DGPP_TEST(csa2_prefill_score_tile_fits_in_the_expert_workspace) {
+  dgpp::Csa2Config cfg;
+  cfg.tp = 4;
+  constexpr size_t rows = 33792;
+  size_t small = 0, large = 0;
+  const size_t a = dgpp::Csa2Layer::scratch_bytes(cfg, rows, 1 << 20, 64, 32, 64ull << 20, &small);
+  const size_t b = dgpp::Csa2Layer::scratch_bytes(cfg, rows, 1 << 20, 64, 32, 512ull << 20, &large);
+  require(b > a && b - large == a - small, "score growth must be transient");
+  const size_t kv = rows * cfg.hidden * 5 * sizeof(uint16_t);
+  const size_t down = rows * cfg.hidden * 7 * sizeof(float);
+  require(kv + large <= down, "Flash TP4 score tile exceeded the shared down buffer");
+}
+
 DGPP_TEST(csa2_prefill_reuses_score_workspace_at_shorter_contexts) {
   for (const int tp : {1, 4}) {
     for (const int64_t capacity : {512, 4096}) {

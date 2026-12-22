@@ -268,7 +268,8 @@ Dsv41Model::Dsv41Model(const Dsv41TextConfig& cfg, const std::string& checkpoint
   // The pool and the CSA2 scratch.
   const int64_t slots = max_cache_tokens_;
   pool_.init(pool_shape(cfg_, max_requests_, slots));
-  const LayerStorage storage(cfg_, csa2_cfg_, max_tokens_, slots, max_decode_rows_, kDecodeSplit, kDotBudget);
+  const LayerStorage storage(cfg_, csa2_cfg_, max_tokens_, slots, max_decode_rows_, kDecodeSplit,
+                             score_budget(csa2_cfg_, max_tokens_));
   const size_t scale_bytes = storage.scale_bytes(cfg_, tp_world, residency, prefill_act_native_);
   const size_t head_bytes = s_default_prefill_replicate_attention && prefill_bounded_ && prefill_act_native_ &&
                                     !cfg_.weights_exl3 && residency == Dsv41Residency::Resident
@@ -539,7 +540,7 @@ Dsv41Model::MemoryPlan Dsv41Model::plan_memory(const Dsv41TextConfig& cfg, int m
   const Csa2PoolShape shape = pool_shape(cfg, max_requests, cache_tokens);
   plan.add("csa2 cache pool (fp4_block main KV + index keys on the kv sources, the window rings, the compressor tails)",
            Csa2StatePool::cache_bytes(shape));
-  const LayerStorage storage(cfg, c2, max_tokens, cache_tokens, rows, kDecodeSplit, kDotBudget);
+  const LayerStorage storage(cfg, c2, max_tokens, cache_tokens, rows, kDecodeSplit, score_budget(c2, max_tokens));
   plan.add("csa2 scratch, Engram KV and expert down projections (shared)", storage.bytes());
   if (const size_t bytes = storage.scale_bytes(cfg, tp_world, residency, s_default_prefill_act_native))
     plan.add("routed expert decode scale cache", bytes);
@@ -691,7 +692,8 @@ Dsv41EngramLayerWeights Dsv41Model::engram_view(const Dsv41EngramResident& e) co
 void Dsv41Model::build_layer_objects(const Dsv41LayerResident& r) {
   if (!csa2_) {
     csa2_ = std::make_unique<Csa2Layer>(gemm_, csa2_cfg_, max_tokens_, max_cache_tokens_, csa2_scratch_, csa2_scratch_bytes_,
-                                        gemm_ws_, gemm_ws_bytes_, max_decode_rows_, kDecodeSplit, kDotBudget);
+                                        gemm_ws_, gemm_ws_bytes_, max_decode_rows_, kDecodeSplit,
+                                        score_budget(csa2_cfg_, max_tokens_));
   }
   csa2_->rebind(csa2_view(r, r.layer), r.layer);
   // The in-layer windows read the layer's resident image; a streamed
@@ -951,13 +953,20 @@ int Dsv41Model::scalar_draft_width(int verify_rows) const {
   return std::min(verify_rows + 1, cfg_.dspark_block_size);
 }
 
+int Dsv41Model::batch_draft_width(int depth, int requests, int total) const {
+  // One width per graph. As in scalar replay, leave room to grow after
+  // a short pass. Round up so a partly filled row can still be proposed.
+  if (depth != 7 || world_ != 4 || requests < 4) return depth;
+  return scalar_draft_width((total + requests - 1) / requests);
+}
+
 void Dsv41Model::draft_first(int req, const int64_t* tokens, const int64_t* d_pos, const int32_t* d_req, int T,
                              bool decode_row, bool capture, int head_rows, int batch_requests, int source_row) {
   const int H = cfg_.hidden_size;
   const int W = targets_ * H;
   const int width = std::exchange(next_draft_width_, 0);
-  if (width && (!decode_row || !capture || batch_requests != 0 || width < 1 || width > cfg_.dspark_block_size))
-    throw std::logic_error("DSpark: invalid scalar capture width");
+  if (width && (!decode_row || !capture || width < 1 || width > cfg_.dspark_block_size))
+    throw std::logic_error("DSpark: invalid capture width");
   const int block = width ? width : cfg_.dspark_block_size;
   const int stages = cfg_.num_nextn_predict_layers;
   const float eps = cfg_.rms_norm_eps;
@@ -1066,6 +1075,7 @@ void Dsv41Model::draft_first(int req, const int64_t* tokens, const int64_t* d_po
     head_logits(h_, rows, base_logits_, stream_);
   // ---- block row 0, biased by the Markov head of `next`, into the head rows ----
   draft_head_row(dl, req, batch_requests, blk_tok_, block, 0, head_rows / groups);
+  draft_block_stride_ = block;
   draft_row_ = 1;
   prefetch_.join(stream_);
   if (decode_row && (!capture || decode_tail_mirrors_) && head_rows <= max_decode_rows_)
@@ -1095,7 +1105,7 @@ void Dsv41Model::draft_head_row(const Dsv41DraftResident& dl, int req, int batch
 }
 
 void Dsv41Model::draft_chain_row(int req, const int64_t* tokens, bool capture, int head_rows, int batch_requests) {
-  const int block = cfg_.dspark_block_size;
+  const int block = draft_block_stride_;
   const int groups = batch_requests > 0 ? batch_requests : 1;
   if (draft_row_ >= block) throw std::logic_error("mtp_run_rows: more chain rows than the block holds");
   if (head_rows != groups) throw std::invalid_argument("mtp_run_rows: a chain call heads one row per request");
