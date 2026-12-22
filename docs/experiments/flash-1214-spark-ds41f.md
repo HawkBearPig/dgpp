@@ -432,6 +432,363 @@ at one and eight clients matched the earlier trace. Seven targeted tests
 passed on this build, including the new strided shared projection case.
 There is no full Sonar result for this revision.
 
+### Combining the shared projection with the ordered sum
+
+The [ordered W2 reduction][ticket] in Spark-DS41F adds the shared
+expert last. That gives DGPP a way to start sending results earlier
+without the large ticket buffer tested above. Leave the six routed
+BF16 rows in expert order. When a transfer range is due, project just
+its shared rows and use the projection's epilogue to add the six
+routed values in FP32, then the rounded shared value. The stable
+expert segments make ordering the six row offsets equivalent to
+ordering the expert IDs. Route weights have already been applied.
+This saves a write and a read of 330 MiB each per full chunk, layer
+and rank. The change applies only to packed native Flash TP4 prefill
+with BF16 partials and at least 1,024 rows.
+
+On one GB10, the separate shared projection and sum took 15.15 and
+14.98 ms in two runs at 33,792 rows. The fused version took 10.96
+and 10.95 ms between them. Each time is the median of nine CUDA
+event measurements after warmup. All outputs matched bit for bit
+at 4,113, 6,400, 16,896 and 33,792 rows. A separate test uses the
+production segment builder, repeated IDs, split ranges in reverse
+order and a poisoned buffer for the old shared result.
+
+The same two cold prompts and nine greedy requests were replayed
+under Nsight Systems. On the 522,774-token trace, rank zero ran 300
+full-size expert passes. From the end of routed W2 to the next
+compute kernel after accumulation, the total fell from 6.768 to
+4.850 seconds. The projection and sum themselves used 4.803 and
+4.507 seconds respectively. The first transfer started 4.89 ms after
+W2 in the median pass before fusion and 2.11 ms after fusion. Across
+all 300 passes the wait after the last accumulation fell from 1.961
+to 0.339 seconds. This interval includes communication and other
+ranks' progress. An unrelated 0.620-second gap before an Engram
+gather also disappeared in the second trace.
+
+| Cold engine prefill under Nsight, seconds | 32,761 tokens | 522,774 tokens |
+|---|---:|---:|
+| Unrolled scorer and shared input projections | 3.839 | 50.863 |
+| Also fused shared output and sum | 3.649 | 48.289 |
+
+Both prompt hashes, lengths and first tokens matched across builds.
+All nine 80-token greedy outputs matched at one and eight clients.
+These are single diagnostic observations on the shipped deployment.
+The full comparison tables above still refer to the earlier campaigns.
+
+Without the profiler, fresh boots gave the following times for the same
+two prompts. Each input had zero cached tokens. Only the client time
+to first token (TTFT) has a corresponding [Spark-DS41F sample][cold].
+The comparison uses repeat zero for both prompts, with different
+interconnects and page sizes as described above.
+
+| Seconds | 32,761 engine | 32,761 TTFT | 522,774 engine | 522,774 TTFT |
+|---|---:|---:|---:|---:|
+| DGPP v0.4.15 package | 3.861 | 3.902 | 50.998 | 51.319 |
+| DGPP with shared output fusion | 3.709 | 3.747 | 49.837 | 50.147 |
+| DGPP with fusion and [single-copy staging](#checking-the-retained-changes) | 3.699 | 3.740 | 48.042 | 48.378 |
+| Spark-DS41F ring | — | 2.294 | — | 35.189 |
+
+The fused build passed the A8W4, GLM MoE, V4.1 model, engine and
+tensor parallel tests. The nine greedy results also matched the package.
+
+### Decode and L2 prefetch
+
+On the shared input projection trace, the median three-row verification
+step took 28.23 ms. Before the draft, L2 prefetch was active for 13.10 ms
+but only 0.42 ms had no other kernel running. The two routed projections
+used 11.38 ms. At 22 rows the routed projections used 48.84 ms of a
+75.53 ms step. These medians cover 24 and 13 steps respectively.
+
+We tested whether prefetch was competing with demand loads. The
+[Spark-DS41F kernel][bulk-l2] uses cache hints, four issuing blocks
+and 64 KiB requests. After a two-request burst each issuer waits
+200 ns between requests. The trial applied this policy separately to
+DGPP's existing light prefetch ranges, retaining the 18 MiB window.
+It changed GPU cache traffic only. RoCE pacing stayed at 30 Gb/s per
+queue pair.
+
+| Engine decode, short Sonar probe | 1 client tokens/s | ms/step | 8 clients tokens/s | ms/step |
+|---|---:|---:|---:|---:|
+| Fused shared output, normal loads | 82.18 | 28.92 | 203.95 | 78.31 |
+| Paced bulk L2 hints | 79.40 | 30.03 | 196.25 | 81.27 |
+| Fused shared output, normal loads and single-copy staging | 82.59 | 28.79 | 204.23 | 78.21 |
+
+Each boot used the same two cold prompts followed by 11.25 seconds
+of warmup and 45 measured seconds per concurrency. All requests
+produced 256 tokens with no cached input. Between the first two boots
+the first 17 and 45 request IDs matched respectively. Tokens per step
+stayed close at 2.38 versus 2.39 and 15.97 versus 15.95. Both step times
+increased with the L2 hints. We kept the existing loads. The first and
+third boots matched all 18 and 46 request IDs respectively. The short
+windows do not establish a decode speedup. No matching engine-only number
+is available for the oracle.
+
+### Engram projection and communication
+
+The long trace contained 160 projections of the five Engram planes
+across two layers and 16 chunks. Each projection on one rank multiplies
+a 1,536-wide input by a 5,120-row matrix. Expanding the weights just
+once per plane lets cuBLASLt use the same BF16 operands and 16-wide
+steps along K. It borrows 15 MiB of existing workspace. On an isolated
+33,792-row projection the time including expansion fell from 8.74 to
+5.80 ms. The BF16 results matched at four input lengths. Using MXFP8
+instead took 4.01 ms but changed 90,981 of the 173,015,040 outputs
+at full length, so we excluded that variant.
+
+On 30 full-size Engram calls, rank zero's projections including
+expansion fell from 2.105 to 1.438 seconds. The interval from the
+end of activation quantization to the start of gating fell only from
+2.529 to 2.461 seconds. The next projection can finish before the
+current reduce-scatter, leaving the GPU waiting for the network.
+Cold prefill for the entire long prompt took 48.449 seconds against
+48.289 seconds for fusion alone. This does not establish an end-to-end
+gain from weight expansion. We kept the original projection in the
+final build.
+
+### Switched transport
+
+The [reference switched test][switched-link] reported about 196 Gb/s
+for a network-only all-pairs workload. One switched node has one
+200 Gb/s port and two PCIe functions. The [four-rank template][tp4]
+paces each of its six outgoing bulk queue pairs at 30 Gb/s, giving a
+combined limit of 180 Gb/s or 22.5 GB/s per direction. Omitting the
+override gives 28.33 Gb/s per queue pair on this fabric. The latency
+path for decode has a separate posting policy.
+
+We varied just the bulk rate on the Engram build. Each cold probe
+ran once on a fresh four-rank boot with rank zero under Nsight Systems.
+The network counts are deltas across all ranks during the long request,
+with adaptive retransmissions summed across eight PCIe functions and
+physical receive discards counted once per port. Background discards
+can contribute to the latter. The counts measure different events.
+
+| Gb/s per queue pair | Cold 32,761 s | Cold 522,774 s | Adaptive retransmissions | Physical receive discards |
+|---:|---:|---:|---:|---:|
+| 28 | 3.633 | 48.514 | 75 | 591 |
+| 30 | 3.741 | 48.449 | 392 | 223 |
+| 32 | 3.839 | 48.392 | 1,625 | 19,917 |
+
+The long prompt moved about 183–184 GB per transmitting rank.
+Raising the cap from 30 to 32 saved just 0.057 seconds in one trial
+and increased retransmissions. We kept the shipped limit.
+
+### Freeing the GPU during a transfer
+
+The [reference deployment][prefetch] uses SparkNet 0.9.4 with five
+patches. Its [DirectMesh implementation][mesh] registers mapped memory
+on both network devices. A CPU thread drives the transfer. CUDA stream
+memory operations order it with respect to the producer and consumer.
+The [expert input gather][mesh-gather] can place values, scales and
+routing data in views of the registered allocation. This avoids both
+polling with a GPU kernel and copying those views into a second buffer.
+
+We tested the wait separately in DGPP's shared bulk transport. All
+three runs used the Engram build's projection, 30 Gb/s per queue pair
+and the same cold prompts. The control keeps a cooperative grid on the
+GPU to fold or copy each completed stripe while later stripes arrive.
+In two experiments the grid returned after staging. The posting thread
+relaunched it when it saw a particular doorbell on each inbound queue.
+The doorbell only decided when to launch. The consumer still checked
+every stripe, its generation and payload before returning credit.
+
+| Receive schedule | Cold 32,761 s | Cold 522,774 s | Bulk kernels s | Between kernels s | Other GPU work in that interval s |
+|---|---:|---:|---:|---:|---:|
+| Continuous | 3.741 | 48.449 | 13.555 | — | — |
+| Last stripe | 3.800 | 51.179 | 10.311 | 6.559 | 3.158 |
+| Half the stripes | 3.765 | 48.596 | 11.735 | 2.273 | 1.368 |
+
+The last three columns cover 13,222 bulk segments on rank zero during
+the long prompt. The interval runs from the end of staging to the
+start of the receive kernel on the GPU. It includes launch delays.
+The final column counts time covered by at least one other kernel.
+These durations describe scheduling, not the fraction of GPU compute
+units in use.
+
+Waiting until the last stripe left 3.401 seconds of these intervals
+without other kernels. The 300 expert passes spent 0.766 seconds
+waiting after their last accumulation, up from 0.320. The 30 Engram
+intervals grew from 2.461 to 3.034 seconds. Starting the consumer
+halfway through the transfer recovered most of the loss. Neither
+experiment improved cold prefill. Both passed the distributed paired
+bus test on all four ranks and reproduced the two first tokens and
+nine greedy responses. We dropped both scheduling changes.
+
+### Allgather and the cost of moving each shard
+
+Allgather sends identical bytes to every peer. All queue pairs can
+read the same staging allocation, and every lane must retire its sends
+before the bus reuses that bank. We tried copying and hashing each
+outgoing stripe once in the first row of the bank. Reduce-scatter
+kept its distinct rows. This change needs no knowledge of model layouts.
+Across the whole boot, mean staging time over 14,186 segments on rank
+zero fell from 415 to 371 microseconds. Most of the saving overlapped
+transmission. The long prompt's bulk kernels took 13.466 seconds, down
+from 13.555.
+
+A second experiment moved large allgathers onto CUDA copy engines and
+the bus's CPU thread. The thread waited for the payload and doorbell
+completions on the same reliable connected queue pair before issuing a
+copy. It checked the generation and byte count and held the receive
+credits until the copies completed. This replaced the GPU's polling
+and hash check for these segments. It still required an outgoing copy
+per segment and an incoming copy per stripe. On the long trace this
+removed 7,642 bulk kernel launches. Rank zero issued 7,642 outgoing
+copies of 19.79 GB in total and 644,458 incoming copies of 59.33 GB.
+They took 0.533 and 3.528 seconds, including time overlapping compute.
+
+| Cold engine prefill under Nsight, seconds | 32,761 tokens | 522,774 tokens |
+|---|---:|---:|
+| Engram control | 3.741 | 48.449 |
+| One outgoing copy, GPU consumer | 3.702 | 48.433 |
+| Copy engines and CPU completion | 3.712 | 49.660 |
+
+Each row represents a separate four-rank boot. The input hashes, first
+tokens and all nine greedy outputs matched the control. The 0.016 second
+difference between the first two long probes is too small to establish
+an end-to-end gain.
+
+### Direct writes into the consumer's buffer
+
+We then tested a common allgather buffer on two model families. The
+bus owned a 192 MiB mapped allocation per rank and registered it on
+both network devices. A producer could write its own rows there and
+pass a subrange to the existing gather. The bus exchanged readiness
+before the first write so a fast sender could not overwrite a previous
+consumer's input. Each peer wrote its stripes directly into their
+final positions with RDMA WRITE WITH IMMEDIATE. The CPU checked the
+receive completions, generation, offset and length before returning
+credit. There were no GPU kernels, host copies or CUDA copies in that
+exchange. DGPP's callers synchronized the producer before submission
+and waited for the bus on the host. SparkNet uses stream operations
+for this ordering.
+
+The device reported zero for both CUDA attributes
+`GPU_DIRECT_RDMA_SUPPORTED` and `DMA_BUF_SUPPORTED`. The [GB10
+FAQ][gb10-rdma] explains why the network devices cannot directly
+target a regular CUDA device allocation on this hardware. The cost of
+reading mapped memory therefore matters to the consumer.
+
+For Flash the producers packed expert inputs directly into the mapped
+buffer. All four ranks recorded 680 direct gathers across the boot.
+Cold prefill took 5.648 and 81.582 seconds with the same probes.
+In 300 full expert passes on the long trace, the interval between the
+last route pack and the first unpack fell from 1.649 to 1.216 seconds
+relative to staging once. The routed gate and up projection rereads
+the packed rows for multiple experts and output tiles. Its time rose
+from 6.585 to 36.853 seconds. The median launch grew from 21.88 to
+121.05 ms. This accounts for most of the regression.
+
+We then made one contiguous copy per gathered block back to device
+memory, on the model stream. The first copy could overlap the second
+gather. The 640 copies on the long prompt took 0.999 seconds in total.
+The same 300 projections took 6.560 seconds again. From the first
+route pack to the end of the routed down projection, the 300 intervals
+totaled 16.262 seconds versus 16.180 for single-copy staging. Cold
+prefill took 3.679 and 48.385 seconds. The small difference in
+whole-request time did not show up in the work we changed.
+Both direct variants matched the two input hashes, first tokens and
+nine greedy results.
+
+The second consumer was the [NemoChonk Nano TP4 deployment][nano-tp4].
+It gathers narrow attention index lists and unpacks them once. We ran
+three fresh profiled boots, each with the same three cold GSM8K probes
+per target length and nine greedy requests. The actual prompts had
+8,286–8,379 and 33,174–33,343 tokens. The short group is a control
+since index sharing starts at position 8,192 and needs at least 512
+rows. The direct build recorded 152 direct gathers per rank.
+
+| NemoChonk Nano median cold engine prefill, seconds | About 8K | About 33K |
+|---|---:|---:|
+| Original bus | 1.348 | 5.231 |
+| One outgoing copy | 1.343 | 5.220 |
+| Direct index gather | 1.347 | 5.221 |
+
+The first token was 34 for every cold request. Prompt hashes, counts
+and the nine greedy outputs matched across these builds. All boots
+passed the zero-cache, zero-swap, binary and operation stream checks.
+Direct writes did not improve on single-copy staging for this model.
+
+### Isolating the collectives
+
+The standalone four-rank test ran two lanes per peer at 30 Gb/s per
+queue pair, without a profiler. For each shape it ran six warmups and
+48 timed calls. On every iteration a kernel changed the source data
+and another verified every returned word. The timer covered submission
+through completion. The allgather input had different bits in the
+non-owner rows. Reduce-scatter used exact BF16 integer sums and checked
+that non-owners retained their original values. The last shape crosses
+a segment boundary with a 12-byte tail.
+
+| Buffer | Stripe bytes | Original AG ms | Stage once AG ms | Direct AG ms | Original RS ms | Stage once RS ms | Direct RS ms |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 16,793,600 bytes | 131,200 | 0.6794 | 0.6730 | 0.6202 | 0.6827 | 0.6833 | 0.6914 |
+| 32 MiB | 262,144 | 1.2441 | 1.2378 | 1.1777 | 1.2542 | 1.2563 | 1.2563 |
+| 165 MiB | 256,000 | 6.5828 | 6.5579 | 6.1414 | 6.7301 | 6.7145 | 6.7140 |
+| 16 MiB + 12 bytes | 131,072 | 0.7292 | 0.7208 | 0.6361 | 0.7295 | 0.7296 | 0.7327 |
+
+AG is allgather and RS is reduce-scatter. All three builds used the
+original reduce-scatter. Each number is the median over three boots
+of the median of the four ranks' median times. The boot order changed
+between rounds. Every rank used the same binary within a boot and
+reported zero swap before and after the tests. The separate copy-engine
+trial took 1.321 ms for the 32 MiB allgather and 7.203 ms for 165 MiB
+in one boot.
+
+The direct exchange saved 5–13% in isolation. The models did not show
+a corresponding gain, so we removed the mapped arena, handshake and
+wire changes. Staging once saved 0.4–1.2% on allgather and won all four
+sizes in each round. It removes two of three outgoing copies and hashes
+at TP4. We kept this change in the shared bus for standalone gathers and
+the gather half of bulk all-reduce. It preserves the placement checks,
+per-peer credits and bank reuse fences. It has no model selection logic.
+
+### Checking the retained changes
+
+The final build combines the fused shared expert output with one
+outgoing staging row per allgather. It uses the shipped pacing and the
+original receive kernels. The distributed test now changes every
+owner's words and poisons the non-owner rows on eight successive
+standalone gathers. It uses 16 KiB stripes with a partial final stripe
+and crosses multiple segments to test ring reuse. All four ranks
+passed this test plus 18 all-reduce sizes with paired segments and 20
+with a single lane. The bus tests, GLM MoE, A8W4, FP8 weight, V4.1
+model, engine and tensor-parallel tests all passed.
+
+We reran the v0.4.15 package with the same short Sonar workload as the
+retained build. Each boot ran one cold request per size, then 11.25
+seconds of warmup and 45 measured seconds at each concurrency. Neither
+boot used a profiler. The cold input hashes, lengths and first tokens
+matched, with zero cached tokens. Every rank ran the expected binary
+with zero swap at both checks. All four operation streams matched
+within each boot.
+
+| Cold engine prefill | v0.4.15 | Retained build | Time saved |
+|---|---:|---:|---:|
+| 32,761 tokens | 3.849 s | 3.699 s | 0.150 s (3.9%) |
+| 522,774 tokens | 50.052 s | 48.042 s | 2.010 s (4.0%) |
+
+The earlier package boot took 50.998 seconds on the long prompt.
+Variation between boots limits how much of the saving we can attribute
+to either change. The isolated staging results cannot explain the entire
+1.795-second difference between the two fused builds. The client still
+waited 37.5% longer than the [ring result][cold] for the first token
+at that length.
+
+| Engine decode | v0.4.15 tokens/s | Retained build tokens/s | Matched prompt IDs |
+|---|---:|---:|---:|
+| 1 client | 82.34 | 82.59 | 18/18 |
+| 8 clients | 204.20 | 204.23 | 46/46 |
+
+These short windows show no clear decode speedup. We did not run
+another full campaign.
+
+| Service-level throughput including prefill and queueing | 1 client tokens/s | 8 clients tokens/s |
+|---|---:|---:|
+| DGPP retained build, short probe | 79.91 | 188.91 |
+| [Spark-DS41F switched][switched] | 86.39 | — |
+| Spark-DS41F ring, [one][c1] and [eight][c8] | 90.05 | 198.58 |
+
 ## Build records
 
 The control executable embeds `0fc98507b655`. Only documentation and
@@ -439,7 +796,7 @@ agent guidance changed between that revision and the test checkout
 `1002c83a6c315fa62405319e857022143b132b23`. We built the development
 servers before committing the changes. The source and deployment files
 for the three runs match commits `97da1c47`, `99925dfb` and `2fb0d650`
-in order. The final follow-up matches `2016b184`. Each measured boot
+in order. The shared input projection follow-up matches `2016b184`. Each measured boot
 used one binary on all four ranks, checked before and after with zero
 process swap. The operation streams agreed across all ranks within each
 boot.
@@ -455,6 +812,46 @@ boot.
 | Third run, including paired FP8 conversion | `90931883cd07434c5e61cdac13929d3ba1af17fb5c732d037964cd44a17fc0a9` |
 | Unrolled scorer and scheduling trial | `1b0e0e9081b6077bc63c9b11eb20949b037da91d9e80764334ee4c6d7e090466` |
 | Unrolled scorer and shared expert projections | `245d904506303d5f8996438a74c6d529b73ad95b49e39f337d66a87463a15c00` |
+| Packaged v0.4.15 at `cacfa9903bf9c50b3f612efff532c94c1419801a` | `48709527ca347b1f18b411bf50d618d9e47f04c46405bea9a6d5ed42fdbe129e` |
+| Fused shared output and ordered sum | `bb39988fd34fe19dfd5f0ed18053035a91d8c3ba7b99dcfe6c958ead80b3e1d2` |
+| Paced L2 experiment | `676915b920456dddd88229cd252d5b6183ef4acb0640b7714a65b59da27a16aa` |
+| Engram expansion and three pacing probes | `0ac5f4f2691d7f11b12bd43e301da8bc24ee71c6abfa6826c9504db5a23ea40d` |
+| Receive after last stripe | `976831b6b1873521e391d8049e4cf632796d40911e7e0f2f8038ec69376b652b` |
+| Receive after half the stripes | `c6745b28e9c901ff6dd6f3f314d16f35fcf157bec9e484938381daf4919fa690` |
+| One outgoing copy for all peers | `899eb2f9086bf6c628a2879ce74b0aedb08b330d659b053a55b60040a4385227` |
+| Copy engines and CPU completion | `b395604b84f15e71c964bbcf5e5e4150f7348710584a97a3cafe774ea106d0b0` |
+| Direct mapped gather | `f232d4ea6d98eeaff60d72aa02ff515f049aebf15e15e017fc91735556a64558` |
+| Direct gather with a copy per block | `e9b1d5db60a8b66676c8fa7b5a20e2fa7537fb47479905e4074b4987f459b2d2` |
+| Fused shared output and single-copy staging | `0b35e0bd9642f5dbc239027e5c2fd21fe4211dad5b3171e81d41a0427fa4fbaa` |
+
+The fusion probe used `cf8927e3dd1bea3774fea4be053e474cec930593`
+with a SHA-256 digest of `git diff -- src deploy` of
+`a8ac62c753dfd68634707849431fa12d99e6936bf675c1610e5251f200f307ca`.
+The L2 experiment used the same base with diff digest
+`98eec451c56bdbe8bd2a6ac358103c302c3c24291915fbae9803cef93a4d04da`.
+The Engram probe used the same base with diff digest
+`cd5d5e4ae033b388b942121804245a8b3d99c58dfdb12f43f8fedc4238c691c3`.
+The last-stripe and halfway probes used the same base with diff digests
+`fa6c147bf6212ada3d9e5c29f5f809727e5a4fa80ebd905b7a24b677b268b199`
+and `4959048d5e7d321b6c1274bb2a3b777efa923f3c84f7c234b634275dede5eb48`.
+The single-copy and copy-engine probes used the same base with diff digests
+`9c917802733075421a807ba515245e6f5063e8fab3d05e94631090085edfdac6`
+and `debe8211bda2f57509586acbb1e4ad0e0d2e5c16246fced1792c24f6e1f4aec8`.
+The direct gather probes used the same base with diff digests
+`380087094a4a8b0d61edb4586c325dd8af38bf1852dacdff5c0076cec01d5f07`
+and `f9016c27cdd6281bf2581615f389ae20a631bc18671cc4b626a1fb699d59a71a`.
+The measured source and deployment files match `e38ade01a587`, with
+diff digest `6bf0c936253412fd149df6a85cfbd73aab87e81aecb4ecfea679b35227bac2d5`
+against the same base. The subsequent change in `e63dfe185f8d` makes
+stall reports use the same staging counter as the sender for each peer.
+
+The isolated tests linked the original, single-copy, copy-engine and
+direct bus libraries from the same revision and experiments. The
+respective standalone binary SHA-256 digests were
+`59d7a40ca669d113d6edcfef331d8090b274189abcde02d7681420708354dfa1`,
+`e3abc127282835bb447cbde438c5f5423a49bc8abcef37b2b13127e7c72ca36b`,
+`c3c46b75405c9594d7ad4535c34ee08ae5e549c59fbdcd3ab6672e305847d2da`
+and `d0d79a946fac658e4259e76b616eac52d942f65c29163ca53a0f2a4b63923384`.
 
 For the three campaigns, the SHA-256 digests of the source
 changes (`git diff -- src deploy`) relative to the checkout were
@@ -516,6 +913,13 @@ prompt token was computed.
 
 [release]: https://github.com/christopherowen/spark-ds41f/blob/2c80ef365df279d6ff1df3d0dfab5a9c454562dd/manifests/baselines/2026-12-21-spark-ds41f-1221.json
 [prefetch]: https://github.com/christopherowen/spark-ds41f/blob/2c80ef365df279d6ff1df3d0dfab5a9c454562dd/manifests/baselines/2026-12-21-spark-ds41f-1221.json#L77
+[switched-link]: https://github.com/christopherowen/spark-ds41f/blob/2c80ef365df279d6ff1df3d0dfab5a9c454562dd/docs/switched-fabric.md#L3-L25
+[mesh]: https://github.com/christopherowen/dgx-spark-networking/blob/6838c9b796f3ad38044fdf71eb7baf6b8021b04f/sparknet/oneshot/mesh.py#L1-L8
+[mesh-gather]: https://github.com/christopherowen/spark-ds41f/blob/2c80ef365df279d6ff1df3d0dfab5a9c454562dd/packages/spark_ds41/spark_ds41/model/kernels.py#L307-L425
+[gb10-rdma]: https://forums.developer.nvidia.com/t/dgx-spark-gb10-faq/347344
+[nano-tp4]: ../../deploy/cluster_nemochonk-nano-95b-a7b-preview_mxfp4-mxfp8_w4.example.json
+[tp4]: ../../deploy/cluster_deepseek-v4.1-flash-1214_mxfp4-fp8_w4.example.json
+[bulk-l2]: https://github.com/christopherowen/spark-ds41f/blob/2c80ef365df279d6ff1df3d0dfab5a9c454562dd/packages/spark_ds41/spark_ds41/tilelang/l2_prefetch_kernel.py#L3-L100
 [adaptive]: https://github.com/christopherowen/spark-ds41f/blob/2c80ef365df279d6ff1df3d0dfab5a9c454562dd/packages/spark_ds41/spark_ds41/spec_decode/adaptive_verification.py#L83-L107
 [c1]: https://github.com/christopherowen/spark-ds41f/blob/2c80ef365df279d6ff1df3d0dfab5a9c454562dd/manifests/suites/2026-12-21-spark-ds41f-1221-tp4-single-stream/c1.json
 [c8]: https://github.com/christopherowen/spark-ds41f/blob/2c80ef365df279d6ff1df3d0dfab5a9c454562dd/manifests/suites/2026-12-21-spark-ds41f-1221-tp4/c8.json
