@@ -85,11 +85,11 @@ for weight placement and the differences between Nano and Flash.
 ## Measurements
 
 Each deployment ran the full
-[benchmark campaign](../benchmarks.md#workload-and-timing) on 2026-12-21.
-The release build used base `693b1783d986` plus the local port and
-prefill changes in source tree `3111e5a9caaf8b21363f802121f82ccd63e72cf2`.
+[benchmark campaign](../benchmarks.md#workload-and-timing) during
+December 21–22, 2026 UTC. The release build used base `693b1783d986` plus
+the port and optimizations in tree `65455e35370395fee18d70c73e7dee83bef2d14c`.
 The server SHA-256 was
-`323054e3bdf597490c86923f164223875e98c92a9e9ffcd549277da476ef06d0`.
+`1b27b53ce423088614c58bb7f4958a924098fc27e7bc5541823f4c297dac41ef`.
 
 ### Decode
 
@@ -99,9 +99,9 @@ spans five class medians, with three repetitions per class at the
 
 | Sparks | C1 | C2 | C4 | C8 |
 |---:|---:|---:|---:|---:|
-| 1 | 39.8–69.8 | 65.9–115.1 | 102.0–156.6 | 140.8–220.7 |
-| 2 | 65.1–114.0 | 108.1–195.7 | 165.6–260.5 | 255.5–392.0 |
-| 4 | 114.6–190.8 | 194.2–347.2 | 294.5–475.8 | 440.1–672.8 |
+| 1 | 39.9–69.7 | 65.9–114.8 | 102.0–156.6 | 140.9–220.3 |
+| 2 | 65.4–114.1 | 109.7–197.4 | 167.2–262.6 | 257.2–394.5 |
+| 4 | 113.9–189.4 | 193.6–345.7 | 296.4–479.2 | 445.7–679.3 |
 
 ### Cold prefill
 
@@ -110,12 +110,19 @@ length. Each prompt started with zero cached tokens.
 
 | Sparks | 512 | 2K | 8K | 32K |
 |---:|---:|---:|---:|---:|
-| 1 | 0.283 | 0.719 | 2.657 | 10.358 |
-| 2 | 0.174 | 0.480 | 1.808 | 7.070 |
-| 4 | 0.127 | 0.376 | 1.452 | 5.677 |
+| 1 | 0.275 | 0.654 | 2.347 | 9.083 |
+| 2 | 0.175 | 0.460 | 1.687 | 6.530 |
+| 4 | 0.125 | 0.363 | 1.367 | 5.274 |
+
+For the effect of each optimization on identical prompts, see the
+[paired tests](../nemochonk_nano_plan.md#release-comparison-before-the-campaigns).
+The [mixed serving tests](../nemochonk_nano_plan.md#mixed-serving)
+also measured the pause in an active stream when a new prompt arrived.
 
 The [quality and transcript tables](../benchmarks.md#quality-and-correctness)
 include all 564 evaluation items per deployment. The five classes matched
 plain greedy decoding, the isolation check matched at one and eight clients,
 and each deployment passed all nine API checks. The
 [context matrix](../benchmarks.md#long-context) covers up to 512K tokens.
+The longest prompt contained 523,768 tokens. The full 1,048,576-token
+pool was allocated on each rank but was not filled in this test.
