@@ -551,7 +551,11 @@ The server has no TLS or authentication; see [networking](networking.md#http-exp
        -H 'Content-Type: application/json' --data-binary @-
    ```
 
-2. Inspect or stop the deployment with the same config:
+2. With the server running, use the [tuning guide](optimizing_performance.md)
+   to check the active settings and see how client and deployment options
+   affect your workload.
+
+3. Inspect or stop the deployment with the same config:
 
    ```bash
    python3 scripts/dgpp-cluster status --config "$CONFIG"

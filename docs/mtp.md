@@ -36,31 +36,16 @@ the sampling tests for the acceptance rules.
 
 ## Serving configuration
 
-Set `engine.decode_graph` and `engine.mtp` to true. The server requires
-graph decode for MTP; the GLM diagnostic tool also has an eager speculative
-path. Graph serving works on one node when the model fits, using identity
-collectives.
+The [tuning guide](optimizing_performance.md#speculative-decoding) explains
+how draft depth, acceptance and time per step affect generation speed.
+See the [configuration reference](configuration.md#speculative-decoding)
+for supported combinations, [operations](operations.md#drafting-and-verification)
+for graph capacity and the [decode mode comparisons](benchmarks.md#decode-modes)
+for results by model.
 
-`engine.mtp_depth` accepts 1–5 for MTP chains and defaults to 1 (DeepSeek-V4.1 defaults
-to its DSpark depth). Each step verifies `1 + depth` rows. GLM-5.3 uses
-scalar graphs beyond depth 1; Qwen and GLM-4.7 run batched draft chains at
-every depth within their row limits (Qwen: sixteen slots at depth 3, the
-64-row cap).
-At depth 1, GLM-5.3 and Qwen can batch up to four requests. The engine
-chooses among scalar and available batch graphs according to occupancy
-and `graph_batch_min_live`.
-
-Deeper drafts add verification work and state. Their benefit depends on
-acceptance, prompt class, context and concurrency. Use the memory plan
-before increasing capacity, and measure tokens per step as well as step
-latency. [Operations](operations.md) describes the depth tradeoff, and
-[benchmarks](benchmarks.md) records the results for each model.
-
-Deeper drafts add verification work and state. Their benefit depends on
-acceptance, prompt class, context and concurrency. Use the memory plan
-before increasing capacity, and measure tokens per step as well as step
-latency. [Operations](operations.md) describes the depth tradeoff, and
-[benchmarks](benchmarks.md) records the results for each model.
+The serving engine uses graph decode for native MTP. The GLM diagnostic
+tool also has an eager speculative path. Graph serving works on one node
+when the model fits, using identity collectives.
 
 ## DFlash2 feature checks
 

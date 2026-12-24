@@ -297,6 +297,7 @@ Grammar formats require an engine with constrained decoding.
 | Qwen4-35B-A3B | low, high and xhigh pass through as themselves. `off` and `none` disable thinking. The model has no other level, so minimal, medium and max are rejected. |
 | DeepSeek-V4.1 | none → chat mode; minimal/low/medium/high/xhigh/max → native budgets 25/50/62/75/100/100. |
 | MiniMax M3.1 | minimal/low → low; medium → medium; high → high; xhigh/max → max. Thinking is adaptive. `none` and explicit thinking switches are unsupported. |
+| NemoChonk Flash and [Nano](model_cards/NemoChonk-Nano-95B-A7B-Preview.md#requests) | Only `low`, `high` and `max` are accepted. The default is `high`. |
 | Templates with only a thinking switch | none disables thinking; positive efforts enable it without inventing additional budget levels. |
 
 Explicit `thinking`/`enable_thinking` settings must agree with
@@ -557,7 +558,8 @@ JSON reports the same configuration in `service.admission`, target misses in
 `service.latency_target_misses`, and selected limits/work in
 `scheduler.prefill_chunks`. The adaptive limit is zero with fixed budgeting.
 Time targets are soft objectives; a miss counter does not imply an engine error.
-See [scheduler policy and metric meanings](operations.md).
+See [prefill and admission metrics](operations.md#prefill-and-admission-metrics)
+for how to interpret the counters.
 
 The histograms (`_bucket`, `_sum`, `_count`) are measured on rank 0's clock:
 

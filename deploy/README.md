@@ -1,8 +1,10 @@
 # Deployment templates
 
-Choose a template here, then use the [configuration reference](../docs/configuration.md)
-for site setup, defaults and the effect of each setting. Templates set model-specific
-values that can differ from the program defaults.
+Choose a template for your model, weight format and node count. The
+[tuning guide](../docs/optimizing_performance.md) explains how its settings
+affect users. The [configuration reference](../docs/configuration.md)
+lists site settings, allowed values and program defaults. Each template
+can override those defaults.
 
 For dedicated inference nodes, apply the [Linux memory compaction
 policy](../docs/configuration.md#linux-memory-compaction) once on each
@@ -79,17 +81,11 @@ it. Rank 0 serves metrics on its HTTP endpoint. See the
   the counts in use today; a world is refused by the engine's geometry check or
   a rank's memory plan, not by a list of allowed sizes.
 
-Most templates enable MTP (the block draft on DeepSeek) at the depth the
-family measured best, with the decode graph, at the request-slot count and
-cache budget that measured at or above every other shape tried — except the
-Qwen3.8-27B templates, which name `engine.dflash_model` instead of MTP: the
-external block drafter replacing the MTP draft (the block proposal
-recorded inside the graph step at every world; one Spark without the
-decode graph runs it on the eager engine). The draft mechanism is
-never its own template: `--dflash-model DIR_OR_ID` selects the drafter on a
-template that names MTP (it takes the MTP draft's settings back to their
-defaults unless the command line names them) and `--no-dflash` runs plain,
-so one model, quant and world has one file however many worlds it serves.
+The catalogue lists the draft mode shipped with each deployment and
+available launch overrides. Where supported, `--dflash-model DIR_OR_ID`
+selects an external drafter in place of MTP and `--no-dflash` disables
+the external drafter. See [draft settings and override precedence](../docs/configuration.md#dflash2-draft-model).
+
 MiniMax M3.1 Flash ships its bundled DSpark with eight request slots and
 native activations. It drafts seven proposals and adaptively verifies one,
 three, five or seven for greedy requests; sampled requests verify all seven.
@@ -205,8 +201,7 @@ the scheduled depth 2, −1..−5 %), while one request gains +4..+11 % at
 fixed depth 2 and +7..+13 % under the schedule (`engine.mtp_depth: 2`,
 `engine.mtp_schedule: true`, `engine.mtp_schedule_min_depth: 1`,
 `engine.mtp_schedule_row_ms: 14`, `engine.mtp_schedule_base_ms: 34`;
-2026-10-14, four nodes, int4-int8). An interactive deployment of the full
-model should set those five keys. GLM-5.3-Flash batches its requests
+2026-10-14, four nodes, int4-int8). GLM-5.3-Flash batches its requests
 past depth 1 since 2026-10-14 (the batched draft chain and the runtime
 decode rows: four slots at depth 2 are one twelve-row family) and gains
 +5..+13 % at one request from fixed depth 2 and +3..+12 % under the
@@ -241,108 +236,68 @@ on one and two Sparks, including the YaRN recipe. Streaming MMA applies above
 the dense GEMV threshold and up to the configured decode-row capacity; short
 prefills in that interval use it too. Pass `--knobs "--fp8-head gemv"` to
 restore the previous head path. For BF16 dense weights, use
-`--knobs "--dense-weights checkpoint --fp8-head gemv"`. The FP8-checkpoint
-templates retain their BF16 dense/head stack and do not select this setting.
+`--knobs "--dense-weights checkpoint --fp8-head gemv"`. The Flash-Next FP8
+templates keep the dense projections and head in BF16 and omit this setting.
 
-`engine.bf16_weights` (`"checkpoint"` by default; every template sets `"bf12"`
-or `"bf12+bf16"`) keeps a lossless 12-bit form of each BF16 matrix the decode
-GEMV streams — the sign+mantissa byte and a 4-bit exponent code, exact side
-tables for the outliers — so a decode launch of up to eight rows reads 0.75 of
-those bytes and returns the same bits (the transcripts do not move; it is a
-storage format, not a quantization). Measured single-stream decode:
-GLM-5.3-Flash +6–7 % (+4–6 % at two to four live requests), GLM-4.7 +11–12 %
-(+5–7 % at four), the full GLM-5.3 +5–6.5 %. The two values differ in what stays
-resident, and the memory plan carries either:
+## Weight storage comparisons
 
-| value | resident | memory against `checkpoint` | prefill |
-|---|---|---|---|
-| `"bf12+bf16"` | both forms: decode streams the 12-bit one, prefill reads the BF16 bytes in place | GLM-5.3-Flash +2.0 GiB per rank on four nodes (+3.8 on two), GLM-4.7 +4.9, the full GLM-5.3 +1.3 | unchanged |
-| `"bf12"` | the 12-bit form ALONE: each matrix's BF16 bytes go back to the node as its layer loads, and a prefill GEMM expands the rows it reads into a small scratch (the same bits, so the same results) | GLM-5.3-Flash −0.5 GiB per rank on four nodes (−1.0 on two), GLM-4.7 −1.4, the full GLM-5.3 −0.3 | about 10 ms per prefill chunk on four-node GLM-5.3-Flash (20 on two nodes): +1–2 % on 8K–32K prompts, +3–4 % at 2K, +25–40 ms to a short prompt's first token; within 1 % on the full GLM-5.3 |
+These measurements compare `engine.bf16_weights` settings with `checkpoint`.
+See [weight storage and placement](../docs/configuration.md#weight-storage-and-placement)
+for model support and [memory and precision](../docs/optimizing_performance.md#memory-and-precision)
+for the tradeoffs with other uses of memory.
 
-The templates with memory to spare (four-node GLM-5.3-Flash, GLM-4.7) take
-`"bf12+bf16"`; the two sized to their nodes' ceiling (two-node GLM-5.3-Flash,
-the full GLM-5.3) take `"bf12"`, which is what returned their contexts to 160K
-and 120K. Decode is the same either way — identical transcripts, measured on
-every family. Under `"bf12"` a decode batch past eight rows (the full
-GLM-5.3's sixteen-row shape) runs eight-row packed launches, level with the
-BF16 algorithm it replaces. On Qwen3.8-Flash-Next-FP8 the key packs the GDN and
-QSA projections, the draft block's and the head — 1.65 → 1.24 GiB per rank on
-four nodes, 3.20 → 2.41 on two — for +6.4 / +3.8 / +2.4 / +1.3 % at one to
-four live requests on four nodes and +9.0 / +6.7 / +6.6 / +4.6 % on two,
-transcripts identical; that family keeps both forms resident under either
-value (every Qwen recipe has the room), its GR sites, routers and shared
-experts stay BF16 (they are read warm behind the prefetcher, where the packed
-form loses), and under `dense_weights: "fp8"` (the NVFP4 templates) the
-projections and the head are already FP8, so nothing is packed. DeepSeek
-accepts the key and packs nothing yet (its BF16 sites ride the tensor-core
-kernels). `--bf16-weights checkpoint` restores the BF16-only form.
+On GLM, the two lossless packing options had the following memory costs.
 
-`engine.embed_sharding` (`"replicated"` by default, `"vocab"` in the full
-GLM-5.3 template) decides whether every rank holds the whole embedding table
-or its lm-head slice of the rows: `vocab` frees 1.33 GiB per rank at world 4
-for one small fold per token lookup and changes no number; the other families
-ignore it. `kv_dtype` selects the GLM-5.3 latent-cache format (bf16, fp8 or
-fp4), the MiMo K/V format (bf16 or fp8) or, on a Qwen3.5 release that ships
-`k_scale` / `v_scale` (the Qwen3.8-27B NVFP4 mixed release), the Qwen3.5
-K/V format (bf16, or fp8: e4m3 codes at the release's own FP8
-`kv_cache_scheme` scales where it ships them, at unit scales on the FP8
-release — half the Full layers' pool); on that fp8 pool `prefill_attention` picks the attention's
-arithmetic (bf16 over the widened codes, or fp8 — Q and the probabilities in
-e4m3 on the fp8 tensor cores — the faster long prefill); Qwen3.8-Flash-Next and GLM-4.7 stay BF16, while
-DeepSeek retains its architecture-defined compressed/window formats.
+| Deployment | `bf12+bf16` per node | `bf12` per node |
+|---|---:|---:|
+| GLM-5.3-Flash on four nodes | +2.0 GiB | −0.5 GiB |
+| GLM-5.3-Flash on two nodes | +3.8 GiB | −1.0 GiB |
+| GLM-4.7 | +4.9 GiB | −1.4 GiB |
+| Full GLM-5.3 | +1.3 GiB | −0.3 GiB |
+
+Keeping both forms left prefill time unchanged. Keeping only `bf12` added
+about 10 ms per GLM-5.3-Flash prefill chunk on four nodes and 20 ms on two.
+Prefill took 1–2% longer for 8K–32K tokens and 3–4% longer at 2K. Short
+prompts waited another 25–40 ms for the first token. Full GLM-5.3 prefill
+stayed within 1% of the baseline.
+
+In these comparisons, packed weights improved single-stream decode by
+6–7% on GLM-5.3-Flash, 11–12% on GLM-4.7 and 5–6.5% on full GLM-5.3.
+The full GLM-5.3 deployment also split the embedding table across four
+nodes with `engine.embed_sharding` set to `vocab`, saving 1.33 GiB per
+node at the cost of communication for each lookup.
+
+On Qwen3.8-Flash-Next FP8, both packing settings kept both forms resident.
+Packing reduced the weights read per node for the affected projections
+and head. The measured decode gains varied with concurrency, with identical
+transcripts in the comparison.
+
+| Nodes | Weights read per node | 1 request | 2 requests | 3 requests | 4 requests |
+|---|---|---:|---:|---:|---:|
+| 4 | 1.65 → 1.24 GiB | +6.4% | +3.8% | +2.4% | +1.3% |
+| 2 | 3.20 → 2.41 GiB | +9.0% | +6.7% | +6.6% | +4.6% |
 
 ## Shared scheduler defaults
 
-Every example inherits the shared adaptive prefill policy. The examples omit
-`prefill_budget_tokens` and `prefill_idle_budget_tokens`, selecting automatic
-values (`-1` and `0`). Early text admission resolves from execution capabilities,
-including with DFlash. The controller starts at 256 tokens, adjusted to native
-alignment, then learns pass cost up to the engine's aligned capacity or 4,096
-tokens, whichever is smaller. The GLM and MiMo examples therefore retain their
-2,048-token ceiling; Qwen and DeepSeek retain 4,096. Removing the old explicit
-256-token busy cap lets the four-node GLM Flash example adapt during decoding.
+A template can set the initial or idle chunk size and still use automatic
+prefill. Settings omitted from the file inherit the
+[prefill scheduling defaults](../docs/configuration.md#prefill-scheduling).
+The [tuning guide](../docs/optimizing_performance.md#prefill-and-streaming)
+explains how they affect new and ongoing requests. KV reservations follow
+the separate [admission policy](../docs/optimizing_performance.md#context-and-admission).
 
-The decode-gap target defaults to 1,000 ms and the first-token target to
-3,000 ms. These are soft objectives: chunk execution, long prompts, occupied
-slots and KV pressure can cause misses. The shared defaults reserve 15% latency headroom, grow by at most
-2× observed work and weight cheaper observations by 25% during recovery.
-All are deployment-level configurables; see [budget and latency settings](../docs/operations.md).
-Smaller latency targets can reduce throughput by requiring more model walks.
-
-The examples retain their measured model/world-specific precision, draft depth,
-concurrency, KV and prefix-cache settings. They bound the admission queue at
-eight and HTTP connections at 64, while inheriting the 3 ms idle gathering
-window. `admission: "full"` reserves prompt plus requested output;
-`"grow"` uses `admission_window` and can shed a request if KV runs out.
-That reservation choice is independent of adaptive prefill and early admission.
-
-Existing local deployment files keep their explicit overrides. To adopt the
-shared policy, remove their old busy/idle budgets or set them to `-1` and `0`,
-then restart with the updated serving binary. Positive budgets remain caps.
-For fixed budgeting, set both latency targets to zero and supply the desired
-positive busy/idle budgets. Example updates do not modify a running deployment.
+Updating an example leaves existing local JSON files unchanged. Compare
+your local `engine` object with the matching example before adopting newer
+defaults. Explicit budgets in the local file continue to apply after an
+upgrade.
 
 ## Single-Spark NVIDIA Qwen NVFP4 defaults
 
-The NVIDIA NVFP4 `w1` example uses a 262144-token shared KV pool, four request
-slots, MTP depth 1 and full admission. Its automatic prefill ceiling is 4,096
-tokens under the policy above. The pool permits one request to approach the
-checkpoint's 262144-token total context, including output; it does not reserve
-256K for each of four simultaneous requests. Cached prefixes also occupy pool
-blocks. Increase KV capacity separately when concurrent contexts need more
-space, using the engine's startup memory plan.
-
-The templates give the prefix arena (`prefix_cache_gib`) the memory the node
-has left beyond its memory plan, less about 5 GiB, because a snapshot slot is only ever spent on a prompt above
-`engine.prefix_min_tokens` (1024 by default) and an idle GiB buys nothing. The
-one-node Qwen templates are the exception: their n-gram table is mmap'ed, and
-the memory they leave free is the page cache that keeps fresh-text prefill at
-full speed, so they stay at 3 GiB (27 snapshots). That is a chat-shaped
-default: a field deployment serving five coding agents on one Spark needed
-111 slots (12 GiB) to keep idle sessions' prefixes through ten-minute pauses,
-at 4–7 % idle prefill. The [sizing guide](../docs/prefix-cache.md) lists
-representative capacities, the agent-call arithmetic and the entry policy's
-keys.
+The [Flash-Next NVFP4 template](cluster_qwen-3.8-flash-next_nvfp4_w1.example.json)
+maps its n-gram table from disk. Memory left free for the operating system
+can keep those lookups fast. The [five-agent example](../docs/prefix-cache.md#agent-conversations)
+shows how a larger prefix cache affected both conversation retention and
+the time to read new prompts on one Spark.
 
 ## The 512K YaRN templates (`engine.rope_scaling`)
 
@@ -414,8 +369,8 @@ The 40 GiB prefix arena holds 741 snapshots per rank at TP=2.
 Long prompts also retain an earlier chunk snapshot so changed questions can
 share the document's KV blocks. Snapshot size does not grow with context;
 KV-pool capacity limits how many independent long documents remain cached.
-See [prefix-cache sizing](../docs/prefix-cache.md) for all recipes and retention
-estimates before increasing the arena budget.
+See [prefix-cache sizing](../docs/prefix-cache.md#size-for-the-working-set)
+for retention estimates.
 
 Two things to check on the boot log, both added with this knob:
 

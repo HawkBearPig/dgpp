@@ -1,238 +1,281 @@
-# Optimizing performance
+# Tuning DGPP
 
-How to make a dgpp deployment faster on your own workload without losing
-track of what it computes. The [configuration
-reference](configuration.md) defines each setting; this page says which
-keys move which number, what each one trades, and how to measure a change
-before trusting it. The numbers quoted are the recorded ones in
-[benchmarks](benchmarks.md); yours will differ with prompts, context and
-nodes, which is why the protocol matters more than the quotes.
+Start with the [deployment template](../deploy/README.md) for your model,
+weight format and node count. Use it as a baseline when comparing changes
+on your own prompts.
 
-## 1. Measure first
+| Controls | What you decide |
+|---|---|
+| [Output and reasoning](#output-and-reasoning) | How much room to give each answer and how the model uses it |
+| [Sampling](#sampling) | How much variation to allow in the answers |
+| [Context and admission](#context-and-admission) | How much conversation history fits and when to reserve space for answers |
+| [Concurrency and queueing](#concurrency-and-queueing) | How many requests can run or wait together |
+| [Prefix caching](#prefix-caching) | Which conversations can resume without rereading their history |
+| [Prefill and streaming](#prefill-and-streaming) | How to share time between reading new prompts and generating answers |
+| [Speculative decoding](#speculative-decoding) | How much work to spend proposing and checking several tokens at once |
+| [Memory and precision](#memory-and-precision) | How much memory to leave for context and which changes can affect answers |
+| [Applying and comparing changes](#applying-and-comparing-changes) | Which changes to keep for your workload |
 
-Four numbers describe a deployment, and they move independently:
+**Request options** can change with each call. **Deployment settings**
+apply to everyone using the server and take effect on restart. In this
+guide, `engine.kv_capacity` means the `kv_capacity` field inside `engine`
+in your local deployment JSON. Check the [configuration reference](configuration.md)
+for accepted values, defaults and model restrictions. Templates can override
+the defaults.
 
-| number | what it is | how to get it |
+## Output and reasoning
+
+In [Chat Completions](openai-compatibility.md#chat-completions), the client
+can give a short tool call and a final report different output budgets
+on the same server.
+
+- **`max_completion_tokens`** (also accepted as `max_tokens`) sets an upper
+  bound. A larger budget leaves room for more reasoning and a longer answer.
+  The model can finish early. A smaller budget can cut off the answer or a
+  tool call, even before the user sees any text.
+- **`engine.default_max_tokens`** supplies the budget when the client omits
+  the limit. DGPP caps that default at the space remaining after the prompt.
+  An explicit chat limit takes precedence and must fit in full. Changing
+  this default leaves calls that already send a limit unchanged.
+- **`reasoning_effort`** asks the model to change how much reasoning it does.
+  More effort can help with difficult tasks and take longer. Reasoning and
+  the visible answer share the output budget. Effort and the requested token
+  limit are separate choices. The [available levels](openai-compatibility.md#reasoning-settings)
+  vary by model.
+
+Compare answer quality, completion length and
+`usage.completion_tokens_details.reasoning_tokens` on the same tasks.
+Reasoning tokens count even when the client hides them.
+
+For clients using [Responses](openai-compatibility.md#streamed-responses),
+DGPP can fit an explicit `max_output_tokens` to the space left after
+the input.
+
+## Sampling
+
+**`temperature`** and **`top_p`** are request options. A temperature of zero
+picks the most likely next token. Higher temperatures give less likely
+choices more weight. Lowering `top_p` limits sampling to a smaller set of
+likely choices. The model's sampling defaults are available in
+`/v1/models` under `sampling.defaults`.
+
+The [penalty settings](configuration.md#sampling-penalties) change how
+readily the model reuses tokens from the prompt and answer. Discouraging
+repetition can add variety to prose, but it can also discourage necessary
+repetition of names in code or fields in a tool call. A client can override
+the deployment's penalties for individual tasks.
+
+## Context and admission
+
+**`engine.kv_capacity`** sets the size of the shared key/value (KV) cache
+in tokens. DGPP uses this pool for active prompts, output reservations
+and retained conversation history. A larger pool costs memory on every node.
+It can hold a longer request up to the model's positional limit. Beyond
+that point, extra capacity still lets more requests and histories coexist.
+Some models support a separate [context extension](configuration.md#extended-context).
+
+For large documents or tool histories, [`http.max_body_bytes`](operations.md#large-document-and-agent-requests)
+limits the size of the upload before tokenization. A higher limit allows
+larger messages and can increase host memory use during simultaneous
+uploads. The model's token limit stays the same.
+
+**`engine.admission`** determines when a request claims its share of the pool.
+
+| Policy | What it reserves | Effect on requests |
 |---|---|---|
-| single-stream decode | ms per pass and tokens per pass for one request; engine tokens/s is their ratio | `scripts/timed_load.py HOST PORT --concurrency 1 --classes all --repeat 3 --max-tokens 256` (greedy; medians of three) |
-| loaded throughput | wall tokens/s with 2 or 4 requests live | the same with `--concurrency 1,2,4` |
-| cold prefill | seconds to the first token for a 2K / 8K / 32K prompt the cache has not seen | `scripts/serve_prefill_probe.py HOST PORT 2048 8192 32768 --repeat 3 --seed 7 --tag NAME` (a new `--tag` per run, or the prefix cache answers instead) |
-| quality | HumanEval, GSM8K and schema extraction through the endpoint | `scripts/serve_eval.py HOST PORT --out DIR --no-think --max-tokens 2048 --limit 300 --seed 20260908 --allow-code-execution` |
+| `full` | Prompt and full output budget up front | A request can wait longer to start or displace idle cached history. Once admitted it has space to finish within its budget. |
+| `grow` | Prompt and an initial allowance, then more space as generation proceeds | More calls may start together. If growth exhausts the pool after reclaiming idle entries, DGPP can end the youngest request early. |
 
-Rules that keep the numbers comparable:
+With `grow`, a larger **`engine.admission_window`** reduces how often DGPP
+extends reservations and can leave more space tied up in unfinished calls.
+Both policies enforce the individual request limit.
 
-- `export CUDA_DEVICE_MAX_CONNECTIONS=32` before the server boots (the
-  templates assume it), and `python3 scripts/serve_bench.py HOST PORT 16
-  warm` before timing, so the first requests do not pay the graphs' warm-up.
-- One world on the fabric at a time. Stop the production deployment for
-  the measurement (`scripts/dgpp-cluster down --config ...`) and restore it
-  after; a second world sharing the GPUs or the RoCE links perturbs both.
-- Compare on the same binary and the same prompts, A then B then A: the
-  first leg after a boot is colder (its prefill reads the checkpoint's pages
-  and the n-gram table from disk), so a closing baseline leg tells noise
-  from effect. Read decode as ms per pass, not tokens/s, when comparing
-  two builds; tokens/s folds in acceptance, which the prompts set.
-- Greedy transcripts are the correctness check. A change that keeps the
-  chain bitwise leaves a long prompt's greedy completion byte-identical
-  (`sha256` of the text); a change that alters arithmetic may not, and then
-  the evals say what that costs.
-- Isolated kernel benchmarks predict the served step poorly on a Spark:
-  the step's weight streams share one 273 GB/s memory pool with the L2
-  prefetcher and the other kernels. A microbenchmark says whether a kernel
-  is worth trying; only the served A/B decides.
+For parallel agents, count model calls that overlap. A coordinator waiting
+for four specialists may have no active request, yet its history can still
+occupy the pool. The [NemoChonk Nano example](model_cards/NemoChonk-Nano-95B-A7B-Preview.md#parallel-agent-capacity)
+shows the effect of changing only the output budget.
 
-## 2. The levers, by what they move
+## Concurrency and queueing
 
-### Memory and context
+Each [capacity setting](configuration.md#request-capacity-and-memory)
+applies at a different stage of a request.
 
-| key | moves | trades |
-|---|---|---|
-| `engine.kv_capacity` | the shared token capacity of the KV pool | memory; the startup memory plan (`dgpp-serve --memory-plan`) says what fits before anything is allocated |
-| `engine.kv_dtype` (GLM-5.3 family, MiMo, Qwen3.5 releases) | KV bytes per token: `bf16`, `fp8`, and GLM-only `fp4` | the quantized forms change the model's answers; `bf16` is the exact one. On the Qwen3.8-27B NVFP4 release `fp8` is the release's own `kv_cache_scheme` (its shipped per-layer scales), halves the Full layers' pool and cuts long-context decode (262K: 188 -> 156 ms a pass); with the attention math kept in bf16 the cold prefill is slower (316 -> 352 s at 262K: the codes widened in shared memory) — see `engine.prefill_attention`. On the FP8 release (no shipped scales: unit scales, 2026-10-18) the same shape: decode at 256K 216 -> 181 ms a pass, cold prefill 395 -> 434 s under bf16 arithmetic and 325 with the fp8 attention, the suite at the bf16 floor |
-| `engine.prefill_attention` (Qwen3.5 releases on `kv_dtype: "fp8"`) | the prefill attention's arithmetic over the fp8 K/V pool: `bf16` (the widened codes) or `fp8` (Q and the probabilities in e4m3 on the fp8 tensor cores) | `fp8` is the fast long prefill (262K cold prefill 242 s against 352 in bf16 over the same pool, the same decode); it adds a small deviation beyond the cache's own, measured at the bf16 cache's run-to-run floor in the [model card](model_cards/Qwen3.8-27B-NVFP4.md) |
-| `engine.bf16_weights` | the resident form of the BF16 matrices decode streams: `checkpoint`, `bf12`, `bf12+bf16` | `bf12` is lossless (the kernels rebuild the exact bits) and both faster and smaller for decode; `bf12` alone slows a prefill chunk slightly, `bf12+bf16` keeps prefill on the BF16 bytes for 0.75 of those matrices' memory more |
-| `engine.dense_weights` (Qwen) | the dense stack's storage: the checkpoint's BF16 or block-FP8 encoded at load | FP8 saves memory and decode bytes; it is a quantization of the dense projections, measured per template in the quality rows |
-| `engine.ngram_table` (Qwen) | the n-gram table resident or mmap'ed from local NVMe | mmap saves its memory; the rows a chunk needs come through the page cache, gathered a chunk ahead |
-| `engine.prefix_cache_gib`, `engine.prefix_min_tokens` | how much finished-request state is kept for exact prefix reuse | memory against repeated-prefix prefill; the reuse is exact (the cold-prefill result) |
+| Setting | Effect of increasing it |
+|---|---|
+| `engine.max_connections` | More clients can keep HTTP connections open, including idle connections. The limit on active model requests stays the same. |
+| `engine.queue_limit` | More requests can wait through a burst before DGPP refuses new work. Those clients may wait longer for an answer. |
+| `engine.max_concurrency` | More requests can read prompts or generate together, provided their reservations fit. Sharing work can raise total throughput while slowing individual streams. More slots can also cost memory. |
+| [`engine.admission_gather_ms`](configuration.md#prefill-scheduling) | An idle server waits longer to collect a batch. Requests arriving together can share more work, at the cost of an initial delay for a lone user. |
 
-### Decode latency
+**`engine.decode_graph`** lets DGPP reuse a recorded sequence of GPU work.
+On this path, **`engine.graph_batch_min_live`** sets the number of active
+requests at which DGPP starts generating in batches. An earlier switch
+can share more work across users, but a partly filled batch can waste
+computation. See [graph execution and batching](configuration.md#graph-execution-and-batching).
 
-Before tuning the engine, check `sysctl -n vm.compaction_proactiveness`
-on each rank host. We recommend [setting it to zero on dedicated Sparks](configuration.md#linux-memory-compaction).
-In the [four-node Ergo comparison](experiments/ergo-decode-profile.md#proactive-memory-compaction),
-42 of 384 matched C4 chat steps took over 10 ms longer with proactive
-scans enabled. No step took over 10 ms longer with scans disabled.
+For an interactive service, compare individual waits and the pace of each
+stream. For a batch job, compare the time to finish the same set of requests.
+The concurrency that gives the fastest batch can differ from the one users
+prefer for chat.
 
-| key | moves | trades |
-|---|---|---|
-| `engine.decode_graph` | replays each decode step as a CUDA graph | launch overhead; keep it on |
-| `engine.mtp`, `engine.mtp_depth` | draft tokens per pass | a deeper draft accepts more tokens per pass but every pass costs more rows; the template depth is the measured best for its model (depth 1 for GLM-5.3-Flash, 3 for the Qwen AutoRound hybrid); the [decode modes](benchmarks.md#decode-modes) table shows plain, default and deeper for every template |
-| `engine.lookup_draft` (+ thresholds) | accepted tokens per pass on repeating work | Greedy MTP can use strong history matches and shorter matches on agreement. Sampled NemoChonk uses only complete strong matches. Measure on code copies and ordinary generation separately. |
-| `engine.mtp_schedule*` (DeepSeek, the Qwen3.8-27B drafter) | confidence-scheduled verify depth | the cost model's two milliseconds are deployment measurements |
-| `engine.fp8_head` (Qwen FP8 head) | `mma` streams the vocabulary head through the tensor cores at every width (one chain alone, at any verify depth and in a batch) | validated numerically per template; `gemv` restores the previous path |
-| `engine.graph_batch_min_live` | when decode switches from scalar to batched graphs | earlier batching helps throughput under load and can cost a single stream |
-| `engine.sampling_candidates` | the candidates gathered per rank on the sampled path | fewer means less routine work and more full-gather fallbacks |
+## Prefix caching
 
-### Flash-Next DFlash2
+A reusable prefix has two costs. A **snapshot** saves the model state
+needed to resume at a point in the conversation. Its **KV blocks** hold
+the history up to that point. Several snapshots can share the same blocks.
 
-DFlash2 runs a separate block drafter and verifies multiple target rows.
-Compare both milliseconds per pass and accepted tokens per pass: more
-accepted tokens alone do not establish a throughput gain. Measure each
-workload class and concurrency against the native MTP template.
+- **`engine.prefix_cache_gib`** budgets memory per node for snapshots. More
+  slots let DGPP save more points where conversations can resume.
+  The token pool still limits how much distinct history fits.
+- **`engine.prefix_min_tokens`** sets the earliest point worth saving.
+  Raising it can leave more slots for long histories. Short prompts can still
+  reuse existing entries but have fewer opportunities to save their own.
+- **`engine.prefix_head_snapshots`** spends an extra slot where supported
+  to save a common opening, such as a system prompt that survives a
+  conversation rewrite.
+- **`prompt_cache_key`** gives a request's entries priority during eviction
+  within the [pinning budget](configuration.md#prefix-caching). A tool
+  client can give priority to a long-lived conversation. Reuse still
+  requires matching tokens. A request with **`prefix_cache: false`** skips
+  both reading and saving entries.
+- **`nvme_cache.enabled`** adds a [disk tier](nvme-cache.md) for evicted
+  entries. Restoring history takes disk space and I/O on each node and
+  needs free KV blocks. Compare restore time with the cost of reading the
+  same prompt again.
 
-When switching an MTP template with `--dflash-model PATH`, the command line
-resets inherited draft settings. Add `--mtp-schedule --draft-head screen`
-explicitly to request adaptive verification and the screened proposal head.
-The screen computes exact logits in selected vocabulary blocks and masks
-the rest; target verification retains the full served head.
-`--dflash-weights fp8` is a separate choice that compresses the drafter's
-weights and can change its proposals and acceptance rate.
+For a document shared across many questions, keep the common text first
+where the chat format allows. Different tokens near the beginning limit
+how much later text can be reused. For agents, include the calls other
+agents make while one is running tools. The [cache sizing guide](prefix-cache.md#size-for-the-working-set)
+shows how to budget for both patterns. A useful measure is the fraction of
+all input tokens reused across the job. Even a hit on every call can save
+little work if only a short opening matches.
 
-Flash-Next uses recurrent-state checkpoint/replay for DFlash2 as well as
-native MTP. It saves the verify inputs and replays accepted rows, avoiding
-full recurrent-state snapshots for every speculative row.
-`DGPP_QWEN_GDN_REPLAY=off` selects full snapshots for diagnostic comparisons;
-the memory plan follows that choice.
+## Prefill and streaming
 
-### Prefill and time to first token
-
-| key | moves | trades |
-|---|---|---|
-| `engine.prefill_budget_tokens`, `engine.prefill_idle_budget_tokens` | shared reader-work policy for all serving families | automatic budgets learn pass cost; explicit positive values cap work. Smaller chunks yield sooner but repeat model walks. The idle ceiling is bounded by native capacity |
-| `engine.decode_gap_target_ms`, `engine.first_token_target_ms` | soft decode-gap and arrival-to-first-token objectives, 1000 ms and 3000 ms respectively by default | tighter targets can reduce throughput; running chunks, long prompts and slot/KV pressure can exceed them. Both zero select fixed budgeting. On the mixed-prefill families the busy budget and the adaptive limit are one amount per pass shared by every reader, not per prompt. Until 2026-10-22 the controller charged the decoders' own pass to the chunk and could settle at 128 tokens beside several readers (a five-agent field deployment on one Spark read a 58–60 s first-token p90 against 12–15 s with fixed 1,024/2,048 budgets); it now learns that pass and charges the chunk only for what it adds |
-| `engine.admission`, `engine.admission_window` | when and how much KV space a request reserves | `full` reserves prompt plus requested output; `grow` reserves incrementally and can shed a request on exhaustion. These settings do not select prefill grouping |
-| `engine.prefill_group` | grouping compatible cold prompts into shared execution | amortizes model walks; batch geometry can change floating-point rounding |
-| `engine.prefill` (DeepSeek) | `bounded` (the model's own recipe) or `exact` | about half the prefill work against parity with the full walk |
-| `engine.prefill_bf16_partials` (Qwen AutoRound hybrid, DeepSeek-V4.1 under `prefill_activations: native`) | the expert chain's down projection in bf16, partials summed from bf16 | Qwen: −3 to −7 % cold prefill (2K to 32K). DeepSeek-V4.1: −3 % (2K to 66K). Not bitwise the fp32 chain |
-| `engine.prefill_fp8_gemm` (Qwen with `dense_weights` fp8) | the dense stack's prefill GEMMs on the fp8 tensor cores from per-token e4m3 activations | 0 to −3 %; not bitwise the dequantized chain |
-| `engine.prefill_fold_scales` (Qwen AutoRound hybrid) | the expert GEMM's group scales folded into the bf16 weight values | measured no gain (+3 % at 32K); kept for completeness, leave it off |
-
-The numerical knobs `prefill_bf16_partials`, `prefill_fp8_gemm` and
-`prefill_fold_scales` are the accuracy trades described in the README's [accuracy and correctness](../README.md#accuracy-and-correctness)
-section: off unless a deployment turns them on. Scheduler budgets and latency
-targets are separate controls; their [defaults and tuning](operations.md) apply
-to every model family. The AutoRound hybrid's
-template turns on the first two, whose evals stayed within the default
-chain's run-to-run band; the fold is off everywhere.
+**Prefill** reads a prompt. **Decode** generates tokens after the first one.
+DGPP can read prompts in chunks while other answers stream. Larger chunks
+can finish a long prompt sooner. Smaller chunks give other requests more
+frequent chances to make progress. Where supported, **`engine.prefill_chunk_tokens`**
+sets the largest chunk the model can process in one pass. Increasing that
+limit can require more memory. The scheduler may still choose smaller chunks.
 
 ### Tuning automatic prefill
 
-Automatic budgeting chooses how much prompt processing runs before the next
-scheduling opportunity. It starts at 256 tokens, adjusted to engine alignment,
-then learns completed-pass cost, including decoding and snapshots. It keeps
-separate estimates for different decoder loads and borrows the most conservative
-known estimate for a new load range. The selected chunk leaves 15% time headroom
-and grows by at most twice the last representative measured work. Slowdowns
-update the estimate immediately; cheaper observations receive 25% weight during
-recovery. Short final tails and completed prompt groups do not recalibrate bulk
-prefill cost. Rank 0 journals the selected limit for every peer to replay.
+DGPP measures how long chunks take and adjusts their size as the load
+changes. The two latency targets influence how much time to spend
+reading prompts before giving other requests a turn.
 
-The default allowance uses the 3,000 ms first-token target and, when decoding is
-active, is also bounded by the 1,000 ms decode-gap target. An arrival queued
-during an ongoing prefill with a free slot halves the first-token allowance to
-reserve time for its preceding wait. This is a work-budget heuristic, not a
-deadline computed from each request's age. A running GPU chunk is not preempted,
-long prompts need multiple passes, and slot or KV pressure can exceed either
-target. Initial requests can take extra passes while the controller learns.
+- **`engine.first_token_target_ms`** sets a target for the wait from arrival
+  to first token, including queueing. A tighter target can shorten chunks
+  to make room for arrivals. A long prompt may need more chunks to finish.
+- **`engine.decode_gap_target_ms`** sets a target for the gap between
+  generation steps that produce tokens. A tighter target favors smoother
+  streams while a larger value gives competing prefill work more time.
+- **`engine.prefill_budget_tokens`** and **`engine.prefill_idle_budget_tokens`**
+  cap prompt work during generation and while idle. The budget is shared
+  across prompts. With automatic sizing enabled, DGPP can use less than a
+  positive cap. A higher **`engine.prefill_idle_floor_tokens`** lets a lone
+  prompt keep larger chunks, which can increase the wait for a new arrival.
 
-The controller does not change concurrency, KV capacity, quantization or
-speculative depth. Early admission lets fitting text requests join an ongoing
-prefill; `prefill_early_admission: false` restores admission through leftovers.
-This choice is independent of adaptive versus fixed budgeting. `mtp_schedule`
-controls speculative verification depth separately. `admission: "full"` versus
-`"grow"` chooses the memory-reservation policy, not the chunk-sizing policy.
+Both targets are soft. A running chunk finishes before the next scheduling
+decision, and a request still needs a slot and KV space. See the
+[prefill settings](configuration.md#prefill-scheduling) for fixed budgets
+and the [scheduling metrics](operations.md#prefill-and-admission-metrics)
+for actual waits and gaps.
 
-To select the shared defaults, merge these fields into the deployment's
-existing `engine` object, then restart:
+### Sharing prompt work
+
+**`engine.prefill_early_admission`** lets new text requests join work in
+progress. A short prompt can start sooner while a long one gives up part of
+its turn. **`engine.prefill_group`** lets compatible uncached prompts run
+together. Grouping can speed up a burst of requests and can change the
+answers to very short prompts through differences in rounding.
+
+### Stream delivery
+
+**`http.stream_flush`** controls how promptly the server sends tokens
+already generated. `wake` can reduce delivery delay at the cost of more
+CPU work and socket writes. [Streaming keep-alives](operations.md#streaming-keep-alives)
+help keep a connection open during a wait. They leave generation speed
+unchanged.
+
+## Speculative decoding
+
+**`engine.mtp`** enables multi-token prediction using the model's draft
+layers. **`engine.dflash_model`** selects a separate drafter on supported
+deployments. The main model checks the proposals. Successful drafts can
+produce several tokens per step, while rejected proposals still cost time.
+A separate drafter also needs memory.
+
+A larger **`engine.mtp_depth`** proposes more tokens on models with variable
+depth. **`engine.mtp_schedule`** lets supported deployments vary the number
+checked per step. **`engine.lookup_draft`** can reuse text from earlier in
+the same request, which can help when copying code. See the
+[drafting options](configuration.md#speculative-decoding) for compatible
+combinations.
+
+Compare generation speed on your own mix of chat, code and tool calls,
+both alone and at your usual concurrency. A higher acceptance rate can
+come with longer steps. Draft settings change the proposals. The main
+model still verifies them using the request's sampling settings.
+
+## Memory and precision
+
+The [startup memory plan](operations.md#memory-on-a-serving-node) shows what
+fits on each node. The node with the least spare memory limits the deployment.
+Increasing **`engine.memory_headroom_gib`** reserves more of that margin for
+other uses and reduces what DGPP will accept at startup.
+
+| Choice | Effect on memory and output |
+|---|---|
+| [Weight storage](configuration.md#weight-storage-and-placement) | On supported models, `engine.bf16_weights` can store eligible weights losslessly in `bf12`. Expanding them for prefill can cost time. Keeping both forms with `bf12+bf16` uses more memory and avoids that expansion. |
+| [Weight precision](configuration.md#weight-storage-and-placement) | On supported Qwen models, `engine.dense_weights` can convert weights to FP8 at startup. This can save memory and speed up generation, but rounding can change the answer. |
+| [Table placement](configuration.md#local-n-gram-tables) | On supported Qwen models, `engine.ngram_table` can read rows from disk with `mmap`. This frees memory for the model, but prompt processing can slow down when little memory remains for the OS page cache. |
+| [KV storage](configuration.md#kv-formats) | A lower-precision `engine.kv_dtype` can reduce memory per token and change answers. The token count still comes from `engine.kv_capacity`. Some models require a specific format. |
+| [Prompt processing](configuration.md#prefill-computation-and-precision) | `engine.prefill_activations` changes the precision of intermediate values on supported models. Faster prompt processing can come with changes to the answer, even when generation uses the same precision as before. |
+| [Attention precision](configuration.md#attention-precision) | `engine.prefill_attention` and `engine.decode_attention` control computation on supported models. Changing how the cache is read can affect speed and accuracy independently of the memory used to store it. |
+
+For precision changes, include long-context retrieval and correct tool
+arguments in the comparison. The [model cards](model_cards/) describe
+the choices tested for each checkpoint.
+
+## Applying and comparing changes
+
+Edit a [local copy of the template](getting-started.md#2-copy-a-deployment-template)
+and [restart with the same config path](configuration.md#applying-a-changed-configuration).
+For example, to try a half-second gap target, merge this fragment into
+the deployment JSON, keeping the other fields in `engine`.
 
 ```json
 {
-  "prefill_budget_tokens": -1,
-  "prefill_idle_budget_tokens": 0,
-  "decode_gap_target_ms": 1000,
-  "first_token_target_ms": 3000
+  "engine": {
+    "decode_gap_target_ms": 500
+  }
 }
 ```
 
-Omitting these fields has the same effect. Existing local files retain their
-explicit overrides; updating an example does not update a running deployment.
-Automatic mode uses an aligned ceiling of at most 4,096 tokens, bounded by native
-capacity: the GLM/MiMo examples retain 2,048 and Qwen/DeepSeek retain 4,096.
+For a single launch, passing `--knobs="--decode-gap-target-ms 500"` to
+`scripts/dgpp-cluster up` overrides the file. Omit the override at the
+next launch to restore the file setting. Check the active model, context
+limits, reasoning options and scheduling policy at the server's API address.
 
-| Configuration | Fields under `engine` | Use and tradeoff |
-| --- | --- | --- |
-| Automatic defaults | The four fields above, or omit them | Learn chunk sizes within native capacity. |
-| More frequent decode opportunities | Automatic budgets, `decode_gap_target_ms: 500` | Aim for shorter output gaps; additional passes can reduce throughput. This is a tuning example, not a universal optimum. |
-| Adaptive with explicit caps | `prefill_budget_tokens: 256`, `prefill_idle_budget_tokens: 2048`, retain latency targets | Keep configured work limits while allowing the controller to select smaller chunks. The caps bound the controller from above only: this exact configuration under five concurrent coding agents on one Spark produced the 58–60 s first-token p90 above (before the 2026-10-22 controller fix). For several concurrent long-prompt sessions, fixed budgets remain the measured configuration. |
-| Fixed budgets | Positive busy/idle budgets, `decode_gap_target_ms: 0`, `first_token_target_ms: 0` | Disable adaptive resizing while retaining shared execution and early admission. Equal busy/idle values avoid the larger idle allowance. |
-| Monolithic admission | `prefill_budget_tokens: 0` | Disable budgeted interleaving during admission; internal model and snapshot boundaries still apply. |
+```bash
+base=http://127.0.0.1:18080
+curl -fsS "$base/v1/models" | jq '.data[0] | {id, context, reasoning, sampling}'
+curl -fsS "$base/v1/metrics" | jq '.service.admission'
+```
 
-Positive budgets must meet the engine's alignment and capacity constraints;
-the idle value must be at least the busy value. With an explicit busy budget,
-an idle value of zero uses that budget as its ceiling. Disabling only one latency
-target leaves the other objective active. Both must be zero for fixed budgeting.
-The advanced controls are `prefill_initial_tokens` (256),
-`prefill_latency_headroom_pct` (15), `prefill_growth_factor` (2), and
-`prefill_cost_recovery_pct` (25). Change them after measuring: more headroom or
-slower recovery is conservative; faster growth explores larger chunks sooner.
+Change one setting at a time and replay comparable requests. Keep the same
+model, build, arrival pattern and client options except for the change under
+test. Compare a fresh prompt with zero cached tokens separately from a
+follow-up that reuses history. For a multi-turn task, include time spent
+waiting for other calls and check that the task still completes correctly.
 
-Tune in this order:
-
-1. Size request slots and the shared KV pool for the workload. Queue capacity
-   bounds accepted backlog; increasing it does not create compute capacity.
-2. Choose acceptable first-token waits and output gaps. Begin with automatic
-   defaults, then vary one target or cap at a time. Smaller chunks can help
-   another stream while delaying the long prompt's own first token. For
-   several concurrent agent sessions with long prompts, compare the defaults
-   against fixed budgets (`prefill_budget_tokens: 1024`,
-   `prefill_idle_budget_tokens: 2048`, both targets 0) on the deployment:
-   the field evidence for that load is fixed budgets, and the busy budget is
-   shared by every reader in a pass.
-3. Compare fixed-work mixed loads using `scripts/serve_admission_bench.py`,
-   including cold starts, steady traffic, arrivals, cancellation and recovery.
-   Measure elapsed time and latency distributions alongside throughput.
-4. Inspect `dgpp_first_token_target_misses_total`,
-   `dgpp_decode_gap_target_misses_total`, `dgpp_prefill_adaptive_limit_tokens`
-   and the prefill-work counters. High budget utilization alone does not
-   establish good latency or throughput. Mixed prefill/decode phase times overlap;
-   use completed work over wall time when comparing mixed workloads.
-
-See [operations](operations.md) for setting ranges and metric definitions,
-[deployment defaults](../deploy/README.md#shared-scheduler-defaults) for migration,
-and [shared execution](continuous-batching.md#current-shared-execution-and-policy)
-for fairness, state ownership and timing. Historical benchmark rows retain their
-recorded fixed-budget settings; they are not measurements of the adaptive defaults.
-
-### Throughput under load
-
-| key | moves | trades |
-|---|---|---|
-| `engine.max_concurrency` | request slots (each speculative request holds `1 + mtp_depth` decode rows; the family's row cap bounds it) | more slots share the pass: loaded throughput rises while each stream slows; the memory plan sizes the KV pool for them |
-| `engine.queue_limit`, `engine.max_connections` | how much waits behind the slots | back-pressure against acceptance |
-| `engine.bulk_pace_gbps`, `engine.bulk_inflight` (multi-node) | the prefill's bulk transfers over RoCE | the fabric drops packets under incast without pacing; the derived default is the measured safe rate |
-
-## 3. A worked example: the Qwen3.8 AutoRound hybrid on one Spark
-
-The [template](../deploy/cluster_qwen-3.8-flash-next_autoround-int4_w1.example.json)
-is the sum of measured choices: MTP depth 3 (52–54 ms a pass at 2.4–3.8
-committed tokens; depth 4 measured slower per token), `bf16_weights:
-"bf12+bf16"` (lossless, faster decode, prefill on the BF16 bytes),
-`dense_weights: "fp8"` (the dense stack encoded at load; the quality rows
-carry it), the n-gram table mmap'ed with the next chunk's rows staged
-ahead, the shared adaptive prefill policy with a 4,096-token ceiling,
-and the two prefill levers that paid without a measurable quality
-cost. Its rows in [benchmarks](benchmarks.md) show the default chain and
-the levers-on configuration separately. The
-[Qwen int4 plan](qwen38_autoround_int4_plan.md) explains the selected
-optimizations and rejected experiments.
-
-## 4. Where the floor is
-
-A decode pass is bound by the bytes it streams (the resident weights a
-token touches plus the KV it reads) over the Spark's memory bandwidth, plus
-a launch floor per pass; a prefill chunk by its dense and expert GEMMs at
-the tensor cores' rate. The per-model plans (`docs/*_plan.md`) state each
-floor next to the measured step, and the gap between them is the work
-list. When a change makes a number worse than that gap allows, suspect the
-measurement before the code: a stale binary, an overlapping build, a
-second world on the fabric, or a cold first leg.
+The [response timings](openai-compatibility.md#completion-timings-dgpp-extension)
+separate prompt work from generation. For repeatable tests on an isolated
+deployment, use [agent conversations](../scripts/serve_agentic_streams.py)
+for multi-turn reuse or [mixed arrivals](../scripts/serve_admission_bench.py)
+for scheduling with caching disabled. The [benchmark procedure](benchmarks.md#workload-and-timing)
+reports engine decode tokens/s by concurrency and cold prefill seconds
+separately. The service-level wall rate includes prefill and queueing.

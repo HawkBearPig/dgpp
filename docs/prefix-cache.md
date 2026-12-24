@@ -1,11 +1,107 @@
 # Prefix reuse and memory sizing
 
-`engine.prefix_cache_gib` reserves memory **per rank** for saved model state.
-`engine.kv_capacity` sizes the separate KV token pool. Increasing the snapshot
-budget helps only when snapshot slots are the limiting resource. Cached
-documents and live requests still need room in the KV pool.
-Entries evicted from memory are lost unless the
-[NVMe cold tier](nvme-cache.md) is enabled.
+The [tuning guide](optimizing_performance.md#prefix-caching) explains
+how the prefix cache and KV pool share memory on a node. Use this page
+to [read a deployment's capacity](#current-recipe-capacities),
+[estimate the space for conversations and documents](#size-for-the-working-set)
+or [measure reuse](#measuring-prefix-reuse). See the [configuration reference](configuration.md#prefix-caching)
+for the settings and defaults that determine which snapshots DGPP keeps.
+
+## Current recipe capacities
+
+Each deployment's [memory plan](operations.md#memory-on-a-serving-node)
+reports its snapshot size, slot count and actual allocation on each rank.
+The model, number of nodes and draft settings affect the size of a slot.
+For a running deployment, query rank 0 at the API address printed at startup.
+
+```bash
+curl -fsS http://127.0.0.1:18080/v1/metrics | jq '{
+  snapshots: (.prefix_cache | {snapshot_bytes, slots, entries}),
+  kv: (.scheduler | {pool_blocks_in_use, pool_blocks_total})
+}'
+```
+
+For a fixed snapshot size, the arena can hold
+`min(4096, floor(prefix_cache_gib * 2^30 / snapshot_bytes))` slots.
+Once it reaches the slot limit, a larger budget buys no more entries.
+[Inkling 2 with windowed storage](model_cards/Inkling-2-Mini.md#serving)
+can split its budget between state slots and sliding histories. Use the
+reported capacity for that configuration.
+
+For scale, the following snapshot sizes come from the September 28, 2026
+memory plans. They illustrate why a budget in GiB buys different amounts
+of history on different deployments.
+
+| Model | MiB per snapshot on one node | Two nodes, MiB per rank | Four nodes, MiB per rank |
+|---|---:|---:|---:|
+| Qwen3.8-Flash-Next | 110.317 | 55.263 | 27.735 |
+| GLM-5.3-Flash | | 70.422 | 35.227 |
+| GLM-4.7 | | | 0.010 |
+| Full GLM-5.3 | | | 0.012 |
+| DeepSeek-V4.1-Flash | | | 3.476 |
+
+## Size for the working set
+
+Estimate how many different points in the conversations you want to
+resume. Multiply that slot count by the deployment's
+[bytes per snapshot](#current-recipe-capacities) for the state budget
+per rank. Check the KV pool separately. It must cover distinct cached
+prefixes, private suffixes, new prompts and output reservations at the
+same time. Complete blocks can be shared. Partial blocks may need copies.
+
+### Agent conversations
+
+A single agent turn can involve many model calls. Count how many calls
+other agents make during a typical pause. In one five-agent workload,
+each call left about three entries, including a final prompt snapshot,
+an earlier snapshot and the end of the answer. For a similar pattern,
+40 intervening calls would use about 120 slots plus room for active
+requests. The number varies with the prompt structure and entry policy.
+[Eviction priority](configuration.md#prefix-caching) also affects which
+entries survive.
+
+On October 21, 2026, an operator running Qwen3.8-Flash-Next NVFP4 on one
+Spark reported the following results. Eviction followed use, so elapsed
+time depended on how busy the other agents were.
+
+| Snapshot budget | Slots | Observed retention of an idle session |
+|---|---:|---|
+| 6 GiB | 55 | Survived a five-minute pause but lost its prefix by ten minutes |
+| 12 GiB | 111 | Survived ten minutes (34–39 other calls) but lost its prefix by twenty (72 calls) |
+
+The larger arena left less memory for the mapped n-gram table. The OS
+page cache fell from 16.4–16.9 to 10.5–11.0 GiB. Idle prefill slowed by
+4–7% in that comparison, while loaded prefill and decode were unchanged.
+
+### Shared documents
+
+Allow one shared-document snapshot and up to two entries per question
+(final prompt and completed answer), plus temporary slots for active
+requests. For `D` documents with `V` retained questions each and `C` active
+requests, a starting estimate is `D * (1 + 2 * V) + 2 * C` slots.
+
+One document, five questions and two active requests give 15 slots.
+Four documents, one question each and four active requests give 20.
+The two cases need similar numbers of slots, but four unrelated
+261,000-token documents cannot all remain in a 532,480-token pool.
+Five questions over a single document can share most of its blocks.
+
+### Measuring prefix reuse
+
+In [response timings](openai-compatibility.md#completion-timings-dgpp-extension),
+`cache_n` counts reused tokens and `prompt_n` counts newly computed
+tokens. In `/v1/metrics`, `prefix_cache.hits` counts requests that attached
+to an entry, even when the entry covered only a short opening.
+
+- `prefix_cache.entries` counts saved states and `slots` gives the capacity.
+  `evictions` counts evicted entries. `skipped_no_slot` and `skipped_no_block`
+  count snapshots skipped for lack of a slot or KV blocks, respectively.
+- `scheduler.pool_blocks_in_use` and `pool_blocks_total` measure physical
+  occupancy. `prefix_cache.blocks_pinned` counts references across entries
+  and can count a shared block more than once.
+- The [cache miss log](operations.md#checking-that-the-world-is-healthy)
+  identifies changes to tokens or the draft's lookahead token. Matching
+  still depends on the request content at any cache size.
 
 ## Interrupted answers
 
@@ -48,22 +144,19 @@ DeepSeek prefill supports the additional cut.
 
 ## The entry floor and the head cut
 
-Two policy keys (2026-09-28) decide which cuts become entries at all.
-Both are world settings: rank 0's values reach every peer, and the
-journal's decision digest checks that every rank made the same choices.
+`engine.prefix_min_tokens` (`--prefix-min-tokens`) applies to every
+snapshot, including those taken during generation and at the end of an
+answer. Shorter prompts can reuse a matching entry without taking a slot.
+Each saved state costs one slot regardless of its position. Under ordinary
+least-recently-used eviction, a new probe can therefore displace a long
+conversation.
 
-`engine.prefix_min_tokens` (`--prefix-min-tokens`, default 1024) is the
-floor below which no snapshot is taken: not the prefill cut, not the head
-or body cut, not a rolling or close entry. A prompt shorter than the floor
-still attaches to any entry that matches; it just never takes a slot.
-Every entry costs one slot whatever its position, and LRU eviction cannot
-tell a probe's entry from a long conversation's. A single-Spark field log
-replayed under a 13-slot arena lost every turn of a 66K-token conversation
-because three 45-token requests followed each turn; with the floor the
-same 13 slots served the whole log with two misses. Set the floor to 0 to
-restore the old behavior.
+In a replay of a single-Spark field log with 13 slots and no floor,
+three 45-token requests after each turn displaced a 66K-token conversation
+every time. With the floor enabled, the same 13 slots served the whole log
+with two misses.
 
-`engine.prefix_head_snapshots` (`--prefix-head-snapshots`, default on)
+`engine.prefix_head_snapshots` (`--prefix-head-snapshots`)
 adds one entry to a cold prefill at the prompt's first structural boundary
 past its start, the aligned image of the first role marker after the
 opening one, which is where a system prompt ends. The next conversation
@@ -105,7 +198,7 @@ draft also predicts the end of the turn and the tokens after it, the answer
 ends on an earlier token of its last step, and the model's state has run a
 few rows past the answer's end.
 
-`engine.prefix_tail_snapshots` (`--prefix-tail-snapshots`, default on) saves
+`engine.prefix_tail_snapshots` (`--prefix-tail-snapshots`) saves
 the answer's entry at its last token all the same. The rows before that
 position do not depend on the rows written after it, so the saved state is
 the state a step that stopped there would have left. The next turn cuts at
@@ -138,7 +231,7 @@ their own spelling. Hermes Agent sorts the keys of every call. Other clients
 keep the order and change the spacing or the escapes.
 
 The prompt has to repeat the reply token for token for the next turn to
-reuse it. With `engine.model_call_text` (`--model-call-text`, default on) the
+reuse it. With `engine.model_call_text` (`--model-call-text`) the
 server remembers each call the model writes, keyed by the tool's name and
 the value of its arguments. When a call in the history has the same name and
 an equal value, the template receives the model's own text for it. Key order,
@@ -151,7 +244,7 @@ template writes argument text as given, which is Amazon Ergo today.
 
 ## Hits inside an entry
 
-`engine.prefix_partial_hits` (`--prefix-partial-hits`, default on) lets a
+`engine.prefix_partial_hits` (`--prefix-partial-hits`) lets a
 prompt reuse the leading part of a longer cached entry. A prompt that shares
 its first tokens with an entry and differs from it before any stored
 position opens on the shared tokens and prefills only the rest. Clients that
@@ -184,109 +277,7 @@ Set the key to false to keep every hit on the cold walk's cuts.
 `prefix_cache`, and the server log names each such hit with its attach
 position and the entry's position.
 
-## Current recipe capacities
-
-The table covers selected checked-in recipes. KV pools and arena budgets
-reflect their current JSON settings; snapshot sizes come from the 2026-09-28
-memory-plan measurements, with slot counts adjusted for the current budgets.
-It is not a new performance run. Snapshot size is independent of context length
-for these model families. A longer document
-uses more **KV blocks**, not a larger snapshot slot.
-
-| Recipe | Concurrent requests | KV token pool | Budget, GiB | MiB per snapshot | Slots |
-|---|---:|---:|---:|---:|---:|
-| Qwen NVFP4, one node | 4 | 262,144 | 3 | 110.317 | 27 |
-| Qwen NVFP4, two nodes | 4 | 262,144 | 58 | 55.263 | 1074 |
-| Qwen FP8, two nodes | 4 | 262,144 | 6 | 55.263 | 111 |
-| Qwen NVFP4 YaRN, two nodes | 2 | 565,248 | 40 | 55.263 | 741 |
-| Qwen FP8, four nodes | 4 | 1,052,672 | 40 | 27.735 | 1476 |
-| GLM-5.3-Flash, two nodes | 4 | 163,840 | 4.5 | 70.422 | 65 |
-| GLM-5.3-Flash, four nodes | 4 | 786,432 | 22 | 35.227 | 639 |
-| GLM-4.7, four nodes | 4 | 262,144 | 1.5 | 0.010 | 4096 |
-| GLM-5.3 full, four nodes | 8 | 122,880 | 1 | 0.012 | 4096 |
-| DeepSeek-V4.1-Flash, four nodes | 6 | 131,072 | 14 | 3.476 | 4096 |
-
-GLM-4.7, full GLM-5.3 and DeepSeek reach the 4096-slot limit and allocate
-about 40 MiB, 48 MiB and 13.9 GiB respectively.
-The one-node Qwen memory plan includes MTP state when graph decode is enabled.
-
-Since 2026-09-28 the recipes size the arena to what the node has left: the
-memory plan's total plus its 4 GiB headroom, measured against the 115 GiB an
-idle Spark reports free, minus a 1 GiB margin, rounded down to whole GiB (the
-GLM-5.3-Flash two-node recipe, already within 4 GiB of the node, gains 3;
-the YaRN recipe stops at 40 so its documented 1,114,112-token variant still
-fits).
-The one-node Qwen recipes are the exception on purpose: their 47.7 GiB n-gram
-table is mmap'ed from the checkpoint and served through the page cache, and a
-field log showed fresh text prefilling three to four times slower than text
-the server had seen, so the memory not given to the arena is what keeps that
-cache warm. Measure before assuming that: the five-agent deployment above
-moved its arena from 6 to 12 GiB, which cut the page cache from 16.4–16.9 to
-10.5–11.0 GiB and cost 4–7 % idle prefill, while loaded prefill, decode,
-reclaim (8–35 MiB/s), major faults (2–8/s) and memory-stall time were
-unchanged — the table fits in neither — and the arena, not the page cache,
-was that workload's binding limit. Compare idle prefill and major faults
-(`pgmajfault` in `/proc/vmstat`) before and after moving memory to the arena. The MiMo and RadixArk recipes could not be re-planned here (no
-checkpoint on the fabric); the RadixArk two-node budget is an estimate from the
-NVIDIA checkpoint's plan and the one-node one follows the page-cache rule.
-Concurrency alone does not specify how much historical cache to retain: with
-the entry floor a conversation costs about two slots per turn, and an arena
-holds that many turns of history across every conversation it serves.
-An agent client's turn is many calls (a field log: 1–34, median 4), and each
-call leaves about three entries — the deepest cut, a body cut and the close
-entry at retire — so an idle session survives about slots ÷ 3 other calls
-(eviction is LRU with no time expiry). In that deployment (one Spark,
-Qwen3.8-Flash-Next NVFP4, five coding agents, 2026-10-21) 55 slots kept a
-session paused five minutes and lost one paused ten; 111 slots held ten
-minutes (34–39 other calls) and not twenty (72). Size such an arena as three
-times the other calls an idle session must survive, plus the active requests;
-the document working-set estimate below (about 20 slots for that load)
-undercounts agent turns.
-
-## Size for the working set
-
-Compute slots as `min(4096, floor(prefix_cache_gib * 2^30 / snapshot_bytes))`.
-The server logs the resulting slot count and actual allocated bytes during
-startup and `--memory-plan`.
-
-For a rough retention budget, allow one shared-document snapshot and up to
-two entries per distinct question (final prompt and completed answer), plus
-temporary slots for active prefills and rolling snapshots. For `D` documents,
-`V` retained questions per document and `C` active requests, a conservative
-starting estimate is `D * (1 + 2 * V) + 2 * C` slots. This is a working-set
-estimate, not a minimum needed to serve requests: eviction and skipped
-snapshots preserve serving when fewer slots are available. Alignment, shared
-conversation prefixes, cancellation and response lengths change actual use.
-The estimate assumes questions retain the same earlier document cut;
-substantially different prompt lengths can retain additional body cuts.
-
-For example, one document with five retained question/answer variants and
-two active requests suggests 15 slots. On two-node Qwen that is about
-0.81 GiB per rank, within the current 1.5 GiB. Four independent documents
-with one retained question each and four active requests suggest 20 slots;
-one-node Qwen would need about 2.16 GiB, so a 2.25 GiB budget is a reasonable
-starting point **if that retention is required and its KV pool also fits**.
-
-KV capacity must cover the union of distinct cached prefixes, private
-suffix/answer blocks, live cold prompts, and growth headroom. Complete blocks
-are shared; partial blocks may need copies. Five unrelated 261K-token
-documents cannot all remain in a 532,480-token pool, regardless of the number
-of snapshot slots. Five questions over the same document can share most of
-their KV storage after an earlier snapshot has been retained.
-
-Inspect `/v1/metrics` and the boot/retire logs before changing a budget:
-
-- Snapshot entries at the slot limit, evictions and skipped snapshots can
-  indicate arena pressure. Increase `prefix_cache_gib` only with enough memory
-  left for the model, KV pool, activations and startup headroom.
-- A nearly full `scheduler.pool_blocks_in_use` versus `pool_blocks_total`,
-  with few snapshot entries, indicates KV pressure. More arena memory alone
-  does not help. `prefix_blocks_pinned` counts references across entries and
-  can count a shared block more than once; use the pool counters for physical
-  occupancy.
-- A miss naming an early token divergence needs a stable prompt prefix.
-  A miss naming a changed MTP lookahead token correctly rejects stale draft
-  state. Neither is resolved by a larger arena.
+## Speculative snapshot counters
 
 MTP hop snapshots are captured before the exact sampled fallback runs. When
 that fallback accepts additional tokens, it can pass an aligned position
@@ -304,13 +295,6 @@ from `skipped_no_block`, which records pool pressure. If a hop replacement
 runs out of pool blocks, the previous snapshot has also been released and
 cannot become a close entry. Model-position checks and non-pool engine errors
 still propagate.
-
-Resolve the site configuration before running a recipe's plan:
-
-```bash
-python3 scripts/dgpp-cluster resolve --config deploy/cluster_qwen-3.8-flash-next_nvfp4_w2_yarn512k.example.json > /tmp/qwen-resolved.json
-build-release/dgpp-serve --config /tmp/qwen-resolved.json --rank 0 --memory-plan
-```
 
 ## The NVMe cold tier
 

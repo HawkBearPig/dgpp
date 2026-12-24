@@ -45,13 +45,10 @@ and function tools. Set `reasoning_effort` to `low`, `high` or `max`.
 The default is `high`. The sampling defaults are temperature 1, top-p 1
 and min-p 0.005. Temperature zero gives greedy decoding.
 
-Reasoning counts toward `max_tokens`. Even at low effort, a highly
-repetitive prompt can exhaust that budget before the visible answer.
-In a one-node greedy image test, repeating `Context.` 1,200 times led
-to repeated text during reasoning with drafting both on and off. If
-`finish_reason` is `length` and the answer is empty, check
-`usage.completion_tokens_details.reasoning_tokens` and remove redundant
-context.
+Nano can spend its [output budget](../optimizing_performance.md#output-and-reasoning)
+on reasoning before producing a visible answer. In a one-node greedy
+image test, repeating `Context.` 1,200 times led to repeated text during
+reasoning even at low effort, with drafting both on and off.
 
 ```sh
 curl -sS http://127.0.0.1:18080/v1/chat/completions \
@@ -67,6 +64,31 @@ frontend supports parallel function calls. Return one result for each
 call in the order the calls appeared. To steer the next reply, send a
 user message directly after the last tool result. DGPP groups consecutive
 user messages into one instruction and separates their text with a blank line.
+
+## Parallel agent capacity
+
+Consider five overlapping calls on the two-node template with
+[`full` admission](../optimizing_performance.md#context-and-admission).
+The table holds the prompts and reasoning effort constant and varies only
+the output limit each client sends.
+
+| Output limit per call | Space reserved for five outputs | Share of the template's pool |
+|---:|---:|---:|
+| 131,072 tokens | 655,360 tokens | 62.5% |
+| 32,768 tokens | 163,840 tokens | 15.625% |
+
+The smaller limit leaves 491,520 more tokens for prompts and cached
+histories. It also gives each call less room for reasoning and the final
+answer. These figures describe reservations before block rounding and
+snapshot overhead. Actual completion lengths and speed depend on the
+workload.
+
+With Nano's bundled draft, each additional 1,048,576 tokens of shared
+KV capacity costs about 5.8 GiB per node. Nano's individual context
+limit stays at 1,048,576 tokens. The [memory plan by node count](../nemochonk_nano_plan.md#placement)
+also shows how many snapshots the same prefix budget buys on one, two
+and four nodes. See [prefix caching](../optimizing_performance.md#prefix-caching)
+for how those snapshots and the pool work together.
 
 ## Precision and drafting
 

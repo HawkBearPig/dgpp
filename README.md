@@ -55,6 +55,10 @@ cluster launcher and the deployment templates.
 
 ## Performance
 
+The [DGPP tuning guide](docs/optimizing_performance.md) explains how
+output budgets, concurrency, caching and scheduling affect response
+times, memory use and the answers users receive.
+
 **C1** and **C8** mean one and eight concurrent client requests. Decode
 throughput is the combined rate across requests during the engine's
 decode steps, excluding prefill and queueing. Ranges span the medians of
@@ -398,9 +402,6 @@ every rank runs the same setting, and named in the startup log. A
 template turns one on only when its measured quality cost on real
 prompts sits inside the default chain's run-to-run band, and the
 benchmarks list the default and levers-on rows separately.
-[Optimizing performance](docs/optimizing_performance.md) says which
-levers pay on which model and how to measure a change on your own
-workload.
 
 ## Releases
 
@@ -426,9 +427,10 @@ selecting an older one. See [release and install](docs/release-install.md).
 
 ## Configuration and operation
 
-Start from the template for your model and node count, then use the
-[configuration reference](docs/configuration.md) for every setting, its
-default and its effect on memory, latency and output.
+Start from the template for your model and node count. Use the
+[tuning guide](docs/optimizing_performance.md) to compare tradeoffs and
+the [configuration reference](docs/configuration.md) to check supported
+values and defaults.
 [Operations](docs/operations.md) covers booting, stopping and watching a
 world, memory on a node, failure semantics and health checks.
 [Tools](docs/tools.md) lists the serving, diagnostic and validation
@@ -475,7 +477,7 @@ commands.
 | [Continuous batching](docs/continuous-batching.md) | admission, shared prefill and the adaptive policy |
 | [Prefix cache](docs/prefix-cache.md) | prefix reuse and memory sizing |
 | [NVMe cold tier](docs/nvme-cache.md) | evicted prefix entries on local NVMe: persistence, explicit reuse across upgrades (`nvme_cache.reuse_binding`), pins, bounds and metrics |
-| [Optimizing performance](docs/optimizing_performance.md) | the levers, which pay on which model, and how to measure a change |
+| [Tuning DGPP](docs/optimizing_performance.md) | how request and server settings work together and how to compare changes |
 | [Numerics](docs/numerics.md) | judging a numerics change |
 | [Benchmarks](docs/benchmarks.md) | every measured serving number with its method and reproduction |
 | [Benchmark procedures](docs/benchmarking.md) | the platform, kernel and transport probes |

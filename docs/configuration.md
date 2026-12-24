@@ -9,16 +9,21 @@ directories, in the repository's `.env` file. Put settings for one model,
 such as request limits and execution options, in its deployment JSON.
 Restart the deployment after changing either file.
 
+The [tuning guide](optimizing_performance.md) compares the effects of
+related settings on your users. Use this reference for the JSON keys,
+program defaults and model-specific limits.
+
 ## Find the setting you need
 
 | I want to… | Start here |
 |---|---|
 | Choose nodes, network addresses or disk locations | [Site settings](#site-settings) |
-| Reduce intermittent decode stalls on dedicated Sparks | [Linux memory compaction](#linux-memory-compaction) |
+| Set the Linux memory compaction policy on dedicated Sparks | [Linux memory compaction](#linux-memory-compaction) |
 | Change the API address, model name or streaming behavior | [Deployment and endpoint](#deployment-and-endpoint) |
 | Accept larger file uploads or keep them across restarts | [File inputs](#file-inputs) |
 | Load a LoRA adapter or expose logits and activations to research tools | [Runtime adapters and research inference](#runtime-adapters-and-research-inference) |
-| Serve longer prompts or more simultaneous requests | [Request capacity and memory](#request-capacity-and-memory) |
+| Change output limits or the space available for parallel requests | [Request capacity and memory](#request-capacity-and-memory) |
+| Set repetition, frequency or presence penalties | [Sampling penalties](#sampling-penalties) |
 | Reuse work from earlier prompts | [Prefix caching](#prefix-caching) |
 | Keep evicted prefix entries on local NVMe | [NVMe cache](#nvme-cache) |
 | Keep an existing compatible NVMe cache across server upgrades | [`nvme_cache.reuse_binding`](nvme-cache.md#across-restarts) |
@@ -317,25 +322,27 @@ limits on serving. Size the serving slots and shared KV pool below for the workl
 
 ## Request capacity and memory
 
-Four separate limits matter: open connections, queued requests, active request
-slots, and tokens stored in the shared KV pool. Increasing one does not increase
-the others. Startup checks the combined memory plan before loading the model.
+Connections, queued requests, active requests and shared KV tokens have
+separate limits. See [context and admission](optimizing_performance.md#context-and-admission)
+and [concurrency and queueing](optimizing_performance.md#concurrency-and-queueing)
+for how they interact. Startup checks the combined
+[memory plan](operations.md#memory-on-a-serving-node) on each node.
 
 | Key | What it controls and what to expect | Default |
 |---|---|---|
 | `engine.max_concurrency` | Maximum actively executing requests, from 1 to 16, subject to the model and speculation limits below. More slots can improve total throughput but need more working memory and can increase each request's latency. | 8 |
-| `engine.kv_capacity` | Shared context-token pool on each rank, used by all active requests. Prompt and answer tokens both consume space. Increase for longer contexts or more simultaneous context, at the cost of memory. Allocation is rounded to model block boundaries. This does not extend the model's positional limit. | 8192 tokens |
-| `engine.default_max_tokens` | Answer-token budget when a request omits `max_tokens`. Clients can set their own value. Under `full` admission, the prompt plus this budget must fit the context allowance or the request is rejected. Templates generally use much larger defaults to allow long answers and reasoning. | 256 tokens |
+| `engine.kv_capacity` | Size of the shared KV pool in tokens, rounded to model block boundaries. Live requests and cached prefixes use this pool. The model's positional limit still applies to each request. | 8192 tokens |
+| `engine.default_max_tokens` | Output budget including reasoning when the client omits the limit. DGPP caps it at the remaining context. An explicit [Chat Completions](openai-compatibility.md#chat-completions) limit overrides it and must fit in full. | 256 tokens |
 | `engine.queue_limit` | Maximum requests waiting for a slot or memory. Further arrivals receive HTTP 503 `overloaded`. A larger queue absorbs bursts but allows longer waits without adding processing capacity. | 64 |
 | `engine.max_connections` | Maximum open HTTP connections on rank 0, including idle connections and streams. Excess connections receive HTTP 503. Size this separately from active request slots. | 64 |
-| `engine.admission` | When context memory is reserved. `full` reserves the prompt plus requested answer budget before starting: an agent client that asks for 32K tokens per call (opencode) pins prompt plus 32K per live session, about 160K tokens for five sessions, whatever the answers use, and that reservation rather than the prompts is what evicts idle sessions' cached prefixes from a pool sized for the prompts. `grow` reserves less initially and expands during generation; if space runs out, the youngest request is stopped. `grow` can fit more work at once, with a risk of interrupting requests. A larger pool (`kv_dtype: "fp8"` doubles the tokens per byte on the families that support it; keep `prefill_attention: "fp8"` with it where the family supports that, or the default bf16 arithmetic widens every code first and prefill slows) or a smaller client output cap are the other ways out. | `full` |
+| `engine.admission` | `full` reserves the prompt and output budget before starting. `grow` extends the reservation during generation. It can reclaim idle cache entries and, on exhaustion, end the youngest request with `finish_reason` set to `length`. | `full` |
 | `engine.admission_window` | Number of answer tokens reserved at a time under `grow`; must be positive. Larger increments reserve more unused space but need fewer reservation updates. Has no effect with `full`. | 256 tokens |
-| `engine.kv_dtype` | Precision of cached model state. NemoChonk Flash and Nano require `fp8` for the sparse layers. Lower precision saves memory but can change answers; weights are unaffected. GLM-5.3 supports `bf16`, `fp8` and `fp4` for its latent cache; its index cache stays FP8. MiMo, Flint and Ergo support `bf16` and `fp8` (Ergo's sliding layers and its draft model keep bf16 rows). Qwen3.8-27B supports `fp8` on both releases: the Full layers' K/V as e4m3 codes at the mixed NVFP4 release's shipped cache scales, or at unit scales on the FP8 release, which ships none (the codes are the e4m3 rounding of K and V, the common scale-free fp8 cache; 2026-10-18, measured at the bf16 cache's floor in the [FP8 model card](model_cards/Qwen3.8-27B-FP8.md)); half the Full layers' pool bytes, decode at 256K 16 % faster. Qwen3.8-Flash-Next supports `bf16` and per-token/head scaled `fp8`; GLM-4.7 keeps BF16 caches, and DeepSeek uses its architecture's own formats. | `bf16` |
-| `engine.memory_headroom_gib` | Memory, in GiB, that each rank's start-up check sets aside for whatever else its node runs, from 0 to 64. The check compares the memory plan and the driver's page records (1.35 % of the plan) with the node's available memory, logs what the plan leaves, and keeps no margin of its own. | 0 |
+| `engine.kv_dtype` | Storage format for cached model state. Lower precision can save memory and change answers. See [KV formats](#kv-formats) for model support. | `bf16` |
+| `engine.memory_headroom_gib` | Memory in GiB that the startup check leaves free on each rank in addition to the plan and driver page records. Accepts 0 to 64. | 0 |
 
-For example, a shared pool of 32768 tokens can cover two requests reserving
-16384 tokens each, but not two reserving 32768 each. Model limits, block
-rounding and other memory use still apply.
+[`/v1/models`](openai-compatibility.md#chat-completions) reports the
+shared pool and the effective per-request context limit, which includes
+the formatted prompt and generated output.
 
 Speculation also uses extra computation rows per request; each row represents
 work for one token position. Native MTP uses
@@ -343,7 +350,25 @@ work for one token position. Native MTP uses
 GLM-4.7, MiMo, Flint and DeepSeek support up to 32 decode rows; Qwen, MiniMax and Inkling 2 support up to 64.
 The engine batches shapes that fit and can fall back to one request at a time
 for others. Startup reports the selected capacity and rejects unsupported
-configurations. See [operations](operations.md) for model-specific limits.
+configurations. See [drafting and verification](operations.md#drafting-and-verification)
+for examples.
+
+### KV formats
+
+The deployment's `engine.kv_dtype` applies to the model's cache. Weight
+storage is separate. For supported Qwen models, see also
+[attention precision](#attention-precision).
+
+| Model | Cache formats and scope |
+|---|---|
+| GLM-5.3 and GLM-5.3-Flash | `bf16`, `fp8` or `fp4` for the latent cache. The index stays FP8. |
+| MiMo, Flint and Ergo | `bf16` or `fp8`. Ergo keeps sliding layers and draft rows in BF16. |
+| NemoChonk Flash and Nano | `fp8` required for sparse layers. |
+| [MiniMax M3.1 Flash](model_cards/MiniMax-M3.1-Flash.md#numerical-recipe-and-drafting) | `bf16` or `nvfp4` (also accepted as `fp4`). The latter selects Q8KV4 attention. |
+| Qwen3.8-Flash-Next and Qwen4-35B-A3B | `bf16` or `fp8` with a scale per token and KV head. |
+| Qwen3.5-122B and Qwen3.8-27B | `bf16` or `fp8` for full-attention layers. FP8 uses the checkpoint's scales where supplied and unit scales otherwise. See the [27B FP8 comparison](model_cards/Qwen3.8-27B-FP8.md#measurements). |
+| GLM-4.7, Inkling 2 Mini, Dory and Muse Glimmer | BF16 cache. |
+| DeepSeek | The model defines its own cache formats. |
 
 ### Prefix caching
 
@@ -353,7 +378,7 @@ Its memory budget is separate from the KV token pool.
 
 | Key | What it controls and what to expect | Default |
 |---|---|---|
-| `engine.prefix_cache_gib` | Memory budget per rank for saved prompt state. A larger cache can retain more reusable prefixes but leaves less memory for other uses. `0` disables it. A chat turn costs about two entries, an agent call about three, and eviction is LRU without time expiry, so an idle agent session survives about slots ÷ 3 other calls. See [cache sizing](prefix-cache.md). | 1.5 GiB |
+| `engine.prefix_cache_gib` | Per-rank memory budget for saved prompt state in GiB. `0` disables the prefix cache. The number of slots depends on the model, node count and draft settings. See [snapshot sizing](prefix-cache.md#size-for-the-working-set). | 1.5 GiB |
 | `engine.prefix_min_tokens` | Earliest prompt position at which any snapshot may be saved. Higher values keep short probes and requests from replacing longer cached conversations. Shorter prompts can still reuse matching entries. `0` allows snapshots at every supported cut. | 1024 tokens |
 | `engine.prefix_head_snapshots` | Save an extra snapshot at the first structural prompt boundary, such as the end of the system prompt. This can help a new conversation or a client that shortened its history reuse that prefix. Uses another cache entry and obeys `prefix_min_tokens`. Disabled on DeepSeek's bounded prefill path, which cannot take extra cuts. | true |
 | `engine.prefix_partial_hits` | Let a prompt reuse the leading part of a longer cached entry when the two differ before any stored position, for example after an edit in the middle of a long prompt. Applies to model families whose cached state is the KV rows alone. The suffix then walks different prefill chunks than a cold prompt would. See [Hits inside an entry](prefix-cache.md#hits-inside-an-entry). | true |
@@ -399,35 +424,34 @@ how retention works.
 
 ## Prefill scheduling
 
-Prompt processing runs in chunks so other requests can make progress between
-chunks. Larger chunks can process prompts more efficiently; smaller chunks
-give active streams and new arrivals a chance to run sooner.
+These limits govern how much prompt work can run between scheduling
+decisions. [Prefill and streaming](optimizing_performance.md#prefill-and-streaming)
+explains the effects on new requests and ongoing answers.
 
-By default, the scheduler measures chunk cost and adjusts chunk size against
-two soft latency targets. These targets are not deadlines: long prompts, busy
-slots and memory pressure can make requests miss them. Set both targets to
-`0` to use fixed budgets; the startup line names the policy in force
-(`adaptive: …` or `fixed budgets (both latency targets 0)`). While requests
-decode, the controller takes their own pass out of the allowance and charges
-a chunk only for what it adds (since 2026-10-22; before that a small chunk
-looked dear per token and the limit could settle at 128 tokens beside
-several readers). On the mixed-prefill families, every serving family, the
-busy budget and the adaptive limit are one amount per pass shared by every
-prompt reading in it, not a per-prompt figure. For several concurrent agent
-sessions with long prompts, compare the defaults against fixed budgets
-(`1024` busy, `2048` idle, both targets `0`): the field evidence for that load
-is fixed. See [tuning automatic prefill](optimizing_performance.md#tuning-automatic-prefill)
-for examples and measurement guidance.
+- **Automatic sizing.** Omit the two token budgets and both latency targets
+  to use the program defaults. Positive budgets cap automatic sizing.
+  Set either target to `0` to disable just that objective.
+- **Fixed budgets.** Set both targets to `0` and supply a positive busy
+  budget. Give the idle budget the same value for a single cap, or a
+  larger value to allow more work while idle.
+- **Full-prompt admission.** Set `prefill_budget_tokens` and
+  `prefill_idle_budget_tokens` to `0` to disable budgeted interleaving.
+  This is independent of `engine.admission`, which controls KV reservations.
+
+Positive budgets must satisfy the model's alignment and chunk limits.
+The startup log and `service.admission` in `/v1/metrics` report the
+effective policy. Restore the template's values for any fields it sets
+explicitly when reverting a change.
 
 | Key | What it controls and what to expect | Default |
 |---|---|---|
-| `engine.prefill_budget_tokens` | Prompt work allowed while other requests are decoding. `-1` chooses automatically, starting at `prefill_initial_tokens`. A positive value sets an upper limit; adaptation may choose less. `0` disables budgeted interleaving during admission, so a long prompt can delay other work. Chunk sizes also obey the engine's alignment and capacity limits. One amount per pass, shared by every prompt reading in it on the mixed-prefill families: four readers under `1024` get about 256 tokens each per pass. Size it for the readers together. | -1 (automatic) |
-| `engine.prefill_idle_budget_tokens` | Maximum prompt work per chunk when idle. `0` chooses up to 4096 tokens with automatic busy budgeting, or the busy budget when that is explicit. A positive value must be aligned and at least the busy budget. Larger idle chunks can finish a lone prompt sooner but delay a newly arriving request. | 0 (derive from busy policy) |
-| `engine.prefill_chunk_tokens` | The most prompt tokens one forward takes. Ergo only, a multiple of 1,024 up to 8,192, and other families refuse the key. A chunk streams every routed expert it touches once, so a longer chunk shares that pass over the weights among more tokens: with the activation exchange 8,192 tokens prefill at 665, 761 and 825 tokens/s with chunks of 1,024, 2,048 and 4,096. On the 3.08 bpw template a 2,048-token chunk costs 0.13 GiB a rank more than a 1,024-token one and a 4,096-token chunk 0.70 GiB more, which the memory plan counts. The scheduler sizes a chunk by `first_token_target_ms`, and a 2,048-token chunk takes 2.7 s, past the default target's allowance. Set `prefill_idle_floor_tokens` to the chunk and a prompt that prefills alone takes whole chunks: served that way, prompts of 6,000 to 24,000 tokens read at 781 tokens/s against 701. | 0 (the family's own: 1,024 for Ergo) |
-| `engine.decode_gap_target_ms` | Soft target for time between a request's generation steps that produce tokens. Lower values favor smoother streaming by limiting competing prefill work, potentially slowing prompt processing. The decoders' own pass, learned from ticks that only decode, comes out of this allowance before any prompt token does; `scheduler.prefill_chunks.decode_pass_ms` shows it. `0` disables this target. | 1000 ms |
-| `engine.first_token_target_ms` | Soft target from arrival to first token, including queue time. Lower values favor responsiveness to arrivals and may reduce prompt-processing throughput. `0` disables this target. | 3000 ms |
-| `engine.prefill_initial_tokens` | Starting automatic chunk size before timing measurements exist; must be positive. Larger values can improve initial prompt throughput but make the first chunk take longer. Adjusted to alignment, capacity and the idle ceiling. | 256 tokens |
-| `engine.prefill_idle_floor_tokens` | Minimum automatic chunk size after measuring cost, when nothing is decoding or waiting for a free slot. Keeps a lone long prompt from being split into inefficient tiny chunks. Higher values can delay new arrivals by one larger chunk. Rounded down to alignment and capped by the idle ceiling; `0` uses the minimum alignment. | 1024 tokens |
+| `engine.prefill_budget_tokens` | Shared token budget for prompts in a pass during generation. `-1` selects automatic budgeting, `0` disables budgeted interleaving and a positive value supplies an explicit cap. | -1 (automatic) |
+| `engine.prefill_idle_budget_tokens` | Idle token budget. `0` derives a ceiling of up to 4,096 tokens with automatic busy budgeting, or uses the explicit busy budget. A positive value must be at least the busy budget. | 0 (derive from busy policy) |
+| `engine.prefill_chunk_tokens` | Maximum prompt tokens per model pass. `0` uses the model's own limit. Positive overrides must be multiples of 1,024 up to 4,096 for NemoChonk or 8,192 for [Ergo](ergo_plan.md). Other families have fixed limits. Larger chunks can require more working memory. | 0 (model limit) |
+| `engine.decode_gap_target_ms` | Soft target for the time between a request's token-producing generation steps, from 0 to 3,600,000 ms. `0` disables this target. | 1000 ms |
+| `engine.first_token_target_ms` | Soft target from arrival to first token, including queue time, from 0 to 3,600,000 ms. `0` disables this target. | 3000 ms |
+| `engine.prefill_initial_tokens` | Starting automatic chunk size before timing measurements, from 1 to 1,073,741,824 tokens. Adjusted to alignment, capacity and the idle ceiling. Larger values can increase the first chunk's duration. | 256 tokens |
+| `engine.prefill_idle_floor_tokens` | Minimum automatic chunk size after measuring cost when nothing is decoding or waiting for a free slot, from 0 to 1,073,741,824 tokens. Rounded down to alignment and capped by the idle ceiling. `0` uses the minimum alignment. | 1024 tokens |
 | `engine.prefill_latency_headroom_pct` | Percentage of the time allowance left unused to absorb timing variation, from 0 to 50. More headroom selects smaller chunks and reduces the chance of missing a target, at a throughput cost. | 15% |
 | `engine.prefill_growth_factor` | Maximum increase in chunk size relative to measured work, from 2 to 4. Larger values try bigger chunks sooner but can overshoot the latency target. | 2 |
 | `engine.prefill_cost_recovery_pct` | Weight given to a newly observed lower cost, from 1 to 100. Larger values grow work sooner after conditions improve; smaller values recover cautiously. Higher observed costs take effect immediately. | 25% |
@@ -435,10 +459,9 @@ for examples and measurement guidance.
 | `engine.admission_gather_ms` | How long an idle engine waits after the first arrival to collect a burst, from 0 to 1000 ms. A short wait can make requests start together and improve batching, while adding that delay to a lone arrival. Applies only with no queued or running work. `0` starts immediately. | 3 ms |
 | `engine.prefill_group` | Process compatible prompts that have no cached state together. This can improve throughput when requests arrive in a burst. `false` processes them separately, avoiding numerical changes that very short prompts can see when grouping selects a different matrix computation. | true |
 
-Automatic chunk sizes also follow the model's efficient processing sizes where
-possible. Their actual size may therefore differ from the requested starting
-value. The idle floor applies only after a cost measurement; the first chunk
-still uses `prefill_initial_tokens`.
+The [scheduler design](continuous-batching.md#current-shared-execution-and-policy)
+describes how DGPP shares the budget across requests and how a decoder
+that joins an ongoing prefill can share its larger idle chunks.
 
 ## Execution and performance
 
@@ -456,9 +479,9 @@ BF16 buffers. Set `bf16_weights=checkpoint` to keep them uncompressed.
 The 4,096-token idle floor amortizes weight expansion for long prompts
 and can increase the time a new arrival waits for the current chunk.
 
-Use these settings after choosing capacity and latency limits. Many apply only
-to a particular model. Change one at a time and measure the result on your
-workload; [optimizing performance](optimizing_performance.md) explains how.
+Many of these settings apply only to a particular model. See
+[applying and comparing changes](optimizing_performance.md#applying-and-comparing-changes)
+for how to test an override.
 
 Choose [graph execution](#graph-execution-and-batching),
 [weight storage](#weight-storage-and-placement),
@@ -553,24 +576,20 @@ and [AutoRound notes](qwen38_autoround_int4_plan.md) for measured tradeoffs.
 
 ### Attention precision
 
-`engine.kv_dtype` selects cache storage; the settings below independently select
-attention computation during prefill and decode. Setting the cache to `fp8`
-alone keeps BF16 attention arithmetic. Selecting FP8 attention uses cached
+On the Qwen models below, `engine.kv_dtype` selects [cache storage](#kv-formats).
+The following settings control computation during prefill and decode.
+With both at their defaults, an FP8 cache uses BF16 attention arithmetic. Selecting FP8 attention uses cached
 E4M3 values directly for the query/key and probability/value products, with
 FP32 softmax and accumulation. The additional query and probability
 quantization can change answers.
 
 | Key | What it controls and what to expect | Default |
 |---|---|---|
-| `engine.prefill_attention` | Qwen3.8-27B and Qwen3.8-Flash-Next prefill attention arithmetic. Accepts `bf16` or `fp8`. `fp8` requires `kv_dtype: "fp8"`; other families reject the `fp8` value. The 27B templates, NVFP4 and FP8, enable it. Decode uses its own setting. | `bf16` |
-| `engine.decode_attention` | Qwen3.8-Flash-Next QSA decode arithmetic, including MTP draft and verification rows. Accepts `bf16` or `fp8`. `fp8` requires `kv_dtype: "fp8"`; other families accept only `bf16`. Independent of `prefill_attention`. Long selected-token lists can benefit, while short single-row decode can be faster with `bf16`. | `bf16` |
+| `engine.prefill_attention` | `bf16` or `fp8` for Qwen3.5-122B, Qwen3.8-27B, Qwen3.8-Flash-Next and Qwen4-35B-A3B. `fp8` requires FP8 KV storage. | `bf16` |
+| `engine.decode_attention` | `bf16` or `fp8` for Qwen3.8-Flash-Next and Qwen4-35B-A3B, including draft and verification rows. `fp8` requires FP8 KV storage. Long contexts can benefit, while short single-request decode can be faster with `bf16`. | `bf16` |
 
-Flash-Next supports BF16 or FP8 caches; FP4 is rejected. Native FP8 attention
-requires the model's 256-element attention heads. It works with MTP and prefix
-caching. Attention settings do not select weight precision or change dense
-projection and expert computation; they do not require `dense_weights: "fp8"`.
-Flash-Next's `prefill_activations` remains `bf16`; `native` is a separate
-Qwen3.8-27B option.
+Flash-Next supports FP8 attention with MTP and prefix caching. The
+attention settings are independent of `dense_weights`.
 
 For example, this Flash-Next fragment enables FP8 cache storage and native
 prefill attention while keeping BF16 decode arithmetic:
@@ -586,11 +605,9 @@ prefill attention while keeping BF16 decode arithmetic:
 ```
 
 Set `decode_attention` to `fp8` to evaluate native decode as well. Set both
-attention options to `bf16` to use FP8 storage with BF16 computation. Flash-Next
-templates retain BF16 cache storage and arithmetic by default. See
-[Flash-Next measurements](qwen_fp8_kv_plan.md#validation-2026-10-17) for the
-kernel timings and full-checkpoint smoke comparison; these do not establish
-end-to-end serving gains or accuracy across workloads.
+attention options to `bf16` to use FP8 storage with BF16 computation.
+The [Flash-Next measurements](qwen_fp8_kv_plan.md#validation-2026-10-17)
+cover kernel timings and a full-checkpoint smoke comparison.
 
 ### DeepSeek-V4.1 index budget
 
@@ -700,8 +717,8 @@ head, for text in other scripts. A pack is served as stored, so
 `dflash_weights` stays `checkpoint`. Amazon's BF16 checkpoint
 (`Amazon-FMR/Ergo-dspark`) also loads, with `dflash_weights` as for the Qwen
 releases. See [the Ergo notes](ergo_plan.md#15-the-draft-model) and the
-[performance notes](optimizing_performance.md#flash-next-dflash2) for the
-pass-time and acceptance tradeoffs.
+[tuning guide](optimizing_performance.md#speculative-decoding) for the
+tradeoffs between draft acceptance and generation speed.
 
 | Key | What it controls and what to expect | Default |
 |---|---|---|
@@ -787,11 +804,15 @@ show a problem.
 | `engine.stats_interval_s` | Seconds between periodic throughput and server-state log lines. Shorter intervals give finer visibility and produce more logs. `0` disables these periodic lines. | 10 seconds |
 | `engine.no_eos` | Ignore the model's end-of-sequence token, which normally finishes an answer. Intended for measurements that need to run to the token budget. Leave false for normal serving so answers can finish naturally. | false |
 
-Sampling defaults come from the checkpoint's `generation_config.json`.
-Deployment penalty defaults override those values; process flags override
-the deployment, and explicit request fields override the served defaults.
-Omitted or null request fields inherit the served value. See
-[API compatibility](openai-compatibility.md) for request settings.
+## Sampling penalties
+
+Check `sampling.defaults` in `/v1/models` for the served values.
+Deployment penalties override checkpoint defaults. Process flags override
+the deployment, and explicit request fields override both. Omitted or
+null request fields inherit the served value. See
+[sampling](optimizing_performance.md#sampling) for the effect on output
+and [Chat Completions](openai-compatibility.md#chat-completions) for
+request options.
 
 | Key | What it controls | Default |
 |---|---|---|
@@ -800,18 +821,9 @@ Omitted or null request fields inherit the served value. See
 | `engine.presence_penalty` | Subtract this value once for any token present in the context, from -2 to 2. `0` disables it. | 0 |
 
 The corresponding process flags are `--repetition-penalty`,
-`--frequency-penalty` and `--presence-penalty`. `/v1/models` reports all
-three effective defaults. A request can explicitly set `1`, `0`, `0` to
-disable penalties configured by the deployment.
-
-The full host sampler, eager greedy reports and bus sampling fold skip
-context counting and penalty application when the effective repetition
-penalty is 1 and both additive penalties are positive zero.
-Active penalties and negative-zero values retain their
-arithmetic. This needs no separate enable flag. The sampling contract uses
-non-NaN logits, round-to-nearest and gradual underflow; floating-point
-exception flags and traps are not preserved by neutral preparation elision.
-Bias, masks, selection, probability reporting and RNG handling still run.
+`--frequency-penalty` and `--presence-penalty`. A request can explicitly
+set `1`, `0`, `0` in that order to disable deployment penalties.
+See the [deployment example](operations.md#sampling-penalty-defaults).
 
 ## How settings are resolved
 
