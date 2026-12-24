@@ -9,6 +9,16 @@ document and [model card](model_cards/); the general change discipline
 actually been reviewed against — the Qwen3.8-27B port (PRs #79 and #80 and
 the follow-up issues #84–#93) is the worked example.
 
+To use the repository's [Model Implementer](../.codex/agents/model-implementer.toml)
+in Codex, adapt this request.
+
+> Use the Model Implementer agent to add `org/checkpoint` at revision
+> `<sha>`. Use `<upstream URL>` as the reference. Optimize decode and prefill
+> and ship examples for every viable one-, two- and four-node deployment.
+
+The [sizing and optimization guide](model_optimization.md) covers placement,
+fast comparisons, profiling and the evidence to record before publication.
+
 ## 1. Survey the checkpoint, then write the plan document
 
 Read the checkpoint's `config.json` and safetensors headers before writing
@@ -21,9 +31,9 @@ record. Reviewers judge the PR against it, so write it first. A checkpoint
 inventory under `docs/checkpoint_budget*.md` is worth generating when memory
 planning is tight.
 
-Decide the world sizes now. If the loader carries TP slices but the model
-refuses world > 1, that belongs in the PR text and the plan: the public
-benchmark targets for most models are TP=2 and TP=4.
+Plan each candidate world now and confirm the budget at full capacity after
+tuning. If the loader carries TP slices but the model refuses world > 1,
+record that constraint in the plan and PR.
 
 ## 2. Architecture detection and the loader
 
@@ -131,9 +141,11 @@ exactly what a review looks for.
 
 ## 5. Deploy templates
 
-One template per model, quantization and world size:
-`deploy/cluster_<model>_<quant>_w<n>.example.json`, with the speculative mode
-on; the plain world is `--no-mtp`, not a second template. See
+Create one `deploy/cluster_<model>_<quant>_w<n>.example.json` per
+model, quantization and supported world size. Use the measured
+drafting policy where supported. The plain control uses `--no-mtp` for
+bundled prediction or `--no-dflash` for an external drafter. Models
+without a drafter use plain decoding. See
 [deploy/README.md](../deploy/README.md) for the naming rules and variants. A
 template is a template: `stats_interval_s: 10` like the others, and paths the
 site fills in stay empty placeholders

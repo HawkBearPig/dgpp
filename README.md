@@ -55,58 +55,104 @@ cluster launcher and the deployment templates.
 
 ## Performance
 
-Decode throughput counts the engine's decode steps only. Cold prefill is
-the median of three uncached prompts at each length. Ranges span five
-prompt classes, and C is the number of concurrent client requests.
+**C1** and **C8** mean one and eight concurrent client requests. Decode
+throughput is the combined rate across requests during the engine's
+decode steps, excluding prefill and queueing. Ranges span the medians of
+five prompt classes, with three runs per class. Cold prefill is the median
+time in seconds for uncached prompts at each approximate length.
+
+The table covers the [deployment templates](deploy/README.md) and the
+[FP8 GLM-5.3-Flash setup](#supported-models-and-configurations). A dash
+means the [serving benchmarks](docs/benchmarks.md#serving-performance)
+report no value for that metric. Some earlier runs retained only C1 decode.
 
 | Model / weights | Nodes | C1 decode tok/s | C8 decode tok/s | Cold prefill s at 2K / 8K / 32K |
-|---|---|---|---|---|
-| GLM-5.3-Flash NVFP4/FP8 | 2 | 31-37 | 58-62 | 2.22 / 7.14 / 29.6 |
-| GLM-5.3-Flash NVFP4/FP8 | 4 | 59-65 | 104-113 | 1.17 / 4.63 / 20.5 |
-| GLM-5.3-Flash FP8 | 4 | 47-52 | | 1.33 / 5.69 / 24.5 |
-| Qwen3.8-Flash-Next NVFP4 | 1 | 44-52 | | 1.36 / 4.52 / 18.1 |
-| Qwen3.8-Flash-Next NVFP4 | 2 | 62-75 | | 2.13 / 7.87 / 28.8 |
-| Qwen3.8-Flash-Next FP8 | 4 | 73-87 | | 1.58 / 5.61 / 23.0 |
-| Qwen3.8-Flash-Next FP4-Local | 1 | 35-76 | 66-133 | 1.62 / 5.75 / 23.0 |
+|---|---:|---:|---:|---:|
+| GLM-5.3-Flash NVFP4/FP8 (160K FP8 KV) | 2 | 35.6-45.5 | 65.9-70.2 | 2.019 / 7.463 / 30.661 |
+| GLM-5.3-Flash NVFP4/FP8 | 4 | 66.9-78.0 | 120.6-131.1 | 1.336 / 4.901 / 20.547 |
+| GLM-5.3-Flash FP8 (384K BF16 KV) | 4 | 46.7-51.5 | - | 1.334 / 5.686 / 24.491 |
+| GLM-5.3 int4/int8 (120K BF16 KV) | 4 | 28.3-31.4 | - | 3.493 / 16.219 / 70.249 |
+| GLM-5.3 NF4I8 H32 g128 | 4 | 27.1-30.6 | - | 3.872 / 17.915 / 76.522 |
+| GLM-5.3 Mixed346 H32 A8 g128 | 4 | 29.2-41.1 | 69.2-77.6 | 3.763 / 14.035 / 59.035 |
+| GLM-4.7 NVFP4 | 4 | - | - | - |
+| Qwen3.8-Flash-Next FP8 | 2 | 51.9-86.5 | 98.3-165.4 | 1.008 / 3.660 / 14.671 |
+| Qwen3.8-Flash-Next FP8 | 4 | 83.2-132.5 | 163.8-283.5 | 0.841 / 3.184 / 12.873 |
+| Qwen3.8-Flash-Next NVFP4 (FP8 dense) | 1 | 43.5-51.9 | - | 1.363 / 4.522 / 18.054 |
+| Qwen3.8-Flash-Next NVFP4 (FP8 dense) | 2 | 62.3-74.9 | - | 2.130 / 7.873 / 28.829 |
+| Qwen3.8-Flash-Next NVFP4 (YaRN 512K) | 2 | 65.0-75.9 | - | 1.830 / 7.145 / 28.795 |
+| Qwen3.8-Flash-Next FP4-Local | 1 | 38.3-82.2 | 77.5-154.7 | 1.342 / 4.660 / 18.991 |
+| Qwen3.8-Flash-Next NVFP4 (RadixArk) | 1 | 44.2-61.0 | - | 1.358 / 4.602 / 18.234 |
+| Qwen3.8-Flash-Next NVFP4 (RadixArk) | 2 | 52.1-96.9 | - | 1.870 / 7.179 / 28.922 |
+| Qwen3.8-Flash-Next NVFP4 (RadixArk, YaRN 512K) | 1 | - | - | - |
+| Qwen3.8-Flash-Next NVFP4 (QAD) | 1 | 41.1-50.2 | - | 1.412 / 5.236 / 21.477 |
+| Qwen3.8-Flash-Next NVFP4 (Swift 1.5) | 2 | 54.2-106.1 | - | 1.408 / 4.653 / 16.700 |
+| Qwen3.8-Flash-Next AutoRound int4/int8 (optimized prefill) | 1 | 44.2-71.6 | 89.0-145.9 | 1.203 / 4.339 / 17.468 |
 | Qwen4-35B-A3B FP8 | 1 | 76.4-109.9 | 209.4-293.6 | 0.726 / 2.680 / 10.643 |
 | Qwen4-35B-A3B FP8 | 2 | 95.2-170.6 | 232.1-403.1 | 0.519 / 1.990 / 8.018 |
-| Qwen3.8-27B NVFP4 | 1 | 25-60 | 119-244 | 1.20 / 3.94 / 16.6 |
-| Qwen3.8-27B NVFP4 | 2 | 45-105 | 175-369 | 1.20 / 4.23 / 17.3 |
-| Qwen3.8-27B NVFP4 | 4 | 64-166 | 245-431 | 1.06 / 3.90 / 15.6 |
-| Qwen3.8-27B FP8 | 4 | 58-137 | 219-406 | 1.25 / 4.39 / 17.6 |
-| DeepSeek-V4.1-Flash-1017 MXFP4/FP8 | 4 | 54-89 | 84-139 | 1.01 / 2.64 / 10.0 |
-| DeepSeek-V4.1-Flash-1017 EXL3 3.5 bpw | 4 | 70-134 | 165-248 | 1.19 / 3.45 / 13.3 |
+| Qwen3.8-27B FP8 | 1 | 20.7-48.1 | 92.6-212.5 | 1.927 / 6.507 / 27.003 |
+| Qwen3.8-27B FP8 | 2 | 37.0-86.6 | 151.3-329.8 | 1.505 / 5.138 / 20.883 |
+| Qwen3.8-27B FP8 | 4 | 57.7-136.8 | 219.4-405.6 | 1.246 / 4.389 / 17.559 |
+| Qwen3.8-27B NVFP4 | 1 | 24.9-59.9 | 128.3-258.4 | 1.182 / 4.066 / 16.909 |
+| Qwen3.8-27B NVFP4 | 2 | 43.7-103.1 | 201.0-420.0 | 0.957 / 3.294 / 12.876 |
+| Qwen3.8-27B NVFP4 | 4 | 68.3-175.2 | 301.8-572.2 | 0.715 / 2.526 / 9.956 |
+| Qwen3.8-27B NVFP4 (YaRN 512K) | 1 | 26.5-61.0 | 46.5-96.1 | 1.188 / 4.073 / 16.964 |
+| Qwen3.8-27B NVFP4 (YaRN 768K) | 1 | 26.4-60.9 | 46.0-99.9 | 1.188 / 4.073 / 16.948 |
+| Qwen3.5-122B-A10B NVFP4 | 1, 2, 4 | - | - | - |
+| DeepSeek-V4.1-Flash MXFP4/FP8 (1M KV) | 4 | 41.8-78.2 | - | 1.472 / 4.946 / 19.545 |
+| DeepSeek-V4.1-Flash-1017 MXFP4/FP8 | 4 | 72.2-147.3 | 200.7-331.5 | 0.512 / 1.057 / 3.624 |
+| DeepSeek-V4.1-Flash-1017 EXL3 3.5 bpw | 4 | 67.5-142.6 | 195.7-297.5 | 1.040 / 3.344 / 12.902 |
+| DeepSeek-V4.1-Flash-1214 MXFP4/FP8 | 4 | 73.7-143.9 | 193.4-330.5 | 0.512 / 1.056 / 3.444 |
+| DeepSeek-V4.1-Flash-1214 EXL3 2.8 bpw | 2 | 54.1-98.6 | 95.5-171.9 | 1.075 / 3.352 / 11.746 |
+| DeepSeek-V4.1-Flash-1214 EXL3 2.8 bpw | 4 | 84.1-163.3 | 224.7-351.4 | 0.745 / 2.549 / 9.623 |
+| DeepSeek-V4-Flash MXFP4/FP8 | 2 | 40.8-73.6 | - | 2.006 / 7.586 / 36.786 |
+| DeepSeek-V4-Flash MXFP4/FP8 | 4 | 65.7-128.2 | - | 1.309 / 5.226 / 27.327 |
+| MiniMax-M3.1-Flash NVFP4/MXFP8 | 4 | 30.0-51.4 | 94.6-108.0 | 1.991 / 7.052 / 28.247 |
+| MiMo-V2.6-Flash MXFP4/FP8 (256K FP8 KV) | 2 | 40.5-47.0 | - | 1.559 / 5.573 / 27.945 |
+| MiMo-V2.6-Flash MXFP4/FP8 (128K BF16 KV) | 4 | 74.4-85.1 | - | 1.105 / 3.966 / 17.627 |
+| Flint FP8/NVFP4 | 1 | 56.2-58.0 | 197.8-204.0 | 0.484 / 1.951 / 12.077 |
+| Flint FP8/NVFP4 | 2 | 104.3-105.2 | 342.5-352.5 | 0.413 / 1.570 / 8.661 |
+| Flint FP8/NVFP4 | 4 | 154.8-158.9 | 524.8-542.9 | 0.358 / 1.297 / 6.468 |
 | [Muse Glimmer 1.5 30B NVFP4](docs/model_cards/Muse-Glimmer-1.5-30B-NVFP4.md#measured-performance) | 1 | 21.4-62.0 | 131.4-296.8 | 0.948 / 4.993 / 19.933 |
 | [Muse Glimmer 1.5 30B NVFP4](docs/model_cards/Muse-Glimmer-1.5-30B-NVFP4.md#measured-performance) | 2 | 40.5-109.7 | 203.4-503.9 | 0.712 / 3.427 / 14.333 |
 | [Muse Glimmer 1.5 30B NVFP4](docs/model_cards/Muse-Glimmer-1.5-30B-NVFP4.md#measured-performance) | 4 | 71.9-185.9 | 316.3-648.3 | 0.583 / 2.642 / 10.491 |
+| Muse Glimmer 1.5 30B NVFP4A16 Hybrid | 1, 2, 4 | - | - | - |
 | [NemoChonk Flash Preview MXFP4/BF16](docs/model_cards/NemoChonk-Flash-422B-A24B-Preview.md#four-node-performance) | 4 | 40.8-73.3 | 182.7-259.3 | 0.952 / 3.531 / 13.677 |
-| MiniMax-M3.1-Flash NVFP4/MXFP8 | 4 | 28.8-48.2 | 85.7-99.7 | 2.176 / 7.816 / 33.341 |
-| Inkling 2 Mini NVFP4/MXFP8 | 1 | 56-89 | 188-259 | 0.71 / 2.36 / 10.5 |
-| Inkling 2 Mini NVFP4/MXFP8 | 2 | 96-154 | 304-420 | 0.60 / 2.09 / 8.86 |
-| Inkling 2 Mini NVFP4/MXFP8 | 4 | 138-255 | 458-620 | 0.57 / 2.03 / 8.51 |
-| Ergo EXL3 3.08 bpw | 4 | 32-53 | 60-88 | 3.06 / 11.3 / 45.6 |
+| [NemoChonk Nano Preview MXFP4/MXFP8](docs/model_cards/NemoChonk-Nano-95B-A7B-Preview.md#measurements) | 1 | 39.9-69.7 | 140.9-220.3 | 0.654 / 2.347 / 9.083 |
+| [NemoChonk Nano Preview MXFP4/MXFP8](docs/model_cards/NemoChonk-Nano-95B-A7B-Preview.md#measurements) | 2 | 65.4-114.1 | 257.2-394.5 | 0.460 / 1.687 / 6.530 |
+| [NemoChonk Nano Preview MXFP4/MXFP8](docs/model_cards/NemoChonk-Nano-95B-A7B-Preview.md#measurements) | 4 | 113.9-189.4 | 445.7-679.3 | 0.363 / 1.367 / 5.274 |
+| Inkling 2 Mini NVFP4/MXFP8 | 1 | 57.3-92.0 | 191.0-261.9 | 0.680 / 2.356 / 10.492 |
+| Inkling 2 Mini NVFP4/MXFP8 | 2 | 98.1-155.1 | 305.2-428.4 | 0.545 / 1.919 / 8.178 |
+| Inkling 2 Mini NVFP4/MXFP8 | 4 | 139.8-257.8 | 466.8-631.2 | 0.509 / 1.847 / 7.629 |
+| [Inkling 2 Mini NVFP4/MXFP8 (loop guidance 0.3)](docs/model_cards/Inkling-2-Mini.md#loop-guidance) | 4 | 100.0-172.7 | 352.3-454.2 | 0.563 / 2.060 / 8.480 |
+| Ergo EXL3 3.08 bpw v1 | 4 | 32.3-52.9 | 60.4-88.1 | 3.056 / 11.317 / 45.642 |
+| Ergo EXL3 3.08 bpw v2 | 4 | 31.7-62.1 | 62.3-97.7 | 2.854 / 10.317 / 42.180 |
+| [Ergo EXL3 3.23 bpw](docs/ergo_plan.md#five-ranks-with-four-tensor-parallel-shards) | 5 | - | - | - |
+| Ergo EXL3 3.25 bpw | 4 | - | - | - |
+| Ergo EXL3 3.79 bpw | 6 | - | - | - |
+| Dory1.0-4B NVFP4 | 1 | - | - | - |
 
-The [Muse Glimmer](docs/model_cards/Muse-Glimmer-1.5-30B-NVFP4.md#measured-performance)
-and [NemoChonk](docs/model_cards/NemoChonk-Flash-422B-A24B-Preview.md#decode)
-decode sweeps use text completion for all five classes. Each deployment
-returned 225 visible responses with zero reasoning tokens. Both model
-cards report each class separately.
+[Muse Glimmer NVFP4](docs/model_cards/Muse-Glimmer-1.5-30B-NVFP4.md#measured-performance),
+[NemoChonk Flash](docs/model_cards/NemoChonk-Flash-422B-A24B-Preview.md#decode)
+and [NemoChonk Nano](docs/model_cards/NemoChonk-Nano-95B-A7B-Preview.md#decode)
+used text completion for all five classes. Each Muse Glimmer NVFP4 and
+NemoChonk Flash deployment returned 225 visible responses with zero
+reasoning tokens. [Workload and timing](docs/benchmarks.md#workload-and-timing)
+describes the prompts and how they vary by model.
 
-Rows with every cell filled were measured on the shipped templates at the
-current scheduler defaults. Rows with an empty C8 cell were measured
-earlier, with fixed prefill budgets and before the decode rate at
-concurrency was kept, so their C1 and prefill figures stand and their
-service-level rates at C2 to C8 are in the wall table of the benchmarks.
-[Benchmarks](docs/benchmarks.md) is the source of truth: every deployment,
-the wall rates with prefill and queueing included, the quality set, the
-long-context matrix, the decode-mode comparisons, and each row's source
-revision, binary hash and configuration. One command reproduces a
-template's rows:
+[Benchmarks](docs/benchmarks.md) lists source revisions, binary hashes
+and [deployment settings](docs/benchmarks.md#hardware-and-configuration),
+including earlier scheduler defaults and alternative cache sizes. The
+[service-level wall rates](docs/benchmarks.md#service-level-wall-throughput)
+include prefill and queueing.
+
+This command [reproduces](docs/benchmarks.md#reproduce) the four-node
+MiniMax performance measurements.
 
 ```bash
-scripts/serve_campaign.py run \
+python3 scripts/serve_campaign.py run \
   --config deploy/cluster_minimax-m3.1-flash_nvfp4-mxfp8_w4.example.json \
-  --out benchmarks/results/minimax-adaptive \
+  --bin build-release/dgpp-serve --port 18124 --out benchmarks/results/minimax-adaptive \
+  --phases serving,prefill,context --probe-tag perf-dec-mm \
   --mode plain=--no-mtp --mode full7=--no-mtp-schedule
 ```
 
