@@ -21,10 +21,12 @@
 #include <ctime>
 #include <deque>
 #include <fstream>
+#include <map>
 #include <mutex>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 
 #include "common/log.hpp"
 #include "common/cpu_wait.hpp"
@@ -249,7 +251,7 @@ struct CollectiveBus::Impl {
   BusOptions opt;
   BusSlabLayout layout{};
   std::vector<std::unique_ptr<VerbsDevice>> devices;  // the lane devices, then any per-peer ones
-  std::unordered_map<int, VerbsDevice*> peer_device;  // peer rank -> its own device, if it has one
+  std::map<std::pair<int, size_t>, VerbsDevice*> peer_device;  // (peer rank, lane) -> its own device, if any
   std::vector<int> peer_ranks;                       // ascending
   std::vector<std::vector<LaneState>> peers;         // [peer][lane]
 
@@ -3935,9 +3937,9 @@ bool CollectiveBus::start(std::string* error) {
       chosen = device.get();
       impl.devices.push_back(std::move(device));
     }
-    impl.peer_device[peer.rank] = chosen;
-    DGPP_LOG_INFO("bus: rank {} reaches rank {} through {} (GID index {})", opt.my_rank, peer.rank,
-                  chosen->name(), chosen->gid_index());
+    impl.peer_device[{peer.rank, peer.lane}] = chosen;
+    DGPP_LOG_INFO("bus: rank {} reaches rank {} on lane {} through {} (GID index {})", opt.my_rank,
+                  peer.rank, peer.lane, chosen->name(), chosen->gid_index());
   }
 
   impl.peer_ranks.clear();
@@ -4030,7 +4032,7 @@ bool CollectiveBus::start(std::string* error) {
       // per-peer device can carry the same name with another GID).
       for (auto& d : impl.devices)
         if (!dev && d->name() == opt.lane_devices[l]) dev = d.get();
-      if (const auto own = impl.peer_device.find(impl.peer_ranks[p]); own != impl.peer_device.end())
+      if (const auto own = impl.peer_device.find({impl.peer_ranks[p], l}); own != impl.peer_device.end())
         dev = own->second;
       std::string lane_error;
       state.lane = std::make_unique<RcLane>(*dev, impl.layout, opt.qp_depth,

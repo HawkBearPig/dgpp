@@ -1576,6 +1576,8 @@ add_test(NAME shared_names_check_test
   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/python/shared_names_check_test.py)
 add_test(NAME portability_test
   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/python/portability_test.py)
+add_test(NAME ring4_fabric_test
+  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/python/ring4_fabric_test.py)
 add_test(NAME timed_load_test
   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/python/timed_load_test.py)
 add_test(NAME spark_tune_test
@@ -3546,7 +3548,7 @@ set_tests_properties(nemochonk_layout_test kernel_sweep_test tokenizer_patterns_
   qwen_yarn_fixture_test qwen_w4a4_plan_default qwen_w4a4_plan_mode_0 qwen_w4a4_plan_mode_1
   qwen_w4a4_plan_mode_empty qwen_w4a4_plan_mode_invalid PROPERTIES LABELS "host")
 set_tests_properties(research_launcher_host research_worker_host research_inspect_test checkpoint_audit_test chat_template_generator_test route_trace_test nemochonk_profile_test sampling_profile_test spec_ab_probe_test
-  site_env_test script_reports_test timed_load_test spark_tune_test spark_serving_test serve_admission_bench_test serve_cancel_prefix_check_test qwen_yarn_release_check_test qwen_head_compare_test shared_names_check_test portability_test spark_cross_test setup_tools_test bootstrap_test launcher_test cluster_process_swap_test PROPERTIES LABELS "host;python")
+  site_env_test script_reports_test timed_load_test spark_tune_test spark_serving_test serve_admission_bench_test serve_cancel_prefix_check_test qwen_yarn_release_check_test qwen_head_compare_test shared_names_check_test portability_test ring4_fabric_test spark_cross_test setup_tools_test bootstrap_test launcher_test cluster_process_swap_test PROPERTIES LABELS "host;python")
 if(TARGET dgpp_bus)
   set_tests_properties(research_distributed_host PROPERTIES LABELS "host;python" TIMEOUT 60)
   set_tests_properties(research_distributed_int8 research_distributed_m346 PROPERTIES LABELS "gpu;rdma")

@@ -106,8 +106,11 @@ such a node which device leads to which peer.
 Set it per node, inside `DGPP_NODE_OVERRIDES`. Each entry is
 `NODE=DEVICE[@GID]`: the other node as `DGPP_NODES` names it, the local
 verbs device that leads to it and, if you need to pin it, the RoCE-v2 GID
-index on that device. Peers that are not listed use the lane device. A node
-with this setting takes one lane.
+index on that device. Peers that are not listed use the lane device. With two
+lanes an entry names a device for each, in lane order:
+`NODE=DEVICE[@GID],DEVICE[@GID]`. The layouts below take one lane, because
+they use the second PCIe function of each port for forwarding.
+[A ring of four](#a-ring-of-four-on-both-lanes) can keep both.
 
 Four nodes cabled as a chain `a - b - c - d`, each node's second port to the
 next node's first. The end nodes have one cable and need no entry. Each
@@ -201,6 +204,44 @@ pace doubles from 14.2 to 28.3 Gb/s. The [five-node ring test](https://github.co
 saw few RoCE retransmits even with 4096-token prefill chunks. Three Sparks
 cabled in a triangle have a cable for every pair and need the setting but no
 forwarding. Nobody has run that yet.
+
+### A ring of four on both lanes
+
+`scripts/ring4_fabric.py` sets up the forwarding for four Sparks cabled
+`0 - 1 - 2 - 3 - 0` with RoCE left on everywhere, so both functions of each
+port stay lanes. It suits a ring that already carries another engine's
+two-lane traffic, with a subnet per cable and lane: no address changes and no
+driver reload. The sending card marks frames for the opposite node with
+another EtherType, so the card in between does not take them as its own. A
+`tc` rule there, run by the card, restores the EtherType and sends the frame
+out of the other port. The first lane of an opposite pair goes through one
+neighbour and the second lane through the other. Every cable then carries four
+queue pairs in each direction.
+
+Describe the ring in a node map (`sparknet topology example tp4-ring` from
+[dgx-spark-networking](https://github.com/christopherowen/dgx-spark-networking)
+prints one to edit). With no RDMA work running, on rank 0:
+
+```sh
+python3 scripts/ring4_fabric.py plan --map ring.json      # changes nothing
+python3 scripts/ring4_fabric.py up --map ring.json
+python3 scripts/ring4_fabric.py verify --map ring.json    # an RDMA ping on each forwarded route
+python3 scripts/ring4_fabric.py settings --map ring.json  # DGPP_NODES and DGPP_NODE_OVERRIDES for .env
+```
+
+Every node needs passwordless `sudo`, a C compiler and the rdma-core
+development headers. The systemd unit `dgpp-ring4` holds the setup on each
+node. If its marker process dies, the unit takes the routes and rules down,
+and queue pairs to the opposite node fail instead of losing frames quietly.
+The setup does not survive a reboot. Stop DGPP before
+`scripts/ring4_fabric.py down`, which removes everything `up` added.
+
+The derived bulk pace is 28.3 Gb/s per queue pair, as on one lane. It allows
+for both lanes of a pair taking the same way round. `status` shows the frames
+each card forwarded. Watch `packet_seq_err` and `roce_adp_retrans` in
+`/sys/class/infiniband/*/ports/1/hw_counters` under load: if they climb, the
+forwarding queues overflow. Raise `hairpin_queue_size` as above or lower
+`engine.bulk_pace_gbps`.
 
 ## Per-node differences
 

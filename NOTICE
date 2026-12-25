@@ -5,7 +5,7 @@ This product includes software developed by Stephen Hawkins, licensed under
 the Apache License, Version 2.0 (see LICENSE).
 
 The engine's source is original work: no third-party source is vendored into
-this tree. The CUDA Toolkit, cuBLASLt and rdma-core/libibverbs are linked at
+it. One host tool, item 4 below, is adapted from another project. The CUDA Toolkit, cuBLASLt and rdma-core/libibverbs are linked at
 build time under their own licenses and are not redistributed here. The
 external references consulted while building each operator are cited, by URL,
 in DESIGN.md.
@@ -42,3 +42,15 @@ Three tracked data sets originate outside this project.
    "A Scandal in Bohemia" by Arthur Conan Doyle, first published in 1891 and
    in the public domain. Used as a fixed corpus for teacher-forced perplexity
    comparisons.
+
+One host tool is adapted from another project.
+
+4. tools/ring4/roce_marker.c
+
+   Adapted from SparkRing's
+   spark_transport/fabric/cx7_hairpin_diagonal/native/mlx5_rdma_tx_rewrite_probe.c
+   at commit 4efccc83ef53887f31a053e295f78bb8be8ac749, by way of spark-ds41f.
+   https://github.com/FujitsuPolycom/sparkring
+   Copyright 2026 SparkRing contributors. Licensed under the Apache License,
+   Version 2.0 (see LICENSE). Changed to match one IPv4 address pair on the
+   RoCE port, announce readiness and exit with its parent.

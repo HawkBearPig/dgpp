@@ -67,7 +67,8 @@ struct BusOptions {
   std::vector<std::string> lane_devices = configured_lane_devices();
   // Without a switch, one device may not reach every peer. This says which
   // device to use for the peers that need another one, as
-  // "RANK=DEVICE[@GID] ..." (PeerDevice in site_options.hpp). One lane only.
+  // "RANK=DEVICE[@GID][,DEVICE[@GID]] ..." with a device for each lane
+  // (PeerDevice in site_options.hpp).
   std::string peer_devices = configured_peer_devices();
 
   // Rendezvous: rank 0 listens on `rendezvous_port`; every other rank

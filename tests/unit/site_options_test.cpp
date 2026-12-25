@@ -48,8 +48,13 @@ DGPP_TEST(site_options_parse_peer_devices) {
           std::vector<PeerDevice>{{2, "nic_b", 5}, {3, "nic_a", -1}} ||
       !dgpp::net::parse_peer_devices("").empty())
     throw std::runtime_error("peer device entries changed");
+  // Two lanes: an entry names a device for each, in lane order.
+  if (dgpp::net::parse_peer_devices("2=nic_b@5,nic_d@4 3=nic_a,nic_c") !=
+      std::vector<PeerDevice>{{2, "nic_b", 5, 0}, {2, "nic_d", 4, 1}, {3, "nic_a", -1, 0}, {3, "nic_c", -1, 1}})
+    throw std::runtime_error("peer device entries for two lanes changed");
   for (const char* value : {"2", "=nic_a", "x=nic_a", "-1=nic_a", "2=", "2=@5", "2=nic_a@",
-                            "2=nic_a@256", "2=nic_a@x", "2=nic_a 2=nic_b"}) {
+                            "2=nic_a@256", "2=nic_a@x", "2=nic_a 2=nic_b", "2=nic_a,", "2=,nic_a",
+                            "2=nic_a,nic_b@", "2=nic_a@3,nic_a@4", "2=nic_a,nic_c 2=nic_b,nic_d"}) {
     std::string message;
     try {
       (void)dgpp::net::parse_peer_devices(value);
@@ -71,7 +76,12 @@ DGPP_TEST(site_options_peer_devices_must_fit_the_world) {
   if (!dgpp::net::peer_devices_error(peers, 4, 1, 1).empty() ||
       !dgpp::net::peer_devices_error({}, 4, 1, 2).empty())
     throw std::runtime_error("a valid peer device map was refused");
-  // Two lanes, a rank outside the world, and the node's own rank.
+  const auto both_lanes = dgpp::net::parse_peer_devices("2=nic_b,nic_d");
+  if (!dgpp::net::peer_devices_error(both_lanes, 4, 1, 2).empty() ||
+      dgpp::net::peer_devices_error(both_lanes, 4, 1, 1).empty() ||
+      dgpp::net::peer_devices_error(dgpp::net::parse_peer_devices("0=nic_a 2=nic_b,nic_d"), 4, 1, 2).empty())
+    throw std::runtime_error("a listed peer must have a device for each lane");
+  // One device for two lanes, a rank outside the world, and the node's own rank.
   struct World {
     int size, rank;
     size_t lanes;

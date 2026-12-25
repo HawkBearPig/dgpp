@@ -122,6 +122,34 @@ DGPP_TEST(bus_derived_bulk_pace_follows_the_layout_without_a_switch) {
     throw std::runtime_error("a device with one peer must pace as one of two");
 }
 
+DGPP_TEST(bus_two_lane_ring_paces_like_one_lane) {
+  using namespace dgpp::net;
+  // A ring 0 - 1 - 2 - 3 - 0 on two lanes, where an opposite pair goes round one way on
+  // the first lane and the other way on the second.
+  std::vector<BusRankExchange> ring(4);
+  std::vector<int> cable_qps(4);  // clockwise, out of rank r
+  for (int r = 0; r < 4; ++r) {
+    ring[static_cast<size_t>(r)].lane_count = 2;
+    for (int peer = 0; peer < 4; ++peer)
+      for (size_t lane = 0; peer != r && lane < 2; ++lane) {
+        const int hops = (peer - r + 4) % 4;
+        const bool clockwise = hops == 1 || (hops == 2 && (lane == 0) == (r < peer));
+        if (clockwise)
+          for (int i = 0; i < hops; ++i) ++cable_qps[static_cast<size_t>((r + i) % 4)];
+        ring[static_cast<size_t>(r)].peers[bus_peer_index(peer, r)][lane].gid[15] =
+            static_cast<uint8_t>(1 + 4 * r + 2 * static_cast<int>(lane) + (clockwise ? 1 : 0));
+      }
+  }
+  if (!bus_world_is_split(ring.data(), ring.size()) || bus_busiest_device_peers(ring.data(), ring.size()) != 2)
+    throw std::runtime_error("a two-lane ring was misread");
+  const double pace = bus_derived_bulk_pace_gbps(200.0, 4, 2, 2);
+  if (pace != bus_derived_bulk_pace_gbps(200.0, 4, 1, 2))
+    throw std::runtime_error("the second lane brings its own share of the port and must not change the pace");
+  for (const int qps : cable_qps)
+    if (qps != 4 || qps * pace > 0.85 * 200.0)
+      throw std::runtime_error("the two-lane ring overruns a cable");
+}
+
 DGPP_TEST(bus_ring_pace_covers_every_shortest_path_routing) {
   for (const int world : {4, 5, 6}) {
     // Each opposite pair on an even ring can choose either path. Both

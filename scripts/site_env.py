@@ -300,23 +300,25 @@ def node_environments(values, nodes=None):
         # People write node names here, as in DGPP_NODES; the binary wants
         # ranks (src/net/site_options.hpp), so translate. Entries for nodes
         # that are not in this deployment are dropped, so one .env also works
-        # for a smaller deployment. One lane only.
+        # for a smaller deployment. An entry has a device for each lane.
         peers = []
         for entry in env.pop("DGPP_ROCE_PEER_DEVICES", "").split():
-            peer, _, device = entry.partition("=")
-            device, _, gid = device.partition("@")
+            peer, _, ways = entry.partition("=")
+            ways = [(device, at, gid) for device, at, gid in (way.partition("@") for way in ways.split(","))]
             if (peer not in site_nodes(values) or peer == host or peer in (seen for seen, _ in peers)
-                    or not re.fullmatch(r"[A-Za-z0-9_.:-]+", device)
-                    or ("@" in entry and (not gid.isdigit() or int(gid) > 255))):
-                raise ValueError(f"DGPP_ROCE_PEER_DEVICES for {host} must be NODE=DEVICE[@GID] entries, one per "
-                                 f"other node in DGPP_NODES, with GID indices in [0, 255]; got '{entry}'")
+                    or len({device for device, _, _ in ways}) != len(ways)
+                    or any(not re.fullmatch(r"[A-Za-z0-9_.:-]+", device) or (at and (not gid.isdigit() or int(gid) > 255))
+                           for device, at, gid in ways)):
+                raise ValueError(f"DGPP_ROCE_PEER_DEVICES for {host} must be NODE=DEVICE[@GID][,DEVICE[@GID]] entries, "
+                                 f"one per other node in DGPP_NODES, with GID indices in [0, 255]; got '{entry}'")
             # One spelling of an index: the binary reads at most three digits.
-            peers.append((peer, device + (f"@{int(gid)}" if "@" in entry else "")))
-        peers = [f"{nodes.index(peer)}={device}" for peer, device in peers if peer in nodes]
+            peers.append((peer, [device + (f"@{int(gid)}" if at else "") for device, at, gid in ways]))
+        peers = [(peer, ways) for peer, ways in peers if peer in nodes]
         if peers:
-            if len(devices) != 1:
-                raise ValueError(f"DGPP_ROCE_PEER_DEVICES for {host} needs exactly one device in DGPP_ROCE_DEVICES")
-            env["DGPP_ROCE_PEER_DEVICES"] = " ".join(peers)
+            if any(len(ways) != len(devices) for _, ways in peers):
+                raise ValueError(f"DGPP_ROCE_PEER_DEVICES for {host} needs a device for each lane in DGPP_ROCE_DEVICES, "
+                                 "in the same order")
+            env["DGPP_ROCE_PEER_DEVICES"] = " ".join(f"{nodes.index(peer)}={','.join(ways)}" for peer, ways in peers)
         for key in ("HF_HUB_CACHE", "DGPP_RESIDENT_CACHE_DIR", "DGPP_NGRAM_CACHE_DIR"):
             if env.get(key) and not env[key].startswith(("/", "~/")):
                 raise ValueError(f"{key} for {host} must be an absolute or ~/ path")

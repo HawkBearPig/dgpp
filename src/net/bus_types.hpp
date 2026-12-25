@@ -200,7 +200,9 @@ inline size_t bus_busiest_device_peers(const BusRankExchange* table, size_t worl
 // Summing up to k = split_peers gives k * (k + 1) / 2, allowing either
 // route for each opposite pair. That is three on rings of four or five
 // (28.3 Gb/s) and six on a ring of six (14.2 Gb/s). A device with a single
-// peer paces as one of two.
+// peer paces as one of two. A second lane adds as many queue pairs again to
+// each cable and the other function's share of the port, so the pace is the
+// same with one lane or two, whichever way each lane goes round the ring.
 inline double bus_derived_bulk_pace_gbps(double port_gbps, int world, size_t lanes, size_t split_peers) {
   size_t split_cut = split_peers > 2 ? split_peers : 2;
   if (world >= 4 && split_peers >= 2 && split_peers < static_cast<size_t>(world - 1)) {
