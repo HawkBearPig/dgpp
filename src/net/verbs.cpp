@@ -3,6 +3,7 @@
 #include "net/verbs.hpp"
 #include "net/site_options.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <cctype>
@@ -430,6 +431,40 @@ bool RcLane::post_write_flagged(BusPool pool, const void* local, uint32_t lkey, 
   if (ibv_post_send(qp, &wr, &bad) != 0) {
     *error = "row WRITE and flag post failed errno=" + std::to_string(errno);
     return false;
+  }
+  return true;
+}
+
+bool RcLane::post_write_relayed(const void* local, uint32_t lkey, uint32_t len, uint64_t remote_addr, uint32_t flag,
+                                uint64_t flag_remote_addr, uint32_t rkey, std::string* error) {
+  const uint32_t piece = bus_relay_piece(len, static_cast<uint32_t>(layout_.bulk_slot_bytes));
+  for (uint32_t at = 0; at < len; at += piece) {
+    const uint32_t bytes = std::min(piece, len - at);
+    const bool last = at + bytes == len;
+    BusRelayRow row;
+    row.flag[0] = flag;
+    row.flag[1] = ~flag;
+    row.remote_addr = remote_addr + at;
+    row.flag_remote_addr = last ? flag_remote_addr : 0;
+    row.rkey = rkey;
+    ibv_sge payload{reinterpret_cast<uint64_t>(local) + at, bytes, lkey};
+    ibv_sge descriptor{reinterpret_cast<uint64_t>(&row), static_cast<uint32_t>(sizeof(row)), 0};
+    ibv_send_wr wr[2]{};
+    wr[0].wr_id = bus_wr_id(BusPool::kBulk, BusWr::kWrite, 0);
+    wr[0].sg_list = &payload;
+    wr[0].num_sge = 1;
+    wr[0].opcode = IBV_WR_SEND;
+    wr[0].next = &wr[1];
+    wr[1].wr_id = bus_wr_id(BusPool::kBulk, BusWr::kWrite, 0);
+    wr[1].sg_list = &descriptor;
+    wr[1].num_sge = 1;
+    wr[1].opcode = IBV_WR_SEND_WITH_IMM;
+    wr[1].send_flags = IBV_SEND_INLINE | (last ? IBV_SEND_SIGNALED : 0);
+    ibv_send_wr* bad = nullptr;
+    if (ibv_post_send(qp_[1], wr, &bad) != 0) {
+      *error = "relayed row post failed errno=" + std::to_string(errno);
+      return false;
+    }
   }
   return true;
 }

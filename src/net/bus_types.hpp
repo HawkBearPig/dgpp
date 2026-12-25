@@ -467,6 +467,34 @@ DGPP_BUS_HD inline int bus_write_lane_of(uint32_t chunks, int lanes, uint32_t ch
 bool bus_slab_layout(size_t lat_slots, size_t lat_slot_bytes, size_t bulk_slots,
                      size_t bulk_slot_bytes, BusSlabLayout* out);
 
+// A latency row that puts at least this much on a lane goes to an opposite
+// node through the relay, a shorter one through the card. The card is 5 to
+// 10 us faster, but its queue holds 64 KiB, and rows that meet there lose
+// frames that RDMA has to send again. Decode with one, four and eight streams
+// is equally fast with 24, 40 and 56 KiB here, and slower from 72 KiB on.
+constexpr size_t kBusRelayRowBytes = 40 * 1024;
+// The shortest piece a relayed row travels in: the relay sends the first ones
+// on while the rest arrive.
+constexpr uint32_t kBusRelayPieceBytes = 32 * 1024;
+// The piece length for a row of `bytes`: about eight pieces, at most one relay
+// slot each.
+inline uint32_t bus_relay_piece(uint32_t bytes, uint32_t slot_bytes) {
+  const uint32_t eighth = (bytes / 8 + 4095) / 4096 * 4096;
+  const uint32_t piece = eighth > kBusRelayPieceBytes ? eighth : kBusRelayPieceBytes;
+  return piece < slot_bytes ? piece : slot_bytes;
+}
+
+// What a relay is to do with a piece of a latency row it received (BulkRelay):
+// the WRITEs the sender would have posted to the destination itself. It
+// travels where a bulk pair has its doorbell, marked by immediate data.
+struct alignas(64) BusRelayRow {
+  uint32_t flag[4] = {};         // the arrival flag's cell (kBusWriteFlagBytes)
+  uint64_t remote_addr = 0;      // where the piece goes in the destination's slab
+  uint64_t flag_remote_addr = 0; // where the flag goes behind it, or 0 for none
+  uint32_t rkey = 0;             // the destination slab's key
+};
+static_assert(sizeof(BusRelayRow) == 64 && sizeof(BusRelayRow::flag) == kBusWriteFlagBytes);
+
 // The credit record that travels in the RDMA WRITE. Fields are published in
 // order (hash, slot) with `seq` last, so a reader that acquire-loads `seq`
 // sees a coherent cell — the same publish-last discipline as FlagAck.

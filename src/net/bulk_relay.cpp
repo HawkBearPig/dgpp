@@ -28,8 +28,9 @@ enum : uint64_t { kReceivePayload = 1, kReceiveDoorbell = 2, kSendPayload = 3, k
 constexpr uint64_t relay_wr_id(uint64_t kind, uint32_t slot) { return kind << 32 | slot; }
 
 // How long the thread polls after its last completion before it sleeps on the
-// completion channels. A prefill's segments follow each other well inside it.
-constexpr auto kSpin = std::chrono::milliseconds(2);
+// completion channels. It must outlast a decode pass (27 to 37 ms): a core
+// takes up to 0.4 ms to wake, and one stream lost 2 % to that with 2 ms here.
+constexpr auto kSpin = std::chrono::milliseconds(100);
 // The other two ranks may still be finishing a collective when this rank
 // stops: stop() waits for a quiet spell, up to a limit.
 constexpr auto kQuiet = std::chrono::milliseconds(100);
@@ -50,6 +51,18 @@ BulkRelay::Port::~Port() {
   if (receive_mr) ibv_dereg_mr(receive_mr);
   if (send_mr) ibv_dereg_mr(send_mr);
   std::free(buffer);
+}
+
+uint64_t BulkRelay::stripes() const {
+  uint64_t sum = 0;
+  for (const auto& port : ports_) sum += port->stripes.load(std::memory_order_relaxed);
+  return sum;
+}
+
+uint64_t BulkRelay::rows() const {
+  uint64_t sum = 0;
+  for (const auto& port : ports_) sum += port->rows.load(std::memory_order_relaxed);
+  return sum;
 }
 
 BulkRelay::Port* BulkRelay::find(int peer, size_t lane) const {
@@ -170,8 +183,9 @@ void BulkRelay::stop() {
     if (write(wake_fd_, &one, sizeof(one)) != sizeof(one)) DGPP_LOG_WARN("{}", errno_text("bulk relay: wake"));
     thread_.join();
     for (const auto& port : ports_)
-      DGPP_LOG_INFO("bulk relay: rank {} to rank {} on lane {}: {} stripes, {:.1f} GiB", port->peer, port->other->peer,
-                    port->lane, port->stripes, static_cast<double>(port->total_bytes) / (1ULL << 30));
+      DGPP_LOG_INFO("bulk relay: rank {} to rank {} on lane {}: {} bulk stripes and {} row pieces, {:.1f} GiB", port->peer,
+                    port->other->peer, port->lane, port->stripes.load(), port->rows.load(),
+                    static_cast<double>(port->total_bytes) / (1ULL << 30));
   }
   if (wake_fd_ >= 0) close(wake_fd_);
   wake_fd_ = -1;
@@ -223,7 +237,9 @@ bool BulkRelay::post_receive(Port& port, uint32_t slot, std::string* error) {
   return true;
 }
 
-bool BulkRelay::pass_on(Port& from, uint32_t slot, std::string* error) {
+// Sends what is in `slot` to the other rank: a bulk pair as it came, or the
+// WRITEs of a latency row. The last work request completes for both.
+bool BulkRelay::pass_on(Port& from, uint32_t slot, bool row, std::string* error) {
   Port& to = *from.other;
   const uint64_t at = reinterpret_cast<uint64_t>(from.buffer + slot * slot_stride());
   ibv_sge payload{at, from.bytes[slot], from.send_mr->lkey};
@@ -239,12 +255,28 @@ bool BulkRelay::pass_on(Port& from, uint32_t slot, std::string* error) {
   wr[1].num_sge = 1;
   wr[1].opcode = IBV_WR_SEND;
   wr[1].send_flags = IBV_SEND_SIGNALED | (to.inline_doorbell ? IBV_SEND_INLINE : 0);
+  if (row) {
+    const BusRelayRow& order = *reinterpret_cast<const BusRelayRow*>(from.buffer + slot * slot_stride() + stripe_bytes_);
+    wr[0].opcode = IBV_WR_RDMA_WRITE;
+    wr[0].wr.rdma.remote_addr = order.remote_addr;
+    wr[0].wr.rdma.rkey = order.rkey;
+    if (order.flag_remote_addr != 0) {
+      doorbell.length = sizeof(order.flag);  // the descriptor's first field
+      wr[1].opcode = IBV_WR_RDMA_WRITE;
+      wr[1].wr.rdma.remote_addr = order.flag_remote_addr;
+      wr[1].wr.rdma.rkey = order.rkey;
+    } else {
+      wr[0].next = nullptr;
+      wr[0].wr_id = wr[1].wr_id;
+      wr[0].send_flags = IBV_SEND_SIGNALED;
+    }
+  }
   ibv_send_wr* bad = nullptr;
   if (ibv_post_send(to.qp, wr, &bad) != 0) {
     *error = errno_text("relay post_send");
     return false;
   }
-  ++from.stripes;
+  (row ? from.rows : from.stripes).fetch_add(1, std::memory_order_relaxed);
   from.total_bytes += from.bytes[slot];
   return true;
 }
@@ -269,7 +301,7 @@ int BulkRelay::pump(Port& port, std::string* error) {
       case kReceiveDoorbell:
         // The payload's completion came first on this queue pair, so the
         // whole pair is in memory.
-        if (!pass_on(port, slot, error)) return -1;
+        if (!pass_on(port, slot, (wc[i].wc_flags & IBV_WC_WITH_IMM) != 0, error)) return -1;
         break;
       case kSendDoorbell:
         // This port sent what the other one received.

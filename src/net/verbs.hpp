@@ -148,6 +148,13 @@ class RcLane {
                           uint64_t remote_addr, uint32_t flag, uint64_t flag_remote_addr,
                           uint32_t rkey, bool flag_signaled, std::string* error);
 
+  // Either of the two posts above by way of the relay the bulk queue pair ends
+  // at (BulkRelay), in pieces (bus_relay_piece). `flag_remote_addr` 0
+  // sends no flag. Its one completion is a kWrite on the bulk pool. Needs
+  // inline_cells(BusPool::kBulk).
+  bool post_write_relayed(const void* local, uint32_t lkey, uint32_t len, uint64_t remote_addr, uint32_t flag,
+                          uint64_t flag_remote_addr, uint32_t rkey, std::string* error);
+
   // Unsignaled 64-byte RDMA WRITE of the staging cell into the peer's
   // completion cell for the same pool/slot. No CQE at either side — the
   // sender observes it as a pinned flag. `seq` is the generation credited.

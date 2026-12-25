@@ -217,14 +217,16 @@ another EtherType, so the card in between does not take them as its own. A
 out of the other port. The first lane of an opposite pair goes through one
 neighbour and the second lane through the other.
 
-The card forwards only the small transfers: decode's collectives and the
-credits. Bulk traffic between opposite nodes (the prefill boundary folds) goes
-through the memory of the host in between. Its bulk queue pair ends at that
-host, which receives each 256 KiB stripe whole and sends it on from a thread of
-its own (`src/net/bulk_relay.hpp`). The bus chooses this by itself on a ring of
-four with two lanes and needs no setting. Each node logs which ranks it passes
-on at startup, and how much it passed on when it stops. Either way every cable
-carries four bulk streams in each direction.
+The card forwards only the small transfers: credits, and decode collectives
+that put less than 40 KiB on a lane. Everything longer between opposite nodes
+goes through the memory of the host in between, where a thread receives each
+piece and sends it on (`src/net/bulk_relay.hpp`): the prefill boundary folds in
+256 KiB stripes, and the folds of larger decode batches in pieces of 32 KiB or
+more. The bus chooses this by itself on a ring of four with two lanes and needs
+no setting. Each node logs which ranks it passes on at startup, and how much it
+passed on when it stops. The thread polls a core of its own while traffic flows
+and sleeps after 100 ms without any. Either way every cable carries four bulk
+streams in each direction.
 
 Describe the ring in a node map (`sparknet topology example tp4-ring` from
 [dgx-spark-networking](https://github.com/christopherowen/dgx-spark-networking)
@@ -249,15 +251,14 @@ for both lanes of a pair taking the same way round. `status` shows the frames
 each card forwarded.
 
 The relay is there because the card's forwarding queues are short. At the
-driver's default depth (`hairpin_queue_size` 1024) one holds 64 KiB, and a
-stripe leaves its sender at line rate, so stripes that met at a port lost
-frames that RDMA had to send again. A lower `engine.bulk_pace_gbps` spaces the
-stripes out but does not shorten them, and going from 30 to 20 Gb/s lost as
-many. Decode with several requests still loses some frames in the card. Watch
-`packet_seq_err` and `roce_adp_retrans` in
-`/sys/class/infiniband/*/ports/1/hw_counters` under load. A deeper
-`hairpin_queue_size`, as above, should absorb these too, but needs a driver
-reload and has not been tried on this layout.
+driver's default depth (`hairpin_queue_size` 1024) one holds 64 KiB. A bulk
+stripe is 256 KiB and leaves its sender at line rate, and the folds of a decode
+batch with several requests are about as long. When two of them meet at a port,
+the queue overflows and RDMA has to send the lost frames again. A lower
+`engine.bulk_pace_gbps` spaces the stripes out but does not shorten them, so it
+does not help. `packet_seq_err` and `roce_adp_retrans` in
+`/sys/class/infiniband/*/ports/1/hw_counters` count the resends. They should
+stay still under load.
 
 ## Per-node differences
 

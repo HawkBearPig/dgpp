@@ -1925,6 +1925,12 @@ struct CollectiveBus::Impl {
     return worked || flew;
   }
 
+  // Whether a generation whose lanes carry `run_bytes` each goes to this peer
+  // through the relay rather than the card between us.
+  static bool relays_row(const LaneState& lane, size_t run_bytes) {
+    return lane.relay_rank >= 0 && run_bytes >= kBusRelayRowBytes && lane.lane->inline_cells(BusPool::kBulk);
+  }
+
   template <bool Partitioned>
   bool post_flag_parts(uint32_t gen, uint32_t row, const uint8_t* src_row, uint32_t elems, uint32_t chunks,
                        int lanes, BusTokenPartition partition) {
@@ -1967,7 +1973,12 @@ struct CollectiveBus::Impl {
           const bool signaled = lane.write_posts % 16 + wr_count >= 16;
           const uint64_t remote = lane.lane->layout().write_row_remote_addr(lane.peer_endpoint.slab_base, row) + off;
           std::string error;
-          const bool posted = Partitioned
+          const bool posted = relays_row(lane, static_cast<size_t>(run) * kBusWriteChunkBytes)
+              ? lane.lane->post_write_relayed(
+                    src_row + off, lane.stage_lkey, part_bytes, remote, gen,
+                    Partitioned ? 0 : lane.lane->layout().write_flag_remote_addr(lane.peer_endpoint.slab_base, row, s),
+                    lane.peer_endpoint.rkey, &error)
+              : Partitioned
               ? lane.lane->post_write(BusPool::kLatency, src_row + off, lane.stage_lkey, part_bytes, remote,
                                       lane.peer_endpoint.rkey, signaled, &error)
               : lane.lane->post_write_flagged(
@@ -2142,11 +2153,14 @@ struct CollectiveBus::Impl {
           const size_t off = static_cast<size_t>(run_begin) * kBusWriteChunkBytes;
           const uint32_t run_bytes = static_cast<uint32_t>(static_cast<size_t>(run_end - run_begin) * kBusWriteChunkBytes);
           const bool signaled = (lane.write_posts % 16) == 15;
+          const uint64_t remote = lane.lane->layout().write_row_remote_addr(lane.peer_endpoint.slab_base, row) + off;
           std::string error;
-          if (!lane.lane->post_write(
-                  BusPool::kLatency, src_row + off, lane.stage_lkey, run_bytes,
-                  lane.lane->layout().write_row_remote_addr(lane.peer_endpoint.slab_base, row) + off,
-                  lane.peer_endpoint.rkey, signaled, &error)) {
+          const bool posted = relays_row(lane, run_bytes)
+              ? lane.lane->post_write_relayed(src_row + off, lane.stage_lkey, run_bytes, remote, 0, 0,
+                                              lane.peer_endpoint.rkey, &error)
+              : lane.lane->post_write(BusPool::kLatency, src_row + off, lane.stage_lkey, run_bytes, remote,
+                                      lane.peer_endpoint.rkey, signaled, &error);
+          if (!posted) {
             fail_lane(lane, error);
             graph_fail("graph row write failed: " + error);
             return true;
@@ -5751,6 +5765,10 @@ BusStats CollectiveBus::stats() const {
   out.engine_flight_posts = impl.engine_flight_posts.load(std::memory_order_relaxed);
   out.engine_flight_post_wakes = impl.engine_flight_post_wakes.load(std::memory_order_relaxed);
   out.engine_flight_parks_off = impl.flight_parks_off.load(std::memory_order_relaxed);
+  if (impl.relay) {
+    out.relayed_stripes = impl.relay->stripes();
+    out.relayed_rows = impl.relay->rows();
+  }
   for (auto& peer_lanes : impl.peers)
     for (auto& lane : peer_lanes) out.lanes.push_back(lane.stats);
   return out;

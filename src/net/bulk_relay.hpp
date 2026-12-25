@@ -1,7 +1,7 @@
 #pragma once
 
-// Passes the bulk traffic of two opposite nodes of a two-lane ring of four
-// through the host between them.
+// Passes the bulk traffic and the longer latency rows of two opposite nodes of
+// a two-lane ring of four through the host between them.
 //
 // Opposite nodes share no cable. A network card can forward between them, but
 // its forwarding queues hold 64 KiB at the driver's default depth and a bulk
@@ -11,6 +11,11 @@
 // over its own queue pair to the destination. The slots, sequence numbers,
 // placement hashes and credits stay between the two ends, whose credits also
 // bound what the relay can hold.
+//
+// A latency row is an RDMA WRITE into the destination's slab with an arrival
+// flag behind it. Its sender hands the relay the payload and a BusRelayRow,
+// and the relay posts that WRITE and flag. The write ring's own reuse rule
+// bounds these. A receiver that has none posted makes the sender retry.
 //
 // The design follows the ring4 host relay of dgx-spark-networking (see NOTICE).
 
@@ -63,6 +68,10 @@ class BulkRelay {
   bool failed() const { return failed_.load(std::memory_order_acquire); }
   std::string error() const;
 
+  // Bulk stripes and pieces of latency rows passed on since start().
+  uint64_t stripes() const;
+  uint64_t rows() const;
+
  private:
   struct Port {
     int peer = -1;
@@ -79,7 +88,8 @@ class BulkRelay {
     ibv_mr* receive_mr = nullptr;
     ibv_mr* send_mr = nullptr;
     uint32_t bytes[kRelaySlots] = {};
-    uint64_t stripes = 0;
+    std::atomic<uint64_t> stripes{0};
+    std::atomic<uint64_t> rows{0};
     uint64_t total_bytes = 0;
 
     ~Port();
@@ -89,7 +99,7 @@ class BulkRelay {
   Port* find(int peer, size_t lane) const;
   bool prepare(Port& port, std::string* error);
   bool post_receive(Port& port, uint32_t slot, std::string* error);
-  bool pass_on(Port& from, uint32_t slot, std::string* error);
+  bool pass_on(Port& from, uint32_t slot, bool row, std::string* error);
   // Handles the port's completions. Returns how many there were, or -1.
   int pump(Port& port, std::string* error);
   int pump_all();

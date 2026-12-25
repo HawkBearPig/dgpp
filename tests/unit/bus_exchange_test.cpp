@@ -207,6 +207,18 @@ DGPP_TEST(bus_opposite_nodes_of_a_two_lane_ring_relay_through_the_one_between) {
         throw std::runtime_error("only a two-lane ring relays");
 }
 
+DGPP_TEST(bus_relayed_rows_travel_in_pieces_that_fit_a_slot) {
+  using dgpp::net::bus_relay_piece;
+  constexpr uint32_t slot = 262144;
+  for (const uint32_t bytes : {512u, 32768u, 73728u, 101888u, 524288u, 1690624u}) {
+    const uint32_t piece = bus_relay_piece(bytes, slot);
+    if (piece == 0 || piece > slot || piece % 512 != 0) throw std::runtime_error("a piece does not fit a relay slot");
+    // A relay has 64 slots a direction, and two generations can overlap in it.
+    if ((bytes + piece - 1) / piece > 8) throw std::runtime_error("a row takes too many relay slots");
+  }
+  if (bus_relay_piece(1690624, 65536) != 65536) throw std::runtime_error("a short slot must bound the piece");
+}
+
 DGPP_TEST(bus_ring_pace_covers_every_shortest_path_routing) {
   for (const int world : {4, 5, 6}) {
     // Each opposite pair on an even ring can choose either path. Both
