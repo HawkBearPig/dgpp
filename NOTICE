@@ -54,3 +54,14 @@ One host tool is adapted from another project.
    Copyright 2026 SparkRing contributors. Licensed under the Apache License,
    Version 2.0 (see LICENSE). Changed to match one IPv4 address pair on the
    RoCE port, announce readiness and exit with its parent.
+
+One part of the network code follows another project's design.
+
+5. src/net/bulk_relay.hpp, src/net/bulk_relay.cpp
+
+   The host relay between opposite nodes of a four-node ring follows the ring4
+   relay of dgx-spark-networking (sparknet/oneshot/_roce_proxy.c, v0.9.4),
+   whose one-shot collectives derive from the RoCEnante module of b12x.
+   https://github.com/christopherowen/dgx-spark-networking
+   Copyright 2026 Christopher Owen. Licensed under the Apache License,
+   Version 2.0 (see LICENSE).

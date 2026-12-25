@@ -108,7 +108,8 @@ constexpr uint32_t kBusGoMagic = 0x4f424744;        // 'DGBO' little-endian
 // (2026-10-19) appends the write ring to the slab layout.
 // Version 5 agrees the bulk segment shape and whether token-owned graph nodes are enabled.
 // Version 6 stripes a gather of one run per rank within the sender's run.
-constexpr uint8_t kBusExchangeVersion = 6;
+// Version 7 carries each endpoint's relay queue pair.
+constexpr uint8_t kBusExchangeVersion = 7;
 constexpr size_t kBusExchangeHeaderBytes = 32;
 constexpr size_t kBusExchangeLaneBytes = 48;
 constexpr size_t kBusMaxLanes = 2;
@@ -130,6 +131,9 @@ struct BusLaneEndpoint {
   uint8_t gid[16] = {};
   uint32_t rkey = 0;
   uint64_t slab_base = 0;  // NIC-visible address of our pinned slab
+  // A queue pair on this device through which the peer can hand us bulk
+  // traffic for another rank (BulkRelay), or 0.
+  uint32_t relay_qpn = 0;
 };
 
 // One rank's full endpoint set. `peers[peer_index][lane]` where peer_index
@@ -164,6 +168,31 @@ inline bool bus_world_is_split(const BusRankExchange* table, size_t world) {
       for (size_t p = 1; p + 1 < world && p < kBusMaxPeers; ++p)
         if (std::memcmp(table[r].peers[p][l].gid, table[r].peers[0][l].gid, 16) != 0) return true;
   return false;
+}
+
+// The rank whose host passes on the bulk traffic of ranks a and b on `lane`
+// (BulkRelay), or -1 when their bulk queue pairs meet directly. Only a ring
+// of four with both lanes on every cable relays. The rank in between is the
+// one that both reach through the device they use for each other. A world
+// that offers no relay queue pairs has none.
+inline int bus_relay_rank(const BusRankExchange* table, size_t world, int a, int b, size_t lane) {
+  if (world != 4 || a == b) return -1;
+  for (size_t r = 0; r < world; ++r)
+    if (table[r].lane_count != 2 || lane >= table[r].lane_count) return -1;
+  const auto end = [&](int from, int to) -> const BusLaneEndpoint& {
+    return table[from].peers[bus_peer_index(to, from)][lane];
+  };
+  const auto same_device = [&](int from, int x, int y) {
+    return std::memcmp(end(from, x).gid, end(from, y).gid, 16) == 0;
+  };
+  int relay = -1;
+  for (int m = 0; m < static_cast<int>(world); ++m) {
+    if (m == a || m == b || !same_device(a, m, b) || !same_device(b, m, a)) continue;
+    if (relay >= 0) return -1;  // one device for everyone: a switch
+    relay = m;
+  }
+  if (relay < 0 || end(relay, a).relay_qpn == 0 || end(relay, b).relay_qpn == 0) return -1;
+  return relay;
 }
 
 // The most peers that one device of one rank carries, read off the

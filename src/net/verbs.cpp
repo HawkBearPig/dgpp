@@ -262,15 +262,10 @@ RcLane::~RcLane() {
   }
 }
 
-bool RcLane::connect(BusPool pool, const BusLaneEndpoint& peer,
-                     std::string* error) {
-  ibv_qp* qp = qp_[pool == BusPool::kLatency ? 0 : 1];
-  const uint32_t peer_qpn =
-      pool == BusPool::kLatency ? peer.qpn_lat : peer.qpn_bulk;
-  const uint32_t peer_psn =
-      pool == BusPool::kLatency ? peer.psn_lat : peer.psn_bulk;
+bool connect_rc_qp(const VerbsDevice& device, ibv_qp* qp, uint32_t qpn, uint32_t psn, const uint8_t gid[16],
+                   std::string* error) {
   ibv_port_attr pa{};
-  if (ibv_query_port(device_->ctx(), device_->port(), &pa) != 0) {
+  if (ibv_query_port(device.ctx(), device.port(), &pa) != 0) {
     *error = "query_port failed errno=" + std::to_string(errno);
     return false;
   }
@@ -278,16 +273,16 @@ bool RcLane::connect(BusPool pool, const BusLaneEndpoint& peer,
   ibv_qp_attr attr{};
   attr.qp_state = IBV_QPS_RTR;
   attr.path_mtu = pa.active_mtu < IBV_MTU_4096 ? pa.active_mtu : IBV_MTU_4096;
-  attr.dest_qp_num = peer_qpn;
-  attr.rq_psn = peer_psn;
+  attr.dest_qp_num = qpn;
+  attr.rq_psn = psn;
   attr.max_dest_rd_atomic = kQpMaxRdAtomic;
   attr.min_rnr_timer = kQpMinRnrTimer;
   attr.ah_attr.is_global = 1;
-  std::memcpy(attr.ah_attr.grh.dgid.raw, peer.gid, 16);
-  attr.ah_attr.grh.sgid_index = static_cast<uint8_t>(device_->gid_index());
+  std::memcpy(attr.ah_attr.grh.dgid.raw, gid, 16);
+  attr.ah_attr.grh.sgid_index = static_cast<uint8_t>(device.gid_index());
   attr.ah_attr.grh.hop_limit = 255;
   attr.ah_attr.sl = 0;
-  attr.ah_attr.port_num = static_cast<uint8_t>(device_->port());
+  attr.ah_attr.port_num = static_cast<uint8_t>(device.port());
   if (ibv_modify_qp(qp, &attr,
                     IBV_QP_STATE | IBV_QP_PATH_MTU | IBV_QP_DEST_QPN |
                         IBV_QP_RQ_PSN | IBV_QP_AV | IBV_QP_MAX_DEST_RD_ATOMIC |
@@ -311,6 +306,12 @@ bool RcLane::connect(BusPool pool, const BusLaneEndpoint& peer,
     return false;
   }
   return true;
+}
+
+bool RcLane::connect(BusPool pool, const BusLaneEndpoint& peer,
+                     std::string* error) {
+  return pool == BusPool::kLatency ? connect_rc_qp(*device_, qp_[0], peer.qpn_lat, peer.psn_lat, peer.gid, error)
+                                   : connect_rc_qp(*device_, qp_[1], peer.qpn_bulk, peer.psn_bulk, peer.gid, error);
 }
 
 BusLaneEndpoint RcLane::endpoint() const {
@@ -435,8 +436,8 @@ bool RcLane::post_write_flagged(BusPool pool, const void* local, uint32_t lkey, 
 
 bool RcLane::post_credit_write(BusPool pool, uint32_t slot, uint32_t seq,
                                const BusLaneEndpoint& peer, uint64_t hash,
-                               std::string* error) {
-  ibv_qp* qp = qp_[pool == BusPool::kLatency ? 0 : 1];
+                               BusPool via, std::string* error) {
+  ibv_qp* qp = qp_[via == BusPool::kLatency ? 0 : 1];
   BusCredit* staging = reinterpret_cast<BusCredit*>(
       layout_.credit_staging(slab_, pool, slot));
   // Publish order: hash and slot first, seq last (readers acquire on seq).
@@ -464,7 +465,7 @@ bool RcLane::post_credit_write(BusPool pool, uint32_t slot, uint32_t seq,
   wr.num_sge = 1;
   wr.opcode = IBV_WR_RDMA_WRITE;
   wr.send_flags = (seq % kCreditSignalEvery == 0) ? IBV_SEND_SIGNALED : 0;
-  if (inline_cells(pool)) wr.send_flags |= IBV_SEND_INLINE;
+  if (inline_cells(via)) wr.send_flags |= IBV_SEND_INLINE;
   wr.wr.rdma.remote_addr =
       layout_.completion_remote_addr(peer.slab_base, pool, slot);
   wr.wr.rdma.rkey = peer.rkey;

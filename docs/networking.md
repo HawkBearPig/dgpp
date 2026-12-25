@@ -215,8 +215,16 @@ driver reload. The sending card marks frames for the opposite node with
 another EtherType, so the card in between does not take them as its own. A
 `tc` rule there, run by the card, restores the EtherType and sends the frame
 out of the other port. The first lane of an opposite pair goes through one
-neighbour and the second lane through the other. Every cable then carries four
-queue pairs in each direction.
+neighbour and the second lane through the other.
+
+The card forwards only the small transfers: decode's collectives and the
+credits. Bulk traffic between opposite nodes (the prefill boundary folds) goes
+through the memory of the host in between. Its bulk queue pair ends at that
+host, which receives each 256 KiB stripe whole and sends it on from a thread of
+its own (`src/net/bulk_relay.hpp`). The bus chooses this by itself on a ring of
+four with two lanes and needs no setting. Each node logs which ranks it passes
+on at startup, and how much it passed on when it stops. Either way every cable
+carries four bulk streams in each direction.
 
 Describe the ring in a node map (`sparknet topology example tp4-ring` from
 [dgx-spark-networking](https://github.com/christopherowen/dgx-spark-networking)
@@ -238,10 +246,18 @@ The setup does not survive a reboot. Stop DGPP before
 
 The derived bulk pace is 28.3 Gb/s per queue pair, as on one lane. It allows
 for both lanes of a pair taking the same way round. `status` shows the frames
-each card forwarded. Watch `packet_seq_err` and `roce_adp_retrans` in
-`/sys/class/infiniband/*/ports/1/hw_counters` under load: if they climb, the
-forwarding queues overflow. Raise `hairpin_queue_size` as above or lower
-`engine.bulk_pace_gbps`.
+each card forwarded.
+
+The relay is there because the card's forwarding queues are short. At the
+driver's default depth (`hairpin_queue_size` 1024) one holds 64 KiB, and a
+stripe leaves its sender at line rate, so stripes that met at a port lost
+frames that RDMA had to send again. A lower `engine.bulk_pace_gbps` spaces the
+stripes out but does not shorten them, and going from 30 to 20 Gb/s lost as
+many. Decode with several requests still loses some frames in the card. Watch
+`packet_seq_err` and `roce_adp_retrans` in
+`/sys/class/infiniband/*/ports/1/hw_counters` under load. A deeper
+`hairpin_queue_size`, as above, should absorb these too, but needs a driver
+reload and has not been tried on this layout.
 
 ## Per-node differences
 

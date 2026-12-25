@@ -150,6 +150,63 @@ DGPP_TEST(bus_two_lane_ring_paces_like_one_lane) {
       throw std::runtime_error("the two-lane ring overruns a cable");
 }
 
+DGPP_TEST(bus_opposite_nodes_of_a_two_lane_ring_relay_through_the_one_between) {
+  using namespace dgpp::net;
+  // `order` is the cable order. An opposite pair goes round one way on the first lane and
+  // the other way on the second.
+  const auto ring_table = [](const std::vector<int>& order, size_t lanes, uint32_t relay_qpn) {
+    std::vector<BusRankExchange> ring(4);
+    for (int i = 0; i < 4; ++i) {
+      const int rank = order[static_cast<size_t>(i)];
+      BusRankExchange& frame = ring[static_cast<size_t>(rank)];
+      frame.lane_count = static_cast<uint8_t>(lanes);
+      for (int hops = 1; hops < 4; ++hops) {
+        const int peer = order[static_cast<size_t>((i + hops) % 4)];
+        for (size_t lane = 0; lane < lanes; ++lane) {
+          const bool clockwise = hops == 1 || (hops == 2 && (lane == 0) == (i < 2));
+          BusLaneEndpoint& end = frame.peers[bus_peer_index(peer, rank)][lane];
+          end.gid[15] = static_cast<uint8_t>(1 + 4 * rank + 2 * static_cast<int>(lane) + (clockwise ? 1 : 0));
+          end.relay_qpn = relay_qpn;
+        }
+      }
+    }
+    return ring;
+  };
+  for (const std::vector<int>& order : {std::vector<int>{0, 1, 2, 3}, std::vector<int>{0, 2, 1, 3}}) {
+    const auto ring = ring_table(order, 2, 7);
+    const auto at = [&](int i) { return order[static_cast<size_t>(i % 4)]; };
+    for (int i = 0; i < 4; ++i)
+      for (size_t lane = 0; lane < 2; ++lane) {
+        if (bus_relay_rank(ring.data(), 4, at(i), at(i + 1), lane) != -1 ||
+            bus_relay_rank(ring.data(), 4, at(i + 1), at(i), lane) != -1)
+          throw std::runtime_error("neighbours must not relay");
+        // Both ends must name the same rank, or a queue pair waits for one that never answers.
+        const int between = (lane == 0) == (i < 2) ? at(i + 1) : at(i + 3);
+        if (bus_relay_rank(ring.data(), 4, at(i), at(i + 2), lane) != between ||
+            bus_relay_rank(ring.data(), 4, at(i + 2), at(i), lane) != between)
+          throw std::runtime_error("opposite nodes relay through the wrong rank");
+      }
+  }
+  // One lane, or a rank that offers no relay queue pair: the card forwards as before.
+  const auto one_lane = ring_table({0, 1, 2, 3}, 1, 7);
+  const auto no_offer = ring_table({0, 1, 2, 3}, 2, 0);
+  // Behind a switch each rank has one device a lane for everyone.
+  std::vector<BusRankExchange> switched(4);
+  for (int r = 0; r < 4; ++r) {
+    switched[static_cast<size_t>(r)].lane_count = 2;
+    for (auto& peer : switched[static_cast<size_t>(r)].peers)
+      for (size_t lane = 0; lane < 2; ++lane) {
+        peer[lane].gid[15] = static_cast<uint8_t>(1 + 2 * r + static_cast<int>(lane));
+        peer[lane].relay_qpn = 7;
+      }
+  }
+  for (int a = 0; a < 4; ++a)
+    for (int b = 0; b < 4; ++b)
+      if (a != b && (bus_relay_rank(one_lane.data(), 4, a, b, 0) != -1 || bus_relay_rank(no_offer.data(), 4, a, b, 0) != -1 ||
+                     bus_relay_rank(switched.data(), 4, a, b, 0) != -1))
+        throw std::runtime_error("only a two-lane ring relays");
+}
+
 DGPP_TEST(bus_ring_pace_covers_every_shortest_path_routing) {
   for (const int world : {4, 5, 6}) {
     // Each opposite pair on an even ring can choose either path. Both

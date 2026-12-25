@@ -1022,6 +1022,7 @@ dgpp_set_common(roster_check)
 if(DGPP_ENABLE_IBV)
   add_library(dgpp_bus STATIC
     src/net/bus_types.cpp
+    src/net/bulk_relay.cpp
     src/net/verbs.cpp
     src/net/collective_bus.cpp
     src/net/bus_kernel.cu
