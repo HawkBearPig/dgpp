@@ -22,6 +22,13 @@ def png(color, width=112, height=112):
             + chunk(b'IDAT', zlib.compress(pixels)) + chunk(b'IEND', b''))
 
 
+def image_effort(model):
+    # Hy4.1 advertises high and no_think. Use the direct answer for
+    # visible color checks when the server offers no low effort.
+    efforts = model.get('reasoning', {}).get('effort_mapping', {})
+    return 'none' if 'low' not in efforts and 'none' in efforts else 'low'
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--url', default='http://127.0.0.1:18080')
@@ -32,6 +39,7 @@ def main():
     if not args.model:
         args.model = models[0]['id']
     assert any(m['id'] == args.model and 'image' in m.get('input_modalities', []) for m in models)
+    effort = image_effort(next(m for m in models if m['id'] == args.model))
     nano = args.model == 'mistralai/NemoChonk-Nano-95B-A7B-Preview'
 
     def run(colors, names, stream=False, n=1, width=112, height=112, prefix=''):
@@ -43,7 +51,7 @@ def main():
         # tokens reasoning even at low effort. Check the visible answer.
         body = {'model': args.model, 'messages': [{'role': 'user', 'content': content}],
                 'temperature': 0, 'max_tokens': 1024 if nano and prefix else 256,
-                'reasoning_effort': 'low', 'stream': stream, 'n': n}
+                'reasoning_effort': effort, 'stream': stream, 'n': n}
         if stream:
             body['stream_options'] = {'include_usage': True, 'include_obfuscation': False}
         request = urllib.request.Request(args.url + '/v1/chat/completions', data=json.dumps(body).encode(),
@@ -87,12 +95,21 @@ def main():
 
     after = measurements(720) if nano else 'Context. ' * 1200
     across = measurements(565) if nano else 'Context. ' * 750
+    hy41 = args.model == 'tencent/Hy4.1-flash'
+    if hy41:
+        # The idle quantum is 8192. Keep the two prefixes distinct so
+        # the second request cannot attach to the first one's last cut.
+        after = 'Background. ' * 4200
+        across = 'Context. ' * 3822
     end = run([green], ['green'], prefix=after)
     split = run([red], ['red'], width=1000, height=900, prefix=across)
     if nano:
         # Use actual token counts to ensure the intended boundaries.
         assert end - small > 4096
         assert split - large + small < 4096 < split - small
+    if hy41:
+        assert end - small > 8192
+        assert split - large + small < 8192 < split - small
     with ThreadPoolExecutor(max_workers=2) as pool:
         jobs = [pool.submit(run, [red], ['red']), pool.submit(run, [blue], ['blue'])]
         for job in jobs:

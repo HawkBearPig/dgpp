@@ -17,6 +17,7 @@
 
 #include "common/base64.hpp"
 #include "common/bf16_residency.hpp"
+#include "common/cpu_wait.hpp"
 #include "common/log.hpp"
 #include "kernels/latent_format.hpp"
 #include "loaders/minijson.hpp"
@@ -1848,6 +1849,7 @@ JournalWriter::~JournalWriter() { stop_watch(); }
 JournalReader::JournalReader(const std::string& host, uint16_t port,
                              int connect_timeout_ms, int rank)
     : conn_(journal_connect_with_retry(host, port, connect_timeout_ms)) {
+  busy_poll_ = cpu_wait::supported() && conn_.set_busy_poll_us(10);
   const std::string hello = "hello " + std::to_string(rank) + "\n";
   if (!conn_.write_all(hello.data(), hello.size()))
     throw std::runtime_error("journal: could not send the hello to rank 0");
@@ -1963,7 +1965,7 @@ void JournalReader::send_ready(const std::string& note) {
 }
 
 bool JournalReader::read_line(const std::function<bool()>& should_stop,
-                              std::string* line) {
+                              std::string* line, bool expect_tick) {
   size_t searched = 0;
   for (;;) {
     const size_t nl = pending_.find('\n', searched);
@@ -1979,9 +1981,26 @@ bool JournalReader::read_line(const std::function<bool()>& should_stop,
     // every rank before the scheduler can yield to active decodes.
     searched = pending_.size();
     if (should_stop()) return false;
-    // 250ms slices keep SIGINT latency bounded while idle blocking
-    // stays cheap; read_some does the one-syscall-per-record work.
-    if (!conn_.wait_readable(250)) continue;
+    // With active slots the next tick usually arrives within 500 us.
+    // A scheduler wake here delayed the first GPU collective on every
+    // rank. Park on-core between probes on machines with WFET. The
+    // socket cannot wake an exclusive monitor, so bound each park.
+    bool ready = false;
+    if (expect_tick && cpu_wait::supported()) {
+      expect_tick = false;
+      const uint32_t idle = 0;
+      const auto end = cpu_wait::deadline_in_us(500);
+      // On the Spark the nonblocking receive can drive NIC polling
+      // when SO_BUSY_POLL is set. poll(0) alone left a peer waiting
+      // hundreds of microseconds for the scheduler's next tick.
+      auto available = [&] { return busy_poll_ ? conn_.peek_readable() : conn_.wait_readable(0); };
+      while (!(ready = available()) && cpu_wait::ticks() < end)
+        cpu_wait::park_while_equal(&idle, idle, cpu_wait::deadline_in_us(10));
+      if (!ready && should_stop()) return false;
+    }
+    // Idle peers and partial records use the blocking path. The slice
+    // bounds SIGINT latency when rank zero has no work.
+    if (!ready && !conn_.wait_readable(250)) continue;
     char buf[4096];
     const int n = conn_.read_some(buf, sizeof(buf));
     if (n == 0) return false;  // EOF: rank 0's journal is closed
@@ -2086,9 +2105,10 @@ void run_journal_peer(Scheduler* sched, JournalReader* reader,
     explicit TickScope(std::atomic<bool>& f) : flag(f) { flag.store(true); }
     ~TickScope() { flag.store(false); }
   };
+  bool expect_tick = false;
   for (;;) {
     std::string line;
-    if (!reader->read_line(should_stop, &line)) {
+    if (!reader->read_line(should_stop, &line, expect_tick)) {
       DGPP_LOG_INFO("journal: rank 0's stream ended — exiting");
       return;
     }
@@ -2131,7 +2151,7 @@ void run_journal_peer(Scheduler* sched, JournalReader* reader,
       TickScope scope(in_tick);
       if (sched->adaptive_prefill() != rec.prefill_budget.has_value())
         throw std::runtime_error("journal: adaptive prefill decision missing or unexpected");
-      sched->tick(rec.prefill_budget);
+      expect_tick = sched->tick(rec.prefill_budget);
     }
     ++ticks;
     // This rank's finished cold tier ops go back to rank 0 (the return

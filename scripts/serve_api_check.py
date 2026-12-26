@@ -96,10 +96,9 @@ def check(name, ok, detail):
 
 
 def chat(messages, **fields):
-    # This template always opens a think block; a low reasoning effort keeps
-    # it short and the checks read the content past it.
+    # Hy4.1 has one thinking level. Use a direct answer for the stop test.
     body = {"model": MODEL, "messages": messages, "max_tokens": 160, "temperature": 0,
-            "reasoning_effort": "low"}
+            "reasoning_effort": "high" if MODEL == "tencent/Hy4.1-flash" else "low"}
     body.update(fields)
     return body
 

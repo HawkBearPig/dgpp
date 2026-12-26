@@ -42,9 +42,11 @@ double lanczos3(double x) {
   const double a = x * 3.141592653589793;
   return (std::sin(a) / a) * (std::sin(a / 3) / (a / 3));
 }
-std::vector<Filter> filters(int src, int dst, bool lanczos, bool pillow) {
+enum class Resampling { Floating, Pillow, TorchUint8 };
+std::vector<Filter> filters(int src, int dst, bool lanczos, Resampling mode) {
   const double radius = lanczos ? 3 : 2;
   std::vector<Filter> out;
+  double largest = 0;
   const double scale = static_cast<double>(src) / dst, support = std::max(1.0, scale);
   for (int i = 0; i < dst; ++i) {
     const double center = (i + 0.5) * scale;
@@ -60,27 +62,34 @@ std::vector<Filter> filters(int src, int dst, bool lanczos, bool pillow) {
     }
     for (auto& w : f.weights) {
       w /= sum;
-      // Pillow's 8-bit RGB path rounds each coefficient to 22 fractional
-      // bits before convolution. A double represents these products exactly.
-      if (pillow) w = std::round(w * (1 << 22)) / (1 << 22);
+      largest = std::max(largest, w);
     }
     out.push_back(std::move(f));
+  }
+  if (mode != Resampling::Floating) {
+    // Pillow uses 22 fractional bits. Torch's uint8 antialiased resize
+    // chooses one scale per axis so the weights fit in signed int16.
+    int scale = 1 << 22;
+    if (mode == Resampling::TorchUint8)
+      while (scale * largest >= 32767.5) scale >>= 1;
+    for (auto& f : out)
+      for (auto& w : f.weights) w = std::round(w * scale) / scale;
   }
   return out;
 }
 // Write the cw*ch content rectangle, leaving the caller's padding untouched.
 void resample(const uint8_t* rgb, int sw, int sh, uint8_t* dst, int cw, int ch, int dw,
-              bool lanczos = false, bool pillow = false) {
+              bool lanczos = false, Resampling mode = Resampling::Floating) {
   if (cw == sw && ch == sh) {
     for (int y = 0; y < ch; ++y)
       std::copy_n(rgb + static_cast<size_t>(y) * sw * 3, cw * 3,
                   dst + static_cast<size_t>(y) * dw * 3);
     return;
   }
-  const auto fx = filters(sw, cw, lanczos, pillow), fy = filters(sh, ch, lanczos, pillow);
-  // Pillow's RGB filter stores integer pixels after each axis.
-  const auto pixel = [pillow](double value) {
-    return std::clamp(pillow ? std::floor(value + 0.5) : std::nearbyint(value), 0.0, 255.0);
+  const auto fx = filters(sw, cw, lanczos, mode), fy = filters(sh, ch, lanczos, mode);
+  const bool integer = mode != Resampling::Floating;
+  const auto pixel = [integer](double value) {
+    return std::clamp(integer ? std::floor(value + 0.5) : std::nearbyint(value), 0.0, 255.0);
   };
   std::vector<float> tmp(static_cast<size_t>(sh) * cw * 3);
   for (int y = 0; y < sh; ++y)
@@ -89,7 +98,7 @@ void resample(const uint8_t* rgb, int sw, int sh, uint8_t* dst, int cw, int ch, 
         double sum = 0;
         for (size_t j = 0; j < fx[x].weights.size(); ++j)
           sum += fx[x].weights[j] * rgb[(static_cast<size_t>(y) * sw + fx[x].first + j) * 3 + c];
-        tmp[(static_cast<size_t>(y) * cw + x) * 3 + c] = static_cast<float>(pillow ? pixel(sum) : sum);
+        tmp[(static_cast<size_t>(y) * cw + x) * 3 + c] = static_cast<float>(integer ? pixel(sum) : sum);
       }
   for (int y = 0; y < ch; ++y)
     for (int x = 0; x < cw; ++x)
@@ -193,20 +202,24 @@ static ImageInput dsv41_image(const uint8_t* rgb, int sw, int sh, int limit) {
   const int left = round_to_even((im.width - cw) * 0.5);
   const int top = round_to_even((im.height - ch) * 0.5);
   im.rgb.resize(size_t(im.width) * im.height * 3, 127);
-  resample(rgb, sw, sh, im.rgb.data() + (top * im.width + left) * 3, cw, ch, im.width, false, true);
+  resample(rgb, sw, sh, im.rgb.data() + (top * im.width + left) * 3, cw, ch, im.width, false,
+           Resampling::Pillow);
   return im;
 }
 
 ImageInput resize_image(const uint8_t* rgb, int width, int height, const ImagePreprocess& pp) {
-  const int g = pp.grid;
+  const bool hy41 = pp.grid == kHy41Patch;
+  const int g = hy41 ? kHy41ImageGrid : pp.grid;
+  const int cap = hy41 ? kHy41MaxCells : (pp.pixtral ? kPixtralTokens : kMaxImageTokens);
   if (!rgb || width < 1 || height < 1 || width > 16384 || height > 16384 ||
-      !image_grid_supported(g) || pp.min_tokens < 1 || pp.min_tokens > pp.max_tokens ||
-      pp.max_tokens > (pp.pixtral ? kPixtralTokens : kMaxImageTokens))
+      !image_grid_supported(pp.grid) || pp.min_tokens < 1 || pp.min_tokens > pp.max_tokens ||
+      pp.max_tokens > cap ||
+      (hy41 && (pp.pixtral || pp.pad_to_grid || pp.native_size || pp.glimmer || pp.min_tokens < 4)))
     throw std::invalid_argument("image dimensions or token budget exceed supported limits");
   if (g == kDsv41ImageGrid) return dsv41_image(rgb, width, height, pp.max_tokens);
   if (pp.pixtral) return pixtral_image(rgb, width, height, pp.max_tokens);
   ImageInput out;
-  out.grid = g;
+  out.grid = pp.grid;
   if (pp.glimmer) {
     // Select the nearest aspect ratio among floor/ceil pairs on the
     // merged patch grid. Equal ratios prefer the larger valid canvas.
@@ -313,8 +326,12 @@ ImageInput resize_image(const uint8_t* rgb, int width, int height, const ImagePr
                 max_pixels = static_cast<int64_t>(pp.max_tokens) * g * g;
   int th = round_to_even(static_cast<double>(height) / g) * g,
       tw = round_to_even(static_cast<double>(width) / g) * g;
-  th = std::max(g, th);
-  tw = std::max(g, tw);
+  // Hy4.1 checks the budget before imposing a one-cell floor. A narrow
+  // image can round to zero and therefore take the minimum-area branch.
+  if (!hy41) {
+    th = std::max(g, th);
+    tw = std::max(g, tw);
+  }
   if (static_cast<int64_t>(th) * tw > max_pixels) {
     const double beta = std::sqrt(static_cast<double>(height) * width / max_pixels);
     th = std::max(g, static_cast<int>(std::floor(height / beta / g)) * g);
@@ -327,9 +344,10 @@ ImageInput resize_image(const uint8_t* rgb, int width, int height, const ImagePr
   }
   out.width = tw;
   out.height = th;
-  out.tokens = (tw / g) * (th / g);
+  out.tokens = hy41 ? hy41_image_tokens(tw, th) : (tw / g) * (th / g);
   out.rgb.resize(static_cast<size_t>(tw) * th * 3);
-  resample(rgb, width, height, out.rgb.data(), tw, th, tw);
+  resample(rgb, width, height, out.rgb.data(), tw, th, tw, false,
+           hy41 ? Resampling::TorchUint8 : Resampling::Floating);
   return out;
 }
 ImageInput resize_glm_image(const uint8_t* rgb, int width, int height, int max_tokens) {

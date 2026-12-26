@@ -10,6 +10,7 @@
 #include "common/test.hpp"
 #include "models/glm/vision_config.hpp"
 #include "models/qwen/vision_config.hpp"
+#include "serve/hy41_frontend.hpp"
 #include "tiny_png.hpp"
 
 namespace {
@@ -67,6 +68,49 @@ DGPP_TEST(image_inputs_reject_invalid_sources_and_spans) {
   rejects([&] { dgpp::validate_image_inputs({im, im}, 3); });
   im.rgb.pop_back();
   rejects([&] { dgpp::validate_image_inputs({im}, 3); });
+}
+
+DGPP_TEST(hy41_image_processor_resize_and_newlines) {
+  using namespace dgpp;
+  const auto pp = serve::hy41_image_preprocess();
+  auto resize = [&](int w, int h) {
+    std::vector<uint8_t> rgb(size_t(w) * h * 3);
+    for (size_t i = 0; i < rgb.size(); ++i) rgb[i] = (7 * i + 11) % 256;
+    auto im = serve::resize_image(rgb.data(), w, h, pp);
+    validate_image_pixels(im);
+    return im;
+  };
+  auto im = resize(105, 73);
+  require(im.grid == kHy41Patch && im.width == 96 && im.height == 64 && im.tokens == 8,
+          "rectangular RGB and learned row embeddings");
+  // torch.nn.functional.interpolate on the uint8 tensor, CPU bicubic
+  // with antialias=True and align_corners=False, then HWC flatten.
+  int64_t sum = 0, weighted = 0;
+  for (size_t j = 0; j < im.rgb.size(); ++j) {
+    sum += im.rgb[j];
+    weighted += (j + 1) * im.rgb[j];
+  }
+  require(sum == 2349640 && weighted == 21660919010, "Hy4.1 uint8 resize");
+  validate_image_inputs({im}, 8);
+  rejects([&] { validate_image_inputs({im}, 7); });
+  im.tokens = 6;
+  rejects([&] { validate_image_pixels(im); });
+  im.tokens = 8;
+  im.grid = kQwenImageGrid;
+  rejects([&] { validate_image_pixels(im); });
+  im = resize(1, 1);
+  require(im.width == 64 && im.height == 64 && im.tokens == 6, "minimum image");
+  im = resize(16, 1024);
+  require(im.width == 32 && im.height == 512 && im.tokens == 32, "narrow image rounds to zero");
+  im = resize(80, 112);
+  require(im.width == 64 && im.height == 128 && im.tokens == 12, "ties to even");
+  im = resize(2048, 2048);
+  require(im.tokens == 4160 && im.rgb.size() == 3 * pixels_for(kHy41Patch), "full image");
+  im.height += 32;
+  im.tokens += 65;
+  im.rgb.resize(im.width * im.height * 3);
+  rejects([&] { validate_image_pixels(im); });
+  rejects([&] { (void)resize(201, 1); });
 }
 
 DGPP_TEST(video_segment_validation_preserves_discontiguous_spans) {

@@ -41,7 +41,7 @@ it. Rank 0 serves metrics on its HTTP endpoint. See the
 - Model names are `glm-5.3-flash`, `glm-5.3` (the full model), `glm-4.7`,
   `qwen-3.8-flash-next`, `qwen3.8-27b`, `qwen4-35b-a3b`, `deepseek-v4-flash`,
   `deepseek-v4.1-flash`, `deepseek-v4.1-flash-1017`, `deepseek-v4.1-flash-1214`,
-  `mimo-v2.6-flash`, `dory1.0-4b`, `flint`, `minimax-m3.1-flash`,
+  `mimo-v2.6-flash`, `dory1.0-4b`, `flint`, `hy4.1-flash`, `minimax-m3.1-flash`,
   `inkling-2-mini`, `muse-glimmer-1.5-30b`, `nemochonk-flash-422b-a24b-preview`,
   `nemochonk-nano-95b-a7b-preview` and `ergo`.
 - The quant names the checkpoint representation: `fp8`, `nvfp4`,
@@ -163,6 +163,7 @@ them.
 | [cluster_muse-glimmer-1.5-30b_nvfp4a16-hybrid_w1.example.json](cluster_muse-glimmer-1.5-30b_nvfp4a16-hybrid_w1.example.json) | Muse Glimmer 1.5 30B NVFP4A16 Hybrid on 1 node with lossless BF12 embedding and head | DFlash2, 2-bit draft screen |
 | [cluster_muse-glimmer-1.5-30b_nvfp4a16-hybrid_w2.example.json](cluster_muse-glimmer-1.5-30b_nvfp4a16-hybrid_w2.example.json) | Muse Glimmer 1.5 30B NVFP4A16 Hybrid on 2 nodes with lossless BF12 embedding and head | DFlash2, 2-bit draft screen |
 | [cluster_muse-glimmer-1.5-30b_nvfp4a16-hybrid_w4.example.json](cluster_muse-glimmer-1.5-30b_nvfp4a16-hybrid_w4.example.json) | Muse Glimmer 1.5 30B NVFP4A16 Hybrid on 4 nodes with lossless BF12 embedding and head | DFlash2, 2-bit draft screen |
+| [cluster_hy4.1-flash_bf16_w4.example.json](cluster_hy4.1-flash_bf16_w4.example.json) | [Tencent Hy4.1-flash](../docs/model_cards/Hy4.1-flash.md) (`tencent/Hy4.1-flash`) with lossless BF12 residency and a shared 262,144-token latent cache across eight slots. Four ranks split all 16 routes and the resident Engram tables. | DFly2.1 with adaptive verification of zero to three proposals per request |
 | [cluster_flint_fp8-nvfp4_w1.example.json](cluster_flint_fp8-nvfp4_w1.example.json) | Flint (`HawkBearPig/flint-FP8-NVFP4`) as shipped on one Spark: the routed experts in the export's per-projection FP8 / NVFP4 formats, every BF16 matrix the GEMM interface serves resident in its 12-bit form (`"bf12"`), a 524288-token BF16 K/V pool (eight request slots at the model's 262144 context), no draft head (`"mtp": false` — the family has none) | the fp8 K/V row form: `--kv-dtype fp8` |
 | [cluster_flint_fp8-nvfp4_w2.example.json](cluster_flint_fp8-nvfp4_w2.example.json) | the same on two nodes: the heads, experts and MLP slices halved per rank | ditto |
 | [cluster_flint_fp8-nvfp4_w4.example.json](cluster_flint_fp8-nvfp4_w4.example.json) | the same on four nodes | ditto |

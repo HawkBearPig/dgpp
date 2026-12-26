@@ -8,7 +8,7 @@ import time
 import urllib.request
 import uuid
 
-from vision_api_check import png
+from vision_api_check import image_effort, png
 
 
 def main():
@@ -22,7 +22,8 @@ def main():
     if args.history_images < 9:
         parser.error('--history-images must exceed the former eight-image limit')
     with urllib.request.urlopen(args.url + '/v1/models', timeout=10) as response:
-        model = json.load(response)['data'][0]['id']
+        info = json.load(response)['data'][0]
+        model, effort = info['id'], image_effort(info)
     marker_id = (args.replay_mixed or uuid.uuid4()).hex
     marker = 'Cache regression ' + marker_id
 
@@ -32,7 +33,7 @@ def main():
 
     def request(label, messages, expected, cache=True, stream=False):
         body = {'model': model, 'messages': messages, 'temperature': 0,
-                'reasoning_effort': 'low', 'max_tokens': 256, 'prefix_cache': cache, 'stream': stream}
+                'reasoning_effort': effort, 'max_tokens': 256, 'prefix_cache': cache, 'stream': stream}
         if stream:
             body['stream_options'] = {'include_usage': True, 'include_obfuscation': False}
         started = time.monotonic()
@@ -104,10 +105,11 @@ def main():
     suffix_warm = request('two-image-repeat', appended, 'green')
     assert cached(suffix_warm) >= cached(suffix), suffix_warm
 
-    # A large image spans a 2048-token chunk boundary; a changed prefix
+    # Place the image across a chunk boundary. The changed prefix
     # forces the first pass through its image-aware cold path.
+    context = 'Context. ' * (3822 if model == 'tencent/Hy4.1-flash' else 750)
     crossing = [{'role': 'system', 'content': marker + ' crossing'},
-                {'role': 'user', 'content': [{'type': 'text', 'text': 'Context. ' * 750},
+                {'role': 'user', 'content': [{'type': 'text', 'text': context},
                                             image(red, 1000, 900), question]}]
     request('image-across-chunk', crossing, 'red')
     cross_warm = request('image-across-chunk-repeat', crossing, 'red')

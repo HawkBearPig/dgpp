@@ -596,6 +596,7 @@ class PortabilityTest(unittest.TestCase):
             "local-inference-lab/Qwen3.8-Flash-Next-NVFP4": "qwen-3.8-flash-next_nvfp4-qad",
             "kaushikvira/Qwen3.8-Flash-Next-swift15-nvfp4-dgpp": "qwen-3.8-flash-next_nvfp4-swift15",
             "nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-NVFP4": "dory1.0-4b_nvfp4",
+            "tencent/Hy4.1-flash": "hy4.1-flash_bf16",
             "HawkBearPig/flint-FP8-NVFP4": "flint_fp8-nvfp4",
             "MiniMaxAI/MiniMax-M3.1-Flash": "minimax-m3.1-flash_nvfp4-mxfp8",
             "mistralai/NemoChonk-Flash-422B-A24B-Preview": "nemochonk-flash-422b-a24b-preview_mxfp4-bf16",
@@ -609,7 +610,7 @@ class PortabilityTest(unittest.TestCase):
             "HawkBearPig/Ergo-EXL3-3.23bpw": "ergo_exl3-3.23bpw",
             "Jerrith2/Ergo-EXL3-3.79bpw": "ergo_exl3-3.79bpw",
         }
-        # Families whose checkpoint ships no draft layer: their templates run
+        # Families without a supported draft path: their templates run
         # plain (the spec keys are refused by name at boot, not merely off) —
         # docs/dory_plan.md D4 for the Dory1.0-4B one, and the families
         # without a draft head (2026-10-22) keep MTP off the same way.
@@ -637,6 +638,12 @@ class PortabilityTest(unittest.TestCase):
             with self.subTest(path=path.name):
                 cfg = json.loads(path.read_text())
                 engine = cfg["engine"]
+                if cfg["model"] == "tencent/Hy4.1-flash":
+                    self.assertEqual(cfg["world_size"], 4)
+                    self.assertEqual(engine["bf16_weights"], "bf12")
+                    self.assertTrue(engine["mtp_schedule"] and engine["mtp_schedule_per_request"])
+                    self.assertEqual(engine["mtp_schedule_min_depth"], 0)
+                    self.assertLessEqual(engine["max_concurrency"] * (1 + engine["mtp_depth"]), 32)
                 drafter = bool(engine.get("dflash_model"))
                 if drafter:
                     self.assertFalse(engine["mtp"], "a drafter template replaces MTP, not both")

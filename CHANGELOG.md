@@ -3,6 +3,15 @@
 The history by milestone. `PLAN.md` has the milestones' exit gates;
 project procedures and design guidance live in `docs/`.
 
+## v0.4.16 — 2026-12-26
+
+- Add [Tencent Hy4.1-flash](docs/model_cards/Hy4.1-flash.md) on four Sparks,
+  including lossless BF12 weight storage, indexed and sliding attention,
+  Engram, images, reasoning, tool calls and adaptive DFly2.1 decoding.
+- Accept steering instructions in NemoChonk Flash and Nano chat histories.
+- Share staging work across peers during bulk all-gathers and fuse the
+  shared expert projection with accumulation during DeepSeek Flash prefill.
+
 ## v0.4.15 — 2026-12-22
 
 - Speed up [DeepSeek-V4.1-Flash-1214](docs/model_cards/DeepSeek-V4.1-Flash-1214.md)

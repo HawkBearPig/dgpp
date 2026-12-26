@@ -1,5 +1,11 @@
 # DGPP implementation status
 
+## Tencent Hy4.1-flash
+
+The [port plan](docs/hy41_flash_plan.md) covers checkpoint geometry,
+correctness gates and optimization evidence. The [model card](docs/model_cards/Hy4.1-flash.md)
+describes the four-rank deployment, resident weight formats and request contract.
+
 ## Four-rank Ergo collectives
 
 The two-lane flag transport pairs cooperative segments for long prefill.

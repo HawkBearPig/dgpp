@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(dgpp VERSION 0.4.15 LANGUAGES CXX)
+project(dgpp VERSION 0.4.16 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -403,6 +403,15 @@ add_library(dgpp_models_nemochonk STATIC
 target_include_directories(dgpp_models_nemochonk PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(dgpp_models_nemochonk PUBLIC dgpp_loaders dgpp_kernels CUDA::cudart)
 dgpp_set_common(dgpp_models_nemochonk)
+
+add_library(dgpp_models_hy41 STATIC
+  src/models/hy41/config.cpp
+  src/models/hy41/loader.cpp
+  src/models/hy41/prefill.cu)
+target_include_directories(dgpp_models_hy41 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(dgpp_models_hy41 PUBLIC dgpp_loaders CUDA::cudart dgpp_device_ranges dgpp_kernels)
+dgpp_set_common(dgpp_models_hy41)
+
 # Flint (2026-10-22, docs/flint_plan.md): the host-side config, binding
 # table and attention oracle.
 add_library(dgpp_models_flint STATIC
@@ -494,6 +503,21 @@ target_include_directories(dgpp_models_mimo_layers PUBLIC ${CMAKE_CURRENT_SOURCE
 target_link_libraries(dgpp_models_mimo_layers
   PUBLIC dgpp_models_mimo dgpp_models_mimo_loader dgpp_models_kv_pool dgpp_models_moe dgpp_models_glm dgpp_kernels CUDA::cudart)
 dgpp_set_common(dgpp_models_mimo_layers)
+
+add_library(dgpp_models_hy41_layers STATIC
+  src/models/hy41/attention.cu
+  src/models/hy41/dfly.cpp
+  src/models/hy41/dfly.cu
+  src/models/hy41/dfly_session.cpp
+  src/models/hy41/dfly_taps.cu
+  src/models/hy41/kernels.cu
+  src/models/hy41/projections.cu
+  src/models/hy41/forward.cpp
+  src/models/hy41/image_positions.cu
+  src/models/hy41/vision.cu
+  src/models/hy41/image_prefill.cpp)
+target_link_libraries(dgpp_models_hy41_layers PUBLIC dgpp_models_hy41 dgpp_models_shared dgpp_models_moe dgpp_models_glm)
+dgpp_set_common(dgpp_models_hy41_layers)
 
 # The Flint layers and model (docs/flint_plan.md §3): the sink-attention
 # kernels at qk 128, the BF16 dense MLP, SharedExpertMoeLayer's routed chain and
@@ -1093,7 +1117,7 @@ if(DGPP_ENABLE_IBV)
   target_link_libraries(dgpp_serve_app PRIVATE dgpp_models_glm_loader dgpp_models_qwen_layers dgpp_models_glm4_layers dgpp_models_glm_dsa_layers
                                              dgpp_models_dsv41_layers dgpp_models_dsv4_layers dgpp_models_mimo_layers
                                              dgpp_models_dory_layers dgpp_models_nemochonk
-                                             dgpp_models_flint_layers dgpp_models_ergo_layers dgpp_models_minimax_layers
+                                             dgpp_models_flint_layers dgpp_models_hy41_layers dgpp_models_ergo_layers dgpp_models_minimax_layers
                                              dgpp_models_inkling2_layers
                                              dgpp_models_glimmer
                                              dgpp_loaders dgpp_bus
@@ -1112,6 +1136,171 @@ if(DGPP_ENABLE_IBV)
     COMMENT "stamping dgpp_version.hpp")
   add_dependencies(dgpp_serve_app dgpp_version)
   target_include_directories(dgpp_serve_app PRIVATE ${CMAKE_BINARY_DIR}/generated)
+
+  # Only these standalone Hy4.1 diagnostics interpose on CUDA graphs.
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    # The diagnostics use the same serving entry point. Compile it
+    # once, keeping all instrumentation in the individual targets.
+    add_library(hy41_diagnostic_main OBJECT EXCLUDE_FROM_ALL apps/dgpp_serve.cpp)
+    target_link_libraries(hy41_diagnostic_main PRIVATE $<TARGET_PROPERTY:dgpp_serve_app,LINK_LIBRARIES>)
+    target_include_directories(hy41_diagnostic_main PRIVATE ${CMAKE_BINARY_DIR}/generated)
+    add_dependencies(hy41_diagnostic_main dgpp_version)
+    dgpp_set_common(hy41_diagnostic_main)
+    # The position experiment needs the host's exact greedy verdict before
+    # output clipping. Keep its override local to this entry point.
+    add_executable(hy41_spec_positions EXCLUDE_FROM_ALL apps/dgpp_serve.cpp tools/hy41/spec_positions.cpp)
+    target_link_libraries(hy41_spec_positions PRIVATE $<TARGET_PROPERTY:dgpp_serve_app,LINK_LIBRARIES>)
+    target_include_directories(hy41_spec_positions PRIVATE ${CMAKE_BINARY_DIR}/generated tools/hy41)
+    target_compile_definitions(hy41_spec_positions PRIVATE DGPP_HY41_POSITIONS)
+    add_dependencies(hy41_spec_positions dgpp_version)
+    dgpp_set_common(hy41_spec_positions)
+    set(hy41_probes graph_replay pipeline_replay phase_trace layer_replay route_replay wait_replay
+                    spec_wait spec_trace spec_replay spec_transport spec_progress spec_fill spec_windows
+                    spec_suffix spec_pair spec_staged spec_occupancy spec_hybrid_pair spec_calendar
+                    spec_stream spec_wire spec_wave spec_interval spec_critical spec_tiles spec_issue spec_fold)
+    if(TARGET CUDA::cupti)
+      list(APPEND hy41_probes spec_timeline spec_issue_trace spec_fold_trace)
+    endif()
+    foreach(replay IN LISTS hy41_probes)
+      set(source ${replay})
+      if(replay STREQUAL "wait_replay" OR replay STREQUAL "spec_wait")
+        set(source layer_replay)
+      elseif(replay MATCHES "^spec_(replay|timeline|transport|progress|fill|windows|suffix|pair|staged|occupancy|hybrid_pair|calendar|stream|wire|wave|interval|critical|tiles|issue|issue_trace|fold|fold_trace)$")
+        set(source spec_trace)
+      endif()
+      add_executable(hy41_${replay} EXCLUDE_FROM_ALL
+        $<TARGET_OBJECTS:hy41_diagnostic_main> tools/hy41/${source}.cu)
+      target_link_libraries(hy41_${replay} PRIVATE $<TARGET_PROPERTY:dgpp_serve_app,LINK_LIBRARIES>)
+      target_link_options(hy41_${replay} PRIVATE
+        "LINKER:--wrap=cudaGraphInstantiate,--wrap=cudaGraphLaunch,--wrap=cudaGraphExecDestroy")
+      dgpp_set_common(hy41_${replay})
+    endforeach()
+    # These replays inspect or replace the original two product grids.
+    # Keep their reference graph available after changing scalar dispatch.
+    add_library(hy41_serial_forward OBJECT EXCLUDE_FROM_ALL src/models/hy41/forward.cpp)
+    target_link_libraries(hy41_serial_forward PRIVATE dgpp_models_hy41_layers)
+    target_compile_definitions(hy41_serial_forward PRIVATE DGPP_HY41_SERIAL_EXPERTS)
+    dgpp_set_common(hy41_serial_forward)
+    # Use the executable's ordinary entry point and PIE flags for the
+    # uninstrumented control. No CUDA graph wrappers in either executable.
+    add_executable(hy41_serial_control EXCLUDE_FROM_ALL apps/dgpp_serve.cpp
+      $<TARGET_OBJECTS:hy41_serial_forward>)
+    target_link_libraries(hy41_serial_control PRIVATE $<TARGET_PROPERTY:dgpp_serve_app,LINK_LIBRARIES>)
+    target_include_directories(hy41_serial_control PRIVATE ${CMAKE_BINARY_DIR}/generated)
+    add_dependencies(hy41_serial_control dgpp_version)
+    dgpp_set_common(hy41_serial_control)
+    foreach(replay graph_replay pipeline_replay layer_replay route_replay wait_replay spec_wait
+                   spec_stream spec_wire spec_wave spec_interval spec_critical)
+      target_sources(hy41_${replay} PRIVATE $<TARGET_OBJECTS:hy41_serial_forward>)
+    endforeach()
+    target_compile_definitions(hy41_wait_replay PRIVATE DGPP_HY41_WAIT_REPLAY)
+    target_compile_definitions(hy41_spec_wait PRIVATE DGPP_HY41_WAIT_REPLAY DGPP_HY41_SPEC_WAIT)
+    target_compile_definitions(hy41_spec_replay PRIVATE DGPP_HY41_SPEC_REPLAY)
+    target_compile_definitions(hy41_spec_calendar PRIVATE DGPP_HY41_SPEC_REPLAY DGPP_HY41_CALENDAR)
+    target_compile_definitions(hy41_spec_stream PRIVATE DGPP_HY41_STREAM)
+    target_sources(hy41_spec_critical PRIVATE src/models/hy41/kernels.cu)
+    target_include_directories(hy41_spec_critical PRIVATE tools/hy41)
+    target_compile_definitions(hy41_spec_critical PRIVATE DGPP_HY41_CRITICAL)
+    target_sources(hy41_spec_interval PRIVATE src/models/hy41/attention.cu)
+    target_include_directories(hy41_spec_interval PRIVATE tools/hy41)
+    target_compile_definitions(hy41_spec_interval PRIVATE DGPP_HY41_INTERVAL)
+    # Real computation on the native speculative graph. Keep the original
+    # experts, network generations and verifier. No recorded senders.
+    add_library(hy41_tile_attention OBJECT EXCLUDE_FROM_ALL src/models/hy41/attention.cu)
+    target_link_libraries(hy41_tile_attention PRIVATE dgpp_models_hy41_layers)
+    target_include_directories(hy41_tile_attention PRIVATE tools/hy41)
+    target_compile_definitions(hy41_tile_attention PRIVATE DGPP_HY41_INTERVAL DGPP_HY41_TILES)
+    dgpp_set_common(hy41_tile_attention)
+    target_sources(hy41_spec_tiles PRIVATE $<TARGET_OBJECTS:hy41_tile_attention> src/net/bus_kernel.cu)
+    target_include_directories(hy41_spec_tiles PRIVATE tools/hy41)
+    target_compile_definitions(hy41_spec_tiles PRIVATE DGPP_HY41_INTERVAL DGPP_HY41_TILES)
+    target_sources(hy41_spec_issue PRIVATE $<TARGET_OBJECTS:hy41_tile_attention>)
+    target_compile_definitions(hy41_spec_issue PRIVATE DGPP_HY41_INTERVAL DGPP_HY41_ISSUE)
+    # Use exactly the same device code for timing, CUPTI and the
+    # adversarial receive check. The normal bus never compiles these grids.
+    add_library(hy41_fold_transport OBJECT EXCLUDE_FROM_ALL src/net/bus_kernel.cu)
+    target_include_directories(hy41_fold_transport PRIVATE tools/hy41)
+    target_link_libraries(hy41_fold_transport PRIVATE $<TARGET_PROPERTY:dgpp_serve_app,LINK_LIBRARIES>)
+    target_compile_definitions(hy41_fold_transport PRIVATE DGPP_HY41_FOLD)
+    dgpp_set_common(hy41_fold_transport)
+    foreach(probe IN ITEMS hy41_spec_fold hy41_spec_fold_trace)
+      if(TARGET ${probe})
+        target_sources(${probe} PRIVATE $<TARGET_OBJECTS:hy41_tile_attention> $<TARGET_OBJECTS:hy41_fold_transport>)
+        target_include_directories(${probe} PRIVATE tools/hy41)
+        target_compile_definitions(${probe} PRIVATE DGPP_HY41_INTERVAL DGPP_HY41_ISSUE DGPP_HY41_FOLD)
+      endif()
+    endforeach()
+    add_executable(hy41_fold_check EXCLUDE_FROM_ALL tools/hy41/fold_check.cpp $<TARGET_OBJECTS:hy41_fold_transport>)
+    target_link_libraries(hy41_fold_check PRIVATE dgpp_models_hy41_layers dgpp_bus)
+    dgpp_set_common(hy41_fold_check)
+    add_executable(hy41_paired_escapes EXCLUDE_FROM_ALL
+      tools/hy41/paired_escapes.cpp $<TARGET_OBJECTS:hy41_tile_attention>)
+    target_link_libraries(hy41_paired_escapes PRIVATE dgpp_models_hy41_layers)
+    dgpp_set_common(hy41_paired_escapes)
+    add_executable(hy41_residual_pair_check EXCLUDE_FROM_ALL
+      tools/hy41/residual_pair_check.cpp tools/hy41/residual_pair_check.cu $<TARGET_OBJECTS:hy41_tile_attention>)
+    target_link_libraries(hy41_residual_pair_check PRIVATE dgpp_models_hy41_layers)
+    dgpp_set_common(hy41_residual_pair_check)
+    add_executable(hy41_tile_test EXCLUDE_FROM_ALL
+      tests/cuda/hy41_projections_test.cpp $<TARGET_OBJECTS:hy41_tile_attention>)
+    target_link_libraries(hy41_tile_test PRIVATE dgpp_models_hy41_layers)
+    target_compile_definitions(hy41_tile_test PRIVATE DGPP_HY41_TILES)
+    dgpp_set_common(hy41_tile_test)
+    target_sources(hy41_spec_wave PRIVATE src/net/bus_kernel.cu)
+    target_compile_definitions(hy41_spec_wave PRIVATE DGPP_HY41_SPEC_REPLAY DGPP_HY41_WAVE)
+    target_sources(hy41_spec_wire PRIVATE src/net/bus_kernel.cu)
+    target_compile_definitions(hy41_spec_wire PRIVATE DGPP_HY41_STREAM DGPP_HY41_WIRE)
+    target_link_options(hy41_spec_wire PRIVATE
+      "LINKER:--wrap=_ZN4dgpp3net13CollectiveBus19graph_replay_finishEiPNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"
+      "LINKER:--wrap=_ZN4dgpp3net13CollectiveBus16graph_replay_armEPNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEi")
+    target_compile_definitions(hy41_spec_suffix PRIVATE DGPP_HY41_SUFFIX)
+    # Use the same instrumented kernels in the numerical fixture and live replay.
+    add_library(hy41_staged_attention OBJECT EXCLUDE_FROM_ALL src/models/hy41/attention.cu)
+    target_link_libraries(hy41_staged_attention PRIVATE dgpp_models_hy41_layers)
+    target_compile_definitions(hy41_staged_attention PRIVATE DGPP_HY41_STAGED_OUTPUT)
+    dgpp_set_common(hy41_staged_attention)
+    foreach(probe hy41_spec_staged hy41_spec_occupancy hy41_spec_hybrid_pair)
+      target_sources(${probe} PRIVATE $<TARGET_OBJECTS:hy41_staged_attention>)
+      target_compile_definitions(${probe} PRIVATE DGPP_HY41_SPEC_REPLAY DGPP_HY41_STAGED_OUTPUT)
+    endforeach()
+    target_compile_definitions(hy41_spec_occupancy PRIVATE DGPP_HY41_OCCUPANCY)
+    add_executable(hy41_staged_test EXCLUDE_FROM_ALL
+      tests/cuda/hy41_projections_test.cpp $<TARGET_OBJECTS:hy41_staged_attention>)
+    target_link_libraries(hy41_staged_test PRIVATE dgpp_models_hy41_layers)
+    target_compile_definitions(hy41_staged_test PRIVATE DGPP_HY41_STAGED_OUTPUT)
+    dgpp_set_common(hy41_staged_test)
+    # The gap callback supplies request boundaries for both ABBA controls.
+    foreach(probe hy41_spec_pair hy41_spec_hybrid_pair)
+      target_compile_definitions(${probe} PRIVATE DGPP_HY41_SPEC_PAIR)
+      target_link_options(${probe} PRIVATE "LINKER:--wrap=_ZNK4dgpp9Hy41Model15block_gaps_hostEi")
+    endforeach()
+    if(TARGET hy41_spec_timeline)
+      target_compile_definitions(hy41_spec_timeline PRIVATE DGPP_HY41_KERNEL_TRACE)
+      target_link_libraries(hy41_spec_timeline PRIVATE CUDA::cupti)
+      target_sources(hy41_spec_issue_trace PRIVATE $<TARGET_OBJECTS:hy41_tile_attention>)
+      target_compile_definitions(hy41_spec_issue_trace PRIVATE DGPP_HY41_INTERVAL DGPP_HY41_ISSUE DGPP_HY41_KERNEL_TRACE)
+      target_link_libraries(hy41_spec_issue_trace PRIVATE CUDA::cupti)
+      target_compile_definitions(hy41_spec_fold_trace PRIVATE DGPP_HY41_KERNEL_TRACE)
+      target_link_libraries(hy41_spec_fold_trace PRIVATE CUDA::cupti)
+    endif()
+    # Diagnostic-only build of the bus. The server links its ordinary
+    # static library without host post stamps or extra gather observations.
+    add_executable(hy41_dependency_trace EXCLUDE_FROM_ALL
+      $<TARGET_OBJECTS:hy41_diagnostic_main>)
+    target_compile_definitions(hy41_spec_progress PRIVATE DGPP_HY41_PROGRESS)
+    target_compile_definitions(hy41_spec_fill PRIVATE DGPP_HY41_PROGRESS DGPP_HY41_FILL)
+    # Only the phase-controlled reader needs an exchange activity word.
+    target_sources(hy41_spec_windows PRIVATE src/net/bus_kernel.cu)
+    target_compile_definitions(hy41_spec_windows PRIVATE DGPP_HY41_PROGRESS DGPP_HY41_FILL
+                                                         DGPP_HY41_WINDOWS)
+    foreach(probe IN ITEMS hy41_dependency_trace hy41_spec_transport hy41_spec_progress)
+      target_sources(${probe} PRIVATE src/net/collective_bus.cpp tools/hy41/dependency_trace.cu)
+      target_compile_definitions(${probe} PRIVATE DGPP_TP_TRACE)
+      target_include_directories(${probe} PRIVATE tools/hy41)
+    endforeach()
+    target_link_libraries(hy41_dependency_trace PRIVATE $<TARGET_PROPERTY:dgpp_serve_app,LINK_LIBRARIES>)
+    dgpp_set_common(hy41_dependency_trace)
+  endif()
   # The install layout (the versioned artifact, scripts/release.sh): the
   # binary finds the CUDA runtime it was built against beside itself, so
   # a node needs the driver, rdma-core, libnl, libstdc++ and (with video
@@ -1143,8 +1332,13 @@ if(DGPP_ENABLE_IBV)
     docs/model_cards/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw.md
     docs/model_cards/Muse-Glimmer-1.5-30B-NVFP4.md
     docs/model_cards/NemoChonk-Flash-422B-A24B-Preview.md
+    docs/model_cards/Hy4.1-flash.md
     docs/model_cards/NemoChonk-Nano-95B-A7B-Preview.md DESTINATION docs/model_cards)
   install(FILES docs/muse_glimmer_plan.md docs/deepseek_v41_avifenesh_plan.md
+    docs/hy41_flash_plan.md docs/hy41_attention.md docs/hy41_flash_native.md docs/hy41_flash_text.md docs/hy41_projection.md
+    docs/hy41_speculative.md docs/hy41_execution.md docs/hy41_critical.md docs/hy41_interval.md
+    docs/hy41_tiles.md docs/hy41_issue.md docs/hy41_fold.md docs/hy41_opening.md docs/hy41_distributed.md
+    docs/hy41_residual_pair.md docs/hy41_expert_reads.md docs/hy41_reader_overlap.md docs/hy41_indexed.md
     docs/nemochonk_nano_plan.md docs/benchmarks.md DESTINATION docs)
   install(FILES docs/experiments/flash-1214-spark-ds41f.md DESTINATION docs/experiments)
   install(FILES requirements-download.txt LICENSE DESTINATION .)
@@ -1157,6 +1351,8 @@ endif()
 
 enable_testing()
 add_executable(unit_tests
+  tests/unit/hy41_config_test.cpp
+  tests/unit/hy41_text_test.cpp
   tests/unit/window_pages_test.cpp
   tests/unit/disk_cache_test.cpp
   tests/unit/image_inputs_test.cpp
@@ -1246,7 +1442,7 @@ target_link_libraries(unit_tests PRIVATE CUDA::cudart dgpp_loaders dgpp_adapters
                                         dgpp_models_glm4
                                         dgpp_models_glm_dsa dgpp_models_dsv41 dgpp_models_dsv4 dgpp_models_mimo
                                         dgpp_models_dory dgpp_models_minimax dgpp_models_inkling2
-                                        dgpp_models_glm_dsa dgpp_models_dsv41 dgpp_models_dsv4 dgpp_models_mimo dgpp_models_flint dgpp_models_ergo
+                                        dgpp_models_glm_dsa dgpp_models_dsv41 dgpp_models_dsv4 dgpp_models_mimo dgpp_models_flint dgpp_models_hy41 dgpp_models_ergo
                                         dgpp_rope_scaling
                                         dgpp_net dgpp_serve Threads::Threads)
 target_compile_definitions(unit_tests PRIVATE DGPP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
@@ -1290,6 +1486,12 @@ add_test(NAME tokenizer_patterns_test
   COMMAND tokenizer_patterns_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/data)
 
 # Mistral-common v15 prompt fixtures on the real Tekken vocabulary.
+add_executable(hy41_prompt_test tests/host/hy41_prompt_test.cpp)
+target_link_libraries(hy41_prompt_test PRIVATE dgpp_serve dgpp_text Threads::Threads)
+dgpp_set_common(hy41_prompt_test)
+add_test(NAME hy41_prompt_test COMMAND hy41_prompt_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/hy41_prompt_goldens.jsonl)
+set_tests_properties(hy41_prompt_test PROPERTIES SKIP_RETURN_CODE 2)
+
 add_executable(nemochonk_test tests/host/nemochonk_test.cpp)
 target_link_libraries(nemochonk_test PRIVATE dgpp_models_nemochonk dgpp_serve dgpp_text Threads::Threads)
 dgpp_set_common(nemochonk_test)
@@ -2182,6 +2384,54 @@ set_tests_properties(glimmer_forward_generate PROPERTIES FIXTURES_SETUP glimmer_
 add_test(NAME glimmer_forward_reference
   COMMAND ${DSV41_PYTHON} ${CMAKE_CURRENT_SOURCE_DIR}/tests/cuda/glimmer_reference.py ${GLIMMER_FIXTURE})
 set_tests_properties(glimmer_forward_reference PROPERTIES FIXTURES_REQUIRED glimmer_outputs)
+
+add_executable(hy41_attention_test tests/cuda/hy41_attention_test.cu)
+target_link_libraries(hy41_attention_test PRIVATE dgpp_models_hy41_layers)
+dgpp_set_common(hy41_attention_test)
+add_test(NAME hy41_attention_test COMMAND hy41_attention_test)
+
+add_executable(hy41_dfly_test tests/cuda/hy41_dfly_test.cpp)
+target_link_libraries(hy41_dfly_test PRIVATE dgpp_models_hy41_layers)
+target_compile_definitions(hy41_dfly_test PRIVATE DGPP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+dgpp_set_common(hy41_dfly_test)
+add_test(NAME hy41_dfly_test COMMAND hy41_dfly_test)
+
+add_executable(hy41_kernels_test tests/cuda/hy41_kernels_test.cu)
+target_link_libraries(hy41_kernels_test PRIVATE dgpp_models_hy41_layers)
+dgpp_set_common(hy41_kernels_test)
+add_test(NAME hy41_binding_test COMMAND hy41_kernels_test --host)
+add_test(NAME hy41_kernels_test COMMAND hy41_kernels_test)
+
+add_executable(hy41_projections_test tests/cuda/hy41_projections_test.cpp)
+target_link_libraries(hy41_projections_test PRIVATE dgpp_models_hy41_layers)
+dgpp_set_common(hy41_projections_test)
+add_test(NAME hy41_projections_test COMMAND hy41_projections_test)
+set_tests_properties(hy41_projections_test PROPERTIES LABELS "gpu" RUN_SERIAL TRUE)
+
+add_executable(hy41_vision_test tests/cuda/hy41_vision_test.cpp)
+target_link_libraries(hy41_vision_test PRIVATE dgpp_models_hy41_layers)
+dgpp_set_common(hy41_vision_test)
+add_test(NAME hy41_vision_test COMMAND hy41_vision_test)
+
+add_executable(hy41_image_positions_test tests/cuda/hy41_image_positions_test.cpp)
+target_link_libraries(hy41_image_positions_test PRIVATE dgpp_models_hy41_layers)
+dgpp_set_common(hy41_image_positions_test)
+add_test(NAME hy41_image_positions_test COMMAND hy41_image_positions_test)
+
+add_executable(hy41_forward_test tests/cuda/hy41_forward_test.cpp)
+target_link_libraries(hy41_forward_test PRIVATE dgpp_models_hy41_layers Threads::Threads)
+target_compile_definitions(hy41_forward_test PRIVATE DGPP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+dgpp_set_common(hy41_forward_test)
+set(HY41_FIXTURE ${CMAKE_CURRENT_BINARY_DIR}/hy41_forward_fixture)
+add_test(NAME hy41_forward_fixture COMMAND hy41_forward_test --write-fixture ${HY41_FIXTURE})
+set_tests_properties(hy41_forward_fixture PROPERTIES FIXTURES_SETUP hy41_fixture)
+add_test(NAME hy41_forward_generate COMMAND ${DSV41_PYTHON} ${CMAKE_CURRENT_SOURCE_DIR}/tests/cuda/hy41_reference.py ${HY41_FIXTURE})
+set_tests_properties(hy41_forward_generate PROPERTIES FIXTURES_REQUIRED hy41_fixture FIXTURES_SETUP hy41_reference)
+foreach(_mode smoke reference decode dfly bf12)
+  add_test(NAME hy41_forward_${_mode} COMMAND hy41_forward_test --${_mode} ${HY41_FIXTURE})
+  set_tests_properties(hy41_forward_${_mode} PROPERTIES FIXTURES_REQUIRED hy41_fixture RUN_SERIAL TRUE)
+endforeach()
+set_tests_properties(hy41_forward_reference PROPERTIES FIXTURES_REQUIRED "hy41_fixture;hy41_reference")
 
 add_executable(flint_forward_test tests/cuda/flint_forward_test.cpp)
 target_include_directories(flint_forward_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/tests/cuda)
@@ -3541,6 +3791,9 @@ get_property(DGPP_ALL_TESTS DIRECTORY PROPERTY TESTS)
 foreach(_test IN LISTS DGPP_ALL_TESTS)
   set_tests_properties(${_test} PROPERTIES LABELS "gpu")
 endforeach()
+set_tests_properties(hy41_binding_test PROPERTIES LABELS "host")
+set_tests_properties(hy41_forward_fixture hy41_forward_generate PROPERTIES LABELS "fixture")
+set_tests_properties(hy41_prompt_test PROPERTIES LABELS "host;checkpoint")
 set_tests_properties(nemochonk_nano_forward_test PROPERTIES LABELS "gpu;checkpoint")
 set_tests_properties(nemochonk_layout_test kernel_sweep_test tokenizer_patterns_test word_cache_test bpe_test unit unit_tests http_server_test nvme_cache_test cache_storage_test serve_test serve_test_wake fabric_serve_test fabric_serve_test_wake scheduler_test shutdown_watchdog_test engine_watchdog_test
   qwen_yarn_fixture_test qwen_w4a4_plan_default qwen_w4a4_plan_mode_0 qwen_w4a4_plan_mode_1
@@ -3695,7 +3948,7 @@ set_tests_properties(mimo_native_mtp_test PROPERTIES LABELS "gpu" RUN_SERIAL TRU
 
 # Shared request lifetime and mixed execution across model architectures.
 add_executable(shared_prefill_test tests/cuda/shared_prefill_test.cpp tests/cuda/glm_tp_fixture.cpp)
-target_link_libraries(shared_prefill_test PRIVATE dgpp_models_glimmer dgpp_models_glm_loader dgpp_models_glm4_layers
+target_link_libraries(shared_prefill_test PRIVATE dgpp_models_hy41_layers dgpp_models_glimmer dgpp_models_glm_loader dgpp_models_glm4_layers
   dgpp_models_glm_dsa_layers dgpp_models_mimo_layers dgpp_models_qwen_layers
   dgpp_models_dsv4_layers dgpp_models_dsv41_layers dgpp_text CUDA::cudart Threads::Threads)
 dgpp_set_common(shared_prefill_test)
@@ -3753,7 +4006,7 @@ add_test(NAME minimax_scoring_probe COMMAND ${Python3_EXECUTABLE}
   ${CMAKE_CURRENT_SOURCE_DIR}/tests/cuda/minimax_scoring_probe.py
   --app $<TARGET_FILE:minimax_forward_check> --checkpoint-dir ${CMAKE_BINARY_DIR}/minimax_fixture)
 set_tests_properties(minimax_scoring_probe PROPERTIES FIXTURES_REQUIRED minimax_fixture LABELS "cuda")
-set_tests_properties(shared_prefill_test PROPERTIES FIXTURES_REQUIRED "minimax_fixture;glimmer_fixture")
+set_tests_properties(shared_prefill_test PROPERTIES FIXTURES_REQUIRED "minimax_fixture;glimmer_fixture;hy41_fixture")
 add_test(NAME minimax_forward_smoke COMMAND minimax_test --checkpoint-dir ${CMAKE_BINARY_DIR}/minimax_fixture --dump ${CMAKE_BINARY_DIR}/minimax_oracle)
 set_tests_properties(minimax_forward_smoke PROPERTIES FIXTURES_REQUIRED minimax_fixture FIXTURES_SETUP minimax_output LABELS "cuda")
 add_test(NAME minimax_native_forward_smoke COMMAND minimax_test --checkpoint-dir ${CMAKE_BINARY_DIR}/minimax_fixture

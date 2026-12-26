@@ -203,6 +203,21 @@ bool TcpConn::wait_readable(int timeout_ms) {
   return poll_one(&p, timeout_ms) == 1;
 }
 
+bool TcpConn::set_busy_poll_us(int us) {
+#if defined(__linux__) && defined(SO_BUSY_POLL)
+  return ::setsockopt(fd_, SOL_SOCKET, SO_BUSY_POLL, &us, sizeof(us)) == 0;
+#else
+  (void)us;
+  return false;
+#endif
+}
+
+bool TcpConn::peek_readable() const {
+  char b;
+  const auto n = ::recv(fd_, &b, 1, MSG_PEEK | MSG_DONTWAIT);
+  return n >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR);
+}
+
 bool TcpConn::peer_closed() const {
   if (fd_ < 0) return true;
   struct pollfd p{};

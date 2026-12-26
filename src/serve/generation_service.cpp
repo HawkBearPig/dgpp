@@ -69,7 +69,7 @@ using dgpp::text::ToolCallParser;
 
 // History kwargs are native template inputs, not aliases of one switch.
 bool is_history_kwarg(std::string_view name) {
-  return name == "preserve_thinking" || name == "preserve_reasoning" ||
+  return name == "preserve_thinking" || name == "preserved_thinking" || name == "preserve_reasoning" ||
          name == "clear_thinking" || name == "drop_thinking" ||
          name == "truncate_history_thinking";
 }
@@ -1206,6 +1206,19 @@ bool GenerationService::parse_chat(const dgpp::minijson::Value& body, PreparedRe
     for (size_t i = 0; i < tools->items().size(); ++i) {
       const auto& tool = tools->items()[i];
       const auto* type = tool.find("type");
+      if (markers_.grouped_calls()) {
+        // Hy4.1 hides deferred definitions from the prompt. The grammar
+        // would still offer those names without tool-search support.
+        for (const auto key : {"", "function", "custom"}) {
+          const auto* entry = *key ? tool.find(key) : &tool;
+          const auto* flag = entry ? optional_field(*entry, "defer_loading") : nullptr;
+          if (flag && (!flag->is_bool() || flag->as_bool())) {
+            const auto path = "tools[" + std::to_string(i) + "]" + (*key ? std::string(".") + key : "");
+            return refuse("deferred tool loading is not supported", path + ".defer_loading",
+                          "unsupported_parameter");
+          }
+        }
+      }
       if (!type || !type->is_string() || type->as_string() != "custom") { entries.push_back(tool); continue; }
       const std::string where = "tools[" + std::to_string(i) + "].custom";
       const auto* custom = tool.find("custom");
@@ -1675,7 +1688,7 @@ bool GenerationService::parse_chat(const dgpp::minijson::Value& body, PreparedRe
     } else {
       return refuse(where + " is not a knob of this template (it reads "
                     "enable_thinking / thinking, preserve_reasoning, "
-                    "native history controls (preserve_thinking / clear_thinking / "
+                    "native history controls (preserve_thinking / preserved_thinking / clear_thinking / "
                     "drop_thinking / truncate_history_thinking) and "
                     "reasoning_effort)",
                     where, "unsupported_parameter");

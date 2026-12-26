@@ -32,6 +32,9 @@
 #include "net/bus_types.hpp"
 #include "net/tcp.hpp"
 #include "net/verbs.hpp"
+#ifdef DGPP_TP_TRACE
+#include "dependency_trace.hpp"
+#endif
 
 namespace dgpp::net {
 
@@ -202,6 +205,9 @@ struct BusRequest {
 static std::atomic<int> g_live_buses{0};
 
 struct CollectiveBus::Impl {
+#ifdef DGPP_TP_TRACE
+  trace::Recorder trace_log;
+#endif
   struct SendSlot {
     uint32_t gen = 0;          // last generation posted into this slot
     uint32_t credit_seen = 0;  // last credit seq harvested from the cell
@@ -728,7 +734,8 @@ struct CollectiveBus::Impl {
       double peer_lag_us[kBusMaxPeers] = {};  // staging written -> peer gated
       double peer_land_us[kBusMaxPeers] = {};  // staging written -> the peer's row landed (write transport)
       uint64_t peer_land_n[kBusMaxPeers] = {};
-      double peer_first_us[kBusMaxPeers] = {};  // staging written -> the first warp proved the peer
+      double peer_first_us[kBusMaxPeers] = {};  // staging written -> first block finished the peer
+      uint64_t peer_first_n[kBusMaxPeers] = {};
 
       uint64_t peer_last[kBusMaxPeers] = {};  // times this peer arrived last
       // The gaps between consecutive claims in claim order (2026-09-19): the
@@ -1626,7 +1633,10 @@ struct CollectiveBus::Impl {
         t.peer_land_us[p] += landed;
         ++t.peer_land_n[p];
       }
-      if (c.gt_claim_first_neg[p] != 0) t.peer_first_us[p] += us(c.gt_stage, ~c.gt_claim_first_neg[p]);
+      if (c.gt_claim_first_neg[p] != 0) {
+        t.peer_first_us[p] += us(c.gt_stage, ~c.gt_claim_first_neg[p]);
+        ++t.peer_first_n[p];
+      }
       if (c.gt_claim[p] > c.gt_claim[last]) last = p;
     }
     if (c.gt_claim[last]) ++t.peer_last[last];
@@ -1704,8 +1714,10 @@ struct CollectiveBus::Impl {
                    std::to_string(static_cast<int>(t.peer_lag_us[p] / n)) + "us" +
                    (t.peer_land_n[p] != 0
                         ? " (landed " + std::to_string(static_cast<int>(t.peer_land_us[p] / static_cast<double>(t.peer_land_n[p]))) +
-                              "us min " + std::to_string(static_cast<int>(t.peer_land_min_us[p])) +
-                              "us, first proved " + std::to_string(static_cast<int>(t.peer_first_us[p] / static_cast<double>(t.peer_land_n[p]))) + "us)"
+                              "us min " + std::to_string(static_cast<int>(t.peer_land_min_us[p])) + "us)"
+                        : std::string()) +
+                   (t.peer_first_n[p] != 0
+                        ? " (first proved " + std::to_string(static_cast<int>(t.peer_first_us[p] / static_cast<double>(t.peer_first_n[p]))) + "us)"
                         : std::string()) +
                    " last " + std::to_string(t.peer_last[p]) + "x;";
     ::dgpp::logf(lvl, "graph window peers: rank {} (staging written -> peer "
@@ -1972,6 +1984,9 @@ struct CollectiveBus::Impl {
             return false;
           }
           lane.write_posts += wr_count;
+#ifdef DGPP_TP_TRACE
+          trace_log.posted(p, l);
+#endif
           lane.last_progress = Clock::now();
           ++lane.stats.posts;
           lane.stats.bytes_sent += part_bytes;
@@ -2038,6 +2053,11 @@ struct CollectiveBus::Impl {
       }
       if (graph.flight.posted_bits == all_peers_mask()) {
         last_gt_done = std::max(last_gt_done, cell->gt_done);
+#ifdef DGPP_TP_TRACE
+        if (partition)
+          trace_log.finish(graph.adopted_count, static_cast<int>(gen - graph.adopted_first), *cell,
+                           write_recs_of_cell(cell), elems, partition->gather, trailer_wait(elems));
+#endif
         accumulate_timeline(*tl, *cell, elems, partition);
         record_latency(BusMessageClass::kLatency,
                        elapsed_us(graph.flight.started_at));
@@ -2103,6 +2123,9 @@ struct CollectiveBus::Impl {
       // (bus_types.hpp). Signaled every 16th post per lane so the SQ
       // retires and errors surface.
       const auto post_t0 = Clock::now();
+#ifdef DGPP_TP_TRACE
+      trace_log.begin();
+#endif
       if (park_when_quiet) {
         // Whether a poll noticed the store, or the first pass after a park.
         engine_flight_posts.fetch_add(1, std::memory_order_relaxed);
@@ -2144,6 +2167,9 @@ struct CollectiveBus::Impl {
             return true;
           }
           ++lane.write_posts;
+#ifdef DGPP_TP_TRACE
+          trace_log.posted(p, l);
+#endif
           lane.last_progress = Clock::now();
           ++lane.stats.posts;
           lane.stats.bytes_sent += run_bytes;
@@ -3822,7 +3848,18 @@ bool CollectiveBus::start(std::string* error) {
   }
   // Before anything can spin: materialize the bus kernels (bus_kernel.hpp,
   // bus_preload_kernels — the lazy-loading deadlock).
-  if (const cudaError_t err = bus_preload_kernels(opt.profiling == BusProfiling::kDetailed); err != cudaSuccess) {
+#ifdef DGPP_TP_TRACE
+  if (opt.world_size != 4 || opt.lane_devices.size() != 2 ||
+      opt.latency_transport != BusLatencyTransport::kWrite || !opt.write_trailer_wait) {
+    *error = "dependency trace requires TP4 write on two rails";
+    return false;
+  }
+  impl.trace_log.init();
+  constexpr bool detailed = true;
+#else
+  const bool detailed = opt.profiling == BusProfiling::kDetailed;
+#endif
+  if (const cudaError_t err = bus_preload_kernels(detailed); err != cudaSuccess) {
     *error = std::string("bus kernel preload failed: ") +
              cudaGetErrorString(err);
     return false;
@@ -5012,6 +5049,9 @@ bool CollectiveBus::graph_replay_arm(std::string* error, int variant) {
       return false;
     }
     const int gens = shape.gens;
+#ifdef DGPP_TP_TRACE
+    if (impl.graph.live_windows == 0) impl.trace_log.anchor();
+#endif
     const uint64_t armed_gt = static_cast<uint64_t>(
         static_cast<int64_t>(monotonic_ns()) + impl.gt_offset_ns);
     if (impl.stage_held_ptr != nullptr) {
@@ -5398,6 +5438,11 @@ bool CollectiveBus::record_reduction_node(cudaStream_t capture_stream, const voi
   v.release_dependents =
       release_dependents && g_live_buses.load(std::memory_order_relaxed) == 1 ? 1 : 0;
 
+#ifdef DGPP_TP_TRACE
+  constexpr bool detailed = true;
+#else
+  const bool detailed = options_.profiling == BusProfiling::kDetailed;
+#endif
   const cudaError_t launch =
       (impl.flag_transport() || partition.width)
           ? launch_bus_allreduce_flag(
@@ -5405,7 +5450,7 @@ bool CollectiveBus::record_reduction_node(cudaStream_t capture_stream, const voi
                 static_cast<__nv_bfloat16*>(device_dst), static_cast<uint32_t>(bf16_elems),
                 &impl.graph_variant_cells(variant)[shape.gens],
                 impl.write_recs_of(variant, shape.gens), impl.graph.deadline_cycles,
-                capture_stream, options_.profiling == BusProfiling::kDetailed)
+                capture_stream, detailed)
       : impl.write_transport()
           ? launch_bus_allreduce_write(
                 v, options_.my_rank, static_cast<const __nv_bfloat16*>(device_src),
@@ -5606,6 +5651,9 @@ void CollectiveBus::stop() {
     impl.consumers_launched = false;
   }
 
+#ifdef DGPP_TP_TRACE
+  impl.trace_log.dump(options_.my_rank);
+#endif
   if (impl.gen_dump_file) {
     impl.flush_gen_dump();
     std::fclose(impl.gen_dump_file);

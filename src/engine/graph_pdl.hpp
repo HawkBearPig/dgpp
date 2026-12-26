@@ -39,7 +39,14 @@ struct EdgeStats {
 // Rewrites every kernel -> kernel dependency whose dependent carries the
 // wait into a programmatic edge (the dependent launches as the primary's
 // blocks exit). Non-kernel nodes and unlisted kernels keep plain edges.
-inline EdgeStats programmatic_edges(cudaGraph_t graph) {
+// A capture can reserve ordinary completion on both sides of a branch.
+// This keeps a speculative reader from occupying blocks on a busy fork
+// or delaying the other inputs to its join. All real dependencies remain.
+inline EdgeStats programmatic_edges(cudaGraph_t graph,
+                                    const std::vector<cudaGraphNode_t>& completion = {}) {
+  const auto ordinary = [&](cudaGraphNode_t node) {
+    return std::find(completion.begin(), completion.end(), node) != completion.end();
+  };
   EdgeStats st;
   size_t n = 0;
   DGPP_CUDA_OK(cudaGraphGetNodes(graph, nullptr, &n));
@@ -65,12 +72,14 @@ inline EdgeStats programmatic_edges(cudaGraph_t graph) {
     std::vector<cudaGraphEdgeData> data(nd);
     DGPP_CUDA_OK(cudaGraphNodeGetDependencies(node, deps.data(), data.data(), &nd));
     st.edges += static_cast<int>(nd);
+    if (ordinary(node)) continue;
     if (!ready(name)) {
       std::string s = name ? name : "?";
       if (std::find(st.unlisted.begin(), st.unlisted.end(), s) == st.unlisted.end()) st.unlisted.push_back(s);
       continue;
     }
     for (size_t i = 0; i < nd; ++i) {
+      if (ordinary(deps[i])) continue;
       const char* from_name = nullptr;
       if (!kernel_name(deps[i], &from_name)) continue;  // only kernel -> kernel edges
       if (data[i].type != cudaGraphDependencyTypeDefault) continue;
