@@ -1343,7 +1343,7 @@ if(DGPP_ENABLE_IBV)
     docs/hy41_residual_pair.md docs/hy41_expert_reads.md docs/hy41_reader_overlap.md docs/hy41_indexed.md
     docs/nemochonk_nano_plan.md docs/benchmarks.md DESTINATION docs)
   install(FILES docs/experiments/flash-1214-spark-ds41f.md DESTINATION docs/experiments)
-  install(FILES requirements-download.txt LICENSE DESTINATION .)
+  install(FILES requirements-download.txt LICENSE NOTICE DESTINATION .)
   install(FILES docs/dependencies.md docs/networking.md docs/vision.md DESTINATION docs)
   install(FILES docs/nvme-cache.md docs/configuration.md docs/prefix-cache.md DESTINATION docs)
   install(FILES docs/licenses/PCRE2.md docs/licenses/stb_image.md docs/licenses/simplewebp.md

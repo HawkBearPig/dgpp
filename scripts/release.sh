@@ -74,6 +74,7 @@ cmake --install "$BUILD" --prefix "$STAGE" >/dev/null
 (cd "$STAGE" && sha256sum -c --quiet MANIFEST.sha256)
 python3 "$STAGE/scripts/ring4_fabric.py" --help >/dev/null
 cmp "$ROOT/tools/ring4/roce_marker.c" "$STAGE/tools/ring4/roce_marker.c"
+cmp "$ROOT/NOTICE" "$STAGE/NOTICE"
 REPORTED=$("$STAGE/bin/dgpp-serve" --version)
 case "$REPORTED" in *"$VERSION"*) ;; *) echo "version mismatch: binary says '$REPORTED', stamp is $VERSION"; exit 1 ;; esac
 for lib in libcudart.so libcublas.so libcublasLt.so; do
