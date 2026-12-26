@@ -244,7 +244,10 @@ development headers. The systemd unit `dgpp-ring4` holds the setup on each
 node. If its marker process dies, the unit takes the routes and rules down,
 and queue pairs to the opposite node fail instead of losing frames quietly.
 The setup does not survive a reboot. Stop DGPP before
-`scripts/ring4_fabric.py down`, which removes everything `up` added.
+`scripts/ring4_fabric.py down --map ring.json`. The unit records its additions
+in `/run/dgpp-ring4-owned.json`. Cleanup checks the filter handles and route
+metrics so a failed start leaves existing rules and routes alone. If a removal
+fails, run `down` again after correcting the reported error.
 
 The derived bulk pace is 28.3 Gb/s per queue pair, as on one lane. It allows
 for both lanes of a pair taking the same way round. `status` shows the frames

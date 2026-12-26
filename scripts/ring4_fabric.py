@@ -33,6 +33,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import select
 import shlex
 import signal
@@ -43,6 +44,9 @@ import time
 
 UNIT = "dgpp-ring4"
 HOME = Path("/var/lib/dgpp-ring4")  # /run is mounted noexec on some systems
+# A plan survives reboot, ownership of live network objects does not.
+OWNED = Path("/run/dgpp-ring4-owned.json")
+LOCK = Path("/run/lock/dgpp-ring4.lock")
 MARKED = "0x88b5"  # the EtherType tools/ring4/roce_marker.c sets
 PREFERENCE = 48100  # tc rule preferences of this tool: 48100 to 48107
 RANKS = range(4)
@@ -216,28 +220,93 @@ def ingress(dev, *options):
 
 
 def rule_command(verb, rule):
-    return ["tc", "filter", verb, "dev", rule["dev"], "ingress", "protocol", MARKED, "pref", str(rule["pref"])]
+    return ["tc", "filter", verb, "dev", rule["dev"], "ingress", "protocol", MARKED,
+            "pref", str(rule["pref"]), "handle", str(rule["handle"]), "flower"]
 
 
-def clean(plan):
-    """Remove what hold() may have left behind. Safe to repeat."""
-    left = []
+def save_owned(owned):
+    """Publish only successful additions to ExecStopPost and down."""
+    if any(owned.values()):
+        temp = OWNED.with_suffix(".tmp")
+        temp.write_text(json.dumps(owned))
+        temp.replace(OWNED)
+    else:
+        OWNED.unlink(missing_ok=True)
+
+
+def remove_route(route):
+    dest, _, gateway, _, dev, _, source, _, metric = route
+    routes = json.loads(run(["ip", "-j", "route", "show", "exact", dest]))
+    if any(r.get("metric") == int(metric) and r.get("dev") == dev and
+           r.get("gateway") == gateway and r.get("prefsrc") == source for r in routes):
+        run(["ip", "route", "del", *route])
+
+
+def remove_rule(rule):
+    if any(matches(rule, r) for r in ingress(rule["dev"])):
+        run(rule_command("del", rule))
+
+
+def remove_clsact(dev):
+    if (any(q.get("kind") == "clsact" for q in qdiscs(dev)) and not ingress(dev)
+            and not json.loads(run(["tc", "-j", "filter", "show", "dev", dev, "egress"]) or "[]")):
+        run(["tc", "qdisc", "del", "dev", dev, "clsact"])
+
+
+def clean(owned):
+    """Undo this run's additions. Keep failed removals for the next cleanup."""
+    errors = []
+    for kind, remove in (("routes", remove_route), ("rules", remove_rule), ("clsact", remove_clsact)):
+        for item in owned[kind][:]:
+            if kind == "clsact" and any(rule["dev"] == item for rule in owned["rules"]):
+                continue  # retry after the failed filter removal
+            try:
+                remove(item)
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                errors.append(str(error))
+                continue
+            owned[kind].remove(item)
+            save_owned(owned)
+    if errors:
+        raise ValueError("\n".join(errors))
+
+
+def matches(rule, entry):
+    return (entry.get("pref") == rule["pref"] and entry.get("kind") == "flower"
+            and entry.get("options", {}).get("handle") == rule["handle"])
+
+
+def qdiscs(dev):
+    return json.loads(run(["tc", "-j", "qdisc", "show", "dev", dev]))
+
+
+def install(plan, owned):
     for route in plan["routes"]:
-        subprocess.run(["ip", "route", "del", *route], capture_output=True, timeout=30)
         if run(["ip", "route", "show", "exact", route[0]]).strip():
-            left.append(f"route {route[0]}")
+            raise ValueError(f"a route to {route[0]} already exists; it is not this tool's to replace")
     for rule in plan["rules"]:
-        subprocess.run(rule_command("del", rule), capture_output=True, timeout=30)
-    for dev in sorted({rule["dev"] for rule in plan["rules"]}):
-        rules = ingress(dev)
-        left += [f"{dev} tc rule {r['pref']}" for r in rules if r.get("pref") in [p["pref"] for p in plan["rules"]]]
-        # Ours to remove only if hold() added it and nobody else has used it since.
-        note = HOME / f"clsact-{dev}"
-        if note.exists() and not rules and not json.loads(run(["tc", "-j", "filter", "show", "dev", dev, "egress"]) or "[]"):
-            run(["tc", "qdisc", "del", "dev", dev, "clsact"])
-            note.unlink()
-    if left:
-        raise ValueError("still present: " + ", ".join(left))
+        if any(r.get("pref") == rule["pref"] for r in ingress(rule["dev"])):
+            raise ValueError(f"{rule['dev']}: tc preference {rule['pref']} is already in use")
+
+    # A fresh handle and route metric distinguish our entries from replacements
+    # installed at the same preference or destination during the unit's lifetime.
+    for entry in plan["rules"]:
+        dev = entry["dev"]
+        if not any(q.get("kind") in ("clsact", "ingress") for q in qdiscs(dev)):
+            run(["tc", "qdisc", "add", "dev", dev, "clsact"])
+            owned["clsact"].append(dev)
+            save_owned(owned)
+        rule = dict(entry, handle=secrets.randbelow(2**31 - 1) + 1)
+        run([*rule_command("add", rule), "skip_sw", *rule["match"], *rule["action"]])
+        owned["rules"].append(rule)
+        save_owned(owned)
+        if not any(matches(rule, r) and r["options"].get("in_hw") for r in ingress(dev)):
+            raise ValueError(f"{dev}: the card did not take forwarding rule {rule['pref']}")
+    for entry in plan["routes"]:
+        route = [*entry, "metric", str(secrets.randbelow(2**31 - 1) + 1)]
+        run(["ip", "route", "add", *route])
+        owned["routes"].append(route)
+        save_owned(owned)
 
 
 def notify(state):
@@ -250,41 +319,38 @@ def notify(state):
 
 def hold(plan):
     """Set the node up, keep the marks alive, and undo everything on the way out."""
-    lock = open("/run/lock/dgpp-ring4.lock", "w")
-    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    if OWNED.exists():
+        raise ValueError("unfinished forwarding cleanup; run down first")
+    stopped = None
 
+    # Finish recording any in-progress addition before unwinding on SIGTERM.
     def stop(number, _frame):
-        raise SystemExit(0 if number == signal.SIGTERM else 1)
+        nonlocal stopped
+        stopped = number
 
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
-    for route in plan["routes"]:
-        if run(["ip", "route", "show", "exact", route[0]]).strip():
-            raise ValueError(f"a route to {route[0]} already exists; it is not this tool's to replace")
+    owned = {"routes": [], "rules": [], "clsact": []}
     marks = []
     try:
-        for rule in plan["rules"]:
-            if not any(q.get("kind") in ("clsact", "ingress") for q in json.loads(run(["tc", "-j", "qdisc", "show", "dev", rule["dev"]]))):
-                run(["tc", "qdisc", "add", "dev", rule["dev"], "clsact"])
-                (HOME / f"clsact-{rule['dev']}").touch()
-            if any(r.get("pref") == rule["pref"] for r in ingress(rule["dev"])):
-                raise ValueError(f"{rule['dev']}: tc preference {rule['pref']} is already in use")
-            run([*rule_command("add", rule), "handle", str(rule["pref"]), "flower", "skip_sw", *rule["match"], *rule["action"]])
-            if not any(r.get("pref") == rule["pref"] and r.get("options", {}).get("in_hw") for r in ingress(rule["dev"])):
-                raise ValueError(f"{rule['dev']}: the card did not take forwarding rule {rule['pref']}")
-        for route in plan["routes"]:
-            run(["ip", "route", "add", *route])
+        install(plan, owned)
         for mark in plan["marks"]:
+            if stopped:
+                break
             process = subprocess.Popen([str(HOME / "roce_marker"), *mark], stdout=subprocess.PIPE, text=True)
             marks.append(process)
             ready = select.select([process.stdout], [], [], 10)[0] and process.stdout.readline().strip()
             if ready != f"READY {mark[0]}":
                 raise ValueError(f"{mark[0]}: could not mark frames for {mark[2]}")
-        notify("READY=1")
-        print("forwarding is up", flush=True)
-        while all(process.poll() is None for process in marks):
+        if not stopped:
+            notify("READY=1")
+            print("forwarding is up", flush=True)
+        while not stopped:
+            if any(process.poll() is not None for process in marks):
+                raise ValueError("a marker process died; taking the forwarding down")
             time.sleep(0.5)
-        raise ValueError("a marker process died; taking the forwarding down")
+        if stopped != signal.SIGTERM:
+            raise SystemExit(1)
     finally:
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         signal.signal(signal.SIGINT, signal.SIG_IGN)
@@ -295,7 +361,7 @@ def hold(plan):
                 process.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 process.kill()
-        clean(plan)
+        clean(owned)
 
 
 # ---- from rank 0, over SSH ------------------------------------------------------
@@ -372,7 +438,7 @@ class Ring:
     def down(self):
         def stop(rank):
             self.ssh(rank, f"set -e; if systemctl is-active --quiet {UNIT}; then sudo -n systemctl stop {UNIT}; fi; "
-                     f"if test -e {HOME}/plan.json; then sudo -n python3 {HOME}/ring4_fabric.py clean; fi; sudo -n rm -rf {HOME}")
+                     f"if test -e {OWNED}; then sudo -n python3 {HOME}/ring4_fabric.py clean; fi; sudo -n rm -rf {HOME}")
         self.everywhere(stop)
 
     def status(self):
@@ -429,11 +495,16 @@ def main(argv=None):
     if argv[:1] == ["inspect"]:  # the parts a node runs for rank 0
         print(json.dumps(inspect(json.loads(argv[1]))))
         return 0
-    if argv in (["hold"], ["clean"], ["counters"]):
-        plan = json.loads((HOME / "plan.json").read_text())
-        result = {"hold": hold, "clean": clean, "counters": counters}[argv[0]](plan)
-        if result is not None:
-            print(json.dumps(result))
+    if argv == ["counters"]:
+        print(json.dumps(counters(json.loads((HOME / "plan.json").read_text()))))
+        return 0
+    if argv in (["hold"], ["clean"]):
+        with LOCK.open("w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if argv == ["hold"]:
+                hold(json.loads((HOME / "plan.json").read_text()))
+            elif OWNED.exists():
+                clean(json.loads(OWNED.read_text()))
         return 0
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("action", choices=("settings", "plan", "up", "verify", "status", "down"))

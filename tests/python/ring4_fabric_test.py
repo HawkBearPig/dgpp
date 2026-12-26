@@ -3,7 +3,9 @@ import copy
 import json
 from pathlib import Path
 import sys
+import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -127,6 +129,88 @@ class Ring4Fabric(unittest.TestCase):
     def test_the_plan_is_plain_data(self):
         plan = ring4.build_plan(self.nodes, self.inventories)
         self.assertEqual(json.loads(json.dumps(plan[1])), plan[1])
+
+
+class Cleanup(unittest.TestCase):
+    def setUp(self):
+        topology, inventories = example()
+        self.plan = ring4.build_plan(ring4.ring_nodes(topology), inventories)[0]
+        self.owned = {"routes": [], "rules": [], "clsact": []}
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        home = Path(tmp.name)
+        (home / "plan.json").write_text(json.dumps(self.plan))
+        state = patch.multiple(ring4, HOME=home, LOCK=home / "lock", OWNED=home / "owned")
+        state.start()
+        self.addCleanup(state.stop)
+
+    @patch.object(ring4, "run")
+    def test_conflict_and_stop_post_leave_existing_networking_alone(self, run):
+        pref = self.plan["rules"][1]["pref"]
+        for conflict in ("route", "rule"):
+            def show(cmd):
+                if cmd[0] == "ip":
+                    return "existing" if conflict == "route" else ""
+                return json.dumps([{"pref": pref}])
+            run.side_effect = show
+            with self.assertRaisesRegex(ValueError, "already"):
+                ring4.install(self.plan, self.owned)
+            ring4.clean(self.owned)
+            self.assertEqual(ring4.main(["clean"]), 0)
+            self.assertFalse(ring4.OWNED.exists())
+            self.assertTrue(all("show" in call.args[0] for call in run.call_args_list))
+
+    @patch.object(ring4, "run")
+    def test_failed_offload_removes_only_the_filter_that_was_added(self, run):
+        def state(cmd):
+            if cmd[0] == "ip":
+                return ""
+            if "qdisc" in cmd:
+                return '[{"kind":"clsact"}]'
+            if "show" in cmd:
+                return json.dumps([{"pref": r["pref"], "kind": "flower", "options": {"handle": r["handle"]}}
+                                   for r in self.owned["rules"]])
+            return ""
+        run.side_effect = state
+        with self.assertRaisesRegex(ValueError, "did not take"):
+            ring4.install(self.plan, self.owned)
+        rule, = self.owned["rules"]
+        self.assertEqual(json.loads(ring4.OWNED.read_text()), self.owned)
+        for _ in range(2):
+            self.assertEqual(ring4.main(["clean"]), 0)
+        deletes = [c.args[0] for c in run.call_args_list if "del" in c.args[0]]
+        self.assertEqual(deletes, [ring4.rule_command("del", rule)])
+        self.assertEqual(deletes[0][-3:], ["handle", str(rule["handle"]), "flower"])
+        self.assertFalse(ring4.OWNED.exists())
+
+    @patch.object(ring4, "run")
+    def test_replacements_survive_and_a_failed_delete_can_be_retried(self, run):
+        route, other = (entry + ["metric", "13"] for entry in self.plan["routes"])
+        rule = dict(self.plan["rules"][0], handle=14)
+        self.owned.update(routes=[route, other], rules=[rule], clsact=[rule["dev"]])
+        ring4.save_owned(self.owned)
+
+        def state(cmd):
+            if cmd[0] == "ip" and "show" in cmd:
+                entry = route if cmd[-1] == route[0] else other
+                return json.dumps([{"gateway": entry[2], "dev": entry[4], "prefsrc": entry[6],
+                                    "metric": 13 if entry == route else 42}])
+            if "qdisc" in cmd:
+                return '[{"kind":"clsact"}]'
+            if "show" in cmd:
+                return json.dumps([{"pref": rule["pref"], "kind": "flower", "options": {"handle": 45}}])
+            if cmd == ["ip", "route", "del", *route]:
+                raise ValueError("busy")
+            self.fail(f"unexpected deletion {cmd}")
+
+        run.side_effect = state
+        with self.assertRaisesRegex(ValueError, "busy"):
+            ring4.main(["clean"])
+        self.assertEqual(json.loads(ring4.OWNED.read_text()), {"routes": [route], "rules": [], "clsact": []})
+        run.side_effect = lambda cmd: "" if "del" in cmd else state(cmd)
+        self.assertEqual(ring4.main(["clean"]), 0)
+        run.assert_called_with(["ip", "route", "del", *route])
+        self.assertFalse(ring4.OWNED.exists())
 
 
 if __name__ == "__main__":
