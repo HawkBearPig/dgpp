@@ -523,11 +523,15 @@ registered as a single MR, holding send slots, completion cells, receive
 slots, doorbell and ack cells, credit staging, and a control cell. Bulk
 chunks are striped round-robin across the lanes; small messages use the
 lower-latency lane. Nodes cabled to each other without a switch cannot
-reach every peer through one device, so a single-lane world can name the
-device for a peer (`DGPP_ROCE_PEER_DEVICES`), and that peer's queue pairs
+reach every peer through one device, so a world can name the device for a
+peer on each lane (`DGPP_ROCE_PEER_DEVICES`), and that peer's queue pairs
 are created there instead of on the lane's device. Every rank recognises
 such a world in the rendezvous table, where a rank's endpoints carry more
-than one GID. On a 200 Gb/s link, the bus divides 85% of one PCIe function's
+than one GID. On a ring of four with both lanes, the cards between two
+opposite ranks forward their credits and short latency rows. The host
+between them relays their bulk stripes and the rows that put 40 KiB or more
+on a lane (`BulkRelay`): the sender's bulk queue pair ends there, and a
+thread sends each piece on to the destination when it has arrived whole. On a 200 Gb/s link, the bus divides 85% of one PCIe function's
 100 Gb/s share among the bulk queue pairs. A chain of four Sparks divides
 that budget among three peers on an end port. On a ring of four or five,
 the busiest cable carries the adjacent pair and two forwarded pairs per

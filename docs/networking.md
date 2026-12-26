@@ -106,8 +106,11 @@ such a node which device leads to which peer.
 Set it per node, inside `DGPP_NODE_OVERRIDES`. Each entry is
 `NODE=DEVICE[@GID]`: the other node as `DGPP_NODES` names it, the local
 verbs device that leads to it and, if you need to pin it, the RoCE-v2 GID
-index on that device. Peers that are not listed use the lane device. A node
-with this setting takes one lane.
+index on that device. Peers that are not listed use the lane device. With two
+lanes an entry names a device for each, in lane order:
+`NODE=DEVICE[@GID],DEVICE[@GID]`. The layouts below take one lane, because
+they use the second PCIe function of each port for forwarding.
+[A ring of four](#a-ring-of-four-on-both-lanes) can keep both.
 
 Four nodes cabled as a chain `a - b - c - d`, each node's second port to the
 next node's first. The end nodes have one cable and need no entry. Each
@@ -201,6 +204,61 @@ pace doubles from 14.2 to 28.3 Gb/s. The [five-node ring test](https://github.co
 saw few RoCE retransmits even with 4096-token prefill chunks. Three Sparks
 cabled in a triangle have a cable for every pair and need the setting but no
 forwarding. Nobody has run that yet.
+
+### A ring of four on both lanes
+
+`scripts/ring4_fabric.py` sets up the forwarding for four Sparks cabled
+`0 - 1 - 2 - 3 - 0` with RoCE left on everywhere, so both functions of each
+port stay lanes. It suits a ring that already carries another engine's
+two-lane traffic, with a subnet per cable and lane: no address changes and no
+driver reload. The sending card marks frames for the opposite node with
+another EtherType, so the card in between does not take them as its own. A
+`tc` rule there, run by the card, restores the EtherType and sends the frame
+out of the other port. The first lane of an opposite pair goes through one
+neighbour and the second lane through the other.
+
+The card forwards only the small transfers: credits, and decode collectives
+that put less than 40 KiB on a lane. Everything longer between opposite nodes
+goes through the memory of the host in between, where a thread receives each
+piece and sends it on (`src/net/bulk_relay.hpp`): the prefill boundary folds in
+256 KiB stripes, and the folds of larger decode batches in pieces of 32 KiB or
+more. The bus chooses this by itself on a ring of four with two lanes and needs
+no setting. Each node logs which ranks it passes on at startup, and how much it
+passed on when it stops. The thread polls a core of its own while traffic flows
+and sleeps after 100 ms without any. Either way every cable carries four bulk
+streams in each direction.
+
+Describe the ring in a node map (`sparknet topology example tp4-ring` from
+[dgx-spark-networking](https://github.com/christopherowen/dgx-spark-networking)
+prints one to edit). With no RDMA work running, on rank 0:
+
+```sh
+python3 scripts/ring4_fabric.py plan --map ring.json      # changes nothing
+python3 scripts/ring4_fabric.py up --map ring.json
+python3 scripts/ring4_fabric.py verify --map ring.json    # an RDMA ping on each forwarded route
+python3 scripts/ring4_fabric.py settings --map ring.json  # DGPP_NODES and DGPP_NODE_OVERRIDES for .env
+```
+
+Every node needs passwordless `sudo`, a C compiler and the rdma-core
+development headers. The systemd unit `dgpp-ring4` holds the setup on each
+node. If its marker process dies, the unit takes the routes and rules down,
+and queue pairs to the opposite node fail instead of losing frames quietly.
+The setup does not survive a reboot. Stop DGPP before
+`scripts/ring4_fabric.py down`, which removes everything `up` added.
+
+The derived bulk pace is 28.3 Gb/s per queue pair, as on one lane. It allows
+for both lanes of a pair taking the same way round. `status` shows the frames
+each card forwarded.
+
+The relay is there because the card's forwarding queues are short. At the
+driver's default depth (`hairpin_queue_size` 1024) one holds 64 KiB. A bulk
+stripe is 256 KiB and leaves its sender at line rate, and the folds of a decode
+batch with several requests are about as long. When two of them meet at a port,
+the queue overflows and RDMA has to send the lost frames again. A lower
+`engine.bulk_pace_gbps` spaces the stripes out but does not shorten them, so it
+does not help. `packet_seq_err` and `roce_adp_retrans` in
+`/sys/class/infiniband/*/ports/1/hw_counters` count the resends. They should
+stay still under load.
 
 ## Per-node differences
 

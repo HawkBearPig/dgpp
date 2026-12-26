@@ -125,6 +125,7 @@ struct CommonArgs {
   int bulk_slots = 16;
   size_t bulk_bytes = 262144;
   int timeout_ms = 5000;
+  dgpp::net::BusLatencyTransport transport = dgpp::net::BusLatencyTransport::kSend;  // of the recorded collectives
 };
 
 
@@ -146,6 +147,8 @@ BusOptions options_for(const CommonArgs& c, int my_rank,
   o.bulk_slot_bytes = c.bulk_bytes;
   o.completion_timeout_ms = c.timeout_ms;
   o.consumer_deadline_s = 60.0;
+  o.latency_transport = c.transport;
+  o.write_trailer_wait = c.transport == dgpp::net::BusLatencyTransport::kWrite;  // as dgpp-serve sets it
   return o;
 }
 
@@ -957,6 +960,8 @@ int main(int argc, char** argv) {
                  "flood, verification deferred)\n"
                  "  bus_check allreduce --peer HOST [--rank R] [--world N] "
                  "[--iters N] [--hold-ms N] [--graph-gens N]\n"
+                 "                        [--transport send|write|flag] (of the "
+                 "recorded collectives; --lat-bytes sizes them)\n"
                  "                        (rank 0 listens; every rank "
                  "reduces and verifies bitwise)\n"
                  "  bus_check selftest\n");
@@ -1048,6 +1053,12 @@ int main(int argc, char** argv) {
       if (!parse_long(val(), 0, 5, &n))
         args_ok = false;
       else c.rank = static_cast<int>(n);
+    } else if (a == "--transport") {
+      const std::string name = val();
+      if (name == "send") c.transport = dgpp::net::BusLatencyTransport::kSend;
+      else if (name == "write") c.transport = dgpp::net::BusLatencyTransport::kWrite;
+      else if (name == "flag") c.transport = dgpp::net::BusLatencyTransport::kFlag;
+      else args_ok = false;
     } else if (a == "--timeout-ms") {
       if (!parse_long(val(), 100, 600000, &n)) args_ok = false;
       else c.timeout_ms = static_cast<int>(n);

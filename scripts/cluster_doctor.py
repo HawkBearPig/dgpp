@@ -457,10 +457,11 @@ def probe(spec):
                 "verify these subnets connect corresponding lanes on every node"))
         # Without a switch a node may use another device for some peers; check those the same way.
         for entry in env.get("DGPP_ROCE_PEER_DEVICES", "").split():
-            rank, _, device = entry.partition("=")
-            device, _, index = device.partition("@")
-            record(f"RoCE {device} to rank {rank}", *roce_device_check(
-                device, index or None, f"verify this device reaches rank {rank}"))
+            rank, _, ways = entry.partition("=")
+            for way in ways.split(","):
+                device, _, index = way.partition("@")
+                record(f"RoCE {device} to rank {rank}", *roce_device_check(
+                    device, index or None, f"verify this device reaches rank {rank}"))
     binary = spec.get("binary")
     if binary:
         binary = os.path.expanduser(binary)

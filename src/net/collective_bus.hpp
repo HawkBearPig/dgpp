@@ -67,7 +67,8 @@ struct BusOptions {
   std::vector<std::string> lane_devices = configured_lane_devices();
   // Without a switch, one device may not reach every peer. This says which
   // device to use for the peers that need another one, as
-  // "RANK=DEVICE[@GID] ..." (PeerDevice in site_options.hpp). One lane only.
+  // "RANK=DEVICE[@GID][,DEVICE[@GID]] ..." with a device for each lane
+  // (PeerDevice in site_options.hpp).
   std::string peer_devices = configured_peer_devices();
 
   // Rendezvous: rank 0 listens on `rendezvous_port`; every other rank
@@ -200,6 +201,10 @@ struct BusStats {
   // flights (the breaker in engine_loop). It polls during flights from
   // then on.
   bool engine_flight_parks_off = false;
+  // What this host passed on between its two neighbours on a two-lane ring
+  // of four (BulkRelay): bulk stripes, and pieces of the longer latency rows.
+  uint64_t relayed_stripes = 0;
+  uint64_t relayed_rows = 0;
 };
 
 struct BusSendResult {

@@ -108,7 +108,8 @@ constexpr uint32_t kBusGoMagic = 0x4f424744;        // 'DGBO' little-endian
 // (2026-10-19) appends the write ring to the slab layout.
 // Version 5 agrees the bulk segment shape and whether token-owned graph nodes are enabled.
 // Version 6 stripes a gather of one run per rank within the sender's run.
-constexpr uint8_t kBusExchangeVersion = 6;
+// Version 7 carries each endpoint's relay queue pair.
+constexpr uint8_t kBusExchangeVersion = 7;
 constexpr size_t kBusExchangeHeaderBytes = 32;
 constexpr size_t kBusExchangeLaneBytes = 48;
 constexpr size_t kBusMaxLanes = 2;
@@ -130,6 +131,9 @@ struct BusLaneEndpoint {
   uint8_t gid[16] = {};
   uint32_t rkey = 0;
   uint64_t slab_base = 0;  // NIC-visible address of our pinned slab
+  // A queue pair on this device through which the peer can hand us bulk
+  // traffic for another rank (BulkRelay), or 0.
+  uint32_t relay_qpn = 0;
 };
 
 // One rank's full endpoint set. `peers[peer_index][lane]` where peer_index
@@ -166,6 +170,31 @@ inline bool bus_world_is_split(const BusRankExchange* table, size_t world) {
   return false;
 }
 
+// The rank whose host passes on the bulk traffic of ranks a and b on `lane`
+// (BulkRelay), or -1 when their bulk queue pairs meet directly. Only a ring
+// of four with both lanes on every cable relays. The rank in between is the
+// one that both reach through the device they use for each other. A world
+// that offers no relay queue pairs has none.
+inline int bus_relay_rank(const BusRankExchange* table, size_t world, int a, int b, size_t lane) {
+  if (world != 4 || a == b) return -1;
+  for (size_t r = 0; r < world; ++r)
+    if (table[r].lane_count != 2 || lane >= table[r].lane_count) return -1;
+  const auto end = [&](int from, int to) -> const BusLaneEndpoint& {
+    return table[from].peers[bus_peer_index(to, from)][lane];
+  };
+  const auto same_device = [&](int from, int x, int y) {
+    return std::memcmp(end(from, x).gid, end(from, y).gid, 16) == 0;
+  };
+  int relay = -1;
+  for (int m = 0; m < static_cast<int>(world); ++m) {
+    if (m == a || m == b || !same_device(a, m, b) || !same_device(b, m, a)) continue;
+    if (relay >= 0) return -1;  // one device for everyone: a switch
+    relay = m;
+  }
+  if (relay < 0 || end(relay, a).relay_qpn == 0 || end(relay, b).relay_qpn == 0) return -1;
+  return relay;
+}
+
 // The most peers that one device of one rank carries, read off the
 // rendezvous table: a rank's endpoints with the same GID sit on the same
 // device. Behind a switch that is every peer. Nodes cabled to each other
@@ -200,7 +229,9 @@ inline size_t bus_busiest_device_peers(const BusRankExchange* table, size_t worl
 // Summing up to k = split_peers gives k * (k + 1) / 2, allowing either
 // route for each opposite pair. That is three on rings of four or five
 // (28.3 Gb/s) and six on a ring of six (14.2 Gb/s). A device with a single
-// peer paces as one of two.
+// peer paces as one of two. A second lane adds as many queue pairs again to
+// each cable and the other function's share of the port, so the pace is the
+// same with one lane or two, whichever way each lane goes round the ring.
 inline double bus_derived_bulk_pace_gbps(double port_gbps, int world, size_t lanes, size_t split_peers) {
   size_t split_cut = split_peers > 2 ? split_peers : 2;
   if (world >= 4 && split_peers >= 2 && split_peers < static_cast<size_t>(world - 1)) {
@@ -435,6 +466,34 @@ DGPP_BUS_HD inline int bus_write_lane_of(uint32_t chunks, int lanes, uint32_t ch
 // on both endpoints.
 bool bus_slab_layout(size_t lat_slots, size_t lat_slot_bytes, size_t bulk_slots,
                      size_t bulk_slot_bytes, BusSlabLayout* out);
+
+// A latency row that puts at least this much on a lane goes to an opposite
+// node through the relay, a shorter one through the card. The card is 5 to
+// 10 us faster, but its queue holds 64 KiB, and rows that meet there lose
+// frames that RDMA has to send again. Decode with one, four and eight streams
+// is equally fast with 24, 40 and 56 KiB here, and slower from 72 KiB on.
+constexpr size_t kBusRelayRowBytes = 40 * 1024;
+// The shortest piece a relayed row travels in: the relay sends the first ones
+// on while the rest arrive.
+constexpr uint32_t kBusRelayPieceBytes = 32 * 1024;
+// The piece length for a row of `bytes`: about eight pieces, at most one relay
+// slot each.
+inline uint32_t bus_relay_piece(uint32_t bytes, uint32_t slot_bytes) {
+  const uint32_t eighth = (bytes / 8 + 4095) / 4096 * 4096;
+  const uint32_t piece = eighth > kBusRelayPieceBytes ? eighth : kBusRelayPieceBytes;
+  return piece < slot_bytes ? piece : slot_bytes;
+}
+
+// What a relay is to do with a piece of a latency row it received (BulkRelay):
+// the WRITEs the sender would have posted to the destination itself. It
+// travels where a bulk pair has its doorbell, marked by immediate data.
+struct alignas(64) BusRelayRow {
+  uint32_t flag[4] = {};         // the arrival flag's cell (kBusWriteFlagBytes)
+  uint64_t remote_addr = 0;      // where the piece goes in the destination's slab
+  uint64_t flag_remote_addr = 0; // where the flag goes behind it, or 0 for none
+  uint32_t rkey = 0;             // the destination slab's key
+};
+static_assert(sizeof(BusRelayRow) == 64 && sizeof(BusRelayRow::flag) == kBusWriteFlagBytes);
 
 // The credit record that travels in the RDMA WRITE. Fields are published in
 // order (hash, slot) with `seq` last, so a reader that acquire-loads `seq`
