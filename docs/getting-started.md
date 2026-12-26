@@ -310,9 +310,11 @@ The first `world_size` entries in `DGPP_NODES` participate in the deployment.
 4. Match the **subnet order** across nodes. Lane 0 on each node must reach
    the other nodes' lane 0, and likewise for lane 1. Use the printed
    `DGPP_NODE_OVERRIDES` when device names or GID indices differ.
-5. Nodes cabled to each other without a switch take one lane, and each names
-   the device for the peers behind its other port. Discovery prints those
-   `DGPP_ROCE_PEER_DEVICES` entries from the nodes' host routes. See
+5. Nodes cabled to each other without a switch each name the device for the
+   peers behind their other port. Discovery prints those
+   `DGPP_ROCE_PEER_DEVICES` entries from the nodes' host routes. Such a
+   deployment takes one lane, except that four nodes in a ring can keep
+   [both](networking.md#a-ring-of-four-on-both-lanes). See
    [without a switch](networking.md#without-a-switch).
 
 Discovery does not change networking or test RDMA traffic. Failed nodes are

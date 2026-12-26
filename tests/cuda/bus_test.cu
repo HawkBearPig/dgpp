@@ -13,6 +13,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <memory>
 #include <random>
@@ -2155,6 +2157,163 @@ int allreduce_graph_rank_work(CollectiveBus& bus, int world, int my_rank,
   return failures;
 }
 
+// Alternate sizes on one bus without intervening SENDs or credits. If relay
+// posts count towards the latency queue's signal interval, every signal can
+// land on the bulk queue and the direct writes eventually exhaust the SQ.
+void mixed_relay_rows(CollectiveBus& bus, int rank, const std::vector<uint16_t>& want) {
+  const bool flag = g_transport == BusLatencyTransport::kFlag;
+  const size_t sizes[] = {flag ? 32768u : 4096u, flag ? 43008u : 65536u};
+  constexpr size_t batch = 32;
+  const size_t width = sizes[1];
+  std::vector<uint16_t> src, got(batch * width);
+  fill_rank_bf16(&src, width, rank);
+  cudaStream_t stream = nullptr;
+  uint16_t* data = nullptr;
+  DGPP_CUDA_OK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+  try {
+    DGPP_CUDA_OK(cudaMallocAsync(&data, (batch + 1) * width * 2, stream));
+    DGPP_CUDA_OK(cudaMemcpyAsync(data, src.data(), width * 2, cudaMemcpyHostToDevice, stream));
+    std::string error;
+    for (size_t first = 0; first < 4096; first += batch) {
+      for (size_t i = 0; i < batch; ++i)
+        if (!bus.allreduce_stream(stream, data, data + (i + 1) * width, sizes[i % 2], &error))
+          throw std::runtime_error(error);
+      if (!bus.allreduce_settle(30000, &error)) throw std::runtime_error(error);
+      DGPP_CUDA_OK(cudaMemcpyAsync(got.data(), data + width, got.size() * 2, cudaMemcpyDeviceToHost, stream));
+      DGPP_CUDA_OK(cudaStreamSynchronize(stream));
+      for (size_t i = 0; i < batch; ++i)
+        if (!std::equal(want.data(), want.data() + sizes[i % 2], got.data() + i * width))
+          throw std::runtime_error("mixed relay row mismatch at generation " + std::to_string(first + i + 1));
+    }
+  } catch (...) {
+    if (data) cudaFreeAsync(data, stream);
+    cudaStreamDestroy(stream);
+    throw;
+  }
+  DGPP_CUDA_OK(cudaFreeAsync(data, stream));
+  DGPP_CUDA_OK(cudaStreamDestroy(stream));
+}
+
+// Opposite ranks in this loopback layout connect the two local ports
+// directly for short rows. The configured IPv4 GIDs often belong to
+// different subnets. Use the ports' RoCE v2 link-local GIDs for this
+// scenario only when both are available.
+std::string loopback_gid(const std::string& device) {
+  const auto port = std::filesystem::path("/sys/class/infiniband") / device / "ports/1";
+  std::error_code ec;
+  for (const auto& entry : std::filesystem::directory_iterator(port / "gid_attrs/types", ec)) {
+    const auto index = entry.path().filename();
+    std::string type, gid;
+    std::getline(std::ifstream(entry.path()), type);
+    if (type != "RoCE v2") continue;
+    std::ifstream(port / "gids" / index) >> gid;
+    if (gid.starts_with("fe80:")) return "@" + index.string();
+  }
+  return {};
+}
+
+void scenario_ring_relay() {
+  // Four nodes in a ring on both lanes have no cable between opposite ranks,
+  // and the host between two of them passes on their bulk stripes and longer
+  // latency rows (BulkRelay). A loopback world has the same rendezvous table
+  // when the cables alternate between this node's two lane devices: every
+  // rank then reaches its two neighbours on a lane through different
+  // devices. An opposite pair goes by way of the lower rank's next neighbour
+  // on both lanes, so ranks 1 and 2 relay and ranks 0 and 3 do not. Both
+  // classes must stay bitwise, and a row below the cutoff must stay off the
+  // relay.
+  const std::vector<std::string> devices = base_options(0, 29916).lane_devices;
+  if (devices.size() < 2) {
+    DGPP_LOG_INFO("scenario ring_relay: skipped, this node has one lane device");
+    return;
+  }
+  const int world = 4;
+  const uint16_t port = 29916;
+  const auto first_gid = loopback_gid(devices[0]);
+  const auto second_gid = loopback_gid(devices[1]);
+  std::vector<std::string> endpoints{devices[0], devices[1]};
+  if (!first_gid.empty() && !second_gid.empty()) {
+    endpoints[0] += first_gid;
+    endpoints[1] += second_gid;
+  }
+  // Cable c joins ranks c and c + 1.
+  const auto cable = [](int a, int b) { return (a + 1) % 4 == b ? a : b; };
+  const auto ring = [&](int rank, BusOptions& o) {
+    o.write_trailer_wait = o.latency_transport == BusLatencyTransport::kWrite;
+    o.lane_devices.resize(2);
+    o.peer_devices.clear();
+    for (int peer = 0; peer < world; ++peer) {
+      if (peer == rank) continue;
+      o.peer_devices += (o.peer_devices.empty() ? "" : " ") + std::to_string(peer) + "=";
+      const int toward = (rank + 2) % 4 == peer ? std::min(rank, peer) + 1 : peer;
+      const int side = cable(rank, toward) % 2;
+      o.peer_devices += endpoints[side] + "," + endpoints[1 - side];
+    }
+  };
+
+  // The rank-order fold of every rank's pattern.
+  const auto folded = [](size_t elems) {
+    std::vector<float> sum(elems, 0.0f);
+    for (int r = 0; r < world; ++r) {
+      std::vector<uint16_t> src;
+      fill_rank_bf16(&src, elems, r);
+      for (size_t i = 0; i < elems; ++i) sum[i] += dgpp::net::bf16_to_f32(src[i]);
+    }
+    std::vector<uint16_t> out(elems);
+    for (size_t i = 0; i < elems; ++i) out[i] = dgpp::net::bf16_from_f32_rne(sum[i]);
+    return out;
+  };
+  const size_t bulk_elems = 262144 / 2 * 40 + 4098;
+  std::vector<uint16_t> bulk_want = folded(bulk_elems);
+
+  struct Case {
+    size_t elems;
+    bool relayed;  // whether a lane's share of the row reaches kBusRelayRowBytes
+  };
+  for (const Case& c : {Case{4096, false}, Case{65536, true}, Case{768000, true}}) {
+    const std::string name = std::to_string(c.elems) + " elements (" + transport_name() + ")";
+    auto buses = start_world(world, port, /*one_lane=*/false, /*rank0_pass_delay_us=*/0,
+                             std::max<size_t>(8192, c.elems * 2), /*rank0_flight_park_decoy=*/false, ring);
+    CHECK(!buses.empty(), "ring relay: the world failed to start");
+    if (buses.empty()) return;
+    std::vector<uint16_t> want = folded(c.elems);
+    // Several segments of the bulk class through every receive slot and
+    // staging bank, then recorded rows with eager and bulk collectives
+    // between the windows.
+    std::vector<std::thread> workers;
+    std::vector<int> rank_failures(static_cast<size_t>(world), 0);
+    for (int r = 0; r < world; ++r)
+      workers.emplace_back([&, r] {
+        const size_t i = static_cast<size_t>(r);
+        try {
+          if (c.elems == 65536) mixed_relay_rows(*buses[i], r, want);
+          distributed_gather_cases(*buses[i], r);
+        } catch (const std::exception& e) {
+          DGPP_LOG_ERROR("ring relay: rank {}: {}", r, e.what());
+          ++rank_failures[i];
+          return;
+        }
+        rank_failures[i] += allreduce_bulk_rank_work(*buses[i], world, r, bulk_elems, 2, &bulk_want);
+        rank_failures[i] += allreduce_graph_rank_work(*buses[i], world, r, c.elems, /*gens_per_step=*/12,
+                                                      /*replays=*/4, &want);
+      });
+    for (auto& t : workers) t.join();
+    for (auto& bus : buses) bus->quiesce();
+    for (int r = 0; r < world; ++r) {
+      const dgpp::net::BusStats stats = buses[static_cast<size_t>(r)]->stats();
+      const std::string who = "ring relay: rank " + std::to_string(r) + ", " + name;
+      CHECK(rank_failures[static_cast<size_t>(r)] == 0, who + " had collective failures");
+      const bool relays = r == 1 || r == 2;
+      CHECK((stats.relayed_stripes > 0) == relays,
+            who + " relayed " + std::to_string(stats.relayed_stripes) + " bulk stripes");
+      CHECK((stats.relayed_rows > 0) == (relays && c.relayed),
+            who + " relayed " + std::to_string(stats.relayed_rows) + " row pieces");
+    }
+    for (auto& bus : buses) bus->stop();
+    DGPP_LOG_INFO("scenario ring_relay: {} clean", name);
+  }
+}
+
 void scenario_allreduce_graph(int only_world = 0) {
   // The decode step (§6.2): capture the fixed launch sequence once,
   // replay it per step. Pins: bitwise vs the oracle and the eager
@@ -3191,6 +3350,30 @@ void scenario_idle_gap_collective() {
                 "idle gaps, clean");
 }
 
+void scenario_connect_barrier_failure() {
+  // Fail the initial receive posts after the common table is exchanged,
+  // on the listener and connector in turn. Neither end may report ready.
+  for (int bad : {0, 1}) {
+    BusOptions opts[] = {base_options(0, 29871), base_options(1, 29871)};
+    for (auto& opt : opts) {
+      opt.bulk_slots = 32;
+      opt.launch_consumers = false;
+    }
+    opts[bad].qp_depth = 1;
+    CollectiveBus head(opts[0]), peer(opts[1]);
+    std::string errors[2];
+    bool ready[2]{};
+    std::thread listener([&] { ready[0] = head.start(&errors[0]); });
+    ready[1] = peer.start(&errors[1]);
+    listener.join();
+    CHECK(!ready[0] && !ready[1], "a rank passed the barrier despite a failed receive post");
+    CHECK(errors[bad].find("post_recv") != std::string::npos, "expected a receive error, got " + errors[bad]);
+    CHECK(errors[1 - bad].find("barrier") != std::string::npos, "missing barrier error: " + errors[1 - bad]);
+    head.stop();
+    peer.stop();
+  }
+}
+
 void scenario_geometry_mismatch() {
   // Config errors must be legible over the rendezvous (roster precedent),
   // never a bare close or a hang.
@@ -3474,6 +3657,13 @@ int main(int argc, char** argv) {
     scenario_peer_devices();
     return g_failures == 0 ? 0 : 1;
   }
+  if (const char* f = std::getenv("DGPP_TEST_FILTER"); f && std::string(f) == "ring_relay") {
+    for (const auto transport : {BusLatencyTransport::kWrite, BusLatencyTransport::kFlag}) {
+      g_transport = transport;
+      scenario_ring_relay();
+    }
+    return g_failures == 0 ? 0 : 1;
+  }
   if (const char* f = std::getenv("DGPP_TEST_FILTER");
       f && std::string(f) == "collective_progress") {
     scenario_collective_progress();
@@ -3503,12 +3693,14 @@ int main(int argc, char** argv) {
     scenario_allreduce_graph();
     scenario_allreduce_graph_rows();
     scenario_allreduce_stream();
+    scenario_ring_relay();
   }
   g_transport = BusLatencyTransport::kSend;
   scenario_quiet_rounds(200, 1);
   scenario_flight_park_breaker();
   scenario_idle_gap_collective();
   scenario_geometry_mismatch();
+  scenario_connect_barrier_failure();
   scenario_stop_releases_waiters();
 
   DGPP_LOG_INFO("bus_test: {} failures", g_failures);

@@ -155,8 +155,16 @@ class PortabilityTest(unittest.TestCase):
                       "right=nic0 right=nic2"):
             with self.subTest(peers=peers), self.assertRaisesRegex(ValueError, "DGPP_ROCE_PEER_DEVICES for left"):
                 environments({"left": {"DGPP_ROCE_PEER_DEVICES": peers}})
-        with self.assertRaisesRegex(ValueError, "exactly one device"):
-            environments(overrides, DGPP_ROCE_DEVICES="nic1 nic3", DGPP_ROCE_GID_INDICES="5 5")
+        # A listed peer has a device for each lane, in lane order.
+        both = {"DGPP_ROCE_DEVICES": "nic1 nic3", "DGPP_ROCE_GID_INDICES": "5 5"}
+        self.assertEqual(environments({"left": {"DGPP_ROCE_PEER_DEVICES": "right=nic0@05,nic2 far=nic0,nic3@3"}},
+                                      **both)[1]["DGPP_ROCE_PEER_DEVICES"], "2=nic0@5,nic2 3=nic0,nic3@3")
+        for peers, site in ((overrides["head"], both), ({"DGPP_ROCE_PEER_DEVICES": "far=nic0,nic2"}, {})):
+            with self.subTest(peers=peers), self.assertRaisesRegex(ValueError, "a device for each lane"):
+                environments({"head": peers}, **site)
+        for peers in ("right=nic0,", "right=,nic0", "right=nic0,nic0@3", "right=nic0,nic2@256"):
+            with self.subTest(peers=peers), self.assertRaisesRegex(ValueError, "DGPP_ROCE_PEER_DEVICES for left"):
+                environments({"left": {"DGPP_ROCE_PEER_DEVICES": peers}}, **both)
         # The binary reads at most three digits of an index, so the launcher writes one spelling.
         self.assertEqual(environments({"left": {"DGPP_ROCE_PEER_DEVICES": "right=nic0@0005"}})[1]["DGPP_ROCE_PEER_DEVICES"],
                          "2=nic0@5")

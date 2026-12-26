@@ -69,7 +69,7 @@ size_t bus_rank_exchange_encode(const BusRankExchange& in, uint8_t* out,
       put_u32(&e[12], src.psn_bulk);
       std::memcpy(&e[16], src.gid, 16);
       put_u32(&e[32], src.rkey);
-      put_u32(&e[36], 0);
+      put_u32(&e[36], src.relay_qpn);
       put_u64(&e[40], src.slab_base);
     }
   }
@@ -112,6 +112,7 @@ bool bus_rank_exchange_decode(const uint8_t* in, size_t len,
       dst.psn_bulk = get_u32(&e[12]);
       std::memcpy(dst.gid, &e[16], 16);
       dst.rkey = get_u32(&e[32]);
+      dst.relay_qpn = get_u32(&e[36]);
       dst.slab_base = get_u64(&e[40]);
     }
   }

@@ -21,14 +21,17 @@
 #include <ctime>
 #include <deque>
 #include <fstream>
+#include <map>
 #include <mutex>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 
 #include "common/log.hpp"
 #include "common/cpu_wait.hpp"
 #include "common/cuda_wait.hpp"
+#include "net/bulk_relay.hpp"
 #include "net/bus_types.hpp"
 #include "net/tcp.hpp"
 #include "net/verbs.hpp"
@@ -227,6 +230,10 @@ struct CollectiveBus::Impl {
     std::unique_ptr<RcLane> lane;
     BusLaneEndpoint endpoint;      // ours, for the exchange table
     BusLaneEndpoint peer_endpoint;  // the peer's, learned from the table
+    // The rank whose host passes our bulk pairs on to this peer, or -1. The
+    // bulk queue pair then ends there, so credits take the latency one.
+    int relay_rank = -1;
+    size_t relay_row_limit = 0;  // zero keeps all rows on the latency queue pair
     uint32_t stage_lkey = 0;       // staging-block MR lkey on this lane's device
     std::vector<SendSlot> send[2];  // [latency, bulk]
     std::vector<RecvSlot> recv[2];
@@ -238,7 +245,7 @@ struct CollectiveBus::Impl {
     // before r would reorder the RQ and misalign the sender's cursor.
     uint32_t recycle_cursor[2] = {0, 0};
     size_t in_flight_count = 0;
-    uint64_t write_posts = 0;  // the one-sided transport's row WRITEs (signal cadence)
+    uint64_t write_posts = 0;  // latency queue only, relay completions retire the bulk queue
     // Bulk pacing: the earliest time the next bulk stripe may post on
     // this lane (BusOptions::bulk_pace_gbps).
     // The pace tick this lane last posted a bulk stripe in (bulk_tick_id).
@@ -255,7 +262,9 @@ struct CollectiveBus::Impl {
   BusOptions opt;
   BusSlabLayout layout{};
   std::vector<std::unique_ptr<VerbsDevice>> devices;  // the lane devices, then any per-peer ones
-  std::unordered_map<int, VerbsDevice*> peer_device;  // peer rank -> its own device, if it has one
+  std::map<std::pair<int, size_t>, VerbsDevice*> peer_device;  // (peer rank, lane) -> its own device, if any
+  // Passes bulk traffic on between the two neighbours on a two-lane ring of four.
+  std::unique_ptr<BulkRelay> relay;
   std::vector<int> peer_ranks;                       // ascending
   std::vector<std::vector<LaneState>> peers;         // [peer][lane]
 
@@ -1929,6 +1938,12 @@ struct CollectiveBus::Impl {
     return worked || flew;
   }
 
+  // Whether a generation whose lanes carry `run_bytes` each goes to this peer
+  // through the relay rather than the card between us.
+  static bool relays_row(const LaneState& lane, size_t run_bytes) {
+    return run_bytes >= kBusRelayRowBytes && run_bytes <= lane.relay_row_limit;
+  }
+
   template <bool Partitioned>
   bool post_flag_parts(uint32_t gen, uint32_t row, const uint8_t* src_row, uint32_t elems, uint32_t chunks,
                        int lanes, BusTokenPartition partition) {
@@ -1971,7 +1986,13 @@ struct CollectiveBus::Impl {
           const bool signaled = lane.write_posts % 16 + wr_count >= 16;
           const uint64_t remote = lane.lane->layout().write_row_remote_addr(lane.peer_endpoint.slab_base, row) + off;
           std::string error;
-          const bool posted = Partitioned
+          const bool relay_part = relays_row(lane, static_cast<size_t>(run) * kBusWriteChunkBytes);
+          const bool posted = relay_part
+              ? lane.lane->post_write_relayed(
+                    src_row + off, lane.stage_lkey, part_bytes, remote, gen,
+                    Partitioned ? 0 : lane.lane->layout().write_flag_remote_addr(lane.peer_endpoint.slab_base, row, s),
+                    lane.peer_endpoint.rkey, &error)
+              : Partitioned
               ? lane.lane->post_write(BusPool::kLatency, src_row + off, lane.stage_lkey, part_bytes, remote,
                                       lane.peer_endpoint.rkey, signaled, &error)
               : lane.lane->post_write_flagged(
@@ -1983,7 +2004,7 @@ struct CollectiveBus::Impl {
             graph_fail("graph row write failed: " + error);
             return false;
           }
-          lane.write_posts += wr_count;
+          if (!relay_part) lane.write_posts += wr_count;
 #ifdef DGPP_TP_TRACE
           trace_log.posted(p, l);
 #endif
@@ -2157,16 +2178,20 @@ struct CollectiveBus::Impl {
           const size_t off = static_cast<size_t>(run_begin) * kBusWriteChunkBytes;
           const uint32_t run_bytes = static_cast<uint32_t>(static_cast<size_t>(run_end - run_begin) * kBusWriteChunkBytes);
           const bool signaled = (lane.write_posts % 16) == 15;
+          const uint64_t remote = lane.lane->layout().write_row_remote_addr(lane.peer_endpoint.slab_base, row) + off;
           std::string error;
-          if (!lane.lane->post_write(
-                  BusPool::kLatency, src_row + off, lane.stage_lkey, run_bytes,
-                  lane.lane->layout().write_row_remote_addr(lane.peer_endpoint.slab_base, row) + off,
-                  lane.peer_endpoint.rkey, signaled, &error)) {
+          const bool relay_run = relays_row(lane, run_bytes);
+          const bool posted = relay_run
+              ? lane.lane->post_write_relayed(src_row + off, lane.stage_lkey, run_bytes, remote, 0, 0,
+                                              lane.peer_endpoint.rkey, &error)
+              : lane.lane->post_write(BusPool::kLatency, src_row + off, lane.stage_lkey, run_bytes, remote,
+                                      lane.peer_endpoint.rkey, signaled, &error);
+          if (!posted) {
             fail_lane(lane, error);
             graph_fail("graph row write failed: " + error);
             return true;
           }
-          ++lane.write_posts;
+          if (!relay_run) ++lane.write_posts;
 #ifdef DGPP_TP_TRACE
           trace_log.posted(p, l);
 #endif
@@ -2933,6 +2958,11 @@ struct CollectiveBus::Impl {
 
   bool poll_cqs() {
     bool worked = false;
+    // Without its relay this rank's world cannot finish a collective: fail
+    // here as well, not only on the two ranks that lost their queue pairs.
+    if (relay && relay->failed())
+      for (auto& peer_lanes : peers)
+        for (LaneState& lane : peer_lanes) fail_lane(lane, relay->error());
     ibv_wc wcs[kMaxPollPerCq];
     for (auto& peer_lanes : peers) {
       for (LaneState& lane : peer_lanes) {
@@ -3051,8 +3081,8 @@ struct CollectiveBus::Impl {
                 rs.expect_seq, ack->seq);
             std::string error;
             if (!rc.post_recv_pair(pool, slot, &error) ||
-                !rc.post_credit_write(pool, slot, rs.expect_seq,
-                                      lane.peer_endpoint, hash, &error)) {
+                !rc.post_credit_write(pool, slot, rs.expect_seq, lane.peer_endpoint, hash,
+                                      lane.relay_rank >= 0 ? BusPool::kLatency : pool, &error)) {
               fail_lane(lane, error);
               break;
             }
@@ -3215,6 +3245,34 @@ struct CollectiveBus::Impl {
     return true;
   }
 
+  // The next core for a polling thread of this process, or -1 when sysfs is
+  // unreadable: every online core with its max clock, fastest first (ties:
+  // the HIGHER index first — core 0's neighbourhood carries the interrupt
+  // load). Bus instances in one process (the loopback tests run a whole
+  // world in-process) take successive cores: four engines on one core is
+  // four spinners sharing a timeslice, and the 5 s collective watchdog
+  // measured exactly that (ctest -j4, 2026-09-02). A bus's relay thread
+  // takes one of its own the same way.
+  static int next_fast_cpu() {
+    std::vector<std::pair<long, int>> cores;  // (khz, cpu)
+    const long n = sysconf(_SC_NPROCESSORS_ONLN);
+    for (long c = 0; c < n; ++c) {
+      std::ifstream f("/sys/devices/system/cpu/cpu" + std::to_string(c) +
+                      "/cpufreq/cpuinfo_max_freq");
+      long khz = -1;
+      if (f >> khz) cores.emplace_back(khz, static_cast<int>(c));
+    }
+    if (cores.empty()) return -1;
+    std::sort(cores.begin(), cores.end(),
+              [](const auto& a, const auto& b) {
+                return a.first != b.first ? a.first > b.first
+                                          : a.second > b.second;
+              });
+    static std::atomic<unsigned> next_instance{0};
+    const unsigned i = next_instance.fetch_add(1, std::memory_order_relaxed);
+    return cores[i % cores.size()].second;
+  }
+
   // Pins the engine to one FAST core. The engine's poll loop IS the
   // handshake latency (staging seen -> post -> peer's payload), and the
   // GB10's two core classes differ by 40% in clock: an engine the
@@ -3224,34 +3282,8 @@ struct CollectiveBus::Impl {
   // wake-affine placement. DGPP_BUS_ENGINE_CPU=n overrides; an
   // unreadable sysfs leaves the thread unpinned.
   void pin_engine_thread() {
-    int cpu = -1;
-    if (const char* env = std::getenv("DGPP_BUS_ENGINE_CPU")) {
-      cpu = std::atoi(env);
-    } else {
-      // Every online core with its max clock, fastest first (ties: the
-      // HIGHER index first — core 0's neighbourhood carries the interrupt
-      // load). Bus instances in one process (the loopback tests run a
-      // whole world in-process) take successive cores: four engines on
-      // one core is four spinners sharing a timeslice, and the 5 s
-      // collective watchdog measured exactly that (ctest -j4, 2026-09-02).
-      std::vector<std::pair<long, int>> cores;  // (khz, cpu)
-      const long n = sysconf(_SC_NPROCESSORS_ONLN);
-      for (long c = 0; c < n; ++c) {
-        std::ifstream f("/sys/devices/system/cpu/cpu" + std::to_string(c) +
-                        "/cpufreq/cpuinfo_max_freq");
-        long khz = -1;
-        if (f >> khz) cores.emplace_back(khz, static_cast<int>(c));
-      }
-      if (cores.empty()) return;
-      std::sort(cores.begin(), cores.end(),
-                [](const auto& a, const auto& b) {
-                  return a.first != b.first ? a.first > b.first
-                                            : a.second > b.second;
-                });
-      static std::atomic<unsigned> next_instance{0};
-      const unsigned i = next_instance.fetch_add(1, std::memory_order_relaxed);
-      cpu = cores[i % cores.size()].second;
-    }
+    const char* env = std::getenv("DGPP_BUS_ENGINE_CPU");
+    const int cpu = env ? std::atoi(env) : next_fast_cpu();
     if (cpu < 0) return;
     cpu_set_t set;
     CPU_ZERO(&set);
@@ -3644,7 +3676,7 @@ struct CollectiveBus::Impl {
         return false;
       }
     }
-    install_table(table);
+    if (!install_table(table, error)) return false;
     // Connect barrier: no rank may post until EVERY rank's QPs are RTS
     // with receives posted (see kBusReadyMagic).
     for (size_t i = 0; i < conns.size(); ++i) {
@@ -3731,7 +3763,7 @@ struct CollectiveBus::Impl {
         return false;
       }
     }
-    install_table(table);
+    if (!install_table(table, error)) return false;
     if (!write_barrier_frame(conn, kBusReadyMagic)) {
       *error = "rendezvous: connect barrier READY write failed";
       return false;
@@ -3744,9 +3776,27 @@ struct CollectiveBus::Impl {
     return true;
   }
 
+  // Joins the neighbours this rank sits between, before the connect barrier.
+  bool install_relay(const std::vector<BusRankExchange>& table, std::string* error) {
+    if (!relay) return true;
+    const int world = static_cast<int>(table.size());
+    const auto end = [&](int from, int to, size_t lane) -> const BusLaneEndpoint& {
+      return table[static_cast<size_t>(from)].peers[bus_peer_index(to, from)][lane];
+    };
+    for (size_t l = 0; l < opt.lane_devices.size(); ++l)
+      for (int a = 0; a < world; ++a)
+        for (int b = a + 1; b < world; ++b)
+          if (bus_relay_rank(table.data(), table.size(), a, b, l) == opt.my_rank &&
+              !relay->splice(l, a, end(a, b, l), b, end(b, a, l), error))
+            return false;
+    return relay->start(next_fast_cpu(), error);
+  }
+
   // Connect every pool's QP from the distributed table, then post the
   // initial receive pairs — the full initial credit grant.
-  void install_table(const std::vector<BusRankExchange>& table) {
+  // On failure close the rendezvous without sending READY or GO. Peers
+  // must not start a collective with a missing lane or relay.
+  bool install_table(const std::vector<BusRankExchange>& table, std::string* error) {
     split_world = bus_world_is_split(table.data(), table.size());
     split_peers = split_world ? bus_busiest_device_peers(table.data(), table.size()) : 0;
     for (size_t p = 0; p < peer_ranks.size(); ++p) {
@@ -3756,6 +3806,19 @@ struct CollectiveBus::Impl {
       const size_t my_slot = bus_peer_index(opt.my_rank, peer_rank);
       for (size_t l = 0; l < peers[p].size(); ++l) {
         peers[p][l].peer_endpoint = peer_frame.peers[my_slot][l];
+        // The bulk queue pair meets the peer's, or the relay's port for us.
+        BusLaneEndpoint bulk_end = peers[p][l].peer_endpoint;
+        const int via = bus_relay_rank(table.data(), table.size(), opt.my_rank, peer_rank, l);
+        peers[p][l].relay_rank = via;
+        if (via >= 0) {
+          if (peers[p][l].lane->inline_cells(BusPool::kBulk))
+            peers[p][l].relay_row_limit = bus_relay_row_limit(layout.bulk_slot_bytes, layout.bulk_slots, opt.qp_depth);
+          const BusLaneEndpoint& port = table[static_cast<size_t>(via)].peers[bus_peer_index(opt.my_rank, via)][l];
+          bulk_end.qpn_bulk = port.relay_qpn;
+          bulk_end.psn_bulk = kQpPsn;
+          std::memcpy(bulk_end.gid, port.gid, sizeof(bulk_end.gid));
+          DGPP_LOG_INFO("bus: rank {} sends bulk to rank {} on lane {} through rank {}'s host", opt.my_rank, peer_rank, l, via);
+        }
         DGPP_LOG_DEBUG(
             "bus: rank {} lane {} <- peer {} table qpns lat={} bulk={}",
             opt.my_rank, l, peer_rank, peer_frame.peers[my_slot][l].qpn_lat,
@@ -3763,30 +3826,24 @@ struct CollectiveBus::Impl {
         for (int pool_i = 0; pool_i < 2; ++pool_i) {
           const BusPool pool =
               pool_i == 0 ? BusPool::kLatency : BusPool::kBulk;
-          std::string error;
-          if (!peers[p][l].lane->connect(pool, peer_frame.peers[my_slot][l],
-                                          &error))
-            fail_lane(peers[p][l], error);
+          const auto& endpoint = pool == BusPool::kBulk ? bulk_end : peers[p][l].peer_endpoint;
+          if (!peers[p][l].lane->connect(pool, endpoint, error)) {
+            *error = "connect rank " + std::to_string(peer_rank) + " lane " + std::to_string(l) + ": " + *error;
+            return false;
+          }
         }
       }
     }
     for (auto& peer_lanes : peers) {
       for (LaneState& lane : peer_lanes) {
-        if (lane.failed) continue;
-        std::string error;
-        for (int pool_i = 0; pool_i < 2 && !lane.failed; ++pool_i) {
-          const BusPool pool =
-              pool_i == 0 ? BusPool::kLatency : BusPool::kBulk;
-          for (uint32_t s = 0;
-               s < static_cast<uint32_t>(pool_slots(pool)) && !lane.failed;
-               ++s) {
-            if (!lane.lane->post_recv_pair(pool, s, &error))
-              fail_lane(lane, error);
-          }
+        for (const BusPool pool : {BusPool::kLatency, BusPool::kBulk}) {
+          for (uint32_t s = 0; s < static_cast<uint32_t>(pool_slots(pool)); ++s)
+            if (!lane.lane->post_recv_pair(pool, s, error)) return false;
         }
         lane.last_progress = Clock::now();
       }
     }
+    return install_relay(table, error);
   }
 };
 
@@ -3972,9 +4029,9 @@ bool CollectiveBus::start(std::string* error) {
       chosen = device.get();
       impl.devices.push_back(std::move(device));
     }
-    impl.peer_device[peer.rank] = chosen;
-    DGPP_LOG_INFO("bus: rank {} reaches rank {} through {} (GID index {})", opt.my_rank, peer.rank,
-                  chosen->name(), chosen->gid_index());
+    impl.peer_device[{peer.rank, peer.lane}] = chosen;
+    DGPP_LOG_INFO("bus: rank {} reaches rank {} on lane {} through {} (GID index {})", opt.my_rank,
+                  peer.rank, peer.lane, chosen->name(), chosen->gid_index());
   }
 
   impl.peer_ranks.clear();
@@ -4058,6 +4115,10 @@ bool CollectiveBus::start(std::string* error) {
   impl.peers.resize(impl.peer_ranks.size());
   for (auto& peer_lanes : impl.peers)
     peer_lanes.resize(opt.lane_devices.size());
+  // Four nodes cabled to each other on two lanes: offer every rank a way
+  // through this host. The rendezvous table tells which ones it takes.
+  if (opt.world_size == 4 && opt.lane_devices.size() == 2 && !impl.peer_device.empty())
+    impl.relay = std::make_unique<BulkRelay>(opt.bulk_slot_bytes);
   for (size_t p = 0; p < impl.peer_ranks.size(); ++p) {
     for (size_t l = 0; l < opt.lane_devices.size(); ++l) {
       Impl::LaneState& state = impl.peers[p][l];
@@ -4067,7 +4128,7 @@ bool CollectiveBus::start(std::string* error) {
       // per-peer device can carry the same name with another GID).
       for (auto& d : impl.devices)
         if (!dev && d->name() == opt.lane_devices[l]) dev = d.get();
-      if (const auto own = impl.peer_device.find(impl.peer_ranks[p]); own != impl.peer_device.end())
+      if (const auto own = impl.peer_device.find({impl.peer_ranks[p], l}); own != impl.peer_device.end())
         dev = own->second;
       std::string lane_error;
       state.lane = std::make_unique<RcLane>(*dev, impl.layout, opt.qp_depth,
@@ -4084,6 +4145,14 @@ bool CollectiveBus::start(std::string* error) {
         if (impl.devices[di].get() == dev)
           state.stage_lkey = impl.stage_mrs[di]->lkey;
       state.endpoint = state.lane->endpoint();
+      if (impl.relay) {
+        state.endpoint.relay_qpn = impl.relay->add_port(impl.peer_ranks[p], l, *dev, &lane_error);
+        if (state.endpoint.relay_qpn == 0) {
+          *error = "bulk relay port toward rank " + std::to_string(impl.peer_ranks[p]) + " lane " + std::to_string(l) +
+                   ": " + lane_error;
+          return false;
+        }
+      }
       DGPP_LOG_DEBUG("bus: rank {} peer {} lane {} my qpns lat={} bulk={}",
                      opt.my_rank, impl.peer_ranks[p], l,
                      state.endpoint.qpn_lat, state.endpoint.qpn_bulk);
@@ -4107,12 +4176,6 @@ bool CollectiveBus::start(std::string* error) {
     *error = rendezvous_error;
     return false;
   }
-  for (auto& peer_lanes : impl.peers)
-    for (auto& lane : peer_lanes)
-      if (lane.failed) {
-        *error = "bus bring-up failed on at least one lane (see log)";
-        return false;
-      }
   // Every rank sees the same peer counts, including ranks with no peer
   // device of their own. Account for forwarded traffic on the busiest
   // cable before the engine thread starts pacing bulk sends.
@@ -5717,6 +5780,8 @@ void CollectiveBus::stop() {
     impl.stage_block = nullptr;
   }
   impl.stage_held_ptr = nullptr;
+  // The neighbours may still be finishing through this host.
+  impl.relay.reset();
   impl.peers.clear();
   impl.devices.clear();
 }
@@ -5741,6 +5806,10 @@ BusStats CollectiveBus::stats() const {
   out.engine_flight_posts = impl.engine_flight_posts.load(std::memory_order_relaxed);
   out.engine_flight_post_wakes = impl.engine_flight_post_wakes.load(std::memory_order_relaxed);
   out.engine_flight_parks_off = impl.flight_parks_off.load(std::memory_order_relaxed);
+  if (impl.relay) {
+    out.relayed_stripes = impl.relay->stripes();
+    out.relayed_rows = impl.relay->rows();
+  }
   for (auto& peer_lanes : impl.peers)
     for (auto& lane : peer_lanes) out.lanes.push_back(lane.stats);
   return out;

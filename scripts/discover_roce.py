@@ -91,7 +91,7 @@ def selection(inventory, env):
     chosen = {"mode": "configured" if explicit else "automatic", "devices": devices,
               "gid_indices": indices or None}
     if env.get("DGPP_ROCE_PEER_DEVICES"):
-        # The resolved form: RANK=DEVICE[@GID], one entry a peer.
+        # The resolved form: RANK=DEVICE[@GID][,DEVICE[@GID]], one entry a peer.
         chosen["peer_devices"] = env["DGPP_ROCE_PEER_DEVICES"].split()
     return chosen
 
@@ -140,8 +140,9 @@ def print_report(report, nodes):
         if chosen["devices"]:
             print("  GID indices: " + (" ".join(chosen["gid_indices"]) if chosen["gid_indices"] else "automatic; candidates below"))
         for entry in chosen.get("peer_devices", []):
-            peer, _, device = entry.partition("=")
-            print(f"  Peer {nodes[int(peer)]}: through {device.replace('@', ', GID index ')}")
+            peer, _, ways = entry.partition("=")
+            print(f"  Peer {nodes[int(peer)]}: through " + " and ".join(
+                way.replace("@", ", GID index ") for way in ways.split(",")))
         if not rows:
             print("  No RDMA devices found. Check the driver and network setup.")
         for row in rows:

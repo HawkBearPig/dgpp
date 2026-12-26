@@ -322,12 +322,14 @@ def configure_roce(cfg, values, interactive):
         saved = chosen.get("DGPP_ROCE_PEER_DEVICES", "") or (discover_roce.peer_device_setting(found) if found else "")
         if len(cfg["nodes"]) > 2 and (saved or (uneven and len(rows) > len(devices))):
             peers = ask(f"{host}: a device for each peer the lane device does not reach, "
-                        "as NODE=DEVICE[@GID] (- for none)", saved or "-").split()
+                        "as NODE=DEVICE[@GID], with a comma and a second device on two lanes (- for none)",
+                        saved or "-").split()
             for entry in [] if peers == ["-"] else peers:
-                device, _, index = entry.partition("=")[2].partition("@")
-                if device not in rows or (index and index not in [str(gid["index"]) for gid in rows[device]["gids"]]):
-                    raise ValueError(f"{host}: '{entry}' must name a locally eligible device, "
-                                     "and a GID index from the inventory if it names one")
+                for way in entry.partition("=")[2].split(","):
+                    device, _, index = way.partition("@")
+                    if device not in rows or (index and index not in [str(gid["index"]) for gid in rows[device]["gids"]]):
+                        raise ValueError(f"{host}: '{entry}' must name locally eligible devices, "
+                                         "and GID indices from the inventory if it names any")
             chosen.pop("DGPP_ROCE_PEER_DEVICES", None)
             if peers != ["-"]:
                 chosen["DGPP_ROCE_PEER_DEVICES"] = " ".join(peers)
