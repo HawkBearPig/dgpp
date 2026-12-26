@@ -13,6 +13,7 @@
 #   lib/libcudart.so.13, lib/libcublas.so.13, lib/libcublasLt.so.13
 #                                 the CUDA runtime it was built against
 #   scripts/dgpp-cluster, scripts/site_env.py, scripts/serve_api_check.py
+#   scripts/ring4_fabric.py, tools/ring4/roce_marker.c
 #   .env.example                   shared site settings (never credentials)
 #   deploy/*.example.json          all model deployment templates
 #   deploy/*.example.conf          nginx and dedicated inference host examples
@@ -71,6 +72,8 @@ cmake --install "$BUILD" --prefix "$STAGE" >/dev/null
 # Verify before packing: the checksums, the version the binary reports, and
 # that the binary resolves the CUDA runtime from its own lib/.
 (cd "$STAGE" && sha256sum -c --quiet MANIFEST.sha256)
+python3 "$STAGE/scripts/ring4_fabric.py" --help >/dev/null
+cmp "$ROOT/tools/ring4/roce_marker.c" "$STAGE/tools/ring4/roce_marker.c"
 REPORTED=$("$STAGE/bin/dgpp-serve" --version)
 case "$REPORTED" in *"$VERSION"*) ;; *) echo "version mismatch: binary says '$REPORTED', stamp is $VERSION"; exit 1 ;; esac
 for lib in libcudart.so libcublas.so libcublasLt.so; do

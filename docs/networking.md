@@ -217,13 +217,14 @@ another EtherType, so the card in between does not take them as its own. A
 out of the other port. The first lane of an opposite pair goes through one
 neighbour and the second lane through the other.
 
-The card forwards only the small transfers: credits, and decode collectives
-that put less than 40 KiB on a lane. Everything longer between opposite nodes
-goes through the memory of the host in between, where a thread receives each
-piece and sends it on (`src/net/bulk_relay.hpp`): the prefill boundary folds in
-256 KiB stripes, and the folds of larger decode batches in pieces of 32 KiB or
-more. The bus chooses this by itself on a ring of four with two lanes and needs
-no setting. Each node logs which ranks it passes on at startup, and how much it
+The card forwards credits and decode collectives that put less than 40 KiB on
+a lane. The host between opposite nodes relays prefill stripes and longer
+decode rows. A thread receives each piece and sends it on
+(`src/net/bulk_relay.hpp`). If the bulk slots are too small for the queue
+to hold the outstanding pieces, the card forwards those rows directly.
+Both lanes must identify the same two opposite pairs before the bus enables
+the relay. Ordinary switched deployments keep their direct queue pairs.
+Each node logs which ranks it passes on at startup, and how much it
 passed on when it stops. The thread polls a core of its own while traffic flows
 and sleeps after 100 ms without any. Either way every cable carries four bulk
 streams in each direction.

@@ -527,11 +527,17 @@ reach every peer through one device, so a world can name the device for a
 peer on each lane (`DGPP_ROCE_PEER_DEVICES`), and that peer's queue pairs
 are created there instead of on the lane's device. Every rank recognises
 such a world in the rendezvous table, where a rank's endpoints carry more
-than one GID. On a ring of four with both lanes, the cards between two
+than one GID. The relay requires two disjoint opposite pairs on both
+lanes. Each pair must agree on its intermediate rank for each lane.
+On a ring of four with both lanes, the cards between two
 opposite ranks forward their credits and short latency rows. The host
 between them relays their bulk stripes and the rows that put 40 KiB or more
-on a lane (`BulkRelay`): the sender's bulk queue pair ends there, and a
-thread sends each piece on to the destination when it has arrived whole. On a 200 Gb/s link, the bus divides 85% of one PCIe function's
+on a lane (`BulkRelay`). The sender's bulk queue pair ends there, and a
+thread sends each piece on to the destination when it has arrived whole.
+The sender keeps a row on the latency queue if the relay would exceed
+the bulk send queue budget. Each queue retires its own writes.
+
+On a 200 Gb/s link, the bus divides 85% of one PCIe function's
 100 Gb/s share among the bulk queue pairs. A chain of four Sparks divides
 that budget among three peers on an end port. On a ring of four or five,
 the busiest cable carries the adjacent pair and two forwarded pairs per

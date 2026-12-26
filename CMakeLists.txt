@@ -1318,7 +1318,8 @@ if(DGPP_ENABLE_IBV)
             RENAME lib${_lib}.so.${CUDAToolkit_VERSION_MAJOR})
   endforeach()
   install(PROGRAMS scripts/dgpp-cluster scripts/serve_api_check.py scripts/vision_api_check.py
-                   scripts/vision_prefix_cache_check.py DESTINATION scripts)
+                   scripts/vision_prefix_cache_check.py scripts/ring4_fabric.py DESTINATION scripts)
+  install(FILES tools/ring4/roce_marker.c DESTINATION tools/ring4)
   install(PROGRAMS tools/dsv41_engram_tables.py DESTINATION tools)
   install(FILES scripts/site_env.py scripts/cluster_process.py scripts/cluster_doctor.py
     scripts/serve_client.py scripts/download_model.py scripts/cache_sync.py
