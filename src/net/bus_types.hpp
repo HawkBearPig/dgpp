@@ -176,23 +176,39 @@ inline bool bus_world_is_split(const BusRankExchange* table, size_t world) {
 // one that both reach through the device they use for each other. A world
 // that offers no relay queue pairs has none.
 inline int bus_relay_rank(const BusRankExchange* table, size_t world, int a, int b, size_t lane) {
-  if (world != 4 || a == b) return -1;
+  if (world != 4 || a < 0 || a >= 4 || b < 0 || b >= 4 || a == b || lane >= 2) return -1;
   for (size_t r = 0; r < world; ++r)
-    if (table[r].lane_count != 2 || lane >= table[r].lane_count) return -1;
-  const auto end = [&](int from, int to) -> const BusLaneEndpoint& {
-    return table[from].peers[bus_peer_index(to, from)][lane];
-  };
-  const auto same_device = [&](int from, int x, int y) {
-    return std::memcmp(end(from, x).gid, end(from, y).gid, 16) == 0;
-  };
-  int relay = -1;
-  for (int m = 0; m < static_cast<int>(world); ++m) {
-    if (m == a || m == b || !same_device(a, m, b) || !same_device(b, m, a)) continue;
-    if (relay >= 0) return -1;  // one device for everyone: a switch
-    relay = m;
+    if (table[r].lane_count != 2) return -1;
+
+  // A single pair can look like a two-hop route on a chain or behind a
+  // switch with a peer override. Require the same two disjoint opposite
+  // pairs on both lanes. At each end the neighbours use distinct ports,
+  // and the route to the far end must select the same neighbour.
+  int other[2], count = 0;
+  for (int r = 0; r < 4; ++r)
+    if (r != a && r != b) other[count++] = r;
+  int via = -1;
+  for (size_t l = 0; l < 2; ++l) {
+    const auto end = [&](int from, int to) -> const BusLaneEndpoint& {
+      return table[from].peers[bus_peer_index(to, from)][l];
+    };
+    const auto hop = [&](int from, int far, int left, int right) {
+      const auto* gid = end(from, far).gid;
+      const bool first = std::memcmp(gid, end(from, left).gid, 16) == 0;
+      const bool second = std::memcmp(gid, end(from, right).gid, 16) == 0;
+      if (first == second) return -1;
+      return first ? left : right;
+    };
+    const auto middle = [&](int x, int y, int left, int right) {
+      const int m = hop(x, y, left, right);
+      if (m < 0 || m != hop(y, x, left, right) || !end(m, x).relay_qpn || !end(m, y).relay_qpn) return -1;
+      return m;
+    };
+    const int m = middle(a, b, other[0], other[1]);
+    if (m < 0 || middle(other[0], other[1], a, b) < 0) return -1;
+    if (l == lane) via = m;
   }
-  if (relay < 0 || end(relay, a).relay_qpn == 0 || end(relay, b).relay_qpn == 0) return -1;
-  return relay;
+  return via;
 }
 
 // The most peers that one device of one rank carries, read off the

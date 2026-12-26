@@ -207,6 +207,45 @@ DGPP_TEST(bus_opposite_nodes_of_a_two_lane_ring_relay_through_the_one_between) {
         throw std::runtime_error("only a two-lane ring relays");
 }
 
+DGPP_TEST(bus_relay_requires_a_complete_ring_on_both_lanes) {
+  using namespace dgpp::net;
+  // All five partitions of three peers by local GID, independently for
+  // each of four ranks on each lane. Include switches, partial overrides,
+  // chains, and inconsistent routes across lanes.
+  constexpr uint8_t groups[5][3] = {{0, 0, 0}, {0, 0, 1}, {0, 1, 0}, {0, 1, 1}, {0, 1, 2}};
+  BusRankExchange ranks[4]{};
+  for (auto& rank : ranks) rank.lane_count = 2;
+  int valid = 0;
+  for (int layout = 0; layout < 390625; ++layout) {  // 5^8
+    int code = layout;
+    for (auto& rank : ranks)
+      for (size_t l = 0; l < 2; ++l) {
+        for (size_t p = 0; p < 3; ++p) {
+          rank.peers[p][l].gid[15] = groups[code % 5][p];
+          rank.peers[p][l].relay_qpn = static_cast<uint32_t>(1 + p);
+        }
+        code /= 5;
+      }
+    int pairs = 0;
+    bool used[4]{};
+    for (int a = 0; a < 4; ++a)
+      for (int b = a + 1; b < 4; ++b) {
+        const int first = bus_relay_rank(ranks, 4, a, b, 0);
+        const int second = bus_relay_rank(ranks, 4, a, b, 1);
+        if (first < 0 && second < 0) continue;
+        if (first < 0 || second < 0 || used[a] || used[b] ||
+            first != bus_relay_rank(ranks, 4, b, a, 0) || second != bus_relay_rank(ranks, 4, b, a, 1))
+          throw std::runtime_error("inconsistent or overlapping relay pairs");
+        used[a] = used[b] = true;
+        ++pairs;
+      }
+    if (pairs == 1) throw std::runtime_error("partial topology enabled the relay");
+    if (pairs == 2) ++valid;
+  }
+  // Three matchings, with two possible intermediates per pair and lane.
+  if (valid != 3 * 2 * 2 * 2 * 2) throw std::runtime_error("unexpected number of two-lane rings");
+}
+
 DGPP_TEST(bus_relayed_rows_travel_in_pieces_that_fit_a_slot) {
   using dgpp::net::bus_relay_piece;
   constexpr uint32_t slot = 262144;
