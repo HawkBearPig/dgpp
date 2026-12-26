@@ -219,6 +219,27 @@ DGPP_TEST(bus_relayed_rows_travel_in_pieces_that_fit_a_slot) {
   if (bus_relay_piece(1690624, 65536) != 65536) throw std::runtime_error("a short slot must bound the piece");
 }
 
+DGPP_TEST(bus_relay_row_limit_reserves_room_for_all_outstanding_posts) {
+  using namespace dgpp::net;
+  if (bus_relay_row_limit(64, 8, 1024) >= kBusRelayRowBytes ||
+      bus_relay_row_limit(262144, 32, 1024) < 1690624 || bus_relay_row_limit(262144, 32, 64) != 0)
+    throw std::runtime_error("unsafe relay limit or unexpected fallback on ordinary slots");
+  for (size_t slot : {64u, 576u, 4096u, 16384u, 65536u, 262144u}) {
+    for (int depth : {256, 768, 1024, 2048}) {
+      const size_t limit = bus_relay_row_limit(slot, 32, depth);
+      for (size_t run = kBusRelayRowBytes; run <= limit; run += 512 * 7) {
+        for (uint32_t parts = 1; parts <= kBusFlagMaxParts; ++parts) {
+          const uint32_t bytes = static_cast<uint32_t>((run / 512 + parts - 1) / parts * 512);
+          const uint32_t piece = bus_relay_piece(bytes, static_cast<uint32_t>(slot));
+          const size_t pieces = parts * ((bytes + piece - 1) / piece);
+          if (2 * (32 + kBusWriteRing * pieces) > static_cast<size_t>(depth))
+            throw std::runtime_error("a full write ring would exceed the send queue");
+        }
+      }
+    }
+  }
+}
+
 DGPP_TEST(bus_ring_pace_covers_every_shortest_path_routing) {
   for (const int world : {4, 5, 6}) {
     // Each opposite pair on an even ring can choose either path. Both

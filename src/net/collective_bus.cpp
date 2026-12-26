@@ -233,6 +233,7 @@ struct CollectiveBus::Impl {
     // The rank whose host passes our bulk pairs on to this peer, or -1. The
     // bulk queue pair then ends there, so credits take the latency one.
     int relay_rank = -1;
+    size_t relay_row_limit = 0;  // zero keeps all rows on the latency queue pair
     uint32_t stage_lkey = 0;       // staging-block MR lkey on this lane's device
     std::vector<SendSlot> send[2];  // [latency, bulk]
     std::vector<RecvSlot> recv[2];
@@ -244,7 +245,7 @@ struct CollectiveBus::Impl {
     // before r would reorder the RQ and misalign the sender's cursor.
     uint32_t recycle_cursor[2] = {0, 0};
     size_t in_flight_count = 0;
-    uint64_t write_posts = 0;  // the one-sided transport's row WRITEs (signal cadence)
+    uint64_t write_posts = 0;  // latency queue only, relay completions retire the bulk queue
     // Bulk pacing: the earliest time the next bulk stripe may post on
     // this lane (BusOptions::bulk_pace_gbps).
     // The pace tick this lane last posted a bulk stripe in (bulk_tick_id).
@@ -1940,7 +1941,7 @@ struct CollectiveBus::Impl {
   // Whether a generation whose lanes carry `run_bytes` each goes to this peer
   // through the relay rather than the card between us.
   static bool relays_row(const LaneState& lane, size_t run_bytes) {
-    return lane.relay_rank >= 0 && run_bytes >= kBusRelayRowBytes && lane.lane->inline_cells(BusPool::kBulk);
+    return run_bytes >= kBusRelayRowBytes && run_bytes <= lane.relay_row_limit;
   }
 
   template <bool Partitioned>
@@ -1985,7 +1986,8 @@ struct CollectiveBus::Impl {
           const bool signaled = lane.write_posts % 16 + wr_count >= 16;
           const uint64_t remote = lane.lane->layout().write_row_remote_addr(lane.peer_endpoint.slab_base, row) + off;
           std::string error;
-          const bool posted = relays_row(lane, static_cast<size_t>(run) * kBusWriteChunkBytes)
+          const bool relay_part = relays_row(lane, static_cast<size_t>(run) * kBusWriteChunkBytes);
+          const bool posted = relay_part
               ? lane.lane->post_write_relayed(
                     src_row + off, lane.stage_lkey, part_bytes, remote, gen,
                     Partitioned ? 0 : lane.lane->layout().write_flag_remote_addr(lane.peer_endpoint.slab_base, row, s),
@@ -2002,7 +2004,7 @@ struct CollectiveBus::Impl {
             graph_fail("graph row write failed: " + error);
             return false;
           }
-          lane.write_posts += wr_count;
+          if (!relay_part) lane.write_posts += wr_count;
 #ifdef DGPP_TP_TRACE
           trace_log.posted(p, l);
 #endif
@@ -2178,7 +2180,8 @@ struct CollectiveBus::Impl {
           const bool signaled = (lane.write_posts % 16) == 15;
           const uint64_t remote = lane.lane->layout().write_row_remote_addr(lane.peer_endpoint.slab_base, row) + off;
           std::string error;
-          const bool posted = relays_row(lane, run_bytes)
+          const bool relay_run = relays_row(lane, run_bytes);
+          const bool posted = relay_run
               ? lane.lane->post_write_relayed(src_row + off, lane.stage_lkey, run_bytes, remote, 0, 0,
                                               lane.peer_endpoint.rkey, &error)
               : lane.lane->post_write(BusPool::kLatency, src_row + off, lane.stage_lkey, run_bytes, remote,
@@ -2188,7 +2191,7 @@ struct CollectiveBus::Impl {
             graph_fail("graph row write failed: " + error);
             return true;
           }
-          ++lane.write_posts;
+          if (!relay_run) ++lane.write_posts;
 #ifdef DGPP_TP_TRACE
           trace_log.posted(p, l);
 #endif
@@ -3808,6 +3811,8 @@ struct CollectiveBus::Impl {
         const int via = bus_relay_rank(table.data(), table.size(), opt.my_rank, peer_rank, l);
         peers[p][l].relay_rank = via;
         if (via >= 0) {
+          if (peers[p][l].lane->inline_cells(BusPool::kBulk))
+            peers[p][l].relay_row_limit = bus_relay_row_limit(layout.bulk_slot_bytes, layout.bulk_slots, opt.qp_depth);
           const BusLaneEndpoint& port = table[static_cast<size_t>(via)].peers[bus_peer_index(opt.my_rank, via)][l];
           bulk_end.qpn_bulk = port.relay_qpn;
           bulk_end.psn_bulk = kQpPsn;

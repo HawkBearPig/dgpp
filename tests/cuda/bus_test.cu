@@ -2155,6 +2155,43 @@ int allreduce_graph_rank_work(CollectiveBus& bus, int world, int my_rank,
   return failures;
 }
 
+// Alternate sizes on one bus without intervening SENDs or credits. If relay
+// posts count towards the latency queue's signal interval, every signal can
+// land on the bulk queue and the direct writes eventually exhaust the SQ.
+void mixed_relay_rows(CollectiveBus& bus, int rank, const std::vector<uint16_t>& want) {
+  const bool flag = g_transport == BusLatencyTransport::kFlag;
+  const size_t sizes[] = {flag ? 32768u : 4096u, flag ? 43008u : 65536u};
+  constexpr size_t batch = 32;
+  const size_t width = sizes[1];
+  std::vector<uint16_t> src, got(batch * width);
+  fill_rank_bf16(&src, width, rank);
+  cudaStream_t stream = nullptr;
+  uint16_t* data = nullptr;
+  DGPP_CUDA_OK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+  try {
+    DGPP_CUDA_OK(cudaMallocAsync(&data, (batch + 1) * width * 2, stream));
+    DGPP_CUDA_OK(cudaMemcpyAsync(data, src.data(), width * 2, cudaMemcpyHostToDevice, stream));
+    std::string error;
+    for (size_t first = 0; first < 4096; first += batch) {
+      for (size_t i = 0; i < batch; ++i)
+        if (!bus.allreduce_stream(stream, data, data + (i + 1) * width, sizes[i % 2], &error))
+          throw std::runtime_error(error);
+      if (!bus.allreduce_settle(30000, &error)) throw std::runtime_error(error);
+      DGPP_CUDA_OK(cudaMemcpyAsync(got.data(), data + width, got.size() * 2, cudaMemcpyDeviceToHost, stream));
+      DGPP_CUDA_OK(cudaStreamSynchronize(stream));
+      for (size_t i = 0; i < batch; ++i)
+        if (!std::equal(want.data(), want.data() + sizes[i % 2], got.data() + i * width))
+          throw std::runtime_error("mixed relay row mismatch at generation " + std::to_string(first + i + 1));
+    }
+  } catch (...) {
+    if (data) cudaFreeAsync(data, stream);
+    cudaStreamDestroy(stream);
+    throw;
+  }
+  DGPP_CUDA_OK(cudaFreeAsync(data, stream));
+  DGPP_CUDA_OK(cudaStreamDestroy(stream));
+}
+
 void scenario_ring_relay() {
   // Four nodes in a ring on both lanes have no cable between opposite ranks,
   // and the host between two of them passes on their bulk stripes and longer
@@ -2220,10 +2257,12 @@ void scenario_ring_relay() {
       workers.emplace_back([&, r] {
         const size_t i = static_cast<size_t>(r);
         try {
+          if (c.elems == 65536) mixed_relay_rows(*buses[i], r, want);
           distributed_gather_cases(*buses[i], r);
         } catch (const std::exception& e) {
           DGPP_LOG_ERROR("ring relay: rank {}: {}", r, e.what());
           ++rank_failures[i];
+          return;
         }
         rank_failures[i] += allreduce_bulk_rank_work(*buses[i], world, r, bulk_elems, 2, &bulk_want);
         rank_failures[i] += allreduce_graph_rank_work(*buses[i], world, r, c.elems, /*gens_per_step=*/12,

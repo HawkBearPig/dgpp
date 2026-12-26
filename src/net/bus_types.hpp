@@ -476,12 +476,26 @@ constexpr size_t kBusRelayRowBytes = 40 * 1024;
 // The shortest piece a relayed row travels in: the relay sends the first ones
 // on while the rest arrive.
 constexpr uint32_t kBusRelayPieceBytes = 32 * 1024;
+constexpr uint32_t kBusRelayPiecesPerPart = 8;
 // The piece length for a row of `bytes`: about eight pieces, at most one relay
 // slot each.
 inline uint32_t bus_relay_piece(uint32_t bytes, uint32_t slot_bytes) {
-  const uint32_t eighth = (bytes / 8 + 4095) / 4096 * 4096;
+  const uint32_t eighth = (bytes / kBusRelayPiecesPerPart + 4095) / 4096 * 4096;
   const uint32_t piece = eighth > kBusRelayPieceBytes ? eighth : kBusRelayPieceBytes;
   return piece < slot_bytes ? piece : slot_bytes;
+}
+
+// Every piece posts a payload and a descriptor. Only the final descriptor
+// of a part signals, and the engine polls after the whole row. Reserve room
+// for the bulk window and a full write ring. A part needs at most eight
+// pieces unless capped by the slot size. Charging eight per part plus one
+// per full slot of row data bounds both cases, including partial flags.
+inline size_t bus_relay_row_limit(size_t slot_bytes, size_t bulk_slots, int qp_depth) {
+  const size_t pairs = qp_depth > 0 ? static_cast<size_t>(qp_depth) / 2 : 0;
+  if (pairs <= bulk_slots) return 0;
+  const size_t pieces = (pairs - bulk_slots) / kBusWriteRing;
+  constexpr size_t allowance = kBusRelayPiecesPerPart * kBusFlagMaxParts;
+  return pieces > allowance ? (pieces - allowance) * slot_bytes : 0;
 }
 
 // What a relay is to do with a piece of a latency row it received (BulkRelay):
