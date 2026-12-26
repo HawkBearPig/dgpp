@@ -3321,6 +3321,30 @@ void scenario_idle_gap_collective() {
                 "idle gaps, clean");
 }
 
+void scenario_connect_barrier_failure() {
+  // Fail the initial receive posts after the common table is exchanged,
+  // on the listener and connector in turn. Neither end may report ready.
+  for (int bad : {0, 1}) {
+    BusOptions opts[] = {base_options(0, 29871), base_options(1, 29871)};
+    for (auto& opt : opts) {
+      opt.bulk_slots = 32;
+      opt.launch_consumers = false;
+    }
+    opts[bad].qp_depth = 1;
+    CollectiveBus head(opts[0]), peer(opts[1]);
+    std::string errors[2];
+    bool ready[2]{};
+    std::thread listener([&] { ready[0] = head.start(&errors[0]); });
+    ready[1] = peer.start(&errors[1]);
+    listener.join();
+    CHECK(!ready[0] && !ready[1], "a rank passed the barrier despite a failed receive post");
+    CHECK(errors[bad].find("post_recv") != std::string::npos, "expected a receive error, got " + errors[bad]);
+    CHECK(errors[1 - bad].find("barrier") != std::string::npos, "missing barrier error: " + errors[1 - bad]);
+    head.stop();
+    peer.stop();
+  }
+}
+
 void scenario_geometry_mismatch() {
   // Config errors must be legible over the rendezvous (roster precedent),
   // never a bare close or a hang.
@@ -3647,6 +3671,7 @@ int main(int argc, char** argv) {
   scenario_flight_park_breaker();
   scenario_idle_gap_collective();
   scenario_geometry_mismatch();
+  scenario_connect_barrier_failure();
   scenario_stop_releases_waiters();
 
   DGPP_LOG_INFO("bus_test: {} failures", g_failures);

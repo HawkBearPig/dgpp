@@ -3676,7 +3676,7 @@ struct CollectiveBus::Impl {
         return false;
       }
     }
-    install_table(table);
+    if (!install_table(table, error)) return false;
     // Connect barrier: no rank may post until EVERY rank's QPs are RTS
     // with receives posted (see kBusReadyMagic).
     for (size_t i = 0; i < conns.size(); ++i) {
@@ -3763,7 +3763,7 @@ struct CollectiveBus::Impl {
         return false;
       }
     }
-    install_table(table);
+    if (!install_table(table, error)) return false;
     if (!write_barrier_frame(conn, kBusReadyMagic)) {
       *error = "rendezvous: connect barrier READY write failed";
       return false;
@@ -3777,26 +3777,26 @@ struct CollectiveBus::Impl {
   }
 
   // Joins the neighbours this rank sits between, before the connect barrier.
-  void install_relay(const std::vector<BusRankExchange>& table) {
-    if (!relay) return;
-    std::string error;
-    bool ok = true;
+  bool install_relay(const std::vector<BusRankExchange>& table, std::string* error) {
+    if (!relay) return true;
     const int world = static_cast<int>(table.size());
     const auto end = [&](int from, int to, size_t lane) -> const BusLaneEndpoint& {
       return table[static_cast<size_t>(from)].peers[bus_peer_index(to, from)][lane];
     };
     for (size_t l = 0; l < opt.lane_devices.size(); ++l)
       for (int a = 0; a < world; ++a)
-        for (int b = a + 1; b < world && ok; ++b)
-          if (bus_relay_rank(table.data(), table.size(), a, b, l) == opt.my_rank)
-            ok = relay->splice(l, a, end(a, b, l), b, end(b, a, l), &error);
-    if (ok) ok = relay->start(next_fast_cpu(), &error);
-    if (!ok) fail_lane(peers[0][0], error);
+        for (int b = a + 1; b < world; ++b)
+          if (bus_relay_rank(table.data(), table.size(), a, b, l) == opt.my_rank &&
+              !relay->splice(l, a, end(a, b, l), b, end(b, a, l), error))
+            return false;
+    return relay->start(next_fast_cpu(), error);
   }
 
   // Connect every pool's QP from the distributed table, then post the
   // initial receive pairs — the full initial credit grant.
-  void install_table(const std::vector<BusRankExchange>& table) {
+  // On failure close the rendezvous without sending READY or GO. Peers
+  // must not start a collective with a missing lane or relay.
+  bool install_table(const std::vector<BusRankExchange>& table, std::string* error) {
     split_world = bus_world_is_split(table.data(), table.size());
     split_peers = split_world ? bus_busiest_device_peers(table.data(), table.size()) : 0;
     for (size_t p = 0; p < peer_ranks.size(); ++p) {
@@ -3826,30 +3826,24 @@ struct CollectiveBus::Impl {
         for (int pool_i = 0; pool_i < 2; ++pool_i) {
           const BusPool pool =
               pool_i == 0 ? BusPool::kLatency : BusPool::kBulk;
-          std::string error;
-          if (!peers[p][l].lane->connect(pool, pool == BusPool::kBulk ? bulk_end : peers[p][l].peer_endpoint, &error))
-            fail_lane(peers[p][l], error);
+          const auto& endpoint = pool == BusPool::kBulk ? bulk_end : peers[p][l].peer_endpoint;
+          if (!peers[p][l].lane->connect(pool, endpoint, error)) {
+            *error = "connect rank " + std::to_string(peer_rank) + " lane " + std::to_string(l) + ": " + *error;
+            return false;
+          }
         }
       }
     }
     for (auto& peer_lanes : peers) {
       for (LaneState& lane : peer_lanes) {
-        if (lane.failed) continue;
-        std::string error;
-        for (int pool_i = 0; pool_i < 2 && !lane.failed; ++pool_i) {
-          const BusPool pool =
-              pool_i == 0 ? BusPool::kLatency : BusPool::kBulk;
-          for (uint32_t s = 0;
-               s < static_cast<uint32_t>(pool_slots(pool)) && !lane.failed;
-               ++s) {
-            if (!lane.lane->post_recv_pair(pool, s, &error))
-              fail_lane(lane, error);
-          }
+        for (const BusPool pool : {BusPool::kLatency, BusPool::kBulk}) {
+          for (uint32_t s = 0; s < static_cast<uint32_t>(pool_slots(pool)); ++s)
+            if (!lane.lane->post_recv_pair(pool, s, error)) return false;
         }
         lane.last_progress = Clock::now();
       }
     }
-    install_relay(table);
+    return install_relay(table, error);
   }
 };
 
@@ -4182,12 +4176,6 @@ bool CollectiveBus::start(std::string* error) {
     *error = rendezvous_error;
     return false;
   }
-  for (auto& peer_lanes : impl.peers)
-    for (auto& lane : peer_lanes)
-      if (lane.failed) {
-        *error = "bus bring-up failed on at least one lane (see log)";
-        return false;
-      }
   // Every rank sees the same peer counts, including ranks with no peer
   // device of their own. Account for forwarded traffic on the busiest
   // cable before the engine thread starts pacing bulk sends.
