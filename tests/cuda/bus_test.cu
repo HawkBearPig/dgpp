@@ -13,6 +13,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <memory>
 #include <random>
@@ -2192,6 +2194,24 @@ void mixed_relay_rows(CollectiveBus& bus, int rank, const std::vector<uint16_t>&
   DGPP_CUDA_OK(cudaStreamDestroy(stream));
 }
 
+// Opposite ranks in this loopback layout connect the two local ports
+// directly for short rows. The configured IPv4 GIDs often belong to
+// different subnets. Use the ports' RoCE v2 link-local GIDs for this
+// scenario only when both are available.
+std::string loopback_gid(const std::string& device) {
+  const auto port = std::filesystem::path("/sys/class/infiniband") / device / "ports/1";
+  std::error_code ec;
+  for (const auto& entry : std::filesystem::directory_iterator(port / "gid_attrs/types", ec)) {
+    const auto index = entry.path().filename();
+    std::string type, gid;
+    std::getline(std::ifstream(entry.path()), type);
+    if (type != "RoCE v2") continue;
+    std::ifstream(port / "gids" / index) >> gid;
+    if (gid.starts_with("fe80:")) return "@" + index.string();
+  }
+  return {};
+}
+
 void scenario_ring_relay() {
   // Four nodes in a ring on both lanes have no cable between opposite ranks,
   // and the host between two of them passes on their bulk stripes and longer
@@ -2209,16 +2229,25 @@ void scenario_ring_relay() {
   }
   const int world = 4;
   const uint16_t port = 29916;
+  const auto first_gid = loopback_gid(devices[0]);
+  const auto second_gid = loopback_gid(devices[1]);
+  std::vector<std::string> endpoints{devices[0], devices[1]};
+  if (!first_gid.empty() && !second_gid.empty()) {
+    endpoints[0] += first_gid;
+    endpoints[1] += second_gid;
+  }
   // Cable c joins ranks c and c + 1.
   const auto cable = [](int a, int b) { return (a + 1) % 4 == b ? a : b; };
   const auto ring = [&](int rank, BusOptions& o) {
     o.write_trailer_wait = o.latency_transport == BusLatencyTransport::kWrite;
+    o.lane_devices.resize(2);
+    o.peer_devices.clear();
     for (int peer = 0; peer < world; ++peer) {
       if (peer == rank) continue;
       o.peer_devices += (o.peer_devices.empty() ? "" : " ") + std::to_string(peer) + "=";
       const int toward = (rank + 2) % 4 == peer ? std::min(rank, peer) + 1 : peer;
       const int side = cable(rank, toward) % 2;
-      o.peer_devices += devices[side] + "," + devices[1 - side];
+      o.peer_devices += endpoints[side] + "," + endpoints[1 - side];
     }
   };
 
