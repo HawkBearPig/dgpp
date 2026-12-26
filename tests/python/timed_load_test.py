@@ -366,6 +366,24 @@ class TimedLoadCliTest(unittest.TestCase):
                     self.assertEqual(body["messages"][0]["content"], task)
             self.assertEqual(len(state["requests"]), len(cases))
 
+    def test_hy41_code_requests_a_definition_in_chat(self):
+        client = timed_load.serve_load
+        with serving_fixture(False) as (port, state):
+            for label, think in (("code", False), ("code", True), ("json", False)):
+                task = client.CLASSES[label][0]
+                result = {}
+                client.stream_one("127.0.0.1", port, "tencent/Hy4.1-flash", task, 256,
+                                  think, result, prompt_class=label)
+                self.assertNotIn("error", result)
+                self.assertEqual(result["endpoint"], "/v1/chat/completions")
+                body = state["requests"][-1]
+                expected = task
+                if label == "code" and not think:
+                    expected += " Output only Python code. Start with a function or class definition immediately after any imports."
+                self.assertEqual(body["messages"], [{"role": "user", "content": expected}])
+                self.assertEqual(body["max_tokens"], 256)
+                self.assertEqual(result["prompt_sha256"], hashlib.sha256(expected.encode()).hexdigest())
+
     def test_code_fallback_prefills_the_task_and_measures_only_generated_source(self):
         with tempfile.TemporaryDirectory() as directory, serving_fixture(False, require_default_thinking=True) as (port, state):
             output = Path(directory) / "code.json"

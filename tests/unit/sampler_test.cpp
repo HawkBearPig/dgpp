@@ -981,8 +981,8 @@ DGPP_TEST(vocab_layout_matches_the_loader_rule) {
   require(threw, "more ranks than ids is not a layout");
 }
 
-// The fallback's decision over the complete logits — widening partial sorts,
-// then the full sort — is the sharded reference bitwise, in every regime,
+// The fallback's decision over the complete logits — widening prefixes,
+// then the full list — is the sharded reference bitwise, in every regime,
 // with penalties, at vocabularies both below and above the first width.
 DGPP_TEST(sample_full_logits_is_the_sharded_reference_bitwise) {
   FixtureRng fx;
@@ -1043,6 +1043,71 @@ DGPP_TEST(sample_full_logits_is_the_sharded_reference_bitwise) {
     }
   }
   require(cases == 2 * 2 * 6 * 4 * 4, "the sweep ran");
+}
+
+DGPP_TEST(sample_radix_candidates_preserve_canonical_order_and_float_bits) {
+  constexpr int vocab = 120832;
+  FixtureRng fx;
+  auto logits = make_logits(vocab, fx);
+  for (int i = 0; i < vocab; i += 13) logits[i] = -INFINITY;
+  for (int i = 1; i < vocab; i += 7) logits[i] = i % 2 ? -0.0f : 0.0f;
+  for (int i = 2; i < vocab; i += 11) logits[i] = -1.0f;
+  logits[3] = std::numeric_limits<float>::lowest();
+  logits[4] = std::numeric_limits<float>::max();
+  logits[5] = std::numeric_limits<float>::denorm_min();
+  logits[6] = -std::numeric_limits<float>::denorm_min();
+  const auto expected = sort_slice(logits.data(), vocab, 0);
+  const auto got = dgpp::sample::detail::radix_candidates(
+      logits.data(), vocab, dgpp::sample::count_present(logits.data(), vocab));
+  require(got.size() == expected.size(), "radix sort changed the present count");
+  for (size_t i = 0; i < got.size(); ++i)
+    if (got[i].id != expected[i].id || !same_bits(got[i].logit, expected[i].logit))
+      throw std::runtime_error("radix sort differs at rank " + std::to_string(i));
+}
+
+DGPP_TEST(sample_wide_temperature_fallback_matches_sorted_prefix_decisions) {
+  // The seeds put the residual in different prefixes. The last one
+  // accepts a draft far outside the 65,536 highest logits.
+  struct Case {
+    int present, draft_rank, width;
+    uint64_t seed;
+    bool accepted;
+  };
+  constexpr Case cases[] = {
+      {32767, 4096, 8192, 28, false}, {32768, 4096, 8192, 28, false},
+      {65536, 4096, 65536, 28, false}, {65537, 4096, 65536, 28, false},
+      {120831, -1, 8192, 1, false}, {120831, 4096, 65536, 28, false},
+      {120831, 100000, 120831, 34, false}, {120831, 100000, 120831, 282727, true}};
+  Params p;
+  p.temperature = 0.9f;
+  p.logprobs = 5;
+  FixtureRng fx;
+  for (const auto& c : cases) {
+    const int vocab = c.present + 1;
+    auto logits = make_logits(vocab, fx, 0.1f);
+    logits[13] = -INFINITY;
+    const auto layout = layout_for(vocab, 4);
+    const double lse = sharded_scaled_logsumexp(logits.data(), layout, p.temperature);
+    Rng a{c.seed, 7}, b = a;
+    const auto plain = sample_reference_sharded(logits.data(), vocab, layout, p, a, {});
+    const auto got = dgpp::sample::sample_complete_logits(logits.data(), vocab, lse, p, b);
+    require(results_identical(got, plain) && a.counter == b.counter,
+            "wide fallback drifted from the plain sharded oracle");
+
+    auto prefix = sort_slice(logits.data(), vocab, 0);
+    const int draft = c.draft_rank < 0 ? 13 : prefix[c.draft_rank].id;
+    prefix.resize(c.width);
+    a = b = Rng{c.seed, 7};
+    const auto ref = dgpp::sample::spec_accept_from_prefix(
+        prefix, c.present, lse, draft, p, a, c.draft_rank < 0);
+    const auto spec = dgpp::sample::spec_accept_complete(
+        logits.data(), vocab, lse, draft, p, b);
+    require(ref.resolved && spec.resolved && ref.accepted == c.accepted &&
+                spec.accepted == ref.accepted && results_identical(spec.result, ref.result) &&
+                spec.covered_mass == ref.covered_mass && spec.normalizer == ref.normalizer &&
+                a.counter == b.counter,
+            "wide speculative fallback changed the resolving prefix or decision");
+  }
 }
 
 DGPP_TEST(validate_params_rejects_bad_specs_and_accepts_the_defaults) {

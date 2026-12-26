@@ -3,6 +3,7 @@
 #include "kernels/moe_activation.cuh"
 #include "kernels/moe_pairs.cuh"
 #include "kernels/pdl.cuh"
+#include "kernels/topk_select.cuh"
 
 #include <algorithm>
 #include <climits>
@@ -312,6 +313,61 @@ __device__ __forceinline__ void router_select_warp(
     if constexpr (kMode == kRouterSoftmax) w = bf16_bits_to_float(float_to_bf16_bits(w));
     ids[static_cast<size_t>(token) * top_k + i] = sel[i];
     weights[static_cast<size_t>(token) * top_k + i] = w;
+  }
+}
+
+// Hy4.1 chooses 16 of 512 biased sigmoid scores. A warp keeps its
+// strided score keys in registers and uses integer warp reductions for
+// the maximum score and lowest tied expert. Keep the exported scores
+// intact, and normalize the unbiased scores in ascending expert order.
+__global__ void router_select_16_kernel(const float* __restrict__ scores,
+                                        const float* __restrict__ biased,
+                                        int32_t* __restrict__ ids,
+                                        float* __restrict__ weights, float scale) {
+  dgpp_pdl_wait();
+  constexpr unsigned mask = 0xffffffffu;
+  const int row = blockIdx.x, lane = threadIdx.x;
+  uint32_t key[16];
+#pragma unroll
+  for (int i = 0; i < 16; ++i) {
+    const float v = biased[row * 512 + i * 32 + lane];
+    // Preserve the scalar comparison for signed zero. Reserve zero for
+    // removed entries and order non-candidates last.
+    key[i] = v > -INFINITY ? sortable_f32_dev(v == 0.f ? 0.f : v) : 1u;
+  }
+  int id = 0;
+#pragma unroll 1
+  for (int r = 0; r < 16; ++r) {
+    uint32_t best = 0;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) best = max(best, key[i]);
+    best = __reduce_max_sync(mask, best);
+    int candidate = 512;
+#pragma unroll
+    for (int i = 15; i >= 0; --i)
+      if (key[i] == best) candidate = i * 32 + lane;
+    const int winner = __reduce_min_sync(mask, candidate);
+    if (lane == r) id = winner;
+#pragma unroll
+    for (int i = 0; i < 16; ++i)
+      if (winner == i * 32 + lane) key[i] = 0;
+  }
+  // Each of the first 16 lanes holds one distinct winner. Counting
+  // smaller IDs puts the scores in the original accumulation order.
+  int rank = 0;
+#pragma unroll
+  for (int i = 0; i < 16; ++i) rank += __shfl_sync(mask, id, i) < id;
+  __shared__ float values[16];
+  if (lane < 16) {
+    ids[row * 16 + rank] = id;
+    values[rank] = scores[row * 512 + id];
+  }
+  __syncwarp();
+  if (lane < 16) {
+    float sum = 0.f;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) sum = __fadd_rn(sum, values[i]);
+    weights[row * 16 + lane] = __fdiv_rn(values[lane], __fadd_rn(sum, 1e-20f)) * scale;
   }
 }
 
@@ -1005,20 +1061,28 @@ __global__ void flash_prefill_router_dots_kernel(const uint16_t* __restrict__ hi
 // Adjacent warps apply the same gate rows to different token groups
 // while the weights are hot. Each lane still visits eight consecutive
 // BF16 values in order and uses the scalar router's shuffle tree.
-template <int kMode, int Rows, int Experts, int Warps>
+template <int kMode, int Rows, int Experts, int Warps, int HyBand = 0>
 __global__ __launch_bounds__(32 * Warps) void grouped_router_dots_kernel(
     const uint16_t* __restrict__ hidden, const uint16_t* __restrict__ gate, const float* __restrict__ bias,
     float* __restrict__ scores, float* __restrict__ biased, int tokens, int hidden_dim, int n_experts) {
   dgpp_pdl_wait();
-  const int H = kMode == kRouterSqrtSoftplus ? 5120 : hidden_dim;
-  const int E = kMode == kRouterSqrtSoftplus ? 384 : n_experts;
+  const int H = HyBand ? 3072 : (kMode == kRouterSqrtSoftplus ? 5120 : hidden_dim);
+  const int E = HyBand ? 512 : (kMode == kRouterSqrtSoftplus ? 384 : n_experts);
   const int lane = threadIdx.x % 32;
   const int warp = blockIdx.x * Warps + threadIdx.x / 32;
-  const int groups = (tokens + Rows - 1) / Rows;
-  const int e0 = warp / groups * Experts, r0 = (warp % groups) * Rows;
+  static_assert(HyBand % Rows == 0);
+  const int groups = HyBand ? HyBand / Rows : (tokens + Rows - 1) / Rows;
+  const int e0 = warp / groups * Experts;
+  int r0 = (warp % groups) * Rows;
+  if constexpr (HyBand) {
+    r0 += blockIdx.y * HyBand;
+    if (r0 >= tokens) return;
+  }
   if (e0 >= E) return;
   float dot[Rows][Experts]{};
-#pragma unroll (Experts == 2 ? 2 : 1)
+  // A four-row Hy4.1 verification warp has a single expert and
+  // exactly twelve vectors per lane. Issue the reads together.
+#pragma unroll (HyBand == 4 ? 12 : (Experts == 2 ? 2 : 1))
   for (int col = lane; col < H / 8; col += 32) {
     uint4 a[Rows], b[Experts];
 #pragma unroll
@@ -1146,6 +1210,31 @@ void launch_moe_router(const uint16_t* hidden, const uint16_t* gate,
                     /*bias_required=*/!softmax);
   if (cfg.n_experts > 65535 || tokens > 65535)
     throw std::invalid_argument("moe_router: grid dimension overflow");
+  // Hy4.1: walking all prompt rows for each group of experts evicts
+  // earlier activations. Sweep all 512 experts in a band of eight rows
+  // before advancing. At two to four rows, one warp per expert reuses
+  // each gate vector across the whole verification pass. The sixteen-row
+  // grid would launch 1,024 blocks with at most 256 doing useful work.
+  // All shapes keep the same FMA and shuffle order.
+  if (allow_tiled && !counters && cfg.router_mode == MoeRouterMode::SigmoidBias && cfg.norm_topk_prob &&
+      cfg.hidden == 3072 && cfg.n_experts == 512 && cfg.top_k == 16 && aligned16(hidden) && aligned16(gate)) {
+    const auto launch = [&]<int Rows, int Experts, int Band>() {
+      constexpr int warps = 4, blocks = (Band / Rows) * (512 / Experts) / warps;
+      const dim3 grid(blocks, (tokens + Band - 1) / Band);
+      grouped_router_dots_kernel<kRouterSigmoid, Rows, Experts, warps, Band><<<grid, 32 * warps, 0, stream>>>(
+          hidden, gate, bias, scores, biased, tokens, cfg.hidden, cfg.n_experts);
+    };
+    if (tokens >= 2 && tokens <= 4)
+      launch.template operator()<4, 1, 4>();
+    else if (tokens <= 16)
+      launch.template operator()<2, 1, 16>();
+    else
+      launch.template operator()<4, 4, 8>();
+    DGPP_CUDA_OK(cudaGetLastError());
+    router_select_16_kernel<<<tokens, 32, 0, stream>>>(scores, biased, ids, weights, cfg.routed_scaling_factor);
+    DGPP_CUDA_OK(cudaGetLastError());
+    return;
+  }
   if (native_prefill && allow_tiled && !counters && cfg.router_mode == MoeRouterMode::SqrtSoftplusBias &&
       cfg.hidden == 5120 && cfg.n_experts == 384 && cfg.top_k == 6 && aligned16(hidden) && aligned16(gate)) {
     flash_prefill_router_dots_kernel<<<dim3(12, (tokens + 15) / 16), 512, 0, stream>>>(
@@ -2047,6 +2136,8 @@ void launch_accum_ordered_t(OutT* out, const DownT* down, size_t down_stride,
     };
     if constexpr (std::is_same_v<OutT, uint16_t> && std::is_same_v<DownT, uint16_t>)
       if (top_k == 6 && shared_row0 >= 0 && hidden == 5120) return launch.template operator()<6>();
+    if constexpr (std::is_same_v<OutT, uint16_t> && std::is_same_v<DownT, float>)
+      if (top_k == 16 && hidden == 1536 && shared_row0 < 0) return launch.template operator()<16>();
     if (top_k == 8 && (hidden == 2048 || hidden == 4096 || hidden == 6144))
       return launch.template operator()<8>();
     if (top_k == 10 && hidden == 2560) return launch.template operator()<10>();

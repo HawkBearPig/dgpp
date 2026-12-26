@@ -147,7 +147,7 @@ std::vector<std::string> GlmGenerationDefaults::fallback_fields() const {
 }
 
 GlmGenerationDefaults GlmGenerationDefaults::parse(
-    const minijson::Value& root, int vocab_size) {
+    const minijson::Value& root, int vocab_size, bool minus_one_disables_top_k) {
   if (!root.is_object()) reject_generation("root", "not an object");
   if (vocab_size <= 0) reject_generation("vocab_size", "must be positive");
 
@@ -163,7 +163,8 @@ GlmGenerationDefaults GlmGenerationDefaults::parse(
       value != nullptr && !value->is_null()) {
     if (value->kind() != minijson::Value::Kind::Int)
       reject_generation("top_k", "not an integer");
-    const int64_t parsed = value->as_int();
+    int64_t parsed = value->as_int();
+    if (minus_one_disables_top_k && parsed == -1) parsed = 0;
     if (parsed < 0 || parsed > std::numeric_limits<int>::max())
       reject_generation("top_k", "must be in [0, INT_MAX]");
     out.top_k = static_cast<int>(parsed);
@@ -203,13 +204,13 @@ GlmGenerationDefaults GlmGenerationDefaults::parse(
 }
 
 GlmGenerationDefaults GlmGenerationDefaults::from_json_file(
-    const std::string& path, int vocab_size) {
+    const std::string& path, int vocab_size, bool minus_one_disables_top_k) {
   const std::string text = read_json_file(path, "generation config");
-  return parse(minijson::parse(text).root, vocab_size);
+  return parse(minijson::parse(text).root, vocab_size, minus_one_disables_top_k);
 }
 
 GlmGenerationDefaults GlmGenerationDefaults::from_checkpoint_dir(
-    const std::string& dir, int vocab_size) {
+    const std::string& dir, int vocab_size, bool minus_one_disables_top_k) {
   const std::filesystem::path path =
       std::filesystem::path(dir) / "generation_config.json";
   std::error_code ec;
@@ -229,7 +230,7 @@ GlmGenerationDefaults GlmGenerationDefaults::from_checkpoint_dir(
     return out;
   }
 
-  GlmGenerationDefaults out = from_json_file(path.string(), vocab_size);
+  GlmGenerationDefaults out = from_json_file(path.string(), vocab_size, minus_one_disables_top_k);
   const std::vector<std::string> missing = out.fallback_fields();
   if (!missing.empty()) {
     std::string names;

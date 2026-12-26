@@ -1621,7 +1621,8 @@ DGPP_TEST(moe_router_tiled_path_is_the_warp_path_at_decode_rows) {
   // including ragged token groups and expert counts with tile tails.
   struct Geo { int E, H, K; };
   for (const Geo g : {Geo{128, 2304, 8}, Geo{130, 2560, 6}, Geo{384, 5120, 6}, Geo{256, 2048, 8},
-                      Geo{512, 2560, 10}, Geo{288, 4096, 8}, Geo{256, 6144, 8}, Geo{256, 8192, 8}}) {
+                      Geo{512, 2560, 10}, Geo{512, 3072, 16}, Geo{288, 4096, 8}, Geo{256, 6144, 8},
+                      Geo{256, 8192, 8}}) {
     const int E = g.E, H = g.H, K = g.K, kMaxRows = 96;
     std::mt19937 rng(0x7A11ED + E);
     std::uniform_real_distribution<float> U(-1.f, 1.f);
@@ -1630,6 +1631,12 @@ DGPP_TEST(moe_router_tiled_path_is_the_warp_path_at_decode_rows) {
     for (auto& v : h_hidden) v = float_to_bf16_bits(U(rng) * 2.0f);
     for (auto& v : h_gate) v = float_to_bf16_bits(U(rng) * 0.05f);
     for (auto& v : h_bias) v = U(rng) * 0.01f;
+    if (K == 16) {
+      // Hy4.1: on the first row, fourteen tied zeros and a tie for
+      // the last two places among negative scores across the warp.
+      std::fill_n(h_hidden.begin(), H, uint16_t{0});
+      for (int e = 0; e < E; ++e) h_bias[e] = (e % 37 == 0) ? -0.5f : -0.625f;
+    }
     uint16_t *d_hidden = nullptr, *d_gate = nullptr;
     float *d_bias = nullptr, *d_scores_a = nullptr, *d_scores_b = nullptr,
           *d_biased_a = nullptr, *d_biased_b = nullptr, *d_w_a = nullptr, *d_w_b = nullptr;
@@ -1651,7 +1658,7 @@ DGPP_TEST(moe_router_tiled_path_is_the_warp_path_at_decode_rows) {
       cfg.routed_scaling_factor = mode == dgpp::MoeRouterMode::SoftmaxTopk ? 1.0f : 2.5f;
       cfg.norm_topk_prob = true;
       cfg.router_mode = mode;
-      for (const int rows : {2, 3, 4, 7, 8, 9, 15, 16, 17, 24, 25, 32, 33, 48, 49, 64, 65, 96}) {
+      for (const int rows : {1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 24, 25, 32, 33, 48, 49, 64, 65, 96}) {
         dgpp::launch_moe_router(d_hidden, d_gate, d_bias, d_ids_a, d_w_a, d_scores_a, d_biased_a,
                                 cfg, rows, nullptr, nullptr, /*allow_tiled=*/false);
         dgpp::launch_moe_router(d_hidden, d_gate, d_bias, d_ids_b, d_w_b, d_scores_b, d_biased_b,
@@ -1666,7 +1673,7 @@ DGPP_TEST(moe_router_tiled_path_is_the_warp_path_at_decode_rows) {
         require(std::memcmp(d_w_a, d_w_b, size_t(rows) * K * 4) == 0, ("tiled router weights: " + at).c_str());
       }
     }
-    std::printf("[ OK ] tiled router at decode rows: %d experts x %d, three modes, 2 to 96 rows\n", E, H);
+    std::printf("[ OK ] tiled router at decode rows: %d experts x %d, three modes, 1 to 96 rows\n", E, H);
     for (void* pp : {(void*)d_hidden, (void*)d_gate, (void*)d_bias, (void*)d_scores_a,
                      (void*)d_scores_b, (void*)d_biased_a, (void*)d_biased_b, (void*)d_w_a,
                      (void*)d_w_b, (void*)d_ids_a, (void*)d_ids_b})
@@ -1681,6 +1688,12 @@ DGPP_TEST(moe_router_matches_oracle_real_geometry) {
   MoeConfig no_norm = cfg;
   no_norm.norm_topk_prob = false;
   check_router(no_norm, 17, 0xB0B);
+  MoeConfig hy = cfg;
+  hy.hidden = 3072;
+  hy.n_experts = 512;
+  hy.top_k = 16;
+  hy.routed_scaling_factor = 3.998f;
+  for (int tokens : {1, 2, 3, 4, 5, 16, 17}) check_router(hy, tokens, 0x4141 + tokens);
   // The sqrtsoftplus mode (DeepSeek-V4.1-Flash, 2026-09-13) at the release's
   // routing geometry: 384 experts, top-6, x 1.5, hidden 5120.
   MoeConfig sp = cfg;

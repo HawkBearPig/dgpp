@@ -2144,6 +2144,25 @@ struct Renderer {
       }
       case Expr::Tag::Call: {
         const Expr& callee = *e.kids[0];
+        if (callee.tag == Expr::Tag::Getattr && callee.name == "format") {
+          // Hy4.1 builds its control-token names from a literal and one
+          // suffix. Accept only that shape, with no field evaluation.
+          const Expr& fmt = *callee.kids[0];
+          if (fmt.tag != Expr::Tag::Const || fmt.value.kind() != Value::Kind::String ||
+              e.kids.size() != 2 || !e.kwargs.empty())
+            fail(ctx_.line, "format() needs a string literal and one positional argument");
+          const std::string& s = fmt.value.as_string();
+          const size_t pos = s.find_first_of("{}");
+          if (pos == std::string::npos || s.compare(pos, 2, "{}") != 0 ||
+              s.find_first_of("{}", pos + 2) != std::string::npos)
+            fail(ctx_.line, "format() supports exactly one empty {} placeholder");
+          const Value arg = eval(*e.kids[1]);
+          if (arg.kind() != Value::Kind::String) fail(ctx_.line, "format() needs a string argument");
+          check_string(s.size() - 2, arg.as_string().size());
+          std::string out = s;
+          out.replace(pos, 2, arg.as_string());
+          return Value::string_value(std::move(out));
+        }
         if (callee.tag == Expr::Tag::Name && callee.name == "raise_exception") {
           // transformers' raise_exception global: the template's own
           // validation errors (bad roles, unsupported content) surface as

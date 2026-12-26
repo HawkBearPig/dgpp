@@ -254,6 +254,7 @@ constexpr size_t dflash2_topk_table_elems(int rows, int k, int world) {
 }
 void dflash2_topk_stage(const int32_t* ids, const float* scores, int rows, int k, int32_t vocab_begin,
                         int rank, int world, uint16_t* table, cudaStream_t stream);
+// k = 1 for DFly's corrected greedy winner or 16 for DFlash2.
 // map (nullable): the lists hold rows of a head with its own row order, and
 // the merged ids are written through map [row] -> id. The rows ascend with
 // the ids, so the canonical order stands.

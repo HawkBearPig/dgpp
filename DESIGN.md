@@ -1,11 +1,18 @@
 # DGPP Engine Design
 
 This document describes the implemented serving architecture. The
-shared runtime supports the GLM, Qwen, DeepSeek, MiMo, MiniMax, Flint, Inkling 2, Muse Glimmer, NemoChonk Flash, NemoChonk Nano and Dory architectures listed
+shared runtime supports the GLM, Qwen, DeepSeek, MiMo, MiniMax, Flint, Hy4.1-flash, Inkling 2, Muse Glimmer, NemoChonk Flash, NemoChonk Nano and Dory architectures listed
 in the [supported-model guide](README.md), with resident loading, tensor
 parallelism, decode graphs, sampling, prefix caching and speculative decoding.
 World size and memory requirements depend on the model
 and configuration.
+
+[Hy4.1-flash](docs/hy41_flash_plan.md) maintains four residual streams.
+Its indexed and sliding layers share latent KV pages. The pages also hold
+the token IDs for Engram and image coordinates for rotary embeddings.
+The four ranks split expert intermediate channels, then reduce the small
+latent output while evaluating the replicated shared expert. The loader
+writes packed BF12 chunks straight to the resident image.
 
 [Muse Glimmer](docs/muse_glimmer_plan.md) shards the dense MLP and the
 query heads. At TP4 each pair of ranks replicates one KV head. The

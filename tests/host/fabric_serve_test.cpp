@@ -2759,6 +2759,25 @@ DGPP_TEST(journal_model_readiness_bounds_missing_dead_and_malformed_peers) {
   require(solo.wait_peers_ready(20, [] { return false; }), "a world of one has no peers to wait for");
 }
 
+DGPP_TEST(journal_receive_probe_preserves_data_and_reports_eof) {
+  auto listener = dgpp::net::TcpListener::bind(0);
+  auto reader = dgpp::net::TcpConn::connect("127.0.0.1", listener.port(), 5000);
+  auto sender = listener.accept(5000);
+  require(sender.valid(), "loopback peer");
+  // The kernel may refuse busy polling. The peek itself must work
+  // regardless of the platform or the socket option.
+  (void)reader.set_busy_poll_us(10);
+  require(!reader.peek_readable(), "no record before send");
+  require(sender.write_all("next\n", 5) && reader.wait_readable(5000), "send next tick");
+  require(reader.peek_readable() && reader.peek_readable(), "probe must leave data pending");
+  char data[5];
+  require(reader.read_exact(data, 5) && std::string(data, 5) == "next\n", "unchanged tick");
+  require(!reader.peek_readable(), "empty after reading");
+  sender.close();
+  require(reader.wait_readable(5000) && reader.peek_readable() && reader.read_some(data, 5) == 0,
+          "EOF must end the bounded wait");
+}
+
 DGPP_TEST(journal_large_fragmented_record_scans_linearly_and_preserves_following_lines) {
   auto listener = dgpp::net::TcpListener::bind(0);
   const std::string payload(64ull << 20, 'x');
@@ -2782,11 +2801,11 @@ DGPP_TEST(journal_large_fragmented_record_scans_linearly_and_preserves_following
     // A generous deadline catches the old O(bytes^2 / read_size) scan.
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     const auto stopped = [&] { return std::chrono::steady_clock::now() > deadline; };
-    complete = reader.read_line(stopped, &line) && line == payload;
+    complete = reader.read_line(stopped, &line, true) && line == payload;
     if (complete) {
-      empty = reader.read_line(stopped, &line) && line.empty();
-      following = reader.read_line(stopped, &line) && line == "short";
-      eof = !reader.read_line(stopped, &line);
+      empty = reader.read_line(stopped, &line, true) && line.empty();
+      following = reader.read_line(stopped, &line, true) && line == "short";
+      eof = !reader.read_line(stopped, &line, true);
     }
   }
   sender.join();

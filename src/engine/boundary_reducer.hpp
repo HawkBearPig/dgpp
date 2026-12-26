@@ -30,6 +30,16 @@ struct BoundaryReducer {
   virtual bool can_gather_quarters() const { return false; }
   virtual bool token_partition(uint16_t*, int, int, bool) { return false; }
 
+  // Opt in at a boundary whose next kernel can load immutable weights
+  // while the exchange runs. It must wait before reading the result.
+  // Eager reducers and transports without PDL keep the regular ordering.
+  virtual void reduce_with_preload(uint16_t* partial, int rows, int hidden) {
+    reduce(partial, rows, hidden);
+  }
+  virtual bool gather_with_preload(uint16_t* buffer, int rows, int width) {
+    return token_partition(buffer, rows, width, true);
+  }
+
   // A synchronous bulk reducer whose reduce-scatter and all-gather
   // have the same owners. The caller settles outstanding folds and
   // waits for the producing event before each exchange. Work queued

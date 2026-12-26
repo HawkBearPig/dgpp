@@ -46,6 +46,11 @@ class TcpConn {
   // read_exact then returns false), so callers never block past the deadline.
   bool wait_readable(int timeout_ms);
 
+  // Optional low-latency receive path. On failure leave the caller on
+  // wait_readable. A peek never consumes bytes and treats EOF as ready.
+  bool set_busy_poll_us(int us);
+  bool peek_readable() const;
+
   // Whether the peer has closed or reset the connection: a zero-timeout
   // poll and a one-byte MSG_PEEK — nothing is consumed, so another
   // thread's reader is undisturbed, and pending unread data reads as

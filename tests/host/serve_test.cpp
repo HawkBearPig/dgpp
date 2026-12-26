@@ -607,6 +607,10 @@ class FakeFrontend : public ModelFrontend {
     m.arg_key_close = {kKeyClose, "</arg_key>"};
     m.arg_value_open = {kValueOpen, "<arg_value>"};
     m.arg_value_close = {kValueClose, "</arg_value>"};
+    if (grouped_call_format) {
+      m.tool_group_open = {1010, "<tool_calls:opensource>"};
+      m.tool_group_close = {1011, "</tool_calls:opensource>"};
+    }
     return m;
   }
   std::string last_globals() const {
@@ -625,6 +629,7 @@ class FakeFrontend : public ModelFrontend {
   // sets the switch before it builds its rig.
   static inline std::atomic<bool> json_call_format{false};
   static inline std::atomic<bool> glimmer_format{false};
+  static inline std::atomic<bool> grouped_call_format{false};
   // A template that writes a string `arguments` into the prompt as it is
   // (Amazon Ergo's), and the service's key for the calls it hands such a
   // frontend. Both are read when the rig is built.
@@ -3095,7 +3100,7 @@ DGPP_TEST(serve_historyThinkingKwargsKeepTheirNativeNames) {
   ServiceRig rig;
   for (bool supported : {false, true}) {
     rig.frontend.reads_preserve_thinking = supported;
-    for (const char* name : {"preserve_thinking", "preserve_reasoning", "clear_thinking",
+    for (const char* name : {"preserve_thinking", "preserved_thinking", "preserve_reasoning", "clear_thinking",
                              "drop_thinking", "truncate_history_thinking"}) {
       for (bool keep : {false, true}) {
         const auto ok = post_until_usage(
@@ -3104,7 +3109,7 @@ DGPP_TEST(serve_historyThinkingKwargsKeepTheirNativeNames) {
         require(ok.find("200 OK") != std::string::npos, "native kwarg is served: " + ok);
         const auto globals = dgpp::minijson::parse(rig.frontend.last_globals());
         require(globals.root.at(name).as_bool() == keep, "native kwarg retains its value");
-        for (const char* other : {"preserve_thinking", "preserve_reasoning", "clear_thinking",
+        for (const char* other : {"preserve_thinking", "preserved_thinking", "preserve_reasoning", "clear_thinking",
                                   "drop_thinking", "truncate_history_thinking"})
           if (std::string_view(name) != other)
             require(globals.root.find(other) == nullptr,
@@ -3134,7 +3139,7 @@ DGPP_TEST(serve_historyThinkingKwargsRemainIndependent) {
 
 DGPP_TEST(serve_historyThinkingValidationNamesTheField) {
   ServiceRig rig;
-  for (const char* name : {"preserve_thinking", "preserve_reasoning", "clear_thinking",
+  for (const char* name : {"preserve_thinking", "preserved_thinking", "preserve_reasoning", "clear_thinking",
                            "drop_thinking", "truncate_history_thinking"}) {
     const std::string key = std::string("\"") + name + "\":";
     const auto post_kw = [&](const std::string& kwargs) {
@@ -5172,6 +5177,23 @@ DGPP_TEST(serve_extensions_pdfWorkersKeepHealthResponsiveAndBounded) {
   require(interrupted.read_until("server_shutdown", 500).find("503 Service Unavailable") != std::string::npos,
           "shutdown stops extraction and drains its error response");
   require(rig.service.drained(), "file preprocessing participates in shutdown drain");
+}
+
+DGPP_TEST(serve_hy41_rejectsDeferredToolsBeforeFiltering) {
+  struct Format {
+    Format() { FakeFrontend::grouped_call_format = true; }
+    ~Format() { FakeFrontend::grouped_call_format = false; }
+  } format;
+  ServiceRig rig(8, dgpp::sample::greedy_params(), false, std::nullopt, true);
+  for (const auto& [tool, param] : std::vector<std::pair<std::string, std::string>>{
+      {R"({"name":"f","defer_loading":true})", "tools[0].defer_loading"},
+      {R"({"function":{"name":"f","defer_loading":true}})", "tools[0].function.defer_loading"},
+      {R"({"type":"custom","custom":{"name":"f","defer_loading":"yes"}})", "tools[0].custom.defer_loading"}}) {
+    const auto body = chat_body("abcd", 2, R"(,"tools":[)" + tool + "]");
+    expect_invalid_request(post_chat(rig, body, "\"param\""), param);
+  }
+  const auto body = chat_body("abcd", 2, R"(,"tools":[{"name":"f","defer_loading":false}])");
+  require(post_until_usage(rig, body).starts_with("HTTP/1.1 200"), "direct tools remain available");
 }
 
 DGPP_TEST(serve_edge_customToolValidationAndHistory) {

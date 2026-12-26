@@ -94,6 +94,7 @@
 #include "models/dsv41/model.hpp"
 #include "models/flint/config.hpp"
 #include "models/flint/forward.hpp"
+#include "models/hy41/forward.hpp"
 #include "models/glimmer/forward.hpp"
 #include "models/inkling2/config.hpp"
 #include "models/inkling2/draft.hpp"
@@ -126,6 +127,7 @@
 #include "serve/frontend.hpp"
 #include "serve/generation_service.hpp"
 #include "serve/glm_vision_frontend.hpp"
+#include "serve/hy41_frontend.hpp"
 #include "serve/http_server.hpp"
 #include "serve/inkling_vision_frontend.hpp"
 #include "serve/minimax_vision_frontend.hpp"
@@ -1302,6 +1304,82 @@ struct GlimmerFamily final : ServeFamily {
   }
 };
 
+struct Hy41Family final : ServeFamily {
+  dgpp::Hy41TextConfig cfg;
+  std::string ckpt;
+  dgpp::LatentFormat kv_format = dgpp::LatentFormat::kBf16;
+  std::unique_ptr<dgpp::Hy41Model> model;
+  Hy41Family(const std::string& checkpoint, dgpp::LatentFormat fmt)
+      : cfg(dgpp::Hy41TextConfig::from_json_file((fs::path(checkpoint) / "config.json").string())),
+        ckpt(checkpoint),
+        kv_format(fmt) {
+    if (kv_format != dgpp::LatentFormat::kBf16)
+      throw std::invalid_argument("Hy4.1-flash requires engine.kv_dtype=bf16");
+  }
+  const char* name() const override { return "hy_v4_flash"; }
+  bool has_ngram_table() const override { return true; }
+  ReasoningEfforts reasoning_efforts() const override { return {{"high"}, "no_think"}; }
+  int64_t vocab_size() const override { return cfg.vocab_size; }
+  const std::vector<int64_t>& eos_token_ids() const override { return cfg.eos_token_ids; }
+  int64_t position_limit() const override { return cfg.max_position_embeddings; }
+  int64_t block_tokens() const override { return dgpp::Hy41Model::kv_block_tokens_static(); }
+  int prefill_chunk_tokens() const override { return dgpp::Hy41Model::prefill_chunk_tokens(); }
+  std::string pool_check(int64_t) const override { return ""; }
+  const char* kv_format_name() const override { return dgpp::latent_format_name(kv_format); }
+  int decode_rows_cap() const override { return dgpp::Hy41Model::decode_rows_cap(); }
+  // The widest fold the decode graph records: a block output [rows, hidden].
+  size_t lat_slot_bytes(int decode_rows) const override {
+    return static_cast<size_t>(decode_rows) *
+           static_cast<size_t>(std::max(cfg.hidden_size, dgpp::hy41::kEngramWidth)) * 2;
+  }
+  // DFly is bundled with the target and uses the graph block verifier.
+  // The token rule uses P(draft) for its deterministic argmax proposals.
+  void configure_mtp_depth(int depth) override { cfg.enable_dfly(depth); }
+  int draft_block_rows() const override { return cfg.dfly_depth; }
+  bool greedy_draft_default() const override { return true; }
+  dgpp::MemoryPlan plan(int forward_rows, int64_t context, int rank, int world_, bool fabric,
+                        int slots, bool mtp, int decode_rows) const override {
+    return dgpp::Hy41Model::plan_memory(cfg, forward_rows, context, fabric ? rank : 0,
+                                        fabric ? world_ : 1, dgpp::Hy41Residency::Resident, slots,
+                                        mtp, decode_rows, kv_format, /*serving_logits=*/true);
+  }
+  size_t snapshot_bytes(int world_, bool mtp) const override {
+    return dgpp::Hy41Model::session_snapshot_bytes(cfg, world_, mtp);
+  }
+  size_t cache_block_bytes(int world_, bool) const override {
+    return dgpp::Hy41Model::kv_block_bytes_static(cfg, 0, world_, kv_format);
+  }
+  void build_model(dgpp::BoundaryReducer* reducer, int rank, int world_, bool fabric,
+                   int forward_rows, int64_t pool_tokens, int slots, bool mtp,
+                   int decode_rows) override {
+    dgpp::Hy41LayerStream::set_resident_image_dir(dgpp::resident_image_dir());
+    model = std::make_unique<dgpp::Hy41Model>(
+        cfg, ckpt, forward_rows, pool_tokens, dgpp::Hy41Residency::Resident, reducer,
+        fabric ? rank : 0, fabric ? world_ : 1, slots, mtp, decode_rows, kv_format,
+        /*serving_logits=*/true);
+  }
+  void destroy_model() override { model.reset(); }
+  size_t model_snapshot_bytes() const override {
+    return model ? model->session_snapshot_bytes() : 0;
+  }
+  std::unique_ptr<ServeGraphEngine> make_graph_engine(
+      dgpp::net::CollectiveBus* bus, int rank, int world_, uint16_t* pick_scratch,
+      int batch_min_live, uint16_t* prefix_scratch, uint16_t* gather_scratch, int candidates,
+      const dgpp::text::GrammarVocab* grammar, int prefix_slots, int mtp_depth,
+      bool compact_batches, int lookup_tail = 0) override {
+    return std::make_unique<ServeGraphEngineOf<dgpp::Hy41Model>>(
+        model.get(), bus, rank, world_, pick_scratch, cfg.vocab_size, /*pick_timeout_ms=*/60000,
+        batch_min_live, prefix_scratch, gather_scratch, candidates, grammar, prefix_slots,
+        mtp_depth, compact_batches, lookup_tail);
+  }
+  std::unique_ptr<dgpp::sched::SchedulerEngine> make_eager_engine(
+      int slots, dgpp::DecodePick pick, dgpp::DecodeSample sample,
+      const dgpp::text::GrammarVocab* grammar, int prefix_slots) override {
+    return std::make_unique<dgpp::EagerEngineAdapter<dgpp::Hy41Model>>(
+        model.get(), slots, std::move(pick), std::move(sample), grammar, prefix_slots);
+  }
+};
+
 struct FlintFamily final : ServeFamily {
   dgpp::FlintTextConfig cfg;
   std::string ckpt;
@@ -1848,6 +1926,7 @@ std::unique_ptr<ServeFamily> make_family(const std::string& ckpt, std::string_vi
   if (arch == dgpp::ModelArchitecture::Dory) return std::make_unique<DoryFamily>(ckpt, world);
   if (arch == dgpp::ModelArchitecture::MuseGlimmer)
     return std::make_unique<GlimmerFamily>(ckpt, kv_format, activations == "native");
+  if (arch == dgpp::ModelArchitecture::Hy41Flash) return std::make_unique<Hy41Family>(ckpt, kv_format);
   if (arch == dgpp::ModelArchitecture::Flint) return std::make_unique<FlintFamily>(ckpt, kv_format);
   if (arch == dgpp::ModelArchitecture::Ergo) return std::make_unique<ErgoFamily>(ckpt, kv_format);
   if (arch == dgpp::ModelArchitecture::MinimaxM3)
@@ -2049,6 +2128,8 @@ int serve_openai(dgpp::sched::SchedulerEngine* engine, int64_t vocab_size,
       const auto ids = engine->image_token_ids();
       if (family_name == "glm5")
         vision_frontend = std::make_unique<dgpp::serve::GlmVisionFrontend>(&tok, &*tpl, ids);
+      else if (family_name == "hy_v4_flash")
+        vision_frontend = std::make_unique<dgpp::serve::Hy41VisionFrontend>(&tok, &*tpl, ids);
       else if (qwen4_family(family_name) || family_name == "qwen3_5")
         vision_frontend = std::make_unique<dgpp::serve::QwenVisionFrontend>(&tok, &*tpl, ids);
       else if (family_name == "muse_glimmer") {
@@ -4152,6 +4233,26 @@ int main(int argc, char** argv) {
       return 1;
     }
     const std::string family_name = std::string(family->name());
+    if (family_name == "hy_v4_flash" &&
+        ((bf16_weights != "checkpoint" && bf16_weights != "bf12") ||
+         dgpp::bf16_residency() == dgpp::Bf16Residency::Bf12AndBf16 ||
+         dense_weights != "checkpoint" || ngram_table != "resident")) {
+      DGPP_LOG_ERROR("Hy4.1-flash requires engine.bf16_weights=checkpoint or bf12, engine.dense_weights=checkpoint "
+                     "and engine.ngram_table=resident");
+      return 2;
+    }
+    if (family_name == "hy_v4_flash") {
+      if (draft_head != "exact" || mtp_head != "checkpoint") {
+        DGPP_LOG_ERROR("Hy4.1-flash DFly requires the exact checkpoint head before logit correction");
+        return 2;
+      }
+      if (mtp && (mtp_draft == "sampled" || lookup_tail)) {
+        DGPP_LOG_ERROR("Hy4.1-flash DFly requires greedy draft proposals and no lookup tail");
+        return 2;
+      }
+      DGPP_LOG_INFO("serve: Hy4.1-flash weight residency {}, DFly proposals {}",
+                    dgpp::bf16_residency_name(dgpp::bf16_residency()), mtp ? mtp_depth : 0);
+    }
     if (mtp) family->configure_mtp_depth(mtp_depth);
     // The Dory family's two keys (docs/dory_plan.md D1, D2) and its two
     // refusals (plan D4): no draft layer, so speculation is refused by name,
@@ -4330,7 +4431,7 @@ int main(int argc, char** argv) {
       DGPP_LOG_INFO("serve: DeepSeek-V4.1 prefill mode {} ({})", prefill,
                     prefill == "bounded" ? "the decoder over the last window rows of each prompt" : "every layer over every row");
     const dgpp::GlmGenerationDefaults generation_defaults =
-        dgpp::GlmGenerationDefaults::from_checkpoint_dir(ckpt, family->vocab_size());
+        dgpp::GlmGenerationDefaults::from_checkpoint_dir(ckpt, family->vocab_size(), family_name == "hy_v4_flash");
     // Stop policy must not mutate the model's trained token semantics:
     // Qwen PLE uses config.json's EOS to pad and reset n-gram history.
     const auto generation_eos =
@@ -4590,7 +4691,9 @@ int main(int argc, char** argv) {
     // scheduled depth options (configure_verify_schedule).
     // A per-request schedule waits for confidence near the
     // previous replay's end. Share one graph per shape across both events.
-    const bool reuse_graphs = (ergo_family || flash || nemo) &&
+    // DFly at eight slots and depth three needs 134 bus variants
+    // here. Duplicating every executable would exceed the 256 IDs.
+    const bool reuse_graphs = (ergo_family || flash || nemo || family_name == "hy_v4_flash") &&
                               mtp_schedule && mtp_schedule_per_request;
     size_t graph_bytes = 0;
     if (decode_graph && family->graph_variant_bytes(!dflash_dir.empty()) > 0) {
@@ -4855,7 +4958,9 @@ int main(int argc, char** argv) {
         bus_options.write_trailer_wait = bus_transport == dgpp::net::BusLatencyTransport::kWrite;
         // The bus selects two-stage reductions by message size and rails.
         const bool glimmer = dynamic_cast<const GlimmerFamily*>(family.get()) != nullptr;
-        if (nemo || glimmer) bus_options.write_two_stage = bus_options.write_trailer_wait && world == 4;
+        // Hy4.1 also gathers disjoint projection columns on the two-rail graph.
+        if (nemo || glimmer || dynamic_cast<const Hy41Family*>(family.get()))
+          bus_options.write_two_stage = bus_options.write_trailer_wait && world == 4;
         if (flash)
           bus_options.write_two_stage = bus_options.write_trailer_wait && world == 4 &&
                                         flash->cfg.hidden_size == 5120 && flash->cfg.num_hidden_layers == 40;
@@ -4877,7 +4982,8 @@ int main(int argc, char** argv) {
 
         // NemoChonk and DeepSeek-V4.1-Flash use stream-ordered reductions.
         // DGPP_DSV41_EAGER_FOLD=1 selects host-driven folds for DeepSeek.
-        const bool stream_folds = nemo || (std::string(family->name()) == "deepseek_v41" &&
+        const bool stream_folds = nemo || family_name == "hy_v4_flash" ||
+                                  (std::string(family->name()) == "deepseek_v41" &&
                                    std::getenv("DGPP_DSV41_EAGER_FOLD") == nullptr) ||
                                   std::string(family->name()) == "deepseek_v4";
         std::unique_ptr<dgpp::BoundaryReducer> reducer_owner;

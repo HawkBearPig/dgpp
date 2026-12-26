@@ -29,6 +29,7 @@ enum class ModelArchitecture : int {
   NemoChonkFlash,  // Mistral consolidated params.json
   Ergo,  // ErgoForCausalLM / ergo (Amazon Ergo, the EXL3 trellis packs, docs/ergo_plan.md)
   NemoChonkNano,  // Mistral consolidated params.json
+  Hy41Flash,  // HYV4FlashForConditionalGeneration / hy_v4_flash
 };
 
 constexpr const char* model_architecture_name(ModelArchitecture a) {
@@ -51,6 +52,7 @@ constexpr const char* model_architecture_name(ModelArchitecture a) {
       return "inkling2_loop";
     case ModelArchitecture::NemoChonkFlash: return "nemochonk_flash";
     case ModelArchitecture::NemoChonkNano: return "nemochonk_nano";
+    case ModelArchitecture::Hy41Flash: return "hy_v4_flash";
     case ModelArchitecture::Ergo:
       return "ergo";
   }

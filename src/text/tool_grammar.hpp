@@ -294,6 +294,7 @@ class GrammarState {
   enum class State {
     kThink,       // before </think>
     kTop,         // between calls (or before the first)
+    kCallGroup,   // Hy4.1: one or more typed calls, then the group closer
     kName,        // inside a call: the function name (complete when a
                   // target matches; <arg_key> / </tool_call> then close it)
     kKey,         // an argument key

@@ -60,7 +60,7 @@ ap.add_argument("--concurrency", type=int, default=4)
 ap.add_argument("--max-tokens", type=int, default=2048)
 ap.add_argument("--retry-max-tokens", type=int, default=8192,
                 help="the larger cap a response cut at the standard cap is asked once more under (0: no retry)")
-ap.add_argument("--reasoning-effort", default="low")
+ap.add_argument("--reasoning-effort", help="default low, or high for Hy4.1-flash which has one reasoning level")
 ap.add_argument("--no-think", action="store_true",
                 help="chat_template_kwargs.enable_thinking=false (the templates that read it: "
                      "Qwen3.8-Flash-Next, GLM-4.7 — GLM-4.7 ignores reasoning_effort and thinks to the cap otherwise)")
@@ -95,6 +95,8 @@ def request(path, body=None, timeout=900):
 
 
 MODEL = args.model or request("/v1/models")["data"][0]["id"]
+if args.reasoning_effort is None:
+    args.reasoning_effort = "high" if MODEL == "tencent/Hy4.1-flash" else "low"
 
 
 def chat(messages, max_tokens=None, response_format=None):

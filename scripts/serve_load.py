@@ -10,7 +10,8 @@ legacy output-span rate. SSE updates can carry several tokens.
 Use --classes to run separate sweeps for prose, code, JSON, math and chat.
 On a server without a thinking switch, default class sweeps use text
 completion for visible answers. Qwen4 and Avifenesh 1214 also use Python
-completion for the code class. --think retains the server's chat mode.
+completion for the code class. Hy4.1-flash uses chat with a code-first
+instruction. --think retains the server's original chat prompt.
 Use --temperature to measure sampled requests.
 
     serve_load.py HOST PORT [--concurrency 1,2,4] [--max-tokens 320] [--think]
@@ -235,6 +236,10 @@ def stream_one(host, port, model, prompt, max_tokens, think, out, temperature=0,
 
 def _stream_one(host, port, model, prompt, max_tokens, think, out, temperature, on_update=None, *,
                 capture_request=False, prompt_class=None):
+    # Hy4.1 can spend 256 chat tokens on an introduction and imports.
+    # Keep the entire answer in generation and hash the actual request.
+    if not think and prompt_class == "code" and model == "tencent/Hy4.1-flash":
+        prompt += " Output only Python code. Start with a function or class definition immediately after any imports."
     endpoint = "/v1/chat/completions"
     body = {
         "model": model,

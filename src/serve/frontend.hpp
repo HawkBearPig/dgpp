@@ -57,7 +57,9 @@ class TextFrontend : public ModelFrontend {
     return tok_->decode(ids, /*skip_special_tokens=*/true);
   }
 
-  bool template_reads(std::string_view name) const override { return tpl_->reads(name); }
+  bool template_reads(std::string_view name) const override {
+    return tpl_->reads(name) || (name == "enable_thinking" && has_binary_effort());
+  }
 
   // The family's declaration that its template takes its own effort names
   // (ServeFamily::reasoning_efforts): the positive levels, and `off` when
@@ -68,8 +70,6 @@ class TextFrontend : public ModelFrontend {
   void declare_reasoning_efforts(std::vector<std::string> levels, std::string off = {}) {
     if (levels.empty() || !tpl_->reads("reasoning_effort"))
       throw std::invalid_argument("TextFrontend: declared reasoning efforts need a template that reads reasoning_effort");
-    if (!off.empty() && !tpl_->reads("enable_thinking"))
-      throw std::invalid_argument("TextFrontend: a declared off word needs a template with a thinking switch");
     efforts_ = std::move(levels);
     effort_off_ = std::move(off);
   }
@@ -79,8 +79,9 @@ class TextFrontend : public ModelFrontend {
     if (!efforts_.empty()) {
       ReasoningSettings declared;
       if (effort == "none" || (!effort_off_.empty() && effort == effort_off_)) {
-        if (!tpl_->reads("enable_thinking")) throw std::invalid_argument("this model cannot disable reasoning");
-        declared.enable_thinking = false;
+        if (tpl_->reads("enable_thinking")) declared.enable_thinking = false;
+        else if (!effort_off_.empty()) declared.effort = effort_off_;
+        else throw std::invalid_argument("this model cannot disable reasoning");
         return declared;
       }
       if (std::find(efforts_.begin(), efforts_.end(), effort) == efforts_.end()) {
@@ -121,6 +122,14 @@ class TextFrontend : public ModelFrontend {
   std::string render_chat(const minijson::Value& globals) const override {
     dgpp::text::Value::Members members;
     for (const minijson::Member& m : globals.members()) {
+      // A binary effort template such as Hy4.1 has no separate switch.
+      // The API has already checked for conflicts between the two fields.
+      if (m.key == "enable_thinking" && has_binary_effort()) {
+        if (!globals.find("reasoning_effort"))
+          members.emplace_back("reasoning_effort", dgpp::text::Value::string_value(
+                                                       m.value.as_bool() ? efforts_.front() : effort_off_));
+        continue;
+      }
       members.emplace_back(m.key, dgpp::text::Value::from_minijson(m.value));
     }
     if (markers_.glimmer_message.available())
@@ -143,6 +152,10 @@ class TextFrontend : public ModelFrontend {
   }
 
  private:
+  bool has_binary_effort() const {
+    return !effort_off_.empty() && efforts_.size() == 1 && !tpl_->reads("enable_thinking");
+  }
+
   const dgpp::text::Tokenizer* tok_;
   const dgpp::text::ChatTemplate* tpl_;
   dgpp::text::ChatMarkers markers_;

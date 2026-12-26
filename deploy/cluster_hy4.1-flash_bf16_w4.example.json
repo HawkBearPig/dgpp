@@ -1,0 +1,33 @@
+{
+  "model": "tencent/Hy4.1-flash",
+  "world_size": 4,
+  "release": "",
+  "engine": {
+    "max_concurrency": 8,
+    "kv_capacity": 262144,
+    "kv_dtype": "bf16",
+    "bf16_weights": "bf12",
+    "default_max_tokens": 8192,
+    "prefill_idle_budget_tokens": 8192,
+    "prefill_idle_floor_tokens": 8192,
+    "queue_limit": 8,
+    "max_connections": 64,
+    "decode_graph": true,
+    "mtp": true,
+    "mtp_depth": 3,
+    "mtp_schedule": true,
+    "mtp_schedule_min_depth": 0,
+    "mtp_schedule_per_request": true,
+    "mtp_schedule_base_ms": 26,
+    "mtp_schedule_row_ms": 8,
+    "mtp_schedule_adapt": true,
+    "prefix_cache_gib": 1,
+    "admission": "full",
+    "admission_window": 256,
+    "sampling_candidates": 128,
+    "stats_interval_s": 10
+  },
+  "paths": {
+    "resident_cache": ""
+  }
+}

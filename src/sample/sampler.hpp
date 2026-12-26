@@ -47,8 +47,10 @@
 // loader contract already grants CPU-readable resident buffers), so a
 // rank samples its vocab slice without a staging copy.
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdint>
+#include <numeric>
 #include <stdexcept>
 #include <unordered_map>
 #include <utility>
@@ -1212,66 +1214,97 @@ inline Result sample_reference_sharded(
   return decision.result;
 }
 
-// The full-logit FALLBACK's decision, given the complete PENALIZED logits
-// (every rank's slice gathered) and the fold normalizer the prefix step
-// already transported. Bitwise sample_reference_sharded()'s result, by width
-// independence: widening exact prefixes are tried first (a partial sort of
-// the vocabulary costs O(V log k), the complete sort O(V log V)), and the
-// first width whose decision resolves is the complete list's decision; the
-// complete list is the last width and always resolves. A fallback here
-// consumes no draw until it resolves, so the counter advances exactly once.
-// Masked (-inf) logits are absent: the decision's vocabulary is the count
-// of present ids, so the complete list is complete over them.
-inline Result sample_complete_logits(const float* adjusted, int vocab,
-                                     double normalizer, const Params& p,
-                                     Rng& rng) {
-  if (adjusted == nullptr || vocab <= 0)
-    throw std::invalid_argument("glm_sample: empty complete logits");
-  const int present = count_present(adjusted, vocab);
-  if (present <= 0)
-    throw std::invalid_argument("glm_sample: every logit is masked");
-  static constexpr int kWidths[] = {1024, 8192, 65536};
-  for (int width : kWidths) {
-    if (width >= present) break;
-    const std::vector<Candidate> prefix = local_topk(adjusted, vocab, 0, width);
-    const PrefixDecision d = sample_from_prefix(prefix, present, normalizer, p, rng);
-    if (d.resolved) return d.result;
+namespace detail {
+
+// Ascending integer keys for descending IEEE float logits. Positive
+// magnitudes run backwards, negative ones forwards. Equal zeros share a
+// key while the payload keeps its original sign. Both passes are stable
+// and start from ascending ids, giving exactly candidate_before on ties.
+inline std::vector<Candidate> radix_candidates(const float* adjusted, int vocab,
+                                               int present) {
+  const auto key = [](float value) {
+    const uint32_t bits = std::bit_cast<uint32_t>(value == 0.0f ? 0.0f : value);
+    return bits >> 31 ? bits : bits ^ 0x7fffffffu;
+  };
+  std::vector<int> low(65536), high(65536);
+  for (int id = 0; id < vocab; ++id) {
+    if (!present_logit(adjusted[id])) continue;
+    const uint32_t k = key(adjusted[id]);
+    ++low[k & 0xffff];
+    ++high[k >> 16];
   }
-  const std::vector<Candidate> sorted = sort_slice(adjusted, vocab, 0);
-  const PrefixDecision d = sample_from_prefix(sorted, present, normalizer, p, rng);
-  if (!d.resolved)
-    throw std::logic_error("glm_sample: the complete logits must resolve");
-  return d.result;
+  std::exclusive_scan(low.begin(), low.end(), low.begin(), 0);
+  std::exclusive_scan(high.begin(), high.end(), high.begin(), 0);
+  std::vector<int> ids(present);
+  for (int id = 0; id < vocab; ++id)
+    if (present_logit(adjusted[id]))
+      ids[low[key(adjusted[id]) & 0xffff]++] = id;
+  std::vector<Candidate> sorted(present);
+  for (int id : ids) {
+    const float value = adjusted[id];
+    sorted[high[key(value) >> 16]++] = {id, value};
+  }
+  return sorted;
 }
 
-// The speculative row-0 decision over the complete penalized logits (the
-// fallback's, and the reference's) — widening exact prefixes then the full
-// sort, bitwise what a resolving prefix decides.
-inline SpecPrefixDecision spec_accept_complete(const float* adjusted, int vocab,
-                                               double normalizer, int32_t draft,
-                                               const Params& p, Rng& rng) {
+// Widen the complete, already penalized gather under the transported
+// normalizer. A miss consumes no RNG draws. Keep the first cheap prefix
+// for concentrated rows, then reuse one canonical order for large,
+// untruncated tails. Trying the same widths preserves the first resolving
+// prefix's covered_mass as well as the actual decision. For small or
+// tightly masked rows, two 16-bit histograms cost more than they save.
+template <class Decide>
+inline auto decide_complete(const float* adjusted, int vocab, const Params& p,
+                            Decide decide) {
   if (adjusted == nullptr || vocab <= 0)
     throw std::invalid_argument("glm_sample: empty complete logits");
   const int present = count_present(adjusted, vocab);
   if (present <= 0)
     throw std::invalid_argument("glm_sample: every logit is masked");
-  // A masked draft is known excluded: probability 0 whatever the list shows.
-  const bool draft_excluded =
-      draft < 0 || draft >= vocab || !present_logit(adjusted[draft]);
+  std::vector<Candidate> sorted;
   static constexpr int kWidths[] = {1024, 8192, 65536};
   for (int width : kWidths) {
     if (width >= present) break;
-    const std::vector<Candidate> prefix = local_topk(adjusted, vocab, 0, width);
-    const SpecPrefixDecision d = spec_accept_from_prefix(
-        prefix, present, normalizer, draft, p, rng, draft_excluded);
+    if (width == 8192 && present >= 32768 && p.top_k == 0 &&
+        p.top_p == 1.0f && p.min_p == 0.0f)
+      sorted = radix_candidates(adjusted, vocab, present);
+    const auto prefix = sorted.empty()
+                            ? local_topk(adjusted, vocab, 0, width)
+                            : std::vector<Candidate>(sorted.begin(), sorted.begin() + width);
+    auto d = decide(prefix, present);
     if (d.resolved) return d;
   }
-  const std::vector<Candidate> sorted = sort_slice(adjusted, vocab, 0);
-  const SpecPrefixDecision d = spec_accept_from_prefix(
-      sorted, present, normalizer, draft, p, rng, draft_excluded);
+  if (sorted.empty()) sorted = sort_slice(adjusted, vocab, 0);
+  auto d = decide(sorted, present);
   if (!d.resolved)
     throw std::logic_error("glm_sample: the complete logits must resolve");
   return d;
+}
+
+}  // namespace detail
+
+// Bitwise sample_reference_sharded()'s result by width independence.
+inline Result sample_complete_logits(const float* adjusted, int vocab,
+                                     double normalizer, const Params& p,
+                                     Rng& rng) {
+  const auto decide = [&](const std::vector<Candidate>& prefix, int present) {
+    return sample_from_prefix(prefix, present, normalizer, p, rng);
+  };
+  return detail::decide_complete(adjusted, vocab, p, decide).result;
+}
+
+// The speculative row-0 decision over the complete penalized logits.
+inline SpecPrefixDecision spec_accept_complete(const float* adjusted, int vocab,
+                                               double normalizer, int32_t draft,
+                                               const Params& p, Rng& rng) {
+  const auto decide = [&](const std::vector<Candidate>& prefix, int present) {
+    // A masked draft has probability zero even on an incomplete prefix.
+    const bool excluded =
+        draft < 0 || draft >= vocab || !present_logit(adjusted[draft]);
+    return spec_accept_from_prefix(prefix, present, normalizer, draft, p, rng,
+                                   excluded);
+  };
+  return detail::decide_complete(adjusted, vocab, p, decide);
 }
 
 // The sampler for a host that holds EVERY logit (world 1's full head, or a

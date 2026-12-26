@@ -27,6 +27,7 @@
 #include "models/glm/forward.hpp"
 #include "models/glm/route_audit.hpp"
 #include "models/glm4/forward.hpp"
+#include "models/hy41/forward.hpp"
 #include "models/glm_dsa/model.hpp"
 #include "models/inkling2/forward.hpp"
 #include "models/mimo/forward.hpp"
@@ -69,7 +70,7 @@ template <class Output> void close(const Output& a, const Output& b, const char*
 }
 #ifdef DGPP_TEST_HAS_BUS
 template <class Model> void check_graph(Model& model, Model& reference, int vocab,
-    const std::vector<int64_t>& a, const std::vector<int64_t>& b, int unit, bool compact) {
+    const std::vector<int64_t>& a, const std::vector<int64_t>& b, int unit, bool compact, bool ragged = false) {
   const int decoder = model.max_session_requests() - 1;
   net::BusOptions options;
   options.world_size = 1;
@@ -88,6 +89,15 @@ template <class Model> void check_graph(Model& model, Model& reference, int voca
     {
       GraphEngineAdapter<Model> engine(&model, &bus, 0, 1, scratch, vocab, 60000,
           2, nullptr, nullptr, 1, nullptr, 0, model.mtp_enabled() && Model::kBatchedDraftChain ? 3 : 1, compact);
+      if (ragged) {
+        engine.configure_verify_schedule(true, 5.f, 1.f / 31.f, 0, 26.f);
+        engine.configure_schedule_per_request(true, /*reuse_graphs=*/true);
+        // Slot zero verifies no proposals. The high slot cycles through
+        // every width, including recovery after an empty verification.
+        engine.set_verify_depth_hook([round = 0](int req, int, const float*, int depth) mutable {
+          return req == 0 ? 0 : round++ % (depth + 1);
+        });
+      }
       sched::AdmissionPolicy policy;
       policy.prefill_budget_tokens = 2 * unit;
       policy = serve::resolve_prefill_policy(policy, engine, std::nullopt);
@@ -482,6 +492,29 @@ DGPP_TEST(shared_prefill_glm_mixed_decoder_rows_are_native) {
             "mixed GLM check releases KV");
   }
 }
+DGPP_TEST(shared_prefill_hy41) {
+  const std::string dir = "hy41_forward_fixture";
+  const auto cfg = Hy41TextConfig::from_json_file(dir + "/config.json");
+  check<Hy41Model>([&](bool mtp, bool) {
+    return std::make_unique<Hy41Model>(cfg, dir, 256, 3072, Hy41Residency::Resident, nullptr, 0, 1, 3, mtp);
+  }, cfg.vocab_size, 1, true, false, false);
+}
+
+#ifdef DGPP_TEST_HAS_BUS
+void check_hy41_dfly(bool current_group_only) {
+  const std::string dir = "hy41_forward_fixture";
+  auto cfg = Hy41TextConfig::from_json_file(dir + "/config.json");
+  if (current_group_only) cfg.index_topk = 4;
+  Hy41Model target(cfg, dir, 256, 3072, Hy41Residency::Resident, nullptr, 0, 1, 3);
+  cfg.enable_dfly(3);
+  Hy41Model draft(cfg, dir, 256, 3072, Hy41Residency::Resident, nullptr, 0, 1, 3, true, 12);
+  check_graph(draft, target, cfg.vocab_size, tokens(99, cfg.vocab_size, 13), tokens(62, cfg.vocab_size, 7), 8, false);
+  check_graph(draft, target, cfg.vocab_size, tokens(99, cfg.vocab_size, 13), tokens(62, cfg.vocab_size, 7), 8, false, true);
+}
+DGPP_TEST(shared_prefill_hy41_dfly) { check_hy41_dfly(false); }
+DGPP_TEST(shared_prefill_hy41_dfly_current_group) { check_hy41_dfly(true); }
+#endif
+
 DGPP_TEST(shared_prefill_glm4) {
   const auto cfg = glm4fx::tiny_config();
   const std::string dir = "shared_glm4_fixture";

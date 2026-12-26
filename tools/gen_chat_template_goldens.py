@@ -1106,6 +1106,38 @@ INKLING_CASES = [
 ]
 
 
+def hy41_cases():
+    user = {"role": "user", "content": "Συντάξτε μια απάντηση.  Hello，世界𠀀。1234567\nかなカナ e\u0301🦋\r\n"}
+    system = {"role": "system", "content": "Be concise."}
+    earlier = {"role": "assistant", "content": "OK", "reasoning": "earlier", "reasoning_content": "unused"}
+    again = {"role": "user", "content": [{"type": "text", "text": "And "}, {"type": "text", "text": "now?"}]}
+    tool = {"type": "function", "function": {"name": "query", "description": "查 <&>",
+            "parameters": {"type": "object", "properties": {"label": {"type": "string"},
+                           "count": {"type": "integer"}, "more": {"type": "array"}}}, "strict": False}}
+    tools = [tool, {"name": "ping"}, {"name": "delayed", "defer_loading": True}]
+    calls = [{"id": "a", "type": "function", "function": {"name": "query",
+              "arguments": {"label": "012", "count": 3, "more": [True, {"city": "天津"}]}}},
+             {"id": "b", "type": "function", "function": {"name": "ping", "arguments": {}}}]
+    assistant = {"role": "assistant", "content": None, "tool_calls": calls, "reasoning_content": "two calls"}
+    image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,"
+             "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a0ioAAAAASUVORK5CYII="}}
+    first = {"role": "tool", "tool_call_id": "a", "content": "result A"}
+    last = {"role": "tool", "tool_call_id": "b", "content": "result B"}
+    return [
+        ("utf8", {"messages": [user]}),
+        ("plain", {"messages": [system, user], "reasoning_effort": "no_think"}),
+        ("strip", {"messages": [user, earlier, again], "reasoning_effort": "high"}),
+        ("keep", {"messages": [user, earlier, again], "preserved_thinking": True}),
+        ("no_history", {"messages": [user, earlier, again], "preserved_thinking": True,
+                        "reasoning_effort": "no_think"}),
+        ("ordered", {"messages": [system, user, assistant, last, first], "tools": tools}),
+        ("ambiguous", {"messages": [user, assistant, last, {**first, "tool_call_id": "b"}], "tools": tools}),
+        ("calls", {"messages": [user, assistant], "tools": tools}),
+        ("images", {"messages": [{"role": "user", "content": [image, {"type": "text", "text": "比较"}, image]}],
+                    "add_vision_id": True}),
+    ]
+
+
 def main():
     import argparse
     ap = argparse.ArgumentParser()
@@ -1122,9 +1154,11 @@ def main():
     is_mimo = "MiMo" in model
     is_flint = "flint" in model.lower()
     is_inkling = "inkling" in model.lower()
-    cases = (INKLING_CASES if is_inkling else FLINT_CASES if is_flint else MIMO_CASES if is_mimo else
+    is_hy41 = model == "tencent/Hy4.1-flash"
+    cases = (hy41_cases() if is_hy41 else INKLING_CASES if is_inkling else FLINT_CASES if is_flint else MIMO_CASES if is_mimo else
              QWEN4_CASES if is_qwen4 else QWEN_CASES if is_qwen else GLM4_CASES if is_glm4 else CASES)
     out_path = args.out_opt or args.out or (
+        "tests/data/hy41_prompt_goldens.jsonl" if is_hy41 else
         "tests/data/qwen4_chat_template_goldens.jsonl" if is_qwen4 else
         "tests/data/inkling2_chat_template_goldens.jsonl" if is_inkling else
         "tests/data/flint_chat_template_goldens.jsonl" if is_flint else
@@ -1141,7 +1175,7 @@ def main():
     tok_raw = pathlib.Path(tok_path).read_bytes()
     template_hash = f"{fnv1a64(tpl_raw):016x}"
     tok_hash = f"{fnv1a64(tok_raw):016x}"
-    if (not is_qwen and not is_qwen4 and not is_glm4 and not is_mimo and not is_flint and not is_inkling
+    if (not is_hy41 and not is_qwen and not is_qwen4 and not is_glm4 and not is_mimo and not is_flint and not is_inkling
             and tok_hash != "700b4469fc43f23b"):
         sys.exit(f"unexpected tokenizer revision {tok_hash} — the tokenizer "
                  "goldens are keyed to 700b4469fc43f23b")
@@ -1162,7 +1196,7 @@ def main():
         }
         f.write(json.dumps(header, ensure_ascii=False) + "\n")
         for name, kwargs in cases:
-            rendered = template.render(**kwargs)
+            rendered = template.render(add_generation_prompt=True, **kwargs) if is_hy41 else template.render(**kwargs)
             if not rendered:
                 sys.exit(f"case {name} rendered empty — generator bug")
             ids = tok.encode(rendered).ids

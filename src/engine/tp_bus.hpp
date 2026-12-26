@@ -497,6 +497,12 @@ struct GraphRecordReducer final : BoundaryReducer {
   }
 
   void reduce(uint16_t* partial, int rows, int hidden) override {
+    record_reduce(partial, rows, hidden, false);
+  }
+  void reduce_with_preload(uint16_t* partial, int rows, int hidden) override {
+    record_reduce(partial, rows, hidden, true);
+  }
+  void record_reduce(uint16_t* partial, int rows, int hidden, bool release) {
     if (partial != stable_)
       throw std::runtime_error(
           "graph record reducer: the capture walk must fold the staged "
@@ -507,7 +513,7 @@ struct GraphRecordReducer final : BoundaryReducer {
           "graph record reducer: boundary must be decode-shaped");
     std::string err;
     const size_t elems = static_cast<size_t>(rows) * static_cast<size_t>(hidden);
-    if (!bus_.allreduce_record(stream_, partial, partial, elems, &err))
+    if (!bus_.allreduce_record(stream_, partial, partial, elems, &err, release))
       throw std::runtime_error("graph record reducer: allreduce_record "
                                "rejected: " + err);
   }
@@ -518,11 +524,17 @@ struct GraphRecordReducer final : BoundaryReducer {
   bool can_gather_quarters() const override { return bus_.supports_quarter_gather(); }
 
   bool token_partition(uint16_t* buffer, int rows, int width, bool gather) override {
+    return record_partition(buffer, rows, width, gather, false);
+  }
+  bool gather_with_preload(uint16_t* buffer, int rows, int width) override {
+    return record_partition(buffer, rows, width, true, true);
+  }
+  bool record_partition(uint16_t* buffer, int rows, int width, bool gather, bool release) {
     const bool compact = gather && rows == 4 && can_gather_quarters();
     if ((!compact && !bus_.supports_token_partition()) || rows <= 0 || width <= 0 || width % 8 ||
         static_cast<size_t>(rows) * width > max_elems_) return false;
     std::string error;
-    if (!bus_.allreduce_record(stream_, buffer, buffer, static_cast<size_t>(rows) * width, &error, false,
+    if (!bus_.allreduce_record(stream_, buffer, buffer, static_cast<size_t>(rows) * width, &error, release,
                                {static_cast<uint32_t>(width), gather}))
       throw std::runtime_error("recording partitioned token rows: " + error);
     return true;
