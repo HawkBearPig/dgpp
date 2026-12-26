@@ -85,17 +85,19 @@ struct GlmGenerationDefaults {
   // Parse the root object of generation_config.json. Present fields are
   // strict: wrong types, non-finite values, invalid ranges, and bad EOS ids
   // fail at model load rather than changing sampling semantics silently.
+  // Some generation files encode unrestricted top-k as -1. This convention
+  // only applies to checkpoints that explicitly opt into it.
   static GlmGenerationDefaults parse(const minijson::Value& root,
-                                     int vocab_size);
+                                     int vocab_size, bool minus_one_disables_top_k = false);
   static GlmGenerationDefaults from_json_file(const std::string& path,
-                                              int vocab_size);
+                                              int vocab_size, bool minus_one_disables_top_k = false);
 
   // Load DIR/generation_config.json. A genuinely absent file is allowed and
   // returns greedy-safe defaults with file_found=false; malformed or
   // unreadable files still fail loudly. This function logs the exact missing
   // file/field fallback required by DESIGN §10.
   static GlmGenerationDefaults from_checkpoint_dir(const std::string& dir,
-                                                   int vocab_size);
+                                                   int vocab_size, bool minus_one_disables_top_k = false);
 };
 
 struct GlmTextConfig {

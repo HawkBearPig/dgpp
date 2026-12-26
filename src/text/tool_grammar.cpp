@@ -45,7 +45,7 @@ GrammarVocab::GrammarVocab(std::vector<std::string> texts, ChatMarkers markers,
   for (const ChatMarker* m :
        {&markers_.tool_call_open, &markers_.tool_call_close, &markers_.arg_key_open,
         &markers_.arg_key_close, &markers_.arg_value_open, &markers_.arg_value_close,
-        &markers_.dsml, &markers_.minimax_namespace})
+        &markers_.tool_group_open, &markers_.tool_group_close, &markers_.dsml, &markers_.minimax_namespace})
     if (m->available()) marker_ids_.push_back(m->id);
   if (call_eos_ < 0 && !eos_.empty()) call_eos_ = eos_[0];
 }
@@ -418,6 +418,7 @@ const char* GrammarState::state_name() const {
   switch (state_) {
     case State::kThink: return "think";
     case State::kTop: return "top";
+    case State::kCallGroup: return "call-group";
     case State::kName: return "name";
     case State::kKey: return "key";
     case State::kAfterKey: return "after-key";
@@ -961,7 +962,8 @@ void GrammarState::free_mask(TokenMask* out, int64_t extra_allowed,
   };
   if (forbid_markers)
     for (const int64_t m : vocab_->marker_ids()) clear(m);
-  if (obligation_open())
+  if (obligation_open() || (vocab_->markers().grouped_calls() &&
+                            (state_ == State::kKey || state_ == State::kValue)))
     for (const int64_t e : vocab_->eos_ids()) clear(e);
   out->allowed = allowed;
 }
@@ -1040,6 +1042,13 @@ void GrammarState::mask(TokenMask* out) const {
       if (!obligation_open()) return;  // unconstrained
       free_mask(out, /*extra_allowed=*/-1, /*forbid_markers=*/false);
       return;
+    case State::kCallGroup: {
+      std::vector<int64_t> ids;
+      if (calls_remaining()) ids.push_back(m.tool_call_open.id);
+      if (calls_ > 0) ids.push_back(m.tool_group_close.id);
+      list_mask(out, ids);
+      return;
+    }
     case State::kTop: {
       if (spec_.mode == GrammarSpec::Mode::kJsonOrTools) {
         if (dsml() && top_lt_) {
@@ -1058,7 +1067,7 @@ void GrammarState::mask(TokenMask* out) const {
           if (!(word & bit)) { word |= bit; ++out->allowed; }
         };
         if (!dsml()) {
-          if (calls_remaining()) add(m.tool_call_open.id);
+          if (calls_remaining()) add(m.first_call_marker());
         }
         // DSML opens with ordinary text ending in '<', then its tag
         // token. Qwen permits a newline between consecutive calls. The JSON
@@ -1096,12 +1105,12 @@ void GrammarState::mask(TokenMask* out) const {
       if (free_top) {
         // DSML: the text may carry on; the tag opens a block right after a
         // "<" (content runs before "\n\n<" in the format).
-        const int64_t opener = dsml() ? (top_lt_ ? m.dsml.id : -1) : m.tool_call_open.id;
+        const int64_t opener = dsml() ? (top_lt_ ? m.dsml.id : -1) : m.first_call_marker();
         free_mask(out, calls_remaining() ? opener : -1);
         return;
       }
       std::vector<int64_t> ids;
-      if (calls_remaining()) ids.push_back(m.tool_call_open.id);
+      if (calls_remaining()) ids.push_back(m.first_call_marker());
       if (!obligation_open()) ids.push_back(vocab_->call_turn_eos());
       list_mask(out, ids);
       return;
@@ -1431,7 +1440,9 @@ void GrammarState::advance(int64_t id) {
   }
   const auto after_call = [&] {
     ++calls_;
-    if (calls_remaining())
+    if (m.grouped_calls())
+      enter(State::kCallGroup);
+    else if (calls_remaining())
       enter(State::kTop);
     else
       enter(State::kEnd);
@@ -1453,9 +1464,12 @@ void GrammarState::advance(int64_t id) {
           return;
         }
       return;
+    case State::kCallGroup:
+      enter(id == m.tool_group_close.id ? State::kEnd : State::kName);
+      return;
     case State::kTop:
       if (spec_.mode == GrammarSpec::Mode::kJsonOrTools && calls_ == 0 &&
-          !top_lt_ && id != m.tool_call_open.id) {
+          !top_lt_ && id != m.first_call_marker()) {
         const std::string& text = vocab_->text(id);
         const size_t first = text.find_first_not_of(" \n\r\t");
         if (dsml() && first != std::string::npos && first + 1 == text.size() && text[first] == '<') {
@@ -1482,7 +1496,9 @@ void GrammarState::advance(int64_t id) {
         }
         return;
       }
-      if (id == m.tool_call_open.id) {
+      if (m.grouped_calls() && id == m.tool_group_open.id) {
+        enter(State::kCallGroup);
+      } else if (id == m.tool_call_open.id) {
         enter(json_calls() ? State::kJCall : qwen() ? State::kQName : State::kName);
       } else if (vocab_->is_eos(id)) {
         state_ = State::kDone;

@@ -13,7 +13,8 @@ namespace dgpp {
 // wire. `grid` is the family's pixels per visual-token side (patch_size *
 // spatial_merge_size): 28 for the GLM5-Next tower, 32 for the Qwen3-VL one,
 // 40 for Inkling 2 and 42 for DeepSeek. DeepSeek's last cell may be
-// partial and its span includes the learned delimiters.
+// partial and its span includes the learned delimiters. Hy4.1 uses its
+// 16-pixel patch size to distinguish its newline-bearing rows from Qwen's.
 struct ImageInput {
   int64_t offset = 0;
   int tokens = 0;
@@ -47,6 +48,12 @@ inline constexpr int kPixtralSide = 1540;
 inline constexpr int kPixtralTokens = (kPixtralSide / 28) * (kPixtralSide / 28);
 inline constexpr int kGlmImageGrid = 28;
 inline constexpr int kQwenImageGrid = 32;
+inline constexpr int kHy41Patch = 16;
+inline constexpr int kHy41ImageGrid = 2 * kHy41Patch;
+inline constexpr int kHy41MaxCells = 4096;
+inline constexpr int64_t hy41_image_tokens(int64_t w, int64_t h) {
+  return h / kHy41ImageGrid * (w / kHy41ImageGrid + 1);
+}
 inline constexpr int kInklingImageGrid = 40;
 // DeepSeek merges 3x3 patches after attention. Only the patch grid must
 // divide the canvas. The entire span (including delimiters) is visual.
@@ -64,10 +71,11 @@ inline constexpr size_t kMaxRequestImageBytes = 256ull << 20;
 
 // Pixels a single image may occupy at this family's grid.
 inline constexpr size_t pixels_for(int grid) {
+  if (grid == kHy41Patch) return kHy41MaxCells * kHy41ImageGrid * kHy41ImageGrid;
   return static_cast<size_t>(kMaxImageTokens) * grid * grid;
 }
 inline bool image_grid_supported(int grid) {
-  return grid == 28 || grid == 32 || grid == 40 || grid == kDsv41ImageGrid;
+  return grid == 28 || grid == 32 || grid == 40 || grid == kDsv41ImageGrid || grid == kHy41Patch;
 }
 
 // The checkpoint's three image delimiters, read from config.json: the
@@ -85,6 +93,15 @@ inline void validate_image_pixels(const ImageInput& im, bool allow_video = false
       (!allow_video || im.grid != 28 || im.frames < 2 || im.frames > 8 || im.frames % 2))
     throw std::invalid_argument("unsupported video frame geometry");
   const int64_t g = im.grid;
+  if (g == kHy41Patch) {
+    const int64_t pixels = int64_t(im.width) * im.height;
+    if (im.width <= 0 || im.height <= 0 || im.width % kHy41ImageGrid || im.height % kHy41ImageGrid ||
+        im.valid_width || im.valid_height || im.pixtral || pixels < 4096 ||
+        uint64_t(pixels) > pixels_for(g) || im.tokens != hy41_image_tokens(im.width, im.height) ||
+        im.rgb.size() != uint64_t(pixels) * 3)
+      throw std::invalid_argument("invalid Hy4.1 patch grid or image span");
+    return;
+  }
   if (g == kDsv41ImageGrid) {
     if (im.width <= 0 || im.height <= 0 || im.width % kDsv41Patch || im.height % kDsv41Patch ||
         im.valid_width || im.valid_height || im.pixtral || im.tokens > kMaxImageTokens ||

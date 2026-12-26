@@ -51,6 +51,25 @@ ChatMarkers ChatMarkers::from_tokenizer(const Tokenizer& tok) {
   m.arg_key_close = lookup("</arg_key>");
   m.arg_value_open = lookup("<arg_value>");
   m.arg_value_close = lookup("</arg_value>");
+  if (const ChatMarker start = lookup("<｜hy_start:opensource｜>"); start.available()) {
+    const auto control = [&](const char* name) {
+      auto marker = lookup(name);
+      if (!marker.available()) throw std::invalid_argument(std::string("Hy4.1 tokenizer is missing ") + name);
+      return marker;
+    };
+    m.role_markers.push_back(start);
+    m.turn_end = control("<｜hy_end:opensource｜>");
+    m.think_open = control("<think:opensource>");
+    m.think_close = control("</think:opensource>");
+    m.tool_group_open = control("<tool_calls:opensource>");
+    m.tool_group_close = control("</tool_calls:opensource>");
+    m.tool_call_open = control("<tool_call:opensource>");
+    m.tool_call_close = control("</tool_call:opensource>");
+    m.arg_key_open = control("<arg_key:opensource>");
+    m.arg_key_close = control("</arg_key:opensource>");
+    m.arg_value_open = control("<arg_value:opensource>");
+    m.arg_value_close = control("</arg_value:opensource>");
+  }
   m.dsml = lookup("｜DSML｜");
   m.message_model = lookup("<|message_model|>");
   m.content_thinking = lookup("<|content_thinking|>");
@@ -171,11 +190,17 @@ void ToolCallParser::run_append(int64_t id, Event::Kind kind,
 
 void ToolCallParser::enter_tool_call(int64_t opening_id) {
   state_ = State::kToolCall;
-  sub_ = Sub::kName;
   raw_.clear();
   raw_.push_back(opening_id);
   raw_indices_.assign(1, current_token_);
   raw_has_prefix_ = true;
+  run_ = Run{};
+  if (markers_.grouped_calls()) sub_ = Sub::kBetweenCalls;
+  else start_call_name();
+}
+
+void ToolCallParser::start_call_name() {
+  sub_ = Sub::kName;
   seeded_name_.clear();
   name_ids_.clear();
   key_ids_.clear();
@@ -183,10 +208,10 @@ void ToolCallParser::enter_tool_call(int64_t opening_id) {
   name_.clear();
   key_.clear();
   args_.clear();
-  run_ = Run{};
 }
 
 void ToolCallParser::abort_block(std::vector<Event>* out) {
+  pending_calls_.clear();
   // The block's literal text becomes content: markers decode to their
   // text (they are not special tokens), so a client sees exactly what the
   // model wrote.
@@ -946,6 +971,7 @@ void ToolCallParser::abort_dsml_block(std::vector<Event>* out) {
 }
 
 void ToolCallParser::complete_block(std::vector<Event>* out) {
+  if (markers_.grouped_calls() && name_.empty()) return abort_block(out);
   Event ev;
   ev.kind = Event::Kind::kToolCall;
   ev.call.name = name_;
@@ -958,6 +984,11 @@ void ToolCallParser::complete_block(std::vector<Event>* out) {
   }
   args += "}";
   ev.call.arguments = std::move(args);
+  if (markers_.grouped_calls()) {
+    pending_calls_.push_back(std::move(ev));
+    sub_ = Sub::kBetweenCalls;
+    return;
+  }
   out->push_back(std::move(ev));
   ++calls_;
   state_ = State::kContent;
@@ -1323,7 +1354,7 @@ void ToolCallParser::feed(int64_t id, std::vector<Event>* out) {
         minimax_append(id, out);
         return;
       }
-      if (is_marker(id, markers_.tool_call_open) && markers_.tool_calls_available()) {
+      if (id == markers_.first_call_marker() && markers_.tool_calls_available()) {
         content_started_ = true;
         enter_tool_call(id);
         return;
@@ -1358,6 +1389,25 @@ void ToolCallParser::feed(int64_t id, std::vector<Event>* out) {
   raw_indices_.push_back(current_token_);
   const bool open = is_marker(id, markers_.tool_call_open);
   const bool close = is_marker(id, markers_.tool_call_close);
+  if (markers_.grouped_calls()) {
+    // Keep the entire group in raw_ for lossless fallback. Only a matching
+    // outer closer can commit the collected calls to the stream.
+    if (sub_ == Sub::kBetweenCalls) {
+      if (open) return start_call_name();
+      if (!is_marker(id, markers_.tool_group_close) || pending_calls_.empty()) return abort_block(out);
+      for (auto& event : pending_calls_) {
+        out->push_back(std::move(event));
+        ++calls_;
+      }
+      pending_calls_.clear();
+      state_ = State::kContent;
+      raw_.clear();
+      raw_indices_.clear();
+      return;
+    }
+    if (open || is_marker(id, markers_.tool_group_open) || is_marker(id, markers_.tool_group_close))
+      return abort_block(out);
+  }
   if (markers_.mistral_calls) {
     if (open) {
       raw_.pop_back();
@@ -1446,6 +1496,8 @@ void ToolCallParser::feed(int64_t id, std::vector<Event>* out) {
   }
 
   switch (sub_) {
+    case Sub::kBetweenCalls:
+      return abort_block(out);
     case Sub::kName:
       if (!structural) {
         name_ids_.push_back(id);

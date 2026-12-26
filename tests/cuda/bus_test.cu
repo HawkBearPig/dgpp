@@ -2318,6 +2318,55 @@ void scenario_block_records() {
     else
       CHECK(!recs[b].ready && !recs[b].done, "trailer wait touched unused record");
   }
+  // The four-rank reduction that releases a weight reader polls just
+  // the generation of each chunk first. A generation alone cannot prove
+  // the payload. Exercise missing, corrupt and complete rows in place.
+  view.release_dependents = 1;
+  for (uint32_t size : {4608u, 6144u, 9216u, 12288u}) {
+    const auto chunks = bus_write_chunks(size);
+    const auto blocks = bus_write_blocks(chunks);
+    const size_t stride = chunks * kBusWriteChunkBytes;
+    CHECK(3 * stride <= bytes, "receive rows exceed test buffer");
+    for (int trial = 0; trial < 3; ++trial) {
+      std::fill_n(recs, kBusWriteMaxBlocks, BusWriteBlockRecord{});
+      *cell = {};
+      cell->gen_seq = 1;
+      DGPP_CUDA_OK(cudaMemset(data, 0, 2 * size));
+      for (int p = 0; p < 3; ++p) {
+        auto* remote = empty + p * stride;
+        for (int l = 0; l < 2; ++l) view.recv[2 * p + l].write_ring = remote;
+        if (trial == 0 && p == 2) {
+          DGPP_CUDA_OK(cudaMemset(remote, 0, stride));  // Only the third peer is absent.
+          continue;
+        }
+        std::vector<uint16_t> row(stride / 2, 0x3f80 + p * 0x80);  // BF16 1, 2, 4
+        for (uint32_t c = 0; c < chunks; ++c) {
+          auto* base = row.data() + c * kBusWriteChunkBytes / 2;
+          const uint64_t hash = bus_write_chunk_hash(1, c, base);
+          std::memcpy(base + kBusWriteChunkElems, &hash, sizeof(hash));
+          const uint32_t fields[] = {1, c};
+          std::memcpy(base + kBusWriteChunkElems + 4, fields, sizeof(fields));
+        }
+        if (trial == 1 && p == 1) row[0] ^= 1;
+        DGPP_CUDA_OK(cudaMemcpy(remote, row.data(), stride, cudaMemcpyHostToDevice));
+      }
+      DGPP_CUDA_OK(launch_bus_allreduce_write(view, 0, data, data, size, cell, recs, 1, nullptr));
+      DGPP_CUDA_OK(cudaDeviceSynchronize());
+      for (uint32_t b = 0; b < blocks; ++b) {
+        CHECK(recs[b].ready == 1 && recs[b].done == 1, "missing chunk completion");
+        CHECK(bool(cell->write_failed[b]) == (!trial || (trial == 1 && b == 0)), "unexpected chunk proof");
+      }
+      if (trial == 2) {
+        for (int p = 0; p < 3; ++p)
+          CHECK(cell->gt_landed[p] >= recs[0].gt_stage && cell->gt_landed[p] <= recs[0].gt_peer[p],
+                "missing first proof after generation wait");
+        std::vector<uint16_t> result(size);
+        DGPP_CUDA_OK(cudaMemcpy(result.data(), data, 2 * size, cudaMemcpyDeviceToHost));
+        CHECK(std::all_of(result.begin(), result.end(), [](uint16_t x) { return x == 0x40e0; }),
+              "wrong four-rank sum");
+      }
+    }
+  }
   cudaFreeHost(recs);
   cudaFree(empty);
   cudaFree(data);

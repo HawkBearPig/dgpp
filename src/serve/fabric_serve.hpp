@@ -423,8 +423,10 @@ class JournalReader {
   // journal closed (clean stop or crash — EOF either way) or the
   // caller's stop flag fired; the two are indistinguishable to the
   // peer on purpose: both mean "the world is over, exit now".
+  // A peer with work left after a tick expects another record promptly.
+  // The hint applies only to the first wait for this record.
   bool read_line(const std::function<bool()>& should_stop,
-                 std::string* line);
+                 std::string* line, bool expect_tick = false);
   // Rank 0's connection is closed or reset (nothing consumed; pending
   // records read as alive). The in-tick watch's probe.
   bool rank0_closed() const { return conn_.peer_closed(); }
@@ -445,6 +447,7 @@ class JournalReader {
  private:
   dgpp::net::TcpConn conn_;
   std::string pending_;
+  bool busy_poll_ = false;
 };
 
 // Before allocating shared window pages, agree on the smallest capacity

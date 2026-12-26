@@ -95,6 +95,7 @@ ModelFrontend::ChatInput VisionFrontend::prepare_glimmer(const minijson::Value& 
 
 ModelFrontend::ChatInput VisionFrontend::prepare_chat(const minijson::Value& globals) const {
   if (spec_.preprocess.glimmer) return prepare_glimmer(globals);
+  const bool hy41 = spec_.preprocess.grid == kHy41Patch;
   using V = minijson::Value;
   ChatInput out;
   std::vector<V> messages;
@@ -133,6 +134,13 @@ ModelFrontend::ChatInput VisionFrontend::prepare_chat(const minijson::Value& glo
           if (image.rgb.size() > kMaxRequestImageBytes - image_bytes)
             throw ImageInputError("decoded media exceeds the 256 MiB request byte limit", where);
           image_bytes += image.rgb.size();
+          if (hy41) {
+            // Keep the typed part for the template's image numbering and
+            // role checks. The processor expands its single pad afterwards.
+            parts.push_back(V::make_object({{"type", V::make_string("image")}}));
+            out.images.push_back(std::move(image));
+            continue;
+          }
           for (int span = 0; span < image.spans(); ++span) {
             if (video) {
               std::ostringstream time;
@@ -148,8 +156,9 @@ ModelFrontend::ChatInput VisionFrontend::prepare_chat(const minijson::Value& glo
           }
           out.images.push_back(std::move(image));
         }
-        parts.push_back(V::make_object({{"type", V::make_string("text")},
-                                        {"text", V::make_owned_string(std::move(placeholder))}}));
+        if (!hy41)
+          parts.push_back(V::make_object({{"type", V::make_string("text")},
+                                          {"text", V::make_owned_string(std::move(placeholder))}}));
       }
       fields.push_back({field.key, V::make_array(std::move(parts))});
     }
@@ -159,6 +168,28 @@ ModelFrontend::ChatInput VisionFrontend::prepare_chat(const minijson::Value& glo
   for (const auto& f : globals.members())
     fields.push_back(f.key == "messages" ? minijson::Member{f.key, V::make_array(messages)} : f);
   out.tokens = encode_text(render_chat(V::make_object(std::move(fields))));
+  if (hy41) {
+    if (out.images.empty()) {
+      if (std::find(out.tokens.begin(), out.tokens.end(), spec_.ids.pad) != out.tokens.end())
+        throw ImageInputError("unexpected Hy4.1 media marker", "messages");
+      return out;
+    }
+    size_t length = out.tokens.size();
+    for (const auto& image : out.images) length += image.tokens - 1;
+    size_t next = 0;
+    std::vector<int64_t> expanded;
+    expanded.reserve(length);
+    for (const auto id : out.tokens) {
+      if (id == spec_.ids.pad) {
+        if (next == out.images.size())
+          throw ImageInputError("unexpected Hy4.1 media marker", "messages");
+        expanded.insert(expanded.end(), out.images[next++].tokens, id);
+      } else {
+        expanded.push_back(id);
+      }
+    }
+    out.tokens = std::move(expanded);
+  }
   if (out.images.empty()) return out;
   size_t pos = 0;
   const auto is_media = [&](int64_t id) {

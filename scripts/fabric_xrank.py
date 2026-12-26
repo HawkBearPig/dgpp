@@ -42,7 +42,8 @@ GRAPH_GENS = 90
 re_tl = re.compile(
     r"graph window timeline: rank (\d+) gens (\d+) avg us: total ([\d.]+) = copy ([\d.]+) \+ handshake ([\d.]+) \+ skew ([\d.]+) \+ fold ([\d.]+); engine post ([\d.]+); max handshake ([\d.]+) skew ([\d.]+) total ([\d.]+) \(gen (\d+)\)")
 re_peers = re.compile(r"^\S+ (\S+) .*graph window peers: rank (\d+) .*?:(.*)$")
-re_lag = re.compile(r"rank(\d+) lag (-?\d+)us last (\d+)x")
+# Landing and first-proof samples can be reported together or independently.
+re_lag = re.compile(r"rank(\d+) lag (-?\d+)us(?: \([^()]*\))* last (\d+)x")
 re_ph = re.compile(
     r"^\S+ (\S+) .*rank (\d+) step phases ms: launch ([\d.]+) sync ([\d.]+) finish ([\d.]+) collect ([\d.]+) pick ([\d.]+); launch->gpu_start (-?[\d.]+)(.*)$")
 re_gapinfo = re.compile(r"gap ([\d.]+) = log ([\d.]+) \+ top ([\d.]+); sched run ([\d.]+) wait ([\d.]+) majflt (\d+) minflt (\d+) nvcsw (\d+) nivcsw (\d+) cpu (\d+)->(\d+)")

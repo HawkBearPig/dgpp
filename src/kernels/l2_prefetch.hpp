@@ -152,6 +152,22 @@ class WeightPrefetcher {
   // neighbouring image's edge is an out-of-bounds read, compute-sanitizer
   // 2026-09-09). One launch of its own.
   void add_isolated(const void* ptr, size_t bytes);
+  // A model may interleave fixed, disjoint weight ranges in one light
+  // load kernel. Keep the same side stream, fork and join as add_isolated.
+  // The caller must bound each range within its own allocation.
+  template <class Launch>
+  bool try_light_window(cudaStream_t main, size_t bytes, Launch launch) {
+    const auto& config = l2_prefetch_settings();
+    const size_t cap = config.boundary_window_bytes ? config.boundary_window_bytes : window_bytes_;
+    if (!enabled_ || !bytes || bytes > cap || boundary_rate_ != PrefetchRate::Light ||
+        config.form != L2PrefetchForm::Load)
+      return false;
+    open_window(main, bytes, boundary_rate_);
+    launch(side_);
+    remaining_ = 0;
+    ++launches_;
+    return true;
+  }
   // The matmul weight `weight` through its resident view: add() when the
   // view is the weight itself (its image's span), add_isolated() when it is
   // a companion.

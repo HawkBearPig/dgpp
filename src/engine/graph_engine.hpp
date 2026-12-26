@@ -45,6 +45,9 @@
 #include "kernels/spec_step.hpp"
 #include "net/bus_kernel.hpp"
 #include "net/collective_bus.hpp"
+#ifdef DGPP_HY41_POSITIONS
+#include "spec_positions.hpp"
+#endif
 
 namespace dgpp {
 
@@ -1012,6 +1015,9 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
     sched_rows_ = true;
     if constexpr (requires { Model::balance_verify(depth_); })
       if (Model::balance_verify(depth_)) verify_progress_.resize(slots_);
+    if constexpr (requires { typename Model::BatchVerifyPolicy; })
+      if (sched_adapt_ && Model::BatchVerifyPolicy::enabled(world_, slots_, depth_))
+        verify_progress_.resize(slots_);
     // Keep margins separate so sampled requests, eager drafts and
     // scheduling hooks still see the original confidence.
     if (adapt_scalar && Model::kVerifyConfidence && !verify_progress_.empty() && conf_rows_ == depth_ && !block_ &&
@@ -2431,7 +2437,11 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
     if (any_whole) ++sched_full_forced_;
     const int n = static_cast<int>(reqs.size());
     std::vector<double> priority;
-    if (!verify_progress_.empty() && !any_whole) {
+    bool use_progress = !verify_progress_.empty() && !any_whole;
+    if constexpr (requires { typename Model::BatchVerifyPolicy; })
+      use_progress = use_progress && !depth_hook_ &&
+                     std::none_of(reqs.begin(), reqs.end(), [&](int req) { return sampled_slot(req); });
+    if (use_progress) {
       bool burst_only = false;
       if constexpr (requires { Model::balance_verify_bursts_only(world_); })
         burst_only = Model::balance_verify_bursts_only(world_);
@@ -2439,6 +2449,15 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
                                        static_cast<double>(lambda_now()) * sched_row_ms_, burst_only);
     }
     depths->assign(reqs.size(), 0);
+    if constexpr (requires { typename Model::BatchVerifyPolicy; }) {
+      using Policy = typename Model::BatchVerifyPolicy;
+      if (!priority.empty() && fam.requests <= Policy::kMaxFamily)
+        return Policy::choose(fam.requests, fam.rows_totals, confs, avail, priority, sched_base_ms_,
+                              sched_row_ms_, sched_lambda_, *depths);
+      // Larger families keep the original confidence rule with the
+      // remaining output budget already applied to available drafts.
+      priority.clear();
+    }
     int total = scheduled_verify_rows_batch(confs.data(), n, depth_, avail.data(), sched_row_ms_, lambda_now(),
                                             scales.data(), fam.rows_totals.data(),
                                             static_cast<int>(fam.rows_totals.size()), depths->data(),
@@ -2856,6 +2875,12 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
       if (!bus_->graph_record_begin(&err, variant))
         throw std::runtime_error("graph engine record begin: " + err);
       record_open = true;
+      std::vector<cudaGraphNode_t> empty;
+      auto* completion = &empty;
+      if constexpr (requires { model_->graph_completion_nodes(); }) {
+        completion = &model_->graph_completion_nodes();
+        completion->clear();
+      }
       DGPP_CUDA_OK(cudaStreamBeginCapture(model_->stream(),
                                           cudaStreamCaptureModeThreadLocal));
       capture_open = true;
@@ -2880,7 +2905,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
       size_t free_before = 0, free_after = 0, total = 0;
       (void)cudaMemGetInfo(&free_before, &total);
       if (decode_pdl_) {
-        const pdl::EdgeStats st = pdl::programmatic_edges(graph);
+        const pdl::EdgeStats st = pdl::programmatic_edges(graph, *completion);
         std::string unlisted;
         for (const std::string& u : st.unlisted) unlisted += (unlisted.empty() ? "" : ", ") + u.substr(0, 48);
         DGPP_LOG_INFO("rank {}: graph variant {} programmatic edges: {} of {} edges over {} kernel nodes; plain: {}", rank_,
@@ -3361,6 +3386,22 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
     if (conf == nullptr) {
       ++sched_full_forced_;
       return depth_option_for(avail, avail);
+    }
+    if constexpr (requires { model_->block_gaps_host(req); typename Model::BatchVerifyPolicy; }) {
+      if (block_ && sched_adapt_ && !verify_progress_.empty() && !sampled_slot(req) &&
+          !depth_hook_ && !sched_best_option_) {
+        // wait_confidence above also orders the physical slot's score gaps.
+        using Policy = typename Model::BatchVerifyPolicy;
+        const float* gaps = model_->block_gaps_host(req);
+        int k = Policy::scalar(conf, gaps, avail, verify_progress_[req].remaining,
+                               sched_base_ms_, sched_row_ms_, sched_lambda_);
+#ifdef DGPP_HY41_POSITIONS
+        k = hy41::positions::decide(rank_, verify_progress_[req].passes,
+                                    verify_progress_[req].remaining, avail, conf, gaps,
+                                    model_->block_drafts_host(req), k);
+#endif
+        if (k >= 0) return depth_option_for(k, avail);
+      }
     }
     if (h_margins_ && !sampled_slot(req) && !depth_hook_ && !sched_best_option_) {
       const float* margins = h_margins_ + static_cast<size_t>(req) * conf_rows_;
@@ -4487,6 +4528,9 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
     wait_verdict(inflight_.back());
     if (!pipeline_) drain();  // after the publish: the replay's gate waits on it
     std::vector<int32_t> out = collect_verdict(req, /*verdict_request=*/0, /*batched=*/false, rows);
+#ifdef DGPP_HY41_POSITIONS
+    hy41::positions::verdict(rows, out);
+#endif
     if (schedule_ && spec_enabled()) note_step_for_lambda(static_cast<int>(out.size()), rows);
     if (looked) {
       lookup_block_rows_ += static_cast<uint64_t>(rows - 1);

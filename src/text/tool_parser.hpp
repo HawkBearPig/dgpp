@@ -109,6 +109,10 @@ struct ChatMarkers {
   ChatMarker arg_key_close;     // "</arg_key>"     (GLM)
   ChatMarker arg_value_open;    // "<arg_value>"    (GLM)
   ChatMarker arg_value_close;   // "</arg_value>"   (GLM)
+  // Hy4.1 wraps one or more typed calls in a single group.
+  ChatMarker tool_group_open, tool_group_close;
+  bool grouped_calls() const { return tool_group_open.available() && tool_group_close.available(); }
+  int64_t first_call_marker() const { return grouped_calls() ? tool_group_open.id : tool_call_open.id; }
   ChatMarker dsml;              // "｜DSML｜"        (DeepSeek-V4.1 / V4: the tool-call tag token)
   ChatMarker minimax_namespace;  // "]<]minimax[>[" (recursive MiniMax XML)
   // Inkling 2's typed blocks (kInkling).
@@ -339,7 +343,7 @@ class ToolCallParser {
 
  private:
   enum class State { kReasoning, kContent, kToolCall };
-  enum class Sub { kName, kKey, kAfterKey, kValue, kAfterValue };
+  enum class Sub { kBetweenCalls, kName, kKey, kAfterKey, kValue, kAfterValue };
 
   // DSML content retains decoded bytes for its held block prefix.
   struct Run {
@@ -353,6 +357,7 @@ class ToolCallParser {
   void run_append(int64_t id, Event::Kind kind,
                   std::vector<Event>* out);
   void enter_tool_call(int64_t opening_id);
+  void start_call_name();
   void abort_block(std::vector<Event>* out);
   void annotate_block(Event* ev, bool dsml) const;
   static void slice_tokens(Event* ev, const std::vector<Event::TokenSpan>& tokens,
@@ -414,6 +419,7 @@ class ToolCallParser {
   std::vector<int64_t> name_ids_, key_ids_, value_ids_;
   std::string name_, key_;
   std::vector<std::pair<std::string, std::string>> args_;  // key, text
+  std::vector<Event> pending_calls_;  // no call escapes a malformed or truncated group
   // The XML block carried one JSON object instead of parameter tags (the
   // MiMo template's rendering of pre-serialized arguments): args_ holds
   // the members' JSON texts, emitted verbatim.

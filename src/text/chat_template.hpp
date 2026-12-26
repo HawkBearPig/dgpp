@@ -31,7 +31,8 @@
 // tuple and dict literals, names, attribute access (digit names index
 // lists, like Jinja's foo.0), subscripts and slices (negative indexes
 // included), method calls (items/split/strip/startswith/endswith/rstrip/
-// lstrip), filters (capitalize/tojson/replace/length/trim/default/string/
+// lstrip, plus literal .format with one {} and one string argument),
+// filters (capitalize/tojson/replace/length/trim/default/string/
 // safe/items/float/dictsort/list/unique/sort), the is-tests (defined/undefined/none/string/
 // mapping/iterable/sequence/true/false/boolean, with `is not`), in/not in,
 // ==/!=/</<=/>/>=, and/or/not, + on numbers, strings and lists, - on

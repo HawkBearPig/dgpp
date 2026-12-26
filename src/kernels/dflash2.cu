@@ -1511,10 +1511,13 @@ void dflash2_map_ids(int32_t* ids, int n, const int32_t* map, cudaStream_t strea
 void dflash2_topk_merge(const uint16_t* table, int rows, int k, int world, int32_t* ids, float* scores,
                         cudaStream_t stream, const int32_t* map) {
   if (rows <= 0) return;
-  if (k != 16) throw std::invalid_argument("dflash2_topk_merge: only k = 16 is implemented");
+  if (k != 1 && k != 16) throw std::invalid_argument("dflash2_topk_merge: expected k = 1 or 16");
   if (table == nullptr || ids == nullptr || scores == nullptr || world < 1 || world > kPickMaxWorld)
     throw std::invalid_argument("dflash2_topk_merge: arguments");
-  topk_merge_kernel<16><<<rows, 128, 0, stream>>>(table, world, ids, scores, map);
+  if (k == 1)
+    topk_merge_kernel<1><<<rows, 32, 0, stream>>>(table, world, ids, scores, map);
+  else
+    topk_merge_kernel<16><<<rows, 128, 0, stream>>>(table, world, ids, scores, map);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 

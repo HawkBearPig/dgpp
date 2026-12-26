@@ -81,6 +81,8 @@ ModelArchitecture detect_architecture(const minijson::Value& root) {
   // are another architecture.
   if (arch.rfind("Inkling2Loop", 0) == 0 || (arch.empty() && type == "inkling2_loop"))
     return ModelArchitecture::Inkling2Loop;
+  if (arch == "HYV4FlashForConditionalGeneration" || (arch.empty() && type == "hy_v4_flash"))
+    return ModelArchitecture::Hy41Flash;
   // Amazon Ergo (docs/ergo_plan.md): `ErgoForCausalLM` / `ergo`.
   if (arch.rfind("ErgoFor", 0) == 0 || (arch.empty() && type == "ergo"))
     return ModelArchitecture::Ergo;
@@ -88,7 +90,7 @@ ModelArchitecture detect_architecture(const minijson::Value& root) {
       "config.json: unsupported architecture '" + arch + "' (model_type '" + type +
       "'); the engine implements Glm5*, Qwen4Exp*, Qwen4Moe*, Glm4Moe*, GlmMoeDsa*, DeepseekV41*, "
       "DeepseekV4*, MiMoV2*, Qwen3_5*, MuseGlimmer*, Flint*, MiniMaxM3Sparse*, Inkling2Loop*, ErgoFor*, "
-      "Dory*, NemoChonk Flash and Nano");
+      "Dory*, HYV4FlashForConditionalGeneration, NemoChonk Flash and Nano");
 }
 
 ModelArchitecture detect_architecture_file(const std::string& path) {
