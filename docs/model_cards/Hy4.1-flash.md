@@ -126,6 +126,20 @@ covers both plain and one-proposal decode through sixteen clients.
 Those diagnostics extend the idle admission wait to keep each
 burst together. Keep the default wait for interactive use.
 
+## Measured performance
+
+The [four-node campaign](../benchmarks.md#serving-performance) used the
+shipped eight-slot template with adaptive DFly2.1. Across five prompt
+classes, median engine decode ranged from 53.2 to 84.6 tokens/s with
+one client and from 136.9 to 184.8 tokens/s with eight. Median cold
+prefill was 1.034 seconds at 2K, 3.490 seconds at 8K and 13.304 seconds
+at 32K. The [long-context test](../benchmarks.md#long-context) reached
+59.5 decode tokens/s at the 256K bucket.
+
+The serving sweep disabled thinking. The [quality evaluation](../benchmarks.md#quality-and-correctness)
+used high reasoning effort. On 75 of 164 HumanEval tasks the model used
+the entire 2,048-token allowance before emitting visible code.
+
 ## Requests
 
 Use `tencent/Hy4.1-flash` as the model ID on `/v1/chat/completions`.
