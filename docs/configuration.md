@@ -110,6 +110,7 @@ of the parallel network paths used between nodes.
 | `DGPP_DATA_DIR` | Directory for evaluation data. Relative paths start at the repository root. | `data` |
 | `HF_HUB_CACHE` | Directory containing downloaded Hugging Face checkpoints. Nodes can share one Hub directory over NFS. Overrides `HF_HOME/hub`. | `HF_HOME/hub`, otherwise `~/.cache/huggingface/hub` |
 | `DGPP_HF_CACHE_MODE` | How the downloader prepares peer caches. Choose `shared` to verify each peer's view of one Hub directory over SSH, or `separate` to copy the snapshot to each peer with rsync. The downloader's `--cache-mode` overrides this setting for one run. | `separate` |
+| `DGPP_HF_LIMIT_MBPS` | Total Hugging Face download limit in megabits per second across all workers on rank 0. The downloader's `--limit-mbps` overrides it for one run. Peer copies are unaffected. | `0` (unlimited) |
 | `HF_HOME` | Base Hugging Face cache directory. DGPP uses its `hub` subdirectory when `HF_HUB_CACHE` is unset. | `~/.cache/huggingface` |
 | `DGPP_RESIDENT_CACHE_DIR` | Disk cache of prepared, per-rank weight images that make later starts faster. Keep this on local storage when sharing the Hub cache. Overrides deployment `paths.resident_cache`. | The deployment's path, then `$XDG_CACHE_HOME/dgpp/resident` or `~/.cache/dgpp/resident` |
 | `DGPP_NGRAM_CACHE_DIR` | Directory on each node's local NVMe for that rank's [Engram and n-gram tables](#local-n-gram-tables). Independent of the resident weight images. | Empty or unset uses the checkpoint directly |

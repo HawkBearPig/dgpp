@@ -147,6 +147,11 @@ Run the downloader on rank 0.
 .venv/bin/python scripts/download_model.py --config "$CONFIG"
 ```
 
+To cap Hugging Face downloads at 80 megabits/s across all workers, add
+`--limit-mbps 80` or set `DGPP_HF_LIMIT_MBPS=80` in `.env`. Peer transfers
+are unaffected. Capped downloads use HTTP and support individual files up
+to 50 GB. Use `--limit-mbps 0` to restore the unlimited default for one run.
+
 When `engine.dflash_model` names a Hub repository, the command also
 prepares the draft checkpoint from its own main revision. A local
 draft directory must already be available on each node.
