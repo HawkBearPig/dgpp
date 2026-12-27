@@ -322,22 +322,32 @@ Scheduler::PrefixPlan Scheduler::plan_prefix(const Request& r) const {
         body >= floor_tokens)
       plan.body_snap_position = body;
   }
-  // The head cut (2026-09-28): the aligned image of the prompt's first
-  // structural boundary past its start — a long system prompt's end — so
-  // the next conversation under the same system prompt, or the turn after
-  // a client compacted its history, attaches there instead of prefilling
-  // the head cold (the replay: 18K tokens on each of 24 post-compaction
-  // turns). Taken on the same walk as the deepest cut, under the same
-  // floor, only on a family whose extra snapshots preserve the walk.
+  // The head cut (2026-09-28): the aligned image of the end of the
+  // conversation's opening — the tools and the system prompt — so the next
+  // conversation under the same opening, or the turn after a client compacted
+  // its history, attaches there instead of prefilling the head cold (the
+  // replay: 18K tokens on each of 24 post-compaction turns). A request that
+  // names no opening cuts at its first structural boundary past the start.
+  // Taken on the same walk as the deepest cut, under the same floor, only on a
+  // family whose extra snapshots preserve the walk.
   if (policy_.prefix_head_snapshots && prefix_info_.body_snapshots) {
+    const auto usable = [&](int64_t at) {
+      return at >= floor_tokens && at > plan.attach_position && at < plan.snap_position &&
+             at != plan.body_snap_position;
+    };
+    const int64_t opening = r.spec.head_boundary > 0 ? (r.spec.head_boundary / align) * align : 0;
+    // The first boundary with a prefix before it. Inside a named opening one
+    // below the floor is passed over: a template may write a short block, then
+    // the tools, then the system prompt, and a conversation with the same tools
+    // under another system prompt attaches behind the tools.
+    int64_t first = 0;
     for (const int64_t b : r.spec.boundaries) {
-      const int64_t head = (b / align) * align;
-      if (head <= 0) continue;  // the opening marker: no prefix before it
-      if (head >= floor_tokens && head > plan.attach_position && head < plan.snap_position &&
-          head != plan.body_snap_position)
-        plan.head_snap_position = head;
-      break;
+      first = (b / align) * align;
+      if (first > 0 && (opening == 0 || first >= floor_tokens)) break;
     }
+    const int64_t head = opening > 0 ? opening : first;
+    if (head > 0 && usable(head)) plan.head_snap_position = head;
+    if (first > 0 && first < opening && usable(first)) plan.tools_snap_position = first;
   }
   // The cold tier (issue #26): a disk entry deeper than what memory offers
   // is worth a restore first; one at the same cut is the memory entry's
@@ -404,6 +414,7 @@ int64_t Scheduler::new_blocks(const Request& r, const PrefixPlan& plan) const {
   if (plan.snap_position > 0) blocks += snapshot_blocks(plan.snap_position);
   if (plan.body_snap_position > 0) blocks += snapshot_blocks(plan.body_snap_position);
   if (plan.head_snap_position > 0) blocks += snapshot_blocks(plan.head_snap_position);
+  if (plan.tools_snap_position > 0) blocks += snapshot_blocks(plan.tools_snap_position);
   if (cache_on(r) && bt > std::max<int64_t>(1, prefix_info_.align)) blocks += 1;
   return std::max<int64_t>(blocks, 0);
 }
@@ -532,6 +543,12 @@ void Scheduler::validate_new(const SchedulerRequest& request) const {
           "' boundaries must be ascending positions inside the prompt");
     last = b;
   }
+  if (request.head_boundary < -1 ||
+      (request.head_boundary > 0 &&
+       !std::binary_search(request.boundaries.begin(), request.boundaries.end(),
+                           request.head_boundary)))
+    throw std::invalid_argument("Scheduler: request '" + request.id +
+                                "' head_boundary must be -1, 0 or one of its boundaries");
 }
 
 int Scheduler::queued_count() const {
@@ -770,6 +787,13 @@ void Scheduler::admit(int arrival) {
       else
         ++cache_.stats().skipped_no_slot;
     }
+    if (plan.tools_snap_position > 0) {
+      pp.tools_snap_slot = acquire_arena_slot(r.spec.id, plan.tools_snap_position);
+      if (pp.tools_snap_slot >= 0)
+        pp.tools_snap_position = plan.tools_snap_position;
+      else
+        ++cache_.stats().skipped_no_slot;
+    }
     try {
       engine_->prefill_monitor()->begin(slot, r.spec.id, static_cast<int64_t>(r.spec.prompt.size()),
                                        pp.attach_position);
@@ -780,6 +804,7 @@ void Scheduler::admit(int arrival) {
       if (plan.attach_entry >= 0) cache_.detach(plan.attach_entry);
       if (snap_slot >= 0) free_arena_slot(snap_slot);
       if (pp.head_snap_slot >= 0) free_arena_slot(pp.head_snap_slot);
+      if (pp.tools_snap_slot >= 0) free_arena_slot(pp.tools_snap_slot);
       if (pp.body_snap_slot >= 0) free_arena_slot(pp.body_snap_slot);
       throw;
     }
@@ -794,6 +819,8 @@ void Scheduler::admit(int arrival) {
     }
     finish_prefill_snapshot(r, snap_slot, plan.snap_position, pp.snap_taken);
     finish_prefill_snapshot(r, pp.head_snap_slot, pp.head_snap_position, pp.head_snap_taken,
+                            /*head=*/true);
+    finish_prefill_snapshot(r, pp.tools_snap_slot, pp.tools_snap_position, pp.tools_snap_taken,
                             /*head=*/true);
     finish_prefill_snapshot(r, pp.body_snap_slot, pp.body_snap_position, pp.body_snap_taken);
   }
@@ -854,6 +881,15 @@ void Scheduler::begin_prefill(int arrival, int64_t budget) {
         } else
           ++cache_.stats().skipped_no_slot;
       }
+      if (plan.tools_snap_position > 0) {
+        r.prefill_tools_slot = acquire_arena_slot(r.spec.id, plan.tools_snap_position);
+        r.prefill_tools_position = plan.tools_snap_position;
+        if (r.prefill_tools_slot >= 0) {
+          pp.tools_snap_slot = r.prefill_tools_slot;
+          pp.tools_snap_position = plan.tools_snap_position;
+        } else
+          ++cache_.stats().skipped_no_slot;
+      }
     }
     const int64_t reserved = initial_reserve_tokens(r.spec);
     engine_->prefill_monitor()->begin(slot, r.spec.id, static_cast<int64_t>(r.spec.prompt.size()),
@@ -878,6 +914,10 @@ void Scheduler::begin_prefill(int arrival, int64_t budget) {
     if (r.prefill_head_slot >= 0) {
       free_arena_slot(r.prefill_head_slot);
       r.prefill_head_slot = -1;
+    }
+    if (r.prefill_tools_slot >= 0) {
+      free_arena_slot(r.prefill_tools_slot);
+      r.prefill_tools_slot = -1;
     }
     throw;
   }
@@ -1006,6 +1046,9 @@ void Scheduler::apply_prefill_progress(int arrival, const SchedulerEngine::Prefi
   finish_prefill_snapshot(r, r.prefill_head_slot, r.prefill_head_position,
                           progress.head_snap_taken, /*head=*/true);
   r.prefill_head_slot = -1;
+  finish_prefill_snapshot(r, r.prefill_tools_slot, r.prefill_tools_position,
+                          progress.tools_snap_taken, /*head=*/true);
+  r.prefill_tools_slot = -1;
   finish_prefill_snapshot(r, r.prefill_body_slot, r.prefill_body_position,
                           progress.body_snap_taken);
   r.prefill_body_slot = -1;
@@ -1346,6 +1389,10 @@ void Scheduler::retire(int arrival, Result::Status status,
   if (r.prefill_head_slot >= 0) {
     free_arena_slot(r.prefill_head_slot);
     r.prefill_head_slot = -1;
+  }
+  if (r.prefill_tools_slot >= 0) {
+    free_arena_slot(r.prefill_tools_slot);
+    r.prefill_tools_slot = -1;
   }
   // The prefix cache's retire-time snapshot (M7): when the answer completed
   // with its committed position aligned — the exact position the close

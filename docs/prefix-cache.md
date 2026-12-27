@@ -157,15 +157,22 @@ every time. With the floor enabled, the same 13 slots served the whole log
 with two misses.
 
 `engine.prefix_head_snapshots` (`--prefix-head-snapshots`)
-adds one entry to a cold prefill at the prompt's first structural boundary
-past its start, the aligned image of the first role marker after the
-opening one, which is where a system prompt ends. The next conversation
+adds an entry to a cold prefill where the conversation's opening ends: the
+last role marker before the first user message, behind the tools and the
+leading system messages in whichever order the template writes them. The
+service finds it by rendering the same opening with another user message and
+comparing the two prompts. A prompt without tools or a system prompt, or
+one given as raw text, is cut at its first role marker past the start. When
+the opening holds an earlier marker past the entry floor, such as the end of
+the tools, that one gets an entry too, so a request with the same tools and
+another system prompt still reuses the tools. The next conversation
 under the same system prompt attaches there, and so does the turn after an
 agent client compacted its history, which shares the system prompt and the
 tool schemas with the conversation it replaced but nothing after them. In
 the same field log those post-compaction turns prefilled 18K shared tokens
 cold 24 times in 15 hours. The head cut obeys the floor, takes its slot
-after the deepest cut and before the body cut, and is off on a family
+after the deepest cut and before the body cut, with the tools' entry last,
+and is off on a family
 whose prefill cannot take extra cuts (DeepSeek's bounded prefill).
 `/v1/metrics` reports `min_tokens`, `head_cuts` and the `head_snapshots`
 taken under `prefix_cache`.

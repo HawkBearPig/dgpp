@@ -39,6 +39,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -7027,6 +7028,114 @@ DGPP_TEST(glm_tp_prefix_cache_scheduler_hot_matches_cold) {
               "decisions and digest identical across two runs\n");
 }
 
+
+// The opening's snapshots through both engine adapters on one device, in one
+// prefill call and in 8-token chunks. A 43-token prompt opens with tools (to
+// 8) and a system prompt (to 20): its prefill keeps both beside its deepest
+// cut (40). A conversation with the same tools attaches at 8, one with the
+// same system prompt too at 20, and each answers as it does cold.
+struct OpeningRig {
+  struct Ops : public dgpp::sched::SchedulerObserver {
+    std::string ops;
+    void on_token(const std::string&, int64_t, int) override {}
+    void on_retire(const std::string&, const dgpp::sched::Scheduler::Result&) override {}
+    void on_prefix(const std::string& id, const char* op, int64_t position, int) override {
+      ops += id + ":" + op + "@" + std::to_string(position) + " ";
+    }
+  };
+  // Runs `body` with a scheduler over a fresh model and a six-slot arena, and
+  // requires every KV block back once the arena is gone.
+  static void run(bool graph, const dgpp::sched::AdmissionPolicy& policy,
+                  const std::function<void(dgpp::sched::Scheduler&, Ops&)>& body) {
+    const GlmTextConfig cfg = glm_tp_test_config();
+    const std::string dir = "glm_tp_fixture";
+    glm_tp_write_fixture(dir);
+    std::vector<std::unique_ptr<CollectiveBus>> buses;
+    if (graph) {
+      buses = start_world(1, 29963);
+      require(buses.size() == 1, "one-rank bus failed to start");
+    }
+    GlmDiagnosticModel m(cfg, dir, /*max_tokens=*/96, /*max_cache_tokens=*/2048, nullptr, 0, 1,
+                         GlmResidency::Resident, GlmHeadSharding::Full, /*max_requests=*/2,
+                         /*mtp=*/graph);
+    const int64_t blocks0 = m.kv_blocks_in_use();
+    uint16_t* scratch = nullptr;
+    DGPP_CUDA_OK(cudaHostAlloc(reinterpret_cast<void**>(&scratch),
+                               sizeof(uint16_t) * dgpp::kPickScratchElems(1),
+                               cudaHostAllocDefault));
+    const std::unique_ptr<uint16_t, void (*)(uint16_t*)> hold(scratch,
+                                                              [](uint16_t* p) { cudaFreeHost(p); });
+    {
+      std::unique_ptr<dgpp::sched::SchedulerEngine> engine;
+      if (graph)
+        engine = std::make_unique<dgpp::GlmGraphEngineAdapter>(
+            &m, buses[0].get(), 0, 1, scratch, cfg.vocab_size, /*pick_timeout_ms=*/60000,
+            /*batch_min_live=*/4, nullptr, nullptr, dgpp::kSamplingCandidates, nullptr,
+            /*prefix_slots=*/6);
+      else
+        engine = std::make_unique<dgpp::GenEngineAdapter>(&m, 2, dgpp::make_w1_pick(cfg.vocab_size),
+                                                          nullptr, nullptr, /*prefix_slots=*/6);
+      Ops ops;
+      dgpp::sched::Scheduler sched(engine.get(), /*eos_token_ids=*/{}, 0, policy);
+      sched.set_observer(&ops);
+      body(sched, ops);
+    }
+    require(m.kv_blocks_in_use() == blocks0, "every block returned with the arena");
+  }
+  // The prompt with its tokens from `from` on changed.
+  static dgpp::sched::SchedulerRequest request(const std::string& id, size_t from, bool no_cache) {
+    const int64_t vocab = glm_tp_test_config().vocab_size;
+    dgpp::sched::SchedulerRequest r;
+    r.id = id;
+    r.prompt = make_tokens(43, static_cast<int>(vocab));
+    for (size_t i = from; i < r.prompt.size(); ++i) r.prompt[i] = (r.prompt[i] + 17) % vocab;
+    r.boundaries = {9, 21, 41};
+    r.head_boundary = 21;
+    r.max_steps = 6;
+    r.no_cache = no_cache;
+    return r;
+  }
+};
+
+DGPP_TEST(glm_tp_prefix_cache_opening_snapshots_match_cold) {
+  for (const bool graph : {false, true})
+    for (const int budget : {0, 8}) {
+      dgpp::sched::AdmissionPolicy policy;
+      policy.prefix_head_snapshots = true;
+      policy.prefill_budget_tokens = budget;
+      const std::string label =
+          std::string(graph ? " (graph" : " (eager") + ", budget " + std::to_string(budget) + "): ";
+      const auto submit = [](dgpp::sched::Scheduler& sched, const std::string& id, size_t from) {
+        sched.submit(OpeningRig::request(id, from, /*no_cache=*/false));
+        sched.run_to_completion();
+        return sched.results().back().generated;
+      };
+      std::vector<int64_t> tools, system;
+      OpeningRig::run(graph, policy, [&](dgpp::sched::Scheduler& sched, OpeningRig::Ops& ops) {
+        submit(sched, "first", 43);
+        for (const std::string at : {"8", "20", "40"})
+          require(ops.ops.find("first:snapshot@" + at + " ") != std::string::npos,
+                  "no snapshot at " + at + label + ops.ops);
+        tools = submit(sched, "tools", 10);
+        system = submit(sched, "system", 22);
+        require(ops.ops.find("tools:attach@8 ") != std::string::npos &&
+                    ops.ops.find("system:attach@20 ") != std::string::npos,
+                "the attaches" + label + ops.ops);
+      });
+      // Cold: the same request against an empty cache.
+      const auto cold = [&](size_t from) {
+        std::vector<int64_t> out;
+        OpeningRig::run(graph, policy, [&](dgpp::sched::Scheduler& sched, OpeningRig::Ops&) {
+          out = submit(sched, "cold", from);
+        });
+        return out;
+      };
+      require(tools.size() == 6 && tools == cold(10), "the answer behind the tools" + label);
+      require(system.size() == 6 && system == cold(22),
+              "the answer behind the system prompt" + label);
+      require(tools != system, "the two prompts have different answers" + label);
+    }
+}
 
 // M7 stage B, the production path: the prefix cache under the GRAPH engine
 // adapter with the draft block, on a two-rank loopback world. Each rank

@@ -1,6 +1,7 @@
 #include "serve/generation_service.hpp"
 #include "serve/api_name.hpp"
 #include "serve/image_inputs.hpp"
+#include "serve/prompt_opening.hpp"
 #include "text/dsv41_prompt.hpp"
 #include "text/glimmer_tool_grammar.hpp"
 #include "text/inkling_tool_grammar.hpp"
@@ -2572,6 +2573,10 @@ void GenerationService::prepare_chat_completions(const HttpRequest& req,
   group->n = n;
   group->choices.resize(static_cast<size_t>(n));
   const std::vector<int64_t> boundaries = prompt_boundaries(prompt);
+  const int64_t head_boundary =
+      prefix_cache && sched_.prefix_slots() > 0 && sched_.admission_policy().prefix_head_snapshots
+          ? opening_boundary(*frontend_, plan.globals, prompt, boundaries)
+          : -1;
   const auto arrived = w.arrived;
   std::vector<std::shared_ptr<StreamRecord>> records;
   std::vector<SchedulerRequest> requests;
@@ -2610,6 +2615,7 @@ void GenerationService::prepare_chat_completions(const HttpRequest& req,
     SchedulerRequest sr;
     sr.id = record->sched_id;
     sr.boundaries = boundaries;
+    sr.head_boundary = head_boundary;
     sr.no_cache = !prefix_cache;
     sr.cache_key = prompt_cache_key;
     sr.images = images;
@@ -3094,8 +3100,8 @@ void GenerationService::route_metrics_prometheus(HttpResponseWriter& w) {
               m.prefix_hits + m.prefix_misses);
   out.counter("dgpp_prefix_cache_tokens_saved_total", "Prompt tokens attaches skipped.", m.prefix_tokens_saved);
   out.counter("dgpp_prefix_cache_snapshots_total", "Entries taken at prefill cuts.", m.prefix_snapshots);
-  out.counter("dgpp_prefix_cache_head_snapshots_total", "Entries taken at a prompt's first structural boundary.",
-              m.prefix_head_snapshots);
+  out.counter("dgpp_prefix_cache_head_snapshots_total",
+              "Entries taken at or inside a prompt's opening.", m.prefix_head_snapshots);
   out.counter("dgpp_prefix_cache_close_entries_total", "Rolling snapshots kept as entries at retire.",
               m.prefix_close_entries);
   out.counter("dgpp_prefix_cache_rolling_snapshots_total", "Rolling snapshots of live requests.", m.prefix_rolling);
@@ -3819,34 +3825,7 @@ void GenerationService::on_admit(const std::string& id, int slot) {
 
 std::vector<int64_t> GenerationService::prompt_boundaries(
     const std::vector<int64_t>& prompt) const {
-  std::vector<int64_t> out;
-  if (boundary_ids_.empty()) return out;
-  const auto marker = [&](int64_t id) {
-    return std::binary_search(boundary_ids_.begin(), boundary_ids_.end(), id);
-  };
-  if (turn_marker_id_ < 0) {
-    for (size_t i = 1; i < prompt.size(); ++i)
-      if (marker(prompt[i])) out.push_back(static_cast<int64_t>(i));
-    return out;
-  }
-  // The model opens its own turn. A prompt that ends "…<end of message>"
-  // is answered from its last token on, and an answer's cached state stops
-  // at its end-of-sampling token, which is never fed. Both are one token
-  // before the marker of the speaker that follows, so that is where a
-  // change of speaker cuts. A marker that continues the same speaker (the
-  // blocks of one turn, a system prompt's parts) cuts at itself.
-  const auto push = [&](int64_t at) {
-    if (at >= 1 && (out.empty() || at > out.back())) out.push_back(at);
-  };
-  int64_t speaker = !prompt.empty() && marker(prompt[0]) ? prompt[0] : -1;
-  for (size_t i = 1; i < prompt.size(); ++i) {
-    if (!marker(prompt[i])) continue;
-    push(static_cast<int64_t>(i) - (prompt[i] != speaker ? 1 : 0));
-    speaker = prompt[i];
-  }
-  // The end of a chat prompt the model answers: its marker comes next.
-  if (speaker >= 0 && speaker != turn_marker_id_) push(static_cast<int64_t>(prompt.size()) - 1);
-  return out;
+  return role_boundaries(prompt, boundary_ids_, turn_marker_id_);
 }
 
 void GenerationService::on_token_logprobs(const std::string& id,
