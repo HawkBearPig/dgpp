@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(dgpp VERSION 0.4.16 LANGUAGES CXX)
+project(dgpp VERSION 0.4.17 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -1350,7 +1350,8 @@ if(DGPP_ENABLE_IBV)
     docs/hy41_tiles.md docs/hy41_issue.md docs/hy41_fold.md docs/hy41_opening.md docs/hy41_distributed.md
     docs/hy41_residual_pair.md docs/hy41_expert_reads.md docs/hy41_reader_overlap.md docs/hy41_indexed.md
     docs/nemochonk_nano_plan.md docs/benchmarks.md DESTINATION docs)
-  install(FILES docs/experiments/flash-1214-spark-ds41f.md DESTINATION docs/experiments)
+  install(FILES docs/experiments/flash-1214-spark-ds41f.md
+    docs/experiments/nvfp4-expert-layout.md DESTINATION docs/experiments)
   install(FILES requirements-download.txt LICENSE NOTICE DESTINATION .)
   install(FILES docs/dependencies.md docs/networking.md docs/vision.md DESTINATION docs)
   install(FILES docs/nvme-cache.md docs/configuration.md docs/prefix-cache.md DESTINATION docs)
