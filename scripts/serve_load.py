@@ -238,7 +238,7 @@ def _stream_one(host, port, model, prompt, max_tokens, think, out, temperature, 
                 capture_request=False, prompt_class=None):
     # Hy4.1 can spend 256 chat tokens on an introduction and imports.
     # Keep the entire answer in generation and hash the actual request.
-    if not think and prompt_class == "code" and model == "tencent/Hy4.1-flash":
+    if not think and prompt_class == "code" and model in ("tencent/Hy4.1-flash", "RadixArk/Hy4.1-flash-NVFP4"):
         prompt += " Output only Python code. Start with a function or class definition immediately after any imports."
     endpoint = "/v1/chat/completions"
     body = {

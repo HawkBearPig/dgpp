@@ -1,3 +1,5 @@
+#include <array>
+#include <cmath>
 #include <fstream>
 #include <iterator>
 #include <limits>
@@ -15,10 +17,17 @@ void check(bool ok, const std::string& message) {
   if (!ok) throw std::runtime_error(message);
 }
 
-std::string fixture() {
+std::string fixture(bool nvfp4 = false) {
   std::ifstream in(DGPP_SOURCE_DIR "/tests/data/hy41_tiny_config.json");
   check(in.good(), "Hy4.1 test configuration missing");
-  return std::string(std::istreambuf_iterator<char>{in}, {});
+  std::string s(std::istreambuf_iterator<char>{in}, {});
+  if (nvfp4) {
+    std::ifstream q(DGPP_SOURCE_DIR "/tests/data/hy41_tiny_nvfp4.json");
+    check(q.good(), "Hy4.1 test quantization missing");
+    const std::string quant(std::istreambuf_iterator<char>{q}, {});
+    s.insert(s.find('{') + 1, R"("quantization_config":)" + quant + ",");
+  }
+  return s;
 }
 
 template <typename F>
@@ -48,6 +57,44 @@ DGPP_TEST(hy41_dfly_scalar_verify_selection) {
   check(choose(gaps, 3) == 2 && choose(strong, 1) == 0, "finish within remaining budget");
   check(choose(nullptr, 9) == -1 && choose(stale, 9) == -1 && choose(invalid, 9) == -1 &&
             choose(gaps, 0) == -1, "fall back without a complete observation");
+}
+
+DGPP_TEST(hy41_nvfp4_greedy_evidence_and_feedback) {
+  using Policy = dgpp::hy41::VerifyPolicy;
+  const float conf[] = {1.f, 1.f, 1.f};
+  int32_t ids[] = {4, 8, 12};
+  dgpp::hy41::DraftEvidence scores[3] = {};
+  std::array<dgpp::VerifyPrediction, 3> forecast{};
+  check(Policy::scalar_with_evidence(conf, scores, ids, 3, {10}, 0., 8., 1. / 8., forecast) == -1,
+        "a zero base price falls back without dividing by zero");
+  auto choose = [&](int remaining, double offset = 0., double floor = 1. / 34.) {
+    forecast = {};
+    dgpp::VerifyProgress progress{remaining};
+    progress.logit_offset = offset;
+    return Policy::scalar_with_evidence(conf, scores, ids, 3, progress, 26., 8., floor, forecast);
+  };
+  check(choose(50, -5.) == 0 && choose(50, 5.) == 3, "reply-specific calibration");
+  for (auto& s : scores) s = {0.f, -8.f, -2.f};
+  check(choose(50) == 0 && forecast[0].id == 4, "retain even a skipped prediction");
+  const int32_t bonus[] = {4};
+  double offset = 0.;
+  ids[0] = 5;
+  Policy::observe(forecast, bonus, offset);
+  check(offset > .09 && offset < .1, "label the skipped proposal before its mirror is overwritten");
+  for (auto& s : scores) s = {12.f, 12.f, 12.f};
+  check(choose(50) == 3 && choose(50, 0., 1.) == 0, "rate reservation");
+  check(choose(1) == 0 && choose(2) == 1 && forecast[1].id == -1, "preserve the last target token");
+  scores[1].log_odds = std::numeric_limits<float>::quiet_NaN();
+  check(choose(50) == -1 && forecast[0].id == -1, "invalid evidence cannot train the next pass");
+  forecast = {{{4, .5}, {8, .25}, {12, .75}}};
+  const int32_t picks[] = {4, 9, 12};
+  offset = .5;
+  Policy::observe(forecast, picks, offset);
+  check(std::abs(offset - .52) < 1.e-10, "stop feedback at the first mismatch");
+  dgpp::VerifyProgress slot{50};
+  slot.logit_offset = offset;
+  slot = {12};
+  check(slot.logit_offset == 0., "physical slot reuse clears reply feedback");
 }
 
 DGPP_TEST(hy41_dfly_packed_verify_selection) {
@@ -93,6 +140,7 @@ DGPP_TEST(hy41_config_architecture_and_geometry) {
   const auto by_type = dgpp::minijson::parse(R"({"model_type":"hy_v4_flash"})");
   check(dgpp::detect_architecture(by_type.root) == detected, "model_type fallback");
   const auto c = dgpp::Hy41TextConfig::parse(doc.root);
+  check(!c.nvfp4_experts && !c.mmap_engram, "default BF16 resident configuration");
   check(!c.is_swa_layer(0) && !c.is_swa_layer(1) && c.is_swa_layer(2), "hybrid attention order");
   check(!c.is_moe_layer(0) && c.is_moe_layer(1), "dense / latent MoE");
   check(c.engram_vocab[0][0] == 0 && c.engram_vocab[1][0] == 101 && c.engram_vocab[1][8] == 139 &&
@@ -102,17 +150,30 @@ DGPP_TEST(hy41_config_architecture_and_geometry) {
   check(c.routed_scaling_factor == 3.998f && c.swiglu_limit == 10.0f, "routing scales");
 }
 
+DGPP_TEST(hy41_config_modelopt_nvfp4) {
+  const auto s = fixture(true);
+  const auto doc = dgpp::minijson::parse_document(s);
+  check(dgpp::detect_architecture(doc.root) == dgpp::ModelArchitecture::Hy41Flash,
+        "NVFP4 architecture");
+  auto c = dgpp::Hy41TextConfig::parse(doc.root);
+  check(c.nvfp4_experts && !c.mmap_engram && !c.is_moe_layer(0) && c.is_moe_layer(1),
+        "only routed experts selected by checkpoint");
+  c.enable_dfly(3);
+  check(c.dfly_layers == std::vector<int>({0, 1}) && c.engram_vocab[1][15] == 179,
+        "DFly and Engram geometry retained");
+}
+
 DGPP_TEST(hy41_config_rejects_incompatible_formats) {
-  auto invalid = [](std::string before, std::string after, std::string field) {
-    auto text = fixture();
+  auto source = fixture();
+  auto invalid = [&](std::string before, std::string after, std::string field) {
+    auto text = source;
     const auto pos = text.find(before);
     check(pos != std::string::npos, "fixture missing " + before);
     text.replace(pos, before.size(), after);
     refuses([&] { dgpp::Hy41TextConfig::parse(dgpp::minijson::parse_document(text).root); }, field);
   };
   invalid(R"("bfloat16")", R"("float16")", "dtype");
-  invalid(R"("text_config":)", R"("quantization_config": {}, "text_config":)",
-          "quantization_config");
+  invalid(R"("text_config":)", R"("quantization_config": {}, "text_config":)", "quant_method");
   invalid(R"("kv_lora_rank": 128)", R"("kv_lora_rank": 256)", "kv_lora_rank");
   invalid(R"("hc_mult": 4)", R"("hc_mult": 4.5)", "hc_mult");
   invalid(R"("index_topk": 16)", R"("index_topk": 15)", "index_topk");
@@ -125,6 +186,17 @@ DGPP_TEST(hy41_config_rejects_incompatible_formats) {
   invalid(R"("tie_word_embeddings": false)", R"("tie_word_embeddings": true)",
           "tie_word_embeddings");
   invalid(R"("text_config":)", R"("vision_config": {}, "text_config":)", "hidden_size");
+  source = fixture(true);
+  invalid("modelopt", "compressed-tensors", "quant_method");
+  invalid("NVFP4", "W4A16_NVFP4", "quant_algo");
+  invalid("calibrated", "dynamic", "input_scale_policy");
+  invalid(R"("group_size": 16)", R"("group_size": 32)", "group_size");
+  invalid(R"("four_over_six": false)", R"("four_over_six": true)", "four_over_six");
+  invalid(R"("dynamic": false)", R"("dynamic": true)", "dynamic");
+  invalid(R"("num_bits": 4)", R"("num_bits": 8)", "num_bits");
+  invalid(R"("kv_cache_quant_algo": null)", R"("kv_cache_quant_algo": "FP8")", "kv_cache");
+  invalid(R"("text_config": {)", R"("text_config": {"quantization_config": {},)",
+          "text_config.quantization_config");
 }
 
 DGPP_TEST(hy41_generation_unlimited_top_k) {

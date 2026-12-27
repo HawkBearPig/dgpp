@@ -21,18 +21,33 @@ void validate(const Hy41TextConfig& c, const std::vector<int64_t>& ids, const Im
               int64_t start) {
   if (images.empty()) return;
   if (!c.vision) throw std::invalid_argument("Hy4.1-flash checkpoint has no vision tower");
-  validate_image_inputs(images, start + ids.size());
+  validate_image_inputs(images, start + ids.size(), true);
   auto expect = [&](int64_t position, int id) {
     if (position >= start && ids.at(position - start) != id)
-      throw std::invalid_argument("Hy4.1-flash image token mismatch");
+      throw std::invalid_argument("Hy4.1-flash media token mismatch");
   };
-  for (const auto& image : images) {
-    if (image.grid != kHy41Patch || image.offset < 1 ||
-        image.offset + image.tokens >= start + static_cast<int64_t>(ids.size()))
-      throw std::invalid_argument("Hy4.1-flash invalid image boundaries or grid");
-    expect(image.offset - 1, c.image_start_token_id);
-    for (int i = 0; i < image.tokens; ++i) expect(image.offset + i, c.image_token_id);
-    expect(image.offset + image.tokens, c.image_end_token_id);
+  // Consecutive video frames share one pair of delimiters. Each frame
+  // still starts a new M-RoPE block and has independent tower attention.
+  for (size_t i = 0; i < images.size();) {
+    const auto& first = images[i];
+    const bool video = first.is_video();
+    const size_t begin = i;
+    if (first.offset < 1) throw std::invalid_argument("Hy4.1-flash missing media start");
+    expect(first.offset - 1, video ? kHy41VideoTokens.start : c.image_start_token_id);
+    int64_t end = first.offset;
+    do {
+      const auto& frame = images[i++];
+      if (frame.grid != kHy41Patch || frame.width != first.width || frame.height != first.height ||
+          frame.is_video() != video)
+        throw std::invalid_argument("Hy4.1-flash inconsistent media grid");
+      end += frame.tokens;
+      for (int64_t p = std::max(start, frame.offset); p < end; ++p)
+        expect(p, video ? c.video_token_id : c.image_token_id);
+    } while (video && i < images.size() && images[i].offset == end);
+    if (end >= start + static_cast<int64_t>(ids.size()) ||
+        (video && (i - begin > kHy41MaxVideoFrames || end - first.offset > kHy41MaxVideoTokens)))
+      throw std::invalid_argument("Hy4.1-flash invalid media boundaries");
+    expect(end, video ? kHy41VideoTokens.end : c.image_end_token_id);
   }
 }
 }  // namespace

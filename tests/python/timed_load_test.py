@@ -369,10 +369,15 @@ class TimedLoadCliTest(unittest.TestCase):
     def test_hy41_code_requests_a_definition_in_chat(self):
         client = timed_load.serve_load
         with serving_fixture(False) as (port, state):
-            for label, think in (("code", False), ("code", True), ("json", False)):
+            for model, label, think in (
+                ("tencent/Hy4.1-flash", "code", False),
+                ("RadixArk/Hy4.1-flash-NVFP4", "code", False),
+                ("RadixArk/Hy4.1-flash-NVFP4", "code", True),
+                ("RadixArk/Hy4.1-flash-NVFP4", "json", False),
+            ):
                 task = client.CLASSES[label][0]
                 result = {}
-                client.stream_one("127.0.0.1", port, "tencent/Hy4.1-flash", task, 256,
+                client.stream_one("127.0.0.1", port, model, task, 256,
                                   think, result, prompt_class=label)
                 self.assertNotIn("error", result)
                 self.assertEqual(result["endpoint"], "/v1/chat/completions")

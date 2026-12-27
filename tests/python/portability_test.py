@@ -605,6 +605,7 @@ class PortabilityTest(unittest.TestCase):
             "kaushikvira/Qwen3.8-Flash-Next-swift15-nvfp4-dgpp": "qwen-3.8-flash-next_nvfp4-swift15",
             "nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-NVFP4": "dory1.0-4b_nvfp4",
             "tencent/Hy4.1-flash": "hy4.1-flash_bf16",
+            "RadixArk/Hy4.1-flash-NVFP4": "hy4.1-flash_nvfp4",
             "HawkBearPig/flint-FP8-NVFP4": "flint_fp8-nvfp4",
             "MiniMaxAI/MiniMax-M3.1-Flash": "minimax-m3.1-flash_nvfp4-mxfp8",
             "mistralai/NemoChonk-Flash-422B-A24B-Preview": "nemochonk-flash-422b-a24b-preview_mxfp4-bf16",
@@ -646,9 +647,15 @@ class PortabilityTest(unittest.TestCase):
             with self.subTest(path=path.name):
                 cfg = json.loads(path.read_text())
                 engine = cfg["engine"]
-                if cfg["model"] == "tencent/Hy4.1-flash":
-                    self.assertEqual(cfg["world_size"], 4)
+                if cfg["model"] in ("tencent/Hy4.1-flash", "RadixArk/Hy4.1-flash-NVFP4"):
+                    if cfg["model"] == "tencent/Hy4.1-flash":
+                        self.assertEqual(cfg["world_size"], 4)
+                    else:
+                        self.assertIn(cfg["world_size"], (1, 2, 4))
+                        self.assertEqual(engine.get("ngram_table", "resident"),
+                                         "mmap" if cfg["world_size"] == 1 else "resident")
                     self.assertEqual(engine["bf16_weights"], "bf12")
+                    self.assertEqual(engine["kv_dtype"], "bf16")
                     self.assertTrue(engine["mtp_schedule"] and engine["mtp_schedule_per_request"])
                     self.assertEqual(engine["mtp_schedule_min_depth"], 0)
                     self.assertLessEqual(engine["max_concurrency"] * (1 + engine["mtp_depth"]), 32)

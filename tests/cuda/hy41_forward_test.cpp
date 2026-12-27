@@ -27,11 +27,19 @@ void require(bool ok, const std::string& message) {
   if (!ok) throw std::runtime_error(message);
 }
 
-void fixture(const fs::path& dir) {
+void fixture(const fs::path& dir, bool nvfp4 = false) {
   fs::create_directories(dir);
   const auto file = dir / "config.json";
-  fs::copy_file(DGPP_SOURCE_DIR "/tests/data/hy41_tiny_config.json", file,
-                fs::copy_options::overwrite_existing);
+  {
+    std::ifstream base(DGPP_SOURCE_DIR "/tests/data/hy41_tiny_config.json");
+    std::ofstream config(file);
+    if (nvfp4) {
+      std::ifstream quant(DGPP_SOURCE_DIR "/tests/data/hy41_tiny_nvfp4.json");
+      require(base.get() == '{', "fixture config");
+      config << R"({"quantization_config":)" << quant.rdbuf() << ",";
+    }
+    config << base.rdbuf();
+  }
   auto c = Hy41TextConfig::from_json_file(file.string());
   c.enable_dfly(7);  // Store the optional block alongside the target, as in the release.
   std::string header = "{", index = R"({"weight_map":{)";
@@ -59,6 +67,14 @@ void fixture(const fs::path& dir) {
         b.shape.size() == 1 && (name.find("norm") != name.npos || name.ends_with("_gamma"));
     for (size_t i = 0; i < b.bytes / width; ++i) {
       auto* dst = data.data() + start + i * width;
+      if (b.dtype == dgpp::DType::U8) {
+        *dst = rng.next() & 255;  // Two independent E2M1 values.
+        continue;
+      }
+      if (b.dtype == dgpp::DType::F8_E4M3) {
+        *dst = 0x30 + (rng.next() % 17);  // Positive block scales in [0.5, 2].
+        continue;
+      }
       if (b.dtype == dgpp::DType::I32) {
         // Exercise the frozen remap independently of the token ID.
         const int32_t id = (i * 37 + 29) % dgpp::hy41::kLookupSize;
@@ -68,6 +84,11 @@ void fixture(const fs::path& dir) {
       const float scale =
           b.shape.size() > 1 ? 1.4f / std::sqrt(static_cast<float>(b.shape.back())) : 0.12f;
       float value = norm ? 1.0f + 0.1f * rng.unit() : scale * rng.normal3();
+      if (name.ends_with(".weight_scale_2")) value = (1 + rng.next() % 3) / 128.f;
+      if (name.ends_with(".input_scale")) {
+        const bool down = name.ends_with(".down_proj.input_scale");
+        value = (1 + rng.next() % 4) / (down ? 1024.f : 2048.f);
+      }
       if (name.ends_with("hc_scale")) value += 0.5f;
       if (name.ends_with("learnable_sink_param")) value *= 8;
       // Force a margin at the routing boundary for the host vs device
@@ -125,13 +146,16 @@ void smoke(const fs::path& dir) {
 // Compare both resident forms across the GEMV/GEMM boundary, including
 // the first load from the original tensors and a replay from local images.
 void bf12(const fs::path& dir) {
-  const auto c = Hy41TextConfig::from_json_file((dir / "config.json").string());
+  auto c = Hy41TextConfig::from_json_file((dir / "config.json").string());
   dgpp::Hy41LayerStream::set_resident_image_dir((dir / "resident").string());
   const int sizes[] = {1, 4, 13, 71};
   std::vector<Hy41Model::Outputs> baseline;
   for (int load = 0; load < 3; ++load) {
+    c.mmap_engram = c.nvfp4_experts && load != 0;
     dgpp::set_bf16_residency(load ? dgpp::Bf16Residency::Bf12 : dgpp::Bf16Residency::Checkpoint);
     Hy41Model model(c, dir.string(), 128, 512);
+    require(model.session_graph_host_nodes() == size_t(c.mmap_engram),
+            "tiny model declares one host callback for its mapped layer only");
     size_t row = 0;
     for (int n : sizes) {
       auto output = model.forward(tokens(n), true);
@@ -148,10 +172,21 @@ void bf12(const fs::path& dir) {
       require(output.logits == expected.logits, label + ", logits");
     }
   }
-  const auto layers = dgpp::Hy41LayerStream::load(c, dir.string(), 0, 1);
-  for (const auto* key :
-       {"mlp.experts.gate_up_proj", "mlp.experts.down_proj", "self_attn.q_b_proj.weight"})
-    require(layers.at(1).companion(key).packed, std::string("missing packed ") + key);
+  dgpp::Hy41LayerStream::LoadReport report;
+  const auto layers = dgpp::Hy41LayerStream::load(c, dir.string(), 0, 1, &report);
+  require(report.target_chunks > 0 && report.target_restored == report.target_chunks,
+          "expected target image reuse");
+  const auto& layer = layers.at(1);
+  if (c.nvfp4_experts) {
+    require(layer.mapped_engram != nullptr, "missing mapped Engram table");
+    require(layer.moe.nvfp4() && layer.expert_views, "missing NVFP4 views");
+    require(layer.moe.act_scale_w13 == 4.f / 2048 && layer.moe.act_scale_w2 == 3.f / 1024,
+            "calibration maxima");
+  } else {
+    for (const auto* key : {"mlp.experts.gate_up_proj", "mlp.experts.down_proj"})
+      require(layer.companion(key).packed, std::string("missing packed ") + key);
+  }
+  require(layer.companion("self_attn.q_b_proj.weight").packed, "missing packed attention");
   require(layers.back().companion("lm_head.weight").packed, "missing packed head");
 }
 
@@ -187,23 +222,37 @@ void reference(const fs::path& dir) {
   const auto result = model.forward(ids, true);
   require(result.layer_states.size() == static_cast<size_t>(c.num_hidden_layers),
           "all layer states");
+  // With FP4 activations an upstream rounding difference can cross a
+  // quantization boundary at each routed layer. Check the whole chain
+  // here and each layer with identical inputs in hy41_nvfp4_stages.
+  const double limit = c.nvfp4_experts ? 0.05 : 0.03;
   for (int i = 0; i < c.num_hidden_layers; ++i) {
     require(result.layer_states[i].size() == static_cast<size_t>(t * 4 * c.hidden_size),
             "residual shape");
-    compare("layer " + std::to_string(i), widen(result.layer_states[i]), file, 0.03);
+    compare("layer " + std::to_string(i), widen(result.layer_states[i]), file, i ? limit : 0.03);
   }
   require(result.final_hidden_bits.size() == static_cast<size_t>(t * c.hidden_size), "final shape");
-  compare("head input", widen(result.final_hidden_bits), file, 0.03);
+  compare("head input", widen(result.final_hidden_bits), file, limit);
   require(result.logits.size() == static_cast<size_t>(t * c.vocab_size), "reference logit shape");
-  compare("all logits", result.logits, file, 0.03);
+  compare("all logits", result.logits, file, limit);
+  if (c.nvfp4_experts) {
+    std::ofstream states(dir / "native.bin", std::ios::binary);
+    for (const auto& state : result.layer_states)
+      states.write(reinterpret_cast<const char*>(state.data()), state.size() * sizeof(uint16_t));
+    states.write(reinterpret_cast<const char*>(result.logits.data()),
+                 result.logits.size() * sizeof(float));
+    require(states.good(), "writing layer comparison");
+  }
   require(file.peek() == EOF, "unexpected reference size");
 }
 
-void dfly(const fs::path& dir) {
+void dfly(const fs::path& dir, dgpp::LatentFormat format) {
   auto c = Hy41TextConfig::from_json_file((dir / "config.json").string());
+  c.mmap_engram = c.nvfp4_experts;
   c.enable_dfly(7);
   Hy41Model model(c, dir.string(), 128, 1024, dgpp::Hy41Residency::Resident, nullptr, 0, 1, 3, true,
-                  24);
+                  24, format);
+  require(model.kv_format() == format, "DFly KV format");
   // Cross the first cache page with an eight-row verification, reject
   // its tail at every possible offset and compare the next proposals
   // with a clean prefill of the accepted prefix.
@@ -254,9 +303,18 @@ void dfly(const fs::path& dir) {
   require(!model.kv_blocks_in_use(), "draft cache pages leaked");
 }
 
-void decode(const fs::path& dir) {
+void decode(const fs::path& dir, dgpp::LatentFormat format) {
   const auto c = Hy41TextConfig::from_json_file((dir / "config.json").string());
-  Hy41Model model(c, dir.string(), 128, 512, dgpp::Hy41Residency::Resident, nullptr, 0, 1, 3);
+  const auto bytes = [&](dgpp::LatentFormat f) {
+    return Hy41Model::kv_block_bytes_static(c, 0, 1, f);
+  };
+  const size_t saving =
+      size_t(c.num_hidden_layers) * (c.kv_lora_rank - sizeof(float)) * dgpp::hy41::kBlock;
+  require(bytes(dgpp::LatentFormat::kBf16) == saving + bytes(dgpp::LatentFormat::kFp8),
+          "FP8 latent cache layout");
+  Hy41Model model(c, dir.string(), 128, 512, dgpp::Hy41Residency::Resident, nullptr, 0, 1, 3, false,
+                  0, format);
+  require(model.kv_format() == format, "decode KV format");
   auto ids = tokens(72);
   const auto cold = model.session_prefill(0, ids);
   model.session_close(0);
@@ -279,16 +337,19 @@ int main(int argc, char** argv) {
     const std::string mode(argv[1]);
     if (mode == "--write-fixture")
       fixture(argv[2]);
+    else if (mode == "--write-nvfp4-fixture")
+      fixture(argv[2], true);
     else if (mode == "--smoke")
       smoke(argv[2]);
     else if (mode == "--reference")
       reference(argv[2]);
     else if (mode == "--bf12")
       bf12(argv[2]);
-    else if (mode == "--dfly")
-      dfly(argv[2]);
-    else if (mode == "--decode")
-      decode(argv[2]);
+    else if (mode == "--dfly" || mode == "--dfly-fp8")
+      dfly(argv[2], mode.ends_with("-fp8") ? dgpp::LatentFormat::kFp8 : dgpp::LatentFormat::kBf16);
+    else if (mode == "--decode" || mode == "--decode-fp8")
+      decode(argv[2],
+             mode.ends_with("-fp8") ? dgpp::LatentFormat::kFp8 : dgpp::LatentFormat::kBf16);
     else
       throw std::runtime_error("unknown mode " + mode);
     return 0;

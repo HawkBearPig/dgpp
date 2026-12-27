@@ -11,6 +11,7 @@
 #include "kernels/bf12_gemv.hpp"
 #include "kernels/gemm.hpp"
 #include "models/hy41/config.hpp"
+#include "models/moe.hpp"
 
 namespace dgpp {
 
@@ -36,6 +37,8 @@ struct Binding {
   size_t source_begin;
   size_t run_bytes;
   size_t source_stride;
+  enum class Storage { Tensor, Mapped, Codes, Blocks, WeightScale, InputScale };
+  Storage storage = Storage::Tensor;
 
   void copy_range(const void* source, size_t begin, size_t length, void* destination) const;
 };
@@ -55,6 +58,13 @@ DeviceStorage allocate(size_t bytes);
 struct Weights {
   DeviceStorage data;
   std::vector<DeviceStorage> allocations;
+  // Device views are rebuilt on image restore. The host table owns the
+  // Fp4Matrix descriptors referenced by moe.experts_fp4, in [E][3] order.
+  // Expert planes use the tiled W4A4 layout for both prefill and decode.
+  std::vector<Fp4Matrix> experts_fp4;
+  MoeWeights moe;
+  const MoeExpertView* expert_views = nullptr;
+  std::shared_ptr<const B> mapped_engram;  // Host BF16, complete TP1 table.
   std::unordered_map<std::string, Bf12Matrix> packed;
   Bf12Matrix companion(const std::string& name) const {
     const auto it = packed.find(name);

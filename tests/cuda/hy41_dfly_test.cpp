@@ -20,6 +20,7 @@
 #include "models/hy41/attention.hpp"
 #include "models/hy41/dfly.hpp"
 #include "models/hy41/overlap.hpp"
+#include "models/hy41/verify.hpp"
 
 namespace {
 using namespace dgpp;
@@ -242,14 +243,20 @@ struct OneOwner : BoundaryReducer {
   }
 };
 
-void run(int depth, int owner = -1) {
+void run(int depth, int owner = -1, bool tied = false) {
   auto c = Hy41TextConfig::from_json_file(DGPP_SOURCE_DIR "/tests/data/hy41_tiny_config.json");
   if (depth == 7) c.vocab_size = 30208;  // Exercise the full 4-way shard scan and tie reduction.
+  if (tied) c.vocab_size = 4 * 30208;
   c.dfly_layers = {0, 1};
   c.dfly_intermediate_size = c.dfly_correction_size = H;
   c.dfly_mask_token_id = mask;
   c.enable_dfly(depth);
   auto w = globals(c, owner);
+  if (owner >= 0) c.nvfp4_experts = true;
+  if (tied) {
+    for (const auto& name : {std::string("lm_head.weight"), lc + "out_proj.weight"})
+      DGPP_CUDA_OK(cudaMemset(const_cast<B*>(w[name]), 0, c.vocab_size * H * sizeof(B)));
+  }
   const int tokens = blocks * kBlock;
   Buffer<int32_t> tables(N * blocks), groups(tokens * 3);
   Buffer<B> hidden(tokens * H), cache(tokens * cache_bytes(c, 0) / 2);
@@ -356,6 +363,30 @@ void run(int depth, int owner = -1) {
       expected[req.host[0] * depth + step] = std::max(0.f, std::bit_cast<float>(bits));
     }
     check(gaps.read() == expected, "scalar gaps by physical slot");
+    const auto original_ids = out.read();
+    const auto original_conf = confidence.read();
+    Buffer<DraftEvidence> evidence(N * depth);
+    reducer.words = 4 * 8;
+    reducer.slot = reducer.columns = 0;
+    draft.run(1, req.ptr(), anchors.ptr(), bonus.ptr(), out.ptr(), confidence.ptr(), &reducer,
+              true, gemm, ws.get(), workspace, stream, nullptr, gaps.ptr(), evidence.ptr());
+    DGPP_CUDA_OK(cudaStreamSynchronize(stream));
+    check(out.read() == original_ids && confidence.read() == original_conf && gaps.read() == expected,
+          "vocabulary statistics changed a winner, confidence or shard gap");
+    const auto observed = evidence.read();
+    for (int step = 0; step < depth; ++step) {
+      const auto s = observed[req.host[0] * depth + step];
+      check(std::isfinite(s.margin) && std::isfinite(s.log_odds) && std::isfinite(s.base_margin) &&
+                s.margin >= 0 && s.log_odds <= s.margin + .005f,
+            "invalid scalar distribution");
+      if (tied) {
+        // All entries on this shard tie with the three zero-valued peer
+        // winners. Only the winning token is excluded from the tail.
+        check(original_ids[step] == 0 && s.margin == 0 && s.base_margin == 0 &&
+                  std::abs(s.log_odds + std::log(bf(30207.f) + 3.f)) < 1e-5f,
+              "full-shard tie order or probability mass");
+      }
+    }
     reducer.live = N;
     reducer.words = int(dflash2_topk_table_elems(N, 1, 4));
     DGPP_CUDA_OK(cudaGraphLaunch(executable, stream));
@@ -525,6 +556,7 @@ int main() {
     gather();
     for (int depth : {1, 3, 7}) run(depth);
     for (int rank = 0; rank < 4; ++rank) run(3, rank);
+    run(3, 0, true);
     return 0;
   } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';

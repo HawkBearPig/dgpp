@@ -299,10 +299,12 @@ ClusterConfig parse_cluster_config(const std::string& json, const std::string& w
           if (!(e.loop_guidance_strength >= 0.0 && e.loop_guidance_strength <= 2.0))
             fail(what, "'" + ek + "' must be in [0, 2]");
         } else if (p.key == "prefill_attention") {
+          e.prefill_attention_set = true;
           e.prefill_attention = text(x, ek, what);
           if (e.prefill_attention != "bf16" && e.prefill_attention != "fp8")
             fail(what, "'" + ek + "' must be \"bf16\" or \"fp8\"");
         } else if (p.key == "decode_attention") {
+          e.decode_attention_set = true;
           e.decode_attention = text(x, ek, what);
           if (e.decode_attention != "bf16" && e.decode_attention != "fp8")
             fail(what, "'" + ek + "' must be \"bf16\" or \"fp8\"");

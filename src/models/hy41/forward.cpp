@@ -13,6 +13,7 @@
 #include "kernels/l2_prefetch.hpp"
 #include "models/hy41/attention.hpp"
 #include "models/hy41/dfly_session.hpp"
+#include "models/hy41/engram.hpp"
 #include "models/hy41/kernels.hpp"
 #include "models/hy41/overlap.hpp"
 #include "models/hy41/projections.hpp"
@@ -122,11 +123,17 @@ void Pool::copy_block_contents(int32_t src, int32_t dst, cudaStream_t stream) {
 }
 }  // namespace hy41
 
+static Hy41TextConfig cache_layout(Hy41TextConfig layout, LatentFormat format) {
+  if (format != LatentFormat::kBf16 && format != LatentFormat::kFp8)
+    throw std::invalid_argument("Hy4.1: expected BF16 or FP8 KV");
+  layout.fp8_kv = format == LatentFormat::kFp8;
+  return layout;
+}
+
 size_t Hy41Model::kv_block_bytes_static(const Hy41TextConfig& c, int, int, LatentFormat format) {
-  if (format != LatentFormat::kBf16)
-    throw std::invalid_argument("Hy4.1: only BF16 KV is supported");
+  const auto layout = cache_layout(c, format);
   size_t bytes = sizeof(int32_t) * (c.vision ? 5 : 1);
-  for (int i = 0; i < c.num_hidden_layers; ++i) bytes += hy41::cache_bytes(c, i);
+  for (int i = 0; i < c.num_hidden_layers; ++i) bytes += hy41::cache_bytes(layout, i);
   if (c.dfly_depth)
     bytes += c.hidden_size * sizeof(hy41::B) +
              c.dfly_layers.size() * (c.index_topk / 4 - 1) * sizeof(int32_t);
@@ -145,12 +152,17 @@ MemoryPlan Hy41Model::plan_memory(const Hy41TextConfig& c, int rows, int64_t cac
   const int64_t tokens = hy41::pool_tokens(rows, cache_tokens);
   MemoryPlan plan;
   plan.context_tokens = std::min<int64_t>(tokens, c.max_position_embeddings);
-  plan.add("Hy4.1 resident weights including Engram heads", hy41::resident_bytes(c, rank, world));
+  plan.add(c.mmap_engram ? "Hy4.1 resident weights excluding mapped Engram tables"
+                         : "Hy4.1 resident weights including Engram heads",
+           hy41::resident_bytes(c, rank, world));
   plan.add("bounded pinned loader staging (released before serving)", 0,
            hy41::staging_bytes(c, rank, world));
   if (size_t peak = hy41::encoding_bytes(c, rank, world))
     plan.add("BF12 host encoding workspace (released before serving)", 0, peak);
-  plan.add("paged BF16 latents, index keys and token history",
+  if (c.mmap_engram)
+    plan.add("file-backed Engram indices and gathered rows", 0, hy41::EngramGather::bytes(rows));
+  plan.add(format == LatentFormat::kFp8 ? "paged FP8 latents, BF16 index keys and token history"
+                                        : "paged BF16 latents, index keys and token history",
            kv_block_bytes_static(c, rank, world, format) * (tokens / hy41::kBlock) +
                PagedBlockTable::table_bytes(slots, tokens / hy41::kBlock));
   size_t device, pinned;
@@ -173,12 +185,13 @@ Hy41Model::Hy41Model(const Hy41TextConfig& c, const std::string& checkpoint, int
                      int64_t cache_tokens, Hy41Residency residency, BoundaryReducer* boundary,
                      int rank, int world, int slots, bool mtp, int decode_rows, LatentFormat format,
                      bool serving_logits)
-    : cfg_(c) {
+    : cfg_(cache_layout(c, format)) {
   plan_memory(c, rows, cache_tokens, rank, world, residency, slots, mtp, decode_rows, format,
               serving_logits);
   if ((world > 1) != (boundary != nullptr))
     throw std::invalid_argument("Hy4.1: a boundary reducer is required exactly when world > 1");
   weights_ = Hy41LayerStream::load(c, checkpoint, rank, world);
+  if (c.mmap_engram) mapped_engram_ = std::make_unique<hy41::EngramGather>(rows, weights_);
   SessionParams params;
   params.max_tokens = rows;
   params.max_cache_tokens = hy41::pool_tokens(rows, cache_tokens);
@@ -197,7 +210,7 @@ Hy41Model::Hy41Model(const Hy41TextConfig& c, const std::string& checkpoint, int
   params.eos = static_cast<int32_t>(c.eos_token_ids.front());
   init_session(params);
   if (boundary) boundary->bind_stream(stream_);
-  pool_.allocate_planes(c, slots, max_cache_tokens_);
+  pool_.allocate_planes(cfg_, slots, max_cache_tokens_);
   scratch_ = hy41::allocate(gemm_ws_bytes_ + hy41::Work(c, world, rows, max_cache_tokens_).bytes);
   gemm_ws_ = scratch_.get();
   streams_ = reinterpret_cast<uint16_t*>(scratch_.get() + gemm_ws_bytes_);
@@ -205,7 +218,7 @@ Hy41Model::Hy41Model(const Hy41TextConfig& c, const std::string& checkpoint, int
   // sharing a walk with a long reader and a short suffix after a cut.
   gemm_.set_decode_mma(true);
   if (mtp)
-    dfly_ = std::make_unique<hy41::DFlySession>(c, rank, world, slots, weights_.back(), pool_);
+    dfly_ = std::make_unique<hy41::DFlySession>(cfg_, rank, world, slots, weights_.back(), pool_);
   if (c.vision) vision_ = std::make_unique<hy41::Vision>();
   if (world == 4 && !weights_.back().packed.empty()) {
     overlap_ = std::make_unique<hy41::DecodeOverlap>();
@@ -311,7 +324,8 @@ Hy41Model::Outputs Hy41Model::run_rows(const RowRun& run) {
     };
     if (cfg_.engram_vocab[l][0]) {
       auto* embeddings = stage(kEngramWidth);
-      lookup(cfg_, layer, l, rank_, world_, pages, embeddings, rows, stream);
+      lookup(cfg_, layer, l, rank_, world_, pages, embeddings, rows, stream,
+             mapped_engram_ ? mapped_engram_->layer(l) : nullptr);
       fold(embeddings, kEngramWidth);
       const bool split = run.capture && world_ == 4 && embeddings != w.boundary &&
                          split_engram(cfg_, layer, pages, embeddings, w.projections, w.residual,
@@ -392,7 +406,8 @@ Hy41Model::Outputs Hy41Model::run_rows(const RowRun& run) {
         route(overlap_->router);
         router.join(stream);
         columns->gather(*boundary_, w.boundary);
-        bool pipeline = predecode_output && K == 16;
+        // Only the BF12 kernel writes the early-down handoff flags.
+        bool pipeline = predecode_output && K == 16 && !cfg_.nvfp4_experts;
 #ifdef DGPP_HY41_SERIAL_EXPERTS
         // Replays of the original graph use the two serial kernel signatures.
         pipeline = pipeline && std::getenv("DGPP_HY41_CRITICAL_NATIVE");
@@ -409,10 +424,15 @@ Hy41Model::Outputs Hy41Model::run_rows(const RowRun& run) {
         matmul(w.x, "mlp.routed_expert_down_proj.weight", w.latent, R, H);
       }
       auto* sum = stage(R);
-      constexpr auto gate = "mlp.experts.gate_up_proj", down = "mlp.experts.down_proj";
-      routed(moe, R, in.pos, w.ids, w.weights, layer.raw(gate), layer.raw(down), w.latent, sum,
-             routes, w.activation, w.partial, rows, stream, layer.companion(gate),
-             layer.companion(down), 0, early);
+      if (cfg_.nvfp4_experts) {
+        routed_nvfp4(moe, R, in.pos, w.ids, w.weights, layer.expert_views, layer.moe.act_scales_dev,
+                     w.latent, sum, routes, w.activation, w.partial, rows, stream, early);
+      } else {
+        constexpr auto gate = "mlp.experts.gate_up_proj", down = "mlp.experts.down_proj";
+        routed(moe, R, in.pos, w.ids, w.weights, layer.raw(gate), layer.raw(down), w.latent, sum,
+               routes, w.activation, w.partial, rows, stream, layer.companion(gate),
+               layer.companion(down), 0, early);
+      }
       if (columns) {
         overlap_->prefetch(stream, {columns->latent_up, columns->down}, rank_);
         // Only the paired projection loads weights before its wait.

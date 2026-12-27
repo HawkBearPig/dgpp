@@ -1,12 +1,17 @@
 #include "models/hy41/loader.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <numeric>
 #include <set>
 #include <stdexcept>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include <cuda_runtime.h>
 
@@ -14,7 +19,9 @@
 #include "common/log.hpp"
 #include "kernels/bf12_companions.hpp"
 #include "kernels/mma_gemv.hpp"
+#include "kernels/moe_w4a4.hpp"
 #include "loaders/minijson.hpp"
+#include "loaders/ngram_cache.hpp"
 #include "loaders/resident_image.hpp"
 #include "loaders/safetensors.hpp"
 #include "models/hy41/vision.hpp"
@@ -22,6 +29,7 @@
 namespace dgpp {
 namespace hy41 {
 namespace {
+using Storage = Binding::Storage;
 constexpr size_t kChunk = 128u << 20;
 std::string image_dir;
 
@@ -84,6 +92,10 @@ struct Checkpoint {
       const auto& t = *found->second;
       if (t.dtype != b.dtype || t.shape != b.shape || t.nbytes() != t.numel() * dtype_size(t.dtype))
         throw std::runtime_error("Hy4.1: wrong shape or dtype for " + b.name);
+      // A recalibration can leave the sampled shard windows unchanged.
+      // Cover all 503,808 bytes of the released model's scalar planes.
+      if (b.storage == Storage::WeightScale || b.storage == Storage::InputScale)
+        payload = (payload ^ ResidentImage::fold(t.data, t.nbytes())) * 1099511628211ull;
       // In addition to shape and dtype include the actual range. Two
       // Engram partitions with equal totals can have different offsets.
       auto& id = b.name.starts_with("model.dfly_layers.") ? draft_key : key;
@@ -121,19 +133,24 @@ void Binding::copy_range(const void* source, size_t begin, size_t length, void* 
 std::vector<Binding> bindings(const Hy41TextConfig& c, int rank, int world) {
   if ((world != 1 && world != 2 && world != 4) || rank < 0 || rank >= world)
     throw std::invalid_argument("Hy4.1: invalid tensor parallel rank or world");
+  if (c.mmap_engram && (world != 1 || !c.nvfp4_experts))
+    throw std::invalid_argument("Hy4.1: mapped Engram requires single-rank NVFP4");
   const int H = c.hidden_size, R = c.routed_expert_hidden_size, I = c.moe_intermediate_size;
   const int Q = c.q_lora_rank, K = c.kv_lora_rank, A = c.qk_nope_head_dim, P = c.qk_rope_head_dim;
   const int V = c.v_head_dim, D = c.index_head_dim, N = c.index_n_heads;
   if (c.num_attention_heads % world || c.swa_num_attention_heads % world || c.vocab_size % world ||
-      c.intermediate_size % world || I % (32 * world) || R % 32)
+      c.intermediate_size % world || I % (32 * world) || R % 32 ||
+      (c.nvfp4_experts && (I % (128 * world) || R % 128)))
     throw std::invalid_argument("Hy4.1: invalid head, vocabulary or expert partition");
   std::vector<Binding> result;
+  if (c.nvfp4_experts)
+    result.reserve(2048 + size_t(c.num_hidden_layers - 1) * c.n_routed_experts * 12);
   size_t offset = 0;
   int l = c.num_hidden_layers;
   std::string p;
   // parts is the number of independently sharded runs. Zero replicates.
   auto add = [&](const std::string& name, std::vector<int64_t> shape, int parts = 0,
-                 DType dtype = DType::BF16) {
+                 DType dtype = DType::BF16, Storage storage = Storage::Tensor) {
     const size_t total =
         std::accumulate(shape.begin(), shape.end(), dtype_size(dtype), std::multiplies<>());
     const size_t stride = total / std::max(parts, 1);
@@ -141,8 +158,8 @@ std::vector<Binding> bindings(const Hy41TextConfig& c, int rank, int world) {
     const size_t bytes = parts ? total / world : total;
     if (!run || (parts && run * parts * world != total))
       throw std::invalid_argument("Hy4.1: incomplete tensor partition " + name);
-    result.push_back(
-        {p + name, dtype, std::move(shape), l, offset, bytes, parts ? rank * run : 0, run, stride});
+    result.push_back({p + name, dtype, std::move(shape), l, offset, bytes, parts ? rank * run : 0,
+                      run, stride, storage});
     offset = aligned(offset + bytes);
   };
   add("model.embed_tokens.weight", {c.vocab_size, H});
@@ -238,8 +255,32 @@ std::vector<Binding> bindings(const Hy41TextConfig& c, int rank, int world) {
       add("mlp.gate.e_score_correction_bias", {E}, 0, DType::F32);
       add("mlp.routed_expert_down_proj.weight", {R, H});
       add("mlp.routed_expert_up_proj.weight", {H, R});
-      add("mlp.experts.gate_up_proj", {E, 2 * I, R}, 2 * E);
-      add("mlp.experts.down_proj", {E, R, I}, E * R);
+      if (c.nvfp4_experts) {
+        // Each plane is contiguous in [expert][gate, up, down] order.
+        // Shard the intermediate dimension before any device placement.
+        // Each down slice begins on a group of 16, even at TP4 (K=384).
+        constexpr const char* proj[] = {"gate_proj.", "up_proj.", "down_proj."};
+        for (auto plane :
+             {Storage::Codes, Storage::Blocks, Storage::WeightScale, Storage::InputScale}) {
+          for (int e = 0; e < E; ++e) {
+            const auto expert = "mlp.experts." + std::to_string(e) + ".";
+            for (int j = 0; j < 3; ++j) {
+              const auto name = expert + proj[j];
+              const int n = j == 2 ? R : I, k = j == 2 ? I : R, parts = j == 2 ? R : 1;
+              if (plane == Storage::Codes)
+                add(name + "weight", {n, k / 2}, parts, DType::U8, plane);
+              else if (plane == Storage::Blocks)
+                add(name + "weight_scale", {n, k / kFp4Group}, parts, DType::F8_E4M3, plane);
+              else
+                add(name + (plane == Storage::WeightScale ? "weight_scale_2" : "input_scale"), {},
+                    0, DType::F32, plane);
+            }
+          }
+        }
+      } else {
+        add("mlp.experts.gate_up_proj", {E, 2 * I, R}, 2 * E);
+        add("mlp.experts.down_proj", {E, R, I}, E * R);
+      }
       add("mlp.combine_output_norm.weight", {H});
     } else {
       add("mlp.post_fc2_norm.weight", {H});
@@ -266,6 +307,7 @@ std::vector<Binding> bindings(const Hy41TextConfig& c, int rank, int world) {
     };
     add(e + "multi_head_embedding.embedding.weight", {row(16), 96});
     auto& b = result.back();
+    if (c.mmap_engram) b.storage = Storage::Mapped;
     b.source_begin = row(16 * rank / world) * 192;
     b.bytes = b.run_bytes = row(16 * (rank + 1) / world) * 192 - b.source_begin;
   }
@@ -289,8 +331,40 @@ struct Matrix {
   }
 };
 
+// The image contains four contiguous, unmodified planes. The process-local
+// descriptor table, reciprocal globals and two layer maxima follow in a
+// separate allocation whose size is independent of the checkpoint values.
+struct ExpertLayout {
+  struct Plane {
+    size_t offset = 0, bytes = 0;
+  };
+  Plane codes, blocks, weights, inputs;
+
+  size_t append(const Binding& b, size_t& next) {
+    auto& plane = b.storage == Storage::Codes         ? codes
+                  : b.storage == Storage::Blocks      ? blocks
+                  : b.storage == Storage::WeightScale ? weights
+                                                      : inputs;
+    if (!plane.bytes) plane.offset = next = aligned(next);
+    const size_t offset = next;
+    next += b.bytes;
+    plane.bytes += b.bytes;
+    return offset;
+  }
+  size_t count() const { return weights.bytes / sizeof(float); }
+  size_t view_bytes() const { return aligned(count() * sizeof(MoeExpertView)); }
+  size_t metadata_bytes() const {
+    return count() ? view_bytes() + aligned((count() + 2) * sizeof(float)) : 0;
+  }
+};
+
 struct Layout {
-  std::vector<Binding> raw;
+  struct Slice {
+    const Binding* tensor;
+    size_t offset;
+  };
+  std::vector<std::vector<Slice>> raw;
+  std::vector<ExpertLayout> experts;
   std::vector<Matrix> packed;
   std::vector<size_t> sizes;
   size_t bytes = 0;
@@ -298,10 +372,11 @@ struct Layout {
 
   enum Part { All, Target, Draft };
   Layout(const std::vector<Binding>& table, int layers, int world, Part part = All)
-      : sizes(layers + 1) {
+      : raw(layers + 1), experts(layers + 1), sizes(layers + 1) {
     const bool pack = Bf12Companions::enabled();
     const bool only = Bf12Companions::packed_only();
-    for (auto b : table) {
+    for (const auto& b : table) {
+      if (b.storage == Storage::Mapped) continue;
       const bool draft = b.name.starts_with("model.dfly_layers.");
       if (part != All && draft != (part == Draft)) continue;
       // kv_b is read directly by both latent products. The router's
@@ -326,10 +401,19 @@ struct Layout {
         entries += (n + m.chunk_rows() - 1) / m.chunk_rows();
         if (only) continue;
       }
-      b.offset = sizes[b.layer];
-      sizes[b.layer] += aligned(b.bytes);
-      raw.push_back(std::move(b));
+      auto& size = sizes[b.layer];
+      size_t offset;
+      if (b.storage == Storage::Tensor) {
+        offset = aligned(size);
+        size = offset + aligned(b.bytes);
+      } else {
+        offset = experts[b.layer].append(b, size);
+      }
+      // Only the loader retains references to the binding table. Index
+      // them per layer so a raw chunk never scans all 250k+ NVFP4 names.
+      if (part != All) raw[b.layer].push_back({&b, offset});
     }
+    for (const auto& e : experts) bytes += e.metadata_bytes();
     for (size_t size : sizes) {
       bytes += size;
       entries += int((size + kChunk - 1) / kChunk);
@@ -341,6 +425,8 @@ void copy(const Checkpoint& source, const Binding& b, size_t first, size_t lengt
           uint8_t* output) {
   const auto& t = *source.tensors.at(b.name);
   b.copy_range(t.data, first, length, output);
+  // Thousands of adjacent calibration scalars share a handful of pages.
+  if (b.shape.empty()) return;
   // Drop only the range this chunk touched. A rank never evicts
   // the rest of a shared Engram table.
   TensorInfo used = t;
@@ -349,6 +435,95 @@ void copy(const Checkpoint& source, const Binding& b, size_t first, size_t lengt
   used.data_end =
       t.data_begin + b.source_begin + (end / b.run_bytes) * b.source_stride + end % b.run_bytes + 1;
   t.owner->discard(used);
+}
+
+size_t load_experts(const Hy41TextConfig& c, int world, const ExpertLayout& e, Weights& w) {
+  const size_t count = e.count();
+  const int i = c.moe_intermediate_size / world, r = c.routed_expert_hidden_size;
+  const size_t elements = size_t(i) * r;
+  if (count != 3u * c.n_routed_experts || e.inputs.bytes != count * sizeof(float) ||
+      e.codes.bytes != count * elements / 2 || e.blocks.bytes != count * elements / kFp4Group)
+    throw std::logic_error("Hy4.1: inconsistent NVFP4 expert planes");
+
+  // Cold reads and resident images both supply checkpoint-order planes.
+  // Reorder only the live device allocation before publishing the views.
+  auto* base = w.data.get();
+  pack_tiled_w4a4_experts(base + e.codes.offset, base + e.blocks.offset, c.n_routed_experts, i, r,
+                          nullptr);
+  auto* metadata = w.allocations.emplace_back(allocate(e.metadata_bytes())).get();
+  auto* globals = reinterpret_cast<float*>(metadata + e.view_bytes());
+  // Rebuild from the same small resident planes on cold load and image restore.
+  // ModelOpt stores a multiplier, Fp4Matrix stores a divisor. The activation
+  // quantizer uses one calibrated maximum for gate/up and another for down.
+  std::vector<float> scales(count + 2), inputs(count);
+  DGPP_CUDA_OK(
+      cudaMemcpy(scales.data(), base + e.weights.offset, e.weights.bytes, cudaMemcpyDeviceToHost));
+  DGPP_CUDA_OK(
+      cudaMemcpy(inputs.data(), base + e.inputs.offset, e.inputs.bytes, cudaMemcpyDeviceToHost));
+  std::vector<MoeExpertView> views(count);
+  w.experts_fp4.resize(count);
+  for (size_t j = 0; j < count; ++j) {
+    if (!(scales[j] > 0 && std::isfinite(scales[j]) && std::isfinite(1.0f / scales[j]) &&
+          inputs[j] > 0 && std::isfinite(inputs[j])))
+      throw std::runtime_error("Hy4.1: invalid NVFP4 calibration at expert matrix " +
+                               std::to_string(j));
+    scales[j] = 1.0f / scales[j];
+    const bool down = j % 3 == 2;
+    auto& maximum = scales[count + down];
+    maximum = std::max(maximum, inputs[j]);
+    auto& m = w.experts_fp4[j];
+    m = {base + e.codes.offset + j * elements / 2,
+         base + e.blocks.offset + j * elements / kFp4Group, globals + j, down ? r : i,
+         down ? i : r};
+    views[j] = MoeExpertView::of(m);
+  }
+  DGPP_CUDA_OK(
+      cudaMemcpy(globals, scales.data(), scales.size() * sizeof(float), cudaMemcpyHostToDevice));
+  DGPP_CUDA_OK(cudaMemcpy(metadata, views.data(), views.size() * sizeof(MoeExpertView),
+                          cudaMemcpyHostToDevice));
+  w.expert_views = reinterpret_cast<const MoeExpertView*>(metadata);
+  w.moe.router_gate = w["mlp.gate.weight"];
+  w.moe.router_bias = w.f("mlp.gate.e_score_correction_bias");
+  w.moe.experts_fp4 = w.experts_fp4.data();
+  w.moe.act_scale_w13 = scales[count];
+  w.moe.act_scale_w2 = scales[count + 1];
+  w.moe.act_scales_dev = globals + count;
+  return e.metadata_bytes();
+}
+
+// Only the BF16 table is file-backed. Each mapped range owns its lifetime
+// independently of the checkpoint reader and of the target resident image.
+std::shared_ptr<const B> map_engram(const TensorInfo& t, const Binding& b, bool first) {
+  if (b.source_begin || b.run_bytes != t.nbytes() || b.bytes != t.nbytes() ||
+      t.data_begin % alignof(B))
+    throw std::runtime_error("Hy4.1: expected a complete aligned Engram table " + b.name);
+  const auto dir = ngram_cache_dir();
+  NgramExtent extent{t.owner->path(), t.data_begin, b.bytes};
+  if (!dir.empty()) {
+    extent.path = cache_ngram_table(dir, {&extent, 1}, first ? ngram_cache_keep_bytes() : 0);
+    extent.offset = 0;
+  }
+  const auto page = size_t(sysconf(_SC_PAGESIZE));
+  const size_t prefix = extent.offset % page, length = prefix + b.bytes;
+  const int fd = ::open(extent.path.c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd < 0) throw std::runtime_error("Hy4.1: cannot open Engram table " + extent.path);
+  struct stat file{}, source{};
+  const bool valid =
+      !fstat(fd, &file) && S_ISREG(file.st_mode) &&
+      uint64_t(file.st_size) >= extent.offset + extent.bytes &&
+      (!dir.empty() || (t.owner->mapped_stat(source) && source.st_dev == file.st_dev &&
+                        source.st_ino == file.st_ino));
+  void* mapping = valid ? mmap(nullptr, length, PROT_READ, MAP_PRIVATE, fd, extent.offset - prefix)
+                        : MAP_FAILED;
+  ::close(fd);
+  if (mapping == MAP_FAILED)
+    throw std::runtime_error("Hy4.1: cannot map Engram table " + extent.path);
+  const auto* data = reinterpret_cast<const B*>(static_cast<const uint8_t*>(mapping) + prefix);
+  std::shared_ptr<const B> table(data, [mapping, length](const B*) { munmap(mapping, length); });
+  if (madvise(mapping, length, MADV_RANDOM))
+    throw std::runtime_error("Hy4.1: cannot set random access for " + extent.path);
+  DGPP_LOG_INFO("Hy4.1: mapped {} ({} BF16 bytes) from {}", b.name, b.bytes, extent.path);
+  return table;
 }
 
 struct Encoded {
@@ -442,6 +617,12 @@ size_t load_matrix(const Matrix& m, const Checkpoint& source, Weights& layer,
 Layout placement(const Hy41TextConfig& c, int rank, int world) {
   return Layout(bindings(c, rank, world), c.num_hidden_layers, world);
 }
+
+size_t staging_for(const Layout& layout) {
+  return layout.packed.empty()
+             ? std::min(kChunk, *std::max_element(layout.sizes.begin(), layout.sizes.end()))
+             : kChunk;
+}
 }  // namespace
 
 size_t resident_bytes(const Hy41TextConfig& c, int rank, int world) {
@@ -449,10 +630,7 @@ size_t resident_bytes(const Hy41TextConfig& c, int rank, int world) {
 }
 
 size_t staging_bytes(const Hy41TextConfig& c, int rank, int world) {
-  const auto layout = placement(c, rank, world);
-  return layout.packed.empty()
-             ? std::min(kChunk, *std::max_element(layout.sizes.begin(), layout.sizes.end()))
-             : kChunk;
+  return staging_for(placement(c, rank, world));
 }
 
 size_t encoding_bytes(const Hy41TextConfig& c, int rank, int world) {
@@ -564,8 +742,16 @@ std::vector<hy41::Weights> Hy41LayerStream::load(const Hy41TextConfig& c,
   const auto table = bindings(c, rank, world);
   Checkpoint source(checkpoint, rank, world, table);
   std::vector<Weights> layers(c.num_hidden_layers + 1);
+  if (c.mmap_engram) {
+    bool first = true;
+    for (const auto& b : table) {
+      if (b.storage != Storage::Mapped) continue;
+      layers[b.layer].mapped_engram = map_engram(*source.tensors.at(b.name), b, first);
+      first = false;
+    }
+  }
   uint8_t* scratch;
-  DGPP_CUDA_OK(cudaMallocHost(&scratch, staging_bytes(c, rank, world)));
+  DGPP_CUDA_OK(cudaMallocHost(&scratch, staging_for(Layout(table, c.num_hidden_layers, world))));
   std::unique_ptr<void, decltype(&cudaFreeHost)> staging(scratch, &cudaFreeHost);
   LoadReport result;
   size_t planned = 0, matrices = 0;
@@ -578,8 +764,10 @@ std::vector<hy41::Weights> Hy41LayerStream::load(const Hy41TextConfig& c,
     matrices += layout.packed.size();
     std::unique_ptr<ResidentImage> image;
     if (!image_dir.empty()) {
-      const uint64_t key = (draft ? source.draft_key : source.key) ^
-                           (uint64_t(bf16_residency()) << 48) ^ UINT64_C(0x4859410000040000);
+      uint64_t key = (draft ? source.draft_key : source.key) ^ (uint64_t(bf16_residency()) << 48) ^
+                     UINT64_C(0x4859410000040000);
+      if (!draft && c.nvfp4_experts) key ^= UINT64_C(0x4e56463400010000);
+      if (!draft && c.mmap_engram) key ^= UINT64_C(0x454e475200010000);
       bool replaced;
       image = ResidentImage::open_for(image_dir, key, entries, source.payload, &replaced);
       DGPP_LOG_INFO("Hy4.1 rank {}: {} image {}/{} chunks", rank, label, image->present(), entries);
@@ -592,24 +780,27 @@ std::vector<hy41::Weights> Hy41LayerStream::load(const Hy41TextConfig& c,
       owned = allocate(size);
       result.bytes += size;
       const size_t prefix_len = l == c.num_hidden_layers ? 0 : prefix(l).size();
-      for (const auto& b : layout.raw)
-        if (b.layer == l) w.addresses.emplace(b.name.substr(prefix_len), owned.get() + b.offset);
+      for (const auto& [b, offset] : layout.raw[l])
+        if (b->storage == Storage::Tensor)
+          w.addresses.emplace(b->name.substr(prefix_len), owned.get() + offset);
       for (size_t base = 0; base < size; base += kChunk, ++entry) {
         const size_t n = std::min(kChunk, size - base);
         if (image && image->try_read_layer(entry, scratch, n)) {
           ++hits;
         } else {
           std::memset(scratch, 0, n);
-          for (const auto& b : layout.raw) {
-            if (b.layer != l || b.offset >= base + n || b.offset + b.bytes <= base) continue;
-            const size_t first = std::max(base, b.offset);
-            const size_t last = std::min(base + n, b.offset + b.bytes);
-            copy(source, b, first - b.offset, last - first, scratch + (first - base));
+          for (const auto& [b, offset] : layout.raw[l]) {
+            if (offset >= base + n) break;
+            if (offset + b->bytes <= base) continue;
+            const size_t first = std::max(base, offset);
+            const size_t last = std::min(base + n, offset + b->bytes);
+            copy(source, *b, first - offset, last - first, scratch + (first - base));
           }
           if (image) image->write_layer(entry, scratch, n);
         }
         DGPP_CUDA_OK(cudaMemcpy(owned.get() + base, scratch, n, cudaMemcpyHostToDevice));
       }
+      if (layout.experts[l].count()) result.bytes += load_experts(c, world, layout.experts[l], w);
       for (const auto& m : layout.packed)
         if (m.b.layer == l)
           result.bytes += load_matrix(m, source, w, m.b.name.substr(prefix_len), scratch,

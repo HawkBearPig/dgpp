@@ -107,7 +107,7 @@ def main():
 
     # Place the image across a chunk boundary. The changed prefix
     # forces the first pass through its image-aware cold path.
-    context = 'Context. ' * (3822 if model == 'tencent/Hy4.1-flash' else 750)
+    context = 'Context. ' * (3822 if model in ('tencent/Hy4.1-flash', 'RadixArk/Hy4.1-flash-NVFP4') else 750)
     crossing = [{'role': 'system', 'content': marker + ' crossing'},
                 {'role': 'user', 'content': [{'type': 'text', 'text': context},
                                             image(red, 1000, 900), question]}]

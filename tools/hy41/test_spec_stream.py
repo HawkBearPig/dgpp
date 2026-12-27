@@ -18,7 +18,9 @@ class AddressTests(unittest.TestCase):
         with TemporaryDirectory() as d:
             p = Path(d)/"rank.log"
             tag = "INFO  model tencent/Hy4.1-flash"
-            for content, suffix in (("", ""), ("header", "header"), (tag+"abc"+tag+"def", "def")):
+            radix = "INFO  model RadixArk/Hy4.1-flash-NVFP4"
+            for content, suffix in (("", ""), ("header", "header"), (tag+"abc"+tag+"def", "def"),
+                                    (tag+"x"+radix+"y", "y"), (radix+"x"+tag+"z", "z")):
                 p.write_text(content)
                 self.assertEqual(last_session(p), suffix)
 

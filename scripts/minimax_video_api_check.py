@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""MiniMax video task, cache and plain/speculative API checks on an idle world.
+"""MiniMax and Hy4.1 video task, cache and plain/speculative checks on an idle world.
 
 Requires FFmpeg with libx264rgb/libvpx-vp9 to generate lossless clips. Server
 decoding itself uses native libraries. Output is a diagnostic artifact, not a
@@ -15,22 +15,43 @@ import urllib.error
 import urllib.request
 import uuid
 
-from vision_api_check import png
+from vision_api_check import image_effort, png
 
 
-def clip(colors, width=112, height=112, container='mp4'):
+def encode_clip(pixels, width, height, container, source_fps):
     command = ['ffmpeg', '-hide_banner', '-loglevel', 'error', '-threads', '2',
                '-filter_threads', '1', '-f', 'rawvideo', '-pixel_format', 'rgb24',
-               '-video_size', f'{width}x{height}', '-framerate', '1', '-i', 'pipe:0', '-an']
+               '-video_size', f'{width}x{height}', '-framerate', str(source_fps), '-i', 'pipe:0', '-an']
     command += (['-c:v', 'libx264rgb', '-crf', '0', '-preset', 'veryfast',
                  '-pix_fmt', 'rgb24', '-movflags', 'frag_keyframe+empty_moov'] if container == 'mp4'
                 else ['-c:v', 'libvpx-vp9', '-lossless', '1', '-pix_fmt', 'gbrp'])
     command += ['-threads', '2', '-fflags', '+bitexact', '-flags:v', '+bitexact', '-f', container, 'pipe:1']
-    pixels = b''.join(bytes(color) * width * height for color in colors)
     result = subprocess.run(command, input=pixels, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, check=True, timeout=60)
-    return {'type': 'video_url', 'video_url': {
-        'url': f'data:video/{container};base64,' + base64.b64encode(result.stdout).decode(), 'fps': 1}}
+    return f'data:video/{container};base64,' + base64.b64encode(result.stdout).decode()
+
+
+def clip(colors, width=112, height=112, container='mp4'):
+    pixels = b''.join(bytes(color) * width * height for color in colors)
+    url = encode_clip(pixels, width, height, container, 1)
+    return {'type': 'video_url', 'video_url': {'url': url, 'fps': 1}}
+
+
+def motion_cases():
+    # Identical frames in opposite orders, with no direction cues in the text.
+    background, square = bytes((242, 242, 242)), bytes((12, 32, 232))
+    blank = background * 384 * 52
+    frames = []
+    for x in range(16, 288, 24):
+        row = background * x + square * 88 + background * (384 - x - 88)
+        frames.append(blank + row * 88 + blank)
+    question = text('In which horizontal direction does the blue square move? '
+                    'Answer with just one word, left or right.')
+    for direction, sequence in [('right', frames), ('left', frames[::-1])]:
+        url = encode_clip(b''.join(sequence), 384, 192, 'mp4', 4)
+        for rate, params in [('default', {}), ('1fps', {'fps': 1})]:
+            part = {'type': 'video_url', 'video_url': {'url': url, **params}}
+            yield f'motion-{direction}-{rate}', [part, question], [direction]
 
 
 def text(value):
@@ -44,12 +65,18 @@ def main():
     parser.add_argument('--compare', type=Path)
     parser.add_argument('--concurrency', type=int, default=1)
     parser.add_argument('--skip-cache', action='store_true')
+    parser.add_argument('--clip-limits', action='store_true',
+                        help='also exercise the Hy4.1 60,000-token and 2,048-frame limits')
     args = parser.parse_args()
     if args.concurrency < 1:
         parser.error('--concurrency must be positive')
     with urllib.request.urlopen(args.url + '/v1/models', timeout=10) as response:
         model = json.load(response)['data'][0]
     assert 'video' in model.get('input_modalities', []), model
+    hy41 = model['id'] in ('tencent/Hy4.1-flash', 'RadixArk/Hy4.1-flash-NVFP4')
+    if args.clip_limits and not hy41:
+        parser.error('--clip-limits requires a Hy4.1 deployment')
+    effort = image_effort(model)
     red, blue, green = (255, 0, 0), (0, 0, 255), (0, 255, 0)
     solid_red, solid_blue = clip([red] * 4), clip([blue] * 4)
     red_blue, blue_red = clip([red] * 4 + [blue] * 4), clip([blue] * 6 + [red] * 4)
@@ -65,15 +92,32 @@ def main():
         ('blue', [solid_blue, text(color)], ['blue']),
         ('red-then-blue', [red_blue, text(order)], ['red', 'blue']),
         ('cross-segment-order', [blue_red, text(order)], ['blue', 'red']),
-        ('large-chunk-crossing', [text('Context. ' * 260), large_blue, text(order)], ['red', 'blue']),
+        ('large-chunk-crossing', [text('Context. ' * (2100 if hy41 else 260)), large_blue, text(order)], ['red', 'blue']),
         ('mixed-image-video', [still_green, red_blue, text('Name the color of the still image, then the last video frame. Answer only the two color names.')], ['green', 'blue']),
         ('webm', [clip([blue] * 4, container='webm'), text(color)], ['blue']),
         ('odd-final-frame', [clip([red] * 2 + [blue] * 2 + [green]), text(last)], ['green']),
     ]
+    if hy41:
+        one = clip([green])
+        del one['video_url']['fps']
+        cases += [
+            ('one-frame', [one, text(color)], ['green']),
+            ('two-clips', [solid_blue, solid_red, text('Name the color of the first video, then '
+             'the second video. Answer only the two color names.')], ['blue', 'red']),
+            *motion_cases(),
+        ]
+        if args.clip_limits:
+            # Each test holds one limit fixed while remaining below the other.
+            cases += [
+                ('clip-budget', [clip([red] * 30 + [blue] * 30, 1248, 800), text(order)],
+                 ['red', 'blue']),
+                ('frame-cap', [clip([red] * 1025 + [blue] * 1025, 32, 32), text(order)],
+                 ['red', 'blue']),
+            ]
 
     def request(messages, stream=False, cache=False):
         body = {'model': model['id'], 'messages': messages, 'temperature': 0,
-                'reasoning_effort': 'low', 'max_tokens': 256, 'prefix_cache': cache, 'stream': stream}
+                'reasoning_effort': effort, 'max_tokens': 256, 'prefix_cache': cache, 'stream': stream}
         if stream:
             body['stream_options'] = {'include_usage': True, 'include_obfuscation': False}
         req = urllib.request.Request(args.url + '/v1/chat/completions', data=json.dumps(body).encode(),
@@ -105,12 +149,33 @@ def main():
     def run(case):
         name, parts, expected = case
         result = request([{'role': 'user', 'content': parts}])
-        print(name, repr(answer(result, expected)), flush=True)
+        content = answer(result, expected)
+        if name.startswith('motion-'):
+            assert content.strip().rstrip('.') == expected[0], (name, content)
+        print(name, repr(content), flush=True)
         assert cached(result) == 0, result['response']['usage']
+        if hy41 and name == 'large-chunk-crossing':
+            # Eight 896x672 frames each use 21 rows of 28 cells plus a newline.
+            tokens = result['response']['usage']['prompt_tokens']
+            assert tokens - 8 * 21 * 29 < 8192 < tokens - 64, tokens
         return name, result
 
     with ThreadPoolExecutor(max_workers=args.concurrency) as pool:
         results = dict(pool.map(run, cases))
+    if hy41:
+        for direction in ('right', 'left'):
+            counts = [results[f'motion-{direction}-{rate}']['response']['usage']['prompt_tokens']
+                      for rate in ('default', '1fps')]
+            # Three extra frames at the default 2 fps. Each has six rows
+            # of twelve cells and one newline per row.
+            assert counts[0] - counts[1] == 3 * 6 * 13, counts
+        if args.clip_limits:
+            # The order question and delimiters are identical across these
+            # three requests. Subtract eight 3x3 grids with newline columns.
+            fixed = results['red-then-blue']['response']['usage']['prompt_tokens'] - 8 * 3 * 4
+            for name, visual in [('clip-budget', 60 * 25 * 40), ('frame-cap', 2048 * 2)]:
+                count = results[name]['response']['usage']['prompt_tokens']
+                assert count - fixed == visual, (name, count, fixed, visual)
     args.output.parent.mkdir(exist_ok=True, parents=True)
     args.output.write_text(json.dumps({'cases': results, 'cache': {}, 'complete': False}, indent=2) + '\n')
     if args.compare:
@@ -136,13 +201,19 @@ def main():
             answer(result, ['blue'])
             cache_results[name] = result
         cold, warm, disabled = [cache_results[key] for key in ('cold', 'warm', 'disabled')]
+        assert cached(cold) == 0, cold['response']['usage']
         assert cached(warm) > .95 * warm['response']['usage']['prompt_tokens']
         assert cached(disabled) == 0 and answer(warm, ['blue']) == answer(disabled, ['blue'])
         changed = json.loads(json.dumps(messages))
         changed[1]['content'][0] = large_green
         future = request(changed, cache=True)
         answer(future, ['green'])
-        assert cached(future) < .1 * future['response']['usage']['prompt_tokens'], future['response']['usage']
+        if hy41:
+            # Independent frame attention allows the four unchanged frames
+            # and the short system prompt to survive, up to the first change.
+            assert 4 * 21 * 29 <= cached(future) <= 4 * 21 * 29 + 128, future['response']['usage']
+        else:
+            assert cached(future) < .1 * future['response']['usage']['prompt_tokens'], future['response']['usage']
         cache_results['future-frame-change'] = future
         continuation = messages + [{'role': 'assistant', 'content': answer(warm, ['blue'])},
                                    {'role': 'user', 'content': 'What color was the last video frame? Answer only its color name.'}]
@@ -152,19 +223,24 @@ def main():
         cache_results['continued'] = continued
         print('Video cache reuse, future-frame invalidation and streaming continuation passed.', flush=True)
 
-    bad = {'model': model['id'], 'messages': [{'role': 'user', 'content': [
-        {'type': 'video_url', 'video_url': {'url': 'data:video/mp4;base64,AAAA'}}]}]}
-    req = urllib.request.Request(args.url + '/v1/chat/completions', data=json.dumps(bad).encode(),
-                                 headers={'Content-Type': 'application/json'})
-    try:
-        urllib.request.urlopen(req, timeout=30)
-        raise AssertionError('invalid video accepted')
-    except urllib.error.HTTPError as error:
-        detail = json.load(error)['error']
-        assert error.code == 400 and detail['code'] == 'invalid_video', detail
+    uri = solid_red['video_url']['url']
+    invalid = [{'url': 'data:video/mp4;base64,AAAA'}, {'url': 'https://invalid.invalid/clip.mp4'},
+               {'url': uri.replace('video/mp4', 'video/webm')}]
+    invalid += [{'url': uri, 'fps': rate} for rate in (0, -1, 31, 'oops')]
+    for source in invalid:
+        bad = {'model': model['id'], 'messages': [{'role': 'user', 'content': [
+            {'type': 'video_url', 'video_url': source}]}]}
+        req = urllib.request.Request(args.url + '/v1/chat/completions', data=json.dumps(bad).encode(),
+                                     headers={'Content-Type': 'application/json'})
+        try:
+            urllib.request.urlopen(req, timeout=30)
+            raise AssertionError('invalid video accepted')
+        except urllib.error.HTTPError as error:
+            detail = json.load(error)['error']
+            assert error.code == 400 and detail['code'] == 'invalid_video', detail
     args.output.parent.mkdir(exist_ok=True, parents=True)
     args.output.write_text(json.dumps({'cases': results, 'cache': cache_results, 'complete': True}, indent=2) + '\n')
-    print('MiniMax video API checks passed.', flush=True)
+    print(model['id'], 'video API checks passed.', flush=True)
 
 
 if __name__ == '__main__':

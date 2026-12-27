@@ -7,6 +7,7 @@
 
 namespace dgpp::hy41 {
 struct DecodeOverlap;
+struct DraftEvidence;
 
 // A packed TP4 correction quarter for three slots. The input is [batch, 3, 3072].
 // Step zero prepares all hidden rows and the bonus embedding. Later steps use
@@ -50,7 +51,8 @@ class DFly {
   void run(int batch, const int32_t* req_ids, const int64_t* anchors, const int64_t* bonus_ids,
            int32_t* proposals, float* confidence, BoundaryReducer* boundary, bool capture,
            CublasLtGemm& gemm, void* gemm_ws, size_t gemm_ws_bytes, cudaStream_t stream,
-           DecodeOverlap* overlap = nullptr, float* shard_gaps = nullptr);
+           DecodeOverlap* overlap = nullptr, float* shard_gaps = nullptr,
+           DraftEvidence* evidence = nullptr);
 
  private:
   Hy41TextConfig cfg_;

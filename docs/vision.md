@@ -1,16 +1,16 @@
-# Image inputs
+# Image and video inputs
 
-DeepSeek-V4.1-Flash-1214, GLM-5.3-Flash, Qwen3.8-Flash-Next, Qwen3.8-27B, MiniMax-M3.1-Flash,
+DeepSeek-V4.1-Flash-1214, GLM-5.3-Flash, Hy4.1-flash, Qwen3.8-Flash-Next, Qwen3.8-27B, MiniMax-M3.1-Flash,
 Inkling 2 Mini, Muse Glimmer 1.5, NemoChonk Flash Preview and NemoChonk Nano Preview
 accept images through
 `POST /v1/chat/completions`. The engine runs the vision encoder in BF16
 and projects image features into the language model's prompt. It
 supports streaming, multiple choices
-and speculative drafting (DSpark, MTP or the DFlash2 block drafter). Other model frontends reject image inputs until they have their own
+and speculative drafting (DSpark, MTP, DFly or the DFlash2 block drafter). Other model frontends reject image inputs until they have their own
 encoder integration.
 
-Check `GET /v1/models`: a capable model reports
-`"input_modalities": ["text", "image"]`. Loading a compatible checkpoint with
+Check `input_modalities` on `GET /v1/models` for `image` and `video`.
+Loading a compatible checkpoint with
 `vision_config` enables the encoder automatically; no Python runtime or
 external image service is required.
 
@@ -53,7 +53,7 @@ print(json.load(urlopen(request))["choices"][0]["message"])
 | Size | Up to 20 MiB of decoded PNG/JPEG/WebP file bytes, 32 megapixels and 16,384 pixels per source dimension |
 | History | Image tokens use the ordinary context budget; no separate image-count or aggregate visual-token cap |
 | Decoded data | Up to 256 MiB of resized pixels or normalized Pixtral patches per request, independently of compressed upload size |
-| Detail | `auto` and `high` allow up to 1,024 visual tokens per image (576 for MiniMax and 3,025 for Pixtral); `low` allows 256. Inkling 2 Mini keeps an image's own size at every setting, up to 1,024 tokens |
+| Detail | `auto` and `high` allow up to 1,024 visual tokens per image (576 for MiniMax, 3,025 for Pixtral, 4,096 cells plus newlines for Hy4.1). `low` allows 256 cells. Inkling 2 Mini keeps an image's own size at every setting, up to 1,024 tokens |
 | Preprocessing | RGB conversion and the checkpoint's resize and normalization rules — see [per-family preprocessing](#per-family-preprocessing) |
 | Usage | Each merged patch block contributes one prompt token; image delimiters also count. Normal context and admission limits still apply |
 | Prefix cache | Identical image content, geometry and token positions can reuse prompt and generated-continuation snapshots; `cached_tokens` reports reuse |
@@ -132,7 +132,7 @@ MiniMax also accepts user content parts of the form
 `{"type":"video_url","video_url":{"url":"data:video/mp4;base64,...","fps":1}}`.
 WebM data URIs work too. Native FFmpeg decoding requires a build with
 `DGPP_ENABLE_VIDEO=ON` (the default); `/v1/models` advertises `video` only
-when both the frontend and model support it. Other model families refuse it.
+when both the frontend and model support it.
 The API samples uniformly across the complete clip, using 1 fps by default
 and an optional positive rate up to 30. It selects 4–768 frames, bounded by
 the source frame count, and repeats the last frame when the count is odd.
@@ -149,6 +149,36 @@ delimiters, and one `]<]video[>[` token (200026) per merged spatial patch.
 The admission journal carries all RGB frames and the discontiguous token
 spans. Prefix-cache identity includes the whole segment even when a cached
 cut lies inside its first span: later frames can change earlier embeddings.
+
+### Hy4.1-flash
+
+Tencent BF16 and RadixArk NVFP4 use the same processor. See the
+[client example](model_cards/Hy4.1-flash.md#images-and-video). The default
+build accepts inline MP4 and WebM clips up to 32 MiB each. Resized RGB data
+across all media in a request must fit in 256 MiB. The decoder permits
+up to 100,000 source frames with fixed dimensions and a usable frame rate.
+It never fetches a remote URL. Audio is ignored.
+
+DGPP enables uniform sampling at 2 fps by default. The optional
+`video_url.fps` accepts positive values up to 30. The sample count is
+`floor(source_frames / source_fps × fps)`, clamped to 2–2,048 and bounded
+by the number of source frames. The first and last frames are included. A
+one-frame clip stays one frame. Odd counts need no padding.
+
+The processor aligns frames to 32-pixel cells, with at most 1,024 cells
+per frame. Each row ends in a learned newline, so a clip with `T` sampled
+frames of `H` by `W` cells uses `T × H × (W + 1)` visual tokens plus two
+delimiters. Resizing keeps the visual total within 60,000. For example,
+eight 896 × 672 frames take 4,872 visual tokens. The regular context and
+admission budgets apply.
+
+The BF16 tower encodes each frame independently. The prompt contains
+one continuous run of video pads between the clip delimiters, with no
+timestamp text. Each new frame advances the three rotary coordinates by
+`max(H, W + 1)`. A cached prefix may include identical earlier frames.
+Changing a frame invalidates its own span and all subsequent tokens.
+
+### Qwen3.8
 
 Qwen3.8-Flash-Next deviations, both recorded here rather than hidden in a
 comment: images are single frames (`video_token_id` is refused, never
@@ -168,6 +198,8 @@ positions land with that split, not before it. Spatially demanding prompts
 re-measure when it does. Until then the served behaviour is a usable but
 degraded reading of the reference.
 
+### Other processor limits
+
 The GLM processor targets at least 16 visual tokens for small images. Aspect
 ratio and grid alignment determine the actual count. DGPP's 1,024-token
 per-image ceiling bounds the native encoder's workspace; it is lower than
@@ -178,8 +210,10 @@ profiles. WebP supports lossy and lossless still images. DeepSeek drops
 alpha when converting to RGB. Other processors composite WebP on white or
 on their own background. Animated WebP is unsupported. PDF file inputs
 still extract text only; page rasterization is not part of this feature.
-Audio inputs are unsupported. MiniMax and Muse Glimmer accept video as
+Audio inputs are unsupported. Hy4.1, MiniMax and Muse Glimmer accept video as
 described above.
+
+## Prefix cache
 
 Images of the same dimensions have identical placeholder token IDs but
 different embeddings. Cache lookups compare processed RGB pixels, geometry

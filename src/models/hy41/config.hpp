@@ -14,6 +14,9 @@ class Value;
 // use one-based indices. Resolve that difference once, before binding.
 struct Hy41TextConfig {
   bool vision = false;
+  bool fp8_kv = false;         // Runtime latent storage. RoPE and index keys stay BF16.
+  bool nvfp4_experts = false;  // ModelOpt quantizes only the routed triples.
+  bool mmap_engram = false;    // TP1 file-backed table lookup, selected at deployment.
   int dfly_depth = 0, dfly_mask_token_id = 120009;
   int dfly_intermediate_size = 9216, dfly_correction_size = 3072, dfly_rank = 128;
   std::vector<int> dfly_layers;

@@ -111,9 +111,15 @@ Successful comparisons remain in the report as later phases are saved. This pres
 evidence for investigating a mismatch without establishing its numerical
 cause or changing the exact comparison requirement.
 
-## Tencent Hy4.1-flash
+## Hy4.1-flash
 
-Start from the [four-node template](../deploy/cluster_hy4.1-flash_bf16_w4.example.json).
+Use the [deployment table](model_cards/Hy4.1-flash.md) to select Tencent BF16
+or RadixArk NVFP4. For RadixArk check the startup log for `experts NVFP4`
+and the expected Engram placement. On one node, check that the four
+mapped table paths point to local storage.
+For FP8 KV, confirm that every rank reports `kvdt=fp8` and
+`pfattn=fp8 dcattn=fp8`. Hy4.1 selects native attention from
+the cache format for the target and DFly.
 On each rank, check the Hy4.1 residency line for the packed matrix
 count and actual resident bytes. Expect a separate cold load when
 changing between BF12 and the original checkpoint. The image key

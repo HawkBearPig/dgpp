@@ -16,7 +16,7 @@ VisionFrontend::VisionFrontend(const dgpp::text::Tokenizer* tok,
     const auto ids = encode_text(text);
     if (ids.size() != 1 || ids.front() != id)
       throw std::invalid_argument(std::string("vision frontend: ") + what +
-                                  " does not tokenize to the checkpoint's image token id");
+                                  " does not tokenize to the checkpoint's media token id");
   };
   single(spec_.start_text, spec_.ids.start, "the image start marker");
   single(spec_.pad_text, spec_.ids.pad, "the image pad token");
@@ -25,6 +25,10 @@ VisionFrontend::VisionFrontend(const dgpp::text::Tokenizer* tok,
     single("<|vid_start|>", 200082, "the video start marker");
     single("<|vid_end|>", 200083, "the video end marker");
     single("<|vid_frame_separator|>", 200087, "the frame separator");
+  }
+  if (spec_.preprocess.grid == kHy41Patch) {
+    single("<｜hy_video▁start:opensource｜>", kHy41VideoTokens.start, "the video start marker");
+    single("<｜hy_video▁end:opensource｜>", kHy41VideoTokens.end, "the video end marker");
   }
   if (spec_.video_id >= 0) single(spec_.video_text, spec_.video_id, "the video pad token");
 }
@@ -99,6 +103,7 @@ ModelFrontend::ChatInput VisionFrontend::prepare_chat(const minijson::Value& glo
   using V = minijson::Value;
   ChatInput out;
   std::vector<V> messages;
+  std::vector<size_t> media_ends;
   size_t image_bytes = 0;
   const auto& original = globals.at("messages").items();
   for (size_t i = 0; i < original.size(); ++i) {
@@ -125,7 +130,8 @@ ModelFrontend::ChatInput VisionFrontend::prepare_chat(const minijson::Value& glo
           throw ImageInputError("this model or build does not support video inputs", where);
         VideoInput media;
         if (video)
-          media = prepare_minimax_video(part.at(field), where, kMaxRequestImageBytes - image_bytes);
+          media = prepare_video(part.at(field), where, kMaxRequestImageBytes - image_bytes,
+                                hy41 ? VideoProcessor::Hy41 : VideoProcessor::MiniMax);
         else
           media.segments.push_back(prepare_image(part.at(field), where, spec_.preprocess));
         std::string placeholder;
@@ -135,9 +141,6 @@ ModelFrontend::ChatInput VisionFrontend::prepare_chat(const minijson::Value& glo
             throw ImageInputError("decoded media exceeds the 256 MiB request byte limit", where);
           image_bytes += image.rgb.size();
           if (hy41) {
-            // Keep the typed part for the template's image numbering and
-            // role checks. The processor expands its single pad afterwards.
-            parts.push_back(V::make_object({{"type", V::make_string("image")}}));
             out.images.push_back(std::move(image));
             continue;
           }
@@ -156,7 +159,12 @@ ModelFrontend::ChatInput VisionFrontend::prepare_chat(const minijson::Value& glo
           }
           out.images.push_back(std::move(image));
         }
-        if (!hy41)
+        if (hy41) {
+          // One typed part per clip preserves Jinja's numbering and role
+          // checks. All of its frames expand inside the same delimiters.
+          parts.push_back(V::make_object({{"type", V::make_string(video ? "video" : "image")}}));
+          media_ends.push_back(out.images.size());
+        } else
           parts.push_back(V::make_object({{"type", V::make_string("text")},
                                           {"text", V::make_owned_string(std::move(placeholder))}}));
       }
@@ -169,26 +177,40 @@ ModelFrontend::ChatInput VisionFrontend::prepare_chat(const minijson::Value& glo
     fields.push_back(f.key == "messages" ? minijson::Member{f.key, V::make_array(messages)} : f);
   out.tokens = encode_text(render_chat(V::make_object(std::move(fields))));
   if (hy41) {
-    if (out.images.empty()) {
-      if (std::find(out.tokens.begin(), out.tokens.end(), spec_.ids.pad) != out.tokens.end())
-        throw ImageInputError("unexpected Hy4.1 media marker", "messages");
-      return out;
-    }
-    size_t length = out.tokens.size();
-    for (const auto& image : out.images) length += image.tokens - 1;
-    size_t next = 0;
+    size_t length = out.tokens.size(), next = 0, part = 0, copied = 0;
+    for (const auto& image : out.images) length += image.tokens;
     std::vector<int64_t> expanded;
-    expanded.reserve(length);
-    for (const auto id : out.tokens) {
-      if (id == spec_.ids.pad) {
-        if (next == out.images.size())
+    if (!out.images.empty()) expanded.reserve(length);
+    for (size_t i = 0; i < out.tokens.size(); ++i) {
+      const auto id = out.tokens[i];
+      const bool video = id == kHy41VideoTokens.start;
+      if (!video && id != spec_.ids.start) {
+        if (id == spec_.ids.pad || id == spec_.ids.end || id == kHy41VideoTokens.pad ||
+            id == kHy41VideoTokens.end)
           throw ImageInputError("unexpected Hy4.1 media marker", "messages");
-        expanded.insert(expanded.end(), out.images[next++].tokens, id);
-      } else {
-        expanded.push_back(id);
+        continue;
       }
+      const auto ids = video ? kHy41VideoTokens : spec_.ids;
+      if (next == out.images.size() || video != out.images[next].is_video() ||
+          i + 2 >= out.tokens.size() || out.tokens[i + 1] != ids.pad || out.tokens[i + 2] != ids.end)
+        throw ImageInputError("unexpected Hy4.1 media marker", "messages");
+      expanded.insert(expanded.end(), out.tokens.begin() + copied, out.tokens.begin() + i + 1);
+      const size_t end = media_ends.at(part++);
+      for (; next < end; ++next) {
+        auto& im = out.images[next];
+        im.offset = static_cast<int64_t>(expanded.size());
+        if (video) im.frame_offsets.front() = im.offset;
+        expanded.insert(expanded.end(), im.tokens, ids.pad);
+      }
+      copied = i + 2;  // keep the end marker with the next run of text
+      i += 2;
     }
+    if (next != out.images.size()) throw ImageInputError("missing Hy4.1 media marker", "messages");
+    if (out.images.empty()) return out;
+    expanded.insert(expanded.end(), out.tokens.begin() + copied, out.tokens.end());
     out.tokens = std::move(expanded);
+    validate_image_inputs(out.images, out.tokens.size(), true);
+    return out;
   }
   if (out.images.empty()) return out;
   size_t pos = 0;

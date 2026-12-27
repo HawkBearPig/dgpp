@@ -57,13 +57,31 @@ int main() {
     at(2, 82 + i) = {68 + i, 68 + i, 68 + i, 69 + i};
     at(0, i) = {i, i, i, i + 1};
   }
-  std::vector<Cell> got(want.size());
-  DGPP_CUDA_OK(
-      cudaMemcpy(got.data(), axes.get(), got.size() * sizeof(Cell), cudaMemcpyDeviceToHost));
-  for (size_t i = 0; i < got.size(); ++i) {
-    if (got[i] == want[i]) continue;
-    std::cerr << "incorrect M-RoPE continuation at physical row " << i << '\n';
-    return 1;
+  auto matches = [&] {
+    std::vector<Cell> got(want.size());
+    DGPP_CUDA_OK(
+        cudaMemcpy(got.data(), axes.get(), got.size() * sizeof(Cell), cudaMemcpyDeviceToHost));
+    for (size_t i = 0; i < got.size(); ++i) {
+      if (got[i] == want[i]) continue;
+      std::cerr << "incorrect M-RoPE continuation at physical row " << i << '\n';
+      return false;
+    }
+    return true;
+  };
+  if (!matches()) return 1;
+  // Replay from a prefix that ends at a video start marker. Three
+  // contiguous 2x3 grids include the learned last column. Resume in the
+  // middle of the second frame, then advance directly into text.
+  fragment_positions(pages, 58, 6, 0, 2, 3, nullptr);
+  fragment_positions(pages, 64, 2, 0, 2, 3, nullptr);
+  fragment_positions(pages, 66, 4, 2, 2, 3, nullptr);
+  fragment_positions(pages, 70, 6, 0, 2, 3, nullptr);
+  fragment_positions(pages, 76, 10, 0, 0, 0, nullptr);
+  for (int f = 0; f < 3; ++f) {
+    const int t = 58 + f * 3;
+    for (int i = 0; i < 6; ++i)
+      at(2, 58 + 6 * f + i) = {t, t + i / 3, t + i % 3, i == 5 ? t + 3 : t};
   }
-  return 0;
+  for (int i = 0; i < 10; ++i) at(2, 76 + i) = {67 + i, 67 + i, 67 + i, 68 + i};
+  return matches() ? 0 : 1;
 }

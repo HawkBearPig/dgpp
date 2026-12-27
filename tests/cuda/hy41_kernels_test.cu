@@ -17,6 +17,7 @@
 #include "common/cuda_check.hpp"
 #include "engine/graph_pdl.hpp"
 #include "kernels/bf12_companions.hpp"
+#include "kernels/moe_w4a4.hpp"
 #include "kernels/pdl.cuh"
 #include "models/hy41/attention.hpp"
 #include "models/hy41/kernels.hpp"
@@ -119,6 +120,125 @@ void test_placement() {
     }
     require(head_row == std::accumulate(v.begin(), v.end(), size_t{0}), "missing Engram head");
   }
+}
+
+void test_nvfp4_placement() {
+  // Unequal dimensions expose transpositions. Retain the trained down K
+  // so the TP4 boundary is exactly 192 code bytes and 24 scale bytes.
+  auto c = fixtures();
+  constexpr int R = 128, I = 1536, E = 4, matrices = 3 * E;
+  c.nvfp4_experts = true;
+  c.n_routed_experts = E;
+  c.moe_intermediate_size = I;
+  c.dfly_depth = 3;
+  c.dfly_layers = {1};
+  c.dfly_intermediate_size = 256;
+  c.dfly_correction_size = 128;
+  auto plain = c;
+  plain.nvfp4_experts = false;
+  const auto align = [](size_t n) { return (n + 255) & ~size_t(255); };
+  for (int world : {1, 2, 4}) {
+    const int local = I / world;
+    const auto bf16 = [&](int n, int k) {
+      size_t bytes = Bf12Companions::packed_only() ? 0 : align(size_t(n) * k * 2);
+      if (Bf12Companions::enabled()) bytes += align(Bf12Companions::planned_bytes(n, k));
+      return bytes;
+    };
+    const size_t original = bf16(2 * E * local, R) + bf16(E * R, local);
+    const size_t quantized =
+        size_t(matrices) * R * local * 9 / 16 + 2 * align(matrices * sizeof(float)) +
+        align(matrices * sizeof(MoeExpertView)) + align((matrices + 2) * sizeof(float));
+    for (int rank = 0; rank < world; ++rank) {
+      const auto table = bindings(c, rank, world);
+      const auto baseline = bindings(plain, rank, world);
+      const auto get = [&](const std::string& name) -> const Binding& {
+        const auto it =
+            std::find_if(table.begin(), table.end(), [&](const auto& b) { return b.name == name; });
+        require(it != table.end(), "missing " + name);
+        return *it;
+      };
+      require(table.size() == baseline.size() + 2 * (4 * matrices - 2), "NVFP4 binding count");
+      for (const auto& before : baseline) {
+        if (before.name.find(".mlp.experts.") != std::string::npos) continue;
+        const auto& b = get(before.name);
+        require(b.dtype == before.dtype && b.shape == before.shape && b.layer == before.layer &&
+                    b.bytes == before.bytes && b.source_begin == before.source_begin &&
+                    b.run_bytes == before.run_bytes && b.source_stride == before.source_stride,
+                "nonexpert placement changed for " + b.name);
+      }
+      require(resident_bytes(c, rank, world) + 2 * original ==
+                  resident_bytes(plain, rank, world) + 2 * quantized,
+              "NVFP4 device plan must include scales and descriptor tables once");
+      for (int layer : {1, 2}) {
+        for (int e = 0; e < E; ++e) {
+          for (const std::string proj : {"gate_proj", "up_proj", "down_proj"}) {
+            const auto p = "model.layers." + std::to_string(layer) + ".mlp.experts." +
+                           std::to_string(e) + "." + proj + ".";
+            for (auto suffix : {"weight_scale_2", "input_scale"}) {
+              const auto& b = get(p + suffix);
+              require(b.layer == layer && b.shape.empty() && b.dtype == DType::F32 &&
+                          b.bytes == 4 && b.run_bytes == 4 && b.source_begin == 0,
+                      "replicated scalar " + b.name);
+            }
+            const bool down = proj == "down_proj";
+            for (int group : {2, 16}) {
+              const auto& b = get(p + (group == 2 ? "weight" : "weight_scale"));
+              const int n = down ? R : I, width = (down ? I : R) / group;
+              const int rows = down ? R : local, cols = down ? local / group : width;
+              require(b.layer == layer && b.shape == std::vector<int64_t>{n, width} &&
+                          b.dtype == (group == 2 ? DType::U8 : DType::F8_E4M3) &&
+                          b.bytes == size_t(rows) * cols,
+                      "packed geometry " + b.name);
+              if (layer != 1 || e != E - 1) continue;
+              std::vector<uint8_t> src(size_t(n) * width), dst(b.bytes);
+              std::mt19937 random(1753);
+              for (auto& x : src) x = uint8_t(random());
+              for (size_t i = 0; i < dst.size(); i += 257)
+                b.copy_range(src.data(), i, std::min<size_t>(257, dst.size() - i), dst.data() + i);
+              for (int row = 0; row < rows; ++row) {
+                const int src_row = down ? row : row + rank * local;
+                const int src_col = down ? rank * cols : 0;
+                require(!std::memcmp(dst.data() + row * cols,
+                                     src.data() + src_row * width + src_col, cols),
+                        "packed TP slice " + b.name);
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  c.mmap_engram = true;
+  const size_t resident = resident_bytes(c, 0, 1), staging = staging_bytes(c, 0, 1);
+  const size_t encoding = encoding_bytes(c, 0, 1);
+  c.engram_vocab[1].fill(100003);
+  const auto mapped = bindings(c, 0, 1);
+  const auto it = std::find_if(mapped.begin(), mapped.end(), [](const auto& b) {
+    return b.name.ends_with("engram_layer.multi_head_embedding.embedding.weight");
+  });
+  require(it != mapped.end() && it->storage == Binding::Storage::Mapped &&
+              it->bytes == 16u * 100003 * 96 * 2 && it->run_bytes == it->bytes &&
+              it->source_begin == 0 && it->dtype == DType::BF16,
+          "mapped TP1 table must retain the entire source binding");
+  require(resident_bytes(c, 0, 1) == resident && staging_bytes(c, 0, 1) == staging &&
+              encoding_bytes(c, 0, 1) == encoding,
+          "file-backed Engram table entered the device or encoder plan");
+  auto rejects = [](const Hy41TextConfig& cfg, int world) {
+    try {
+      bindings(cfg, 0, world);
+    } catch (const std::invalid_argument&) {
+      return true;
+    }
+    return false;
+  };
+  plain.mmap_engram = true;
+  require(rejects(c, 2) && rejects(c, 4) && rejects(plain, 1), "unsupported mapped table");
+  c.mmap_engram = false;
+  c.moe_intermediate_size -= 16;
+  require(rejects(c, 4), "misaligned down scale partition");
+  c.moe_intermediate_size = 1280;
+  require(rejects(c, 4), "partial NVFP4 K tile");
 }
 
 template <class T>
@@ -1226,6 +1346,137 @@ void test_images() {
   Hy41LayerStream::set_resident_image_dir("");
 }
 
+// Replay both tile shapes with a skewed route distribution, inactive
+// requests, a second tile for one expert, and independent NumPy products.
+// The tiny checkpoint has K=128, for which the tile permutation is
+// identity. Exercise every real shard shape against the raw grouped path.
+void test_expert_pack(int inter) {
+  constexpr int latent = 1536, rows = 7;
+  const int elements = latent * inter;
+  std::mt19937 rng(1024);
+  auto fill = [&](Device<uint8_t>& buffer, int mask) {
+    std::vector<uint8_t> bytes(buffer.size);
+    for (auto& b : bytes) b = rng() & mask;
+    buffer.put(bytes);
+  };
+  Device<uint8_t> codes(6 * elements / 2), scales(6 * elements / 16);
+  Device<uint8_t> x(rows * latent / 2), xs(rows * latent / 16);
+  fill(codes, 255);
+  fill(scales, 63);
+  fill(x, 255);
+  fill(xs, 63);
+  Device<float> gs(rows);
+  gs.put({1.f, .5f, .25f, .125f, 2.f, 4.f, 8.f});
+  std::vector<MoeExpertView> host;
+  for (int j = 0; j < 6; ++j)
+    host.push_back({codes.p + j * elements / 2, nullptr, scales.p + j * elements / 16, gs.p + j});
+  Device<MoeExpertView> views(6);
+  views.put(host);
+  Device<MoeSegment> segments(2);
+  segments.put({{0, 3, 1}, {3, 4, 0}});
+  Device<MoeTile> tiles(2);
+  tiles.put({{0, 0}, {1, 0}});
+  Device<int32_t> count(1), gather(rows);
+  count.put({2});
+  gather.put({4, 1, 0, 2, 6, 5, 3});
+  Device<B> reference(rows * 2 * inter), pair(reference.size);
+  Device<float> expected(rows * latent), down(expected.size);
+  for (int j = 0; j < 2; ++j)
+    launch_moe_grouped_w4a4_bf16(x.p, xs.p, gs.p, gather.p, segments.p, 2, 4, views.p, j,
+                                  reference.p + j * inter, 2 * inter, inter, latent, nullptr);
+  launch_moe_grouped_w4a4_f32(x.p, xs.p, gs.p, nullptr, segments.p, 2, 4, views.p, 2, expected.p,
+                              latent, latent, inter, nullptr);
+  pack_tiled_w4a4_experts(codes.p, scales.p, 2, inter, latent, nullptr);
+  for (int height : {16, 128}) {
+    const MoeW4a4Tiles list{segments.p, tiles.p, count.p, 2, height};
+    DGPP_CUDA_OK(cudaMemset(pair.p, 0, pair.size * sizeof(B)));
+    DGPP_CUDA_OK(cudaMemset(down.p, 0, down.size * sizeof(float)));
+    launch_moe_tiled_w4a4_gate_up(x.p, xs.p, gs.p, gather.p, list, views.p, pair.p, inter, latent,
+                                  nullptr);
+    launch_moe_tiled_w4a4_down(x.p, xs.p, gs.p, list, views.p, down.p, latent, inter, nullptr);
+    require(reference.get() == pair.get(), "packed gate/up disagrees with raw weights");
+    require(expected.get() == down.get(), "packed down disagrees with raw weights");
+  }
+}
+
+void test_nvfp4_routes(const std::string& dir, bool expanded) {
+  const auto c = Hy41TextConfig::from_json_file(dir + "/config.json");
+  const auto layers = Hy41LayerStream::load(c, dir, 0, 1);
+  const auto& w = layers.at(1);
+  constexpr int N = 155, R = 128, I = 128;
+  const int T = expanded ? 8192 : N, E = expanded ? 512 : 16, K = expanded ? 16 : 4;
+  // Replicate the fixture experts in 32 banks. Four nonzero coefficients
+  // reproduce NumPy's answer, with the remaining 12 routes exercising the
+  // production mask builder across all 512 expert IDs.
+  Device<MoeExpertView> views(3 * E);
+  for (int e = 0; e < E; e += 16)
+    DGPP_CUDA_OK(cudaMemcpy(views.p + 3 * e, w.expert_views, 48 * sizeof(MoeExpertView),
+                            cudaMemcpyDeviceToDevice));
+  MoeConfig cfg;
+  cfg.inter = I;
+  cfg.n_experts = E;
+  cfg.top_k = K;
+  cfg.swiglu_limit = c.swiglu_limit;
+  Device<int64_t> pos(T);
+  Device<int32_t> ids(T * K), gather(T * (K + 1)), slot(T * K), count(1);
+  Device<float> weights(T * K), partial(T * K * R);
+  Device<MoeSegment> segments(E + 1);
+  Device<MoeTile> tiles(tile_capacity(T, E, K));
+  Device<B> x(T * R), act(T * K * I), out(T * R);
+  std::vector<int64_t> positions(T);
+  std::vector<int32_t> experts(T * K);
+  std::vector<float> coeff(T * K), expected(N * R);
+  std::vector<B> input(T * R);
+  for (int row = 0; row < T; ++row) {
+    const int sample = row % N, bank = expanded ? (row % 3 ? 31 : row % 32) : 0;
+    positions[row] = sample % 19 == 3 ? -1 : row;
+    for (int i = 0; i < R; ++i)
+      input[row * R + i] = bf(float((sample * 5 + i * 13 + sample * i) % 67 - 33) / 8);
+    for (int j = 0; j < K; ++j) {
+      if (j < 4) {
+        experts[row * K + j] = bank * 16 + (sample % 11 ? 3 - j : (sample * 7 + j * 3) % 16);
+        coeff[row * K + j] = float(4 - j) / 8;
+      } else {
+        experts[row * K + j] = (bank + j - 3) % 32 * 16 + (j * 7 + row * 13) % 16;
+      }
+    }
+  }
+  pos.put(positions);
+  ids.put(experts);
+  weights.put(coeff);
+  x.put(input);
+  std::ifstream reference(dir + "/routes.bin", std::ios::binary);
+  reference.read(reinterpret_cast<char*>(expected.data()), expected.size() * sizeof(float));
+  require(reference.good(), "missing NVFP4 route reference");
+  cudaStream_t stream;
+  DGPP_CUDA_OK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+  for (int rows : {1, 4, 13, 16, 17, 63, 64, N, 511, 512, 8192}) {
+    if (rows > T) continue;
+    DGPP_CUDA_OK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+    routed_nvfp4(cfg, R, pos.p, ids.p, weights.p, views.p, w.moe.act_scales_dev, x.p, out.p,
+                 {gather.p, slot.p, segments.p, tiles.p, count.p}, act.p, partial.p, rows, stream);
+    cudaGraph_t graph;
+    cudaGraphExec_t exec;
+    DGPP_CUDA_OK(cudaStreamEndCapture(stream, &graph));
+    DGPP_CUDA_OK(cudaGraphInstantiate(&exec, graph, 0));
+    DGPP_CUDA_OK(cudaGraphLaunch(exec, stream));
+    DGPP_CUDA_OK(cudaStreamSynchronize(stream));
+    std::vector<B> got(rows * R);
+    DGPP_CUDA_OK(cudaMemcpy(got.data(), out.p, got.size() * sizeof(B), cudaMemcpyDeviceToHost));
+    double delta = 0, norm = 0;
+    for (int i = 0; i < rows * R; ++i) {
+      const double want = expected[i % (N * R)];
+      delta += std::pow(double(bf16_bits_to_float(got[i])) - want, 2);
+      norm += want * want;
+    }
+    std::printf("NVFP4 %d rows, routed relative L2 %.8g\n", rows, std::sqrt(delta / norm));
+    require(delta == 0 && norm > 0, "routed NVFP4 mismatch");
+    DGPP_CUDA_OK(cudaGraphExecDestroy(exec));
+    DGPP_CUDA_OK(cudaGraphDestroy(graph));
+  }
+  DGPP_CUDA_OK(cudaStreamDestroy(stream));
+}
+
 void load_only(int argc, char** argv) {
   require(argc == 6 || argc == 7, "use --load checkpoint resident_dir rank world [draft_depth]");
   auto cfg = Hy41TextConfig::from_json_file(std::string(argv[2]) + "/config.json");
@@ -1248,6 +1499,12 @@ void load_only(int argc, char** argv) {
 
 int main(int argc, char** argv) {
   try {
+    if (argc == 3 && std::string(argv[1]) == "--nvfp4") {
+      for (int inter : {384, 768, 1536}) test_expert_pack(inter);
+      test_nvfp4_routes(argv[2], false);
+      test_nvfp4_routes(argv[2], true);
+      return 0;
+    }
     if (argc > 1 && std::string(argv[1]) == "--load") {
       load_only(argc, argv);
       return 0;
@@ -1258,6 +1515,7 @@ int main(int argc, char** argv) {
       return 0;
     }
     test_placement();
+    test_nvfp4_placement();
     if (argc == 1 || std::string(argv[1]) == "--images") {
       test_images();
       if (argc > 1) return 0;

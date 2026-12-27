@@ -1,0 +1,30 @@
+{
+  "config_groups": {
+    "group_0": {
+      "input_activations": {
+        "dynamic": false,
+        "group_size": 16,
+        "num_bits": 4,
+        "type": "float"
+      },
+      "targets": [
+        "Linear"
+      ],
+      "weights": {
+        "dynamic": false,
+        "four_over_six": false,
+        "group_size": 16,
+        "num_bits": 4,
+        "type": "float"
+      }
+    }
+  },
+  "four_over_six": false,
+  "group_size": 16,
+  "input_scale_policy": "calibrated",
+  "kv_cache_quant_algo": null,
+  "kv_cache_scheme": null,
+  "kv_scale_policy": "forbidden",
+  "quant_algo": "NVFP4",
+  "quant_method": "modelopt"
+}

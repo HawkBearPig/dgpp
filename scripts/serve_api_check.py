@@ -98,7 +98,7 @@ def check(name, ok, detail):
 def chat(messages, **fields):
     # Hy4.1 has one thinking level. Use a direct answer for the stop test.
     body = {"model": MODEL, "messages": messages, "max_tokens": 160, "temperature": 0,
-            "reasoning_effort": "high" if MODEL == "tencent/Hy4.1-flash" else "low"}
+            "reasoning_effort": "high" if MODEL in ("tencent/Hy4.1-flash", "RadixArk/Hy4.1-flash-NVFP4") else "low"}
     body.update(fields)
     return body
 

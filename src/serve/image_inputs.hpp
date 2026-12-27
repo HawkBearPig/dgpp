@@ -60,6 +60,8 @@ ImageInput prepare_image(const minijson::Value& image_url, const std::string& pa
 // Exposed separately for resize/patch-layout reference tests.
 ImageInput resize_glm_image(const uint8_t* rgb, int width, int height, int max_tokens);
 ImageInput resize_image(const uint8_t* rgb, int width, int height, const ImagePreprocess& pp);
+// Hy4.1 sizes each frame against the entire sampled clip, including row newlines.
+ImageInput resize_hy41_video_frame(const uint8_t* rgb, int width, int height, int frames);
 // RGBA [height, width, 4] onto the reference checkerboard: the square of
 // pixel (x, y) is 204 when (x / 8 + y / 8) is even and 153 otherwise, and a
 // channel is (value * alpha + square * (255 - alpha) + 127) / 255.

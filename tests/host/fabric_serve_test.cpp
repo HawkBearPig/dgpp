@@ -2610,6 +2610,27 @@ DGPP_TEST(journal_image_content_region_roundtrips_and_is_validated) {
   }
 }
 
+DGPP_TEST(journal_hy41_video_frames) {
+  dgpp::serve::GenerationService::PassEvents events;
+  auto& r = events.submits.emplace_back();
+  r.id = "hy41-clip";
+  r.prompt = {120122, 120124, 120124, 120124, 120124, 120124, 120124, 120123};
+  for (int i = 0; i < 3; ++i) {
+    const int offset = 1 + 2 * i;
+    r.images.push_back({offset, 2, 32, 32, std::vector<uint8_t>(32 * 32 * 3, i),
+                        dgpp::kHy41Patch, 1, {offset}});
+  }
+  const auto line = dgpp::serve::encode_journal_tick(events);
+  const auto peer = dgpp::serve::decode_journal_line(line);
+  const auto& frames = peer.submits.at(0).images;
+  require(frames.size() == 3, "video frame count");
+  for (size_t i = 0; i < frames.size(); ++i) {
+    const auto& frame = frames[i];
+    require(frame.is_video() && frame.frames == 1 && frame.frame_offsets == r.images[i].frame_offsets &&
+                frame.rgb == r.images[i].rgb, "video frame identity on peer");
+  }
+}
+
 DGPP_TEST(journal_image_history_exceeds_old_count_and_token_caps) {
   dgpp::serve::GenerationService::PassEvents events;
   dgpp::sched::SchedulerRequest request;

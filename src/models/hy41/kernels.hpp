@@ -45,8 +45,9 @@ bool expand_collapse(Hyper next, const B* x, const B* shared, const B* norm, con
                      float eps, float hc_eps, float magnitude, cudaStream_t stream,
                      bool gathered = false);
 
+struct EngramStage;
 void lookup(const Hy41TextConfig& cfg, const Weights& w, int layer, int rank, int world,
-            TokenPages pages, B* rows, int n, cudaStream_t stream);
+            TokenPages pages, B* rows, int n, cudaStream_t stream, EngramStage* stage = nullptr);
 // projections [5, rows, hidden] are the value and four key products,
 // before adding the BF16 biases.
 void inject(const Hy41TextConfig& cfg, const Weights& w, TokenPages pages, const float* projections,
@@ -77,5 +78,12 @@ void routed(const MoeConfig& cfg, int latent, const int64_t* positions, const in
             Routes routes, B* activation, float* partial, int rows, cudaStream_t stream,
             Bf12Matrix packed_gate = {}, Bf12Matrix packed_down = {}, int tile_rows = 0,
             const DecodeOverlap* pending_router = nullptr);
+
+// Quantize the latent once per token. Gate/up and down use the same
+// occupied tiles and preserve the original, per-token route order.
+void routed_nvfp4(const MoeConfig& cfg, int latent, const int64_t* positions, const int32_t* ids,
+                  const float* weights, const MoeExpertView* views, const float* input_scales,
+                  const B* x, B* output, Routes routes, B* activation, float* partial, int rows,
+                  cudaStream_t stream, const DecodeOverlap* pending_router = nullptr);
 
 }  // namespace dgpp::hy41

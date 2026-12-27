@@ -41,7 +41,7 @@ Match its nearest-even resize, 4,096–4,194,304 pixel budgets, 16-pixel RGB
 patches and 2×2 merge. Each 32-pixel row ends with one extra learned
 embedding. Include it in the pad count and spatial offsets. Verify tiny,
 rectangular, maximum-size and over-budget inputs, check template expansion
-against the real tokenizer, and reject unsupported video requests.
+against the real tokenizer, and reject video requests in builds without FFmpeg.
 
 Verify the 441 BF16 `vit.` names and shapes against shard headers. Replicate
 the tower per rank. Reuse the existing cuBLASLt and vision kernels for
@@ -137,7 +137,7 @@ All rendered bytes and token IDs matched the pinned template and tokenizer.
 The same assistant turn round-tripped through the constrained grammar
 and incremental parser with two typed tool calls, including nested data
 and a numeric-looking string. Tests also cover incomplete groups, the
-order of tool responses, reasoning retention, video rejection and image
+order of tool responses, reasoning retention, malformed video requests and image
 spans. A further 1,500 mixed-script user prompts matched Hugging Face
 token IDs, including combining characters, emoji sequences, rare code
 points and whitespace. The template supports image numbering. HTTP
@@ -149,6 +149,117 @@ including 1 × 200, 2,048 × 2,048 and 2,500 × 2,500. The reference used
 the pinned processor's smart resize and PyTorch 2.15.0 CPU antialiased
 uint8 bicubic interpolation. Each axis uses its own fixed-point precision
 and rounds back to bytes before the next pass.
+
+## Native video
+
+Tencent BF16 and RadixArk NVFP4 ship byte-identical tokenizer and
+processor configurations. DGPP uses the sampling function from the pinned
+[HYV4VL video processor](https://github.com/huggingface/transformers/blob/aac86b4686cb8d29465a21ff9fb40c3c08b82098/src/transformers/models/hy_v4_vl/video_processing_hy_v4_vl.py).
+For inline videos the service explicitly enables sampling, using the
+checkpoint's 2 fps unless the caller supplies `video_url.fps`. It counts
+decoded frames, then converts and resizes only the selected frames.
+The processor aligns both sides to the 32-pixel grid and limits each
+frame to 1,048,576 pixels. The clip budget includes the newline column.
+See [request limits](vision.md#hy41-flash) for the full calculation.
+
+The [Flash processor](https://github.com/huggingface/transformers/blob/aac86b4686cb8d29465a21ff9fb40c3c08b82098/src/transformers/models/hy_v4_flash/processing_hy_v4_flash.py)
+expands one pad per clip. Jinja renders the start, pad and end IDs
+120122, 120124 and 120123 once. The frontend repeats the pad for every
+projected cell and newline in frame order. The
+[model](https://github.com/huggingface/transformers/blob/aac86b4686cb8d29465a21ff9fb40c3c08b82098/src/transformers/models/hy_v4_flash/modeling_hy_v4_flash.py)
+uses a temporal patch of one, with no temporal or spatial video
+compression. Each frame is a separate vision attention sequence. One
+`ImageInput` per frame carries a single frame offset in the existing
+video journal entry. This preserves frame identity on peers and bounds
+the tower workspace to a single image.
+
+For a merged grid with height `H` and width `W`, let `b` be the first
+visual position and `f` the zero-based frame number. Its temporal
+coordinate is `t = b + f × max(H, W + 1)`. A cell at row `r`, column
+`c` has coordinates `(t, t + r, t + c)`, including `c = W` for each
+newline. The end delimiter resumes text at the next block. The same
+paged coordinate state survives a prefill cut in the middle of a row.
+
+The native processor matched the reference grid, token counts and all
+20,431,872 RGB bytes in 66 resize cases, including 1 × 1 and 3,840 × 2,160
+sources and sample counts through 2,048. The reference used the pinned
+resize function and PyTorch 2.15 CPU antialiased uint8 Lanczos, the
+video configuration's resampling mode. The mixed prompt test uses
+lossless MP4 and WebM fixtures with a still image between the clips.
+It checks every ID against the checkpoint tokenizer and verifies that
+the five-frame sample of ten source frames selects 0, 2, 4, 7 and 9.
+
+We also compared the native GPU coordinates with the pinned model's
+`get_vision_position_ids` across 79 cases. The test shuffled physical
+pages and split frames into fragments of 1–114 tokens. It included the
+surrounding text and clips up to 2,048 frames. All three coordinates
+matched at each of 2,694,589 positions. The CUDA regression test covers
+a three-frame clip with a cut inside its second frame.
+
+Run the live checks from the repository on an idle Hy4.1 deployment.
+The client uses FFmpeg with libx264rgb and libvpx-vp9 to build the clips.
+
+```bash
+python3 scripts/minimax_video_api_check.py --url http://127.0.0.1:18080 \
+  --output benchmarks/results/hy41-video-check.json
+```
+
+Pass `--clip-limits` to add two independent boundary cases. Sixty
+1,248 × 800 frames require exactly 60,000 visual tokens. A 2,050-frame
+source at 32 × 32 exercises the sample cap, with two visual tokens per
+retained frame. The test subtracts the common question and delimiter
+count before checking both totals.
+
+### Distributed checks
+
+The functional checks on 2026-12-27 used the working tree based on
+`c50f93082a34bd4072358d8bce0f23c11fdf00c3` and a Release server with SHA-256
+`248ef29a1b19b8ea3e72650907ccc538ade6854e6fb05fe4260c573ed49f6a90`.
+All deployments used scheduled DFly with up to three proposals. The
+four-node FP8 run overrode the NVFP4 template's KV format and verified
+native FP8 prefill and decode attention in the startup log.
+
+The cache probe asked for the final color of an eight-frame clip,
+replayed it, then changed the last four frames. The system message
+included a per-run identifier, so the text length varied slightly.
+
+| Checkpoint | Nodes | KV and attention | Prompt tokens | Reused on replay | Reused after change |
+| --- | ---: | --- | ---: | ---: | ---: |
+| RadixArk NVFP4 | 1 | BF16 | 10,942 | 10,941 | 2,478 |
+| RadixArk NVFP4 | 2 | BF16 | 10,939 | 10,938 | 2,475 |
+| RadixArk NVFP4 | 4 | BF16 | 10,938 | 10,937 | 2,474 |
+| RadixArk NVFP4 | 4 | FP8 | 10,937 | 10,936 | 2,473 |
+| Tencent BF16 | 4 | BF16 | 10,941 | 10,940 | 2,477 |
+
+Cold and cache-disabled requests reported zero reused tokens. Changing
+the clip changed the answer from blue to green in every run. Returning
+to the original clip in a streaming follow-up recovered the original
+answer and the full replay prefix. Every rank ran the same binary with
+zero process swap, and operation streams matched within each deployment.
+
+Each deployment processed ordered color changes, two clips in one
+prompt, mixed image and video, one-frame and odd-length clips, a
+9,125-token prompt crossing the 8,192-token prefill boundary, and a
+blue square moving left and right. At 2 fps each motion clip produced
+514 prompt tokens. At 1 fps it produced 280, exactly three fewer
+78-token frames. Required function calls and strict JSON output both
+identified the first and last colors. The four-node checks also used
+lossy 4:2:0 H.264 and VP9 clips with silent audio tracks.
+
+In the large-clip check, 60 frames at 1,248 × 800 produced 60,052 prompt
+tokens including 52 tokens of text and delimiters. Both Tencent BF16 and
+RadixArk with FP8 KV returned the correct color order. The FP8 run also
+processed 2,050 source frames at 32 × 32 and reported 4,148 prompt tokens,
+consistent with 2,048 retained frames. These tests exercise the two
+limits separately.
+
+Large clips can delay the first collective. The 60-frame input carried
+179,712,000 RGB bytes before base64 encoding. The journal writer sends
+the complete record to each peer in sequence. In the FP8 run, prefill
+start times spanned 545 ms across the ranks. Two ranks reported waiting
+502 and 505 ms on the same collective. All four completed the request.
+The timestamps alone do not separate journal transfer, parsing and local
+encoder time.
 
 ## Vision tower experiments
 

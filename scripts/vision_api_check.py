@@ -95,7 +95,7 @@ def main():
 
     after = measurements(720) if nano else 'Context. ' * 1200
     across = measurements(565) if nano else 'Context. ' * 750
-    hy41 = args.model == 'tencent/Hy4.1-flash'
+    hy41 = args.model in ('tencent/Hy4.1-flash', 'RadixArk/Hy4.1-flash-NVFP4')
     if hy41:
         # The idle quantum is 8192. Keep the two prefixes distinct so
         # the second request cannot attach to the first one's last cut.

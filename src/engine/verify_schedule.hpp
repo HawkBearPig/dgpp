@@ -231,6 +231,13 @@ inline int scheduled_verify_depth_batch(const float* const* conf_logit, int slot
   return k;
 }
 
+// A scalar replay can overwrite the pinned draft buffer before the host
+// gets its verdict. Keep the predictions for that replay by value.
+struct VerifyPrediction {
+  int32_t id = -1;
+  double probability = 0.;
+};
+
 // Progress in emitted tokens, including the pending pick. The scheduler
 // supplies an upper bound when it admits the request. Keep the history
 // per physical slot so changing the batch layout cannot move it.
@@ -238,6 +245,7 @@ struct VerifyProgress {
   int remaining = 0;
   double tokens = 0, rounds = 0;
   int passes = 0;
+  double logit_offset = 0.;
 
   void record(int count) {
     ++passes;

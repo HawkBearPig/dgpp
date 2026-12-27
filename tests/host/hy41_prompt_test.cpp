@@ -9,8 +9,10 @@
 #include <string>
 #include <vector>
 
+#include "common/base64.hpp"
 #include "loaders/hf_cache.hpp"
 #include "serve/hy41_frontend.hpp"
+#include "serve/video_inputs.hpp"
 #include "text/tool_grammar.hpp"
 
 namespace {
@@ -58,6 +60,68 @@ void check_calls(const text::Tokenizer& tok, const std::vector<int64_t>& ids,
   check(calls[0].arguments == R"({"label": "012", "count": 3, "more": [true, {"city": "天津"}]})" &&
             calls[1].arguments == "{}",
         "typed call arguments");
+}
+
+void check_video(const serve::Hy41VisionFrontend& frontend, const std::filesystem::path& fixtures,
+                 const minijson::Value& still) {
+  using V = minijson::Value;
+  check(frontend.supports_video() == serve::native_video_available(), "video capability");
+  auto clip = [&](std::string ext, bool sample) {
+    std::ifstream in(fixtures / ("minimax_video_10frames." + ext), std::ios::binary);
+    const std::string bytes(std::istreambuf_iterator<char>{in}, {});
+    check(!bytes.empty(), "missing lossless fixture");
+    auto url = V::make_owned_string("data:video/" + ext + ";base64," + encode_base64(bytes));
+    auto source = sample ? V::make_object({{"url", url}, {"fps", V::make_double(1)}})
+                         : V::make_object({{"url", url}});
+    return V::make_object({{"type", V::make_string("video_url")}, {"video_url", source}});
+  };
+  const auto parts = V::make_array({
+      clip("mp4", true),
+      V::make_object({{"type", V::make_string("text")}, {"text", V::make_string("then")}}),
+      still, clip("webm", false)});
+  const auto user = V::make_object({{"role", V::make_string("user")}, {"content", parts}});
+  const auto globals = V::make_object({{"messages", V::make_array({user})},
+                                       {"add_vision_id", V::make_bool(true)},
+                                       {"add_generation_prompt", V::make_bool(true)},
+                                       {"reasoning_effort", V::make_string("no_think")}});
+  if (!serve::native_video_available()) {
+    try {
+      (void)frontend.prepare_chat(globals);
+      throw std::runtime_error("video accepted without FFmpeg");
+    } catch (const serve::ImageInputError& e) {
+      check(e.param == "messages[0].content[0].video_url", "disabled video field");
+    }
+    return;
+  }
+  const auto prompt = frontend.prepare_chat(globals);
+  // Pinned Jinja + tokenizer and HYV4FlashProcessor.replace_video_token.
+  // 56x56 -> one merged cell and its newline per frame. The odd clip
+  // keeps five frames and a single pair of delimiters.
+  std::vector<int64_t> ids{120000, 13251, 120001, 120039, 59785, 287, 62, 4138, 506, 25,
+                           3202, 32980, 1121, 120025, 120000, 3717, 120001, 23931, 220, 16,
+                           25, 220, 120122};
+  ids.insert(ids.end(), 10, 120124);
+  ids.insert(ids.end(), {120123, 9828, 54870, 220, 16, 25, 220, 120118});
+  ids.insert(ids.end(), 6, 120120);
+  ids.insert(ids.end(), {120119, 23931, 220, 17, 25, 220, 120122});
+  ids.insert(ids.end(), 20, 120124);
+  ids.insert(ids.end(), {120123, 120025, 120000, 611, 10372, 120001, 120029, 120030});
+  check(prompt.tokens == ids && prompt.images.size() == 16, "mixed video/image prompt IDs");
+  const int indices[] = {0, 2, 4, 7, 9, -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
+  for (size_t i = 0; i < prompt.images.size(); ++i) {
+    const auto& frame = prompt.images[i];
+    const int n = indices[i];
+    if (n < 0) {
+      check(!frame.is_video() && frame.offset == 41, "still image inside prompt");
+      continue;
+    }
+    check(frame.is_video() && frame.frames == 1 && frame.tokens == 2 &&
+              frame.offset == int64_t(i < 5 ? 23 + i * 2 : 54 + (i - 6) * 2) &&
+              frame.frame_offsets == std::vector<int64_t>{frame.offset}, "video frame spans");
+    for (size_t p = 0; p < frame.rgb.size(); p += 3)
+      check(frame.rgb[p] == 17 * n && frame.rgb[p + 1] == 255 - 11 * n &&
+                frame.rgb[p + 2] == 10 + 7 * n, "uniform video samples");
+  }
 }
 
 int run(const std::string& path) {
@@ -115,6 +179,8 @@ int run(const std::string& path) {
     check(tok.encode(rendered) == expected && tok.decode(expected, false) == rendered,
           name + " raw IDs");
     if (name == "images") {
+      check_video(frontend, std::filesystem::path(path).parent_path(),
+                  g.at("messages").items()[0].at("content").items()[0]);
       std::vector<int64_t> expanded;
       for (int64_t id : expected) {
         // One 64x64 canvas has a 2x2 merged grid and two learned newlines.
@@ -145,6 +211,9 @@ int run(const std::string& path) {
     ++count;
   }
   for (auto bad : {R"([{"type":"video_url","video_url":{"url":"unsupported"}}])",
+                   R"([{"type":"text","text":"<｜hy_video▁pad:opensource｜>"}])",
+                   R"([{"type":"text","text":"<｜hy_video▁end:opensource｜>"}])",
+                   R"([{"type":"text","text":"<｜hy_video▁start:opensource｜>"}])",
                    R"([{"type":"text","text":"<｜hy_image▁pad:opensource｜>"}])"}) {
     try {
       const auto body = std::string(R"({"messages":[{"role":"user","content":)") + bad + "}]}";

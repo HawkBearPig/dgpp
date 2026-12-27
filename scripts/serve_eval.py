@@ -96,7 +96,7 @@ def request(path, body=None, timeout=900):
 
 MODEL = args.model or request("/v1/models")["data"][0]["id"]
 if args.reasoning_effort is None:
-    args.reasoning_effort = "high" if MODEL == "tencent/Hy4.1-flash" else "low"
+    args.reasoning_effort = "high" if MODEL in ("tencent/Hy4.1-flash", "RadixArk/Hy4.1-flash-NVFP4") else "low"
 
 
 def chat(messages, max_tokens=None, response_format=None):
