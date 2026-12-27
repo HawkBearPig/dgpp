@@ -70,6 +70,43 @@ DGPP_TEST(image_inputs_reject_invalid_sources_and_spans) {
   rejects([&] { dgpp::validate_image_inputs({im}, 3); });
 }
 
+DGPP_TEST(hy41_video_processor_clip_budget_and_pixels) {
+  using namespace dgpp;
+  auto resize = [](int w, int h, int frames) {
+    std::vector<uint8_t> rgb(size_t(w) * h * 3);
+    for (size_t i = 0; i < rgb.size(); ++i) rgb[i] = (7 * i + 11) % 256;
+    auto im = serve::resize_hy41_video_frame(rgb.data(), w, h, frames);
+    validate_image_inputs({im}, im.tokens, true);
+    return im;
+  };
+  // HYV4VLVideoProcessor.smart_resize and the checkpoint's Lanczos
+  // interpolation on CPU uint8 tensors, antialias=True.
+  auto im = resize(105, 73, 10);
+  require(im.is_video() && im.frames == 1 && im.spans() == 1 && im.width == 96 &&
+              im.height == 64 && im.tokens == 8, "Hy4.1 independent frame");
+  int64_t sum = 0, weighted = 0;
+  for (size_t i = 0; i < im.rgb.size(); ++i) {
+    sum += im.rgb[i];
+    weighted += (i + 1) * im.rgb[i];
+  }
+  require(sum == 2349482 && weighted == 21658178789, "Hy4.1 video Lanczos resize");
+  rejects([&] { validate_image_inputs({im}, im.tokens); });
+  im.frame_offsets = {1};
+  rejects([&] { validate_image_inputs({im}, im.tokens, true); });
+  im = resize(1920, 1080, 8);
+  require(im.width == 1344 && im.height == 768 && im.tokens == 1032, "frame pixel cap");
+  im = resize(1920, 1080, 120);
+  require(im.width == 960 && im.height == 512 && im.tokens == 496, "clip cap with newlines");
+  im = resize(3840, 2160, 2048);
+  require(im.width == 224 && im.height == 96 && im.tokens == 24, "long video");
+  im = resize(1, 1, 1);
+  require(im.width == 32 && im.height == 32 && im.tokens == 2, "one merged video cell");
+  im.frame_offsets.clear();
+  rejects([&] { validate_image_pixels(im, true); });
+  rejects([&] { (void)resize(201, 1, 1); });
+  rejects([&] { (void)resize(32, 32, 2049); });
+}
+
 DGPP_TEST(hy41_image_processor_resize_and_newlines) {
   using namespace dgpp;
   const auto pp = serve::hy41_image_preprocess();

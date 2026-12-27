@@ -1,4 +1,5 @@
 #include "kernels/moe_mxfp4.hpp"
+#include "kernels/moe_nvfp4.hpp"
 
 #include <stdexcept>
 
@@ -13,11 +14,12 @@
 namespace dgpp {
 namespace {
 
-template <int H, int I, int Group>
+template <int H, int I, int Group, bool WarpPacked = false>
 struct PairShape {
   static constexpr int hidden = H;
   static constexpr int inter = I;
   static constexpr int group = Group;
+  static constexpr bool warp_packed = WarpPacked;
   using Down = fp4_gemv::Geom<I>;
   using DownLoads = fp4_gemv::PassLoads<Down::pass_chunks(0)>;
   static constexpr int down_tiles = H / Down::rows_per_block;
@@ -45,7 +47,7 @@ __device__ __forceinline__ void gate_tile(const uint16_t* hidden, const int32_t*
   static_assert(G::chunks > 3 && G::chunks <= 5 && fp4_gemv::kSteps == 1);
   constexpr int tail = G::chunks - 3;
   fp4_gemv::PassLoads<3> lg, lu;
-  fp4_gemv::issue_pass_pair<kHidden, 0, 3, kGroup, kStream>(
+  fp4_gemv::issue_pass_pair<kHidden, 0, 3, kGroup, kStream, Shape::warp_packed>(
       gate.payload, gate.fp4_scales, up.payload, up.fp4_scales, n0, kInter, lg, lu);
 #pragma unroll
   for (int r = 0; r < Rows; ++r) {
@@ -55,7 +57,7 @@ __device__ __forceinline__ void gate_tile(const uint16_t* hidden, const int32_t*
   float g[fp4_gemv::kSteps][Rows]{}, u[fp4_gemv::kSteps][Rows]{};
   fp4_gemv::consume_pass_pair<kHidden, Rows, 0, 3, kGroup, true>(lg, lu, sx, n0, kInter, g, u);
   fp4_gemv::PassLoads<tail> tg, tu;
-  fp4_gemv::issue_pass_pair<kHidden, 3, tail, kGroup, kStream>(
+  fp4_gemv::issue_pass_pair<kHidden, 3, tail, kGroup, kStream, Shape::warp_packed>(
       gate.payload, gate.fp4_scales, up.payload, up.fp4_scales, n0, kInter, tg, tu);
   fp4_gemv::consume_pass_pair<kHidden, Rows, 3, tail, kGroup, true>(tg, tu, sx, n0, kInter, g, u);
   fp4_gemv::group_reduce<Rows, G::lanes_per_row>(g[0]);
@@ -98,7 +100,7 @@ __device__ __forceinline__ void down_tile(const uint16_t* act, const int32_t* sl
     fp8_gemv::stage_activations<1>(act + slots[r] * kInter, kInter, kInter, sx + r * kInter);
   __syncthreads();
   float dots[fp4_gemv::kSteps][Rows];
-  fp4_gemv::warp_row_dots_issued<kInter, Rows, kGroup>(loads, v.payload, v.fp4_scales, sx, n0, kHidden, dots);
+  fp4_gemv::warp_row_dots_issued<kInter, Rows, kGroup, false, Shape::warp_packed>(loads, v.payload, v.fp4_scales, sx, n0, kHidden, dots);
 #pragma unroll
   for (int st = 0; st < fp4_gemv::kSteps; ++st) {
     bool mine = false;
@@ -153,7 +155,7 @@ __global__ void down_pairs_kernel(const uint16_t* __restrict__ act, const int32_
     const moe_pair::Tile t = moe_pair::tile_at<Slots>(pairs[1 + cur / kDownTiles], ids, views);
     const auto& v = t.expert[2];
     typename Shape::DownLoads loads;
-    fp4_gemv::issue_pass<kInter, 0, DownGeom::pass_chunks(0), kGroup, kStream>(
+    fp4_gemv::issue_pass<kInter, 0, DownGeom::pass_chunks(0), kGroup, kStream, Shape::warp_packed>(
         v.payload, v.fp4_scales, n0, kHidden, loads);
     const int next = take();
     if (next < total) {
@@ -205,6 +207,15 @@ void launch_pairs(const uint16_t* hidden, const int32_t* ids, const int32_t* pai
 }
 
 }  // namespace
+
+MoePairKernel select_nvfp4_warp_pairs(int hidden, int inter, int top_k) {
+  if (hidden != 2560 || top_k != 10) return nullptr;
+  // At width 320 a verify often visits the same expert more than
+  // twice. Keep its lines cached for the next pair or singleton.
+  if (inter == 320) return &launch_pairs<11, false, PairShape<2560, 320, kFp4Group, true>>;
+  if (inter == 640) return &launch_pairs<11, true, PairShape<2560, 640, kFp4Group, true>>;
+  return nullptr;
+}
 
 MoePairKernel select_moe_fp4_pairs(int tokens, int routed, int hidden, int inter, int group) {
   if (group == kMxfp4Group && hidden == 5120 && inter == 576) {

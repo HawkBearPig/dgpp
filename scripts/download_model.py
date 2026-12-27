@@ -7,11 +7,15 @@ revision over SSH. In separate mode peers receive the selected snapshot and
 blobs over rsync/SSH. Stop deployments using this checkpoint before changing it.
 """
 import argparse
+from contextlib import contextmanager
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
+import threading
+import time
+from unittest.mock import patch
 
 from cache_sync import activate, peer_cache, sync_snapshot
 from cluster_doctor import ENGRAM_FILES, cache_root, cached_snapshot, require_head, snapshot_size
@@ -29,7 +33,79 @@ def read_token(path):
     return token
 
 
-def download(model, revision, root, *, token=None, allow_patterns=None):
+def download_rate(value):
+    """Convert decimal megabits/s to bytes/s, reserving zero for unlimited."""
+    try:
+        mbps = float(value)
+        rate = int(mbps * 125_000)
+        if rate > 0 or mbps == 0:
+            return rate
+    except (ValueError, OverflowError):
+        pass
+    raise ValueError("--limit-mbps or DGPP_HF_LIMIT_MBPS must be a finite rate of at least 1 byte/s, or 0 for unlimited")
+
+
+@contextmanager
+def limit_hub_downloads(rate):
+    if not rate:
+        yield
+        return
+
+    from huggingface_hub import constants, file_download
+
+    # Both Hub 0.x and 1.x synchronously write each HTTP chunk before reading
+    # the next. Pace that loop, keeping the client's auth, retries and cache.
+    # All snapshot workers reserve time on one clock. Idle time earns no burst.
+    lock = threading.Lock()
+    deadline = 0.0
+
+    class LimitedWriter:
+        def __init__(self, output):
+            self.output = output
+
+        def __getattr__(self, name):
+            return getattr(self.output, name)
+
+        def write(self, data):
+            nonlocal deadline
+            duration = len(data) / rate
+            with lock:
+                now = time.monotonic()
+                # Count time spent reading and writing between chunks. Restart
+                # the clock after a stall instead of catching up in a burst.
+                if now - deadline >= duration:
+                    deadline = now
+                deadline += duration
+                delay = deadline - now
+            time.sleep(delay)
+            return self.output.write(data)
+
+    http_get = file_download.http_get
+
+    def limited_get(url, temp_file, **kwargs):
+        # The Hub's usual error suggests installing Xet, even when it is
+        # already installed and intentionally disabled for the rate cap.
+        size = kwargs.get("expected_size")
+        if size and not kwargs.get("resume_size") and size > constants.MAX_HTTP_DOWNLOAD_SIZE:
+            raise ValueError("capped Hugging Face downloads use HTTP, which supports individual files up to "
+                             f"{constants.MAX_HTTP_DOWNLOAD_SIZE / 1e9:g} GB. This file requires Xet. "
+                             "Use --limit-mbps 0 only if an unlimited download is safe.")
+        # Hub retries can call http_get recursively on the same file.
+        if not isinstance(temp_file, LimitedWriter):
+            temp_file = LimitedWriter(temp_file)
+        return http_get(url, temp_file, **kwargs)
+
+    # Native transfer backends bypass the HTTP loop. Limit read-ahead per
+    # worker to 10 ms of traffic or 64 KiB instead of the Hub's 10 MiB.
+    chunk_size = min(64 * 1024, max(1, rate // 100))
+    with (patch.object(constants, "HF_HUB_DISABLE_XET", True),
+          patch.object(constants, "HF_HUB_ENABLE_HF_TRANSFER", False, create=True),
+          patch.object(constants, "DOWNLOAD_CHUNK_SIZE", chunk_size),
+          patch.object(file_download, "http_get", limited_get)):
+        yield
+
+
+def download(model, revision, root, *, token=None, allow_patterns=None, rate=0):
     try:
         from huggingface_hub import snapshot_download
         from huggingface_hub.errors import HfHubHTTPError
@@ -38,8 +114,9 @@ def download(model, revision, root, *, token=None, allow_patterns=None):
     try:
         # None preserves the Hub client's HF_TOKEN and saved-login behaviour.
         options = {"allow_patterns": allow_patterns} if allow_patterns else {}
-        return Path(snapshot_download(repo_id=model, revision=revision, cache_dir=str(root),
-                                      max_workers=4, token=token, **options))
+        with limit_hub_downloads(rate):
+            return Path(snapshot_download(repo_id=model, revision=revision, cache_dir=str(root),
+                                          max_workers=4, token=token, **options))
     except HfHubHTTPError as error:
         status = getattr(error.response, "status_code", None)
         if status in (401, 403):
@@ -56,6 +133,9 @@ def main(argv=None):
     source.add_argument("--model", help="Hugging Face repository for a local-only download")
     parser.add_argument("--token-file", type=Path, metavar="FILE",
                         help="read a Hugging Face token on rank 0 for this download, overriding HF_TOKEN and saved login")
+    parser.add_argument("--limit-mbps", metavar="MBPS",
+                        help="cap total Hugging Face downloads in megabits/s, leaving peer sync unchanged "
+                             "(overrides DGPP_HF_LIMIT_MBPS, default 0 for unlimited)")
     parser.add_argument("--cache-dir", type=Path, help="local-only override; use .env for deployment cache paths")
     parser.add_argument("--cache-mode", choices=HF_CACHE_MODES,
                         help="shared verifies peers in place, separate copies by rsync (overrides DGPP_HF_CACHE_MODE, default separate)")
@@ -101,9 +181,16 @@ def main(argv=None):
             print("Shared Hub cache selected. Verifying peers in place without rsync.", flush=True)
     # Only rank 0 contacts the Hub, including for any companion repositories.
     offline = args.sync_only or args.verify_only
-    token = read_token(args.token_file) if args.token_file and not offline else None
-    snapshot = (cached_snapshot(model, root) if offline
-                else download(model, args.revision, root, token=token))
+    if offline:
+        snapshot = cached_snapshot(model, root)
+    else:
+        limit = args.limit_mbps if args.limit_mbps is not None else values.get("DGPP_HF_LIMIT_MBPS", "0")
+        rate = download_rate(limit)
+        hub_options = {"token": read_token(args.token_file) if args.token_file else None}
+        if rate:
+            print(f"Limiting Hugging Face downloads to {rate / 125_000:g} Mbps across all workers.", flush=True)
+            hub_options["rate"] = rate
+        snapshot = download(model, args.revision, root, **hub_options)
     size = snapshot_size(snapshot, **pack)
     if args.activate:
         activate(snapshot, **pack)
@@ -132,9 +219,9 @@ def main(argv=None):
             revision = "main"
             if (root / ("models--" + repo.replace("/", "--")) / "refs/main").is_file():
                 revision = cached_snapshot(repo, root).name
-            companion = download(repo, revision, root, token=token, allow_patterns=sorted(ENGRAM_FILES))
+            companion = download(repo, revision, root, allow_patterns=sorted(ENGRAM_FILES), **hub_options)
         else:
-            companion = download(repo, "main", root, token=token)
+            companion = download(repo, "main", root, **hub_options)
         size = snapshot_size(companion, **kind)
         if cached_snapshot(repo, root).resolve() != companion.resolve():
             raise ValueError(f"another revision of the {label} repository is active; activate it before syncing")

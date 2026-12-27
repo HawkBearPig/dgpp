@@ -85,6 +85,27 @@ int main(int argc, char** argv) {
       const std::string uri =
           "data:video/" + std::string(extension) + ";base64," + dgpp::encode_base64(bytes);
       if (std::string_view(extension) == "mp4") mp4 = uri;
+      // Hy4.1 keeps odd counts, rounds ties to even and never pads a
+      // pair. The same bound applies after the other media in a request.
+      auto hy41 = [&](double fps, size_t bytes = dgpp::kMaxRequestImageBytes) {
+        return dgpp::serve::prepare_video(source(uri, fps), "video_url", bytes,
+                                          dgpp::serve::VideoProcessor::Hy41);
+      };
+      constexpr size_t frame_bytes = 32 * 32 * 3;
+      const auto odd = hy41(1, 5 * frame_bytes);
+      require(odd.segments.size() == 5 && odd.timestamps.empty(), "Hy4.1 clip spans");
+      const int expected[] = {0, 2, 4, 7, 9};
+      for (size_t i = 0; i < odd.segments.size(); ++i) {
+        const auto& frame = odd.segments[i];
+        require(frame.is_video() && frame.frames == 1 && frame.tokens == 2 &&
+                    frame.rgb.size() == frame_bytes && frame.rgb[0] == 17 * expected[i],
+                "Hy4.1 frame selection");
+      }
+      require(hy41(0.1).segments.size() == 2 && hy41(30).segments.size() == 10 &&
+                  hy41(0.9).segments.size() == 4, "Hy4.1 rate bounds and truncation");
+      rejects([&] { hy41(1, 5 * frame_bytes - 1); });
+      rejects([&] { hy41(0); });
+      rejects([&] { hy41(31); });
       // Glimmer selects an even frame count with floor(linspace) and
       // keeps one temporal pair per attention segment.
       const auto glimmer = dgpp::serve::prepare_video(

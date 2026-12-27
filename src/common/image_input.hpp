@@ -8,6 +8,8 @@
 
 namespace dgpp {
 
+inline constexpr int kHy41Patch = 16;
+
 // Resized RGB bytes, owned by the admission record. All ranks receive the
 // same pixels and token spans; no URL or process-local pointer crosses the
 // wire. `grid` is the family's pixels per visual-token side (patch_size *
@@ -25,6 +27,8 @@ struct ImageInput {
   // pair produces one spatial token span; timestamp text separates spans.
   // All frames remain one cache identity: attention is bidirectional over
   // the segment, so later pixels can change its first token's embedding.
+  // Hy4.1 encodes each frame independently. A single frame offset tags
+  // that frame as video and makes it a separate prefix-cache identity.
   int frames = 1;
   std::vector<int64_t> frame_offsets = {};
   // Inkling 2 keeps an image at its own size on a canvas padded right and
@@ -38,8 +42,8 @@ struct ImageInput {
   bool pixtral = false;
   int content_width() const { return valid_width > 0 ? valid_width : width; }
   int content_height() const { return valid_height > 0 ? valid_height : height; }
-  bool is_video() const { return frames != 1; }
-  int spans() const { return is_video() ? frames / 2 : 1; }
+  bool is_video() const { return frames != 1 || (grid == kHy41Patch && !frame_offsets.empty()); }
+  int spans() const { return frames == 1 ? 1 : frames / 2; }
   int span_tokens() const { return tokens / spans(); }
   int64_t span_offset(int span) const { return is_video() ? frame_offsets.at(span) : offset; }
 };
@@ -48,9 +52,11 @@ inline constexpr int kPixtralSide = 1540;
 inline constexpr int kPixtralTokens = (kPixtralSide / 28) * (kPixtralSide / 28);
 inline constexpr int kGlmImageGrid = 28;
 inline constexpr int kQwenImageGrid = 32;
-inline constexpr int kHy41Patch = 16;
 inline constexpr int kHy41ImageGrid = 2 * kHy41Patch;
 inline constexpr int kHy41MaxCells = 4096;
+inline constexpr int kHy41MaxVideoCells = 1024;
+inline constexpr int kHy41MaxVideoTokens = 60000;  // 61,440,000 / 32², including row newlines
+inline constexpr int kHy41MaxVideoFrames = 2048;
 inline constexpr int64_t hy41_image_tokens(int64_t w, int64_t h) {
   return h / kHy41ImageGrid * (w / kHy41ImageGrid + 1);
 }
@@ -85,19 +91,22 @@ struct ImageTokens {
   int64_t pad = -1;
   int64_t end = -1;
 };
+inline constexpr ImageTokens kHy41VideoTokens{120122, 120124, 120123};
 
 inline void validate_image_pixels(const ImageInput& im, bool allow_video = false) {
   if (!image_grid_supported(im.grid))
     throw std::invalid_argument("unsupported image pixel grid");
-  if (im.frames != 1 &&
-      (!allow_video || im.grid != 28 || im.frames < 2 || im.frames > 8 || im.frames % 2))
+  if ((!allow_video && im.is_video()) ||
+      (im.frames != 1 && (im.grid != 28 || im.frames < 2 || im.frames > 8 || im.frames % 2)))
     throw std::invalid_argument("unsupported video frame geometry");
   const int64_t g = im.grid;
   if (g == kHy41Patch) {
     const int64_t pixels = int64_t(im.width) * im.height;
+    const int64_t cells = im.is_video() ? kHy41MaxVideoCells : kHy41MaxCells;
     if (im.width <= 0 || im.height <= 0 || im.width % kHy41ImageGrid || im.height % kHy41ImageGrid ||
-        im.valid_width || im.valid_height || im.pixtral || pixels < 4096 ||
-        uint64_t(pixels) > pixels_for(g) || im.tokens != hy41_image_tokens(im.width, im.height) ||
+        im.valid_width || im.valid_height || im.pixtral || (!im.is_video() && pixels < 4096) ||
+        pixels > cells * kHy41ImageGrid * kHy41ImageGrid ||
+        im.tokens != hy41_image_tokens(im.width, im.height) ||
         im.rgb.size() != uint64_t(pixels) * 3)
       throw std::invalid_argument("invalid Hy4.1 patch grid or image span");
     return;

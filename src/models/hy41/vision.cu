@@ -226,7 +226,7 @@ void Vision::apply(const std::vector<ImageInput>& images, int64_t first, int row
     const int64_t lo = std::max(first, im.offset);
     const int64_t hi = std::min(first + rows, im.offset + im.tokens);
     if (lo >= hi) continue;
-    validate_image_pixels(im);
+    validate_image_pixels(im, true);
     if (im.grid != kHy41Patch) throw std::invalid_argument("Hy4.1: unexpected image grid");
     // Each Vision belongs to one model and stream. The width and exact RGB
     // bytes (including size) distinguish rectangular reshapes and slot reuse.

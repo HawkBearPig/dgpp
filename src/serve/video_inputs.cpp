@@ -205,7 +205,7 @@ struct Decoder {
 #endif
 
 VideoInput prepare_video(const minijson::Value& value, const std::string& param,
-                                 size_t byte_budget, VideoProcessor processor) {
+                         size_t byte_budget, VideoProcessor processor) {
 #ifndef DGPP_ENABLE_VIDEO
   (void)value;
   (void)byte_budget;
@@ -216,7 +216,8 @@ VideoInput prepare_video(const minijson::Value& value, const std::string& param,
   if (!value.is_object() || !url || !url->is_string())
     throw ImageInputError("video_url must contain a string url", param + ".url");
   const bool glimmer = processor == VideoProcessor::Glimmer;
-  double fps = glimmer ? 2 : 1;
+  const bool hy41 = processor == VideoProcessor::Hy41;
+  double fps = glimmer || hy41 ? 2 : 1;
   if (const auto* rate = value.find("fps")) {
     if (!rate->is_number() || !std::isfinite(rate->as_double()) || rate->as_double() <= 0 ||
         rate->as_double() > 30)
@@ -238,35 +239,50 @@ VideoInput prepare_video(const minijson::Value& value, const std::string& param,
     {
       Decoder input(bytes);
       source_fps = input.fps;
+      if (hy41) {
+        const double average = av_q2d(input.format->streams[input.stream]->avg_frame_rate);
+        if (average > 0 && average <= 1000) source_fps = average;
+      }
       input.decode([&](int, double time) { times.push_back(time); });
     }
-    const double duration = times.back() + 1 / source_fps;
     const int total = static_cast<int>(times.size());
-    int count = std::min(total, int(std::clamp(std::nearbyint(duration * fps), 4.0, 768.0)));
-    if (glimmer) {
+    int count;
+    if (hy41) {
+      // The processor truncates the requested count before selecting
+      // endpoint-inclusive, nearest-even samples. No temporal padding.
+      const double selected = std::clamp(total / source_fps * fps, 2.0, double(kHy41MaxVideoFrames));
+      count = std::min(total, int(selected));
+    } else if (glimmer) {
       // Bound the rate by the source *before* rounding down to pairs.
       // A one-frame clip is padded to one temporal patch below.
       const int selected = int(std::min({total * fps / source_fps, double(total), 600.0}));
       count = std::min(total, std::max(2, selected / 2 * 2));
+    } else {
+      const double duration = times.back() + 1 / source_fps;
+      count = std::min(total, int(std::clamp(std::nearbyint(duration * fps), 4.0, 768.0)));
     }
-    std::vector<int> indices;
-    for (int i = 0; i < count; ++i) {
-      const double index = count == 1 ? 0 : double(i) * (total - 1) / (count - 1);
-      indices.push_back(glimmer ? int(index) : int(std::nearbyint(index)));
+    std::vector<int> indices(count, 0);
+    const double step = count == 1 ? 0 : double(total - 1) / (count - 1);
+    for (int i = 1; i < count; ++i) {
+      // Match NumPy linspace's order of operations at half-way ties.
+      const double index = hy41 ? i * step : double(i) * (total - 1) / (count - 1);
+      indices[i] = glimmer ? int(index) : int(std::nearbyint(index));
     }
     // The processor's total pixel budget applies to raw selected frames.
     // Reserve an extra frame before sizing an odd final temporal pair.
-    const int padded = (count + 1) / 2 * 2;
+    const int padded = hy41 ? count : (count + 1) / 2 * 2;
     const int max_tokens = glimmer ? 256 : std::min(768, 57600 / padded);
     ImagePreprocess preprocess{28, glimmer ? 1 : 4, max_tokens, false, max_tokens};
     preprocess.glimmer = glimmer;
     Decoder input(bytes);
     std::vector<ImageInput> frames;
+    frames.reserve(padded);
     size_t next = 0;
     input.decode([&](int index, double) {
       if (next == indices.size() || index != indices[next]) return;
       auto rgb = input.rgb();
-      auto image = resize_image(rgb.data(), input.width, input.height, preprocess);
+      auto image = hy41 ? resize_hy41_video_frame(rgb.data(), input.width, input.height, count)
+                        : resize_image(rgb.data(), input.width, input.height, preprocess);
       if (image.rgb.size() > byte_budget / padded)
         throw std::invalid_argument("decoded video exceeds the request byte limit");
       frames.push_back(std::move(image));
@@ -274,6 +290,7 @@ VideoInput prepare_video(const minijson::Value& value, const std::string& param,
     });
     if (frames.size() != indices.size())
       throw std::invalid_argument("video frame count changed during decode");
+    if (hy41) return {std::move(frames), {}};
     if (count % 2) frames.push_back(frames.back());
     VideoInput out;
     const int group = glimmer ? 2 : 8;

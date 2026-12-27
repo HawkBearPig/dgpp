@@ -209,6 +209,12 @@ class MoeLayer {
   // refuses an unprepared slot.
   void prepare_graph_table(int table_slot, cudaStream_t stream);
 
+  // Optional in-place conversion of a freshly prepared, resident NVFP4
+  // table. The owner keeps the allocations live for this layer's lifetime
+  // and uses grouped MMA prefill and slot/pair decode for these weights.
+  void pack_nvfp4_graph_table(int table_slot, cudaStream_t stream);
+  bool warp_packed_nvfp4() const;
+
   // Only for a model owning its entire resident stack. Call after the
   // last table upload and before graph capture. The model rebinds this
   // layer only to tables from the same stack for its remaining lifetime.
@@ -564,6 +570,8 @@ class MoeLayer {
   MoeExpertView* h_expert_views_graph_ = nullptr;
   MoeExpertView* d_expert_views_graph_ = nullptr;
   std::vector<bool> graph_table_ready_;
+  // A model may bind raw draft weights between two packed target layers.
+  std::vector<const uint8_t*> packed_nvfp4_tables_;
   int graph_table_slots_ = 0;
 };
 

@@ -350,6 +350,34 @@ ImageInput resize_image(const uint8_t* rgb, int width, int height, const ImagePr
            hy41 ? Resampling::TorchUint8 : Resampling::Floating);
   return out;
 }
+ImageInput resize_hy41_video_frame(const uint8_t* rgb, int width, int height, int frames) {
+  if (!rgb || width < 1 || height < 1 || width > 16384 || height > 16384 ||
+      frames < 1 || frames > kHy41MaxVideoFrames ||
+      std::max(width, height) > 200 * std::min(width, height))
+    throw std::invalid_argument("invalid Hy4.1 video dimensions or frame count");
+  // HYV4VLVideoProcessor.smart_resize floors both scaled sides to the
+  // merged grid. For each possible row count, intersect the attainable
+  // column interval with both budgets. One cell is the floor on each axis.
+  constexpr int g = kHy41ImageGrid;
+  for (int rows = std::max(1, height / g); rows >= 1; --rows) {
+    const int low = rows == 1 ? 1 : std::max(1, width * rows / height);
+    const int high = std::max(1, (width * (rows + 1) - 1) / height);
+    const int cols = std::min({high, std::max(1, width / g), kHy41MaxVideoCells / rows,
+                               kHy41MaxVideoTokens / (frames * rows) - 1});
+    if (cols < low) continue;
+    ImageInput frame;
+    frame.grid = kHy41Patch;
+    frame.frame_offsets = {0};  // rebound when the template marker is expanded
+    frame.width = cols * g;
+    frame.height = rows * g;
+    frame.tokens = rows * (cols + 1);
+    frame.rgb.resize(size_t(frame.width) * frame.height * 3);
+    resample(rgb, width, height, frame.rgb.data(), frame.width, frame.height, frame.width, true,
+             Resampling::TorchUint8);
+    return frame;
+  }
+  throw std::invalid_argument("Hy4.1 video exceeds the visual token budget");
+}
 ImageInput resize_glm_image(const uint8_t* rgb, int width, int height, int max_tokens) {
   ImagePreprocess pp;
   pp.grid = kGlmImageGrid;

@@ -3,6 +3,8 @@
 #include <initializer_list>
 #include <stdexcept>
 
+#include <cuda_fp8.h>
+
 #include "common/cuda_check.hpp"
 #include "kernels/bf12_gemv.cuh"
 #include "kernels/dsa.hpp"
@@ -33,7 +35,8 @@ struct Batch {
   B* cache;  // Writable target pages or private draft latents.
   const B* history;
   int page_stride;  // BF16 elements
-  int width;        // latent + rope
+  int width;        // latent + rope in the projection
+  bool fp8;
   const int32_t* mrope;
   int depth;
 
@@ -67,12 +70,13 @@ struct Batch {
       return next + row % depth;
     }
   }
+  __device__ int pitch() const { return fp8 ? (width + kRope) / 2 : width; }
   __device__ B* page(int physical) const { return cache + int64_t(physical) * page_stride; }
   // Each page begins with the latent rows, then four arrays of 16 index keys.
   // The fourth token's slot stores a completed group, packed at the front
   // for the scans. Forks after tokens 0, 1 or 2 can finish their own group.
   __device__ B* index(int physical, int p) const {
-    return page(physical) + kBlock * width +
+    return page(physical) + kBlock * (pitch() + (fp8 ? 2 : 0)) +
            (((p + 1) % kGroup) * kGroups + p % kBlock / kGroup) * kIndex;
   }
 };
@@ -102,6 +106,18 @@ __device__ inline float norm_inverse(float square, int width, float eps) {
   __syncthreads();
   const float part = lane < blockDim.x / 32 ? sums[lane] : 0.f;
   return rsqrtf(warp_sum(part) / width + eps);
+}
+
+// A block owns one activation row. All inputs have been read by the
+// barrier before the draft or query overwrites its local BF16 projection.
+__device__ __forceinline__ float row_amax(float x) {
+  __shared__ float maxima[4];
+  const int lane = threadIdx.x & 31;
+#pragma unroll
+  for (int shift = 16; shift; shift /= 2) x = fmaxf(x, __shfl_xor_sync(0xffffffffu, x, shift));
+  if (!lane) maxima[threadIdx.x / 32] = x;
+  __syncthreads();
+  return fmaxf(fmaxf(maxima[0], maxima[1]), fmaxf(maxima[2], maxima[3]));
 }
 
 // Replicated low-rank queries and cached keys share the same weighted norm.
@@ -147,9 +163,40 @@ __global__ void norm_append_kernel(Batch batch, B* qa, int qrank, const B* qa_w,
     if constexpr (Draft) {
       dest = batch.cache + r * batch.width;
     } else {
-      dest =
-          which == 1 ? batch.page(physical) + (p % kBlock) * batch.width : batch.index(physical, p);
+      dest = which == 1 ? batch.page(physical) + (p % kBlock) * batch.pitch()
+                        : batch.index(physical, p);
     }
+  }
+  if (which == 1 && batch.fp8) {
+    // The rotary suffix stays BF16. The scale plane follows a whole
+    // page of packed rows, keeping the 16-byte copy addresses aligned.
+    float peak = 0.f;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      if (128 * j + t < width) {
+        activity[j] = sink_tc::round_bf16(sink_tc::round_bf16(activity[j] * inv) * scale[j]);
+        peak = fmaxf(peak, fabsf(activity[j]));
+      }
+    }
+    peak = row_amax(peak);
+    const float factor = peak > 0.f ? 448.f / peak : 1.f;
+    if (t < 32)
+      rotate_pair(input + width + 2 * t, dest + width / 2 + 2 * t,
+                  batch.rope<Draft>(r, physical, p, t) * freq.inv[t]);
+    if constexpr (Draft) __syncwarp();
+    if (t == 0) {
+      float* scalar =
+          Draft ? reinterpret_cast<float*>(dest + batch.pitch())
+                : reinterpret_cast<float*>(batch.page(physical) + kBlock * batch.pitch()) +
+                      p % kBlock;
+      *scalar = peak > 0.f ? peak / 448.f : 1.f;
+    }
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const int i = 128 * j + t;
+      if (i < width) reinterpret_cast<uint8_t*>(dest)[i] = __nv_fp8_e4m3(activity[j] * factor).__x;
+    }
+    return;
   }
 #pragma unroll
   for (int j = 0; j < 8; ++j) {
@@ -670,6 +717,8 @@ __global__ __launch_bounds__(64) void vout_stage_kernel(const B* __restrict__ ce
   }
 }
 
+#include "models/hy41/attention_fp8.cuh"
+
 // A CTA processes eight local heads and a fixed split of up to 64 keys.
 // Each of four warps holds a quarter of the latent channels. QK uses the
 // latent tile once, then PV reads its transpose from shared memory. Only
@@ -820,7 +869,7 @@ __global__ __launch_bounds__(128) void mla_kernel(Batch batch, Selection selecti
   }
 }
 
-template <int L, bool Draft>
+template <int L, bool Draft, int Tile = 16>
 __global__ void merge_kernel(const int64_t* pos, Selection selection, int offset, int heads,
                              const void* sinks, const float2* stats, const float* partial,
                              int splits, float* out, int rows) {
@@ -829,24 +878,45 @@ __global__ void merge_kernel(const int64_t* pos, Selection selection, int offset
   const int count = selection.query<Draft>(pos, row).total;
   const float sink = Draft ? bf16_bits_to_float(static_cast<const B*>(sinks)[h])
                            : static_cast<const float*>(sinks)[h];
-  const int span = ((count + 16 * splits - 1) / (16 * splits)) * 16;
-  const int n = count ? (count + span - 1) / span : 0;
+  const int span = ((count + Tile * splits - 1) / (Tile * splits)) * Tile;
+  const int n = Tile == 32 && count <= Tile * splits ? (count + Tile - 1) / Tile
+                : count                              ? (count + span - 1) / span
+                                                     : 0;
   const int lane = threadIdx.x & 31;
   const int base = blockIdx.y * splits * heads + h;
-  const float2 stat = lane < n ? stats[base + lane * heads] : make_float2(-INFINITY, 0);
-  float peak = fmaxf(stat.x, sink);
-#pragma unroll
-  for (int step = 16; step; step >>= 1) peak = fmaxf(peak, __shfl_xor_sync(~0u, peak, step));
-  const float gain = expf(stat.x - peak);
-  const float inv = 1.f / (warp_sum(stat.y * gain) + expf(sink - peak));
   float4 result = {};
-  for (int i = 0; i < n; ++i) {
-    const float a = __shfl_sync(~0u, gain, i);
-    const auto v = reinterpret_cast<const float4*>(partial + (base + i * heads) * L)[threadIdx.x];
-    result.x = fmaf(a, v.x, result.x);
-    result.y = fmaf(a, v.y, result.y);
-    result.z = fmaf(a, v.z, result.z);
-    result.w = fmaf(a, v.w, result.w);
+  float inv;
+  // The first 64 keys have at most two FP8 partials. Load both before
+  // normalization and omit the empty warp lanes. Round each product
+  // before the denominator sum just as warp_sum does.
+  if (Tile == 32 && count > 0 && count <= 64) {
+    const float2 x = stats[base];
+    const float2 y = count > 32 ? stats[base + heads] : make_float2(-INFINITY, 0);
+    const float4 a = reinterpret_cast<const float4*>(partial + base * L)[threadIdx.x];
+    const float4 b =
+        count > 32 ? reinterpret_cast<const float4*>(partial + (base + heads) * L)[threadIdx.x]
+                   : make_float4(0, 0, 0, 0);
+    const float peak = fmaxf(sink, fmaxf(x.x, y.x)), u = expf(x.x - peak), v = expf(y.x - peak);
+    inv = 1.f / ((__fmul_rn(x.y, u) + __fmul_rn(y.y, v)) + expf(sink - peak));
+    result.x = fmaf(v, b.x, __fmul_rn(u, a.x));
+    result.y = fmaf(v, b.y, __fmul_rn(u, a.y));
+    result.z = fmaf(v, b.z, __fmul_rn(u, a.z));
+    result.w = fmaf(v, b.w, __fmul_rn(u, a.w));
+  } else {
+    const float2 stat = lane < n ? stats[base + lane * heads] : make_float2(-INFINITY, 0);
+    float peak = fmaxf(stat.x, sink);
+#pragma unroll
+    for (int step = 16; step; step >>= 1) peak = fmaxf(peak, __shfl_xor_sync(~0u, peak, step));
+    const float gain = expf(stat.x - peak);
+    inv = 1.f / (warp_sum(stat.y * gain) + expf(sink - peak));
+    for (int i = 0; i < n; ++i) {
+      const float a = __shfl_sync(~0u, gain, i);
+      const auto v = reinterpret_cast<const float4*>(partial + (base + i * heads) * L)[threadIdx.x];
+      result.x = fmaf(a, v.x, result.x);
+      result.y = fmaf(a, v.y, result.y);
+      result.z = fmaf(a, v.z, result.z);
+      result.w = fmaf(a, v.w, result.w);
+    }
   }
   const int index = (row * heads + h) * L + threadIdx.x * 4;
   if (rows <= 16) {
@@ -1165,7 +1235,53 @@ __global__ __launch_bounds__(128) void window_pv_kernel(Batch batch, Selection s
 template <int L, bool Draft>
 void attend(Batch b, Selection selection, int heads, int rows, const void* sink, const Workspace& w,
             cudaStream_t stream) {
-  const int splits = selection.window ? kWindowSplits : kSparseSplits;
+  const int splits = selection.window ? (b.fp8 ? kFp8WindowSplits : kWindowSplits) : kSparseSplits;
+  if (b.fp8) {
+    // Hide narrow query conversion under the first packed tile transfer.
+    // Wider grids read one pre-encoded copy for all splits.
+    const bool fuse = L == 512 && rows <= kAttentionTile;
+    if (!fuse) {
+      encode_queries<L><<<rows * heads, 128, 0, stream>>>(w.absorbed);
+      DGPP_CUDA_OK(cudaGetLastError());
+    }
+    if constexpr (!Draft && L == 512) {
+      if (selection.window && heads % 16 == 0 && rows > kAttentionTile) {
+        // The existing partial workspace holds at least this many records
+        // per group of 16 heads. No additional persistent scratch is needed.
+        constexpr int limit = 128;
+        static_assert(sizeof(Fp8Window) * limit <=
+                      kAttentionTile * 16 * kWindowSplits * 512 * sizeof(float));
+        for (int offset = 0; offset < rows; offset += limit) {
+          const int tile = std::min(rows - offset, limit);
+          fp8_mla_kernel<L, Draft, Fp8Pass::WindowScores>
+              <<<dim3(splits, tile, heads / 8), 128, 0, stream>>>(b, selection, offset, w.absorbed,
+                                                                  heads, w.stats, w.partial);
+          DGPP_CUDA_OK(cudaGetLastError());
+          fp8_window_values_kernel<<<dim3(4, tile, heads / 16), 128, 0, stream>>>(
+              b, selection, offset, static_cast<const float*>(sink),
+              reinterpret_cast<const Fp8Window*>(w.partial), w.centers);
+          DGPP_CUDA_OK(cudaGetLastError());
+        }
+        return;
+      }
+    }
+    for (int offset = 0; offset < rows; offset += kAttentionTile) {
+      const int tile = std::min(rows - offset, kAttentionTile);
+      const dim3 grid(splits, tile, (heads + 7) / 8);
+      if (fuse) {
+        fp8_mla_kernel<L, Draft, Fp8Pass::Inline>
+            <<<grid, 128, 0, stream>>>(b, selection, offset, w.absorbed, heads, w.stats, w.partial);
+      } else {
+        fp8_mla_kernel<L, Draft>
+            <<<grid, 128, 0, stream>>>(b, selection, offset, w.absorbed, heads, w.stats, w.partial);
+      }
+      DGPP_CUDA_OK(cudaGetLastError());
+      merge_kernel<L, Draft, 32><<<dim3(heads, tile), L / 4, 0, stream>>>(
+          b.pos, selection, offset, heads, sink, w.stats, w.partial, splits, w.centers, rows);
+      DGPP_CUDA_OK(cudaGetLastError());
+    }
+    return;
+  }
   if constexpr (!Draft && L == 512) {
     if (rows >= 17 && heads == 16 && selection.window && selection.window <= 512) {
       // The 16-row partial buffer already holds 8 MiB for this geometry.
@@ -1199,7 +1315,9 @@ void attend(Batch b, Selection selection, int heads, int rows, const void* sink,
 }  // namespace
 
 size_t cache_bytes(const Hy41TextConfig& cfg, int layer) {
-  return sizeof(B) * (cfg.kv_lora_rank + kRope + (cfg.is_swa_layer(layer) ? 0 : kIndex));
+  const size_t latent =
+      cfg.fp8_kv ? cfg.kv_lora_rank + sizeof(float) : sizeof(B) * cfg.kv_lora_rank;
+  return latent + sizeof(B) * (kRope + (cfg.is_swa_layer(layer) ? 0 : kIndex));
 }
 
 size_t attention_bytes(const Hy41TextConfig& cfg, int world, int rows, int64_t tokens) {
@@ -1672,6 +1790,7 @@ void run_attention(const Hy41TextConfig& cfg, int world, int layer, const Weight
                 reinterpret_cast<const B*>(history),
                 int(kBlock * cache_bytes(cfg, layer) / sizeof(B)),
                 latent + kRope,
+                cfg.fp8_kv,
                 mrope,
                 depth};
   if (group_ids) w.groups = group_ids;

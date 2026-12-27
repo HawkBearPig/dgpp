@@ -8,6 +8,7 @@
 #include <stdexcept>
 #include <string_view>
 
+#include "common/image_input.hpp"
 #include "loaders/minijson.hpp"
 
 namespace dgpp {
@@ -77,6 +78,36 @@ float theta(const Value& rope, std::string_view layer) {
   return positive(params, "rope_theta");
 }
 
+void check_nvfp4(const Value& q) {
+  expect(q, "quant_method", "modelopt");
+  expect(q, "quant_algo", "NVFP4");
+  expect(q, "input_scale_policy", "calibrated");
+  // Runtime FP8 KV computes its own row scales on append. The RadixArk
+  // weight export must not supply a second, static KV calibration.
+  expect(q, "kv_scale_policy", "forbidden");
+  for (auto key : {"kv_cache_quant_algo", "kv_cache_scheme"})
+    if (const auto* v = q.find(key); v && !v->is_null())
+      reject(key, "expected no checkpoint KV calibration");
+  fixed(q, "group_size", 16);
+  flag(q, "four_over_six", false);
+  const auto& groups = required(q, "config_groups");
+  if (!groups.is_object() || groups.members().size() != 1)
+    reject("config_groups", "expected one calibrated NVFP4 group");
+  const auto& group = required(groups, "group_0");
+  if (array(required(group, "targets"), "targets", 1).front().as_string() != "Linear")
+    reject("targets", "expected Linear");
+  for (auto key : {"weights", "input_activations"}) {
+    const auto& v = required(group, key);
+    fixed(v, "num_bits", 4);
+    fixed(v, "group_size", 16);
+    expect(v, "type", "float");
+    flag(v, "dynamic", false);
+  }
+  flag(required(group, "weights"), "four_over_six", false);
+  // The loader checks every actual tensor against the routed-only schema,
+  // independently of the exporter's ignore patterns.
+}
+
 void check_vision(const Hy41TextConfig& c, const Value& root) {
   const auto& v = required(root, "vision_config");
   if (c.hidden_size != 3072) reject("hidden_size", "image projection requires 3072 channels");
@@ -84,6 +115,11 @@ void check_vision(const Hy41TextConfig& c, const Value& root) {
   fixed(root, "image_start_token_id", c.image_start_token_id);
   fixed(root, "image_end_token_id", c.image_end_token_id);
   fixed(root, "image_token_id", 120120);
+  fixed(root, "video_start_token_id", kHy41VideoTokens.start);
+  fixed(root, "video_token_id", kHy41VideoTokens.pad);
+  fixed(root, "video_end_token_id", kHy41VideoTokens.end);
+  flag(v, "video_spatial_compression", false);
+  flag(v, "video_temporal_compression", false);
   expect(v, "hidden_act", "gelu");
   expect(v, "interpolate_mode", "bilinear");
   expect(v, "projector_type", "rmsnorm_mlp_adapter");
@@ -187,9 +223,12 @@ Hy41TextConfig Hy41TextConfig::parse(const Value& root) {
       reject("architectures", "expected HYV4FlashForConditionalGeneration");
   const auto& t = required(root, "text_config");
   expect(t, "model_type", "hy_v4_flash");
-  for (const auto* section : {&root, &t})
-    if (const auto* q = section->find("quantization_config"); q && !q->is_null())
-      reject("quantization_config", "only the BF16 checkpoint is supported");
+  if (const auto* q = t.find("quantization_config"); q && !q->is_null())
+    reject("text_config.quantization_config", "expected root-level quantization only");
+  if (const auto* q = root.find("quantization_config"); q && !q->is_null()) {
+    check_nvfp4(*q);
+    c.nvfp4_experts = true;
+  }
   c.num_hidden_layers = integer(t, "num_hidden_layers", 2, 42);
   c.hidden_size = integer(t, "hidden_size", 128, 3072, 128);
   c.vocab_size = integer(t, "vocab_size", 128, 120832, 128);

@@ -5,7 +5,15 @@
 #include <cmath>
 #include <span>
 
+#include "engine/verify_schedule.hpp"
+
 namespace dgpp::hy41 {
+
+// All three differences refer to the same winning token. The last
+// compares its uncorrected score to the best *other* uncorrected score.
+struct DraftEvidence {
+  float margin, log_odds, base_margin;
+};
 
 // The unit of work is a packed target graph. Adjacent verification
 // positions reuse expert weights and pay for one DFly block together.
@@ -16,6 +24,66 @@ struct VerifyPolicy {
 
   static bool enabled(int world, int slots, int depth) {
     return world == 4 && slots <= 8 && depth == kDepth;
+  }
+
+  // NVFP4 scalar graphs share the DFly tail. The three increments are
+  // measured separately, relative to a target-only row with that same tail.
+  static int scalar_with_evidence(const float* confidence, const DraftEvidence* scores,
+                                  const int32_t* ids, int available, const VerifyProgress& progress,
+                                  double base_ms, double row_ms, double reservation,
+                                  std::span<VerifyPrediction> forecast) {
+    const int remaining = progress.remaining;
+    // Zero fixed cost is a valid custom setting. Fall back to the
+    // ordinary scheduler when there is no pass price to normalize by.
+    if (!scores || !ids || !confidence || !(base_ms > 0.) || remaining <= 0 ||
+        available < 0 || available > kDepth)
+      return -1;
+    const int limit = std::min(available, remaining - 1);
+    if (!limit) return 0;
+    if (int(forecast.size()) < limit) return -1;
+    for (int i = 0; i < limit; ++i) {
+      const auto& s = scores[i];
+      if (ids[i] < 0 || !std::isfinite(confidence[i]) || !std::isfinite(s.margin) ||
+          s.margin < 0.f || !std::isfinite(s.log_odds) || !std::isfinite(s.base_margin))
+        return -1;
+    }
+    constexpr double extra[] = {0., 1.59, 3.69, 5.94};
+    const auto cost = [&](int d) { return base_ms * (22.74 / 26.) + extra[d] * (row_ms / 8.); };
+    // Price a fraction of another pass by the recent progress of this
+    // reply, with the same two-round prior as VerifyProgress::weight.
+    // A weak prediction should not make its own extra rows cheaper.
+    const double price = (progress.tokens + 4.) / (progress.rounds + 2.) / cost(0);
+    double survival = 1., reward = 1., best = 0.;
+    int winner = 0;
+    for (int i = 0; i < limit; ++i) {
+      const auto& s = scores[i];
+      const double logit = .376 * confidence[i] - .222 * s.margin + .531 * s.log_odds +
+                           .074 * s.base_margin - 1.076 + progress.logit_offset;
+      forecast[i] = {ids[i], 1. / (1. + std::exp(-logit))};
+      survival *= forecast[i].probability;
+      reward += survival;
+      const double gain = reward - 1. - price * (cost(i + 1) - cost(0));
+      if (gain > best && reward > reservation * cost(i + 1)) {
+        winner = i + 1;
+        best = gain;
+      }
+    }
+    if (limit + 1 == remaining && reward > reservation * cost(limit)) return limit;
+    return winner;
+  }
+
+  // The greedy bonus also labels the first untested proposal. After
+  // the first disagreement no later conditional prediction is observed.
+  static void observe(std::span<const VerifyPrediction> forecast, std::span<const int32_t> tokens,
+                      double& offset) {
+    if (forecast.empty() || forecast.front().id < 0 || tokens.empty()) return;
+    double error = 0.;
+    for (size_t i = 0; i < std::min(forecast.size(), tokens.size()) && forecast[i].id >= 0; ++i) {
+      const bool matched = forecast[i].id == tokens[i];
+      error += double(matched) - forecast[i].probability;
+      if (!matched) break;
+    }
+    offset = .99 * offset + .1 * error;
   }
 
   // Calibrated on greedy scalar TP4 replies. The two highest shard

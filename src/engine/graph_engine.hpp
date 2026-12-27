@@ -528,6 +528,9 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
     slot_sampled_.assign(static_cast<size_t>(slots_), 0);
     slot_fallbacks_.assign(static_cast<size_t>(slots_), 0);
     pending_.assign(static_cast<size_t>(slots_), -1);
+#ifdef DGPP_HY41_POSITIONS
+    replay_tokens_.init(vocab_);
+#endif
     drafts_.assign(static_cast<size_t>(slots_),
                    std::vector<int32_t>(static_cast<size_t>(depth_), -1));
     fed_drafts_ = drafts_;
@@ -3095,12 +3098,18 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
     const bool reduced = rows != rows_per_request_;
     std::vector<int64_t> feed = feed_of(req);
     if (reduced) feed.resize(static_cast<size_t>(rows));
+#ifdef DGPP_HY41_POSITIONS
+    replay_tokens_.capture_feed(model_->device_feed(req, rows_per_request_), model_->stream());
+#endif
     model_->session_graph_capture_step(req, feed,
                                        /*device_positions=*/true,
                                        /*device_tokens=*/true,
                                        /*feed_rows=*/reduced ? rows_per_request_ : 0);
     record_stage_gate(req, req * rows_per_request_, rows);
     picker_->record(model_->stream(), scalar_sampling_inputs(req, rows));
+#ifdef DGPP_HY41_POSITIONS
+    replay_tokens_.capture_pick(picker_->device_verdict(0), model_->stream());
+#endif
     spec_publish_seq(d_verdict_seq_ + req, h_verdict_seq_ + req,
                     model_->stream());
     snapshot_verify_rows(req, rows, /*first_row=*/0);
@@ -3375,7 +3384,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
     ++sched_lambda_steps_;
   }
 
-  int choose_depth_option(int req) {
+  int choose_depth_option(int req, std::span<VerifyPrediction> forecast) {
     if (live_only_schedule()) return live_depth_option(drafts_available(req));
     const float* conf = wait_confidence(req);  // also orders the step after the slot's last replay
     if (live_gated()) {
@@ -3393,12 +3402,21 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
         // wait_confidence above also orders the physical slot's score gaps.
         using Policy = typename Model::BatchVerifyPolicy;
         const float* gaps = model_->block_gaps_host(req);
-        int k = Policy::scalar(conf, gaps, avail, verify_progress_[req].remaining,
-                               sched_base_ms_, sched_row_ms_, sched_lambda_);
+        const auto& progress = verify_progress_[req];
+        int k = -1;
+        if constexpr (requires { model_->block_evidence_host(req); }) {
+          const auto* evidence = model_->block_evidence_host(req);
+          if (evidence && gaps && gaps[0] >= 0.f)
+            k = Policy::scalar_with_evidence(conf, evidence, model_->block_drafts_host(req), avail, progress,
+                                             sched_base_ms_, sched_row_ms_, sched_lambda_, forecast);
+        }
+        if (k < 0)
+          k = Policy::scalar(conf, gaps, avail, progress.remaining, sched_base_ms_, sched_row_ms_, sched_lambda_);
 #ifdef DGPP_HY41_POSITIONS
-        k = hy41::positions::decide(rank_, verify_progress_[req].passes,
-                                    verify_progress_[req].remaining, avail, conf, gaps,
-                                    model_->block_drafts_host(req), k);
+        k = hy41::positions::decide(rank_, progress.passes, progress.remaining, avail, conf, gaps,
+                                    model_->block_drafts_host(req), k, progress.logit_offset,
+                                    forecast.front().id >= 0 ? model_->block_evidence_host(req) : nullptr);
+        k = replay_tokens_.stage(rank_, progress.passes, progress.remaining, pending_[req], k);
 #endif
         if (k >= 0) return depth_option_for(k, avail);
       }
@@ -4045,7 +4063,12 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
   std::vector<int32_t> collect_verdict(int req, int verdict_request,
                                        bool batched, int rows = -1, int row0 = -1) {
     if (rows < 0) rows = rows_per_request_;
+#ifdef DGPP_HY41_POSITIONS
+    PickVerdict verify = picker_->verdict(0, verdict_request);
+    replay_tokens_.settle(verify);
+#else
     const PickVerdict verify = picker_->verdict(0, verdict_request);
+#endif
     if (verify.rows != rows || verify.accepted < 1 ||
         verify.accepted > rows)
       throw std::runtime_error(
@@ -4482,8 +4505,9 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
     // A lookup beyond the draft's reach takes the pass: its rows are in the
     // slot's feed and the pass verifies the whole block.
     const bool looked = spec_enabled() && maybe_feed_lookup_block(req);
+    std::array<VerifyPrediction, kSpecRows> forecast{};
     if (schedule_ && spec_enabled()) {
-      di = looked ? full_depth_option() : choose_depth_option(req);
+      di = looked ? full_depth_option() : choose_depth_option(req, forecast);
       rows = 1 + depth_options_[static_cast<size_t>(di)];
       if (di < full_depth_option()) ensure_sched_graph(req, di);
       ++sched_hist_[static_cast<size_t>(di)];
@@ -4528,8 +4552,13 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
     wait_verdict(inflight_.back());
     if (!pipeline_) drain();  // after the publish: the replay's gate waits on it
     std::vector<int32_t> out = collect_verdict(req, /*verdict_request=*/0, /*batched=*/false, rows);
+    if constexpr (requires { model_->block_evidence_host(req); typename Model::BatchVerifyPolicy; }) {
+      if (forecast.front().id >= 0)
+        Model::BatchVerifyPolicy::observe(forecast, out, verify_progress_[req].logit_offset);
+    }
 #ifdef DGPP_HY41_POSITIONS
     hy41::positions::verdict(rows, out);
+    replay_tokens_.commit(out, pending_[req]);
 #endif
     if (schedule_ && spec_enabled()) note_step_for_lambda(static_cast<int>(out.size()), rows);
     if (looked) {
@@ -4915,6 +4944,9 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
   uint32_t* h_stage_late_ = nullptr;
   std::vector<uint64_t> stage_seq_;
   std::vector<int64_t> pending_;
+#ifdef DGPP_HY41_POSITIONS
+  hy41::positions::ReplayTokens replay_tokens_;
+#endif
   // Per slot: the drafts fed with the pending token, one per position
   // (depth_ of them; depth 1 is the two-row step as built).
   std::vector<std::vector<int32_t>> drafts_;

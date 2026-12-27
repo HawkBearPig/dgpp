@@ -15,13 +15,20 @@ PACKED_TILE_BYTES = 3 * 1536 * 384 * 3 // 2
 def last_session(log):
     # Peer launchers may append a new process log to the last one.
     # Seek backwards in the mapping. Older sessions can occupy gigabytes.
-    marker = b"INFO  model tencent/Hy4.1-flash"
+    prefix = b"INFO  model "
+    models = (b"tencent/Hy4.1-flash", b"RadixArk/Hy4.1-flash-NVFP4")
     with log.open("rb") as stream:
         if not stream.seek(0, 2):
             return ""
         with mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as data:
-            offset = data.rfind(marker)
-            tail = data[offset + len(marker) if offset >= 0 else 0:]
+            offset, end = 0, len(data)
+            while (end := data.rfind(prefix, 0, end)) >= 0:
+                start = end + len(prefix)
+                name = next((m for m in models if data[start:start+len(m)] == m), None)
+                if name:
+                    offset = start + len(name)
+                    break
+            tail = data[offset:]
     return tail.decode().replace("\r\n", "\n").replace("\r", "\n")
 
 

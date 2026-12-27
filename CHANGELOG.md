@@ -3,6 +3,19 @@
 The history by milestone. `PLAN.md` has the milestones' exit gates;
 project procedures and design guidance live in `docs/`.
 
+## v0.4.17 — 2026-12-27
+
+- Serve [RadixArk Hy4.1-flash NVFP4](docs/model_cards/Hy4.1-flash.md)
+  on one, two or four Sparks with adaptive DFly2.1 speculative decoding.
+- Accept inline MP4 and WebM video on both Hy4.1-flash checkpoints.
+  The templates use BF16 KV by default. Selecting FP8 KV enables native
+  FP8 attention during prefill, decode, drafting and verification.
+- [Pack routed NVFP4 experts](docs/experiments/nvfp4-expert-layout.md)
+  in warp load order for Qwen3.8-Flash-Next on one and two Sparks.
+- Limit the combined Hugging Face download rate across workers on rank
+  zero with `--limit-mbps` or `DGPP_HF_LIMIT_MBPS`. The default is unlimited.
+- Use both network lanes on four Sparks wired in a ring without a switch.
+
 ## v0.4.16 — 2026-12-26
 
 - Add [Tencent Hy4.1-flash](docs/model_cards/Hy4.1-flash.md) on four Sparks,

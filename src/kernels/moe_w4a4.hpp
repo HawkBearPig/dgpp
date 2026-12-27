@@ -30,10 +30,14 @@ void launch_quantize_rows_nvfp4(const uint16_t* x, size_t x_stride, int rows, in
 // qwen_rounding (2026-10-16): the Qwen3.5 dense MLP's SwiGLU instead — silu as
 // g / (1 + exp(-g)), one bf16 rounding of the product, no clamps (bitwise the
 // model's qwen35_swiglu_bf16 kernel followed by the row quantizer).
-void launch_swiglu_quantize_rows_nvfp4(const uint16_t* gate, const uint16_t* up, size_t stride, int rows, int k,
-                                       float limit, uint8_t* codes, uint8_t* scales, float* gs,
-                                       cudaStream_t stream, float static_gs,
-                                       const float* static_gs_dev = nullptr, bool qwen_rounding = false);
+// When the graph includes padding, last_segment points to the final
+// routed segment. Its end bounds the contiguous live gate/up rows.
+void launch_swiglu_quantize_rows_nvfp4(const uint16_t* gate, const uint16_t* up, size_t stride,
+                                       int rows, int k, float limit, uint8_t* codes,
+                                       uint8_t* scales, float* gs, cudaStream_t stream,
+                                       float static_gs, const float* static_gs_dev = nullptr,
+                                       bool qwen_rounding = false,
+                                       const MoeSegment* last_segment = nullptr);
 
 // out[seg.row0 + m, :n] = act(row) . W(expert, which)^T for every segment,
 // act(row) the quantized row act_rows[seg.row0 + m] (or seg.row0 + m when
@@ -47,6 +51,31 @@ void launch_moe_grouped_w4a4_f32(const uint8_t* codes, const uint8_t* scales, co
                                  const int32_t* act_rows, const MoeSegment* segs, int n_segs, int max_rows,
                                  const MoeExpertView* views, int which, float* out, size_t out_stride, int n, int k,
                                  cudaStream_t stream);
+
+// Pack contiguous [expert, gate/up/down] planes on the device in place.
+// The two projections have shapes [inter,latent] and [latent,inter].
+// Both planes use pack_dense_nvfp4_plane's 64 x 128 tile order.
+void pack_tiled_w4a4_experts(uint8_t* codes, uint8_t* scales, int experts, int inter, int latent,
+                            cudaStream_t stream);
+
+// A device-built list of occupied expert tiles. The tiled launches consume
+// the packed planes above. Gate/up share a launch and a gathered
+// input, writing [rows, 2 * inter]. Down consumes expert-major rows and
+// writes FP32 partials for the ordered route sum.
+struct MoeW4a4Tiles {
+  const MoeSegment* segments;
+  const MoeTile* tiles;
+  const int32_t* count;
+  int capacity;
+  int height;
+};
+void launch_moe_tiled_w4a4_gate_up(const uint8_t* codes, const uint8_t* scales, const float* gs,
+                                   const int32_t* gather, MoeW4a4Tiles tiles,
+                                   const MoeExpertView* views, uint16_t* out, int n, int k,
+                                   cudaStream_t stream);
+void launch_moe_tiled_w4a4_down(const uint8_t* codes, const uint8_t* scales, const float* gs,
+                                MoeW4a4Tiles tiles, const MoeExpertView* views, float* out, int n,
+                                int k, cudaStream_t stream);
 
 // Native dense weights, tiled as [n/64, k/128, 64, bytes]. Both decode
 // and prefill read this same allocation. A whole step is contiguous even

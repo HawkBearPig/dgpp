@@ -64,6 +64,13 @@ is Ubuntu 24.04; older distributions may not provide compatible glibc/libstdc++.
    before copying. See `docs/model_cards/NemoChonk-Flash-422B-A24B-Preview.md`
    in the extracted package for memory requirements and sampling defaults.
 
+   For RadixArk Hy4.1-flash NVFP4 on one Spark, set
+   `CONFIG=deploy/cluster_hy4.1-flash_nvfp4_w1.json` before copying.
+   Use `w2` or `w4` for two or four Sparks. For Tencent BF16, use
+   `CONFIG=deploy/cluster_hy4.1-flash_bf16_w4.json`. Read
+   `docs/model_cards/Hy4.1-flash.md` for the disk and memory requirements,
+   especially for the single-node Engram tables.
+
    For two Sparks, set `CONFIG=deploy/cluster_qwen-3.8-flash-next_fp8_w2.json`
    before copying; for one, use
    `CONFIG=deploy/cluster_qwen-3.8-flash-next_nvfp4_w1.json`.
@@ -147,6 +154,11 @@ Run the downloader on rank 0.
 .venv/bin/python scripts/download_model.py --config "$CONFIG"
 ```
 
+To cap Hugging Face downloads at 80 megabits/s across all workers, add
+`--limit-mbps 80` or set `DGPP_HF_LIMIT_MBPS=80` in `.env`. Peer transfers
+are unaffected. Capped downloads use HTTP and support individual files up
+to 50 GB. Use `--limit-mbps 0` to restore the unlimited default for one run.
+
 When `engine.dflash_model` names a Hub repository, the command also
 prepares the draft checkpoint from its own main revision. A local
 draft directory must already be available on each node.
@@ -176,6 +188,11 @@ All three Flash-1214 templates load the vision tower automatically.
 After the service is ready, run `python3 scripts/vision_api_check.py`
 on rank 0 to check image input. The package includes `docs/vision.md`
 with the [request format and multi-image validation results](https://github.com/HawkBearPig/dgpp/blob/master/docs/vision.md#deepseek-v41-flash-1214).
+
+On an idle Hy4.1-flash deployment, test inline MP4 and WebM with
+`python3 scripts/minimax_video_api_check.py --output /tmp/hy41-video-check.json`.
+The test client needs the FFmpeg command with libx264rgb and libvpx-vp9.
+See `docs/vision.md` for sampling and clip limits.
 
 ### 5. Install and start
 

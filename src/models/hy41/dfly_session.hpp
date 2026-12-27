@@ -25,6 +25,7 @@ struct DFlySession {
     void operator()(int32_t* ptr) const { cudaFreeHost(ptr); }
   };
   std::unique_ptr<int32_t, FreeHost> mirror;
-  float* shard_gaps;  // Pinned second half of mirror, indexed by physical request.
+  float* shard_gaps;  // Pinned with mirror, indexed by physical request.
+  DraftEvidence* evidence = nullptr;
 };
 }  // namespace dgpp::hy41

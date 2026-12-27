@@ -344,12 +344,31 @@ __device__ __forceinline__ void store_dot(float* out, float v) { *out = v; }
 // consumed column by column (the activation window once, every row step
 // against it), each row's chunks in k order into its own accumulator.
 // No warp-uniform early return: callers may barrier after this.
+// One load per lane in a warp is one contiguous strip of 32 chunks.
+// The scale word of a chunk has the same index in the scale plane.
+// Warp boundaries and the bytes owned by each CTA stay unchanged.
+template <int K>
+__host__ __device__ constexpr size_t warp_chunk(int row, int chunk) {
+  using G = Geom<K>;
+  constexpr int L = G::lanes_per_row, R = G::rows_per_step;
+  return size_t(row / R) * (R * G::row_chunks) + (chunk / L) * 32 + (row % R) * L + chunk % L;
+}
+
+template <int K, bool WarpPacked>
+__device__ __forceinline__ size_t code_offset(int row, int boff) {
+  if constexpr (WarpPacked) return warp_chunk<K>(row, boff / kChunkBytes) * kChunkBytes;
+  return static_cast<size_t>(row) * Geom<K>::row_bytes + boff;
+}
+
 // The chunk's scale word: NVFP4 the two e4m3 bytes at scale_cols = K/16
 // (offset boff / 8), MXFP4 the one e8m0 byte at K/32 (boff / 16).
-template <int K, int kGroupT>
+template <int K, int kGroupT, bool WarpPacked = false>
 __device__ __forceinline__ uint16_t load_chunk_scale(const uint8_t* __restrict__ scales,
                                                      int row, int boff) {
-  if constexpr (kGroupT == kGroup) {
+  if constexpr (WarpPacked) {
+    static_assert(kGroupT == kGroup);
+    return reinterpret_cast<const uint16_t*>(scales)[warp_chunk<K>(row, boff / kChunkBytes)];
+  } else if constexpr (kGroupT == kGroup) {
     return *reinterpret_cast<const uint16_t*>(
         scales + static_cast<size_t>(row) * scale_cols_of(K, kGroup) + boff / 8);
   } else {
@@ -388,7 +407,7 @@ __device__ __forceinline__ uint4 load_chunk(const uint4* p) {
   else return *p;
 }
 
-template <int K, int C0, int NC, int kGroupT = kGroup, bool kStream = false>
+template <int K, int C0, int NC, int kGroupT = kGroup, bool kStream = false, bool WarpPacked = false>
 __device__ __forceinline__ void issue_pass(const uint8_t* __restrict__ w,
                                            const uint8_t* __restrict__ scales, int n0, int n,
                                            PassLoads<NC>& L) {
@@ -407,9 +426,9 @@ __device__ __forceinline__ void issue_pass(const uint8_t* __restrict__ w,
       const int boff = ((C0 + c) * G::lanes_per_row + lig) * kChunkBytes;
       const int i = st * NC + c;
       L.wv[i] = ok ? load_chunk<kStream>(reinterpret_cast<const uint4*>(
-                         w + static_cast<size_t>(row) * G::row_bytes + boff))
+                         w + code_offset<K, WarpPacked>(row, boff)))
                    : make_uint4(0u, 0u, 0u, 0u);
-      L.sv[i] = ok ? load_chunk_scale<K, kGroupT>(scales, row, boff) : static_cast<uint16_t>(0);
+      L.sv[i] = ok ? load_chunk_scale<K, kGroupT, WarpPacked>(scales, row, boff) : static_cast<uint16_t>(0);
     }
   }
 }
@@ -483,7 +502,7 @@ __device__ __forceinline__ void warp_row_dots(const uint8_t* __restrict__ w,
 // up): every load of both issued before either is consumed — twice the
 // bytes in flight per lane at the same block count. Each matrix's row
 // chain is pass_row_dots's exactly (bitwise).
-template <int K, int C0, int NC, int kGroupT = kGroup, bool kStream = false>
+template <int K, int C0, int NC, int kGroupT = kGroup, bool kStream = false, bool WarpPacked = false>
 __device__ __forceinline__ void issue_pass_pair(
     const uint8_t* __restrict__ w0, const uint8_t* __restrict__ scales0,
     const uint8_t* __restrict__ w1, const uint8_t* __restrict__ scales1, int n0, int n,
@@ -502,11 +521,11 @@ __device__ __forceinline__ void issue_pass_pair(
     for (int c = 0; c < NC; ++c) {
       const int boff = ((C0 + c) * G::lanes_per_row + lig) * kChunkBytes;
       const int i = st * NC + c;
-      const size_t wo = static_cast<size_t>(row) * G::row_bytes + boff;
+      const size_t wo = code_offset<K, WarpPacked>(row, boff);
       L0.wv[i] = ok ? load_chunk<kStream>(reinterpret_cast<const uint4*>(w0 + wo)) : make_uint4(0u, 0u, 0u, 0u);
       L1.wv[i] = ok ? load_chunk<kStream>(reinterpret_cast<const uint4*>(w1 + wo)) : make_uint4(0u, 0u, 0u, 0u);
-      L0.sv[i] = ok ? load_chunk_scale<K, kGroupT>(scales0, row, boff) : static_cast<uint16_t>(0);
-      L1.sv[i] = ok ? load_chunk_scale<K, kGroupT>(scales1, row, boff) : static_cast<uint16_t>(0);
+      L0.sv[i] = ok ? load_chunk_scale<K, kGroupT, WarpPacked>(scales0, row, boff) : static_cast<uint16_t>(0);
+      L1.sv[i] = ok ? load_chunk_scale<K, kGroupT, WarpPacked>(scales1, row, boff) : static_cast<uint16_t>(0);
     }
   }
 }
@@ -579,27 +598,27 @@ __device__ __forceinline__ void warp_row_dots_pair(
 // before staging the activations; these consume them and run the
 // remaining passes as warp_row_dots / warp_row_dots_pair do. Bitwise the
 // same chains.
-template <int K, int kRows, int C0, int NC, int kGroupT = kGroup, bool kStream = false>
+template <int K, int kRows, int C0, int NC, int kGroupT = kGroup, bool kStream = false, bool WarpPacked = false>
 __device__ __forceinline__ void pass_row_dots_s(const uint8_t* __restrict__ w,
                                                 const uint8_t* __restrict__ scales,
                                                 const uint16_t* __restrict__ sx, int n0, int n,
                                                 float (&acc)[kSteps][kRows]) {
   PassLoads<NC> L;
-  issue_pass<K, C0, NC, kGroupT, kStream>(w, scales, n0, n, L);
+  issue_pass<K, C0, NC, kGroupT, kStream, WarpPacked>(w, scales, n0, n, L);
   consume_pass<K, kRows, C0, NC, kGroupT>(L, sx, n0, n, acc);
 }
-template <int K, int kRows, int C0, int NC, int kGroupT = kGroup, bool kStream = false>
+template <int K, int kRows, int C0, int NC, int kGroupT = kGroup, bool kStream = false, bool WarpPacked = false>
 __device__ __forceinline__ void pass_row_dots_pair_s(
     const uint8_t* __restrict__ w0, const uint8_t* __restrict__ scales0,
     const uint8_t* __restrict__ w1, const uint8_t* __restrict__ scales1,
     const uint16_t* __restrict__ sx, int n0, int n,
     float (&acc0)[kSteps][kRows], float (&acc1)[kSteps][kRows]) {
   PassLoads<NC> L0, L1;
-  issue_pass_pair<K, C0, NC, kGroupT, kStream>(w0, scales0, w1, scales1, n0, n, L0, L1);
+  issue_pass_pair<K, C0, NC, kGroupT, kStream, WarpPacked>(w0, scales0, w1, scales1, n0, n, L0, L1);
   consume_pass_pair<K, kRows, C0, NC, kGroupT>(L0, L1, sx, n0, n, acc0, acc1);
 }
 
-template <int K, int kRows, int kGroupT = kGroup, bool kStream = false>
+template <int K, int kRows, int kGroupT = kGroup, bool kStream = false, bool WarpPacked = false>
 __device__ __forceinline__ void warp_row_dots_issued(
     const PassLoads<Geom<K>::pass_chunks(0)>& L0, const uint8_t* __restrict__ w,
     const uint8_t* __restrict__ scales, const uint16_t* __restrict__ sx, int n0, int n,
@@ -611,16 +630,16 @@ __device__ __forceinline__ void warp_row_dots_issued(
     for (int a = 0; a < kRows; ++a) acc[st][a] = 0.f;
   consume_pass<K, kRows, 0, G::pass_chunks(0), kGroupT>(L0, sx, n0, n, acc);
   if constexpr (G::passes > 1)
-    pass_row_dots_s<K, kRows, G::cap, G::pass_chunks(1), kGroupT, kStream>(w, scales, sx, n0, n, acc);
+    pass_row_dots_s<K, kRows, G::cap, G::pass_chunks(1), kGroupT, kStream, WarpPacked>(w, scales, sx, n0, n, acc);
   if constexpr (G::passes > 2)
-    pass_row_dots_s<K, kRows, 2 * G::cap, G::pass_chunks(2), kGroupT, kStream>(w, scales, sx, n0, n, acc);
+    pass_row_dots_s<K, kRows, 2 * G::cap, G::pass_chunks(2), kGroupT, kStream, WarpPacked>(w, scales, sx, n0, n, acc);
   if constexpr (G::passes > 3)
-    pass_row_dots_s<K, kRows, 3 * G::cap, G::pass_chunks(3), kGroupT, kStream>(w, scales, sx, n0, n, acc);
+    pass_row_dots_s<K, kRows, 3 * G::cap, G::pass_chunks(3), kGroupT, kStream, WarpPacked>(w, scales, sx, n0, n, acc);
 #pragma unroll
   for (int st = 0; st < kSteps; ++st) group_reduce<kRows, G::lanes_per_row>(acc[st]);
 }
 
-template <int K, int kRows, int kGroupT = kGroup, bool kStream = false>
+template <int K, int kRows, int kGroupT = kGroup, bool kStream = false, bool WarpPacked = false>
 __device__ __forceinline__ void warp_row_dots_pair_issued(
     const PassLoads<Geom<K>::pass_chunks(0)>& L0, const PassLoads<Geom<K>::pass_chunks(0)>& L1,
     const uint8_t* __restrict__ w0, const uint8_t* __restrict__ scales0,
@@ -634,11 +653,11 @@ __device__ __forceinline__ void warp_row_dots_pair_issued(
     for (int a = 0; a < kRows; ++a) acc0[st][a] = acc1[st][a] = 0.f;
   consume_pass_pair<K, kRows, 0, G::pass_chunks(0), kGroupT>(L0, L1, sx, n0, n, acc0, acc1);
   if constexpr (G::passes > 1)
-    pass_row_dots_pair_s<K, kRows, G::cap, G::pass_chunks(1), kGroupT, kStream>(w0, scales0, w1, scales1, sx, n0, n, acc0, acc1);
+    pass_row_dots_pair_s<K, kRows, G::cap, G::pass_chunks(1), kGroupT, kStream, WarpPacked>(w0, scales0, w1, scales1, sx, n0, n, acc0, acc1);
   if constexpr (G::passes > 2)
-    pass_row_dots_pair_s<K, kRows, 2 * G::cap, G::pass_chunks(2), kGroupT, kStream>(w0, scales0, w1, scales1, sx, n0, n, acc0, acc1);
+    pass_row_dots_pair_s<K, kRows, 2 * G::cap, G::pass_chunks(2), kGroupT, kStream, WarpPacked>(w0, scales0, w1, scales1, sx, n0, n, acc0, acc1);
   if constexpr (G::passes > 3)
-    pass_row_dots_pair_s<K, kRows, 3 * G::cap, G::pass_chunks(3), kGroupT, kStream>(w0, scales0, w1, scales1, sx, n0, n, acc0, acc1);
+    pass_row_dots_pair_s<K, kRows, 3 * G::cap, G::pass_chunks(3), kGroupT, kStream, WarpPacked>(w0, scales0, w1, scales1, sx, n0, n, acc0, acc1);
 #pragma unroll
   for (int st = 0; st < kSteps; ++st) {
     group_reduce<kRows, G::lanes_per_row>(acc0[st]);

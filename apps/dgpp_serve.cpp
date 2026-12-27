@@ -1313,8 +1313,8 @@ struct Hy41Family final : ServeFamily {
       : cfg(dgpp::Hy41TextConfig::from_json_file((fs::path(checkpoint) / "config.json").string())),
         ckpt(checkpoint),
         kv_format(fmt) {
-    if (kv_format != dgpp::LatentFormat::kBf16)
-      throw std::invalid_argument("Hy4.1-flash requires engine.kv_dtype=bf16");
+    if (kv_format != dgpp::LatentFormat::kBf16 && kv_format != dgpp::LatentFormat::kFp8)
+      throw std::invalid_argument("Hy4.1-flash requires engine.kv_dtype=bf16 or fp8");
   }
   const char* name() const override { return "hy_v4_flash"; }
   bool has_ngram_table() const override { return true; }
@@ -2441,8 +2441,8 @@ int main(int argc, char** argv) {
       "    1.5 % of a long prefill). bf12+bf16: both forms resident (the same decode;\n"
       "    prefill reads the bf16 bytes in place; +0.75 of those matrices' memory)\n"
       "  [--kv-dtype bf16|fp8|fp4 (default bf16)]: the latent cache's storage\n"
-      "    format — fp8 halves its bytes, fp4 quarters them, each at a cost in\n"
-      "    attention precision; bf16 is every parity gate's format\n"
+      "    format. Supported formats and savings depend on the model. Hy4.1\n"
+      "    uses matching native bf16 or fp8 attention for prefill and decode.\n"
       "  [--prefill bounded|exact (default bounded)]: the DeepSeek-V4.1 prefill —\n"
       "    bounded runs the decoder over the last window rows of each prompt\n"
       "    (the model's own serving recipe, half the prefill work), exact every\n"
@@ -2599,8 +2599,8 @@ int main(int argc, char** argv) {
   // Inkling 2's loop guidance (engine.loop_guidance*).
   bool loop_guidance = false;
   float loop_guidance_strength = 0.0f;
-  std::string prefill_attention = "bf16";    // Qwen3.5 / Flash-Next attention over an fp8 pool
-  std::string decode_attention = "bf16";     // Flash-Next QSA: bf16 or native fp8 compute
+  std::string prefill_attention = "bf16", decode_attention = "bf16";
+  bool prefill_attention_set = false, decode_attention_set = false;
   std::string expert_gemm = "wide";         // the packed expert GEMM's form and companions (engine.expert_*)
   int expert_gemm_prefetch = 3;
   bool expert_tile_list = true;
@@ -2788,6 +2788,8 @@ int main(int argc, char** argv) {
     loop_guidance_strength = static_cast<float>(e.loop_guidance_strength);
     prefill_attention = e.prefill_attention;
     decode_attention = e.decode_attention;
+    prefill_attention_set = e.prefill_attention_set;
+    decode_attention_set = e.decode_attention_set;
     expert_gemm = e.expert_gemm;
     expert_gemm_prefetch = e.expert_gemm_prefetch;
     expert_tile_list = e.expert_tile_list;
@@ -3453,14 +3455,25 @@ int main(int argc, char** argv) {
   // path (serve_startup_test boots a world on an empty directory and
   // expects the capacity-knob refusal, not an abort). DoryFamily's
   // constructor keeps the same check for the paths that reach the build.
-  if (world > 1 && !ckpt.empty()) {
-    bool is_dory = false;
+  if (!ckpt.empty() && (world > 1 || kv_dtype == "fp8" || prefill_attention_set ||
+                        decode_attention_set)) {
+    std::optional<dgpp::ModelArchitecture> arch;
     try {
-      is_dory = dgpp::detect_architecture_file(ckpt) ==
-                dgpp::ModelArchitecture::Dory;
+      arch = dgpp::detect_architecture_file(ckpt);
     } catch (const std::exception&) {
     }
-    if (is_dory) {
+    // Resolve before the journal push. Hy4.1 reads the native latent
+    // format in all phases, including DFly proposals and verification.
+    if (arch == dgpp::ModelArchitecture::Hy41Flash) {
+      if ((prefill_attention_set && prefill_attention != kv_dtype) ||
+          (decode_attention_set && decode_attention != kv_dtype)) {
+        DGPP_LOG_ERROR("Hy4.1-flash requires engine.prefill_attention and engine.decode_attention "
+                       "to match engine.kv_dtype={} or be omitted", kv_dtype);
+        return 2;
+      }
+      if (kv_dtype == "fp8") prefill_attention = decode_attention = kv_dtype;
+    }
+    if (world > 1 && arch == dgpp::ModelArchitecture::Dory) {
       try {
         dgpp::dory_validate_world(world);
       } catch (const std::exception& e) {
@@ -4233,15 +4246,26 @@ int main(int argc, char** argv) {
       return 1;
     }
     const std::string family_name = std::string(family->name());
-    if (family_name == "hy_v4_flash" &&
-        ((bf16_weights != "checkpoint" && bf16_weights != "bf12") ||
-         dgpp::bf16_residency() == dgpp::Bf16Residency::Bf12AndBf16 ||
-         dense_weights != "checkpoint" || ngram_table != "resident")) {
-      DGPP_LOG_ERROR("Hy4.1-flash requires engine.bf16_weights=checkpoint or bf12, engine.dense_weights=checkpoint "
-                     "and engine.ngram_table=resident");
-      return 2;
-    }
-    if (family_name == "hy_v4_flash") {
+    if (auto* hy = dynamic_cast<Hy41Family*>(family.get())) {
+      if ((bf16_weights != "checkpoint" && bf16_weights != "bf12") ||
+          dgpp::bf16_residency() == dgpp::Bf16Residency::Bf12AndBf16 ||
+          dense_weights != "checkpoint" || !ngram_table_model.empty()) {
+        DGPP_LOG_ERROR(
+            "Hy4.1-flash requires engine.bf16_weights=checkpoint or bf12, "
+            "engine.dense_weights=checkpoint and the checkpoint's own Engram tables");
+        return 2;
+      }
+      if (prefill_attention != kv_dtype || decode_attention != kv_dtype) {
+        DGPP_LOG_ERROR("Hy4.1-flash attention settings disagree with the native KV format");
+        return 2;
+      }
+      DGPP_LOG_INFO("serve: Hy4.1-flash native attention prefill={}, decode={}, KV={}",
+                    prefill_attention, decode_attention, kv_dtype);
+      hy->cfg.mmap_engram = ngram_table == "mmap";
+      if (hy->cfg.mmap_engram && (!hy->cfg.nvfp4_experts || world != 1)) {
+        DGPP_LOG_ERROR("Hy4.1-flash engine.ngram_table=mmap requires one rank and NVFP4 experts");
+        return 2;
+      }
       if (draft_head != "exact" || mtp_head != "checkpoint") {
         DGPP_LOG_ERROR("Hy4.1-flash DFly requires the exact checkpoint head before logit correction");
         return 2;
@@ -4250,8 +4274,10 @@ int main(int argc, char** argv) {
         DGPP_LOG_ERROR("Hy4.1-flash DFly requires greedy draft proposals and no lookup tail");
         return 2;
       }
-      DGPP_LOG_INFO("serve: Hy4.1-flash weight residency {}, DFly proposals {}",
-                    dgpp::bf16_residency_name(dgpp::bf16_residency()), mtp ? mtp_depth : 0);
+      DGPP_LOG_INFO(
+          "serve: Hy4.1-flash weight residency {}, experts {}, Engram {}, DFly proposals {}",
+          dgpp::bf16_residency_name(dgpp::bf16_residency()),
+          hy->cfg.nvfp4_experts ? "NVFP4" : "BF16", ngram_table, mtp ? mtp_depth : 0);
     }
     if (mtp) family->configure_mtp_depth(mtp_depth);
     // The Dory family's two keys (docs/dory_plan.md D1, D2) and its two
@@ -4349,15 +4375,15 @@ int main(int argc, char** argv) {
     DGPP_LOG_INFO("serve: decode rows {} ({} slot(s) x {} row(s) per request, floor {}, the {} family's cap {})",
                   decode_rows, max_concurrency, graph_rows_per_request, dgpp::kDecodeRows, family->name(),
                   family->decode_rows_cap());
-    if (prefill_attention != "bf16" && std::string(family->name()) != "qwen3_5" &&
+    if (prefill_attention != "bf16" && family_name != "hy_v4_flash" && family_name != "qwen3_5" &&
         !qwen4_family(family->name())) {
-      DGPP_LOG_ERROR("serve: engine.prefill_attention {} requires Qwen3.5 or Qwen3.8-Flash-Next "
-                     "with an fp8 K/V pool; the {} family has no such form",
+      DGPP_LOG_ERROR("serve: engine.prefill_attention {} requires Hy4.1-flash or supported Qwen "
+                     "with an fp8 K/V pool, got {}",
                      prefill_attention, family->name());
       return 2;
     }
-    if (decode_attention != "bf16" && !qwen4_family(family->name())) {
-      DGPP_LOG_ERROR("serve: engine.decode_attention {} requires Qwen3.8-Flash-Next or Qwen4-35B-A3B; got {}",
+    if (decode_attention != "bf16" && family_name != "hy_v4_flash" && !qwen4_family(family->name())) {
+      DGPP_LOG_ERROR("serve: engine.decode_attention {} requires Hy4.1-flash, Qwen3.8-Flash-Next or Qwen4-35B-A3B, got {}",
                     decode_attention, family->name());
       return 2;
     }
@@ -4377,11 +4403,14 @@ int main(int argc, char** argv) {
     if (std::string(family->name()) != "glm5" && std::string(family->name()) != "glm_moe_dsa" &&
         std::string(family->name()) != "mimo_v2" && std::string(family->name()) != "flint" &&
         std::string(family->name()) != "ergo" && !nemochonk_family(family_name) &&
-        std::string(family->name()) != "qwen3_5" && !qwen4_family(family->name()) && kv_dtype != "bf16")
-      DGPP_LOG_WARN("serve: --kv-dtype {} applies to the GLM-5.3 latent caches, the MiMo-V2, Flint and Ergo K/V caches "
-                    "and the Qwen3.5 / Qwen3.8-Flash-Next K/V pools only; the {} caches stay bf16",
-                    kv_dtype, family->name());
-    if (!qwen4_family(family->name()) && ngram_table != "resident")
+        std::string(family->name()) != "qwen3_5" && family_name != "hy_v4_flash" &&
+        !qwen4_family(family->name()) && kv_dtype != "bf16")
+      DGPP_LOG_WARN(
+          "serve: --kv-dtype {} applies to the GLM-5.3 and Hy4.1-flash latent caches, the MiMo-V2, "
+          "Flint and Ergo K/V caches "
+          "and the Qwen3.5 / Qwen3.8-Flash-Next K/V pools only; the {} caches stay bf16",
+          kv_dtype, family->name());
+    if (!qwen4_family(family->name()) && family_name != "hy_v4_flash" && ngram_table != "resident")
       DGPP_LOG_WARN("serve: --ngram-table {} applies to the Qwen n-gram table only; the {} family has none",
                     ngram_table, family->name());
     if (prefill_fp8_per_tensor && std::string(family->name()) != "qwen3_5") {

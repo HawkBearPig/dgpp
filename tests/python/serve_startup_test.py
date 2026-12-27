@@ -144,17 +144,27 @@ class ServeStartupTest(unittest.TestCase):
                     self.assertIn("enable one or the other" if contradiction else
                                   "all capacity knobs must be >= 1", result.stdout)
 
-    def run_world(self, settings, head_modes=None, nvme_bindings=None):
+    def run_world(self, settings, head_modes=None, nvme_bindings=None, hy41=None):
         with socket.socket() as listener:
             listener.bind(("127.0.0.1", 0))
             port = listener.getsockname()[1]
         with tempfile.TemporaryDirectory(prefix="dgpp-startup-") as directory:
             # The invalid local HTTP capacity ends every rank after the handshake,
             # before checkpoint access, CUDA initialization or RDMA setup.
-            common = [self.binary, "--checkpoint-dir", str(Path(directory) / "unused"),
+            checkpoint = directory if hy41 is not None else str(Path(directory) / "unused")
+            common = [self.binary, "--checkpoint-dir", checkpoint,
                       "--world", str(len(settings)), "--journal-port", str(port),
                       "--fabric-port", "0", "--max-connections", "0",
                       "--rendezvous-timeout-ms", "5000"]
+            if hy41 is not None:
+                fixture = Path(__file__).parents[1] / "data/hy41_tiny_config.json"
+                (Path(directory) / "config.json").write_bytes(fixture.read_bytes())
+                config = Path(directory) / "cluster.json"
+                engine, flags = hy41
+                config.write_text(json.dumps({"model": "unused/model",
+                                              "nodes": ["127.0.0.1"] * len(settings),
+                                              "engine": engine}))
+                common += ["--config", str(config), "--model", "", *flags]
             env = {**os.environ, "CUDA_VISIBLE_DEVICES": "", "DGPP_LOG_LEVEL": "info"}
             processes, files = [], []
             try:
@@ -200,6 +210,39 @@ class ServeStartupTest(unittest.TestCase):
                     process.wait(timeout=5)
                 for output in files:
                     output.close()
+
+    def test_hy41_native_attention_follows_effective_kv_on_every_rank(self):
+        for dtype, engine, flags in (
+                ("bf16", {}, []),
+                ("fp8", {"kv_dtype": "fp8"}, []),
+                ("fp8", {"kv_dtype": "bf16"}, ["--kv-dtype", "fp8"]),
+                ("fp8", {"kv_dtype": "fp8", "prefill_attention": "fp8",
+                         "decode_attention": "fp8"}, [])):
+            with self.subTest(engine=engine, flags=flags):
+                logs = self.run_world([(8, None)] * 2, hy41=(engine, flags))
+                for log in logs:
+                    self.assertIn(f"kvdt={dtype}", log)
+                    self.assertIn(f"pfattn={dtype} dcattn={dtype}", log)
+                    self.assertNotIn("settings override", log)
+
+    def test_hy41_conflicting_attention_precision_is_rejected(self):
+        with tempfile.TemporaryDirectory(prefix="dgpp-hy41-attention-") as directory:
+            root = Path(directory)
+            fixture = Path(__file__).parents[1] / "data/hy41_tiny_config.json"
+            (root / "config.json").write_bytes(fixture.read_bytes())
+            cluster = root / "cluster.json"
+            for key in ("prefill_attention", "decode_attention"):
+                for kv, arithmetic in (("fp8", "bf16"), ("bf16", "fp8")):
+                    with self.subTest(key=key, kv=kv):
+                        cluster.write_text(json.dumps({"model": "unused/model", "world_size": 1,
+                                                       "engine": {"kv_dtype": kv, key: arithmetic}}))
+                        result = subprocess.run(
+                            [self.binary, "--config", str(cluster), "--model", "",
+                             "--checkpoint-dir", directory, "--memory-plan"],
+                            env={**os.environ, "CUDA_VISIBLE_DEVICES": ""},
+                            text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=10)
+                        self.assertEqual(result.returncode, 2, result.stdout)
+                        self.assertIn(f"match engine.kv_dtype={kv}", result.stdout)
 
     def test_nvme_reuse_binding_is_selected_by_rank_zero(self):
         binding = "0123456789abcdef"

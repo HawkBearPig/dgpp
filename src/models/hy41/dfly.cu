@@ -20,6 +20,7 @@
 #include "models/hy41/dfly.hpp"
 #include "models/hy41/overlap.hpp"
 #include "models/hy41/projections.hpp"
+#include "models/hy41/verify.hpp"
 
 namespace dgpp::hy41 {
 namespace {
@@ -30,6 +31,13 @@ constexpr int scan_blocks(int vocab) {
 struct Candidate {
   float score;
   int id;
+};
+
+// The tail excludes the winning entry, in units of its exponential.
+// Keeping it separately avoids cancellation on very confident drafts.
+struct Summary {
+  Candidate best;
+  float second, tail, base, other;
 };
 
 struct Scratch {
@@ -48,6 +56,7 @@ struct Scratch {
   float *logits, *scores;
   int32_t* winners;
   Candidate* candidates;
+  Summary* summaries;
 
   Scratch(const Hy41TextConfig& c, int world, int batch, uint8_t* data = nullptr) : base(data) {
     if (batch < 1 || batch > 65535 || c.dfly_depth < 1 || c.dfly_depth > 7 || world < 1 ||
@@ -74,7 +83,17 @@ struct Scratch {
     low = take<B>(size_t(batch) * c.dfly_rank);
     winners = take<int32_t>(batch);
     scores = take<float>(batch);
-    candidates = take<Candidate>(size_t(batch) * scan_blocks(c.vocab_size / world));
+    const size_t blocks = scan_blocks(c.vocab_size / world);
+    const size_t scan = used;
+    candidates = take<Candidate>(batch * blocks);
+    if (c.nvfp4_experts && VerifyPolicy::enabled(world, batch, c.dfly_depth)) {
+      const size_t end = used;
+      used = scan;
+      summaries = take<Summary>(blocks);
+      used = std::max(end, used);
+    } else {
+      summaries = nullptr;
+    }
     table = take<B>(dflash2_topk_table_elems(batch, 1, world));
   }
 };
@@ -280,6 +299,90 @@ __device__ Candidate warp_best(Candidate x) {
   return x;
 }
 
+__device__ Summary empty_summary() {
+  return {{-CUDART_INF_F, 0x7fffffff}, -CUDART_INF_F, 0.f, -CUDART_INF_F, -CUDART_INF_F};
+}
+
+__device__ Summary combine(Summary a, Summary b) {
+  if (better(a.best, b.best).id == b.best.id) {
+    const auto tmp = a;
+    a = b;
+    b = tmp;
+  }
+  if (b.best.id == 0x7fffffff) return a;
+  a.second = fmaxf(a.second, b.best.score);
+  a.tail += (1.f + b.tail) * __expf(b.best.score - a.best.score);
+  a.other = fmaxf(a.other, fmaxf(b.base, b.other));
+  return a;
+}
+
+__device__ Summary warp_summary(Summary x) {
+#pragma unroll
+  for (int j = 16; j; j >>= 1) {
+    const auto peer = [=](auto v) { return __shfl_xor_sync(0xffffffff, v, j); };
+    x = combine(x, {{peer(x.best.score), peer(x.best.id)}, peer(x.second), peer(x.tail),
+                    peer(x.base), peer(x.other)});
+  }
+  return x;
+}
+
+// Same canonical winner and BF16 rounding as corrected_best. The
+// additional statistics are gathered in the same vocabulary read.
+__global__ void scalar_scan(const float* logits, const B* delta, int vocab, Summary* blocks) {
+  dgpp_pdl_wait();
+  __shared__ Summary local[threads / 32];
+  const int lane = threadIdx.x % 32;
+  Summary x = empty_summary();
+  for (int j = blockIdx.x * threads + threadIdx.x; j < vocab; j += gridDim.x * threads) {
+    const float base = f(b(logits[j]));
+    const float score = f(b(base + f(delta[j])));
+    x = combine(x, {{score, j}, -CUDART_INF_F, 0.f, base, -CUDART_INF_F});
+  }
+  x = warp_summary(x);
+  if (!lane) local[threadIdx.x / 32] = x;
+  __syncthreads();
+  if (threadIdx.x < 32) {
+    x = warp_summary(lane < threads / 32 ? local[lane] : empty_summary());
+    if (!lane) blocks[blockIdx.x] = x;
+  }
+}
+
+// Disjoint rank slots in the existing BF16 fold. Four scores are
+// already BF16. Round the tail once per shard. The token occupies
+// three exact base-64 digits as in dflash2_topk_stage.
+constexpr int kSummaryWords = 8;
+__global__ void scalar_stage(const Summary* blocks, int count, int rank, int vocab, B* table) {
+  dgpp_pdl_wait();
+  const int lane = threadIdx.x;
+  const Summary x = warp_summary(lane < count ? blocks[lane] : empty_summary());
+  const int id = x.best.id + rank * vocab;
+  const float words[] = {x.best.score, x.second, x.tail, x.base, x.other,
+                         float(id & 63), float((id >> 6) & 63), float(id >> 12)};
+  table[lane] = lane / kSummaryWords == rank ? b(words[lane % kSummaryWords]) : 0;
+}
+
+__global__ void scalar_publish(const B* table, const int64_t* anchors, const int32_t* req_ids,
+                               int step, int32_t* winners, int32_t* dst, float* gaps,
+                               DraftEvidence* evidence) {
+  dgpp_pdl_wait();
+  if (threadIdx.x) return;
+  Summary x = empty_summary();
+  float second = -CUDART_INF_F;
+#pragma unroll
+  for (int r = 0; r < 4; ++r) {
+    const B* row = table + r * kSummaryWords;
+    const int id = int(f(row[5])) + (int(f(row[6])) << 6) + (int(f(row[7])) << 12);
+    const float score = f(row[0]);
+    second = fmaxf(second, fminf(x.best.score, score));
+    x = combine(x, {{score, id}, f(row[1]), f(row[2]), f(row[3]), f(row[4])});
+  }
+  const int slot = req_ids[0] * VerifyPolicy::kDepth + step;
+  winners[0] = x.best.id;
+  dst[step] = anchors[0] > 0 ? x.best.id : -1;
+  gaps[slot] = anchors[0] > 0 ? x.best.score - second : -1.f;
+  evidence[slot] = {x.best.score - x.second, -__logf(fmaxf(x.tail, 1.e-16f)), x.base - x.other};
+}
+
 // A shortlist before correction can drop the true winner. Stream each
 // rank's entire vocabulary exactly once and fold one candidate per rank.
 // The shared target head produces FP32. DFly rounds it to BF16 before
@@ -379,7 +482,7 @@ size_t DFly::workspace_bytes(const Hy41TextConfig& c, int world, int max_batch) 
 void DFly::run(int batch, const int32_t* req_ids, const int64_t* anchors, const int64_t* bonus_ids,
                int32_t* proposals, float* confidence, BoundaryReducer* boundary, bool capture,
                CublasLtGemm& gemm, void* gemm_ws, size_t gemm_ws_bytes, cudaStream_t stream,
-               DecodeOverlap* overlap, float* shard_gaps) {
+               DecodeOverlap* overlap, float* shard_gaps, DraftEvidence* evidence) {
   if (batch < 1 || batch > max_batch_ || !req_ids || !anchors || !bonus_ids || !proposals ||
       !confidence || (world_ > 1 && !boundary))
     throw std::invalid_argument("Hy4.1: missing DFly inputs or collective");
@@ -566,6 +669,17 @@ void DFly::run(int batch, const int32_t* req_ids, const int64_t* anchors, const 
     else
       product(g, lc + "out_proj.weight", s.low, s.delta, batch, vocab, c.dfly_rank);
     const int blocks = scan_blocks(vocab);
+    const bool scalar = capture && world_ == 4 && batch == 1 && depth == 3;
+    if (scalar && evidence && shard_gaps && s.summaries) {
+      constexpr int width = 4 * kSummaryWords;
+      B* table = stage(1, width, s.table);
+      scalar_scan<<<blocks, threads, 0, stream>>>(s.logits + step * vocab, s.delta, vocab, s.summaries);
+      scalar_stage<<<1, 32, 0, stream>>>(s.summaries, blocks, rank_, vocab, table);
+      fold(table, 1, width);
+      scalar_publish<<<1, 32, 0, stream>>>(table, anchors, req_ids, step, s.winners, proposals,
+                                           shard_gaps, evidence);
+      continue;
+    }
     corrected_best<<<dim3(blocks, batch), threads, 0, stream>>>(
         s.logits, s.delta, depth, step, vocab, s.candidates, s.winners, s.scores);
     if (blocks > 1)
@@ -578,7 +692,6 @@ void DFly::run(int batch, const int32_t* req_ids, const int64_t* anchors, const 
       fold(table, 1, digits);
       dflash2_topk_merge(table, batch, 1, world_, s.winners, s.scores, stream);
     }
-    const bool scalar = capture && world_ == 4 && batch == 1 && depth == 3;
     publish<<<(batch + 31) / 32, 32, 0, stream>>>(
         anchors, s.winners, proposals, batch, step, depth, scalar ? table : nullptr, req_ids,
         shard_gaps);

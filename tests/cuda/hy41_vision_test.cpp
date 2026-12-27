@@ -236,6 +236,27 @@ void run() {
               << worst << '\n';
     check(rms < 0.001 && worst < 0.032f, "vision reference mismatch");
   }
+  // The smallest video grid has one cell and one newline. A chunk can
+  // start at the newline, cross a color change and end within a frame.
+  images.clear();
+  for (int i = 0; i < 3; ++i) {
+    const int offset = 2 + 2 * i;
+    images.push_back({offset, 2, 32, 32, std::vector<uint8_t>(32 * 32 * 3, i == 1 ? 255 : 0),
+                      kHy41Patch, 1, {offset}});
+  }
+  const auto clip = encode(2, 6);
+  const auto middle = encode(3, 4);
+  check(std::equal(middle.begin(), middle.end(), clip.begin() + 4 * H), "video chunk boundary");
+  for (int frame = 0; frame < 3; ++frame) {
+    const auto expected = reference(images[frame]);
+    for (int t = 0; t < 2; ++t)
+      for (int b = 0; b < 4; ++b)
+        for (int j = 0; j < H; ++j) {
+          const auto value = clip[((2 * frame + t) * 4 + b) * H + j];
+          check(std::abs(bf16_bits_to_float(value) - expected[t][j]) < 0.032f,
+                "independent video frame projection");
+        }
+  }
 }
 }  // namespace
 

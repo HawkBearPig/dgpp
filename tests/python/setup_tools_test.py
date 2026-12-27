@@ -9,6 +9,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
@@ -27,9 +28,9 @@ class HubError(Exception):
         self.response = Mock(status_code=status)
 
 
-def fake_hub(snapshot_download):
+def fake_hub(snapshot_download, **modules):
     return patch.dict(sys.modules, {
-        "huggingface_hub": Mock(snapshot_download=snapshot_download),
+        "huggingface_hub": Mock(snapshot_download=snapshot_download, **modules),
         "huggingface_hub.errors": Mock(HfHubHTTPError=HubError),
     })
 
@@ -139,6 +140,86 @@ class SetupToolsTest(unittest.TestCase):
             self.assertEqual(download_model.download("org/model", "commit", self.cache), self.snapshot)
         snapshot_download.assert_called_once_with(repo_id="org/model", revision="commit", cache_dir=str(self.cache),
                                                   max_workers=4, token=None)
+
+    def test_hub_limit_precedence_and_peer_sync(self):
+        self.env_file.write_text(self.env_file.read_text() + "DGPP_HF_LIMIT_MBPS=8\n")
+        with patch.object(download_model, "download", return_value=self.snapshot) as hub, \
+                patch.object(download_model, "sync_snapshot") as sync:
+            self.invoke()
+            hub.assert_called_once_with("org/model", "main", self.cache, token=None, rate=1_000_000)
+            self.assertEqual(sync.call_count, 3)
+            for call in sync.call_args_list:
+                self.assertNotIn("DGPP_HF_LIMIT_MBPS", call.args[2])
+                self.assertFalse(call.kwargs)
+            self.env["DGPP_HF_LIMIT_MBPS"] = "12.5"
+            self.invoke("--local-only")
+            self.assertEqual(hub.call_args.kwargs["rate"], 1_562_500)
+            self.invoke("--limit-mbps", "0", "--local-only")
+            self.assertNotIn("rate", hub.call_args.kwargs)
+
+    def test_hub_limit_applies_to_companions_and_filtered_engram_download(self):
+        base = self.make_engram_snapshots()
+        table = self.cache / "models--org--table/snapshots/v1"
+        table.mkdir(parents=True)
+        shutil.copyfile(self.snapshot / "model.safetensors", table / "table.safetensors")
+        self.env["DGPP_HF_LIMIT_MBPS"] = "100"
+        with patch.dict(os.environ, self.env, clear=True), \
+                patch.object(download_model, "download", side_effect=[self.snapshot, table, base]) as hub:
+            download_model.main(["--model", "org/model", "--ngram-table-model", "org/table",
+                                 "--engram-source", "org/base", "--limit-mbps", "2.5"])
+        self.assertEqual([c.kwargs["rate"] for c in hub.call_args_list], [312_500] * 3)
+        self.assertEqual(set(hub.call_args.kwargs["allow_patterns"]), cluster_doctor.ENGRAM_FILES)
+
+    def test_invalid_hub_limit_stops_before_download_and_is_ignored_offline(self):
+        with patch.object(download_model, "download") as hub, patch.object(download_model, "sync_snapshot"):
+            for value in ("-1", "inf", "nan", "1e-8", "slow"):
+                with self.subTest(value=value), self.assertRaisesRegex(ValueError, "--limit-mbps"):
+                    self.invoke("--limit-mbps", value)
+            self.env["DGPP_HF_LIMIT_MBPS"] = "invalid"
+            with self.assertRaisesRegex(ValueError, "DGPP_HF_LIMIT_MBPS"):
+                self.invoke()
+            self.invoke("--sync-only")
+            self.invoke("--verify-only", "--local-only")
+            hub.assert_not_called()
+
+    def test_hub_workers_share_one_clock_and_retry_charges_new_bytes_once(self):
+        constants = SimpleNamespace(HF_HUB_DISABLE_XET=False, HF_HUB_ENABLE_HF_TRANSFER=True,
+                                    DOWNLOAD_CHUNK_SIZE=10 * 1024 * 1024, MAX_HTTP_DOWNLOAD_SIZE=50_000_000_000)
+
+        def http_get(url, temp_file, *, resume_size=0):
+            self.assertEqual(temp_file.tell(), resume_size)
+            temp_file.write(b"abcd")
+            if url == "retry" and not resume_size:
+                files.http_get(url=url, temp_file=temp_file, resume_size=4)
+
+        files = SimpleNamespace(http_get=http_get)
+
+        def snapshot_download(**kwargs):
+            self.assertTrue(constants.HF_HUB_DISABLE_XET)
+            self.assertFalse(constants.HF_HUB_ENABLE_HF_TRANSFER)
+            self.assertEqual(constants.DOWNLOAD_CHUNK_SIZE, 10)
+            with self.assertRaisesRegex(ValueError, "50 GB.*Xet.*--limit-mbps 0"):
+                files.http_get("oversize", io.BytesIO(), expected_size=50_000_000_001)
+            output = io.BytesIO()
+            files.http_get("retry", output)
+            self.assertEqual(output.getvalue(), b"abcdabcd")
+            files.http_get("other", io.BytesIO())
+            files.http_get("after-read", io.BytesIO())
+            files.http_get("after-idle", io.BytesIO())
+            raise OSError("interrupted")
+
+        with fake_hub(snapshot_download, constants=constants, file_download=files), \
+                patch.object(download_model, "time") as clock:
+            # Three simultaneous writes, a 1 ms read after those finish, then a stall.
+            clock.monotonic.side_effect = [0, 0, 0, 0.013, 10]
+            with self.assertRaisesRegex(OSError, "interrupted"):
+                download_model.download("org/model", "main", self.cache, rate=1000)
+            delays = [round(c.args[0], 6) for c in clock.sleep.call_args_list]
+            self.assertEqual(delays, [0.004, 0.008, 0.012, 0.003, 0.004])
+        self.assertIs(files.http_get, http_get)
+        self.assertFalse(constants.HF_HUB_DISABLE_XET)
+        self.assertTrue(constants.HF_HUB_ENABLE_HF_TRANSFER)
+        self.assertEqual(constants.DOWNLOAD_CHUNK_SIZE, 10 * 1024 * 1024)
 
     def test_token_file_overrides_hub_defaults_for_standalone_download(self):
         token_file = self.root / "head/.hf_token"

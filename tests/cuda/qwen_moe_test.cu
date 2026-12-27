@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -760,6 +761,120 @@ DGPP_TEST(qwen_moe_prefill_chain_matches_the_oracle_on_the_tp2_grid) {
 
 DGPP_TEST(qwen_moe_prefill_chain_matches_the_oracle_on_the_tp4_grid) {
   prefill_chain_on_slice_grid(256, 160, 32, /*tokens=*/40, 600);
+}
+
+// Exercise the production row widths with enough repeated routes to
+// hit both singleton and paired tiles, including the wide prefill path.
+DGPP_TEST(qwen_moe_nvfp4_warp_order_preserves_every_reader) {
+  constexpr int H = 2560, E = 16, K = 10, T = 160;
+  const auto stream = test_stream();
+  const auto x = random_bf16_normal(112, T * H, 0.1f);
+  const auto gate = random_bf16_normal(113, E * H, 0.04f);
+  DevBuf dx(x.size() * 2), router(gate.size() * 2), output(T * H * 4);
+  dx.upload(x.data(), x.size() * 2);
+  router.upload(gate.data(), gate.size() * 2);
+  const auto* input = static_cast<const uint16_t*>(dx.p);
+  auto* out = static_cast<float*>(output.p);
+  for (int inter : {320, 640}) {
+    const auto cfg = SharedExpertMoeLayer::routed_config(H, inter, E, K, true);
+    const size_t bytes = size_t(H) * inter / 2;
+    DevBuf codes(E * 3 * bytes), blocks(E * 3 * bytes / 8), globals(E * 3 * sizeof(float));
+    std::vector<uint8_t> payload(E * 3 * bytes), scales(payload.size() / 8);
+    std::vector<float> global(E * 3);
+    uint32_t state = 42;
+    auto byte = [&] {
+      state = state * 1664525u + 1013904223u;
+      return uint8_t(state >> 24);
+    };
+    for (auto& b : payload) b = byte();
+    for (auto& b : scales) b = 24 + byte() % 20;
+    for (auto& g : global) g = 4.f + float(byte()) / 64.f;
+    codes.upload(payload.data(), payload.size());
+    blocks.upload(scales.data(), scales.size());
+    globals.upload(global.data(), global.size() * sizeof(float));
+    std::vector<dgpp::Fp4Matrix> matrices;
+    for (int i = 0; i < 3 * E; ++i) {
+      const bool down = i % 3 == 2;
+      matrices.push_back({static_cast<uint8_t*>(codes.p) + i * bytes,
+                          static_cast<uint8_t*>(blocks.p) + i * (bytes / 8),
+                          static_cast<float*>(globals.p) + i, down ? H : inter, down ? inter : H});
+    }
+    dgpp::MoeWeights w;
+    w.router_gate = static_cast<uint16_t*>(router.p);
+    w.experts_fp4 = matrices.data();
+    dgpp::MoeLayer layer(w, cfg, T, 20, 2);
+    layer.prepare_graph_table(0, stream);
+    if (const auto* mode = std::getenv("DGPP_MOE_W4A4"); mode && *mode == '1') {
+      layer.pack_nvfp4_graph_table(0, stream);
+      require(!layer.warp_packed_nvfp4(), "W4A4 prefill needs original NVFP4 weights");
+      DGPP_CUDA_OK(cudaStreamSynchronize(stream));
+      continue;
+    }
+    auto run = [&](int table_slot) {
+      std::vector<uint32_t> result;
+      auto clear = [&] { DGPP_CUDA_OK(cudaMemsetAsync(out, 0xff, T * H * sizeof(float), stream)); };
+      auto save = [&](int rows) {
+        DGPP_CUDA_OK(cudaStreamSynchronize(stream));
+        const size_t offset = result.size();
+        result.resize(offset + rows * H);
+        output.download(result.data() + offset, rows * H * 4);
+        require(std::none_of(result.begin() + offset, result.end(), [](uint32_t v) { return v == 0xffffffffu; }),
+                "missing routed output");
+        require(std::any_of(result.begin() + offset, result.end(), [](uint32_t v) { return v & 0x7fffffffu; }),
+                "empty routed output");
+      };
+      for (int rows : {1, 2, 4, 5, 10, 15, 20}) {
+        clear();
+        layer.enqueue_decode_f32(input, out, rows, nullptr, stream);
+        save(rows);
+        cudaGraph_t graph;
+        cudaGraphExec_t exec;
+        DGPP_CUDA_OK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+        layer.enqueue_decode_f32(input, out, rows, nullptr, stream, table_slot);
+        DGPP_CUDA_OK(cudaStreamEndCapture(stream, &graph));
+        DGPP_CUDA_OK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+        DGPP_CUDA_OK(cudaGraphLaunch(exec, stream));
+        clear();
+        DGPP_CUDA_OK(cudaGraphLaunch(exec, stream));
+        save(rows);
+        DGPP_CUDA_OK(cudaGraphExecDestroy(exec));
+        DGPP_CUDA_OK(cudaGraphDestroy(graph));
+      }
+      for (int rows : {8, 32, 64, T}) {
+        clear();
+        layer.enqueue_prefill_f32(input, out, rows, nullptr, stream);
+        save(rows);
+      }
+      clear();
+      layer.enqueue_prefill_f32(input, out, T, nullptr, stream, dgpp::MoeExpertKernel::kMma, 2);
+      save(T);
+      return result;
+    };
+    const auto expected = run(0);
+    layer.pack_nvfp4_graph_table(0, stream);
+    layer.pack_nvfp4_graph_table(0, stream);
+    require(layer.warp_packed_nvfp4(), "warp packing was not selected");
+    const auto actual = run(0);
+    const auto diff = std::mismatch(expected.begin(), expected.end(), actual.begin());
+    require(diff.first == expected.end(), "packed NVFP4 mismatch at local width " + std::to_string(inter) +
+            ", concatenated row " + std::to_string((diff.first - expected.begin()) / H));
+    // The draft shares the layer object, but owns a different weight table.
+    DevBuf draft_codes(payload.size()), draft_scales(scales.size());
+    draft_codes.upload(payload.data(), payload.size());
+    draft_scales.upload(scales.data(), scales.size());
+    auto draft = matrices;
+    for (size_t i = 0; i < draft.size(); ++i) {
+      draft[i].payload = static_cast<uint8_t*>(draft_codes.p) + i * bytes;
+      draft[i].scales = static_cast<uint8_t*>(draft_scales.p) + i * (bytes / 8);
+    }
+    auto raw = w;
+    raw.experts_fp4 = draft.data();
+    layer.rebind(raw);
+    layer.prepare_graph_table(1, stream);
+    require(!layer.warp_packed_nvfp4() && run(1) == expected, "raw table inherited packed order");
+    layer.rebind(w);
+    require(layer.warp_packed_nvfp4() && run(0) == expected, "packed order lost on rebind");
+  }
 }
 
 int main() { return dgpp::test::run_all(); }

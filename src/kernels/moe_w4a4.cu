@@ -136,15 +136,19 @@ __device__ __forceinline__ float swiglu_bf16(uint16_t gb, uint16_t ub, float lim
 // the single-group kernel's, so a row's codes do not depend on the mapping.
 constexpr int kGroupsPerThread = 2;
 template <bool kSwiglu, bool kQwen = false>
-__global__ void quantize_rows_nvfp4_kernel(const uint16_t* __restrict__ x, size_t x_stride, int rows, int k,
-                                           uint8_t* __restrict__ codes, size_t code_stride,
-                                           uint8_t* __restrict__ scales, size_t scale_stride,
-                                           float* __restrict__ gs, float static_gs,
-                                           const float* __restrict__ static_gs_dev,
-                                           const uint16_t* __restrict__ up = nullptr, float limit = 0.f) {
+__global__ void quantize_rows_nvfp4_kernel(const uint16_t* __restrict__ x, size_t x_stride,
+                                           int rows, int k, uint8_t* __restrict__ codes,
+                                           size_t code_stride, uint8_t* __restrict__ scales,
+                                           size_t scale_stride, float* __restrict__ gs,
+                                           float static_gs, const float* __restrict__ static_gs_dev,
+                                           const uint16_t* __restrict__ up = nullptr,
+                                           float limit = 0.f,
+                                           const MoeSegment* last_segment = nullptr) {
   dgpp_pdl_wait();
   const int row = blockIdx.x;
   if (row >= rows) return;
+  if constexpr (kSwiglu)
+    if (last_segment && row >= last_segment->row0 + last_segment->rows) return;
   const int groups = k / 16;
   float v[kGroupsPerThread][16];
   float gmax[kGroupsPerThread];
@@ -235,19 +239,59 @@ __device__ __forceinline__ void store_pair(uint16_t* p, float a, float b) {
 }
 __device__ __forceinline__ void store_pair(float* p, float a, float b) { *reinterpret_cast<float2*>(p) = make_float2(a, b); }
 
-template <typename OutT, int kStages, int kBM, int kNT = 1>
+// One CTA owns the same 64 rows in both representations. A barrier
+// separates the last read of the checkpoint layout from the first write
+// to the packed layout. No second copy of the expert bank is needed.
+template <class Word, int WordsPerStep>
+__global__ void pack_expert_plane(Word* plane, int inter, int latent) {
+  dgpp_pdl_wait();
+  const int matrix = blockIdx.y;
+  const int n = matrix % 3 == 2 ? latent : inter;
+  if (blockIdx.x * 64 >= n) return;
+  const int k = matrix % 3 == 2 ? inter : latent;
+  const int steps = k / 128, words = 64 * steps * WordsPerStep;
+  plane += (size_t(matrix) * n / 64 + blockIdx.x) * words;
+  extern __shared__ __align__(16) uint8_t scratch[];
+  auto* tile = reinterpret_cast<Word*>(scratch);
+  for (int j = threadIdx.x; j < words; j += blockDim.x) {
+    const int row = j / (steps * WordsPerStep);
+    const int step = j / WordsPerStep % steps;
+    tile[(step * 64 + row) * WordsPerStep + j % WordsPerStep] = plane[j];
+  }
+  __syncthreads();
+  for (int j = threadIdx.x; j < words; j += blockDim.x) plane[j] = tile[j];
+}
+
+// The wide prefill CTA spans two consecutive 64-column weight tiles.
+// The generic grouped kernel still consumes row-major weights.
+template <bool Packed, int Bytes>
+__device__ __forceinline__ size_t weight_offset(int row, size_t stride, int stage) {
+  if constexpr (Packed)
+    return (row / 64) * 64 * stride + (stage * 64 + row % 64) * Bytes;
+  return row * stride + stage * Bytes;
+}
+
+template <typename OutT, int kStages, int kBM, int kNT = 1, bool Compact = false>
 __global__ __launch_bounds__(w4a4::kThreads, 2) void moe_grouped_w4a4_kernel(
     const uint8_t* __restrict__ a_codes, size_t a_code_stride, const uint8_t* __restrict__ a_scales,
     size_t a_scale_stride, const float* __restrict__ a_gs, const int32_t* __restrict__ act_rows,
     const MoeSegment* __restrict__ segs, const MoeExpertView* __restrict__ views, int which,
-    OutT* __restrict__ out, size_t out_stride, int n, int k, int m_tiles) {
+    OutT* __restrict__ out, size_t out_stride, int n, int k, int m_tiles,
+    const MoeTile* tiles = nullptr, const int32_t* tile_count = nullptr) {
   dgpp_pdl_wait();
   using namespace w4a4;
   using TL = Tile<kBM>;
   constexpr size_t kACodesT = TL::a_codes, kAScalesT = TL::a_scales, kSlotT = TL::slot;
   extern __shared__ __align__(16) uint8_t smem[];
-  const MoeSegment seg = segs[blockIdx.y];
-  const int m_tile = static_cast<int>(blockIdx.x) % m_tiles;
+  if constexpr (Compact) {
+    if (blockIdx.y >= *tile_count) return;
+    // Two z planes for the gate/up pair. Down has just one.
+    which += blockIdx.z;
+    out += blockIdx.z * n;
+  }
+  const auto tile =
+      Compact ? tiles[blockIdx.y] : MoeTile{int(blockIdx.y), (int(blockIdx.x) % m_tiles) * kBM};
+  const MoeSegment seg = segs[tile.seg];
   // kNT consecutive n-tiles per CTA: one cp.async ring runs across
   // the tiles, so a short-k GEMM (the down projection, k = 320: 2.5 stages a
   // tile) pays its pipeline prologue once per CTA, and each tile's epilogue
@@ -257,7 +301,7 @@ __global__ __launch_bounds__(w4a4::kThreads, 2) void moe_grouped_w4a4_kernel(
   const int t0 = n_group * kNT;
   const int tiles_here = min(kNT, n_tiles_total - t0);
   if (tiles_here <= 0) return;
-  const int m0 = m_tile * kBM;
+  const int m0 = tile.m0;
   if (m0 >= seg.rows) return;
   const int m_rows = min(kBM, seg.rows - m0);
   const MoeExpertView v = views[seg.expert * 3 + which];
@@ -307,7 +351,8 @@ __global__ __launch_bounds__(w4a4::kThreads, 2) void moe_grouped_w4a4_kernel(
     const int s = f % stages;
     const int n0 = (t0 + f / stages) * BN;
     const bool bs_ok = n0 + bs_row < n;
-    const uint8_t* b_scale_src = v.fp4_scales + static_cast<size_t>(bs_ok ? n0 + bs_row : 0) * w_scale_stride;
+    const size_t bs_offset =
+        weight_offset<Compact, 8>(bs_ok ? n0 + bs_row : 0, w_scale_stride, s);
     uint8_t* base = slot_ptr(slot);
     const int kb0 = s * (BK / 2);  // code byte offset of this stage
     const int kg0 = s * (BK / 16); // scale group offset
@@ -324,7 +369,8 @@ __global__ __launch_bounds__(w4a4::kThreads, 2) void moe_grouped_w4a4_kernel(
       const int gn = n0 + row;
       const int gb = kb0 + chunk * 16;
       const int in = gn < n ? max(0, min(16, k / 2 - gb)) : 0;
-      const uint8_t* src = v.payload + static_cast<size_t>(gn < n ? gn : 0) * w_code_stride + gb;
+      const size_t offset = weight_offset<Compact, 64>(gn < n ? gn : 0, w_code_stride, s);
+      const uint8_t* src = v.payload + offset + chunk * 16;
       cp_async(base + kACodesT + row * kRowBytes + chunk * 16, in > 0 ? src : v.payload, 16, in);
     }
     if (tid < kBM) {
@@ -335,7 +381,7 @@ __global__ __launch_bounds__(w4a4::kThreads, 2) void moe_grouped_w4a4_kernel(
       const int gg = kg0 + bs_half * 4;
       const int in = bs_ok ? max(0, min(4, k / 16 - gg)) : 0;
       cp_async(base + kACodesT + kBCodes + kAScalesT + bs_row * kAScaleBytes + bs_half * 4,
-               in > 0 ? b_scale_src + gg : v.fp4_scales, 4, in);
+               in > 0 ? v.fp4_scales + bs_offset + bs_half * 4 : v.fp4_scales, 4, in);
     }
   };
 
@@ -438,16 +484,18 @@ __global__ __launch_bounds__(w4a4::kThreads, 2) void moe_grouped_w4a4_kernel(
   cp_wait<0>();
 }
 
-
 // Aligned dense decode. A warp owns 16 columns and all live rows. Three
-// stages for a block of 64 columns fit in 34 KiB even at M=64. The grid's
-// second axis groups the independent gate and up projections, so a TP4
-// shard supplies 156 blocks even at a single token. Preserve the grouped
-// kernel's exact k64 accumulator chain and epilogue.
-template <int M>
-__global__ void __launch_bounds__(128, 2) dense_w4a4_decode_kernel(
-    const uint8_t* __restrict__ codes, const uint8_t* __restrict__ scales, const float* __restrict__ gs,
-    const MoeExpertView* __restrict__ views, uint16_t* out, uint16_t* up, int m, int n, int k) {
+// stages for a block of 64 columns fit in 34 KiB even at M=64. The dense
+// layout uses grid.y for the gate/up pair. The routed layout uses grid.y
+// for occupied tiles and grid.z for the pair. Both stream contiguous
+// 4 KiB code and 512-byte scale tiles in the same order.
+// Both preserve the grouped kernel's k64 accumulator chain and epilogue.
+template <int M, bool Routed = false, typename Out = uint16_t>
+__global__ void __launch_bounds__(128, 2)
+    dense_w4a4_decode_kernel(const uint8_t* __restrict__ codes, const uint8_t* __restrict__ scales,
+                             const float* __restrict__ gs, const MoeExpertView* __restrict__ views,
+                             Out* out, Out* up, int m, int n, int k, MoeW4a4Tiles list = {},
+                             const int32_t* gather = nullptr) {
   dgpp_pdl_wait();
   constexpr int stages = 3, stride = 80, N = 64, groups = M / 16;
   constexpr int slot = (M + N) * (stride + 8);
@@ -455,7 +503,20 @@ __global__ void __launch_bounds__(128, 2) dense_w4a4_decode_kernel(
   const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
   const int q = lane / 4, t = lane % 4, row = lane % 8, half = lane / 8;
   const int first = blockIdx.x * N;
-  const auto w = views[blockIdx.y];
+  int first_row = 0, which = blockIdx.y;
+  if constexpr (Routed) {
+    if (blockIdx.y >= *list.count) return;
+    const MoeTile tile = list.tiles[blockIdx.y];
+    const MoeSegment seg = list.segments[tile.seg];
+    first_row = seg.row0 + tile.m0;
+    m = min(M, seg.rows - tile.m0);
+    which = 3 * seg.expert + (gather ? blockIdx.z : 2);
+  }
+  const auto src_row = [&](int r) {
+    const int i = first_row + r;
+    return Routed && gather ? gather[i] : i;
+  };
+  const auto w = views[which];
   const float inv = 1.f / *w.fp4_global;
   const int code_stride = k / 2, scale_stride = k / 16, steps = k / 128;
   auto issue = [&](int s) {
@@ -464,22 +525,26 @@ __global__ void __launch_bounds__(128, 2) dense_w4a4_decode_kernel(
     for (int i = 0; i < 2; ++i) {
       const int col = tid / 4 + i * 32;
       const int off = t * 16;
-      cp_async(dst + (M + col) * stride + off,
-               w.payload + first * code_stride + s * 4096 + col * 64 + off, 16, 16);
+      const int offset = first * code_stride + s * 4096 + col * 64;
+      cp_async(dst + (M + col) * stride + off, w.payload + offset + off, 16, 16);
     }
 #pragma unroll
     for (int i = 0; i < M; i += 32) {
       const int r = tid / 4 + i;
       if (r < M) {
         const int off = t * 16;
-        cp_async(dst + r * stride + off, codes + (r < m ? r : 0) * code_stride + s * 64 + off, 16, r < m ? 16 : 0);
+        cp_async(dst + r * stride + off,
+                 codes + (r < m ? src_row(r) : 0) * code_stride + s * 64 + off, 16, r < m ? 16 : 0);
       }
     }
     auto* sd = dst + (M + N) * stride;
-    if (tid < N)
-      cp_async(sd + (M + tid) * 8, w.fp4_scales + first * scale_stride + s * 512 + tid * 8, 8, 8);
+    if (tid < N) {
+      const int offset = first * scale_stride + s * 512 + tid * 8;
+      cp_async(sd + (M + tid) * 8, w.fp4_scales + offset, 8, 8);
+    }
     if (tid < M)
-      cp_async(sd + tid * 8, scales + (tid < m ? tid : 0) * scale_stride + s * 8, 8, tid < m ? 8 : 0);
+      cp_async(sd + tid * 8, scales + (tid < m ? src_row(tid) : 0) * scale_stride + s * 8, 8,
+               tid < m ? 8 : 0);
   };
   float acc[groups][2][4] = {};
 #pragma unroll
@@ -517,8 +582,10 @@ __global__ void __launch_bounds__(128, 2) dense_w4a4_decode_kernel(
     for (int h = 0; h < 2; ++h) {
       const int r = i * 16 + q + 8 * h;
       if (r >= m) continue;
-      const float scale = gs[r] * inv;
-      auto* dst = (blockIdx.y ? up : out) + r * n + first + warp * 16 + t * 2;
+      const float scale = gs[src_row(r)] * inv;
+      const int stride_out = Routed && gather ? 2 * n : n;
+      auto* dst = ((Routed ? blockIdx.z : blockIdx.y) ? up : out) +
+                  size_t(first_row + r) * stride_out + first + warp * 16 + t * 2;
 #pragma unroll
       for (int j = 0; j < 2; ++j)
         store_pair(dst + j * 8, acc[i][j][2 * h] * scale, acc[i][j][2 * h + 1] * scale);
@@ -709,10 +776,11 @@ void launch_quantize_rows_nvfp4(const uint16_t* x, size_t x_stride, int rows, in
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
-void launch_swiglu_quantize_rows_nvfp4(const uint16_t* gate, const uint16_t* up, size_t stride, int rows, int k,
-                                       float limit, uint8_t* codes, uint8_t* scales, float* gs,
-                                       cudaStream_t stream, float static_gs, const float* static_gs_dev,
-                                       bool qwen_rounding) {
+void launch_swiglu_quantize_rows_nvfp4(const uint16_t* gate, const uint16_t* up, size_t stride,
+                                       int rows, int k, float limit, uint8_t* codes,
+                                       uint8_t* scales, float* gs, cudaStream_t stream,
+                                       float static_gs, const float* static_gs_dev,
+                                       bool qwen_rounding, const MoeSegment* last_segment) {
   if (rows <= 0) return;
   if (k % 64 != 0 || k / 16 > 1024 * kGroupsPerThread)
     throw std::invalid_argument("swiglu quantize nvfp4: k % 64, <= 32768");
@@ -720,13 +788,13 @@ void launch_swiglu_quantize_rows_nvfp4(const uint16_t* gate, const uint16_t* up,
     throw std::invalid_argument("swiglu quantize nvfp4: rows must be 16-byte aligned");
   const int threads = std::min(1024, ((k / 16) + 31) / 32 * 32);
   if (qwen_rounding)
-    quantize_rows_nvfp4_kernel<true, true><<<rows, threads, 0, stream>>>(gate, stride, rows, k, codes,
-                                                                          static_cast<size_t>(k) / 2, scales,
-                                                                          nvfp4_act_scale_stride(k), gs, static_gs, static_gs_dev, up, limit);
+    quantize_rows_nvfp4_kernel<true, true><<<rows, threads, 0, stream>>>(
+        gate, stride, rows, k, codes, static_cast<size_t>(k) / 2, scales, nvfp4_act_scale_stride(k),
+        gs, static_gs, static_gs_dev, up, limit, last_segment);
   else
-    quantize_rows_nvfp4_kernel<true><<<rows, threads, 0, stream>>>(gate, stride, rows, k, codes,
-                                                                    static_cast<size_t>(k) / 2, scales,
-                                                                    nvfp4_act_scale_stride(k), gs, static_gs, static_gs_dev, up, limit);
+    quantize_rows_nvfp4_kernel<true><<<rows, threads, 0, stream>>>(
+        gate, stride, rows, k, codes, static_cast<size_t>(k) / 2, scales, nvfp4_act_scale_stride(k),
+        gs, static_gs, static_gs_dev, up, limit, last_segment);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
@@ -820,6 +888,59 @@ void launch_moe_grouped_w4a4_f32(const uint8_t* codes, const uint8_t* scales, co
                      stream);
 }
 
+void pack_tiled_w4a4_experts(uint8_t* codes, uint8_t* scales, int experts, int inter, int latent,
+                            cudaStream_t stream) {
+  const int width = std::max(inter, latent);
+  if (!codes || !scales || experts < 1 || experts > 65535 / 3 || inter <= 0 || inter % 128 ||
+      latent <= 0 || latent % 128 || width > 1536)
+    throw std::invalid_argument("tiled W4A4: unsupported expert pack geometry");
+  const dim3 grid(width / 64, 3 * experts);
+  pack_expert_plane<uint4, 4><<<grid, 256, 64 * width / 2, stream>>>(
+      reinterpret_cast<uint4*>(codes), inter, latent);
+  DGPP_CUDA_OK(cudaGetLastError());
+  pack_expert_plane<uint2, 1><<<grid, 256, 64 * width / 16, stream>>>(
+      reinterpret_cast<uint2*>(scales), inter, latent);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+
+template <typename Out>
+static void launch_tiled_w4a4(const uint8_t* codes, const uint8_t* scales, const float* gs,
+                              const int32_t* gather, MoeW4a4Tiles list, const MoeExpertView* views,
+                              Out* out, int n, int k, cudaStream_t stream) {
+  if (!list.tiles || !list.count || !list.segments || list.capacity < 1 || list.capacity > 65535 ||
+      n <= 0 || n % 64 || k <= 0 || k % 128)
+    throw std::invalid_argument("tiled W4A4: invalid route list or dimensions");
+  const int planes = gather ? 2 : 1;
+  if (list.height == 16) {
+    const dim3 grid(n / 64, list.capacity, planes);
+    dense_w4a4_decode_kernel<16, true, Out><<<grid, 128, 0, stream>>>(
+        codes, scales, gs, views, out, gather ? out + n : nullptr, 0, n, k, list, gather);
+  } else if (list.height == 128) {
+    constexpr size_t bytes = w4a4::smem_bytes_bm<2, 128>();
+    const dim3 grid((n + 127) / 128, list.capacity, planes);
+    moe_grouped_w4a4_kernel<Out, 2, 128, 1, true><<<grid, w4a4::kThreads, bytes, stream>>>(
+        codes, k / 2, scales, k / 16, gs, gather, list.segments, views, gather ? 0 : 2, out,
+        size_t(planes) * n, n, k, 1, list.tiles, list.count);
+  } else {
+    throw std::invalid_argument("tiled W4A4: unsupported tile height");
+  }
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+
+void launch_moe_tiled_w4a4_gate_up(const uint8_t* codes, const uint8_t* scales, const float* gs,
+                                   const int32_t* gather, MoeW4a4Tiles tiles,
+                                   const MoeExpertView* views, uint16_t* out, int n, int k,
+                                   cudaStream_t stream) {
+  if (!gather) throw std::invalid_argument("tiled W4A4: missing gate/up gather");
+  launch_tiled_w4a4(codes, scales, gs, gather, tiles, views, out, n, k, stream);
+}
+
+void launch_moe_tiled_w4a4_down(const uint8_t* codes, const uint8_t* scales, const float* gs,
+                                MoeW4a4Tiles tiles, const MoeExpertView* views, float* out, int n,
+                                int k, cudaStream_t stream) {
+  launch_tiled_w4a4(codes, scales, gs, nullptr, tiles, views, out, n, k, stream);
+}
+
 void launch_dense_w4a4_decode(const uint8_t* codes, const uint8_t* scales, const float* gs,
                               const MoeExpertView* views, uint16_t* out, uint16_t* up,
                               int m, int n, int k, cudaStream_t stream) {
@@ -827,7 +948,8 @@ void launch_dense_w4a4_decode(const uint8_t* codes, const uint8_t* scales, const
     throw std::invalid_argument("dense w4a4 decode: unsupported dimensions");
   const dim3 grid(n / 64, up ? 2 : 1);
   auto run = [&]<int M>() {
-    dense_w4a4_decode_kernel<M><<<grid, 128, 0, stream>>>(codes, scales, gs, views, out, up, m, n, k);
+    dense_w4a4_decode_kernel<M, false, uint16_t>
+        <<<grid, 128, 0, stream>>>(codes, scales, gs, views, out, up, m, n, k);
   };
   if (m <= 16) run.template operator()<16>();
   else if (m <= 32) run.template operator()<32>();

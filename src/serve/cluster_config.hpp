@@ -235,6 +235,10 @@ struct ClusterConfig {
     // Flash-Next QSA decode arithmetic over its fp8 pool. Independent of
     // prefill_attention so either phase can retain bf16 compute.
     std::string decode_attention = "bf16";
+    // Hy4.1 derives both phases from the KV format after CLI overrides.
+    // Preserve explicit choices so a conflicting request gets a diagnostic.
+    bool prefill_attention_set = false;
+    bool decode_attention_set = false;
     // The packed expert GEMM's form and companions (2026-09-30; every
     // serving switch is a config key — no environment variable selects a
     // kernel). All bitwise the default chain.

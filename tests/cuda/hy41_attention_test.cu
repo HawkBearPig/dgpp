@@ -5,10 +5,12 @@
 #include <array>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <numeric>
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "common/cuda_check.hpp"
@@ -23,6 +25,37 @@ constexpr int H = 128;
 
 void check(bool ok, const std::string& message) {
   if (!ok) throw std::runtime_error(message);
+}
+
+// A correct cache layout alone would still allow a path that expands
+// E4M3 on every read. Inspect the actual target and DFly dispatch too.
+void check_native_fp8(cudaGraph_t graph, bool fused_query, bool window_values) {
+  size_t count = 0;
+  DGPP_CUDA_OK(cudaGraphGetNodes(graph, nullptr, &count));
+  std::vector<cudaGraphNode_t> nodes(count);
+  DGPP_CUDA_OK(cudaGraphGetNodes(graph, nodes.data(), &count));
+  bool native = false, encoded = false, values = false;
+  for (auto node : nodes) {
+    cudaGraphNodeType type;
+    DGPP_CUDA_OK(cudaGraphNodeGetType(node, &type));
+    if (type != cudaGraphNodeTypeKernel) continue;
+    cudaKernelNodeParams params{};
+    DGPP_CUDA_OK(cudaGraphKernelNodeGetParams(node, &params));
+    const char* name = nullptr;
+    DGPP_CUDA_OK(cudaFuncGetName(&name, params.func));
+    if (std::strstr(name, "encode_queries")) encoded = true;
+    if (std::strstr(name, "fp8_window_values_kernel")) values = true;
+    if (std::strstr(name, "fp8_mla_kernel")) {
+      native = true;
+    } else {
+      check(!std::strstr(name, "mla_kernel") && !std::strstr(name, "window_qk_kernel") &&
+                !std::strstr(name, "window_pv_kernel"),
+            "BF16 attention on an FP8 cache");
+    }
+  }
+  check(native, "missing native FP8 attention");
+  check(encoded == !fused_query, "unexpected FP8 query conversion dispatch");
+  check(values == window_values, "unexpected FP8 window value dispatch");
 }
 
 template <class T>
@@ -47,6 +80,40 @@ float bf(float x) {
 }
 using Position = std::array<int32_t, 4>;
 using Vec = std::array<float, H>;
+using Latent = std::array<float, 512>;
+
+// Independent E4M3FN oracle. Search the finite positive values, break
+// exact halfway cases toward the even code and restore the sign bit.
+float quantize(Latent& row, int width, uint8_t* codes = nullptr) {
+  static const auto values = [] {
+    std::array<float, 127> v{};
+    for (int i = 0; i <= 126; ++i)
+      v[i] = i < 8 ? std::ldexp(float(i), -9) : std::ldexp(float(8 + i % 8), i / 8 - 10);
+    return v;
+  }();
+  float peak = 0;
+  for (int d = 0; d < width; ++d) peak = std::max(peak, std::abs(row[d]));
+  const float scale = peak ? peak / 448.f : 1.f;
+  const float gain = peak ? 448.f / peak : 1.f;
+  for (int d = 0; d < width; ++d) {
+    const float x = std::abs(row[d]) * gain;
+    int code = int(std::lower_bound(values.begin(), values.end(), x) - values.begin());
+    if (code > 126) {
+      code = 126;
+    } else if (code) {
+      const float left = x - values[code - 1], right = values[code] - x;
+      if (left < right || (left == right && (code & 1))) --code;
+    }
+    if (codes) codes[d] = uint8_t(code | (std::signbit(row[d]) ? 128 : 0));
+    row[d] = std::copysign(values[code] * scale, row[d]);
+  }
+  return scale;
+}
+
+struct Snapshot {
+  std::vector<uint8_t> cache;
+  std::vector<int32_t> ids;
+};
 
 // Check exact agreement with the row-independent chain used by decode.
 // Both the 64-column tails and inactive stride columns are covered.
@@ -103,15 +170,16 @@ struct Fixture {
     weights.addresses.emplace("self_attn." + name, data.get());
   }
 
-  Fixture(bool sparse, bool big, bool image, bool equal)
+  Fixture(bool sparse, bool big, bool image, bool equal, bool fp8, int window_heads)
       : layer(sparse ? 0 : 2),
-        heads(big ? (sparse ? 8 : 16) : 4),
+        heads(big ? (sparse ? 8 : window_heads) : 4),
         latent(big ? 512 : 128),
         prior(big ? 511 : 3),
         blocks(big ? 36 : 4),
         indexed(sparse),
         images(image),
         ties(equal) {
+    cfg.fp8_kv = fp8;
     cfg.hidden_size = cfg.q_lora_rank = H;
     cfg.kv_lora_rank = latent;
     cfg.num_attention_heads = cfg.swa_num_attention_heads = heads;
@@ -129,7 +197,11 @@ struct Fixture {
     matrix("q_a_proj", H, H, identity);
     norm("q_a_layernorm", H);
     matrix("kv_a_proj_with_mqa", latent + 64, H, identity);
-    norm("kv_a_layernorm", latent);
+    // Put the maximum in the last quarter of the 512-wide row. Repeated
+    // identity projections alone would hide a partial-row scale reduction.
+    std::vector<B> gamma(latent);
+    for (int i = 0; i < latent; ++i) gamma[i] = float_to_bf16_bits(kv_gain(i));
+    add("kv_a_layernorm.weight", gamma);
     matrix("q_b_proj", heads * 256, H, [](int i) { return (i * 7 + i / 256) % H; }, 0.5f);
     matrix("kv_b_proj", heads * 448, latent,
            [&](int i) { return (i % 448 * 13 + i / 448 * 5) % latent; });
@@ -184,6 +256,60 @@ struct Fixture {
     add_rows(2, big ? (sparse ? 2056 : 520) : 73);
     input.resize(pos.size() * H);
     for (auto& x : input) x = float_to_bf16_bits((int(rng() % 17) - 8) / 8.f);
+    // A real zero row needs scale one. An unused cache slot stays untouched.
+    std::fill_n(input.begin(), H, B(0));
+    input[H] = float_to_bf16_bits(8.f);
+    input[H + 1] = float_to_bf16_bits(-0x1p-15f);
+  }
+
+  float kv_gain(int d) const { return 1.f - float((latent - 1 - d) / H) * 0.125f; }
+
+  void prepare_kv(const Vec& z, Latent& kv) const {
+    for (int d = 0; d < latent; ++d) kv[d] = bf(z[d % H] * kv_gain(d));
+    if (cfg.fp8_kv) quantize(kv, latent);
+  }
+
+  size_t latent_bytes() const {
+    return (cfg.fp8_kv ? latent + sizeof(float) : latent * sizeof(B)) + 64 * sizeof(B);
+  }
+
+  // Use BF16 output bytes for the pre-quantization value and the exact
+  // rotation (GPU sincosf). The expanded attention oracle below computes
+  // its own normalized latents, rotations and visible groups from inputs.
+  void verify_pages(const Snapshot& reference, const std::vector<uint8_t>& actual) const {
+    const size_t index_bytes = indexed ? kBlock * H * sizeof(B) : 0;
+    const size_t src_row = (latent + 64) * sizeof(B), dst_row = latent + 64 * sizeof(B);
+    const size_t src_page = kBlock * src_row + index_bytes;
+    const size_t dst_page = kBlock * (dst_row + sizeof(float)) + index_bytes;
+    check(reference.cache.size() == blocks * src_page && actual.size() == blocks * dst_page,
+          "FP8 page layout");
+    std::vector<uint8_t> expected(actual.size());
+    if (indexed)
+      for (int page = 0; page < blocks; ++page)
+        std::memcpy(expected.data() + (page + 1) * dst_page - index_bytes,
+                    reference.cache.data() + (page + 1) * src_page - index_bytes, index_bytes);
+    for (int row = 0; row < int(pos.size()); ++row) {
+      if (pos[row] < 0) continue;
+      const int page = tables[reqs[row] * blocks + pos[row] / kBlock];
+      const int slot = int(pos[row] % kBlock);
+      const auto* src = reference.cache.data() + page * src_page + slot * src_row;
+      auto* dst = expected.data() + page * dst_page;
+      auto* codes = dst + slot * dst_row;
+      std::array<B, 512> raw;
+      std::memcpy(raw.data(), src, latent * sizeof(B));
+      Latent values;
+      for (int i = 0; i < latent; ++i) values[i] = bf16_bits_to_float(raw[i]);
+      const float scale = quantize(values, latent, codes);
+      std::memcpy(codes + latent, src + latent * sizeof(B), 64 * sizeof(B));
+      std::memcpy(dst + kBlock * dst_row + slot * sizeof(float), &scale, sizeof(float));
+    }
+    const auto diff = std::mismatch(expected.begin(), expected.end(), actual.begin());
+    if (diff.first != expected.end()) {
+      const size_t off = diff.first - expected.begin();
+      throw std::runtime_error(
+          "FP8 page " + std::to_string(off / dst_page) + " byte " + std::to_string(off % dst_page) +
+          " expected " + std::to_string(*diff.first) + " got " + std::to_string(*diff.second));
+    }
   }
 
   Position position(int row) const {
@@ -209,22 +335,33 @@ struct Fixture {
   }
 
   void compare_expanded(int row, const Position& coords, const std::vector<Vec>& x,
-                        const std::vector<Vec>& z,
+                        const std::vector<Vec>& z, const std::vector<Latent>& kv,
                         const std::vector<std::array<float, 64>>& key_tail,
                         const std::vector<int>& visible, const B* out, double& err,
                         double& norm) const {
-    // Direct dot products over expanded K and V. The denominator contains
-    // the sink but its value is zero. Rounding the probabilities and
-    // absorbing the expansion matrices introduces small output errors.
+    const double before = err, energy = norm;
+    // Keep the BF16 expanded-key calculation. FP8 quantizes Q after
+    // absorption, so form that product independently before the dot.
+    // Both references use exact probabilities over dequantized values,
+    // including the sink's mass in the denominator.
     for (int h = 0; h < heads; ++h) {
       std::array<float, 256> q;
       for (int i = 0; i < 256; ++i) q[i] = 0.5f * z[row][(i * 7 + h) % H];
       rotate(q.data() + 192, coords);
+      Latent absorbed{};
+      if (cfg.fp8_kv) {
+        for (int i = 0; i < 192; ++i) absorbed[(i * 13 + h * 5) % latent] += q[i];
+        for (int i = 0; i < latent; ++i) absorbed[i] = bf(absorbed[i]);
+        quantize(absorbed, latent);
+      }
       double sum = std::exp(0.5 * (h - heads / 2));
       std::vector<double> odds;
       for (int t : visible) {
         double dot = 0;
-        for (int i = 0; i < 192; ++i) dot += q[i] * z[t][(i * 13 + h * 5) % H];
+        if (cfg.fp8_kv)
+          dot = std::inner_product(absorbed.begin(), absorbed.begin() + latent, kv[t].begin(), 0.f);
+        else
+          for (int i = 0; i < 192; ++i) dot += q[i] * kv[t][(i * 13 + h * 5) % latent];
         for (int i = 0; i < 64; ++i) dot += q[i + 192] * key_tail[t][i];
         odds.push_back(std::exp(dot / 16));
         sum += odds.back();
@@ -233,7 +370,7 @@ struct Fixture {
         const int d = i * 31 % 256;
         double value = 0;
         for (size_t t = 0; t < visible.size(); ++t)
-          value += odds[t] * z[visible[t]][((d + 192) * 13 + h * 5) % H];
+          value += odds[t] * kv[visible[t]][((d + 192) * 13 + h * 5) % latent];
         const float gate = x[row][(d * 3 + h * 17) % H];
         const double expected = bf(bf(float(value / sum)) * bf(1.f / (1.f + std::exp(-gate))));
         const double delta = bf16_bits_to_float(out[i]) - expected;
@@ -241,10 +378,16 @@ struct Fixture {
         norm += expected * expected;
       }
     }
+    // The PV product rounds its probabilities to E4M3. Check individual
+    // rows too, so long-context errors cannot hide in a short-prefix norm.
+    if (cfg.fp8_kv)
+      check(err - before <= 0.15 * 0.15 * (norm - energy) + 1e-12,
+            "FP8 attention error at row " + std::to_string(row));
   }
 
   void verify(const std::vector<B>& out, const std::vector<int32_t>& ids) const {
     std::vector<Vec> x(pos.size()), z(pos.size()), pooled(pos.size());
+    std::vector<Latent> kv(pos.size());
     std::vector<std::array<float, 64>> key_tail(pos.size());
     double err = 0, norm = 0;
     for (int row = 0; row < int(pos.size()); ++row) {
@@ -256,6 +399,7 @@ struct Fixture {
       for (int i = 0; i < H; ++i) x[row][i] = bf16_bits_to_float(input[row * H + i]);
       const float inv = inverse(x[row]);
       for (int i = 0; i < H; ++i) z[row][i] = bf(x[row][i] * inv);
+      prepare_kv(z[row], kv[row]);
       std::copy_n(x[row].begin(), 64, key_tail[row].begin());
       rotate(key_tail[row].data(), row);
       if (indexed && p % 4 == 3) {
@@ -316,13 +460,14 @@ struct Fixture {
       }
       if (p > 80 && p % 128 != 0 && p < (indexed ? 2046 : 510)) continue;
 
-      compare_expanded(row, position(row), x, z, key_tail, visible, out.data() + row * H, err,
+      compare_expanded(row, position(row), x, z, kv, key_tail, visible, out.data() + row * H, err,
                        norm);
     }
     const double rel = std::sqrt(err / norm);
-    std::printf("%s latent %d heads %d rows %zu mrope %d ties %d relative L2 %.7f\n",
-                indexed ? "sparse" : "window", latent, heads, pos.size(), images, ties, rel);
-    check(rel < 0.012, "MLA vs expanded output");
+    std::printf("%s %s latent %d heads %d rows %zu mrope %d ties %d relative L2 %.7f\n",
+                cfg.fp8_kv ? "FP8" : "BF16", indexed ? "sparse" : "window", latent, heads,
+                pos.size(), images, ties, rel);
+    check(rel < (cfg.fp8_kv ? 0.06 : 0.012), "MLA vs expanded output");
   }
 
   // Two positive keys straddle the 8,192-group selector tiles. All other
@@ -341,10 +486,17 @@ struct Fixture {
     map.copy(order);
     x.copy(std::vector<B>(H, float_to_bf16_bits(1.f)));
     DGPP_CUDA_OK(cudaMemsetAsync(cache.p, 0, pages * page, stream));
+    std::vector<float> scales;
+    if (cfg.fp8_kv) {
+      scales.assign(pages * kBlock, 1.f);
+      const size_t bytes = kBlock * sizeof(float);
+      DGPP_CUDA_OK(cudaMemcpy2DAsync(cache.p + kBlock * latent_bytes() - bytes, page, scales.data(),
+                                     bytes, bytes, pages, cudaMemcpyHostToDevice, stream));
+    }
     const B positive = float_to_bf16_bits(1.f);
     for (int group : {8192, 16398}) {
       const size_t offset =
-          order[group / 16] * page + sizeof(B) * (64 * (latent + 64) + group % 16 * 128);
+          order[group / 16] * page + kBlock * latent_bytes() + sizeof(B) * (group % 16 * 128);
       DGPP_CUDA_OK(
           cudaMemcpyAsync(cache.p + offset, &positive, sizeof(B), cudaMemcpyHostToDevice, stream));
     }
@@ -387,11 +539,13 @@ struct Fixture {
 
     const int base = int(pos.size());
     std::vector<Vec> x(base + batch * max_depth), z(x.size());
+    std::vector<Latent> kv(x.size());
     std::vector<std::array<float, 64>> key_tail(x.size());
     auto prepare = [&](int i, const B* values, const Position& coords) {
       for (int d = 0; d < H; ++d) x[i][d] = bf16_bits_to_float(values[d]);
       const float scale = inverse(x[i]);
       for (int d = 0; d < H; ++d) z[i][d] = bf(x[i][d] * scale);
+      prepare_kv(z[i], kv[i]);
       std::copy_n(x[i].begin(), 64, key_tail[i].begin());
       rotate(key_tail[i].data(), coords);
     };
@@ -436,8 +590,8 @@ struct Fixture {
             const Position text{rp, rp, rp, rp + 1};
             prepare(base + r, flat.data() + r * H, text);
             visible.push_back(base + r);
-            compare_expanded(base + r, text, x, z, key_tail, visible, actual.data() + r * H, err,
-                             norm);
+            compare_expanded(base + r, text, x, z, kv, key_tail, visible, actual.data() + r * H,
+                             err, norm);
           }
         }
       };
@@ -457,6 +611,7 @@ struct Fixture {
       DGPP_CUDA_OK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
       run();
       DGPP_CUDA_OK(cudaStreamEndCapture(stream, &graph));
+      if (cfg.fp8_kv) check_native_fp8(graph, latent == 512 && batch * depth <= 16, false);
       DGPP_CUDA_OK(cudaGraphInstantiate(&exec, graph, 0));
       DGPP_CUDA_OK(cudaGraphLaunch(exec, stream));
       DGPP_CUDA_OK(cudaStreamSynchronize(stream));
@@ -473,11 +628,14 @@ struct Fixture {
       DGPP_CUDA_OK(cudaGraphDestroy(graph));
     }
     const double rel = std::sqrt(err / norm);
-    std::printf("DFly latent %d depths 1..7 mrope %d relative L2 %.7f\n", latent, images, rel);
-    check(rel < 0.012, "draft vs expanded history and scratch");
+    std::printf("DFly %s latent %d depths 1..7 mrope %d relative L2 %.7f\n",
+                cfg.fp8_kv ? "FP8" : "BF16", latent, images, rel);
+    check(rel < (cfg.fp8_kv ? 0.06 : 0.012), "draft vs expanded history and scratch");
   }
 
-  void run() {
+  Snapshot run(const Snapshot* reference = nullptr) {
+    check(cache_bytes(cfg, layer) == latent_bytes() + (indexed ? H * sizeof(B) : 0),
+          "cache bytes per token");
     const int rows = int(pos.size()), groups = indexed ? prior : 0;
     const size_t bytes = cache_bytes(cfg, layer) * blocks * kBlock;
     Device<uint8_t> cache(bytes), scratch(attention_bytes(cfg, 1, rows, blocks * kBlock));
@@ -509,8 +667,22 @@ struct Fixture {
     launch(0, rows);
     DGPP_CUDA_OK(cudaStreamSynchronize(stream));
     const auto cold = y.read(input.size());
-    const auto ids = selected.read(size_t(rows) * groups);
-    const auto states = cache.read(bytes);
+    auto ids = selected.read(size_t(rows) * groups);
+    auto states = cache.read(bytes);
+    if (reference) {
+      check(ids == reference->ids, "FP8 changed sparse selection");
+      verify_pages(*reference, states);
+      // Cover scalar decode, speculative verification and both sides
+      // of the query conversion and window prefill dispatch boundary.
+      for (int n : {1, 2, 3, 4, 16, 17, 65}) {
+        cudaGraph_t graph;
+        DGPP_CUDA_OK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+        launch(0, n);
+        DGPP_CUDA_OK(cudaStreamEndCapture(stream, &graph));
+        check_native_fp8(graph, latent == 512 && n <= 16, !indexed && latent == 512 && n > 16);
+        DGPP_CUDA_OK(cudaGraphDestroy(graph));
+      }
+    }
     verify(cold, ids);
     if (groups) {
       for (int row = 0; row < rows; ++row) {
@@ -648,8 +820,14 @@ struct Fixture {
             "fork output vs cold");
     }
     DGPP_CUDA_OK(cudaStreamDestroy(stream));
+    return {std::move(states), std::move(ids)};
   }
 };
+
+void compare_formats(bool sparse, bool big, bool image, bool equal, int window_heads = 16) {
+  const auto reference = Fixture(sparse, big, image, equal, false, window_heads).run();
+  Fixture(sparse, big, image, equal, true, window_heads).run(&reference);
+}
 }  // namespace
 
 int main() {
@@ -659,11 +837,14 @@ int main() {
     verify_prefill<B>(65, 1536, nullptr);
     verify_prefill<B>(257, 3072, nullptr);
     verify_prefill<float>(129, 3456, nullptr);
-    Fixture(true, false, true, false).run();
-    Fixture(false, false, true, false).run();
-    Fixture(true, false, false, true).run();
-    Fixture(true, true, false, false).run();
-    Fixture(false, true, false, false).run();
+    compare_formats(true, false, true, false);
+    compare_formats(false, false, true, false);
+    compare_formats(true, false, false, true);
+    compare_formats(true, true, false, false);
+    compare_formats(false, true, false, false);
+    // Distinct weights and sinks across groups catch an incorrect record stride.
+    compare_formats(false, true, false, false, 32);
+    compare_formats(false, true, false, false, 64);
     return 0;
   } catch (const std::exception& e) {
     std::fprintf(stderr, "hy41_attention_test: %s\n", e.what());

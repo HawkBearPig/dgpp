@@ -32,7 +32,8 @@ size_t DFlySession::device_bytes(const Hy41TextConfig& cfg, int world, int slots
 }
 
 size_t DFlySession::pinned_bytes(const Hy41TextConfig& cfg, int slots) {
-  return size_t(slots) * cfg.dfly_depth * (sizeof(int32_t) + sizeof(float));
+  return size_t(slots) * cfg.dfly_depth *
+         (sizeof(int32_t) + sizeof(float) + (cfg.nvfp4_experts ? sizeof(DraftEvidence) : 0));
 }
 
 DFlySession::DFlySession(const Hy41TextConfig& cfg, int rank, int world, int slots,
@@ -53,6 +54,8 @@ DFlySession::DFlySession(const Hy41TextConfig& cfg, int rank, int world, int slo
   mirror.reset(host);
   shard_gaps = reinterpret_cast<float*>(host + slots * cfg.dfly_depth);
   std::fill_n(shard_gaps, slots * cfg.dfly_depth, -1.f);
+  if (cfg.nvfp4_experts && VerifyPolicy::enabled(world, slots, cfg.dfly_depth))
+    evidence = reinterpret_cast<DraftEvidence*>(shard_gaps + slots * cfg.dfly_depth);
 }
 }  // namespace hy41
 
@@ -66,6 +69,10 @@ const int32_t* Hy41Model::block_drafts_host(int req) const {
 
 const float* Hy41Model::block_gaps_host(int req) const {
   return dfly_ ? dfly_->shard_gaps + req * cfg_.dfly_depth : nullptr;
+}
+
+const hy41::DraftEvidence* Hy41Model::block_evidence_host(int req) const {
+  return dfly_ && dfly_->evidence ? dfly_->evidence + req * cfg_.dfly_depth : nullptr;
 }
 
 bool Hy41Model::dflash2_draft(int req, int64_t bonus, std::vector<int32_t>* drafts) {
@@ -139,7 +146,7 @@ void Hy41Model::capture_dfly(int first, const PickVerdict* verdicts, int count, 
   dflash2_stage_block_batched(verdicts, d_session_pos_ + first, cfg_.dfly_mask_token_id, 1, count,
                               max_context_, d.anchors, d.bonuses, stream_);
   d.draft.run(count, d.order + first, d.anchors, d.bonuses, d.proposals, d.confidence, boundary_,
-              true, gemm_, gemm_ws_, gemm_ws_bytes_, stream_, overlap_.get(), d.shard_gaps);
+              true, gemm_, gemm_ws_, gemm_ws_bytes_, stream_, overlap_.get(), d.shard_gaps, d.evidence);
   dflash2_block_feed_batched(verdicts, d.proposals, depth, count, depth + 1, feeds, stream_);
   dflash2_publish_drafts_batched(d.proposals, d.mirror.get() + first * depth, depth, count,
                                  stream_);

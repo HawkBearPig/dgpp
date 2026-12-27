@@ -9,7 +9,9 @@
 #include "common/cuda_check.hpp"
 #include "kernels/bf12_gemv.cuh"
 #include "kernels/moe_route_tables.hpp"
+#include "kernels/moe_w4a4.hpp"
 #include "kernels/pdl.cuh"
+#include "models/hy41/engram.hpp"
 #include "models/hy41/kernels.hpp"
 #include "models/hy41/overlap.hpp"
 #ifdef DGPP_HY41_CRITICAL
@@ -440,8 +442,32 @@ struct Hash {
   Bf12Matrix packed;
 };
 
+__device__ __forceinline__ size_t hash_row(const Hash& h, TokenPages p, int row, int head,
+                                           int pos) {
+  int64_t id = 0;
+#pragma unroll
+  for (int d = 0; d < 3; ++d) {
+    const int token = pos >= d ? p.ids[physical(p, row, pos - d)] : h.pad;
+    const int v = h.lookup[token >= kLookupSize ? h.pad : token];
+    if (d < 2 || head >= 8) id ^= int64_t(v) * h.multiplier[d];
+  }
+  int idx = id % h.mod[head];
+  if (idx < 0) idx += h.mod[head];
+  return h.base[head] + idx;
+}
+
+__global__ void mapped_indices(Hash h, TokenPages p, int n, int32_t* count, int32_t* indices) {
+  dgpp_pdl_wait();
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i == 0) *count = 16 * n;
+  if (i >= 16 * n) return;
+  const int row = i / 16, pos = p.positions[row];
+  indices[i] = pos < 0 ? -1 : int32_t(hash_row(h, p, row, i % 16, pos));
+}
+
 // One warp owns a 96-wide head. The checkpoint stores the original BF16
 // values. Apply the training graph's per-vector E4M3 round trip on read.
+template <bool Staged>
 __global__ void lookup_kernel(Hash h, TokenPages p, B* out) {
   dgpp_pdl_wait();
   const int row = blockIdx.x;
@@ -452,16 +478,7 @@ __global__ void lookup_kernel(Hash h, TokenPages p, B* out) {
     for (int i = lane; i < 96; i += 32) out[i] = 0;
     return;
   }
-  int64_t id = 0;
-#pragma unroll
-  for (int d = 0; d < 3; ++d) {
-    const int token = pos >= d ? p.ids[physical(p, row, pos - d)] : h.pad;
-    const int v = h.lookup[token >= kLookupSize ? h.pad : token];
-    if (d < 2 || head >= 8) id ^= int64_t(v) * h.multiplier[d];
-  }
-  int idx = id % h.mod[head];
-  if (idx < 0) idx += h.mod[head];
-  const size_t item = h.base[head] + idx;
+  const size_t item = Staged ? size_t(row) * 16 + head : hash_row(h, p, row, head, pos);
   __shared__ __align__(16) B decoded[16][96];
   const B* values;
   if (h.packed.packed) {
@@ -1262,7 +1279,7 @@ bool expand_collapse(Hyper next, const B* x, const B* shared, const B* norm, con
 }
 
 void lookup(const Hy41TextConfig& cfg, const Weights& w, int layer, int rank, int world,
-            TokenPages pages, B* rows, int n, cudaStream_t stream) {
+            TokenPages pages, B* rows, int n, cudaStream_t stream, EngramStage* stage) {
   // np.random.default_rng(10007 * (layer + 1)).integers(
   //     0, np.iinfo(np.int64).max // 120818 // 2, 3, dtype=np.int64) * 2 + 1
   static constexpr int64_t multiplier[4][3] = {{62749575316035, 30426722171175, 18574837598557},
@@ -1278,7 +1295,13 @@ void lookup(const Hy41TextConfig& cfg, const Weights& w, int layer, int rank, in
   std::copy_n(multiplier[layer / 10], 3, h.multiplier);
   h.lookup = reinterpret_cast<const int32_t*>(w["engram_layer.lookup_table"]);
   h.packed = w.companion("engram_layer.multi_head_embedding.embedding.weight");
-  if (!h.packed.packed) h.table = w["engram_layer.multi_head_embedding.embedding.weight"];
+  if (stage) {
+    if (world != 1 || !stage->table || h.packed.packed)
+      throw std::invalid_argument("Hy4.1: invalid mapped Engram table");
+    h.table = stage->rows;
+  } else if (!h.packed.packed) {
+    h.table = w["engram_layer.multi_head_embedding.embedding.weight"];
+  }
   size_t offset = 0;
   for (int i = h.first; i < h.first + h.count; ++i) {
     h.mod[i] = cfg.engram_vocab.at(layer)[i];
@@ -1286,7 +1309,15 @@ void lookup(const Hy41TextConfig& cfg, const Weights& w, int layer, int rank, in
     h.base[i] = offset;
     offset += h.mod[i];
   }
-  lookup_kernel<<<n, 512, 0, stream>>>(h, pages, rows);
+  if (stage) {
+    if (offset > INT32_MAX) throw std::invalid_argument("Hy4.1: Engram row index exceeds int32");
+    mapped_indices<<<(n + 7) / 8, 128, 0, stream>>>(h, pages, n, stage->count, stage->indices);
+    DGPP_CUDA_OK(cudaGetLastError());
+    DGPP_CUDA_OK(cudaLaunchHostFunc(stream, EngramStage::gather, stage));
+    lookup_kernel<true><<<n, 512, 0, stream>>>(h, pages, rows);
+  } else {
+    lookup_kernel<false><<<n, 512, 0, stream>>>(h, pages, rows);
+  }
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
@@ -1319,6 +1350,57 @@ int tile_capacity(int rows, int experts, int top_k) {
   return std::min(total, std::max(small, large));
 }
 
+namespace {
+bool use_route_masks(int rows, int experts, int k) {
+  return experts == 512 && k == 16 && rows >= 9 && rows <= 8192;
+}
+void group_routes(const int32_t* ids, const int64_t* positions, int rows, int k, int experts,
+                  int height, Routes routes, float* partial, cudaStream_t stream, bool masks,
+                  MoeTile* small = nullptr, int32_t* total = nullptr) {
+  if (masks && (rows > height || rows > 64))
+    make_masks(ids, positions, rows, height, routes, partial, stream, small, total);
+  else
+    build_moe_route_tiles(ids, rows, k, experts, positions, routes.gather, routes.slot_row,
+                          routes.segments, height, routes.tiles, routes.tile_count, stream);
+}
+}  // namespace
+
+void routed_nvfp4(const MoeConfig& cfg, int latent, const int64_t* positions, const int32_t* ids,
+                  const float* weights, const MoeExpertView* views, const float* input_scales,
+                  const B* x, B* output, Routes routes, B* activation, float* partial, int rows,
+                  cudaStream_t stream, const DecodeOverlap* pending_router) {
+  const int E = cfg.n_experts, K = cfg.top_k, I = cfg.inter;
+  if (latent <= 0 || latent % 128 || I <= 0 || I % 128 || I > latent || E < 1 || E > 512 || K < 1 ||
+      K > 16 || rows < 1 || rows > 65535 || !views || !input_scales)
+    throw std::invalid_argument("Hy4.1: invalid NVFP4 expert geometry or views");
+  const int slots = rows * K, height = slots < E * 16 ? 16 : 128;
+  const int cap = std::min(slots, moe_tile_list_capacity(E, slots, height));
+  const MoeW4a4Tiles list{routes.segments, routes.tiles, routes.tile_count, cap, height};
+  group_routes(ids, positions, rows, K, E, height, routes, partial,
+               pending_router ? pending_router->router : stream, use_route_masks(rows, E, K));
+
+  // Reuse the BF16 activation area for each quantized input in turn.
+  // The two BF16 projections fit in the FP32 down scratch (I <= latent).
+  const size_t elements = std::max(size_t(rows) * latent, size_t(slots) * I);
+  if (elements / 2 + elements / 16 + sizeof(float) * slots > sizeof(B) * slots * I)
+    throw std::invalid_argument("Hy4.1: NVFP4 activation workspace too small");
+  auto* codes = reinterpret_cast<uint8_t*>(activation);
+  auto* scales = codes + elements / 2;
+  auto* globals = reinterpret_cast<float*>(scales + elements / 16);
+  auto* pair = reinterpret_cast<B*>(partial);
+  launch_quantize_rows_nvfp4(x, latent, rows, latent, codes, scales, globals, stream, 0.f,
+                             input_scales);
+  if (pending_router) pending_router->join(stream);
+  launch_moe_tiled_w4a4_gate_up(codes, scales, globals, routes.gather, list, views, pair, I, latent,
+                                stream);
+  launch_swiglu_quantize_rows_nvfp4(pair, pair + I, 2 * I, slots, I, cfg.swiglu_limit, codes,
+                                    scales, globals, stream, 0.f, input_scales + 1, false,
+                                    routes.segments + E - 1);
+  launch_moe_tiled_w4a4_down(codes, scales, globals, list, views, partial, latent, I, stream);
+  launch_moe_accum_ordered(output, partial, latent, routes.slot_row, ids, weights, -1, rows, K,
+                           latent, stream, positions);
+}
+
 void routed(const MoeConfig& cfg, int latent, const int64_t* positions, const int32_t* ids,
             const float* weights, const B* gate_up, const B* down, const B* x, B* output,
             Routes routes, B* activation, float* partial, int rows, cudaStream_t stream,
@@ -1335,7 +1417,7 @@ void routed(const MoeConfig& cfg, int latent, const int64_t* positions, const in
   const bool tp4 = packed && I == 384 && latent == 1536;
   // The single-block tile builder wins when all rows fit one tile.
   // Above that point, count 32 tokens at a time using bit masks.
-  const bool masks = !tile_rows && E == 512 && K == 16 && rows >= 9 && rows <= 8192;
+  const bool masks = !tile_rows && use_route_masks(rows, E, K);
   const bool mixed = masks && tp4 && rows >= 1280;
   Routes small = routes;
   int32_t* total_count = routes.tile_count;
@@ -1351,12 +1433,8 @@ void routed(const MoeConfig& cfg, int latent, const int64_t* positions, const in
   }
   auto group = [&](int height) {
     const auto routing = pending_router ? pending_router->router : stream;
-    if (masks && (rows > height || rows > 64))
-      make_masks(ids, positions, rows, height, routes, partial, routing,
+    group_routes(ids, positions, rows, K, E, height, routes, partial, routing, masks,
                  mixed ? small.tiles : nullptr, total_count);
-    else
-      build_moe_route_tiles(ids, rows, K, E, positions, routes.gather, routes.slot_row,
-                            routes.segments, height, routes.tiles, routes.tile_count, routing);
     if (pending_router) pending_router->join(stream);
   };
   auto launch = [&]<int M, bool Packed, int Stages = 3, bool Wide = false>() {

@@ -435,6 +435,23 @@ Python directly works in a fresh shell without activation.
 To download a model without a deployment, use `--model ORG/NAME` in place
 of `--config "$CONFIG"`. This uses the configured Hub directory and skips SSH.
 
+To leave room for other connections on a 100 Mbps internet link, try an
+80 Mbps cap (10 MB/s) on Hugging Face downloads.
+
+```bash
+.venv/bin/python scripts/download_model.py --config "$CONFIG" --limit-mbps 80
+```
+
+Set `DGPP_HF_LIMIT_MBPS=80` in `.env` to use that cap on future downloads,
+including those started by `scripts/setup.sh`. The flag overrides the setting.
+Use `--limit-mbps 0` for one unlimited run. Downloads are unlimited by default.
+
+The cap applies to file data across all workers in one invocation, including
+drafts and other companion repositories. Leave headroom for protocol overhead
+and short bursts from network buffering. Peer rsync transfers run at their
+usual speed. Capped downloads use the Hub's HTTP client, which supports
+individual files up to 50 GB. The total checkpoint can be larger.
+
 DeepSeek-V4.1-Flash-1214 also needs an
 [Engram file generated from its tokenizer](model_cards/DeepSeek-V4.1-Flash-1214.md#prepare-the-checkpoint).
 Prepare it once in the active snapshot before serving.

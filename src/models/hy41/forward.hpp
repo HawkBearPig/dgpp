@@ -18,6 +18,7 @@ namespace dgpp {
 namespace hy41 {
 class Vision;
 struct DFlySession;
+class EngramGather;
 
 class Pool : public PagedBlockTable {
  public:
@@ -48,6 +49,7 @@ class Hy41Model : public SessionModel<Hy41Model> {
     const std::vector<ImageInput>* images = nullptr;
   };
   bool supports_images() const { return cfg_.vision; }
+  bool supports_video() const { return supports_images(); }
   ImageTokens image_tokens() const {
     return {cfg_.image_start_token_id, cfg_.image_token_id, cfg_.image_end_token_id};
   }
@@ -106,7 +108,14 @@ class Hy41Model : public SessionModel<Hy41Model> {
   hy41::Pool& pool() { return pool_; }
   const hy41::Pool& pool() const { return pool_; }
   const hy41::Pool& kv_pool() const { return pool_; }
-  LatentFormat kv_format() const { return LatentFormat::kBf16; }
+  LatentFormat kv_format() const { return cfg_.fp8_kv ? LatentFormat::kFp8 : LatentFormat::kBf16; }
+  // The single-rank mapped path records exactly one CPU gather per
+  // Engram layer. Resident worlds retain the kernels-only graph check.
+  size_t session_graph_host_nodes() const {
+    size_t count = 0;
+    for (const auto& layer : weights_) count += bool(layer.mapped_engram);
+    return count;
+  }
   void graph_prepare() {}
   std::vector<cudaGraphNode_t>& graph_completion_nodes() { return completion_nodes_; }
 
@@ -141,6 +150,7 @@ class Hy41Model : public SessionModel<Hy41Model> {
   void session_graph_capture_block_draft_batch(const PickVerdict* verdicts, int count);
   const int32_t* block_drafts_host(int req) const;
   const float* block_gaps_host(int req) const;
+  const hy41::DraftEvidence* block_evidence_host(int req) const;
   const float* dflash2_confidence() const;
 
  private:
@@ -150,6 +160,7 @@ class Hy41Model : public SessionModel<Hy41Model> {
   hy41::Pool pool_;
   CublasLtGemm gemm_;
   std::vector<hy41::Weights> weights_;
+  std::unique_ptr<hy41::EngramGather> mapped_engram_;
   std::unique_ptr<hy41::Vision> vision_;
   std::unique_ptr<hy41::DFlySession> dfly_;
   void capture_dfly(int first, const PickVerdict* verdicts, int count, int64_t* feeds);

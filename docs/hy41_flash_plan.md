@@ -773,8 +773,8 @@ Fifteen of 322 sampled decode steps used the exact gather fallback.
 Images passed color, streaming, multi-image, concurrent and prefix
 tests. Repeating an image that crossed the idle boundary reused
 8,603 of 8,604 positions. A twelve-image history reused 12,925 of
-12,926. Video and deferred tool search remain outside the supported
-request contract. The 262,144-token shared pool was allocated.
+12,926. That run predates [native video support](hy41_flash_text.md#native-video).
+Deferred tool search remains unsupported. The 262,144-token shared pool was allocated.
 No claim is made about fully populating it or running at the
 checkpoint's million-token position limit.
 

@@ -16,6 +16,7 @@
 #include "kernels/moe_launch.hpp"
 #include "kernels/moe_route_tables.hpp"
 #include "kernels/moe_mxfp4.hpp"
+#include "kernels/moe_nvfp4.hpp"
 #include "kernels/mma_gemv.hpp"
 #include "kernels/exl3_gemv.hpp"
 #include "kernels/hadamard32.hpp"
@@ -1287,6 +1288,31 @@ static bool moe_w4a4_opt_in() {
   }();
   return v;
 }
+bool MoeLayer::warp_packed_nvfp4() const {
+  return !packed_nvfp4_tables_.empty() && w_.experts_fp4 &&
+         std::find(packed_nvfp4_tables_.begin(), packed_nvfp4_tables_.end(),
+                   w_.experts_fp4[0].payload) != packed_nvfp4_tables_.end();
+}
+
+void MoeLayer::pack_nvfp4_graph_table(int table_slot, cudaStream_t stream) {
+  // Leave raw consumers (including the optional W4A4 prefill) alone.
+  if (!w_.nvfp4() || w_.mixed() || w_.weight_only_fp4 || has_shared() || moe_w4a4_opt_in() ||
+      fp4_group_of(w_) != kFp4Group || !nvfp4_warp_supported(cfg_.hidden, cfg_.inter, cfg_.top_k))
+    return;
+  if (table_slot < 0 || table_slot >= graph_table_slots_ || !graph_table_ready_[table_slot])
+    throw std::logic_error("MoeLayer: prepare the NVFP4 expert table before packing");
+  const size_t offset = size_t(table_slot) * (cfg_.n_experts + 1) * 3;
+  const auto* payload = w_.experts_fp4[0].payload;
+  if (h_expert_views_graph_[offset].payload != payload)
+    throw std::logic_error("MoeLayer: NVFP4 graph table does not match the current binding");
+  if (warp_packed_nvfp4()) return;
+  check_expert_geometry();
+  const int inter = routed_inter_of(w_, cfg_.n_experts);
+  if (inter != cfg_.inter) throw std::logic_error("MoeLayer: NVFP4 warp packing needs the local width");
+  launch_nvfp4_warp_pack(d_expert_views_graph_ + offset, cfg_.n_experts, cfg_.hidden, inter, stream);
+  packed_nvfp4_tables_.push_back(payload);
+}
+
 // DGPP_MOE_W4A4_DYNAMIC=1: a per-row dynamic activation global instead of
 // the checkpoint's static input_scale (the default, SGLang's form).
 static bool moe_w4a4_static() {
@@ -1383,6 +1409,9 @@ void MoeLayer::grouped_expert_chain(MoeExpertKernel kernel,
   if (packed && !a8w4) throw std::logic_error("MoeLayer: packed rows require native FP8 activations");
   const bool w4a4 = fp4 && !packq && !w_.weight_only_fp4 && fp4_group == kFp4Group &&
                     kernel == MoeExpertKernel::kMma && moe_w4a4_eligible(H, I_r, rows_total);
+  const bool warp_nvfp4 = warp_packed_nvfp4();
+  if (warp_nvfp4 && (kernel != MoeExpertKernel::kMma || shared_seg || w4a4))
+    throw std::logic_error("MoeLayer: incompatible prefill reader for warp-packed NVFP4");
   // The routed experts' own block-scaled prefill chain (engine.prefill_fp8_experts;
   // NOT bitwise the default chain): the loader re-encoded the block-FP8 triples
   // to power-of-two 32x32 scales (loaders/fp8_ue8m0.hpp), the token rows
@@ -1600,7 +1629,9 @@ void MoeLayer::grouped_expert_chain(MoeExpertKernel kernel,
         return;
       launch_moe_grouped_a8w8_bf16(codes, code_stride, scales, scale_stride, d_rows_, sg, ns, mr, d_views_prefill_,
                                    which, out, I_max, n, H, stream);
-    } else if (mma && fp4_w)
+    } else if (warp_nvfp4)
+      launch_nvfp4_warp_mma(hidden, H, d_rows_, sg, ns, mr, split, d_views_prefill_, which, out, I_max, n, H, stream);
+    else if (mma && fp4_w)
       launch_moe_grouped_mma_fp4_bf16(hidden, H, sg, ns, mr, split, d_views_prefill_,
                                       which, out, I_max, n, H, stream, d_rows_, fp4_group);
     else if (mma)
@@ -1684,6 +1715,8 @@ void MoeLayer::grouped_expert_chain(MoeExpertKernel kernel,
       // The shared expert's rows behind the routed ones, bf16 like them.
       launch_moe_grouped_mma_bf16(d_act_, I_max, sg, ns, mr, split, d_views_prefill_, 2,
                                   reinterpret_cast<uint16_t*>(d_down_), H, H, k, stream);
+    else if (warp_nvfp4)
+      launch_nvfp4_warp_mma(d_act_, I_max, nullptr, sg, ns, mr, split, d_views_prefill_, 2, d_down_, H, H, k, stream);
     else if (mma && fp4_w)
       launch_moe_grouped_mma_fp4_f32(d_act_, I_max, sg, ns, mr, split, d_views_prefill_,
                                      2, d_down_, H, H, k, stream, nullptr, fp4_group);
@@ -2083,9 +2116,12 @@ void MoeLayer::enqueue_decode_impl(const uint16_t* hidden, uint16_t* out_bf16,
   // weight loads and expansion across two consecutive slots of a run.
   // The three-route draft needs a longer batch to amortize pairing.
   MoePairKernel pair_kernel = nullptr;
+  const bool warp_nvfp4 = warp_packed_nvfp4();
   if (fp4 && !tiled_mxfp4_ && !slot_shared && tokens >= 2) {
     const int group = fp4_group_of(w_);
-    if (group == kFp4Group || (K == 6 && E == 384) || (K == 3 && E == 128 && tokens >= 20))
+    if (warp_nvfp4)
+      pair_kernel = select_nvfp4_warp_pairs(H, I_r, K);
+    else if (group == kFp4Group || (K == 6 && E == 384) || (K == 3 && E == 128 && tokens >= 20))
       pair_kernel = select_moe_fp4_pairs(tokens, K, H, I_r, group);
   } else if (packq && !slot_shared && !w_.routed_hadamard32()) {
     const auto& gate = w_.experts_packed[0];
@@ -2129,6 +2165,9 @@ void MoeLayer::enqueue_decode_impl(const uint16_t* hidden, uint16_t* out_bf16,
   } else if (pair_kernel) {
     pair_kernel(hidden, d_ids_, order, table, d_slot_act_, d_slot_down_, d_tile_counter_,
                 tokens, cfg_.swiglu_limit, stream);
+  } else if (warp_nvfp4) {
+    launch_nvfp4_warp_slots(hidden, d_ids_, order, table, d_slot_act_, d_slot_down_, d_tile_counter_,
+                            tokens, I_r, cfg_.swiglu_limit, stream);
   } else if (exl3) {
     // The EXL3 chain (kernels/exl3_gemv.hpp): the token rows rotated once
     // per slot by its expert's gate and up suh, gate + up + SwiGLU per

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(dgpp VERSION 0.4.16 LANGUAGES CXX)
+project(dgpp VERSION 0.4.17 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -510,6 +510,7 @@ add_library(dgpp_models_hy41_layers STATIC
   src/models/hy41/dfly.cu
   src/models/hy41/dfly_session.cpp
   src/models/hy41/dfly_taps.cu
+  src/models/hy41/engram.cpp
   src/models/hy41/kernels.cu
   src/models/hy41/projections.cu
   src/models/hy41/forward.cpp
@@ -1138,6 +1139,12 @@ if(DGPP_ENABLE_IBV)
   add_dependencies(dgpp_serve_app dgpp_version)
   target_include_directories(dgpp_serve_app PRIVATE ${CMAKE_BINARY_DIR}/generated)
 
+  # Compare the private attention dispatches on a single GB10 without
+  # loading a checkpoint or interposing on server graphs.
+  add_executable(hy41_kv_bench EXCLUDE_FROM_ALL tools/hy41/kv_bench.cu)
+  target_link_libraries(hy41_kv_bench PRIVATE dgpp_models_hy41_layers)
+  dgpp_set_common(hy41_kv_bench)
+
   # Only these standalone Hy4.1 diagnostics interpose on CUDA graphs.
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     # The diagnostics use the same serving entry point. Compile it
@@ -1318,6 +1325,7 @@ if(DGPP_ENABLE_IBV)
             RENAME lib${_lib}.so.${CUDAToolkit_VERSION_MAJOR})
   endforeach()
   install(PROGRAMS scripts/dgpp-cluster scripts/serve_api_check.py scripts/vision_api_check.py
+                   scripts/minimax_video_api_check.py
                    scripts/vision_prefix_cache_check.py scripts/ring4_fabric.py DESTINATION scripts)
   install(FILES tools/ring4/roce_marker.c DESTINATION tools/ring4)
   install(PROGRAMS tools/dsv41_engram_tables.py DESTINATION tools)
@@ -1337,12 +1345,13 @@ if(DGPP_ENABLE_IBV)
     docs/model_cards/Hy4.1-flash.md
     docs/model_cards/NemoChonk-Nano-95B-A7B-Preview.md DESTINATION docs/model_cards)
   install(FILES docs/muse_glimmer_plan.md docs/deepseek_v41_avifenesh_plan.md
-    docs/hy41_flash_plan.md docs/hy41_attention.md docs/hy41_flash_native.md docs/hy41_flash_text.md docs/hy41_projection.md
+    docs/hy41_flash_plan.md docs/hy41_nvfp4_plan.md docs/hy41_attention.md docs/hy41_flash_native.md docs/hy41_flash_text.md docs/hy41_projection.md
     docs/hy41_speculative.md docs/hy41_execution.md docs/hy41_critical.md docs/hy41_interval.md
     docs/hy41_tiles.md docs/hy41_issue.md docs/hy41_fold.md docs/hy41_opening.md docs/hy41_distributed.md
     docs/hy41_residual_pair.md docs/hy41_expert_reads.md docs/hy41_reader_overlap.md docs/hy41_indexed.md
     docs/nemochonk_nano_plan.md docs/benchmarks.md DESTINATION docs)
-  install(FILES docs/experiments/flash-1214-spark-ds41f.md DESTINATION docs/experiments)
+  install(FILES docs/experiments/flash-1214-spark-ds41f.md
+    docs/experiments/nvfp4-expert-layout.md DESTINATION docs/experiments)
   install(FILES requirements-download.txt LICENSE NOTICE DESTINATION .)
   install(FILES docs/dependencies.md docs/networking.md docs/vision.md DESTINATION docs)
   install(FILES docs/nvme-cache.md docs/configuration.md docs/prefix-cache.md DESTINATION docs)
@@ -2436,6 +2445,21 @@ foreach(_mode smoke reference decode dfly bf12)
   set_tests_properties(hy41_forward_${_mode} PROPERTIES FIXTURES_REQUIRED hy41_fixture RUN_SERIAL TRUE)
 endforeach()
 set_tests_properties(hy41_forward_reference PROPERTIES FIXTURES_REQUIRED "hy41_fixture;hy41_reference")
+set(HY41_NVFP4_FIXTURE ${CMAKE_CURRENT_BINARY_DIR}/hy41_nvfp4_fixture)
+add_test(NAME hy41_nvfp4_fixture COMMAND hy41_forward_test --write-nvfp4-fixture ${HY41_NVFP4_FIXTURE})
+set_tests_properties(hy41_nvfp4_fixture PROPERTIES FIXTURES_SETUP hy41_nvfp4 LABELS "fixture")
+add_test(NAME hy41_nvfp4_generate COMMAND ${DSV41_PYTHON} ${CMAKE_CURRENT_SOURCE_DIR}/tests/cuda/hy41_reference.py ${HY41_NVFP4_FIXTURE})
+set_tests_properties(hy41_nvfp4_generate PROPERTIES FIXTURES_REQUIRED hy41_nvfp4 FIXTURES_SETUP hy41_nvfp4_ref LABELS "fixture")
+foreach(_mode reference decode dfly bf12 decode-fp8 dfly-fp8)
+  add_test(NAME hy41_nvfp4_${_mode} COMMAND hy41_forward_test --${_mode} ${HY41_NVFP4_FIXTURE})
+  set_tests_properties(hy41_nvfp4_${_mode} PROPERTIES FIXTURES_REQUIRED hy41_nvfp4 RUN_SERIAL TRUE LABELS "gpu")
+endforeach()
+add_test(NAME hy41_nvfp4_routes COMMAND hy41_kernels_test --nvfp4 ${HY41_NVFP4_FIXTURE})
+set_tests_properties(hy41_nvfp4_reference hy41_nvfp4_routes PROPERTIES FIXTURES_REQUIRED "hy41_nvfp4;hy41_nvfp4_ref" RUN_SERIAL TRUE)
+set_tests_properties(hy41_nvfp4_reference PROPERTIES FIXTURES_SETUP hy41_nvfp4_native)
+add_test(NAME hy41_nvfp4_stages COMMAND ${DSV41_PYTHON} ${CMAKE_CURRENT_SOURCE_DIR}/tests/cuda/hy41_reference.py ${HY41_NVFP4_FIXTURE} --check-stages)
+set_tests_properties(hy41_nvfp4_stages PROPERTIES FIXTURES_REQUIRED hy41_nvfp4_native)
+
 
 add_executable(flint_forward_test tests/cuda/flint_forward_test.cpp)
 target_include_directories(flint_forward_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/tests/cuda)
@@ -3796,7 +3820,7 @@ foreach(_test IN LISTS DGPP_ALL_TESTS)
   set_tests_properties(${_test} PROPERTIES LABELS "gpu")
 endforeach()
 set_tests_properties(hy41_binding_test PROPERTIES LABELS "host")
-set_tests_properties(hy41_forward_fixture hy41_forward_generate PROPERTIES LABELS "fixture")
+set_tests_properties(hy41_forward_fixture hy41_forward_generate hy41_nvfp4_fixture hy41_nvfp4_generate PROPERTIES LABELS "fixture")
 set_tests_properties(hy41_prompt_test PROPERTIES LABELS "host;checkpoint")
 set_tests_properties(nemochonk_nano_forward_test PROPERTIES LABELS "gpu;checkpoint")
 set_tests_properties(nemochonk_layout_test kernel_sweep_test tokenizer_patterns_test word_cache_test bpe_test unit unit_tests http_server_test nvme_cache_test cache_storage_test serve_test serve_test_wake fabric_serve_test fabric_serve_test_wake scheduler_test shutdown_watchdog_test engine_watchdog_test
