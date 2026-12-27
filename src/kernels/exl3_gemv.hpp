@@ -66,6 +66,11 @@ namespace dgpp {
 // check uses it, so the split never depends on the rows in the launch).
 constexpr int kExl3GemvSplitRows = 128;
 
+// Two equal-size six-bit projections of the same contiguous input.
+// Returns false without launching when the ordinary GEMM path is needed.
+bool launch_exl3_pair_bf16(const uint16_t* act, const Exl3Matrix& a, const Exl3Matrix& b,
+                           uint16_t* y, uint16_t* z, int rows, cudaStream_t stream, void* ws, size_t bytes);
+
 // Four independent 6-bit [1024,4096] projections over consecutive
 // column groups. Returns false without launching outside the fast path.
 bool launch_exl3_four_groups_bf16(const uint16_t* act, size_t act_stride, const Exl3Matrix* w, uint16_t* out,
@@ -109,6 +114,8 @@ size_t exl3_gemm_ws_bytes_for(int n, int k);
 // their blocks return before reading a view).
 // gathered (which == 2 only): the slots' rows are read from the pieces of a
 // gathered buffer (kernels/moe_launch.hpp) instead of x, which may be null.
+// Without shared slots, a null second destination skips the up
+// transform. Only use this when gate and up share the same suh.
 void launch_exl3_moe_rotate_slots(const uint16_t* x, size_t x_stride, const int32_t* ids, const int32_t* order,
                                   const MoeExpertView* views, int slots, int top_k, int k_max, int shared_view_base,
                                   int n_shared, int which, uint16_t* xh0, uint16_t* xh1, size_t xh_stride,
@@ -145,7 +152,8 @@ void launch_exl3_moe_slot_down(const uint16_t* xh_d, size_t xh_stride, const int
 // The grouped (prefill) forms over the device segment table: the rotated
 // rows of every segment (segment y's rows [row0, row0 + rows) of `act`
 // against its expert's matrix `which` — which 0 writes the gate rotation
-// into xh0 and the up rotation into xh1; which 2 the down rotation into
+// into xh0 and the up rotation into xh1 (null when reusing xh0 for tied
+// gate/up input scales); which 2 the down rotation into
 // xh0), then the GEMM per segment at one width per launch into out rows
 // [row0, ...) (bf16 for gate / up, f32 for down). n, k: the launch's
 // matrices' N and K. out_rows (nullable, the bf16 form): row r of the

@@ -53,7 +53,7 @@ __device__ __forceinline__ float relu2_of_stored(float v) {
 template <int kBits, int kMT, int kStageCap = 8, size_t kBudget = kSmemBudget>
 struct Core {
   static constexpr int kRows = kMT * 16;
-  static constexpr int kTileBytes = 32 * kBits;
+  static constexpr int kTileBytes = exl3_tile_bytes(kBits);
   static constexpr int kWindowBytes = kTilesPerWindow * kTileBytes;  // one warp's B per window
   static constexpr int kBChunks = kWindowBytes / 16;                 // per warp per window
   static constexpr size_t kABytes = static_cast<size_t>(kRows) * kAStride * 2;

@@ -43,6 +43,8 @@
 #include "models/glm_dsa/binding.hpp"
 #include "models/glm_dsa/config.hpp"
 #include "models/quant_matrix.hpp"
+#include "models/exl3_matrix.hpp"
+#include "kernels/glm_projection.hpp"
 
 namespace dgpp {
 
@@ -51,6 +53,8 @@ using GlmDsaHeadSharding = LoaderHeadSharding;
 using GlmDsaReplicatedDigest = ReplicatedDigest;
 
 struct GlmDsaAttnResident {
+  Exl3Matrix q_a_exl, kv_a_exl, qb_exl, out_exl, index_exl;
+  GlmProjection qkv_rot, qb_rot, out_rot;
   // The fused [q_a | kv_a] projection [q_lora + kv_lora + rope, hidden]:
   // BF16 (dense layers, the draft) or packed (the packed layers).
   const uint16_t* qkv_a = nullptr;
@@ -71,10 +75,12 @@ struct GlmDsaAttnResident {
   int local_heads = 0;
   int head_begin = 0;
   bool packed() const { return qkv_a_packed.packed != nullptr; }
-  bool owns_indexer() const { return wq_b != nullptr; }
+  bool owns_indexer() const { return wq_b != nullptr || index_exl.tiles != nullptr; }
 };
 
 struct GlmDsaDenseMlpResident {
+  Exl3Matrix gate_exl, up_exl, down_exl;
+  GlmProjection gate_rot, up_rot, down_rot;
   const uint16_t* gate = nullptr;  // BF16 [I/W, hidden]
   const uint16_t* up = nullptr;    // BF16 [I/W, hidden]
   const uint16_t* down = nullptr;  // BF16 [hidden, I/W] (packed columns)
@@ -85,6 +91,7 @@ struct GlmDsaMoeResident {
   const uint16_t* router = nullptr;      // BF16 [E, hidden]
   const float* router_bias = nullptr;    // F32 [E]
   PackedMatrix shared[3];             // gate, up [S/W, hidden]; down [hidden, S/W] (int8)
+  std::vector<Exl3Matrix> exl3;
   std::vector<PackedMatrix> experts;  // [E * 3]: gate, up, down per expert (inter-sliced)
   int64_t local_inter = 0;               // I/W
   int64_t local_shared_inter = 0;        // S/W
@@ -110,6 +117,9 @@ struct GlmDsaLayerResident {
 };
 
 struct GlmDsaGlobalsResident {
+  Exl3Matrix head_exl;
+  const uint16_t* gates[2]{};
+  const uint16_t* biases[2]{};
   const uint16_t* embed = nullptr;       // BF16 [embed_vocab_count, hidden]: the whole table, or this rank's rows
   int embed_vocab_begin = 0;             // the first row held (0 unless vocab-sharded)
   int embed_vocab_count = 0;             // rows held (the vocabulary unless vocab-sharded)
@@ -154,13 +164,16 @@ struct GlmDsaLoaderFamily {
   using GlobalsResident = GlmDsaGlobalsResident;
   using Geometry = GlmDsaLocalGeometry;
   using PresentMap = std::unordered_map<std::string, GlmDsaTensorDesc>;
+  static constexpr auto tensor_key = glm_dsa_tensor_key;
   struct Builder;  // models/glm_dsa/loader.cpp
   static const char* who() { return "glm_dsa loader"; }
   // The resident image's key folds this in: a load-time form that changes
   // a layer's bytes (engine.attention_weights) selects its own images
   // (2026-10-09; an image built under another form is not the stale-image
   // error, it is another image).
-  static uint64_t loader_format() {
+  static uint64_t loader_format(const Config& c) {
+    if (c.xy_exl3) return 0x584c3301ull ^ c.xy_snapshot;
+    if (c.loop) return 54u;
     return 1u | (glm_dsa_attention_weights_int4() ? 4u : 0u);
   }
   static int max_layer(const Config& c) { return c.num_hidden_layers + (c.mtp_layer() >= 0 ? 1 : 0); }

@@ -136,21 +136,27 @@ DFlash2Config DFlash2Config::from_json_file(const std::string& path) {
   return parse(root);
 }
 
-DFlash2Config DFlash2Config::parse(const minijson::Value& root) {
+DFlash2Config DFlash2Config::parse(const minijson::Value& spec) {
   DFlash2Config c;
   const std::string arch =
-      root.find("architectures") && root.at("architectures").is_array() &&
-              !root.at("architectures").items().empty()
-          ? std::string(root.at("architectures").items().front().as_string())
+      spec.find("architectures") && spec.at("architectures").is_array() &&
+              !spec.at("architectures").items().empty()
+          ? std::string(spec.at("architectures").items().front().as_string())
           : "";
   if (arch != "DFlash2DraftModel")
     reject("architectures",
            arch == "DFlashDraftModel"
                ? "DFlash v1 (no convolutions / no selector) is not supported; DFlash2 required"
                : "DFlash2DraftModel required");
+  const bool loop = spec.find("transformer_layer_config") != nullptr;
+  const auto& root = loop ? spec.at("transformer_layer_config") : spec;
+  if (loop && (str_at(spec, "speculators_model_type", "") != "dflash2" ||
+               !spec.at("sliding_window_non_causal").as_bool(false) ||
+               str_at(spec, "dtype", "") != "bfloat16"))
+    reject("transformer_layer_config", "expected GLM-5.4 BF16 DFlash2");
   if (str_at(root, "model_type", "") != "qwen3") reject("model_type", "qwen3 required");
   if (str_at(root, "dtype", "bfloat16") != "bfloat16") reject("dtype", "bfloat16 required");
-  const minijson::Value& d = require(root, "dflash_config");
+  const minijson::Value& d = loop ? spec : require(root, "dflash_config");
   if (d.find("sample_from_anchor") && d.at("sample_from_anchor").as_bool())
     reject("dflash_config.sample_from_anchor", "the anchor-as-bonus layout is required");
   if (double_at(d, "input_embedding_scale", 1.0) != 1.0)
@@ -186,11 +192,16 @@ DFlash2Config DFlash2Config::parse(const minijson::Value& root) {
   c.conv_group_size = int_at(d, "conv_group_size", 16);
   c.selector_rank = int_at(d, "selector_rank", 256, true);
   c.selector_top_k = int_at(d, "selector_top_k", 16, true);
-  const minijson::Value& taps = require(d, "target_layer_ids");
+  const minijson::Value& taps = require(d, loop ? "aux_hidden_state_layer_ids" : "target_layer_ids");
   if (!taps.is_array() || taps.items().empty()) reject("dflash_config.target_layer_ids", "empty");
   for (const auto& t : taps.items()) {
     if (!t.is_number()) reject("dflash_config.target_layer_ids", "non-numeric element");
     c.target_layer_ids.push_back(static_cast<int>(t.as_int()));
+  }
+  if (loop) {
+    if (c.target_layer_ids != std::vector<int>{82, 88, 94, 100, 106})
+      reject("aux_hidden_state_layer_ids", "expected GLM loop boundaries");
+    for (int& layer : c.target_layer_ids) --layer;  // completed visits -> zero-based post-layer taps
   }
   std::sort(c.target_layer_ids.begin(), c.target_layer_ids.end());
   c.num_hidden_layers = int_at(root, "num_hidden_layers", 5, true);
@@ -216,7 +227,15 @@ DFlash2Config DFlash2Config::parse(const minijson::Value& root) {
     reject("num_hidden_layers", "1..16 supported");
   if (c.conv_taps != 2) reject("dflash_config.conv_kernel_size", "only the 2-tap conv is supported");
   if (c.selector_top_k != 16) reject("dflash_config.selector_top_k", "only 16 is supported");
-  if (c.head_dim != 128) reject("head_dim", "only 128 is supported");
+  if (loop) {
+    c.rotary_dim = c.head_dim;
+    if (c.head_dim != 64 || c.num_attention_heads != 96 || c.num_key_value_heads != 12 ||
+        c.num_hidden_layers != 5 || c.hidden_size != 6144 || c.intermediate_size != 12288 ||
+        c.block_size != 8 || c.sliding_window != 2048 || c.mask_token_id != 154856 ||
+        c.selector_rank != 256 || c.conv_group_size != 16 || c.vocab_size != 154880 ||
+        int_at(spec, "draft_vocab_size", 0) != c.vocab_size)
+      reject("transformer_layer_config", "incompatible GLM-5.4 DFlash2 geometry");
+  } else if (c.head_dim != 128) reject("head_dim", "only 128 is supported");
   if (c.hidden_size % c.conv_group_size)
     reject("dflash_config.conv_group_size", "must divide hidden_size");
   if (c.num_attention_heads % c.num_key_value_heads ||

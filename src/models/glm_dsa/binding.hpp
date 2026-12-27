@@ -83,6 +83,8 @@ struct GlmDsaExpectedTensor {
 // draft layers alike).
 std::string glm_dsa_layer_prefix(const GlmDsaTextConfig& cfg, int layer);
 
+std::string glm_dsa_tensor_key(const GlmDsaTextConfig&, const std::string& shard, const std::string& name);
+
 // The three names of one packed matrix: base + ".weight_packed" (or
 // ".weight_indices" under the codebook format) / ".weight_scale" /
 // ".weight_shape" (`base` is e.g. "...gate_proj").

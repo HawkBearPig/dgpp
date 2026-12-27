@@ -1059,11 +1059,18 @@ void DFlash2Drafter::block_select(int slots, const int* reqs, bool capture) {
   // The selector reads each row's top-K and nothing else of the head rows:
   // a host whose head goes straight to that top-K writes it here, and the
   // head rows and their scan are not launched.
-  if (!(h_.head_topk && h_.head_topk(df_h_, R, topk, df_ids_, df_sc_))) {
-    h_.head(df_h_, df_logits_, R);
-    dflash2_topk_f32(df_logits_, df_ids_, df_sc_, V, R, topk, h_.stream, df_topk_ws_, df_topk_ws_bytes_);
+  // The GLM selector consumes only the seven mask rows. Keep the
+  // original indices for the walk and exclude the anchor from the gather.
+  const int first = cfg_.head_dim == 64 && slots == 1 ? 1 : 0;
+  const int count = R - first;
+  const auto* x = df_h_ + first * H;
+  auto* ids = df_ids_ + first * topk;
+  auto* scores = df_sc_ + first * topk;
+  if (!(h_.head_topk && h_.head_topk(x, count, topk, ids, scores))) {
+    h_.head(x, df_logits_, count);
+    dflash2_topk_f32(df_logits_, ids, scores, V, count, topk, h_.stream, df_topk_ws_, df_topk_ws_bytes_);
   }
-  gather_candidates(R, df_ids_, df_sc_, capture);
+  gather_candidates(count, ids, scores, capture);
   h_.gemm->matmul(df_h_, w_.hidden_projection, df_hidden32_, R, rank, H, DType::BF16, GemmOut::F32,
                   static_cast<size_t>(H), h_.gemm_ws, h_.gemm_ws_bytes, h_.stream);
   const float unary_cap = cfg_.softcap_after_correction ? 0.0f : cfg_.logit_softcap;

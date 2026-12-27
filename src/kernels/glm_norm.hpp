@@ -14,6 +14,15 @@
 
 namespace dgpp {
 
+void glm_loop_fold_slots(uint16_t* shared, const float* slots, const float* weights, const int64_t* pos,
+                         int rows, cudaStream_t stream);
+void glm_loop_add_routed(uint16_t* shared, const float* routed, int rows, cudaStream_t stream);
+void glm_loop_gate(const uint16_t* x, const uint16_t* w, const uint16_t* bias, uint16_t* saved,
+                   float* beta, int rows, cudaStream_t stream);
+void glm_loop_blend(uint16_t* y, const uint16_t* saved, const float* beta, int rows, cudaStream_t stream);
+void glm_loop_tables(const int32_t* src, int32_t* dst, int requests, int blocks, cudaStream_t stream);
+
+
 // y[rows, dim] = two-rounding RMSNorm of x[rows, dim] with weight[dim].
 // bf16 io, fp32 accumulation, deterministic (fixed reduction order).
 void glm_rmsnorm_bf16(const void* x, const void* weight, void* y, int rows,
@@ -88,5 +97,8 @@ void glm_rows_scatter_bf16_batched(
     const void* rows, const int32_t* request_ids, const int64_t* positions,
     void* cache, int64_t request_cache_stride, int num_rows, int hidden,
     cudaStream_t stream);
+
+// Crop the overlapping TP head rotations inside a kernel-only decode graph.
+void glm_exl_logits_slice(const float* src, int stride, float* dst, int width, int rows, cudaStream_t stream);
 
 }  // namespace dgpp

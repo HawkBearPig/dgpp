@@ -56,7 +56,10 @@ int run(int argc, char** argv) {
         "--checkpoint-dir <dir>) [--max-errors N]");
 
   const dgpp::GlmDsaTextConfig cfg = dgpp::GlmDsaTextConfig::from_json_file(config_path);
-  std::printf("config: %d layers (%d dense + %d MoE, %d own an indexer), vocab %d, mtp %s; "
+  if (cfg.loop)
+    std::printf("GLM-5.4: %d layers, %d visits, %d indexers, vocab %d, %s projections, EXL3 experts\n",
+                cfg.num_hidden_layers, cfg.visits(), cfg.num_indexer_layers(), cfg.vocab_size, cfg.xy_exl3 ? "MUL1 EXL3" : "rotated");
+  else std::printf("config: %d layers (%d dense + %d MoE, %d own an indexer), vocab %d, mtp %s; "
               "packed layers [%d, %d): attention int%d, shared int%d, experts int%d, group %d\n",
               cfg.num_hidden_layers, cfg.first_k_dense_replace, cfg.num_moe_layers(),
               cfg.num_indexer_layers(), cfg.vocab_size, cfg.mtp_layer() >= 0 ? "present" : "absent",
@@ -76,7 +79,7 @@ int run(int argc, char** argv) {
     auto f = dgpp::SafetensorsFile::open(shard.string());
     f->for_each([&](const dgpp::TensorInfo& t) {
       ++total_tensors;
-      auto [it, inserted] = present.emplace(t.name, dgpp::GlmDsaTensorDesc{t.dtype, t.shape});
+      auto [it, inserted] = present.emplace(dgpp::glm_dsa_tensor_key(cfg, shard.filename().string(), t.name), dgpp::GlmDsaTensorDesc{t.dtype, t.shape});
       if (!inserted)
         throw std::runtime_error(std::format("duplicate tensor '{}' in {}", t.name, shard.string()));
     });
@@ -87,7 +90,7 @@ int run(int argc, char** argv) {
   std::printf("binding: expected %zu | matched %zu (missing %zu, dtype %zu, shape %zu) | unexpected %zu\n",
               rep.expected, rep.matched, rep.missing, rep.dtype_mismatch, rep.shape_mismatch,
               rep.unexpected);
-  std::printf("packed matrices: int4 %zu | int8 %zu | draft BF16 expert matrices: %zu\n",
+  if (!cfg.loop) std::printf("packed matrices: int4 %zu | int8 %zu | draft BF16 expert matrices: %zu\n",
               rep.packed_int4_matrices, rep.packed_int8_matrices, rep.bf16_expert_matrices);
   for (const auto& err : rep.errors) std::printf("  error: %s\n", err.c_str());
   if (rep.errors.size() >= max_errors) std::printf("  ... error list capped at %zu\n", max_errors);

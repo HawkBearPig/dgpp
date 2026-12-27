@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(dgpp VERSION 0.4.17 LANGUAGES CXX)
+project(dgpp VERSION 0.4.18 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -211,6 +211,8 @@ add_library(dgpp_kernels STATIC
   src/kernels/minimax_vision.cu
   src/kernels/fp32_gemm.cpp
   src/kernels/glm_norm.cu
+  src/kernels/glm_projection.cu
+  src/kernels/glm_expert_prefetch.cu
   src/kernels/pick.cu
   src/kernels/sample_pick.cu
   src/kernels/spec_step.cu
@@ -580,7 +582,7 @@ add_library(dgpp_models_glm_dsa_layers STATIC
   src/adapters/runtime.cpp)
 target_include_directories(dgpp_models_glm_dsa_layers PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(dgpp_models_glm_dsa_layers
-  PUBLIC dgpp_adapters dgpp_models_glm_dsa dgpp_models_glm_dsa_loader dgpp_models_dsa dgpp_models_moe dgpp_models_glm dgpp_kernels CUDA::cudart)
+  PUBLIC dgpp_models_dflash2 dgpp_adapters dgpp_models_glm_dsa dgpp_models_glm_dsa_loader dgpp_models_dsa dgpp_models_moe dgpp_models_glm dgpp_kernels CUDA::cudart)
 dgpp_set_common(dgpp_models_glm_dsa_layers)
 
 # Full GLM-5.3 (2026-09-12, docs/glm53_plan.md): the host-side model description.
@@ -1349,7 +1351,7 @@ if(DGPP_ENABLE_IBV)
     docs/hy41_speculative.md docs/hy41_execution.md docs/hy41_critical.md docs/hy41_interval.md
     docs/hy41_tiles.md docs/hy41_issue.md docs/hy41_fold.md docs/hy41_opening.md docs/hy41_distributed.md
     docs/hy41_residual_pair.md docs/hy41_expert_reads.md docs/hy41_reader_overlap.md docs/hy41_indexed.md
-    docs/nemochonk_nano_plan.md docs/benchmarks.md DESTINATION docs)
+    docs/nemochonk_nano_plan.md docs/glm54.md docs/benchmarks.md DESTINATION docs)
   install(FILES docs/experiments/flash-1214-spark-ds41f.md
     docs/experiments/nvfp4-expert-layout.md DESTINATION docs/experiments)
   install(FILES requirements-download.txt LICENSE NOTICE DESTINATION .)
@@ -3079,6 +3081,17 @@ target_include_directories(glm_dsa_loader_test PRIVATE ${CMAKE_CURRENT_SOURCE_DI
 target_link_libraries(glm_dsa_loader_test PRIVATE dgpp_models_glm_dsa_loader CUDA::cudart Threads::Threads)
 dgpp_set_common(glm_dsa_loader_test)
 add_test(NAME glm_dsa_loader_test COMMAND glm_dsa_loader_test)
+
+add_executable(glm_loop_projection_check apps/glm_loop_projection_check.cpp)
+target_link_libraries(glm_loop_projection_check PRIVATE dgpp_kernels dgpp_loaders CUDA::cudart)
+dgpp_set_common(glm_loop_projection_check)
+
+add_executable(glm_loop_screen_check apps/glm_loop_screen_check.cpp)
+target_link_libraries(glm_loop_screen_check PRIVATE dgpp_kernels CUDA::cudart)
+dgpp_set_common(glm_loop_screen_check)
+add_executable(glm_loop_expert_check apps/glm_loop_expert_check.cpp apps/glm_loop_expert_read.cu)
+target_link_libraries(glm_loop_expert_check PRIVATE dgpp_kernels CUDA::cudart)
+dgpp_set_common(glm_loop_expert_check)
 
 add_executable(glm_dsa_load_check apps/glm_dsa_load_check.cpp)
 target_link_libraries(glm_dsa_load_check PRIVATE dgpp_models_glm_dsa_loader dgpp_loaders CUDA::cudart Threads::Threads)

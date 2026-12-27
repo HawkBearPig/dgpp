@@ -11,6 +11,7 @@
 #include "loaders/architecture.hpp"
 #include "loaders/minijson.hpp"
 #include "models/glm_dsa/config.hpp"
+#include "models/glm_dsa/binding.hpp"
 
 namespace {
 
@@ -415,4 +416,47 @@ DGPP_TEST(glm_dsa_config_reads_the_landed_nf4i8_checkpoint) {
     return;
   }
   dgpp::test::skip("no eligible checkpoint config under " + root.string());
+}
+
+DGPP_TEST(glm_loop_schedule_separates_visits_and_weights) {
+  const auto j = dgpp::minijson::parse(R"({"architectures":["GlmLoopForConditionalGeneration"],"model_type":"glm_loop"})");
+  require(dgpp::detect_architecture(j.root) == dgpp::ModelArchitecture::GlmMoeDsa, "loop dispatcher");
+  dgpp::GlmDsaTextConfig c;
+  require(c.visits() == 78 && c.physical(54) == 54 && c.cache_layer(54) == 54, "plain DSA");
+  c.loop = true;
+  require(c.visits() == 106 && c.physical(105) == 77, "visit count");
+  int visits[78]{}, caches[106]{};
+  for (int step = 0; step < c.visits(); ++step) {
+    const int layer = c.physical(step), bank = c.cache_layer(step);
+    require(bank >= 0 && bank < 106 && !caches[bank]++, "aliased cache");
+    require(layer >= 0 && layer < 78, "invalid layer");
+    require(c.second(step) == (visits[layer]++ == 1), "cycle");
+    if (c.second(step)) require(bank == c.cache_layer(step - 28) + 1, "adjacent banks");
+  }
+  for (int i = 0; i < 78; ++i) require(visits[i] == 1 + (i >= 26 && i < 54), "visit multiplicity");
+}
+
+DGPP_TEST(glm_loop_xylolabs_tensor_layout) {
+  dgpp::GlmDsaTextConfig c;
+  c.loop = c.xy_exl3 = true;
+  c.num_nextn_predict_layers = 0;
+  c.indexer_full.assign(78, 0);
+  c.indexer_full[26] = 1;
+  c.packed_layer_begin = c.packed_layer_end = 78;
+  for (int layer : {3, 13, 14, 25, 26, 53, 54, 77}) {
+    const auto table = dgpp::glm_dsa_expected_layer_tensors(c, layer);
+    auto shape = [&](const std::string& suffix) {
+      for (const auto& t : table)
+        if (t.name.ends_with(suffix)) return t.shape;
+      throw std::runtime_error("missing " + suffix);
+    };
+    const int lanes = layer < 14 ? 24 : layer < 26 ? 40 : 56;
+    require(shape("experts.255.gate_proj.trellis") == std::vector<int64_t>{384, 128, lanes}, "gate");
+    require(shape("experts.0.up_proj.trellis") == std::vector<int64_t>{384, 128, lanes}, "up");
+    require(shape("experts.0.down_proj.trellis") ==
+                std::vector<int64_t>{128, 384, layer == 26 || layer == 53 ? 48 : lanes}, "down");
+    require(shape("kv_a_proj_with_mqa.trellis") == std::vector<int64_t>{384, 40, 96}, "padded KV-A");
+    require(shape("shared_experts.down_proj.trellis") == std::vector<int64_t>{128, 384, 96}, "shared");
+    if (layer == 26) require(shape("indexer.wq_b.svh") == std::vector<int64_t>{4096}, "indexer");
+  }
 }

@@ -13,8 +13,10 @@
 #include "common/cuda_check.hpp"
 #include "common/log.hpp"
 #include "kernels/bf12_companions.hpp"
+#include "kernels/device_copy.hpp"
 #include "kernels/dsa.hpp"
 #include "kernels/glm_norm.hpp"
+#include "kernels/exl3_gemv.hpp"
 #include "kernels/kernels.hpp"
 #include "kernels/packq_gemm.hpp"
 #include "kernels/scale_gemm.hpp"
@@ -45,6 +47,20 @@ size_t align256(size_t b) { return (b + 255) / 256 * 256; }
 }  // namespace
 
 // ---------------------------------------------------------------------------
+// Shared by all rotated matrices on the walk stream. The output
+// projection is widest at TP4; QKV-A dominates at larger world sizes.
+static size_t loop_expansion_elements(const GlmDsaTextConfig& cfg, int world) {
+  if (cfg.xy_exl3) {
+    size_t bytes = 0;
+    for (int n : {128, 512, 640, 768, 2048, 4096, 6144, 8192, 16384})
+      bytes = std::max(bytes, exl3_gemm_ws_bytes_for(n, 16384));
+    return (bytes + 1) / 2;
+  }
+  return size_t(cfg.hidden_size) *
+         std::max({cfg.q_lora_rank + cfg.kv_lora_rank + cfg.qk_rope_head_dim,
+                   cfg.num_attention_heads * cfg.v_head_dim / world, cfg.intermediate_size / world});
+}
+
 // The DSA configuration and the pool's index-cache map.
 // ---------------------------------------------------------------------------
 
@@ -64,7 +80,7 @@ DsaConfig GlmDsaModel::dsa_config(const GlmDsaTextConfig& cfg, int tp_world, boo
   d.index_kpool = 1;  // per-token selection (plan D8)
   d.always_select_tail = 1;
   d.index_relu = 1;   // relu(q_h . k) per indexer head (plan §1.3)
-  d.num_dsa_layers = cfg.num_hidden_layers + (mtp ? 1 : 0);
+  d.num_dsa_layers = cfg.visits() + (mtp ? 1 : 0);
   d.num_index_layers = cfg.num_indexer_layers() + (mtp ? 1 : 0);
   d.block_tokens = kBlockTokens;
   d.tp_size = tp_world;
@@ -78,7 +94,9 @@ DsaConfig GlmDsaModel::dsa_config(const GlmDsaTextConfig& cfg, int tp_world, boo
 std::vector<int> GlmDsaModel::index_ordinals(const GlmDsaTextConfig& cfg, bool mtp) {
   std::vector<int> ord;
   int next = 0;
-  for (int l = 0; l < cfg.num_hidden_layers; ++l) ord.push_back(cfg.owns_indexer(l) ? next++ : -1);
+  ord.resize(cfg.visits(), -1);
+  for (int step = 0; step < cfg.visits(); ++step)
+    if (!cfg.second(step) && cfg.owns_indexer(cfg.physical(step))) ord[cfg.cache_layer(step)] = next++;
   if (mtp) ord.push_back(next++);  // the draft layer's own indexer
   return ord;
 }
@@ -205,6 +223,41 @@ GlmDsaModel::GlmDsaModel(const GlmDsaTextConfig& cfg, const std::string& checkpo
   }
 
   const size_t M = static_cast<size_t>(max_tokens_);
+  if (cfg_.loop) {
+    rotated_workspace_ = dev_alloc<uint16_t>(loop_expansion_elements(cfg_, tp_world));
+    if (cfg_.xy_exl3) {
+      if (cfg_.output_bits < 6) throw std::invalid_argument("Xylolabs requires native 6-bit output");
+      xy_ws_bytes_ = 2 * loop_expansion_elements(cfg_, tp_world);
+      DGPP_CUDA_OK(cudaMemsetAsync(rotated_workspace_, 0, xy_ws_bytes_, stream_));
+      xy_head_rows_ = dev_alloc<float>(128 * globals_.head_exl.rows);
+    } else if (cfg_.output_bits != 8) {
+      if (residency != GlmDsaResidency::Resident) throw std::invalid_argument("compact O needs resident layers");
+      for (int i = 0; i < cfg_.num_hidden_layers; ++i)
+        glm_pack_output(loader_.load_layer(i).attn.out_rot, cfg_.output_bits, rotated_workspace_, stream_);
+      DGPP_CUDA_OK(cudaStreamSynchronize(stream_));
+    }
+    if (const char* opt = std::getenv("DGPP_GLM_EXPERT_PREFETCH"); opt && *opt && std::string(opt) != "off") {
+      const std::string mode(opt);
+      if (mode != "attention2" && mode != "attention4" && mode != "fold2" && mode != "fold4")
+        throw std::invalid_argument("DGPP_GLM_EXPERT_PREFETCH expects off, attention2/4 or fold2/4");
+      const auto& l2 = l2_prefetch_settings();
+      const size_t budget = l2.boundary_window_bytes ? l2.boundary_window_bytes : prefetch_.default_window_bytes();
+      const int count = mode.back() - '0';
+      if (tp_world == 4 && residency == GlmDsaResidency::Resident && prefetch_.enabled() &&
+          prefetch_.boundary_rate() == PrefetchRate::Light && l2.form == L2PrefetchForm::Load &&
+          budget >= (size_t(count) * 3 << 20)) {
+        expert_prefetch_count_ = count;
+        expert_prefetch_early_ = mode.starts_with("attention");
+        loop_hints_ = dev_alloc<GlmExpertHints>(28);
+        DGPP_LOG_INFO("GLM loop expert prefetch {} on captured decode up to eight rows", mode);
+      }
+    }
+    loop_start_ = dev_alloc<uint16_t>(M * H);
+    routed_out_ = dev_alloc<float>(M * H);
+    loop_beta_ = dev_alloc<float>(M);
+    loop_lists_ = dev_alloc<int32_t>(7 * M * (cfg_.index_topk + 129));
+    loop_tables_ = dev_alloc<int32_t>(2 * size_t(max_requests_) * pool_.total_blocks());
+  }
   resid_ = dev_alloc<uint16_t>(M * H);
   x_ = dev_alloc<uint16_t>(M * H);
   y_ = dev_alloc<uint16_t>(M * H);
@@ -215,7 +268,7 @@ GlmDsaModel::GlmDsaModel(const GlmDsaTextConfig& cfg, const std::string& checkpo
     dense_act_ = dev_alloc<uint16_t>(M * I);
   }
   {
-    const size_t layers = static_cast<size_t>(cfg_.num_moe_layers()) + (mtp_ ? 1 : 0);
+    const size_t layers = static_cast<size_t>(cfg_.visits() - cfg_.first_k_dense_replace) + (mtp_ ? 1 : 0);
     const size_t K = static_cast<size_t>(cfg_.num_experts_per_tok);
     h_route_ids_ = pinned_alloc<int32_t>(layers * M * K);
     h_route_weights_ = pinned_alloc<float>(layers * M * K);
@@ -237,12 +290,151 @@ GlmDsaModel::GlmDsaModel(const GlmDsaTextConfig& cfg, const std::string& checkpo
   // The draft head's screen (engine.draft_head): from the served head, for
   // the decode drafts only; off (with a logged reason) when the setting or
   // the head's form says so.
-  if (mtp_) draft_head_.init(draft_head_matrix(), max_decode_rows_, loader_.rank(), stream_, /*quiet=*/true);
+  if (cfg_.xy_exl3 && !cfg_.dflash_dir.empty() &&
+      DraftHead::plan_bytes(lm_vocab_count_, cfg_.hidden_size, max_decode_rows_)) {
+    xy_draft_table_ = dev_alloc<uint16_t>(size_t(lm_vocab_count_) * cfg_.hidden_size);
+    glm_exl_draft_rows(globals_.head_exl, lm_vocab_begin_ % 128, lm_vocab_count_, xy_draft_table_, stream_);
+  }
+  if (!cfg_.dflash_dir.empty()) init_dflash();
+  if (mtp_ || dflash2_) draft_head_.init(draft_head_matrix(), max_decode_rows_, loader_.rank(), stream_, /*quiet=*/true);
+}
+
+void GlmDsaModel::xy_logits(const uint16_t* x, float* y, int rows) {
+  const auto& w = globals_.head_exl;
+  const int offset = lm_vocab_begin_ % 128;
+  for (int i = 0; i < rows; i += 128) {
+    const int m = std::min(128, rows - i);
+    auto* dst = y + size_t(i) * lm_vocab_count_;
+    const bool aligned = w.rows == lm_vocab_count_;
+    launch_exl3_gemm_f32(x + size_t(i) * w.cols, w.cols, w, aligned ? dst : xy_head_rows_,
+                         m, w.rows, w.cols, 0, stream_, rotated_workspace_, xy_ws_bytes_);
+    if (!aligned)
+      glm_exl_logits_slice(xy_head_rows_ + offset, w.rows, dst, lm_vocab_count_, m, stream_);
+  }
+}
+
+void GlmDsaModel::init_dflash() {
+  if (!cfg_.loop || tp_world() != 4 || mtp_)
+    throw std::invalid_argument("GLM DFlash2 requires loop TP4 without MTP");
+  // Five layers, K and V, three local 64-wide heads. The target's
+  // position controls visibility, including after a partial acceptance.
+  const size_t plane = size_t(max_cache_tokens_) * 192;
+  df_cache_ = dev_alloc<uint16_t>(10 * plane);
+  for (int i = 0; i < 10; ++i)
+    pool_.add_draft_plane({reinterpret_cast<uint8_t*>(df_cache_ + i * plane), kBlockTokens * 192 * 2});
+  DFlash2Host host;
+  host.hidden = cfg_.hidden_size;
+  host.num_target_layers = cfg_.visits();
+  host.target_vocab = cfg_.vocab_size;
+  host.vocab_count = lm_vocab_count_;
+  host.vocab_begin = lm_vocab_begin_;
+  host.rank = tp_rank();
+  host.world = tp_world();
+  host.stream = stream_;
+  host.max_requests = max_requests_;
+  host.max_tokens = max_tokens_;
+  host.max_decode_rows = max_decode_rows_;
+  host.max_context = max_context();
+  host.position_limit = cfg_.max_position_embeddings;
+  host.weights_fp8 = cfg_.dflash_fp8;
+  host.device_tables = pool_.block_tables();
+  host.total_blocks = static_cast<int>(pool_.total_blocks());
+  host.block_tokens = kv_block_tokens_static();
+  host.ensure_request_blocks =
+      [this](int req, int64_t pos, cudaStream_t st) { return pool_.ensure_request_blocks(req, pos, st); };
+  host.plane = [this, plane](int l) {
+    return DFlash2Host::Plane{df_cache_ + 2 * l * plane, df_cache_ + (2 * l + 1) * plane};
+  };
+  host.session_position = [this](int req) { return session_position(req); };
+  host.session_pos = d_session_pos_;
+  host.decode_tokens = d_tokens_;
+  host.gemm = &gemm_;
+  host.gemm_ws = gemm_ws_;
+  host.gemm_ws_bytes = gemm_ws_bytes_;
+  host.boundary = [this] { return boundary_; };
+  host.embed_rows = [this](const int64_t* tokens, uint16_t* out, int rows, bool capture) {
+    gather_embedding(tokens, out, rows, capture);
+  };
+  host.gemm_rows = [this](int, bool decode) { gemm_.set_bf12_wide(decode); };
+  host.head_topk = [this](const uint16_t* hidden, int rows, int k, int32_t* ids, float* scores) {
+    return draft_head_.topk(draft_head_matrix(), hidden, cfg_.hidden_size, rows, k, ids, scores, stream_);
+  };
+  host.head = [this](const uint16_t* hidden, float* out, int rows) {
+    if (draft_head_.logits(draft_head_matrix(), hidden, cfg_.hidden_size, rows, out, lm_vocab_count_, stream_)) return;
+    if (cfg_.xy_exl3) return xy_logits(hidden, out, rows);
+    gemm_.matmul(hidden, globals_.lm_head, out, rows, lm_vocab_count_, cfg_.hidden_size,
+                 DType::BF16, GemmOut::F32, cfg_.hidden_size, gemm_ws_, gemm_ws_bytes_, stream_);
+  };
+  df_.init(host, cfg_.dflash_dir);
+  if (cfg_.loop && tp_rank() == 0 && max_requests_ == 1 && df_.drafts() == 7) {
+    if (const auto* path = std::getenv("DGPP_GLM_VERIFY_ROUTES"); path && *path) {
+      verify_trace_path_ = path;
+      h_verify_conf_ = pinned_alloc<float>(7);
+    }
+  }
+  dflash2_ = true;
+}
+
+bool GlmDsaModel::dflash2_draft(int req, int64_t bonus, std::vector<int32_t>* drafts) {
+  if (!dflash2_) throw std::logic_error("dflash2_draft: no drafter loaded");
+  return df_.draft(req, bonus, drafts);
+}
+
+void GlmDsaModel::dflash2_draft_batch(const std::vector<int>& reqs, const std::vector<int64_t>& bonuses,
+                                    std::vector<std::vector<int32_t>>* drafts) {
+  if (!dflash2_) throw std::logic_error("dflash2_draft_batch: no drafter loaded");
+  df_.draft_batch(reqs, bonuses, drafts);
+}
+
+// The verdict fences the forward walk. Dump before the next scalar graph
+// reuses the pinned staging. These copies invalidate performance timings.
+void GlmDsaModel::session_graph_settle(int req, int accepted, int rows) {
+  Base::session_graph_settle(req, accepted, rows);
+  if (!h_verify_conf_ || rows < 2 || rows > 8) return;
+  const int64_t pos = session_position(req) - accepted;
+  const int visits = cfg_.visits() - cfg_.first_k_dense_replace;
+  const size_t k = cfg_.num_experts_per_tok;
+  auto* file = std::fopen(verify_trace_path_.c_str(), "ab");
+  if (!file) throw std::runtime_error("cannot open GLM verify trace");
+  const int32_t header[] = {rows, accepted, visits, static_cast<int32_t>(k)};
+  bool ok = std::fwrite(header, sizeof(header), 1, file) == 1 &&
+            std::fwrite(&pos, sizeof(pos), 1, file) == 1 &&
+            std::fwrite(h_verify_conf_, sizeof(float), 7, file) == 7;
+  for (int i = 0; i < visits && ok; ++i) {
+    const size_t off = static_cast<size_t>(i) * max_tokens_ * k;
+    ok = std::fwrite(h_route_ids_ + off, sizeof(int32_t), rows * k, file) == rows * k &&
+         std::fwrite(h_route_weights_ + off, sizeof(float), rows * k, file) == rows * k;
+  }
+  if (std::fclose(file) || !ok) throw std::runtime_error("GLM verify trace write failed");
+}
+
+void GlmDsaModel::session_graph_capture_block_draft(int req, const PickVerdict* verdict) {
+  if (!dflash2_) throw std::logic_error("session_graph_capture_block_draft: no drafter loaded");
+  df_.capture_block_draft(req, verdict, df_capture_ctx());
+}
+
+void GlmDsaModel::session_graph_capture_block_draft_batch(const PickVerdict* verdicts, int requests) {
+  if (!dflash2_) throw std::logic_error("session_graph_capture_block_draft_batch: no drafter loaded");
+  df_.capture_block_draft_batch(verdicts, requests, df_capture_ctx());
+}
+
+DFlash2CaptureCtx GlmDsaModel::df_capture_ctx() const {
+  DFlash2CaptureCtx c;
+  c.step_tokens = step_tokens_;
+  c.decode_rows = decode_rows_;
+  c.graph_feed_rows = graph_feed_rows_;
+  c.graph_batch_requests = graph_batch_requests_;
+  c.graph_rows_per_request = graph_rows_per_request_;
+  c.graph_batch_map_source = graph_batch_map_source_;
+  c.graph_device_positions = graph_device_positions_;
+  c.graph_device_tokens = graph_device_tokens_;
+  return c;
 }
 
 HeadMatrix GlmDsaModel::draft_head_matrix() const {
   HeadMatrix m;
-  if (globals_.lm_head_fp8.payload) m.fp8 = &globals_.lm_head_fp8;  // engine.mtp_head fp8: the draft's served form
+  if (cfg_.xy_exl3) m.bf16 = xy_draft_table_;
+  else if (globals_.lm_head_fp8.payload) m.fp8 = &globals_.lm_head_fp8;  // engine.mtp_head fp8: the draft's served form
   else {
     m.bf16 = globals_.lm_head;
     m.bf12 = gemm_.bf12_lookup(globals_.lm_head);
@@ -271,7 +463,7 @@ void GlmDsaModel::pack_layer_companions(int layer, const GlmDsaLayerResident& r)
   };
   const GlmDsaAttnResident& a = r.attn;
   const int64_t lh = a.local_heads;
-  if (!a.packed()) {
+  if (!a.packed() && !a.qkv_rot.codes) {
     pack(a.qkv_a, cfg_.q_lora_rank + cfg_.kv_lora_rank + cfg_.qk_rope_head_dim, H);
     pack(a.q_b, lh * cfg_.qk_head_dim(), cfg_.q_lora_rank);
   }
@@ -318,8 +510,8 @@ size_t GlmDsaModel::bf12_slot_bytes(const GlmDsaTextConfig& cfg, int tp_rank, in
   const size_t q_lora = static_cast<size_t>(cfg.q_lora_rank);
   bool bf16_attn = mtp && cfg.mtp_layer() >= 0, dense = false, indexer = false;
   for (int l = 0; l < cfg.num_hidden_layers; ++l) {
-    bf16_attn = bf16_attn || !cfg.packed_layer(l);
-    dense = dense || !cfg.is_moe_layer(l);
+    bf16_attn = bf16_attn || (!cfg.loop && !cfg.packed_layer(l));
+    dense = dense || (!cfg.loop && !cfg.is_moe_layer(l));
     indexer = indexer || cfg.owns_indexer(l);
   }
   const size_t I = static_cast<size_t>(geo.local_dense_inter);
@@ -350,9 +542,9 @@ size_t GlmDsaModel::bf12_plan_bytes(const GlmDsaTextConfig& cfg, int tp_rank, in
   const int layers = cfg.num_hidden_layers + (mtp && cfg.mtp_layer() >= 0 ? 1 : 0);
   for (int l = 0; l < layers; ++l) {
     const bool draft = l == cfg.mtp_layer();
-    if (draft || !cfg.packed_layer(l)) bytes += attn;
+    if (draft || (!cfg.loop && !cfg.packed_layer(l))) bytes += attn;
     if (cfg.owns_indexer(l)) bytes += indexer;
-    if (!draft && !cfg.is_moe_layer(l)) bytes += dense;
+    if (!cfg.loop && !draft && !cfg.is_moe_layer(l)) bytes += dense;
     if (draft) bytes += Bf12Companions::planned_bytes(H, 2 * H);
   }
   return bytes;
@@ -361,6 +553,7 @@ size_t GlmDsaModel::bf12_plan_bytes(const GlmDsaTextConfig& cfg, int tp_rank, in
 std::vector<float> GlmDsaModel::research_projection_rows(const std::string& target_id,
                                                          int row_begin, int row_count,
                                                          bool enabled) {
+  if (cfg_.loop) throw std::invalid_argument("GLM loop projection editing is unavailable");
   if (!enabled) throw std::invalid_argument("weight reads require engine.research_tools=true");
   const auto targets = glm_dsa_modification_targets(cfg_, tp_rank(), tp_world());
   const auto found = std::find_if(targets.begin(), targets.end(),
@@ -433,9 +626,20 @@ GlmDsaModel::~GlmDsaModel() {
   cudaFree(resid_);
   cudaFree(x_);
   cudaFree(y_);
+  cudaFree(df_cache_);
+  cudaFree(xy_draft_table_);
+  cudaFree(xy_head_rows_);
+  cudaFree(rotated_workspace_);
+  cudaFree(loop_hints_);
+  cudaFree(loop_start_);
+  cudaFree(loop_beta_);
+  cudaFree(loop_lists_);
+  cudaFree(loop_tables_);
+  cudaFree(routed_out_);
   cudaFree(dense_g_);
   cudaFree(dense_u_);
   cudaFree(dense_act_);
+  cudaFreeHost(h_verify_conf_);
   cudaFreeHost(h_route_ids_);
   cudaFreeHost(h_route_weights_);
   cudaFree(gemm_ws_);
@@ -458,7 +662,8 @@ size_t GlmDsaModel::kv_block_bytes_static(const GlmDsaTextConfig& cfg, int tp_wo
   const size_t layers = static_cast<size_t>(dsa.num_dsa_layers);
   const size_t ilayers = static_cast<size_t>(g.index_layers);
   const size_t pools = static_cast<size_t>(g.pools_per_block);
-  return layers * static_cast<size_t>(dsa.block_tokens) * (g.latent_bytes_per_token + g.latent_scale_bytes_per_token) +
+  return (cfg.dflash_dir.empty() ? 0 : kBlockTokens * 10 * 192 * 2) +
+         layers * static_cast<size_t>(dsa.block_tokens) * (g.latent_bytes_per_token + g.latent_scale_bytes_per_token) +
          ilayers * pools * (g.index_k_bytes_per_pool + sizeof(float));
 }
 
@@ -487,6 +692,12 @@ GlmDsaModel::MemoryPlan GlmDsaModel::plan_memory(const GlmDsaTextConfig& cfg, in
   const size_t V = static_cast<size_t>(GlmDsaLayerStream::lm_vocab_count(cfg, tp_rank, tp_world, head));
   const DsaConfig dsa = dsa_config(cfg, tp_world, mtp, latent_format);
 
+  if (cfg.xy_exl3) plan.add("GLM EXL3 head rows", 128 * size_t(cfg.vocab_size / tp_world + 256) * 4);
+  if (cfg.loop) plan.add("GLM projection expansion", loop_expansion_elements(cfg, tp_world) * 2);
+  if (cfg.loop)
+    plan.add("GLM loop gates, routed outputs, selections and dual tables",
+             M * (6 * H + 4 + 7 * (cfg.index_topk + 129) * 4) + 8 * R * (cache_tokens / kBlockTokens)
+             + 28 * sizeof(GlmExpertHints));
   size_t staging = 0, raw_batch = 0;
   // bf12-only residency: the packable bf16 matrices load aside and give
   // their bytes back as each layer is packed (the companions and the
@@ -536,7 +747,7 @@ GlmDsaModel::MemoryPlan GlmDsaModel::plan_memory(const GlmDsaTextConfig& cfg, in
     size_t core_dev = 0, core_pin = 0;
     session_core_plan_bytes(max_tokens, max_requests, cfg.hidden_size, static_cast<int>(V), mtp,
                             cfg.hidden_size, &core_dev, &core_pin, rows, serving_logits);
-    const size_t moe_layers = static_cast<size_t>(cfg.num_moe_layers()) + (mtp ? 1 : 0);
+    const size_t moe_layers = static_cast<size_t>(cfg.visits() - cfg.first_k_dense_replace) + (mtp ? 1 : 0);
     const size_t K = static_cast<size_t>(cfg.num_experts_per_tok);
     size_t act = core_dev + 3 * M * H * 2;
     if (cfg.first_k_dense_replace > 0) act += 3 * M * static_cast<size_t>(geo.local_dense_inter) * 2;
@@ -550,7 +761,17 @@ GlmDsaModel::MemoryPlan GlmDsaModel::plan_memory(const GlmDsaTextConfig& cfg, in
     const size_t moe_dev = MoeLayer::scratch_bytes(moe_cfg, max_tokens, rows, slots, &moe_pinned);
     plan.add("moe scratch (routed slots, shared expert, graph tables)", moe_dev, moe_pinned);
   }
-  if (mtp) plan.add("draft head screen (2-bit rotated head copy, scratch)", DraftHead::plan_bytes(static_cast<int>(V), cfg.hidden_size, rows));
+  if (!cfg.dflash_dir.empty()) {
+    const auto draft = DFlash2Config::from_json_file(cfg.dflash_dir + "/config.json");
+    std::vector<std::pair<std::string, size_t>> entries;
+    DFlash2Drafter::plan_entries(draft, tp_world, decode_rows, max_tokens, max_requests, V,
+                                cfg.dflash_fp8, &entries);
+    for (const auto& e : entries) plan.add(e.first, e.second);
+    plan.add("GLM DFlash2 cache", size_t(cache_tokens) * 10 * 192 * 2);
+  }
+  if (cfg.xy_exl3 && !cfg.dflash_dir.empty() && DraftHead::plan_bytes(static_cast<int>(V), cfg.hidden_size, rows))
+    plan.add("EXL3 draft rescore table", size_t(V) * cfg.hidden_size * 2);
+  if (mtp || !cfg.dflash_dir.empty()) plan.add("draft head screen (2-bit rotated head copy, scratch)", DraftHead::plan_bytes(static_cast<int>(V), cfg.hidden_size, rows));
   if (mtp) plan.add("draft block (gathered hidden, the fused input, its residual, the sharded embedding's rows)",
                     M * H * 2 + M * 2 * H * 2 + M * H * 2 + M * H * 2 + M * 8);
   (void)R;
@@ -590,7 +811,21 @@ DsaLayerWeights GlmDsaModel::dsa_view(const GlmDsaAttnResident& a) const {
   w.gate = nullptr;  // kpool 1: no compression gate, no APE
   w.ape = nullptr;
   // The projections: the packed triples on the packed layers, bf16 else.
-  if (a.packed()) {
+  if (a.q_a_exl.tiles) {
+    w.q_a_exl = a.q_a_exl;
+    w.kv_a_exl = a.kv_a_exl;
+    w.qb_exl = a.qb_exl;
+    w.out_exl = a.out_exl;
+    w.index_exl = a.index_exl;
+    w.rotated_workspace = rotated_workspace_;
+    w.exl_ws_bytes = xy_ws_bytes_;
+  } else if (a.qkv_rot.codes) {
+    w.rotated_workspace = rotated_workspace_;
+    w.qkv_rot = a.qkv_rot;
+    w.qb_rot = a.qb_rot;
+    w.out_rot = a.out_rot;
+    w.out_rot.storage = cfg_.output_bits;
+  } else if (a.packed()) {
     w.qkv_a_p = a.qkv_a_packed;
     w.q_b_p = a.q_b_packed;
     w.o_proj_p = a.o_proj_packed;
@@ -614,7 +849,8 @@ MoeWeights GlmDsaModel::moe_view(const GlmDsaMoeResident& m, bool hadamard32, bo
   for (int i = 0; i < 3; ++i) w.shared_packed[i] = m.shared[i];
   w.experts = nullptr;
   w.experts_fp4 = nullptr;
-  w.experts_packed = m.experts.data();
+  if (!m.exl3.empty()) w.experts_exl3 = m.exl3.data();
+  else w.experts_packed = m.experts.data();
   // The routed experts' input form: plain, H32-rotated (NF4I8), or
   // H32-rotated int8 codes (Mixed346; the layer's existing experts read
   // the plain rows by their view's format).
@@ -665,6 +901,13 @@ void GlmDsaModel::prefetch_ffn_side(const GlmDsaLayerResident& r) {
   const size_t H = static_cast<size_t>(cfg_.hidden_size);
   prefetch_.open_window(stream_, prefetch_window_bytes_, prefetch_.boundary_rate());
   if (r.post_norm) prefetch_.add(r.post_norm, H * 2);
+  if (r.dense.gate_exl.tiles)
+    for (const auto& m : {r.dense.gate_exl, r.dense.up_exl, r.dense.down_exl})
+      prefetch_.add(m.tiles, m.tiles_bytes());
+  if (!r.moe && r.dense.gate_rot.codes) {
+    prefetch_.add(r.dense.gate_rot.codes, r.dense.gate_rot.code_bytes());
+    prefetch_.add(r.dense.gate_rot.scales, r.dense.gate_rot.scale_bytes());
+  }
   if (r.moe) {
     if (r.moe_w.router) prefetch_.add(r.moe_w.router, static_cast<size_t>(cfg_.n_routed_experts) * H * 2);
     if (r.moe_w.router_bias) prefetch_.add(r.moe_w.router_bias, static_cast<size_t>(cfg_.n_routed_experts) * 4);
@@ -680,7 +923,18 @@ void GlmDsaModel::prefetch_ffn_side(const GlmDsaLayerResident& r) {
 // Before the MLP fold: the next layer's input norm and its first
 // projections (or the head). Resident stacks only (load_layer is a lookup
 // there).
-void GlmDsaModel::prefetch_attention_side(int layer) {
+static Exl3Matrix xy_quarter(const GlmDsaAttnResident& a, int rank) {
+  return rank == 3 ? a.kv_a_exl : exl3_rows_view(a.q_a_exl, rank * 768, rank == 2 ? 512 : 768);
+}
+
+static GlmProjection quarter(GlmProjection w, int rank) {
+  w.rows /= 4;
+  w.codes += rank * w.code_bytes();
+  w.scales += rank * w.scale_bytes() / 2;
+  return w;
+}
+
+void GlmDsaModel::prefetch_attention_side(int layer, bool split) {
   if (!prefetch_.enabled()) return;
   if (layer >= cfg_.num_hidden_layers) {
     prefetch_head();
@@ -693,7 +947,17 @@ void GlmDsaModel::prefetch_attention_side(int layer) {
   if (r.input_norm) prefetch_.add(r.input_norm, H * 2);
   const GlmDsaAttnResident& a = r.attn;
   const size_t qkv_rows = static_cast<size_t>(cfg_.q_lora_rank + cfg_.kv_lora_rank + cfg_.qk_rope_head_dim);
-  if (a.packed()) {
+  if (a.q_a_exl.tiles) {
+    const auto q = split ? xy_quarter(a, tp_rank()) : a.q_a_exl;
+    prefetch_.add(q.tiles, q.tiles_bytes());
+    if (!split) prefetch_.add(a.kv_a_exl.tiles, a.kv_a_exl.tiles_bytes());
+    if (!split) prefetch_.add(a.qb_exl.tiles, a.qb_exl.tiles_bytes());
+  } else if (a.qkv_rot.codes) {
+    for (const auto& m : {split ? quarter(a.qkv_rot, tp_rank()) : a.qkv_rot, a.qb_rot}) {
+      prefetch_.add(m.codes, m.code_bytes());
+      prefetch_.add(m.scales, m.scale_bytes());
+    }
+  } else if (a.packed()) {
     prefetch_packed(a.qkv_a_packed);
     prefetch_packed(a.q_b_packed);
   } else {
@@ -703,7 +967,8 @@ void GlmDsaModel::prefetch_attention_side(int layer) {
                                static_cast<size_t>(cfg_.q_lora_rank) * 2);
   }
   if (a.owns_indexer()) {
-    prefetch_bf16(a.wq_b, static_cast<size_t>(cfg_.index_n_heads) * cfg_.index_head_dim *
+    if (a.index_exl.tiles) prefetch_.add(a.index_exl.tiles, a.index_exl.tiles_bytes());
+    else prefetch_bf16(a.wq_b, static_cast<size_t>(cfg_.index_n_heads) * cfg_.index_head_dim *
                               static_cast<size_t>(cfg_.q_lora_rank) * 2);
     prefetch_bf16(a.wk, static_cast<size_t>(cfg_.index_head_dim) * H * 2);
     prefetch_bf16(a.wp, static_cast<size_t>(cfg_.index_n_heads) * H * 2);
@@ -724,6 +989,7 @@ void GlmDsaModel::prefetch_head() {
   const size_t H = static_cast<size_t>(cfg_.hidden_size);
   prefetch_.open_window(stream_, prefetch_window_bytes_, prefetch_.boundary_rate());
   if (globals_.final_norm) prefetch_.add(globals_.final_norm, H * 2);
+  if (globals_.head_exl.tiles) prefetch_.add(globals_.head_exl.tiles, globals_.head_exl.tiles_bytes());
   if (globals_.lm_head) prefetch_bf16(globals_.lm_head, static_cast<size_t>(lm_vocab_count_) * H * 2);
 }
 
@@ -792,6 +1058,33 @@ void GlmDsaModel::fold_adapted(int layer, bool attention, uint16_t* buf, int T, 
 void GlmDsaModel::enqueue_dense(const GlmDsaDenseMlpResident& d, const uint16_t* x, int T, uint16_t* out) {
   const int H = cfg_.hidden_size;
   const int I = static_cast<int>(d.local_inter);
+  if (d.gate_exl.tiles) {
+    auto project = [&](const Exl3Matrix& w, const uint16_t* input, uint16_t* output) {
+      launch_exl3_gemm_bf16(input, w.cols, w, output, T, w.rows, w.cols, 0, stream_,
+                            rotated_workspace_, xy_ws_bytes_);
+    };
+    if (!launch_exl3_pair_bf16(x, d.gate_exl, d.up_exl, dense_g_, dense_u_, T, stream_,
+                               rotated_workspace_, xy_ws_bytes_)) {
+      project(d.gate_exl, x, dense_g_);
+      project(d.up_exl, x, dense_u_);
+    }
+    swiglu_limit_bf16(dense_g_, dense_u_, dense_act_, static_cast<int64_t>(T) * I,
+                      std::numeric_limits<float>::infinity(), stream_);
+    project(d.down_exl, dense_act_, out);
+    return;
+  }
+  if (d.gate_rot.codes) {
+    if (T <= kGlmProjectionRows) {
+      glm_project(d.gate_rot, x, dense_act_, T, rotated_workspace_, stream_, &d.up_rot);
+    } else {
+      glm_matmul(gemm_, d.gate_rot, x, dense_g_, T, rotated_workspace_, gemm_ws_, gemm_ws_bytes_, stream_);
+      glm_matmul(gemm_, d.up_rot, x, dense_u_, T, rotated_workspace_, gemm_ws_, gemm_ws_bytes_, stream_);
+      swiglu_limit_bf16(dense_g_, dense_u_, dense_act_, static_cast<int64_t>(T) * I,
+                        std::numeric_limits<float>::infinity(), stream_);
+    }
+    glm_matmul(gemm_, d.down_rot, dense_act_, out, T, rotated_workspace_, gemm_ws_, gemm_ws_bytes_, stream_);
+    return;
+  }
   if (!d.gate || !d.up || !d.down || I <= 0) throw std::runtime_error("run_rows: the dense MLP is unbound");
   gemm_.matmul(x, d.gate, dense_g_, T, I, H, DType::BF16, GemmOut::BF16, static_cast<size_t>(H), gemm_ws_,
                gemm_ws_bytes_, stream_);
@@ -809,6 +1102,21 @@ void GlmDsaModel::enqueue_layer(const GlmDsaLayerResident& r, int pool_layer, ui
   const int H = cfg_.hidden_size;
   const float eps = cfg_.rms_norm_eps;
   build_layer_objects(r);
+  GlmExpertHints* first_hints = nullptr;
+  GlmExpertPrefetch predicted;
+  if (cfg_.loop) {
+    const bool repeated = r.layer >= 26 && r.layer < 54;
+    const size_t bank = repeated ? size_t((r.layer - 26) / 4) * max_tokens_ * (cfg_.index_topk + 129) : 0;
+    const bool second = repeated && (pool_layer & 1);
+    dsa_->loop_visit(repeated ? loop_lists_ + bank : nullptr, loop_tables_, second);
+    if (loop_hints_ && repeated && rows.decode && rows.capture && T <= 8) {
+      auto* hints = loop_hints_ + (r.layer - 26);
+      if (second)
+        predicted = {hints, moe_->graph_expert_table(rows.moe_table_slot), expert_prefetch_count_};
+      else
+        first_hints = hints;
+    }
+  }
   // ---- the attention block --------------------------------------------------
   // The previous layer's closing residual add rides the input norm's first
   // pass (one kernel for the pair; bitwise the add then the norm).
@@ -819,6 +1127,31 @@ void GlmDsaModel::enqueue_layer(const GlmDsaLayerResident& r, int pool_layer, ui
     glm_rmsnorm_bf16(resid, r.input_norm, x_, T, H, eps, stream_);
   }
   uint16_t* attn_out = stage(y_, T, H, rows.capture);
+  const bool split = cfg_.split_qkv && rows.decode && rows.capture && T <= kGlmProjectionRows;
+  if (cfg_.loop) {
+    // Reuse the output stage before O writes it. No zero-padded fold:
+    // each rank publishes only its own contiguous quarter of the row.
+    dsa_->gathered_qkv(split ? attn_out : nullptr);
+    if (split && cfg_.xy_exl3) {
+      const auto w = xy_quarter(r.attn, tp_rank());
+      launch_exl3_gemm_bf16(x_, H, w, attn_out + tp_rank() * T * 768, T, w.rows, H, 768, stream_,
+                            rotated_workspace_, xy_ws_bytes_);
+      // Q-B follows the quarter gather. Stage it on the side stream
+      // during that exchange, leaving the earlier window for QKV-A
+      // and the indexer. No extra collective or main-stream wait.
+      if (prefetch_.enabled()) {
+        prefetch_.open_window(stream_, prefetch_window_bytes_, prefetch_.boundary_rate());
+        prefetch_.add(r.attn.qb_exl.tiles, r.attn.qb_exl.tiles_bytes());
+      }
+      if (!boundary_->can_gather_quarters() || !boundary_->token_partition(attn_out, 4, T * 768, true))
+        throw std::runtime_error("GLM EXL3 QKV gather unavailable");
+    } else if (split) {
+      auto w = quarter(r.attn.qkv_rot, tp_rank());
+      glm_project(w, x_, attn_out + tp_rank() * T * w.rows, T, rotated_workspace_, stream_);
+      if (!boundary_->can_gather_quarters() || !boundary_->token_partition(attn_out, 4, T * w.rows, true))
+        throw std::runtime_error("GLM QKV gather unavailable");
+    }
+  }
   uint16_t* attn_rider = nullptr;
   if constexpr (Adapted) attn_rider = adapter_rider(r.layer, true, attn_out, T, H, rows.capture);
   const auto project_attention = [&](int row0, int count) {
@@ -833,7 +1166,8 @@ void GlmDsaModel::enqueue_layer(const GlmDsaLayerResident& r, int pool_layer, ui
   if (!dsa_->prepare(T)) throw std::runtime_error("run_rows: DSA GEMM plans unavailable");
   if (rows.decode) {
     dsa_->enqueue_decode(x_, pool_, pool_layer, rows.req_ids, rows.pos, rows.spans, rows.num_requests, T,
-                         attn_out, stream_, &prefetch_, /*tail_snapshots=*/nullptr);
+                         attn_out, stream_, &prefetch_, /*tail_snapshots=*/nullptr,
+                         predicted.hints && expert_prefetch_early_ ? &predicted : nullptr);
     project_attention(0, T);
   } else if (rows.num_spans > 0) {
     // The group's spans one by one: each span's rows attend to their own
@@ -862,6 +1196,7 @@ void GlmDsaModel::enqueue_layer(const GlmDsaLayerResident& r, int pool_layer, ui
     project_attention(0, T);
   }
   if (rows.decode) prefetch_ffn_side(r);
+  if (predicted.hints && !expert_prefetch_early_) predicted.issue(prefetch_, stream_);
   // block boundary 1: o_proj's partial
   if constexpr (Adapted) fold_adapted(r.layer, true, attn_out, T, H, rows.capture, attn_rider);
   else fold(attn_out, T, H, rows.capture);
@@ -907,7 +1242,32 @@ void GlmDsaModel::enqueue_layer(const GlmDsaLayerResident& r, int pool_layer, ui
         trace.biased = rows.trace->biased
             ? rows.trace->biased + static_cast<size_t>(row0) * cfg_.n_routed_experts : nullptr;
       }
-      if (rows.decode)
+      if (cfg_.loop) {
+        // The shared expert uses a different codec. Keep the routed sum
+        // unrounded until the shared projection has been added.
+        if (rows.decode) {
+          moe_->enqueue_decode_f32(x_ + offset, routed_out_, count, nullptr, stream_,
+                                   rows.moe_table_slot, false, rows.pos + row0, predicted.hints);
+          if (first_hints)
+            glm_rank_experts(moe_->decode_ids(), moe_->decode_weights(), rows.pos + row0,
+                             count, expert_prefetch_count_, first_hints, stream_);
+          if (rows.trace) {
+            // Kernel copies to mapped staging preserve the graph contract.
+            const size_t n = static_cast<size_t>(count) * cfg_.num_experts_per_tok;
+            device_copy(trace.ids, moe_->decode_ids(), n * sizeof(int32_t), stream_);
+            device_copy(trace.weights, moe_->decode_weights(), n * sizeof(float), stream_);
+          }
+        } else
+          moe_->enqueue_prefill_f32(x_ + offset, routed_out_, count, rows.trace ? &trace : nullptr,
+                                    stream_, MoeExpertKernel::kMma, decode ? count : 0,
+                                    decode ? rows.pos + row0 : nullptr);
+        enqueue_dense(r.dense, x_ + offset, count, ffn_out + offset);
+        if (rows.decode)
+          glm_loop_fold_slots(ffn_out + offset, moe_->decode_slot_down(), moe_->decode_weights(),
+                              rows.pos + row0, count, stream_);
+        else
+          glm_loop_add_routed(ffn_out + offset, routed_out_, count, stream_);
+      } else if (rows.decode)
         moe_->enqueue_decode(x_ + offset, ffn_out + offset, count, nullptr, stream_, rows.moe_table_slot, rows.pos + row0);
       else
         moe_->enqueue_prefill(x_ + offset, ffn_out + offset, count,
@@ -965,7 +1325,7 @@ void GlmDsaModel::enqueue_layer(const GlmDsaLayerResident& r, int pool_layer, ui
     enqueue(0, T, rows.decode, 0);
   }
   gemm_.set_bf12_wide(rows.decode);
-  if (rows.decode) prefetch_attention_side(r.layer + 1);
+  if (rows.decode) prefetch_attention_side(cfg_.loop && pool_layer == 80 ? 26 : r.layer + 1, split);
   // block boundary 2: the sliced down projections
   if constexpr (Adapted) fold_adapted(r.layer, false, ffn_out, T, H, rows.capture, ffn_rider);
   else fold(ffn_out, T, H, rows.capture);
@@ -999,6 +1359,9 @@ void GlmDsaModel::flush_pending_add(uint16_t* resid, int T) {
 
 template <bool Research, bool Adapted>
 GlmDsaModel::Outputs GlmDsaModel::run_rows_impl(const RowRun& run, ResearchOutputs* research) {
+  if constexpr (Research || Adapted) {
+    if (cfg_.loop) throw std::invalid_argument("GLM loop projection capture and adapters are unavailable");
+  }
   const int T = run.T, req = run.req;
   if (pending_add_ != nullptr) throw std::logic_error("run_rows: a residual add is pending from an earlier walk");
   // The packed companions' wide launches are the decode batch's alone (a
@@ -1022,7 +1385,17 @@ GlmDsaModel::Outputs GlmDsaModel::run_rows_impl(const RowRun& run, ResearchOutpu
   };
   if constexpr (Research) capture_residual(resid_);
   Outputs out;
-  const bool traces = !run.decode && route_traces_;
+  const char* route_file = cfg_.loop && !run.decode && !run.capture && tp_rank() == 0
+      ? std::getenv("DGPP_GLM_LOOP_ROUTES") : nullptr;
+  const bool traces = !run.decode && (route_traces_ || route_file);
+  const bool verify_trace = run.capture && run.decode && h_verify_conf_ && T >= 2 && T <= 8;
+  if (verify_trace)
+    device_copy(h_verify_conf_, df_.confidence(), 7 * sizeof(float), stream_);
+  // Offline, single-sequence replay only. These records contain prompt IDs.
+  const char* features = cfg_.loop && !run.decode && !run.capture && tp_rank() == 0
+      ? std::getenv("DGPP_GLM_LOOP_FEATURES") : nullptr;
+  std::vector<uint16_t> taps;
+  if (features) taps.resize(size_t(5) * T * H);
   const size_t K = static_cast<size_t>(cfg_.num_experts_per_tok);
   WalkRows rows;
   rows.run = &run;
@@ -1044,7 +1417,14 @@ GlmDsaModel::Outputs GlmDsaModel::run_rows_impl(const RowRun& run, ResearchOutpu
   static const bool capture_decode_env = std::getenv("DGPP_GLM_DSA_CAPTURE_DECODE") != nullptr;
   const bool capture_layers = run.capture_layers || (session_capture_layers_ && !run.capture) ||
                               (run.decode && !run.capture && capture_decode_env);
-  for (int layer = 0; layer < cfg_.num_hidden_layers; ++layer) {
+  for (int step = 0; step < cfg_.visits(); ++step) {
+    const int layer = cfg_.physical(step);
+    if (cfg_.loop && layer == 26) {
+      flush_pending_add(resid_, T);
+      const int cycle = cfg_.second(step);
+      glm_loop_gate(resid_, globals_.gates[cycle], globals_.biases[cycle], loop_start_, loop_beta_, T, stream_);
+      if (cycle) glm_loop_tables(pool_.block_tables(), loop_tables_, max_requests_, pool_.total_blocks(), stream_);
+    }
     const GlmDsaLayerResident& r = loader_.load_layer(layer);
     MoeTraceStaging trace;
     rows.trace = nullptr;
@@ -1052,8 +1432,8 @@ GlmDsaModel::Outputs GlmDsaModel::run_rows_impl(const RowRun& run, ResearchOutpu
     if (r.moe) {
       const int ordinal = moe_ordinal(layer);
       rows.moe_table_slot = run.capture ? ordinal : -1;
-      if (traces) {
-        const size_t slot = static_cast<size_t>(ordinal) * static_cast<size_t>(max_tokens_) * K;
+      if (traces || verify_trace) {
+        const size_t slot = static_cast<size_t>(step - cfg_.first_k_dense_replace) * static_cast<size_t>(max_tokens_) * K;
         trace.ids = h_route_ids_ + slot;
         trace.weights = h_route_weights_ + slot;
         trace.biased = nullptr;
@@ -1062,7 +1442,23 @@ GlmDsaModel::Outputs GlmDsaModel::run_rows_impl(const RowRun& run, ResearchOutpu
         out.route_weights.emplace_back();
       }
     }
-    enqueue_layer<Research, Adapted>(r, layer, resid_, T, rows, research);
+    enqueue_layer<Research, Adapted>(r, cfg_.cache_layer(step), resid_, T, rows, research);
+    if (cfg_.loop && layer == 53) {
+      flush_pending_add(resid_, T);
+      glm_loop_blend(resid_, loop_start_, loop_beta_, T, stream_);
+    }
+    if (dflash2_) {
+      const int tap = df_.tap(step);
+      if (tap >= 0) {
+        flush_pending_add(resid_, T);
+        df_.project_tap(tap, resid_, T, run.capture);
+      }
+    }
+    if (features && step >= 81 && (step - 81) % 6 == 0) {
+      flush_pending_add(resid_, T);
+      DGPP_CUDA_OK(cudaMemcpyAsync(taps.data() + size_t((step - 81) / 6) * T * H, resid_,
+                                   size_t(T) * H * 2, cudaMemcpyDeviceToHost, stream_));
+    }
     if constexpr (Research) {
       if (layer + 1 < cfg_.num_hidden_layers) {
         flush_pending_add(resid_, T);
@@ -1091,8 +1487,24 @@ GlmDsaModel::Outputs GlmDsaModel::run_rows_impl(const RowRun& run, ResearchOutpu
   } else {
     glm_rmsnorm_bf16(resid_, globals_.final_norm, h_, T, H, cfg_.rms_norm_eps, stream_);
   }
+  if (dflash2_) df_.store_features(T, in.req_ids, in.pos);
+  if (features) {
+    std::vector<int64_t> ids(T);
+    DGPP_CUDA_OK(cudaMemcpyAsync(ids.data(), in.tokens, T * sizeof(int64_t), cudaMemcpyDeviceToHost, stream_));
+    DGPP_CUDA_OK(cudaStreamSynchronize(stream_));
+    if (auto* f = std::fopen(features, "ab")) {
+      const bool ok = std::fwrite(&T, sizeof(T), 1, f) == 1 &&
+                      std::fwrite(ids.data(), sizeof(int64_t), T, f) == ids.size() &&
+                      std::fwrite(taps.data(), sizeof(uint16_t), taps.size(), f) == taps.size();
+      if (std::fclose(f) || !ok) DGPP_LOG_ERROR("GLM feature trace write failed");
+    } else {
+      DGPP_LOG_ERROR("GLM feature trace open failed");
+    }
+  }
   if constexpr (Research) capture_residual(h_);
   const bool packed_logits = project_head_rows(run, [&](int input_row, int output_row, int rows) {
+    if (cfg_.xy_exl3)
+      return xy_logits(h_ + size_t(input_row) * H, logits_ + size_t(output_row) * lm_vocab_count_, rows);
     gemm_.set_bf12_wide(run.decode || input_row < run.decode_rows());
     gemm_.matmul(h_ + static_cast<size_t>(input_row) * H, globals_.lm_head,
                  logits_ + static_cast<size_t>(output_row) * lm_vocab_count_, rows, lm_vocab_count_,
@@ -1107,10 +1519,24 @@ GlmDsaModel::Outputs GlmDsaModel::run_rows_impl(const RowRun& run, ResearchOutpu
   if (run.decode) prefetch_.join(stream_);
   out = finish_run(run, std::move(out), packed_logits);
   if (!run.capture && traces) {
+    if (route_file) DGPP_CUDA_OK(cudaStreamSynchronize(stream_));
     for (size_t l = 0; l < out.route_ids.size(); ++l) {
       const size_t slot = l * static_cast<size_t>(max_tokens_) * K;
       out.route_ids[l].assign(h_route_ids_ + slot, h_route_ids_ + slot + static_cast<size_t>(T) * K);
       out.route_weights[l].assign(h_route_weights_ + slot, h_route_weights_ + slot + static_cast<size_t>(T) * K);
+    }
+    if (route_file) {
+      // One line per prefill chunk, visit-major. Each row contains K IDs.
+      // Offline diagnostic only. Do not expose request text or token IDs.
+      if (auto* file = std::fopen(route_file, "a")) {
+        std::fprintf(file, "%d", T);
+        for (size_t l = 0; l < out.route_ids.size(); ++l) {
+          const auto* ids = h_route_ids_ + l * static_cast<size_t>(max_tokens_) * K;
+          for (size_t i = 0; i < T * K; ++i) std::fprintf(file, " %d", ids[i]);
+        }
+        std::fputc('\n', file);
+        std::fclose(file);
+      }
     }
   }
   return out;

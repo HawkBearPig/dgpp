@@ -21,7 +21,9 @@
 #include "common/cuda_check.hpp"
 #include "common/dtypes.hpp"
 #include "kernels/exl3_gemv.hpp"
+#include "kernels/glm_projection.hpp"
 #include "models/exl3_matrix.hpp"
+#include "models/moe.hpp"
 #include "scale_gemm_test_helpers.hpp"
 
 namespace {
@@ -108,8 +110,66 @@ std::vector<double> oracle(const Exl3HostMatrix& h, const std::vector<double>& i
   return all;
 }
 
-// Compare a full wide prefill and a non-tile tail with the original
-// 128-row decode launches. Include output padding between head groups.
+void test_fractional_slots() {
+  using namespace dgpp;
+  Rng rng(0x54);
+  constexpr int m = 8, n = 256, k = 512;
+  for (int bits : {3, 15, 25, 35}) {
+    const auto h = exl3_random_matrix(rng, n, k, bits, 0.03f, 1.f);
+    const auto act = make_act(rng, m, k, k, 1.f);
+    auto ref = oracle(h, exl3_inner_weights(h), act, k, m);
+    std::vector<uint16_t> xh(m * k);
+    for (int r = 0; r < m; ++r)
+      exl3_rotate_row_in(act.data() + r*k, h.suh.data(), k, xh.data() + r*k);
+    Device d;
+    d.act = upload(xh);
+    d.suh = upload(h.suh);
+    d.svh = upload(h.svh);
+    d.tiles = upload(h.tiles);
+    std::vector<float> got(m*n);
+    d.out_f32 = upload(got);
+    auto* views = upload(std::vector<MoeExpertView>(3, MoeExpertView::of(view_of(h, d))));
+    auto* ids = upload(std::vector<int32_t>(m, 0));
+    launch_exl3_moe_slot_down(d.act, k, ids, nullptr, nullptr, views, n, bits, bits,
+                              d.out_f32, n, m, m, 3, 0, nullptr);
+    DGPP_CUDA_OK(cudaMemcpy(got.data(), d.out_f32, got.size()*4, cudaMemcpyDeviceToHost));
+    auto* seg = upload(std::vector<MoeSegment>{{0, m, 0}});
+    launch_exl3_moe_grouped_f32(d.act, k, seg, 1, m, views, 2, bits, d.out_f32, n, n, k, nullptr);
+    std::vector<float> prefill(got.size());
+    DGPP_CUDA_OK(cudaMemcpy(prefill.data(), d.out_f32, prefill.size()*4, cudaMemcpyDeviceToHost));
+    cudaFree(seg);
+    cudaFree(ids);
+    cudaFree(views);
+    if (prefill != got) throw std::runtime_error("grouped EXL3 differs from slots");
+    for (size_t i = 0; i < got.size(); ++i)
+      if (!std::isfinite(got[i]) || std::abs(got[i] - ref[i]) > 0.001 + 0.0001 * std::abs(ref[i]))
+        throw std::runtime_error("fractional EXL3 mismatch at width tag " + std::to_string(bits) + " i " + std::to_string(i) + " got " + std::to_string(got[i]) + " ref " + std::to_string(ref[i]));
+  }
+}
+
+void test_draft_expansion() {
+  using namespace dgpp;
+  Rng rng(54);
+  const auto h = exl3_random_matrix(rng, 384, 256, 8, 0.03f, 1.f);
+  const auto weights = exl3_reconstruct(h);
+  Device d;
+  d.suh = upload(h.suh);
+  d.svh = upload(h.svh);
+  d.tiles = upload(h.tiles);
+  std::vector<uint16_t> rows(256 * 256);
+  d.out_bf16 = upload(rows);
+  glm_exl_draft_rows(view_of(h, d), 64, 256, d.out_bf16, nullptr);
+  DGPP_CUDA_OK(cudaMemcpy(rows.data(), d.out_bf16, rows.size()*2, cudaMemcpyDeviceToHost));
+  for (int n = 0; n < 256; ++n)
+    for (int k = 0; k < 256; ++k) {
+      const double ref = weights[(n + 64) * 256 + k];
+      const double got = bf16_bits_to_float(rows[n*256+k]);
+      if (!(std::abs(got-ref) < 0.000001 + 0.004*std::abs(ref)))
+        throw std::runtime_error("EXL3 draft row reconstruction mismatch");
+    }
+}
+
+// Compare grouped prefill with the 128-row decode launches.
 void test_four_groups() {
   Rng rng(0xd352);
   constexpr int n = 1024, k = 4096, stride = 4 * n + 32, as = 4 * k + 8;
@@ -130,6 +190,17 @@ void test_four_groups() {
   std::vector<uint16_t> ref(16 * stride), got(16 * stride);
   a.out_bf16 = upload(ref);
   for (int rows : {1, 3, 6, 8, 16}) {
+    for (int g = 0; g < 2; ++g)
+      dgpp::launch_exl3_gemm_bf16(a.act, k, w[g], a.out_bf16 + g * rows*n, rows, n, k, n,
+                                  nullptr, a.ws, a.ws_bytes);
+    const auto pair_bytes = 2 * rows * n * sizeof(uint16_t);
+    DGPP_CUDA_OK(cudaMemcpy(ref.data(), a.out_bf16, pair_bytes, cudaMemcpyDeviceToHost));
+    DGPP_CUDA_OK(cudaMemset(a.out_bf16, 0, pair_bytes));
+    if (!dgpp::launch_exl3_pair_bf16(a.act, w[0], w[1], a.out_bf16, a.out_bf16 + rows*n,
+                                     rows, nullptr, a.ws, a.ws_bytes))
+      throw std::runtime_error("pair rejected valid shape");
+    DGPP_CUDA_OK(cudaMemcpy(got.data(), a.out_bf16, pair_bytes, cudaMemcpyDeviceToHost));
+    if (std::memcmp(ref.data(), got.data(), pair_bytes)) throw std::runtime_error("paired rotation mismatch");
     const auto bytes = ref.size() * sizeof(uint16_t);
     DGPP_CUDA_OK(cudaMemset(a.out_bf16, 0xa5, bytes));
     for (int g = 0; g < 4; ++g)
@@ -316,7 +387,7 @@ int main() {
     const char* name;
     void (*fn)();
   };
-  const Case cases[] = {{"contract", test_contract}, {"dense prefill", test_prefill},
+  const Case cases[] = {{"draft head", test_draft_expansion}, {"fractional slots", test_fractional_slots}, {"contract", test_contract}, {"dense prefill", test_prefill},
                         {"four groups", test_four_groups}, {"parity + row invariance", test_parity}};
   int failed = 0;
   for (const Case& c : cases) {

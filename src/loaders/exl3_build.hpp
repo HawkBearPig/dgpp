@@ -39,12 +39,14 @@ Exl3SourceShape exl3_source_shape(const Builder& b, const std::string& base) {
   const auto& svh = b.expected(base + ".svh");
   const auto& marker = b.expected(base + ".mul1");
   if (trellis.dtype != DType::I16 || trellis.shape.size() != 3 || suh.dtype != DType::F16 || svh.dtype != DType::F16 ||
-      marker.dtype != DType::I32 || !marker.shape.empty() || trellis.shape[2] % kExl3Tile != 0)
+      marker.dtype != DType::I32 || !marker.shape.empty() || trellis.shape[2] % 8 != 0 || trellis.shape[2] <= 0 || trellis.shape[2] > 128)
     b.fail("'" + base + "' is not an EXL3 quadruple");
   Exl3SourceShape s;
   s.K = trellis.shape[0] * kExl3Tile;
   s.N = trellis.shape[1] * kExl3Tile;
-  s.bits = static_cast<int>(trellis.shape[2] / kExl3Tile);
+  const int pair = trellis.shape[2] / 8;
+  if ((pair & 1) && !exl3_fractional(pair * 5)) b.fail("unsupported fractional EXL3 width");
+  s.bits = pair & 1 ? pair * 5 : pair / 2;
   exl3_check_geometry(s.N, s.K, s.bits, b.who.c_str());
   if (suh.shape != std::vector<int64_t>{s.K} || svh.shape != std::vector<int64_t>{s.N})
     b.fail("EXL3 suh / svh geometry mismatch on " + base);

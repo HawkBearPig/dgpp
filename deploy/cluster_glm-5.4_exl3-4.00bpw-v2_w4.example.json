@@ -1,0 +1,27 @@
+{
+  "model": "HawkBearPig/GLM-5.4-EXL3-4.00bpw-v2",
+  "world_size": 4,
+  "release": "",
+  "engine": {
+    "max_concurrency": 4,
+    "kv_capacity": 65536,
+    "kv_dtype": "fp8",
+    "bf16_weights": "checkpoint",
+    "attention_weights": "glm54-split-o6",
+    "embed_sharding": "vocab",
+    "default_max_tokens": 8192,
+    "queue_limit": 8,
+    "max_connections": 64,
+    "decode_graph": true,
+    "mtp": false,
+    "prefix_cache_gib": 1,
+    "admission": "full",
+    "admission_window": 256,
+    "sampling_candidates": 128,
+    "stats_interval_s": 10,
+    "l2_prefetch_window_mib": 18
+  },
+  "paths": {
+    "resident_cache": "~/.cache/dgpp/resident"
+  }
+}
