@@ -1793,6 +1793,15 @@ void QwenModel::graph_prepare() {
     const QwenLayerResident& r = loader_.load_layer(layer);
     build_layer_objects(r);
     moe_->prepare_graph_table(layer, stream_);
+    // Only resident backbone experts have the same owner across every
+    // prefill and decode. The optional host reference and the draft keep
+    // checkpoint order. The resident image was written before this step.
+    if (cfg_.experts_nvfp4 && !moe_prefill_host_path_) {
+      moe_->routed().pack_nvfp4_graph_table(layer, stream_);
+      if (layer == 0 && moe_->routed().warp_packed_nvfp4())
+        DGPP_LOG_INFO("Qwen: warp-packed NVFP4 routed experts, hidden {}, local intermediate {}",
+                      moe_cfg_.hidden, moe_cfg_.inter);
+    }
     if (pack) pack_layer_companions(layer, r);
   }
   if (mtp_) {

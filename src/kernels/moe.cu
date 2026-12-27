@@ -1,4 +1,5 @@
 #include "kernels/moe_launch.hpp"
+#include "kernels/moe_nvfp4.hpp"
 #include "kernels/moe_route_tables.hpp"
 #include "kernels/moe_activation.cuh"
 #include "kernels/moe_pairs.cuh"
@@ -2611,7 +2612,7 @@ namespace {
 // way: bitwise. The mixed pair and the down kernel keep plain loads.
 constexpr bool kFp4SlotStreaming = false;
 
-template <int K, bool kSharedFp4, int kGroup = fp4_gemv::kGroup, bool kStream = false>
+template <int K, bool kSharedFp4, int kGroup = fp4_gemv::kGroup, bool kStream = false, bool WarpPacked = false>
 __global__ void moe_slot_gate_up_swiglu_fp4_kernel(
     const uint16_t* __restrict__ x, size_t x_stride,
     const int32_t* __restrict__ ids, const int32_t* __restrict__ order,
@@ -2667,12 +2668,12 @@ __global__ void moe_slot_gate_up_swiglu_fp4_kernel(
   // The first pass's weight loads in flight before the activations are
   // staged (fp4_gemv.cuh: PassLoads).
   fp4_gemv::PassLoads<G::pass_chunks(0)> L0, L1;
-  fp4_gemv::issue_pass_pair<K, 0, G::pass_chunks(0), kGroup, kStream>(
+  fp4_gemv::issue_pass_pair<K, 0, G::pass_chunks(0), kGroup, kStream, WarpPacked>(
       vg.payload, vg.fp4_scales, vu.payload, vu.fp4_scales, n0, n, L0, L1);
   fp8_gemv::stage_activations<1>(x + static_cast<size_t>(t) * x_stride, x_stride, k, sx);
   __syncthreads();
   float acc_g[fp4_gemv::kSteps][1], acc_u[fp4_gemv::kSteps][1];
-  fp4_gemv::warp_row_dots_pair_issued<K, 1, kGroup, kStream>(
+  fp4_gemv::warp_row_dots_pair_issued<K, 1, kGroup, kStream, WarpPacked>(
       L0, L1, vg.payload, vg.fp4_scales, vu.payload, vu.fp4_scales, sx, n0, n, acc_g, acc_u);
   // MXFP4 (kGroup 32) has no global: the dots stand undivided.
   const float gg = kGroup == fp4_gemv::kGroup ? *vg.fp4_global : 1.f;
@@ -2794,7 +2795,7 @@ constexpr int kSlotDownDepth = DGPP_FP4_SLOT_DOWN_LOOKAHEAD;  // units ahead; 0:
 constexpr int kSlotDownQueue = kSlotDownDepth > 0 ? kSlotDownDepth : 1;  // units held past the current one
 constexpr size_t kSlotDownPiece = 512;
 
-template <int K, bool kSharedFp4, int kGroup = fp4_gemv::kGroup>
+template <int K, bool kSharedFp4, int kGroup = fp4_gemv::kGroup, bool WarpPacked = false>
 __global__ void moe_slot_down_fp4_kernel(
     const uint16_t* __restrict__ act, size_t act_stride,
     const int32_t* __restrict__ ids, const int32_t* __restrict__ order,
@@ -2873,7 +2874,7 @@ __global__ void moe_slot_down_fp4_kernel(
       const int base = (kSharedFp4 && shared) ? shared_view_base
                                               : ids[static_cast<size_t>(t) * top_k + j] * 3;
       v = views[static_cast<size_t>(base) + 2];
-      fp4_gemv::issue_pass<K, 0, G::pass_chunks(0), kGroup, kFp4SlotStreaming>(v.payload, v.fp4_scales, n0, n, L0);
+      fp4_gemv::issue_pass<K, 0, G::pass_chunks(0), kGroup, kFp4SlotStreaming, WarpPacked>(v.payload, v.fp4_scales, n0, n, L0);
     }
     // 2. The look-ahead: the block's first turn takes kSlotDownDepth units,
     //    every later turn one, and prefetches them.
@@ -2950,7 +2951,7 @@ __global__ void moe_slot_down_fp4_kernel(
         fp8_gemv::stage_activations<1>(act + static_cast<size_t>(slot) * act_stride, act_stride, k, sx);
         __syncthreads();
         float acc[fp4_gemv::kSteps][1];
-        fp4_gemv::warp_row_dots_issued<K, 1, kGroup, kFp4SlotStreaming>(L0, v.payload, v.fp4_scales, sx, n0, n, acc);
+        fp4_gemv::warp_row_dots_issued<K, 1, kGroup, kFp4SlotStreaming, WarpPacked>(L0, v.payload, v.fp4_scales, sx, n0, n, acc);
 #pragma unroll
         for (int st = 0; st < fp4_gemv::kSteps; ++st) {
           bool mine = false;
@@ -4421,7 +4422,7 @@ __device__ __forceinline__ uint32_t decode_pair_bf16_mx(uint32_t byte, float s) 
 // finished dot), 32 = MXFP4 (e8m0 per 32, no global; DeepSeek-V4.1-Flash's
 // routed experts, 2026-09-14). A stage's 64 k spans 4 or 2 scale bytes per
 // row; the ring keeps 4 bytes per row either way.
-template <typename OutT, int kGroup, int TileRows>
+template <typename OutT, int kGroup, int TileRows, int WarpK = 0>
 __global__ __launch_bounds__(fp4_ldm::kThreads, 2) void moe_grouped_mma_fp4_ldm_kernel(
     const uint16_t* __restrict__ act, size_t act_stride, int act_vec,
     const int32_t* __restrict__ act_rows, const MoeSegment* __restrict__ segs,
@@ -4543,7 +4544,13 @@ __global__ __launch_bounds__(fp4_ldm::kThreads, 2) void moe_grouped_mma_fp4_ldm_
         const int gk = k0 + b_half * 32;
         const int in_codes = b_ok ? max(0, min(32, k - gk)) : 0;
         uint8_t* cdst = slotCodes(slot) + static_cast<size_t>(b_row) * kRawStride + b_half * 16;
-        if (codes16) {
+        if constexpr (WarpK) {
+          // Each stage spans two adjacent chunks. Every supported lane
+          // group is even, so its two scale words also stay together.
+          static_assert(fp4_gemv::Geom<WarpK>::lanes_per_row % 2 == 0);
+          const auto chunk = fp4_gemv::warp_chunk<WarpK>(gn, gk / 32);
+          cp_async(cdst, b_ok ? v.payload + 16 * chunk : v.payload, 16, b_ok ? 16 : 0);
+        } else if (codes16) {
           cp_async(cdst, in_codes > 0 ? b_codes + gk / 2 : v.payload, 16, in_codes / 2);
         } else {
 #pragma unroll
@@ -4556,12 +4563,16 @@ __global__ __launch_bounds__(fp4_ldm::kThreads, 2) void moe_grouped_mma_fp4_ldm_
         // DRAM sees quarter-line requests. Pull the row's NEXT 128-byte line
         // (the codes of stages s+4 .. s+7) into L2 as a whole line, two
         // stages ahead of the ring's own copies.
+        // The packed gate/up still has 256 contiguous bytes per
+        // row in each strip. Follow its next line across strip boundaries.
         if (b_half == 0 && b_ok && (s % 4) == 0) {
 #pragma unroll
           for (int l = (s == 0 ? 1 : kPrefetchLines); l <= kPrefetchLines; ++l) {
             const int nk = k0 + 4 * BK * l;
             if (nk < k) {
               const uint8_t* line = b_codes + nk / 2;
+              if constexpr (WarpK)
+                line = v.payload + 16 * fp4_gemv::warp_chunk<WarpK>(gn, nk / 32);
               asm volatile("prefetch.global.L2 [%0];" ::"l"(line));
             }
           }
@@ -4570,7 +4581,10 @@ __global__ __launch_bounds__(fp4_ldm::kThreads, 2) void moe_grouped_mma_fp4_ldm_
       if (tid < BN) {
         const int in_groups = s_ok ? max(0, min(kGroupsPerStage, (k - k0) / kGroup)) : 0;
         uint8_t* sdst = slotScales(slot) + static_cast<size_t>(s_row) * kGroupsPerRow;
-        if (scales4) {
+        if constexpr (WarpK) {
+          const auto chunk = fp4_gemv::warp_chunk<WarpK>(n0 + s_row, k0 / 32);
+          cp_async(sdst, s_ok ? v.fp4_scales + 2 * chunk : v.fp4_scales, 4, s_ok ? 4 : 0);
+        } else if (scales4) {
           cp_async(sdst, in_groups > 0 ? s_scales + k0 / kGroup : v.fp4_scales, 4, in_groups);
         } else {
           uint32_t w = 0;
@@ -4580,7 +4594,7 @@ __global__ __launch_bounds__(fp4_ldm::kThreads, 2) void moe_grouped_mma_fp4_ldm_
           *reinterpret_cast<uint32_t*>(sdst) = w;
         }
         // The scales' next 128-byte line likewise (32 stages at 4 bytes per stage, 64 at 2).
-        if (s_ok && (s % (128 / kGroupsPerStage)) == 0) {
+        if (!WarpK && s_ok && (s % (128 / kGroupsPerStage)) == 0) {
           const int nk = k0 + (128 / kGroupsPerStage) * BK;
           if (nk < k) {
             const uint8_t* line = s_scales + nk / kGroup;
@@ -4681,7 +4695,7 @@ __global__ __launch_bounds__(fp4_ldm::kThreads, 2) void moe_grouped_mma_fp4_ldm_
   }
 }
 
-template <typename OutT, int TileRows = 64>
+template <typename OutT, int TileRows = 64, int WarpK = 0>
 void launch_moe_grouped_mma_fp4_ldm(const uint16_t* act, size_t act_stride, const int32_t* act_rows,
                                     const MoeSegment* segs, int n_segs, int max_rows,
                                     int rows_per_block, const MoeExpertView* views, int which,
@@ -4709,7 +4723,7 @@ void launch_moe_grouped_mma_fp4_ldm(const uint16_t* act, size_t act_stride, cons
   const int gi = fp4_group == kFp4Group ? 0 : 1;
   if (!opted_in[gi]) {
     DGPP_CUDA_OK(cudaFuncSetAttribute(
-        gi == 0 ? moe_grouped_mma_fp4_ldm_kernel<OutT, kFp4Group, TileRows>
+        gi == 0 ? moe_grouped_mma_fp4_ldm_kernel<OutT, kFp4Group, TileRows, WarpK>
                 : moe_grouped_mma_fp4_ldm_kernel<OutT, kMxfp4Group, TileRows>,
         cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(tile_smem)));
     opted_in[gi] = true;
@@ -4719,7 +4733,7 @@ void launch_moe_grouped_mma_fp4_ldm(const uint16_t* act, size_t act_stride, cons
     throw std::invalid_argument("moe grouped mma fp4 ldm: grid too large");
   const dim3 grid(n_tiles * static_cast<unsigned>(m_tiles), static_cast<unsigned>(n_segs), 1u);
   if (gi == 0)
-    moe_grouped_mma_fp4_ldm_kernel<OutT, kFp4Group, TileRows>
+    moe_grouped_mma_fp4_ldm_kernel<OutT, kFp4Group, TileRows, WarpK>
         <<<grid, kThreads, tile_smem, stream>>>(act, act_stride, act_vec, act_rows, segs, views,
                                                 which, out, out_stride, n, k, m_tiles);
   else
@@ -4776,11 +4790,11 @@ constexpr int kMaxScaleTile = 32768;      // the tile's scale bytes in shared me
 constexpr size_t a_win_bytes(int tile_rows) { return static_cast<size_t>(tile_rows) * kAPad * 2; }
 }  // namespace fp4_reg
 
-template <typename OutT, int TileRows>
+template <typename OutT, int TileRows, int WarpK = 0>
 __global__ __launch_bounds__(fp4_reg::kThreads, 2) void moe_grouped_mma_fp4_reg_kernel(
     const uint16_t* __restrict__ act, size_t act_stride, const int32_t* __restrict__ act_rows,
     const MoeSegment* __restrict__ segs, const MoeExpertView* __restrict__ views, int which, OutT* __restrict__ out,
-    size_t out_stride, int n, int k, int n_tiles, int scale_tile_bytes) {
+    size_t out_stride, int n, int k, int n_tiles, int scale_tile_bytes, int m_tiles) {
   dgpp_pdl_wait();
   using namespace fp4_reg;
   using fp4_ldm::decode_pair_bf16;
@@ -4803,9 +4817,19 @@ __global__ __launch_bounds__(fp4_reg::kThreads, 2) void moe_grouped_mma_fp4_reg_
   uint8_t* sScales = smem + 2 * kAWin;
   auto slotA = [&](int slot) { return reinterpret_cast<uint16_t*>(smem + static_cast<size_t>(slot) * kAWin); };
 
-  const MoeSegment seg = segs[static_cast<int>(blockIdx.x) / n_tiles];
-  if (seg.rows <= 0) return;  // a segment without rows (no barrier yet)
-  const int n0 = (static_cast<int>(blockIdx.x) % n_tiles) * BN;
+  constexpr bool packed_down = WarpK == 320 || WarpK == 640;
+  int tile = static_cast<int>(blockIdx.x);
+  int m0 = 0;
+  if constexpr (packed_down && TileRows == 64) {
+    // Keep adjacent M tiles of the same weight slice together in L2.
+    m0 = (tile % m_tiles) * TileRows;
+    tile /= m_tiles;
+  }
+  MoeSegment seg = segs[tile / n_tiles];
+  if (m0 >= seg.rows) return;
+  seg.row0 += m0;
+  seg.rows -= m0;
+  const int n0 = (tile % n_tiles) * BN;
   const MoeExpertView v = views[seg.expert * 3 + which];
   const float g = *v.fp4_global;
   const int tile_n = min(BN, n - n0);
@@ -4870,16 +4894,42 @@ __global__ __launch_bounds__(fp4_reg::kThreads, 2) void moe_grouped_mma_fp4_reg_
   // A line of codes: own[j] is the lane's chunk of its own row (the line's
   // lower half), other[j] its chunk of the partner row (the upper half). A
   // chunk past the row's end is not loaded.
+  auto load_chunk = [&](const uint8_t* plain, int line, int j, int parity, int c) {
+    if constexpr (WarpK) {
+      const int row = n0 + warp * 16 + j * 8 + (q & ~1) + parity;
+      const auto idx = fp4_gemv::warp_chunk<WarpK>(row, line * (kLine / 32) + c);
+      return reinterpret_cast<const uint4*>(v.payload)[idx];
+    }
+    return *reinterpret_cast<const uint4*>(plain + static_cast<size_t>(line) * (kLine / 2));
+  };
   auto load_line = [&](int line, uint4 (&own)[2], uint4 (&other)[2]) {
+    if constexpr (packed_down) {
+      // One warp reads 16 rows x 2 chunks (K=320) or 8 rows x 4
+      // chunks (K=640) per instruction. Every N tile is complete.
+      using G = fp4_gemv::Geom<WarpK>;
+      static_assert(G::lanes_per_row == 2 || G::lanes_per_row == 4);
+      auto strip = [&](int half, int j) {
+        const int row = n0 + warp * 16 + (G::lanes_per_row == 4 ? j * 8 : 0);
+        const int c = line * 8 + half * 4 + (G::lanes_per_row == 2 ? j * 2 : 0);
+        if (c >= G::row_chunks) return make_uint4(0, 0, 0, 0);
+        return reinterpret_cast<const uint4*>(v.payload)[fp4_gemv::warp_chunk<WarpK>(row, c) + lane];
+      };
 #pragma unroll
-    for (int j = 0; j < 2; ++j) {
-      uint4 we = make_uint4(0u, 0u, 0u, 0u), wo = make_uint4(0u, 0u, 0u, 0u);
-      if (ok_even[j] && line * kLine + c_even * 32 < k)
-        we = *reinterpret_cast<const uint4*>(p_even[j] + static_cast<size_t>(line) * (kLine / 2));
-      if (ok_odd[j] && line * kLine + c_odd * 32 < k)
-        wo = *reinterpret_cast<const uint4*>(p_odd[j] + static_cast<size_t>(line) * (kLine / 2));
-      own[j] = odd ? wo : we;
-      other[j] = odd ? we : wo;
+      for (int j = 0; j < 2; ++j) {
+        own[j] = strip(0, j);
+        other[j] = strip(1, j);
+      }
+    } else {
+#pragma unroll
+      for (int j = 0; j < 2; ++j) {
+        uint4 we = make_uint4(0u, 0u, 0u, 0u), wo = make_uint4(0u, 0u, 0u, 0u);
+        if (ok_even[j] && line * kLine + c_even * 32 < k)
+          we = load_chunk(p_even[j], line, j, 0, c_even);
+        if (ok_odd[j] && line * kLine + c_odd * 32 < k)
+          wo = load_chunk(p_odd[j], line, j, 1, c_odd);
+        own[j] = odd ? wo : we;
+        other[j] = odd ? we : wo;
+      }
     }
   };
 
@@ -4907,14 +4957,21 @@ __global__ __launch_bounds__(fp4_reg::kThreads, 2) void moe_grouped_mma_fp4_reg_
     for (int sp = 0; sp < kWin / 16; ++sp) {
       const int ks = win * (kWin / 16) + sp;     // the k16 step: its scale byte in a row
       if (ks * 16 >= k) break;                   // past the row's end in a last partial window
-      const int owner = group | (sp / 2);        // the lane that holds the step's eight bytes
       uint32_t bfrag[2][2];
 #pragma unroll
       for (int j = 0; j < 2; ++j) {
-        const uint32_t lo = __shfl_sync(0xffffffffu, (sp & 1) ? src[j].z : src[j].x, owner);
-        const uint32_t hi = __shfl_sync(0xffffffffu, (sp & 1) ? src[j].w : src[j].y, owner);
+        // Pick the lane that loaded this MMA row and k16 step. At
+        // width 320 the two n8 tiles share a strip, one per half warp.
+        const int owner = WarpK == 320 ? 16 * j + q * 2 + ((sp / 2) & 1)
+                          : WarpK == 640 ? q * 4 + sp / 2 : group | (sp / 2);
+        const uint4 word = src[WarpK == 320 ? sp / 4 : j];
+        const uint32_t lo = __shfl_sync(0xffffffffu, (sp & 1) ? word.z : word.x, owner);
+        const uint32_t hi = __shfl_sync(0xffffffffu, (sp & 1) ? word.w : word.y, owner);
         const int bn = warp * 16 + j * 8 + q;
-        const uint8_t sc = sScales[static_cast<size_t>(bn) * scale_stride + ks];
+        // The scale tile is copied verbatim. Its first row starts a warp group.
+        size_t idx = static_cast<size_t>(bn) * scale_stride + ks;
+        if constexpr (WarpK) idx = 2 * fp4_gemv::warp_chunk<WarpK>(bn, ks / 2) + ks % 2;
+        const uint8_t sc = sScales[idx];
         const __half2 s2 = __half2half2(__half(__nv_cvt_fp8_to_halfraw(static_cast<__nv_fp8_storage_t>(sc), __NV_E4M3)));
         bfrag[j][0] = decode_pair_bf16(__byte_perm(lo, 0u, byte_sel), s2);
         bfrag[j][1] = decode_pair_bf16(__byte_perm(hi, 0u, byte_sel), s2);
@@ -4978,10 +5035,10 @@ bool moe_fp4_reg_shape(const uint16_t* act, size_t act_stride, int max_rows, int
          reinterpret_cast<uintptr_t>(act) % 16 == 0 && (act_stride % 8) == 0;
 }
 
-template <typename OutT, int TileRows>
+template <typename OutT, int TileRows, int WarpK = 0>
 void launch_moe_grouped_mma_fp4_reg(const uint16_t* act, size_t act_stride, const int32_t* act_rows,
                                     const MoeSegment* segs, int n_segs, const MoeExpertView* views, int which, OutT* out,
-                                    size_t out_stride, int n, int k, cudaStream_t stream) {
+                                    size_t out_stride, int n, int k, cudaStream_t stream, int m_tiles = 1) {
   using namespace fp4_reg;
   if (n_segs <= 0 || n <= 0) return;
   if (!act || !segs || !views || !out) throw std::invalid_argument("moe grouped mma fp4 reg: null pointer");
@@ -4989,16 +5046,17 @@ void launch_moe_grouped_mma_fp4_reg(const uint16_t* act, size_t act_stride, cons
   const size_t tile_smem = 2 * a_win_bytes(TileRows) + static_cast<size_t>(scale_tile);
   static bool opted_in = false;  // the dynamic smem opt-in, once per instantiation
   if (!opted_in) {
-    DGPP_CUDA_OK(cudaFuncSetAttribute(moe_grouped_mma_fp4_reg_kernel<OutT, TileRows>,
+    DGPP_CUDA_OK(cudaFuncSetAttribute(moe_grouped_mma_fp4_reg_kernel<OutT, TileRows, WarpK>,
                                       cudaFuncAttributeMaxDynamicSharedMemorySize,
                                       static_cast<int>(2 * a_win_bytes(TileRows) + kMaxScaleTile)));
     opted_in = true;
   }
   const int n_tiles = (n + BN - 1) / BN;
-  if (static_cast<size_t>(n_tiles) * static_cast<size_t>(n_segs) > 0x7fffffffu)
+  if (static_cast<size_t>(n_tiles) * static_cast<size_t>(n_segs) * m_tiles > 0x7fffffffu)
     throw std::invalid_argument("moe grouped mma fp4 reg: grid too large");
-  moe_grouped_mma_fp4_reg_kernel<OutT, TileRows><<<static_cast<unsigned>(n_tiles * n_segs), kThreads, tile_smem, stream>>>(
-      act, act_stride, act_rows, segs, views, which, out, out_stride, n, k, n_tiles, scale_tile);
+  const unsigned blocks = static_cast<unsigned>(n_tiles * n_segs * m_tiles);
+  moe_grouped_mma_fp4_reg_kernel<OutT, TileRows, WarpK><<<blocks, kThreads, tile_smem, stream>>>(
+      act, act_stride, act_rows, segs, views, which, out, out_stride, n, k, n_tiles, scale_tile, m_tiles);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
@@ -5986,34 +6044,37 @@ void check_fp4_mma_shape(int k, const char* who, int fp4_group) {
 // down 2.03 / 3.21 / 7.89 against the two-stage kernel's 2.61 / 3.84 /
 // 9.58). Bitwise the reference on both shapes (the bench's checks and
 // glm_moe_test's segment pin).
-template <typename OutT>
+template <typename OutT, int WarpK = 0>
 void launch_moe_grouped_mma_fp4(const uint16_t* act, size_t act_stride, const int32_t* act_rows,
                                 const MoeSegment* segs, int n_segs, int max_rows,
                                 int rows_per_block, const MoeExpertView* views, int which,
                                 OutT* out, size_t out_stride, int n, int k, cudaStream_t stream,
                                 int fp4_group, int tile_rows = 64) {
-  // A decode pass (every segment within 64 rows) takes the register form:
-  // the same chain per output element, the weights straight from memory.
-  if (moe_fp4_reg_shape(act, act_stride, max_rows, rows_per_block, k, fp4_group)) {
-    if (max_rows <= 16)
-      launch_moe_grouped_mma_fp4_reg<OutT, 16>(act, act_stride, act_rows, segs, n_segs, views, which, out, out_stride, n,
-                                               k, stream);
-    else if (max_rows <= 32)
-      launch_moe_grouped_mma_fp4_reg<OutT, 32>(act, act_stride, act_rows, segs, n_segs, views, which, out, out_stride, n,
-                                               k, stream);
-    else
-      launch_moe_grouped_mma_fp4_reg<OutT, 64>(act, act_stride, act_rows, segs, n_segs, views, which, out, out_stride, n,
-                                               k, stream);
-    return;
+  // Short segments fit in one register tile. Packed down reuses
+  // the contiguous warp loads for long segments by splitting M.
+  constexpr bool packed_down = WarpK == 320 || WarpK == 640;
+  if (packed_down || moe_fp4_reg_shape(act, act_stride, max_rows, rows_per_block, k, fp4_group)) {
+    auto reg = [&]<int Rows>() {
+      const int m_tiles = packed_down && Rows == 64 ? (max_rows + 63) / 64 : 1;
+      launch_moe_grouped_mma_fp4_reg<OutT, Rows, WarpK>(act, act_stride, act_rows, segs, n_segs, views, which,
+                                                       out, out_stride, n, k, stream, m_tiles);
+    };
+    if (max_rows <= 16) return reg.template operator()<16>();
+    if (max_rows <= 32) return reg.template operator()<32>();
+    return reg.template operator()<64>();
   }
   // MiniMax can use a smaller activation ring for short expert segments.
   // Each dot retains the same ascending-k16 MMA chain and final division.
   const auto launch = [&]<int Rows>() {
-    launch_moe_grouped_mma_fp4_ldm<OutT, Rows>(act, act_stride, act_rows, segs, n_segs, max_rows,
+    launch_moe_grouped_mma_fp4_ldm<OutT, Rows, WarpK>(act, act_stride, act_rows, segs, n_segs, max_rows,
                                                rows_per_block, views, which, out, out_stride, n, k,
                                                stream, fp4_group);
   };
-  if (tile_rows == 16)
+  if constexpr (packed_down)
+    return;
+  else if constexpr (WarpK)
+    launch.template operator()<64>();
+  else if (tile_rows == 16)
     launch.template operator()<16>();
   else if (tile_rows == 64)
     launch.template operator()<64>();
@@ -6137,6 +6198,116 @@ void launch_moe_grouped_mma_fp4_ref(const uint16_t* act, size_t act_stride,
 }
 
 }  // namespace
+
+namespace {
+// One CTA owns a complete group of rows. Read all the original values
+// into registers before any thread overwrites a neighbour's input.
+template <int K>
+__device__ void pack_warp_rows(const MoeExpertView& v, int n) {
+  using G = fp4_gemv::Geom<K>;
+  constexpr int rows = G::rows_per_step, chunks = rows * G::row_chunks;
+  static_assert(chunks == 160);
+  if (blockIdx.x * rows >= n) return;
+  const int i = threadIdx.x;
+  const size_t start = size_t(blockIdx.x) * chunks;
+  auto* codes = reinterpret_cast<uint4*>(const_cast<uint8_t*>(v.payload)) + start;
+  auto* scales = reinterpret_cast<uint16_t*>(const_cast<uint8_t*>(v.fp4_scales)) + start;
+  const uint4 code = codes[i];
+  const uint16_t scale = scales[i];
+  const size_t dst = fp4_gemv::warp_chunk<K>(i / G::row_chunks, i % G::row_chunks);
+  __syncthreads();
+  codes[dst] = code;
+  scales[dst] = scale;
+}
+
+template <int H, int I>
+__global__ void nvfp4_warp_pack_kernel(const MoeExpertView* views) {
+  dgpp_pdl_wait();
+  static_assert(I % fp4_gemv::Geom<H>::rows_per_step == 0 && H % fp4_gemv::Geom<I>::rows_per_step == 0);
+  const auto& v = views[blockIdx.y];
+  if (blockIdx.y % 3 == 2)
+    pack_warp_rows<I>(v, H);
+  else
+    pack_warp_rows<H>(v, I);
+}
+
+template <int H, int I, int Routes>
+void warp_slots(const uint16_t* x, const int32_t* ids, const int32_t* order, const MoeExpertView* views,
+                uint16_t* act, float* out, int* counter, int tokens, float limit, cudaStream_t stream) {
+  constexpr int threads = fp8_gemv::kThreads;
+  constexpr int gate_rows = fp4_gemv::Geom<H>::rows_per_block;
+  constexpr int down_rows = fp4_gemv::Geom<I>::rows_per_block;
+  constexpr int tiles = (H + down_rows - 1) / down_rows;
+  const int live = Routes * tokens, slots = (Routes + 1) * tokens;
+  static const int blocks = [] {
+    int dev, sms, active;
+    DGPP_CUDA_OK(cudaGetDevice(&dev));
+    DGPP_CUDA_OK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
+    DGPP_CUDA_OK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+        &active, moe_slot_down_fp4_kernel<I, false, kFp4Group, true>, threads, fp8_gemv::smem_bytes(1, I)));
+    if (active < 1) throw std::runtime_error("NVFP4 warp slots: the down kernel fits no block");
+    return sms * active;
+  }();
+  const dim3 grid((I + gate_rows - 1) / gate_rows, live);
+  moe_slot_gate_up_swiglu_fp4_kernel<H, false, kFp4Group, false, true>
+      <<<grid, threads, fp8_gemv::smem_bytes(1, H), stream>>>(
+          x, H, ids, order, views, I, 0, 0, nullptr, nullptr, nullptr, nullptr,
+          act, I, slots, Routes, limit, -1, 7, 7);
+  DGPP_CUDA_OK(cudaGetLastError());
+  moe_slot_down_fp4_kernel<I, false, kFp4Group, true>
+      <<<blocks, threads, fp8_gemv::smem_bytes(1, I), stream>>>(
+          act, I, ids, order, views, H, 0, 0, nullptr, nullptr, out, H, slots, Routes, -1, 7, 7, tiles, counter, live);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+}  // namespace
+
+void launch_nvfp4_warp_pack(const MoeExpertView* views, int experts, int hidden, int inter, cudaStream_t stream) {
+  if (!views || experts <= 0 || experts > 65535 / 3 || !nvfp4_warp_supported(hidden, inter, 10))
+    throw std::invalid_argument("invalid NVFP4 warp table");
+  const dim3 grid(inter / fp4_gemv::Geom<2560>::rows_per_step, experts * 3);
+  if (inter == 320)
+    nvfp4_warp_pack_kernel<2560, 320><<<grid, 160, 0, stream>>>(views);
+  else
+    nvfp4_warp_pack_kernel<2560, 640><<<grid, 160, 0, stream>>>(views);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+
+void launch_nvfp4_warp_slots(const uint16_t* hidden, const int32_t* ids, const int32_t* order,
+                              const MoeExpertView* views, uint16_t* act, float* out, int* counter,
+                              int tokens, int inter, float limit, cudaStream_t stream) {
+  if (inter == 320)
+    warp_slots<2560, 320, 10>(hidden, ids, order, views, act, out, counter, tokens, limit, stream);
+  else if (inter == 640)
+    warp_slots<2560, 640, 10>(hidden, ids, order, views, act, out, counter, tokens, limit, stream);
+  else
+    throw std::invalid_argument("invalid NVFP4 warp slot shape");
+}
+
+template <typename Out>
+void launch_nvfp4_warp_mma(const uint16_t* act, size_t act_stride, const int32_t* act_rows,
+                           const MoeSegment* segs, int n_segs, int max_rows, int rows_per_block,
+                           const MoeExpertView* views, int which, Out* out, size_t out_stride,
+                           int n, int k, cudaStream_t stream) {
+  auto launch = [&]<int K>() {
+    launch_moe_grouped_mma_fp4<Out, K>(act, act_stride, act_rows, segs, n_segs, max_rows, rows_per_block,
+                                       views, which, out, out_stride, n, K, stream, kFp4Group);
+  };
+  if constexpr (std::is_same_v<Out, uint16_t>) {
+    if (k == 2560 && (n == 320 || n == 640) && (which == 0 || which == 1))
+      return launch.template operator()<2560>();
+  } else {
+    if (!moe_fp4_reg_shape(act, act_stride, std::min(64, max_rows), rows_per_block, k, kFp4Group))
+      throw std::invalid_argument("invalid NVFP4 warp down activation or segment geometry");
+    if (n == 2560 && which == 2 && k == 320) return launch.template operator()<320>();
+    if (n == 2560 && which == 2 && k == 640) return launch.template operator()<640>();
+  }
+  throw std::invalid_argument("invalid NVFP4 warp prefill shape");
+}
+
+template void launch_nvfp4_warp_mma(const uint16_t*, size_t, const int32_t*, const MoeSegment*, int, int, int,
+                                    const MoeExpertView*, int, uint16_t*, size_t, int, int, cudaStream_t);
+template void launch_nvfp4_warp_mma(const uint16_t*, size_t, const int32_t*, const MoeSegment*, int, int, int,
+                                    const MoeExpertView*, int, float*, size_t, int, int, cudaStream_t);
 
 void launch_moe_grouped_gemv_fp4_bf16(const uint16_t* act, size_t act_stride,
                                       const MoeSegment* segs, int n_segs,
