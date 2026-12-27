@@ -132,6 +132,10 @@ Scheduler::Scheduler(SchedulerEngine* engine,
                                 "at least the busy budget and no larger than the engine's prefill limit");
   if (policy_.prefix_min_tokens < 0)
     throw std::invalid_argument("Scheduler: prefix_min_tokens must be nonnegative");
+  if (policy_.prefix_shared_read &&
+      (!policy_.prefix_head_snapshots || policy_.prefill_budget_tokens <= 0))
+    throw std::invalid_argument(
+        "Scheduler: prefix_shared_read needs prefix_head_snapshots and a prefill budget");
   if (queue_limit_ < 0)
     throw std::invalid_argument(
         "Scheduler: queue_limit must be 0 (unbounded) or positive");
@@ -439,18 +443,68 @@ bool Scheduler::evict_to_fit(const Request& r, int64_t& free_blocks) {
   }
 }
 
+bool Scheduler::waits_for_opening(const Request& r, const std::vector<int>& begins) const {
+  if (!policy_.prefix_shared_read || r.spec.head_boundary <= 0 || !r.spec.images.empty() ||
+      !cache_on(r))
+    return false;
+  const int64_t align = cache_.config().align;
+  const int64_t head = (r.spec.head_boundary / align) * align;
+  if (head < std::max<int64_t>(1, policy_.prefix_min_tokens)) return false;
+  const auto same_opening = [&](const Request& peer) {
+    return peer.spec.images.empty() && static_cast<int64_t>(peer.spec.prompt.size()) > head &&
+           std::equal(r.spec.prompt.begin(), r.spec.prompt.begin() + head,
+                      peer.spec.prompt.begin());
+  };
+  // Tokens, not a clock: every rank must end the wait on the same tick. A
+  // reader sharing the budget with every other slot is past the opening once
+  // the walks have read it that many times over.
+  const auto slots = static_cast<int64_t>(slots_.size());
+  const int64_t read =
+      r.opening_wait_from < 0 ? 0 : prefill_chunk_computed_tokens_ - r.opening_wait_from;
+  if (read > head * slots) return false;
+  bool peer_reads = false;
+  for (const Request& peer : requests_)
+    if (peer.state == State::kPrefilling && !peer.cancel_requested && !peer.stop_requested &&
+        peer.prefill_head_slot >= 0 && peer.prefill_head_position == head &&
+        // Past the opening with the slot still held, the snapshot was not taken.
+        peer.attached_tokens + peer.prefill_computed < head &&
+        same_opening(peer))
+      peer_reads = true;
+  for (const int b : begins) {
+    const Request& peer = requests_[static_cast<size_t>(b)];
+    if (!peer_reads && cache_on(peer) && same_opening(peer) &&
+        plan_prefix(peer).head_snap_position == head)
+      peer_reads = true;
+  }
+  return peer_reads && plan_prefix(r).attach_position < head;
+}
+
+int Scheduler::slots_kept_for_openings() const {
+  if (!policy_.prefix_shared_read) return 0;
+  return static_cast<int>(std::count_if(
+      requests_.begin(), requests_.end(),
+      [this](const Request& r) { return r.state == State::kQueued && waits_for_opening(r); }));
+}
+
 int Scheduler::next_admissible() {
+  // A request that waits for its opening keeps a free slot, so a later arrival
+  // does not start in its place.
+  auto open_slots = std::count(slots_.begin(), slots_.end(), -1);
   for (size_t i = 0; i < requests_.size(); ++i) {
     if (requests_[i].state != State::kQueued) continue;
     // A request waiting on the cold tier's restore of its deepest state
     // (issue #26) stands aside until the op's commit lands, as does one whose
     // restore an op in flight blocks (start_restores decided at the tick's top).
     if (requests_[i].restore_op != 0 || requests_[i].restore_blocked) continue;
+    if (waits_for_opening(requests_[i])) {
+      --open_slots;
+      continue;
+    }
     // No head-of-line blocking: the OLDEST request that FITS admits. A
     // large deferred request must not dam the queue behind it — the
     // starvation it could suffer under an unbounded small-request stream
     // is a Stage 4 bounded-queue problem, not a policy bug.
-    if (free_slot() < 0) return -1;
+    if (open_slots <= 0) return -1;
     int64_t free_blocks =
         engine_->pool_blocks_total() - engine_->pool_blocks_in_use();
     // A pool too small for the request WITH the cache's blocks (the cut
@@ -669,9 +723,14 @@ std::vector<int> Scheduler::admissible_group(int first, int64_t budget) {
   int64_t free_blocks = engine_->pool_blocks_total() - engine_->pool_blocks_in_use() -
                         reserve_blocks(requests_[static_cast<size_t>(first)]);
   int open_slots = static_cast<int>(std::count(slots_.begin(), slots_.end(), -1)) - 1;
-  for (size_t i = static_cast<size_t>(first) + 1; i < requests_.size() && open_slots > 0; ++i) {
+  for (size_t i = 0; i < requests_.size() && open_slots > 0; ++i) {
     const Request& r = requests_[i];
-    if (!groupable(r)) continue;
+    if (static_cast<int>(i) == first) continue;
+    if (r.state == State::kQueued && waits_for_opening(r)) {
+      --open_slots;  // kept for it, as in next_admissible()
+      continue;
+    }
+    if (static_cast<int>(i) < first || !groupable(r)) continue;
     const int64_t P = static_cast<int64_t>(r.spec.prompt.size());
     if (total + P > total_limit) continue;
     const int64_t need = reserve_blocks(r);
@@ -1038,6 +1097,18 @@ void Scheduler::apply_prefill_progress(int arrival, const SchedulerEngine::Prefi
   if (r.prefill_computed > expected || progress.first_token < -1 ||
       (r.prefill_computed == expected && progress.first_token < 0))
     throw std::runtime_error("Scheduler: invalid prefill completion progress");
+  // Publish the head snapshot as soon as the walk has passed it: the
+  // conversations that share this opening need not wait for the rest.
+  if (policy_.prefix_shared_read && progress.head_snap_taken && r.prefill_head_slot >= 0 &&
+      r.attached_tokens + r.prefill_computed >= r.prefill_head_position) {
+    finish_prefill_snapshot(r, r.prefill_head_slot, r.prefill_head_position, true, /*head=*/true);
+    r.prefill_head_slot = -1;
+  }
+  if (policy_.prefix_shared_read && progress.tools_snap_taken && r.prefill_tools_slot >= 0 &&
+      r.attached_tokens + r.prefill_computed >= r.prefill_tools_position) {
+    finish_prefill_snapshot(r, r.prefill_tools_slot, r.prefill_tools_position, true, /*head=*/true);
+    r.prefill_tools_slot = -1;
+  }
   if (progress.first_token < 0) return;
   if (r.prefill_computed + r.attached_tokens != static_cast<int64_t>(r.spec.prompt.size()))
     throw std::runtime_error("Scheduler: prefill completed at the wrong prompt position");
@@ -1566,8 +1637,12 @@ std::optional<int64_t> Scheduler::next_prefill_budget() const {
   // and KV pressure may still miss the target.
   const bool reading = std::any_of(requests_.begin(), requests_.end(),
       [](const Request& r) { return r.state == State::kPrefilling && !r.cancel_requested && !r.stop_requested; });
-  const bool waiting_arrival = reading && free_slot() >= 0 && std::any_of(requests_.begin(), requests_.end(),
-      [](const Request& r) { return r.state == State::kQueued && !r.cancel_requested && !r.stop_requested; });
+  const bool waiting_arrival =
+      reading && std::count(slots_.begin(), slots_.end(), -1) > slots_kept_for_openings() &&
+      std::any_of(requests_.begin(), requests_.end(), [this](const Request& r) {
+        return r.state == State::kQueued && !r.cancel_requested && !r.stop_requested &&
+               !waits_for_opening(r);
+      });
   double target = policy_.first_token_target_ms / (waiting_arrival ? 2.0 : 1.0);
   if (decoders && policy_.decode_gap_target_ms > 0)
     target = target > 0 ? std::min(target, double(policy_.decode_gap_target_ms)) : policy_.decode_gap_target_ms;
@@ -1703,6 +1778,13 @@ bool Scheduler::quantum(std::optional<int64_t> adaptive_budget) {
   if (disk_.enabled()) engine_->disk_pump();
   start_spills();
   start_restores();
+  if (policy_.prefix_shared_read)
+    for (Request& r : requests_)
+      if (r.state == State::kQueued && r.opening_wait_from < 0 && waits_for_opening(r)) {
+        r.opening_wait_from = prefill_chunk_computed_tokens_;
+        DGPP_LOG_INFO("sched: request '{}' waits for the snapshot of its {}-token opening",
+                      r.spec.id, r.spec.head_boundary);
+      }
 
   const bool any_active = std::any_of(
       requests_.begin(), requests_.end(),
@@ -1762,13 +1844,19 @@ bool Scheduler::quantum(std::optional<int64_t> adaptive_budget) {
   bool chunk_tick = prefill_in_flight;
   if (group_advance) {
     int64_t readers = 0;
+    std::vector<int> starting;
     int open_slots = static_cast<int>(std::count(slots_.begin(), slots_.end(), -1));
     for (size_t i = 0; i < requests_.size(); ++i) {
       if (requests_[i].state == State::kPrefilling) {
         ++readers;
       } else if (requests_[i].state == State::kQueued && open_slots > 0 && requests_[i].restore_op == 0 &&
-                 !requests_[i].restore_blocked && needs_chunked_prefill(static_cast<int>(i), budget)) {
-        ++readers;
+                 !requests_[i].restore_blocked) {
+        const bool waits = waits_for_opening(requests_[i], starting);
+        if (!waits && !needs_chunked_prefill(static_cast<int>(i), budget)) continue;
+        if (!waits) {
+          ++readers;
+          starting.push_back(static_cast<int>(i));
+        }
         --open_slots;
       }
     }
@@ -1820,6 +1908,10 @@ bool Scheduler::quantum(std::optional<int64_t> adaptive_budget) {
         // ops that block it, does not begin cold: its deepest state is on
         // its way into memory.
         if (requests_[i].restore_op != 0 || requests_[i].restore_blocked) continue;
+        if (waits_for_opening(requests_[i], begins)) {
+          --open_slots;  // kept for it: a later arrival does not start in its place
+          continue;
+        }
         // Text of any size can join an early-admission walk, including
         // prompts shorter than one alignment unit. Images retain their
         // existing eligibility rules.
@@ -1981,21 +2073,28 @@ bool Scheduler::quantum(std::optional<int64_t> adaptive_budget) {
   if (!admitted_any && any_queued) {
     // Deferral bookkeeping: log the head of the queue once per
     // deferral episode, with the numbers an operator needs. A request
-    // waiting on the cold tier's restore is not deferred (issue #26).
+    // waiting on the cold tier's restore is not deferred (issue #26), nor is
+    // one waiting for its opening.
     const auto head = std::find_if(
         requests_.begin(), requests_.end(),
-        [](const Request& r) { return r.state == State::kQueued && r.restore_op == 0 && !r.restore_blocked; });
+        [this](const Request& r) {
+          return r.state == State::kQueued && r.restore_op == 0 && !r.restore_blocked &&
+                 !waits_for_opening(r);
+        });
     const int head_arrival =
         head == requests_.end() ? -1 : static_cast<int>(head - requests_.begin());
     if (head_arrival >= 0 && deferred_logged_ != head_arrival) {
       deferred_logged_ = head_arrival;
       const int64_t free_blocks = engine_->pool_blocks_total() -
                                   engine_->pool_blocks_in_use();
+      const int kept = slots_kept_for_openings();
       DGPP_LOG_INFO(
           "sched: request '{}' deferred (needs {} blocks, {} free, {} "
-          "slot(s) open) — admits when a peer retires",
+          "slot(s) open{}) — admits when a peer retires{}",
           head->spec.id, reserve_blocks(*head), free_blocks,
-          std::count(slots_.begin(), slots_.end(), -1));
+          std::count(slots_.begin(), slots_.end(), -1),
+          kept > 0 ? std::format(", {} request(s) waiting for an opening keep one each", kept) : "",
+          kept > 0 ? " or one of those starts" : "");
     }
   }
 

@@ -134,6 +134,11 @@ the history up to that point. Several snapshots can share the same blocks.
   to save the tools and system prompt that open a conversation, and a second
   one when the tools end past `prefix_min_tokens`. New conversations and
   rewritten ones resume there.
+- **`engine.prefix_shared_read`** lets one conversation read an opening while
+  others that arrived with it wait for its snapshot. It lowers the total work
+  when an agent starts several subagents at once. It is
+  [off by default](prefix-cache.md#openings-read-once) because a waiting
+  request starts later than it would alone.
 - **`prompt_cache_key`** gives a request's entries priority during eviction
   within the [pinning budget](configuration.md#prefix-caching). A tool
   client can give priority to a long-lived conversation. Reuse still

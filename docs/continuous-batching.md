@@ -164,6 +164,8 @@ limit; peers replay it and never use local timing to schedule. Fresh idle
 arrivals receive the full first-token allowance; an arrival queued during
 ongoing prefill with a free slot reserves half for its previous wait. These
 soft targets do not predict when a slot- or KV-blocked request can start.
+A request that waits for another's opening (`engine.prefix_shared_read`) keeps
+a free slot and counts as neither a reader nor an arrival until it starts.
 While nothing decodes and nothing waits for a free slot, the selected quantum
 respects `prefill_idle_floor_tokens` within those limits. A lone reader keeps the
 engine's efficient chunk and an arrival during it waits at most that chunk —

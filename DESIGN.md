@@ -1960,6 +1960,11 @@ its history, attaches there instead of prefilling the head cold. The head
 cut takes its slot after the deepest cut and before the body cut; the
 same walk takes them all.
 
+Prefill snapshots are published when the prompt is read.
+`engine.prefix_shared_read` (off by default) publishes the head snapshots as
+soon as the walk has passed them, so requests that wait for the same opening
+can attach while the first one still reads its own suffix.
+
 No snapshot of any kind is taken below `engine.prefix_min_tokens` (1024 by
 default): a prompt shorter than the floor attaches to whatever exists but
 never takes a prefill-cut, head, body, rolling or close entry. Every entry
@@ -2756,6 +2761,14 @@ Earlier text decoding can switch later ticks from the idle to the busy
 budget and delay the long prompt's completion; token caps are not wall-time
 latency guarantees. Skip-fit admission still does not guarantee progress
 for a request that never has enough free KV capacity.
+
+With `engine.prefix_shared_read`, a queued request whose opening another
+request is reading is not admissible until the head snapshot is published. It
+keeps a free slot, and counts neither as a reader nor as an arrival when the
+budget is chosen. The wait ends early when the reader is cancelled or passes
+the opening without a snapshot, and at the latest after the opening's length
+times the slot count in prompt tokens. The limit counts tokens because every
+rank must end the wait on the same tick; the setting rides the settings record.
 
 An unfinished prefill holds its slot, KV reservation and private
 snapshot until completion or cancellation; its device positions are hidden

@@ -335,6 +335,11 @@ Where the head cut stands is covered by `scheduler_test`
 opening in the real templates) and `glm_tp_test`
 (`DGPP_TEST_FILTER=opening_snapshots`: replies behind each snapshot against
 an empty cache, on both engines).
+Reading an opening once is covered by `scheduler_test` (who waits and for how
+long, the slot a waiting request keeps, the prefill budget meanwhile, groups
+and shared walks, the refused settings) and `glm_tp_test`
+(`DGPP_TEST_FILTER=shared_opening`: a request attaches while the first is
+still reading, and replies as from an empty cache).
 Real-checkpoint checks also cover 32K/260K prompts, KV sharing and the recipe
 memory plan.
 

@@ -2531,6 +2531,8 @@ int main(int argc, char** argv) {
       "  [--prefix-partial-hits | --no-prefix-partial-hits (default on)]: a prompt that parts\n"
       "    from every cached entry before the entry's position opens on the tokens it shares\n"
       "    with the nearest one (families whose cache state is positional only)\n"
+      "  [--prefix-shared-read | --no-prefix-shared-read (default off)]: conversations that\n"
+      "    arrive together under the same tools and system prompt read them once\n"
       "  [--prefix-tail-snapshots | --no-prefix-tail-snapshots (default on)]: an answer that\n"
       "    ended on an earlier token of a multi-token step keeps its entry at its last token\n"
       "    (families that can save a slot's state behind its position)\n"
@@ -2654,6 +2656,7 @@ int main(int argc, char** argv) {
   int prefix_min_tokens = 1024;
   bool prefix_head_snapshots = true;
   bool prefix_partial_hits = true;
+  bool prefix_shared_read = false;
   bool prefix_tail_snapshots = true;
   int prefix_pin_max_pct = 50;
   // The bulk collective's sender pacing (prefill all-reduces): negative
@@ -2901,6 +2904,7 @@ int main(int argc, char** argv) {
     prefix_min_tokens = e.prefix_min_tokens;
     prefix_head_snapshots = e.prefix_head_snapshots;
     prefix_partial_hits = e.prefix_partial_hits;
+    prefix_shared_read = e.prefix_shared_read;
     prefix_tail_snapshots = e.prefix_tail_snapshots;
     prefix_pin_max_pct = e.prefix_pin_max_pct;
     bulk_pace_gbps = e.bulk_pace_gbps;
@@ -3113,6 +3117,10 @@ int main(int argc, char** argv) {
     else if (a == "--no-prefix-head-snapshots") prefix_head_snapshots = false;
     else if (a == "--prefix-partial-hits") prefix_partial_hits = true;
     else if (a == "--no-prefix-partial-hits") prefix_partial_hits = false;
+    else if (a == "--prefix-shared-read")
+      prefix_shared_read = true;
+    else if (a == "--no-prefix-shared-read")
+      prefix_shared_read = false;
     else if (a == "--prefix-tail-snapshots") prefix_tail_snapshots = true;
     else if (a == "--no-prefix-tail-snapshots") prefix_tail_snapshots = false;
     else if (a == "--bulk-pace-gbps") bulk_pace_gbps = std::stod(next());
@@ -3426,6 +3434,7 @@ int main(int argc, char** argv) {
     ws.prefix_min_tokens = prefix_min_tokens;
     ws.prefix_head_snapshots = prefix_head_snapshots;
     ws.prefix_partial_hits = prefix_partial_hits;
+    ws.prefix_shared_read = prefix_shared_read;
     ws.prefix_tail_snapshots = prefix_tail_snapshots;
     ws.prefix_pin_max_pct = prefix_pin_max_pct;
     ws.bulk_pace_gbps = bulk_pace_gbps;
@@ -3631,6 +3640,7 @@ int main(int argc, char** argv) {
         prefix_min_tokens = ws.prefix_min_tokens;
         prefix_head_snapshots = ws.prefix_head_snapshots;
         prefix_partial_hits = ws.prefix_partial_hits;
+        prefix_shared_read = ws.prefix_shared_read;
         prefix_tail_snapshots = ws.prefix_tail_snapshots;
         prefix_pin_max_pct = ws.prefix_pin_max_pct;
         bulk_pace_gbps = ws.bulk_pace_gbps;
@@ -4071,6 +4081,10 @@ int main(int argc, char** argv) {
   }
   if (prefill_budget_tokens < -1 || prefill_budget_tokens > (1 << 30)) {
     DGPP_LOG_ERROR("--prefill-budget-tokens must be -1 (automatic) or in [0, 1073741824]");
+    return 1;
+  }
+  if (prefix_shared_read && (!prefix_head_snapshots || prefill_budget_tokens == 0)) {
+    DGPP_LOG_ERROR("--prefix-shared-read needs --prefix-head-snapshots and a prefill budget");
     return 1;
   }
 
@@ -4936,6 +4950,7 @@ int main(int argc, char** argv) {
     knobs.admission.prefix_min_tokens = prefix_min_tokens;
     knobs.admission.prefix_head_snapshots = prefix_head_snapshots;
     knobs.admission.prefix_partial_hits = prefix_partial_hits;
+    knobs.admission.prefix_shared_read = prefix_shared_read;
     knobs.admission.prefix_tail_snapshots = prefix_tail_snapshots;
     knobs.admission.prefix_pin_max_pct = prefix_pin_max_pct;
     knobs.default_max_tokens = default_max_tokens;

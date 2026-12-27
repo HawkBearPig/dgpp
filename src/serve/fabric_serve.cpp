@@ -472,6 +472,7 @@ std::string encode_journal_warm(const dgpp::sched::AdmissionPolicy& policy,
   if (policy.prefix_min_tokens > 0) out += ",\"pmin\":" + std::to_string(policy.prefix_min_tokens);
   if (policy.prefix_head_snapshots) out += ",\"phead\":1";
   if (policy.prefix_partial_hits) out += ",\"ppart\":1";
+  if (policy.prefix_shared_read) out += ",\"pshare\":1";
   if (policy.prefix_tail_snapshots) out += ",\"ptail\":1";
   if (policy.prefix_pin_max_pct != 50) out += ",\"ppin\":" + std::to_string(policy.prefix_pin_max_pct);
   if (!config_digest.empty()) {
@@ -500,7 +501,8 @@ std::string canonical_world_config(const WorldSettings& s, uint16_t journal_port
              "msad={} msss={} msdr={} mdr={} mdt={} mvf={} dbr={} "
              "batchmin={} cand={} "
              "pcgib={} adm={} win={} pfbudget={} pfidle={} gapms={} ttftms={} pfhr={} pfgrow={} "
-             "pfrec={} pfstart={} pfifloor={} pfearly={} pmin={} phead={} ppin={} ppart={} pace={} inflight={} "
+             "pfrec={} pfstart={} pfifloor={} pfearly={} pmin={} phead={} ppin={} ppart={} "
+             "pshare={} pace={} inflight={} "
              "reasoning_in_content={} "
              "rs={} dflash={} dfw={} lk={} lkn={} lks={} lka={} lkt={} nvme={}",
              s.model.empty() ? s.checkpoint : s.model, s.world, s.fabric_port, journal_port,
@@ -524,7 +526,8 @@ std::string canonical_world_config(const WorldSettings& s, uint16_t journal_port
              s.prefill_latency.idle_floor_tokens,
              s.prefill_early_admission.has_value() ? (*s.prefill_early_admission ? 1 : 0) : -1,
              s.prefix_min_tokens, s.prefix_head_snapshots ? 1 : 0, s.prefix_pin_max_pct,
-             s.prefix_partial_hits ? 1 : 0, s.bulk_pace_gbps, s.bulk_inflight,
+             s.prefix_partial_hits ? 1 : 0, s.prefix_shared_read ? 1 : 0,
+             s.bulk_pace_gbps, s.bulk_inflight,
              s.reasoning_in_content ? 1 : 0,
              s.rope_scaling
                  ? std::format("yarn:{}:{}:{}:{}:{}:{}", s.rope_scaling->factor,
@@ -607,6 +610,7 @@ std::string encode_journal_settings(const WorldSettings& s) {
   if (s.prefix_min_tokens > 0) out += ",\"pmin\":" + std::to_string(s.prefix_min_tokens);
   if (s.prefix_head_snapshots) out += ",\"phead\":1";
   if (s.prefix_partial_hits) out += ",\"ppart\":1";
+  if (s.prefix_shared_read) out += ",\"pshare\":1";
   if (s.prefix_tail_snapshots) out += ",\"ptail\":1";
   if (s.prefix_pin_max_pct != 50) out += ",\"ppin\":" + std::to_string(s.prefix_pin_max_pct);
   out += std::format(",\"win\":{},\"pace\":{:.17g},\"inflight\":{},\"rdv\":{},\"stats\":{:.17g},\"ric\":{},\"kvdt\":",
@@ -957,6 +961,7 @@ JournalRecord decode_journal_line(std::string_view line) {
     }
     if (v.find("phead")) s.prefix_head_snapshots = flag("phead");
     if (v.find("ppart")) s.prefix_partial_hits = flag("ppart");
+    if (v.find("pshare")) s.prefix_shared_read = flag("pshare");
     if (v.find("ptail")) s.prefix_tail_snapshots = flag("ptail");
     if (const auto* ppin = v.find("ppin")) {
       if (!ppin->is_number() || ppin->as_int() < 0 || ppin->as_int() > 100)
@@ -1276,6 +1281,11 @@ JournalRecord decode_journal_line(std::string_view line) {
         if (!ppart->is_number() || (ppart->as_int() != 0 && ppart->as_int() != 1))
           throw std::runtime_error("journal: warm record with a bad partial-hit flag");
         rec.admission.prefix_partial_hits = ppart->as_int() == 1;
+      }
+      if (const auto* pshare = v.find("pshare")) {
+        if (!pshare->is_number() || (pshare->as_int() != 0 && pshare->as_int() != 1))
+          throw std::runtime_error("journal: warm record with a bad shared-read flag");
+        rec.admission.prefix_shared_read = pshare->as_int() == 1;
       }
       if (const auto* ptail = v.find("ptail")) {
         if (!ptail->is_number() || (ptail->as_int() != 0 && ptail->as_int() != 1))

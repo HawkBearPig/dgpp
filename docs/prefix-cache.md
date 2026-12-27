@@ -177,6 +177,26 @@ whose prefill cannot take extra cuts (DeepSeek's bounded prefill).
 `/v1/metrics` reports `min_tokens`, `head_cuts` and the `head_snapshots`
 taken under `prefix_cache`.
 
+## Openings read once
+
+`engine.prefix_shared_read` (`--prefix-shared-read`, off by default)
+covers conversations that arrive together under one opening, such as an
+agent's subagents. Without it each of them reads the opening, because
+the first one's snapshot is published only when its whole prompt is
+read. With it the snapshot is published as soon as the prefill has
+passed the opening, and the others stay queued until then. The wait ends
+early when the reader is cancelled or passes the opening without a
+snapshot, and at the latest once the server has read as many prompt
+tokens as the opening holds times the slot count. A reader that gets its
+share of the prefill budget is done before that. The limit counts
+tokens, not time, because every rank must end the wait on the same tick.
+A waiting request keeps a free slot, so a later arrival does not start
+in its place. An opening that ends at the prompt's deepest cut has no
+snapshot of its own, so nobody waits for it. The setting needs
+`prefix_head_snapshots` and a prefill budget; the server refuses it
+without them. It has no effect on DeepSeek's bounded prefill, which
+takes no head snapshot. `/v1/metrics` reports `shared_read_on`.
+
 ## Templates without a generation prompt
 
 Most templates end a prompt with the assistant's role marker, and that
