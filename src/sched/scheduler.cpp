@@ -419,10 +419,23 @@ int64_t Scheduler::new_blocks(const Request& r, const PrefixPlan& plan) const {
   return std::max<int64_t>(blocks, 0);
 }
 
-bool Scheduler::evict_to_fit(const Request& r, int64_t& free_blocks) {
+bool Scheduler::evict_to_fit(Request& r, int64_t& free_blocks) {
+  const int64_t total = engine_->pool_blocks_total();
   for (;;) {
     const PrefixPlan plan = plan_prefix(r);
-    if (new_blocks(r, plan) <= free_blocks) return true;
+    const int64_t need = new_blocks(r, plan);
+    if (need <= free_blocks) return true;
+    // Losing an attach can raise the quote even as eviction frees blocks.
+    // Recheck against the whole pool on every plan, so temporary pressure
+    // from another reader never disables caching by itself.
+    if (need > total && cache_on(r) && reserve_blocks(r) <= total) {
+      r.cache_off = true;
+      DGPP_LOG_INFO(
+          "sched: request '{}' runs without the prefix cache — the pool "
+          "({} blocks) cannot hold its reservation and the cache's blocks",
+          r.spec.id, total);
+      continue;
+    }
     if (plan.attach_entry >= 0) cache_.touch(plan.attach_entry, ticks_);
     const int slot = evict_memory_entry();
     if (slot < 0) return false;
@@ -453,28 +466,7 @@ int Scheduler::next_admissible() {
     if (free_slot() < 0) return -1;
     int64_t free_blocks =
         engine_->pool_blocks_total() - engine_->pool_blocks_in_use();
-    // A pool too small for the request WITH the cache's blocks (the cut
-    // entry's copy, the rolling headroom) but large enough without them
-    // admits the request cache-less rather than never: the same decision on
-    // every rank, from the same journaled request against the same pool.
-    if (cache_on(requests_[i]) &&
-        new_blocks(requests_[i], plan_prefix(requests_[i])) >
-            engine_->pool_blocks_total() &&
-        reserve_blocks(requests_[i]) <= engine_->pool_blocks_total()) {
-      requests_[i].cache_off = true;
-      DGPP_LOG_INFO(
-          "sched: request '{}' runs without the prefix cache — the pool "
-          "({} blocks) cannot hold its reservation and the cache's blocks",
-          requests_[i].spec.id, engine_->pool_blocks_total());
-    }
-    if (new_blocks(requests_[i], plan_prefix(requests_[i])) <= free_blocks)
-      return static_cast<int>(i);
-    // The prefix cache's entries pin blocks; the LRU unattached ones give
-    // way to a request that needs them (never a block a live request
-    // holds). Only reached when the request does not fit yet, so a fit
-    // from evict_to_fit implies at least one eviction happened.
-    if (cache_.enabled() && evict_to_fit(requests_[i], free_blocks))
-      return static_cast<int>(i);
+    if (evict_to_fit(requests_[i], free_blocks)) return static_cast<int>(i);
   }
   return -1;
 }
@@ -1825,12 +1817,11 @@ bool Scheduler::quantum(std::optional<int64_t> adaptive_budget) {
         // existing eligibility rules.
         if ((!policy_.prefill_early_admission || !requests_[i].spec.images.empty()) &&
             !needs_chunked_prefill(static_cast<int>(i), budget)) continue;
-        int64_t need = new_blocks(requests_[i], plan_prefix(requests_[i]));
-        if (need > free_blocks && !evict_to_fit(requests_[i], free_blocks)) continue;
+        if (!evict_to_fit(requests_[i], free_blocks)) continue;
         // The victim may have been the plan's attach entry; recompute so
         // the bookkeeping below matches the plan the begin itself takes.
         const PrefixPlan plan = plan_prefix(requests_[i]);
-        need = new_blocks(requests_[i], plan);
+        const int64_t need = new_blocks(requests_[i], plan);
         begins.push_back(static_cast<int>(i));
         planned_prefixes.retain(plan.attach_entry);
         if (!group_advance) break;
