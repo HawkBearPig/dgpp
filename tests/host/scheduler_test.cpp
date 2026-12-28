@@ -17,6 +17,7 @@
 // The fake also enforces the engine interface: scripts are consumed in order,
 // each slot owns its pending transcript, and close() must find a live
 // reservation to release.
+#include <cstdlib>
 #include <random>
 #include <cstring>
 #include <algorithm>
@@ -5465,14 +5466,15 @@ DGPP_TEST(scheduler_prefixCache_randomArrivalsUnderSharedOpeningsAllFinish) {
     const bool walk = rng() % 2 != 0;
     const int slots = pick(walk ? 1 : 2, 4);
     const int64_t blocks = slots * 36 + pick(0, 80);
-    const int arena = pick(2, 12);
+    const int arena = pick(1, 12);
     std::unique_ptr<FakeEngine> engine;
     if (walk) {
       engine = std::make_unique<ChunkSharedPrefixEngine>(slots, blocks, arena);
     } else {
       engine = std::make_unique<ChunkFakeEngine>(blocks, slots);
-      engine->set_prefix_arena(arena, 4);
     }
+    engine->set_prefix_arena(arena, 4, pick(0, 1) ? 16 : 2048);
+    engine->prefill_lookahead_ = pick(0, 1);
     for (int s = 0; s < slots; ++s)
       for (int e = 0; e < 60; ++e) engine->arm(s, std::vector<int32_t>(kSteps, 10), kSteps);
     dgpp::sched::AdmissionPolicy policy;
@@ -5481,7 +5483,19 @@ DGPP_TEST(scheduler_prefixCache_randomArrivalsUnderSharedOpeningsAllFinish) {
     policy.prefix_head_snapshots = true;
     policy.prefix_shared_read = shared;
     policy.prefix_min_tokens = rng() % 2 != 0 ? 8 : 0;
+    policy.prefill_budget_automatic = pick(0, 1);
+    if (policy.prefill_budget_automatic) {
+      policy.prefill_idle_budget_tokens = 16;
+      policy.first_token_target_ms = 200;
+    }
     Scheduler sched(engine.get(), {kEos}, 0, policy);
+    // Replay the same changing limits independently of prompt generation
+    // and local execution time, as if supplied by the rank-zero journal.
+    std::mt19937 budgets(seed + 1000000);
+    const auto tick = [&] {
+      if (policy.prefill_budget_automatic) sched.tick(4 * (1 + budgets() % 4));
+      else sched.tick();
+    };
     std::vector<int64_t> openings;
     std::vector<std::string> sent;
     int left = 0, k = 0;  // of the burst, and its opening
@@ -5495,6 +5509,7 @@ DGPP_TEST(scheduler_prefixCache_randomArrivalsUnderSharedOpeningsAllFinish) {
       const int64_t opening = openings[static_cast<size_t>(k)];
       auto prompt = counted_prompt(opening, 100000 * (k + 1));
       for (int i = pick(1, 24); i > 0; --i) prompt.push_back(5000000 + 100 * n + i);
+      if (pick(0, 2)) prompt[static_cast<size_t>(opening)] = 42;  // compatible draft lookahead
       std::vector<int64_t> boundaries;
       if (opening > 12 && rng() % 2 != 0) boundaries.push_back(8);  // the tools' end
       boundaries.push_back(opening);
@@ -5508,11 +5523,11 @@ DGPP_TEST(scheduler_prefixCache_randomArrivalsUnderSharedOpeningsAllFinish) {
       sent.push_back(id);
       if (rng() % 5 == 0) sched.cancel(sent[rng() % sent.size()]);
       if (rng() % 4 == 0)
-        for (int t = pick(1, 30); t > 0; --t) sched.tick();
+        for (int t = pick(1, 30); t > 0; --t) tick();
     }
     int ticks = 0;
     while (sched.has_pending()) {
-      sched.tick();
+      tick();
       require(++ticks < 20000, "the workload drains");
     }
     for (const std::string& id : sent) {
@@ -5527,7 +5542,9 @@ DGPP_TEST(scheduler_prefixCache_randomArrivalsUnderSharedOpeningsAllFinish) {
     return Outcome{engine->op_stream(), sched.prefix_digest(), m.prompt_tokens_computed};
   };
   int64_t with = 0, without = 0, differ = 0;
-  for (uint32_t seed = 1; seed <= 400; ++seed) {
+  const char* count = std::getenv("DGPP_TEST_SHARED_READ_SEEDS");
+  const uint32_t seeds = count && *count ? std::max(400, std::stoi(count)) : 400;
+  for (uint32_t seed = 1; seed <= seeds; ++seed) {
     try {
       const Outcome on = run(seed, true), again = run(seed, true), off = run(seed, false);
       require(on.ops == again.ops && on.digest == again.digest, "a replay makes other decisions");
@@ -5538,14 +5555,14 @@ DGPP_TEST(scheduler_prefixCache_randomArrivalsUnderSharedOpeningsAllFinish) {
       throw std::runtime_error("seed " + std::to_string(seed) + ": " + e.what());
     }
   }
-  require(differ > 200 && with < without,
+  require(differ > seeds / 2 && with < without,
           "over the seeds the shared read saves tokens: " + std::to_string(with) +
               " computed against " + std::to_string(without) + ", " + std::to_string(differ) +
               " seeds decided otherwise");
   std::printf(
-      "[ .. ] 400 random arrivals: %lld tokens computed (%lld with the key off), %lld seeds "
+      "[ .. ] %u random bursts: %lld tokens computed (%lld with the key off), %lld seeds "
       "decided otherwise\n",
-      static_cast<long long>(with), static_cast<long long>(without),
+      seeds, static_cast<long long>(with), static_cast<long long>(without),
       static_cast<long long>(differ));
 }
 

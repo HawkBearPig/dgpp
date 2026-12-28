@@ -335,11 +335,23 @@ Where the head cut stands is covered by `scheduler_test`
 opening in the real templates) and `glm_tp_test`
 (`DGPP_TEST_FILTER=opening_snapshots`: replies behind each snapshot against
 an empty cache, on both engines).
-Reading an opening once is covered by `scheduler_test` (who waits and for how
-long, the slot a waiting request keeps, the prefill budget meanwhile, groups
-and shared walks, the refused settings) and `glm_tp_test`
-(`DGPP_TEST_FILTER=shared_opening`: a request attaches while the first is
-still reading, and replies as from an empty cache).
+
+For [shared reads](prefix-cache.md#openings-read-once), the
+`scheduler_prefixCache_sharedOpening` cases cover draft lookahead, a head
+on the document cut, snapshot capacity, the wait limit and admission order
+after a budget change or cancellation. The randomized test varies those
+conditions, replays each burst to compare operations and cache digests,
+and checks aggregate prompt work with sharing enabled and disabled. It
+runs 400 seeds by default. To extend the run, use
+
+```bash
+DGPP_TEST_FILTER=randomArrivalsUnderSharedOpenings \
+  DGPP_TEST_SHARED_READ_SEEDS=10000 build-ci/scheduler_test
+```
+
+On idle GPU hardware, run `DGPP_TEST_FILTER=shared_opening build-ci/glm_tp_test`
+to check that the second request attaches while the first is still reading
+and that eager and graph replies match their cold controls.
 Real-checkpoint checks also cover 32K/260K prompts, KV sharing and the recipe
 memory plan.
 
